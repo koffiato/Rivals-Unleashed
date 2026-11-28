@@ -82,15 +82,17 @@ EntityUpdateFn g_origFrameInterp  = nullptr;
 
 ru::SideTable<void, ProjectileInterpState> g_projectileStates;
 
-bool IsTextCodeAddr(uintptr_t addr) {
-    return addr >= kCodeBegin && addr < kCodeEnd;
+bool IsTextCodeAddr(uintptr_t addr) noexcept {
+    return ru::mem::IsRangeWithin(addr, 8, kCodeBegin, kCodeEnd);
 }
 
 // Inspects a candidate vtable[0] (ITypedObject::getType) for the standard Frostbite 7-byte
 // leaf stub: `48 8D 05 disp32 C3` (`lea rax, [rip + disp32]; ret`), resolving fb::TypeInfo*
 // directly without invoking unknown code.
-const fb::TypeInfo* TryResolveGetTypeLeaf(uintptr_t fnAddr) {
-    if (!IsTextCodeAddr(fnAddr) || !ru::mem::IsMemoryReadable(fnAddr, 8)) {
+const fb::TypeInfo* TryResolveGetTypeLeaf(
+    const ru::mem::ReadableRangeCache& cache,
+    uintptr_t fnAddr) noexcept {
+    if (!IsTextCodeAddr(fnAddr) || !cache.IsReadable(fnAddr, 8)) {
         return nullptr;
     }
 
@@ -104,23 +106,24 @@ const fb::TypeInfo* TryResolveGetTypeLeaf(uintptr_t fnAddr) {
     const uintptr_t typeInfoAddr = static_cast<uintptr_t>(
         static_cast<intptr_t>(fnAddr + 7) + static_cast<intptr_t>(disp32));
 
-    if (typeInfoAddr < kTypeInfoBegin || typeInfoAddr >= kTypeInfoEnd) {
-        return nullptr;
-    }
-    if (!ru::mem::IsMemoryReadable(typeInfoAddr, sizeof(fb::TypeInfo))) {
+    if (!ru::mem::IsRangeWithin(typeInfoAddr, sizeof(fb::TypeInfo), kTypeInfoBegin, kTypeInfoEnd) ||
+        !cache.IsReadable(typeInfoAddr, sizeof(fb::TypeInfo))) {
         return nullptr;
     }
 
     const auto* typeInfo = reinterpret_cast<const fb::TypeInfo*>(typeInfoAddr);
     const auto* infoData = typeInfo->getTypeInfoData();
-    if (infoData == nullptr || !ru::mem::IsMemoryReadable(
-            reinterpret_cast<uintptr_t>(infoData), sizeof(fb::TypeInfo::TypeInfoData))) {
+    const auto infoAddr = reinterpret_cast<uintptr_t>(infoData);
+    if (infoData == nullptr ||
+        !ru::mem::IsRangeWithin(infoAddr, sizeof(fb::TypeInfo::TypeInfoData), kTypeInfoBegin, kTypeInfoEnd) ||
+        !cache.IsReadable(infoAddr, sizeof(fb::TypeInfo::TypeInfoData))) {
         return nullptr;
     }
 
     const char* namePtr = infoData->name;
     const uintptr_t nameAddr = reinterpret_cast<uintptr_t>(namePtr);
-    if (nameAddr < kRdataBegin || nameAddr >= kRdataEnd || !ru::mem::IsMemoryReadable(nameAddr, 64)) {
+    if (!ru::mem::IsRangeWithin(nameAddr, 64, kRdataBegin, kRdataEnd) ||
+        !cache.IsReadable(nameAddr, 64)) {
         return nullptr;
     }
 
@@ -132,56 +135,64 @@ struct DiscoveredHeliVtables {
     uintptr_t attackHeliEntityVtable = 0;
 };
 
-DiscoveredHeliVtables ScanRdataForHeliVtables() {
-    DiscoveredHeliVtables out{};
-
-    constexpr size_t kPageStep = 0x1000;
-    for (uintptr_t page = kRdataBegin; page < kRdataEnd; page += kPageStep) {
-        const size_t chunk = (page + kPageStep <= kRdataEnd) ? kPageStep : (kRdataEnd - page);
-        if (!ru::mem::IsMemoryReadable(page, chunk)) {
+void ScanRdataForHeliVtablesBody(
+    const ru::mem::ReadableRangeCache* cache,
+    DiscoveredHeliVtables* out) noexcept {
+    for (uintptr_t slotAddr = kRdataBegin;
+         ru::mem::IsRangeWithin(slotAddr, 2 * sizeof(uintptr_t), kRdataBegin, kRdataEnd);
+         slotAddr += sizeof(uintptr_t)) {
+        if (!cache->IsReadable(slotAddr, 2 * sizeof(uintptr_t))) {
             continue;
         }
 
-        for (uintptr_t slotAddr = page; slotAddr + sizeof(uintptr_t) <= page + chunk; slotAddr += sizeof(uintptr_t)) {
-            const uintptr_t fn0 = *reinterpret_cast<const uintptr_t*>(slotAddr);
-            if (!IsTextCodeAddr(fn0)) {
-                continue;
-            }
+        const uintptr_t fn0 = *reinterpret_cast<const uintptr_t*>(slotAddr);
+        const uintptr_t fn1 = *reinterpret_cast<const uintptr_t*>(slotAddr + sizeof(uintptr_t));
+        if (!IsTextCodeAddr(fn0) || !IsTextCodeAddr(fn1)) {
+            continue;
+        }
 
-            // Vtable[1] must also be an executable code pointer to filter out stray references.
-            if (slotAddr + 2 * sizeof(uintptr_t) <= kRdataEnd &&
-                ru::mem::IsMemoryReadable(slotAddr + sizeof(uintptr_t), sizeof(uintptr_t))) {
-                const uintptr_t fn1 = *reinterpret_cast<const uintptr_t*>(slotAddr + sizeof(uintptr_t));
-                if (!IsTextCodeAddr(fn1)) {
-                    continue;
-                }
-            }
+        const fb::TypeInfo* ti = TryResolveGetTypeLeaf(*cache, fn0);
+        if (ti == nullptr) {
+            continue;
+        }
 
-            const fb::TypeInfo* ti = TryResolveGetTypeLeaf(fn0);
-            if (ti == nullptr) {
-                continue;
-            }
+        const char* name = ti->getName();
+        if (name == nullptr) {
+            continue;
+        }
 
-            const char* name = ti->getName();
-            if (name == nullptr) {
-                continue;
-            }
+        if (out->projectileEntityVtable == 0 &&
+            std::strncmp(name, "ClientVehicleWeaponProjectileEntity", 64) == 0) {
+            out->projectileEntityVtable = slotAddr;
+        } else if (out->attackHeliEntityVtable == 0 &&
+                   std::strncmp(name, "ClientAttackHeliEntity", 64) == 0) {
+            out->attackHeliEntityVtable = slotAddr;
+        }
 
-            // Only record the primary vtable (first vtable whose slot[0] returns this TypeInfo).
-            if (out.projectileEntityVtable == 0 &&
-                std::strncmp(name, "ClientVehicleWeaponProjectileEntity", 64) == 0) {
-                out.projectileEntityVtable = slotAddr;
-            } else if (out.attackHeliEntityVtable == 0 &&
-                       std::strncmp(name, "ClientAttackHeliEntity", 64) == 0) {
-                out.attackHeliEntityVtable = slotAddr;
-            }
-
-            if (out.projectileEntityVtable != 0 && out.attackHeliEntityVtable != 0) {
-                return out;
-            }
+        if (out->projectileEntityVtable != 0 && out->attackHeliEntityVtable != 0) {
+            return;
         }
     }
+}
 
+bool ScanRdataForHeliVtablesSeh(
+    const ru::mem::ReadableRangeCache* cache,
+    DiscoveredHeliVtables* out) noexcept {
+    __try {
+        ScanRdataForHeliVtablesBody(cache, out);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+DiscoveredHeliVtables ScanRdataForHeliVtables() {
+    DiscoveredHeliVtables out{};
+    ru::mem::ReadableRangeCache cache;
+    cache.Build(0x140000000ULL, 0x1420BD000ULL);
+    if (!ScanRdataForHeliVtablesSeh(&cache, &out)) {
+        ru::log::Warn("HelicopterInterpolation: SEH caught exception during .rdata vtable scan.");
+    }
     return out;
 }
 

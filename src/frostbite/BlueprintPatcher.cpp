@@ -8,7 +8,9 @@
 
 #include <windows.h>
 #include <winnt.h>
+#pragma warning(push, 0)
 #include <safetyhook.hpp>
+#pragma warning(pop)
 
 #include <algorithm>
 #include <atomic>
@@ -22,8 +24,8 @@ namespace ru::fb_patch {
 namespace {
 
 // NFS14.exe v1.4.0.0 x64 section virtual address bounds (ImageBase = 0x140000000).
-// Both .text and ctr hold executable functions (including ITypedObject::getType thunks).
 constexpr uintptr_t kExeBase       = 0x140000000ULL;
+constexpr uintptr_t kExeScanEnd    = 0x1420BD000ULL;
 constexpr uintptr_t kCodeStart     = 0x140001000ULL;
 constexpr uintptr_t kCodeEnd       = 0x1413A961CULL; // End of .text + ctr
 constexpr uintptr_t kRdataStart    = 0x1413AA000ULL;
@@ -43,9 +45,9 @@ constexpr uintptr_t kEntityBusDtorEnd     = 0x1402354C0ULL;
 constexpr uintptr_t kEntityBusVtableStart = 0x14141C200ULL;
 constexpr uintptr_t kEntityBusVtableEnd   = 0x14141C920ULL;
 
-// Verified Frostbite 3 EntityFactory / EntityBus entry points in NFS14.exe.
-constexpr uintptr_t kAddrEntityFactoryInternalCreate     = 0x14020EA20ULL;
-constexpr uintptr_t kAddrEntityBusCreateFieldOverride    = 0x14023FC00ULL;
+// Verified Frostbite 3 EntityFactory / EntityBus entry points in NFS14.exe (.pdata verified).
+constexpr uintptr_t kAddrEntityFactoryInternalCreate  = 0x14020EA20ULL;
+constexpr uintptr_t kAddrEntityBusCreateFieldOverride = 0x14023FC00ULL;
 
 // Frostbite 32-bit FNV-1 field hashes for Schematics PropertyConnection rewiring.
 constexpr fb::s32 kField_RaceVehicleTransform  = static_cast<fb::s32>(0x054E3844u);
@@ -60,13 +62,18 @@ constexpr fb::s32 kField_InterpolatedTransform = static_cast<fb::s32>(0xDCAE85AA
 constexpr fb::s32 kField_InterpolatedRpm       = static_cast<fb::s32>(0x1DD6F529u);
 constexpr fb::s32 kField_InterpolatedOut       = static_cast<fb::s32>(0x1DD6C2C8u);
 
-// Immutable reflection lookup tables populated once during InstallBlueprintPatcher().
+// Immutable reflection lookup tables populated once via EnsureCatalogReady() (with bounded early-boot retry).
+SRWLOCK g_catalogLock = SRWLOCK_INIT;
+int g_catalogAttempts = 0;
+std::atomic<bool> g_catalogValid{false};
 std::unordered_map<uintptr_t, const fb::ClassInfo*> g_vtableToClassInfo;
 std::unordered_map<uintptr_t, const fb::ClassInfo*> g_dataBusVtables;
 std::unordered_map<uintptr_t, const fb::ClassInfo*> g_refObjVtables;
 
-size_t g_propConnOffset        = 0x18; // DataBusData::m_propertyConnections
-size_t g_refObjBlueprintOffset = 0x60; // ReferenceObjectData::m_blueprint
+// Live-verified defaults in NFS14.exe v1.4.0.0:
+// DataBusData::PropertyConnections = +0x18, ReferenceObjectData::Blueprint = +0x18.
+size_t g_propConnOffset        = 0x18;
+size_t g_refObjBlueprintOffset = 0x18;
 bool   g_enableRuleA           = false;
 bool   g_enableRuleBC          = false;
 
@@ -81,18 +88,18 @@ SafetyHookMid g_entityFactoryCreateHook{};
 SafetyHookMid g_fieldOverrideHook{};
 std::atomic<bool> g_installed{false};
 
-bool IsInTypeInfoRange(uintptr_t addr, size_t sz = sizeof(fb::ClassInfo)) {
-    return (addr >= kTypeInfoStart && addr + sz <= kTypeInfoEnd) ||
-           (addr >= kDataStart && addr + sz <= kDataEnd);
+bool IsInTypeInfoRange(uintptr_t addr, size_t sz = sizeof(fb::ClassInfo)) noexcept {
+    return mem::IsRangeWithin(addr, sz, kTypeInfoStart, kTypeInfoEnd) ||
+           mem::IsRangeWithin(addr, sz, kDataStart, kDataEnd);
 }
 
-bool IsValidRdataIdentifier(const char* str) {
+bool IsValidRdataIdentifier(const mem::ReadableRangeCache& cache, const char* str) noexcept {
     const auto addr = reinterpret_cast<uintptr_t>(str);
-    if (addr < kRdataStart || addr + 2 >= kRdataEnd) {
+    if (!mem::IsRangeWithin(addr, 2, kRdataStart, kRdataEnd)) {
         return false;
     }
     const size_t maxLen = std::min<size_t>(128, kRdataEnd - addr);
-    if (str[0] == '\0') {
+    if (!cache.IsReadable(addr, maxLen) || str[0] == '\0') {
         return false;
     }
     for (size_t i = 0; i < maxLen; ++i) {
@@ -107,25 +114,39 @@ bool IsValidRdataIdentifier(const char* str) {
     return false;
 }
 
-const char* SafeGetClassName(const fb::ClassInfo* ci) {
+const char* SafeGetClassNameCached(const mem::ReadableRangeCache& cache, const fb::ClassInfo* ci) noexcept {
     const auto ciAddr = reinterpret_cast<uintptr_t>(ci);
-    if (!IsInTypeInfoRange(ciAddr)) {
+    if (!IsInTypeInfoRange(ciAddr, sizeof(fb::ClassInfo)) ||
+        !cache.IsReadable(ciAddr, sizeof(fb::ClassInfo))) {
         return nullptr;
     }
     const fb::ClassInfoData* infoData = ci->getClassInfoData();
     const auto infoAddr = reinterpret_cast<uintptr_t>(infoData);
-    if (!IsInTypeInfoRange(infoAddr, sizeof(fb::ClassInfoData)) &&
-        !(infoAddr >= kRdataStart && infoAddr + sizeof(fb::ClassInfoData) <= kRdataEnd)) {
+    const bool validData =
+        IsInTypeInfoRange(infoAddr, sizeof(fb::ClassInfoData)) ||
+        mem::IsRangeWithin(infoAddr, sizeof(fb::ClassInfoData), kRdataStart, kRdataEnd);
+    if (!validData || !cache.IsReadable(infoAddr, sizeof(fb::ClassInfoData))) {
         return nullptr;
     }
     const char* name = infoData->basicInfo.name;
-    return IsValidRdataIdentifier(name) ? name : nullptr;
+    return IsValidRdataIdentifier(cache, name) ? name : nullptr;
 }
 
-bool IsClassDerivedFrom(const fb::ClassInfo* ci, const char* targetBaseName) {
+const char* SafeGetClassNameRuntime(const fb::ClassInfo* ci) noexcept {
+    if (!ci) {
+        return nullptr;
+    }
+    const fb::ClassInfoData* infoData = ci->getClassInfoData();
+    return infoData ? infoData->basicInfo.name : nullptr;
+}
+
+bool IsClassDerivedFrom(
+    const mem::ReadableRangeCache& cache,
+    const fb::ClassInfo* ci,
+    const char* targetBaseName) noexcept {
     const fb::ClassInfo* cur = ci;
     for (int depth = 0; depth < 32 && cur != nullptr; ++depth) {
-        const char* name = SafeGetClassName(cur);
+        const char* name = SafeGetClassNameCached(cache, cur);
         if (!name) {
             return false;
         }
@@ -144,10 +165,14 @@ bool IsClassDerivedFrom(const fb::ClassInfo* ci, const char* targetBaseName) {
     return false;
 }
 
-bool FindFieldOffset(const fb::ClassInfo* ci, const char* fieldName, size_t& outOffset) {
+bool FindFieldOffset(
+    const mem::ReadableRangeCache& cache,
+    const fb::ClassInfo* ci,
+    const char* fieldName,
+    size_t& outOffset) noexcept {
     const fb::ClassInfo* cur = ci;
     for (int depth = 0; depth < 32 && cur != nullptr; ++depth) {
-        if (!SafeGetClassName(cur)) {
+        if (!SafeGetClassNameCached(cache, cur)) {
             break;
         }
         const fb::ClassInfoData* data = cur->getClassInfoData();
@@ -157,13 +182,13 @@ bool FindFieldOffset(const fb::ClassInfo* ci, const char* fieldName, size_t& out
         if (count > 0 && fields != nullptr) {
             const size_t byteSpan = static_cast<size_t>(count) * sizeof(fb::FieldInfoData);
             const bool inKnownSection =
-                (fieldsAddr >= kFieldInfStart && fieldsAddr + byteSpan <= kFieldInfEnd) ||
-                (fieldsAddr >= kTypeInfoStart && fieldsAddr + byteSpan <= kTypeInfoEnd) ||
-                (fieldsAddr >= kRdataStart && fieldsAddr + byteSpan <= kRdataEnd);
-            if (inKnownSection || mem::IsMemoryReadable(fieldsAddr, byteSpan)) {
+                mem::IsRangeWithin(fieldsAddr, byteSpan, kFieldInfStart, kFieldInfEnd) ||
+                mem::IsRangeWithin(fieldsAddr, byteSpan, kTypeInfoStart, kTypeInfoEnd) ||
+                mem::IsRangeWithin(fieldsAddr, byteSpan, kRdataStart, kRdataEnd);
+            if (inKnownSection && cache.IsReadable(fieldsAddr, byteSpan)) {
                 for (fb::u8 i = 0; i < count; ++i) {
                     const char* fname = fields[i].name;
-                    if (IsValidRdataIdentifier(fname) && std::strcmp(fname, fieldName) == 0) {
+                    if (IsValidRdataIdentifier(cache, fname) && std::strcmp(fname, fieldName) == 0) {
                         outOffset = static_cast<size_t>(fields[i].fieldOffset);
                         return true;
                     }
@@ -179,16 +204,18 @@ bool FindFieldOffset(const fb::ClassInfo* ci, const char* fieldName, size_t& out
     return false;
 }
 
-// Resolves ITypedObject::getType() prologue (`lea rax, [rip + disp32]; ret`) to ClassInfo*.
-const fb::ClassInfo* ResolveGetTypeThunk(uintptr_t fnAddr) {
-    if (fnAddr < kCodeStart || fnAddr + 8 > kCodeEnd) {
+// Overflow-safe & readability-verified ITypedObject::getType() leaf thunk resolver.
+const fb::ClassInfo* ResolveGetTypeThunk(
+    const mem::ReadableRangeCache& cache,
+    uintptr_t fnAddr) noexcept {
+    if (!mem::IsRangeWithin(fnAddr, 8, kCodeStart, kCodeEnd) || !cache.IsReadable(fnAddr, 8)) {
         return nullptr;
     }
     const auto* code = reinterpret_cast<const uint8_t*>(fnAddr);
     if (code[0] == 0xE9) {
         const int32_t jmpDisp = *reinterpret_cast<const int32_t*>(code + 1);
         fnAddr = static_cast<uintptr_t>(static_cast<intptr_t>(fnAddr + 5) + jmpDisp);
-        if (fnAddr < kCodeStart || fnAddr + 8 > kCodeEnd) {
+        if (!mem::IsRangeWithin(fnAddr, 8, kCodeStart, kCodeEnd) || !cache.IsReadable(fnAddr, 8)) {
             return nullptr;
         }
         code = reinterpret_cast<const uint8_t*>(fnAddr);
@@ -198,36 +225,60 @@ const fb::ClassInfo* ResolveGetTypeThunk(uintptr_t fnAddr) {
         const int32_t disp = *reinterpret_cast<const int32_t*>(code + 3);
         const uintptr_t tiAddr = static_cast<uintptr_t>(static_cast<intptr_t>(fnAddr + 7) + disp);
         const auto* ci = reinterpret_cast<const fb::ClassInfo*>(tiAddr);
-        if (SafeGetClassName(ci) != nullptr) {
+        if (SafeGetClassNameCached(cache, ci) != nullptr) {
             return ci;
         }
     }
     return nullptr;
 }
 
-void BuildReflectionCatalog() {
-    if (!mem::IsMemoryReadable(kRdataStart, kRdataEnd - kRdataStart) ||
-        !mem::IsMemoryReadable(kCodeStart, 0x1000)) {
-        log::Warn("BlueprintPatcher: .rdata/.text sections not readable during catalog scan.");
-        return;
-    }
-
-    g_vtableToClassInfo.reserve(4096);
+void BuildReflectionCatalogImpl(const mem::ReadableRangeCache& cache) {
+    g_vtableToClassInfo.reserve(4600);
     const fb::ClassInfo* dataBusClass = nullptr;
     const fb::ClassInfo* refObjClass  = nullptr;
 
-    for (uintptr_t vt = kRdataStart; vt + sizeof(uintptr_t) <= kRdataEnd; vt += sizeof(uintptr_t)) {
-        const uintptr_t slot0 = *reinterpret_cast<const uintptr_t*>(vt);
-        if (slot0 < kCodeStart || slot0 + 8 > kCodeEnd) {
+    // 1. Primary source: walk ClassInfo entries in typeinfo and extract m_defaultInstance->__vftable.
+    for (uintptr_t addr = kTypeInfoStart;
+         mem::IsRangeWithin(addr, sizeof(fb::ClassInfo), kTypeInfoStart, kTypeInfoEnd);
+         addr += alignof(void*)) {
+        const auto* ci = reinterpret_cast<const fb::ClassInfo*>(addr);
+        const char* cname = SafeGetClassNameCached(cache, ci);
+        if (!cname) {
             continue;
         }
-        const fb::ClassInfo* ci = ResolveGetTypeThunk(slot0);
+
+        if (!dataBusClass && std::strcmp(cname, "DataBusData") == 0) {
+            dataBusClass = ci;
+        } else if (!refObjClass && std::strcmp(cname, "ReferenceObjectData") == 0) {
+            refObjClass = ci;
+        }
+
+        const auto defInstAddr = reinterpret_cast<uintptr_t>(ci->getDefaultInstance());
+        if (defInstAddr >= 0x10000ULL && defInstAddr <= 0x00007FFFFFFEFFFFULL &&
+            mem::IsMemoryReadable(defInstAddr, sizeof(uintptr_t))) {
+            const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(defInstAddr);
+            if (mem::IsRangeWithin(vt, sizeof(uintptr_t), kRdataStart, kRdataEnd) &&
+                cache.IsReadable(vt, sizeof(uintptr_t))) {
+                g_vtableToClassInfo.emplace(vt, ci);
+            }
+        }
+    }
+
+    // 2. Secondary source: overflow-safe scan of .rdata ITypedObject::getType() leaf thunks.
+    for (uintptr_t vt = kRdataStart;
+         mem::IsRangeWithin(vt, sizeof(uintptr_t), kRdataStart, kRdataEnd);
+         vt += sizeof(uintptr_t)) {
+        if (!cache.IsReadable(vt, sizeof(uintptr_t))) {
+            continue;
+        }
+        const uintptr_t slot0 = *reinterpret_cast<const uintptr_t*>(vt);
+        const fb::ClassInfo* ci = ResolveGetTypeThunk(cache, slot0);
         if (!ci) {
             continue;
         }
         g_vtableToClassInfo.emplace(vt, ci);
 
-        const char* cname = SafeGetClassName(ci);
+        const char* cname = SafeGetClassNameCached(cache, ci);
         if (cname) {
             if (!dataBusClass && std::strcmp(cname, "DataBusData") == 0) {
                 dataBusClass = ci;
@@ -238,49 +289,69 @@ void BuildReflectionCatalog() {
     }
 
     for (const auto& [vt, ci] : g_vtableToClassInfo) {
-        if (IsClassDerivedFrom(ci, "DataBusData")) {
+        if (IsClassDerivedFrom(cache, ci, "DataBusData")) {
             g_dataBusVtables.emplace(vt, ci);
-            if (!dataBusClass && std::strcmp(SafeGetClassName(ci), "DataBusData") == 0) {
-                dataBusClass = ci;
-            }
-        } else if (IsClassDerivedFrom(ci, "ReferenceObjectData")) {
+        } else if (IsClassDerivedFrom(cache, ci, "ReferenceObjectData")) {
             g_refObjVtables.emplace(vt, ci);
-            if (!refObjClass && std::strcmp(SafeGetClassName(ci), "ReferenceObjectData") == 0) {
-                refObjClass = ci;
-            }
-        }
-    }
-
-    // Fallback: locate base ClassInfo via superclass chain of any derived class if abstract base had no vtable.
-    if (!dataBusClass && !g_dataBusVtables.empty()) {
-        const fb::ClassInfo* cur = g_dataBusVtables.begin()->second;
-        while (cur && SafeGetClassName(cur)) {
-            if (std::strcmp(SafeGetClassName(cur), "DataBusData") == 0) {
-                dataBusClass = cur;
-                break;
-            }
-            cur = cur->getSuperClass();
-        }
-    }
-    if (!refObjClass && !g_refObjVtables.empty()) {
-        const fb::ClassInfo* cur = g_refObjVtables.begin()->second;
-        while (cur && SafeGetClassName(cur)) {
-            if (std::strcmp(SafeGetClassName(cur), "ReferenceObjectData") == 0) {
-                refObjClass = cur;
-                break;
-            }
-            cur = cur->getSuperClass();
         }
     }
 
     size_t resolvedOffset = 0;
-    if (dataBusClass && FindFieldOffset(dataBusClass, "PropertyConnections", resolvedOffset) &&
+    if (dataBusClass && FindFieldOffset(cache, dataBusClass, "PropertyConnections", resolvedOffset) &&
         resolvedOffset >= 0x10 && resolvedOffset <= 0x80) {
         g_propConnOffset = resolvedOffset;
     }
-    if (refObjClass && FindFieldOffset(refObjClass, "Blueprint", resolvedOffset) &&
+    if (refObjClass && FindFieldOffset(cache, refObjClass, "Blueprint", resolvedOffset) &&
         resolvedOffset >= 0x10 && resolvedOffset <= 0x100) {
         g_refObjBlueprintOffset = resolvedOffset;
+    }
+}
+
+bool BuildReflectionCatalogSeh(const mem::ReadableRangeCache* cache) {
+    __try {
+        BuildReflectionCatalogImpl(*cache);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void EnsureCatalogReady() {
+    if (g_catalogValid.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    AcquireSRWLockExclusive(&g_catalogLock);
+    if (g_catalogValid.load(std::memory_order_relaxed) || g_catalogAttempts >= 4) {
+        ReleaseSRWLockExclusive(&g_catalogLock);
+        return;
+    }
+    ++g_catalogAttempts;
+
+    g_vtableToClassInfo.clear();
+    g_dataBusVtables.clear();
+    g_refObjVtables.clear();
+
+    mem::ReadableRangeCache cache;
+    cache.Build(kExeBase, kExeScanEnd);
+
+    if (!BuildReflectionCatalogSeh(&cache)) {
+        g_vtableToClassInfo.clear();
+        g_dataBusVtables.clear();
+        g_refObjVtables.clear();
+        log::Warn("BlueprintPatcher: SEH caught exception during reflection catalog build (attempt %d/4).", g_catalogAttempts);
+        ReleaseSRWLockExclusive(&g_catalogLock);
+        return;
+    }
+
+    if (g_vtableToClassInfo.empty() || g_dataBusVtables.empty()) {
+        log::Warn("BlueprintPatcher: reflection catalog not ready yet (%zu vtables, %zu DataBusData; attempt %d/4).",
+                  g_vtableToClassInfo.size(), g_dataBusVtables.size(), g_catalogAttempts);
+        g_vtableToClassInfo.clear();
+        g_dataBusVtables.clear();
+        g_refObjVtables.clear();
+        ReleaseSRWLockExclusive(&g_catalogLock);
+        return;
     }
 
     log::Info(
@@ -291,10 +362,13 @@ void BuildReflectionCatalog() {
         g_refObjVtables.size(),
         g_propConnOffset,
         g_refObjBlueprintOffset);
+
+    g_catalogValid.store(true, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_catalogLock);
 }
 
 // Fast zero-syscall rejection of nulls, unaligned ints, code/rdata addresses, and thread stack pointers.
-__forceinline bool IsPlausibleInstanceAddr(uintptr_t addr) {
+__forceinline bool IsPlausibleInstanceAddr(uintptr_t addr) noexcept {
     if (addr < 0x100000ULL || addr > 0x00007FFFFFFEFFFFULL || (addr & 0x7ULL) != 0) {
         return false;
     }
@@ -318,11 +392,11 @@ const char* TryGetObjectTypeName(const void* obj) {
         return nullptr;
     }
     const uintptr_t vft = *reinterpret_cast<const uintptr_t*>(addr);
-    if (vft < kRdataStart || vft + sizeof(uintptr_t) > kRdataEnd) {
+    if (!mem::IsRangeWithin(vft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
         return nullptr;
     }
     const auto it = g_vtableToClassInfo.find(vft);
-    return (it != g_vtableToClassInfo.end()) ? SafeGetClassName(it->second) : nullptr;
+    return (it != g_vtableToClassInfo.end()) ? SafeGetClassNameRuntime(it->second) : nullptr;
 }
 
 const char* TryGetAssetName(uintptr_t busAddr) {
@@ -336,6 +410,9 @@ const char* TryGetAssetName(uintptr_t busAddr) {
     }
     const auto* chars = reinterpret_cast<const char*>(strPtr);
     for (size_t i = 0; i < 160; ++i) {
+        if (!mem::IsMemoryReadable(strPtr + i, 1)) {
+            return "<unnamed>";
+        }
         const unsigned char c = static_cast<unsigned char>(chars[i]);
         if (c == '\0') {
             return (i > 0) ? chars : "<unnamed>";
@@ -351,8 +428,9 @@ void WriteInt32Safe(fb::s32* target, fb::s32 newValue) {
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery(target, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT) {
         const DWORD prot = mbi.Protect & 0xFF;
-        if (prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
-            prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY) {
+        if ((mbi.Protect & PAGE_GUARD) == 0 &&
+            (prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
+             prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY)) {
             *target = newValue;
             return;
         }
@@ -367,7 +445,6 @@ void PatchDataBusIfNeeded(uintptr_t busAddr) {
 
     const void* busKey = reinterpret_cast<const void*>(busAddr);
 
-    // Fast path: shared lock lookup for already-processed DataBusData instances.
     AcquireSRWLockShared(&g_stateLock);
     const bool alreadySeen = g_visitedBuses.contains(busKey);
     ReleaseSRWLockShared(&g_stateLock);
@@ -379,7 +456,8 @@ void PatchDataBusIfNeeded(uintptr_t busAddr) {
         return;
     }
     const uintptr_t vft = *reinterpret_cast<const uintptr_t*>(busAddr);
-    if (vft < kRdataStart || vft + sizeof(uintptr_t) > kRdataEnd || !g_dataBusVtables.contains(vft)) {
+    if (!mem::IsRangeWithin(vft, sizeof(uintptr_t), kRdataStart, kRdataEnd) ||
+        !g_dataBusVtables.contains(vft)) {
         return;
     }
 
@@ -394,7 +472,7 @@ void PatchDataBusIfNeeded(uintptr_t busAddr) {
     const auto connsAddr = reinterpret_cast<uintptr_t>(conns);
     size_t patchedCount = 0;
 
-    if (conns != nullptr && connsAddr >= 0x10000ULL &&
+    if (conns != nullptr && connsAddr >= 0x10000ULL && connsAddr <= 0x00007FFFFFFEFFFFULL &&
         mem::IsMemoryReadable(connsAddr - sizeof(fb::s32), sizeof(fb::s32))) {
         const fb::s32 count = *(reinterpret_cast<const fb::s32*>(conns) - 1);
         if (count > 0 && count <= 4096) {
@@ -408,7 +486,6 @@ void PatchDataBusIfNeeded(uintptr_t busAddr) {
                     }
 
                     // Rule A: RaceVehicleComponentProxyData -> InterpolatedTransform & InterpolatedRpm
-                    // (SharedRaceVehicleAudio, SirenAudio, CollectiblesOffCarLogic, CopHUD, RacerHUD)
                     if (g_enableRuleA && std::strcmp(srcType, "RaceVehicleComponentProxyData") == 0) {
                         if (conn.sourceFieldId == kField_RaceVehicleTransform) {
                             WriteInt32Safe(&conn.sourceFieldId, kField_InterpolatedTransform);
@@ -419,7 +496,6 @@ void PatchDataBusIfNeeded(uintptr_t busAddr) {
                         }
                     }
                     // Rule B: VehicleWeaponEntityData -> InterpolatedTransform ONLY when targeting WeaponTransform
-                    // (EMPWeapon & EMPRacerWeapon — leaves TargetingEntityData & v1.4 patch nodes untouched!)
                     else if (g_enableRuleBC &&
                              std::strcmp(srcType, "VehicleWeaponEntityData") == 0 &&
                              conn.targetFieldId == kField_WeaponTransform) {
@@ -429,7 +505,6 @@ void PatchDataBusIfNeeded(uintptr_t busAddr) {
                         }
                     }
                     // Rule C: TransformMultiplierEntityData -> InterpolatedOut when targeting TargetTransform / BlueprintTransform
-                    // (TargetReticule — replaces the 0xBADBADAF trans.z Frosty hack!)
                     else if (g_enableRuleBC &&
                              std::strcmp(srcType, "TransformMultiplierEntityData") == 0 &&
                              (conn.targetFieldId == kField_TargetTransform ||
@@ -439,7 +514,6 @@ void PatchDataBusIfNeeded(uintptr_t busAddr) {
                             g_interpolatedMultipliers.insert(conn.source);
                             ++patchedCount;
                         } else if (conn.sourceFieldId == kField_InterpolatedOut) {
-                            // Idempotent support if user also loaded a pre-patched Frosty bundle.
                             g_interpolatedMultipliers.insert(conn.source);
                         }
                     }
@@ -462,7 +536,7 @@ void InspectCandidatePtr(uintptr_t candidate) {
     }
 
     const uintptr_t vft = *reinterpret_cast<const uintptr_t*>(candidate);
-    if (vft < kRdataStart || vft + sizeof(uintptr_t) > kRdataEnd) {
+    if (!mem::IsRangeWithin(vft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
         return;
     }
 
@@ -492,12 +566,17 @@ void ScanEntityBusObjectForDataBus(uintptr_t entityBusAddr) {
 }
 
 void OnEntityBusConstructorEntry(SafetyHookContext& ctx) {
+    EnsureCatalogReady();
+    if (!g_catalogValid.load(std::memory_order_acquire)) {
+        return;
+    }
+
     InspectCandidatePtr(ctx.rcx);
     InspectCandidatePtr(ctx.rdx);
     InspectCandidatePtr(ctx.r8);
     InspectCandidatePtr(ctx.r9);
 
-    if (ctx.rsp != 0 && mem::IsMemoryReadable(ctx.rsp + 0x28, 0x28)) {
+    if (ctx.rsp >= 0x10000ULL && ctx.rsp <= 0x00007FFFFFFEFFFFULL && mem::IsMemoryReadable(ctx.rsp + 0x28, 0x28)) {
         for (size_t off = 0x28; off <= 0x48; off += sizeof(uintptr_t)) {
             InspectCandidatePtr(*reinterpret_cast<const uintptr_t*>(ctx.rsp + off));
         }
@@ -505,9 +584,13 @@ void OnEntityBusConstructorEntry(SafetyHookContext& ctx) {
 }
 
 void OnEntityFactoryInternalCreate(SafetyHookContext& ctx) {
-    // rcx = EntityFactoryParams*
+    EnsureCatalogReady();
+    if (!g_catalogValid.load(std::memory_order_acquire)) {
+        return;
+    }
+
     const uintptr_t paramsAddr = ctx.rcx;
-    if (!mem::IsMemoryReadable(paramsAddr, sizeof(fb::EntityFactoryParams))) {
+    if (!IsPlausibleInstanceAddr(paramsAddr) || !mem::IsMemoryReadable(paramsAddr, sizeof(fb::EntityFactoryParams))) {
         return;
     }
     const auto* params = reinterpret_cast<const fb::EntityFactoryParams*>(paramsAddr);
@@ -520,21 +603,23 @@ void OnEntityFactoryInternalCreate(SafetyHookContext& ctx) {
 }
 
 void OnEntityBusCreateFieldOverride(SafetyHookContext& ctx) {
-    // rcx = EntityBus*, r8 = DataContainer*
+    EnsureCatalogReady();
+    if (!g_catalogValid.load(std::memory_order_acquire)) {
+        return;
+    }
+
     ScanEntityBusObjectForDataBus(ctx.rcx);
 }
 
-void InstallEntityBusConstructorHooks() {
+void DiscoverEntityBusCtorsBody(std::vector<uintptr_t>* outTargets) noexcept {
     if (!mem::IsMemoryReadable(kEntityBusTextStart, kEntityBusTextEnd - kEntityBusTextStart)) {
         return;
     }
 
-    std::unordered_set<uintptr_t> discoveredCtors;
     const auto* bytes = reinterpret_cast<const uint8_t*>(kEntityBusTextStart);
     const size_t len = kEntityBusTextEnd - kEntityBusTextStart;
 
     for (size_t i = 0; i + 7 <= len; ++i) {
-        // Match REX.W LEA reg64, [rip + disp32]: (48 | 4C) 8D (mod=00, rm=101)
         const uint8_t rex = bytes[i];
         if ((rex != 0x48 && rex != 0x4C) || bytes[i + 1] != 0x8D || (bytes[i + 2] & 0xC7) != 0x05) {
             continue;
@@ -542,7 +627,7 @@ void InstallEntityBusConstructorHooks() {
         const uintptr_t insnAddr = kEntityBusTextStart + i;
         const int32_t disp = *reinterpret_cast<const int32_t*>(bytes + i + 3);
         const uintptr_t target = static_cast<uintptr_t>(static_cast<intptr_t>(insnAddr + 7) + disp);
-        if (target < kEntityBusVtableStart || target >= kEntityBusVtableEnd) {
+        if (!mem::IsRangeWithin(target, sizeof(uintptr_t), kEntityBusVtableStart, kEntityBusVtableEnd)) {
             continue;
         }
 
@@ -553,13 +638,37 @@ void InstallEntityBusConstructorHooks() {
         }
         const uintptr_t fnStart = imageBase + rf->BeginAddress;
         const uint32_t fnSize = rf->EndAddress - rf->BeginAddress;
-        if (fnSize < 16 || (fnStart >= kEntityBusDtorStart && fnStart <= kEntityBusDtorEnd)) {
+        if (fnSize < 24 || (fnStart >= kEntityBusDtorStart && fnStart <= kEntityBusDtorEnd)) {
             continue;
         }
-        discoveredCtors.insert(fnStart);
+        if (!mem::IsRangeWithin(fnStart, 16, kEntityBusTextStart, kEntityBusTextEnd)) {
+            continue;
+        }
+        outTargets->push_back(fnStart);
+    }
+}
+
+bool DiscoverEntityBusCtorsSeh(std::vector<uintptr_t>* outTargets) noexcept {
+    __try {
+        DiscoverEntityBusCtorsBody(outTargets);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void InstallEntityBusConstructorHooks() {
+    std::vector<uintptr_t> rawTargets;
+    rawTargets.reserve(32);
+    if (!DiscoverEntityBusCtorsSeh(&rawTargets)) {
+        log::Warn("BlueprintPatcher: SEH caught exception scanning EntityBus constructors.");
+        return;
     }
 
-    for (uintptr_t fnStart : discoveredCtors) {
+    std::sort(rawTargets.begin(), rawTargets.end());
+    rawTargets.erase(std::unique(rawTargets.begin(), rawTargets.end()), rawTargets.end());
+
+    for (uintptr_t fnStart : rawTargets) {
         auto hookRes = SafetyHookMid::create(reinterpret_cast<void*>(fnStart), &OnEntityBusConstructorEntry);
         if (hookRes) {
             g_entityBusCtorHooks.push_back(std::move(*hookRes));
@@ -586,11 +695,9 @@ void InstallBlueprintPatcher() {
         return;
     }
 
-    BuildReflectionCatalog();
-    if (g_vtableToClassInfo.empty() || g_dataBusVtables.empty()) {
-        log::Error("BlueprintPatcher: failed to build Frostbite reflection catalog; blueprint patching inactive.");
-        return;
-    }
+    // Eagerly build the reflection catalog if typeinfo is already constructed (verified safe via
+    // overflow-safe bounds + ReadableRangeCache + SEH); if still early, EnsureCatalogReady() retries lazily.
+    EnsureCatalogReady();
 
     InstallEntityBusConstructorHooks();
 

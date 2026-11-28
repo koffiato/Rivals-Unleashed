@@ -708,15 +708,17 @@ public:
         const char* name;
         MemberInfoFlags flags;
         u16 totalSize;
+        u32 pad0C;
         ModuleInfo* module;
         u8 alignment;
         u8 fieldCount;
-        u8 pad1;
-        u8 pad2;
-        const AttributeSpec* attributes;
+        u8 pad1A;
+        u8 pad1B;
+        u32 pad1C;
     };
     static_assert(offsetof(TypeInfoData, totalSize) == 0x0A, "Wrong TypeInfoData::totalSize offset!");
-    static_assert(sizeof(TypeInfoData) == 0x28, "Wrong TypeInfoData size!");
+    static_assert(offsetof(TypeInfoData, fieldCount) == 0x19, "Wrong TypeInfoData::fieldCount offset!");
+    static_assert(sizeof(TypeInfoData) == 0x20, "Wrong TypeInfoData size!");
 
     u16 getSize() const       { return getTypeInfoData()->totalSize; }
     u8  getFieldCount() const { return getTypeInfoData()->fieldCount; }
@@ -734,15 +736,17 @@ struct ClassInfoData
     void* createFun;
     FieldInfoData* fields;
 };
-static_assert(offsetof(ClassInfoData, superClass) == 0x28, "Wrong ClassInfoData::superClass offset!");
-static_assert(offsetof(ClassInfoData, fields) == 0x38, "Wrong ClassInfoData::fields offset!");
-static_assert(sizeof(ClassInfoData) == 0x40, "Wrong ClassInfoData size!");
+static_assert(offsetof(ClassInfoData, superClass) == 0x20, "Wrong ClassInfoData::superClass offset!");
+static_assert(offsetof(ClassInfoData, createFun) == 0x28, "Wrong ClassInfoData::createFun offset!");
+static_assert(offsetof(ClassInfoData, fields) == 0x30, "Wrong ClassInfoData::fields offset!");
+static_assert(sizeof(ClassInfoData) == 0x38, "Wrong ClassInfoData size!");
 
 class ClassInfo : public TypeInfo
 {
 public:
     const ClassInfoData* getClassInfoData() const { return reinterpret_cast<const ClassInfoData*>(m_infoData); }
     ClassInfo* getSuperClass() const { return m_super; }
+    void* getDefaultInstance() const { return m_defaultInstance; }
 
 private:
     ClassInfo* m_super;

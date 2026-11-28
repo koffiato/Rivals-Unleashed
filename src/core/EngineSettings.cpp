@@ -6,7 +6,6 @@
 #include "frostbite/Types.h"
 
 #include <windows.h>
-#include <MinHook.h>
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
 #pragma warning(pop)
@@ -20,32 +19,38 @@
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <vector>
 
 namespace ru::engine {
 namespace {
 
 // Verified IAT slots in NFS14.exe v1.4.0.0 x64 (.rdata):
-// - MSVCR110.dll: __getmainargs (0x1413AA670), __set_app_type (0x1413AA678), _initterm_e (0x1413AA6A8)
-// - KERNEL32.dll: GetCommandLineA (0x1413AA1F8)
-// __tmainCRTStartup invokes these on the main thread immediately after Core/Activation64.dll
-// finishes unpacking and exits the Windows Loader Lock, strictly before WinMain / ExecutionContext.
-constexpr uintptr_t kIatMsvcrGetMainArgs  = 0x1413AA670ULL;
-constexpr uintptr_t kIatMsvcrSetAppType   = 0x1413AA678ULL;
-constexpr uintptr_t kIatMsvcrInitTermE    = 0x1413AA6A8ULL;
-constexpr uintptr_t kIatKernelGetCmdLineA = 0x1413AA1F8ULL;
+// - MSVCR110.dll: __getmainargs (0x1413AA670), _initterm (0x1413AA6B0)
+// - KERNEL32.dll: GetCommandLineA (0x1413AA1F8 — called by Frostbite's Main Engine Thread
+//   at 0x1401475C4 after CRT _initterm has constructed all TypeInfo/ClassInfo instances and
+//   immediately before fb::ExecutionContext @ 0x14016860D).
+constexpr uintptr_t kIatMsvcrGetMainArgs   = 0x1413AA670ULL;
+constexpr uintptr_t kIatMsvcrInitTerm      = 0x1413AA6B0ULL;
+constexpr uintptr_t kIatKernelGetCmdLineA  = 0x1413AA1F8ULL;
 constexpr uintptr_t kExecutionContextMidAddr = 0x14016860DULL;
 
-// Frostbite 3 SettingsManager singleton & lookup routine in NFS14.exe v1.4.0.0 x64:
+// Frostbite 3 SettingsManager singleton & leaf lookup routine in NFS14.exe v1.4.0.0 x64:
+// NOTE: 0x14016FAC0 is a leaf function (no .pdata entry), so we NEVER inline-hook it with MinHook;
+// instead we invoke it directly once Frostbite has initialized ClientSettings (*0x141A4A8D0 != 0).
 constexpr uintptr_t kSettingsManagerSingleton   = 0x141CACD28ULL;
 constexpr uintptr_t kCachedClientSettingsGlobal = 0x141A4A8D0ULL;
-constexpr uintptr_t kClientSettingsClassInfo    = 0x141F717F0ULL;
 constexpr uintptr_t kAddrSettingsGetContainer   = 0x14016FAC0ULL;
 
-// NFS14.exe section bounds for safe TypeInfo / ClassInfo reflection:
-constexpr uintptr_t kCodeStart     = 0x140001000ULL;
-constexpr uintptr_t kCodeEnd       = 0x1413A961CULL;
+// Exact live-verified ClassInfo addresses in NFS14.exe v1.4.0.0 x64 (ImageBase = 0x140000000):
+constexpr uintptr_t kClassInfoAntSettings        = 0x141F317F0ULL;
+constexpr uintptr_t kClassInfoGameRenderSettings = 0x141F49760ULL;
+constexpr uintptr_t kClassInfoGameTimeSettings   = 0x141F6B540ULL;
+constexpr uintptr_t kClassInfoClientSettings     = 0x141F717F0ULL;
+constexpr uintptr_t kClassInfoDxDisplaySettings  = 0x141F8A060ULL;
+
+// NFS14.exe section bounds for overflow-safe reflection validation:
+constexpr uintptr_t kExeScanStart  = 0x140000000ULL;
+constexpr uintptr_t kExeScanEnd    = 0x1420BD000ULL;
 constexpr uintptr_t kRdataStart    = 0x1413AA000ULL;
 constexpr uintptr_t kRdataEnd      = 0x1419F0288ULL;
 constexpr uintptr_t kDataStart     = 0x1419F1000ULL;
@@ -55,20 +60,17 @@ constexpr uintptr_t kTypeInfoEnd   = 0x1420279F8ULL;
 constexpr uintptr_t kFieldInfStart = 0x142028000ULL;
 constexpr uintptr_t kFieldInfEnd   = 0x142092228ULL;
 
-using FnSetAppType      = void(__cdecl*)(int);
 using FnGetMainArgs     = int(__cdecl*)(int*, char***, char***, int, void*);
-using FnInitTermE       = int(__cdecl*)(void*, void*);
+using FnInitTerm        = void(__cdecl*)(void*, void*);
 using FnGetCommandLineA = LPSTR(WINAPI*)();
 using FnGetContainer    = void*(__fastcall*)(uintptr_t settingsMgr, const fb::TypeInfo* typeInfo);
 
 SRWLOCK g_iatHookLock = SRWLOCK_INIT;
-FnSetAppType g_origSetAppType           = nullptr;
 FnGetMainArgs g_origGetMainArgs         = nullptr;
-FnInitTermE g_origInitTermE             = nullptr;
+FnInitTerm g_origInitTerm               = nullptr;
 FnGetCommandLineA g_origGetCommandLineA = nullptr;
-bool g_hookedSetAppType      = false;
 bool g_hookedGetMainArgs     = false;
-bool g_hookedInitTermE       = false;
+bool g_hookedInitTerm        = false;
 bool g_hookedGetCommandLineA = false;
 std::atomic<int> g_armedIatHookCount{0};
 
@@ -82,33 +84,33 @@ std::vector<char*> g_persistedArgv;
 
 std::atomic<float> g_smoothedFrameDelta{1.0f / 60.0f};
 
-// SettingsManager reflection & synchronization state:
+// Verified SettingsManager reflection metadata (resolved lazily once engine is live):
 struct SettingsReflectionCache {
     const fb::ClassInfo* ciGameTimeSettings   = nullptr;
-    size_t offMaxVariableFps                  = 0;
-    size_t offMaxSimFps                       = 0;
-    size_t offForceSimRate                    = 0;
+    size_t offMaxVariableFps                  = 0; // +0x34 (Float32)
+    size_t offMaxSimFps                       = 0; // +0x2C (Float32)
+    size_t offForceSimRate                    = 0; // +0x30 (Uint32)
 
     const fb::ClassInfo* ciClientSettings     = nullptr;
-    size_t offVisualFrameInterp               = 0xCA;
-    size_t offClientVsyncEnable               = 0;
+    size_t offVisualFrameInterp               = 0; // +0xCA (Boolean)
+    size_t offClientVsyncEnable               = 0; // +0xC9 (Boolean)
 
     const fb::ClassInfo* ciAntSettings        = nullptr;
-    size_t offInterpolatePoses                = 0;
-    size_t offForcePoseUpdate                 = 0;
+    size_t offInterpolatePoses                = 0; // +0x47 (Boolean)
+    size_t offForcePoseUpdate                 = 0; // +0x4A (Boolean)
 
     const fb::ClassInfo* ciDxDisplaySettings  = nullptr;
-    size_t offDxVsyncEnable                   = 0;
+    size_t offDxVsyncEnable                   = 0; // +0x72 (Boolean)
 
     const fb::ClassInfo* ciGameRenderSettings = nullptr;
-    size_t offForceVsyncEnable                = 0;
+    size_t offForceVsyncEnable                = 0; // +0x95 (Boolean)
 };
 
 SettingsReflectionCache g_settingsMeta{};
-FnGetContainer g_origGetContainer = nullptr;
+std::once_flag g_resolveMetadataOnce;
+std::atomic<bool> g_metadataValid{false};
 SRWLOCK g_settingsSyncLock = SRWLOCK_INIT;
 std::atomic<bool> g_settingsSyncInstalled{false};
-std::atomic<uintptr_t> g_observedSettingsMgr{0};
 std::atomic<int64_t> g_nextRefreshQpc{0};
 int64_t g_qpcFreq = 0;
 bool g_loggedSimRateBaseline = false;
@@ -148,22 +150,18 @@ bool IsPointerInsideModule(HMODULE mod, const void* ptr) {
         return false;
     }
     const auto addr = reinterpret_cast<uintptr_t>(ptr);
-    return addr >= base && addr < (base + static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage));
+    return mem::IsRangeWithin(addr, 1, base, base + static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage));
 }
 
 void RestoreEarlyIatHooks() {
     AcquireSRWLockExclusive(&g_iatHookLock);
-    if (g_hookedSetAppType && g_origSetAppType) {
-        mem::PatchVtableSlot(kIatMsvcrSetAppType, reinterpret_cast<void*>(g_origSetAppType), nullptr);
-        g_hookedSetAppType = false;
-    }
     if (g_hookedGetMainArgs && g_origGetMainArgs) {
         mem::PatchVtableSlot(kIatMsvcrGetMainArgs, reinterpret_cast<void*>(g_origGetMainArgs), nullptr);
         g_hookedGetMainArgs = false;
     }
-    if (g_hookedInitTermE && g_origInitTermE) {
-        mem::PatchVtableSlot(kIatMsvcrInitTermE, reinterpret_cast<void*>(g_origInitTermE), nullptr);
-        g_hookedInitTermE = false;
+    if (g_hookedInitTerm && g_origInitTerm) {
+        mem::PatchVtableSlot(kIatMsvcrInitTerm, reinterpret_cast<void*>(g_origInitTerm), nullptr);
+        g_hookedInitTerm = false;
     }
     if (g_hookedGetCommandLineA && g_origGetCommandLineA) {
         mem::PatchVtableSlot(kIatKernelGetCmdLineA, reinterpret_cast<void*>(g_origGetCommandLineA), nullptr);
@@ -184,7 +182,7 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
 
     const Config& cfg = Config::Get();
     std::vector<std::string> args;
-    args.reserve(static_cast<size_t>(argcOld) + 16);
+    args.reserve(static_cast<size_t>(argcOld) + 20);
 
     // Preserve argv[0] (executable path)
     args.emplace_back(argvOld[0] ? argvOld[0] : "NFS14.exe");
@@ -213,7 +211,10 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
             low == "-gametime.maxvariablefps" ||
             low == "-client.visualframeinterpolation" ||
             low == "-disable-client-correction" ||
-            (cfg.vsync != -1 && EqualsIgnoreCase(tok, "-RenderDevice.VsyncEnable")) ||
+            (cfg.vsync != -1 && (EqualsIgnoreCase(tok, "-RenderDevice.VSyncEnable") ||
+                                 EqualsIgnoreCase(tok, "-DxDisplay.VSyncEnable") ||
+                                 EqualsIgnoreCase(tok, "-Client.VsyncEnable") ||
+                                 EqualsIgnoreCase(tok, "-GameRender.ForceVSyncEnable"))) ||
             (cfg.fixDriverAnimation && (low == "-ant.interpolateposes" || low == "-ant.forceposeupdate"));
 
         if (managedFlag) {
@@ -239,10 +240,14 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
     args.emplace_back(std::to_string(effectiveMaxFps));
 
     if (cfg.vsync == 0) {
-        args.emplace_back("-RenderDevice.VSyncEnable");
+        args.emplace_back("-DxDisplay.VSyncEnable");
+        args.emplace_back("0");
+        args.emplace_back("-Client.VsyncEnable");
         args.emplace_back("0");
     } else if (cfg.vsync == 1) {
-        args.emplace_back("-RenderDevice.VSyncEnable");
+        args.emplace_back("-DxDisplay.VSyncEnable");
+        args.emplace_back("1");
+        args.emplace_back("-Client.VsyncEnable");
         args.emplace_back("1");
     }
 
@@ -301,13 +306,17 @@ void FireEngineReadyInternal(const char* triggerSource) {
     });
 }
 
-void __cdecl Hooked_SetAppType(int appType) {
-    const FnSetAppType orig = g_origSetAppType;
+void __cdecl Hooked_InitTerm(void* pfbegin, void* pfend) {
+    const FnInitTerm orig = g_origInitTerm;
     if (orig) {
-        orig(appType);
+        orig(pfbegin, pfend);
     }
-    if (!g_engineReadyFired.load(std::memory_order_acquire) && mem::IsExecutableUnpacked()) {
-        FireEngineReadyInternal("MSVCR110!__set_app_type");
+    // Only fire AFTER C++ static initializers (__xc_a..__xc_z in .rdata) have finished running!
+    const auto beginAddr = reinterpret_cast<uintptr_t>(pfbegin);
+    if (!g_engineReadyFired.load(std::memory_order_acquire) &&
+        mem::IsRangeWithin(beginAddr, sizeof(void*), kRdataStart, kRdataEnd) &&
+        mem::IsExecutableUnpacked()) {
+        FireEngineReadyInternal("MSVCR110!_initterm");
     }
 }
 
@@ -317,15 +326,6 @@ int __cdecl Hooked_GetMainArgs(int* argc, char*** argv, char*** env, int doWildC
     }
     const FnGetMainArgs orig = g_origGetMainArgs;
     return orig ? orig(argc, argv, env, doWildCard, startInfo) : 0;
-}
-
-int __cdecl Hooked_InitTermE(void* pfbegin, void* pfend) {
-    const FnInitTermE orig = g_origInitTermE;
-    const int rc = orig ? orig(pfbegin, pfend) : 0;
-    if (!g_engineReadyFired.load(std::memory_order_acquire) && mem::IsExecutableUnpacked()) {
-        FireEngineReadyInternal("MSVCR110!_initterm_e");
-    }
-    return rc;
 }
 
 LPSTR WINAPI Hooked_GetCommandLineA() {
@@ -351,13 +351,13 @@ int TryArmEarlyIatHooks(bool logDiagnostics) {
     int newlyArmed = 0;
     HMODULE hMsvcr = GetModuleHandleW(L"MSVCR110.dll");
     if (hMsvcr) {
-        if (!g_hookedSetAppType && mem::IsMemoryReadable(kIatMsvcrSetAppType, sizeof(void*))) {
-            void* cur = *reinterpret_cast<void* const*>(kIatMsvcrSetAppType);
+        if (!g_hookedInitTerm && mem::IsMemoryReadable(kIatMsvcrInitTerm, sizeof(void*))) {
+            void* cur = *reinterpret_cast<void* const*>(kIatMsvcrInitTerm);
             if (IsPointerInsideModule(hMsvcr, cur)) {
                 void* orig = nullptr;
-                if (mem::PatchVtableSlot(kIatMsvcrSetAppType, reinterpret_cast<void*>(&Hooked_SetAppType), &orig)) {
-                    g_origSetAppType = reinterpret_cast<FnSetAppType>(orig);
-                    g_hookedSetAppType = true;
+                if (mem::PatchVtableSlot(kIatMsvcrInitTerm, reinterpret_cast<void*>(&Hooked_InitTerm), &orig)) {
+                    g_origInitTerm = reinterpret_cast<FnInitTerm>(orig);
+                    g_hookedInitTerm = true;
                     ++newlyArmed;
                 }
             }
@@ -370,18 +370,6 @@ int TryArmEarlyIatHooks(bool logDiagnostics) {
                 if (mem::PatchVtableSlot(kIatMsvcrGetMainArgs, reinterpret_cast<void*>(&Hooked_GetMainArgs), &orig)) {
                     g_origGetMainArgs = reinterpret_cast<FnGetMainArgs>(orig);
                     g_hookedGetMainArgs = true;
-                    ++newlyArmed;
-                }
-            }
-        }
-
-        if (!g_hookedInitTermE && mem::IsMemoryReadable(kIatMsvcrInitTermE, sizeof(void*))) {
-            void* cur = *reinterpret_cast<void* const*>(kIatMsvcrInitTermE);
-            if (IsPointerInsideModule(hMsvcr, cur)) {
-                void* orig = nullptr;
-                if (mem::PatchVtableSlot(kIatMsvcrInitTermE, reinterpret_cast<void*>(&Hooked_InitTermE), &orig)) {
-                    g_origInitTermE = reinterpret_cast<FnInitTermE>(orig);
-                    g_hookedInitTermE = true;
                     ++newlyArmed;
                 }
             }
@@ -402,28 +390,14 @@ int TryArmEarlyIatHooks(bool logDiagnostics) {
     }
 
     const int totalArmed =
-        (g_hookedSetAppType ? 1 : 0) +
+        (g_hookedInitTerm ? 1 : 0) +
         (g_hookedGetMainArgs ? 1 : 0) +
-        (g_hookedInitTermE ? 1 : 0) +
         (g_hookedGetCommandLineA ? 1 : 0);
     g_armedIatHookCount.store(totalArmed, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_iatHookLock);
 
     if (logDiagnostics) {
-        uintptr_t rawSetApp = 0;
-        uintptr_t rawCmdLine = 0;
-        if (mem::IsMemoryReadable(kIatMsvcrSetAppType, sizeof(uintptr_t))) {
-            rawSetApp = *reinterpret_cast<const uintptr_t*>(kIatMsvcrSetAppType);
-        }
-        if (mem::IsMemoryReadable(kIatKernelGetCmdLineA, sizeof(uintptr_t))) {
-            rawCmdLine = *reinterpret_cast<const uintptr_t*>(kIatKernelGetCmdLineA);
-        }
-        log::Info(
-            "Bootstrap: armed %d early IAT hook(s) (MSVCR110=%p, slot[__set_app_type]=0x%llX, slot[GetCommandLineA]=0x%llX).",
-            totalArmed,
-            reinterpret_cast<void*>(hMsvcr),
-            static_cast<unsigned long long>(rawSetApp),
-            static_cast<unsigned long long>(rawCmdLine));
+        log::Info("Bootstrap: armed %d early IAT hook(s).", totalArmed);
     } else if (newlyArmed > 0) {
         log::Info("Bootstrap: armed %d deferred IAT hook(s) (total=%d).", newlyArmed, totalArmed);
     }
@@ -432,10 +406,6 @@ int TryArmEarlyIatHooks(bool logDiagnostics) {
 }
 
 DWORD WINAPI DeferredUnpackWatchdogThread(LPVOID) {
-    // Runs only after OS releases the Loader Lock.
-    // IMPORTANT: When early IAT hooks ARE armed, give the main thread a 2.5s grace window after
-    // unpack detection so __tmainCRTStartup (or DirectInput8Create/D3D11CreateDevice) fires
-    // synchronously without background thread suspension racing Activation64.dll's LoadLibrary loop.
     ULONGLONG unpackDetectedTick = 0;
 
     for (int attempt = 0; attempt < 12000; ++attempt) {
@@ -447,7 +417,7 @@ DWORD WINAPI DeferredUnpackWatchdogThread(LPVOID) {
             return 0;
         }
 
-        if (g_armedIatHookCount.load(std::memory_order_acquire) < 4) {
+        if (g_armedIatHookCount.load(std::memory_order_acquire) < 3) {
             TryArmEarlyIatHooks(false);
         }
 
@@ -474,21 +444,16 @@ DWORD WINAPI DeferredUnpackWatchdogThread(LPVOID) {
 }
 
 // ============================================================================
-// Direct In-Memory fb::SettingsManager Reflection & Synchronization
+// Overflow-Safe & SEH-Guarded Direct fb::SettingsManager Synchronization
 // ============================================================================
 
-bool IsValidTypeInfoAddress(uintptr_t addr, size_t sz = sizeof(fb::ClassInfo)) {
-    return (addr >= kTypeInfoStart && addr + sz <= kTypeInfoEnd) ||
-           (addr >= kDataStart && addr + sz <= kDataEnd);
-}
-
-bool IsValidRdataCString(const char* str) {
+bool IsValidRdataCString(const mem::ReadableRangeCache& cache, const char* str) noexcept {
     const auto addr = reinterpret_cast<uintptr_t>(str);
-    if (addr < kRdataStart || addr + 2 >= kRdataEnd) {
+    if (!mem::IsRangeWithin(addr, 2, kRdataStart, kRdataEnd)) {
         return false;
     }
     const size_t maxLen = std::min<size_t>(128, kRdataEnd - addr);
-    if (str[0] == '\0') {
+    if (!cache.IsReadable(addr, maxLen) || str[0] == '\0') {
         return false;
     }
     for (size_t i = 0; i < maxLen; ++i) {
@@ -503,198 +468,179 @@ bool IsValidRdataCString(const char* str) {
     return false;
 }
 
-const char* SafeGetTypeInfoName(const fb::TypeInfo* ti) {
+const char* SafeGetTypeInfoName(const mem::ReadableRangeCache& cache, const fb::TypeInfo* ti) noexcept {
     const auto tiAddr = reinterpret_cast<uintptr_t>(ti);
-    if (!IsValidTypeInfoAddress(tiAddr, sizeof(fb::TypeInfo))) {
+    const bool inKnownRange =
+        mem::IsRangeWithin(tiAddr, sizeof(fb::TypeInfo), kTypeInfoStart, kTypeInfoEnd) ||
+        mem::IsRangeWithin(tiAddr, sizeof(fb::TypeInfo), kDataStart, kDataEnd);
+    if (!inKnownRange || !cache.IsReadable(tiAddr, sizeof(fb::TypeInfo))) {
         return nullptr;
     }
+
     const fb::TypeInfo::TypeInfoData* data = ti->getTypeInfoData();
     const auto dataAddr = reinterpret_cast<uintptr_t>(data);
-    if (!IsValidTypeInfoAddress(dataAddr, sizeof(fb::TypeInfo::TypeInfoData)) &&
-        !(dataAddr >= kRdataStart && dataAddr + sizeof(fb::TypeInfo::TypeInfoData) <= kRdataEnd)) {
+    const bool validDataRange =
+        mem::IsRangeWithin(dataAddr, sizeof(fb::TypeInfo::TypeInfoData), kTypeInfoStart, kTypeInfoEnd) ||
+        mem::IsRangeWithin(dataAddr, sizeof(fb::TypeInfo::TypeInfoData), kDataStart, kDataEnd) ||
+        mem::IsRangeWithin(dataAddr, sizeof(fb::TypeInfo::TypeInfoData), kRdataStart, kRdataEnd);
+    if (!validDataRange || !cache.IsReadable(dataAddr, sizeof(fb::TypeInfo::TypeInfoData))) {
         return nullptr;
     }
-    return IsValidRdataCString(data->name) ? data->name : nullptr;
+    return IsValidRdataCString(cache, data->name) ? data->name : nullptr;
 }
 
-const char* SafeGetClassInfoName(const fb::ClassInfo* ci) {
+const char* SafeGetClassInfoName(const mem::ReadableRangeCache& cache, const fb::ClassInfo* ci) noexcept {
     const auto ciAddr = reinterpret_cast<uintptr_t>(ci);
-    if (!IsValidTypeInfoAddress(ciAddr, sizeof(fb::ClassInfo))) {
+    if (!mem::IsRangeWithin(ciAddr, sizeof(fb::ClassInfo), kTypeInfoStart, kTypeInfoEnd) ||
+        !cache.IsReadable(ciAddr, sizeof(fb::ClassInfo))) {
         return nullptr;
     }
+
     const fb::ClassInfoData* data = ci->getClassInfoData();
     const auto dataAddr = reinterpret_cast<uintptr_t>(data);
-    if (!IsValidTypeInfoAddress(dataAddr, sizeof(fb::ClassInfoData)) &&
-        !(dataAddr >= kRdataStart && dataAddr + sizeof(fb::ClassInfoData) <= kRdataEnd)) {
+    if (!mem::IsRangeWithin(dataAddr, sizeof(fb::ClassInfoData), kTypeInfoStart, kTypeInfoEnd) ||
+        !cache.IsReadable(dataAddr, sizeof(fb::ClassInfoData))) {
         return nullptr;
     }
-    return IsValidRdataCString(data->basicInfo.name) ? data->basicInfo.name : nullptr;
+    return IsValidRdataCString(cache, data->basicInfo.name) ? data->basicInfo.name : nullptr;
 }
 
 size_t FindVerifiedFieldOffset(
+    const mem::ReadableRangeCache& cache,
     const fb::ClassInfo* ci,
+    const char* expectedClassName,
     const char* fieldName,
-    const char* expectedTypeName) {
-    if (!ci || !SafeGetClassInfoName(ci)) {
+    const char* expectedTypeName) noexcept {
+    const char* cname = SafeGetClassInfoName(cache, ci);
+    if (!cname || std::strcmp(cname, expectedClassName) != 0) {
         return 0;
     }
-    const fb::u16 totalSize = ci->getSize();
-    const fb::ClassInfo* cur = ci;
 
-    for (int depth = 0; depth < 16 && cur != nullptr; ++depth) {
-        if (!SafeGetClassInfoName(cur)) {
-            break;
+    const fb::ClassInfoData* data = ci->getClassInfoData();
+    const fb::u16 totalSize = data->basicInfo.totalSize;
+    const fb::u8 count = data->basicInfo.fieldCount;
+    const fb::FieldInfoData* fields = data->fields;
+    const auto fieldsAddr = reinterpret_cast<uintptr_t>(fields);
+
+    if (count == 0 || !fields) {
+        return 0;
+    }
+
+    const size_t span = static_cast<size_t>(count) * sizeof(fb::FieldInfoData);
+    if (!mem::IsRangeWithin(fieldsAddr, span, kFieldInfStart, kFieldInfEnd) ||
+        !cache.IsReadable(fieldsAddr, span)) {
+        return 0;
+    }
+
+    for (fb::u8 i = 0; i < count; ++i) {
+        const char* fname = fields[i].name;
+        if (!IsValidRdataCString(cache, fname) || std::strcmp(fname, fieldName) != 0) {
+            continue;
         }
-        const fb::ClassInfoData* data = cur->getClassInfoData();
-        const fb::u8 count = data->basicInfo.fieldCount;
-        const fb::FieldInfoData* fields = data->fields;
-        const auto fieldsAddr = reinterpret_cast<uintptr_t>(fields);
-
-        if (count > 0 && fields != nullptr) {
-            const size_t span = static_cast<size_t>(count) * sizeof(fb::FieldInfoData);
-            const bool validSpan =
-                (fieldsAddr >= kFieldInfStart && fieldsAddr + span <= kFieldInfEnd) ||
-                (fieldsAddr >= kTypeInfoStart && fieldsAddr + span <= kTypeInfoEnd) ||
-                (fieldsAddr >= kRdataStart && fieldsAddr + span <= kRdataEnd) ||
-                mem::IsMemoryReadable(fieldsAddr, span);
-
-            if (validSpan) {
-                for (fb::u8 i = 0; i < count; ++i) {
-                    const char* fname = fields[i].name;
-                    if (!IsValidRdataCString(fname) || std::strcmp(fname, fieldName) != 0) {
-                        continue;
-                    }
-                    const size_t off = static_cast<size_t>(fields[i].fieldOffset);
-                    if (off < sizeof(fb::DataContainer) || (totalSize > 0 && off >= totalSize)) {
-                        continue;
-                    }
-                    if (expectedTypeName != nullptr && fields[i].fieldTypePtr != nullptr) {
-                        const char* ftype = SafeGetTypeInfoName(fields[i].fieldTypePtr);
-                        if (ftype && std::strcmp(ftype, expectedTypeName) != 0) {
-                            continue;
-                        }
-                    }
-                    return off;
-                }
+        const size_t off = static_cast<size_t>(fields[i].fieldOffset);
+        if (off < sizeof(fb::DataContainer) || (totalSize > 0 && off >= totalSize)) {
+            continue;
+        }
+        if (expectedTypeName != nullptr && fields[i].fieldTypePtr != nullptr) {
+            const char* ftype = SafeGetTypeInfoName(cache, fields[i].fieldTypePtr);
+            if (!ftype || std::strcmp(ftype, expectedTypeName) != 0) {
+                continue;
             }
         }
-
-        const fb::ClassInfo* next = cur->getSuperClass();
-        if (next == cur) {
-            break;
-        }
-        cur = next;
+        return off;
     }
     return 0;
 }
 
-void InspectCandidateSettingsClass(const fb::ClassInfo* ci) {
-    const char* cname = SafeGetClassInfoName(ci);
-    if (!cname) {
-        return;
+void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept {
+    const auto* ciTime   = reinterpret_cast<const fb::ClassInfo*>(kClassInfoGameTimeSettings);
+    const auto* ciClient = reinterpret_cast<const fb::ClassInfo*>(kClassInfoClientSettings);
+    const auto* ciAnt    = reinterpret_cast<const fb::ClassInfo*>(kClassInfoAntSettings);
+    const auto* ciDx     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoDxDisplaySettings);
+    const auto* ciRender = reinterpret_cast<const fb::ClassInfo*>(kClassInfoGameRenderSettings);
+
+    g_settingsMeta.offMaxVariableFps = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxVariableFps", "Float32");
+    g_settingsMeta.offMaxSimFps      = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxSimFps", "Float32");
+    g_settingsMeta.offForceSimRate   = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "ForceSimRate", "Uint32");
+    if (g_settingsMeta.offMaxVariableFps != 0) {
+        g_settingsMeta.ciGameTimeSettings = ciTime;
     }
 
-    if (!g_settingsMeta.ciGameTimeSettings && std::strcmp(cname, "GameTimeSettings") == 0) {
-        g_settingsMeta.ciGameTimeSettings = ci;
-        g_settingsMeta.offMaxVariableFps  = FindVerifiedFieldOffset(ci, "MaxVariableFps", "Float32");
-        g_settingsMeta.offMaxSimFps       = FindVerifiedFieldOffset(ci, "MaxSimFps", "Float32");
-        g_settingsMeta.offForceSimRate    = FindVerifiedFieldOffset(ci, "ForceSimRate", "Float32");
-    } else if (!g_settingsMeta.ciClientSettings && std::strcmp(cname, "ClientSettings") == 0) {
-        g_settingsMeta.ciClientSettings    = ci;
-        const size_t vfiOff                = FindVerifiedFieldOffset(ci, "VisualFrameInterpolation", "Boolean");
-        if (vfiOff != 0) {
-            g_settingsMeta.offVisualFrameInterp = vfiOff;
-        }
-        g_settingsMeta.offClientVsyncEnable = FindVerifiedFieldOffset(ci, "VsyncEnable", "Boolean");
-    } else if (!g_settingsMeta.ciAntSettings && std::strcmp(cname, "AntSettings") == 0) {
-        g_settingsMeta.ciAntSettings     = ci;
-        g_settingsMeta.offInterpolatePoses = FindVerifiedFieldOffset(ci, "InterpolatePoses", "Boolean");
-        g_settingsMeta.offForcePoseUpdate  = FindVerifiedFieldOffset(ci, "ForcePoseUpdate", "Boolean");
-    } else if (!g_settingsMeta.ciDxDisplaySettings && std::strcmp(cname, "DxDisplaySettings") == 0) {
-        g_settingsMeta.ciDxDisplaySettings = ci;
-        g_settingsMeta.offDxVsyncEnable    = FindVerifiedFieldOffset(ci, "VSyncEnable", "Boolean");
-    } else if (!g_settingsMeta.ciGameRenderSettings && std::strcmp(cname, "GameRenderSettings") == 0) {
-        g_settingsMeta.ciGameRenderSettings = ci;
-        g_settingsMeta.offForceVsyncEnable  = FindVerifiedFieldOffset(ci, "ForceVSyncEnable", "Boolean");
+    g_settingsMeta.offVisualFrameInterp = FindVerifiedFieldOffset(*cache, ciClient, "ClientSettings", "VisualFrameInterpolation", "Boolean");
+    g_settingsMeta.offClientVsyncEnable = FindVerifiedFieldOffset(*cache, ciClient, "ClientSettings", "VsyncEnable", "Boolean");
+    if (g_settingsMeta.offVisualFrameInterp != 0) {
+        g_settingsMeta.ciClientSettings = ciClient;
+    }
+
+    g_settingsMeta.offInterpolatePoses = FindVerifiedFieldOffset(*cache, ciAnt, "AntSettings", "InterpolatePoses", "Boolean");
+    g_settingsMeta.offForcePoseUpdate  = FindVerifiedFieldOffset(*cache, ciAnt, "AntSettings", "ForcePoseUpdate", "Boolean");
+    if (g_settingsMeta.offInterpolatePoses != 0 && g_settingsMeta.offForcePoseUpdate != 0) {
+        g_settingsMeta.ciAntSettings = ciAnt;
+    }
+
+    g_settingsMeta.offDxVsyncEnable = FindVerifiedFieldOffset(*cache, ciDx, "DxDisplaySettings", "VSyncEnable", "Boolean");
+    if (g_settingsMeta.offDxVsyncEnable != 0) {
+        g_settingsMeta.ciDxDisplaySettings = ciDx;
+    }
+
+    g_settingsMeta.offForceVsyncEnable = FindVerifiedFieldOffset(*cache, ciRender, "GameRenderSettings", "ForceVSyncEnable", "Boolean");
+    if (g_settingsMeta.offForceVsyncEnable != 0) {
+        g_settingsMeta.ciGameRenderSettings = ciRender;
     }
 }
 
-void ResolveSettingsReflectionMetadata() {
-    // 1. Walk Frostbite's TypeInfo::m_pNext intrusive list starting from verified ClientSettings ClassInfo.
-    std::unordered_set<uintptr_t> visited;
-    visited.reserve(8192);
-
-    uintptr_t curAddr = kClientSettingsClassInfo;
-    for (size_t step = 0; step < 32768 && IsValidTypeInfoAddress(curAddr, sizeof(fb::TypeInfo)); ++step) {
-        if (!visited.insert(curAddr).second) {
-            break;
-        }
-        if (IsValidTypeInfoAddress(curAddr, sizeof(fb::ClassInfo))) {
-            InspectCandidateSettingsClass(reinterpret_cast<const fb::ClassInfo*>(curAddr));
-        }
-        const auto* ti = reinterpret_cast<const fb::TypeInfo*>(curAddr);
-        curAddr = reinterpret_cast<uintptr_t>(ti->m_pNext);
+bool PopulateSettingsMetadataSeh(const mem::ReadableRangeCache* cache) noexcept {
+    __try {
+        PopulateSettingsMetadataBody(cache);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
     }
-
-    // 2. Also scan .rdata ITypedObject::getType() vtable slot[0] leaf stubs (`48 8D 05 disp32 C3`)
-    // in case ClientSettings sat mid-chain in m_pNext and some Settings classes preceded it!
-    if (mem::IsMemoryReadable(kRdataStart, kRdataEnd - kRdataStart)) {
-        for (uintptr_t vt = kRdataStart; vt + sizeof(uintptr_t) <= kRdataEnd; vt += sizeof(uintptr_t)) {
-            const uintptr_t fnAddr = *reinterpret_cast<const uintptr_t*>(vt);
-            if (fnAddr < kCodeStart || fnAddr + 8 > kCodeEnd) {
-                continue;
-            }
-            const auto* code = reinterpret_cast<const uint8_t*>(fnAddr);
-            if (code[0] == 0x48 && code[1] == 0x8D && code[2] == 0x05 && code[7] == 0xC3) {
-                const int32_t disp = *reinterpret_cast<const int32_t*>(code + 3);
-                const uintptr_t tiAddr = static_cast<uintptr_t>(static_cast<intptr_t>(fnAddr + 7) + disp);
-                if (IsValidTypeInfoAddress(tiAddr, sizeof(fb::ClassInfo)) && visited.insert(tiAddr).second) {
-                    InspectCandidateSettingsClass(reinterpret_cast<const fb::ClassInfo*>(tiAddr));
-                }
-            }
-        }
-    }
-
-    // 3. Fallback direct scan of the 1 MB typeinfo section in case any Settings ClassInfo
-    // preceded ClientSettings in m_pNext and used a jump-thunk getType() stub.
-    if ((!g_settingsMeta.ciGameTimeSettings || !g_settingsMeta.ciClientSettings ||
-         !g_settingsMeta.ciAntSettings || !g_settingsMeta.ciDxDisplaySettings ||
-         !g_settingsMeta.ciGameRenderSettings) &&
-        mem::IsMemoryReadable(kTypeInfoStart, kTypeInfoEnd - kTypeInfoStart)) {
-        for (uintptr_t addr = kTypeInfoStart; addr + sizeof(fb::ClassInfo) <= kTypeInfoEnd; addr += alignof(void*)) {
-            if (visited.contains(addr)) {
-                continue;
-            }
-            const auto* candidate = reinterpret_cast<const fb::ClassInfo*>(addr);
-            if (SafeGetClassInfoName(candidate) != nullptr) {
-                visited.insert(addr);
-                InspectCandidateSettingsClass(candidate);
-            }
-        }
-    }
-
-    if (!g_settingsMeta.ciClientSettings && IsValidTypeInfoAddress(kClientSettingsClassInfo)) {
-        g_settingsMeta.ciClientSettings = reinterpret_cast<const fb::ClassInfo*>(kClientSettingsClassInfo);
-    }
-
-    log::Info(
-        "SettingsManager reflection: GameTime=%p(MaxVarFps=+0x%zX), Client=%p(VFI=+0x%zX,Vsync=+0x%zX), "
-        "Ant=%p(Interp=+0x%zX,Force=+0x%zX), DxDisplay=%p(VSync=+0x%zX), GameRender=%p(ForceVSync=+0x%zX)",
-        reinterpret_cast<const void*>(g_settingsMeta.ciGameTimeSettings),
-        g_settingsMeta.offMaxVariableFps,
-        reinterpret_cast<const void*>(g_settingsMeta.ciClientSettings),
-        g_settingsMeta.offVisualFrameInterp,
-        g_settingsMeta.offClientVsyncEnable,
-        reinterpret_cast<const void*>(g_settingsMeta.ciAntSettings),
-        g_settingsMeta.offInterpolatePoses,
-        g_settingsMeta.offForcePoseUpdate,
-        reinterpret_cast<const void*>(g_settingsMeta.ciDxDisplaySettings),
-        g_settingsMeta.offDxVsyncEnable,
-        reinterpret_cast<const void*>(g_settingsMeta.ciGameRenderSettings),
-        g_settingsMeta.offForceVsyncEnable);
 }
 
-void ApplySettingsToContainer(const fb::TypeInfo* typeInfo, void* rawContainer) {
+void EnsureSettingsMetadataResolved() {
+    std::call_once(g_resolveMetadataOnce, []() {
+        mem::ReadableRangeCache cache;
+        cache.Build(kExeScanStart, kExeScanEnd);
+
+        if (!PopulateSettingsMetadataSeh(&cache)) {
+            log::Warn("SettingsManager reflection: SEH caught exception during metadata verification; skipping direct sync.");
+            return;
+        }
+
+        log::Info(
+            "SettingsManager reflection verified: GameTime=%p(MaxVarFps=+0x%zX,MaxSim=+0x%zX,ForceSim=+0x%zX), "
+            "Client=%p(VFI=+0x%zX,Vsync=+0x%zX), Ant=%p(Interp=+0x%zX,Force=+0x%zX), "
+            "DxDisplay=%p(VSync=+0x%zX), GameRender=%p(ForceVSync=+0x%zX)",
+            reinterpret_cast<const void*>(g_settingsMeta.ciGameTimeSettings),
+            g_settingsMeta.offMaxVariableFps,
+            g_settingsMeta.offMaxSimFps,
+            g_settingsMeta.offForceSimRate,
+            reinterpret_cast<const void*>(g_settingsMeta.ciClientSettings),
+            g_settingsMeta.offVisualFrameInterp,
+            g_settingsMeta.offClientVsyncEnable,
+            reinterpret_cast<const void*>(g_settingsMeta.ciAntSettings),
+            g_settingsMeta.offInterpolatePoses,
+            g_settingsMeta.offForcePoseUpdate,
+            reinterpret_cast<const void*>(g_settingsMeta.ciDxDisplaySettings),
+            g_settingsMeta.offDxVsyncEnable,
+            reinterpret_cast<const void*>(g_settingsMeta.ciGameRenderSettings),
+            g_settingsMeta.offForceVsyncEnable);
+
+        g_metadataValid.store(g_settingsMeta.ciGameTimeSettings != nullptr, std::memory_order_release);
+    });
+}
+
+void* QuerySettingsContainerSeh(uintptr_t settingsMgr, const fb::ClassInfo* ci) noexcept {
+    __try {
+        auto getContainer = reinterpret_cast<FnGetContainer>(kAddrSettingsGetContainer);
+        return getContainer(settingsMgr, ci);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+void ApplySettingsToContainer(const fb::ClassInfo* typeInfo, void* rawContainer) {
     if (!typeInfo || !rawContainer) {
         return;
     }
@@ -709,14 +655,14 @@ void ApplySettingsToContainer(const fb::TypeInfo* typeInfo, void* rawContainer) 
             const float curSim = (g_settingsMeta.offMaxSimFps != 0)
                                      ? *reinterpret_cast<const float*>(bytes + g_settingsMeta.offMaxSimFps)
                                      : -1.0f;
-            const float curForce = (g_settingsMeta.offForceSimRate != 0)
-                                       ? *reinterpret_cast<const float*>(bytes + g_settingsMeta.offForceSimRate)
-                                       : -1.0f;
+            const uint32_t curForce = (g_settingsMeta.offForceSimRate != 0)
+                                          ? *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offForceSimRate)
+                                          : 0u;
             const float curVar = (g_settingsMeta.offMaxVariableFps != 0)
                                      ? *reinterpret_cast<const float*>(bytes + g_settingsMeta.offMaxVariableFps)
                                      : -1.0f;
             log::Info(
-                "SettingsManager: observed GameTimeSettings (MaxVariableFps=%.1f, MaxSimFps=%.1f, ForceSimRate=%.1f)",
+                "SettingsManager: live GameTimeSettings (MaxVariableFps=%.1f, MaxSimFps=%.1f, ForceSimRate=%u)",
                 curVar,
                 curSim,
                 curForce);
@@ -742,11 +688,11 @@ void ApplySettingsToContainer(const fb::TypeInfo* typeInfo, void* rawContainer) 
             }
         }
         if (g_settingsMeta.offForceSimRate != 0) {
-            auto* forceSimPtr = reinterpret_cast<float*>(bytes + g_settingsMeta.offForceSimRate);
-            if (*forceSimPtr > 30.5f) {
-                const float prev = *forceSimPtr;
-                *forceSimPtr = 0.0f;
-                log::Warn("SettingsManager: reset GameTimeSettings.ForceSimRate: %.1f -> 0.0", prev);
+            auto* forceSimPtr = reinterpret_cast<uint32_t*>(bytes + g_settingsMeta.offForceSimRate);
+            if (*forceSimPtr > 30u) {
+                const uint32_t prev = *forceSimPtr;
+                *forceSimPtr = 0u;
+                log::Warn("SettingsManager: reset GameTimeSettings.ForceSimRate: %u -> 0", prev);
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
@@ -821,41 +767,15 @@ void ApplySettingsToContainer(const fb::TypeInfo* typeInfo, void* rawContainer) 
     }
 }
 
-void* __fastcall Hooked_SettingsManager_GetContainer(uintptr_t settingsMgr, const fb::TypeInfo* typeInfo) {
-    void* container = g_origGetContainer ? g_origGetContainer(settingsMgr, typeInfo) : nullptr;
-    if (settingsMgr != 0 && container != nullptr) {
-        if (g_observedSettingsMgr.load(std::memory_order_relaxed) == 0) {
-            g_observedSettingsMgr.store(settingsMgr, std::memory_order_release);
-        }
-        ApplySettingsToContainer(typeInfo, container);
-    }
-    return container;
-}
-
-void SyncKnownSettingsContainersNow(bool allowSingletonProbe) {
-    if (!g_origGetContainer) {
+void SyncKnownSettingsContainersNow() {
+    // Wait until Frostbite has initialized SettingsManager (*0x141CACD28 != 0).
+    if (!mem::IsMemoryReadable(kSettingsManagerSingleton, sizeof(uintptr_t)) ||
+        *reinterpret_cast<const uintptr_t*>(kSettingsManagerSingleton) == 0) {
         return;
     }
 
-    uintptr_t mgr = g_observedSettingsMgr.load(std::memory_order_acquire);
-    if (mgr == 0) {
-        // Before WinMain constructs SettingsManager, only probe kSettingsManagerSingleton if
-        // Frostbite's cached ClientSettings pointer (0x141A4A8D0) is already non-null. Once
-        // D3D11 Present is running (allowSingletonProbe == true), SettingsManager is live.
-        const bool cachedReady =
-            mem::IsMemoryReadable(kCachedClientSettingsGlobal, sizeof(uintptr_t)) &&
-            *reinterpret_cast<const uintptr_t*>(kCachedClientSettingsGlobal) != 0;
-        const bool singletonReady =
-            allowSingletonProbe &&
-            mem::IsMemoryReadable(kSettingsManagerSingleton, sizeof(uintptr_t)) &&
-            *reinterpret_cast<const uintptr_t*>(kSettingsManagerSingleton) != 0;
-        if (cachedReady || singletonReady) {
-            mgr = kSettingsManagerSingleton;
-            g_observedSettingsMgr.store(mgr, std::memory_order_release);
-        }
-    }
-
-    if (mgr == 0) {
+    EnsureSettingsMetadataResolved();
+    if (!g_metadataValid.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -871,8 +791,8 @@ void SyncKnownSettingsContainersNow(bool allowSingletonProbe) {
         if (!ci) {
             continue;
         }
-        void* container = g_origGetContainer(mgr, ci);
-        if (container != nullptr) {
+        void* container = QuerySettingsContainerSeh(kSettingsManagerSingleton, ci);
+        if (container != nullptr && mem::IsMemoryReadable(reinterpret_cast<uintptr_t>(container), ci->getSize())) {
             ApplySettingsToContainer(ci, container);
         }
     }
@@ -885,7 +805,6 @@ void InstallEarlyExecutionContextHook(void (*onEngineReadyCallback)()) {
 
     TryArmEarlyIatHooks(true);
 
-    // Spawn lightweight fallback watchdog for late-injected ASI loaders or deferred IAT binding.
     HANDLE hThread = CreateThread(nullptr, 0, &DeferredUnpackWatchdogThread, nullptr, 0, nullptr);
     if (hThread) {
         CloseHandle(hThread);
@@ -908,23 +827,13 @@ void InstallSettingsManagerSync() {
         g_qpcFreq = freq.QuadPart;
     }
 
-    ResolveSettingsReflectionMetadata();
-
-    auto* target = reinterpret_cast<void*>(kAddrSettingsGetContainer);
-    if (MH_CreateHook(
-            target,
-            reinterpret_cast<void*>(&Hooked_SettingsManager_GetContainer),
-            reinterpret_cast<void**>(&g_origGetContainer)) == MH_OK &&
-        MH_EnableHook(target) == MH_OK) {
-        log::Info("Installed SettingsManager::getContainer hook at 0x%llX", static_cast<unsigned long long>(kAddrSettingsGetContainer));
-        SyncKnownSettingsContainersNow(false);
-    } else {
-        log::Warn("Failed to hook SettingsManager::getContainer at 0x%llX", static_cast<unsigned long long>(kAddrSettingsGetContainer));
-    }
+    // Metadata resolution and SettingsManager container sync run lazily on Present once
+    // Frostbite's SettingsManager is live (zero inline hook on leaf 0x14016FAC0).
+    log::Info("Armed deferred SettingsManager container sync.");
 }
 
 void RefreshEngineSettings() {
-    if (!g_settingsSyncInstalled.load(std::memory_order_acquire) || !g_origGetContainer || g_qpcFreq <= 0) {
+    if (!g_settingsSyncInstalled.load(std::memory_order_acquire) || g_qpcFreq <= 0) {
         return;
     }
 
@@ -942,7 +851,7 @@ void RefreshEngineSettings() {
             now.QuadPart + interval,
             std::memory_order_relaxed,
             std::memory_order_relaxed)) {
-        SyncKnownSettingsContainersNow(true);
+        SyncKnownSettingsContainersNow();
     }
 }
 

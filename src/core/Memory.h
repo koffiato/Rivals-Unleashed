@@ -3,8 +3,34 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <utility>
+#include <vector>
 
 namespace ru::mem {
+
+// Overflow-safe check that [address, address + size) lies completely within [regionStart, regionEnd).
+// Prevents 64-bit wraparound crashes (e.g. when address == 0xFFFFFFFFFFFFFFFFULL).
+constexpr bool IsRangeWithin(
+    uintptr_t address,
+    size_t size,
+    uintptr_t regionStart,
+    uintptr_t regionEnd) noexcept {
+    return regionEnd >= regionStart &&
+           address >= regionStart &&
+           address <= regionEnd &&
+           size <= (regionEnd - address);
+}
+
+// Fast snapshot of committed, non-guarded readable virtual memory intervals within [scanStart, scanEnd)
+// so large reflection/vtable scans never trigger PAGE_NOACCESS / PAGE_GUARD / execute-only faults.
+class ReadableRangeCache {
+public:
+    void Build(uintptr_t scanStart, uintptr_t scanEnd);
+    bool IsReadable(uintptr_t address, size_t size) const noexcept;
+
+private:
+    std::vector<std::pair<uintptr_t, uintptr_t>> m_ranges;
+};
 
 // Allocates a RWX page within +/- 2 GB of targetAddr so 32-bit relative branches can reach it.
 void* AllocatePageNearAddress(void* targetAddr);
@@ -39,7 +65,7 @@ bool IsMemoryReadable(uintptr_t address, size_t size);
 // Checks whether the host process main module is NFS14.exe v1.4.0.0 x64 (base 0x140000000, timestamp 0x52F0EC6F).
 bool IsMainExecutableRivalsX64();
 
-// Checks whether Core/Activation64.dll has finished decrypting NFS14.exe's .text section in memory.
+// Checks whether Core/Activation64.dll has finished decrypting NFS14.exe's .text/typeinfo/fieldinf sections.
 bool IsExecutableUnpacked();
 
 } // namespace ru::mem

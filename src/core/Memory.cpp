@@ -44,6 +44,22 @@ constexpr CiphertextProbe kUnpackProbes[] = {
 std::atomic<bool> g_unpackConfirmed{false};
 std::once_flag g_unpackLogOnce;
 
+bool IsMbiReadable(const MEMORY_BASIC_INFORMATION& mbi) noexcept {
+    if (mbi.State != MEM_COMMIT) {
+        return false;
+    }
+    if ((mbi.Protect & PAGE_GUARD) != 0) {
+        return false;
+    }
+    const DWORD prot = mbi.Protect & 0xFF;
+    return prot == PAGE_READONLY ||
+           prot == PAGE_READWRITE ||
+           prot == PAGE_WRITECOPY ||
+           prot == PAGE_EXECUTE_READ ||
+           prot == PAGE_EXECUTE_READWRITE ||
+           prot == PAGE_EXECUTE_WRITECOPY;
+}
+
 std::string FormatHex(const uint8_t* bytes, size_t count) {
     std::string out;
     char buf[8];
@@ -60,41 +76,84 @@ std::string FormatHex(const uint8_t* bytes, size_t count) {
 
 } // namespace
 
+void ReadableRangeCache::Build(uintptr_t scanStart, uintptr_t scanEnd) {
+    m_ranges.clear();
+    if (scanEnd <= scanStart) {
+        return;
+    }
+    m_ranges.reserve(16);
+
+    uintptr_t cur = scanStart;
+    while (cur < scanEnd) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0) {
+            break;
+        }
+        const auto regStart = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        if (mbi.RegionSize == 0 || regStart > UINTPTR_MAX - mbi.RegionSize) {
+            break;
+        }
+        const uintptr_t regEnd = regStart + mbi.RegionSize;
+        if (regEnd <= cur) {
+            break;
+        }
+
+        if (IsMbiReadable(mbi)) {
+            const uintptr_t clampedStart = std::max(scanStart, regStart);
+            const uintptr_t clampedEnd = std::min(scanEnd, regEnd);
+            if (clampedEnd > clampedStart) {
+                if (!m_ranges.empty() && m_ranges.back().second == clampedStart) {
+                    m_ranges.back().second = clampedEnd;
+                } else {
+                    m_ranges.emplace_back(clampedStart, clampedEnd);
+                }
+            }
+        }
+        cur = regEnd;
+    }
+}
+
+bool ReadableRangeCache::IsReadable(uintptr_t address, size_t size) const noexcept {
+    if (address == 0 || size == 0 || address > UINTPTR_MAX - size) {
+        return false;
+    }
+    const uintptr_t end = address + size;
+    auto it = std::upper_bound(
+        m_ranges.begin(),
+        m_ranges.end(),
+        address,
+        [](uintptr_t val, const std::pair<uintptr_t, uintptr_t>& r) {
+            return val < r.first;
+        });
+    if (it == m_ranges.begin()) {
+        return false;
+    }
+    --it;
+    return address >= it->first && end <= it->second;
+}
+
 bool IsMemoryReadable(uintptr_t address, size_t size) {
-    if (address == 0 || size == 0) {
+    if (address == 0 || size == 0 || address > UINTPTR_MAX - size) {
         return false;
     }
 
     uintptr_t cur = address;
     const uintptr_t end = address + size;
-    if (end < address) {
-        return false;
-    }
 
     while (cur < end) {
         MEMORY_BASIC_INFORMATION mbi{};
         if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) == 0) {
             return false;
         }
-        if (mbi.State != MEM_COMMIT) {
-            return false;
-        }
-        const DWORD prot = mbi.Protect & 0xFF;
-        if (prot == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD) != 0) {
-            return false;
-        }
-        const bool readable =
-            prot == PAGE_READONLY ||
-            prot == PAGE_READWRITE ||
-            prot == PAGE_WRITECOPY ||
-            prot == PAGE_EXECUTE_READ ||
-            prot == PAGE_EXECUTE_READWRITE ||
-            prot == PAGE_EXECUTE_WRITECOPY;
-        if (!readable) {
+        if (!IsMbiReadable(mbi)) {
             return false;
         }
 
-        const uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        const auto regBase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        if (mbi.RegionSize == 0 || regBase > UINTPTR_MAX - mbi.RegionSize) {
+            return false;
+        }
+        const uintptr_t regionEnd = regBase + mbi.RegionSize;
         if (regionEnd <= cur) {
             return false;
         }
