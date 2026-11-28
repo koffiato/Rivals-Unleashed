@@ -1,0 +1,397 @@
+// SPDX-License-Identifier: MIT
+#include "interpolation/DriverAndAero.h"
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+#include "core/Config.h"
+#include "core/Logger.h"
+#include "core/Memory.h"
+#include "core/SideTable.h"
+#include "frostbite/Types.h"
+#include "interpolation/VehicleInterpolation.h"
+
+namespace ru::interp {
+
+namespace {
+
+constexpr uintptr_t kFnReturnFalse = 0x14030A0B0ULL;
+constexpr uintptr_t kFnReturnTrue  = 0x140759840ULL;
+constexpr uintptr_t kFnNoopStub    = 0x140169F90ULL;
+
+// ============================================================================
+// 1. ClientAnimatedDriverComponent (Driver Skeleton Sync & Pose Passes)
+// ============================================================================
+
+void __fastcall hkAnimatedDriverOnFrameInterpolationUpdate(
+    void* self,
+    const fb::EntityUpdateInfo& /*updateInfo*/) {
+    if (self == nullptr) {
+        return;
+    }
+
+    auto* raceVehicle = *reinterpret_cast<fb::IRaceVehicle* const*>(
+        static_cast<const uint8_t*>(self) + 0x248);
+    if (raceVehicle != nullptr) {
+        auto updateVehicleRuntimeParameters = reinterpret_cast<void(__fastcall*)(void*)>(0x140872630);
+        updateVehicleRuntimeParameters(self);
+    }
+}
+
+void ApplyAnimatedDriverPatches() {
+    if (!ru::Config::Get().fixDriverAnimation) {
+        ru::log::Info("DriverAndAero: skipped driver animation pass patches (FixDriverAnimation=false).");
+        return;
+    }
+
+    const uintptr_t expectedFalse = kFnReturnFalse;
+    const uintptr_t patchedTrue   = kFnReturnTrue;
+    ru::mem::PatchBytesVerified(
+        0x14154E4B8,
+        &expectedFalse,
+        &patchedTrue,
+        sizeof(uintptr_t),
+        "ClientAnimatedDriverComponent::componentFrameInterpolationUpdateRequired");
+
+    const uintptr_t expectedNoop  = kFnNoopStub;
+    const uintptr_t patchedDriver = reinterpret_cast<uintptr_t>(&hkAnimatedDriverOnFrameInterpolationUpdate);
+    ru::mem::PatchBytesVerified(
+        0x14154E540,
+        &expectedNoop,
+        &patchedDriver,
+        sizeof(uintptr_t),
+        "ClientAnimatedDriverComponent::onFrameInterpolationUpdate");
+
+    // Shift ClientAnimatedDriverGameStateInterfaceComponent updaters from PostSim(1)/PostFrame(2)
+    // to PreAnimation(6)/PostAnimation(8) so driver steering/shift pose updates every render frame.
+    constexpr uint8_t kExpectedPostSim   = 0x01;
+    constexpr uint8_t kPatchedPreAnim    = 0x06;
+    constexpr uint8_t kExpectedPostFrame = 0x02;
+    constexpr uint8_t kPatchedPostAnim   = 0x08;
+
+    ru::mem::PatchBytesVerified(
+        0x14087BC3A, &kExpectedPostSim, &kPatchedPreAnim, 1,
+        "ClientAnimatedDriverGameStateInterfaceComponent::s_postSimUpdater(PreAnimation)");
+    ru::mem::PatchBytesVerified(
+        0x14087BC91, &kExpectedPostFrame, &kPatchedPostAnim, 1,
+        "ClientAnimatedDriverGameStateInterfaceComponent::s_postFrameUpdater(PostAnimation)");
+    ru::mem::PatchBytesVerified(
+        0x14087C3E8, &kExpectedPostSim, &kPatchedPreAnim, 1,
+        "ClientAnimatedDriverGameStateInterfaceComponentUpdater::checkPreAnimation");
+    ru::mem::PatchBytesVerified(
+        0x14087C429, &kExpectedPostFrame, &kPatchedPostAnim, 1,
+        "ClientAnimatedDriverGameStateInterfaceComponentUpdater::checkPostAnimation");
+
+    ru::log::Info("DriverAndAero: applied ClientAnimatedDriverComponent PreAnimation/PostAnimation fixes.");
+}
+
+// ============================================================================
+// 2. ClientAnimationComponent (Active Aero / Spoilers / Airbrakes)
+//    Native size 0x2E8 preserved — zero binary allocation size patching!
+// ============================================================================
+
+struct ClientAnimationComponentLayout {
+    void** __vftable;                                                                  // 0x000
+    char m_gap008[8];                                                                  // 0x008
+    fb::AnimationComponentData* m_data;                                                // 0x010
+    char m_gap018[360];                                                                // 0x018
+    void* m_vehicleComponent;                                                          // 0x180
+    fb::ProxyPropertyWriter<float> m_highSpeedWingMovementProperty;                    // 0x188
+    fb::ProxyPropertyWriter<float> m_highSpeedWingMovementSimpleProperty;              // 0x1B0
+    fb::ProxyPropertyWriter<float> m_airbrakeMovementProperty;                         // 0x1D8
+    fb::ProxyPropertyWriter<float> m_airbrakeMovementSimpleProperty;                   // 0x200
+    fb::ProxyPropertyWriter<float> m_airbrakeSimplePlusHighSpeedSimpleProperty;        // 0x228
+    fb::ProxyPropertyWriter<float> m_airbrakeSimplePlusHighSpeedProperty;              // 0x250
+    fb::ProxyPropertyWriter<float> m_airbrakePlusHighSpeedSimpleProperty;              // 0x278
+    fb::ProxyPropertyWriter<float> m_airbrakePlusHighSpeedProperty;                    // 0x2A0
+    float m_highSpeedWingMovement;                                                     // 0x2C8
+    float m_highSpeedWingMovementSimple;                                               // 0x2CC
+    float m_airbrakeMovement;                                                          // 0x2D0
+    float m_airbrakeMovementSimple;                                                    // 0x2D4
+    float m_airbrakeSimplePlusHighSpeedSimple;                                         // 0x2D8
+    float m_airbrakeSimplePlusHighSpeed;                                               // 0x2DC
+    float m_airbrakePlusHighSpeedSimple;                                               // 0x2E0
+    float m_airbrakePlusHighSpeed;                                                     // 0x2E4
+};
+static_assert(sizeof(ClientAnimationComponentLayout) == 0x2E8,
+              "ClientAnimationComponentLayout must match native 0x2E8 size!");
+static_assert(offsetof(ClientAnimationComponentLayout, m_data) == 0x010,
+              "Wrong ClientAnimationComponent::m_data offset!");
+static_assert(offsetof(ClientAnimationComponentLayout, m_vehicleComponent) == 0x180,
+              "Wrong ClientAnimationComponent::m_vehicleComponent offset!");
+static_assert(offsetof(ClientAnimationComponentLayout, m_highSpeedWingMovement) == 0x2C8,
+              "Wrong ClientAnimationComponent::m_highSpeedWingMovement offset!");
+
+struct AeroHistoryState {
+    float highSpeedWingMovementPrev             = 0.0f;
+    float highSpeedWingMovementSimplePrev       = 0.0f;
+    float airbrakeMovementPrev                  = 0.0f;
+    float airbrakeMovementSimplePrev            = 0.0f;
+    float airbrakeSimplePlusHighSpeedSimplePrev = 0.0f;
+    float airbrakeSimplePlusHighSpeedPrev       = 0.0f;
+    float airbrakePlusHighSpeedSimplePrev       = 0.0f;
+    float airbrakePlusHighSpeedPrev             = 0.0f;
+    bool initialized                            = false;
+};
+
+using AnimDeletingDtorFn = void*(__fastcall*)(ClientAnimationComponentLayout* self, uint32_t flags);
+using AnimLifecycleFn    = void(__fastcall*)(ClientAnimationComponentLayout* self, void* info);
+
+AnimDeletingDtorFn g_origAnimDtor     = nullptr;
+AnimLifecycleFn    g_origAnimOnDeinit = nullptr;
+AnimLifecycleFn    g_origAnimOnInit   = nullptr;
+
+ru::SideTable<ClientAnimationComponentLayout, AeroHistoryState> g_aeroStates;
+
+__forceinline float MoveTowards(float current, float target, float maxDelta) {
+    const float diff = target - current;
+    if (diff >= 0.0f) {
+        return current + (diff < maxDelta ? diff : maxDelta);
+    }
+    const float negMax = -maxDelta;
+    return current + (diff > negMax ? diff : negMax);
+}
+
+__forceinline void WriteFloatPropertyIfChanged(
+    fb::ProxyPropertyWriter<float>& prop,
+    float value,
+    bool forceWrite) {
+    if (forceWrite || std::fabs(value - prop.get()) > 1e-6f) {
+        prop = value;
+    }
+}
+
+void ApplyAeroInterpolation(
+    ClientAnimationComponentLayout* self,
+    const AeroHistoryState& st,
+    float rawFactor,
+    bool forceWrite) {
+    const float t = fb::clamp(rawFactor, 0.0f, 1.0f);
+
+    WriteFloatPropertyIfChanged(
+        self->m_airbrakeMovementProperty,
+        fb::lerp(st.airbrakeMovementPrev, self->m_airbrakeMovement, t),
+        forceWrite);
+    WriteFloatPropertyIfChanged(
+        self->m_highSpeedWingMovementProperty,
+        fb::lerp(st.highSpeedWingMovementPrev, self->m_highSpeedWingMovement, t),
+        forceWrite);
+    WriteFloatPropertyIfChanged(
+        self->m_airbrakeMovementSimpleProperty,
+        fb::lerp(st.airbrakeMovementSimplePrev, self->m_airbrakeMovementSimple, t),
+        forceWrite);
+    WriteFloatPropertyIfChanged(
+        self->m_highSpeedWingMovementSimpleProperty,
+        fb::lerp(st.highSpeedWingMovementSimplePrev, self->m_highSpeedWingMovementSimple, t),
+        forceWrite);
+    WriteFloatPropertyIfChanged(
+        self->m_airbrakeSimplePlusHighSpeedSimpleProperty,
+        fb::lerp(st.airbrakeSimplePlusHighSpeedSimplePrev, self->m_airbrakeSimplePlusHighSpeedSimple, t),
+        forceWrite);
+    WriteFloatPropertyIfChanged(
+        self->m_airbrakeSimplePlusHighSpeedProperty,
+        fb::lerp(st.airbrakeSimplePlusHighSpeedPrev, self->m_airbrakeSimplePlusHighSpeed, t),
+        forceWrite);
+    WriteFloatPropertyIfChanged(
+        self->m_airbrakePlusHighSpeedSimpleProperty,
+        fb::lerp(st.airbrakePlusHighSpeedSimplePrev, self->m_airbrakePlusHighSpeedSimple, t),
+        forceWrite);
+    WriteFloatPropertyIfChanged(
+        self->m_airbrakePlusHighSpeedProperty,
+        fb::lerp(st.airbrakePlusHighSpeedPrev, self->m_airbrakePlusHighSpeed, t),
+        forceWrite);
+}
+
+void* __fastcall hkAnimDeletingDtor(ClientAnimationComponentLayout* self, uint32_t flags) {
+    g_aeroStates.Erase(self);
+    return g_origAnimDtor(self, flags);
+}
+
+void __fastcall hkAnimOnDeinit(ClientAnimationComponentLayout* self, void* info) {
+    g_aeroStates.Erase(self);
+    g_origAnimOnDeinit(self, info);
+}
+
+void __fastcall hkAnimOnInit(ClientAnimationComponentLayout* self, void* info) {
+    g_aeroStates.Erase(self);
+    g_origAnimOnInit(self, info);
+}
+
+void __fastcall hkAnimOnPostPhysicsUpdateSync(
+    ClientAnimationComponentLayout* self,
+    const fb::UpdateInfo& updateInfo,
+    void* /*player*/) {
+    if (self == nullptr || self->m_data == nullptr || self->m_vehicleComponent == nullptr) {
+        return;
+    }
+
+    fb::IRaceVehicle* vehiclePhysics = TryGetVehiclePhysics(self->m_vehicleComponent);
+    if (vehiclePhysics == nullptr) {
+        return;
+    }
+
+    const fb::AnimationComponentData& data = *self->m_data;
+    const float forwardSpeedMph   = vehiclePhysics->getForwardSpeed() * 2.23699f;
+    const float brake             = vehiclePhysics->brake();
+    const float wingUpSpeedMph    = data.getWingUpSpeedMph();
+    const float wingDownSpeedMph  = data.getWingDownSpeedMph();
+    const float airbrakeUpMph     = data.getAirbrakeUpSpeedMph();
+    const float airbrakeDownMph   = data.getAirbrakeDownSpeedMph();
+
+    const float brakeModified = (brake * data.getBrakeScalar()) - 1.0f;
+    const float finalBrake    = fb::clamp(brakeModified, 0.0f, 1.0f);
+
+    const float wingRange = wingUpSpeedMph - wingDownSpeedMph;
+    const float highSpeedFactor = (std::fabs(wingRange) > 1e-5f)
+                                      ? ((forwardSpeedMph - wingDownSpeedMph) / wingRange)
+                                      : (forwardSpeedMph >= wingUpSpeedMph ? 1.0f : 0.0f);
+    const float highSpeedMovementFinal =
+        fb::clamp(highSpeedFactor, 0.0f, 1.0f) * data.getMaxWingMovement();
+
+    float highSpeedWingMovementSimpleFinal = self->m_highSpeedWingMovementSimple;
+    const float wingSimpleUpThreshold = (wingUpSpeedMph >= wingDownSpeedMph) ? wingUpSpeedMph : wingDownSpeedMph;
+    if (forwardSpeedMph > wingSimpleUpThreshold) {
+        highSpeedWingMovementSimpleFinal = 1.0f;
+    } else if (forwardSpeedMph < wingDownSpeedMph) {
+        highSpeedWingMovementSimpleFinal = 0.0f;
+    }
+
+    const float airbrakeRange = airbrakeUpMph - airbrakeDownMph;
+    const float airbrakeFactor = (std::fabs(airbrakeRange) > 1e-5f)
+                                     ? ((forwardSpeedMph - airbrakeDownMph) / airbrakeRange)
+                                     : (forwardSpeedMph >= airbrakeUpMph ? 1.0f : 0.0f);
+    const float airbrakeMovementFinal = fb::clamp(airbrakeFactor, 0.0f, 1.0f) * finalBrake;
+
+    float airbrakeMovementSimpleFinal = self->m_airbrakeMovementSimple;
+    if (forwardSpeedMph > airbrakeUpMph) {
+        airbrakeMovementSimpleFinal = 1.0f;
+    } else if (forwardSpeedMph < airbrakeDownMph) {
+        airbrakeMovementSimpleFinal = 0.0f;
+    }
+    airbrakeMovementSimpleFinal = fb::clamp(airbrakeMovementSimpleFinal * finalBrake, 0.0f, 1.0f);
+
+    AeroHistoryState& st = g_aeroStates.GetOrCreate(self);
+    const bool firstTick = !st.initialized;
+
+    st.highSpeedWingMovementPrev             = self->m_highSpeedWingMovement;
+    st.highSpeedWingMovementSimplePrev       = self->m_highSpeedWingMovementSimple;
+    st.airbrakeMovementPrev                  = self->m_airbrakeMovement;
+    st.airbrakeMovementSimplePrev            = self->m_airbrakeMovementSimple;
+    st.airbrakeSimplePlusHighSpeedSimplePrev = self->m_airbrakeSimplePlusHighSpeedSimple;
+    st.airbrakeSimplePlusHighSpeedPrev       = self->m_airbrakeSimplePlusHighSpeed;
+    st.airbrakePlusHighSpeedSimplePrev       = self->m_airbrakePlusHighSpeedSimple;
+    st.airbrakePlusHighSpeedPrev             = self->m_airbrakePlusHighSpeed;
+
+    const float maxStep = fb::max(0.0f, data.getWingMovementSpeed() * updateInfo.deltaTime);
+
+    // MoveTowards fixes BOTH Brawltendo's copy-paste bug on highSpeedWingMovementSimple
+    // (where highSpeedWingMovementSimpleFinal - m_highSpeedWingMovement was used) AND
+    // the 4 combined wing/airbrake targets (where local - local == 0.0f froze them at 0).
+    self->m_airbrakeMovement = MoveTowards(
+        self->m_airbrakeMovement, airbrakeMovementFinal, maxStep);
+    self->m_highSpeedWingMovement = MoveTowards(
+        self->m_highSpeedWingMovement, highSpeedMovementFinal, maxStep);
+    self->m_highSpeedWingMovementSimple = MoveTowards(
+        self->m_highSpeedWingMovementSimple, highSpeedWingMovementSimpleFinal, maxStep);
+    self->m_airbrakeMovementSimple = MoveTowards(
+        self->m_airbrakeMovementSimple, airbrakeMovementSimpleFinal, maxStep);
+
+    const float targetSimplePlusSimple = fb::clamp(
+        self->m_airbrakeMovementSimple + self->m_highSpeedWingMovementSimple, 0.0f, 1.0f);
+    self->m_airbrakeSimplePlusHighSpeedSimple = MoveTowards(
+        self->m_airbrakeSimplePlusHighSpeedSimple, targetSimplePlusSimple, maxStep);
+
+    const float targetSimplePlusHigh = fb::clamp(
+        self->m_airbrakeMovementSimple + highSpeedMovementFinal, 0.0f, 1.0f);
+    self->m_airbrakeSimplePlusHighSpeed = MoveTowards(
+        self->m_airbrakeSimplePlusHighSpeed, targetSimplePlusHigh, maxStep);
+
+    const float targetAirPlusSimple = fb::clamp(
+        airbrakeMovementFinal + self->m_highSpeedWingMovementSimple, 0.0f, 1.0f);
+    self->m_airbrakePlusHighSpeedSimple = MoveTowards(
+        self->m_airbrakePlusHighSpeedSimple, targetAirPlusSimple, maxStep);
+
+    const float targetAirPlusHigh = fb::clamp(
+        airbrakeMovementFinal + highSpeedMovementFinal, 0.0f, 1.0f);
+    self->m_airbrakePlusHighSpeed = MoveTowards(
+        self->m_airbrakePlusHighSpeed, targetAirPlusHigh, maxStep);
+
+    if (firstTick) {
+        st.highSpeedWingMovementPrev             = self->m_highSpeedWingMovement;
+        st.highSpeedWingMovementSimplePrev       = self->m_highSpeedWingMovementSimple;
+        st.airbrakeMovementPrev                  = self->m_airbrakeMovement;
+        st.airbrakeMovementSimplePrev            = self->m_airbrakeMovementSimple;
+        st.airbrakeSimplePlusHighSpeedSimplePrev = self->m_airbrakeSimplePlusHighSpeedSimple;
+        st.airbrakeSimplePlusHighSpeedPrev       = self->m_airbrakeSimplePlusHighSpeed;
+        st.airbrakePlusHighSpeedSimplePrev       = self->m_airbrakePlusHighSpeedSimple;
+        st.airbrakePlusHighSpeedPrev             = self->m_airbrakePlusHighSpeed;
+        st.initialized                           = true;
+    }
+
+    ApplyAeroInterpolation(self, st, updateInfo.interpolationFactor, firstTick);
+}
+
+void __fastcall hkAnimOnFrameInterpolationUpdate(
+    ClientAnimationComponentLayout* self,
+    const fb::UpdateInfo& updateInfo) {
+    if (self == nullptr) {
+        return;
+    }
+
+    const AeroHistoryState* st = g_aeroStates.Find(self);
+    if (st != nullptr && st->initialized) {
+        ApplyAeroInterpolation(self, *st, updateInfo.interpolationFactor, false);
+    }
+}
+
+void ApplyActiveAeroPatches() {
+    if (!ru::Config::Get().enableVehicleAndCamera) {
+        ru::log::Info("DriverAndAero: skipped active aero interpolation (EnableVehicleAndCamera=false).");
+        return;
+    }
+
+    // Hook lifecycle vtable slots (dtor @ 0x14154E6D8, onDeinit @ 0x14154E6F0, onInit @ 0x14154E748)
+    // to keep SideTable entries strictly bounded to live ClientAnimationComponent instances.
+    ru::mem::PatchVtableSlot(
+        0x14154E6D8,
+        reinterpret_cast<void*>(&hkAnimDeletingDtor),
+        reinterpret_cast<void**>(&g_origAnimDtor));
+    ru::mem::PatchVtableSlot(
+        0x14154E6F0,
+        reinterpret_cast<void*>(&hkAnimOnDeinit),
+        reinterpret_cast<void**>(&g_origAnimOnDeinit));
+    ru::mem::PatchVtableSlot(
+        0x14154E748,
+        reinterpret_cast<void*>(&hkAnimOnInit),
+        reinterpret_cast<void**>(&g_origAnimOnInit));
+
+    const uintptr_t expectedFalse = kFnReturnFalse;
+    const uintptr_t patchedTrue   = kFnReturnTrue;
+    ru::mem::PatchBytesVerified(
+        0x14154E718,
+        &expectedFalse,
+        &patchedTrue,
+        sizeof(uintptr_t),
+        "ClientAnimationComponent::componentFrameInterpolationUpdateRequired");
+
+    ru::mem::PatchVtableSlot(
+        0x14154E780,
+        reinterpret_cast<void*>(&hkAnimOnPostPhysicsUpdateSync),
+        nullptr);
+    ru::mem::PatchVtableSlot(
+        0x14154E7A0,
+        reinterpret_cast<void*>(&hkAnimOnFrameInterpolationUpdate),
+        nullptr);
+
+    ru::log::Info("DriverAndAero: applied SideTable-backed ClientAnimationComponent active-aero interpolation (wing math bugs fixed).");
+}
+
+} // namespace
+
+void ApplyDriverAndAeroInterpolation() {
+    ApplyAnimatedDriverPatches();
+    ApplyActiveAeroPatches();
+}
+
+} // namespace ru::interp

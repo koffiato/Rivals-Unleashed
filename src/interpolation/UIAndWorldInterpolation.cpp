@@ -1,0 +1,644 @@
+// SPDX-License-Identifier: MIT
+#include "interpolation/UIAndWorldInterpolation.h"
+
+#include "core/Config.h"
+#include "core/Logger.h"
+#include "core/Memory.h"
+#include "core/SideTable.h"
+#include "frostbite/BlueprintPatcher.h"
+#include "frostbite/Types.h"
+
+#include <MinHook.h>
+#include <safetyhook.hpp>
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+namespace ru::interp {
+
+namespace {
+
+inline fb::Vec3 LerpVec3(const fb::Vec3& a, const fb::Vec3& b, float t) {
+    return fb::Vec3(
+        a.x + (b.x - a.x) * t,
+        a.y + (b.y - a.y) * t,
+        a.z + (b.z - a.z) * t);
+}
+
+inline float DistanceSqVec3(const fb::Vec3& a, const fb::Vec3& b) {
+    const float dx = a.x - b.x;
+    const float dy = a.y - b.y;
+    const float dz = a.z - b.z;
+    return dx * dx + dy * dy + dz * dz;
+}
+
+inline bool Vec3NotEqual(const fb::Vec3& a, const fb::Vec3& b) {
+    return (_mm_movemask_ps(_mm_cmpeq_ps(a.simdValue, b.simdValue)) & 0x7) != 0x7;
+}
+
+// ============================================================================
+// 1. ClientUIScreenEffectEntity (Fixes 16-byte EntityBus Arena Buffer Overflow)
+// ============================================================================
+
+class CameraViewNative {
+public:
+    const fb::LinearTransform& getTransform() const { return m_transform; }
+
+private:
+    void** m_vftable;
+    fb::LinearTransform m_transform; // 0x10
+};
+
+class CameraManagerNative {
+public:
+    CameraViewNative* getActiveCamera(uint32_t viewIndex) {
+        using Fn = CameraViewNative*(__fastcall*)(CameraManagerNative*, uint32_t);
+        return reinterpret_cast<Fn>(m_vftable[5])(this, viewIndex);
+    }
+
+private:
+    void** m_vftable;
+};
+
+struct ScreenEffectVehicleNative {
+    bool hasLocalPlayer() {
+        using Fn = bool(__fastcall*)(ScreenEffectVehicleNative*);
+        return reinterpret_cast<Fn>(0x1407BFCD0ULL)(this);
+    }
+
+    bool tryGetLinearVelocity(fb::Vec3& outVel) const {
+        void* physicsEntity = *reinterpret_cast<void* const*>(reinterpret_cast<const char*>(this) + 0x3E8);
+        if (!physicsEntity) {
+            return false;
+        }
+        using Fn = const fb::Vec3*(__fastcall*)(void*);
+        const fb::Vec3* v = reinterpret_cast<Fn>(0x1405444A0ULL)(physicsEntity);
+        if (!v) {
+            return false;
+        }
+        outVel = *v;
+        return true;
+    }
+
+    float impulseMagnitude() {
+        auto& writer = *reinterpret_cast<fb::ProxyPropertyWriter<float>*>(reinterpret_cast<char*>(this) + 0xA30);
+        return writer.get();
+    }
+
+    fb::Vec3 impulseNormal() {
+        auto& writer = *reinterpret_cast<fb::ProxyPropertyWriter<fb::Vec3>*>(reinterpret_cast<char*>(this) + 0xA60);
+        return writer.get();
+    }
+
+    fb::Vec3 accelerationWorldSpace() const {
+        return *reinterpret_cast<const fb::Vec3*>(reinterpret_cast<const char*>(this) + 0x2350);
+    }
+
+    float electrifiedAmount() const {
+        return *reinterpret_cast<const float*>(reinterpret_cast<const char*>(this) + 0xDD0);
+    }
+};
+
+struct CreationInfo;
+class UIScreenEffectEntityData;
+class EntityInitInfo;
+class EntityDeinitInfo;
+
+// Exact native 0x78-byte layout: NO extra fields appended, so Frostbite's 0x78 arena allocation is NEVER overflowed.
+struct ScreenEffectEntityNative {
+    void** m_vftable;                                      // 0x00
+    char m_gap8[24];                                       // 0x08..0x20
+    void* m_entityBus;                                     // 0x20
+    void* m_data;                                          // 0x28
+    char m_gap30[16];                                      // 0x30..0x40
+    fb::PropertyWriter<fb::Vec3> m_velocity;               // 0x40
+    fb::PropertyWriter<fb::Vec3> m_acceleration;           // 0x48
+    fb::PropertyWriter<fb::Vec3> m_vehicleImpulse;         // 0x50
+    fb::PropertyWriter<float> m_cameraAngularVelocityZ;    // 0x58
+    void* m_vehicleProxy;                                  // 0x60
+    bool m_isElectrified;                                  // 0x68
+    float m_rotationZ;                                     // 0x6C
+    float m_prevRotationZ;                                 // 0x70
+    float m_prevDeltaTime;                                 // 0x74
+
+    void update(const fb::UpdateInfo& info);
+};
+static_assert(sizeof(ScreenEffectEntityNative) == 0x78, "Unexpected native ClientUIScreenEffectEntity size");
+
+struct alignas(16) ScreenEffectInterpState {
+    fb::Vec3 prevVehicleVel{};
+    fb::Vec3 currentVehicleVel{};
+    fb::Vec3 prevVehicleAccel{};
+    fb::Vec3 currentVehicleAccel{};
+    bool simInitialized = false;
+    bool rotInitialized = false;
+};
+
+ru::SideTable<ScreenEffectEntityNative, ScreenEffectInterpState> s_screenEffectStates;
+
+class ScreenEffectUpdaterProxy : public fb::SimpleUpdater<ScreenEffectEntityNative> {
+public:
+    void dtorHook(bool deleting) {
+        using NativeDtorFn = void(__fastcall*)(ScreenEffectUpdaterProxy*, bool);
+        auto nativeDtor = reinterpret_cast<NativeDtorFn>(0x1407618E0ULL);
+        fb::g_updateManagers[m_realm].manager[fb::UpdatePass_PostSim].removeUpdater(this);
+        nativeDtor(this, deleting);
+    }
+
+    void addToPass(fb::UpdatePass pass) {
+        fb::g_updateManagers[m_realm].manager[pass].addUpdater(this);
+    }
+};
+
+auto** const g_screenEffectUpdater = reinterpret_cast<ScreenEffectUpdaterProxy**>(0x141D996D0ULL);
+auto** const g_cameraManagerPtr = reinterpret_cast<CameraManagerNative**>(0x141D0C7D0ULL);
+
+using ScreenEffectCtorFn = ScreenEffectEntityNative*(__fastcall*)(ScreenEffectEntityNative*, CreationInfo*, const UIScreenEffectEntityData&);
+using ScreenEffectOnInitFn = void(__fastcall*)(ScreenEffectEntityNative*, const EntityInitInfo&);
+using ScreenEffectOnDeinitFn = void(__fastcall*)(ScreenEffectEntityNative*, const EntityDeinitInfo&);
+using ScreenEffectDtorFn = void*(__fastcall*)(ScreenEffectEntityNative*, uint32_t);
+
+ScreenEffectCtorFn o_screenEffectCtor = nullptr;
+ScreenEffectOnInitFn o_screenEffectOnInit = nullptr;
+ScreenEffectOnDeinitFn o_screenEffectOnDeinit = nullptr;
+ScreenEffectDtorFn o_screenEffectDtor = nullptr;
+
+ScreenEffectEntityNative* __fastcall Hook_ScreenEffect_Ctor(
+    ScreenEffectEntityNative* self,
+    CreationInfo* info,
+    const UIScreenEffectEntityData& data) {
+    ScreenEffectEntityNative* ret = o_screenEffectCtor(self, info, data);
+    if (ret) {
+        ret->m_rotationZ = 0.0f;
+        ret->m_prevRotationZ = 0.0f;
+        ret->m_prevDeltaTime = 1.0f / 60.0f;
+        s_screenEffectStates.GetOrCreate(ret) = ScreenEffectInterpState{};
+    }
+    return ret;
+}
+
+void __fastcall Hook_ScreenEffect_OnInit(ScreenEffectEntityNative* self, const EntityInitInfo& info) {
+    const bool isFirstInit = (*g_screenEffectUpdater == nullptr);
+    o_screenEffectOnInit(self, info);
+    if (isFirstInit && *g_screenEffectUpdater != nullptr) {
+        (*g_screenEffectUpdater)->addToPass(fb::UpdatePass_PostSim);
+    }
+}
+
+void __fastcall Hook_ScreenEffect_OnDeinit(ScreenEffectEntityNative* self, const EntityDeinitInfo& info) {
+    s_screenEffectStates.Erase(self);
+    if (o_screenEffectOnDeinit) {
+        o_screenEffectOnDeinit(self, info);
+    }
+}
+
+void* __fastcall Hook_ScreenEffect_Dtor(ScreenEffectEntityNative* self, uint32_t flags) {
+    s_screenEffectStates.Erase(self);
+    return o_screenEffectDtor ? o_screenEffectDtor(self, flags) : nullptr;
+}
+
+void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
+    if (!m_vehicleProxy) {
+        return;
+    }
+
+    auto* vehicle = *reinterpret_cast<ScreenEffectVehicleNative**>(reinterpret_cast<char*>(m_vehicleProxy) + 0xB8);
+    if (!vehicle || !vehicle->hasLocalPlayer()) {
+        return;
+    }
+
+    if (!g_cameraManagerPtr || !*g_cameraManagerPtr) {
+        return;
+    }
+    CameraViewNative* activeCamera = (*g_cameraManagerPtr)->getActiveCamera(0);
+    if (!activeCamera) {
+        return;
+    }
+
+    const fb::LinearTransform& cameraTransform = activeCamera->getTransform();
+    auto& st = s_screenEffectStates.GetOrCreate(this);
+
+    if (info.updatePass == fb::UpdatePass_PostSim) {
+        fb::Vec3 curVel{};
+        if (vehicle->tryGetLinearVelocity(curVel)) {
+            const fb::Vec3 curAcc = vehicle->accelerationWorldSpace();
+            if (!st.simInitialized) {
+                st.prevVehicleVel = curVel;
+                st.currentVehicleVel = curVel;
+                st.prevVehicleAccel = curAcc;
+                st.currentVehicleAccel = curAcc;
+                st.simInitialized = true;
+            } else {
+                st.prevVehicleVel = st.currentVehicleVel;
+                st.currentVehicleVel = curVel;
+                st.prevVehicleAccel = st.currentVehicleAccel;
+                st.currentVehicleAccel = curAcc;
+            }
+        }
+
+        const bool prevIsElectrified = m_isElectrified;
+        m_isElectrified = vehicle->electrifiedAmount() > 0.000001f;
+        if (m_isElectrified != prevIsElectrified) {
+            using FireEventFn = void(__fastcall*)(void*, void*, void*, int32_t);
+            auto fireEvent = reinterpret_cast<FireEventFn>(0x140240550ULL);
+            fireEvent(
+                this,
+                m_entityBus,
+                m_data,
+                prevIsElectrified ? static_cast<int32_t>(0x8CD5957B) : static_cast<int32_t>(0x8CB26B33));
+        }
+    }
+
+    if (st.simInitialized) {
+        const float t = fb::clamp(info.interpolationFactor, 0.0f, 1.0f);
+
+        const fb::Vec3 lerpVel = LerpVec3(st.prevVehicleVel, st.currentVehicleVel, t);
+        if (Vec3NotEqual(lerpVel, st.currentVehicleVel)) {
+            m_velocity = fb::invRotate(lerpVel, cameraTransform);
+        }
+
+        const fb::Vec3 lerpAccel = LerpVec3(st.prevVehicleAccel, st.currentVehicleAccel, t);
+        if (Vec3NotEqual(lerpAccel, st.currentVehicleAccel)) {
+            m_acceleration = fb::invRotate(lerpAccel, cameraTransform);
+        }
+    }
+
+    const fb::Vec3 normal = vehicle->impulseNormal();
+    const float mag = vehicle->impulseMagnitude();
+    m_vehicleImpulse = fb::Vec3(normal.x * mag, normal.y * mag, normal.z * mag);
+
+    if (info.updatePass == fb::UpdatePass_PostFrame) {
+        using GetRotationZFn = float(__fastcall*)(const fb::LinearTransform*);
+        auto getRotationZ = reinterpret_cast<GetRotationZFn>(0x1402AEC20ULL);
+        const float rotationZ = getRotationZ(&cameraTransform);
+
+        if (!st.rotInitialized) {
+            m_rotationZ = rotationZ;
+            m_prevRotationZ = rotationZ;
+            m_prevDeltaTime = (info.deltaTime > 1e-5f) ? info.deltaTime : (1.0f / 60.0f);
+            m_cameraAngularVelocityZ = 0.0f;
+            st.rotInitialized = true;
+        } else {
+            // Wrap heading delta into [-pi, pi] to prevent +/-180 deg discontinuity spikes,
+            // and guard denominator against zero/negative dt to prevent NaN propagation.
+            constexpr float kTwoPi = 6.283185307179586f;
+            const float deltaRot = std::remainder(rotationZ - m_prevRotationZ, kTwoPi);
+            const float dtSum = info.deltaTime + m_prevDeltaTime;
+            const float cameraAngVelZ = (dtSum > 1e-5f) ? (deltaRot / dtSum) : 0.0f;
+
+            m_cameraAngularVelocityZ = std::isfinite(cameraAngVelZ) ? cameraAngVelZ : 0.0f;
+            m_prevRotationZ = m_rotationZ;
+            m_rotationZ = rotationZ;
+            if (info.deltaTime > 0.0f) {
+                m_prevDeltaTime = info.deltaTime;
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 2. TransformMultiplierEntity (Fixes s_updater UAF & Uninitialized Arena Read)
+// ============================================================================
+
+constexpr int32_t kFieldHash_InterpolatedOut = 0x1DD6C2C8;
+constexpr uint32_t kLegacyFrostyOptInMagic = 0xBADBADAFU;
+constexpr uint32_t kWorldSpaceTransformTag = 0xAFAFAFAFU;
+
+struct alignas(16) TransformMultiplierEntityDataNative {
+    char m_entityDataBase[0x18];   // 0x00..0x18 (GameObjectData / EntityData)
+    fb::Realm m_realm;             // 0x18
+    uint32_t m_pad1C;              // 0x1C
+    fb::LinearTransform m_in1;     // 0x20..0x60
+    fb::LinearTransform m_in2;     // 0x60..0xA0
+};
+static_assert(offsetof(TransformMultiplierEntityDataNative, m_in1) == 0x20, "Unexpected TransformMultiplierEntityData::m_in1 offset");
+
+struct EntityCreationInfoStub {
+    void* entityBus; // 0x00 (EntityBusPeerCreationInfo::entityBus)
+};
+
+// Native 0x58-byte layout: NO size-patching of TransformMultiplierEntity needed!
+struct TransformMultiplierNative {
+    void** m_vftable;                                      // 0x00
+    char m_gap8[24];                                       // 0x08..0x20
+    void* m_entityBus;                                     // 0x20
+    TransformMultiplierEntityDataNative* m_data;           // 0x28
+    fb::PropertyReader<fb::LinearTransform> m_in1;         // 0x30
+    fb::PropertyReader<fb::LinearTransform> m_in2;         // 0x40
+    fb::PropertyWriter<fb::LinearTransform> m_out;         // 0x50
+
+    void update(const fb::UpdateInfo& info);
+};
+static_assert(sizeof(TransformMultiplierNative) == 0x58, "Unexpected native TransformMultiplierEntity size");
+
+struct alignas(16) TransformMulInterpState {
+    fb::PropertyWriter<fb::LinearTransform> interpolatedOut{};
+    fb::LinearTransform outCache{fb::LinearTransform::Identity};
+    fb::Quat prevOrientation{};
+    fb::Quat currentOrientation{};
+    fb::Vec3 prevPosition{};
+    fb::Vec3 currentPosition{};
+    bool optedIn = false;
+    bool registeredInUpdater = false;
+    bool hasValidHistory = false;
+};
+
+ru::SideTable<TransformMultiplierNative, TransformMulInterpState> s_transformMulStates;
+fb::DualPassUpdater<TransformMultiplierNative>* s_transformMulUpdater = nullptr;
+
+using TransformMulOnCreateFn = void(__fastcall*)(TransformMultiplierNative*, const EntityCreationInfoStub&);
+using TransformMulOnInitFn = void(__fastcall*)(TransformMultiplierNative*, const EntityInitInfo&);
+using TransformMulOnDeinitFn = void(__fastcall*)(TransformMultiplierNative*, const EntityDeinitInfo&);
+using TransformMulDtorFn = void*(__fastcall*)(TransformMultiplierNative*, uint32_t);
+using TransformMulWriteOutFn = void(__fastcall*)(TransformMultiplierNative*);
+
+TransformMulOnCreateFn o_transformMulOnCreate = nullptr;
+TransformMulOnInitFn o_transformMulOnInit = nullptr;
+TransformMulOnDeinitFn o_transformMulOnDeinit = nullptr;
+TransformMulDtorFn o_transformMulDtor = nullptr;
+TransformMulWriteOutFn o_transformMulWriteOut = nullptr;
+
+void UnregisterAndEraseTransformMul(TransformMultiplierNative* self) {
+    if (auto* st = s_transformMulStates.Find(self)) {
+        if (st->registeredInUpdater && s_transformMulUpdater) {
+            s_transformMulUpdater->removeInstance(self);
+            st->registeredInUpdater = false;
+        }
+        s_transformMulStates.Erase(self);
+    }
+}
+
+void __fastcall Hook_TransformMul_OnCreate(TransformMultiplierNative* self, const EntityCreationInfoStub& info) {
+    o_transformMulOnCreate(self, info);
+    s_transformMulStates.Erase(self);
+
+    if (!self->m_data || !info.entityBus) {
+        return;
+    }
+
+    // Opt in via standalone runtime BlueprintPatcher OR legacy Frosty magic value for compatibility.
+    const uint32_t transZBits = self->m_data->m_in1.trans.simdValue.m128_u32[2];
+    const bool shouldOptIn =
+        ru::fb_patch::IsInterpolatedMultiplierData(self->m_data) || (transZBits == kLegacyFrostyOptInMagic);
+
+    if (shouldOptIn) {
+        auto& st = s_transformMulStates.GetOrCreate(self);
+        st = TransformMulInterpState{};
+        st.optedIn = true;
+
+        fb::LinearTransform ident(fb::LinearTransform::Identity);
+        using CreateFieldOverrideFn = fb::PropertyWriterBase*(__fastcall*)(
+            void*, fb::PropertyWriterBase*, void*, int32_t, uintptr_t, void*);
+        auto createFieldOverride = reinterpret_cast<CreateFieldOverrideFn>(0x14023FC00ULL);
+        createFieldOverride(
+            info.entityBus,
+            &st.interpolatedOut,
+            self->m_data,
+            kFieldHash_InterpolatedOut,
+            0x1419F5640ULL,
+            &ident);
+    }
+}
+
+void __fastcall Hook_TransformMul_OnInit(TransformMultiplierNative* self, const EntityInitInfo& info) {
+    o_transformMulOnInit(self, info);
+
+    auto* st = s_transformMulStates.Find(self);
+    if (!st || !st->optedIn || !st->interpolatedOut.hasOutgoingConnections()) {
+        return;
+    }
+
+    if (!s_transformMulUpdater && fb::s_levelArena) {
+        s_transformMulUpdater = new (*fb::s_levelArena) fb::DualPassUpdater<TransformMultiplierNative>(
+            fb::Realm_Client,
+            fb::UpdatePass_PostSim,
+            fb::UpdatePass_PostFrame,
+            "TransformMultiplierEntityUpdater",
+            1,
+            reinterpret_cast<fb::Updater**>(&s_transformMulUpdater));
+    }
+
+    if (s_transformMulUpdater) {
+        s_transformMulUpdater->addInstance(self);
+        st->registeredInUpdater = true;
+    }
+}
+
+void __fastcall Hook_TransformMul_OnDeinit(TransformMultiplierNative* self, const EntityDeinitInfo& info) {
+    UnregisterAndEraseTransformMul(self);
+    if (o_transformMulOnDeinit) {
+        o_transformMulOnDeinit(self, info);
+    }
+}
+
+void* __fastcall Hook_TransformMul_Dtor(TransformMultiplierNative* self, uint32_t flags) {
+    UnregisterAndEraseTransformMul(self);
+    return o_transformMulDtor ? o_transformMulDtor(self, flags) : nullptr;
+}
+
+void __fastcall Hook_TransformMul_WriteOut(TransformMultiplierNative* self) {
+    auto* st = s_transformMulStates.Find(self);
+    if (!st || !st->optedIn) {
+        // Fast path for the 99.9% of TransformMultiplierEntity instances that do not interpolate.
+        o_transformMulWriteOut(self);
+        return;
+    }
+
+    if ((self->m_in1.hasConnection() && !self->m_in1.hasConnectionValue()) ||
+        (self->m_in2.hasConnection() && !self->m_in2.hasConnectionValue())) {
+        return;
+    }
+
+    const fb::LinearTransform& in1 = self->m_in1.get();
+    const fb::LinearTransform& in2 = self->m_in2.get();
+    fb::LinearTransform mul = in1 * in2;
+    if (in1.trans.simdValue.m128_u32[3] == kWorldSpaceTransformTag ||
+        in2.trans.simdValue.m128_u32[3] == kWorldSpaceTransformTag) {
+        mul.trans.simdValue.m128_u32[3] = kWorldSpaceTransformTag;
+    }
+    self->m_out = mul;
+
+    if (st->interpolatedOut.hasOutgoingConnections()) {
+        st->outCache = mul;
+    }
+}
+
+void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
+    auto* st = s_transformMulStates.Find(this);
+    if (!st || !st->optedIn || !st->interpolatedOut.hasOutgoingConnections()) {
+        return;
+    }
+
+    if (info.updatePass == fb::UpdatePass_PostSim) {
+        const fb::Quat curRot(st->outCache);
+        constexpr float kTeleportThresholdSq = 400.0f;
+        if (!st->hasValidHistory || DistanceSqVec3(st->outCache.trans, st->currentPosition) > kTeleportThresholdSq) {
+            st->prevPosition = st->outCache.trans;
+            st->currentPosition = st->outCache.trans;
+            st->prevOrientation = curRot;
+            st->currentOrientation = curRot;
+            st->hasValidHistory = true;
+        } else {
+            st->prevPosition = st->currentPosition;
+            st->currentPosition = st->outCache.trans;
+            st->prevOrientation = st->currentOrientation;
+            st->currentOrientation = curRot;
+        }
+    }
+
+    if (st->hasValidHistory) {
+        const float t = fb::clamp(info.interpolationFactor, 0.0f, 1.0f);
+        const fb::Vec3 interpPos = LerpVec3(st->prevPosition, st->currentPosition, t);
+        const fb::Quat interpRot = fb::slerp(st->prevOrientation, st->currentOrientation, t);
+        fb::LinearTransform interpT(interpRot, interpPos);
+        if (st->outCache.trans.simdValue.m128_u32[3] == kWorldSpaceTransformTag) {
+            interpT.trans.simdValue.m128_u32[3] = kWorldSpaceTransformTag;
+        }
+        if (interpT != st->outCache) {
+            st->interpolatedOut = interpT;
+        }
+    }
+}
+
+// ============================================================================
+// 3. Map UI Cursor & World Procedural Mesh Animation Hooks
+// ============================================================================
+
+SafetyHookMid s_uiCursorMidHook{};
+SafetyHookMid s_rigidMeshProcAnimMidHook{};
+SafetyHookMid s_staticMeshProcAnimMidHook{};
+
+} // namespace
+
+void ApplyUIAndWorldInterpolation() {
+    const auto& cfg = ru::Config::Get();
+
+    // Procedural world mesh animations (wind/foliage/props) belong to world rendering.
+    if (cfg.enableVehicleAndCamera || cfg.enableUIAndHud) {
+        s_rigidMeshProcAnimMidHook = safetyhook::create_mid(
+            reinterpret_cast<void*>(0x1406AF293ULL),
+            [](SafetyHookContext& ctx) {
+                if (!ctx.r12) {
+                    return;
+                }
+                const char* viewInfo = *reinterpret_cast<const char* const*>(ctx.r12 + 0x8);
+                if (!viewInfo) {
+                    return;
+                }
+                const float simDeltaTime = std::clamp(*reinterpret_cast<const float*>(viewInfo + 0x210), 0.0f, 0.25f);
+                constexpr float kDt30 = 1.0f / 30.0f;
+                ctx.xmm2.f32[0] *= (simDeltaTime / kDt30);
+            });
+
+        s_staticMeshProcAnimMidHook = safetyhook::create_mid(
+            reinterpret_cast<void*>(0x14029AD4AULL),
+            [](SafetyHookContext& ctx) {
+                if (!ctx.rsp) {
+                    return;
+                }
+                const char* builder = *reinterpret_cast<const char* const*>(ctx.rsp + 0x50);
+                if (!builder) {
+                    return;
+                }
+                const char* viewInfo = *reinterpret_cast<const char* const*>(builder + 0x8);
+                if (!viewInfo) {
+                    return;
+                }
+                const float simDeltaTime = std::clamp(*reinterpret_cast<const float*>(viewInfo + 0x210), 0.0f, 0.25f);
+                constexpr float kDt30 = 1.0f / 30.0f;
+                ctx.xmm5.f32[0] *= (simDeltaTime / kDt30);
+            });
+    }
+
+    if (!cfg.enableUIAndHud) {
+        ru::log::Info("UIAndWorldInterpolation: UI/HUD hooks skipped (disabled in config).");
+        return;
+    }
+
+    // 1. ClientUIVehicleDisplayEntity::update -> read ClientRaceVehicleComponent::m_interpolatedTransform (+0x13F0)
+    // Only redirect if VehicleInterpolation is also enabled (which initializes +0x13F0).
+    if (cfg.enableVehicleAndCamera) {
+        const uint8_t patch1[] = {0xF0, 0x13};
+        const uint8_t patch2[] = {0x00, 0x14};
+        const uint8_t patch3[] = {0x10, 0x14};
+        const uint8_t patch4[] = {0x20, 0x14};
+        ru::mem::PatchBytes(0x140914CAFULL, patch1, sizeof(patch1));
+        ru::mem::PatchBytes(0x140914CB7ULL, patch2, sizeof(patch2));
+        ru::mem::PatchBytes(0x140914CBFULL, patch3, sizeof(patch3));
+        ru::mem::PatchBytes(0x140914CC6ULL, patch4, sizeof(patch4));
+    }
+
+    // 2. Map UI cursor exponential friction: unconditionally stable (0, 1] even across loading/Alt-Tab dt spikes.
+    s_uiCursorMidHook = safetyhook::create_mid(
+        reinterpret_cast<void*>(0x1409AAAD5ULL),
+        [](SafetyHookContext& ctx) {
+            if (!ctx.rsi || !ctx.rbx) {
+                return;
+            }
+            const float dT = std::max(0.0f, ctx.xmm10.f32[0]);
+            const float frictionalForce = *reinterpret_cast<const float*>(ctx.rsi + 0x108);
+            const __m128 currentForce = *reinterpret_cast<const __m128*>(ctx.rbx + 0x200);
+            constexpr float kDt30 = 1.0f / 30.0f;
+            const float base = std::clamp(1.0f - frictionalForce, 0.0001f, 1.0f);
+            const float stepRatio = std::clamp(dT / kDt30, 0.0f, 10.0f);
+            const float speedMul = std::pow(base, stepRatio);
+            const __m128 scaled = _mm_mul_ps(currentForce, _mm_set1_ps(speedMul));
+            *reinterpret_cast<__m128*>(&ctx.xmm0.f32[0]) = scaled;
+        });
+
+    // 3. ClientUIScreenEffectEntity (native 0x78 allocation preserved; SideTable prevents 16B arena overflow)
+    {
+        auto* ctorTarget = reinterpret_cast<void*>(0x1409847F0ULL);
+        if (MH_CreateHook(ctorTarget, reinterpret_cast<void*>(&Hook_ScreenEffect_Ctor), reinterpret_cast<void**>(&o_screenEffectCtor)) == MH_OK) {
+            MH_EnableHook(ctorTarget);
+        }
+        auto* onInitTarget = reinterpret_cast<void*>(0x14098C150ULL);
+        if (MH_CreateHook(onInitTarget, reinterpret_cast<void*>(&Hook_ScreenEffect_OnInit), reinterpret_cast<void**>(&o_screenEffectOnInit)) == MH_OK) {
+            MH_EnableHook(onInitTarget);
+        }
+        ru::mem::PatchVtableSlot(
+            0x14159EB30ULL,
+            reinterpret_cast<void*>(&Hook_ScreenEffect_OnDeinit),
+            reinterpret_cast<void**>(&o_screenEffectOnDeinit));
+        ru::mem::PatchVtableSlot(
+            0x14159EAF0ULL,
+            reinterpret_cast<void*>(&Hook_ScreenEffect_Dtor),
+            reinterpret_cast<void**>(&o_screenEffectDtor));
+        ru::mem::PatchVtableSlot(
+            0x14159EBA0ULL,
+            ru::mem::MemberFuncToPtr(&ScreenEffectUpdaterProxy::dtorHook));
+        ru::mem::PatchVtableSlot(
+            0x14159EBB0ULL,
+            ru::mem::MemberFuncToPtr(&ScreenEffectUpdaterProxy::postQueryUpdate));
+    }
+
+    // 4. TransformMultiplierEntity (SideTable + DualPassUpdater fixes s_updater UAF & uninitialized arena reads)
+    {
+        auto* onCreateTarget = reinterpret_cast<void*>(0x140221200ULL);
+        if (MH_CreateHook(onCreateTarget, reinterpret_cast<void*>(&Hook_TransformMul_OnCreate), reinterpret_cast<void**>(&o_transformMulOnCreate)) == MH_OK) {
+            MH_EnableHook(onCreateTarget);
+        }
+        auto* onInitTarget = reinterpret_cast<void*>(0x1402233F0ULL);
+        if (MH_CreateHook(onInitTarget, reinterpret_cast<void*>(&Hook_TransformMul_OnInit), reinterpret_cast<void**>(&o_transformMulOnInit)) == MH_OK) {
+            MH_EnableHook(onInitTarget);
+        }
+        auto* writeOutTarget = reinterpret_cast<void*>(0x140229F90ULL);
+        if (MH_CreateHook(writeOutTarget, reinterpret_cast<void*>(&Hook_TransformMul_WriteOut), reinterpret_cast<void**>(&o_transformMulWriteOut)) == MH_OK) {
+            MH_EnableHook(writeOutTarget);
+        }
+        ru::mem::PatchVtableSlot(
+            0x141412D60ULL,
+            reinterpret_cast<void*>(&Hook_TransformMul_OnDeinit),
+            reinterpret_cast<void**>(&o_transformMulOnDeinit));
+        ru::mem::PatchVtableSlot(
+            0x141412D20ULL,
+            reinterpret_cast<void*>(&Hook_TransformMul_Dtor),
+            reinterpret_cast<void**>(&o_transformMulDtor));
+    }
+
+    ru::log::Info("UIAndWorldInterpolation installed (arena-safe ScreenEffect & TransformMultiplier active).");
+}
+
+} // namespace ru::interp
