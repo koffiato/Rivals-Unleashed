@@ -16,10 +16,10 @@ void TriggerEngineReadyIfUnpacked();
 void InstallSettingsManagerSync();
 
 // Fast QPC-throttled settings re-verification safe to invoke once per Present frame.
-void RefreshEngineSettings();
+void RefreshEngineSettings(void* hwnd = nullptr);
 
 // Unthrottled settings re-verification invoked when intercepting profile fullscreen transitions.
-void ForceRefreshEngineSettings();
+void ForceRefreshEngineSettings(void* hwnd = nullptr);
 
 // Marks that a 30 Hz gameplay vehicle simulation tick occurred, distinguishing live gameplay from loading screens.
 void NotifyGameplaySimTick() noexcept;

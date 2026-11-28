@@ -133,13 +133,29 @@ bool Config::Load(const std::filesystem::path& iniPath) {
 
         if (section == "framerate" || section.empty()) {
             if (key == "maxfps") {
+                std::string lowVal = ToLowerAscii(val);
+                if (lowVal.size() >= 2 && lowVal.front() == '"' && lowVal.back() == '"') {
+                    lowVal = Trim(std::string_view(lowVal).substr(1, lowVal.size() - 2));
+                }
+                if (lowVal == "auto" || lowVal == "display" || lowVal == "monitor" ||
+                    lowVal == "refresh" || lowVal == "refreshrate") {
+                    loaded.maxFps = -1;
+                    continue;
+                }
+                if (lowVal == "unlimited" || lowVal == "uncapped" || lowVal == "none" || lowVal == "off") {
+                    loaded.maxFps = 0;
+                    continue;
+                }
+
                 int fps = ParseInt(val, loaded.maxFps);
                 if (fps < 0) {
+                    fps = -1;
+                } else if (fps == 0) {
                     fps = 0;
-                } else if (fps > 0 && fps < 30) {
+                } else if (fps < 30) {
                     fps = 30;
-                } else if (fps > 1000) {
-                    fps = 1000;
+                } else if (fps > 10000) {
+                    fps = 10000;
                 }
                 loaded.maxFps = fps;
                 continue;

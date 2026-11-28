@@ -6,8 +6,8 @@
 namespace ru {
 
 struct Config {
-    int maxFps = 165;            // 0 = uncapped, >0 = cap (if >0 && <30, clamp to 30)
-    int vsync = 0;               // -1 = game default, 0 = force off, 1 = force on
+    int maxFps = -1;             // -1 = display refresh rate, 0 = unlimited, >=30 = custom FPS cap
+    int vsync = -1;              // -1 = game default, 0 = force off, 1 = force on
     bool enableVehicleAndCamera = true;
     bool enableHelicoptersAndProjectiles = true;
     bool enableUIAndHud = true;

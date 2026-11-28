@@ -287,18 +287,21 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
         // back to native borderless windowed so Frostbite does not retry exclusive fullscreen, and keep
         // DXGI's real swapchain state honestly windowed (NEVER spoof IDXGISwapChain::GetFullscreenState,
         // which deadlocks dxgi.dll / IGO64.dll / amdxx64.dll foreground presentation!).
-        ru::engine::ForceRefreshEngineSettings();
         const HRESULT hr = g_origSetFullscreenState(pSwapChain, FALSE, nullptr);
         DXGI_SWAP_CHAIN_DESC sd{};
         if (pSwapChain && SUCCEEDED(pSwapChain->GetDesc(&sd))) {
             g_cachedSwapChainHwnd.store(reinterpret_cast<uintptr_t>(sd.OutputWindow), std::memory_order_relaxed);
             g_cachedBufferWidth.store(static_cast<int>(sd.BufferDesc.Width), std::memory_order_relaxed);
             g_cachedBufferHeight.store(static_cast<int>(sd.BufferDesc.Height), std::memory_order_relaxed);
+            ru::engine::ForceRefreshEngineSettings(sd.OutputWindow);
             ApplyBorderlessWindow(
                 sd.OutputWindow,
                 static_cast<int>(sd.BufferDesc.Width),
                 static_cast<int>(sd.BufferDesc.Height),
                 pTarget);
+        } else {
+            ru::engine::ForceRefreshEngineSettings(
+                reinterpret_cast<HWND>(g_cachedSwapChainHwnd.load(std::memory_order_relaxed)));
         }
         ru::log::Info("Display: Redirected SetFullscreenState(TRUE) -> native borderless windowed (hr=0x%08lX).",
                       static_cast<unsigned long>(hr));
@@ -316,7 +319,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         ru::diag::NotifyPresentFrame(cachedHwnd);
     }
 
-    ru::engine::RefreshEngineSettings();
+    ru::engine::RefreshEngineSettings(cachedHwnd);
 
     const auto& cfg = ru::Config::Get();
     if (cfg.borderlessFullscreen && cachedHwnd && (Flags & DXGI_PRESENT_TEST) == 0) {

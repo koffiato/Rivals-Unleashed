@@ -61,6 +61,12 @@ constexpr uintptr_t kTypeInfoEnd   = 0x1420279F8ULL;
 constexpr uintptr_t kFieldInfStart = 0x142028000ULL;
 constexpr uintptr_t kFieldInfEnd   = 0x142092228ULL;
 
+// Frostbite 3's GameTime variable-FPS limiter computes minFrameTime = 1.0f / MaxVariableFps while
+// requiring MaxVariableFps > MaxSimFps (30.0f) to keep sub-step VisualFrameInterpolation active.
+// Using 10000.0f (0.1 ms min frame time) for MaxFps = 0 gives zero limiter sleep at any real GPU
+// framerate while keeping variable-frame interpolation 100% active.
+constexpr float kUnlimitedMaxVariableFps = 10000.0f;
+
 using FnGetMainArgs     = int(__cdecl*)(int*, char***, char***, int, void*);
 using FnInitTerm        = void(__cdecl*)(void*, void*);
 using FnGetCommandLineA = LPSTR(WINAPI*)();
@@ -121,9 +127,122 @@ SRWLOCK g_settingsSyncLock = SRWLOCK_INIT;
 std::atomic<bool> g_settingsSyncInstalled{false};
 std::atomic<int64_t> g_nextRefreshQpc{0};
 std::atomic<int64_t> g_lastGameplaySimQpc{0};
+std::atomic<uintptr_t> g_targetWindowHwnd{0};
+SRWLOCK g_refreshRateCacheLock = SRWLOCK_INIT;
+HMONITOR g_cachedRefreshMonitor = nullptr;
+float g_cachedRefreshRateHz     = 0.0f;
+bool g_loggedUnlimitedMode      = false;
 int64_t g_qpcFreq = 0;
 bool g_loggedSimRateBaseline        = false;
 bool g_loggedClientSettingsBaseline = false;
+
+float QueryMonitorRefreshRateUncached(HMONITOR hMon) noexcept {
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    const bool haveMonInfo = (hMon != nullptr && GetMonitorInfoW(hMon, &mi) != FALSE);
+
+    // 1. Prefer QueryDisplayConfig so fractional/high refresh rates (e.g. 164.92 / 165.00 / 239.76 Hz)
+    // are resolved to exact hardware float precision rather than truncated integers.
+    if (haveMonInfo) {
+        UINT32 pathCount = 0;
+        UINT32 modeCount = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) == ERROR_SUCCESS &&
+            pathCount > 0 && pathCount <= 64) {
+            std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+            std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+            if (QueryDisplayConfig(
+                    QDC_ONLY_ACTIVE_PATHS,
+                    &pathCount,
+                    paths.data(),
+                    &modeCount,
+                    modes.data(),
+                    nullptr) == ERROR_SUCCESS) {
+                for (UINT32 i = 0; i < pathCount; ++i) {
+                    const auto& path = paths[i];
+                    const UINT32 num = path.targetInfo.refreshRate.Numerator;
+                    const UINT32 den = path.targetInfo.refreshRate.Denominator;
+                    if (den == 0) {
+                        continue;
+                    }
+                    DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName{};
+                    srcName.header.type      = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                    srcName.header.size      = sizeof(srcName);
+                    srcName.header.adapterId = path.sourceInfo.adapterId;
+                    srcName.header.id        = path.sourceInfo.id;
+                    if (DisplayConfigGetDeviceInfo(&srcName.header) == ERROR_SUCCESS &&
+                        _wcsicmp(srcName.viewGdiDeviceName, mi.szDevice) == 0) {
+                        const float hz = static_cast<float>(num) / static_cast<float>(den);
+                        if (std::isfinite(hz) && hz >= 30.0f && hz <= 1000.0f) {
+                            return hz;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to EnumDisplaySettingsW on the target monitor (or primary display).
+    DEVMODEW dm{};
+    dm.dmSize = sizeof(dm);
+    if (haveMonInfo && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) != FALSE &&
+        dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 1000) {
+        return static_cast<float>(dm.dmDisplayFrequency);
+    }
+    dm = DEVMODEW{};
+    dm.dmSize = sizeof(dm);
+    if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) != FALSE &&
+        dm.dmDisplayFrequency >= 30 && dm.dmDisplayFrequency <= 1000) {
+        return static_cast<float>(dm.dmDisplayFrequency);
+    }
+
+    return 60.0f;
+}
+
+float GetTargetDisplayRefreshRate(HWND hwnd, bool forceRequery = false) {
+    HMONITOR hMon = nullptr;
+    if (hwnd != nullptr && IsWindow(hwnd)) {
+        hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    }
+    if (hMon == nullptr) {
+        hMon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    }
+
+    if (!forceRequery) {
+        AcquireSRWLockShared(&g_refreshRateCacheLock);
+        if (hMon == g_cachedRefreshMonitor && g_cachedRefreshRateHz >= 30.0f) {
+            const float cached = g_cachedRefreshRateHz;
+            ReleaseSRWLockShared(&g_refreshRateCacheLock);
+            return cached;
+        }
+        ReleaseSRWLockShared(&g_refreshRateCacheLock);
+    }
+
+    const float queriedHz = QueryMonitorRefreshRateUncached(hMon);
+
+    bool changed = false;
+    AcquireSRWLockExclusive(&g_refreshRateCacheLock);
+    if (hMon != g_cachedRefreshMonitor || std::fabs(queriedHz - g_cachedRefreshRateHz) > 0.05f) {
+        g_cachedRefreshMonitor = hMon;
+        g_cachedRefreshRateHz  = queriedHz;
+        changed = true;
+    }
+    ReleaseSRWLockExclusive(&g_refreshRateCacheLock);
+
+    if (changed) {
+        log::Info("Framerate: MaxFps=-1 -> detected active display refresh rate %.2f Hz.", queriedHz);
+    }
+    return queriedHz;
+}
+
+float ResolveDesiredMaxVariableFps(const Config& cfg, HWND hwnd, bool forceDisplayRequery = false) {
+    if (cfg.maxFps < 0) {
+        return GetTargetDisplayRefreshRate(hwnd, forceDisplayRequery);
+    }
+    if (cfg.maxFps == 0) {
+        return kUnlimitedMaxVariableFps;
+    }
+    return static_cast<float>(cfg.maxFps);
+}
 
 std::string ToLower(std::string_view sv) {
     std::string out(sv);
@@ -248,7 +367,11 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
         args.emplace_back(tok);
     }
 
-    const int effectiveMaxFps = (cfg.maxFps == 0) ? 1000 : cfg.maxFps;
+    const float desiredStartupFps = ResolveDesiredMaxVariableFps(cfg, nullptr, true);
+    const int effectiveCliMaxFps  = static_cast<int>(std::lround(desiredStartupFps));
+    if (cfg.maxFps == 0) {
+        log::Info("Framerate: MaxFps=0 -> unlimited framerate active.");
+    }
 
     args.emplace_back("-disable-client-correction");
     args.emplace_back("false");
@@ -257,7 +380,7 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
     args.emplace_back("1");
 
     args.emplace_back("-GameTime.MaxVariableFps");
-    args.emplace_back(std::to_string(effectiveMaxFps));
+    args.emplace_back(std::to_string(effectiveCliMaxFps));
 
     if (cfg.borderlessFullscreen) {
         RECT monRect{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
@@ -710,17 +833,22 @@ void* QuerySettingsContainerSeh(uintptr_t settingsMgr, const fb::ClassInfo* ci) 
     }
 }
 
-void ApplySettingsToContainer(const fb::ClassInfo* typeInfo, void* rawContainer) {
+void ApplySettingsToContainer(const fb::ClassInfo* typeInfo, void* rawContainer, bool forceDisplayRequery) {
     if (!typeInfo || !rawContainer) {
         return;
     }
 
     auto* bytes = static_cast<uint8_t*>(rawContainer);
     const Config& cfg = Config::Get();
-    const float desiredMaxFps = static_cast<float>((cfg.maxFps == 0) ? 1000 : cfg.maxFps);
 
     if (typeInfo == g_settingsMeta.ciGameTimeSettings) {
+        const HWND targetHwnd = reinterpret_cast<HWND>(g_targetWindowHwnd.load(std::memory_order_relaxed));
+        const float desiredMaxFps = ResolveDesiredMaxVariableFps(cfg, targetHwnd, forceDisplayRequery);
+
         AcquireSRWLockExclusive(&g_settingsSyncLock);
+        if (cfg.maxFps == 0 && !g_loggedUnlimitedMode) {
+            g_loggedUnlimitedMode = true;
+        }
         if (!g_loggedSimRateBaseline) {
             const float curSim = (g_settingsMeta.offMaxSimFps != 0)
                                      ? *reinterpret_cast<const float*>(bytes + g_settingsMeta.offMaxSimFps)
@@ -731,11 +859,19 @@ void ApplySettingsToContainer(const fb::ClassInfo* typeInfo, void* rawContainer)
             const float curVar = (g_settingsMeta.offMaxVariableFps != 0)
                                      ? *reinterpret_cast<const float*>(bytes + g_settingsMeta.offMaxVariableFps)
                                      : -1.0f;
-            log::Info(
-                "SettingsManager: live GameTimeSettings (MaxVariableFps=%.1f, MaxSimFps=%.1f, ForceSimRate=%u)",
-                curVar,
-                curSim,
-                curForce);
+            if (cfg.maxFps == 0) {
+                log::Info(
+                    "SettingsManager: live GameTimeSettings (MaxVariableFps=Unlimited[%.0f], MaxSimFps=%.1f, ForceSimRate=%u)",
+                    curVar,
+                    curSim,
+                    curForce);
+            } else {
+                log::Info(
+                    "SettingsManager: live GameTimeSettings (MaxVariableFps=%.2f, MaxSimFps=%.1f, ForceSimRate=%u)",
+                    curVar,
+                    curSim,
+                    curForce);
+            }
             g_loggedSimRateBaseline = true;
         }
 
@@ -744,7 +880,11 @@ void ApplySettingsToContainer(const fb::ClassInfo* typeInfo, void* rawContainer)
             if (std::fabs(*maxVarPtr - desiredMaxFps) > 0.05f) {
                 const float prev = *maxVarPtr;
                 *maxVarPtr = desiredMaxFps;
-                log::Info("SettingsManager: set GameTimeSettings.MaxVariableFps: %.1f -> %.1f", prev, desiredMaxFps);
+                if (cfg.maxFps == 0) {
+                    log::Info("SettingsManager: set GameTimeSettings.MaxVariableFps: %.2f -> Unlimited (%.0f)", prev, desiredMaxFps);
+                } else {
+                    log::Info("SettingsManager: set GameTimeSettings.MaxVariableFps: %.2f -> %.2f", prev, desiredMaxFps);
+                }
             }
         }
 
@@ -925,7 +1065,7 @@ bool ValidateSettingsContainerSeh(uintptr_t contAddr, size_t totalSize, uintptr_
     }
 }
 
-void SyncKnownSettingsContainersNow() {
+void SyncKnownSettingsContainersNow(bool forceDisplayRequery = false) {
     // Zero-syscall SEH validation (eliminates VirtualQuery syscalls on Dx11Render Present thread).
     uintptr_t settingsMgr = 0;
     if (!ReadSettingsManagerPtrSeh(settingsMgr)) {
@@ -955,7 +1095,7 @@ void SyncKnownSettingsContainersNow() {
         uintptr_t contVft = 0;
         if (ValidateSettingsContainerSeh(contAddr, ci->getSize(), contVft) &&
             mem::IsRangeWithin(contVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
-            ApplySettingsToContainer(ci, container);
+            ApplySettingsToContainer(ci, container, forceDisplayRequery);
         }
     }
 }
@@ -994,7 +1134,10 @@ void InstallSettingsManagerSync() {
     log::Info("Armed deferred SettingsManager container sync.");
 }
 
-void RefreshEngineSettings() {
+void RefreshEngineSettings(void* hwnd) {
+    if (hwnd != nullptr) {
+        g_targetWindowHwnd.store(reinterpret_cast<uintptr_t>(hwnd), std::memory_order_relaxed);
+    }
     if (!g_settingsSyncInstalled.load(std::memory_order_acquire) || g_qpcFreq <= 0) {
         return;
     }
@@ -1013,15 +1156,18 @@ void RefreshEngineSettings() {
             now.QuadPart + interval,
             std::memory_order_relaxed,
             std::memory_order_relaxed)) {
-        SyncKnownSettingsContainersNow();
+        SyncKnownSettingsContainersNow(false);
     }
 }
 
-void ForceRefreshEngineSettings() {
+void ForceRefreshEngineSettings(void* hwnd) {
+    if (hwnd != nullptr) {
+        g_targetWindowHwnd.store(reinterpret_cast<uintptr_t>(hwnd), std::memory_order_relaxed);
+    }
     if (!g_settingsSyncInstalled.load(std::memory_order_acquire)) {
         return;
     }
-    SyncKnownSettingsContainersNow();
+    SyncKnownSettingsContainersNow(true);
 }
 
 void NotifyGameplaySimTick() noexcept {
