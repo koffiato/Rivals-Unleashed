@@ -10,6 +10,9 @@ namespace ru::interp {
 
 void ApplyVehicleInterpolation();
 
+// Returns true once ClientRaceVehicleComponent size expansion (0x13D0 -> 0x1530) and hooks succeeded.
+bool IsVehicleInterpolationActive();
+
 // Safely retrieves the frame-interpolated body transform of an fb::ClientRaceVehicleComponent
 // instance. Falls back to the component's raw body transform if history is not yet initialized,
 // and returns false if clientRaceVehicleComponent is null or vehicle interpolation is inactive.

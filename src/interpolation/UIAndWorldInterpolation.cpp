@@ -7,6 +7,7 @@
 #include "core/SideTable.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
+#include "interpolation/VehicleInterpolation.h"
 
 #include <MinHook.h>
 #include <safetyhook.hpp>
@@ -558,8 +559,8 @@ void ApplyUIAndWorldInterpolation() {
     }
 
     // 1. ClientUIVehicleDisplayEntity::update -> read ClientRaceVehicleComponent::m_interpolatedTransform (+0x13F0)
-    // Only redirect if VehicleInterpolation is also enabled (which initializes +0x13F0).
-    if (cfg.enableVehicleAndCamera) {
+    // Only redirect if VehicleInterpolation actually expanded ClientRaceVehicleComponent to 0x1530.
+    if (cfg.enableVehicleAndCamera && IsVehicleInterpolationActive()) {
         const uint8_t patch1[] = {0xF0, 0x13};
         const uint8_t patch2[] = {0x00, 0x14};
         const uint8_t patch3[] = {0x10, 0x14};

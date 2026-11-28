@@ -5,8 +5,10 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 
 namespace ru::mem {
@@ -16,11 +18,31 @@ constexpr uintptr_t kRivalsExpectedBase = 0x140000000ULL;
 constexpr uint32_t kRivalsExpectedTimestamp = 0x52F0EC6FU;
 constexpr uintptr_t kMaxRelJumpRange = 0x7FFF0000ULL;
 
-// Known vtable stub addresses in NFS14.exe .text (confirmed via .rdata vtables):
-// 0x140169F90 = empty virtual stub (`ret` -> 0xC3)
-// 0x14030A0B0 = return-false virtual stub (`xor al, al; ret` -> 32 C0 C3)
-constexpr uintptr_t kKnownRetStubAddr = 0x140169F90ULL;
-constexpr uintptr_t kExecutionContextHookAddr = 0x14016860DULL;
+struct CiphertextProbe {
+    uintptr_t address;
+    uint8_t diskBytes[16];
+};
+
+// Exact on-disk encrypted bytes verified from NFS14.exe v1.4.0.0 x64 (TimeDateStamp = 0x52F0EC6F)
+// across .text, typeinfo, and fieldinf. Core/Activation64.dll decrypts these sections in memory
+// before transferring control to __tmainCRTStartup.
+constexpr CiphertextProbe kUnpackProbes[] = {
+    // .text @ 0x14016860D (fb::ExecutionContext)
+    {0x14016860DULL, {0x7A, 0x85, 0x4F, 0xA5, 0x82, 0xC9, 0x90, 0xCA, 0xFB, 0x89, 0x2F, 0x46, 0xFA, 0x53, 0xED, 0x64}},
+    // .text @ 0x140169F90 (shared virtual no-op stub)
+    {0x140169F90ULL, {0x83, 0xE5, 0x51, 0xB7, 0x8A, 0x05, 0xDD, 0xDD, 0x03, 0x0C, 0xF8, 0xE1, 0x76, 0x0B, 0x03, 0xF0}},
+    // .text @ 0x14030A0B0 (shared virtual return-false stub)
+    {0x14030A0B0ULL, {0xF7, 0x79, 0x1F, 0xAE, 0xC6, 0x17, 0xF7, 0xAA, 0x51, 0xEC, 0x62, 0x34, 0x2F, 0x60, 0x22, 0x04}},
+    // typeinfo @ 0x141F717F0 (fb::ClientSettings ClassInfo)
+    {0x141F717F0ULL, {0x08, 0x02, 0x44, 0x50, 0x91, 0xEC, 0x5E, 0x72, 0x01, 0x9B, 0xC2, 0xFE, 0x13, 0x4E, 0x77, 0x39}},
+    // typeinfo @ 0x141FA9D80 (fb::ClientRaceVehicleComponent ClassInfoData)
+    {0x141FA9D80ULL, {0x4C, 0xA2, 0x52, 0x56, 0xDB, 0xF3, 0xDA, 0x06, 0x05, 0x95, 0x4B, 0x50, 0xC2, 0x7A, 0xC8, 0xB0}},
+    // fieldinf @ 0x142028000 (start of fieldinf section)
+    {0x142028000ULL, {0x13, 0xD8, 0x5E, 0x66, 0xB1, 0x6C, 0xBA, 0x2D, 0x59, 0xED, 0xD1, 0x4F, 0x33, 0xF4, 0x99, 0x2D}},
+};
+
+std::atomic<bool> g_unpackConfirmed{false};
+std::once_flag g_unpackLogOnce;
 
 std::string FormatHex(const uint8_t* bytes, size_t count) {
     std::string out;
@@ -238,29 +260,36 @@ bool IsMainExecutableRivalsX64() {
 }
 
 bool IsExecutableUnpacked() {
+    if (g_unpackConfirmed.load(std::memory_order_acquire)) {
+        return true;
+    }
+
     if (!IsMainExecutableRivalsX64()) {
         return false;
     }
-    if (!IsMemoryReadable(kKnownRetStubAddr, 4) || !IsMemoryReadable(kExecutionContextHookAddr, 16)) {
-        return false;
+
+    static constexpr uint8_t kZero16[16] = {};
+    for (const CiphertextProbe& probe : kUnpackProbes) {
+        if (!IsMemoryReadable(probe.address, sizeof(probe.diskBytes))) {
+            return false;
+        }
+        const auto* live = reinterpret_cast<const uint8_t*>(probe.address);
+        if (std::memcmp(live, probe.diskBytes, sizeof(probe.diskBytes)) == 0 ||
+            std::memcmp(live, kZero16, sizeof(kZero16)) == 0) {
+            return false;
+        }
     }
 
-    // 0x140169F90 is Frostbite's shared no-op virtual stub (`ret` = 0xC3) referenced across .rdata vtables.
-    // On disk before Core/Activation64.dll decrypts .text, these addresses hold high-entropy ciphertext.
-    const uint8_t retByte = *reinterpret_cast<const uint8_t*>(kKnownRetStubAddr);
-    if (retByte != 0xC3) {
-        return false;
-    }
-
-    // Double-check 0x14030A0B0 (`return false` virtual stub -> `xor al, al; ret` = 32 C0 C3 or 33 C0 C3).
-    if (!IsMemoryReadable(0x14030A0B0ULL, 3)) {
-        return false;
-    }
-    const auto* stubFalse = reinterpret_cast<const uint8_t*>(0x14030A0B0ULL);
-    const bool validFalseStub =
-        (stubFalse[0] == 0x32 && stubFalse[1] == 0xC0 && stubFalse[2] == 0xC3) ||
-        (stubFalse[0] == 0x33 && stubFalse[1] == 0xC0 && stubFalse[2] == 0xC3);
-    return validFalseStub;
+    g_unpackConfirmed.store(true, std::memory_order_release);
+    std::call_once(g_unpackLogOnce, []() {
+        const std::string execHex = FormatHex(reinterpret_cast<const uint8_t*>(0x14016860DULL), 8);
+        const std::string stubHex = FormatHex(reinterpret_cast<const uint8_t*>(0x140169F90ULL), 8);
+        log::Info(
+            "Detected unpacked NFS14.exe (.text/typeinfo/fieldinf): [0x14016860D]=[%s] [0x140169F90]=[%s]",
+            execHex.c_str(),
+            stubHex.c_str());
+    });
+    return true;
 }
 
 } // namespace ru::mem

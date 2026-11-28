@@ -315,6 +315,10 @@ bool InstallMinHook(uintptr_t targetAddr, void* detour, void** outOrig, const ch
 
 } // namespace
 
+bool IsVehicleInterpolationActive() {
+    return g_vehicleInterpActive.load(std::memory_order_acquire);
+}
+
 bool TryGetVehicleInterpolatedBodyTransform(
     const void* clientRaceVehicleComponent,
     fb::LinearTransform& outTransform) {

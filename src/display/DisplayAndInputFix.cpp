@@ -6,6 +6,7 @@
 #include "display/DisplayAndInputFix.h"
 
 #include "core/Config.h"
+#include "core/EngineSettings.h"
 #include "core/Logger.h"
 
 #include <windows.h>
@@ -96,6 +97,8 @@ void ApplyDpiFixInternal(bool allowLoadLibrary) {
 using CreateDXGIFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
 using CreateSwapChainFn = HRESULT(STDMETHODCALLTYPE*)(
     IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
+using PresentFn = HRESULT(STDMETHODCALLTYPE*)(
+    IDXGISwapChain*, UINT, UINT);
 using SetFullscreenStateFn = HRESULT(STDMETHODCALLTYPE*)(
     IDXGISwapChain*, BOOL, IDXGIOutput*);
 using GetFullscreenStateFn = HRESULT(STDMETHODCALLTYPE*)(
@@ -106,9 +109,11 @@ using ResizeTargetFn = HRESULT(STDMETHODCALLTYPE*)(
 CreateDXGIFactoryFn g_origCreateDXGIFactory = nullptr;
 CreateDXGIFactoryFn g_origCreateDXGIFactory1 = nullptr;
 CreateSwapChainFn g_origCreateSwapChain = nullptr;
+PresentFn g_origPresent = nullptr;
 SetFullscreenStateFn g_origSetFullscreenState = nullptr;
 GetFullscreenStateFn g_origGetFullscreenState = nullptr;
 ResizeTargetFn g_origResizeTarget = nullptr;
+std::atomic<bool> g_loggedPresentVsync{false};
 
 std::mutex g_dxgiHookMutex;
 bool g_factoryVtableHooked = false;
@@ -267,6 +272,28 @@ HRESULT STDMETHODCALLTYPE Hooked_ResizeTarget(
     return g_origResizeTarget(pSwapChain, pNewTargetParameters);
 }
 
+HRESULT STDMETHODCALLTYPE Hooked_Present(
+    IDXGISwapChain* pSwapChain,
+    UINT SyncInterval,
+    UINT Flags) {
+    ru::engine::RefreshEngineSettings();
+
+    const int vsyncCfg = ru::Config::Get().vsync;
+    if ((Flags & DXGI_PRESENT_TEST) == 0 && (vsyncCfg == 0 || vsyncCfg == 1)) {
+        const UINT desiredSync = (vsyncCfg == 1) ? 1u : 0u;
+        if (!g_loggedPresentVsync.exchange(true, std::memory_order_relaxed)) {
+            ru::log::Info(
+                "Display: Enforcing VSync=%d (SyncInterval=%u, gameRequested=%u) in IDXGISwapChain::Present.",
+                vsyncCfg,
+                desiredSync,
+                SyncInterval);
+        }
+        SyncInterval = desiredSync;
+    }
+
+    return g_origPresent(pSwapChain, SyncInterval, Flags);
+}
+
 void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
     if (!pSwapChain) {
         return;
@@ -281,11 +308,19 @@ void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
         return;
     }
 
+    void* presentTarget = vtable[8];
     void* setFsTarget = vtable[10];
     void* getFsTarget = vtable[11];
     void* resizeTarget = vtable[14];
 
     bool ok = true;
+    if (MH_CreateHook(presentTarget, reinterpret_cast<LPVOID>(&Hooked_Present),
+                      reinterpret_cast<void**>(&g_origPresent)) == MH_OK) {
+        MH_EnableHook(presentTarget);
+    } else {
+        ok = false;
+    }
+
     if (MH_CreateHook(setFsTarget, reinterpret_cast<LPVOID>(&Hooked_SetFullscreenState),
                       reinterpret_cast<void**>(&g_origSetFullscreenState)) == MH_OK) {
         MH_EnableHook(setFsTarget);
@@ -309,7 +344,7 @@ void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
 
     g_swapChainVtableHooked = true;
     if (ok) {
-        ru::log::Info("Display: Hooked IDXGISwapChain (SetFullscreenState/GetFullscreenState/ResizeTarget).");
+        ru::log::Info("Display: Hooked IDXGISwapChain (Present/SetFullscreenState/GetFullscreenState/ResizeTarget).");
     } else {
         ru::log::Warn("Display: Partial failure hooking IDXGISwapChain vtable slots.");
     }
@@ -821,7 +856,9 @@ void InstallDisplayAndInputHooks() {
         ApplyDpiFixInternal(true);
     }
 
-    if (cfg.borderlessFullscreen) {
+    // Always hook DXGI factory creation so IDXGISwapChain::Present enforces VSync and
+    // SettingsManager sync even when BorderlessFullscreen is disabled.
+    {
         void* target0 = nullptr;
         if (MH_CreateHookApiEx(
                 L"dxgi.dll",

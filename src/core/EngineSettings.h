@@ -11,6 +11,13 @@ void InstallEarlyExecutionContextHook(void (*onEngineReadyCallback)());
 // Opportunistic trigger called from proxy entrypoints or deferred watchdog once unpacked.
 void TriggerEngineReadyIfUnpacked();
 
+// Installs direct in-memory fb::SettingsManager container synchronization (belt-and-suspenders
+// guarantee alongside ExecutionContext CLI args, protecting against late attach or profile overrides).
+void InstallSettingsManagerSync();
+
+// Fast QPC-throttled settings re-verification safe to invoke once per Present frame.
+void RefreshEngineSettings();
+
 // Updates and retrieves the exponentially smoothed render frame delta (clamped to [1/240s, 1/30s]).
 void UpdateFrameDelta(float dtSeconds);
 float GetSmoothedFrameDelta();

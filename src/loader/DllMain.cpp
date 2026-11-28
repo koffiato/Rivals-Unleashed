@@ -87,6 +87,7 @@ void InitializeAllSubsystems() {
         cfg.fixKeyboardInput ? 1 : 0);
 
     display::InstallDisplayAndInputHooks();
+    engine::InstallSettingsManagerSync();
     fb_patch::InstallBlueprintPatcher();
 
     if (cfg.enableVehicleAndCamera) {
