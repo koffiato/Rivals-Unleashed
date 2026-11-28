@@ -1,0 +1,215 @@
+// SPDX-License-Identifier: MIT
+#include "loader/LoaderCommon.h"
+
+#include "core/Config.h"
+#include "core/EngineSettings.h"
+#include "core/Logger.h"
+#include "core/Memory.h"
+
+#include "audio/GinsuAudioFix.h"
+#include "display/DisplayAndInputFix.h"
+#include "frostbite/BlueprintPatcher.h"
+#include "interpolation/CameraInterpolation.h"
+#include "interpolation/DriverAndAero.h"
+#include "interpolation/HelicopterInterpolation.h"
+#include "interpolation/UIAndWorldInterpolation.h"
+#include "interpolation/VehicleInterpolation.h"
+#include "interpolation/WeaponInterpolation.h"
+#include "interpolation/WheelAndFxInterpolation.h"
+
+#include <windows.h>
+#include <MinHook.h>
+
+#include <atomic>
+#include <cwchar>
+#include <filesystem>
+#include <string>
+
+namespace ru::loader {
+namespace {
+
+HANDLE g_singleInstanceMutex = nullptr;
+std::atomic<bool> g_isRivalsActive{false};
+std::atomic<bool> g_minHookInitialized{false};
+
+std::filesystem::path GetModuleDirectory(HMODULE mod) {
+    wchar_t buf[MAX_PATH * 4]{};
+    const DWORD len = GetModuleFileNameW(mod, buf, static_cast<DWORD>(std::size(buf)));
+    if (len == 0 || len >= std::size(buf)) {
+        return {};
+    }
+    return std::filesystem::path(buf).parent_path();
+}
+
+std::wstring GetExecutableFilename() {
+    wchar_t buf[MAX_PATH * 4]{};
+    const DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+    if (len == 0 || len >= std::size(buf)) {
+        return {};
+    }
+    return std::filesystem::path(buf).filename().wstring();
+}
+
+const char* GetBuildTargetName() {
+#if defined(RU_PROXY_DINPUT8)
+    return "dinput8.dll proxy";
+#elif defined(RU_PROXY_D3D11)
+    return "d3d11.dll proxy";
+#elif defined(RU_TARGET_ASI)
+    return "RivalsUnleashed.asi";
+#else
+    return "RivalsUnleashed";
+#endif
+}
+
+void InitializeAllSubsystems() {
+    const MH_STATUS mhStatus = MH_Initialize();
+    if (mhStatus == MH_OK || mhStatus == MH_ERROR_ALREADY_INITIALIZED) {
+        g_minHookInitialized.store(mhStatus == MH_OK, std::memory_order_release);
+    } else {
+        log::Error("MinHook initialization failed with status %d", static_cast<int>(mhStatus));
+        return;
+    }
+
+    const Config& cfg = Config::Get();
+    log::Info(
+        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Borderless=%d, HighDPI=%d, Keyboard=%d",
+        GetBuildTargetName(),
+        cfg.maxFps,
+        cfg.vsync,
+        cfg.enableVehicleAndCamera ? 1 : 0,
+        cfg.enableHelicoptersAndProjectiles ? 1 : 0,
+        cfg.enableUIAndHud ? 1 : 0,
+        cfg.fixDriverAnimation ? 1 : 0,
+        cfg.fixEngineAudio ? 1 : 0,
+        cfg.borderlessFullscreen ? 1 : 0,
+        cfg.fixHighDpiScaling ? 1 : 0,
+        cfg.fixKeyboardInput ? 1 : 0);
+
+    display::InstallDisplayAndInputHooks();
+    fb_patch::InstallBlueprintPatcher();
+
+    if (cfg.enableVehicleAndCamera) {
+        interp::ApplyVehicleInterpolation();
+        interp::ApplyWheelAndFxInterpolation();
+        interp::ApplyCameraInterpolation();
+    }
+
+    if (cfg.enableVehicleAndCamera || cfg.fixDriverAnimation) {
+        interp::ApplyDriverAndAeroInterpolation();
+    }
+
+    if (cfg.enableHelicoptersAndProjectiles) {
+        interp::ApplyHelicopterInterpolation();
+    }
+
+    if (cfg.enableUIAndHud) {
+        interp::ApplyUIAndWorldInterpolation();
+        interp::ApplyWeaponInterpolation();
+    }
+
+    if (cfg.fixEngineAudio) {
+        audio::ApplyGinsuAudioFixes();
+    }
+
+    log::Info("All enabled Rivals-Unleashed subsystems initialized.");
+}
+
+void OnProcessAttach(HINSTANCE hinstDLL) {
+    DisableThreadLibraryCalls(hinstDLL);
+
+    // Quick check before creating mutex/log: ignore helper processes like ActivationUI.exe
+    if (!mem::IsMainExecutableRivalsX64()) {
+        const std::wstring exeName = GetExecutableFilename();
+        if (_wcsicmp(exeName.c_str(), L"NFS14_x86.exe") == 0) {
+            const std::filesystem::path exeDir = GetModuleDirectory(nullptr);
+            if (!exeDir.empty()) {
+                log::Init(exeDir / L"RivalsUnleashed.log", false);
+                log::Warn("Detected 32-bit NFS14_x86.exe. Rivals-Unleashed requires 64-bit NFS14.exe; staying inactive.");
+                log::Shutdown();
+            }
+        }
+        return;
+    }
+
+    // Single-instance per-process guard (prevents double-hooking if both dinput8.dll and .asi exist)
+    wchar_t mutexName[96]{};
+    std::swprintf(mutexName, std::size(mutexName), L"Local\\RivalsUnleashed_Loaded_%lu", GetCurrentProcessId());
+    HANDLE hMutex = CreateMutexW(nullptr, FALSE, mutexName);
+    if (!hMutex) {
+        return;
+    }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        CloseHandle(hMutex);
+        return;
+    }
+    g_singleInstanceMutex = hMutex;
+
+    const std::filesystem::path exeDir = GetModuleDirectory(nullptr);
+    const std::filesystem::path dllDir = GetModuleDirectory(hinstDLL);
+
+    std::filesystem::path iniPath = exeDir / L"RivalsUnleashed.ini";
+    bool iniFound = Config::Load(iniPath);
+    if (!iniFound && !dllDir.empty() && dllDir != exeDir) {
+        iniPath = dllDir / L"RivalsUnleashed.ini";
+        iniFound = Config::Load(iniPath);
+    }
+
+    const Config& cfg = Config::Get();
+    log::Init(exeDir / L"RivalsUnleashed.log", cfg.debugLog);
+    log::Info("Rivals-Unleashed attached via %s (PID=%lu)", GetBuildTargetName(), GetCurrentProcessId());
+    if (iniFound) {
+        log::Info("Loaded configuration from %s", iniPath.string().c_str());
+    } else {
+        log::Info("RivalsUnleashed.ini not found; using built-in defaults (MaxFps=%d)", cfg.maxFps);
+    }
+
+    g_isRivalsActive.store(true, std::memory_order_release);
+
+    // Apply Per-Monitor DPI Awareness V2 immediately before any game window is created
+    if (cfg.fixHighDpiScaling) {
+        display::ApplyEarlyDpiFix();
+    }
+
+    // Arm Loader-Lock-safe deferred initialization (never suspends threads or calls MinHook inside DllMain)
+    engine::InstallEarlyExecutionContextHook(&InitializeAllSubsystems);
+}
+
+void OnProcessDetach(LPVOID lpvReserved) {
+    // When lpvReserved != nullptr, the process is terminating: do NOT unhook or touch locks
+    // across potentially terminated threads (prevents exit-time crashes).
+    if (lpvReserved != nullptr) {
+        return;
+    }
+
+    if (g_minHookInitialized.exchange(false, std::memory_order_acq_rel)) {
+        MH_Uninitialize();
+    }
+
+    if (g_isRivalsActive.exchange(false, std::memory_order_acq_rel)) {
+        log::Info("Rivals-Unleashed detaching cleanly.");
+        log::Shutdown();
+    }
+
+    if (g_singleInstanceMutex) {
+        CloseHandle(g_singleInstanceMutex);
+        g_singleInstanceMutex = nullptr;
+    }
+}
+
+} // namespace
+
+bool IsRivalsActiveForProcess() {
+    return g_isRivalsActive.load(std::memory_order_acquire);
+}
+
+} // namespace ru::loader
+
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
+    if (fdwReason == DLL_PROCESS_ATTACH) {
+        ru::loader::OnProcessAttach(hinstDLL);
+    } else if (fdwReason == DLL_PROCESS_DETACH) {
+        ru::loader::OnProcessDetach(lpvReserved);
+    }
+    return TRUE;
+}
