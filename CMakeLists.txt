@@ -100,21 +100,7 @@ set_target_properties(rivals_dinput8 PROPERTIES
 )
 target_link_libraries(rivals_dinput8 PRIVATE ru_common)
 
-# Target 2: d3d11.dll proxy
-add_library(rivals_d3d11 SHARED
-    src/loader/DllMain.cpp
-    src/loader/ProxyD3D11.cpp
-    src/loader/ProxyD3D11.def
-)
-target_compile_definitions(rivals_d3d11 PRIVATE RU_PROXY_D3D11=1)
-set_target_properties(rivals_d3d11 PROPERTIES
-    PREFIX ""
-    OUTPUT_NAME "d3d11"
-    SUFFIX ".dll"
-)
-target_link_libraries(rivals_d3d11 PRIVATE ru_common)
-
-# Target 3: RivalsUnleashed.asi plugin
+# Target 2: RivalsUnleashed.asi plugin
 add_library(rivals_asi SHARED
     src/loader/DllMain.cpp
 )

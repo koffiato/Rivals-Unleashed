@@ -54,8 +54,6 @@ std::wstring GetExecutableFilename() {
 const char* GetBuildTargetName() {
 #if defined(RU_PROXY_DINPUT8)
     return "dinput8.dll proxy";
-#elif defined(RU_PROXY_D3D11)
-    return "d3d11.dll proxy";
 #elif defined(RU_TARGET_ASI)
     return "RivalsUnleashed.asi";
 #else

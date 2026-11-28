@@ -14,8 +14,8 @@ A standalone, Frosty-free x64 framerate unlocker, full-scene frame interpolator,
 
 ## Installation
 
-1. Build or grab one of the x64 release binaries:
-   - `dinput8.dll` (recommended primary proxy)
+1. Build or grab **one** of the x64 release binaries:
+   - `dinput8.dll` (recommended)
    - `RivalsUnleashed.asi` (for ASI loaders)
 2. Copy your chosen binary and `RivalsUnleashed.ini` into your **Need for Speed: Rivals** installation directory (next to `NFS14.exe`).
 3. Customize `RivalsUnleashed.ini` if desired and launch the game normally (Steam, EA App, or Frosty).
