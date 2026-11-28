@@ -182,14 +182,25 @@ void ApplyGinsuAudioFixes() {
     mem::PatchBytes(kAddrGinsuFreqCopy, kMovXmm7, sizeof(kMovXmm7));
     mem::PatchBytes(kAddrGinsuFreqJump, kJmpShort, sizeof(kJmpShort));
 
-    // Clamp decremented mfSlewSamplesRemaining >= 0.0f in xmm1 and store xmm1 instead of xmm3.
-    if (auto res = SafetyHookMid::create(reinterpret_cast<void*>(kAddrGinsuSlewRemaining), &OnGinsuClampSlewRemaining)) {
-        g_slewRemainingHook = std::move(*res);
-        static constexpr uint8_t kModRmXmm1[1] = { 0x8B };
-        mem::PatchBytes(kAddrGinsuSlewStoreReg, kModRmXmm1, sizeof(kModRmXmm1));
-    } else {
-        log::Error("GinsuAudioFix: failed to install slew-remaining MidHook at 0x%llX.",
-                   static_cast<unsigned long long>(kAddrGinsuSlewRemaining));
+    // Swap `movss [rbx+0x218], xmm3` (0x9B) -> `xmm1` (0x8B) BEFORE installing SafetyHookMid at
+    // 0x141031552 so neither instruction relocation into a trampoline nor 14-byte FF 25 fallback
+    // can ever miss the register swap or overwrite a jump address!
+    static constexpr uint8_t kExpectedModRmXmm3[1] = { 0x9B };
+    static constexpr uint8_t kPatchedModRmXmm1[1]  = { 0x8B };
+    if (mem::PatchBytesVerified(
+            kAddrGinsuSlewStoreReg,
+            kExpectedModRmXmm3,
+            kPatchedModRmXmm1,
+            sizeof(kPatchedModRmXmm1),
+            "GinsuPlayer::mfSlewSamplesRemaining(xmm3->xmm1)")) {
+        if (auto res = SafetyHookMid::create(reinterpret_cast<void*>(kAddrGinsuSlewRemaining), &OnGinsuClampSlewRemaining)) {
+            g_slewRemainingHook = std::move(*res);
+        } else {
+            // Roll back ModRM swap if MidHook failed so original xmm3 store stays intact.
+            mem::PatchBytes(kAddrGinsuSlewStoreReg, kExpectedModRmXmm3, sizeof(kExpectedModRmXmm3));
+            log::Error("GinsuAudioFix: failed to install slew-remaining MidHook at 0x%llX.",
+                       static_cast<unsigned long long>(kAddrGinsuSlewRemaining));
+        }
     }
 
     // Prevent Ginsu synthesis buffer overruns (>223 samples).

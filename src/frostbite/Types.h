@@ -1049,8 +1049,9 @@ struct PropertyConnection
     DataContainer* target;
     s32 sourceFieldId;
     s32 targetFieldId;
+    bool shouldNetworkValue;
 };
-static_assert(sizeof(PropertyConnection) == 0x18, "Wrong PropertyConnection size!");
+static_assert(sizeof(PropertyConnection) == 0x20, "Wrong PropertyConnection size!");
 
 struct LinkConnection
 {

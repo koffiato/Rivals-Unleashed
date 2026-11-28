@@ -113,7 +113,8 @@ SRWLOCK g_settingsSyncLock = SRWLOCK_INIT;
 std::atomic<bool> g_settingsSyncInstalled{false};
 std::atomic<int64_t> g_nextRefreshQpc{0};
 int64_t g_qpcFreq = 0;
-bool g_loggedSimRateBaseline = false;
+bool g_loggedSimRateBaseline        = false;
+bool g_loggedClientSettingsBaseline = false;
 
 std::string ToLower(std::string_view sv) {
     std::string out(sv);
@@ -701,6 +702,19 @@ void ApplySettingsToContainer(const fb::ClassInfo* typeInfo, void* rawContainer)
 
     if (typeInfo == g_settingsMeta.ciClientSettings) {
         AcquireSRWLockExclusive(&g_settingsSyncLock);
+        if (!g_loggedClientSettingsBaseline) {
+            const unsigned curVfi = (g_settingsMeta.offVisualFrameInterp != 0)
+                                        ? *reinterpret_cast<const uint8_t*>(bytes + g_settingsMeta.offVisualFrameInterp)
+                                        : 0u;
+            const unsigned curVs = (g_settingsMeta.offClientVsyncEnable != 0)
+                                       ? *reinterpret_cast<const uint8_t*>(bytes + g_settingsMeta.offClientVsyncEnable)
+                                       : 0u;
+            log::Info(
+                "SettingsManager: live ClientSettings (VisualFrameInterpolation=%u, VsyncEnable=%u)",
+                curVfi,
+                curVs);
+            g_loggedClientSettingsBaseline = true;
+        }
         if (g_settingsMeta.offVisualFrameInterp != 0) {
             auto* vfiPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offVisualFrameInterp);
             if (*vfiPtr != 1) {
@@ -768,9 +782,14 @@ void ApplySettingsToContainer(const fb::ClassInfo* typeInfo, void* rawContainer)
 }
 
 void SyncKnownSettingsContainersNow() {
-    // Wait until Frostbite has initialized SettingsManager (*0x141CACD28 != 0).
-    if (!mem::IsMemoryReadable(kSettingsManagerSingleton, sizeof(uintptr_t)) ||
-        *reinterpret_cast<const uintptr_t*>(kSettingsManagerSingleton) == 0) {
+    // 0x141CACD28 holds the heap pointer `fb::SettingsManager* g_settingsManager` (verified 0x66A123B0 in live dump);
+    // dereference it before passing as `rcx` (`this`) to 0x14016FAC0!
+    if (!mem::IsMemoryReadable(kSettingsManagerSingleton, sizeof(uintptr_t))) {
+        return;
+    }
+    const uintptr_t settingsMgr = *reinterpret_cast<const uintptr_t*>(kSettingsManagerSingleton);
+    if (settingsMgr < 0x10000ULL || settingsMgr > 0x00007FFFFFFEFFFFULL ||
+        !mem::IsMemoryReadable(settingsMgr, 0x20)) {
         return;
     }
 
@@ -791,9 +810,14 @@ void SyncKnownSettingsContainersNow() {
         if (!ci) {
             continue;
         }
-        void* container = QuerySettingsContainerSeh(kSettingsManagerSingleton, ci);
-        if (container != nullptr && mem::IsMemoryReadable(reinterpret_cast<uintptr_t>(container), ci->getSize())) {
-            ApplySettingsToContainer(ci, container);
+        void* container = QuerySettingsContainerSeh(settingsMgr, ci);
+        const auto contAddr = reinterpret_cast<uintptr_t>(container);
+        if (contAddr >= 0x10000ULL && contAddr <= 0x00007FFFFFFEFFFFULL &&
+            mem::IsMemoryReadable(contAddr, ci->getSize())) {
+            const uintptr_t contVft = *reinterpret_cast<const uintptr_t*>(contAddr);
+            if (mem::IsRangeWithin(contVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
+                ApplySettingsToContainer(ci, container);
+            }
         }
     }
 }

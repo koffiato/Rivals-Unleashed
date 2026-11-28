@@ -139,6 +139,47 @@ bool IsVirtualFullscreen(IDXGISwapChain* swapChain) {
     return it != g_virtualFullscreenState.end() && it->second;
 }
 
+struct AsyncBorderlessParams {
+    HWND hwnd;
+    LONG_PTR desiredStyle;
+    LONG_PTR desiredExStyle;
+    int x;
+    int y;
+    int w;
+    int h;
+};
+
+DWORD WINAPI ApplyBorderlessAsyncWorker(LPVOID param) {
+    auto* p = static_cast<AsyncBorderlessParams*>(param);
+    if (!p) {
+        return 0;
+    }
+
+    if (p->hwnd && IsWindow(p->hwnd)) {
+        const LONG_PTR curStyle = GetWindowLongPtrW(p->hwnd, GWL_STYLE);
+        if (curStyle != p->desiredStyle) {
+            SetWindowLongPtrW(p->hwnd, GWL_STYLE, p->desiredStyle);
+        }
+
+        const LONG_PTR curExStyle = GetWindowLongPtrW(p->hwnd, GWL_EXSTYLE);
+        if (curExStyle != p->desiredExStyle) {
+            SetWindowLongPtrW(p->hwnd, GWL_EXSTYLE, p->desiredExStyle);
+        }
+
+        SetWindowPos(
+            p->hwnd,
+            nullptr,
+            p->x,
+            p->y,
+            p->w,
+            p->h,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS);
+    }
+
+    delete p;
+    return 0;
+}
+
 void ApplyBorderlessWindow(HWND hwnd, int width, int height, IDXGIOutput* pTarget) {
     if (!hwnd || !IsWindow(hwnd)) {
         return;
@@ -179,25 +220,69 @@ void ApplyBorderlessWindow(HWND hwnd, int width, int height, IDXGIOutput* pTarge
     const int targetW = (monW > 0) ? monW : width;
     const int targetH = (monH > 0) ? monH : height;
 
-    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-    style &= ~static_cast<LONG_PTR>(
+    const LONG_PTR curStyle = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    LONG_PTR desiredStyle = curStyle;
+    desiredStyle &= ~static_cast<LONG_PTR>(
         WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
-    style |= static_cast<LONG_PTR>(WS_POPUP | WS_VISIBLE);
-    SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+    desiredStyle |= static_cast<LONG_PTR>(WS_POPUP | WS_VISIBLE);
 
-    LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    exStyle &= ~static_cast<LONG_PTR>(
+    const LONG_PTR curExStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    LONG_PTR desiredExStyle = curExStyle;
+    desiredExStyle &= ~static_cast<LONG_PTR>(
         WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
-    SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle);
 
-    SetWindowPos(
-        hwnd,
-        nullptr,
-        monRect.left,
-        monRect.top,
-        targetW,
-        targetH,
-        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    RECT curRect{};
+    const bool haveCurRect = (GetWindowRect(hwnd, &curRect) != FALSE);
+    if (haveCurRect &&
+        curStyle == desiredStyle &&
+        curExStyle == desiredExStyle &&
+        curRect.left == monRect.left &&
+        curRect.top == monRect.top &&
+        (curRect.right - curRect.left) == targetW &&
+        (curRect.bottom - curRect.top) == targetH) {
+        return;
+    }
+
+    const DWORD ownerTid = GetWindowThreadProcessId(hwnd, nullptr);
+    if (ownerTid == GetCurrentThreadId()) {
+        if (curStyle != desiredStyle) {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, desiredStyle);
+        }
+        if (curExStyle != desiredExStyle) {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desiredExStyle);
+        }
+        SetWindowPos(
+            hwnd,
+            nullptr,
+            monRect.left,
+            monRect.top,
+            targetW,
+            targetH,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    } else {
+        // Never send synchronous cross-thread WM_STYLECHANGED / WM_NCCALCSIZE / WM_SIZE from a DXGI
+        // render thread while WinMain may be waiting on an engine/render lock during level transitions!
+        auto* asyncParams = new AsyncBorderlessParams{
+            hwnd,
+            desiredStyle,
+            desiredExStyle,
+            monRect.left,
+            monRect.top,
+            targetW,
+            targetH,
+        };
+        if (!QueueUserWorkItem(&ApplyBorderlessAsyncWorker, asyncParams, WT_EXECUTEDEFAULT)) {
+            delete asyncParams;
+            SetWindowPos(
+                hwnd,
+                nullptr,
+                monRect.left,
+                monRect.top,
+                targetW,
+                targetH,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+    }
 
     ru::log::Debug("Display: Applied borderless window rect (%ld,%ld %dx%d) for requested %dx%d.",
                    monRect.left, monRect.top, targetW, targetH, width, height);

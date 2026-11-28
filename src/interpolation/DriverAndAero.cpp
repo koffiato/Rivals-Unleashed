@@ -135,12 +135,9 @@ struct AeroHistoryState {
     bool initialized                            = false;
 };
 
-using AnimDeletingDtorFn = void*(__fastcall*)(ClientAnimationComponentLayout* self, uint32_t flags);
-using AnimLifecycleFn    = void(__fastcall*)(ClientAnimationComponentLayout* self, void* info);
+using AnimDeletingDtorFn = void*(__fastcall*)(ClientAnimationComponentLayout* self, uintptr_t flags);
 
-AnimDeletingDtorFn g_origAnimDtor     = nullptr;
-AnimLifecycleFn    g_origAnimOnDeinit = nullptr;
-AnimLifecycleFn    g_origAnimOnInit   = nullptr;
+AnimDeletingDtorFn g_origAnimDtor = nullptr;
 
 ru::SideTable<ClientAnimationComponentLayout, AeroHistoryState> g_aeroStates;
 
@@ -203,19 +200,9 @@ void ApplyAeroInterpolation(
         forceWrite);
 }
 
-void* __fastcall hkAnimDeletingDtor(ClientAnimationComponentLayout* self, uint32_t flags) {
+void* __fastcall hkAnimDeletingDtor(ClientAnimationComponentLayout* self, uintptr_t flags) {
     g_aeroStates.Erase(self);
-    return g_origAnimDtor(self, flags);
-}
-
-void __fastcall hkAnimOnDeinit(ClientAnimationComponentLayout* self, void* info) {
-    g_aeroStates.Erase(self);
-    g_origAnimOnDeinit(self, info);
-}
-
-void __fastcall hkAnimOnInit(ClientAnimationComponentLayout* self, void* info) {
-    g_aeroStates.Erase(self);
-    g_origAnimOnInit(self, info);
+    return g_origAnimDtor ? g_origAnimDtor(self, flags) : nullptr;
 }
 
 void __fastcall hkAnimOnPostPhysicsUpdateSync(
@@ -351,36 +338,48 @@ void ApplyActiveAeroPatches() {
         return;
     }
 
-    // Hook lifecycle vtable slots (dtor @ 0x14154E6D8, onDeinit @ 0x14154E6F0, onInit @ 0x14154E748)
-    // to keep SideTable entries strictly bounded to live ClientAnimationComponent instances.
+    // Verified ClientAnimationComponent primary vtable starts at 0x14154E620 (slot[0] = 0x14086A100):
+    //   slot[8]  @ 0x14154E660 = 0x1407D4B80 (deleting destructor — shared with ClientRaceLightComponent)
+    //   slot[31] @ 0x14154E718 = 0x14030A0B0 (componentFrameInterpolationUpdateRequired)
+    //   slot[44] @ 0x14154E780 = 0x14086CBA0 (onPostPhysicsUpdateSync)
+    //   slot[48] @ 0x14154E7A0 = 0x140169F90 (onFrameInterpolationUpdate)
+    constexpr uintptr_t kAddrAnimSlotDtor     = 0x14154E660ULL;
+    constexpr uintptr_t kAddrAnimSlotReqFI    = 0x14154E718ULL;
+    constexpr uintptr_t kAddrAnimSlotPostPhys = 0x14154E780ULL;
+    constexpr uintptr_t kAddrAnimSlotOnFI     = 0x14154E7A0ULL;
+
+    constexpr uintptr_t kExpectedAnimDtor     = 0x1407D4B80ULL;
+    constexpr uintptr_t kExpectedAnimPostPhys = 0x14086CBA0ULL;
+
+    if (!ru::mem::IsMemoryReadable(kAddrAnimSlotDtor, (49 - 8) * sizeof(uintptr_t)) ||
+        *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotDtor) != kExpectedAnimDtor ||
+        *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotReqFI) != kFnReturnFalse ||
+        *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotPostPhys) != kExpectedAnimPostPhys ||
+        *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotOnFI) != kFnNoopStub) {
+        ru::log::Error("DriverAndAero: ClientAnimationComponent vtable @ 0x14154E620 failed verification; skipping active aero patch.");
+        return;
+    }
+
     ru::mem::PatchVtableSlot(
-        0x14154E6D8,
+        kAddrAnimSlotDtor,
         reinterpret_cast<void*>(&hkAnimDeletingDtor),
         reinterpret_cast<void**>(&g_origAnimDtor));
-    ru::mem::PatchVtableSlot(
-        0x14154E6F0,
-        reinterpret_cast<void*>(&hkAnimOnDeinit),
-        reinterpret_cast<void**>(&g_origAnimOnDeinit));
-    ru::mem::PatchVtableSlot(
-        0x14154E748,
-        reinterpret_cast<void*>(&hkAnimOnInit),
-        reinterpret_cast<void**>(&g_origAnimOnInit));
 
     const uintptr_t expectedFalse = kFnReturnFalse;
     const uintptr_t patchedTrue   = kFnReturnTrue;
     ru::mem::PatchBytesVerified(
-        0x14154E718,
+        kAddrAnimSlotReqFI,
         &expectedFalse,
         &patchedTrue,
         sizeof(uintptr_t),
         "ClientAnimationComponent::componentFrameInterpolationUpdateRequired");
 
     ru::mem::PatchVtableSlot(
-        0x14154E780,
+        kAddrAnimSlotPostPhys,
         reinterpret_cast<void*>(&hkAnimOnPostPhysicsUpdateSync),
         nullptr);
     ru::mem::PatchVtableSlot(
-        0x14154E7A0,
+        kAddrAnimSlotOnFI,
         reinterpret_cast<void*>(&hkAnimOnFrameInterpolationUpdate),
         nullptr);
 

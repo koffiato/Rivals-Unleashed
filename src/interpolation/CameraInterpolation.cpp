@@ -82,7 +82,7 @@ inline float DistanceSqVec3(const fb::Vec3& a, const fb::Vec3& b) {
 }
 
 inline bool IsVisualFrameInterpolationEnabled() {
-    constexpr uintptr_t kSettingsManagerAddr = 0x141CACD28ULL;
+    constexpr uintptr_t kSettingsManagerPtrAddr = 0x141CACD28ULL;
     auto* cachedClientSettings = reinterpret_cast<uintptr_t*>(0x141A4A8D0ULL);
     constexpr uintptr_t kClientSettingsTypeInfo = 0x141F717F0ULL;
     using GetContainerFn = char*(__fastcall*)(uintptr_t, uintptr_t);
@@ -90,8 +90,11 @@ inline bool IsVisualFrameInterpolationEnabled() {
 
     char* container = reinterpret_cast<char*>(*cachedClientSettings);
     if (!container) {
-        container = getContainer(kSettingsManagerAddr, kClientSettingsTypeInfo);
-        *cachedClientSettings = reinterpret_cast<uintptr_t>(container);
+        const uintptr_t settingsMgr = *reinterpret_cast<const uintptr_t*>(kSettingsManagerPtrAddr);
+        if (settingsMgr >= 0x10000ULL && settingsMgr <= 0x00007FFFFFFEFFFFULL) {
+            container = getContainer(settingsMgr, kClientSettingsTypeInfo);
+            *cachedClientSettings = reinterpret_cast<uintptr_t>(container);
+        }
     }
     return container && *reinterpret_cast<const bool*>(container + 0xCA);
 }
