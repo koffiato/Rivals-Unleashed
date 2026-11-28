@@ -18,14 +18,8 @@ namespace {
 
 constexpr int32_t kFieldHash_InterpolatedTransform = static_cast<int32_t>(0xDCAE85AAU);
 
-struct EntityFactoryParamsStub {
-    void* vftable;       // 0x00
-    void* entityBus;     // 0x08 (EntityCreationInfo -> EntityBusPeerCreationInfo::entityBus)
-    char gap10[0x68];    // 0x10..0x78
-    const void* data;    // 0x78 (EntityFactoryParams::data)
-};
-static_assert(offsetof(EntityFactoryParamsStub, entityBus) == 0x08, "Unexpected EntityFactoryParams::base.entityBus offset");
-static_assert(offsetof(EntityFactoryParamsStub, data) == 0x78, "Unexpected EntityFactoryParams::data offset");
+static_assert(offsetof(fb::EntityFactoryParams, base) == 0x10, "Unexpected EntityFactoryParams::base offset");
+static_assert(offsetof(fb::EntityFactoryParams, data) == 0xB0, "Unexpected EntityFactoryParams::data offset");
 
 // Native 0x710-byte ClientVehicleWeaponEntity layout; m_transformOutput sits at 0x4B0.
 struct ClientVehicleWeaponEntityNative {
@@ -53,7 +47,7 @@ SafetyHookMid s_weaponPostPhysicsMidHook{};
 
 class EntityDeinitInfo;
 using WeaponOnDeinitFn = void(__fastcall*)(ClientVehicleWeaponEntityNative*, const EntityDeinitInfo&);
-using WeaponDtorFn = void*(__fastcall*)(ClientVehicleWeaponEntityNative*, uint32_t);
+using WeaponDtorFn = void*(__fastcall*)(ClientVehicleWeaponEntityNative*, uintptr_t);
 
 WeaponOnDeinitFn o_weaponOnDeinit = nullptr;
 WeaponDtorFn o_weaponDtor = nullptr;
@@ -105,7 +99,7 @@ void __fastcall Hook_Weapon_OnDeinit(ClientVehicleWeaponEntityNative* self, cons
     }
 }
 
-void* __fastcall Hook_Weapon_Dtor(ClientVehicleWeaponEntityNative* self, uint32_t flags) {
+void* __fastcall Hook_Weapon_Dtor(ClientVehicleWeaponEntityNative* self, uintptr_t flags) {
     s_weaponStates.Erase(self);
     return o_weaponDtor ? o_weaponDtor(self, flags) : nullptr;
 }
@@ -125,8 +119,8 @@ void ApplyWeaponInterpolation() {
         reinterpret_cast<void*>(0x1408F2878ULL),
         [](SafetyHookContext& ctx) {
             auto* entity = reinterpret_cast<ClientVehicleWeaponEntityNative*>(ctx.rdi);
-            auto* params = reinterpret_cast<EntityFactoryParamsStub*>(ctx.rsi);
-            if (!entity || !params || !params->entityBus || !params->data) {
+            const auto* params = reinterpret_cast<const fb::EntityFactoryParams*>(ctx.rsi);
+            if (!entity || !params || !params->base.entityBus || !params->data) {
                 return;
             }
 
@@ -138,7 +132,7 @@ void ApplyWeaponInterpolation() {
                 void*, fb::PropertyWriterBase*, const void*, int32_t, uintptr_t, void*);
             auto createFieldOverride = reinterpret_cast<CreateFieldOverrideFn>(0x14023FC00ULL);
             createFieldOverride(
-                params->entityBus,
+                params->base.entityBus,
                 &st.interpolatedTransform,
                 params->data,
                 kFieldHash_InterpolatedTransform,

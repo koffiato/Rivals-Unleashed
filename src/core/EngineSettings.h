@@ -18,6 +18,9 @@ void InstallSettingsManagerSync();
 // Fast QPC-throttled settings re-verification safe to invoke once per Present frame.
 void RefreshEngineSettings();
 
+// Unthrottled settings re-verification invoked when intercepting profile fullscreen transitions.
+void ForceRefreshEngineSettings();
+
 // Updates and retrieves the exponentially smoothed render frame delta (clamped to [1/240s, 1/30s]).
 void UpdateFrameDelta(float dtSeconds);
 float GetSmoothedFrameDelta();

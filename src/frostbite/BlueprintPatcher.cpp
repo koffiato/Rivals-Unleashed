@@ -790,23 +790,43 @@ void OnEntityBusConstructorEntry(SafetyHookContext& ctx) {
     }
 }
 
+void TryInspectEntityFactoryParams(uintptr_t paramsAddr) {
+    // EntityFactoryParams is frequently constructed on the caller's stack (16-byte aligned due to
+    // EntityCreationInfo::transform), so validate alignment, readability, and vtable membership directly
+    // instead of rejecting stack addresses via IsPlausibleInstanceAddr(paramsAddr).
+    if (paramsAddr < 0x100000ULL || paramsAddr > 0x00007FFFFFFEFFFFULL || (paramsAddr & 0xFULL) != 0) {
+        return;
+    }
+    if (!mem::IsMemoryReadable(paramsAddr, sizeof(fb::EntityFactoryParams))) {
+        return;
+    }
+    const uintptr_t paramsVft = *reinterpret_cast<const uintptr_t*>(paramsAddr);
+    if (!mem::IsRangeWithin(paramsVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
+        return;
+    }
+    const auto* params = reinterpret_cast<const fb::EntityFactoryParams*>(paramsAddr);
+    const auto dataAddr = reinterpret_cast<uintptr_t>(params->data);
+    if (!IsPlausibleInstanceAddr(dataAddr) || !mem::IsMemoryReadable(dataAddr, sizeof(fb::DataContainer))) {
+        return;
+    }
+    const uintptr_t dataVft = *reinterpret_cast<const uintptr_t*>(dataAddr);
+    if (!g_vtableToClassInfo.contains(dataVft)) {
+        return;
+    }
+    InspectCandidatePtr(dataAddr);
+    if (params->base.entityBus) {
+        ScanEntityBusObjectForDataBus(reinterpret_cast<uintptr_t>(params->base.entityBus));
+    }
+}
+
 void OnEntityFactoryInternalCreate(SafetyHookContext& ctx) {
     EnsureCatalogReady();
     if (!g_catalogValid.load(std::memory_order_acquire)) {
         return;
     }
 
-    const uintptr_t paramsAddr = ctx.rcx;
-    if (!IsPlausibleInstanceAddr(paramsAddr) || !mem::IsMemoryReadable(paramsAddr, sizeof(fb::EntityFactoryParams))) {
-        return;
-    }
-    const auto* params = reinterpret_cast<const fb::EntityFactoryParams*>(paramsAddr);
-    if (params->data) {
-        InspectCandidatePtr(reinterpret_cast<uintptr_t>(params->data));
-    }
-    if (params->base.entityBus) {
-        ScanEntityBusObjectForDataBus(reinterpret_cast<uintptr_t>(params->base.entityBus));
-    }
+    TryInspectEntityFactoryParams(ctx.rcx);
+    TryInspectEntityFactoryParams(ctx.rdx);
 }
 
 void OnEntityBusCreateFieldOverride(SafetyHookContext& ctx) {

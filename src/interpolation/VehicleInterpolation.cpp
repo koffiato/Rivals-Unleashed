@@ -393,9 +393,11 @@ void ApplyVehicleInterpolation() {
         return;
     }
 
-    // 3. Redirect BOTH Player Prediction AND Cop/AllDrive AI Replication worldTransform vtable slots!
-    //    - Prediction (local player): 0x141542188 (0x14082A0E0 -> 0x1402EC1B0 ClientChassisComponentPrediction::worldTransform)
-    //    - Replication (cops & AI):   0x1415421D0 (0x14082A0D0 -> 0x1402EC020 ClientChassisComponentReplication::worldTransform)
+    // 3. Redirect ClientRaceVehicleComponentPrediction::worldTransform (0x141542188: 0x14082A0E0 -> 0x1402EC1B0
+    //    ClientChassisComponentPrediction::worldTransform).
+    //    NOTE: Do NOT touch 0x1415421D0 — that slot belongs to ClientRaceVehicleComponentPrediction's secondary
+    //    base-interface sub-vtable at 0x1415421C8 (returning IRaceVehicle*), NOT Replication::worldTransform!
+    //    Cop/AllDrive AI vehicles run through our hooked ClientRaceVehicleComponent::ctor/postPhysics/frameInterp.
     const uintptr_t kExpectedPredWorldTransform = 0x14082A0E0ULL;
     const uintptr_t kPatchedPredWorldTransform  = 0x1402EC1B0ULL;
     ru::mem::PatchBytesVerified(
@@ -405,17 +407,8 @@ void ApplyVehicleInterpolation() {
         sizeof(uintptr_t),
         "ClientRaceVehicleComponentPrediction::worldTransform");
 
-    const uintptr_t kExpectedReplWorldTransform = 0x14082A0D0ULL;
-    const uintptr_t kPatchedReplWorldTransform  = 0x1402EC020ULL;
-    ru::mem::PatchBytesVerified(
-        0x1415421D0,
-        &kExpectedReplWorldTransform,
-        &kPatchedReplWorldTransform,
-        sizeof(uintptr_t),
-        "ClientRaceVehicleComponentReplication::worldTransform");
-
     g_vehicleInterpActive.store(true, std::memory_order_release);
-    ru::log::Info("VehicleInterpolation: applied player prediction + cop/AI replication + teleport-safe chassis/body/RPM interpolation.");
+    ru::log::Info("VehicleInterpolation: applied prediction worldTransform + teleport-safe chassis/body/RPM interpolation.");
 }
 
 } // namespace ru::interp

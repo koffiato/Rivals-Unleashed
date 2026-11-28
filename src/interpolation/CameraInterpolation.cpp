@@ -58,7 +58,7 @@ struct alignas(16) CinebotInterpState {
 ru::SideTable<CinebotCameraNative, CinebotInterpState> s_cameraStates;
 
 using CtorFn = CinebotCameraNative*(__fastcall*)(CinebotCameraNative*, fb::Camera::CreationInfo&, const CinebotCameraData&);
-using DtorFn = void*(__fastcall*)(CinebotCameraNative*, uint32_t);
+using DtorFn = void*(__fastcall*)(CinebotCameraNative*, uintptr_t);
 using PostFrameUpdateFn = void(__fastcall*)(CinebotCameraNative*, const fb::CameraUpdateInfo&);
 using CommitShotFn = void(__fastcall*)(CinebotCameraNative*, const fb::CinebotCameraShot&);
 
@@ -111,7 +111,7 @@ CinebotCameraNative* __fastcall Hook_CinebotCamera_Ctor(
     return result;
 }
 
-void* __fastcall Hook_CinebotCamera_Dtor(CinebotCameraNative* self, uint32_t flags) {
+void* __fastcall Hook_CinebotCamera_Dtor(CinebotCameraNative* self, uintptr_t flags) {
     s_cameraStates.Erase(self);
     return o_dtor ? o_dtor(self, flags) : nullptr;
 }

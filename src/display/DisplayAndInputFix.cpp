@@ -17,7 +17,6 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
-#include <unordered_map>
 
 namespace ru::display {
 namespace {
@@ -101,43 +100,19 @@ using PresentFn = HRESULT(STDMETHODCALLTYPE*)(
     IDXGISwapChain*, UINT, UINT);
 using SetFullscreenStateFn = HRESULT(STDMETHODCALLTYPE*)(
     IDXGISwapChain*, BOOL, IDXGIOutput*);
-using GetFullscreenStateFn = HRESULT(STDMETHODCALLTYPE*)(
-    IDXGISwapChain*, BOOL*, IDXGIOutput**);
-using ResizeTargetFn = HRESULT(STDMETHODCALLTYPE*)(
-    IDXGISwapChain*, const DXGI_MODE_DESC*);
 
 CreateDXGIFactoryFn g_origCreateDXGIFactory = nullptr;
 CreateDXGIFactoryFn g_origCreateDXGIFactory1 = nullptr;
 CreateSwapChainFn g_origCreateSwapChain = nullptr;
 PresentFn g_origPresent = nullptr;
 SetFullscreenStateFn g_origSetFullscreenState = nullptr;
-GetFullscreenStateFn g_origGetFullscreenState = nullptr;
-ResizeTargetFn g_origResizeTarget = nullptr;
 std::atomic<bool> g_loggedPresentVsync{false};
+std::atomic<bool> g_borderlessWorkerInFlight{false};
+std::atomic<ULONGLONG> g_nextWindowStyleCheckTick{0};
 
 std::mutex g_dxgiHookMutex;
 bool g_factoryVtableHooked = false;
 bool g_swapChainVtableHooked = false;
-
-std::mutex g_swapChainStateMutex;
-std::unordered_map<IDXGISwapChain*, bool> g_virtualFullscreenState;
-
-void SetVirtualFullscreen(IDXGISwapChain* swapChain, bool fullscreen) {
-    if (!swapChain) {
-        return;
-    }
-    std::lock_guard<std::mutex> lock(g_swapChainStateMutex);
-    g_virtualFullscreenState[swapChain] = fullscreen;
-}
-
-bool IsVirtualFullscreen(IDXGISwapChain* swapChain) {
-    if (!swapChain) {
-        return false;
-    }
-    std::lock_guard<std::mutex> lock(g_swapChainStateMutex);
-    const auto it = g_virtualFullscreenState.find(swapChain);
-    return it != g_virtualFullscreenState.end() && it->second;
-}
 
 struct AsyncBorderlessParams {
     HWND hwnd;
@@ -152,10 +127,11 @@ struct AsyncBorderlessParams {
 DWORD WINAPI ApplyBorderlessAsyncWorker(LPVOID param) {
     auto* p = static_cast<AsyncBorderlessParams*>(param);
     if (!p) {
+        g_borderlessWorkerInFlight.store(false, std::memory_order_release);
         return 0;
     }
 
-    if (p->hwnd && IsWindow(p->hwnd)) {
+    if (p->hwnd && IsWindow(p->hwnd) && !IsIconic(p->hwnd)) {
         const LONG_PTR curStyle = GetWindowLongPtrW(p->hwnd, GWL_STYLE);
         if (curStyle != p->desiredStyle) {
             SetWindowLongPtrW(p->hwnd, GWL_STYLE, p->desiredStyle);
@@ -177,11 +153,12 @@ DWORD WINAPI ApplyBorderlessAsyncWorker(LPVOID param) {
     }
 
     delete p;
+    g_borderlessWorkerInFlight.store(false, std::memory_order_release);
     return 0;
 }
 
 void ApplyBorderlessWindow(HWND hwnd, int width, int height, IDXGIOutput* pTarget) {
-    if (!hwnd || !IsWindow(hwnd)) {
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
         return;
     }
 
@@ -262,6 +239,11 @@ void ApplyBorderlessWindow(HWND hwnd, int width, int height, IDXGIOutput* pTarge
     } else {
         // Never send synchronous cross-thread WM_STYLECHANGED / WM_NCCALCSIZE / WM_SIZE from a DXGI
         // render thread while WinMain may be waiting on an engine/render lock during level transitions!
+        bool expected = false;
+        if (!g_borderlessWorkerInFlight.compare_exchange_strong(
+                expected, true, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return;
+        }
         auto* asyncParams = new AsyncBorderlessParams{
             hwnd,
             desiredStyle,
@@ -273,6 +255,7 @@ void ApplyBorderlessWindow(HWND hwnd, int width, int height, IDXGIOutput* pTarge
         };
         if (!QueueUserWorkItem(&ApplyBorderlessAsyncWorker, asyncParams, WT_EXECUTEDEFAULT)) {
             delete asyncParams;
+            g_borderlessWorkerInFlight.store(false, std::memory_order_release);
             SetWindowPos(
                 hwnd,
                 nullptr,
@@ -292,69 +275,26 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
     IDXGISwapChain* pSwapChain,
     BOOL Fullscreen,
     IDXGIOutput* pTarget) {
-    if (ru::Config::Get().borderlessFullscreen) {
-        if (Fullscreen) {
-            SetVirtualFullscreen(pSwapChain, true);
-            DXGI_SWAP_CHAIN_DESC sd{};
-            if (pSwapChain && SUCCEEDED(pSwapChain->GetDesc(&sd))) {
-                ApplyBorderlessWindow(
-                    sd.OutputWindow,
-                    static_cast<int>(sd.BufferDesc.Width),
-                    static_cast<int>(sd.BufferDesc.Height),
-                    pTarget);
-            }
-            ru::log::Debug("Display: Intercepted SetFullscreenState(TRUE) -> borderless windowed.");
-            return S_OK;
-        }
-        SetVirtualFullscreen(pSwapChain, false);
-        return g_origSetFullscreenState(pSwapChain, FALSE, nullptr);
-    }
-    return g_origSetFullscreenState(pSwapChain, Fullscreen, pTarget);
-}
-
-HRESULT STDMETHODCALLTYPE Hooked_GetFullscreenState(
-    IDXGISwapChain* pSwapChain,
-    BOOL* pFullscreen,
-    IDXGIOutput** ppTarget) {
-    if (ru::Config::Get().borderlessFullscreen && IsVirtualFullscreen(pSwapChain)) {
-        if (pFullscreen) {
-            *pFullscreen = TRUE;
-        }
-        if (ppTarget) {
-            *ppTarget = nullptr;
-            if (pSwapChain) {
-                pSwapChain->GetContainingOutput(ppTarget);
-            }
-        }
-        return S_OK;
-    }
-    return g_origGetFullscreenState(pSwapChain, pFullscreen, ppTarget);
-}
-
-HRESULT STDMETHODCALLTYPE Hooked_ResizeTarget(
-    IDXGISwapChain* pSwapChain,
-    const DXGI_MODE_DESC* pNewTargetParameters) {
-    if (ru::Config::Get().borderlessFullscreen &&
-        pNewTargetParameters &&
-        IsVirtualFullscreen(pSwapChain)) {
+    if (ru::Config::Get().borderlessFullscreen && Fullscreen) {
+        // Immediately synchronize Frostbite's WindowSettings / DxDisplaySettings / GameRenderSettings
+        // back to native borderless windowed so Frostbite does not retry exclusive fullscreen, and keep
+        // DXGI's real swapchain state honestly windowed (NEVER spoof IDXGISwapChain::GetFullscreenState,
+        // which deadlocks dxgi.dll / IGO64.dll / amdxx64.dll foreground presentation!).
+        ru::engine::ForceRefreshEngineSettings();
+        const HRESULT hr = g_origSetFullscreenState(pSwapChain, FALSE, nullptr);
         DXGI_SWAP_CHAIN_DESC sd{};
-        const bool haveDesc = (pSwapChain && SUCCEEDED(pSwapChain->GetDesc(&sd)));
-
-        DXGI_MODE_DESC sanitized = *pNewTargetParameters;
-        sanitized.RefreshRate.Numerator = 0;
-        sanitized.RefreshRate.Denominator = 0;
-
-        const HRESULT hr = g_origResizeTarget(pSwapChain, &sanitized);
-        if (haveDesc) {
+        if (pSwapChain && SUCCEEDED(pSwapChain->GetDesc(&sd))) {
             ApplyBorderlessWindow(
                 sd.OutputWindow,
-                static_cast<int>(sanitized.Width),
-                static_cast<int>(sanitized.Height),
-                nullptr);
+                static_cast<int>(sd.BufferDesc.Width),
+                static_cast<int>(sd.BufferDesc.Height),
+                pTarget);
         }
-        return hr;
+        ru::log::Info("Display: Redirected SetFullscreenState(TRUE) -> native borderless windowed (hr=0x%08lX).",
+                      static_cast<unsigned long>(hr));
+        return SUCCEEDED(hr) ? S_OK : hr;
     }
-    return g_origResizeTarget(pSwapChain, pNewTargetParameters);
+    return g_origSetFullscreenState(pSwapChain, Fullscreen, pTarget);
 }
 
 HRESULT STDMETHODCALLTYPE Hooked_Present(
@@ -363,7 +303,29 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
     UINT Flags) {
     ru::engine::RefreshEngineSettings();
 
-    const int vsyncCfg = ru::Config::Get().vsync;
+    const auto& cfg = ru::Config::Get();
+    if (cfg.borderlessFullscreen && pSwapChain && (Flags & DXGI_PRESENT_TEST) == 0) {
+        const ULONGLONG now = GetTickCount64();
+        ULONGLONG nextTick = g_nextWindowStyleCheckTick.load(std::memory_order_relaxed);
+        if (now >= nextTick &&
+            g_nextWindowStyleCheckTick.compare_exchange_strong(
+                nextTick, now + 1000ULL, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            DXGI_SWAP_CHAIN_DESC sd{};
+            if (SUCCEEDED(pSwapChain->GetDesc(&sd)) && sd.OutputWindow &&
+                IsWindow(sd.OutputWindow) && !IsIconic(sd.OutputWindow)) {
+                const LONG_PTR style = GetWindowLongPtrW(sd.OutputWindow, GWL_STYLE);
+                if ((style & (WS_CAPTION | WS_THICKFRAME)) != 0) {
+                    ApplyBorderlessWindow(
+                        sd.OutputWindow,
+                        static_cast<int>(sd.BufferDesc.Width),
+                        static_cast<int>(sd.BufferDesc.Height),
+                        nullptr);
+                }
+            }
+        }
+    }
+
+    const int vsyncCfg = cfg.vsync;
     if ((Flags & DXGI_PRESENT_TEST) == 0 && (vsyncCfg == 0 || vsyncCfg == 1)) {
         const UINT desiredSync = (vsyncCfg == 1) ? 1u : 0u;
         if (!g_loggedPresentVsync.exchange(true, std::memory_order_relaxed)) {
@@ -393,10 +355,11 @@ void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
         return;
     }
 
+    // Hook ONLY Present (slot 8) and SetFullscreenState (slot 10).
+    // NEVER hook GetFullscreenState (slot 11): dxgi.dll, IGO64.dll (EA App overlay), and amdxx64.dll
+    // query GetFullscreenState internally during Present/ResizeBuffers and lock up when lied to!
     void* presentTarget = vtable[8];
     void* setFsTarget = vtable[10];
-    void* getFsTarget = vtable[11];
-    void* resizeTarget = vtable[14];
 
     bool ok = true;
     if (MH_CreateHook(presentTarget, reinterpret_cast<LPVOID>(&Hooked_Present),
@@ -413,23 +376,9 @@ void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
         ok = false;
     }
 
-    if (MH_CreateHook(getFsTarget, reinterpret_cast<LPVOID>(&Hooked_GetFullscreenState),
-                      reinterpret_cast<void**>(&g_origGetFullscreenState)) == MH_OK) {
-        MH_EnableHook(getFsTarget);
-    } else {
-        ok = false;
-    }
-
-    if (MH_CreateHook(resizeTarget, reinterpret_cast<LPVOID>(&Hooked_ResizeTarget),
-                      reinterpret_cast<void**>(&g_origResizeTarget)) == MH_OK) {
-        MH_EnableHook(resizeTarget);
-    } else {
-        ok = false;
-    }
-
     g_swapChainVtableHooked = true;
     if (ok) {
-        ru::log::Info("Display: Hooked IDXGISwapChain (Present/SetFullscreenState/GetFullscreenState/ResizeTarget).");
+        ru::log::Info("Display: Hooked IDXGISwapChain (Present/SetFullscreenState; honest windowed state).");
     } else {
         ru::log::Warn("Display: Partial failure hooking IDXGISwapChain vtable slots.");
     }
@@ -440,12 +389,10 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
     IUnknown* pDevice,
     DXGI_SWAP_CHAIN_DESC* pDesc,
     IDXGISwapChain** ppSwapChain) {
-    const bool interceptFullscreen =
-        ru::Config::Get().borderlessFullscreen && pDesc && !pDesc->Windowed;
-
     HRESULT hr = E_FAIL;
-    if (interceptFullscreen) {
+    if (ru::Config::Get().borderlessFullscreen && pDesc) {
         DXGI_SWAP_CHAIN_DESC localDesc = *pDesc;
+        const bool wasExclusive = !localDesc.Windowed;
         localDesc.Windowed = TRUE;
         localDesc.Flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
 
@@ -457,15 +404,14 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
 
         hr = g_origCreateSwapChain(pFactory, pDevice, &localDesc, ppSwapChain);
         if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) {
-            SetVirtualFullscreen(*ppSwapChain, true);
-            ru::log::Info("Display: Created borderless windowed swapchain (%ux%u) to prevent Alt-Tab DEVICE_REMOVED.",
-                          localDesc.BufferDesc.Width, localDesc.BufferDesc.Height);
+            ru::log::Info(
+                "Display: Created borderless windowed swapchain (%ux%u, gameRequestedWindowed=%d).",
+                localDesc.BufferDesc.Width,
+                localDesc.BufferDesc.Height,
+                wasExclusive ? 0 : 1);
         }
     } else {
         hr = g_origCreateSwapChain(pFactory, pDevice, pDesc, ppSwapChain);
-        if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) {
-            SetVirtualFullscreen(*ppSwapChain, false);
-        }
     }
 
     if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) {

@@ -159,7 +159,7 @@ auto** const g_cameraManagerPtr = reinterpret_cast<CameraManagerNative**>(0x141D
 using ScreenEffectCtorFn = ScreenEffectEntityNative*(__fastcall*)(ScreenEffectEntityNative*, CreationInfo*, const UIScreenEffectEntityData&);
 using ScreenEffectOnInitFn = void(__fastcall*)(ScreenEffectEntityNative*, const EntityInitInfo&);
 using ScreenEffectOnDeinitFn = void(__fastcall*)(ScreenEffectEntityNative*, const EntityDeinitInfo&);
-using ScreenEffectDtorFn = void*(__fastcall*)(ScreenEffectEntityNative*, uint32_t);
+using ScreenEffectDtorFn = void*(__fastcall*)(ScreenEffectEntityNative*, uintptr_t);
 
 ScreenEffectCtorFn o_screenEffectCtor = nullptr;
 ScreenEffectOnInitFn o_screenEffectOnInit = nullptr;
@@ -195,7 +195,7 @@ void __fastcall Hook_ScreenEffect_OnDeinit(ScreenEffectEntityNative* self, const
     }
 }
 
-void* __fastcall Hook_ScreenEffect_Dtor(ScreenEffectEntityNative* self, uint32_t flags) {
+void* __fastcall Hook_ScreenEffect_Dtor(ScreenEffectEntityNative* self, uintptr_t flags) {
     s_screenEffectStates.Erase(self);
     return o_screenEffectDtor ? o_screenEffectDtor(self, flags) : nullptr;
 }
@@ -352,7 +352,7 @@ fb::DualPassUpdater<TransformMultiplierNative>* s_transformMulUpdater = nullptr;
 using TransformMulOnCreateFn = void(__fastcall*)(TransformMultiplierNative*, const EntityCreationInfoStub&);
 using TransformMulOnInitFn = void(__fastcall*)(TransformMultiplierNative*, const EntityInitInfo&);
 using TransformMulOnDeinitFn = void(__fastcall*)(TransformMultiplierNative*, const EntityDeinitInfo&);
-using TransformMulDtorFn = void*(__fastcall*)(TransformMultiplierNative*, uint32_t);
+using TransformMulDtorFn = void*(__fastcall*)(TransformMultiplierNative*, uintptr_t);
 using TransformMulWriteOutFn = void(__fastcall*)(TransformMultiplierNative*);
 
 TransformMulOnCreateFn o_transformMulOnCreate = nullptr;
@@ -434,7 +434,7 @@ void __fastcall Hook_TransformMul_OnDeinit(TransformMultiplierNative* self, cons
     }
 }
 
-void* __fastcall Hook_TransformMul_Dtor(TransformMultiplierNative* self, uint32_t flags) {
+void* __fastcall Hook_TransformMul_Dtor(TransformMultiplierNative* self, uintptr_t flags) {
     UnregisterAndEraseTransformMul(self);
     return o_transformMulDtor ? o_transformMulDtor(self, flags) : nullptr;
 }

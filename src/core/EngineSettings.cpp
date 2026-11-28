@@ -44,6 +44,7 @@ constexpr uintptr_t kAddrSettingsGetContainer   = 0x14016FAC0ULL;
 // Exact live-verified ClassInfo addresses in NFS14.exe v1.4.0.0 x64 (ImageBase = 0x140000000):
 constexpr uintptr_t kClassInfoAntSettings        = 0x141F317F0ULL;
 constexpr uintptr_t kClassInfoGameRenderSettings = 0x141F49760ULL;
+constexpr uintptr_t kClassInfoWindowSettings     = 0x141F6B480ULL;
 constexpr uintptr_t kClassInfoGameTimeSettings   = 0x141F6B540ULL;
 constexpr uintptr_t kClassInfoClientSettings     = 0x141F717F0ULL;
 constexpr uintptr_t kClassInfoDxDisplaySettings  = 0x141F8A060ULL;
@@ -99,10 +100,17 @@ struct SettingsReflectionCache {
     size_t offInterpolatePoses                = 0; // +0x47 (Boolean)
     size_t offForcePoseUpdate                 = 0; // +0x4A (Boolean)
 
+    const fb::ClassInfo* ciWindowSettings     = nullptr;
+    size_t offBordersEnable                   = 0; // +0x30 (Boolean)
+    size_t offFullscreenAutoSize              = 0; // +0x32 (Boolean)
+
     const fb::ClassInfo* ciDxDisplaySettings  = nullptr;
+    size_t offDxFullscreenModeEnable          = 0; // +0x70 (Boolean)
+    size_t offDxFullscreen                    = 0; // +0x71 (Boolean)
     size_t offDxVsyncEnable                   = 0; // +0x72 (Boolean)
 
     const fb::ClassInfo* ciGameRenderSettings = nullptr;
+    size_t offRenderFullscreen                = 0; // +0x94 (Boolean)
     size_t offForceVsyncEnable                = 0; // +0x95 (Boolean)
 };
 
@@ -216,6 +224,16 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
                                  EqualsIgnoreCase(tok, "-DxDisplay.VSyncEnable") ||
                                  EqualsIgnoreCase(tok, "-Client.VsyncEnable") ||
                                  EqualsIgnoreCase(tok, "-GameRender.ForceVSyncEnable"))) ||
+            (cfg.borderlessFullscreen && (low == "-window.posx" ||
+                                          low == "-window.posy" ||
+                                          low == "-window.width" ||
+                                          low == "-window.height" ||
+                                          low == "-window.bordersenable" ||
+                                          low == "-window.autosize" ||
+                                          low == "-window.fullscreenautosize" ||
+                                          low == "-dxdisplay.fullscreenmodeenable" ||
+                                          low == "-dxdisplay.fullscreen" ||
+                                          low == "-gamerender.fullscreen")) ||
             (cfg.fixDriverAnimation && (low == "-ant.interpolateposes" || low == "-ant.forceposeupdate"));
 
         if (managedFlag) {
@@ -239,6 +257,39 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
 
     args.emplace_back("-GameTime.MaxVariableFps");
     args.emplace_back(std::to_string(effectiveMaxFps));
+
+    if (cfg.borderlessFullscreen) {
+        RECT monRect{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+        HMONITOR hPrimary = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (hPrimary && GetMonitorInfoW(hPrimary, &mi)) {
+            monRect = mi.rcMonitor;
+        }
+        const int monW = monRect.right - monRect.left;
+        const int monH = monRect.bottom - monRect.top;
+
+        args.emplace_back("-Window.PosX");
+        args.emplace_back(std::to_string(monRect.left));
+        args.emplace_back("-Window.PosY");
+        args.emplace_back(std::to_string(monRect.top));
+        if (monW > 0 && monH > 0) {
+            args.emplace_back("-Window.Width");
+            args.emplace_back(std::to_string(monW));
+            args.emplace_back("-Window.Height");
+            args.emplace_back(std::to_string(monH));
+        }
+        args.emplace_back("-Window.BordersEnable");
+        args.emplace_back("0");
+        args.emplace_back("-Window.FullscreenAutoSize");
+        args.emplace_back("1");
+        args.emplace_back("-DxDisplay.FullscreenModeEnable");
+        args.emplace_back("0");
+        args.emplace_back("-DxDisplay.Fullscreen");
+        args.emplace_back("0");
+        args.emplace_back("-GameRender.Fullscreen");
+        args.emplace_back("0");
+    }
 
     if (cfg.vsync == 0) {
         args.emplace_back("-DxDisplay.VSyncEnable");
@@ -557,6 +608,7 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
     const auto* ciTime   = reinterpret_cast<const fb::ClassInfo*>(kClassInfoGameTimeSettings);
     const auto* ciClient = reinterpret_cast<const fb::ClassInfo*>(kClassInfoClientSettings);
     const auto* ciAnt    = reinterpret_cast<const fb::ClassInfo*>(kClassInfoAntSettings);
+    const auto* ciWin    = reinterpret_cast<const fb::ClassInfo*>(kClassInfoWindowSettings);
     const auto* ciDx     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoDxDisplaySettings);
     const auto* ciRender = reinterpret_cast<const fb::ClassInfo*>(kClassInfoGameRenderSettings);
 
@@ -579,13 +631,22 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
         g_settingsMeta.ciAntSettings = ciAnt;
     }
 
-    g_settingsMeta.offDxVsyncEnable = FindVerifiedFieldOffset(*cache, ciDx, "DxDisplaySettings", "VSyncEnable", "Boolean");
-    if (g_settingsMeta.offDxVsyncEnable != 0) {
+    g_settingsMeta.offBordersEnable      = FindVerifiedFieldOffset(*cache, ciWin, "WindowSettings", "BordersEnable", "Boolean");
+    g_settingsMeta.offFullscreenAutoSize = FindVerifiedFieldOffset(*cache, ciWin, "WindowSettings", "FullscreenAutoSize", "Boolean");
+    if (g_settingsMeta.offBordersEnable != 0) {
+        g_settingsMeta.ciWindowSettings = ciWin;
+    }
+
+    g_settingsMeta.offDxFullscreenModeEnable = FindVerifiedFieldOffset(*cache, ciDx, "DxDisplaySettings", "FullscreenModeEnable", "Boolean");
+    g_settingsMeta.offDxFullscreen           = FindVerifiedFieldOffset(*cache, ciDx, "DxDisplaySettings", "Fullscreen", "Boolean");
+    g_settingsMeta.offDxVsyncEnable          = FindVerifiedFieldOffset(*cache, ciDx, "DxDisplaySettings", "VSyncEnable", "Boolean");
+    if (g_settingsMeta.offDxVsyncEnable != 0 || g_settingsMeta.offDxFullscreen != 0) {
         g_settingsMeta.ciDxDisplaySettings = ciDx;
     }
 
+    g_settingsMeta.offRenderFullscreen = FindVerifiedFieldOffset(*cache, ciRender, "GameRenderSettings", "Fullscreen", "Boolean");
     g_settingsMeta.offForceVsyncEnable = FindVerifiedFieldOffset(*cache, ciRender, "GameRenderSettings", "ForceVSyncEnable", "Boolean");
-    if (g_settingsMeta.offForceVsyncEnable != 0) {
+    if (g_settingsMeta.offForceVsyncEnable != 0 || g_settingsMeta.offRenderFullscreen != 0) {
         g_settingsMeta.ciGameRenderSettings = ciRender;
     }
 }
@@ -612,7 +673,8 @@ void EnsureSettingsMetadataResolved() {
         log::Info(
             "SettingsManager reflection verified: GameTime=%p(MaxVarFps=+0x%zX,MaxSim=+0x%zX,ForceSim=+0x%zX), "
             "Client=%p(VFI=+0x%zX,Vsync=+0x%zX), Ant=%p(Interp=+0x%zX,Force=+0x%zX), "
-            "DxDisplay=%p(VSync=+0x%zX), GameRender=%p(ForceVSync=+0x%zX)",
+            "Window=%p(Borders=+0x%zX,FsAuto=+0x%zX), DxDisplay=%p(FsMode=+0x%zX,Fs=+0x%zX,VSync=+0x%zX), "
+            "GameRender=%p(Fs=+0x%zX,ForceVSync=+0x%zX)",
             reinterpret_cast<const void*>(g_settingsMeta.ciGameTimeSettings),
             g_settingsMeta.offMaxVariableFps,
             g_settingsMeta.offMaxSimFps,
@@ -623,9 +685,15 @@ void EnsureSettingsMetadataResolved() {
             reinterpret_cast<const void*>(g_settingsMeta.ciAntSettings),
             g_settingsMeta.offInterpolatePoses,
             g_settingsMeta.offForcePoseUpdate,
+            reinterpret_cast<const void*>(g_settingsMeta.ciWindowSettings),
+            g_settingsMeta.offBordersEnable,
+            g_settingsMeta.offFullscreenAutoSize,
             reinterpret_cast<const void*>(g_settingsMeta.ciDxDisplaySettings),
+            g_settingsMeta.offDxFullscreenModeEnable,
+            g_settingsMeta.offDxFullscreen,
             g_settingsMeta.offDxVsyncEnable,
             reinterpret_cast<const void*>(g_settingsMeta.ciGameRenderSettings),
+            g_settingsMeta.offRenderFullscreen,
             g_settingsMeta.offForceVsyncEnable);
 
         g_metadataValid.store(g_settingsMeta.ciGameTimeSettings != nullptr, std::memory_order_release);
@@ -754,9 +822,45 @@ void ApplySettingsToContainer(const fb::ClassInfo* typeInfo, void* rawContainer)
         return;
     }
 
-    if (typeInfo == g_settingsMeta.ciDxDisplaySettings && cfg.vsync != -1) {
+    if (typeInfo == g_settingsMeta.ciWindowSettings && cfg.borderlessFullscreen) {
         AcquireSRWLockExclusive(&g_settingsSyncLock);
-        if (g_settingsMeta.offDxVsyncEnable != 0) {
+        if (g_settingsMeta.offBordersEnable != 0) {
+            auto* bordersPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offBordersEnable);
+            if (*bordersPtr != 0) {
+                *bordersPtr = 0;
+                log::Info("SettingsManager: set WindowSettings.BordersEnable=0 (native borderless)");
+            }
+        }
+        if (g_settingsMeta.offFullscreenAutoSize != 0) {
+            auto* fsAutoPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offFullscreenAutoSize);
+            if (*fsAutoPtr != 1) {
+                *fsAutoPtr = 1;
+                log::Info("SettingsManager: set WindowSettings.FullscreenAutoSize=1");
+            }
+        }
+        ReleaseSRWLockExclusive(&g_settingsSyncLock);
+        return;
+    }
+
+    if (typeInfo == g_settingsMeta.ciDxDisplaySettings && (cfg.vsync != -1 || cfg.borderlessFullscreen)) {
+        AcquireSRWLockExclusive(&g_settingsSyncLock);
+        if (cfg.borderlessFullscreen) {
+            if (g_settingsMeta.offDxFullscreenModeEnable != 0) {
+                auto* fsModePtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxFullscreenModeEnable);
+                if (*fsModePtr != 0) {
+                    *fsModePtr = 0;
+                    log::Info("SettingsManager: set DxDisplaySettings.FullscreenModeEnable=0");
+                }
+            }
+            if (g_settingsMeta.offDxFullscreen != 0) {
+                auto* fsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxFullscreen);
+                if (*fsPtr != 0) {
+                    *fsPtr = 0;
+                    log::Info("SettingsManager: set DxDisplaySettings.Fullscreen=0 (native borderless)");
+                }
+            }
+        }
+        if (cfg.vsync != -1 && g_settingsMeta.offDxVsyncEnable != 0) {
             const uint8_t want = (cfg.vsync == 1) ? 1u : 0u;
             auto* vsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxVsyncEnable);
             if (*vsPtr != want) {
@@ -768,9 +872,16 @@ void ApplySettingsToContainer(const fb::ClassInfo* typeInfo, void* rawContainer)
         return;
     }
 
-    if (typeInfo == g_settingsMeta.ciGameRenderSettings && cfg.vsync == 0) {
+    if (typeInfo == g_settingsMeta.ciGameRenderSettings && (cfg.vsync == 0 || cfg.borderlessFullscreen)) {
         AcquireSRWLockExclusive(&g_settingsSyncLock);
-        if (g_settingsMeta.offForceVsyncEnable != 0) {
+        if (cfg.borderlessFullscreen && g_settingsMeta.offRenderFullscreen != 0) {
+            auto* rfsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offRenderFullscreen);
+            if (*rfsPtr != 0) {
+                *rfsPtr = 0;
+                log::Info("SettingsManager: set GameRenderSettings.Fullscreen=0");
+            }
+        }
+        if (cfg.vsync == 0 && g_settingsMeta.offForceVsyncEnable != 0) {
             auto* fvsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offForceVsyncEnable);
             if (*fvsPtr != 0) {
                 *fvsPtr = 0;
@@ -802,6 +913,7 @@ void SyncKnownSettingsContainersNow() {
         g_settingsMeta.ciGameTimeSettings,
         g_settingsMeta.ciClientSettings,
         g_settingsMeta.ciAntSettings,
+        g_settingsMeta.ciWindowSettings,
         g_settingsMeta.ciDxDisplaySettings,
         g_settingsMeta.ciGameRenderSettings,
     };
@@ -877,6 +989,13 @@ void RefreshEngineSettings() {
             std::memory_order_relaxed)) {
         SyncKnownSettingsContainersNow();
     }
+}
+
+void ForceRefreshEngineSettings() {
+    if (!g_settingsSyncInstalled.load(std::memory_order_acquire)) {
+        return;
+    }
+    SyncKnownSettingsContainersNow();
 }
 
 void UpdateFrameDelta(float dtSeconds) {
