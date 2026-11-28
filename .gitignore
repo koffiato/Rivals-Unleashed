@@ -1,0 +1,11 @@
+# Build & IDE artifacts
+build/
+out/
+dist/
+.vs/
+*.user
+*.log
+*.aps
+*.exp
+*.ilk
+*.pdb

@@ -1,0 +1,126 @@
+cmake_minimum_required(VERSION 3.20)
+
+project(RivalsUnleashed LANGUAGES C CXX)
+
+if(NOT WIN32)
+    message(FATAL_ERROR "RivalsUnleashed only supports Windows.")
+endif()
+
+if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+    message(FATAL_ERROR "RivalsUnleashed requires an x64 (64-bit) Windows target.")
+endif()
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(MSVC)
+    add_compile_options(/W4 /EHsc /MP $<$<CONFIG:Release>:/O2>)
+endif()
+
+# Third-party: MinHook
+add_library(minhook STATIC
+    external/minhook/src/buffer.c
+    external/minhook/src/hook.c
+    external/minhook/src/trampoline.c
+    external/minhook/src/hde/hde64.c
+)
+target_include_directories(minhook PUBLIC
+    ${CMAKE_SOURCE_DIR}/external/minhook/include
+)
+if(MSVC)
+    target_compile_options(minhook PRIVATE /w)
+endif()
+
+# Third-party: SafetyHook + Zydis
+add_library(safetyhook STATIC
+    external/safetyhook/safetyhook.cpp
+    external/safetyhook/Zydis.c
+)
+target_include_directories(safetyhook PUBLIC
+    ${CMAKE_SOURCE_DIR}/external/safetyhook
+)
+if(MSVC)
+    target_compile_options(safetyhook PRIVATE /w)
+endif()
+
+# Common library
+add_library(ru_common STATIC
+    src/core/Config.cpp
+    src/core/Logger.cpp
+    src/core/Memory.cpp
+    src/core/EngineSettings.cpp
+    src/frostbite/Math.cpp
+    src/frostbite/BlueprintPatcher.cpp
+    src/audio/GinsuAudioFix.cpp
+    src/interpolation/VehicleInterpolation.cpp
+    src/interpolation/HelicopterInterpolation.cpp
+    src/interpolation/WheelAndFxInterpolation.cpp
+    src/interpolation/DriverAndAero.cpp
+    src/interpolation/CameraInterpolation.cpp
+    src/interpolation/UIAndWorldInterpolation.cpp
+    src/interpolation/WeaponInterpolation.cpp
+    src/display/DisplayAndInputFix.cpp
+)
+target_include_directories(ru_common PUBLIC
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_SOURCE_DIR}/external/minhook/include
+    ${CMAKE_SOURCE_DIR}/external/safetyhook
+)
+target_compile_definitions(ru_common PUBLIC
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    _CRT_SECURE_NO_WARNINGS
+    UNICODE
+    _UNICODE
+)
+target_link_libraries(ru_common PUBLIC
+    user32
+    gdi32
+    shell32
+    ole32
+    dxgi
+    dxguid
+    minhook
+    safetyhook
+)
+
+# Target 1: dinput8.dll proxy
+add_library(rivals_dinput8 SHARED
+    src/loader/DllMain.cpp
+    src/loader/ProxyDInput8.cpp
+    src/loader/ProxyDInput8.def
+)
+target_compile_definitions(rivals_dinput8 PRIVATE RU_PROXY_DINPUT8=1)
+set_target_properties(rivals_dinput8 PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "dinput8"
+    SUFFIX ".dll"
+)
+target_link_libraries(rivals_dinput8 PRIVATE ru_common)
+
+# Target 2: d3d11.dll proxy
+add_library(rivals_d3d11 SHARED
+    src/loader/DllMain.cpp
+    src/loader/ProxyD3D11.cpp
+    src/loader/ProxyD3D11.def
+)
+target_compile_definitions(rivals_d3d11 PRIVATE RU_PROXY_D3D11=1)
+set_target_properties(rivals_d3d11 PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "d3d11"
+    SUFFIX ".dll"
+)
+target_link_libraries(rivals_d3d11 PRIVATE ru_common)
+
+# Target 3: RivalsUnleashed.asi plugin
+add_library(rivals_asi SHARED
+    src/loader/DllMain.cpp
+)
+target_compile_definitions(rivals_asi PRIVATE RU_TARGET_ASI=1)
+set_target_properties(rivals_asi PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "RivalsUnleashed"
+    SUFFIX ".asi"
+)
+target_link_libraries(rivals_asi PRIVATE ru_common)
