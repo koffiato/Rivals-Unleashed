@@ -3,6 +3,7 @@
 
 #include "core/Config.h"
 #include "core/EngineSettings.h"
+#include "core/HangDebugger.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 
@@ -73,7 +74,7 @@ void InitializeAllSubsystems() {
 
     const Config& cfg = Config::Get();
     log::Info(
-        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Borderless=%d, HighDPI=%d, Keyboard=%d",
+        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Borderless=%d, HighDPI=%d, Keyboard=%d, Watchdog=%d",
         GetBuildTargetName(),
         cfg.maxFps,
         cfg.vsync,
@@ -84,8 +85,10 @@ void InitializeAllSubsystems() {
         cfg.fixEngineAudio ? 1 : 0,
         cfg.borderlessFullscreen ? 1 : 0,
         cfg.fixHighDpiScaling ? 1 : 0,
-        cfg.fixKeyboardInput ? 1 : 0);
+        cfg.fixKeyboardInput ? 1 : 0,
+        cfg.hangWatchdog ? 1 : 0);
 
+    diag::InstallHangDebugger();
     display::InstallDisplayAndInputHooks();
     engine::InstallSettingsManagerSync();
     fb_patch::InstallBlueprintPatcher();
@@ -182,6 +185,8 @@ void OnProcessDetach(LPVOID lpvReserved) {
     if (lpvReserved != nullptr) {
         return;
     }
+
+    diag::ShutdownHangDebugger();
 
     if (g_minHookInitialized.exchange(false, std::memory_order_acq_rel)) {
         MH_Uninitialize();

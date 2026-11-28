@@ -120,6 +120,7 @@ std::atomic<bool> g_metadataValid{false};
 SRWLOCK g_settingsSyncLock = SRWLOCK_INIT;
 std::atomic<bool> g_settingsSyncInstalled{false};
 std::atomic<int64_t> g_nextRefreshQpc{0};
+std::atomic<int64_t> g_lastGameplaySimQpc{0};
 int64_t g_qpcFreq = 0;
 bool g_loggedSimRateBaseline        = false;
 bool g_loggedClientSettingsBaseline = false;
@@ -861,11 +862,16 @@ void ApplySettingsToContainer(const fb::ClassInfo* typeInfo, void* rawContainer)
             }
         }
         if (cfg.vsync != -1 && g_settingsMeta.offDxVsyncEnable != 0) {
-            const uint8_t want = (cfg.vsync == 1) ? 1u : 0u;
-            auto* vsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxVsyncEnable);
-            if (*vsPtr != want) {
-                *vsPtr = want;
-                log::Info("SettingsManager: set DxDisplaySettings.VSyncEnable=%u", static_cast<unsigned>(want));
+            // Frostbite intentionally sets DxDisplaySettings.VSyncEnable=1 during loading screens so
+            // the render thread yields on VBlank while streaming world bundles; only force VSync=0
+            // during active gameplay (or always when VSync=1 is explicitly requested).
+            if (cfg.vsync == 1 || IsGameplaySimActive()) {
+                const uint8_t want = (cfg.vsync == 1) ? 1u : 0u;
+                auto* vsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxVsyncEnable);
+                if (*vsPtr != want) {
+                    *vsPtr = want;
+                    log::Info("SettingsManager: set DxDisplaySettings.VSyncEnable=%u", static_cast<unsigned>(want));
+                }
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
@@ -892,15 +898,37 @@ void ApplySettingsToContainer(const fb::ClassInfo* typeInfo, void* rawContainer)
     }
 }
 
-void SyncKnownSettingsContainersNow() {
-    // 0x141CACD28 holds the heap pointer `fb::SettingsManager* g_settingsManager` (verified 0x66A123B0 in live dump);
-    // dereference it before passing as `rcx` (`this`) to 0x14016FAC0!
-    if (!mem::IsMemoryReadable(kSettingsManagerSingleton, sizeof(uintptr_t))) {
-        return;
+bool ReadSettingsManagerPtrSeh(uintptr_t& outMgr) noexcept {
+    __try {
+        const uintptr_t mgr = *reinterpret_cast<const uintptr_t*>(kSettingsManagerSingleton);
+        if (mgr < 0x10000ULL || mgr > 0x00007FFFFFFEFFFFULL) {
+            return false;
+        }
+        (void)*reinterpret_cast<const volatile uintptr_t*>(mgr);
+        outMgr = mgr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
     }
-    const uintptr_t settingsMgr = *reinterpret_cast<const uintptr_t*>(kSettingsManagerSingleton);
-    if (settingsMgr < 0x10000ULL || settingsMgr > 0x00007FFFFFFEFFFFULL ||
-        !mem::IsMemoryReadable(settingsMgr, 0x20)) {
+}
+
+bool ValidateSettingsContainerSeh(uintptr_t contAddr, size_t totalSize, uintptr_t& outVft) noexcept {
+    if (contAddr < 0x10000ULL || contAddr > 0x00007FFFFFFEFFFFULL || totalSize < sizeof(uintptr_t)) {
+        return false;
+    }
+    __try {
+        outVft = *reinterpret_cast<const uintptr_t*>(contAddr);
+        (void)*reinterpret_cast<const volatile uint8_t*>(contAddr + totalSize - 1);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void SyncKnownSettingsContainersNow() {
+    // Zero-syscall SEH validation (eliminates VirtualQuery syscalls on Dx11Render Present thread).
+    uintptr_t settingsMgr = 0;
+    if (!ReadSettingsManagerPtrSeh(settingsMgr)) {
         return;
     }
 
@@ -924,12 +952,10 @@ void SyncKnownSettingsContainersNow() {
         }
         void* container = QuerySettingsContainerSeh(settingsMgr, ci);
         const auto contAddr = reinterpret_cast<uintptr_t>(container);
-        if (contAddr >= 0x10000ULL && contAddr <= 0x00007FFFFFFEFFFFULL &&
-            mem::IsMemoryReadable(contAddr, ci->getSize())) {
-            const uintptr_t contVft = *reinterpret_cast<const uintptr_t*>(contAddr);
-            if (mem::IsRangeWithin(contVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
-                ApplySettingsToContainer(ci, container);
-            }
+        uintptr_t contVft = 0;
+        if (ValidateSettingsContainerSeh(contAddr, ci->getSize(), contVft) &&
+            mem::IsRangeWithin(contVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
+            ApplySettingsToContainer(ci, container);
         }
     }
 }
@@ -996,6 +1022,26 @@ void ForceRefreshEngineSettings() {
         return;
     }
     SyncKnownSettingsContainersNow();
+}
+
+void NotifyGameplaySimTick() noexcept {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    g_lastGameplaySimQpc.store(now.QuadPart, std::memory_order_relaxed);
+}
+
+bool IsGameplaySimActive() noexcept {
+    if (g_qpcFreq <= 0) {
+        return false;
+    }
+    const int64_t lastSim = g_lastGameplaySimQpc.load(std::memory_order_relaxed);
+    if (lastSim <= 0) {
+        return false;
+    }
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    // Active if a 30 Hz vehicle simulation tick ran within the last 2.0 seconds.
+    return now.QuadPart >= lastSim && (now.QuadPart - lastSim) <= (g_qpcFreq * 2);
 }
 
 void UpdateFrameDelta(float dtSeconds) {

@@ -21,6 +21,10 @@ void RefreshEngineSettings();
 // Unthrottled settings re-verification invoked when intercepting profile fullscreen transitions.
 void ForceRefreshEngineSettings();
 
+// Marks that a 30 Hz gameplay vehicle simulation tick occurred, distinguishing live gameplay from loading screens.
+void NotifyGameplaySimTick() noexcept;
+bool IsGameplaySimActive() noexcept;
+
 // Updates and retrieves the exponentially smoothed render frame delta (clamped to [1/240s, 1/30s]).
 void UpdateFrameDelta(float dtSeconds);
 float GetSmoothedFrameDelta();

@@ -50,6 +50,7 @@ add_library(ru_common STATIC
     src/core/Logger.cpp
     src/core/Memory.cpp
     src/core/EngineSettings.cpp
+    src/core/HangDebugger.cpp
     src/frostbite/Math.cpp
     src/frostbite/BlueprintPatcher.cpp
     src/audio/GinsuAudioFix.cpp

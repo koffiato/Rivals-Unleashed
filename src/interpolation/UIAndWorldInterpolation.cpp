@@ -172,6 +172,7 @@ ScreenEffectEntityNative* __fastcall Hook_ScreenEffect_Ctor(
     const UIScreenEffectEntityData& data) {
     ScreenEffectEntityNative* ret = o_screenEffectCtor(self, info, data);
     if (ret) {
+        ru::fb_patch::NotifyEntityBus(ret->m_entityBus, &data);
         ret->m_rotationZ = 0.0f;
         ret->m_prevRotationZ = 0.0f;
         ret->m_prevDeltaTime = 1.0f / 60.0f;
@@ -378,6 +379,8 @@ void __fastcall Hook_TransformMul_OnCreate(TransformMultiplierNative* self, cons
     if (!self->m_data || !info.entityBus) {
         return;
     }
+
+    ru::fb_patch::NotifyEntityBus(info.entityBus, self->m_data);
 
     // Opt in via standalone runtime BlueprintPatcher OR legacy Frosty magic value for compatibility.
     const uint32_t transZBits = self->m_data->m_in1.trans.simdValue.m128_u32[2];

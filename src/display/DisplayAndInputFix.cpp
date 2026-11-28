@@ -7,6 +7,7 @@
 
 #include "core/Config.h"
 #include "core/EngineSettings.h"
+#include "core/HangDebugger.h"
 #include "core/Logger.h"
 
 #include <windows.h>
@@ -109,6 +110,9 @@ SetFullscreenStateFn g_origSetFullscreenState = nullptr;
 std::atomic<bool> g_loggedPresentVsync{false};
 std::atomic<bool> g_borderlessWorkerInFlight{false};
 std::atomic<ULONGLONG> g_nextWindowStyleCheckTick{0};
+std::atomic<uintptr_t> g_cachedSwapChainHwnd{0};
+std::atomic<int> g_cachedBufferWidth{0};
+std::atomic<int> g_cachedBufferHeight{0};
 
 std::mutex g_dxgiHookMutex;
 bool g_factoryVtableHooked = false;
@@ -199,9 +203,12 @@ void ApplyBorderlessWindow(HWND hwnd, int width, int height, IDXGIOutput* pTarge
 
     const LONG_PTR curStyle = GetWindowLongPtrW(hwnd, GWL_STYLE);
     LONG_PTR desiredStyle = curStyle;
-    desiredStyle &= ~static_cast<LONG_PTR>(
-        WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU);
-    desiredStyle |= static_cast<LONG_PTR>(WS_POPUP | WS_VISIBLE);
+    // Strip only frame/border bits (preserve WS_SYSMENU / WS_MINIMIZEBOX / existing WS_VISIBLE state
+    // so Alt+Tab, taskbar minimize, and native Frostbite -Window.BordersEnable 0 stay no-ops).
+    desiredStyle &= ~static_cast<LONG_PTR>(WS_CAPTION | WS_THICKFRAME);
+    if ((desiredStyle & static_cast<LONG_PTR>(WS_POPUP)) == 0) {
+        desiredStyle |= static_cast<LONG_PTR>(WS_POPUP);
+    }
 
     const LONG_PTR curExStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     LONG_PTR desiredExStyle = curExStyle;
@@ -284,6 +291,9 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
         const HRESULT hr = g_origSetFullscreenState(pSwapChain, FALSE, nullptr);
         DXGI_SWAP_CHAIN_DESC sd{};
         if (pSwapChain && SUCCEEDED(pSwapChain->GetDesc(&sd))) {
+            g_cachedSwapChainHwnd.store(reinterpret_cast<uintptr_t>(sd.OutputWindow), std::memory_order_relaxed);
+            g_cachedBufferWidth.store(static_cast<int>(sd.BufferDesc.Width), std::memory_order_relaxed);
+            g_cachedBufferHeight.store(static_cast<int>(sd.BufferDesc.Height), std::memory_order_relaxed);
             ApplyBorderlessWindow(
                 sd.OutputWindow,
                 static_cast<int>(sd.BufferDesc.Width),
@@ -301,24 +311,27 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
     IDXGISwapChain* pSwapChain,
     UINT SyncInterval,
     UINT Flags) {
+    const HWND cachedHwnd = reinterpret_cast<HWND>(g_cachedSwapChainHwnd.load(std::memory_order_relaxed));
+    if ((Flags & DXGI_PRESENT_TEST) == 0) {
+        ru::diag::NotifyPresentFrame(cachedHwnd);
+    }
+
     ru::engine::RefreshEngineSettings();
 
     const auto& cfg = ru::Config::Get();
-    if (cfg.borderlessFullscreen && pSwapChain && (Flags & DXGI_PRESENT_TEST) == 0) {
+    if (cfg.borderlessFullscreen && cachedHwnd && (Flags & DXGI_PRESENT_TEST) == 0) {
         const ULONGLONG now = GetTickCount64();
         ULONGLONG nextTick = g_nextWindowStyleCheckTick.load(std::memory_order_relaxed);
         if (now >= nextTick &&
             g_nextWindowStyleCheckTick.compare_exchange_strong(
                 nextTick, now + 1000ULL, std::memory_order_relaxed, std::memory_order_relaxed)) {
-            DXGI_SWAP_CHAIN_DESC sd{};
-            if (SUCCEEDED(pSwapChain->GetDesc(&sd)) && sd.OutputWindow &&
-                IsWindow(sd.OutputWindow) && !IsIconic(sd.OutputWindow)) {
-                const LONG_PTR style = GetWindowLongPtrW(sd.OutputWindow, GWL_STYLE);
+            if (IsWindow(cachedHwnd) && !IsIconic(cachedHwnd)) {
+                const LONG_PTR style = GetWindowLongPtrW(cachedHwnd, GWL_STYLE);
                 if ((style & (WS_CAPTION | WS_THICKFRAME)) != 0) {
                     ApplyBorderlessWindow(
-                        sd.OutputWindow,
-                        static_cast<int>(sd.BufferDesc.Width),
-                        static_cast<int>(sd.BufferDesc.Height),
+                        cachedHwnd,
+                        g_cachedBufferWidth.load(std::memory_order_relaxed),
+                        g_cachedBufferHeight.load(std::memory_order_relaxed),
                         nullptr);
                 }
             }
@@ -326,16 +339,20 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
     }
 
     const int vsyncCfg = cfg.vsync;
-    if ((Flags & DXGI_PRESENT_TEST) == 0 && (vsyncCfg == 0 || vsyncCfg == 1)) {
-        const UINT desiredSync = (vsyncCfg == 1) ? 1u : 0u;
-        if (!g_loggedPresentVsync.exchange(true, std::memory_order_relaxed)) {
-            ru::log::Info(
-                "Display: Enforcing VSync=%d (SyncInterval=%u, gameRequested=%u) in IDXGISwapChain::Present.",
-                vsyncCfg,
-                desiredSync,
-                SyncInterval);
+    if ((Flags & DXGI_PRESENT_TEST) == 0) {
+        if (vsyncCfg == 1) {
+            if (!g_loggedPresentVsync.exchange(true, std::memory_order_relaxed)) {
+                ru::log::Info("Display: Enforcing VSync=1 (SyncInterval=1, gameRequested=%u) in IDXGISwapChain::Present.", SyncInterval);
+            }
+            SyncInterval = 1u;
+        } else if (vsyncCfg == 0 && (SyncInterval == 0u || ru::engine::IsGameplaySimActive())) {
+            // Respect Frostbite's intentional SyncInterval=1 during loading screens so streaming threads
+            // are never starved, while guaranteeing SyncInterval=0 throughout active gameplay and menus.
+            if (!g_loggedPresentVsync.exchange(true, std::memory_order_relaxed)) {
+                ru::log::Info("Display: Enforcing VSync=0 (SyncInterval=0, gameRequested=%u) in IDXGISwapChain::Present.", SyncInterval);
+            }
+            SyncInterval = 0u;
         }
-        SyncInterval = desiredSync;
     }
 
     return g_origPresent(pSwapChain, SyncInterval, Flags);
@@ -412,6 +429,12 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
         }
     } else {
         hr = g_origCreateSwapChain(pFactory, pDevice, pDesc, ppSwapChain);
+    }
+
+    if (pDesc && pDesc->OutputWindow) {
+        g_cachedSwapChainHwnd.store(reinterpret_cast<uintptr_t>(pDesc->OutputWindow), std::memory_order_relaxed);
+        g_cachedBufferWidth.store(static_cast<int>(pDesc->BufferDesc.Width), std::memory_order_relaxed);
+        g_cachedBufferHeight.store(static_cast<int>(pDesc->BufferDesc.Height), std::memory_order_relaxed);
     }
 
     if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) {

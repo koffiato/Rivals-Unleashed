@@ -17,6 +17,7 @@ struct Config {
     bool fixHighDpiScaling = true;
     bool fixKeyboardInput = true;
     bool debugLog = false;
+    bool hangWatchdog = true;
 
     static const Config& Get();
     static bool Load(const std::filesystem::path& iniPath);

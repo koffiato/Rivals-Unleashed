@@ -5,6 +5,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/SideTable.h"
+#include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
 
 #include <safetyhook.hpp>
@@ -123,6 +124,8 @@ void ApplyWeaponInterpolation() {
             if (!entity || !params || !params->base.entityBus || !params->data) {
                 return;
             }
+
+            ru::fb_patch::NotifyEntityBus(params->base.entityBus, params->data);
 
             auto& st = s_weaponStates.GetOrCreate(entity);
             st = WeaponInterpState{};

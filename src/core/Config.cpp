@@ -204,6 +204,10 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.debugLog = ParseBool(val, loaded.debugLog);
                 continue;
             }
+            if (key == "hangwatchdog") {
+                loaded.hangWatchdog = ParseBool(val, loaded.hangWatchdog);
+                continue;
+            }
         }
     }
 

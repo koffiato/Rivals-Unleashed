@@ -14,6 +14,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/SideTable.h"
+#include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
 
 namespace ru::interp {
@@ -206,6 +207,7 @@ ClientRaceVehicleComponentLayout* __fastcall hkCtor(
     if (creationInfo != nullptr && componentData != nullptr) {
         void* entityBus = *reinterpret_cast<void**>(creationInfo);
         if (entityBus != nullptr) {
+            ru::fb_patch::NotifyEntityBus(entityBus, componentData);
             createOverrideTransform(
                 self,
                 &self->m_interpolatedTransform,
@@ -234,6 +236,7 @@ ClientRaceVehicleComponentLayout* __fastcall hkCtor(
 void __fastcall hkOnPostPhysicsUpdateSync(
     ClientRaceVehicleComponentLayout* self,
     const fb::EntityUpdateInfo& updateInfo) {
+    ru::engine::NotifyGameplaySimTick();
     g_origPostPhysics(self, updateInfo);
 
     VehicleExtraState& extra = g_vehicleExtra.GetOrCreate(self);
