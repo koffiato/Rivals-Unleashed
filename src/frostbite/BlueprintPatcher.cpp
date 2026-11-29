@@ -47,14 +47,45 @@ constexpr uintptr_t kFieldInfEnd   = 0x142092228ULL;
 constexpr uintptr_t kAddrEntityFactoryInternalCreateEntity = 0x14020E080ULL; // prolog=0x2E
 constexpr uintptr_t kAddrEntityFactoryInternalCreate       = 0x14020EA20ULL; // prolog=0x0F (fallback)
 constexpr uintptr_t kAddrFullEntityBusCtor                 = 0x1402335A0ULL; // .pdata 0x1402335A0..0x1402339BB
+constexpr uintptr_t kAddrEntityBusCreate                   = 0x140238630ULL; // .pdata 0x140238630..0x1402387A3
+constexpr uintptr_t kAddrFullEntityBusCreateHelper         = 0x140239220ULL; // .pdata 0x140239220..0x1402392C3
 constexpr uintptr_t kAddrEntityBusCreateFieldOverride      = 0x14023FC00ULL; // prolog=0x0F (fallback)
+constexpr uintptr_t kAddrBaseRefObjectCreate               = 0x1402B9900ULL; // .pdata 0x1402B9900..0x1402B992B
 constexpr uintptr_t kAddrLogicRefObjectCreate              = 0x1402B99E0ULL; // prolog=0x04
 constexpr uintptr_t kAddrWorldPartRefObjectCreate          = 0x1402B9AF0ULL; // prolog=0x06
+constexpr uintptr_t kAddrStreamedLogicRefObjectCreate      = 0x14040ACA0ULL; // .pdata 0x14040ACA0..0x14040ACCE
+constexpr uintptr_t kAddrStreamedWorldPartRefObjectCreate  = 0x14040AE30ULL; // .pdata 0x14040AE30..0x14040AE60
 
 constexpr uint8_t kExpectedFullEntityBusProlog[15] = {
     0x48, 0x89, 0x54, 0x24, 0x10,
     0x48, 0x89, 0x4C, 0x24, 0x08,
     0x55, 0x56, 0x57, 0x41, 0x54,
+};
+
+constexpr uint8_t kExpectedEntityBusCreateProlog[19] = {
+    0x48, 0x8B, 0xC4,
+    0x4C, 0x89, 0x40, 0x18,
+    0x56, 0x57,
+    0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+    0x48, 0x83, 0xEC, 0x60,
+};
+
+constexpr uint8_t kExpectedFullEntityBusHelperProlog[9] = {
+    0x40, 0x56, 0x57, 0x41, 0x56,
+    0x48, 0x83, 0xEC, 0x50,
+};
+
+constexpr uint8_t kExpectedBaseRefObjCreateProlog[11] = {
+    0x40, 0x53,
+    0x48, 0x83, 0xEC, 0x30,
+    0x48, 0x8D, 0x4C, 0x24, 0x20,
+};
+
+constexpr uint8_t kExpectedStreamedRefObjCreateProlog[14] = {
+    0x40, 0x53,
+    0x48, 0x83, 0xEC, 0x30,
+    0x4C, 0x8B, 0xC2,
+    0x48, 0x8D, 0x54, 0x24, 0x20,
 };
 
 // Frostbite 32-bit FNV-1 field hashes for Schematics PropertyConnection rewiring.
@@ -135,10 +166,15 @@ struct EntityBusCacheEntry {
 thread_local EntityBusCacheEntry t_entityBusCache[8]{};
 
 // Persistent mid-hooks kept alive for process lifetime.
+SafetyHookMid g_entityBusCreateHook{};
+SafetyHookMid g_fullEntityBusHelperHook{};
 SafetyHookMid g_fullEntityBusCtorHook{};
 SafetyHookMid g_entityFactoryCreateEntityHook{};
+SafetyHookMid g_baseRefObjCreateHook{};
 SafetyHookMid g_logicRefObjCreateHook{};
 SafetyHookMid g_worldPartRefObjCreateHook{};
+SafetyHookMid g_streamedLogicRefObjCreateHook{};
+SafetyHookMid g_streamedWorldPartRefObjCreateHook{};
 SafetyHookMid g_entityFactoryCreateHook{};
 SafetyHookMid g_fieldOverrideHook{};
 std::atomic<bool> g_installed{false};
@@ -980,9 +1016,9 @@ void ScanEntityBusObjectForDataBus(uintptr_t entityBusAddr) {
 }
 
 void TryInspectEntityFactoryParams(uintptr_t paramsAddr) {
-    // EntityFactoryParams is frequently constructed on the caller's stack (16-byte aligned due to
-    // EntityCreationInfo::transform). Read base.entityBus (+0x10) and data (+0xB0) in pure user mode.
-    if (!IsPlausibleUserAddr(paramsAddr) || (paramsAddr & 0xFULL) != 0) {
+    // EntityFactoryParams may be constructed on the caller's stack or inside an 8-byte-aligned
+    // streaming context. Read base.entityBus (+0x10) and data (+0xB0) in pure user mode.
+    if (!IsPlausibleUserAddr(paramsAddr) || (paramsAddr & 0x7ULL) != 0) {
         return;
     }
 
@@ -1004,19 +1040,58 @@ void TryInspectEntityFactoryParams(uintptr_t paramsAddr) {
     }
 }
 
+void OnEntityBusCreate(SafetyHookContext& ctx) {
+    EnsureCatalogReady();
+    if (!g_catalogValid.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    // EntityBus::create @ 0x140238630 (covers both FullEntityBus and SubEntityBus before allocation):
+    // rcx = parentBus, rdx = subLevel, r8 = creator (ReferenceObjectData*), r9 = DataBusData*.
+    InspectCandidatePtr(ctx.r8);
+    InspectCandidatePtr(ctx.r9);
+    ScanEntityBusObjectForDataBus(ctx.rcx);
+}
+
+void OnFullEntityBusCreateHelper(SafetyHookContext& ctx) {
+    EnsureCatalogReady();
+    if (!g_catalogValid.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    // Secondary FullEntityBus helper @ 0x140239220:
+    // rcx = parentBus, rdx = DataBusData*.
+    InspectCandidatePtr(ctx.rdx);
+    ScanEntityBusObjectForDataBus(ctx.rcx);
+}
+
 void OnFullEntityBusCtor(SafetyHookContext& ctx) {
     EnsureCatalogReady();
     if (!g_catalogValid.load(std::memory_order_acquire)) {
         return;
     }
 
-    // FullEntityBus::FullEntityBus @ 0x1402335A0 (instruction 0 before prolog):
-    // Inspect ONLY register candidates (rdx, r8, r9) where DataBusData* is passed so
-    // DataBusData::m_propertyConnections is rewired BEFORE FullEntityBus copies and sorts it.
-    // Never probe uninitialized this (rcx) or stack slots ([rsp+...]).
+    // FullEntityBus::FullEntityBus @ 0x1402335A0 (instruction 0 before prolog pushes):
+    // rcx = this (uninitialized), rdx = arena, r8 = parentBus, r9 = subLevel (or 0),
+    // [entryRsp + 0x28] = creator (ReferenceObjectData* or 0), [entryRsp + 0x30] = DataBusData*.
+    // NOTE: SafetyHookMid's x64 stub (external/safetyhook/safetyhook.cpp:745-746, 840-841) executes
+    // `push qword ptr [rip+0x15f]` (pushing trampoline RIP) BEFORE `push rsp` (0x54), and restores
+    // via `pop rsp; ret`, so `entryRsp == ctx.rsp + 0x08` ([ctx.rsp + 0x30] & [ctx.rsp + 0x38]).
     InspectCandidatePtr(ctx.rdx);
     InspectCandidatePtr(ctx.r8);
     InspectCandidatePtr(ctx.r9);
+
+    if (ctx.rsp != 0 && ctx.rsp <= 0x00007FFFFFFEFFFFULL - 0x40ULL) {
+        const uintptr_t entryRsp = ctx.rsp + sizeof(uintptr_t);
+        uintptr_t stackCreator = 0;
+        uintptr_t stackDataBus = 0;
+        if (SafeReadPtrSeh(entryRsp + 0x28, stackCreator)) {
+            InspectCandidatePtr(stackCreator);
+        }
+        if (SafeReadPtrSeh(entryRsp + 0x30, stackDataBus)) {
+            InspectCandidatePtr(stackDataBus);
+        }
+    }
 }
 
 void OnEntityFactoryInternalCreateEntity(SafetyHookContext& ctx) {
@@ -1038,7 +1113,8 @@ void OnReferenceObjectCreate(SafetyHookContext& ctx) {
         return;
     }
 
-    // LogicReferenceObjectData::create (0x1402B99E0) & WorldPartReferenceObjectData::create (0x1402B9AF0):
+    // ReferenceObjectData::create (0x1402B9900), LogicReferenceObjectData::create (0x1402B99E0 / streamed 0x14040ACA0),
+    // and WorldPartReferenceObjectData::create (0x1402B9AF0 / streamed 0x14040AE30):
     // rcx = EntityCreator*, rdx = EntityFactoryParams&.
     TryInspectEntityFactoryParams(ctx.rdx);
 }
@@ -1143,7 +1219,21 @@ void InstallBlueprintPatcher() {
 
     EnsureCatalogReady();
 
-    // Primary pre-FullEntityBus hooks (rewire DataBusData::m_propertyConnections BEFORE FullEntityBus sorts/copies it):
+    // Primary pre-EntityBus / ReferenceObject hooks (rewire DataBusData::m_propertyConnections BEFORE FullEntityBus/SubEntityBus sorts/copies it):
+    TryInstallMidHook(
+        kAddrEntityBusCreate,
+        &OnEntityBusCreate,
+        g_entityBusCreateHook,
+        "EntityBus::create",
+        kExpectedEntityBusCreateProlog,
+        sizeof(kExpectedEntityBusCreateProlog));
+    TryInstallMidHook(
+        kAddrFullEntityBusCreateHelper,
+        &OnFullEntityBusCreateHelper,
+        g_fullEntityBusHelperHook,
+        "EntityBus::createFullEntityBusHelper",
+        kExpectedFullEntityBusHelperProlog,
+        sizeof(kExpectedFullEntityBusHelperProlog));
     TryInstallMidHook(
         kAddrFullEntityBusCtor,
         &OnFullEntityBusCtor,
@@ -1157,6 +1247,13 @@ void InstallBlueprintPatcher() {
         g_entityFactoryCreateEntityHook,
         "EntityFactory::internalCreateEntity");
     TryInstallMidHook(
+        kAddrBaseRefObjectCreate,
+        &OnReferenceObjectCreate,
+        g_baseRefObjCreateHook,
+        "ReferenceObjectData::create",
+        kExpectedBaseRefObjCreateProlog,
+        sizeof(kExpectedBaseRefObjCreateProlog));
+    TryInstallMidHook(
         kAddrLogicRefObjectCreate,
         &OnReferenceObjectCreate,
         g_logicRefObjCreateHook,
@@ -1166,6 +1263,20 @@ void InstallBlueprintPatcher() {
         &OnReferenceObjectCreate,
         g_worldPartRefObjCreateHook,
         "WorldPartReferenceObjectData::create");
+    TryInstallMidHook(
+        kAddrStreamedLogicRefObjectCreate,
+        &OnReferenceObjectCreate,
+        g_streamedLogicRefObjCreateHook,
+        "LogicReferenceObjectData::createStreamed",
+        kExpectedStreamedRefObjCreateProlog,
+        sizeof(kExpectedStreamedRefObjCreateProlog));
+    TryInstallMidHook(
+        kAddrStreamedWorldPartRefObjectCreate,
+        &OnReferenceObjectCreate,
+        g_streamedWorldPartRefObjCreateHook,
+        "WorldPartReferenceObjectData::createStreamed",
+        kExpectedStreamedRefObjCreateProlog,
+        sizeof(kExpectedStreamedRefObjCreateProlog));
 
     // Belt-and-suspenders fallback hooks:
     TryInstallMidHook(
