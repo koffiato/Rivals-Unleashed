@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: MIT
 LIBRARY "dinput8"
 EXPORTS
     DirectInput8Create=Proxy_DirectInput8Create @1

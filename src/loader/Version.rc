@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: MIT
+#include <winver.h>
+
+#if defined(RU_PROXY_DINPUT8)
+#define RU_RC_FILE_DESCRIPTION  "Rivals Unleashed (DirectInput8 Proxy)"
+#define RU_RC_INTERNAL_NAME     "dinput8"
+#define RU_RC_ORIGINAL_FILENAME "dinput8.dll"
+#elif defined(RU_TARGET_ASI)
+#define RU_RC_FILE_DESCRIPTION  "Rivals Unleashed (ASI Plugin)"
+#define RU_RC_INTERNAL_NAME     "RivalsUnleashed"
+#define RU_RC_ORIGINAL_FILENAME "RivalsUnleashed.asi"
+#else
+#define RU_RC_FILE_DESCRIPTION  "Rivals Unleashed"
+#define RU_RC_INTERNAL_NAME     "RivalsUnleashed"
+#define RU_RC_ORIGINAL_FILENAME "RivalsUnleashed.dll"
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,1,0,0
+ PRODUCTVERSION 1,1,0,0
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+#ifdef _DEBUG
+ FILEFLAGS VS_FF_DEBUG
+#else
+ FILEFLAGS 0x0L
+#endif
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_DLL
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "Rivals Unleashed Contributors"
+            VALUE "FileDescription",  RU_RC_FILE_DESCRIPTION
+            VALUE "FileVersion",      "1.1.0"
+            VALUE "InternalName",     RU_RC_INTERNAL_NAME
+            VALUE "LegalCopyright",   "Copyright (c) 2026 Rivals Unleashed Contributors (MIT License)"
+            VALUE "OriginalFilename", RU_RC_ORIGINAL_FILENAME
+            VALUE "ProductName",      "Rivals Unleashed"
+            VALUE "ProductVersion",   "1.1.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.20)
 
-project(RivalsUnleashed LANGUAGES C CXX)
+project(RivalsUnleashed VERSION 1.1.0 LANGUAGES C CXX)
 
 if(NOT WIN32)
     message(FATAL_ERROR "RivalsUnleashed only supports Windows.")
@@ -93,6 +93,7 @@ add_library(rivals_dinput8 SHARED
     src/loader/DllMain.cpp
     src/loader/ProxyDInput8.cpp
     src/loader/ProxyDInput8.def
+    src/loader/Version.rc
 )
 target_compile_definitions(rivals_dinput8 PRIVATE RU_PROXY_DINPUT8=1)
 set_target_properties(rivals_dinput8 PROPERTIES
@@ -105,6 +106,7 @@ target_link_libraries(rivals_dinput8 PRIVATE ru_common)
 # Target 2: RivalsUnleashed.asi plugin
 add_library(rivals_asi SHARED
     src/loader/DllMain.cpp
+    src/loader/Version.rc
 )
 target_compile_definitions(rivals_asi PRIVATE RU_TARGET_ASI=1)
 set_target_properties(rivals_asi PROPERTIES

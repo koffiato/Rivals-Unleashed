@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -121,6 +122,7 @@ struct BusSignature {
 SRWLOCK g_stateLock = SRWLOCK_INIT;
 std::unordered_map<uintptr_t, BusSignature> g_visitedBuses;
 std::unordered_map<uintptr_t, uintptr_t> g_interpolatedMultipliers;
+std::unordered_set<std::string> g_loggedRewiredAssets;
 
 // Zero-lock per-thread MRU cache for EntityBus scanning (invalidates automatically if an
 // EntityBus heap block is recycled with new internal pointers).
@@ -883,10 +885,15 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
             insIt->second = finalSig;
         }
     }
+    const bool firstTimeLogged = (patchedCount > 0) && g_loggedRewiredAssets.emplace(assetName).second;
     ReleaseSRWLockExclusive(&g_stateLock);
 
     if (patchedCount > 0) {
-        log::Info("BlueprintPatcher: rewired %zu PropertyConnection(s) in '%s'", patchedCount, assetName);
+        if (firstTimeLogged) {
+            log::Info("BlueprintPatcher: rewired %zu PropertyConnection(s) in '%s'", patchedCount, assetName);
+        } else {
+            log::Debug("BlueprintPatcher: rewired %zu PropertyConnection(s) in '%s'", patchedCount, assetName);
+        }
     }
 
     if (!shouldTraverseChildren) {
