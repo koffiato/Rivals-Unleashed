@@ -62,12 +62,12 @@ constexpr uintptr_t kAddrTerrainVtRetire2Hook   = 0x1406418D4ULL;
 constexpr uintptr_t kAddrVisualTerrainApplyCopy = 0x140635F7BULL;
 
 // Verified ClientPresenceEntity startup Blaze sign-in bypass addresses in NFS14.exe v1.4.0.0 x64:
-// - ClientPresenceEntity vtable: 0x14154C910 (slot[0] = 0x140850510 getType, slot[5] @ 0x14154C938 = 0x14085CA70 event)
+// - ClientPresenceEntity vtable: 0x14154C910 (slot[0] = 0x14085E470 getType -> ClassInfo 0x141FAB080, slot[5] @ 0x14154C938 = 0x14085CA70 event)
 // - Native SkipSignIn (0x018A8B10) handler inside ClientPresenceEntity::event: 0x14085CC2A..0x14085CC5A (48 bytes)
 // - OnlineManager::getInstance = 0x140842B30, OnlineManager::onSkipSignIn = 0x1408546B0, Entity::fireEvent = 0x140240550
 constexpr uintptr_t kVtableClientPresence          = 0x14154C910ULL;
 constexpr uintptr_t kVtableSlotClientPresenceEvent = 0x14154C938ULL;
-constexpr uintptr_t kExpectedClientPresenceGetType = 0x140850510ULL;
+constexpr uintptr_t kExpectedClientPresenceGetType = 0x14085E470ULL;
 constexpr uintptr_t kExpectedClientPresenceEvent   = 0x14085CA70ULL;
 constexpr uintptr_t kAddrClientPresenceSkipBlock   = 0x14085CC2AULL;
 
@@ -104,6 +104,7 @@ constexpr size_t kFallbackOffVtAtlasSampleYFactor           = 0x3CULL;
 constexpr size_t kFallbackOffVtTextureRenderJobCount        = 0x58ULL;
 constexpr size_t kFallbackOffVtTextureRenderJobsPerFrameMax = 0x5CULL;
 constexpr size_t kFallbackOffVtTextureClodFrameCount        = 0x6CULL;
+constexpr size_t kFallbackOffVtStreamableTexInstBufSize     = 0x74ULL;
 constexpr size_t kFallbackOffVtTextureCompressJobCount      = 0x78ULL;
 constexpr size_t kFallbackOffVtSlotReuseWaitCount           = 0xB4ULL;
 constexpr size_t kFallbackOffVtPatchSlotCount               = 0xCCULL;
@@ -191,6 +192,7 @@ struct SettingsReflectionCache {
     size_t offVtTextureRenderJobCount            = kFallbackOffVtTextureRenderJobCount;
     size_t offVtTextureRenderJobsPerFrameMax     = kFallbackOffVtTextureRenderJobsPerFrameMax;
     size_t offVtTextureClodFrameCount            = kFallbackOffVtTextureClodFrameCount;
+    size_t offVtStreamableTexInstBufSize         = kFallbackOffVtStreamableTexInstBufSize;
     size_t offVtTextureCompressJobCount          = kFallbackOffVtTextureCompressJobCount;
     size_t offVtSlotReuseWaitCount               = kFallbackOffVtSlotReuseWaitCount;
     size_t offVtPatchSlotCount                   = kFallbackOffVtPatchSlotCount;
@@ -373,6 +375,7 @@ bool IsManagedTerrainCliArg(std::string_view low) noexcept {
            low == "-visualterrain.texturerenderjobcount" ||
            low == "-visualterrain.texturerenderjobslaunchedperframecountmax" ||
            low == "-visualterrain.textureclodframecount" ||
+           low == "-visualterrain.texturestreamabletextureinstancebuffersize" ||
            low == "-visualterrain.texturecompressjobcount" ||
            low == "-visualterrain.slotreusewaitcount" ||
            low == "-visualterrain.patchslotcount" ||
@@ -559,19 +562,22 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
     }
 
     // High-FPS / high-speed VisualTerrain & TerrainStreaming settings (preventing distant mountain VT
-    // atlas tile thrashing, mip-skip square artifacts, 4-bit CLOD nibble overflow, and CAS job starvation):
+    // atlas tile thrashing, mip-skip square artifacts, 4-bit CLOD nibble overflow, fixed node pool
+    // exhaustion, and CAS job starvation):
     args.emplace_back("-VisualTerrain.TextureSkipMipSpeed");
     args.emplace_back("120");
     args.emplace_back("-VisualTerrain.TextureAtlasSampleCountXFactor");
-    args.emplace_back("4");
+    args.emplace_back("2");
     args.emplace_back("-VisualTerrain.TextureAtlasSampleCountYFactor");
-    args.emplace_back("4");
+    args.emplace_back("2");
     args.emplace_back("-VisualTerrain.TextureRenderJobCount");
     args.emplace_back("8");
     args.emplace_back("-VisualTerrain.TextureRenderJobsLaunchedPerFrameCountMax");
     args.emplace_back("8");
     args.emplace_back("-VisualTerrain.TextureClodFrameCount");
     args.emplace_back("15");
+    args.emplace_back("-VisualTerrain.TextureStreamableTextureInstanceBufferSize");
+    args.emplace_back("1048576");
     args.emplace_back("-VisualTerrain.TextureCompressJobCount");
     args.emplace_back("8");
     args.emplace_back("-VisualTerrain.SlotReuseWaitCount");
@@ -968,6 +974,7 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
         g_settingsMeta.offVtTextureRenderJobCount        = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureRenderJobCount", kFallbackOffVtTextureRenderJobCount);
         g_settingsMeta.offVtTextureRenderJobsPerFrameMax = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureRenderJobsLaunchedPerFrameCountMax", kFallbackOffVtTextureRenderJobsPerFrameMax);
         g_settingsMeta.offVtTextureClodFrameCount        = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureClodFrameCount", kFallbackOffVtTextureClodFrameCount);
+        g_settingsMeta.offVtStreamableTexInstBufSize     = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureStreamableTextureInstanceBufferSize", kFallbackOffVtStreamableTexInstBufSize);
         g_settingsMeta.offVtTextureCompressJobCount      = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureCompressJobCount", kFallbackOffVtTextureCompressJobCount);
         g_settingsMeta.offVtSlotReuseWaitCount           = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "SlotReuseWaitCount", kFallbackOffVtSlotReuseWaitCount);
         g_settingsMeta.offVtPatchSlotCount               = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "PatchSlotCount", kFallbackOffVtPatchSlotCount);
@@ -1009,7 +1016,7 @@ void EnsureSettingsMetadataResolved() {
             "SettingsManager reflection verified: GameTime=%p(MaxVarFps=+0x%zX,MaxSim=+0x%zX,ForceSim=+0x%zX), "
             "Client=%p(VFI=+0x%zX,Vsync=+0x%zX), Ant=%p(Interp=+0x%zX,Force=+0x%zX), "
             "Window=%p(Borders=+0x%zX,FsAuto=+0x%zX), DxDisplay=%p(FsMode=+0x%zX,Fs=+0x%zX,VSync=+0x%zX), "
-            "GameRender=%p(Fs=+0x%zX,ForceVSync=+0x%zX), VisualTerrain=%p(SkipMip=+0x%zX,Atlas=+0x%zX/+0x%zX,Clod=+0x%zX,Wait=+0x%zX,PatchSlots=+0x%zX), "
+            "GameRender=%p(Fs=+0x%zX,ForceVSync=+0x%zX), VisualTerrain=%p(SkipMip=+0x%zX,Atlas=+0x%zX/+0x%zX,Clod=+0x%zX,StreamInstBuf=+0x%zX,Wait=+0x%zX,PatchSlots=+0x%zX), "
             "TerrainStreaming=%p(FreeJobs=+0x%zX)",
             reinterpret_cast<const void*>(g_settingsMeta.ciGameTimeSettings),
             g_settingsMeta.offMaxVariableFps,
@@ -1036,6 +1043,7 @@ void EnsureSettingsMetadataResolved() {
             g_settingsMeta.offVtAtlasSampleXFactor,
             g_settingsMeta.offVtAtlasSampleYFactor,
             g_settingsMeta.offVtTextureClodFrameCount,
+            g_settingsMeta.offVtStreamableTexInstBufSize,
             g_settingsMeta.offVtSlotReuseWaitCount,
             g_settingsMeta.offVtPatchSlotCount,
             reinterpret_cast<const void*>(g_settingsMeta.ciTerrainStreamingSettings),
@@ -1076,8 +1084,19 @@ void ClampVisualTerrainSettingsLocked(uint8_t* bytes, uint32_t waitFrames, const
         }
     }
 
-    clampMinU32(g_settingsMeta.offVtAtlasSampleXFactor, 4u);
-    clampMinU32(g_settingsMeta.offVtAtlasSampleYFactor, 4u);
+    clampMinU32(g_settingsMeta.offVtAtlasSampleXFactor, 2u);
+    clampMinU32(g_settingsMeta.offVtAtlasSampleYFactor, 2u);
+
+    const uint32_t curX = (g_settingsMeta.offVtAtlasSampleXFactor != 0)
+        ? std::max<uint32_t>(2u, *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtAtlasSampleXFactor))
+        : 2u;
+    const uint32_t curY = (g_settingsMeta.offVtAtlasSampleYFactor != 0)
+        ? std::max<uint32_t>(2u, *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtAtlasSampleYFactor))
+        : 2u;
+    const uint64_t scaledBuf = static_cast<uint64_t>(curX) * static_cast<uint64_t>(curY) * 262144ULL;
+    const uint32_t minStreamInstBuf = static_cast<uint32_t>(std::clamp<uint64_t>(scaledBuf, 1048576ULL, 8388608ULL));
+    clampMinU32(g_settingsMeta.offVtStreamableTexInstBufSize, minStreamInstBuf);
+
     clampMinU32(g_settingsMeta.offVtTextureRenderJobCount, 8u);
     clampMinU32(g_settingsMeta.offVtTextureRenderJobsPerFrameMax, 8u);
     clampMinU32(g_settingsMeta.offVtTextureCompressJobCount, 8u);
@@ -1097,7 +1116,7 @@ void ClampVisualTerrainSettingsLocked(uint8_t* bytes, uint32_t waitFrames, const
     if (changed || !g_loggedVisualTerrainClamp) {
         g_loggedVisualTerrainClamp = true;
         log::Info(
-            "%s: enforced VisualTerrainSettings (SkipMipSpeed=%.0f, AtlasFactor=%ux%u, RenderJobs=%u/%u, ClodFrames=%u, CompressJobs=%u, SlotWait=%u, PatchSlots=%u)",
+            "%s: enforced VisualTerrainSettings (SkipMipSpeed=%.0f, AtlasFactor=%ux%u, RenderJobs=%u/%u, ClodFrames=%u, StreamInstBuf=%u, CompressJobs=%u, SlotWait=%u, PatchSlots=%u)",
             sourceTag ? sourceTag : "SettingsManager",
             *reinterpret_cast<const float*>(bytes + g_settingsMeta.offVtTextureSkipMipSpeed),
             *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtAtlasSampleXFactor),
@@ -1105,6 +1124,7 @@ void ClampVisualTerrainSettingsLocked(uint8_t* bytes, uint32_t waitFrames, const
             *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtTextureRenderJobCount),
             *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtTextureRenderJobsPerFrameMax),
             *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtTextureClodFrameCount),
+            *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtStreamableTexInstBufSize),
             *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtTextureCompressJobCount),
             *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtSlotReuseWaitCount),
             *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtPatchSlotCount));
