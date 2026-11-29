@@ -301,8 +301,10 @@ bool          g_wasForegroundLastFrame = false;
 
 bool          g_swallowHeldSkipInput   = false;
 float         g_swallowElapsedSec      = 0.0f;
+constexpr float kVanillaFrameDtSec     = 1.0f / 30.0f; // Vanilla NFS14 30 FPS frame step (33.33 ms)
 constexpr float kMaxSwallowHoldSec     = 2.5f;
-constexpr float kPostSkipIgnoreSec     = 0.15f;
+constexpr float kPostSkipIgnoreSec     = 0.20f;        // 6 frames @ 30 FPS (survives 50-67 ms transition hitch)
+constexpr float kHeldSkipIgnoreSec     = 0.15f;        // ~4.5 frames @ 30 FPS post-release tail guard
 
 ULONGLONG     g_xinputRetryTick[4]{};
 bool          g_xinputConnected[4]{true, true, true, true};
@@ -935,7 +937,13 @@ void PreUpdateUISystemVideoSkip(void* uiSystem, float deltaTime) {
     const auto uiSystemAddr = reinterpret_cast<uintptr_t>(uiSystem);
     const float safeDt = (std::isfinite(deltaTime) && deltaTime > 0.0f && deltaTime < 0.5f)
                              ? deltaTime
-                             : (1.0f / 60.0f);
+                             : kVanillaFrameDtSec;
+    // UISystem::update (0x140359FD0) immediately subtracts raw deltaTime from m_ignoreInputTimer
+    // right after PreUpdateUISystemVideoSkip returns; account for the full current-frame consumption
+    // so multi-frame 30 FPS suppression is never shortened by a 33.33 ms step or transition hitch.
+    const float frameConsumeDt = (std::isfinite(deltaTime) && deltaTime > 0.0f)
+                                     ? fb::min(deltaTime, 1.0f)
+                                     : kVanillaFrameDtSec;
 
     // 1. Stop Rivals_Logo_Loop_G4 if Skip arrived while already playing (if still queued in +0x98,
     //    Post-Update StopRequestedLogoLoopIfPlaying stops it right after VideoSlot::update promotes
@@ -1019,7 +1027,7 @@ void PreUpdateUISystemVideoSkip(void* uiSystem, float deltaTime) {
                 // Enter / Space / A / Start / Click never activates AttractScreen or menu items.
                 g_swallowHeldSkipInput = true;
                 g_swallowElapsedSec    = 0.0f;
-                SetUIInputIgnoreTimerAtLeastSeh(uiSystemAddr, safeDt + kPostSkipIgnoreSec);
+                SetUIInputIgnoreTimerAtLeastSeh(uiSystemAddr, frameConsumeDt + kPostSkipIgnoreSec);
             } else {
                 g_prevInput = curInput;
             }
@@ -1035,7 +1043,7 @@ void PreUpdateUISystemVideoSkip(void* uiSystem, float deltaTime) {
                 CaptureCurrentInput(uiSystemAddr, heldCheck);
             }
             if (isForeground && HasAnyInputDown(heldCheck) && g_swallowElapsedSec < kMaxSwallowHoldSec) {
-                SetUIInputIgnoreTimerAtLeastSeh(uiSystemAddr, safeDt + 0.10f);
+                SetUIInputIgnoreTimerAtLeastSeh(uiSystemAddr, frameConsumeDt + kHeldSkipIgnoreSec);
                 g_prevInput = heldCheck;
             } else {
                 g_swallowHeldSkipInput = false;

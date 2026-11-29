@@ -245,7 +245,7 @@ alignas(16) float g_lastHpFallbackStartPos[4]               = {0.0f, 0.0f, 0.0f,
 std::vector<std::string> g_persistedArgStrings;
 std::vector<char*> g_persistedArgv;
 
-std::atomic<float> g_smoothedFrameDelta{1.0f / 60.0f};
+std::atomic<float> g_smoothedFrameDelta{1.0f / 30.0f};
 std::atomic<uint32_t> g_vtSlotWaitFrames{12u};
 
 // Verified SettingsManager reflection metadata (resolved lazily once engine is live):
@@ -375,6 +375,8 @@ float QueryMonitorRefreshRateUncached(HMONITOR hMon) noexcept {
         return static_cast<float>(dm.dmDisplayFrequency);
     }
 
+    // Standard PC desktop monitor fallback when Win32 display-frequency APIs return 0 (MaxFps = -1);
+    // valid >= 30 Hz hardware display refresh rates are returned directly above.
     return 60.0f;
 }
 

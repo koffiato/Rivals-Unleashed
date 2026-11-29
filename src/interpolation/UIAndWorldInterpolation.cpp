@@ -176,7 +176,7 @@ ScreenEffectEntityNative* __fastcall Hook_ScreenEffect_Ctor(
         ru::fb_patch::NotifyEntityBus(ret->m_entityBus, &data);
         ret->m_rotationZ = 0.0f;
         ret->m_prevRotationZ = 0.0f;
-        ret->m_prevDeltaTime = 1.0f / 60.0f;
+        ret->m_prevDeltaTime = 1.0f / 30.0f;
         s_screenEffectStates.GetOrCreate(ret) = ScreenEffectInterpState{};
     }
     return ret;
@@ -284,7 +284,7 @@ void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
         if (!st.rotInitialized) {
             m_rotationZ = rotationZ;
             m_prevRotationZ = rotationZ;
-            m_prevDeltaTime = (info.deltaTime > 1e-5f) ? info.deltaTime : (1.0f / 60.0f);
+            m_prevDeltaTime = (info.deltaTime > 1e-5f) ? info.deltaTime : (1.0f / 30.0f);
             m_cameraAngularVelocityZ = 0.0f;
             st.rotInitialized = true;
         } else {

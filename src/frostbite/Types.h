@@ -1772,7 +1772,6 @@ public:
 
     static UpdaterSrwLock& lock() noexcept
     {
-        static UpdaterSrwLock s_lock{};
         return s_lock;
     }
 
@@ -1882,24 +1881,34 @@ public:
     }
 
 private:
-    static void** getVftable()
+    inline static UpdaterSrwLock s_lock{};
+    inline static void* s_vftable[6]{};
+    inline static std::atomic<bool> s_vftableReady{false};
+
+    static void** getVftable() noexcept
     {
-        auto dtorFn      = &DualPassUpdater<InstanceType>::onDtor;
-        auto postQueryFn = &DualPassUpdater<InstanceType>::postQueryUpdate;
-        auto exitLevelFn = &DualPassUpdater<InstanceType>::onExitLevel;
+        if (!s_vftableReady.load(std::memory_order_acquire))
+        {
+            UpdaterSrwLockGuard guard(lock());
+            if (!s_vftableReady.load(std::memory_order_relaxed))
+            {
+                auto dtorFn      = &DualPassUpdater<InstanceType>::onDtor;
+                auto postQueryFn = &DualPassUpdater<InstanceType>::postQueryUpdate;
+                auto exitLevelFn = &DualPassUpdater<InstanceType>::onExitLevel;
 
-        union { decltype(dtorFn) m; void* p; } uDtor{ dtorFn };
-        union { decltype(postQueryFn) m; void* p; } uPost{ postQueryFn };
-        union { decltype(exitLevelFn) m; void* p; } uExit{ exitLevelFn };
+                union { decltype(dtorFn) m; void* p; } uDtor{ dtorFn };
+                union { decltype(postQueryFn) m; void* p; } uPost{ postQueryFn };
+                union { decltype(exitLevelFn) m; void* p; } uExit{ exitLevelFn };
 
-        static void* s_vftable[6] = {
-            uDtor.p,
-            reinterpret_cast<void*>(0x1400A8390), // preQueryUpdate (no-op return nullptr)
-            uPost.p,                              // postQueryUpdate
-            reinterpret_cast<void*>(0x140169F90), // stub
-            uExit.p,                              // exitLevel
-            reinterpret_cast<void*>(0x140169F90)  // resetTicksTilNextUpdate
-        };
+                s_vftable[0] = uDtor.p;
+                s_vftable[1] = reinterpret_cast<void*>(0x1400A8390); // preQueryUpdate (no-op return nullptr)
+                s_vftable[2] = uPost.p;                              // postQueryUpdate
+                s_vftable[3] = reinterpret_cast<void*>(0x140169F90); // stub
+                s_vftable[4] = uExit.p;                              // exitLevel
+                s_vftable[5] = reinterpret_cast<void*>(0x140169F90); // resetTicksTilNextUpdate
+                s_vftableReady.store(true, std::memory_order_release);
+            }
+        }
         return s_vftable;
     }
 

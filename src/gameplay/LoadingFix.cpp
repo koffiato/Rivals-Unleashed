@@ -20,7 +20,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -51,7 +50,8 @@ constexpr uintptr_t kMaxValidUserAddr = 0x00007FFFFFFEFFFFULL;
 // 1. CasBundleReadManager::turboLoop (worker job) & CasBundleReadManager::update (caller)
 //    - 0x14017E965 checks dword [0x141CBCDBC] (g_turboLoadCounter), which has ZERO writers in retail
 //      NFS14.exe, permanently locking CasBundleReadManager::turboLoop (0x14017E870) to [0x1413D2B8C]
-//      = 3.0 ms instead of [0x1413CF2B4] = 20.0 ms (leaving the worker idle 82% of each 60 Hz frame).
+//      = 3.0 ms instead of [0x1413CF2B4] = 20.0 ms (leaving decompression idle 91% — 30.33 ms — of
+//      every 33.33 ms / 30 FPS vanilla frame, capping work to 90 ms/s instead of 600 ms/s).
 constexpr uintptr_t kAddrCasBundleTurboLoop    = 0x14017E870ULL;
 constexpr uintptr_t kAddrCasBundleTurboLoopEnd = 0x14017E91AULL;
 constexpr uintptr_t kAddrCasBundleUpdate       = 0x14017E920ULL;
@@ -106,8 +106,9 @@ constexpr SyncPollCallSite kSyncPollSites[8] = {
 
 // 3. UiLoadingScreen::show (0x1407AD390) & UiLoadingScreen::hide (0x1407AE6B0)
 //    - Both accept bool immediate (dl). When immediate == false, [self + 0xC8] is set to 0.3f
-//      (0x3E99999A = 300 ms) at 0x1407AD44F and 0x1407AE76F, holding State 4 and State 6 (and
-//      deferring synchronous %s_UiLoadingSp unmount 300 ms into live gameplay).
+//      (0x3E99999A = 300 ms = 9 frames @ vanilla 30 FPS each, 600 ms / 18 frames total) at
+//      0x1407AD44F and 0x1407AE76F, holding State 4 and State 6 (and deferring synchronous
+//      %s_UiLoadingSp unmount 300 ms into live gameplay).
 constexpr uintptr_t kAddrUiLoadingShow      = 0x1407AD390ULL;
 constexpr uintptr_t kAddrUiLoadingShowEnd   = 0x1407AD47CULL;
 constexpr uintptr_t kAddrUiLoadingShowTimer = 0x1407AD44FULL;
@@ -117,33 +118,30 @@ constexpr uintptr_t kAddrUiLoadingHideEnd   = 0x1407AE79CULL;
 constexpr uintptr_t kAddrUiLoadingHideTimer = 0x1407AE76FULL;
 
 // 4. SettingsManager (*0x141CACD28, getContainer = 0x14016FAC0) & streaming settings containers:
-//    - GameTimeSettings (ClassInfo 0x141F6B540, vft 0x141499EA0):
-//      MaxInactiveVariableFps (+0x38, Float32, stock 10.0f -> >= 60.0f)
 //    - TextureStreamingSettings (ClassInfo 0x141F8A000, vft 0x1414D6270, cached @ *0x141D03678):
-//      MaxPendingLoadCount (+0x44, Uint32, stock 4 -> 64; fixed_vector<void*, 8192> @ +0x88080)
+//      MaxPendingLoadCount (+0x44, Uint32, stock 4 = 120 tex/s @ vanilla 30 FPS [4.2-6.7s pure
+//      frame-cap wait for 500-800 textures] -> 64 = 1,920 tex/s @ 30 FPS [0.26-0.42s];
+//      fixed_vector<void*, 8192> @ +0x88080)
 //      MaxPendingUnloadCount (+0x48, Uint32, stock 4 -> 64; fixed_vector<void*, 8192> @ +0x980A0)
 //    - MeshStreamingSettings (ClassInfo 0x141F8D4F0, vft 0x1414E1C20, cached @ *0x141D03670):
-//      MaxPendingLoadCount (+0x3C, Uint32, stock 4 -> 16; MUST NOT exceed 16 due to inline
-//      fixed_vector<uint16_t, 16> [0x20 bytes] @ MeshStreamingManager+0xB4168!)
+//      MaxPendingLoadCount (+0x3C, Uint32, stock 4 = 120 meshes/s @ 30 FPS -> 16 = 480 meshes/s @
+//      30 FPS; MUST NOT exceed 16 due to inline fixed_vector<uint16_t, 16> [0x20 bytes] @
+//      MeshStreamingManager+0xB4168!)
 constexpr uintptr_t kSettingsManagerSingleton     = 0x141CACD28ULL;
 constexpr uintptr_t kAddrSettingsGetContainer     = 0x14016FAC0ULL;
 constexpr uintptr_t kGlobalTextureStreamingSetPtr = 0x141D03678ULL;
 constexpr uintptr_t kGlobalMeshStreamingSetPtr    = 0x141D03670ULL;
 
-constexpr uintptr_t kClassInfoGameTimeSettings    = 0x141F6B540ULL;
 constexpr uintptr_t kClassInfoTextureStreamSet    = 0x141F8A000ULL;
 constexpr uintptr_t kClassInfoMeshStreamSet       = 0x141F8D4F0ULL;
 
-constexpr uintptr_t kVtableGameTimeSettings       = 0x141499EA0ULL;
 constexpr uintptr_t kVtableTextureStreamSet       = 0x1414D6270ULL;
 constexpr uintptr_t kVtableMeshStreamSet          = 0x1414E1C20ULL;
 
-constexpr size_t kFallbackOffMaxInactiveVarFps    = 0x38ULL;
 constexpr size_t kFallbackOffTexMaxPendingLoad    = 0x44ULL;
 constexpr size_t kFallbackOffTexMaxPendingUnload  = 0x48ULL;
 constexpr size_t kFallbackOffMeshMaxPendingLoad   = 0x3CULL;
 
-constexpr float    kMinInactiveVariableFps        = 60.0f;
 constexpr uint32_t kTargetTexturePendingLoads     = 64U;
 constexpr uint32_t kMaxSafeTexturePendingLoads    = 256U; // <= 3.1% of 8,192-slot fixed_vector
 constexpr uint32_t kTargetMeshPendingLoads        = 16U;
@@ -213,10 +211,8 @@ struct ThreadPollSlot {
 ThreadPollSlot g_pollSlots[8]{};
 
 struct LoadingReflectionOffsets {
-    const fb::ClassInfo* ciGameTime       = nullptr;
     const fb::ClassInfo* ciTexStream      = nullptr;
     const fb::ClassInfo* ciMeshStream     = nullptr;
-    size_t               offMaxInactiveVarFps   = kFallbackOffMaxInactiveVarFps;
     size_t               offTexMaxPendingLoad   = kFallbackOffTexMaxPendingLoad;
     size_t               offTexMaxPendingUnload = kFallbackOffTexMaxPendingUnload;
     size_t               offMeshMaxPendingLoad  = kFallbackOffMeshMaxPendingLoad;
@@ -232,15 +228,13 @@ std::atomic<int64_t>     g_qpcFrequency{0};
 std::atomic<bool>        g_loggedSettingsBoost{false};
 
 struct SyncApplyResult {
-    bool     updatedAny      = false;
-    float    prevInactiveFps = 0.0f;
-    float    newInactiveFps  = 0.0f;
-    uint32_t prevTexLoad     = 0;
-    uint32_t newTexLoad      = 0;
-    uint32_t prevTexUnload   = 0;
-    uint32_t newTexUnload    = 0;
-    uint32_t prevMeshLoad    = 0;
-    uint32_t newMeshLoad     = 0;
+    bool     updatedAny    = false;
+    uint32_t prevTexLoad   = 0;
+    uint32_t newTexLoad    = 0;
+    uint32_t prevTexUnload = 0;
+    uint32_t newTexUnload  = 0;
+    uint32_t prevMeshLoad  = 0;
+    uint32_t newMeshLoad   = 0;
 };
 
 // ============================================================================
@@ -373,16 +367,8 @@ size_t FindVerifiedFieldOffset(
 }
 
 void PopulateLoadingReflectionBody(const mem::ReadableRangeCache* cache) noexcept {
-    const auto* ciTime = reinterpret_cast<const fb::ClassInfo*>(kClassInfoGameTimeSettings);
     const auto* ciTex  = reinterpret_cast<const fb::ClassInfo*>(kClassInfoTextureStreamSet);
     const auto* ciMesh = reinterpret_cast<const fb::ClassInfo*>(kClassInfoMeshStreamSet);
-
-    const size_t offInactive = FindVerifiedFieldOffset(
-        *cache, ciTime, "GameTimeSettings", "MaxInactiveVariableFps", "Float32");
-    if (offInactive != 0) {
-        g_refl.ciGameTime           = ciTime;
-        g_refl.offMaxInactiveVarFps = offInactive;
-    }
 
     size_t offTexLoad = FindVerifiedFieldOffset(
         *cache, ciTex, "TextureStreamingSettings", "MaxPendingLoadCount", "Uint32");
@@ -454,23 +440,7 @@ bool ApplyLoadingStreamingSettingsSeh(SyncApplyResult* outResult) noexcept {
         const bool validMgr = IsCanonicalUserPtr(reinterpret_cast<uintptr_t>(settingsMgr));
         const auto getContainer = reinterpret_cast<FnSettingsGetCont>(kAddrSettingsGetContainer);
 
-        // 1. GameTimeSettings::MaxInactiveVariableFps (10.0f -> >= 60.0f)
-        if (validMgr && g_refl.canCallGetContainer && g_refl.ciGameTime != nullptr) {
-            const auto gtAddr = reinterpret_cast<uintptr_t>(getContainer(settingsMgr, g_refl.ciGameTime));
-            if (IsCanonicalUserPtr(gtAddr) &&
-                *reinterpret_cast<const uintptr_t*>(gtAddr) == kVtableGameTimeSettings) {
-                auto* inactiveFps = reinterpret_cast<float*>(gtAddr + g_refl.offMaxInactiveVarFps);
-                const float cur = *inactiveFps;
-                if (std::isfinite(cur) && cur > 0.0f && cur < kMinInactiveVariableFps) {
-                    *inactiveFps = kMinInactiveVariableFps;
-                    outResult->prevInactiveFps = cur;
-                    outResult->newInactiveFps  = kMinInactiveVariableFps;
-                    outResult->updatedAny      = true;
-                }
-            }
-        }
-
-        // 2. TextureStreamingSettings::MaxPendingLoadCount / MaxPendingUnloadCount (4 -> 64)
+        // 1. TextureStreamingSettings::MaxPendingLoadCount / MaxPendingUnloadCount (4 -> 64)
         uintptr_t texAddr = *reinterpret_cast<const uintptr_t*>(kGlobalTextureStreamingSetPtr);
         if (!IsCanonicalUserPtr(texAddr) && validMgr && g_refl.canCallGetContainer && g_refl.ciTexStream != nullptr) {
             texAddr = reinterpret_cast<uintptr_t>(getContainer(settingsMgr, g_refl.ciTexStream));
@@ -494,7 +464,7 @@ bool ApplyLoadingStreamingSettingsSeh(SyncApplyResult* outResult) noexcept {
             }
         }
 
-        // 3. MeshStreamingSettings::MaxPendingLoadCount (4 -> 16, strictly clamped <= 16!)
+        // 2. MeshStreamingSettings::MaxPendingLoadCount (4 -> 16, strictly clamped <= 16!)
         uintptr_t meshAddr = *reinterpret_cast<const uintptr_t*>(kGlobalMeshStreamingSetPtr);
         if (!IsCanonicalUserPtr(meshAddr) && validMgr && g_refl.canCallGetContainer && g_refl.ciMeshStream != nullptr) {
             meshAddr = reinterpret_cast<uintptr_t>(getContainer(settingsMgr, g_refl.ciMeshStream));
@@ -553,16 +523,14 @@ void SyncLoadingSettingsThrottled() {
 
     if (ok && res.updatedAny && !g_loggedSettingsBoost.exchange(true, std::memory_order_relaxed)) {
         log::Info(
-            "LoadingFix: Applied streaming & background-FPS settings "
-            "(TexPendingLoad=%u->%u, TexPendingUnload=%u->%u, MeshPendingLoad=%u->%u [cap 16], InactiveVarFps=%.1f->%.1f).",
+            "LoadingFix: Applied streaming settings "
+            "(TexPendingLoad=%u->%u, TexPendingUnload=%u->%u, MeshPendingLoad=%u->%u [cap 16]).",
             res.prevTexLoad,
             res.newTexLoad,
             res.prevTexUnload,
             res.newTexUnload,
             res.prevMeshLoad,
-            res.newMeshLoad,
-            res.prevInactiveFps,
-            res.newInactiveFps);
+            res.newMeshLoad);
     }
 }
 

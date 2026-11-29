@@ -210,8 +210,39 @@ ULONGLONG g_latestTelemetryTick = 0;
 float g_prevGear                = 0.0f;
 ULONGLONG g_gearKickUntilTick   = 0;
 ULONGLONG g_collisionUntilTick  = 0;
+float g_collisionDurationMs     = 1.0f;
 float g_collisionLeftTrig       = 0.0f;
 float g_collisionRightTrig      = 0.0f;
+
+// All timing windows are sized against vanilla NFS14's 30 Hz simulation & 30 FPS (33.33 ms/frame)
+// default render/input cadence so neither 30 Hz sim sub-stepping nor MaxFps = 30 ever drops pulses:
+constexpr ULONGLONG kTelemetryStaleTimeoutMs = 167ULL; // ~5 ticks @ 30 Hz (avoids 2-frame hitch dropouts)
+constexpr ULONGLONG kGearShiftKickDurationMs = 85ULL;  // ~2.5 frames @ 30 FPS (guarantees >= 2 rumble frames)
+constexpr float     kCollisionMinDurationMs  = 80.0f;  // ~2.4 frames @ 30 FPS (never expires between ticks)
+constexpr float     kCollisionMaxDurationMs  = 220.0f;
+constexpr ULONGLONG kVibDedupKeepaliveMs     = 30ULL;  // < 33.33 ms so 30 FPS updates every frame cleanly
+
+std::atomic<int64_t> g_qpcFreqCached{0};
+
+// Monotonic 1 ms clock via QPC (avoids GetTickCount64's coarse 15.625 ms quantum jitter on 30 FPS frames).
+ULONGLONG GetMonotonicTimeMs() noexcept {
+    int64_t freq = g_qpcFreqCached.load(std::memory_order_relaxed);
+    if (freq <= 0) {
+        LARGE_INTEGER f{};
+        if (QueryPerformanceFrequency(&f) && f.QuadPart > 0) {
+            freq = f.QuadPart;
+            g_qpcFreqCached.store(freq, std::memory_order_relaxed);
+        }
+    }
+    LARGE_INTEGER now{};
+    if (freq > 0 && QueryPerformanceCounter(&now) && now.QuadPart >= 0) {
+        return static_cast<ULONGLONG>(
+            (static_cast<uint64_t>(now.QuadPart) / static_cast<uint64_t>(freq)) * 1000ULL +
+            ((static_cast<uint64_t>(now.QuadPart) % static_cast<uint64_t>(freq)) * 1000ULL) /
+                static_cast<uint64_t>(freq));
+    }
+    return GetTickCount64();
+}
 
 __forceinline float Clamp01(float v) noexcept {
     if (!(v > 0.0f)) { // handles NaN and <= 0
@@ -586,35 +617,37 @@ void ComputeImpulseTriggerVibration(
     ULONGLONG snapTick      = 0;
     ULONGLONG gearKickUntil = 0;
     ULONGLONG collUntil     = 0;
+    float collDurationMs    = 1.0f;
     float collLT            = 0.0f;
     float collRT            = 0.0f;
 
     AcquireSRWLockShared(&g_telemetryLock);
-    snap          = g_latestTelemetry;
-    snapTick      = g_latestTelemetryTick;
-    gearKickUntil = g_gearKickUntilTick;
-    collUntil     = g_collisionUntilTick;
-    collLT        = g_collisionLeftTrig;
-    collRT        = g_collisionRightTrig;
+    snap           = g_latestTelemetry;
+    snapTick       = g_latestTelemetryTick;
+    gearKickUntil  = g_gearKickUntilTick;
+    collUntil      = g_collisionUntilTick;
+    collDurationMs = g_collisionDurationMs;
+    collLT         = g_collisionLeftTrig;
+    collRT         = g_collisionRightTrig;
     ReleaseSRWLockShared(&g_telemetryLock);
 
-    // Expire immediately when simulation pauses, enters Hideout/menus, or stops ticking.
-    if (snapTick == 0 || (nowMs > snapTick && (nowMs - snapTick) > 100ULL)) {
+    // Expire cleanly when 30 Hz simulation pauses, enters Hideout/menus, or stops ticking (~5 ticks @ 30 Hz).
+    if (snapTick == 0 || (nowMs > snapTick && (nowMs - snapTick) > kTelemetryStaleTimeoutMs)) {
         return;
     }
 
     const float speedAbs = std::fabs(snap.forwardSpeed);
-    const float speedNorm = Clamp01(speedAbs * 0.016f); // ~62.5 m/s (140 mph) -> 1.0
+    const float speedNorm = Clamp01(speedAbs * (1.0f / 62.5f)); // 62.5 m/s (~140 mph / 225 km/h) -> 1.0
 
     const float effThrottle = std::max(Clamp01(rtPullNorm), Clamp01(snap.throttle));
     const float effBrake    = std::max(Clamp01(ltPullNorm), Clamp01(snap.brake));
 
-    // Phase oscillators for crisp mechanical separation between ABS lockup (~18 Hz),
-    // wheelspin traction chatter (~32 Hz), and boost/engine texture (~46 Hz).
+    // Sub-Nyquist (< 15 Hz) envelope oscillators sized for 30 FPS (30 Hz sampling, Nyquist = 15 Hz)
+    // as well as high-FPS modes, matching real ABS valve cadence and ERM rotor response without aliasing:
     const double tSec = static_cast<double>(nowMs) * 0.001;
-    const float absPulse  = 0.55f + 0.45f * static_cast<float>(std::sin(tSec * 113.0973355)); // 18 Hz
-    const float spinPulse = 0.72f + 0.28f * static_cast<float>(std::sin(tSec * 201.0619298)); // 32 Hz
-    const float boostWave = 0.78f + 0.22f * static_cast<float>(std::sin(tSec * 289.0265241)); // 46 Hz
+    const float absPulse  = 0.55f + 0.45f * static_cast<float>(std::sin(tSec * 62.83185307)); // 10.0 Hz ABS judder
+    const float spinPulse = 0.72f + 0.28f * static_cast<float>(std::sin(tSec * 84.82300165)); // 13.5 Hz traction chatter
+    const float boostWave = 0.78f + 0.22f * static_cast<float>(std::sin(tSec * 47.12388980)); //  7.5 Hz boost surge
 
     // ------------------------------------------------------------------------
     // Right Trigger: Wheelspin / Burnout + Throttle Torque + Shift Kick + NOS
@@ -639,7 +672,7 @@ void ComputeImpulseTriggerVibration(
         rightTrig += effThrottle * speedNorm * roadRough * 0.16f;
     }
 
-    // 4. Crisp gearshift mechanical kick (~45 ms).
+    // 4. Crisp gearshift mechanical kick (~85 ms = ~2.5 frames @ 30 FPS).
     if (nowMs < gearKickUntil && effThrottle > 0.10f) {
         rightTrig = std::max(rightTrig, 0.28f * effThrottle);
     }
@@ -675,11 +708,14 @@ void ComputeImpulseTriggerVibration(
     }
 
     // ------------------------------------------------------------------------
-    // Heavy Collision / Weapon Shock Impulse (modulated with body motors)
+    // Heavy Collision / Weapon Shock Impulse (smooth decay + body-motor sting)
     // ------------------------------------------------------------------------
     if (nowMs < collUntil) {
-        leftTrig  = std::max(leftTrig, collLT);
-        rightTrig = std::max(rightTrig, collRT);
+        const float remNorm = Clamp01(
+            static_cast<float>(collUntil - nowMs) / std::max(1.0f, collDurationMs));
+        const float envelope = std::sqrt(remNorm);
+        leftTrig  = std::max(leftTrig, collLT * envelope);
+        rightTrig = std::max(rightTrig, collRT * envelope);
     } else if (bodyLeftLow > 0.65f || bodyRightHigh > 0.65f) {
         // Brief sympathetic trigger sting on heavy weapon/EMP/spike hits even when
         // triggered via RumbleEntityData / WeaponFiringRumble.
@@ -733,7 +769,7 @@ bool TryApplyWgiVibration(
                    std::fabs(rm - cache.rightMotor) < 0.0035 &&
                    std::fabs(lt - cache.leftTrigger) < 0.0035 &&
                    std::fabs(rt - cache.rightTrigger) < 0.0035 &&
-                   (nowMs - cache.lastSendMs) < 50ULL) {
+                   (nowMs - cache.lastSendMs) < kVibDedupKeepaliveMs) {
             needSend = false;
         }
         clearXInputOnce = cache.xinputDirty;
@@ -825,7 +861,7 @@ void __fastcall hkVehicleContinuousRumble(
     const float sRL = SanitizeFinite(props.slipRL);
     const float sRR = SanitizeFinite(props.slipRR);
     const float gear = SanitizeFinite(props.gear);
-    const ULONGLONG nowMs = GetTickCount64();
+    const ULONGLONG nowMs = GetMonotonicTimeMs();
 
     AcquireSRWLockExclusive(&g_telemetryLock);
     g_latestTelemetry.forwardSpeed     = SanitizeFinite(forwardSpeed);
@@ -845,7 +881,7 @@ void __fastcall hkVehicleContinuousRumble(
     g_latestTelemetry.boostActive      = (SanitizeFinite(props.boostDistance) > 1e-5f);
 
     if (gear >= 1.0f && g_prevGear >= 1.0f && std::fabs(gear - g_prevGear) >= 0.5f) {
-        g_gearKickUntilTick = nowMs + 45ULL;
+        g_gearKickUntilTick = nowMs + kGearShiftKickDurationMs;
     }
     g_prevGear            = gear;
     g_latestTelemetryTick = nowMs;
@@ -866,21 +902,34 @@ void __fastcall hkVehicleCollisionRumble(
     }
 
     // Stock 0x1407C1A0B scales impactMagnitude by 0.04f for [0..1] rumble intensity
-    // and by 0.02f (clamped to 0.5s) for duration.
+    // and by 0.02f (clamped to 0.5s) for duration. Clamp trigger impulse duration to
+    // [80 ms, 220 ms] (~2.4-6.6 frames @ 30 FPS) so light hits never expire between 30 Hz ticks.
     const float magNorm = Clamp01(SanitizeFinite(impactMagnitude) * 0.04f);
     if (magNorm <= 0.08f) {
         return;
     }
 
-    const ULONGLONG durationMs = static_cast<ULONGLONG>(
-        std::clamp(SanitizeFinite(impactMagnitude) * 20.0f, 35.0f, 180.0f));
-    const float trigPulse = Clamp01(magNorm * 0.45f);
-    const ULONGLONG nowMs = GetTickCount64();
+    const float durationF = std::clamp(
+        SanitizeFinite(impactMagnitude) * 20.0f,
+        kCollisionMinDurationMs,
+        kCollisionMaxDurationMs);
+    const ULONGLONG durationMs = static_cast<ULONGLONG>(durationF);
+    const float trigPulse      = Clamp01(magNorm * 0.45f);
+    const ULONGLONG nowMs      = GetMonotonicTimeMs();
 
     AcquireSRWLockExclusive(&g_telemetryLock);
-    g_collisionLeftTrig  = trigPulse;
-    g_collisionRightTrig = trigPulse;
-    g_collisionUntilTick = nowMs + durationMs;
+    float activePeak = 0.0f;
+    if (nowMs < g_collisionUntilTick) {
+        const float remNorm = Clamp01(
+            static_cast<float>(g_collisionUntilTick - nowMs) / std::max(1.0f, g_collisionDurationMs));
+        activePeak = std::max(g_collisionLeftTrig, g_collisionRightTrig) * std::sqrt(remNorm);
+    }
+    if (trigPulse >= activePeak) {
+        g_collisionLeftTrig   = trigPulse;
+        g_collisionRightTrig  = trigPulse;
+        g_collisionDurationMs = durationF;
+        g_collisionUntilTick  = nowMs + durationMs;
+    }
     ReleaseSRWLockExclusive(&g_telemetryLock);
 }
 
@@ -909,7 +958,7 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
     float leftTrigger  = 0.0f;
     float rightTrigger = 0.0f;
 
-    const ULONGLONG nowMs = GetTickCount64();
+    const ULONGLONG nowMs = GetMonotonicTimeMs();
 
     if (allowRumble) {
         leftMotor  = Clamp01(SanitizeFinite(pad.leftLowMotor));
@@ -947,7 +996,7 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
 // cleanly zero all 4 WGI motors before forwarding to XInputSetState.
 DWORD WINAPI hkXInputSetState(DWORD dwUserIndex, XInputVibration* pVibration) {
     if (dwUserIndex < kMaxXInputUsers && pVibration != nullptr) {
-        const ULONGLONG nowMs = GetTickCount64();
+        const ULONGLONG nowMs = GetMonotonicTimeMs();
         if (pVibration->wLeftMotorSpeed == 0 && pVibration->wRightMotorSpeed == 0) {
             (void)TryApplyWgiVibration(dwUserIndex, 0.0f, 0.0f, 0.0f, 0.0f, nowMs);
             return g_origXInputSetState ? g_origXInputSetState(dwUserIndex, pVibration)
@@ -1179,7 +1228,7 @@ void InstallImpulseTriggerSupport(bool enableImpulseTriggers) {
 
     // Perform an initial pad query purely for diagnostic startup logging.
     ABI::Windows::Gaming::Input::IGamepad* initialPad =
-        AcquireWgiGamepadForSlot(0, GetTickCount64());
+        AcquireWgiGamepadForSlot(0, GetMonotonicTimeMs());
     if (initialPad != nullptr) {
         initialPad->Release();
         ru::log::Info(
