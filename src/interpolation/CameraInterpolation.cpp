@@ -112,8 +112,9 @@ CinebotCameraNative* __fastcall Hook_CinebotCamera_Ctor(
 }
 
 void* __fastcall Hook_CinebotCamera_Dtor(CinebotCameraNative* self, uintptr_t flags) {
+    void* ret = o_dtor ? o_dtor(self, flags) : nullptr;
     s_cameraStates.Erase(self);
-    return o_dtor ? o_dtor(self, flags) : nullptr;
+    return ret;
 }
 
 void __fastcall Hook_CinebotCamera_PostSimUpdate(CinebotCameraNative* self, const fb::CameraUpdateInfo& info) {

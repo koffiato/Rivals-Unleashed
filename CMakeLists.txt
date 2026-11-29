@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.20)
 
 project(RivalsUnleashed LANGUAGES C CXX)
@@ -53,6 +54,7 @@ add_library(ru_common STATIC
     src/core/HangDebugger.cpp
     src/frostbite/Math.cpp
     src/frostbite/BlueprintPatcher.cpp
+    src/frostbite/PathfindingFix.cpp
     src/audio/GinsuAudioFix.cpp
     src/interpolation/VehicleInterpolation.cpp
     src/interpolation/HelicopterInterpolation.cpp

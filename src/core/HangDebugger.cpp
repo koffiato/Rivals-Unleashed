@@ -7,6 +7,7 @@
 
 #include <windows.h>
 #include <tlhelp32.h>
+#include <MinHook.h>
 #pragma warning(push, 0)
 #include <Zydis.h>
 #pragma warning(pop)
@@ -22,10 +23,12 @@
 namespace ru::diag {
 namespace {
 
-constexpr uintptr_t kNfsExeBase    = 0x140000000ULL;
-constexpr uintptr_t kNfsExeEnd     = 0x1420BD000ULL;
-constexpr size_t    kMaxUnwindFrames = 14;
+constexpr uintptr_t kNfsExeBase          = 0x140000000ULL;
+constexpr uintptr_t kNfsExeEnd           = 0x1420BD000ULL;
+constexpr size_t    kMaxUnwindFrames     = 24;
 constexpr double    kStallSecondsThreshold = 4.0;
+
+using FnUnhandledExceptionFilter = LONG(WINAPI*)(PEXCEPTION_POINTERS);
 
 std::atomic<bool>     g_installed{false};
 std::atomic<uint64_t> g_presentCount{0};
@@ -33,10 +36,11 @@ std::atomic<int64_t>  g_lastPresentQpc{0};
 std::atomic<uintptr_t> g_gameHwnd{0};
 int64_t               g_qpcFreq = 0;
 
-HANDLE g_stopEvent      = nullptr;
-HANDLE g_watchdogThread = nullptr;
-PVOID  g_vehContinueHandle = nullptr;
-std::atomic<bool> g_crashLogged{false};
+HANDLE                     g_stopEvent                  = nullptr;
+HANDLE                     g_watchdogThread             = nullptr;
+LPVOID                     g_uefHookTarget              = nullptr;
+FnUnhandledExceptionFilter g_origUnhandledExceptionFilter = nullptr;
+std::atomic<bool>          g_crashLogged{false};
 
 struct UnwindResult {
     uintptr_t frames[kMaxUnwindFrames];
@@ -291,14 +295,13 @@ void CaptureProcessHangReport(double stallSeconds, uint64_t frameCount) {
         }
 
         bool relevant = (dkMs + duMs >= 1.0);
-        char stackLine[1400]{};
+        char stackLine[1600]{};
         size_t pos = 0;
         for (size_t i = 0; i < unwound.count && pos + 80 < sizeof(stackLine); ++i) {
             char sym[96]{};
             FormatAddressSymbol(unwound.frames[i], sym, sizeof(sym));
             if (std::strstr(sym, "NFS14.exe") != nullptr ||
                 std::strstr(sym, "dinput8") != nullptr ||
-                std::strstr(sym, "d3d11") != nullptr ||
                 std::strstr(sym, "dxgi") != nullptr ||
                 std::strstr(sym, "RivalsUnleashed") != nullptr) {
                 relevant = true;
@@ -336,60 +339,147 @@ void CaptureProcessHangReport(double stallSeconds, uint64_t frameCount) {
     log::Warn("=== HangDebugger: End of live thread snapshot ===");
 }
 
-LONG CALLBACK UnhandledCrashContinueHandler(PEXCEPTION_POINTERS ep) {
-    if (!ep || !ep->ExceptionRecord || !ep->ContextRecord) {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
+LONG WINAPI Hooked_UnhandledExceptionFilter(PEXCEPTION_POINTERS ep) {
+    if (ep && ep->ExceptionRecord && ep->ContextRecord) {
+        const EXCEPTION_RECORD* er = ep->ExceptionRecord;
+        const CONTEXT* ctx         = ep->ContextRecord;
+        const DWORD code           = er->ExceptionCode;
 
-    const DWORD code = ep->ExceptionRecord->ExceptionCode;
-    // Ignore informational/debugger/RPC/C++ throw codes; log only fatal unhandled faults.
-    if (code < 0x80000000U || code == EXCEPTION_BREAKPOINT || code == EXCEPTION_SINGLE_STEP || code == 0xE06D7363U) {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
+        if (code >= 0x80000000U && code != EXCEPTION_BREAKPOINT && code != EXCEPTION_SINGLE_STEP &&
+            !g_crashLogged.exchange(true, std::memory_order_acq_rel)) {
+            const DWORD tid      = GetCurrentThreadId();
+            const uint64_t frame = g_presentCount.load(std::memory_order_relaxed);
 
-    if (g_crashLogged.exchange(true, std::memory_order_acq_rel)) {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
+            char ripSym[96]{};
+            FormatAddressSymbol(static_cast<uintptr_t>(ctx->Rip), ripSym, sizeof(ripSym));
 
-    UnwindResult unwound{};
-    UnwindContextFramesSeh(ep->ContextRecord, &unwound);
+            char insnText[128]{};
+            DecodeInstructionAtRip(static_cast<uintptr_t>(ctx->Rip), insnText, sizeof(insnText));
 
-    char ripSym[96]{};
-    FormatAddressSymbol(static_cast<uintptr_t>(ep->ContextRecord->Rip), ripSym, sizeof(ripSym));
+            char avDetail[160]{};
+            if ((code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR) &&
+                er->NumberParameters >= 2) {
+                const ULONG_PTR mode   = er->ExceptionInformation[0];
+                const ULONG_PTR target = er->ExceptionInformation[1];
+                const char* modeStr =
+                    (mode == 0) ? "READ" :
+                    (mode == 1) ? "WRITE" :
+                    (mode == 8) ? "DEP_EXEC" : "UNKNOWN_OP";
+                std::snprintf(
+                    avDetail,
+                    sizeof(avDetail),
+                    " AccessViolation(%s @ 0x%016llX)",
+                    modeStr,
+                    static_cast<unsigned long long>(target));
+            }
 
-    char insnText[128]{};
-    DecodeInstructionAtRip(static_cast<uintptr_t>(ep->ContextRecord->Rip), insnText, sizeof(insnText));
+            char line1[640]{};
+            std::snprintf(
+                line1,
+                sizeof(line1),
+                "=== Unhandled Exception 0x%08lX on TID=%lu (frame=#%llu) at %s (0x%016llX) {%s}%s ===",
+                static_cast<unsigned long>(code),
+                static_cast<unsigned long>(tid),
+                static_cast<unsigned long long>(frame),
+                ripSym,
+                static_cast<unsigned long long>(ctx->Rip),
+                insnText,
+                avDetail);
+            log::WriteCrashLine(line1);
 
-    char stackLine[1400]{};
-    size_t pos = 0;
-    for (size_t i = 0; i < unwound.count && pos + 80 < sizeof(stackLine); ++i) {
-        char sym[96]{};
-        FormatAddressSymbol(unwound.frames[i], sym, sizeof(sym));
-        const int n = std::snprintf(
-            stackLine + pos,
-            sizeof(stackLine) - pos,
-            "%s%s",
-            (i == 0 ? "" : " -> "),
-            sym);
-        if (n <= 0) {
-            break;
+            char line2[640]{};
+            std::snprintf(
+                line2,
+                sizeof(line2),
+                "Regs: RAX=0x%016llX RBX=0x%016llX RCX=0x%016llX RDX=0x%016llX RSI=0x%016llX RDI=0x%016llX RBP=0x%016llX RSP=0x%016llX",
+                static_cast<unsigned long long>(ctx->Rax),
+                static_cast<unsigned long long>(ctx->Rbx),
+                static_cast<unsigned long long>(ctx->Rcx),
+                static_cast<unsigned long long>(ctx->Rdx),
+                static_cast<unsigned long long>(ctx->Rsi),
+                static_cast<unsigned long long>(ctx->Rdi),
+                static_cast<unsigned long long>(ctx->Rbp),
+                static_cast<unsigned long long>(ctx->Rsp));
+            log::WriteCrashLine(line2);
+
+            char line3[640]{};
+            std::snprintf(
+                line3,
+                sizeof(line3),
+                "Regs: R8 =0x%016llX R9 =0x%016llX R10=0x%016llX R11=0x%016llX R12=0x%016llX R13=0x%016llX R14=0x%016llX R15=0x%016llX EFlags=0x%08lX",
+                static_cast<unsigned long long>(ctx->R8),
+                static_cast<unsigned long long>(ctx->R9),
+                static_cast<unsigned long long>(ctx->R10),
+                static_cast<unsigned long long>(ctx->R11),
+                static_cast<unsigned long long>(ctx->R12),
+                static_cast<unsigned long long>(ctx->R13),
+                static_cast<unsigned long long>(ctx->R14),
+                static_cast<unsigned long long>(ctx->R15),
+                static_cast<unsigned long>(ctx->EFlags));
+            log::WriteCrashLine(line3);
+
+            UnwindResult unwound{};
+            UnwindContextFramesSeh(ctx, &unwound);
+
+            char stackLine[1900]{};
+            int headerLen = std::snprintf(stackLine, sizeof(stackLine), "Stack (%zu frames): ", unwound.count);
+            size_t pos = (headerLen > 0) ? static_cast<size_t>(headerLen) : 0;
+            for (size_t i = 0; i < unwound.count && pos + 96 < sizeof(stackLine); ++i) {
+                char sym[96]{};
+                FormatAddressSymbol(unwound.frames[i], sym, sizeof(sym));
+                const int n = std::snprintf(
+                    stackLine + pos,
+                    sizeof(stackLine) - pos,
+                    "%s#%02zu %s",
+                    (i == 0 ? "" : " -> "),
+                    i,
+                    sym);
+                if (n <= 0) {
+                    break;
+                }
+                pos += static_cast<size_t>(n);
+            }
+            log::WriteCrashLine(stackLine);
         }
-        pos += static_cast<size_t>(n);
     }
 
-    log::Error(
-        "CrashDebugger: Unhandled exception 0x%08lX at %s {%s} (RAX=0x%llX RBX=0x%llX RCX=0x%llX RDX=0x%llX RSP=0x%llX) Stack: %s",
-        static_cast<unsigned long>(code),
-        ripSym,
-        insnText,
-        static_cast<unsigned long long>(ep->ContextRecord->Rax),
-        static_cast<unsigned long long>(ep->ContextRecord->Rbx),
-        static_cast<unsigned long long>(ep->ContextRecord->Rcx),
-        static_cast<unsigned long long>(ep->ContextRecord->Rdx),
-        static_cast<unsigned long long>(ep->ContextRecord->Rsp),
-        stackLine);
+    return g_origUnhandledExceptionFilter ? g_origUnhandledExceptionFilter(ep) : EXCEPTION_CONTINUE_SEARCH;
+}
 
-    return EXCEPTION_CONTINUE_SEARCH;
+bool InstallUnhandledCrashFilterHook() {
+    FARPROC targetProc = nullptr;
+    const char* moduleUsed = "KERNELBASE.dll";
+
+    if (HMODULE hKernelBase = GetModuleHandleW(L"KERNELBASE.dll")) {
+        targetProc = GetProcAddress(hKernelBase, "UnhandledExceptionFilter");
+    }
+    if (!targetProc) {
+        moduleUsed = "kernel32.dll";
+        if (HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll")) {
+            targetProc = GetProcAddress(hKernel32, "UnhandledExceptionFilter");
+        }
+    }
+    if (!targetProc) {
+        log::Warn("HangDebugger: failed to locate UnhandledExceptionFilter export.");
+        return false;
+    }
+
+    LPVOID targetAddr = reinterpret_cast<LPVOID>(targetProc);
+    const MH_STATUS stCreate = MH_CreateHook(
+        targetAddr,
+        reinterpret_cast<LPVOID>(&Hooked_UnhandledExceptionFilter),
+        reinterpret_cast<LPVOID*>(&g_origUnhandledExceptionFilter));
+    if (stCreate != MH_OK) {
+        log::Warn("HangDebugger: MH_CreateHook(%s!UnhandledExceptionFilter) failed (%d).", moduleUsed, static_cast<int>(stCreate));
+        return false;
+    }
+    if (MH_EnableHook(targetAddr) != MH_OK) {
+        log::Warn("HangDebugger: MH_EnableHook(%s!UnhandledExceptionFilter) failed.", moduleUsed);
+        return false;
+    }
+
+    g_uefHookTarget = targetAddr;
+    return true;
 }
 
 DWORD WINAPI HangWatchdogThreadProc(LPVOID) {
@@ -439,9 +529,6 @@ DWORD WINAPI HangWatchdogThreadProc(LPVOID) {
 } // namespace
 
 void InstallHangDebugger() {
-    if (!Config::Get().hangWatchdog) {
-        return;
-    }
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
@@ -451,14 +538,19 @@ void InstallHangDebugger() {
         g_qpcFreq = freq.QuadPart;
     }
 
-    g_vehContinueHandle = AddVectoredContinueHandler(1, &UnhandledCrashContinueHandler);
+    const bool crashHooked = InstallUnhandledCrashFilterHook();
 
-    g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (g_stopEvent) {
-        g_watchdogThread = CreateThread(nullptr, 0, &HangWatchdogThreadProc, nullptr, 0, nullptr);
+    if (Config::Get().hangWatchdog) {
+        g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (g_stopEvent) {
+            g_watchdogThread = CreateThread(nullptr, 0, &HangWatchdogThreadProc, nullptr, 0, nullptr);
+        }
+        log::Info(
+            "HangDebugger active (4.0s frame-stall profiler & UnhandledExceptionFilter crash unwinder=%d).",
+            crashHooked ? 1 : 0);
+    } else if (crashHooked) {
+        log::Info("HangDebugger: UnhandledExceptionFilter crash unwinder armed (frame-stall watchdog disabled).");
     }
-
-    log::Info("HangDebugger active (non-invasive 4.0s frame-stall profiler & crash unwinder armed).");
 }
 
 void ShutdownHangDebugger() {
@@ -478,9 +570,9 @@ void ShutdownHangDebugger() {
         CloseHandle(g_stopEvent);
         g_stopEvent = nullptr;
     }
-    if (g_vehContinueHandle) {
-        RemoveVectoredContinueHandler(g_vehContinueHandle);
-        g_vehContinueHandle = nullptr;
+    if (g_uefHookTarget) {
+        MH_DisableHook(g_uefHookTarget);
+        g_uefHookTarget = nullptr;
     }
 }
 

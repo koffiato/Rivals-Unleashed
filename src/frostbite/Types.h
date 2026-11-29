@@ -1,11 +1,21 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <emmintrin.h>
 #include <smmintrin.h>
+#include <vector>
 
 #ifdef _MSC_VER
 #pragma warning(push)
@@ -1701,19 +1711,146 @@ protected:
     Updater** m_ptrToThis;
 };
 
-// Memory-safe DualPassUpdater: registers on two UpdatePasses and cleanly unregisters m_pass2
-// AND nulls *m_ptrToThis on BOTH auto-delete destruction and level exit (fixing garage/event UAF!).
+// Re-entrant SRWLOCK wrapper with constant initialization and trivial destruction so concurrent
+// worker/GameLoop updater operations synchronize safely without self-deadlock if flushCommandBuffer,
+// removeUpdater, or nativeExitLevel synchronously invokes onDtor on the same thread, and without
+// touching arena memory after nativeDelete(this) frees the DualPassUpdater object.
+class UpdaterSrwLock
+{
+public:
+    constexpr UpdaterSrwLock() noexcept = default;
+
+    void lock() noexcept
+    {
+        const DWORD tid = GetCurrentThreadId();
+        if (m_ownerTid.load(std::memory_order_relaxed) == tid)
+        {
+            ++m_depth;
+            return;
+        }
+        AcquireSRWLockExclusive(&m_lock);
+        m_ownerTid.store(tid, std::memory_order_relaxed);
+        m_depth = 1;
+    }
+
+    void unlock() noexcept
+    {
+        if (--m_depth == 0)
+        {
+            m_ownerTid.store(0, std::memory_order_relaxed);
+            ReleaseSRWLockExclusive(&m_lock);
+        }
+    }
+
+private:
+    SRWLOCK m_lock = SRWLOCK_INIT;
+    std::atomic<DWORD> m_ownerTid{0};
+    uint32_t m_depth = 0;
+};
+
+class UpdaterSrwLockGuard
+{
+public:
+    explicit UpdaterSrwLockGuard(UpdaterSrwLock& lk) noexcept : m_lock(lk) { m_lock.lock(); }
+    ~UpdaterSrwLockGuard() noexcept { m_lock.unlock(); }
+    UpdaterSrwLockGuard(const UpdaterSrwLockGuard&) = delete;
+    UpdaterSrwLockGuard& operator=(const UpdaterSrwLockGuard&) = delete;
+
+private:
+    UpdaterSrwLock& m_lock;
+};
+
+// Thread-safe & memory-safe DualPassUpdater: registers on two UpdatePasses, guards
+// m_commandBuffer / m_instances / s_updater lifecycle with an SRWLOCK, snapshots active
+// instance pointers onto the stack before releasing the lock to invoke update() without
+// lock-order inversion, and unregisters m_pass2 + nulls *m_ptrToThis on destruction/level exit.
 template <class InstanceType>
 class DualPassUpdater : public SimpleUpdaterWithAutoDelete<InstanceType>
 {
 public:
-    DualPassUpdater(Realm realm, UpdatePass pass1, UpdatePass pass2, const char* debugName, uint prio, Updater** ptrToThis)
+    using IsActiveFn = bool(__fastcall*)(const InstanceType*);
+
+    static UpdaterSrwLock& lock() noexcept
+    {
+        static UpdaterSrwLock s_lock{};
+        return s_lock;
+    }
+
+    DualPassUpdater(
+        Realm realm,
+        UpdatePass pass1,
+        UpdatePass pass2,
+        const char* debugName,
+        uint prio,
+        Updater** ptrToThis,
+        IsActiveFn isActiveFn = nullptr)
         : SimpleUpdaterWithAutoDelete<InstanceType>(realm, pass1, debugName, prio, ptrToThis)
         , m_pass2(pass2)
         , m_pass2Registered(true)
+        , m_isActiveFn(isActiveFn)
     {
         g_updateManagers[this->m_realm].manager[m_pass2].addUpdater(this);
         this->__vftable = getVftable();
+    }
+
+    void addInstance(InstanceType* e)
+    {
+        UpdaterSrwLockGuard guard(lock());
+        SimpleUpdater<InstanceType>::addInstance(e);
+    }
+
+    void removeInstance(InstanceType* e)
+    {
+        UpdaterSrwLockGuard guard(lock());
+        SimpleUpdater<InstanceType>::removeInstance(e);
+    }
+
+    void postQueryUpdate(const UpdateInfo& info, void*)
+    {
+        constexpr size_t kStackSnapshotCap = 16;
+        InstanceType* stackSnapshot[kStackSnapshotCap]{};
+        std::vector<InstanceType*> heapSnapshot;
+        InstanceType** snapshot = stackSnapshot;
+        size_t count = 0;
+        IsActiveFn isActiveFn = nullptr;
+
+        {
+            UpdaterSrwLockGuard guard(lock());
+            this->flushCommandBuffer();
+            InstanceType** const begin = this->getInstances().mpBegin;
+            InstanceType** const end   = this->getInstances().mpEnd;
+            if (begin != nullptr && end != nullptr && end > begin)
+            {
+                count = static_cast<size_t>(end - begin);
+                if (count <= kStackSnapshotCap)
+                {
+                    for (size_t i = 0; i < count; ++i)
+                    {
+                        stackSnapshot[i] = begin[i];
+                    }
+                }
+                else
+                {
+                    heapSnapshot.assign(begin, end);
+                    snapshot = heapSnapshot.data();
+                }
+            }
+            isActiveFn = m_isActiveFn;
+        }
+
+        for (size_t i = 0; i < count; ++i)
+        {
+            InstanceType* inst = snapshot[i];
+            if (inst == nullptr)
+            {
+                continue;
+            }
+            if (isActiveFn != nullptr && !isActiveFn(inst))
+            {
+                continue;
+            }
+            inst->update(info);
+        }
     }
 
     void unregisterSecondaryPass()
@@ -1731,12 +1868,14 @@ public:
 
     void onDtor(bool deleting)
     {
+        UpdaterSrwLockGuard guard(lock());
         unregisterSecondaryPass();
         SimpleUpdaterWithAutoDelete<InstanceType>::dtor(deleting);
     }
 
     void onExitLevel()
     {
+        UpdaterSrwLockGuard guard(lock());
         unregisterSecondaryPass();
         auto nativeExitLevel = reinterpret_cast<void(__fastcall*)(Updater*)>(0x140813A80);
         nativeExitLevel(this);
@@ -1746,7 +1885,7 @@ private:
     static void** getVftable()
     {
         auto dtorFn      = &DualPassUpdater<InstanceType>::onDtor;
-        auto postQueryFn = &SimpleUpdater<InstanceType>::postQueryUpdate;
+        auto postQueryFn = &DualPassUpdater<InstanceType>::postQueryUpdate;
         auto exitLevelFn = &DualPassUpdater<InstanceType>::onExitLevel;
 
         union { decltype(dtorFn) m; void* p; } uDtor{ dtorFn };
@@ -1766,6 +1905,7 @@ private:
 
     UpdatePass m_pass2;
     bool m_pass2Registered;
+    IsActiveFn m_isActiveFn;
 };
 
 } // namespace fb

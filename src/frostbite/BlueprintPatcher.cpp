@@ -37,12 +37,18 @@ constexpr uintptr_t kTypeInfoEnd   = 0x1420279F8ULL;
 constexpr uintptr_t kFieldInfStart = 0x142028000ULL;
 constexpr uintptr_t kFieldInfEnd   = 0x142092228ULL;
 
-// Verified Frostbite 3 EntityFactory / EntityBus entry points in NFS14.exe (.pdata verified).
+// Verified Frostbite 3 EntityFactory / ReferenceObject / FullEntityBus entry points in NFS14.exe
+// (.pdata / .xdata / .rdata verified). Hooking pre-FullEntityBus entry points guarantees that
+// DataBusData::m_propertyConnections is ALWAYS rewired BEFORE FullEntityBus copies and sorts it.
 // NOTE: Never install heuristic mid-hooks across [0x140230000..0x140247000] — functions like
 // 0x1402448A0 (EntityBus::release) write destructor vtables and run millions of times during
 // level streaming/unloading!
-constexpr uintptr_t kAddrEntityFactoryInternalCreate  = 0x14020EA20ULL;
-constexpr uintptr_t kAddrEntityBusCreateFieldOverride = 0x14023FC00ULL;
+constexpr uintptr_t kAddrEntityFactoryInternalCreateEntity = 0x14020E080ULL; // prolog=0x2E
+constexpr uintptr_t kAddrEntityFactoryInternalCreate       = 0x14020EA20ULL; // prolog=0x0F (fallback)
+constexpr uintptr_t kAddrFullEntityBusCtor                 = 0x14023E700ULL; // prolog=0x45
+constexpr uintptr_t kAddrEntityBusCreateFieldOverride      = 0x14023FC00ULL; // prolog=0x0F (fallback)
+constexpr uintptr_t kAddrLogicRefObjectCreate              = 0x1402B99E0ULL; // prolog=0x04
+constexpr uintptr_t kAddrWorldPartRefObjectCreate          = 0x1402B9AF0ULL; // prolog=0x06
 
 // Frostbite 32-bit FNV-1 field hashes for Schematics PropertyConnection rewiring.
 constexpr fb::s32 kField_RaceVehicleTransform  = static_cast<fb::s32>(0x054E3844u);
@@ -79,11 +85,36 @@ size_t g_objectBpObjectOffset  = 0x40;
 bool   g_enableRuleA           = false;
 bool   g_enableRuleBC          = false;
 
-// Runtime sets protected by slim reader/writer lock (held ONLY for O(1) hash insert/lookup,
-// NEVER held across blueprint traversal or logging).
+struct BusSignature {
+    uintptr_t vft = 0;
+    uintptr_t namePtr = 0;
+    uintptr_t connsAddr = 0;
+    fb::s32 connCount = 0;
+    fb::s32 probeConnIdx = -1;
+    fb::s32 expectedFieldId = 0;
+
+    bool matchesHeader(uintptr_t inVft, uintptr_t inNamePtr, uintptr_t inConnsAddr, fb::s32 inConnCount) const noexcept {
+        return vft == inVft &&
+               namePtr == inNamePtr &&
+               connsAddr == inConnsAddr &&
+               connCount == inConnCount;
+    }
+
+    bool operator==(const BusSignature& other) const noexcept {
+        return vft == other.vft &&
+               namePtr == other.namePtr &&
+               connsAddr == other.connsAddr &&
+               connCount == other.connCount &&
+               probeConnIdx == other.probeConnIdx &&
+               expectedFieldId == other.expectedFieldId;
+    }
+};
+
+// Runtime maps protected by slim reader/writer lock (held ONLY for O(1) hash insert/lookup,
+// NEVER held across blueprint traversal, SEH probes, or logging).
 SRWLOCK g_stateLock = SRWLOCK_INIT;
-std::unordered_set<const void*> g_visitedBuses;
-std::unordered_set<const void*> g_interpolatedMultipliers;
+std::unordered_map<uintptr_t, BusSignature> g_visitedBuses;
+std::unordered_map<uintptr_t, uintptr_t> g_interpolatedMultipliers;
 
 // Zero-lock per-thread MRU cache for EntityBus scanning (invalidates automatically if an
 // EntityBus heap block is recycled with new internal pointers).
@@ -96,6 +127,10 @@ struct EntityBusCacheEntry {
 thread_local EntityBusCacheEntry t_entityBusCache[8]{};
 
 // Persistent mid-hooks kept alive for process lifetime.
+SafetyHookMid g_fullEntityBusCtorHook{};
+SafetyHookMid g_entityFactoryCreateEntityHook{};
+SafetyHookMid g_logicRefObjCreateHook{};
+SafetyHookMid g_worldPartRefObjCreateHook{};
 SafetyHookMid g_entityFactoryCreateHook{};
 SafetyHookMid g_fieldOverrideHook{};
 std::atomic<bool> g_installed{false};
@@ -618,17 +653,33 @@ void CollectChildRefObjectBlueprint(uintptr_t objAddr, std::vector<uintptr_t>& o
     }
 }
 
-void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
-    if (depth > 6 || !IsPlausibleInstanceAddr(busAddr)) {
+void RecordInterpolatedMultiplierData(const void* srcObj) noexcept {
+    const auto srcAddr = reinterpret_cast<uintptr_t>(srcObj);
+    uintptr_t srcVft = 0;
+    if (!IsPlausibleInstanceAddr(srcAddr) || !SafeReadPtrSeh(srcAddr, srcVft)) {
         return;
     }
+    AcquireSRWLockExclusive(&g_stateLock);
+    g_interpolatedMultipliers[srcAddr] = srcVft;
+    ReleaseSRWLockExclusive(&g_stateLock);
+}
 
-    const void* busKey = reinterpret_cast<const void*>(busAddr);
-
+void EvictStaleMultiplierDataIfPresent(const void* srcObj) noexcept {
+    const auto srcAddr = reinterpret_cast<uintptr_t>(srcObj);
+    bool present = false;
     AcquireSRWLockShared(&g_stateLock);
-    const bool alreadySeen = g_visitedBuses.contains(busKey);
+    present = g_interpolatedMultipliers.contains(srcAddr);
     ReleaseSRWLockShared(&g_stateLock);
-    if (alreadySeen) {
+    if (!present) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_stateLock);
+    g_interpolatedMultipliers.erase(srcAddr);
+    ReleaseSRWLockExclusive(&g_stateLock);
+}
+
+void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
+    if (depth > 6 || !IsPlausibleInstanceAddr(busAddr)) {
         return;
     }
 
@@ -639,11 +690,41 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
         return;
     }
 
-    AcquireSRWLockExclusive(&g_stateLock);
-    const auto [_, inserted] = g_visitedBuses.insert(busKey);
-    ReleaseSRWLockExclusive(&g_stateLock);
-    if (!inserted) {
-        return;
+    uintptr_t namePtr = 0;
+    (void)SafeReadPtrSeh(busAddr + 0x10, namePtr);
+
+    uintptr_t connsAddr = 0;
+    fb::s32 connCount = 0;
+    if (SafeReadPtrSeh(busAddr + g_propConnOffset, connsAddr) && IsPlausibleUserAddr(connsAddr)) {
+        if (!SafeReadI32Seh(connsAddr - sizeof(fb::s32), connCount) || connCount < 0 || connCount > 4096) {
+            connCount = 0;
+        }
+    } else {
+        connsAddr = 0;
+    }
+
+    // O(1) zero-syscall signature check: automatically re-patches if a streamed compartment
+    // unloads and reloads either a different asset or a fresh unpatched copy at the same VA.
+    BusSignature cachedSig{};
+    bool hasCached = false;
+    AcquireSRWLockShared(&g_stateLock);
+    if (const auto it = g_visitedBuses.find(busAddr); it != g_visitedBuses.end()) {
+        cachedSig = it->second;
+        hasCached = true;
+    }
+    ReleaseSRWLockShared(&g_stateLock);
+
+    if (hasCached && cachedSig.matchesHeader(vft, namePtr, connsAddr, connCount)) {
+        if (cachedSig.probeConnIdx < 0 || cachedSig.probeConnIdx >= connCount) {
+            return;
+        }
+        fb::s32 liveFieldId = 0;
+        const uintptr_t probeFieldAddr =
+            connsAddr + static_cast<size_t>(cachedSig.probeConnIdx) * g_propConnStride +
+            offsetof(fb::PropertyConnection, sourceFieldId);
+        if (SafeReadI32Seh(probeFieldAddr, liveFieldId) && liveFieldId == cachedSig.expectedFieldId) {
+            return;
+        }
     }
 
     char rawAssetName[192]{};
@@ -655,11 +736,13 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
 
     // Strictly protect level / SubWorldData / WorldPartData schematics (e.g. 'Levels/HP2/Freedrive')
     // where RaceVehicleComponentProxyData connections run on server/spawn logic before interpolation!
-    // Scope client rewiring 1:1 to Frosty's RivalsUnlocked.fbmod asset domains:
-    //   - Rule A Transform: UI/* and Audio/* (CopHUD, RacerHUD, CollectiblesOffCarLogic, SharedRaceVehicleAudio, SirenAudio)
+    // Scope client rewiring 1:1 to Frosty's RivalsUnlocked.fbproject asset domains:
+    //   - Rule A Transform: UI/*, Audio/*, and Gameplay/Collectibles/*
+    //                       (CopHUD, RacerHUD, CollectiblesOffCarLogic, SharedRaceVehicleAudio, SirenAudio, InWorldJumpUI)
     //   - Rule A RPM:       UI/Hud/* ONLY (CopHUD, RacerHUD — SharedRaceVehicleAudio keeps raw RPM!)
     //   - Rule B Weapon:    Weapons/* and UI/* (EMPWeapon, EMPRacerWeapon)
-    //   - Rule C Reticule:  UI/* (TargetReticule)
+    //   - Rule C Reticule:  UI/AugmentedReality/Shared/Logic/TargetReticule ONLY
+    //                       (prevents double-interpolating RacerNameTag, CopNameTag, and SelfTargetDisplay!)
     const bool isLevelAsset =
         !hasName ||
         (normPath[0] == '\0') ||
@@ -668,7 +751,9 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
 
     const bool allowRuleATransform =
         g_enableRuleA && !isLevelAsset &&
-        (StartsWithPrefix(normPath, "ui/") || StartsWithPrefix(normPath, "audio/"));
+        (StartsWithPrefix(normPath, "ui/") ||
+         StartsWithPrefix(normPath, "audio/") ||
+         StartsWithPrefix(normPath, "gameplay/collectibles/"));
     const bool allowRuleARpm =
         g_enableRuleA && !isLevelAsset &&
         StartsWithPrefix(normPath, "ui/hud/");
@@ -677,72 +762,129 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
         (StartsWithPrefix(normPath, "weapons/") || StartsWithPrefix(normPath, "ui/"));
     const bool allowRuleC =
         g_enableRuleBC && !isLevelAsset &&
-        StartsWithPrefix(normPath, "ui/");
+        (std::strcmp(normPath, "ui/augmentedreality/shared/logic/targetreticule") == 0);
 
     size_t patchedCount = 0;
+    fb::s32 probeConnIdx = -1;
+    fb::s32 expectedFieldId = 0;
 
-    if (allowRuleATransform || allowRuleARpm || allowRuleB || allowRuleC) {
-        uintptr_t connsAddr = 0;
-        fb::s32 count = 0;
-        if (SafeReadPtrSeh(busAddr + g_propConnOffset, connsAddr) &&
-            IsPlausibleUserAddr(connsAddr) &&
-            SafeReadI32Seh(connsAddr - sizeof(fb::s32), count) &&
-            count > 0 && count <= 4096) {
-            const size_t arrayBytes = static_cast<size_t>(count) * g_propConnStride;
-            if (SafeTouchSpanSeh(connsAddr, arrayBytes)) {
-                auto* connsBytes = reinterpret_cast<uint8_t*>(connsAddr);
-                for (fb::s32 i = 0; i < count; ++i) {
-                    auto& conn = *reinterpret_cast<fb::PropertyConnection*>(
-                        connsBytes + static_cast<size_t>(i) * g_propConnStride);
-                    const char* srcType = TryGetObjectTypeName(conn.source);
-                    if (!srcType) {
-                        continue;
-                    }
+    if ((allowRuleATransform || allowRuleARpm || allowRuleB || allowRuleC) &&
+        connsAddr != 0 && connCount > 0) {
+        const size_t arrayBytes = static_cast<size_t>(connCount) * g_propConnStride;
+        if (SafeTouchSpanSeh(connsAddr, arrayBytes)) {
+            auto* connsBytes = reinterpret_cast<uint8_t*>(connsAddr);
+            for (fb::s32 i = 0; i < connCount; ++i) {
+                auto& conn = *reinterpret_cast<fb::PropertyConnection*>(
+                    connsBytes + static_cast<size_t>(i) * g_propConnStride);
+                const char* srcType = TryGetObjectTypeName(conn.source);
+                if (!srcType) {
+                    continue;
+                }
 
-                    // Rule A: RaceVehicleComponentProxyData -> InterpolatedTransform & HUD-only InterpolatedRpm
-                    if ((allowRuleATransform || allowRuleARpm) &&
-                        std::strcmp(srcType, "RaceVehicleComponentProxyData") == 0) {
-                        if (allowRuleATransform && conn.sourceFieldId == kField_RaceVehicleTransform) {
+                // Rule A: RaceVehicleComponentProxyData -> InterpolatedTransform & HUD-only InterpolatedRpm
+                if ((allowRuleATransform || allowRuleARpm) &&
+                    std::strcmp(srcType, "RaceVehicleComponentProxyData") == 0) {
+                    if (allowRuleATransform &&
+                        (conn.sourceFieldId == kField_RaceVehicleTransform ||
+                         conn.sourceFieldId == kField_InterpolatedTransform)) {
+                        if (conn.sourceFieldId == kField_RaceVehicleTransform) {
                             WriteInt32Safe(&conn.sourceFieldId, kField_InterpolatedTransform);
                             ++patchedCount;
-                        } else if (allowRuleARpm && conn.sourceFieldId == kField_RPM) {
+                        }
+                        if (probeConnIdx < 0) {
+                            probeConnIdx = i;
+                            expectedFieldId = kField_InterpolatedTransform;
+                        }
+                    } else if (allowRuleARpm &&
+                               (conn.sourceFieldId == kField_RPM ||
+                                conn.sourceFieldId == kField_InterpolatedRpm)) {
+                        if (conn.sourceFieldId == kField_RPM) {
                             WriteInt32Safe(&conn.sourceFieldId, kField_InterpolatedRpm);
                             ++patchedCount;
                         }
+                        if (probeConnIdx < 0) {
+                            probeConnIdx = i;
+                            expectedFieldId = kField_InterpolatedRpm;
+                        }
                     }
-                    // Rule B: VehicleWeaponEntityData -> InterpolatedTransform ONLY when targeting WeaponTransform
-                    else if (allowRuleB &&
-                             std::strcmp(srcType, "VehicleWeaponEntityData") == 0 &&
-                             conn.targetFieldId == kField_WeaponTransform) {
+                }
+                // Rule B: VehicleWeaponEntityData -> InterpolatedTransform ONLY when targeting WeaponTransform
+                else if (allowRuleB &&
+                         std::strcmp(srcType, "VehicleWeaponEntityData") == 0 &&
+                         conn.targetFieldId == kField_WeaponTransform) {
+                    if (conn.sourceFieldId == kField_Transform ||
+                        conn.sourceFieldId == kField_InterpolatedTransform) {
                         if (conn.sourceFieldId == kField_Transform) {
                             WriteInt32Safe(&conn.sourceFieldId, kField_InterpolatedTransform);
                             ++patchedCount;
                         }
-                    }
-                    // Rule C: TransformMultiplierEntityData -> InterpolatedOut when targeting TargetTransform / BlueprintTransform
-                    else if (allowRuleC &&
-                             std::strcmp(srcType, "TransformMultiplierEntityData") == 0 &&
-                             (conn.targetFieldId == kField_TargetTransform ||
-                              conn.targetFieldId == kField_BlueprintTransform)) {
-                        if (conn.sourceFieldId == kField_Out) {
-                            WriteInt32Safe(&conn.sourceFieldId, kField_InterpolatedOut);
-                            AcquireSRWLockExclusive(&g_stateLock);
-                            g_interpolatedMultipliers.insert(conn.source);
-                            ReleaseSRWLockExclusive(&g_stateLock);
-                            ++patchedCount;
-                        } else if (conn.sourceFieldId == kField_InterpolatedOut) {
-                            AcquireSRWLockExclusive(&g_stateLock);
-                            g_interpolatedMultipliers.insert(conn.source);
-                            ReleaseSRWLockExclusive(&g_stateLock);
+                        if (probeConnIdx < 0) {
+                            probeConnIdx = i;
+                            expectedFieldId = kField_InterpolatedTransform;
                         }
                     }
                 }
+                // Rule C: TransformMultiplierEntityData -> InterpolatedOut ONLY in TargetReticule
+                else if (std::strcmp(srcType, "TransformMultiplierEntityData") == 0) {
+                    if (allowRuleC &&
+                        (conn.targetFieldId == kField_TargetTransform ||
+                         conn.targetFieldId == kField_BlueprintTransform)) {
+                        if (conn.sourceFieldId == kField_Out) {
+                            WriteInt32Safe(&conn.sourceFieldId, kField_InterpolatedOut);
+                            RecordInterpolatedMultiplierData(conn.source);
+                            ++patchedCount;
+                            if (probeConnIdx < 0) {
+                                probeConnIdx = i;
+                                expectedFieldId = kField_InterpolatedOut;
+                            }
+                        } else if (conn.sourceFieldId == kField_InterpolatedOut) {
+                            RecordInterpolatedMultiplierData(conn.source);
+                            if (probeConnIdx < 0) {
+                                probeConnIdx = i;
+                                expectedFieldId = kField_InterpolatedOut;
+                            }
+                        }
+                    } else if (!allowRuleC && conn.sourceFieldId == kField_Out) {
+                        EvictStaleMultiplierDataIfPresent(conn.source);
+                    }
+                }
             }
+
+            if (probeConnIdx < 0) {
+                const auto& firstConn = *reinterpret_cast<const fb::PropertyConnection*>(connsBytes);
+                probeConnIdx = 0;
+                expectedFieldId = firstConn.sourceFieldId;
+            }
+        }
+    } else if (connsAddr != 0 && connCount > 0) {
+        fb::s32 firstFieldId = 0;
+        if (SafeReadI32Seh(connsAddr + offsetof(fb::PropertyConnection, sourceFieldId), firstFieldId)) {
+            probeConnIdx = 0;
+            expectedFieldId = firstFieldId;
         }
     }
 
+    // Record signature AFTER PropertyConnections rewiring finishes so concurrent callers never
+    // observe a cached signature before m_propertyConnections is updated in memory.
+    const BusSignature finalSig{vft, namePtr, connsAddr, connCount, probeConnIdx, expectedFieldId};
+    bool shouldTraverseChildren = true;
+    AcquireSRWLockExclusive(&g_stateLock);
+    auto [insIt, inserted] = g_visitedBuses.emplace(busAddr, finalSig);
+    if (!inserted) {
+        if (insIt->second == finalSig) {
+            shouldTraverseChildren = false;
+        } else {
+            insIt->second = finalSig;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_stateLock);
+
     if (patchedCount > 0) {
         log::Info("BlueprintPatcher: rewired %zu PropertyConnection(s) in '%s'", patchedCount, assetName);
+    }
+
+    if (!shouldTraverseChildren) {
+        return;
     }
 
     // Walk nested ReferenceObjectData::Blueprint children (pure user-mode, zero VirtualQuery syscalls,
@@ -849,6 +991,58 @@ void TryInspectEntityFactoryParams(uintptr_t paramsAddr) {
     }
 }
 
+void OnFullEntityBusCtor(SafetyHookContext& ctx) {
+    EnsureCatalogReady();
+    if (!g_catalogValid.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    // FullEntityBus::FullEntityBus @ 0x14023E700 (instruction 0 before prolog):
+    // Inspect register parameters (rcx..r9) and stack parameters ([rsp+0x28..0x38]) so
+    // DataBusData::m_propertyConnections is rewired BEFORE FullEntityBus copies and sorts it.
+    InspectCandidatePtr(ctx.rcx);
+    InspectCandidatePtr(ctx.rdx);
+    InspectCandidatePtr(ctx.r8);
+    InspectCandidatePtr(ctx.r9);
+
+    uintptr_t stackArg = 0;
+    if (SafeReadPtrSeh(ctx.rsp + 0x28, stackArg)) {
+        InspectCandidatePtr(stackArg);
+    }
+    if (SafeReadPtrSeh(ctx.rsp + 0x30, stackArg)) {
+        InspectCandidatePtr(stackArg);
+    }
+    if (SafeReadPtrSeh(ctx.rsp + 0x38, stackArg)) {
+        InspectCandidatePtr(stackArg);
+    }
+}
+
+void OnEntityFactoryInternalCreateEntity(SafetyHookContext& ctx) {
+    EnsureCatalogReady();
+    if (!g_catalogValid.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    // EntityFactory::internalCreateEntity @ 0x14020E080 (pre-creator entry):
+    TryInspectEntityFactoryParams(ctx.rcx);
+    TryInspectEntityFactoryParams(ctx.rdx);
+    InspectCandidatePtr(ctx.rcx);
+    InspectCandidatePtr(ctx.rdx);
+    InspectCandidatePtr(ctx.r8);
+}
+
+void OnReferenceObjectCreate(SafetyHookContext& ctx) {
+    EnsureCatalogReady();
+    if (!g_catalogValid.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    // LogicReferenceObjectData::create (0x1402B99E0) & WorldPartReferenceObjectData::create (0x1402B9AF0):
+    // rcx = EntityCreator*, rdx = EntityFactoryParams&.
+    TryInspectEntityFactoryParams(ctx.rdx);
+    InspectCandidatePtr(ctx.r8);
+}
+
 void OnEntityFactoryInternalCreate(SafetyHookContext& ctx) {
     EnsureCatalogReady();
     if (!g_catalogValid.load(std::memory_order_acquire)) {
@@ -875,6 +1069,22 @@ void OnEntityBusCreateFieldOverride(SafetyHookContext& ctx) {
     }
 }
 
+void TryInstallMidHook(
+    uintptr_t targetAddr,
+    safetyhook::MidHookFn callback,
+    SafetyHookMid& outHook,
+    const char* label) {
+    if (!mem::IsMemoryReadable(targetAddr, 16)) {
+        log::Warn("BlueprintPatcher: %s (0x%llX) not readable.", label, static_cast<unsigned long long>(targetAddr));
+        return;
+    }
+    if (auto res = SafetyHookMid::create(reinterpret_cast<void*>(targetAddr), callback)) {
+        outHook = std::move(*res);
+    } else {
+        log::Warn("BlueprintPatcher: failed to hook %s (0x%llX).", label, static_cast<unsigned long long>(targetAddr));
+    }
+}
+
 } // namespace
 
 void InstallBlueprintPatcher() {
@@ -893,27 +1103,41 @@ void InstallBlueprintPatcher() {
 
     EnsureCatalogReady();
 
-    if (mem::IsMemoryReadable(kAddrEntityFactoryInternalCreate, 16)) {
-        if (auto res = SafetyHookMid::create(
-                reinterpret_cast<void*>(kAddrEntityFactoryInternalCreate),
-                &OnEntityFactoryInternalCreate)) {
-            g_entityFactoryCreateHook = std::move(*res);
-        } else {
-            log::Warn("BlueprintPatcher: failed to hook EntityFactory::internalCreate (0x14020EA20).");
-        }
-    }
+    // Primary pre-FullEntityBus hooks (rewire DataBusData::m_propertyConnections BEFORE FullEntityBus sorts/copies it):
+    TryInstallMidHook(
+        kAddrFullEntityBusCtor,
+        &OnFullEntityBusCtor,
+        g_fullEntityBusCtorHook,
+        "FullEntityBus::FullEntityBus");
+    TryInstallMidHook(
+        kAddrEntityFactoryInternalCreateEntity,
+        &OnEntityFactoryInternalCreateEntity,
+        g_entityFactoryCreateEntityHook,
+        "EntityFactory::internalCreateEntity");
+    TryInstallMidHook(
+        kAddrLogicRefObjectCreate,
+        &OnReferenceObjectCreate,
+        g_logicRefObjCreateHook,
+        "LogicReferenceObjectData::create");
+    TryInstallMidHook(
+        kAddrWorldPartRefObjectCreate,
+        &OnReferenceObjectCreate,
+        g_worldPartRefObjCreateHook,
+        "WorldPartReferenceObjectData::create");
 
-    if (mem::IsMemoryReadable(kAddrEntityBusCreateFieldOverride, 16)) {
-        if (auto res = SafetyHookMid::create(
-                reinterpret_cast<void*>(kAddrEntityBusCreateFieldOverride),
-                &OnEntityBusCreateFieldOverride)) {
-            g_fieldOverrideHook = std::move(*res);
-        } else {
-            log::Warn("BlueprintPatcher: failed to hook EntityBus::internalCreateFieldOverride (0x14023FC00).");
-        }
-    }
+    // Belt-and-suspenders fallback hooks:
+    TryInstallMidHook(
+        kAddrEntityFactoryInternalCreate,
+        &OnEntityFactoryInternalCreate,
+        g_entityFactoryCreateHook,
+        "EntityFactory::internalCreate");
+    TryInstallMidHook(
+        kAddrEntityBusCreateFieldOverride,
+        &OnEntityBusCreateFieldOverride,
+        g_fieldOverrideHook,
+        "EntityBus::internalCreateFieldOverride");
 
-    log::Info("BlueprintPatcher active (zero-syscall EntityFactory + FieldOverride hooks).");
+    log::Info("BlueprintPatcher active (pre-FullEntityBus + ReferenceObject + EntityFactory zero-syscall hooks).");
 }
 
 void NotifyEntityBus(const void* entityBus, const void* dataContainerPtr) {
@@ -933,13 +1157,36 @@ void NotifyEntityBus(const void* entityBus, const void* dataContainerPtr) {
 }
 
 bool IsInterpolatedMultiplierData(const void* dataContainerPtr) {
-    if (!dataContainerPtr) {
+    const auto dataAddr = reinterpret_cast<uintptr_t>(dataContainerPtr);
+    if (!IsPlausibleInstanceAddr(dataAddr)) {
         return false;
     }
+
+    uintptr_t expectedVft = 0;
+    bool found = false;
     AcquireSRWLockShared(&g_stateLock);
-    const bool found = g_interpolatedMultipliers.contains(dataContainerPtr);
+    if (const auto it = g_interpolatedMultipliers.find(dataAddr); it != g_interpolatedMultipliers.end()) {
+        expectedVft = it->second;
+        found = true;
+    }
     ReleaseSRWLockShared(&g_stateLock);
-    return found;
+
+    if (!found) {
+        return false;
+    }
+
+    uintptr_t liveVft = 0;
+    if (!SafeReadPtrSeh(dataAddr, liveVft) || liveVft != expectedVft) {
+        AcquireSRWLockExclusive(&g_stateLock);
+        if (const auto it = g_interpolatedMultipliers.find(dataAddr);
+            it != g_interpolatedMultipliers.end() && it->second == expectedVft) {
+            g_interpolatedMultipliers.erase(it);
+        }
+        ReleaseSRWLockExclusive(&g_stateLock);
+        return false;
+    }
+
+    return true;
 }
 
 } // namespace ru::fb_patch

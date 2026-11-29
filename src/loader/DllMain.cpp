@@ -10,6 +10,7 @@
 #include "audio/GinsuAudioFix.h"
 #include "display/DisplayAndInputFix.h"
 #include "frostbite/BlueprintPatcher.h"
+#include "frostbite/PathfindingFix.h"
 #include "interpolation/CameraInterpolation.h"
 #include "interpolation/DriverAndAero.h"
 #include "interpolation/HelicopterInterpolation.h"
@@ -90,6 +91,7 @@ void InitializeAllSubsystems() {
     display::InstallDisplayAndInputHooks();
     engine::InstallSettingsManagerSync();
     fb_patch::InstallBlueprintPatcher();
+    pathfinding::InstallPathfindingFix();
 
     if (cfg.enableVehicleAndCamera) {
         interp::ApplyVehicleInterpolation();

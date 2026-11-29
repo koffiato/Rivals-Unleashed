@@ -13,6 +13,7 @@
 #include <safetyhook.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -190,15 +191,19 @@ void __fastcall Hook_ScreenEffect_OnInit(ScreenEffectEntityNative* self, const E
 }
 
 void __fastcall Hook_ScreenEffect_OnDeinit(ScreenEffectEntityNative* self, const EntityDeinitInfo& info) {
-    s_screenEffectStates.Erase(self);
+    if (auto* st = s_screenEffectStates.Find(self)) {
+        st->simInitialized = false;
+        st->rotInitialized = false;
+    }
     if (o_screenEffectOnDeinit) {
         o_screenEffectOnDeinit(self, info);
     }
 }
 
 void* __fastcall Hook_ScreenEffect_Dtor(ScreenEffectEntityNative* self, uintptr_t flags) {
+    void* ret = o_screenEffectDtor ? o_screenEffectDtor(self, flags) : nullptr;
     s_screenEffectStates.Erase(self);
-    return o_screenEffectDtor ? o_screenEffectDtor(self, flags) : nullptr;
+    return ret;
 }
 
 void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
@@ -342,13 +347,29 @@ struct alignas(16) TransformMulInterpState {
     fb::Quat currentOrientation{};
     fb::Vec3 prevPosition{};
     fb::Vec3 currentPosition{};
+    fb::Updater* registeredUpdater = nullptr;
+    std::atomic<bool> registeredInUpdater{false};
     bool optedIn = false;
-    bool registeredInUpdater = false;
     bool hasValidHistory = false;
+
+    void ResetForCreate() noexcept {
+        interpolatedOut = fb::PropertyWriter<fb::LinearTransform>{};
+        outCache = fb::LinearTransform(fb::LinearTransform::Identity);
+        prevOrientation = fb::Quat{};
+        currentOrientation = fb::Quat{};
+        prevPosition = fb::Vec3{};
+        currentPosition = fb::Vec3{};
+        registeredUpdater = nullptr;
+        registeredInUpdater.store(false, std::memory_order_relaxed);
+        optedIn = false;
+        hasValidHistory = false;
+    }
 };
 
+using TransformMulDualUpdater = fb::DualPassUpdater<TransformMultiplierNative>;
+
 ru::SideTable<TransformMultiplierNative, TransformMulInterpState> s_transformMulStates;
-fb::DualPassUpdater<TransformMultiplierNative>* s_transformMulUpdater = nullptr;
+TransformMulDualUpdater* s_transformMulUpdater = nullptr;
 
 using TransformMulOnCreateFn = void(__fastcall*)(TransformMultiplierNative*, const EntityCreationInfoStub&);
 using TransformMulOnInitFn = void(__fastcall*)(TransformMultiplierNative*, const EntityInitInfo&);
@@ -362,19 +383,30 @@ TransformMulOnDeinitFn o_transformMulOnDeinit = nullptr;
 TransformMulDtorFn o_transformMulDtor = nullptr;
 TransformMulWriteOutFn o_transformMulWriteOut = nullptr;
 
-void UnregisterAndEraseTransformMul(TransformMultiplierNative* self) {
-    if (auto* st = s_transformMulStates.Find(self)) {
-        if (st->registeredInUpdater && s_transformMulUpdater) {
+bool __fastcall IsTransformMulInstanceActive(const TransformMultiplierNative* self) {
+    const auto* st = s_transformMulStates.Find(self);
+    return st != nullptr && st->optedIn && st->registeredInUpdater.load(std::memory_order_acquire);
+}
+
+void UnregisterTransformMulFromUpdater(TransformMultiplierNative* self, TransformMulInterpState& st) {
+    fb::UpdaterSrwLockGuard guard(TransformMulDualUpdater::lock());
+    if (st.registeredInUpdater.load(std::memory_order_relaxed)) {
+        if (s_transformMulUpdater != nullptr &&
+            st.registeredUpdater == static_cast<fb::Updater*>(s_transformMulUpdater)) {
             s_transformMulUpdater->removeInstance(self);
-            st->registeredInUpdater = false;
         }
-        s_transformMulStates.Erase(self);
+        st.registeredUpdater = nullptr;
+        st.registeredInUpdater.store(false, std::memory_order_release);
     }
+    st.hasValidHistory = false;
 }
 
 void __fastcall Hook_TransformMul_OnCreate(TransformMultiplierNative* self, const EntityCreationInfoStub& info) {
     o_transformMulOnCreate(self, info);
-    s_transformMulStates.Erase(self);
+    if (auto* prevSt = s_transformMulStates.Find(self)) {
+        UnregisterTransformMulFromUpdater(self, *prevSt);
+        s_transformMulStates.Erase(self);
+    }
 
     if (!self->m_data || !info.entityBus) {
         return;
@@ -389,7 +421,7 @@ void __fastcall Hook_TransformMul_OnCreate(TransformMultiplierNative* self, cons
 
     if (shouldOptIn) {
         auto& st = s_transformMulStates.GetOrCreate(self);
-        st = TransformMulInterpState{};
+        st.ResetForCreate();
         st.optedIn = true;
 
         fb::LinearTransform ident(fb::LinearTransform::Identity);
@@ -414,32 +446,47 @@ void __fastcall Hook_TransformMul_OnInit(TransformMultiplierNative* self, const 
         return;
     }
 
+    fb::UpdaterSrwLockGuard guard(TransformMulDualUpdater::lock());
+    st->hasValidHistory = false;
+
     if (!s_transformMulUpdater && fb::s_levelArena) {
-        s_transformMulUpdater = new (*fb::s_levelArena) fb::DualPassUpdater<TransformMultiplierNative>(
+        s_transformMulUpdater = new (*fb::s_levelArena) TransformMulDualUpdater(
             fb::Realm_Client,
             fb::UpdatePass_PostSim,
             fb::UpdatePass_PostFrame,
             "TransformMultiplierEntityUpdater",
             1,
-            reinterpret_cast<fb::Updater**>(&s_transformMulUpdater));
+            reinterpret_cast<fb::Updater**>(&s_transformMulUpdater),
+            &IsTransformMulInstanceActive);
     }
 
     if (s_transformMulUpdater) {
-        s_transformMulUpdater->addInstance(self);
-        st->registeredInUpdater = true;
+        auto* updaterAsBase = static_cast<fb::Updater*>(s_transformMulUpdater);
+        if (!st->registeredInUpdater.load(std::memory_order_relaxed) ||
+            st->registeredUpdater != updaterAsBase) {
+            s_transformMulUpdater->addInstance(self);
+            st->registeredUpdater = updaterAsBase;
+            st->registeredInUpdater.store(true, std::memory_order_release);
+        }
     }
 }
 
 void __fastcall Hook_TransformMul_OnDeinit(TransformMultiplierNative* self, const EntityDeinitInfo& info) {
-    UnregisterAndEraseTransformMul(self);
+    if (auto* st = s_transformMulStates.Find(self)) {
+        UnregisterTransformMulFromUpdater(self, *st);
+    }
     if (o_transformMulOnDeinit) {
         o_transformMulOnDeinit(self, info);
     }
 }
 
 void* __fastcall Hook_TransformMul_Dtor(TransformMultiplierNative* self, uintptr_t flags) {
-    UnregisterAndEraseTransformMul(self);
-    return o_transformMulDtor ? o_transformMulDtor(self, flags) : nullptr;
+    if (auto* st = s_transformMulStates.Find(self)) {
+        UnregisterTransformMulFromUpdater(self, *st);
+    }
+    void* ret = o_transformMulDtor ? o_transformMulDtor(self, flags) : nullptr;
+    s_transformMulStates.Erase(self);
+    return ret;
 }
 
 void __fastcall Hook_TransformMul_WriteOut(TransformMultiplierNative* self) {
@@ -471,7 +518,10 @@ void __fastcall Hook_TransformMul_WriteOut(TransformMultiplierNative* self) {
 
 void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
     auto* st = s_transformMulStates.Find(this);
-    if (!st || !st->optedIn || !st->interpolatedOut.hasOutgoingConnections()) {
+    if (!st ||
+        !st->optedIn ||
+        !st->registeredInUpdater.load(std::memory_order_acquire) ||
+        !st->interpolatedOut.hasOutgoingConnections()) {
         return;
     }
 

@@ -1186,8 +1186,9 @@ bool IsGameplaySimActive() noexcept {
     }
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
-    // Active if a 30 Hz vehicle simulation tick ran within the last 2.0 seconds.
-    return now.QuadPart >= lastSim && (now.QuadPart - lastSim) <= (g_qpcFreq * 2);
+    // Active if a 30 Hz vehicle simulation tick ran within the last 0.20 seconds (6 physics ticks),
+    // allowing VSync to yield immediately when simulation pauses for sector streaming.
+    return now.QuadPart >= lastSim && (now.QuadPart - lastSim) <= (g_qpcFreq / 5);
 }
 
 void UpdateFrameDelta(float dtSeconds) {

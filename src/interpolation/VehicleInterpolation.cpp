@@ -37,7 +37,7 @@ struct alignas(16) TransformHistory {
 static_assert(sizeof(TransformHistory) == 0x40, "Wrong TransformHistory size!");
 
 struct VehicleExtraState {
-    bool hasValidHistory = false;
+    std::atomic<bool> hasValidHistory{false};
 };
 
 // Verify ProxyPropertyWriter sizes match Frostbite 3 binary layout.
@@ -99,14 +99,20 @@ static_assert(offsetof(ClientRaceVehicleComponentLayout, m_interpolatedBodyTrans
 
 using CtorFn = ClientRaceVehicleComponentLayout*(__fastcall*)(
     ClientRaceVehicleComponentLayout*, void* creationInfo, const void* componentData);
+using OnDeinitFn = void(__fastcall*)(
+    ClientRaceVehicleComponentLayout*, void* deinitInfo, void* arg3, void* arg4);
+using DeletingDtorFn = void*(__fastcall*)(
+    ClientRaceVehicleComponentLayout*, uintptr_t flags);
 using PostPhysicsFn = void(__fastcall*)(
     ClientRaceVehicleComponentLayout*, const fb::EntityUpdateInfo&);
 using FrameInterpFn = void(__fastcall*)(
     ClientRaceVehicleComponentLayout*, const fb::EntityUpdateInfo&);
 
-CtorFn g_origCtor               = nullptr;
-PostPhysicsFn g_origPostPhysics = nullptr;
-FrameInterpFn g_origFrameInterp = nullptr;
+CtorFn g_origCtor                 = nullptr;
+OnDeinitFn g_origOnDeinit         = nullptr;
+DeletingDtorFn g_origDeletingDtor = nullptr;
+PostPhysicsFn g_origPostPhysics   = nullptr;
+FrameInterpFn g_origFrameInterp   = nullptr;
 
 ru::SideTable<ClientRaceVehicleComponentLayout, VehicleExtraState> g_vehicleExtra;
 std::atomic<bool> g_vehicleInterpActive{false};
@@ -228,8 +234,32 @@ ClientRaceVehicleComponentLayout* __fastcall hkCtor(
     }
 
     VehicleExtraState& extra = g_vehicleExtra.GetOrCreate(self);
-    extra.hasValidHistory = false;
+    extra.hasValidHistory.store(false, std::memory_order_release);
 
+    return ret;
+}
+
+void __fastcall hkOnDeinit(
+    ClientRaceVehicleComponentLayout* self,
+    void* deinitInfo,
+    void* arg3,
+    void* arg4) {
+    if (VehicleExtraState* extra = g_vehicleExtra.Find(self)) {
+        extra->hasValidHistory.store(false, std::memory_order_release);
+    }
+    if (g_origOnDeinit != nullptr) {
+        g_origOnDeinit(self, deinitInfo, arg3, arg4);
+    }
+}
+
+void* __fastcall hkDeletingDtor(
+    ClientRaceVehicleComponentLayout* self,
+    uintptr_t flags) {
+    if (VehicleExtraState* extra = g_vehicleExtra.Find(self)) {
+        extra->hasValidHistory.store(false, std::memory_order_release);
+    }
+    void* ret = (g_origDeletingDtor != nullptr) ? g_origDeletingDtor(self, flags) : nullptr;
+    g_vehicleExtra.Erase(self);
     return ret;
 }
 
@@ -250,7 +280,7 @@ void __fastcall hkOnPostPhysicsUpdateSync(
 
     const float newRpm = (self->m_vehiclePhysics != nullptr) ? self->m_vehiclePhysics->rpm() : 0.0f;
 
-    const bool snapNow = !extra.hasValidHistory ||
+    const bool snapNow = !extra.hasValidHistory.load(std::memory_order_acquire) ||
                          (newChassisPos.distanceSq(self->m_vehicleTransformHistory.m_currentPosition) >
                           kTeleportDistanceSqThreshold);
 
@@ -265,9 +295,9 @@ void __fastcall hkOnPostPhysicsUpdateSync(
         self->m_vehicleBodyTransformHistory.m_prevOrientation    = newBodyRot;
         self->m_vehicleBodyTransformHistory.m_currentOrientation = newBodyRot;
 
-        self->m_prevRpm       = newRpm;
-        self->m_currentRpm    = newRpm;
-        extra.hasValidHistory = true;
+        self->m_prevRpm    = newRpm;
+        self->m_currentRpm = newRpm;
+        extra.hasValidHistory.store(true, std::memory_order_release);
     } else {
         self->m_vehicleTransformHistory.m_prevPosition       = self->m_vehicleTransformHistory.m_currentPosition;
         self->m_vehicleTransformHistory.m_currentPosition    = newChassisPos;
@@ -294,7 +324,7 @@ void __fastcall hkOnFrameInterpolationUpdate(
     g_origFrameInterp(self, updateInfo);
 
     const VehicleExtraState* extra = g_vehicleExtra.Find(self);
-    if (extra != nullptr && extra->hasValidHistory) {
+    if (extra != nullptr && extra->hasValidHistory.load(std::memory_order_acquire)) {
         ApplyVehicleComponentInterpolation(self, updateInfo.interpolationFactor, false);
     }
 }
@@ -331,7 +361,7 @@ bool TryGetVehicleInterpolatedBodyTransform(
 
     const auto* comp = static_cast<const ClientRaceVehicleComponentLayout*>(clientRaceVehicleComponent);
     const VehicleExtraState* extra = g_vehicleExtra.Find(comp);
-    if (extra != nullptr && extra->hasValidHistory) {
+    if (extra != nullptr && extra->hasValidHistory.load(std::memory_order_acquire)) {
         outTransform = comp->m_interpolatedBodyTransform;
     } else {
         outTransform = comp->m_raceVehicleBodyTransform.get();
@@ -396,7 +426,30 @@ void ApplyVehicleInterpolation() {
         return;
     }
 
-    // 3. Redirect ClientRaceVehicleComponentPrediction::worldTransform (0x141542188: 0x14082A0E0 -> 0x1402EC1B0
+    // 3. Patch ClientRaceVehicleComponent primary vtable (0x1415404A0):
+    //    slot[7] @ 0x1415404D8 = 0x140820280 (onDeinit)     -> reset hasValidHistory = false
+    //    slot[8] @ 0x1415404E0 = 0x14081AB40 (deletingDtor) -> Erase(self) after o_dtor returns
+    constexpr uintptr_t kAddrVehicleSlotOnDeinit = 0x1415404D8ULL;
+    constexpr uintptr_t kAddrVehicleSlotDtor     = 0x1415404E0ULL;
+    constexpr uintptr_t kExpectedVehicleOnDeinit = 0x140820280ULL;
+    constexpr uintptr_t kExpectedVehicleDtor     = 0x14081AB40ULL;
+
+    if (ru::mem::IsMemoryReadable(kAddrVehicleSlotOnDeinit, 2 * sizeof(uintptr_t)) &&
+        *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotOnDeinit) == kExpectedVehicleOnDeinit &&
+        *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotDtor) == kExpectedVehicleDtor) {
+        ru::mem::PatchVtableSlot(
+            kAddrVehicleSlotOnDeinit,
+            reinterpret_cast<void*>(&hkOnDeinit),
+            reinterpret_cast<void**>(&g_origOnDeinit));
+        ru::mem::PatchVtableSlot(
+            kAddrVehicleSlotDtor,
+            reinterpret_cast<void*>(&hkDeletingDtor),
+            reinterpret_cast<void**>(&g_origDeletingDtor));
+    } else {
+        ru::log::Warn("VehicleInterpolation: ClientRaceVehicleComponent vtable slots @ 0x1415404D8..0x1415404E0 did not match expected values.");
+    }
+
+    // 4. Redirect ClientRaceVehicleComponentPrediction::worldTransform (0x141542188: 0x14082A0E0 -> 0x1402EC1B0
     //    ClientChassisComponentPrediction::worldTransform).
     //    NOTE: Do NOT touch 0x1415421D0 — that slot belongs to ClientRaceVehicleComponentPrediction's secondary
     //    base-interface sub-vtable at 0x1415421C8 (returning IRaceVehicle*), NOT Replication::worldTransform!

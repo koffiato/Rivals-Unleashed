@@ -201,8 +201,9 @@ void ApplyAeroInterpolation(
 }
 
 void* __fastcall hkAnimDeletingDtor(ClientAnimationComponentLayout* self, uintptr_t flags) {
+    void* ret = g_origAnimDtor ? g_origAnimDtor(self, flags) : nullptr;
     g_aeroStates.Erase(self);
-    return g_origAnimDtor ? g_origAnimDtor(self, flags) : nullptr;
+    return ret;
 }
 
 void __fastcall hkAnimOnPostPhysicsUpdateSync(

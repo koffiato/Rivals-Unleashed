@@ -2,10 +2,13 @@
 #include "core/Logger.h"
 
 #include <windows.h>
+#include <io.h>
 
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
+#include <cwchar>
 #include <mutex>
 
 namespace ru::log {
@@ -13,6 +16,7 @@ namespace {
 
 std::mutex g_logMutex;
 FILE* g_logFile = nullptr;
+wchar_t g_logPathW[MAX_PATH * 4]{};
 std::atomic<bool> g_debugEnabled{false};
 
 void WriteLogV(const char* level, const char* fmt, va_list args) {
@@ -61,6 +65,11 @@ void Init(const std::filesystem::path& logPath, bool debugEnabled) {
         std::fclose(g_logFile);
         g_logFile = nullptr;
     }
+    g_logPathW[0] = L'\0';
+    const wchar_t* rawPath = logPath.c_str();
+    if (rawPath) {
+        wcsncpy_s(g_logPathW, rawPath, _TRUNCATE);
+    }
     g_logFile = _wfopen(logPath.c_str(), L"w");
 }
 
@@ -102,6 +111,84 @@ void Debug(const char* fmt, ...) {
     va_start(args, fmt);
     WriteLogV("DEBUG", fmt, args);
     va_end(args);
+}
+
+void WriteCrashLine(const char* text) noexcept {
+    if (!text) {
+        return;
+    }
+
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    const DWORD tid = GetCurrentThreadId();
+
+    if (g_logMutex.try_lock()) {
+        if (g_logFile != nullptr) {
+            std::fprintf(
+                g_logFile,
+                "%04u-%02u-%02u %02u:%02u:%02u.%03u [T:%05lu] [CRASH] %s\n",
+                static_cast<unsigned>(st.wYear),
+                static_cast<unsigned>(st.wMonth),
+                static_cast<unsigned>(st.wDay),
+                static_cast<unsigned>(st.wHour),
+                static_cast<unsigned>(st.wMinute),
+                static_cast<unsigned>(st.wSecond),
+                static_cast<unsigned>(st.wMilliseconds),
+                static_cast<unsigned long>(tid),
+                text);
+            std::fflush(g_logFile);
+            const int fd = _fileno(g_logFile);
+            if (fd >= 0) {
+                const intptr_t osHandle = _get_osfhandle(fd);
+                if (osHandle != -1 && osHandle != 0) {
+                    FlushFileBuffers(reinterpret_cast<HANDLE>(osHandle));
+                }
+            }
+            g_logMutex.unlock();
+            return;
+        }
+        g_logMutex.unlock();
+    }
+
+    // Fallback path: g_logMutex is held by another thread or g_logFile is unavailable.
+    if (g_logPathW[0] == L'\0') {
+        return;
+    }
+
+    char rawBuf[2400]{};
+    const int n = std::snprintf(
+        rawBuf,
+        sizeof(rawBuf),
+        "%04u-%02u-%02u %02u:%02u:%02u.%03u [T:%05lu] [CRASH] %s\r\n",
+        static_cast<unsigned>(st.wYear),
+        static_cast<unsigned>(st.wMonth),
+        static_cast<unsigned>(st.wDay),
+        static_cast<unsigned>(st.wHour),
+        static_cast<unsigned>(st.wMinute),
+        static_cast<unsigned>(st.wSecond),
+        static_cast<unsigned>(st.wMilliseconds),
+        static_cast<unsigned long>(tid),
+        text);
+    if (n <= 0) {
+        return;
+    }
+    const size_t bytesToWrite =
+        (static_cast<size_t>(n) < sizeof(rawBuf)) ? static_cast<size_t>(n) : (sizeof(rawBuf) - 1);
+
+    HANDLE hFile = CreateFileW(
+        g_logPathW,
+        FILE_APPEND_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hFile != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(hFile, rawBuf, static_cast<DWORD>(bytesToWrite), &written, nullptr);
+        FlushFileBuffers(hFile);
+        CloseHandle(hFile);
+    }
 }
 
 } // namespace ru::log

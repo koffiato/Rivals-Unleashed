@@ -94,15 +94,18 @@ void __fastcall Hook_Weapon_FrameInterpolationUpdate(
 }
 
 void __fastcall Hook_Weapon_OnDeinit(ClientVehicleWeaponEntityNative* self, const EntityDeinitInfo& info) {
-    s_weaponStates.Erase(self);
+    if (auto* st = s_weaponStates.Find(self)) {
+        st->hasValidHistory = false;
+    }
     if (o_weaponOnDeinit) {
         o_weaponOnDeinit(self, info);
     }
 }
 
 void* __fastcall Hook_Weapon_Dtor(ClientVehicleWeaponEntityNative* self, uintptr_t flags) {
+    void* ret = o_weaponDtor ? o_weaponDtor(self, flags) : nullptr;
     s_weaponStates.Erase(self);
-    return o_weaponDtor ? o_weaponDtor(self, flags) : nullptr;
+    return ret;
 }
 
 } // namespace
