@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -29,25 +30,53 @@ namespace {
 // - KERNEL32.dll: GetCommandLineA (0x1413AA1F8 — called by Frostbite's Main Engine Thread
 //   at 0x1401475C4 after CRT _initterm has constructed all TypeInfo/ClassInfo instances and
 //   immediately before fb::ExecutionContext @ 0x14016860D).
-constexpr uintptr_t kIatMsvcrGetMainArgs   = 0x1413AA670ULL;
-constexpr uintptr_t kIatMsvcrInitTerm      = 0x1413AA6B0ULL;
-constexpr uintptr_t kIatKernelGetCmdLineA  = 0x1413AA1F8ULL;
+constexpr uintptr_t kIatMsvcrGetMainArgs     = 0x1413AA670ULL;
+constexpr uintptr_t kIatMsvcrInitTerm        = 0x1413AA6B0ULL;
+constexpr uintptr_t kIatKernelGetCmdLineA    = 0x1413AA1F8ULL;
 constexpr uintptr_t kExecutionContextMidAddr = 0x14016860DULL;
 
 // Frostbite 3 SettingsManager singleton & leaf lookup routine in NFS14.exe v1.4.0.0 x64:
 // NOTE: 0x14016FAC0 is a leaf function (no .pdata entry), so we NEVER inline-hook it with MinHook;
-// instead we invoke it directly once Frostbite has initialized ClientSettings (*0x141A4A8D0 != 0).
-constexpr uintptr_t kSettingsManagerSingleton   = 0x141CACD28ULL;
-constexpr uintptr_t kCachedClientSettingsGlobal = 0x141A4A8D0ULL;
-constexpr uintptr_t kAddrSettingsGetContainer   = 0x14016FAC0ULL;
+// instead we invoke it directly once Frostbite has initialized SettingsManager (*0x141CACD28 != 0).
+constexpr uintptr_t kSettingsManagerSingleton = 0x141CACD28ULL;
+constexpr uintptr_t kAddrSettingsGetContainer = 0x14016FAC0ULL;
 
 // Exact live-verified ClassInfo addresses in NFS14.exe v1.4.0.0 x64 (ImageBase = 0x140000000):
-constexpr uintptr_t kClassInfoAntSettings        = 0x141F317F0ULL;
-constexpr uintptr_t kClassInfoGameRenderSettings = 0x141F49760ULL;
-constexpr uintptr_t kClassInfoWindowSettings     = 0x141F6B480ULL;
-constexpr uintptr_t kClassInfoGameTimeSettings   = 0x141F6B540ULL;
-constexpr uintptr_t kClassInfoClientSettings     = 0x141F717F0ULL;
-constexpr uintptr_t kClassInfoDxDisplaySettings  = 0x141F8A060ULL;
+constexpr uintptr_t kClassInfoAntSettings              = 0x141F317F0ULL;
+constexpr uintptr_t kClassInfoGameRenderSettings       = 0x141F49760ULL;
+constexpr uintptr_t kClassInfoWindowSettings           = 0x141F6B480ULL;
+constexpr uintptr_t kClassInfoGameTimeSettings         = 0x141F6B540ULL;
+constexpr uintptr_t kClassInfoClientSettings           = 0x141F717F0ULL;
+constexpr uintptr_t kClassInfoDxDisplaySettings        = 0x141F8A060ULL;
+constexpr uintptr_t kClassInfoTerrainStreamingSettings = 0x141F90E30ULL;
+constexpr uintptr_t kClassInfoVisualTerrainSettings    = 0x141F92350ULL;
+
+// Verified VisualTerrain / TerrainTextureTree addresses in NFS14.exe v1.4.0.0 x64:
+// - 0x14063F829 (6B `2B B3 50 02 00 00` = `sub esi, [rbx+0x250]`), mid-hook @ 0x14063F82F
+// - 0x1406418CD (7B `44 2B AF 50 02 00 00` = `sub r13d, [rdi+0x250]`), mid-hook @ 0x1406418D4
+// - 0x140635F7B (8B `48 8B 56 18 48 8B 4E 10` = `mov rdx, [rsi+0x18]; mov rcx, [rsi+0x10]` in VisualTerrain::applySettings)
+constexpr uintptr_t kAddrTerrainVtRetire1Insn   = 0x14063F829ULL;
+constexpr uintptr_t kAddrTerrainVtRetire1Hook   = 0x14063F82FULL;
+constexpr uintptr_t kAddrTerrainVtRetire2Insn   = 0x1406418CDULL;
+constexpr uintptr_t kAddrTerrainVtRetire2Hook   = 0x1406418D4ULL;
+constexpr uintptr_t kAddrVisualTerrainApplyCopy = 0x140635F7BULL;
+
+// Verified ClientPresenceEntity startup Blaze sign-in bypass addresses in NFS14.exe v1.4.0.0 x64:
+// - ClientPresenceEntity vtable: 0x14154C910 (slot[0] = 0x140850510 getType, slot[5] @ 0x14154C938 = 0x14085CA70 event)
+// - Native SkipSignIn (0x018A8B10) handler inside ClientPresenceEntity::event: 0x14085CC2A..0x14085CC5A (48 bytes)
+// - OnlineManager::getInstance = 0x140842B30, OnlineManager::onSkipSignIn = 0x1408546B0, Entity::fireEvent = 0x140240550
+constexpr uintptr_t kVtableClientPresence          = 0x14154C910ULL;
+constexpr uintptr_t kVtableSlotClientPresenceEvent = 0x14154C938ULL;
+constexpr uintptr_t kExpectedClientPresenceGetType = 0x140850510ULL;
+constexpr uintptr_t kExpectedClientPresenceEvent   = 0x14085CA70ULL;
+constexpr uintptr_t kAddrClientPresenceSkipBlock   = 0x14085CC2AULL;
+
+constexpr uintptr_t kAddrGetOnlineManager          = 0x140842B30ULL;
+constexpr uintptr_t kAddrOnlineManagerOnSkipSignIn = 0x1408546B0ULL;
+constexpr uintptr_t kAddrEntityFireEvent           = 0x140240550ULL;
+
+constexpr uint32_t kEventIdBootSignIn      = 0xC7C3EA71U; // "SignIn" (FrontEnd auto-boot only; Hideout menu uses 0x83CE4262 "SignInMenu")
+constexpr uint32_t kEventIdSignInSucceeded = 0xB7EAD0D2U; // "SignInSucceeded" (destroys AttractScreen immediately & pulses layer7_dlccheck once)
 
 // NFS14.exe section bounds for overflow-safe reflection validation:
 constexpr uintptr_t kExeScanStart  = 0x140000000ULL;
@@ -67,10 +96,40 @@ constexpr uintptr_t kFieldInfEnd   = 0x142092228ULL;
 // framerate while keeping variable-frame interpolation 100% active.
 constexpr float kUnlimitedMaxVariableFps = 10000.0f;
 
-using FnGetMainArgs     = int(__cdecl*)(int*, char***, char***, int, void*);
-using FnInitTerm        = void(__cdecl*)(void*, void*);
-using FnGetCommandLineA = LPSTR(WINAPI*)();
-using FnGetContainer    = void*(__fastcall*)(uintptr_t settingsMgr, const fb::TypeInfo* typeInfo);
+// Verified fallback field offsets on VisualTerrainSettings (0x141F92350, size 0x188) and
+// TerrainStreamingSettings (0x141F90E30, size 0x48):
+constexpr size_t kFallbackOffVtTextureSkipMipSpeed          = 0x28ULL;
+constexpr size_t kFallbackOffVtAtlasSampleXFactor           = 0x38ULL;
+constexpr size_t kFallbackOffVtAtlasSampleYFactor           = 0x3CULL;
+constexpr size_t kFallbackOffVtTextureRenderJobCount        = 0x58ULL;
+constexpr size_t kFallbackOffVtTextureRenderJobsPerFrameMax = 0x5CULL;
+constexpr size_t kFallbackOffVtTextureClodFrameCount        = 0x6CULL;
+constexpr size_t kFallbackOffVtTextureCompressJobCount      = 0x78ULL;
+constexpr size_t kFallbackOffVtSlotReuseWaitCount           = 0xB4ULL;
+constexpr size_t kFallbackOffVtPatchSlotCount               = 0xCCULL;
+
+constexpr size_t kFallbackOffTsActiveFreeDataLoadJobCount   = 0x14ULL;
+constexpr size_t kFallbackOffTsHeightfieldAtlasXFactor      = 0x24ULL;
+constexpr size_t kFallbackOffTsHeightfieldAtlasYFactor      = 0x28ULL;
+constexpr size_t kFallbackOffTsMaskAtlasXFactor             = 0x2CULL;
+constexpr size_t kFallbackOffTsMaskAtlasYFactor             = 0x30ULL;
+constexpr size_t kFallbackOffTsColorAtlasXFactor            = 0x38ULL;
+constexpr size_t kFallbackOffTsColorAtlasYFactor            = 0x3CULL;
+
+struct EntityEventView {
+    void*    vtable;  // +0x00
+    uint32_t eventId; // +0x08 (verified @ 0x14085CA97: mov r8d, dword ptr [rbx + 8])
+};
+static_assert(offsetof(EntityEventView, eventId) == 0x08, "Wrong EntityEventView::eventId offset!");
+
+using FnGetMainArgs               = int(__cdecl*)(int*, char***, char***, int, void*);
+using FnInitTerm                  = void(__cdecl*)(void*, void*);
+using FnGetCommandLineA           = LPSTR(WINAPI*)();
+using FnGetContainer              = void*(__fastcall*)(uintptr_t settingsMgr, const fb::TypeInfo* typeInfo);
+using FnEntityEvent               = void(__fastcall*)(void* self, const EntityEventView* ev);
+using FnGetOnlineManager          = void*(__fastcall*)();
+using FnOnlineManagerOnSkipSignIn = void(__fastcall*)(void* onlineMgr);
+using FnEntityFireEvent           = void(__fastcall*)(void* self, void* entityBus, const void* data, uint32_t eventId);
 
 SRWLOCK g_iatHookLock = SRWLOCK_INIT;
 FnGetMainArgs g_origGetMainArgs         = nullptr;
@@ -86,10 +145,16 @@ std::once_flag g_engineReadyOnce;
 std::atomic<bool> g_engineReadyFired{false};
 
 SafetyHookMid g_executionContextHook{};
+SafetyHookMid g_terrainVtRetire1Hook{};
+SafetyHookMid g_terrainVtRetire2Hook{};
+SafetyHookMid g_visualTerrainApplyHook{};
+FnEntityEvent g_origClientPresenceEvent = nullptr;
+
 std::vector<std::string> g_persistedArgStrings;
 std::vector<char*> g_persistedArgv;
 
 std::atomic<float> g_smoothedFrameDelta{1.0f / 60.0f};
+std::atomic<uint32_t> g_vtSlotWaitFrames{12u};
 
 // Verified SettingsManager reflection metadata (resolved lazily once engine is live):
 struct SettingsReflectionCache {
@@ -118,6 +183,26 @@ struct SettingsReflectionCache {
     const fb::ClassInfo* ciGameRenderSettings = nullptr;
     size_t offRenderFullscreen                = 0; // +0x94 (Boolean)
     size_t offForceVsyncEnable                = 0; // +0x95 (Boolean)
+
+    const fb::ClassInfo* ciVisualTerrainSettings = nullptr;
+    size_t offVtTextureSkipMipSpeed              = kFallbackOffVtTextureSkipMipSpeed;
+    size_t offVtAtlasSampleXFactor               = kFallbackOffVtAtlasSampleXFactor;
+    size_t offVtAtlasSampleYFactor               = kFallbackOffVtAtlasSampleYFactor;
+    size_t offVtTextureRenderJobCount            = kFallbackOffVtTextureRenderJobCount;
+    size_t offVtTextureRenderJobsPerFrameMax     = kFallbackOffVtTextureRenderJobsPerFrameMax;
+    size_t offVtTextureClodFrameCount            = kFallbackOffVtTextureClodFrameCount;
+    size_t offVtTextureCompressJobCount          = kFallbackOffVtTextureCompressJobCount;
+    size_t offVtSlotReuseWaitCount               = kFallbackOffVtSlotReuseWaitCount;
+    size_t offVtPatchSlotCount                   = kFallbackOffVtPatchSlotCount;
+
+    const fb::ClassInfo* ciTerrainStreamingSettings = nullptr;
+    size_t offTsActiveFreeDataLoadJobCount          = kFallbackOffTsActiveFreeDataLoadJobCount;
+    size_t offTsHeightfieldAtlasXFactor             = kFallbackOffTsHeightfieldAtlasXFactor;
+    size_t offTsHeightfieldAtlasYFactor             = kFallbackOffTsHeightfieldAtlasYFactor;
+    size_t offTsMaskAtlasXFactor                    = kFallbackOffTsMaskAtlasXFactor;
+    size_t offTsMaskAtlasYFactor                    = kFallbackOffTsMaskAtlasYFactor;
+    size_t offTsColorAtlasXFactor                   = kFallbackOffTsColorAtlasXFactor;
+    size_t offTsColorAtlasYFactor                   = kFallbackOffTsColorAtlasYFactor;
 };
 
 SettingsReflectionCache g_settingsMeta{};
@@ -135,6 +220,8 @@ bool g_loggedUnlimitedMode      = false;
 int64_t g_qpcFreq = 0;
 bool g_loggedSimRateBaseline        = false;
 bool g_loggedClientSettingsBaseline = false;
+bool g_loggedVisualTerrainClamp     = false;
+bool g_loggedTerrainStreamingClamp  = false;
 
 float QueryMonitorRefreshRateUncached(HMONITOR hMon) noexcept {
     MONITORINFOEXW mi{};
@@ -244,6 +331,20 @@ float ResolveDesiredMaxVariableFps(const Config& cfg, HWND hwnd, bool forceDispl
     return static_cast<float>(cfg.maxFps);
 }
 
+// Computes physical VT atlas tile retirement wait frames (~66-70 ms across multi-frame DX11 queues):
+// Bounded to [6, 20] using std::min(effectiveTargetFps, 300.0f) when uncapped (e.g. 11 frames at 157 FPS).
+uint32_t ComputeTerrainWaitFrames(const Config& cfg, float desiredMaxVariableFps) noexcept {
+    const float rawTarget = (cfg.maxFps == 0)
+        ? std::min(desiredMaxVariableFps, 300.0f)
+        : std::clamp(desiredMaxVariableFps, 30.0f, 300.0f);
+    const float effectiveTargetFps = std::min(std::max(rawTarget, 30.0f), 300.0f);
+    const uint32_t waitFrames = std::clamp<uint32_t>(
+        static_cast<uint32_t>(std::ceil(2.0 * (static_cast<double>(effectiveTargetFps) / 30.0))),
+        6u,
+        20u);
+    return waitFrames;
+}
+
 std::string ToLower(std::string_view sv) {
     std::string out(sv);
     std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
@@ -263,6 +364,25 @@ bool EqualsIgnoreCase(std::string_view a, std::string_view b) {
         }
     }
     return true;
+}
+
+bool IsManagedTerrainCliArg(std::string_view low) noexcept {
+    return low == "-visualterrain.textureskipmipspeed" ||
+           low == "-visualterrain.textureatlassamplecountxfactor" ||
+           low == "-visualterrain.textureatlassamplecountyfactor" ||
+           low == "-visualterrain.texturerenderjobcount" ||
+           low == "-visualterrain.texturerenderjobslaunchedperframecountmax" ||
+           low == "-visualterrain.textureclodframecount" ||
+           low == "-visualterrain.texturecompressjobcount" ||
+           low == "-visualterrain.slotreusewaitcount" ||
+           low == "-visualterrain.patchslotcount" ||
+           low == "-terrainstreaming.activefreestreamingdataloadjobcount" ||
+           low == "-terrainstreaming.heightfieldatlassamplecountxfactor" ||
+           low == "-terrainstreaming.heightfieldatlassamplecountyfactor" ||
+           low == "-terrainstreaming.maskatlassamplecountxfactor" ||
+           low == "-terrainstreaming.maskatlassamplecountyfactor" ||
+           low == "-terrainstreaming.coloratlassamplecountxfactor" ||
+           low == "-terrainstreaming.coloratlassamplecountyfactor";
 }
 
 bool IsPointerInsideModule(HMODULE mod, const void* ptr) {
@@ -311,7 +431,7 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
 
     const Config& cfg = Config::Get();
     std::vector<std::string> args;
-    args.reserve(static_cast<size_t>(argcOld) + 20);
+    args.reserve(static_cast<size_t>(argcOld) + 64);
 
     // Preserve argv[0] (executable path)
     args.emplace_back(argvOld[0] ? argvOld[0] : "NFS14.exe");
@@ -340,6 +460,7 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
             low == "-gametime.maxvariablefps" ||
             low == "-client.visualframeinterpolation" ||
             low == "-disable-client-correction" ||
+            IsManagedTerrainCliArg(low) ||
             (cfg.vsync != -1 && (EqualsIgnoreCase(tok, "-RenderDevice.VSyncEnable") ||
                                  EqualsIgnoreCase(tok, "-DxDisplay.VSyncEnable") ||
                                  EqualsIgnoreCase(tok, "-Client.VsyncEnable") ||
@@ -369,6 +490,9 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
 
     const float desiredStartupFps = ResolveDesiredMaxVariableFps(cfg, nullptr, true);
     const int effectiveCliMaxFps  = static_cast<int>(std::lround(desiredStartupFps));
+    const uint32_t waitFrames     = ComputeTerrainWaitFrames(cfg, desiredStartupFps);
+    g_vtSlotWaitFrames.store(waitFrames, std::memory_order_relaxed);
+
     if (cfg.maxFps == 0) {
         log::Info("Framerate: MaxFps=0 -> unlimited framerate active.");
     }
@@ -433,6 +557,42 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
         args.emplace_back("-Ant.ForcePoseUpdate");
         args.emplace_back("1");
     }
+
+    // High-FPS / high-speed VisualTerrain & TerrainStreaming settings (preventing distant mountain VT
+    // atlas tile thrashing, mip-skip square artifacts, 4-bit CLOD nibble overflow, and CAS job starvation):
+    args.emplace_back("-VisualTerrain.TextureSkipMipSpeed");
+    args.emplace_back("120");
+    args.emplace_back("-VisualTerrain.TextureAtlasSampleCountXFactor");
+    args.emplace_back("4");
+    args.emplace_back("-VisualTerrain.TextureAtlasSampleCountYFactor");
+    args.emplace_back("4");
+    args.emplace_back("-VisualTerrain.TextureRenderJobCount");
+    args.emplace_back("8");
+    args.emplace_back("-VisualTerrain.TextureRenderJobsLaunchedPerFrameCountMax");
+    args.emplace_back("8");
+    args.emplace_back("-VisualTerrain.TextureClodFrameCount");
+    args.emplace_back("15");
+    args.emplace_back("-VisualTerrain.TextureCompressJobCount");
+    args.emplace_back("8");
+    args.emplace_back("-VisualTerrain.SlotReuseWaitCount");
+    args.emplace_back(std::to_string(waitFrames));
+    args.emplace_back("-VisualTerrain.PatchSlotCount");
+    args.emplace_back("768");
+
+    args.emplace_back("-TerrainStreaming.ActiveFreeStreamingDataLoadJobCount");
+    args.emplace_back("8");
+    args.emplace_back("-TerrainStreaming.HeightfieldAtlasSampleCountXFactor");
+    args.emplace_back("2");
+    args.emplace_back("-TerrainStreaming.HeightfieldAtlasSampleCountYFactor");
+    args.emplace_back("2");
+    args.emplace_back("-TerrainStreaming.MaskAtlasSampleCountXFactor");
+    args.emplace_back("2");
+    args.emplace_back("-TerrainStreaming.MaskAtlasSampleCountYFactor");
+    args.emplace_back("2");
+    args.emplace_back("-TerrainStreaming.ColorAtlasSampleCountXFactor");
+    args.emplace_back("2");
+    args.emplace_back("-TerrainStreaming.ColorAtlasSampleCountYFactor");
+    args.emplace_back("2");
 
     g_persistedArgStrings = std::move(args);
     g_persistedArgv.clear();
@@ -728,6 +888,29 @@ size_t FindVerifiedFieldOffset(
     return 0;
 }
 
+size_t FindVerifiedInt32FieldOffset(
+    const mem::ReadableRangeCache& cache,
+    const fb::ClassInfo* ci,
+    const char* expectedClassName,
+    const char* fieldName,
+    size_t fallbackOffset) noexcept {
+    size_t off = FindVerifiedFieldOffset(cache, ci, expectedClassName, fieldName, "Uint32");
+    if (off == 0) {
+        off = FindVerifiedFieldOffset(cache, ci, expectedClassName, fieldName, "Int32");
+    }
+    return off != 0 ? off : fallbackOffset;
+}
+
+size_t FindVerifiedFloat32FieldOffset(
+    const mem::ReadableRangeCache& cache,
+    const fb::ClassInfo* ci,
+    const char* expectedClassName,
+    const char* fieldName,
+    size_t fallbackOffset) noexcept {
+    const size_t off = FindVerifiedFieldOffset(cache, ci, expectedClassName, fieldName, "Float32");
+    return off != 0 ? off : fallbackOffset;
+}
+
 void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept {
     const auto* ciTime   = reinterpret_cast<const fb::ClassInfo*>(kClassInfoGameTimeSettings);
     const auto* ciClient = reinterpret_cast<const fb::ClassInfo*>(kClassInfoClientSettings);
@@ -735,6 +918,8 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
     const auto* ciWin    = reinterpret_cast<const fb::ClassInfo*>(kClassInfoWindowSettings);
     const auto* ciDx     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoDxDisplaySettings);
     const auto* ciRender = reinterpret_cast<const fb::ClassInfo*>(kClassInfoGameRenderSettings);
+    const auto* ciVt     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoVisualTerrainSettings);
+    const auto* ciTs     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoTerrainStreamingSettings);
 
     g_settingsMeta.offMaxVariableFps = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxVariableFps", "Float32");
     g_settingsMeta.offMaxSimFps      = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxSimFps", "Float32");
@@ -773,6 +958,32 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
     if (g_settingsMeta.offForceVsyncEnable != 0 || g_settingsMeta.offRenderFullscreen != 0) {
         g_settingsMeta.ciGameRenderSettings = ciRender;
     }
+
+    const char* vtName = SafeGetClassInfoName(*cache, ciVt);
+    if (vtName && std::strcmp(vtName, "VisualTerrainSettings") == 0 && ciVt->getSize() >= 0xD0) {
+        g_settingsMeta.ciVisualTerrainSettings           = ciVt;
+        g_settingsMeta.offVtTextureSkipMipSpeed          = FindVerifiedFloat32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureSkipMipSpeed", kFallbackOffVtTextureSkipMipSpeed);
+        g_settingsMeta.offVtAtlasSampleXFactor           = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureAtlasSampleCountXFactor", kFallbackOffVtAtlasSampleXFactor);
+        g_settingsMeta.offVtAtlasSampleYFactor           = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureAtlasSampleCountYFactor", kFallbackOffVtAtlasSampleYFactor);
+        g_settingsMeta.offVtTextureRenderJobCount        = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureRenderJobCount", kFallbackOffVtTextureRenderJobCount);
+        g_settingsMeta.offVtTextureRenderJobsPerFrameMax = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureRenderJobsLaunchedPerFrameCountMax", kFallbackOffVtTextureRenderJobsPerFrameMax);
+        g_settingsMeta.offVtTextureClodFrameCount        = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureClodFrameCount", kFallbackOffVtTextureClodFrameCount);
+        g_settingsMeta.offVtTextureCompressJobCount      = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "TextureCompressJobCount", kFallbackOffVtTextureCompressJobCount);
+        g_settingsMeta.offVtSlotReuseWaitCount           = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "SlotReuseWaitCount", kFallbackOffVtSlotReuseWaitCount);
+        g_settingsMeta.offVtPatchSlotCount               = FindVerifiedInt32FieldOffset(*cache, ciVt, "VisualTerrainSettings", "PatchSlotCount", kFallbackOffVtPatchSlotCount);
+    }
+
+    const char* tsName = SafeGetClassInfoName(*cache, ciTs);
+    if (tsName && std::strcmp(tsName, "TerrainStreamingSettings") == 0 && ciTs->getSize() >= 0x40) {
+        g_settingsMeta.ciTerrainStreamingSettings       = ciTs;
+        g_settingsMeta.offTsActiveFreeDataLoadJobCount  = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "ActiveFreeStreamingDataLoadJobCount", kFallbackOffTsActiveFreeDataLoadJobCount);
+        g_settingsMeta.offTsHeightfieldAtlasXFactor     = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "HeightfieldAtlasSampleCountXFactor", kFallbackOffTsHeightfieldAtlasXFactor);
+        g_settingsMeta.offTsHeightfieldAtlasYFactor     = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "HeightfieldAtlasSampleCountYFactor", kFallbackOffTsHeightfieldAtlasYFactor);
+        g_settingsMeta.offTsMaskAtlasXFactor            = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "MaskAtlasSampleCountXFactor", kFallbackOffTsMaskAtlasXFactor);
+        g_settingsMeta.offTsMaskAtlasYFactor            = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "MaskAtlasSampleCountYFactor", kFallbackOffTsMaskAtlasYFactor);
+        g_settingsMeta.offTsColorAtlasXFactor           = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "ColorAtlasSampleCountXFactor", kFallbackOffTsColorAtlasXFactor);
+        g_settingsMeta.offTsColorAtlasYFactor           = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "ColorAtlasSampleCountYFactor", kFallbackOffTsColorAtlasYFactor);
+    }
 }
 
 bool PopulateSettingsMetadataSeh(const mem::ReadableRangeCache* cache) noexcept {
@@ -798,7 +1009,8 @@ void EnsureSettingsMetadataResolved() {
             "SettingsManager reflection verified: GameTime=%p(MaxVarFps=+0x%zX,MaxSim=+0x%zX,ForceSim=+0x%zX), "
             "Client=%p(VFI=+0x%zX,Vsync=+0x%zX), Ant=%p(Interp=+0x%zX,Force=+0x%zX), "
             "Window=%p(Borders=+0x%zX,FsAuto=+0x%zX), DxDisplay=%p(FsMode=+0x%zX,Fs=+0x%zX,VSync=+0x%zX), "
-            "GameRender=%p(Fs=+0x%zX,ForceVSync=+0x%zX)",
+            "GameRender=%p(Fs=+0x%zX,ForceVSync=+0x%zX), VisualTerrain=%p(SkipMip=+0x%zX,Atlas=+0x%zX/+0x%zX,Clod=+0x%zX,Wait=+0x%zX,PatchSlots=+0x%zX), "
+            "TerrainStreaming=%p(FreeJobs=+0x%zX)",
             reinterpret_cast<const void*>(g_settingsMeta.ciGameTimeSettings),
             g_settingsMeta.offMaxVariableFps,
             g_settingsMeta.offMaxSimFps,
@@ -818,7 +1030,16 @@ void EnsureSettingsMetadataResolved() {
             g_settingsMeta.offDxVsyncEnable,
             reinterpret_cast<const void*>(g_settingsMeta.ciGameRenderSettings),
             g_settingsMeta.offRenderFullscreen,
-            g_settingsMeta.offForceVsyncEnable);
+            g_settingsMeta.offForceVsyncEnable,
+            reinterpret_cast<const void*>(g_settingsMeta.ciVisualTerrainSettings),
+            g_settingsMeta.offVtTextureSkipMipSpeed,
+            g_settingsMeta.offVtAtlasSampleXFactor,
+            g_settingsMeta.offVtAtlasSampleYFactor,
+            g_settingsMeta.offVtTextureClodFrameCount,
+            g_settingsMeta.offVtSlotReuseWaitCount,
+            g_settingsMeta.offVtPatchSlotCount,
+            reinterpret_cast<const void*>(g_settingsMeta.ciTerrainStreamingSettings),
+            g_settingsMeta.offTsActiveFreeDataLoadJobCount);
 
         g_metadataValid.store(g_settingsMeta.ciGameTimeSettings != nullptr, std::memory_order_release);
     });
@@ -833,6 +1054,99 @@ void* QuerySettingsContainerSeh(uintptr_t settingsMgr, const fb::ClassInfo* ci) 
     }
 }
 
+void ClampVisualTerrainSettingsLocked(uint8_t* bytes, uint32_t waitFrames, const char* sourceTag) {
+    bool changed = false;
+
+    auto clampMinU32 = [&](size_t off, uint32_t minVal) {
+        if (off == 0) {
+            return;
+        }
+        auto* p = reinterpret_cast<uint32_t*>(bytes + off);
+        if (static_cast<int32_t>(*p) < static_cast<int32_t>(minVal)) {
+            *p = minVal;
+            changed = true;
+        }
+    };
+
+    if (g_settingsMeta.offVtTextureSkipMipSpeed != 0) {
+        auto* p = reinterpret_cast<float*>(bytes + g_settingsMeta.offVtTextureSkipMipSpeed);
+        if (!std::isfinite(*p) || *p < 120.0f) {
+            *p = 120.0f;
+            changed = true;
+        }
+    }
+
+    clampMinU32(g_settingsMeta.offVtAtlasSampleXFactor, 4u);
+    clampMinU32(g_settingsMeta.offVtAtlasSampleYFactor, 4u);
+    clampMinU32(g_settingsMeta.offVtTextureRenderJobCount, 8u);
+    clampMinU32(g_settingsMeta.offVtTextureRenderJobsPerFrameMax, 8u);
+    clampMinU32(g_settingsMeta.offVtTextureCompressJobCount, 8u);
+    clampMinU32(g_settingsMeta.offVtSlotReuseWaitCount, waitFrames);
+    clampMinU32(g_settingsMeta.offVtPatchSlotCount, 768u);
+
+    // CRITICAL: TextureClodFrameCount is packed into a 4-bit nibble (bits 12..15 of uint16_t [node+2]
+    // via `shl cx, 0xC` @ 0x140641A06) — strictly enforce 15u (<= 15) so it never truncates!
+    if (g_settingsMeta.offVtTextureClodFrameCount != 0) {
+        auto* clodPtr = reinterpret_cast<uint32_t*>(bytes + g_settingsMeta.offVtTextureClodFrameCount);
+        if (*clodPtr != 15u) {
+            *clodPtr = 15u;
+            changed = true;
+        }
+    }
+
+    if (changed || !g_loggedVisualTerrainClamp) {
+        g_loggedVisualTerrainClamp = true;
+        log::Info(
+            "%s: enforced VisualTerrainSettings (SkipMipSpeed=%.0f, AtlasFactor=%ux%u, RenderJobs=%u/%u, ClodFrames=%u, CompressJobs=%u, SlotWait=%u, PatchSlots=%u)",
+            sourceTag ? sourceTag : "SettingsManager",
+            *reinterpret_cast<const float*>(bytes + g_settingsMeta.offVtTextureSkipMipSpeed),
+            *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtAtlasSampleXFactor),
+            *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtAtlasSampleYFactor),
+            *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtTextureRenderJobCount),
+            *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtTextureRenderJobsPerFrameMax),
+            *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtTextureClodFrameCount),
+            *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtTextureCompressJobCount),
+            *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtSlotReuseWaitCount),
+            *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtPatchSlotCount));
+    }
+}
+
+void ClampTerrainStreamingSettingsLocked(uint8_t* bytes) {
+    bool changed = false;
+
+    auto clampMinU32 = [&](size_t off, uint32_t minVal) {
+        if (off == 0) {
+            return;
+        }
+        auto* p = reinterpret_cast<uint32_t*>(bytes + off);
+        if (static_cast<int32_t>(*p) < static_cast<int32_t>(minVal)) {
+            *p = minVal;
+            changed = true;
+        }
+    };
+
+    clampMinU32(g_settingsMeta.offTsActiveFreeDataLoadJobCount, 8u);
+    clampMinU32(g_settingsMeta.offTsHeightfieldAtlasXFactor, 2u);
+    clampMinU32(g_settingsMeta.offTsHeightfieldAtlasYFactor, 2u);
+    clampMinU32(g_settingsMeta.offTsMaskAtlasXFactor, 2u);
+    clampMinU32(g_settingsMeta.offTsMaskAtlasYFactor, 2u);
+    clampMinU32(g_settingsMeta.offTsColorAtlasXFactor, 2u);
+    clampMinU32(g_settingsMeta.offTsColorAtlasYFactor, 2u);
+
+    if (changed || !g_loggedTerrainStreamingClamp) {
+        g_loggedTerrainStreamingClamp = true;
+        log::Info(
+            "SettingsManager: enforced TerrainStreamingSettings (ActiveFreeLoadJobs=%u, HeightAtlas=%ux%u, MaskAtlas=%ux%u, ColorAtlas=%ux%u)",
+            *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offTsActiveFreeDataLoadJobCount),
+            *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offTsHeightfieldAtlasXFactor),
+            *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offTsHeightfieldAtlasYFactor),
+            *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offTsMaskAtlasXFactor),
+            *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offTsMaskAtlasYFactor),
+            *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offTsColorAtlasXFactor),
+            *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offTsColorAtlasYFactor));
+    }
+}
+
 void ApplySettingsToContainer(const fb::ClassInfo* typeInfo, void* rawContainer, bool forceDisplayRequery) {
     if (!typeInfo || !rawContainer) {
         return;
@@ -844,6 +1158,7 @@ void ApplySettingsToContainer(const fb::ClassInfo* typeInfo, void* rawContainer,
     if (typeInfo == g_settingsMeta.ciGameTimeSettings) {
         const HWND targetHwnd = reinterpret_cast<HWND>(g_targetWindowHwnd.load(std::memory_order_relaxed));
         const float desiredMaxFps = ResolveDesiredMaxVariableFps(cfg, targetHwnd, forceDisplayRequery);
+        g_vtSlotWaitFrames.store(ComputeTerrainWaitFrames(cfg, desiredMaxFps), std::memory_order_relaxed);
 
         AcquireSRWLockExclusive(&g_settingsSyncLock);
         if (cfg.maxFps == 0 && !g_loggedUnlimitedMode) {
@@ -1035,6 +1350,22 @@ void ApplySettingsToContainer(const fb::ClassInfo* typeInfo, void* rawContainer,
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
+        return;
+    }
+
+    if (typeInfo == g_settingsMeta.ciVisualTerrainSettings) {
+        const uint32_t waitFrames = g_vtSlotWaitFrames.load(std::memory_order_relaxed);
+        AcquireSRWLockExclusive(&g_settingsSyncLock);
+        ClampVisualTerrainSettingsLocked(bytes, waitFrames, "SettingsManager");
+        ReleaseSRWLockExclusive(&g_settingsSyncLock);
+        return;
+    }
+
+    if (typeInfo == g_settingsMeta.ciTerrainStreamingSettings) {
+        AcquireSRWLockExclusive(&g_settingsSyncLock);
+        ClampTerrainStreamingSettingsLocked(bytes);
+        ReleaseSRWLockExclusive(&g_settingsSyncLock);
+        return;
     }
 }
 
@@ -1065,7 +1396,7 @@ bool ValidateSettingsContainerSeh(uintptr_t contAddr, size_t totalSize, uintptr_
     }
 }
 
-void SyncKnownSettingsContainersNow(bool forceDisplayRequery = false) {
+void SyncFrostbiteSettings(bool forceDisplayRequery = false) {
     // Zero-syscall SEH validation (eliminates VirtualQuery syscalls on Dx11Render Present thread).
     uintptr_t settingsMgr = 0;
     if (!ReadSettingsManagerPtrSeh(settingsMgr)) {
@@ -1084,6 +1415,8 @@ void SyncKnownSettingsContainersNow(bool forceDisplayRequery = false) {
         g_settingsMeta.ciWindowSettings,
         g_settingsMeta.ciDxDisplaySettings,
         g_settingsMeta.ciGameRenderSettings,
+        g_settingsMeta.ciVisualTerrainSettings,
+        g_settingsMeta.ciTerrainStreamingSettings,
     };
 
     for (const fb::ClassInfo* ci : targets) {
@@ -1097,6 +1430,204 @@ void SyncKnownSettingsContainersNow(bool forceDisplayRequery = false) {
             mem::IsRangeWithin(contVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
             ApplySettingsToContainer(ci, container, forceDisplayRequery);
         }
+    }
+}
+
+// ============================================================================
+// High-FPS VisualTerrain / TerrainTextureTree Hooks & Startup Popup Bypass
+// ============================================================================
+
+void OnTerrainVtRetire1(SafetyHookContext& ctx) {
+    if (ctx.rbx < 0x10000ULL || ctx.rbx > 0x00007FFFFFFEFFFFULL) {
+        return;
+    }
+    const uint32_t waitFrames = g_vtSlotWaitFrames.load(std::memory_order_relaxed);
+    const uint32_t fc = *reinterpret_cast<const uint32_t*>(ctx.rbx + 0x178ULL);
+    ctx.rsi = static_cast<uintptr_t>((fc > waitFrames) ? (fc - waitFrames) : 0u);
+}
+
+void OnTerrainVtRetire2(SafetyHookContext& ctx) {
+    if (ctx.rdi < 0x10000ULL || ctx.rdi > 0x00007FFFFFFEFFFFULL) {
+        return;
+    }
+    const uint32_t waitFrames = g_vtSlotWaitFrames.load(std::memory_order_relaxed);
+    const uint32_t fc = *reinterpret_cast<const uint32_t*>(ctx.rdi + 0x178ULL);
+    ctx.r13 = static_cast<uintptr_t>((fc > waitFrames) ? (fc - waitFrames) : 0u);
+}
+
+uint8_t* ReadVisualTerrainSourceSettingsSeh(uintptr_t visualTerrainAddr) noexcept {
+    if (visualTerrainAddr < 0x10000ULL || visualTerrainAddr > 0x00007FFFFFFEFFFFULL) {
+        return nullptr;
+    }
+    __try {
+        auto* src = *reinterpret_cast<uint8_t* const*>(visualTerrainAddr + 0x18ULL);
+        const auto srcAddr = reinterpret_cast<uintptr_t>(src);
+        if (srcAddr < 0x10000ULL || srcAddr > 0x00007FFFFFFEFFFFULL) {
+            return nullptr;
+        }
+        const uintptr_t vft = *reinterpret_cast<const uintptr_t*>(srcAddr);
+        if (!mem::IsRangeWithin(vft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
+            return nullptr;
+        }
+        (void)*reinterpret_cast<const volatile uint8_t*>(srcAddr + 0xD0ULL);
+        return src;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+void OnVisualTerrainApplySettings(SafetyHookContext& ctx) {
+    EnsureSettingsMetadataResolved();
+    uint8_t* srcBytes = ReadVisualTerrainSourceSettingsSeh(ctx.rsi);
+    if (!srcBytes) {
+        return;
+    }
+    const uint32_t waitFrames = g_vtSlotWaitFrames.load(std::memory_order_relaxed);
+    AcquireSRWLockExclusive(&g_settingsSyncLock);
+    ClampVisualTerrainSettingsLocked(srcBytes, waitFrames, "VisualTerrain::applySettings");
+    ReleaseSRWLockExclusive(&g_settingsSyncLock);
+}
+
+void InstallVisualTerrainHooks() {
+    static constexpr uint8_t kExpectedRetire1Bytes[6] = {
+        0x2B, 0xB3, 0x50, 0x02, 0x00, 0x00,
+    };
+    static constexpr uint8_t kExpectedRetire2Bytes[7] = {
+        0x44, 0x2B, 0xAF, 0x50, 0x02, 0x00, 0x00,
+    };
+    static constexpr uint8_t kExpectedApplyCopyBytes[8] = {
+        0x48, 0x8B, 0x56, 0x18, 0x48, 0x8B, 0x4E, 0x10,
+    };
+
+    if (mem::IsMemoryReadable(kAddrTerrainVtRetire1Insn, 24) &&
+        std::memcmp(reinterpret_cast<const void*>(kAddrTerrainVtRetire1Insn), kExpectedRetire1Bytes, sizeof(kExpectedRetire1Bytes)) == 0) {
+        g_terrainVtRetire1Hook = safetyhook::create_mid(
+            reinterpret_cast<void*>(kAddrTerrainVtRetire1Hook),
+            &OnTerrainVtRetire1);
+    } else {
+        log::Warn("VisualTerrainFix: signature mismatch at 0x%llX; skipping retire1 hook.",
+                  static_cast<unsigned long long>(kAddrTerrainVtRetire1Insn));
+    }
+
+    if (mem::IsMemoryReadable(kAddrTerrainVtRetire2Insn, 24) &&
+        std::memcmp(reinterpret_cast<const void*>(kAddrTerrainVtRetire2Insn), kExpectedRetire2Bytes, sizeof(kExpectedRetire2Bytes)) == 0) {
+        g_terrainVtRetire2Hook = safetyhook::create_mid(
+            reinterpret_cast<void*>(kAddrTerrainVtRetire2Hook),
+            &OnTerrainVtRetire2);
+    } else {
+        log::Warn("VisualTerrainFix: signature mismatch at 0x%llX; skipping retire2 hook.",
+                  static_cast<unsigned long long>(kAddrTerrainVtRetire2Insn));
+    }
+
+    if (mem::IsMemoryReadable(kAddrVisualTerrainApplyCopy, 24) &&
+        std::memcmp(reinterpret_cast<const void*>(kAddrVisualTerrainApplyCopy), kExpectedApplyCopyBytes, sizeof(kExpectedApplyCopyBytes)) == 0) {
+        g_visualTerrainApplyHook = safetyhook::create_mid(
+            reinterpret_cast<void*>(kAddrVisualTerrainApplyCopy),
+            &OnVisualTerrainApplySettings);
+    } else {
+        log::Warn("VisualTerrainFix: signature mismatch at 0x%llX; skipping applySettings hook.",
+                  static_cast<unsigned long long>(kAddrVisualTerrainApplyCopy));
+    }
+
+    log::Info(
+        "VisualTerrainFix: hooks armed (Retire1=%d @ 0x%llX, Retire2=%d @ 0x%llX, ApplySettings=%d @ 0x%llX, initialWaitFrames=%u).",
+        g_terrainVtRetire1Hook ? 1 : 0,
+        static_cast<unsigned long long>(kAddrTerrainVtRetire1Hook),
+        g_terrainVtRetire2Hook ? 1 : 0,
+        static_cast<unsigned long long>(kAddrTerrainVtRetire2Hook),
+        g_visualTerrainApplyHook ? 1 : 0,
+        static_cast<unsigned long long>(kAddrVisualTerrainApplyCopy),
+        g_vtSlotWaitFrames.load(std::memory_order_relaxed));
+}
+
+void __fastcall Hooked_ClientPresenceEntityEvent(void* self, const EntityEventView* ev) {
+    if (self != nullptr && ev != nullptr && ev->eventId == kEventIdBootSignIn && Config::Get().skipServerShutdownPopups) {
+        auto getOnlineMgr = reinterpret_cast<FnGetOnlineManager>(kAddrGetOnlineManager);
+        auto onSkipSignIn = reinterpret_cast<FnOnlineManagerOnSkipSignIn>(kAddrOnlineManagerOnSkipSignIn);
+        auto fireEvent    = reinterpret_cast<FnEntityFireEvent>(kAddrEntityFireEvent);
+
+        if (void* mgr = getOnlineMgr()) {
+            onSkipSignIn(mgr);
+        }
+
+        // ClientPresenceEntity layout verified @ 0x14085CC4A..0x14085CC55:
+        //   +0x20 = EntityBus* m_entityBus
+        //   +0x28 = const PresenceEntityData* m_data
+        const auto selfAddr = reinterpret_cast<uintptr_t>(self);
+        void* entityBus     = *reinterpret_cast<void* const*>(selfAddr + 0x20ULL);
+        const void* data    = *reinterpret_cast<const void* const*>(selfAddr + 0x28ULL);
+        fireEvent(self, entityBus, data, kEventIdSignInSucceeded);
+
+        log::Info("StartupFlow: skipped dead Blaze server sign-in (00090005 / shutdown popups bypassed -> Offline Singleplayer).");
+        return;
+    }
+
+    if (g_origClientPresenceEvent) {
+        g_origClientPresenceEvent(self, ev);
+    }
+}
+
+void InstallStartupPopupBypassHook() {
+    if (!Config::Get().skipServerShutdownPopups) {
+        log::Info("StartupFlow: SkipServerShutdownPopups=0; keeping stock Blaze startup sign-in flow.");
+        return;
+    }
+
+    // Native SkipSignIn block inside ClientPresenceEntity::event @ 0x14085CC2A..0x14085CC5A (48 bytes):
+    //   41 81 F8 10 8B 8A 01 | 0F 85 A3 03 00 00 | E8 F4 5E FE FF | 48 8B C8 | E8 6C 7A FF FF |
+    //   41 B9 52 34 B3 A9    | 4C 8B 46 28       | 48 8B 56 20    | 48 8B CE | E8 F6 38 9E FF
+    static constexpr uint8_t kExpectedSkipBlockBytes[48] = {
+        0x41, 0x81, 0xF8, 0x10, 0x8B, 0x8A, 0x01,
+        0x0F, 0x85, 0xA3, 0x03, 0x00, 0x00,
+        0xE8, 0xF4, 0x5E, 0xFE, 0xFF,
+        0x48, 0x8B, 0xC8,
+        0xE8, 0x6C, 0x7A, 0xFF, 0xFF,
+        0x41, 0xB9, 0x52, 0x34, 0xB3, 0xA9,
+        0x4C, 0x8B, 0x46, 0x28,
+        0x48, 0x8B, 0x56, 0x20,
+        0x48, 0x8B, 0xCE,
+        0xE8, 0xF6, 0x38, 0x9E, 0xFF,
+    };
+
+    if (!mem::IsMemoryReadable(kVtableClientPresence, 0x30) ||
+        !mem::IsMemoryReadable(kAddrClientPresenceSkipBlock, sizeof(kExpectedSkipBlockBytes))) {
+        log::Warn("StartupFlow: ClientPresenceEntity vtable or SkipSignIn code page is not readable; skipping hook.");
+        return;
+    }
+
+    const uintptr_t curSlot0 = *reinterpret_cast<const uintptr_t*>(kVtableClientPresence);
+    const uintptr_t curSlot5 = *reinterpret_cast<const uintptr_t*>(kVtableSlotClientPresenceEvent);
+    if (curSlot0 != kExpectedClientPresenceGetType || curSlot5 != kExpectedClientPresenceEvent) {
+        log::Warn(
+            "StartupFlow: ClientPresenceEntity vtable mismatch (slot[0]=0x%llX, slot[5]=0x%llX); skipping hook.",
+            static_cast<unsigned long long>(curSlot0),
+            static_cast<unsigned long long>(curSlot5));
+        return;
+    }
+
+    if (std::memcmp(
+            reinterpret_cast<const void*>(kAddrClientPresenceSkipBlock),
+            kExpectedSkipBlockBytes,
+            sizeof(kExpectedSkipBlockBytes)) != 0) {
+        log::Warn(
+            "StartupFlow: native SkipSignIn signature mismatch at 0x%llX; skipping hook.",
+            static_cast<unsigned long long>(kAddrClientPresenceSkipBlock));
+        return;
+    }
+
+    void* orig = nullptr;
+    if (mem::PatchVtableSlot(
+            kVtableSlotClientPresenceEvent,
+            reinterpret_cast<void*>(&Hooked_ClientPresenceEntityEvent),
+            &orig)) {
+        g_origClientPresenceEvent = reinterpret_cast<FnEntityEvent>(orig);
+        log::Info(
+            "StartupFlow: installed ClientPresenceEntity::event startup popup bypass at vtable slot 0x%llX.",
+            static_cast<unsigned long long>(kVtableSlotClientPresenceEvent));
+    } else {
+        log::Error(
+            "StartupFlow: failed to patch ClientPresenceEntity vtable slot 0x%llX.",
+            static_cast<unsigned long long>(kVtableSlotClientPresenceEvent));
     }
 }
 
@@ -1129,6 +1660,13 @@ void InstallSettingsManagerSync() {
         g_qpcFreq = freq.QuadPart;
     }
 
+    const Config& cfg = Config::Get();
+    const float initialDesiredFps = ResolveDesiredMaxVariableFps(cfg, nullptr, false);
+    g_vtSlotWaitFrames.store(ComputeTerrainWaitFrames(cfg, initialDesiredFps), std::memory_order_relaxed);
+
+    InstallVisualTerrainHooks();
+    InstallStartupPopupBypassHook();
+
     // Metadata resolution and SettingsManager container sync run lazily on Present once
     // Frostbite's SettingsManager is live (zero inline hook on leaf 0x14016FAC0).
     log::Info("Armed deferred SettingsManager container sync.");
@@ -1156,7 +1694,7 @@ void RefreshEngineSettings(void* hwnd) {
             now.QuadPart + interval,
             std::memory_order_relaxed,
             std::memory_order_relaxed)) {
-        SyncKnownSettingsContainersNow(false);
+        SyncFrostbiteSettings(false);
     }
 }
 
@@ -1167,7 +1705,7 @@ void ForceRefreshEngineSettings(void* hwnd) {
     if (!g_settingsSyncInstalled.load(std::memory_order_acquire)) {
         return;
     }
-    SyncKnownSettingsContainersNow(true);
+    SyncFrostbiteSettings(true);
 }
 
 void NotifyGameplaySimTick() noexcept {

@@ -38,6 +38,7 @@ struct alignas(16) WeaponInterpState {
     fb::Quat currentOrientation{};
     fb::Vec3 prevPosition{};
     fb::Vec3 currentPosition{};
+    uint32_t transTagW = 0;
     bool hasValidHistory = false;
 };
 
@@ -74,7 +75,8 @@ void ApplyWeaponStateInterpolation(WeaponInterpState& st, float interpolationFac
     const float t = fb::clamp(interpolationFactor, 0.0f, 1.0f);
     const fb::Vec3 interpPos = LerpVec3(st.prevPosition, st.currentPosition, t);
     const fb::Quat interpRot = fb::slerp(st.prevOrientation, st.currentOrientation, t);
-    const fb::LinearTransform interpT(interpRot, interpPos);
+    fb::LinearTransform interpT(interpRot, interpPos);
+    interpT.trans.simdValue.m128_u32[3] = st.transTagW;
     st.interpolatedTransform = interpT;
 }
 
@@ -163,6 +165,7 @@ void ApplyWeaponInterpolation() {
 
             const fb::LinearTransform currTrans = self->m_transformOutput.get();
             const fb::Quat currRot(currTrans);
+            st->transTagW = currTrans.trans.simdValue.m128_u32[3];
 
             constexpr float kTeleportThresholdSq = 400.0f;
             if (!st->hasValidHistory || DistanceSqVec3(currTrans.trans, st->currentPosition) > kTeleportThresholdSq) {

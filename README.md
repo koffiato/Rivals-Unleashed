@@ -9,6 +9,7 @@ A standalone, Frosty-free x64 framerate unlocker, full-scene frame interpolator,
 - **Full-Scene Render Interpolation**: Smoothly interpolates vehicles, wheels, lights, tire VFX, active aero spoilers/airbrakes, driver skeleton poses, per-instance `CinebotCamera` shots, 3D AR/HUD elements, weapon reticules, map cursor friction, and world procedural mesh animations without mutating arena object sizes where avoidable.
 - **Standalone Ginsu Engine Audio Fix**: Dynamically scales the `GinsuPlayer` synthesizer slew rate and clamps sample buffers in C++ so every car's engine and NOS audio works cleanly at high FPS without custom sound bundles.
 - **Display & Input Hardening**: Native Frostbite borderless fullscreen (eliminating Alt-Tab freezes and `DXGI_ERROR_DEVICE_REMOVED` crashes), Per-Monitor V2 High-DPI awareness for 1440p/4K displays, and non-exclusive auto-reacquiring DirectInput8 keyboard handling.
+- **Instant Offline Startup**: Automatically bypasses both dead EA server shutdown startup popups (`Error Code: 00090005`) via the native offline singleplayer sign-in flow while preserving local savegames and DLC entitlements.
 - **Built-In Diagnostics**: Non-invasive 4-second frame-stall & crash `.pdata` stack unwinder (`HangWatchdog`) logging to `RivalsUnleashed.log`, plus a standalone `tools/AttachDebugger.ps1` live thread inspector.
 - **Flexible Deployment**: Builds as `dinput8.dll` (recommended),  or `RivalsUnleashed.asi` if you want to use it with other mods.
 
@@ -55,6 +56,11 @@ DebugLog = false
 ; call stacks to RivalsUnleashed.log if rendering stalls for >4 seconds or an
 ; unhandled crash occurs (true / false).
 HangWatchdog = true
+
+[Gameplay]
+; Automatically bypasses both dead EA server shutdown startup popups (Error
+; Code: 00090005) via the native offline singleplayer sign-in path (true / false).
+SkipServerShutdownPopups = true
 ```
 
 ## Diagnostics & Live Debugging

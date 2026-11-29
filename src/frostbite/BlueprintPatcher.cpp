@@ -45,10 +45,16 @@ constexpr uintptr_t kFieldInfEnd   = 0x142092228ULL;
 // level streaming/unloading!
 constexpr uintptr_t kAddrEntityFactoryInternalCreateEntity = 0x14020E080ULL; // prolog=0x2E
 constexpr uintptr_t kAddrEntityFactoryInternalCreate       = 0x14020EA20ULL; // prolog=0x0F (fallback)
-constexpr uintptr_t kAddrFullEntityBusCtor                 = 0x14023E700ULL; // prolog=0x45
+constexpr uintptr_t kAddrFullEntityBusCtor                 = 0x1402335A0ULL; // .pdata 0x1402335A0..0x1402339BB
 constexpr uintptr_t kAddrEntityBusCreateFieldOverride      = 0x14023FC00ULL; // prolog=0x0F (fallback)
 constexpr uintptr_t kAddrLogicRefObjectCreate              = 0x1402B99E0ULL; // prolog=0x04
 constexpr uintptr_t kAddrWorldPartRefObjectCreate          = 0x1402B9AF0ULL; // prolog=0x06
+
+constexpr uint8_t kExpectedFullEntityBusProlog[15] = {
+    0x48, 0x89, 0x54, 0x24, 0x10,
+    0x48, 0x89, 0x4C, 0x24, 0x08,
+    0x55, 0x56, 0x57, 0x41, 0x54,
+};
 
 // Frostbite 32-bit FNV-1 field hashes for Schematics PropertyConnection rewiring.
 constexpr fb::s32 kField_RaceVehicleTransform  = static_cast<fb::s32>(0x054E3844u);
@@ -997,24 +1003,13 @@ void OnFullEntityBusCtor(SafetyHookContext& ctx) {
         return;
     }
 
-    // FullEntityBus::FullEntityBus @ 0x14023E700 (instruction 0 before prolog):
-    // Inspect register parameters (rcx..r9) and stack parameters ([rsp+0x28..0x38]) so
+    // FullEntityBus::FullEntityBus @ 0x1402335A0 (instruction 0 before prolog):
+    // Inspect ONLY register candidates (rdx, r8, r9) where DataBusData* is passed so
     // DataBusData::m_propertyConnections is rewired BEFORE FullEntityBus copies and sorts it.
-    InspectCandidatePtr(ctx.rcx);
+    // Never probe uninitialized this (rcx) or stack slots ([rsp+...]).
     InspectCandidatePtr(ctx.rdx);
     InspectCandidatePtr(ctx.r8);
     InspectCandidatePtr(ctx.r9);
-
-    uintptr_t stackArg = 0;
-    if (SafeReadPtrSeh(ctx.rsp + 0x28, stackArg)) {
-        InspectCandidatePtr(stackArg);
-    }
-    if (SafeReadPtrSeh(ctx.rsp + 0x30, stackArg)) {
-        InspectCandidatePtr(stackArg);
-    }
-    if (SafeReadPtrSeh(ctx.rsp + 0x38, stackArg)) {
-        InspectCandidatePtr(stackArg);
-    }
 }
 
 void OnEntityFactoryInternalCreateEntity(SafetyHookContext& ctx) {
@@ -1023,12 +1018,11 @@ void OnEntityFactoryInternalCreateEntity(SafetyHookContext& ctx) {
         return;
     }
 
-    // EntityFactory::internalCreateEntity @ 0x14020E080 (pre-creator entry):
+    // EntityFactory::internalCreateEntity @ 0x14020E080 (pre-creator entry: rcx, rdx only):
     TryInspectEntityFactoryParams(ctx.rcx);
     TryInspectEntityFactoryParams(ctx.rdx);
     InspectCandidatePtr(ctx.rcx);
     InspectCandidatePtr(ctx.rdx);
-    InspectCandidatePtr(ctx.r8);
 }
 
 void OnReferenceObjectCreate(SafetyHookContext& ctx) {
@@ -1040,7 +1034,6 @@ void OnReferenceObjectCreate(SafetyHookContext& ctx) {
     // LogicReferenceObjectData::create (0x1402B99E0) & WorldPartReferenceObjectData::create (0x1402B9AF0):
     // rcx = EntityCreator*, rdx = EntityFactoryParams&.
     TryInspectEntityFactoryParams(ctx.rdx);
-    InspectCandidatePtr(ctx.r8);
 }
 
 void OnEntityFactoryInternalCreate(SafetyHookContext& ctx) {
@@ -1069,13 +1062,53 @@ void OnEntityBusCreateFieldOverride(SafetyHookContext& ctx) {
     }
 }
 
+bool VerifyFunctionBeginAddress(uintptr_t targetAddr, const char* label) {
+    DWORD64 imageBase = 0;
+    RUNTIME_FUNCTION* rtFn = RtlLookupFunctionEntry(
+        static_cast<DWORD64>(targetAddr),
+        &imageBase,
+        nullptr);
+    if (!rtFn) {
+        log::Warn(
+            "BlueprintPatcher: %s (0x%llX) missing .pdata RUNTIME_FUNCTION; skipping hook.",
+            label,
+            static_cast<unsigned long long>(targetAddr));
+        return false;
+    }
+    const uintptr_t beginAddr =
+        static_cast<uintptr_t>(imageBase) + static_cast<uintptr_t>(rtFn->BeginAddress);
+    if (beginAddr != targetAddr) {
+        log::Warn(
+            "BlueprintPatcher: %s (0x%llX) .pdata BeginAddress mismatch (0x%llX); skipping hook.",
+            label,
+            static_cast<unsigned long long>(targetAddr),
+            static_cast<unsigned long long>(beginAddr));
+        return false;
+    }
+    return true;
+}
+
 void TryInstallMidHook(
     uintptr_t targetAddr,
     safetyhook::MidHookFn callback,
     SafetyHookMid& outHook,
-    const char* label) {
-    if (!mem::IsMemoryReadable(targetAddr, 16)) {
+    const char* label,
+    const uint8_t* expectedProlog = nullptr,
+    size_t expectedPrologLen = 0) {
+    const size_t minReadBytes = std::max<size_t>(16, expectedPrologLen);
+    if (!mem::IsMemoryReadable(targetAddr, minReadBytes)) {
         log::Warn("BlueprintPatcher: %s (0x%llX) not readable.", label, static_cast<unsigned long long>(targetAddr));
+        return;
+    }
+    if (!VerifyFunctionBeginAddress(targetAddr, label)) {
+        return;
+    }
+    if (expectedProlog != nullptr && expectedPrologLen > 0 &&
+        std::memcmp(reinterpret_cast<const void*>(targetAddr), expectedProlog, expectedPrologLen) != 0) {
+        log::Warn(
+            "BlueprintPatcher: %s (0x%llX) prologue bytes mismatch; skipping hook.",
+            label,
+            static_cast<unsigned long long>(targetAddr));
         return;
     }
     if (auto res = SafetyHookMid::create(reinterpret_cast<void*>(targetAddr), callback)) {
@@ -1108,7 +1141,9 @@ void InstallBlueprintPatcher() {
         kAddrFullEntityBusCtor,
         &OnFullEntityBusCtor,
         g_fullEntityBusCtorHook,
-        "FullEntityBus::FullEntityBus");
+        "FullEntityBus::FullEntityBus",
+        kExpectedFullEntityBusProlog,
+        sizeof(kExpectedFullEntityBusProlog));
     TryInstallMidHook(
         kAddrEntityFactoryInternalCreateEntity,
         &OnEntityFactoryInternalCreateEntity,

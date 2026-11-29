@@ -24,6 +24,11 @@ namespace {
 constexpr fb::PropertyId kFieldHash_InterpolatedTransform = static_cast<fb::PropertyId>(0xDCAE85AAu);
 constexpr fb::PropertyId kFieldHash_InterpolatedRpm       = static_cast<fb::PropertyId>(0x1DD6F529u);
 
+// Frostbite 3 exact 32-bit integer sentinel stored in LinearTransform::trans.w (+0x3C) to mark a
+// transform as already in world space (checked via integer cmp against 0xAFAFAFAF in both
+// FullEntityBus::getTransform @ 0x140240A9A and TransformMultiplierEntity::writeOut @ 0x14022A116).
+constexpr uint32_t kWorldSpaceTransformTag = 0xAFAFAFAFU;
+
 // > 20m jump in a single 30 Hz physics tick (> 600 m/s = 2160 km/h) indicates a teleport,
 // respawn, wreck reset, or garage car switch; snap history immediately to prevent streaking.
 constexpr float kTeleportDistanceSqThreshold = 400.0f;
@@ -152,11 +157,18 @@ void ApplyVehicleComponentInterpolation(
         self->m_vehicleTransformHistory.m_prevOrientation,
         self->m_vehicleTransformHistory.m_currentOrientation,
         t);
-    const fb::LinearTransform interpChassisT(interpChassisRot, fb::Vec3(interpChassisPos));
+    fb::LinearTransform interpChassisT(interpChassisRot, fb::Vec3(interpChassisPos));
+    const uint32_t rawChassisTagW = self->m_raceVehicleTransformCache.trans.simdValue.m128_u32[3];
+    interpChassisT.trans.simdValue.m128_u32[3] =
+        (rawChassisTagW == kWorldSpaceTransformTag) ? kWorldSpaceTransformTag : 0U;
 
     // Compare against the already-published m_interpolatedTransform value (NOT m_raceVehicleTransformCache!)
     // so stationary/newly-spawned cars and final stopping frames always publish their exact resting transform.
-    if (forceWrite || interpChassisT != self->m_interpolatedTransform.get()) {
+    // Note: fb::LinearTransform::operator== only checks XYZ (& 0x7), NOT lane 3 (w)!
+    if (forceWrite ||
+        interpChassisT != self->m_interpolatedTransform.get() ||
+        interpChassisT.trans.simdValue.m128_u32[3] !=
+            self->m_interpolatedTransform.get().trans.simdValue.m128_u32[3]) {
         self->m_interpolatedTransform = interpChassisT;
     }
 
@@ -173,7 +185,10 @@ void ApplyVehicleComponentInterpolation(
         self->m_vehicleBodyTransformHistory.m_prevOrientation,
         self->m_vehicleBodyTransformHistory.m_currentOrientation,
         t);
-    self->m_interpolatedBodyTransform = fb::LinearTransform(interpBodyRot, fb::Vec3(interpBodyPos));
+    fb::LinearTransform interpBodyT(interpBodyRot, fb::Vec3(interpBodyPos));
+    interpBodyT.trans.simdValue.m128_u32[3] =
+        self->m_raceVehicleBodyTransform.get().trans.simdValue.m128_u32[3];
+    self->m_interpolatedBodyTransform = interpBodyT;
 }
 
 ClientRaceVehicleComponentLayout* __fastcall hkCtor(
@@ -206,6 +221,9 @@ ClientRaceVehicleComponentLayout* __fastcall hkCtor(
     self->m_currentRpm                  = 0.0f;
 
     fb::LinearTransform identity(fb::LinearTransform::Identity);
+    fb::LinearTransform worldIdentity(fb::LinearTransform::Identity);
+    worldIdentity.trans.simdValue.m128_u32[3] = kWorldSpaceTransformTag;
+
     self->m_interpolatedTransform     = fb::ProxyPropertyWriter<fb::LinearTransform>();
     self->m_interpolatedRpm           = fb::ProxyPropertyWriter<float>();
     self->m_interpolatedBodyTransform = identity;
@@ -220,7 +238,7 @@ ClientRaceVehicleComponentLayout* __fastcall hkCtor(
                 entityBus,
                 componentData,
                 kFieldHash_InterpolatedTransform,
-                &identity);
+                &worldIdentity);
 
             float zeroRpm = 0.0f;
             createOverrideFloat(

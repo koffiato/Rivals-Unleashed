@@ -73,7 +73,7 @@ void InitializeAllSubsystems() {
 
     const Config& cfg = Config::Get();
     log::Info(
-        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Borderless=%d, HighDPI=%d, Keyboard=%d, Watchdog=%d",
+        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Borderless=%d, HighDPI=%d, Keyboard=%d, SkipPopups=%d, Watchdog=%d",
         GetBuildTargetName(),
         cfg.maxFps,
         cfg.vsync,
@@ -85,6 +85,7 @@ void InitializeAllSubsystems() {
         cfg.borderlessFullscreen ? 1 : 0,
         cfg.fixHighDpiScaling ? 1 : 0,
         cfg.fixKeyboardInput ? 1 : 0,
+        cfg.skipServerShutdownPopups ? 1 : 0,
         cfg.hangWatchdog ? 1 : 0);
 
     diag::InstallHangDebugger();

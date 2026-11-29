@@ -215,6 +215,13 @@ bool Config::Load(const std::filesystem::path& iniPath) {
             }
         }
 
+        if (section == "gameplay" || section.empty()) {
+            if (key == "skipservershutdownpopups") {
+                loaded.skipServerShutdownPopups = ParseBool(val, loaded.skipServerShutdownPopups);
+                continue;
+            }
+        }
+
         if (section == "diagnostics" || section.empty()) {
             if (key == "debuglog") {
                 loaded.debugLog = ParseBool(val, loaded.debugLog);
