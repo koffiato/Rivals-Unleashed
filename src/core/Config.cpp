@@ -213,11 +213,27 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.fixKeyboardInput = ParseBool(val, loaded.fixKeyboardInput);
                 continue;
             }
+            if (key == "enableimpulsetriggers" || key == "impulsetriggers") {
+                loaded.enableImpulseTriggers = ParseBool(val, loaded.enableImpulseTriggers);
+                continue;
+            }
         }
 
         if (section == "gameplay" || section.empty()) {
             if (key == "skipservershutdownpopups") {
                 loaded.skipServerShutdownPopups = ParseBool(val, loaded.skipServerShutdownPopups);
+                continue;
+            }
+            if (key == "skipintro") {
+                loaded.skipIntro = ParseBool(val, loaded.skipIntro);
+                continue;
+            }
+            if (key == "skippableintro" || key == "introskippablewithanykey") {
+                loaded.skippableIntro = ParseBool(val, loaded.skippableIntro);
+                continue;
+            }
+            if (key == "fastloading") {
+                loaded.fastLoading = ParseBool(val, loaded.fastLoading);
                 continue;
             }
         }

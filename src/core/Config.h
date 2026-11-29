@@ -16,7 +16,11 @@ struct Config {
     bool borderlessFullscreen = true;
     bool fixHighDpiScaling = true;
     bool fixKeyboardInput = true;
+    bool enableImpulseTriggers = true;
     bool skipServerShutdownPopups = true;
+    bool skipIntro = false;
+    bool skippableIntro = true;
+    bool fastLoading = true;
     bool debugLog = false;
     bool hangWatchdog = true;
 

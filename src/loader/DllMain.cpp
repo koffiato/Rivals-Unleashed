@@ -11,6 +11,9 @@
 #include "display/DisplayAndInputFix.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/PathfindingFix.h"
+#include "gameplay/IntroSkipFix.h"
+#include "gameplay/LoadingFix.h"
+#include "input/ImpulseTriggerFix.h"
 #include "interpolation/CameraInterpolation.h"
 #include "interpolation/DriverAndAero.h"
 #include "interpolation/HelicopterInterpolation.h"
@@ -73,7 +76,7 @@ void InitializeAllSubsystems() {
 
     const Config& cfg = Config::Get();
     log::Info(
-        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Borderless=%d, HighDPI=%d, Keyboard=%d, SkipPopups=%d, Watchdog=%d",
+        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Borderless=%d, HighDPI=%d, Keyboard=%d, ImpulseTriggers=%d, SkipPopups=%d, SkipIntro=%d, SkippableIntro=%d, FastLoad=%d, Watchdog=%d",
         GetBuildTargetName(),
         cfg.maxFps,
         cfg.vsync,
@@ -85,7 +88,11 @@ void InitializeAllSubsystems() {
         cfg.borderlessFullscreen ? 1 : 0,
         cfg.fixHighDpiScaling ? 1 : 0,
         cfg.fixKeyboardInput ? 1 : 0,
+        cfg.enableImpulseTriggers ? 1 : 0,
         cfg.skipServerShutdownPopups ? 1 : 0,
+        cfg.skipIntro ? 1 : 0,
+        cfg.skippableIntro ? 1 : 0,
+        cfg.fastLoading ? 1 : 0,
         cfg.hangWatchdog ? 1 : 0);
 
     diag::InstallHangDebugger();
@@ -93,6 +100,9 @@ void InitializeAllSubsystems() {
     engine::InstallSettingsManagerSync();
     fb_patch::InstallBlueprintPatcher();
     pathfinding::InstallPathfindingFix();
+    gameplay::InstallIntroSkipFixes(cfg.skipIntro, cfg.skippableIntro);
+    gameplay::InstallLoadingFixes(cfg.fastLoading);
+    input::InstallImpulseTriggerSupport(cfg.enableImpulseTriggers);
 
     if (cfg.enableVehicleAndCamera) {
         interp::ApplyVehicleInterpolation();

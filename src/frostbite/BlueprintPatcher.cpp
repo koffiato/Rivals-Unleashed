@@ -155,15 +155,50 @@ std::unordered_map<uintptr_t, BusSignature> g_visitedBuses;
 std::unordered_map<uintptr_t, uintptr_t> g_interpolatedMultipliers;
 std::unordered_set<std::string> g_loggedRewiredAssets;
 
-// Zero-lock per-thread MRU cache for EntityBus scanning (invalidates automatically if an
-// EntityBus heap block is recycled with new internal pointers).
+// Zero-lock, zero-TLS per-thread MRU cache for EntityBus scanning (invalidates automatically if
+// an EntityBus heap block is recycled with new internal pointers). Once ownerTid transitions
+// 0 -> tid, only thread tid ever reads or writes bank.entries, guaranteeing zero C++ data races.
 struct EntityBusCacheEntry {
     uintptr_t busAddr;
     uintptr_t sig1;
     uintptr_t sig2;
     uintptr_t sig3;
 };
-thread_local EntityBusCacheEntry t_entityBusCache[8]{};
+
+#pragma warning(push)
+#pragma warning(disable : 4324) // structure was padded due to alignment specifier
+struct alignas(64) ThreadEntityBusCacheBank {
+    std::atomic<DWORD> ownerTid{0};
+    EntityBusCacheEntry entries[8]{};
+};
+#pragma warning(pop)
+
+static_assert(std::atomic<DWORD>::is_always_lock_free);
+ThreadEntityBusCacheBank g_entityBusCacheBanks[64]{};
+
+EntityBusCacheEntry* GetThreadEntityBusCache(uintptr_t entityBusAddr) noexcept {
+    const DWORD tid = GetCurrentThreadId();
+    if (tid == 0) {
+        return nullptr;
+    }
+    for (DWORD probe = 0; probe < 4U; ++probe) {
+        ThreadEntityBusCacheBank& bank =
+            g_entityBusCacheBanks[((tid * 2654435761U) + probe) & 63U];
+        DWORD owner = bank.ownerTid.load(std::memory_order_acquire);
+        if (owner == tid) {
+            return &bank.entries[(entityBusAddr >> 6) & 7U];
+        }
+        if (owner == 0 &&
+            bank.ownerTid.compare_exchange_strong(
+                owner, tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return &bank.entries[(entityBusAddr >> 6) & 7U];
+        }
+        if (owner == tid) {
+            return &bank.entries[(entityBusAddr >> 6) & 7U];
+        }
+    }
+    return nullptr;
+}
 
 // Persistent mid-hooks kept alive for process lifetime.
 SafetyHookMid g_entityBusCreateHook{};
@@ -994,19 +1029,20 @@ void ScanEntityBusObjectForDataBus(uintptr_t entityBusAddr) {
         return;
     }
 
-    // Fast lock-free thread-local MRU check: hits in ~2 ns during batch entity creation on the
+    // Fast lock-free per-thread MRU check: hits in ~2 ns during batch entity creation on the
     // same EntityBus while still re-scanning automatically if the heap block is recycled later.
-    EntityBusCacheEntry& ce = t_entityBusCache[(entityBusAddr >> 6) & 7U];
-    if (ce.busAddr == entityBusAddr &&
-        ce.sig1 == slots[1] &&
-        ce.sig2 == slots[2] &&
-        ce.sig3 == slots[3]) {
-        return;
+    if (EntityBusCacheEntry* ce = GetThreadEntityBusCache(entityBusAddr); ce != nullptr) {
+        if (ce->busAddr == entityBusAddr &&
+            ce->sig1 == slots[1] &&
+            ce->sig2 == slots[2] &&
+            ce->sig3 == slots[3]) {
+            return;
+        }
+        ce->busAddr = entityBusAddr;
+        ce->sig1    = slots[1];
+        ce->sig2    = slots[2];
+        ce->sig3    = slots[3];
     }
-    ce.busAddr = entityBusAddr;
-    ce.sig1    = slots[1];
-    ce.sig2    = slots[2];
-    ce.sig3    = slots[3];
 
     for (uintptr_t fieldPtr : slots) {
         if (IsPlausibleInstanceAddr(fieldPtr)) {
