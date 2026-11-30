@@ -10,6 +10,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -24,6 +25,7 @@ namespace {
 SRWLOCK g_configLock = SRWLOCK_INIT;
 SRWLOCK g_saveLock = SRWLOCK_INIT;
 Config g_config{};
+std::atomic<bool> g_singlePlayerPauseEnabled{true};
 std::filesystem::path g_iniPath{};
 
 std::string Trim(std::string_view sv) {
@@ -374,6 +376,18 @@ void Config::Update(const Config& updated) {
     const Config sanitized = SanitizeConfig(updated);
     AcquireSRWLockExclusive(&g_configLock);
     g_config = sanitized;
+    g_singlePlayerPauseEnabled.store(sanitized.singlePlayerPause, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_configLock);
+}
+
+bool Config::IsSinglePlayerPauseEnabled() noexcept {
+    return g_singlePlayerPauseEnabled.load(std::memory_order_acquire);
+}
+
+void Config::SetSinglePlayerPauseEnabled(bool enabled) noexcept {
+    AcquireSRWLockExclusive(&g_configLock);
+    g_config.singlePlayerPause = enabled;
+    g_singlePlayerPauseEnabled.store(enabled, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_configLock);
 }
 
@@ -394,6 +408,7 @@ bool Config::Load(const std::filesystem::path& iniPath) {
     if (!fileExists) {
         AcquireSRWLockExclusive(&g_configLock);
         g_config = loaded;
+        g_singlePlayerPauseEnabled.store(loaded.singlePlayerPause, std::memory_order_release);
         ReleaseSRWLockExclusive(&g_configLock);
         return false;
     }
@@ -402,6 +417,7 @@ bool Config::Load(const std::filesystem::path& iniPath) {
     if (!file.is_open()) {
         AcquireSRWLockExclusive(&g_configLock);
         g_config = loaded;
+        g_singlePlayerPauseEnabled.store(loaded.singlePlayerPause, std::memory_order_release);
         ReleaseSRWLockExclusive(&g_configLock);
         return false;
     }
@@ -584,6 +600,10 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.fastLoading = ParseBool(val, loaded.fastLoading);
                 continue;
             }
+            if (key == "singleplayerpause" || key == "pauseinsingleplayer") {
+                loaded.singlePlayerPause = ParseBool(val, loaded.singlePlayerPause);
+                continue;
+            }
         }
 
         if (section == "diagnostics" || section.empty()) {
@@ -607,6 +627,7 @@ bool Config::Load(const std::filesystem::path& iniPath) {
 
     AcquireSRWLockExclusive(&g_configLock);
     g_config = loaded;
+    g_singlePlayerPauseEnabled.store(loaded.singlePlayerPause, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_configLock);
     return true;
 }
@@ -643,8 +664,9 @@ bool Config::Save() {
     const std::string valResolutionScale = std::to_string(snap.resolutionScale);
     const std::string valMasterVolume    = std::to_string(snap.masterVolume);
     const std::string valSpeakers        = FormatAudioSpeakersValue(snap.speakers);
-    const std::string valImpulseTriggers = FormatBoolValue(snap.enableImpulseTriggers);
-    const std::string valSkipIntro       = FormatBoolValue(snap.skipIntro);
+    const std::string valImpulseTriggers   = FormatBoolValue(snap.enableImpulseTriggers);
+    const std::string valSkipIntro         = FormatBoolValue(snap.skipIntro);
+    const std::string valSinglePlayerPause = FormatBoolValue(snap.singlePlayerPause);
 
     std::string rawContent;
     {
@@ -707,9 +729,10 @@ bool Config::Save() {
     bool updatedResolutionScale = false;
     bool updatedMasterVolume    = false;
     bool updatedSpeakers        = false;
-    bool updatedImpulseTriggers = false;
-    bool updatedSkipIntro       = false;
-    bool hasGraphicsSection     = false;
+    bool updatedImpulseTriggers   = false;
+    bool updatedSkipIntro         = false;
+    bool updatedSinglePlayerPause = false;
+    bool hasGraphicsSection       = false;
 
     std::string section;
     for (std::string& line : lines) {
@@ -771,6 +794,10 @@ bool Config::Save() {
         } else if ((section == "gameplay" || section.empty()) && key == "skipintro") {
             line = ReplaceKeyLineValue(line, "SkipIntro", valSkipIntro);
             updatedSkipIntro = true;
+        } else if ((section == "gameplay" || section.empty()) &&
+                   (key == "singleplayerpause" || key == "pauseinsingleplayer")) {
+            line = ReplaceKeyLineValue(line, "SinglePlayerPause", valSinglePlayerPause);
+            updatedSinglePlayerPause = true;
         }
     }
 
@@ -853,6 +880,9 @@ bool Config::Save() {
     }
     if (!updatedSkipIntro) {
         insertUnderSection("Gameplay", "gameplay", "SkipIntro = " + valSkipIntro);
+    }
+    if (!updatedSinglePlayerPause) {
+        insertUnderSection("Gameplay", "gameplay", "SinglePlayerPause = " + valSinglePlayerPause);
     }
 
     std::string outBytes;

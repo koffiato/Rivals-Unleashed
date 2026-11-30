@@ -2,6 +2,7 @@
 #include "interpolation/CameraInterpolation.h"
 
 #include "core/Config.h"
+#include "core/EngineSettings.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/SideTable.h"
@@ -431,6 +432,17 @@ void __fastcall Hook_CinebotCamera_PostSimUpdate(CinebotCameraNative* self, cons
 void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, const fb::CameraUpdateInfo& info) {
     auto& st = s_cameraStates.GetOrCreate(self);
     if (st.useFrameInterpolation) {
+        // While simulation is paused, Client::calcInterpolationFactor hardcodes
+        // interpolationFactor = 1.0f while Pass 3 (VehicleInterpolation) stays frozen
+        // at t_pre_pause. Keep m_transform and m_fov frozen at t_pre_pause so the
+        // camera never jumps forward onto the vehicle rear decklid.
+        if (ru::engine::IsSimulationPaused()) {
+            if (!st.hasValidShot && o_postFrameUpdate) {
+                o_postFrameUpdate(self, info);
+            }
+            return;
+        }
+
         // If activated or reset after PostSimUpdate already ran on this frame, step once so
         // m_transform never remains at world origin (0, 0, 0) before the next 30 Hz sim tick.
         if (!st.hasValidShot && o_postFrameUpdate) {

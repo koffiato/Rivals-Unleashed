@@ -32,6 +32,10 @@ void RequestImmediateSettingsSync();
 void NotifyGameplaySimTick() noexcept;
 bool IsGameplaySimActive() noexcept;
 
+// Tracks whether native Single-Player simulation pause is currently engaged.
+bool IsSimulationPaused() noexcept;
+void SetSimulationPaused(bool paused) noexcept;
+
 // Updates and retrieves the exponentially smoothed render frame delta (clamped to [1/240s, 1/30s]).
 void UpdateFrameDelta(float dtSeconds);
 float GetSmoothedFrameDelta();

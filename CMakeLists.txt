@@ -57,6 +57,7 @@ add_library(ru_common STATIC
     src/frostbite/PathfindingFix.cpp
     src/gameplay/IntroSkipFix.cpp
     src/gameplay/LoadingFix.cpp
+    src/gameplay/SinglePlayerPauseFix.cpp
     src/input/ImpulseTriggerFix.cpp
     src/audio/GinsuAudioFix.cpp
     src/interpolation/VehicleInterpolation.cpp

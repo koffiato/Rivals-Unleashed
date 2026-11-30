@@ -378,6 +378,7 @@ SRWLOCK g_settingsSyncLock = SRWLOCK_INIT;
 std::atomic<bool> g_settingsSyncInstalled{false};
 std::atomic<int64_t> g_nextRefreshQpc{0};
 std::atomic<int64_t> g_lastGameplaySimQpc{0};
+std::atomic<bool> g_simulationPaused{false};
 std::atomic<uintptr_t> g_targetWindowHwnd{0};
 SRWLOCK g_refreshRateCacheLock = SRWLOCK_INIT;
 HMONITOR g_cachedRefreshMonitor = nullptr;
@@ -1635,8 +1636,8 @@ void ApplySettingsToContainer(
         if (cfg.vsync != -1 && g_settingsMeta.offDxVsyncEnable != 0) {
             // Frostbite intentionally sets DxDisplaySettings.VSyncEnable=1 during loading screens so
             // the render thread yields on VBlank while streaming world bundles; only force VSync=0
-            // during active gameplay (or always when VSync=1 is explicitly requested).
-            if (cfg.vsync == 1 || IsGameplaySimActive()) {
+            // during active gameplay or native single-player pause (or always when VSync=1 is explicitly requested).
+            if (cfg.vsync == 1 || IsGameplaySimActive() || IsSimulationPaused()) {
                 const uint8_t want = (cfg.vsync == 1) ? 1u : 0u;
                 auto* vsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxVsyncEnable);
                 if (*vsPtr != want) {
@@ -2872,6 +2873,14 @@ bool IsGameplaySimActive() noexcept {
     // Active if a 30 Hz vehicle simulation tick ran within the last 0.20 seconds (6 physics ticks),
     // allowing VSync to yield immediately when simulation pauses for sector streaming.
     return now.QuadPart >= lastSim && (now.QuadPart - lastSim) <= (g_qpcFreq / 5);
+}
+
+bool IsSimulationPaused() noexcept {
+    return g_simulationPaused.load(std::memory_order_acquire);
+}
+
+void SetSimulationPaused(bool paused) noexcept {
+    g_simulationPaused.store(paused, std::memory_order_release);
 }
 
 void UpdateFrameDelta(float dtSeconds) {

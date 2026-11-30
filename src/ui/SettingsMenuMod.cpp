@@ -266,6 +266,9 @@ constexpr LocEntry kCustomStrings[] = {
     {"ID_RU_SKIP_INTRO", "Skip Intro"},
     {"ID_RU_SKIP_INTRO_HELP",
      "Automatically skips the startup logos and opening intro video when launching the game."},
+    {"ID_RU_SP_PAUSE", "Pause in Single-Player"},
+    {"ID_RU_SP_PAUSE_HELP",
+     "Pauses gameplay simulation and world audio when opening the Pause Menu in offline Single-Player mode."},
 
     // AUDIO Settings
     {"ID_RU_AUDIO_SPEAKERS_HELP",
@@ -887,15 +890,16 @@ void FireEntityEventOnSelfSeh(void* entity, uint32_t eventId) noexcept {
 // ============================================================================
 
 enum class CustomSelectorKind : size_t {
-    ImpulseTriggers = 0,
-    SkipIntro       = 1,
-    WindowMode      = 2,
-    VSync           = 3,
-    LimitFps        = 4,
-    AntiAliasing    = 5,
-    GraphicsPreset  = 6,
-    AudioSpeakers   = 7,
-    Count           = 8,
+    ImpulseTriggers   = 0,
+    SkipIntro         = 1,
+    WindowMode        = 2,
+    VSync             = 3,
+    LimitFps          = 4,
+    AntiAliasing      = 5,
+    GraphicsPreset    = 6,
+    AudioSpeakers     = 7,
+    SinglePlayerPause = 8,
+    Count             = 9,
 };
 
 struct EnumSelectorBinding {
@@ -1130,6 +1134,10 @@ bool TryFindCustomSelectorKindSeh(const void* ifaceEntity, CustomSelectorKind& o
     }
     if (std::strcmp(sid, "ID_RU_SKIP_INTRO") == 0) {
         outKind = CustomSelectorKind::SkipIntro;
+        return true;
+    }
+    if (std::strcmp(sid, "ID_RU_SP_PAUSE") == 0) {
+        outKind = CustomSelectorKind::SinglePlayerPause;
         return true;
     }
     if (std::strcmp(sid, "ID_RU_WINDOW_MODE") == 0) {
@@ -1748,6 +1756,10 @@ int GetCustomSelectorIndexAndCount(CustomSelectorKind kind, int& outCount) noexc
         outCount = 2;
         return Config::Get().skipIntro ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
     }
+    if (kind == CustomSelectorKind::SinglePlayerPause) {
+        outCount = 2;
+        return Config::IsSinglePlayerPauseEnabled() ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
+    }
     if (kind == CustomSelectorKind::GraphicsPreset) {
         outCount = 4; // 0..3 = Low..Ultra; 4 = Custom (CanPrev = true, CanNext = false)
         return DetectCurrentGraphicsPreset();
@@ -1804,6 +1816,13 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         cfg.skipIntro = enabled;
         Config::Update(cfg);
         gameplay::SetSkipIntroEnabled(enabled);
+        return;
+    }
+    if (kind == CustomSelectorKind::SinglePlayerPause) {
+        const int curIdx = Config::IsSinglePlayerPauseEnabled() ? 0 : 1;
+        const int nextIdx = std::clamp(curIdx + delta, 0, 1);
+        const bool enabled = (nextIdx == 0);
+        Config::SetSinglePlayerPauseEnabled(enabled);
         return;
     }
     if (kind == CustomSelectorKind::GraphicsPreset) {
@@ -1874,6 +1893,7 @@ const char* FormatCustomSelectorValue(CustomSelectorKind kind) noexcept {
     switch (kind) {
     case CustomSelectorKind::ImpulseTriggers:
     case CustomSelectorKind::SkipIntro:
+    case CustomSelectorKind::SinglePlayerPause:
     case CustomSelectorKind::VSync:
         LocalizeSidToBuffer(
             idx == 0 ? "ID_MENU_CONTENT_SETTINGS_ON" : "ID_MENU_CONTENT_SETTINGS_OFF",
@@ -2310,6 +2330,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             Config cfg = Config::Get();
             cfg.enableImpulseTriggers = shipped.enableImpulseTriggers;
             cfg.skipIntro = shipped.skipIntro;
+            cfg.singlePlayerPause = shipped.singlePlayerPause;
             Config::Update(cfg);
 
             input::SetImpulseTriggersEnabled(shipped.enableImpulseTriggers);
@@ -2317,6 +2338,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
 
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::ImpulseTriggers);
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::SkipIntro);
+            RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::SinglePlayerPause);
         }
         return;
     }
@@ -3060,16 +3082,24 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         "ID_RU_SKIP_INTRO",
         "ID_RU_SKIP_INTRO_HELP");
 
-    if (!impulseRef || !impulseIface || !skipIntroRef || !skipIntroIface) {
+    void* spPauseRef = CloneWidgetRef(templateSelectorRef, "ru_single_player_pause");
+    void* spPauseIface = CreateSelectorListInterfaceData(
+        tmplListIface,
+        fallbackIfaceFlags,
+        "ID_RU_SP_PAUSE",
+        "ID_RU_SP_PAUSE_HELP");
+
+    if (!impulseRef || !impulseIface || !skipIntroRef || !skipIntroIface || !spPauseRef || !spPauseIface) {
         return;
     }
 
     AcquireSRWLockExclusive(&g_uiLock);
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::ImpulseTriggers)] = impulseIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::SkipIntro)]       = skipIntroIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::ImpulseTriggers)]   = impulseIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::SkipIntro)]         = skipIntroIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::SinglePlayerPause)] = spPauseIface;
     ReleaseSRWLockExclusive(&g_uiLock);
 
-    // Insert both custom rows immediately before reset_to_default
+    // Insert custom rows immediately before reset_to_default
     auto insertPos = menuItemLinks.end();
     for (auto it = menuItemLinks.begin(); it != menuItemLinks.end(); ++it) {
         if (it->target == resetRowRef) {
@@ -3089,10 +3119,17 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         kLink_MenuItems,
         0,
     };
+    const fb::LinkConnection spPauseMenuLink{
+        reinterpret_cast<fb::DataContainer*>(subMenuObj),
+        static_cast<fb::DataContainer*>(spPauseRef),
+        kLink_MenuItems,
+        0,
+    };
+    insertPos = menuItemLinks.insert(insertPos, spPauseMenuLink);
     insertPos = menuItemLinks.insert(insertPos, skipMenuLink);
     menuItemLinks.insert(insertPos, impulseMenuLink);
 
-    // Repack OffsetY = 4.0f + 72.0f * i across all 8 Gameplay rows (<= VisibleButtonCount = 9)
+    // Repack OffsetY = 4.0f + 72.0f * i across all 9 Gameplay rows (== VisibleButtonCount = 9)
     for (size_t i = 0; i < menuItemLinks.size(); ++i) {
         if (menuItemLinks[i].target) {
             const float offsetY = 4.0f + 72.0f * static_cast<float>(i);
@@ -3112,6 +3149,12 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         kLink_Interface,
         0,
     });
+    otherLinks.push_back(fb::LinkConnection{
+        static_cast<fb::DataContainer*>(spPauseRef),
+        static_cast<fb::DataContainer*>(spPauseIface),
+        kLink_Interface,
+        0,
+    });
 
     std::vector<fb::LinkConnection> newLinks;
     newLinks.reserve(menuItemLinks.size() + otherLinks.size());
@@ -3121,10 +3164,12 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
     std::vector<void*> newElems(layerElems, layerElems + elemCount);
     newElems.push_back(impulseRef);
     newElems.push_back(skipIntroRef);
+    newElems.push_back(spPauseRef);
 
     std::vector<void*> newComps(comps, comps + compCount);
     newComps.push_back(impulseIface);
     newComps.push_back(skipIntroIface);
+    newComps.push_back(spPauseIface);
 
     std::vector<fb::PropertyConnection> newProps;
     newProps.reserve(propCount + menuItemLinks.size() * 2);
@@ -3151,7 +3196,7 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
     WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, AllocFbArray(newLinks.data(), newLinks.size()));
     WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, AllocFbArray(newProps.data(), newProps.size()));
 
-    log::Info("SettingsMenuMod: added Impulse Triggers & Skip Intro to GAME settings (%zu rows).", menuItemLinks.size());
+    log::Info("SettingsMenuMod: added Impulse Triggers, Skip Intro & Pause in Single-Player to GAME settings (%zu rows).", menuItemLinks.size());
 }
 
 // ============================================================================
