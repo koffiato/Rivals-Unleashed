@@ -46,7 +46,6 @@ constexpr uintptr_t kAddrProfileOptionsSaveSettings = 0x1402A7730ULL; // .pdata 
 constexpr uintptr_t kAddrProfileOptionsMgrGlobal    = 0x141D043A8ULL; // ProfileOptionsManager*
 
 // Direct Frostbite helpers
-constexpr uintptr_t kAddrFbStringSet                = 0x1401279D0ULL; // void(void* fbStr, const char* cstr, uint32_t len)
 constexpr uintptr_t kAddrNotifyPropertyChanged      = 0x140150CB0ULL; // void(void* propWriter, uint8_t flag)
 constexpr uintptr_t kAddrEntityFireEvent            = 0x140240550ULL; // void(void* ent, void* bus, const void* data, uint32_t evId)
 constexpr uintptr_t kAddrCategoryGetBool            = 0x1402A13E0ULL; // bool(void* cat, const char* uniqueId)
@@ -185,8 +184,6 @@ constexpr fb::s32 kProp_PositionOffset        = static_cast<fb::s32>(0xE88D5991u
 constexpr fb::s32 kProp_Flash                 = static_cast<fb::s32>(0x0C579195u);
 constexpr fb::s32 kProp_Alpha                 = static_cast<fb::s32>(0x0C426471u);
 constexpr fb::s32 kProp_WidgetAlpha           = static_cast<fb::s32>(0x85D3829Du);
-constexpr fb::s32 kProp_Label                 = static_cast<fb::s32>(0x0D000763u);
-constexpr fb::s32 kProp_String                = static_cast<fb::s32>(0xC5E4E950u);
 constexpr fb::s32 kProp_Value                 = static_cast<fb::s32>(0x0D6EF36Eu);
 constexpr fb::s32 kProp_EnumDisplayString     = static_cast<fb::s32>(0x80CB5A51u);
 constexpr fb::s32 kProp_MenuModified          = static_cast<fb::s32>(0x2EFA2B77u);
@@ -569,7 +566,6 @@ void WriteFieldSafe(uintptr_t fieldAddr, const T& value) {
 using FnGetStringById          = void(__fastcall*)(const char*, char*, uint32_t);
 using FnLocMgrGetStringVt17    = void(__fastcall*)(void*, const char*, char*, uint32_t);
 using FnSaveSettings           = bool(__fastcall*)(void*);
-using FnFbStringSet            = void(__fastcall*)(void*, const char*, uint32_t);
 using FnNotifyPropChanged      = void(__fastcall*)(void*, uint8_t);
 using FnEntityFireEvent        = void(__fastcall*)(void*, void*, const void*, uint32_t);
 using FnCategoryGetBool        = bool(__fastcall*)(void*, const char*);
@@ -861,30 +857,6 @@ void WritePropertyWriterFloatSeh(uintptr_t propWriterFieldAddr, float value) noe
         }
         *reinterpret_cast<uintptr_t*>(pw) = hdr | uintptr_t{3};
         *reinterpret_cast<float*>(storage) = value;
-        const auto notifyFn = reinterpret_cast<FnNotifyPropChanged>(kAddrNotifyPropertyChanged);
-        notifyFn(reinterpret_cast<void*>(pw), static_cast<uint8_t>((~hdr) & uintptr_t{1}));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return;
-    }
-}
-
-void WritePropertyWriterStringSeh(uintptr_t propWriterFieldAddr, const char* text) noexcept {
-    if (!text) {
-        return;
-    }
-    __try {
-        const uintptr_t pw = *reinterpret_cast<const uintptr_t*>(propWriterFieldAddr);
-        if (!IsPlausibleAddr(pw)) {
-            return;
-        }
-        const uintptr_t hdr = *reinterpret_cast<const uintptr_t*>(pw);
-        const uintptr_t storage = hdr & ~uintptr_t{3};
-        if (!IsPlausibleAddr(storage)) {
-            return;
-        }
-        *reinterpret_cast<uintptr_t*>(pw) = hdr | uintptr_t{3};
-        const auto strSetFn = reinterpret_cast<FnFbStringSet>(kAddrFbStringSet);
-        strSetFn(reinterpret_cast<void*>(storage), text, static_cast<uint32_t>(std::strlen(text)));
         const auto notifyFn = reinterpret_cast<FnNotifyPropChanged>(kAddrNotifyPropertyChanged);
         notifyFn(reinterpret_cast<void*>(pw), static_cast<uint8_t>((~hdr) & uintptr_t{1}));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1371,17 +1343,6 @@ void SyncResScaleSliderWidgetVisuals(void* sliderWidget, int scalePercent) noexc
     }
     const auto wAddr = reinterpret_cast<uintptr_t>(sliderWidget);
     WritePropertyWriterFloatSeh(wAddr + 0x1C8, norm);
-
-    char baseTitle[96]{};
-    LocalizeSidToBuffer("ID_RU_RESOLUTION_SCALE", baseTitle, sizeof(baseTitle));
-    char focusedLabel[128]{};
-    std::snprintf(
-        focusedLabel,
-        sizeof(focusedLabel),
-        "%s (%d%%)",
-        baseTitle[0] != '\0' ? baseTitle : "Resolution Scale",
-        ClampResolutionScaleStep(scalePercent));
-    WritePropertyWriterStringSeh(wAddr + 0x1D0, focusedLabel);
 }
 
 bool IsCustomMasterVolSliderWidgetSeh(const void* sliderWidget, uintptr_t* outIfaceData = nullptr) noexcept {
@@ -2612,7 +2573,7 @@ void PatchAmbientOcclusionFourthTier(void* aoOptionEnumAsset) noexcept {
 }
 
 // Clones UI/Menu/UIMenuSliderButton so unfocused Obj[9] displays "50%".."150%" (BarValue + 0.5 -> Percent)
-// and unfocused Obj[8] displays "Resolution Scale" while focused Obj[10] displays "Resolution Scale (100%)".
+// while both unfocused Obj[8] and focused Obj[10] natively display localized "Resolution Scale".
 void* BuildResolutionScaleSliderBlueprint(const void* origSliderBp) noexcept {
     const auto bpAddr = reinterpret_cast<uintptr_t>(origSliderBp);
     uintptr_t origSliderObj = 0;
@@ -2626,19 +2587,16 @@ void* BuildResolutionScaleSliderBlueprint(const void* origSliderBp) noexcept {
     const size_t eventCount = ReadFbArraySpan<EventConnection>(bpAddr + 0x38, origEvents);
     void* const* origComps = nullptr;
     const size_t compCount = ReadFbArraySpan<void*>(origSliderObj + 0x30, origComps);
-    void* const* origLayers = nullptr;
-    const size_t layerCount = ReadFbArraySpan<void*>(origSliderObj + 0x20, origLayers);
 
-    if (propCount == 0 || !origProps || compCount == 0 || !origComps || layerCount == 0 || !origLayers) {
+    if (propCount == 0 || !origProps || compCount == 0 || !origComps) {
         return nullptr;
     }
 
-    // Identify Obj[16:FloatEntityData], Obj[19:MathOpEntityData], Obj[25:UIUnitLocalizationEntityData],
-    // Obj[8:Idle label], and Obj[24:Idle layer] via exact PropertyConnections in UIMenuSliderButton.
+    // Identify Obj[16:FloatEntityData], Obj[19:MathOpEntityData], and Obj[25:UIUnitLocalizationEntityData]
+    // via exact PropertyConnections in UIMenuSliderButton.
     const void* origMathOp  = nullptr;
     const void* origFloat   = nullptr;
     const void* origUnitLoc = nullptr;
-    const void* origIdleLayer = nullptr;
     for (size_t i = 0; i < propCount; ++i) {
         const auto& pc = origProps[i];
         if (pc.sourceFieldId == static_cast<fb::s32>(0xBC98A45Fu) &&
@@ -2647,9 +2605,6 @@ void* BuildResolutionScaleSliderBlueprint(const void* origSliderBp) noexcept {
         } else if (pc.sourceFieldId == kProp_Value &&
                    pc.targetFieldId == static_cast<fb::s32>(0x0B87D373u)) {
             origFloat = pc.source;
-        } else if (pc.sourceFieldId == static_cast<fb::s32>(0x0B87DF4Bu) &&
-                   pc.targetFieldId == static_cast<fb::s32>(0x35BC69ABu)) {
-            origIdleLayer = pc.target;
         }
     }
     for (size_t i = 0; i < propCount; ++i) {
@@ -2686,55 +2641,6 @@ void* BuildResolutionScaleSliderBlueprint(const void* origSliderBp) noexcept {
     *reinterpret_cast<int32_t*>(reinterpret_cast<uintptr_t>(clonedUnitLoc) + 0x20) = 11; // LocalizationUnits_Percent
     *reinterpret_cast<int32_t*>(reinterpret_cast<uintptr_t>(clonedUnitLoc) + 0x24) = 0;  // Precision = 0
 
-    // Clone Idle layer + Idle label (Obj[8]) so unfocused left text stays "Resolution Scale"
-    // while focused Selected label (Obj[10]) displays live "Resolution Scale (100%)".
-    const void* origIdleLabel = nullptr;
-    void* clonedIdleLabel = nullptr;
-    void* clonedIdleLayer = nullptr;
-    if (origIdleLayer) {
-        void* const* idleElems = nullptr;
-        const size_t idleElemCount = ReadFbArraySpan<void*>(reinterpret_cast<uintptr_t>(origIdleLayer) + 0x20, idleElems);
-        for (size_t i = 0; i < propCount && !origIdleLabel; ++i) {
-            if (origProps[i].source == reinterpret_cast<const void*>(origSliderObj) &&
-                origProps[i].sourceFieldId == kProp_Label &&
-                origProps[i].targetFieldId == kProp_String) {
-                for (size_t j = 0; j < idleElemCount; ++j) {
-                    if (idleElems[j] == origProps[i].target) {
-                        origIdleLabel = idleElems[j];
-                        break;
-                    }
-                }
-            }
-        }
-        if (origIdleLabel && idleElemCount > 0) {
-            clonedIdleLabel = CloneDataContainer(origIdleLabel, 0x130);
-            clonedIdleLayer = CloneDataContainer(origIdleLayer, 0x68);
-            if (clonedIdleLabel && clonedIdleLayer) {
-                *reinterpret_cast<const char**>(reinterpret_cast<uintptr_t>(clonedIdleLabel) + 0x120) =
-                    "Resolution Scale";
-                std::vector<void*> newIdleElems(idleElems, idleElems + idleElemCount);
-                for (void*& elem : newIdleElems) {
-                    if (elem == origIdleLabel) {
-                        elem = clonedIdleLabel;
-                    }
-                }
-                *reinterpret_cast<void***>(reinterpret_cast<uintptr_t>(clonedIdleLayer) + 0x20) =
-                    AllocFbArray(newIdleElems.data(), newIdleElems.size());
-            }
-        }
-    }
-
-    if (clonedIdleLayer) {
-        std::vector<void*> newLayers(origLayers, origLayers + layerCount);
-        for (void*& lyr : newLayers) {
-            if (lyr == origIdleLayer) {
-                lyr = clonedIdleLayer;
-            }
-        }
-        *reinterpret_cast<void***>(reinterpret_cast<uintptr_t>(clonedSliderObj) + 0x20) =
-            AllocFbArray(newLayers.data(), newLayers.size());
-    }
-
     std::vector<void*> newComps(origComps, origComps + compCount);
     for (void*& comp : newComps) {
         if (comp == origFloat) {
@@ -2762,27 +2668,13 @@ void* BuildResolutionScaleSliderBlueprint(const void* origSliderBp) noexcept {
         if (raw == origUnitLoc) {
             return static_cast<fb::DataContainer*>(clonedUnitLoc);
         }
-        if (clonedIdleLayer && raw == origIdleLayer) {
-            return static_cast<fb::DataContainer*>(clonedIdleLayer);
-        }
-        if (clonedIdleLabel && raw == origIdleLabel) {
-            return static_cast<fb::DataContainer*>(clonedIdleLabel);
-        }
         return p;
     };
 
     std::vector<fb::PropertyConnection> newProps;
     newProps.reserve(propCount);
     for (size_t i = 0; i < propCount; ++i) {
-        const auto& pc = origProps[i];
-        // Omit Label -> IdleLabel connection so IdleLabel displays static "Resolution Scale"
-        if (clonedIdleLabel &&
-            pc.source == reinterpret_cast<const void*>(origSliderObj) &&
-            pc.sourceFieldId == kProp_Label &&
-            pc.target == origIdleLabel) {
-            continue;
-        }
-        fb::PropertyConnection copy = pc;
+        fb::PropertyConnection copy = origProps[i];
         copy.source = remapObj(copy.source);
         copy.target = remapObj(copy.target);
         newProps.push_back(copy);
