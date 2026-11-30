@@ -298,6 +298,7 @@ std::atomic<bool> g_pausedByUs{false};
 // Audio ref-count tracking (main thread only, always restored symmetrically)
 bool      g_audioPausedRoot = false;
 uintptr_t g_audioPausedMixMgr = 0;
+uintptr_t g_audioPausedTableAddr = 0;
 uintptr_t g_audioPausedExcluded[3]{};
 size_t    g_audioPausedExcludedCount = 0;
 
@@ -680,6 +681,7 @@ void PauseWorldAudio() noexcept {
 
     g_audioPausedRoot          = true;
     g_audioPausedMixMgr        = mixMgrAddr;
+    g_audioPausedTableAddr     = tableInfo.tableAddr;
     g_audioPausedExcludedCount = 0;
 
     for (size_t i = 0; i < excludedCount; ++i) {
@@ -693,8 +695,9 @@ void RestoreWorldAudio() noexcept {
         return;
     }
 
-    const uintptr_t savedMixMgr = g_audioPausedMixMgr;
-    const size_t    savedCount  = g_audioPausedExcludedCount;
+    const uintptr_t savedMixMgr    = g_audioPausedMixMgr;
+    const uintptr_t savedTableAddr = g_audioPausedTableAddr;
+    const size_t    savedCount     = g_audioPausedExcludedCount;
     uintptr_t       savedGroups[3]{};
     for (size_t i = 0; i < savedCount && i < 3u; ++i) {
         savedGroups[i] = g_audioPausedExcluded[i];
@@ -704,6 +707,7 @@ void RestoreWorldAudio() noexcept {
     // Clear tracking immediately so a bailout can never double-decrement ref-counts
     g_audioPausedRoot          = false;
     g_audioPausedMixMgr        = 0;
+    g_audioPausedTableAddr     = 0;
     g_audioPausedExcludedCount = 0;
 
     uintptr_t soundSysAddr = 0;
@@ -718,7 +722,15 @@ void RestoreWorldAudio() noexcept {
     SoundSystemLockGuard lock(soundSysAddr);
 
     MixTableInfo tableInfo{};
-    if (!ReadMixTableInfoSeh(mixMgrAddr, tableInfo)) {
+    if (!ReadMixTableInfoSeh(mixMgrAddr, tableInfo) || tableInfo.tableAddr != savedTableAddr) {
+        return;
+    }
+
+    // Verify the global root pause ref-count is still positive BEFORE restoring any excluded
+    // child group so an in-place mixer reset (rootRefCount == 0) can never leave UI/HUD,
+    // UI_FullScreen, or Music incremented to +1 (permanently muted).
+    int32_t rootRefCount = 0;
+    if (!ReadRootPauseRefCountSeh(tableInfo, rootRefCount) || rootRefCount <= 0) {
         return;
     }
 
@@ -727,17 +739,14 @@ void RestoreWorldAudio() noexcept {
 
     // Exact inverse order:
     // 1. Re-increment each cached excluded group (+1) if still live in MixManager's table
-    // 2. Decrement global root (-1) only if root ref-count is still positive
+    // 2. Decrement global root (-1)
     for (size_t i = 0; i < savedCount && i < 3u; ++i) {
         if (IsMixGroupPresentInTableSeh(tableInfo, savedGroups[i])) {
             mixSetPaused(mixMgr, reinterpret_cast<void*>(savedGroups[i]), true);
         }
     }
 
-    int32_t rootRefCount = 0;
-    if (ReadRootPauseRefCountSeh(tableInfo, rootRefCount) && rootRefCount > 0) {
-        mixSetPaused(mixMgr, nullptr, false);
-    }
+    mixSetPaused(mixMgr, nullptr, false);
 }
 
 // ============================================================================
@@ -1128,14 +1137,14 @@ bool StepIntDeltaStateSeh(
 
         const uintptr_t propHandle = *reinterpret_cast<const uintptr_t*>(entityAddr + kOffDeltaOutProp);
         if (IsValidUserPtr(propHandle)) {
-            const uintptr_t raw = *reinterpret_cast<const uintptr_t*>(propHandle);
-            *reinterpret_cast<uintptr_t*>(propHandle) = raw | 3ULL;
+            const uintptr_t raw     = *reinterpret_cast<const uintptr_t*>(propHandle);
             const uintptr_t dstAddr = raw & ~3ULL;
             if (IsValidUserPtr(dstAddr)) {
-                *reinterpret_cast<int32_t*>(dstAddr) = delta;
+                *reinterpret_cast<uintptr_t*>(propHandle) = raw | 3ULL;
+                *reinterpret_cast<int32_t*>(dstAddr)      = delta;
+                outPropHandle = propHandle;
+                outNotify     = (((~raw) & 1ULL) != 0ULL);
             }
-            outPropHandle = propHandle;
-            outNotify     = (((~raw) & 1ULL) != 0ULL);
         }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1232,14 +1241,14 @@ bool StepFloatDeltaStateSeh(
 
         const uintptr_t propHandle = *reinterpret_cast<const uintptr_t*>(entityAddr + kOffDeltaOutProp);
         if (IsValidUserPtr(propHandle)) {
-            const uintptr_t raw = *reinterpret_cast<const uintptr_t*>(propHandle);
-            *reinterpret_cast<uintptr_t*>(propHandle) = raw | 3ULL;
+            const uintptr_t raw     = *reinterpret_cast<const uintptr_t*>(propHandle);
             const uintptr_t dstAddr = raw & ~3ULL;
             if (IsValidUserPtr(dstAddr)) {
-                *reinterpret_cast<float*>(dstAddr) = delta;
+                *reinterpret_cast<uintptr_t*>(propHandle) = raw | 3ULL;
+                *reinterpret_cast<float*>(dstAddr)        = delta;
+                outPropHandle = propHandle;
+                outNotify     = (((~raw) & 1ULL) != 0ULL);
             }
-            outPropHandle = propHandle;
-            outNotify     = (((~raw) & 1ULL) != 0ULL);
         }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
