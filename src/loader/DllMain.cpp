@@ -21,6 +21,7 @@
 #include "interpolation/VehicleInterpolation.h"
 #include "interpolation/WeaponInterpolation.h"
 #include "interpolation/WheelAndFxInterpolation.h"
+#include "ui/SettingsMenuMod.h"
 
 #include <windows.h>
 #include <MinHook.h>
@@ -76,7 +77,7 @@ void InitializeAllSubsystems() {
 
     const Config& cfg = Config::Get();
     log::Info(
-        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Borderless=%d, HighDPI=%d, Keyboard=%d, ImpulseTriggers=%d, SkipPopups=%d, SkipIntro=%d, SkippableIntro=%d, FastLoad=%d, Watchdog=%d",
+        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Borderless=%d, WinMode=%d, AA=%d, ResScale=%d, HighDPI=%d, Keyboard=%d, ImpulseTriggers=%d, SkipPopups=%d, SkipIntro=%d, SkippableIntro=%d, FastLoad=%d, Watchdog=%d",
         GetBuildTargetName(),
         cfg.maxFps,
         cfg.vsync,
@@ -86,6 +87,9 @@ void InitializeAllSubsystems() {
         cfg.fixDriverAnimation ? 1 : 0,
         cfg.fixEngineAudio ? 1 : 0,
         cfg.borderlessFullscreen ? 1 : 0,
+        static_cast<int>(cfg.windowMode),
+        static_cast<int>(cfg.antiAliasing),
+        cfg.resolutionScale,
         cfg.fixHighDpiScaling ? 1 : 0,
         cfg.fixKeyboardInput ? 1 : 0,
         cfg.enableImpulseTriggers ? 1 : 0,
@@ -99,6 +103,7 @@ void InitializeAllSubsystems() {
     display::InstallDisplayAndInputHooks();
     engine::InstallSettingsManagerSync();
     fb_patch::InstallBlueprintPatcher();
+    ui::InstallSettingsMenuMod();
     pathfinding::InstallPathfindingFix();
     gameplay::InstallIntroSkipFixes(cfg.skipIntro, cfg.skippableIntro);
     gameplay::InstallLoadingFixes(cfg.fastLoading);
@@ -168,6 +173,9 @@ void OnProcessAttach(HINSTANCE hinstDLL) {
     if (!iniFound && !dllDir.empty() && dllDir != exeDir) {
         iniPath = dllDir / L"RivalsUnleashed.ini";
         iniFound = Config::Load(iniPath);
+    }
+    if (!iniFound && !exeDir.empty()) {
+        Config::SetIniPath(exeDir / L"RivalsUnleashed.ini");
     }
 
     const Config& cfg = Config::Get();

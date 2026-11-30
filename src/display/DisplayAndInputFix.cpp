@@ -9,14 +9,19 @@
 #include "core/EngineSettings.h"
 #include "core/HangDebugger.h"
 #include "core/Logger.h"
+#include "core/Memory.h"
+#include "frostbite/Types.h"
 
 #include <windows.h>
 #include <dxgi.h>
 #include <dinput.h>
 #include <MinHook.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <mutex>
 
 namespace ru::display {
@@ -91,8 +96,23 @@ void ApplyDpiFixInternal(bool allowLoadLibrary) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Borderless Fullscreen & DXGI Alt-Tab Crash Protection
+// 2. Live 3-Way Window Mode (Windowed / Borderless / Fullscreen) & DXGI Hooks
 // ---------------------------------------------------------------------------
+
+constexpr uintptr_t kExeImageBase               = 0x140000000ULL;
+constexpr uintptr_t kPrimaryWindowHwndGlobalPtr = 0x1419F6108ULL;
+constexpr uintptr_t kProfileOptionsMgrGlobalPtr = 0x141D043A8ULL;
+constexpr uintptr_t kSettingsManagerSingleton   = 0x141CACD28ULL;
+constexpr uintptr_t kAddrSettingsGetContainer   = 0x14016FAC0ULL;
+constexpr uintptr_t kClassInfoDxDisplaySettings = 0x141F8A060ULL;
+
+constexpr uintptr_t kAddrProfileOptionGetFloat    = 0x1402A15B0ULL;
+constexpr uintptr_t kAddrProfileOptionGetFloatEnd = 0x1402A166CULL;
+
+// Vanilla Display Apply / Revert windowed MoveWindow helper (0x14098E650..0x14098E702):
+// Called at 0x14098976D when GstRender["FullscreenEnabled"] == 0, executing MoveWindow(hwnd, 0, 0, outerW, outerH, TRUE).
+constexpr uintptr_t kAddrApplyWindowedMove    = 0x14098E650ULL;
+constexpr uintptr_t kAddrApplyWindowedMoveEnd = 0x14098E702ULL;
 
 using CreateDXGIFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
 using CreateSwapChainFn = HRESULT(STDMETHODCALLTYPE*)(
@@ -101,37 +121,160 @@ using PresentFn = HRESULT(STDMETHODCALLTYPE*)(
     IDXGISwapChain*, UINT, UINT);
 using SetFullscreenStateFn = HRESULT(STDMETHODCALLTYPE*)(
     IDXGISwapChain*, BOOL, IDXGIOutput*);
+using ResizeTargetFn = HRESULT(STDMETHODCALLTYPE*)(
+    IDXGISwapChain*, const DXGI_MODE_DESC*);
+using ApplyWindowedMoveFn = void(__fastcall*)(int width, int height);
+using ProfileOptionGetFloatFn = float(__fastcall*)(void* catMap, const char* key, float fallback);
+using SettingsGetContainerFn = void*(__fastcall*)(uintptr_t settingsMgr, const fb::TypeInfo* typeInfo);
 
 CreateDXGIFactoryFn g_origCreateDXGIFactory = nullptr;
 CreateDXGIFactoryFn g_origCreateDXGIFactory1 = nullptr;
 CreateSwapChainFn g_origCreateSwapChain = nullptr;
 PresentFn g_origPresent = nullptr;
 SetFullscreenStateFn g_origSetFullscreenState = nullptr;
+ResizeTargetFn g_origResizeTarget = nullptr;
+ApplyWindowedMoveFn g_origApplyWindowedMove = nullptr;
+
 std::atomic<bool> g_loggedPresentVsync{false};
-std::atomic<bool> g_borderlessWorkerInFlight{false};
+std::atomic<bool> g_windowWorkerInFlight{false};
 std::atomic<ULONGLONG> g_nextWindowStyleCheckTick{0};
+std::atomic<IDXGISwapChain*> g_cachedSwapChain{nullptr};
 std::atomic<uintptr_t> g_cachedSwapChainHwnd{0};
 std::atomic<int> g_cachedBufferWidth{0};
 std::atomic<int> g_cachedBufferHeight{0};
+std::atomic<bool> g_isSwapChainExclusive{false};
+std::atomic<uint32_t> g_desiredWindowedWidth{0};
+std::atomic<uint32_t> g_desiredWindowedHeight{0};
+std::atomic<bool> g_pendingWindowApplyAfterFsExit{false};
+std::atomic<uint32_t> g_fsExitGuardFrames{0};
 
 std::mutex g_dxgiHookMutex;
 bool g_factoryVtableHooked = false;
 bool g_swapChainVtableHooked = false;
+bool g_windowedMoveHooked = false;
 
-struct AsyncBorderlessParams {
+bool VerifyPdataBounds(uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
+    DWORD64 imageBase = 0;
+    const RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(
+        static_cast<DWORD64>(expectedBegin),
+        &imageBase,
+        nullptr);
+    if (!rf || imageBase != kExeImageBase) {
+        return false;
+    }
+    return (imageBase + static_cast<uintptr_t>(rf->BeginAddress)) == expectedBegin &&
+           (imageBase + static_cast<uintptr_t>(rf->EndAddress)) == expectedEnd;
+}
+
+HWND ResolveGameWindowHwnd() noexcept {
+    const HWND cached = reinterpret_cast<HWND>(g_cachedSwapChainHwnd.load(std::memory_order_relaxed));
+    if (cached != nullptr && IsWindow(cached)) {
+        return cached;
+    }
+    if (ru::mem::IsMainExecutableRivalsX64()) {
+        __try {
+            const HWND primary = *reinterpret_cast<HWND const*>(kPrimaryWindowHwndGlobalPtr);
+            if (primary != nullptr && IsWindow(primary)) {
+                return primary;
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    return nullptr;
+}
+
+bool TryReadGstRenderResolutionSeh(uint32_t& outWidth, uint32_t& outHeight) noexcept {
+    outWidth  = 0;
+    outHeight = 0;
+    if (!ru::mem::IsMainExecutableRivalsX64()) {
+        return false;
+    }
+
+    static constexpr uint8_t kSigGetFloat[16] = {
+        0x40, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x48, 0xC7,
+        0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
+    };
+
+    if (!VerifyPdataBounds(kAddrProfileOptionGetFloat, kAddrProfileOptionGetFloatEnd) ||
+        !ru::mem::IsMemoryReadable(kAddrProfileOptionGetFloat, sizeof(kSigGetFloat)) ||
+        std::memcmp(reinterpret_cast<const void*>(kAddrProfileOptionGetFloat), kSigGetFloat, sizeof(kSigGetFloat)) != 0) {
+        return false;
+    }
+
+    __try {
+        const uintptr_t mgr = *reinterpret_cast<const uintptr_t*>(kProfileOptionsMgrGlobalPtr);
+        if (mgr < 0x10000ULL || mgr > 0x00007FFFFFFEFFFFULL) {
+            return false;
+        }
+        // Category 1 = GstRender (mgr + 1*0x60 + 0x10 = mgr + 0x70, verified @ 0x1402A984A & 0x140984337).
+        void* gstRenderMap = reinterpret_cast<void*>(mgr + 0x70ULL);
+        auto getFloat = reinterpret_cast<ProfileOptionGetFloatFn>(kAddrProfileOptionGetFloat);
+        const float w = getFloat(gstRenderMap, "ResolutionWidth", 0.0f);
+        const float h = getFloat(gstRenderMap, "ResolutionHeight", 0.0f);
+        if (std::isfinite(w) && std::isfinite(h) && w >= 320.0f && h >= 200.0f && w <= 16384.0f && h <= 16384.0f) {
+            outWidth  = static_cast<uint32_t>(std::lround(w));
+            outHeight = static_cast<uint32_t>(std::lround(h));
+            return true;
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outWidth  = 0;
+        outHeight = 0;
+        return false;
+    }
+}
+
+bool SyncDxDisplaySettingsResolutionSeh(uint32_t& ioWidth, uint32_t& ioHeight, bool writeTarget) noexcept {
+    if (!ru::mem::IsMainExecutableRivalsX64()) {
+        return false;
+    }
+    __try {
+        const uintptr_t settingsMgr = *reinterpret_cast<const uintptr_t*>(kSettingsManagerSingleton);
+        if (settingsMgr < 0x10000ULL || settingsMgr > 0x00007FFFFFFEFFFFULL) {
+            return false;
+        }
+        auto getContainer = reinterpret_cast<SettingsGetContainerFn>(kAddrSettingsGetContainer);
+        auto* dxDisp = static_cast<uint8_t*>(
+            getContainer(settingsMgr, reinterpret_cast<const fb::TypeInfo*>(kClassInfoDxDisplaySettings)));
+        const auto addr = reinterpret_cast<uintptr_t>(dxDisp);
+        if (addr < 0x10000ULL || addr > 0x00007FFFFFFEFFFFULL) {
+            return false;
+        }
+        // Verified DxDisplaySettings offsets (#209): +0x28 FullscreenHeight, +0x2C FullscreenWidth.
+        auto* fsHeight = reinterpret_cast<uint32_t*>(dxDisp + 0x28ULL);
+        auto* fsWidth  = reinterpret_cast<uint32_t*>(dxDisp + 0x2CULL);
+        if (writeTarget && ioWidth >= 320u && ioHeight >= 200u) {
+            *fsWidth  = ioWidth;
+            *fsHeight = ioHeight;
+            return true;
+        }
+        if (*fsWidth >= 320u && *fsHeight >= 200u && *fsWidth <= 16384u && *fsHeight <= 16384u) {
+            ioWidth  = *fsWidth;
+            ioHeight = *fsHeight;
+            return true;
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+struct AsyncWindowPosParams {
     HWND hwnd;
+    HWND insertAfter;
     LONG_PTR desiredStyle;
     LONG_PTR desiredExStyle;
     int x;
     int y;
     int w;
     int h;
+    UINT swpFlags;
 };
 
-DWORD WINAPI ApplyBorderlessAsyncWorker(LPVOID param) {
-    auto* p = static_cast<AsyncBorderlessParams*>(param);
+DWORD WINAPI ApplyWindowPosAsyncWorker(LPVOID param) {
+    auto* p = static_cast<AsyncWindowPosParams*>(param);
     if (!p) {
-        g_borderlessWorkerInFlight.store(false, std::memory_order_release);
+        g_windowWorkerInFlight.store(false, std::memory_order_release);
         return 0;
     }
 
@@ -148,51 +291,105 @@ DWORD WINAPI ApplyBorderlessAsyncWorker(LPVOID param) {
 
         SetWindowPos(
             p->hwnd,
-            nullptr,
+            p->insertAfter,
             p->x,
             p->y,
             p->w,
             p->h,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS);
+            p->swpFlags | SWP_ASYNCWINDOWPOS);
     }
 
     delete p;
-    g_borderlessWorkerInFlight.store(false, std::memory_order_release);
+    g_windowWorkerInFlight.store(false, std::memory_order_release);
     return 0;
 }
 
-void ApplyBorderlessWindow(HWND hwnd, int width, int height, IDXGIOutput* pTarget) {
-    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
-        return;
-    }
+void DispatchWindowStyleAndPos(
+    HWND hwnd,
+    HWND insertAfter,
+    LONG_PTR desiredStyle,
+    LONG_PTR desiredExStyle,
+    int x,
+    int y,
+    int w,
+    int h,
+    UINT swpFlags) {
+    const LONG_PTR curStyle   = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    const LONG_PTR curExStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
 
-    RECT monRect{};
+    const DWORD ownerTid = GetWindowThreadProcessId(hwnd, nullptr);
+    if (ownerTid == GetCurrentThreadId()) {
+        if (curStyle != desiredStyle) {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, desiredStyle);
+        }
+        if (curExStyle != desiredExStyle) {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desiredExStyle);
+        }
+        SetWindowPos(hwnd, insertAfter, x, y, w, h, swpFlags);
+    } else {
+        // Never send synchronous cross-thread WM_STYLECHANGED / WM_NCCALCSIZE / WM_SIZE from a DXGI
+        // render thread while WinMain may be waiting on an engine/render lock during level transitions!
+        bool expected = false;
+        if (!g_windowWorkerInFlight.compare_exchange_strong(
+                expected, true, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            return;
+        }
+        auto* asyncParams = new AsyncWindowPosParams{
+            hwnd,
+            insertAfter,
+            desiredStyle,
+            desiredExStyle,
+            x,
+            y,
+            w,
+            h,
+            swpFlags,
+        };
+        if (!QueueUserWorkItem(&ApplyWindowPosAsyncWorker, asyncParams, WT_EXECUTEDEFAULT)) {
+            delete asyncParams;
+            g_windowWorkerInFlight.store(false, std::memory_order_release);
+            SetWindowPos(hwnd, insertAfter, x, y, w, h, swpFlags | SWP_ASYNCWINDOWPOS);
+        }
+    }
+}
+
+void GetMonitorBoundsForWindow(HWND hwnd, IDXGIOutput* pTarget, RECT& outMonRect, RECT& outWorkRect) noexcept {
     bool haveRect = false;
 
     if (pTarget) {
         DXGI_OUTPUT_DESC outDesc{};
         if (SUCCEEDED(pTarget->GetDesc(&outDesc))) {
-            monRect = outDesc.DesktopCoordinates;
-            haveRect = true;
+            outMonRect  = outDesc.DesktopCoordinates;
+            outWorkRect = outDesc.DesktopCoordinates;
+            haveRect    = true;
         }
     }
 
-    if (!haveRect) {
-        HMONITOR hMon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (hMon && GetMonitorInfoW(hMon, &mi)) {
-            monRect = mi.rcMonitor;
-            haveRect = true;
+    HMONITOR hMon = (hwnd && IsWindow(hwnd))
+                        ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                        : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+        if (!haveRect) {
+            outMonRect = mi.rcMonitor;
+            haveRect   = true;
         }
+        outWorkRect = mi.rcWork;
+    } else if (!haveRect) {
+        outMonRect  = RECT{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
+        outWorkRect = outMonRect;
+    }
+}
+
+void ApplyBorderlessWindow(HWND hwnd, int width, int height, IDXGIOutput* pTarget, bool forceApply = false) {
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
+        return;
     }
 
-    if (!haveRect) {
-        monRect.left = 0;
-        monRect.top = 0;
-        monRect.right = GetSystemMetrics(SM_CXSCREEN);
-        monRect.bottom = GetSystemMetrics(SM_CYSCREEN);
-    }
+    RECT monRect{};
+    RECT workRect{};
+    GetMonitorBoundsForWindow(hwnd, pTarget, monRect, workRect);
 
     const int monW = monRect.right - monRect.left;
     const int monH = monRect.bottom - monRect.top;
@@ -205,7 +402,7 @@ void ApplyBorderlessWindow(HWND hwnd, int width, int height, IDXGIOutput* pTarge
     LONG_PTR desiredStyle = curStyle;
     // Strip only frame/border bits (preserve WS_SYSMENU / WS_MINIMIZEBOX / existing WS_VISIBLE state
     // so Alt+Tab, taskbar minimize, and native Frostbite -Window.BordersEnable 0 stay no-ops).
-    desiredStyle &= ~static_cast<LONG_PTR>(WS_CAPTION | WS_THICKFRAME);
+    desiredStyle &= ~static_cast<LONG_PTR>(WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX);
     if ((desiredStyle & static_cast<LONG_PTR>(WS_POPUP)) == 0) {
         desiredStyle |= static_cast<LONG_PTR>(WS_POPUP);
     }
@@ -213,11 +410,12 @@ void ApplyBorderlessWindow(HWND hwnd, int width, int height, IDXGIOutput* pTarge
     const LONG_PTR curExStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     LONG_PTR desiredExStyle = curExStyle;
     desiredExStyle &= ~static_cast<LONG_PTR>(
-        WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+        WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_TOPMOST);
 
     RECT curRect{};
     const bool haveCurRect = (GetWindowRect(hwnd, &curRect) != FALSE);
-    if (haveCurRect &&
+    if (!forceApply &&
+        haveCurRect &&
         curStyle == desiredStyle &&
         curExStyle == desiredExStyle &&
         curRect.left == monRect.left &&
@@ -227,102 +425,274 @@ void ApplyBorderlessWindow(HWND hwnd, int width, int height, IDXGIOutput* pTarge
         return;
     }
 
-    const DWORD ownerTid = GetWindowThreadProcessId(hwnd, nullptr);
-    if (ownerTid == GetCurrentThreadId()) {
-        if (curStyle != desiredStyle) {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, desiredStyle);
-        }
-        if (curExStyle != desiredExStyle) {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desiredExStyle);
-        }
-        SetWindowPos(
-            hwnd,
-            nullptr,
-            monRect.left,
-            monRect.top,
-            targetW,
-            targetH,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    } else {
-        // Never send synchronous cross-thread WM_STYLECHANGED / WM_NCCALCSIZE / WM_SIZE from a DXGI
-        // render thread while WinMain may be waiting on an engine/render lock during level transitions!
-        bool expected = false;
-        if (!g_borderlessWorkerInFlight.compare_exchange_strong(
-                expected, true, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-            return;
-        }
-        auto* asyncParams = new AsyncBorderlessParams{
-            hwnd,
-            desiredStyle,
-            desiredExStyle,
-            monRect.left,
-            monRect.top,
-            targetW,
-            targetH,
-        };
-        if (!QueueUserWorkItem(&ApplyBorderlessAsyncWorker, asyncParams, WT_EXECUTEDEFAULT)) {
-            delete asyncParams;
-            g_borderlessWorkerInFlight.store(false, std::memory_order_release);
-            SetWindowPos(
-                hwnd,
-                nullptr,
-                monRect.left,
-                monRect.top,
-                targetW,
-                targetH,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
-        }
-    }
+    DispatchWindowStyleAndPos(
+        hwnd,
+        HWND_NOTOPMOST,
+        desiredStyle,
+        desiredExStyle,
+        monRect.left,
+        monRect.top,
+        targetW,
+        targetH,
+        SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
 
     ru::log::Debug("Display: Applied borderless window rect (%ld,%ld %dx%d) for requested %dx%d.",
                    monRect.left, monRect.top, targetW, targetH, width, height);
+}
+
+void ApplyWindowedMode(HWND hwnd, int clientWidth, int clientHeight, bool forceApply = false) {
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
+        return;
+    }
+
+    RECT monRect{};
+    RECT workRect{};
+    GetMonitorBoundsForWindow(hwnd, nullptr, monRect, workRect);
+
+    const int monW = monRect.right - monRect.left;
+    const int monH = monRect.bottom - monRect.top;
+    const int reqW = (clientWidth >= 320) ? clientWidth : ((monW > 0) ? monW : 1280);
+    const int reqH = (clientHeight >= 200) ? clientHeight : ((monH > 0) ? monH : 720);
+
+    const LONG_PTR curStyle = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    LONG_PTR desiredStyle = (curStyle & ~static_cast<LONG_PTR>(WS_POPUP)) |
+                            static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW | WS_VISIBLE);
+
+    const LONG_PTR curExStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    LONG_PTR desiredExStyle = (curExStyle | static_cast<LONG_PTR>(WS_EX_WINDOWEDGE)) &
+                              ~static_cast<LONG_PTR>(WS_EX_TOPMOST);
+
+    RECT adjRect{0, 0, reqW, reqH};
+    AdjustWindowRectEx(
+        &adjRect,
+        static_cast<DWORD>(desiredStyle),
+        FALSE,
+        static_cast<DWORD>(desiredExStyle));
+    const int outerW = adjRect.right - adjRect.left;
+    const int outerH = adjRect.bottom - adjRect.top;
+
+    const int workW = workRect.right - workRect.left;
+    const int workH = workRect.bottom - workRect.top;
+    const int posX = (workW > outerW) ? (workRect.left + (workW - outerW) / 2) : workRect.left;
+    const int posY = (workH > outerH) ? (workRect.top + (workH - outerH) / 2) : workRect.top;
+
+    RECT curClient{};
+    const bool haveCurClient = (GetClientRect(hwnd, &curClient) != FALSE);
+    if (!forceApply &&
+        haveCurClient &&
+        curStyle == desiredStyle &&
+        curExStyle == desiredExStyle &&
+        (curClient.right - curClient.left) == reqW &&
+        (curClient.bottom - curClient.top) == reqH) {
+        return;
+    }
+
+    DispatchWindowStyleAndPos(
+        hwnd,
+        HWND_NOTOPMOST,
+        desiredStyle,
+        desiredExStyle,
+        posX,
+        posY,
+        outerW,
+        outerH,
+        SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+
+    ru::log::Info("Display: Applied centered Windowed mode (%dx%d client, outer %dx%d at %d,%d).",
+                  reqW, reqH, outerW, outerH, posX, posY);
+}
+
+void __fastcall Hooked_ApplyWindowedMove(int width, int height) {
+    const WindowMode mode = ru::Config::Get().windowMode;
+    const HWND hwnd = ResolveGameWindowHwnd();
+
+    if (mode == WindowMode::Borderless) {
+        // Prevent Display Apply / 15s Revert (0x14098976D -> 0x14098E650) from shrinking the
+        // borderless window to MoveWindow(0, 0, resW, resH) when FullscreenEnabled == 0.
+        if (hwnd) {
+            ApplyBorderlessWindow(hwnd, width, height, nullptr, false);
+        }
+        ru::log::Debug("Display: Blocked vanilla MoveWindow(%d, %d) in Borderless mode.", width, height);
+        return;
+    }
+
+    if (mode == WindowMode::Windowed && hwnd) {
+        ApplyWindowedMode(hwnd, width, height, true);
+        return;
+    }
+
+    if (g_origApplyWindowedMove) {
+        g_origApplyWindowedMove(width, height);
+    }
 }
 
 HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
     IDXGISwapChain* pSwapChain,
     BOOL Fullscreen,
     IDXGIOutput* pTarget) {
-    if (ru::Config::Get().borderlessFullscreen && Fullscreen) {
-        // Immediately synchronize Frostbite's WindowSettings / DxDisplaySettings / GameRenderSettings
-        // back to native borderless windowed so Frostbite does not retry exclusive fullscreen, and keep
-        // DXGI's real swapchain state honestly windowed (NEVER spoof IDXGISwapChain::GetFullscreenState,
-        // which deadlocks dxgi.dll / IGO64.dll / amdxx64.dll foreground presentation!).
-        const HRESULT hr = g_origSetFullscreenState(pSwapChain, FALSE, nullptr);
+    if (pSwapChain) {
+        g_cachedSwapChain.store(pSwapChain, std::memory_order_relaxed);
+    }
+
+    const WindowMode mode = ru::Config::Get().windowMode;
+    if (mode == WindowMode::Fullscreen) {
         DXGI_SWAP_CHAIN_DESC sd{};
-        if (pSwapChain && SUCCEEDED(pSwapChain->GetDesc(&sd))) {
+        if (pSwapChain && SUCCEEDED(pSwapChain->GetDesc(&sd)) && sd.OutputWindow) {
+            g_cachedSwapChainHwnd.store(reinterpret_cast<uintptr_t>(sd.OutputWindow), std::memory_order_relaxed);
+            g_cachedBufferWidth.store(static_cast<int>(sd.BufferDesc.Width), std::memory_order_relaxed);
+            g_cachedBufferHeight.store(static_cast<int>(sd.BufferDesc.Height), std::memory_order_relaxed);
+        }
+        const HRESULT hr = g_origSetFullscreenState(pSwapChain, Fullscreen, pTarget);
+        if (SUCCEEDED(hr)) {
+            g_isSwapChainExclusive.store(Fullscreen != FALSE, std::memory_order_release);
+        }
+        return hr;
+    }
+
+    if (Fullscreen) {
+        // Keep DXGI's real swapchain state honestly windowed in both Borderless and Windowed modes
+        // (NEVER spoof IDXGISwapChain::GetFullscreenState, which deadlocks dxgi.dll / overlays!).
+        const HRESULT hr = g_origSetFullscreenState(pSwapChain, FALSE, nullptr);
+        if (SUCCEEDED(hr)) {
+            g_isSwapChainExclusive.store(false, std::memory_order_release);
+        }
+        g_pendingWindowApplyAfterFsExit.store(false, std::memory_order_release);
+
+        DXGI_SWAP_CHAIN_DESC sd{};
+        if (pSwapChain && SUCCEEDED(pSwapChain->GetDesc(&sd)) && sd.OutputWindow) {
             g_cachedSwapChainHwnd.store(reinterpret_cast<uintptr_t>(sd.OutputWindow), std::memory_order_relaxed);
             g_cachedBufferWidth.store(static_cast<int>(sd.BufferDesc.Width), std::memory_order_relaxed);
             g_cachedBufferHeight.store(static_cast<int>(sd.BufferDesc.Height), std::memory_order_relaxed);
             ru::engine::ForceRefreshEngineSettings(sd.OutputWindow);
-            ApplyBorderlessWindow(
-                sd.OutputWindow,
-                static_cast<int>(sd.BufferDesc.Width),
-                static_cast<int>(sd.BufferDesc.Height),
-                pTarget);
+            if (mode == WindowMode::Borderless) {
+                ApplyBorderlessWindow(
+                    sd.OutputWindow,
+                    static_cast<int>(sd.BufferDesc.Width),
+                    static_cast<int>(sd.BufferDesc.Height),
+                    pTarget,
+                    true);
+            } else {
+                const uint32_t desW = g_desiredWindowedWidth.load(std::memory_order_acquire);
+                const uint32_t desH = g_desiredWindowedHeight.load(std::memory_order_acquire);
+                const int winW = (desW >= 320u) ? static_cast<int>(desW) : static_cast<int>(sd.BufferDesc.Width);
+                const int winH = (desH >= 200u) ? static_cast<int>(desH) : static_cast<int>(sd.BufferDesc.Height);
+                ApplyWindowedMode(sd.OutputWindow, winW, winH, true);
+            }
         } else {
-            ru::engine::ForceRefreshEngineSettings(
-                reinterpret_cast<HWND>(g_cachedSwapChainHwnd.load(std::memory_order_relaxed)));
+            ru::engine::ForceRefreshEngineSettings(ResolveGameWindowHwnd());
         }
-        ru::log::Info("Display: Redirected SetFullscreenState(TRUE) -> native borderless windowed (hr=0x%08lX).",
+        ru::log::Info("Display: Blocked SetFullscreenState(TRUE) in %s mode (hr=0x%08lX).",
+                      mode == WindowMode::Borderless ? "Borderless" : "Windowed",
                       static_cast<unsigned long>(hr));
         return SUCCEEDED(hr) ? S_OK : hr;
     }
-    return g_origSetFullscreenState(pSwapChain, Fullscreen, pTarget);
+
+    const HRESULT hr = g_origSetFullscreenState(pSwapChain, FALSE, pTarget);
+    if (SUCCEEDED(hr)) {
+        g_isSwapChainExclusive.store(false, std::memory_order_release);
+    }
+
+    const bool pendingFsExit = g_pendingWindowApplyAfterFsExit.load(std::memory_order_acquire);
+    if (const HWND hwnd = ResolveGameWindowHwnd()) {
+        if (mode == WindowMode::Borderless) {
+            ApplyBorderlessWindow(
+                hwnd,
+                g_cachedBufferWidth.load(std::memory_order_relaxed),
+                g_cachedBufferHeight.load(std::memory_order_relaxed),
+                pTarget,
+                pendingFsExit);
+            if (pendingFsExit) {
+                g_pendingWindowApplyAfterFsExit.store(false, std::memory_order_release);
+                g_fsExitGuardFrames.store(0u, std::memory_order_release);
+            }
+        } else if (mode == WindowMode::Windowed) {
+            const uint32_t desW = g_desiredWindowedWidth.load(std::memory_order_acquire);
+            const uint32_t desH = g_desiredWindowedHeight.load(std::memory_order_acquire);
+            const int winW = (desW >= 320u) ? static_cast<int>(desW) : g_cachedBufferWidth.load(std::memory_order_relaxed);
+            const int winH = (desH >= 200u) ? static_cast<int>(desH) : g_cachedBufferHeight.load(std::memory_order_relaxed);
+            ApplyWindowedMode(hwnd, winW, winH, true);
+        }
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE Hooked_ResizeTarget(
+    IDXGISwapChain* pSwapChain,
+    const DXGI_MODE_DESC* pNewTargetParameters) {
+    if (pSwapChain) {
+        g_cachedSwapChain.store(pSwapChain, std::memory_order_relaxed);
+    }
+
+    const WindowMode mode = ru::Config::Get().windowMode;
+    if (mode == WindowMode::Fullscreen) {
+        return g_origResizeTarget ? g_origResizeTarget(pSwapChain, pNewTargetParameters) : S_OK;
+    }
+
+    if (mode == WindowMode::Borderless) {
+        if (const HWND hwnd = ResolveGameWindowHwnd()) {
+            const int reqW = pNewTargetParameters ? static_cast<int>(pNewTargetParameters->Width) : 0;
+            const int reqH = pNewTargetParameters ? static_cast<int>(pNewTargetParameters->Height) : 0;
+            ApplyBorderlessWindow(hwnd, reqW, reqH, nullptr);
+        }
+        return S_OK;
+    }
+
+    // WindowMode::Windowed: route through deadlock-free DispatchWindowStyleAndPos instead of
+    // g_origResizeTarget (which invokes synchronous cross-thread SetWindowPos from Dx11Render).
+    if (const HWND hwnd = ResolveGameWindowHwnd()) {
+        const bool consumedExit = g_pendingWindowApplyAfterFsExit.exchange(false, std::memory_order_acq_rel);
+        const bool inExitGuard  = (g_fsExitGuardFrames.load(std::memory_order_acquire) > 0u);
+        if (consumedExit || inExitGuard) {
+            const uint32_t desW = g_desiredWindowedWidth.load(std::memory_order_acquire);
+            const uint32_t desH = g_desiredWindowedHeight.load(std::memory_order_acquire);
+            const int winW = (desW >= 320u)
+                                 ? static_cast<int>(desW)
+                                 : (pNewTargetParameters ? static_cast<int>(pNewTargetParameters->Width) : 1280);
+            const int winH = (desH >= 200u)
+                                 ? static_cast<int>(desH)
+                                 : (pNewTargetParameters ? static_cast<int>(pNewTargetParameters->Height) : 720);
+            ApplyWindowedMode(hwnd, winW, winH, true);
+        } else if (pNewTargetParameters &&
+                   pNewTargetParameters->Width >= 320u &&
+                   pNewTargetParameters->Height >= 200u) {
+            ApplyWindowedMode(
+                hwnd,
+                static_cast<int>(pNewTargetParameters->Width),
+                static_cast<int>(pNewTargetParameters->Height),
+                false);
+        }
+    }
+    return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE Hooked_Present(
     IDXGISwapChain* pSwapChain,
     UINT SyncInterval,
     UINT Flags) {
+    if (pSwapChain) {
+        g_cachedSwapChain.store(pSwapChain, std::memory_order_relaxed);
+    }
     const HWND cachedHwnd = reinterpret_cast<HWND>(g_cachedSwapChainHwnd.load(std::memory_order_relaxed));
     if ((Flags & DXGI_PRESENT_TEST) == 0) {
         ru::diag::NotifyPresentFrame(cachedHwnd);
+        if (!g_isSwapChainExclusive.load(std::memory_order_acquire)) {
+            uint32_t guard = g_fsExitGuardFrames.load(std::memory_order_relaxed);
+            while (guard > 0u) {
+                if (g_fsExitGuardFrames.compare_exchange_weak(
+                        guard, guard - 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    if (guard == 1u) {
+                        g_pendingWindowApplyAfterFsExit.store(false, std::memory_order_release);
+                    }
+                    break;
+                }
+            }
+        }
     }
 
     ru::engine::RefreshEngineSettings(cachedHwnd);
 
-    const auto& cfg = ru::Config::Get();
-    if (cfg.borderlessFullscreen && cachedHwnd && (Flags & DXGI_PRESENT_TEST) == 0) {
+    const Config cfg = ru::Config::Get();
+    if (cfg.windowMode == WindowMode::Borderless && cachedHwnd && (Flags & DXGI_PRESENT_TEST) == 0) {
         const ULONGLONG now = GetTickCount64();
         ULONGLONG nextTick = g_nextWindowStyleCheckTick.load(std::memory_order_relaxed);
         if (now >= nextTick &&
@@ -365,6 +735,8 @@ void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
     if (!pSwapChain) {
         return;
     }
+    g_cachedSwapChain.store(pSwapChain, std::memory_order_release);
+
     std::lock_guard<std::mutex> lock(g_dxgiHookMutex);
     if (g_swapChainVtableHooked) {
         return;
@@ -375,11 +747,12 @@ void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
         return;
     }
 
-    // Hook ONLY Present (slot 8) and SetFullscreenState (slot 10).
+    // Hook Present (slot 8), SetFullscreenState (slot 10), and ResizeTarget (slot 14).
     // NEVER hook GetFullscreenState (slot 11): dxgi.dll, IGO64.dll (EA App overlay), and amdxx64.dll
     // query GetFullscreenState internally during Present/ResizeBuffers and lock up when lied to!
-    void* presentTarget = vtable[8];
-    void* setFsTarget = vtable[10];
+    void* presentTarget      = vtable[8];
+    void* setFsTarget        = vtable[10];
+    void* resizeTargetSlot14 = vtable[14];
 
     bool ok = true;
     if (MH_CreateHook(presentTarget, reinterpret_cast<LPVOID>(&Hooked_Present),
@@ -396,9 +769,16 @@ void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
         ok = false;
     }
 
+    if (MH_CreateHook(resizeTargetSlot14, reinterpret_cast<LPVOID>(&Hooked_ResizeTarget),
+                      reinterpret_cast<void**>(&g_origResizeTarget)) == MH_OK) {
+        MH_EnableHook(resizeTargetSlot14);
+    } else {
+        ok = false;
+    }
+
     g_swapChainVtableHooked = true;
     if (ok) {
-        ru::log::Info("Display: Hooked IDXGISwapChain (Present/SetFullscreenState; honest windowed state).");
+        ru::log::Info("Display: Hooked IDXGISwapChain (Present/SetFullscreenState/ResizeTarget; honest windowed state).");
     } else {
         ru::log::Warn("Display: Partial failure hooking IDXGISwapChain vtable slots.");
     }
@@ -410,28 +790,41 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
     DXGI_SWAP_CHAIN_DESC* pDesc,
     IDXGISwapChain** ppSwapChain) {
     HRESULT hr = E_FAIL;
-    if (ru::Config::Get().borderlessFullscreen && pDesc) {
+    const WindowMode mode = ru::Config::Get().windowMode;
+
+    if (mode != WindowMode::Fullscreen && pDesc) {
         DXGI_SWAP_CHAIN_DESC localDesc = *pDesc;
         const bool wasExclusive = !localDesc.Windowed;
         localDesc.Windowed = TRUE;
-        localDesc.Flags &= ~static_cast<UINT>(DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
 
-        ApplyBorderlessWindow(
-            localDesc.OutputWindow,
-            static_cast<int>(localDesc.BufferDesc.Width),
-            static_cast<int>(localDesc.BufferDesc.Height),
-            nullptr);
+        if (mode == WindowMode::Borderless) {
+            ApplyBorderlessWindow(
+                localDesc.OutputWindow,
+                static_cast<int>(localDesc.BufferDesc.Width),
+                static_cast<int>(localDesc.BufferDesc.Height),
+                nullptr);
+        } else {
+            ApplyWindowedMode(
+                localDesc.OutputWindow,
+                static_cast<int>(localDesc.BufferDesc.Width),
+                static_cast<int>(localDesc.BufferDesc.Height));
+        }
 
         hr = g_origCreateSwapChain(pFactory, pDevice, &localDesc, ppSwapChain);
         if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) {
+            g_isSwapChainExclusive.store(false, std::memory_order_release);
             ru::log::Info(
-                "Display: Created borderless windowed swapchain (%ux%u, gameRequestedWindowed=%d).",
+                "Display: Created %s swapchain (%ux%u, gameRequestedWindowed=%d).",
+                mode == WindowMode::Borderless ? "borderless windowed" : "windowed",
                 localDesc.BufferDesc.Width,
                 localDesc.BufferDesc.Height,
                 wasExclusive ? 0 : 1);
         }
     } else {
         hr = g_origCreateSwapChain(pFactory, pDevice, pDesc, ppSwapChain);
+        if (SUCCEEDED(hr) && pDesc) {
+            g_isSwapChainExclusive.store(pDesc->Windowed == FALSE, std::memory_order_release);
+        }
     }
 
     if (pDesc && pDesc->OutputWindow) {
@@ -943,6 +1336,37 @@ void InstallDisplayAndInputHooks() {
         }
     }
 
+    // Hook 0x14098E650 (vanilla Display Apply / Revert MoveWindow helper) so Borderless windows
+    // are never shrunk to (0, 0, resW, resH) when FullscreenEnabled == 0.
+    if (!g_windowedMoveHooked && ru::mem::IsMainExecutableRivalsX64()) {
+        static constexpr uint8_t kSigApplyWindowedMove[16] = {
+            0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x6C,
+            0x24, 0x20, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83,
+        };
+        if (VerifyPdataBounds(kAddrApplyWindowedMove, kAddrApplyWindowedMoveEnd) &&
+            ru::mem::IsMemoryReadable(kAddrApplyWindowedMove, sizeof(kSigApplyWindowedMove)) &&
+            std::memcmp(
+                reinterpret_cast<const void*>(kAddrApplyWindowedMove),
+                kSigApplyWindowedMove,
+                sizeof(kSigApplyWindowedMove)) == 0) {
+            if (MH_CreateHook(
+                    reinterpret_cast<LPVOID>(kAddrApplyWindowedMove),
+                    reinterpret_cast<LPVOID>(&Hooked_ApplyWindowedMove),
+                    reinterpret_cast<void**>(&g_origApplyWindowedMove)) == MH_OK &&
+                MH_EnableHook(reinterpret_cast<LPVOID>(kAddrApplyWindowedMove)) == MH_OK) {
+                g_windowedMoveHooked = true;
+                ru::log::Info("Display: Hooked vanilla windowed MoveWindow helper at 0x%llX.",
+                              static_cast<unsigned long long>(kAddrApplyWindowedMove));
+            } else {
+                ru::log::Warn("Display: Failed to hook MoveWindow helper at 0x%llX.",
+                              static_cast<unsigned long long>(kAddrApplyWindowedMove));
+            }
+        } else {
+            ru::log::Warn("Display: .pdata or prologue mismatch at 0x%llX; skipping MoveWindow guard.",
+                          static_cast<unsigned long long>(kAddrApplyWindowedMove));
+        }
+    }
+
 #ifndef RU_PROXY_DINPUT8
     if (cfg.fixKeyboardInput) {
         // Because DisplayAndInputFix.cpp is linked via ru_common into all targets,
@@ -992,6 +1416,125 @@ void WrapDirectInput8Interface(const IID& riid, void** ppvOut) {
         *ppvOut = new WrappedDirectInput8A(realDI);
         ru::log::Info("Input: Wrapped IDirectInput8A interface.");
     }
+}
+
+void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
+    g_loggedPresentVsync.store(false, std::memory_order_relaxed);
+
+    const Config cfg = ru::Config::Get();
+    const HWND hwnd = ResolveGameWindowHwnd();
+
+    uint32_t resW = (targetWidth >= 320u && targetWidth <= 16384u) ? targetWidth : 0u;
+    uint32_t resH = (targetHeight >= 200u && targetHeight <= 16384u) ? targetHeight : 0u;
+
+    if (resW == 0u || resH == 0u) {
+        uint32_t gstW = 0u;
+        uint32_t gstH = 0u;
+        if (TryReadGstRenderResolutionSeh(gstW, gstH)) {
+            resW = gstW;
+            resH = gstH;
+        }
+    }
+    if (resW == 0u || resH == 0u) {
+        uint32_t dxW = 0u;
+        uint32_t dxH = 0u;
+        if (SyncDxDisplaySettingsResolutionSeh(dxW, dxH, false)) {
+            resW = dxW;
+            resH = dxH;
+        }
+    }
+    if (resW == 0u || resH == 0u) {
+        const int bufW = g_cachedBufferWidth.load(std::memory_order_relaxed);
+        const int bufH = g_cachedBufferHeight.load(std::memory_order_relaxed);
+        if (bufW >= 320 && bufH >= 200) {
+            resW = static_cast<uint32_t>(bufW);
+            resH = static_cast<uint32_t>(bufH);
+        } else {
+            RECT monRect{};
+            RECT workRect{};
+            GetMonitorBoundsForWindow(hwnd, nullptr, monRect, workRect);
+            resW = static_cast<uint32_t>(std::max<LONG>(1280, monRect.right - monRect.left));
+            resH = static_cast<uint32_t>(std::max<LONG>(720, monRect.bottom - monRect.top));
+        }
+    }
+
+    g_desiredWindowedWidth.store(resW, std::memory_order_release);
+    g_desiredWindowedHeight.store(resH, std::memory_order_release);
+
+    uint32_t syncW = resW;
+    uint32_t syncH = resH;
+    (void)SyncDxDisplaySettingsResolutionSeh(syncW, syncH, true);
+    ru::engine::RequestImmediateSettingsSync();
+
+    if (!hwnd) {
+        return;
+    }
+
+    const bool wasExclusive = g_isSwapChainExclusive.load(std::memory_order_acquire);
+
+    if (cfg.windowMode == WindowMode::Windowed) {
+        if (wasExclusive) {
+            // Let Frostbite's Dx11Render thread (0x1405ECCCB) exit exclusive fullscreen cleanly
+            // so [Dx11Screen+0x14] stays in sync; Hooked_SetFullscreenState / Hooked_ResizeTarget
+            // immediately apply ApplyWindowedMode(hwnd, resW, resH, true).
+            g_fsExitGuardFrames.store(2u, std::memory_order_release);
+            g_pendingWindowApplyAfterFsExit.store(true, std::memory_order_release);
+        } else {
+            g_pendingWindowApplyAfterFsExit.store(false, std::memory_order_release);
+            g_fsExitGuardFrames.store(0u, std::memory_order_release);
+            ApplyWindowedMode(hwnd, static_cast<int>(resW), static_cast<int>(resH), true);
+        }
+        return;
+    }
+
+    if (cfg.windowMode == WindowMode::Borderless) {
+        if (wasExclusive) {
+            // Let Frostbite's Dx11Render thread (0x1405ECCCB) exit exclusive fullscreen cleanly
+            // so [Dx11Screen+0x14] stays in sync; Hooked_SetFullscreenState immediately applies
+            // ApplyBorderlessWindow(hwnd, resW, resH, nullptr, true).
+            g_fsExitGuardFrames.store(2u, std::memory_order_release);
+            g_pendingWindowApplyAfterFsExit.store(true, std::memory_order_release);
+        } else {
+            g_pendingWindowApplyAfterFsExit.store(false, std::memory_order_release);
+            g_fsExitGuardFrames.store(0u, std::memory_order_release);
+            ApplyBorderlessWindow(hwnd, static_cast<int>(resW), static_cast<int>(resH), nullptr, true);
+        }
+        return;
+    }
+
+    // WindowMode::Fullscreen: strip window borders on HWND; Frostbite's Dx11Render thread
+    // (0x1405ECC79 / 0x1405ECD47) observes DxDisplaySettings.Fullscreen (+0x71) == 1 and executes
+    // FindClosestMatchingMode + ResizeTarget + SetFullscreenState(TRUE) + [Dx11Screen+0x14]=1 + RTV rebuild.
+    g_pendingWindowApplyAfterFsExit.store(false, std::memory_order_release);
+    g_fsExitGuardFrames.store(0u, std::memory_order_release);
+    {
+        RECT monRect{};
+        RECT workRect{};
+        GetMonitorBoundsForWindow(hwnd, nullptr, monRect, workRect);
+        const int monW = std::max<int>(static_cast<int>(resW), monRect.right - monRect.left);
+        const int monH = std::max<int>(static_cast<int>(resH), monRect.bottom - monRect.top);
+
+        const LONG_PTR curStyle = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        const LONG_PTR desiredStyle =
+            (curStyle & ~static_cast<LONG_PTR>(WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX)) |
+            static_cast<LONG_PTR>(WS_POPUP | WS_VISIBLE);
+
+        const LONG_PTR curExStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        const LONG_PTR desiredExStyle = curExStyle & ~static_cast<LONG_PTR>(
+            WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
+
+        DispatchWindowStyleAndPos(
+            hwnd,
+            nullptr,
+            desiredStyle,
+            desiredExStyle,
+            monRect.left,
+            monRect.top,
+            monW,
+            monH,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    }
+    ru::log::Info("Display: Staged Exclusive Fullscreen (%ux%u) for Dx11Render transition.", resW, resH);
 }
 
 } // namespace ru::display

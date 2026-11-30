@@ -67,6 +67,7 @@ add_library(ru_common STATIC
     src/interpolation/UIAndWorldInterpolation.cpp
     src/interpolation/WeaponInterpolation.cpp
     src/display/DisplayAndInputFix.cpp
+    src/ui/SettingsMenuMod.cpp
 )
 target_include_directories(ru_common PUBLIC
     ${CMAKE_SOURCE_DIR}/src

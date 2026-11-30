@@ -137,9 +137,11 @@ PfnXInputPadUpdateRumble   g_origXInputPadUpdateRumble   = nullptr;
 PfnVehicleContinuousRumble g_origVehicleContinuousRumble = nullptr;
 
 std::atomic<bool> g_installed{false};
+std::atomic<bool> g_enabled{true};
 std::atomic<bool> g_wgiReady{false};
 std::atomic<bool> g_gamepadsDirty{true};
 
+SRWLOCK g_wgiInitLock = SRWLOCK_INIT;
 SRWLOCK g_wgiLock = SRWLOCK_INIT;
 ABI::Windows::Gaming::Input::IGamepadStatics* g_gamepadStatics = nullptr;
 ABI::Windows::Gaming::Input::IGamepad* g_cachedGamepads[kMaxXInputUsers]{};
@@ -530,6 +532,16 @@ bool InitializeWinRtGamepadStatics() noexcept {
     return true;
 }
 
+bool EnsureWinRtGamepadStaticsInitialized() noexcept {
+    if (g_wgiReady.load(std::memory_order_acquire)) {
+        return true;
+    }
+    AcquireSRWLockExclusive(&g_wgiInitLock);
+    const bool ready = g_wgiReady.load(std::memory_order_acquire) || InitializeWinRtGamepadStatics();
+    ReleaseSRWLockExclusive(&g_wgiInitLock);
+    return ready;
+}
+
 // Acquires an AddRef'd IGamepad* for the given XInput userIndex, refreshing the
 // cached vector only when hot-plug events mark g_gamepadsDirty or when 0 pads
 // were previously seen and >= 1500 ms have elapsed.
@@ -780,6 +792,37 @@ bool TryApplyWgiVibration(
     return true;
 }
 
+void ZeroAllWgiMotorsAndHandBackToXInput() noexcept {
+    AcquireSRWLockExclusive(&g_telemetryLock);
+    g_gearShiftPending   = false;
+    g_gearShiftUntilTick = 0;
+    ReleaseSRWLockExclusive(&g_telemetryLock);
+
+    if (g_wgiReady.load(std::memory_order_acquire)) {
+        const ULONGLONG nowMs = GetMonotonicTimeMs();
+        ABI::Windows::Gaming::Input::GamepadVibration zeroVib{0.0, 0.0, 0.0, 0.0};
+        for (uint32_t slot = 0; slot < kMaxXInputUsers; ++slot) {
+            ABI::Windows::Gaming::Input::IGamepad* pad = AcquireWgiGamepadForSlot(slot, nowMs);
+            if (pad != nullptr) {
+                (void)pad->put_Vibration(zeroVib);
+                pad->Release();
+            }
+        }
+    }
+
+    AcquireSRWLockExclusive(&g_vibCacheLock);
+    for (uint32_t slot = 0; slot < kMaxXInputUsers; ++slot) {
+        PadVibrationCache& cache = g_vibCache[slot];
+        cache.leftMotor    = 0.0;
+        cache.rightMotor   = 0.0;
+        cache.leftTrigger  = 0.0;
+        cache.rightTrigger = 0.0;
+        cache.lastSendMs   = 0;
+        cache.xinputDirty  = true;
+    }
+    ReleaseSRWLockExclusive(&g_vibCacheLock);
+}
+
 // ============================================================================
 // Hook Callbacks
 // ============================================================================
@@ -799,6 +842,10 @@ void __fastcall hkVehicleContinuousRumble(
             surfaceHigh,
             longitudinalSlip,
             lateralSlip);
+    }
+
+    if (!g_enabled.load(std::memory_order_acquire)) {
+        return;
     }
 
     RawVehicleComponentProps props{};
@@ -838,6 +885,14 @@ void __fastcall hkVehicleContinuousRumble(
 }
 
 DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
+    if (!g_enabled.load(std::memory_order_acquire)) {
+        return g_origXInputPadUpdateRumble ? g_origXInputPadUpdateRumble(self) : ERROR_SUCCESS;
+    }
+
+    if (!g_wgiReady.load(std::memory_order_acquire) && !EnsureWinRtGamepadStaticsInitialized()) {
+        return g_origXInputPadUpdateRumble ? g_origXInputPadUpdateRumble(self) : ERROR_SUCCESS;
+    }
+
     RawXInputPadFields pad{};
     if (!ReadXInputPadFieldsSeh(self, &pad) || !pad.valid) {
         return g_origXInputPadUpdateRumble ? g_origXInputPadUpdateRumble(self) : ERROR_SUCCESS;
@@ -897,6 +952,18 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
 // disconnects (0x14034379B) and XInputPad destruction/shutdown (0x1403419A5)
 // cleanly zero all 4 WGI motors before forwarding to XInputSetState.
 DWORD WINAPI hkXInputSetState(DWORD dwUserIndex, XInputVibration* pVibration) {
+    if (!g_enabled.load(std::memory_order_acquire)) {
+        if (dwUserIndex < kMaxXInputUsers &&
+            pVibration != nullptr &&
+            pVibration->wLeftMotorSpeed == 0 &&
+            pVibration->wRightMotorSpeed == 0 &&
+            g_wgiReady.load(std::memory_order_acquire)) {
+            (void)TryApplyWgiVibration(dwUserIndex, 0.0f, 0.0f, 0.0f, 0.0f, GetMonotonicTimeMs());
+        }
+        return g_origXInputSetState ? g_origXInputSetState(dwUserIndex, pVibration)
+                                    : ERROR_DEVICE_NOT_CONNECTED;
+    }
+
     if (dwUserIndex < kMaxXInputUsers && pVibration != nullptr) {
         const ULONGLONG nowMs = GetMonotonicTimeMs();
         if (pVibration->wLeftMotorSpeed == 0 && pVibration->wRightMotorSpeed == 0) {
@@ -986,22 +1053,19 @@ bool VerifyPdataBounds(
 } // namespace
 
 void InstallImpulseTriggerSupport(bool enableImpulseTriggers) {
-    if (!enableImpulseTriggers) {
-        ru::log::Info("ImpulseTriggers: disabled by configuration (EnableImpulseTriggers=false).");
-        return;
-    }
+    g_enabled.store(enableImpulseTriggers, std::memory_order_release);
 
     bool expectedInstalled = false;
     if (!g_installed.compare_exchange_strong(expectedInstalled, true, std::memory_order_acq_rel)) {
+        if (enableImpulseTriggers) {
+            (void)EnsureWinRtGamepadStaticsInitialized();
+        }
         return;
     }
 
     if (!ru::mem::IsMainExecutableRivalsX64()) {
+        g_installed.store(false, std::memory_order_release);
         ru::log::Warn("ImpulseTriggers: host executable is not NFS14.exe v1.4.0.0 x64; skipping.");
-        return;
-    }
-
-    if (!InitializeWinRtGamepadStatics()) {
         return;
     }
 
@@ -1026,11 +1090,13 @@ void InstallImpulseTriggerSupport(bool enableImpulseTriggers) {
             kSigXInputSetStateThunk,
             sizeof(kSigXInputSetStateThunk),
             "XInputSetState_thunk")) {
+        g_installed.store(false, std::memory_order_release);
         return;
     }
 
     const MH_STATUS mhInit = MH_Initialize();
     if (mhInit != MH_OK && mhInit != MH_ERROR_ALREADY_INITIALIZED) {
+        g_installed.store(false, std::memory_order_release);
         ru::log::Error("ImpulseTriggers: MH_Initialize failed (%d).", static_cast<int>(mhInit));
         return;
     }
@@ -1093,7 +1159,17 @@ void InstallImpulseTriggerSupport(bool enableImpulseTriggers) {
         if (okContinuous) {
             (void)MH_DisableHook(reinterpret_cast<LPVOID>(kAddrVehicleContinuousRumble));
         }
+        g_installed.store(false, std::memory_order_release);
         ru::log::Error("ImpulseTriggers: aborted hook installation due to inline hook failure.");
+        return;
+    }
+
+    if (!enableImpulseTriggers) {
+        ru::log::Info("ImpulseTriggers: hooks armed in standby (EnableImpulseTriggers=false; ready for live toggle).");
+        return;
+    }
+
+    if (!EnsureWinRtGamepadStaticsInitialized()) {
         return;
     }
 
@@ -1115,6 +1191,26 @@ void InstallImpulseTriggerSupport(bool enableImpulseTriggers) {
             kTriggerRumbleFromLongSlipScale,
             kTriggerRumbleOnGearShift,
             static_cast<unsigned long long>(kGearShiftPulseDurationMs));
+    }
+}
+
+void SetImpulseTriggersEnabled(bool enabled) {
+    const bool prev = g_enabled.exchange(enabled, std::memory_order_acq_rel);
+
+    if (enabled) {
+        if (!g_installed.load(std::memory_order_acquire) && ru::mem::IsExecutableUnpacked()) {
+            InstallImpulseTriggerSupport(true);
+            return;
+        }
+        (void)EnsureWinRtGamepadStaticsInitialized();
+        if (!prev) {
+            ru::log::Info("ImpulseTriggers: enabled at runtime.");
+        }
+    } else {
+        if (prev) {
+            ZeroAllWgiMotorsAndHandBackToXInput();
+            ru::log::Info("ImpulseTriggers: disabled at runtime; zeroed WGI 4-motor vibration and handed back to XInput.");
+        }
     }
 }
 

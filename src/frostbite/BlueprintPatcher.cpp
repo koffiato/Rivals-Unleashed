@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -106,6 +107,7 @@ SRWLOCK g_catalogLock = SRWLOCK_INIT;
 int g_catalogAttempts = 0;
 std::atomic<bool> g_catalogValid{false};
 std::unordered_map<uintptr_t, const fb::ClassInfo*> g_vtableToClassInfo;
+std::unordered_map<std::string_view, uintptr_t> g_classNameToVtable;
 std::unordered_map<uintptr_t, const fb::ClassInfo*> g_dataBusVtables;
 std::unordered_map<uintptr_t, const fb::ClassInfo*> g_refObjVtables;
 std::unordered_map<uintptr_t, const fb::ClassInfo*> g_prefabBpVtables;
@@ -213,6 +215,12 @@ SafetyHookMid g_streamedWorldPartRefObjCreateHook{};
 SafetyHookMid g_entityFactoryCreateHook{};
 SafetyHookMid g_fieldOverrideHook{};
 std::atomic<bool> g_installed{false};
+std::atomic<bool> g_hooksInstalled{false};
+SRWLOCK g_installHooksLock = SRWLOCK_INIT;
+
+constexpr size_t kMaxPreInstantiateCallbacks = 4;
+std::atomic<PreInstantiateBlueprintCallback> g_preInstantiateCallbacks[kMaxPreInstantiateCallbacks]{};
+std::atomic<size_t> g_preInstantiateCallbackCount{0};
 
 // ============================================================================
 // Zero-Syscall User-Mode SEH Memory Readers (Replaces hot-path VirtualQuery!)
@@ -571,6 +579,9 @@ void BuildReflectionCatalogImpl(const mem::ReadableRangeCache& cache) {
     }
 
     for (const auto& [vt, ci] : g_vtableToClassInfo) {
+        if (const char* cname = SafeGetClassNameCached(cache, ci); cname != nullptr) {
+            g_classNameToVtable.emplace(cname, vt);
+        }
         if (IsClassDerivedFrom(cache, ci, "DataBusData")) {
             g_dataBusVtables.emplace(vt, ci);
             if (IsClassDerivedFrom(cache, ci, "PrefabBlueprint")) {
@@ -617,6 +628,7 @@ bool BuildReflectionCatalogSeh(const mem::ReadableRangeCache* cache) {
 
 void ClearCatalogTables() {
     g_vtableToClassInfo.clear();
+    g_classNameToVtable.clear();
     g_dataBusVtables.clear();
     g_refObjVtables.clear();
     g_prefabBpVtables.clear();
@@ -757,6 +769,22 @@ void EvictStaleMultiplierDataIfPresent(const void* srcObj) noexcept {
     ReleaseSRWLockExclusive(&g_stateLock);
 }
 
+void InvokeSingleCallbackSeh(PreInstantiateBlueprintCallback cb, void* busPtr, const char* rawName) noexcept {
+    __try {
+        cb(busPtr, rawName);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void InvokePreInstantiateCallbacks(uintptr_t busAddr, const char* rawName) noexcept {
+    const size_t count = g_preInstantiateCallbackCount.load(std::memory_order_acquire);
+    for (size_t i = 0; i < count && i < kMaxPreInstantiateCallbacks; ++i) {
+        if (const auto cb = g_preInstantiateCallbacks[i].load(std::memory_order_acquire); cb != nullptr) {
+            InvokeSingleCallbackSeh(cb, reinterpret_cast<void*>(busAddr), rawName);
+        }
+    }
+}
+
 void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
     if (depth > 6 || !IsPlausibleInstanceAddr(busAddr)) {
         return;
@@ -809,6 +837,19 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
     char rawAssetName[192]{};
     const bool hasName = SafeReadAssetNameSeh(busAddr, rawAssetName);
     const char* assetName = hasName ? rawAssetName : "<unnamed>";
+
+    if (g_preInstantiateCallbackCount.load(std::memory_order_acquire) > 0) {
+        InvokePreInstantiateCallbacks(busAddr, hasName ? rawAssetName : nullptr);
+        // Refresh PropertyConnections header in case a pre-instantiation callback replaced it.
+        if (SafeReadPtrSeh(busAddr + g_propConnOffset, connsAddr) && IsPlausibleUserAddr(connsAddr)) {
+            if (!SafeReadI32Seh(connsAddr - sizeof(fb::s32), connCount) || connCount < 0 || connCount > 4096) {
+                connCount = 0;
+            }
+        } else {
+            connsAddr = 0;
+            connCount = 0;
+        }
+    }
 
     char normPath[192]{};
     NormalizeAssetPath(assetName, normPath);
@@ -1237,19 +1278,14 @@ void TryInstallMidHook(
     }
 }
 
-} // namespace
-
-void InstallBlueprintPatcher() {
-    if (g_installed.exchange(true, std::memory_order_acq_rel)) {
+void EnsurePreEntityBusHooksInstalled() {
+    if (g_hooksInstalled.load(std::memory_order_acquire)) {
         return;
     }
 
-    const Config& cfg = Config::Get();
-    g_enableRuleA  = cfg.enableVehicleAndCamera;
-    g_enableRuleBC = cfg.enableUIAndHud;
-
-    if (!g_enableRuleA && !g_enableRuleBC) {
-        log::Info("BlueprintPatcher: vehicle and UI interpolation disabled; skipping blueprint hooks.");
+    AcquireSRWLockExclusive(&g_installHooksLock);
+    if (g_hooksInstalled.load(std::memory_order_relaxed)) {
+        ReleaseSRWLockExclusive(&g_installHooksLock);
         return;
     }
 
@@ -1326,11 +1362,73 @@ void InstallBlueprintPatcher() {
         g_fieldOverrideHook,
         "EntityBus::internalCreateFieldOverride");
 
+    g_hooksInstalled.store(true, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_installHooksLock);
+
     log::Info("BlueprintPatcher active (pre-FullEntityBus + ReferenceObject + EntityFactory zero-syscall hooks).");
 }
 
+} // namespace
+
+void RegisterPreInstantiateCallback(PreInstantiateBlueprintCallback callback) {
+    if (!callback) {
+        return;
+    }
+    const size_t count = g_preInstantiateCallbackCount.load(std::memory_order_acquire);
+    for (size_t i = 0; i < count && i < kMaxPreInstantiateCallbacks; ++i) {
+        if (g_preInstantiateCallbacks[i].load(std::memory_order_relaxed) == callback) {
+            return;
+        }
+    }
+    const size_t slot = g_preInstantiateCallbackCount.fetch_add(1, std::memory_order_acq_rel);
+    if (slot < kMaxPreInstantiateCallbacks) {
+        g_preInstantiateCallbacks[slot].store(callback, std::memory_order_release);
+    } else {
+        g_preInstantiateCallbackCount.store(kMaxPreInstantiateCallbacks, std::memory_order_release);
+        return;
+    }
+
+    AcquireSRWLockExclusive(&g_stateLock);
+    g_visitedBuses.clear();
+    ReleaseSRWLockExclusive(&g_stateLock);
+
+    if (g_installed.load(std::memory_order_acquire)) {
+        EnsurePreEntityBusHooksInstalled();
+    }
+}
+
+uintptr_t FindVtableForClass(const char* className) {
+    if (!className || className[0] == '\0') {
+        return 0;
+    }
+    EnsureCatalogReady();
+    if (!g_catalogValid.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    const auto it = g_classNameToVtable.find(std::string_view{className});
+    return (it != g_classNameToVtable.end()) ? it->second : 0;
+}
+
+void InstallBlueprintPatcher() {
+    if (g_installed.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    const Config& cfg = Config::Get();
+    g_enableRuleA  = cfg.enableVehicleAndCamera;
+    g_enableRuleBC = cfg.enableUIAndHud;
+
+    if (!g_enableRuleA && !g_enableRuleBC &&
+        g_preInstantiateCallbackCount.load(std::memory_order_acquire) == 0) {
+        log::Info("BlueprintPatcher: vehicle and UI interpolation disabled; deferring blueprint hooks.");
+        return;
+    }
+
+    EnsurePreEntityBusHooksInstalled();
+}
+
 void NotifyEntityBus(const void* entityBus, const void* dataContainerPtr) {
-    if (!g_installed.load(std::memory_order_relaxed)) {
+    if (!g_hooksInstalled.load(std::memory_order_relaxed)) {
         return;
     }
     EnsureCatalogReady();

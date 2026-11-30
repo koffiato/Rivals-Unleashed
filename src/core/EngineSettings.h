@@ -22,6 +22,12 @@ void RefreshEngineSettings(void* hwnd = nullptr);
 // Unthrottled settings re-verification invoked when intercepting profile fullscreen transitions.
 void ForceRefreshEngineSettings(void* hwnd = nullptr);
 
+// Queries the active/primary display refresh rate in Hz (exact float/double precision).
+double GetPrimaryDisplayRefreshHz();
+
+// Immediately synchronizes all managed Frostbite settings containers and resets Present throttle.
+void RequestImmediateSettingsSync();
+
 // Marks that a 30 Hz gameplay vehicle simulation tick occurred, distinguishing live gameplay from loading screens.
 void NotifyGameplaySimTick() noexcept;
 bool IsGameplaySimActive() noexcept;

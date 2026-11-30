@@ -10,4 +10,7 @@ namespace ru::input {
 // chassis-only lateral/surface/collision rumble).
 void InstallImpulseTriggerSupport(bool enableImpulseTriggers);
 
+// Dynamically enables or disables WGI 4-motor Impulse Trigger rumble at runtime.
+void SetImpulseTriggersEnabled(bool enabled);
+
 } // namespace ru::input

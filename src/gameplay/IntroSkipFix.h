@@ -14,4 +14,7 @@ namespace ru::gameplay {
 //   through into AttractScreen or menu items on the next screen.
 void InstallIntroSkipFixes(bool skipIntro, bool skippableWithAnyKey);
 
+// Dynamically updates the automatic startup intro skip flag at runtime.
+void SetSkipIntroEnabled(bool enabled);
+
 } // namespace ru::gameplay

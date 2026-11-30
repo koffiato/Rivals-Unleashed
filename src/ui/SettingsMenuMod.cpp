@@ -1,0 +1,3276 @@
+// SPDX-License-Identifier: MIT
+#include "ui/SettingsMenuMod.h"
+
+#include "core/Config.h"
+#include "core/EngineSettings.h"
+#include "core/Logger.h"
+#include "core/Memory.h"
+#include "display/DisplayAndInputFix.h"
+#include "frostbite/BlueprintPatcher.h"
+#include "frostbite/Types.h"
+#include "gameplay/IntroSkipFix.h"
+#include "input/ImpulseTriggerFix.h"
+
+#include <windows.h>
+#include <winnt.h>
+#pragma warning(push, 0)
+#include <safetyhook.hpp>
+#pragma warning(pop)
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace ru::ui {
+namespace {
+
+// ============================================================================
+// Verified NFS14.exe v1.4.0.0 x64 Virtual Addresses, Vtables & Prologues
+// ============================================================================
+
+constexpr uintptr_t kRdataStart = 0x1413AA000ULL;
+constexpr uintptr_t kRdataEnd   = 0x1419F0288ULL;
+
+// Localization & Persistence
+constexpr uintptr_t kAddrGetStringById              = 0x140661C90ULL; // .pdata 0x140661C90..0x140661D1E
+constexpr uintptr_t kAddrLocMgrGetStringVt17        = 0x140666E50ULL; // .pdata 0x140666E50..0x140666ED4
+constexpr uintptr_t kAddrProfileOptionsSaveSettings = 0x1402A7730ULL; // .pdata 0x1402A7730..0x1402A77D7
+constexpr uintptr_t kAddrProfileOptionsMgrGlobal    = 0x141D043A8ULL; // ProfileOptionsManager*
+
+// Direct Frostbite helpers
+constexpr uintptr_t kAddrFbStringSet                = 0x1401279D0ULL; // void(void* fbStr, const char* cstr, uint32_t len)
+constexpr uintptr_t kAddrNotifyPropertyChanged      = 0x140150CB0ULL; // void(void* propWriter, uint8_t flag)
+constexpr uintptr_t kAddrEntityFireEvent            = 0x140240550ULL; // void(void* ent, void* bus, const void* data, uint32_t evId)
+constexpr uintptr_t kAddrCategoryGetBool            = 0x1402A13E0ULL; // bool(void* cat, const char* uniqueId)
+constexpr uintptr_t kAddrCategoryFindOptionData     = 0x1402A1420ULL; // void*(void* cat, const char* uniqueId)
+constexpr uintptr_t kAddrCategorySetBool            = 0x1402A7CB0ULL; // void(void* cat, const char* uniqueId, uint8_t val)
+constexpr uintptr_t kAddrSelectorRefreshArrows      = 0x1409F2110ULL; // void(void* selectorWidget)
+constexpr uintptr_t kAddrSelectorSyncValueText      = 0x1409F39D0ULL; // void(void* selectorWidget)
+
+// Hooked UI Entity Methods (.pdata exact BeginAddress + 16B prologue verified)
+constexpr uintptr_t kAddrSelectorListGetValue       = 0x1409EAAC0ULL; // vt[23] .pdata 0x1409EAAC0..0x1409EAADF
+constexpr uintptr_t kAddrSelectorListCanPrev        = 0x1409E83A0ULL; // vt[24] .pdata 0x1409E83A0..0x1409E83BF
+constexpr uintptr_t kAddrSelectorListCanNext        = 0x1409E8310ULL; // vt[25] .pdata 0x1409E8310..0x1409E832F
+constexpr uintptr_t kAddrSelectorListSelPrev        = 0x1409F0490ULL; // vt[26] .pdata 0x1409F0490..0x1409F04CC
+constexpr uintptr_t kAddrSelectorListSelNext        = 0x1409F03D0ULL; // vt[27] .pdata 0x1409F03D0..0x1409F040C
+constexpr uintptr_t kAddrSelectorWidgetOnInit       = 0x1409F27E0ULL; // vt[38] .pdata 0x1409F27E0..0x1409F2A5F
+constexpr uintptr_t kAddrSliderWidgetOnInput        = 0x1409EB380ULL; // vt[36] .pdata 0x1409EB380..0x1409EB3C5
+constexpr uintptr_t kAddrSliderWidgetOnInit         = 0x1409F2A60ULL; // vt[38] .pdata 0x1409F2A60..0x1409F2C65
+constexpr uintptr_t kAddrProfileOptionBoolOnEvent   = 0x140988E50ULL; // vt[5]  .pdata 0x140988E50..0x14098905D
+
+// Runtime Entity Vtables & EBX DataContainer Vtable Fallbacks
+constexpr uintptr_t kVtableSelectorWidget           = 0x1415BEDD0ULL;
+constexpr uintptr_t kVtableSliderWidget             = 0x1415BF0E0ULL;
+constexpr uintptr_t kVtableUIWidgetBlueprint        = 0x1414AB278ULL;
+constexpr uintptr_t kVtableWidgetRefEntityData      = 0x1414AB7D8ULL;
+constexpr uintptr_t kVtableSelectorListIfaceData    = 0x1415E3710ULL;
+constexpr uintptr_t kVtableProfileOptionEnumData    = 0x1415DF628ULL;
+
+constexpr uint8_t kPrologGetStringById[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
+    0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x0F,
+};
+constexpr uint8_t kPrologLocMgrVt17[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C,
+    0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48,
+};
+constexpr uint8_t kPrologSaveSettings[16] = {
+    0x40, 0x53, 0x48, 0x81, 0xEC, 0x60, 0x01, 0x00,
+    0x00, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF,
+};
+constexpr uint8_t kPrologSelectorGetValue[16] = {
+    0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x15, 0x1D,
+    0x47, 0x54, 0x01, 0x48, 0x81, 0xC1, 0xA8, 0x00,
+};
+constexpr uint8_t kPrologSelectorCanPrev[16] = {
+    0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x15, 0x1D,
+    0x70, 0x54, 0x01, 0x48, 0x81, 0xC1, 0xB8, 0x00,
+};
+constexpr uint8_t kPrologSelectorCanNext[16] = {
+    0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x15, 0xAD,
+    0x70, 0x54, 0x01, 0x48, 0x81, 0xC1, 0xC8, 0x00,
+};
+constexpr uint8_t kPrologSelectorSelPrev[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
+    0x01, 0x48, 0x8B, 0xD9, 0xFF, 0x90, 0xC0, 0x00,
+};
+constexpr uint8_t kPrologSelectorSelNext[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
+    0x01, 0x48, 0x8B, 0xD9, 0xFF, 0x90, 0xC8, 0x00,
+};
+constexpr uint8_t kPrologSelectorWidgetOnInit[16] = {
+    0x40, 0x56, 0x57, 0x41, 0x56, 0x48, 0x81, 0xEC,
+    0xA0, 0x00, 0x00, 0x00, 0x48, 0xC7, 0x44, 0x24,
+};
+constexpr uint8_t kPrologSliderWidgetOnInput[16] = {
+    0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x41, 0x28,
+    0x3B, 0x90, 0xC4, 0x00, 0x00, 0x00, 0x75, 0x13,
+};
+constexpr uint8_t kPrologSliderWidgetOnInit[16] = {
+    0x40, 0x56, 0x57, 0x41, 0x56, 0x48, 0x81, 0xEC,
+    0xA0, 0x00, 0x00, 0x00, 0x48, 0xC7, 0x44, 0x24,
+};
+constexpr uint8_t kPrologProfileOptionBoolOnEvent[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C,
+    0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57,
+};
+
+// ============================================================================
+// Frostbite 32-bit FNV-1 / DJB2 Field, Event & Link Hashes
+// ============================================================================
+
+constexpr fb::s32 kLink_MenuItems             = static_cast<fb::s32>(0x8CEFF3B0u);
+constexpr fb::s32 kLink_Interface             = static_cast<fb::s32>(0xE2BAAAE0u);
+constexpr fb::s32 kLink_ButtonInterfaces      = static_cast<fb::s32>(0xDA8D77C5u);
+constexpr fb::s32 kLink_SubMenu               = static_cast<fb::s32>(0x7F422412u);
+constexpr fb::s32 kLink_Manual                = static_cast<fb::s32>(0x35BC2CCEu);
+constexpr fb::s32 kLink_RivalsUnleashed       = static_cast<fb::s32>(0x52554558u); // Custom link pin
+
+constexpr fb::s32 kProp_Vec3                  = static_cast<fb::s32>(0x7C874D06u);
+constexpr fb::s32 kProp_PositionOffset        = static_cast<fb::s32>(0xE88D5991u);
+constexpr fb::s32 kProp_Flash                 = static_cast<fb::s32>(0x0C579195u);
+constexpr fb::s32 kProp_Alpha                 = static_cast<fb::s32>(0x0C426471u);
+constexpr fb::s32 kProp_WidgetAlpha           = static_cast<fb::s32>(0x85D3829Du);
+constexpr fb::s32 kProp_Label                 = static_cast<fb::s32>(0x0D000763u);
+constexpr fb::s32 kProp_String                = static_cast<fb::s32>(0xC5E4E950u);
+constexpr fb::s32 kProp_Value                 = static_cast<fb::s32>(0x0D6EF36Eu);
+constexpr fb::s32 kProp_EnumDisplayString     = static_cast<fb::s32>(0x80CB5A51u);
+constexpr fb::s32 kProp_MenuModified          = static_cast<fb::s32>(0x2EFA2B77u);
+constexpr fb::s32 kProp_InfoText              = static_cast<fb::s32>(0xCFB7779Eu);
+constexpr fb::s32 kProp_SwitchIn2             = static_cast<fb::s32>(0x2B534105u); // "In2"
+
+constexpr fb::s32 kProp_DisplayFlashTrack     = static_cast<fb::s32>(0x0059725Du);
+constexpr fb::s32 kProp_DisplayAlphaTrack     = static_cast<fb::s32>(0x0059746Au);
+constexpr fb::s32 kProp_GameplayFlashTrack    = static_cast<fb::s32>(0x00597252u);
+constexpr fb::s32 kProp_GameplayAlphaTrack    = static_cast<fb::s32>(0x00597465u);
+
+constexpr fb::s32 kEvent_SelectNext           = static_cast<fb::s32>(0x4C7BF5CAu);
+constexpr fb::s32 kEvent_SelectPrevious       = static_cast<fb::s32>(0xD15A9D7Cu);
+constexpr fb::s32 kEvent_EnumNext             = static_cast<fb::s32>(0x7C82EB22u);
+constexpr fb::s32 kEvent_EnumPrevious         = static_cast<fb::s32>(0x9CD5EFD4u);
+constexpr fb::s32 kEvent_SliderIncrease       = static_cast<fb::s32>(0xD4977021u);
+constexpr fb::s32 kEvent_SliderDecrease       = static_cast<fb::s32>(0xC1395587u);
+constexpr fb::s32 kEvent_SetTrue              = static_cast<fb::s32>(0xA4253151u);
+constexpr fb::s32 kEvent_SplitterOut          = static_cast<fb::s32>(0xF7CE107Fu);
+constexpr fb::s32 kEvent_Snapshot             = static_cast<fb::s32>(0x24823778u);
+constexpr fb::s32 kEvent_Apply                = static_cast<fb::s32>(0x0C487271u);
+constexpr fb::s32 kEvent_Revert               = static_cast<fb::s32>(0xEF818526u);
+constexpr fb::s32 kEvent_RestoreDefault       = static_cast<fb::s32>(0x4B4ED1A6u);
+
+constexpr uint32_t kEventTargetClient         = 2U;
+
+constexpr uint32_t Fnv1Hash32(const char* s) noexcept {
+    uint32_t h = 5381U;
+    if (!s) {
+        return h;
+    }
+    while (*s != '\0') {
+        h = ((h * 33U) ^ static_cast<unsigned char>(*s)) & 0xFFFFFFFFU;
+        ++s;
+    }
+    return h;
+}
+
+// ============================================================================
+// Frostbite EBX Struct Views (Verified Sizes & Offsets in NFS14_typeinfo.bin)
+// ============================================================================
+
+struct DynamicLink {
+    fb::s32 id;
+};
+static_assert(sizeof(DynamicLink) == 0x04);
+
+struct EventSpec {
+    fb::s32 id;
+};
+static_assert(sizeof(EventSpec) == 0x04);
+
+struct EventConnection {
+    fb::DataContainer* source;
+    fb::DataContainer* target;
+    EventSpec sourceEvent;
+    EventSpec targetEvent;
+    uint32_t targetType;
+};
+static_assert(sizeof(EventConnection) == 0x20);
+
+struct ProfileOptionDataEnumItem {
+    const char* displayName;
+    bool isDefault;
+    uint8_t pad[7];
+};
+static_assert(sizeof(ProfileOptionDataEnumItem) == 0x10);
+
+// ============================================================================
+// Localization Table ("ID_RU_*" -> UTF-8)
+// ============================================================================
+
+struct LocEntry {
+    std::string_view key;
+    const char* value;
+};
+
+constexpr LocEntry kCustomStrings[] = {
+    // GAME Settings
+    {"ID_RU_IMPULSE_TRIGGERS", "Impulse Triggers"},
+    {"ID_RU_IMPULSE_TRIGGERS_HELP",
+     "Enable trigger vibration feedback for throttle, braking, wheel slip, and impacts on Xbox controllers."},
+    {"ID_RU_SKIP_INTRO", "Skip Intro"},
+    {"ID_RU_SKIP_INTRO_HELP",
+     "Automatically skip the startup logo and opening intro videos when launching the game."},
+
+    // PC SETTINGS - Custom Options
+    {"ID_RU_WINDOW_MODE", "Window Mode"},
+    {"ID_RU_WINDOW_MODE_HELP",
+     "Choose between Windowed, Borderless Fullscreen, or Exclusive Fullscreen display modes."},
+    {"ID_RU_WM_WINDOWED", "Windowed"},
+    {"ID_RU_WM_BORDERLESS", "Borderless"},
+    {"ID_RU_WM_FULLSCREEN", "Fullscreen"},
+
+    {"ID_RU_VSYNC", "VSync"},
+    {"ID_RU_VSYNC_HELP",
+     "Synchronize frame presentation with your display refresh rate to prevent screen tearing."},
+
+    {"ID_RU_LIMIT_FPS", "Limit FPS"},
+    {"ID_RU_LIMIT_FPS_HELP",
+     "Limit the maximum frame rate to match your display, reduce latency, or run uncapped."},
+    {"ID_RU_FPS_UNLIMITED", "Unlimited"},
+
+    {"ID_RU_RESOLUTION_SCALE", "Resolution Scale"},
+    {"ID_RU_RESOLUTION_SCALE_HELP",
+     "Scale internal 3D rendering resolution from 50% to 150% while keeping HUD elements sharp."},
+
+    {"ID_RU_ANTIALIASING", "Anti-Aliasing"},
+    {"ID_RU_ANTIALIASING_HELP",
+     "Smooth jagged geometry edges using native Frostbite FXAA or subpixel morphological SMAA."},
+    {"ID_RU_AA_NONE", "None"},
+    {"ID_RU_AA_FXAA_LOW", "FXAA Low"},
+    {"ID_RU_AA_FXAA_MED", "FXAA Medium"},
+    {"ID_RU_AA_FXAA", "FXAA"},
+    {"ID_RU_AA_SMAA", "SMAA"},
+
+    // PC SETTINGS - Restored Native Frostbite Quality Tiers
+    {"ID_RU_TEXTURE_QUALITY", "Texture Quality"},
+    {"ID_RU_TEXTURE_QUALITY_HELP",
+     "Adjust texture resolution, streaming pool budget, shader quality, and anisotropic filtering."},
+    {"ID_RU_MESH_QUALITY", "Mesh Quality"},
+    {"ID_RU_MESH_QUALITY_HELP",
+     "Adjust vehicle and world geometry detail, draw distances, and hardware tessellation."},
+    {"ID_RU_TERRAIN_QUALITY", "Terrain Quality"},
+    {"ID_RU_TERRAIN_QUALITY_HELP",
+     "Adjust landscape geometry detail and DirectX 11 terrain displacement mapping."},
+    {"ID_RU_UNDERGROWTH_QUALITY", "Undergrowth Quality"},
+    {"ID_RU_UNDERGROWTH_QUALITY_HELP",
+     "Adjust roadside foliage, grass scattering distance, and vegetation build budgets."},
+    {"ID_RU_HBAO_FULL", "HBAO Full"},
+
+    // EXTRAS - Rivals Unleashed Easter Egg Page
+    {"ID_RU_EXTRAS_BTN", "RIVALS UNLEASHED"},
+    {"ID_RU_EXTRAS_BTN_HELP",
+     "Read the story behind Rivals Unleashed and how Redview County was freed from its 30 FPS lock."},
+    {"ID_RU_EXTRAS_TITLE", "RIVALS UNLEASHED"},
+
+    {"ID_RU_CH1_TITLE", "ABOUT RIVALS UNLEASHED"},
+    {"ID_RU_CH1_BODY",
+     "Welcome to Redview County, unbound.\n\n"
+     "When Need for Speed Rivals launched in November 2013, Ghost Games built a breathtaking "
+     "storm-swept playground of coastal highways, snowy peaks, and relentless pursuits, "
+     "yet locked its entire simulation and presentation to 30 frames per second.\n\n"
+     "Rivals Unleashed is a labor of love crafted to let this Frostbite 3 classic breathe "
+     "at modern refresh rates without losing an ounce of its original soul."},
+
+    {"ID_RU_CH2_TITLE", "BREAKING THE 30 FPS BARRIER"},
+    {"ID_RU_CH2_BODY",
+     "Simply raising the frame rate cap in Rivals originally caused sped-up gameplay, "
+     "camera judder, broken Pursuit Tech timing, and physics instability.\n\n"
+     "Under the hood, Rivals Unleashed decouples rendering from the fixed simulation tick "
+     "and smoothly interpolates vehicle transforms, chase cameras, world-space HUD reticles, "
+     "and EMP lock-on tracking across every single frame.\n\n"
+     "Whether you cruise at 60 Hz, 144 Hz, or beyond, every drift and takedown feels razor-sharp."},
+
+    {"ID_RU_CH3_TITLE", "RESTORED ENGINE TECH"},
+    {"ID_RU_CH3_BODY",
+     "Deep inside Frostbite 3 lay genuine PC features that never surfaced in the original menus.\n\n"
+     "Rivals Unleashed unlocks native subpixel morphological SMAA, internal Resolution Scaling "
+     "with Lanczos resampling, Borderless Fullscreen, and the four hidden PC quality tiers "
+     "(Texture, Mesh, Terrain, and Undergrowth Quality), alongside stabilized mountain terrain "
+     "streaming and native Xbox controller Impulse Trigger feedback."},
+
+    {"ID_RU_CH4_TITLE", "THANK YOU FOR PLAYING"},
+    {"ID_RU_CH4_BODY",
+     "Great racing games deserve to outlive the hardware limits of their launch era.\n\n"
+     "Thank you to the original developers who poured their craft into Redview County's "
+     "dynamic weather, roaring engines, and high-stakes Cop-versus-Racer chases, "
+     "and thank YOU for strapping in and keeping Need for Speed Rivals alive.\n\n"
+     "See you on Kingfisher Road. Drive safe, or don't."},
+};
+
+const char* LookupCustomString(const char* sid) noexcept {
+    if (!sid || sid[0] != 'I' || sid[1] != 'D' || sid[2] != '_' ||
+        sid[3] != 'R' || sid[4] != 'U' || sid[5] != '_') {
+        return nullptr;
+    }
+    const std::string_view target{sid};
+    for (const auto& entry : kCustomStrings) {
+        if (entry.key == target) {
+            return entry.value;
+        }
+    }
+    return nullptr;
+}
+
+bool SafeCopyCustomStringSeh(const char* sid, char* outBuf, uint32_t bufSize) noexcept {
+    if (!sid || !outBuf || bufSize == 0) {
+        return false;
+    }
+    __try {
+        const char* resolved = LookupCustomString(sid);
+        if (!resolved) {
+            return false;
+        }
+        const size_t len = std::strlen(resolved);
+        const size_t copyLen = std::min<size_t>(len, static_cast<size_t>(bufSize - 1U));
+        if (copyLen > 0) {
+            std::memcpy(outBuf, resolved, copyLen);
+        }
+        outBuf[copyLen] = '\0';
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// ============================================================================
+// Permanent Aligned EBX Allocator & Low-Level SEH Helpers
+// ============================================================================
+
+__forceinline bool IsPlausibleAddr(uintptr_t addr) noexcept {
+    return addr >= 0x100000ULL && addr <= 0x00007FFFFFFEFFFFULL;
+}
+
+bool SafeReadPtr(uintptr_t addr, uintptr_t& out) noexcept {
+    if (!IsPlausibleAddr(addr) || (addr & 0x7ULL) != 0) {
+        return false;
+    }
+    __try {
+        out = *reinterpret_cast<const uintptr_t*>(addr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SafeReadI32(uintptr_t addr, int32_t& out) noexcept {
+    if (!IsPlausibleAddr(addr) || (addr & 0x3ULL) != 0) {
+        return false;
+    }
+    __try {
+        out = *reinterpret_cast<const int32_t*>(addr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SafeReadU32(uintptr_t addr, uint32_t& out) noexcept {
+    if (!IsPlausibleAddr(addr) || (addr & 0x3ULL) != 0) {
+        return false;
+    }
+    __try {
+        out = *reinterpret_cast<const uint32_t*>(addr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SafeReadCStr(uintptr_t ptrAddr, const char*& outStr) noexcept {
+    outStr = nullptr;
+    uintptr_t strPtr = 0;
+    if (!SafeReadPtr(ptrAddr, strPtr) || !IsPlausibleAddr(strPtr)) {
+        return false;
+    }
+    __try {
+        const char* p = reinterpret_cast<const char*>(strPtr);
+        for (size_t i = 0; i < 256; ++i) {
+            if (p[i] == '\0') {
+                outStr = p;
+                return true;
+            }
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void* AllocPermanentAligned(size_t size, size_t alignment = 16) noexcept {
+    const size_t safeSize = std::max<size_t>(size, 16);
+    void* mem = _aligned_malloc(safeSize, alignment);
+    if (mem) {
+        std::memset(mem, 0, safeSize);
+    }
+    return mem;
+}
+
+void PinDataContainerRefCount(void* obj) noexcept {
+    if (!obj) {
+        return;
+    }
+    // DataContainer: +0x08 m_flags (u16), +0x0A m_refCnt (u16)
+    *reinterpret_cast<uint16_t*>(reinterpret_cast<uintptr_t>(obj) + 0x0A) = 0x7FFFU;
+}
+
+void* CloneDataContainer(const void* src, size_t byteSize) noexcept {
+    if (!src || byteSize < 0x10) {
+        return nullptr;
+    }
+    void* dst = AllocPermanentAligned(byteSize, 16);
+    if (!dst) {
+        return nullptr;
+    }
+    std::memcpy(dst, src, byteSize);
+    PinDataContainerRefCount(dst);
+    return dst;
+}
+
+// Frostbite fb::Array<T> stores `int32_t size` at `((int32_t*)m_firstElement)[-1]`.
+// Allocate with a 16-byte prefix so `m_firstElement` is 16-byte aligned and `[-1]` holds count.
+template <typename T>
+T* AllocFbArray(const T* items, size_t count) noexcept {
+    const size_t totalBytes = 16 + std::max<size_t>(count, 1) * sizeof(T);
+    auto* raw = static_cast<uint8_t*>(AllocPermanentAligned(totalBytes, 16));
+    if (!raw) {
+        return nullptr;
+    }
+    auto* firstElem = reinterpret_cast<T*>(raw + 16);
+    reinterpret_cast<int32_t*>(firstElem)[-1] = static_cast<int32_t>(count);
+    if (count > 0 && items != nullptr) {
+        std::memcpy(firstElem, items, count * sizeof(T));
+    }
+    return firstElem;
+}
+
+template <typename T>
+size_t ReadFbArraySpan(uintptr_t arrayFieldAddr, const T*& outPtr) noexcept {
+    outPtr = nullptr;
+    uintptr_t dataAddr = 0;
+    if (!SafeReadPtr(arrayFieldAddr, dataAddr) || !IsPlausibleAddr(dataAddr)) {
+        return 0;
+    }
+    int32_t count = 0;
+    if (!SafeReadI32(dataAddr - sizeof(int32_t), count) || count <= 0 || count > 8192) {
+        return 0;
+    }
+    outPtr = reinterpret_cast<const T*>(dataAddr);
+    return static_cast<size_t>(count);
+}
+
+template <typename T>
+void WriteFieldSafe(uintptr_t fieldAddr, const T& value) {
+    bool wroteDirect = false;
+    __try {
+        *reinterpret_cast<T*>(fieldAddr) = value;
+        wroteDirect = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        wroteDirect = false;
+    }
+    if (!wroteDirect) {
+        mem::PatchBytes(fieldAddr, &value, sizeof(T));
+    }
+}
+
+// ============================================================================
+// Direct Engine Call Wrappers (SEH-Guarded)
+// ============================================================================
+
+using FnGetStringById          = void(__fastcall*)(const char*, char*, uint32_t);
+using FnLocMgrGetStringVt17    = void(__fastcall*)(void*, const char*, char*, uint32_t);
+using FnSaveSettings           = bool(__fastcall*)(void*);
+using FnFbStringSet            = void(__fastcall*)(void*, const char*, uint32_t);
+using FnNotifyPropChanged      = void(__fastcall*)(void*, uint8_t);
+using FnEntityFireEvent        = void(__fastcall*)(void*, void*, const void*, uint32_t);
+using FnCategoryGetBool        = bool(__fastcall*)(void*, const char*);
+using FnCategoryFindOptionData = void*(__fastcall*)(void*, const char*);
+using FnCategorySetBool        = void(__fastcall*)(void*, const char*, uint8_t);
+using FnWidgetAction           = void(__fastcall*)(void*);
+
+SafetyHookInline g_getStringByIdHook{};
+SafetyHookInline g_locMgrVt17Hook{};
+SafetyHookInline g_saveSettingsHook{};
+SafetyHookInline g_selectorGetValueHook{};
+SafetyHookInline g_selectorCanPrevHook{};
+SafetyHookInline g_selectorCanNextHook{};
+SafetyHookInline g_selectorSelPrevHook{};
+SafetyHookInline g_selectorSelNextHook{};
+SafetyHookInline g_selectorWidgetOnInitHook{};
+SafetyHookInline g_sliderWidgetOnInputHook{};
+SafetyHookInline g_sliderWidgetOnInitHook{};
+SafetyHookInline g_profileOptionBoolOnEventHook{};
+
+void* GetProfileOptionsCategoryPtr(int categoryIndex) noexcept {
+    uintptr_t mgr = 0;
+    if (!SafeReadPtr(kAddrProfileOptionsMgrGlobal, mgr) || !IsPlausibleAddr(mgr)) {
+        return nullptr;
+    }
+    return reinterpret_cast<void*>(mgr + 0x10ULL + static_cast<uintptr_t>(categoryIndex) * 0x60ULL);
+}
+
+void* FindRenderProfileOptionDataSeh(const char* uniqueId) noexcept {
+    void* cat = GetProfileOptionsCategoryPtr(1); // 1 = GstRender
+    if (!cat || !uniqueId) {
+        return nullptr;
+    }
+    __try {
+        const auto fn = reinterpret_cast<FnCategoryFindOptionData>(kAddrCategoryFindOptionData);
+        return fn(cat, uniqueId);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+bool GetRenderProfileBoolSeh(const char* uniqueId, bool fallback) noexcept {
+    void* cat = GetProfileOptionsCategoryPtr(1);
+    if (!cat || !uniqueId) {
+        return fallback;
+    }
+    __try {
+        const auto fn = reinterpret_cast<FnCategoryGetBool>(kAddrCategoryGetBool);
+        return fn(cat, uniqueId);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return fallback;
+    }
+}
+
+void SetRenderProfileBoolSeh(const char* uniqueId, bool enabled) noexcept {
+    void* cat = GetProfileOptionsCategoryPtr(1);
+    if (!cat || !uniqueId) {
+        return;
+    }
+    __try {
+        const auto fn = reinterpret_cast<FnCategorySetBool>(kAddrCategorySetBool);
+        fn(cat, uniqueId, enabled ? uint8_t{1} : uint8_t{0});
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+}
+
+void LocalizeSidToBuffer(const char* sid, char* outBuf, uint32_t bufSize) noexcept {
+    if (!outBuf || bufSize == 0) {
+        return;
+    }
+    outBuf[0] = '\0';
+    if (!sid || sid[0] == '\0') {
+        return;
+    }
+    if (SafeCopyCustomStringSeh(sid, outBuf, bufSize)) {
+        return;
+    }
+    __try {
+        const auto fn = reinterpret_cast<FnGetStringById>(kAddrGetStringById);
+        fn(sid, outBuf, bufSize);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        std::snprintf(outBuf, bufSize, "%s", sid);
+    }
+}
+
+void WritePropertyWriterFloatSeh(uintptr_t propWriterFieldAddr, float value) noexcept {
+    __try {
+        const uintptr_t pw = *reinterpret_cast<const uintptr_t*>(propWriterFieldAddr);
+        if (!IsPlausibleAddr(pw)) {
+            return;
+        }
+        const uintptr_t hdr = *reinterpret_cast<const uintptr_t*>(pw);
+        const uintptr_t storage = hdr & ~uintptr_t{3};
+        if (!IsPlausibleAddr(storage)) {
+            return;
+        }
+        *reinterpret_cast<uintptr_t*>(pw) = hdr | uintptr_t{3};
+        *reinterpret_cast<float*>(storage) = value;
+        const auto notifyFn = reinterpret_cast<FnNotifyPropChanged>(kAddrNotifyPropertyChanged);
+        notifyFn(reinterpret_cast<void*>(pw), static_cast<uint8_t>((~hdr) & uintptr_t{1}));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+}
+
+void WritePropertyWriterStringSeh(uintptr_t propWriterFieldAddr, const char* text) noexcept {
+    if (!text) {
+        return;
+    }
+    __try {
+        const uintptr_t pw = *reinterpret_cast<const uintptr_t*>(propWriterFieldAddr);
+        if (!IsPlausibleAddr(pw)) {
+            return;
+        }
+        const uintptr_t hdr = *reinterpret_cast<const uintptr_t*>(pw);
+        const uintptr_t storage = hdr & ~uintptr_t{3};
+        if (!IsPlausibleAddr(storage)) {
+            return;
+        }
+        *reinterpret_cast<uintptr_t*>(pw) = hdr | uintptr_t{3};
+        const auto strSetFn = reinterpret_cast<FnFbStringSet>(kAddrFbStringSet);
+        strSetFn(reinterpret_cast<void*>(storage), text, static_cast<uint32_t>(std::strlen(text)));
+        const auto notifyFn = reinterpret_cast<FnNotifyPropChanged>(kAddrNotifyPropertyChanged);
+        notifyFn(reinterpret_cast<void*>(pw), static_cast<uint8_t>((~hdr) & uintptr_t{1}));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+}
+
+void FireEntityEventOnSelfSeh(void* entity, uint32_t eventId) noexcept {
+    if (!entity) {
+        return;
+    }
+    __try {
+        const auto base = reinterpret_cast<uintptr_t>(entity);
+        void* bus = *reinterpret_cast<void* const*>(base + 0x20);
+        const void* data = *reinterpret_cast<const void* const*>(base + 0x28);
+        if (!bus || !data) {
+            return;
+        }
+        const auto fireFn = reinterpret_cast<FnEntityFireEvent>(kAddrEntityFireEvent);
+        fireFn(entity, bus, data, eventId);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+}
+
+// ============================================================================
+// Custom Settings State & Active Widget Registry
+// ============================================================================
+
+enum class CustomSelectorKind : size_t {
+    ImpulseTriggers = 0,
+    SkipIntro       = 1,
+    WindowMode      = 2,
+    VSync           = 3,
+    LimitFps        = 4,
+    AntiAliasing    = 5,
+    Count           = 6,
+};
+
+struct FpsChoice {
+    int displayHz = 0;     // 0 for Unlimited
+    int storedMaxFps = 0;  // -1 for Native, 0 for Unlimited, >0 for exact FPS
+    char label[32]{};
+};
+
+struct AaChoice {
+    AntiAliasingMode mode = AntiAliasingMode::SMAA;
+    const char* stringId = "ID_RU_AA_SMAA";
+};
+
+struct StagedDisplayState {
+    WindowMode windowMode = WindowMode::Borderless;
+    bool vsyncOn = true;
+    int maxFps = -1;
+    int fpsIndex = 0;
+    int resolutionScale = 100;
+    AntiAliasingMode antiAliasing = AntiAliasingMode::SMAA;
+    int aaIndex = 2;
+};
+
+constexpr size_t kSelectorKindCount = static_cast<size_t>(CustomSelectorKind::Count);
+constexpr size_t kMaxFpsChoices = 8;
+constexpr size_t kMaxAaChoices  = 5;
+
+SRWLOCK g_uiLock = SRWLOCK_INIT; // Leaf lock ONLY - never held across engine or external calls!
+
+StagedDisplayState g_stagedDisplay{};
+StagedDisplayState g_snapshotDisplay{};
+
+std::array<FpsChoice, kMaxFpsChoices> g_fpsChoices{};
+size_t g_fpsChoiceCount = 0;
+
+std::array<AaChoice, kMaxAaChoices> g_aaChoices{};
+size_t g_aaChoiceCount = 0;
+
+// Static buffers returned by SelectorListIface::vt[23] (read synchronously on UI main thread)
+std::array<std::array<char, 64>, kSelectorKindCount> g_selectorValueBufs{};
+
+constexpr size_t kMaxTrackedWidgetSlots = 4;
+
+std::array<const void*, kSelectorKindCount> g_selectorIfaceDataPtrs{};
+std::array<std::array<void*, kMaxTrackedWidgetSlots>, kSelectorKindCount> g_activeSelectorWidgets{};
+
+std::atomic<void*> g_resScaleIfaceData{nullptr};
+std::array<void*, kMaxTrackedWidgetSlots> g_activeResScaleSliderWidgets{};
+
+std::atomic<const void*> g_gameplayAnchorBoolData{nullptr};
+std::atomic<const void*> g_gameplayAnchorOptionAsset{nullptr};
+std::atomic<const void*> g_displayAnchorBoolData{nullptr};
+std::atomic<const void*> g_displayAnchorOptionAsset{nullptr};
+
+SRWLOCK g_patchLock = SRWLOCK_INIT;
+std::unordered_map<uintptr_t, uintptr_t> g_patchedBlueprints;
+std::atomic<void*> g_cachedGettingStartedBp{nullptr};
+alignas(16) uint8_t g_templateListIfaceBytes[0x38]{};
+std::atomic<bool> g_hasTemplateListIfaceSnapshot{false};
+
+int ClampResolutionScaleStep(int rawScale) noexcept {
+    return std::clamp(rawScale, 50, 150);
+}
+
+float ScalePercentToNormalized(int scalePercent) noexcept {
+    const int clamped = ClampResolutionScaleStep(scalePercent);
+    return static_cast<float>(clamped - 50) / 100.0f;
+}
+
+void RebuildDisplayChoiceTablesLocked(int currentMaxFps, AntiAliasingMode currentAa, double primaryHz) noexcept {
+    const double safeHz = (primaryHz >= 24.0 && primaryHz <= 1000.0) ? primaryHz : 60.0;
+    const int nativeHz = std::max(30, static_cast<int>(std::lround(safeHz)));
+    const int native95Hz = std::max(30, static_cast<int>(std::lround(safeHz * 0.95)));
+
+    struct CandidateFps {
+        int hz;
+        bool isNative;
+    };
+    CandidateFps candidates[6]{
+        {30, false},
+        {60, false},
+        {120, false},
+        {native95Hz, false},
+        {nativeHz, true},
+        {0, false},
+    };
+    size_t candCount = 5;
+    if (currentMaxFps > 0) {
+        candidates[candCount++] = {std::clamp(currentMaxFps, 15, 1000), false};
+    }
+
+    // Deduplicate colliding Hz values (preferring isNative = true so <Native> stores -1)
+    CandidateFps uniqueCands[6]{};
+    size_t uniqueCount = 0;
+    for (size_t i = 0; i < candCount; ++i) {
+        bool merged = false;
+        for (size_t j = 0; j < uniqueCount; ++j) {
+            if (uniqueCands[j].hz == candidates[i].hz) {
+                if (candidates[i].isNative) {
+                    uniqueCands[j].isNative = true;
+                }
+                merged = true;
+                break;
+            }
+        }
+        if (!merged && uniqueCount < 6) {
+            uniqueCands[uniqueCount++] = candidates[i];
+        }
+    }
+
+    std::sort(uniqueCands, uniqueCands + uniqueCount, [](const CandidateFps& a, const CandidateFps& b) {
+        return a.hz < b.hz;
+    });
+
+    g_fpsChoiceCount = 0;
+    for (size_t i = 0; i < uniqueCount && g_fpsChoiceCount + 1 < kMaxFpsChoices; ++i) {
+        FpsChoice& dst = g_fpsChoices[g_fpsChoiceCount++];
+        dst.displayHz = uniqueCands[i].hz;
+        dst.storedMaxFps = uniqueCands[i].isNative ? -1 : uniqueCands[i].hz;
+        std::snprintf(dst.label, sizeof(dst.label), "%d", uniqueCands[i].hz);
+    }
+    {
+        FpsChoice& unlim = g_fpsChoices[g_fpsChoiceCount++];
+        unlim.displayHz = 0;
+        unlim.storedMaxFps = 0;
+        unlim.label[0] = '\0'; // Localized via ID_RU_FPS_UNLIMITED
+    }
+
+    // Resolve active FPS index
+    int resolvedFpsIdx = 0;
+    bool matchedFps = false;
+    for (size_t i = 0; i < g_fpsChoiceCount; ++i) {
+        if (g_fpsChoices[i].storedMaxFps == currentMaxFps) {
+            resolvedFpsIdx = static_cast<int>(i);
+            matchedFps = true;
+            break;
+        }
+    }
+    if (!matchedFps && currentMaxFps > 0) {
+        for (size_t i = 0; i < g_fpsChoiceCount; ++i) {
+            if (g_fpsChoices[i].displayHz == currentMaxFps) {
+                resolvedFpsIdx = static_cast<int>(i);
+                break;
+            }
+        }
+    }
+    g_stagedDisplay.fpsIndex = resolvedFpsIdx;
+    g_stagedDisplay.maxFps = currentMaxFps;
+
+    // Anti-Aliasing choices: < None | FXAA | SMAA > (+ preserve FxaaLow / FxaaMedium if set in INI)
+    g_aaChoiceCount = 0;
+    g_aaChoices[g_aaChoiceCount++] = {AntiAliasingMode::None, "ID_RU_AA_NONE"};
+    if (currentAa == AntiAliasingMode::FxaaLow) {
+        g_aaChoices[g_aaChoiceCount++] = {AntiAliasingMode::FxaaLow, "ID_RU_AA_FXAA_LOW"};
+    } else if (currentAa == AntiAliasingMode::FxaaMedium) {
+        g_aaChoices[g_aaChoiceCount++] = {AntiAliasingMode::FxaaMedium, "ID_RU_AA_FXAA_MED"};
+    }
+    g_aaChoices[g_aaChoiceCount++] = {AntiAliasingMode::FXAA, "ID_RU_AA_FXAA"};
+    g_aaChoices[g_aaChoiceCount++] = {AntiAliasingMode::SMAA, "ID_RU_AA_SMAA"};
+
+    int resolvedAaIdx = static_cast<int>(g_aaChoiceCount - 1);
+    for (size_t i = 0; i < g_aaChoiceCount; ++i) {
+        if (g_aaChoices[i].mode == currentAa) {
+            resolvedAaIdx = static_cast<int>(i);
+            break;
+        }
+    }
+    g_stagedDisplay.antiAliasing = currentAa;
+    g_stagedDisplay.aaIndex = resolvedAaIdx;
+}
+
+bool TryFindCustomSelectorKindSeh(const void* ifaceEntity, CustomSelectorKind& outKind) noexcept {
+    if (!ifaceEntity) {
+        return false;
+    }
+    uintptr_t dataPtr = 0;
+    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(ifaceEntity) + 0x28, dataPtr) || !IsPlausibleAddr(dataPtr)) {
+        return false;
+    }
+    AcquireSRWLockShared(&g_uiLock);
+    for (size_t i = 0; i < kSelectorKindCount; ++i) {
+        if (g_selectorIfaceDataPtrs[i] == reinterpret_cast<const void*>(dataPtr)) {
+            outKind = static_cast<CustomSelectorKind>(i);
+            ReleaseSRWLockShared(&g_uiLock);
+            return true;
+        }
+    }
+    ReleaseSRWLockShared(&g_uiLock);
+
+    const char* sid = nullptr;
+    if (!SafeReadCStr(dataPtr + 0x18, sid) || !sid) {
+        return false;
+    }
+    if (std::strcmp(sid, "ID_RU_IMPULSE_TRIGGERS") == 0) {
+        outKind = CustomSelectorKind::ImpulseTriggers;
+        return true;
+    }
+    if (std::strcmp(sid, "ID_RU_SKIP_INTRO") == 0) {
+        outKind = CustomSelectorKind::SkipIntro;
+        return true;
+    }
+    if (std::strcmp(sid, "ID_RU_WINDOW_MODE") == 0) {
+        outKind = CustomSelectorKind::WindowMode;
+        return true;
+    }
+    if (std::strcmp(sid, "ID_RU_VSYNC") == 0) {
+        outKind = CustomSelectorKind::VSync;
+        return true;
+    }
+    if (std::strcmp(sid, "ID_RU_LIMIT_FPS") == 0) {
+        outKind = CustomSelectorKind::LimitFps;
+        return true;
+    }
+    if (std::strcmp(sid, "ID_RU_ANTIALIASING") == 0) {
+        outKind = CustomSelectorKind::AntiAliasing;
+        return true;
+    }
+    return false;
+}
+
+bool IsCustomResScaleSliderWidgetSeh(const void* sliderWidget, uintptr_t* outIfaceData = nullptr) noexcept {
+    if (outIfaceData) {
+        *outIfaceData = 0;
+    }
+    if (!sliderWidget) {
+        return false;
+    }
+    const auto wAddr = reinterpret_cast<uintptr_t>(sliderWidget);
+    uintptr_t vft = 0;
+    uintptr_t ifaceAddr = 0;
+    uintptr_t ifaceData = 0;
+    if (!SafeReadPtr(wAddr, vft) || vft != kVtableSliderWidget ||
+        !SafeReadPtr(wAddr + 0x1D8, ifaceAddr) || !IsPlausibleAddr(ifaceAddr) ||
+        !SafeReadPtr(ifaceAddr + 0x28, ifaceData) || !IsPlausibleAddr(ifaceData)) {
+        return false;
+    }
+    const void* cachedIfaceData = g_resScaleIfaceData.load(std::memory_order_acquire);
+    if (cachedIfaceData != nullptr && reinterpret_cast<const void*>(ifaceData) == cachedIfaceData) {
+        if (outIfaceData) {
+            *outIfaceData = ifaceData;
+        }
+        return true;
+    }
+    const char* sid = nullptr;
+    if (SafeReadCStr(ifaceData + 0x18, sid) && sid && std::strcmp(sid, "ID_RU_RESOLUTION_SCALE") == 0) {
+        if (outIfaceData) {
+            *outIfaceData = ifaceData;
+        }
+        return true;
+    }
+    return false;
+}
+
+void SyncResScaleSliderWidgetVisuals(void* sliderWidget, int scalePercent) noexcept {
+    uintptr_t liveIfaceData = 0;
+    if (!IsCustomResScaleSliderWidgetSeh(sliderWidget, &liveIfaceData)) {
+        return;
+    }
+    const float norm = ScalePercentToNormalized(scalePercent);
+    if (liveIfaceData != 0) {
+        WriteFieldSafe<float>(liveIfaceData + 0x30, norm);
+    }
+    if (void* cached = g_resScaleIfaceData.load(std::memory_order_acquire);
+        cached != nullptr && reinterpret_cast<uintptr_t>(cached) != liveIfaceData) {
+        WriteFieldSafe<float>(reinterpret_cast<uintptr_t>(cached) + 0x30, norm);
+    }
+    const auto wAddr = reinterpret_cast<uintptr_t>(sliderWidget);
+    WritePropertyWriterFloatSeh(wAddr + 0x1C8, norm);
+
+    char baseTitle[96]{};
+    LocalizeSidToBuffer("ID_RU_RESOLUTION_SCALE", baseTitle, sizeof(baseTitle));
+    char focusedLabel[128]{};
+    std::snprintf(
+        focusedLabel,
+        sizeof(focusedLabel),
+        "%s (%d%%)",
+        baseTitle[0] != '\0' ? baseTitle : "Resolution Scale",
+        ClampResolutionScaleStep(scalePercent));
+    WritePropertyWriterStringSeh(wAddr + 0x1D0, focusedLabel);
+}
+
+void RegisterWidgetSlotLocked(
+    std::array<void*, kMaxTrackedWidgetSlots>& slots,
+    void* widget,
+    uintptr_t expectedVft) noexcept {
+    if (!widget) {
+        return;
+    }
+    for (void* existing : slots) {
+        if (existing == widget) {
+            return;
+        }
+    }
+    for (void*& slot : slots) {
+        if (!slot) {
+            slot = widget;
+            return;
+        }
+        uintptr_t vft = 0;
+        if (!SafeReadPtr(reinterpret_cast<uintptr_t>(slot), vft) || vft != expectedVft) {
+            slot = widget;
+            return;
+        }
+    }
+    for (size_t i = 1; i < kMaxTrackedWidgetSlots; ++i) {
+        slots[i - 1] = slots[i];
+    }
+    slots[kMaxTrackedWidgetSlots - 1] = widget;
+}
+
+void InvokeSelectorWidgetRefreshSeh(void* widget) noexcept {
+    __try {
+        const auto syncTextFn = reinterpret_cast<FnWidgetAction>(kAddrSelectorSyncValueText);
+        const auto syncArrowsFn = reinterpret_cast<FnWidgetAction>(kAddrSelectorRefreshArrows);
+        syncTextFn(widget);
+        syncArrowsFn(widget);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+}
+
+void RefreshTrackedSelectorWidgetSeh(CustomSelectorKind kind) noexcept {
+    const size_t idx = static_cast<size_t>(kind);
+    std::array<void*, kMaxTrackedWidgetSlots> widgets{};
+    AcquireSRWLockShared(&g_uiLock);
+    widgets = g_activeSelectorWidgets[idx];
+    ReleaseSRWLockShared(&g_uiLock);
+
+    for (void* widget : widgets) {
+        if (!widget) {
+            continue;
+        }
+        uintptr_t vft = 0;
+        uintptr_t ifaceAddr = 0;
+        const auto wAddr = reinterpret_cast<uintptr_t>(widget);
+        if (!SafeReadPtr(wAddr, vft) || vft != kVtableSelectorWidget ||
+            !SafeReadPtr(wAddr + 0x1C8, ifaceAddr) || !IsPlausibleAddr(ifaceAddr)) {
+            continue;
+        }
+        CustomSelectorKind liveKind{};
+        if (!TryFindCustomSelectorKindSeh(reinterpret_cast<const void*>(ifaceAddr), liveKind) || liveKind != kind) {
+            continue;
+        }
+        InvokeSelectorWidgetRefreshSeh(widget);
+    }
+}
+
+void RefreshAllDisplayCustomWidgets() noexcept {
+    RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::WindowMode);
+    RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::VSync);
+    RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::LimitFps);
+    RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::AntiAliasing);
+
+    std::array<void*, kMaxTrackedWidgetSlots> sliderWidgets{};
+    int scale = 100;
+    AcquireSRWLockShared(&g_uiLock);
+    sliderWidgets = g_activeResScaleSliderWidgets;
+    scale = g_stagedDisplay.resolutionScale;
+    ReleaseSRWLockShared(&g_uiLock);
+
+    for (void* sliderWidget : sliderWidgets) {
+        if (sliderWidget) {
+            SyncResScaleSliderWidgetVisuals(sliderWidget, scale);
+        }
+    }
+}
+
+void SyncStagedStateFromLiveConfig() noexcept {
+    const Config cfg = Config::Get();
+    const double refreshHz = engine::GetPrimaryDisplayRefreshHz();
+    const bool liveVsync = (cfg.vsync >= 0) ? (cfg.vsync != 0) : GetRenderProfileBoolSeh("VSyncEnabled", true);
+    const int clampedScale = ClampResolutionScaleStep(cfg.resolutionScale);
+
+    AcquireSRWLockExclusive(&g_uiLock);
+    g_stagedDisplay.windowMode = cfg.windowMode;
+    g_stagedDisplay.vsyncOn = liveVsync;
+    g_stagedDisplay.resolutionScale = clampedScale;
+    RebuildDisplayChoiceTablesLocked(cfg.maxFps, cfg.antiAliasing, refreshHz);
+    g_snapshotDisplay = g_stagedDisplay;
+    ReleaseSRWLockExclusive(&g_uiLock);
+
+    if (void* resIface = g_resScaleIfaceData.load(std::memory_order_acquire); resIface != nullptr) {
+        WriteFieldSafe<float>(
+            reinterpret_cast<uintptr_t>(resIface) + 0x30,
+            ScalePercentToNormalized(clampedScale));
+    }
+}
+
+void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApply) noexcept {
+    const Config prevCfg = Config::Get();
+    const int targetVsync = state.vsyncOn ? 1 : 0;
+    const bool windowOrVsyncChanged =
+        (prevCfg.windowMode != state.windowMode) || (prevCfg.vsync != targetVsync);
+
+    Config cfg = prevCfg;
+    cfg.windowMode = state.windowMode;
+    cfg.borderlessFullscreen = (state.windowMode == WindowMode::Borderless);
+    cfg.vsync = targetVsync;
+    cfg.maxFps = state.maxFps;
+    cfg.resolutionScale = ClampResolutionScaleStep(state.resolutionScale);
+    cfg.antiAliasing = state.antiAliasing;
+    Config::Update(cfg);
+
+    SetRenderProfileBoolSeh("FullscreenEnabled", state.windowMode == WindowMode::Fullscreen);
+    SetRenderProfileBoolSeh("VSyncEnabled", state.vsyncOn);
+
+    engine::RequestImmediateSettingsSync();
+    if (forceWindowApply || windowOrVsyncChanged) {
+        display::ApplyWindowAndVSyncConfig();
+    }
+}
+
+int GetCustomSelectorIndexAndCount(CustomSelectorKind kind, int& outCount) noexcept {
+    if (kind == CustomSelectorKind::ImpulseTriggers) {
+        outCount = 2;
+        return Config::Get().enableImpulseTriggers ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
+    }
+    if (kind == CustomSelectorKind::SkipIntro) {
+        outCount = 2;
+        return Config::Get().skipIntro ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
+    }
+
+    AcquireSRWLockShared(&g_uiLock);
+    int curIdx = 0;
+    switch (kind) {
+    case CustomSelectorKind::WindowMode:
+        outCount = 3;
+        curIdx = std::clamp(static_cast<int>(g_stagedDisplay.windowMode), 0, 2);
+        break;
+    case CustomSelectorKind::VSync:
+        outCount = 2;
+        curIdx = g_stagedDisplay.vsyncOn ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
+        break;
+    case CustomSelectorKind::LimitFps:
+        outCount = static_cast<int>(g_fpsChoiceCount);
+        curIdx = (outCount > 0) ? std::clamp(g_stagedDisplay.fpsIndex, 0, outCount - 1) : 0;
+        break;
+    case CustomSelectorKind::AntiAliasing:
+        outCount = static_cast<int>(g_aaChoiceCount);
+        curIdx = (outCount > 0) ? std::clamp(g_stagedDisplay.aaIndex, 0, outCount - 1) : 0;
+        break;
+    default:
+        outCount = 1;
+        curIdx = 0;
+        break;
+    }
+    ReleaseSRWLockShared(&g_uiLock);
+    return curIdx;
+}
+
+void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
+    if (kind == CustomSelectorKind::ImpulseTriggers) {
+        Config cfg = Config::Get();
+        const int curIdx = cfg.enableImpulseTriggers ? 0 : 1;
+        const int nextIdx = std::clamp(curIdx + delta, 0, 1);
+        const bool enabled = (nextIdx == 0);
+        cfg.enableImpulseTriggers = enabled;
+        Config::Update(cfg);
+        input::SetImpulseTriggersEnabled(enabled);
+        return;
+    }
+    if (kind == CustomSelectorKind::SkipIntro) {
+        Config cfg = Config::Get();
+        const int curIdx = cfg.skipIntro ? 0 : 1;
+        const int nextIdx = std::clamp(curIdx + delta, 0, 1);
+        const bool enabled = (nextIdx == 0);
+        cfg.skipIntro = enabled;
+        Config::Update(cfg);
+        gameplay::SetSkipIntroEnabled(enabled);
+        return;
+    }
+
+    AcquireSRWLockExclusive(&g_uiLock);
+    switch (kind) {
+    case CustomSelectorKind::WindowMode: {
+        const int cur = std::clamp(static_cast<int>(g_stagedDisplay.windowMode), 0, 2);
+        const int nxt = std::clamp(cur + delta, 0, 2);
+        g_stagedDisplay.windowMode = static_cast<WindowMode>(nxt);
+        break;
+    }
+    case CustomSelectorKind::VSync: {
+        const int cur = g_stagedDisplay.vsyncOn ? 0 : 1;
+        const int nxt = std::clamp(cur + delta, 0, 1);
+        g_stagedDisplay.vsyncOn = (nxt == 0);
+        break;
+    }
+    case CustomSelectorKind::LimitFps: {
+        if (g_fpsChoiceCount > 0) {
+            const int maxIdx = static_cast<int>(g_fpsChoiceCount) - 1;
+            const int nxt = std::clamp(g_stagedDisplay.fpsIndex + delta, 0, maxIdx);
+            g_stagedDisplay.fpsIndex = nxt;
+            g_stagedDisplay.maxFps = g_fpsChoices[static_cast<size_t>(nxt)].storedMaxFps;
+        }
+        break;
+    }
+    case CustomSelectorKind::AntiAliasing: {
+        if (g_aaChoiceCount > 0) {
+            const int maxIdx = static_cast<int>(g_aaChoiceCount) - 1;
+            const int nxt = std::clamp(g_stagedDisplay.aaIndex + delta, 0, maxIdx);
+            g_stagedDisplay.aaIndex = nxt;
+            g_stagedDisplay.antiAliasing = g_aaChoices[static_cast<size_t>(nxt)].mode;
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    ReleaseSRWLockExclusive(&g_uiLock);
+}
+
+const char* FormatCustomSelectorValue(CustomSelectorKind kind) noexcept {
+    char* outBuf = g_selectorValueBufs[static_cast<size_t>(kind)].data();
+    constexpr uint32_t kBufCap = 64U;
+
+    int count = 0;
+    const int idx = GetCustomSelectorIndexAndCount(kind, count);
+
+    switch (kind) {
+    case CustomSelectorKind::ImpulseTriggers:
+    case CustomSelectorKind::SkipIntro:
+    case CustomSelectorKind::VSync:
+        LocalizeSidToBuffer(
+            idx == 0 ? "ID_MENU_CONTENT_SETTINGS_ON" : "ID_MENU_CONTENT_SETTINGS_OFF",
+            outBuf,
+            kBufCap);
+        return outBuf;
+
+    case CustomSelectorKind::WindowMode: {
+        const char* sid = "ID_RU_WM_BORDERLESS";
+        if (idx == 0) {
+            sid = "ID_RU_WM_WINDOWED";
+        } else if (idx == 2) {
+            sid = "ID_RU_WM_FULLSCREEN";
+        }
+        LocalizeSidToBuffer(sid, outBuf, kBufCap);
+        return outBuf;
+    }
+
+    case CustomSelectorKind::LimitFps: {
+        FpsChoice choice{};
+        AcquireSRWLockShared(&g_uiLock);
+        if (g_fpsChoiceCount > 0) {
+            choice = g_fpsChoices[static_cast<size_t>(std::clamp(idx, 0, static_cast<int>(g_fpsChoiceCount) - 1))];
+        }
+        ReleaseSRWLockShared(&g_uiLock);
+
+        if (choice.displayHz <= 0) {
+            LocalizeSidToBuffer("ID_RU_FPS_UNLIMITED", outBuf, kBufCap);
+        } else {
+            std::snprintf(outBuf, kBufCap, "%s", choice.label);
+        }
+        return outBuf;
+    }
+
+    case CustomSelectorKind::AntiAliasing: {
+        const char* sid = "ID_RU_AA_SMAA";
+        AcquireSRWLockShared(&g_uiLock);
+        if (g_aaChoiceCount > 0) {
+            sid = g_aaChoices[static_cast<size_t>(std::clamp(idx, 0, static_cast<int>(g_aaChoiceCount) - 1))].stringId;
+        }
+        ReleaseSRWLockShared(&g_uiLock);
+        LocalizeSidToBuffer(sid, outBuf, kBufCap);
+        return outBuf;
+    }
+
+    default:
+        outBuf[0] = '\0';
+        return outBuf;
+    }
+}
+
+// ============================================================================
+// Hook Detours
+// ============================================================================
+
+void __fastcall Hooked_GetStringById(const char* sid, char* outBuf, uint32_t bufSize) {
+    if (SafeCopyCustomStringSeh(sid, outBuf, bufSize)) {
+        return;
+    }
+    g_getStringByIdHook.call<void>(sid, outBuf, bufSize);
+}
+
+void __fastcall Hooked_LocMgrGetStringVt17(void* self, const char* sid, char* outBuf, uint32_t bufSize) {
+    if (SafeCopyCustomStringSeh(sid, outBuf, bufSize)) {
+        return;
+    }
+    g_locMgrVt17Hook.call<void>(self, sid, outBuf, bufSize);
+}
+
+bool __fastcall Hooked_ProfileOptionsSaveSettings(void* mgr) {
+    const bool ok = g_saveSettingsHook.call<bool>(mgr);
+    (void)Config::Save();
+    return ok;
+}
+
+const char* __fastcall Hooked_SelectorListGetValue(void* self) {
+    CustomSelectorKind kind{};
+    if (TryFindCustomSelectorKindSeh(self, kind)) {
+        return FormatCustomSelectorValue(kind);
+    }
+    return g_selectorGetValueHook.call<const char*>(self);
+}
+
+bool __fastcall Hooked_SelectorListCanPrev(void* self) {
+    CustomSelectorKind kind{};
+    if (TryFindCustomSelectorKindSeh(self, kind)) {
+        int count = 0;
+        const int idx = GetCustomSelectorIndexAndCount(kind, count);
+        return idx > 0;
+    }
+    return g_selectorCanPrevHook.call<bool>(self);
+}
+
+bool __fastcall Hooked_SelectorListCanNext(void* self) {
+    CustomSelectorKind kind{};
+    if (TryFindCustomSelectorKindSeh(self, kind)) {
+        int count = 0;
+        const int idx = GetCustomSelectorIndexAndCount(kind, count);
+        return (count > 1) && (idx + 1 < count);
+    }
+    return g_selectorCanNextHook.call<bool>(self);
+}
+
+bool __fastcall Hooked_SelectorListSelPrev(void* self) {
+    CustomSelectorKind kind{};
+    if (TryFindCustomSelectorKindSeh(self, kind)) {
+        // Original selPrev checks vt[24] (canSelectPrevious) and fires SelectPrevious (0xD15A9D7C),
+        // which triggers Obj[15:BoolEntityData].SetTrue (MenuModified = true) in PC SETTINGS.
+        const bool moved = g_selectorSelPrevHook.call<bool>(self);
+        if (moved) {
+            StepCustomSelectorOption(kind, -1);
+        }
+        return moved;
+    }
+    return g_selectorSelPrevHook.call<bool>(self);
+}
+
+bool __fastcall Hooked_SelectorListSelNext(void* self) {
+    CustomSelectorKind kind{};
+    if (TryFindCustomSelectorKindSeh(self, kind)) {
+        const bool moved = g_selectorSelNextHook.call<bool>(self);
+        if (moved) {
+            StepCustomSelectorOption(kind, +1);
+        }
+        return moved;
+    }
+    return g_selectorSelNextHook.call<bool>(self);
+}
+
+void __fastcall Hooked_SelectorWidgetOnInit(void* widget) {
+    g_selectorWidgetOnInitHook.call<void>(widget);
+    if (!widget) {
+        return;
+    }
+    uintptr_t ifaceAddr = 0;
+    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(widget) + 0x1C8, ifaceAddr) || !IsPlausibleAddr(ifaceAddr)) {
+        return;
+    }
+    CustomSelectorKind kind{};
+    if (!TryFindCustomSelectorKindSeh(reinterpret_cast<const void*>(ifaceAddr), kind)) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_uiLock);
+    RegisterWidgetSlotLocked(
+        g_activeSelectorWidgets[static_cast<size_t>(kind)], widget, kVtableSelectorWidget);
+    ReleaseSRWLockExclusive(&g_uiLock);
+
+    RefreshTrackedSelectorWidgetSeh(kind);
+}
+
+void __fastcall Hooked_SliderWidgetOnInit(void* widget) {
+    if (void* resIface = g_resScaleIfaceData.load(std::memory_order_acquire); resIface != nullptr) {
+        int scale = 100;
+        AcquireSRWLockShared(&g_uiLock);
+        scale = g_stagedDisplay.resolutionScale;
+        ReleaseSRWLockShared(&g_uiLock);
+        WriteFieldSafe<float>(
+            reinterpret_cast<uintptr_t>(resIface) + 0x30,
+            ScalePercentToNormalized(scale));
+    }
+
+    g_sliderWidgetOnInitHook.call<void>(widget);
+
+    if (!IsCustomResScaleSliderWidgetSeh(widget)) {
+        return;
+    }
+
+    int scale = 100;
+    AcquireSRWLockExclusive(&g_uiLock);
+    RegisterWidgetSlotLocked(g_activeResScaleSliderWidgets, widget, kVtableSliderWidget);
+    scale = g_stagedDisplay.resolutionScale;
+    ReleaseSRWLockExclusive(&g_uiLock);
+
+    SyncResScaleSliderWidgetVisuals(widget, scale);
+}
+
+bool __fastcall Hooked_SliderWidgetOnInput(void* widget, int action) {
+    if (!IsCustomResScaleSliderWidgetSeh(widget)) {
+        return g_sliderWidgetOnInputHook.call<bool>(widget, action);
+    }
+
+    uintptr_t widgetData = 0;
+    uintptr_t ifaceAddr  = 0;
+    int32_t incAction    = 3;
+    int32_t decAction    = 2;
+    const auto wAddr = reinterpret_cast<uintptr_t>(widget);
+    if (SafeReadPtr(wAddr + 0x28, widgetData) && IsPlausibleAddr(widgetData)) {
+        (void)SafeReadI32(widgetData + 0xC0, incAction);
+        (void)SafeReadI32(widgetData + 0xC4, decAction);
+    }
+    (void)SafeReadPtr(wAddr + 0x1D8, ifaceAddr);
+
+    if (action != decAction && action != incAction) {
+        return false;
+    }
+
+    int curScale = 100;
+    AcquireSRWLockShared(&g_uiLock);
+    curScale = g_stagedDisplay.resolutionScale;
+    ReleaseSRWLockShared(&g_uiLock);
+
+    int newScale = curScale;
+    uint32_t firedEventId = 0;
+    if (action == decAction) {
+        if (curScale > 50) {
+            newScale = std::max(50, ((curScale - 1) / 5) * 5);
+            firedEventId = static_cast<uint32_t>(kEvent_SliderDecrease);
+        }
+    } else if (action == incAction) {
+        if (curScale < 150) {
+            newScale = std::min(150, ((curScale + 5) / 5) * 5);
+            firedEventId = static_cast<uint32_t>(kEvent_SliderIncrease);
+        }
+    }
+
+    if (newScale != curScale) {
+        AcquireSRWLockExclusive(&g_uiLock);
+        g_stagedDisplay.resolutionScale = newScale;
+        ReleaseSRWLockExclusive(&g_uiLock);
+
+        SyncResScaleSliderWidgetVisuals(widget, newScale);
+        if (IsPlausibleAddr(ifaceAddr) && firedEventId != 0) {
+            FireEntityEventOnSelfSeh(reinterpret_cast<void*>(ifaceAddr), firedEventId);
+        }
+    }
+    return true;
+}
+
+void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEvent) {
+    uintptr_t selfData = 0;
+    uint32_t rawEventId = 0;
+    if (self && entityEvent) {
+        (void)SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x28, selfData);
+        (void)SafeReadU32(reinterpret_cast<uintptr_t>(entityEvent) + 0x08, rawEventId);
+    }
+
+    g_profileOptionBoolOnEventHook.call<void>(self, entityEvent);
+
+    if (selfData == 0 || rawEventId == 0) {
+        return;
+    }
+    const auto evId = static_cast<fb::s32>(rawEventId);
+    uintptr_t optPtr = 0;
+    (void)SafeReadPtr(selfData + 0x18, optPtr);
+
+    // 1. GAME Settings Reset to Default (anchored on Gameplay Bool option across all compartments)
+    const void* gpAnchorData = g_gameplayAnchorBoolData.load(std::memory_order_acquire);
+    const void* gpAnchorOpt  = g_gameplayAnchorOptionAsset.load(std::memory_order_acquire);
+    const bool isGameplayAnchor =
+        (gpAnchorData != nullptr && reinterpret_cast<const void*>(selfData) == gpAnchorData) ||
+        (gpAnchorOpt != nullptr && optPtr != 0 && reinterpret_cast<const void*>(optPtr) == gpAnchorOpt);
+    if (isGameplayAnchor) {
+        if (evId == kEvent_RestoreDefault) {
+            const Config shipped = Config::GetShippedDefaults();
+            Config cfg = Config::Get();
+            cfg.enableImpulseTriggers = shipped.enableImpulseTriggers;
+            cfg.skipIntro = shipped.skipIntro;
+            Config::Update(cfg);
+
+            input::SetImpulseTriggersEnabled(shipped.enableImpulseTriggers);
+            gameplay::SetSkipIntroEnabled(shipped.skipIntro);
+
+            RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::ImpulseTriggers);
+            RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::SkipIntro);
+        }
+        return;
+    }
+
+    // 2. PC SETTINGS Lifecycle (anchored on Obj[79] MotionBlurEnabled across all compartments)
+    const void* dispAnchorData = g_displayAnchorBoolData.load(std::memory_order_acquire);
+    const void* dispAnchorOpt  = g_displayAnchorOptionAsset.load(std::memory_order_acquire);
+    bool isDisplayAnchor =
+        (dispAnchorData != nullptr && reinterpret_cast<const void*>(selfData) == dispAnchorData) ||
+        (dispAnchorOpt != nullptr && optPtr != 0 && reinterpret_cast<const void*>(optPtr) == dispAnchorOpt);
+    if (!isDisplayAnchor && IsPlausibleAddr(optPtr)) {
+        int32_t cat = -1;
+        const char* uid = nullptr;
+        if (SafeReadI32(optPtr + 0x20, cat) && cat == 1 &&
+            SafeReadCStr(optPtr + 0x18, uid) && uid && std::strcmp(uid, "MotionBlurEnabled") == 0) {
+            isDisplayAnchor = true;
+        }
+    }
+
+    if (isDisplayAnchor) {
+        if (evId == kEvent_Snapshot) {
+            SyncStagedStateFromLiveConfig();
+            RefreshAllDisplayCustomWidgets();
+        } else if (evId == kEvent_Apply) {
+            StagedDisplayState toApply{};
+            AcquireSRWLockShared(&g_uiLock);
+            toApply = g_stagedDisplay;
+            ReleaseSRWLockShared(&g_uiLock);
+
+            CommitDisplayStateLive(toApply, true);
+        } else if (evId == kEvent_Revert) {
+            StagedDisplayState restored{};
+            AcquireSRWLockExclusive(&g_uiLock);
+            g_stagedDisplay = g_snapshotDisplay;
+            restored = g_stagedDisplay;
+            ReleaseSRWLockExclusive(&g_uiLock);
+
+            CommitDisplayStateLive(restored, false);
+            RefreshAllDisplayCustomWidgets();
+        } else if (evId == kEvent_RestoreDefault) {
+            const Config shipped = Config::GetShippedDefaults();
+            const double refreshHz = engine::GetPrimaryDisplayRefreshHz();
+            const bool defaultVsync = (shipped.vsync != 0); // Shipped default: VSync = On
+            const int defaultScale = ClampResolutionScaleStep(shipped.resolutionScale);
+
+            AcquireSRWLockExclusive(&g_uiLock);
+            g_stagedDisplay.windowMode = shipped.windowMode; // Borderless
+            g_stagedDisplay.vsyncOn = defaultVsync;
+            g_stagedDisplay.resolutionScale = defaultScale;
+            RebuildDisplayChoiceTablesLocked(shipped.maxFps, shipped.antiAliasing, refreshHz);
+            ReleaseSRWLockExclusive(&g_uiLock);
+
+            // Override vanilla's FullscreenEnabled = 1 default with shipped Borderless (0) & VSync = On (1)
+            SetRenderProfileBoolSeh("FullscreenEnabled", shipped.windowMode == WindowMode::Fullscreen);
+            SetRenderProfileBoolSeh("VSyncEnabled", defaultVsync);
+
+            RefreshAllDisplayCustomWidgets();
+        }
+    }
+}
+
+// ============================================================================
+// In-Memory UIWidgetBlueprint Patching Helpers
+// ============================================================================
+
+void* CreateSelectorListInterfaceData(
+    const void* templateListIface,
+    uint32_t fallbackFlags,
+    const char* labelSid,
+    const char* helpSid) noexcept {
+    void* data = nullptr;
+    if (templateListIface) {
+        data = CloneDataContainer(templateListIface, 0x38);
+    } else {
+        data = AllocPermanentAligned(0x38, 16);
+        if (data) {
+            uintptr_t vft = fb_patch::FindVtableForClass("UIMenuSelectorListInterfaceEntityData");
+            if (vft == 0) {
+                vft = kVtableSelectorListIfaceData;
+            }
+            *reinterpret_cast<uintptr_t*>(data) = vft;
+            PinDataContainerRefCount(data);
+            *reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(data) + 0x10) =
+                (fallbackFlags != 0) ? fallbackFlags : 0x0A000000U;
+        }
+    }
+    if (!data) {
+        return nullptr;
+    }
+    const auto addr = reinterpret_cast<uintptr_t>(data);
+    *reinterpret_cast<const char**>(addr + 0x18) = labelSid;
+    *reinterpret_cast<const char**>(addr + 0x20) = helpSid;
+    *reinterpret_cast<const char**>(addr + 0x28) = "";
+    *reinterpret_cast<uint8_t*>(addr + 0x30) = 1; // CanSelectPrevious
+    *reinterpret_cast<uint8_t*>(addr + 0x31) = 1; // CanSelectNext
+    return data;
+}
+
+void* CloneWidgetRef(const void* templateWidgetRef, const char* instanceName, void* overrideBp = nullptr) noexcept {
+    void* refObj = CloneDataContainer(templateWidgetRef, 0x170);
+    if (!refObj) {
+        return nullptr;
+    }
+    const auto addr = reinterpret_cast<uintptr_t>(refObj);
+    if (overrideBp) {
+        *reinterpret_cast<void**>(addr + 0x18) = overrideBp;
+    }
+    *reinterpret_cast<uint8_t*>(addr + 0x74) = 0; // Excluded = false
+    *reinterpret_cast<const char**>(addr + 0x100) = instanceName;
+    *reinterpret_cast<uint32_t*>(addr + 0x108) = Fnv1Hash32(instanceName);
+    *reinterpret_cast<uint8_t*>(addr + 0x11A) = 1; // IsWin32Layer = true
+    return refObj;
+}
+
+void* CreateProfileOptionEnumEntityData(const void* templateEnumEntityData, void* profileOptionAsset) noexcept {
+    if (!profileOptionAsset) {
+        return nullptr;
+    }
+    void* obj = nullptr;
+    if (templateEnumEntityData) {
+        obj = CloneDataContainer(templateEnumEntityData, 0x20);
+    } else {
+        obj = AllocPermanentAligned(0x20, 16);
+        if (obj) {
+            uintptr_t vft = fb_patch::FindVtableForClass("UIProfileOptionEntityEnumData");
+            if (vft == 0) {
+                vft = kVtableProfileOptionEnumData;
+            }
+            *reinterpret_cast<uintptr_t*>(obj) = vft;
+            PinDataContainerRefCount(obj);
+            *reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(obj) + 0x10) = 0x02000000U;
+        }
+    }
+    if (!obj) {
+        return nullptr;
+    }
+    *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(obj) + 0x18) = profileOptionAsset;
+    return obj;
+}
+
+void PatchRenderEnumItemsDefaultUltra(void* profileOptionEnumAsset) noexcept {
+    if (!profileOptionEnumAsset) {
+        return;
+    }
+    const auto optAddr = reinterpret_cast<uintptr_t>(profileOptionEnumAsset);
+    const ProfileOptionDataEnumItem* oldItems = nullptr;
+    const size_t count = ReadFbArraySpan<ProfileOptionDataEnumItem>(optAddr + 0x28, oldItems);
+    if (count < 4 || !oldItems) {
+        return;
+    }
+    bool alreadyUltraOnly = oldItems[3].isDefault;
+    for (size_t i = 0; i < count && alreadyUltraOnly; ++i) {
+        if (i != 3 && oldItems[i].isDefault) {
+            alreadyUltraOnly = false;
+        }
+    }
+    if (alreadyUltraOnly) {
+        return;
+    }
+    std::vector<ProfileOptionDataEnumItem> items(oldItems, oldItems + count);
+    for (size_t i = 0; i < items.size(); ++i) {
+        items[i].isDefault = (i == 3); // Index 3 = Ultra
+    }
+    if (auto* newArr = AllocFbArray(items.data(), items.size())) {
+        WriteFieldSafe<ProfileOptionDataEnumItem*>(optAddr + 0x28, newArr);
+    }
+}
+
+void PatchAmbientOcclusionFourthTier(void* aoOptionEnumAsset) noexcept {
+    if (!aoOptionEnumAsset) {
+        return;
+    }
+    const auto optAddr = reinterpret_cast<uintptr_t>(aoOptionEnumAsset);
+    const ProfileOptionDataEnumItem* oldItems = nullptr;
+    const size_t count = ReadFbArraySpan<ProfileOptionDataEnumItem>(optAddr + 0x28, oldItems);
+    if (count != 3 || !oldItems) {
+        return;
+    }
+    ProfileOptionDataEnumItem items[4]{};
+    items[0] = oldItems[0]; // Off
+    items[1] = oldItems[1]; // SSAO
+    items[2] = oldItems[2]; // HBAO (Default = true)
+    items[3].displayName = "ID_RU_HBAO_FULL";
+    items[3].isDefault = false;
+    if (auto* newArr = AllocFbArray(items, 4)) {
+        WriteFieldSafe<ProfileOptionDataEnumItem*>(optAddr + 0x28, newArr);
+    }
+}
+
+// Clones UI/Menu/UIMenuSliderButton so unfocused Obj[9] displays "50%".."150%" (BarValue + 0.5 -> Percent)
+// and unfocused Obj[8] displays "Resolution Scale" while focused Obj[10] displays "Resolution Scale (100%)".
+void* BuildResolutionScaleSliderBlueprint(const void* origSliderBp) noexcept {
+    const auto bpAddr = reinterpret_cast<uintptr_t>(origSliderBp);
+    uintptr_t origSliderObj = 0;
+    if (!IsPlausibleAddr(bpAddr) || !SafeReadPtr(bpAddr + 0x40, origSliderObj) || !IsPlausibleAddr(origSliderObj)) {
+        return nullptr;
+    }
+
+    const fb::PropertyConnection* origProps = nullptr;
+    const size_t propCount = ReadFbArraySpan<fb::PropertyConnection>(bpAddr + 0x18, origProps);
+    const EventConnection* origEvents = nullptr;
+    const size_t eventCount = ReadFbArraySpan<EventConnection>(bpAddr + 0x38, origEvents);
+    void* const* origComps = nullptr;
+    const size_t compCount = ReadFbArraySpan<void*>(origSliderObj + 0x30, origComps);
+    void* const* origLayers = nullptr;
+    const size_t layerCount = ReadFbArraySpan<void*>(origSliderObj + 0x20, origLayers);
+
+    if (propCount == 0 || !origProps || compCount == 0 || !origComps || layerCount == 0 || !origLayers) {
+        return nullptr;
+    }
+
+    // Identify Obj[16:FloatEntityData], Obj[19:MathOpEntityData], Obj[25:UIUnitLocalizationEntityData],
+    // Obj[8:Idle label], and Obj[24:Idle layer] via exact PropertyConnections in UIMenuSliderButton.
+    const void* origMathOp  = nullptr;
+    const void* origFloat   = nullptr;
+    const void* origUnitLoc = nullptr;
+    const void* origIdleLayer = nullptr;
+    for (size_t i = 0; i < propCount; ++i) {
+        const auto& pc = origProps[i];
+        if (pc.sourceFieldId == static_cast<fb::s32>(0xBC98A45Fu) &&
+            pc.targetFieldId == static_cast<fb::s32>(0x0B87D372u)) {
+            origMathOp = pc.target;
+        } else if (pc.sourceFieldId == kProp_Value &&
+                   pc.targetFieldId == static_cast<fb::s32>(0x0B87D373u)) {
+            origFloat = pc.source;
+        } else if (pc.sourceFieldId == static_cast<fb::s32>(0x0B87DF4Bu) &&
+                   pc.targetFieldId == static_cast<fb::s32>(0x35BC69ABu)) {
+            origIdleLayer = pc.target;
+        }
+    }
+    for (size_t i = 0; i < propCount; ++i) {
+        const auto& pc = origProps[i];
+        if (pc.source == origMathOp &&
+            pc.sourceFieldId == static_cast<fb::s32>(0x0B87DF4Bu) &&
+            pc.targetFieldId == kProp_Value) {
+            origUnitLoc = pc.target;
+            break;
+        }
+    }
+    if (!origMathOp || !origFloat || !origUnitLoc) {
+        return nullptr;
+    }
+
+    void* clonedBp = CloneDataContainer(origSliderBp, 0x48);
+    void* clonedSliderObj = CloneDataContainer(reinterpret_cast<const void*>(origSliderObj), 0xD0);
+    void* clonedFloat = CloneDataContainer(origFloat, 0x28);
+    void* clonedMathOp = CloneDataContainer(origMathOp, 0x28);
+    void* clonedUnitLoc = CloneDataContainer(origUnitLoc, 0x30);
+    if (!clonedBp || !clonedSliderObj || !clonedFloat || !clonedMathOp || !clonedUnitLoc) {
+        return nullptr;
+    }
+
+    *reinterpret_cast<const char**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x10) =
+        "UI/Menu/UIMenuResolutionScaleSliderButton";
+    *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x40) = clonedSliderObj;
+
+    // BarValue (0.0 .. 1.0) + 0.5005f -> LocalizationUnits_Percent (11) => "50%" .. "150%"
+    // (+0.0005f = +0.05% bias prevents cvttsd2si truncation at 0.55f + 0.5f = 104.999992% -> "105%")
+    *reinterpret_cast<float*>(reinterpret_cast<uintptr_t>(clonedFloat) + 0x1C) = 0.5005f;
+    const int32_t addOp = 0; // MathOp_Add
+    *reinterpret_cast<int32_t**>(reinterpret_cast<uintptr_t>(clonedMathOp) + 0x20) = AllocFbArray(&addOp, 1);
+    *reinterpret_cast<int32_t*>(reinterpret_cast<uintptr_t>(clonedUnitLoc) + 0x20) = 11; // LocalizationUnits_Percent
+    *reinterpret_cast<int32_t*>(reinterpret_cast<uintptr_t>(clonedUnitLoc) + 0x24) = 0;  // Precision = 0
+
+    // Clone Idle layer + Idle label (Obj[8]) so unfocused left text stays "Resolution Scale"
+    // while focused Selected label (Obj[10]) displays live "Resolution Scale (100%)".
+    const void* origIdleLabel = nullptr;
+    void* clonedIdleLabel = nullptr;
+    void* clonedIdleLayer = nullptr;
+    if (origIdleLayer) {
+        void* const* idleElems = nullptr;
+        const size_t idleElemCount = ReadFbArraySpan<void*>(reinterpret_cast<uintptr_t>(origIdleLayer) + 0x20, idleElems);
+        for (size_t i = 0; i < propCount && !origIdleLabel; ++i) {
+            if (origProps[i].source == reinterpret_cast<const void*>(origSliderObj) &&
+                origProps[i].sourceFieldId == kProp_Label &&
+                origProps[i].targetFieldId == kProp_String) {
+                for (size_t j = 0; j < idleElemCount; ++j) {
+                    if (idleElems[j] == origProps[i].target) {
+                        origIdleLabel = idleElems[j];
+                        break;
+                    }
+                }
+            }
+        }
+        if (origIdleLabel && idleElemCount > 0) {
+            clonedIdleLabel = CloneDataContainer(origIdleLabel, 0x130);
+            clonedIdleLayer = CloneDataContainer(origIdleLayer, 0x68);
+            if (clonedIdleLabel && clonedIdleLayer) {
+                *reinterpret_cast<const char**>(reinterpret_cast<uintptr_t>(clonedIdleLabel) + 0x120) =
+                    "Resolution Scale";
+                std::vector<void*> newIdleElems(idleElems, idleElems + idleElemCount);
+                for (void*& elem : newIdleElems) {
+                    if (elem == origIdleLabel) {
+                        elem = clonedIdleLabel;
+                    }
+                }
+                *reinterpret_cast<void***>(reinterpret_cast<uintptr_t>(clonedIdleLayer) + 0x20) =
+                    AllocFbArray(newIdleElems.data(), newIdleElems.size());
+            }
+        }
+    }
+
+    if (clonedIdleLayer) {
+        std::vector<void*> newLayers(origLayers, origLayers + layerCount);
+        for (void*& lyr : newLayers) {
+            if (lyr == origIdleLayer) {
+                lyr = clonedIdleLayer;
+            }
+        }
+        *reinterpret_cast<void***>(reinterpret_cast<uintptr_t>(clonedSliderObj) + 0x20) =
+            AllocFbArray(newLayers.data(), newLayers.size());
+    }
+
+    std::vector<void*> newComps(origComps, origComps + compCount);
+    for (void*& comp : newComps) {
+        if (comp == origFloat) {
+            comp = clonedFloat;
+        } else if (comp == origMathOp) {
+            comp = clonedMathOp;
+        } else if (comp == origUnitLoc) {
+            comp = clonedUnitLoc;
+        }
+    }
+    *reinterpret_cast<void***>(reinterpret_cast<uintptr_t>(clonedSliderObj) + 0x30) =
+        AllocFbArray(newComps.data(), newComps.size());
+
+    auto remapObj = [&](fb::DataContainer* p) -> fb::DataContainer* {
+        const void* raw = p;
+        if (raw == reinterpret_cast<const void*>(origSliderObj)) {
+            return static_cast<fb::DataContainer*>(clonedSliderObj);
+        }
+        if (raw == origFloat) {
+            return static_cast<fb::DataContainer*>(clonedFloat);
+        }
+        if (raw == origMathOp) {
+            return static_cast<fb::DataContainer*>(clonedMathOp);
+        }
+        if (raw == origUnitLoc) {
+            return static_cast<fb::DataContainer*>(clonedUnitLoc);
+        }
+        if (clonedIdleLayer && raw == origIdleLayer) {
+            return static_cast<fb::DataContainer*>(clonedIdleLayer);
+        }
+        if (clonedIdleLabel && raw == origIdleLabel) {
+            return static_cast<fb::DataContainer*>(clonedIdleLabel);
+        }
+        return p;
+    };
+
+    std::vector<fb::PropertyConnection> newProps;
+    newProps.reserve(propCount);
+    for (size_t i = 0; i < propCount; ++i) {
+        const auto& pc = origProps[i];
+        // Omit Label -> IdleLabel connection so IdleLabel displays static "Resolution Scale"
+        if (clonedIdleLabel &&
+            pc.source == reinterpret_cast<const void*>(origSliderObj) &&
+            pc.sourceFieldId == kProp_Label &&
+            pc.target == origIdleLabel) {
+            continue;
+        }
+        fb::PropertyConnection copy = pc;
+        copy.source = remapObj(copy.source);
+        copy.target = remapObj(copy.target);
+        newProps.push_back(copy);
+    }
+    *reinterpret_cast<fb::PropertyConnection**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x18) =
+        AllocFbArray(newProps.data(), newProps.size());
+
+    if (eventCount > 0 && origEvents) {
+        std::vector<EventConnection> newEvents(origEvents, origEvents + eventCount);
+        for (auto& ec : newEvents) {
+            ec.source = remapObj(ec.source);
+            ec.target = remapObj(ec.target);
+        }
+        *reinterpret_cast<EventConnection**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x38) =
+            AllocFbArray(newEvents.data(), newEvents.size());
+    }
+
+    return clonedBp;
+}
+
+// ============================================================================
+// 1. Patch Main Settings Hub (UI/Menu/Settings/SubMenuSettingsWidget)
+// ============================================================================
+
+void PatchSubMenuSettingsWidget(uintptr_t bpAddr) {
+    uintptr_t subMenuObj = 0;
+    if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleAddr(subMenuObj)) {
+        return;
+    }
+
+    const fb::LinkConnection* origLinks = nullptr;
+    const size_t linkCount = ReadFbArraySpan<fb::LinkConnection>(bpAddr + 0x20, origLinks);
+    if (linkCount == 0 || !origLinks) {
+        return;
+    }
+
+    std::vector<fb::LinkConnection> nonButtonLinks;
+    std::vector<fb::LinkConnection> buttonLinks;
+    for (size_t i = 0; i < linkCount; ++i) {
+        if (origLinks[i].source == reinterpret_cast<const void*>(subMenuObj) &&
+            origLinks[i].sourceFieldId == kLink_ButtonInterfaces) {
+            buttonLinks.push_back(origLinks[i]);
+        } else {
+            nonButtonLinks.push_back(origLinks[i]);
+        }
+    }
+    if (buttonLinks.empty()) {
+        return;
+    }
+
+    // Desired hub order: GAME, PC SETTINGS, AUDIO, CONTROLS, KEYBOARD, EXTRAS, EXIT GAME (+ hidden console slots)
+    constexpr const char* kDesiredOrder[] = {
+        "ID_MENU_BUTTON_GAME",
+        "ID_MENU_BUTTON_DISPLAY",
+        "ID_MENU_BUTTON_AUDIO",
+        "ID_MENU_BUTTON_CONTROLS",
+        "ID_MENU_BUTTON_KEYBOARD",
+        "ID_MENU_BUTTON_MISC",
+        "ID_EXIT",
+    };
+
+    std::vector<bool> used(buttonLinks.size(), false);
+    std::vector<fb::LinkConnection> orderedButtons;
+    orderedButtons.reserve(buttonLinks.size());
+
+    for (const char* desiredSid : kDesiredOrder) {
+        for (size_t i = 0; i < buttonLinks.size(); ++i) {
+            if (used[i] || !buttonLinks[i].target) {
+                continue;
+            }
+            const char* labelSid = nullptr;
+            if (SafeReadCStr(reinterpret_cast<uintptr_t>(buttonLinks[i].target) + 0x18, labelSid) &&
+                labelSid != nullptr && std::strcmp(labelSid, desiredSid) == 0) {
+                orderedButtons.push_back(buttonLinks[i]);
+                used[i] = true;
+                break;
+            }
+        }
+    }
+    for (size_t i = 0; i < buttonLinks.size(); ++i) {
+        if (!used[i]) {
+            orderedButtons.push_back(buttonLinks[i]);
+        }
+    }
+
+    std::vector<fb::LinkConnection> finalLinks;
+    finalLinks.reserve(nonButtonLinks.size() + orderedButtons.size());
+    finalLinks.insert(finalLinks.end(), nonButtonLinks.begin(), nonButtonLinks.end());
+    finalLinks.insert(finalLinks.end(), orderedButtons.begin(), orderedButtons.end());
+
+    if (auto* newArr = AllocFbArray(finalLinks.data(), finalLinks.size())) {
+        WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, newArr);
+        log::Info("SettingsMenuMod: reordered SubMenuSettingsWidget (PC SETTINGS next to GAME).");
+    }
+}
+
+// ============================================================================
+// 2. Patch GAME Settings (UI/Menu/Settings/SubMenuSettingsGameplayWidget)
+// ============================================================================
+
+void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
+    uintptr_t subMenuObj = 0;
+    if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleAddr(subMenuObj)) {
+        return;
+    }
+
+    void* const* layers = nullptr;
+    const size_t layerCount = ReadFbArraySpan<void*>(subMenuObj + 0x20, layers);
+    void* const* comps = nullptr;
+    const size_t compCount = ReadFbArraySpan<void*>(subMenuObj + 0x30, comps);
+    const fb::PropertyConnection* origProps = nullptr;
+    const size_t propCount = ReadFbArraySpan<fb::PropertyConnection>(bpAddr + 0x18, origProps);
+    const fb::LinkConnection* origLinks = nullptr;
+    const size_t linkCount = ReadFbArraySpan<fb::LinkConnection>(bpAddr + 0x20, origLinks);
+    const EventConnection* origEvents = nullptr;
+    const size_t eventCount = ReadFbArraySpan<EventConnection>(bpAddr + 0x38, origEvents);
+
+    if (layerCount == 0 || !layers || !layers[0] || compCount == 0 || !comps || linkCount == 0 || !origLinks) {
+        return;
+    }
+
+    const auto buttonsLayerAddr = reinterpret_cast<uintptr_t>(layers[0]);
+    void* const* layerElems = nullptr;
+    const size_t elemCount = ReadFbArraySpan<void*>(buttonsLayerAddr + 0x20, layerElems);
+    if (elemCount == 0 || !layerElems) {
+        return;
+    }
+
+    // Find selector row template ("units"), reset_to_default row, SequenceEntityData, and RestoreDefault anchor bool
+    const void* templateSelectorRef = nullptr;
+    const void* resetRowRef = nullptr;
+    uint32_t fallbackIfaceFlags = 0x0A000000U;
+
+    std::vector<fb::LinkConnection> menuItemLinks;
+    std::vector<fb::LinkConnection> otherLinks;
+    for (size_t i = 0; i < linkCount; ++i) {
+        const auto& lc = origLinks[i];
+        if (lc.source == reinterpret_cast<const void*>(subMenuObj) && lc.sourceFieldId == kLink_MenuItems) {
+            menuItemLinks.push_back(lc);
+            const char* instName = nullptr;
+            if (lc.target && SafeReadCStr(reinterpret_cast<uintptr_t>(lc.target) + 0x100, instName) && instName) {
+                if (std::strcmp(instName, "units") == 0) {
+                    templateSelectorRef = lc.target;
+                } else if (std::strcmp(instName, "reset_to_default") == 0) {
+                    resetRowRef = lc.target;
+                }
+            }
+        } else {
+            otherLinks.push_back(lc);
+            if (lc.sourceFieldId == kLink_Interface && lc.target) {
+                (void)SafeReadU32(reinterpret_cast<uintptr_t>(lc.target) + 0x10, fallbackIfaceFlags);
+            }
+        }
+    }
+
+    if (!templateSelectorRef && !menuItemLinks.empty()) {
+        templateSelectorRef = menuItemLinks[0].target;
+    }
+    if (!templateSelectorRef) {
+        return;
+    }
+
+    fb::DataContainer* seqEntityData = nullptr;
+    for (size_t i = 0; i < propCount; ++i) {
+        if (origProps[i].targetFieldId == kProp_Flash && origProps[i].source != nullptr) {
+            seqEntityData = origProps[i].source;
+            break;
+        }
+    }
+
+    // Record anchor UIProfileOptionEntityBoolData receiving RestoreDefault (0x4B4ED1A6)
+    for (size_t i = 0; i < eventCount; ++i) {
+        if (origEvents[i].sourceEvent.id == kEvent_SplitterOut &&
+            origEvents[i].targetEvent.id == kEvent_RestoreDefault &&
+            origEvents[i].target != nullptr) {
+            // Verify target's ProfileOptionData has Category == 4 (GstGameplay)
+            uintptr_t optPtr = 0;
+            int32_t cat = -1;
+            if (SafeReadPtr(reinterpret_cast<uintptr_t>(origEvents[i].target) + 0x18, optPtr) &&
+                IsPlausibleAddr(optPtr) && SafeReadI32(optPtr + 0x20, cat) && cat == 4) {
+                g_gameplayAnchorBoolData.store(origEvents[i].target, std::memory_order_release);
+                g_gameplayAnchorOptionAsset.store(reinterpret_cast<const void*>(optPtr), std::memory_order_release);
+                break;
+            }
+        }
+    }
+
+    const void* tmplListIface = g_hasTemplateListIfaceSnapshot.load(std::memory_order_acquire)
+                                    ? static_cast<const void*>(g_templateListIfaceBytes)
+                                    : nullptr;
+
+    void* impulseRef = CloneWidgetRef(templateSelectorRef, "ru_impulse_triggers");
+    void* impulseIface = CreateSelectorListInterfaceData(
+        tmplListIface,
+        fallbackIfaceFlags,
+        "ID_RU_IMPULSE_TRIGGERS",
+        "ID_RU_IMPULSE_TRIGGERS_HELP");
+
+    void* skipIntroRef = CloneWidgetRef(templateSelectorRef, "ru_skip_intro");
+    void* skipIntroIface = CreateSelectorListInterfaceData(
+        tmplListIface,
+        fallbackIfaceFlags,
+        "ID_RU_SKIP_INTRO",
+        "ID_RU_SKIP_INTRO_HELP");
+
+    if (!impulseRef || !impulseIface || !skipIntroRef || !skipIntroIface) {
+        return;
+    }
+
+    AcquireSRWLockExclusive(&g_uiLock);
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::ImpulseTriggers)] = impulseIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::SkipIntro)]       = skipIntroIface;
+    ReleaseSRWLockExclusive(&g_uiLock);
+
+    // Insert both custom rows immediately before reset_to_default
+    auto insertPos = menuItemLinks.end();
+    for (auto it = menuItemLinks.begin(); it != menuItemLinks.end(); ++it) {
+        if (it->target == resetRowRef) {
+            insertPos = it;
+            break;
+        }
+    }
+    const fb::LinkConnection impulseMenuLink{
+        reinterpret_cast<fb::DataContainer*>(subMenuObj),
+        static_cast<fb::DataContainer*>(impulseRef),
+        kLink_MenuItems,
+        0,
+    };
+    const fb::LinkConnection skipMenuLink{
+        reinterpret_cast<fb::DataContainer*>(subMenuObj),
+        static_cast<fb::DataContainer*>(skipIntroRef),
+        kLink_MenuItems,
+        0,
+    };
+    insertPos = menuItemLinks.insert(insertPos, skipMenuLink);
+    menuItemLinks.insert(insertPos, impulseMenuLink);
+
+    // Repack OffsetY = 4.0f + 72.0f * i across all 8 Gameplay rows (<= VisibleButtonCount = 9)
+    for (size_t i = 0; i < menuItemLinks.size(); ++i) {
+        if (menuItemLinks[i].target) {
+            const float offsetY = 4.0f + 72.0f * static_cast<float>(i);
+            WriteFieldSafe<float>(reinterpret_cast<uintptr_t>(menuItemLinks[i].target) + 0x138, offsetY);
+        }
+    }
+
+    otherLinks.push_back(fb::LinkConnection{
+        static_cast<fb::DataContainer*>(impulseRef),
+        static_cast<fb::DataContainer*>(impulseIface),
+        kLink_Interface,
+        0,
+    });
+    otherLinks.push_back(fb::LinkConnection{
+        static_cast<fb::DataContainer*>(skipIntroRef),
+        static_cast<fb::DataContainer*>(skipIntroIface),
+        kLink_Interface,
+        0,
+    });
+
+    std::vector<fb::LinkConnection> newLinks;
+    newLinks.reserve(menuItemLinks.size() + otherLinks.size());
+    newLinks.insert(newLinks.end(), menuItemLinks.begin(), menuItemLinks.end());
+    newLinks.insert(newLinks.end(), otherLinks.begin(), otherLinks.end());
+
+    std::vector<void*> newElems(layerElems, layerElems + elemCount);
+    newElems.push_back(impulseRef);
+    newElems.push_back(skipIntroRef);
+
+    std::vector<void*> newComps(comps, comps + compCount);
+    newComps.push_back(impulseIface);
+    newComps.push_back(skipIntroIface);
+
+    std::vector<fb::PropertyConnection> newProps(origProps, origProps + propCount);
+    if (seqEntityData) {
+        for (void* rowRef : {impulseRef, skipIntroRef}) {
+            newProps.push_back(fb::PropertyConnection{
+                seqEntityData,
+                static_cast<fb::DataContainer*>(rowRef),
+                kProp_GameplayFlashTrack,
+                kProp_Flash,
+                false,
+            });
+            newProps.push_back(fb::PropertyConnection{
+                seqEntityData,
+                static_cast<fb::DataContainer*>(rowRef),
+                kProp_GameplayAlphaTrack,
+                kProp_Alpha,
+                false,
+            });
+        }
+    }
+
+    WriteFieldSafe<void**>(buttonsLayerAddr + 0x20, AllocFbArray(newElems.data(), newElems.size()));
+    WriteFieldSafe<void**>(subMenuObj + 0x30, AllocFbArray(newComps.data(), newComps.size()));
+    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, AllocFbArray(newLinks.data(), newLinks.size()));
+    WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, AllocFbArray(newProps.data(), newProps.size()));
+
+    log::Info("SettingsMenuMod: added Impulse Triggers & Skip Intro to GAME settings (%zu rows).", menuItemLinks.size());
+}
+
+// ============================================================================
+// 3. Patch PC SETTINGS (UI/Menu/Settings/SubMenuSettingsDisplayWidget)
+// ============================================================================
+
+void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
+    uintptr_t subMenuObj = 0;
+    if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleAddr(subMenuObj)) {
+        return;
+    }
+
+    void* const* layers = nullptr;
+    const size_t layerCount = ReadFbArraySpan<void*>(subMenuObj + 0x20, layers);
+    void* const* comps = nullptr;
+    const size_t compCount = ReadFbArraySpan<void*>(subMenuObj + 0x30, comps);
+    const fb::PropertyConnection* origProps = nullptr;
+    const size_t propCount = ReadFbArraySpan<fb::PropertyConnection>(bpAddr + 0x18, origProps);
+    const fb::LinkConnection* origLinks = nullptr;
+    const size_t linkCount = ReadFbArraySpan<fb::LinkConnection>(bpAddr + 0x20, origLinks);
+    const EventConnection* origEvents = nullptr;
+    const size_t eventCount = ReadFbArraySpan<EventConnection>(bpAddr + 0x38, origEvents);
+
+    if (layerCount == 0 || !layers || !layers[0] || compCount == 0 || !comps ||
+        propCount == 0 || !origProps || linkCount == 0 || !origLinks || eventCount == 0 || !origEvents) {
+        return;
+    }
+
+    const auto buttonsLayerAddr = reinterpret_cast<uintptr_t>(layers[0]);
+    void* const* layerElems = nullptr;
+    const size_t elemCount = ReadFbArraySpan<void*>(buttonsLayerAddr + 0x20, layerElems);
+    if (elemCount < 2 || !layerElems) {
+        return;
+    }
+
+    // Locate vanilla row references by InstanceName
+    auto findVanillaRow = [&](const char* name) -> fb::DataContainer* {
+        for (size_t i = 0; i < linkCount; ++i) {
+            if (origLinks[i].source == reinterpret_cast<const void*>(subMenuObj) &&
+                origLinks[i].sourceFieldId == kLink_MenuItems && origLinks[i].target) {
+                const char* instName = nullptr;
+                if (SafeReadCStr(reinterpret_cast<uintptr_t>(origLinks[i].target) + 0x100, instName) &&
+                    instName && std::strcmp(instName, name) == 0) {
+                    return origLinks[i].target;
+                }
+            }
+        }
+        return nullptr;
+    };
+
+    fb::DataContainer* rowScreenRes   = findVanillaRow("screen_resolution");
+    fb::DataContainer* rowFullScreen  = findVanillaRow("full_screen");
+    fb::DataContainer* rowGamma       = findVanillaRow("gamma_correction");
+    fb::DataContainer* rowShadowLevel = findVanillaRow("shadow_level");
+    fb::DataContainer* rowHeadlights  = findVanillaRow("headlight_shadows");
+    fb::DataContainer* rowReflection  = findVanillaRow("reflection_quality");
+    fb::DataContainer* rowEffects     = findVanillaRow("effects_quality");
+    fb::DataContainer* rowAmbientOcc  = findVanillaRow("ambient_occlusion");
+    fb::DataContainer* rowMotionBlur  = findVanillaRow("motion_blur");
+    fb::DataContainer* rowReset       = findVanillaRow("reset_to_default");
+
+    if (!rowScreenRes || !rowFullScreen || !rowGamma || !rowShadowLevel || !rowReset) {
+        return;
+    }
+
+    // Locate interface templates, VecBuilder, Sequence, MenuModified Bool, FullScreen OnOff/Bool, and 5 EventSplitters
+    const void* templateListIface   = nullptr;
+    const void* templateSliderIface = nullptr;
+    const void* fullScreenOldIface  = nullptr;
+    const void* motionBlurIface     = nullptr;
+
+    for (size_t i = 0; i < linkCount; ++i) {
+        const auto& lc = origLinks[i];
+        if (lc.sourceFieldId != kLink_Interface || !lc.target) {
+            continue;
+        }
+        if (lc.source == rowShadowLevel) {
+            templateListIface = lc.target;
+        } else if (lc.source == rowGamma) {
+            templateSliderIface = lc.target;
+        } else if (lc.source == rowFullScreen) {
+            fullScreenOldIface = lc.target;
+        } else if (lc.source == rowMotionBlur) {
+            motionBlurIface = lc.target;
+        }
+    }
+    if (!templateListIface || !templateSliderIface) {
+        return;
+    }
+    if (mem::IsMemoryReadable(reinterpret_cast<uintptr_t>(templateListIface), sizeof(g_templateListIfaceBytes))) {
+        std::memcpy(g_templateListIfaceBytes, templateListIface, sizeof(g_templateListIfaceBytes));
+        g_hasTemplateListIfaceSnapshot.store(true, std::memory_order_release);
+    }
+
+    fb::DataContainer* vecBuilderData = nullptr;
+    fb::DataContainer* seqEntityData  = nullptr;
+    fb::DataContainer* menuModBool    = nullptr;
+    const void* templateEnumEntity    = nullptr;
+    const void* fullScreenOldBoolEnt  = nullptr;
+
+    for (size_t i = 0; i < propCount; ++i) {
+        const auto& pc = origProps[i];
+        if (pc.sourceFieldId == kProp_Vec3 && pc.targetFieldId == kProp_PositionOffset) {
+            vecBuilderData = pc.source;
+        } else if (pc.targetFieldId == kProp_Flash && pc.source != nullptr) {
+            seqEntityData = pc.source;
+        } else if (pc.target == reinterpret_cast<const void*>(subMenuObj) && pc.targetFieldId == kProp_MenuModified) {
+            menuModBool = pc.source;
+        } else if (pc.target == templateListIface && pc.sourceFieldId == kProp_EnumDisplayString) {
+            templateEnumEntity = pc.source;
+        } else if (fullScreenOldIface && pc.target == fullScreenOldIface && pc.sourceFieldId == kProp_Value) {
+            fullScreenOldBoolEnt = pc.source;
+        } else if (motionBlurIface && pc.target == motionBlurIface && pc.sourceFieldId == kProp_Value && pc.source != nullptr) {
+            g_displayAnchorBoolData.store(pc.source, std::memory_order_release);
+            uintptr_t mbOptPtr = 0;
+            if (SafeReadPtr(reinterpret_cast<uintptr_t>(pc.source) + 0x18, mbOptPtr) && IsPlausibleAddr(mbOptPtr)) {
+                g_displayAnchorOptionAsset.store(reinterpret_cast<const void*>(mbOptPtr), std::memory_order_release);
+            }
+        }
+    }
+    if (!vecBuilderData || !seqEntityData || !menuModBool) {
+        return;
+    }
+
+    // Locate the 5 EventSplitters (Snapshot, Apply x2 [Obj31 & Obj32], Revert, RestoreDefault)
+    std::vector<fb::DataContainer*> snapshotSplitters;
+    std::vector<fb::DataContainer*> applySplitters;
+    std::vector<fb::DataContainer*> revertSplitters;
+    std::vector<fb::DataContainer*> restoreSplitters;
+    if (templateEnumEntity) {
+        for (size_t i = 0; i < eventCount; ++i) {
+            const auto& ec = origEvents[i];
+            if (ec.target != templateEnumEntity || ec.sourceEvent.id != kEvent_SplitterOut || !ec.source) {
+                continue;
+            }
+            if (ec.targetEvent.id == kEvent_Snapshot) {
+                snapshotSplitters.push_back(ec.source);
+            } else if (ec.targetEvent.id == kEvent_Apply) {
+                applySplitters.push_back(ec.source);
+            } else if (ec.targetEvent.id == kEvent_Revert) {
+                revertSplitters.push_back(ec.source);
+            } else if (ec.targetEvent.id == kEvent_RestoreDefault) {
+                restoreSplitters.push_back(ec.source);
+            }
+        }
+    }
+
+    // Resolve & patch hidden Frostbite ProfileOptionDataEnum assets + AmbientOcclusion 4th tier
+    void* texQualityOpt   = FindRenderProfileOptionDataSeh("TextureQuality");
+    void* meshQualityOpt  = FindRenderProfileOptionDataSeh("MeshQuality");
+    void* terrainQualOpt  = FindRenderProfileOptionDataSeh("TerrainQuality");
+    void* undergrowthOpt  = FindRenderProfileOptionDataSeh("UndergrowthQuality");
+    void* ambientOccOpt   = FindRenderProfileOptionDataSeh("AmbientOcclusion");
+
+    PatchRenderEnumItemsDefaultUltra(meshQualityOpt);
+    PatchRenderEnumItemsDefaultUltra(undergrowthOpt);
+    PatchAmbientOcclusionFourthTier(ambientOccOpt);
+
+    // Build custom row widgets & interface DataContainers
+    void* windowModeIface = CreateSelectorListInterfaceData(
+        templateListIface, 0x0A000000U, "ID_RU_WINDOW_MODE", "ID_RU_WINDOW_MODE_HELP");
+
+    void* vsyncRef   = CloneWidgetRef(rowShadowLevel, "ru_vsync");
+    void* vsyncIface = CreateSelectorListInterfaceData(
+        templateListIface, 0x0A000000U, "ID_RU_VSYNC", "ID_RU_VSYNC_HELP");
+
+    void* fpsRef   = CloneWidgetRef(rowShadowLevel, "ru_limit_fps");
+    void* fpsIface = CreateSelectorListInterfaceData(
+        templateListIface, 0x0A000000U, "ID_RU_LIMIT_FPS", "ID_RU_LIMIT_FPS_HELP");
+
+    uintptr_t origSliderBp = 0;
+    (void)SafeReadPtr(reinterpret_cast<uintptr_t>(rowGamma) + 0x18, origSliderBp);
+    void* clonedSliderBp = BuildResolutionScaleSliderBlueprint(reinterpret_cast<const void*>(origSliderBp));
+    void* resScaleRef = CloneWidgetRef(rowGamma, "ru_resolution_scale", clonedSliderBp);
+    void* resScaleIface = CloneDataContainer(templateSliderIface, 0x38);
+    if (resScaleIface) {
+        const auto rsiAddr = reinterpret_cast<uintptr_t>(resScaleIface);
+        *reinterpret_cast<const char**>(rsiAddr + 0x18) = "ID_RU_RESOLUTION_SCALE";
+        *reinterpret_cast<const char**>(rsiAddr + 0x20) = "ID_RU_RESOLUTION_SCALE_HELP";
+        *reinterpret_cast<float*>(rsiAddr + 0x28) = 0.0f; // Min (Quirk #1: must be 0.0..1.0)
+        *reinterpret_cast<float*>(rsiAddr + 0x2C) = 1.0f; // Max
+        *reinterpret_cast<float*>(rsiAddr + 0x30) = ScalePercentToNormalized(Config::Get().resolutionScale);
+    }
+
+    void* aaRef   = CloneWidgetRef(rowShadowLevel, "ru_antialiasing");
+    void* aaIface = CreateSelectorListInterfaceData(
+        templateListIface, 0x0A000000U, "ID_RU_ANTIALIASING", "ID_RU_ANTIALIASING_HELP");
+
+    if (!windowModeIface || !vsyncRef || !vsyncIface || !fpsRef || !fpsIface ||
+        !resScaleRef || !resScaleIface || !aaRef || !aaIface) {
+        return;
+    }
+
+    AcquireSRWLockExclusive(&g_uiLock);
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::WindowMode)]   = windowModeIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::VSync)]        = vsyncIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::LimitFps)]     = fpsIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::AntiAliasing)] = aaIface;
+    ReleaseSRWLockExclusive(&g_uiLock);
+    g_resScaleIfaceData.store(resScaleIface, std::memory_order_release);
+
+    SyncStagedStateFromLiveConfig();
+
+    std::vector<void*> addedElemRefs{vsyncRef, fpsRef, resScaleRef, aaRef};
+    std::vector<void*> addedComps{windowModeIface, vsyncIface, fpsIface, resScaleIface, aaIface};
+
+    std::vector<fb::PropertyConnection> newProps;
+    newProps.reserve(propCount + 40);
+    for (size_t i = 0; i < propCount; ++i) {
+        if (fullScreenOldIface &&
+            (origProps[i].source == fullScreenOldIface || origProps[i].target == fullScreenOldIface)) {
+            continue;
+        }
+        newProps.push_back(origProps[i]);
+    }
+
+    std::vector<EventConnection> newEvents;
+    newEvents.reserve(eventCount + 64);
+    for (size_t i = 0; i < eventCount; ++i) {
+        // Disconnect vanilla full_screen OnOff & FullscreenEnabled ProfileOptionEntityBool so
+        // vanilla Revert / RestoreDefault never forces FullscreenEnabled = 1 over Borderless!
+        if ((fullScreenOldIface &&
+             (origEvents[i].source == fullScreenOldIface || origEvents[i].target == fullScreenOldIface)) ||
+            (fullScreenOldBoolEnt &&
+             (origEvents[i].source == fullScreenOldBoolEnt || origEvents[i].target == fullScreenOldBoolEnt))) {
+            continue;
+        }
+        newEvents.push_back(origEvents[i]);
+    }
+
+    std::vector<fb::LinkConnection> nonMenuLinks;
+    nonMenuLinks.reserve(linkCount + 16);
+    for (size_t i = 0; i < linkCount; ++i) {
+        if (origLinks[i].source == reinterpret_cast<const void*>(subMenuObj) &&
+            origLinks[i].sourceFieldId == kLink_MenuItems) {
+            continue;
+        }
+        if (origLinks[i].source == rowFullScreen && origLinks[i].sourceFieldId == kLink_Interface) {
+            nonMenuLinks.push_back(fb::LinkConnection{
+                rowFullScreen,
+                static_cast<fb::DataContainer*>(windowModeIface),
+                kLink_Interface,
+                0,
+            });
+            continue;
+        }
+        nonMenuLinks.push_back(origLinks[i]);
+    }
+
+    auto wireNewRowCommon = [&](void* rowRef, bool isSlider) {
+        newProps.push_back(fb::PropertyConnection{
+            vecBuilderData,
+            static_cast<fb::DataContainer*>(rowRef),
+            kProp_Vec3,
+            kProp_PositionOffset,
+            false,
+        });
+        newProps.push_back(fb::PropertyConnection{
+            seqEntityData,
+            static_cast<fb::DataContainer*>(rowRef),
+            kProp_DisplayFlashTrack,
+            kProp_Flash,
+            false,
+        });
+        newProps.push_back(fb::PropertyConnection{
+            seqEntityData,
+            static_cast<fb::DataContainer*>(rowRef),
+            kProp_DisplayAlphaTrack,
+            isSlider ? kProp_WidgetAlpha : kProp_Alpha,
+            false,
+        });
+    };
+
+    auto wireSelectorModifiedEvents = [&](void* listIface) {
+        newEvents.push_back(EventConnection{
+            static_cast<fb::DataContainer*>(listIface),
+            menuModBool,
+            EventSpec{kEvent_SelectNext},
+            EventSpec{kEvent_SetTrue},
+            kEventTargetClient,
+        });
+        newEvents.push_back(EventConnection{
+            static_cast<fb::DataContainer*>(listIface),
+            menuModBool,
+            EventSpec{kEvent_SelectPrevious},
+            EventSpec{kEvent_SetTrue},
+            kEventTargetClient,
+        });
+    };
+
+    // Wire custom rows
+    wireSelectorModifiedEvents(windowModeIface);
+
+    for (auto [rowRef, listIface] : {
+             std::pair{vsyncRef, vsyncIface},
+             std::pair{fpsRef, fpsIface},
+             std::pair{aaRef, aaIface},
+         }) {
+        wireNewRowCommon(rowRef, false);
+        wireSelectorModifiedEvents(listIface);
+        nonMenuLinks.push_back(fb::LinkConnection{
+            static_cast<fb::DataContainer*>(rowRef),
+            static_cast<fb::DataContainer*>(listIface),
+            kLink_Interface,
+            0,
+        });
+    }
+
+    // Wire Resolution Scale slider
+    wireNewRowCommon(resScaleRef, true);
+    nonMenuLinks.push_back(fb::LinkConnection{
+        static_cast<fb::DataContainer*>(resScaleRef),
+        static_cast<fb::DataContainer*>(resScaleIface),
+        kLink_Interface,
+        0,
+    });
+    newEvents.push_back(EventConnection{
+        static_cast<fb::DataContainer*>(resScaleIface),
+        menuModBool,
+        EventSpec{kEvent_SliderIncrease},
+        EventSpec{kEvent_SetTrue},
+        kEventTargetClient,
+    });
+    newEvents.push_back(EventConnection{
+        static_cast<fb::DataContainer*>(resScaleIface),
+        menuModBool,
+        EventSpec{kEvent_SliderDecrease},
+        EventSpec{kEvent_SetTrue},
+        kEventTargetClient,
+    });
+
+    // Helper to build & wire unlocked Frostbite ProfileOptionDataEnum rows
+    auto buildUnlockedQualityRow = [&](const char* instName,
+                                       const char* labelSid,
+                                       const char* helpSid,
+                                       void* optAsset) -> fb::DataContainer* {
+        if (!optAsset) {
+            return nullptr;
+        }
+        void* rowRef = CloneWidgetRef(rowShadowLevel, instName);
+        void* listIface = CreateSelectorListInterfaceData(templateListIface, 0x0A000000U, labelSid, helpSid);
+        void* enumEnt = CreateProfileOptionEnumEntityData(templateEnumEntity, optAsset);
+        if (!rowRef || !listIface || !enumEnt) {
+            return nullptr;
+        }
+
+        addedElemRefs.push_back(rowRef);
+        addedComps.push_back(listIface);
+        addedComps.push_back(enumEnt);
+
+        wireNewRowCommon(rowRef, false);
+        wireSelectorModifiedEvents(listIface);
+
+        nonMenuLinks.push_back(fb::LinkConnection{
+            static_cast<fb::DataContainer*>(rowRef),
+            static_cast<fb::DataContainer*>(listIface),
+            kLink_Interface,
+            0,
+        });
+        newProps.push_back(fb::PropertyConnection{
+            static_cast<fb::DataContainer*>(enumEnt),
+            static_cast<fb::DataContainer*>(listIface),
+            kProp_EnumDisplayString,
+            kProp_Value,
+            false,
+        });
+        newEvents.push_back(EventConnection{
+            static_cast<fb::DataContainer*>(listIface),
+            static_cast<fb::DataContainer*>(enumEnt),
+            EventSpec{kEvent_SelectNext},
+            EventSpec{kEvent_EnumNext},
+            kEventTargetClient,
+        });
+        newEvents.push_back(EventConnection{
+            static_cast<fb::DataContainer*>(listIface),
+            static_cast<fb::DataContainer*>(enumEnt),
+            EventSpec{kEvent_SelectPrevious},
+            EventSpec{kEvent_EnumPrevious},
+            kEventTargetClient,
+        });
+
+        for (fb::DataContainer* sp : snapshotSplitters) {
+            newEvents.push_back(EventConnection{
+                sp, static_cast<fb::DataContainer*>(enumEnt),
+                EventSpec{kEvent_SplitterOut}, EventSpec{kEvent_Snapshot}, kEventTargetClient});
+        }
+        for (fb::DataContainer* sp : applySplitters) {
+            newEvents.push_back(EventConnection{
+                sp, static_cast<fb::DataContainer*>(enumEnt),
+                EventSpec{kEvent_SplitterOut}, EventSpec{kEvent_Apply}, kEventTargetClient});
+        }
+        for (fb::DataContainer* sp : revertSplitters) {
+            newEvents.push_back(EventConnection{
+                sp, static_cast<fb::DataContainer*>(enumEnt),
+                EventSpec{kEvent_SplitterOut}, EventSpec{kEvent_Revert}, kEventTargetClient});
+        }
+        for (fb::DataContainer* sp : restoreSplitters) {
+            newEvents.push_back(EventConnection{
+                sp, static_cast<fb::DataContainer*>(enumEnt),
+                EventSpec{kEvent_SplitterOut}, EventSpec{kEvent_RestoreDefault}, kEventTargetClient});
+        }
+
+        return static_cast<fb::DataContainer*>(rowRef);
+    };
+
+    fb::DataContainer* rowTexQuality = buildUnlockedQualityRow(
+        "ru_texture_quality", "ID_RU_TEXTURE_QUALITY", "ID_RU_TEXTURE_QUALITY_HELP", texQualityOpt);
+    fb::DataContainer* rowMeshQuality = buildUnlockedQualityRow(
+        "ru_mesh_quality", "ID_RU_MESH_QUALITY", "ID_RU_MESH_QUALITY_HELP", meshQualityOpt);
+    fb::DataContainer* rowTerrainQuality = buildUnlockedQualityRow(
+        "ru_terrain_quality", "ID_RU_TERRAIN_QUALITY", "ID_RU_TERRAIN_QUALITY_HELP", terrainQualOpt);
+    fb::DataContainer* rowUndergrowthQuality = buildUnlockedQualityRow(
+        "ru_undergrowth_quality", "ID_RU_UNDERGROWTH_QUALITY", "ID_RU_UNDERGROWTH_QUALITY_HELP", undergrowthOpt);
+
+    // Exact 18-row PC-first layout
+    fb::DataContainer* const desiredRows[] = {
+        rowScreenRes,                                        // 1. Screen Resolution
+        rowFullScreen,                                       // 2. Window Mode
+        static_cast<fb::DataContainer*>(vsyncRef),           // 3. VSync
+        static_cast<fb::DataContainer*>(fpsRef),             // 4. Limit FPS
+        static_cast<fb::DataContainer*>(resScaleRef),        // 5. Resolution Scale
+        rowGamma,                                            // 6. Gamma Correction
+        static_cast<fb::DataContainer*>(aaRef),              // 7. Anti-Aliasing
+        rowTexQuality,                                       // 8. Texture Quality
+        rowMeshQuality,                                      // 9. Mesh Quality
+        rowShadowLevel,                                      // 10. Lighting Quality
+        rowHeadlights,                                       // 11. Headlight Shadows
+        rowReflection,                                       // 12. Reflection Quality
+        rowEffects,                                          // 13. Effects Quality
+        rowTerrainQuality,                                   // 14. Terrain Quality
+        rowUndergrowthQuality,                               // 15. Undergrowth Quality
+        rowAmbientOcc,                                       // 16. Ambient Occlusion
+        rowMotionBlur,                                       // 17. Motion Blur
+        rowReset,                                            // 18. Reset to Default
+    };
+
+    std::vector<fb::LinkConnection> finalLinks;
+    finalLinks.reserve(std::size(desiredRows) + nonMenuLinks.size());
+    size_t visibleIdx = 0;
+    for (fb::DataContainer* row : desiredRows) {
+        if (!row) {
+            continue;
+        }
+        const float offsetY = 4.0f + 72.0f * static_cast<float>(visibleIdx++);
+        WriteFieldSafe<float>(reinterpret_cast<uintptr_t>(row) + 0x138, offsetY);
+        finalLinks.push_back(fb::LinkConnection{
+            reinterpret_cast<fb::DataContainer*>(subMenuObj),
+            row,
+            kLink_MenuItems,
+            0,
+        });
+    }
+    finalLinks.insert(finalLinks.end(), nonMenuLinks.begin(), nonMenuLinks.end());
+
+    // Keep TopArrow & BottomArrow (the last 2 bitmap elements in Buttons.Elements) on top at the end
+    std::vector<void*> newElems;
+    newElems.reserve(elemCount + addedElemRefs.size());
+    const size_t insertBeforeArrows = (elemCount >= 2) ? (elemCount - 2) : elemCount;
+    for (size_t i = 0; i < insertBeforeArrows; ++i) {
+        newElems.push_back(layerElems[i]);
+    }
+    newElems.insert(newElems.end(), addedElemRefs.begin(), addedElemRefs.end());
+    for (size_t i = insertBeforeArrows; i < elemCount; ++i) {
+        newElems.push_back(layerElems[i]);
+    }
+
+    std::vector<void*> newComps(comps, comps + compCount);
+    newComps.insert(newComps.end(), addedComps.begin(), addedComps.end());
+
+    WriteFieldSafe<void**>(buttonsLayerAddr + 0x20, AllocFbArray(newElems.data(), newElems.size()));
+    WriteFieldSafe<void**>(subMenuObj + 0x30, AllocFbArray(newComps.data(), newComps.size()));
+    WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, AllocFbArray(newProps.data(), newProps.size()));
+    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, AllocFbArray(finalLinks.data(), finalLinks.size()));
+    WriteFieldSafe<EventConnection*>(bpAddr + 0x38, AllocFbArray(newEvents.data(), newEvents.size()));
+
+    log::Info("SettingsMenuMod: rebuilt PC SETTINGS with %zu ordered rows.", visibleIdx);
+}
+
+// ============================================================================
+// 4. Patch EXTRAS Easter Egg (SubMenuExtraWidget + SubMenuExtraContainerWidget)
+// ============================================================================
+
+void PatchSubMenuExtraWidget(uintptr_t bpAddr) {
+    uintptr_t subMenuObj = 0;
+    uintptr_t ifaceDesc  = 0;
+    if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleAddr(subMenuObj) ||
+        !SafeReadPtr(bpAddr + 0x28, ifaceDesc) || !IsPlausibleAddr(ifaceDesc)) {
+        return;
+    }
+
+    void* const* comps = nullptr;
+    const size_t compCount = ReadFbArraySpan<void*>(subMenuObj + 0x30, comps);
+    const fb::LinkConnection* origLinks = nullptr;
+    const size_t linkCount = ReadFbArraySpan<fb::LinkConnection>(bpAddr + 0x20, origLinks);
+    if (compCount == 0 || !comps || linkCount == 0 || !origLinks) {
+        return;
+    }
+
+    // Find CREDITS button (Obj[4], UIMenuButtonInterfaceWithInfoEntityData)
+    const void* creditsBtn = nullptr;
+    for (size_t i = 0; i < linkCount; ++i) {
+        if (origLinks[i].source == reinterpret_cast<const void*>(subMenuObj) &&
+            origLinks[i].sourceFieldId == kLink_ButtonInterfaces && origLinks[i].target) {
+            const char* labelSid = nullptr;
+            if (SafeReadCStr(reinterpret_cast<uintptr_t>(origLinks[i].target) + 0x18, labelSid) &&
+                labelSid && std::strcmp(labelSid, "ID_MENU_BUTTON_CREDITS") == 0) {
+                creditsBtn = origLinks[i].target;
+                break;
+            }
+        }
+    }
+    if (!creditsBtn) {
+        return;
+    }
+
+    void* unleashedBtn = CloneDataContainer(creditsBtn, 0x50);
+    if (!unleashedBtn) {
+        return;
+    }
+    const auto btnAddr = reinterpret_cast<uintptr_t>(unleashedBtn);
+    *reinterpret_cast<const char**>(btnAddr + 0x18) = "ID_RU_EXTRAS_BTN";
+    *reinterpret_cast<uint8_t*>(btnAddr + 0x38) = 1; // Included
+    *reinterpret_cast<uint8_t*>(btnAddr + 0x39) = 1; // Visible (always visible offline & online)
+    *reinterpret_cast<uint8_t*>(btnAddr + 0x3A) = 1; // Selectable
+    *reinterpret_cast<uint8_t*>(btnAddr + 0x3B) = 0; // Locked
+    *reinterpret_cast<uint8_t*>(btnAddr + 0x3C) = 0; // New
+    *reinterpret_cast<const char**>(btnAddr + 0x40) = "ID_RU_EXTRAS_BTN_HELP";
+
+    // Add kLink_RivalsUnleashed to InterfaceDescriptorData::OutputLinks (+0x30)
+    const DynamicLink* origOutLinks = nullptr;
+    const size_t outLinkCount = ReadFbArraySpan<DynamicLink>(ifaceDesc + 0x30, origOutLinks);
+    std::vector<DynamicLink> newOutLinks;
+    if (outLinkCount > 0 && origOutLinks) {
+        newOutLinks.assign(origOutLinks, origOutLinks + outLinkCount);
+    }
+    newOutLinks.push_back(DynamicLink{kLink_RivalsUnleashed});
+    WriteFieldSafe<DynamicLink*>(ifaceDesc + 0x30, AllocFbArray(newOutLinks.data(), newOutLinks.size()));
+
+    // Insert ButtonInterfaces link right after CREDITS, plus SubMenu -> InterfaceDescriptorData
+    std::vector<fb::LinkConnection> newLinks;
+    newLinks.reserve(linkCount + 2);
+    bool insertedAfterCredits = false;
+    for (size_t i = 0; i < linkCount; ++i) {
+        newLinks.push_back(origLinks[i]);
+        if (!insertedAfterCredits &&
+            origLinks[i].source == reinterpret_cast<const void*>(subMenuObj) &&
+            origLinks[i].sourceFieldId == kLink_ButtonInterfaces &&
+            origLinks[i].target == creditsBtn) {
+            newLinks.push_back(fb::LinkConnection{
+                reinterpret_cast<fb::DataContainer*>(subMenuObj),
+                static_cast<fb::DataContainer*>(unleashedBtn),
+                kLink_ButtonInterfaces,
+                0,
+            });
+            insertedAfterCredits = true;
+        }
+    }
+    if (!insertedAfterCredits) {
+        newLinks.push_back(fb::LinkConnection{
+            reinterpret_cast<fb::DataContainer*>(subMenuObj),
+            static_cast<fb::DataContainer*>(unleashedBtn),
+            kLink_ButtonInterfaces,
+            0,
+        });
+    }
+    newLinks.push_back(fb::LinkConnection{
+        static_cast<fb::DataContainer*>(unleashedBtn),
+        reinterpret_cast<fb::DataContainer*>(ifaceDesc),
+        kLink_SubMenu,
+        kLink_RivalsUnleashed,
+    });
+
+    std::vector<void*> newComps(comps, comps + compCount);
+    newComps.push_back(unleashedBtn);
+
+    WriteFieldSafe<void**>(subMenuObj + 0x30, AllocFbArray(newComps.data(), newComps.size()));
+    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, AllocFbArray(newLinks.data(), newLinks.size()));
+
+    log::Info("SettingsMenuMod: added RIVALS UNLEASHED button to EXTRAS.");
+}
+
+void* FindGettingStartedBlueprintFromManualContainer(uintptr_t manualContainerBpAddr) noexcept {
+    if (!IsPlausibleAddr(manualContainerBpAddr)) {
+        return nullptr;
+    }
+    uintptr_t rootObj = 0;
+    if (!SafeReadPtr(manualContainerBpAddr + 0x40, rootObj) || !IsPlausibleAddr(rootObj)) {
+        return nullptr;
+    }
+    uintptr_t widgetRefVft = fb_patch::FindVtableForClass("UIElementWidgetReferenceEntityData");
+    if (widgetRefVft == 0) {
+        widgetRefVft = kVtableWidgetRefEntityData;
+    }
+    uintptr_t widgetBpVft = fb_patch::FindVtableForClass("UIWidgetBlueprint");
+    if (widgetBpVft == 0) {
+        widgetBpVft = kVtableUIWidgetBlueprint;
+    }
+
+    void* const* layers = nullptr;
+    const size_t layerCount = ReadFbArraySpan<void*>(rootObj + 0x20, layers);
+    for (size_t li = 0; li < layerCount; ++li) {
+        if (!layers[li]) {
+            continue;
+        }
+        void* const* elems = nullptr;
+        const size_t elemCount = ReadFbArraySpan<void*>(reinterpret_cast<uintptr_t>(layers[li]) + 0x20, elems);
+        for (size_t ei = 0; ei < elemCount; ++ei) {
+            if (!elems[ei]) {
+                continue;
+            }
+            const auto elemAddr = reinterpret_cast<uintptr_t>(elems[ei]);
+            uintptr_t elemVft = 0;
+            uintptr_t childBp = 0;
+            uintptr_t childBpVft = 0;
+            const char* bpName = nullptr;
+            if (SafeReadPtr(elemAddr, elemVft) && elemVft == widgetRefVft &&
+                SafeReadPtr(elemAddr + 0x18, childBp) && IsPlausibleAddr(childBp) &&
+                SafeReadPtr(childBp, childBpVft) && childBpVft == widgetBpVft &&
+                SafeReadCStr(childBp + 0x10, bpName) && bpName) {
+                if (std::strstr(bpName, "SubMenuManualGettingStartedWidget") != nullptr) {
+                    return reinterpret_cast<void*>(childBp);
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
+void* BuildRivalsUnleashedEasterEggBlueprint(const void* gettingStartedBp) noexcept {
+    const auto srcBpAddr = reinterpret_cast<uintptr_t>(gettingStartedBp);
+    uintptr_t srcSubMenu = 0;
+    if (!IsPlausibleAddr(srcBpAddr) || !SafeReadPtr(srcBpAddr + 0x40, srcSubMenu) || !IsPlausibleAddr(srcSubMenu)) {
+        return nullptr;
+    }
+
+    void* const* origLayers = nullptr;
+    const size_t layerCount = ReadFbArraySpan<void*>(srcSubMenu + 0x20, origLayers);
+    void* const* origComps = nullptr;
+    const size_t compCount = ReadFbArraySpan<void*>(srcSubMenu + 0x30, origComps);
+    const fb::PropertyConnection* origProps = nullptr;
+    const size_t propCount = ReadFbArraySpan<fb::PropertyConnection>(srcBpAddr + 0x18, origProps);
+    const fb::LinkConnection* origLinks = nullptr;
+    const size_t linkCount = ReadFbArraySpan<fb::LinkConnection>(srcBpAddr + 0x20, origLinks);
+    const EventConnection* origEvents = nullptr;
+    const size_t eventCount = ReadFbArraySpan<EventConnection>(srcBpAddr + 0x38, origEvents);
+
+    if (layerCount == 0 || !origLayers || !origLayers[0] || compCount == 0 || !origComps ||
+        linkCount == 0 || !origLinks) {
+        return nullptr;
+    }
+
+    void* const* origElems = nullptr;
+    const size_t elemCount = ReadFbArraySpan<void*>(reinterpret_cast<uintptr_t>(origLayers[0]) + 0x20, origElems);
+    if (elemCount == 0 || !origElems || !origElems[0]) {
+        return nullptr;
+    }
+
+    // Collect the 4 chapter button interfaces in link order
+    std::vector<const void*> origBtns;
+    for (size_t i = 0; i < linkCount; ++i) {
+        if (origLinks[i].source == reinterpret_cast<const void*>(srcSubMenu) &&
+            origLinks[i].sourceFieldId == kLink_ButtonInterfaces && origLinks[i].target) {
+            origBtns.push_back(origLinks[i].target);
+        }
+    }
+    if (origBtns.size() < 4) {
+        return nullptr;
+    }
+
+    void* clonedBp = CloneDataContainer(gettingStartedBp, 0x48);
+    void* clonedSubMenu = CloneDataContainer(reinterpret_cast<const void*>(srcSubMenu), 0xE0);
+    void* clonedLayer = CloneDataContainer(origLayers[0], 0x68);
+    void* clonedBtnListRef = CloneDataContainer(origElems[0], 0x170);
+    if (!clonedBp || !clonedSubMenu || !clonedLayer || !clonedBtnListRef) {
+        return nullptr;
+    }
+
+    *reinterpret_cast<const char**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x10) =
+        "UI/Menu/Settings/Manual/SubMenuRivalsUnleashedWidget";
+    *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x40) = clonedSubMenu;
+
+    const auto subAddr = reinterpret_cast<uintptr_t>(clonedSubMenu);
+    *reinterpret_cast<const char**>(subAddr + 0xB8) = "ID_RU_EXTRAS_TITLE"; // HeadingStringId
+    *reinterpret_cast<uint8_t*>(subAddr + 0xD0) = 1; // UseInstantReturnToParent = true
+
+    constexpr struct ChapterDef {
+        const char* titleSid;
+        const char* bodySid;
+    } kChapters[4] = {
+        {"ID_RU_CH1_TITLE", "ID_RU_CH1_BODY"},
+        {"ID_RU_CH2_TITLE", "ID_RU_CH2_BODY"},
+        {"ID_RU_CH3_TITLE", "ID_RU_CH3_BODY"},
+        {"ID_RU_CH4_TITLE", "ID_RU_CH4_BODY"},
+    };
+
+    void* clonedBtns[4]{};
+    for (size_t i = 0; i < 4; ++i) {
+        clonedBtns[i] = CloneDataContainer(origBtns[i], 0x50);
+        if (!clonedBtns[i]) {
+            return nullptr;
+        }
+        const auto bAddr = reinterpret_cast<uintptr_t>(clonedBtns[i]);
+        *reinterpret_cast<const char**>(bAddr + 0x18) = kChapters[i].titleSid;
+        *reinterpret_cast<uint8_t*>(bAddr + 0x38) = 1; // Included
+        *reinterpret_cast<uint8_t*>(bAddr + 0x39) = 1; // Visible
+        *reinterpret_cast<uint8_t*>(bAddr + 0x3A) = 1; // Selectable
+        *reinterpret_cast<uint8_t*>(bAddr + 0x3B) = 0; // Locked
+        *reinterpret_cast<uint8_t*>(bAddr + 0x3C) = 0; // New
+        *reinterpret_cast<const char**>(bAddr + 0x40) = kChapters[i].bodySid;
+    }
+
+    auto remapPtr = [&](fb::DataContainer* p) -> fb::DataContainer* {
+        const void* raw = p;
+        if (raw == reinterpret_cast<const void*>(srcSubMenu)) {
+            return static_cast<fb::DataContainer*>(clonedSubMenu);
+        }
+        if (raw == origLayers[0]) {
+            return static_cast<fb::DataContainer*>(clonedLayer);
+        }
+        if (raw == origElems[0]) {
+            return static_cast<fb::DataContainer*>(clonedBtnListRef);
+        }
+        for (size_t i = 0; i < 4; ++i) {
+            if (raw == origBtns[i]) {
+                return static_cast<fb::DataContainer*>(clonedBtns[i]);
+            }
+        }
+        return p;
+    };
+
+    void* singleElem[1]{clonedBtnListRef};
+    void* singleLayer[1]{clonedLayer};
+    *reinterpret_cast<void***>(reinterpret_cast<uintptr_t>(clonedLayer) + 0x20) = AllocFbArray(singleElem, 1);
+    *reinterpret_cast<void***>(subAddr + 0x20) = AllocFbArray(singleLayer, 1);
+
+    std::vector<void*> newComps(origComps, origComps + compCount);
+    for (void*& c : newComps) {
+        c = remapPtr(static_cast<fb::DataContainer*>(c));
+    }
+    *reinterpret_cast<void***>(subAddr + 0x30) = AllocFbArray(newComps.data(), newComps.size());
+
+    if (propCount > 0 && origProps) {
+        std::vector<fb::PropertyConnection> newProps(origProps, origProps + propCount);
+        for (auto& pc : newProps) {
+            pc.source = remapPtr(pc.source);
+            pc.target = remapPtr(pc.target);
+        }
+        *reinterpret_cast<fb::PropertyConnection**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x18) =
+            AllocFbArray(newProps.data(), newProps.size());
+    }
+
+    std::vector<fb::LinkConnection> newLinks;
+    newLinks.reserve(linkCount);
+    for (size_t i = 0; i < linkCount; ++i) {
+        fb::LinkConnection lc = origLinks[i];
+        // Skip any extra ButtonInterfaces beyond our 4 chapters
+        if (lc.source == reinterpret_cast<const void*>(srcSubMenu) && lc.sourceFieldId == kLink_ButtonInterfaces) {
+            bool isOneOfFour = false;
+            for (size_t k = 0; k < 4; ++k) {
+                if (lc.target == origBtns[k]) {
+                    isOneOfFour = true;
+                    break;
+                }
+            }
+            if (!isOneOfFour) {
+                continue;
+            }
+        }
+        lc.source = remapPtr(lc.source);
+        lc.target = remapPtr(lc.target);
+        newLinks.push_back(lc);
+    }
+    *reinterpret_cast<fb::LinkConnection**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x20) =
+        AllocFbArray(newLinks.data(), newLinks.size());
+
+    if (eventCount > 0 && origEvents) {
+        std::vector<EventConnection> newEvents(origEvents, origEvents + eventCount);
+        for (auto& ec : newEvents) {
+            ec.source = remapPtr(ec.source);
+            ec.target = remapPtr(ec.target);
+        }
+        *reinterpret_cast<EventConnection**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x38) =
+            AllocFbArray(newEvents.data(), newEvents.size());
+    }
+
+    return clonedBp;
+}
+
+bool MatchSuffixIgnoreCase(const char* str, const char* suffix) noexcept;
+void EnsureBlueprintPatchedOnce(uintptr_t bpAddr);
+
+void PatchSubMenuExtraContainerWidget(uintptr_t bpAddr) {
+    uintptr_t rootObj = 0;
+    if (!SafeReadPtr(bpAddr + 0x40, rootObj) || !IsPlausibleAddr(rootObj)) {
+        return;
+    }
+
+    void* const* layers = nullptr;
+    const size_t layerCount = ReadFbArraySpan<void*>(rootObj + 0x20, layers);
+    const fb::PropertyConnection* origProps = nullptr;
+    const size_t propCount = ReadFbArraySpan<fb::PropertyConnection>(bpAddr + 0x18, origProps);
+    const fb::LinkConnection* origLinks = nullptr;
+    const size_t linkCount = ReadFbArraySpan<fb::LinkConnection>(bpAddr + 0x20, origLinks);
+
+    if (layerCount == 0 || !layers || !layers[0] || propCount == 0 || !origProps || linkCount == 0 || !origLinks) {
+        return;
+    }
+
+    const auto menusLayerAddr = reinterpret_cast<uintptr_t>(layers[0]);
+    void* const* elems = nullptr;
+    const size_t elemCount = ReadFbArraySpan<void*>(menusLayerAddr + 0x20, elems);
+    if (elemCount == 0 || !elems) {
+        return;
+    }
+
+    fb::DataContainer* extrasRef = nullptr;
+    fb::DataContainer* manualRef = nullptr;
+    for (size_t i = 0; i < linkCount; ++i) {
+        if (origLinks[i].sourceFieldId == kLink_Manual && origLinks[i].source && origLinks[i].target) {
+            extrasRef = origLinks[i].source;
+            manualRef = origLinks[i].target;
+            break;
+        }
+    }
+    if (!extrasRef || !manualRef) {
+        return;
+    }
+
+    // Ensure child SubMenuExtraWidget is patched first so its OutputLinks has kLink_RivalsUnleashed!
+    uintptr_t extrasChildBp = 0;
+    if (SafeReadPtr(reinterpret_cast<uintptr_t>(extrasRef) + 0x18, extrasChildBp) && IsPlausibleAddr(extrasChildBp)) {
+        EnsureBlueprintPatchedOnce(extrasChildBp);
+    }
+
+    // Always resolve SubMenuManualGettingStartedWidget fresh from manualRef inside the active compartment first!
+    void* gettingStartedBp = nullptr;
+    uintptr_t manualContainerBp = 0;
+    if (SafeReadPtr(reinterpret_cast<uintptr_t>(manualRef) + 0x18, manualContainerBp) &&
+        IsPlausibleAddr(manualContainerBp)) {
+        gettingStartedBp = FindGettingStartedBlueprintFromManualContainer(manualContainerBp);
+        if (gettingStartedBp) {
+            g_cachedGettingStartedBp.store(gettingStartedBp, std::memory_order_release);
+        }
+    }
+    if (!gettingStartedBp) {
+        void* cached = g_cachedGettingStartedBp.load(std::memory_order_acquire);
+        const auto cachedAddr = reinterpret_cast<uintptr_t>(cached);
+        uintptr_t widgetBpVft = fb_patch::FindVtableForClass("UIWidgetBlueprint");
+        if (widgetBpVft == 0) {
+            widgetBpVft = kVtableUIWidgetBlueprint;
+        }
+        uintptr_t cachedVft = 0;
+        const char* cachedName = nullptr;
+        if (IsPlausibleAddr(cachedAddr) &&
+            SafeReadPtr(cachedAddr, cachedVft) && cachedVft == widgetBpVft &&
+            SafeReadCStr(cachedAddr + 0x10, cachedName) &&
+            MatchSuffixIgnoreCase(cachedName, "UI/Menu/Settings/Manual/SubMenuManualGettingStartedWidget")) {
+            gettingStartedBp = cached;
+        }
+    }
+    if (!gettingStartedBp) {
+        log::Warn("SettingsMenuMod: SubMenuManualGettingStartedWidget not found for EXTRAS page.");
+        return;
+    }
+
+    // Locate Obj[13:SwitchPropertyStringEntityData]
+    fb::DataContainer* switchPropObj = nullptr;
+    for (size_t i = 0; i < propCount; ++i) {
+        if (origProps[i].source == manualRef && origProps[i].sourceFieldId == kProp_InfoText) {
+            switchPropObj = origProps[i].target;
+            break;
+        }
+    }
+    if (!switchPropObj) {
+        return;
+    }
+
+    void* unleashedPageBp = BuildRivalsUnleashedEasterEggBlueprint(gettingStartedBp);
+    void* unleashedRef = CloneWidgetRef(manualRef, "unleashed", unleashedPageBp);
+    if (!unleashedPageBp || !unleashedRef) {
+        return;
+    }
+
+    // Expand SwitchPropertyStringEntityData::StringProperties (+0x18) from 2 ("Extras", "Manual") to 3 (+"Unleashed")
+    const auto switchAddr = reinterpret_cast<uintptr_t>(switchPropObj);
+    const char* const* origStrProps = nullptr;
+    const size_t strPropCount = ReadFbArraySpan<const char*>(switchAddr + 0x18, origStrProps);
+    if (strPropCount == 2 && origStrProps) {
+        const char* newStrProps[3]{origStrProps[0], origStrProps[1], "Unleashed"};
+        WriteFieldSafe<const char**>(switchAddr + 0x18, AllocFbArray(newStrProps, 3));
+    }
+
+    std::vector<void*> newElems(elems, elems + elemCount);
+    newElems.push_back(unleashedRef);
+
+    std::vector<fb::PropertyConnection> newProps(origProps, origProps + propCount);
+    newProps.push_back(fb::PropertyConnection{
+        static_cast<fb::DataContainer*>(unleashedRef),
+        switchPropObj,
+        kProp_InfoText,
+        kProp_SwitchIn2, // "In2" (0x2B534105)
+        false,
+    });
+
+    std::vector<fb::LinkConnection> newLinks(origLinks, origLinks + linkCount);
+    newLinks.push_back(fb::LinkConnection{
+        extrasRef,
+        static_cast<fb::DataContainer*>(unleashedRef),
+        kLink_RivalsUnleashed,
+        0,
+    });
+
+    WriteFieldSafe<void**>(menusLayerAddr + 0x20, AllocFbArray(newElems.data(), newElems.size()));
+    WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, AllocFbArray(newProps.data(), newProps.size()));
+    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, AllocFbArray(newLinks.data(), newLinks.size()));
+
+    log::Info("SettingsMenuMod: wired RIVALS UNLEASHED 4-chapter page into SubMenuExtraContainerWidget.");
+}
+
+// ============================================================================
+// Blueprint Dispatch & Container Pre-Walk
+// ============================================================================
+
+bool MatchSuffixIgnoreCase(const char* str, const char* suffix) noexcept {
+    if (!str || !suffix) {
+        return false;
+    }
+    const size_t sLen = std::strlen(str);
+    const size_t xLen = std::strlen(suffix);
+    if (sLen < xLen) {
+        return false;
+    }
+    const char* tail = str + (sLen - xLen);
+    for (size_t i = 0; i < xLen; ++i) {
+        unsigned char a = static_cast<unsigned char>(tail[i]);
+        unsigned char b = static_cast<unsigned char>(suffix[i]);
+        if (a >= 'A' && a <= 'Z') {
+            a = static_cast<unsigned char>(a - 'A' + 'a');
+        }
+        if (b >= 'A' && b <= 'Z') {
+            b = static_cast<unsigned char>(b - 'A' + 'a');
+        }
+        if (a != b) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void PatchSubMenuSettingsContainerChildren(uintptr_t containerBpAddr) {
+    uintptr_t rootObj = 0;
+    if (!SafeReadPtr(containerBpAddr + 0x40, rootObj) || !IsPlausibleAddr(rootObj)) {
+        return;
+    }
+    uintptr_t widgetRefVft = fb_patch::FindVtableForClass("UIElementWidgetReferenceEntityData");
+    if (widgetRefVft == 0) {
+        widgetRefVft = kVtableWidgetRefEntityData;
+    }
+    uintptr_t widgetBpVft = fb_patch::FindVtableForClass("UIWidgetBlueprint");
+    if (widgetBpVft == 0) {
+        widgetBpVft = kVtableUIWidgetBlueprint;
+    }
+
+    void* const* layers = nullptr;
+    const size_t layerCount = ReadFbArraySpan<void*>(rootObj + 0x20, layers);
+
+    std::vector<uintptr_t> childBps;
+    for (size_t li = 0; li < layerCount; ++li) {
+        if (!layers[li]) {
+            continue;
+        }
+        void* const* elems = nullptr;
+        const size_t elemCount = ReadFbArraySpan<void*>(reinterpret_cast<uintptr_t>(layers[li]) + 0x20, elems);
+        for (size_t ei = 0; ei < elemCount; ++ei) {
+            if (!elems[ei]) {
+                continue;
+            }
+            const auto elemAddr = reinterpret_cast<uintptr_t>(elems[ei]);
+            uintptr_t elemVft = 0;
+            uintptr_t childBp = 0;
+            uintptr_t childBpVft = 0;
+            if (SafeReadPtr(elemAddr, elemVft) && elemVft == widgetRefVft &&
+                SafeReadPtr(elemAddr + 0x18, childBp) && IsPlausibleAddr(childBp) &&
+                SafeReadPtr(childBp, childBpVft) && childBpVft == widgetBpVft) {
+                childBps.push_back(childBp);
+            }
+        }
+    }
+
+    // Patch Display first so g_templateListIfaceBytes is populated before Gameplay!
+    for (uintptr_t cbp : childBps) {
+        const char* nm = nullptr;
+        if (SafeReadCStr(cbp + 0x10, nm) && MatchSuffixIgnoreCase(nm, "UI/Menu/Settings/SubMenuSettingsDisplayWidget")) {
+            EnsureBlueprintPatchedOnce(cbp);
+        }
+    }
+    for (uintptr_t cbp : childBps) {
+        EnsureBlueprintPatchedOnce(cbp);
+    }
+}
+
+void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
+    if (!IsPlausibleAddr(bpAddr)) {
+        return;
+    }
+    const char* name = nullptr;
+    if (!SafeReadCStr(bpAddr + 0x10, name) || !name) {
+        return;
+    }
+
+    if (MatchSuffixIgnoreCase(name, "UI/Menu/Settings/Manual/SubMenuManualGettingStartedWidget")) {
+        g_cachedGettingStartedBp.store(reinterpret_cast<void*>(bpAddr), std::memory_order_release);
+        return;
+    }
+
+    const bool isContainer = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsContainerWidget");
+    const bool isHub       = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsWidget");
+    const bool isGameplay  = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsGameplayWidget");
+    const bool isDisplay   = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsDisplayWidget");
+    const bool isExtra     = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuExtraWidget");
+    const bool isExtraCont = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuExtraContainerWidget");
+
+    if (!isContainer && !isHub && !isGameplay && !isDisplay && !isExtra && !isExtraCont) {
+        return;
+    }
+
+    // Verify vtable is a valid .rdata pointer before mutating
+    uintptr_t vft = 0;
+    if (!SafeReadPtr(bpAddr, vft) || !mem::IsRangeWithin(vft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
+        return;
+    }
+
+    // Container blueprints do not replace their own LinkConnections; always walk children so
+    // streamed compartment reloads (Hideout <-> Driving) verify each child's live LinkConnections.
+    if (isContainer) {
+        PatchSubMenuSettingsContainerChildren(bpAddr);
+        return;
+    }
+
+    uintptr_t liveLinks = 0;
+    (void)SafeReadPtr(bpAddr + 0x20, liveLinks);
+
+    AcquireSRWLockExclusive(&g_patchLock);
+    const auto it = g_patchedBlueprints.find(bpAddr);
+    const bool alreadyPatched = (it != g_patchedBlueprints.end() && liveLinks != 0 && it->second == liveLinks);
+    ReleaseSRWLockExclusive(&g_patchLock);
+    if (alreadyPatched) {
+        return;
+    }
+
+    if (isHub) {
+        PatchSubMenuSettingsWidget(bpAddr);
+    } else if (isDisplay) {
+        PatchSubMenuSettingsDisplayWidget(bpAddr);
+    } else if (isGameplay) {
+        PatchSubMenuSettingsGameplayWidget(bpAddr);
+    } else if (isExtra) {
+        PatchSubMenuExtraWidget(bpAddr);
+    } else if (isExtraCont) {
+        PatchSubMenuExtraContainerWidget(bpAddr);
+    }
+
+    uintptr_t postLinks = 0;
+    if (SafeReadPtr(bpAddr + 0x20, postLinks) && postLinks != 0) {
+        AcquireSRWLockExclusive(&g_patchLock);
+        g_patchedBlueprints[bpAddr] = postLinks;
+        ReleaseSRWLockExclusive(&g_patchLock);
+    }
+}
+
+void OnPreInstantiateBlueprint(void* dataBusPtr, [[maybe_unused]] const char* rawAssetName) {
+    EnsureBlueprintPatchedOnce(reinterpret_cast<uintptr_t>(dataBusPtr));
+}
+
+// ============================================================================
+// Verified Inline Hook Installer (.pdata BeginAddress + 16B Prologue Check)
+// ============================================================================
+
+template <typename FnPtr>
+bool TryInstallInlineHook(
+    uintptr_t targetAddr,
+    FnPtr detour,
+    SafetyHookInline& outHook,
+    const char* label,
+    const uint8_t (&expectedProlog)[16]) {
+    if (!mem::IsMemoryReadable(targetAddr, sizeof(expectedProlog))) {
+        log::Warn("SettingsMenuMod: %s (0x%llX) not readable; skipping.", label, static_cast<unsigned long long>(targetAddr));
+        return false;
+    }
+
+    DWORD64 imageBase = 0;
+    RUNTIME_FUNCTION* rtFn = RtlLookupFunctionEntry(static_cast<DWORD64>(targetAddr), &imageBase, nullptr);
+    if (!rtFn) {
+        log::Warn("SettingsMenuMod: %s (0x%llX) missing .pdata entry; skipping.", label, static_cast<unsigned long long>(targetAddr));
+        return false;
+    }
+    const uintptr_t beginAddr = static_cast<uintptr_t>(imageBase) + static_cast<uintptr_t>(rtFn->BeginAddress);
+    if (beginAddr != targetAddr) {
+        log::Warn(
+            "SettingsMenuMod: %s (0x%llX) .pdata BeginAddress mismatch (0x%llX); skipping.",
+            label,
+            static_cast<unsigned long long>(targetAddr),
+            static_cast<unsigned long long>(beginAddr));
+        return false;
+    }
+
+    if (std::memcmp(reinterpret_cast<const void*>(targetAddr), expectedProlog, sizeof(expectedProlog)) != 0) {
+        log::Warn("SettingsMenuMod: %s (0x%llX) prologue mismatch; skipping.", label, static_cast<unsigned long long>(targetAddr));
+        return false;
+    }
+
+    auto res = SafetyHookInline::create(reinterpret_cast<void*>(targetAddr), reinterpret_cast<void*>(detour));
+    if (!res) {
+        log::Warn("SettingsMenuMod: failed to hook %s (0x%llX).", label, static_cast<unsigned long long>(targetAddr));
+        return false;
+    }
+    outHook = std::move(*res);
+    return true;
+}
+
+std::atomic<bool> g_installed{false};
+
+} // namespace
+
+void InstallSettingsMenuMod() {
+    if (g_installed.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    SyncStagedStateFromLiveConfig();
+
+    size_t hooked = 0;
+    hooked += TryInstallInlineHook(
+        kAddrGetStringById, &Hooked_GetStringById, g_getStringByIdHook,
+        "UILocalization_GetStringById", kPrologGetStringById) ? 1 : 0;
+    hooked += TryInstallInlineHook(
+        kAddrLocMgrGetStringVt17, &Hooked_LocMgrGetStringVt17, g_locMgrVt17Hook,
+        "LocalizationManager::vt[17]", kPrologLocMgrVt17) ? 1 : 0;
+    hooked += TryInstallInlineHook(
+        kAddrProfileOptionsSaveSettings, &Hooked_ProfileOptionsSaveSettings, g_saveSettingsHook,
+        "ProfileOptionsManager::saveSettings", kPrologSaveSettings) ? 1 : 0;
+    hooked += TryInstallInlineHook(
+        kAddrSelectorListGetValue, &Hooked_SelectorListGetValue, g_selectorGetValueHook,
+        "SelectorListIface::getValue", kPrologSelectorGetValue) ? 1 : 0;
+    hooked += TryInstallInlineHook(
+        kAddrSelectorListCanPrev, &Hooked_SelectorListCanPrev, g_selectorCanPrevHook,
+        "SelectorListIface::canPrev", kPrologSelectorCanPrev) ? 1 : 0;
+    hooked += TryInstallInlineHook(
+        kAddrSelectorListCanNext, &Hooked_SelectorListCanNext, g_selectorCanNextHook,
+        "SelectorListIface::canNext", kPrologSelectorCanNext) ? 1 : 0;
+    hooked += TryInstallInlineHook(
+        kAddrSelectorListSelPrev, &Hooked_SelectorListSelPrev, g_selectorSelPrevHook,
+        "SelectorListIface::selPrev", kPrologSelectorSelPrev) ? 1 : 0;
+    hooked += TryInstallInlineHook(
+        kAddrSelectorListSelNext, &Hooked_SelectorListSelNext, g_selectorSelNextHook,
+        "SelectorListIface::selNext", kPrologSelectorSelNext) ? 1 : 0;
+    hooked += TryInstallInlineHook(
+        kAddrSelectorWidgetOnInit, &Hooked_SelectorWidgetOnInit, g_selectorWidgetOnInitHook,
+        "SelectorWidget::onInit", kPrologSelectorWidgetOnInit) ? 1 : 0;
+    hooked += TryInstallInlineHook(
+        kAddrSliderWidgetOnInput, &Hooked_SliderWidgetOnInput, g_sliderWidgetOnInputHook,
+        "SliderWidget::onInput", kPrologSliderWidgetOnInput) ? 1 : 0;
+    hooked += TryInstallInlineHook(
+        kAddrSliderWidgetOnInit, &Hooked_SliderWidgetOnInit, g_sliderWidgetOnInitHook,
+        "SliderWidget::onInit", kPrologSliderWidgetOnInit) ? 1 : 0;
+    hooked += TryInstallInlineHook(
+        kAddrProfileOptionBoolOnEvent, &Hooked_ProfileOptionBoolOnEvent, g_profileOptionBoolOnEventHook,
+        "ProfileOptionBool::onEvent", kPrologProfileOptionBoolOnEvent) ? 1 : 0;
+
+    fb_patch::RegisterPreInstantiateCallback(&OnPreInstantiateBlueprint);
+    fb_patch::InstallBlueprintPatcher();
+
+    log::Info("SettingsMenuMod active (%zu/12 inline UI hooks + pre-EntityBus blueprint patcher).", hooked);
+}
+
+} // namespace ru::ui

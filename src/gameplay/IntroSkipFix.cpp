@@ -1076,8 +1076,7 @@ void InstallIntroSkipFixes(bool skipIntro, bool skippableWithAnyKey) {
     g_skipIntroEnabled.store(skipIntro, std::memory_order_release);
     g_skippableAnyKeyEnabled.store(skippableWithAnyKey, std::memory_order_release);
 
-    if (!skipIntro && !skippableWithAnyKey) {
-        log::Info("IntroSkipFix: Both SkipIntro and SkippableIntro are disabled; skipping hooks.");
+    if (!mem::IsMainExecutableRivalsX64()) {
         return;
     }
 
@@ -1218,6 +1217,16 @@ void InstallIntroSkipFixes(bool skipIntro, bool skippableWithAnyKey) {
 
     log::Info("IntroSkipFix: Installed startup intro hooks (SkipIntro=%d, SkippableAnyKey=%d).",
               skipIntro ? 1 : 0, skippableWithAnyKey ? 1 : 0);
+}
+
+void SetSkipIntroEnabled(bool enabled) {
+    const bool prev = g_skipIntroEnabled.exchange(enabled, std::memory_order_acq_rel);
+    if (enabled && !g_hooksInstalled.load(std::memory_order_acquire) && mem::IsExecutableUnpacked()) {
+        InstallIntroSkipFixes(enabled, g_skippableAnyKeyEnabled.load(std::memory_order_acquire));
+    }
+    if (prev != enabled) {
+        log::Info("IntroSkipFix: SkipIntro set to %d at runtime.", enabled ? 1 : 0);
+    }
 }
 
 } // namespace ru::gameplay

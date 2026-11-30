@@ -1,17 +1,30 @@
 // SPDX-License-Identifier: MIT
 #include "core/Config.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace ru {
 namespace {
 
+SRWLOCK g_configLock = SRWLOCK_INIT;
+SRWLOCK g_saveLock = SRWLOCK_INIT;
 Config g_config{};
+std::filesystem::path g_iniPath{};
 
 std::string Trim(std::string_view sv) {
     size_t first = 0;
@@ -25,6 +38,14 @@ std::string Trim(std::string_view sv) {
     return std::string(sv.substr(first, last - first));
 }
 
+std::string Unquote(std::string_view sv) {
+    std::string s = Trim(sv);
+    if (s.size() >= 2 && s.front() == '"' && s.back() == '"') {
+        s = Trim(std::string_view(s).substr(1, s.size() - 2));
+    }
+    return s;
+}
+
 std::string ToLowerAscii(std::string_view sv) {
     std::string out(sv);
     std::transform(out.begin(), out.end(), out.begin(), [](unsigned char c) {
@@ -33,24 +54,41 @@ std::string ToLowerAscii(std::string_view sv) {
     return out;
 }
 
-std::string StripInlineComment(std::string_view line) {
+std::string NormalizeToken(std::string_view sv) {
+    const std::string unq = ToLowerAscii(Unquote(sv));
+    std::string out;
+    out.reserve(unq.size());
+    for (char ch : unq) {
+        if (ch != ' ' && ch != '\t' && ch != '_' && ch != '-') {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+size_t FindInlineCommentPos(std::string_view line) noexcept {
     bool inQuotes = false;
     for (size_t i = 0; i < line.size(); ++i) {
         const char ch = line[i];
         if (ch == '"') {
             inQuotes = !inQuotes;
         } else if (!inQuotes && (ch == ';' || ch == '#')) {
-            return Trim(line.substr(0, i));
+            return i;
         }
+    }
+    return std::string_view::npos;
+}
+
+std::string StripInlineComment(std::string_view line) {
+    const size_t commentPos = FindInlineCommentPos(line);
+    if (commentPos != std::string_view::npos) {
+        return Trim(line.substr(0, commentPos));
     }
     return Trim(line);
 }
 
 bool ParseBool(std::string_view raw, bool fallback) {
-    std::string v = ToLowerAscii(Trim(raw));
-    if (v.size() >= 2 && v.front() == '"' && v.back() == '"') {
-        v = Trim(std::string_view(v).substr(1, v.size() - 2));
-    }
+    const std::string v = ToLowerAscii(Unquote(raw));
     if (v == "1" || v == "true" || v == "yes" || v == "on") {
         return true;
     }
@@ -61,10 +99,7 @@ bool ParseBool(std::string_view raw, bool fallback) {
 }
 
 int ParseInt(std::string_view raw, int fallback) {
-    std::string v = Trim(raw);
-    if (v.size() >= 2 && v.front() == '"' && v.back() == '"') {
-        v = Trim(std::string_view(v).substr(1, v.size() - 2));
-    }
+    const std::string v = Unquote(raw);
     if (v.empty()) {
         return fallback;
     }
@@ -76,41 +111,255 @@ int ParseInt(std::string_view raw, int fallback) {
     return static_cast<int>(parsed);
 }
 
+bool TryParseWindowMode(std::string_view raw, WindowMode& outMode) {
+    const std::string tok = NormalizeToken(raw);
+    if (tok == "windowed" || tok == "window" || tok == "0") {
+        outMode = WindowMode::Windowed;
+        return true;
+    }
+    if (tok == "borderless" || tok == "borderlessfullscreen" || tok == "borderlesswindowed" || tok == "1") {
+        outMode = WindowMode::Borderless;
+        return true;
+    }
+    if (tok == "fullscreen" || tok == "exclusive" || tok == "exclusivefullscreen" || tok == "2") {
+        outMode = WindowMode::Fullscreen;
+        return true;
+    }
+    return false;
+}
+
+bool TryParseAntiAliasing(std::string_view raw, AntiAliasingMode& outMode) {
+    const std::string tok = NormalizeToken(raw);
+    if (tok == "none" || tok == "off" || tok == "false" || tok == "0") {
+        outMode = AntiAliasingMode::None;
+        return true;
+    }
+    if (tok == "fxaalow" || tok == "1") {
+        outMode = AntiAliasingMode::FxaaLow;
+        return true;
+    }
+    if (tok == "fxaamedium" || tok == "2") {
+        outMode = AntiAliasingMode::FxaaMedium;
+        return true;
+    }
+    if (tok == "fxaa" || tok == "fxaahigh" || tok == "3") {
+        outMode = AntiAliasingMode::FXAA;
+        return true;
+    }
+    if (tok == "smaa" || tok == "smaa1x" || tok == "4") {
+        outMode = AntiAliasingMode::SMAA;
+        return true;
+    }
+    return false;
+}
+
+int ParseResolutionScale(std::string_view raw, int fallback) {
+    std::string v = Unquote(raw);
+    if (!v.empty() && v.back() == '%') {
+        v = Trim(std::string_view(v).substr(0, v.size() - 1));
+    }
+    if (v.empty()) {
+        return fallback;
+    }
+
+    if (v.find('.') != std::string::npos) {
+        char* endPtr = nullptr;
+        const double d = std::strtod(v.c_str(), &endPtr);
+        if (endPtr != v.c_str() && *endPtr == '\0' && std::isfinite(d) && d > 0.0) {
+            const int pct = (d <= 5.0)
+                                ? static_cast<int>(std::lround(d * 100.0))
+                                : static_cast<int>(std::lround(d));
+            return std::clamp(pct, 50, 150);
+        }
+        return fallback;
+    }
+
+    char* endPtr = nullptr;
+    const long parsed = std::strtol(v.c_str(), &endPtr, 10);
+    if (endPtr == v.c_str() || *endPtr != '\0') {
+        return fallback;
+    }
+    return std::clamp(static_cast<int>(parsed), 50, 150);
+}
+
+Config SanitizeConfig(Config cfg) noexcept {
+    if (cfg.maxFps < 0) {
+        cfg.maxFps = -1;
+    } else if (cfg.maxFps == 0) {
+        cfg.maxFps = 0;
+    } else {
+        cfg.maxFps = std::clamp(cfg.maxFps, 30, 10000);
+    }
+
+    cfg.vsync = std::clamp(cfg.vsync, -1, 1);
+
+    const int wm = static_cast<int>(cfg.windowMode);
+    if (wm < static_cast<int>(WindowMode::Windowed) || wm > static_cast<int>(WindowMode::Fullscreen)) {
+        cfg.windowMode = WindowMode::Borderless;
+    }
+    cfg.borderlessFullscreen = (cfg.windowMode == WindowMode::Borderless);
+
+    const int aa = static_cast<int>(cfg.antiAliasing);
+    if (aa < static_cast<int>(AntiAliasingMode::None) || aa > static_cast<int>(AntiAliasingMode::SMAA)) {
+        cfg.antiAliasing = AntiAliasingMode::SMAA;
+    }
+
+    cfg.resolutionScale = std::clamp(cfg.resolutionScale, 50, 150);
+    return cfg;
+}
+
+const char* FormatWindowModeValue(WindowMode mode) noexcept {
+    switch (mode) {
+        case WindowMode::Windowed:   return "windowed";
+        case WindowMode::Borderless: return "borderless";
+        case WindowMode::Fullscreen: return "fullscreen";
+        default:                     return "borderless";
+    }
+}
+
+const char* FormatAntiAliasingValue(AntiAliasingMode mode) noexcept {
+    switch (mode) {
+        case AntiAliasingMode::None:       return "none";
+        case AntiAliasingMode::FxaaLow:    return "fxaalow";
+        case AntiAliasingMode::FxaaMedium: return "fxaamedium";
+        case AntiAliasingMode::FXAA:       return "fxaa";
+        case AntiAliasingMode::SMAA:       return "smaa";
+        default:                           return "smaa";
+    }
+}
+
+const char* FormatBoolValue(bool v) noexcept {
+    return v ? "true" : "false";
+}
+
+std::filesystem::path ResolveDefaultIniPath() {
+    wchar_t buf[MAX_PATH * 4]{};
+    const DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+    if (len == 0 || len >= std::size(buf)) {
+        return std::filesystem::path(L"RivalsUnleashed.ini");
+    }
+    return std::filesystem::path(buf).parent_path() / L"RivalsUnleashed.ini";
+}
+
+std::string ReplaceKeyLineValue(std::string_view rawLine, std::string_view canonicalKey, std::string_view newVal) {
+    // Preserve leading indentation and any trailing inline comment (`; ...` or `# ...`).
+    size_t indentEnd = 0;
+    while (indentEnd < rawLine.size() &&
+           (rawLine[indentEnd] == ' ' || rawLine[indentEnd] == '\t')) {
+        ++indentEnd;
+    }
+    const std::string_view leading = rawLine.substr(0, indentEnd);
+
+    const size_t commentPos = FindInlineCommentPos(rawLine);
+    std::string suffix;
+    if (commentPos != std::string_view::npos) {
+        size_t wsStart = commentPos;
+        while (wsStart > indentEnd &&
+               (rawLine[wsStart - 1] == ' ' || rawLine[wsStart - 1] == '\t')) {
+            --wsStart;
+        }
+        if (wsStart < commentPos) {
+            suffix = std::string(rawLine.substr(wsStart));
+        } else {
+            suffix = " " + std::string(rawLine.substr(commentPos));
+        }
+    }
+
+    std::string rebuilt;
+    rebuilt.reserve(leading.size() + canonicalKey.size() + 3 + newVal.size() + suffix.size());
+    rebuilt.append(leading);
+    rebuilt.append(canonicalKey);
+    rebuilt.append(" = ");
+    rebuilt.append(newVal);
+    rebuilt.append(suffix);
+    return rebuilt;
+}
+
+struct ScopedExclusiveSrwLock {
+    SRWLOCK* lock;
+    explicit ScopedExclusiveSrwLock(SRWLOCK* l) noexcept : lock(l) {
+        AcquireSRWLockExclusive(lock);
+    }
+    ~ScopedExclusiveSrwLock() {
+        ReleaseSRWLockExclusive(lock);
+    }
+    ScopedExclusiveSrwLock(const ScopedExclusiveSrwLock&) = delete;
+    ScopedExclusiveSrwLock& operator=(const ScopedExclusiveSrwLock&) = delete;
+};
+
 } // namespace
 
-const Config& Config::Get() {
-    return g_config;
+Config Config::Get() {
+    AcquireSRWLockShared(&g_configLock);
+    const Config snap = g_config;
+    ReleaseSRWLockShared(&g_configLock);
+    return snap;
+}
+
+Config Config::GetShippedDefaults() {
+    return Config{};
+}
+
+void Config::SetIniPath(const std::filesystem::path& iniPath) {
+    AcquireSRWLockExclusive(&g_configLock);
+    g_iniPath = iniPath;
+    ReleaseSRWLockExclusive(&g_configLock);
+}
+
+void Config::Update(const Config& updated) {
+    const Config sanitized = SanitizeConfig(updated);
+    AcquireSRWLockExclusive(&g_configLock);
+    g_config = sanitized;
+    ReleaseSRWLockExclusive(&g_configLock);
 }
 
 bool Config::Load(const std::filesystem::path& iniPath) {
     Config loaded{};
 
     std::error_code ec;
-    if (!std::filesystem::exists(iniPath, ec) || ec) {
+    const bool fileExists = std::filesystem::exists(iniPath, ec) && !ec;
+
+    {
+        AcquireSRWLockExclusive(&g_configLock);
+        if (fileExists || g_iniPath.empty()) {
+            g_iniPath = iniPath;
+        }
+        ReleaseSRWLockExclusive(&g_configLock);
+    }
+
+    if (!fileExists) {
+        AcquireSRWLockExclusive(&g_configLock);
         g_config = loaded;
+        ReleaseSRWLockExclusive(&g_configLock);
         return false;
     }
 
     std::ifstream file(iniPath, std::ios::in | std::ios::binary);
     if (!file.is_open()) {
+        AcquireSRWLockExclusive(&g_configLock);
         g_config = loaded;
+        ReleaseSRWLockExclusive(&g_configLock);
         return false;
     }
 
     std::string section;
     std::string line;
     bool firstLine = true;
+    bool sawWindowMode = false;
+    bool sawBorderlessFullscreen = false;
 
     while (std::getline(file, line)) {
         if (firstLine) {
             firstLine = false;
-            // Strip UTF-8 BOM if present
             if (line.size() >= 3 &&
                 static_cast<unsigned char>(line[0]) == 0xEF &&
                 static_cast<unsigned char>(line[1]) == 0xBB &&
                 static_cast<unsigned char>(line[2]) == 0xBF) {
                 line.erase(0, 3);
             }
+        }
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
         }
 
         const std::string cleaned = StripInlineComment(line);
@@ -131,14 +380,37 @@ bool Config::Load(const std::filesystem::path& iniPath) {
         const std::string key = ToLowerAscii(Trim(std::string_view(cleaned).substr(0, eqPos)));
         const std::string val = Trim(std::string_view(cleaned).substr(eqPos + 1));
 
+        const bool isDisplayGraphicsOrFramerate =
+            (section == "displayandinput" || section == "graphics" ||
+             section == "framerate" || section.empty());
+
+        if (isDisplayGraphicsOrFramerate) {
+            if (key == "windowmode") {
+                WindowMode parsedMode = loaded.windowMode;
+                if (TryParseWindowMode(val, parsedMode)) {
+                    loaded.windowMode = parsedMode;
+                    sawWindowMode = true;
+                }
+                continue;
+            }
+            if (key == "antialiasing" || key == "antialiasingpost" || key == "postprocessaa") {
+                AntiAliasingMode parsedAa = loaded.antiAliasing;
+                if (TryParseAntiAliasing(val, parsedAa)) {
+                    loaded.antiAliasing = parsedAa;
+                }
+                continue;
+            }
+            if (key == "resolutionscale" || key == "renderscale") {
+                loaded.resolutionScale = ParseResolutionScale(val, loaded.resolutionScale);
+                continue;
+            }
+        }
+
         if (section == "framerate" || section.empty()) {
             if (key == "maxfps") {
-                std::string lowVal = ToLowerAscii(val);
-                if (lowVal.size() >= 2 && lowVal.front() == '"' && lowVal.back() == '"') {
-                    lowVal = Trim(std::string_view(lowVal).substr(1, lowVal.size() - 2));
-                }
+                const std::string lowVal = ToLowerAscii(Unquote(val));
                 if (lowVal == "auto" || lowVal == "display" || lowVal == "monitor" ||
-                    lowVal == "refresh" || lowVal == "refreshrate") {
+                    lowVal == "refresh" || lowVal == "refreshrate" || lowVal == "native") {
                     loaded.maxFps = -1;
                     continue;
                 }
@@ -161,13 +433,13 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 continue;
             }
             if (key == "vsync") {
-                const std::string lowVal = ToLowerAscii(val);
+                const std::string lowVal = ToLowerAscii(Unquote(val));
                 if (lowVal == "true" || lowVal == "on" || lowVal == "yes") {
                     loaded.vsync = 1;
                 } else if (lowVal == "false" || lowVal == "off" || lowVal == "no") {
                     loaded.vsync = 0;
                 } else {
-                    int vs = ParseInt(val, loaded.vsync);
+                    const int vs = ParseInt(val, loaded.vsync);
                     loaded.vsync = std::clamp(vs, -1, 1);
                 }
                 continue;
@@ -203,6 +475,7 @@ bool Config::Load(const std::filesystem::path& iniPath) {
         if (section == "displayandinput" || section.empty()) {
             if (key == "borderlessfullscreen") {
                 loaded.borderlessFullscreen = ParseBool(val, loaded.borderlessFullscreen);
+                sawBorderlessFullscreen = true;
                 continue;
             }
             if (key == "fixhighdpiscaling") {
@@ -250,8 +523,292 @@ bool Config::Load(const std::filesystem::path& iniPath) {
         }
     }
 
+    if (!sawWindowMode && sawBorderlessFullscreen) {
+        loaded.windowMode = loaded.borderlessFullscreen
+                                ? WindowMode::Borderless
+                                : WindowMode::Fullscreen;
+    }
+    loaded = SanitizeConfig(loaded);
+
+    AcquireSRWLockExclusive(&g_configLock);
     g_config = loaded;
+    ReleaseSRWLockExclusive(&g_configLock);
     return true;
+}
+
+bool Config::Save() {
+    ScopedExclusiveSrwLock saveGuard(&g_saveLock);
+
+    Config snap{};
+    std::filesystem::path targetPath{};
+    {
+        AcquireSRWLockShared(&g_configLock);
+        snap = g_config;
+        targetPath = g_iniPath;
+        ReleaseSRWLockShared(&g_configLock);
+    }
+
+    snap = SanitizeConfig(snap);
+    if (targetPath.empty()) {
+        targetPath = ResolveDefaultIniPath();
+        AcquireSRWLockExclusive(&g_configLock);
+        if (g_iniPath.empty()) {
+            g_iniPath = targetPath;
+        } else {
+            targetPath = g_iniPath;
+        }
+        ReleaseSRWLockExclusive(&g_configLock);
+    }
+
+    const std::string valMaxFps          = std::to_string(snap.maxFps);
+    const std::string valVsync           = std::to_string(snap.vsync);
+    const std::string valWindowMode      = FormatWindowModeValue(snap.windowMode);
+    const std::string valBorderless      = FormatBoolValue(snap.borderlessFullscreen);
+    const std::string valAntiAliasing    = FormatAntiAliasingValue(snap.antiAliasing);
+    const std::string valResolutionScale = std::to_string(snap.resolutionScale);
+    const std::string valImpulseTriggers = FormatBoolValue(snap.enableImpulseTriggers);
+    const std::string valSkipIntro       = FormatBoolValue(snap.skipIntro);
+
+    std::string rawContent;
+    {
+        std::error_code ec;
+        if (std::filesystem::exists(targetPath, ec) && !ec) {
+            std::ifstream in(targetPath, std::ios::in | std::ios::binary);
+            if (!in.is_open()) {
+                return false;
+            }
+            in.seekg(0, std::ios::end);
+            const std::streamoff sz = in.tellg();
+            if (sz > 0 && sz < (4 * 1024 * 1024)) {
+                rawContent.resize(static_cast<size_t>(sz));
+                in.seekg(0, std::ios::beg);
+                in.read(rawContent.data(), sz);
+            }
+        }
+    }
+
+    bool hasUtf8Bom = false;
+    if (rawContent.size() >= 3 &&
+        static_cast<unsigned char>(rawContent[0]) == 0xEF &&
+        static_cast<unsigned char>(rawContent[1]) == 0xBB &&
+        static_cast<unsigned char>(rawContent[2]) == 0xBF) {
+        hasUtf8Bom = true;
+        rawContent.erase(0, 3);
+    }
+
+    const bool useCrLf = (rawContent.empty() || rawContent.find("\r\n") != std::string::npos);
+    const std::string_view newline = useCrLf ? "\r\n" : "\n";
+    const bool hadTrailingNewline = (!rawContent.empty() && rawContent.back() == '\n');
+
+    std::vector<std::string> lines;
+    if (!rawContent.empty()) {
+        size_t pos = 0;
+        while (pos < rawContent.size()) {
+            const size_t nl = rawContent.find('\n', pos);
+            if (nl == std::string::npos) {
+                std::string tail = rawContent.substr(pos);
+                if (!tail.empty() && tail.back() == '\r') {
+                    tail.pop_back();
+                }
+                lines.push_back(std::move(tail));
+                break;
+            }
+            std::string seg = rawContent.substr(pos, nl - pos);
+            if (!seg.empty() && seg.back() == '\r') {
+                seg.pop_back();
+            }
+            lines.push_back(std::move(seg));
+            pos = nl + 1;
+        }
+    }
+
+    bool updatedMaxFps          = false;
+    bool updatedVsync           = false;
+    bool updatedWindowMode      = false;
+    bool updatedBorderless      = false;
+    bool updatedAntiAliasing    = false;
+    bool updatedResolutionScale = false;
+    bool updatedImpulseTriggers = false;
+    bool updatedSkipIntro       = false;
+    bool hasGraphicsSection     = false;
+
+    std::string section;
+    for (std::string& line : lines) {
+        const std::string cleaned = StripInlineComment(line);
+        if (cleaned.empty()) {
+            continue;
+        }
+        if (cleaned.front() == '[' && cleaned.back() == ']') {
+            section = ToLowerAscii(Trim(std::string_view(cleaned).substr(1, cleaned.size() - 2)));
+            if (section == "graphics") {
+                hasGraphicsSection = true;
+            }
+            continue;
+        }
+
+        const size_t eqPos = cleaned.find('=');
+        if (eqPos == std::string::npos) {
+            continue;
+        }
+
+        const std::string rawKey = Trim(std::string_view(cleaned).substr(0, eqPos));
+        const std::string key    = ToLowerAscii(rawKey);
+        const bool isDisplayGraphicsOrFramerate =
+            (section == "displayandinput" || section == "graphics" ||
+             section == "framerate" || section.empty());
+
+        if ((section == "framerate" || section.empty()) && key == "maxfps") {
+            line = ReplaceKeyLineValue(line, "MaxFps", valMaxFps);
+            updatedMaxFps = true;
+        } else if ((section == "framerate" || section.empty()) && key == "vsync") {
+            line = ReplaceKeyLineValue(line, "VSync", valVsync);
+            updatedVsync = true;
+        } else if (isDisplayGraphicsOrFramerate && key == "windowmode") {
+            line = ReplaceKeyLineValue(line, "WindowMode", valWindowMode);
+            updatedWindowMode = true;
+        } else if ((section == "displayandinput" || section.empty()) && key == "borderlessfullscreen") {
+            line = ReplaceKeyLineValue(line, "BorderlessFullscreen", valBorderless);
+            updatedBorderless = true;
+        } else if (isDisplayGraphicsOrFramerate &&
+                   (key == "antialiasing" || key == "antialiasingpost" || key == "postprocessaa")) {
+            line = ReplaceKeyLineValue(line, "AntiAliasing", valAntiAliasing);
+            updatedAntiAliasing = true;
+        } else if (isDisplayGraphicsOrFramerate &&
+                   (key == "resolutionscale" || key == "renderscale")) {
+            line = ReplaceKeyLineValue(line, "ResolutionScale", valResolutionScale);
+            updatedResolutionScale = true;
+        } else if ((section == "displayandinput" || section.empty()) &&
+                   (key == "enableimpulsetriggers" || key == "impulsetriggers")) {
+            line = ReplaceKeyLineValue(line, "EnableImpulseTriggers", valImpulseTriggers);
+            updatedImpulseTriggers = true;
+        } else if ((section == "gameplay" || section.empty()) && key == "skipintro") {
+            line = ReplaceKeyLineValue(line, "SkipIntro", valSkipIntro);
+            updatedSkipIntro = true;
+        }
+    }
+
+    auto insertUnderSection = [&](std::string_view sectionTitle,
+                                  std::string_view sectionLower,
+                                  const std::string& kvLine) {
+        size_t secHeaderIdx = lines.size();
+        size_t nextSecIdx   = lines.size();
+
+        for (size_t i = 0; i < lines.size(); ++i) {
+            const std::string cleaned = StripInlineComment(lines[i]);
+            if (cleaned.size() >= 2 && cleaned.front() == '[' && cleaned.back() == ']') {
+                const std::string s = ToLowerAscii(Trim(std::string_view(cleaned).substr(1, cleaned.size() - 2)));
+                if (secHeaderIdx == lines.size()) {
+                    if (s == sectionLower) {
+                        secHeaderIdx = i;
+                    }
+                } else {
+                    nextSecIdx = i;
+                    break;
+                }
+            }
+        }
+
+        if (secHeaderIdx == lines.size()) {
+            if (!lines.empty() && !Trim(lines.back()).empty()) {
+                lines.emplace_back("");
+            }
+            lines.push_back("[" + std::string(sectionTitle) + "]");
+            lines.push_back(kvLine);
+            return;
+        }
+
+        // Insert right after the last key=value entry inside this section so trailing blank/comment
+        // blocks preceding the next section remain intact.
+        size_t insertPos = secHeaderIdx + 1;
+        for (size_t i = secHeaderIdx + 1; i < nextSecIdx; ++i) {
+            const std::string cleaned = StripInlineComment(lines[i]);
+            if (!cleaned.empty() && cleaned.find('=') != std::string::npos) {
+                insertPos = i + 1;
+            }
+        }
+        lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(insertPos), kvLine);
+    };
+
+    if (!updatedMaxFps) {
+        insertUnderSection("Framerate", "framerate", "MaxFps = " + valMaxFps);
+    }
+    if (!updatedVsync) {
+        insertUnderSection("Framerate", "framerate", "VSync = " + valVsync);
+    }
+    if (!updatedWindowMode) {
+        insertUnderSection("DisplayAndInput", "displayandinput", "WindowMode = " + valWindowMode);
+    }
+    if (!updatedBorderless) {
+        insertUnderSection("DisplayAndInput", "displayandinput", "BorderlessFullscreen = " + valBorderless);
+    }
+    if (!updatedAntiAliasing) {
+        if (hasGraphicsSection) {
+            insertUnderSection("Graphics", "graphics", "AntiAliasing = " + valAntiAliasing);
+        } else {
+            insertUnderSection("DisplayAndInput", "displayandinput", "AntiAliasing = " + valAntiAliasing);
+        }
+    }
+    if (!updatedResolutionScale) {
+        if (hasGraphicsSection) {
+            insertUnderSection("Graphics", "graphics", "ResolutionScale = " + valResolutionScale);
+        } else {
+            insertUnderSection("DisplayAndInput", "displayandinput", "ResolutionScale = " + valResolutionScale);
+        }
+    }
+    if (!updatedImpulseTriggers) {
+        insertUnderSection("DisplayAndInput", "displayandinput", "EnableImpulseTriggers = " + valImpulseTriggers);
+    }
+    if (!updatedSkipIntro) {
+        insertUnderSection("Gameplay", "gameplay", "SkipIntro = " + valSkipIntro);
+    }
+
+    std::string outBytes;
+    outBytes.reserve(rawContent.size() + 256);
+    if (hasUtf8Bom) {
+        outBytes.append("\xEF\xBB\xBF", 3);
+    }
+    for (size_t i = 0; i < lines.size(); ++i) {
+        outBytes.append(lines[i]);
+        if (i + 1 < lines.size() || hadTrailingNewline || rawContent.empty()) {
+            outBytes.append(newline);
+        }
+    }
+
+    std::error_code dirEc;
+    if (targetPath.has_parent_path()) {
+        std::filesystem::create_directories(targetPath.parent_path(), dirEc);
+    }
+
+    std::filesystem::path tmpPath = targetPath;
+    tmpPath += L".tmp";
+    {
+        std::ofstream tmpOut(tmpPath, std::ios::out | std::ios::binary | std::ios::trunc);
+        if (tmpOut.is_open()) {
+            tmpOut.write(outBytes.data(), static_cast<std::streamsize>(outBytes.size()));
+            tmpOut.flush();
+            if (tmpOut.good()) {
+                tmpOut.close();
+                if (MoveFileExW(
+                        tmpPath.c_str(),
+                        targetPath.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE) {
+                    return true;
+                }
+            } else {
+                tmpOut.close();
+            }
+            std::error_code rmEc;
+            std::filesystem::remove(tmpPath, rmEc);
+        }
+    }
+
+    std::ofstream directOut(targetPath, std::ios::out | std::ios::binary | std::ios::trunc);
+    if (!directOut.is_open()) {
+        return false;
+    }
+    directOut.write(outBytes.data(), static_cast<std::streamsize>(outBytes.size()));
+    directOut.flush();
+    return directOut.good();
 }
 
 } // namespace ru
