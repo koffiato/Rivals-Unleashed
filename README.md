@@ -4,12 +4,20 @@ A standalone, Frosty-free x64 framerate unlocker, full-scene frame interpolator,
 
 ## Features
 
-- **Framerate Unlock (30 Hz Physics + Variable Render FPS)**: Keeps Frostbite simulation locked at 30 Hz so physics, pursuit timers, EMP lock-ons, and AI remain 100% authentic, while unlocking render framerate to match your preferemce.
-- **100% Standalone (Frosty Mod Manager is not required)**: Dynamically rewires Frostbite `DataBusData` `PropertyConnection` fields in memory at runtime, while remaining compatible if launched alongside Frosty mods.
-- **Full-Scene Render Interpolation**: Smoothly interpolates vehicles, wheels, lights, tire VFX, active aero spoilers/airbrakes, driver skeleton poses, per-instance `CinebotCamera` shots, 3D AR/HUD elements, weapon reticules, map cursor friction, and world procedural mesh animations without mutating arena object sizes where avoidable.
-- **Standalone Ginsu Engine Audio Fix**: Dynamically scales the `GinsuPlayer` synthesizer slew rate and clamps sample buffers in C++ so every car's engine and NOS audio works cleanly at high FPS without custom sound bundles.
+- **Framerate Unlock (30 Hz Physics + Variable Render FPS)**: Keeps simulation locked at 30 Hz so physics, pursuit timers, EMP lock-ons, and AI remain 100% authentic, while unlocking render framerate to match your preference.
+- **Frosty Mod Manager Not Required**: Dynamically rewires Frostbite `DataBusData` `PropertyConnection` fields in memory at runtime while remaining compatible if launched alongside Frosty mods.
+- **Full-Scene Render Interpolation**: Smoothly interpolates player/AI vehicles, wheels, lights/sirens, tire VFX, active aero spoilers/airbrakes, driver skeleton poses (`Ant.ForcePoseUpdate`), per-instance `CinebotCamera` shots, 3D AR/HUD elements (including Speed Camera tags), weapon reticules, map cursor friction, helicopters, projectiles, and procedural world animations.
+- **Vanilla Stability & Bug Fixes**:
+  - **Terrain Virtual Texture (VT) Fix**: Prevents vanilla VT pool exhaustion that causes blurry/buggy terrain textures and streaming crashes during long sessions.
+  - **AI Pathfinding Crash Fix**: Guards `bfx::RemoveResource` navigation mesh unloading to eliminate vanilla open-world streaming crashes.
+  - **Hot Pursuit Event Launcher Fix**: Fixes Hot Pursuit and interceptor events failing to start or immediately aborting.
+- **Standalone Ginsu Engine Audio Fix**: Dynamically scales the `GinsuPlayer` synthesizer slew rate and clamps sample buffers so every car's engine and NOS audio works cleanly at high FPS without custom sound bundles.
 - **Display & Input Hardening**: Native Frostbite borderless fullscreen (eliminating Alt-Tab freezes and `DXGI_ERROR_DEVICE_REMOVED` crashes), Per-Monitor V2 High-DPI awareness for 1440p/4K displays, and non-exclusive auto-reacquiring DirectInput8 keyboard handling.
-- **Instant Offline Startup**: Automatically bypasses both dead EA server shutdown startup popups (`Error Code: 00090005`) via the native offline singleplayer sign-in flow while preserving local savegames and DLC entitlements.
+- **Impulse Triggers**: Restores Xbox Impulse Trigger haptics by porting official `XBSXRumbleConfigAsset` / `PS5RumbleConfigAsset` trigger rules and constants from *Need for Speed Unbound*.
+- **Intro & Notice Controls**:
+  - Automatically bypasses both dead EA server shutdown startup popups (`Error Code: 00090005`) via the native offline singleplayer sign-in flow while preserving local savegames and DLC entitlements.
+  - Makes startup boot logos and opening intro videos skippable with any keyboard key, plus an optional instant intro skip (`SkipIntro = false` by default) that leaves Career/story cutscenes untouched.
+- **Faster Loading Screens**: Unlocks a 20 ms CAS bundle decompression slice during loads (vs. vanilla's 3 ms slice that sits idle 91% of each 33.33 ms / 30 FPS frame), boosts pending texture/mesh streaming queues, removes artificial 300 ms fade hold timers, and yields synchronous poll loops.
 - **Built-In Diagnostics**: Non-invasive 4-second frame-stall & crash `.pdata` stack unwinder (`HangWatchdog`) logging to `RivalsUnleashed.log`, plus a standalone `tools/AttachDebugger.ps1` live thread inspector.
 - **Flexible Deployment**: Builds as `dinput8.dll` (recommended),  or `RivalsUnleashed.asi` if you want to use it with other mods.
 
@@ -21,7 +29,7 @@ A standalone, Frosty-free x64 framerate unlocker, full-scene frame interpolator,
 2. Copy your chosen binary and `RivalsUnleashed.ini` into your **Need for Speed: Rivals** installation directory (next to `NFS14.exe`).
 3. Customize `RivalsUnleashed.ini` if desired and launch the game normally (Steam, EA App, or Frosty).
 
-## Configuration (`RivalsUnleashed.ini`)
+## Configuration Sample (`RivalsUnleashed.ini`)
 
 ```ini
 [Framerate]
@@ -45,6 +53,11 @@ VSync = -1
 ; crashes (true / false).
 BorderlessFullscreen = true
 
+; Drives Xbox controller Impulse Triggers effects via WGI using the official
+; XBSXRumbleConfigAsset/PS5RumbleConfigAsset trigger rules from NFS Unbound
+; 20% trigger gate, longitudinal tire slip, gearshift pulse (true / false).
+EnableImpulseTriggers = true
+
 ...
 
 [Diagnostics]
@@ -58,9 +71,9 @@ DebugLog = false
 HangWatchdog = true
 
 [Gameplay]
-; Automatically bypasses both dead EA server shutdown startup popups (Error
-; Code: 00090005) via the native offline singleplayer sign-in path (true / false).
-SkipServerShutdownPopups = true
+; Automatically skips the startup boot logo and opening intro video before the
+; title screen without touching Career/story cutscenes (true / false).
+SkipIntro = false
 ```
 
 ## Diagnostics & Live Debugging
