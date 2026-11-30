@@ -96,6 +96,7 @@ constexpr size_t    kOffMixGroupName          = 0x10ULL;        // const char* N
 
 // Selective UI-Menu schematic entity pumping
 constexpr uintptr_t kGlobalClientSeqUpdaters  = 0x141CF5370ULL; // void*[9] (UpdatePass 0..8)
+constexpr uintptr_t kGlobalClientStopWatchUpds = 0x141CF1750ULL; // void*[9] (StopWatchEntity Client updaters, UpdatePass 0..8)
 constexpr uintptr_t kGlobalClientDelayUpdater = 0x141CF1810ULL; // DelayEntity Client updater*
 constexpr uintptr_t kGlobalClientIntDeltaUpd  = 0x141DAB1C0ULL; // IntegerDeltaEntity Client updater*
 constexpr uintptr_t kGlobalClientDeltaUpd     = 0x141DAB1B0ULL; // DeltaEntity Client updater*
@@ -114,8 +115,16 @@ constexpr uintptr_t kAddrSeqUpdateSingle      = 0x140241120ULL; // SequenceEntit
 constexpr uintptr_t kAddrSeqUpdateSingleEnd   = 0x140241421ULL;
 constexpr uintptr_t kAddrDelayUpdater         = 0x140225A20ULL; // DelayEntity updater (verified for signature/bounds)
 constexpr uintptr_t kAddrDelayUpdaterEnd      = 0x140225BEBULL;
+constexpr uintptr_t kAddrStopWatchUpdater     = 0x140225F80ULL; // StopWatchEntity updater (verified for signature/bounds)
+constexpr uintptr_t kAddrStopWatchUpdaterEnd  = 0x140225FB4ULL;
+constexpr uintptr_t kAddrStopWatchGetMultProp = 0x1412A8A30ULL; // StopWatchEntityData Multiplier prop resolver
+constexpr uintptr_t kAddrStopWatchGetMultEnd  = 0x1412A8A77ULL;
+constexpr uintptr_t kAddrStopWatchGetTrigProp = 0x1412A8FE0ULL; // StopWatchEntityData TriggerTime prop resolver
+constexpr uintptr_t kAddrStopWatchGetTrigEnd  = 0x1412A9027ULL;
 constexpr uintptr_t kAddrBusFireEvent         = 0x14023CEE0ULL; // EntityBus::fireEvent(bus*, data*, event*)
 constexpr uintptr_t kAddrBusFireEventEnd      = 0x14023CF31ULL;
+constexpr uintptr_t kAddrBusFireEventByHash   = 0x14023CE00ULL; // EntityBus::fireEventByHash(bus*, data*, uint32 hash)
+constexpr uintptr_t kAddrBusFireEventByHashEnd = 0x14023CEADULL;
 constexpr uintptr_t kAddrEntityFireEvent      = 0x140240550ULL; // Entity::fireEvent(entity*, bus*, data*, uint32 hash)
 constexpr uintptr_t kAddrEntityFireEventEnd   = 0x140240603ULL;
 constexpr uintptr_t kAddrGetBusInfo           = 0x14023B600ULL; // EntityBus::getBusInfo(bus*, BusInfo* out)
@@ -149,8 +158,12 @@ constexpr size_t    kOffSeqPlayState          = 0x68ULL;        // uint32 (1 == 
 constexpr size_t    kOffDelayPendingCount     = 0x30ULL;        // uint8 pending timer count on DelayEntity
 constexpr size_t    kOffEventId               = 0x08ULL;        // EntityEvent::eventId (uint32)
 constexpr uint32_t  kEventDelayOut            = 0x0B87DF4Bu;    // "Out"
+constexpr uint32_t  kEventStopWatchOnTrigger  = 0x75C0D0DCu;    // "OnTrigger"
 constexpr uint32_t  kEventIntDeltaIncrement   = 0xEF11CF98u;    // "OnIncrement"
 constexpr uint32_t  kEventIntDeltaDecrement   = 0xFAD0490Fu;    // "OnDecrement"
+constexpr size_t    kOffStopWatchTime         = 0x30ULL;        // float m_time
+constexpr size_t    kOffStopWatchTriggered    = 0x34ULL;        // uint8 m_triggered
+constexpr size_t    kOffStopWatchOutTimeProp  = 0x38ULL;        // void* m_outTimeProp
 constexpr size_t    kOffDeltaPrevValue        = 0x30ULL;        // int32 / float previous value
 constexpr size_t    kOffDeltaInitialized      = 0x34ULL;        // uint8 initialized flag
 constexpr size_t    kOffDeltaOutProp          = 0x38ULL;        // void* output property handle
@@ -205,9 +218,25 @@ constexpr uint8_t kSigDelayUpdater[16] = {
     0x4C, 0x8B, 0xDC, 0x56, 0x57, 0x41, 0x56, 0x48,
     0x81, 0xEC, 0x70, 0x03, 0x00, 0x00, 0x48, 0xC7,
 };
+constexpr uint8_t kSigStopWatchUpdater[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74,
+    0x24, 0x18, 0x48, 0x89, 0x7C, 0x24, 0x20, 0x41,
+};
+constexpr uint8_t kSigStopWatchGetMultProp[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x33, 0xC0,
+    0x4D, 0x8B, 0xD0, 0x48, 0x8B, 0xDA, 0x48, 0x89,
+};
+constexpr uint8_t kSigStopWatchGetTrigProp[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x33, 0xC0,
+    0x4D, 0x8B, 0xD0, 0x48, 0x8B, 0xDA, 0x48, 0x89,
+};
 constexpr uint8_t kSigBusFireEvent[16] = {
     0x40, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x41,
     0x14, 0x49, 0x8B, 0xF8, 0x4C, 0x8B, 0xC9, 0xC1,
+};
+constexpr uint8_t kSigBusFireEventByHash[16] = {
+    0x48, 0x83, 0xEC, 0x48, 0x48, 0xC7, 0x44, 0x24,
+    0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x4C, 0x8B, 0xC9,
 };
 constexpr uint8_t kSigEntityFireEvent[16] = {
     0x48, 0x83, 0xEC, 0x48, 0x48, 0xC7, 0x44, 0x24,
@@ -287,6 +316,7 @@ using FnMutexOp             = void(__fastcall*)(void* mutexPtr);
 using FnFlushPending        = void(__fastcall*)(void* updater);
 using FnSeqUpdateSingle     = void(__fastcall*)(void* seqEntity, float targetTime, float curTime, bool flag);
 using FnBusFireEvent        = void(__fastcall*)(void* bus, void* data, void* entityEvent);
+using FnBusFireEventByHash  = void(__fastcall*)(void* bus, void* data, uint32_t eventHash);
 using FnEntityFireEvent     = void(__fastcall*)(void* entity, void* bus, void* data, uint32_t eventHash);
 using FnEventScalarDtor     = void*(__fastcall*)(void* entityEvent, uint32_t flags);
 using FnGetBusInfo          = void(__fastcall*)(void* bus, void* outBusInfo);
@@ -1483,7 +1513,141 @@ void PumpDeltaEntities() {
     }
 }
 
-// 3.5 Purely-UI Singleton Updaters (LetterBox Pass 1 + 5 UI Pass 2 updaters)
+// 3.5 StopWatchEntity (Client updaters for UpdatePass 0..8 @ 0x141CF1750, mirror of 0x140225F80)
+// Drives scrollable menu animations (ui/easeoutanimation -> ui/buttonanimation -> ui/menu/buttonlistanimation)
+// in PC Settings, Keyboard, Profile, and Friends lists, firing OnTrigger (0x75C0D0DC) -> EnableInput.
+bool StepStopWatchTimeSeh(uintptr_t entityAddr, const float* pMult, float dt, float& outNewTime) noexcept {
+    outNewTime = 0.0f;
+    if (!IsValidUserPtr(entityAddr) || !IsValidUserPtr(reinterpret_cast<uintptr_t>(pMult))) {
+        return false;
+    }
+    __try {
+        const float mult = *pMult;
+        float& curTime = *reinterpret_cast<float*>(entityAddr + kOffStopWatchTime);
+        curTime += mult * dt;
+        outNewTime = curTime;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outNewTime = 0.0f;
+        return false;
+    }
+}
+
+bool CheckAndMarkStopWatchTriggerSeh(uintptr_t entityAddr, const float* pTrig, float curTime) noexcept {
+    if (!IsValidUserPtr(entityAddr) || !IsValidUserPtr(reinterpret_cast<uintptr_t>(pTrig))) {
+        return false;
+    }
+    __try {
+        const float trig = *pTrig;
+        uint8_t& triggered = *reinterpret_cast<uint8_t*>(entityAddr + kOffStopWatchTriggered);
+        if (trig > 0.0f && triggered == 0u && curTime > trig) {
+            triggered = 1u;
+            return true;
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool WriteStopWatchOutPropSeh(uintptr_t entityAddr, uintptr_t& outPropHandle, bool& outNotify) noexcept {
+    outPropHandle = 0;
+    outNotify     = false;
+    if (!IsValidUserPtr(entityAddr)) {
+        return false;
+    }
+    __try {
+        const float curTime = *reinterpret_cast<const float*>(entityAddr + kOffStopWatchTime);
+        const uintptr_t propHandle = *reinterpret_cast<const uintptr_t*>(entityAddr + kOffStopWatchOutTimeProp);
+        if (IsValidUserPtr(propHandle)) {
+            const uintptr_t raw     = *reinterpret_cast<const uintptr_t*>(propHandle);
+            const uintptr_t dstAddr = raw & ~3ULL;
+            if (IsValidUserPtr(dstAddr)) {
+                *reinterpret_cast<uintptr_t*>(propHandle) = raw | 3ULL;
+                *reinterpret_cast<float*>(dstAddr)        = curTime;
+                outPropHandle = propHandle;
+                outNotify     = (((~raw) & 1ULL) != 0ULL);
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outPropHandle = 0;
+        outNotify     = false;
+        return false;
+    }
+}
+
+void PumpStopWatchEntities(float dt) {
+    auto flushPending      = reinterpret_cast<FnFlushPending>(kAddrFlushPending);
+    auto getBusInfo        = reinterpret_cast<FnGetBusInfo>(kAddrGetBusInfo);
+    auto getMultProp       = reinterpret_cast<FnGetDeltaProp>(kAddrStopWatchGetMultProp);
+    auto getTrigProp       = reinterpret_cast<FnGetDeltaProp>(kAddrStopWatchGetTrigProp);
+    auto propGetPtr        = reinterpret_cast<FnPropGetPtr>(kAddrPropGetPtr);
+    auto propNotify        = reinterpret_cast<FnPropNotify>(kAddrPropNotify);
+    auto busFireByHash     = reinterpret_cast<FnBusFireEventByHash>(kAddrBusFireEventByHash);
+
+    std::vector<uintptr_t> targets;
+    targets.reserve(16);
+
+    for (size_t pass = 0; pass < 9u; ++pass) {
+        uintptr_t updaterAddr = 0;
+        if (!ReadPtrSeh(kGlobalClientStopWatchUpds + pass * sizeof(uintptr_t), updaterAddr) ||
+            !IsValidUserPtr(updaterAddr)) {
+            continue;
+        }
+
+        auto* updater = reinterpret_cast<void*>(updaterAddr);
+        flushPending(updater);
+        SnapshotUiEntitiesFromUpdater(updaterAddr, /*requireSeqPlaying=*/false, targets);
+
+        for (uintptr_t entityAddr : targets) {
+            flushPending(updater);
+            if (!IsEntityPresentInUpdaterSeh(updaterAddr, entityAddr)) {
+                continue;
+            }
+
+            uintptr_t bus  = 0;
+            uintptr_t data = 0;
+            if (!ReadEntityBusAndDataSeh(entityAddr, bus, data)) {
+                continue;
+            }
+
+            BusInfoScratch busInfo{};
+            PropRefScratch propOut1{};
+            getBusInfo(reinterpret_cast<void*>(bus), &busInfo);
+            void* multRef = getMultProp(reinterpret_cast<void*>(data), &propOut1, &busInfo);
+            const auto* pMult = reinterpret_cast<const float*>(
+                propGetPtr(multRef, reinterpret_cast<void*>(kTypeInfoFloat32)));
+
+            float newTime = 0.0f;
+            if (!StepStopWatchTimeSeh(entityAddr, pMult, dt, newTime)) {
+                continue;
+            }
+
+            PropRefScratch propOut2{};
+            void* trigRef = getTrigProp(reinterpret_cast<void*>(data), &propOut2, &busInfo);
+            const auto* pTrig = reinterpret_cast<const float*>(
+                propGetPtr(trigRef, reinterpret_cast<void*>(kTypeInfoFloat32)));
+
+            if (CheckAndMarkStopWatchTriggerSeh(entityAddr, pTrig, newTime)) {
+                busFireByHash(
+                    reinterpret_cast<void*>(bus),
+                    reinterpret_cast<void*>(data),
+                    kEventStopWatchOnTrigger);
+            }
+
+            // Immediately publish final Time output even if OnTrigger queued StopWatch.Stop
+            // (matches vanilla 0x14022607D so ui/easeoutanimation lands on exact final offset).
+            uintptr_t outPropHandle = 0;
+            bool      notifyFlag    = false;
+            if (WriteStopWatchOutPropSeh(entityAddr, outPropHandle, notifyFlag) && outPropHandle != 0ULL) {
+                propNotify(reinterpret_cast<void*>(outPropHandle), notifyFlag);
+            }
+        }
+    }
+}
+
+// 3.6 Purely-UI Singleton Updaters (LetterBox Pass 1 + 5 UI Pass 2 updaters)
 bool VerifySingletonUpdaterSeh(uintptr_t updaterAddr, uintptr_t expectedFnAddr) noexcept {
     if (!IsValidUserPtr(updaterAddr)) {
         return false;
@@ -1532,9 +1696,10 @@ void OnPostUISystemUpdate(float realDeltaTime) {
 
     const float dt = fb::clamp(realDeltaTime, 0.0f, 0.05f);
 
-    // Pump Delay/Delta entities BEFORE SequenceEntity so Start/Stop commands queued by
-    // DelayEntity or IntegerDeltaEntity are flushed and ticked on the exact same frame.
+    // Pump Delay/StopWatch/Delta entities BEFORE SequenceEntity so Start/Stop commands queued by
+    // DelayEntity, StopWatchEntity, or IntegerDeltaEntity are flushed and ticked on the exact same frame.
     PumpDelayEntities(dt);
+    PumpStopWatchEntities(dt);
     PumpIntegerDeltaEntities();
     PumpDeltaEntities();
     PumpSequenceEntities(dt);
@@ -1789,7 +1954,11 @@ void InstallSinglePlayerPauseFix() {
         !VerifyPdataFunctionBounds(kAddrFlushDeferredSeq, kAddrFlushDeferredSeqEnd) ||
         !VerifyPdataFunctionBounds(kAddrSeqUpdateSingle, kAddrSeqUpdateSingleEnd) ||
         !VerifyPdataFunctionBounds(kAddrDelayUpdater, kAddrDelayUpdaterEnd) ||
+        !VerifyPdataFunctionBounds(kAddrStopWatchUpdater, kAddrStopWatchUpdaterEnd) ||
+        !VerifyPdataFunctionBounds(kAddrStopWatchGetMultProp, kAddrStopWatchGetMultEnd) ||
+        !VerifyPdataFunctionBounds(kAddrStopWatchGetTrigProp, kAddrStopWatchGetTrigEnd) ||
         !VerifyPdataFunctionBounds(kAddrBusFireEvent, kAddrBusFireEventEnd) ||
+        !VerifyPdataFunctionBounds(kAddrBusFireEventByHash, kAddrBusFireEventByHashEnd) ||
         !VerifyPdataFunctionBounds(kAddrEntityFireEvent, kAddrEntityFireEventEnd) ||
         !VerifyPdataFunctionBounds(kAddrGetBusInfo, kAddrGetBusInfoEnd) ||
         !VerifyPdataFunctionBounds(kAddrIntDeltaGetProp, kAddrIntDeltaGetPropEnd) ||
@@ -1820,7 +1989,11 @@ void InstallSinglePlayerPauseFix() {
         !VerifyBytes(kAddrFlushDeferredSeq, kSigFlushDeferredSeq, sizeof(kSigFlushDeferredSeq)) ||
         !VerifyBytes(kAddrSeqUpdateSingle, kSigSeqUpdateSingle, sizeof(kSigSeqUpdateSingle)) ||
         !VerifyBytes(kAddrDelayUpdater, kSigDelayUpdater, sizeof(kSigDelayUpdater)) ||
+        !VerifyBytes(kAddrStopWatchUpdater, kSigStopWatchUpdater, sizeof(kSigStopWatchUpdater)) ||
+        !VerifyBytes(kAddrStopWatchGetMultProp, kSigStopWatchGetMultProp, sizeof(kSigStopWatchGetMultProp)) ||
+        !VerifyBytes(kAddrStopWatchGetTrigProp, kSigStopWatchGetTrigProp, sizeof(kSigStopWatchGetTrigProp)) ||
         !VerifyBytes(kAddrBusFireEvent, kSigBusFireEvent, sizeof(kSigBusFireEvent)) ||
+        !VerifyBytes(kAddrBusFireEventByHash, kSigBusFireEventByHash, sizeof(kSigBusFireEventByHash)) ||
         !VerifyBytes(kAddrEntityFireEvent, kSigEntityFireEvent, sizeof(kSigEntityFireEvent)) ||
         !VerifyBytes(kAddrGetBusInfo, kSigGetBusInfo, sizeof(kSigGetBusInfo)) ||
         !VerifyBytes(kAddrIntDeltaGetProp, kSigIntDeltaGetProp, sizeof(kSigIntDeltaGetProp)) ||

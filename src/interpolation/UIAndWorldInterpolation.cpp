@@ -2,6 +2,7 @@
 #include "interpolation/UIAndWorldInterpolation.h"
 
 #include "core/Config.h"
+#include "core/EngineSettings.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/SideTable.h"
@@ -258,7 +259,7 @@ void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
         }
     }
 
-    if (st.simInitialized) {
+    if (st.simInitialized && !ru::engine::IsSimulationPaused()) {
         const float t = fb::clamp(info.interpolationFactor, 0.0f, 1.0f);
 
         const fb::Vec3 lerpVel = LerpVec3(st.prevVehicleVel, st.currentVehicleVel, t);
@@ -542,7 +543,7 @@ void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
         }
     }
 
-    if (st->hasValidHistory) {
+    if (st->hasValidHistory && !ru::engine::IsSimulationPaused()) {
         const float t = fb::clamp(info.interpolationFactor, 0.0f, 1.0f);
         const fb::Vec3 interpPos = LerpVec3(st->prevPosition, st->currentPosition, t);
         const fb::Quat interpRot = fb::slerp(st->prevOrientation, st->currentOrientation, t);
