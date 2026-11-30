@@ -200,6 +200,7 @@ FnUISystemUpdate     g_origRaceUISystemUpdate   = nullptr;
 std::atomic<bool> g_hooksInstalled{false};
 std::atomic<bool> g_skipIntroEnabled{false};
 std::atomic<bool> g_skippableAnyKeyEnabled{false};
+std::atomic<PostUISystemUpdateCallback> g_postUiUpdateCallback{nullptr};
 
 // ============================================================================
 // Tracked FrontEnd Splash Flow State (Protected by SRWLOCK, never held across calls)
@@ -1059,6 +1060,9 @@ void __fastcall Hooked_UISystemUpdate(void* uiSystem, float deltaTime) {
     PreUpdateUISystemVideoSkip(uiSystem, deltaTime);
     g_origUISystemUpdate(uiSystem, deltaTime);
     StopRequestedLogoLoopIfPlaying(reinterpret_cast<uintptr_t>(uiSystem));
+    if (PostUISystemUpdateCallback cb = g_postUiUpdateCallback.load(std::memory_order_acquire)) {
+        cb(deltaTime);
+    }
 }
 
 void __fastcall Hooked_RaceUISystemUpdate(void* uiSystem, float deltaTime) {
@@ -1068,6 +1072,9 @@ void __fastcall Hooked_RaceUISystemUpdate(void* uiSystem, float deltaTime) {
     PreUpdateUISystemVideoSkip(uiSystem, deltaTime);
     g_origRaceUISystemUpdate(uiSystem, deltaTime);
     StopRequestedLogoLoopIfPlaying(reinterpret_cast<uintptr_t>(uiSystem));
+    if (PostUISystemUpdateCallback cb = g_postUiUpdateCallback.load(std::memory_order_acquire)) {
+        cb(deltaTime);
+    }
 }
 
 } // namespace
@@ -1227,6 +1234,14 @@ void SetSkipIntroEnabled(bool enabled) {
     if (prev != enabled) {
         log::Info("IntroSkipFix: SkipIntro set to %d at runtime.", enabled ? 1 : 0);
     }
+}
+
+void SetPostUISystemUpdateCallback(PostUISystemUpdateCallback callback) noexcept {
+    g_postUiUpdateCallback.store(callback, std::memory_order_release);
+}
+
+bool AreUISystemUpdateHooksInstalled() noexcept {
+    return g_hooksInstalled.load(std::memory_order_acquire);
 }
 
 } // namespace ru::gameplay

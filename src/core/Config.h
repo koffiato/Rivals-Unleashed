@@ -47,6 +47,7 @@ struct Config {
     bool skipIntro = false;
     bool skippableIntro = true;
     bool fastLoading = true;
+    bool singlePlayerPause = true;
     bool debugLog = false;
     bool hangWatchdog = true;
 
@@ -54,6 +55,8 @@ struct Config {
     static Config GetShippedDefaults();
     static void SetIniPath(const std::filesystem::path& iniPath);
     static void Update(const Config& updated);
+    static bool IsSinglePlayerPauseEnabled() noexcept;
+    static void SetSinglePlayerPauseEnabled(bool enabled) noexcept;
     static bool Load(const std::filesystem::path& iniPath);
     static bool Save();
 };

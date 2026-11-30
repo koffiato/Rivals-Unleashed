@@ -1,0 +1,1510 @@
+// SPDX-License-Identifier: MIT
+#include "gameplay/SinglePlayerPauseFix.h"
+
+#include "core/Config.h"
+#include "core/EngineSettings.h"
+#include "core/Logger.h"
+#include "core/Memory.h"
+#include "frostbite/Types.h"
+#include "gameplay/IntroSkipFix.h"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <MinHook.h>
+
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+namespace ru::gameplay {
+namespace {
+
+// ============================================================================
+// Verified NFS14.exe v1.4.0.0 x64 Addresses, Vtables, Offsets & Signatures
+// ============================================================================
+
+constexpr uintptr_t kExeImageBase = 0x140000000ULL;
+
+// Core Main loop & pause API
+constexpr uintptr_t kGlobalMainPtr            = 0x141A4A868ULL; // fb::Main*
+constexpr uintptr_t kAddrMainUpdate           = 0x14000C380ULL; // bool __fastcall Main::update(Main*)
+constexpr uintptr_t kAddrMainUpdateEnd        = 0x14000CAB1ULL;
+constexpr uintptr_t kAddrMainSetPaused        = 0x14000E840ULL; // Main::vt[5] (+0x28)
+constexpr uintptr_t kAddrMainIsPaused         = 0x14000CB30ULL; // Main::vt[6] (+0x30)
+constexpr uintptr_t kAddrMainIsServerStopped  = 0x14000CB40ULL; // Main::vt[12] (+0x60)
+
+constexpr size_t    kOffMainServer            = 0x50ULL;        // Main::m_server (Server*)
+constexpr size_t    kOffMainClient            = 0x58ULL;        // Main::m_client (Client*)
+constexpr size_t    kOffClientState           = 0x338ULL;       // Client::m_clientState (int32)
+constexpr int32_t   kClientStateIngame        = 11;             // ClientState_Ingame (TI=0x141F495C0)
+constexpr size_t    kOffServerPeer            = 0x90ULL;        // Server::m_peer (ServerPeer*)
+constexpr size_t    kOffServerPeerConnBegin   = 0x3A90ULL;      // ServerPeer::m_connections.mpBegin (ServerConnection**)
+constexpr size_t    kOffServerPeerConnEnd     = 0x3A98ULL;      // ServerPeer::m_connections.mpEnd
+
+// Authoritative AllDrive / Online StateMachine chain (verified via 0x140A1955F)
+constexpr uintptr_t kGlobalOnlineInitFlag     = 0x141D8D888ULL; // uint32 bit 0 == initialized
+constexpr uintptr_t kGlobalOnlineMgrPtr       = 0x141D8D870ULL; // OnlineManager*
+constexpr size_t    kOffOnlineMgrRoot         = 0x58ULL;        // OnlineRoot* (vtable 0x141526150)
+constexpr uintptr_t kVtableOnlineRoot         = 0x141526150ULL;
+constexpr size_t    kOffOnlineRootController  = 0x1518ULL;      // OnlineController*
+constexpr size_t    kOffOnlineCtrlStateMach   = 0x40ULL;        // AllDrive StateMachine* (vtable 0x1415CCAA0)
+constexpr uintptr_t kVtableAllDriveSM         = 0x1415CCAA0ULL;
+constexpr size_t    kOffSMCurrentState        = 0x68ULL;        // StateMachineEngine::m_currentState
+constexpr size_t    kOffSMSinglePlayerState   = 0xA8ULL;        // SinglePlayerGameState*
+constexpr uintptr_t kVtableSinglePlayerState  = 0x1415CCF08ULL;
+constexpr size_t    kOffSMMode                = 0x418ULL;       // int32 (3 == PlayOffline / SinglePlayer)
+constexpr int32_t   kAllDriveModeSinglePlayer = 3;
+
+// Driving Pause Menu singleton (ClientUIMenuRootWidgetEntity)
+constexpr uintptr_t kGlobalMenuRootWidgetPtr  = 0x141D9ECF0ULL; // set in ctor 0x1409E54B4, cleared in deinit 0x1409EC871
+constexpr uintptr_t kVtableMenuRootWidget     = 0x1415BE8A0ULL; // ClientUIMenuRootWidgetEntity vtable
+constexpr size_t    kOffEntityBus             = 0x20ULL;        // Entity::m_entityBus
+constexpr size_t    kOffEntityData            = 0x28ULL;        // Entity::m_data
+constexpr size_t    kOffMenuRootIsInGarage    = 0xC0ULL;        // UIMenuRootWidgetEntityData::IsInGarage (bool)
+
+// MixManager audio pause subsystem
+constexpr uintptr_t kGlobalSoundSystemPtr     = 0x141DF2BA8ULL; // SoundSystem*
+constexpr uintptr_t kGlobalMixManagerPtr      = 0x141DF2C28ULL; // MixManager*
+constexpr uintptr_t kAddrSoundSysSetPaused    = 0x141073C60ULL; // SoundSystem::vt[+0xC8] (tail-jumps to MixManager::setPaused)
+constexpr uintptr_t kAddrMixManagerSetPaused  = 0x141080C70ULL; // void __fastcall MixManager::setPaused(MixManager*, MixGroup*, bool)
+constexpr uintptr_t kAddrMixManagerSetPausedEnd = 0x141080D38ULL;
+constexpr uintptr_t kAddrMutexLock            = 0x140162FC0ULL; // EnterCriticalSection thunk
+constexpr uintptr_t kAddrMutexUnlock          = 0x140164890ULL; // LeaveCriticalSection thunk
+
+constexpr size_t    kOffSoundSystemMutex      = 0x20ULL;        // SoundSystem::m_mutex (CRITICAL_SECTION)
+constexpr size_t    kOffMixMgrTable           = 0x16F0ULL;      // live MixGroup entry array (slot 0 = global root)
+constexpr size_t    kOffMixMgrStride          = 0x16F8ULL;      // uint32 stride
+constexpr size_t    kOffMixMgrCount           = 0x1700ULL;      // uint32 count (slots 1..count)
+constexpr size_t    kOffMixEntryGroup         = 0x00ULL;        // MixGroup*
+constexpr size_t    kOffMixEntryPauseRef      = 0x0CULL;        // int32 pauseRefCount
+constexpr size_t    kOffMixGroupName          = 0x10ULL;        // const char* Name
+
+// Selective UI-Menu schematic entity pumping
+constexpr uintptr_t kGlobalClientSeqUpdaters  = 0x141CF5370ULL; // void*[9] (UpdatePass 0..8)
+constexpr uintptr_t kGlobalClientDelayUpdater = 0x141CF1810ULL; // DelayEntity Client updater*
+constexpr uintptr_t kGlobalClientIntDeltaUpd  = 0x141DAB1C0ULL; // IntegerDeltaEntity Client updater*
+constexpr uintptr_t kGlobalClientDeltaUpd     = 0x141DAB1B0ULL; // DeltaEntity Client updater*
+constexpr uintptr_t kGlobalLetterBoxUpdater   = 0x141D8B898ULL; // LetterBoxUpdater*
+
+constexpr uintptr_t kAddrFlushPending         = 0x14024B430ULL; // EntityUpdaterBase::flushPending(updater*)
+constexpr uintptr_t kAddrFlushPendingEnd      = 0x14024B4F4ULL;
+constexpr uintptr_t kAddrSeqUpdateSingle      = 0x140241120ULL; // SequenceEntity::updateSingle(seq*, float targetTime, float curTime, bool flag)
+constexpr uintptr_t kAddrSeqUpdateSingleEnd   = 0x140241421ULL;
+constexpr uintptr_t kAddrDelayUpdater         = 0x140225A20ULL; // DelayEntity updater (verified for signature/bounds)
+constexpr uintptr_t kAddrDelayUpdaterEnd      = 0x140225BEBULL;
+constexpr uintptr_t kAddrBusFireEvent         = 0x14023CEE0ULL; // EntityBus::fireEvent(bus*, data*, event*)
+constexpr uintptr_t kAddrBusFireEventEnd      = 0x14023CF31ULL;
+constexpr uintptr_t kAddrEntityFireEvent      = 0x140240550ULL; // Entity::fireEvent(entity*, bus*, data*, uint32 hash)
+constexpr uintptr_t kAddrEntityFireEventEnd   = 0x140240603ULL;
+constexpr uintptr_t kAddrGetBusInfo           = 0x14023B600ULL; // EntityBus::getBusInfo(bus*, BusInfo* out)
+constexpr uintptr_t kAddrGetBusInfoEnd        = 0x14023B64AULL;
+constexpr uintptr_t kAddrIntDeltaGetProp      = 0x14137CC60ULL; // IntegerDeltaEntityData prop resolver
+constexpr uintptr_t kAddrIntDeltaGetPropEnd   = 0x14137CCA7ULL;
+constexpr uintptr_t kAddrFloatDeltaGetProp    = 0x1412956B0ULL; // DeltaEntityData prop resolver
+constexpr uintptr_t kAddrFloatDeltaGetPropEnd = 0x1412956F7ULL;
+constexpr uintptr_t kAddrPropGetPtr           = 0x140156620ULL; // void* PropGetPtr(PropRef*, TypeInfo*)
+constexpr uintptr_t kAddrPropNotify           = 0x140150CB0ULL; // void PropNotify(void* outProp, bool notifyFlag)
+constexpr uintptr_t kAddrPropNotifyEnd        = 0x140150E4CULL;
+constexpr uintptr_t kAddrLetterBoxUpdate      = 0x1407E7BC0ULL; // LetterBoxUpdater::update(updater*, UpdateInfo*)
+constexpr uintptr_t kAddrLetterBoxUpdateEnd   = 0x1407E7BE9ULL;
+
+constexpr uintptr_t kTypeInfoInt32            = 0x141F2F328ULL;
+constexpr uintptr_t kTypeInfoFloat32          = 0x141F2F2A8ULL;
+
+constexpr size_t    kOffUpdaterVecBegin       = 0x18ULL;        // vector.mpBegin
+constexpr size_t    kOffUpdaterVecEnd         = 0x20ULL;        // vector.mpEnd
+constexpr size_t    kOffSeqPlayState          = 0x68ULL;        // uint32 (1 == playing)
+constexpr size_t    kOffDelayPendingCount     = 0x30ULL;        // uint8 pending timer count on DelayEntity
+constexpr size_t    kOffEventId               = 0x08ULL;        // EntityEvent::eventId (uint32)
+constexpr uint32_t  kEventDelayOut            = 0x0B87DF4Bu;    // "Out"
+constexpr uint32_t  kEventIntDeltaIncrement   = 0xEF11CF98u;    // "OnIncrement"
+constexpr uint32_t  kEventIntDeltaDecrement   = 0xFAD0490Fu;    // "OnDecrement"
+constexpr size_t    kOffDeltaPrevValue        = 0x30ULL;        // int32 / float previous value
+constexpr size_t    kOffDeltaInitialized      = 0x34ULL;        // uint8 initialized flag
+constexpr size_t    kOffDeltaOutProp          = 0x38ULL;        // void* output property handle
+
+constexpr size_t    kOffBusFlags              = 0x14ULL;        // (flags >> 26) & 3 == bus kind
+constexpr size_t    kOffBusParent             = 0x08ULL;        // kind == 2 parent bus
+constexpr size_t    kOffBusDataDefault        = 0x20ULL;        // kind == 0/3 EntityBusData*
+constexpr size_t    kOffBusDataKind1          = 0x58ULL;        // kind == 1 tagged EntityBusData*
+constexpr size_t    kOffAssetName             = 0x10ULL;        // Asset::Name (const char*)
+
+// Verified unpacked prologue byte signatures
+constexpr uint8_t kSigMainUpdate[16] = {
+    0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41, 0x55,
+    0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0x6C, 0x24,
+};
+constexpr uint8_t kSigMainSetPaused[4] = {0x88, 0x51, 0x22, 0xC3};
+constexpr uint8_t kSigMainIsPaused[5]  = {0x0F, 0xB6, 0x41, 0x22, 0xC3};
+constexpr uint8_t kSigMainIsServerStopped[16] = {
+    0x48, 0x8B, 0x51, 0x50, 0x48, 0x85, 0xD2, 0x75,
+    0x03, 0xB0, 0x01, 0xC3, 0x33, 0xC0, 0x38, 0x82,
+};
+constexpr uint8_t kSigSoundSysSetPaused[12] = {
+    0x48, 0x8B, 0x0D, 0xC1, 0xEF, 0xD7, 0x00, 0xE9,
+    0x04, 0xD0, 0x00, 0x00,
+};
+constexpr uint8_t kSigMixManagerSetPaused[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x7C,
+    0x24, 0x10, 0x4C, 0x8B, 0xD9, 0x48, 0x85, 0xD2,
+};
+constexpr uint8_t kSigMutexLock[7]   = {0x48, 0xFF, 0x25, 0xE1, 0x71, 0x24, 0x01};
+constexpr uint8_t kSigMutexUnlock[7] = {0x48, 0xFF, 0x25, 0x19, 0x59, 0x24, 0x01};
+constexpr uint8_t kSigFlushPending[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
+    0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48,
+};
+constexpr uint8_t kSigSeqUpdateSingle[16] = {
+    0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41,
+    0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x00,
+};
+constexpr uint8_t kSigDelayUpdater[16] = {
+    0x4C, 0x8B, 0xDC, 0x56, 0x57, 0x41, 0x56, 0x48,
+    0x81, 0xEC, 0x70, 0x03, 0x00, 0x00, 0x48, 0xC7,
+};
+constexpr uint8_t kSigBusFireEvent[16] = {
+    0x40, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x41,
+    0x14, 0x49, 0x8B, 0xF8, 0x4C, 0x8B, 0xC9, 0xC1,
+};
+constexpr uint8_t kSigEntityFireEvent[16] = {
+    0x48, 0x83, 0xEC, 0x48, 0x48, 0xC7, 0x44, 0x24,
+    0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x4D, 0x8B, 0xD8,
+};
+constexpr uint8_t kSigGetBusInfo[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x41,
+    0x14, 0x48, 0x8B, 0xDA, 0xC1, 0xE8, 0x1A, 0x83,
+};
+constexpr uint8_t kSigIntDeltaGetProp[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x33, 0xC0,
+    0x4D, 0x8B, 0xD0, 0x48, 0x8B, 0xDA, 0x48, 0x89,
+};
+constexpr uint8_t kSigFloatDeltaGetProp[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x33, 0xC0,
+    0x4D, 0x8B, 0xD0, 0x48, 0x8B, 0xDA, 0x48, 0x89,
+};
+constexpr uint8_t kSigPropGetPtr[16] = {
+    0x48, 0x8B, 0x01, 0x48, 0x85, 0xC0, 0x74, 0x11,
+    0x48, 0x8B, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x09,
+};
+constexpr uint8_t kSigPropNotify[16] = {
+    0x40, 0x55, 0x56, 0x57, 0x48, 0x8D, 0xAC, 0x24,
+    0x80, 0xF0, 0xFF, 0xFF, 0xB8, 0x80, 0x10, 0x00,
+};
+constexpr uint8_t kSigLetterBoxUpdate[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x57, 0x41,
+    0x56, 0x48, 0x83, 0xEC, 0x40, 0x4C, 0x8B, 0xF2,
+};
+
+// Audio MixGroup exclusions (all direct siblings under "[1] All" — zero parent/child overlap):
+// - "UI/HUD"        ([7]): Pause/Map/Settings clicks & fe_showmap/fe_maphide swooshes
+// - "UI_FullScreen" ([8]): fullscreen UI cues
+// - "Music"         ([6]): native -11.5 dB ducked Pause Menu music
+constexpr const char* kExcludedMixGroupNames[3] = {
+    "UI/HUD",
+    "UI_FullScreen",
+    "Music",
+};
+
+// UI/Menu EntityBus Asset::Name prefixes allowed to tick on realDeltaTime while paused
+constexpr const char* kAllowedUiBusPrefixes[] = {
+    "UI/Menu/",
+    "UI/Bootflow/",
+    "UI/SignInFlow/",
+    "UI/Common/",
+};
+
+// Function pointer typedefs
+using FnMainUpdate          = bool(__fastcall*)(void* mainPtr);
+using FnMainSetPaused       = void(__fastcall*)(void* mainPtr, bool paused);
+using FnMainIsPaused        = bool(__fastcall*)(void* mainPtr);
+using FnMainIsServerStopped = bool(__fastcall*)(void* mainPtr);
+using FnMixManagerSetPaused = void(__fastcall*)(void* mixMgr, void* mixGroup, bool paused);
+using FnMutexOp             = void(__fastcall*)(void* mutexPtr);
+using FnFlushPending        = void(__fastcall*)(void* updater);
+using FnSeqUpdateSingle     = void(__fastcall*)(void* seqEntity, float targetTime, float curTime, bool flag);
+using FnBusFireEvent        = void(__fastcall*)(void* bus, void* data, void* entityEvent);
+using FnEntityFireEvent     = void(__fastcall*)(void* entity, void* bus, void* data, uint32_t eventHash);
+using FnEventScalarDtor     = void*(__fastcall*)(void* entityEvent, uint32_t flags);
+using FnGetBusInfo          = void(__fastcall*)(void* bus, void* outBusInfo);
+using FnGetDeltaProp        = void*(__fastcall*)(void* data, void* outPropRef, void* busInfo);
+using FnPropGetPtr          = void*(__fastcall*)(void* propRef, void* typeInfo);
+using FnPropNotify          = void(__fastcall*)(void* outProp, bool notifyFlag);
+using FnUpdaterUpdate       = void(__fastcall*)(void* updater, void* updateInfo);
+
+struct DelayEntry {
+    uintptr_t entity;
+    float     timeRemaining;
+    uint32_t  pad;
+    uintptr_t eventPtr;
+};
+static_assert(sizeof(DelayEntry) == 0x18, "Unexpected DelayEntry size!");
+
+struct FiredDelay {
+    uintptr_t entity;
+    uintptr_t eventPtr;
+};
+
+struct BusInfoScratch {
+    uintptr_t q[3]{};
+};
+
+struct PropRefScratch {
+    uintptr_t q[2]{};
+};
+
+enum class GateFailReason : uint8_t {
+    Eligible = 0,
+    ConfigDisabled,
+    NotInGame,
+    NoLocalServer,
+    RemoteClientsPresent,
+    NotOfflineSinglePlayer,
+    DrivingMenuClosed,
+    ExternalUnpause,
+    Shutdown,
+};
+
+const char* DescribeReason(GateFailReason reason) noexcept {
+    switch (reason) {
+    case GateFailReason::Eligible:               return "eligible";
+    case GateFailReason::ConfigDisabled:         return "disabled in config/settings";
+    case GateFailReason::NotInGame:              return "left ClientState_Ingame";
+    case GateFailReason::NoLocalServer:          return "local server stopped/absent";
+    case GateFailReason::RemoteClientsPresent:   return "remote client detected";
+    case GateFailReason::NotOfflineSinglePlayer: return "left offline Single-Player mode";
+    case GateFailReason::DrivingMenuClosed:      return "Driving Pause Menu closed";
+    case GateFailReason::ExternalUnpause:        return "engine cleared Main::m_isPaused";
+    case GateFailReason::Shutdown:               return "DLL shutdown";
+    default:                                     return "unknown";
+    }
+}
+
+// ============================================================================
+// Module State (Main / UI Thread Owned, Atomic Guards for Cross-Thread Queries)
+// ============================================================================
+
+FnMainUpdate      g_origMainUpdate = nullptr;
+std::atomic<bool> g_installed{false};
+std::atomic<bool> g_pausedByUs{false};
+
+// Audio ref-count tracking (main thread only, always restored symmetrically)
+bool      g_audioPausedRoot = false;
+uintptr_t g_audioPausedMixMgr = 0;
+uintptr_t g_audioPausedExcluded[3]{};
+size_t    g_audioPausedExcludedCount = 0;
+
+// ============================================================================
+// Low-Level Pointer, .pdata, String & SEH Safety Helpers
+// ============================================================================
+
+constexpr bool IsValidUserPtr(uintptr_t addr) noexcept {
+    return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
+}
+
+bool VerifyPdataFunctionBounds(uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
+    DWORD64 imageBase = 0;
+    const RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(
+        static_cast<DWORD64>(expectedBegin),
+        &imageBase,
+        nullptr);
+    if (!rf || imageBase != kExeImageBase) {
+        return false;
+    }
+    return (imageBase + static_cast<uintptr_t>(rf->BeginAddress)) == expectedBegin &&
+           (imageBase + static_cast<uintptr_t>(rf->EndAddress)) == expectedEnd;
+}
+
+bool VerifyBytes(uintptr_t addr, const uint8_t* expected, size_t size) noexcept {
+    if (!mem::IsMemoryReadable(addr, size)) {
+        return false;
+    }
+    return std::memcmp(reinterpret_cast<const void*>(addr), expected, size) == 0;
+}
+
+char AsciiLower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+bool AsciiEqualsIgnoreCase(const char* a, const char* b, size_t maxLen = 128) noexcept {
+    if (!a || !b) {
+        return false;
+    }
+    for (size_t i = 0; i < maxLen; ++i) {
+        const char ca = AsciiLower(a[i]);
+        const char cb = AsciiLower(b[i]);
+        if (ca != cb) {
+            return false;
+        }
+        if (ca == '\0') {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool AsciiStartsWithIgnoreCase(const char* str, const char* prefix) noexcept {
+    if (!str || !prefix) {
+        return false;
+    }
+    for (size_t i = 0; prefix[i] != '\0'; ++i) {
+        if (str[i] == '\0' || AsciiLower(str[i]) != AsciiLower(prefix[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ReadPtrSeh(uintptr_t addr, uintptr_t& outVal) noexcept {
+    outVal = 0;
+    if (!IsValidUserPtr(addr)) {
+        return false;
+    }
+    __try {
+        outVal = *reinterpret_cast<const uintptr_t*>(addr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outVal = 0;
+        return false;
+    }
+}
+
+bool ReadMainPausedSeh(void* mainPtr, bool& outPaused) noexcept {
+    outPaused = false;
+    const auto addr = reinterpret_cast<uintptr_t>(mainPtr);
+    if (!IsValidUserPtr(addr)) {
+        return false;
+    }
+    __try {
+        auto fn = reinterpret_cast<FnMainIsPaused>(kAddrMainIsPaused);
+        outPaused = fn(mainPtr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outPaused = false;
+        return false;
+    }
+}
+
+// ============================================================================
+// 1. Authoritative Multi-Factor Single-Player Gate (All 5 Engine Checks)
+// ============================================================================
+
+GateFailReason EvaluatePauseEligibilitySeh(void* mainPtr) noexcept {
+    if (!Config::IsSinglePlayerPauseEnabled()) {
+        return GateFailReason::ConfigDisabled;
+    }
+
+    const auto mainAddr = reinterpret_cast<uintptr_t>(mainPtr);
+    if (!IsValidUserPtr(mainAddr)) {
+        return GateFailReason::NotInGame;
+    }
+
+    __try {
+        // Check 1: ClientState == ClientState_Ingame (11)
+        const uintptr_t clientAddr = *reinterpret_cast<const uintptr_t*>(mainAddr + kOffMainClient);
+        if (!IsValidUserPtr(clientAddr)) {
+            return GateFailReason::NotInGame;
+        }
+        const int32_t clientState = *reinterpret_cast<const int32_t*>(clientAddr + kOffClientState);
+        if (clientState != kClientStateIngame) {
+            return GateFailReason::NotInGame;
+        }
+
+        // Check 5 (fast early-out when not in pause menu): Driving Pause Menu singleton active
+        // with IsInGarage == false. Checked early to keep non-paused frame cost near zero,
+        // while still requiring all 5 checks to pass for GateFailReason::Eligible.
+        const uintptr_t menuRootAddr = *reinterpret_cast<const uintptr_t*>(kGlobalMenuRootWidgetPtr);
+        if (!IsValidUserPtr(menuRootAddr)) {
+            return GateFailReason::DrivingMenuClosed;
+        }
+        if (*reinterpret_cast<const uintptr_t*>(menuRootAddr) != kVtableMenuRootWidget) {
+            return GateFailReason::DrivingMenuClosed;
+        }
+        const uintptr_t menuDataAddr = *reinterpret_cast<const uintptr_t*>(menuRootAddr + kOffEntityData);
+        if (!IsValidUserPtr(menuDataAddr)) {
+            return GateFailReason::DrivingMenuClosed;
+        }
+        if (*reinterpret_cast<const uint8_t*>(menuDataAddr + kOffMenuRootIsInGarage) != 0u) {
+            return GateFailReason::DrivingMenuClosed;
+        }
+
+        // Check 2: Local host authority (Server != nullptr && !Main::isServerStopped())
+        const uintptr_t serverAddr = *reinterpret_cast<const uintptr_t*>(mainAddr + kOffMainServer);
+        if (!IsValidUserPtr(serverAddr)) {
+            return GateFailReason::NoLocalServer;
+        }
+        auto isServerStopped = reinterpret_cast<FnMainIsServerStopped>(kAddrMainIsServerStopped);
+        if (isServerStopped(mainPtr)) {
+            return GateFailReason::NoLocalServer;
+        }
+
+        // Check 3: Zero remote human clients (ServerPeer connections non-null count <= 1)
+        const uintptr_t serverPeerAddr = *reinterpret_cast<const uintptr_t*>(serverAddr + kOffServerPeer);
+        if (!IsValidUserPtr(serverPeerAddr)) {
+            return GateFailReason::NoLocalServer;
+        }
+        const uintptr_t connBegin = *reinterpret_cast<const uintptr_t*>(serverPeerAddr + kOffServerPeerConnBegin);
+        const uintptr_t connEnd   = *reinterpret_cast<const uintptr_t*>(serverPeerAddr + kOffServerPeerConnEnd);
+        if (connEnd < connBegin || ((connEnd - connBegin) & 7ULL) != 0ULL) {
+            return GateFailReason::RemoteClientsPresent;
+        }
+        const size_t connSlots = (connEnd - connBegin) / sizeof(uintptr_t);
+        if (connSlots > 64u) {
+            return GateFailReason::RemoteClientsPresent;
+        }
+        if (connSlots > 0u) {
+            if (!IsValidUserPtr(connBegin)) {
+                return GateFailReason::RemoteClientsPresent;
+            }
+            const auto* conns = reinterpret_cast<const uintptr_t*>(connBegin);
+            size_t activeConnections = 0;
+            for (size_t i = 0; i < connSlots; ++i) {
+                if (conns[i] != 0ULL) {
+                    ++activeConnections;
+                    if (activeConnections > 1u) {
+                        return GateFailReason::RemoteClientsPresent;
+                    }
+                }
+            }
+        }
+
+        // Check 4: AllDrive / Online StateMachine == SinglePlayerGameState AND mode == 3 (PlayOffline)
+        if ((*reinterpret_cast<const uint32_t*>(kGlobalOnlineInitFlag) & 1u) == 0u) {
+            return GateFailReason::NotOfflineSinglePlayer;
+        }
+        const uintptr_t onlineMgr = *reinterpret_cast<const uintptr_t*>(kGlobalOnlineMgrPtr);
+        if (!IsValidUserPtr(onlineMgr)) {
+            return GateFailReason::NotOfflineSinglePlayer;
+        }
+        const uintptr_t onlineRoot = *reinterpret_cast<const uintptr_t*>(onlineMgr + kOffOnlineMgrRoot);
+        if (!IsValidUserPtr(onlineRoot) || *reinterpret_cast<const uintptr_t*>(onlineRoot) != kVtableOnlineRoot) {
+            return GateFailReason::NotOfflineSinglePlayer;
+        }
+        const uintptr_t onlineCtrl = *reinterpret_cast<const uintptr_t*>(onlineRoot + kOffOnlineRootController);
+        if (!IsValidUserPtr(onlineCtrl)) {
+            return GateFailReason::NotOfflineSinglePlayer;
+        }
+        const uintptr_t allDriveSM = *reinterpret_cast<const uintptr_t*>(onlineCtrl + kOffOnlineCtrlStateMach);
+        if (!IsValidUserPtr(allDriveSM) || *reinterpret_cast<const uintptr_t*>(allDriveSM) != kVtableAllDriveSM) {
+            return GateFailReason::NotOfflineSinglePlayer;
+        }
+        const uintptr_t curState = *reinterpret_cast<const uintptr_t*>(allDriveSM + kOffSMCurrentState);
+        const uintptr_t spState  = *reinterpret_cast<const uintptr_t*>(allDriveSM + kOffSMSinglePlayerState);
+        if (!IsValidUserPtr(curState) ||
+            curState != spState ||
+            *reinterpret_cast<const uintptr_t*>(curState) != kVtableSinglePlayerState) {
+            return GateFailReason::NotOfflineSinglePlayer;
+        }
+        const int32_t smMode = *reinterpret_cast<const int32_t*>(allDriveSM + kOffSMMode);
+        if (smMode != kAllDriveModeSinglePlayer) {
+            return GateFailReason::NotOfflineSinglePlayer;
+        }
+
+        return GateFailReason::Eligible;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return GateFailReason::NotInGame;
+    }
+}
+
+// ============================================================================
+// 2. Native MixManager Audio Pause & Symmetric Ref-Count Restoration
+// ============================================================================
+
+class SoundSystemLockGuard {
+public:
+    explicit SoundSystemLockGuard(uintptr_t soundSysAddr) noexcept {
+        if (IsValidUserPtr(soundSysAddr)) {
+            m_mutex = reinterpret_cast<void*>(soundSysAddr + kOffSoundSystemMutex);
+            reinterpret_cast<FnMutexOp>(kAddrMutexLock)(m_mutex);
+        }
+    }
+
+    ~SoundSystemLockGuard() noexcept {
+        if (m_mutex) {
+            reinterpret_cast<FnMutexOp>(kAddrMutexUnlock)(m_mutex);
+        }
+    }
+
+    SoundSystemLockGuard(const SoundSystemLockGuard&) = delete;
+    SoundSystemLockGuard& operator=(const SoundSystemLockGuard&) = delete;
+
+private:
+    void* m_mutex = nullptr;
+};
+
+struct MixTableInfo {
+    uintptr_t tableAddr = 0;
+    uint32_t  stride    = 0;
+    uint32_t  count     = 0;
+};
+
+bool ReadMixTableInfoSeh(uintptr_t mixMgrAddr, MixTableInfo& outInfo) noexcept {
+    outInfo = {};
+    if (!IsValidUserPtr(mixMgrAddr)) {
+        return false;
+    }
+    __try {
+        const uintptr_t tableAddr = *reinterpret_cast<const uintptr_t*>(mixMgrAddr + kOffMixMgrTable);
+        const uint32_t  stride    = *reinterpret_cast<const uint32_t*>(mixMgrAddr + kOffMixMgrStride);
+        const uint32_t  count     = *reinterpret_cast<const uint32_t*>(mixMgrAddr + kOffMixMgrCount);
+        if (!IsValidUserPtr(tableAddr) || stride < 0x14u || stride > 0x200u || count > 512u) {
+            return false;
+        }
+        outInfo.tableAddr = tableAddr;
+        outInfo.stride    = stride;
+        outInfo.count     = count;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outInfo = {};
+        return false;
+    }
+}
+
+bool FindExcludedMixGroupsSeh(
+    const MixTableInfo& info,
+    uintptr_t (&outGroups)[3],
+    size_t& outCount) noexcept {
+    outCount = 0;
+    for (size_t i = 0; i < 3; ++i) {
+        outGroups[i] = 0;
+    }
+    if (!IsValidUserPtr(info.tableAddr) || info.count == 0u) {
+        return false;
+    }
+
+    __try {
+        for (uint32_t slot = 1u; slot <= info.count; ++slot) {
+            const uintptr_t entryAddr = info.tableAddr + static_cast<uintptr_t>(slot) * info.stride;
+            const uintptr_t groupAddr = *reinterpret_cast<const uintptr_t*>(entryAddr + kOffMixEntryGroup);
+            if (!IsValidUserPtr(groupAddr)) {
+                continue;
+            }
+            const char* namePtr = *reinterpret_cast<const char* const*>(groupAddr + kOffMixGroupName);
+            if (!IsValidUserPtr(reinterpret_cast<uintptr_t>(namePtr))) {
+                continue;
+            }
+
+            for (const char* targetName : kExcludedMixGroupNames) {
+                if (!AsciiEqualsIgnoreCase(namePtr, targetName)) {
+                    continue;
+                }
+                bool duplicate = false;
+                for (size_t j = 0; j < outCount; ++j) {
+                    if (outGroups[j] == groupAddr) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (!duplicate && outCount < 3u) {
+                    outGroups[outCount++] = groupAddr;
+                }
+                break;
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outCount = 0;
+        return false;
+    }
+}
+
+bool IsMixGroupPresentInTableSeh(const MixTableInfo& info, uintptr_t targetGroupAddr) noexcept {
+    if (!IsValidUserPtr(info.tableAddr) || !IsValidUserPtr(targetGroupAddr) || info.count == 0u) {
+        return false;
+    }
+    __try {
+        for (uint32_t slot = 1u; slot <= info.count; ++slot) {
+            const uintptr_t entryAddr = info.tableAddr + static_cast<uintptr_t>(slot) * info.stride;
+            const uintptr_t groupAddr = *reinterpret_cast<const uintptr_t*>(entryAddr + kOffMixEntryGroup);
+            if (groupAddr == targetGroupAddr) {
+                return true;
+            }
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ReadRootPauseRefCountSeh(const MixTableInfo& info, int32_t& outRefCount) noexcept {
+    outRefCount = 0;
+    if (!IsValidUserPtr(info.tableAddr)) {
+        return false;
+    }
+    __try {
+        outRefCount = *reinterpret_cast<const int32_t*>(info.tableAddr + kOffMixEntryPauseRef);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outRefCount = 0;
+        return false;
+    }
+}
+
+void PauseWorldAudio() noexcept {
+    if (g_audioPausedRoot) {
+        return;
+    }
+
+    uintptr_t soundSysAddr = 0;
+    uintptr_t mixMgrAddr   = 0;
+    if (!ReadPtrSeh(kGlobalSoundSystemPtr, soundSysAddr) || !IsValidUserPtr(soundSysAddr) ||
+        !ReadPtrSeh(kGlobalMixManagerPtr, mixMgrAddr) || !IsValidUserPtr(mixMgrAddr)) {
+        return;
+    }
+
+    SoundSystemLockGuard lock(soundSysAddr);
+
+    MixTableInfo tableInfo{};
+    if (!ReadMixTableInfoSeh(mixMgrAddr, tableInfo)) {
+        return;
+    }
+
+    uintptr_t excludedGroups[3]{};
+    size_t excludedCount = 0;
+    FindExcludedMixGroupsSeh(tableInfo, excludedGroups, excludedCount);
+
+    auto mixSetPaused = reinterpret_cast<FnMixManagerSetPaused>(kAddrMixManagerSetPaused);
+    auto* mixMgr = reinterpret_cast<void*>(mixMgrAddr);
+
+    // Verified Frostbite signed-additive pause order (matches SoundPauseEntity 0x141061210):
+    // 1. Pause global root (+1)
+    // 2. Unpause each sibling excluded group (-1)
+    mixSetPaused(mixMgr, nullptr, true);
+
+    g_audioPausedRoot          = true;
+    g_audioPausedMixMgr        = mixMgrAddr;
+    g_audioPausedExcludedCount = 0;
+
+    for (size_t i = 0; i < excludedCount; ++i) {
+        mixSetPaused(mixMgr, reinterpret_cast<void*>(excludedGroups[i]), false);
+        g_audioPausedExcluded[g_audioPausedExcludedCount++] = excludedGroups[i];
+    }
+}
+
+void RestoreWorldAudio() noexcept {
+    if (!g_audioPausedRoot) {
+        return;
+    }
+
+    const uintptr_t savedMixMgr = g_audioPausedMixMgr;
+    const size_t    savedCount  = g_audioPausedExcludedCount;
+    uintptr_t       savedGroups[3]{};
+    for (size_t i = 0; i < savedCount && i < 3u; ++i) {
+        savedGroups[i] = g_audioPausedExcluded[i];
+        g_audioPausedExcluded[i] = 0;
+    }
+
+    // Clear tracking immediately so a bailout can never double-decrement ref-counts
+    g_audioPausedRoot          = false;
+    g_audioPausedMixMgr        = 0;
+    g_audioPausedExcludedCount = 0;
+
+    uintptr_t soundSysAddr = 0;
+    uintptr_t mixMgrAddr   = 0;
+    if (!ReadPtrSeh(kGlobalMixManagerPtr, mixMgrAddr) ||
+        !IsValidUserPtr(mixMgrAddr) ||
+        mixMgrAddr != savedMixMgr) {
+        return;
+    }
+    ReadPtrSeh(kGlobalSoundSystemPtr, soundSysAddr);
+
+    SoundSystemLockGuard lock(soundSysAddr);
+
+    MixTableInfo tableInfo{};
+    if (!ReadMixTableInfoSeh(mixMgrAddr, tableInfo)) {
+        return;
+    }
+
+    auto mixSetPaused = reinterpret_cast<FnMixManagerSetPaused>(kAddrMixManagerSetPaused);
+    auto* mixMgr = reinterpret_cast<void*>(mixMgrAddr);
+
+    // Exact inverse order:
+    // 1. Re-increment each cached excluded group (+1) if still live in MixManager's table
+    // 2. Decrement global root (-1) only if root ref-count is still positive
+    for (size_t i = 0; i < savedCount && i < 3u; ++i) {
+        if (IsMixGroupPresentInTableSeh(tableInfo, savedGroups[i])) {
+            mixSetPaused(mixMgr, reinterpret_cast<void*>(savedGroups[i]), true);
+        }
+    }
+
+    int32_t rootRefCount = 0;
+    if (ReadRootPauseRefCountSeh(tableInfo, rootRefCount) && rootRefCount > 0) {
+        mixSetPaused(mixMgr, nullptr, false);
+    }
+}
+
+// ============================================================================
+// 3. Selective UI-Menu Schematic Entity Pumping (Runs on realDeltaTime)
+// ============================================================================
+
+bool IsUiMenuEntitySeh(uintptr_t entityAddr) noexcept {
+    if (!IsValidUserPtr(entityAddr)) {
+        return false;
+    }
+
+    __try {
+        uintptr_t busAddr = *reinterpret_cast<const uintptr_t*>(entityAddr + kOffEntityBus);
+        uintptr_t busData = 0;
+
+        for (int hop = 0; hop < 16; ++hop) {
+            if (!IsValidUserPtr(busAddr)) {
+                return false;
+            }
+            const uint32_t flags = *reinterpret_cast<const uint32_t*>(busAddr + kOffBusFlags);
+            const uint32_t kind  = (flags >> 26u) & 3u;
+            if (kind == 2u) {
+                busAddr = *reinterpret_cast<const uintptr_t*>(busAddr + kOffBusParent);
+                continue;
+            }
+            if (kind == 1u) {
+                const uintptr_t tagged = *reinterpret_cast<const uintptr_t*>(busAddr + kOffBusDataKind1);
+                if (tagged == 0ULL) {
+                    return false;
+                }
+                if ((tagged & 1ULL) == 0ULL) {
+                    if (!IsValidUserPtr(tagged)) {
+                        return false;
+                    }
+                    busData = *reinterpret_cast<const uintptr_t*>(tagged + 0x10ULL);
+                } else {
+                    busData = tagged & ~1ULL;
+                }
+            } else {
+                busData = *reinterpret_cast<const uintptr_t*>(busAddr + kOffBusDataDefault);
+            }
+            break;
+        }
+
+        if (!IsValidUserPtr(busData)) {
+            return false;
+        }
+
+        const char* assetName = *reinterpret_cast<const char* const*>(busData + kOffAssetName);
+        if (!IsValidUserPtr(reinterpret_cast<uintptr_t>(assetName))) {
+            return false;
+        }
+
+        for (const char* prefix : kAllowedUiBusPrefixes) {
+            if (AsciiStartsWithIgnoreCase(assetName, prefix)) {
+                return true;
+            }
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ReadUpdaterPtrVecSeh(uintptr_t updaterAddr, uintptr_t& outBegin, uintptr_t& outEnd) noexcept {
+    outBegin = 0;
+    outEnd   = 0;
+    if (!IsValidUserPtr(updaterAddr)) {
+        return false;
+    }
+    __try {
+        const uintptr_t begin = *reinterpret_cast<const uintptr_t*>(updaterAddr + kOffUpdaterVecBegin);
+        const uintptr_t end   = *reinterpret_cast<const uintptr_t*>(updaterAddr + kOffUpdaterVecEnd);
+        if (end < begin || ((end - begin) & 7ULL) != 0ULL) {
+            return false;
+        }
+        const size_t count = (end - begin) / sizeof(uintptr_t);
+        if (count == 0u || count > 8192u || !IsValidUserPtr(begin)) {
+            return false;
+        }
+        outBegin = begin;
+        outEnd   = end;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outBegin = 0;
+        outEnd   = 0;
+        return false;
+    }
+}
+
+bool IsEntityPresentInUpdaterSeh(uintptr_t updaterAddr, uintptr_t targetEntity) noexcept {
+    uintptr_t begin = 0;
+    uintptr_t end   = 0;
+    if (!ReadUpdaterPtrVecSeh(updaterAddr, begin, end)) {
+        return false;
+    }
+    __try {
+        const auto* ptrs = reinterpret_cast<const uintptr_t*>(begin);
+        const size_t count = (end - begin) / sizeof(uintptr_t);
+        for (size_t i = 0; i < count; ++i) {
+            if (ptrs[i] == targetEntity) {
+                return true;
+            }
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool IsSequencePlayingSeh(uintptr_t seqAddr) noexcept {
+    if (!IsValidUserPtr(seqAddr)) {
+        return false;
+    }
+    __try {
+        return *reinterpret_cast<const uint32_t*>(seqAddr + kOffSeqPlayState) == 1u;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ReadEntityBusAndDataSeh(uintptr_t entityAddr, uintptr_t& outBus, uintptr_t& outData) noexcept {
+    outBus  = 0;
+    outData = 0;
+    if (!IsValidUserPtr(entityAddr)) {
+        return false;
+    }
+    __try {
+        const uintptr_t bus  = *reinterpret_cast<const uintptr_t*>(entityAddr + kOffEntityBus);
+        const uintptr_t data = *reinterpret_cast<const uintptr_t*>(entityAddr + kOffEntityData);
+        if (!IsValidUserPtr(bus) || !IsValidUserPtr(data)) {
+            return false;
+        }
+        outBus  = bus;
+        outData = data;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outBus  = 0;
+        outData = 0;
+        return false;
+    }
+}
+
+void SnapshotUiEntitiesFromUpdater(
+    uintptr_t updaterAddr,
+    bool requireSeqPlaying,
+    std::vector<uintptr_t>& outEntities) {
+    outEntities.clear();
+
+    uintptr_t begin = 0;
+    uintptr_t end   = 0;
+    if (!ReadUpdaterPtrVecSeh(updaterAddr, begin, end)) {
+        return;
+    }
+
+    const size_t count = (end - begin) / sizeof(uintptr_t);
+    for (size_t i = 0; i < count; ++i) {
+        uintptr_t entityAddr = 0;
+        if (!ReadPtrSeh(begin + i * sizeof(uintptr_t), entityAddr) || !IsValidUserPtr(entityAddr)) {
+            continue;
+        }
+        if (requireSeqPlaying && !IsSequencePlayingSeh(entityAddr)) {
+            continue;
+        }
+        if (IsUiMenuEntitySeh(entityAddr)) {
+            outEntities.push_back(entityAddr);
+        }
+    }
+}
+
+// 3.1 SequenceEntity (Client updaters for UpdatePass 0..8 @ 0x141CF5370)
+void PumpSequenceEntities(float dt) {
+    auto flushPending    = reinterpret_cast<FnFlushPending>(kAddrFlushPending);
+    auto seqUpdateSingle = reinterpret_cast<FnSeqUpdateSingle>(kAddrSeqUpdateSingle);
+
+    std::vector<uintptr_t> targets;
+    targets.reserve(32);
+
+    for (size_t pass = 0; pass < 9u; ++pass) {
+        uintptr_t updaterAddr = 0;
+        if (!ReadPtrSeh(kGlobalClientSeqUpdaters + pass * sizeof(uintptr_t), updaterAddr) ||
+            !IsValidUserPtr(updaterAddr)) {
+            continue;
+        }
+
+        flushPending(reinterpret_cast<void*>(updaterAddr));
+        SnapshotUiEntitiesFromUpdater(updaterAddr, /*requireSeqPlaying=*/true, targets);
+
+        for (uintptr_t seqAddr : targets) {
+            flushPending(reinterpret_cast<void*>(updaterAddr));
+            if (!IsEntityPresentInUpdaterSeh(updaterAddr, seqAddr) || !IsSequencePlayingSeh(seqAddr)) {
+                continue;
+            }
+            seqUpdateSingle(reinterpret_cast<void*>(seqAddr), dt, 0.0f, true);
+        }
+    }
+}
+
+// 3.2 DelayEntity (Client updater @ *0x141CF1810, exact two-pass mirror of 0x140225A20)
+bool ReadDelayRangeSeh(uintptr_t updaterAddr, uintptr_t& outBegin, size_t& outCount) noexcept {
+    outBegin = 0;
+    outCount = 0;
+    if (!IsValidUserPtr(updaterAddr)) {
+        return false;
+    }
+    __try {
+        const uintptr_t begin = *reinterpret_cast<const uintptr_t*>(updaterAddr + kOffUpdaterVecBegin);
+        const uintptr_t end   = *reinterpret_cast<const uintptr_t*>(updaterAddr + kOffUpdaterVecEnd);
+        if (end < begin || ((end - begin) % sizeof(DelayEntry)) != 0ULL) {
+            return false;
+        }
+        const size_t count = (end - begin) / sizeof(DelayEntry);
+        if (count == 0u || count > 4096u || !IsValidUserPtr(begin)) {
+            return false;
+        }
+        outBegin = begin;
+        outCount = count;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outBegin = 0;
+        outCount = 0;
+        return false;
+    }
+}
+
+bool StepOrPopDelayEntrySeh(
+    uintptr_t updaterAddr,
+    size_t index,
+    float dt,
+    bool& outWasUiEntity,
+    bool& outFired,
+    FiredDelay& outFiredEntry) noexcept {
+    outWasUiEntity = false;
+    outFired       = false;
+    outFiredEntry  = {};
+
+    __try {
+        const uintptr_t begin = *reinterpret_cast<const uintptr_t*>(updaterAddr + kOffUpdaterVecBegin);
+        const uintptr_t end   = *reinterpret_cast<const uintptr_t*>(updaterAddr + kOffUpdaterVecEnd);
+        if (end < begin || ((end - begin) % sizeof(DelayEntry)) != 0ULL) {
+            return false;
+        }
+        const size_t count = (end - begin) / sizeof(DelayEntry);
+        if (index >= count || count > 4096u || !IsValidUserPtr(begin)) {
+            return false;
+        }
+
+        auto* entries = reinterpret_cast<DelayEntry*>(begin);
+        DelayEntry& cur = entries[index];
+        if (!IsUiMenuEntitySeh(cur.entity)) {
+            return true;
+        }
+
+        outWasUiEntity = true;
+        cur.timeRemaining -= dt;
+        if (cur.timeRemaining > 0.0f) {
+            return true;
+        }
+
+        // Exact mirror of 0x140225AB5..0x140225B1D: decrement pending byte, record fired, swap-pop
+        auto* pendingByte = reinterpret_cast<uint8_t*>(cur.entity + kOffDelayPendingCount);
+        --(*pendingByte);
+
+        outFired             = true;
+        outFiredEntry.entity = cur.entity;
+        outFiredEntry.eventPtr = cur.eventPtr;
+
+        auto* last = reinterpret_cast<DelayEntry*>(end - sizeof(DelayEntry));
+        cur = *last;
+        *reinterpret_cast<uintptr_t*>(updaterAddr + kOffUpdaterVecEnd) = end - sizeof(DelayEntry);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outWasUiEntity = false;
+        outFired       = false;
+        return false;
+    }
+}
+
+bool PrepareDelayOutEventSeh(uintptr_t eventAddr) noexcept {
+    if (!IsValidUserPtr(eventAddr)) {
+        return false;
+    }
+    __try {
+        *reinterpret_cast<uint32_t*>(eventAddr + kOffEventId) = kEventDelayOut;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ReadEventDtorSeh(uintptr_t eventAddr, FnEventScalarDtor& outDtor) noexcept {
+    outDtor = nullptr;
+    if (!IsValidUserPtr(eventAddr)) {
+        return false;
+    }
+    __try {
+        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(eventAddr);
+        if (!IsValidUserPtr(vt)) {
+            return false;
+        }
+        const uintptr_t fnAddr = *reinterpret_cast<const uintptr_t*>(vt + 0x20ULL);
+        if (!IsValidUserPtr(fnAddr)) {
+            return false;
+        }
+        outDtor = reinterpret_cast<FnEventScalarDtor>(fnAddr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outDtor = nullptr;
+        return false;
+    }
+}
+
+void PumpDelayEntities(float dt) {
+    uintptr_t updaterAddr = 0;
+    if (!ReadPtrSeh(kGlobalClientDelayUpdater, updaterAddr) || !IsValidUserPtr(updaterAddr)) {
+        return;
+    }
+
+    uintptr_t beginAddr = 0;
+    size_t count = 0;
+    if (!ReadDelayRangeSeh(updaterAddr, beginAddr, count)) {
+        return;
+    }
+
+    std::vector<FiredDelay> fired;
+    fired.reserve(16);
+
+    // Pass 1: decrement matching UI DelayEntity entries and swap-pop expired entries
+    size_t idx = 0;
+    while (idx < count) {
+        bool wasUiEntity = false;
+        bool didFire     = false;
+        FiredDelay entry{};
+        if (!StepOrPopDelayEntrySeh(updaterAddr, idx, dt, wasUiEntity, didFire, entry)) {
+            break;
+        }
+        if (didFire) {
+            fired.push_back(entry);
+            --count; // Vector shrank by 1; re-examine swapped-in element at idx
+        } else {
+            ++idx;
+        }
+    }
+
+    // Pass 2: dispatch Out events and delete allocated EntityEvent objects
+    auto busFireEvent = reinterpret_cast<FnBusFireEvent>(kAddrBusFireEvent);
+    for (const FiredDelay& f : fired) {
+        if (IsValidUserPtr(f.eventPtr)) {
+            uintptr_t bus  = 0;
+            uintptr_t data = 0;
+            if (ReadEntityBusAndDataSeh(f.entity, bus, data) && PrepareDelayOutEventSeh(f.eventPtr)) {
+                busFireEvent(
+                    reinterpret_cast<void*>(bus),
+                    reinterpret_cast<void*>(data),
+                    reinterpret_cast<void*>(f.eventPtr));
+            }
+            FnEventScalarDtor eventDtor = nullptr;
+            if (ReadEventDtorSeh(f.eventPtr, eventDtor)) {
+                eventDtor(reinterpret_cast<void*>(f.eventPtr), 1u);
+            }
+        }
+    }
+}
+
+// 3.3 IntegerDeltaEntity (Client updater @ *0x141DAB1C0, mirror of 0x140A6FA80)
+bool StepIntDeltaStateSeh(
+    uintptr_t entityAddr,
+    const int32_t* pVal,
+    int32_t& outDelta,
+    uintptr_t& outPropHandle,
+    bool& outNotify) noexcept {
+    outDelta      = 0;
+    outPropHandle = 0;
+    outNotify     = false;
+
+    if (!IsValidUserPtr(entityAddr) || !IsValidUserPtr(reinterpret_cast<uintptr_t>(pVal))) {
+        return false;
+    }
+    __try {
+        const int32_t curVal  = *pVal;
+        const bool wasInit    = (*reinterpret_cast<const uint8_t*>(entityAddr + kOffDeltaInitialized) != 0u);
+        const int32_t prevVal = *reinterpret_cast<const int32_t*>(entityAddr + kOffDeltaPrevValue);
+        const int32_t delta   = wasInit ? (curVal - prevVal) : 0;
+
+        *reinterpret_cast<int32_t*>(entityAddr + kOffDeltaPrevValue) = curVal;
+        *reinterpret_cast<uint8_t*>(entityAddr + kOffDeltaInitialized) = 1u;
+        outDelta = delta;
+
+        const uintptr_t propHandle = *reinterpret_cast<const uintptr_t*>(entityAddr + kOffDeltaOutProp);
+        if (IsValidUserPtr(propHandle)) {
+            const uintptr_t raw = *reinterpret_cast<const uintptr_t*>(propHandle);
+            *reinterpret_cast<uintptr_t*>(propHandle) = raw | 3ULL;
+            const uintptr_t dstAddr = raw & ~3ULL;
+            if (IsValidUserPtr(dstAddr)) {
+                *reinterpret_cast<int32_t*>(dstAddr) = delta;
+            }
+            outPropHandle = propHandle;
+            outNotify     = (((~raw) & 1ULL) != 0ULL);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outDelta      = 0;
+        outPropHandle = 0;
+        outNotify     = false;
+        return false;
+    }
+}
+
+void PumpIntegerDeltaEntities() {
+    uintptr_t updaterAddr = 0;
+    if (!ReadPtrSeh(kGlobalClientIntDeltaUpd, updaterAddr) || !IsValidUserPtr(updaterAddr)) {
+        return;
+    }
+
+    auto flushPending   = reinterpret_cast<FnFlushPending>(kAddrFlushPending);
+    auto getBusInfo     = reinterpret_cast<FnGetBusInfo>(kAddrGetBusInfo);
+    auto getProp        = reinterpret_cast<FnGetDeltaProp>(kAddrIntDeltaGetProp);
+    auto propGetPtr     = reinterpret_cast<FnPropGetPtr>(kAddrPropGetPtr);
+    auto propNotify     = reinterpret_cast<FnPropNotify>(kAddrPropNotify);
+    auto entityFireEv   = reinterpret_cast<FnEntityFireEvent>(kAddrEntityFireEvent);
+
+    flushPending(reinterpret_cast<void*>(updaterAddr));
+
+    std::vector<uintptr_t> targets;
+    targets.reserve(16);
+    SnapshotUiEntitiesFromUpdater(updaterAddr, /*requireSeqPlaying=*/false, targets);
+
+    for (uintptr_t entityAddr : targets) {
+        flushPending(reinterpret_cast<void*>(updaterAddr));
+        if (!IsEntityPresentInUpdaterSeh(updaterAddr, entityAddr)) {
+            continue;
+        }
+
+        uintptr_t bus  = 0;
+        uintptr_t data = 0;
+        if (!ReadEntityBusAndDataSeh(entityAddr, bus, data)) {
+            continue;
+        }
+
+        BusInfoScratch busInfo{};
+        PropRefScratch propOut{};
+        getBusInfo(reinterpret_cast<void*>(bus), &busInfo);
+        void* propRef = getProp(reinterpret_cast<void*>(data), &propOut, &busInfo);
+        const auto* pVal = reinterpret_cast<const int32_t*>(
+            propGetPtr(propRef, reinterpret_cast<void*>(kTypeInfoInt32)));
+
+        int32_t   delta         = 0;
+        uintptr_t outPropHandle = 0;
+        bool      notifyFlag    = false;
+        if (!StepIntDeltaStateSeh(entityAddr, pVal, delta, outPropHandle, notifyFlag)) {
+            continue;
+        }
+
+        if (outPropHandle != 0ULL) {
+            propNotify(reinterpret_cast<void*>(outPropHandle), notifyFlag);
+        }
+
+        if (delta != 0) {
+            flushPending(reinterpret_cast<void*>(updaterAddr));
+            if (IsEntityPresentInUpdaterSeh(updaterAddr, entityAddr)) {
+                const uint32_t eventHash = (delta > 0) ? kEventIntDeltaIncrement : kEventIntDeltaDecrement;
+                entityFireEv(
+                    reinterpret_cast<void*>(entityAddr),
+                    reinterpret_cast<void*>(bus),
+                    reinterpret_cast<void*>(data),
+                    eventHash);
+            }
+        }
+    }
+}
+
+// 3.4 DeltaEntity (Client updater @ *0x141DAB1B0, mirror of 0x140A6F9B0)
+bool StepFloatDeltaStateSeh(
+    uintptr_t entityAddr,
+    const float* pVal,
+    uintptr_t& outPropHandle,
+    bool& outNotify) noexcept {
+    outPropHandle = 0;
+    outNotify     = false;
+
+    if (!IsValidUserPtr(entityAddr) || !IsValidUserPtr(reinterpret_cast<uintptr_t>(pVal))) {
+        return false;
+    }
+    __try {
+        const float curVal  = *pVal;
+        const bool  wasInit = (*reinterpret_cast<const uint8_t*>(entityAddr + kOffDeltaInitialized) != 0u);
+        const float prevVal = *reinterpret_cast<const float*>(entityAddr + kOffDeltaPrevValue);
+        const float delta   = wasInit ? (curVal - prevVal) : 0.0f;
+
+        *reinterpret_cast<float*>(entityAddr + kOffDeltaPrevValue) = curVal;
+        *reinterpret_cast<uint8_t*>(entityAddr + kOffDeltaInitialized) = 1u;
+
+        const uintptr_t propHandle = *reinterpret_cast<const uintptr_t*>(entityAddr + kOffDeltaOutProp);
+        if (IsValidUserPtr(propHandle)) {
+            const uintptr_t raw = *reinterpret_cast<const uintptr_t*>(propHandle);
+            *reinterpret_cast<uintptr_t*>(propHandle) = raw | 3ULL;
+            const uintptr_t dstAddr = raw & ~3ULL;
+            if (IsValidUserPtr(dstAddr)) {
+                *reinterpret_cast<float*>(dstAddr) = delta;
+            }
+            outPropHandle = propHandle;
+            outNotify     = (((~raw) & 1ULL) != 0ULL);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outPropHandle = 0;
+        outNotify     = false;
+        return false;
+    }
+}
+
+void PumpDeltaEntities() {
+    uintptr_t updaterAddr = 0;
+    if (!ReadPtrSeh(kGlobalClientDeltaUpd, updaterAddr) || !IsValidUserPtr(updaterAddr)) {
+        return;
+    }
+
+    auto flushPending = reinterpret_cast<FnFlushPending>(kAddrFlushPending);
+    auto getBusInfo   = reinterpret_cast<FnGetBusInfo>(kAddrGetBusInfo);
+    auto getProp      = reinterpret_cast<FnGetDeltaProp>(kAddrFloatDeltaGetProp);
+    auto propGetPtr   = reinterpret_cast<FnPropGetPtr>(kAddrPropGetPtr);
+    auto propNotify   = reinterpret_cast<FnPropNotify>(kAddrPropNotify);
+
+    flushPending(reinterpret_cast<void*>(updaterAddr));
+
+    std::vector<uintptr_t> targets;
+    targets.reserve(8);
+    SnapshotUiEntitiesFromUpdater(updaterAddr, /*requireSeqPlaying=*/false, targets);
+
+    for (uintptr_t entityAddr : targets) {
+        flushPending(reinterpret_cast<void*>(updaterAddr));
+        if (!IsEntityPresentInUpdaterSeh(updaterAddr, entityAddr)) {
+            continue;
+        }
+
+        uintptr_t bus  = 0;
+        uintptr_t data = 0;
+        if (!ReadEntityBusAndDataSeh(entityAddr, bus, data)) {
+            continue;
+        }
+
+        BusInfoScratch busInfo{};
+        PropRefScratch propOut{};
+        getBusInfo(reinterpret_cast<void*>(bus), &busInfo);
+        void* propRef = getProp(reinterpret_cast<void*>(data), &propOut, &busInfo);
+        const auto* pVal = reinterpret_cast<const float*>(
+            propGetPtr(propRef, reinterpret_cast<void*>(kTypeInfoFloat32)));
+
+        uintptr_t outPropHandle = 0;
+        bool      notifyFlag    = false;
+        if (!StepFloatDeltaStateSeh(entityAddr, pVal, outPropHandle, notifyFlag)) {
+            continue;
+        }
+
+        if (outPropHandle != 0ULL) {
+            propNotify(reinterpret_cast<void*>(outPropHandle), notifyFlag);
+        }
+    }
+}
+
+// 3.5 LetterBoxUpdater (singleton @ *0x141D8B898, vt[+0x10] == 0x1407E7BC0)
+bool VerifyLetterBoxUpdaterSeh(uintptr_t updaterAddr) noexcept {
+    if (!IsValidUserPtr(updaterAddr)) {
+        return false;
+    }
+    __try {
+        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(updaterAddr);
+        if (!IsValidUserPtr(vt)) {
+            return false;
+        }
+        return *reinterpret_cast<const uintptr_t*>(vt + 0x10ULL) == kAddrLetterBoxUpdate;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void PumpLetterBoxUpdater(float dt) {
+    uintptr_t updaterAddr = 0;
+    if (!ReadPtrSeh(kGlobalLetterBoxUpdater, updaterAddr) || !VerifyLetterBoxUpdaterSeh(updaterAddr)) {
+        return;
+    }
+
+    alignas(16) uint8_t updateInfo[64]{};
+    std::memcpy(updateInfo + 0x08, &dt, sizeof(dt));
+    reinterpret_cast<FnUpdaterUpdate>(kAddrLetterBoxUpdate)(
+        reinterpret_cast<void*>(updaterAddr),
+        updateInfo);
+}
+
+void OnPostUISystemUpdate(float realDeltaTime) {
+    if (!g_pausedByUs.load(std::memory_order_acquire) || !engine::IsSimulationPaused()) {
+        return;
+    }
+    if (!std::isfinite(realDeltaTime) || realDeltaTime <= 0.0f) {
+        return;
+    }
+
+    // Reentrancy guard in case a pumped event synchronously re-enters UISystem::update
+    static thread_local bool t_inPump = false;
+    if (t_inPump) {
+        return;
+    }
+    t_inPump = true;
+
+    const float dt = fb::clamp(realDeltaTime, 0.0f, 0.05f);
+    PumpSequenceEntities(dt);
+    PumpDelayEntities(dt);
+    PumpIntegerDeltaEntities();
+    PumpDeltaEntities();
+    PumpLetterBoxUpdater(dt);
+
+    t_inPump = false;
+}
+
+// ============================================================================
+// 4. Main::update Frame-Boundary Synchronization Hook
+// ============================================================================
+
+void EngagePause(void* mainPtr) noexcept {
+    PauseWorldAudio();
+    reinterpret_cast<FnMainSetPaused>(kAddrMainSetPaused)(mainPtr, true);
+    engine::SetSimulationPaused(true);
+    g_pausedByUs.store(true, std::memory_order_release);
+    log::Info("SinglePlayerPauseFix: Simulation paused (Driving Pause Menu active in offline Single-Player).");
+}
+
+void DisengagePause(void* mainPtr, GateFailReason reason) noexcept {
+    RestoreWorldAudio();
+    if (mainPtr != nullptr && IsValidUserPtr(reinterpret_cast<uintptr_t>(mainPtr))) {
+        reinterpret_cast<FnMainSetPaused>(kAddrMainSetPaused)(mainPtr, false);
+    }
+    engine::SetSimulationPaused(false);
+    g_pausedByUs.store(false, std::memory_order_release);
+    log::Info("SinglePlayerPauseFix: Simulation resumed (%s).", DescribeReason(reason));
+}
+
+bool __fastcall Hooked_MainUpdate(void* mainPtr) {
+    const GateFailReason gate = EvaluatePauseEligibilitySeh(mainPtr);
+    const bool wantPause      = (gate == GateFailReason::Eligible);
+    const bool isPausedByUs   = g_pausedByUs.load(std::memory_order_acquire);
+
+    if (wantPause && !isPausedByUs) {
+        EngagePause(mainPtr);
+    } else if (!wantPause && isPausedByUs) {
+        DisengagePause(mainPtr, gate);
+    } else if (isPausedByUs) {
+        // Detect if Frostbite externally cleared Main::m_isPaused (e.g. level unload path 0x1402811A0)
+        // so our MixManager ref-counts and EngineSettings pause flag never drift out of sync.
+        bool enginePaused = false;
+        if (!ReadMainPausedSeh(mainPtr, enginePaused) || !enginePaused) {
+            DisengagePause(mainPtr, GateFailReason::ExternalUnpause);
+        }
+    }
+
+    return g_origMainUpdate(mainPtr);
+}
+
+} // namespace
+
+void InstallSinglePlayerPauseFix() {
+    if (!mem::IsMainExecutableRivalsX64()) {
+        return;
+    }
+
+    if (g_installed.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    // Require IntroSkipFix's UISystem/RaceUISystem vtable hooks so we cleanly share the
+    // realDeltaTime UI update point without conflicting hooks and never stall UI menus.
+    if (!AreUISystemUpdateHooksInstalled()) {
+        g_installed.store(false, std::memory_order_release);
+        log::Warn("SinglePlayerPauseFix: IntroSkipFix UISystem update hooks not active; aborting install.");
+        return;
+    }
+
+    // 1. Verify .pdata RUNTIME_FUNCTION bounds for every non-leaf hooked/invoked function
+    if (!VerifyPdataFunctionBounds(kAddrMainUpdate, kAddrMainUpdateEnd) ||
+        !VerifyPdataFunctionBounds(kAddrMixManagerSetPaused, kAddrMixManagerSetPausedEnd) ||
+        !VerifyPdataFunctionBounds(kAddrFlushPending, kAddrFlushPendingEnd) ||
+        !VerifyPdataFunctionBounds(kAddrSeqUpdateSingle, kAddrSeqUpdateSingleEnd) ||
+        !VerifyPdataFunctionBounds(kAddrDelayUpdater, kAddrDelayUpdaterEnd) ||
+        !VerifyPdataFunctionBounds(kAddrBusFireEvent, kAddrBusFireEventEnd) ||
+        !VerifyPdataFunctionBounds(kAddrEntityFireEvent, kAddrEntityFireEventEnd) ||
+        !VerifyPdataFunctionBounds(kAddrGetBusInfo, kAddrGetBusInfoEnd) ||
+        !VerifyPdataFunctionBounds(kAddrIntDeltaGetProp, kAddrIntDeltaGetPropEnd) ||
+        !VerifyPdataFunctionBounds(kAddrFloatDeltaGetProp, kAddrFloatDeltaGetPropEnd) ||
+        !VerifyPdataFunctionBounds(kAddrPropNotify, kAddrPropNotifyEnd) ||
+        !VerifyPdataFunctionBounds(kAddrLetterBoxUpdate, kAddrLetterBoxUpdateEnd)) {
+        g_installed.store(false, std::memory_order_release);
+        log::Warn("SinglePlayerPauseFix: .pdata RUNTIME_FUNCTION bounds mismatch; aborting install.");
+        return;
+    }
+
+    // 2. Verify exact unpacked prologue byte signatures on every target function
+    if (!VerifyBytes(kAddrMainUpdate, kSigMainUpdate, sizeof(kSigMainUpdate)) ||
+        !VerifyBytes(kAddrMainSetPaused, kSigMainSetPaused, sizeof(kSigMainSetPaused)) ||
+        !VerifyBytes(kAddrMainIsPaused, kSigMainIsPaused, sizeof(kSigMainIsPaused)) ||
+        !VerifyBytes(kAddrMainIsServerStopped, kSigMainIsServerStopped, sizeof(kSigMainIsServerStopped)) ||
+        !VerifyBytes(kAddrSoundSysSetPaused, kSigSoundSysSetPaused, sizeof(kSigSoundSysSetPaused)) ||
+        !VerifyBytes(kAddrMixManagerSetPaused, kSigMixManagerSetPaused, sizeof(kSigMixManagerSetPaused)) ||
+        !VerifyBytes(kAddrMutexLock, kSigMutexLock, sizeof(kSigMutexLock)) ||
+        !VerifyBytes(kAddrMutexUnlock, kSigMutexUnlock, sizeof(kSigMutexUnlock)) ||
+        !VerifyBytes(kAddrFlushPending, kSigFlushPending, sizeof(kSigFlushPending)) ||
+        !VerifyBytes(kAddrSeqUpdateSingle, kSigSeqUpdateSingle, sizeof(kSigSeqUpdateSingle)) ||
+        !VerifyBytes(kAddrDelayUpdater, kSigDelayUpdater, sizeof(kSigDelayUpdater)) ||
+        !VerifyBytes(kAddrBusFireEvent, kSigBusFireEvent, sizeof(kSigBusFireEvent)) ||
+        !VerifyBytes(kAddrEntityFireEvent, kSigEntityFireEvent, sizeof(kSigEntityFireEvent)) ||
+        !VerifyBytes(kAddrGetBusInfo, kSigGetBusInfo, sizeof(kSigGetBusInfo)) ||
+        !VerifyBytes(kAddrIntDeltaGetProp, kSigIntDeltaGetProp, sizeof(kSigIntDeltaGetProp)) ||
+        !VerifyBytes(kAddrFloatDeltaGetProp, kSigFloatDeltaGetProp, sizeof(kSigFloatDeltaGetProp)) ||
+        !VerifyBytes(kAddrPropGetPtr, kSigPropGetPtr, sizeof(kSigPropGetPtr)) ||
+        !VerifyBytes(kAddrPropNotify, kSigPropNotify, sizeof(kSigPropNotify)) ||
+        !VerifyBytes(kAddrLetterBoxUpdate, kSigLetterBoxUpdate, sizeof(kSigLetterBoxUpdate))) {
+        g_installed.store(false, std::memory_order_release);
+        log::Warn("SinglePlayerPauseFix: Function prologue byte signature mismatch; aborting install.");
+        return;
+    }
+
+    // 3. Install MinHook detour on Main::update (0x14000C380)
+    void* origMainUpdate = nullptr;
+    const MH_STATUS createStatus = MH_CreateHook(
+        reinterpret_cast<LPVOID>(kAddrMainUpdate),
+        reinterpret_cast<LPVOID>(&Hooked_MainUpdate),
+        &origMainUpdate);
+    if (createStatus != MH_OK) {
+        g_installed.store(false, std::memory_order_release);
+        log::Error("SinglePlayerPauseFix: MH_CreateHook(Main::update) failed (%d).", static_cast<int>(createStatus));
+        return;
+    }
+
+    g_origMainUpdate = reinterpret_cast<FnMainUpdate>(origMainUpdate);
+    const MH_STATUS enableStatus = MH_EnableHook(reinterpret_cast<LPVOID>(kAddrMainUpdate));
+    if (enableStatus != MH_OK) {
+        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrMainUpdate));
+        g_origMainUpdate = nullptr;
+        g_installed.store(false, std::memory_order_release);
+        log::Error("SinglePlayerPauseFix: MH_EnableHook(Main::update) failed (%d).", static_cast<int>(enableStatus));
+        return;
+    }
+
+    SetPostUISystemUpdateCallback(&OnPostUISystemUpdate);
+
+    log::Info("SinglePlayerPauseFix: Installed native Single-Player simulation pause (Enabled=%d).",
+              Config::IsSinglePlayerPauseEnabled() ? 1 : 0);
+}
+
+void ShutdownSinglePlayerPauseFix() {
+    SetPostUISystemUpdateCallback(nullptr);
+
+    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    MH_DisableHook(reinterpret_cast<LPVOID>(kAddrMainUpdate));
+    MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrMainUpdate));
+    g_origMainUpdate = nullptr;
+
+    if (g_pausedByUs.load(std::memory_order_acquire) || g_audioPausedRoot) {
+        uintptr_t mainAddr = 0;
+        ReadPtrSeh(kGlobalMainPtr, mainAddr);
+        DisengagePause(
+            IsValidUserPtr(mainAddr) ? reinterpret_cast<void*>(mainAddr) : nullptr,
+            GateFailReason::Shutdown);
+    } else {
+        engine::SetSimulationPaused(false);
+    }
+}
+
+} // namespace ru::gameplay

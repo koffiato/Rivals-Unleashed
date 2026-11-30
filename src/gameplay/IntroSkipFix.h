@@ -17,4 +17,11 @@ void InstallIntroSkipFixes(bool skipIntro, bool skippableWithAnyKey);
 // Dynamically updates the automatic startup intro skip flag at runtime.
 void SetSkipIntroEnabled(bool enabled);
 
+// Callback invoked right after UISystem::update / RaceUISystem::update runs on realDeltaTime.
+// Used by SinglePlayerPauseFix to selectively pump UI/Menu schematic entities while paused
+// without installing duplicate hooks on UISystem/RaceUISystem vtable slots.
+using PostUISystemUpdateCallback = void (*)(float realDeltaTime);
+void SetPostUISystemUpdateCallback(PostUISystemUpdateCallback callback) noexcept;
+bool AreUISystemUpdateHooksInstalled() noexcept;
+
 } // namespace ru::gameplay

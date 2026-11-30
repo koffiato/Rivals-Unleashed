@@ -13,6 +13,7 @@
 #include "frostbite/PathfindingFix.h"
 #include "gameplay/IntroSkipFix.h"
 #include "gameplay/LoadingFix.h"
+#include "gameplay/SinglePlayerPauseFix.h"
 #include "input/ImpulseTriggerFix.h"
 #include "interpolation/CameraInterpolation.h"
 #include "interpolation/DriverAndAero.h"
@@ -77,7 +78,7 @@ void InitializeAllSubsystems() {
 
     const Config& cfg = Config::Get();
     log::Info(
-        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Borderless=%d, WinMode=%d, AA=%d, ResScale=%d, HighDPI=%d, Keyboard=%d, ImpulseTriggers=%d, SkipPopups=%d, SkipIntro=%d, SkippableIntro=%d, FastLoad=%d, Watchdog=%d",
+        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Borderless=%d, WinMode=%d, AA=%d, ResScale=%d, HighDPI=%d, Keyboard=%d, ImpulseTriggers=%d, SkipPopups=%d, SkipIntro=%d, SkippableIntro=%d, FastLoad=%d, SPPause=%d, Watchdog=%d",
         GetBuildTargetName(),
         cfg.maxFps,
         cfg.vsync,
@@ -97,6 +98,7 @@ void InitializeAllSubsystems() {
         cfg.skipIntro ? 1 : 0,
         cfg.skippableIntro ? 1 : 0,
         cfg.fastLoading ? 1 : 0,
+        cfg.singlePlayerPause ? 1 : 0,
         cfg.hangWatchdog ? 1 : 0);
 
     diag::InstallHangDebugger();
@@ -106,6 +108,7 @@ void InitializeAllSubsystems() {
     ui::InstallSettingsMenuMod();
     pathfinding::InstallPathfindingFix();
     gameplay::InstallIntroSkipFixes(cfg.skipIntro, cfg.skippableIntro);
+    gameplay::InstallSinglePlayerPauseFix();
     gameplay::InstallLoadingFixes(cfg.fastLoading);
     input::InstallImpulseTriggerSupport(cfg.enableImpulseTriggers);
 
@@ -205,6 +208,7 @@ void OnProcessDetach(LPVOID lpvReserved) {
         return;
     }
 
+    gameplay::ShutdownSinglePlayerPauseFix();
     diag::ShutdownHangDebugger();
 
     if (g_minHookInitialized.exchange(false, std::memory_order_acq_rel)) {
