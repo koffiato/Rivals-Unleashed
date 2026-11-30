@@ -52,9 +52,7 @@ struct alignas(16) CinebotInterpState {
     fb::Vec3 currentPosition{};
     float prevFov = 0.0f;
     float currentFov = 0.0f;
-    float lastInterpFactor = -1.0f;
     const void* prevTransition = nullptr;
-    uint32_t framesSinceSimTick = 0;
     bool cameraCut = false;
     bool useFrameInterpolation = false;
     bool hasValidShot = false;
@@ -133,8 +131,6 @@ inline void MarkCameraDiscontinuity(CinebotInterpState& st) noexcept {
     st.cameraCut = true;
     st.hasValidShot = false;
     st.prevTransition = nullptr;
-    st.framesSinceSimTick = 0;
-    st.lastInterpFactor = -1.0f;
 }
 
 bool TryReadEntityEventIdSeh(const void* entityEvent, uint32_t& outEventId) noexcept {
@@ -422,7 +418,6 @@ void __fastcall Hook_CinebotCamera_OnEvent(CinebotCameraNative* self, const void
 
 void __fastcall Hook_CinebotCamera_PostSimUpdate(CinebotCameraNative* self, const fb::CameraUpdateInfo& info) {
     auto& st = s_cameraStates.GetOrCreate(self);
-    st.framesSinceSimTick = 0;
     if (IsVisualFrameInterpolationEnabled()) {
         st.useFrameInterpolation = true;
         if (o_postFrameUpdate) {
@@ -436,21 +431,10 @@ void __fastcall Hook_CinebotCamera_PostSimUpdate(CinebotCameraNative* self, cons
 void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, const fb::CameraUpdateInfo& info) {
     auto& st = s_cameraStates.GetOrCreate(self);
     if (st.useFrameInterpolation) {
-        if (st.framesSinceSimTick < 0xFFFFU) {
-            ++st.framesSinceSimTick;
-        }
-        const bool interpFactorFrozen =
-            (st.lastInterpFactor >= 0.0f) && (std::fabs(info.interpolationFactor - st.lastInterpFactor) < 1e-6f);
-        st.lastInterpFactor = info.interpolationFactor;
-
-        const bool simPaused = (st.framesSinceSimTick >= 4U) && interpFactorFrozen;
-        if (!st.hasValidShot || info.isDebugUpdate || simPaused) {
-            if (simPaused) {
-                st.cameraCut = true;
-            }
-            if (o_postFrameUpdate) {
-                o_postFrameUpdate(self, info);
-            }
+        // If activated or reset after PostSimUpdate already ran on this frame, step once so
+        // m_transform never remains at world origin (0, 0, 0) before the next 30 Hz sim tick.
+        if (!st.hasValidShot && o_postFrameUpdate) {
+            o_postFrameUpdate(self, info);
         }
 
         if (st.hasValidShot) {
@@ -522,11 +506,17 @@ void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const f
         st.currentFov = shot.fov;
     }
 
-    // Always commit newT & shot.fov onto the native camera (matching vanilla 0x1400F47F0) so
-    // CinebotCamera::onActivate (0x1400F1510, after 0x1400F8530 resets transform to world origin)
-    // and non-interpolated frames never leave self->m_transform at (0, 0, 0).
-    self->setTransform(newT);
-    self->setFov(shot.fov);
+    // Only commit newT & shot.fov immediately onto the native camera when frame interpolation is inactive
+    // or on a discontinuous cut / activation / reset (e.g. after CinebotCamera::resetState @ 0x1400F8530
+    // sets m_transform to world origin). During continuous 30 Hz PostSimUpdate (0x14028102B), writing the
+    // un-interpolated t = 1.0 future shot onto m_transform poisons activeCamera->getTransform() before
+    // UpdatePass_PostFrame (0x140281B85: ClientUIScreenEffectEntity::update, ClientUIVehicleDisplayEntity,
+    // and UISystem projection) runs ahead of ClientCameraViewManager::postFrameUpdate (0x140281C46),
+    // causing 30 Hz m_cameraAngularVelocityZ / car-attached HUD sawtooth vibration during drifts.
+    if (!st.useFrameInterpolation || isDiscontinuous) {
+        self->setTransform(newT);
+        self->setFov(shot.fov);
+    }
     self->setViewportOffset(shot.viewPortOffset);
     self->setNearPlaneOverride(shot.nearPlane);
     self->setFarPlaneOverride(shot.farPlane);
