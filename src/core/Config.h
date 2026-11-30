@@ -19,6 +19,13 @@ enum class AntiAliasingMode : int {
     SMAA = 4,       // PostProcessAAMode_Smaa1x (4)
 };
 
+enum class AudioSpeakersMode : int {
+    Stereo = 0,     // EAAudioCore Dac mode 1 (ITU 8ch -> 2ch stereo matrix downmix)
+    Headphones = 1, // EAAudioCore Dac mode 6 (24-tap HRIR binaural virtual surround)
+    Surround51 = 2, // EAAudioCore Dac mode 3 (8ch -> 6ch 5.1 surround)
+    Surround71 = 3, // EAAudioCore Dac mode 4 (discrete 8ch 7.1 surround)
+};
+
 struct Config {
     int maxFps = -1;             // -1 = display refresh rate, 0 = unlimited, >=30 = custom FPS cap
     int vsync = -1;              // -1 = game default, 0 = force off, 1 = force on
@@ -27,6 +34,8 @@ struct Config {
     bool enableUIAndHud = true;
     bool fixDriverAnimation = true;
     bool fixEngineAudio = true;
+    int masterVolume = 100;      // 0..100 overall EAAudioCore DacAmplitude percentage
+    AudioSpeakersMode speakers = AudioSpeakersMode::Stereo;
     bool borderlessFullscreen = true;
     WindowMode windowMode = WindowMode::Borderless;
     AntiAliasingMode antiAliasing = AntiAliasingMode::SMAA;

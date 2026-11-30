@@ -53,10 +53,21 @@ constexpr uintptr_t kAddrCategoryGetBool            = 0x1402A13E0ULL; // bool(vo
 constexpr uintptr_t kAddrCategoryFindOptionData     = 0x1402A1420ULL; // void*(void* cat, const char* uniqueId)
 constexpr uintptr_t kAddrCategoryGetEnumIndex       = 0x1402A16B0ULL; // int32_t(void* cat, const char* uniqueId)
 constexpr uintptr_t kAddrCategorySetBool            = 0x1402A7CB0ULL; // void(void* cat, const char* uniqueId, uint8_t val)
+constexpr uintptr_t kAddrCategorySetFloat           = 0x1402A7DB0ULL; // void(void* cat, const char* uniqueId, float val)
 constexpr uintptr_t kAddrCategorySetEnumIndex       = 0x1402A7F20ULL; // void(void* cat, const char* uniqueId, int32_t idx)
 constexpr uintptr_t kAddrResolutionGetModes         = 0x14098A4F0ULL; // void(void** outModes, uint32_t* outCount)
 constexpr uintptr_t kAddrSelectorRefreshArrows      = 0x1409F2110ULL; // void(void* selectorWidget)
 constexpr uintptr_t kAddrSelectorSyncValueText      = 0x1409F39D0ULL; // void(void* selectorWidget)
+
+// EAAudioCore Master Bus & Speaker/HRTF Globals
+constexpr uintptr_t kAddrUpdateMasterPatchParams    = 0x14075C560ULL; // .pdata 0x14075C560..0x14075C5A6
+constexpr uintptr_t kAddrSpeakerCountToDacMode      = 0x141A464B8ULL; // uint32_t[9]: SpeakerCount -> Dac mode
+constexpr uintptr_t kAddrSoundMasterPatchReady      = 0x141D85E89ULL; // uint8_t
+constexpr uintptr_t kAddrSupportedDacModes          = 0x141DF2330ULL; // uint32_t[6]
+constexpr uintptr_t kAddrSupportedDacModeCount      = 0x141DF2348ULL; // uint8_t
+constexpr uintptr_t kAddrSoundSystemGlobal          = 0x141DF2BA8ULL; // SoundSystem*
+constexpr uintptr_t kAddrAudioSettingsGlobal        = 0x141DF2BD0ULL; // fb::AudioSettings* (+0x6C = DacAmplitude)
+constexpr uint32_t  kParam_MasterPatchSpeakerCount  = 0xDD343F5DU;    // MasterPatch "SpeakerCount"
 
 // Hooked UI Entity Methods (.pdata exact BeginAddress + 16B prologue verified)
 constexpr uintptr_t kAddrSelectorListGetValue       = 0x1409EAAC0ULL; // vt[23] .pdata 0x1409EAAC0..0x1409EAADF
@@ -152,6 +163,10 @@ constexpr uint8_t kPrologProfileOptionResOnEvent[16] = {
 constexpr uint8_t kPrologProfileOptionEnumSyncOut[16] = {
     0x48, 0x8B, 0xC4, 0x57, 0x41, 0x56, 0x41, 0x57,
     0x48, 0x81, 0xEC, 0x40, 0x04, 0x00, 0x00, 0x48,
+};
+constexpr uint8_t kPrologUpdateMasterPatchParams[16] = {
+    0x48, 0x83, 0xEC, 0x48, 0x48, 0x8B, 0x05, 0x9D,
+    0xC9, 0x59, 0x01, 0x0F, 0x29, 0x7C, 0x24, 0x20,
 };
 
 // ============================================================================
@@ -254,6 +269,15 @@ constexpr LocEntry kCustomStrings[] = {
     {"ID_RU_SKIP_INTRO", "Skip Intro"},
     {"ID_RU_SKIP_INTRO_HELP",
      "Automatically skips the startup logos and opening intro video when launching the game."},
+
+    // AUDIO Settings
+    {"ID_RU_AUDIO_SPEAKERS_HELP",
+     "Selects the audio output mix: Stereo downmix for two-speaker setups, Headphones for binaural virtual surround, or discrete 5.1 and 7.1 Surround."},
+    {"ID_RU_AUDIO_STEREO", "Stereo"},
+    {"ID_RU_AUDIO_SURROUND_51", "5.1 Surround"},
+    {"ID_RU_AUDIO_SURROUND_71", "7.1 Surround"},
+    {"ID_MENU_CONTENT_AUDIO_DYNAMICS_HELPTEXT",
+     "Controls audio dynamic range. Lower values compress loud and quiet sounds for late-night listening, while 100 delivers full dynamic range."},
 
     // PC SETTINGS - Custom Options
     {"ID_RU_WINDOW_MODE", "Window Mode"},
@@ -430,6 +454,18 @@ bool SafeReadU32(uintptr_t addr, uint32_t& out) noexcept {
     }
 }
 
+bool SafeReadU8(uintptr_t addr, uint8_t& out) noexcept {
+    if (!IsPlausibleAddr(addr)) {
+        return false;
+    }
+    __try {
+        out = *reinterpret_cast<const uint8_t*>(addr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool SafeReadCStr(uintptr_t ptrAddr, const char*& outStr) noexcept {
     outStr = nullptr;
     uintptr_t strPtr = 0;
@@ -540,8 +576,11 @@ using FnCategoryGetBool        = bool(__fastcall*)(void*, const char*);
 using FnCategoryFindOptionData = void*(__fastcall*)(void*, const char*);
 using FnCategoryGetEnumIndex   = int32_t(__fastcall*)(void*, const char*);
 using FnCategorySetBool        = void(__fastcall*)(void*, const char*, uint8_t);
+using FnCategorySetFloat       = void(__fastcall*)(void*, const char*, float);
 using FnCategorySetEnumIndex   = void(__fastcall*)(void*, const char*, int32_t);
 using FnResolutionGetModes     = void(__fastcall*)(void**, uint32_t*);
+using FnSoundGetMasterPatch    = void*(__fastcall*)(void*);
+using FnPatchSetParamFloat     = void(__fastcall*)(void*, uint32_t, float);
 using FnWidgetAction           = void(__fastcall*)(void*);
 
 SafetyHookInline g_getStringByIdHook{};
@@ -561,6 +600,7 @@ SafetyHookInline g_profileOptionBoolSyncOutHook{};
 SafetyHookInline g_profileOptionResCtorHook{};
 SafetyHookInline g_profileOptionResOnEventHook{};
 SafetyHookInline g_profileOptionEnumSyncOutHook{};
+SafetyHookInline g_updateMasterPatchHook{};
 
 void* GetProfileOptionsCategoryPtr(int categoryIndex) noexcept {
     uintptr_t mgr = 0;
@@ -639,6 +679,141 @@ bool GetRenderProfileBoolSeh(const char* uniqueId, bool fallback) noexcept {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return fallback;
     }
+}
+
+void SetProfileFloatSeh(int categoryIndex, const char* uniqueId, float value) noexcept {
+    void* cat = GetProfileOptionsCategoryPtr(categoryIndex);
+    if (!cat || !uniqueId) {
+        return;
+    }
+    __try {
+        const auto fn = reinterpret_cast<FnCategorySetFloat>(kAddrCategorySetFloat);
+        fn(cat, uniqueId, value);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+}
+
+bool EnsureHeadphonesDacSlotPatchedSeh() noexcept {
+    if (!mem::IsMemoryReadable(kAddrSpeakerCountToDacMode, 9 * sizeof(uint32_t))) {
+        return false;
+    }
+    uint32_t slot2 = 0;
+    uint32_t slot3 = 0;
+    uint32_t slot6 = 0;
+    uint32_t slot8 = 0;
+    if (!SafeReadU32(kAddrSpeakerCountToDacMode + 2 * sizeof(uint32_t), slot2) ||
+        !SafeReadU32(kAddrSpeakerCountToDacMode + 3 * sizeof(uint32_t), slot3) ||
+        !SafeReadU32(kAddrSpeakerCountToDacMode + 6 * sizeof(uint32_t), slot6) ||
+        !SafeReadU32(kAddrSpeakerCountToDacMode + 8 * sizeof(uint32_t), slot8)) {
+        return false;
+    }
+    if (slot2 != 1U || slot6 != 3U || slot8 != 4U) {
+        return false;
+    }
+    if (slot3 != 6U) {
+        WriteFieldSafe<uint32_t>(kAddrSpeakerCountToDacMode + 3 * sizeof(uint32_t), 6U);
+    }
+    return true;
+}
+
+bool IsDacModeHardwareSupportedSeh(uint32_t targetDacMode) noexcept {
+    uint8_t count = 0;
+    if (!SafeReadU8(kAddrSupportedDacModeCount, count) || count == 0 || count > 6) {
+        return true;
+    }
+    for (uint8_t i = 0; i < count; ++i) {
+        uint32_t mode = 0;
+        if (SafeReadU32(kAddrSupportedDacModes + static_cast<uintptr_t>(i) * sizeof(uint32_t), mode) &&
+            mode == targetDacMode) {
+            return true;
+        }
+    }
+    return false;
+}
+
+float ResolveSpeakerCountFloatForMode(AudioSpeakersMode mode) noexcept {
+    const bool headphonesSlotReady = EnsureHeadphonesDacSlotPatchedSeh();
+    uint32_t targetDacMode = 1U;
+    float speakerCount = 2.0f;
+    switch (mode) {
+    case AudioSpeakersMode::Stereo:
+        targetDacMode = 1U;
+        speakerCount = 2.0f;
+        break;
+    case AudioSpeakersMode::Headphones:
+        if (headphonesSlotReady) {
+            targetDacMode = 6U;
+            speakerCount = 3.0f;
+        }
+        break;
+    case AudioSpeakersMode::Surround51:
+        targetDacMode = 3U;
+        speakerCount = 6.0f;
+        break;
+    case AudioSpeakersMode::Surround71:
+        targetDacMode = 4U;
+        speakerCount = 8.0f;
+        break;
+    default:
+        break;
+    }
+
+    if (targetDacMode != 1U && !IsDacModeHardwareSupportedSeh(targetDacMode)) {
+        return 2.0f; // Fall back to Stereo (Dac mode 1) on 2ch-only audio drivers
+    }
+    return speakerCount;
+}
+
+void ApplyMasterVolumeLiveSeh(int volPercent) noexcept {
+    const float norm = static_cast<float>(std::clamp(volPercent, 0, 100)) / 100.0f;
+    uintptr_t audioSettings = 0;
+    if (SafeReadPtr(kAddrAudioSettingsGlobal, audioSettings) && IsPlausibleAddr(audioSettings)) {
+        __try {
+            *reinterpret_cast<float*>(audioSettings + 0x6C) = norm;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    SetProfileFloatSeh(0, "Volume", norm);
+}
+
+void ApplyAudioSpeakersLiveSeh(AudioSpeakersMode mode) noexcept {
+    const float speakerCountFloat = ResolveSpeakerCountFloatForMode(mode);
+    uintptr_t soundSys = 0;
+    uint8_t ready = 0;
+    if (!SafeReadPtr(kAddrSoundSystemGlobal, soundSys) || !IsPlausibleAddr(soundSys) ||
+        !SafeReadU8(kAddrSoundMasterPatchReady, ready) || ready == 0) {
+        return;
+    }
+
+    __try {
+        const uintptr_t sysVft = *reinterpret_cast<const uintptr_t*>(soundSys);
+        if (!mem::IsRangeWithin(sysVft, 4 * sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
+            return;
+        }
+        const auto getPatchFn = *reinterpret_cast<FnSoundGetMasterPatch const*>(sysVft + 0x18);
+        void* patch = getPatchFn ? getPatchFn(reinterpret_cast<void*>(soundSys)) : nullptr;
+        const auto patchAddr = reinterpret_cast<uintptr_t>(patch);
+        if (!IsPlausibleAddr(patchAddr)) {
+            return;
+        }
+        const uintptr_t patchVft = *reinterpret_cast<const uintptr_t*>(patchAddr);
+        if (!mem::IsRangeWithin(patchVft, 4 * sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
+            return;
+        }
+        const auto setParamFn = *reinterpret_cast<FnPatchSetParamFloat const*>(patchVft + 0x18);
+        if (setParamFn) {
+            setParamFn(patch, kParam_MasterPatchSpeakerCount, speakerCountFloat);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+}
+
+void ApplyAudioSettingsLive() noexcept {
+    const Config cfg = Config::Get();
+    ApplyMasterVolumeLiveSeh(cfg.masterVolume);
+    ApplyAudioSpeakersLiveSeh(cfg.speakers);
 }
 
 void SetRenderProfileBoolSeh(const char* uniqueId, bool enabled) noexcept {
@@ -747,7 +922,8 @@ enum class CustomSelectorKind : size_t {
     LimitFps        = 4,
     AntiAliasing    = 5,
     GraphicsPreset  = 6,
-    Count           = 7,
+    AudioSpeakers   = 7,
+    Count           = 8,
 };
 
 struct EnumSelectorBinding {
@@ -808,6 +984,9 @@ std::array<std::array<void*, kMaxTrackedWidgetSlots>, kSelectorKindCount> g_acti
 std::atomic<void*> g_resScaleIfaceData{nullptr};
 std::array<void*, kMaxTrackedWidgetSlots> g_activeResScaleSliderWidgets{};
 
+std::atomic<void*> g_masterVolIfaceData{nullptr};
+std::array<void*, kMaxTrackedWidgetSlots> g_activeMasterVolSliderWidgets{};
+
 std::atomic<const void*> g_screenResIfaceData{nullptr};
 std::atomic<void*> g_activeResolutionEntity{nullptr};
 std::array<void*, kMaxTrackedWidgetSlots> g_activeScreenResWidgets{};
@@ -817,6 +996,8 @@ std::atomic<bool> g_applyingGraphicsPreset{false};
 
 std::atomic<const void*> g_gameplayAnchorBoolData{nullptr};
 std::atomic<const void*> g_gameplayAnchorOptionAsset{nullptr};
+std::atomic<const void*> g_audioAnchorBoolData{nullptr};
+std::atomic<const void*> g_audioAnchorOptionAsset{nullptr};
 std::atomic<const void*> g_displayAnchorBoolData{nullptr};
 std::atomic<const void*> g_displayAnchorOptionAsset{nullptr};
 
@@ -833,6 +1014,18 @@ int ClampResolutionScaleStep(int rawScale) noexcept {
 float ScalePercentToNormalized(int scalePercent) noexcept {
     const int clamped = ClampResolutionScaleStep(scalePercent);
     return static_cast<float>(clamped - 50) / 100.0f;
+}
+
+// +0.005/100 bias prevents UIUnitLocalizationEntity (0x140725960 cvttsd2si) truncation on e.g. 53/59
+float MasterVolumeToSliderNorm(int volPercent) noexcept {
+    const int clamped = std::clamp(volPercent, 0, 100);
+    if (clamped <= 0) {
+        return 0.0f;
+    }
+    if (clamped >= 100) {
+        return 1.0f;
+    }
+    return (static_cast<float>(clamped) + 0.005f) / 100.0f;
 }
 
 void RebuildDisplayChoiceTablesLocked(int currentMaxFps, AntiAliasingMode currentAa, double primaryHz) noexcept {
@@ -987,6 +1180,10 @@ bool TryFindCustomSelectorKindSeh(const void* ifaceEntity, CustomSelectorKind& o
         outKind = CustomSelectorKind::GraphicsPreset;
         return true;
     }
+    if (std::strcmp(sid, "ID_MENU_CONTENT_AUDIO_SPEAKERS") == 0) {
+        outKind = CustomSelectorKind::AudioSpeakers;
+        return true;
+    }
     return false;
 }
 
@@ -1031,7 +1228,6 @@ const void* ResolveProfileEnumAssetByLabelSid(const char* sid) noexcept {
         {"ID_RU_MESH_QUALITY",                          1, "MeshQuality"},
         {"ID_RU_TERRAIN_QUALITY",                       1, "TerrainQuality"},
         {"ID_RU_UNDERGROWTH_QUALITY",                   1, "UndergrowthQuality"},
-        {"ID_MENU_AUDIO_SPEAKERS",                      0, "Speakers"},
     };
     for (const auto& row : kKnownRows) {
         if (std::strcmp(sid, row.labelSid) == 0) {
@@ -1186,6 +1382,57 @@ void SyncResScaleSliderWidgetVisuals(void* sliderWidget, int scalePercent) noexc
         baseTitle[0] != '\0' ? baseTitle : "Resolution Scale",
         ClampResolutionScaleStep(scalePercent));
     WritePropertyWriterStringSeh(wAddr + 0x1D0, focusedLabel);
+}
+
+bool IsCustomMasterVolSliderWidgetSeh(const void* sliderWidget, uintptr_t* outIfaceData = nullptr) noexcept {
+    if (outIfaceData) {
+        *outIfaceData = 0;
+    }
+    if (!sliderWidget) {
+        return false;
+    }
+    const auto wAddr = reinterpret_cast<uintptr_t>(sliderWidget);
+    uintptr_t vft = 0;
+    uintptr_t ifaceAddr = 0;
+    uintptr_t ifaceData = 0;
+    if (!SafeReadPtr(wAddr, vft) || vft != kVtableSliderWidget ||
+        !SafeReadPtr(wAddr + 0x1D8, ifaceAddr) || !IsPlausibleAddr(ifaceAddr) ||
+        !SafeReadPtr(ifaceAddr + 0x28, ifaceData) || !IsPlausibleAddr(ifaceData)) {
+        return false;
+    }
+    const void* cachedIfaceData = g_masterVolIfaceData.load(std::memory_order_acquire);
+    if (cachedIfaceData != nullptr && reinterpret_cast<const void*>(ifaceData) == cachedIfaceData) {
+        if (outIfaceData) {
+            *outIfaceData = ifaceData;
+        }
+        return true;
+    }
+    const char* sid = nullptr;
+    if (SafeReadCStr(ifaceData + 0x18, sid) && sid &&
+        std::strcmp(sid, "ID_MENU_CONTENT_AUDIO_MASTERVOL") == 0) {
+        if (outIfaceData) {
+            *outIfaceData = ifaceData;
+        }
+        return true;
+    }
+    return false;
+}
+
+void SyncMasterVolSliderWidgetVisuals(void* sliderWidget, int volPercent) noexcept {
+    uintptr_t liveIfaceData = 0;
+    if (!IsCustomMasterVolSliderWidgetSeh(sliderWidget, &liveIfaceData)) {
+        return;
+    }
+    const float norm = MasterVolumeToSliderNorm(volPercent);
+    if (liveIfaceData != 0) {
+        WriteFieldSafe<float>(liveIfaceData + 0x30, norm);
+    }
+    if (void* cached = g_masterVolIfaceData.load(std::memory_order_acquire);
+        cached != nullptr && reinterpret_cast<uintptr_t>(cached) != liveIfaceData) {
+        WriteFieldSafe<float>(reinterpret_cast<uintptr_t>(cached) + 0x30, norm);
+    }
+    const auto wAddr = reinterpret_cast<uintptr_t>(sliderWidget);
+    WritePropertyWriterFloatSeh(wAddr + 0x1C8, norm);
 }
 
 void RegisterWidgetSlotLocked(
@@ -1544,6 +1791,10 @@ int GetCustomSelectorIndexAndCount(CustomSelectorKind kind, int& outCount) noexc
         outCount = 4; // 0..3 = Low..Ultra; 4 = Custom (CanPrev = true, CanNext = false)
         return DetectCurrentGraphicsPreset();
     }
+    if (kind == CustomSelectorKind::AudioSpeakers) {
+        outCount = 4; // 0 = Stereo, 1 = Headphones, 2 = 5.1 Surround, 3 = 7.1 Surround
+        return std::clamp(static_cast<int>(Config::Get().speakers), 0, 3);
+    }
 
     AcquireSRWLockShared(&g_uiLock);
     int curIdx = 0;
@@ -1598,6 +1849,15 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         const int cur = DetectCurrentGraphicsPreset();
         const int target = (delta < 0) ? std::clamp(cur - 1, 0, 3) : std::clamp(cur + 1, 0, 3);
         ApplyGraphicsPreset(target);
+        return;
+    }
+    if (kind == CustomSelectorKind::AudioSpeakers) {
+        Config cfg = Config::Get();
+        const int curIdx = std::clamp(static_cast<int>(cfg.speakers), 0, 3);
+        const int nextIdx = std::clamp(curIdx + delta, 0, 3);
+        cfg.speakers = static_cast<AudioSpeakersMode>(nextIdx);
+        Config::Update(cfg);
+        ApplyAudioSpeakersLiveSeh(cfg.speakers);
         return;
     }
 
@@ -1711,6 +1971,19 @@ const char* FormatCustomSelectorValue(CustomSelectorKind kind) noexcept {
         return outBuf;
     }
 
+    case CustomSelectorKind::AudioSpeakers: {
+        const char* sid = "ID_RU_AUDIO_STEREO";
+        switch (idx) {
+        case 0: sid = "ID_RU_AUDIO_STEREO";                break;
+        case 1: sid = "ID_MENU_AUDIO_SPEAKERS_HEADPHONES"; break;
+        case 2: sid = "ID_RU_AUDIO_SURROUND_51";           break;
+        case 3: sid = "ID_RU_AUDIO_SURROUND_71";           break;
+        default: break;
+        }
+        LocalizeSidToBuffer(sid, outBuf, kBufCap);
+        return outBuf;
+    }
+
     default:
         outBuf[0] = '\0';
         return outBuf;
@@ -1739,6 +2012,11 @@ bool __fastcall Hooked_ProfileOptionsSaveSettings(void* mgr) {
     const bool ok = g_saveSettingsHook.call<bool>(mgr);
     (void)Config::Save();
     return ok;
+}
+
+void __fastcall Hooked_UpdateMasterPatchParams(float paramXmm0) {
+    g_updateMasterPatchHook.call<void>(paramXmm0);
+    ApplyAudioSettingsLive();
 }
 
 const char* __fastcall Hooked_SelectorListGetValue(void* self) {
@@ -1936,8 +2214,22 @@ void __fastcall Hooked_SliderWidgetOnInit(void* widget) {
             reinterpret_cast<uintptr_t>(resIface) + 0x30,
             ScalePercentToNormalized(scale));
     }
+    if (void* masterIface = g_masterVolIfaceData.load(std::memory_order_acquire); masterIface != nullptr) {
+        WriteFieldSafe<float>(
+            reinterpret_cast<uintptr_t>(masterIface) + 0x30,
+            MasterVolumeToSliderNorm(Config::Get().masterVolume));
+    }
 
     g_sliderWidgetOnInitHook.call<void>(widget);
+
+    if (IsCustomMasterVolSliderWidgetSeh(widget)) {
+        AcquireSRWLockExclusive(&g_uiLock);
+        RegisterWidgetSlotLocked(g_activeMasterVolSliderWidgets, widget, kVtableSliderWidget);
+        ReleaseSRWLockExclusive(&g_uiLock);
+
+        SyncMasterVolSliderWidgetVisuals(widget, Config::Get().masterVolume);
+        return;
+    }
 
     if (!IsCustomResScaleSliderWidgetSeh(widget)) {
         return;
@@ -1953,7 +2245,9 @@ void __fastcall Hooked_SliderWidgetOnInit(void* widget) {
 }
 
 bool __fastcall Hooked_SliderWidgetOnInput(void* widget, int action) {
-    if (!IsCustomResScaleSliderWidgetSeh(widget)) {
+    const bool isMasterVol = IsCustomMasterVolSliderWidgetSeh(widget);
+    const bool isResScale  = !isMasterVol && IsCustomResScaleSliderWidgetSeh(widget);
+    if (!isMasterVol && !isResScale) {
         return g_sliderWidgetOnInputHook.call<bool>(widget, action);
     }
 
@@ -1970,6 +2264,28 @@ bool __fastcall Hooked_SliderWidgetOnInput(void* widget, int action) {
 
     if (action != decAction && action != incAction) {
         return false;
+    }
+
+    if (isMasterVol) {
+        Config cfg = Config::Get();
+        const int curVol = std::clamp(cfg.masterVolume, 0, 100);
+        int newVol = curVol;
+        if (action == decAction) {
+            if (curVol > 0) {
+                newVol = std::max(0, ((curVol - 1) / 5) * 5);
+            }
+        } else if (action == incAction) {
+            if (curVol < 100) {
+                newVol = std::min(100, ((curVol + 5) / 5) * 5);
+            }
+        }
+        if (newVol != curVol) {
+            cfg.masterVolume = newVol;
+            Config::Update(cfg);
+            ApplyMasterVolumeLiveSeh(newVol);
+            SyncMasterVolSliderWidgetVisuals(widget, newVol);
+        }
+        return true;
     }
 
     int curScale = 100;
@@ -2040,6 +2356,46 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
 
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::ImpulseTriggers);
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::SkipIntro);
+        }
+        return;
+    }
+
+    // 1b. AUDIO Settings Reset to Default (anchored on Obj[56] VoipEnabled across all compartments)
+    const void* auAnchorData = g_audioAnchorBoolData.load(std::memory_order_acquire);
+    const void* auAnchorOpt  = g_audioAnchorOptionAsset.load(std::memory_order_acquire);
+    bool isAudioAnchor =
+        (auAnchorData != nullptr && reinterpret_cast<const void*>(selfData) == auAnchorData) ||
+        (auAnchorOpt != nullptr && optPtr != 0 && reinterpret_cast<const void*>(optPtr) == auAnchorOpt);
+    if (!isAudioAnchor && IsPlausibleAddr(optPtr)) {
+        int32_t cat = -1;
+        const char* uid = nullptr;
+        if (SafeReadI32(optPtr + 0x20, cat) && cat == 0 &&
+            SafeReadCStr(optPtr + 0x18, uid) && uid && std::strcmp(uid, "VoipEnabled") == 0) {
+            isAudioAnchor = true;
+        }
+    }
+    if (isAudioAnchor) {
+        if (evId == kEvent_RestoreDefault) {
+            const Config shipped = Config::GetShippedDefaults();
+            Config cfg = Config::Get();
+            cfg.masterVolume = shipped.masterVolume;
+            cfg.speakers = shipped.speakers;
+            Config::Update(cfg);
+
+            ApplyMasterVolumeLiveSeh(shipped.masterVolume);
+            ApplyAudioSpeakersLiveSeh(shipped.speakers);
+
+            RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::AudioSpeakers);
+
+            std::array<void*, kMaxTrackedWidgetSlots> masterSliders{};
+            AcquireSRWLockShared(&g_uiLock);
+            masterSliders = g_activeMasterVolSliderWidgets;
+            ReleaseSRWLockShared(&g_uiLock);
+            for (void* sliderWidget : masterSliders) {
+                if (sliderWidget) {
+                    SyncMasterVolSliderWidgetVisuals(sliderWidget, shipped.masterVolume);
+                }
+            }
         }
         return;
     }
@@ -2171,7 +2527,12 @@ void* CloneWidgetRef(const void* templateWidgetRef, const char* instanceName, vo
     *reinterpret_cast<uint8_t*>(addr + 0x74) = 0; // Excluded = false
     *reinterpret_cast<const char**>(addr + 0x100) = instanceName;
     *reinterpret_cast<uint32_t*>(addr + 0x108) = Fnv1Hash32(instanceName);
+    *reinterpret_cast<void**>(addr + 0x110) = nullptr; // CustomInclusionCritera = empty
+    *reinterpret_cast<uint8_t*>(addr + 0x118) = 1; // IsSingleplayerLayer = true
+    *reinterpret_cast<uint8_t*>(addr + 0x119) = 1; // IsMultiplayerLayer = true
     *reinterpret_cast<uint8_t*>(addr + 0x11A) = 1; // IsWin32Layer = true
+    *reinterpret_cast<uint8_t*>(addr + 0x11F) = 1; // IsSDLayer = true
+    *reinterpret_cast<uint8_t*>(addr + 0x120) = 1; // IsHDLayer = true
     return refObj;
 }
 
@@ -3373,6 +3734,282 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
 }
 
 // ============================================================================
+// 3b. Patch AUDIO Settings (UI/Menu/Settings/SubMenuSettingsAudioWidget)
+// ============================================================================
+
+void PatchSubMenuSettingsAudioWidget(uintptr_t bpAddr) {
+    uintptr_t subMenuObj = 0;
+    if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleAddr(subMenuObj)) {
+        return;
+    }
+
+    void* const* layers = nullptr;
+    const size_t layerCount = ReadFbArraySpan<void*>(subMenuObj + 0x20, layers);
+    void* const* comps = nullptr;
+    const size_t compCount = ReadFbArraySpan<void*>(subMenuObj + 0x30, comps);
+    const fb::PropertyConnection* origProps = nullptr;
+    const size_t propCount = ReadFbArraySpan<fb::PropertyConnection>(bpAddr + 0x18, origProps);
+    const fb::LinkConnection* origLinks = nullptr;
+    const size_t linkCount = ReadFbArraySpan<fb::LinkConnection>(bpAddr + 0x20, origLinks);
+    const EventConnection* origEvents = nullptr;
+    const size_t eventCount = ReadFbArraySpan<EventConnection>(bpAddr + 0x38, origEvents);
+
+    if (layerCount == 0 || !layers || !layers[0] || compCount == 0 || !comps || linkCount == 0 || !origLinks) {
+        return;
+    }
+
+    const auto buttonsLayerAddr = reinterpret_cast<uintptr_t>(layers[0]);
+    void* const* layerElems = nullptr;
+    const size_t elemCount = ReadFbArraySpan<void*>(buttonsLayerAddr + 0x20, layerElems);
+    if (elemCount == 0 || !layerElems) {
+        return;
+    }
+
+    fb::DataContainer* rowMusicVol    = nullptr;
+    fb::DataContainer* rowFxVol       = nullptr;
+    fb::DataContainer* rowDynamics    = nullptr;
+    fb::DataContainer* rowShuffle     = nullptr;
+    fb::DataContainer* rowVoiceEnable = nullptr;
+    fb::DataContainer* rowVoiceIn     = nullptr;
+    fb::DataContainer* rowVoiceOut    = nullptr;
+    fb::DataContainer* rowReset       = nullptr;
+
+    std::vector<fb::DataContainer*> origMenuRows;
+    std::vector<fb::LinkConnection> nonMenuLinks;
+    nonMenuLinks.reserve(linkCount + 4);
+
+    for (size_t i = 0; i < linkCount; ++i) {
+        const auto& lc = origLinks[i];
+        if (lc.source == reinterpret_cast<const void*>(subMenuObj) && lc.sourceFieldId == kLink_MenuItems) {
+            if (lc.target) {
+                origMenuRows.push_back(lc.target);
+                const char* instName = nullptr;
+                if (SafeReadCStr(reinterpret_cast<uintptr_t>(lc.target) + 0x100, instName) && instName) {
+                    if (std::strcmp(instName, "music_volume") == 0) {
+                        rowMusicVol = lc.target;
+                    } else if (std::strcmp(instName, "fx_volume") == 0) {
+                        rowFxVol = lc.target;
+                    } else if (std::strcmp(instName, "dynamics") == 0) {
+                        rowDynamics = lc.target;
+                    } else if (std::strcmp(instName, "shuffle_music") == 0) {
+                        rowShuffle = lc.target;
+                    } else if (std::strcmp(instName, "voice_enable") == 0) {
+                        rowVoiceEnable = lc.target;
+                    } else if (std::strcmp(instName, "voice_input_device") == 0) {
+                        rowVoiceIn = lc.target;
+                    } else if (std::strcmp(instName, "voice_output_device") == 0) {
+                        rowVoiceOut = lc.target;
+                    } else if (std::strcmp(instName, "reset_to_default") == 0) {
+                        rowReset = lc.target;
+                    }
+                }
+            }
+        } else {
+            nonMenuLinks.push_back(lc);
+        }
+    }
+
+    const fb::DataContainer* selectorTemplateRef = rowVoiceEnable ? rowVoiceEnable : rowShuffle;
+    if (!rowMusicVol || !rowFxVol || !rowDynamics || !selectorTemplateRef || !rowReset) {
+        return;
+    }
+
+    const void* musicSliderIface = nullptr;
+    const void* templateAudioListIface = nullptr;
+    uint32_t fallbackIfaceFlags = 0x0A000000U;
+    for (const auto& lc : nonMenuLinks) {
+        if (lc.sourceFieldId != kLink_Interface || !lc.target) {
+            continue;
+        }
+        if (lc.source == rowMusicVol) {
+            musicSliderIface = lc.target;
+        } else if ((lc.source == rowVoiceIn || lc.source == rowVoiceOut) && !templateAudioListIface) {
+            templateAudioListIface = lc.target;
+            (void)SafeReadU32(reinterpret_cast<uintptr_t>(lc.target) + 0x10, fallbackIfaceFlags);
+        }
+    }
+    if (!musicSliderIface) {
+        return;
+    }
+    if (!templateAudioListIface && g_hasTemplateListIfaceSnapshot.load(std::memory_order_acquire)) {
+        templateAudioListIface = static_cast<const void*>(g_templateListIfaceBytes);
+    }
+
+    fb::DataContainer* seqEntityData = nullptr;
+    fb::DataContainer* vecBuilderData = nullptr;
+    for (size_t i = 0; i < propCount; ++i) {
+        const auto& pc = origProps[i];
+        if (pc.targetFieldId == kProp_Flash && pc.source != nullptr && !seqEntityData) {
+            seqEntityData = pc.source;
+        } else if (pc.sourceFieldId == kProp_Vec3 && pc.targetFieldId == kProp_PositionOffset && !vecBuilderData) {
+            vecBuilderData = pc.source;
+        }
+    }
+
+    // Record Obj[56] VoipEnabled (Category == 0 GstAudio) receiving RestoreDefault (0x4B4ED1A6)
+    for (size_t i = 0; i < eventCount; ++i) {
+        if (origEvents[i].sourceEvent.id == kEvent_SplitterOut &&
+            origEvents[i].targetEvent.id == kEvent_RestoreDefault &&
+            origEvents[i].target != nullptr) {
+            uintptr_t optPtr = 0;
+            int32_t cat = -1;
+            const char* uid = nullptr;
+            if (SafeReadPtr(reinterpret_cast<uintptr_t>(origEvents[i].target) + 0x18, optPtr) &&
+                IsPlausibleAddr(optPtr) && SafeReadI32(optPtr + 0x20, cat) && cat == 0 &&
+                SafeReadCStr(optPtr + 0x18, uid) && uid && std::strcmp(uid, "VoipEnabled") == 0) {
+                g_audioAnchorBoolData.store(origEvents[i].target, std::memory_order_release);
+                g_audioAnchorOptionAsset.store(reinterpret_cast<const void*>(optPtr), std::memory_order_release);
+                break;
+            }
+        }
+    }
+
+    const Config liveCfg = Config::Get();
+
+    void* masterVolRef = CloneWidgetRef(rowMusicVol, "ru_master_volume");
+    void* masterVolIface = CloneDataContainer(musicSliderIface, 0x38);
+    if (masterVolIface) {
+        const auto mviAddr = reinterpret_cast<uintptr_t>(masterVolIface);
+        *reinterpret_cast<const char**>(mviAddr + 0x18) = "ID_MENU_CONTENT_AUDIO_MASTERVOL";
+        *reinterpret_cast<const char**>(mviAddr + 0x20) = "ID_MENU_CONTENT_AUDIO_MASTERVOL_HELPTEXT";
+        *reinterpret_cast<float*>(mviAddr + 0x28) = 0.0f;
+        *reinterpret_cast<float*>(mviAddr + 0x2C) = 1.0f;
+        *reinterpret_cast<float*>(mviAddr + 0x30) = MasterVolumeToSliderNorm(liveCfg.masterVolume);
+    }
+
+    void* speakersRef = CloneWidgetRef(selectorTemplateRef, "ru_speakers");
+    void* speakersIface = CreateSelectorListInterfaceData(
+        templateAudioListIface,
+        fallbackIfaceFlags,
+        "ID_MENU_CONTENT_AUDIO_SPEAKERS",
+        "ID_RU_AUDIO_SPEAKERS_HELP");
+
+    if (!masterVolRef || !masterVolIface || !speakersRef || !speakersIface) {
+        return;
+    }
+
+    // Copy exact Win32/SP/MP InclusionSettings from music_volume so Speakers is visible offline & online
+    std::memcpy(
+        reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(speakersRef) + 0x110),
+        reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(rowMusicVol) + 0x110),
+        0x18);
+    *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(speakersRef) + 0x118) = 1;
+    *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(speakersRef) + 0x119) = 1;
+    *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(speakersRef) + 0x11A) = 1;
+
+    AcquireSRWLockExclusive(&g_uiLock);
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::AudioSpeakers)] = speakersIface;
+    ReleaseSRWLockExclusive(&g_uiLock);
+    g_masterVolIfaceData.store(masterVolIface, std::memory_order_release);
+
+    ApplyAudioSettingsLive();
+
+    // 8 Win32 rows (<= VisibleButtonCount = 9), keeping hidden console-only rows untouched at tail
+    fb::DataContainer* const desiredWin32Rows[] = {
+        static_cast<fb::DataContainer*>(masterVolRef), // 1. Master Volume
+        rowMusicVol,                                   // 2. Music Volume
+        rowFxVol,                                      // 3. SFX Volume
+        static_cast<fb::DataContainer*>(speakersRef),  // 4. Speakers
+        rowDynamics,                                   // 5. Dynamics
+        rowVoiceIn,                                    // 6. Voice Chat Input Device
+        rowVoiceOut,                                   // 7. Voice Chat Output Device
+        rowReset,                                      // 8. Reset to Default
+    };
+
+    std::vector<fb::DataContainer*> orderedWin32Rows;
+    orderedWin32Rows.reserve(std::size(desiredWin32Rows));
+    std::vector<fb::LinkConnection> finalLinks;
+    finalLinks.reserve(origMenuRows.size() + 2 + nonMenuLinks.size() + 2);
+
+    size_t visibleIdx = 0;
+    for (fb::DataContainer* row : desiredWin32Rows) {
+        if (!row) {
+            continue;
+        }
+        const float offsetY = 4.0f + 72.0f * static_cast<float>(visibleIdx++);
+        WriteFieldSafe<float>(reinterpret_cast<uintptr_t>(row) + 0x138, offsetY);
+        orderedWin32Rows.push_back(row);
+        finalLinks.push_back(fb::LinkConnection{
+            reinterpret_cast<fb::DataContainer*>(subMenuObj),
+            row,
+            kLink_MenuItems,
+            0,
+        });
+    }
+
+    // Preserve any hidden console-only rows (soundtrack, shuffle_music, voice_enable) at tail
+    for (fb::DataContainer* origRow : origMenuRows) {
+        bool alreadyPlaced = false;
+        for (fb::DataContainer* placed : orderedWin32Rows) {
+            if (placed == origRow) {
+                alreadyPlaced = true;
+                break;
+            }
+        }
+        if (!alreadyPlaced) {
+            finalLinks.push_back(fb::LinkConnection{
+                reinterpret_cast<fb::DataContainer*>(subMenuObj),
+                origRow,
+                kLink_MenuItems,
+                0,
+            });
+        }
+    }
+
+    nonMenuLinks.push_back(fb::LinkConnection{
+        static_cast<fb::DataContainer*>(masterVolRef),
+        static_cast<fb::DataContainer*>(masterVolIface),
+        kLink_Interface,
+        0,
+    });
+    nonMenuLinks.push_back(fb::LinkConnection{
+        static_cast<fb::DataContainer*>(speakersRef),
+        static_cast<fb::DataContainer*>(speakersIface),
+        kLink_Interface,
+        0,
+    });
+    finalLinks.insert(finalLinks.end(), nonMenuLinks.begin(), nonMenuLinks.end());
+
+    std::vector<fb::PropertyConnection> newProps;
+    newProps.reserve(propCount + orderedWin32Rows.size() * 2 + 2);
+    for (size_t i = 0; i < propCount; ++i) {
+        const auto& pc = origProps[i];
+        if (seqEntityData && pc.source == seqEntityData &&
+            (pc.targetFieldId == kProp_Flash || pc.targetFieldId == kProp_Alpha || pc.targetFieldId == kProp_WidgetAlpha)) {
+            continue;
+        }
+        newProps.push_back(pc);
+    }
+    if (vecBuilderData) {
+        for (void* rowRef : {masterVolRef, speakersRef}) {
+            newProps.push_back(fb::PropertyConnection{
+                vecBuilderData,
+                static_cast<fb::DataContainer*>(rowRef),
+                kProp_Vec3,
+                kProp_PositionOffset,
+                false,
+            });
+        }
+    }
+    AppendCascadeSequenceConnections(seqEntityData, orderedWin32Rows, newProps);
+
+    std::vector<void*> newElems(layerElems, layerElems + elemCount);
+    newElems.push_back(masterVolRef);
+    newElems.push_back(speakersRef);
+
+    std::vector<void*> newComps(comps, comps + compCount);
+    newComps.push_back(masterVolIface);
+    newComps.push_back(speakersIface);
+
+    WriteFieldSafe<void**>(buttonsLayerAddr + 0x20, AllocFbArray(newElems.data(), newElems.size()));
+    WriteFieldSafe<void**>(subMenuObj + 0x30, AllocFbArray(newComps.data(), newComps.size()));
+    WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, AllocFbArray(newProps.data(), newProps.size()));
+    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, AllocFbArray(finalLinks.data(), finalLinks.size()));
+
+    log::Info("SettingsMenuMod: rebuilt AUDIO settings with Master Volume & Speakers (%zu Win32 rows).", visibleIdx);
+}
+
+// ============================================================================
 // 4. Patch EXTRAS Easter Egg (SubMenuExtraWidget + SubMenuExtraContainerWidget)
 // ============================================================================
 
@@ -3913,10 +4550,11 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
     const bool isHub       = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsWidget");
     const bool isGameplay  = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsGameplayWidget");
     const bool isDisplay   = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsDisplayWidget");
+    const bool isAudio     = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsAudioWidget");
     const bool isExtra     = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuExtraWidget");
     const bool isExtraCont = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuExtraContainerWidget");
 
-    if (!isContainer && !isHub && !isGameplay && !isDisplay && !isExtra && !isExtraCont) {
+    if (!isContainer && !isHub && !isGameplay && !isDisplay && !isAudio && !isExtra && !isExtraCont) {
         return;
     }
 
@@ -3950,6 +4588,8 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
         PatchSubMenuSettingsDisplayWidget(bpAddr);
     } else if (isGameplay) {
         PatchSubMenuSettingsGameplayWidget(bpAddr);
+    } else if (isAudio) {
+        PatchSubMenuSettingsAudioWidget(bpAddr);
     } else if (isExtra) {
         PatchSubMenuExtraWidget(bpAddr);
     } else if (isExtraCont) {
@@ -4024,6 +4664,8 @@ void InstallSettingsMenuMod() {
     }
 
     SyncStagedStateFromLiveConfig();
+    (void)EnsureHeadphonesDacSlotPatchedSeh();
+    ApplyAudioSettingsLive();
 
     size_t hooked = 0;
     hooked += TryInstallInlineHook(
@@ -4077,11 +4719,14 @@ void InstallSettingsMenuMod() {
     hooked += TryInstallInlineHook(
         kAddrProfileOptionEnumSyncOut, &Hooked_ProfileOptionEnumSyncOutput, g_profileOptionEnumSyncOutHook,
         "ProfileOptionEnum::syncOutput", kPrologProfileOptionEnumSyncOut) ? 1 : 0;
+    hooked += TryInstallInlineHook(
+        kAddrUpdateMasterPatchParams, &Hooked_UpdateMasterPatchParams, g_updateMasterPatchHook,
+        "RaceAudio::updateMasterPatchParams", kPrologUpdateMasterPatchParams) ? 1 : 0;
 
     fb_patch::RegisterPreInstantiateCallback(&OnPreInstantiateBlueprint);
     fb_patch::InstallBlueprintPatcher();
 
-    log::Info("SettingsMenuMod active (%zu/17 inline UI hooks + pre-EntityBus blueprint patcher).", hooked);
+    log::Info("SettingsMenuMod active (%zu/18 inline UI/Audio hooks + pre-EntityBus blueprint patcher).", hooked);
 }
 
 } // namespace ru::ui

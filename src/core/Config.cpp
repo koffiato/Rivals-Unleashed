@@ -153,6 +153,53 @@ bool TryParseAntiAliasing(std::string_view raw, AntiAliasingMode& outMode) {
     return false;
 }
 
+bool TryParseAudioSpeakers(std::string_view raw, AudioSpeakersMode& outMode) {
+    const std::string tok = NormalizeToken(raw);
+    if (tok == "stereo" || tok == "2.0" || tok == "2ch" || tok == "0") {
+        outMode = AudioSpeakersMode::Stereo;
+        return true;
+    }
+    if (tok == "headphones" || tok == "headphone" || tok == "binaural" || tok == "hrtf" || tok == "1") {
+        outMode = AudioSpeakersMode::Headphones;
+        return true;
+    }
+    if (tok == "5.1" || tok == "5.1surround" || tok == "surround5.1" ||
+        tok == "surround51" || tok == "51surround" || tok == "51" || tok == "6ch" || tok == "2") {
+        outMode = AudioSpeakersMode::Surround51;
+        return true;
+    }
+    if (tok == "7.1" || tok == "7.1surround" || tok == "surround7.1" ||
+        tok == "surround71" || tok == "71surround" || tok == "71" || tok == "8ch" || tok == "3") {
+        outMode = AudioSpeakersMode::Surround71;
+        return true;
+    }
+    return false;
+}
+
+int ParseMasterVolume(std::string_view raw, int fallback) {
+    std::string v = Unquote(raw);
+    if (!v.empty() && v.back() == '%') {
+        v = Trim(std::string_view(v).substr(0, v.size() - 1));
+    }
+    if (v.empty()) {
+        return fallback;
+    }
+    if (v.find('.') != std::string::npos) {
+        char* endPtr = nullptr;
+        const double d = std::strtod(v.c_str(), &endPtr);
+        if (endPtr != v.c_str() && *endPtr == '\0' && std::isfinite(d)) {
+            return std::clamp(static_cast<int>(std::lround(d)), 0, 100);
+        }
+        return fallback;
+    }
+    char* endPtr = nullptr;
+    const long parsed = std::strtol(v.c_str(), &endPtr, 10);
+    if (endPtr == v.c_str() || *endPtr != '\0') {
+        return fallback;
+    }
+    return std::clamp(static_cast<int>(parsed), 0, 100);
+}
+
 int ParseResolutionScale(std::string_view raw, int fallback) {
     std::string v = Unquote(raw);
     if (!v.empty() && v.back() == '%') {
@@ -205,7 +252,24 @@ Config SanitizeConfig(Config cfg) noexcept {
     }
 
     cfg.resolutionScale = std::clamp(cfg.resolutionScale, 50, 150);
+    cfg.masterVolume = std::clamp(cfg.masterVolume, 0, 100);
+
+    const int spk = static_cast<int>(cfg.speakers);
+    if (spk < static_cast<int>(AudioSpeakersMode::Stereo) ||
+        spk > static_cast<int>(AudioSpeakersMode::Surround71)) {
+        cfg.speakers = AudioSpeakersMode::Stereo;
+    }
     return cfg;
+}
+
+const char* FormatAudioSpeakersValue(AudioSpeakersMode mode) noexcept {
+    switch (mode) {
+        case AudioSpeakersMode::Stereo:     return "Stereo";
+        case AudioSpeakersMode::Headphones: return "Headphones";
+        case AudioSpeakersMode::Surround51: return "5.1";
+        case AudioSpeakersMode::Surround71: return "7.1";
+        default:                            return "Stereo";
+    }
 }
 
 const char* FormatWindowModeValue(WindowMode mode) noexcept {
@@ -470,6 +534,17 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.fixEngineAudio = ParseBool(val, loaded.fixEngineAudio);
                 continue;
             }
+            if (key == "mastervolume" || key == "volume") {
+                loaded.masterVolume = ParseMasterVolume(val, loaded.masterVolume);
+                continue;
+            }
+            if (key == "speakers" || key == "speakermode" || key == "audiomix") {
+                AudioSpeakersMode parsedSpeakers = loaded.speakers;
+                if (TryParseAudioSpeakers(val, parsedSpeakers)) {
+                    loaded.speakers = parsedSpeakers;
+                }
+                continue;
+            }
         }
 
         if (section == "displayandinput" || section.empty()) {
@@ -566,6 +641,8 @@ bool Config::Save() {
     const std::string valBorderless      = FormatBoolValue(snap.borderlessFullscreen);
     const std::string valAntiAliasing    = FormatAntiAliasingValue(snap.antiAliasing);
     const std::string valResolutionScale = std::to_string(snap.resolutionScale);
+    const std::string valMasterVolume    = std::to_string(snap.masterVolume);
+    const std::string valSpeakers        = FormatAudioSpeakersValue(snap.speakers);
     const std::string valImpulseTriggers = FormatBoolValue(snap.enableImpulseTriggers);
     const std::string valSkipIntro       = FormatBoolValue(snap.skipIntro);
 
@@ -628,6 +705,8 @@ bool Config::Save() {
     bool updatedBorderless      = false;
     bool updatedAntiAliasing    = false;
     bool updatedResolutionScale = false;
+    bool updatedMasterVolume    = false;
+    bool updatedSpeakers        = false;
     bool updatedImpulseTriggers = false;
     bool updatedSkipIntro       = false;
     bool hasGraphicsSection     = false;
@@ -681,6 +760,14 @@ bool Config::Save() {
                    (key == "enableimpulsetriggers" || key == "impulsetriggers")) {
             line = ReplaceKeyLineValue(line, "EnableImpulseTriggers", valImpulseTriggers);
             updatedImpulseTriggers = true;
+        } else if ((section == "audio" || section.empty()) &&
+                   (key == "mastervolume" || key == "volume")) {
+            line = ReplaceKeyLineValue(line, "MasterVolume", valMasterVolume);
+            updatedMasterVolume = true;
+        } else if ((section == "audio" || section.empty()) &&
+                   (key == "speakers" || key == "speakermode" || key == "audiomix")) {
+            line = ReplaceKeyLineValue(line, "Speakers", valSpeakers);
+            updatedSpeakers = true;
         } else if ((section == "gameplay" || section.empty()) && key == "skipintro") {
             line = ReplaceKeyLineValue(line, "SkipIntro", valSkipIntro);
             updatedSkipIntro = true;
@@ -754,6 +841,12 @@ bool Config::Save() {
         } else {
             insertUnderSection("DisplayAndInput", "displayandinput", "ResolutionScale = " + valResolutionScale);
         }
+    }
+    if (!updatedMasterVolume) {
+        insertUnderSection("Audio", "audio", "MasterVolume = " + valMasterVolume);
+    }
+    if (!updatedSpeakers) {
+        insertUnderSection("Audio", "audio", "Speakers = " + valSpeakers);
     }
     if (!updatedImpulseTriggers) {
         insertUnderSection("DisplayAndInput", "displayandinput", "EnableImpulseTriggers = " + valImpulseTriggers);
