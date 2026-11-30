@@ -41,6 +41,10 @@ constexpr uintptr_t kAddrMainSetPaused        = 0x14000E840ULL; // Main::vt[5] (
 constexpr uintptr_t kAddrMainIsPaused         = 0x14000CB30ULL; // Main::vt[6] (+0x30)
 constexpr uintptr_t kAddrMainIsServerReady    = 0x14000CB40ULL; // Main::vt[12] (+0x60): returns (m_server == nullptr || m_server->m_isLoadingLevel == 0)
 
+// Root gameplay/event/HUD session clock (drives all Server & Client event, countdown, pursuit, weapon, and HUD timers)
+constexpr uintptr_t kAddrGetSessionClockTime    = 0x1404D30B0ULL; // double __fastcall SessionClock::getTime(void* clock)
+constexpr uintptr_t kAddrGetSessionClockTimeEnd = 0x1404D30D2ULL;
+
 constexpr size_t    kOffMainServer            = 0x50ULL;        // Main::m_server (Server*)
 constexpr size_t    kOffMainClient            = 0x58ULL;        // Main::m_client (Client*)
 constexpr size_t    kOffClientState           = 0x338ULL;       // Client::m_clientState (int32)
@@ -171,6 +175,10 @@ constexpr uint8_t kSigMainIsServerReady[16] = {
     0x48, 0x8B, 0x51, 0x50, 0x48, 0x85, 0xD2, 0x75,
     0x03, 0xB0, 0x01, 0xC3, 0x33, 0xC0, 0x38, 0x82,
 };
+constexpr uint8_t kSigGetSessionClockTime[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8D,
+    0x99, 0xA0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xCB,
+};
 constexpr uint8_t kSigSoundSysSetPaused[12] = {
     0x48, 0x8B, 0x0D, 0xC1, 0xEF, 0xD7, 0x00, 0xE9,
     0x04, 0xD0, 0x00, 0x00,
@@ -273,6 +281,7 @@ using FnMainUpdate          = bool(__fastcall*)(void* mainPtr);
 using FnMainSetPaused       = void(__fastcall*)(void* mainPtr, bool paused);
 using FnMainIsPaused        = bool(__fastcall*)(void* mainPtr);
 using FnMainIsServerReady   = bool(__fastcall*)(void* mainPtr);
+using FnGetSessionClockTime = double(__fastcall*)(void* sessionClock);
 using FnMixManagerSetPaused = void(__fastcall*)(void* mixMgr, void* mixGroup, bool paused);
 using FnMutexOp             = void(__fastcall*)(void* mutexPtr);
 using FnFlushPending        = void(__fastcall*)(void* updater);
@@ -338,9 +347,29 @@ const char* DescribeReason(GateFailReason reason) noexcept {
 // Module State (Main / UI Thread Owned, Atomic Guards for Cross-Thread Queries)
 // ============================================================================
 
-FnMainUpdate      g_origMainUpdate = nullptr;
-std::atomic<bool> g_installed{false};
-std::atomic<bool> g_pausedByUs{false};
+FnMainUpdate          g_origMainUpdate          = nullptr;
+FnGetSessionClockTime g_origGetSessionClockTime = nullptr;
+std::atomic<bool>     g_installed{false};
+std::atomic<bool>     g_pausedByUs{false};
+
+// Virtual SessionClock pause-offset state (shared across Client & Server clock instances)
+struct SessionClockSlot {
+    uintptr_t ptr         = 0;
+    double    lastRaw     = 0.0;
+    double    lastOut     = 0.0;
+    double    frozenVal   = 0.0;
+    uint64_t  lastUseSeq  = 0;
+    bool      frozenValid = false;
+};
+
+SRWLOCK           g_clockLock = SRWLOCK_INIT;
+double            g_invQpcFreq = 0.0;
+bool              g_clockPaused = false;
+int64_t           g_pauseStartQpc = 0;
+double            g_totalPausedSec = 0.0;
+uint64_t          g_clockUseSeq = 0;
+SessionClockSlot  g_clockSlots[4]{};
+std::atomic<bool> g_clockNeedsReset{false};
 
 // Audio ref-count tracking (main thread only, always restored symmetrically)
 bool      g_audioPausedRoot = false;
@@ -490,6 +519,15 @@ GateFailReason EvaluatePauseEligibilitySeh(void* mainPtr, PauseGateSnapshot& out
     }
 
     __try {
+        // Always read Client::m_clientState so Main::update can reset the session clock offset
+        // cleanly upon leaving ClientState_Ingame (e.g. returning to Main Menu / level reload).
+        bool inGameOk = false;
+        const uintptr_t clientAddr = *reinterpret_cast<const uintptr_t*>(mainAddr + kOffMainClient);
+        if (IsValidUserPtr(clientAddr)) {
+            outSnap.clientState = *reinterpret_cast<const int32_t*>(clientAddr + kOffClientState);
+            inGameOk = (outSnap.clientState == kClientStateIngame);
+        }
+
         // Fast early-out check 5: Driving Pause Menu singleton active with IsInGarage == false.
         // Keeps per-frame overhead near zero while driving normally or in Hideout.
         const uintptr_t menuRootAddr = *reinterpret_cast<const uintptr_t*>(kGlobalMenuRootWidgetPtr);
@@ -512,14 +550,6 @@ GateFailReason EvaluatePauseEligibilitySeh(void* mainPtr, PauseGateSnapshot& out
         }
 
         outSnap.drivingMenuOpen = true;
-
-        // Check 1: ClientState == ClientState_Ingame (11)
-        bool inGameOk = false;
-        const uintptr_t clientAddr = *reinterpret_cast<const uintptr_t*>(mainAddr + kOffMainClient);
-        if (IsValidUserPtr(clientAddr)) {
-            outSnap.clientState = *reinterpret_cast<const int32_t*>(clientAddr + kOffClientState);
-            inGameOk = (outSnap.clientState == kClientStateIngame);
-        }
 
         // Check 2: Local host authority (Server != nullptr && Server::m_isLoadingLevel == 0)
         // Main::vt[12] (0x14000CB40) returns (m_server == nullptr || [m_server + 0x80] == 0).
@@ -1521,10 +1551,134 @@ void OnPostUISystemUpdate(float realDeltaTime) {
 }
 
 // ============================================================================
-// 4. Main::update Frame-Boundary Synchronization Hook
+// 4. Virtual SessionClock Freeze (0x1404D30B0) & Main::update Sync Hook
 // ============================================================================
 
+void OnSessionClockPaused() noexcept {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+
+    AcquireSRWLockExclusive(&g_clockLock);
+    g_pauseStartQpc = now.QuadPart;
+    g_clockPaused   = true;
+    for (SessionClockSlot& slot : g_clockSlots) {
+        slot.frozenValid = false;
+    }
+    g_clockNeedsReset.store(true, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_clockLock);
+}
+
+void OnSessionClockUnpaused() noexcept {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+
+    AcquireSRWLockExclusive(&g_clockLock);
+    if (g_clockPaused) {
+        if (now.QuadPart > g_pauseStartQpc && g_invQpcFreq > 0.0) {
+            g_totalPausedSec += static_cast<double>(now.QuadPart - g_pauseStartQpc) * g_invQpcFreq;
+        }
+        g_clockPaused = false;
+        for (SessionClockSlot& slot : g_clockSlots) {
+            slot.frozenValid = false;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_clockLock);
+}
+
+void ResetSessionClockOffset() noexcept {
+    if (!g_clockNeedsReset.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    AcquireSRWLockExclusive(&g_clockLock);
+    if (!g_clockPaused) {
+        g_totalPausedSec = 0.0;
+        g_clockUseSeq    = 0;
+        for (SessionClockSlot& slot : g_clockSlots) {
+            slot = {};
+        }
+        g_clockNeedsReset.store(false, std::memory_order_release);
+    }
+    ReleaseSRWLockExclusive(&g_clockLock);
+}
+
+double __fastcall Hooked_GetSessionClockTime(void* clockPtr) {
+    const double rawNow = g_origGetSessionClockTime(clockPtr);
+    const auto   key    = reinterpret_cast<uintptr_t>(clockPtr);
+
+    AcquireSRWLockExclusive(&g_clockLock);
+
+    // Find existing per-clock slot or allocate/LRU-evict one (used only for zero-jitter freeze
+    // and monotonic clamping; BOTH Client and Server share the single global g_totalPausedSec).
+    SessionClockSlot* slot = nullptr;
+    for (SessionClockSlot& candidate : g_clockSlots) {
+        if (candidate.ptr == key) {
+            slot = &candidate;
+            break;
+        }
+    }
+    if (!slot) {
+        slot = &g_clockSlots[0];
+        for (SessionClockSlot& candidate : g_clockSlots) {
+            if (candidate.ptr == 0ULL) {
+                slot = &candidate;
+                break;
+            }
+            if (candidate.lastUseSeq < slot->lastUseSeq) {
+                slot = &candidate;
+            }
+        }
+        *slot = {};
+        slot->ptr     = key;
+        slot->lastRaw = rawNow;
+    } else if (rawNow < slot->lastRaw - 1.0) {
+        // Fresh timer recreated at a reused address
+        slot->lastOut     = 0.0;
+        slot->frozenValid = false;
+    }
+
+    slot->lastRaw    = rawNow;
+    slot->lastUseSeq = ++g_clockUseSeq;
+
+    double outVal = 0.0;
+    if (g_clockPaused) {
+        if (slot->frozenValid) {
+            outVal = slot->frozenVal;
+        } else {
+            double offset = g_totalPausedSec;
+            LARGE_INTEGER now{};
+            QueryPerformanceCounter(&now);
+            if (now.QuadPart > g_pauseStartQpc && g_invQpcFreq > 0.0) {
+                offset += static_cast<double>(now.QuadPart - g_pauseStartQpc) * g_invQpcFreq;
+            }
+            outVal = rawNow - offset;
+            if (outVal < 0.0) {
+                outVal = 0.0;
+            }
+            if (outVal < slot->lastOut) {
+                outVal = slot->lastOut;
+            }
+            slot->frozenVal   = outVal;
+            slot->frozenValid = true;
+            slot->lastOut     = outVal;
+        }
+    } else {
+        outVal = rawNow - g_totalPausedSec;
+        if (outVal < 0.0) {
+            outVal = 0.0;
+        }
+        if (outVal < slot->lastOut) {
+            outVal = slot->lastOut;
+        }
+        slot->lastOut = outVal;
+    }
+
+    ReleaseSRWLockExclusive(&g_clockLock);
+    return outVal;
+}
+
 void EngagePause(void* mainPtr, const PauseGateSnapshot& snap) noexcept {
+    OnSessionClockPaused();
     PauseWorldAudio();
     reinterpret_cast<FnMainSetPaused>(kAddrMainSetPaused)(mainPtr, true);
     engine::SetSimulationPaused(true);
@@ -1540,6 +1694,7 @@ void EngagePause(void* mainPtr, const PauseGateSnapshot& snap) noexcept {
 }
 
 void DisengagePause(void* mainPtr, GateFailReason reason) noexcept {
+    OnSessionClockUnpaused();
     RestoreWorldAudio();
     if (mainPtr != nullptr && IsValidUserPtr(reinterpret_cast<uintptr_t>(mainPtr))) {
         reinterpret_cast<FnMainSetPaused>(kAddrMainSetPaused)(mainPtr, false);
@@ -1570,7 +1725,7 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
         }
     } else if (isPausedByUs) {
         // Detect if Frostbite externally cleared Main::m_isPaused (e.g. level unload path 0x1402811A0)
-        // so our MixManager ref-counts and EngineSettings pause flag never drift out of sync.
+        // so our MixManager ref-counts, session clock, and EngineSettings pause flag never drift.
         bool enginePaused = false;
         if (!ReadMainPausedSeh(mainPtr, enginePaused) || !enginePaused) {
             DisengagePause(mainPtr, GateFailReason::ExternalUnpause);
@@ -1598,6 +1753,12 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
             snap.smMode);
     }
 
+    // Reset accumulated pause clock offset cleanly whenever we are unpaused and outside ClientState_Ingame
+    // (prevents negative times after returning to Main Menu or loading a fresh session).
+    if (!g_pausedByUs.load(std::memory_order_acquire) && snap.clientState != kClientStateIngame) {
+        ResetSessionClockOffset();
+    }
+
     return g_origMainUpdate(mainPtr);
 }
 
@@ -1622,6 +1783,7 @@ void InstallSinglePlayerPauseFix() {
 
     // 1. Verify .pdata RUNTIME_FUNCTION bounds for every non-leaf hooked/invoked function
     if (!VerifyPdataFunctionBounds(kAddrMainUpdate, kAddrMainUpdateEnd) ||
+        !VerifyPdataFunctionBounds(kAddrGetSessionClockTime, kAddrGetSessionClockTimeEnd) ||
         !VerifyPdataFunctionBounds(kAddrMixManagerSetPaused, kAddrMixManagerSetPausedEnd) ||
         !VerifyPdataFunctionBounds(kAddrFlushPending, kAddrFlushPendingEnd) ||
         !VerifyPdataFunctionBounds(kAddrFlushDeferredSeq, kAddrFlushDeferredSeqEnd) ||
@@ -1649,6 +1811,7 @@ void InstallSinglePlayerPauseFix() {
         !VerifyBytes(kAddrMainSetPaused, kSigMainSetPaused, sizeof(kSigMainSetPaused)) ||
         !VerifyBytes(kAddrMainIsPaused, kSigMainIsPaused, sizeof(kSigMainIsPaused)) ||
         !VerifyBytes(kAddrMainIsServerReady, kSigMainIsServerReady, sizeof(kSigMainIsServerReady)) ||
+        !VerifyBytes(kAddrGetSessionClockTime, kSigGetSessionClockTime, sizeof(kSigGetSessionClockTime)) ||
         !VerifyBytes(kAddrSoundSysSetPaused, kSigSoundSysSetPaused, sizeof(kSigSoundSysSetPaused)) ||
         !VerifyBytes(kAddrMixManagerSetPaused, kSigMixManagerSetPaused, sizeof(kSigMixManagerSetPaused)) ||
         !VerifyBytes(kAddrMutexLock, kSigMutexLock, sizeof(kSigMutexLock)) ||
@@ -1675,13 +1838,45 @@ void InstallSinglePlayerPauseFix() {
         return;
     }
 
-    // 3. Install MinHook detour on Main::update (0x14000C380)
+    LARGE_INTEGER qpcFreq{};
+    if (!QueryPerformanceFrequency(&qpcFreq) || qpcFreq.QuadPart <= 0) {
+        g_installed.store(false, std::memory_order_release);
+        log::Error("SinglePlayerPauseFix: QueryPerformanceFrequency failed; aborting install.");
+        return;
+    }
+    g_invQpcFreq = 1.0 / static_cast<double>(qpcFreq.QuadPart);
+
+    // 3. Install MinHook detours on SessionClock::getTime (0x1404D30B0) & Main::update (0x14000C380)
+    void* origGetSessionClock = nullptr;
+    const MH_STATUS createClockStatus = MH_CreateHook(
+        reinterpret_cast<LPVOID>(kAddrGetSessionClockTime),
+        reinterpret_cast<LPVOID>(&Hooked_GetSessionClockTime),
+        &origGetSessionClock);
+    if (createClockStatus != MH_OK) {
+        g_installed.store(false, std::memory_order_release);
+        log::Error("SinglePlayerPauseFix: MH_CreateHook(SessionClock::getTime) failed (%d).", static_cast<int>(createClockStatus));
+        return;
+    }
+    g_origGetSessionClockTime = reinterpret_cast<FnGetSessionClockTime>(origGetSessionClock);
+
+    const MH_STATUS enableClockStatus = MH_EnableHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
+    if (enableClockStatus != MH_OK) {
+        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
+        g_origGetSessionClockTime = nullptr;
+        g_installed.store(false, std::memory_order_release);
+        log::Error("SinglePlayerPauseFix: MH_EnableHook(SessionClock::getTime) failed (%d).", static_cast<int>(enableClockStatus));
+        return;
+    }
+
     void* origMainUpdate = nullptr;
     const MH_STATUS createStatus = MH_CreateHook(
         reinterpret_cast<LPVOID>(kAddrMainUpdate),
         reinterpret_cast<LPVOID>(&Hooked_MainUpdate),
         &origMainUpdate);
     if (createStatus != MH_OK) {
+        MH_DisableHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
+        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
+        g_origGetSessionClockTime = nullptr;
         g_installed.store(false, std::memory_order_release);
         log::Error("SinglePlayerPauseFix: MH_CreateHook(Main::update) failed (%d).", static_cast<int>(createStatus));
         return;
@@ -1691,7 +1886,10 @@ void InstallSinglePlayerPauseFix() {
     const MH_STATUS enableStatus = MH_EnableHook(reinterpret_cast<LPVOID>(kAddrMainUpdate));
     if (enableStatus != MH_OK) {
         MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrMainUpdate));
-        g_origMainUpdate = nullptr;
+        MH_DisableHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
+        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
+        g_origMainUpdate          = nullptr;
+        g_origGetSessionClockTime = nullptr;
         g_installed.store(false, std::memory_order_release);
         log::Error("SinglePlayerPauseFix: MH_EnableHook(Main::update) failed (%d).", static_cast<int>(enableStatus));
         return;
@@ -1714,6 +1912,10 @@ void ShutdownSinglePlayerPauseFix() {
     MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrMainUpdate));
     g_origMainUpdate = nullptr;
 
+    MH_DisableHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
+    MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
+    g_origGetSessionClockTime = nullptr;
+
     if (g_pausedByUs.load(std::memory_order_acquire) || g_audioPausedRoot) {
         uintptr_t mainAddr = 0;
         ReadPtrSeh(kGlobalMainPtr, mainAddr);
@@ -1721,8 +1923,10 @@ void ShutdownSinglePlayerPauseFix() {
             IsValidUserPtr(mainAddr) ? reinterpret_cast<void*>(mainAddr) : nullptr,
             GateFailReason::Shutdown);
     } else {
+        OnSessionClockUnpaused();
         engine::SetSimulationPaused(false);
     }
+    ResetSessionClockOffset();
 }
 
 } // namespace ru::gameplay
