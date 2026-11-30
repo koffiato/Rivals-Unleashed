@@ -95,10 +95,17 @@ constexpr uintptr_t kGlobalClientSeqUpdaters  = 0x141CF5370ULL; // void*[9] (Upd
 constexpr uintptr_t kGlobalClientDelayUpdater = 0x141CF1810ULL; // DelayEntity Client updater*
 constexpr uintptr_t kGlobalClientIntDeltaUpd  = 0x141DAB1C0ULL; // IntegerDeltaEntity Client updater*
 constexpr uintptr_t kGlobalClientDeltaUpd     = 0x141DAB1B0ULL; // DeltaEntity Client updater*
-constexpr uintptr_t kGlobalLetterBoxUpdater   = 0x141D8B898ULL; // LetterBoxUpdater*
+constexpr uintptr_t kGlobalLetterBoxUpdater   = 0x141D8B898ULL; // LetterBoxUpdater* (Pass 1)
+constexpr uintptr_t kGlobalUiPoiProviderUpd   = 0x141D9EB00ULL; // ClientUIPointOfInterestProviderEntity updater* (Pass 2)
+constexpr uintptr_t kGlobalUiCollectiblePoiUpd = 0x141D9EB10ULL; // ClientUISelectedCollectibleDecoratorPointOfInterestProviderEntity updater* (Pass 2)
+constexpr uintptr_t kGlobalUiEventPoiUpd      = 0x141D9EB20ULL; // ClientUISelectedEventDecoratorPointOfInterestProviderEntity updater* (Pass 2)
+constexpr uintptr_t kGlobalRemotePadStatusUpd = 0x141D90E68ULL; // RemotePadStatusEntity updater* (Pass 2)
+constexpr uintptr_t kGlobalUiEntityManagerUpd = 0x141D95410ULL; // ClientUIEntityManagerEntity updater* (Pass 2)
 
 constexpr uintptr_t kAddrFlushPending         = 0x14024B430ULL; // EntityUpdaterBase::flushPending(updater*)
 constexpr uintptr_t kAddrFlushPendingEnd      = 0x14024B4F4ULL;
+constexpr uintptr_t kAddrFlushDeferredSeq     = 0x14023D170ULL; // SequenceEntityUpdater::flushDeferredCmds(updater*)
+constexpr uintptr_t kAddrFlushDeferredSeqEnd  = 0x14023D1A3ULL;
 constexpr uintptr_t kAddrSeqUpdateSingle      = 0x140241120ULL; // SequenceEntity::updateSingle(seq*, float targetTime, float curTime, bool flag)
 constexpr uintptr_t kAddrSeqUpdateSingleEnd   = 0x140241421ULL;
 constexpr uintptr_t kAddrDelayUpdater         = 0x140225A20ULL; // DelayEntity updater (verified for signature/bounds)
@@ -118,6 +125,16 @@ constexpr uintptr_t kAddrPropNotify           = 0x140150CB0ULL; // void PropNoti
 constexpr uintptr_t kAddrPropNotifyEnd        = 0x140150E4CULL;
 constexpr uintptr_t kAddrLetterBoxUpdate      = 0x1407E7BC0ULL; // LetterBoxUpdater::update(updater*, UpdateInfo*)
 constexpr uintptr_t kAddrLetterBoxUpdateEnd   = 0x1407E7BE9ULL;
+constexpr uintptr_t kAddrUiPoiProviderUpdate  = 0x1409E2300ULL; // ClientUIPointOfInterestProviderEntity::update
+constexpr uintptr_t kAddrUiPoiProviderEnd     = 0x1409E2348ULL;
+constexpr uintptr_t kAddrUiCollectiblePoiUpdate = 0x1409E2420ULL; // ClientUISelectedCollectibleDecoratorPointOfInterestProviderEntity::update
+constexpr uintptr_t kAddrUiCollectiblePoiEnd  = 0x1409E2479ULL;
+constexpr uintptr_t kAddrUiEventPoiUpdate     = 0x1409E2500ULL; // ClientUISelectedEventDecoratorPointOfInterestProviderEntity::update
+constexpr uintptr_t kAddrUiEventPoiEnd        = 0x1409E2559ULL;
+constexpr uintptr_t kAddrRemotePadStatusUpdate = 0x1408BA420ULL; // RemotePadStatusEntity::update
+constexpr uintptr_t kAddrRemotePadStatusEnd   = 0x1408BA45CULL;
+constexpr uintptr_t kAddrUiEntityManagerUpdate = 0x14092BDB0ULL; // ClientUIEntityManagerEntity::update
+constexpr uintptr_t kAddrUiEntityManagerEnd   = 0x14092BDD9ULL;
 
 constexpr uintptr_t kTypeInfoInt32            = 0x141F2F328ULL;
 constexpr uintptr_t kTypeInfoFloat32          = 0x141F2F2A8ULL;
@@ -135,10 +152,13 @@ constexpr size_t    kOffDeltaInitialized      = 0x34ULL;        // uint8 initial
 constexpr size_t    kOffDeltaOutProp          = 0x38ULL;        // void* output property handle
 
 constexpr size_t    kOffBusFlags              = 0x14ULL;        // (flags >> 26) & 3 == bus kind
-constexpr size_t    kOffBusParent             = 0x08ULL;        // kind == 2 parent bus
-constexpr size_t    kOffBusDataDefault        = 0x20ULL;        // kind == 0/3 EntityBusData*
-constexpr size_t    kOffBusDataKind1          = 0x58ULL;        // kind == 1 tagged EntityBusData*
+constexpr size_t    kOffBusParent             = 0x08ULL;        // parent EntityBus*
+constexpr size_t    kOffBusDataDefault        = 0x20ULL;        // kind == 0 EntityBusData*
+constexpr size_t    kOffBusExposedObj         = 0x40ULL;        // kind == 1 FullEntityBus -> DataBus::m_exposedObject (ReferenceObjectData*)
+constexpr size_t    kOffRefObjBlueprint       = 0x18ULL;        // ReferenceObjectData::Blueprint (Blueprint*)
 constexpr size_t    kOffAssetName             = 0x10ULL;        // Asset::Name (const char*)
+constexpr uintptr_t kBlueprintVtableMin       = 0x1413AA000ULL; // .rdata vtable lower bound
+constexpr uintptr_t kBlueprintVtableMax       = 0x141D00000ULL; // .rdata vtable upper bound
 
 // Verified unpacked prologue byte signatures
 constexpr uint8_t kSigMainUpdate[16] = {
@@ -164,6 +184,10 @@ constexpr uint8_t kSigMutexUnlock[7] = {0x48, 0xFF, 0x25, 0x19, 0x59, 0x24, 0x01
 constexpr uint8_t kSigFlushPending[16] = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
     0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48,
+};
+constexpr uint8_t kSigFlushDeferredSeq[16] = {
+    0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74,
+    0x24, 0x20, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x40,
 };
 constexpr uint8_t kSigSeqUpdateSingle[16] = {
     0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41,
@@ -204,6 +228,26 @@ constexpr uint8_t kSigPropNotify[16] = {
 constexpr uint8_t kSigLetterBoxUpdate[16] = {
     0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x57, 0x41,
     0x56, 0x48, 0x83, 0xEC, 0x40, 0x4C, 0x8B, 0xF2,
+};
+constexpr uint8_t kSigUiPoiProviderUpdate[16] = {
+    0x40, 0x53, 0x57, 0x41, 0x56, 0x48, 0x83, 0xEC,
+    0x50, 0x48, 0x8B, 0xDA, 0x48, 0x8B, 0xF9, 0xE8,
+};
+constexpr uint8_t kSigUiCollectiblePoiUpdate[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74,
+    0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x0F,
+};
+constexpr uint8_t kSigUiEventPoiUpdate[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74,
+    0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x0F,
+};
+constexpr uint8_t kSigRemotePadStatusUpdate[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+    0xEC, 0x20, 0x48, 0x8B, 0xF9, 0xE8, 0xFE, 0x0F,
+};
+constexpr uint8_t kSigUiEntityManagerUpdate[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x6C,
+    0x24, 0x20, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x20,
 };
 
 // Audio MixGroup exclusions (all direct siblings under "[1] All" — zero parent/child overlap):
@@ -839,6 +883,18 @@ void RestoreWorldAudio() noexcept {
 // 3. Selective UI-Menu Schematic Entity Pumping (Runs on realDeltaTime)
 // ============================================================================
 
+bool MatchesAllowedUiPrefix(const char* assetName) noexcept {
+    if (!IsValidUserPtr(reinterpret_cast<uintptr_t>(assetName))) {
+        return false;
+    }
+    for (const char* prefix : kAllowedUiBusPrefixes) {
+        if (AsciiStartsWithIgnoreCase(assetName, prefix)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool IsUiMenuEntitySeh(uintptr_t entityAddr) noexcept {
     if (!IsValidUserPtr(entityAddr)) {
         return false;
@@ -846,51 +902,49 @@ bool IsUiMenuEntitySeh(uintptr_t entityAddr) noexcept {
 
     __try {
         uintptr_t busAddr = *reinterpret_cast<const uintptr_t*>(entityAddr + kOffEntityBus);
-        uintptr_t busData = 0;
 
-        for (int hop = 0; hop < 16; ++hop) {
-            if (!IsValidUserPtr(busAddr)) {
-                return false;
-            }
+        // Walk the full EntityBus parent chain (up to 16 hops) checking EVERY hop so nested
+        // UI prefabs (e.g. UI/EaseOutAnimation, Audio/Prefabs/FloatDelta, GenericSpeedwallTemplate)
+        // match via their UI/Menu/* ancestor while world/vehicle entities never match.
+        for (int hop = 0; hop < 16 && IsValidUserPtr(busAddr); ++hop) {
             const uint32_t flags = *reinterpret_cast<const uint32_t*>(busAddr + kOffBusFlags);
             const uint32_t kind  = (flags >> 26u) & 3u;
-            if (kind == 2u) {
-                busAddr = *reinterpret_cast<const uintptr_t*>(busAddr + kOffBusParent);
-                continue;
-            }
+
             if (kind == 1u) {
-                const uintptr_t tagged = *reinterpret_cast<const uintptr_t*>(busAddr + kOffBusDataKind1);
-                if (tagged == 0ULL) {
-                    return false;
-                }
-                if ((tagged & 1ULL) == 0ULL) {
-                    if (!IsValidUserPtr(tagged)) {
-                        return false;
+                // FullEntityBus: DataBus::m_exposedObject sits at bus + 0x40 -> Blueprint* at +0x18 -> Asset::Name at +0x10
+                const uintptr_t refObj = *reinterpret_cast<const uintptr_t*>(busAddr + kOffBusExposedObj);
+                if (IsValidUserPtr(refObj)) {
+                    const uintptr_t bp = *reinterpret_cast<const uintptr_t*>(refObj + kOffRefObjBlueprint);
+                    if (IsValidUserPtr(bp)) {
+                        const uintptr_t bpVt = *reinterpret_cast<const uintptr_t*>(bp);
+                        if (bpVt >= kBlueprintVtableMin && bpVt < kBlueprintVtableMax) {
+                            const char* assetName = *reinterpret_cast<const char* const*>(bp + kOffAssetName);
+                            if (MatchesAllowedUiPrefix(assetName)) {
+                                return true;
+                            }
+                        }
                     }
-                    busData = *reinterpret_cast<const uintptr_t*>(tagged + 0x10ULL);
-                } else {
-                    busData = tagged & ~1ULL;
                 }
-            } else {
-                busData = *reinterpret_cast<const uintptr_t*>(busAddr + kOffBusDataDefault);
+            } else if (kind == 0u) {
+                const uintptr_t busData = *reinterpret_cast<const uintptr_t*>(busAddr + kOffBusDataDefault);
+                if (IsValidUserPtr(busData)) {
+                    const uintptr_t bpVt = *reinterpret_cast<const uintptr_t*>(busData);
+                    if (bpVt >= kBlueprintVtableMin && bpVt < kBlueprintVtableMax) {
+                        const char* assetName = *reinterpret_cast<const char* const*>(busData + kOffAssetName);
+                        if (MatchesAllowedUiPrefix(assetName)) {
+                            return true;
+                        }
+                    }
+                }
             }
-            break;
-        }
 
-        if (!IsValidUserPtr(busData)) {
-            return false;
-        }
-
-        const char* assetName = *reinterpret_cast<const char* const*>(busData + kOffAssetName);
-        if (!IsValidUserPtr(reinterpret_cast<uintptr_t>(assetName))) {
-            return false;
-        }
-
-        for (const char* prefix : kAllowedUiBusPrefixes) {
-            if (AsciiStartsWithIgnoreCase(assetName, prefix)) {
-                return true;
+            const uintptr_t parentBus = *reinterpret_cast<const uintptr_t*>(busAddr + kOffBusParent);
+            if (parentBus == busAddr) {
+                break;
             }
+            busAddr = parentBus;
         }
+
         return false;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -1005,11 +1059,12 @@ void SnapshotUiEntitiesFromUpdater(
 
 // 3.1 SequenceEntity (Client updaters for UpdatePass 0..8 @ 0x141CF5370)
 void PumpSequenceEntities(float dt) {
-    auto flushPending    = reinterpret_cast<FnFlushPending>(kAddrFlushPending);
-    auto seqUpdateSingle = reinterpret_cast<FnSeqUpdateSingle>(kAddrSeqUpdateSingle);
+    auto flushPending     = reinterpret_cast<FnFlushPending>(kAddrFlushPending);
+    auto flushDeferredSeq = reinterpret_cast<FnFlushPending>(kAddrFlushDeferredSeq);
+    auto seqUpdateSingle  = reinterpret_cast<FnSeqUpdateSingle>(kAddrSeqUpdateSingle);
 
     std::vector<uintptr_t> targets;
-    targets.reserve(32);
+    targets.reserve(64);
 
     for (size_t pass = 0; pass < 9u; ++pass) {
         uintptr_t updaterAddr = 0;
@@ -1018,16 +1073,21 @@ void PumpSequenceEntities(float dt) {
             continue;
         }
 
-        flushPending(reinterpret_cast<void*>(updaterAddr));
+        auto* updater = reinterpret_cast<void*>(updaterAddr);
+        flushPending(updater);
+        flushDeferredSeq(updater);
         SnapshotUiEntitiesFromUpdater(updaterAddr, /*requireSeqPlaying=*/true, targets);
 
         for (uintptr_t seqAddr : targets) {
-            flushPending(reinterpret_cast<void*>(updaterAddr));
+            flushPending(updater);
+            flushDeferredSeq(updater);
             if (!IsEntityPresentInUpdaterSeh(updaterAddr, seqAddr) || !IsSequencePlayingSeh(seqAddr)) {
                 continue;
             }
             seqUpdateSingle(reinterpret_cast<void*>(seqAddr), dt, 0.0f, true);
         }
+
+        flushDeferredSeq(updater);
     }
 }
 
@@ -1393,8 +1453,8 @@ void PumpDeltaEntities() {
     }
 }
 
-// 3.5 LetterBoxUpdater (singleton @ *0x141D8B898, vt[+0x10] == 0x1407E7BC0)
-bool VerifyLetterBoxUpdaterSeh(uintptr_t updaterAddr) noexcept {
+// 3.5 Purely-UI Singleton Updaters (LetterBox Pass 1 + 5 UI Pass 2 updaters)
+bool VerifySingletonUpdaterSeh(uintptr_t updaterAddr, uintptr_t expectedFnAddr) noexcept {
     if (!IsValidUserPtr(updaterAddr)) {
         return false;
     }
@@ -1403,21 +1463,24 @@ bool VerifyLetterBoxUpdaterSeh(uintptr_t updaterAddr) noexcept {
         if (!IsValidUserPtr(vt)) {
             return false;
         }
-        return *reinterpret_cast<const uintptr_t*>(vt + 0x10ULL) == kAddrLetterBoxUpdate;
+        return *reinterpret_cast<const uintptr_t*>(vt + 0x10ULL) == expectedFnAddr;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
 }
 
-void PumpLetterBoxUpdater(float dt) {
+void PumpSingletonUpdater(uintptr_t globalPtrAddr, uintptr_t expectedFnAddr, uint32_t updatePass, float dt) {
     uintptr_t updaterAddr = 0;
-    if (!ReadPtrSeh(kGlobalLetterBoxUpdater, updaterAddr) || !VerifyLetterBoxUpdaterSeh(updaterAddr)) {
+    if (!ReadPtrSeh(globalPtrAddr, updaterAddr) || !VerifySingletonUpdaterSeh(updaterAddr, expectedFnAddr)) {
         return;
     }
 
     alignas(16) uint8_t updateInfo[64]{};
+    const uint32_t tickCount = 1u;
+    std::memcpy(updateInfo + 0x00, &updatePass, sizeof(updatePass));
     std::memcpy(updateInfo + 0x08, &dt, sizeof(dt));
-    reinterpret_cast<FnUpdaterUpdate>(kAddrLetterBoxUpdate)(
+    std::memcpy(updateInfo + 0x10, &tickCount, sizeof(tickCount));
+    reinterpret_cast<FnUpdaterUpdate>(expectedFnAddr)(
         reinterpret_cast<void*>(updaterAddr),
         updateInfo);
 }
@@ -1438,11 +1501,21 @@ void OnPostUISystemUpdate(float realDeltaTime) {
     t_inPump = true;
 
     const float dt = fb::clamp(realDeltaTime, 0.0f, 0.05f);
-    PumpSequenceEntities(dt);
+
+    // Pump Delay/Delta entities BEFORE SequenceEntity so Start/Stop commands queued by
+    // DelayEntity or IntegerDeltaEntity are flushed and ticked on the exact same frame.
     PumpDelayEntities(dt);
     PumpIntegerDeltaEntities();
     PumpDeltaEntities();
-    PumpLetterBoxUpdater(dt);
+    PumpSequenceEntities(dt);
+
+    // Purely-UI Pass 1 (LetterBox) & Pass 2 (Map POIs, Gamepad status, dirty UI widget flush)
+    PumpSingletonUpdater(kGlobalLetterBoxUpdater, kAddrLetterBoxUpdate, 1u, dt);
+    PumpSingletonUpdater(kGlobalUiPoiProviderUpd, kAddrUiPoiProviderUpdate, 2u, dt);
+    PumpSingletonUpdater(kGlobalUiCollectiblePoiUpd, kAddrUiCollectiblePoiUpdate, 2u, dt);
+    PumpSingletonUpdater(kGlobalUiEventPoiUpd, kAddrUiEventPoiUpdate, 2u, dt);
+    PumpSingletonUpdater(kGlobalRemotePadStatusUpd, kAddrRemotePadStatusUpdate, 2u, dt);
+    PumpSingletonUpdater(kGlobalUiEntityManagerUpd, kAddrUiEntityManagerUpdate, 2u, dt);
 
     t_inPump = false;
 }
@@ -1551,6 +1624,7 @@ void InstallSinglePlayerPauseFix() {
     if (!VerifyPdataFunctionBounds(kAddrMainUpdate, kAddrMainUpdateEnd) ||
         !VerifyPdataFunctionBounds(kAddrMixManagerSetPaused, kAddrMixManagerSetPausedEnd) ||
         !VerifyPdataFunctionBounds(kAddrFlushPending, kAddrFlushPendingEnd) ||
+        !VerifyPdataFunctionBounds(kAddrFlushDeferredSeq, kAddrFlushDeferredSeqEnd) ||
         !VerifyPdataFunctionBounds(kAddrSeqUpdateSingle, kAddrSeqUpdateSingleEnd) ||
         !VerifyPdataFunctionBounds(kAddrDelayUpdater, kAddrDelayUpdaterEnd) ||
         !VerifyPdataFunctionBounds(kAddrBusFireEvent, kAddrBusFireEventEnd) ||
@@ -1559,7 +1633,12 @@ void InstallSinglePlayerPauseFix() {
         !VerifyPdataFunctionBounds(kAddrIntDeltaGetProp, kAddrIntDeltaGetPropEnd) ||
         !VerifyPdataFunctionBounds(kAddrFloatDeltaGetProp, kAddrFloatDeltaGetPropEnd) ||
         !VerifyPdataFunctionBounds(kAddrPropNotify, kAddrPropNotifyEnd) ||
-        !VerifyPdataFunctionBounds(kAddrLetterBoxUpdate, kAddrLetterBoxUpdateEnd)) {
+        !VerifyPdataFunctionBounds(kAddrLetterBoxUpdate, kAddrLetterBoxUpdateEnd) ||
+        !VerifyPdataFunctionBounds(kAddrUiPoiProviderUpdate, kAddrUiPoiProviderEnd) ||
+        !VerifyPdataFunctionBounds(kAddrUiCollectiblePoiUpdate, kAddrUiCollectiblePoiEnd) ||
+        !VerifyPdataFunctionBounds(kAddrUiEventPoiUpdate, kAddrUiEventPoiEnd) ||
+        !VerifyPdataFunctionBounds(kAddrRemotePadStatusUpdate, kAddrRemotePadStatusEnd) ||
+        !VerifyPdataFunctionBounds(kAddrUiEntityManagerUpdate, kAddrUiEntityManagerEnd)) {
         g_installed.store(false, std::memory_order_release);
         log::Warn("SinglePlayerPauseFix: .pdata RUNTIME_FUNCTION bounds mismatch; aborting install.");
         return;
@@ -1575,6 +1654,7 @@ void InstallSinglePlayerPauseFix() {
         !VerifyBytes(kAddrMutexLock, kSigMutexLock, sizeof(kSigMutexLock)) ||
         !VerifyBytes(kAddrMutexUnlock, kSigMutexUnlock, sizeof(kSigMutexUnlock)) ||
         !VerifyBytes(kAddrFlushPending, kSigFlushPending, sizeof(kSigFlushPending)) ||
+        !VerifyBytes(kAddrFlushDeferredSeq, kSigFlushDeferredSeq, sizeof(kSigFlushDeferredSeq)) ||
         !VerifyBytes(kAddrSeqUpdateSingle, kSigSeqUpdateSingle, sizeof(kSigSeqUpdateSingle)) ||
         !VerifyBytes(kAddrDelayUpdater, kSigDelayUpdater, sizeof(kSigDelayUpdater)) ||
         !VerifyBytes(kAddrBusFireEvent, kSigBusFireEvent, sizeof(kSigBusFireEvent)) ||
@@ -1584,7 +1664,12 @@ void InstallSinglePlayerPauseFix() {
         !VerifyBytes(kAddrFloatDeltaGetProp, kSigFloatDeltaGetProp, sizeof(kSigFloatDeltaGetProp)) ||
         !VerifyBytes(kAddrPropGetPtr, kSigPropGetPtr, sizeof(kSigPropGetPtr)) ||
         !VerifyBytes(kAddrPropNotify, kSigPropNotify, sizeof(kSigPropNotify)) ||
-        !VerifyBytes(kAddrLetterBoxUpdate, kSigLetterBoxUpdate, sizeof(kSigLetterBoxUpdate))) {
+        !VerifyBytes(kAddrLetterBoxUpdate, kSigLetterBoxUpdate, sizeof(kSigLetterBoxUpdate)) ||
+        !VerifyBytes(kAddrUiPoiProviderUpdate, kSigUiPoiProviderUpdate, sizeof(kSigUiPoiProviderUpdate)) ||
+        !VerifyBytes(kAddrUiCollectiblePoiUpdate, kSigUiCollectiblePoiUpdate, sizeof(kSigUiCollectiblePoiUpdate)) ||
+        !VerifyBytes(kAddrUiEventPoiUpdate, kSigUiEventPoiUpdate, sizeof(kSigUiEventPoiUpdate)) ||
+        !VerifyBytes(kAddrRemotePadStatusUpdate, kSigRemotePadStatusUpdate, sizeof(kSigRemotePadStatusUpdate)) ||
+        !VerifyBytes(kAddrUiEntityManagerUpdate, kSigUiEntityManagerUpdate, sizeof(kSigUiEntityManagerUpdate))) {
         g_installed.store(false, std::memory_order_release);
         log::Warn("SinglePlayerPauseFix: Function prologue byte signature mismatch; aborting install.");
         return;
