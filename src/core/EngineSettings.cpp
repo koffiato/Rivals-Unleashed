@@ -67,6 +67,16 @@ constexpr uintptr_t kAddrSettingsManagerApplyEnd       = 0x14016ED71ULL;
 constexpr uintptr_t kAddrConsoleFlushCommands          = 0x140141E20ULL;
 constexpr uintptr_t kAddrConsoleFlushCommandsEnd       = 0x140141EE2ULL;
 
+// Verified RacingFeatures post-tonemap AR road overlay pass (.pdata + prologue):
+// - 0x1406A3980..0x1406A39F6: RacingFeatures::drawAROverlays (called from WorldRenderer::drawView @ 0x1406E2714
+//   after resampling into the unscaled output RenderTarget [wrView+0x329C0] with viewport [wrView+0x329D0]).
+//   Vanilla RacingFeatures::ctor (0x1406984EF..0x1406984FB) mistakenly copied the ResolutionScale-multiplied
+//   G-Buffer viewport [rf+0x40] into [rf+0x50], causing drawJumpArcs (0x1406A4528), drawJunctionDirections
+//   (0x1406A4A7C / 0x1406A4D18), and drawStartRegions (0x1406A5E8D -> startRegionVolume 0x1406A57F0) to bind
+//   a scaled RSSetViewports (0x14060A25F) against an unscaled RenderTarget & cb2[1] screenSize (0x140609A90).
+constexpr uintptr_t kAddrRacingFeaturesDrawArOverlays    = 0x1406A3980ULL;
+constexpr uintptr_t kAddrRacingFeaturesDrawArOverlaysEnd = 0x1406A39F6ULL;
+
 // Verified VisualTerrain / TerrainTextureTree addresses in NFS14.exe v1.4.0.0 x64:
 // - 0x14063F829 (6B `2B B3 50 02 00 00` = `sub esi, [rbx+0x250]`), mid-hook @ 0x14063F82F
 // - 0x1406418CD (7B `44 2B AF 50 02 00 00` = `sub r13d, [rdi+0x250]`), mid-hook @ 0x1406418D4
@@ -231,27 +241,40 @@ struct EntityEventView {
 };
 static_assert(offsetof(EntityEventView, eventId) == 0x08, "Wrong EntityEventView::eventId offset!");
 
-using FnGetMainArgs               = int(__cdecl*)(int*, char***, char***, int, void*);
-using FnInitTerm                  = void(__cdecl*)(void*, void*);
-using FnGetCommandLineA           = LPSTR(WINAPI*)();
-using FnGetContainer              = void*(__fastcall*)(uintptr_t settingsMgr, const fb::TypeInfo* typeInfo);
-using FnEntityEvent               = void(__fastcall*)(void* self, const EntityEventView* ev);
-using FnGetOnlineManager          = void*(__fastcall*)();
-using FnOnlineManagerOnSkipSignIn = void(__fastcall*)(void* onlineMgr);
-using FnEntityFireEvent           = void(__fastcall*)(void* self, void* entityBus, const void* data, uint32_t eventId);
-using FnSpawnerOnAiSpawnFailed    = void(__fastcall*)(void* spawner);
-using FnSpawnerOnAiSpawnSucceeded = void(__fastcall*)(void* spawner, void* spawnedAiVec);
-using FnSpawnerListenerSpawnHook  = bool(__fastcall*)(void* listener, void* pendingPlayersSet, void* leaderPlayer);
-using FnRaceGameModeInit          = void(__fastcall*)(void* raceGameMode, void* launchInfo);
-using FnStateMachineGetCurrent    = uintptr_t(__fastcall*)(uintptr_t stateMachineAddr);
-using FnStateMachineTransition    = void(__fastcall*)(uintptr_t stateMachineAddr, uintptr_t targetStateAddr);
-using FnGetWorldSimTime           = double*(__fastcall*)(uintptr_t worldAddr, double* outSimSeconds);
+// Frostbite 3 16-byte ShaderViewport ("shaderState/viewport", verified @ 0x14060A1F2..0x14060A254):
+struct FrostbiteShaderViewport {
+    uint16_t x;      // +0x00
+    uint16_t y;      // +0x02
+    uint16_t width;  // +0x04
+    uint16_t height; // +0x06
+    float    minZ;   // +0x08
+    float    maxZ;   // +0x0C
+};
+static_assert(sizeof(FrostbiteShaderViewport) == 0x10, "Wrong FrostbiteShaderViewport size!");
+
+using FnGetMainArgs                   = int(__cdecl*)(int*, char***, char***, int, void*);
+using FnInitTerm                      = void(__cdecl*)(void*, void*);
+using FnGetCommandLineA               = LPSTR(WINAPI*)();
+using FnGetContainer                  = void*(__fastcall*)(uintptr_t settingsMgr, const fb::TypeInfo* typeInfo);
+using FnEntityEvent                   = void(__fastcall*)(void* self, const EntityEventView* ev);
+using FnGetOnlineManager              = void*(__fastcall*)();
+using FnOnlineManagerOnSkipSignIn     = void(__fastcall*)(void* onlineMgr);
+using FnEntityFireEvent               = void(__fastcall*)(void* self, void* entityBus, const void* data, uint32_t eventId);
+using FnSpawnerOnAiSpawnFailed        = void(__fastcall*)(void* spawner);
+using FnSpawnerOnAiSpawnSucceeded     = void(__fastcall*)(void* spawner, void* spawnedAiVec);
+using FnSpawnerListenerSpawnHook      = bool(__fastcall*)(void* listener, void* pendingPlayersSet, void* leaderPlayer);
+using FnRaceGameModeInit              = void(__fastcall*)(void* raceGameMode, void* launchInfo);
+using FnStateMachineGetCurrent        = uintptr_t(__fastcall*)(uintptr_t stateMachineAddr);
+using FnStateMachineTransition        = void(__fastcall*)(uintptr_t stateMachineAddr, uintptr_t targetStateAddr);
+using FnGetWorldSimTime               = double*(__fastcall*)(uintptr_t worldAddr, double* outSimSeconds);
 // Verified @ 0x140B7A55A (`mov rdx, [rsp+0x58]`) & 0x140B89490 (`mov [rsp+0x10], rdx; ... addsd xmm0, [rsp+0x58]`):
 // fb::Time (8-byte struct wrapping double) is passed by value in RDX, NOT XMM1!
-using FnSpawnerStartCountdown     = void(__fastcall*)(void* spawner, uint64_t simTimeBits);
-using FnLuaOptionSetFlush         = bool(__fastcall*)(void* self);
-using FnSettingsManagerApply      = void(__fastcall*)(void* settingsMgr);
-using FnConsoleFlushCommands      = void(__fastcall*)();
+using FnSpawnerStartCountdown         = void(__fastcall*)(void* spawner, uint64_t simTimeBits);
+using FnLuaOptionSetFlush             = bool(__fastcall*)(void* self);
+using FnSettingsManagerApply          = void(__fastcall*)(void* settingsMgr);
+using FnConsoleFlushCommands          = void(__fastcall*)();
+using FnRenderContextGetViewport      = const FrostbiteShaderViewport*(__fastcall*)(void* renderCtx);
+using FnRacingFeaturesDrawArOverlays  = void(__fastcall*)(void* self, void* renderCtx, uint32_t viewIndex, void* renderView, void* depthTexture);
 
 SRWLOCK g_iatHookLock = SRWLOCK_INIT;
 FnGetMainArgs g_origGetMainArgs         = nullptr;
@@ -278,9 +301,10 @@ FnSpawnerListenerSpawnHook g_origAiWaypointRacerCanSpawn    = nullptr;
 FnSpawnerListenerSpawnHook g_origAiWaypointRacerDoSpawn     = nullptr;
 FnSpawnerListenerSpawnHook g_origAiHpCopCanSpawn            = nullptr;
 FnRaceGameModeInit g_origRaceGameModeInit                   = nullptr;
-FnLuaOptionSetFlush g_origLuaOptionSetFlush                 = nullptr;
-FnSettingsManagerApply g_origSettingsManagerApply           = nullptr;
-FnConsoleFlushCommands g_origConsoleFlushCommands           = nullptr;
+FnLuaOptionSetFlush g_origLuaOptionSetFlush                           = nullptr;
+FnSettingsManagerApply g_origSettingsManagerApply                     = nullptr;
+FnConsoleFlushCommands g_origConsoleFlushCommands                     = nullptr;
+FnRacingFeaturesDrawArOverlays g_origRacingFeaturesDrawArOverlays     = nullptr;
 alignas(16) float g_lastHpFallbackStartPos[4]               = {0.0f, 0.0f, 0.0f, 0.0f};
 
 std::vector<std::string> g_persistedArgStrings;
@@ -2638,6 +2662,108 @@ void InstallLuaOptionSetFlushHooks() {
         static_cast<unsigned long long>(kAddrConsoleFlushCommands));
 }
 
+void SyncRacingFeaturesOverlayViewportSeh(void* racingFeatures, void* renderCtx) noexcept {
+    const auto rfAddr  = reinterpret_cast<uintptr_t>(racingFeatures);
+    const auto ctxAddr = reinterpret_cast<uintptr_t>(renderCtx);
+    if (rfAddr < 0x10000ULL || rfAddr > 0x00007FFFFFFEFFFFULL ||
+        ctxAddr < 0x10000ULL || ctxAddr > 0x00007FFFFFFEFFFFULL) {
+        return;
+    }
+
+    __try {
+        // Verify IRenderContext vtable in .rdata (Dx11RenderContext @ 0x1414E51B0, vt[+0x38] = 0x140666DF0 getViewport,
+        // same virtual call WorldRenderer::drawDecalVolumes uses @ 0x1406D91A0).
+        const uintptr_t ctxVft = *reinterpret_cast<const uintptr_t*>(ctxAddr);
+        if (!mem::IsRangeWithin(ctxVft, 0x40ULL, kRdataStart, kRdataEnd)) {
+            return;
+        }
+        const uintptr_t fnGetVpAddr = *reinterpret_cast<const uintptr_t*>(ctxVft + 0x38ULL);
+        if (!mem::IsRangeWithin(fnGetVpAddr, 1ULL, kExeScanStart, kRdataStart)) {
+            return;
+        }
+
+        const FrostbiteShaderViewport* activeVp =
+            reinterpret_cast<FnRenderContextGetViewport>(fnGetVpAddr)(renderCtx);
+        const auto vpAddr = reinterpret_cast<uintptr_t>(activeVp);
+        if (vpAddr < 0x10000ULL || vpAddr > 0x00007FFFFFFEFFFFULL ||
+            activeVp->width == 0 || activeVp->height == 0) {
+            return;
+        }
+
+        // Keep [RacingFeatures+0x40] untouched for G-Buffer decalRibbon (0x1406A3B4E), and synchronize
+        // [RacingFeatures+0x50] to the unscaled output viewport bound on renderCtx ([wrView+0x329D0]) so
+        // RSSetViewports (0x14060A25F) matches the bound output RenderTarget & cb2[1] screenSize (0x140609A90)
+        // across all ResolutionScale steps (50%..150%).
+        auto* overlayVp = reinterpret_cast<FrostbiteShaderViewport*>(rfAddr + 0x50ULL);
+        if (std::memcmp(overlayVp, activeVp, sizeof(FrostbiteShaderViewport)) != 0) {
+            std::memcpy(overlayVp, activeVp, sizeof(FrostbiteShaderViewport));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void __fastcall Hooked_RacingFeaturesDrawArOverlays(
+    void* self,
+    void* renderCtx,
+    uint32_t viewIndex,
+    void* renderView,
+    void* depthTexture) {
+    SyncRacingFeaturesOverlayViewportSeh(self, renderCtx);
+    if (g_origRacingFeaturesDrawArOverlays) {
+        g_origRacingFeaturesDrawArOverlays(self, renderCtx, viewIndex, renderView, depthTexture);
+    }
+}
+
+void InstallRacingFeaturesOverlayViewportHook() {
+    if (!mem::IsMainExecutableRivalsX64()) {
+        return;
+    }
+
+    const MH_STATUS mhInit = MH_Initialize();
+    if (mhInit != MH_OK && mhInit != MH_ERROR_ALREADY_INITIALIZED) {
+        log::Warn("ResolutionScaleFix: MH_Initialize unavailable (%d); skipping RacingFeatures::drawAROverlays hook.",
+                  static_cast<int>(mhInit));
+        return;
+    }
+
+    // Verified 20-byte prologue at 0x1406A3980..0x1406A3994:
+    //   48 89 5C 24 08  mov [rsp+0x08], rbx
+    //   48 89 6C 24 10  mov [rsp+0x10], rbp
+    //   48 89 74 24 18  mov [rsp+0x18], rsi
+    //   48 89 7C 24 20  mov [rsp+0x20], rdi
+    static constexpr uint8_t kSigRacingFeaturesDrawArOverlays[20] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08,
+        0x48, 0x89, 0x6C, 0x24, 0x10,
+        0x48, 0x89, 0x74, 0x24, 0x18,
+        0x48, 0x89, 0x7C, 0x24, 0x20,
+    };
+
+    if (!VerifyPdataFunctionBounds(kAddrRacingFeaturesDrawArOverlays, kAddrRacingFeaturesDrawArOverlaysEnd) ||
+        !mem::IsMemoryReadable(kAddrRacingFeaturesDrawArOverlays, sizeof(kSigRacingFeaturesDrawArOverlays)) ||
+        std::memcmp(
+            reinterpret_cast<const void*>(kAddrRacingFeaturesDrawArOverlays),
+            kSigRacingFeaturesDrawArOverlays,
+            sizeof(kSigRacingFeaturesDrawArOverlays)) != 0) {
+        log::Warn("ResolutionScaleFix: .pdata or prologue mismatch on RacingFeatures::drawAROverlays (0x%llX); skipping hook.",
+                  static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlays));
+        return;
+    }
+
+    if (MH_CreateHook(
+            reinterpret_cast<LPVOID>(kAddrRacingFeaturesDrawArOverlays),
+            reinterpret_cast<LPVOID>(&Hooked_RacingFeaturesDrawArOverlays),
+            reinterpret_cast<LPVOID*>(&g_origRacingFeaturesDrawArOverlays)) != MH_OK ||
+        MH_EnableHook(reinterpret_cast<LPVOID>(kAddrRacingFeaturesDrawArOverlays)) != MH_OK) {
+        log::Warn("ResolutionScaleFix: failed to hook RacingFeatures::drawAROverlays at 0x%llX.",
+                  static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlays));
+        return;
+    }
+
+    log::Info("ResolutionScaleFix: armed RacingFeatures::drawAROverlays viewport sync hook @ 0x%llX..0x%llX.",
+              static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlays),
+              static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlaysEnd));
+}
+
 } // namespace
 
 void InstallEarlyExecutionContextHook(void (*onEngineReadyCallback)()) {
@@ -2673,6 +2799,7 @@ void InstallSettingsManagerSync() {
 
     InstallVisualTerrainHooks();
     InstallLuaOptionSetFlushHooks();
+    InstallRacingFeaturesOverlayViewportHook();
     InstallStartupPopupBypassHook();
     InstallHotPursuitLauncherFixHook();
 
