@@ -43,13 +43,38 @@ namespace {
 //    - Window focus rumble gate @ 0x1419FBB21
 //    - Local player ClientRaceVehicleEntity* @ [0x141D89B58]
 //    - ClientRaceVehicleEntity::setContinuousRumble @ 0x1407C7D70
-//    - ClientRaceVehicleEntity::onCollisionRumble   @ 0x1407C19D0
+// 4. Trigger haptics port Criterion/Ghost Games' verified Frostbite console
+//    trigger parameters extracted from NeedForSpeedUnbound.exe:
+//    - 4-wheel ground-contact-gated longitudinal slip via RaceVehicle::getWheelLongitudinalSlip
+//      (0x14058D570 -> ClientRaceVehicleComponent +0xF58..+0xFD0), fixing Rivals's rear-only
+//      getLongitudinalSlip (0x14057F990) so front brake lockup (LT), AWD/RWD traction loss (RT),
+//      and mid-air wheel cutoff behave identically to Unbound (0x141A862A1..0x141A8631B).
+//    - XBSXRumbleConfigAsset (`audio/vehicles/shared/xbsx_rumble_config_default` @ 0x2B806280):
+//        LowRumbleFromLongSlipThreshold    (+0x34) = 0.00f
+//        LowRumbleFromLongSlipScale        (+0x38) = 0.075f  [chassis motor reference]
+//        TriggerRumbleOnGearShift          (+0x40) = 0.05f   (50 ms pulse duration)
+//        TriggerRumbleStartPosition        (+0x50) = 0.20f   (20% trigger-pull gate)
+//        HighRumbleFromLongSlipThreshold   (+0x60) = 0.00f
+//        HighRumbleFromLongSlipScale       (+0x70) = 0.120f  (active trigger slip scale)
+//    - PS5RumbleConfigAsset (defaultInstance @ 0x49086808, kept for reference & gearshift target):
+//        TriggerRumbleOnGearShift          (+0x38) = 0.20f   (20% linear actuator force target)
+//        TriggerRumbleFromLongSlipThreshold(+0x40) = 0.00f
+//        TriggerRumbleFromLongSlipScale    (+0x44) = 0.085f
+//    - Gearshift ERM force-matching derivation:
+//        PS5RumbleConfigAsset (+0x38 = 0.20f) targets a linear trigger actuator where force scales
+//        linearly with drive command (F_linear ~ I ~ u), whereas Xbox Impulse Triggers use DC
+//        eccentric rotating mass (ERM) motors whose centrifugal force scales quadratically with
+//        rotational speed / normalized PWM duty (F_ERM = m * r * omega^2 ~ u_ERM^2). Driving an
+//        Xbox trigger motor at 1.0f full blast for 50 ms sounds harsh; equating normalized physical
+//        force (u_ERM^2 = u_linear = 0.20) yields u_ERM = sqrt(0.20) ~= 0.4472136f over 50 ms.
+//    - Lateral cornering/drift scrub, collisions, road surface roughness, and engine/NOS
+//      vibration remain strictly on the 2 chassis motors (matching XBSXRumbleHandler
+//      0x141A85D80 & 0x141A832C0 and PS5RumbleConfigAsset).
 
 constexpr uintptr_t kAddrXInputPadUpdateRumble   = 0x14034D260ULL;
 constexpr uintptr_t kAddrXInputSetStateThunk     = 0x140D0BFE2ULL;
 constexpr uintptr_t kAddrXInputSetStateIatSlot   = 0x1413AB148ULL;
 constexpr uintptr_t kAddrVehicleContinuousRumble = 0x1407C7D70ULL;
-constexpr uintptr_t kAddrVehicleCollisionRumble  = 0x1407C19D0ULL;
 
 constexpr uintptr_t kAddrWindowFocusRumbleFlag   = 0x1419FBB21ULL;
 constexpr uintptr_t kAddrPadRumbleSingletonPtr   = 0x141D037E8ULL;
@@ -63,10 +88,6 @@ constexpr uint8_t kSigXInputPadUpdateRumble[7] = {
 constexpr uint8_t kSigVehicleContinuousRumble[11] = {
     0x48, 0x83, 0xEC, 0x68,                         // sub rsp, 0x68
     0x48, 0x3B, 0x0D, 0xDD, 0x1D, 0x5C, 0x01        // cmp rcx, [0x141D89B58]
-};
-constexpr uint8_t kSigVehicleCollisionRumble[11] = {
-    0x48, 0x83, 0xEC, 0x68,                         // sub rsp, 0x68
-    0x48, 0x3B, 0x0D, 0x7D, 0x81, 0x5C, 0x01        // cmp rcx, [0x141D89B58]
 };
 constexpr uint8_t kSigXInputSetStateThunk[6] = {
     0xFF, 0x25, 0x60, 0xF1, 0x69, 0x00              // jmp qword ptr [0x1413AB148]
@@ -106,10 +127,6 @@ using PfnVehicleContinuousRumble = void(__fastcall*)(
     float surfaceHigh,
     float longitudinalSlip,
     float lateralSlip);
-using PfnVehicleCollisionRumble = void(__fastcall*)(
-    void* vehicleEntity,
-    const float* impactDirVec4,
-    float impactMagnitude);
 
 PfnRoInitialize                 g_pfnRoInitialize                 = nullptr;
 PfnWindowsCreateStringReference g_pfnWindowsCreateStringReference = nullptr;
@@ -118,7 +135,6 @@ PfnRoGetActivationFactory       g_pfnRoGetActivationFactory       = nullptr;
 PfnXInputSetState          g_origXInputSetState          = nullptr;
 PfnXInputPadUpdateRumble   g_origXInputPadUpdateRumble   = nullptr;
 PfnVehicleContinuousRumble g_origVehicleContinuousRumble = nullptr;
-PfnVehicleCollisionRumble  g_origVehicleCollisionRumble  = nullptr;
 
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_wgiReady{false};
@@ -187,40 +203,45 @@ StaticGamepadConnectionHandler g_gamepadRemovedHandler;
 // ============================================================================
 
 struct VehicleTelemetrySnapshot {
-    float forwardSpeed     = 0.0f; // m/s
-    float surfaceLow       = 0.0f; // [0..1]
-    float surfaceHigh      = 0.0f; // [0..1]
-    float longitudinalSlip = 0.0f; // overall slip velocity (m/s, *0.02 in stock)
-    float lateralSlip      = 0.0f; // lateral slip velocity (m/s, *0.01 in stock)
-    float throttle         = 0.0f; // [0..1]
-    float brake            = 0.0f; // [0..1]
-    float rpm              = 0.0f; // engine RPM
-    float gear             = 0.0f; // -1=R, 0=N, 1..8=forward
-    float gearChangeTime   = 0.0f; // >0 while shifting
-    float frontWheelSlip   = 0.0f; // signed average FL/FR longitudinal slip
-    float rearWheelSlip    = 0.0f; // signed average RL/RR longitudinal slip
-    float minWheelSlip     = 0.0f; // most negative wheel slip (brake lockup)
-    float maxWheelSlip     = 0.0f; // most positive wheel slip (burnout/wheelspin)
-    bool boostActive       = false;
+    float frontWheelSlip = 0.0f; // signed ground-gated average FL/FR longitudinal slip (m/s)
+    float rearWheelSlip  = 0.0f; // signed ground-gated average RL/RR longitudinal slip (m/s)
 };
 
 SRWLOCK g_telemetryLock = SRWLOCK_INIT;
 VehicleTelemetrySnapshot g_latestTelemetry{};
-ULONGLONG g_latestTelemetryTick = 0;
-float g_prevGear                = 0.0f;
-ULONGLONG g_gearKickUntilTick   = 0;
-ULONGLONG g_collisionUntilTick  = 0;
-float g_collisionDurationMs     = 1.0f;
-float g_collisionLeftTrig       = 0.0f;
-float g_collisionRightTrig      = 0.0f;
+ULONGLONG g_latestTelemetryTick   = 0;
+float g_prevGear                  = 0.0f;
+bool g_gearShiftPending           = false;
+ULONGLONG g_gearShiftDetectedTick = 0;
+ULONGLONG g_gearShiftUntilTick    = 0;
 
-// All timing windows are sized against vanilla NFS14's 30 Hz simulation & 30 FPS (33.33 ms/frame)
-// default render/input cadence so neither 30 Hz sim sub-stepping nor MaxFps = 30 ever drops pulses:
-constexpr ULONGLONG kTelemetryStaleTimeoutMs = 167ULL; // ~5 ticks @ 30 Hz (avoids 2-frame hitch dropouts)
-constexpr ULONGLONG kGearShiftKickDurationMs = 85ULL;  // ~2.5 frames @ 30 FPS (guarantees >= 2 rumble frames)
-constexpr float     kCollisionMinDurationMs  = 80.0f;  // ~2.4 frames @ 30 FPS (never expires between ticks)
-constexpr float     kCollisionMaxDurationMs  = 220.0f;
-constexpr ULONGLONG kVibDedupKeepaliveMs     = 30ULL;  // < 33.33 ms so 30 FPS updates every frame cleanly
+// Official Frostbite console trigger constants ported from NeedForSpeedUnbound.exe:
+//   XBSXRumbleConfigAsset (`audio/vehicles/shared/xbsx_rumble_config_default` @ 0x2B806280)
+//   PS5RumbleConfigAsset  (defaultInstance @ 0x49086808 — kept in comments for future reference:
+//     TriggerRumbleFromLongSlipThreshold +0x40 = 0.00f,
+//     TriggerRumbleFromLongSlipScale     +0x44 = 0.085f,
+//     TriggerRumbleOnGearShift           +0x38 = 0.200f)
+constexpr float kTriggerRumbleStartPosition         = 0.20f;  // XBSX +0x50: 20% minimum trigger pull gate
+constexpr float kTriggerRumbleFromLongSlipThreshold = 0.00f;  // XBSX +0x60 (PS5 +0x40 = 0.00f)
+constexpr float kTriggerRumbleFromLongSlipScale     = 0.120f; // XBSX +0x70 HighRumbleFromLongSlipScale (PS5 +0x44 = 0.085f)
+
+// Gearshift ERM calculation:
+// PS5RumbleConfigAsset::TriggerRumbleOnGearShift (+0x38 = 0.20f) specifies a 20% mechanical kick
+// for a linear actuator (F ~ u), whereas Xbox Impulse Triggers are DC eccentric rotating mass (ERM)
+// motors whose centrifugal force scales with the square of motor speed / duty (F_ERM = m*r*w^2 ~ u^2).
+// Solving u_ERM^2 = 0.20 gives u_ERM = sqrt(0.20) ~= 0.4472136f (0.4472136^2 = 0.2000000), delivering
+// the exact 20% physical shift kick over XBSXRumbleConfigAsset's 50 ms (+0x40 = 0.05s) window without
+// the harshness of driving the ERM motor at 1.0f full scale.
+constexpr float kTriggerRumbleOnGearShift           = 0.4472136f; // sqrt(0.20f); PS5 linear ref = 0.200f
+
+// Timing constants:
+// - Gearshift duration uses XBSXRumbleConfigAsset +0x40 = 0.05s (50 ms), latched on the first
+//   active input evaluation within 50 ms of shift detection so unlocked framerates get an exact
+//   50 ms pulse while 30 FPS (33.33 ms/frame) always gets 2 full frames without sim-order drops.
+constexpr ULONGLONG kTelemetryStaleTimeoutMs   = 167ULL; // ~5 ticks @ 30 Hz (pause/Hideout/menu cutoff)
+constexpr ULONGLONG kGearShiftPulseDurationMs  = 50ULL;  // XBSX +0x40 = 0.05s (50 ms)
+constexpr ULONGLONG kGearShiftMaxLatchDelayMs  = 50ULL;  // > 1 frame @ 30 FPS (33.33 ms), expires off-throttle shifts
+constexpr ULONGLONG kVibDedupKeepaliveMs       = 30ULL;  // < 33.33 ms so 30 FPS updates every frame cleanly
 
 std::atomic<int64_t> g_qpcFreqCached{0};
 
@@ -260,32 +281,26 @@ __forceinline float SanitizeFinite(float v, float fallback = 0.0f) noexcept {
 // ============================================================================
 
 struct RawVehicleComponentProps {
-    float rpm;
     float gear;
-    float gearChangeTime;
     float throttle;
     float brake;
     float slipFL;
     float slipFR;
     float slipRL;
     float slipRR;
-    float boostDistance;
     bool valid;
 };
 
 // Verified offsets on ClientRaceVehicleEntity (rcx == [0x141D89B58]) and its
 // ClientRaceVehicleComponent ([entity + 0x618]), where each ProxyPropertyWriter<float>
 // stores its live float m_value at propertyOffset + 0x18 (see 0x140822685..0x140822A80):
-//   +0xA68 (+0x18 = +0xA80): Rpm
 //   +0xAB8 (+0x18 = +0xAD0): Gear
-//   +0xAE0 (+0x18 = +0xAF8): GearChangeTime
 //   +0xD10 (+0x18 = +0xD28): Throttle
 //   +0xD88 (+0x18 = +0xDA0): Brake
 //   +0xF40 (+0x18 = +0xF58): LongitudinalSlipFL
 //   +0xF68 (+0x18 = +0xF80): LongitudinalSlipFR
 //   +0xF90 (+0x18 = +0xFA8): LongitudinalSlipRL
 //   +0xFB8 (+0x18 = +0xFD0): LongitudinalSlipRR
-//   entity + 0x2330: accumulated active Nitrous/Boost distance (> 0 while boosting, 0x1407C48AB)
 bool ReadVehicleComponentPropsSeh(const void* vehicleEntity, RawVehicleComponentProps* out) noexcept {
     if (vehicleEntity == nullptr || out == nullptr) {
         return false;
@@ -302,17 +317,14 @@ bool ReadVehicleComponentPropsSeh(const void* vehicleEntity, RawVehicleComponent
             return false;
         }
 
-        out->rpm            = *reinterpret_cast<const float*>(comp + 0xA80);
-        out->gear           = *reinterpret_cast<const float*>(comp + 0xAD0);
-        out->gearChangeTime = *reinterpret_cast<const float*>(comp + 0xAF8);
-        out->throttle       = *reinterpret_cast<const float*>(comp + 0xD28);
-        out->brake          = *reinterpret_cast<const float*>(comp + 0xDA0);
-        out->slipFL         = *reinterpret_cast<const float*>(comp + 0xF58);
-        out->slipFR         = *reinterpret_cast<const float*>(comp + 0xF80);
-        out->slipRL         = *reinterpret_cast<const float*>(comp + 0xFA8);
-        out->slipRR         = *reinterpret_cast<const float*>(comp + 0xFD0);
-        out->boostDistance  = *reinterpret_cast<const float*>(entityBytes + 0x2330);
-        out->valid          = true;
+        out->gear     = *reinterpret_cast<const float*>(comp + 0xAD0);
+        out->throttle = *reinterpret_cast<const float*>(comp + 0xD28);
+        out->brake    = *reinterpret_cast<const float*>(comp + 0xDA0);
+        out->slipFL   = *reinterpret_cast<const float*>(comp + 0xF58);
+        out->slipFR   = *reinterpret_cast<const float*>(comp + 0xF80);
+        out->slipRL   = *reinterpret_cast<const float*>(comp + 0xFA8);
+        out->slipRR   = *reinterpret_cast<const float*>(comp + 0xFD0);
+        out->valid    = true;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         out->valid = false;
@@ -594,14 +606,12 @@ ABI::Windows::Gaming::Input::IGamepad* AcquireWgiGamepadForSlot(
 }
 
 // ============================================================================
-// Physics-Grounded Impulse Trigger Haptic Synthesis
+// Official Frostbite XBSXRumbleConfigAsset Impulse Trigger Port
 // ============================================================================
 
 void ComputeImpulseTriggerVibration(
     float ltPullNorm,
     float rtPullNorm,
-    float bodyLeftLow,
-    float bodyRightHigh,
     float globalScale,
     ULONGLONG nowMs,
     float* outLeftTrigger,
@@ -609,119 +619,59 @@ void ComputeImpulseTriggerVibration(
     *outLeftTrigger  = 0.0f;
     *outRightTrigger = 0.0f;
 
-    if (globalScale <= 0.001f || !IsLocalPlayerVehicleAliveSeh()) {
+    // Official TriggerRumbleStartPosition = 0.20f: triggers never vibrate unless
+    // physically pulled at least 20%.
+    const bool ltEngaged = (ltPullNorm >= kTriggerRumbleStartPosition);
+    const bool rtEngaged = (rtPullNorm >= kTriggerRumbleStartPosition);
+    if ((!ltEngaged && !rtEngaged) || globalScale <= 0.001f || !IsLocalPlayerVehicleAliveSeh()) {
         return;
     }
 
     VehicleTelemetrySnapshot snap{};
-    ULONGLONG snapTick      = 0;
-    ULONGLONG gearKickUntil = 0;
-    ULONGLONG collUntil     = 0;
-    float collDurationMs    = 1.0f;
-    float collLT            = 0.0f;
-    float collRT            = 0.0f;
+    ULONGLONG snapTick       = 0;
+    ULONGLONG gearShiftUntil = 0;
 
-    AcquireSRWLockShared(&g_telemetryLock);
-    snap           = g_latestTelemetry;
-    snapTick       = g_latestTelemetryTick;
-    gearKickUntil  = g_gearKickUntilTick;
-    collUntil      = g_collisionUntilTick;
-    collDurationMs = g_collisionDurationMs;
-    collLT         = g_collisionLeftTrig;
-    collRT         = g_collisionRightTrig;
-    ReleaseSRWLockShared(&g_telemetryLock);
+    AcquireSRWLockExclusive(&g_telemetryLock);
+    snap     = g_latestTelemetry;
+    snapTick = g_latestTelemetryTick;
+    if (g_gearShiftPending) {
+        g_gearShiftPending = false;
+        if (nowMs >= g_gearShiftDetectedTick &&
+            (nowMs - g_gearShiftDetectedTick) <= kGearShiftMaxLatchDelayMs) {
+            g_gearShiftUntilTick = nowMs + kGearShiftPulseDurationMs;
+        }
+    }
+    gearShiftUntil = g_gearShiftUntilTick;
+    ReleaseSRWLockExclusive(&g_telemetryLock);
 
     // Expire cleanly when 30 Hz simulation pauses, enters Hideout/menus, or stops ticking (~5 ticks @ 30 Hz).
     if (snapTick == 0 || (nowMs > snapTick && (nowMs - snapTick) > kTelemetryStaleTimeoutMs)) {
         return;
     }
 
-    const float speedAbs = std::fabs(snap.forwardSpeed);
-    const float speedNorm = Clamp01(speedAbs * (1.0f / 62.5f)); // 62.5 m/s (~140 mph / 225 km/h) -> 1.0
+    // Four-wheel ground-contact-gated longitudinal slip (from RaceVehicle::getWheelLongitudinalSlip
+    // 0x14058D570 via ClientRaceVehicleComponent +0xF58..+0xFD0):
+    // - Positive axle slip (wheelspin / launch / burnout on RWD or AWD) -> Right Trigger
+    // - Negative axle slip (front-biased or 4-wheel brake lockup / reverse spin) -> Left Trigger
+    // - Airborne wheels automatically report 0.0f in 0x14058D570 (`wheelInContact` @ +0xA94).
+    const float posSlip = std::max(0.0f, std::max(snap.frontWheelSlip, snap.rearWheelSlip));
+    const float negSlip = std::max(0.0f, std::max(-snap.frontWheelSlip, -snap.rearWheelSlip));
 
-    const float effThrottle = std::max(Clamp01(rtPullNorm), Clamp01(snap.throttle));
-    const float effBrake    = std::max(Clamp01(ltPullNorm), Clamp01(snap.brake));
-
-    // Sub-Nyquist (< 15 Hz) envelope oscillators sized for 30 FPS (30 Hz sampling, Nyquist = 15 Hz)
-    // as well as high-FPS modes, matching real ABS valve cadence and ERM rotor response without aliasing:
-    const double tSec = static_cast<double>(nowMs) * 0.001;
-    const float absPulse  = 0.55f + 0.45f * static_cast<float>(std::sin(tSec * 62.83185307)); // 10.0 Hz ABS judder
-    const float spinPulse = 0.72f + 0.28f * static_cast<float>(std::sin(tSec * 84.82300165)); // 13.5 Hz traction chatter
-    const float boostWave = 0.78f + 0.22f * static_cast<float>(std::sin(tSec * 47.12388980)); //  7.5 Hz boost surge
-
-    // ------------------------------------------------------------------------
-    // Right Trigger: Wheelspin / Burnout + Throttle Torque + Shift Kick + NOS
-    // ------------------------------------------------------------------------
+    float leftTrig  = 0.0f;
     float rightTrig = 0.0f;
-    if (effThrottle > 0.03f) {
-        // 1. Driven-wheel traction loss / burnout / launch wheelspin.
-        // Stock NFS14 scales longitudinalSlip by 0.02f (full scale = 50 m/s).
-        const float throttleSlipScale = (effThrottle >= effBrake) ? 1.0f : 0.35f;
-        const float posWheelSlip = std::max(
-            0.0f,
-            std::max(snap.maxWheelSlip, snap.longitudinalSlip * throttleSlipScale));
-        const float spinNorm = Clamp01((posWheelSlip - 1.5f) * 0.045f);
-        rightTrig += spinNorm * 0.58f * spinPulse * (0.35f + 0.65f * effThrottle);
 
-        // 2. Subtle high-RPM engine load & road texture through the gas pedal.
-        const float rpmNorm = Clamp01((snap.rpm - 3500.0f) * (1.0f / 5000.0f));
-        rightTrig += effThrottle * rpmNorm * 0.075f;
-
-        // 3. Road-surface roughness transmitted proportionally to throttle pull.
-        const float roadRough = Clamp01(snap.surfaceHigh * 0.7f + snap.surfaceLow * 0.3f);
-        rightTrig += effThrottle * speedNorm * roadRough * 0.16f;
+    if (rtEngaged && posSlip > kTriggerRumbleFromLongSlipThreshold) {
+        rightTrig = Clamp01(
+            (posSlip - kTriggerRumbleFromLongSlipThreshold) * kTriggerRumbleFromLongSlipScale);
+    }
+    if (ltEngaged && negSlip > kTriggerRumbleFromLongSlipThreshold) {
+        leftTrig = Clamp01(
+            (negSlip - kTriggerRumbleFromLongSlipThreshold) * kTriggerRumbleFromLongSlipScale);
     }
 
-    // 4. Crisp gearshift mechanical kick (~85 ms = ~2.5 frames @ 30 FPS).
-    if (nowMs < gearKickUntil && effThrottle > 0.10f) {
-        rightTrig = std::max(rightTrig, 0.28f * effThrottle);
-    }
-
-    // 5. Active Nitrous / Turbo / Pursuit-Tech boost surge.
-    if (snap.boostActive) {
-        const float boostGate = std::max(0.45f, effThrottle);
-        rightTrig += 0.26f * boostGate * boostWave;
-    }
-
-    // ------------------------------------------------------------------------
-    // Left Trigger: ABS / Wheel Lockup Pulsation + High-Speed Brake Bite
-    // ------------------------------------------------------------------------
-    float leftTrig = 0.0f;
-    if (effBrake > 0.03f && speedAbs > 1.75f) {
-        // 1. Front/all-wheel brake lockup & ABS judder.
-        // Negative per-wheel longitudinalSlip indicates wheel rim slower than ground;
-        // combine with overall longitudinal/lateral slip weighted toward braking dominance.
-        const float brakeSlipScale = (effBrake >= effThrottle) ? 0.75f : 0.25f;
-        const float negWheelSlip = std::max(0.0f, -snap.minWheelSlip);
-        const float overallBrakeSlip = std::max(
-            negWheelSlip,
-            snap.longitudinalSlip * brakeSlipScale + std::fabs(snap.lateralSlip) * 0.30f);
-        const float lockupNorm = Clamp01((overallBrakeSlip - 1.2f) * 0.05f);
-        leftTrig += lockupNorm * 0.65f * absPulse * (0.30f + 0.70f * effBrake);
-
-        // 2. Progressive hydraulic / airbrake deceleration resistance at speed.
-        leftTrig += effBrake * speedNorm * 0.15f;
-
-        // 3. Off-road / rumble-strip surface feedback through the brake pedal.
-        const float roadRough = Clamp01(snap.surfaceLow * 0.6f + snap.surfaceHigh * 0.4f);
-        leftTrig += effBrake * speedNorm * roadRough * 0.18f;
-    }
-
-    // ------------------------------------------------------------------------
-    // Heavy Collision / Weapon Shock Impulse (smooth decay + body-motor sting)
-    // ------------------------------------------------------------------------
-    if (nowMs < collUntil) {
-        const float remNorm = Clamp01(
-            static_cast<float>(collUntil - nowMs) / std::max(1.0f, collDurationMs));
-        const float envelope = std::sqrt(remNorm);
-        leftTrig  = std::max(leftTrig, collLT * envelope);
-        rightTrig = std::max(rightTrig, collRT * envelope);
-    } else if (bodyLeftLow > 0.65f || bodyRightHigh > 0.65f) {
-        // Brief sympathetic trigger sting on heavy weapon/EMP/spike hits even when
-        // triggered via RumbleEntityData / WeaponFiringRumble.
-        const float heavyShock = Clamp01((std::max(bodyLeftLow, bodyRightHigh) - 0.65f) * 2.0f);
-        leftTrig  += heavyShock * 0.14f * (0.25f + 0.75f * effBrake);
-        rightTrig += heavyShock * 0.14f * (0.25f + 0.75f * effThrottle);
+    // Gearshift pulse (`kTriggerRumbleOnGearShift = sqrt(0.20) ~= 0.4472f` for 50 ms @ XBSX +0x40).
+    if (rtEngaged && nowMs < gearShiftUntil) {
+        rightTrig = std::max(rightTrig, kTriggerRumbleOnGearShift);
     }
 
     *outLeftTrigger  = Clamp01(leftTrig * globalScale);
@@ -856,80 +806,34 @@ void __fastcall hkVehicleContinuousRumble(
         return;
     }
 
-    const float sFL = SanitizeFinite(props.slipFL);
-    const float sFR = SanitizeFinite(props.slipFR);
-    const float sRL = SanitizeFinite(props.slipRL);
-    const float sRR = SanitizeFinite(props.slipRR);
-    const float gear = SanitizeFinite(props.gear);
+    const float sFL       = SanitizeFinite(props.slipFL);
+    const float sFR       = SanitizeFinite(props.slipFR);
+    const float sRL       = SanitizeFinite(props.slipRL);
+    const float sRR       = SanitizeFinite(props.slipRR);
+    const float gear      = SanitizeFinite(props.gear);
     const ULONGLONG nowMs = GetMonotonicTimeMs();
 
     AcquireSRWLockExclusive(&g_telemetryLock);
-    g_latestTelemetry.forwardSpeed     = SanitizeFinite(forwardSpeed);
-    g_latestTelemetry.surfaceLow       = Clamp01(SanitizeFinite(surfaceLow));
-    g_latestTelemetry.surfaceHigh      = Clamp01(SanitizeFinite(surfaceHigh));
-    g_latestTelemetry.longitudinalSlip = SanitizeFinite(longitudinalSlip);
-    g_latestTelemetry.lateralSlip      = SanitizeFinite(lateralSlip);
-    g_latestTelemetry.throttle         = Clamp01(SanitizeFinite(props.throttle));
-    g_latestTelemetry.brake            = Clamp01(SanitizeFinite(props.brake));
-    g_latestTelemetry.rpm              = std::max(0.0f, SanitizeFinite(props.rpm));
-    g_latestTelemetry.gear             = gear;
-    g_latestTelemetry.gearChangeTime   = std::max(0.0f, SanitizeFinite(props.gearChangeTime));
-    g_latestTelemetry.frontWheelSlip   = 0.5f * (sFL + sFR);
-    g_latestTelemetry.rearWheelSlip    = 0.5f * (sRL + sRR);
-    g_latestTelemetry.minWheelSlip     = std::min(std::min(sFL, sFR), std::min(sRL, sRR));
-    g_latestTelemetry.maxWheelSlip     = std::max(std::max(sFL, sFR), std::max(sRL, sRR));
-    g_latestTelemetry.boostActive      = (SanitizeFinite(props.boostDistance) > 1e-5f);
-
-    if (gear >= 1.0f && g_prevGear >= 1.0f && std::fabs(gear - g_prevGear) >= 0.5f) {
-        g_gearKickUntilTick = nowMs + kGearShiftKickDurationMs;
+    const bool wasStale =
+        (g_latestTelemetryTick == 0) ||
+        (nowMs > g_latestTelemetryTick && (nowMs - g_latestTelemetryTick) > kTelemetryStaleTimeoutMs);
+    if (wasStale) {
+        g_prevGear           = gear;
+        g_gearShiftPending   = false;
+        g_gearShiftUntilTick = 0;
     }
-    g_prevGear            = gear;
+
+    g_latestTelemetry.frontWheelSlip = 0.5f * (sFL + sFR);
+    g_latestTelemetry.rearWheelSlip  = 0.5f * (sRL + sRR);
+
+    // Gearshift edge detection (forward gears 1..8).
+    if (!wasStale && gear >= 1.0f && g_prevGear >= 1.0f && std::fabs(gear - g_prevGear) >= 0.5f) {
+        g_gearShiftPending      = true;
+        g_gearShiftDetectedTick = nowMs;
+    }
+    g_prevGear = gear;
+
     g_latestTelemetryTick = nowMs;
-    ReleaseSRWLockExclusive(&g_telemetryLock);
-}
-
-void __fastcall hkVehicleCollisionRumble(
-    void* vehicleEntity,
-    const float* impactDirVec4,
-    float impactMagnitude) {
-    if (g_origVehicleCollisionRumble != nullptr) {
-        g_origVehicleCollisionRumble(vehicleEntity, impactDirVec4, impactMagnitude);
-    }
-
-    RawVehicleComponentProps props{};
-    if (!ReadVehicleComponentPropsSeh(vehicleEntity, &props) || !props.valid) {
-        return;
-    }
-
-    // Stock 0x1407C1A0B scales impactMagnitude by 0.04f for [0..1] rumble intensity
-    // and by 0.02f (clamped to 0.5s) for duration. Clamp trigger impulse duration to
-    // [80 ms, 220 ms] (~2.4-6.6 frames @ 30 FPS) so light hits never expire between 30 Hz ticks.
-    const float magNorm = Clamp01(SanitizeFinite(impactMagnitude) * 0.04f);
-    if (magNorm <= 0.08f) {
-        return;
-    }
-
-    const float durationF = std::clamp(
-        SanitizeFinite(impactMagnitude) * 20.0f,
-        kCollisionMinDurationMs,
-        kCollisionMaxDurationMs);
-    const ULONGLONG durationMs = static_cast<ULONGLONG>(durationF);
-    const float trigPulse      = Clamp01(magNorm * 0.45f);
-    const ULONGLONG nowMs      = GetMonotonicTimeMs();
-
-    AcquireSRWLockExclusive(&g_telemetryLock);
-    float activePeak = 0.0f;
-    if (nowMs < g_collisionUntilTick) {
-        const float remNorm = Clamp01(
-            static_cast<float>(g_collisionUntilTick - nowMs) / std::max(1.0f, g_collisionDurationMs));
-        activePeak = std::max(g_collisionLeftTrig, g_collisionRightTrig) * std::sqrt(remNorm);
-    }
-    if (trigPulse >= activePeak) {
-        g_collisionLeftTrig   = trigPulse;
-        g_collisionRightTrig  = trigPulse;
-        g_collisionDurationMs = durationF;
-        g_collisionUntilTick  = nowMs + durationMs;
-    }
     ReleaseSRWLockExclusive(&g_telemetryLock);
 }
 
@@ -969,8 +873,6 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
         ComputeImpulseTriggerVibration(
             ltPull,
             rtPull,
-            leftMotor,
-            rightMotor,
             globalState.scale,
             nowMs,
             &leftTrigger,
@@ -1013,19 +915,7 @@ DWORD WINAPI hkXInputSetState(DWORD dwUserIndex, XInputVibration* pVibration) {
 
         const float leftMotor  = static_cast<float>(pVibration->wLeftMotorSpeed) * (1.0f / 65535.0f);
         const float rightMotor = static_cast<float>(pVibration->wRightMotorSpeed) * (1.0f / 65535.0f);
-        float leftTrigger      = 0.0f;
-        float rightTrigger     = 0.0f;
-        ComputeImpulseTriggerVibration(
-            0.0f,
-            0.0f,
-            leftMotor,
-            rightMotor,
-            globalState.scale,
-            nowMs,
-            &leftTrigger,
-            &rightTrigger);
-
-        if (TryApplyWgiVibration(dwUserIndex, leftMotor, rightMotor, leftTrigger, rightTrigger, nowMs)) {
+        if (TryApplyWgiVibration(dwUserIndex, leftMotor, rightMotor, 0.0f, 0.0f, nowMs)) {
             return ERROR_SUCCESS;
         }
 
@@ -1121,11 +1011,6 @@ void InstallImpulseTriggerSupport(bool enableImpulseTriggers) {
             0x1407C7D9DULL,
             false,
             "ClientRaceVehicleEntity::setContinuousRumble") ||
-        !VerifyPdataBounds(
-            kAddrVehicleCollisionRumble,
-            0x1407C19E7ULL,
-            false,
-            "ClientRaceVehicleEntity::onCollisionRumble") ||
         !VerifyBytesMatch(
             kAddrXInputPadUpdateRumble,
             kSigXInputPadUpdateRumble,
@@ -1136,11 +1021,6 @@ void InstallImpulseTriggerSupport(bool enableImpulseTriggers) {
             kSigVehicleContinuousRumble,
             sizeof(kSigVehicleContinuousRumble),
             "ClientRaceVehicleEntity::setContinuousRumble") ||
-        !VerifyBytesMatch(
-            kAddrVehicleCollisionRumble,
-            kSigVehicleCollisionRumble,
-            sizeof(kSigVehicleCollisionRumble),
-            "ClientRaceVehicleEntity::onCollisionRumble") ||
         !VerifyBytesMatch(
             kAddrXInputSetStateThunk,
             kSigXInputSetStateThunk,
@@ -1194,12 +1074,6 @@ void InstallImpulseTriggerSupport(bool enableImpulseTriggers) {
         reinterpret_cast<void**>(&g_origVehicleContinuousRumble),
         "ClientRaceVehicleEntity::setContinuousRumble");
 
-    const bool okCollision = installInlineHook(
-        kAddrVehicleCollisionRumble,
-        reinterpret_cast<void*>(&hkVehicleCollisionRumble),
-        reinterpret_cast<void**>(&g_origVehicleCollisionRumble),
-        "ClientRaceVehicleEntity::onCollisionRumble");
-
     const bool okUpdateRumble = installInlineHook(
         kAddrXInputPadUpdateRumble,
         reinterpret_cast<void*>(&hkXInputPadUpdateRumble),
@@ -1216,9 +1090,6 @@ void InstallImpulseTriggerSupport(bool enableImpulseTriggers) {
         if (okUpdateRumble) {
             (void)MH_DisableHook(reinterpret_cast<LPVOID>(kAddrXInputPadUpdateRumble));
         }
-        if (okCollision) {
-            (void)MH_DisableHook(reinterpret_cast<LPVOID>(kAddrVehicleCollisionRumble));
-        }
         if (okContinuous) {
             (void)MH_DisableHook(reinterpret_cast<LPVOID>(kAddrVehicleContinuousRumble));
         }
@@ -1233,11 +1104,17 @@ void InstallImpulseTriggerSupport(bool enableImpulseTriggers) {
         initialPad->Release();
         ru::log::Info(
             "ImpulseTriggers: installed Windows.Gaming.Input 4-motor Impulse Trigger support "
-            "(WGI gamepad detected on slot 0).");
+            "(slipScale=%.3f, shiftAmp=%.3f, shiftMs=%llu, WGI gamepad detected on slot 0).",
+            kTriggerRumbleFromLongSlipScale,
+            kTriggerRumbleOnGearShift,
+            static_cast<unsigned long long>(kGearShiftPulseDurationMs));
     } else {
         ru::log::Info(
             "ImpulseTriggers: installed Windows.Gaming.Input 4-motor Impulse Trigger support "
-            "(awaiting Xbox controller hot-plug).");
+            "(slipScale=%.3f, shiftAmp=%.3f, shiftMs=%llu, awaiting Xbox controller hot-plug).",
+            kTriggerRumbleFromLongSlipScale,
+            kTriggerRumbleOnGearShift,
+            static_cast<unsigned long long>(kGearShiftPulseDurationMs));
     }
 }
 

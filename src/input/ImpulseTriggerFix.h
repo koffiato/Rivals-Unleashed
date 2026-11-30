@@ -3,10 +3,11 @@
 
 namespace ru::input {
 
-// Installs native PC Xbox One / Xbox Series Impulse Trigger haptic support via
-// dynamically loaded Windows.Gaming.Input (combase.dll), bridging live NFS14.exe
-// RaceVehicle tire slip, braking/ABS, throttle/RPM, gearshift, nitrous, and
-// collision telemetry into 4-motor GamepadVibration without new static DLL imports.
+// Installs PC Xbox One / Xbox Series Impulse Trigger support via dynamically loaded
+// Windows.Gaming.Input (combase.dll), porting Frostbite's verified XBSXRumbleConfigAsset /
+// PS5RumbleConfigAsset trigger rules from Need for Speed Unbound (20% trigger-pull gate,
+// 4-wheel ground-gated longitudinal tire slip, and ERM-matched gearshift pulse;
+// chassis-only lateral/surface/collision rumble).
 void InstallImpulseTriggerSupport(bool enableImpulseTriggers);
 
 } // namespace ru::input
