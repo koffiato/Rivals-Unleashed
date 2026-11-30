@@ -49,19 +49,22 @@ constexpr size_t    kOffServerPeer            = 0x90ULL;        // Server::m_pee
 constexpr size_t    kOffServerPeerConnBegin   = 0x3A90ULL;      // ServerPeer::m_connections.mpBegin (ServerConnection**)
 constexpr size_t    kOffServerPeerConnEnd     = 0x3A98ULL;      // ServerPeer::m_connections.mpEnd
 
-// Authoritative AllDrive / Online StateMachine chain (verified via 0x140A1955F)
+// Authoritative AllDrive / Online StateMachine chain (verified via 0x140A1955F & 0x140854900)
 constexpr uintptr_t kGlobalOnlineInitFlag     = 0x141D8D888ULL; // uint32 bit 0 == initialized
 constexpr uintptr_t kGlobalOnlineMgrPtr       = 0x141D8D870ULL; // OnlineManager*
 constexpr size_t    kOffOnlineMgrRoot         = 0x58ULL;        // OnlineRoot* (vtable 0x141526150)
 constexpr uintptr_t kVtableOnlineRoot         = 0x141526150ULL;
+constexpr size_t    kOffOnlineRootAuthState   = 0xE44ULL;       // int32 (5 == SignedInOnline, 1 == Offline)
+constexpr int32_t   kOnlineAuthSignedIn       = 5;
 constexpr size_t    kOffOnlineRootController  = 0x1518ULL;      // OnlineController*
 constexpr size_t    kOffOnlineCtrlStateMach   = 0x40ULL;        // AllDrive StateMachine* (vtable 0x1415CCAA0)
 constexpr uintptr_t kVtableAllDriveSM         = 0x1415CCAA0ULL;
 constexpr size_t    kOffSMCurrentState        = 0x68ULL;        // StateMachineEngine::m_currentState
+constexpr size_t    kOffSMIdleState           = 0x80ULL;        // IdleState*
 constexpr size_t    kOffSMSinglePlayerState   = 0xA8ULL;        // SinglePlayerGameState*
 constexpr uintptr_t kVtableSinglePlayerState  = 0x1415CCF08ULL;
-constexpr size_t    kOffSMMode                = 0x418ULL;       // int32 (3 == PlayOffline / SinglePlayer)
-constexpr int32_t   kAllDriveModeSinglePlayer = 3;
+constexpr size_t    kOffStateName             = 0x98ULL;        // State::m_name (const char*)
+constexpr size_t    kOffSMMode                = 0x418ULL;       // int32 (diagnostic only; remains 0 in offline SP)
 
 // Driving Pause Menu singleton (ClientUIMenuRootWidgetEntity)
 constexpr uintptr_t kGlobalMenuRootWidgetPtr  = 0x141D9ECF0ULL; // set in ctor 0x1409E54B4, cleared in deinit 0x1409EC871
@@ -302,6 +305,10 @@ uintptr_t g_audioPausedTableAddr = 0;
 uintptr_t g_audioPausedExcluded[3]{};
 size_t    g_audioPausedExcludedCount = 0;
 
+// One-shot diagnostic tracking for blocked Driving Pause Menu opens (main thread only)
+uintptr_t      g_lastLoggedBlockedMenuRoot = 0;
+GateFailReason g_lastLoggedBlockedReason   = GateFailReason::Eligible;
+
 // ============================================================================
 // Low-Level Pointer, .pdata, String & SEH Safety Helpers
 // ============================================================================
@@ -397,120 +404,198 @@ bool ReadMainPausedSeh(void* mainPtr, bool& outPaused) noexcept {
 // 1. Authoritative Multi-Factor Single-Player Gate (All 5 Engine Checks)
 // ============================================================================
 
-GateFailReason EvaluatePauseEligibilitySeh(void* mainPtr) noexcept {
-    if (!Config::IsSinglePlayerPauseEnabled()) {
-        return GateFailReason::ConfigDisabled;
+struct PauseGateSnapshot {
+    GateFailReason reason          = GateFailReason::NotInGame;
+    bool           drivingMenuOpen = false;
+    int32_t        clientState     = -1;
+    uintptr_t      menuRoot        = 0;
+    int32_t        isInGarage      = -1;
+    uintptr_t      server          = 0;
+    int32_t        serverStopped   = -1;
+    int32_t        activeConns     = -1;
+    int32_t        authState       = -1;
+    uintptr_t      allDriveSM      = 0;
+    uintptr_t      curState        = 0;
+    int32_t        smMode          = -1;
+    char           curStateName[64]{};
+};
+
+void CopySafeAsciiName(const char* src, char (&dst)[64]) noexcept {
+    dst[0] = '\0';
+    if (!IsValidUserPtr(reinterpret_cast<uintptr_t>(src))) {
+        return;
     }
+    size_t i = 0;
+    for (; i < sizeof(dst) - 1u; ++i) {
+        const char c = src[i];
+        if (c == '\0') {
+            break;
+        }
+        dst[i] = (c >= 0x20 && c <= 0x7E) ? c : '?';
+    }
+    dst[i] = '\0';
+}
+
+GateFailReason EvaluatePauseEligibilitySeh(void* mainPtr, PauseGateSnapshot& outSnap) noexcept {
+    outSnap = {};
 
     const auto mainAddr = reinterpret_cast<uintptr_t>(mainPtr);
     if (!IsValidUserPtr(mainAddr)) {
-        return GateFailReason::NotInGame;
+        outSnap.reason = GateFailReason::NotInGame;
+        return outSnap.reason;
     }
 
     __try {
-        // Check 1: ClientState == ClientState_Ingame (11)
-        const uintptr_t clientAddr = *reinterpret_cast<const uintptr_t*>(mainAddr + kOffMainClient);
-        if (!IsValidUserPtr(clientAddr)) {
-            return GateFailReason::NotInGame;
-        }
-        const int32_t clientState = *reinterpret_cast<const int32_t*>(clientAddr + kOffClientState);
-        if (clientState != kClientStateIngame) {
-            return GateFailReason::NotInGame;
-        }
-
-        // Check 5 (fast early-out when not in pause menu): Driving Pause Menu singleton active
-        // with IsInGarage == false. Checked early to keep non-paused frame cost near zero,
-        // while still requiring all 5 checks to pass for GateFailReason::Eligible.
+        // Fast early-out check 5: Driving Pause Menu singleton active with IsInGarage == false.
+        // Keeps per-frame overhead near zero while driving normally or in Hideout.
         const uintptr_t menuRootAddr = *reinterpret_cast<const uintptr_t*>(kGlobalMenuRootWidgetPtr);
-        if (!IsValidUserPtr(menuRootAddr)) {
-            return GateFailReason::DrivingMenuClosed;
-        }
-        if (*reinterpret_cast<const uintptr_t*>(menuRootAddr) != kVtableMenuRootWidget) {
-            return GateFailReason::DrivingMenuClosed;
+        outSnap.menuRoot = menuRootAddr;
+        if (!IsValidUserPtr(menuRootAddr) ||
+            *reinterpret_cast<const uintptr_t*>(menuRootAddr) != kVtableMenuRootWidget) {
+            outSnap.reason = GateFailReason::DrivingMenuClosed;
+            return outSnap.reason;
         }
         const uintptr_t menuDataAddr = *reinterpret_cast<const uintptr_t*>(menuRootAddr + kOffEntityData);
         if (!IsValidUserPtr(menuDataAddr)) {
-            return GateFailReason::DrivingMenuClosed;
+            outSnap.reason = GateFailReason::DrivingMenuClosed;
+            return outSnap.reason;
         }
-        if (*reinterpret_cast<const uint8_t*>(menuDataAddr + kOffMenuRootIsInGarage) != 0u) {
-            return GateFailReason::DrivingMenuClosed;
+        const uint8_t isInGarage = *reinterpret_cast<const uint8_t*>(menuDataAddr + kOffMenuRootIsInGarage);
+        outSnap.isInGarage = static_cast<int32_t>(isInGarage);
+        if (isInGarage != 0u) {
+            outSnap.reason = GateFailReason::DrivingMenuClosed;
+            return outSnap.reason;
+        }
+
+        outSnap.drivingMenuOpen = true;
+
+        // Check 1: ClientState == ClientState_Ingame (11)
+        bool inGameOk = false;
+        const uintptr_t clientAddr = *reinterpret_cast<const uintptr_t*>(mainAddr + kOffMainClient);
+        if (IsValidUserPtr(clientAddr)) {
+            outSnap.clientState = *reinterpret_cast<const int32_t*>(clientAddr + kOffClientState);
+            inGameOk = (outSnap.clientState == kClientStateIngame);
         }
 
         // Check 2: Local host authority (Server != nullptr && !Main::isServerStopped())
+        bool localServerOk = false;
         const uintptr_t serverAddr = *reinterpret_cast<const uintptr_t*>(mainAddr + kOffMainServer);
-        if (!IsValidUserPtr(serverAddr)) {
-            return GateFailReason::NoLocalServer;
-        }
-        auto isServerStopped = reinterpret_cast<FnMainIsServerStopped>(kAddrMainIsServerStopped);
-        if (isServerStopped(mainPtr)) {
-            return GateFailReason::NoLocalServer;
+        outSnap.server = serverAddr;
+        if (IsValidUserPtr(serverAddr)) {
+            auto isServerStopped = reinterpret_cast<FnMainIsServerStopped>(kAddrMainIsServerStopped);
+            const bool stopped = isServerStopped(mainPtr);
+            outSnap.serverStopped = stopped ? 1 : 0;
+            localServerOk = !stopped;
         }
 
         // Check 3: Zero remote human clients (ServerPeer connections non-null count <= 1)
-        const uintptr_t serverPeerAddr = *reinterpret_cast<const uintptr_t*>(serverAddr + kOffServerPeer);
-        if (!IsValidUserPtr(serverPeerAddr)) {
-            return GateFailReason::NoLocalServer;
-        }
-        const uintptr_t connBegin = *reinterpret_cast<const uintptr_t*>(serverPeerAddr + kOffServerPeerConnBegin);
-        const uintptr_t connEnd   = *reinterpret_cast<const uintptr_t*>(serverPeerAddr + kOffServerPeerConnEnd);
-        if (connEnd < connBegin || ((connEnd - connBegin) & 7ULL) != 0ULL) {
-            return GateFailReason::RemoteClientsPresent;
-        }
-        const size_t connSlots = (connEnd - connBegin) / sizeof(uintptr_t);
-        if (connSlots > 64u) {
-            return GateFailReason::RemoteClientsPresent;
-        }
-        if (connSlots > 0u) {
-            if (!IsValidUserPtr(connBegin)) {
-                return GateFailReason::RemoteClientsPresent;
-            }
-            const auto* conns = reinterpret_cast<const uintptr_t*>(connBegin);
-            size_t activeConnections = 0;
-            for (size_t i = 0; i < connSlots; ++i) {
-                if (conns[i] != 0ULL) {
-                    ++activeConnections;
-                    if (activeConnections > 1u) {
-                        return GateFailReason::RemoteClientsPresent;
+        bool noRemoteClientsOk = false;
+        if (IsValidUserPtr(serverAddr)) {
+            const uintptr_t serverPeerAddr = *reinterpret_cast<const uintptr_t*>(serverAddr + kOffServerPeer);
+            if (IsValidUserPtr(serverPeerAddr)) {
+                const uintptr_t connBegin = *reinterpret_cast<const uintptr_t*>(serverPeerAddr + kOffServerPeerConnBegin);
+                const uintptr_t connEnd   = *reinterpret_cast<const uintptr_t*>(serverPeerAddr + kOffServerPeerConnEnd);
+                if (connEnd >= connBegin && ((connEnd - connBegin) & 7ULL) == 0ULL) {
+                    const size_t connSlots = (connEnd - connBegin) / sizeof(uintptr_t);
+                    if (connSlots == 0u) {
+                        outSnap.activeConns = 0;
+                        noRemoteClientsOk = true;
+                    } else if (connSlots <= 64u && IsValidUserPtr(connBegin)) {
+                        const auto* conns = reinterpret_cast<const uintptr_t*>(connBegin);
+                        int32_t activeConnections = 0;
+                        for (size_t i = 0; i < connSlots; ++i) {
+                            if (conns[i] != 0ULL) {
+                                ++activeConnections;
+                            }
+                        }
+                        outSnap.activeConns = activeConnections;
+                        noRemoteClientsOk = (activeConnections <= 1);
                     }
                 }
             }
         }
 
-        // Check 4: AllDrive / Online StateMachine == SinglePlayerGameState AND mode == 3 (PlayOffline)
-        if ((*reinterpret_cast<const uint32_t*>(kGlobalOnlineInitFlag) & 1u) == 0u) {
-            return GateFailReason::NotOfflineSinglePlayer;
-        }
-        const uintptr_t onlineMgr = *reinterpret_cast<const uintptr_t*>(kGlobalOnlineMgrPtr);
-        if (!IsValidUserPtr(onlineMgr)) {
-            return GateFailReason::NotOfflineSinglePlayer;
-        }
-        const uintptr_t onlineRoot = *reinterpret_cast<const uintptr_t*>(onlineMgr + kOffOnlineMgrRoot);
-        if (!IsValidUserPtr(onlineRoot) || *reinterpret_cast<const uintptr_t*>(onlineRoot) != kVtableOnlineRoot) {
-            return GateFailReason::NotOfflineSinglePlayer;
-        }
-        const uintptr_t onlineCtrl = *reinterpret_cast<const uintptr_t*>(onlineRoot + kOffOnlineRootController);
-        if (!IsValidUserPtr(onlineCtrl)) {
-            return GateFailReason::NotOfflineSinglePlayer;
-        }
-        const uintptr_t allDriveSM = *reinterpret_cast<const uintptr_t*>(onlineCtrl + kOffOnlineCtrlStateMach);
-        if (!IsValidUserPtr(allDriveSM) || *reinterpret_cast<const uintptr_t*>(allDriveSM) != kVtableAllDriveSM) {
-            return GateFailReason::NotOfflineSinglePlayer;
-        }
-        const uintptr_t curState = *reinterpret_cast<const uintptr_t*>(allDriveSM + kOffSMCurrentState);
-        const uintptr_t spState  = *reinterpret_cast<const uintptr_t*>(allDriveSM + kOffSMSinglePlayerState);
-        if (!IsValidUserPtr(curState) ||
-            curState != spState ||
-            *reinterpret_cast<const uintptr_t*>(curState) != kVtableSinglePlayerState) {
-            return GateFailReason::NotOfflineSinglePlayer;
-        }
-        const int32_t smMode = *reinterpret_cast<const int32_t*>(allDriveSM + kOffSMMode);
-        if (smMode != kAllDriveModeSinglePlayer) {
-            return GateFailReason::NotOfflineSinglePlayer;
+        // Check 4: Authoritative Single-Player / Offline session verification
+        // - OnlineRoot+0xE44 == 5 is Frostbite's authoritative isSignedInToBlaze() flag.
+        // - Note: AllDriveSM+0x418 (smMode) is initialized to 0 and NOT written on offline SP start,
+        //   so we validate authState + AllDriveSM state pointers instead of smMode.
+        // - If authState != 5 (Offline / Blaze skipped): cannot be in multiplayer; allow
+        //   allDriveSM == nullptr OR curState == spState (vtable 0x1415CCF08) OR curState == idleState.
+        // - If authState == 5 (Signed into Blaze): strictly require allDriveSM != nullptr AND
+        //   curState == spState (vtable 0x1415CCF08), which ONLY StartSinglePlayer/SinglePlayer enter.
+        bool offlineSinglePlayerOk = false;
+        if ((*reinterpret_cast<const uint32_t*>(kGlobalOnlineInitFlag) & 1u) != 0u) {
+            const uintptr_t onlineMgr = *reinterpret_cast<const uintptr_t*>(kGlobalOnlineMgrPtr);
+            if (IsValidUserPtr(onlineMgr)) {
+                const uintptr_t onlineRoot = *reinterpret_cast<const uintptr_t*>(onlineMgr + kOffOnlineMgrRoot);
+                if (IsValidUserPtr(onlineRoot) &&
+                    *reinterpret_cast<const uintptr_t*>(onlineRoot) == kVtableOnlineRoot) {
+                    const int32_t authState = *reinterpret_cast<const int32_t*>(onlineRoot + kOffOnlineRootAuthState);
+                    outSnap.authState = authState;
+
+                    uintptr_t allDriveSM = 0;
+                    bool      smLayoutValid = true;
+                    const uintptr_t onlineCtrl = *reinterpret_cast<const uintptr_t*>(onlineRoot + kOffOnlineRootController);
+                    if (IsValidUserPtr(onlineCtrl)) {
+                        const uintptr_t candidateSM = *reinterpret_cast<const uintptr_t*>(onlineCtrl + kOffOnlineCtrlStateMach);
+                        if (candidateSM != 0ULL) {
+                            if (IsValidUserPtr(candidateSM) &&
+                                *reinterpret_cast<const uintptr_t*>(candidateSM) == kVtableAllDriveSM) {
+                                allDriveSM = candidateSM;
+                            } else {
+                                smLayoutValid = false;
+                            }
+                        }
+                    }
+                    outSnap.allDriveSM = allDriveSM;
+
+                    bool isSpState   = false;
+                    bool isIdleState = false;
+                    if (allDriveSM != 0ULL) {
+                        const uintptr_t curState  = *reinterpret_cast<const uintptr_t*>(allDriveSM + kOffSMCurrentState);
+                        const uintptr_t spState   = *reinterpret_cast<const uintptr_t*>(allDriveSM + kOffSMSinglePlayerState);
+                        const uintptr_t idleState = *reinterpret_cast<const uintptr_t*>(allDriveSM + kOffSMIdleState);
+                        outSnap.curState = curState;
+                        outSnap.smMode   = *reinterpret_cast<const int32_t*>(allDriveSM + kOffSMMode);
+
+                        if (IsValidUserPtr(curState)) {
+                            const char* stateName = *reinterpret_cast<const char* const*>(curState + kOffStateName);
+                            CopySafeAsciiName(stateName, outSnap.curStateName);
+                            isSpState   = (curState == spState &&
+                                           *reinterpret_cast<const uintptr_t*>(curState) == kVtableSinglePlayerState);
+                            isIdleState = (curState == idleState);
+                        }
+                    }
+
+                    if (smLayoutValid) {
+                        if (authState != kOnlineAuthSignedIn) {
+                            offlineSinglePlayerOk = (allDriveSM == 0ULL) || isSpState || isIdleState;
+                        } else {
+                            offlineSinglePlayerOk = (allDriveSM != 0ULL) && isSpState;
+                        }
+                    }
+                }
+            }
         }
 
-        return GateFailReason::Eligible;
+        if (!Config::IsSinglePlayerPauseEnabled()) {
+            outSnap.reason = GateFailReason::ConfigDisabled;
+        } else if (!inGameOk) {
+            outSnap.reason = GateFailReason::NotInGame;
+        } else if (!localServerOk) {
+            outSnap.reason = GateFailReason::NoLocalServer;
+        } else if (!noRemoteClientsOk) {
+            outSnap.reason = GateFailReason::RemoteClientsPresent;
+        } else if (!offlineSinglePlayerOk) {
+            outSnap.reason = GateFailReason::NotOfflineSinglePlayer;
+        } else {
+            outSnap.reason = GateFailReason::Eligible;
+        }
+
+        return outSnap.reason;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return GateFailReason::NotInGame;
+        outSnap.reason = GateFailReason::NotInGame;
+        return outSnap.reason;
     }
 }
 
@@ -1365,12 +1450,19 @@ void OnPostUISystemUpdate(float realDeltaTime) {
 // 4. Main::update Frame-Boundary Synchronization Hook
 // ============================================================================
 
-void EngagePause(void* mainPtr) noexcept {
+void EngagePause(void* mainPtr, const PauseGateSnapshot& snap) noexcept {
     PauseWorldAudio();
     reinterpret_cast<FnMainSetPaused>(kAddrMainSetPaused)(mainPtr, true);
     engine::SetSimulationPaused(true);
     g_pausedByUs.store(true, std::memory_order_release);
-    log::Info("SinglePlayerPauseFix: Simulation paused (Driving Pause Menu active in offline Single-Player).");
+    g_lastLoggedBlockedMenuRoot = 0;
+    g_lastLoggedBlockedReason   = GateFailReason::Eligible;
+    log::Info(
+        "SinglePlayerPauseFix: Simulation paused (authState=%d, curState=%s, activeConns=%d, smMode=%d).",
+        snap.authState,
+        snap.curStateName[0] != '\0' ? snap.curStateName : "<none>",
+        snap.activeConns,
+        snap.smMode);
 }
 
 void DisengagePause(void* mainPtr, GateFailReason reason) noexcept {
@@ -1384,14 +1476,24 @@ void DisengagePause(void* mainPtr, GateFailReason reason) noexcept {
 }
 
 bool __fastcall Hooked_MainUpdate(void* mainPtr) {
-    const GateFailReason gate = EvaluatePauseEligibilitySeh(mainPtr);
+    PauseGateSnapshot snap{};
+    const GateFailReason gate = EvaluatePauseEligibilitySeh(mainPtr, snap);
     const bool wantPause      = (gate == GateFailReason::Eligible);
     const bool isPausedByUs   = g_pausedByUs.load(std::memory_order_acquire);
 
+    if (!snap.drivingMenuOpen) {
+        g_lastLoggedBlockedMenuRoot = 0;
+        g_lastLoggedBlockedReason   = GateFailReason::Eligible;
+    }
+
     if (wantPause && !isPausedByUs) {
-        EngagePause(mainPtr);
+        EngagePause(mainPtr, snap);
     } else if (!wantPause && isPausedByUs) {
         DisengagePause(mainPtr, gate);
+        if (snap.drivingMenuOpen) {
+            g_lastLoggedBlockedMenuRoot = snap.menuRoot;
+            g_lastLoggedBlockedReason   = gate;
+        }
     } else if (isPausedByUs) {
         // Detect if Frostbite externally cleared Main::m_isPaused (e.g. level unload path 0x1402811A0)
         // so our MixManager ref-counts and EngineSettings pause flag never drift out of sync.
@@ -1399,6 +1501,27 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
         if (!ReadMainPausedSeh(mainPtr, enginePaused) || !enginePaused) {
             DisengagePause(mainPtr, GateFailReason::ExternalUnpause);
         }
+    } else if (snap.drivingMenuOpen &&
+               (snap.menuRoot != g_lastLoggedBlockedMenuRoot || gate != g_lastLoggedBlockedReason)) {
+        // One-shot diagnostic log when the Driving Pause Menu opens but a safety gate blocks pause
+        g_lastLoggedBlockedMenuRoot = snap.menuRoot;
+        g_lastLoggedBlockedReason   = gate;
+        log::Info(
+            "SinglePlayerPauseFix: Driving Pause Menu open but pause blocked (%s) "
+            "[clientState=%d, menuRoot=0x%llX, isInGarage=%d, server=0x%llX, serverStopped=%d, "
+            "activeConns=%d, authState=%d, allDriveSM=0x%llX, curState=%s(0x%llX), smMode=%d].",
+            DescribeReason(gate),
+            snap.clientState,
+            static_cast<unsigned long long>(snap.menuRoot),
+            snap.isInGarage,
+            static_cast<unsigned long long>(snap.server),
+            snap.serverStopped,
+            snap.activeConns,
+            snap.authState,
+            static_cast<unsigned long long>(snap.allDriveSM),
+            snap.curStateName[0] != '\0' ? snap.curStateName : "<none>",
+            static_cast<unsigned long long>(snap.curState),
+            snap.smMode);
     }
 
     return g_origMainUpdate(mainPtr);
