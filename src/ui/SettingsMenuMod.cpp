@@ -2796,6 +2796,11 @@ constexpr CascadeSlotSpec kCascadeSlots[9] = {
     {static_cast<fb::s32>(0x0059725Du), static_cast<fb::s32>(0x0059746Au), 800, 1000, false},
 };
 
+// Constant 0.0f FloatPropertyTrackData Id for offscreen rows (i >= 9):
+// Drives InterfaceDescriptorData.Flash (0x0C579195) -> NineSlice("Flash").Alpha = 0.0f
+// without entering FE_TextFlashSmall_Prefab CompareFloatRange [0.8, 0.99] (zero audio ticks).
+constexpr fb::s32 kTrack_OffscreenFlashZero = static_cast<fb::s32>(Fnv1Hash32("RuFlashZero"));
+
 bool IsSliderWidgetRowRef(const fb::DataContainer* rowRef) noexcept {
     if (!rowRef) {
         return false;
@@ -2809,8 +2814,8 @@ bool IsSliderWidgetRowRef(const fb::DataContainer* rowRef) noexcept {
     return false;
 }
 
-void EnsureCascadeTracksOnSequence(fb::DataContainer* seqEntityData, size_t visibleSlots) noexcept {
-    if (!seqEntityData || visibleSlots == 0) {
+void EnsureCascadeTracksOnSequence(fb::DataContainer* seqEntityData, size_t totalRows) noexcept {
+    if (!seqEntityData || totalRows == 0) {
         return;
     }
     const auto seqAddr = reinterpret_cast<uintptr_t>(seqEntityData);
@@ -2853,7 +2858,7 @@ void EnsureCascadeTracksOnSequence(fb::DataContainer* seqEntityData, size_t visi
         tracks.push_back(cloned);
     };
 
-    const size_t slotLimit = std::min<size_t>(visibleSlots, std::size(kCascadeSlots));
+    const size_t slotLimit = std::min<size_t>(totalRows, std::size(kCascadeSlots));
     const size_t initialCount = tracks.size();
     for (size_t s = 0; s < slotLimit; ++s) {
         const auto& spec = kCascadeSlots[s];
@@ -2881,6 +2886,12 @@ void EnsureCascadeTracksOnSequence(fb::DataContainer* seqEntityData, size_t visi
         }
     }
 
+    if (totalRows > std::size(kCascadeSlots) && !hasTrackId(kTrack_OffscreenFlashZero)) {
+        const int32_t times[1]{0};
+        const float vals[1]{0.0f};
+        appendFloatTrack(kTrack_OffscreenFlashZero, 0, times, vals, 1);
+    }
+
     if (tracks.size() != initialCount) {
         if (void** newArr = AllocFbArray(tracks.data(), tracks.size())) {
             WriteFieldSafe<void**>(seqAddr + 0x30, newArr);
@@ -2895,7 +2906,7 @@ void AppendCascadeSequenceConnections(
     if (!seqEntityData || orderedRows.empty()) {
         return;
     }
-    EnsureCascadeTracksOnSequence(seqEntityData, std::min<size_t>(orderedRows.size(), std::size(kCascadeSlots)));
+    EnsureCascadeTracksOnSequence(seqEntityData, orderedRows.size());
 
     for (size_t i = 0; i < orderedRows.size(); ++i) {
         fb::DataContainer* row = orderedRows[i];
@@ -2920,7 +2931,15 @@ void AppendCascadeSequenceConnections(
             });
         } else {
             // Rows >= 9 sit below the 648px 9-row viewport clip during initial menu open:
-            // bind Alpha = 1.0f (slot 0) so they are visible when scrolled, with no offscreen Flash audio tick.
+            // bind Flash = 0.0f (hides the default Alpha=1.0 white NineSlice Flash gradient with zero sound)
+            // and Alpha = 1.0f (slot 0) so rows are cleanly readable when scrolled into view.
+            outProps.push_back(fb::PropertyConnection{
+                seqEntityData,
+                row,
+                kTrack_OffscreenFlashZero,
+                kProp_Flash,
+                false,
+            });
             outProps.push_back(fb::PropertyConnection{
                 seqEntityData,
                 row,
