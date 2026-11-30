@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  A standalone, Frosty-free x64 framerate unlocker, full-scene frame interpolator, audio fix, and display/input stability suite for <strong>Need for Speed: Rivals</strong>.
+  A standalone, Frosty-free x64 framerate unlocker, full-scene frame interpolator, native settings and graphics expansion, audio restoration, and display/input stability suite for <strong>Need for Speed: Rivals</strong>.
 </p>
 
 ## Features
@@ -11,19 +11,25 @@
 - **Framerate Unlock (30 Hz Physics + Variable Render FPS)**: Keeps simulation locked at 30 Hz so physics, pursuit timers, EMP lock-ons, and AI remain 100% authentic, while unlocking render framerate to match your preference.
 - **Frosty Mod Manager Not Required**: Dynamically rewires Frostbite `DataBusData` `PropertyConnection` fields in memory at runtime while remaining compatible if launched alongside Frosty mods.
 - **Full-Scene Render Interpolation**: Smoothly interpolates player/AI vehicles, wheels, lights/sirens, tire VFX, active aero spoilers/airbrakes, driver skeleton poses (`Ant.ForcePoseUpdate`), per-instance `CinebotCamera` shots, 3D AR/HUD elements (including Speed Camera tags), weapon reticules, map cursor friction, helicopters, projectiles, and procedural world animations.
-- **Vanilla Stability & Bug Fixes**:
+- **Native Frostbite Settings Menu Integration**: Expands the native in-game menus with live apply, two-way `RivalsUnleashed.ini` persistence, and `Reset to Default` honoring shipped Rivals Unleashed defaults:
+  - **PC Settings**: Window Mode, VSync, Limit FPS, Resolution Scale Slider (with fixed post-resample AR event chevrons), native **Anti-Aliasing** (`FXAA`, and `SMAA`), **Graphics Presets**, plus unlocked native **Texture Quality**, **Mesh Quality**, **Terrain Quality**, **Undergrowth Quality**, and **Ambient Occlusion** settings.
+  - **Audio Settings**: Restored **Master Volume** slider and restored **Speakers** mixing modes (`Stereo`, `Headphones`, `5.1 Surround`, `7.1 Surround`).
+  - **Game Settings & Extras**: Added in-game **Impulse Triggers** and **Skip Intro** toggles with clear descriptions, plus a little something to top it all off.
+- **Vanilla Stability & UI/Camera Fixes**:
   - **Terrain Virtual Texture Fix**: Prevents vanilla VT pool exhaustion that causes blurry/buggy terrain textures and streaming crashes during long sessions.
   - **AI Pathfinding Crash Fix**: Guards `bfx::RemoveResource` navigation mesh unloading to eliminate vanilla open-world streaming crashes.
-  - **Hot Pursuit Event Launcher Fix**: Fixes Hot Pursuit and interceptor events failing to start or immediately aborting.
+  - **Event Launcher Fix**: Fixes Hot Pursuit and Interceptor events failing to start or immediately aborting.
+  - **Hideout Menu Camera Fix**: Fixes vanilla `Cinebot` camera sweeps restarting or snapping to world origin when backing out of Settings or Profile/Autolog submenus.
+  - **Settings UI Polish**: Smooth top-to-bottom entrance cascade animations (fixing vanilla Audio's hidden-row freeze and offscreen scrolled-row flash gradients) and cleaner option descriptions.
 - **Standalone Ginsu Engine Audio Fix**: Dynamically scales the `GinsuPlayer` synthesizer slew rate and clamps sample buffers so every car's engine and NOS audio works cleanly at high FPS without custom sound bundles.
-- **Display & Input Hardening**: Native Frostbite borderless fullscreen (eliminating Alt-Tab freezes and `DXGI_ERROR_DEVICE_REMOVED` crashes), Per-Monitor V2 High-DPI awareness for 1440p/4K displays, and non-exclusive auto-reacquiring DirectInput8 keyboard handling.
-- **Impulse Triggers**: Restores Xbox Impulse Trigger haptics by porting official `XBSXRumbleConfigAsset` / `PS5RumbleConfigAsset` trigger rules and constants from *Need for Speed Unbound*.
+- **Display & Input Hardening**: Native Frostbite borderless fullscreen and windowed display support (eliminating Alt-Tab freezes and `DXGI_ERROR_DEVICE_REMOVED` crashes), Per-Monitor V2 High-DPI awareness for 1440p/4K displays, and non-exclusive auto-reacquiring DirectInput8 keyboard handling.
+- **Impulse Triggers**: Restores Xbox Impulse Trigger haptics by porting official `XBSXRumbleConfigAsset`/`PS5RumbleConfigAsset` trigger rules and constants from *Need for Speed Unbound*.
 - **Intro & Notice Controls**:
   - Automatically bypasses both dead EA server shutdown startup popups (`Error Code: 00090005`) via the native offline singleplayer sign-in flow while preserving local savegames and DLC entitlements.
-  - Makes startup boot logos and opening intro videos skippable with any keyboard key, plus an optional instant intro skip (`SkipIntro = false` by default) that leaves Career/story cutscenes untouched.
-- **Faster Loading Screens**: Unlocks a 20 ms CAS bundle decompression slice during loads (vs. vanilla's 3 ms slice that sits idle 91% of each 33.33 ms / 30 FPS frame), boosts pending texture/mesh streaming queues, removes artificial 300 ms fade hold timers, and yields synchronous poll loops.
+  - Makes startup boot logos and opening intro videos skippable with any keyboard key, mouse button, or controller button, plus an optional instant intro skip (`SkipIntro = false` by default) that leaves Career/story cutscenes untouched.
+- **Faster Loading Screens**: Unlocks a 20 ms CAS bundle decompression slice during loads (vs. vanilla's 3 ms slice that sits idle 91% of each 30 FPS frame), boosts pending texture/mesh streaming queues, removes artificial 300 ms fade hold timers, and yields synchronous poll loops.
 - **Built-In Diagnostics**: Non-invasive 4-second frame-stall & crash `.pdata` stack unwinder (`HangWatchdog`) logging to `RivalsUnleashed.log`, plus a standalone `tools/AttachDebugger.ps1` live thread inspector.
-- **Flexible Deployment**: Builds as `dinput8.dll` (recommended),  or `RivalsUnleashed.asi` if you want to use it with other mods.
+- **Flexible Deployment**: Builds as `dinput8.dll` (recommended), or `RivalsUnleashed.asi` if you want to use it with other mods.
 
 ## Installation
 
@@ -31,16 +37,16 @@
    - `dinput8.dll` (recommended)
    - `RivalsUnleashed.asi` (for ASI loaders)
 2. Copy your chosen binary and `RivalsUnleashed.ini` into your **Need for Speed: Rivals** installation directory (next to `NFS14.exe`).
-3. Customize `RivalsUnleashed.ini` if desired and launch the game normally (Steam, EA App, or Frosty).
+3. Customize `RivalsUnleashed.ini` if desired (or configure options directly in the in-game Settings menus) and launch the game normally (Steam, EA App, or Frosty).
 
 ## Configuration Sample (`RivalsUnleashed.ini`)
 
 ```ini
 [Framerate]
-; Target render framerate limit:
+; Target render framerate limit (vanilla default is 30 FPS):
 ;  -1 = Automatically match active display refresh rate (recommended)
 ;   0 = Unlimited framerate (uncapped)
-;  >= 30 = Custom framerate cap (e.g., 60, 120, 144, 165, 240)
+;  >= 30 = Custom framerate cap (e.g., 30, 60, 120, 144, 165, 240)
 MaxFps = -1
 
 ; Vertical Sync override:
@@ -52,17 +58,32 @@ VSync = -1
 ...
 
 [DisplayAndInput]
-; Converts exclusive fullscreen into Frostbite native borderless fullscreen on
-; your active monitor to prevent Alt-Tab freezes and DXGI_ERROR_DEVICE_REMOVED
-; crashes (true / false).
-BorderlessFullscreen = true
+; Display window mode:
+;   windowed   = Centered desktop window with standard title bar and borders
+;   borderless = Frostbite native borderless fullscreen on your active monitor
+;                to prevent Alt-Tab freezes and DXGI_ERROR_DEVICE_REMOVED crashes
+;   fullscreen = Exclusive fullscreen display mode
+WindowMode = borderless
+
+...
 
 ; Drives Xbox controller Impulse Triggers effects via WGI using the official
 ; XBSXRumbleConfigAsset/PS5RumbleConfigAsset trigger rules from NFS Unbound
 ; 20% trigger gate, longitudinal tire slip, gearshift pulse (true / false).
 EnableImpulseTriggers = true
 
-...
+[Graphics]
+; Post-process anti-aliasing mode:
+;   none       = Disable post-process anti-aliasing
+;   fxaalow    = Frostbite FXAA Low (INI power-user option)
+;   fxaamedium = Frostbite FXAA Medium (INI power-user option)
+;   fxaa       = Frostbite FXAA High
+;   smaa       = Native Frostbite subpixel morphological SMAA 1x (recommended)
+AntiAliasing = smaa
+
+; Internal 3D rendering resolution percentage (50 to 150, default 100) with
+; Lanczos resampling while keeping HUD and menu elements crisp at native size.
+ResolutionScale = 100
 
 [Diagnostics]
 ; Writes verbose hook, reflection, and patch details to RivalsUnleashed.log
