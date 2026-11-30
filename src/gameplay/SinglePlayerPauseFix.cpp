@@ -39,7 +39,7 @@ constexpr uintptr_t kAddrMainUpdate           = 0x14000C380ULL; // bool __fastca
 constexpr uintptr_t kAddrMainUpdateEnd        = 0x14000CAB1ULL;
 constexpr uintptr_t kAddrMainSetPaused        = 0x14000E840ULL; // Main::vt[5] (+0x28)
 constexpr uintptr_t kAddrMainIsPaused         = 0x14000CB30ULL; // Main::vt[6] (+0x30)
-constexpr uintptr_t kAddrMainIsServerStopped  = 0x14000CB40ULL; // Main::vt[12] (+0x60)
+constexpr uintptr_t kAddrMainIsServerReady    = 0x14000CB40ULL; // Main::vt[12] (+0x60): returns (m_server == nullptr || m_server->m_isLoadingLevel == 0)
 
 constexpr size_t    kOffMainServer            = 0x50ULL;        // Main::m_server (Server*)
 constexpr size_t    kOffMainClient            = 0x58ULL;        // Main::m_client (Client*)
@@ -147,7 +147,7 @@ constexpr uint8_t kSigMainUpdate[16] = {
 };
 constexpr uint8_t kSigMainSetPaused[4] = {0x88, 0x51, 0x22, 0xC3};
 constexpr uint8_t kSigMainIsPaused[5]  = {0x0F, 0xB6, 0x41, 0x22, 0xC3};
-constexpr uint8_t kSigMainIsServerStopped[16] = {
+constexpr uint8_t kSigMainIsServerReady[16] = {
     0x48, 0x8B, 0x51, 0x50, 0x48, 0x85, 0xD2, 0x75,
     0x03, 0xB0, 0x01, 0xC3, 0x33, 0xC0, 0x38, 0x82,
 };
@@ -228,7 +228,7 @@ constexpr const char* kAllowedUiBusPrefixes[] = {
 using FnMainUpdate          = bool(__fastcall*)(void* mainPtr);
 using FnMainSetPaused       = void(__fastcall*)(void* mainPtr, bool paused);
 using FnMainIsPaused        = bool(__fastcall*)(void* mainPtr);
-using FnMainIsServerStopped = bool(__fastcall*)(void* mainPtr);
+using FnMainIsServerReady   = bool(__fastcall*)(void* mainPtr);
 using FnMixManagerSetPaused = void(__fastcall*)(void* mixMgr, void* mixGroup, bool paused);
 using FnMutexOp             = void(__fastcall*)(void* mutexPtr);
 using FnFlushPending        = void(__fastcall*)(void* updater);
@@ -280,7 +280,7 @@ const char* DescribeReason(GateFailReason reason) noexcept {
     case GateFailReason::Eligible:               return "eligible";
     case GateFailReason::ConfigDisabled:         return "disabled in config/settings";
     case GateFailReason::NotInGame:              return "left ClientState_Ingame";
-    case GateFailReason::NoLocalServer:          return "local server stopped/absent";
+    case GateFailReason::NoLocalServer:          return "local server loading/absent";
     case GateFailReason::RemoteClientsPresent:   return "remote client detected";
     case GateFailReason::NotOfflineSinglePlayer: return "left offline Single-Player mode";
     case GateFailReason::DrivingMenuClosed:      return "Driving Pause Menu closed";
@@ -411,7 +411,7 @@ struct PauseGateSnapshot {
     uintptr_t      menuRoot        = 0;
     int32_t        isInGarage      = -1;
     uintptr_t      server          = 0;
-    int32_t        serverStopped   = -1;
+    int32_t        serverReady     = -1;
     int32_t        activeConns     = -1;
     int32_t        authState       = -1;
     uintptr_t      allDriveSM      = 0;
@@ -477,15 +477,16 @@ GateFailReason EvaluatePauseEligibilitySeh(void* mainPtr, PauseGateSnapshot& out
             inGameOk = (outSnap.clientState == kClientStateIngame);
         }
 
-        // Check 2: Local host authority (Server != nullptr && !Main::isServerStopped())
+        // Check 2: Local host authority (Server != nullptr && Server::m_isLoadingLevel == 0)
+        // Main::vt[12] (0x14000CB40) returns (m_server == nullptr || [m_server + 0x80] == 0).
         bool localServerOk = false;
         const uintptr_t serverAddr = *reinterpret_cast<const uintptr_t*>(mainAddr + kOffMainServer);
         outSnap.server = serverAddr;
         if (IsValidUserPtr(serverAddr)) {
-            auto isServerStopped = reinterpret_cast<FnMainIsServerStopped>(kAddrMainIsServerStopped);
-            const bool stopped = isServerStopped(mainPtr);
-            outSnap.serverStopped = stopped ? 1 : 0;
-            localServerOk = !stopped;
+            auto isServerReady = reinterpret_cast<FnMainIsServerReady>(kAddrMainIsServerReady);
+            const bool ready = isServerReady(mainPtr);
+            outSnap.serverReady = ready ? 1 : 0;
+            localServerOk = ready;
         }
 
         // Check 3: Zero remote human clients (ServerPeer connections non-null count <= 1)
@@ -1508,14 +1509,14 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
         g_lastLoggedBlockedReason   = gate;
         log::Info(
             "SinglePlayerPauseFix: Driving Pause Menu open but pause blocked (%s) "
-            "[clientState=%d, menuRoot=0x%llX, isInGarage=%d, server=0x%llX, serverStopped=%d, "
+            "[clientState=%d, menuRoot=0x%llX, isInGarage=%d, server=0x%llX, serverReady=%d, "
             "activeConns=%d, authState=%d, allDriveSM=0x%llX, curState=%s(0x%llX), smMode=%d].",
             DescribeReason(gate),
             snap.clientState,
             static_cast<unsigned long long>(snap.menuRoot),
             snap.isInGarage,
             static_cast<unsigned long long>(snap.server),
-            snap.serverStopped,
+            snap.serverReady,
             snap.activeConns,
             snap.authState,
             static_cast<unsigned long long>(snap.allDriveSM),
@@ -1568,7 +1569,7 @@ void InstallSinglePlayerPauseFix() {
     if (!VerifyBytes(kAddrMainUpdate, kSigMainUpdate, sizeof(kSigMainUpdate)) ||
         !VerifyBytes(kAddrMainSetPaused, kSigMainSetPaused, sizeof(kSigMainSetPaused)) ||
         !VerifyBytes(kAddrMainIsPaused, kSigMainIsPaused, sizeof(kSigMainIsPaused)) ||
-        !VerifyBytes(kAddrMainIsServerStopped, kSigMainIsServerStopped, sizeof(kSigMainIsServerStopped)) ||
+        !VerifyBytes(kAddrMainIsServerReady, kSigMainIsServerReady, sizeof(kSigMainIsServerReady)) ||
         !VerifyBytes(kAddrSoundSysSetPaused, kSigSoundSysSetPaused, sizeof(kSigSoundSysSetPaused)) ||
         !VerifyBytes(kAddrMixManagerSetPaused, kSigMixManagerSetPaused, sizeof(kSigMixManagerSetPaused)) ||
         !VerifyBytes(kAddrMutexLock, kSigMutexLock, sizeof(kSigMutexLock)) ||
