@@ -1,6 +1,10 @@
-# Rivals Unleashed
+<p align="center">
+  <img src="assets/logo.webp" alt="Rivals Unleashed" width="400">
+</p>
 
-A standalone, Frosty-free x64 framerate unlocker, full-scene frame interpolator, audio fix, and display/input stability suite for Need for Speed: Rivals.
+<p align="center">
+  A standalone, Frosty-free x64 framerate unlocker, full-scene frame interpolator, audio fix, and display/input stability suite for <strong>Need for Speed: Rivals</strong>.
+</p>
 
 ## Features
 
@@ -8,7 +12,7 @@ A standalone, Frosty-free x64 framerate unlocker, full-scene frame interpolator,
 - **Frosty Mod Manager Not Required**: Dynamically rewires Frostbite `DataBusData` `PropertyConnection` fields in memory at runtime while remaining compatible if launched alongside Frosty mods.
 - **Full-Scene Render Interpolation**: Smoothly interpolates player/AI vehicles, wheels, lights/sirens, tire VFX, active aero spoilers/airbrakes, driver skeleton poses (`Ant.ForcePoseUpdate`), per-instance `CinebotCamera` shots, 3D AR/HUD elements (including Speed Camera tags), weapon reticules, map cursor friction, helicopters, projectiles, and procedural world animations.
 - **Vanilla Stability & Bug Fixes**:
-  - **Terrain Virtual Texture (VT) Fix**: Prevents vanilla VT pool exhaustion that causes blurry/buggy terrain textures and streaming crashes during long sessions.
+  - **Terrain Virtual Texture Fix**: Prevents vanilla VT pool exhaustion that causes blurry/buggy terrain textures and streaming crashes during long sessions.
   - **AI Pathfinding Crash Fix**: Guards `bfx::RemoveResource` navigation mesh unloading to eliminate vanilla open-world streaming crashes.
   - **Hot Pursuit Event Launcher Fix**: Fixes Hot Pursuit and interceptor events failing to start or immediately aborting.
 - **Standalone Ginsu Engine Audio Fix**: Dynamically scales the `GinsuPlayer` synthesizer slew rate and clamps sample buffers so every car's engine and NOS audio works cleanly at high FPS without custom sound bundles.
