@@ -27,6 +27,8 @@ SRWLOCK g_saveLock = SRWLOCK_INIT;
 Config g_config{};
 std::atomic<bool> g_singlePlayerPauseEnabled{true};
 std::atomic<bool> g_headphoneBinauralEnabled{true};
+std::atomic<bool> g_headphoneDryBypassEnabled{true};
+std::atomic<bool> g_lfeEffectsRoutingEnabled{true};
 std::filesystem::path g_iniPath{};
 
 std::string Trim(std::string_view sv) {
@@ -379,6 +381,8 @@ void Config::Update(const Config& updated) {
     g_config = sanitized;
     g_singlePlayerPauseEnabled.store(sanitized.singlePlayerPause, std::memory_order_release);
     g_headphoneBinauralEnabled.store(sanitized.fixHeadphoneBinaural, std::memory_order_release);
+    g_headphoneDryBypassEnabled.store(sanitized.fixHeadphoneDryBypass, std::memory_order_release);
+    g_lfeEffectsRoutingEnabled.store(sanitized.fixLfeEffectsRouting, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_configLock);
 }
 
@@ -395,6 +399,14 @@ void Config::SetSinglePlayerPauseEnabled(bool enabled) noexcept {
 
 bool Config::IsHeadphoneBinauralEnabled() noexcept {
     return g_headphoneBinauralEnabled.load(std::memory_order_acquire);
+}
+
+bool Config::IsHeadphoneDryBypassEnabled() noexcept {
+    return g_headphoneDryBypassEnabled.load(std::memory_order_acquire);
+}
+
+bool Config::IsLfeEffectsRoutingEnabled() noexcept {
+    return g_lfeEffectsRoutingEnabled.load(std::memory_order_acquire);
 }
 
 bool Config::Load(const std::filesystem::path& iniPath) {
@@ -416,6 +428,8 @@ bool Config::Load(const std::filesystem::path& iniPath) {
         g_config = loaded;
         g_singlePlayerPauseEnabled.store(loaded.singlePlayerPause, std::memory_order_release);
         g_headphoneBinauralEnabled.store(loaded.fixHeadphoneBinaural, std::memory_order_release);
+        g_headphoneDryBypassEnabled.store(loaded.fixHeadphoneDryBypass, std::memory_order_release);
+        g_lfeEffectsRoutingEnabled.store(loaded.fixLfeEffectsRouting, std::memory_order_release);
         ReleaseSRWLockExclusive(&g_configLock);
         return false;
     }
@@ -426,6 +440,8 @@ bool Config::Load(const std::filesystem::path& iniPath) {
         g_config = loaded;
         g_singlePlayerPauseEnabled.store(loaded.singlePlayerPause, std::memory_order_release);
         g_headphoneBinauralEnabled.store(loaded.fixHeadphoneBinaural, std::memory_order_release);
+        g_headphoneDryBypassEnabled.store(loaded.fixHeadphoneDryBypass, std::memory_order_release);
+        g_lfeEffectsRoutingEnabled.store(loaded.fixLfeEffectsRouting, std::memory_order_release);
         ReleaseSRWLockExclusive(&g_configLock);
         return false;
     }
@@ -562,6 +578,14 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.fixHeadphoneBinaural = ParseBool(val, loaded.fixHeadphoneBinaural);
                 continue;
             }
+            if (key == "fixheadphonedrybypass" || key == "headphonedrybypass" || key == "drybypassnonspatial") {
+                loaded.fixHeadphoneDryBypass = ParseBool(val, loaded.fixHeadphoneDryBypass);
+                continue;
+            }
+            if (key == "fixlfeeffectsrouting" || key == "fixlferouting" || key == "lfeeffectsroutingfix") {
+                loaded.fixLfeEffectsRouting = ParseBool(val, loaded.fixLfeEffectsRouting);
+                continue;
+            }
             if (key == "mastervolume" || key == "volume") {
                 loaded.masterVolume = ParseMasterVolume(val, loaded.masterVolume);
                 continue;
@@ -641,6 +665,8 @@ bool Config::Load(const std::filesystem::path& iniPath) {
     g_config = loaded;
     g_singlePlayerPauseEnabled.store(loaded.singlePlayerPause, std::memory_order_release);
     g_headphoneBinauralEnabled.store(loaded.fixHeadphoneBinaural, std::memory_order_release);
+    g_headphoneDryBypassEnabled.store(loaded.fixHeadphoneDryBypass, std::memory_order_release);
+    g_lfeEffectsRoutingEnabled.store(loaded.fixLfeEffectsRouting, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_configLock);
     return true;
 }

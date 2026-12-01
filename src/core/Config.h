@@ -35,6 +35,8 @@ struct Config {
     bool fixDriverAnimation = true;
     bool fixEngineAudio = true;
     bool fixHeadphoneBinaural = true;
+    bool fixHeadphoneDryBypass = true;
+    bool fixLfeEffectsRouting = true;
     int masterVolume = 100;      // 0..100 overall EAAudioCore DacAmplitude percentage
     AudioSpeakersMode speakers = AudioSpeakersMode::Stereo;
     bool borderlessFullscreen = true;
@@ -59,6 +61,8 @@ struct Config {
     static bool IsSinglePlayerPauseEnabled() noexcept;
     static void SetSinglePlayerPauseEnabled(bool enabled) noexcept;
     static bool IsHeadphoneBinauralEnabled() noexcept;
+    static bool IsHeadphoneDryBypassEnabled() noexcept;
+    static bool IsLfeEffectsRoutingEnabled() noexcept;
     static bool Load(const std::filesystem::path& iniPath);
     static bool Save();
 };

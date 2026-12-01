@@ -260,6 +260,7 @@ void HeadphoneBinauralDsp::ProcessChunk(const float* inFL,  const float* inC,  c
                                         const float* inRL,  const float* inRR,
                                         const float* inFRL, const float* inFRR,
                                         const float* inLFE,
+                                        const float* dryAddL, const float* dryAddR,
                                         float* outL, float* outR, int chunkFrames)
 {
     std::memset(accL_, 0, static_cast<size_t>(chunkFrames) * sizeof(float));
@@ -334,7 +335,19 @@ void HeadphoneBinauralDsp::ProcessChunk(const float* inFL,  const float* inC,  c
     erLpfStateL_ = FlushDenormalFloat(lpfL);
     erLpfStateR_ = FlushDenormalFloat(lpfR);
 
-    // 5. Transparent C^2 output soft-limiter keeping peaks strictly within [-1.0, +1.0].
+    // 5. Optional post-binaural / pre-soft-clip dry stereo summing (Tier 2 non-diegetic bypass).
+    if (dryAddL != nullptr) {
+        for (int i = 0; i < chunkFrames; ++i) {
+            accL_[i] += SanitizeSample(dryAddL[i]);
+        }
+    }
+    if (dryAddR != nullptr) {
+        for (int i = 0; i < chunkFrames; ++i) {
+            accR_[i] += SanitizeSample(dryAddR[i]);
+        }
+    }
+
+    // 6. Transparent C^2 output soft-limiter keeping wet + dry peaks strictly within [-1.0, +1.0].
     for (int i = 0; i < chunkFrames; ++i) {
         outL[i] = TransparentSoftClip(accL_[i], kSoftClipThreshold, kSoftClipHeadroom);
         outR[i] = TransparentSoftClip(accR_[i], kSoftClipThreshold, kSoftClipHeadroom);
@@ -342,7 +355,8 @@ void HeadphoneBinauralDsp::ProcessChunk(const float* inFL,  const float* inC,  c
 }
 
 void HeadphoneBinauralDsp::Process(const float* const* chPtrs, int numChannels,
-                                   float* outL, float* outR, int numFrames)
+                                   float* outL, float* outR, int numFrames,
+                                   const float* dryAddL, const float* dryAddR)
 {
     if (outL == nullptr || outR == nullptr || numFrames <= 0) {
         return;
@@ -356,7 +370,7 @@ void HeadphoneBinauralDsp::Process(const float* const* chPtrs, int numChannels,
         ClearState();
     }
 
-    if (chPtrs == nullptr || numChannels <= 0) {
+    if ((chPtrs == nullptr || numChannels <= 0) && dryAddL == nullptr && dryAddR == nullptr) {
         std::memset(outL, 0, static_cast<size_t>(numFrames) * sizeof(float));
         std::memset(outR, 0, static_cast<size_t>(numFrames) * sizeof(float));
         return;
@@ -372,43 +386,9 @@ void HeadphoneBinauralDsp::Process(const float* const* chPtrs, int numChannels,
     const float* baseFRR = nullptr;
     const float* baseLFE = nullptr;
 
-    if (numChannels >= 8) {
-        // 7.1: 0=FL, 1=C, 2=FR, 3=RL, 4=RR, 5=FRL, 6=FRR, 7=LFE
-        baseFL  = chPtrs[0];
-        baseC   = chPtrs[1];
-        baseFR  = chPtrs[2];
-        baseRL  = chPtrs[3];
-        baseRR  = chPtrs[4];
-        baseFRL = chPtrs[5];
-        baseFRR = chPtrs[6];
-        baseLFE = chPtrs[7];
-    } else if (numChannels == 6) {
-        // 5.1: 0=FL, 1=C, 2=FR, 3=RL, 4=RR, 5=LFE
-        baseFL  = chPtrs[0];
-        baseC   = chPtrs[1];
-        baseFR  = chPtrs[2];
-        baseRL  = chPtrs[3];
-        baseRR  = chPtrs[4];
-        baseLFE = chPtrs[5];
-    } else if (numChannels == 4) {
-        // Quad: 0=FL, 1=FR, 2=RL, 3=RR
-        baseFL = chPtrs[0];
-        baseFR = chPtrs[1];
-        baseRL = chPtrs[2];
-        baseRR = chPtrs[3];
-    } else if (numChannels >= 2) {
-        // Stereo (and safe fallback for 3/5/7): 0=FL, 1=FR (+ 2=C if odd >= 3)
-        if (numChannels == 3) {
-            baseFL = chPtrs[0];
-            baseC  = chPtrs[1];
-            baseFR = chPtrs[2];
-        } else if (numChannels == 5) {
-            baseFL = chPtrs[0];
-            baseC  = chPtrs[1];
-            baseFR = chPtrs[2];
-            baseRL = chPtrs[3];
-            baseRR = chPtrs[4];
-        } else if (numChannels == 7) {
+    if (chPtrs != nullptr && numChannels > 0) {
+        if (numChannels >= 8) {
+            // 7.1: 0=FL, 1=C, 2=FR, 3=RL, 4=RR, 5=FRL, 6=FRR, 7=LFE
             baseFL  = chPtrs[0];
             baseC   = chPtrs[1];
             baseFR  = chPtrs[2];
@@ -416,13 +396,49 @@ void HeadphoneBinauralDsp::Process(const float* const* chPtrs, int numChannels,
             baseRR  = chPtrs[4];
             baseFRL = chPtrs[5];
             baseFRR = chPtrs[6];
-        } else {
+            baseLFE = chPtrs[7];
+        } else if (numChannels == 6) {
+            // 5.1: 0=FL, 1=C, 2=FR, 3=RL, 4=RR, 5=LFE
+            baseFL  = chPtrs[0];
+            baseC   = chPtrs[1];
+            baseFR  = chPtrs[2];
+            baseRL  = chPtrs[3];
+            baseRR  = chPtrs[4];
+            baseLFE = chPtrs[5];
+        } else if (numChannels == 4) {
+            // Quad: 0=FL, 1=FR, 2=RL, 3=RR
             baseFL = chPtrs[0];
             baseFR = chPtrs[1];
+            baseRL = chPtrs[2];
+            baseRR = chPtrs[3];
+        } else if (numChannels >= 2) {
+            // Stereo (and safe fallback for 3/5/7): 0=FL, 1=FR (+ 2=C if odd >= 3)
+            if (numChannels == 3) {
+                baseFL = chPtrs[0];
+                baseC  = chPtrs[1];
+                baseFR = chPtrs[2];
+            } else if (numChannels == 5) {
+                baseFL = chPtrs[0];
+                baseC  = chPtrs[1];
+                baseFR = chPtrs[2];
+                baseRL = chPtrs[3];
+                baseRR = chPtrs[4];
+            } else if (numChannels == 7) {
+                baseFL  = chPtrs[0];
+                baseC   = chPtrs[1];
+                baseFR  = chPtrs[2];
+                baseRL  = chPtrs[3];
+                baseRR  = chPtrs[4];
+                baseFRL = chPtrs[5];
+                baseFRR = chPtrs[6];
+            } else {
+                baseFL = chPtrs[0];
+                baseFR = chPtrs[1];
+            }
+        } else {
+            // Mono: route to flat Center (0 deg).
+            baseC = chPtrs[0];
         }
-    } else {
-        // Mono: route to flat Center (0 deg).
-        baseC = chPtrs[0];
     }
 
     int offset = 0;
@@ -437,6 +453,8 @@ void HeadphoneBinauralDsp::Process(const float* const* chPtrs, int numChannels,
             (baseFRL != nullptr) ? (baseFRL + offset) : nullptr,
             (baseFRR != nullptr) ? (baseFRR + offset) : nullptr,
             (baseLFE != nullptr) ? (baseLFE + offset) : nullptr,
+            (dryAddL != nullptr) ? (dryAddL + offset) : nullptr,
+            (dryAddR != nullptr) ? (dryAddR + offset) : nullptr,
             outL + offset,
             outR + offset,
             chunk);

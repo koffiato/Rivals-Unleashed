@@ -51,9 +51,14 @@ public:
 
     // Processes numFrames samples from chPtrs[0..numChannels-1] into stereo outL/outR.
     // Supports 8ch (7.1), 6ch (5.1, ch5=LFE), 4ch (quad), 2ch (stereo), and 1ch (mono).
+    // Optional dryAddL/dryAddR buffers (e.g., bypassed non-diegetic stereo Music/UI/VO)
+    // are sanitized and summed post-binaural / pre-soft-clip so the C^2 limiter acts
+    // once cleanly on wet + dry. Passing nullptr is bit-identical to wet-only processing.
     // Safe for arbitrary numFrames (internally chunked to kBlockSize) and in-place aliasing.
     void Process(const float* const* chPtrs, int numChannels,
-                 float* outL, float* outR, int numFrames);
+                 float* outL, float* outR, int numFrames,
+                 const float* dryAddL = nullptr,
+                 const float* dryAddR = nullptr);
 
 private:
     static constexpr int kNumSpatialSpeakers = 6; // FL, FR, RL, RR, FRL, FRR
@@ -101,10 +106,11 @@ private:
     };
 
     void ClearState();
-    void ProcessChunk(const float* inFL, const float* inC,  const float* inFR,
-                      const float* inRL, const float* inRR,
+    void ProcessChunk(const float* inFL,  const float* inC,  const float* inFR,
+                      const float* inRL,  const float* inRR,
                       const float* inFRL, const float* inFRR,
                       const float* inLFE,
+                      const float* dryAddL, const float* dryAddR,
                       float* outL, float* outR, int chunkFrames);
 
     void ProcessSpeaker(SpeakerState& st, const float* in, int chunkFrames,
