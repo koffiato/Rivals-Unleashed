@@ -36,8 +36,8 @@ constexpr std::array<float, Hrir::kHrirLength> ReverseHrir(
 // Reversed 16-byte-aligned HRIR tables for strictly causal dot-product convolution:
 //   y[i] = sum_{k=0}^{63} h[k] * x[i - k] = sum_{j=0}^{63} hRev[j] * buf[i + j]
 // where buf[63 + i] = x[i] and hRev[j] = h[63 - j].
-alignas(16) constexpr auto kHrir30IpsiRev    = ReverseHrir(Hrir::kHrir30Ipsi);
-alignas(16) constexpr auto kHrir30ContraRev  = ReverseHrir(Hrir::kHrir30Contra);
+alignas(16) constexpr auto kHrir45IpsiRev    = ReverseHrir(Hrir::kHrir45Ipsi);
+alignas(16) constexpr auto kHrir45ContraRev  = ReverseHrir(Hrir::kHrir45Contra);
 alignas(16) constexpr auto kHrir110IpsiRev   = ReverseHrir(Hrir::kHrir110Ipsi);
 alignas(16) constexpr auto kHrir110ContraRev = ReverseHrir(Hrir::kHrir110Contra);
 alignas(16) constexpr auto kHrir150IpsiRev   = ReverseHrir(Hrir::kHrir150Ipsi);
@@ -287,13 +287,14 @@ void HeadphoneBinauralDsp::ProcessChunk(const float* inFL,  const float* inC,  c
         }
     }
 
-    // 3. Six horizontal planar virtual speakers (Rivals Pan2D1 angles: +/-30, +/-110, +/-150 deg).
+    // 3. Six horizontal planar virtual speakers (+/-45, +/-110, +/-150 deg) with 1400 Hz LR4
+    //    split-band ITD/pinna crossover on every speaker (zero HF comb filtering on rear beds).
     //    Left-side speakers (FL, RL, FRL): ipsi -> L, contra -> R.
     //    Right-side speakers (FR, RR, FRR): ipsi -> R, contra -> L.
-    ProcessSpeaker(speakers_[0], inFL,  chunkFrames, Hrir::kItdDelay30,
-                   kHrir30IpsiRev.data(),  kHrir30ContraRev.data(),  accL_, accR_);
-    ProcessSpeaker(speakers_[1], inFR,  chunkFrames, Hrir::kItdDelay30,
-                   kHrir30IpsiRev.data(),  kHrir30ContraRev.data(),  accR_, accL_);
+    ProcessSpeaker(speakers_[0], inFL,  chunkFrames, Hrir::kItdDelay45,
+                   kHrir45IpsiRev.data(),  kHrir45ContraRev.data(),  accL_, accR_);
+    ProcessSpeaker(speakers_[1], inFR,  chunkFrames, Hrir::kItdDelay45,
+                   kHrir45IpsiRev.data(),  kHrir45ContraRev.data(),  accR_, accL_);
     ProcessSpeaker(speakers_[2], inRL,  chunkFrames, Hrir::kItdDelay110,
                    kHrir110IpsiRev.data(), kHrir110ContraRev.data(), accL_, accR_);
     ProcessSpeaker(speakers_[3], inRR,  chunkFrames, Hrir::kItdDelay110,

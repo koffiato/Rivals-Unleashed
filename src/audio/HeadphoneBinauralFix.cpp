@@ -167,6 +167,13 @@ constexpr int64_t  kSendPollGapMs  = 350;
 constexpr float kStereoFrontCoeff    = 0.70710678f; // 1/sqrt(2) (-3.01 dB)
 constexpr float kStereoSurroundCoeff = 0.50000000f; // -6.02 dB
 
+// Local VO sidechain ducking envelope follower matching MasterPatch_HP2 node [59] (V01.P1):
+//   Threshold = -24.0 dBFS (10^(-24/20)), Ratio = 2:1, Attack = 0 ms, Release = 400 ms @ 48 kHz.
+constexpr float kVoDuckThreshold         = 0.0630957344f; // 10^(-24/20) on raw 1ch VO
+constexpr float kVoDuckReleaseCoeff      = 0.99994792f;   // exp(-1 / (0.4 * 48000))
+constexpr float kVoDuckBlockReleaseCoeff = 0.98675516f;   // exp(-256 / (0.4 * 48000))
+constexpr float kInvVoFoldGain           = 1.0f / kStereoSurroundCoeff; // recovers raw post-V34.P2 VO
+
 struct EaHrtfEncoderHeader {
     uint32_t numInputChannels;    // +0x00 (8=7.1, 6=5.1, 4=quad, 2=stereo, 1=mono)
     uint32_t delayLineLen;        // +0x04 (96 = 0x60)
@@ -196,7 +203,6 @@ struct MasterPatchTargets {
     uint8_t         sendInCh[kDrySlotCount]{}; // expected input channels: 8, 2, 8, 1
     const uint32_t* dacModePtr  = nullptr;     // &(V00.P7 + 0x58)
     const float*    sfxGainPtr  = nullptr;     // &(V02.P1 + 0x58)
-    const uint8_t*  duckCompPtr = nullptr;     // V01.P1
     const float*    mGain1Ptr   = nullptr;     // &(V00.P1 + 0x58)
     const uint8_t*  mCompPtr    = nullptr;     // V00.P3
     const float*    mGain4Ptr   = nullptr;     // &(V00.P4 + 0x58)
@@ -212,9 +218,10 @@ struct Tier2DryState {
     std::atomic<bool>     tier2Armed{false};
     std::atomic<uint32_t> activeSlotMask{0};
 
-    // V00 audio-thread-only 64-sample linear gain ramp state.
+    // V00 audio-thread-only 64-sample linear gain ramp & local VO ducking envelope state.
     float                 prevSlotGain[kDrySlotCount]{1.0f, 1.0f, 1.0f, 1.0f};
     bool                  prevSlotGainInit = false;
+    float                 voDuckEnv        = 0.0f;
 };
 
 // Seqlock-protected POD diagnostic record published by audio thread, logged off-thread.
@@ -635,7 +642,6 @@ bool TryFingerprintMasterPatchSeh(
         outTargets.sendInCh[kDrySlotVo]         = 1U;
         outTargets.dacModePtr  = reinterpret_cast<const uint32_t*>(v00P7 + kOffDacOutputMode);
         outTargets.sfxGainPtr  = reinterpret_cast<const float*>(v02P1 + kOffGainAmplitude);
-        outTargets.duckCompPtr = reinterpret_cast<const uint8_t*>(v01P1);
         outTargets.mGain1Ptr   = reinterpret_cast<const float*>(v00P1 + kOffGainAmplitude);
         outTargets.mCompPtr    = reinterpret_cast<const uint8_t*>(v00P3);
         outTargets.mGain4Ptr   = reinterpret_cast<const float*>(v00P4 + kOffGainAmplitude);
@@ -1026,6 +1032,7 @@ void __fastcall Hooked_HrtfEncoderProcess(
         !self || !ctx) {
         g_wasBypassed = true;
         g_tier2.prevSlotGainInit = false;
+        g_tier2.voDuckEnv = 0.0f;
         if (orig) {
             orig(self, ctx, outChannels);
         }
@@ -1038,6 +1045,7 @@ void __fastcall Hooked_HrtfEncoderProcess(
         self->numTaps != kBank0TapCount) {
         g_wasBypassed = true;
         g_tier2.prevSlotGainInit = false;
+        g_tier2.voDuckEnv = 0.0f;
         if (orig) {
             orig(self, ctx, outChannels);
         }
@@ -1063,6 +1071,7 @@ void __fastcall Hooked_HrtfEncoderProcess(
     if (!g_sampleRateIs48k) {
         g_wasBypassed = true;
         g_tier2.prevSlotGainInit = false;
+        g_tier2.voDuckEnv = 0.0f;
         if (orig) {
             orig(self, ctx, outChannels);
         }
@@ -1080,6 +1089,7 @@ void __fastcall Hooked_HrtfEncoderProcess(
         outBuf->channelStride < static_cast<uint16_t>(kBlockFrames)) {
         g_wasBypassed = true;
         g_tier2.prevSlotGainInit = false;
+        g_tier2.voDuckEnv = 0.0f;
         if (orig) {
             orig(self, ctx, outChannels);
         }
@@ -1096,6 +1106,7 @@ void __fastcall Hooked_HrtfEncoderProcess(
     if (didReset) {
         g_binauralDsp.Reset();
         g_tier2.prevSlotGainInit = false;
+        g_tier2.voDuckEnv = 0.0f;
     }
     g_lastCallQpc = nowQpc.QuadPart;
     g_wasBypassed = false;
@@ -1134,14 +1145,44 @@ void __fastcall Hooked_HrtfEncoderProcess(
     const float* dryAddL = nullptr;
     const float* dryAddR = nullptr;
 
-    if (!didReset &&
-        !targetsChanged &&
-        dryMask != 0U &&
-        g_tier2.tier2Armed.load(std::memory_order_acquire) &&
-        Config::IsHeadphoneDryBypassEnabled()) {
+    const bool tier2Active = !didReset &&
+                             !targetsChanged &&
+                             g_tier2.tier2Armed.load(std::memory_order_acquire) &&
+                             Config::IsHeadphoneDryBypassEnabled();
+
+    // Update local VO sidechain envelope follower on every active tick (matching MasterPatch_HP2
+    // V01.P1: -24 dBFS thresh, 2:1 ratio, 0 ms attack, 400 ms release @ 48 kHz). Runs even when
+    // V01 is idle (Hideout, menus, SP pause) so dry Music/UI ducking works and never freezes.
+    float gDuck = 1.0f;
+    if (tier2Active) {
+        float voEnv = g_tier2.voDuckEnv;
+        if ((dryMask & (1U << kDrySlotVo)) != 0U) {
+            const float* const voL = g_tier2DryL[kDrySlotVo];
+            for (int i = 0; i < kBlockFrames; ++i) {
+                const float s = voL[i];
+                const float rawVo = std::isfinite(s) ? (std::fabs(s) * kInvVoFoldGain) : 0.0f;
+                voEnv *= kVoDuckReleaseCoeff;
+                if (rawVo > voEnv) {
+                    voEnv = rawVo;
+                }
+            }
+        } else {
+            voEnv *= kVoDuckBlockReleaseCoeff;
+        }
+        if (!std::isfinite(voEnv) || voEnv < 1e-12f) {
+            voEnv = 0.0f;
+        }
+        g_tier2.voDuckEnv = voEnv;
+        if (voEnv > kVoDuckThreshold) {
+            gDuck = std::clamp(std::sqrt(kVoDuckThreshold / voEnv), 1e-4f, 1.0f);
+        }
+    } else {
+        g_tier2.voDuckEnv = 0.0f;
+    }
+
+    if (tier2Active && dryMask != 0U) {
         const MasterPatchTargets& t = g_tier2.targets[g_tier2.activeTargetIdx.load(std::memory_order_acquire)];
         const float gSfx    = ClampGain(*t.sfxGainPtr);
-        const float gDuck   = ReadCompressorGain(t.duckCompPtr);
         const float gCompM  = ReadCompressorGain(t.mCompPtr);
         const float gMaster = ClampGain(*t.mGain1Ptr) * gCompM * ClampGain(*t.mGain4Ptr) * ClampGain(*t.mDacAmpPtr);
 
@@ -1279,6 +1320,7 @@ void InstallHeadphoneBinauralFix() {
     g_tier2.tier2Armed.store(false, std::memory_order_release);
     g_tier2.activeSlotMask.store(0U, std::memory_order_release);
     g_tier2.prevSlotGainInit = false;
+    g_tier2.voDuckEnv        = 0.0f;
     g_lastRefreshQpc.store(0, std::memory_order_release);
     g_lfePatchedByUs.store(false, std::memory_order_release);
     g_lastPublishedDiag = DiagRecord{};
@@ -1423,6 +1465,7 @@ void ShutdownHeadphoneBinauralFix() {
 
     g_tier2.activeSlotMask.store(0U, std::memory_order_release);
     g_tier2.prevSlotGainInit = false;
+    g_tier2.voDuckEnv        = 0.0f;
     g_binauralDsp.Reset();
     g_lastEncoder     = nullptr;
     g_lastInChannels  = 0;

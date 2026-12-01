@@ -13,9 +13,9 @@ namespace RivalsAudio {
 // Models Criterion's Planar-7.1 binaural architecture:
 //   - Causal 64-tap @ 48 kHz SSE2/scalar FIR convolution using diffuse-field-
 //     equalized minimum-phase HRIRs derived from SADIE II Subject D1 (Neumann
-//     KU100, native 48 kHz, Apache 2.0 via OpenAL Soft) at Rivals' exact Pan2D1
-//     speaker angles (+/-30, 0, +/-110, +/-150 deg), calibrated to EA Rivals'
-//     exact MODE_STEREO diffuse-field headroom (-7.48 dB avg).
+//     KU100, native 48 kHz, Apache 2.0 via OpenAL Soft) at +/-45, 0, +/-110,
+//     +/-150 deg (matching Unbound BM[6] + Rivals IrReverb/WallTracker front
+//     stage), calibrated to EA Rivals' exact MODE_STEREO headroom (-7.48 dB avg).
 //   - Exact flat -6.02 dB (0.5000f) delta impulse on Center (ch1, 0 deg).
 //   - 1400 Hz 4th-order Linkwitz-Riley (LR4) split-band crossover: applies
 //     per-ear ITD pre-delay ONLY to the < 1400 Hz low band; feeds the > 1400 Hz
@@ -70,18 +70,18 @@ private:
     static constexpr int kItdBufSize         = 64;
     static constexpr int kItdBufMask         = kItdBufSize - 1;
 
-    // Early-reflection externalizer parameters (RL/RR/FRL/FRR only, zero feedback).
+    // Early-reflection externalizer parameters (RL/RR/FRL/FRR only, zero feedback, zero FL/FR ER).
     // 4 mutually-prime tap delays: 461 (9.60 ms), 523 (10.90 ms), 631 (13.15 ms), 719 (14.98 ms).
-    // 1-pole air-absorption LPF @ 4.0 kHz; gains scaled proportionally with EA MODE_STEREO
-    // HRIR headroom (+0.0404 ipsi / -0.0520 xfeed on 0.5*(RL+FRL) and 0.5*(RR+FRR)).
+    // 1-pole air-absorption LPF @ 4.0 kHz; gains (+0.062 ipsi / -0.080 xfeed on 0.5*(RL+FRL) and
+    // 0.5*(RR+FRR)) sit ~-21.6 dB below RL direct sound — subtle externalization with zero boxiness.
     static constexpr int   kErBufSize   = 1024;
     static constexpr int   kErBufMask   = kErBufSize - 1;
     static constexpr int   kErTapIpsiL  = 461;
     static constexpr int   kErTapIpsiR  = 523;
     static constexpr int   kErTapXFeedL = 719; // R_surr -> L ear
     static constexpr int   kErTapXFeedR = 631; // L_surr -> R ear
-    static constexpr float kErGainIpsi  = +0.0404f;
-    static constexpr float kErGainXFeed = -0.0520f;
+    static constexpr float kErGainIpsi  = +0.062f;
+    static constexpr float kErGainXFeed = -0.080f;
     static constexpr float kErLpfA      = 0.592384847f; // exp(-2*pi*4000/48000)
     static constexpr float kErLpfB      = 0.407615153f; // 1 - kErLpfA
 
