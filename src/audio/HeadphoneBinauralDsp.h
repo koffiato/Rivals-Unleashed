@@ -14,17 +14,19 @@ namespace RivalsAudio {
 //   - Causal 64-tap @ 48 kHz SSE2/scalar FIR convolution using diffuse-field-
 //     equalized minimum-phase HRIRs derived from SADIE II Subject D1 (Neumann
 //     KU100, native 48 kHz, Apache 2.0 via OpenAL Soft) at Rivals' exact Pan2D1
-//     speaker angles (+/-30, 0, +/-110, +/-150 deg).
-//   - Exact flat -3.01 dB (1/sqrt(2)) delta impulse on Center (ch1, 0 deg).
+//     speaker angles (+/-30, 0, +/-110, +/-150 deg), calibrated to EA Rivals'
+//     exact MODE_STEREO diffuse-field headroom (-7.48 dB avg).
+//   - Exact flat -6.02 dB (0.5000f) delta impulse on Center (ch1, 0 deg).
 //   - 1400 Hz 4th-order Linkwitz-Riley (LR4) split-band crossover: applies
 //     per-ear ITD pre-delay ONLY to the < 1400 Hz low band; feeds the > 1400 Hz
 //     high band directly into the HRIR FIR with zero ITD pre-delay.
-//   - Clean HRTF bypass for LFE (ch7 in 8ch, ch5 in 6ch) folded at -3.01 dB
-//     into both outL and outR.
+//   - Clean HRTF bypass for LFE (ch7 in 8ch, ch5 in 6ch) folded at -9.03 dB
+//     (0.3536f) into both outL and outR.
 //   - Subtle 4-tap low-passed (4 kHz) decorrelated early-reflection externalizer
 //     on surround channels (RL/RR/FRL/FRR) with zero feedback / zero ringing.
-//   - C^2-smooth transparent output soft-limiter (identity for |x| <= 0.92,
-//     smoothly bounded strictly within [-1.0, +1.0] for peaks).
+//   - Zero-latency stereo-linked peak-envelope limiter (0.92 ceiling, 60 ms
+//     smooth release, bit-exact 0% THD identity <= 0.92) + C^2 safety soft-
+//     clipper (T = 0.95, strictly bounded within [-1.0, +1.0]).
 //   - Zero heap allocations inside Process(), denormal/NaN-safe, and lock-free
 //     thread-safe Reset().
 class HeadphoneBinauralDsp {
@@ -70,22 +72,24 @@ private:
 
     // Early-reflection externalizer parameters (RL/RR/FRL/FRR only, zero feedback).
     // 4 mutually-prime tap delays: 461 (9.60 ms), 523 (10.90 ms), 631 (13.15 ms), 719 (14.98 ms).
-    // 1-pole air-absorption LPF @ 4.0 kHz; gains: +0.070 ipsi (-23.1 dB), -0.090 contra (-20.9 dB)
-    // applied to 0.5*(RL+FRL) and 0.5*(RR+FRR) (effective per-channel tap gains: -29.1 dB / -26.9 dB).
+    // 1-pole air-absorption LPF @ 4.0 kHz; gains scaled proportionally with EA MODE_STEREO
+    // HRIR headroom (+0.0404 ipsi / -0.0520 xfeed on 0.5*(RL+FRL) and 0.5*(RR+FRR)).
     static constexpr int   kErBufSize   = 1024;
     static constexpr int   kErBufMask   = kErBufSize - 1;
     static constexpr int   kErTapIpsiL  = 461;
     static constexpr int   kErTapIpsiR  = 523;
     static constexpr int   kErTapXFeedL = 719; // R_surr -> L ear
     static constexpr int   kErTapXFeedR = 631; // L_surr -> R ear
-    static constexpr float kErGainIpsi  = +0.070f;
-    static constexpr float kErGainXFeed = -0.090f;
+    static constexpr float kErGainIpsi  = +0.0404f;
+    static constexpr float kErGainXFeed = -0.0520f;
     static constexpr float kErLpfA      = 0.592384847f; // exp(-2*pi*4000/48000)
     static constexpr float kErLpfB      = 0.407615153f; // 1 - kErLpfA
 
-    // Transparent C^2 soft-limiter constants.
-    static constexpr float kSoftClipThreshold = 0.92f;
-    static constexpr float kSoftClipHeadroom  = 1.0f - kSoftClipThreshold;
+    // Zero-latency stereo-linked peak-envelope limiter + C^2 safety soft-clipper.
+    static constexpr float kLimiterCeiling      = 0.92f;
+    static constexpr float kLimiterReleaseCoeff = 0.99965284f; // exp(-1 / (0.060 * 48000))
+    static constexpr float kSoftClipThreshold   = 0.95f;
+    static constexpr float kSoftClipHeadroom    = 1.0f - kSoftClipThreshold;
 
     struct BiquadState {
         double z1 = 0.0;
@@ -128,6 +132,9 @@ private:
     float erLpfStateL_        = 0.0f;
     float erLpfStateR_        = 0.0f;
     int   erWriteIdx_         = 0;
+
+    // Stereo-linked peak-envelope limiter state.
+    float limiterEnv_ = 0.0f;
 
     // Per-chunk stereo accumulation buffers (ensures in-place aliasing safety).
     float accL_[kBlockSize] = {};

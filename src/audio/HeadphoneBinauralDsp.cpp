@@ -191,6 +191,8 @@ void HeadphoneBinauralDsp::ClearState()
     erLpfStateR_ = 0.0f;
     erWriteIdx_  = 0;
 
+    limiterEnv_  = 0.0f;
+
     std::memset(accL_, 0, sizeof(accL_));
     std::memset(accR_, 0, sizeof(accR_));
 }
@@ -266,19 +268,20 @@ void HeadphoneBinauralDsp::ProcessChunk(const float* inFL,  const float* inC,  c
     std::memset(accL_, 0, static_cast<size_t>(chunkFrames) * sizeof(float));
     std::memset(accR_, 0, static_cast<size_t>(chunkFrames) * sizeof(float));
 
-    // 1. Center (0 deg): exact flat -3.01 dB (0.70710678f) delta impulse (0.00 dB ripple, 0 ms ITD).
+    // 1. Center (0 deg): exact flat -6.02 dB (0.5000f) delta impulse (0.00 dB ripple, 0 ms ITD),
+    //    matching EA MODE_STEREO C->L/R and Tier 2 V34 [VO] to 0.00 dB.
     if (inC != nullptr) {
         for (int i = 0; i < chunkFrames; ++i) {
-            const float c = SanitizeSample(inC[i]) * Hrir::kCenterAndLfeGain;
+            const float c = SanitizeSample(inC[i]) * Hrir::kCenterGain;
             accL_[i] += c;
             accR_[i] += c;
         }
     }
 
-    // 2. LFE: bypass HRTF completely and fold cleanly at -3.01 dB (0.70710678f) into L & R.
+    // 2. LFE: bypass HRTF completely and fold cleanly at -9.03 dB (0.3536f) into L & R.
     if (inLFE != nullptr) {
         for (int i = 0; i < chunkFrames; ++i) {
-            const float lfe = SanitizeSample(inLFE[i]) * Hrir::kCenterAndLfeGain;
+            const float lfe = SanitizeSample(inLFE[i]) * Hrir::kLfeGain;
             accL_[i] += lfe;
             accR_[i] += lfe;
         }
@@ -347,11 +350,23 @@ void HeadphoneBinauralDsp::ProcessChunk(const float* inFL,  const float* inC,  c
         }
     }
 
-    // 6. Transparent C^2 output soft-limiter keeping wet + dry peaks strictly within [-1.0, +1.0].
+    // 6. Zero-latency stereo-linked peak-envelope limiter (0.92 ceiling, 60 ms smooth release)
+    //    + C^2 safety soft-clipper (T = 0.95) keeping wet + dry peaks strictly within [-1.0, +1.0].
+    float limEnv = limiterEnv_;
     for (int i = 0; i < chunkFrames; ++i) {
-        outL[i] = TransparentSoftClip(accL_[i], kSoftClipThreshold, kSoftClipHeadroom);
-        outR[i] = TransparentSoftClip(accR_[i], kSoftClipThreshold, kSoftClipHeadroom);
+        const float rawL = SanitizeSample(accL_[i]);
+        const float rawR = SanitizeSample(accR_[i]);
+        const float peak = std::max(std::fabs(rawL), std::fabs(rawR));
+
+        const float decayed = limEnv * kLimiterReleaseCoeff;
+        limEnv = (peak > decayed) ? peak : decayed;
+
+        const float gain = (limEnv <= kLimiterCeiling) ? 1.0f : (kLimiterCeiling / limEnv);
+
+        outL[i] = TransparentSoftClip(rawL * gain, kSoftClipThreshold, kSoftClipHeadroom);
+        outR[i] = TransparentSoftClip(rawR * gain, kSoftClipThreshold, kSoftClipHeadroom);
     }
+    limiterEnv_ = FlushDenormalFloat(limEnv);
 }
 
 void HeadphoneBinauralDsp::Process(const float* const* chPtrs, int numChannels,
