@@ -8,6 +8,7 @@
 #include "core/Memory.h"
 
 #include "audio/GinsuAudioFix.h"
+#include "audio/HeadphoneBinauralFix.h"
 #include "display/DisplayAndInputFix.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/PathfindingFix.h"
@@ -78,7 +79,7 @@ void InitializeAllSubsystems() {
 
     const Config& cfg = Config::Get();
     log::Info(
-        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Borderless=%d, WinMode=%d, AA=%d, ResScale=%d, HighDPI=%d, Keyboard=%d, ImpulseTriggers=%d, SkipPopups=%d, SkipIntro=%d, SkippableIntro=%d, FastLoad=%d, SPPause=%d, Watchdog=%d",
+        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Binaural=%d, Borderless=%d, WinMode=%d, AA=%d, ResScale=%d, HighDPI=%d, Keyboard=%d, ImpulseTriggers=%d, SkipPopups=%d, SkipIntro=%d, SkippableIntro=%d, FastLoad=%d, SPPause=%d, Watchdog=%d",
         GetBuildTargetName(),
         cfg.maxFps,
         cfg.vsync,
@@ -87,6 +88,7 @@ void InitializeAllSubsystems() {
         cfg.enableUIAndHud ? 1 : 0,
         cfg.fixDriverAnimation ? 1 : 0,
         cfg.fixEngineAudio ? 1 : 0,
+        cfg.fixHeadphoneBinaural ? 1 : 0,
         cfg.borderlessFullscreen ? 1 : 0,
         static_cast<int>(cfg.windowMode),
         static_cast<int>(cfg.antiAliasing),
@@ -133,6 +135,10 @@ void InitializeAllSubsystems() {
 
     if (cfg.fixEngineAudio) {
         audio::ApplyGinsuAudioFixes();
+    }
+
+    if (cfg.fixHeadphoneBinaural) {
+        audio::InstallHeadphoneBinauralFix();
     }
 
     log::Info("All enabled Rivals-Unleashed subsystems initialized.");
@@ -209,6 +215,7 @@ void OnProcessDetach(LPVOID lpvReserved) {
     }
 
     interp::ShutdownHelicopterInterpolation();
+    audio::ShutdownHeadphoneBinauralFix();
     gameplay::ShutdownSinglePlayerPauseFix();
     diag::ShutdownHangDebugger();
 

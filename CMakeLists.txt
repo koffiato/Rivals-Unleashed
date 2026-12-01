@@ -60,6 +60,8 @@ add_library(ru_common STATIC
     src/gameplay/SinglePlayerPauseFix.cpp
     src/input/ImpulseTriggerFix.cpp
     src/audio/GinsuAudioFix.cpp
+    src/audio/HeadphoneBinauralDsp.cpp
+    src/audio/HeadphoneBinauralFix.cpp
     src/interpolation/VehicleInterpolation.cpp
     src/interpolation/HelicopterInterpolation.cpp
     src/interpolation/WheelAndFxInterpolation.cpp

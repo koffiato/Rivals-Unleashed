@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include "HeadphoneBinauralHrir.h"
+
+#include <atomic>
+#include <cstdint>
+
+namespace RivalsAudio {
+
+// Standalone Planar-7.1 binaural DSP engine for Need for Speed: Rivals.
+//
+// Models Criterion's Planar-7.1 binaural architecture:
+//   - Causal 64-tap @ 48 kHz SSE2/scalar FIR convolution using diffuse-field-
+//     equalized minimum-phase HRIRs derived from SADIE II Subject D1 (Neumann
+//     KU100, native 48 kHz, Apache 2.0 via OpenAL Soft) at Rivals' exact Pan2D1
+//     speaker angles (+/-30, 0, +/-110, +/-150 deg).
+//   - Exact flat -3.01 dB (1/sqrt(2)) delta impulse on Center (ch1, 0 deg).
+//   - 1400 Hz 4th-order Linkwitz-Riley (LR4) split-band crossover: applies
+//     per-ear ITD pre-delay ONLY to the < 1400 Hz low band; feeds the > 1400 Hz
+//     high band directly into the HRIR FIR with zero ITD pre-delay.
+//   - Clean HRTF bypass for LFE (ch7 in 8ch, ch5 in 6ch) folded at -3.01 dB
+//     into both outL and outR.
+//   - Subtle 4-tap low-passed (4 kHz) decorrelated early-reflection externalizer
+//     on surround channels (RL/RR/FRL/FRR) with zero feedback / zero ringing.
+//   - C^2-smooth transparent output soft-limiter (identity for |x| <= 0.92,
+//     smoothly bounded strictly within [-1.0, +1.0] for peaks).
+//   - Zero heap allocations inside Process(), denormal/NaN-safe, and lock-free
+//     thread-safe Reset().
+class HeadphoneBinauralDsp {
+public:
+    static constexpr int kSampleRate = 48000;
+    static constexpr int kBlockSize  = 256;
+    static constexpr int kNumInputChannels = 8; // 0=FL, 1=C, 2=FR, 3=RL, 4=RR, 5=FRL, 6=FRR, 7=LFE
+
+    // Static LR4 1400 Hz @ 48 kHz biquad coefficients (publicly inspectable for verification).
+    static constexpr double kCrossoverHz = 1400.0;
+    static constexpr double kLr4LpB0 = 0.0074168155459040522;
+    static constexpr double kLr4LpB1 = 0.014833631091808104;
+    static constexpr double kLr4LpB2 = 0.0074168155459040522;
+    static constexpr double kLr4HpB0 = 0.87843264443541547;
+    static constexpr double kLr4HpB1 = -1.7568652888708309;
+    static constexpr double kLr4HpB2 = 0.87843264443541547;
+    static constexpr double kLr4A1   = -1.7420316577790227;
+    static constexpr double kLr4A2   = 0.77169891996263895;
+
+    HeadphoneBinauralDsp();
+
+    // Thread-safe, lock-free state reset (takes effect at the start of the next Process call).
+    void Reset();
+
+    // Processes numFrames samples from chPtrs[0..numChannels-1] into stereo outL/outR.
+    // Supports 8ch (7.1), 6ch (5.1, ch5=LFE), 4ch (quad), 2ch (stereo), and 1ch (mono).
+    // Safe for arbitrary numFrames (internally chunked to kBlockSize) and in-place aliasing.
+    void Process(const float* const* chPtrs, int numChannels,
+                 float* outL, float* outR, int numFrames);
+
+private:
+    static constexpr int kNumSpatialSpeakers = 6; // FL, FR, RL, RR, FRL, FRR
+    static constexpr int kHrirLen            = Hrir::kHrirLength;
+    static constexpr int kHrirHistory        = kHrirLen - 1;
+    static constexpr int kFirBufSize         = ((kHrirHistory + kBlockSize + 15) / 16) * 16;
+    static constexpr int kItdBufSize         = 64;
+    static constexpr int kItdBufMask         = kItdBufSize - 1;
+
+    // Early-reflection externalizer parameters (RL/RR/FRL/FRR only, zero feedback).
+    // 4 mutually-prime tap delays: 461 (9.60 ms), 523 (10.90 ms), 631 (13.15 ms), 719 (14.98 ms).
+    // 1-pole air-absorption LPF @ 4.0 kHz; gains: +0.070 ipsi (-23.1 dB), -0.090 contra (-20.9 dB)
+    // applied to 0.5*(RL+FRL) and 0.5*(RR+FRR) (effective per-channel tap gains: -29.1 dB / -26.9 dB).
+    static constexpr int   kErBufSize   = 1024;
+    static constexpr int   kErBufMask   = kErBufSize - 1;
+    static constexpr int   kErTapIpsiL  = 461;
+    static constexpr int   kErTapIpsiR  = 523;
+    static constexpr int   kErTapXFeedL = 719; // R_surr -> L ear
+    static constexpr int   kErTapXFeedR = 631; // L_surr -> R ear
+    static constexpr float kErGainIpsi  = +0.070f;
+    static constexpr float kErGainXFeed = -0.090f;
+    static constexpr float kErLpfA      = 0.592384847f; // exp(-2*pi*4000/48000)
+    static constexpr float kErLpfB      = 0.407615153f; // 1 - kErLpfA
+
+    // Transparent C^2 soft-limiter constants.
+    static constexpr float kSoftClipThreshold = 0.92f;
+    static constexpr float kSoftClipHeadroom  = 1.0f - kSoftClipThreshold;
+
+    struct BiquadState {
+        double z1 = 0.0;
+        double z2 = 0.0;
+    };
+
+    struct SpeakerState {
+        BiquadState lp1;
+        BiquadState lp2;
+        BiquadState hp1;
+        BiquadState hp2;
+
+        float itdBuf[kItdBufSize] = {};
+        int   itdWriteIdx         = 0;
+
+        float firBufIpsi[kFirBufSize]   = {};
+        float firBufContra[kFirBufSize] = {};
+    };
+
+    void ClearState();
+    void ProcessChunk(const float* inFL, const float* inC,  const float* inFR,
+                      const float* inRL, const float* inRR,
+                      const float* inFRL, const float* inFRR,
+                      const float* inLFE,
+                      float* outL, float* outR, int chunkFrames);
+
+    void ProcessSpeaker(SpeakerState& st, const float* in, int chunkFrames,
+                        int itdContraSamples,
+                        const float* hRevIpsi, const float* hRevContra,
+                        float* earIpsiAcc, float* earContraAcc);
+
+    std::atomic<bool> resetRequested_{false};
+
+    SpeakerState speakers_[kNumSpatialSpeakers];
+
+    // Surround early-reflection externalizer state.
+    float erBufL_[kErBufSize] = {};
+    float erBufR_[kErBufSize] = {};
+    float erLpfStateL_        = 0.0f;
+    float erLpfStateR_        = 0.0f;
+    int   erWriteIdx_         = 0;
+
+    // Per-chunk stereo accumulation buffers (ensures in-place aliasing safety).
+    float accL_[kBlockSize] = {};
+    float accR_[kBlockSize] = {};
+};
+
+} // namespace RivalsAudio

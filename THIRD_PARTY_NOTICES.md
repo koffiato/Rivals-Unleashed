@@ -129,3 +129,30 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+---
+
+## SADIE II Database (Subject D1) & OpenAL Soft Default HRTF Dataset
+- **Authors:** Cal Armstrong, Lewis Thresh, Damian Murphy, and Gavin Kearney (The Audio Lab, Department of Electronic Engineering, University of York, UK); OpenAL Soft (`Default HRTF.mhr`, commit `cb3c3f34bc286fba888fe89544c93a36eb5704d7`)
+- **Sources:**
+  - https://www.york.ac.uk/sadie-project/database.html
+  - https://github.com/kcat/openal-soft/blob/master/hrtf/Default%20HRTF.mhr
+- **License:** Apache License, Version 2.0
+- **Usage:** `src/audio/HeadphoneBinauralHrir.h` derives diffuse-field-equalized 64-tap minimum-phase Planar-7.1 HRIR tables at native 48 kHz from the SADIE II Subject D1 (Neumann KU100) dataset distributed as OpenAL Soft's `Default HRTF.mhr`.
+
+```text
+Copyright (c) 2018 The Audio Lab, Department of Electronic Engineering, University of York
+OpenAL Soft Default HRTF Dataset (derived from SADIE II Subject D1)
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+```
