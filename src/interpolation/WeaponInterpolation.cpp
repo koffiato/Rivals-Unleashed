@@ -2,6 +2,7 @@
 #include "interpolation/WeaponInterpolation.h"
 
 #include "core/Config.h"
+#include "core/EngineSettings.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/SideTable.h"
@@ -86,13 +87,17 @@ void __fastcall Hook_Weapon_FrameInterpolationUpdate(
     using BaseUpdateFn = void(__fastcall*)(void*, const fb::EntityUpdateInfo&);
     auto baseFrameInterpUpdate = reinterpret_cast<BaseUpdateFn>(0x1402BA9C0ULL);
 
+    baseFrameInterpUpdate(self, info);
+
+    if (ru::engine::IsSimulationPaused()) {
+        return;
+    }
+
     if (auto* st = s_weaponStates.Find(self)) {
         if (st->interpolatedTransform.hasOutgoingConnections()) {
             ApplyWeaponStateInterpolation(*st, info.interpolationFactor);
         }
     }
-
-    baseFrameInterpUpdate(self, info);
 }
 
 void __fastcall Hook_Weapon_OnDeinit(ClientVehicleWeaponEntityNative* self, const EntityDeinitInfo& info) {

@@ -208,6 +208,7 @@ void OnProcessDetach(LPVOID lpvReserved) {
         return;
     }
 
+    interp::ShutdownHelicopterInterpolation();
     gameplay::ShutdownSinglePlayerPauseFix();
     diag::ShutdownHangDebugger();
 
