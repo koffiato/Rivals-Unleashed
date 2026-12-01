@@ -175,7 +175,7 @@ constexpr size_t    kOffBusExposedObj         = 0x40ULL;        // kind == 1 Ful
 constexpr size_t    kOffRefObjBlueprint       = 0x18ULL;        // ReferenceObjectData::Blueprint (Blueprint*)
 constexpr size_t    kOffAssetName             = 0x10ULL;        // Asset::Name (const char*)
 constexpr uintptr_t kBlueprintVtableMin       = 0x1413AA000ULL; // .rdata vtable lower bound
-constexpr uintptr_t kBlueprintVtableMax       = 0x141D00000ULL; // .rdata vtable upper bound
+constexpr uintptr_t kBlueprintVtableMax       = 0x1419F0288ULL; // .rdata vtable upper bound
 
 // Verified unpacked prologue byte signatures
 constexpr uint8_t kSigMainUpdate[16] = {
@@ -323,7 +323,27 @@ using FnGetBusInfo          = void(__fastcall*)(void* bus, void* outBusInfo);
 using FnGetDeltaProp        = void*(__fastcall*)(void* data, void* outPropRef, void* busInfo);
 using FnPropGetPtr          = void*(__fastcall*)(void* propRef, void* typeInfo);
 using FnPropNotify          = void(__fastcall*)(void* outProp, bool notifyFlag);
-using FnUpdaterUpdate       = void(__fastcall*)(void* updater, void* updateInfo);
+using FnUpdaterUpdate       = void(__fastcall*)(void* updater, const fb::UpdateInfo* updateInfo, void* queryData);
+
+#pragma pack(push, 1)
+struct XInputVibrationState {
+    uint16_t wLeftMotorSpeed;
+    uint16_t wRightMotorSpeed;
+};
+#pragma pack(pop)
+static_assert(sizeof(XInputVibrationState) == 4, "Unexpected XInputVibrationState size!");
+using FnXInputSetState = DWORD(WINAPI*)(DWORD dwUserIndex, XInputVibrationState* pVibration);
+
+struct alignas(16) PaddedUpdateInfo {
+    fb::UpdateInfo info{};
+    uint8_t        tailPad[64 - sizeof(fb::UpdateInfo)]{};
+};
+static_assert(offsetof(fb::UpdateInfo, queryResult) == 0x00, "Unexpected UpdateInfo::queryResult offset!");
+static_assert(offsetof(fb::UpdateInfo, deltaTime) == 0x08, "Unexpected UpdateInfo::deltaTime offset!");
+static_assert(offsetof(fb::UpdateInfo, interpolationFactor) == 0x0C, "Unexpected UpdateInfo::interpolationFactor offset!");
+static_assert(offsetof(fb::UpdateInfo, ticks) == 0x10, "Unexpected UpdateInfo::ticks offset!");
+static_assert(offsetof(fb::UpdateInfo, updatePass) == 0x14, "Unexpected UpdateInfo::updatePass offset!");
+static_assert(sizeof(PaddedUpdateInfo) == 64, "Unexpected PaddedUpdateInfo size!");
 
 struct DelayEntry {
     uintptr_t entity;
@@ -411,6 +431,58 @@ size_t    g_audioPausedExcludedCount = 0;
 // One-shot diagnostic tracking for blocked Driving Pause Menu opens (main thread only)
 uintptr_t      g_lastLoggedBlockedMenuRoot = 0;
 GateFailReason g_lastLoggedBlockedReason   = GateFailReason::Eligible;
+
+// Lock-free reentrancy guard (avoids static thread_local / .tls$ emission) & reusable pump scratch buffers
+std::atomic<DWORD>      g_activePumpTid{0};
+std::vector<uintptr_t>  g_pumpTargetsScratch;
+std::vector<FiredDelay> g_firedDelaysScratch;
+
+class ScopedPumpGuard {
+public:
+    ScopedPumpGuard() noexcept {
+        const DWORD tid = GetCurrentThreadId();
+        DWORD expected = 0;
+        m_acquired = g_activePumpTid.compare_exchange_strong(
+            expected, tid, std::memory_order_acq_rel, std::memory_order_acquire);
+    }
+
+    ~ScopedPumpGuard() noexcept {
+        if (m_acquired) {
+            g_activePumpTid.store(0, std::memory_order_release);
+        }
+    }
+
+    bool Acquired() const noexcept { return m_acquired; }
+
+    ScopedPumpGuard(const ScopedPumpGuard&) = delete;
+    ScopedPumpGuard& operator=(const ScopedPumpGuard&) = delete;
+
+private:
+    bool m_acquired = false;
+};
+
+void SilenceXInputRumbleFallback() noexcept {
+    static constexpr const wchar_t* kXInputDlls[] = {
+        L"xinput1_4.dll",
+        L"xinput1_3.dll",
+        L"xinput9_1_0.dll",
+    };
+
+    for (const wchar_t* dllName : kXInputDlls) {
+        HMODULE mod = GetModuleHandleW(dllName);
+        if (!mod) {
+            continue;
+        }
+        auto setState = reinterpret_cast<FnXInputSetState>(GetProcAddress(mod, "XInputSetState"));
+        if (!setState) {
+            continue;
+        }
+        XInputVibrationState zeroVib{0u, 0u};
+        for (DWORD userIndex = 0; userIndex < 4u; ++userIndex) {
+            setState(userIndex, &zeroVib);
+        }
+    }
+}
 
 // ============================================================================
 // Low-Level Pointer, .pdata, String & SEH Safety Helpers
@@ -1123,8 +1195,10 @@ void PumpSequenceEntities(float dt) {
     auto flushDeferredSeq = reinterpret_cast<FnFlushPending>(kAddrFlushDeferredSeq);
     auto seqUpdateSingle  = reinterpret_cast<FnSeqUpdateSingle>(kAddrSeqUpdateSingle);
 
-    std::vector<uintptr_t> targets;
-    targets.reserve(64);
+    std::vector<uintptr_t>& targets = g_pumpTargetsScratch;
+    if (targets.capacity() < 64u) {
+        targets.reserve(64u);
+    }
 
     for (size_t pass = 0; pass < 9u; ++pass) {
         uintptr_t updaterAddr = 0;
@@ -1277,8 +1351,11 @@ void PumpDelayEntities(float dt) {
         return;
     }
 
-    std::vector<FiredDelay> fired;
-    fired.reserve(16);
+    std::vector<FiredDelay>& fired = g_firedDelaysScratch;
+    fired.clear();
+    if (fired.capacity() < 16u) {
+        fired.reserve(16u);
+    }
 
     // Pass 1: decrement matching UI DelayEntity entries and swap-pop expired entries
     size_t idx = 0;
@@ -1376,8 +1453,10 @@ void PumpIntegerDeltaEntities() {
 
     flushPending(reinterpret_cast<void*>(updaterAddr));
 
-    std::vector<uintptr_t> targets;
-    targets.reserve(16);
+    std::vector<uintptr_t>& targets = g_pumpTargetsScratch;
+    if (targets.capacity() < 64u) {
+        targets.reserve(64u);
+    }
     SnapshotUiEntitiesFromUpdater(updaterAddr, /*requireSeqPlaying=*/false, targets);
 
     for (uintptr_t entityAddr : targets) {
@@ -1478,8 +1557,10 @@ void PumpDeltaEntities() {
 
     flushPending(reinterpret_cast<void*>(updaterAddr));
 
-    std::vector<uintptr_t> targets;
-    targets.reserve(8);
+    std::vector<uintptr_t>& targets = g_pumpTargetsScratch;
+    if (targets.capacity() < 64u) {
+        targets.reserve(64u);
+    }
     SnapshotUiEntitiesFromUpdater(updaterAddr, /*requireSeqPlaying=*/false, targets);
 
     for (uintptr_t entityAddr : targets) {
@@ -1586,8 +1667,10 @@ void PumpStopWatchEntities(float dt) {
     auto propNotify        = reinterpret_cast<FnPropNotify>(kAddrPropNotify);
     auto busFireByHash     = reinterpret_cast<FnBusFireEventByHash>(kAddrBusFireEventByHash);
 
-    std::vector<uintptr_t> targets;
-    targets.reserve(16);
+    std::vector<uintptr_t>& targets = g_pumpTargetsScratch;
+    if (targets.capacity() < 64u) {
+        targets.reserve(64u);
+    }
 
     for (size_t pass = 0; pass < 9u; ++pass) {
         uintptr_t updaterAddr = 0;
@@ -1663,20 +1746,23 @@ bool VerifySingletonUpdaterSeh(uintptr_t updaterAddr, uintptr_t expectedFnAddr) 
     }
 }
 
-void PumpSingletonUpdater(uintptr_t globalPtrAddr, uintptr_t expectedFnAddr, uint32_t updatePass, float dt) {
+void PumpSingletonUpdater(uintptr_t globalPtrAddr, uintptr_t expectedFnAddr, fb::UpdatePass updatePass, float dt) {
     uintptr_t updaterAddr = 0;
     if (!ReadPtrSeh(globalPtrAddr, updaterAddr) || !VerifySingletonUpdaterSeh(updaterAddr, expectedFnAddr)) {
         return;
     }
 
-    alignas(16) uint8_t updateInfo[64]{};
-    const uint32_t tickCount = 1u;
-    std::memcpy(updateInfo + 0x00, &updatePass, sizeof(updatePass));
-    std::memcpy(updateInfo + 0x08, &dt, sizeof(dt));
-    std::memcpy(updateInfo + 0x10, &tickCount, sizeof(tickCount));
+    PaddedUpdateInfo padded{};
+    padded.info.queryResult         = nullptr;
+    padded.info.deltaTime           = dt;
+    padded.info.interpolationFactor = 1.0f;
+    padded.info.ticks               = 1u;
+    padded.info.updatePass          = updatePass;
+    padded.info.currentTick         = 0u;
     reinterpret_cast<FnUpdaterUpdate>(expectedFnAddr)(
         reinterpret_cast<void*>(updaterAddr),
-        updateInfo);
+        &padded.info,
+        nullptr);
 }
 
 void OnPostUISystemUpdate(float realDeltaTime) {
@@ -1687,12 +1773,11 @@ void OnPostUISystemUpdate(float realDeltaTime) {
         return;
     }
 
-    // Reentrancy guard in case a pumped event synchronously re-enters UISystem::update
-    static thread_local bool t_inPump = false;
-    if (t_inPump) {
+    // Lock-free RAII reentrancy guard (zero TLS / safe against exceptions or synchronous re-entry)
+    ScopedPumpGuard pumpGuard;
+    if (!pumpGuard.Acquired()) {
         return;
     }
-    t_inPump = true;
 
     const float dt = fb::clamp(realDeltaTime, 0.0f, 0.05f);
 
@@ -1705,14 +1790,12 @@ void OnPostUISystemUpdate(float realDeltaTime) {
     PumpSequenceEntities(dt);
 
     // Purely-UI Pass 1 (LetterBox) & Pass 2 (Map POIs, Gamepad status, dirty UI widget flush)
-    PumpSingletonUpdater(kGlobalLetterBoxUpdater, kAddrLetterBoxUpdate, 1u, dt);
-    PumpSingletonUpdater(kGlobalUiPoiProviderUpd, kAddrUiPoiProviderUpdate, 2u, dt);
-    PumpSingletonUpdater(kGlobalUiCollectiblePoiUpd, kAddrUiCollectiblePoiUpdate, 2u, dt);
-    PumpSingletonUpdater(kGlobalUiEventPoiUpd, kAddrUiEventPoiUpdate, 2u, dt);
-    PumpSingletonUpdater(kGlobalRemotePadStatusUpd, kAddrRemotePadStatusUpdate, 2u, dt);
-    PumpSingletonUpdater(kGlobalUiEntityManagerUpd, kAddrUiEntityManagerUpdate, 2u, dt);
-
-    t_inPump = false;
+    PumpSingletonUpdater(kGlobalLetterBoxUpdater, kAddrLetterBoxUpdate, fb::UpdatePass_PostSim, dt);
+    PumpSingletonUpdater(kGlobalUiPoiProviderUpd, kAddrUiPoiProviderUpdate, fb::UpdatePass_PostFrame, dt);
+    PumpSingletonUpdater(kGlobalUiCollectiblePoiUpd, kAddrUiCollectiblePoiUpdate, fb::UpdatePass_PostFrame, dt);
+    PumpSingletonUpdater(kGlobalUiEventPoiUpd, kAddrUiEventPoiUpdate, fb::UpdatePass_PostFrame, dt);
+    PumpSingletonUpdater(kGlobalRemotePadStatusUpd, kAddrRemotePadStatusUpdate, fb::UpdatePass_PostFrame, dt);
+    PumpSingletonUpdater(kGlobalUiEntityManagerUpd, kAddrUiEntityManagerUpdate, fb::UpdatePass_PostFrame, dt);
 }
 
 // ============================================================================
@@ -1768,10 +1851,12 @@ void ResetSessionClockOffset() noexcept {
 }
 
 double __fastcall Hooked_GetSessionClockTime(void* clockPtr) {
-    const double rawNow = g_origGetSessionClockTime(clockPtr);
-    const auto   key    = reinterpret_cast<uintptr_t>(clockPtr);
+    const auto key = reinterpret_cast<uintptr_t>(clockPtr);
 
+    // Serialize original call (pure lock-free QPC math on [clockPtr + 0xA0..0xB8]) together
+    // with slot->lastRaw / virtual offset updates to eliminate data & preemption races.
     AcquireSRWLockExclusive(&g_clockLock);
+    const double rawNow = g_origGetSessionClockTime(clockPtr);
 
     // Find existing per-clock slot or allocate/LRU-evict one (used only for zero-jitter freeze
     // and monotonic clamping; BOTH Client and Server share the single global g_totalPausedSec).
@@ -1848,6 +1933,7 @@ void EngagePause(void* mainPtr, const PauseGateSnapshot& snap) noexcept {
     reinterpret_cast<FnMainSetPaused>(kAddrMainSetPaused)(mainPtr, true);
     engine::SetSimulationPaused(true);
     g_pausedByUs.store(true, std::memory_order_release);
+    SilenceXInputRumbleFallback();
     g_lastLoggedBlockedMenuRoot = 0;
     g_lastLoggedBlockedReason   = GateFailReason::Eligible;
     log::Info(

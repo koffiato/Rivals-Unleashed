@@ -268,7 +268,7 @@ constexpr LocEntry kCustomStrings[] = {
      "Automatically skips the startup logos and opening intro video when launching the game."},
     {"ID_RU_SP_PAUSE", "Pause in Single-Player"},
     {"ID_RU_SP_PAUSE_HELP",
-     "Pauses gameplay simulation and world audio when opening the Pause Menu in offline Single-Player mode."},
+     "Pauses gameplay simulation and world audio when opening the Pause Menu while driving in Single-Player mode."},
 
     // AUDIO Settings
     {"ID_RU_AUDIO_SPEAKERS_HELP",

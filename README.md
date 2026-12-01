@@ -14,7 +14,7 @@
 - **Native Frostbite Settings Menu Integration**: Expands the native in-game menus with live apply, two-way `RivalsUnleashed.ini` persistence, and `Reset to Default` honoring shipped Rivals Unleashed defaults:
   - **PC Settings**: Window Mode, VSync, Limit FPS, Resolution Scale Slider (with fixed post-resample AR event chevrons), native **Anti-Aliasing** (`FXAA`, and `SMAA`), **Graphics Presets**, plus unlocked native **Texture Quality**, **Mesh Quality**, **Terrain Quality**, **Undergrowth Quality**, and **Ambient Occlusion** settings.
   - **Audio Settings**: Restored **Master Volume** slider and restored **Speakers** mixing modes (`Stereo`, `Headphones`, `5.1 Surround`, `7.1 Surround`).
-  - **Game Settings & Extras**: Added in-game **Impulse Triggers** and **Skip Intro** toggles with clear descriptions, plus a little something to top it all off.
+  - **Game Settings & Extras**: Added in-game **Impulse Triggers**, **Skip Intro**, and **Pause in Single-Player** toggles with clear descriptions, plus a little something to top it all off.
 - **Vanilla Stability & UI/Camera Fixes**:
   - **Terrain Virtual Texture Fix**: Prevents vanilla VT pool exhaustion that causes blurry/buggy terrain textures and streaming crashes during long sessions.
   - **AI Pathfinding Crash Fix**: Guards `bfx::RemoveResource` navigation mesh unloading to eliminate vanilla open-world streaming crashes.
@@ -28,6 +28,7 @@
   - Automatically bypasses both dead EA server shutdown startup popups (`Error Code: 00090005`) via the native offline singleplayer sign-in flow while preserving local savegames and DLC entitlements.
   - Makes startup boot logos and opening intro videos skippable with any keyboard key, mouse button, or controller button, plus an optional instant intro skip (`SkipIntro = false` by default) that leaves Career/story cutscenes untouched.
 - **Faster Loading Screens**: Unlocks a 20 ms CAS bundle decompression slice during loads (vs. vanilla's 3 ms slice that sits idle 91% of each 30 FPS frame), boosts pending texture/mesh streaming queues, removes artificial 300 ms fade hold timers, and yields synchronous poll loops.
+- **Native Single-Player Pause**: Freezes gameplay simulation, event/pursuit/cooldown timers, physics, AI, world audio, and controller rumble when opening the Pause Menu while driving in Single-Player mode—keeping the Map, Settings, scrollable submenus, and menu audio fully responsive (automatically disabled in AllDrive multiplayer and Hideouts).
 - **Built-In Diagnostics**: Non-invasive 4-second frame-stall & crash `.pdata` stack unwinder (`HangWatchdog`) logging to `RivalsUnleashed.log`, plus a standalone `tools/AttachDebugger.ps1` live thread inspector.
 - **Flexible Deployment**: Builds as `dinput8.dll` (recommended), or `RivalsUnleashed.asi` if you want to use it with other mods.
 
@@ -99,6 +100,11 @@ HangWatchdog = true
 ; Automatically skips the startup boot logo and opening intro video before the
 ; title screen without touching Career/story cutscenes (true / false).
 SkipIntro = false
+
+; Pauses gameplay simulation, timers, AI, physics, and world audio when opening
+; the Pause Menu while driving in Single-Player mode, keeping the Pause Menu,
+; Map, Settings, and menu sound effects fully responsive (true / false).
+SinglePlayerPause = true
 ```
 
 ## Diagnostics & Live Debugging
