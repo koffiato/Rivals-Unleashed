@@ -160,7 +160,7 @@ float3 YCoCgToRGB(float3 ycc)
 
 // Ray-AABB intersection from prevYcc toward box center (Playdead/Inside TAA clip):
 // preserves hue/chroma on bright brake lights, police lightbars, and speculars without color clipping artifacts.
-float3 ClipAABB(float3 aabbMin, float3 aabbMax, float3 prevSample, float3 center)
+float3 ClipAABB(float3 aabbMin, float3 aabbMax, float3 prevSample)
 {
     float3 pClip = 0.5 * (aabbMax + aabbMin);
     float3 eClip = 0.5 * (aabbMax - aabbMin) + 1e-5;
@@ -270,7 +270,7 @@ float4 main(PSInput input) : SV_Target
     float3 boxMax  = min(maxYcc, m1 + gamma * sigma);
 
     float3 prevYcc     = RGBToYCoCg(prevRgb);
-    float3 clampedYcc  = ClipAABB(boxMin, boxMax, prevYcc, c11);
+    float3 clampedYcc  = ClipAABB(boxMin, boxMax, prevYcc);
     float3 clampedRgb  = YCoCgToRGB(clampedYcc);
 
     // 4. 2-frame FIR temporal blend:
@@ -756,6 +756,12 @@ bool ExecuteCustomTemporalReprojectionSeh(
     }
 
     bool ok = false;
+    bool boundDepthTex = false;
+    bool swappedPsAndCb1 = false;
+    FnCtxSetTexture fnSetTexCleanup = nullptr;
+    uint32_t paramMainTex4Cleanup = 0;
+    FrostbiteSamplerDesc linearClamp{};
+
     __try {
         auto* renderCtx = reinterpret_cast<void*>(renderCtxAddr);
         const auto fnSetProg    = *reinterpret_cast<const FnCtxSetShaderProgram*>(renderCtxVft + 0x0F8ULL);
@@ -763,12 +769,14 @@ bool ExecuteCustomTemporalReprojectionSeh(
         const auto fnSetDs      = *reinterpret_cast<const FnCtxSetDepthStencil*>(renderCtxVft + 0x130ULL);
         const auto fnSetVsVec   = *reinterpret_cast<const FnCtxSetVecParam*>(renderCtxVft + 0x180ULL);
         const auto fnSetTex     = *reinterpret_cast<const FnCtxSetTexture*>(renderCtxVft + 0x1A0ULL);
-        const auto fnSetPsVec   = *reinterpret_cast<const FnCtxSetVecParam*>(renderCtxVft + 0x1C0ULL);
 
         const uint32_t paramMainTex  = *reinterpret_cast<const uint32_t*>(kGlobalParamMainTexture);
         const uint32_t paramMainTex2 = *reinterpret_cast<const uint32_t*>(kGlobalParamMainTexture2);
         const uint32_t paramMainTex4 = *reinterpret_cast<const uint32_t*>(kGlobalParamMainTexture4);
         const uint32_t paramRcpFrame = *reinterpret_cast<const uint32_t*>(kGlobalParamRcpFrame);
+
+        fnSetTexCleanup = fnSetTex;
+        paramMainTex4Cleanup = paramMainTex4;
 
         // 1. Bind Frostbite's ShaderProgram 0x6A (SMAATemporalReprojection, permutation 1 = reprojection)
         //    so Frostbite sets up VS, input layout, RS/BS/DS, and reflection for t0, t1, t3, s0, cb0.
@@ -777,12 +785,11 @@ bool ExecuteCustomTemporalReprojectionSeh(
         fnSetBlend(renderCtx, 0u);
         fnSetDs(renderCtx, kDepthStencilDisabledDesc);
 
-        FrostbiteSamplerDesc linearClamp{};
         fnSetTex(renderCtx, paramMainTex,  currTex,            &linearClamp); // t0 + s0
         fnSetTex(renderCtx, paramMainTex2, prevTex,            &linearClamp); // t1
         fnSetTex(renderCtx, paramMainTex4, frame.depthTexture, &linearClamp); // t3 (1x depth texture)
+        boundDepthTex = true;
         fnSetVsVec(renderCtx, paramRcpFrame, rcpFrameVec);
-        fnSetPsVec(renderCtx, paramRcpFrame, rcpFrameVec);
 
         // 2. Upload per-frame FP32 reprojection constants into cb1.
         D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -803,6 +810,7 @@ bool ExecuteCustomTemporalReprojectionSeh(
             // 3. Swap PS to our custom ps_5_0 and bind cb1 (Frostbite's flushState at 0x1405EE0D0
             //    only touches cb0 and never overwrites PSSetShader or cb1).
             d3dCtx->PSSetShader(psLocal, nullptr, 0);
+            swappedPsAndCb1 = true;
             d3dCtx->PSSetConstantBuffers(1, 1, &cbLocal);
 
             // 4. Submit fullscreen quad via Frostbite's native PostProcessSystem::drawQuad.
@@ -812,8 +820,11 @@ bool ExecuteCustomTemporalReprojectionSeh(
             //    so the next Frostbite pass re-binds its own pixel shader and sees zero DSV/SRV hazard.
             ID3D11Buffer* nullCb = nullptr;
             d3dCtx->PSSetConstantBuffers(1, 1, &nullCb);
-            fnSetTex(renderCtx, paramMainTex4, nullptr, &linearClamp);
             *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedPS) = nullptr;
+            swappedPsAndCb1 = false;
+
+            fnSetTex(renderCtx, paramMainTex4, nullptr, &linearClamp);
+            boundDepthTex = false;
 
             ok = true;
             if (!g_loggedFirstCustomDraw.exchange(true, std::memory_order_relaxed)) {
@@ -823,6 +834,25 @@ bool ExecuteCustomTemporalReprojectionSeh(
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         ok = false;
+    }
+
+    // Ensure cb1, depth SRV (t3), and Frostbite's cached PS slot are restored even if Map() failed
+    // or drawQuad() faulted inside the SEH block.
+    if (swappedPsAndCb1 || boundDepthTex) {
+        __try {
+            if (swappedPsAndCb1) {
+                ID3D11Buffer* nullCb = nullptr;
+                d3dCtx->PSSetConstantBuffers(1, 1, &nullCb);
+                *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedPS) = nullptr;
+            }
+            if (boundDepthTex && fnSetTexCleanup) {
+                fnSetTexCleanup(reinterpret_cast<void*>(renderCtxAddr),
+                                paramMainTex4Cleanup,
+                                nullptr,
+                                &linearClamp);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
     }
 
     psLocal->Release();
@@ -929,11 +959,14 @@ void InstallSmaaT2xFix() {
         return;
     }
 
+    auto* drawSmaaTarget = reinterpret_cast<LPVOID>(kAddrDrawSmaaTemporalReprojection);
     if (MH_CreateHook(
-            reinterpret_cast<LPVOID>(kAddrDrawSmaaTemporalReprojection),
+            drawSmaaTarget,
             reinterpret_cast<LPVOID>(&Hooked_DrawSmaaTemporalReprojection),
             reinterpret_cast<LPVOID*>(&g_origDrawSmaaTemporalReprojection)) != MH_OK ||
-        MH_EnableHook(reinterpret_cast<LPVOID>(kAddrDrawSmaaTemporalReprojection)) != MH_OK) {
+        MH_EnableHook(drawSmaaTarget) != MH_OK) {
+        MH_RemoveHook(drawSmaaTarget);
+        g_origDrawSmaaTemporalReprojection = nullptr;
         g_midHookCaptureSmaaT2x.reset();
         log::Error("SmaaT2xFix: failed to hook drawSmaaTemporalReprojection at 0x%llX.",
                    static_cast<unsigned long long>(kAddrDrawSmaaTemporalReprojection));
@@ -946,14 +979,37 @@ void InstallSmaaT2xFix() {
 }
 
 void ShutdownSmaaT2xFix() {
+    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    if (g_origDrawSmaaTemporalReprojection) {
+        auto* target = reinterpret_cast<LPVOID>(kAddrDrawSmaaTemporalReprojection);
+        MH_DisableHook(target);
+        MH_RemoveHook(target);
+        g_origDrawSmaaTemporalReprojection = nullptr;
+    }
+
     g_midHookCaptureSmaaT2x.reset();
+
+    AcquireSRWLockExclusive(&g_frameLock);
+    g_pendingFrame = PendingT2xFrame{};
+    g_lastWidth = 0;
+    g_lastHeight = 0;
+    g_lastFrameCount = 0;
+    g_hasPrevFrame = false;
+    ReleaseSRWLockExclusive(&g_frameLock);
+
     AcquireSRWLockExclusive(&g_d3dLock);
     ReleaseD3DResourcesLocked();
+    g_shaderCompileFailed = false;
     if (g_d3dCompilerModule) {
         FreeLibrary(g_d3dCompilerModule);
         g_d3dCompilerModule = nullptr;
     }
     ReleaseSRWLockExclusive(&g_d3dLock);
+
+    g_loggedFirstCustomDraw.store(false, std::memory_order_relaxed);
 }
 
 } // namespace ru::display

@@ -761,7 +761,7 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
     }
 
     {
-        const int aaMode = std::clamp(static_cast<int>(cfg.antiAliasing), 0, 4);
+        const int aaMode = std::clamp(static_cast<int>(cfg.antiAliasing), 0, 5);
         args.emplace_back("-WorldRender.PostProcessAntialiasingMode");
         args.emplace_back(std::to_string(aaMode));
 
