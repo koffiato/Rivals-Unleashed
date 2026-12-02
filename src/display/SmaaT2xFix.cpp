@@ -38,6 +38,8 @@ constexpr uintptr_t kAddrWorldRendererSmaaT2xHook  = 0x1406E246AULL;
 constexpr uintptr_t kAddrDrawSmaaTemporalReprojection = 0x1405CB610ULL;
 // PostProcessSystem::drawQuad (0x1405C90F0..0x1405C915C)
 constexpr uintptr_t kAddrPostProcessDrawQuad          = 0x1405C90F0ULL;
+// RenderView::updateMatrices (0x1405B22C0) — refreshes cached projectionMatrix (+0x2D0) when dirty (+0x90 & 1)
+constexpr uintptr_t kAddrRenderViewUpdateMatrices     = 0x1405B22C0ULL;
 
 // Verified Frostbite global shader parameter IDs used by drawSmaaTemporalReprojection (0x1405CB6AE..0x1405CB756):
 constexpr uintptr_t kGlobalParamMainTexture  = 0x141D360BCULL; // t0 (currColor)
@@ -60,6 +62,7 @@ constexpr uintptr_t kOffViewInternalHeight        = 0x329B4ULL; // uint32_t scal
 
 constexpr uintptr_t kOffRenderViewTransform       = 0x0000ULL;  // float[4][4] right/up/forward/trans (rows)
 constexpr uintptr_t kOffRenderViewJitterOffset    = 0x0040ULL;  // float2 (jx, jy) in screen fraction
+constexpr uintptr_t kOffRenderViewDirtyFlags      = 0x0090ULL;  // uint32_t dirty bitmask (bit 0 = matrices dirty)
 constexpr uintptr_t kOffRenderViewProjMatrix      = 0x02D0ULL;  // float[4][4] row-vector projection matrix
 
 constexpr uintptr_t kOffPpDrawCtxRcpFrame         = 0x0010ULL;  // float4 rcpFrame
@@ -257,11 +260,11 @@ float4 main(PSInput input) : SV_Target
     float3 sigma = sqrt(max(m2 - m1 * m1, 0.0));
 
     // Pixel motion speed (pixels per render frame):
-    // - Near rest (< 0.5 px): wider box (gamma=1.5 clamped to 3x3 min/max) keeps 100% of thin wire/specular RGSS.
+    // - Near rest (< 0.35 px): wider box (gamma=2.0 clamped to 3x3 min/max) keeps 100% of 1-px wire/specular RGSS.
     // - Under motion: tightens smoothly to gamma=1.0 to eliminate moving-car and disocclusion ghosting.
     float velPx    = length(velocityUV * frameSize);
     float motionT  = saturate((velPx - 0.35) / 8.0);
-    float gamma    = lerp(1.50, 1.00, motionT);
+    float gamma    = lerp(2.00, 1.00, motionT);
 
     float3 boxMin  = max(minYcc, m1 - gamma * sigma);
     float3 boxMax  = min(maxYcc, m1 + gamma * sigma);
@@ -296,6 +299,7 @@ using FnD3DCompile = HRESULT(WINAPI*)(
 
 using FnDrawSmaaTemporalReprojection = void(__fastcall*)(void* ppDrawCtx, void* currTex, void* prevTex, void* velTex);
 using FnPostProcessDrawQuad          = void(__fastcall*)(void* ppDrawCtx);
+using FnRenderViewUpdateMatrices     = void(__fastcall*)(void* renderView);
 
 // Dx11RenderContext vtable function signatures (verified from 0x1405CB610..0x1405CB769)
 using FnCtxSetShaderProgram = void(__fastcall*)(void* renderCtx, uint32_t programId, const void* permFlags);
@@ -320,6 +324,7 @@ HMODULE g_d3dCompilerModule = nullptr;
 
 SafetyHookMid g_midHookCaptureSmaaT2x{};
 FnDrawSmaaTemporalReprojection g_origDrawSmaaTemporalReprojection = nullptr;
+bool g_canCallUpdateMatrices = false;
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_loggedFirstCustomDraw{false};
 
@@ -449,6 +454,19 @@ bool ComputeReprojectionMatrixFromViewsSeh(
 
         const uintptr_t currViewAddr = wrViewAddr + kOffViewCurrRenderView;
         const uintptr_t prevViewAddr = wrViewAddr + kOffViewPrevRenderView;
+
+        // When Motion Blur is Off, WorldRenderer skips CalcVelocityFromZBuffer (0x1406E1018..0x1406E106D),
+        // so prevView's cached projectionMatrix (+0x2D0) may still be marked dirty (+0x90 & 1).
+        // Flush via Frostbite's RenderView::updateMatrices (0x1405B22C0) before reading +0x2D0.
+        if (g_canCallUpdateMatrices) {
+            const auto fnUpdate = reinterpret_cast<FnRenderViewUpdateMatrices>(kAddrRenderViewUpdateMatrices);
+            if ((*reinterpret_cast<const uint8_t*>(currViewAddr + kOffRenderViewDirtyFlags) & 1u) != 0) {
+                fnUpdate(reinterpret_cast<void*>(currViewAddr));
+            }
+            if ((*reinterpret_cast<const uint8_t*>(prevViewAddr + kOffRenderViewDirtyFlags) & 1u) != 0) {
+                fnUpdate(reinterpret_cast<void*>(prevViewAddr));
+            }
+        }
 
         std::memcpy(currXf,     reinterpret_cast<const void*>(currViewAddr + kOffRenderViewTransform),    sizeof(currXf));
         std::memcpy(prevXf,     reinterpret_cast<const void*>(prevViewAddr + kOffRenderViewTransform),    sizeof(prevXf));
@@ -878,6 +896,21 @@ void InstallSmaaT2xFix() {
                   static_cast<unsigned long long>(kAddrDrawSmaaTemporalReprojection));
         return;
     }
+
+    // Verify RenderView::updateMatrices (0x1405B22C0) prologue before allowing dirty-bit flush calls:
+    static constexpr uint8_t kSigRenderViewUpdateMatrices[16] = {
+        0x48, 0x8B, 0xC4,                   // mov rax, rsp
+        0x53,                               // push rbx
+        0x48, 0x81, 0xEC, 0x30, 0x01, 0x00, 0x00, // sub rsp, 0x130
+        0x0F, 0x29, 0x70, 0xE8,             // movaps [rax-0x18], xmm6
+        0x0F,                               // movaps [rax-0x28], xmm7 (prefix)
+    };
+    g_canCallUpdateMatrices =
+        VerifyPdataFunctionBounds(kAddrRenderViewUpdateMatrices, kAddrRenderViewUpdateMatrices + 0x200ULL) &&
+        mem::IsMemoryReadable(kAddrRenderViewUpdateMatrices, sizeof(kSigRenderViewUpdateMatrices)) &&
+        std::memcmp(reinterpret_cast<const void*>(kAddrRenderViewUpdateMatrices),
+                    kSigRenderViewUpdateMatrices,
+                    sizeof(kSigRenderViewUpdateMatrices)) == 0;
 
     auto midRes = safetyhook::MidHook::create(
         reinterpret_cast<void*>(kAddrWorldRendererSmaaT2xHook),
