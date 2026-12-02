@@ -230,6 +230,7 @@ void OnProcessDetach(LPVOID lpvReserved) {
     interp::ShutdownHelicopterInterpolation();
     audio::ShutdownHeadphoneBinauralFix();
     display::ShutdownSmaaT2xFix();
+    engine::ShutdownEngineSettings();
     gameplay::ShutdownSinglePlayerPauseFix();
     pathfinding::ShutdownPathfindingFix();
     diag::ShutdownHangDebugger();

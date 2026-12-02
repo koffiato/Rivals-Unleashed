@@ -40,4 +40,7 @@ void SetSimulationPaused(bool paused) noexcept;
 void UpdateFrameDelta(float dtSeconds);
 float GetSmoothedFrameDelta();
 
+// Releases cached D3D11 resources and drains active EngineSettings hooks on clean DLL detach.
+void ShutdownEngineSettings();
+
 } // namespace ru::engine
