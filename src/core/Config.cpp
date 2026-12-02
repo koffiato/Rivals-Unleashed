@@ -155,6 +155,10 @@ bool TryParseAntiAliasing(std::string_view raw, AntiAliasingMode& outMode) {
         outMode = AntiAliasingMode::SMAA;
         return true;
     }
+    if (tok == "smaat2x" || tok == "t2x" || tok == "5") {
+        outMode = AntiAliasingMode::SmaaT2x;
+        return true;
+    }
     return false;
 }
 
@@ -251,7 +255,7 @@ Config SanitizeConfig(Config cfg) noexcept {
     }
 
     const int aa = static_cast<int>(cfg.antiAliasing);
-    if (aa < static_cast<int>(AntiAliasingMode::None) || aa > static_cast<int>(AntiAliasingMode::SMAA)) {
+    if (aa < static_cast<int>(AntiAliasingMode::None) || aa > static_cast<int>(AntiAliasingMode::SmaaT2x)) {
         cfg.antiAliasing = AntiAliasingMode::SMAA;
     }
 
@@ -292,6 +296,7 @@ const char* FormatAntiAliasingValue(AntiAliasingMode mode) noexcept {
         case AntiAliasingMode::FxaaMedium: return "fxaamedium";
         case AntiAliasingMode::FXAA:       return "fxaa";
         case AntiAliasingMode::SMAA:       return "smaa";
+        case AntiAliasingMode::SmaaT2x:    return "smaat2x";
         default:                           return "smaa";
     }
 }

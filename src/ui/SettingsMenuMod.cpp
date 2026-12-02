@@ -307,12 +307,13 @@ constexpr LocEntry kCustomStrings[] = {
 
     {"ID_RU_ANTIALIASING", "Anti-Aliasing"},
     {"ID_RU_ANTIALIASING_HELP",
-     "Anti-aliasing smooths jagged edges across the image. FXAA offers fast, lightweight smoothing and SMAA delivers higher quality results."},
+     "Smooths jagged edges and shimmering. FXAA is fast, SMAA stays crisp, and SMAA T2x adds 2x temporal anti-aliasing."},
     {"ID_RU_AA_NONE", "None"},
     {"ID_RU_AA_FXAA_LOW", "FXAA Low"},
     {"ID_RU_AA_FXAA_MED", "FXAA Medium"},
     {"ID_RU_AA_FXAA", "FXAA"},
     {"ID_RU_AA_SMAA", "SMAA"},
+    {"ID_RU_AA_SMAA_T2X", "SMAA T2x"},
 
     // PC SETTINGS - Restored & Polished Quality Descriptions
     {"ID_MENU_CONTENT_SETTINGS_HEADLIGHT_SHADOWS_HELPTEXT",
@@ -930,7 +931,7 @@ struct StagedDisplayState {
 
 constexpr size_t kSelectorKindCount = static_cast<size_t>(CustomSelectorKind::Count);
 constexpr size_t kMaxFpsChoices = 8;
-constexpr size_t kMaxAaChoices  = 5;
+constexpr size_t kMaxAaChoices  = 6;
 constexpr size_t kMaxEnumSelectorBindings = 32;
 constexpr size_t kMaxTrackedRenderEntities = 24;
 constexpr size_t kMaxTrackedRenderBoolEntities = 8;
@@ -1084,7 +1085,7 @@ void RebuildDisplayChoiceTablesLocked(int currentMaxFps, AntiAliasingMode curren
     g_stagedDisplay.fpsIndex = resolvedFpsIdx;
     g_stagedDisplay.maxFps = currentMaxFps;
 
-    // Anti-Aliasing choices: < None | FXAA | SMAA > (+ preserve FxaaLow / FxaaMedium if set in INI)
+    // Anti-Aliasing choices: < None | FXAA | SMAA | SMAA T2x > (+ preserve FxaaLow / FxaaMedium if set in INI)
     g_aaChoiceCount = 0;
     g_aaChoices[g_aaChoiceCount++] = {AntiAliasingMode::None, "ID_RU_AA_NONE"};
     if (currentAa == AntiAliasingMode::FxaaLow) {
@@ -1094,6 +1095,7 @@ void RebuildDisplayChoiceTablesLocked(int currentMaxFps, AntiAliasingMode curren
     }
     g_aaChoices[g_aaChoiceCount++] = {AntiAliasingMode::FXAA, "ID_RU_AA_FXAA"};
     g_aaChoices[g_aaChoiceCount++] = {AntiAliasingMode::SMAA, "ID_RU_AA_SMAA"};
+    g_aaChoices[g_aaChoiceCount++] = {AntiAliasingMode::SmaaT2x, "ID_RU_AA_SMAA_T2X"};
 
     int resolvedAaIdx = static_cast<int>(g_aaChoiceCount - 1);
     for (size_t i = 0; i < g_aaChoiceCount; ++i) {

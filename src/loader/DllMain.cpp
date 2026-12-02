@@ -10,6 +10,7 @@
 #include "audio/GinsuAudioFix.h"
 #include "audio/HeadphoneBinauralFix.h"
 #include "display/DisplayAndInputFix.h"
+#include "display/SmaaT2xFix.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/PathfindingFix.h"
 #include "gameplay/IntroSkipFix.h"
@@ -104,6 +105,7 @@ void InitializeAllSubsystems() {
 
     diag::InstallHangDebugger();
     display::InstallDisplayAndInputHooks();
+    display::InstallSmaaT2xFix();
     engine::InstallSettingsManagerSync();
     fb_patch::InstallBlueprintPatcher();
     ui::InstallSettingsMenuMod();
@@ -215,6 +217,7 @@ void OnProcessDetach(LPVOID lpvReserved) {
 
     interp::ShutdownHelicopterInterpolation();
     audio::ShutdownHeadphoneBinauralFix();
+    display::ShutdownSmaaT2xFix();
     gameplay::ShutdownSinglePlayerPauseFix();
     diag::ShutdownHangDebugger();
 
