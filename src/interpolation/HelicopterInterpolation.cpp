@@ -42,6 +42,7 @@ constexpr uintptr_t kExeBase = 0x140000000ULL;
 // Discovered & verified primary vtables
 constexpr uintptr_t kVtableProjectileEntity = 0x141521110ULL; // fb::ClientVehicleWeaponProjectileEntity
 constexpr uintptr_t kVtableAttackHeliEntity = 0x1415553B0ULL; // fb::ClientAttackHeliEntity
+constexpr uintptr_t kVtableHeliRepComp      = 0x141572070ULL; // fb::ClientVehicleHeliProjectileReplicationComponent
 
 // Secondary multiple-inheritance sub-vtables whose slot[0] deleting-dtor adjustor thunks
 // jump directly to the primary deleting destructor (bypassing patched primary slot[8]).
@@ -93,6 +94,10 @@ constexpr uintptr_t kAddrHeliOnDeinitEnd              = 0x140889AA2ULL;
 constexpr uintptr_t kAddrHeliUpdate                   = 0x14088D260ULL; // UpdatePass_PreSim (Pass 0)
 constexpr uintptr_t kAddrHeliUpdateEnd                = 0x14088D2D7ULL;
 
+// ClientVehicleHeliProjectileReplicationComponent virtual method (vt[42] @ 0x1415721C0)
+constexpr uintptr_t kAddrHeliRepApplyState            = 0x1408FF5F0ULL;
+constexpr uintptr_t kAddrHeliRepApplyStateEnd         = 0x1408FF660ULL;
+
 // Vtable slot indices
 constexpr size_t kSlotDeletingDtor                 = 8;  // +0x040
 constexpr size_t kSlotOnInit                       = 14; // +0x070
@@ -107,14 +112,24 @@ constexpr size_t kSlotNeedPostPhysicsUpdate        = 34; // +0x110
 constexpr size_t kSlotPostPhysicsUpdate            = 35; // +0x118
 constexpr size_t kSlotNeedFrameInterpolationUpdate = 40; // +0x140
 constexpr size_t kSlotOnFrameInterpolationUpdate   = 41; // +0x148
+constexpr size_t kSlotHeliRepApplyState            = 42; // +0x150 on ClientVehicleHeliProjectileReplicationComponent
 constexpr size_t kMinProjVtableSlots               = 42;
 constexpr size_t kMinHeliVtableSlots               = 17;
+constexpr size_t kMinHeliRepVtableSlots            = 43;
+
+// ClientVehicleWeaponProjectileEntity verified struct offsets
+constexpr size_t kOffProjIsLocalOwner = 0x80CULL; // uint8_t (1 = local player owned, 0 = AI pursuit / remote ghost)
+
+// ClientVehicleHeliProjectileReplicationComponent verified struct offsets
+constexpr size_t kOffRepOwnerProjectile     = 0x60ULL;  // ClientVehicleWeaponProjectileEntity*
+constexpr size_t kOffRepHeliWeakPtr         = 0xE0ULL;  // WeakPtr slot -> *(uintptr_t*)w - 8 == ClientAttackHeliEntity*
+constexpr size_t kOffRepGroundWashTransform = 0x130ULL; // fb::LinearTransform (0x130..0x16F, world-space ground wash)
 
 // ClientAttackHeliEntity verified struct offsets
 constexpr size_t kOffHeliSpotlightWorldTransform = 0x4E0ULL; // fb::LinearTransform (0x4E0..0x51F, world space)
-constexpr size_t kOffHeliSpotlightLocalTransform = 0x520ULL; // fb::LinearTransform (0x520..0x55F, local gimbal space)
 constexpr size_t kOffHeliSpotlightGimbalPart     = 0x568ULL; // PartComponent* (Inst#13 spotlight gimbal housing)
-constexpr size_t kOffHeliSpotlightOutProp        = 0x5B0ULL; // CacheData* tagged output property handle
+constexpr size_t kOffHeliSpotlightOutProp        = 0x5B0ULL; // CacheData* tagged output property handle (heli_spotlight)
+constexpr size_t kOffHeliGroundWashOutProp       = 0x5B8ULL; // CacheData* tagged output property handle (ground rotor wash)
 constexpr size_t kOffHeliProjectileWeakPtr       = 0x5E0ULL; // WeakPtr slot -> *(uintptr_t*)w - 8 == ClientVehicleWeaponProjectileEntity*
 
 // Expected unpacked function prologues & MI adjustor thunk bytes
@@ -188,6 +203,10 @@ constexpr uint8_t kSigPropNotify[16] = {
     0x40, 0x55, 0x56, 0x57, 0x48, 0x8D, 0xAC, 0x24,
     0x80, 0xF0, 0xFF, 0xFF, 0xB8, 0x80, 0x10, 0x00,
 };
+constexpr uint8_t kSigHeliRepApplyState[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
+    0xD9, 0xE8, 0xB2, 0xB6, 0xE7, 0xFF, 0x48, 0x8B,
+};
 
 // > 25m jump in a single 30 Hz physics tick (> 750 m/s) indicates spawn/recycle/teleport.
 constexpr float kProjectileTeleportDistSq = 625.0f;
@@ -203,50 +222,66 @@ struct alignas(16) ProjectileInterpState {
     fb::Vec3 prevPos{};
     fb::Vec3 currPos{};
 
-    // Linked ClientAttackHeliEntity local spotlight gimbal history ([heli + 0x520..0x55F]).
-    // Interpolated in local space and composed against the interpolated gimbal parent world
-    // transform so heli_spotlight has zero 1-tick lag in Cop/SP mode and zero visual
-    // contamination in Remote Ghost mode.
-    fb::Quat prevLocalSpotRot{};
-    fb::Quat currLocalSpotRot{};
-    fb::Vec3 prevLocalSpotPos{};
-    fb::Vec3 currLocalSpotPos{};
+    // Linked ClientAttackHeliEntity mount-relative spotlight gimbal history:
+    //   mountRelGimbal = worldSpot_at_0x4E0 * InverseRigid(projAuthSimT)
+    // Captures both local gimbal motion AND PartComponentData[13] ([heli + 0x568]) nose-mount
+    // offset identically for local player ([proj+0x80c]==1) and AI pursuit ([proj+0x80c]==0) helis.
+    fb::Quat prevMountRelSpotRot{};
+    fb::Quat currMountRelSpotRot{};
+    fb::Vec3 prevMountRelSpotPos{};
+    fb::Vec3 currMountRelSpotPos{};
+    fb::Quat stagedMountRelSpotRot{};
+    fb::Vec3 stagedMountRelSpotPos{};
     uint32_t spotTransWTag = 0;
 
-    void*    linkedHeli       = nullptr;
-    fb::uint lastTick         = 0;
-    bool     initialized      = false;
-    bool     hasSimTransform  = false;
-    bool     visualApplied    = false;
-    bool     spotInitialized  = false;
+    // Linked ClientAttackHeliEntity world-space ground rotor-wash transform history ([heli + 0x5B8]).
+    fb::Quat prevGroundWashRot{};
+    fb::Quat currGroundWashRot{};
+    fb::Vec3 prevGroundWashPos{};
+    fb::Vec3 currGroundWashPos{};
+    fb::Quat stagedGroundWashRot{};
+    fb::Vec3 stagedGroundWashPos{};
+    uint32_t washTransWTag = 0;
+
+    void*    linkedHeli            = nullptr;
+    fb::uint lastTick              = 0;
+    bool     initialized           = false;
+    bool     hasSimTransform       = false;
+    bool     visualApplied         = false;
+    bool     spotInitialized       = false;
+    bool     hasStagedSpot         = false;
+    bool     groundWashInitialized = false;
+    bool     hasStagedGroundWash   = false;
 };
 
-using DeletingDtorFn     = void*(__fastcall*)(void* self, uintptr_t flags);
-using OnInitFn           = void(__fastcall*)(void* self, void* initInfo);
-using OnDeinitFn         = void(__fastcall*)(void* self, void* deinitInfo);
-using EntityUpdateFn     = void(__fastcall*)(void* self, const fb::EntityUpdateInfo& info);
-using GetTransformOutFn  = void(__fastcall*)(const void* self, fb::LinearTransform& outTransform);
-using SetTransformImplFn = void(__fastcall*)(void* self, const fb::LinearTransform& inTransform, bool notifyPhysics);
-using PropNotifyFn       = void(__fastcall*)(void* propHandle, bool notifyFlag);
+using DeletingDtorFn       = void*(__fastcall*)(void* self, uintptr_t flags);
+using OnInitFn             = void(__fastcall*)(void* self, void* initInfo);
+using OnDeinitFn           = void(__fastcall*)(void* self, void* deinitInfo);
+using EntityUpdateFn       = void(__fastcall*)(void* self, const fb::EntityUpdateInfo& info);
+using HeliRepApplyStateFn  = void(__fastcall*)(void* repComp);
+using GetTransformOutFn    = void(__fastcall*)(const void* self, fb::LinearTransform& outTransform);
+using SetTransformImplFn   = void(__fastcall*)(void* self, const fb::LinearTransform& inTransform, bool notifyPhysics);
+using PropNotifyFn         = void(__fastcall*)(void* propHandle, bool notifyFlag);
 
-DeletingDtorFn g_origProjDtor        = nullptr;
-OnInitFn       g_origProjOnInit      = nullptr;
-OnDeinitFn     g_origProjOnDeinit    = nullptr;
-EntityUpdateFn g_origProjPrePhysics  = nullptr;
-EntityUpdateFn g_origProjPostPhysics = nullptr;
-EntityUpdateFn g_origProjFrameInterp = nullptr;
+DeletingDtorFn      g_origProjDtor          = nullptr;
+OnInitFn            g_origProjOnInit        = nullptr;
+OnDeinitFn          g_origProjOnDeinit      = nullptr;
+EntityUpdateFn      g_origProjPrePhysics    = nullptr;
+EntityUpdateFn      g_origProjPostPhysics   = nullptr;
+EntityUpdateFn      g_origProjFrameInterp   = nullptr;
 
-DeletingDtorFn g_origHeliDtor        = nullptr;
-OnInitFn       g_origHeliOnInit      = nullptr;
-OnDeinitFn     g_origHeliOnDeinit    = nullptr;
-EntityUpdateFn g_origHeliUpdate      = nullptr;
+DeletingDtorFn      g_origHeliDtor          = nullptr;
+OnInitFn            g_origHeliOnInit        = nullptr;
+OnDeinitFn          g_origHeliOnDeinit      = nullptr;
+EntityUpdateFn      g_origHeliUpdate        = nullptr;
+HeliRepApplyStateFn g_origHeliRepApplyState = nullptr;
 
 struct PatchedVtableSlot {
     uintptr_t slotAddr = 0;
     void*     origFunc = nullptr;
 };
 
-constexpr size_t  kMaxPatchedVtableSlots = 16;
+constexpr size_t  kMaxPatchedVtableSlots = 17;
 PatchedVtableSlot g_patchedVtableSlots[kMaxPatchedVtableSlots]{};
 size_t            g_patchedVtableSlotCount = 0;
 
@@ -326,6 +361,53 @@ bool VerifyBytes(uintptr_t addr, const uint8_t* expected, size_t size) noexcept 
     return std::memcmp(reinterpret_cast<const void*>(addr), expected, size) == 0;
 }
 
+inline bool IsOrthonormalBasis(const fb::LinearTransform& t) noexcept {
+    const float l2 = t.left.lengthSq();
+    const float u2 = t.up.lengthSq();
+    const float f2 = t.forward.lengthSq();
+    return std::isfinite(l2) && std::isfinite(u2) && std::isfinite(f2) &&
+           l2 > 0.5f && l2 < 2.0f &&
+           u2 > 0.5f && u2 < 2.0f &&
+           f2 > 0.5f && f2 < 2.0f;
+}
+
+inline fb::LinearTransform InverseRigidTransform(const fb::LinearTransform& t) noexcept {
+    const fb::Vec3 invLeft(t.left.x, t.up.x, t.forward.x);
+    const fb::Vec3 invUp(t.left.y, t.up.y, t.forward.y);
+    const fb::Vec3 invFwd(t.left.z, t.up.z, t.forward.z);
+    const float tx = -(t.trans.x * t.left.x + t.trans.y * t.left.y + t.trans.z * t.left.z);
+    const float ty = -(t.trans.x * t.up.x + t.trans.y * t.up.y + t.trans.z * t.up.z);
+    const float tz = -(t.trans.x * t.forward.x + t.trans.y * t.forward.y + t.trans.z * t.forward.z);
+    return fb::LinearTransform(invLeft, invUp, invFwd, fb::Vec3(tx, ty, tz));
+}
+
+inline bool IsNonZeroOriginTransform(const fb::LinearTransform& t) noexcept {
+    const float distSq =
+        t.trans.x * t.trans.x +
+        t.trans.y * t.trans.y +
+        t.trans.z * t.trans.z;
+    return std::isfinite(distSq) && distSq > 1e-4f;
+}
+
+// Pure-POD SEH read of [proj + 0x80C] (m_isLocalOwner).
+bool ReadProjIsLocalOwnerSeh(const void* proj, uint8_t& outIsLocalOwner) noexcept {
+    outIsLocalOwner = 0;
+    const auto projAddr = reinterpret_cast<uintptr_t>(proj);
+    if (!IsValidUserPtr(projAddr)) {
+        return false;
+    }
+    __try {
+        if (*reinterpret_cast<const uintptr_t*>(projAddr) != kVtableProjectileEntity) {
+            return false;
+        }
+        outIsLocalOwner = *reinterpret_cast<const uint8_t*>(projAddr + kOffProjIsLocalOwner);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outIsLocalOwner = 0;
+        return false;
+    }
+}
+
 // Resolves ClientAttackHeliEntity's linked ClientVehicleWeaponProjectileEntity* via WeakPtr at [heli + 0x5E0].
 void* ResolveHeliProjectileWeakPtrSeh(void* heli) noexcept {
     const auto heliAddr = reinterpret_cast<uintptr_t>(heli);
@@ -354,127 +436,179 @@ void* ResolveHeliProjectileWeakPtrSeh(void* heli) noexcept {
     }
 }
 
-// Reads local spotlight gimbal transform [heli + 0x520..0x55F] only after verifying that:
-//   1. [heli + 0x568] (Inst#13 gimbal PartComponent*) is valid,
-//   2. [heli + 0x5B0] CacheData has IsValueWritten (bit 0) set with a valid value buffer, and
-//   3. [heli + 0x4E0..0x51F] world spotlight transform is no longer untouched ctor Identity (0,0,0).
-bool ReadHeliSpotlightLocalTransformSeh(
-    void* heli,
-    fb::LinearTransform& outLocalGimbal,
-    uint32_t& outWorldTransWTag) noexcept {
-    outWorldTransWTag = 0;
+// Pure-POD SEH read of replicated police pursuit helicopter context inside
+// ClientVehicleHeliProjectileReplicationComponent::vt[42] (0x1408FF5F0):
+//   - Owner projectile [repComp + 0x60] with [proj + 0x80C] == 0
+//   - Linked ClientAttackHeliEntity via weak ptr [repComp + 0xE0] -> (*weakSlot) - 8
+//   - World spotlight transform [heli + 0x4E0..0x51F] (when [heli + 0x568] & [heli + 0x5B0] are active)
+//   - World ground rotor-wash transform [repComp + 0x130..0x16F] (when [heli + 0x5B8] is active)
+bool ReadHeliRepApplyContextSeh(
+    const void* repComp,
+    void*& outProj,
+    void*& outHeli,
+    fb::LinearTransform& outWorldSpot,
+    bool& outHasSpot,
+    uint32_t& outSpotWTag,
+    fb::LinearTransform& outGroundWash,
+    bool& outHasGroundWash,
+    uint32_t& outWashWTag) noexcept {
+    outProj          = nullptr;
+    outHeli          = nullptr;
+    outHasSpot       = false;
+    outSpotWTag      = 0;
+    outHasGroundWash = false;
+    outWashWTag      = 0;
+
+    const auto repAddr = reinterpret_cast<uintptr_t>(repComp);
+    if (!IsValidUserPtr(repAddr)) {
+        return false;
+    }
+
+    uintptr_t projAddr     = 0;
+    uintptr_t heliAddr     = 0;
+    bool      rawHasSpot   = false;
+    bool      rawHasWash   = false;
+    fb::LinearTransform worldSpot{};
+    fb::LinearTransform groundWash{};
+
+    __try {
+        if (*reinterpret_cast<const uintptr_t*>(repAddr) != kVtableHeliRepComp) {
+            return false;
+        }
+        projAddr = *reinterpret_cast<const uintptr_t*>(repAddr + kOffRepOwnerProjectile);
+        if (!IsValidUserPtr(projAddr) ||
+            *reinterpret_cast<const uintptr_t*>(projAddr) != kVtableProjectileEntity) {
+            return false;
+        }
+        if (*reinterpret_cast<const uint8_t*>(projAddr + kOffProjIsLocalOwner) != 0u) {
+            return false;
+        }
+        const uintptr_t weakSlot = *reinterpret_cast<const uintptr_t*>(repAddr + kOffRepHeliWeakPtr);
+        if (!IsValidUserPtr(weakSlot)) {
+            return false;
+        }
+        const uintptr_t token = *reinterpret_cast<const uintptr_t*>(weakSlot);
+        if (!IsValidUserPtr(token) || token < 8ULL) {
+            return false;
+        }
+        heliAddr = token - 8ULL;
+        if (!IsValidUserPtr(heliAddr) ||
+            *reinterpret_cast<const uintptr_t*>(heliAddr) != kVtableAttackHeliEntity) {
+            return false;
+        }
+
+        const uintptr_t gimbalPart = *reinterpret_cast<const uintptr_t*>(heliAddr + kOffHeliSpotlightGimbalPart);
+        const uintptr_t spotProp   = *reinterpret_cast<const uintptr_t*>(heliAddr + kOffHeliSpotlightOutProp);
+        if (IsValidUserPtr(gimbalPart) && IsValidUserPtr(spotProp)) {
+            const uintptr_t rawSpot = *reinterpret_cast<const uintptr_t*>(spotProp);
+            if ((rawSpot & 1ULL) != 0ULL && IsValidUserPtr(rawSpot & ~3ULL)) {
+                std::memcpy(&worldSpot,
+                            reinterpret_cast<const void*>(heliAddr + kOffHeliSpotlightWorldTransform),
+                            sizeof(fb::LinearTransform));
+                rawHasSpot = true;
+            }
+        }
+
+        const uintptr_t washProp = *reinterpret_cast<const uintptr_t*>(heliAddr + kOffHeliGroundWashOutProp);
+        if (IsValidUserPtr(washProp)) {
+            const uintptr_t rawWash = *reinterpret_cast<const uintptr_t*>(washProp);
+            if ((rawWash & 1ULL) != 0ULL && IsValidUserPtr(rawWash & ~3ULL)) {
+                std::memcpy(&groundWash,
+                            reinterpret_cast<const void*>(repAddr + kOffRepGroundWashTransform),
+                            sizeof(fb::LinearTransform));
+                rawHasWash = true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+
+    outProj = reinterpret_cast<void*>(projAddr);
+    outHeli = reinterpret_cast<void*>(heliAddr);
+
+    if (rawHasSpot && IsFiniteLinearTransform(worldSpot) && IsNonZeroOriginTransform(worldSpot)) {
+        outWorldSpot = worldSpot;
+        outSpotWTag  = worldSpot.trans.simdValue.m128_u32[3];
+        outHasSpot   = true;
+    }
+    if (rawHasWash && IsFiniteLinearTransform(groundWash) && IsNonZeroOriginTransform(groundWash)) {
+        outGroundWash    = groundWash;
+        outWashWTag      = groundWash.trans.simdValue.m128_u32[3];
+        outHasGroundWash = true;
+    }
+    return true;
+}
+
+// Pure-POD SEH read of world spotlight [heli + 0x4E0..0x51F] and ground wash [heli + 0x5B8]
+// immediately after local ClientAttackHeliEntity::update (0x14088D260) runs.
+bool ReadHeliWorldSpotlightAndWashSeh(
+    const void* heli,
+    fb::LinearTransform& outWorldSpot,
+    bool& outHasSpot,
+    uint32_t& outSpotWTag,
+    fb::LinearTransform& outGroundWash,
+    bool& outHasGroundWash,
+    uint32_t& outWashWTag) noexcept {
+    outHasSpot       = false;
+    outSpotWTag      = 0;
+    outHasGroundWash = false;
+    outWashWTag      = 0;
 
     const auto heliAddr = reinterpret_cast<uintptr_t>(heli);
     if (!IsValidUserPtr(heliAddr)) {
         return false;
     }
 
+    bool rawHasSpot = false;
+    bool rawHasWash = false;
     fb::LinearTransform worldSpot{};
-    fb::LinearTransform localGimbal{};
+    fb::LinearTransform groundWash{};
+
     __try {
         if (*reinterpret_cast<const uintptr_t*>(heliAddr) != kVtableAttackHeliEntity) {
             return false;
         }
         const uintptr_t gimbalPart = *reinterpret_cast<const uintptr_t*>(heliAddr + kOffHeliSpotlightGimbalPart);
-        if (!IsValidUserPtr(gimbalPart)) {
-            return false;
+        const uintptr_t spotProp   = *reinterpret_cast<const uintptr_t*>(heliAddr + kOffHeliSpotlightOutProp);
+        if (IsValidUserPtr(gimbalPart) && IsValidUserPtr(spotProp)) {
+            const uintptr_t rawSpot = *reinterpret_cast<const uintptr_t*>(spotProp);
+            if ((rawSpot & 1ULL) != 0ULL && IsValidUserPtr(rawSpot & ~3ULL)) {
+                std::memcpy(&worldSpot,
+                            reinterpret_cast<const void*>(heliAddr + kOffHeliSpotlightWorldTransform),
+                            sizeof(fb::LinearTransform));
+                rawHasSpot = true;
+            }
         }
-        const uintptr_t propHandle = *reinterpret_cast<const uintptr_t*>(heliAddr + kOffHeliSpotlightOutProp);
-        if (!IsValidUserPtr(propHandle)) {
-            return false;
+
+        const uintptr_t washProp = *reinterpret_cast<const uintptr_t*>(heliAddr + kOffHeliGroundWashOutProp);
+        if (IsValidUserPtr(washProp)) {
+            const uintptr_t rawWash = *reinterpret_cast<const uintptr_t*>(washProp);
+            const uintptr_t washDst = rawWash & ~3ULL;
+            if ((rawWash & 1ULL) != 0ULL && IsValidUserPtr(washDst)) {
+                std::memcpy(&groundWash,
+                            reinterpret_cast<const void*>(washDst),
+                            sizeof(fb::LinearTransform));
+                rawHasWash = true;
+            }
         }
-        const uintptr_t raw = *reinterpret_cast<const uintptr_t*>(propHandle);
-        if ((raw & 1ULL) == 0ULL || !IsValidUserPtr(raw & ~3ULL)) {
-            return false;
-        }
-        std::memcpy(&worldSpot, reinterpret_cast<const void*>(heliAddr + kOffHeliSpotlightWorldTransform), sizeof(fb::LinearTransform));
-        std::memcpy(&localGimbal, reinterpret_cast<const void*>(heliAddr + kOffHeliSpotlightLocalTransform), sizeof(fb::LinearTransform));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
 
-    if (!IsFiniteLinearTransform(worldSpot) || !IsFiniteLinearTransform(localGimbal)) {
-        return false;
+    if (rawHasSpot && IsFiniteLinearTransform(worldSpot) && IsNonZeroOriginTransform(worldSpot)) {
+        outWorldSpot = worldSpot;
+        outSpotWTag  = worldSpot.trans.simdValue.m128_u32[3];
+        outHasSpot   = true;
     }
-
-    const float worldOriginDistSq =
-        worldSpot.trans.x * worldSpot.trans.x +
-        worldSpot.trans.y * worldSpot.trans.y +
-        worldSpot.trans.z * worldSpot.trans.z;
-    if (worldOriginDistSq <= 1e-4f) {
-        return false;
+    if (rawHasWash && IsFiniteLinearTransform(groundWash) && IsNonZeroOriginTransform(groundWash)) {
+        outGroundWash    = groundWash;
+        outWashWTag      = groundWash.trans.simdValue.m128_u32[3];
+        outHasGroundWash = true;
     }
-
-    outLocalGimbal    = localGimbal;
-    outWorldTransWTag = worldSpot.trans.simdValue.m128_u32[3];
-    return true;
+    return outHasSpot || outHasGroundWash;
 }
 
-// Reads the world transform of [heli + 0x568]'s parent component inside its ComponentCollection,
-// matching the exact traversal in HeliSpotlightInner (0x140884F1F..0x140884FD4) and
-// HeliRepComp (0x140882611..0x1408826B2). Called right after SetTransformNoNotify(proj, interpT)
-// so the parent transform already reflects the current render frame's interpolated chassis pose.
-bool ReadHeliGimbalParentTransformSeh(void* heli, fb::LinearTransform& outParentWorld) noexcept {
-    const auto heliAddr = reinterpret_cast<uintptr_t>(heli);
-    if (!IsValidUserPtr(heliAddr)) {
-        return false;
-    }
-
-    fb::LinearTransform parentWorld{};
-    __try {
-        if (*reinterpret_cast<const uintptr_t*>(heliAddr) != kVtableAttackHeliEntity) {
-            return false;
-        }
-        const uintptr_t partComp = *reinterpret_cast<const uintptr_t*>(heliAddr + kOffHeliSpotlightGimbalPart);
-        if (!IsValidUserPtr(partComp)) {
-            return false;
-        }
-        const uintptr_t coll = *reinterpret_cast<const uintptr_t*>(partComp + 0x08ULL);
-        if (!IsValidUserPtr(coll)) {
-            return false;
-        }
-        const uint8_t compIdx   = *reinterpret_cast<const uint8_t*>(partComp + 0x18ULL);
-        const uint8_t parentIdx = *reinterpret_cast<const uint8_t*>(coll + static_cast<size_t>(compIdx) * 16ULL + 0x12ULL);
-        if (parentIdx == 0xFFu) {
-            return false;
-        }
-        const uintptr_t parentComp = *reinterpret_cast<const uintptr_t*>(coll + static_cast<size_t>(parentIdx) * 16ULL + 0x18ULL);
-        if (!IsValidUserPtr(parentComp)) {
-            return false;
-        }
-        const uintptr_t parentColl = *reinterpret_cast<const uintptr_t*>(parentComp + 0x08ULL);
-        if (!IsValidUserPtr(parentColl)) {
-            return false;
-        }
-        const uint8_t  parentCompIdx = *reinterpret_cast<const uint8_t*>(parentComp + 0x18ULL);
-        const uint8_t  count9        = *reinterpret_cast<const uint8_t*>(parentColl + 0x09ULL);
-        const uint8_t  countA        = *reinterpret_cast<const uint8_t*>(parentColl + 0x0AULL);
-        const uint32_t flags         = *reinterpret_cast<const uint32_t*>(parentColl + static_cast<size_t>(parentCompIdx) * 16ULL + 0x14ULL);
-        const uint8_t  transIdx      = static_cast<uint8_t>((flags >> 18u) & 0xFFu);
-
-        size_t vecIndex = 0;
-        if (transIdx != 0xFFu) {
-            vecIndex = (static_cast<size_t>(countA) + static_cast<size_t>(transIdx)) * 4ULL + 5ULL + static_cast<size_t>(count9);
-        } else {
-            vecIndex = static_cast<size_t>(countA) * 4ULL + 1ULL + static_cast<size_t>(count9);
-        }
-        const uintptr_t worldTransformAddr = parentColl + (vecIndex << 4u);
-        if (!IsValidUserPtr(worldTransformAddr)) {
-            return false;
-        }
-        std::memcpy(&parentWorld, reinterpret_cast<const void*>(worldTransformAddr), sizeof(fb::LinearTransform));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-
-    if (!IsFiniteLinearTransform(parentWorld)) {
-        return false;
-    }
-    outParentWorld = parentWorld;
-    return true;
-}
-
-bool WriteHeliSpotlightOutPropSeh(
+bool WriteHeliSpotlightWorldAndPropSeh(
     void* heli,
     const fb::LinearTransform& transform,
     uintptr_t& outPropHandle,
@@ -491,6 +625,46 @@ bool WriteHeliSpotlightOutPropSeh(
             return false;
         }
         const uintptr_t propHandle = *reinterpret_cast<const uintptr_t*>(heliAddr + kOffHeliSpotlightOutProp);
+        if (!IsValidUserPtr(propHandle)) {
+            return false;
+        }
+        const uintptr_t raw     = *reinterpret_cast<const uintptr_t*>(propHandle);
+        const uintptr_t dstAddr = raw & ~3ULL;
+        if ((raw & 1ULL) == 0ULL || !IsValidUserPtr(dstAddr)) {
+            return false;
+        }
+        std::memcpy(reinterpret_cast<void*>(heliAddr + kOffHeliSpotlightWorldTransform),
+                    &transform,
+                    sizeof(fb::LinearTransform));
+        *reinterpret_cast<uintptr_t*>(propHandle) = raw | 3ULL;
+        std::memcpy(reinterpret_cast<void*>(dstAddr), &transform, sizeof(fb::LinearTransform));
+        outPropHandle = propHandle;
+        outNotify     = (((~raw) & 1ULL) != 0ULL);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outPropHandle = 0;
+        outNotify     = false;
+        return false;
+    }
+}
+
+bool WriteHeliGroundWashOutPropSeh(
+    void* heli,
+    const fb::LinearTransform& transform,
+    uintptr_t& outPropHandle,
+    bool& outNotify) noexcept {
+    outPropHandle = 0;
+    outNotify     = false;
+
+    const auto heliAddr = reinterpret_cast<uintptr_t>(heli);
+    if (!IsValidUserPtr(heliAddr)) {
+        return false;
+    }
+    __try {
+        if (*reinterpret_cast<const uintptr_t*>(heliAddr) != kVtableAttackHeliEntity) {
+            return false;
+        }
+        const uintptr_t propHandle = *reinterpret_cast<const uintptr_t*>(heliAddr + kOffHeliGroundWashOutProp);
         if (!IsValidUserPtr(propHandle)) {
             return false;
         }
@@ -567,8 +741,11 @@ void RegisterActiveHeli(void* heli, void* proj) {
     if (proj) {
         if (ProjectileInterpState* st = g_projectileStates.Find(proj)) {
             if (st->linkedHeli != heli) {
-                st->linkedHeli      = heli;
-                st->spotInitialized = false;
+                st->linkedHeli            = heli;
+                st->spotInitialized       = false;
+                st->hasStagedSpot         = false;
+                st->groundWashInitialized = false;
+                st->hasStagedGroundWash   = false;
             }
         }
     }
@@ -595,8 +772,11 @@ void UnlinkHeli(void* heli) {
     if (oldProj) {
         if (ProjectileInterpState* st = g_projectileStates.Find(oldProj)) {
             if (st->linkedHeli == heli) {
-                st->linkedHeli      = nullptr;
-                st->spotInitialized = false;
+                st->linkedHeli            = nullptr;
+                st->spotInitialized       = false;
+                st->hasStagedSpot         = false;
+                st->groundWashInitialized = false;
+                st->hasStagedGroundWash   = false;
             }
         }
     }
@@ -667,8 +847,11 @@ void* FindOrBindHeliForProjectile(void* proj, ProjectileInterpState& st) {
     ReleaseSRWLockExclusive(&g_heliLinkLock);
 
     if (st.linkedHeli != matchedHeli) {
-        st.linkedHeli      = matchedHeli;
-        st.spotInitialized = false;
+        st.linkedHeli            = matchedHeli;
+        st.spotInitialized       = false;
+        st.hasStagedSpot         = false;
+        st.groundWashInitialized = false;
+        st.hasStagedGroundWash   = false;
     }
     return matchedHeli;
 }
@@ -721,43 +904,165 @@ void RestoreSimTransformOnShutdownSeh(void* proj, const fb::LinearTransform& sim
     }
 }
 
-void PublishInterpolatedSpotlight(
+// Stages mount-offset-exact relative spotlight gimbal + world-space ground rotor-wash samples
+// while [proj + 0x38] is at the exact authoritative transform that produced worldSpot:
+//   - Local player heli ([proj+0x80c]==1): called immediately after g_origHeliUpdate (PreSim).
+//   - AI police pursuit heli ([proj+0x80c]==0): called immediately after g_origHeliRepApplyState (PostPhysics).
+void StageHeliSpotlightAndWash(
+    void* proj,
+    void* heli,
+    const fb::LinearTransform& projAuthSimT,
+    bool hasSpot,
+    const fb::LinearTransform& worldSpot,
+    uint32_t spotWTag,
+    bool hasGroundWash,
+    const fb::LinearTransform& groundWash,
+    uint32_t washWTag) {
+    if (!proj || !heli || !IsFiniteLinearTransform(projAuthSimT) || !IsOrthonormalBasis(projAuthSimT)) {
+        return;
+    }
+
+    ProjectileInterpState& st = g_projectileStates.GetOrCreate(proj);
+    if (st.linkedHeli != heli) {
+        st.linkedHeli            = heli;
+        st.spotInitialized       = false;
+        st.hasStagedSpot         = false;
+        st.groundWashInitialized = false;
+        st.hasStagedGroundWash   = false;
+    }
+
+    if (hasSpot) {
+        // Row-vector composition: worldSpot == mountRelGimbal * projAuthSimT
+        // => mountRelGimbal == worldSpot * InverseRigid(projAuthSimT).
+        // Preserves PartComponentData[13] ([heli + 0x568]) nose-gimbal mount offset identically
+        // for both player-deployed and AI police pursuit helicopters.
+        const fb::LinearTransform invProj = InverseRigidTransform(projAuthSimT);
+        const fb::LinearTransform mountRelGimbal = worldSpot * invProj;
+        if (IsFiniteLinearTransform(mountRelGimbal)) {
+            const fb::Vec3 relPos = mountRelGimbal.trans;
+            const fb::Quat relRot = fb::normalize(fb::Quat(mountRelGimbal));
+            if (IsFiniteVec3(relPos) && IsFiniteQuat(relRot)) {
+                st.stagedMountRelSpotPos = relPos;
+                st.stagedMountRelSpotRot = relRot;
+                st.spotTransWTag         = spotWTag;
+                st.hasStagedSpot         = true;
+            }
+        }
+    }
+
+    if (hasGroundWash) {
+        const fb::Vec3 washPos = groundWash.trans;
+        const fb::Quat washRot = fb::normalize(fb::Quat(groundWash));
+        if (IsFiniteVec3(washPos) && IsFiniteQuat(washRot)) {
+            st.stagedGroundWashPos = washPos;
+            st.stagedGroundWashRot = washRot;
+            st.washTransWTag       = washWTag;
+            st.hasStagedGroundWash = true;
+        }
+    } else {
+        st.hasStagedGroundWash   = false;
+        st.groundWashInitialized = false;
+    }
+}
+
+void CommitStagedHeliSamples(
+    void* proj,
+    ProjectileInterpState& st,
+    bool snapNow,
+    bool newSimTick) {
+    if (!st.linkedHeli) {
+        FindOrBindHeliForProjectile(proj, st);
+    }
+
+    if (st.hasStagedSpot) {
+        const bool snapSpot = !st.spotInitialized || snapNow ||
+                              (st.stagedMountRelSpotPos.distanceSq(st.currMountRelSpotPos) > kProjectileTeleportDistSq);
+        if (snapSpot) {
+            st.prevMountRelSpotPos = st.stagedMountRelSpotPos;
+            st.currMountRelSpotPos = st.stagedMountRelSpotPos;
+            st.prevMountRelSpotRot = st.stagedMountRelSpotRot;
+            st.currMountRelSpotRot = st.stagedMountRelSpotRot;
+            st.spotInitialized     = true;
+        } else if (newSimTick) {
+            st.prevMountRelSpotPos = st.currMountRelSpotPos;
+            st.prevMountRelSpotRot = st.currMountRelSpotRot;
+            st.currMountRelSpotPos = st.stagedMountRelSpotPos;
+            st.currMountRelSpotRot = st.stagedMountRelSpotRot;
+        } else {
+            st.currMountRelSpotPos = st.stagedMountRelSpotPos;
+            st.currMountRelSpotRot = st.stagedMountRelSpotRot;
+        }
+        st.hasStagedSpot = false;
+    }
+
+    if (st.hasStagedGroundWash) {
+        const bool snapWash = !st.groundWashInitialized || snapNow ||
+                              (st.stagedGroundWashPos.distanceSq(st.currGroundWashPos) > kProjectileTeleportDistSq);
+        if (snapWash) {
+            st.prevGroundWashPos     = st.stagedGroundWashPos;
+            st.currGroundWashPos     = st.stagedGroundWashPos;
+            st.prevGroundWashRot     = st.stagedGroundWashRot;
+            st.currGroundWashRot     = st.stagedGroundWashRot;
+            st.groundWashInitialized = true;
+        } else if (newSimTick) {
+            st.prevGroundWashPos = st.currGroundWashPos;
+            st.prevGroundWashRot = st.currGroundWashRot;
+            st.currGroundWashPos = st.stagedGroundWashPos;
+            st.currGroundWashRot = st.stagedGroundWashRot;
+        } else {
+            st.currGroundWashPos = st.stagedGroundWashPos;
+            st.currGroundWashRot = st.stagedGroundWashRot;
+        }
+        st.hasStagedGroundWash = false;
+    }
+}
+
+void UpdateInterpolatedSpotlights(
     const ProjectileInterpState& st,
-    const fb::LinearTransform& interpHeliWorld,
-    float t) {
-    if (!st.spotInitialized || !st.linkedHeli || !IsHeliStillActive(st.linkedHeli)) {
+    const fb::LinearTransform& interpProjT,
+    float alpha) {
+    if (!st.linkedHeli || !IsHeliStillActive(st.linkedHeli)) {
         return;
     }
 
-    const fb::Vec3 interpLocalPos(fb::VecLerp(st.prevLocalSpotPos, st.currLocalSpotPos, t));
-    const fb::Quat interpLocalRot = fb::slerp(st.prevLocalSpotRot, st.currLocalSpotRot, t);
-    if (!IsFiniteVec3(interpLocalPos) || !IsFiniteQuat(interpLocalRot)) {
-        return;
+    if (st.spotInitialized) {
+        const fb::Vec3 interpRelPos(fb::VecLerp(st.prevMountRelSpotPos, st.currMountRelSpotPos, alpha));
+        const fb::Quat interpRelRot = fb::slerp(st.prevMountRelSpotRot, st.currMountRelSpotRot, alpha);
+        if (IsFiniteVec3(interpRelPos) && IsFiniteQuat(interpRelRot)) {
+            const fb::LinearTransform interpMountRel(interpRelRot, interpRelPos);
+            if (IsFiniteLinearTransform(interpMountRel)) {
+                // Row-vector composition: worldSpot = interpMountRel * interpProjT.
+                fb::LinearTransform interpSpotWorld = interpMountRel * interpProjT;
+                if (IsFiniteLinearTransform(interpSpotWorld)) {
+                    interpSpotWorld.trans.simdValue.m128_u32[3] = st.spotTransWTag;
+
+                    uintptr_t propHandle = 0;
+                    bool      notifyFlag = false;
+                    if (WriteHeliSpotlightWorldAndPropSeh(st.linkedHeli, interpSpotWorld, propHandle, notifyFlag) &&
+                        propHandle != 0ULL) {
+                        reinterpret_cast<PropNotifyFn>(kFnPropNotify)(reinterpret_cast<void*>(propHandle), notifyFlag);
+                    }
+                }
+            }
+        }
     }
 
-    const fb::LinearTransform interpLocalGimbal(interpLocalRot, interpLocalPos);
-    if (!IsFiniteLinearTransform(interpLocalGimbal)) {
-        return;
-    }
+    if (st.groundWashInitialized) {
+        const fb::Vec3 interpWashPos(fb::VecLerp(st.prevGroundWashPos, st.currGroundWashPos, alpha));
+        const fb::Quat interpWashRot = fb::slerp(st.prevGroundWashRot, st.currGroundWashRot, alpha);
+        if (IsFiniteVec3(interpWashPos) && IsFiniteQuat(interpWashRot)) {
+            fb::LinearTransform interpWashWorld(interpWashRot, interpWashPos);
+            if (IsFiniteLinearTransform(interpWashWorld)) {
+                interpWashWorld.trans.simdValue.m128_u32[3] = st.washTransWTag;
 
-    fb::LinearTransform parentWorld = interpHeliWorld;
-    fb::LinearTransform resolvedParent{};
-    if (ReadHeliGimbalParentTransformSeh(st.linkedHeli, resolvedParent)) {
-        parentWorld = resolvedParent;
-    }
-
-    // Frostbite LinearTransform::operator* is row-vector composition (local * parent == world),
-    // matching HeliSpotlightInner (0x1408853F8..0x1408854A9) and HeliRepComp (0x14088268D..0x140882754).
-    fb::LinearTransform interpSpotWorld = interpLocalGimbal * parentWorld;
-    if (!IsFiniteLinearTransform(interpSpotWorld)) {
-        return;
-    }
-    interpSpotWorld.trans.simdValue.m128_u32[3] = st.spotTransWTag;
-
-    uintptr_t propHandle = 0;
-    bool      notifyFlag = false;
-    if (WriteHeliSpotlightOutPropSeh(st.linkedHeli, interpSpotWorld, propHandle, notifyFlag) && propHandle != 0ULL) {
-        reinterpret_cast<PropNotifyFn>(kFnPropNotify)(reinterpret_cast<void*>(propHandle), notifyFlag);
+                uintptr_t propHandle = 0;
+                bool      notifyFlag = false;
+                if (WriteHeliGroundWashOutPropSeh(st.linkedHeli, interpWashWorld, propHandle, notifyFlag) &&
+                    propHandle != 0ULL) {
+                    reinterpret_cast<PropNotifyFn>(kFnPropNotify)(reinterpret_cast<void*>(propHandle), notifyFlag);
+                }
+            }
+        }
     }
 }
 
@@ -766,9 +1071,9 @@ void ApplyProjectileVisualInterpolation(void* self, ProjectileInterpState& st, f
         return;
     }
 
-    const float t = fb::clamp(rawFactor, 0.0f, 1.0f);
-    const fb::Vec3 interpPos(fb::VecLerp(st.prevPos, st.currPos, t));
-    const fb::Quat interpRot = fb::slerp(st.prevRot, st.currRot, t);
+    const float alpha = fb::clamp(rawFactor, 0.0f, 1.0f);
+    const fb::Vec3 interpPos(fb::VecLerp(st.prevPos, st.currPos, alpha));
+    const fb::Quat interpRot = fb::slerp(st.prevRot, st.currRot, alpha);
     if (!IsFiniteVec3(interpPos) || !IsFiniteQuat(interpRot)) {
         return;
     }
@@ -781,7 +1086,7 @@ void ApplyProjectileVisualInterpolation(void* self, ProjectileInterpState& st, f
     SetTransformNoNotify(self, interpT);
     st.visualApplied = true;
 
-    PublishInterpolatedSpotlight(st, interpT, t);
+    UpdateInterpolatedSpotlights(st, interpT, alpha);
 }
 
 // ============================================================================
@@ -865,39 +1170,21 @@ void __fastcall hkProjPostPhysicsUpdate(void* self, const fb::EntityUpdateInfo& 
         st.lastTick = info.currentTick;
     }
 
-    // Capture linked ClientAttackHeliEntity's local spotlight gimbal transform [heli + 0x520..0x55F]
-    // (populated by HeliSpotlightInner in local/SP/Cop mode and HeliRepComp in Remote Ghost mode).
-    if (void* heli = FindOrBindHeliForProjectile(self, st)) {
-        fb::LinearTransform localSpotT(fb::LinearTransform::Identity);
-        uint32_t spotWTag = 0;
-        if (ReadHeliSpotlightLocalTransformSeh(heli, localSpotT, spotWTag)) {
-            const fb::Vec3 newLocalPos = localSpotT.trans;
-            const fb::Quat newLocalRot = fb::normalize(fb::Quat(localSpotT));
-            if (IsFiniteVec3(newLocalPos) && IsFiniteQuat(newLocalRot)) {
-                st.spotTransWTag = spotWTag;
+    // Commit mount-offset-exact spotlight gimbal & ground rotor-wash samples staged by either
+    // hkHeliUpdate (local player heli, [proj+0x80c]==1) or hkHeliRepApplyState (AI pursuit heli,
+    // [proj+0x80c]==0) in lockstep with the chassis tick history.
+    CommitStagedHeliSamples(self, st, snapNow, newSimTick);
 
-                const bool snapSpot = !st.spotInitialized || snapNow ||
-                                      (newLocalPos.distanceSq(st.currLocalSpotPos) > kProjectileTeleportDistSq);
-                if (snapSpot) {
-                    st.prevLocalSpotPos = newLocalPos;
-                    st.currLocalSpotPos = newLocalPos;
-                    st.prevLocalSpotRot = newLocalRot;
-                    st.currLocalSpotRot = newLocalRot;
-                    st.spotInitialized  = true;
-                } else if (newSimTick) {
-                    st.prevLocalSpotPos = st.currLocalSpotPos;
-                    st.prevLocalSpotRot = st.currLocalSpotRot;
-                    st.currLocalSpotPos = newLocalPos;
-                    st.currLocalSpotRot = newLocalRot;
-                }
-            }
-        }
+    // Client::visualUpdate (0x140281AE3..0x140281AE8) skips vtable[41] onFrameInterpolationUpdate
+    // on every render frame where simTicks != 0, while 0x140282DC9 already computed the current
+    // render frame's interpolationFactor ([0, 1)) before calling postPhysicsUpdate.
+    // Apply visual interpolation here after Havok/raycasts/replication finished at P(N+1) so
+    // simTicks >= 1 frames render at exact lerp(P(N), P(N+1), alpha) with zero 30 Hz sawtooth.
+    // On multi-tick frames (simTicks > 1), the next tick's hkProjPrePhysicsUpdate / hkHeliUpdate
+    // immediately restores authoritative currSimTransform before physics runs.
+    if (IsVisualFrameInterpolationEnabled() && !ru::engine::IsSimulationPaused() && st.initialized) {
+        ApplyProjectileVisualInterpolation(self, st, info.interpolationFactor);
     }
-
-    // Do NOT apply visual interpolation here: during PostSim info.interpolationFactor is 0.0f
-    // (before Client::calcInterpolationFactor runs at 0x140281AA0), so applying here would rewind
-    // [proj + 0x38] and [heli + 0x5B0] by 1 full tick across ClientCameraManager::update.
-    // Leave authoritative simT(N) intact until hkProjOnFrameInterpolationUpdate runs at 0x140281B85.
 }
 
 void __fastcall hkProjOnFrameInterpolationUpdate(void* self, const fb::EntityUpdateInfo& info) {
@@ -976,13 +1263,71 @@ void* __fastcall hkHeliSubDeletingDtor(void* subSelf, uintptr_t flags) {
 void __fastcall hkHeliUpdate(void* self, const fb::EntityUpdateInfo& info) {
     // Ensure authoritative 30 Hz projectile transform is restored before PreSim flight AI
     // reads [proj + 0x38] at 0x14088D2F2, using a shared-lock fast path once (self, proj) is linked.
-    if (void* proj = ResolveHeliProjectileWeakPtrSeh(self)) {
+    void* proj = ResolveHeliProjectileWeakPtrSeh(self);
+    if (proj) {
         if (!IsHeliProjLinkRegistered(self, proj)) {
             RegisterActiveHeli(self, proj);
         }
         RestoreSimTransformIfApplied(proj);
     }
     g_origHeliUpdate(self, info);
+
+    // For local player helicopters ([proj + 0x80c] != 0), g_origHeliUpdate just computed
+    // [heli + 0x4E0] (world spotlight) from [proj + 0x38] (still at PreSim authoritative P(N))
+    // and published ground rotor-wash to [heli + 0x5B8]. Capture mount-offset-exact relative
+    // gimbal right now so PartComponentData[13] mount offset is preserved with zero 1-tick lag.
+    if (proj) {
+        uint8_t isLocalOwner = 0;
+        if (ReadProjIsLocalOwnerSeh(proj, isLocalOwner) && isLocalOwner != 0u) {
+            fb::LinearTransform projAuthSimT(fb::LinearTransform::Identity);
+            QuerySpatialTransform(proj, projAuthSimT);
+            fb::LinearTransform worldSpot(fb::LinearTransform::Identity);
+            fb::LinearTransform groundWash(fb::LinearTransform::Identity);
+            bool     hasSpot  = false;
+            bool     hasWash  = false;
+            uint32_t spotWTag = 0;
+            uint32_t washWTag = 0;
+            if (ReadHeliWorldSpotlightAndWashSeh(
+                    self, worldSpot, hasSpot, spotWTag, groundWash, hasWash, washWTag)) {
+                StageHeliSpotlightAndWash(
+                    proj, self, projAuthSimT, hasSpot, worldSpot, spotWTag, hasWash, groundWash, washWTag);
+            }
+        }
+    }
+}
+
+// ============================================================================
+// ClientVehicleHeliProjectileReplicationComponent Vtable Hook (0x141572070 vt[42])
+// ============================================================================
+
+void __fastcall hkHeliRepApplyState(void* repComp) {
+    // Runs inside Proj::postPhysicsUpdate (0x14077B94C -> 0x1408FFFF0) while [proj + 0x38]
+    // is at authoritative P(N+1). For AI police pursuit helicopters ([proj + 0x80c] == 0),
+    // 0x1408FF5F0 applies replicated spotlight gimbal ([heli + 0x4E0]/[heli + 0x5B0]) and
+    // ground rotor-wash ([repComp + 0x130] -> [heli + 0x5B8]).
+    g_origHeliRepApplyState(repComp);
+
+    void* proj = nullptr;
+    void* heli = nullptr;
+    fb::LinearTransform worldSpot(fb::LinearTransform::Identity);
+    fb::LinearTransform groundWash(fb::LinearTransform::Identity);
+    bool     hasSpot  = false;
+    bool     hasWash  = false;
+    uint32_t spotWTag = 0;
+    uint32_t washWTag = 0;
+    if (!ReadHeliRepApplyContextSeh(
+            repComp, proj, heli, worldSpot, hasSpot, spotWTag, groundWash, hasWash, washWTag)) {
+        return;
+    }
+
+    if (!IsHeliProjLinkRegistered(heli, proj)) {
+        RegisterActiveHeli(heli, proj);
+    }
+
+    fb::LinearTransform projAuthSimT(fb::LinearTransform::Identity);
+    QuerySpatialTransform(proj, projAuthSimT);
+    StageHeliSpotlightAndWash(
+        proj, heli, projAuthSimT, hasSpot, worldSpot, spotWTag, hasWash, groundWash, washWTag);
 }
 
 // ============================================================================
@@ -992,6 +1337,7 @@ void __fastcall hkHeliUpdate(void* self, const fb::EntityUpdateInfo& info) {
 bool VerifyBinaryTargets() {
     if (!ru::mem::IsMemoryReadable(kVtableProjectileEntity, kMinProjVtableSlots * sizeof(uintptr_t)) ||
         !ru::mem::IsMemoryReadable(kVtableAttackHeliEntity, kMinHeliVtableSlots * sizeof(uintptr_t)) ||
+        !ru::mem::IsMemoryReadable(kVtableHeliRepComp, kMinHeliRepVtableSlots * sizeof(uintptr_t)) ||
         !ru::mem::IsMemoryReadable(kVtableProjSub60, sizeof(uintptr_t)) ||
         !ru::mem::IsMemoryReadable(kVtableProjSub68, sizeof(uintptr_t)) ||
         !ru::mem::IsMemoryReadable(kVtableProjSubC0, sizeof(uintptr_t)) ||
@@ -1002,8 +1348,9 @@ bool VerifyBinaryTargets() {
         return false;
     }
 
-    const auto* projVt = reinterpret_cast<const uintptr_t*>(kVtableProjectileEntity);
-    const auto* heliVt = reinterpret_cast<const uintptr_t*>(kVtableAttackHeliEntity);
+    const auto* projVt    = reinterpret_cast<const uintptr_t*>(kVtableProjectileEntity);
+    const auto* heliVt    = reinterpret_cast<const uintptr_t*>(kVtableAttackHeliEntity);
+    const auto* heliRepVt = reinterpret_cast<const uintptr_t*>(kVtableHeliRepComp);
 
     const bool projSlotsOk =
         projVt[kSlotDeletingDtor]                 == kAddrProjDtor &&
@@ -1031,10 +1378,14 @@ bool VerifyBinaryTargets() {
         *reinterpret_cast<const uintptr_t*>(kVtableHeliSub30) == kAddrHeliSubDtor30 &&
         *reinterpret_cast<const uintptr_t*>(kVtableHeliSub48) == kAddrHeliSubDtor48;
 
-    if (!projSlotsOk || !heliSlotsOk) {
-        ru::log::Warn("HelicopterInterpolation: vtable slot signature mismatch (projOk=%d, heliOk=%d); skipping.",
+    const bool heliRepSlotsOk =
+        heliRepVt[kSlotHeliRepApplyState] == kAddrHeliRepApplyState;
+
+    if (!projSlotsOk || !heliSlotsOk || !heliRepSlotsOk) {
+        ru::log::Warn("HelicopterInterpolation: vtable slot signature mismatch (projOk=%d, heliOk=%d, heliRepOk=%d); skipping.",
                       projSlotsOk ? 1 : 0,
-                      heliSlotsOk ? 1 : 0);
+                      heliSlotsOk ? 1 : 0,
+                      heliRepSlotsOk ? 1 : 0);
         return false;
     }
 
@@ -1048,7 +1399,8 @@ bool VerifyBinaryTargets() {
         !VerifyPdataFunctionBounds(kAddrHeliDtor, kAddrHeliDtorEnd) ||
         !VerifyPdataFunctionBounds(kAddrHeliOnInit, kAddrHeliOnInitEnd) ||
         !VerifyPdataFunctionBounds(kAddrHeliOnDeinit, kAddrHeliOnDeinitEnd) ||
-        !VerifyPdataFunctionBounds(kAddrHeliUpdate, kAddrHeliUpdateEnd)) {
+        !VerifyPdataFunctionBounds(kAddrHeliUpdate, kAddrHeliUpdateEnd) ||
+        !VerifyPdataFunctionBounds(kAddrHeliRepApplyState, kAddrHeliRepApplyStateEnd)) {
         ru::log::Warn("HelicopterInterpolation: .pdata RUNTIME_FUNCTION bounds mismatch; skipping.");
         return false;
     }
@@ -1071,7 +1423,8 @@ bool VerifyBinaryTargets() {
         !VerifyBytes(kAddrHeliSubDtor48, kSigHeliSubDtor48, sizeof(kSigHeliSubDtor48)) ||
         !VerifyBytes(kAddrHeliOnInit, kSigHeliOnInit, sizeof(kSigHeliOnInit)) ||
         !VerifyBytes(kAddrHeliOnDeinit, kSigHeliOnDeinit, sizeof(kSigHeliOnDeinit)) ||
-        !VerifyBytes(kAddrHeliUpdate, kSigHeliUpdate, sizeof(kSigHeliUpdate))) {
+        !VerifyBytes(kAddrHeliUpdate, kSigHeliUpdate, sizeof(kSigHeliUpdate)) ||
+        !VerifyBytes(kAddrHeliRepApplyState, kSigHeliRepApplyState, sizeof(kSigHeliRepApplyState))) {
         ru::log::Warn("HelicopterInterpolation: function prologue byte signature mismatch; skipping.");
         return false;
     }
@@ -1132,33 +1485,35 @@ void ApplyHelicopterInterpolation() {
         void**    origOut;
     };
 
-    void* origProjDtor        = nullptr;
-    void* origProjSubDtor60   = nullptr;
-    void* origProjSubDtor68   = nullptr;
-    void* origProjSubDtorC0   = nullptr;
-    void* origProjSubDtorD8   = nullptr;
-    void* origProjOnInit      = nullptr;
-    void* origProjOnDeinit    = nullptr;
-    void* origProjPrePhysics  = nullptr;
-    void* origProjPostPhysics = nullptr;
-    void* origProjNeedFI      = nullptr;
-    void* origProjFrameInterp = nullptr;
-    void* origHeliDtor        = nullptr;
-    void* origHeliSubDtor30   = nullptr;
-    void* origHeliSubDtor48   = nullptr;
-    void* origHeliOnInit      = nullptr;
-    void* origHeliOnDeinit    = nullptr;
+    void* origProjDtor          = nullptr;
+    void* origProjSubDtor60     = nullptr;
+    void* origProjSubDtor68     = nullptr;
+    void* origProjSubDtorC0     = nullptr;
+    void* origProjSubDtorD8     = nullptr;
+    void* origProjOnInit        = nullptr;
+    void* origProjOnDeinit      = nullptr;
+    void* origProjPrePhysics    = nullptr;
+    void* origProjPostPhysics   = nullptr;
+    void* origProjNeedFI        = nullptr;
+    void* origProjFrameInterp   = nullptr;
+    void* origHeliDtor          = nullptr;
+    void* origHeliSubDtor30     = nullptr;
+    void* origHeliSubDtor48     = nullptr;
+    void* origHeliOnInit        = nullptr;
+    void* origHeliOnDeinit      = nullptr;
+    void* origHeliRepApplyState = nullptr;
 
     // Pre-populate original function pointers before publishing detours
-    g_origProjDtor        = reinterpret_cast<DeletingDtorFn>(kAddrProjDtor);
-    g_origProjOnInit      = reinterpret_cast<OnInitFn>(kAddrProjOnInit);
-    g_origProjOnDeinit    = reinterpret_cast<OnDeinitFn>(kAddrProjOnDeinit);
-    g_origProjPrePhysics  = reinterpret_cast<EntityUpdateFn>(kAddrProjPrePhysics);
-    g_origProjPostPhysics = reinterpret_cast<EntityUpdateFn>(kAddrProjPostPhysics);
-    g_origProjFrameInterp = reinterpret_cast<EntityUpdateFn>(kAddrProjOnFrameInterp);
-    g_origHeliDtor        = reinterpret_cast<DeletingDtorFn>(kAddrHeliDtor);
-    g_origHeliOnInit      = reinterpret_cast<OnInitFn>(kAddrHeliOnInit);
-    g_origHeliOnDeinit    = reinterpret_cast<OnDeinitFn>(kAddrHeliOnDeinit);
+    g_origProjDtor          = reinterpret_cast<DeletingDtorFn>(kAddrProjDtor);
+    g_origProjOnInit        = reinterpret_cast<OnInitFn>(kAddrProjOnInit);
+    g_origProjOnDeinit      = reinterpret_cast<OnDeinitFn>(kAddrProjOnDeinit);
+    g_origProjPrePhysics    = reinterpret_cast<EntityUpdateFn>(kAddrProjPrePhysics);
+    g_origProjPostPhysics   = reinterpret_cast<EntityUpdateFn>(kAddrProjPostPhysics);
+    g_origProjFrameInterp   = reinterpret_cast<EntityUpdateFn>(kAddrProjOnFrameInterp);
+    g_origHeliDtor          = reinterpret_cast<DeletingDtorFn>(kAddrHeliDtor);
+    g_origHeliOnInit        = reinterpret_cast<OnInitFn>(kAddrHeliOnInit);
+    g_origHeliOnDeinit      = reinterpret_cast<OnDeinitFn>(kAddrHeliOnDeinit);
+    g_origHeliRepApplyState = reinterpret_cast<HeliRepApplyStateFn>(kAddrHeliRepApplyState);
 
     const VtablePatchSpec specs[kMaxPatchedVtableSlots] = {
         {kVtableProjectileEntity + kSlotDeletingDtor * sizeof(uintptr_t),                 reinterpret_cast<void*>(&hkProjDeletingDtor),               &origProjDtor},
@@ -1177,6 +1532,7 @@ void ApplyHelicopterInterpolation() {
         {kVtableHeliSub48,                                                                reinterpret_cast<void*>(&hkHeliSubDeletingDtor<0x48>),      &origHeliSubDtor48},
         {kVtableAttackHeliEntity + kSlotOnInit * sizeof(uintptr_t),                       reinterpret_cast<void*>(&hkHeliOnInit),                     &origHeliOnInit},
         {kVtableAttackHeliEntity + kSlotOnDeinit * sizeof(uintptr_t),                     reinterpret_cast<void*>(&hkHeliOnDeinit),                   &origHeliOnDeinit},
+        {kVtableHeliRepComp + kSlotHeliRepApplyState * sizeof(uintptr_t),                 reinterpret_cast<void*>(&hkHeliRepApplyState),              &origHeliRepApplyState},
     };
 
     g_patchedVtableSlotCount = 0;
@@ -1199,21 +1555,24 @@ void ApplyHelicopterInterpolation() {
         g_patchedVtableSlotCount = i + 1u;
     }
 
-    g_origProjDtor        = reinterpret_cast<DeletingDtorFn>(origProjDtor);
-    g_origProjOnInit      = reinterpret_cast<OnInitFn>(origProjOnInit);
-    g_origProjOnDeinit    = reinterpret_cast<OnDeinitFn>(origProjOnDeinit);
-    g_origProjPrePhysics  = reinterpret_cast<EntityUpdateFn>(origProjPrePhysics);
-    g_origProjPostPhysics = reinterpret_cast<EntityUpdateFn>(origProjPostPhysics);
-    g_origProjFrameInterp = reinterpret_cast<EntityUpdateFn>(origProjFrameInterp);
-    g_origHeliDtor        = reinterpret_cast<DeletingDtorFn>(origHeliDtor);
-    g_origHeliOnInit      = reinterpret_cast<OnInitFn>(origHeliOnInit);
-    g_origHeliOnDeinit    = reinterpret_cast<OnDeinitFn>(origHeliOnDeinit);
+    g_origProjDtor          = reinterpret_cast<DeletingDtorFn>(origProjDtor);
+    g_origProjOnInit        = reinterpret_cast<OnInitFn>(origProjOnInit);
+    g_origProjOnDeinit      = reinterpret_cast<OnDeinitFn>(origProjOnDeinit);
+    g_origProjPrePhysics    = reinterpret_cast<EntityUpdateFn>(origProjPrePhysics);
+    g_origProjPostPhysics   = reinterpret_cast<EntityUpdateFn>(origProjPostPhysics);
+    g_origProjFrameInterp   = reinterpret_cast<EntityUpdateFn>(origProjFrameInterp);
+    g_origHeliDtor          = reinterpret_cast<DeletingDtorFn>(origHeliDtor);
+    g_origHeliOnInit        = reinterpret_cast<OnInitFn>(origHeliOnInit);
+    g_origHeliOnDeinit      = reinterpret_cast<OnDeinitFn>(origHeliOnDeinit);
+    g_origHeliRepApplyState = reinterpret_cast<HeliRepApplyStateFn>(origHeliRepApplyState);
 
     ru::log::Info(
         "HelicopterInterpolation: enabled physics-isolated frame interpolation on "
-        "ClientVehicleWeaponProjectileEntity (0x%llX) + ClientAttackHeliEntity local-gimbal spotlight/PreSim (0x%llX).",
+        "ClientVehicleWeaponProjectileEntity (0x%llX) + ClientAttackHeliEntity (0x%llX) + "
+        "ClientVehicleHeliProjectileReplicationComponent::vt[42] (0x%llX).",
         static_cast<unsigned long long>(kVtableProjectileEntity),
-        static_cast<unsigned long long>(kVtableAttackHeliEntity));
+        static_cast<unsigned long long>(kVtableAttackHeliEntity),
+        static_cast<unsigned long long>(kVtableHeliRepComp));
 }
 
 void ShutdownHelicopterInterpolation() {
