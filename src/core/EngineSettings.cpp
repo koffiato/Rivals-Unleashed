@@ -1689,7 +1689,7 @@ void ApplySettingsToContainer(
     }
 
     if (typeInfo == g_settingsMeta.ciWorldRenderSettings) {
-        const int32_t desiredAa = std::clamp(static_cast<int32_t>(cfg.antiAliasing), 0, 4);
+        const int32_t desiredAa = std::clamp(static_cast<int32_t>(cfg.antiAliasing), 0, 5);
         AcquireSRWLockExclusive(&g_settingsSyncLock);
         if (g_settingsMeta.offPostProcessAaMode != 0) {
             auto* aaPtr = reinterpret_cast<int32_t*>(bytes + g_settingsMeta.offPostProcessAaMode);

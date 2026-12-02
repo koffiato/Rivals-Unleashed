@@ -17,6 +17,7 @@ enum class AntiAliasingMode : int {
     FxaaMedium = 2, // PostProcessAAMode_FxaaMedium (2) - INI power-user option
     FXAA = 3,       // PostProcessAAMode_FxaaHigh (3)
     SMAA = 4,       // PostProcessAAMode_Smaa1x (4)
+    SmaaT2x = 5,    // PostProcessAAMode_SmaaT2x (5) with FP32 depth reprojection + YCoCg 3x3 clamp
 };
 
 enum class AudioSpeakersMode : int {
