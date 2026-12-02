@@ -63,8 +63,7 @@
 
 #include <array>
 
-namespace RivalsAudio {
-namespace Hrir {
+namespace ru::audio::hrir {
 
 inline constexpr int kSampleRate = 48000;
 inline constexpr int kHrirLength = 64;
@@ -205,5 +204,4 @@ inline constexpr std::array<float, kHrirLength> kHrir150Contra = {{
     -3.21775397e-04f, -1.78974919e-04f, -7.86572168e-05f, -1.93342403e-05f
 }};
 
-} // namespace Hrir
-} // namespace RivalsAudio
+} // namespace ru::audio::hrir

@@ -21,7 +21,7 @@ enum class AntiAliasingMode : int {
 
 enum class AudioSpeakersMode : int {
     Stereo = 0,     // EAAudioCore Dac mode 1 (ITU 8ch -> 2ch stereo matrix downmix)
-    Headphones = 1, // EAAudioCore Dac mode 6 (48-tap HRIR binaural virtual surround)
+    Headphones = 1, // EAAudioCore Dac mode 6 (64-tap SADIE II D1 Planar-7.1 binaural virtual surround)
     Surround51 = 2, // EAAudioCore Dac mode 3 (8ch -> 6ch 5.1 surround)
     Surround71 = 3, // EAAudioCore Dac mode 4 (discrete 8ch 7.1 surround)
 };
@@ -35,8 +35,6 @@ struct Config {
     bool fixDriverAnimation = true;
     bool fixEngineAudio = true;
     bool fixHeadphoneBinaural = true;
-    bool fixHeadphoneDryBypass = true;
-    bool fixLfeEffectsRouting = true;
     int masterVolume = 100;      // 0..100 overall EAAudioCore DacAmplitude percentage
     AudioSpeakersMode speakers = AudioSpeakersMode::Stereo;
     WindowMode windowMode = WindowMode::Borderless;
@@ -59,9 +57,6 @@ struct Config {
     static void Update(const Config& updated);
     static bool IsSinglePlayerPauseEnabled() noexcept;
     static void SetSinglePlayerPauseEnabled(bool enabled) noexcept;
-    static bool IsHeadphoneBinauralEnabled() noexcept;
-    static bool IsHeadphoneDryBypassEnabled() noexcept;
-    static bool IsLfeEffectsRoutingEnabled() noexcept;
     static bool Load(const std::filesystem::path& iniPath);
     static bool Save();
 };

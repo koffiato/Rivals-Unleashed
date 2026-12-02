@@ -22,6 +22,7 @@
   - **Hideout Menu Camera Fix**: Fixes vanilla `Cinebot` camera sweeps restarting or snapping to world origin when backing out of Settings or Profile/Autolog submenus.
   - **Settings UI Polish**: Smooth top-to-bottom entrance cascade animations (fixing vanilla Audio's hidden-row freeze and offscreen scrolled-row flash gradients) and cleaner option descriptions.
 - **Standalone Ginsu Engine Audio Fix**: Dynamically scales the `GinsuPlayer` synthesizer slew rate and clamps sample buffers so every car's engine and NOS audio works cleanly at high FPS without custom sound bundles.
+- **Headphone Binaural Virtual Surround & LFE Sub-Bass Fix**: Replaces EAAudioCore's broken stock x64 `HrtfEncoder` with a causal 64-tap 48 kHz SADIE II D1 diffuse-field-equalized Planar-7.1 binaural DSP engine, routes non-diegetic stereo buses (Music, UI/HUD, Cinematics, VO) cleanly dry around HRTF convolution, and fixes vanilla's `V26 [LFEEffects]` `ch5 -> ch7` routing bug across Headphones, 5.1/7.1 Surround, and Stereo modes.
 - **Display & Input Hardening**: Native Frostbite borderless fullscreen and windowed display support (eliminating Alt-Tab freezes and `DXGI_ERROR_DEVICE_REMOVED` crashes), Per-Monitor V2 High-DPI awareness for 1440p/4K displays, and non-exclusive auto-reacquiring DirectInput8 keyboard handling.
 - **Impulse Triggers**: Restores Xbox Impulse Trigger haptics by porting official `XBSXRumbleConfigAsset`/`PS5RumbleConfigAsset` trigger rules and constants from *Need for Speed Unbound*.
 - **Intro & Notice Controls**:
@@ -131,4 +132,4 @@ cmake --build build --config Release
 
 ## License and Disclosures
 
-Licensed under the **MIT License** — see [LICENSE](LICENSE) for full text and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party attributions (`MinHook`, `SafetyHook`, `Zydis`, and `Brawltendo/NFS-Rivals-Framerate-Unlocker`). AI tools were used in this project.
+Licensed under the **MIT License** — see [LICENSE](LICENSE) for full text and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party attributions (`MinHook`, `SafetyHook`, `Zydis`, `SADIE II / OpenAL Soft`, and `Brawltendo/NFS-Rivals-Framerate-Unlocker`). AI tools were used in this project.

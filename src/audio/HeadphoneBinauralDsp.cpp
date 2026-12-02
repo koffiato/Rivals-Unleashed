@@ -1,34 +1,34 @@
 // SPDX-License-Identifier: MIT
 
-#include "HeadphoneBinauralDsp.h"
+#include "audio/HeadphoneBinauralDsp.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 
-#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
-#define RIVALS_AUDIO_USE_SSE2 1
-#include <emmintrin.h>
-#else
-#define RIVALS_AUDIO_USE_SSE2 0
-#endif
-
-namespace RivalsAudio {
+namespace ru::audio {
 
 namespace {
 
 static_assert(std::atomic<bool>::is_always_lock_free,
               "HeadphoneBinauralDsp::Reset requires lock-free std::atomic<bool>.");
-static_assert(Hrir::kHrirLength == 64 && (Hrir::kHrirLength % 8) == 0,
+static_assert(hrir::kHrirLength == 64 && (hrir::kHrirLength % 8) == 0,
               "SSE2 FIR kernel expects 64-tap HRIR tables (multiple of 8).");
 
-constexpr std::array<float, Hrir::kHrirLength> ReverseHrir(
-    const std::array<float, Hrir::kHrirLength>& h) noexcept
+struct alignas(16) AlignedHrirTable {
+    float taps[hrir::kHrirLength];
+};
+static_assert(offsetof(AlignedHrirTable, taps) == 0 && alignof(AlignedHrirTable) == 16,
+              "AlignedHrirTable must have 16-byte-aligned taps at offset 0.");
+
+constexpr AlignedHrirTable ReverseHrir(
+    const std::array<float, hrir::kHrirLength>& h) noexcept
 {
-    std::array<float, Hrir::kHrirLength> rev{};
-    for (int i = 0; i < Hrir::kHrirLength; ++i) {
-        rev[static_cast<size_t>(i)] = h[static_cast<size_t>(Hrir::kHrirLength - 1 - i)];
+    AlignedHrirTable rev{};
+    for (int i = 0; i < hrir::kHrirLength; ++i) {
+        rev.taps[i] = h[static_cast<size_t>(hrir::kHrirLength - 1 - i)];
     }
     return rev;
 }
@@ -36,35 +36,12 @@ constexpr std::array<float, Hrir::kHrirLength> ReverseHrir(
 // Reversed 16-byte-aligned HRIR tables for strictly causal dot-product convolution:
 //   y[i] = sum_{k=0}^{63} h[k] * x[i - k] = sum_{j=0}^{63} hRev[j] * buf[i + j]
 // where buf[63 + i] = x[i] and hRev[j] = h[63 - j].
-alignas(16) constexpr auto kHrir45IpsiRev    = ReverseHrir(Hrir::kHrir45Ipsi);
-alignas(16) constexpr auto kHrir45ContraRev  = ReverseHrir(Hrir::kHrir45Contra);
-alignas(16) constexpr auto kHrir110IpsiRev   = ReverseHrir(Hrir::kHrir110Ipsi);
-alignas(16) constexpr auto kHrir110ContraRev = ReverseHrir(Hrir::kHrir110Contra);
-alignas(16) constexpr auto kHrir150IpsiRev   = ReverseHrir(Hrir::kHrir150Ipsi);
-alignas(16) constexpr auto kHrir150ContraRev = ReverseHrir(Hrir::kHrir150Contra);
-
-#if RIVALS_AUDIO_USE_SSE2
-class ScopedFtzDaz {
-public:
-    ScopedFtzDaz() noexcept
-        : savedCsr_(_mm_getcsr())
-    {
-        // Enable Flush-To-Zero (bit 15 = 0x8000) and Denormals-Are-Zero (bit 6 = 0x0040).
-        _mm_setcsr(savedCsr_ | _MM_FLUSH_ZERO_ON | 0x0040u);
-    }
-
-    ~ScopedFtzDaz() noexcept
-    {
-        _mm_setcsr(savedCsr_);
-    }
-
-    ScopedFtzDaz(const ScopedFtzDaz&) = delete;
-    ScopedFtzDaz& operator=(const ScopedFtzDaz&) = delete;
-
-private:
-    unsigned int savedCsr_;
-};
-#endif
+constexpr AlignedHrirTable kHrir45IpsiRev    = ReverseHrir(hrir::kHrir45Ipsi);
+constexpr AlignedHrirTable kHrir45ContraRev  = ReverseHrir(hrir::kHrir45Contra);
+constexpr AlignedHrirTable kHrir110IpsiRev   = ReverseHrir(hrir::kHrir110Ipsi);
+constexpr AlignedHrirTable kHrir110ContraRev = ReverseHrir(hrir::kHrir110Contra);
+constexpr AlignedHrirTable kHrir150IpsiRev   = ReverseHrir(hrir::kHrir150Ipsi);
+constexpr AlignedHrirTable kHrir150ContraRev = ReverseHrir(hrir::kHrir150Contra);
 
 inline float SanitizeSample(float x) noexcept
 {
@@ -104,13 +81,13 @@ inline double RunBiquadDf2T(double x, double b0, double b1, double b2,
 inline void ConvolveAccumulate(const float* firBuf, const float* hRevAligned,
                                float* dst, int numFrames) noexcept
 {
-#if RIVALS_AUDIO_USE_SSE2
+#if RU_AUDIO_USE_SSE2
     for (int i = 0; i < numFrames; ++i) {
         const float* src = firBuf + i;
         __m128 acc0 = _mm_setzero_ps();
         __m128 acc1 = _mm_setzero_ps();
 
-        for (int j = 0; j < Hrir::kHrirLength; j += 8) {
+        for (int j = 0; j < hrir::kHrirLength; j += 8) {
             const __m128 x0 = _mm_loadu_ps(src + j);
             const __m128 h0 = _mm_load_ps(hRevAligned + j);
             acc0 = _mm_add_ps(acc0, _mm_mul_ps(x0, h0));
@@ -131,7 +108,7 @@ inline void ConvolveAccumulate(const float* firBuf, const float* hRevAligned,
     for (int i = 0; i < numFrames; ++i) {
         const float* src = firBuf + i;
         float acc = 0.0f;
-        for (int j = 0; j < Hrir::kHrirLength; ++j) {
+        for (int j = 0; j < hrir::kHrirLength; ++j) {
             acc += src[j] * hRevAligned[j];
         }
         dst[i] += acc;
@@ -281,7 +258,7 @@ void HeadphoneBinauralDsp::ProcessChunk(const float* inFL,  const float* inC,  c
                                          kLr4A1, kLr4A2, centerLr4_.hp1.z1, centerLr4_.hp1.z2);
         const double hp  = RunBiquadDf2T(hp1, kLr4HpB0, kLr4HpB1, kLr4HpB2,
                                          kLr4A1, kLr4A2, centerLr4_.hp2.z1, centerLr4_.hp2.z2);
-        const float c = static_cast<float>(lp + hp) * Hrir::kCenterGain;
+        const float c = static_cast<float>(lp + hp) * hrir::kCenterGain;
         accL_[i] += c;
         accR_[i] += c;
     }
@@ -306,7 +283,7 @@ void HeadphoneBinauralDsp::ProcessChunk(const float* inFL,  const float* inC,  c
                                          kLr4A1, kLr4A2, lfeLr4_.hp1.z1, lfeLr4_.hp1.z2);
         const double hp  = RunBiquadDf2T(hp1, kLr4HpB0, kLr4HpB1, kLr4HpB2,
                                          kLr4A1, kLr4A2, lfeLr4_.hp2.z1, lfeLr4_.hp2.z2);
-        const float lfe = static_cast<float>(lp + hp) * Hrir::kLfeGain;
+        const float lfe = static_cast<float>(lp + hp) * hrir::kLfeGain;
         accL_[i] += lfe;
         accR_[i] += lfe;
     }
@@ -323,18 +300,18 @@ void HeadphoneBinauralDsp::ProcessChunk(const float* inFL,  const float* inC,  c
     //    split-band ITD/pinna crossover on every speaker (zero HF comb filtering on rear beds).
     //    Left-side speakers (FL, RL, FRL): ipsi -> L, contra -> R.
     //    Right-side speakers (FR, RR, FRR): ipsi -> R, contra -> L.
-    ProcessSpeaker(speakers_[0], inFL,  chunkFrames, Hrir::kItdDelay45,
-                   kHrir45IpsiRev.data(),  kHrir45ContraRev.data(),  accL_, accR_);
-    ProcessSpeaker(speakers_[1], inFR,  chunkFrames, Hrir::kItdDelay45,
-                   kHrir45IpsiRev.data(),  kHrir45ContraRev.data(),  accR_, accL_);
-    ProcessSpeaker(speakers_[2], inRL,  chunkFrames, Hrir::kItdDelay110,
-                   kHrir110IpsiRev.data(), kHrir110ContraRev.data(), accL_, accR_);
-    ProcessSpeaker(speakers_[3], inRR,  chunkFrames, Hrir::kItdDelay110,
-                   kHrir110IpsiRev.data(), kHrir110ContraRev.data(), accR_, accL_);
-    ProcessSpeaker(speakers_[4], inFRL, chunkFrames, Hrir::kItdDelay150,
-                   kHrir150IpsiRev.data(), kHrir150ContraRev.data(), accL_, accR_);
-    ProcessSpeaker(speakers_[5], inFRR, chunkFrames, Hrir::kItdDelay150,
-                   kHrir150IpsiRev.data(), kHrir150ContraRev.data(), accR_, accL_);
+    ProcessSpeaker(speakers_[0], inFL,  chunkFrames, hrir::kItdDelay45,
+                   kHrir45IpsiRev.taps,  kHrir45ContraRev.taps,  accL_, accR_);
+    ProcessSpeaker(speakers_[1], inFR,  chunkFrames, hrir::kItdDelay45,
+                   kHrir45IpsiRev.taps,  kHrir45ContraRev.taps,  accR_, accL_);
+    ProcessSpeaker(speakers_[2], inRL,  chunkFrames, hrir::kItdDelay110,
+                   kHrir110IpsiRev.taps, kHrir110ContraRev.taps, accL_, accR_);
+    ProcessSpeaker(speakers_[3], inRR,  chunkFrames, hrir::kItdDelay110,
+                   kHrir110IpsiRev.taps, kHrir110ContraRev.taps, accR_, accL_);
+    ProcessSpeaker(speakers_[4], inFRL, chunkFrames, hrir::kItdDelay150,
+                   kHrir150IpsiRev.taps, kHrir150ContraRev.taps, accL_, accR_);
+    ProcessSpeaker(speakers_[5], inFRR, chunkFrames, hrir::kItdDelay150,
+                   kHrir150IpsiRev.taps, kHrir150ContraRev.taps, accR_, accL_);
 
     // 4. Subtle decorrelated early-reflection externalizer on surround channels (RL/RR/FRL/FRR).
     //    Pure feedforward (zero feedback / zero metallic ringing), 1-pole LPF @ 4.0 kHz,
@@ -410,9 +387,7 @@ void HeadphoneBinauralDsp::Process(const float* const* chPtrs, int numChannels,
         return;
     }
 
-#if RIVALS_AUDIO_USE_SSE2
     const ScopedFtzDaz ftzGuard;
-#endif
 
     if (resetRequested_.exchange(false, std::memory_order_acquire)) {
         ClearState();
@@ -510,4 +485,4 @@ void HeadphoneBinauralDsp::Process(const float* const* chPtrs, int numChannels,
     }
 }
 
-} // namespace RivalsAudio
+} // namespace ru::audio

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "core/EngineSettings.h"
+#include "audio/HeadphoneBinauralFix.h"
 #include "core/Config.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -2832,6 +2833,7 @@ void RefreshEngineSettings(void* hwnd) {
             std::memory_order_relaxed,
             std::memory_order_relaxed)) {
         SyncFrostbiteSettings(false);
+        ru::audio::PollHeadphoneBinauralDiagnostics();
     }
 }
 
