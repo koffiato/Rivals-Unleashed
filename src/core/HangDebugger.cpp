@@ -96,6 +96,7 @@ void UnwindContextFramesSeh(const CONTEXT* initialCtx, UnwindResult* out) noexce
             } else {
                 PVOID handlerData = nullptr;
                 DWORD64 establisherFrame = 0;
+                const DWORD64 prevRsp = ctx.Rsp;
                 RtlVirtualUnwind(
                     UNW_FLAG_NHANDLER,
                     imageBase,
@@ -105,7 +106,7 @@ void UnwindContextFramesSeh(const CONTEXT* initialCtx, UnwindResult* out) noexce
                     &handlerData,
                     &establisherFrame,
                     nullptr);
-                if (ctx.Rip == 0) {
+                if (ctx.Rip == 0 || (ctx.Rip == rip && ctx.Rsp == prevRsp)) {
                     break;
                 }
             }
@@ -561,12 +562,24 @@ void ShutdownHangDebugger() {
     if (g_stopEvent) {
         SetEvent(g_stopEvent);
     }
+    bool threadExited = true;
     if (g_watchdogThread) {
-        WaitForSingleObject(g_watchdogThread, 1000);
+        using FnRtlDllShutdownInProgress = BOOLEAN(NTAPI*)();
+        bool shuttingDown = false;
+        if (HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll")) {
+            if (auto fn = reinterpret_cast<FnRtlDllShutdownInProgress>(
+                    GetProcAddress(hNtdll, "RtlDllShutdownInProgress"))) {
+                shuttingDown = (fn() != FALSE);
+            }
+        }
+        // Avoid stalling 1000 ms under Loader Lock when detaching or during process shutdown
+        // (the watchdog thread cannot complete LdrShutdownThread while Loader Lock is held).
+        const DWORD waitMs = shuttingDown ? 0U : 50U;
+        threadExited = (WaitForSingleObject(g_watchdogThread, waitMs) == WAIT_OBJECT_0);
         CloseHandle(g_watchdogThread);
         g_watchdogThread = nullptr;
     }
-    if (g_stopEvent) {
+    if (g_stopEvent && threadExited) {
         CloseHandle(g_stopEvent);
         g_stopEvent = nullptr;
     }

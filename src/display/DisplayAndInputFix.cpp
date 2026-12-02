@@ -136,7 +136,7 @@ ResizeTargetFn g_origResizeTarget = nullptr;
 ApplyWindowedMoveFn g_origApplyWindowedMove = nullptr;
 
 std::atomic<bool> g_loggedPresentVsync{false};
-std::atomic<bool> g_windowWorkerInFlight{false};
+std::atomic<bool> g_triedLoadShcore{false};
 std::atomic<ULONGLONG> g_nextWindowStyleCheckTick{0};
 std::atomic<IDXGISwapChain*> g_cachedSwapChain{nullptr};
 std::atomic<uintptr_t> g_cachedSwapChainHwnd{0};
@@ -271,37 +271,45 @@ struct AsyncWindowPosParams {
     UINT swpFlags;
 };
 
-DWORD WINAPI ApplyWindowPosAsyncWorker(LPVOID param) {
-    auto* p = static_cast<AsyncWindowPosParams*>(param);
-    if (!p) {
-        g_windowWorkerInFlight.store(false, std::memory_order_release);
-        return 0;
-    }
+SRWLOCK g_windowPosLock = SRWLOCK_INIT;
+AsyncWindowPosParams g_pendingWindowPos{};
+bool g_hasPendingWindowPos = false;
+bool g_windowWorkerActive = false;
 
-    if (p->hwnd && IsWindow(p->hwnd) && !IsIconic(p->hwnd)) {
-        const LONG_PTR curStyle = GetWindowLongPtrW(p->hwnd, GWL_STYLE);
-        if (curStyle != p->desiredStyle) {
-            SetWindowLongPtrW(p->hwnd, GWL_STYLE, p->desiredStyle);
+DWORD WINAPI ApplyWindowPosAsyncWorker(LPVOID /*param*/) {
+    for (;;) {
+        AsyncWindowPosParams p{};
+        AcquireSRWLockExclusive(&g_windowPosLock);
+        if (!g_hasPendingWindowPos) {
+            g_windowWorkerActive = false;
+            ReleaseSRWLockExclusive(&g_windowPosLock);
+            return 0;
         }
+        p = g_pendingWindowPos;
+        g_hasPendingWindowPos = false;
+        ReleaseSRWLockExclusive(&g_windowPosLock);
 
-        const LONG_PTR curExStyle = GetWindowLongPtrW(p->hwnd, GWL_EXSTYLE);
-        if (curExStyle != p->desiredExStyle) {
-            SetWindowLongPtrW(p->hwnd, GWL_EXSTYLE, p->desiredExStyle);
+        if (p.hwnd && IsWindow(p.hwnd) && !IsIconic(p.hwnd)) {
+            const LONG_PTR curStyle = GetWindowLongPtrW(p.hwnd, GWL_STYLE);
+            if (curStyle != p.desiredStyle) {
+                SetWindowLongPtrW(p.hwnd, GWL_STYLE, p.desiredStyle);
+            }
+
+            const LONG_PTR curExStyle = GetWindowLongPtrW(p.hwnd, GWL_EXSTYLE);
+            if (curExStyle != p.desiredExStyle) {
+                SetWindowLongPtrW(p.hwnd, GWL_EXSTYLE, p.desiredExStyle);
+            }
+
+            SetWindowPos(
+                p.hwnd,
+                p.insertAfter,
+                p.x,
+                p.y,
+                p.w,
+                p.h,
+                p.swpFlags | SWP_ASYNCWINDOWPOS);
         }
-
-        SetWindowPos(
-            p->hwnd,
-            p->insertAfter,
-            p->x,
-            p->y,
-            p->w,
-            p->h,
-            p->swpFlags | SWP_ASYNCWINDOWPOS);
     }
-
-    delete p;
-    g_windowWorkerInFlight.store(false, std::memory_order_release);
-    return 0;
 }
 
 void DispatchWindowStyleAndPos(
@@ -319,6 +327,10 @@ void DispatchWindowStyleAndPos(
 
     const DWORD ownerTid = GetWindowThreadProcessId(hwnd, nullptr);
     if (ownerTid == GetCurrentThreadId()) {
+        AcquireSRWLockExclusive(&g_windowPosLock);
+        g_hasPendingWindowPos = false;
+        ReleaseSRWLockExclusive(&g_windowPosLock);
+
         if (curStyle != desiredStyle) {
             SetWindowLongPtrW(hwnd, GWL_STYLE, desiredStyle);
         }
@@ -329,12 +341,10 @@ void DispatchWindowStyleAndPos(
     } else {
         // Never send synchronous cross-thread WM_STYLECHANGED / WM_NCCALCSIZE / WM_SIZE from a DXGI
         // render thread while WinMain may be waiting on an engine/render lock during level transitions!
-        bool expected = false;
-        if (!g_windowWorkerInFlight.compare_exchange_strong(
-                expected, true, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-            return;
-        }
-        auto* asyncParams = new AsyncWindowPosParams{
+        // Use a latest-wins SRWLOCK mailbox so back-to-back style/rect updates are never dropped.
+        bool needSpawn = false;
+        AcquireSRWLockExclusive(&g_windowPosLock);
+        g_pendingWindowPos = AsyncWindowPosParams{
             hwnd,
             insertAfter,
             desiredStyle,
@@ -345,9 +355,18 @@ void DispatchWindowStyleAndPos(
             h,
             swpFlags,
         };
-        if (!QueueUserWorkItem(&ApplyWindowPosAsyncWorker, asyncParams, WT_EXECUTEDEFAULT)) {
-            delete asyncParams;
-            g_windowWorkerInFlight.store(false, std::memory_order_release);
+        g_hasPendingWindowPos = true;
+        if (!g_windowWorkerActive) {
+            g_windowWorkerActive = true;
+            needSpawn = true;
+        }
+        ReleaseSRWLockExclusive(&g_windowPosLock);
+
+        if (needSpawn && !QueueUserWorkItem(&ApplyWindowPosAsyncWorker, nullptr, WT_EXECUTEDEFAULT)) {
+            AcquireSRWLockExclusive(&g_windowPosLock);
+            g_windowWorkerActive = false;
+            g_hasPendingWindowPos = false;
+            ReleaseSRWLockExclusive(&g_windowPosLock);
             SetWindowPos(hwnd, insertAfter, x, y, w, h, swpFlags | SWP_ASYNCWINDOWPOS);
         }
     }
@@ -440,6 +459,58 @@ void ApplyBorderlessWindow(HWND hwnd, int width, int height, IDXGIOutput* pTarge
                    monRect.left, monRect.top, targetW, targetH, width, height);
 }
 
+void AdjustWindowRectForTargetMonitor(HWND hwnd, RECT& rect, DWORD style, DWORD exStyle) noexcept {
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    using AdjustWindowRectExForDpiFn = BOOL(WINAPI*)(LPRECT, DWORD, BOOL, DWORD, UINT);
+    auto adjustForDpi = user32
+                            ? reinterpret_cast<AdjustWindowRectExForDpiFn>(
+                                  GetProcAddress(user32, "AdjustWindowRectExForDpi"))
+                            : nullptr;
+
+    if (adjustForDpi) {
+        UINT dpi = 0;
+
+        HMODULE shcore = GetModuleHandleW(L"shcore.dll");
+        if (!shcore && !g_triedLoadShcore.exchange(true, std::memory_order_acq_rel)) {
+            shcore = LoadLibraryW(L"shcore.dll");
+        }
+        if (shcore) {
+            using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+            auto getDpiForMonitor = reinterpret_cast<GetDpiForMonitorFn>(
+                GetProcAddress(shcore, "GetDpiForMonitor"));
+            if (getDpiForMonitor) {
+                HMONITOR hMon = (hwnd && IsWindow(hwnd))
+                                    ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+                                    : MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+                UINT dpiX = 0;
+                UINT dpiY = 0;
+                constexpr int kMdtEffectiveDpi = 0;
+                if (hMon && SUCCEEDED(getDpiForMonitor(hMon, kMdtEffectiveDpi, &dpiX, &dpiY)) && dpiX > 0U) {
+                    dpi = dpiX;
+                }
+            }
+        }
+
+        if (dpi == 0U && user32 && hwnd && IsWindow(hwnd)) {
+            using GetDpiForWindowFn = UINT(WINAPI*)(HWND);
+            auto getDpiForWindow = reinterpret_cast<GetDpiForWindowFn>(
+                GetProcAddress(user32, "GetDpiForWindow"));
+            if (getDpiForWindow) {
+                const UINT winDpi = getDpiForWindow(hwnd);
+                if (winDpi > 0U) {
+                    dpi = winDpi;
+                }
+            }
+        }
+
+        if (dpi > 0U && adjustForDpi(&rect, style, FALSE, exStyle, dpi)) {
+            return;
+        }
+    }
+
+    AdjustWindowRectEx(&rect, style, FALSE, exStyle);
+}
+
 void ApplyWindowedMode(HWND hwnd, int clientWidth, int clientHeight, bool forceApply = false) {
     if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
         return;
@@ -463,10 +534,10 @@ void ApplyWindowedMode(HWND hwnd, int clientWidth, int clientHeight, bool forceA
                               ~static_cast<LONG_PTR>(WS_EX_TOPMOST);
 
     RECT adjRect{0, 0, reqW, reqH};
-    AdjustWindowRectEx(
-        &adjRect,
+    AdjustWindowRectForTargetMonitor(
+        hwnd,
+        adjRect,
         static_cast<DWORD>(desiredStyle),
-        FALSE,
         static_cast<DWORD>(desiredExStyle));
     const int outerW = adjRect.right - adjRect.left;
     const int outerH = adjRect.bottom - adjRect.top;
@@ -1195,7 +1266,7 @@ public:
         DeviceIface** lplpDirectInputDevice,
         LPUNKNOWN pUnkOuter) override {
         const HRESULT hr = m_real->CreateDevice(rguid, lplpDirectInputDevice, pUnkOuter);
-        if (SUCCEEDED(hr) && lplpDirectInputDevice && *lplpDirectInputDevice) {
+        if (SUCCEEDED(hr) && pUnkOuter == nullptr && lplpDirectInputDevice && *lplpDirectInputDevice) {
             bool isKeyboard = (IsEqualGUID(rguid, GUID_SysKeyboard) != FALSE);
             if (!isKeyboard) {
                 typename Traits::DeviceInstance devInfo{};
@@ -1282,7 +1353,7 @@ HRESULT WINAPI Hooked_DirectInput8Create(
     LPVOID* ppvOut,
     LPUNKNOWN punkOuter) {
     const HRESULT hr = g_origDirectInput8Create(hinst, dwVersion, riidltf, ppvOut, punkOuter);
-    if (SUCCEEDED(hr) && ppvOut && *ppvOut && ru::Config::Get().fixKeyboardInput) {
+    if (SUCCEEDED(hr) && punkOuter == nullptr && ppvOut && *ppvOut && ru::Config::Get().fixKeyboardInput) {
         WrapDirectInput8Interface(riidltf, ppvOut);
     }
     return hr;

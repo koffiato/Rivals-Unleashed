@@ -135,9 +135,11 @@ struct AeroHistoryState {
     bool initialized                            = false;
 };
 
+using AnimOnDeinitFn     = void(__fastcall*)(ClientAnimationComponentLayout* self);
 using AnimDeletingDtorFn = void*(__fastcall*)(ClientAnimationComponentLayout* self, uintptr_t flags);
 
-AnimDeletingDtorFn g_origAnimDtor = nullptr;
+AnimOnDeinitFn     g_origAnimOnDeinit = nullptr;
+AnimDeletingDtorFn g_origAnimDtor     = nullptr;
 
 ru::SideTable<ClientAnimationComponentLayout, AeroHistoryState> g_aeroStates;
 
@@ -198,6 +200,13 @@ void ApplyAeroInterpolation(
         self->m_airbrakePlusHighSpeedProperty,
         fb::lerp(st.airbrakePlusHighSpeedPrev, self->m_airbrakePlusHighSpeed, t),
         forceWrite);
+}
+
+void __fastcall hkAnimOnDeinit(ClientAnimationComponentLayout* self) {
+    g_aeroStates.Erase(self);
+    if (g_origAnimOnDeinit) {
+        g_origAnimOnDeinit(self);
+    }
 }
 
 void* __fastcall hkAnimDeletingDtor(ClientAnimationComponentLayout* self, uintptr_t flags) {
@@ -340,19 +349,23 @@ void ApplyActiveAeroPatches() {
     }
 
     // Verified ClientAnimationComponent primary vtable starts at 0x14154E620 (slot[0] = 0x14086A100):
+    //   slot[7]  @ 0x14154E658 = 0x1407DB280 (onDeinit)
     //   slot[8]  @ 0x14154E660 = 0x1407D4B80 (deleting destructor — shared with ClientRaceLightComponent)
     //   slot[31] @ 0x14154E718 = 0x14030A0B0 (componentFrameInterpolationUpdateRequired)
     //   slot[44] @ 0x14154E780 = 0x14086CBA0 (onPostPhysicsUpdateSync)
     //   slot[48] @ 0x14154E7A0 = 0x140169F90 (onFrameInterpolationUpdate)
+    constexpr uintptr_t kAddrAnimSlotOnDeinit = 0x14154E658ULL;
     constexpr uintptr_t kAddrAnimSlotDtor     = 0x14154E660ULL;
     constexpr uintptr_t kAddrAnimSlotReqFI    = 0x14154E718ULL;
     constexpr uintptr_t kAddrAnimSlotPostPhys = 0x14154E780ULL;
     constexpr uintptr_t kAddrAnimSlotOnFI     = 0x14154E7A0ULL;
 
+    constexpr uintptr_t kExpectedAnimOnDeinit = 0x1407DB280ULL;
     constexpr uintptr_t kExpectedAnimDtor     = 0x1407D4B80ULL;
     constexpr uintptr_t kExpectedAnimPostPhys = 0x14086CBA0ULL;
 
-    if (!ru::mem::IsMemoryReadable(kAddrAnimSlotDtor, (49 - 8) * sizeof(uintptr_t)) ||
+    if (!ru::mem::IsMemoryReadable(kAddrAnimSlotOnDeinit, (49 - 7) * sizeof(uintptr_t)) ||
+        *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotOnDeinit) != kExpectedAnimOnDeinit ||
         *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotDtor) != kExpectedAnimDtor ||
         *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotReqFI) != kFnReturnFalse ||
         *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotPostPhys) != kExpectedAnimPostPhys ||
@@ -361,6 +374,13 @@ void ApplyActiveAeroPatches() {
         return;
     }
 
+    g_origAnimOnDeinit = reinterpret_cast<AnimOnDeinitFn>(kExpectedAnimOnDeinit);
+    g_origAnimDtor     = reinterpret_cast<AnimDeletingDtorFn>(kExpectedAnimDtor);
+
+    ru::mem::PatchVtableSlot(
+        kAddrAnimSlotOnDeinit,
+        reinterpret_cast<void*>(&hkAnimOnDeinit),
+        reinterpret_cast<void**>(&g_origAnimOnDeinit));
     ru::mem::PatchVtableSlot(
         kAddrAnimSlotDtor,
         reinterpret_cast<void*>(&hkAnimDeletingDtor),

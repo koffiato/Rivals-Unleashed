@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 #include "interpolation/WheelAndFxInterpolation.h"
 
+#include <windows.h>
+
 #include <cstddef>
 #include <cstdint>
 
 #include "core/Config.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/NoDestruct.h"
 #include "frostbite/Types.h"
 #include "interpolation/VehicleInterpolation.h"
 #include "safetyhook.hpp"
@@ -42,12 +45,44 @@ static_assert(offsetof(ClientRaceLightComponentLayout, m_vehicleComponent) == 0x
 static_assert(offsetof(ClientRaceLightComponentLayout, m_bodyTransform) == 0x2C0,
               "Wrong ClientRaceLightComponent::m_bodyTransform offset!");
 
-SafetyHookMid g_wheelGetStateMidHook{};
-SafetyHookMid g_wheelRotationMidHook{};
-SafetyHookMid g_wheelContactPosMidHook{};
-SafetyHookMid g_lightBodyTransformMidHook{};
-SafetyHookMid g_fxContactNormalMidHook{};
-SafetyHookMid g_fxContactPosMidHook{};
+ru::NoDestruct<SafetyHookMid> g_wheelGetStateMidHook{};
+ru::NoDestruct<SafetyHookMid> g_wheelRotationMidHook{};
+ru::NoDestruct<SafetyHookMid> g_wheelContactPosMidHook{};
+ru::NoDestruct<SafetyHookMid> g_lightBodyTransformMidHook{};
+ru::NoDestruct<SafetyHookMid> g_fxContactNormalMidHook{};
+ru::NoDestruct<SafetyHookMid> g_fxContactPosMidHook{};
+
+bool VerifyPdataBoundsContaining(uintptr_t addr, uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
+    DWORD64 imageBase = 0;
+    const RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(static_cast<DWORD64>(addr), &imageBase, nullptr);
+    if (!rf || imageBase != 0x140000000ULL) {
+        return false;
+    }
+    return (imageBase + static_cast<uintptr_t>(rf->BeginAddress)) == expectedBegin &&
+           (imageBase + static_cast<uintptr_t>(rf->EndAddress)) == expectedEnd;
+}
+
+bool TryInstallVerifiedMidHook(
+    uintptr_t targetAddr,
+    uintptr_t expectedBegin,
+    uintptr_t expectedEnd,
+    safetyhook::MidHookFn callback,
+    ru::NoDestruct<SafetyHookMid>& outHook,
+    const char* label) {
+    if (!ru::mem::IsMemoryReadable(targetAddr, 16) ||
+        !VerifyPdataBoundsContaining(targetAddr, expectedBegin, expectedEnd)) {
+        ru::log::Warn("WheelAndFxInterpolation: %s (0x%llX) failed .pdata verification; skipping.",
+                      label, static_cast<unsigned long long>(targetAddr));
+        return false;
+    }
+    if (auto res = SafetyHookMid::create(reinterpret_cast<void*>(targetAddr), callback)) {
+        outHook = std::move(*res);
+        return true;
+    }
+    ru::log::Warn("WheelAndFxInterpolation: failed to install %s MidHook at 0x%llX.",
+                  label, static_cast<unsigned long long>(targetAddr));
+    return false;
+}
 
 void __fastcall hkRaceLightOnFrameInterpolationUpdate(
     ClientRaceLightComponentLayout* self,
@@ -58,7 +93,9 @@ void __fastcall hkRaceLightOnFrameInterpolationUpdate(
 
     fb::LinearTransform interpBody;
     if (TryGetVehicleInterpolatedBodyTransform(self->m_vehicleComponent, interpBody)) {
-        if (interpBody != self->m_bodyTransform.get()) {
+        const fb::LinearTransform& currentBody = self->m_bodyTransform.get();
+        if (interpBody != currentBody ||
+            interpBody.trans.simdValue.m128_u32[3] != currentBody.trans.simdValue.m128_u32[3]) {
             self->m_bodyTransform = interpBody;
         }
     }
@@ -66,8 +103,10 @@ void __fastcall hkRaceLightOnFrameInterpolationUpdate(
 
 void ApplyWheelNfsPatches() {
     // 1. Replace tire patch local position with computed contact position in fb::WheelNFS::getState.
-    g_wheelGetStateMidHook = safetyhook::create_mid(
-        reinterpret_cast<void*>(0x14057A4B9),
+    TryInstallVerifiedMidHook(
+        0x14057A4B9ULL,
+        0x14057A430ULL,
+        0x14057A4D5ULL,
         [](SafetyHookContext& ctx) {
             if (ctx.rbx == 0) {
                 return;
@@ -75,45 +114,63 @@ void ApplyWheelNfsPatches() {
             using ComputeContactPosFn = fb::Vec3&(__fastcall*)(void* wheel, fb::Vec3& retstr, float yPos);
             auto computeContactPos = reinterpret_cast<ComputeContactPosFn>(kFnWheelComputeContactPosition);
 
-            auto& tirePatchLocalPos = *reinterpret_cast<fb::Vec3*>(&ctx.xmm1.f32[0]);
+            const fb::Vec3 tirePatchLocalPos(_mm_loadu_ps(ctx.xmm1.f32));
             fb::Vec3 contactPos;
             computeContactPos(reinterpret_cast<void*>(ctx.rbx), contactPos, tirePatchLocalPos.y);
-            tirePatchLocalPos = contactPos;
-        });
+            _mm_storeu_ps(ctx.xmm1.f32, contactPos.simdValue);
+        },
+        g_wheelGetStateMidHook,
+        "WheelNFS::getState");
 
     // 2. Slerp wheel spin rotation alongside steering orientation in fb::WheelNFS::getFrameInterpolationState.
-    g_wheelRotationMidHook = safetyhook::create_mid(
-        reinterpret_cast<void*>(0x140579150),
+    TryInstallVerifiedMidHook(
+        0x140579150ULL,
+        0x1405790F0ULL,
+        0x140579562ULL,
         [](SafetyHookContext& ctx) {
             if (ctx.r8 == 0 || ctx.r9 == 0) {
                 return;
             }
             const float factor = fb::clamp(ctx.xmm11.f32[0], 0.0f, 1.0f);
-            const auto& prevRotation = *reinterpret_cast<const fb::Quat*>(ctx.r8 + 0x30);
-            const auto& currRotation = *reinterpret_cast<const fb::Quat*>(ctx.r9 + 0x30);
-            *reinterpret_cast<fb::Quat*>(&ctx.xmm9.f32[0]) = fb::slerp(prevRotation, currRotation, factor);
-        });
+            const fb::Quat prevRotation(_mm_loadu_ps(reinterpret_cast<const float*>(ctx.r8 + 0x30)));
+            const fb::Quat currRotation(_mm_loadu_ps(reinterpret_cast<const float*>(ctx.r9 + 0x30)));
+            _mm_storeu_ps(ctx.xmm9.f32, fb::slerp(prevRotation, currRotation, factor).vec.simdValue);
+        },
+        g_wheelRotationMidHook,
+        "WheelNFS::getFrameInterpolationState(rot)");
 
     // 3. NOP redundant uninterpolated contact call at 0x1405794EC (8 bytes) and lerp contact position at 0x1405794F8.
-    constexpr uint8_t kNop8[8] = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
-    ru::mem::PatchBytes(0x1405794EC, kNop8, sizeof(kNop8));
-
-    g_wheelContactPosMidHook = safetyhook::create_mid(
-        reinterpret_cast<void*>(0x1405794F8),
-        [](SafetyHookContext& ctx) {
-            if (ctx.rdi == 0 || ctx.rbx == 0) {
-                return;
-            }
-            const float factor = fb::clamp(ctx.xmm11.f32[0], 0.0f, 1.0f);
-            const auto& prevContactPos = *reinterpret_cast<const fb::Vec*>(ctx.rdi + 0x60);
-            const auto& currContactPos = *reinterpret_cast<const fb::Vec*>(ctx.rbx + 0x60);
-            *reinterpret_cast<fb::Vec*>(&ctx.xmm0.f32[0]) = fb::VecLerp(prevContactPos, currContactPos, factor);
-        });
+    constexpr uint8_t kExpectedContactCall[8] = {0xE8, 0x3F, 0xDE, 0xFF, 0xFF, 0x0F, 0x28, 0x00};
+    constexpr uint8_t kNop8[8]                = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+    if (ru::mem::PatchBytesVerified(
+            0x1405794ECULL,
+            kExpectedContactCall,
+            kNop8,
+            sizeof(kNop8),
+            "WheelNFS::getFrameInterpolationState(nopContactCall)")) {
+        TryInstallVerifiedMidHook(
+            0x1405794F8ULL,
+            0x1405790F0ULL,
+            0x140579562ULL,
+            [](SafetyHookContext& ctx) {
+                if (ctx.rdi == 0 || ctx.rbx == 0) {
+                    return;
+                }
+                const float factor = fb::clamp(ctx.xmm11.f32[0], 0.0f, 1.0f);
+                const fb::Vec prevContactPos = _mm_loadu_ps(reinterpret_cast<const float*>(ctx.rdi + 0x60));
+                const fb::Vec currContactPos = _mm_loadu_ps(reinterpret_cast<const float*>(ctx.rbx + 0x60));
+                _mm_storeu_ps(ctx.xmm0.f32, fb::VecLerp(prevContactPos, currContactPos, factor));
+            },
+            g_wheelContactPosMidHook,
+            "WheelNFS::getFrameInterpolationState(contactPos)");
+    }
 }
 
 void ApplyRaceLightPatches() {
-    g_lightBodyTransformMidHook = safetyhook::create_mid(
-        reinterpret_cast<void*>(0x140821686),
+    TryInstallVerifiedMidHook(
+        0x140821686ULL,
+        0x14082160DULL,
+        0x140821DF7ULL,
         [](SafetyHookContext& ctx) {
             if (ctx.rbx == 0 || ctx.rbp == 0) {
                 return;
@@ -126,7 +183,9 @@ void ApplyRaceLightPatches() {
             if (TryGetVehicleInterpolatedBodyTransform(self->m_vehicleComponent, interpBody)) {
                 *reinterpret_cast<fb::LinearTransform*>(ctx.rbp - 0x70) = interpBody;
             }
-        });
+        },
+        g_lightBodyTransformMidHook,
+        "ClientRaceLightComponent::bodyTransform");
 
     const uintptr_t expectedFalse = kFnReturnFalse;
     const uintptr_t patchedTrue   = kFnReturnTrue;
@@ -166,8 +225,10 @@ void ApplyFxComponentPatches() {
         sizeof(uintptr_t),
         "ClientFxComponent::onFrameInterpolationUpdate");
 
-    g_fxContactNormalMidHook = safetyhook::create_mid(
-        reinterpret_cast<void*>(0x140872D05),
+    TryInstallVerifiedMidHook(
+        0x140872D05ULL,
+        0x140872B20ULL,
+        0x140873429ULL,
         [](SafetyHookContext& ctx) {
             if (ctx.r15 == 0 || ctx.rbp == 0) {
                 return;
@@ -176,19 +237,25 @@ void ApplyFxComponentPatches() {
             if (wheelSim != nullptr && *reinterpret_cast<void* const*>(wheelSim) != nullptr) {
                 *reinterpret_cast<fb::Vec*>(ctx.rbp - 0x40) = wheelSim->contactNormal();
             }
-        });
+        },
+        g_fxContactNormalMidHook,
+        "ClientFxComponent::contactNormal");
 
-    g_fxContactPosMidHook = safetyhook::create_mid(
-        reinterpret_cast<void*>(0x140872DDC),
+    TryInstallVerifiedMidHook(
+        0x140872DDCULL,
+        0x140872B20ULL,
+        0x140873429ULL,
         [](SafetyHookContext& ctx) {
             if (ctx.r15 == 0) {
                 return;
             }
             auto* wheelSim = *reinterpret_cast<fb::ClientRaceWheelComponentSimulation**>(ctx.r15 + 0x338);
             if (wheelSim != nullptr && *reinterpret_cast<void* const*>(wheelSim) != nullptr) {
-                *reinterpret_cast<fb::Vec*>(&ctx.xmm0.f32[0]) = wheelSim->contactPosition();
+                _mm_storeu_ps(ctx.xmm0.f32, wheelSim->contactPosition().simdValue);
             }
-        });
+        },
+        g_fxContactPosMidHook,
+        "ClientFxComponent::contactPosition");
 }
 
 } // namespace

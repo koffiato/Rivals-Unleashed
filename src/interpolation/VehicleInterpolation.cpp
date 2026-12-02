@@ -105,7 +105,7 @@ static_assert(offsetof(ClientRaceVehicleComponentLayout, m_interpolatedBodyTrans
 using CtorFn = ClientRaceVehicleComponentLayout*(__fastcall*)(
     ClientRaceVehicleComponentLayout*, void* creationInfo, const void* componentData);
 using OnDeinitFn = void(__fastcall*)(
-    ClientRaceVehicleComponentLayout*, void* deinitInfo, void* arg3, void* arg4);
+    ClientRaceVehicleComponentLayout* self);
 using DeletingDtorFn = void*(__fastcall*)(
     ClientRaceVehicleComponentLayout*, uintptr_t flags);
 using PostPhysicsFn = void(__fastcall*)(
@@ -257,16 +257,12 @@ ClientRaceVehicleComponentLayout* __fastcall hkCtor(
     return ret;
 }
 
-void __fastcall hkOnDeinit(
-    ClientRaceVehicleComponentLayout* self,
-    void* deinitInfo,
-    void* arg3,
-    void* arg4) {
+void __fastcall hkOnDeinit(ClientRaceVehicleComponentLayout* self) {
     if (VehicleExtraState* extra = g_vehicleExtra.Find(self)) {
         extra->hasValidHistory.store(false, std::memory_order_release);
     }
     if (g_origOnDeinit != nullptr) {
-        g_origOnDeinit(self, deinitInfo, arg3, arg4);
+        g_origOnDeinit(self);
     }
 }
 
@@ -278,6 +274,21 @@ void* __fastcall hkDeletingDtor(
     }
     void* ret = (g_origDeletingDtor != nullptr) ? g_origDeletingDtor(self, flags) : nullptr;
     g_vehicleExtra.Erase(self);
+    return ret;
+}
+
+template <size_t SubOffset>
+void* __fastcall hkSubDeletingDtor(void* subSelf, uintptr_t flags) {
+    if (subSelf == nullptr) {
+        return nullptr;
+    }
+    auto* primarySelf = reinterpret_cast<ClientRaceVehicleComponentLayout*>(
+        reinterpret_cast<uintptr_t>(subSelf) - SubOffset);
+    if (VehicleExtraState* extra = g_vehicleExtra.Find(primarySelf)) {
+        extra->hasValidHistory.store(false, std::memory_order_release);
+    }
+    void* ret = (g_origDeletingDtor != nullptr) ? g_origDeletingDtor(primarySelf, flags) : nullptr;
+    g_vehicleExtra.Erase(primarySelf);
     return ret;
 }
 
@@ -347,7 +358,27 @@ void __fastcall hkOnFrameInterpolationUpdate(
     }
 }
 
-bool InstallMinHook(uintptr_t targetAddr, void* detour, void** outOrig, const char* label) {
+bool InstallMinHook(
+    uintptr_t targetAddr,
+    uintptr_t expectedEnd,
+    void* detour,
+    void** outOrig,
+    const char* label) {
+    if (!ru::mem::IsMemoryReadable(targetAddr, 16)) {
+        ru::log::Error("VehicleInterpolation: %s @ 0x%llX not readable.",
+                       label, static_cast<unsigned long long>(targetAddr));
+        return false;
+    }
+    DWORD64 imageBase = 0;
+    const RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(static_cast<DWORD64>(targetAddr), &imageBase, nullptr);
+    if (!rf || imageBase != 0x140000000ULL ||
+        (imageBase + static_cast<uintptr_t>(rf->BeginAddress)) != targetAddr ||
+        (imageBase + static_cast<uintptr_t>(rf->EndAddress)) != expectedEnd) {
+        ru::log::Error("VehicleInterpolation: .pdata bounds mismatch for %s @ 0x%llX.",
+                       label, static_cast<unsigned long long>(targetAddr));
+        return false;
+    }
+
     void* target = reinterpret_cast<void*>(targetAddr);
     const MH_STATUS createSt = MH_CreateHook(target, detour, outOrig);
     if (createSt != MH_OK) {
@@ -357,6 +388,10 @@ bool InstallMinHook(uintptr_t targetAddr, void* detour, void** outOrig, const ch
     }
     const MH_STATUS enableSt = MH_EnableHook(target);
     if (enableSt != MH_OK) {
+        MH_RemoveHook(target);
+        if (outOrig) {
+            *outOrig = nullptr;
+        }
         ru::log::Error("VehicleInterpolation: MH_EnableHook failed for %s @ 0x%llX (status=%d)",
                        label, static_cast<unsigned long long>(targetAddr), static_cast<int>(enableSt));
         return false;
@@ -429,13 +464,13 @@ void ApplyVehicleInterpolation() {
 
     // 2. Hook ctor, onPostPhysicsUpdateSync, and onFrameInterpolationUpdate.
     const bool hooksOk =
-        InstallMinHook(0x1408184B0, reinterpret_cast<void*>(&hkCtor),
+        InstallMinHook(0x1408184B0ULL, 0x140819995ULL, reinterpret_cast<void*>(&hkCtor),
                        reinterpret_cast<void**>(&g_origCtor),
                        "ClientRaceVehicleComponent::ctor") &&
-        InstallMinHook(0x140822400, reinterpret_cast<void*>(&hkOnPostPhysicsUpdateSync),
+        InstallMinHook(0x140822400ULL, 0x1408225ECULL, reinterpret_cast<void*>(&hkOnPostPhysicsUpdateSync),
                        reinterpret_cast<void**>(&g_origPostPhysics),
                        "ClientRaceVehicleComponent::onPostPhysicsUpdateSync") &&
-        InstallMinHook(0x1408202E0, reinterpret_cast<void*>(&hkOnFrameInterpolationUpdate),
+        InstallMinHook(0x1408202E0ULL, 0x140820341ULL, reinterpret_cast<void*>(&hkOnFrameInterpolationUpdate),
                        reinterpret_cast<void**>(&g_origFrameInterp),
                        "ClientRaceVehicleComponent::onFrameInterpolationUpdate");
 
@@ -444,17 +479,29 @@ void ApplyVehicleInterpolation() {
         return;
     }
 
-    // 3. Patch ClientRaceVehicleComponent primary vtable (0x1415404A0):
-    //    slot[7] @ 0x1415404D8 = 0x140820280 (onDeinit)     -> reset hasValidHistory = false
-    //    slot[8] @ 0x1415404E0 = 0x14081AB40 (deletingDtor) -> Erase(self) after o_dtor returns
+    // 3. Patch ClientRaceVehicleComponent primary vtable (0x1415404A0) and secondary MI deleting-dtor thunks:
+    //    slot[7] @ 0x1415404D8 = 0x140820280 (onDeinit)          -> reset hasValidHistory = false
+    //    slot[8] @ 0x1415404E0 = 0x14081AB40 (deletingDtor)      -> Erase(self) after o_dtor returns
+    //    sub70   @ 0x1415406C8 = 0x14081A840 (+0x70 MI dtor)     -> adjustor + Erase(primarySelf)
+    //    sub2F0  @ 0x1415406F0 = 0x14081A834 (+0x2F0 MI dtor)    -> adjustor + Erase(primarySelf)
     constexpr uintptr_t kAddrVehicleSlotOnDeinit = 0x1415404D8ULL;
     constexpr uintptr_t kAddrVehicleSlotDtor     = 0x1415404E0ULL;
+    constexpr uintptr_t kAddrVehicleSlotSub70    = 0x1415406C8ULL;
+    constexpr uintptr_t kAddrVehicleSlotSub2F0   = 0x1415406F0ULL;
     constexpr uintptr_t kExpectedVehicleOnDeinit = 0x140820280ULL;
     constexpr uintptr_t kExpectedVehicleDtor     = 0x14081AB40ULL;
+    constexpr uintptr_t kExpectedVehicleSub70    = 0x14081A840ULL;
+    constexpr uintptr_t kExpectedVehicleSub2F0   = 0x14081A834ULL;
 
     if (ru::mem::IsMemoryReadable(kAddrVehicleSlotOnDeinit, 2 * sizeof(uintptr_t)) &&
+        ru::mem::IsMemoryReadable(kAddrVehicleSlotSub70, sizeof(uintptr_t)) &&
+        ru::mem::IsMemoryReadable(kAddrVehicleSlotSub2F0, sizeof(uintptr_t)) &&
         *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotOnDeinit) == kExpectedVehicleOnDeinit &&
-        *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotDtor) == kExpectedVehicleDtor) {
+        *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotDtor) == kExpectedVehicleDtor &&
+        *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotSub70) == kExpectedVehicleSub70 &&
+        *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotSub2F0) == kExpectedVehicleSub2F0) {
+        g_origOnDeinit     = reinterpret_cast<OnDeinitFn>(kExpectedVehicleOnDeinit);
+        g_origDeletingDtor = reinterpret_cast<DeletingDtorFn>(kExpectedVehicleDtor);
         ru::mem::PatchVtableSlot(
             kAddrVehicleSlotOnDeinit,
             reinterpret_cast<void*>(&hkOnDeinit),
@@ -463,8 +510,16 @@ void ApplyVehicleInterpolation() {
             kAddrVehicleSlotDtor,
             reinterpret_cast<void*>(&hkDeletingDtor),
             reinterpret_cast<void**>(&g_origDeletingDtor));
+        ru::mem::PatchVtableSlot(
+            kAddrVehicleSlotSub70,
+            reinterpret_cast<void*>(&hkSubDeletingDtor<0x70>),
+            nullptr);
+        ru::mem::PatchVtableSlot(
+            kAddrVehicleSlotSub2F0,
+            reinterpret_cast<void*>(&hkSubDeletingDtor<0x2F0>),
+            nullptr);
     } else {
-        ru::log::Warn("VehicleInterpolation: ClientRaceVehicleComponent vtable slots @ 0x1415404D8..0x1415404E0 did not match expected values.");
+        ru::log::Warn("VehicleInterpolation: ClientRaceVehicleComponent primary/MI vtable slots did not match expected values.");
     }
 
     // 4. Redirect ClientRaceVehicleComponentPrediction::worldTransform (0x141542188: 0x14082A0E0 -> 0x1402EC1B0

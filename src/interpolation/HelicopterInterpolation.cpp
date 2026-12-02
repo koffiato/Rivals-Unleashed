@@ -254,9 +254,10 @@ std::atomic<bool> g_installed{false};
 
 ru::SideTable<void, ProjectileInterpState> g_projectileStates;
 
-// Bidirectional active helicopter tracker (typically 0..2 live helicopters in the world)
+// Bidirectional active helicopter & projectile tracker (typically 0..2 live helicopters in the world)
 SRWLOCK            g_heliLinkLock = SRWLOCK_INIT;
 std::vector<void*> g_activeHelis;
+std::vector<void*> g_activeProjectiles;
 
 struct HeliLinkPair {
     void* heli = nullptr;
@@ -601,11 +602,25 @@ void UnlinkHeli(void* heli) {
     }
 }
 
+void TrackActiveProjectile(void* proj) {
+    if (!proj) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_heliLinkLock);
+    if (std::find(g_activeProjectiles.begin(), g_activeProjectiles.end(), proj) == g_activeProjectiles.end()) {
+        g_activeProjectiles.push_back(proj);
+    }
+    ReleaseSRWLockExclusive(&g_heliLinkLock);
+}
+
 void UnlinkProjectile(void* proj) {
     if (!proj) {
         return;
     }
     AcquireSRWLockExclusive(&g_heliLinkLock);
+    g_activeProjectiles.erase(
+        std::remove(g_activeProjectiles.begin(), g_activeProjectiles.end(), proj),
+        g_activeProjectiles.end());
     for (auto it = g_heliLinks.begin(); it != g_heliLinks.end();) {
         if (it->proj == proj) {
             it = g_heliLinks.erase(it);
@@ -690,6 +705,19 @@ inline void RestoreSimTransformIfApplied(void* proj) {
             SetTransformNoNotify(proj, st->currSimTransform);
             st->visualApplied = false;
         }
+    }
+}
+
+void RestoreSimTransformOnShutdownSeh(void* proj, const fb::LinearTransform& simTransform) noexcept {
+    const auto projAddr = reinterpret_cast<uintptr_t>(proj);
+    if (!IsValidUserPtr(projAddr)) {
+        return;
+    }
+    __try {
+        if (*reinterpret_cast<const uintptr_t*>(projAddr) == kVtableProjectileEntity) {
+            SetTransformNoNotify(proj, simTransform);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
@@ -811,6 +839,9 @@ void __fastcall hkProjPostPhysicsUpdate(void* self, const fb::EntityUpdateInfo& 
     }
 
     ProjectileInterpState& st = g_projectileStates.GetOrCreate(self);
+    if (!st.hasSimTransform) {
+        TrackActiveProjectile(self);
+    }
     st.currSimTransform = simT;
     st.hasSimTransform  = true;
     st.visualApplied    = false;
@@ -895,6 +926,9 @@ void __fastcall hkProjOnFrameInterpolationUpdate(void* self, const fb::EntityUpd
         }
 
         ProjectileInterpState& seeded = g_projectileStates.GetOrCreate(self);
+        if (!seeded.hasSimTransform) {
+            TrackActiveProjectile(self);
+        }
         seeded.currSimTransform = simT;
         seeded.hasSimTransform  = true;
         seeded.visualApplied    = false;
@@ -1201,10 +1235,22 @@ void ShutdownHelicopterInterpolation() {
     MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrHeliUpdate));
     g_origHeliUpdate = nullptr;
 
+    std::vector<void*> projectilesToRestore;
     AcquireSRWLockExclusive(&g_heliLinkLock);
+    projectilesToRestore.swap(g_activeProjectiles);
     g_activeHelis.clear();
     g_heliLinks.clear();
     ReleaseSRWLockExclusive(&g_heliLinkLock);
+
+    for (void* proj : projectilesToRestore) {
+        if (ProjectileInterpState* st = g_projectileStates.Find(proj)) {
+            if (st->hasSimTransform && st->visualApplied) {
+                RestoreSimTransformOnShutdownSeh(proj, st->currSimTransform);
+                st->visualApplied = false;
+            }
+        }
+    }
+
     g_projectileStates.Clear();
 }
 

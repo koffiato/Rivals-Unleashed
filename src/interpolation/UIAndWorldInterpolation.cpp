@@ -5,11 +5,13 @@
 #include "core/EngineSettings.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/NoDestruct.h"
 #include "core/SideTable.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
 #include "interpolation/VehicleInterpolation.h"
 
+#include <windows.h>
 #include <MinHook.h>
 #include <safetyhook.hpp>
 
@@ -35,10 +37,6 @@ inline float DistanceSqVec3(const fb::Vec3& a, const fb::Vec3& b) {
     const float dy = a.y - b.y;
     const float dz = a.z - b.z;
     return dx * dx + dy * dy + dz * dz;
-}
-
-inline bool Vec3NotEqual(const fb::Vec3& a, const fb::Vec3& b) {
-    return (_mm_movemask_ps(_mm_cmpeq_ps(a.simdValue, b.simdValue)) & 0x7) != 0x7;
 }
 
 // ============================================================================
@@ -259,25 +257,29 @@ void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
         }
     }
 
-    if (st.simInitialized && !ru::engine::IsSimulationPaused()) {
+    if (info.updatePass != fb::UpdatePass_PostFrame) {
+        return;
+    }
+
+    if (ru::engine::IsSimulationPaused()) {
+        return;
+    }
+
+    if (st.simInitialized) {
         const float t = fb::clamp(info.interpolationFactor, 0.0f, 1.0f);
 
         const fb::Vec3 lerpVel = LerpVec3(st.prevVehicleVel, st.currentVehicleVel, t);
-        if (Vec3NotEqual(lerpVel, st.currentVehicleVel)) {
-            m_velocity = fb::invRotate(lerpVel, cameraTransform);
-        }
+        m_velocity = fb::invRotate(lerpVel, cameraTransform);
 
         const fb::Vec3 lerpAccel = LerpVec3(st.prevVehicleAccel, st.currentVehicleAccel, t);
-        if (Vec3NotEqual(lerpAccel, st.currentVehicleAccel)) {
-            m_acceleration = fb::invRotate(lerpAccel, cameraTransform);
-        }
+        m_acceleration = fb::invRotate(lerpAccel, cameraTransform);
     }
 
     const fb::Vec3 normal = vehicle->impulseNormal();
     const float mag = vehicle->impulseMagnitude();
     m_vehicleImpulse = fb::Vec3(normal.x * mag, normal.y * mag, normal.z * mag);
 
-    if (info.updatePass == fb::UpdatePass_PostFrame) {
+    {
         using GetRotationZFn = float(__fastcall*)(const fb::LinearTransform*);
         auto getRotationZ = reinterpret_cast<GetRotationZFn>(0x1402AEC20ULL);
         const float rotationZ = getRotationZ(&cameraTransform);
@@ -543,7 +545,9 @@ void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
         }
     }
 
-    if (st->hasValidHistory && !ru::engine::IsSimulationPaused()) {
+    if (info.updatePass == fb::UpdatePass_PostFrame &&
+        st->hasValidHistory &&
+        !ru::engine::IsSimulationPaused()) {
         const float t = fb::clamp(info.interpolationFactor, 0.0f, 1.0f);
         const fb::Vec3 interpPos = LerpVec3(st->prevPosition, st->currentPosition, t);
         const fb::Quat interpRot = fb::slerp(st->prevOrientation, st->currentOrientation, t);
@@ -551,7 +555,9 @@ void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
         if (st->outCache.trans.simdValue.m128_u32[3] == kWorldSpaceTransformTag) {
             interpT.trans.simdValue.m128_u32[3] = kWorldSpaceTransformTag;
         }
-        if (interpT != st->outCache) {
+        if (!st->interpolatedOut.hasValue() ||
+            interpT != st->interpolatedOut.get() ||
+            (_mm_movemask_ps(_mm_cmpeq_ps(interpT.trans.simdValue, st->interpolatedOut.get().trans.simdValue)) != 0xF)) {
             st->interpolatedOut = interpT;
         }
     }
@@ -561,9 +567,94 @@ void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
 // 3. Map UI Cursor & World Procedural Mesh Animation Hooks
 // ============================================================================
 
-SafetyHookMid s_uiCursorMidHook{};
-SafetyHookMid s_rigidMeshProcAnimMidHook{};
-SafetyHookMid s_staticMeshProcAnimMidHook{};
+ru::NoDestruct<SafetyHookMid> s_uiCursorMidHook{};
+ru::NoDestruct<SafetyHookMid> s_rigidMeshProcAnimMidHook{};
+ru::NoDestruct<SafetyHookMid> s_staticMeshProcAnimMidHook{};
+
+bool VerifyPdataBoundsContaining(uintptr_t addr, uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
+    DWORD64 imageBase = 0;
+    const RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(static_cast<DWORD64>(addr), &imageBase, nullptr);
+    if (!rf || imageBase != 0x140000000ULL) {
+        return false;
+    }
+    return (imageBase + static_cast<uintptr_t>(rf->BeginAddress)) == expectedBegin &&
+           (imageBase + static_cast<uintptr_t>(rf->EndAddress)) == expectedEnd;
+}
+
+bool TryInstallVerifiedMidHook(
+    uintptr_t targetAddr,
+    uintptr_t expectedBegin,
+    uintptr_t expectedEnd,
+    safetyhook::MidHookFn callback,
+    ru::NoDestruct<SafetyHookMid>& outHook,
+    const char* label) {
+    if (!ru::mem::IsMemoryReadable(targetAddr, 16) ||
+        !VerifyPdataBoundsContaining(targetAddr, expectedBegin, expectedEnd)) {
+        ru::log::Warn("UIAndWorldInterpolation: %s (0x%llX) failed .pdata verification; skipping.",
+                      label, static_cast<unsigned long long>(targetAddr));
+        return false;
+    }
+    if (auto res = SafetyHookMid::create(reinterpret_cast<void*>(targetAddr), callback)) {
+        outHook = std::move(*res);
+        return true;
+    }
+    ru::log::Warn("UIAndWorldInterpolation: failed to install %s MidHook at 0x%llX.",
+                  label, static_cast<unsigned long long>(targetAddr));
+    return false;
+}
+
+bool InstallVerifiedMinHook(
+    uintptr_t targetAddr,
+    uintptr_t expectedEnd,
+    void* detour,
+    void** outOrig,
+    const char* label) {
+    if (!ru::mem::IsMemoryReadable(targetAddr, 16) ||
+        !VerifyPdataBoundsContaining(targetAddr, targetAddr, expectedEnd)) {
+        ru::log::Warn("UIAndWorldInterpolation: %s (0x%llX) failed .pdata verification; skipping.",
+                      label, static_cast<unsigned long long>(targetAddr));
+        return false;
+    }
+    void* target = reinterpret_cast<void*>(targetAddr);
+    if (MH_CreateHook(target, detour, outOrig) != MH_OK) {
+        ru::log::Warn("UIAndWorldInterpolation: MH_CreateHook failed for %s (0x%llX).",
+                      label, static_cast<unsigned long long>(targetAddr));
+        return false;
+    }
+    if (MH_EnableHook(target) != MH_OK) {
+        MH_RemoveHook(target);
+        if (outOrig) {
+            *outOrig = nullptr;
+        }
+        ru::log::Warn("UIAndWorldInterpolation: MH_EnableHook failed for %s (0x%llX).",
+                      label, static_cast<unsigned long long>(targetAddr));
+        return false;
+    }
+    return true;
+}
+
+bool PatchVtableSlotVerified(
+    uintptr_t slotAddr,
+    uintptr_t expectedFunc,
+    void* detour,
+    void** outOrig,
+    const char* label) {
+    if (!ru::mem::IsMemoryReadable(slotAddr, sizeof(uintptr_t))) {
+        ru::log::Warn("UIAndWorldInterpolation: vtable slot %s (0x%llX) not readable.",
+                      label, static_cast<unsigned long long>(slotAddr));
+        return false;
+    }
+    const uintptr_t cur = *reinterpret_cast<const uintptr_t*>(slotAddr);
+    if (cur != expectedFunc) {
+        ru::log::Warn("UIAndWorldInterpolation: vtable slot %s (0x%llX) mismatch (found 0x%llX, expected 0x%llX).",
+                      label,
+                      static_cast<unsigned long long>(slotAddr),
+                      static_cast<unsigned long long>(cur),
+                      static_cast<unsigned long long>(expectedFunc));
+        return false;
+    }
+    return ru::mem::PatchVtableSlot(slotAddr, detour, outOrig);
+}
 
 } // namespace
 
@@ -572,8 +663,10 @@ void ApplyUIAndWorldInterpolation() {
 
     // Procedural world mesh animations (wind/foliage/props) belong to world rendering.
     if (cfg.enableVehicleAndCamera || cfg.enableUIAndHud) {
-        s_rigidMeshProcAnimMidHook = safetyhook::create_mid(
-            reinterpret_cast<void*>(0x1406AF293ULL),
+        TryInstallVerifiedMidHook(
+            0x1406AF293ULL,
+            0x1406AEC38ULL,
+            0x1406AFF07ULL,
             [](SafetyHookContext& ctx) {
                 if (!ctx.r12) {
                     return;
@@ -585,10 +678,14 @@ void ApplyUIAndWorldInterpolation() {
                 const float simDeltaTime = std::clamp(*reinterpret_cast<const float*>(viewInfo + 0x210), 0.0f, 0.25f);
                 constexpr float kDt30 = 1.0f / 30.0f;
                 ctx.xmm2.f32[0] *= (simDeltaTime / kDt30);
-            });
+            },
+            s_rigidMeshProcAnimMidHook,
+            "RigidMeshProcAnim");
 
-        s_staticMeshProcAnimMidHook = safetyhook::create_mid(
-            reinterpret_cast<void*>(0x14029AD4AULL),
+        TryInstallVerifiedMidHook(
+            0x14029AD4AULL,
+            0x140299BA0ULL,
+            0x14029BA11ULL,
             [](SafetyHookContext& ctx) {
                 if (!ctx.rsp) {
                     return;
@@ -604,7 +701,9 @@ void ApplyUIAndWorldInterpolation() {
                 const float simDeltaTime = std::clamp(*reinterpret_cast<const float*>(viewInfo + 0x210), 0.0f, 0.25f);
                 constexpr float kDt30 = 1.0f / 30.0f;
                 ctx.xmm5.f32[0] *= (simDeltaTime / kDt30);
-            });
+            },
+            s_staticMeshProcAnimMidHook,
+            "StaticMeshProcAnim");
     }
 
     if (!cfg.enableUIAndHud) {
@@ -615,82 +714,122 @@ void ApplyUIAndWorldInterpolation() {
     // 1. ClientUIVehicleDisplayEntity::update -> read ClientRaceVehicleComponent::m_interpolatedTransform (+0x13F0)
     // Only redirect if VehicleInterpolation actually expanded ClientRaceVehicleComponent to 0x1530.
     if (cfg.enableVehicleAndCamera && IsVehicleInterpolationActive()) {
-        const uint8_t patch1[] = {0xF0, 0x13};
-        const uint8_t patch2[] = {0x00, 0x14};
-        const uint8_t patch3[] = {0x10, 0x14};
-        const uint8_t patch4[] = {0x20, 0x14};
-        ru::mem::PatchBytes(0x140914CAFULL, patch1, sizeof(patch1));
-        ru::mem::PatchBytes(0x140914CB7ULL, patch2, sizeof(patch2));
-        ru::mem::PatchBytes(0x140914CBFULL, patch3, sizeof(patch3));
-        ru::mem::PatchBytes(0x140914CC6ULL, patch4, sizeof(patch4));
+        constexpr uint8_t kExp1[2] = {0x60, 0x13};
+        constexpr uint8_t kExp2[2] = {0x70, 0x13};
+        constexpr uint8_t kExp3[2] = {0x80, 0x13};
+        constexpr uint8_t kExp4[2] = {0x90, 0x13};
+        constexpr uint8_t kPat1[2] = {0xF0, 0x13};
+        constexpr uint8_t kPat2[2] = {0x00, 0x14};
+        constexpr uint8_t kPat3[2] = {0x10, 0x14};
+        constexpr uint8_t kPat4[2] = {0x20, 0x14};
+        ru::mem::PatchBytesVerified(0x140914CAFULL, kExp1, kPat1, sizeof(kPat1), "ClientUIVehicleDisplayEntity::update(+0x13F0)");
+        ru::mem::PatchBytesVerified(0x140914CB7ULL, kExp2, kPat2, sizeof(kPat2), "ClientUIVehicleDisplayEntity::update(+0x1400)");
+        ru::mem::PatchBytesVerified(0x140914CBFULL, kExp3, kPat3, sizeof(kPat3), "ClientUIVehicleDisplayEntity::update(+0x1410)");
+        ru::mem::PatchBytesVerified(0x140914CC6ULL, kExp4, kPat4, sizeof(kPat4), "ClientUIVehicleDisplayEntity::update(+0x1420)");
     }
 
     // 2. Map UI cursor exponential friction: unconditionally stable (0, 1] even across loading/Alt-Tab dt spikes.
-    s_uiCursorMidHook = safetyhook::create_mid(
-        reinterpret_cast<void*>(0x1409AAAD5ULL),
+    TryInstallVerifiedMidHook(
+        0x1409AAAD5ULL,
+        0x1409AA8E0ULL,
+        0x1409AAC9EULL,
         [](SafetyHookContext& ctx) {
             if (!ctx.rsi || !ctx.rbx) {
                 return;
             }
             const float dT = std::max(0.0f, ctx.xmm10.f32[0]);
             const float frictionalForce = *reinterpret_cast<const float*>(ctx.rsi + 0x108);
-            const __m128 currentForce = *reinterpret_cast<const __m128*>(ctx.rbx + 0x200);
+            const __m128 currentForce = _mm_loadu_ps(reinterpret_cast<const float*>(ctx.rbx + 0x200));
             constexpr float kDt30 = 1.0f / 30.0f;
             const float base = std::clamp(1.0f - frictionalForce, 0.0001f, 1.0f);
             const float stepRatio = std::clamp(dT / kDt30, 0.0f, 10.0f);
             const float speedMul = std::pow(base, stepRatio);
             const __m128 scaled = _mm_mul_ps(currentForce, _mm_set1_ps(speedMul));
-            *reinterpret_cast<__m128*>(&ctx.xmm0.f32[0]) = scaled;
-        });
+            _mm_storeu_ps(ctx.xmm0.f32, scaled);
+        },
+        s_uiCursorMidHook,
+        "MapUiCursorFriction");
 
     // 3. ClientUIScreenEffectEntity (native 0x78 allocation preserved; SideTable prevents 16B arena overflow)
     {
-        auto* ctorTarget = reinterpret_cast<void*>(0x1409847F0ULL);
-        if (MH_CreateHook(ctorTarget, reinterpret_cast<void*>(&Hook_ScreenEffect_Ctor), reinterpret_cast<void**>(&o_screenEffectCtor)) == MH_OK) {
-            MH_EnableHook(ctorTarget);
+        const bool ctorOk = InstallVerifiedMinHook(
+            0x1409847F0ULL,
+            0x14098495EULL,
+            reinterpret_cast<void*>(&Hook_ScreenEffect_Ctor),
+            reinterpret_cast<void**>(&o_screenEffectCtor),
+            "ClientUIScreenEffectEntity::ctor");
+        const bool onInitOk = InstallVerifiedMinHook(
+            0x14098C150ULL,
+            0x14098C24EULL,
+            reinterpret_cast<void*>(&Hook_ScreenEffect_OnInit),
+            reinterpret_cast<void**>(&o_screenEffectOnInit),
+            "ClientUIScreenEffectEntity::onInit");
+        if (ctorOk && onInitOk) {
+            o_screenEffectOnDeinit = reinterpret_cast<ScreenEffectOnDeinitFn>(0x14098BAB0ULL);
+            o_screenEffectDtor     = reinterpret_cast<ScreenEffectDtorFn>(0x140985760ULL);
+            PatchVtableSlotVerified(
+                0x14159EB30ULL,
+                0x14098BAB0ULL,
+                reinterpret_cast<void*>(&Hook_ScreenEffect_OnDeinit),
+                reinterpret_cast<void**>(&o_screenEffectOnDeinit),
+                "ClientUIScreenEffectEntity::onDeinit");
+            PatchVtableSlotVerified(
+                0x14159EAF0ULL,
+                0x140985760ULL,
+                reinterpret_cast<void*>(&Hook_ScreenEffect_Dtor),
+                reinterpret_cast<void**>(&o_screenEffectDtor),
+                "ClientUIScreenEffectEntity::dtor");
+            PatchVtableSlotVerified(
+                0x14159EBA0ULL,
+                0x1407618E0ULL,
+                ru::mem::MemberFuncToPtr(&ScreenEffectUpdaterProxy::dtorHook),
+                nullptr,
+                "ClientUIScreenEffectEntityUpdater::dtor");
+            PatchVtableSlotVerified(
+                0x14159EBB0ULL,
+                0x14098D780ULL,
+                ru::mem::MemberFuncToPtr(&ScreenEffectUpdaterProxy::postQueryUpdate),
+                nullptr,
+                "ClientUIScreenEffectEntityUpdater::postQueryUpdate");
         }
-        auto* onInitTarget = reinterpret_cast<void*>(0x14098C150ULL);
-        if (MH_CreateHook(onInitTarget, reinterpret_cast<void*>(&Hook_ScreenEffect_OnInit), reinterpret_cast<void**>(&o_screenEffectOnInit)) == MH_OK) {
-            MH_EnableHook(onInitTarget);
-        }
-        ru::mem::PatchVtableSlot(
-            0x14159EB30ULL,
-            reinterpret_cast<void*>(&Hook_ScreenEffect_OnDeinit),
-            reinterpret_cast<void**>(&o_screenEffectOnDeinit));
-        ru::mem::PatchVtableSlot(
-            0x14159EAF0ULL,
-            reinterpret_cast<void*>(&Hook_ScreenEffect_Dtor),
-            reinterpret_cast<void**>(&o_screenEffectDtor));
-        ru::mem::PatchVtableSlot(
-            0x14159EBA0ULL,
-            ru::mem::MemberFuncToPtr(&ScreenEffectUpdaterProxy::dtorHook));
-        ru::mem::PatchVtableSlot(
-            0x14159EBB0ULL,
-            ru::mem::MemberFuncToPtr(&ScreenEffectUpdaterProxy::postQueryUpdate));
     }
 
     // 4. TransformMultiplierEntity (SideTable + DualPassUpdater fixes s_updater UAF & uninitialized arena reads)
     {
-        auto* onCreateTarget = reinterpret_cast<void*>(0x140221200ULL);
-        if (MH_CreateHook(onCreateTarget, reinterpret_cast<void*>(&Hook_TransformMul_OnCreate), reinterpret_cast<void**>(&o_transformMulOnCreate)) == MH_OK) {
-            MH_EnableHook(onCreateTarget);
+        const bool onCreateOk = InstallVerifiedMinHook(
+            0x140221200ULL,
+            0x140221295ULL,
+            reinterpret_cast<void*>(&Hook_TransformMul_OnCreate),
+            reinterpret_cast<void**>(&o_transformMulOnCreate),
+            "TransformMultiplierEntity::onCreate");
+        const bool onInitOk = InstallVerifiedMinHook(
+            0x1402233F0ULL,
+            0x140223489ULL,
+            reinterpret_cast<void*>(&Hook_TransformMul_OnInit),
+            reinterpret_cast<void**>(&o_transformMulOnInit),
+            "TransformMultiplierEntity::onInit");
+        const bool writeOutOk = InstallVerifiedMinHook(
+            0x140229F90ULL,
+            0x140229FB4ULL,
+            reinterpret_cast<void*>(&Hook_TransformMul_WriteOut),
+            reinterpret_cast<void**>(&o_transformMulWriteOut),
+            "TransformMultiplierEntity::writeOut");
+        if (onCreateOk && onInitOk && writeOutOk) {
+            o_transformMulOnDeinit = reinterpret_cast<TransformMulOnDeinitFn>(0x140221FC0ULL);
+            o_transformMulDtor     = reinterpret_cast<TransformMulDtorFn>(0x140211660ULL);
+            PatchVtableSlotVerified(
+                0x141412D60ULL,
+                0x140221FC0ULL,
+                reinterpret_cast<void*>(&Hook_TransformMul_OnDeinit),
+                reinterpret_cast<void**>(&o_transformMulOnDeinit),
+                "TransformMultiplierEntity::onDeinit");
+            PatchVtableSlotVerified(
+                0x141412D20ULL,
+                0x140211660ULL,
+                reinterpret_cast<void*>(&Hook_TransformMul_Dtor),
+                reinterpret_cast<void**>(&o_transformMulDtor),
+                "TransformMultiplierEntity::dtor");
         }
-        auto* onInitTarget = reinterpret_cast<void*>(0x1402233F0ULL);
-        if (MH_CreateHook(onInitTarget, reinterpret_cast<void*>(&Hook_TransformMul_OnInit), reinterpret_cast<void**>(&o_transformMulOnInit)) == MH_OK) {
-            MH_EnableHook(onInitTarget);
-        }
-        auto* writeOutTarget = reinterpret_cast<void*>(0x140229F90ULL);
-        if (MH_CreateHook(writeOutTarget, reinterpret_cast<void*>(&Hook_TransformMul_WriteOut), reinterpret_cast<void**>(&o_transformMulWriteOut)) == MH_OK) {
-            MH_EnableHook(writeOutTarget);
-        }
-        ru::mem::PatchVtableSlot(
-            0x141412D60ULL,
-            reinterpret_cast<void*>(&Hook_TransformMul_OnDeinit),
-            reinterpret_cast<void**>(&o_transformMulOnDeinit));
-        ru::mem::PatchVtableSlot(
-            0x141412D20ULL,
-            reinterpret_cast<void*>(&Hook_TransformMul_Dtor),
-            reinterpret_cast<void**>(&o_transformMulDtor));
     }
 
     ru::log::Info("UIAndWorldInterpolation installed (arena-safe ScreenEffect & TransformMultiplier active).");

@@ -377,11 +377,7 @@ struct alignas(16) Quat
         float angCos = std::cos(radians * 0.5f);
         vec = _mm_insert_ps(_mm_mul_ps(axis.simdValue, _mm_set1_ps(angSin)), _mm_set1_ps(angCos), 0b00'11'0000);
     }
-    explicit Quat(const LinearTransform& t)
-    {
-        auto native = reinterpret_cast<Quat*(__fastcall*)(Quat*, const LinearTransform&)>(0x140134690);
-        native(this, t);
-    }
+    explicit Quat(const LinearTransform& t);
 };
 static_assert(sizeof(Quat) == 0x10, "Wrong Quat size!");
 using QuatRef = Quat::QuatRef;
@@ -395,11 +391,18 @@ __forceinline Quat normalize(QuatRef q)
 {
     Vec d = VecDot4(q.vec, q.vec);
     float lenSq = VecToFloat(d);
-    if (lenSq <= 1e-12f)
+    if (!(lenSq > 1e-12f) || !std::isfinite(lenSq))
     {
         return Quat();
     }
     return Quat(_mm_mul_ps(q.vec.simdValue, _mm_set1_ps(1.0f / std::sqrt(lenSq))));
+}
+
+__forceinline Quat::Quat(const LinearTransform& t)
+{
+    auto native = reinterpret_cast<Quat*(__fastcall*)(Quat*, const LinearTransform&)>(0x140134690);
+    native(this, t);
+    *this = normalize(*this);
 }
 
 // Shortest-path spherical linear interpolation with antipodal hemisphere check
@@ -493,7 +496,18 @@ struct alignas(16) LinearTransform
     LinearTransform(const Quat& r, Vec3Ref t)
     {
         Vec quat = r.vec;
-        Vec xyz_2 = VecMul(VecRecipX(VecDot4(quat, quat)), VecAdd(quat, quat));
+        Vec dotVec = VecDot4(quat, quat);
+        float dot4 = VecToFloat(dotVec);
+        if (!(dot4 > 1e-12f) || !std::isfinite(dot4))
+        {
+            Vec one = _mm_set_ss(1.0f);
+            left    = one;
+            up      = VecShuffle<k_yxyy>(one);
+            forward = VecShuffle<k_yyxy>(one);
+            trans   = t;
+            return;
+        }
+        Vec xyz_2 = VecMul(VecRecipX(dotVec), VecAdd(quat, quat));
         Vec quatYZX = VecShuffle<k_yzxy>(quat);
         Vec quatW = VecShuffle<k_wwww>(quat);
         Vec quatZXY = VecShuffle<k_zxyz>(quat);

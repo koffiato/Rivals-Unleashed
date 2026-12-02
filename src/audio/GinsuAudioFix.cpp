@@ -5,6 +5,7 @@
 #include "core/EngineSettings.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/NoDestruct.h"
 #include "frostbite/Types.h"
 
 #include <safetyhook.hpp>
@@ -92,10 +93,10 @@ constexpr uintptr_t kAddrGinsuSampleClampRcx   = 0x1410319E4ULL;
 
 constexpr uintptr_t kMaxSafeGinsuSamples = 223;
 
-SafetyHookMid g_slewTimeHook{};
-SafetyHookMid g_slewRemainingHook{};
-SafetyHookMid g_sampleClampR8Hook{};
-SafetyHookMid g_sampleClampRcxHook{};
+ru::NoDestruct<SafetyHookMid> g_slewTimeHook{};
+ru::NoDestruct<SafetyHookMid> g_slewRemainingHook{};
+ru::NoDestruct<SafetyHookMid> g_sampleClampR8Hook{};
+ru::NoDestruct<SafetyHookMid> g_sampleClampRcxHook{};
 std::atomic<bool> g_audioPatched{false};
 
 void OnGinsuComputeSlewSamples(SafetyHookContext& ctx) {

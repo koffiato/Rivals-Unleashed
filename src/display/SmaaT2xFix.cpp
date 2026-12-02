@@ -3,6 +3,7 @@
 
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/NoDestruct.h"
 
 #include <MinHook.h>
 #include <safetyhook.hpp>
@@ -23,7 +24,7 @@ namespace {
 // Verified NFS14.exe v1.4.0.0 x64 (ImageBase = 0x140000000) addresses & signatures:
 constexpr uintptr_t kExeScanStart = 0x140001000ULL;
 constexpr uintptr_t kRdataStart   = 0x1413AA000ULL;
-constexpr uintptr_t kRdataEnd     = 0x141A00000ULL;
+constexpr uintptr_t kRdataEnd     = 0x1419F0288ULL;
 
 // WorldRenderer::drawView — inside the `PostProcessAntialiasingMode == 5` (SmaaT2x) branch,
 // right before setting up SmaaParams and calling PostProcessSystem::drawSmaa (0x1406E2541).
@@ -54,6 +55,7 @@ constexpr uintptr_t kOffWrsReadOnlyDepthEnable    = 0x0115ULL;  // bool ReadOnly
 
 constexpr uintptr_t kOffViewDepthTexReadOnly      = 0x00E8ULL;  // Dx11Texture* 1x depth (ReadOnlyDepthEnable != 0)
 constexpr uintptr_t kOffViewDepthTexFallback      = 0x0508ULL;  // Dx11Texture* 1x depth (ReadOnlyDepthEnable == 0)
+constexpr uintptr_t kOffViewIndex                 = 0x0560ULL;  // uint32_t viewIndex (0..1)
 constexpr uintptr_t kOffViewCurrRenderView        = 0x05D0ULL;  // RenderView currView (jittered)
 constexpr uintptr_t kOffViewPrevRenderView        = 0x0EF0ULL;  // RenderView prevView (un-jittered)
 constexpr uintptr_t kOffViewIsCameraCut           = 0x1810ULL;  // uint8_t isCameraCut (WorldViewParams + 0x12A0)
@@ -110,6 +112,7 @@ struct PendingT2xFrame {
     bool valid = false;
     bool isCameraCut = true;
     bool reversedZ = false;
+    uint32_t viewIndex = 0;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t frameCount = 0;
@@ -221,7 +224,7 @@ float4 main(PSInput input) : SV_Target
     float2 bestUV   = (float2(bestPx) + 0.5) * rcpFrame;
     float2 ndcCurr  = float2(bestUV.x * 2.0 - 1.0, 1.0 - bestUV.y * 2.0);
     float4 prevClip = mul(float4(ndcCurr.x, ndcCurr.y, bestDepth, 1.0), currClipToPrevClip);
-    if (prevClip.w <= 1e-6)
+    if (!(prevClip.w > 1e-6))
     {
         return curr;
     }
@@ -231,8 +234,8 @@ float4 main(PSInput input) : SV_Target
     float2 velocityUV = prevBestUV - bestUV;
     float2 reprojUV   = input.uv + velocityUV;
 
-    // Reject samples reprojecting outside the previous frame viewport.
-    if (reprojUV.x < 0.0 || reprojUV.x > 1.0 || reprojUV.y < 0.0 || reprojUV.y > 1.0)
+    // Reject samples reprojecting outside the previous frame viewport (and any NaN depth).
+    if (!all(reprojUV >= 0.0 && reprojUV <= 1.0))
     {
         return curr;
     }
@@ -308,12 +311,18 @@ using FnCtxSetDepthStencil  = void(__fastcall*)(void* renderCtx, const void* dsD
 using FnCtxSetTexture       = void(__fastcall*)(void* renderCtx, uint32_t paramId, void* texture, const void* samplerDesc);
 using FnCtxSetVecParam      = void(__fastcall*)(void* renderCtx, uint32_t paramId, const float* vec4);
 
+constexpr uint32_t kMaxViewContinuitySlots = 2U;
+
+struct ViewContinuityState {
+    uint32_t lastWidth = 0;
+    uint32_t lastHeight = 0;
+    uint32_t lastFrameCount = 0;
+    bool hasPrevFrame = false;
+};
+
 SRWLOCK g_frameLock = SRWLOCK_INIT;
 PendingT2xFrame g_pendingFrame{};
-uint32_t g_lastWidth = 0;
-uint32_t g_lastHeight = 0;
-uint32_t g_lastFrameCount = 0;
-bool g_hasPrevFrame = false;
+ViewContinuityState g_viewContinuity[kMaxViewContinuitySlots]{};
 
 SRWLOCK g_d3dLock = SRWLOCK_INIT;
 ID3D11Device* g_cachedDevice = nullptr;
@@ -322,11 +331,23 @@ ID3D11Buffer* g_cb1 = nullptr;
 bool g_shaderCompileFailed = false;
 HMODULE g_d3dCompilerModule = nullptr;
 
-SafetyHookMid g_midHookCaptureSmaaT2x{};
+ru::NoDestruct<SafetyHookMid> g_midHookCaptureSmaaT2x{};
 FnDrawSmaaTemporalReprojection g_origDrawSmaaTemporalReprojection = nullptr;
 bool g_canCallUpdateMatrices = false;
 std::atomic<bool> g_installed{false};
+std::atomic<uint32_t> g_activeHookCalls{0};
 std::atomic<bool> g_loggedFirstCustomDraw{false};
+
+struct ActiveHookCallGuard {
+    ActiveHookCallGuard() noexcept {
+        g_activeHookCalls.fetch_add(1U, std::memory_order_acq_rel);
+    }
+    ~ActiveHookCallGuard() noexcept {
+        g_activeHookCalls.fetch_sub(1U, std::memory_order_release);
+    }
+    ActiveHookCallGuard(const ActiveHookCallGuard&) = delete;
+    ActiveHookCallGuard& operator=(const ActiveHookCallGuard&) = delete;
+};
 
 constexpr bool IsPlausiblePtr(uintptr_t addr) noexcept {
     return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
@@ -426,6 +447,7 @@ bool ComputeReprojectionMatrixFromViewsSeh(
     float currJitter[2]{};
     float prevJitter[2]{};
     uint8_t nativeCut = 1;
+    uint32_t viewIndex = 0;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t frameCount = 0;
@@ -443,6 +465,8 @@ bool ComputeReprojectionMatrixFromViewsSeh(
             return false;
         }
 
+        const uint32_t rawViewIndex = *reinterpret_cast<const uint32_t*>(wrViewAddr + kOffViewIndex);
+        viewIndex  = (rawViewIndex < kMaxViewContinuitySlots) ? rawViewIndex : 0U;
         width      = *reinterpret_cast<const uint32_t*>(wrViewAddr + kOffViewInternalWidth);
         height     = *reinterpret_cast<const uint32_t*>(wrViewAddr + kOffViewInternalHeight);
         frameCount = *reinterpret_cast<const uint32_t*>(wrAddr + kOffWorldRendererFrameCount);
@@ -535,6 +559,7 @@ bool ComputeReprojectionMatrixFromViewsSeh(
     }
 
     outFrame.valid        = true;
+    outFrame.viewIndex    = viewIndex;
     outFrame.width        = width;
     outFrame.height       = height;
     outFrame.frameCount   = frameCount;
@@ -559,15 +584,12 @@ bool ComputeReprojectionMatrixFromViewsSeh(
     }
 
     AcquireSRWLockExclusive(&g_frameLock);
+    const ViewContinuityState& prev = g_viewContinuity[viewIndex];
     const bool discontinuous =
-        !g_hasPrevFrame ||
-        g_lastWidth != width ||
-        g_lastHeight != height ||
-        frameCount != (g_lastFrameCount + 1U);
-    g_lastWidth      = width;
-    g_lastHeight     = height;
-    g_lastFrameCount = frameCount;
-    g_hasPrevFrame   = true;
+        !prev.hasPrevFrame ||
+        prev.lastWidth != width ||
+        prev.lastHeight != height ||
+        frameCount != (prev.lastFrameCount + 1U);
 
     outFrame.isCameraCut = isCut || discontinuous;
     g_pendingFrame       = outFrame;
@@ -576,6 +598,7 @@ bool ComputeReprojectionMatrixFromViewsSeh(
 }
 
 void MidHook_CaptureSmaaT2xView(SafetyHookContext& ctx) {
+    ActiveHookCallGuard activeGuard;
     PendingT2xFrame frame{};
     if (!ComputeReprojectionMatrixFromViewsSeh(ctx.rsi, ctx.r15, frame)) {
         AcquireSRWLockExclusive(&g_frameLock);
@@ -596,7 +619,8 @@ void ReleaseD3DResourcesLocked() noexcept {
     g_cachedDevice = nullptr;
 }
 
-bool EnsureD3DResourcesLocked(ID3D11Device* device) noexcept {
+bool EnsureD3DResourcesLocked(ID3D11Device* device, bool& outDeviceChanged) noexcept {
+    outDeviceChanged = false;
     if (!device) {
         return false;
     }
@@ -607,6 +631,7 @@ bool EnsureD3DResourcesLocked(ID3D11Device* device) noexcept {
         return false;
     }
 
+    outDeviceChanged = (g_cachedDevice != device);
     ReleaseD3DResourcesLocked();
     g_cachedDevice = device;
     g_shaderCompileFailed = false;
@@ -738,8 +763,9 @@ bool ExecuteCustomTemporalReprojectionSeh(
 
     ID3D11PixelShader* psLocal = nullptr;
     ID3D11Buffer* cbLocal      = nullptr;
+    bool deviceChanged         = false;
     AcquireSRWLockExclusive(&g_d3dLock);
-    const bool ready = EnsureD3DResourcesLocked(d3dDev);
+    const bool ready = EnsureD3DResourcesLocked(d3dDev, deviceChanged);
     if (ready) {
         psLocal = g_customPS;
         cbLocal = g_cb1;
@@ -748,6 +774,14 @@ bool ExecuteCustomTemporalReprojectionSeh(
     }
     ReleaseSRWLockExclusive(&g_d3dLock);
     d3dDev->Release();
+
+    if (deviceChanged) {
+        AcquireSRWLockExclusive(&g_frameLock);
+        for (auto& slot : g_viewContinuity) {
+            slot = ViewContinuityState{};
+        }
+        ReleaseSRWLockExclusive(&g_frameLock);
+    }
 
     if (!ready || !psLocal || !cbLocal) {
         if (psLocal) psLocal->Release();
@@ -800,7 +834,7 @@ bool ExecuteCustomTemporalReprojectionSeh(
             cb.rcpFrame[1]    = 1.0f / static_cast<float>(frame.height);
             cb.frameSize[0]   = static_cast<float>(frame.width);
             cb.frameSize[1]   = static_cast<float>(frame.height);
-            cb.isCameraCut    = frame.isCameraCut ? 1.0f : 0.0f;
+            cb.isCameraCut    = (frame.isCameraCut || deviceChanged) ? 1.0f : 0.0f;
             cb.reversedZ      = frame.reversedZ ? 1.0f : 0.0f;
             cb.maxBlendWeight = 0.50f;
             cb.reserved       = 0.0f;
@@ -816,41 +850,57 @@ bool ExecuteCustomTemporalReprojectionSeh(
             // 4. Submit fullscreen quad via Frostbite's native PostProcessSystem::drawQuad.
             reinterpret_cast<FnPostProcessDrawQuad>(kAddrPostProcessDrawQuad)(ppDrawCtx);
 
-            // 5. Cleanly unbind cb1 + depth SRV (t3) and invalidate Frostbite's cached PS pointer
-            //    so the next Frostbite pass re-binds its own pixel shader and sees zero DSV/SRV hazard.
+            // 5. Cleanly unbind depth SRV (t3) FIRST while [renderCtx + kOffDx11CtxCachedPS]
+            //    still points to ShaderProgram 0x6A's Dx11PixelShader (setTexture dereferences
+            //    [rcx + 0x1D00] without a null check), then unbind cb1 + D3D11 PS and invalidate
+            //    Frostbite's cached PS pointer so the next pass re-binds its own shader cleanly.
+            fnSetTex(renderCtx, paramMainTex4, nullptr, &linearClamp);
+            ID3D11ShaderResourceView* nullSrv = nullptr;
+            d3dCtx->PSSetShaderResources(3, 1, &nullSrv);
+            boundDepthTex = false;
+
             ID3D11Buffer* nullCb = nullptr;
             d3dCtx->PSSetConstantBuffers(1, 1, &nullCb);
+            d3dCtx->PSSetShader(nullptr, nullptr, 0);
             *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedPS) = nullptr;
             swappedPsAndCb1 = false;
-
-            fnSetTex(renderCtx, paramMainTex4, nullptr, &linearClamp);
-            boundDepthTex = false;
 
             ok = true;
             if (!g_loggedFirstCustomDraw.exchange(true, std::memory_order_relaxed)) {
                 log::Info("SmaaT2xFix: active on %ux%u (reversedZ=%d, cut=%d).",
-                          frame.width, frame.height, frame.reversedZ ? 1 : 0, frame.isCameraCut ? 1 : 0);
+                          frame.width, frame.height, frame.reversedZ ? 1 : 0, (frame.isCameraCut || deviceChanged) ? 1 : 0);
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         ok = false;
     }
 
-    // Ensure cb1, depth SRV (t3), and Frostbite's cached PS slot are restored even if Map() failed
-    // or drawQuad() faulted inside the SEH block.
-    if (swappedPsAndCb1 || boundDepthTex) {
+    // Ensure depth SRV (t3), cb1, D3D11 PS, and Frostbite's cached PS slot are restored even if
+    // Map() failed or drawQuad() faulted inside the SEH block. Always unbind t3 BEFORE zeroing
+    // kOffDx11CtxCachedPS so Dx11RenderContext::setTexture never dereferences a null cached PS.
+    if (boundDepthTex) {
         __try {
-            if (swappedPsAndCb1) {
-                ID3D11Buffer* nullCb = nullptr;
-                d3dCtx->PSSetConstantBuffers(1, 1, &nullCb);
-                *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedPS) = nullptr;
-            }
-            if (boundDepthTex && fnSetTexCleanup) {
+            if (fnSetTexCleanup &&
+                *reinterpret_cast<void* const*>(renderCtxAddr + kOffDx11CtxCachedPS) != nullptr) {
                 fnSetTexCleanup(reinterpret_cast<void*>(renderCtxAddr),
                                 paramMainTex4Cleanup,
                                 nullptr,
                                 &linearClamp);
             }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+        __try {
+            ID3D11ShaderResourceView* nullSrv = nullptr;
+            d3dCtx->PSSetShaderResources(3, 1, &nullSrv);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (swappedPsAndCb1) {
+        __try {
+            ID3D11Buffer* nullCb = nullptr;
+            d3dCtx->PSSetConstantBuffers(1, 1, &nullCb);
+            d3dCtx->PSSetShader(nullptr, nullptr, 0);
+            *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedPS) = nullptr;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
@@ -865,6 +915,9 @@ void __fastcall Hooked_DrawSmaaTemporalReprojection(
     void* currTex,
     void* prevTex,
     void* velTex) {
+    ActiveHookCallGuard activeGuard;
+    const auto orig = g_origDrawSmaaTemporalReprojection;
+
     PendingT2xFrame frame{};
     AcquireSRWLockExclusive(&g_frameLock);
     frame = g_pendingFrame;
@@ -872,11 +925,18 @@ void __fastcall Hooked_DrawSmaaTemporalReprojection(
     ReleaseSRWLockExclusive(&g_frameLock);
 
     if (frame.valid && ExecuteCustomTemporalReprojectionSeh(ppDrawCtx, currTex, prevTex, frame)) {
+        const uint32_t slot = (frame.viewIndex < kMaxViewContinuitySlots) ? frame.viewIndex : 0U;
+        AcquireSRWLockExclusive(&g_frameLock);
+        g_viewContinuity[slot].lastWidth      = frame.width;
+        g_viewContinuity[slot].lastHeight     = frame.height;
+        g_viewContinuity[slot].lastFrameCount = frame.frameCount;
+        g_viewContinuity[slot].hasPrevFrame   = true;
+        ReleaseSRWLockExclusive(&g_frameLock);
         return;
     }
 
-    if (g_origDrawSmaaTemporalReprojection) {
-        g_origDrawSmaaTemporalReprojection(ppDrawCtx, currTex, prevTex, velTex);
+    if (orig) {
+        orig(ppDrawCtx, currTex, prevTex, velTex);
     }
 }
 
@@ -954,7 +1014,7 @@ void InstallSmaaT2xFix() {
 
     const MH_STATUS mhInit = MH_Initialize();
     if (mhInit != MH_OK && mhInit != MH_ERROR_ALREADY_INITIALIZED) {
-        g_midHookCaptureSmaaT2x.reset();
+        g_midHookCaptureSmaaT2x->reset();
         log::Error("SmaaT2xFix: MH_Initialize failed (%d).", static_cast<int>(mhInit));
         return;
     }
@@ -967,7 +1027,7 @@ void InstallSmaaT2xFix() {
         MH_EnableHook(drawSmaaTarget) != MH_OK) {
         MH_RemoveHook(drawSmaaTarget);
         g_origDrawSmaaTemporalReprojection = nullptr;
-        g_midHookCaptureSmaaT2x.reset();
+        g_midHookCaptureSmaaT2x->reset();
         log::Error("SmaaT2xFix: failed to hook drawSmaaTemporalReprojection at 0x%llX.",
                    static_cast<unsigned long long>(kAddrDrawSmaaTemporalReprojection));
         return;
@@ -983,30 +1043,34 @@ void ShutdownSmaaT2xFix() {
         return;
     }
 
+    auto* target = reinterpret_cast<LPVOID>(kAddrDrawSmaaTemporalReprojection);
     if (g_origDrawSmaaTemporalReprojection) {
-        auto* target = reinterpret_cast<LPVOID>(kAddrDrawSmaaTemporalReprojection);
         MH_DisableHook(target);
+    }
+    g_midHookCaptureSmaaT2x->reset();
+
+    for (int i = 0; i < 100 && g_activeHookCalls.load(std::memory_order_acquire) != 0U; ++i) {
+        Sleep(1);
+    }
+
+    if (g_origDrawSmaaTemporalReprojection &&
+        g_activeHookCalls.load(std::memory_order_acquire) == 0U) {
         MH_RemoveHook(target);
         g_origDrawSmaaTemporalReprojection = nullptr;
     }
 
-    g_midHookCaptureSmaaT2x.reset();
-
     AcquireSRWLockExclusive(&g_frameLock);
     g_pendingFrame = PendingT2xFrame{};
-    g_lastWidth = 0;
-    g_lastHeight = 0;
-    g_lastFrameCount = 0;
-    g_hasPrevFrame = false;
+    for (auto& slot : g_viewContinuity) {
+        slot = ViewContinuityState{};
+    }
     ReleaseSRWLockExclusive(&g_frameLock);
 
     AcquireSRWLockExclusive(&g_d3dLock);
     ReleaseD3DResourcesLocked();
     g_shaderCompileFailed = false;
-    if (g_d3dCompilerModule) {
-        FreeLibrary(g_d3dCompilerModule);
-        g_d3dCompilerModule = nullptr;
-    }
+    // Never call FreeLibrary(g_d3dCompilerModule) here: ShutdownSmaaT2xFix may run from
+    // DllMain(DLL_PROCESS_DETACH) under the OS Loader Lock.
     ReleaseSRWLockExclusive(&g_d3dLock);
 
     g_loggedFirstCustomDraw.store(false, std::memory_order_relaxed);

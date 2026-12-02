@@ -302,16 +302,32 @@ void __fastcall Hooked_BfxSpaceRemoveResourceByPtr(void* spaceHandle, const void
     uintptr_t origForLog       = inAddr;
 
     AcquireSRWLockExclusive(&g_shadowLock);
-    for (size_t idx = 0; idx < g_activeShadows.size(); ++idx) {
-        const ShadowBfxEntry& entry = g_activeShadows[idx];
-        const auto shadowAddr       = reinterpret_cast<uintptr_t>(entry.shadowBuf);
-        if (inAddr == shadowAddr || (inAddr != 0 && inAddr == entry.origImagePtr)) {
-            effectiveImage = entry.shadowBuf;
-            shadowToFree   = entry.shadowBuf;
-            origForLog     = entry.origImagePtr;
-            g_activeShadows.erase(g_activeShadows.begin() + static_cast<std::ptrdiff_t>(idx));
-            break;
+    // Pass 1: match exact shadow buffer pointer first so a recycled VA from an older
+    // VirtualFree'd compartment's origImagePtr can never shadow a live shadowBuf.
+    size_t matchIdx = g_activeShadows.size();
+    if (inAddr != 0) {
+        for (size_t idx = 0; idx < g_activeShadows.size(); ++idx) {
+            if (inAddr == reinterpret_cast<uintptr_t>(g_activeShadows[idx].shadowBuf)) {
+                matchIdx = idx;
+                break;
+            }
         }
+        // Pass 2: fallback match against origImagePtr if caller bypassed bfxResourceNode::m_imagePtr.
+        if (matchIdx == g_activeShadows.size()) {
+            for (size_t idx = 0; idx < g_activeShadows.size(); ++idx) {
+                if (inAddr == g_activeShadows[idx].origImagePtr) {
+                    matchIdx = idx;
+                    break;
+                }
+            }
+        }
+    }
+    if (matchIdx < g_activeShadows.size()) {
+        const ShadowBfxEntry& entry = g_activeShadows[matchIdx];
+        effectiveImage = entry.shadowBuf;
+        shadowToFree   = entry.shadowBuf;
+        origForLog     = entry.origImagePtr;
+        g_activeShadows.erase(g_activeShadows.begin() + static_cast<std::ptrdiff_t>(matchIdx));
     }
     ReleaseSRWLockExclusive(&g_shadowLock);
 
@@ -518,27 +534,67 @@ void InstallPathfindingFix() {
         reinterpret_cast<LPVOID>(kAddrBfxSpaceAddResource),
         reinterpret_cast<LPVOID>(&Hooked_BfxSpaceAddResource),
         reinterpret_cast<LPVOID*>(&g_origBfxSpaceAddResource));
+    if (stAdd != MH_OK) {
+        g_installed.store(false, std::memory_order_release);
+        log::Error("PathfindingFix: MH_CreateHook(AddResource) failed (%d).", static_cast<int>(stAdd));
+        return;
+    }
+
     const MH_STATUS stRemoveByPtr = MH_CreateHook(
         reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveByPtr),
         reinterpret_cast<LPVOID>(&Hooked_BfxSpaceRemoveResourceByPtr),
         reinterpret_cast<LPVOID*>(&g_origBfxSpaceRemoveByPtr));
+    if (stRemoveByPtr != MH_OK) {
+        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceAddResource));
+        g_origBfxSpaceAddResource = nullptr;
+        g_installed.store(false, std::memory_order_release);
+        log::Error("PathfindingFix: MH_CreateHook(RemoveByPtr) failed (%d).", static_cast<int>(stRemoveByPtr));
+        return;
+    }
+
     const MH_STATUS stRemoveHandle = MH_CreateHook(
         reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveResource),
         reinterpret_cast<LPVOID>(&Hooked_BfxSpaceRemoveResource),
         reinterpret_cast<LPVOID*>(&g_origBfxSpaceRemoveResource));
-
-    if (stAdd != MH_OK || stRemoveByPtr != MH_OK || stRemoveHandle != MH_OK) {
-        log::Error(
-            "PathfindingFix: MH_CreateHook failed (Add=%d, RemoveByPtr=%d, RemoveHandle=%d).",
-            static_cast<int>(stAdd),
-            static_cast<int>(stRemoveByPtr),
-            static_cast<int>(stRemoveHandle));
+    if (stRemoveHandle != MH_OK) {
+        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveByPtr));
+        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceAddResource));
+        g_origBfxSpaceRemoveByPtr = nullptr;
+        g_origBfxSpaceAddResource = nullptr;
+        g_installed.store(false, std::memory_order_release);
+        log::Error("PathfindingFix: MH_CreateHook(RemoveResource) failed (%d).", static_cast<int>(stRemoveHandle));
         return;
     }
 
-    MH_EnableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceAddResource));
-    MH_EnableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveByPtr));
-    MH_EnableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveResource));
+    const MH_STATUS enAdd = MH_EnableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceAddResource));
+    const MH_STATUS enRemoveByPtr = (enAdd == MH_OK)
+        ? MH_EnableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveByPtr))
+        : MH_ERROR_NOT_CREATED;
+    const MH_STATUS enRemoveHandle = (enAdd == MH_OK && enRemoveByPtr == MH_OK)
+        ? MH_EnableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveResource))
+        : MH_ERROR_NOT_CREATED;
+
+    if (enAdd != MH_OK || enRemoveByPtr != MH_OK || enRemoveHandle != MH_OK) {
+        if (enRemoveByPtr == MH_OK) {
+            MH_DisableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveByPtr));
+        }
+        if (enAdd == MH_OK) {
+            MH_DisableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceAddResource));
+        }
+        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveResource));
+        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveByPtr));
+        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceAddResource));
+        g_origBfxSpaceRemoveResource = nullptr;
+        g_origBfxSpaceRemoveByPtr    = nullptr;
+        g_origBfxSpaceAddResource    = nullptr;
+        g_installed.store(false, std::memory_order_release);
+        log::Error(
+            "PathfindingFix: MH_EnableHook failed (Add=%d, RemoveByPtr=%d, RemoveHandle=%d); rolled back.",
+            static_cast<int>(enAdd),
+            static_cast<int>(enRemoveByPtr),
+            static_cast<int>(enRemoveHandle));
+        return;
+    }
 
     if (mem::IsMemoryReadable(kVtableSlotSystemEntityDeinit, sizeof(void*))) {
         const uintptr_t curSlot = *reinterpret_cast<const uintptr_t*>(kVtableSlotSystemEntityDeinit);
@@ -558,6 +614,23 @@ void InstallPathfindingFix() {
         static_cast<unsigned long long>(kAddrBfxSpaceAddResource),
         static_cast<unsigned long long>(kAddrBfxSpaceRemoveByPtr),
         static_cast<unsigned long long>(kAddrBfxSpaceRemoveResource));
+}
+
+void ShutdownPathfindingFix() {
+    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    if (g_origSystemOnDeinit != nullptr) {
+        mem::PatchVtableSlot(
+            kVtableSlotSystemEntityDeinit,
+            reinterpret_cast<void*>(g_origSystemOnDeinit),
+            nullptr);
+    }
+
+    MH_DisableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveResource));
+    MH_DisableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveByPtr));
+    MH_DisableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceAddResource));
 }
 
 } // namespace ru::pathfinding

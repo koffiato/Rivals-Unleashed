@@ -270,6 +270,7 @@ FnSendProcess         g_origSendProcess        = nullptr;
 std::atomic<bool>     g_hookInstalled{false};
 std::atomic<bool>     g_sendHookInstalled{false};
 std::atomic<bool>     g_enabled{false};
+std::atomic<bool>     g_tier1FallbackActive{false};
 std::atomic<uint32_t> g_activeAudioCalls{0};
 std::atomic<uint32_t> g_activeSendCalls{0};
 std::atomic<bool>     g_refreshBusy{false};
@@ -680,6 +681,12 @@ bool TryFingerprintMasterPatchSeh(
             outFailDetail = dacFourCC;
             return false;
         }
+        const float dacMixerRate = *reinterpret_cast<const float*>(v00P7 + kOffDacMixerRate);
+        if (!std::isfinite(dacMixerRate) || std::fabs(dacMixerRate - 48000.0f) > 1.0f) {
+            outFailStage  = 2;
+            outFailDetail = 0x48000U;
+            return false;
+        }
 
         // --- V01 [Pre-Master VO-Duck 8ch]: P0:Sub0(8), P1:Co10(8), P2:Sen0(8->8, V00.P0) ---
         const uintptr_t v01P0 = ReadVoicePluginUnchecked(voicesBase, kVoiceIdxVoDuck, 3U, 0U, nullptr);
@@ -888,6 +895,7 @@ bool TryRefreshMasterPatch(int64_t nowQpc) noexcept {
         g_tier2.activeSlotMask.store(0U, std::memory_order_release);
         g_lfePatchedByUs.store(false, std::memory_order_release);
     }
+    g_tier1FallbackActive.store(false, std::memory_order_release);
 
     MasterPatchTargets nextTargets{};
     uint16_t voiceCount = 0;
@@ -996,7 +1004,8 @@ int __fastcall Hooked_SendProcess(uint8_t* self, uint8_t* ctx, uint8_t forceGain
         }
     }
 
-    if (!g_tier2.tier2Armed.load(std::memory_order_acquire)) {
+    if (!g_tier2.tier2Armed.load(std::memory_order_acquire) ||
+        g_tier1FallbackActive.load(std::memory_order_acquire)) {
         return orig ? orig(self, ctx, forceGainJump) : 1;
     }
 
@@ -1153,7 +1162,19 @@ void __fastcall Hooked_HrtfEncoderProcess(
     const uint32_t dryMask = g_tier2.activeSlotMask.exchange(0U, std::memory_order_acq_rel);
 
     const FnHrtfEncoderProcess orig = g_origHrtfEncoderProcess;
-    if (!g_enabled.load(std::memory_order_acquire) || !self || !ctx) {
+    if (!g_enabled.load(std::memory_order_acquire)) {
+        g_tier1FallbackActive.store(false, std::memory_order_release);
+        g_wasBypassed = true;
+        g_tier2.prevSlotGainInit = false;
+        g_tier2.voDuckEnv = 0.0f;
+        if (orig) {
+            orig(self, ctx, outChannels);
+        }
+        return;
+    }
+
+    if (!self || !ctx) {
+        g_tier1FallbackActive.store(true, std::memory_order_release);
         g_wasBypassed = true;
         g_tier2.prevSlotGainInit = false;
         g_tier2.voDuckEnv = 0.0f;
@@ -1167,6 +1188,7 @@ void __fastcall Hooked_HrtfEncoderProcess(
     if (!IsSupportedChannelLayout(inChannels) ||
         !IsSupportedChannelLayout(outChannels) ||
         self->numTaps != kBank0TapCount) {
+        g_tier1FallbackActive.store(true, std::memory_order_release);
         g_wasBypassed = true;
         g_tier2.prevSlotGainInit = false;
         g_tier2.voDuckEnv = 0.0f;
@@ -1193,6 +1215,7 @@ void __fastcall Hooked_HrtfEncoderProcess(
     }
 
     if (!g_sampleRateIs48k) {
+        g_tier1FallbackActive.store(true, std::memory_order_release);
         g_wasBypassed = true;
         g_tier2.prevSlotGainInit = false;
         g_tier2.voDuckEnv = 0.0f;
@@ -1211,6 +1234,7 @@ void __fastcall Hooked_HrtfEncoderProcess(
         !inBuf->data || !outBuf->data ||
         inBuf->channelStride < static_cast<uint16_t>(kBlockFrames) ||
         outBuf->channelStride < static_cast<uint16_t>(kBlockFrames)) {
+        g_tier1FallbackActive.store(true, std::memory_order_release);
         g_wasBypassed = true;
         g_tier2.prevSlotGainInit = false;
         g_tier2.voDuckEnv = 0.0f;
@@ -1220,13 +1244,16 @@ void __fastcall Hooked_HrtfEncoderProcess(
         return;
     }
 
+    g_tier1FallbackActive.store(false, std::memory_order_release);
+
     LARGE_INTEGER nowQpc{};
     QueryPerformanceCounter(&nowQpc);
     const bool timeGap = (g_lastCallQpc != 0) &&
                          (g_qpcGapThreshold > 0) &&
                          ((nowQpc.QuadPart - g_lastCallQpc) > g_qpcGapThreshold);
 
-    const bool didReset = instanceChanged || g_wasBypassed || timeGap;
+    const bool wasBypassed = g_wasBypassed;
+    const bool didReset = instanceChanged || wasBypassed || timeGap;
     if (didReset) {
         g_binauralDsp.Reset();
         g_tier2.prevSlotGainInit = false;
@@ -1269,8 +1296,7 @@ void __fastcall Hooked_HrtfEncoderProcess(
     const float* dryAddL = nullptr;
     const float* dryAddR = nullptr;
 
-    const bool tier2Active = !didReset &&
-                             !targetsChanged &&
+    const bool tier2Active = !targetsChanged &&
                              g_tier2.tier2Armed.load(std::memory_order_acquire);
 
     // Update local VO sidechain envelope follower on every active tick (matching MasterPatch_HP2
@@ -1324,7 +1350,9 @@ void __fastcall Hooked_HrtfEncoderProcess(
             for (uint32_t s = 0; s < kDrySlotCount; ++s) {
                 const float targetGain = slotGain[s];
                 if ((dryMask & (1U << s)) != 0U) {
-                    const float startGain = g_tier2.prevSlotGainInit ? g_tier2.prevSlotGain[s] : targetGain;
+                    const float startGain = g_tier2.prevSlotGainInit
+                                                ? g_tier2.prevSlotGain[s]
+                                                : ((wasBypassed || instanceChanged) ? 0.0f : targetGain);
                     const float stepGain  = (targetGain - startGain) * kInvRampFrames;
                     const float* const sL = g_tier2DryL[s];
                     const float* const sR = g_tier2DryR[s];
@@ -1503,6 +1531,7 @@ void InstallHeadphoneBinauralFix() {
     g_lastCallQpc            = 0;
     g_hrtfTickCounter        = 0;
     g_tier2.tier2Armed.store(false, std::memory_order_release);
+    g_tier1FallbackActive.store(false, std::memory_order_release);
     g_tier2.activeSlotMask.store(0U, std::memory_order_release);
     g_tier2.prevSlotGainInit = false;
     g_tier2.voDuckEnv        = 0.0f;
@@ -1589,6 +1618,7 @@ void InstallHeadphoneBinauralFix() {
 
 void ShutdownHeadphoneBinauralFix() {
     g_enabled.store(false, std::memory_order_release);
+    g_tier1FallbackActive.store(false, std::memory_order_release);
     g_tier2.tier2Armed.store(false, std::memory_order_release);
 
     const bool hadSendHook = g_sendHookInstalled.exchange(false, std::memory_order_acq_rel);

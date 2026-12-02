@@ -38,7 +38,10 @@ void EnsureRealDInput8Loaded() {
             return;
         }
         const std::filesystem::path dllPath = std::filesystem::path(sysDir) / L"dinput8.dll";
-        g_realDInput8 = LoadLibraryW(dllPath.c_str());
+        g_realDInput8 = LoadLibraryExW(dllPath.c_str(), nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!g_realDInput8) {
+            g_realDInput8 = LoadLibraryW(dllPath.c_str());
+        }
         if (!g_realDInput8) {
             ru::log::Error("Failed to load system dinput8.dll from %s (err=%lu)", dllPath.string().c_str(), GetLastError());
             return;
@@ -73,7 +76,7 @@ HRESULT WINAPI Proxy_DirectInput8Create(
     }
 
     const HRESULT hr = g_pDirectInput8Create(hinst, dwVersion, riidltf, ppvOut, punkOuter);
-    if (SUCCEEDED(hr) && ppvOut && *ppvOut &&
+    if (SUCCEEDED(hr) && punkOuter == nullptr && ppvOut && *ppvOut &&
         ru::loader::IsRivalsActiveForProcess() &&
         ru::Config::Get().fixKeyboardInput) {
         ru::display::WrapDirectInput8Interface(riidltf, ppvOut);
@@ -82,6 +85,9 @@ HRESULT WINAPI Proxy_DirectInput8Create(
 }
 
 HRESULT WINAPI Proxy_DllCanUnloadNow() {
+    if (ru::loader::IsRivalsActiveForProcess()) {
+        return S_FALSE;
+    }
     EnsureRealDInput8Loaded();
     return g_pDllCanUnloadNow ? g_pDllCanUnloadNow() : S_FALSE;
 }

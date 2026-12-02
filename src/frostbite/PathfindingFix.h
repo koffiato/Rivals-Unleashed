@@ -7,5 +7,6 @@ namespace ru::pathfinding {
 // to prevent access violations when Frostbite VirtualFrees streamed compartments ahead
 // of the 30 Hz AI Worker Thread command queue.
 void InstallPathfindingFix();
+void ShutdownPathfindingFix();
 
 } // namespace ru::pathfinding

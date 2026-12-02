@@ -5,6 +5,7 @@
 #include "core/EngineSettings.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/NoDestruct.h"
 #include "display/DisplayAndInputFix.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
@@ -26,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -583,24 +585,26 @@ using FnSoundGetMasterPatch    = void*(__fastcall*)(void*);
 using FnPatchSetParamFloat     = void(__fastcall*)(void*, uint32_t, float);
 using FnWidgetAction           = void(__fastcall*)(void*);
 
-SafetyHookInline g_getStringByIdHook{};
-SafetyHookInline g_locMgrVt17Hook{};
-SafetyHookInline g_saveSettingsHook{};
-SafetyHookInline g_selectorGetValueHook{};
-SafetyHookInline g_selectorCanPrevHook{};
-SafetyHookInline g_selectorCanNextHook{};
-SafetyHookInline g_selectorSelPrevHook{};
-SafetyHookInline g_selectorSelNextHook{};
-SafetyHookInline g_selectorIfaceOnPropChangedHook{};
-SafetyHookInline g_selectorWidgetOnInitHook{};
-SafetyHookInline g_sliderWidgetOnInputHook{};
-SafetyHookInline g_sliderWidgetOnInitHook{};
-SafetyHookInline g_profileOptionBoolOnEventHook{};
-SafetyHookInline g_profileOptionBoolSyncOutHook{};
-SafetyHookInline g_profileOptionResCtorHook{};
-SafetyHookInline g_profileOptionResOnEventHook{};
-SafetyHookInline g_profileOptionEnumSyncOutHook{};
-SafetyHookInline g_updateMasterPatchHook{};
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+
+ru::NoDestruct<SafetyHookInline> g_getStringByIdHook{};
+ru::NoDestruct<SafetyHookInline> g_locMgrVt17Hook{};
+ru::NoDestruct<SafetyHookInline> g_saveSettingsHook{};
+ru::NoDestruct<SafetyHookInline> g_selectorGetValueHook{};
+ru::NoDestruct<SafetyHookInline> g_selectorCanPrevHook{};
+ru::NoDestruct<SafetyHookInline> g_selectorCanNextHook{};
+ru::NoDestruct<SafetyHookInline> g_selectorSelPrevHook{};
+ru::NoDestruct<SafetyHookInline> g_selectorSelNextHook{};
+ru::NoDestruct<SafetyHookInline> g_selectorIfaceOnPropChangedHook{};
+ru::NoDestruct<SafetyHookInline> g_selectorWidgetOnInitHook{};
+ru::NoDestruct<SafetyHookInline> g_sliderWidgetOnInputHook{};
+ru::NoDestruct<SafetyHookInline> g_sliderWidgetOnInitHook{};
+ru::NoDestruct<SafetyHookInline> g_profileOptionBoolOnEventHook{};
+ru::NoDestruct<SafetyHookInline> g_profileOptionBoolSyncOutHook{};
+ru::NoDestruct<SafetyHookInline> g_profileOptionResCtorHook{};
+ru::NoDestruct<SafetyHookInline> g_profileOptionResOnEventHook{};
+ru::NoDestruct<SafetyHookInline> g_profileOptionEnumSyncOutHook{};
+ru::NoDestruct<SafetyHookInline> g_updateMasterPatchHook{};
 
 void* GetProfileOptionsCategoryPtr(int categoryIndex) noexcept {
     uintptr_t mgr = 0;
@@ -922,6 +926,7 @@ struct AaChoice {
 struct StagedDisplayState {
     WindowMode windowMode = WindowMode::Borderless;
     bool vsyncOn = true;
+    int configVsync = -1;
     int maxFps = -1;
     int fpsIndex = 0;
     int resolutionScale = 100;
@@ -1024,7 +1029,7 @@ void RebuildDisplayChoiceTablesLocked(int currentMaxFps, AntiAliasingMode curren
     };
     size_t candCount = 5;
     if (currentMaxFps > 0) {
-        candidates[candCount++] = {std::clamp(currentMaxFps, 15, 1000), false};
+        candidates[candCount++] = {std::clamp(currentMaxFps, 30, 10000), false};
     }
 
     // Deduplicate colliding Hz values (preferring isNative = true so <Native> stores -1)
@@ -1713,6 +1718,7 @@ void SyncStagedStateFromLiveConfig() noexcept {
     AcquireSRWLockExclusive(&g_uiLock);
     g_stagedDisplay.windowMode = cfg.windowMode;
     g_stagedDisplay.vsyncOn = liveVsync;
+    g_stagedDisplay.configVsync = cfg.vsync;
     g_stagedDisplay.resolutionScale = clampedScale;
     RebuildDisplayChoiceTablesLocked(cfg.maxFps, cfg.antiAliasing, refreshHz);
     g_snapshotDisplay = g_stagedDisplay;
@@ -1727,7 +1733,7 @@ void SyncStagedStateFromLiveConfig() noexcept {
 
 void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApply) noexcept {
     const Config prevCfg = Config::Get();
-    const int targetVsync = state.vsyncOn ? 1 : 0;
+    const int targetVsync = state.configVsync;
     const bool windowOrVsyncChanged =
         (prevCfg.windowMode != state.windowMode) || (prevCfg.vsync != targetVsync);
 
@@ -1854,6 +1860,7 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         const int cur = g_stagedDisplay.vsyncOn ? 0 : 1;
         const int nxt = std::clamp(cur + delta, 0, 1);
         g_stagedDisplay.vsyncOn = (nxt == 0);
+        g_stagedDisplay.configVsync = (nxt == 0) ? 1 : 0;
         break;
     }
     case CustomSelectorKind::LimitFps: {
@@ -1980,24 +1987,24 @@ void __fastcall Hooked_GetStringById(const char* sid, char* outBuf, uint32_t buf
     if (SafeCopyCustomStringSeh(sid, outBuf, bufSize)) {
         return;
     }
-    g_getStringByIdHook.call<void>(sid, outBuf, bufSize);
+    g_getStringByIdHook->call<void>(sid, outBuf, bufSize);
 }
 
 void __fastcall Hooked_LocMgrGetStringVt17(void* self, const char* sid, char* outBuf, uint32_t bufSize) {
     if (SafeCopyCustomStringSeh(sid, outBuf, bufSize)) {
         return;
     }
-    g_locMgrVt17Hook.call<void>(self, sid, outBuf, bufSize);
+    g_locMgrVt17Hook->call<void>(self, sid, outBuf, bufSize);
 }
 
 bool __fastcall Hooked_ProfileOptionsSaveSettings(void* mgr) {
-    const bool ok = g_saveSettingsHook.call<bool>(mgr);
+    const bool ok = g_saveSettingsHook->call<bool>(mgr);
     (void)Config::Save();
     return ok;
 }
 
 void __fastcall Hooked_UpdateMasterPatchParams(float paramXmm0) {
-    g_updateMasterPatchHook.call<void>(paramXmm0);
+    g_updateMasterPatchHook->call<void>(paramXmm0);
     ApplyAudioSettingsLive();
 }
 
@@ -2006,7 +2013,7 @@ const char* __fastcall Hooked_SelectorListGetValue(void* self) {
     if (TryFindCustomSelectorKindSeh(self, kind)) {
         return FormatCustomSelectorValue(kind);
     }
-    return g_selectorGetValueHook.call<const char*>(self);
+    return g_selectorGetValueHook->call<const char*>(self);
 }
 
 bool __fastcall Hooked_SelectorListCanPrev(void* self) {
@@ -2024,7 +2031,7 @@ bool __fastcall Hooked_SelectorListCanPrev(void* self) {
     if (TryEvalResolutionBoundsSeh(self, canPrev, canNext)) {
         return canPrev;
     }
-    return g_selectorCanPrevHook.call<bool>(self);
+    return g_selectorCanPrevHook->call<bool>(self);
 }
 
 bool __fastcall Hooked_SelectorListCanNext(void* self) {
@@ -2042,7 +2049,7 @@ bool __fastcall Hooked_SelectorListCanNext(void* self) {
     if (TryEvalResolutionBoundsSeh(self, canPrev, canNext)) {
         return canNext;
     }
-    return g_selectorCanNextHook.call<bool>(self);
+    return g_selectorCanNextHook->call<bool>(self);
 }
 
 bool __fastcall Hooked_SelectorListSelPrev(void* self) {
@@ -2050,25 +2057,25 @@ bool __fastcall Hooked_SelectorListSelPrev(void* self) {
     if (TryFindCustomSelectorKindSeh(self, kind)) {
         // Original selPrev checks vt[24] (canSelectPrevious) and fires SelectPrevious (0xD15A9D7C),
         // which triggers Obj[15:BoolEntityData].SetTrue (MenuModified = true) in PC SETTINGS.
-        const bool moved = g_selectorSelPrevHook.call<bool>(self);
+        const bool moved = g_selectorSelPrevHook->call<bool>(self);
         if (moved) {
             StepCustomSelectorOption(kind, -1);
         }
         return moved;
     }
-    return g_selectorSelPrevHook.call<bool>(self);
+    return g_selectorSelPrevHook->call<bool>(self);
 }
 
 bool __fastcall Hooked_SelectorListSelNext(void* self) {
     CustomSelectorKind kind{};
     if (TryFindCustomSelectorKindSeh(self, kind)) {
-        const bool moved = g_selectorSelNextHook.call<bool>(self);
+        const bool moved = g_selectorSelNextHook->call<bool>(self);
         if (moved) {
             StepCustomSelectorOption(kind, +1);
         }
         return moved;
     }
-    return g_selectorSelNextHook.call<bool>(self);
+    return g_selectorSelNextHook->call<bool>(self);
 }
 
 void __fastcall Hooked_SelectorIfaceOnPropChanged(void* self, const uint32_t* propIdPtr) {
@@ -2077,7 +2084,7 @@ void __fastcall Hooked_SelectorIfaceOnPropChanged(void* self, const uint32_t* pr
         (void)SafeReadU32(reinterpret_cast<uintptr_t>(propIdPtr), propId);
     }
 
-    g_selectorIfaceOnPropChangedHook.call<void>(self, propIdPtr);
+    g_selectorIfaceOnPropChangedHook->call<void>(self, propIdPtr);
 
     // Vanilla ClientUIMenuSelectorInterfaceEntity::onPropertyChanged updates value text (0x1409F39D0)
     // on Value (0x0D6EF36E) changes without refreshing < > arrow opacity (0x1409F2110).
@@ -2098,7 +2105,7 @@ void __fastcall Hooked_SelectorIfaceOnPropChanged(void* self, const uint32_t* pr
 }
 
 void __fastcall Hooked_ProfileOptionBoolSyncOutput(void* self) {
-    g_profileOptionBoolSyncOutHook.call<void>(self);
+    g_profileOptionBoolSyncOutHook->call<void>(self);
 
     if (!self) {
         return;
@@ -2119,7 +2126,7 @@ void __fastcall Hooked_ProfileOptionBoolSyncOutput(void* self) {
 }
 
 void* __fastcall Hooked_ProfileOptionResCtor(void* self, void* params, const void* data) {
-    void* constructed = g_profileOptionResCtorHook.call<void*>(self, params, data);
+    void* constructed = g_profileOptionResCtorHook->call<void*>(self, params, data);
     if (constructed) {
         g_activeResolutionEntity.store(constructed, std::memory_order_release);
         RefreshTrackedScreenResArrowsSeh();
@@ -2131,12 +2138,12 @@ void __fastcall Hooked_ProfileOptionResOnEvent(void* self, const void* entityEve
     if (self) {
         g_activeResolutionEntity.store(self, std::memory_order_release);
     }
-    g_profileOptionResOnEventHook.call<void>(self, entityEvent);
+    g_profileOptionResOnEventHook->call<void>(self, entityEvent);
     RefreshTrackedScreenResArrowsSeh();
 }
 
 void __fastcall Hooked_ProfileOptionEnumSyncOutput(void* self) {
-    g_profileOptionEnumSyncOutHook.call<void>(self);
+    g_profileOptionEnumSyncOutHook->call<void>(self);
 
     if (!self) {
         return;
@@ -2158,7 +2165,7 @@ void __fastcall Hooked_ProfileOptionEnumSyncOutput(void* self) {
 }
 
 void __fastcall Hooked_SelectorWidgetOnInit(void* widget) {
-    g_selectorWidgetOnInitHook.call<void>(widget);
+    g_selectorWidgetOnInitHook->call<void>(widget);
     if (!widget) {
         return;
     }
@@ -2202,7 +2209,7 @@ void __fastcall Hooked_SliderWidgetOnInit(void* widget) {
             MasterVolumeToSliderNorm(Config::Get().masterVolume));
     }
 
-    g_sliderWidgetOnInitHook.call<void>(widget);
+    g_sliderWidgetOnInitHook->call<void>(widget);
 
     if (IsCustomMasterVolSliderWidgetSeh(widget)) {
         AcquireSRWLockExclusive(&g_uiLock);
@@ -2230,7 +2237,7 @@ bool __fastcall Hooked_SliderWidgetOnInput(void* widget, int action) {
     const bool isMasterVol = IsCustomMasterVolSliderWidgetSeh(widget);
     const bool isResScale  = !isMasterVol && IsCustomResScaleSliderWidgetSeh(widget);
     if (!isMasterVol && !isResScale) {
-        return g_sliderWidgetOnInputHook.call<bool>(widget, action);
+        return g_sliderWidgetOnInputHook->call<bool>(widget, action);
     }
 
     uintptr_t widgetData = 0;
@@ -2310,7 +2317,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
         (void)SafeReadU32(reinterpret_cast<uintptr_t>(entityEvent) + 0x08, rawEventId);
     }
 
-    g_profileOptionBoolOnEventHook.call<void>(self, entityEvent);
+    g_profileOptionBoolOnEventHook->call<void>(self, entityEvent);
 
     if (selfData == 0 || rawEventId == 0) {
         return;
@@ -2443,6 +2450,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             AcquireSRWLockExclusive(&g_uiLock);
             g_stagedDisplay.windowMode = shipped.windowMode; // Borderless
             g_stagedDisplay.vsyncOn = defaultVsync;
+            g_stagedDisplay.configVsync = shipped.vsync;
             g_stagedDisplay.resolutionScale = defaultScale;
             RebuildDisplayChoiceTablesLocked(shipped.maxFps, shipped.antiAliasing, refreshHz);
             ReleaseSRWLockExclusive(&g_uiLock);
@@ -4573,7 +4581,7 @@ template <typename FnPtr>
 bool TryInstallInlineHook(
     uintptr_t targetAddr,
     FnPtr detour,
-    SafetyHookInline& outHook,
+    ru::NoDestruct<SafetyHookInline>& outHook,
     const char* label,
     const uint8_t (&expectedProlog)[16]) {
     if (!mem::IsMemoryReadable(targetAddr, sizeof(expectedProlog))) {

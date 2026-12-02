@@ -565,11 +565,26 @@ const char* DescribeReason(GateFailReason reason) noexcept {
 // Module State (Main / UI Thread Owned, Atomic Guards for Cross-Thread Queries)
 // ============================================================================
 
-FnMainUpdate          g_origMainUpdate          = nullptr;
-FnGetSessionClockTime g_origGetSessionClockTime = nullptr;
-FnUpdateGraphVoices   g_origUpdateGraphVoices   = nullptr;
-std::atomic<bool>     g_installed{false};
-std::atomic<bool>     g_pausedByUs{false};
+std::atomic<FnMainUpdate>          g_origMainUpdate{nullptr};
+std::atomic<FnGetSessionClockTime> g_origGetSessionClockTime{nullptr};
+std::atomic<FnUpdateGraphVoices>   g_origUpdateGraphVoices{nullptr};
+std::atomic<bool>                  g_installed{false};
+std::atomic<bool>                  g_pausedByUs{false};
+std::atomic<uint32_t>              g_activeHookCalls{0};
+
+class ScopedHookCallGuard {
+public:
+    ScopedHookCallGuard() noexcept {
+        g_activeHookCalls.fetch_add(1U, std::memory_order_acq_rel);
+    }
+
+    ~ScopedHookCallGuard() noexcept {
+        g_activeHookCalls.fetch_sub(1U, std::memory_order_acq_rel);
+    }
+
+    ScopedHookCallGuard(const ScopedHookCallGuard&) = delete;
+    ScopedHookCallGuard& operator=(const ScopedHookCallGuard&) = delete;
+};
 
 // Virtual SessionClock pause-offset state (shared across Client & Server clock instances)
 struct SessionClockSlot {
@@ -1538,6 +1553,9 @@ bool ComputeNonPau0VoiceCmdSeh(
 }
 
 void __fastcall Hooked_UpdateGraphVoices(void* graphRunner) {
+    ScopedHookCallGuard hookGuard;
+    const FnUpdateGraphVoices orig = g_origUpdateGraphVoices.load(std::memory_order_acquire);
+
     GraphRunnerVoicesInfo preInfo{};
     SavedSpawnGate        savedGates[256]{};
     uint16_t              savedGateCount = 0;
@@ -1546,7 +1564,9 @@ void __fastcall Hooked_UpdateGraphVoices(void* graphRunner) {
         SuppressPausedNonPau0SpawnsSeh(preInfo, savedGates, savedGateCount);
     }
 
-    g_origUpdateGraphVoices(graphRunner);
+    if (orig != nullptr) {
+        orig(graphRunner);
+    }
 
     if (hadPreInfo && savedGateCount > 0u) {
         RestorePausedNonPau0SpawnsSeh(preInfo, savedGates, savedGateCount);
@@ -2598,19 +2618,14 @@ void ResetSessionClockOffset() noexcept {
     ReleaseSRWLockExclusive(&g_clockLock);
 }
 
-double __fastcall Hooked_GetSessionClockTime(void* clockPtr) {
-    const auto key = reinterpret_cast<uintptr_t>(clockPtr);
-    if (!IsValidUserPtr(key)) {
-        return 0.0;
-    }
-
+double GetSessionClockTimeLockedSeh(void* clockPtr, uintptr_t key, FnGetSessionClockTime orig) noexcept {
     double outVal = 0.0;
 
     // Serialize original call (pure lock-free QPC math on [clockPtr + 0xA0..0xB8]) together
     // with slot->lastRaw / virtual offset updates to eliminate data & preemption races.
     AcquireSRWLockExclusive(&g_clockLock);
     __try {
-        const double rawNow = g_origGetSessionClockTime(clockPtr);
+        const double rawNow = orig(clockPtr);
 
         double curTotalPausedSec = g_totalPausedSec;
         if (g_clockPaused) {
@@ -2691,6 +2706,21 @@ double __fastcall Hooked_GetSessionClockTime(void* clockPtr) {
     return outVal;
 }
 
+double __fastcall Hooked_GetSessionClockTime(void* clockPtr) {
+    ScopedHookCallGuard hookGuard;
+    const auto key = reinterpret_cast<uintptr_t>(clockPtr);
+    if (!IsValidUserPtr(key)) {
+        return 0.0;
+    }
+
+    const FnGetSessionClockTime orig = g_origGetSessionClockTime.load(std::memory_order_acquire);
+    if (!orig) {
+        return 0.0;
+    }
+
+    return GetSessionClockTimeLockedSeh(clockPtr, key, orig);
+}
+
 void EngagePause(void* mainPtr, const PauseGateSnapshot& snap) noexcept {
     OnSessionClockPaused();
     size_t audioExcludedCount = 0;
@@ -2723,6 +2753,9 @@ void DisengagePause(void* mainPtr, GateFailReason reason) noexcept {
 }
 
 bool __fastcall Hooked_MainUpdate(void* mainPtr) {
+    ScopedHookCallGuard hookGuard;
+    const FnMainUpdate orig = g_origMainUpdate.load(std::memory_order_acquire);
+
     PauseGateSnapshot snap{};
     const GateFailReason gate = EvaluatePauseEligibilitySeh(mainPtr, snap);
     const bool wantPause      = (gate == GateFailReason::Eligible);
@@ -2777,7 +2810,7 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
         ResetSessionClockOffset();
     }
 
-    return g_origMainUpdate(mainPtr);
+    return orig ? orig(mainPtr) : false;
 }
 
 } // namespace
@@ -2910,12 +2943,12 @@ void InstallSinglePlayerPauseFix() {
         log::Error("SinglePlayerPauseFix: MH_CreateHook(SessionClock::getTime) failed (%d).", static_cast<int>(createClockStatus));
         return;
     }
-    g_origGetSessionClockTime = reinterpret_cast<FnGetSessionClockTime>(origGetSessionClock);
+    g_origGetSessionClockTime.store(reinterpret_cast<FnGetSessionClockTime>(origGetSessionClock), std::memory_order_release);
 
     const MH_STATUS enableClockStatus = MH_EnableHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
     if (enableClockStatus != MH_OK) {
         MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
-        g_origGetSessionClockTime = nullptr;
+        g_origGetSessionClockTime.store(nullptr, std::memory_order_release);
         g_installed.store(false, std::memory_order_release);
         log::Error("SinglePlayerPauseFix: MH_EnableHook(SessionClock::getTime) failed (%d).", static_cast<int>(enableClockStatus));
         return;
@@ -2929,20 +2962,20 @@ void InstallSinglePlayerPauseFix() {
     if (createVoicesStatus != MH_OK) {
         MH_DisableHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
         MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
-        g_origGetSessionClockTime = nullptr;
+        g_origGetSessionClockTime.store(nullptr, std::memory_order_release);
         g_installed.store(false, std::memory_order_release);
         log::Error("SinglePlayerPauseFix: MH_CreateHook(UpdateGraphVoices) failed (%d).", static_cast<int>(createVoicesStatus));
         return;
     }
-    g_origUpdateGraphVoices = reinterpret_cast<FnUpdateGraphVoices>(origUpdateGraphVoices);
+    g_origUpdateGraphVoices.store(reinterpret_cast<FnUpdateGraphVoices>(origUpdateGraphVoices), std::memory_order_release);
 
     const MH_STATUS enableVoicesStatus = MH_EnableHook(reinterpret_cast<LPVOID>(kAddrUpdateGraphVoices));
     if (enableVoicesStatus != MH_OK) {
         MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrUpdateGraphVoices));
         MH_DisableHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
         MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
-        g_origUpdateGraphVoices   = nullptr;
-        g_origGetSessionClockTime = nullptr;
+        g_origUpdateGraphVoices.store(nullptr, std::memory_order_release);
+        g_origGetSessionClockTime.store(nullptr, std::memory_order_release);
         g_installed.store(false, std::memory_order_release);
         log::Error("SinglePlayerPauseFix: MH_EnableHook(UpdateGraphVoices) failed (%d).", static_cast<int>(enableVoicesStatus));
         return;
@@ -2958,14 +2991,14 @@ void InstallSinglePlayerPauseFix() {
         MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrUpdateGraphVoices));
         MH_DisableHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
         MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
-        g_origUpdateGraphVoices   = nullptr;
-        g_origGetSessionClockTime = nullptr;
+        g_origUpdateGraphVoices.store(nullptr, std::memory_order_release);
+        g_origGetSessionClockTime.store(nullptr, std::memory_order_release);
         g_installed.store(false, std::memory_order_release);
         log::Error("SinglePlayerPauseFix: MH_CreateHook(Main::update) failed (%d).", static_cast<int>(createStatus));
         return;
     }
 
-    g_origMainUpdate = reinterpret_cast<FnMainUpdate>(origMainUpdate);
+    g_origMainUpdate.store(reinterpret_cast<FnMainUpdate>(origMainUpdate), std::memory_order_release);
     const MH_STATUS enableStatus = MH_EnableHook(reinterpret_cast<LPVOID>(kAddrMainUpdate));
     if (enableStatus != MH_OK) {
         MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrMainUpdate));
@@ -2973,9 +3006,9 @@ void InstallSinglePlayerPauseFix() {
         MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrUpdateGraphVoices));
         MH_DisableHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
         MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
-        g_origMainUpdate          = nullptr;
-        g_origUpdateGraphVoices   = nullptr;
-        g_origGetSessionClockTime = nullptr;
+        g_origMainUpdate.store(nullptr, std::memory_order_release);
+        g_origUpdateGraphVoices.store(nullptr, std::memory_order_release);
+        g_origGetSessionClockTime.store(nullptr, std::memory_order_release);
         g_installed.store(false, std::memory_order_release);
         log::Error("SinglePlayerPauseFix: MH_EnableHook(Main::update) failed (%d).", static_cast<int>(enableStatus));
         return;
@@ -2995,16 +3028,29 @@ void ShutdownSinglePlayerPauseFix() {
     }
 
     MH_DisableHook(reinterpret_cast<LPVOID>(kAddrMainUpdate));
-    MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrMainUpdate));
-    g_origMainUpdate = nullptr;
-
     MH_DisableHook(reinterpret_cast<LPVOID>(kAddrUpdateGraphVoices));
-    MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrUpdateGraphVoices));
-    g_origUpdateGraphVoices = nullptr;
-
     MH_DisableHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
-    MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
-    g_origGetSessionClockTime = nullptr;
+
+    // Drain any in-flight hook calls before removing trampolines or nulling original pointers.
+    for (int i = 0; i < 50 && g_activeHookCalls.load(std::memory_order_acquire) != 0U; ++i) {
+        Sleep(1);
+    }
+
+    if (g_activeHookCalls.load(std::memory_order_acquire) == 0U) {
+        AcquireSRWLockExclusive(&g_clockLock);
+        g_origGetSessionClockTime.store(nullptr, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_clockLock);
+
+        g_origMainUpdate.store(nullptr, std::memory_order_release);
+        g_origUpdateGraphVoices.store(nullptr, std::memory_order_release);
+
+        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrMainUpdate));
+        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrUpdateGraphVoices));
+        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
+    } else {
+        log::Warn("SinglePlayerPauseFix: %u hook call(s) still active at shutdown; retaining trampolines.",
+                  g_activeHookCalls.load(std::memory_order_acquire));
+    }
 
     if (g_pausedByUs.load(std::memory_order_acquire) || g_audioPausedRoot) {
         uintptr_t mainAddr = 0;

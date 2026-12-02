@@ -4,6 +4,7 @@
 #include "core/Config.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/NoDestruct.h"
 #include "frostbite/Types.h"
 
 #include <windows.h>
@@ -202,18 +203,18 @@ EntityBusCacheEntry* GetThreadEntityBusCache(uintptr_t entityBusAddr) noexcept {
     return nullptr;
 }
 
-// Persistent mid-hooks kept alive for process lifetime.
-SafetyHookMid g_entityBusCreateHook{};
-SafetyHookMid g_fullEntityBusHelperHook{};
-SafetyHookMid g_fullEntityBusCtorHook{};
-SafetyHookMid g_entityFactoryCreateEntityHook{};
-SafetyHookMid g_baseRefObjCreateHook{};
-SafetyHookMid g_logicRefObjCreateHook{};
-SafetyHookMid g_worldPartRefObjCreateHook{};
-SafetyHookMid g_streamedLogicRefObjCreateHook{};
-SafetyHookMid g_streamedWorldPartRefObjCreateHook{};
-SafetyHookMid g_entityFactoryCreateHook{};
-SafetyHookMid g_fieldOverrideHook{};
+// Persistent mid-hooks kept alive for process lifetime (NoDestruct skips ExitProcess CRT teardown).
+ru::NoDestruct<SafetyHookMid> g_entityBusCreateHook{};
+ru::NoDestruct<SafetyHookMid> g_fullEntityBusHelperHook{};
+ru::NoDestruct<SafetyHookMid> g_fullEntityBusCtorHook{};
+ru::NoDestruct<SafetyHookMid> g_entityFactoryCreateEntityHook{};
+ru::NoDestruct<SafetyHookMid> g_baseRefObjCreateHook{};
+ru::NoDestruct<SafetyHookMid> g_logicRefObjCreateHook{};
+ru::NoDestruct<SafetyHookMid> g_worldPartRefObjCreateHook{};
+ru::NoDestruct<SafetyHookMid> g_streamedLogicRefObjCreateHook{};
+ru::NoDestruct<SafetyHookMid> g_streamedWorldPartRefObjCreateHook{};
+ru::NoDestruct<SafetyHookMid> g_entityFactoryCreateHook{};
+ru::NoDestruct<SafetyHookMid> g_fieldOverrideHook{};
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_hooksInstalled{false};
 SRWLOCK g_installHooksLock = SRWLOCK_INIT;
@@ -1251,7 +1252,7 @@ bool VerifyFunctionBeginAddress(uintptr_t targetAddr, const char* label) {
 void TryInstallMidHook(
     uintptr_t targetAddr,
     safetyhook::MidHookFn callback,
-    SafetyHookMid& outHook,
+    ru::NoDestruct<SafetyHookMid>& outHook,
     const char* label,
     const uint8_t* expectedProlog = nullptr,
     size_t expectedPrologLen = 0) {

@@ -542,7 +542,8 @@ bool InstallVerifiedMinHook(
     void* detour,
     void** outOrig,
     const char* label,
-    const uint8_t* expectedProlog16 = nullptr) {
+    const uint8_t* expectedProlog16 = nullptr,
+    uintptr_t expectedEnd = 0) {
     if (!ru::mem::IsMemoryReadable(targetAddr, 16)) {
         ru::log::Error("CameraInterpolation: %s (0x%llX) not readable.", label, static_cast<unsigned long long>(targetAddr));
         return false;
@@ -550,8 +551,9 @@ bool InstallVerifiedMinHook(
 
     DWORD64 imageBase = 0;
     RUNTIME_FUNCTION* rtFn = RtlLookupFunctionEntry(static_cast<DWORD64>(targetAddr), &imageBase, nullptr);
-    if (!rtFn || (static_cast<uintptr_t>(imageBase) + static_cast<uintptr_t>(rtFn->BeginAddress)) != targetAddr) {
-        ru::log::Error("CameraInterpolation: %s (0x%llX) .pdata BeginAddress mismatch.", label, static_cast<unsigned long long>(targetAddr));
+    if (!rtFn || (static_cast<uintptr_t>(imageBase) + static_cast<uintptr_t>(rtFn->BeginAddress)) != targetAddr ||
+        (expectedEnd != 0 && (static_cast<uintptr_t>(imageBase) + static_cast<uintptr_t>(rtFn->EndAddress)) != expectedEnd)) {
+        ru::log::Error("CameraInterpolation: %s (0x%llX) .pdata bounds mismatch.", label, static_cast<unsigned long long>(targetAddr));
         return false;
     }
 
@@ -561,8 +563,16 @@ bool InstallVerifiedMinHook(
     }
 
     void* const targetPtr = reinterpret_cast<void*>(targetAddr);
-    if (MH_CreateHook(targetPtr, detour, outOrig) != MH_OK || MH_EnableHook(targetPtr) != MH_OK) {
-        ru::log::Error("CameraInterpolation: failed to hook %s (0x%llX).", label, static_cast<unsigned long long>(targetAddr));
+    if (MH_CreateHook(targetPtr, detour, outOrig) != MH_OK) {
+        ru::log::Error("CameraInterpolation: MH_CreateHook failed for %s (0x%llX).", label, static_cast<unsigned long long>(targetAddr));
+        return false;
+    }
+    if (MH_EnableHook(targetPtr) != MH_OK) {
+        MH_RemoveHook(targetPtr);
+        if (outOrig) {
+            *outOrig = nullptr;
+        }
+        ru::log::Error("CameraInterpolation: MH_EnableHook failed for %s (0x%llX).", label, static_cast<unsigned long long>(targetAddr));
         return false;
     }
     return true;
@@ -585,35 +595,83 @@ void ApplyCameraInterpolation() {
         return;
     }
 
-    // Redirect CinebotCamera vtable slots:
+    // Verify all 5 CinebotCamera vtable slots before hooking or patching.
+    constexpr uintptr_t kExpectedVtOnEvent       = 0x1400F5C40ULL;
+    constexpr uintptr_t kExpectedVtDtor          = 0x1400F07C0ULL;
+    constexpr uintptr_t kExpectedVtPostSimUpdate = 0x140169F90ULL;
+    constexpr uintptr_t kExpectedVtOnActivate    = 0x1400F1510ULL;
+    constexpr uintptr_t kExpectedVtOnDeactivate  = 0x1400F5740ULL;
+
+    if (!ru::mem::IsMemoryReadable(kCinebotCameraVtOnEvent, (kCinebotCameraVtOnDeactivate - kCinebotCameraVtOnEvent) + sizeof(uintptr_t)) ||
+        *reinterpret_cast<const uintptr_t*>(kCinebotCameraVtOnEvent) != kExpectedVtOnEvent ||
+        *reinterpret_cast<const uintptr_t*>(kCinebotCameraVtDtor) != kExpectedVtDtor ||
+        *reinterpret_cast<const uintptr_t*>(kCinebotCameraVtPostSimUpdate) != kExpectedVtPostSimUpdate ||
+        *reinterpret_cast<const uintptr_t*>(kCinebotCameraVtOnActivate) != kExpectedVtOnActivate ||
+        *reinterpret_cast<const uintptr_t*>(kCinebotCameraVtOnDeactivate) != kExpectedVtOnDeactivate) {
+        ru::log::Error("CameraInterpolation: CinebotCamera vtable verification failed; skipping camera interpolation.");
+        return;
+    }
+
+    // Install all 3 CinebotCamera MinHooks BEFORE patching the 5 CinebotCamera vtable slots,
+    // rolling back cleanly if any MinHook fails.
+    const bool ctorOk = InstallVerifiedMinHook(
+        kAddrCinebotCameraCtor,
+        reinterpret_cast<void*>(&Hook_CinebotCamera_Ctor),
+        reinterpret_cast<void**>(&o_ctor),
+        "CinebotCamera::ctor",
+        nullptr,
+        0x1400EFAEDULL);
+    if (!ctorOk) {
+        return;
+    }
+
+    const bool postFrameOk = InstallVerifiedMinHook(
+        kAddrCinebotCameraPostFrameUpdate,
+        reinterpret_cast<void*>(&Hook_CinebotCamera_PostFrameUpdate),
+        reinterpret_cast<void**>(&o_postFrameUpdate),
+        "CinebotCamera::postFrameUpdate",
+        nullptr,
+        0x1400F7DFCULL);
+    if (!postFrameOk) {
+        MH_DisableHook(reinterpret_cast<void*>(kAddrCinebotCameraCtor));
+        MH_RemoveHook(reinterpret_cast<void*>(kAddrCinebotCameraCtor));
+        o_ctor = nullptr;
+        return;
+    }
+
+    const bool commitShotOk = InstallVerifiedMinHook(
+        kAddrCinebotCameraCommitShot,
+        reinterpret_cast<void*>(&Hook_CinebotCamera_CommitShot),
+        reinterpret_cast<void**>(&o_commitShot),
+        "CinebotCamera::commitShot",
+        nullptr,
+        0x1400F481CULL);
+    if (!commitShotOk) {
+        MH_DisableHook(reinterpret_cast<void*>(kAddrCinebotCameraPostFrameUpdate));
+        MH_RemoveHook(reinterpret_cast<void*>(kAddrCinebotCameraPostFrameUpdate));
+        MH_DisableHook(reinterpret_cast<void*>(kAddrCinebotCameraCtor));
+        MH_RemoveHook(reinterpret_cast<void*>(kAddrCinebotCameraCtor));
+        o_postFrameUpdate = nullptr;
+        o_ctor            = nullptr;
+        return;
+    }
+
+    // Pre-populate original vtable pointers and patch all 5 CinebotCamera vtable slots:
     //   vt[5]  onEvent       (0x1413E7948)
     //   vt[8]  dtor          (0x1413E7960)
     //   vt[37] postSimUpdate (0x1413E7A48)
     //   vt[43] onActivate    (0x1413E7A78)
     //   vt[44] onDeactivate  (0x1413E7A80)
+    o_cameraOnEvent = reinterpret_cast<CameraOnEventFn>(kExpectedVtOnEvent);
+    o_dtor          = reinterpret_cast<DtorFn>(kExpectedVtDtor);
+    o_onActivate    = reinterpret_cast<CameraActivateFn>(kExpectedVtOnActivate);
+    o_onDeactivate  = reinterpret_cast<CameraDeactivateFn>(kExpectedVtOnDeactivate);
+
     ru::mem::PatchVtableSlot(kCinebotCameraVtOnEvent, reinterpret_cast<void*>(&Hook_CinebotCamera_OnEvent), reinterpret_cast<void**>(&o_cameraOnEvent));
     ru::mem::PatchVtableSlot(kCinebotCameraVtDtor, reinterpret_cast<void*>(&Hook_CinebotCamera_Dtor), reinterpret_cast<void**>(&o_dtor));
     ru::mem::PatchVtableSlot(kCinebotCameraVtPostSimUpdate, reinterpret_cast<void*>(&Hook_CinebotCamera_PostSimUpdate));
     ru::mem::PatchVtableSlot(kCinebotCameraVtOnActivate, reinterpret_cast<void*>(&Hook_CinebotCamera_OnActivate), reinterpret_cast<void**>(&o_onActivate));
     ru::mem::PatchVtableSlot(kCinebotCameraVtOnDeactivate, reinterpret_cast<void*>(&Hook_CinebotCamera_OnDeactivate), reinterpret_cast<void**>(&o_onDeactivate));
-
-    InstallVerifiedMinHook(
-        kAddrCinebotCameraCtor,
-        reinterpret_cast<void*>(&Hook_CinebotCamera_Ctor),
-        reinterpret_cast<void**>(&o_ctor),
-        "CinebotCamera::ctor");
-
-    InstallVerifiedMinHook(
-        kAddrCinebotCameraPostFrameUpdate,
-        reinterpret_cast<void*>(&Hook_CinebotCamera_PostFrameUpdate),
-        reinterpret_cast<void**>(&o_postFrameUpdate),
-        "CinebotCamera::postFrameUpdate");
-
-    InstallVerifiedMinHook(
-        kAddrCinebotCameraCommitShot,
-        reinterpret_cast<void*>(&Hook_CinebotCamera_CommitShot),
-        reinterpret_cast<void**>(&o_commitShot),
-        "CinebotCamera::commitShot");
 
     ru::log::Info("CameraInterpolation installed (Cinebot SideTable + Hideout camera state fix active).");
 }

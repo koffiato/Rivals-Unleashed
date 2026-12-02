@@ -70,6 +70,14 @@ const char* GetBuildTargetName() {
 }
 
 void InitializeAllSubsystems() {
+    // Pin our module for the lifetime of the process so COM CoFreeUnusedLibraries or
+    // external FreeLibrary calls cannot unmap active detours, vtable patches, or cloned strings.
+    HMODULE pinnedMod = nullptr;
+    GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        reinterpret_cast<LPCWSTR>(&InitializeAllSubsystems),
+        &pinnedMod);
+
     const MH_STATUS mhStatus = MH_Initialize();
     if (mhStatus == MH_OK || mhStatus == MH_ERROR_ALREADY_INITIALIZED) {
         g_minHookInitialized.store(mhStatus == MH_OK, std::memory_order_release);
@@ -118,8 +126,11 @@ void InitializeAllSubsystems() {
     if (cfg.enableVehicleAndCamera) {
         interp::ApplyVehicleInterpolation();
         interp::ApplyWheelAndFxInterpolation();
-        interp::ApplyCameraInterpolation();
     }
+
+    // Always invoke ApplyCameraInterpolation so the Hideout camera reset fix is armed
+    // even when EnableVehicleAndCamera=0 (camera interpolation itself checks the flag).
+    interp::ApplyCameraInterpolation();
 
     if (cfg.enableVehicleAndCamera || cfg.fixDriverAnimation) {
         interp::ApplyDriverAndAeroInterpolation();
@@ -129,7 +140,7 @@ void InitializeAllSubsystems() {
         interp::ApplyHelicopterInterpolation();
     }
 
-    if (cfg.enableUIAndHud) {
+    if (cfg.enableVehicleAndCamera || cfg.enableUIAndHud) {
         interp::ApplyUIAndWorldInterpolation();
         interp::ApplyWeaponInterpolation();
     }
@@ -190,7 +201,7 @@ void OnProcessAttach(HINSTANCE hinstDLL) {
 
     const Config& cfg = Config::Get();
     log::Init(exeDir / L"RivalsUnleashed.log", cfg.debugLog);
-    log::Info("Rivals-Unleashed v1.3.0 attached via %s (PID=%lu)", GetBuildTargetName(), GetCurrentProcessId());
+    log::Info("Rivals-Unleashed v1.4.0 attached via %s (PID=%lu)", GetBuildTargetName(), GetCurrentProcessId());
     if (iniFound) {
         log::Info("Loaded configuration from %s", iniPath.string().c_str());
     } else {
@@ -215,10 +226,12 @@ void OnProcessDetach(LPVOID lpvReserved) {
         return;
     }
 
+    input::ShutdownImpulseTriggerSupport();
     interp::ShutdownHelicopterInterpolation();
     audio::ShutdownHeadphoneBinauralFix();
     display::ShutdownSmaaT2xFix();
     gameplay::ShutdownSinglePlayerPauseFix();
+    pathfinding::ShutdownPathfindingFix();
     diag::ShutdownHangDebugger();
 
     if (g_minHookInitialized.exchange(false, std::memory_order_acq_rel)) {

@@ -4,6 +4,7 @@
 #include "core/Config.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/NoDestruct.h"
 #include "frostbite/Types.h"
 
 #include <windows.h>
@@ -23,6 +24,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace ru::engine {
@@ -77,6 +79,15 @@ constexpr uintptr_t kAddrConsoleFlushCommandsEnd       = 0x140141EE2ULL;
 //   a scaled RSSetViewports (0x14060A25F) against an unscaled RenderTarget & cb2[1] screenSize (0x140609A90).
 constexpr uintptr_t kAddrRacingFeaturesDrawArOverlays    = 0x1406A3980ULL;
 constexpr uintptr_t kAddrRacingFeaturesDrawArOverlaysEnd = 0x1406A39F6ULL;
+
+// Verified RenderView jitter & matrix refresh routines for post-SMAA-T2x AR overlay de-jitter:
+// - 0x1405AF660: RenderView::setJitterOffset (37-byte leaf: writes float2 [rcx+0x40], sets [rcx+0x90] |= 9)
+// - 0x1405B22C0..0x1405B278E: RenderView::updateMatrices (rebuilds projection/viewProj matrices from [rcx+0x40])
+constexpr uintptr_t kAddrRenderViewSetJitterOffset       = 0x1405AF660ULL;
+constexpr uintptr_t kAddrRenderViewUpdateMatrices        = 0x1405B22C0ULL;
+constexpr uintptr_t kAddrRenderViewUpdateMatricesEnd     = 0x1405B278EULL;
+constexpr size_t    kOffRenderViewJitterOffset           = 0x40ULL;
+constexpr size_t    kOffRenderViewDirtyFlags             = 0x90ULL;
 
 // Verified VisualTerrain / TerrainTextureTree addresses in NFS14.exe v1.4.0.0 x64:
 // - 0x14063F829 (6B `2B B3 50 02 00 00` = `sub esi, [rbx+0x250]`), mid-hook @ 0x14063F82F
@@ -276,6 +287,8 @@ using FnSettingsManagerApply          = void(__fastcall*)(void* settingsMgr);
 using FnConsoleFlushCommands          = void(__fastcall*)();
 using FnRenderContextGetViewport      = const FrostbiteShaderViewport*(__fastcall*)(void* renderCtx);
 using FnRacingFeaturesDrawArOverlays  = void(__fastcall*)(void* self, void* renderCtx, uint32_t viewIndex, void* renderView, void* depthTexture);
+using FnRenderViewSetJitterOffset     = void(__fastcall*)(void* renderView, const float* jitterXY);
+using FnRenderViewUpdateMatrices      = void(__fastcall*)(void* renderView);
 
 SRWLOCK g_iatHookLock = SRWLOCK_INIT;
 FnGetMainArgs g_origGetMainArgs         = nullptr;
@@ -290,11 +303,14 @@ void (*g_onEngineReadyCallback)() = nullptr;
 std::once_flag g_engineReadyOnce;
 std::atomic<bool> g_engineReadyFired{false};
 
-SafetyHookMid g_executionContextHook{};
-SafetyHookMid g_terrainVtRetire1Hook{};
-SafetyHookMid g_terrainVtRetire2Hook{};
-SafetyHookMid g_visualTerrainApplyHook{};
-SafetyHookMid g_hpSpawnerEmptyCopHook{};
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
+
+ru::NoDestruct<SafetyHookMid> g_executionContextHook{};
+ru::NoDestruct<SafetyHookMid> g_terrainVtRetire1Hook{};
+ru::NoDestruct<SafetyHookMid> g_terrainVtRetire2Hook{};
+ru::NoDestruct<SafetyHookMid> g_visualTerrainApplyHook{};
+ru::NoDestruct<SafetyHookMid> g_hpSpawnerEmptyCopHook{};
 FnEntityEvent g_origClientPresenceEvent                     = nullptr;
 FnSpawnerOnAiSpawnFailed g_origSpawnerOnAiSpawnFailed       = nullptr;
 FnSpawnerOnAiSpawnSucceeded g_origSpawnerOnAiSpawnSucceeded = nullptr;
@@ -306,6 +322,8 @@ FnLuaOptionSetFlush g_origLuaOptionSetFlush                           = nullptr;
 FnSettingsManagerApply g_origSettingsManagerApply                     = nullptr;
 FnConsoleFlushCommands g_origConsoleFlushCommands                     = nullptr;
 FnRacingFeaturesDrawArOverlays g_origRacingFeaturesDrawArOverlays     = nullptr;
+std::atomic<bool> g_canCallRenderViewUpdateMatrices{false};
+std::atomic<bool> g_canCallRenderViewSetJitterOffset{false};
 alignas(16) float g_lastHpFallbackStartPos[4]               = {0.0f, 0.0f, 0.0f, 0.0f};
 
 std::vector<std::string> g_persistedArgStrings;
@@ -2537,7 +2555,7 @@ void InstallHotPursuitLauncherFixHook() {
                 --patchedCount;
                 mem::PatchVtableSlot(specs[patchedCount].slotAddr, *specs[patchedCount].origOut, nullptr);
             }
-            g_hpSpawnerEmptyCopHook.reset();
+            g_hpSpawnerEmptyCopHook->reset();
             return;
         }
     }
@@ -2704,6 +2722,73 @@ void SyncRacingFeaturesOverlayViewportSeh(void* racingFeatures, void* renderCtx)
     }
 }
 
+struct SavedArOverlayJitter {
+    bool  modified;
+    float x;
+    float y;
+};
+
+void ClearArOverlayJitterSeh(void* renderView, SavedArOverlayJitter* outSaved) noexcept {
+    outSaved->modified = false;
+    outSaved->x        = 0.0f;
+    outSaved->y        = 0.0f;
+
+    if (!g_canCallRenderViewUpdateMatrices.load(std::memory_order_acquire)) {
+        return;
+    }
+    const auto rvAddr = reinterpret_cast<uintptr_t>(renderView);
+    if (rvAddr < 0x10000ULL || rvAddr > 0x00007FFFFFFEFFFFULL) {
+        return;
+    }
+
+    __try {
+        const float savedX = *reinterpret_cast<const float*>(rvAddr + kOffRenderViewJitterOffset);
+        const float savedY = *reinterpret_cast<const float*>(rvAddr + kOffRenderViewJitterOffset + sizeof(float));
+        if (savedX == 0.0f && savedY == 0.0f) {
+            return;
+        }
+
+        outSaved->x = savedX;
+        outSaved->y = savedY;
+
+        const float zeroJitter[2] = {0.0f, 0.0f};
+        if (g_canCallRenderViewSetJitterOffset.load(std::memory_order_acquire)) {
+            reinterpret_cast<FnRenderViewSetJitterOffset>(kAddrRenderViewSetJitterOffset)(renderView, zeroJitter);
+        } else {
+            *reinterpret_cast<float*>(rvAddr + kOffRenderViewJitterOffset)                 = 0.0f;
+            *reinterpret_cast<float*>(rvAddr + kOffRenderViewJitterOffset + sizeof(float)) = 0.0f;
+            *reinterpret_cast<uint32_t*>(rvAddr + kOffRenderViewDirtyFlags) |= 9U;
+        }
+        reinterpret_cast<FnRenderViewUpdateMatrices>(kAddrRenderViewUpdateMatrices)(renderView);
+        outSaved->modified = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void RestoreArOverlayJitterSeh(void* renderView, const SavedArOverlayJitter* saved) noexcept {
+    if (!saved || !saved->modified ||
+        !g_canCallRenderViewUpdateMatrices.load(std::memory_order_acquire)) {
+        return;
+    }
+    const auto rvAddr = reinterpret_cast<uintptr_t>(renderView);
+    if (rvAddr < 0x10000ULL || rvAddr > 0x00007FFFFFFEFFFFULL) {
+        return;
+    }
+
+    __try {
+        const float origJitter[2] = {saved->x, saved->y};
+        if (g_canCallRenderViewSetJitterOffset.load(std::memory_order_acquire)) {
+            reinterpret_cast<FnRenderViewSetJitterOffset>(kAddrRenderViewSetJitterOffset)(renderView, origJitter);
+        } else {
+            *reinterpret_cast<float*>(rvAddr + kOffRenderViewJitterOffset)                 = saved->x;
+            *reinterpret_cast<float*>(rvAddr + kOffRenderViewJitterOffset + sizeof(float)) = saved->y;
+            *reinterpret_cast<uint32_t*>(rvAddr + kOffRenderViewDirtyFlags) |= 9U;
+        }
+        reinterpret_cast<FnRenderViewUpdateMatrices>(kAddrRenderViewUpdateMatrices)(renderView);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 void __fastcall Hooked_RacingFeaturesDrawArOverlays(
     void* self,
     void* renderCtx,
@@ -2711,8 +2796,17 @@ void __fastcall Hooked_RacingFeaturesDrawArOverlays(
     void* renderView,
     void* depthTexture) {
     SyncRacingFeaturesOverlayViewportSeh(self, renderCtx);
+
+    // RacingFeatures::drawAROverlays runs after SMAA T2x temporal resolve onto the final
+    // output RT, while currView still carries WorldRenderer::setupViews's sub-pixel jitter.
+    // Temporarily clear jitterOffset & refresh projection matrices so 3D AR overlays stay rock-solid.
+    SavedArOverlayJitter savedJitter{false, 0.0f, 0.0f};
+    ClearArOverlayJitterSeh(renderView, &savedJitter);
     if (g_origRacingFeaturesDrawArOverlays) {
         g_origRacingFeaturesDrawArOverlays(self, renderCtx, viewIndex, renderView, depthTexture);
+    }
+    if (savedJitter.modified) {
+        RestoreArOverlayJitterSeh(renderView, &savedJitter);
     }
 }
 
@@ -2727,6 +2821,44 @@ void InstallRacingFeaturesOverlayViewportHook() {
                   static_cast<int>(mhInit));
         return;
     }
+
+    // Verified 16-byte prologue of RenderView::updateMatrices (0x1405B22C0..0x1405B278E, matching SmaaT2xFix.cpp):
+    static constexpr uint8_t kSigRenderViewUpdateMatrices[16] = {
+        0x48, 0x8B, 0xC4,                         // mov rax, rsp
+        0x53,                                     // push rbx
+        0x48, 0x81, 0xEC, 0x30, 0x01, 0x00, 0x00, // sub rsp, 0x130
+        0x0F, 0x29, 0x70, 0xE8,                   // movaps [rax-0x18], xmm6
+        0x0F,                                     // movaps [rax-0x28], xmm7 (prefix)
+    };
+    const bool okUpdateMatrices =
+        VerifyPdataFunctionBounds(kAddrRenderViewUpdateMatrices, kAddrRenderViewUpdateMatricesEnd) &&
+        mem::IsMemoryReadable(kAddrRenderViewUpdateMatrices, sizeof(kSigRenderViewUpdateMatrices)) &&
+        std::memcmp(
+            reinterpret_cast<const void*>(kAddrRenderViewUpdateMatrices),
+            kSigRenderViewUpdateMatrices,
+            sizeof(kSigRenderViewUpdateMatrices)) == 0;
+    g_canCallRenderViewUpdateMatrices.store(okUpdateMatrices, std::memory_order_release);
+
+    // Verified 37-byte leaf body of RenderView::setJitterOffset (0x1405AF660..0x1405AF685):
+    static constexpr uint8_t kSigRenderViewSetJitterOffset[37] = {
+        0xF3, 0x0F, 0x10, 0x02,                   // movss xmm0, [rdx]
+        0x0F, 0x2E, 0x41, 0x40,                   // ucomiss xmm0, [rcx+0x40]
+        0x75, 0x0B,                               // jne +0x0B
+        0xF3, 0x0F, 0x10, 0x42, 0x04,             // movss xmm0, [rdx+0x04]
+        0x0F, 0x2E, 0x41, 0x44,                   // ucomiss xmm0, [rcx+0x44]
+        0x74, 0x0E,                               // je +0x0E
+        0x48, 0x8B, 0x02,                         // mov rax, [rdx]
+        0x83, 0x89, 0x90, 0x00, 0x00, 0x00, 0x09, // or dword ptr [rcx+0x90], 9
+        0x48, 0x89, 0x41, 0x40,                   // mov [rcx+0x40], rax
+        0xF3, 0xC3,                               // repz ret
+    };
+    const bool okSetJitterOffset =
+        mem::IsMemoryReadable(kAddrRenderViewSetJitterOffset, sizeof(kSigRenderViewSetJitterOffset)) &&
+        std::memcmp(
+            reinterpret_cast<const void*>(kAddrRenderViewSetJitterOffset),
+            kSigRenderViewSetJitterOffset,
+            sizeof(kSigRenderViewSetJitterOffset)) == 0;
+    g_canCallRenderViewSetJitterOffset.store(okSetJitterOffset, std::memory_order_release);
 
     // Verified 20-byte prologue at 0x1406A3980..0x1406A3994:
     //   48 89 5C 24 08  mov [rsp+0x08], rbx
@@ -2761,9 +2893,12 @@ void InstallRacingFeaturesOverlayViewportHook() {
         return;
     }
 
-    log::Info("ResolutionScaleFix: armed RacingFeatures::drawAROverlays viewport sync hook @ 0x%llX..0x%llX.",
-              static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlays),
-              static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlaysEnd));
+    log::Info(
+        "ResolutionScaleFix: armed RacingFeatures::drawAROverlays viewport sync & AR de-jitter hook @ 0x%llX..0x%llX (updateMatrices=%d, setJitterOffset=%d).",
+        static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlays),
+        static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlaysEnd),
+        okUpdateMatrices ? 1 : 0,
+        okSetJitterOffset ? 1 : 0);
 }
 
 } // namespace
