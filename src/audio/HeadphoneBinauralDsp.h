@@ -16,12 +16,15 @@ namespace RivalsAudio {
 //     KU100, native 48 kHz, Apache 2.0 via OpenAL Soft) at +/-45, 0, +/-110,
 //     +/-150 deg (matching Unbound BM[6] + Rivals IrReverb/WallTracker front
 //     stage), calibrated to EA Rivals' exact MODE_STEREO headroom (-7.48 dB avg).
-//   - Exact flat -6.02 dB (0.5000f) delta impulse on Center (ch1, 0 deg).
+//   - Center (ch1, 0 deg): 1400 Hz LR4 phase-matched all-pass (-6.02 dB /
+//     0.5000f, 0.000 dB flat magnitude, 0 ms ITD), phase-aligned with FL/FR
+//     through the crossover so C + FL/FR panning has zero midrange cancellation.
 //   - 1400 Hz 4th-order Linkwitz-Riley (LR4) split-band crossover: applies
 //     per-ear ITD pre-delay ONLY to the < 1400 Hz low band; feeds the > 1400 Hz
 //     high band directly into the HRIR FIR with zero ITD pre-delay.
-//   - Clean HRTF bypass for LFE (ch7 in 8ch, ch5 in 6ch) folded at -9.03 dB
-//     (0.3536f) into both outL and outR.
+//   - LFE (ch7 in 8ch, ch5 in 6ch): bypasses HRTF FIR and routes through the
+//     same 1400 Hz LR4 phase-matched all-pass (-9.03 dB / 0.3536f, 0.000 dB
+//     flat) into both outL and outR for constructive low-end summing.
 //   - Subtle 4-tap low-passed (4 kHz) decorrelated early-reflection externalizer
 //     on surround channels (RL/RR/FRL/FRR) with zero feedback / zero ringing.
 //   - Zero-latency stereo-linked peak-envelope limiter (0.92 ceiling, 60 ms
@@ -96,11 +99,15 @@ private:
         double z2 = 0.0;
     };
 
-    struct SpeakerState {
+    struct Lr4AllPassState {
         BiquadState lp1;
         BiquadState lp2;
         BiquadState hp1;
         BiquadState hp2;
+    };
+
+    struct SpeakerState {
+        Lr4AllPassState lr4;
 
         float itdBuf[kItdBufSize] = {};
         int   itdWriteIdx         = 0;
@@ -124,7 +131,9 @@ private:
 
     std::atomic<bool> resetRequested_{false};
 
-    SpeakerState speakers_[kNumSpatialSpeakers];
+    SpeakerState    speakers_[kNumSpatialSpeakers];
+    Lr4AllPassState centerLr4_;
+    Lr4AllPassState lfeLr4_;
 
     // Surround early-reflection externalizer state.
     float erBufL_[kErBufSize] = {};
