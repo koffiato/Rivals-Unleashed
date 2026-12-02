@@ -249,7 +249,6 @@ Config SanitizeConfig(Config cfg) noexcept {
     if (wm < static_cast<int>(WindowMode::Windowed) || wm > static_cast<int>(WindowMode::Fullscreen)) {
         cfg.windowMode = WindowMode::Borderless;
     }
-    cfg.borderlessFullscreen = (cfg.windowMode == WindowMode::Borderless);
 
     const int aa = static_cast<int>(cfg.antiAliasing);
     if (aa < static_cast<int>(AntiAliasingMode::None) || aa > static_cast<int>(AntiAliasingMode::SMAA)) {
@@ -450,7 +449,8 @@ bool Config::Load(const std::filesystem::path& iniPath) {
     std::string line;
     bool firstLine = true;
     bool sawWindowMode = false;
-    bool sawBorderlessFullscreen = false;
+    bool sawLegacyBorderlessKey = false;
+    bool legacyBorderlessVal = true;
 
     while (std::getline(file, line)) {
         if (firstLine) {
@@ -601,8 +601,9 @@ bool Config::Load(const std::filesystem::path& iniPath) {
 
         if (section == "displayandinput" || section.empty()) {
             if (key == "borderlessfullscreen") {
-                loaded.borderlessFullscreen = ParseBool(val, loaded.borderlessFullscreen);
-                sawBorderlessFullscreen = true;
+                // Legacy key migration only; WindowMode is the single source of truth.
+                legacyBorderlessVal = ParseBool(val, legacyBorderlessVal);
+                sawLegacyBorderlessKey = true;
                 continue;
             }
             if (key == "fixhighdpiscaling") {
@@ -654,8 +655,8 @@ bool Config::Load(const std::filesystem::path& iniPath) {
         }
     }
 
-    if (!sawWindowMode && sawBorderlessFullscreen) {
-        loaded.windowMode = loaded.borderlessFullscreen
+    if (!sawWindowMode && sawLegacyBorderlessKey) {
+        loaded.windowMode = legacyBorderlessVal
                                 ? WindowMode::Borderless
                                 : WindowMode::Fullscreen;
     }
@@ -698,7 +699,6 @@ bool Config::Save() {
     const std::string valMaxFps          = std::to_string(snap.maxFps);
     const std::string valVsync           = std::to_string(snap.vsync);
     const std::string valWindowMode      = FormatWindowModeValue(snap.windowMode);
-    const std::string valBorderless      = FormatBoolValue(snap.borderlessFullscreen);
     const std::string valAntiAliasing    = FormatAntiAliasingValue(snap.antiAliasing);
     const std::string valResolutionScale = std::to_string(snap.resolutionScale);
     const std::string valMasterVolume    = std::to_string(snap.masterVolume);
@@ -763,7 +763,6 @@ bool Config::Save() {
     bool updatedMaxFps          = false;
     bool updatedVsync           = false;
     bool updatedWindowMode      = false;
-    bool updatedBorderless      = false;
     bool updatedAntiAliasing    = false;
     bool updatedResolutionScale = false;
     bool updatedMasterVolume    = false;
@@ -773,72 +772,76 @@ bool Config::Save() {
     bool updatedSinglePlayerPause = false;
     bool hasGraphicsSection       = false;
 
+    size_t writeIdx = 0;
     std::string section;
-    for (std::string& line : lines) {
+    for (size_t readIdx = 0; readIdx < lines.size(); ++readIdx) {
+        std::string& line = lines[readIdx];
+        bool dropLine = false;
         const std::string cleaned = StripInlineComment(line);
-        if (cleaned.empty()) {
-            continue;
-        }
-        if (cleaned.front() == '[' && cleaned.back() == ']') {
-            section = ToLowerAscii(Trim(std::string_view(cleaned).substr(1, cleaned.size() - 2)));
-            if (section == "graphics") {
-                hasGraphicsSection = true;
+        if (!cleaned.empty()) {
+            if (cleaned.front() == '[' && cleaned.back() == ']') {
+                section = ToLowerAscii(Trim(std::string_view(cleaned).substr(1, cleaned.size() - 2)));
+                if (section == "graphics") {
+                    hasGraphicsSection = true;
+                }
+            } else if (const size_t eqPos = cleaned.find('='); eqPos != std::string::npos) {
+                const std::string rawKey = Trim(std::string_view(cleaned).substr(0, eqPos));
+                const std::string key    = ToLowerAscii(rawKey);
+                const bool isDisplayGraphicsOrFramerate =
+                    (section == "displayandinput" || section == "graphics" ||
+                     section == "framerate" || section.empty());
+
+                if ((section == "framerate" || section.empty()) && key == "maxfps") {
+                    line = ReplaceKeyLineValue(line, "MaxFps", valMaxFps);
+                    updatedMaxFps = true;
+                } else if ((section == "framerate" || section.empty()) && key == "vsync") {
+                    line = ReplaceKeyLineValue(line, "VSync", valVsync);
+                    updatedVsync = true;
+                } else if (isDisplayGraphicsOrFramerate && key == "windowmode") {
+                    line = ReplaceKeyLineValue(line, "WindowMode", valWindowMode);
+                    updatedWindowMode = true;
+                } else if ((section == "displayandinput" || section.empty()) && key == "borderlessfullscreen") {
+                    // Strip obsolete legacy BorderlessFullscreen key; WindowMode is the single source of truth.
+                    dropLine = true;
+                } else if (isDisplayGraphicsOrFramerate &&
+                           (key == "antialiasing" || key == "antialiasingpost" || key == "postprocessaa")) {
+                    line = ReplaceKeyLineValue(line, "AntiAliasing", valAntiAliasing);
+                    updatedAntiAliasing = true;
+                } else if (isDisplayGraphicsOrFramerate &&
+                           (key == "resolutionscale" || key == "renderscale")) {
+                    line = ReplaceKeyLineValue(line, "ResolutionScale", valResolutionScale);
+                    updatedResolutionScale = true;
+                } else if ((section == "displayandinput" || section.empty()) &&
+                           (key == "enableimpulsetriggers" || key == "impulsetriggers")) {
+                    line = ReplaceKeyLineValue(line, "EnableImpulseTriggers", valImpulseTriggers);
+                    updatedImpulseTriggers = true;
+                } else if ((section == "audio" || section.empty()) &&
+                           (key == "mastervolume" || key == "volume")) {
+                    line = ReplaceKeyLineValue(line, "MasterVolume", valMasterVolume);
+                    updatedMasterVolume = true;
+                } else if ((section == "audio" || section.empty()) &&
+                           (key == "speakers" || key == "speakermode" || key == "audiomix")) {
+                    line = ReplaceKeyLineValue(line, "Speakers", valSpeakers);
+                    updatedSpeakers = true;
+                } else if ((section == "gameplay" || section.empty()) && key == "skipintro") {
+                    line = ReplaceKeyLineValue(line, "SkipIntro", valSkipIntro);
+                    updatedSkipIntro = true;
+                } else if ((section == "gameplay" || section.empty()) &&
+                           (key == "singleplayerpause" || key == "pauseinsingleplayer")) {
+                    line = ReplaceKeyLineValue(line, "SinglePlayerPause", valSinglePlayerPause);
+                    updatedSinglePlayerPause = true;
+                }
             }
-            continue;
         }
 
-        const size_t eqPos = cleaned.find('=');
-        if (eqPos == std::string::npos) {
-            continue;
-        }
-
-        const std::string rawKey = Trim(std::string_view(cleaned).substr(0, eqPos));
-        const std::string key    = ToLowerAscii(rawKey);
-        const bool isDisplayGraphicsOrFramerate =
-            (section == "displayandinput" || section == "graphics" ||
-             section == "framerate" || section.empty());
-
-        if ((section == "framerate" || section.empty()) && key == "maxfps") {
-            line = ReplaceKeyLineValue(line, "MaxFps", valMaxFps);
-            updatedMaxFps = true;
-        } else if ((section == "framerate" || section.empty()) && key == "vsync") {
-            line = ReplaceKeyLineValue(line, "VSync", valVsync);
-            updatedVsync = true;
-        } else if (isDisplayGraphicsOrFramerate && key == "windowmode") {
-            line = ReplaceKeyLineValue(line, "WindowMode", valWindowMode);
-            updatedWindowMode = true;
-        } else if ((section == "displayandinput" || section.empty()) && key == "borderlessfullscreen") {
-            line = ReplaceKeyLineValue(line, "BorderlessFullscreen", valBorderless);
-            updatedBorderless = true;
-        } else if (isDisplayGraphicsOrFramerate &&
-                   (key == "antialiasing" || key == "antialiasingpost" || key == "postprocessaa")) {
-            line = ReplaceKeyLineValue(line, "AntiAliasing", valAntiAliasing);
-            updatedAntiAliasing = true;
-        } else if (isDisplayGraphicsOrFramerate &&
-                   (key == "resolutionscale" || key == "renderscale")) {
-            line = ReplaceKeyLineValue(line, "ResolutionScale", valResolutionScale);
-            updatedResolutionScale = true;
-        } else if ((section == "displayandinput" || section.empty()) &&
-                   (key == "enableimpulsetriggers" || key == "impulsetriggers")) {
-            line = ReplaceKeyLineValue(line, "EnableImpulseTriggers", valImpulseTriggers);
-            updatedImpulseTriggers = true;
-        } else if ((section == "audio" || section.empty()) &&
-                   (key == "mastervolume" || key == "volume")) {
-            line = ReplaceKeyLineValue(line, "MasterVolume", valMasterVolume);
-            updatedMasterVolume = true;
-        } else if ((section == "audio" || section.empty()) &&
-                   (key == "speakers" || key == "speakermode" || key == "audiomix")) {
-            line = ReplaceKeyLineValue(line, "Speakers", valSpeakers);
-            updatedSpeakers = true;
-        } else if ((section == "gameplay" || section.empty()) && key == "skipintro") {
-            line = ReplaceKeyLineValue(line, "SkipIntro", valSkipIntro);
-            updatedSkipIntro = true;
-        } else if ((section == "gameplay" || section.empty()) &&
-                   (key == "singleplayerpause" || key == "pauseinsingleplayer")) {
-            line = ReplaceKeyLineValue(line, "SinglePlayerPause", valSinglePlayerPause);
-            updatedSinglePlayerPause = true;
+        if (!dropLine) {
+            if (writeIdx != readIdx) {
+                lines[writeIdx] = std::move(line);
+            }
+            ++writeIdx;
         }
     }
+    lines.resize(writeIdx);
 
     auto insertUnderSection = [&](std::string_view sectionTitle,
                                   std::string_view sectionLower,
@@ -890,9 +893,6 @@ bool Config::Save() {
     }
     if (!updatedWindowMode) {
         insertUnderSection("DisplayAndInput", "displayandinput", "WindowMode = " + valWindowMode);
-    }
-    if (!updatedBorderless) {
-        insertUnderSection("DisplayAndInput", "displayandinput", "BorderlessFullscreen = " + valBorderless);
     }
     if (!updatedAntiAliasing) {
         if (hasGraphicsSection) {

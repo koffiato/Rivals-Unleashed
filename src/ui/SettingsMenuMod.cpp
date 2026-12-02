@@ -1731,7 +1731,6 @@ void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApp
 
     Config cfg = prevCfg;
     cfg.windowMode = state.windowMode;
-    cfg.borderlessFullscreen = (state.windowMode == WindowMode::Borderless);
     cfg.vsync = targetVsync;
     cfg.maxFps = state.maxFps;
     cfg.resolutionScale = ClampResolutionScaleStep(state.resolutionScale);

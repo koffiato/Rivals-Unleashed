@@ -1306,8 +1306,8 @@ void InstallDisplayAndInputHooks() {
         ApplyDpiFixInternal(true);
     }
 
-    // Always hook DXGI factory creation so IDXGISwapChain::Present enforces VSync and
-    // SettingsManager sync even when BorderlessFullscreen is disabled.
+    // Always hook DXGI factory creation so IDXGISwapChain::Present enforces VSync,
+    // SettingsManager sync, and live WindowMode switching regardless of startup mode.
     {
         void* target0 = nullptr;
         if (MH_CreateHookApiEx(

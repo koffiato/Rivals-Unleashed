@@ -79,7 +79,7 @@ void InitializeAllSubsystems() {
 
     const Config& cfg = Config::Get();
     log::Info(
-        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Binaural=%d, Borderless=%d, WinMode=%d, AA=%d, ResScale=%d, HighDPI=%d, Keyboard=%d, ImpulseTriggers=%d, SkipPopups=%d, SkipIntro=%d, SkippableIntro=%d, FastLoad=%d, SPPause=%d, Watchdog=%d",
+        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Binaural=%d, WinMode=%d, AA=%d, ResScale=%d, HighDPI=%d, Keyboard=%d, ImpulseTriggers=%d, SkipPopups=%d, SkipIntro=%d, SkippableIntro=%d, FastLoad=%d, SPPause=%d, Watchdog=%d",
         GetBuildTargetName(),
         cfg.maxFps,
         cfg.vsync,
@@ -89,7 +89,6 @@ void InitializeAllSubsystems() {
         cfg.fixDriverAnimation ? 1 : 0,
         cfg.fixEngineAudio ? 1 : 0,
         cfg.fixHeadphoneBinaural ? 1 : 0,
-        cfg.borderlessFullscreen ? 1 : 0,
         static_cast<int>(cfg.windowMode),
         static_cast<int>(cfg.antiAliasing),
         cfg.resolutionScale,

@@ -39,7 +39,6 @@ struct Config {
     bool fixLfeEffectsRouting = true;
     int masterVolume = 100;      // 0..100 overall EAAudioCore DacAmplitude percentage
     AudioSpeakersMode speakers = AudioSpeakersMode::Stereo;
-    bool borderlessFullscreen = true;
     WindowMode windowMode = WindowMode::Borderless;
     AntiAliasingMode antiAliasing = AntiAliasingMode::SMAA;
     int resolutionScale = 100;
