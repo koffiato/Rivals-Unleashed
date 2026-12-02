@@ -15,6 +15,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <intrin.h>
 #include <MinHook.h>
 
 #include <atomic>
@@ -79,7 +80,9 @@ constexpr size_t    kOffMenuRootIsInGarage    = 0xC0ULL;        // UIMenuRootWid
 
 // MixManager & AudioCore voice pause subsystem
 constexpr uintptr_t kGlobalSoundSystemPtr          = 0x141DF2BA8ULL; // SoundSystem*
+constexpr uintptr_t kGlobalSoundGraphMgrPtr        = 0x141DF2BB8ULL; // SoundGraphManager*
 constexpr uintptr_t kGlobalMixManagerPtr           = 0x141DF2C28ULL; // MixManager*
+constexpr uintptr_t kVtablePau0Plugin              = 0x14171DD50ULL; // 'Pau0' plugin vtable
 constexpr uintptr_t kAddrSoundSysSetPaused         = 0x141073C60ULL; // SoundSystem::vt[+0xC8] (tail-jumps to MixManager::setPaused)
 constexpr uintptr_t kAddrMixManagerSetPaused       = 0x141080C70ULL; // void __fastcall MixManager::setPaused(MixManager*, MixGroup*, bool)
 constexpr uintptr_t kAddrMixManagerSetPausedEnd    = 0x141080D38ULL;
@@ -91,8 +94,25 @@ constexpr uintptr_t kAddrAudioCoreAllocCmd         = 0x140FF2AB0ULL; // void* __
 constexpr uintptr_t kAddrAudioCoreAllocCmdEnd      = 0x140FF2C02ULL;
 constexpr uintptr_t kAddrAudioVoiceSetPauseState   = 0x140FF63B0ULL; // void __fastcall AudioCore::Voice::setPauseState(voice*, int32 state)
 constexpr uintptr_t kAddrAudioVoiceSetPauseStateEnd = 0x140FF644DULL;
+constexpr uintptr_t kAddrCallbackNodeCtor          = 0x140FF4EC0ULL; // AudioCoreCallbackNode* __fastcall CallbackNode::ctor(node*) (leaf)
+constexpr uintptr_t kAddrCallbackArrayAddNode      = 0x140FF5170ULL; // bool __fastcall CallbackListArray::addNode(...) (returns false on success)
+constexpr uintptr_t kAddrCallbackArrayAddNodeEnd   = 0x140FF51E1ULL;
+constexpr uintptr_t kAddrAudioCoreActivateCb       = 0x140FF6840ULL; // void __fastcall AudioCore::System::activateCallback(sys*, node*) (leaf)
+constexpr uintptr_t kAddrAudioCoreDeactivateCb     = 0x140FF5FE0ULL; // void __fastcall AudioCore::System::deactivateCallback(sys*, node*)
+constexpr uintptr_t kAddrAudioCoreDeactivateCbEnd  = 0x140FF6017ULL;
+constexpr uintptr_t kAddrAudioCoreDestroyCb        = 0x140FF6300ULL; // void __fastcall AudioCore::System::destroyCallback(sys*, node*) (leaf thunk)
+constexpr uintptr_t kAddrCallbackArrayDestroyCb    = 0x140FF6310ULL; // void __fastcall CallbackListArray::destroyCallback(array*, node*)
+constexpr uintptr_t kAddrCallbackArrayDestroyCbEnd = 0x140FF63A0ULL;
+constexpr uintptr_t kAddrAudioCoreCompletePause    = 0x140FF4960ULL; // void __fastcall AudioCore::System::completePause(sys*) (chunk 1)
+constexpr uintptr_t kAddrAudioCoreCompletePauseEnd = 0x140FF497AULL;
+constexpr uintptr_t kAddrAudioCoreCompleteResume   = 0x140FF4A40ULL; // void __fastcall AudioCore::System::completeResume(sys*) (chunk 1)
+constexpr uintptr_t kAddrAudioCoreCompleteResumeEnd = 0x140FF4A5AULL;
+constexpr uintptr_t kAddrAudioCoreGetMixCycle      = 0x140FF2C10ULL; // uint32_t __fastcall AudioCore::System::getMixCycleCount(sys*) (leaf)
+constexpr uintptr_t kAddrAudioCoreLock             = 0x140FF3380ULL; // void __fastcall AudioCore::System::lock(sys*) (leaf)
+constexpr uintptr_t kAddrAudioCoreUnlock           = 0x140FF4820ULL; // void __fastcall AudioCore::System::unlock(sys*) (leaf)
 
 constexpr size_t    kOffSoundSystemMutex           = 0x20ULL;        // SoundSystem::m_mutex (CRITICAL_SECTION)
+constexpr size_t    kOffSoundGraphMgrAudioCoreSys  = 0x1418ULL;      // SoundGraphManager::m_audioCoreSys (AudioCore::System*)
 constexpr size_t    kOffMixMgrTable                = 0x16F0ULL;      // live MixGroup entry array (slot 0 = global root)
 constexpr size_t    kOffMixMgrStride               = 0x16F8ULL;      // uint32 stride
 constexpr size_t    kOffMixMgrCount                = 0x1700ULL;      // uint32 count (slots 1..count)
@@ -107,12 +127,24 @@ constexpr size_t    kOffGraphRunnerVoiceCount      = 0x19AULL;       // uint16 v
 constexpr size_t    kVoiceEntryStride              = 0x28ULL;        // sizeof(VoiceEntry)
 constexpr size_t    kOffVoiceEntryDesc             = 0x00ULL;        // PluginDesc** (firstFourCC = *(*(uint32_t**)desc))
 constexpr size_t    kOffVoiceEntryAudioCoreVoice   = 0x08ULL;        // AudioCore::Voice*
+constexpr size_t    kOffVoiceEntryActiveInstances  = 0x1CULL;        // uint16 activeInstanceCount (spawn gate @ 0x141077E4C)
 constexpr size_t    kOffVoiceEntryPluginCount      = 0x20ULL;        // uint8 pluginCount
 constexpr size_t    kOffVoiceEntryPausePluginIdx   = 0x21ULL;        // uint8 pausePluginIndex (0 == no 'Pau0' plugin)
 constexpr size_t    kOffVoiceEntryFlags            = 0x22ULL;        // uint8 (bit 2 == 0x04 == voice paused)
 constexpr size_t    kOffAudioCoreVoiceSystem       = 0x10ULL;        // AudioCore::System*
+constexpr size_t    kOffAudioCoreVoiceLinkNode     = 0x28ULL;        // embedded list link { next, prev } on AudioCore::Voice
+constexpr size_t    kOffAudioCoreVoicePluginCount  = 0x7CULL;        // uint8 pluginCount
 constexpr size_t    kOffAudioCoreVoiceListState    = 0x7FULL;        // uint8 (0=active, 3=pendingPause, 4=paused, 5=pendingResume)
 constexpr size_t    kOffAudioCoreVoicePauseState   = 0x80ULL;        // uint8 (0=PAUSED, 1=PAUSING, 2=RUNNING, 3=UNPAUSING)
+constexpr size_t    kOffAudioCoreVoicePlugins      = 0x90ULL;        // void* plugins[pluginCount]
+constexpr size_t    kOffAudioCoreSysPausedHead     = 0x18ULL;        // Voice+0x28 doubly-linked list (listState == 4)
+constexpr size_t    kOffAudioCoreSysPendPauseHead  = 0x20ULL;        // Voice+0x28 doubly-linked list (listState == 3)
+constexpr size_t    kOffAudioCoreSysPendResumeHead = 0x28ULL;        // Voice+0x28 doubly-linked list (listState == 5)
+constexpr size_t    kOffAudioCoreSysActiveVoices   = 0x130ULL;       // ActiveVoiceSlot* (stride 0x10: [0]=Voice*, [8]=sortKey)
+constexpr size_t    kOffAudioCoreActiveVoiceStride = 0x10ULL;        // sizeof(ActiveVoiceSlot)
+constexpr size_t    kOffAudioCoreSysCallbackArray  = 0x150ULL;       // CallbackListArray (slot 0 @ +0x150, stride 0x38)
+constexpr size_t    kOffAudioCoreSysMixCycleCount  = 0x220ULL;       // uint32 mixCycleCounter (incremented @ 0x140FF2928)
+constexpr size_t    kOffAudioCoreSysActiveCount    = 0x238ULL;       // uint16 activeVoiceCount
 constexpr uint32_t  kFourCCSub0                    = 0x53756230u;    // 'Sub0' submix bus
 constexpr uint32_t  kFourCCDac0                    = 0x44616330u;    // 'Dac0' DAC output bus
 
@@ -242,6 +274,49 @@ constexpr uint8_t kSigAudioVoiceSetPauseState[16] = {
     0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
     0xD9, 0x85, 0xD2, 0x0F, 0x84, 0xFA, 0x00, 0x00,
 };
+constexpr uint8_t kSigCallbackNodeCtor[16] = {
+    0x48, 0x8D, 0x05, 0x21, 0x78, 0x3D, 0x00, 0x33,
+    0xD2, 0x48, 0x89, 0x11, 0x48, 0x89, 0x41, 0x18,
+};
+constexpr uint8_t kSigCallbackArrayAddNode[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C,
+    0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57,
+};
+constexpr uint8_t kSigAudioCoreActivateCb[16] = {
+    0x0F, 0xB6, 0x42, 0x28, 0x4C, 0x8B, 0xC1, 0x3C,
+    0x03, 0x74, 0x13, 0x0F, 0xB6, 0xC8, 0x48, 0x83,
+};
+constexpr uint8_t kSigAudioCoreDeactivateCb[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
+    0xDA, 0x48, 0x8B, 0xD1, 0x0F, 0xB6, 0x43, 0x28,
+};
+constexpr uint8_t kSigAudioCoreDestroyCb[12] = {
+    0x48, 0x81, 0xC1, 0x50, 0x01, 0x00, 0x00, 0xE9,
+    0x04, 0x00, 0x00, 0x00,
+};
+constexpr uint8_t kSigCallbackArrayDestroyCb[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+    0xEC, 0x20, 0x48, 0x8B, 0xDA, 0x48, 0x8B, 0xF9,
+};
+constexpr uint8_t kSigAudioCoreCompletePause[16] = {
+    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x48, 0x08, 0x41,
+    0x54, 0x48, 0x83, 0xEC, 0x50, 0x4C, 0x8B, 0x61,
+};
+constexpr uint8_t kSigAudioCoreCompleteResume[16] = {
+    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x48, 0x08, 0x41,
+    0x54, 0x48, 0x83, 0xEC, 0x50, 0x4C, 0x8B, 0x61,
+};
+constexpr uint8_t kSigAudioCoreGetMixCycle[7] = {
+    0x8B, 0x81, 0x20, 0x02, 0x00, 0x00, 0xC3,
+};
+constexpr uint8_t kSigAudioCoreLock[16] = {
+    0x48, 0x8B, 0x81, 0x00, 0x01, 0x00, 0x00, 0x48,
+    0x85, 0xC0, 0x75, 0x0E, 0x48, 0x8B, 0x89, 0x18,
+};
+constexpr uint8_t kSigAudioCoreUnlock[16] = {
+    0x48, 0x8B, 0x81, 0x08, 0x01, 0x00, 0x00, 0x48,
+    0x85, 0xC0, 0x75, 0x0E, 0x48, 0x8B, 0x89, 0x18,
+};
 constexpr uint8_t kSigFlushPending[16] = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
     0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48,
@@ -364,6 +439,20 @@ using FnMutexOp                 = void(__fastcall*)(void* mutexPtr);
 using FnUpdateGraphVoices       = void(__fastcall*)(void* graphRunner);
 using FnAudioCoreAllocCmd       = void*(__fastcall*)(void* audioCoreSys, uint32_t bytes);
 using FnAudioVoiceSetPauseState = void(__fastcall*)(void* audioCoreVoice, int32_t state);
+using FnAudioCorePreMixCb       = void(__fastcall*)(void* userData, float deltaSec);
+struct AudioCoreCallbackNode;
+using FnCallbackNodeCtor        = AudioCoreCallbackNode*(__fastcall*)(AudioCoreCallbackNode* node);
+using FnCallbackArrayAddNode    = bool(__fastcall*)(
+    void* callbackListArray,
+    AudioCoreCallbackNode* node,
+    FnAudioCorePreMixCb callback,
+    void* userData,
+    const char* name,
+    int32_t slot,
+    uint32_t flags);
+using FnAudioCoreCallbackOp     = void(__fastcall*)(void* audioCoreSys, AudioCoreCallbackNode* node);
+using FnAudioCoreSystemOp       = void(__fastcall*)(void* audioCoreSys);
+using FnAudioCoreGetMixCycle    = uint32_t(__fastcall*)(void* audioCoreSys);
 using FnFlushPending        = void(__fastcall*)(void* updater);
 using FnSeqUpdateSingle     = void(__fastcall*)(void* seqEntity, float targetTime, float curTime, bool flag);
 using FnBusFireEvent        = void(__fastcall*)(void* bus, void* data, void* entityEvent);
@@ -403,6 +492,26 @@ struct PauseVoiceCmd {
     int32_t pad;
 };
 static_assert(sizeof(PauseVoiceCmd) == 0x18, "Unexpected PauseVoiceCmd size!");
+
+// Native AudioCore pre-mix callback node (embedded at [Pau0 + 0x60..0x8F], verified @ 0x140FF4EC0/0x140FF5170)
+struct AudioCoreCallbackNode {
+    void*               link          = nullptr; // +0x00: internal pool CallbackLink* (NULL if uninitialized or cleared by 0x141006840)
+    FnAudioCorePreMixCb callback      = nullptr; // +0x08: invoked @ 0x140FF5D67 with rcx=userData, xmm1=deltaSec
+    void*               userData      = nullptr; // +0x10: AudioCore::System*
+    const char*         name          = nullptr; // +0x18: static ASCII literal ("Pause")
+    uint32_t            costTicks     = 0;       // +0x20
+    uint32_t            overheadTicks = 0;       // +0x24
+    uint8_t             slot          = 3u;      // +0x28: 0 = slot-0 pre-mix, 3 = unregistered sentinel
+    uint8_t             flags         = 0u;      // +0x29: 1
+    uint8_t             pad[6]{};                // +0x2A..+0x2F
+};
+static_assert(sizeof(AudioCoreCallbackNode) == 0x30, "Unexpected AudioCoreCallbackNode size!");
+static_assert(offsetof(AudioCoreCallbackNode, slot) == 0x28, "Unexpected AudioCoreCallbackNode::slot offset!");
+
+struct SavedSpawnGate {
+    uint16_t index           = 0;
+    uint16_t activeInstances = 0;
+};
 
 struct DelayEntry {
     uintptr_t entity;
@@ -464,12 +573,13 @@ std::atomic<bool>     g_pausedByUs{false};
 
 // Virtual SessionClock pause-offset state (shared across Client & Server clock instances)
 struct SessionClockSlot {
-    uintptr_t ptr         = 0;
-    double    lastRaw     = 0.0;
-    double    lastOut     = 0.0;
-    double    frozenVal   = 0.0;
-    uint64_t  lastUseSeq  = 0;
-    bool      frozenValid = false;
+    uintptr_t ptr           = 0;
+    double    lastRaw       = 0.0;
+    double    lastOut       = 0.0;
+    double    frozenVal     = 0.0;
+    double    basePausedSec = 0.0;
+    uint64_t  lastUseSeq    = 0;
+    bool      frozenValid   = false;
 };
 
 SRWLOCK           g_clockLock = SRWLOCK_INIT;
@@ -487,6 +597,10 @@ uintptr_t g_audioPausedMixMgr = 0;
 uintptr_t g_audioPausedTableAddr = 0;
 uintptr_t g_audioPausedExcluded[3]{};
 size_t    g_audioPausedExcludedCount = 0;
+
+// AudioCore slot-0 pre-mix callback node for 1-block non-'Pau0' voice fades (guarded by [audioCoreSys + 0x118])
+AudioCoreCallbackNode  g_nonPau0CbNode{};
+std::atomic<uintptr_t> g_registeredAudioCoreSys{0};
 
 // One-shot diagnostic tracking for blocked Driving Pause Menu opens (main thread only)
 uintptr_t      g_lastLoggedBlockedMenuRoot = 0;
@@ -550,6 +664,10 @@ void SilenceXInputRumbleFallback() noexcept {
 
 constexpr bool IsValidUserPtr(uintptr_t addr) noexcept {
     return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
+}
+
+uint8_t ReadVolatileU8(uintptr_t addr) noexcept {
+    return static_cast<uint8_t>(__iso_volatile_load8(reinterpret_cast<const volatile char*>(addr)));
 }
 
 bool VerifyPdataFunctionBounds(uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
@@ -1022,35 +1140,215 @@ bool PauseWorldAudio(size_t& outExcludedCount) noexcept {
 // GinsuPlayer engine voices ('Gns0') in PlayerCar_EnginePatch_NiD and
 // Competitor_EnginePatch_NiD were cooked without a 'Pau0' control plugin
 // (pausePluginIndex == 0), so SoundGraphVoiceUpdater (0x141077E71) skips them.
-// Replicating 'Pau0''s exact 2-step AudioCore::Voice::setPauseState (0x140FF63B0)
-// command sequence (2->1->0 pause with smooth 1-block Sen0 fade-out; 0->3->2
-// resume with 1-block Sen0 fade-in) pauses Ginsu synthesis cleanly at exact RPM.
+// Replicating 'Pau0''s exact AudioCore::Voice::setPauseState (0x140FF63B0) +
+// slot-0 pre-mix callback ([audioCoreSys + 0x150], 0x140FF6840/0x140FF5FE0)
+// advances 1->0 and 3->2 at 0x140FF26B4 after exactly 1 DSP block (256 samples,
+// 5.33 ms) BEFORE completePause (0x140FF27EE), yielding click-free 'Sen0' fades
+// with zero multi-block sawtooth buzz and zero pre-unlink full-gain pop blocks.
 
-bool ShouldApplyAudioVoicePauseStateSeh(void* voice, int32_t targetState) noexcept {
+bool VoiceHasPau0PluginSeh(uintptr_t voiceAddr) noexcept {
+    if (!IsValidUserPtr(voiceAddr)) {
+        return true;
+    }
+    __try {
+        const uint8_t pluginCount = *reinterpret_cast<const uint8_t*>(voiceAddr + kOffAudioCoreVoicePluginCount);
+        if (pluginCount == 0u || pluginCount > 32u) {
+            return true;
+        }
+        for (uint8_t p = 0u; p < pluginCount; ++p) {
+            const uintptr_t pluginPtr = *reinterpret_cast<const uintptr_t*>(
+                voiceAddr + kOffAudioCoreVoicePlugins + static_cast<uintptr_t>(p) * sizeof(uintptr_t));
+            if (IsValidUserPtr(pluginPtr) &&
+                *reinterpret_cast<const uintptr_t*>(pluginPtr) == kVtablePau0Plugin) {
+                return true;
+            }
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return true;
+    }
+}
+
+bool ReadLiveAudioCoreSystemSeh(uintptr_t& outAudioCoreSys) noexcept {
+    outAudioCoreSys = 0;
+    __try {
+        const uintptr_t sgMgr = *reinterpret_cast<const uintptr_t*>(kGlobalSoundGraphMgrPtr);
+        if (!IsValidUserPtr(sgMgr)) {
+            return false;
+        }
+        const uintptr_t sysAddr = *reinterpret_cast<const uintptr_t*>(sgMgr + kOffSoundGraphMgrAudioCoreSys);
+        if (!IsValidUserPtr(sysAddr)) {
+            return false;
+        }
+        outAudioCoreSys = sysAddr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outAudioCoreSys = 0;
+        return false;
+    }
+}
+
+bool ReadAudioCoreMixCycleSeh(uintptr_t audioCoreSys, uint32_t& outCycle) noexcept {
+    outCycle = 0;
+    if (!IsValidUserPtr(audioCoreSys)) {
+        return false;
+    }
+    __try {
+        outCycle = reinterpret_cast<FnAudioCoreGetMixCycle>(kAddrAudioCoreGetMixCycle)(
+            reinterpret_cast<void*>(audioCoreSys));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outCycle = 0;
+        return false;
+    }
+}
+
+void StepNonPau0PreMixSeh(uintptr_t sysAddr, bool& outShouldDeactivate) noexcept {
+    outShouldDeactivate = true;
+    if (!IsValidUserPtr(sysAddr)) {
+        return;
+    }
+    __try {
+        const uintptr_t activeVoices = *reinterpret_cast<const uintptr_t*>(sysAddr + kOffAudioCoreSysActiveVoices);
+        const uint16_t  activeCount  = *reinterpret_cast<const uint16_t*>(sysAddr + kOffAudioCoreSysActiveCount);
+        if (IsValidUserPtr(activeVoices) && activeCount > 0u && activeCount <= 512u) {
+            auto setPauseState = reinterpret_cast<FnAudioVoiceSetPauseState>(kAddrAudioVoiceSetPauseState);
+            for (uint16_t idx = 0u; idx < activeCount; ++idx) {
+                const uintptr_t voiceAddr = *reinterpret_cast<const uintptr_t*>(
+                    activeVoices + static_cast<uintptr_t>(idx) * kOffAudioCoreActiveVoiceStride);
+                if (!IsValidUserPtr(voiceAddr)) {
+                    continue;
+                }
+                const uint8_t listState  = ReadVolatileU8(voiceAddr + kOffAudioCoreVoiceListState);
+                const uint8_t pauseState = ReadVolatileU8(voiceAddr + kOffAudioCoreVoicePauseState);
+                if (listState != 0u || (pauseState != 1u && pauseState != 3u)) {
+                    continue;
+                }
+                if (VoiceHasPau0PluginSeh(voiceAddr)) {
+                    continue;
+                }
+                if (pauseState == 1u) {
+                    setPauseState(reinterpret_cast<void*>(voiceAddr), 0);
+                } else {
+                    setPauseState(reinterpret_cast<void*>(voiceAddr), 2);
+                }
+            }
+        }
+        const uintptr_t pendResume = *reinterpret_cast<const uintptr_t*>(sysAddr + kOffAudioCoreSysPendResumeHead);
+        outShouldDeactivate = (pendResume == 0ULL);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outShouldDeactivate = true;
+    }
+}
+
+void __fastcall NonPau0PreMixCallback(void* userData, float /*deltaSec*/) {
+    const auto sysAddr = reinterpret_cast<uintptr_t>(userData);
+    if (!IsValidUserPtr(sysAddr)) {
+        return;
+    }
+
+    auto deactivateCb = reinterpret_cast<FnAudioCoreCallbackOp>(kAddrAudioCoreDeactivateCb);
+    if (!g_installed.load(std::memory_order_acquire)) {
+        if (g_registeredAudioCoreSys.load(std::memory_order_acquire) == sysAddr &&
+            g_nonPau0CbNode.link != nullptr &&
+            g_nonPau0CbNode.slot == 0u) {
+            deactivateCb(userData, &g_nonPau0CbNode);
+        }
+        return;
+    }
+
+    bool shouldDeactivate = true;
+    StepNonPau0PreMixSeh(sysAddr, shouldDeactivate);
+
+    if (shouldDeactivate &&
+        g_registeredAudioCoreSys.load(std::memory_order_acquire) == sysAddr &&
+        g_nonPau0CbNode.link != nullptr &&
+        g_nonPau0CbNode.slot == 0u) {
+        deactivateCb(userData, &g_nonPau0CbNode);
+    }
+}
+
+// Must be called while holding [audioCoreSys + 0x118] (guaranteed inside Hooked_UpdateGraphVoices).
+bool EnsureNonPau0CallbackRegistered(uintptr_t audioCoreSys) noexcept {
+    if (!IsValidUserPtr(audioCoreSys)) {
+        return false;
+    }
+    if (g_registeredAudioCoreSys.load(std::memory_order_acquire) == audioCoreSys &&
+        g_nonPau0CbNode.link != nullptr &&
+        g_nonPau0CbNode.slot == 0u) {
+        return true;
+    }
+
+    reinterpret_cast<FnCallbackNodeCtor>(kAddrCallbackNodeCtor)(&g_nonPau0CbNode);
+    const bool addFailed = reinterpret_cast<FnCallbackArrayAddNode>(kAddrCallbackArrayAddNode)(
+        reinterpret_cast<void*>(audioCoreSys + kOffAudioCoreSysCallbackArray),
+        &g_nonPau0CbNode,
+        &NonPau0PreMixCallback,
+        reinterpret_cast<void*>(audioCoreSys),
+        "Pause",
+        0,
+        1u);
+    if (addFailed || g_nonPau0CbNode.link == nullptr || g_nonPau0CbNode.slot != 0u) {
+        g_registeredAudioCoreSys.store(0, std::memory_order_release);
+        return false;
+    }
+
+    g_registeredAudioCoreSys.store(audioCoreSys, std::memory_order_release);
+    // addNode inserts onto the active list immediately; deactivate until AudioCmd activates it.
+    reinterpret_cast<FnAudioCoreCallbackOp>(kAddrAudioCoreDeactivateCb)(
+        reinterpret_cast<void*>(audioCoreSys),
+        &g_nonPau0CbNode);
+    return true;
+}
+
+bool ShouldApplyAudioVoicePauseStateSeh(void* voice, int32_t targetState, uintptr_t& outAudioCoreSys) noexcept {
+    outAudioCoreSys = 0;
     const auto addr = reinterpret_cast<uintptr_t>(voice);
     if (!IsValidUserPtr(addr)) {
         return false;
     }
     __try {
-        const uint8_t listState  = *reinterpret_cast<const uint8_t*>(addr + kOffAudioCoreVoiceListState);
-        const uint8_t pauseState = *reinterpret_cast<const uint8_t*>(addr + kOffAudioCoreVoicePauseState);
-        switch (targetState) {
-        case 1:  return listState == 0u;
-        case 0:  return listState == 0u && pauseState == 1u;
-        case 3:  return listState == 4u;
-        case 2:  return listState == 0u;
-        default: return false;
+        const uintptr_t audioCoreSys = *reinterpret_cast<const uintptr_t*>(addr + kOffAudioCoreVoiceSystem);
+        if (!IsValidUserPtr(audioCoreSys)) {
+            return false;
         }
+        const uint8_t listState  = ReadVolatileU8(addr + kOffAudioCoreVoiceListState);
+        const uint8_t pauseState = ReadVolatileU8(addr + kOffAudioCoreVoicePauseState);
+        bool ok = false;
+        switch (targetState) {
+        case 1:  ok = (listState == 0u && (pauseState == 2u || pauseState == 3u)); break;
+        case 3:  ok = (listState == 4u && pauseState == 0u); break;
+        case 2:  ok = (listState == 0u && pauseState == 1u); break;
+        default: ok = false; break;
+        }
+        if (ok) {
+            outAudioCoreSys = audioCoreSys;
+        }
+        return ok;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outAudioCoreSys = 0;
         return false;
     }
 }
 
 uint32_t __fastcall AudioCmd_SetVoicePauseState(const PauseVoiceCmd* cmd) {
-    if (cmd != nullptr && ShouldApplyAudioVoicePauseStateSeh(cmd->voice, cmd->targetState)) {
+    if (!g_installed.load(std::memory_order_acquire) || cmd == nullptr) {
+        return static_cast<uint32_t>(sizeof(PauseVoiceCmd));
+    }
+
+    uintptr_t audioCoreSys = 0;
+    if (ShouldApplyAudioVoicePauseStateSeh(cmd->voice, cmd->targetState, audioCoreSys)) {
         reinterpret_cast<FnAudioVoiceSetPauseState>(kAddrAudioVoiceSetPauseState)(
             cmd->voice,
             cmd->targetState);
+        if ((cmd->targetState == 1 || cmd->targetState == 3) &&
+            g_registeredAudioCoreSys.load(std::memory_order_acquire) == audioCoreSys &&
+            g_nonPau0CbNode.link != nullptr &&
+            g_nonPau0CbNode.slot == 0u) {
+            reinterpret_cast<FnAudioCoreCallbackOp>(kAddrAudioCoreActivateCb)(
+                reinterpret_cast<void*>(audioCoreSys),
+                &g_nonPau0CbNode);
+        }
     }
     return static_cast<uint32_t>(sizeof(PauseVoiceCmd));
 }
@@ -1085,6 +1383,73 @@ bool ReadGraphRunnerVoicesInfoSeh(void* graphRunner, GraphRunnerVoicesInfo& outI
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         outInfo = {};
         return false;
+    }
+}
+
+void SuppressPausedNonPau0SpawnsSeh(
+    const GraphRunnerVoicesInfo& info,
+    SavedSpawnGate (&outGates)[256],
+    uint16_t& outGateCount) noexcept {
+    outGateCount = 0;
+    if (!IsValidUserPtr(info.voicesAddr) || info.voiceCount == 0u || info.voiceCount > 256u) {
+        return;
+    }
+    __try {
+        for (uint16_t i = 0u; i < info.voiceCount; ++i) {
+            const uintptr_t veAddr = info.voicesAddr + static_cast<uintptr_t>(i) * kVoiceEntryStride;
+            if (*reinterpret_cast<const uint8_t*>(veAddr + kOffVoiceEntryPausePluginIdx) != 0u) {
+                continue;
+            }
+            if (*reinterpret_cast<const uint8_t*>(veAddr + kOffVoiceEntryPluginCount) == 0u) {
+                continue;
+            }
+            // Only gate unspawned voices (acv == nullptr)
+            if (*reinterpret_cast<const uintptr_t*>(veAddr + kOffVoiceEntryAudioCoreVoice) != 0ULL) {
+                continue;
+            }
+            const uint8_t voiceFlags = *reinterpret_cast<const uint8_t*>(veAddr + kOffVoiceEntryFlags);
+            if (!info.graphPaused && ((voiceFlags & 0x04u) == 0u)) {
+                continue;
+            }
+            const uintptr_t descPtr = *reinterpret_cast<const uintptr_t*>(veAddr + kOffVoiceEntryDesc);
+            if (!IsValidUserPtr(descPtr)) {
+                continue;
+            }
+            const uintptr_t firstPluginDesc = *reinterpret_cast<const uintptr_t*>(descPtr);
+            if (!IsValidUserPtr(firstPluginDesc)) {
+                continue;
+            }
+            const uint32_t firstFourCC = *reinterpret_cast<const uint32_t*>(firstPluginDesc);
+            if (firstFourCC == kFourCCSub0 || firstFourCC == kFourCCDac0) {
+                continue;
+            }
+            auto* activeInstPtr = reinterpret_cast<uint16_t*>(veAddr + kOffVoiceEntryActiveInstances);
+            const uint16_t instCount = *activeInstPtr;
+            if (instCount > 0u && outGateCount < 256u) {
+                outGates[outGateCount].index           = i;
+                outGates[outGateCount].activeInstances = instCount;
+                ++outGateCount;
+                *activeInstPtr = 0u;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // Any entries already suppressed remain recorded in outGates[0..outGateCount) for restore.
+    }
+}
+
+void RestorePausedNonPau0SpawnsSeh(
+    const GraphRunnerVoicesInfo& info,
+    const SavedSpawnGate (&gates)[256],
+    uint16_t gateCount) noexcept {
+    if (gateCount == 0u || !IsValidUserPtr(info.voicesAddr)) {
+        return;
+    }
+    __try {
+        for (uint16_t k = 0u; k < gateCount && k < 256u; ++k) {
+            const uintptr_t veAddr = info.voicesAddr + static_cast<uintptr_t>(gates[k].index) * kVoiceEntryStride;
+            *reinterpret_cast<uint16_t*>(veAddr + kOffVoiceEntryActiveInstances) = gates[k].activeInstances;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
@@ -1137,20 +1502,21 @@ bool ComputeNonPau0VoiceCmdSeh(
 
         const uint8_t voiceFlags = *reinterpret_cast<const uint8_t*>(voiceEntryAddr + kOffVoiceEntryFlags);
         const bool    wantPaused = graphPaused || ((voiceFlags & 0x04u) != 0u);
-        const uint8_t listState  = *reinterpret_cast<const uint8_t*>(acvAddr + kOffAudioCoreVoiceListState);
-        const uint8_t pauseState = *reinterpret_cast<const uint8_t*>(acvAddr + kOffAudioCoreVoicePauseState);
+        const uint8_t listState  = ReadVolatileU8(acvAddr + kOffAudioCoreVoiceListState);
+        const uint8_t pauseState = ReadVolatileU8(acvAddr + kOffAudioCoreVoicePauseState);
 
         int32_t targetState = -1;
         if (wantPaused) {
+            // Only queue PAUSING (1); NonPau0PreMixCallback transitions 1 -> 0 after 1 DSP block (0x140FF26B4).
             if (listState == 0u && (pauseState == 2u || pauseState == 3u)) {
                 targetState = 1; // PAUSING (1-block Sen0 fade-out)
-            } else if (listState == 0u && pauseState == 1u) {
-                targetState = 0; // PAUSED (unlink & halt Ginsu synthesis)
             }
         } else {
+            // Queue UNPAUSING (3) for paused voices (NonPau0PreMixCallback transitions 3 -> 2 after 1 DSP block),
+            // or cancel an in-flight PAUSING (1 -> 2) cleanly if unpaused mid-fade.
             if (listState == 4u && pauseState == 0u) {
                 targetState = 3; // UNPAUSING (relink & 1-block Sen0 fade-in)
-            } else if (listState == 0u && (pauseState == 3u || pauseState == 1u)) {
+            } else if (listState == 0u && pauseState == 1u) {
                 targetState = 2; // RUNNING
             }
         }
@@ -1172,7 +1538,23 @@ bool ComputeNonPau0VoiceCmdSeh(
 }
 
 void __fastcall Hooked_UpdateGraphVoices(void* graphRunner) {
+    GraphRunnerVoicesInfo preInfo{};
+    SavedSpawnGate        savedGates[256]{};
+    uint16_t              savedGateCount = 0;
+    const bool            hadPreInfo     = ReadGraphRunnerVoicesInfoSeh(graphRunner, preInfo);
+    if (hadPreInfo) {
+        SuppressPausedNonPau0SpawnsSeh(preInfo, savedGates, savedGateCount);
+    }
+
     g_origUpdateGraphVoices(graphRunner);
+
+    if (hadPreInfo && savedGateCount > 0u) {
+        RestorePausedNonPau0SpawnsSeh(preInfo, savedGates, savedGateCount);
+    }
+
+    if (!g_installed.load(std::memory_order_acquire)) {
+        return;
+    }
 
     GraphRunnerVoicesInfo info{};
     if (!ReadGraphRunnerVoicesInfoSeh(graphRunner, info)) {
@@ -1189,6 +1571,10 @@ void __fastcall Hooked_UpdateGraphVoices(void* graphRunner) {
             continue;
         }
 
+        if ((targetState == 1 || targetState == 3) && !EnsureNonPau0CallbackRegistered(audioCoreSys)) {
+            continue;
+        }
+
         auto* cmd = reinterpret_cast<PauseVoiceCmd*>(
             allocCmd(reinterpret_cast<void*>(audioCoreSys), static_cast<uint32_t>(sizeof(PauseVoiceCmd))));
         if (cmd != nullptr) {
@@ -1197,6 +1583,113 @@ void __fastcall Hooked_UpdateGraphVoices(void* graphRunner) {
             cmd->targetState = targetState;
             cmd->pad         = 0;
         }
+    }
+}
+
+void ResumeStrandedNonPau0VoicesLockedSeh(uintptr_t audioCoreSys) noexcept {
+    if (!IsValidUserPtr(audioCoreSys)) {
+        return;
+    }
+    __try {
+        auto* sys           = reinterpret_cast<void*>(audioCoreSys);
+        auto  setPauseState = reinterpret_cast<FnAudioVoiceSetPauseState>(kAddrAudioVoiceSetPauseState);
+
+        // (a) Settle any pendingPause (listState == 3) voices onto [audioCoreSys + 0x18] (listState == 4).
+        if (*reinterpret_cast<const uintptr_t*>(audioCoreSys + kOffAudioCoreSysPendPauseHead) != 0ULL) {
+            reinterpret_cast<FnAudioCoreSystemOp>(kAddrAudioCoreCompletePause)(sys);
+        }
+
+        // (b) Walk paused list [audioCoreSys + 0x18] and resume every non-'Pau0' voice (4 -> 3).
+        uintptr_t node = *reinterpret_cast<const uintptr_t*>(audioCoreSys + kOffAudioCoreSysPausedHead);
+        for (uint32_t hops = 0u; hops < 512u && IsValidUserPtr(node); ++hops) {
+            const uintptr_t nextNode = *reinterpret_cast<const uintptr_t*>(node);
+            if (node > kOffAudioCoreVoiceLinkNode) {
+                const uintptr_t voiceAddr = node - kOffAudioCoreVoiceLinkNode;
+                if (IsValidUserPtr(voiceAddr) && !VoiceHasPau0PluginSeh(voiceAddr)) {
+                    setPauseState(reinterpret_cast<void*>(voiceAddr), 3);
+                }
+            }
+            if (nextNode == node) {
+                break;
+            }
+            node = nextNode;
+        }
+
+        // (c) Relink pendingResume (listState == 5) voices back into [audioCoreSys + 0x130] (listState == 0).
+        if (*reinterpret_cast<const uintptr_t*>(audioCoreSys + kOffAudioCoreSysPendResumeHead) != 0ULL) {
+            reinterpret_cast<FnAudioCoreSystemOp>(kAddrAudioCoreCompleteResume)(sys);
+        }
+
+        // (d) Finish any transitional non-'Pau0' voices (pauseState == 1 || 3) directly to RUNNING (2).
+        const uintptr_t activeVoices = *reinterpret_cast<const uintptr_t*>(audioCoreSys + kOffAudioCoreSysActiveVoices);
+        const uint16_t  activeCount  = *reinterpret_cast<const uint16_t*>(audioCoreSys + kOffAudioCoreSysActiveCount);
+        if (IsValidUserPtr(activeVoices) && activeCount > 0u && activeCount <= 512u) {
+            for (uint16_t idx = 0u; idx < activeCount; ++idx) {
+                const uintptr_t voiceAddr = *reinterpret_cast<const uintptr_t*>(
+                    activeVoices + static_cast<uintptr_t>(idx) * kOffAudioCoreActiveVoiceStride);
+                if (!IsValidUserPtr(voiceAddr)) {
+                    continue;
+                }
+                const uint8_t listState  = ReadVolatileU8(voiceAddr + kOffAudioCoreVoiceListState);
+                const uint8_t pauseState = ReadVolatileU8(voiceAddr + kOffAudioCoreVoicePauseState);
+                if (listState == 0u && (pauseState == 1u || pauseState == 3u) && !VoiceHasPau0PluginSeh(voiceAddr)) {
+                    setPauseState(reinterpret_cast<void*>(voiceAddr), 2);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void CleanupAudioCoreLockedSeh(uintptr_t audioCoreSys, uint32_t& outStartCycle, bool& outCycleValid) noexcept {
+    outStartCycle = 0;
+    outCycleValid = false;
+    auto* sys = reinterpret_cast<void*>(audioCoreSys);
+
+    reinterpret_cast<FnAudioCoreSystemOp>(kAddrAudioCoreLock)(sys);
+    __try {
+        if (g_registeredAudioCoreSys.load(std::memory_order_acquire) == audioCoreSys &&
+            g_nonPau0CbNode.link != nullptr &&
+            g_nonPau0CbNode.slot < 3u) {
+            reinterpret_cast<FnAudioCoreCallbackOp>(kAddrAudioCoreDestroyCb)(sys, &g_nonPau0CbNode);
+        }
+        g_nonPau0CbNode = {};
+        g_registeredAudioCoreSys.store(0, std::memory_order_release);
+
+        ResumeStrandedNonPau0VoicesLockedSeh(audioCoreSys);
+        outCycleValid = ReadAudioCoreMixCycleSeh(audioCoreSys, outStartCycle);
+    } __finally {
+        reinterpret_cast<FnAudioCoreSystemOp>(kAddrAudioCoreUnlock)(sys);
+    }
+}
+
+void CleanupAndDrainAudioCoreOnShutdown() noexcept {
+    uintptr_t audioCoreSys = 0;
+    if (!ReadLiveAudioCoreSystemSeh(audioCoreSys)) {
+        g_nonPau0CbNode = {};
+        g_registeredAudioCoreSys.store(0, std::memory_order_release);
+        return;
+    }
+
+    uint32_t startCycle = 0;
+    bool     cycleValid = false;
+    CleanupAudioCoreLockedSeh(audioCoreSys, startCycle, cycleValid);
+
+    if (!cycleValid) {
+        return;
+    }
+
+    // Wait for [audioCoreSys + 0x220] to advance by 2 mix cycles (~10.7 ms at 187.5 Hz, bounded ~25 ms)
+    // matching RWMovie (0x140B9A9D8..0x140B9AA1E) so zero ASI .text pointers remain queued in [sys + 0x78].
+    for (int iter = 0; iter < 25; ++iter) {
+        uint32_t curCycle = 0;
+        if (!ReadAudioCoreMixCycleSeh(audioCoreSys, curCycle)) {
+            break;
+        }
+        if (static_cast<uint32_t>(curCycle - startCycle) >= 2u) {
+            break;
+        }
+        Sleep(1);
     }
 }
 
@@ -2107,78 +2600,94 @@ void ResetSessionClockOffset() noexcept {
 
 double __fastcall Hooked_GetSessionClockTime(void* clockPtr) {
     const auto key = reinterpret_cast<uintptr_t>(clockPtr);
+    if (!IsValidUserPtr(key)) {
+        return 0.0;
+    }
+
+    double outVal = 0.0;
 
     // Serialize original call (pure lock-free QPC math on [clockPtr + 0xA0..0xB8]) together
     // with slot->lastRaw / virtual offset updates to eliminate data & preemption races.
     AcquireSRWLockExclusive(&g_clockLock);
-    const double rawNow = g_origGetSessionClockTime(clockPtr);
+    __try {
+        const double rawNow = g_origGetSessionClockTime(clockPtr);
 
-    // Find existing per-clock slot or allocate/LRU-evict one (used only for zero-jitter freeze
-    // and monotonic clamping; BOTH Client and Server share the single global g_totalPausedSec).
-    SessionClockSlot* slot = nullptr;
-    for (SessionClockSlot& candidate : g_clockSlots) {
-        if (candidate.ptr == key) {
-            slot = &candidate;
-            break;
-        }
-    }
-    if (!slot) {
-        slot = &g_clockSlots[0];
-        for (SessionClockSlot& candidate : g_clockSlots) {
-            if (candidate.ptr == 0ULL) {
-                slot = &candidate;
-                break;
-            }
-            if (candidate.lastUseSeq < slot->lastUseSeq) {
-                slot = &candidate;
-            }
-        }
-        *slot = {};
-        slot->ptr     = key;
-        slot->lastRaw = rawNow;
-    } else if (rawNow < slot->lastRaw - 1.0) {
-        // Fresh timer recreated at a reused address
-        slot->lastOut     = 0.0;
-        slot->frozenValid = false;
-    }
-
-    slot->lastRaw    = rawNow;
-    slot->lastUseSeq = ++g_clockUseSeq;
-
-    double outVal = 0.0;
-    if (g_clockPaused) {
-        if (slot->frozenValid) {
-            outVal = slot->frozenVal;
-        } else {
-            double offset = g_totalPausedSec;
+        double curTotalPausedSec = g_totalPausedSec;
+        if (g_clockPaused) {
             LARGE_INTEGER now{};
             QueryPerformanceCounter(&now);
             if (now.QuadPart > g_pauseStartQpc && g_invQpcFreq > 0.0) {
-                offset += static_cast<double>(now.QuadPart - g_pauseStartQpc) * g_invQpcFreq;
+                curTotalPausedSec += static_cast<double>(now.QuadPart - g_pauseStartQpc) * g_invQpcFreq;
             }
-            outVal = rawNow - offset;
+        }
+
+        // Find existing per-clock slot or allocate/LRU-evict one (used for zero-jitter freeze,
+        // monotonic clamping, and per-slot basePausedSec if a clock is created mid-Ingame).
+        SessionClockSlot* slot = nullptr;
+        for (SessionClockSlot& candidate : g_clockSlots) {
+            if (candidate.ptr == key) {
+                slot = &candidate;
+                break;
+            }
+        }
+        if (!slot) {
+            slot = &g_clockSlots[0];
+            for (SessionClockSlot& candidate : g_clockSlots) {
+                if (candidate.ptr == 0ULL) {
+                    slot = &candidate;
+                    break;
+                }
+                if (candidate.lastUseSeq < slot->lastUseSeq) {
+                    slot = &candidate;
+                }
+            }
+            *slot = {};
+            slot->ptr           = key;
+            slot->lastRaw       = rawNow;
+            slot->basePausedSec = (rawNow < curTotalPausedSec) ? curTotalPausedSec : 0.0;
+        } else if (rawNow < slot->lastRaw - 1.0) {
+            // Fresh timer recreated mid-Ingame at a reused address: anchor its baseline offset
+            // to curTotalPausedSec so prior pauses never clamp rawNow to 0.0.
+            slot->lastOut       = 0.0;
+            slot->basePausedSec = curTotalPausedSec;
+            slot->frozenValid   = false;
+        }
+
+        slot->lastRaw    = rawNow;
+        slot->lastUseSeq = ++g_clockUseSeq;
+
+        const double slotOffset =
+            (curTotalPausedSec > slot->basePausedSec) ? (curTotalPausedSec - slot->basePausedSec) : 0.0;
+
+        if (g_clockPaused) {
+            if (slot->frozenValid) {
+                outVal = slot->frozenVal;
+            } else {
+                outVal = rawNow - slotOffset;
+                if (outVal < 0.0) {
+                    outVal = 0.0;
+                }
+                if (outVal < slot->lastOut) {
+                    outVal = slot->lastOut;
+                }
+                slot->frozenVal   = outVal;
+                slot->frozenValid = true;
+                slot->lastOut     = outVal;
+            }
+        } else {
+            outVal = rawNow - slotOffset;
             if (outVal < 0.0) {
                 outVal = 0.0;
             }
             if (outVal < slot->lastOut) {
                 outVal = slot->lastOut;
             }
-            slot->frozenVal   = outVal;
-            slot->frozenValid = true;
-            slot->lastOut     = outVal;
+            slot->lastOut = outVal;
         }
-    } else {
-        outVal = rawNow - g_totalPausedSec;
-        if (outVal < 0.0) {
-            outVal = 0.0;
-        }
-        if (outVal < slot->lastOut) {
-            outVal = slot->lastOut;
-        }
-        slot->lastOut = outVal;
+    } __finally {
+        ReleaseSRWLockExclusive(&g_clockLock);
     }
 
-    ReleaseSRWLockExclusive(&g_clockLock);
     return outVal;
 }
 
@@ -2297,6 +2806,11 @@ void InstallSinglePlayerPauseFix() {
         !VerifyPdataFunctionBounds(kAddrUpdateGraphVoices, kAddrUpdateGraphVoicesEnd) ||
         !VerifyPdataFunctionBounds(kAddrAudioCoreAllocCmd, kAddrAudioCoreAllocCmdEnd) ||
         !VerifyPdataFunctionBounds(kAddrAudioVoiceSetPauseState, kAddrAudioVoiceSetPauseStateEnd) ||
+        !VerifyPdataFunctionBounds(kAddrCallbackArrayAddNode, kAddrCallbackArrayAddNodeEnd) ||
+        !VerifyPdataFunctionBounds(kAddrAudioCoreDeactivateCb, kAddrAudioCoreDeactivateCbEnd) ||
+        !VerifyPdataFunctionBounds(kAddrCallbackArrayDestroyCb, kAddrCallbackArrayDestroyCbEnd) ||
+        !VerifyPdataFunctionBounds(kAddrAudioCoreCompletePause, kAddrAudioCoreCompletePauseEnd) ||
+        !VerifyPdataFunctionBounds(kAddrAudioCoreCompleteResume, kAddrAudioCoreCompleteResumeEnd) ||
         !VerifyPdataFunctionBounds(kAddrFlushPending, kAddrFlushPendingEnd) ||
         !VerifyPdataFunctionBounds(kAddrFlushDeferredSeq, kAddrFlushDeferredSeqEnd) ||
         !VerifyPdataFunctionBounds(kAddrSeqUpdateSingle, kAddrSeqUpdateSingleEnd) ||
@@ -2337,6 +2851,17 @@ void InstallSinglePlayerPauseFix() {
         !VerifyBytes(kAddrUpdateGraphVoices, kSigUpdateGraphVoices, sizeof(kSigUpdateGraphVoices)) ||
         !VerifyBytes(kAddrAudioCoreAllocCmd, kSigAudioCoreAllocCmd, sizeof(kSigAudioCoreAllocCmd)) ||
         !VerifyBytes(kAddrAudioVoiceSetPauseState, kSigAudioVoiceSetPauseState, sizeof(kSigAudioVoiceSetPauseState)) ||
+        !VerifyBytes(kAddrCallbackNodeCtor, kSigCallbackNodeCtor, sizeof(kSigCallbackNodeCtor)) ||
+        !VerifyBytes(kAddrCallbackArrayAddNode, kSigCallbackArrayAddNode, sizeof(kSigCallbackArrayAddNode)) ||
+        !VerifyBytes(kAddrAudioCoreActivateCb, kSigAudioCoreActivateCb, sizeof(kSigAudioCoreActivateCb)) ||
+        !VerifyBytes(kAddrAudioCoreDeactivateCb, kSigAudioCoreDeactivateCb, sizeof(kSigAudioCoreDeactivateCb)) ||
+        !VerifyBytes(kAddrAudioCoreDestroyCb, kSigAudioCoreDestroyCb, sizeof(kSigAudioCoreDestroyCb)) ||
+        !VerifyBytes(kAddrCallbackArrayDestroyCb, kSigCallbackArrayDestroyCb, sizeof(kSigCallbackArrayDestroyCb)) ||
+        !VerifyBytes(kAddrAudioCoreCompletePause, kSigAudioCoreCompletePause, sizeof(kSigAudioCoreCompletePause)) ||
+        !VerifyBytes(kAddrAudioCoreCompleteResume, kSigAudioCoreCompleteResume, sizeof(kSigAudioCoreCompleteResume)) ||
+        !VerifyBytes(kAddrAudioCoreGetMixCycle, kSigAudioCoreGetMixCycle, sizeof(kSigAudioCoreGetMixCycle)) ||
+        !VerifyBytes(kAddrAudioCoreLock, kSigAudioCoreLock, sizeof(kSigAudioCoreLock)) ||
+        !VerifyBytes(kAddrAudioCoreUnlock, kSigAudioCoreUnlock, sizeof(kSigAudioCoreUnlock)) ||
         !VerifyBytes(kAddrFlushPending, kSigFlushPending, sizeof(kSigFlushPending)) ||
         !VerifyBytes(kAddrFlushDeferredSeq, kSigFlushDeferredSeq, sizeof(kSigFlushDeferredSeq)) ||
         !VerifyBytes(kAddrSeqUpdateSingle, kSigSeqUpdateSingle, sizeof(kSigSeqUpdateSingle)) ||
@@ -2492,6 +3017,11 @@ void ShutdownSinglePlayerPauseFix() {
         engine::SetSimulationPaused(false);
     }
     ResetSessionClockOffset();
+
+    // Under [audioCoreSys + 0x118]: destroy slot-0 callback node, directly resume any
+    // stranded non-'Pau0' voices, and wait for [audioCoreSys + 0x220] to advance by
+    // 2 mix cycles so zero ASI .text pointers remain in flight before DLL unload.
+    CleanupAndDrainAudioCoreOnShutdown();
 }
 
 } // namespace ru::gameplay

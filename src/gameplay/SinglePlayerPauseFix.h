@@ -15,16 +15,23 @@ namespace ru::gameplay {
 //   offset so all event, countdown, pursuit, Pursuit Tech, and HUD timers halt cleanly.
 // - Freezes world/vehicle/siren/VO audio via MixManager::setPaused while preserving native
 //   UI/HUD SFX, UI_FullScreen cues, and ducked Music, with exact ref-count restoration,
-//   and silences controller rumble on pause entry.
+//   bridges non-'Pau0' AudioCore generator voices ('Gns0' Ginsu engines) via a
+//   SoundGraphVoiceUpdater::update (0x141077CF0) spawn-gate + AudioCore::Voice::setPauseState
+//   (0x140FF63B0) + slot-0 pre-mix callback ([audioCoreSys + 0x150]) for exact 1-block
+//   (256-sample) 'Sen0' fades, and silences controller rumble on pause entry.
 // - Selectively pumps UI/Menu schematic entities (DelayEntity, StopWatchEntity,
 //   IntegerDeltaEntity, DeltaEntity, SequenceEntity with deferred command flush) plus
-//   purely-UI Pass 1/Pass 2 singleton updaters (LetterBoxUpdater, Map POI providers,
+//   purely-UI / Map-Route Pass 1/Pass 2 singleton updaters (LetterBoxUpdater,
+//   ClientDestinationManagerEntity, ClientUIDestinationTrackerEntity, Map POI providers,
 //   RemotePadStatusEntity, ClientUIEntityManagerEntity) on realDeltaTime while paused so
-//   Map opening, scrolling Settings lists, Popups, Dimmer, and transitions feel 100% native.
+//   Map opening, GPS Set Route, scrolling Settings lists, Popups, Dimmer, and transitions
+//   feel 100% native.
 void InstallSinglePlayerPauseFix();
 
-// Fail-safe cleanup invoked on clean DLL_PROCESS_DETACH: immediately unpauses simulation,
-// restores MixManager ref-counts, clears EngineSettings pause state, and unregisters hooks.
+// Fail-safe cleanup invoked on clean DLL_PROCESS_DETACH: unregisters hooks, unpauses
+// simulation, restores MixManager ref-counts, destroys the AudioCore slot-0 callback,
+// resumes any paused non-'Pau0' voices under [audioCoreSys + 0x118], drains in-flight
+// mixer cycles ([audioCoreSys + 0x220]), and clears EngineSettings pause state.
 void ShutdownSinglePlayerPauseFix();
 
 } // namespace ru::gameplay
