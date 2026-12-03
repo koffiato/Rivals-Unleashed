@@ -3187,7 +3187,8 @@ void ReleaseArDepthResampleResources(ArDepthResampleResources* res) noexcept {
 void ResampleArDepthBuffer(
     void* renderCtx,
     void* depthTexture,
-    const SavedArOverlayJitter& savedJitter) noexcept {
+    const SavedArOverlayJitter& savedJitter,
+    bool allowSameSizeJitterResample) noexcept {
     if (g_shuttingDownEngineSettings.load(std::memory_order_acquire)) {
         return;
     }
@@ -3241,7 +3242,7 @@ void ResampleArDepthBuffer(
     if (dstW == 0U || dstH == 0U || srcW == 0U || srcH == 0U ||
         srcDesc.SampleDesc.Count != 1U || dstDesc.SampleDesc.Count != 1U ||
         (dsvDesc.Flags & D3D11_DSV_READ_ONLY_DEPTH) != 0U ||
-        (srcW == dstW && srcH == dstH && !savedJitter.modified)) {
+        (srcW == dstW && srcH == dstH && (!allowSameSizeJitterResample || !savedJitter.modified))) {
         return;
     }
 
@@ -3419,6 +3420,28 @@ void ResampleArDepthBuffer(
     }
 }
 
+void ReadArOverlayJitterSeh(void* renderView, SavedArOverlayJitter* outSaved) noexcept {
+    outSaved->modified = false;
+    outSaved->x        = 0.0f;
+    outSaved->y        = 0.0f;
+
+    const auto rvAddr = reinterpret_cast<uintptr_t>(renderView);
+    if (!IsPlausibleUserPtr(rvAddr)) {
+        return;
+    }
+
+    __try {
+        const float jx = *reinterpret_cast<const float*>(rvAddr + kOffRenderViewJitterOffset);
+        const float jy = *reinterpret_cast<const float*>(rvAddr + kOffRenderViewJitterOffset + sizeof(float));
+        if ((jx == jx && jy == jy) && (jx != 0.0f || jy != 0.0f)) {
+            outSaved->x        = jx;
+            outSaved->y        = jy;
+            outSaved->modified = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 void ClearArOverlayJitterSeh(void* renderView, SavedArOverlayJitter* outSaved) noexcept {
     outSaved->modified = false;
     outSaved->x        = 0.0f;
@@ -3491,8 +3514,18 @@ void __fastcall Hooked_RacingFeaturesDrawArOverlays(
     // Step 1: Keep [RacingFeatures+0x50] synchronized with the output viewport on renderCtx.
     SyncRacingFeaturesOverlayViewportSeh(self, renderCtx);
 
-    // Step 2: Fast empty-AR bypass (0 matrix rebuilds, 0 D3D11 calls when no overlays are queued).
-    if (!HasAnyVisibleArOverlaysSeh(self, viewIndex)) {
+    // Step 2: Check whether any RacingFeatures road AR overlays are queued for this view.
+    const bool hasVisibleAr = HasAnyVisibleArOverlaysSeh(self, viewIndex);
+    if (!hasVisibleAr) {
+        // Even with 0 RacingFeatures road overlays, UISystem::render (slot 3 at 0x1402A6E00)
+        // depth-tests 3D Scaleform AR HUD widgets (enemy health bars, heat tags, CHECKPOINT markers)
+        // against main view's [outputRT+0x68] ([screen+0xC0]). Keep it live every main-view frame
+        // whenever ResolutionScale != 100% without rebuilding currView matrices!
+        if (viewIndex == 0U) {
+            SavedArOverlayJitter readOnlyJitter{false, 0.0f, 0.0f};
+            ReadArOverlayJitterSeh(renderView, &readOnlyJitter);
+            ResampleArDepthBuffer(renderCtx, depthTexture, readOnlyJitter, /*allowSameSizeJitterResample=*/false);
+        }
         if (g_origRacingFeaturesDrawArOverlays) {
             g_origRacingFeaturesDrawArOverlays(self, renderCtx, viewIndex, renderView, depthTexture);
         }
@@ -3505,7 +3538,7 @@ void __fastcall Hooked_RacingFeaturesDrawArOverlays(
 
     // Step 4-6: Populate [outputRT+0x68] (W_out x H_out DSV) with live de-jittered scene depth from
     // depthTexture (W_int x H_int) whenever ResolutionScale != 100% detached scene depth (or T2x jitter).
-    ResampleArDepthBuffer(renderCtx, depthTexture, savedJitter);
+    ResampleArDepthBuffer(renderCtx, depthTexture, savedJitter, /*allowSameSizeJitterResample=*/true);
 
     // Step 7: Execute original AR overlay pass and restore currView jitter.
     if (g_origRacingFeaturesDrawArOverlays) {
