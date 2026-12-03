@@ -12,7 +12,7 @@
 - **Frosty Mod Manager Not Required**: Dynamically rewires Frostbite `DataBusData` `PropertyConnection` fields in memory at runtime while remaining compatible if launched alongside Frosty mods.
 - **Full-Scene Render Interpolation**: Smoothly interpolates player/AI vehicles, wheels, lights/sirens, tire VFX, active aero spoilers/airbrakes, driver skeleton poses (`Ant.ForcePoseUpdate`), per-instance `CinebotCamera` shots, 3D AR/HUD elements (including Speed Camera tags), weapon reticules, map cursor friction, helicopters, projectiles, and procedural world animations.
 - **Native Frostbite Settings Menu Integration**: Expands the native in-game menus with live apply, two-way `RivalsUnleashed.ini` persistence, and `Reset to Default` honoring shipped Rivals Unleashed defaults:
-  - **PC Settings**: Window Mode, VSync, Limit FPS, Resolution Scale Slider (with fixed post-resample AR event chevrons), native **Anti-Aliasing** (`FXAA`, and `SMAA`), **Graphics Presets**, plus unlocked native **Texture Quality**, **Mesh Quality**, **Terrain Quality**, **Undergrowth Quality**, and **Ambient Occlusion** settings.
+  - **PC Settings**: Window Mode, VSync, Limit FPS, Resolution Scale Slider (with fixed AR overlays, health bars, and checkpoints), native **Anti-Aliasing** (`FXAA`, `SMAA`, and `SMAA T2x`), **Graphics Presets**, plus unlocked native **Texture Quality**, **Mesh Quality**, **Terrain Quality**, **Undergrowth Quality**, and **Ambient Occlusion** settings.
   - **Audio Settings**: Restored **Master Volume** slider and restored **Speakers** mixing modes (`Stereo`, `Headphones`, `5.1 Surround`, `7.1 Surround`).
   - **Game Settings & Extras**: Added in-game **Impulse Triggers**, **Skip Intro**, and **Pause in Single-Player** toggles with clear descriptions, plus a little something to top it all off.
 - **Vanilla Stability & UI/Camera Fixes**:
@@ -21,15 +21,17 @@
   - **Event Launcher Fix**: Fixes Hot Pursuit and Interceptor events failing to start or immediately aborting.
   - **Hideout Menu Camera Fix**: Fixes vanilla `Cinebot` camera sweeps restarting or snapping to world origin when backing out of Settings or Profile/Autolog submenus.
   - **Settings UI Polish**: Smooth top-to-bottom entrance cascade animations (fixing vanilla Audio's hidden-row freeze and offscreen scrolled-row flash gradients) and cleaner option descriptions.
-- **Standalone Ginsu Engine Audio Fix**: Dynamically scales the `GinsuPlayer` synthesizer slew rate and clamps sample buffers so every car's engine and NOS audio works cleanly at high FPS without custom sound bundles.
-- **Headphone Binaural Virtual Surround & LFE Sub-Bass Fix**: Replaces EAAudioCore's broken stock x64 `HrtfEncoder` with a causal 64-tap 48 kHz SADIE II D1 diffuse-field-equalized Planar-7.1 binaural DSP engine, routes non-diegetic stereo buses (Music, UI/HUD, Cinematics, VO) cleanly dry around HRTF convolution, and fixes vanilla's `V26 [LFEEffects]` `ch5 -> ch7` routing bug across Headphones, 5.1/7.1 Surround, and Stereo modes.
+- **Audio Fixes and Improvements**:
+  - **Standalone Ginsu Engine Audio Fix**: Dynamically scales the `GinsuPlayer` synthesizer slew rate and clamps sample buffers so every car's engine and NOS audio works cleanly at high FPS without custom sound bundles.
+  - **Headphone Binaural Virtual Surround**: Replaces the game's broken `HrtfEncoder` with a custom binaural DSP engine (inspired by *Unbound*), routes stereo audio (Music, UI/HUD, Cinematics, VO) through cleanly without coloring.
+  - **LFE Sub-Bass Fix**: Fixes vanilla's misrouting of subwoofer effects to the rear-left speaker (`ch5`) instead of the LFE channel (`ch7`), restoring proper subwoofer output in 5.1/7.1 Surround modes.
 - **Display & Input Hardening**: Native Frostbite borderless fullscreen and windowed display support (eliminating Alt-Tab freezes and `DXGI_ERROR_DEVICE_REMOVED` crashes), Per-Monitor V2 High-DPI awareness for 1440p/4K displays, and non-exclusive auto-reacquiring DirectInput8 keyboard handling.
 - **Impulse Triggers**: Restores Xbox Impulse Trigger haptics by porting official `XBSXRumbleConfigAsset`/`PS5RumbleConfigAsset` trigger rules and constants from *Need for Speed Unbound*.
 - **Intro & Notice Controls**:
   - Automatically bypasses both dead EA server shutdown startup popups (`Error Code: 00090005`) via the native offline singleplayer sign-in flow while preserving local savegames and DLC entitlements.
-  - Makes startup boot logos and opening intro videos skippable with any keyboard key, mouse button, or controller button, plus an optional instant intro skip (`SkipIntro = false` by default) that leaves Career/story cutscenes untouched.
+  - Makes startup boot logos and opening intro videos skippable by pressing any key, plus an optional instant intro skip (`SkipIntro`, off by default) that leaves Career/story cutscenes untouched.
 - **Faster Loading Screens**: Unlocks a 20 ms CAS bundle decompression slice during loads (vs. vanilla's 3 ms slice that sits idle 91% of each 30 FPS frame), boosts pending texture/mesh streaming queues, removes artificial 300 ms fade hold timers, and yields synchronous poll loops.
-- **Native Single-Player Pause**: Freezes gameplay simulation, event/pursuit/cooldown timers, physics, AI, world audio, and controller rumble when opening the Pause Menu while driving in Single-Player mode—keeping the Map, Settings, scrollable submenus, and menu audio fully responsive (automatically disabled in AllDrive multiplayer and Hideouts).
+- **Native Single-Player Pause**: Freezes gameplay simulation, event/pursuit/cooldown timers, physics, AI, world audio, and controller rumble when opening the pause menu while in Single-Player (automatically disabled in AllDrive multiplayer and Hideouts).
 - **Built-In Diagnostics**: Non-invasive 4-second frame-stall & crash `.pdata` stack unwinder (`HangWatchdog`) logging to `RivalsUnleashed.log`, plus a standalone `tools/AttachDebugger.ps1` live thread inspector.
 - **Flexible Deployment**: Builds as `dinput8.dll` (recommended), or `RivalsUnleashed.asi` if you want to use it with other mods.
 
@@ -71,7 +73,7 @@ WindowMode = borderless
 
 ; Drives Xbox controller Impulse Triggers effects via WGI using the official
 ; XBSXRumbleConfigAsset/PS5RumbleConfigAsset trigger rules from NFS Unbound
-; 20% trigger gate, longitudinal tire slip, gearshift pulse (true / false).
+; (20% trigger gate, longitudinal tire slip, gearshift pulse) (true / false).
 EnableImpulseTriggers = true
 
 [Graphics]
@@ -81,6 +83,7 @@ EnableImpulseTriggers = true
 ;   fxaamedium = Frostbite FXAA Medium (INI power-user option)
 ;   fxaa       = Frostbite FXAA High
 ;   smaa       = Native Frostbite subpixel morphological SMAA 1x (recommended)
+;   smaat2x    = Native SMAA T2x with FP32 depth reprojection & temporal clamping
 AntiAliasing = smaa
 
 ; Internal 3D rendering resolution percentage (50 to 150, default 100) with

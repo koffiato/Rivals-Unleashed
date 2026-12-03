@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.20)
 
-project(RivalsUnleashed VERSION 1.3.0 LANGUAGES C CXX)
+project(RivalsUnleashed VERSION 1.4.0 LANGUAGES C CXX)
 
 if(NOT WIN32)
     message(FATAL_ERROR "RivalsUnleashed only supports Windows.")
@@ -42,7 +42,7 @@ target_include_directories(safetyhook PUBLIC
     ${CMAKE_SOURCE_DIR}/external/safetyhook
 )
 if(MSVC)
-    target_compile_options(safetyhook PRIVATE /w)
+    target_compile_options(safetyhook PRIVATE /w /Zc:threadSafeInit-)
 endif()
 
 # Common library
