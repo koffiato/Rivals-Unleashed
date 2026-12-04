@@ -17,7 +17,7 @@ enum class CompositionGuide : int {
 enum class PhotoModeTab : int {
     Camera      = 0, // Tab 1: Optical Prime, Roll, DoF, Vignette, Film Grain, Chromatic Ab, Lens Flare
     Color       = 1, // Tab 2: Color Filter (LUT), Filter Strength, Exposure, Tonemapper, Bloom, Saturation, Contrast, RGB Tints, Hue
-    WorldAndCar = 2, // Tab 3: Camera Mode, Pause, Frame Step, Slow-Mo, ToD, Weather, Driver, Lights, Aero, Guide, Capture Res
+    WorldAndCar = 2, // Tab 3: Camera Mode, Pause, Slow-Mo, ToD, Weather, Driver, Lights, Aero, Guide, Capture Res
     Count       = 3,
 };
 
