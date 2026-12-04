@@ -620,8 +620,26 @@ void PinDataContainerRefCount(void* obj) noexcept {
     if (!obj) {
         return;
     }
-    // DataContainer: +0x08 m_flags (u16), +0x0A m_refCnt (u16)
-    *reinterpret_cast<uint16_t*>(reinterpret_cast<uintptr_t>(obj) + 0x0A) = 0x7FFFU;
+    // Verified via fb::DataContainer::release (0x14015CD50) & DataContainer::create (0x14014BEF0):
+    //   +0x08 (uint16_t): m_refCnt — decremented via `lock xadd dword ptr [rcx+8], -1` & tested via `movzx eax, ax`.
+    //   +0x0A (uint16_t): m_flags  — 0x0100=has 16B GUID prefix at [this-0x10], 0x0800=destroyed, 0x2000=in-place.
+    // Pin m_refCnt to 0x7FFF (32767 headroom both ways so 32-bit xadd never hits 0 or carries into m_flags),
+    // clear 0x0100 & 0x0800, and mark 0x2000 (in-place / non-heap-owned).
+    const auto base = reinterpret_cast<uintptr_t>(obj);
+    *reinterpret_cast<uint16_t*>(base + 0x08) = 0x7FFFU;
+    uint16_t& flags = *reinterpret_cast<uint16_t*>(base + 0x0A);
+    flags = static_cast<uint16_t>((flags & ~0x0900U) | 0x2000U);
+}
+
+// Frostbite 3 fb::CString::~CString (0x14011D710) skips freeing ONLY when the pointer equals
+// NFS14.exe's global empty CString sentinel at 0x141A720A0.
+const char* GetEmptyFbCString() noexcept {
+    constexpr uintptr_t kEngineEmptyCStringAddr = 0x141A720A0ULL;
+    uint8_t firstByte = 0xFF;
+    if (SafeReadU8(kEngineEmptyCStringAddr, firstByte) && firstByte == 0) {
+        return reinterpret_cast<const char*>(kEngineEmptyCStringAddr);
+    }
+    return "";
 }
 
 void* CloneDataContainer(const void* src, size_t byteSize) noexcept {
@@ -4789,13 +4807,14 @@ void* BuildPhotoModeEmptySubMenuBlueprint(const void* templateBp) noexcept {
     *reinterpret_cast<uint32_t*>(subAddr + 0x10) = 0x02000000U; // Flags
     // UIWidgetEntityData (all fb::Array fields MUST use valid empty sentinel, NEVER nullptr)
     void* const emptyArr = GetEmptyFbArray();
+    const char* const emptyStr = GetEmptyFbCString();
     *reinterpret_cast<float*>(subAddr + 0x18) = 1920.0f;
     *reinterpret_cast<float*>(subAddr + 0x1C) = 1080.0f;
     *reinterpret_cast<void**>(subAddr + 0x20) = emptyArr; // Layers
     *reinterpret_cast<void**>(subAddr + 0x28) = emptyArr; // TextureMappings
     *reinterpret_cast<void**>(subAddr + 0x30) = emptyArr; // Components
-    *reinterpret_cast<const char**>(subAddr + 0x48) = "";
-    *reinterpret_cast<const char**>(subAddr + 0x50) = "";
+    *reinterpret_cast<const char**>(subAddr + 0x48) = emptyStr;
+    *reinterpret_cast<const char**>(subAddr + 0x50) = emptyStr;
     *reinterpret_cast<void**>(subAddr + 0x58) = emptyArr; // InputEvents
     *reinterpret_cast<uint8_t*>(subAddr + 0x60) = 0; // Visible = false (launches Photo Mode immediately)
     // RaceUIWidgetEntityData
@@ -4810,8 +4829,8 @@ void* BuildPhotoModeEmptySubMenuBlueprint(const void* templateBp) noexcept {
     *reinterpret_cast<int32_t*>(subAddr + 0xB0) = 1;                      // SelectNextAction
     *reinterpret_cast<int32_t*>(subAddr + 0xB4) = 0;                      // SelectPreviousAction
     *reinterpret_cast<const char**>(subAddr + 0xB8) = "ID_RU_PHOTO_MODE"; // HeadingStringId
-    *reinterpret_cast<const char**>(subAddr + 0xC0) = "";                 // InfoBubbleLine1Text
-    *reinterpret_cast<const char**>(subAddr + 0xC8) = "";                 // InfoBubbleLine2Text
+    *reinterpret_cast<const char**>(subAddr + 0xC0) = emptyStr;           // InfoBubbleLine1Text
+    *reinterpret_cast<const char**>(subAddr + 0xC8) = emptyStr;           // InfoBubbleLine2Text
     *reinterpret_cast<uint8_t*>(subAddr + 0xD0) = 1;                      // UseInstantReturnToParent
     *reinterpret_cast<uint8_t*>(subAddr + 0xD1) = 0;                      // InfoBubbleVisible
     *reinterpret_cast<uint8_t*>(subAddr + 0xD2) = 0;                      // InfoBubbleButtonsVisible

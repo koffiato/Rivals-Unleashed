@@ -805,8 +805,8 @@ protected:
     {
         struct
         {
-            u16 m_flags;
-            u16 m_refCnt;
+            u16 m_refCnt; // +0x08: low 16 bits, verified via fb::DataContainer::release (0x14015CD50)
+            u16 m_flags;  // +0x0A: high 16 bits (0x0100=hasGuidPrefix, 0x0800=destroyed, 0x2000=inPlace)
         };
         u32 m_refCountAndId;
     };

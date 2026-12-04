@@ -37,12 +37,17 @@ constexpr uintptr_t kRdataEnd   = 0x1419F0288ULL;
 
 // Hooked Native Frostbite 3 UI Methods (.pdata exact BeginAddress + 16B prologue verified)
 constexpr uintptr_t kAddrScreenRenderEntityRender   = 0x14039AAA0ULL; // .pdata chunk 1 ..0x14039AAC4 (end ..0x14039AB1E)
+constexpr uintptr_t kAddrScreenRenderDestroyScreen  = 0x14038B8F0ULL; // .pdata 0x14038B8F0..0x14038B924 (Release & dtor)
 constexpr uintptr_t kAddrWaypointRenderEntityRender = 0x1407B1880ULL; // .pdata 0x1407B1880..0x1407B1906
 constexpr uintptr_t kAddrUIElementEntityInit        = 0x1403790C0ULL; // .pdata chunk 1 ..0x1403790DB
 
 constexpr uint8_t kPrologScreenRenderEntityRender[16] = {
     0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x83,
     0x79, 0x40, 0x00, 0x48, 0x8B, 0xD9, 0x74, 0x68,
+};
+constexpr uint8_t kPrologScreenRenderDestroyScreen[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0x79,
+    0x49, 0x00, 0x48, 0x8B, 0xD9, 0x74, 0x0A, 0xC6,
 };
 constexpr uint8_t kPrologWaypointRenderEntityRender[16] = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
@@ -307,7 +312,26 @@ void PinDataContainerRefCount(void* obj) noexcept {
     if (!obj) {
         return;
     }
-    *reinterpret_cast<uint16_t*>(reinterpret_cast<uintptr_t>(obj) + 0x0A) = 0x7FFFU;
+    // Verified via fb::DataContainer::release (0x14015CD50) & DataContainer::create (0x14014BEF0):
+    //   +0x08 (uint16_t): m_refCnt — decremented via `lock xadd dword ptr [rcx+8], -1` & tested via `movzx eax, ax`.
+    //   +0x0A (uint16_t): m_flags  — 0x0100=has 16B GUID prefix at [this-0x10], 0x0800=destroyed, 0x2000=in-place.
+    // Pin m_refCnt to 0x7FFF (32767 headroom both ways so 32-bit xadd never hits 0 or carries into m_flags),
+    // clear 0x0100 & 0x0800, and mark 0x2000 (in-place / non-heap-owned).
+    const auto base = reinterpret_cast<uintptr_t>(obj);
+    *reinterpret_cast<uint16_t*>(base + 0x08) = 0x7FFFU;
+    uint16_t& flags = *reinterpret_cast<uint16_t*>(base + 0x0A);
+    flags = static_cast<uint16_t>((flags & ~0x0900U) | 0x2000U);
+}
+
+// Frostbite 3 fb::CString::~CString (0x14011D710) skips freeing ONLY when the pointer equals
+// NFS14.exe's global empty CString sentinel at 0x141A720A0.
+const char* GetEmptyFbCString() noexcept {
+    constexpr uintptr_t kEngineEmptyCStringAddr = 0x141A720A0ULL;
+    uint8_t firstByte = 0xFF;
+    if (SafeReadU8(kEngineEmptyCStringAddr, firstByte) && firstByte == 0) {
+        return reinterpret_cast<const char*>(kEngineEmptyCStringAddr);
+    }
+    return "";
 }
 
 void* CloneDataContainer(const void* src, size_t byteSize) noexcept {
@@ -497,6 +521,7 @@ std::atomic<const void*> g_photoModeScreenDataCop{nullptr};
 
 // Persistent inline hooks (NoDestruct skips ExitProcess CRT teardown)
 ru::NoDestruct<SafetyHookInline> g_screenRenderHook{};
+ru::NoDestruct<SafetyHookInline> g_screenDestroyHook{};
 ru::NoDestruct<SafetyHookInline> g_waypointRenderHook{};
 ru::NoDestruct<SafetyHookInline> g_uiElementInitHook{};
 
@@ -675,20 +700,21 @@ void InitUIElementBase(
     float w,
     float h,
     bool visible) noexcept {
+    const char* const emptyStr = GetEmptyFbCString();
     *reinterpret_cast<uintptr_t*>(addr + 0x00) = vft;
     PinDataContainerRefCount(reinterpret_cast<void*>(addr));
     *reinterpret_cast<uint32_t*>(addr + 0x10) = 0x02000000U; // EntityData::Flags
-    *reinterpret_cast<const char**>(addr + 0x18) = instName ? instName : "";
+    *reinterpret_cast<const char**>(addr + 0x18) = (instName && instName[0] != '\0') ? instName : emptyStr;
     // UIElementTransform: Rotation=(0,0,0), RotationPivot=(0.5, 0.0, 0.5), Z=0, PropertyName=""
     *reinterpret_cast<float*>(addr + 0x30) = 0.5f;
     *reinterpret_cast<float*>(addr + 0x38) = 0.5f;
-    *reinterpret_cast<const char**>(addr + 0x48) = "";
+    *reinterpret_cast<const char**>(addr + 0x48) = emptyStr;
     // UIElementColor: white (1,1,1,1), PropertyName=""
     *reinterpret_cast<float*>(addr + 0x50) = 1.0f;
     *reinterpret_cast<float*>(addr + 0x54) = 1.0f;
     *reinterpret_cast<float*>(addr + 0x58) = 1.0f;
     *reinterpret_cast<float*>(addr + 0x60) = 1.0f;
-    *reinterpret_cast<const char**>(addr + 0x68) = "";
+    *reinterpret_cast<const char**>(addr + 0x68) = emptyStr;
     // InstanceNameHash, Size, LayoutMode(AnchorOffset=0), Offset, Anchor(0,0)
     *reinterpret_cast<uint32_t*>(addr + 0x90) = Fnv1Hash32(instName);
     *reinterpret_cast<float*>(addr + 0x94) = w;
@@ -860,11 +886,12 @@ void* CreateLayerData(const char* layerName, const std::vector<void*>& elems) no
     uintptr_t vft = fb_patch::FindVtableForClass("UIElementLayerEntityData");
     if (vft == 0) vft = kVtableUIElementLayerEntityData;
 
+    const char* const emptyStr = GetEmptyFbCString();
     const auto addr = reinterpret_cast<uintptr_t>(layer);
     *reinterpret_cast<uintptr_t*>(addr + 0x00)   = vft;
     PinDataContainerRefCount(layer);
     *reinterpret_cast<uint32_t*>(addr + 0x10)    = 0x02000000U;
-    *reinterpret_cast<const char**>(addr + 0x18) = layerName ? layerName : "";
+    *reinterpret_cast<const char**>(addr + 0x18) = (layerName && layerName[0] != '\0') ? layerName : emptyStr;
     *reinterpret_cast<void***>(addr + 0x20)      =
         elems.empty() ? static_cast<void**>(GetEmptyFbArray()) : AllocFbArray(elems.data(), elems.size());
     // UIElementInclusionSettings (+0x28): CustomInclusionCritera MUST be valid empty fb::Array, not nullptr
@@ -872,8 +899,8 @@ void* CreateLayerData(const char* layerName, const std::vector<void*>& elems) no
     *reinterpret_cast<uint32_t*>(addr + 0x30)    = 0x01010101U; // SP, MP, Win32, Xenon
     *reinterpret_cast<uint32_t*>(addr + 0x34)    = 0x01010101U; // Ps3, Gen4a, Gen4b, SD
     *reinterpret_cast<uint8_t*>(addr + 0x38)     = 1;           // HD
-    *reinterpret_cast<const char**>(addr + 0x50) = "";
-    *reinterpret_cast<const char**>(addr + 0x58) = "";
+    *reinterpret_cast<const char**>(addr + 0x50) = emptyStr;
+    *reinterpret_cast<const char**>(addr + 0x58) = emptyStr;
     *reinterpret_cast<uint8_t*>(addr + 0x60)     = 1; // Visible
     return layer;
 }
@@ -1077,6 +1104,7 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     uintptr_t bpVft = fb_patch::FindVtableForClass("UIWidgetBlueprint");
     if (bpVft == 0) bpVft = kVtableUIWidgetBlueprint;
 
+    const char* const emptyStr = GetEmptyFbCString();
     const auto wAddr = reinterpret_cast<uintptr_t>(rootWidget);
     *reinterpret_cast<uintptr_t*>(wAddr + 0x00)   = widgetVft;
     PinDataContainerRefCount(rootWidget);
@@ -1086,8 +1114,8 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     *reinterpret_cast<void***>(wAddr + 0x20)      = AllocFbArray(allLayers, 5);
     *reinterpret_cast<void**>(wAddr + 0x28)       = res.textureMappingsArr ? res.textureMappingsArr : GetEmptyFbArray();
     *reinterpret_cast<void**>(wAddr + 0x30)       = GetEmptyFbArray(); // Components
-    *reinterpret_cast<const char**>(wAddr + 0x48) = "";
-    *reinterpret_cast<const char**>(wAddr + 0x50) = "";
+    *reinterpret_cast<const char**>(wAddr + 0x48) = emptyStr;
+    *reinterpret_cast<const char**>(wAddr + 0x50) = emptyStr;
     *reinterpret_cast<void**>(wAddr + 0x58)       = GetEmptyFbArray(); // InputEvents
     *reinterpret_cast<uint8_t*>(wAddr + 0x60)     = 1;    // Visible
     *reinterpret_cast<float*>(wAddr + 0x68)       = 1.0f; // WidgetAlpha
@@ -1675,9 +1703,6 @@ void PatchDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
     const bool alreadyPatched =
         (it != g_patchedHudBlueprints.end() && liveObjectsArr != 0 && it->second == liveObjectsArr);
     ReleaseSRWLockExclusive(&g_blueprintLock);
-    if (alreadyPatched) {
-        return;
-    }
 
     void* const* origObjects = nullptr;
     const size_t objCount = ReadFbArraySpan<void*>(bpAddr + 0x40, origObjects);
@@ -1690,6 +1715,7 @@ void PatchDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
 
     const void* hudScreenData = nullptr;
     uintptr_t hudWidgetBp = 0;
+    bool alreadyHasPhotoScreen = false;
     for (size_t i = 0; i < objCount; ++i) {
         if (!origObjects[i]) {
             continue;
@@ -1702,13 +1728,14 @@ void PatchDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
             SafeReadPtr(objAddr + 0x18, childBp) && IsPlausibleAddr(childBp) &&
             SafeReadCStr(childBp + 0x10, childName) && childName) {
             if (std::strcmp(childName, kPhotoModeBlueprintName) == 0) {
-                AcquireSRWLockExclusive(&g_blueprintLock);
-                g_patchedHudBlueprints[bpAddr] = liveObjectsArr;
-                ReleaseSRWLockExclusive(&g_blueprintLock);
-                return; // Already injected
-            }
-            if (MatchSuffixIgnoreCase(childName, "RacerHudRootWidget") ||
-                MatchSuffixIgnoreCase(childName, "CopHudRootWidget")) {
+                alreadyHasPhotoScreen = true;
+                if (isCopHud) {
+                    g_photoModeScreenDataCop.store(origObjects[i], std::memory_order_release);
+                } else {
+                    g_photoModeScreenDataRacer.store(origObjects[i], std::memory_order_release);
+                }
+            } else if (MatchSuffixIgnoreCase(childName, "RacerHudRootWidget") ||
+                       MatchSuffixIgnoreCase(childName, "CopHudRootWidget")) {
                 hudScreenData = origObjects[i];
                 hudWidgetBp   = childBp;
             }
@@ -1719,6 +1746,7 @@ void PatchDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
     }
 
     // Harvest resident fonts & TextureMappings from RacerHudRootWidget / CopHudRootWidget
+    // (always refresh even when alreadyPatched so cross-faction Racer <-> Cop switches never hold stale fonts)
     uintptr_t widgetRefVft = fb_patch::FindVtableForClass("UIElementWidgetReferenceEntityData");
     if (widgetRefVft == 0) widgetRefVft = kVtableWidgetRefEntityData;
     uintptr_t textFieldVft = fb_patch::FindVtableForClass("RaceUIElementTextFieldEntityData");
@@ -1733,6 +1761,14 @@ void PatchDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
     void* photoModeBp = BuildOrUpdatePhotoModeRootBlueprint(res);
     ReleaseSRWLockExclusive(&g_blueprintLock);
     if (!photoModeBp) {
+        return;
+    }
+
+    if (alreadyPatched || alreadyHasPhotoScreen) {
+        g_currentHudIsCop.store(isCopHud, std::memory_order_release);
+        AcquireSRWLockExclusive(&g_blueprintLock);
+        g_patchedHudBlueprints[bpAddr] = liveObjectsArr;
+        ReleaseSRWLockExclusive(&g_blueprintLock);
         return;
     }
 
@@ -1920,6 +1956,26 @@ void __fastcall Hooked_ScreenRenderEntityRender(void* self) {
     g_screenRenderHook->call<void>(self);
 }
 
+void __fastcall Hooked_ScreenRenderDestroyScreen(void* self) {
+    ScopedHookCall activeCall;
+
+    if (!g_shuttingDown.load(std::memory_order_acquire) && self && IsPhotoModeScreenEntitySeh(self)) {
+        // When [self + 0x49] (inRender) == 0, destroyScreen synchronously destroys m_screen (+0x40)
+        // and all 182 child UIElement entities (e.g. Pause Menu Release event, Hideout/Garage, restart).
+        // Evict all live entity pointers BEFORE teardown so no dangling writes can ever occur!
+        uint8_t inRender = 0;
+        (void)SafeReadU8(reinterpret_cast<uintptr_t>(self) + 0x49, inRender);
+        if (inRender == 0) {
+            if (g_photoModeScreenEntity.load(std::memory_order_acquire) == self) {
+                g_photoModeScreenEntity.store(nullptr, std::memory_order_release);
+            }
+            ClearAllLiveEntities();
+        }
+    }
+
+    g_screenDestroyHook->call<void>(self);
+}
+
 void __fastcall Hooked_WaypointRenderEntityRender(void* self) {
     ScopedHookCall activeCall;
 
@@ -2030,6 +2086,12 @@ void InstallPhotoModeUI() {
         "ClientUIScreenRenderEntity::render",
         kPrologScreenRenderEntityRender) ? 1 : 0;
     hooked += TryInstallInlineHook(
+        kAddrScreenRenderDestroyScreen,
+        &Hooked_ScreenRenderDestroyScreen,
+        g_screenDestroyHook,
+        "ClientUIScreenRenderEntity::destroyScreen",
+        kPrologScreenRenderDestroyScreen) ? 1 : 0;
+    hooked += TryInstallInlineHook(
         kAddrWaypointRenderEntityRender,
         &Hooked_WaypointRenderEntityRender,
         g_waypointRenderHook,
@@ -2045,7 +2107,7 @@ void InstallPhotoModeUI() {
     fb_patch::RegisterPreInstantiateCallback(&OnPreInstantiateBlueprint);
     fb_patch::InstallBlueprintPatcher();
 
-    log::Info("PhotoModeUI active (%zu/3 inline Frostbite UI hooks + RacerHUD/CopHUD native screen injector).", hooked);
+    log::Info("PhotoModeUI active (%zu/4 inline Frostbite UI hooks + RacerHUD/CopHUD native screen injector).", hooked);
 }
 
 void ShutdownPhotoModeUI() {
@@ -2058,6 +2120,7 @@ void ShutdownPhotoModeUI() {
     ru::ui::SetLaunchPhotoModeFromMenuCallback(nullptr);
 
     g_screenRenderHook->reset();
+    g_screenDestroyHook->reset();
     g_waypointRenderHook->reset();
     g_uiElementInitHook->reset();
 
