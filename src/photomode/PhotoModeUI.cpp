@@ -212,6 +212,15 @@ float ExpSmoothFactor(float speed, float dt) noexcept {
     return 1.0f - std::exp(-speed * dt);
 }
 
+RgbColor LerpColor(RgbColor a, RgbColor b, float t) noexcept {
+    const float c = std::clamp(t, 0.0f, 1.0f);
+    return {
+        a.r + (b.r - a.r) * c,
+        a.g + (b.g - a.g) * c,
+        a.b + (b.b - a.b) * c,
+    };
+}
+
 int FindNearestApertureIndex(float fStop) noexcept {
     const float clamped = std::clamp((fStop > 0.0f) ? fStop : 5.6f, 1.0f, 32.0f);
     const float logVal  = std::log2(clamped);
@@ -629,6 +638,7 @@ struct PhotoModeUiLayout {
     bool  built                 = false;
     bool  hasMenuTextures       = false;
     bool  hasEasyDriveTextures  = false;
+    bool  hasAllDriveTextures   = false;
     bool  has360ButtonIcons     = false;
     bool  hasPcButtonIcons      = false;
     void* rootBlueprint         = nullptr;
@@ -680,7 +690,15 @@ struct PhotoModeUiLayout {
     int statusModeText  = -1; // Tier 3 (32pt) right-aligned borderless at -166: "ORBIT CAMERA" / "FREE-FLY CAMERA"
     int statusStateText = -1; // Tier 1 (24pt) right-aligned borderless at -166: SP-gold "PAUSED" / "MULTIPLAYER" or "LIVE" (+ EV if != 0)
 
-    int reticleBars[10] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    // Dead-Center SOTA Mirrorless Viewfinder Crosshair / AF Reticle (22 slots, centered at 960x540)
+    int reticleArmShadows[4] = {-1, -1, -1, -1}; // W, E, N, S dark contrast backing behind broken hairline arms
+    int reticleSpotRing      = -1;               // Native "AlldriveHalo" (AllDriveTextureMap) 38x38 optical metering circle
+    int reticleCrossArms[4]  = {-1, -1, -1, -1}; // W, E, N, S broken hairline arms (15x1.5 / 1.5x15, open ±9px center)
+    int reticleCenterDot     = -1;               // Pinpoint 2.5x2.5 center focus dot at (960, 540)
+    int reticleCorners[8]    = {-1, -1, -1, -1, -1, -1, -1, -1}; // TL/TR/BL/BR 1.5px 3:2 AF corner brackets (±42x±28)
+    int reticleRangeTicks[2] = {-1, -1};         // Left/Right horizontal optical rangefinder ticks (±56, 0)
+    int reticleFocusTagBg    = -1;               // Feathered dark "reward_line" contrast backing behind micro focus tag
+    int reticleFocusText     = -1;               // Tier 0 (16pt) crisp "AF 14.2m" / "MF 6.0m" micro-readout
 
     // Layer 3: Borderless Left Settings List (100% Shipped Vanilla ALL DRIVE / PC SETTINGS Parity!)
     // Exact UIMenuButtonBackground + UIMenuSelectorButton / UIMenuSliderButton (ZERO vertical sliding!)
@@ -759,8 +777,11 @@ struct UiAnimState {
     bool    compassApertureInit       = false;
     float   compassApertureFlashAlpha = 0.0f;
 
-    float   focusPulseAlpha       = 0.0f; // Softly pulses AF viewfinder brackets inward on focus change
-    float   shutterFlashAlpha     = 0.0f; // 0..1 camera shutter white flash decay
+    float   focusLockPulse        = 0.0f;  // 0..1 crisp AF-lock corner contraction & frost glint (decays smoothly)
+    float   focusTagActivity      = 0.0f;  // 0..1 brightens micro AF/MF distance tag to 0.85 during focus activity
+    float   focusQuietTimer       = 1.0f;  // Elapsed steady time since last focus distance change (triggers AF lock on settle)
+    bool    focusPendingLock      = false; // True while AF distance is changing; fires lock confirmation on settle
+    float   shutterFlashAlpha     = 0.0f;  // 0..1 camera shutter white flash decay
 };
 
 UiAnimState g_anim{};
@@ -911,6 +932,7 @@ struct HarvestedHudResources {
     void* textureMappingsArr   = nullptr;
     bool  hasMenuTextures      = false;
     bool  hasEasyDriveTextures = false;
+    bool  hasAllDriveTextures  = false;
     bool  has360ButtonIcons    = false;
     bool  hasPcButtonIcons     = false;
 };
@@ -1032,6 +1054,9 @@ void HarvestHudResourcesRecursive(
             }
             if (ContainsIgnoreCase(mappingName, "SharedEasyDriveTextureMap")) {
                 out.hasEasyDriveTextures = true;
+            }
+            if (ContainsIgnoreCase(mappingName, "AllDriveTextureMap")) {
+                out.hasAllDriveTextures = true;
             }
             if (ContainsIgnoreCase(mappingName, "360ButtonIconTextureMappingAsset")) {
                 out.has360ButtonIcons = true;
@@ -1627,6 +1652,7 @@ void RefreshBlueprintResources(const HarvestedHudResources& res) noexcept {
     }
     g_layout.hasMenuTextures      = res.hasMenuTextures;
     g_layout.hasEasyDriveTextures = res.hasEasyDriveTextures;
+    g_layout.hasAllDriveTextures  = res.hasAllDriveTextures;
     g_layout.has360ButtonIcons    = res.has360ButtonIcons;
     g_layout.hasPcButtonIcons     = res.hasPcButtonIcons;
     if (g_layout.rootWidgetData && res.textureMappingsArr) {
@@ -1653,6 +1679,7 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     g_slotCount                   = 0;
     g_layout.hasMenuTextures      = res.hasMenuTextures;
     g_layout.hasEasyDriveTextures = res.hasEasyDriveTextures;
+    g_layout.hasAllDriveTextures  = res.hasAllDriveTextures;
     g_layout.has360ButtonIcons    = res.has360ButtonIcons;
     g_layout.hasPcButtonIcons     = res.hasPcButtonIcons;
 
@@ -1838,17 +1865,47 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
         layer2Elems, res, 1, "pm_st_tx", "PAUSED",
         -kProfileRightMarginX, 112.0f, 360.0f, 28.0f, kAlignRight, kColorGoldSp, 1.00f, true, 1.0f, 0.0f);
 
-    // Dead-Center Precision Viewfinder AF Corner Brackets (Anchor=(0.5, 0.5); softly pull inward on AF focus lock!)
-    g_layout.reticleBars[0] = CreateFillElement(layer2Elems, "pm_ret_tl_h", -50.0f, -37.0f, 16.0f, 2.0f, kColorWhite, 0.38f, true, 0.5f, 0.5f);
-    g_layout.reticleBars[1] = CreateFillElement(layer2Elems, "pm_ret_tl_v", -57.0f, -30.0f, 2.0f, 16.0f, kColorWhite, 0.38f, true, 0.5f, 0.5f);
-    g_layout.reticleBars[2] = CreateFillElement(layer2Elems, "pm_ret_tr_h",  50.0f, -37.0f, 16.0f, 2.0f, kColorWhite, 0.38f, true, 0.5f, 0.5f);
-    g_layout.reticleBars[3] = CreateFillElement(layer2Elems, "pm_ret_tr_v",  57.0f, -30.0f, 2.0f, 16.0f, kColorWhite, 0.38f, true, 0.5f, 0.5f);
-    g_layout.reticleBars[4] = CreateFillElement(layer2Elems, "pm_ret_bl_h", -50.0f,  37.0f, 16.0f, 2.0f, kColorWhite, 0.38f, true, 0.5f, 0.5f);
-    g_layout.reticleBars[5] = CreateFillElement(layer2Elems, "pm_ret_bl_v", -57.0f,  30.0f, 2.0f, 16.0f, kColorWhite, 0.38f, true, 0.5f, 0.5f);
-    g_layout.reticleBars[6] = CreateFillElement(layer2Elems, "pm_ret_br_h",  50.0f,  37.0f, 16.0f, 2.0f, kColorWhite, 0.38f, true, 0.5f, 0.5f);
-    g_layout.reticleBars[7] = CreateFillElement(layer2Elems, "pm_ret_br_v",  57.0f,  30.0f, 2.0f, 16.0f, kColorWhite, 0.38f, true, 0.5f, 0.5f);
-    g_layout.reticleBars[8] = CreateFillElement(layer2Elems, "pm_ret_c_h",    0.0f,   0.0f,  8.0f, 2.0f, kColorWhite, 0.28f, true, 0.5f, 0.5f);
-    g_layout.reticleBars[9] = CreateFillElement(layer2Elems, "pm_ret_c_v",    0.0f,   0.0f,  2.0f, 8.0f, kColorWhite, 0.28f, true, 0.5f, 0.5f);
+    // Dead-Center SOTA Mirrorless Viewfinder Crosshair / AF Reticle (22 slots, Anchor=(0.5, 0.5) -> exact 960x540)
+    // Inspired by Sony a1 / Leica SL3 / Canon R5 optical viewfinders in NFS Rivals' crisp white/frost monochrome style:
+    //   1. Dark contrast hairline backing (4 arms) so center aim reads crisply on blinding Mount Providence snow
+    //   2. Native 256x256 pure-white "AlldriveHalo" optical spot-metering circle (AllDriveTextureMap, 38x38px -> r~17px)
+    //   3. Broken hairline center crosshair (4 razor 1.5px arms, 15px long, clean ±9px open center) + 2.5x2.5px pinpoint dot
+    //   4. Precision 3:2 outer AF corner L-brackets (84x56px -> ±42x±28px, 12px legs, 1.5px stroke, smoothly contract on lock)
+    //   5. Subtle outer horizontal optical rangefinder ticks (±56px, 8x1.5px)
+    //   6. Micro 16pt focus readout ("AF 14.2m" / "MF 6.0m") over feathered dark "reward_line" tucked cleanly at Y = 540 + 39
+    g_layout.reticleArmShadows[0] = CreateFillElement(layer2Elems, "pm_ret_sh_w", -16.5f,   0.0f, 17.0f, 3.5f, kColorBlack, 0.22f, true, 0.5f, 0.5f);
+    g_layout.reticleArmShadows[1] = CreateFillElement(layer2Elems, "pm_ret_sh_e",  16.5f,   0.0f, 17.0f, 3.5f, kColorBlack, 0.22f, true, 0.5f, 0.5f);
+    g_layout.reticleArmShadows[2] = CreateFillElement(layer2Elems, "pm_ret_sh_n",   0.0f, -16.5f,  3.5f, 17.0f, kColorBlack, 0.22f, true, 0.5f, 0.5f);
+    g_layout.reticleArmShadows[3] = CreateFillElement(layer2Elems, "pm_ret_sh_s",   0.0f,  16.5f,  3.5f, 17.0f, kColorBlack, 0.22f, true, 0.5f, 0.5f);
+
+    g_layout.reticleSpotRing = CreateBitmapElement(
+        layer2Elems, "pm_ret_ring", "AlldriveHalo",
+        0.0f, 0.0f, 38.0f, 38.0f, kColorWhite, 0.22f, res.hasAllDriveTextures, 0.5f, 0.5f, 0.0f);
+
+    g_layout.reticleCrossArms[0] = CreateFillElement(layer2Elems, "pm_ret_arm_w", -16.5f,   0.0f, 15.0f, 1.5f, kColorWhite, 0.46f, true, 0.5f, 0.5f);
+    g_layout.reticleCrossArms[1] = CreateFillElement(layer2Elems, "pm_ret_arm_e",  16.5f,   0.0f, 15.0f, 1.5f, kColorWhite, 0.46f, true, 0.5f, 0.5f);
+    g_layout.reticleCrossArms[2] = CreateFillElement(layer2Elems, "pm_ret_arm_n",   0.0f, -16.5f,  1.5f, 15.0f, kColorWhite, 0.46f, true, 0.5f, 0.5f);
+    g_layout.reticleCrossArms[3] = CreateFillElement(layer2Elems, "pm_ret_arm_s",   0.0f,  16.5f,  1.5f, 15.0f, kColorWhite, 0.46f, true, 0.5f, 0.5f);
+    g_layout.reticleCenterDot    = CreateFillElement(layer2Elems, "pm_ret_dot",     0.0f,   0.0f,  2.5f,  2.5f, kColorWhite, 0.58f, true, 0.5f, 0.5f);
+
+    g_layout.reticleCorners[0] = CreateFillElement(layer2Elems, "pm_ret_tl_h", -36.0f,  -27.25f, 12.0f,  1.5f, kColorWhite, 0.46f, true, 0.5f, 0.5f);
+    g_layout.reticleCorners[1] = CreateFillElement(layer2Elems, "pm_ret_tl_v", -41.25f, -22.0f,   1.5f, 12.0f, kColorWhite, 0.46f, true, 0.5f, 0.5f);
+    g_layout.reticleCorners[2] = CreateFillElement(layer2Elems, "pm_ret_tr_h",  36.0f,  -27.25f, 12.0f,  1.5f, kColorWhite, 0.46f, true, 0.5f, 0.5f);
+    g_layout.reticleCorners[3] = CreateFillElement(layer2Elems, "pm_ret_tr_v",  41.25f, -22.0f,   1.5f, 12.0f, kColorWhite, 0.46f, true, 0.5f, 0.5f);
+    g_layout.reticleCorners[4] = CreateFillElement(layer2Elems, "pm_ret_bl_h", -36.0f,   27.25f, 12.0f,  1.5f, kColorWhite, 0.46f, true, 0.5f, 0.5f);
+    g_layout.reticleCorners[5] = CreateFillElement(layer2Elems, "pm_ret_bl_v", -41.25f,  22.0f,   1.5f, 12.0f, kColorWhite, 0.46f, true, 0.5f, 0.5f);
+    g_layout.reticleCorners[6] = CreateFillElement(layer2Elems, "pm_ret_br_h",  36.0f,   27.25f, 12.0f,  1.5f, kColorWhite, 0.46f, true, 0.5f, 0.5f);
+    g_layout.reticleCorners[7] = CreateFillElement(layer2Elems, "pm_ret_br_v",  41.25f,  22.0f,   1.5f, 12.0f, kColorWhite, 0.46f, true, 0.5f, 0.5f);
+
+    g_layout.reticleRangeTicks[0] = CreateFillElement(layer2Elems, "pm_ret_tk_l", -56.0f, 0.0f, 8.0f, 1.5f, kColorWhite, 0.32f, true, 0.5f, 0.5f);
+    g_layout.reticleRangeTicks[1] = CreateFillElement(layer2Elems, "pm_ret_tk_r",  56.0f, 0.0f, 8.0f, 1.5f, kColorWhite, 0.32f, true, 0.5f, 0.5f);
+
+    g_layout.reticleFocusTagBg = CreateBitmapElement(
+        layer2Elems, "pm_ret_fbg", "reward_line",
+        0.0f, 39.0f, 104.0f, 18.0f, kColorBlack, 0.18f, res.hasMenuTextures, 0.5f, 0.5f, 0.0f);
+    g_layout.reticleFocusText = CreateTextElement(
+        layer2Elems, res, 0, "pm_ret_ftx", "AF 4.2m",
+        0.0f, 39.0f, 156.0f, 20.0f, kAlignCenter, kColorWhite, 0.38f, true, 0.5f, 0.5f);
 
     void* layer2 = CreateLayerData("PM_Layer_Header_Compass", layer2Elems);
 
@@ -2050,11 +2107,12 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     g_layout.built          = true;
 
     log::Info(
-        "PhotoModeUI: built 1:1 vanilla Frostbite UIWidgetBlueprint (%zu/%zu slots, menuTex=%s, easyDriveTex=%s, 360icons=%s, pcIcons=%s).",
+        "PhotoModeUI: built 1:1 vanilla Frostbite UIWidgetBlueprint (%zu/%zu slots, menuTex=%s, easyDriveTex=%s, allDriveTex=%s, 360icons=%s, pcIcons=%s).",
         g_slotCount,
         kMaxUiSlots,
         res.hasMenuTextures ? "yes" : "no",
         res.hasEasyDriveTextures ? "yes" : "no",
+        res.hasAllDriveTextures ? "yes" : "no",
         res.has360ButtonIcons ? "yes" : "no",
         res.hasPcButtonIcons ? "yes" : "no");
     return rootBp;
@@ -2357,7 +2415,18 @@ void HideAllPhotoModeLayersExceptToastAndFlash() noexcept {
 
     SetSlotVisible(g_layout.statusModeText, false);
     SetSlotVisible(g_layout.statusStateText, false);
-    for (int id : g_layout.reticleBars) SetSlotVisible(id, false);
+    for (int id : g_layout.reticleArmShadows) { SetSlotVisible(id, false); SetSlotColor(id, kColorBlack, 0.0f); }
+    SetSlotVisible(g_layout.reticleSpotRing, false);
+    SetSlotColor(g_layout.reticleSpotRing, kColorWhite, 0.0f);
+    for (int id : g_layout.reticleCrossArms) { SetSlotVisible(id, false); SetSlotColor(id, kColorWhite, 0.0f); }
+    SetSlotVisible(g_layout.reticleCenterDot, false);
+    SetSlotColor(g_layout.reticleCenterDot, kColorWhite, 0.0f);
+    for (int id : g_layout.reticleCorners) { SetSlotVisible(id, false); SetSlotColor(id, kColorWhite, 0.0f); }
+    for (int id : g_layout.reticleRangeTicks) { SetSlotVisible(id, false); SetSlotColor(id, kColorWhite, 0.0f); }
+    SetSlotVisible(g_layout.reticleFocusTagBg, false);
+    SetSlotColor(g_layout.reticleFocusTagBg, kColorBlack, 0.0f);
+    SetSlotVisible(g_layout.reticleFocusText, false);
+    SetSlotColor(g_layout.reticleFocusText, kColorWhite, 0.0f);
 
     // Layer 3: Borderless Settings List
     SetChromaticPanelVisible(g_layout.drawerSel, false);
@@ -2472,7 +2541,10 @@ void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
         g_anim.compassFocalFlashAlpha    = 0.0f;
         g_anim.compassApertureInit       = false;
         g_anim.compassApertureFlashAlpha = 0.0f;
-        g_anim.focusPulseAlpha           = 0.0f;
+        g_anim.focusLockPulse            = 0.0f;
+        g_anim.focusTagActivity          = 0.0f;
+        g_anim.focusQuietTimer           = 1.0f;
+        g_anim.focusPendingLock          = false;
         g_anim.lastTab                   = -1;
         g_anim.lastSelectedRow           = -1;
         g_anim.lastPrimeIndex            = -1;
@@ -2499,7 +2571,10 @@ void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
         g_anim.compassFocalFlashAlpha    = 0.0f;
         g_anim.compassApertureInit       = false;
         g_anim.compassApertureFlashAlpha = 0.0f;
-        g_anim.focusPulseAlpha           = 0.0f;
+        g_anim.focusLockPulse            = 0.75f; // Crisp optical acquire pulse on Photo Mode entry
+        g_anim.focusTagActivity          = 0.85f;
+        g_anim.focusQuietTimer           = 1.0f;
+        g_anim.focusPendingLock          = false;
         g_anim.lastTab                   = curTab;
         g_anim.lastSelectedRow           = selIdx;
         g_anim.lastPrimeIndex            = primeIdx;
@@ -2559,9 +2634,36 @@ void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
     }
     g_anim.lastApertureIndex = apIdx;
 
-    if ((g_anim.lastFocusDist > 0.0f && std::fabs(vm.focusDistanceMeters - g_anim.lastFocusDist) > 0.15f) ||
-        (vm.autoFocus != g_anim.lastAutoFocus)) {
-        g_anim.focusPulseAlpha = std::max(g_anim.focusPulseAlpha, 0.90f);
+    // Mirrorless optical focus-lock feedback:
+    //   - Mode switch (AF <-> MF): immediate crisp contraction + frost glint
+    //   - AF panning (distance changing): brighten micro focus tag & arm lock confirmation; fire crisp lock contraction when settled (~85ms)
+    //   - Manual Focus adjusting: immediate live tactile response & bright distance readout
+    const float focusDistDelta =
+        (g_anim.lastFocusDist > 0.0f) ? std::fabs(vm.focusDistanceMeters - g_anim.lastFocusDist) : 0.0f;
+    const bool focusModeChanged = (vm.autoFocus != g_anim.lastAutoFocus);
+    const bool focusDistChanged = (focusDistDelta > 0.08f);
+    if (focusModeChanged) {
+        g_anim.focusLockPulse   = 1.0f;
+        g_anim.focusTagActivity = 1.0f;
+        g_anim.focusQuietTimer  = 1.0f;
+        g_anim.focusPendingLock = false;
+    } else if (focusDistChanged) {
+        g_anim.focusTagActivity = 1.0f;
+        g_anim.focusQuietTimer  = 0.0f;
+        if (!vm.autoFocus) {
+            g_anim.focusLockPulse   = std::max(g_anim.focusLockPulse, 0.55f);
+            g_anim.focusPendingLock = false;
+        } else {
+            g_anim.focusLockPulse   = std::max(g_anim.focusLockPulse, 0.24f);
+            g_anim.focusPendingLock = true;
+        }
+    } else {
+        g_anim.focusQuietTimer = std::min(1.0f, g_anim.focusQuietTimer + dt);
+        if (g_anim.focusPendingLock && g_anim.focusQuietTimer >= 0.085f) {
+            g_anim.focusLockPulse   = 1.0f;
+            g_anim.focusTagActivity = 1.0f;
+            g_anim.focusPendingLock = false;
+        }
     }
     g_anim.lastFocusDist = vm.focusDistanceMeters;
     g_anim.lastAutoFocus = vm.autoFocus;
@@ -2574,9 +2676,13 @@ void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
         g_anim.compassApertureFlashAlpha *= std::exp(-8.5f * dt);
         if (g_anim.compassApertureFlashAlpha < 0.004f) g_anim.compassApertureFlashAlpha = 0.0f;
     }
-    if (g_anim.focusPulseAlpha > 0.001f) {
-        g_anim.focusPulseAlpha *= std::exp(-6.5f * dt);
-        if (g_anim.focusPulseAlpha < 0.004f) g_anim.focusPulseAlpha = 0.0f;
+    if (g_anim.focusLockPulse > 0.001f) {
+        g_anim.focusLockPulse *= std::exp(-7.2f * dt);
+        if (g_anim.focusLockPulse < 0.004f) g_anim.focusLockPulse = 0.0f;
+    }
+    if (g_anim.focusTagActivity > 0.001f) {
+        g_anim.focusTagActivity *= std::exp(-1.8f * dt);
+        if (g_anim.focusTagActivity < 0.004f) g_anim.focusTagActivity = 0.0f;
     }
 
     // Smooth damped compass needle & iris bar glide (exp(-24 * dt))
@@ -2716,8 +2822,24 @@ void ApplyLiveVisualsToEntities(
         SetSlotColor(g_layout.headerTabHi, kColorWhite, 1.00f * pagerAlpha);
     }
 
-    for (int id : g_layout.reticleBars) {
-        SetSlotVisible(id, showHudChrome);
+    const bool showSpotRing = showHudChrome && g_layout.hasAllDriveTextures;
+    for (int id : g_layout.reticleArmShadows) SetSlotVisible(id, showHudChrome);
+    SetSlotVisible(g_layout.reticleSpotRing, showSpotRing);
+    for (int id : g_layout.reticleCrossArms) SetSlotVisible(id, showHudChrome);
+    SetSlotVisible(g_layout.reticleCenterDot, showHudChrome);
+    for (int id : g_layout.reticleCorners) SetSlotVisible(id, showHudChrome);
+    for (int id : g_layout.reticleRangeTicks) SetSlotVisible(id, showHudChrome);
+    SetSlotVisible(g_layout.reticleFocusTagBg, showHudChrome && useMenuTex);
+    SetSlotVisible(g_layout.reticleFocusText, showHudChrome);
+    if (!showHudChrome) {
+        for (int id : g_layout.reticleArmShadows) SetSlotColor(id, kColorBlack, 0.0f);
+        SetSlotColor(g_layout.reticleSpotRing, kColorWhite, 0.0f);
+        for (int id : g_layout.reticleCrossArms) SetSlotColor(id, kColorWhite, 0.0f);
+        SetSlotColor(g_layout.reticleCenterDot, kColorWhite, 0.0f);
+        for (int id : g_layout.reticleCorners) SetSlotColor(id, kColorWhite, 0.0f);
+        for (int id : g_layout.reticleRangeTicks) SetSlotColor(id, kColorWhite, 0.0f);
+        SetSlotColor(g_layout.reticleFocusTagBg, kColorBlack, 0.0f);
+        SetSlotColor(g_layout.reticleFocusText, kColorWhite, 0.0f);
     }
 
     // Combined Visual Optical Compass visibility
@@ -2889,23 +3011,75 @@ void ApplyLiveVisualsToEntities(
         SetSlotText(g_layout.statusModeText,   vm.isFreeFlyMode ? "FREE-FLY CAMERA" : "ORBIT CAMERA");
         SetSlotText(g_layout.statusStateText,  stateBuf);
 
-        // Precision Viewfinder AF Corner Brackets
-        const float uiBusyAtten = showDrawer ? 0.58f : 1.00f;
-        const float afPulse     = g_anim.focusPulseAlpha;
-        const float afPull      = afPulse * 4.0f;
-        const float cornerA     = std::min(1.0f, (0.38f + afPulse * 0.42f) * uiBusyAtten) * hudEase;
-        const float centerA     = std::min(1.0f, (0.28f + afPulse * 0.24f) * uiBusyAtten) * hudEase;
-        const RgbColor retCol   = (afPulse > 0.15f) ? kColorIceFrost : kColorWhite;
+        // Realistic SOTA Mirrorless Optical Viewfinder Crosshair & AF Reticle
+        // Smoothly attenuates to ~0.16 when Effects Drawer is open so it never fights the menu;
+        // 100% hidden (Visible=false, Alpha=0) when Hide UI or Shutter Capture is active!
+        const float drawerAtten = 1.0f - drawerEase * 0.65f; // 1.00 closed -> 0.35 open (0.46 * 0.35 = 0.16!)
+        const float afLock      = g_anim.focusLockPulse;
+        const float tagAct      = g_anim.focusTagActivity;
+        const float afPullX     = afLock * 4.0f; // 4px inward contraction on outer 3:2 AF brackets
+        const float afPullY     = afLock * 3.0f; // Proportional 3:2 vertical contraction
+        const float tickPullX   = afLock * 2.5f; // Subtle inward sync on horizontal rangefinder ticks
+        const float ringScale   = 1.0f - afLock * 0.10f; // Delicate 10% iris contraction on AlldriveHalo ring
+
+        const RgbColor retCol   = LerpColor(kColorWhite, kColorIceFrost, afLock * 1.25f);
+        const RgbColor tagCol   = LerpColor(kColorSoftWhite, kColorWhite, tagAct);
+
+        const float shadowA = std::min(1.0f, (0.22f + afLock * 0.12f) * drawerAtten) * hudEase;
+        const float ringA   = std::min(1.0f, (0.22f + afLock * 0.34f) * drawerAtten) * hudEase;
+        const float armA    = std::min(1.0f, (0.46f + afLock * 0.39f) * drawerAtten) * hudEase;
+        const float dotA    = std::min(1.0f, (0.58f + afLock * 0.38f) * drawerAtten) * hudEase;
+        const float cornerA = std::min(1.0f, (0.46f + afLock * 0.44f) * drawerAtten) * hudEase;
+        const float tickA   = std::min(1.0f, (0.32f + afLock * 0.36f) * drawerAtten) * hudEase;
+        const float tagBgA  = std::min(1.0f, (0.18f + tagAct * 0.18f) * drawerAtten) * hudEase;
+        const float tagTxtA = std::min(1.0f, (0.38f + tagAct * 0.47f) * drawerAtten) * hudEase; // 0.38 rest -> 0.85 active!
+
+        // Broken hairline arms & dark contrast backing hold rock-steady on optical center (960, 540)
+        for (int i = 0; i < 4; ++i) {
+            SetSlotPositionOffset(g_layout.reticleArmShadows[i], 0.0f, 0.0f);
+            SetSlotColor(g_layout.reticleArmShadows[i], kColorBlack, shadowA);
+            SetSlotPositionOffset(g_layout.reticleCrossArms[i], 0.0f, 0.0f);
+            SetSlotColor(g_layout.reticleCrossArms[i], retCol, armA);
+        }
+        SetSlotPositionOffset(g_layout.reticleCenterDot, 0.0f, 0.0f);
+        SetSlotColor(g_layout.reticleCenterDot, retCol, dotA);
+
+        if (showSpotRing) {
+            SetSlotPositionOffset(g_layout.reticleSpotRing, 0.0f, 0.0f);
+            SetSlotScale(g_layout.reticleSpotRing, ringScale, ringScale);
+            SetSlotColor(g_layout.reticleSpotRing, retCol, ringA);
+        }
+
+        // Precision 3:2 outer AF corner L-brackets contract cleanly inward on focus lock
         constexpr float kSignX[8] = { 1.0f,  1.0f, -1.0f, -1.0f,  1.0f,  1.0f, -1.0f, -1.0f};
         constexpr float kSignY[8] = { 1.0f,  1.0f,  1.0f,  1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
         for (int i = 0; i < 8; ++i) {
-            SetSlotPositionOffset(g_layout.reticleBars[i], kSignX[i] * afPull, kSignY[i] * afPull);
-            SetSlotColor(g_layout.reticleBars[i], retCol, cornerA);
+            SetSlotPositionOffset(g_layout.reticleCorners[i], kSignX[i] * afPullX, kSignY[i] * afPullY);
+            SetSlotColor(g_layout.reticleCorners[i], retCol, cornerA);
         }
-        SetSlotPositionOffset(g_layout.reticleBars[8], 0.0f, 0.0f);
-        SetSlotPositionOffset(g_layout.reticleBars[9], 0.0f, 0.0f);
-        SetSlotColor(g_layout.reticleBars[8], retCol, centerA);
-        SetSlotColor(g_layout.reticleBars[9], retCol, centerA);
+
+        // Subtle outer horizontal rangefinder ticks
+        SetSlotPositionOffset(g_layout.reticleRangeTicks[0],  tickPullX, 0.0f);
+        SetSlotPositionOffset(g_layout.reticleRangeTicks[1], -tickPullX, 0.0f);
+        SetSlotColor(g_layout.reticleRangeTicks[0], retCol, tickA);
+        SetSlotColor(g_layout.reticleRangeTicks[1], retCol, tickA);
+
+        // Micro focus tag ("AF 14.2m" / "MF 6.0m" / "AF INF") tucked cleanly beneath AF box (Y = 540 + 39)
+        const char* focusModeTag = vm.autoFocus ? "AF" : "MF";
+        const float focusDistClamped = std::max(0.1f, vm.focusDistanceMeters);
+        char focusBuf[32]{};
+        if (focusDistClamped >= 99.5f) {
+            std::snprintf(focusBuf, sizeof(focusBuf), "%s INF", focusModeTag);
+        } else {
+            std::snprintf(focusBuf, sizeof(focusBuf), "%s %.1fm", focusModeTag, focusDistClamped);
+        }
+        if (useMenuTex) {
+            SetSlotPositionOffset(g_layout.reticleFocusTagBg, 0.0f, 0.0f);
+            SetSlotColor(g_layout.reticleFocusTagBg, kColorBlack, tagBgA);
+        }
+        SetSlotPositionOffset(g_layout.reticleFocusText, 0.0f, 0.0f);
+        SetSlotColor(g_layout.reticleFocusText, tagCol, tagTxtA);
+        SetSlotText(g_layout.reticleFocusText, focusBuf);
     }
 
     // ------------------------------------------------------------------------
