@@ -15,11 +15,10 @@ enum class CompositionGuide : int {
 };
 
 enum class PhotoModeTab : int {
-    Filters     = 0, // Tab 1: Native 3D LUTs & Strength
-    Camera      = 1, // Tab 2: Camera Mode, Optical Prime, Roll, DoF, Lens FX
-    Color       = 2, // Tab 3: Exposure, Contrast, Brightness, Saturation, Hue, RGB Tints, Bloom, Tonemapper
-    WorldAndCar = 3, // Tab 4: Pause, Slow-Mo, ToD, Weather, Driver, Lights, Aero, Guide, Capture Res
-    Count       = 4,
+    Camera      = 0, // Tab 1: Optical Prime, Roll, DoF, Vignette, Film Grain, Chromatic Ab, Lens Flare
+    Color       = 1, // Tab 2: Color Filter (LUT), Filter Strength, Exposure, Tonemapper, Bloom, Saturation, Contrast, RGB Tints, Hue
+    WorldAndCar = 2, // Tab 3: Camera Mode, Pause, Frame Step, Slow-Mo, ToD, Weather, Driver, Lights, Aero, Guide, Capture Res
+    Count       = 3,
 };
 
 enum class UiRowKind : uint8_t {
@@ -73,8 +72,8 @@ struct PhotoModeUiViewModel {
     float focusDistanceMeters = 4.2f;
     float exposureEv          = 0.0f;
 
-    // Layer 3: 4-Tab Effects Drawer
-    PhotoModeTab activeTab    = PhotoModeTab::Filters;
+    // Layer 3: 3-Tab Effects Drawer
+    PhotoModeTab activeTab    = PhotoModeTab::Camera;
     int selectedRowIndex      = 0;
     int totalRowCount         = 0;
     PhotoModeUiRow rows[kMaxRowsPerTab]{};

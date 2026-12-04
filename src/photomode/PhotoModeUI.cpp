@@ -121,7 +121,6 @@ constexpr const char* kPrimeLabels[PhotoModeUiViewModel::kPrimeCount] = {
 };
 
 constexpr const char* kTabLabels[static_cast<size_t>(PhotoModeTab::Count)] = {
-    "ID_RU_PHOTO_MODE_TAB_FILTERS",
     "ID_RU_PHOTO_MODE_TAB_CAMERA",
     "ID_RU_PHOTO_MODE_TAB_COLOR",
     "ID_RU_PHOTO_MODE_TAB_WORLD",

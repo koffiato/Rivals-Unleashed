@@ -75,7 +75,6 @@ constexpr uint8_t kDikEscape    = 0x01;
 constexpr uint8_t kDik1         = 0x02;
 constexpr uint8_t kDik2         = 0x03;
 constexpr uint8_t kDik3         = 0x04;
-constexpr uint8_t kDik4         = 0x05;
 constexpr uint8_t kDikMinus     = 0x0C;
 constexpr uint8_t kDikEquals    = 0x0D;
 constexpr uint8_t kDikBack      = 0x0E;
@@ -213,8 +212,8 @@ bool      g_padActiveTriggerHandled = false;
 
 bool             g_showEffectsDrawer   = true;
 bool             g_showControlsOverlay = false;
-PhotoModeTab     g_activeTab           = PhotoModeTab::Filters;
-int              g_selectedRowByTab[4] = {0, 0, 0, 0};
+PhotoModeTab     g_activeTab           = PhotoModeTab::Camera;
+int              g_selectedRowByTab[3] = {0, 0, 0};
 CompositionGuide g_compositionGuide    = CompositionGuide::Off;
 
 PhotoModeEffectsState g_effectsState{};
@@ -594,9 +593,8 @@ void ResetEffectsAndWorldOverrides() noexcept {
 
 int GetTabRowCount(PhotoModeTab tab) noexcept {
     switch (tab) {
-        case PhotoModeTab::Filters:     return 2;
         case PhotoModeTab::Camera:      return 10;
-        case PhotoModeTab::Color:       return 9;
+        case PhotoModeTab::Color:       return 11; // 2 LUT filter rows + 9 color grading rows
         case PhotoModeTab::WorldAndCar: return g_isPlayerCop ? 18 : 17;
         default:                        return 0;
     }
@@ -640,19 +638,6 @@ void HandleDrawerRowInteraction(
     };
 
     switch (tab) {
-        case PhotoModeTab::Filters: {
-            if (rowIdx == 0) {
-                if (discreteDir != 0) {
-                    const int maxSlot = kTotalLutSlotCount - 1;
-                    g_effectsState.lutIndex = (g_effectsState.lutIndex + discreteDir + kTotalLutSlotCount) % kTotalLutSlotCount;
-                    if (g_effectsState.lutIndex > maxSlot) g_effectsState.lutIndex = 0;
-                }
-            } else if (rowIdx == 1 && g_effectsState.lutIndex > 0) {
-                stepFloat(g_effectsState.lutStrength, 0.0f, 1.0f, 0.05f, 0.65f);
-            }
-            break;
-        }
-
         case PhotoModeTab::Camera: {
             switch (rowIdx) {
                 case 0: // Optical Prime Focal Length (14..200mm)
@@ -719,14 +704,26 @@ void HandleDrawerRowInteraction(
 
         case PhotoModeTab::Color: {
             switch (rowIdx) {
-                case 0: // Exposure (EV -3..+3)
+                case 0: // Color Filter (LUT)
+                    if (discreteDir != 0) {
+                        const int maxSlot = kTotalLutSlotCount - 1;
+                        g_effectsState.lutIndex = (g_effectsState.lutIndex + discreteDir + kTotalLutSlotCount) % kTotalLutSlotCount;
+                        if (g_effectsState.lutIndex > maxSlot) g_effectsState.lutIndex = 0;
+                    }
+                    break;
+                case 1: // Filter Strength
+                    if (g_effectsState.lutIndex > 0) {
+                        stepFloat(g_effectsState.lutStrength, 0.0f, 1.0f, 0.05f, 0.65f);
+                    }
+                    break;
+                case 2: // Exposure (EV -3..+3)
                     if (acceptPressed) {
                         g_effectsState.exposureEv = 0.0f;
                     } else {
                         stepFloat(g_effectsState.exposureEv, -3.0f, 3.0f, 0.10f, 2.2f);
                     }
                     break;
-                case 1: // Tonemapper
+                case 3: // Tonemapper
                     if (discreteDir != 0 || acceptPressed) {
                         int curSlot = 0;
                         for (int i = 0; i < 4; ++i) {
@@ -740,31 +737,31 @@ void HandleDrawerRowInteraction(
                         g_effectsState.tonemapMethod = kTonemapCycle[curSlot];
                     }
                     break;
-                case 2: // Bloom (0..2)
+                case 4: // Bloom (0..2)
                     if (acceptPressed) g_effectsState.bloom = 1.0f;
                     else stepFloat(g_effectsState.bloom, 0.0f, 2.0f, 0.05f, 0.9f);
                     break;
-                case 3: // Saturation (0..2)
+                case 5: // Saturation (0..2)
                     if (acceptPressed) g_effectsState.saturation = 1.0f;
                     else stepFloat(g_effectsState.saturation, 0.0f, 2.0f, 0.05f, 0.9f);
                     break;
-                case 4: // Contrast (0.5..1.5)
+                case 6: // Contrast (0.5..1.5)
                     if (acceptPressed) g_effectsState.contrast = 1.0f;
                     else stepFloat(g_effectsState.contrast, 0.5f, 1.5f, 0.02f, 0.55f);
                     break;
-                case 5: // Red Tint (0.5..1.5)
+                case 7: // Red Tint (0.5..1.5)
                     if (acceptPressed) g_effectsState.redTint = 1.0f;
                     else stepFloat(g_effectsState.redTint, 0.5f, 1.5f, 0.02f, 0.55f);
                     break;
-                case 6: // Green Tint (0.5..1.5)
+                case 8: // Green Tint (0.5..1.5)
                     if (acceptPressed) g_effectsState.greenTint = 1.0f;
                     else stepFloat(g_effectsState.greenTint, 0.5f, 1.5f, 0.02f, 0.55f);
                     break;
-                case 7: // Blue Tint (0.5..1.5)
+                case 9: // Blue Tint (0.5..1.5)
                     if (acceptPressed) g_effectsState.blueTint = 1.0f;
                     else stepFloat(g_effectsState.blueTint, 0.5f, 1.5f, 0.02f, 0.55f);
                     break;
-                case 8: // Hue (-180..+180 deg)
+                case 10: // Hue (-180..+180 deg)
                     if (acceptPressed) g_effectsState.hue = 0.0f;
                     else stepFloat(g_effectsState.hue, -180.0f, 180.0f, 5.0f, 120.0f);
                     break;
@@ -976,13 +973,6 @@ void BuildPhotoModeUiViewModel(
     char val[64]{};
 
     switch (g_activeTab) {
-        case PhotoModeTab::Filters: {
-            pushSelector("ID_RU_PHOTO_MODE_LUT", GetLutDisplayName(g_effectsState.lutIndex));
-            std::snprintf(val, sizeof(val), "%d%%", static_cast<int>(std::lround(g_effectsState.lutStrength * 100.0f)));
-            pushSlider("ID_RU_PHOTO_MODE_LUT_STRENGTH", g_effectsState.lutStrength, val, false, g_effectsState.lutIndex > 0);
-            break;
-        }
-
         case PhotoModeTab::Camera: {
             std::snprintf(val, sizeof(val), "%.0fmm", cam.focalLengthMm);
             pushSelector("ID_RU_PHOTO_MODE_FOCAL_LENGTH", val, true, cam.primeIndex > 0, cam.primeIndex < PhotoModeCamera::kPrimeCount - 1);
@@ -1015,6 +1005,10 @@ void BuildPhotoModeUiViewModel(
         }
 
         case PhotoModeTab::Color: {
+            pushSelector("ID_RU_PHOTO_MODE_LUT", GetLutDisplayName(g_effectsState.lutIndex));
+            std::snprintf(val, sizeof(val), "%d%%", static_cast<int>(std::lround(g_effectsState.lutStrength * 100.0f)));
+            pushSlider("ID_RU_PHOTO_MODE_LUT_STRENGTH", g_effectsState.lutStrength, val, false, g_effectsState.lutIndex > 0);
+
             std::snprintf(val, sizeof(val), "%+.2f EV", g_effectsState.exposureEv);
             pushSlider("ID_RU_PHOTO_MODE_EXPOSURE", g_effectsState.exposureEv / 3.0f, val, true);
 
@@ -1144,7 +1138,7 @@ void EnterPhotoModeInternal(
 
     g_showEffectsDrawer   = true;
     g_showControlsOverlay = false;
-    g_activeTab           = PhotoModeTab::Filters;
+    g_activeTab           = PhotoModeTab::Camera;
     for (int& idx : g_selectedRowByTab) {
         idx = 0;
     }
@@ -1600,7 +1594,7 @@ bool OnCameraPostFrameUpdate(
     const bool rawNavLeft  = KeyDown(keys, kDikLeft)  || PadDown(padBtns, kXInputDpadLeft);
     const bool rawNavRight = KeyDown(keys, kDikRight) || PadDown(padBtns, kXInputDpadRight);
 
-    bool directTab1 = false, directTab2 = false, directTab3 = false, directTab4 = false;
+    bool directTab1 = false, directTab2 = false, directTab3 = false;
     bool kbZoomOut  = false, kbZoomIn   = false;
     bool padZoomIn  = false, padZoomOut = false;
 
@@ -1652,7 +1646,6 @@ bool OnCameraPostFrameUpdate(
         directTab1 = KeyPressedEdge(keys, g_prevKeys, kDik1);
         directTab2 = KeyPressedEdge(keys, g_prevKeys, kDik2);
         directTab3 = KeyPressedEdge(keys, g_prevKeys, kDik3);
-        directTab4 = KeyPressedEdge(keys, g_prevKeys, kDik4);
         kbZoomOut  = KeyPressedEdge(keys, g_prevKeys, kDikMinus);
         kbZoomIn   = KeyPressedEdge(keys, g_prevKeys, kDikEquals);
         padZoomIn  = PadPressedEdge(padBtns, g_prevPadButtons, kXInputDpadRight);
@@ -1738,13 +1731,12 @@ bool OnCameraPostFrameUpdate(
             RequestFrameStep();
         }
 
-        // Built-in 4-Tab Drawer navigation & editing when visible
+        // Built-in 3-Tab Drawer navigation & editing when visible
         if (drawerVisibleAndActive && !externalUiOwns) {
             const int tabCount = static_cast<int>(PhotoModeTab::Count);
-            if (directTab1) g_activeTab = PhotoModeTab::Filters;
-            if (directTab2) g_activeTab = PhotoModeTab::Camera;
-            if (directTab3) g_activeTab = PhotoModeTab::Color;
-            if (directTab4) g_activeTab = PhotoModeTab::WorldAndCar;
+            if (directTab1) g_activeTab = PhotoModeTab::Camera;
+            if (directTab2) g_activeTab = PhotoModeTab::Color;
+            if (directTab3) g_activeTab = PhotoModeTab::WorldAndCar;
             if (uiIn.tabPrev) {
                 g_activeTab = static_cast<PhotoModeTab>((static_cast<int>(g_activeTab) - 1 + tabCount) % tabCount);
             }
