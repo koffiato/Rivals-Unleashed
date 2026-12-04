@@ -6,11 +6,13 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SideTable.h"
 #include "frostbite/Types.h"
 
 #include <safetyhook.hpp>
 
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -110,6 +112,28 @@ constexpr uintptr_t kAddrSoundManagerPostWaitAudio  = 0x14034B68FULL; // immedia
 constexpr size_t    kOffSoundManagerListenerOffset  = 0x110ULL;
 constexpr uintptr_t kUpdatePassPostFrame            = 2ULL;
 
+// Verified ClientVehicleAudioLogicEntity & 4-wheel transform override addresses in NFS14.exe v1.4.0.0 x64.
+constexpr uintptr_t kAddrVehAudioLogicCtor          = 0x140808ED0ULL;
+constexpr uintptr_t kAddrVehAudioLogicCtorEnd       = 0x1408090F7ULL;
+constexpr uintptr_t kAddrVehAudioLogicUpdaterRegHook = 0x140808F8BULL; // 7B: mov qword ptr [rdi + 0x88], rax
+constexpr uintptr_t kGlobalVehAudioLogicUpdater     = 0x141D8C128ULL;
+constexpr uintptr_t kVtableSlotVehAudioUpdaterDtor  = 0x14153DAC0ULL;
+constexpr uintptr_t kExpectedVehAudioUpdaterDtor    = 0x1407618E0ULL;
+constexpr uintptr_t kVtableSlotVehAudioUpdaterUpdate = 0x14153DAD0ULL;
+constexpr uintptr_t kExpectedVehAudioUpdaterUpdate  = 0x14080F390ULL;
+constexpr uintptr_t kVtableSlotVehAudioEntityDtor   = 0x14153DA10ULL;
+constexpr uintptr_t kExpectedVehAudioEntityDtor     = 0x140809BA0ULL;
+constexpr uintptr_t kAddrSimpleUpdaterFlush         = 0x14024B430ULL;
+constexpr uintptr_t kAddrCacheDataCallListeners     = 0x140150CB0ULL;
+constexpr size_t    kOffSimpleUpdaterBegin          = 0x18ULL;
+constexpr size_t    kOffSimpleUpdaterEnd            = 0x20ULL;
+constexpr size_t    kOffVehAudioWheelOverrides[4]   = { 0x30ULL, 0x38ULL, 0x40ULL, 0x48ULL };
+constexpr float     kWheelTeleportDistSqThreshold   = 400.0f;
+
+constexpr uint8_t kExpectedVehAudioUpdaterRegBytes[7] = {
+    0x48, 0x89, 0x87, 0x88, 0x00, 0x00, 0x00,
+};
+
 constexpr uint8_t kExpectedListenerOffsetPassBytes[9] = {
     0x45, 0x33, 0xC0,
     0x33, 0xD2,
@@ -137,6 +161,20 @@ static_assert(offsetof(StagingSoundManager, listenerOffset) == kOffSoundManagerL
               "Wrong StagingSoundManager::listenerOffset offset!");
 
 using FnListenerOffsetUpdaterUpdate = void(__fastcall*)(void* self, const void* updateInfo);
+using FnVehAudioUpdaterDtor         = void(__fastcall*)(void* self, bool deleting);
+using FnVehAudioUpdaterUpdate       = void(__fastcall*)(void* self, const fb::UpdateInfo* updateInfo);
+using FnVehAudioEntityDtor          = void*(__fastcall*)(void* self, uintptr_t flags);
+using FnSimpleUpdaterFlush          = void(__fastcall*)(void* self);
+using FnCacheDataCallListeners      = void(__fastcall*)(void* cacheData, uint8_t isFirstWrite);
+
+struct alignas(16) WheelAudioInterpState {
+    fb::Vec3 prevPos[4]{};
+    fb::Vec3 currPos[4]{};
+    fb::Quat prevRot[4]{};
+    fb::Quat currRot[4]{};
+    uint32_t tagW[4]{};
+    bool valid[4]{};
+};
 
 ru::NoDestruct<SafetyHookMid> g_slewTimeHook{};
 ru::NoDestruct<SafetyHookMid> g_slewRemainingHook{};
@@ -145,11 +183,23 @@ ru::NoDestruct<SafetyHookMid> g_sampleClampRcxHook{};
 ru::NoDestruct<SafetyHookMid> g_listenerOffsetPassHook{};
 ru::NoDestruct<SafetyHookMid> g_soundMgrAddOffsetHook{};
 ru::NoDestruct<SafetyHookMid> g_soundMgrCommitOffsetHook{};
+ru::NoDestruct<SafetyHookMid> g_vehAudioUpdaterRegHook{};
 
 alignas(16) StagingSoundManager   g_stagedListenerMgr{};
 FnListenerOffsetUpdaterUpdate     g_origListenerOffsetUpdaterUpdate = nullptr;
 std::atomic<bool>                 g_listenerOffsetStagingArmed{false};
+
+ru::SideTable<void, WheelAudioInterpState> g_wheelAudioStates{};
+std::atomic<void*>                         g_vehAudioPostFrameUpdater{nullptr};
+FnVehAudioUpdaterDtor                      g_origVehAudioUpdaterDtor   = nullptr;
+FnVehAudioUpdaterUpdate                    g_origVehAudioUpdaterUpdate = nullptr;
+FnVehAudioEntityDtor                       g_origVehAudioEntityDtor    = nullptr;
+
 std::atomic<bool>                 g_audioPatched{false};
+
+constexpr bool IsPlausibleUserAddr(uintptr_t addr) noexcept {
+    return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
+}
 
 bool VerifyPdataBounds(uintptr_t addr, uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
     DWORD64 imageBase = 0;
@@ -185,7 +235,7 @@ void OnSoundManagerCommitListenerOffset(SafetyHookContext& ctx) {
     if (!g_listenerOffsetStagingArmed.load(std::memory_order_acquire)) {
         return;
     }
-    if (ctx.rsi >= 0x10000ULL && ctx.rsi <= 0x00007FFFFFFEFFFFULL) {
+    if (IsPlausibleUserAddr(ctx.rsi)) {
         auto* const dst = reinterpret_cast<float*>(ctx.rsi + kOffSoundManagerListenerOffset);
         dst[0] = g_stagedListenerMgr.listenerOffset[0];
         dst[1] = g_stagedListenerMgr.listenerOffset[1];
@@ -272,6 +322,220 @@ void InstallListenerOffsetPostFrameFix() {
 
     log::Info("GinsuAudioFix: ClientListenerOffsetEntity moved to UpdatePass_PostFrame (staging=%s).",
               stagingOk ? "armed" : "off");
+}
+
+bool TryReadWheelOverrideTransform(const void* entity, size_t off, fb::LinearTransform& outT) noexcept {
+    if (!IsPlausibleUserAddr(reinterpret_cast<uintptr_t>(entity))) {
+        return false;
+    }
+    const auto propAddr = *reinterpret_cast<const uintptr_t*>(reinterpret_cast<const uint8_t*>(entity) + off);
+    if (!IsPlausibleUserAddr(propAddr) || (propAddr & 0x7ULL) != 0) {
+        return false;
+    }
+    const uintptr_t rawWord = *reinterpret_cast<const uintptr_t*>(propAddr);
+    if ((rawWord & 1ULL) == 0) {
+        return false;
+    }
+    const uintptr_t dstAddr = rawWord & ~3ULL;
+    if (!IsPlausibleUserAddr(dstAddr) || (dstAddr & 0xFULL) != 0) {
+        return false;
+    }
+    outT = *reinterpret_cast<const fb::LinearTransform*>(dstAddr);
+    return true;
+}
+
+void WriteWheelOverrideTransform(void* entity, size_t off, const fb::LinearTransform& val) {
+    if (!IsPlausibleUserAddr(reinterpret_cast<uintptr_t>(entity))) {
+        return;
+    }
+    const auto propAddr = *reinterpret_cast<const uintptr_t*>(reinterpret_cast<const uint8_t*>(entity) + off);
+    if (!IsPlausibleUserAddr(propAddr) || (propAddr & 0x7ULL) != 0) {
+        return;
+    }
+    auto* const propHeader = reinterpret_cast<uintptr_t*>(propAddr);
+    const uintptr_t rawWord = *propHeader;
+    const uintptr_t dstAddr = rawWord & ~3ULL;
+    if (!IsPlausibleUserAddr(dstAddr) || (dstAddr & 0xFULL) != 0) {
+        return;
+    }
+    *propHeader = rawWord | 3ULL;
+    *reinterpret_cast<fb::LinearTransform*>(dstAddr) = val;
+    const uint8_t isFirst = static_cast<uint8_t>((~rawWord) & 1ULL);
+    reinterpret_cast<FnCacheDataCallListeners>(kAddrCacheDataCallListeners)(propHeader, isFirst);
+}
+
+void PublishInterpolatedWheelTransforms(void* entity, const WheelAudioInterpState& st, float t) {
+    for (size_t w = 0; w < 4; ++w) {
+        if (!st.valid[w]) {
+            continue;
+        }
+        const fb::Vec pos = fb::VecLerp(st.prevPos[w], st.currPos[w], t);
+        const fb::Quat rot = fb::slerp(st.prevRot[w], st.currRot[w], t);
+        fb::LinearTransform outT(rot, fb::Vec3(pos));
+        outT.trans.simdValue.m128_u32[3] = st.tagW[w];
+        WriteWheelOverrideTransform(entity, kOffVehAudioWheelOverrides[w], outT);
+    }
+}
+
+void RegisterVehAudioUpdaterPostFrame(void* updater) {
+    if (!IsPlausibleUserAddr(reinterpret_cast<uintptr_t>(updater)) || fb::g_updateManagers == nullptr) {
+        return;
+    }
+    void* expected = nullptr;
+    if (g_vehAudioPostFrameUpdater.compare_exchange_strong(expected, updater, std::memory_order_acq_rel)) {
+        fb::g_updateManagers[0].manager[fb::UpdatePass_PostFrame].addUpdater(
+            reinterpret_cast<fb::Updater*>(updater));
+    }
+}
+
+void OnVehAudioUpdaterCreated(SafetyHookContext& ctx) {
+    RegisterVehAudioUpdaterPostFrame(reinterpret_cast<void*>(ctx.rdi));
+}
+
+void __fastcall Hook_VehAudioUpdater_Dtor(void* self, bool deleting) {
+    void* expected = self;
+    if (g_vehAudioPostFrameUpdater.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel) &&
+        fb::g_updateManagers != nullptr) {
+        fb::g_updateManagers[0].manager[fb::UpdatePass_PostFrame].removeUpdater(
+            reinterpret_cast<fb::Updater*>(self));
+    }
+    if (g_origVehAudioUpdaterDtor) {
+        g_origVehAudioUpdaterDtor(self, deleting);
+    }
+}
+
+void* __fastcall Hook_VehAudioEntity_Dtor(void* self, uintptr_t flags) {
+    void* ret = g_origVehAudioEntityDtor ? g_origVehAudioEntityDtor(self, flags) : nullptr;
+    g_wheelAudioStates.Erase(self);
+    return ret;
+}
+
+void __fastcall Hook_VehAudioUpdater_Update(void* self, const fb::UpdateInfo* info) {
+    if (!info) {
+        if (g_origVehAudioUpdaterUpdate) {
+            g_origVehAudioUpdaterUpdate(self, info);
+        }
+        return;
+    }
+
+    if (info->updatePass == fb::UpdatePass_PostSim) {
+        if (g_origVehAudioUpdaterUpdate) {
+            g_origVehAudioUpdaterUpdate(self, info);
+        }
+
+        auto* const base = reinterpret_cast<uint8_t*>(self);
+        auto** const begin = *reinterpret_cast<void***>(base + kOffSimpleUpdaterBegin);
+        auto** const end   = *reinterpret_cast<void***>(base + kOffSimpleUpdaterEnd);
+        const float t = fb::clamp(info->interpolationFactor, 0.0f, 1.0f);
+
+        for (void** it = begin; it != end; ++it) {
+            void* const entity = *it;
+            if (!IsPlausibleUserAddr(reinterpret_cast<uintptr_t>(entity))) {
+                continue;
+            }
+            WheelAudioInterpState& st = g_wheelAudioStates.GetOrCreate(entity);
+            for (size_t w = 0; w < 4; ++w) {
+                fb::LinearTransform rawT{};
+                if (!TryReadWheelOverrideTransform(entity, kOffVehAudioWheelOverrides[w], rawT)) {
+                    continue;
+                }
+                const fb::Vec3 pos = rawT.trans;
+                const fb::Quat rot(rawT);
+                const uint32_t tagW = rawT.trans.simdValue.m128_u32[3];
+                if (!st.valid[w] || pos.distanceSq(st.currPos[w]) > kWheelTeleportDistSqThreshold) {
+                    st.prevPos[w] = pos;
+                    st.currPos[w] = pos;
+                    st.prevRot[w] = rot;
+                    st.currRot[w] = rot;
+                    st.valid[w] = true;
+                } else {
+                    st.prevPos[w] = st.currPos[w];
+                    st.currPos[w] = pos;
+                    st.prevRot[w] = st.currRot[w];
+                    st.currRot[w] = rot;
+                }
+                st.tagW[w] = tagW;
+            }
+            PublishInterpolatedWheelTransforms(entity, st, t);
+        }
+        return;
+    }
+
+    if (info->updatePass == fb::UpdatePass_PostFrame) {
+        reinterpret_cast<FnSimpleUpdaterFlush>(kAddrSimpleUpdaterFlush)(self);
+        auto* const base = reinterpret_cast<uint8_t*>(self);
+        auto** const begin = *reinterpret_cast<void***>(base + kOffSimpleUpdaterBegin);
+        auto** const end   = *reinterpret_cast<void***>(base + kOffSimpleUpdaterEnd);
+        const float t = fb::clamp(info->interpolationFactor, 0.0f, 1.0f);
+
+        for (void** it = begin; it != end; ++it) {
+            void* const entity = *it;
+            if (!IsPlausibleUserAddr(reinterpret_cast<uintptr_t>(entity))) {
+                continue;
+            }
+            if (const WheelAudioInterpState* st = g_wheelAudioStates.Find(entity)) {
+                PublishInterpolatedWheelTransforms(entity, *st, t);
+            }
+        }
+    }
+}
+
+void InstallVehicleAudioLogicWheelInterpFix() {
+    if (!VerifyPdataBounds(kAddrVehAudioLogicUpdaterRegHook, kAddrVehAudioLogicCtor, kAddrVehAudioLogicCtorEnd) ||
+        !mem::IsMemoryReadable(kAddrVehAudioLogicUpdaterRegHook, sizeof(kExpectedVehAudioUpdaterRegBytes)) ||
+        std::memcmp(reinterpret_cast<const void*>(kAddrVehAudioLogicUpdaterRegHook),
+                    kExpectedVehAudioUpdaterRegBytes,
+                    sizeof(kExpectedVehAudioUpdaterRegBytes)) != 0) {
+        log::Warn("GinsuAudioFix: ClientVehicleAudioLogicEntity::ctor verification failed at 0x%llX.",
+                  static_cast<unsigned long long>(kAddrVehAudioLogicUpdaterRegHook));
+        return;
+    }
+
+    if (!mem::IsMemoryReadable(kVtableSlotVehAudioUpdaterDtor, sizeof(uintptr_t)) ||
+        *reinterpret_cast<const uintptr_t*>(kVtableSlotVehAudioUpdaterDtor) != kExpectedVehAudioUpdaterDtor ||
+        !mem::IsMemoryReadable(kVtableSlotVehAudioUpdaterUpdate, sizeof(uintptr_t)) ||
+        *reinterpret_cast<const uintptr_t*>(kVtableSlotVehAudioUpdaterUpdate) != kExpectedVehAudioUpdaterUpdate ||
+        !mem::IsMemoryReadable(kVtableSlotVehAudioEntityDtor, sizeof(uintptr_t)) ||
+        *reinterpret_cast<const uintptr_t*>(kVtableSlotVehAudioEntityDtor) != kExpectedVehAudioEntityDtor) {
+        log::Warn("GinsuAudioFix: ClientVehicleAudioLogicEntity vtable slots mismatched expected addresses.");
+        return;
+    }
+
+    auto regRes = SafetyHookMid::create(
+        reinterpret_cast<void*>(kAddrVehAudioLogicUpdaterRegHook),
+        &OnVehAudioUpdaterCreated);
+    if (!regRes) {
+        log::Warn("GinsuAudioFix: failed to install ClientVehicleAudioLogicEntity updater MidHook at 0x%llX.",
+                  static_cast<unsigned long long>(kAddrVehAudioLogicUpdaterRegHook));
+        return;
+    }
+
+    if (!mem::PatchVtableSlot(
+            kVtableSlotVehAudioUpdaterDtor,
+            reinterpret_cast<void*>(&Hook_VehAudioUpdater_Dtor),
+            reinterpret_cast<void**>(&g_origVehAudioUpdaterDtor)) ||
+        !mem::PatchVtableSlot(
+            kVtableSlotVehAudioUpdaterUpdate,
+            reinterpret_cast<void*>(&Hook_VehAudioUpdater_Update),
+            reinterpret_cast<void**>(&g_origVehAudioUpdaterUpdate)) ||
+        !mem::PatchVtableSlot(
+            kVtableSlotVehAudioEntityDtor,
+            reinterpret_cast<void*>(&Hook_VehAudioEntity_Dtor),
+            reinterpret_cast<void**>(&g_origVehAudioEntityDtor))) {
+        log::Warn("GinsuAudioFix: failed to patch ClientVehicleAudioLogicEntity vtable slots.");
+        return;
+    }
+
+    g_vehAudioUpdaterRegHook = std::move(*regRes);
+
+    if (mem::IsMemoryReadable(kGlobalVehAudioLogicUpdater, sizeof(uintptr_t))) {
+        void* const existing = *reinterpret_cast<void* const*>(kGlobalVehAudioLogicUpdater);
+        if (existing != nullptr) {
+            RegisterVehAudioUpdaterPostFrame(existing);
+        }
+    }
+
+    log::Info("GinsuAudioFix: ClientVehicleAudioLogicEntity 4-wheel audio transform PostFrame interpolation installed.");
 }
 
 void OnGinsuComputeSlewSamples(SafetyHookContext& ctx) {
@@ -397,6 +661,7 @@ void ApplyGinsuAudioFixes() {
     log::Info("GinsuAudioFix: standalone GinsuPlayer dynamic slew and sample clamp hooks installed.");
 
     InstallListenerOffsetPostFrameFix();
+    InstallVehicleAudioLogicWheelInterpFix();
 }
 
 } // namespace ru::audio
