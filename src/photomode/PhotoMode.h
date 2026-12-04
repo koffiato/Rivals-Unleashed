@@ -48,8 +48,7 @@ struct UiInputSnapshot {
     bool  resetCamera   = false;
     bool  toggleCamMode = false;
     bool  togglePause   = false;
-    bool  frameStep     = false;
-    float sliderDelta   = 0.0f; // continuous fine adjust [-1, +1] when holding left/right
+    float sliderDelta   = 0.0f; // legacy field (always 0.0f; sliders use discrete step/repeat via navLeft/navRight)
     bool  usingGamepad  = false;
 };
 
@@ -88,11 +87,10 @@ void TriggerQuickSnapshot() noexcept;
 // Triggers a Photo Mode shutter capture (respects CaptureScale & active guide crop).
 void TriggerPhotoModeShutter() noexcept;
 
-// Simulation Pause / Deterministic +1 Tick / Slow-Mo controls (delegated to SinglePlayerPauseFix).
+// Simulation Pause / Slow-Mo controls (delegated to SinglePlayerPauseFix).
 bool  IsSimulationPausedInPhotoMode() noexcept;
 bool  IsPauseSupportedInCurrentSession() noexcept;
 void  SetSimulationPausedInPhotoMode(bool paused) noexcept;
-void  RequestFrameStep() noexcept;
 void  SetSlowMoTimeScale(float scale) noexcept;
 float GetSlowMoTimeScale() noexcept;
 

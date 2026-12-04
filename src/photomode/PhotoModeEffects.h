@@ -8,6 +8,9 @@ namespace ru::photomode {
 inline constexpr int kFStopCount        = 9; // 0..8 = f/1.4, f/2.0, f/2.8, f/4.0, f/5.6, f/8.0, f/11, f/16, f/22 (NO Off state)
 inline constexpr int kDefaultFStopIndex = 4; // f/5.6
 
+inline constexpr int kExposureEvStepCount    = 19; // -3.0 EV .. +3.0 EV in exact 1/3 EV stops (k = -9..+9)
+inline constexpr int kDefaultExposureEvIndex = 9;  // 0.0 EV (scene auto-exposure untouched)
+
 // Complete 100% native Frostbite 3 Photo Mode post-processing state (Tabs 1, 2, 3).
 // NOTE: Lens Distortion is intentionally omitted (verified zero native fullscreen distortion shader in NFS14.exe).
 struct PhotoModeEffectsState {
@@ -46,6 +49,15 @@ float GetFStopValue(int fStopIndex) noexcept;
 
 // Clamps fStopIndex to [0, kFStopCount - 1] and returns human-readable aperture label ("f/1.4" .. "f/22").
 const char* GetFStopLabel(int fStopIndex) noexcept;
+
+// Clamps evIndex to [0, kExposureEvStepCount - 1] and returns exact 1/3 EV stop value ((evIndex - 9) / 3.0f).
+float GetExposureEvFromIndex(int evIndex) noexcept;
+
+// Snaps an EV stop offset to the nearest discrete 1/3 EV detent index in [0, kExposureEvStepCount - 1].
+int GetExposureEvIndex(float exposureEv) noexcept;
+
+// Clamps evIndex to [0, kExposureEvStepCount - 1] and returns SOTA camera dial label ("-3.0 EV" .. "0.0 EV" .. "+3.0 EV").
+const char* GetExposureEvLabel(int evIndex) noexcept;
 
 // Returns human-readable tonemapper label ("Default", "Linear", "Filmic", "Filmic Neutral").
 const char* GetTonemapMethodLabel(int tonemapMethod) noexcept;

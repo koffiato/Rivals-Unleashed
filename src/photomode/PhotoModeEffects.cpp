@@ -78,13 +78,15 @@ constexpr uint8_t   kPrologueDrawRadialMotionBlur[16] = {
 };
 
 // VisualEnvironmentManager merged state offsets (vem + 0x1150 + subStateOffset):
-constexpr size_t kOffVemTonemapBloomScale = 0x12A0ULL; // Vec3 (0x1150 + 0x150 + 0x00)
-constexpr size_t kOffVemTonemapMiddleGray = 0x12B8ULL; // float (0x1150 + 0x150 + 0x18)
-constexpr size_t kOffVemSunFlareEnable    = 0x1844ULL; // bool (0x1150 + 0x4C0 + 0x234)
-constexpr size_t kOffVemDofBlurFilter     = 0x18B0ULL; // s32 BlurFilter (0x1150 + 0x750 + 0x10; 0=None,1=3px..6=31px)
-constexpr size_t kOffVemDofEnable         = 0x18F8ULL; // bool (0x1150 + 0x750 + 0x58)
-constexpr size_t kOffVemFilmGrainEnable   = 0x1978ULL; // bool (0x1150 + 0x800 + 0x28)
-constexpr size_t kOffVemLensScopeEnable   = 0x19E0ULL; // bool (0x1150 + 0x840 + 0x50)
+constexpr size_t kOffVemTonemapBloomScale  = 0x12A0ULL; // Vec3 (0x1150 + 0x150 + 0x00)
+constexpr size_t kOffVemTonemapMiddleGray  = 0x12B8ULL; // float (0x1150 + 0x150 + 0x18)
+constexpr size_t kOffVemTonemapMinExposure = 0x12BCULL; // float (0x1150 + 0x150 + 0x1C)
+constexpr size_t kOffVemTonemapMaxExposure = 0x12C0ULL; // float (0x1150 + 0x150 + 0x20)
+constexpr size_t kOffVemSunFlareEnable     = 0x1844ULL; // bool (0x1150 + 0x4C0 + 0x234)
+constexpr size_t kOffVemDofBlurFilter      = 0x18B0ULL; // s32 BlurFilter (0x1150 + 0x750 + 0x10; 0=None,1=3px..6=31px)
+constexpr size_t kOffVemDofEnable          = 0x18F8ULL; // bool (0x1150 + 0x750 + 0x58)
+constexpr size_t kOffVemFilmGrainEnable    = 0x1978ULL; // bool (0x1150 + 0x800 + 0x28)
+constexpr size_t kOffVemLensScopeEnable    = 0x19E0ULL; // bool (0x1150 + 0x840 + 0x50)
 
 // ColorGradingUpdater always-resident identity LUT pointer offset:
 constexpr size_t kOffCguIdentityLutTex    = 0x11F0ULL;
@@ -120,6 +122,8 @@ constexpr size_t kOffGppsFilmGrainTextureScale        = 0x104ULL; // Vec2
 constexpr size_t kOffGppsLensScopeColorScale          = 0x10CULL; // f32 (default 6.0)
 constexpr size_t kOffGppsHue                          = 0x110ULL; // f32 (0.0 neutral)
 constexpr size_t kOffGppsDofMethod                    = 0x13CULL; // s32 (0=Gaussian, 1=Sprite)
+constexpr size_t kOffGppsExposureClampEnable          = 0x1E5ULL; // u8 (1 = clamp exposure to VE [MinExposure, MaxExposure])
+constexpr size_t kOffGppsDirectExposureEnable         = 0x1E6ULL; // u8 (1 = instant 1-frame exposure snap, bypasses ExposureAdjustTime)
 constexpr size_t kOffGppsBlurEnable                   = 0x1E8ULL; // u8 (0 kills Vignette-Edge-Blur)
 constexpr size_t kOffGppsDownsampleBeforeBlurEnable   = 0x1F0ULL; // u8 (1 = half-res separable Gaussian blur)
 constexpr size_t kOffGppsVignetteEnable               = 0x1F2ULL; // u8
@@ -192,6 +196,8 @@ struct GppsSnapshot {
     float   lensScopeColorScale = 6.0f;
     float   hue = 0.0f;
     int32_t dofMethod = 0;
+    uint8_t exposureClampEnable = 1;
+    uint8_t directExposureEnable = 0;
     uint8_t blurEnable = 1;
     uint8_t downsampleBeforeBlurEnable = 1;
     uint8_t vignetteEnable = 1;
@@ -223,6 +229,16 @@ struct ActiveVemOverrides {
     bool    overrideFilmGrain = true;
     bool    suppressLensScope = true;
     bool    suppressSunFlare = false;
+    bool    overrideExposureLimits = false;
+    float   targetMinExposure = 0.0f;
+    float   targetMaxExposure = 0.0f;
+};
+
+struct TonemapBaseline {
+    float middleGray    = 0.18f;
+    float minExposure   = 0.10f;
+    float maxExposure   = 4.0f;
+    float bloomScale[3] = {0.35f, 0.35f, 0.35f};
 };
 
 // ============================================================================
@@ -252,8 +268,9 @@ std::atomic<bool>  g_suppressRadialMotionBlur{false};
 GppsSnapshot       g_gppsSnapshot{};
 WrsSnapshot        g_wrsSnapshot{};
 ActiveVemOverrides g_vemOverrides{};
-float              g_baseTonemapMiddleGray = 0.18f;
-float              g_baseTonemapBloomScale[3] = {0.35f, 0.35f, 0.35f};
+TonemapBaseline    g_tonemapBaseline{};
+int                g_lastAppliedEvIndex = kDefaultExposureEvIndex;
+int                g_exposureSnapFrames = 0;
 
 struct ActiveHookCallGuard {
     ActiveHookCallGuard() noexcept {
@@ -400,6 +417,8 @@ bool SnapshotGppsSeh(uint8_t* gpps, GppsSnapshot* out) noexcept {
         std::memcpy(&out->lensScopeColorScale,   gpps + kOffGppsLensScopeColorScale,      4);
         std::memcpy(&out->hue,                   gpps + kOffGppsHue,                      4);
         std::memcpy(&out->dofMethod,             gpps + kOffGppsDofMethod,                4);
+        out->exposureClampEnable        = gpps[kOffGppsExposureClampEnable];
+        out->directExposureEnable       = gpps[kOffGppsDirectExposureEnable];
         out->blurEnable                 = gpps[kOffGppsBlurEnable];
         out->downsampleBeforeBlurEnable = gpps[kOffGppsDownsampleBeforeBlurEnable];
         out->vignetteEnable             = gpps[kOffGppsVignetteEnable];
@@ -450,6 +469,8 @@ void RestoreGppsSeh(uint8_t* gpps, const GppsSnapshot* snap) noexcept {
         std::memcpy(gpps + kOffGppsLensScopeColorScale,    &snap->lensScopeColorScale,   4);
         std::memcpy(gpps + kOffGppsHue,                    &snap->hue,                   4);
         std::memcpy(gpps + kOffGppsDofMethod,              &snap->dofMethod,             4);
+        gpps[kOffGppsExposureClampEnable]        = snap->exposureClampEnable;
+        gpps[kOffGppsDirectExposureEnable]       = snap->directExposureEnable;
         gpps[kOffGppsBlurEnable]                 = snap->blurEnable;
         gpps[kOffGppsDownsampleBeforeBlurEnable] = snap->downsampleBeforeBlurEnable;
         gpps[kOffGppsVignetteEnable]             = snap->vignetteEnable;
@@ -497,24 +518,44 @@ void RestoreWrsSeh(uint8_t* wrs, const WrsSnapshot* snap) noexcept {
     }
 }
 
-void ReadVemTonemapBaselineSeh(uint8_t* vem, float* outMiddleGray, float outBloomScale[3]) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(vem))) {
+void ReadVemTonemapBaselineSeh(uint8_t* vem, TonemapBaseline* out) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(vem)) || out == nullptr) {
         return;
     }
     __try {
         float mg = 0.18f;
+        float minExp = 0.10f;
+        float maxExp = 4.0f;
         float bs[3] = {0.35f, 0.35f, 0.35f};
-        std::memcpy(&mg, vem + kOffVemTonemapMiddleGray, sizeof(float));
-        std::memcpy(bs,  vem + kOffVemTonemapBloomScale, sizeof(bs));
-        if (std::isfinite(mg) && mg >= 0.04f && mg <= 0.8f) {
-            *outMiddleGray = mg;
+        std::memcpy(&mg,     vem + kOffVemTonemapMiddleGray,  sizeof(float));
+        std::memcpy(&minExp, vem + kOffVemTonemapMinExposure, sizeof(float));
+        std::memcpy(&maxExp, vem + kOffVemTonemapMaxExposure, sizeof(float));
+        std::memcpy(bs,      vem + kOffVemTonemapBloomScale,  sizeof(bs));
+        if (std::isfinite(mg) && mg >= 0.02f && mg <= 2.0f) {
+            out->middleGray = mg;
+        }
+        if (std::isfinite(minExp) && minExp > 1e-4f && minExp < 1000.0f &&
+            std::isfinite(maxExp) && maxExp >= minExp && maxExp < 10000.0f) {
+            out->minExposure = minExp;
+            out->maxExposure = maxExp;
         }
         const float bLenSq = bs[0] * bs[0] + bs[1] * bs[1] + bs[2] * bs[2];
         if (std::isfinite(bLenSq) && bLenSq > 1e-5f && bLenSq < 100.0f) {
-            outBloomScale[0] = bs[0];
-            outBloomScale[1] = bs[1];
-            outBloomScale[2] = bs[2];
+            out->bloomScale[0] = bs[0];
+            out->bloomScale[1] = bs[1];
+            out->bloomScale[2] = bs[2];
         }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void RestoreVemTonemapExposureLimitsSeh(uint8_t* vem, const TonemapBaseline* base) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(vem)) || base == nullptr) {
+        return;
+    }
+    __try {
+        std::memcpy(vem + kOffVemTonemapMinExposure, &base->minExposure, sizeof(float));
+        std::memcpy(vem + kOffVemTonemapMaxExposure, &base->maxExposure, sizeof(float));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
@@ -548,6 +589,14 @@ void ApplyVemOverridesSeh(uint8_t* vem, const ActiveVemOverrides* ov) noexcept {
         // Suppress half-res LensScope pass while Photo Mode uses full-res Combine Chromostereopsis CA.
         if (ov->suppressLensScope) {
             vem[kOffVemLensScopeEnable] = 0u;
+        }
+
+        // GOTCHA #5: Scale VE Tonemap.MinExposure (+0x12BC) & MaxExposure (+0x12C0) by the exact same
+        // 2^EV factor as ForceMiddleGray so clamp(2^EV * MG / L, 2^EV * Min, 2^EV * Max) === 2^EV * E_0
+        // across every daylight, twilight, tunnel, and midnight scene with zero clamp-wall dead zones!
+        if (ov->overrideExposureLimits) {
+            std::memcpy(vem + kOffVemTonemapMinExposure, &ov->targetMinExposure, sizeof(float));
+            std::memcpy(vem + kOffVemTonemapMaxExposure, &ov->targetMaxExposure, sizeof(float));
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -602,8 +651,8 @@ void WriteGppsAndWrsApplySeh(
     const PhotoModeEffectsState* s,
     float focalLengthMm,
     float focusDistM,
-    float baseMiddleGray,
-    const float baseBloomScale[3]) noexcept {
+    const TonemapBaseline* baseTonemap,
+    bool snapExposureNow) noexcept {
     __try {
         if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(gpps))) {
             // Ensure native 3D LUT and 4x4 ColorTransform pipelines are enabled.
@@ -772,17 +821,33 @@ void WriteGppsAndWrsApplySeh(
                 std::memcpy(gpps + kOffGppsForceChromoScale,  &sclReset,  4);
             }
 
-            // --- Tab 3: Native Color & Exposure ---
-            const float ev = (std::clamp)(s->exposureEv, -3.0f, 3.0f);
+            // --- Tab 3: Native SOTA Physical 1/3 EV Exposure & Color ---
+            // Verified in drawFinalPost (0x1405C39BC..0x1405C401A) + Combine DXBC (11f6e9c7):
+            //   - Combine multiplies pre-tonemap linear HDR by cb0[12] (colorScale = exposure * hdrScale / wb).
+            //   - drawFinalPost computes exposure = clamp(MiddleGray / (avgLum + 1e-4), MinExposure, MaxExposure),
+            //     then lerps toward it over ExposureAdjustTime using realDeltaTime ([rbx + 0x1060]) unless
+            //     gpps->DirectExposureEnable (+0x1E6) == 1.
+            //   - Scaling MiddleGray, VE.MinExposure, and VE.MaxExposure jointly by 2^EV yields an EXACT
+            //     2^(1/3) linear photographic stop per detent across all lighting conditions with zero clamp wall
+            //     and zero discontinuity; at 0.0 EV (index 9), scene auto-exposure is 100% untouched.
+            const int evIdx = GetExposureEvIndex(s->exposureEv);
             const float disabledExposure = -1.0f;
             std::memcpy(gpps + kOffGppsForceExposure, &disabledExposure, 4);
-            if (std::fabs(ev) > 1e-3f) {
-                // Scale scene VE MiddleGray by 2^EV so exposure adapts across Noon & Night cleanly.
-                const float targetMiddleGray = (std::clamp)(
-                    baseMiddleGray * std::pow(2.0f, ev), 0.01f, 4.0f);
+            gpps[kOffGppsExposureClampEnable] = (origGpps != nullptr && origGpps->valid)
+                ? origGpps->exposureClampEnable
+                : 1u;
+            gpps[kOffGppsDirectExposureEnable] = snapExposureNow
+                ? 1u
+                : ((origGpps != nullptr && origGpps->valid) ? origGpps->directExposureEnable : 0u);
+
+            if (evIdx != kDefaultExposureEvIndex) {
+                const float exactEv = GetExposureEvFromIndex(evIdx);
+                const float evScale = std::pow(2.0f, exactEv);
+                const float baseMg  = (baseTonemap != nullptr) ? baseTonemap->middleGray : 0.18f;
+                const float targetMiddleGray = (std::clamp)(baseMg * evScale, 0.002f, 16.0f);
                 std::memcpy(gpps + kOffGppsForceMiddleGray, &targetMiddleGray, 4);
             } else {
-                const float disabledMg = -1.0f; // <= 0.0f disables ForceMiddleGray
+                const float disabledMg = -1.0f; // <= 0.0f disables ForceMiddleGray (0x1405C39CD)
                 std::memcpy(gpps + kOffGppsForceMiddleGray, &disabledMg, 4);
             }
 
@@ -799,12 +864,10 @@ void WriteGppsAndWrsApplySeh(
                 const float zeroBloom[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 std::memcpy(gpps + kOffGppsForceBloomScale, zeroBloom, 16);
             } else {
-                const float scaledBloom[4] = {
-                    baseBloomScale[0] * bloom,
-                    baseBloomScale[1] * bloom,
-                    baseBloomScale[2] * bloom,
-                    0.0f
-                };
+                const float b0 = (baseTonemap != nullptr) ? baseTonemap->bloomScale[0] : 0.35f;
+                const float b1 = (baseTonemap != nullptr) ? baseTonemap->bloomScale[1] : 0.35f;
+                const float b2 = (baseTonemap != nullptr) ? baseTonemap->bloomScale[2] : 0.35f;
+                const float scaledBloom[4] = {b0 * bloom, b1 * bloom, b2 * bloom, 0.0f};
                 std::memcpy(gpps + kOffGppsForceBloomScale, scaledBloom, 16);
             }
 
@@ -939,11 +1002,25 @@ void __fastcall Hook_Vem_UpdateStates(void* vem) {
     g_hookVemUpdateStates->fastcall<void>(vem);
 
     if (g_effectsActive.load(std::memory_order_acquire) && vem != nullptr) {
+        auto* vemBytes = static_cast<uint8_t*>(vem);
+        // Capture freshly merged clean VE Tonemap baseline (handles Time-of-Day & biome transitions)
+        // BEFORE applying Photo Mode's VEM overrides.
+        TonemapBaseline freshBase{};
         ActiveVemOverrides ov{};
-        AcquireSRWLockShared(&g_effectsLock);
+        AcquireSRWLockExclusive(&g_effectsLock);
+        freshBase = g_tonemapBaseline;
+        ReadVemTonemapBaselineSeh(vemBytes, &freshBase);
+        g_tonemapBaseline = freshBase;
         ov = g_vemOverrides;
-        ReleaseSRWLockShared(&g_effectsLock);
-        ApplyVemOverridesSeh(static_cast<uint8_t*>(vem), &ov);
+        if (ov.overrideExposureLimits) {
+            const float evScale = std::pow(2.0f, GetExposureEvFromIndex(g_lastAppliedEvIndex));
+            ov.targetMinExposure = (std::clamp)(freshBase.minExposure * evScale, 1e-4f, 64.0f);
+            ov.targetMaxExposure = (std::clamp)(freshBase.maxExposure * evScale, ov.targetMinExposure, 128.0f);
+            g_vemOverrides.targetMinExposure = ov.targetMinExposure;
+            g_vemOverrides.targetMaxExposure = ov.targetMaxExposure;
+        }
+        ReleaseSRWLockExclusive(&g_effectsLock);
+        ApplyVemOverridesSeh(vemBytes, &ov);
     }
 }
 
@@ -983,6 +1060,33 @@ const char* GetFStopLabel(int fStopIndex) noexcept {
         "f/1.4", "f/2.0", "f/2.8", "f/4.0", "f/5.6", "f/8.0", "f/11", "f/16", "f/22"
     };
     const int idx = (std::clamp)(fStopIndex, 0, kFStopCount - 1);
+    return kLabels[static_cast<size_t>(idx)];
+}
+
+float GetExposureEvFromIndex(int evIndex) noexcept {
+    const int idx = (std::clamp)(evIndex, 0, kExposureEvStepCount - 1);
+    return static_cast<float>(idx - kDefaultExposureEvIndex) / 3.0f;
+}
+
+int GetExposureEvIndex(float exposureEv) noexcept {
+    if (!std::isfinite(exposureEv)) {
+        return kDefaultExposureEvIndex;
+    }
+    const int step = static_cast<int>(std::lround(exposureEv * 3.0f));
+    return (std::clamp)(step + kDefaultExposureEvIndex, 0, kExposureEvStepCount - 1);
+}
+
+const char* GetExposureEvLabel(int evIndex) noexcept {
+    static constexpr std::array<const char*, kExposureEvStepCount> kLabels = {
+        "-3.0 EV", "-2.7 EV", "-2.3 EV",
+        "-2.0 EV", "-1.7 EV", "-1.3 EV",
+        "-1.0 EV", "-0.7 EV", "-0.3 EV",
+        "0.0 EV",
+        "+0.3 EV", "+0.7 EV", "+1.0 EV",
+        "+1.3 EV", "+1.7 EV", "+2.0 EV",
+        "+2.3 EV", "+2.7 EV", "+3.0 EV"
+    };
+    const int idx = (std::clamp)(evIndex, 0, kExposureEvStepCount - 1);
     return kLabels[static_cast<size_t>(idx)];
 }
 
@@ -1095,13 +1199,12 @@ void OnPhotoModeEnterEffects() noexcept {
         SnapshotWrsSeh(wrs, &g_wrsSnapshot);
     }
     if (vem != nullptr) {
-        g_baseTonemapMiddleGray = 0.18f;
-        g_baseTonemapBloomScale[0] = 0.35f;
-        g_baseTonemapBloomScale[1] = 0.35f;
-        g_baseTonemapBloomScale[2] = 0.35f;
-        ReadVemTonemapBaselineSeh(vem, &g_baseTonemapMiddleGray, g_baseTonemapBloomScale);
+        g_tonemapBaseline = TonemapBaseline{};
+        ReadVemTonemapBaselineSeh(vem, &g_tonemapBaseline);
     }
-    g_vemOverrides = ActiveVemOverrides{};
+    g_vemOverrides       = ActiveVemOverrides{};
+    g_lastAppliedEvIndex = kDefaultExposureEvIndex;
+    g_exposureSnapFrames = 0;
     ReleaseSRWLockExclusive(&g_effectsLock);
 
     g_activeLutIndex.store(0, std::memory_order_release);
@@ -1116,14 +1219,20 @@ void OnPhotoModeExitEffects() noexcept {
     g_activeLutStrength.store(1.0f, std::memory_order_release);
     g_suppressRadialMotionBlur.store(false, std::memory_order_release);
 
-    GppsSnapshot gppsCopy{};
-    WrsSnapshot  wrsCopy{};
+    GppsSnapshot    gppsCopy{};
+    WrsSnapshot     wrsCopy{};
+    TonemapBaseline baseTmCopy{};
+    bool            wasOverridingExpLimits = false;
     AcquireSRWLockExclusive(&g_effectsLock);
-    gppsCopy = g_gppsSnapshot;
-    wrsCopy  = g_wrsSnapshot;
+    gppsCopy               = g_gppsSnapshot;
+    wrsCopy                = g_wrsSnapshot;
+    baseTmCopy             = g_tonemapBaseline;
+    wasOverridingExpLimits = g_vemOverrides.overrideExposureLimits;
     g_gppsSnapshot.valid = false;
     g_wrsSnapshot.valid  = false;
-    g_vemOverrides = ActiveVemOverrides{};
+    g_vemOverrides       = ActiveVemOverrides{};
+    g_lastAppliedEvIndex = kDefaultExposureEvIndex;
+    g_exposureSnapFrames = 0;
     ReleaseSRWLockExclusive(&g_effectsLock);
 
     uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh();
@@ -1138,6 +1247,9 @@ void OnPhotoModeExitEffects() noexcept {
     }
     // Force VisualEnvironmentManager to immediately rebuild clean vanilla merged states.
     if (vem != nullptr) {
+        if (wasOverridingExpLimits) {
+            RestoreVemTonemapExposureLimitsSeh(vem, &baseTmCopy);
+        }
         TryMarkVemDirtySeh(vem);
     }
 }
@@ -1181,29 +1293,49 @@ void ApplyPhotoModeEffects(
     }
 
     // Prepare VEM post-hook override block.
+    const int evIdx = GetExposureEvIndex(state.exposureEv);
+
     ActiveVemOverrides nextOv{};
-    nextOv.forceDofEnable    = true;
-    nextOv.dofEnabled        = true; // Always-on physical camera DoF (f/1.4..f/22)
-    nextOv.dofBlurFilter     = blurFilter;
-    nextOv.overrideFilmGrain = true;
-    nextOv.suppressLensScope = true;
-    nextOv.suppressSunFlare  = !state.lensFlare;
+    nextOv.forceDofEnable         = true;
+    nextOv.dofEnabled             = true; // Always-on physical camera DoF (f/1.4..f/22)
+    nextOv.dofBlurFilter          = blurFilter;
+    nextOv.overrideFilmGrain      = true;
+    nextOv.suppressLensScope      = true;
+    nextOv.suppressSunFlare       = !state.lensFlare;
+    nextOv.overrideExposureLimits = (evIdx != kDefaultExposureEvIndex);
 
     GppsSnapshot gppsSnap{};
     WrsSnapshot  wrsSnap{};
-    float baseMg = 0.18f;
-    float baseBloom[3] = {0.35f, 0.35f, 0.35f};
+    TonemapBaseline baseTm{};
 
-    bool needVemRebuild = false;
+    bool needVemRebuild       = false;
+    bool restoreCleanExpLimit = false;
+    bool snapExposureNow      = false;
     AcquireSRWLockExclusive(&g_effectsLock);
     if (g_vemOverrides.suppressSunFlare && !nextOv.suppressSunFlare) {
         needVemRebuild = true;
     }
+    if (g_vemOverrides.overrideExposureLimits && !nextOv.overrideExposureLimits) {
+        restoreCleanExpLimit = true;
+        needVemRebuild       = true;
+    }
+    if (evIdx != g_lastAppliedEvIndex) {
+        g_lastAppliedEvIndex = evIdx;
+        g_exposureSnapFrames = 4; // Instant mechanical 1/3 EV dial snap across render-thread latency
+    }
+    if (g_exposureSnapFrames > 0) {
+        snapExposureNow = true;
+        --g_exposureSnapFrames;
+    }
+    baseTm = g_tonemapBaseline;
+    if (nextOv.overrideExposureLimits) {
+        const float evScale = std::pow(2.0f, GetExposureEvFromIndex(evIdx));
+        nextOv.targetMinExposure = (std::clamp)(baseTm.minExposure * evScale, 1e-4f, 64.0f);
+        nextOv.targetMaxExposure = (std::clamp)(baseTm.maxExposure * evScale, nextOv.targetMinExposure, 128.0f);
+    }
     g_vemOverrides = nextOv;
     gppsSnap       = g_gppsSnapshot;
     wrsSnap        = g_wrsSnapshot;
-    baseMg         = g_baseTonemapMiddleGray;
-    std::memcpy(baseBloom, g_baseTonemapBloomScale, sizeof(baseBloom));
     ReleaseSRWLockExclusive(&g_effectsLock);
 
     uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh();
@@ -1212,11 +1344,14 @@ void ApplyPhotoModeEffects(
 
     WriteGppsAndWrsApplySeh(
         gpps, wrs, &gppsSnap, &wrsSnap, &state,
-        focalLengthMm, focusDist, baseMg, baseBloom);
+        focalLengthMm, focusDist, &baseTm, snapExposureNow);
 
     // Apply merged VEM overrides immediately (covers paused frames where VEM wasn't dirty yet),
-    // and trigger a VEM rebuild if restoring a previously suppressed VE substate (e.g. SunFlare).
+    // and trigger a VEM rebuild if restoring a previously suppressed VE substate (e.g. SunFlare / 0.0 EV limits).
     if (vem != nullptr) {
+        if (restoreCleanExpLimit) {
+            RestoreVemTonemapExposureLimitsSeh(vem, &baseTm);
+        }
         ApplyVemOverridesSeh(vem, &nextOv);
         if (needVemRebuild) {
             TryMarkVemDirtySeh(vem);
