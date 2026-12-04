@@ -149,7 +149,13 @@ std::atomic<uint32_t> g_desiredWindowedHeight{0};
 std::atomic<bool> g_pendingWindowApplyAfterFsExit{false};
 std::atomic<uint32_t> g_fsExitGuardFrames{0};
 
-std::mutex g_dxgiHookMutex;
+SRWLOCK g_dxgiHookLock = SRWLOCK_INIT;
+struct ScopedDxgiHookLock {
+    ScopedDxgiHookLock() noexcept { AcquireSRWLockExclusive(&g_dxgiHookLock); }
+    ~ScopedDxgiHookLock() noexcept { ReleaseSRWLockExclusive(&g_dxgiHookLock); }
+    ScopedDxgiHookLock(const ScopedDxgiHookLock&) = delete;
+    ScopedDxgiHookLock& operator=(const ScopedDxgiHookLock&) = delete;
+};
 bool g_factoryVtableHooked = false;
 bool g_swapChainVtableHooked = false;
 bool g_windowedMoveHooked = false;
@@ -1149,7 +1155,7 @@ void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
     }
     g_cachedSwapChain.store(pSwapChain, std::memory_order_release);
 
-    std::lock_guard<std::mutex> lock(g_dxgiHookMutex);
+    ScopedDxgiHookLock lock;
     if (g_swapChainVtableHooked) {
         return;
     }
@@ -1265,7 +1271,7 @@ void HookFactoryVtable(void* pFactory) {
     if (!pFactory) {
         return;
     }
-    std::lock_guard<std::mutex> lock(g_dxgiHookMutex);
+    ScopedDxgiHookLock lock;
     if (g_factoryVtableHooked) {
         return;
     }

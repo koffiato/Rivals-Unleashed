@@ -45,7 +45,8 @@ struct alignas(16) WeaponInterpState {
     bool hasValidHistory = false;
 };
 
-ru::SideTable<ClientVehicleWeaponEntityNative, WeaponInterpState> s_weaponStates;
+ru::NoDestruct<ru::SideTable<ClientVehicleWeaponEntityNative, WeaponInterpState>> s_weaponStates{};
+static_assert(std::is_trivially_destructible_v<decltype(s_weaponStates)>);
 
 ru::NoDestruct<SafetyHookMid> s_weaponCreateMidHook{};
 ru::NoDestruct<SafetyHookMid> s_weaponPostPhysicsMidHook{};
@@ -95,7 +96,7 @@ void __fastcall Hook_Weapon_FrameInterpolationUpdate(
         return;
     }
 
-    if (auto* st = s_weaponStates.Find(self)) {
+    if (auto* st = s_weaponStates->Find(self)) {
         if (st->interpolatedTransform.hasOutgoingConnections()) {
             ApplyWeaponStateInterpolation(*st, info.interpolationFactor);
         }
@@ -103,7 +104,7 @@ void __fastcall Hook_Weapon_FrameInterpolationUpdate(
 }
 
 void __fastcall Hook_Weapon_OnDeinit(ClientVehicleWeaponEntityNative* self, const EntityDeinitInfo& info) {
-    if (auto* st = s_weaponStates.Find(self)) {
+    if (auto* st = s_weaponStates->Find(self)) {
         st->hasValidHistory = false;
         st->interpolatedTransform = {};
     }
@@ -114,7 +115,7 @@ void __fastcall Hook_Weapon_OnDeinit(ClientVehicleWeaponEntityNative* self, cons
 
 void* __fastcall Hook_Weapon_Dtor(ClientVehicleWeaponEntityNative* self, uintptr_t flags) {
     void* ret = o_weaponDtor ? o_weaponDtor(self, flags) : nullptr;
-    s_weaponStates.Erase(self);
+    s_weaponStates->Erase(self);
     return ret;
 }
 
@@ -126,7 +127,7 @@ void* __fastcall Hook_Weapon_SubDtor(void* subSelf, uintptr_t flags) {
     auto* primarySelf = reinterpret_cast<ClientVehicleWeaponEntityNative*>(
         reinterpret_cast<uintptr_t>(subSelf) - SubOffset);
     void* ret = o_weaponDtor ? o_weaponDtor(primarySelf, flags) : nullptr;
-    s_weaponStates.Erase(primarySelf);
+    s_weaponStates->Erase(primarySelf);
     return ret;
 }
 
@@ -224,7 +225,7 @@ void ApplyWeaponInterpolation() {
 
                 ru::fb_patch::NotifyEntityBus(params->base.entityBus, params->data);
 
-                auto& st = s_weaponStates.GetOrCreate(entity);
+                auto& st = s_weaponStates->GetOrCreate(entity);
                 st = WeaponInterpState{};
 
                 fb::LinearTransform ident(fb::LinearTransform::Identity);
@@ -255,7 +256,7 @@ void ApplyWeaponInterpolation() {
                     return;
                 }
 
-                auto* st = s_weaponStates.Find(self);
+                auto* st = s_weaponStates->Find(self);
                 if (!st || !st->interpolatedTransform.hasOutgoingConnections()) {
                     return;
                 }

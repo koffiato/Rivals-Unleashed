@@ -107,13 +107,20 @@ constexpr fb::s32 kField_InterpolatedOut       = static_cast<fb::s32>(0x1DD6C2C8
 SRWLOCK g_catalogLock = SRWLOCK_INIT;
 int g_catalogAttempts = 0;
 std::atomic<bool> g_catalogValid{false};
-std::unordered_map<uintptr_t, const fb::ClassInfo*> g_vtableToClassInfo;
-std::unordered_map<std::string_view, uintptr_t> g_classNameToVtable;
-std::unordered_map<uintptr_t, const fb::ClassInfo*> g_dataBusVtables;
-std::unordered_map<uintptr_t, const fb::ClassInfo*> g_refObjVtables;
-std::unordered_map<uintptr_t, const fb::ClassInfo*> g_prefabBpVtables;
-std::unordered_map<uintptr_t, const fb::ClassInfo*> g_objectBpVtables;
-std::unordered_set<uintptr_t> g_levelBusVtables;
+ru::NoDestruct<std::unordered_map<uintptr_t, const fb::ClassInfo*>> g_vtableToClassInfo{};
+ru::NoDestruct<std::unordered_map<std::string_view, uintptr_t>> g_classNameToVtable{};
+ru::NoDestruct<std::unordered_map<uintptr_t, const fb::ClassInfo*>> g_dataBusVtables{};
+ru::NoDestruct<std::unordered_map<uintptr_t, const fb::ClassInfo*>> g_refObjVtables{};
+ru::NoDestruct<std::unordered_map<uintptr_t, const fb::ClassInfo*>> g_prefabBpVtables{};
+ru::NoDestruct<std::unordered_map<uintptr_t, const fb::ClassInfo*>> g_objectBpVtables{};
+ru::NoDestruct<std::unordered_set<uintptr_t>> g_levelBusVtables{};
+static_assert(std::is_trivially_destructible_v<decltype(g_vtableToClassInfo)>);
+static_assert(std::is_trivially_destructible_v<decltype(g_classNameToVtable)>);
+static_assert(std::is_trivially_destructible_v<decltype(g_dataBusVtables)>);
+static_assert(std::is_trivially_destructible_v<decltype(g_refObjVtables)>);
+static_assert(std::is_trivially_destructible_v<decltype(g_prefabBpVtables)>);
+static_assert(std::is_trivially_destructible_v<decltype(g_objectBpVtables)>);
+static_assert(std::is_trivially_destructible_v<decltype(g_levelBusVtables)>);
 
 // Live-verified defaults in NFS14.exe v1.4.0.0:
 // DataBusData::PropertyConnections = +0x18, sizeof(PropertyConnection) = 0x20,
@@ -154,9 +161,12 @@ struct BusSignature {
 // Runtime maps protected by slim reader/writer lock (held ONLY for O(1) hash insert/lookup,
 // NEVER held across blueprint traversal, SEH probes, or logging).
 SRWLOCK g_stateLock = SRWLOCK_INIT;
-std::unordered_map<uintptr_t, BusSignature> g_visitedBuses;
-std::unordered_map<uintptr_t, uintptr_t> g_interpolatedMultipliers;
-std::unordered_set<std::string> g_loggedRewiredAssets;
+ru::NoDestruct<std::unordered_map<uintptr_t, BusSignature>> g_visitedBuses{};
+ru::NoDestruct<std::unordered_map<uintptr_t, uintptr_t>> g_interpolatedMultipliers{};
+ru::NoDestruct<std::unordered_set<std::string>> g_loggedRewiredAssets{};
+static_assert(std::is_trivially_destructible_v<decltype(g_visitedBuses)>);
+static_assert(std::is_trivially_destructible_v<decltype(g_interpolatedMultipliers)>);
+static_assert(std::is_trivially_destructible_v<decltype(g_loggedRewiredAssets)>);
 
 // Zero-lock, zero-TLS per-thread MRU cache for EntityBus scanning (invalidates automatically if
 // an EntityBus heap block is recycled with new internal pointers). Once ownerTid transitions
@@ -497,7 +507,7 @@ const fb::ClassInfo* ResolveGetTypeThunk(
 }
 
 void BuildReflectionCatalogImpl(const mem::ReadableRangeCache& cache) {
-    g_vtableToClassInfo.reserve(8192);
+    g_vtableToClassInfo->reserve(8192);
     const fb::ClassInfo* dataBusClass  = nullptr;
     const fb::ClassInfo* refObjClass   = nullptr;
     const fb::ClassInfo* prefabBpClass = nullptr;
@@ -548,7 +558,7 @@ void BuildReflectionCatalogImpl(const mem::ReadableRangeCache& cache) {
         if (SafeReadPtrSeh(defInstAddr, vt) &&
             mem::IsRangeWithin(vt, sizeof(uintptr_t), kRdataStart, kRdataEnd) &&
             cache.IsReadable(vt, sizeof(uintptr_t))) {
-            g_vtableToClassInfo.emplace(vt, ci);
+            g_vtableToClassInfo->emplace(vt, ci);
         }
     }
 
@@ -563,7 +573,7 @@ void BuildReflectionCatalogImpl(const mem::ReadableRangeCache& cache) {
         if (!ci) {
             continue;
         }
-        g_vtableToClassInfo.emplace(vt, ci);
+        g_vtableToClassInfo->emplace(vt, ci);
 
         const char* cname = SafeGetClassNameCached(cache, ci);
         if (cname) {
@@ -579,23 +589,23 @@ void BuildReflectionCatalogImpl(const mem::ReadableRangeCache& cache) {
         }
     }
 
-    for (const auto& [vt, ci] : g_vtableToClassInfo) {
+    for (const auto& [vt, ci] : *g_vtableToClassInfo) {
         if (const char* cname = SafeGetClassNameCached(cache, ci); cname != nullptr) {
-            g_classNameToVtable.emplace(cname, vt);
+            g_classNameToVtable->emplace(cname, vt);
         }
         if (IsClassDerivedFrom(cache, ci, "DataBusData")) {
-            g_dataBusVtables.emplace(vt, ci);
+            g_dataBusVtables->emplace(vt, ci);
             if (IsClassDerivedFrom(cache, ci, "PrefabBlueprint")) {
-                g_prefabBpVtables.emplace(vt, ci);
+                g_prefabBpVtables->emplace(vt, ci);
             } else if (IsClassDerivedFrom(cache, ci, "ObjectBlueprint")) {
-                g_objectBpVtables.emplace(vt, ci);
+                g_objectBpVtables->emplace(vt, ci);
             }
             if (IsClassDerivedFrom(cache, ci, "SubWorldData") ||
                 IsClassDerivedFrom(cache, ci, "WorldPartData")) {
-                g_levelBusVtables.insert(vt);
+                g_levelBusVtables->insert(vt);
             }
         } else if (IsClassDerivedFrom(cache, ci, "ReferenceObjectData")) {
-            g_refObjVtables.emplace(vt, ci);
+            g_refObjVtables->emplace(vt, ci);
         }
     }
 
@@ -628,13 +638,13 @@ bool BuildReflectionCatalogSeh(const mem::ReadableRangeCache* cache) {
 }
 
 void ClearCatalogTables() {
-    g_vtableToClassInfo.clear();
-    g_classNameToVtable.clear();
-    g_dataBusVtables.clear();
-    g_refObjVtables.clear();
-    g_prefabBpVtables.clear();
-    g_objectBpVtables.clear();
-    g_levelBusVtables.clear();
+    g_vtableToClassInfo->clear();
+    g_classNameToVtable->clear();
+    g_dataBusVtables->clear();
+    g_refObjVtables->clear();
+    g_prefabBpVtables->clear();
+    g_objectBpVtables->clear();
+    g_levelBusVtables->clear();
 }
 
 void EnsureCatalogReady() {
@@ -661,9 +671,9 @@ void EnsureCatalogReady() {
         return;
     }
 
-    if (g_vtableToClassInfo.empty() || g_dataBusVtables.empty()) {
+    if (g_vtableToClassInfo->empty() || g_dataBusVtables->empty()) {
         log::Warn("BlueprintPatcher: reflection catalog not ready yet (%zu vtables, %zu DataBusData; attempt %d/4).",
-                  g_vtableToClassInfo.size(), g_dataBusVtables.size(), g_catalogAttempts);
+                  g_vtableToClassInfo->size(), g_dataBusVtables->size(), g_catalogAttempts);
         ClearCatalogTables();
         ReleaseSRWLockExclusive(&g_catalogLock);
         return;
@@ -672,10 +682,10 @@ void EnsureCatalogReady() {
     log::Info(
         "BlueprintPatcher catalog: %zu ITypedObject vtables (%zu DataBusData, %zu PrefabBp, %zu RefObj), "
         "PropertyConnections=+0x%zX (stride=0x%zX), RefObj::Blueprint=+0x%zX, PrefabBp::Objects=+0x%zX",
-        g_vtableToClassInfo.size(),
-        g_dataBusVtables.size(),
-        g_prefabBpVtables.size(),
-        g_refObjVtables.size(),
+        g_vtableToClassInfo->size(),
+        g_dataBusVtables->size(),
+        g_prefabBpVtables->size(),
+        g_refObjVtables->size(),
         g_propConnOffset,
         g_propConnStride,
         g_refObjBlueprintOffset,
@@ -698,8 +708,8 @@ const char* TryGetObjectTypeName(const void* obj) noexcept {
     if (!SafeReadPtrSeh(addr, vft) || !mem::IsRangeWithin(vft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
         return nullptr;
     }
-    const auto it = g_vtableToClassInfo.find(vft);
-    return (it != g_vtableToClassInfo.end()) ? SafeGetClassNameRuntime(it->second) : nullptr;
+    const auto it = g_vtableToClassInfo->find(vft);
+    return (it != g_vtableToClassInfo->end()) ? SafeGetClassNameRuntime(it->second) : nullptr;
 }
 
 void NormalizeAssetPath(const char* rawName, char (&outBuf)[192]) noexcept {
@@ -736,7 +746,7 @@ void CollectChildRefObjectBlueprint(uintptr_t objAddr, std::vector<uintptr_t>& o
     uintptr_t objVft = 0;
     if (!SafeReadPtrSeh(objAddr, objVft) ||
         !mem::IsRangeWithin(objVft, sizeof(uintptr_t), kRdataStart, kRdataEnd) ||
-        !g_refObjVtables.contains(objVft)) {
+        !g_refObjVtables->contains(objVft)) {
         return;
     }
     uintptr_t childBp = 0;
@@ -752,7 +762,7 @@ void RecordInterpolatedMultiplierData(const void* srcObj) noexcept {
         return;
     }
     AcquireSRWLockExclusive(&g_stateLock);
-    g_interpolatedMultipliers[srcAddr] = srcVft;
+    (*g_interpolatedMultipliers)[srcAddr] = srcVft;
     ReleaseSRWLockExclusive(&g_stateLock);
 }
 
@@ -760,13 +770,13 @@ void EvictStaleMultiplierDataIfPresent(const void* srcObj) noexcept {
     const auto srcAddr = reinterpret_cast<uintptr_t>(srcObj);
     bool present = false;
     AcquireSRWLockShared(&g_stateLock);
-    present = g_interpolatedMultipliers.contains(srcAddr);
+    present = g_interpolatedMultipliers->contains(srcAddr);
     ReleaseSRWLockShared(&g_stateLock);
     if (!present) {
         return;
     }
     AcquireSRWLockExclusive(&g_stateLock);
-    g_interpolatedMultipliers.erase(srcAddr);
+    g_interpolatedMultipliers->erase(srcAddr);
     ReleaseSRWLockExclusive(&g_stateLock);
 }
 
@@ -794,7 +804,7 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
     uintptr_t vft = 0;
     if (!SafeReadPtrSeh(busAddr, vft) ||
         !mem::IsRangeWithin(vft, sizeof(uintptr_t), kRdataStart, kRdataEnd) ||
-        !g_dataBusVtables.contains(vft)) {
+        !g_dataBusVtables->contains(vft)) {
         return;
     }
 
@@ -816,7 +826,7 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
     BusSignature cachedSig{};
     bool hasCached = false;
     AcquireSRWLockShared(&g_stateLock);
-    if (const auto it = g_visitedBuses.find(busAddr); it != g_visitedBuses.end()) {
+    if (const auto it = g_visitedBuses->find(busAddr); it != g_visitedBuses->end()) {
         cachedSig = it->second;
         hasCached = true;
     }
@@ -867,7 +877,7 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
     const bool isLevelAsset =
         !hasName ||
         (normPath[0] == '\0') ||
-        g_levelBusVtables.contains(vft) ||
+        g_levelBusVtables->contains(vft) ||
         StartsWithPrefix(normPath, "levels/");
 
     const bool allowRuleATransform =
@@ -990,7 +1000,7 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
     const BusSignature finalSig{vft, namePtr, connsAddr, connCount, probeConnIdx, expectedFieldId};
     bool shouldTraverseChildren = true;
     AcquireSRWLockExclusive(&g_stateLock);
-    auto [insIt, inserted] = g_visitedBuses.emplace(busAddr, finalSig);
+    auto [insIt, inserted] = g_visitedBuses->emplace(busAddr, finalSig);
     if (!inserted) {
         if (insIt->second == finalSig) {
             shouldTraverseChildren = false;
@@ -998,7 +1008,7 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
             insIt->second = finalSig;
         }
     }
-    const bool firstTimeLogged = (patchedCount > 0) && g_loggedRewiredAssets.emplace(assetName).second;
+    const bool firstTimeLogged = (patchedCount > 0) && g_loggedRewiredAssets->emplace(assetName).second;
     ReleaseSRWLockExclusive(&g_stateLock);
 
     if (patchedCount > 0) {
@@ -1016,7 +1026,7 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
     // Walk nested ReferenceObjectData::Blueprint children (pure user-mode, zero VirtualQuery syscalls,
     // zero lock held across traversal).
     std::vector<uintptr_t> childBlueprints;
-    if (g_prefabBpVtables.contains(vft)) {
+    if (g_prefabBpVtables->contains(vft)) {
         uintptr_t arrAddr = 0;
         fb::s32 objCount = 0;
         if (SafeReadPtrSeh(busAddr + g_prefabObjectsOffset, arrAddr) &&
@@ -1029,7 +1039,7 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
                 CollectChildRefObjectBlueprint(objArray[i], childBlueprints);
             }
         }
-    } else if (g_objectBpVtables.contains(vft)) {
+    } else if (g_objectBpVtables->contains(vft)) {
         uintptr_t rootObj = 0;
         if (SafeReadPtrSeh(busAddr + g_objectBpObjectOffset, rootObj)) {
             CollectChildRefObjectBlueprint(rootObj, childBlueprints);
@@ -1052,12 +1062,12 @@ void InspectCandidatePtr(uintptr_t candidate) {
         return;
     }
 
-    if (g_dataBusVtables.contains(vft)) {
+    if (g_dataBusVtables->contains(vft)) {
         PatchDataBusIfNeeded(candidate, 0);
         return;
     }
 
-    if (g_refObjVtables.contains(vft)) {
+    if (g_refObjVtables->contains(vft)) {
         uintptr_t childBp = 0;
         if (SafeReadPtrSeh(candidate + g_refObjBlueprintOffset, childBp)) {
             PatchDataBusIfNeeded(childBp, 0);
@@ -1390,7 +1400,7 @@ void RegisterPreInstantiateCallback(PreInstantiateBlueprintCallback callback) {
     }
 
     AcquireSRWLockExclusive(&g_stateLock);
-    g_visitedBuses.clear();
+    g_visitedBuses->clear();
     ReleaseSRWLockExclusive(&g_stateLock);
 
     if (g_installed.load(std::memory_order_acquire)) {
@@ -1406,8 +1416,8 @@ uintptr_t FindVtableForClass(const char* className) {
     if (!g_catalogValid.load(std::memory_order_acquire)) {
         return 0;
     }
-    const auto it = g_classNameToVtable.find(std::string_view{className});
-    return (it != g_classNameToVtable.end()) ? it->second : 0;
+    const auto it = g_classNameToVtable->find(std::string_view{className});
+    return (it != g_classNameToVtable->end()) ? it->second : 0;
 }
 
 void InstallBlueprintPatcher() {
@@ -1453,7 +1463,7 @@ bool IsInterpolatedMultiplierData(const void* dataContainerPtr) {
     uintptr_t expectedVft = 0;
     bool found = false;
     AcquireSRWLockShared(&g_stateLock);
-    if (const auto it = g_interpolatedMultipliers.find(dataAddr); it != g_interpolatedMultipliers.end()) {
+    if (const auto it = g_interpolatedMultipliers->find(dataAddr); it != g_interpolatedMultipliers->end()) {
         expectedVft = it->second;
         found = true;
     }
@@ -1466,9 +1476,9 @@ bool IsInterpolatedMultiplierData(const void* dataContainerPtr) {
     uintptr_t liveVft = 0;
     if (!SafeReadPtrSeh(dataAddr, liveVft) || liveVft != expectedVft) {
         AcquireSRWLockExclusive(&g_stateLock);
-        if (const auto it = g_interpolatedMultipliers.find(dataAddr);
-            it != g_interpolatedMultipliers.end() && it->second == expectedVft) {
-            g_interpolatedMultipliers.erase(it);
+        if (const auto it = g_interpolatedMultipliers->find(dataAddr);
+            it != g_interpolatedMultipliers->end() && it->second == expectedVft) {
+            g_interpolatedMultipliers->erase(it);
         }
         ReleaseSRWLockExclusive(&g_stateLock);
         return false;

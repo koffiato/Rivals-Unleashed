@@ -5,6 +5,7 @@
 #include "core/EngineSettings.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/NoDestruct.h"
 #include "core/SideTable.h"
 #include "frostbite/Types.h"
 
@@ -287,18 +288,22 @@ size_t            g_patchedVtableSlotCount = 0;
 
 std::atomic<bool> g_installed{false};
 
-ru::SideTable<void, ProjectileInterpState> g_projectileStates;
+ru::NoDestruct<ru::SideTable<void, ProjectileInterpState>> g_projectileStates{};
 
 // Bidirectional active helicopter & projectile tracker (typically 0..2 live helicopters in the world)
-SRWLOCK            g_heliLinkLock = SRWLOCK_INIT;
-std::vector<void*> g_activeHelis;
-std::vector<void*> g_activeProjectiles;
+SRWLOCK g_heliLinkLock = SRWLOCK_INIT;
+ru::NoDestruct<std::vector<void*>> g_activeHelis{};
+ru::NoDestruct<std::vector<void*>> g_activeProjectiles{};
 
 struct HeliLinkPair {
     void* heli = nullptr;
     void* proj = nullptr;
 };
-std::vector<HeliLinkPair> g_heliLinks;
+ru::NoDestruct<std::vector<HeliLinkPair>> g_heliLinks{};
+static_assert(std::is_trivially_destructible_v<decltype(g_projectileStates)>);
+static_assert(std::is_trivially_destructible_v<decltype(g_activeHelis)>);
+static_assert(std::is_trivially_destructible_v<decltype(g_activeProjectiles)>);
+static_assert(std::is_trivially_destructible_v<decltype(g_heliLinks)>);
 
 // ============================================================================
 // Verification, Math Safety & SEH Helpers
@@ -695,7 +700,7 @@ bool IsHeliProjLinkRegistered(void* heli, void* proj) noexcept {
     }
     AcquireSRWLockShared(&g_heliLinkLock);
     bool heliActive = false;
-    for (void* active : g_activeHelis) {
+    for (void* active : *g_activeHelis) {
         if (active == heli) {
             heliActive = true;
             break;
@@ -703,7 +708,7 @@ bool IsHeliProjLinkRegistered(void* heli, void* proj) noexcept {
     }
     bool pairLinked = false;
     if (heliActive) {
-        for (const HeliLinkPair& pair : g_heliLinks) {
+        for (const HeliLinkPair& pair : *g_heliLinks) {
             if (pair.heli == heli && pair.proj == proj) {
                 pairLinked = true;
                 break;
@@ -720,12 +725,12 @@ void RegisterActiveHeli(void* heli, void* proj) {
     }
 
     AcquireSRWLockExclusive(&g_heliLinkLock);
-    if (std::find(g_activeHelis.begin(), g_activeHelis.end(), heli) == g_activeHelis.end()) {
-        g_activeHelis.push_back(heli);
+    if (std::find(g_activeHelis->begin(), g_activeHelis->end(), heli) == g_activeHelis->end()) {
+        g_activeHelis->push_back(heli);
     }
     if (proj) {
         bool updated = false;
-        for (HeliLinkPair& pair : g_heliLinks) {
+        for (HeliLinkPair& pair : *g_heliLinks) {
             if (pair.heli == heli) {
                 pair.proj = proj;
                 updated = true;
@@ -733,13 +738,13 @@ void RegisterActiveHeli(void* heli, void* proj) {
             }
         }
         if (!updated) {
-            g_heliLinks.push_back(HeliLinkPair{heli, proj});
+            g_heliLinks->push_back(HeliLinkPair{heli, proj});
         }
     }
     ReleaseSRWLockExclusive(&g_heliLinkLock);
 
     if (proj) {
-        if (ProjectileInterpState* st = g_projectileStates.Find(proj)) {
+        if (ProjectileInterpState* st = g_projectileStates->Find(proj)) {
             if (st->linkedHeli != heli) {
                 st->linkedHeli            = heli;
                 st->spotInitialized       = false;
@@ -758,11 +763,11 @@ void UnlinkHeli(void* heli) {
 
     void* oldProj = nullptr;
     AcquireSRWLockExclusive(&g_heliLinkLock);
-    g_activeHelis.erase(std::remove(g_activeHelis.begin(), g_activeHelis.end(), heli), g_activeHelis.end());
-    for (auto it = g_heliLinks.begin(); it != g_heliLinks.end();) {
+    g_activeHelis->erase(std::remove(g_activeHelis->begin(), g_activeHelis->end(), heli), g_activeHelis->end());
+    for (auto it = g_heliLinks->begin(); it != g_heliLinks->end();) {
         if (it->heli == heli) {
             oldProj = it->proj;
-            it = g_heliLinks.erase(it);
+            it = g_heliLinks->erase(it);
         } else {
             ++it;
         }
@@ -770,7 +775,7 @@ void UnlinkHeli(void* heli) {
     ReleaseSRWLockExclusive(&g_heliLinkLock);
 
     if (oldProj) {
-        if (ProjectileInterpState* st = g_projectileStates.Find(oldProj)) {
+        if (ProjectileInterpState* st = g_projectileStates->Find(oldProj)) {
             if (st->linkedHeli == heli) {
                 st->linkedHeli            = nullptr;
                 st->spotInitialized       = false;
@@ -787,8 +792,8 @@ void TrackActiveProjectile(void* proj) {
         return;
     }
     AcquireSRWLockExclusive(&g_heliLinkLock);
-    if (std::find(g_activeProjectiles.begin(), g_activeProjectiles.end(), proj) == g_activeProjectiles.end()) {
-        g_activeProjectiles.push_back(proj);
+    if (std::find(g_activeProjectiles->begin(), g_activeProjectiles->end(), proj) == g_activeProjectiles->end()) {
+        g_activeProjectiles->push_back(proj);
     }
     ReleaseSRWLockExclusive(&g_heliLinkLock);
 }
@@ -798,18 +803,18 @@ void UnlinkProjectile(void* proj) {
         return;
     }
     AcquireSRWLockExclusive(&g_heliLinkLock);
-    g_activeProjectiles.erase(
-        std::remove(g_activeProjectiles.begin(), g_activeProjectiles.end(), proj),
-        g_activeProjectiles.end());
-    for (auto it = g_heliLinks.begin(); it != g_heliLinks.end();) {
+    g_activeProjectiles->erase(
+        std::remove(g_activeProjectiles->begin(), g_activeProjectiles->end(), proj),
+        g_activeProjectiles->end());
+    for (auto it = g_heliLinks->begin(); it != g_heliLinks->end();) {
         if (it->proj == proj) {
-            it = g_heliLinks.erase(it);
+            it = g_heliLinks->erase(it);
         } else {
             ++it;
         }
     }
     ReleaseSRWLockExclusive(&g_heliLinkLock);
-    g_projectileStates.Erase(proj);
+    g_projectileStates->Erase(proj);
 }
 
 void* FindOrBindHeliForProjectile(void* proj, ProjectileInterpState& st) {
@@ -817,7 +822,7 @@ void* FindOrBindHeliForProjectile(void* proj, ProjectileInterpState& st) {
 
     AcquireSRWLockExclusive(&g_heliLinkLock);
     // 1. Check existing verified link
-    for (const HeliLinkPair& pair : g_heliLinks) {
+    for (const HeliLinkPair& pair : *g_heliLinks) {
         if (pair.proj == proj) {
             matchedHeli = pair.heli;
             break;
@@ -826,11 +831,11 @@ void* FindOrBindHeliForProjectile(void* proj, ProjectileInterpState& st) {
     // 2. If not linked yet, probe active helicopters (typically 0..2 entries) in case
     //    ClientAttackHeliEntity::onInit ran before the projectile weak-ptr was populated.
     if (!matchedHeli) {
-        for (void* heli : g_activeHelis) {
+        for (void* heli : *g_activeHelis) {
             if (ResolveHeliProjectileWeakPtrSeh(heli) == proj) {
                 matchedHeli = heli;
                 bool updated = false;
-                for (HeliLinkPair& pair : g_heliLinks) {
+                for (HeliLinkPair& pair : *g_heliLinks) {
                     if (pair.heli == heli) {
                         pair.proj = proj;
                         updated = true;
@@ -838,7 +843,7 @@ void* FindOrBindHeliForProjectile(void* proj, ProjectileInterpState& st) {
                     }
                 }
                 if (!updated) {
-                    g_heliLinks.push_back(HeliLinkPair{heli, proj});
+                    g_heliLinks->push_back(HeliLinkPair{heli, proj});
                 }
                 break;
             }
@@ -861,7 +866,7 @@ bool IsHeliStillActive(void* heli) noexcept {
         return false;
     }
     AcquireSRWLockShared(&g_heliLinkLock);
-    const bool found = std::find(g_activeHelis.begin(), g_activeHelis.end(), heli) != g_activeHelis.end();
+    const bool found = std::find(g_activeHelis->begin(), g_activeHelis->end(), heli) != g_activeHelis->end();
     ReleaseSRWLockShared(&g_heliLinkLock);
     return found;
 }
@@ -883,7 +888,7 @@ inline void SetTransformNoNotify(void* self, const fb::LinearTransform& inTransf
 }
 
 inline void RestoreSimTransformIfApplied(void* proj) {
-    if (ProjectileInterpState* st = g_projectileStates.Find(proj)) {
+    if (ProjectileInterpState* st = g_projectileStates->Find(proj)) {
         if (st->hasSimTransform && st->visualApplied) {
             SetTransformNoNotify(proj, st->currSimTransform);
             st->visualApplied = false;
@@ -922,7 +927,7 @@ void StageHeliSpotlightAndWash(
         return;
     }
 
-    ProjectileInterpState& st = g_projectileStates.GetOrCreate(proj);
+    ProjectileInterpState& st = g_projectileStates->GetOrCreate(proj);
     if (st.linkedHeli != heli) {
         st.linkedHeli            = heli;
         st.spotInitialized       = false;
@@ -1143,7 +1148,7 @@ void __fastcall hkProjPostPhysicsUpdate(void* self, const fb::EntityUpdateInfo& 
         return;
     }
 
-    ProjectileInterpState& st = g_projectileStates.GetOrCreate(self);
+    ProjectileInterpState& st = g_projectileStates->GetOrCreate(self);
     if (!st.hasSimTransform) {
         TrackActiveProjectile(self);
     }
@@ -1200,7 +1205,7 @@ void __fastcall hkProjOnFrameInterpolationUpdate(void* self, const fb::EntityUpd
         return;
     }
 
-    ProjectileInterpState* st = g_projectileStates.Find(self);
+    ProjectileInterpState* st = g_projectileStates->Find(self);
     if (st == nullptr || !st->initialized) {
         fb::LinearTransform simT(fb::LinearTransform::Identity);
         QuerySpatialTransform(self, simT);
@@ -1212,7 +1217,7 @@ void __fastcall hkProjOnFrameInterpolationUpdate(void* self, const fb::EntityUpd
             return;
         }
 
-        ProjectileInterpState& seeded = g_projectileStates.GetOrCreate(self);
+        ProjectileInterpState& seeded = g_projectileStates->GetOrCreate(self);
         if (!seeded.hasSimTransform) {
             TrackActiveProjectile(self);
         }
@@ -1596,13 +1601,13 @@ void ShutdownHelicopterInterpolation() {
 
     std::vector<void*> projectilesToRestore;
     AcquireSRWLockExclusive(&g_heliLinkLock);
-    projectilesToRestore.swap(g_activeProjectiles);
-    g_activeHelis.clear();
-    g_heliLinks.clear();
+    projectilesToRestore.swap(*g_activeProjectiles);
+    g_activeHelis->clear();
+    g_heliLinks->clear();
     ReleaseSRWLockExclusive(&g_heliLinkLock);
 
     for (void* proj : projectilesToRestore) {
-        if (ProjectileInterpState* st = g_projectileStates.Find(proj)) {
+        if (ProjectileInterpState* st = g_projectileStates->Find(proj)) {
             if (st->hasSimTransform && st->visualApplied) {
                 RestoreSimTransformOnShutdownSeh(proj, st->currSimTransform);
                 st->visualApplied = false;
@@ -1610,7 +1615,7 @@ void ShutdownHelicopterInterpolation() {
         }
     }
 
-    g_projectileStates.Clear();
+    g_projectileStates->Clear();
 }
 
 } // namespace ru::interp

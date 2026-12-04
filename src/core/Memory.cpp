@@ -221,11 +221,26 @@ void* AllocatePageNearAddress(void* targetAddr) {
     return nullptr;
 }
 
+namespace {
+
+SRWLOCK g_patchLock = SRWLOCK_INIT;
+
+class ScopedPatchLock {
+public:
+    ScopedPatchLock() noexcept { AcquireSRWLockExclusive(&g_patchLock); }
+    ~ScopedPatchLock() noexcept { ReleaseSRWLockExclusive(&g_patchLock); }
+    ScopedPatchLock(const ScopedPatchLock&) = delete;
+    ScopedPatchLock& operator=(const ScopedPatchLock&) = delete;
+};
+
+} // namespace
+
 bool PatchBytes(uintptr_t address, const void* data, size_t size) {
     if (address == 0 || !data || size == 0) {
         return false;
     }
 
+    ScopedPatchLock lock;
     DWORD oldProtect = 0;
     if (!VirtualProtect(reinterpret_cast<void*>(address), size, PAGE_EXECUTE_READWRITE, &oldProtect)) {
         log::Error(
@@ -282,17 +297,36 @@ bool PatchBytesVerified(
 }
 
 bool PatchVtableSlot(uintptr_t slotAddr, void* newFunc, void** outOrigFunc) {
+    if ((slotAddr & 0x7ULL) != 0) {
+        log::Error("PatchVtableSlot: slot 0x%llX is not 8-byte aligned", static_cast<unsigned long long>(slotAddr));
+        return false;
+    }
     if (!IsMemoryReadable(slotAddr, sizeof(void*))) {
         log::Error("PatchVtableSlot: slot 0x%llX is not readable", static_cast<unsigned long long>(slotAddr));
         return false;
     }
 
-    void* current = *reinterpret_cast<void* const*>(slotAddr);
-    if (outOrigFunc && *outOrigFunc == nullptr && current != newFunc) {
-        *outOrigFunc = current;
+    ScopedPatchLock lock;
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(slotAddr), sizeof(void*), PAGE_READWRITE, &oldProtect) &&
+        !VirtualProtect(reinterpret_cast<void*>(slotAddr), sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        log::Error(
+            "PatchVtableSlot: VirtualProtect failed at 0x%llX (err=%lu)",
+            static_cast<unsigned long long>(slotAddr),
+            GetLastError());
+        return false;
     }
 
-    return PatchBytes(slotAddr, &newFunc, sizeof(void*));
+    void* const prev = InterlockedExchangePointer(reinterpret_cast<void* volatile*>(slotAddr), newFunc);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(slotAddr), sizeof(void*));
+
+    DWORD dummyProtect = 0;
+    VirtualProtect(reinterpret_cast<void*>(slotAddr), sizeof(void*), oldProtect, &dummyProtect);
+
+    if (outOrigFunc && *outOrigFunc == nullptr && prev != newFunc) {
+        *outOrigFunc = prev;
+    }
+    return true;
 }
 
 bool IsMainExecutableRivalsX64() {

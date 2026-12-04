@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "core/Config.h"
+#include "core/NoDestruct.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -26,7 +27,8 @@ SRWLOCK g_configLock = SRWLOCK_INIT;
 SRWLOCK g_saveLock = SRWLOCK_INIT;
 Config g_config{};
 std::atomic<bool> g_singlePlayerPauseEnabled{true};
-std::filesystem::path g_iniPath{};
+ru::NoDestruct<std::filesystem::path> g_iniPath{};
+static_assert(std::is_trivially_destructible_v<decltype(g_iniPath)>);
 
 std::string Trim(std::string_view sv) {
     size_t first = 0;
@@ -408,7 +410,7 @@ Config Config::GetShippedDefaults() {
 
 void Config::SetIniPath(const std::filesystem::path& iniPath) {
     AcquireSRWLockExclusive(&g_configLock);
-    g_iniPath = iniPath;
+    *g_iniPath = iniPath;
     ReleaseSRWLockExclusive(&g_configLock);
 }
 
@@ -439,8 +441,8 @@ bool Config::Load(const std::filesystem::path& iniPath) {
 
     {
         AcquireSRWLockExclusive(&g_configLock);
-        if (fileExists || g_iniPath.empty()) {
-            g_iniPath = iniPath;
+        if (fileExists || g_iniPath->empty()) {
+            *g_iniPath = iniPath;
         }
         ReleaseSRWLockExclusive(&g_configLock);
     }
@@ -711,7 +713,7 @@ bool Config::Save() {
     {
         AcquireSRWLockShared(&g_configLock);
         snap = g_config;
-        targetPath = g_iniPath;
+        targetPath = *g_iniPath;
         ReleaseSRWLockShared(&g_configLock);
     }
 
@@ -719,10 +721,10 @@ bool Config::Save() {
     if (targetPath.empty()) {
         targetPath = ResolveDefaultIniPath();
         AcquireSRWLockExclusive(&g_configLock);
-        if (g_iniPath.empty()) {
-            g_iniPath = targetPath;
+        if (g_iniPath->empty()) {
+            *g_iniPath = targetPath;
         } else {
-            targetPath = g_iniPath;
+            targetPath = *g_iniPath;
         }
         ReleaseSRWLockExclusive(&g_configLock);
     }

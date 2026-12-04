@@ -9,15 +9,29 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
-#include <mutex>
 
 namespace ru::log {
 namespace {
 
-std::mutex g_logMutex;
+SRWLOCK g_logLock = SRWLOCK_INIT;
+std::atomic<DWORD> g_logOwnerTid{0};
 FILE* g_logFile = nullptr;
 wchar_t g_logPathW[MAX_PATH * 4]{};
 std::atomic<bool> g_debugEnabled{false};
+
+class ScopedLogLock {
+public:
+    ScopedLogLock() noexcept {
+        AcquireSRWLockExclusive(&g_logLock);
+        g_logOwnerTid.store(GetCurrentThreadId(), std::memory_order_release);
+    }
+    ~ScopedLogLock() noexcept {
+        g_logOwnerTid.store(0, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_logLock);
+    }
+    ScopedLogLock(const ScopedLogLock&) = delete;
+    ScopedLogLock& operator=(const ScopedLogLock&) = delete;
+};
 
 void WriteLogV(const char* level, const char* fmt, va_list args) {
     if (!fmt) {
@@ -35,7 +49,7 @@ void WriteLogV(const char* level, const char* fmt, va_list args) {
     GetLocalTime(&st);
     const DWORD tid = GetCurrentThreadId();
 
-    std::lock_guard<std::mutex> lock(g_logMutex);
+    ScopedLogLock lock;
     if (!g_logFile) {
         return;
     }
@@ -60,7 +74,7 @@ void WriteLogV(const char* level, const char* fmt, va_list args) {
 
 void Init(const std::filesystem::path& logPath, bool debugEnabled) {
     g_debugEnabled.store(debugEnabled, std::memory_order_relaxed);
-    std::lock_guard<std::mutex> lock(g_logMutex);
+    ScopedLogLock lock;
     if (g_logFile) {
         std::fclose(g_logFile);
         g_logFile = nullptr;
@@ -74,7 +88,7 @@ void Init(const std::filesystem::path& logPath, bool debugEnabled) {
 }
 
 void Shutdown() {
-    std::lock_guard<std::mutex> lock(g_logMutex);
+    ScopedLogLock lock;
     if (g_logFile) {
         std::fflush(g_logFile);
         std::fclose(g_logFile);
@@ -122,35 +136,44 @@ void WriteCrashLine(const char* text) noexcept {
     GetLocalTime(&st);
     const DWORD tid = GetCurrentThreadId();
 
-    if (g_logMutex.try_lock()) {
-        if (g_logFile != nullptr) {
-            std::fprintf(
-                g_logFile,
-                "%04u-%02u-%02u %02u:%02u:%02u.%03u [T:%05lu] [CRASH] %s\n",
-                static_cast<unsigned>(st.wYear),
-                static_cast<unsigned>(st.wMonth),
-                static_cast<unsigned>(st.wDay),
-                static_cast<unsigned>(st.wHour),
-                static_cast<unsigned>(st.wMinute),
-                static_cast<unsigned>(st.wSecond),
-                static_cast<unsigned>(st.wMilliseconds),
-                static_cast<unsigned long>(tid),
-                text);
-            std::fflush(g_logFile);
-            const int fd = _fileno(g_logFile);
-            if (fd >= 0) {
-                const intptr_t osHandle = _get_osfhandle(fd);
-                if (osHandle != -1 && osHandle != 0) {
-                    FlushFileBuffers(reinterpret_cast<HANDLE>(osHandle));
-                }
+    const bool reentrantSameThread = (g_logOwnerTid.load(std::memory_order_acquire) == tid);
+    const bool locked = !reentrantSameThread && (TryAcquireSRWLockExclusive(&g_logLock) != 0);
+    if (locked) {
+        g_logOwnerTid.store(tid, std::memory_order_release);
+    }
+    if ((reentrantSameThread || locked) && g_logFile != nullptr) {
+        std::fprintf(
+            g_logFile,
+            "%04u-%02u-%02u %02u:%02u:%02u.%03u [T:%05lu] [CRASH] %s\n",
+            static_cast<unsigned>(st.wYear),
+            static_cast<unsigned>(st.wMonth),
+            static_cast<unsigned>(st.wDay),
+            static_cast<unsigned>(st.wHour),
+            static_cast<unsigned>(st.wMinute),
+            static_cast<unsigned>(st.wSecond),
+            static_cast<unsigned>(st.wMilliseconds),
+            static_cast<unsigned long>(tid),
+            text);
+        std::fflush(g_logFile);
+        const int fd = _fileno(g_logFile);
+        if (fd >= 0) {
+            const intptr_t osHandle = _get_osfhandle(fd);
+            if (osHandle != -1 && osHandle != 0) {
+                FlushFileBuffers(reinterpret_cast<HANDLE>(osHandle));
             }
-            g_logMutex.unlock();
-            return;
         }
-        g_logMutex.unlock();
+        if (locked) {
+            g_logOwnerTid.store(0, std::memory_order_release);
+            ReleaseSRWLockExclusive(&g_logLock);
+        }
+        return;
+    }
+    if (locked) {
+        g_logOwnerTid.store(0, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_logLock);
     }
 
-    // Fallback path: g_logMutex is held by another thread or g_logFile is unavailable.
+    // Fallback path: g_logLock is held by another thread or g_logFile is unavailable.
     if (g_logPathW[0] == L'\0') {
         return;
     }

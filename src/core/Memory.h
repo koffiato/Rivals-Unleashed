@@ -49,6 +49,7 @@ bool PatchBytesVerified(
 // Converts a C++ member function pointer to a raw code pointer for vtable/detour installation.
 template <typename FuncPtr>
 inline void* MemberFuncToPtr(FuncPtr f) {
+    static_assert(sizeof(FuncPtr) == sizeof(void*), "MemberFuncToPtr only supports single-inheritance member pointers");
     union {
         FuncPtr m;
         void* p;

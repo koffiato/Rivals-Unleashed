@@ -13,6 +13,7 @@
 #include "core/EngineSettings.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/NoDestruct.h"
 #include "core/SideTable.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
@@ -119,7 +120,8 @@ DeletingDtorFn g_origDeletingDtor = nullptr;
 PostPhysicsFn g_origPostPhysics   = nullptr;
 FrameInterpFn g_origFrameInterp   = nullptr;
 
-ru::SideTable<ClientRaceVehicleComponentLayout, VehicleExtraState> g_vehicleExtra;
+ru::NoDestruct<ru::SideTable<ClientRaceVehicleComponentLayout, VehicleExtraState>> g_vehicleExtra{};
+static_assert(std::is_trivially_destructible_v<decltype(g_vehicleExtra)>);
 std::atomic<bool> g_vehicleInterpActive{false};
 std::atomic<int64_t> g_lastFrameDeltaQpc{0};
 int64_t g_qpcMinFrameInterval = 0;
@@ -251,14 +253,14 @@ ClientRaceVehicleComponentLayout* __fastcall hkCtor(
         }
     }
 
-    VehicleExtraState& extra = g_vehicleExtra.GetOrCreate(self);
+    VehicleExtraState& extra = g_vehicleExtra->GetOrCreate(self);
     extra.hasValidHistory.store(false, std::memory_order_release);
 
     return ret;
 }
 
 void __fastcall hkOnDeinit(ClientRaceVehicleComponentLayout* self) {
-    if (VehicleExtraState* extra = g_vehicleExtra.Find(self)) {
+    if (VehicleExtraState* extra = g_vehicleExtra->Find(self)) {
         extra->hasValidHistory.store(false, std::memory_order_release);
     }
     if (g_origOnDeinit != nullptr) {
@@ -269,11 +271,11 @@ void __fastcall hkOnDeinit(ClientRaceVehicleComponentLayout* self) {
 void* __fastcall hkDeletingDtor(
     ClientRaceVehicleComponentLayout* self,
     uintptr_t flags) {
-    if (VehicleExtraState* extra = g_vehicleExtra.Find(self)) {
+    if (VehicleExtraState* extra = g_vehicleExtra->Find(self)) {
         extra->hasValidHistory.store(false, std::memory_order_release);
     }
     void* ret = (g_origDeletingDtor != nullptr) ? g_origDeletingDtor(self, flags) : nullptr;
-    g_vehicleExtra.Erase(self);
+    g_vehicleExtra->Erase(self);
     return ret;
 }
 
@@ -284,11 +286,11 @@ void* __fastcall hkSubDeletingDtor(void* subSelf, uintptr_t flags) {
     }
     auto* primarySelf = reinterpret_cast<ClientRaceVehicleComponentLayout*>(
         reinterpret_cast<uintptr_t>(subSelf) - SubOffset);
-    if (VehicleExtraState* extra = g_vehicleExtra.Find(primarySelf)) {
+    if (VehicleExtraState* extra = g_vehicleExtra->Find(primarySelf)) {
         extra->hasValidHistory.store(false, std::memory_order_release);
     }
     void* ret = (g_origDeletingDtor != nullptr) ? g_origDeletingDtor(primarySelf, flags) : nullptr;
-    g_vehicleExtra.Erase(primarySelf);
+    g_vehicleExtra->Erase(primarySelf);
     return ret;
 }
 
@@ -298,7 +300,7 @@ void __fastcall hkOnPostPhysicsUpdateSync(
     ru::engine::NotifyGameplaySimTick();
     g_origPostPhysics(self, updateInfo);
 
-    VehicleExtraState& extra = g_vehicleExtra.GetOrCreate(self);
+    VehicleExtraState& extra = g_vehicleExtra->GetOrCreate(self);
 
     const fb::Vec3 newChassisPos = self->m_raceVehicleTransformCache.trans;
     const fb::Quat newChassisRot(self->m_raceVehicleTransformCache);
@@ -352,7 +354,7 @@ void __fastcall hkOnFrameInterpolationUpdate(
 
     g_origFrameInterp(self, updateInfo);
 
-    const VehicleExtraState* extra = g_vehicleExtra.Find(self);
+    const VehicleExtraState* extra = g_vehicleExtra->Find(self);
     if (extra != nullptr && extra->hasValidHistory.load(std::memory_order_acquire)) {
         ApplyVehicleComponentInterpolation(self, updateInfo.interpolationFactor, false);
     }
@@ -413,7 +415,7 @@ bool TryGetVehicleInterpolatedBodyTransform(
     }
 
     const auto* comp = static_cast<const ClientRaceVehicleComponentLayout*>(clientRaceVehicleComponent);
-    const VehicleExtraState* extra = g_vehicleExtra.Find(comp);
+    const VehicleExtraState* extra = g_vehicleExtra->Find(comp);
     if (extra != nullptr && extra->hasValidHistory.load(std::memory_order_acquire)) {
         outTransform = comp->m_interpolatedBodyTransform;
     } else {

@@ -9,6 +9,7 @@
 #include "core/Config.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/NoDestruct.h"
 #include "core/SideTable.h"
 #include "frostbite/Types.h"
 #include "interpolation/VehicleInterpolation.h"
@@ -142,7 +143,8 @@ using AnimDeletingDtorFn = void*(__fastcall*)(ClientAnimationComponentLayout* se
 AnimOnDeinitFn     g_origAnimOnDeinit = nullptr;
 AnimDeletingDtorFn g_origAnimDtor     = nullptr;
 
-ru::SideTable<ClientAnimationComponentLayout, AeroHistoryState> g_aeroStates;
+ru::NoDestruct<ru::SideTable<ClientAnimationComponentLayout, AeroHistoryState>> g_aeroStates{};
+static_assert(std::is_trivially_destructible_v<decltype(g_aeroStates)>);
 std::atomic<uintptr_t> g_photoModeAeroOverrideComp{0};
 
 __forceinline float MoveTowards(float current, float target, float maxDelta) {
@@ -207,7 +209,7 @@ void ApplyAeroInterpolation(
 void __fastcall hkAnimOnDeinit(ClientAnimationComponentLayout* self) {
     uintptr_t expected = reinterpret_cast<uintptr_t>(self);
     g_photoModeAeroOverrideComp.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
-    g_aeroStates.Erase(self);
+    g_aeroStates->Erase(self);
     if (g_origAnimOnDeinit) {
         g_origAnimOnDeinit(self);
     }
@@ -217,7 +219,7 @@ void* __fastcall hkAnimDeletingDtor(ClientAnimationComponentLayout* self, uintpt
     uintptr_t expected = reinterpret_cast<uintptr_t>(self);
     g_photoModeAeroOverrideComp.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
     void* ret = g_origAnimDtor ? g_origAnimDtor(self, flags) : nullptr;
-    g_aeroStates.Erase(self);
+    g_aeroStates->Erase(self);
     return ret;
 }
 
@@ -278,7 +280,7 @@ void __fastcall hkAnimOnPostPhysicsUpdateSync(
     }
     airbrakeMovementSimpleFinal = fb::clamp(airbrakeMovementSimpleFinal * finalBrake, 0.0f, 1.0f);
 
-    AeroHistoryState& st = g_aeroStates.GetOrCreate(self);
+    AeroHistoryState& st = g_aeroStates->GetOrCreate(self);
     const bool firstTick = !st.initialized;
 
     st.highSpeedWingMovementPrev             = self->m_highSpeedWingMovement;
@@ -346,7 +348,7 @@ void __fastcall hkAnimOnFrameInterpolationUpdate(
         return;
     }
 
-    const AeroHistoryState* st = g_aeroStates.Find(self);
+    const AeroHistoryState* st = g_aeroStates->Find(self);
     if (st != nullptr && st->initialized) {
         ApplyAeroInterpolation(self, *st, updateInfo.interpolationFactor, false);
     }
@@ -429,7 +431,7 @@ void SyncActiveAeroHistory(void* animComponent, const float values[8]) noexcept 
         return;
     }
     auto* self = static_cast<ClientAnimationComponentLayout*>(animComponent);
-    AeroHistoryState& st = g_aeroStates.GetOrCreate(self);
+    AeroHistoryState& st = g_aeroStates->GetOrCreate(self);
 
     self->m_highSpeedWingMovement             = values[0];
     self->m_highSpeedWingMovementSimple       = values[1];

@@ -347,8 +347,10 @@ std::atomic<bool> g_canCallRenderViewUpdateMatrices{false};
 std::atomic<bool> g_canCallRenderViewSetJitterOffset{false};
 alignas(16) float g_lastHpFallbackStartPos[4]               = {0.0f, 0.0f, 0.0f, 0.0f};
 
-std::vector<std::string> g_persistedArgStrings;
-std::vector<char*> g_persistedArgv;
+ru::NoDestruct<std::vector<std::string>> g_persistedArgStrings{};
+ru::NoDestruct<std::vector<char*>> g_persistedArgv{};
+static_assert(std::is_trivially_destructible_v<decltype(g_persistedArgStrings)>);
+static_assert(std::is_trivially_destructible_v<decltype(g_persistedArgv)>);
 
 std::atomic<float> g_smoothedFrameDelta{1.0f / 30.0f};
 std::atomic<uint32_t> g_vtSlotWaitFrames{12u};
@@ -880,26 +882,26 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
     args.emplace_back("-TerrainStreaming.ColorAtlasSampleCountYFactor");
     args.emplace_back("2");
 
-    g_persistedArgStrings = std::move(args);
-    g_persistedArgv.clear();
-    g_persistedArgv.reserve(g_persistedArgStrings.size() + 1);
+    *g_persistedArgStrings = std::move(args);
+    g_persistedArgv->clear();
+    g_persistedArgv->reserve(g_persistedArgStrings->size() + 1);
 
     std::string summary;
-    for (size_t i = 0; i < g_persistedArgStrings.size(); ++i) {
-        g_persistedArgv.push_back(g_persistedArgStrings[i].data());
+    for (size_t i = 0; i < g_persistedArgStrings->size(); ++i) {
+        g_persistedArgv->push_back((*g_persistedArgStrings)[i].data());
         if (i > 0) {
             if (!summary.empty()) {
                 summary += ' ';
             }
-            summary += g_persistedArgStrings[i];
+            summary += (*g_persistedArgStrings)[i];
         }
     }
-    g_persistedArgv.push_back(nullptr);
+    g_persistedArgv->push_back(nullptr);
 
-    ctx.rdx = static_cast<uintptr_t>(g_persistedArgStrings.size());
-    ctx.r8 = reinterpret_cast<uintptr_t>(g_persistedArgv.data());
+    ctx.rdx = static_cast<uintptr_t>(g_persistedArgStrings->size());
+    ctx.r8 = reinterpret_cast<uintptr_t>(g_persistedArgv->data());
 
-    log::Info("Applied ExecutionContext arguments (%zu tokens): %s", g_persistedArgStrings.size(), summary.c_str());
+    log::Info("Applied ExecutionContext arguments (%zu tokens): %s", g_persistedArgStrings->size(), summary.c_str());
 }
 
 void FireEngineReadyInternal(const char* triggerSource) {

@@ -5,6 +5,7 @@
 #include "core/EngineSettings.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/NoDestruct.h"
 #include "frostbite/Types.h"
 #include "gameplay/IntroSkipFix.h"
 
@@ -645,8 +646,10 @@ GateFailReason g_lastLoggedBlockedReason   = GateFailReason::Eligible;
 
 // Lock-free reentrancy guard (avoids static thread_local / .tls$ emission) & reusable pump scratch buffers
 std::atomic<DWORD>      g_activePumpTid{0};
-std::vector<uintptr_t>  g_pumpTargetsScratch;
-std::vector<FiredDelay> g_firedDelaysScratch;
+ru::NoDestruct<std::vector<uintptr_t>>  g_pumpTargetsScratch{};
+ru::NoDestruct<std::vector<FiredDelay>> g_firedDelaysScratch{};
+static_assert(std::is_trivially_destructible_v<decltype(g_pumpTargetsScratch)>);
+static_assert(std::is_trivially_destructible_v<decltype(g_firedDelaysScratch)>);
 
 class ScopedPumpGuard {
 public:
@@ -2104,7 +2107,7 @@ void PumpSequenceEntities(float dt) {
     auto flushDeferredSeq = reinterpret_cast<FnFlushPending>(kAddrFlushDeferredSeq);
     auto seqUpdateSingle  = reinterpret_cast<FnSeqUpdateSingle>(kAddrSeqUpdateSingle);
 
-    std::vector<uintptr_t>& targets = g_pumpTargetsScratch;
+    std::vector<uintptr_t>& targets = *g_pumpTargetsScratch;
     if (targets.capacity() < 64u) {
         targets.reserve(64u);
     }
@@ -2260,7 +2263,7 @@ void PumpDelayEntities(float dt) {
         return;
     }
 
-    std::vector<FiredDelay>& fired = g_firedDelaysScratch;
+    std::vector<FiredDelay>& fired = *g_firedDelaysScratch;
     fired.clear();
     if (fired.capacity() < 16u) {
         fired.reserve(16u);
@@ -2362,7 +2365,7 @@ void PumpIntegerDeltaEntities() {
 
     flushPending(reinterpret_cast<void*>(updaterAddr));
 
-    std::vector<uintptr_t>& targets = g_pumpTargetsScratch;
+    std::vector<uintptr_t>& targets = *g_pumpTargetsScratch;
     if (targets.capacity() < 64u) {
         targets.reserve(64u);
     }
@@ -2466,7 +2469,7 @@ void PumpDeltaEntities() {
 
     flushPending(reinterpret_cast<void*>(updaterAddr));
 
-    std::vector<uintptr_t>& targets = g_pumpTargetsScratch;
+    std::vector<uintptr_t>& targets = *g_pumpTargetsScratch;
     if (targets.capacity() < 64u) {
         targets.reserve(64u);
     }
@@ -2576,7 +2579,7 @@ void PumpStopWatchEntities(float dt) {
     auto propNotify        = reinterpret_cast<FnPropNotify>(kAddrPropNotify);
     auto busFireByHash     = reinterpret_cast<FnBusFireEventByHash>(kAddrBusFireEventByHash);
 
-    std::vector<uintptr_t>& targets = g_pumpTargetsScratch;
+    std::vector<uintptr_t>& targets = *g_pumpTargetsScratch;
     if (targets.capacity() < 64u) {
         targets.reserve(64u);
     }

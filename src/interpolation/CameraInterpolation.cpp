@@ -5,6 +5,7 @@
 #include "core/EngineSettings.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/NoDestruct.h"
 #include "core/SideTable.h"
 #include "frostbite/Types.h"
 
@@ -64,7 +65,8 @@ struct alignas(16) CinebotInterpState {
     bool hasValidShot = false;
 };
 
-ru::SideTable<CinebotCameraNative, CinebotInterpState> s_cameraStates;
+ru::NoDestruct<ru::SideTable<CinebotCameraNative, CinebotInterpState>> s_cameraStates{};
+static_assert(std::is_trivially_destructible_v<decltype(s_cameraStates)>);
 
 using CtorFn = CinebotCameraNative*(__fastcall*)(CinebotCameraNative*, fb::Camera::CreationInfo&, const CinebotCameraData&);
 using DtorFn = void*(__fastcall*)(CinebotCameraNative*, uintptr_t);
@@ -420,7 +422,7 @@ CinebotCameraNative* __fastcall Hook_CinebotCamera_Ctor(
     const CinebotCameraData& cameraData) {
     CinebotCameraNative* result = o_ctor(self, info, cameraData);
     if (result) {
-        auto& st = s_cameraStates.GetOrCreate(result);
+        auto& st = s_cameraStates->GetOrCreate(result);
         st = CinebotInterpState{};
     }
     return result;
@@ -428,13 +430,13 @@ CinebotCameraNative* __fastcall Hook_CinebotCamera_Ctor(
 
 void* __fastcall Hook_CinebotCamera_Dtor(CinebotCameraNative* self, uintptr_t flags) {
     void* ret = o_dtor ? o_dtor(self, flags) : nullptr;
-    s_cameraStates.Erase(self);
+    s_cameraStates->Erase(self);
     return ret;
 }
 
 void __fastcall Hook_CinebotCamera_OnActivate(CinebotCameraNative* self) {
     if (self) {
-        MarkCameraDiscontinuity(s_cameraStates.GetOrCreate(self));
+        MarkCameraDiscontinuity(s_cameraStates->GetOrCreate(self));
     }
     if (o_onActivate) {
         o_onActivate(self);
@@ -443,7 +445,7 @@ void __fastcall Hook_CinebotCamera_OnActivate(CinebotCameraNative* self) {
 
 void __fastcall Hook_CinebotCamera_OnDeactivate(CinebotCameraNative* self) {
     if (self) {
-        MarkCameraDiscontinuity(s_cameraStates.GetOrCreate(self));
+        MarkCameraDiscontinuity(s_cameraStates->GetOrCreate(self));
     }
     if (o_onDeactivate) {
         o_onDeactivate(self);
@@ -453,7 +455,7 @@ void __fastcall Hook_CinebotCamera_OnDeactivate(CinebotCameraNative* self) {
 void __fastcall Hook_CinebotCamera_OnEvent(CinebotCameraNative* self, const void* entityEvent) {
     uint32_t eventId = 0;
     if (self && TryReadEntityEventIdSeh(entityEvent, eventId) && eventId == kEvent_CinebotCameraReset) {
-        MarkCameraDiscontinuity(s_cameraStates.GetOrCreate(self));
+        MarkCameraDiscontinuity(s_cameraStates->GetOrCreate(self));
     }
     if (o_cameraOnEvent) {
         o_cameraOnEvent(self, entityEvent);
@@ -461,7 +463,7 @@ void __fastcall Hook_CinebotCamera_OnEvent(CinebotCameraNative* self, const void
 }
 
 void __fastcall Hook_CinebotCamera_PostSimUpdate(CinebotCameraNative* self, const fb::CameraUpdateInfo& info) {
-    auto& st = s_cameraStates.GetOrCreate(self);
+    auto& st = s_cameraStates->GetOrCreate(self);
     if (IsVisualFrameInterpolationEnabled()) {
         st.useFrameInterpolation = true;
         if (o_postFrameUpdate) {
@@ -598,7 +600,7 @@ void __fastcall Hook_ClientCameraView_PostFrameUpdate(
 }
 
 void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, const fb::CameraUpdateInfo& info) {
-    auto& st = s_cameraStates.GetOrCreate(self);
+    auto& st = s_cameraStates->GetOrCreate(self);
 
     // Sync any Photo Mode exit discontinuity immediately so returning to gameplay never
     // interpolates from the Photo Mode pose or leaves a 1-frame stale Photo Mode frame.
@@ -723,7 +725,7 @@ void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const f
         return;
     }
 
-    auto& st = s_cameraStates.GetOrCreate(self);
+    auto& st = s_cameraStates->GetOrCreate(self);
 
     const uint64_t exitGen = g_photoModeExitGen.load(std::memory_order_acquire);
     if (st.seenPhotoModeExitGen != exitGen) {

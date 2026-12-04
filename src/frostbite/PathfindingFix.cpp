@@ -3,6 +3,7 @@
 
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/NoDestruct.h"
 
 #include <windows.h>
 #include <MinHook.h>
@@ -104,8 +105,9 @@ struct ShadowBfxEntry {
     size_t    totalBytes   = 0;
 };
 
-SRWLOCK                     g_shadowLock = SRWLOCK_INIT;
-std::vector<ShadowBfxEntry> g_activeShadows;
+SRWLOCK g_shadowLock = SRWLOCK_INIT;
+ru::NoDestruct<std::vector<ShadowBfxEntry>> g_activeShadows{};
+static_assert(std::is_trivially_destructible_v<decltype(g_activeShadows)>);
 
 constexpr bool IsCanonicalUserPtr(uintptr_t addr) noexcept {
     return addr >= kMinValidUserAddr && addr <= kMaxValidUserAddr;
@@ -283,7 +285,7 @@ void* __fastcall Hooked_BfxSpaceAddResource(
     }
 
     AcquireSRWLockExclusive(&g_shadowLock);
-    g_activeShadows.push_back(ShadowBfxEntry{
+    g_activeShadows->push_back(ShadowBfxEntry{
         shadowBuf,
         reinterpret_cast<uintptr_t>(imagePtr),
         reinterpret_cast<uintptr_t>(retNode),
@@ -304,30 +306,30 @@ void __fastcall Hooked_BfxSpaceRemoveResourceByPtr(void* spaceHandle, const void
     AcquireSRWLockExclusive(&g_shadowLock);
     // Pass 1: match exact shadow buffer pointer first so a recycled VA from an older
     // VirtualFree'd compartment's origImagePtr can never shadow a live shadowBuf.
-    size_t matchIdx = g_activeShadows.size();
+    size_t matchIdx = g_activeShadows->size();
     if (inAddr != 0) {
-        for (size_t idx = 0; idx < g_activeShadows.size(); ++idx) {
-            if (inAddr == reinterpret_cast<uintptr_t>(g_activeShadows[idx].shadowBuf)) {
+        for (size_t idx = 0; idx < g_activeShadows->size(); ++idx) {
+            if (inAddr == reinterpret_cast<uintptr_t>((*g_activeShadows)[idx].shadowBuf)) {
                 matchIdx = idx;
                 break;
             }
         }
         // Pass 2: fallback match against origImagePtr if caller bypassed bfxResourceNode::m_imagePtr.
-        if (matchIdx == g_activeShadows.size()) {
-            for (size_t idx = 0; idx < g_activeShadows.size(); ++idx) {
-                if (inAddr == g_activeShadows[idx].origImagePtr) {
+        if (matchIdx == g_activeShadows->size()) {
+            for (size_t idx = 0; idx < g_activeShadows->size(); ++idx) {
+                if (inAddr == (*g_activeShadows)[idx].origImagePtr) {
                     matchIdx = idx;
                     break;
                 }
             }
         }
     }
-    if (matchIdx < g_activeShadows.size()) {
-        const ShadowBfxEntry& entry = g_activeShadows[matchIdx];
+    if (matchIdx < g_activeShadows->size()) {
+        const ShadowBfxEntry& entry = (*g_activeShadows)[matchIdx];
         effectiveImage = entry.shadowBuf;
         shadowToFree   = entry.shadowBuf;
         origForLog     = entry.origImagePtr;
-        g_activeShadows.erase(g_activeShadows.begin() + static_cast<std::ptrdiff_t>(matchIdx));
+        g_activeShadows->erase(g_activeShadows->begin() + static_cast<std::ptrdiff_t>(matchIdx));
     }
     ReleaseSRWLockExclusive(&g_shadowLock);
 
@@ -374,13 +376,13 @@ void __fastcall Hooked_SystemEntityOnDeinit(void* self, const void* deinitInfo) 
     if (!SafeIsAiWorkerRunningSeh()) {
         std::vector<void*> toFree;
         AcquireSRWLockExclusive(&g_shadowLock);
-        toFree.reserve(g_activeShadows.size());
-        for (const ShadowBfxEntry& e : g_activeShadows) {
+        toFree.reserve(g_activeShadows->size());
+        for (const ShadowBfxEntry& e : *g_activeShadows) {
             if (e.shadowBuf != nullptr) {
                 toFree.push_back(e.shadowBuf);
             }
         }
-        g_activeShadows.clear();
+        g_activeShadows->clear();
         ReleaseSRWLockExclusive(&g_shadowLock);
 
         for (void* buf : toFree) {
@@ -527,7 +529,7 @@ void InstallPathfindingFix() {
     }
 
     AcquireSRWLockExclusive(&g_shadowLock);
-    g_activeShadows.reserve(64);
+    g_activeShadows->reserve(64);
     ReleaseSRWLockExclusive(&g_shadowLock);
 
     const MH_STATUS stAdd = MH_CreateHook(

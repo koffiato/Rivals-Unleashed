@@ -1138,7 +1138,8 @@ std::atomic<const void*> g_displayAnchorBoolData{nullptr};
 std::atomic<const void*> g_displayAnchorOptionAsset{nullptr};
 
 SRWLOCK g_patchLock = SRWLOCK_INIT;
-std::unordered_map<uintptr_t, uintptr_t> g_patchedBlueprints;
+ru::NoDestruct<std::unordered_map<uintptr_t, uintptr_t>> g_patchedBlueprints{};
+static_assert(std::is_trivially_destructible_v<decltype(g_patchedBlueprints)>);
 std::atomic<void*> g_cachedGettingStartedBp{nullptr};
 alignas(16) uint8_t g_templateListIfaceBytes[0x38]{};
 std::atomic<bool> g_hasTemplateListIfaceSnapshot{false};
@@ -5163,8 +5164,8 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
     (void)SafeReadPtr(bpAddr + 0x20, liveLinks);
 
     AcquireSRWLockExclusive(&g_patchLock);
-    const auto it = g_patchedBlueprints.find(bpAddr);
-    const bool alreadyPatched = (it != g_patchedBlueprints.end() && liveLinks != 0 && it->second == liveLinks);
+    const auto it = g_patchedBlueprints->find(bpAddr);
+    const bool alreadyPatched = (it != g_patchedBlueprints->end() && liveLinks != 0 && it->second == liveLinks);
     ReleaseSRWLockExclusive(&g_patchLock);
     if (alreadyPatched) {
         return;
@@ -5189,7 +5190,7 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
     uintptr_t postLinks = 0;
     if (SafeReadPtr(bpAddr + 0x20, postLinks) && postLinks != 0) {
         AcquireSRWLockExclusive(&g_patchLock);
-        g_patchedBlueprints[bpAddr] = postLinks;
+        (*g_patchedBlueprints)[bpAddr] = postLinks;
         ReleaseSRWLockExclusive(&g_patchLock);
     }
 }

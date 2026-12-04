@@ -16,7 +16,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(MSVC)
-    add_compile_options(/W4 /EHsc /MP $<$<CONFIG:Release>:/O2>)
+    add_compile_options(/W4 /EHsc /MP /Zc:threadSafeInit- $<$<CONFIG:Release>:/O2>)
 endif()
 
 # Third-party: MinHook

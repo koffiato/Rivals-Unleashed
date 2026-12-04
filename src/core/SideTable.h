@@ -21,68 +21,88 @@ public:
     SideTable& operator=(const SideTable&) = delete;
 
     Value& GetOrCreate(const Key* key) {
-        AcquireSRWLockShared(&m_lock);
-        auto it = m_map.find(key);
-        if (it != m_map.end()) {
-            Value* ptr = it->second.get();
-            ReleaseSRWLockShared(&m_lock);
-            return *ptr;
+        {
+            SrwSharedGuard guard(m_lock);
+            auto it = m_map.find(key);
+            if (it != m_map.end()) {
+                return *it->second;
+            }
         }
-        ReleaseSRWLockShared(&m_lock);
 
-        AcquireSRWLockExclusive(&m_lock);
+        SrwExclusiveGuard guard(m_lock);
         auto& slot = m_map[key];
         if (!slot) {
             slot = std::make_unique<Value>();
         }
-        Value* ptr = slot.get();
-        ReleaseSRWLockExclusive(&m_lock);
-        return *ptr;
+        return *slot;
     }
 
     Value* Find(const Key* key) {
-        AcquireSRWLockShared(&m_lock);
+        SrwSharedGuard guard(m_lock);
         auto it = m_map.find(key);
-        Value* ptr = (it != m_map.end()) ? it->second.get() : nullptr;
-        ReleaseSRWLockShared(&m_lock);
-        return ptr;
+        return (it != m_map.end()) ? it->second.get() : nullptr;
     }
 
     const Value* Find(const Key* key) const {
-        AcquireSRWLockShared(&m_lock);
+        SrwSharedGuard guard(m_lock);
         auto it = m_map.find(key);
-        const Value* ptr = (it != m_map.end()) ? it->second.get() : nullptr;
-        ReleaseSRWLockShared(&m_lock);
-        return ptr;
+        return (it != m_map.end()) ? it->second.get() : nullptr;
+    }
+
+    template <typename Fn>
+    bool WithFound(const Key* key, Fn&& fn) {
+        SrwSharedGuard guard(m_lock);
+        auto it = m_map.find(key);
+        if (it == m_map.end() || !it->second) {
+            return false;
+        }
+        fn(*it->second);
+        return true;
     }
 
     bool Erase(const Key* key) {
         std::unique_ptr<Value> removed;
-        AcquireSRWLockExclusive(&m_lock);
-        auto it = m_map.find(key);
-        if (it != m_map.end()) {
-            removed = std::move(it->second);
-            m_map.erase(it);
+        {
+            SrwExclusiveGuard guard(m_lock);
+            auto it = m_map.find(key);
+            if (it != m_map.end()) {
+                removed = std::move(it->second);
+                m_map.erase(it);
+            }
         }
-        ReleaseSRWLockExclusive(&m_lock);
         return removed != nullptr;
     }
 
     void Clear() {
         std::unordered_map<const Key*, std::unique_ptr<Value>> oldMap;
-        AcquireSRWLockExclusive(&m_lock);
-        oldMap.swap(m_map);
-        ReleaseSRWLockExclusive(&m_lock);
+        {
+            SrwExclusiveGuard guard(m_lock);
+            oldMap.swap(m_map);
+        }
     }
 
     size_t Size() const {
-        AcquireSRWLockShared(&m_lock);
-        const size_t n = m_map.size();
-        ReleaseSRWLockShared(&m_lock);
-        return n;
+        SrwSharedGuard guard(m_lock);
+        return m_map.size();
     }
 
 private:
+    struct SrwSharedGuard {
+        SRWLOCK& lock;
+        explicit SrwSharedGuard(SRWLOCK& l) noexcept : lock(l) { AcquireSRWLockShared(&lock); }
+        ~SrwSharedGuard() noexcept { ReleaseSRWLockShared(&lock); }
+        SrwSharedGuard(const SrwSharedGuard&) = delete;
+        SrwSharedGuard& operator=(const SrwSharedGuard&) = delete;
+    };
+
+    struct SrwExclusiveGuard {
+        SRWLOCK& lock;
+        explicit SrwExclusiveGuard(SRWLOCK& l) noexcept : lock(l) { AcquireSRWLockExclusive(&lock); }
+        ~SrwExclusiveGuard() noexcept { ReleaseSRWLockExclusive(&lock); }
+        SrwExclusiveGuard(const SrwExclusiveGuard&) = delete;
+        SrwExclusiveGuard& operator=(const SrwExclusiveGuard&) = delete;
+    };
+
     mutable SRWLOCK m_lock = SRWLOCK_INIT;
     std::unordered_map<const Key*, std::unique_ptr<Value>> m_map;
 };

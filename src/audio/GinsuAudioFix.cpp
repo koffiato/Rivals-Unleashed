@@ -207,7 +207,8 @@ alignas(16) StagingSoundManager   g_stagedListenerMgr{};
 FnListenerOffsetUpdaterUpdate     g_origListenerOffsetUpdaterUpdate = nullptr;
 std::atomic<bool>                 g_listenerOffsetStagingArmed{false};
 
-ru::SideTable<void, WheelAudioInterpState> g_wheelAudioStates{};
+ru::NoDestruct<ru::SideTable<void, WheelAudioInterpState>> g_wheelAudioStates{};
+static_assert(std::is_trivially_destructible_v<decltype(g_wheelAudioStates)>);
 std::atomic<void*>                         g_vehAudioPostFrameUpdater{nullptr};
 FnVehAudioUpdaterDtor                      g_origVehAudioUpdaterDtor   = nullptr;
 FnVehAudioUpdaterUpdate                    g_origVehAudioUpdaterUpdate = nullptr;
@@ -424,7 +425,7 @@ void __fastcall Hook_VehAudioUpdater_Dtor(void* self, bool deleting) {
 
 void* __fastcall Hook_VehAudioEntity_Dtor(void* self, uintptr_t flags) {
     void* ret = g_origVehAudioEntityDtor ? g_origVehAudioEntityDtor(self, flags) : nullptr;
-    g_wheelAudioStates.Erase(self);
+    g_wheelAudioStates->Erase(self);
     return ret;
 }
 
@@ -451,7 +452,7 @@ void __fastcall Hook_VehAudioUpdater_Update(void* self, const fb::UpdateInfo* in
             if (!IsPlausibleUserAddr(reinterpret_cast<uintptr_t>(entity))) {
                 continue;
             }
-            WheelAudioInterpState& st = g_wheelAudioStates.GetOrCreate(entity);
+            WheelAudioInterpState& st = g_wheelAudioStates->GetOrCreate(entity);
             for (size_t w = 0; w < 4; ++w) {
                 fb::LinearTransform rawT{};
                 if (!TryReadWheelOverrideTransform(entity, kOffVehAudioWheelOverrides[w], rawT)) {
@@ -491,7 +492,7 @@ void __fastcall Hook_VehAudioUpdater_Update(void* self, const fb::UpdateInfo* in
             if (!IsPlausibleUserAddr(reinterpret_cast<uintptr_t>(entity))) {
                 continue;
             }
-            if (const WheelAudioInterpState* st = g_wheelAudioStates.Find(entity)) {
+            if (const WheelAudioInterpState* st = g_wheelAudioStates->Find(entity)) {
                 PublishInterpolatedWheelTransforms(entity, *st, t);
             }
         }

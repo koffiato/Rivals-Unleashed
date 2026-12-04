@@ -799,7 +799,8 @@ int64_t g_toastExpireQpc = 0;
 int64_t g_qpcFreq        = 0;
 
 SRWLOCK g_blueprintLock = SRWLOCK_INIT;
-std::unordered_map<uintptr_t, uintptr_t> g_patchedHudBlueprints;
+ru::NoDestruct<std::unordered_map<uintptr_t, uintptr_t>> g_patchedHudBlueprints{};
+static_assert(std::is_trivially_destructible_v<decltype(g_patchedHudBlueprints)>);
 void* g_cachedFrontEndTitleFont    = nullptr; // Harvested from permanently resident UI/StaticBundle if observed
 void* g_cachedFrontEndSubtitleFont = nullptr; // Harvested from permanently resident UI/StaticBundle if observed
 
@@ -3450,9 +3451,9 @@ void PatchDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
     (void)SafeReadPtr(bpAddr + 0x40, liveObjectsArr);
 
     AcquireSRWLockExclusive(&g_blueprintLock);
-    const auto it = g_patchedHudBlueprints.find(bpAddr);
+    const auto it = g_patchedHudBlueprints->find(bpAddr);
     const bool alreadyPatched =
-        (it != g_patchedHudBlueprints.end() && liveObjectsArr != 0 && it->second == liveObjectsArr);
+        (it != g_patchedHudBlueprints->end() && liveObjectsArr != 0 && it->second == liveObjectsArr);
     ReleaseSRWLockExclusive(&g_blueprintLock);
 
     void* const* origObjects = nullptr;
@@ -3540,7 +3541,7 @@ void PatchDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
     if (alreadyPatched || alreadyHasPhotoScreen) {
         g_currentHudIsCop.store(isCopHud, std::memory_order_release);
         AcquireSRWLockExclusive(&g_blueprintLock);
-        g_patchedHudBlueprints[bpAddr] = liveObjectsArr;
+        (*g_patchedHudBlueprints)[bpAddr] = liveObjectsArr;
         ReleaseSRWLockExclusive(&g_blueprintLock);
         return;
     }
@@ -3615,7 +3616,7 @@ void PatchDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
     uintptr_t postObjectsArr = 0;
     if (SafeReadPtr(bpAddr + 0x40, postObjectsArr) && postObjectsArr != 0) {
         AcquireSRWLockExclusive(&g_blueprintLock);
-        g_patchedHudBlueprints[bpAddr] = postObjectsArr;
+        (*g_patchedHudBlueprints)[bpAddr] = postObjectsArr;
         ReleaseSRWLockExclusive(&g_blueprintLock);
     }
 

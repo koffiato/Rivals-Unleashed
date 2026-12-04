@@ -137,7 +137,8 @@ struct alignas(16) ScreenEffectInterpState {
     bool rotInitialized = false;
 };
 
-ru::SideTable<ScreenEffectEntityNative, ScreenEffectInterpState> s_screenEffectStates;
+ru::NoDestruct<ru::SideTable<ScreenEffectEntityNative, ScreenEffectInterpState>> s_screenEffectStates{};
+static_assert(std::is_trivially_destructible_v<decltype(s_screenEffectStates)>);
 
 class ScreenEffectUpdaterProxy : public fb::SimpleUpdater<ScreenEffectEntityNative> {
 public:
@@ -176,7 +177,7 @@ ScreenEffectEntityNative* __fastcall Hook_ScreenEffect_Ctor(
         ret->m_rotationZ = 0.0f;
         ret->m_prevRotationZ = 0.0f;
         ret->m_prevDeltaTime = 1.0f / 30.0f;
-        s_screenEffectStates.GetOrCreate(ret) = ScreenEffectInterpState{};
+        s_screenEffectStates->GetOrCreate(ret) = ScreenEffectInterpState{};
     }
     return ret;
 }
@@ -190,7 +191,7 @@ void __fastcall Hook_ScreenEffect_OnInit(ScreenEffectEntityNative* self, const E
 }
 
 void __fastcall Hook_ScreenEffect_OnDeinit(ScreenEffectEntityNative* self, const EntityDeinitInfo& info) {
-    if (auto* st = s_screenEffectStates.Find(self)) {
+    if (auto* st = s_screenEffectStates->Find(self)) {
         st->simInitialized = false;
         st->rotInitialized = false;
     }
@@ -201,7 +202,7 @@ void __fastcall Hook_ScreenEffect_OnDeinit(ScreenEffectEntityNative* self, const
 
 void* __fastcall Hook_ScreenEffect_Dtor(ScreenEffectEntityNative* self, uintptr_t flags) {
     void* ret = o_screenEffectDtor ? o_screenEffectDtor(self, flags) : nullptr;
-    s_screenEffectStates.Erase(self);
+    s_screenEffectStates->Erase(self);
     return ret;
 }
 
@@ -224,7 +225,7 @@ void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
     }
 
     const fb::LinearTransform& cameraTransform = activeCamera->getTransform();
-    auto& st = s_screenEffectStates.GetOrCreate(this);
+    auto& st = s_screenEffectStates->GetOrCreate(this);
 
     if (info.updatePass == fb::UpdatePass_PostSim) {
         fb::Vec3 curVel{};
@@ -371,7 +372,8 @@ struct alignas(16) TransformMulInterpState {
 
 using TransformMulDualUpdater = fb::DualPassUpdater<TransformMultiplierNative>;
 
-ru::SideTable<TransformMultiplierNative, TransformMulInterpState> s_transformMulStates;
+ru::NoDestruct<ru::SideTable<TransformMultiplierNative, TransformMulInterpState>> s_transformMulStates{};
+static_assert(std::is_trivially_destructible_v<decltype(s_transformMulStates)>);
 TransformMulDualUpdater* s_transformMulUpdater = nullptr;
 
 using TransformMulOnCreateFn = void(__fastcall*)(TransformMultiplierNative*, const EntityCreationInfoStub&);
@@ -387,7 +389,7 @@ TransformMulDtorFn o_transformMulDtor = nullptr;
 TransformMulWriteOutFn o_transformMulWriteOut = nullptr;
 
 bool __fastcall IsTransformMulInstanceActive(const TransformMultiplierNative* self) {
-    const auto* st = s_transformMulStates.Find(self);
+    const auto* st = s_transformMulStates->Find(self);
     return st != nullptr && st->optedIn && st->registeredInUpdater.load(std::memory_order_acquire);
 }
 
@@ -406,9 +408,9 @@ void UnregisterTransformMulFromUpdater(TransformMultiplierNative* self, Transfor
 
 void __fastcall Hook_TransformMul_OnCreate(TransformMultiplierNative* self, const EntityCreationInfoStub& info) {
     o_transformMulOnCreate(self, info);
-    if (auto* prevSt = s_transformMulStates.Find(self)) {
+    if (auto* prevSt = s_transformMulStates->Find(self)) {
         UnregisterTransformMulFromUpdater(self, *prevSt);
-        s_transformMulStates.Erase(self);
+        s_transformMulStates->Erase(self);
     }
 
     if (!self->m_data || !info.entityBus) {
@@ -423,7 +425,7 @@ void __fastcall Hook_TransformMul_OnCreate(TransformMultiplierNative* self, cons
         ru::fb_patch::IsInterpolatedMultiplierData(self->m_data) || (transZBits == kLegacyFrostyOptInMagic);
 
     if (shouldOptIn) {
-        auto& st = s_transformMulStates.GetOrCreate(self);
+        auto& st = s_transformMulStates->GetOrCreate(self);
         st.ResetForCreate();
         st.optedIn = true;
 
@@ -444,7 +446,7 @@ void __fastcall Hook_TransformMul_OnCreate(TransformMultiplierNative* self, cons
 void __fastcall Hook_TransformMul_OnInit(TransformMultiplierNative* self, const EntityInitInfo& info) {
     o_transformMulOnInit(self, info);
 
-    auto* st = s_transformMulStates.Find(self);
+    auto* st = s_transformMulStates->Find(self);
     if (!st || !st->optedIn || !st->interpolatedOut.hasOutgoingConnections()) {
         return;
     }
@@ -475,7 +477,7 @@ void __fastcall Hook_TransformMul_OnInit(TransformMultiplierNative* self, const 
 }
 
 void __fastcall Hook_TransformMul_OnDeinit(TransformMultiplierNative* self, const EntityDeinitInfo& info) {
-    if (auto* st = s_transformMulStates.Find(self)) {
+    if (auto* st = s_transformMulStates->Find(self)) {
         UnregisterTransformMulFromUpdater(self, *st);
     }
     if (o_transformMulOnDeinit) {
@@ -484,16 +486,16 @@ void __fastcall Hook_TransformMul_OnDeinit(TransformMultiplierNative* self, cons
 }
 
 void* __fastcall Hook_TransformMul_Dtor(TransformMultiplierNative* self, uintptr_t flags) {
-    if (auto* st = s_transformMulStates.Find(self)) {
+    if (auto* st = s_transformMulStates->Find(self)) {
         UnregisterTransformMulFromUpdater(self, *st);
     }
     void* ret = o_transformMulDtor ? o_transformMulDtor(self, flags) : nullptr;
-    s_transformMulStates.Erase(self);
+    s_transformMulStates->Erase(self);
     return ret;
 }
 
 void __fastcall Hook_TransformMul_WriteOut(TransformMultiplierNative* self) {
-    auto* st = s_transformMulStates.Find(self);
+    auto* st = s_transformMulStates->Find(self);
     if (!st || !st->optedIn) {
         // Fast path for the 99.9% of TransformMultiplierEntity instances that do not interpolate.
         o_transformMulWriteOut(self);
@@ -520,7 +522,7 @@ void __fastcall Hook_TransformMul_WriteOut(TransformMultiplierNative* self) {
 }
 
 void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
-    auto* st = s_transformMulStates.Find(this);
+    auto* st = s_transformMulStates->Find(this);
     if (!st ||
         !st->optedIn ||
         !st->registeredInUpdater.load(std::memory_order_acquire) ||
