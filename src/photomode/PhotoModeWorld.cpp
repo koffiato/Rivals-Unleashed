@@ -249,8 +249,20 @@ struct HiddenMeshEntry {
 };
 
 static constexpr int       kMaxHiddenDriverMeshes = 64;
+static constexpr size_t    kMaxTrackedTodEntities = 4;
 static constexpr int       kMaxTodRestoreFrames   = 240;
 static constexpr ULONGLONG kTodRestoreTimeoutMs   = 5000ULL;
+
+struct TodRepairSlot {
+    uintptr_t entityAddr = 0;
+    uint64_t  triedMask  = 0;
+};
+
+struct TodRestoreSlot {
+    uintptr_t entityAddr = 0;
+    int       framesLeft = 0;
+    bool      active     = false;
+};
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 
@@ -272,11 +284,12 @@ std::atomic<uintptr_t> g_stagedLightCompAddr{0};
 std::atomic<bool>      g_todOverrideActive{false};
 std::atomic<bool>      g_todRestoring{false};
 std::atomic<float>     g_todTargetHours{12.0f};
-std::atomic<int>       g_todRestoreFramesLeft{0};
-std::atomic<uintptr_t> g_todRestoreEntityAddr{0};
 std::atomic<ULONGLONG> g_todRestoreDeadlineMs{0};
-std::atomic<uintptr_t> g_todRepairEntityAddr{0};
-std::atomic<uint64_t>  g_todRepairTriedMask{0};
+SRWLOCK                g_todRepairLock = SRWLOCK_INIT;
+TodRepairSlot          g_todRepairSlots[kMaxTrackedTodEntities]{};
+size_t                 g_todRepairNextEvict = 0;
+SRWLOCK                g_todRestoreLock = SRWLOCK_INIT;
+TodRestoreSlot         g_todRestoreSlots[kMaxTrackedTodEntities]{};
 std::atomic<bool>      g_weatherOverrideActive{false};
 std::atomic<bool>  g_loggedDriverHideOnce{false};
 std::atomic<bool>  g_loggedWeatherApplyOnce{false};
@@ -741,6 +754,40 @@ bool IsTodEntityAliveInUpdaterSeh(uintptr_t entityAddr) noexcept {
     }
 }
 
+int CollectTodEntitiesSeh(uintptr_t outAddrs[kMaxTrackedTodEntities]) noexcept {
+    int count = 0;
+    __try {
+        const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalTodEntityUpdater);
+        if (!IsPlausiblePtr(updater)) {
+            return 0;
+        }
+        const auto* u8    = reinterpret_cast<const uint8_t*>(updater);
+        const auto* begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
+        const auto* end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
+        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) ||
+            end <= begin || (end - begin) > 64) {
+            return 0;
+        }
+        for (auto* it = begin; it < end && count < static_cast<int>(kMaxTrackedTodEntities); ++it) {
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(*it);
+            if (IsPlausiblePtr(addr)) {
+                outAddrs[count++] = addr;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return count;
+}
+
+void ResetAllTodRepairMasks() noexcept {
+    AcquireSRWLockExclusive(&g_todRepairLock);
+    for (auto& slot : g_todRepairSlots) {
+        slot = TodRepairSlot{};
+    }
+    g_todRepairNextEvict = 0;
+    ReleaseSRWLockExclusive(&g_todRepairLock);
+}
+
 void TryRepairResidentTodEntry(uint8_t* todEnt, uint8_t* entry, size_t entryIdx) noexcept {
     if (entryIdx >= 64) {
         return;
@@ -753,12 +800,33 @@ void TryRepairResidentTodEntry(uint8_t* todEnt, uint8_t* entry, size_t entryIdx)
         return;
     }
     const uintptr_t entAddr = reinterpret_cast<uintptr_t>(todEnt);
-    if (g_todRepairEntityAddr.load(std::memory_order_acquire) != entAddr) {
-        g_todRepairEntityAddr.store(entAddr, std::memory_order_release);
-        g_todRepairTriedMask.store(0ULL, std::memory_order_release);
-    }
     const uint64_t bit = 1ULL << entryIdx;
-    if ((g_todRepairTriedMask.fetch_or(bit, std::memory_order_acq_rel) & bit) != 0ULL) {
+    bool alreadyTried = false;
+
+    AcquireSRWLockExclusive(&g_todRepairLock);
+    TodRepairSlot* targetSlot = nullptr;
+    for (auto& sl : g_todRepairSlots) {
+        if (sl.entityAddr == entAddr) {
+            targetSlot = &sl;
+            break;
+        }
+        if (sl.entityAddr == 0 && targetSlot == nullptr) {
+            targetSlot = &sl;
+        }
+    }
+    if (targetSlot == nullptr) {
+        targetSlot = &g_todRepairSlots[g_todRepairNextEvict % kMaxTrackedTodEntities];
+        ++g_todRepairNextEvict;
+    }
+    if (targetSlot->entityAddr != entAddr) {
+        targetSlot->entityAddr = entAddr;
+        targetSlot->triedMask  = 0ULL;
+    }
+    alreadyTried = (targetSlot->triedMask & bit) != 0ULL;
+    targetSlot->triedMask |= bit;
+    ReleaseSRWLockExclusive(&g_todRepairLock);
+
+    if (alreadyTried) {
         // Already invoked onBundleLoaded once for this load cycle; never spin-call every frame
         // if createVEFromBundle (0x140777700) early-returned leaving ve == nullptr.
         return;
@@ -767,10 +835,20 @@ void TryRepairResidentTodEntry(uint8_t* todEnt, uint8_t* entry, size_t entryIdx)
     onBundleLoaded(todEnt, entry);
 }
 
-void ClearTodRepairBit(size_t entryIdx) noexcept {
-    if (entryIdx < 64) {
-        g_todRepairTriedMask.fetch_and(~(1ULL << entryIdx), std::memory_order_acq_rel);
+void ClearTodRepairBit(uint8_t* todEnt, size_t entryIdx) noexcept {
+    if (entryIdx >= 64) {
+        return;
     }
+    const uintptr_t entAddr = reinterpret_cast<uintptr_t>(todEnt);
+    const uint64_t clearMask = ~(1ULL << entryIdx);
+    AcquireSRWLockExclusive(&g_todRepairLock);
+    for (auto& sl : g_todRepairSlots) {
+        if (sl.entityAddr == entAddr) {
+            sl.triedMask &= clearMask;
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_todRepairLock);
 }
 
 void EnsureTodEntryLoadingOrReady(uint8_t* todEnt, uint8_t* entry, size_t entryIdx) noexcept {
@@ -795,7 +873,7 @@ void EnsureTodEntryLoadingOrReady(uint8_t* todEnt, uint8_t* entry, size_t entryI
         return;
     }
     if (*reinterpret_cast<const uint32_t*>(entry + kOffTodEntryState) == 0u) {
-        ClearTodRepairBit(entryIdx);
+        ClearTodRepairBit(todEnt, entryIdx);
         (void)loadBundle(todEnt, entry);
         TryRepairResidentTodEntry(todEnt, entry, entryIdx);
     }
@@ -826,9 +904,14 @@ void CleanupStrayLoadingTodBundlesSeh(uint8_t* todEnt) noexcept {
                 continue;
             }
             uint8_t* entry = begin + i * kTodEntryStride;
+            const bool hasVe  = (*reinterpret_cast<void* const*>(entry + kOffTodEntryVeHandle) != nullptr);
+            const bool hasBus = (*reinterpret_cast<void* const*>(entry + kOffTodEntryEntityBus) != nullptr);
             const uint32_t st = *reinterpret_cast<const uint32_t*>(entry + kOffTodEntryState);
-            if (st == 1u) {
-                ClearTodRepairBit(i);
+            if (hasVe) {
+                DisableTodEntryVe(todEnt, entry);
+            }
+            if (hasVe || hasBus || st != 0u) {
+                ClearTodRepairBit(todEnt, i);
                 unloadBundle(todEnt, entry);
             }
         }
@@ -908,7 +991,7 @@ int RunCleanTodControllerSeh(uint8_t* todEnt, float targetHours) noexcept {
                     DisableTodEntryVe(todEnt, entry);
                 }
                 if (hasVe || hasBus || st != 0u) {
-                    ClearTodRepairBit(i);
+                    ClearTodRepairBit(todEnt, i);
                     unloadBundle(todEnt, entry);
                 }
             }
@@ -1142,8 +1225,10 @@ void TryHideSingleMeshModelSeh(
     void* meshModel,
     uint8_t isMeshComp,
     HiddenMeshEntry outEntries[kMaxHiddenDriverMeshes],
-    int* ioCount) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(meshModel)) || *ioCount >= kMaxHiddenDriverMeshes) {
+    int* ioCount,
+    int maxCount) noexcept {
+    const int limit = (std::min)(maxCount, kMaxHiddenDriverMeshes);
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(meshModel)) || *ioCount >= limit) {
         return;
     }
     __try {
@@ -1169,8 +1254,10 @@ void HideSingleDriverEntityMeshesSeh(
     uint8_t* driverEnt,
     uintptr_t* outEntVt,
     HiddenMeshEntry outEntries[kMaxHiddenDriverMeshes],
-    int* ioHiddenCount) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(driverEnt)) || *ioHiddenCount >= kMaxHiddenDriverMeshes) {
+    int* ioHiddenCount,
+    int maxHiddenCount) noexcept {
+    const int limit = (std::min)(maxHiddenCount, kMaxHiddenDriverMeshes);
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(driverEnt)) || *ioHiddenCount >= limit) {
         return;
     }
     __try {
@@ -1186,7 +1273,7 @@ void HideSingleDriverEntityMeshesSeh(
         auto* col = *reinterpret_cast<uint8_t* const*>(driverEnt + kOffEntityComponentCollection);
         if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(col))) {
             const uint8_t compCount = col[0x08];
-            for (uint8_t i = 0; i < compCount && *ioHiddenCount < kMaxHiddenDriverMeshes; ++i) {
+            for (uint8_t i = 0; i < compCount && *ioHiddenCount < limit; ++i) {
                 void* comp = *reinterpret_cast<void* const*>(col + 0x10 + static_cast<size_t>(i) * 0x10 + 0x08);
                 if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(comp))) {
                     continue;
@@ -1201,32 +1288,34 @@ void HideSingleDriverEntityMeshesSeh(
                     if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(vecBegin)) &&
                         vecEnd > vecBegin && (vecEnd - vecBegin) <= 32) {
                         const ptrdiff_t meshCount = vecEnd - vecBegin;
-                        for (ptrdiff_t m = 0; m < meshCount && *ioHiddenCount < kMaxHiddenDriverMeshes; ++m) {
+                        for (ptrdiff_t m = 0; m < meshCount && *ioHiddenCount < limit; ++m) {
                             TryHideSingleMeshModelSeh(
-                                driverEnt, comp, compVt, vecBegin[m], 0u, outEntries, ioHiddenCount);
+                                driverEnt, comp, compVt, vecBegin[m], 0u, outEntries, ioHiddenCount, limit);
                         }
                     }
                 } else if (compVt == kVtClientMeshComp || compVt == kVtClientTrackComp) {
                     void* mm = *reinterpret_cast<void* const*>(compBytes + kOffMeshCompModel);
-                    TryHideSingleMeshModelSeh(driverEnt, comp, compVt, mm, 1u, outEntries, ioHiddenCount);
+                    TryHideSingleMeshModelSeh(driverEnt, comp, compVt, mm, 1u, outEntries, ioHiddenCount, limit);
                 } else if (compVt == kVtClientWeaponComp) {
                     void* mm = *reinterpret_cast<void* const*>(compBytes + kOffWeaponCompModel);
-                    TryHideSingleMeshModelSeh(driverEnt, comp, compVt, mm, 0u, outEntries, ioHiddenCount);
+                    TryHideSingleMeshModelSeh(driverEnt, comp, compVt, mm, 0u, outEntries, ioHiddenCount, limit);
                 }
             }
         }
 
         // 2. Also check direct entity-owned MeshModel* (ClientStaticModelEntity/Ladder +0xE0,
         //    ClientDynamicModelEntity +0xA0, ClientBangerEntity +0x1B0).
-        if (entVt == kVtClientStaticModelEntity || entVt == kVtClientLadderEntity) {
-            void* mm = *reinterpret_cast<void* const*>(driverEnt + kOffStatModelEntModel);
-            TryHideSingleMeshModelSeh(driverEnt, nullptr, entVt, mm, 0u, outEntries, ioHiddenCount);
-        } else if (entVt == kVtClientDynamicModelEntity) {
-            void* mm = *reinterpret_cast<void* const*>(driverEnt + kOffDynModelEntModel);
-            TryHideSingleMeshModelSeh(driverEnt, nullptr, entVt, mm, 0u, outEntries, ioHiddenCount);
-        } else if (entVt == kVtClientBangerEntity) {
-            void* mm = *reinterpret_cast<void* const*>(driverEnt + kOffBangerEntModel);
-            TryHideSingleMeshModelSeh(driverEnt, nullptr, entVt, mm, 0u, outEntries, ioHiddenCount);
+        if (*ioHiddenCount < limit) {
+            if (entVt == kVtClientStaticModelEntity || entVt == kVtClientLadderEntity) {
+                void* mm = *reinterpret_cast<void* const*>(driverEnt + kOffStatModelEntModel);
+                TryHideSingleMeshModelSeh(driverEnt, nullptr, entVt, mm, 0u, outEntries, ioHiddenCount, limit);
+            } else if (entVt == kVtClientDynamicModelEntity) {
+                void* mm = *reinterpret_cast<void* const*>(driverEnt + kOffDynModelEntModel);
+                TryHideSingleMeshModelSeh(driverEnt, nullptr, entVt, mm, 0u, outEntries, ioHiddenCount, limit);
+            } else if (entVt == kVtClientBangerEntity) {
+                void* mm = *reinterpret_cast<void* const*>(driverEnt + kOffBangerEntModel);
+                TryHideSingleMeshModelSeh(driverEnt, nullptr, entVt, mm, 0u, outEntries, ioHiddenCount, limit);
+            }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -1234,19 +1323,24 @@ void HideSingleDriverEntityMeshesSeh(
 
 int HideAllDriverMeshesSeh(
     HiddenMeshEntry outEntries[kMaxHiddenDriverMeshes],
-    DriverScanStats* outStats) noexcept {
+    DriverScanStats* outStats,
+    int maxToHide) noexcept {
     void* drivers[32]{};
     DriverScanStats stats{};
     stats.driverEntityCount = CollectDriverEntitiesFromAllCarsSeh(
         drivers, &stats.vehicleCount, &stats.driverCompCount);
 
+    const int limit = (std::min)(maxToHide, kMaxHiddenDriverMeshes);
     int hiddenCount = 0;
-    for (int di = 0; di < stats.driverEntityCount && hiddenCount < kMaxHiddenDriverMeshes; ++di) {
-        HideSingleDriverEntityMeshesSeh(
-            static_cast<uint8_t*>(drivers[di]),
-            &stats.firstDriverVt,
-            outEntries,
-            &hiddenCount);
+    if (limit > 0) {
+        for (int di = 0; di < stats.driverEntityCount && hiddenCount < limit; ++di) {
+            HideSingleDriverEntityMeshesSeh(
+                static_cast<uint8_t*>(drivers[di]),
+                &stats.firstDriverVt,
+                outEntries,
+                &hiddenCount,
+                limit);
+        }
     }
     stats.hiddenMeshCount = hiddenCount;
     if (outStats != nullptr) {
@@ -1359,6 +1453,27 @@ bool RestoreSingleDriverMeshSeh(
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+int PruneStaleHiddenDriverMeshesSeh(
+    HiddenMeshEntry entries[kMaxHiddenDriverMeshes],
+    int count,
+    void* const liveDrivers[32],
+    int liveDriverCount) noexcept {
+    int kept = 0;
+    __try {
+        for (int i = 0; i < count && i < kMaxHiddenDriverMeshes; ++i) {
+            if (VerifyHiddenEntryStillOwned(entries[i], liveDrivers, liveDriverCount)) {
+                if (kept != i) {
+                    entries[kept] = entries[i];
+                }
+                ++kept;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return kept;
+    }
+    return kept;
 }
 
 int RestoreAllDriverMeshesSeh(
@@ -1622,20 +1737,36 @@ bool TryDriverKeepAliveWhilePhotoModeSeh(void* driverComp) noexcept {
 
 void BeginTodRestore(float origHours) noexcept {
     const float wrapped = WrapTodHours(origHours);
-    uint8_t* activeTodEnt = FindFirstTodEntitySeh();
+    uintptr_t entAddrs[kMaxTrackedTodEntities]{};
+    const int count = CollectTodEntitiesSeh(entAddrs);
+
     g_todTargetHours.store(wrapped, std::memory_order_release);
-    g_todRestoreEntityAddr.store(reinterpret_cast<uintptr_t>(activeTodEnt), std::memory_order_release);
-    g_todRestoreFramesLeft.store(kMaxTodRestoreFrames, std::memory_order_release);
+    AcquireSRWLockExclusive(&g_todRestoreLock);
+    for (size_t i = 0; i < kMaxTrackedTodEntities; ++i) {
+        if (static_cast<int>(i) < count) {
+            g_todRestoreSlots[i].entityAddr = entAddrs[i];
+            g_todRestoreSlots[i].framesLeft = kMaxTodRestoreFrames;
+            g_todRestoreSlots[i].active     = true;
+        } else {
+            g_todRestoreSlots[i] = TodRestoreSlot{};
+        }
+    }
+    ReleaseSRWLockExclusive(&g_todRestoreLock);
+
     g_todRestoreDeadlineMs.store(GetTickCount64() + kTodRestoreTimeoutMs, std::memory_order_release);
-    g_todRepairTriedMask.store(0ULL, std::memory_order_release);
+    ResetAllTodRepairMasks();
     g_todOverrideActive.store(false, std::memory_order_release);
-    g_todRestoring.store(activeTodEnt != nullptr, std::memory_order_release);
+    g_todRestoring.store(count > 0, std::memory_order_release);
     WriteTodGlobalTimeOnlySeh(wrapped);
 }
 
 void CancelTodRestore() noexcept {
     g_todRestoring.store(false, std::memory_order_release);
-    g_todRestoreEntityAddr.store(0ULL, std::memory_order_release);
+    AcquireSRWLockExclusive(&g_todRestoreLock);
+    for (auto& sl : g_todRestoreSlots) {
+        sl = TodRestoreSlot{};
+    }
+    ReleaseSRWLockExclusive(&g_todRestoreLock);
     g_todRestoreDeadlineMs.store(0ULL, std::memory_order_release);
 }
 
@@ -1658,14 +1789,21 @@ void __fastcall Hook_TodEntity_Update(void* self, const fb::UpdateInfo* updateIn
     }
 
     if (g_todRestoring.load(std::memory_order_acquire)) {
-        const uintptr_t selfAddr    = reinterpret_cast<uintptr_t>(self);
-        const uintptr_t expectedEnt = g_todRestoreEntityAddr.load(std::memory_order_acquire);
-        const ULONGLONG deadlineMs  = g_todRestoreDeadlineMs.load(std::memory_order_acquire);
-        const bool timedOut         = (deadlineMs != 0ULL && GetTickCount64() >= deadlineMs);
-        const bool entityGone       = (expectedEnt != 0ULL && !IsTodEntityAliveInUpdaterSeh(expectedEnt));
+        const uintptr_t selfAddr   = reinterpret_cast<uintptr_t>(self);
+        const ULONGLONG deadlineMs = g_todRestoreDeadlineMs.load(std::memory_order_acquire);
+        const bool timedOut        = (deadlineMs != 0ULL && GetTickCount64() >= deadlineMs);
 
-        if (timedOut || entityGone) {
-            if (selfAddr == expectedEnt) {
+        if (timedOut) {
+            bool wasTracked = false;
+            AcquireSRWLockShared(&g_todRestoreLock);
+            for (const auto& sl : g_todRestoreSlots) {
+                if (sl.active && sl.entityAddr == selfAddr) {
+                    wasTracked = true;
+                    break;
+                }
+            }
+            ReleaseSRWLockShared(&g_todRestoreLock);
+            if (wasTracked) {
                 CleanupStrayLoadingTodBundlesSeh(static_cast<uint8_t*>(self));
             }
             CancelTodRestore();
@@ -1673,7 +1811,55 @@ void __fastcall Hook_TodEntity_Update(void* self, const fb::UpdateInfo* updateIn
             return;
         }
 
-        if (expectedEnt != 0ULL && selfAddr != expectedEnt) {
+        // Snapshot tracked slot states so updater-liveness checks run outside g_todRestoreLock.
+        uintptr_t trackedAddrs[kMaxTrackedTodEntities]{};
+        bool      trackedActive[kMaxTrackedTodEntities]{};
+        AcquireSRWLockShared(&g_todRestoreLock);
+        for (size_t i = 0; i < kMaxTrackedTodEntities; ++i) {
+            trackedAddrs[i]  = g_todRestoreSlots[i].entityAddr;
+            trackedActive[i] = g_todRestoreSlots[i].active;
+        }
+        ReleaseSRWLockShared(&g_todRestoreLock);
+
+        bool deadFound = false;
+        for (size_t i = 0; i < kMaxTrackedTodEntities; ++i) {
+            if (trackedActive[i] && trackedAddrs[i] != 0ULL && !IsTodEntityAliveInUpdaterSeh(trackedAddrs[i])) {
+                trackedActive[i] = false;
+                deadFound = true;
+            }
+        }
+        bool selfTracked = false;
+        bool anyStillActive = false;
+        if (deadFound) {
+            AcquireSRWLockExclusive(&g_todRestoreLock);
+            for (size_t i = 0; i < kMaxTrackedTodEntities; ++i) {
+                if (!trackedActive[i] && g_todRestoreSlots[i].active &&
+                    g_todRestoreSlots[i].entityAddr == trackedAddrs[i]) {
+                    g_todRestoreSlots[i].active = false;
+                }
+                if (g_todRestoreSlots[i].active) {
+                    anyStillActive = true;
+                    if (g_todRestoreSlots[i].entityAddr == selfAddr) {
+                        selfTracked = true;
+                    }
+                }
+            }
+            ReleaseSRWLockExclusive(&g_todRestoreLock);
+            if (!anyStillActive) {
+                CancelTodRestore();
+            }
+        } else {
+            for (size_t i = 0; i < kMaxTrackedTodEntities; ++i) {
+                if (trackedActive[i]) {
+                    anyStillActive = true;
+                    if (trackedAddrs[i] == selfAddr) {
+                        selfTracked = true;
+                    }
+                }
+            }
+        }
+
+        if (!selfTracked) {
             // Different (e.g. secondary/disabled or newly loaded level) ToD entity: never hijack it!
             g_hookTodEntityUpdate->fastcall<void>(self, updateInfo);
             return;
@@ -1681,20 +1867,55 @@ void __fastcall Hook_TodEntity_Update(void* self, const fb::UpdateInfo* updateIn
 
         const float target = g_todTargetHours.load(std::memory_order_acquire);
         const int res = RunCleanTodControllerSeh(static_cast<uint8_t*>(self), target);
+        auto finishSelfSlot = [&](bool clearDeadAll) {
+            bool anyLeft = false;
+            AcquireSRWLockExclusive(&g_todRestoreLock);
+            for (auto& sl : g_todRestoreSlots) {
+                if (sl.active && sl.entityAddr == selfAddr) {
+                    sl.active = false;
+                } else if (sl.active && !clearDeadAll) {
+                    anyLeft = true;
+                }
+            }
+            ReleaseSRWLockExclusive(&g_todRestoreLock);
+            if (!anyLeft) {
+                g_todRestoring.store(false, std::memory_order_release);
+                g_todRestoreDeadlineMs.store(0ULL, std::memory_order_release);
+            }
+        };
+
         if (res == 1) {
-            CancelTodRestore();
+            finishSelfSlot(false);
             return;
         }
         if (res < 0) {
-            // Disabled, entryCount < 2, or SEH fault: abort restore and fall through cleanly.
-            CancelTodRestore();
+            // Disabled, entryCount < 2, or SEH fault: deactivate this slot and fall through cleanly.
+            finishSelfSlot(false);
             g_hookTodEntityUpdate->fastcall<void>(self, updateInfo);
             return;
         }
-        // res == 0 (still streaming target bundles): enforce frame cap & clean up stray loading entries on timeout.
-        if (g_todRestoreFramesLeft.fetch_sub(1, std::memory_order_acq_rel) <= 1) {
+        // res == 0 (still streaming target bundles): enforce per-slot frame cap & cleanup stray loading entries.
+        bool capReached = false;
+        bool anyLeft = false;
+        AcquireSRWLockExclusive(&g_todRestoreLock);
+        for (auto& sl : g_todRestoreSlots) {
+            if (sl.active && sl.entityAddr == selfAddr) {
+                if (--sl.framesLeft <= 0) {
+                    sl.active = false;
+                    capReached = true;
+                }
+            }
+            if (sl.active) {
+                anyLeft = true;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_todRestoreLock);
+        if (capReached) {
             CleanupStrayLoadingTodBundlesSeh(static_cast<uint8_t*>(self));
-            CancelTodRestore();
+        }
+        if (!anyLeft) {
+            g_todRestoring.store(false, std::memory_order_release);
+            g_todRestoreDeadlineMs.store(0ULL, std::memory_order_release);
         }
         return;
     }
@@ -1857,8 +2078,7 @@ void ShutdownPhotoModeWorld() noexcept {
     }
     g_todOverrideActive.store(false, std::memory_order_release);
     CancelTodRestore();
-    g_todRepairEntityAddr.store(0ULL, std::memory_order_release);
-    g_todRepairTriedMask.store(0ULL, std::memory_order_release);
+    ResetAllTodRepairMasks();
     g_weatherOverrideActive.store(false, std::memory_order_release);
 
     if (!g_worldHooksInstalled.exchange(false, std::memory_order_acq_rel)) {
@@ -1877,15 +2097,31 @@ void ShutdownPhotoModeWorld() noexcept {
 }
 
 void OnPhotoModeEnterWorld() noexcept {
-    // If a previous exit's ToD bundle restore is still finishing on the SAME live level entity,
+    // If a previous exit's ToD bundle restore is still finishing within deadline on a live entity,
     // preserve its original pre-Photo-Mode hour.
-    const uintptr_t prevRestoreEnt = g_todRestoreEntityAddr.load(std::memory_order_acquire);
-    const bool wasRestoringTod =
-        g_todRestoring.exchange(false, std::memory_order_acq_rel) &&
-        (prevRestoreEnt == 0ULL || IsTodEntityAliveInUpdaterSeh(prevRestoreEnt));
+    const ULONGLONG prevDeadline = g_todRestoreDeadlineMs.load(std::memory_order_acquire);
+    const bool withinDeadline = (prevDeadline == 0ULL) || (GetTickCount64() < prevDeadline);
+    bool wasRestoringTod = false;
+    if (g_todRestoring.exchange(false, std::memory_order_acq_rel) && withinDeadline) {
+        uintptr_t trackedAddrs[kMaxTrackedTodEntities]{};
+        int trackedCount = 0;
+        AcquireSRWLockShared(&g_todRestoreLock);
+        for (const auto& sl : g_todRestoreSlots) {
+            if (sl.active && sl.entityAddr != 0ULL) {
+                trackedAddrs[trackedCount++] = sl.entityAddr;
+            }
+        }
+        ReleaseSRWLockShared(&g_todRestoreLock);
+        for (int i = 0; i < trackedCount; ++i) {
+            if (IsTodEntityAliveInUpdaterSeh(trackedAddrs[i])) {
+                wasRestoringTod = true;
+                break;
+            }
+        }
+    }
     const float restoreTodHour = g_todTargetHours.load(std::memory_order_acquire);
     CancelTodRestore();
-    g_todRepairTriedMask.store(0ULL, std::memory_order_release);
+    ResetAllTodRepairMasks();
 
     float liveTodHours = 12.0f;
     const bool hasTod = wasRestoringTod ? true : ReadTodHoursSeh(&liveTodHours);
@@ -2047,14 +2283,20 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
     WeatherSnapshot weatherSnap{};
     LightSnapshot   lightSnap{};
     AeroSnapshot    aeroSnap{};
+    bool            weatherWasOverridden = false;
+    bool            lightsWereOverridden = false;
+    bool            aeroWasOverridden    = false;
 
     AcquireSRWLockShared(&g_worldLock);
-    prev        = g_lastAppliedState;
-    hasPrev     = g_hasLastAppliedState;
-    todSnap     = g_todSnap;
-    weatherSnap = g_weatherSnap;
-    lightSnap   = g_lightSnap;
-    aeroSnap    = g_aeroSnap;
+    prev                 = g_lastAppliedState;
+    hasPrev              = g_hasLastAppliedState;
+    todSnap              = g_todSnap;
+    weatherSnap          = g_weatherSnap;
+    lightSnap            = g_lightSnap;
+    aeroSnap             = g_aeroSnap;
+    weatherWasOverridden = g_weatherWasOverridden;
+    lightsWereOverridden = g_lightsWereOverridden;
+    aeroWasOverridden    = g_aeroWasOverridden;
     ReleaseSRWLockShared(&g_worldLock);
 
     bool needVemDirty = false;
@@ -2105,10 +2347,24 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
     if (weatherChanged) {
         const float activeTod = state.overrideTod ? clampedTod : (todSnap.valid ? todSnap.currentTime : 12.0f);
         if (state.overrideWeather) {
+            if (!weatherSnap.valid) {
+                uint8_t* weatherList[16]{};
+                if (CollectWeatherGlobalEntitiesSeh(weatherList) > 0 &&
+                    ReadWeatherSeh(weatherList[0], &weatherSnap.rain, &weatherSnap.snow, &weatherSnap.wetness)) {
+                    weatherSnap.valid = true;
+                    AcquireSRWLockExclusive(&g_worldLock);
+                    if (!g_weatherSnap.valid) {
+                        g_weatherSnap = weatherSnap;
+                    }
+                    ReleaseSRWLockExclusive(&g_worldLock);
+                }
+            }
             g_weatherOverrideActive.store(true, std::memory_order_release);
             const int updated = WriteAndPumpAllWeatherSeh(cRain, cSnow, cWet, activeTod);
             AcquireSRWLockExclusive(&g_worldLock);
-            g_weatherWasOverridden = (updated > 0);
+            if (updated > 0) {
+                g_weatherWasOverridden = true;
+            }
             ReleaseSRWLockExclusive(&g_worldLock);
             if (updated > 0) {
                 needVemDirty = true;
@@ -2118,15 +2374,15 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
                               updated, static_cast<double>(cRain),
                               static_cast<double>(cSnow), static_cast<double>(cWet));
             }
-        } else if (weatherSnap.valid) {
-            g_weatherOverrideActive.store(false, std::memory_order_release);
-            (void)WriteAndPumpAllWeatherSeh(weatherSnap.rain, weatherSnap.snow, weatherSnap.wetness, activeTod);
-            AcquireSRWLockExclusive(&g_worldLock);
-            g_weatherWasOverridden = false;
-            ReleaseSRWLockExclusive(&g_worldLock);
-            needVemDirty = true;
         } else {
             g_weatherOverrideActive.store(false, std::memory_order_release);
+            if (weatherSnap.valid && weatherWasOverridden) {
+                (void)WriteAndPumpAllWeatherSeh(weatherSnap.rain, weatherSnap.snow, weatherSnap.wetness, activeTod);
+                AcquireSRWLockExclusive(&g_worldLock);
+                g_weatherWasOverridden = false;
+                ReleaseSRWLockExclusive(&g_worldLock);
+                needVemDirty = true;
+            }
         }
     }
 
@@ -2140,21 +2396,31 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
     const bool driverToggleChanged = !hasPrev || (state.showDriver != prev.showDriver);
     g_showDriverDesired.store(state.showDriver, std::memory_order_release);
     if (!state.showDriver) {
+        void* liveDrivers[32]{};
+        const int liveDriverCount = CollectDriverEntitiesFromAllCarsSeh(liveDrivers, nullptr, nullptr);
+
+        AcquireSRWLockExclusive(&g_worldLock);
+        g_hiddenDriverMeshCount = PruneStaleHiddenDriverMeshesSeh(
+            g_hiddenDriverMeshes, g_hiddenDriverMeshCount, liveDrivers, liveDriverCount);
+        const int remainingCap = kMaxHiddenDriverMeshes - g_hiddenDriverMeshCount;
+        ReleaseSRWLockExclusive(&g_worldLock);
+
         HiddenMeshEntry newlyHidden[kMaxHiddenDriverMeshes]{};
         DriverScanStats stats{};
-        const int newlyCount = HideAllDriverMeshesSeh(newlyHidden, &stats);
+        const int newlyCount = HideAllDriverMeshesSeh(newlyHidden, &stats, remainingCap);
         int totalHiddenCount = 0;
         if (newlyCount > 0) {
             AcquireSRWLockExclusive(&g_worldLock);
-            for (int i = 0; i < newlyCount && g_hiddenDriverMeshCount < kMaxHiddenDriverMeshes; ++i) {
-                bool dup = false;
+            for (int i = 0; i < newlyCount; ++i) {
+                bool replaced = false;
                 for (int j = 0; j < g_hiddenDriverMeshCount; ++j) {
                     if (g_hiddenDriverMeshes[j].meshModel == newlyHidden[i].meshModel) {
-                        dup = true;
+                        g_hiddenDriverMeshes[j] = newlyHidden[i];
+                        replaced = true;
                         break;
                     }
                 }
-                if (!dup) {
+                if (!replaced && g_hiddenDriverMeshCount < kMaxHiddenDriverMeshes) {
                     g_hiddenDriverMeshes[g_hiddenDriverMeshCount++] = newlyHidden[i];
                 }
             }
@@ -2235,7 +2501,7 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
                     AcquireSRWLockExclusive(&g_worldLock);
                     g_lightsWereOverridden = true;
                     ReleaseSRWLockExclusive(&g_worldLock);
-                } else {
+                } else if (lightsWereOverridden) {
                     ApplyLightsToCompSeh(static_cast<uint8_t*>(lightComp), &lightSnap, nullptr, true);
                     AcquireSRWLockExclusive(&g_worldLock);
                     g_lightsWereOverridden = false;
@@ -2260,14 +2526,16 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
                 }
             }
             if (state.aeroMode == 0) {
-                if (aeroSnap.valid) {
-                    ApplyAeroValuesSeh(animComp, aeroSnap.values, false);
-                } else {
-                    ru::interp::SetActiveAeroPhotoModeOverride(animComp, false);
+                if (aeroWasOverridden) {
+                    if (aeroSnap.valid) {
+                        ApplyAeroValuesSeh(animComp, aeroSnap.values, false);
+                    } else {
+                        ru::interp::SetActiveAeroPhotoModeOverride(animComp, false);
+                    }
+                    AcquireSRWLockExclusive(&g_worldLock);
+                    g_aeroWasOverridden = false;
+                    ReleaseSRWLockExclusive(&g_worldLock);
                 }
-                AcquireSRWLockExclusive(&g_worldLock);
-                g_aeroWasOverridden = false;
-                ReleaseSRWLockExclusive(&g_worldLock);
             } else {
                 float vals[8]{};
                 if (state.aeroMode == 1) {

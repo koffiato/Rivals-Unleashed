@@ -280,6 +280,7 @@ ru::NoDestruct<SafetyHookInline> g_hookDrawRadialMotionBlur{};
 
 SRWLOCK g_effectsLock = SRWLOCK_INIT;
 std::atomic<bool> g_hooksInstalled{false};
+std::atomic<bool> g_lutHooksReady{false};
 std::atomic<bool> g_effectsActive{false};
 std::atomic<bool> g_globalSpriteDofLogged{false};
 std::atomic<int>  g_activeHookCalls{0};
@@ -823,6 +824,10 @@ bool TryCopyLutEntriesSeh(
     }
 }
 
+inline float SanitizeFinite(float v, float fallback) noexcept {
+    return std::isfinite(v) ? v : fallback;
+}
+
 void WriteGppsAndWrsApplySeh(
     uint8_t* gpps,
     uint8_t* wrs,
@@ -860,9 +865,10 @@ void WriteGppsAndWrsApplySeh(
             //       farStart_world  = S + SimpleDofFarStart,  farSpan  = SimpleDofFarEnd - SimpleDofFarStart (> 0!)
             //       Gaussian sigma (half-res px) = max(1.0f, BlurFactor * SimpleDofBlurMax) (0x1405C521D -> 0x1405BCE15).
             const float N   = GetFStopValue(s->fStopIndex); // Always physical: 1.4f..22.0f
-            const float fMm = (std::clamp)(focalLengthMm, 14.0f, 200.0f);
+            const float fMm = (std::clamp)(SanitizeFinite(focalLengthMm, 35.0f), 14.0f, 200.0f);
             const float fM  = fMm * 0.001f;
-            const float S   = (std::clamp)(focusDistM, 0.3f, 500.0f);
+            const float S   = (std::clamp)(SanitizeFinite(focusDistM, 5.0f), 0.3f, 500.0f);
+            const float renderH = (std::clamp)(SanitizeFinite(internalRenderHeight, 1080.0f), 64.0f, 16384.0f);
             constexpr float kCocM          = 0.00003f; // 0.03 mm 35mm full-frame circle of confusion
             constexpr float kSensorHeightM = 0.024f;   // 24 mm vertical full-frame height
 
@@ -904,7 +910,7 @@ void WriteGppsAndWrsApplySeh(
                     farStart + 0.25f, 5000.0f);
                 // maxBlurPx = viewH * clamp(spriteBlurMax * 0.01f, 0, 1).
                 const float rawSpriteBlurMax = (std::clamp)(cocInfFrac * 220.0f, 0.0f, kSpriteDofMaxBlurCap);
-                const float maxDiaPx         = internalRenderHeight * (std::clamp)(rawSpriteBlurMax * 0.01f, 0.0f, 1.0f);
+                const float maxDiaPx         = renderH * (std::clamp)(rawSpriteBlurMax * 0.01f, 0.0f, 1.0f);
                 // When custom 7-blade Near+Far DiaphragmDof is active, never skip drawSpriteDof on small
                 // Far CoC: foreground Near bokeh & center-crosshair spot-focus metering still run there,
                 // and DiaphragmDof has its own 1-pass fast copy for deep-focus frames!
@@ -953,7 +959,7 @@ void WriteGppsAndWrsApplySeh(
             // never activates unwanted Vignette-Edge-Blur (and also suppresses ViewFx BlurAdd).
             gpps[kOffGppsBlurEnable] = 0u;
 
-            const float vig = (std::clamp)(s->vignette, 0.0f, 1.0f);
+            const float vig = (std::clamp)(SanitizeFinite(s->vignette, 0.0f), 0.0f, 1.0f);
             if (vig > 0.001f) {
                 gpps[kOffGppsVignetteEnable] = 1u;
                 const float scale[2] = {0.45f + 0.85f * vig, 0.45f + 0.85f * vig};
@@ -978,7 +984,7 @@ void WriteGppsAndWrsApplySeh(
             // (mean=0.5925, std=0.1876). Point sampling (LinearFilter=0) + static per-shot pattern
             // (RandomEnable=0) prevents bilinear contrast loss & SMAA T2x temporal averaging while paused;
             // TextureScale=(0.55,0.55) yields crisp ~1.8px 35mm grain clumps visible at 1080p/1440p/4K.
-            const float grain = (std::clamp)(s->filmGrain, 0.0f, 1.0f);
+            const float grain = (std::clamp)(SanitizeFinite(s->filmGrain, 0.0f), 0.0f, 1.0f);
             if (grain > 0.001f) {
                 gpps[kOffGppsFilmGrainEnable]       = 1u;
                 gpps[kOffGppsFilmGrainLinearFilter] = 0u;
@@ -1008,7 +1014,7 @@ void WriteGppsAndWrsApplySeh(
                 std::memcpy(gpps + kOffGppsLensScopeColorScale, &origGpps->lensScopeColorScale, 4);
             }
 
-            const float ca = (std::clamp)(s->chromaticAberration, 0.0f, 1.0f);
+            const float ca = (std::clamp)(SanitizeFinite(s->chromaticAberration, 0.0f), 0.0f, 1.0f);
             if (ca > 0.001f) {
                 const int32_t chromoOn     = 1;
                 const int32_t chromoOffset = (std::clamp)(static_cast<int32_t>(std::lround(2.0f + 22.0f * ca)), 2, 24);
@@ -1060,7 +1066,7 @@ void WriteGppsAndWrsApplySeh(
             std::memcpy(gpps + kOffGppsForceTonemapMethod, &tm, 4);
 
             // Bloom (1.0f = scene VE default sentinel (-1,-1,-1); 0.0f = off; otherwise scaled)
-            const float bloom = (std::clamp)(s->bloom, 0.0f, 2.0f);
+            const float bloom = (std::clamp)(SanitizeFinite(s->bloom, 1.0f), 0.0f, 2.0f);
             if (std::fabs(bloom - 1.0f) < 1e-3f) {
                 const float sentinelBloom[4] = {-1.0f, -1.0f, -1.0f, 0.0f};
                 std::memcpy(gpps + kOffGppsForceBloomScale, sentinelBloom, 16);
@@ -1068,20 +1074,20 @@ void WriteGppsAndWrsApplySeh(
                 const float zeroBloom[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 std::memcpy(gpps + kOffGppsForceBloomScale, zeroBloom, 16);
             } else {
-                const float b0 = (baseTonemap != nullptr) ? baseTonemap->bloomScale[0] : 0.35f;
-                const float b1 = (baseTonemap != nullptr) ? baseTonemap->bloomScale[1] : 0.35f;
-                const float b2 = (baseTonemap != nullptr) ? baseTonemap->bloomScale[2] : 0.35f;
+                const float b0 = (baseTonemap != nullptr) ? SanitizeFinite(baseTonemap->bloomScale[0], 0.35f) : 0.35f;
+                const float b1 = (baseTonemap != nullptr) ? SanitizeFinite(baseTonemap->bloomScale[1], 0.35f) : 0.35f;
+                const float b2 = (baseTonemap != nullptr) ? SanitizeFinite(baseTonemap->bloomScale[2], 0.35f) : 0.35f;
                 const float scaledBloom[4] = {b0 * bloom, b1 * bloom, b2 * bloom, 0.0f};
                 std::memcpy(gpps + kOffGppsForceBloomScale, scaledBloom, 16);
             }
 
             // ColorTransform: Brightness (RGB Tint), Contrast, Saturation, Hue
-            const float sat = (std::clamp)(s->saturation, 0.0f, 2.0f);
-            const float con = (std::clamp)(s->contrast,   0.5f, 1.5f);
-            const float rT  = (std::clamp)(s->redTint,    0.5f, 1.5f);
-            const float gT  = (std::clamp)(s->greenTint,  0.5f, 1.5f);
-            const float bT  = (std::clamp)(s->blueTint,   0.5f, 1.5f);
-            const float hue = (std::clamp)(s->hue,       -180.0f, 180.0f);
+            const float sat = (std::clamp)(SanitizeFinite(s->saturation, 1.0f), 0.0f, 2.0f);
+            const float con = (std::clamp)(SanitizeFinite(s->contrast,   1.0f), 0.5f, 1.5f);
+            const float rT  = (std::clamp)(SanitizeFinite(s->redTint,    1.0f), 0.5f, 1.5f);
+            const float gT  = (std::clamp)(SanitizeFinite(s->greenTint,  1.0f), 0.5f, 1.5f);
+            const float bT  = (std::clamp)(SanitizeFinite(s->blueTint,   1.0f), 0.5f, 1.5f);
+            const float hue = (std::clamp)(SanitizeFinite(s->hue,        0.0f), -180.0f, 180.0f);
 
             const float brightVec[4] = {rT,  gT,  bT,  0.0f};
             const float conVec[4]    = {con, con, con, 0.0f};
@@ -1121,9 +1127,10 @@ void __fastcall Hook_ColorGradingUpdater_Update(
     ActiveHookCallGuard guard;
     ActiveCguCallGuard cguGuard;
 
-    if (g_effectsActive.load(std::memory_order_acquire)) {
+    if (g_effectsActive.load(std::memory_order_acquire) &&
+        g_lutHooksReady.load(std::memory_order_acquire)) {
         const int lutIdx = g_activeLutIndex.load(std::memory_order_acquire);
-        const float strength = (std::clamp)(g_activeLutStrength.load(std::memory_order_acquire), 0.0f, 1.0f);
+        const float strength = (std::clamp)(SanitizeFinite(g_activeLutStrength.load(std::memory_order_acquire), 1.0f), 0.0f, 1.0f);
         if (lutIdx >= 1 && lutIdx <= kShippedLutCount && strength > 0.001f) {
             void* sentinelTex = GetShippedLutSentinelTexture(lutIdx);
             if (sentinelTex != nullptr) {
@@ -1209,26 +1216,26 @@ void __fastcall Hook_Vem_UpdateStates(void* vem) {
     // stays active even outside Photo Mode (e.g., hideout/garage exit cutscenes & level reloads).
     ApplyGlobalSpriteDofPerfFix();
 
-    if (g_effectsActive.load(std::memory_order_acquire) && vem != nullptr) {
-        auto* vemBytes = static_cast<uint8_t*>(vem);
-        // Capture freshly merged clean VE Tonemap baseline (handles Time-of-Day & biome transitions)
-        // BEFORE applying Photo Mode's VEM overrides.
-        TonemapBaseline freshBase{};
-        ActiveVemOverrides ov{};
+    if (vem != nullptr) {
         AcquireSRWLockExclusive(&g_effectsLock);
-        freshBase = g_tonemapBaseline;
-        ReadVemTonemapBaselineSeh(vemBytes, &freshBase);
-        g_tonemapBaseline = freshBase;
-        ov = g_vemOverrides;
-        if (ov.overrideExposureLimits) {
-            const float evScale = std::pow(2.0f, GetExposureEvFromIndex(g_lastAppliedEvIndex));
-            ov.targetMinExposure = (std::clamp)(freshBase.minExposure * evScale, 1e-4f, 64.0f);
-            ov.targetMaxExposure = (std::clamp)(freshBase.maxExposure * evScale, ov.targetMinExposure, 128.0f);
-            g_vemOverrides.targetMinExposure = ov.targetMinExposure;
-            g_vemOverrides.targetMaxExposure = ov.targetMaxExposure;
+        if (g_effectsActive.load(std::memory_order_acquire)) {
+            auto* vemBytes = static_cast<uint8_t*>(vem);
+            // Capture freshly merged clean VE Tonemap baseline (handles Time-of-Day & biome transitions)
+            // BEFORE applying Photo Mode's VEM overrides.
+            TonemapBaseline freshBase = g_tonemapBaseline;
+            ReadVemTonemapBaselineSeh(vemBytes, &freshBase);
+            g_tonemapBaseline = freshBase;
+            ActiveVemOverrides ov = g_vemOverrides;
+            if (ov.overrideExposureLimits) {
+                const float evScale = std::pow(2.0f, GetExposureEvFromIndex(g_lastAppliedEvIndex));
+                ov.targetMinExposure = (std::clamp)(freshBase.minExposure * evScale, 1e-4f, 64.0f);
+                ov.targetMaxExposure = (std::clamp)(freshBase.maxExposure * evScale, ov.targetMinExposure, 128.0f);
+                g_vemOverrides.targetMinExposure = ov.targetMinExposure;
+                g_vemOverrides.targetMaxExposure = ov.targetMaxExposure;
+            }
+            ApplyVemOverridesSeh(vemBytes, &ov);
         }
         ReleaseSRWLockExclusive(&g_effectsLock);
-        ApplyVemOverridesSeh(vemBytes, &ov);
     }
 }
 
@@ -1332,6 +1339,8 @@ void InstallPhotoModeEffects() noexcept {
         return true;
     };
 
+    g_lutHooksReady.store(false, std::memory_order_release);
+
     const bool okCgu    = installOne(
         g_hookColorGradingUpdate, kAddrColorGradingUpdate, kAddrColorGradingUpdateEnd,
         kPrologueColorGradingUpdate, reinterpret_cast<void*>(&Hook_ColorGradingUpdater_Update),
@@ -1353,10 +1362,32 @@ void InstallPhotoModeEffects() noexcept {
         kPrologueDrawRadialMotionBlur, reinterpret_cast<void*>(&Hook_RacingFeatures_DrawRadialMotionBlur),
         "RacingFeatures::drawRadialMotionBlur");
 
+    if (okCgu && okLock && okUnlock) {
+        g_lutHooksReady.store(true, std::memory_order_release);
+    } else {
+        g_lutHooksReady.store(false, std::memory_order_release);
+        if (okCgu && *g_hookColorGradingUpdate) {
+            g_hookColorGradingUpdate->reset();
+            for (int spin = 0; spin < 200 && g_activeCguCalls.load(std::memory_order_acquire) > 0; ++spin) {
+                Sleep(1);
+            }
+        }
+        if (okUnlock && *g_hookDx11UnlockTexture) {
+            g_hookDx11UnlockTexture->reset();
+        }
+        if (okLock && *g_hookDx11LockTexture) {
+            g_hookDx11LockTexture->reset();
+        }
+        ru::log::Error(
+            "PhotoModeEffects: partial LUT hook failure (cgu=%d lock=%d unlock=%d); rolled back LUT hooks.",
+            okCgu ? 1 : 0, okLock ? 1 : 0, okUnlock ? 1 : 0);
+    }
+
     g_hooksInstalled.store(true, std::memory_order_release);
     ru::log::Info(
-        "PhotoModeEffects: installed hooks (cgu=%d lock=%d unlock=%d vem=%d rmb=%d).",
-        okCgu ? 1 : 0, okLock ? 1 : 0, okUnlock ? 1 : 0, okVem ? 1 : 0, okRmb ? 1 : 0);
+        "PhotoModeEffects: installed hooks (cgu=%d lock=%d unlock=%d vem=%d rmb=%d lutReady=%d).",
+        okCgu ? 1 : 0, okLock ? 1 : 0, okUnlock ? 1 : 0, okVem ? 1 : 0, okRmb ? 1 : 0,
+        g_lutHooksReady.load(std::memory_order_acquire) ? 1 : 0);
 
     // Apply global lossless SpriteDof 3-layer pyramid fix immediately if SettingsManager is already live.
     ApplyGlobalSpriteDofPerfFix();
@@ -1368,6 +1399,7 @@ void ShutdownPhotoModeEffects() noexcept {
         OnPhotoModeExitEffects();
     }
 
+    g_lutHooksReady.store(false, std::memory_order_release);
     if (g_hooksInstalled.exchange(false, std::memory_order_acq_rel)) {
         // Phase 1: unhook upstream callers (including ColorGradingUpdater::update) and wait until
         // every in-flight ColorGradingUpdater::update call (which may hold a SentinelLutKey*) exits
@@ -1418,6 +1450,8 @@ void OnPhotoModeEnterEffects() noexcept {
     uint8_t* wrs  = TryGetWorldRenderSettingsSeh();
     uint8_t* vem  = TryGetVisualEnvironmentManagerSeh();
 
+    const bool alreadyActive = g_effectsActive.load(std::memory_order_acquire);
+
     AcquireSRWLockExclusive(&g_effectsLock);
     if (!g_gppsSnapshot.valid && gpps != nullptr) {
         SnapshotGppsSeh(gpps, &g_gppsSnapshot);
@@ -1425,7 +1459,7 @@ void OnPhotoModeEnterEffects() noexcept {
     if (!g_wrsSnapshot.valid && wrs != nullptr) {
         SnapshotWrsSeh(wrs, &g_wrsSnapshot);
     }
-    if (vem != nullptr) {
+    if (!alreadyActive && vem != nullptr) {
         g_tonemapBaseline = TonemapBaseline{};
         ReadVemTonemapBaselineSeh(vem, &g_tonemapBaseline);
     }
@@ -1447,38 +1481,36 @@ void OnPhotoModeExitEffects() noexcept {
     g_activeLutStrength.store(1.0f, std::memory_order_release);
     g_suppressRadialMotionBlur.store(false, std::memory_order_release);
 
+    uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh();
+    uint8_t* wrs  = TryGetWorldRenderSettingsSeh();
+    uint8_t* vem  = TryGetVisualEnvironmentManagerSeh();
+
     GppsSnapshot    gppsCopy{};
     WrsSnapshot     wrsCopy{};
-    TonemapBaseline baseTmCopy{};
-    bool            wasOverridingExpLimits = false;
     AcquireSRWLockExclusive(&g_effectsLock);
     gppsCopy               = g_gppsSnapshot;
     wrsCopy                = g_wrsSnapshot;
-    baseTmCopy             = g_tonemapBaseline;
-    wasOverridingExpLimits = g_vemOverrides.overrideExposureLimits;
+    const TonemapBaseline baseTmCopy             = g_tonemapBaseline;
+    const bool            wasOverridingExpLimits = g_vemOverrides.overrideExposureLimits;
     g_gppsSnapshot.valid = false;
     g_wrsSnapshot.valid  = false;
     g_vemOverrides       = ActiveVemOverrides{};
     g_lastAppliedEvIndex = kDefaultExposureEvIndex;
     g_exposureSnapFrames = 0;
+    // Force VisualEnvironmentManager to immediately rebuild clean vanilla merged states under g_effectsLock.
+    if (vem != nullptr) {
+        if (wasOverridingExpLimits) {
+            RestoreVemTonemapExposureLimitsSeh(vem, &baseTmCopy);
+        }
+        TryMarkVemDirtySeh(vem);
+    }
     ReleaseSRWLockExclusive(&g_effectsLock);
-
-    uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh();
-    uint8_t* wrs  = TryGetWorldRenderSettingsSeh();
-    uint8_t* vem  = TryGetVisualEnvironmentManagerSeh();
 
     if (gppsCopy.valid && gpps != nullptr) {
         RestoreGppsSeh(gpps, &gppsCopy);
     }
     if (wrsCopy.valid && wrs != nullptr) {
         RestoreWrsSeh(wrs, &wrsCopy);
-    }
-    // Force VisualEnvironmentManager to immediately rebuild clean vanilla merged states.
-    if (vem != nullptr) {
-        if (wasOverridingExpLimits) {
-            RestoreVemTonemapExposureLimitsSeh(vem, &baseTmCopy);
-        }
-        TryMarkVemDirtySeh(vem);
     }
 }
 
@@ -1492,21 +1524,23 @@ void ApplyPhotoModeEffects(
 
     // Update atomic LUT & RadialMotionBlur state consumed by render-thread hooks.
     const int clampedLut = (state.lutIndex >= 0 && state.lutIndex <= kShippedLutCount) ? state.lutIndex : 0;
-    const float clampedStrength = (std::clamp)(state.lutStrength, 0.0f, 1.0f);
+    const float clampedStrength = (std::clamp)(SanitizeFinite(state.lutStrength, 1.0f), 0.0f, 1.0f);
     g_activeLutIndex.store(clampedLut, std::memory_order_release);
     g_activeLutStrength.store(clampedStrength, std::memory_order_release);
     g_suppressRadialMotionBlur.store(state.hideGameplayFx, std::memory_order_release);
 
-    const float focusDist = state.autoFocus ? autoFocusDistM : state.manualFocusDist;
+    const float focusDist = state.autoFocus
+        ? SanitizeFinite(autoFocusDistM, 5.0f)
+        : SanitizeFinite(state.manualFocusDist, 5.0f);
 
     // Compute appropriate Gaussian BlurFilter tap count (1=3px..6=31px) from physical CoC
     // so VE.Dof.SimpleDofBlurFilter (vem + 0x18B0) is never BfNone (0) in Gaussian mode.
-    const float fMm = (std::clamp)(focalLengthMm, 14.0f, 200.0f);
+    const float fMm = (std::clamp)(SanitizeFinite(focalLengthMm, 35.0f), 14.0f, 200.0f);
     const float fM  = fMm * 0.001f;
     const float S   = (std::clamp)(focusDist, 0.3f, 500.0f);
     const float N   = GetFStopValue(state.fStopIndex);
     const float cocInfFrac = (fM * fM) / (N * (std::max)(S - fM, 0.1f) * 0.024f);
-    const float internalRenderHeight = TryGetInternalRenderHeightSeh();
+    const float internalRenderHeight = (std::clamp)(SanitizeFinite(TryGetInternalRenderHeightSeh(), 1080.0f), 64.0f, 16384.0f);
     const float spriteBlurMax = (std::clamp)(cocInfFrac * 220.0f, 0.0f, kSpriteDofMaxBlurCap);
     const float maxSpriteDiaPx = internalRenderHeight * (std::clamp)(spriteBlurMax * 0.01f, 0.0f, 1.0f);
     const bool  useDiaphragmDof = (state.dofMode == 0) && ru::display::IsDiaphragmDofInstalled();
@@ -1550,14 +1584,26 @@ void ApplyPhotoModeEffects(
     nextOv.suppressSunFlare       = !state.lensFlare;
     nextOv.overrideExposureLimits = (evIdx != kDefaultExposureEvIndex);
 
-    GppsSnapshot gppsSnap{};
-    WrsSnapshot  wrsSnap{};
+    uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh();
+    uint8_t* wrs  = TryGetWorldRenderSettingsSeh();
+    uint8_t* vem  = TryGetVisualEnvironmentManagerSeh();
+
+    GppsSnapshot    gppsSnap{};
+    WrsSnapshot     wrsSnap{};
     TonemapBaseline baseTm{};
+    bool            snapExposureNow = false;
+
+    AcquireSRWLockExclusive(&g_effectsLock);
+    // Lazily capture baseline snapshots if settings managers became live after Photo Mode entry.
+    if (!g_gppsSnapshot.valid && gpps != nullptr) {
+        SnapshotGppsSeh(gpps, &g_gppsSnapshot);
+    }
+    if (!g_wrsSnapshot.valid && wrs != nullptr) {
+        SnapshotWrsSeh(wrs, &g_wrsSnapshot);
+    }
 
     bool needVemRebuild       = false;
     bool restoreCleanExpLimit = false;
-    bool snapExposureNow      = false;
-    AcquireSRWLockExclusive(&g_effectsLock);
     if (g_vemOverrides.suppressSunFlare && !nextOv.suppressSunFlare) {
         needVemRebuild = true;
     }
@@ -1582,18 +1628,8 @@ void ApplyPhotoModeEffects(
     g_vemOverrides = nextOv;
     gppsSnap       = g_gppsSnapshot;
     wrsSnap        = g_wrsSnapshot;
-    ReleaseSRWLockExclusive(&g_effectsLock);
 
-    uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh();
-    uint8_t* wrs  = TryGetWorldRenderSettingsSeh();
-    uint8_t* vem  = TryGetVisualEnvironmentManagerSeh();
-
-    WriteGppsAndWrsApplySeh(
-        gpps, wrs, &gppsSnap, &wrsSnap, &state,
-        focalLengthMm, focusDist, internalRenderHeight, &baseTm, snapExposureNow, useDiaphragmDof);
-
-    // Apply merged VEM overrides immediately (covers paused frames where VEM wasn't dirty yet),
-    // and trigger a VEM rebuild if restoring a previously suppressed VE substate (e.g. SunFlare / 0.0 EV limits).
+    // Apply merged VEM overrides under g_effectsLock to serialize against Hook_Vem_UpdateStates.
     if (vem != nullptr) {
         if (restoreCleanExpLimit) {
             RestoreVemTonemapExposureLimitsSeh(vem, &baseTm);
@@ -1603,6 +1639,11 @@ void ApplyPhotoModeEffects(
             TryMarkVemDirtySeh(vem);
         }
     }
+    ReleaseSRWLockExclusive(&g_effectsLock);
+
+    WriteGppsAndWrsApplySeh(
+        gpps, wrs, &gppsSnap, &wrsSnap, &state,
+        fMm, focusDist, internalRenderHeight, &baseTm, snapExposureNow, useDiaphragmDof);
 }
 
 } // namespace ru::photomode

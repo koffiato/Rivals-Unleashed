@@ -18,6 +18,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
+#include <exception>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -108,7 +110,7 @@ struct ScopedHandle {
     bool valid() const noexcept { return h != INVALID_HANDLE_VALUE && h != nullptr; }
 };
 
-bool ReadEntireFile(const std::wstring& path, std::vector<uint8_t>& out) noexcept {
+bool ReadEntireFile(const std::wstring& path, std::vector<uint8_t>& out) {
     out.clear();
     ScopedHandle fh(CreateFileW(
         path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -135,7 +137,7 @@ bool ReadEntireFile(const std::wstring& path, std::vector<uint8_t>& out) noexcep
     return true;
 }
 
-bool ReadFileSlice(HANDLE h, uint64_t offset, uint32_t size, std::vector<uint8_t>& out) noexcept {
+bool ReadFileSlice(HANDLE h, uint64_t offset, uint32_t size, std::vector<uint8_t>& out) {
     out.resize(size);
     if (size == 0) {
         return true;
@@ -158,7 +160,7 @@ bool ReadFileSlice(HANDLE h, uint64_t offset, uint32_t size, std::vector<uint8_t
     return true;
 }
 
-std::wstring GetGameRootDirectory() noexcept {
+std::wstring GetGameRootDirectory() {
     wchar_t buf[MAX_PATH * 2]{};
     const DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
     if (len == 0 || len >= std::size(buf)) {
@@ -170,6 +172,87 @@ std::wstring GetGameRootDirectory() noexcept {
         return {};
     }
     return exePath.substr(0, slash);
+}
+
+bool DirectoryExistsW(const std::wstring& path) noexcept {
+    if (path.empty()) {
+        return false;
+    }
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u);
+}
+
+bool EqualsIgnoreCaseWide(std::wstring_view a, std::wstring_view b) noexcept {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::towlower(static_cast<wint_t>(a[i])) != std::towlower(static_cast<wint_t>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::wstring ResolveCustomDataPathArg(const std::wstring& gameRoot) {
+    const wchar_t* cmd = GetCommandLineW();
+    if (cmd == nullptr || *cmd == L'\0') {
+        return {};
+    }
+
+    auto readToken = [](const wchar_t*& p, std::wstring& outTok) -> bool {
+        outTok.clear();
+        while (*p == L' ' || *p == L'\t') {
+            ++p;
+        }
+        if (*p == L'\0') {
+            return false;
+        }
+        bool inQuotes = false;
+        while (*p != L'\0') {
+            const wchar_t ch = *p++;
+            if (ch == L'"') {
+                inQuotes = !inQuotes;
+            } else if (!inQuotes && (ch == L' ' || ch == L'\t')) {
+                break;
+            } else {
+                outTok.push_back(ch);
+            }
+        }
+        return true;
+    };
+
+    const wchar_t* p = cmd;
+    std::wstring tok;
+    std::wstring foundArg;
+    // Skip executable token (token 0) before scanning options.
+    (void)readToken(p, tok);
+    while (readToken(p, tok)) {
+        if (EqualsIgnoreCaseWide(tok, L"-dataPath")) {
+            std::wstring nextTok;
+            if (readToken(p, nextTok) && !nextTok.empty()) {
+                foundArg = std::move(nextTok);
+            }
+        } else if (tok.size() > 10 && EqualsIgnoreCaseWide(std::wstring_view(tok.data(), 10), L"-dataPath=")) {
+            foundArg.assign(tok.substr(10));
+        }
+    }
+
+    while (!foundArg.empty() && (foundArg.back() == L'\\' || foundArg.back() == L'/')) {
+        foundArg.pop_back();
+    }
+    if (foundArg.empty()) {
+        return {};
+    }
+
+    const bool isAbsolute =
+        (foundArg.size() >= 2 && foundArg[1] == L':') ||
+        (foundArg.size() >= 2 && (foundArg[0] == L'\\' || foundArg[0] == L'/'));
+    std::wstring resolved = isAbsolute ? std::move(foundArg) : (gameRoot + L"\\" + foundArg);
+    while (!resolved.empty() && (resolved.back() == L'\\' || resolved.back() == L'/')) {
+        resolved.pop_back();
+    }
+    return DirectoryExistsW(resolved) ? resolved : std::wstring{};
 }
 
 inline uint32_t ReadLE32(const uint8_t* p) noexcept {
@@ -316,6 +399,8 @@ bool SkipDbValue(ByteCursor& c, uint8_t tag) noexcept {
         case 6:  return c.skip(1);  // bool
         case 8:  return c.skip(4);  // int32
         case 9:  return c.skip(8);  // int64
+        case 10: return c.skip(4);  // float32
+        case 11: return c.skip(8);  // float64
         case 15: return c.skip(16); // guid
         case 16: return c.skip(20); // sha1
         default: return false;
@@ -359,22 +444,27 @@ bool DecompressLz4Block(
     const uint8_t* src,
     size_t srcSize,
     std::vector<uint8_t>& dst,
-    size_t expectedOutputSize) noexcept {
+    size_t expectedOutputSize) {
+    if (expectedOutputSize == 0 || expectedOutputSize > (16u * 1024u * 1024u)) {
+        return false;
+    }
     const size_t dstStart = dst.size();
     dst.reserve(dstStart + expectedOutputSize);
     size_t i = 0;
     while (i < srcSize) {
         const uint8_t token = src[i++];
+        const size_t remBeforeLit = expectedOutputSize - (dst.size() - dstStart);
         size_t litLen = static_cast<size_t>(token >> 4);
         if (litLen == 15) {
             while (true) {
                 if (i >= srcSize) return false;
                 const uint8_t b = src[i++];
+                if (b > remBeforeLit - litLen) return false;
                 litLen += b;
                 if (b != 255) break;
             }
         }
-        if (litLen > srcSize - i) return false;
+        if (litLen > srcSize - i || litLen > remBeforeLit) return false;
         dst.insert(dst.end(), src + i, src + i + litLen);
         i += litLen;
         if (i >= srcSize) {
@@ -386,18 +476,20 @@ bool DecompressLz4Block(
         const size_t produced = dst.size() - dstStart;
         if (offset == 0 || offset > produced) return false;
 
+        const size_t remForMatch = expectedOutputSize - produced;
         size_t matchLen = static_cast<size_t>(token & 0x0Fu) + 4u;
+        if (matchLen > remForMatch) return false;
         if ((token & 0x0Fu) == 15u) {
             while (true) {
                 if (i >= srcSize) return false;
                 const uint8_t b = src[i++];
+                if (b > remForMatch - matchLen) return false;
                 matchLen += b;
                 if (b != 255) break;
             }
         }
         // Copy byte-by-byte to support overlapping LZ4 matches (offset < matchLen).
-        size_t matchPos = dst.size() - offset;
-        dst.reserve(dst.size() + matchLen);
+        const size_t matchPos = dst.size() - offset;
         for (size_t j = 0; j < matchLen; ++j) {
             dst.push_back(dst[matchPos + j]);
         }
@@ -409,7 +501,7 @@ bool DecompressCasBlocks(
     const uint8_t* raw,
     size_t rawSize,
     std::vector<uint8_t>& out,
-    size_t maxAllowedBytes) noexcept {
+    size_t maxAllowedBytes) {
     out.clear();
     size_t pos = 0;
     while (pos < rawSize) {
@@ -443,6 +535,9 @@ bool DecompressCasBlocks(
             }
             pos += compSize;
         } else {
+            ru::log::Warn(
+                "PhotoModeLutLoader: unsupported CAS compression codec 0x%02X (compType=0x%04X).",
+                static_cast<unsigned>(codec), static_cast<unsigned>(compType));
             return false;
         }
     }
@@ -473,7 +568,7 @@ struct PendingLutRecord {
     std::vector<BundleChunkEntry> bundleChunks;
 
     bool hasResCasLoc = false;
-    bool resFromPatch = false;
+    uint32_t resTierIdx = 0;
     uint32_t resOffset = 0;
     uint32_t resSize = 0;
     uint32_t resCasIndex = 0;
@@ -482,13 +577,13 @@ struct PendingLutRecord {
     Sha1 chunkSha1{};
 
     bool hasChunkCasLoc = false;
-    bool chunkFromPatch = false;
+    uint32_t chunkTierIdx = 0;
     uint32_t chunkOffset = 0;
     uint32_t chunkSize = 0;
     uint32_t chunkCasIndex = 0;
 };
 
-bool ParseHp2TocBundles(const std::wstring& tocPath, std::vector<TocBundleEntry>& outBundles) noexcept {
+bool ParseHp2TocBundles(const std::wstring& tocPath, std::vector<TocBundleEntry>& outBundles) {
     outBundles.clear();
     std::vector<uint8_t> raw;
     if (!ReadEntireFile(tocPath, raw)) {
@@ -578,7 +673,7 @@ int MatchShippedLutIndex(std::string_view assetName) noexcept {
 void InspectBundleDbObject(
     const uint8_t* buf,
     size_t len,
-    std::array<PendingLutRecord, kShippedLutCount>& records) noexcept {
+    std::array<PendingLutRecord, kShippedLutCount>& records) {
     ByteCursor c{buf, len, 0};
     DbFieldHeader rootHdr{};
     if (!ReadDbFieldHeader(c, rootHdr) || rootHdr.tag != 2) {
@@ -706,7 +801,7 @@ void InspectBundleDbObject(
 // the 2.9 MB file matches all 20 SHA-1 targets in < 1 ms without sorting overhead.
 void ResolveSha1sInCatalog(
     const std::vector<uint8_t>& catBytes,
-    bool isPatch,
+    uint32_t tierIdx,
     bool matchChunks,
     std::array<PendingLutRecord, kShippedLutCount>& records) noexcept {
     constexpr char kCatMagic[16] = {
@@ -748,13 +843,13 @@ void ResolveSha1sInCatalog(
                 const uint32_t casIdx = ReadLE32(ptr + 28);
                 if (!matchChunks) {
                     r.hasResCasLoc = true;
-                    r.resFromPatch = isPatch;
+                    r.resTierIdx   = tierIdx;
                     r.resOffset    = offset;
                     r.resSize      = size;
                     r.resCasIndex  = casIdx;
                 } else {
                     r.hasChunkCasLoc = true;
-                    r.chunkFromPatch = isPatch;
+                    r.chunkTierIdx   = tierIdx;
                     r.chunkOffset    = offset;
                     r.chunkSize      = size;
                     r.chunkCasIndex  = casIdx;
@@ -768,27 +863,33 @@ void ResolveSha1sInCatalog(
     }
 }
 
+struct DataTier {
+    std::wstring dataRoot;
+    std::vector<uint8_t> catBytes;
+    bool hasCat = false;
+};
+
 struct CasFilePool {
     struct Entry {
-        bool isPatch = false;
-        uint32_t casIdx = 0;
+        uint32_t tierIdx = 0;
+        uint32_t casIdx  = 0;
         ScopedHandle handle;
     };
-    std::wstring gameRoot;
+    const std::vector<DataTier>* tiers = nullptr;
     std::vector<Entry> openFiles;
 
-    HANDLE get(bool isPatch, uint32_t casIdx) noexcept {
+    HANDLE get(uint32_t tierIdx, uint32_t casIdx) {
+        if (tiers == nullptr || tierIdx >= tiers->size()) {
+            return INVALID_HANDLE_VALUE;
+        }
         for (auto& e : openFiles) {
-            if (e.isPatch == isPatch && e.casIdx == casIdx) {
+            if (e.tierIdx == tierIdx && e.casIdx == casIdx) {
                 return e.handle.h;
             }
         }
-        wchar_t rel[64]{};
-        std::swprintf(
-            rel, std::size(rel),
-            isPatch ? L"\\Update\\Patch\\Data\\cas_%02u.cas" : L"\\Data\\cas_%02u.cas",
-            casIdx);
-        const std::wstring fullPath = gameRoot + rel;
+        wchar_t rel[32]{};
+        std::swprintf(rel, std::size(rel), L"\\cas_%02u.cas", casIdx);
+        const std::wstring fullPath = (*tiers)[tierIdx].dataRoot + rel;
         ScopedHandle fh(CreateFileW(
             fullPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
@@ -796,189 +897,233 @@ struct CasFilePool {
             return INVALID_HANDLE_VALUE;
         }
         HANDLE rawH = fh.h;
-        openFiles.push_back({isPatch, casIdx, std::move(fh)});
+        openFiles.push_back({tierIdx, casIdx, std::move(fh)});
         return rawH;
     }
 };
 
 int LoadShippedLutsInternal() noexcept {
-    const ULONGLONG tStart = GetTickCount64();
-    const std::wstring gameRoot = GetGameRootDirectory();
-    if (gameRoot.empty()) {
-        ru::log::Error("PhotoModeLutLoader: failed to determine game root directory.");
-        return 0;
-    }
-
-    const std::wstring tocPath = gameRoot + L"\\Data\\Win32\\Levels\\HP2\\HP2.toc";
-    const std::wstring sbPath  = gameRoot + L"\\Data\\Win32\\Levels\\HP2\\HP2.sb";
-
-    std::vector<TocBundleEntry> bundles;
-    if (!ParseHp2TocBundles(tocPath, bundles)) {
-        ru::log::Error("PhotoModeLutLoader: failed to parse Data\\Win32\\Levels\\HP2\\HP2.toc.");
-        return 0;
-    }
-
-    ScopedHandle sbFile(CreateFileW(
-        sbPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
-    if (!sbFile.valid()) {
-        ru::log::Error("PhotoModeLutLoader: failed to open Data\\Win32\\Levels\\HP2\\HP2.sb.");
-        return 0;
-    }
-
-    std::array<PendingLutRecord, kShippedLutCount> records{};
-    std::vector<uint8_t> bundleBuf;
-    int bundlesFound = 0;
-
-    // Walk only ves_* / costal_* biome lighting bundles in HP2.sb (~44 of 337 bundles).
-    for (const TocBundleEntry& b : bundles) {
-        if (!ContainsIgnoreCaseAscii(b.id, "ves_") && !ContainsIgnoreCaseAscii(b.id, "costal_")) {
-            continue;
-        }
-        if (b.size == 0 || b.size > (4u * 1024u * 1024u)) {
-            continue;
-        }
-        if (!ReadFileSlice(sbFile.h, b.offset, static_cast<uint32_t>(b.size), bundleBuf)) {
-            continue;
-        }
-        InspectBundleDbObject(bundleBuf.data(), bundleBuf.size(), records);
-
-        bundlesFound = 0;
-        for (const auto& r : records) {
-            if (r.foundInBundle) ++bundlesFound;
-        }
-        if (bundlesFound == kShippedLutCount) {
-            break;
-        }
-    }
-
-    if (bundlesFound == 0) {
-        ru::log::Error("PhotoModeLutLoader: no shipped ves_* LUT entries found in HP2.sb.");
-        return 0;
-    }
-
-    // Load Update\Patch\Data\cas.cat (optional override) and Data\cas.cat.
-    std::vector<uint8_t> patchCatBytes;
-    const bool hasPatchCat = ReadEntireFile(gameRoot + L"\\Update\\Patch\\Data\\cas.cat", patchCatBytes);
-    std::vector<uint8_t> baseCatBytes;
-    if (!ReadEntireFile(gameRoot + L"\\Data\\cas.cat", baseCatBytes)) {
-        ru::log::Error("PhotoModeLutLoader: failed to read Data\\cas.cat.");
-        return 0;
-    }
-
-    // Pass 1: resolve TextureResource header SHA-1s (patch overrides base).
-    if (hasPatchCat) {
-        ResolveSha1sInCatalog(patchCatBytes, true, false, records);
-    }
-    ResolveSha1sInCatalog(baseCatBytes, false, false, records);
-
-    CasFilePool casPool{gameRoot, {}};
-    std::vector<uint8_t> casRaw;
-    std::vector<uint8_t> texHeader;
-
-    // Decompress each 128-byte Frostbite TextureResource header and extract chunk GUID (+0x1C..+0x2B).
-    for (int i = 0; i < kShippedLutCount; ++i) {
-        auto& r = records[static_cast<size_t>(i)];
-        if (!r.hasResCasLoc || r.resSize == 0 || r.resSize > (64u * 1024u)) {
-            continue;
-        }
-        HANDLE casH = casPool.get(r.resFromPatch, r.resCasIndex);
-        if (casH == INVALID_HANDLE_VALUE) {
-            continue;
-        }
-        if (!ReadFileSlice(casH, r.resOffset, r.resSize, casRaw)) {
-            continue;
-        }
-        if (!DecompressCasBlocks(casRaw.data(), casRaw.size(), texHeader, 4096u)) {
-            continue;
-        }
-        // Verified NFS14 TextureResource layout (128 bytes):
-        //   +0x04 u32 type      == 2 (TextureType_3d)
-        //   +0x08 u32 pixelFmt  == 11 (RGBA8)
-        //   +0x10 u16 width     == 32
-        //   +0x12 u16 height    == 32
-        //   +0x14 u16 depth     == 32
-        //   +0x1C u8[16] chunkId
-        //   +0x2C u32 mip0Size  == 131072 (32*32*32*4)
-        if (texHeader.size() < 0x30u) {
-            continue;
-        }
-        const uint32_t texType  = ReadLE32(texHeader.data() + 0x04);
-        const uint32_t pixelFmt = ReadLE32(texHeader.data() + 0x08);
-        const uint16_t width    = ReadLE16(texHeader.data() + 0x10);
-        const uint16_t height   = ReadLE16(texHeader.data() + 0x12);
-        const uint16_t depth    = ReadLE16(texHeader.data() + 0x14);
-        const uint32_t mip0Size = ReadLE32(texHeader.data() + 0x2C);
-        if (texType != 2u || pixelFmt != 11u ||
-            width != kLutDimension || height != kLutDimension || depth != kLutDimension ||
-            mip0Size != kLutByteSize) {
-            ru::log::Warn(
-                "PhotoModeLutLoader: unexpected TextureResource header for '%s' (type=%u fmt=%u %ux%ux%u mip0=%u).",
-                kShippedLuts[static_cast<size_t>(i)].displayName,
-                texType, pixelFmt, width, height, depth, mip0Size);
-            continue;
+    try {
+        const ULONGLONG tStart = GetTickCount64();
+        const std::wstring gameRoot = GetGameRootDirectory();
+        if (gameRoot.empty()) {
+            ru::log::Error("PhotoModeLutLoader: failed to determine game root directory.");
+            return 0;
         }
 
-        Guid chunkId{};
-        std::memcpy(chunkId.data(), texHeader.data() + 0x1C, 16);
-        for (const BundleChunkEntry& ce : r.bundleChunks) {
-            if (ce.id == chunkId) {
-                r.chunkSha1 = ce.sha1;
-                r.hasChunkSha1 = true;
+        // Priority order:
+        //   Tier 2 (optional): Frosty -dataPath <dir>
+        //   Tier 1 (optional): <gameRoot>\Update\Patch\Data
+        //   Tier 0 (base):     <gameRoot>\Data
+        std::vector<DataTier> tiers;
+        auto pushUniqueTier = [&](const std::wstring& dir) {
+            if (!DirectoryExistsW(dir)) {
+                return;
+            }
+            for (const auto& t : tiers) {
+                if (EqualsIgnoreCaseWide(t.dataRoot, dir)) {
+                    return;
+                }
+            }
+            tiers.push_back({dir, {}, false});
+        };
+
+        const std::wstring customDataPath = ResolveCustomDataPathArg(gameRoot);
+        if (!customDataPath.empty()) {
+            pushUniqueTier(customDataPath);
+        }
+        pushUniqueTier(gameRoot + L"\\Update\\Patch\\Data");
+        pushUniqueTier(gameRoot + L"\\Data");
+
+        if (tiers.empty()) {
+            ru::log::Error("PhotoModeLutLoader: no Data directories found under game root.");
+            return 0;
+        }
+
+        std::array<PendingLutRecord, kShippedLutCount> records{};
+        std::vector<TocBundleEntry> bundles;
+        std::vector<uint8_t> bundleBuf;
+        int bundlesFound = 0;
+
+        for (const DataTier& tier : tiers) {
+            const std::wstring tocPath = tier.dataRoot + L"\\Win32\\Levels\\HP2\\HP2.toc";
+            const std::wstring sbPath  = tier.dataRoot + L"\\Win32\\Levels\\HP2\\HP2.sb";
+            if (!ParseHp2TocBundles(tocPath, bundles)) {
+                continue;
+            }
+            ScopedHandle sbFile(CreateFileW(
+                sbPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+            if (!sbFile.valid()) {
+                continue;
+            }
+
+            // Walk only ves_* / costal_* biome lighting bundles (~44 of 337 bundles).
+            for (const TocBundleEntry& b : bundles) {
+                if (!ContainsIgnoreCaseAscii(b.id, "ves_") && !ContainsIgnoreCaseAscii(b.id, "costal_")) {
+                    continue;
+                }
+                if (b.size == 0 || b.size > (4u * 1024u * 1024u)) {
+                    continue;
+                }
+                if (!ReadFileSlice(sbFile.h, b.offset, static_cast<uint32_t>(b.size), bundleBuf)) {
+                    continue;
+                }
+                InspectBundleDbObject(bundleBuf.data(), bundleBuf.size(), records);
+
+                bundlesFound = 0;
+                for (const auto& r : records) {
+                    if (r.foundInBundle) ++bundlesFound;
+                }
+                if (bundlesFound == kShippedLutCount) {
+                    break;
+                }
+            }
+            if (bundlesFound == kShippedLutCount) {
                 break;
             }
         }
-    }
 
-    // Pass 2: resolve the 32x32x32 RGBA8 pixel chunk SHA-1s (patch overrides base).
-    if (hasPatchCat) {
-        ResolveSha1sInCatalog(patchCatBytes, true, true, records);
-    }
-    ResolveSha1sInCatalog(baseCatBytes, false, true, records);
-
-    // Allocate one contiguous 20 * 128 KB (~2.5 MB) immutable slab for all 20 shipped LUT cubes.
-    if (g_lutSlab == nullptr) {
-        g_lutSlab = static_cast<uint8_t*>(
-            VirtualAlloc(nullptr, static_cast<size_t>(kShippedLutCount) * kLutByteSize,
-                         MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
-        if (g_lutSlab == nullptr) {
-            ru::log::Error("PhotoModeLutLoader: VirtualAlloc failed for 2.5 MB LUT slab.");
+        if (bundlesFound == 0) {
+            ru::log::Error("PhotoModeLutLoader: no shipped ves_* LUT entries found in HP2.sb.");
             return 0;
         }
-    }
 
-    int loadedCount = 0;
-    std::vector<uint8_t> cubePixels;
-    for (int i = 0; i < kShippedLutCount; ++i) {
-        auto& r = records[static_cast<size_t>(i)];
-        if (!r.hasChunkCasLoc || r.chunkSize == 0 || r.chunkSize > (512u * 1024u)) {
-            continue;
+        // Load cas.cat across available tiers (highest priority first: -dataPath -> Update\Patch\Data -> Data).
+        bool anyCat = false;
+        for (DataTier& tier : tiers) {
+            tier.hasCat = ReadEntireFile(tier.dataRoot + L"\\cas.cat", tier.catBytes);
+            if (tier.hasCat) {
+                anyCat = true;
+            }
         }
-        HANDLE casH = casPool.get(r.chunkFromPatch, r.chunkCasIndex);
-        if (casH == INVALID_HANDLE_VALUE) {
-            continue;
+        if (!anyCat) {
+            ru::log::Error("PhotoModeLutLoader: failed to read cas.cat from any Data tier.");
+            return 0;
         }
-        if (!ReadFileSlice(casH, r.chunkOffset, r.chunkSize, casRaw)) {
-            continue;
-        }
-        if (!DecompressCasBlocks(casRaw.data(), casRaw.size(), cubePixels, kLutByteSize) ||
-            cubePixels.size() != kLutByteSize) {
-            ru::log::Warn(
-                "PhotoModeLutLoader: failed to decompress 128 KB LUT chunk for '%s' (got %zu bytes).",
-                kShippedLuts[static_cast<size_t>(i)].displayName, cubePixels.size());
-            continue;
-        }
-        uint8_t* dst = g_lutSlab + static_cast<size_t>(i) * kLutByteSize;
-        std::memcpy(dst, cubePixels.data(), kLutByteSize);
-        g_lutPixels[i].store(dst, std::memory_order_release);
-        ++loadedCount;
-    }
 
-    const ULONGLONG elapsedMs = GetTickCount64() - tStart;
-    ru::log::Info(
-        "PhotoModeLutLoader: loaded %d/%d native Redview County 32x32x32 RGBA8 3D LUTs in %llu ms.",
-        loadedCount, kShippedLutCount, static_cast<unsigned long long>(elapsedMs));
-    return loadedCount;
+        // Pass 1: resolve TextureResource header SHA-1s across tiers in priority order.
+        for (uint32_t ti = 0; ti < static_cast<uint32_t>(tiers.size()); ++ti) {
+            if (tiers[ti].hasCat) {
+                ResolveSha1sInCatalog(tiers[ti].catBytes, ti, false, records);
+            }
+        }
+
+        CasFilePool casPool{&tiers, {}};
+        std::vector<uint8_t> casRaw;
+        std::vector<uint8_t> texHeader;
+
+        // Decompress each 128-byte Frostbite TextureResource header and extract chunk GUID (+0x1C..+0x2B).
+        for (int i = 0; i < kShippedLutCount; ++i) {
+            auto& r = records[static_cast<size_t>(i)];
+            if (!r.hasResCasLoc || r.resSize == 0 || r.resSize > (64u * 1024u)) {
+                continue;
+            }
+            HANDLE casH = casPool.get(r.resTierIdx, r.resCasIndex);
+            if (casH == INVALID_HANDLE_VALUE) {
+                continue;
+            }
+            if (!ReadFileSlice(casH, r.resOffset, r.resSize, casRaw)) {
+                continue;
+            }
+            if (!DecompressCasBlocks(casRaw.data(), casRaw.size(), texHeader, 4096u)) {
+                continue;
+            }
+            // Verified NFS14 TextureResource layout (128 bytes):
+            //   +0x04 u32 type      == 2 (TextureType_3d)
+            //   +0x08 u32 pixelFmt  == 11 (RGBA8)
+            //   +0x10 u16 width     == 32
+            //   +0x12 u16 height    == 32
+            //   +0x14 u16 depth     == 32
+            //   +0x1C u8[16] chunkId
+            //   +0x2C u32 mip0Size  == 131072 (32*32*32*4)
+            if (texHeader.size() < 0x30u) {
+                continue;
+            }
+            const uint32_t texType  = ReadLE32(texHeader.data() + 0x04);
+            const uint32_t pixelFmt = ReadLE32(texHeader.data() + 0x08);
+            const uint16_t width    = ReadLE16(texHeader.data() + 0x10);
+            const uint16_t height   = ReadLE16(texHeader.data() + 0x12);
+            const uint16_t depth    = ReadLE16(texHeader.data() + 0x14);
+            const uint32_t mip0Size = ReadLE32(texHeader.data() + 0x2C);
+            if (texType != 2u || pixelFmt != 11u ||
+                width != kLutDimension || height != kLutDimension || depth != kLutDimension ||
+                mip0Size != kLutByteSize) {
+                ru::log::Warn(
+                    "PhotoModeLutLoader: unexpected TextureResource header for '%s' (type=%u fmt=%u %ux%ux%u mip0=%u).",
+                    kShippedLuts[static_cast<size_t>(i)].displayName,
+                    texType, pixelFmt, width, height, depth, mip0Size);
+                continue;
+            }
+
+            Guid chunkId{};
+            std::memcpy(chunkId.data(), texHeader.data() + 0x1C, 16);
+            for (const BundleChunkEntry& ce : r.bundleChunks) {
+                if (ce.id == chunkId) {
+                    r.chunkSha1 = ce.sha1;
+                    r.hasChunkSha1 = true;
+                    break;
+                }
+            }
+        }
+
+        // Pass 2: resolve the 32x32x32 RGBA8 pixel chunk SHA-1s across tiers in priority order.
+        for (uint32_t ti = 0; ti < static_cast<uint32_t>(tiers.size()); ++ti) {
+            if (tiers[ti].hasCat) {
+                ResolveSha1sInCatalog(tiers[ti].catBytes, ti, true, records);
+            }
+        }
+
+        // Allocate one contiguous 20 * 128 KB (~2.5 MB) immutable slab for all 20 shipped LUT cubes.
+        if (g_lutSlab == nullptr) {
+            g_lutSlab = static_cast<uint8_t*>(
+                VirtualAlloc(nullptr, static_cast<size_t>(kShippedLutCount) * kLutByteSize,
+                             MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+            if (g_lutSlab == nullptr) {
+                ru::log::Error("PhotoModeLutLoader: VirtualAlloc failed for 2.5 MB LUT slab.");
+                return 0;
+            }
+        }
+
+        int loadedCount = 0;
+        std::vector<uint8_t> cubePixels;
+        for (int i = 0; i < kShippedLutCount; ++i) {
+            auto& r = records[static_cast<size_t>(i)];
+            if (!r.hasChunkCasLoc || r.chunkSize == 0 || r.chunkSize > (512u * 1024u)) {
+                continue;
+            }
+            HANDLE casH = casPool.get(r.chunkTierIdx, r.chunkCasIndex);
+            if (casH == INVALID_HANDLE_VALUE) {
+                continue;
+            }
+            if (!ReadFileSlice(casH, r.chunkOffset, r.chunkSize, casRaw)) {
+                continue;
+            }
+            if (!DecompressCasBlocks(casRaw.data(), casRaw.size(), cubePixels, kLutByteSize) ||
+                cubePixels.size() != kLutByteSize) {
+                ru::log::Warn(
+                    "PhotoModeLutLoader: failed to decompress 128 KB LUT chunk for '%s' (got %zu bytes).",
+                    kShippedLuts[static_cast<size_t>(i)].displayName, cubePixels.size());
+                continue;
+            }
+            uint8_t* dst = g_lutSlab + static_cast<size_t>(i) * kLutByteSize;
+            std::memcpy(dst, cubePixels.data(), kLutByteSize);
+            g_lutPixels[i].store(dst, std::memory_order_release);
+            ++loadedCount;
+        }
+
+        const ULONGLONG elapsedMs = GetTickCount64() - tStart;
+        ru::log::Info(
+            "PhotoModeLutLoader: loaded %d/%d native Redview County 32x32x32 RGBA8 3D LUTs in %llu ms.",
+            loadedCount, kShippedLutCount, static_cast<unsigned long long>(elapsedMs));
+        return loadedCount;
+    } catch (const std::exception& e) {
+        ru::log::Error("PhotoModeLutLoader: exception while loading shipped LUTs: %s.", e.what());
+        return 0;
+    } catch (...) {
+        ru::log::Error("PhotoModeLutLoader: unknown exception while loading shipped LUTs.");
+        return 0;
+    }
 }
 
 } // namespace

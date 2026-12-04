@@ -3361,7 +3361,7 @@ void ApplyLiveVisualsToEntities(
         {"ID_CONTROL_ID_BUTTON_MODIFIER",    28.0f, 28.0f, "btn_PC_Tab",    48.0f, 26.0f, "X",     "TAB",   48.0f, drawerOpen ? "Close Effects" : "Effects", drawerOpen ? 132.0f : 76.0f, true},
         {"ID_CONTROL_ID_BUTTON_LEFT_CLICK",  30.0f, 30.0f, nullptr,        0.0f,  0.0f, "LS",    "",      30.0f, "Focus",          64.0f, vm.usingController && !vm.autoFocus},
         {"ID_CONTROL_ID_BUTTON_RIGHT_CLICK", 30.0f, 30.0f, nullptr,        0.0f,  0.0f, "RS",    "C",     30.0f, "Orbit / Free",  120.0f, true},
-        {"ID_CONTROL_ID_BUTTON_START",       32.0f, 24.0f, nullptr,        0.0f,  0.0f, "START", "P",     30.0f, "Pause",          68.0f, showPause},
+        {"ID_CONTROL_ID_BUTTON_START",       32.0f, 24.0f, nullptr,        0.0f,  0.0f, "START", "P",     vm.usingController ? 62.0f : 30.0f, "Pause", 68.0f, showPause},
         {"ID_CONTROL_ID_BUTTON_TERTIARY",    28.0f, 28.0f, nullptr,        0.0f,  0.0f, "Y",     "V",     30.0f, "Hide UI",        78.0f, true},
         {"ID_CONTROL_ID_BUTTON_PRIMARY",     28.0f, 28.0f, "btn_PC_Space",  62.0f, 26.0f, "A",     "SPACE", 62.0f, "Snapshot",       96.0f, true},
     };
@@ -3519,11 +3519,39 @@ void PatchDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
     void* staticTitleFont    = g_cachedFrontEndTitleFont;
     void* staticSubtitleFont = g_cachedFrontEndSubtitleFont;
     ReleaseSRWLockShared(&g_blueprintLock);
+    auto isCachedFontLive = [](void* fontPtr, const char* expectedSubstr) noexcept -> bool {
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(fontPtr);
+        if (!IsPlausibleAddr(addr)) {
+            return false;
+        }
+        uintptr_t vtbl = 0;
+        const char* fontName = nullptr;
+        return SafeReadPtr(addr, vtbl) && IsPlausibleAddr(vtbl) &&
+               SafeReadCStr(addr + 0x10, fontName) && fontName &&
+               ContainsIgnoreCase(fontName, expectedSubstr);
+    };
+
     if (staticTitleFont) {
-        ConsiderHarvestedFont(staticTitleFont, "FrontEndTitle", res);
+        if (isCachedFontLive(staticTitleFont, "FrontEndTitle")) {
+            ConsiderHarvestedFont(staticTitleFont, "FrontEndTitle", res);
+        } else {
+            AcquireSRWLockExclusive(&g_blueprintLock);
+            if (g_cachedFrontEndTitleFont == staticTitleFont) {
+                g_cachedFrontEndTitleFont = nullptr;
+            }
+            ReleaseSRWLockExclusive(&g_blueprintLock);
+        }
     }
     if (staticSubtitleFont) {
-        ConsiderHarvestedFont(staticSubtitleFont, "FrontEndSubtitle", res);
+        if (isCachedFontLive(staticSubtitleFont, "FrontEndSubtitle")) {
+            ConsiderHarvestedFont(staticSubtitleFont, "FrontEndSubtitle", res);
+        } else {
+            AcquireSRWLockExclusive(&g_blueprintLock);
+            if (g_cachedFrontEndSubtitleFont == staticSubtitleFont) {
+                g_cachedFrontEndSubtitleFont = nullptr;
+            }
+            ReleaseSRWLockExclusive(&g_blueprintLock);
+        }
     }
 
     std::unordered_set<uintptr_t> visited;
@@ -3783,6 +3811,12 @@ void __fastcall Hooked_ScreenRenderEntityRender(void* self) {
     }
 
     if (isPhotoScreen) {
+        uintptr_t mScreen = 0;
+        if (!SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x40, mScreen) || !IsPlausibleAddr(mScreen)) {
+            g_screenRenderHook->call<void>(self);
+            return;
+        }
+
         g_photoModeScreenEntity.store(self, std::memory_order_release);
 
         uintptr_t selfData = 0;
