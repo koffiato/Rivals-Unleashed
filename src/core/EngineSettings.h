@@ -28,6 +28,11 @@ double GetPrimaryDisplayRefreshHz();
 // Immediately synchronizes all managed Frostbite settings containers and resets Present throttle.
 void RequestImmediateSettingsSync();
 
+// Sets or clears a temporary ResolutionScale override (e.g. for Photo Mode shutter capture up to 2.00f).
+// Values <= 0.0f clear the override and restore user config + WorldRenderSettings resample state.
+void SetTemporaryResolutionScaleOverride(float scale) noexcept;
+float GetTemporaryResolutionScaleOverride() noexcept;
+
 // Marks that a 30 Hz gameplay vehicle simulation tick occurred, distinguishing live gameplay from loading screens.
 void NotifyGameplaySimTick() noexcept;
 bool IsGameplaySimActive() noexcept;

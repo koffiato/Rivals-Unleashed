@@ -317,6 +317,7 @@ struct ViewContinuityState {
     uint32_t lastWidth = 0;
     uint32_t lastHeight = 0;
     uint32_t lastFrameCount = 0;
+    bool lastWasCameraCut = true;
     bool hasPrevFrame = false;
 };
 
@@ -726,7 +727,9 @@ bool ExecuteCustomTemporalReprojectionSeh(
     void* ppDrawCtx,
     void* currTex,
     void* prevTex,
-    const PendingT2xFrame& frame) noexcept {
+    const PendingT2xFrame& frame,
+    bool& outEffectiveCameraCut) noexcept {
+    outEffectiveCameraCut = true;
     if (!ppDrawCtx || !currTex || !prevTex || !frame.depthTexture) {
         return false;
     }
@@ -834,7 +837,9 @@ bool ExecuteCustomTemporalReprojectionSeh(
             cb.rcpFrame[1]    = 1.0f / static_cast<float>(frame.height);
             cb.frameSize[0]   = static_cast<float>(frame.width);
             cb.frameSize[1]   = static_cast<float>(frame.height);
-            cb.isCameraCut    = (frame.isCameraCut || deviceChanged) ? 1.0f : 0.0f;
+            const bool effectiveCut = (frame.isCameraCut || deviceChanged);
+            outEffectiveCameraCut = effectiveCut;
+            cb.isCameraCut    = effectiveCut ? 1.0f : 0.0f;
             cb.reversedZ      = frame.reversedZ ? 1.0f : 0.0f;
             cb.maxBlendWeight = 0.50f;
             cb.reserved       = 0.0f;
@@ -924,13 +929,15 @@ void __fastcall Hooked_DrawSmaaTemporalReprojection(
     g_pendingFrame.valid = false; // consume one-shot per drawView
     ReleaseSRWLockExclusive(&g_frameLock);
 
-    if (frame.valid && ExecuteCustomTemporalReprojectionSeh(ppDrawCtx, currTex, prevTex, frame)) {
+    bool effectiveCameraCut = true;
+    if (frame.valid && ExecuteCustomTemporalReprojectionSeh(ppDrawCtx, currTex, prevTex, frame, effectiveCameraCut)) {
         const uint32_t slot = (frame.viewIndex < kMaxViewContinuitySlots) ? frame.viewIndex : 0U;
         AcquireSRWLockExclusive(&g_frameLock);
-        g_viewContinuity[slot].lastWidth      = frame.width;
-        g_viewContinuity[slot].lastHeight     = frame.height;
-        g_viewContinuity[slot].lastFrameCount = frame.frameCount;
-        g_viewContinuity[slot].hasPrevFrame   = true;
+        g_viewContinuity[slot].lastWidth        = frame.width;
+        g_viewContinuity[slot].lastHeight       = frame.height;
+        g_viewContinuity[slot].lastFrameCount   = frame.frameCount;
+        g_viewContinuity[slot].lastWasCameraCut = effectiveCameraCut;
+        g_viewContinuity[slot].hasPrevFrame     = true;
         ReleaseSRWLockExclusive(&g_frameLock);
         return;
     }
@@ -1036,6 +1043,23 @@ void InstallSmaaT2xFix() {
     log::Info("SmaaT2xFix: armed view-capture mid-hook @ 0x%llX and temporal reprojection hook @ 0x%llX.",
               static_cast<unsigned long long>(kAddrWorldRendererSmaaT2xHook),
               static_cast<unsigned long long>(kAddrDrawSmaaTemporalReprojection));
+}
+
+SmaaT2xViewStatus GetSmaaT2xLastViewStatus(uint32_t viewIndex) noexcept {
+    SmaaT2xViewStatus out{};
+    if (viewIndex >= kMaxViewContinuitySlots) {
+        return out;
+    }
+
+    AcquireSRWLockShared(&g_frameLock);
+    const ViewContinuityState& slot = g_viewContinuity[viewIndex];
+    out.width        = slot.lastWidth;
+    out.height       = slot.lastHeight;
+    out.frameCount   = slot.lastFrameCount;
+    out.wasCameraCut = slot.hasPrevFrame ? slot.lastWasCameraCut : true;
+    out.active       = slot.hasPrevFrame;
+    ReleaseSRWLockShared(&g_frameLock);
+    return out;
 }
 
 void ShutdownSmaaT2xFix() {

@@ -6,6 +6,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "frostbite/Types.h"
+#include "photomode/PhotoMode.h"
 
 #include <d3d11.h>
 #include <windows.h>
@@ -57,6 +58,7 @@ constexpr uintptr_t kClassInfoDxDisplaySettings        = 0x141F8A060ULL;
 constexpr uintptr_t kClassInfoTerrainStreamingSettings = 0x141F90E30ULL;
 constexpr uintptr_t kClassInfoVisualTerrainSettings    = 0x141F92350ULL;
 constexpr uintptr_t kClassInfoWorldRenderSettings      = 0x141F9BBC0ULL;
+constexpr uintptr_t kGameRenderSettingsGlobalPtr       = 0x141A4A8E0ULL;
 constexpr uintptr_t kWorldRenderSettingsGlobalPtr      = 0x141D04600ULL;
 constexpr uintptr_t kPrimaryWindowHwndGlobalPtr        = 0x1419F6108ULL;
 
@@ -413,6 +415,11 @@ std::atomic<int64_t> g_nextRefreshQpc{0};
 std::atomic<int64_t> g_lastGameplaySimQpc{0};
 std::atomic<bool> g_simulationPaused{false};
 std::atomic<uintptr_t> g_targetWindowHwnd{0};
+std::atomic<float> g_tempResolutionScaleOverride{0.0f};
+std::atomic<bool> g_pendingResampleRestore{false};
+bool g_savedResampleValid   = false;
+uint8_t g_savedResampleEnable = 0u;
+int32_t g_savedResampleMode   = 2;
 SRWLOCK g_refreshRateCacheLock = SRWLOCK_INIT;
 HMONITOR g_cachedRefreshMonitor = nullptr;
 double g_cachedRefreshRateHz    = 0.0;
@@ -1684,14 +1691,21 @@ void ApplySettingsToContainer(
     }
 
     if (typeInfo == g_settingsMeta.ciGameRenderSettings) {
-        const float desiredScale = std::clamp(static_cast<float>(cfg.resolutionScale) / 100.0f, 0.50f, 1.50f);
+        const float tempOverride = g_tempResolutionScaleOverride.load(std::memory_order_acquire);
+        const bool isTempOverride = std::isfinite(tempOverride) && tempOverride > 0.0f;
+        const float desiredScale = isTempOverride
+            ? std::clamp(tempOverride, 0.50f, 2.00f)
+            : std::clamp(static_cast<float>(cfg.resolutionScale) / 100.0f, 0.50f, 1.50f);
         AcquireSRWLockExclusive(&g_settingsSyncLock);
         if (g_settingsMeta.offResolutionScale != 0) {
             auto* scalePtr = reinterpret_cast<float*>(bytes + g_settingsMeta.offResolutionScale);
             if (!std::isfinite(*scalePtr) || std::fabs(*scalePtr - desiredScale) > 0.001f) {
                 const float prevScale = *scalePtr;
                 *scalePtr = desiredScale;
-                log::Info("SettingsManager: set GameRenderSettings.ResolutionScale: %.2f -> %.2f", prevScale, desiredScale);
+                log::Info("SettingsManager: set GameRenderSettings.ResolutionScale: %.2f -> %.2f%s",
+                          prevScale,
+                          desiredScale,
+                          isTempOverride ? " (temporary override)" : "");
             }
         }
         if (g_settingsMeta.offRenderFullscreen != 0) {
@@ -1722,6 +1736,14 @@ void ApplySettingsToContainer(
 
     if (typeInfo == g_settingsMeta.ciWorldRenderSettings) {
         const int32_t desiredAa = std::clamp(static_cast<int32_t>(cfg.antiAliasing), 0, 5);
+        const float tempOverride = g_tempResolutionScaleOverride.load(std::memory_order_acquire);
+        const bool isTempOverride = std::isfinite(tempOverride) && tempOverride > 0.0f;
+        const float desiredScale = isTempOverride
+            ? std::clamp(tempOverride, 0.50f, 2.00f)
+            : std::clamp(static_cast<float>(cfg.resolutionScale) / 100.0f, 0.50f, 1.50f);
+        const bool needResample = isTempOverride
+            ? (std::fabs(desiredScale - 1.0f) > 0.001f)
+            : (cfg.resolutionScale != 100);
         AcquireSRWLockExclusive(&g_settingsSyncLock);
         if (g_settingsMeta.offPostProcessAaMode != 0) {
             auto* aaPtr = reinterpret_cast<int32_t*>(bytes + g_settingsMeta.offPostProcessAaMode);
@@ -1731,7 +1753,16 @@ void ApplySettingsToContainer(
                 log::Info("SettingsManager: set WorldRenderSettings.PostProcessAntialiasingMode: %d -> %d", prevAa, desiredAa);
             }
         }
-        if (cfg.resolutionScale != 100) {
+        if (needResample) {
+            if (isTempOverride && !g_savedResampleValid) {
+                if (g_settingsMeta.offRenderScaleResampleEnable != 0) {
+                    g_savedResampleEnable = *reinterpret_cast<const uint8_t*>(bytes + g_settingsMeta.offRenderScaleResampleEnable);
+                }
+                if (g_settingsMeta.offRenderScaleResampleMode != 0) {
+                    g_savedResampleMode = *reinterpret_cast<const int32_t*>(bytes + g_settingsMeta.offRenderScaleResampleMode);
+                }
+                g_savedResampleValid = true;
+            }
             if (g_settingsMeta.offRenderScaleResampleEnable != 0) {
                 auto* enPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offRenderScaleResampleEnable);
                 if (*enPtr != 1u) {
@@ -1744,6 +1775,13 @@ void ApplySettingsToContainer(
                 if (*modePtr != 2 && *modePtr != 3) {
                     *modePtr = 2;
                 }
+            }
+        } else if (!isTempOverride && g_pendingResampleRestore.load(std::memory_order_acquire) && g_savedResampleValid) {
+            if (g_settingsMeta.offRenderScaleResampleEnable != 0) {
+                *reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offRenderScaleResampleEnable) = g_savedResampleEnable;
+            }
+            if (g_settingsMeta.offRenderScaleResampleMode != 0) {
+                *reinterpret_cast<int32_t*>(bytes + g_settingsMeta.offRenderScaleResampleMode) = g_savedResampleMode;
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
@@ -1817,6 +1855,7 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
         g_settingsMeta.ciTerrainStreamingSettings,
     };
 
+    uintptr_t syncedGameRenderAddr  = 0;
     uintptr_t syncedWorldRenderAddr = 0;
     for (const fb::ClassInfo* ci : targets) {
         if (!ci) {
@@ -1828,8 +1867,32 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
         if (ValidateSettingsContainerSeh(contAddr, ci->getSize(), contVft) &&
             mem::IsRangeWithin(contVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
             ApplySettingsToContainer(ci, container, forceDisplayRequery, enforceFullscreenFlags);
-            if (ci == g_settingsMeta.ciWorldRenderSettings) {
+            if (ci == g_settingsMeta.ciGameRenderSettings) {
+                syncedGameRenderAddr = contAddr;
+            } else if (ci == g_settingsMeta.ciWorldRenderSettings) {
                 syncedWorldRenderAddr = contAddr;
+            }
+        }
+    }
+
+    // Also synchronize *0x141A4A8E0 directly if GameRenderer holds a cached GameRenderSettings*
+    // distinct from SettingsManager's container pointer.
+    if (g_settingsMeta.ciGameRenderSettings != nullptr) {
+        uintptr_t globalGrs = 0;
+        __try {
+            globalGrs = *reinterpret_cast<const uintptr_t*>(kGameRenderSettingsGlobalPtr);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            globalGrs = 0;
+        }
+        if (globalGrs != 0 && globalGrs != syncedGameRenderAddr) {
+            uintptr_t grsVft = 0;
+            if (ValidateSettingsContainerSeh(globalGrs, g_settingsMeta.ciGameRenderSettings->getSize(), grsVft) &&
+                mem::IsRangeWithin(grsVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
+                ApplySettingsToContainer(
+                    g_settingsMeta.ciGameRenderSettings,
+                    reinterpret_cast<void*>(globalGrs),
+                    forceDisplayRequery,
+                    enforceFullscreenFlags);
             }
         }
     }
@@ -1854,6 +1917,102 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
                     enforceFullscreenFlags);
             }
         }
+    }
+
+    if (g_pendingResampleRestore.load(std::memory_order_acquire)) {
+        AcquireSRWLockExclusive(&g_settingsSyncLock);
+        const float activeTemp = g_tempResolutionScaleOverride.load(std::memory_order_acquire);
+        if (!std::isfinite(activeTemp) || activeTemp <= 0.0f) {
+            g_pendingResampleRestore.store(false, std::memory_order_release);
+            g_savedResampleValid = false;
+        }
+        ReleaseSRWLockExclusive(&g_settingsSyncLock);
+    }
+}
+
+void SyncResolutionScaleContainersOnly() {
+    uintptr_t settingsMgr = 0;
+    if (!ReadSettingsManagerPtrSeh(settingsMgr)) {
+        return;
+    }
+
+    EnsureSettingsMetadataResolved();
+    if (!g_metadataValid.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    uintptr_t syncedGameRenderAddr  = 0;
+    uintptr_t syncedWorldRenderAddr = 0;
+    const fb::ClassInfo* const targets[] = {
+        g_settingsMeta.ciGameRenderSettings,
+        g_settingsMeta.ciWorldRenderSettings,
+    };
+    for (const fb::ClassInfo* ci : targets) {
+        if (!ci) {
+            continue;
+        }
+        void* container = QuerySettingsContainerSeh(settingsMgr, ci);
+        const auto contAddr = reinterpret_cast<uintptr_t>(container);
+        uintptr_t contVft = 0;
+        if (ValidateSettingsContainerSeh(contAddr, ci->getSize(), contVft) &&
+            mem::IsRangeWithin(contVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
+            ApplySettingsToContainer(ci, container, false, false);
+            if (ci == g_settingsMeta.ciGameRenderSettings) {
+                syncedGameRenderAddr = contAddr;
+            } else if (ci == g_settingsMeta.ciWorldRenderSettings) {
+                syncedWorldRenderAddr = contAddr;
+            }
+        }
+    }
+
+    if (g_settingsMeta.ciGameRenderSettings != nullptr) {
+        uintptr_t globalGrs = 0;
+        __try {
+            globalGrs = *reinterpret_cast<const uintptr_t*>(kGameRenderSettingsGlobalPtr);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            globalGrs = 0;
+        }
+        if (globalGrs != 0 && globalGrs != syncedGameRenderAddr) {
+            uintptr_t grsVft = 0;
+            if (ValidateSettingsContainerSeh(globalGrs, g_settingsMeta.ciGameRenderSettings->getSize(), grsVft) &&
+                mem::IsRangeWithin(grsVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
+                ApplySettingsToContainer(
+                    g_settingsMeta.ciGameRenderSettings,
+                    reinterpret_cast<void*>(globalGrs),
+                    false,
+                    false);
+            }
+        }
+    }
+
+    if (g_settingsMeta.ciWorldRenderSettings != nullptr) {
+        uintptr_t globalWrs = 0;
+        __try {
+            globalWrs = *reinterpret_cast<const uintptr_t*>(kWorldRenderSettingsGlobalPtr);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            globalWrs = 0;
+        }
+        if (globalWrs != 0 && globalWrs != syncedWorldRenderAddr) {
+            uintptr_t wrsVft = 0;
+            if (ValidateSettingsContainerSeh(globalWrs, g_settingsMeta.ciWorldRenderSettings->getSize(), wrsVft) &&
+                mem::IsRangeWithin(wrsVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
+                ApplySettingsToContainer(
+                    g_settingsMeta.ciWorldRenderSettings,
+                    reinterpret_cast<void*>(globalWrs),
+                    false,
+                    false);
+            }
+        }
+    }
+
+    if (g_pendingResampleRestore.load(std::memory_order_acquire)) {
+        AcquireSRWLockExclusive(&g_settingsSyncLock);
+        const float activeTemp = g_tempResolutionScaleOverride.load(std::memory_order_acquire);
+        if (!std::isfinite(activeTemp) || activeTemp <= 0.0f) {
+            g_pendingResampleRestore.store(false, std::memory_order_release);
+            g_savedResampleValid = false;
+        }
+        ReleaseSRWLockExclusive(&g_settingsSyncLock);
     }
 }
 
@@ -3511,6 +3670,10 @@ void __fastcall Hooked_RacingFeaturesDrawArOverlays(
     void* depthTexture) {
     ActiveArOverlayHookGuard activeGuard;
 
+    if (ru::photomode::IsPhotoModeActive()) {
+        return;
+    }
+
     // Step 1: Keep [RacingFeatures+0x50] synchronized with the output viewport on renderCtx.
     SyncRacingFeaturesOverlayViewportSeh(self, renderCtx);
 
@@ -3730,6 +3893,32 @@ void RequestImmediateSettingsSync() {
     ForceRefreshEngineSettings(nullptr);
 }
 
+void SetTemporaryResolutionScaleOverride(float scale) noexcept {
+    const bool clearing = (!std::isfinite(scale) || scale <= 0.0f);
+    const float nextVal = clearing ? 0.0f : std::clamp(scale, 0.50f, 2.00f);
+    const float prevVal = g_tempResolutionScaleOverride.exchange(nextVal, std::memory_order_acq_rel);
+
+    if (clearing) {
+        if (prevVal > 0.0f) {
+            g_pendingResampleRestore.store(true, std::memory_order_release);
+        }
+    } else {
+        g_pendingResampleRestore.store(false, std::memory_order_release);
+    }
+
+    g_nextRefreshQpc.store(0, std::memory_order_release);
+    if (g_settingsSyncInstalled.load(std::memory_order_acquire)) {
+        try {
+            SyncResolutionScaleContainersOnly();
+        } catch (...) {
+        }
+    }
+}
+
+float GetTemporaryResolutionScaleOverride() noexcept {
+    return g_tempResolutionScaleOverride.load(std::memory_order_acquire);
+}
+
 void NotifyGameplaySimTick() noexcept {
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
@@ -3781,6 +3970,11 @@ float GetSmoothedFrameDelta() {
 
 void ShutdownEngineSettings() {
     g_shuttingDownEngineSettings.store(true, std::memory_order_release);
+    g_tempResolutionScaleOverride.store(0.0f, std::memory_order_release);
+    g_pendingResampleRestore.store(false, std::memory_order_release);
+    AcquireSRWLockExclusive(&g_settingsSyncLock);
+    g_savedResampleValid = false;
+    ReleaseSRWLockExclusive(&g_settingsSyncLock);
 
     auto* arTarget = reinterpret_cast<LPVOID>(kAddrRacingFeaturesDrawArOverlays);
     if (g_origRacingFeaturesDrawArOverlays) {
