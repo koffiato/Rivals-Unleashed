@@ -46,12 +46,11 @@ struct PhotoModeUiViewModel {
 
     // Master visibility & mode flags
     bool active              = false;
-    bool hideUi              = false; // Hides Reticle, Drawer, Controls & Prompt Bar (keeps active Guide visible)
+    bool hideUi              = false; // Hides Reticle, Drawer & Prompt Bar (keeps active Guide visible)
     bool hideAllForCapture   = false; // Hides everything including Guides & Toast during Shutter Capture
     bool showEffectsDrawer   = true;
-    bool showControlsOverlay = false;
     bool isCopFaction        = false; // False = Racer Red accent, True = Cop Cyan accent
-    bool usingController     = false; // Adapts Controls Overlay & Prompt Bar glyphs/labels
+    bool usingController     = false; // Adapts Paginator & Prompt Bar glyphs/labels
     int  controllerButtonMode = 0;    // 0 = L3, 1 = R3 (NFS 2015), 2 = Off
 
     // Simulation & camera state badges
