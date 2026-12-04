@@ -14,7 +14,7 @@ struct DiaphragmDofPhotoParams {
     float focalLengthMm = 35.0f; // 35mm full-frame equivalent focal length (14..200 mm)
     float fStop         = 5.6f;  // Physical aperture N (1.4..22.0)
     float focusDistM    = 6.0f;  // Focus plane distance in meters (0.3..500 m)
-    bool  captureBoost  = false; // True on Photo Mode PNG capture frames (5-ring 106-tap gather)
+    bool  captureBoost  = false; // True on Photo Mode PNG capture frames (6-ring 148-tap gather)
 };
 
 // Installs the PostProcessSystem::drawSpriteDof (0x1405CB8F0) hook replacing stock SpriteDof

@@ -45,8 +45,9 @@ constexpr uintptr_t kOffParamsLinearDepthTex = 0x00ULL; // Dx11Texture* (already
 constexpr uintptr_t kOffParamsSrcHdrTex      = 0x08ULL; // Dx11Texture* (pre-tonemap linear HDR color)
 constexpr uintptr_t kOffParamsDstHdrRt       = 0x18ULL; // Dx11RenderTarget* (ping-pong linear HDR output)
 constexpr uintptr_t kOffParamsDofState       = 0x20ULL; // const DofComponentState*
-constexpr uintptr_t kOffParamsPpView         = 0x30ULL; // PostProcessView* (+0x14 width, +0x18 height)
-constexpr uintptr_t kOffParamsDofIsSprite    = 0x38ULL; // uint8_t (DofMethod == Sprite)
+constexpr uintptr_t kOffParamsPpView            = 0x30ULL; // PostProcessView* (+0x14 width, +0x18 height)
+constexpr uintptr_t kOffParamsDofIsSprite       = 0x38ULL; // uint8_t (DofMethod == Sprite)
+constexpr uintptr_t kOffParamsVignetteEdgeBlur  = 0x39ULL; // uint8_t (Edge vignette blur active)
 
 // Verified PostProcessSystem / PostProcessView / Dx11RenderContext / Dx11Texture / Dx11RenderTarget offsets:
 constexpr uintptr_t kOffPpsGpps              = 0x08ULL; // GlobalPostProcessSettings*
@@ -383,8 +384,8 @@ PyramidDownOut PS_DownsamplePyramid(VSOut inp)
 )HLSL" R"HLSL(
 // ----------------------------------------------------------------------------
 // Pass 2A & 2B: Separable Tile-Max Near CoC Dilation (W/8 x H/8, R16_FLOAT)
-// Dilates max Near radius across +/- 64 full-res px so foreground bokeh cleanly
-// spreads OVER the crisp in-focus car silhouette even at 4K f/1.4!
+// Dilates max Near radius across +/- 80 full-res px via true unblended GatherRed
+// so foreground bokeh cleanly spreads OVER sharp car silhouettes even at 4K f/1.4!
 // ----------------------------------------------------------------------------
 float PS_TileMaxH(VSOut inp) : SV_Target0
 {
@@ -393,15 +394,19 @@ float PS_TileMaxH(VSOut inp) : SV_Target0
     float2 subOff = gRcpHalfSize;
 
     [unroll]
-    for (int i = -8; i <= 8; ++i)
+    for (int i = -10; i <= 10; ++i)
     {
         float2 c = inp.uv + stepX * float(i);
-        // 4 bilinear taps at +/-1 half-res texel cover all 16 texels of each 4x4 half-res tile
-        float n0 = gHalfCoc.SampleLevel(gLinearClamp, c + float2(-subOff.x, -subOff.y), 0).r;
-        float n1 = gHalfCoc.SampleLevel(gLinearClamp, c + float2( subOff.x, -subOff.y), 0).r;
-        float n2 = gHalfCoc.SampleLevel(gLinearClamp, c + float2(-subOff.x,  subOff.y), 0).r;
-        float n3 = gHalfCoc.SampleLevel(gLinearClamp, c + float2( subOff.x,  subOff.y), 0).r;
-        maxNear = max(maxNear, max(max(n0, n1), max(n2, n3)));
+        // GatherRed returns exact 2x2 unblended .r values -> 4 calls cover the full 4x4 half-res tile.
+        float4 g0 = gHalfCoc.GatherRed(gPointClamp, c + float2(-subOff.x, -subOff.y));
+        float4 g1 = gHalfCoc.GatherRed(gPointClamp, c + float2( subOff.x, -subOff.y));
+        float4 g2 = gHalfCoc.GatherRed(gPointClamp, c + float2(-subOff.x,  subOff.y));
+        float4 g3 = gHalfCoc.GatherRed(gPointClamp, c + float2( subOff.x,  subOff.y));
+        float  m0 = max(max(g0.x, g0.y), max(g0.z, g0.w));
+        float  m1 = max(max(g1.x, g1.y), max(g1.z, g1.w));
+        float  m2 = max(max(g2.x, g2.y), max(g2.z, g2.w));
+        float  m3 = max(max(g3.x, g3.y), max(g3.z, g3.w));
+        maxNear = max(maxNear, max(max(m0, m1), max(m2, m3)));
     }
     return maxNear;
 }
@@ -412,7 +417,7 @@ float PS_TileMaxV(VSOut inp) : SV_Target0
     float2 stepY = float2(0.0, gRcpTileSize.y);
 
     [unroll]
-    for (int i = -8; i <= 8; ++i)
+    for (int i = -10; i <= 10; ++i)
     {
         float n = gNearTileMax.SampleLevel(gPointClamp, inp.uv + stepY * float(i), 0).r;
         maxNear = max(maxNear, n);
@@ -482,22 +487,25 @@ GatherOut PS_DiaphragmGather(VSOut inp)
             }
 
             float2 suv = inp.uv + off * uvScale;
-            float4 s   = gHalfFar.SampleLevel(gLinearClamp, suv, farLod);
-            float  sR  = s.a;
-
-            // Strict bleed-free Far occlusion that preserves all 7 sharp polygon vertices:
-            //   - In-focus / near samples have sR == 0 -> weight 0 (sharp car NEVER bleeds into background!)
-            //   - Same-depth and farther samples reach cleanly all the way to the 7 heptagon corners!
-            if (sR > 0.10)
+            float4 sp  = gHalfFar.SampleLevel(gPointClamp, suv, farLod);
+            if (sp.a > 0.10)
             {
-                float tapDistPx = length(off) * centerFarR;
-                float reach     = smoothstep(tapDistPx - 1.5, tapDistPx - 0.1, sR + 0.75);
-                float depthGate = saturate(sR / max(centerFarR * 0.65, 0.25));
-                // Specular bokeh highlight prominence (cancels out identically on uniform sky/road!)
-                float luma      = dot(s.rgb, float3(0.2126, 0.7152, 0.0722));
-                float hlBoost   = 1.0 + smoothstep(0.35, 4.0, luma) * gBokehHighlightPop;
-                float w         = k.z * ceMask * reach * depthGate * hlBoost;
-                farAcc += float4(s.rgb * w, w);
+                float4 s   = gHalfFar.SampleLevel(gLinearClamp, suv, farLod);
+                float  sR  = s.a;
+                if (sR > 0.10)
+                {
+                    float covFrac   = saturate(sR / sp.a);
+                    float effR      = sp.a;
+                    float tapDistPx = length(off) * centerFarR;
+                    float reach     = smoothstep(tapDistPx - 1.5, tapDistPx - 0.1, effR + 0.75);
+                    float depthGate = saturate(effR / max(centerFarR * 0.65, 0.25));
+                    // Specular bokeh highlight prominence (cancels out identically on uniform sky/road!)
+                    float3 normRgb  = s.rgb / max(covFrac, 0.15);
+                    float luma      = dot(normRgb, float3(0.2126, 0.7152, 0.0722));
+                    float hlBoost   = 1.0 + smoothstep(0.35, 4.0, luma) * gBokehHighlightPop;
+                    float w         = k.z * ceMask * reach * depthGate * hlBoost;
+                    farAcc += float4(s.rgb * w, w * covFrac);
+                }
             }
         }
 
@@ -743,7 +751,7 @@ int                       g_cachedKernelRings = -1;
 int                       g_cachedTapCount    = 0;
 float                     g_cachedCatsEye     = 0.0f;
 
-FnDrawSpriteDof           g_origDrawSpriteDof = nullptr;
+std::atomic<FnDrawSpriteDof> g_origDrawSpriteDof{nullptr};
 std::atomic<bool>         g_installed{false};
 std::atomic<bool>         g_shuttingDown{false};
 std::atomic<uint32_t>     g_activeHookCalls{0};
@@ -876,9 +884,10 @@ int Build7BladeCinemaKernel(float fStop, int ringCount, DofKernelCB& outCb, floa
         evalWeights(u, wf, wn);
 
         for (int k = 0; k < tapsInRing && idx < static_cast<int>(kMaxKernelTaps); ++k) {
-            const float theta = (2.0f * kPi * static_cast<float>(k)) / static_cast<float>(tapsInRing);
-            // Exact polar 7-blade polygon radius at angle (theta + kRot)
-            float a = std::fmod(theta + kRot, kSector);
+            const float localTheta = (2.0f * kPi * static_cast<float>(k)) / static_cast<float>(tapsInRing);
+            const float theta      = localTheta + kRot;
+            // Exact polar 7-blade polygon radius aligned to localTheta so corner vertices stay sharp on all rings.
+            float a = std::fmod(localTheta, kSector);
             if (a < 0.0f) a += kSector;
             a -= 0.5f * kSector;
             const float rPoly = cosHalf / (std::max)(std::cos(a), 0.1f);
@@ -948,6 +957,8 @@ void ReleaseAllD3DResourcesLocked() noexcept {
     g_device = nullptr;
     g_cachedKernelFStop = -1.0f;
     g_cachedKernelRings = -1;
+    g_cachedTapCount    = 0;
+    g_cachedCatsEye     = -1.0f;
 }
 
 bool CreateRenderTargetPair(
@@ -1299,7 +1310,7 @@ struct ScopedD3D11State {
     ID3D11RenderTargetView*  rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
     ID3D11DepthStencilView*  dsv = nullptr;
 
-    ID3D11ShaderResourceView* psSrvs[6]{};
+    ID3D11ShaderResourceView* psSrvs[16]{};
     ID3D11SamplerState*       psSamplers[2]{};
     ID3D11Buffer*             psCbs[2]{};
 
@@ -1319,7 +1330,7 @@ struct ScopedD3D11State {
         ctx->RSGetViewports(&numViewports, viewports);
         ctx->RSGetScissorRects(&numScissors, scissors);
         ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
-        ctx->PSGetShaderResources(0, 6, psSrvs);
+        ctx->PSGetShaderResources(0, 16, psSrvs);
         ctx->PSGetSamplers(0, 2, psSamplers);
         ctx->PSGetConstantBuffers(0, 2, psCbs);
     }
@@ -1327,10 +1338,10 @@ struct ScopedD3D11State {
     ~ScopedD3D11State() noexcept {
         if (!ctx) return;
         // Clear SRVs first to avoid any RTV/SRV hazard on restore
-        ID3D11ShaderResourceView* nullSrvs[6]{};
-        ctx->PSSetShaderResources(0, 6, nullSrvs);
+        ID3D11ShaderResourceView* nullSrvs[16]{};
+        ctx->PSSetShaderResources(0, 16, nullSrvs);
         ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
-        ctx->PSSetShaderResources(0, 6, psSrvs);
+        ctx->PSSetShaderResources(0, 16, psSrvs);
         ctx->PSSetSamplers(0, 2, psSamplers);
         ctx->PSSetConstantBuffers(0, 2, psCbs);
         ctx->RSSetViewports(numViewports, viewports);
@@ -1381,6 +1392,8 @@ struct SpriteDofCallInputs {
     uint32_t                  height   = 0;
 
     // Vanilla Frostbite DofComponentState / GPPS values (used outside Photo Mode, e.g. garage exit!)
+    uint8_t                   dofIsSprite       = 0;
+    uint8_t                   vignetteEdgeBlur  = 0;
     float                     vanillaFocusDist  = 10.0f;
     float                     vanillaFarStart   = 5.0f;
     float                     vanillaFarEnd     = 20.0f;
@@ -1408,18 +1421,21 @@ bool ExtractDrawSpriteDofInputsSeh(
         const uintptr_t dofStateAddr = *reinterpret_cast<const uintptr_t*>(par + kOffParamsDofState);
         const uintptr_t ppViewAddr   = *reinterpret_cast<const uintptr_t*>(par + kOffParamsPpView);
         const uint8_t   dofIsSprite  = par[kOffParamsDofIsSprite];
+        const uint8_t   vignetteBlur = par[kOffParamsVignetteEdgeBlur];
 
         if (!IsPlausiblePtr(depthTexAddr) || !IsPlausiblePtr(srcTexAddr) ||
             !IsPlausiblePtr(dstRtAddr) || !IsPlausiblePtr(ppViewAddr)) {
             return false;
         }
 
-        out.d3dCtx   = *reinterpret_cast<ID3D11DeviceContext* const*>(ctxAddr + kOffDx11CtxD3dContext);
-        out.depthSrv = *reinterpret_cast<ID3D11ShaderResourceView* const*>(depthTexAddr + kOffDx11TextureSrv);
-        out.srcSrv   = *reinterpret_cast<ID3D11ShaderResourceView* const*>(srcTexAddr   + kOffDx11TextureSrv);
-        out.dstRtv   = *reinterpret_cast<ID3D11RenderTargetView* const*>(dstRtAddr      + kOffDx11RtRtv0);
-        out.width    = *reinterpret_cast<const uint32_t*>(ppViewAddr + kOffPpViewWidth);
-        out.height   = *reinterpret_cast<const uint32_t*>(ppViewAddr + kOffPpViewHeight);
+        out.d3dCtx           = *reinterpret_cast<ID3D11DeviceContext* const*>(ctxAddr + kOffDx11CtxD3dContext);
+        out.depthSrv         = *reinterpret_cast<ID3D11ShaderResourceView* const*>(depthTexAddr + kOffDx11TextureSrv);
+        out.srcSrv           = *reinterpret_cast<ID3D11ShaderResourceView* const*>(srcTexAddr   + kOffDx11TextureSrv);
+        out.dstRtv           = *reinterpret_cast<ID3D11RenderTargetView* const*>(dstRtAddr      + kOffDx11RtRtv0);
+        out.width            = *reinterpret_cast<const uint32_t*>(ppViewAddr + kOffPpViewWidth);
+        out.height           = *reinterpret_cast<const uint32_t*>(ppViewAddr + kOffPpViewHeight);
+        out.dofIsSprite      = dofIsSprite;
+        out.vignetteEdgeBlur = vignetteBlur;
 
         if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(out.d3dCtx))   ||
             !IsPlausiblePtr(reinterpret_cast<uintptr_t>(out.depthSrv)) ||
@@ -1548,9 +1564,12 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
     if (pm.active) {
         // Photo Mode: Medium-Format Cinema (1.85x ARRI Alexa 65 / 65mm equivalent) thin-lens equation
         // so automotive hero distances (35mm-85mm @ 4-7m) produce unmistakable, lush 7-blade bokeh discs!
-        const float fMm = (std::clamp)(pm.focalLengthMm, 14.0f, 200.0f);
-        const float N   = (std::clamp)(pm.fStop, 1.4f, 22.0f);
-        const float S   = (std::clamp)(pm.focusDistM, 0.3f, 500.0f);
+        const float rawFocal = std::isfinite(pm.focalLengthMm) ? pm.focalLengthMm : 35.0f;
+        const float rawFStop = std::isfinite(pm.fStop)         ? pm.fStop         : 5.6f;
+        const float rawFocus = std::isfinite(pm.focusDistM)    ? pm.focusDistM    : 6.0f;
+        const float fMm = (std::clamp)(rawFocal, 14.0f, 200.0f);
+        const float N   = (std::clamp)(rawFStop, 1.4f, 22.0f);
+        const float S   = (std::clamp)(rawFocus, 0.3f, 500.0f);
         const float sMm = S * 1000.0f;
 
         constexpr float kCinemaSensorBoost = 1.85f;
@@ -1570,6 +1589,12 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
         // Only passthrough if even a close foreground object produces < 0.35 px radius
         skipDofPassthrough   = (nearEstR < 0.35f);
     } else {
+        // Preserve native vignette-edge-blur / non-sprite calls cleanly outside Photo Mode.
+        if (in.dofIsSprite == 0) {
+            g_depthStagingPrimed = false;
+            ReleaseSRWLockExclusive(&g_d3dLock);
+            return false;
+        }
         // Vanilla gameplay / Hideout garage exit / cutscenes!
         // Preserve artists' razor-sharp foreground framing (maxNearRadiusPx = 0) while upgrading
         // all background SpriteDof bokeh to crisp 7-blade Cinema Prime f/2.8 discs with zero VRAM bloat.
@@ -1606,20 +1631,23 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
     }
 
     // Rebuild & upload CPU-precomputed 7-blade cinema kernel ONLY when fStop or ring count changes!
-    if (std::fabs(effectiveFStop - g_cachedKernelFStop) > 0.02f || targetRings != g_cachedKernelRings) {
+    if (g_cachedTapCount == 0 || g_cachedCatsEye < 0.0f ||
+        std::fabs(effectiveFStop - g_cachedKernelFStop) > 0.02f || targetRings != g_cachedKernelRings) {
         DofKernelCB kcb{};
         float ce = 0.0f;
         const int taps = Build7BladeCinemaKernel(effectiveFStop, targetRings, kcb, ce);
 
         D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (SUCCEEDED(in.d3dCtx->Map(g_cbKernel, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-            std::memcpy(mapped.pData, &kcb, sizeof(kcb));
-            in.d3dCtx->Unmap(g_cbKernel, 0);
-            g_cachedKernelFStop = effectiveFStop;
-            g_cachedKernelRings = targetRings;
-            g_cachedTapCount    = taps;
-            g_cachedCatsEye     = ce;
+        if (FAILED(in.d3dCtx->Map(g_cbKernel, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
+            ReleaseSRWLockExclusive(&g_d3dLock);
+            return false;
         }
+        std::memcpy(mapped.pData, &kcb, sizeof(kcb));
+        in.d3dCtx->Unmap(g_cbKernel, 0);
+        g_cachedKernelFStop = effectiveFStop;
+        g_cachedKernelRings = targetRings;
+        g_cachedTapCount    = taps;
+        g_cachedCatsEye     = ce;
     }
 
     fcb.catsEyeStrength   = g_cachedCatsEye;
@@ -1638,10 +1666,11 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
     }
 
     // Execute passes inside complete D3D11 state save/restore guard
+    const bool depthProbeOnly = pm.active && (in.dofIsSprite == 0);
     {
         ScopedD3D11State stateGuard(in.d3dCtx);
 
-        ID3D11ShaderResourceView* const nullSrvs[6]{};
+        ID3D11ShaderResourceView* const nullSrvs[16]{};
         ID3D11RenderTargetView*   const nullRtvs[3]{};
         ID3D11SamplerState*       const samplers[2] = {g_sampLinear, g_sampPoint};
         ID3D11Buffer*             const cbs[2]      = {g_cbFrame, g_cbKernel};
@@ -1660,9 +1689,13 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
         in.d3dCtx->PSSetSamplers(0, 2, samplers);
         in.d3dCtx->PSSetConstantBuffers(0, 2, cbs);
 
-        if (skipDofPassthrough) {
+        const bool skipNearPasses = !pm.active && (fcb.maxNearRadiusPx <= 0.0f);
+
+        if (depthProbeOnly) {
+            // DoF is non-sprite in Photo Mode (e.g. Gaussian): only run Pass 6 depth probe and fallback to native drawSpriteDof.
+        } else if (skipDofPassthrough) {
             // Fast 1-pass copy (0 bokeh overhead on deep-focus shots)
-            in.d3dCtx->PSSetShaderResources(0, 6, nullSrvs);
+            in.d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
             ID3D11RenderTargetView* dst = in.dstRtv;
             in.d3dCtx->OMSetRenderTargets(1, &dst, nullptr);
             SetViewport(in.d3dCtx, g_rtFullW, g_rtFullH);
@@ -1672,7 +1705,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
             in.d3dCtx->Draw(3, 0);
         } else {
             // Pass 1A: Signed CoC + Bleed-Free Energy-Conserving Half-Res Near/Far Prefilter (Mip 0: W/2 x H/2)
-            in.d3dCtx->PSSetShaderResources(0, 6, nullSrvs);
+            in.d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
             ID3D11RenderTargetView* p1Rtvs[3] = {g_rtFarPyr.rtv[0], g_rtNearPyr.rtv[0], g_rtCocHalf.rtv};
             in.d3dCtx->OMSetRenderTargets(3, p1Rtvs, nullptr);
             SetViewport(in.d3dCtx, g_rtHalfW, g_rtHalfH);
@@ -1686,7 +1719,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
             in.d3dCtx->PSSetShader(g_psDownsamplePyr, nullptr, 0);
             for (uint32_t m = 1; m < kPyramidMips; ++m) {
                 in.d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
-                in.d3dCtx->PSSetShaderResources(0, 6, nullSrvs);
+                in.d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
                 ID3D11RenderTargetView* mipRtvs[2] = {g_rtFarPyr.rtv[m], g_rtNearPyr.rtv[m]};
                 in.d3dCtx->OMSetRenderTargets(2, mipRtvs, nullptr);
                 SetViewport(in.d3dCtx, g_rtFarPyr.mipW[m], g_rtFarPyr.mipH[m]);
@@ -1695,26 +1728,30 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
                 in.d3dCtx->Draw(3, 0);
             }
 
-            // Pass 2A: TileMax Near CoC Horizontal (W/8 x H/8)
-            in.d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
-            in.d3dCtx->PSSetShaderResources(0, 6, nullSrvs);
-            in.d3dCtx->OMSetRenderTargets(1, &g_rtTileMaxH.rtv, nullptr);
-            SetViewport(in.d3dCtx, g_rtTileW, g_rtTileH);
-            in.d3dCtx->PSSetShader(g_psTileMaxH, nullptr, 0);
-            in.d3dCtx->PSSetShaderResources(4, 1, &g_rtCocHalf.srv);
-            in.d3dCtx->Draw(3, 0);
+            if (skipNearPasses) {
+                in.d3dCtx->ClearRenderTargetView(g_rtTileMaxV.rtv, zeroFactor);
+            } else {
+                // Pass 2A: TileMax Near CoC Horizontal (W/8 x H/8)
+                in.d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
+                in.d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
+                in.d3dCtx->OMSetRenderTargets(1, &g_rtTileMaxH.rtv, nullptr);
+                SetViewport(in.d3dCtx, g_rtTileW, g_rtTileH);
+                in.d3dCtx->PSSetShader(g_psTileMaxH, nullptr, 0);
+                in.d3dCtx->PSSetShaderResources(4, 1, &g_rtCocHalf.srv);
+                in.d3dCtx->Draw(3, 0);
 
-            // Pass 2B: TileMax Near CoC Vertical (W/8 x H/8)
-            in.d3dCtx->OMSetRenderTargets(1, nullRtvs, nullptr);
-            in.d3dCtx->PSSetShaderResources(0, 6, nullSrvs);
-            in.d3dCtx->OMSetRenderTargets(1, &g_rtTileMaxV.rtv, nullptr);
-            in.d3dCtx->PSSetShader(g_psTileMaxV, nullptr, 0);
-            in.d3dCtx->PSSetShaderResources(5, 1, &g_rtTileMaxH.srv);
-            in.d3dCtx->Draw(3, 0);
+                // Pass 2B: TileMax Near CoC Vertical (W/8 x H/8)
+                in.d3dCtx->OMSetRenderTargets(1, nullRtvs, nullptr);
+                in.d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
+                in.d3dCtx->OMSetRenderTargets(1, &g_rtTileMaxV.rtv, nullptr);
+                in.d3dCtx->PSSetShader(g_psTileMaxV, nullptr, 0);
+                in.d3dCtx->PSSetShaderResources(5, 1, &g_rtTileMaxH.srv);
+                in.d3dCtx->Draw(3, 0);
+            }
 
             // Pass 3: Unified 7-Blade Cinema Prime Mipmapped Diaphragm Gather (W/2 x H/2)
-            in.d3dCtx->OMSetRenderTargets(1, nullRtvs, nullptr);
-            in.d3dCtx->PSSetShaderResources(0, 6, nullSrvs);
+            in.d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
+            in.d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
             ID3D11RenderTargetView* p3Rtvs[2] = {g_rtFarB.rtv, g_rtNearB.rtv};
             in.d3dCtx->OMSetRenderTargets(2, p3Rtvs, nullptr);
             SetViewport(in.d3dCtx, g_rtHalfW, g_rtHalfH);
@@ -1723,23 +1760,27 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
             in.d3dCtx->PSSetShaderResources(2, 4, p3Srvs);
             in.d3dCtx->Draw(3, 0);
 
-            // Pass 4: Creamy 3x3 Tent Cleanup (Near foreground ONLY — Far skips tent blur to keep 7-blade edges razor-sharp!)
-            in.d3dCtx->OMSetRenderTargets(2, nullRtvs, nullptr);
-            in.d3dCtx->PSSetShaderResources(0, 6, nullSrvs);
-            in.d3dCtx->OMSetRenderTargets(1, &g_rtNearClean.rtv, nullptr);
-            in.d3dCtx->PSSetShader(g_psNearTent, nullptr, 0);
-            in.d3dCtx->PSSetShaderResources(3, 1, &g_rtNearB.srv);
-            in.d3dCtx->Draw(3, 0);
+            if (!skipNearPasses) {
+                // Pass 4: Creamy 3x3 Tent Cleanup (Near foreground ONLY — Far skips tent blur to keep 7-blade edges razor-sharp!)
+                in.d3dCtx->OMSetRenderTargets(2, nullRtvs, nullptr);
+                in.d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
+                in.d3dCtx->OMSetRenderTargets(1, &g_rtNearClean.rtv, nullptr);
+                in.d3dCtx->PSSetShader(g_psNearTent, nullptr, 0);
+                in.d3dCtx->PSSetShaderResources(3, 1, &g_rtNearB.srv);
+                in.d3dCtx->Draw(3, 0);
+            }
 
             // Pass 5: Full-Res Linear HDR Composite (W x H -> Frostbite dstHdrRt)
-            // Reads direct crisp g_rtFarB (7-blade rim & edges untouched!) + creamy g_rtNearClean!
-            in.d3dCtx->OMSetRenderTargets(1, nullRtvs, nullptr);
-            in.d3dCtx->PSSetShaderResources(0, 6, nullSrvs);
+            // Reads direct crisp g_rtFarB (7-blade rim & edges untouched!) + creamy g_rtNearClean (or g_rtNearB when zero near).
+            in.d3dCtx->OMSetRenderTargets(2, nullRtvs, nullptr);
+            in.d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
             ID3D11RenderTargetView* dst = in.dstRtv;
             in.d3dCtx->OMSetRenderTargets(1, &dst, nullptr);
             SetViewport(in.d3dCtx, g_rtFullW, g_rtFullH);
             in.d3dCtx->PSSetShader(g_psComposite, nullptr, 0);
-            ID3D11ShaderResourceView* p5Srvs[4] = {in.srcSrv, in.depthSrv, g_rtFarB.srv, g_rtNearClean.srv};
+            ID3D11ShaderResourceView* p5Srvs[4] = {
+                in.srcSrv, in.depthSrv, g_rtFarB.srv, skipNearPasses ? g_rtNearB.srv : g_rtNearClean.srv
+            };
             in.d3dCtx->PSSetShaderResources(0, 4, p5Srvs);
             in.d3dCtx->Draw(3, 0);
         }
@@ -1749,7 +1790,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
         if (pm.active && g_psCenterDepth && g_rtCenterDepth.rtv && g_rtCenterDepth.tex &&
             g_stagingDepth[0] && g_stagingDepth[1]) {
             in.d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
-            in.d3dCtx->PSSetShaderResources(0, 6, nullSrvs);
+            in.d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
             in.d3dCtx->OMSetRenderTargets(1, &g_rtCenterDepth.rtv, nullptr);
             SetViewport(in.d3dCtx, 1U, 1U);
             in.d3dCtx->PSSetShader(g_psCenterDepth, nullptr, 0);
@@ -1774,14 +1815,20 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
                 g_depthStagingPrimed = true;
             }
             g_depthStagingIdx = readIdx;
+        } else if (!pm.active) {
+            g_depthStagingPrimed = false;
         }
 
         // Unbind SRVs cleanly before ScopedD3D11State restores Frostbite's exact context
-        in.d3dCtx->PSSetShaderResources(0, 6, nullSrvs);
+        in.d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
         in.d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
     }
 
     ReleaseSRWLockExclusive(&g_d3dLock);
+
+    if (depthProbeOnly) {
+        return false; // Let native drawSpriteDof handle non-sprite Gaussian/vignette path.
+    }
 
     if (!g_loggedFirstDraw.exchange(true, std::memory_order_acq_rel)) {
         log::Info("DiaphragmDof: active globally on %ux%u (7-blade Cinema Prime Near+Far, %d rings / %d taps).",
@@ -1802,8 +1849,8 @@ void __fastcall Hooked_DrawSpriteDof(void* pps, void* renderCtx, const void* par
     }
 
     // Fallback to original Frostbite drawSpriteDof if initialization failed or shutting down
-    if (g_origDrawSpriteDof) {
-        g_origDrawSpriteDof(pps, renderCtx, params);
+    if (const auto orig = g_origDrawSpriteDof.load(std::memory_order_acquire)) {
+        orig(pps, renderCtx, params);
     }
 }
 
@@ -1831,19 +1878,26 @@ void InstallDiaphragmDof() noexcept {
     }
 
     auto* target = reinterpret_cast<LPVOID>(kAddrDrawSpriteDof);
+    FnDrawSpriteDof origFn = nullptr;
     if (MH_CreateHook(
             target,
             reinterpret_cast<LPVOID>(&Hooked_DrawSpriteDof),
-            reinterpret_cast<LPVOID*>(&g_origDrawSpriteDof)) != MH_OK ||
-        MH_EnableHook(target) != MH_OK) {
+            reinterpret_cast<LPVOID*>(&origFn)) != MH_OK) {
+        log::Error("DiaphragmDof: failed to create hook for PostProcessSystem::drawSpriteDof at 0x%llX.",
+                   static_cast<unsigned long long>(kAddrDrawSpriteDof));
+        return;
+    }
+    g_origDrawSpriteDof.store(origFn, std::memory_order_release);
+    g_shuttingDown.store(false, std::memory_order_release);
+
+    if (MH_EnableHook(target) != MH_OK) {
         MH_RemoveHook(target);
-        g_origDrawSpriteDof = nullptr;
-        log::Error("DiaphragmDof: failed to hook PostProcessSystem::drawSpriteDof at 0x%llX.",
+        g_origDrawSpriteDof.store(nullptr, std::memory_order_release);
+        log::Error("DiaphragmDof: failed to enable hook for PostProcessSystem::drawSpriteDof at 0x%llX.",
                    static_cast<unsigned long long>(kAddrDrawSpriteDof));
         return;
     }
 
-    g_shuttingDown.store(false, std::memory_order_release);
     g_installed.store(true, std::memory_order_release);
     log::Info("DiaphragmDof: installed global 7-blade Cinema Prime Near+Far Bokeh hook @ 0x%llX.",
               static_cast<unsigned long long>(kAddrDrawSpriteDof));
@@ -1858,13 +1912,18 @@ void ShutdownDiaphragmDof() noexcept {
 
     auto* target = reinterpret_cast<LPVOID>(kAddrDrawSpriteDof);
     MH_DisableHook(target);
-    MH_RemoveHook(target);
 
     for (int i = 0; i < 200 && g_activeHookCalls.load(std::memory_order_acquire) != 0U; ++i) {
         Sleep(1);
     }
 
-    g_origDrawSpriteDof = nullptr;
+    if (g_activeHookCalls.load(std::memory_order_acquire) == 0U) {
+        MH_RemoveHook(target);
+        g_origDrawSpriteDof.store(nullptr, std::memory_order_release);
+    } else {
+        log::Warn("DiaphragmDof: %u hook call(s) still active at shutdown; retaining trampoline.",
+                  g_activeHookCalls.load(std::memory_order_acquire));
+    }
 
     AcquireSRWLockExclusive(&g_d3dLock);
     ReleaseAllD3DResourcesLocked();

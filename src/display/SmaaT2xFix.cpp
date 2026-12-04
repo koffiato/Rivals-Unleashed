@@ -700,6 +700,7 @@ bool EnsureD3DResourcesLocked(ID3D11Device* device, bool& outDeviceChanged) noex
         log::Error("SmaaT2xFix: CreatePixelShader failed (hr=0x%08lX).",
                    static_cast<unsigned long>(hrPS));
         ReleaseD3DResourcesLocked();
+        g_cachedDevice = device;
         g_shaderCompileFailed = true;
         return false;
     }
@@ -715,6 +716,7 @@ bool EnsureD3DResourcesLocked(ID3D11Device* device, bool& outDeviceChanged) noex
         log::Error("SmaaT2xFix: CreateBuffer(cb1) failed (hr=0x%08lX).",
                    static_cast<unsigned long>(hrCB));
         ReleaseD3DResourcesLocked();
+        g_cachedDevice = device;
         g_shaderCompileFailed = true;
         return false;
     }
@@ -954,6 +956,7 @@ void InstallSmaaT2xFix() {
         return;
     }
     if (!mem::IsMainExecutableRivalsX64()) {
+        g_installed.store(false, std::memory_order_release);
         return;
     }
 
@@ -970,6 +973,7 @@ void InstallSmaaT2xFix() {
                     sizeof(kSigWorldRendererSmaaT2x)) != 0) {
         log::Warn("SmaaT2xFix: WorldRenderer::drawView signature mismatch at 0x%llX; skipping.",
                   static_cast<unsigned long long>(kAddrWorldRendererSmaaT2xCheck));
+        g_installed.store(false, std::memory_order_release);
         return;
     }
 
@@ -991,6 +995,7 @@ void InstallSmaaT2xFix() {
                     sizeof(kSigDrawSmaaTemporal)) != 0) {
         log::Warn("SmaaT2xFix: drawSmaaTemporalReprojection .pdata/prologue mismatch at 0x%llX; skipping.",
                   static_cast<unsigned long long>(kAddrDrawSmaaTemporalReprojection));
+        g_installed.store(false, std::memory_order_release);
         return;
     }
 
@@ -1015,6 +1020,7 @@ void InstallSmaaT2xFix() {
     if (!midRes) {
         log::Error("SmaaT2xFix: failed to install mid-hook at 0x%llX.",
                    static_cast<unsigned long long>(kAddrWorldRendererSmaaT2xHook));
+        g_installed.store(false, std::memory_order_release);
         return;
     }
     g_midHookCaptureSmaaT2x = std::move(*midRes);
@@ -1022,6 +1028,7 @@ void InstallSmaaT2xFix() {
     const MH_STATUS mhInit = MH_Initialize();
     if (mhInit != MH_OK && mhInit != MH_ERROR_ALREADY_INITIALIZED) {
         g_midHookCaptureSmaaT2x->reset();
+        g_installed.store(false, std::memory_order_release);
         log::Error("SmaaT2xFix: MH_Initialize failed (%d).", static_cast<int>(mhInit));
         return;
     }
@@ -1035,6 +1042,7 @@ void InstallSmaaT2xFix() {
         MH_RemoveHook(drawSmaaTarget);
         g_origDrawSmaaTemporalReprojection = nullptr;
         g_midHookCaptureSmaaT2x->reset();
+        g_installed.store(false, std::memory_order_release);
         log::Error("SmaaT2xFix: failed to hook drawSmaaTemporalReprojection at 0x%llX.",
                    static_cast<unsigned long long>(kAddrDrawSmaaTemporalReprojection));
         return;
