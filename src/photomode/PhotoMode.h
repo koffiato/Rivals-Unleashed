@@ -43,9 +43,7 @@ struct UiInputSnapshot {
     bool  cancel        = false;
     bool  toggleUi      = false;
     bool  toggleDrawer  = false;
-    bool  toggleControls = false;
     bool  shutter       = false;
-    bool  resetCamera   = false;
     bool  toggleCamMode = false;
     bool  togglePause   = false;
     float sliderDelta   = 0.0f; // legacy field (always 0.0f; sliders use discrete step/repeat via navLeft/navRight)

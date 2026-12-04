@@ -82,7 +82,6 @@ constexpr uint8_t kDikTab       = 0x0F;
 constexpr uint8_t kDikQ         = 0x10;
 constexpr uint8_t kDikW         = 0x11;
 constexpr uint8_t kDikE         = 0x12;
-constexpr uint8_t kDikR         = 0x13;
 constexpr uint8_t kDikP         = 0x19;
 constexpr uint8_t kDikLBracket  = 0x1A;
 constexpr uint8_t kDikRBracket  = 0x1B;
@@ -101,7 +100,6 @@ constexpr uint8_t kDikV         = 0x2F;
 constexpr uint8_t kDikRShift    = 0x36;
 constexpr uint8_t kDikLAlt      = 0x38;
 constexpr uint8_t kDikSpace     = 0x39;
-constexpr uint8_t kDikF1        = 0x3B;
 constexpr uint8_t kDikF2        = 0x3C;
 constexpr uint8_t kDikUp        = 0xC8;
 constexpr uint8_t kDikLeft      = 0xCB;
@@ -212,7 +210,6 @@ ULONGLONG g_padActiveTriggerPressMs = 0;
 bool      g_padActiveTriggerHandled = false;
 
 bool             g_showEffectsDrawer   = true;
-bool             g_showControlsOverlay = false;
 PhotoModeTab     g_activeTab           = PhotoModeTab::Camera;
 int              g_selectedRowByTab[3] = {0, 0, 0};
 CompositionGuide g_compositionGuide    = CompositionGuide::Off;
@@ -627,7 +624,7 @@ void ResetEffectsAndWorldOverrides() noexcept {
 
 int GetTabRowCount(PhotoModeTab tab) noexcept {
     switch (tab) {
-        case PhotoModeTab::Camera:      return 11; // 10 camera/optical rows + Reset Camera action
+        case PhotoModeTab::Camera:      return 10; // 10 camera/optical rows
         case PhotoModeTab::Color:       return 11; // 2 LUT filter rows + 9 color grading rows
         case PhotoModeTab::WorldAndCar: return g_isPlayerCop ? 17 : 16; // Sirens shown for Cop only (Frame Step removed)
         default:                        return 0;
@@ -777,12 +774,6 @@ void HandleDrawerRowInteraction(
                 case 9: // Lens Flare
                     if (discreteDir != 0 || acceptPressed) {
                         g_effectsState.lensFlare = !g_effectsState.lensFlare;
-                    }
-                    break;
-                case 10: // Reset Camera (Action row — accessible on controller without colliding with RS)
-                    if (acceptPressed) {
-                        g_camera->Reset();
-                        ShowPhotoModeToast("CAMERA RESET", 1.8f);
                     }
                     break;
                 default:
@@ -995,7 +986,6 @@ void BuildPhotoModeUiViewModel(
     vm.hideUi               = g_uiHiddenByUser.load(std::memory_order_acquire);
     vm.hideAllForCapture    = captureBusy;
     vm.showEffectsDrawer    = g_showEffectsDrawer;
-    vm.showControlsOverlay  = g_showControlsOverlay;
     vm.isCopFaction         = g_isPlayerCop || IsCurrentHudCopFaction();
     vm.usingController      = g_usingGamepad.load(std::memory_order_acquire);
     vm.controllerButtonMode = cfg.photoModeControllerButton;
@@ -1092,7 +1082,6 @@ void BuildPhotoModeUiViewModel(
             pushSlider("ID_RU_PHOTO_MODE_CHROMATIC_AB", g_effectsState.chromaticAberration, val);
 
             pushSelector("ID_RU_PHOTO_MODE_LENS_FLARE", g_effectsState.lensFlare ? "On" : "Off");
-            pushAction("Reset Camera", vm.usingController ? "Press A" : "Press Enter");
             break;
         }
 
@@ -1227,7 +1216,6 @@ void EnterPhotoModeInternal(
     g_isPlayerCop         = IsPlayerVehicleCop() || IsCurrentHudCopFaction();
 
     g_showEffectsDrawer   = true;
-    g_showControlsOverlay = false;
     g_activeTab           = PhotoModeTab::Camera;
     for (int& idx : g_selectedRowByTab) {
         idx = 0;
@@ -1627,7 +1615,7 @@ bool OnCameraPostFrameUpdate(
         KeyDown(keys, kDikW) || KeyDown(keys, kDikA) || KeyDown(keys, kDikS) || KeyDown(keys, kDikD) ||
         KeyDown(keys, kDikUp) || KeyDown(keys, kDikDown) || KeyDown(keys, kDikLeft) || KeyDown(keys, kDikRight) ||
         KeyDown(keys, kDikTab) || KeyDown(keys, kDikSpace) || KeyDown(keys, kDikEscape) ||
-        KeyDown(keys, kDikV) || KeyDown(keys, kDikH) || KeyDown(keys, kDikC) || KeyDown(keys, kDikR) ||
+        KeyDown(keys, kDikV) || KeyDown(keys, kDikC) ||
         KeyDown(keys, kDikP) || KeyDown(keys, kDikF);
     const bool padActivity =
         hasPad && (padBtns != 0u ||
@@ -1678,7 +1666,6 @@ bool OnCameraPostFrameUpdate(
     const bool captureBusy = IsCaptureCurrentlyBusy();
     const bool drawerVisibleAndActive =
         !g_uiHiddenByUser.load(std::memory_order_acquire) && g_showEffectsDrawer;
-    const bool dpadLensControlActive = !drawerVisibleAndActive && !g_showControlsOverlay;
 
     // 4. Build UI input snapshot (discrete tap + controlled key-repeat for all menus/sliders)
     UiInputSnapshot uiIn{};
@@ -1711,24 +1698,17 @@ bool OnCameraPostFrameUpdate(
             g_repDown.Reset();
             g_repLeft.Reset();
             g_repRight.Reset();
-            if (dpadLensControlActive) {
-                // Drawer & Controls CLOSED:
-                //   D-Pad U/D steps 35mm Prime Focal Length (U = zoom in toward 200mm, D = zoom out toward 14mm)
-                //   D-Pad L/R steps Aperture f-Stop (L = wider toward f/1.4, R = narrower toward f/22)
-                const bool dpadU = PadDown(padBtns, kXInputDpadUp);
-                const bool dpadD = PadDown(padBtns, kXInputDpadDown);
-                const bool dpadL = PadDown(padBtns, kXInputDpadLeft);
-                const bool dpadR = PadDown(padBtns, kXInputDpadRight);
-                if (g_repDpadLensUp.Update(dpadU && !dpadD, dt, /*allowFastAccel=*/true))     ++dpadFocalStep;
-                if (g_repDpadLensDown.Update(dpadD && !dpadU, dt, /*allowFastAccel=*/true))   --dpadFocalStep;
-                if (g_repDpadLensLeft.Update(dpadL && !dpadR, dt, /*allowFastAccel=*/false))  --dpadApertureStep;
-                if (g_repDpadLensRight.Update(dpadR && !dpadL, dt, /*allowFastAccel=*/false)) ++dpadApertureStep;
-            } else {
-                g_repDpadLensUp.Reset();
-                g_repDpadLensDown.Reset();
-                g_repDpadLensLeft.Reset();
-                g_repDpadLensRight.Reset();
-            }
+            // Drawer CLOSED:
+            //   D-Pad U/D steps 35mm Prime Focal Length (U = zoom in toward 200mm, D = zoom out toward 14mm)
+            //   D-Pad L/R steps Aperture f-Stop (L = wider toward f/1.4, R = narrower toward f/22)
+            const bool dpadU = PadDown(padBtns, kXInputDpadUp);
+            const bool dpadD = PadDown(padBtns, kXInputDpadDown);
+            const bool dpadL = PadDown(padBtns, kXInputDpadLeft);
+            const bool dpadR = PadDown(padBtns, kXInputDpadRight);
+            if (g_repDpadLensUp.Update(dpadU && !dpadD, dt, /*allowFastAccel=*/true))     ++dpadFocalStep;
+            if (g_repDpadLensDown.Update(dpadD && !dpadU, dt, /*allowFastAccel=*/true))   --dpadFocalStep;
+            if (g_repDpadLensLeft.Update(dpadL && !dpadR, dt, /*allowFastAccel=*/false))  --dpadApertureStep;
+            if (g_repDpadLensRight.Update(dpadR && !dpadL, dt, /*allowFastAccel=*/false)) ++dpadApertureStep;
         }
 
         uiIn.tabPrev        = KeyPressedEdge(keys, g_prevKeys, kDikLBracket) ||
@@ -1739,19 +1719,15 @@ bool OnCameraPostFrameUpdate(
         uiIn.cancel         = KeyPressedEdge(keys, g_prevKeys, kDikEscape) ||
                               KeyPressedEdge(keys, g_prevKeys, kDikBack) ||
                               PadPressedEdge(padBtns, g_prevPadButtons, kXInputB);
-        // Bottom Prompt Bar & Controls Overlay parity:
-        //   KB:  SPACE = Snapshot, TAB = Effects, H/F1 = Controls, V = Hide UI, P = Pause, C/F = Orbit/Free, R = Reset, ESC = Exit
-        //   Pad: A = Snapshot (or Action row), Y = Effects, VIEW = Controls, X = Hide UI, START = Pause, RS = Orbit/Free, B = Exit
+        // Bottom Prompt Bar parity:
+        //   KB:  SPACE = Snapshot, TAB = Effects, V = Hide UI, P = Pause, C/F = Orbit/Free, ESC = Exit
+        //   Pad: A = Snapshot (or Action row), Y = Effects, X = Hide UI, START = Pause, RS = Orbit/Free, B = Exit
         uiIn.toggleDrawer   = KeyPressedEdge(keys, g_prevKeys, kDikTab) ||
                               PadPressedEdge(padBtns, g_prevPadButtons, kXInputY);
-        uiIn.toggleControls = KeyPressedEdge(keys, g_prevKeys, kDikH) ||
-                              KeyPressedEdge(keys, g_prevKeys, kDikF1) ||
-                              PadPressedEdge(padBtns, g_prevPadButtons, kXInputBack);
         uiIn.toggleUi       = KeyPressedEdge(keys, g_prevKeys, kDikV) ||
                               PadPressedEdge(padBtns, g_prevPadButtons, kXInputX);
         uiIn.togglePause    = KeyPressedEdge(keys, g_prevKeys, kDikP) ||
                               PadPressedEdge(padBtns, g_prevPadButtons, kXInputStart);
-        uiIn.resetCamera    = KeyPressedEdge(keys, g_prevKeys, kDikR);
         const bool rsToggleCam = (padTrigMask == kXInputRightThumb)
                                      ? rsTapToggleCam
                                      : PadPressedEdge(padBtns, g_prevPadButtons, kXInputRightThumb);
@@ -1761,15 +1737,11 @@ bool OnCameraPostFrameUpdate(
         uiIn.sliderDelta    = 0.0f;
 
         const bool padAPressed = PadPressedEdge(padBtns, g_prevPadButtons, kXInputA);
-        // Check if current focused drawer row is an Action row (Reset Camera / Reset Effects) so A activates it
+        // Check if current focused drawer row is an Action row (Reset Effects) so A activates it
         bool focusedRowIsAction = false;
-        if (drawerVisibleAndActive) {
+        if (drawerVisibleAndActive && g_activeTab == PhotoModeTab::WorldAndCar) {
             const int tabIdx = static_cast<int>(g_activeTab);
-            if (g_activeTab == PhotoModeTab::Camera) {
-                focusedRowIsAction = (g_selectedRowByTab[tabIdx] == 10);
-            } else if (g_activeTab == PhotoModeTab::WorldAndCar) {
-                focusedRowIsAction = (MapWorldTabLogicalRow(g_selectedRowByTab[tabIdx]) == 16);
-            }
+            focusedRowIsAction = (MapWorldTabLogicalRow(g_selectedRowByTab[tabIdx]) == 16);
         }
         if (padAPressed && focusedRowIsAction) {
             uiIn.accept = true;
@@ -1830,12 +1802,8 @@ bool OnCameraPostFrameUpdate(
         }
 
         if (uiIn.cancel) {
-            if (g_showControlsOverlay) {
-                g_showControlsOverlay = false;
-            } else {
-                ExitPhotoModeInternal("user");
-                return false;
-            }
+            ExitPhotoModeInternal("user");
+            return false;
         }
 
         if (uiIn.toggleUi) {
@@ -1847,17 +1815,8 @@ bool OnCameraPostFrameUpdate(
             g_showEffectsDrawer = !g_showEffectsDrawer;
             ResetAllRepeatTimers();
         }
-        if (uiIn.toggleControls) {
-            g_uiHiddenByUser.store(false, std::memory_order_release);
-            g_showControlsOverlay = !g_showControlsOverlay;
-            ResetAllRepeatTimers();
-        }
         if (uiIn.shutter) {
             TriggerPhotoModeShutter();
-        }
-        if (uiIn.resetCamera) {
-            g_camera->Reset();
-            ShowPhotoModeToast("CAMERA RESET", 1.8f);
         }
         if (uiIn.toggleCamMode) {
             g_camera->ToggleMode();
@@ -1869,7 +1828,7 @@ bool OnCameraPostFrameUpdate(
             SetSimulationPausedInPhotoMode(!g_simPausedInPhotoMode.load(std::memory_order_acquire));
         }
 
-        // Quick D-Pad Aperture stepping when Drawer & Controls are closed (L = wider f/1.4, R = narrower f/22)
+        // Quick D-Pad Aperture stepping when Drawer is closed (L = wider f/1.4, R = narrower f/22)
         if (dpadApertureStep != 0) {
             g_effectsState.fStopIndex = fb::clamp(g_effectsState.fStopIndex + dpadApertureStep, 0, kFStopCount - 1);
         }
@@ -1951,7 +1910,7 @@ bool OnCameraPostFrameUpdate(
         camIn.precisionSlow = KeyDown(keys, kDikLControl) || KeyDown(keys, kDikLAlt);
         camIn.resetRoll     = false;
 
-        // Prime optical lens click-stops: Mouse Wheel, KB -/=, OR D-Pad Up/Down when Drawer & Controls are closed
+        // Prime optical lens click-stops: Mouse Wheel, KB -/=, OR D-Pad Up/Down when Drawer is closed
         int zoomSteps = dpadFocalStep;
         if (mouse.wheelDelta != 0) {
             zoomSteps += (mouse.wheelDelta > 0) ? 1 : -1;
