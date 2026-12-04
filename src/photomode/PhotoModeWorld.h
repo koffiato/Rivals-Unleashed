@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <cstdint>
+
+namespace ru::photomode {
+
+// Tab 4 native Frostbite 3 World & Vehicle Staging controls.
+struct PhotoModeWorldState {
+    // Time of Day (ClientTimeOfDayGlobalTimeEntity + VEM::setDirty)
+    bool  overrideTod = false;
+    float todHours    = 12.0f; // 0.0f..24.0f hours
+
+    // Weather & Wet Roads (WeatherGlobalEntity + WeatherQueryEntityUpdater)
+    bool  overrideWeather = false;
+    float rain            = 0.0f; // 0.0f..1.0f
+    float snow            = 0.0f; // 0.0f..1.0f
+    float wetness         = 0.0f; // 0.0f..1.0f (road wetness/puddles update instantaneously while paused)
+
+    // Driver visibility toggle (MeshModel::removeFromRenderer / addToRenderer + setTransform)
+    bool showDriver = true;
+
+    // Vehicle Lights & Sirens (ClientRaceLightComponent ProxyPropertyWriters + component events)
+    int  headlightsMode  = 0;     // 0 = Auto, 1 = On, 2 = Off
+    int  brakeLightsMode = 0;     // 0 = Auto, 1 = On, 2 = Off
+    bool hazardsOn       = false; // Emergency 4-way flashers
+    int  sirensMode      = 0;     // 0 = Auto, 1 = On, 2 = Off (Cop vehicles only)
+
+    // Active Aero / Spoiler staging (ClientAnimationComponent 8 channels + DriverAndAero history sync)
+    int aeroMode = 0; // 0 = Auto, 1 = Retracted, 2 = Deployed, 3 = Airbrake Full
+};
+
+// Human-readable labels for Tab 4 selectors.
+const char* GetLightModeLabel(int mode) noexcept;
+const char* GetAeroModeLabel(int mode) noexcept;
+
+// Optional read-only queries so Photo Mode UI can initialize sliders to the live scene state on enter.
+bool TryReadCurrentTimeOfDayHours(float& outHours) noexcept;
+bool TryReadCurrentWeather(float& outRain, float& outSnow, float& outWetness) noexcept;
+bool IsPlayerVehicleCop() noexcept;
+
+// Installs native world/vehicle staging hooks (ClientAnimatedDriverComponent::onPostPhysicsUpdateSync,
+// ClientRaceLightComponent::onPostPhysicsUpdateSync).
+void InstallPhotoModeWorld() noexcept;
+
+// Restores any active Photo Mode world/vehicle overrides and tears down hooks cleanly.
+void ShutdownPhotoModeWorld() noexcept;
+
+// Snapshots Time of Day, Weather, Lights/Sirens, and Active Aero state on Photo Mode enter.
+void OnPhotoModeEnterWorld() noexcept;
+
+// Restores all snapshotted world & vehicle state (always restoring driver visibility!) on Photo Mode exit.
+void OnPhotoModeExitWorld() noexcept;
+
+// Applies Tab 4 native world & vehicle staging controls (works while Main::m_isPaused == true).
+void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept;
+
+} // namespace ru::photomode

@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+#include <cstdint>
+
+namespace ru::photomode {
+
+inline constexpr int kFStopCount = 10; // 0 = Off, 1..9 = f/1.4 .. f/22
+
+// Complete 100% native Frostbite 3 Photo Mode post-processing state (Tabs 1, 2, 3).
+// NOTE: Lens Distortion is intentionally omitted (verified zero native fullscreen distortion shader in NFS14.exe).
+struct PhotoModeEffectsState {
+    // Tab 1: FILTERS (20 shipped Redview County 3D LUTs via native ColorGradingUpdater)
+    int   lutIndex    = 0;     // 0 = None (Scene Default), 1..20 = shipped Redview County LUTs
+    float lutStrength = 1.0f;  // 0.0f..1.0f native ColorGradingUpdater blend weight
+
+    // Tab 2: CAMERA EFFECTS (100% native Frostbite 3 pipelines)
+    int   dofMode             = 0;     // 0 = Bokeh (DofMethod_Sprite=1), 1 = Gaussian Near+Far (DofMethod_Gaussian=0)
+    int   fStopIndex          = 0;     // 0 = Off, 1..9 = f/1.4, f/2.0, f/2.8, f/4.0, f/5.6, f/8.0, f/11, f/16, f/22
+    bool  autoFocus           = true;  // true = use autoFocusDistM, false = use manualFocusDist
+    float manualFocusDist     = 6.0f;  // 0.5f..500.0f meters
+    float vignette            = 0.0f;  // 0.0f..1.0f (ForceVignette* with BlurEnable=0 to kill edge-blur)
+    float filmGrain           = 0.0f;  // 0.0f..1.0f (GPPS FilmGrain with VE FilmGrain.Enable=0)
+    float chromaticAberration = 0.0f;  // 0.0f..1.0f (native LensScope CA, complementary RGB channels)
+    bool  lensFlare           = true;  // WorldRenderSettings::LensFlaresEnable + SunFlareEffectState::Enable
+
+    // Tab 3: COLOR & EXPOSURE (100% native GlobalPostProcessSettings)
+    float exposureEv    = 0.0f; // -3.0f..+3.0f EV stops (0.0f = scene auto-exposure untouched)
+    int   tonemapMethod = -1;   // -1 = Default, 1 = Filmic, 2 = FilmicNeutral, 0 = Linear
+    float bloom         = 1.0f; // 0.0f..2.0f (1.0f = scene VE bloom untouched, 0.0f = off)
+    float saturation    = 1.0f; // 0.0f..2.0f (1.0f = neutral, 0.0f = grayscale)
+    float contrast      = 1.0f; // 0.5f..1.5f (1.0f = neutral)
+    float redTint       = 1.0f; // 0.5f..1.5f (Brightness.x)
+    float greenTint     = 1.0f; // 0.5f..1.5f (Brightness.y)
+    float blueTint      = 1.0f; // 0.5f..1.5f (Brightness.z)
+    float hue           = 0.0f; // -180.0f..+180.0f degrees (0.0f = neutral)
+
+    // Gameplay Screen-FX Suppression (EMP static, low-health damage vignette/blur, NOS radial blur)
+    bool hideGameplayFx        = true;
+    bool rollingShotMotionBlur = false; // If true, keeps MotionBlurEnable active for rolling shots
+};
+
+// Returns aperture N for fStopIndex (1..9), or 0.0f when Off (0).
+float GetFStopValue(int fStopIndex) noexcept;
+
+// Returns human-readable aperture label ("OFF", "f/1.4", ..., "f/22").
+const char* GetFStopLabel(int fStopIndex) noexcept;
+
+// Returns human-readable tonemapper label ("Default", "Linear", "Filmic", "Filmic Neutral").
+const char* GetTonemapMethodLabel(int tonemapMethod) noexcept;
+
+// Installs native post-FX hooks (ColorGradingUpdater::update, Dx11RenderDevice::lock/unlockTexture,
+// VisualEnvironmentManager::updateStates, RacingFeatures::drawRadialMotionBlur).
+void InstallPhotoModeEffects() noexcept;
+
+// Restores any active Photo Mode state and cleanly tears down hooks.
+void ShutdownPhotoModeEffects() noexcept;
+
+// Snapshots all mutated GlobalPostProcessSettings & WorldRenderSettings fields and lazily loads
+// all 20 shipped Redview County 3D LUTs on first Photo Mode open.
+void OnPhotoModeEnterEffects() noexcept;
+
+// Restores all snapshotted engine settings bit-identically and marks VEM dirty for immediate rebuild.
+void OnPhotoModeExitEffects() noexcept;
+
+// Applies the current Photo Mode effects state using live 35mm focal length (mm) and auto-focus distance (m).
+void ApplyPhotoModeEffects(
+    const PhotoModeEffectsState& state,
+    float focalLengthMm,
+    float autoFocusDistM) noexcept;
+
+} // namespace ru::photomode

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "interpolation/DriverAndAero.h"
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -142,6 +143,7 @@ AnimOnDeinitFn     g_origAnimOnDeinit = nullptr;
 AnimDeletingDtorFn g_origAnimDtor     = nullptr;
 
 ru::SideTable<ClientAnimationComponentLayout, AeroHistoryState> g_aeroStates;
+std::atomic<uintptr_t> g_photoModeAeroOverrideComp{0};
 
 __forceinline float MoveTowards(float current, float target, float maxDelta) {
     const float diff = target - current;
@@ -203,6 +205,8 @@ void ApplyAeroInterpolation(
 }
 
 void __fastcall hkAnimOnDeinit(ClientAnimationComponentLayout* self) {
+    uintptr_t expected = reinterpret_cast<uintptr_t>(self);
+    g_photoModeAeroOverrideComp.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
     g_aeroStates.Erase(self);
     if (g_origAnimOnDeinit) {
         g_origAnimOnDeinit(self);
@@ -210,6 +214,8 @@ void __fastcall hkAnimOnDeinit(ClientAnimationComponentLayout* self) {
 }
 
 void* __fastcall hkAnimDeletingDtor(ClientAnimationComponentLayout* self, uintptr_t flags) {
+    uintptr_t expected = reinterpret_cast<uintptr_t>(self);
+    g_photoModeAeroOverrideComp.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
     void* ret = g_origAnimDtor ? g_origAnimDtor(self, flags) : nullptr;
     g_aeroStates.Erase(self);
     return ret;
@@ -220,6 +226,10 @@ void __fastcall hkAnimOnPostPhysicsUpdateSync(
     const fb::UpdateInfo& updateInfo,
     void* /*player*/) {
     if (self == nullptr || self->m_data == nullptr || self->m_vehicleComponent == nullptr) {
+        return;
+    }
+
+    if (g_photoModeAeroOverrideComp.load(std::memory_order_acquire) == reinterpret_cast<uintptr_t>(self)) {
         return;
     }
 
@@ -412,6 +422,43 @@ void ApplyActiveAeroPatches() {
 void ApplyDriverAndAeroInterpolation() {
     ApplyAnimatedDriverPatches();
     ApplyActiveAeroPatches();
+}
+
+void SyncActiveAeroHistory(void* animComponent, const float values[8]) noexcept {
+    if (animComponent == nullptr || values == nullptr) {
+        return;
+    }
+    auto* self = static_cast<ClientAnimationComponentLayout*>(animComponent);
+    AeroHistoryState& st = g_aeroStates.GetOrCreate(self);
+
+    self->m_highSpeedWingMovement             = values[0];
+    self->m_highSpeedWingMovementSimple       = values[1];
+    self->m_airbrakeMovement                  = values[2];
+    self->m_airbrakeMovementSimple            = values[3];
+    self->m_airbrakeSimplePlusHighSpeedSimple = values[4];
+    self->m_airbrakeSimplePlusHighSpeed       = values[5];
+    self->m_airbrakePlusHighSpeedSimple       = values[6];
+    self->m_airbrakePlusHighSpeed             = values[7];
+
+    st.highSpeedWingMovementPrev             = values[0];
+    st.highSpeedWingMovementSimplePrev       = values[1];
+    st.airbrakeMovementPrev                  = values[2];
+    st.airbrakeMovementSimplePrev            = values[3];
+    st.airbrakeSimplePlusHighSpeedSimplePrev = values[4];
+    st.airbrakeSimplePlusHighSpeedPrev       = values[5];
+    st.airbrakePlusHighSpeedSimplePrev       = values[6];
+    st.airbrakePlusHighSpeedPrev             = values[7];
+    st.initialized                           = true;
+
+    ApplyAeroInterpolation(self, st, 1.0f, true);
+}
+
+void SetActiveAeroPhotoModeOverride(void* animComponent, bool active) noexcept {
+    if (!active) {
+        g_photoModeAeroOverrideComp.store(0ULL, std::memory_order_release);
+        return;
+    }
+    g_photoModeAeroOverrideComp.store(reinterpret_cast<uintptr_t>(animComponent), std::memory_order_release);
 }
 
 } // namespace ru::interp

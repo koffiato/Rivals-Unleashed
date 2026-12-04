@@ -1,0 +1,1216 @@
+// SPDX-License-Identifier: MIT
+#include "photomode/PhotoModeEffects.h"
+
+#include "core/Logger.h"
+#include "core/Memory.h"
+#include "core/NoDestruct.h"
+#include "frostbite/Types.h"
+#include "photomode/PhotoModeLutLoader.h"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#pragma warning(push, 0)
+#include <safetyhook.hpp>
+#pragma warning(pop)
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
+
+namespace ru::photomode {
+namespace {
+
+// ============================================================================
+// Verified NFS14.exe v1.4.0.0 x64 Addresses, Offsets & Prologues
+// ============================================================================
+
+constexpr uintptr_t kGlobalSettingsManagerPtr  = 0x141CACD28ULL; // SettingsManager*
+constexpr uintptr_t kAddrSettingsGetContainer  = 0x14016FAC0ULL; // SettingsManager::getContainer (leaf)
+constexpr uintptr_t kClassInfoGlobalPostProc   = 0x141F8D1F0ULL; // GlobalPostProcessSettings TI (size 0x220)
+constexpr uintptr_t kGlobalWorldRenderSettings = 0x141D04600ULL; // WorldRenderSettings*
+constexpr uintptr_t kGlobalVemPtr              = 0x141D3BA10ULL; // VisualEnvironmentManager*
+constexpr uintptr_t kAddrVemSetDirty           = 0x1406D2DA0ULL; // leaf: mov byte [rcx+0x2750], 1; ret
+
+// Inline hook targets (.pdata verified against unpacked NFS14.exe v1.4.0.0):
+constexpr uintptr_t kAddrColorGradingUpdate    = 0x1406F3C10ULL;
+constexpr uintptr_t kAddrColorGradingUpdateEnd = 0x1406F3C91ULL;
+constexpr uint8_t   kPrologueColorGradingUpdate[16] = {
+    0x40, 0x55, 0x57, 0x41, 0x55, 0x41, 0x56, 0x41,
+    0x57, 0x48, 0x8D, 0xAC, 0x24, 0x30, 0xFF, 0xFF
+};
+
+constexpr uintptr_t kAddrDx11LockTexture       = 0x1405F3B80ULL;
+constexpr uintptr_t kAddrDx11LockTextureEnd    = 0x1405F3BBCULL;
+constexpr uint8_t   kPrologueDx11LockTexture[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B,
+    0x44, 0x24, 0x60, 0xC6, 0x44, 0x24, 0x28, 0x01
+};
+
+constexpr uintptr_t kAddrDx11UnlockTexture     = 0x1405F7C80ULL;
+constexpr uintptr_t kAddrDx11UnlockTextureEnd  = 0x1405F7CB0ULL;
+constexpr uint8_t   kPrologueDx11UnlockTexture[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C,
+    0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48
+};
+
+constexpr uintptr_t kAddrVemUpdateStates       = 0x1406F3F60ULL;
+constexpr uintptr_t kAddrVemUpdateStatesEnd    = 0x1406F5196ULL;
+constexpr uint8_t   kPrologueVemUpdateStates[16] = {
+    0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41, 0x55,
+    0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x88
+};
+
+constexpr uintptr_t kAddrDrawRadialMotionBlur    = 0x1406A5110ULL;
+constexpr uintptr_t kAddrDrawRadialMotionBlurEnd = 0x1406A5177ULL;
+constexpr uint8_t   kPrologueDrawRadialMotionBlur[16] = {
+    0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x57, 0x41, 0x54,
+    0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x49, 0x8D
+};
+
+// VisualEnvironmentManager merged state offsets (vem + 0x1150 + subStateOffset):
+constexpr size_t kOffVemTonemapBloomScale = 0x12A0ULL; // Vec3 (0x1150 + 0x150 + 0x00)
+constexpr size_t kOffVemTonemapMiddleGray = 0x12B8ULL; // float (0x1150 + 0x150 + 0x18)
+constexpr size_t kOffVemSunFlareEnable    = 0x1844ULL; // bool (0x1150 + 0x4C0 + 0x234)
+constexpr size_t kOffVemDofEnable         = 0x18F8ULL; // bool (0x1150 + 0x750 + 0x58)
+constexpr size_t kOffVemFilmGrainEnable   = 0x1978ULL; // bool (0x1150 + 0x800 + 0x28)
+constexpr size_t kOffVemLensScopeState    = 0x1990ULL; // LensScopeState (0x1150 + 0x840)
+
+// ColorGradingUpdater always-resident identity LUT pointer offset:
+constexpr size_t kOffCguIdentityLutTex    = 0x11F0ULL;
+
+// GlobalPostProcessSettings (0x141F8D1F0, size 0x220) verified offsets:
+constexpr size_t kOffGppsForceBloomScale              = 0x020ULL; // Vec3 (-1,-1,-1 sentinel)
+constexpr size_t kOffGppsForceVignetteColor           = 0x030ULL; // Vec4 (.x == -1 sentinel)
+constexpr size_t kOffGppsFilmGrainColorScale          = 0x040ULL; // Vec3
+constexpr size_t kOffGppsBrightness                   = 0x050ULL; // Vec3 (1,1,1 neutral)
+constexpr size_t kOffGppsContrast                     = 0x060ULL; // Vec3 (1,1,1 neutral)
+constexpr size_t kOffGppsSaturation                   = 0x070ULL; // Vec3 (1,1,1 neutral)
+constexpr size_t kOffGppsForceMiddleGray              = 0x08CULL; // f32 (<= 0 sentinel)
+constexpr size_t kOffGppsForceExposure                = 0x0ACULL; // f32 (== -1 sentinel)
+constexpr size_t kOffGppsForceDofEnable               = 0x0B0ULL; // s32 (-1 defer, 0 off, 1 on)
+constexpr size_t kOffGppsForceDofBlurFactor           = 0x0B4ULL; // f32 (== -1 sentinel)
+constexpr size_t kOffGppsForceDofBlurAdd              = 0x0B8ULL; // f32 (== -1 sentinel)
+constexpr size_t kOffGppsForceDofFocusDistance        = 0x0BCULL; // f32 (== -1 sentinel)
+constexpr size_t kOffGppsForceSimpleDofNearStart      = 0x0C0ULL; // f32 (== -1 sentinel)
+constexpr size_t kOffGppsForceSimpleDofNearEnd        = 0x0C4ULL; // f32 (== -1 sentinel)
+constexpr size_t kOffGppsForceSimpleDofFarStart       = 0x0C8ULL; // f32 (== -1 sentinel)
+constexpr size_t kOffGppsForceSimpleDofFarEnd         = 0x0CCULL; // f32 (== -1 sentinel)
+constexpr size_t kOffGppsForceSimpleDofBlurMax        = 0x0D0ULL; // f32 (== -1 sentinel)
+constexpr size_t kOffGppsForceSpriteDofFarStart       = 0x0DCULL; // f32 (== -1 sentinel)
+constexpr size_t kOffGppsForceSpriteDofFarEnd         = 0x0E0ULL; // f32 (== -1 sentinel)
+constexpr size_t kOffGppsForceSpriteDofBlurMax        = 0x0E4ULL; // f32 (== -1 sentinel)
+constexpr size_t kOffGppsForceVignetteScale           = 0x0E8ULL; // Vec2 (.x == -1 sentinel)
+constexpr size_t kOffGppsForceVignetteExponent        = 0x0F0ULL; // f32 (== -1 sentinel)
+constexpr size_t kOffGppsForceTonemapMethod           = 0x0F4ULL; // s32 (== -1 sentinel; 0..2)
+constexpr size_t kOffGppsFilmGrainTextureScale        = 0x104ULL; // Vec2
+constexpr size_t kOffGppsLensScopeColorScale          = 0x10CULL; // f32 (default 6.0; use 1.0!)
+constexpr size_t kOffGppsHue                          = 0x110ULL; // f32 (0.0 neutral)
+constexpr size_t kOffGppsDofMethod                    = 0x13CULL; // s32 (0=Gaussian, 1=Sprite)
+constexpr size_t kOffGppsBlurEnable                   = 0x1E8ULL; // u8 (0 kills Vignette-Edge-Blur)
+constexpr size_t kOffGppsVignetteEnable               = 0x1F2ULL; // u8
+constexpr size_t kOffGppsColorGradingEnable           = 0x1F3ULL; // u8
+constexpr size_t kOffGppsColorTransformEnable         = 0x1F4ULL; // u8
+constexpr size_t kOffGppsFilmGrainEnable              = 0x1F6ULL; // u8
+constexpr size_t kOffGppsFilmGrainLinearFilter        = 0x1F7ULL; // u8
+constexpr size_t kOffGppsFilmGrainRandomEnable        = 0x1F8ULL; // u8
+constexpr size_t kOffGppsLensScopeEnable              = 0x1F9ULL; // u8
+constexpr size_t kOffGppsSpriteDofEnable              = 0x1FCULL; // u8
+constexpr size_t kOffGppsSpriteDofBuffer32bit         = 0x1FFULL; // u8
+constexpr size_t kOffGppsSpriteDofHalfRes             = 0x200ULL; // u8
+constexpr size_t kOffGppsForceLensScopeActive         = 0x207ULL; // u8
+
+// WorldRenderSettings verified offsets:
+constexpr size_t kOffWrsMotionBlurEnable   = 0x106ULL; // u8
+constexpr size_t kOffWrsScreenEffectEnable = 0x123ULL; // u8
+constexpr size_t kOffWrsLensFlaresEnable   = 0x267ULL; // u8
+constexpr size_t kOffWrsViewFxEnable       = 0x2BBULL; // u8
+
+// ============================================================================
+// Native Frostbite Interop Structs
+// ============================================================================
+
+struct LutBlendEntry {
+    float    weight;  // +0x00 (ignored for entry 0)
+    uint32_t pad;     // +0x04
+    void*    texture; // +0x08 (ITexture*)
+};
+static_assert(sizeof(LutBlendEntry) == 0x10, "Wrong LutBlendEntry size!");
+
+struct EastlLutVectorView {
+    LutBlendEntry* mpBegin;
+    LutBlendEntry* mpEnd;
+    LutBlendEntry* mpCapacity;
+    void*          mAllocator;
+};
+static_assert(sizeof(EastlLutVectorView) == 0x20, "Wrong EastlLutVectorView size!");
+
+struct MappedTexture {
+    void*    pData;      // +0x00
+    uint32_t rowPitch;   // +0x08
+    uint32_t slicePitch; // +0x0C
+};
+static_assert(sizeof(MappedTexture) == 0x10, "Wrong MappedTexture size!");
+
+struct alignas(16) LensScopeStateLayout {
+    float   color1[4];        // +0x00 Vec3 ChromaticAberrationColor1
+    float   color2[4];        // +0x10 Vec3 ChromaticAberrationColor2
+    int32_t realm;            // +0x20
+    float   blurScale;        // +0x24
+    float   blurCenter[2];    // +0x28 Vec2
+    float   strengths[2];     // +0x30 Vec2 ChromaticAberrationStrengths
+    float   displacement1[2]; // +0x38 Vec2
+    float   displacement2[2]; // +0x40 Vec2
+    float   radialCoeffs[2];  // +0x48 Vec2 RadialBlendDistanceCoefficients
+    uint8_t enable;           // +0x50
+    uint8_t pad[15];          // +0x51..+0x5F
+};
+static_assert(offsetof(LensScopeStateLayout, blurScale) == 0x24, "Wrong LensScopeState::blurScale!");
+static_assert(offsetof(LensScopeStateLayout, enable) == 0x50, "Wrong LensScopeState::enable!");
+
+struct GppsSnapshot {
+    bool    valid = false;
+    float   forceBloomScale[4]{};
+    float   forceVignetteColor[4]{};
+    float   filmGrainColorScale[4]{};
+    float   brightness[4]{};
+    float   contrast[4]{};
+    float   saturation[4]{};
+    float   forceMiddleGray = -1.0f;
+    float   forceExposure = -1.0f;
+    int32_t forceDofEnable = -1;
+    float   forceDofBlurFactor = -1.0f;
+    float   forceDofBlurAdd = -1.0f;
+    float   forceDofFocusDistance = -1.0f;
+    float   forceSimpleDof[5]{};
+    float   forceSpriteDofFar[3]{};
+    float   forceVignetteScale[2]{};
+    float   forceVignetteExponent = -1.0f;
+    int32_t forceTonemapMethod = -1;
+    float   filmGrainTextureScale[2]{};
+    float   lensScopeColorScale = 6.0f;
+    float   hue = 0.0f;
+    int32_t dofMethod = 0;
+    uint8_t blurEnable = 1;
+    uint8_t vignetteEnable = 1;
+    uint8_t colorGradingEnable = 1;
+    uint8_t colorTransformEnable = 1;
+    uint8_t filmGrainEnable = 1;
+    uint8_t filmGrainLinearFilter = 0;
+    uint8_t filmGrainRandomEnable = 0;
+    uint8_t lensScopeEnable = 1;
+    uint8_t spriteDofEnable = 0;
+    uint8_t spriteDofBuffer32bit = 0;
+    uint8_t spriteDofHalfRes = 1;
+    uint8_t forceLensScopeActive = 0;
+};
+
+struct WrsSnapshot {
+    bool    valid = false;
+    uint8_t motionBlurEnable = 1;
+    uint8_t screenEffectEnable = 1;
+    uint8_t lensFlaresEnable = 1;
+    uint8_t viewFxEnable = 1;
+};
+
+// Render-thread visible override snapshot (trivially copyable, synced under SRWLOCK).
+struct ActiveVemOverrides {
+    bool  forceDofEnable = false;
+    bool  dofEnabled = false;
+    bool  overrideFilmGrain = true;
+    bool  overrideLensScope = false;
+    bool  lensScopeActive = false;
+    float caAmount = 0.0f;
+    bool  suppressSunFlare = false;
+};
+
+// ============================================================================
+// Persistent Hook & Synchronization State (Zero thread_local, NoDestruct hooks)
+// ============================================================================
+
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+
+ru::NoDestruct<SafetyHookInline> g_hookColorGradingUpdate{};
+ru::NoDestruct<SafetyHookInline> g_hookDx11LockTexture{};
+ru::NoDestruct<SafetyHookInline> g_hookDx11UnlockTexture{};
+ru::NoDestruct<SafetyHookInline> g_hookVemUpdateStates{};
+ru::NoDestruct<SafetyHookInline> g_hookDrawRadialMotionBlur{};
+
+SRWLOCK g_effectsLock = SRWLOCK_INIT;
+std::atomic<bool> g_hooksInstalled{false};
+std::atomic<bool> g_effectsActive{false};
+std::atomic<int>  g_activeHookCalls{0};
+std::atomic<int>  g_activeCguCalls{0};
+
+// Atomic fast-path fields read by render-thread hooks:
+std::atomic<int>   g_activeLutIndex{0};
+std::atomic<float> g_activeLutStrength{1.0f};
+std::atomic<bool>  g_suppressRadialMotionBlur{false};
+
+// Protected by g_effectsLock:
+GppsSnapshot       g_gppsSnapshot{};
+WrsSnapshot        g_wrsSnapshot{};
+ActiveVemOverrides g_vemOverrides{};
+float              g_baseTonemapMiddleGray = 0.18f;
+float              g_baseTonemapBloomScale[3] = {0.35f, 0.35f, 0.35f};
+
+struct ActiveHookCallGuard {
+    ActiveHookCallGuard() noexcept {
+        g_activeHookCalls.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~ActiveHookCallGuard() noexcept {
+        g_activeHookCalls.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    ActiveHookCallGuard(const ActiveHookCallGuard&) = delete;
+    ActiveHookCallGuard& operator=(const ActiveHookCallGuard&) = delete;
+};
+
+struct ActiveCguCallGuard {
+    ActiveCguCallGuard() noexcept {
+        g_activeCguCalls.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~ActiveCguCallGuard() noexcept {
+        g_activeCguCalls.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    ActiveCguCallGuard(const ActiveCguCallGuard&) = delete;
+    ActiveCguCallGuard& operator=(const ActiveCguCallGuard&) = delete;
+};
+
+constexpr bool IsPlausiblePtr(uintptr_t addr) noexcept {
+    return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
+}
+
+bool VerifyFunctionPdataAndPrologue(
+    uintptr_t fnStart,
+    uintptr_t expectedMinEnd,
+    const uint8_t expectedPrologue[16],
+    const char* name) noexcept {
+    DWORD64 imageBase = 0;
+    const PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(static_cast<DWORD64>(fnStart), &imageBase, nullptr);
+    if (!rf || imageBase == 0) {
+        ru::log::Error("PhotoModeEffects: .pdata missing for %s @ 0x%llX.", name, static_cast<unsigned long long>(fnStart));
+        return false;
+    }
+    const uintptr_t actualStart = static_cast<uintptr_t>(imageBase) + rf->BeginAddress;
+    const uintptr_t actualEnd   = static_cast<uintptr_t>(imageBase) + rf->EndAddress;
+    if (actualStart != fnStart || actualEnd < expectedMinEnd) {
+        ru::log::Error(
+            "PhotoModeEffects: .pdata mismatch for %s (got 0x%llX..0x%llX, expected 0x%llX..>=0x%llX).",
+            name,
+            static_cast<unsigned long long>(actualStart),
+            static_cast<unsigned long long>(actualEnd),
+            static_cast<unsigned long long>(fnStart),
+            static_cast<unsigned long long>(expectedMinEnd));
+        return false;
+    }
+    if (!ru::mem::IsMemoryReadable(fnStart, 16) ||
+        std::memcmp(reinterpret_cast<const void*>(fnStart), expectedPrologue, 16) != 0) {
+        ru::log::Error("PhotoModeEffects: 16-byte prologue mismatch for %s @ 0x%llX.", name, static_cast<unsigned long long>(fnStart));
+        return false;
+    }
+    return true;
+}
+
+// ============================================================================
+// SEH-Guarded Leaf Engine Accessors (Trivially Destructible Locals Only)
+// ============================================================================
+
+using FnSettingsGetContainer = void*(__fastcall*)(uintptr_t settingsMgr, const fb::TypeInfo* ti);
+using FnVemSetDirty          = void(__fastcall*)(void* vem);
+
+uint8_t* TryGetGlobalPostProcessSettingsSeh() noexcept {
+    __try {
+        const uintptr_t settingsMgr = *reinterpret_cast<const uintptr_t*>(kGlobalSettingsManagerPtr);
+        if (!IsPlausiblePtr(settingsMgr)) {
+            return nullptr;
+        }
+        auto getContainer = reinterpret_cast<FnSettingsGetContainer>(kAddrSettingsGetContainer);
+        void* obj = getContainer(settingsMgr, reinterpret_cast<const fb::TypeInfo*>(kClassInfoGlobalPostProc));
+        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(obj))) {
+            return nullptr;
+        }
+        return static_cast<uint8_t*>(obj);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+uint8_t* TryGetWorldRenderSettingsSeh() noexcept {
+    __try {
+        const uintptr_t wrs = *reinterpret_cast<const uintptr_t*>(kGlobalWorldRenderSettings);
+        if (!IsPlausiblePtr(wrs)) {
+            return nullptr;
+        }
+        return reinterpret_cast<uint8_t*>(wrs);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+uint8_t* TryGetVisualEnvironmentManagerSeh() noexcept {
+    __try {
+        const uintptr_t vem = *reinterpret_cast<const uintptr_t*>(kGlobalVemPtr);
+        if (!IsPlausiblePtr(vem)) {
+            return nullptr;
+        }
+        return reinterpret_cast<uint8_t*>(vem);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+void TryMarkVemDirtySeh(uint8_t* vem) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(vem))) {
+        return;
+    }
+    __try {
+        auto setDirty = reinterpret_cast<FnVemSetDirty>(kAddrVemSetDirty);
+        setDirty(vem);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+bool SnapshotGppsSeh(uint8_t* gpps, GppsSnapshot* out) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(gpps)) || out == nullptr) {
+        return false;
+    }
+    __try {
+        std::memcpy(out->forceBloomScale,     gpps + kOffGppsForceBloomScale,     16);
+        std::memcpy(out->forceVignetteColor,  gpps + kOffGppsForceVignetteColor,  16);
+        std::memcpy(out->filmGrainColorScale, gpps + kOffGppsFilmGrainColorScale, 16);
+        std::memcpy(out->brightness,          gpps + kOffGppsBrightness,          16);
+        std::memcpy(out->contrast,            gpps + kOffGppsContrast,            16);
+        std::memcpy(out->saturation,          gpps + kOffGppsSaturation,          16);
+        std::memcpy(&out->forceMiddleGray,       gpps + kOffGppsForceMiddleGray,       4);
+        std::memcpy(&out->forceExposure,         gpps + kOffGppsForceExposure,         4);
+        std::memcpy(&out->forceDofEnable,        gpps + kOffGppsForceDofEnable,        4);
+        std::memcpy(&out->forceDofBlurFactor,    gpps + kOffGppsForceDofBlurFactor,    4);
+        std::memcpy(&out->forceDofBlurAdd,       gpps + kOffGppsForceDofBlurAdd,       4);
+        std::memcpy(&out->forceDofFocusDistance, gpps + kOffGppsForceDofFocusDistance, 4);
+        std::memcpy(out->forceSimpleDof,         gpps + kOffGppsForceSimpleDofNearStart, 20);
+        std::memcpy(out->forceSpriteDofFar,      gpps + kOffGppsForceSpriteDofFarStart,  12);
+        std::memcpy(out->forceVignetteScale,     gpps + kOffGppsForceVignetteScale,       8);
+        std::memcpy(&out->forceVignetteExponent, gpps + kOffGppsForceVignetteExponent,    4);
+        std::memcpy(&out->forceTonemapMethod,    gpps + kOffGppsForceTonemapMethod,       4);
+        std::memcpy(out->filmGrainTextureScale,  gpps + kOffGppsFilmGrainTextureScale,    8);
+        std::memcpy(&out->lensScopeColorScale,   gpps + kOffGppsLensScopeColorScale,      4);
+        std::memcpy(&out->hue,                   gpps + kOffGppsHue,                      4);
+        std::memcpy(&out->dofMethod,             gpps + kOffGppsDofMethod,                4);
+        out->blurEnable            = gpps[kOffGppsBlurEnable];
+        out->vignetteEnable        = gpps[kOffGppsVignetteEnable];
+        out->colorGradingEnable    = gpps[kOffGppsColorGradingEnable];
+        out->colorTransformEnable  = gpps[kOffGppsColorTransformEnable];
+        out->filmGrainEnable       = gpps[kOffGppsFilmGrainEnable];
+        out->filmGrainLinearFilter = gpps[kOffGppsFilmGrainLinearFilter];
+        out->filmGrainRandomEnable = gpps[kOffGppsFilmGrainRandomEnable];
+        out->lensScopeEnable       = gpps[kOffGppsLensScopeEnable];
+        out->spriteDofEnable       = gpps[kOffGppsSpriteDofEnable];
+        out->spriteDofBuffer32bit  = gpps[kOffGppsSpriteDofBuffer32bit];
+        out->spriteDofHalfRes      = gpps[kOffGppsSpriteDofHalfRes];
+        out->forceLensScopeActive  = gpps[kOffGppsForceLensScopeActive];
+        out->valid = true;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out->valid = false;
+        return false;
+    }
+}
+
+void RestoreGppsSeh(uint8_t* gpps, const GppsSnapshot* snap) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(gpps)) || snap == nullptr || !snap->valid) {
+        return;
+    }
+    __try {
+        std::memcpy(gpps + kOffGppsForceBloomScale,        snap->forceBloomScale,     16);
+        std::memcpy(gpps + kOffGppsForceVignetteColor,     snap->forceVignetteColor,  16);
+        std::memcpy(gpps + kOffGppsFilmGrainColorScale,    snap->filmGrainColorScale, 16);
+        std::memcpy(gpps + kOffGppsBrightness,             snap->brightness,          16);
+        std::memcpy(gpps + kOffGppsContrast,               snap->contrast,            16);
+        std::memcpy(gpps + kOffGppsSaturation,             snap->saturation,          16);
+        std::memcpy(gpps + kOffGppsForceMiddleGray,        &snap->forceMiddleGray,       4);
+        std::memcpy(gpps + kOffGppsForceExposure,          &snap->forceExposure,         4);
+        std::memcpy(gpps + kOffGppsForceDofEnable,         &snap->forceDofEnable,        4);
+        std::memcpy(gpps + kOffGppsForceDofBlurFactor,     &snap->forceDofBlurFactor,    4);
+        std::memcpy(gpps + kOffGppsForceDofBlurAdd,        &snap->forceDofBlurAdd,       4);
+        std::memcpy(gpps + kOffGppsForceDofFocusDistance,  &snap->forceDofFocusDistance, 4);
+        std::memcpy(gpps + kOffGppsForceSimpleDofNearStart, snap->forceSimpleDof,       20);
+        std::memcpy(gpps + kOffGppsForceSpriteDofFarStart,  snap->forceSpriteDofFar,    12);
+        std::memcpy(gpps + kOffGppsForceVignetteScale,      snap->forceVignetteScale,    8);
+        std::memcpy(gpps + kOffGppsForceVignetteExponent,  &snap->forceVignetteExponent, 4);
+        std::memcpy(gpps + kOffGppsForceTonemapMethod,     &snap->forceTonemapMethod,    4);
+        std::memcpy(gpps + kOffGppsFilmGrainTextureScale,   snap->filmGrainTextureScale, 8);
+        std::memcpy(gpps + kOffGppsLensScopeColorScale,    &snap->lensScopeColorScale,   4);
+        std::memcpy(gpps + kOffGppsHue,                    &snap->hue,                   4);
+        std::memcpy(gpps + kOffGppsDofMethod,              &snap->dofMethod,             4);
+        gpps[kOffGppsBlurEnable]            = snap->blurEnable;
+        gpps[kOffGppsVignetteEnable]        = snap->vignetteEnable;
+        gpps[kOffGppsColorGradingEnable]    = snap->colorGradingEnable;
+        gpps[kOffGppsColorTransformEnable]  = snap->colorTransformEnable;
+        gpps[kOffGppsFilmGrainEnable]       = snap->filmGrainEnable;
+        gpps[kOffGppsFilmGrainLinearFilter] = snap->filmGrainLinearFilter;
+        gpps[kOffGppsFilmGrainRandomEnable] = snap->filmGrainRandomEnable;
+        gpps[kOffGppsLensScopeEnable]       = snap->lensScopeEnable;
+        gpps[kOffGppsSpriteDofEnable]       = snap->spriteDofEnable;
+        gpps[kOffGppsSpriteDofBuffer32bit]  = snap->spriteDofBuffer32bit;
+        gpps[kOffGppsSpriteDofHalfRes]      = snap->spriteDofHalfRes;
+        gpps[kOffGppsForceLensScopeActive]  = snap->forceLensScopeActive;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+bool SnapshotWrsSeh(uint8_t* wrs, WrsSnapshot* out) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(wrs)) || out == nullptr) {
+        return false;
+    }
+    __try {
+        out->motionBlurEnable   = wrs[kOffWrsMotionBlurEnable];
+        out->screenEffectEnable = wrs[kOffWrsScreenEffectEnable];
+        out->lensFlaresEnable   = wrs[kOffWrsLensFlaresEnable];
+        out->viewFxEnable       = wrs[kOffWrsViewFxEnable];
+        out->valid = true;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out->valid = false;
+        return false;
+    }
+}
+
+void RestoreWrsSeh(uint8_t* wrs, const WrsSnapshot* snap) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(wrs)) || snap == nullptr || !snap->valid) {
+        return;
+    }
+    __try {
+        wrs[kOffWrsMotionBlurEnable]   = snap->motionBlurEnable;
+        wrs[kOffWrsScreenEffectEnable] = snap->screenEffectEnable;
+        wrs[kOffWrsLensFlaresEnable]   = snap->lensFlaresEnable;
+        wrs[kOffWrsViewFxEnable]       = snap->viewFxEnable;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void ReadVemTonemapBaselineSeh(uint8_t* vem, float* outMiddleGray, float outBloomScale[3]) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(vem))) {
+        return;
+    }
+    __try {
+        float mg = 0.18f;
+        float bs[3] = {0.35f, 0.35f, 0.35f};
+        std::memcpy(&mg, vem + kOffVemTonemapMiddleGray, sizeof(float));
+        std::memcpy(bs,  vem + kOffVemTonemapBloomScale, sizeof(bs));
+        if (std::isfinite(mg) && mg >= 0.04f && mg <= 0.8f) {
+            *outMiddleGray = mg;
+        }
+        const float bLenSq = bs[0] * bs[0] + bs[1] * bs[1] + bs[2] * bs[2];
+        if (std::isfinite(bLenSq) && bLenSq > 1e-5f && bLenSq < 100.0f) {
+            outBloomScale[0] = bs[0];
+            outBloomScale[1] = bs[1];
+            outBloomScale[2] = bs[2];
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void ApplyVemOverridesSeh(uint8_t* vem, const ActiveVemOverrides* ov) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(vem)) || ov == nullptr) {
+        return;
+    }
+    __try {
+        // GOTCHA #4: SpriteDoF setup in WorldRenderer::setupView (0x1406D068F) ONLY checks
+        // merged VE.Dof.Enable (vem + 0x18F8) and ignores gpps->ForceDofEnable (+0xB0).
+        if (ov->forceDofEnable) {
+            vem[kOffVemDofEnable] = ov->dofEnabled ? 1u : 0u;
+        }
+
+        // GOTCHA #3: VE.FilmGrain.Enable takes precedence over GPPS FilmGrain settings.
+        // Zeroing it ensures Photo Mode's GPPS FilmGrain slider always has sole control.
+        if (ov->overrideFilmGrain) {
+            vem[kOffVemFilmGrainEnable] = 0u;
+        }
+
+        // Native SunFlare suppression when Lens Flare is turned off.
+        if (ov->suppressSunFlare) {
+            vem[kOffVemSunFlareEnable] = 0u;
+        }
+
+        // Native LensScope Chromatic Aberration (vem + 0x1990).
+        // Complementary Color1/Color2 sum to (1,1,1) to work around the engine bug at
+        // 0x1405C1107..0x1405C111C where aberrationColor0 is forced to (0,0,0,1).
+        if (ov->overrideLensScope) {
+            auto* ls = reinterpret_cast<LensScopeStateLayout*>(vem + kOffVemLensScopeState);
+            if (ov->lensScopeActive && ov->caAmount > 0.001f) {
+                const float ca = (std::clamp)(ov->caAmount, 0.0f, 1.0f);
+                const float disp = 0.0015f + 0.0115f * ca;
+                ls->color1[0] = 1.0f; ls->color1[1] = 0.5f; ls->color1[2] = 0.0f; ls->color1[3] = 0.0f;
+                ls->color2[0] = 0.0f; ls->color2[1] = 0.5f; ls->color2[2] = 1.0f; ls->color2[3] = 0.0f;
+                ls->blurScale = 0.0f;
+                ls->blurCenter[0] = 0.5f;
+                ls->blurCenter[1] = 0.5f;
+                ls->strengths[0] = 1.0f;
+                ls->strengths[1] = 1.0f;
+                ls->displacement1[0] = disp;
+                ls->displacement1[1] = disp;
+                ls->displacement2[0] = -disp;
+                ls->displacement2[1] = -disp;
+                // Keep screen center razor-sharp (alpha ~ 0 at center) while fringing cleanly toward edges.
+                ls->radialCoeffs[0] = 0.25f;
+                ls->radialCoeffs[1] = 0.15f + 0.70f * ca;
+                ls->enable = 1u;
+            } else {
+                ls->enable = 0u;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+bool TryCopyLutEntriesSeh(
+    void* cgu,
+    const EastlLutVectorView* srcVec,
+    LutBlendEntry outEntries[8],
+    int* outCount) noexcept {
+    if (outEntries == nullptr || outCount == nullptr) {
+        return false;
+    }
+    *outCount = 0;
+    __try {
+        int count = 0;
+        if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(srcVec)) &&
+            IsPlausiblePtr(reinterpret_cast<uintptr_t>(srcVec->mpBegin)) &&
+            srcVec->mpEnd >= srcVec->mpBegin) {
+            const ptrdiff_t rawCount = srcVec->mpEnd - srcVec->mpBegin;
+            if (rawCount > 0 && rawCount <= 64) {
+                const int copyN = static_cast<int>((std::min)(rawCount, ptrdiff_t{7}));
+                for (int i = 0; i < copyN; ++i) {
+                    outEntries[i] = srcVec->mpBegin[i];
+                }
+                count = copyN;
+            }
+        }
+        if (count == 0 && IsPlausiblePtr(reinterpret_cast<uintptr_t>(cgu))) {
+            void* identityTex = *reinterpret_cast<void* const*>(
+                static_cast<const uint8_t*>(cgu) + kOffCguIdentityLutTex);
+            if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(identityTex))) {
+                outEntries[0].weight  = 1.0f;
+                outEntries[0].pad     = 0u;
+                outEntries[0].texture = identityTex;
+                count = 1;
+            }
+        }
+        *outCount = count;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *outCount = 0;
+        return false;
+    }
+}
+
+void WriteGppsAndWrsApplySeh(
+    uint8_t* gpps,
+    uint8_t* wrs,
+    const GppsSnapshot* origGpps,
+    const WrsSnapshot* origWrs,
+    const PhotoModeEffectsState* s,
+    float focalLengthMm,
+    float focusDistM,
+    float baseMiddleGray,
+    const float baseBloomScale[3]) noexcept {
+    __try {
+        if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(gpps))) {
+            // Ensure native 3D LUT and 4x4 ColorTransform pipelines are enabled.
+            gpps[kOffGppsColorGradingEnable]   = 1u;
+            gpps[kOffGppsColorTransformEnable] = 1u;
+
+            // --- Tab 2: Native Depth of Field (Real 35mm Thin-Lens Optical Math) ---
+            const float N = GetFStopValue(s->fStopIndex);
+            if (N > 0.0f) {
+                const float fMm = (std::clamp)(focalLengthMm, 10.0f, 300.0f);
+                const float fM  = fMm * 0.001f;
+                const float S   = (std::clamp)(focusDistM, 0.3f, 500.0f);
+                constexpr float kCocM = 0.00003f; // 0.03 mm 35mm full-frame circle of confusion
+                constexpr float kSensorHeightM = 0.024f; // 24 mm vertical full-frame height
+
+                const float H = (fM * fM) / (N * kCocM) + fM;
+                const float dNear = (std::clamp)(
+                    (S * (H - fM)) / (std::max)(H + S - 2.0f * fM, 0.01f),
+                    0.05f, (std::max)(0.05f, S - 0.05f));
+                const float dFar = (S < (H - fM - 1e-4f))
+                    ? (std::min)((S * (H - fM)) / (std::max)(H - S, 1e-4f), 5000.0f)
+                    : 5000.0f;
+
+                const float cocInfFrac = (fM * fM) / (N * (std::max)(S - fM, 0.1f) * kSensorHeightM);
+                const float negOne = -1.0f;
+                const float one    = 1.0f;
+                const int32_t dofOn = 1;
+
+                std::memcpy(gpps + kOffGppsForceDofEnable,        &dofOn, 4);
+                std::memcpy(gpps + kOffGppsForceDofBlurFactor,    &one,   4);
+                std::memcpy(gpps + kOffGppsForceDofBlurAdd,       &negOne, 4);
+                std::memcpy(gpps + kOffGppsForceDofFocusDistance, &S,     4);
+
+                if (s->dofMode == 0) {
+                    // Bokeh mode (DofMethod_Sprite = 1, Far-field bokeh)
+                    const int32_t methodSprite = 1;
+                    const float farSpan = (std::max)(0.05f, dFar - S);
+                    const float farStart = (std::clamp)(farSpan, 0.05f, 2000.0f);
+                    const float farEnd   = (std::clamp)(
+                        farStart + (std::max)(0.5f, farSpan * 2.5f + S * 0.35f),
+                        farStart + 0.25f, 5000.0f);
+                    const float spriteBlurMax = (std::clamp)(cocInfFrac * 100.0f, 0.35f, 8.0f);
+
+                    std::memcpy(gpps + kOffGppsDofMethod, &methodSprite, 4);
+                    gpps[kOffGppsSpriteDofEnable]      = 1u;
+                    gpps[kOffGppsSpriteDofBuffer32bit] = 1u;
+                    gpps[kOffGppsSpriteDofHalfRes]     = 0u;
+
+                    std::memcpy(gpps + kOffGppsForceSpriteDofFarStart, &farStart,      4);
+                    std::memcpy(gpps + kOffGppsForceSpriteDofFarEnd,   &farEnd,        4);
+                    std::memcpy(gpps + kOffGppsForceSpriteDofBlurMax,  &spriteBlurMax, 4);
+
+                    // Clear Gaussian overrides to sentinel -1.0f.
+                    const float resetSimple[5] = {-1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
+                    std::memcpy(gpps + kOffGppsForceSimpleDofNearStart, resetSimple, 20);
+                } else {
+                    // Gaussian Near+Far mode (DofMethod_Gaussian = 0)
+                    const int32_t methodGaussian = 0;
+                    const float nearEnd   = (std::clamp)(dNear, 0.05f, (std::max)(0.05f, S - 0.05f));
+                    const float nearStart = (std::clamp)(dNear * 0.45f, 0.02f, (std::max)(0.02f, nearEnd - 0.03f));
+                    const float farStart  = (std::clamp)(dFar, S + 0.05f, 2500.0f);
+                    const float farEnd    = (std::clamp)(
+                        dFar + (std::max)(1.0f, (dFar - S) * 2.5f + S * 0.5f),
+                        farStart + 0.25f, 5000.0f);
+                    const float simpleBlurMax = (std::clamp)(cocInfFrac * 18.0f, 0.15f, 1.0f);
+
+                    std::memcpy(gpps + kOffGppsDofMethod, &methodGaussian, 4);
+                    const float simpleVals[5] = {nearStart, nearEnd, farStart, farEnd, simpleBlurMax};
+                    std::memcpy(gpps + kOffGppsForceSimpleDofNearStart, simpleVals, 20);
+
+                    const float resetSprite[3] = {-1.0f, -1.0f, -1.0f};
+                    std::memcpy(gpps + kOffGppsForceSpriteDofFarStart, resetSprite, 12);
+                }
+            } else {
+                // DoF explicitly OFF: reset all force overrides and force Gaussian DoF disabled.
+                const int32_t dofOff = 0;
+                const float negOne = -1.0f;
+                const float resetSimple[5] = {-1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
+                const float resetSprite[3] = {-1.0f, -1.0f, -1.0f};
+                std::memcpy(gpps + kOffGppsForceDofEnable,          &dofOff,     4);
+                std::memcpy(gpps + kOffGppsForceDofBlurFactor,      &negOne,     4);
+                std::memcpy(gpps + kOffGppsForceDofBlurAdd,         &negOne,     4);
+                std::memcpy(gpps + kOffGppsForceDofFocusDistance,   &negOne,     4);
+                std::memcpy(gpps + kOffGppsForceSimpleDofNearStart, resetSimple, 20);
+                std::memcpy(gpps + kOffGppsForceSpriteDofFarStart,  resetSprite, 12);
+                if (origGpps != nullptr && origGpps->valid) {
+                    std::memcpy(gpps + kOffGppsDofMethod, &origGpps->dofMethod, 4);
+                    gpps[kOffGppsSpriteDofEnable]      = origGpps->spriteDofEnable;
+                    gpps[kOffGppsSpriteDofBuffer32bit] = origGpps->spriteDofBuffer32bit;
+                    gpps[kOffGppsSpriteDofHalfRes]     = origGpps->spriteDofHalfRes;
+                }
+            }
+
+            // --- Tab 2: Native Vignette (GOTCHA #1 & #2) ---
+            // GOTCHA #2: Always set gpps->BlurEnable (+0x1E8) = 0 in Photo Mode so ForceVignette*
+            // never activates unwanted Vignette-Edge-Blur (and also suppresses ViewFx BlurAdd).
+            gpps[kOffGppsBlurEnable] = 0u;
+
+            const float vig = (std::clamp)(s->vignette, 0.0f, 1.0f);
+            if (vig > 0.001f) {
+                gpps[kOffGppsVignetteEnable] = 1u;
+                const float scale[2] = {0.45f + 0.85f * vig, 0.45f + 0.85f * vig};
+                const float exponent = 2.6f - 1.1f * vig; // Higher vignette widens & deepens corners
+                const float color[4] = {0.0f, 0.0f, 0.0f, 0.20f + 0.80f * vig};
+                std::memcpy(gpps + kOffGppsForceVignetteScale,    scale,     8);
+                std::memcpy(gpps + kOffGppsForceVignetteExponent, &exponent, 4);
+                std::memcpy(gpps + kOffGppsForceVignetteColor,    color,    16);
+            } else {
+                // GOTCHA #1: Must reset all 3 ForceVignette* fields to -1.0f sentinel!
+                const float resetScale[2] = {-1.0f, -1.0f};
+                const float resetExp      = -1.0f;
+                const float resetColor[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
+                std::memcpy(gpps + kOffGppsForceVignetteScale,    resetScale, 8);
+                std::memcpy(gpps + kOffGppsForceVignetteExponent, &resetExp,  4);
+                std::memcpy(gpps + kOffGppsForceVignetteColor,    resetColor, 16);
+                gpps[kOffGppsVignetteEnable] = 0u;
+            }
+
+            // --- Tab 2: Native Film Grain (GOTCHA #3 handled in VEM post-hook) ---
+            const float grain = (std::clamp)(s->filmGrain, 0.0f, 1.0f);
+            if (grain > 0.001f) {
+                gpps[kOffGppsFilmGrainEnable]       = 1u;
+                gpps[kOffGppsFilmGrainLinearFilter] = 1u;
+                gpps[kOffGppsFilmGrainRandomEnable] = 1u;
+                const float grainAmp = grain * 0.09f; // Default 0.005 is subtle; 0.09 gives rich 35mm grain
+                const float grainColor[4] = {grainAmp, grainAmp, grainAmp, 0.0f};
+                const float grainTexScale[2] = {1.0f, 1.0f};
+                std::memcpy(gpps + kOffGppsFilmGrainColorScale,   grainColor,    16);
+                std::memcpy(gpps + kOffGppsFilmGrainTextureScale, grainTexScale,  8);
+            } else {
+                gpps[kOffGppsFilmGrainEnable]       = 0u;
+                gpps[kOffGppsFilmGrainRandomEnable] = 0u;
+                const float zeroGrain[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                std::memcpy(gpps + kOffGppsFilmGrainColorScale, zeroGrain, 16);
+            }
+
+            // --- Tab 2: Native LensScope Chromatic Aberration ---
+            const float ca = (std::clamp)(s->chromaticAberration, 0.0f, 1.0f);
+            if (ca > 0.001f) {
+                gpps[kOffGppsLensScopeEnable]      = 1u;
+                gpps[kOffGppsForceLensScopeActive] = 1u;
+                const float unityScale = 1.0f; // CRITICAL: default 6.0f blows out HDR!
+                std::memcpy(gpps + kOffGppsLensScopeColorScale, &unityScale, 4);
+            } else {
+                gpps[kOffGppsForceLensScopeActive] = 0u;
+                gpps[kOffGppsLensScopeEnable]      = 0u;
+                if (origGpps != nullptr && origGpps->valid) {
+                    std::memcpy(gpps + kOffGppsLensScopeColorScale, &origGpps->lensScopeColorScale, 4);
+                }
+            }
+
+            // --- Tab 3: Native Color & Exposure ---
+            const float ev = (std::clamp)(s->exposureEv, -3.0f, 3.0f);
+            const float disabledExposure = -1.0f;
+            std::memcpy(gpps + kOffGppsForceExposure, &disabledExposure, 4);
+            if (std::fabs(ev) > 1e-3f) {
+                // Scale scene VE MiddleGray by 2^EV so exposure adapts across Noon & Night cleanly.
+                const float targetMiddleGray = (std::clamp)(
+                    baseMiddleGray * std::pow(2.0f, ev), 0.01f, 4.0f);
+                std::memcpy(gpps + kOffGppsForceMiddleGray, &targetMiddleGray, 4);
+            } else {
+                const float disabledMg = -1.0f; // <= 0.0f disables ForceMiddleGray
+                std::memcpy(gpps + kOffGppsForceMiddleGray, &disabledMg, 4);
+            }
+
+            // Tonemap method (-1 = Default, 0 = Linear, 1 = Filmic, 2 = FilmicNeutral)
+            const int32_t tm = (s->tonemapMethod >= 0 && s->tonemapMethod <= 2) ? s->tonemapMethod : -1;
+            std::memcpy(gpps + kOffGppsForceTonemapMethod, &tm, 4);
+
+            // Bloom (1.0f = scene VE default sentinel (-1,-1,-1); 0.0f = off; otherwise scaled)
+            const float bloom = (std::clamp)(s->bloom, 0.0f, 2.0f);
+            if (std::fabs(bloom - 1.0f) < 1e-3f) {
+                const float sentinelBloom[4] = {-1.0f, -1.0f, -1.0f, 0.0f};
+                std::memcpy(gpps + kOffGppsForceBloomScale, sentinelBloom, 16);
+            } else if (bloom <= 1e-3f) {
+                const float zeroBloom[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                std::memcpy(gpps + kOffGppsForceBloomScale, zeroBloom, 16);
+            } else {
+                const float scaledBloom[4] = {
+                    baseBloomScale[0] * bloom,
+                    baseBloomScale[1] * bloom,
+                    baseBloomScale[2] * bloom,
+                    0.0f
+                };
+                std::memcpy(gpps + kOffGppsForceBloomScale, scaledBloom, 16);
+            }
+
+            // ColorTransform: Brightness (RGB Tint), Contrast, Saturation, Hue
+            const float sat = (std::clamp)(s->saturation, 0.0f, 2.0f);
+            const float con = (std::clamp)(s->contrast,   0.5f, 1.5f);
+            const float rT  = (std::clamp)(s->redTint,    0.5f, 1.5f);
+            const float gT  = (std::clamp)(s->greenTint,  0.5f, 1.5f);
+            const float bT  = (std::clamp)(s->blueTint,   0.5f, 1.5f);
+            const float hue = (std::clamp)(s->hue,       -180.0f, 180.0f);
+
+            const float brightVec[4] = {rT,  gT,  bT,  0.0f};
+            const float conVec[4]    = {con, con, con, 0.0f};
+            const float satVec[4]    = {sat, sat, sat, 0.0f};
+            std::memcpy(gpps + kOffGppsBrightness, brightVec, 16);
+            std::memcpy(gpps + kOffGppsContrast,   conVec,    16);
+            std::memcpy(gpps + kOffGppsSaturation, satVec,    16);
+            std::memcpy(gpps + kOffGppsHue,        &hue,       4);
+        }
+
+        // --- WorldRenderSettings: Lens Flare & Gameplay Screen-FX Suppression ---
+        if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(wrs))) {
+            wrs[kOffWrsLensFlaresEnable] = s->lensFlare ? 1u : 0u;
+            if (s->hideGameplayFx) {
+                wrs[kOffWrsScreenEffectEnable] = 0u;
+                wrs[kOffWrsViewFxEnable]       = 0u;
+                wrs[kOffWrsMotionBlurEnable]   = s->rollingShotMotionBlur ? 1u : 0u;
+            } else if (origWrs != nullptr && origWrs->valid) {
+                wrs[kOffWrsScreenEffectEnable] = origWrs->screenEffectEnable;
+                wrs[kOffWrsViewFxEnable]       = origWrs->viewFxEnable;
+                wrs[kOffWrsMotionBlurEnable]   = s->rollingShotMotionBlur ? 1u : origWrs->motionBlurEnable;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// ============================================================================
+// Detours
+// ============================================================================
+
+void __fastcall Hook_ColorGradingUpdater_Update(
+    void* cgu,
+    void* lutVecPtr,
+    const void* colorTransformMat4,
+    void* gpps) {
+    ActiveHookCallGuard guard;
+    ActiveCguCallGuard cguGuard;
+
+    if (g_effectsActive.load(std::memory_order_acquire)) {
+        const int lutIdx = g_activeLutIndex.load(std::memory_order_acquire);
+        const float strength = (std::clamp)(g_activeLutStrength.load(std::memory_order_acquire), 0.0f, 1.0f);
+        if (lutIdx >= 1 && lutIdx <= kShippedLutCount && strength > 0.001f) {
+            void* sentinelTex = GetShippedLutSentinelTexture(lutIdx);
+            if (sentinelTex != nullptr) {
+                LutBlendEntry localEntries[8]{};
+                int count = 0;
+
+                if (strength >= 0.999f) {
+                    // 100% selected LUT: single base entry (entry 0 weight is ignored by Frostbite).
+                    localEntries[0].weight  = 1.0f;
+                    localEntries[0].pad     = 0u;
+                    localEntries[0].texture = sentinelTex;
+                    count = 1;
+                } else {
+                    // Blend target LUT over active world LUTs (or identity LUT if empty), strictly <= 8 entries!
+                    TryCopyLutEntriesSeh(
+                        cgu,
+                        static_cast<const EastlLutVectorView*>(lutVecPtr),
+                        localEntries,
+                        &count);
+                    if (count > 7) {
+                        count = 7;
+                    }
+                    localEntries[count].weight  = strength;
+                    localEntries[count].pad     = 0u;
+                    localEntries[count].texture = sentinelTex;
+                    ++count;
+                }
+
+                EastlLutVectorView localVec{
+                    localEntries,
+                    localEntries + count,
+                    localEntries + 8,
+                    nullptr
+                };
+                g_hookColorGradingUpdate->fastcall<void>(cgu, &localVec, colorTransformMat4, gpps);
+                return;
+            }
+        }
+    }
+
+    g_hookColorGradingUpdate->fastcall<void>(cgu, lutVecPtr, colorTransformMat4, gpps);
+}
+
+bool __fastcall Hook_Dx11RenderDevice_LockTexture(
+    void* device,
+    void* tex,
+    uint32_t mipLevel,
+    uint32_t lockFlags,
+    MappedTexture* outMapped) {
+    ActiveHookCallGuard guard;
+
+    if (const uint8_t* pixels = LookupShippedLutPixels(tex); pixels != nullptr) {
+        if (outMapped != nullptr) {
+            outMapped->pData      = const_cast<uint8_t*>(pixels);
+            outMapped->rowPitch   = kLutRowPitch;   // 128
+            outMapped->slicePitch = kLutSlicePitch; // 4096
+        }
+        return true;
+    }
+
+    return g_hookDx11LockTexture->fastcall<bool>(device, tex, mipLevel, lockFlags, outMapped);
+}
+
+void __fastcall Hook_Dx11RenderDevice_UnlockTexture(
+    void* device,
+    void* tex,
+    uint32_t mipLevel) {
+    ActiveHookCallGuard guard;
+
+    if (IsShippedLutSentinelTexture(tex)) {
+        return;
+    }
+
+    g_hookDx11UnlockTexture->fastcall<void>(device, tex, mipLevel);
+}
+
+void __fastcall Hook_Vem_UpdateStates(void* vem) {
+    ActiveHookCallGuard guard;
+
+    g_hookVemUpdateStates->fastcall<void>(vem);
+
+    if (g_effectsActive.load(std::memory_order_acquire) && vem != nullptr) {
+        ActiveVemOverrides ov{};
+        AcquireSRWLockShared(&g_effectsLock);
+        ov = g_vemOverrides;
+        ReleaseSRWLockShared(&g_effectsLock);
+        ApplyVemOverridesSeh(static_cast<uint8_t*>(vem), &ov);
+    }
+}
+
+void __fastcall Hook_RacingFeatures_DrawRadialMotionBlur(
+    void* self,
+    void* renderCtx,
+    uint32_t viewIndex,
+    void* renderView,
+    void* param5,
+    void* param6) {
+    ActiveHookCallGuard guard;
+
+    if (g_effectsActive.load(std::memory_order_acquire) &&
+        g_suppressRadialMotionBlur.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    g_hookDrawRadialMotionBlur->fastcall<void>(self, renderCtx, viewIndex, renderView, param5, param6);
+}
+
+} // namespace
+
+// ============================================================================
+// Public Helpers & Lifecycle API
+// ============================================================================
+
+float GetFStopValue(int fStopIndex) noexcept {
+    static constexpr std::array<float, kFStopCount> kFStops = {
+        0.0f, 1.4f, 2.0f, 2.8f, 4.0f, 5.6f, 8.0f, 11.0f, 16.0f, 22.0f
+    };
+    if (fStopIndex <= 0 || fStopIndex >= kFStopCount) {
+        return 0.0f;
+    }
+    return kFStops[static_cast<size_t>(fStopIndex)];
+}
+
+const char* GetFStopLabel(int fStopIndex) noexcept {
+    static constexpr std::array<const char*, kFStopCount> kLabels = {
+        "OFF", "f/1.4", "f/2.0", "f/2.8", "f/4.0", "f/5.6", "f/8.0", "f/11", "f/16", "f/22"
+    };
+    if (fStopIndex < 0 || fStopIndex >= kFStopCount) {
+        return "OFF";
+    }
+    return kLabels[static_cast<size_t>(fStopIndex)];
+}
+
+const char* GetTonemapMethodLabel(int tonemapMethod) noexcept {
+    switch (tonemapMethod) {
+        case 0:  return "Linear";
+        case 1:  return "Filmic";
+        case 2:  return "Filmic Neutral";
+        default: return "Default";
+    }
+}
+
+void InstallPhotoModeEffects() noexcept {
+    if (g_hooksInstalled.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    auto installOne = [](
+        ru::NoDestruct<SafetyHookInline>& slot,
+        uintptr_t addr,
+        uintptr_t minEnd,
+        const uint8_t prologue[16],
+        void* detour,
+        const char* label) -> bool {
+        if (!VerifyFunctionPdataAndPrologue(addr, minEnd, prologue, label)) {
+            return false;
+        }
+        auto res = safetyhook::InlineHook::create(reinterpret_cast<void*>(addr), detour);
+        if (!res) {
+            ru::log::Error("PhotoModeEffects: SafetyHookInline failed for %s @ 0x%llX.",
+                           label, static_cast<unsigned long long>(addr));
+            return false;
+        }
+        *slot = std::move(*res);
+        return true;
+    };
+
+    const bool okCgu    = installOne(
+        g_hookColorGradingUpdate, kAddrColorGradingUpdate, kAddrColorGradingUpdateEnd,
+        kPrologueColorGradingUpdate, reinterpret_cast<void*>(&Hook_ColorGradingUpdater_Update),
+        "ColorGradingUpdater::update");
+    const bool okLock   = installOne(
+        g_hookDx11LockTexture, kAddrDx11LockTexture, kAddrDx11LockTextureEnd,
+        kPrologueDx11LockTexture, reinterpret_cast<void*>(&Hook_Dx11RenderDevice_LockTexture),
+        "Dx11RenderDevice::lockTexture");
+    const bool okUnlock = installOne(
+        g_hookDx11UnlockTexture, kAddrDx11UnlockTexture, kAddrDx11UnlockTextureEnd,
+        kPrologueDx11UnlockTexture, reinterpret_cast<void*>(&Hook_Dx11RenderDevice_UnlockTexture),
+        "Dx11RenderDevice::unlockTexture");
+    const bool okVem    = installOne(
+        g_hookVemUpdateStates, kAddrVemUpdateStates, kAddrVemUpdateStatesEnd,
+        kPrologueVemUpdateStates, reinterpret_cast<void*>(&Hook_Vem_UpdateStates),
+        "VisualEnvironmentManager::updateStates");
+    const bool okRmb    = installOne(
+        g_hookDrawRadialMotionBlur, kAddrDrawRadialMotionBlur, kAddrDrawRadialMotionBlurEnd,
+        kPrologueDrawRadialMotionBlur, reinterpret_cast<void*>(&Hook_RacingFeatures_DrawRadialMotionBlur),
+        "RacingFeatures::drawRadialMotionBlur");
+
+    g_hooksInstalled.store(true, std::memory_order_release);
+    ru::log::Info(
+        "PhotoModeEffects: installed hooks (cgu=%d lock=%d unlock=%d vem=%d rmb=%d).",
+        okCgu ? 1 : 0, okLock ? 1 : 0, okUnlock ? 1 : 0, okVem ? 1 : 0, okRmb ? 1 : 0);
+}
+
+void ShutdownPhotoModeEffects() noexcept {
+    if (g_effectsActive.load(std::memory_order_acquire)) {
+        OnPhotoModeExitEffects();
+    }
+
+    if (!g_hooksInstalled.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    // Phase 1: unhook upstream callers (including ColorGradingUpdater::update) and wait until
+    // every in-flight ColorGradingUpdater::update call (which may hold a SentinelLutKey*) exits
+    // before unhooking Dx11RenderDevice::lockTexture / unlockTexture.
+    g_hookDrawRadialMotionBlur->reset();
+    g_hookVemUpdateStates->reset();
+    g_hookColorGradingUpdate->reset();
+
+    for (int spin = 0; spin < 200 && g_activeCguCalls.load(std::memory_order_acquire) > 0; ++spin) {
+        Sleep(1);
+    }
+
+    // Phase 2: now that no ColorGradingUpdater::update invocation can pass sentinel LUT keys,
+    // unhook lockTexture / unlockTexture and drain any remaining hook invocations.
+    g_hookDx11UnlockTexture->reset();
+    g_hookDx11LockTexture->reset();
+
+    for (int spin = 0; spin < 200 && g_activeHookCalls.load(std::memory_order_acquire) > 0; ++spin) {
+        Sleep(1);
+    }
+
+    ShutdownShippedLuts();
+}
+
+void OnPhotoModeEnterEffects() noexcept {
+    // Lazy one-time load of all 20 shipped Redview County 3D LUTs (~10 ms first time).
+    EnsureShippedLutsLoaded();
+
+    uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh();
+    uint8_t* wrs  = TryGetWorldRenderSettingsSeh();
+    uint8_t* vem  = TryGetVisualEnvironmentManagerSeh();
+
+    AcquireSRWLockExclusive(&g_effectsLock);
+    if (!g_gppsSnapshot.valid && gpps != nullptr) {
+        SnapshotGppsSeh(gpps, &g_gppsSnapshot);
+    }
+    if (!g_wrsSnapshot.valid && wrs != nullptr) {
+        SnapshotWrsSeh(wrs, &g_wrsSnapshot);
+    }
+    if (vem != nullptr) {
+        g_baseTonemapMiddleGray = 0.18f;
+        g_baseTonemapBloomScale[0] = 0.35f;
+        g_baseTonemapBloomScale[1] = 0.35f;
+        g_baseTonemapBloomScale[2] = 0.35f;
+        ReadVemTonemapBaselineSeh(vem, &g_baseTonemapMiddleGray, g_baseTonemapBloomScale);
+    }
+    g_vemOverrides = ActiveVemOverrides{};
+    ReleaseSRWLockExclusive(&g_effectsLock);
+
+    g_activeLutIndex.store(0, std::memory_order_release);
+    g_activeLutStrength.store(1.0f, std::memory_order_release);
+    g_suppressRadialMotionBlur.store(true, std::memory_order_release);
+    g_effectsActive.store(true, std::memory_order_release);
+}
+
+void OnPhotoModeExitEffects() noexcept {
+    g_effectsActive.store(false, std::memory_order_release);
+    g_activeLutIndex.store(0, std::memory_order_release);
+    g_activeLutStrength.store(1.0f, std::memory_order_release);
+    g_suppressRadialMotionBlur.store(false, std::memory_order_release);
+
+    GppsSnapshot gppsCopy{};
+    WrsSnapshot  wrsCopy{};
+    AcquireSRWLockExclusive(&g_effectsLock);
+    gppsCopy = g_gppsSnapshot;
+    wrsCopy  = g_wrsSnapshot;
+    g_gppsSnapshot.valid = false;
+    g_wrsSnapshot.valid  = false;
+    g_vemOverrides = ActiveVemOverrides{};
+    ReleaseSRWLockExclusive(&g_effectsLock);
+
+    uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh();
+    uint8_t* wrs  = TryGetWorldRenderSettingsSeh();
+    uint8_t* vem  = TryGetVisualEnvironmentManagerSeh();
+
+    if (gppsCopy.valid && gpps != nullptr) {
+        RestoreGppsSeh(gpps, &gppsCopy);
+    }
+    if (wrsCopy.valid && wrs != nullptr) {
+        RestoreWrsSeh(wrs, &wrsCopy);
+    }
+    // Force VisualEnvironmentManager to immediately rebuild clean vanilla merged states.
+    if (vem != nullptr) {
+        TryMarkVemDirtySeh(vem);
+    }
+}
+
+void ApplyPhotoModeEffects(
+    const PhotoModeEffectsState& state,
+    float focalLengthMm,
+    float autoFocusDistM) noexcept {
+    if (!g_effectsActive.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    // Update atomic LUT & RadialMotionBlur state consumed by render-thread hooks.
+    const int clampedLut = (state.lutIndex >= 0 && state.lutIndex <= kShippedLutCount) ? state.lutIndex : 0;
+    const float clampedStrength = (std::clamp)(state.lutStrength, 0.0f, 1.0f);
+    g_activeLutIndex.store(clampedLut, std::memory_order_release);
+    g_activeLutStrength.store(clampedStrength, std::memory_order_release);
+    g_suppressRadialMotionBlur.store(state.hideGameplayFx, std::memory_order_release);
+
+    // Prepare VEM post-hook override block.
+    ActiveVemOverrides nextOv{};
+    nextOv.forceDofEnable    = true;
+    nextOv.dofEnabled        = (state.fStopIndex > 0 && state.fStopIndex < kFStopCount);
+    nextOv.overrideFilmGrain = true;
+    nextOv.overrideLensScope = true;
+    nextOv.lensScopeActive   = (state.chromaticAberration > 0.001f);
+    nextOv.caAmount          = (std::clamp)(state.chromaticAberration, 0.0f, 1.0f);
+    nextOv.suppressSunFlare  = !state.lensFlare;
+
+    GppsSnapshot gppsSnap{};
+    WrsSnapshot  wrsSnap{};
+    float baseMg = 0.18f;
+    float baseBloom[3] = {0.35f, 0.35f, 0.35f};
+
+    bool needVemRebuild = false;
+    AcquireSRWLockExclusive(&g_effectsLock);
+    if (g_vemOverrides.suppressSunFlare && !nextOv.suppressSunFlare) {
+        needVemRebuild = true;
+    }
+    if (g_vemOverrides.lensScopeActive && !nextOv.lensScopeActive) {
+        needVemRebuild = true;
+    }
+    g_vemOverrides = nextOv;
+    gppsSnap       = g_gppsSnapshot;
+    wrsSnap        = g_wrsSnapshot;
+    baseMg         = g_baseTonemapMiddleGray;
+    std::memcpy(baseBloom, g_baseTonemapBloomScale, sizeof(baseBloom));
+    ReleaseSRWLockExclusive(&g_effectsLock);
+
+    uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh();
+    uint8_t* wrs  = TryGetWorldRenderSettingsSeh();
+    uint8_t* vem  = TryGetVisualEnvironmentManagerSeh();
+
+    const float focusDist = state.autoFocus ? autoFocusDistM : state.manualFocusDist;
+
+    WriteGppsAndWrsApplySeh(
+        gpps, wrs, &gppsSnap, &wrsSnap, &state,
+        focalLengthMm, focusDist, baseMg, baseBloom);
+
+    // Apply merged VEM overrides immediately (covers paused frames where VEM wasn't dirty yet),
+    // and trigger a VEM rebuild if restoring a previously suppressed VE substate (e.g. SunFlare).
+    if (vem != nullptr) {
+        ApplyVemOverridesSeh(vem, &nextOv);
+        if (needVemRebuild) {
+            TryMarkVemDirtySeh(vem);
+        }
+    }
+}
+
+} // namespace ru::photomode
