@@ -94,9 +94,15 @@ FnBfxSpaceRemoveByPtr    g_origBfxSpaceRemoveByPtr    = nullptr;
 FnEntityOnDeinit         g_origSystemOnDeinit         = nullptr;
 
 std::atomic<bool>     g_installed{false};
+std::atomic<uint32_t> g_activeHookCalls{0};
 std::atomic<uint64_t> g_clonedAddCount{0};
 std::atomic<uint64_t> g_skippedAddCount{0};
 std::atomic<uint64_t> g_skippedRemoveCount{0};
+
+struct ScopedHookCall {
+    ScopedHookCall() noexcept { g_activeHookCalls.fetch_add(1, std::memory_order_acq_rel); }
+    ~ScopedHookCall() noexcept { g_activeHookCalls.fetch_sub(1, std::memory_order_acq_rel); }
+};
 
 struct ShadowBfxEntry {
     void*     shadowBuf    = nullptr;
@@ -244,6 +250,7 @@ void* __fastcall Hooked_BfxSpaceAddResource(
     void* spaceHandle,
     const void* imagePtr,
     const void* offsetParams) {
+    ScopedHookCall activeGuard;
     size_t totalBytes = 0;
     if (!SafeValidateBfxImageSeh(imagePtr, totalBytes)) {
         const uint64_t count = g_skippedAddCount.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -274,23 +281,46 @@ void* __fastcall Hooked_BfxSpaceAddResource(
         return nullptr;
     }
 
+    // Pre-register the shadow entry BEFORE calling orig AddResource so an AI Worker thread
+    // triggered before AddResource returns can still match/free it cleanly.
+    AcquireSRWLockExclusive(&g_shadowLock);
+    g_activeShadows->push_back(ShadowBfxEntry{
+        shadowBuf,
+        reinterpret_cast<uintptr_t>(imagePtr),
+        0,
+        totalBytes,
+    });
+    ReleaseSRWLockExclusive(&g_shadowLock);
+
     void* retNode = nullptr;
     const bool ok = InvokeOrigSpaceAddResourceSeh(spaceHandle, shadowBuf, offsetParams, &retNode);
     if (!ok || retNode == nullptr) {
         if (!ok) {
             log::Warn("PathfindingFix: caught exception inside bfxSpace::AddResource (orig=%p); recovered cleanly.", imagePtr);
         }
-        _aligned_free(shadowBuf);
+        bool erasedHere = false;
+        AcquireSRWLockExclusive(&g_shadowLock);
+        for (size_t idx = g_activeShadows->size(); idx > 0; --idx) {
+            if ((*g_activeShadows)[idx - 1].shadowBuf == shadowBuf) {
+                g_activeShadows->erase(g_activeShadows->begin() + static_cast<std::ptrdiff_t>(idx - 1));
+                erasedHere = true;
+                break;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_shadowLock);
+        if (erasedHere) {
+            _aligned_free(shadowBuf);
+        }
         return nullptr;
     }
 
     AcquireSRWLockExclusive(&g_shadowLock);
-    g_activeShadows->push_back(ShadowBfxEntry{
-        shadowBuf,
-        reinterpret_cast<uintptr_t>(imagePtr),
-        reinterpret_cast<uintptr_t>(retNode),
-        totalBytes,
-    });
+    for (size_t idx = g_activeShadows->size(); idx > 0; --idx) {
+        if ((*g_activeShadows)[idx - 1].shadowBuf == shadowBuf) {
+            (*g_activeShadows)[idx - 1].resourceNode = reinterpret_cast<uintptr_t>(retNode);
+            break;
+        }
+    }
     ReleaseSRWLockExclusive(&g_shadowLock);
 
     g_clonedAddCount.fetch_add(1, std::memory_order_relaxed);
@@ -298,6 +328,7 @@ void* __fastcall Hooked_BfxSpaceAddResource(
 }
 
 void __fastcall Hooked_BfxSpaceRemoveResourceByPtr(void* spaceHandle, const void* imagePtr) {
+    ScopedHookCall activeGuard;
     const auto inAddr          = reinterpret_cast<uintptr_t>(imagePtr);
     const void* effectiveImage = imagePtr;
     void* shadowToFree         = nullptr;
@@ -361,6 +392,7 @@ void __fastcall Hooked_BfxSpaceRemoveResourceByPtr(void* spaceHandle, const void
 }
 
 void __fastcall Hooked_BfxSpaceRemoveResource(void* spaceHandle, const void* resourceHandle) {
+    ScopedHookCall activeGuard;
     if (!InvokeOrigSpaceRemoveResourceSeh(spaceHandle, resourceHandle)) {
         log::Warn(
             "PathfindingFix: caught exception inside bfxSpace::RemoveResource (handle=%p); recovered cleanly.",
@@ -369,6 +401,7 @@ void __fastcall Hooked_BfxSpaceRemoveResource(void* spaceHandle, const void* res
 }
 
 void __fastcall Hooked_SystemEntityOnDeinit(void* self, const void* deinitInfo) {
+    ScopedHookCall activeGuard;
     if (g_origSystemOnDeinit) {
         g_origSystemOnDeinit(self, deinitInfo);
     }
@@ -480,7 +513,7 @@ bool VerifyCallSiteZydis(uintptr_t callAddr, uintptr_t expectedTarget) noexcept 
         return FollowTailJumpsZydis(decoder, static_cast<uintptr_t>(targetAbs), 2) == expectedTarget;
     }
 
-    return true;
+    return false;
 }
 
 } // namespace
@@ -493,6 +526,7 @@ void InstallPathfindingFix() {
     if (!mem::IsMemoryReadable(kAddrBfxCoreAddResource, 0xA40) ||
         !mem::IsMemoryReadable(kAddrAiWorkerConsumer, 0x2A0) ||
         !mem::IsMemoryReadable(kAddrBfxHeaderReader, 0x100)) {
+        g_installed.store(false, std::memory_order_release);
         log::Error("PathfindingFix: NavPower / RacePathfinding code pages are not readable.");
         return;
     }
@@ -504,6 +538,7 @@ void InstallPathfindingFix() {
         !VerifyPdataBounds(kAddrBfxSpaceRemoveResource, kEndBfxSpaceRemoveResource) ||
         !VerifyPdataBounds(kAddrBfxSpaceRemoveByPtr, kEndBfxSpaceRemoveByPtr) ||
         !VerifyPdataBounds(kAddrBfxCoreRemoveResource, kEndBfxCoreRemoveResource)) {
+        g_installed.store(false, std::memory_order_release);
         log::Warn("PathfindingFix: .pdata function bounds mismatch; skipping hook.");
         return;
     }
@@ -514,6 +549,7 @@ void InstallPathfindingFix() {
         0x41, 0x8B, 0x42, 0x08, 0x83, 0xC0, 0x18, 0x41, 0x89, 0x41, 0x08, 0x49, 0x8B, 0xC1, 0xC3
     };
     if (std::memcmp(reinterpret_cast<const void*>(kAddrBfxHeaderCrashSite), kExpectedLeafSig, sizeof(kExpectedLeafSig)) != 0) {
+        g_installed.store(false, std::memory_order_release);
         log::Warn("PathfindingFix: leaf header-reader signature mismatch at 0x%llX; skipping hook.",
             static_cast<unsigned long long>(kAddrBfxHeaderCrashSite));
         return;
@@ -524,6 +560,7 @@ void InstallPathfindingFix() {
         !VerifyCallSiteZydis(kAddrBfxSpaceRemoveByPtrCall, kAddrBfxSpaceRemoveByPtr) ||
         !VerifyCallSiteZydis(kAddrBfxSpaceRemoveCoreCall, kAddrBfxCoreRemoveResource) ||
         !VerifyCallSiteZydis(kAddrBfxCoreRemoveHeaderCall, kAddrBfxHeaderReader)) {
+        g_installed.store(false, std::memory_order_release);
         log::Warn("PathfindingFix: Zydis call-chain verification failed; skipping hook.");
         return;
     }
@@ -633,6 +670,19 @@ void ShutdownPathfindingFix() {
     MH_DisableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveResource));
     MH_DisableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveByPtr));
     MH_DisableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceAddResource));
+
+    for (int i = 0; i < 2000 && g_activeHookCalls.load(std::memory_order_acquire) > 0; ++i) {
+        Sleep(1);
+    }
+
+    MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveResource));
+    MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveByPtr));
+    MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceAddResource));
+
+    g_origBfxSpaceRemoveResource = nullptr;
+    g_origBfxSpaceRemoveByPtr    = nullptr;
+    g_origBfxSpaceAddResource    = nullptr;
+    g_origSystemOnDeinit         = nullptr;
 }
 
 } // namespace ru::pathfinding

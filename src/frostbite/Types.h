@@ -1802,8 +1802,8 @@ public:
         , m_pass2Registered(true)
         , m_isActiveFn(isActiveFn)
     {
-        g_updateManagers[this->m_realm].manager[m_pass2].addUpdater(this);
         this->__vftable = getVftable();
+        g_updateManagers[this->m_realm].manager[m_pass2].addUpdater(this);
     }
 
     void addInstance(InstanceType* e)
@@ -1909,6 +1909,13 @@ private:
                 auto dtorFn      = &DualPassUpdater<InstanceType>::onDtor;
                 auto postQueryFn = &DualPassUpdater<InstanceType>::postQueryUpdate;
                 auto exitLevelFn = &DualPassUpdater<InstanceType>::onExitLevel;
+
+                static_assert(sizeof(dtorFn) == sizeof(void*),
+                              "Member function pointers must be single-inheritance pointer size");
+                static_assert(sizeof(postQueryFn) == sizeof(void*),
+                              "Member function pointers must be single-inheritance pointer size");
+                static_assert(sizeof(exitLevelFn) == sizeof(void*),
+                              "Member function pointers must be single-inheritance pointer size");
 
                 union { decltype(dtorFn) m; void* p; } uDtor{ dtorFn };
                 union { decltype(postQueryFn) m; void* p; } uPost{ postQueryFn };

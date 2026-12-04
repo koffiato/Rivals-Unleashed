@@ -176,20 +176,25 @@ struct EntityBusCacheEntry {
     uintptr_t sig1;
     uintptr_t sig2;
     uintptr_t sig3;
+    uint64_t  epoch;
 };
 
 #pragma warning(push)
 #pragma warning(disable : 4324) // structure was padded due to alignment specifier
 struct alignas(64) ThreadEntityBusCacheBank {
     std::atomic<DWORD> ownerTid{0};
+    SRWLOCK            lock = SRWLOCK_INIT;
     EntityBusCacheEntry entries[8]{};
 };
 #pragma warning(pop)
 
 static_assert(std::atomic<DWORD>::is_always_lock_free);
+static_assert(std::is_trivially_destructible_v<ThreadEntityBusCacheBank>);
 ThreadEntityBusCacheBank g_entityBusCacheBanks[64]{};
+std::atomic<uint64_t>    g_entityBusCacheEpoch{1};
+std::atomic<uint32_t>    g_entityBusVictimCursor{0};
 
-EntityBusCacheEntry* GetThreadEntityBusCache(uintptr_t entityBusAddr) noexcept {
+ThreadEntityBusCacheBank* AcquireThreadEntityBusCacheBank() noexcept {
     const DWORD tid = GetCurrentThreadId();
     if (tid == 0) {
         return nullptr;
@@ -199,18 +204,22 @@ EntityBusCacheEntry* GetThreadEntityBusCache(uintptr_t entityBusAddr) noexcept {
             g_entityBusCacheBanks[((tid * 2654435761U) + probe) & 63U];
         DWORD owner = bank.ownerTid.load(std::memory_order_acquire);
         if (owner == tid) {
-            return &bank.entries[(entityBusAddr >> 6) & 7U];
+            return &bank;
         }
         if (owner == 0 &&
             bank.ownerTid.compare_exchange_strong(
                 owner, tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            return &bank.entries[(entityBusAddr >> 6) & 7U];
+            return &bank;
         }
         if (owner == tid) {
-            return &bank.entries[(entityBusAddr >> 6) & 7U];
+            return &bank;
         }
     }
-    return nullptr;
+    // Reuse banks round-robin past 64 threads; TryAcquireSRWLockExclusive protects bank.entries.
+    const uint32_t victimIdx = g_entityBusVictimCursor.fetch_add(1U, std::memory_order_relaxed) & 63U;
+    ThreadEntityBusCacheBank& victim = g_entityBusCacheBanks[victimIdx];
+    victim.ownerTid.store(tid, std::memory_order_release);
+    return &victim;
 }
 
 // Persistent mid-hooks kept alive for process lifetime (NoDestruct skips ExitProcess CRT teardown).
@@ -230,8 +239,10 @@ std::atomic<bool> g_hooksInstalled{false};
 SRWLOCK g_installHooksLock = SRWLOCK_INIT;
 
 constexpr size_t kMaxPreInstantiateCallbacks = 4;
+SRWLOCK g_callbackRegLock = SRWLOCK_INIT;
 std::atomic<PreInstantiateBlueprintCallback> g_preInstantiateCallbacks[kMaxPreInstantiateCallbacks]{};
 std::atomic<size_t> g_preInstantiateCallbackCount{0};
+std::atomic<size_t> g_interpolatedMultiplierCount{0};
 
 // ============================================================================
 // Zero-Syscall User-Mode SEH Memory Readers (Replaces hot-path VirtualQuery!)
@@ -763,6 +774,7 @@ void RecordInterpolatedMultiplierData(const void* srcObj) noexcept {
     }
     AcquireSRWLockExclusive(&g_stateLock);
     (*g_interpolatedMultipliers)[srcAddr] = srcVft;
+    g_interpolatedMultiplierCount.store(g_interpolatedMultipliers->size(), std::memory_order_release);
     ReleaseSRWLockExclusive(&g_stateLock);
 }
 
@@ -777,6 +789,7 @@ void EvictStaleMultiplierDataIfPresent(const void* srcObj) noexcept {
     }
     AcquireSRWLockExclusive(&g_stateLock);
     g_interpolatedMultipliers->erase(srcAddr);
+    g_interpolatedMultiplierCount.store(g_interpolatedMultipliers->size(), std::memory_order_release);
     ReleaseSRWLockExclusive(&g_stateLock);
 }
 
@@ -895,11 +908,14 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
         g_enableRuleBC && !isLevelAsset &&
         (std::strcmp(normPath, "ui/augmentedreality/shared/logic/targetreticule") == 0);
 
+    const bool needRuleCEviction =
+        !allowRuleC && (g_interpolatedMultiplierCount.load(std::memory_order_acquire) > 0);
+
     size_t patchedCount = 0;
     fb::s32 probeConnIdx = -1;
     fb::s32 expectedFieldId = 0;
 
-    if ((allowRuleATransform || allowRuleARpm || allowRuleB || allowRuleC) &&
+    if ((allowRuleATransform || allowRuleARpm || allowRuleB || allowRuleC || needRuleCEviction) &&
         connsAddr != 0 && connCount > 0) {
         const size_t arrayBytes = static_cast<size_t>(connCount) * g_propConnStride;
         if (SafeTouchSpanSeh(connsAddr, arrayBytes)) {
@@ -975,7 +991,7 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
                                 expectedFieldId = kField_InterpolatedOut;
                             }
                         }
-                    } else if (!allowRuleC && conn.sourceFieldId == kField_Out) {
+                    } else if (!allowRuleC) {
                         EvictStaleMultiplierDataIfPresent(conn.source);
                     }
                 }
@@ -1083,17 +1099,27 @@ void ScanEntityBusObjectForDataBus(uintptr_t entityBusAddr) {
 
     // Fast lock-free per-thread MRU check: hits in ~2 ns during batch entity creation on the
     // same EntityBus while still re-scanning automatically if the heap block is recycled later.
-    if (EntityBusCacheEntry* ce = GetThreadEntityBusCache(entityBusAddr); ce != nullptr) {
-        if (ce->busAddr == entityBusAddr &&
-            ce->sig1 == slots[1] &&
-            ce->sig2 == slots[2] &&
-            ce->sig3 == slots[3]) {
+    if (ThreadEntityBusCacheBank* bank = AcquireThreadEntityBusCacheBank();
+        bank != nullptr && TryAcquireSRWLockExclusive(&bank->lock)) {
+        const uint64_t curEpoch = g_entityBusCacheEpoch.load(std::memory_order_acquire);
+        EntityBusCacheEntry* ce = &bank->entries[(entityBusAddr >> 6) & 7U];
+        const bool hit =
+            (ce->epoch == curEpoch &&
+             ce->busAddr == entityBusAddr &&
+             ce->sig1 == slots[1] &&
+             ce->sig2 == slots[2] &&
+             ce->sig3 == slots[3]);
+        if (!hit) {
+            ce->busAddr = entityBusAddr;
+            ce->sig1    = slots[1];
+            ce->sig2    = slots[2];
+            ce->sig3    = slots[3];
+            ce->epoch   = curEpoch;
+        }
+        ReleaseSRWLockExclusive(&bank->lock);
+        if (hit) {
             return;
         }
-        ce->busAddr = entityBusAddr;
-        ce->sig1    = slots[1];
-        ce->sig2    = slots[2];
-        ce->sig3    = slots[3];
     }
 
     for (uintptr_t fieldPtr : slots) {
@@ -1259,7 +1285,7 @@ bool VerifyFunctionBeginAddress(uintptr_t targetAddr, const char* label) {
     return true;
 }
 
-void TryInstallMidHook(
+bool TryInstallMidHook(
     uintptr_t targetAddr,
     safetyhook::MidHookFn callback,
     ru::NoDestruct<SafetyHookMid>& outHook,
@@ -1269,10 +1295,10 @@ void TryInstallMidHook(
     const size_t minReadBytes = std::max<size_t>(16, expectedPrologLen);
     if (!mem::IsMemoryReadable(targetAddr, minReadBytes)) {
         log::Warn("BlueprintPatcher: %s (0x%llX) not readable.", label, static_cast<unsigned long long>(targetAddr));
-        return;
+        return false;
     }
     if (!VerifyFunctionBeginAddress(targetAddr, label)) {
-        return;
+        return false;
     }
     if (expectedProlog != nullptr && expectedPrologLen > 0 &&
         std::memcmp(reinterpret_cast<const void*>(targetAddr), expectedProlog, expectedPrologLen) != 0) {
@@ -1280,12 +1306,14 @@ void TryInstallMidHook(
             "BlueprintPatcher: %s (0x%llX) prologue bytes mismatch; skipping hook.",
             label,
             static_cast<unsigned long long>(targetAddr));
-        return;
+        return false;
     }
     if (auto res = SafetyHookMid::create(reinterpret_cast<void*>(targetAddr), callback)) {
         outHook = std::move(*res);
+        return true;
     } else {
         log::Warn("BlueprintPatcher: failed to hook %s (0x%llX).", label, static_cast<unsigned long long>(targetAddr));
+        return false;
     }
 }
 
@@ -1303,57 +1331,58 @@ void EnsurePreEntityBusHooksInstalled() {
     EnsureCatalogReady();
 
     // Primary pre-EntityBus / ReferenceObject hooks (rewire DataBusData::m_propertyConnections BEFORE FullEntityBus/SubEntityBus sorts/copies it):
-    TryInstallMidHook(
+    bool anyHookInstalled = false;
+    anyHookInstalled |= TryInstallMidHook(
         kAddrEntityBusCreate,
         &OnEntityBusCreate,
         g_entityBusCreateHook,
         "EntityBus::create",
         kExpectedEntityBusCreateProlog,
         sizeof(kExpectedEntityBusCreateProlog));
-    TryInstallMidHook(
+    anyHookInstalled |= TryInstallMidHook(
         kAddrFullEntityBusCreateHelper,
         &OnFullEntityBusCreateHelper,
         g_fullEntityBusHelperHook,
         "EntityBus::createFullEntityBusHelper",
         kExpectedFullEntityBusHelperProlog,
         sizeof(kExpectedFullEntityBusHelperProlog));
-    TryInstallMidHook(
+    anyHookInstalled |= TryInstallMidHook(
         kAddrFullEntityBusCtor,
         &OnFullEntityBusCtor,
         g_fullEntityBusCtorHook,
         "FullEntityBus::FullEntityBus",
         kExpectedFullEntityBusProlog,
         sizeof(kExpectedFullEntityBusProlog));
-    TryInstallMidHook(
+    anyHookInstalled |= TryInstallMidHook(
         kAddrEntityFactoryInternalCreateEntity,
         &OnEntityFactoryInternalCreateEntity,
         g_entityFactoryCreateEntityHook,
         "EntityFactory::internalCreateEntity");
-    TryInstallMidHook(
+    anyHookInstalled |= TryInstallMidHook(
         kAddrBaseRefObjectCreate,
         &OnReferenceObjectCreate,
         g_baseRefObjCreateHook,
         "ReferenceObjectData::create",
         kExpectedBaseRefObjCreateProlog,
         sizeof(kExpectedBaseRefObjCreateProlog));
-    TryInstallMidHook(
+    anyHookInstalled |= TryInstallMidHook(
         kAddrLogicRefObjectCreate,
         &OnReferenceObjectCreate,
         g_logicRefObjCreateHook,
         "LogicReferenceObjectData::create");
-    TryInstallMidHook(
+    anyHookInstalled |= TryInstallMidHook(
         kAddrWorldPartRefObjectCreate,
         &OnReferenceObjectCreate,
         g_worldPartRefObjCreateHook,
         "WorldPartReferenceObjectData::create");
-    TryInstallMidHook(
+    anyHookInstalled |= TryInstallMidHook(
         kAddrStreamedLogicRefObjectCreate,
         &OnReferenceObjectCreate,
         g_streamedLogicRefObjCreateHook,
         "LogicReferenceObjectData::createStreamed",
         kExpectedStreamedRefObjCreateProlog,
         sizeof(kExpectedStreamedRefObjCreateProlog));
-    TryInstallMidHook(
+    anyHookInstalled |= TryInstallMidHook(
         kAddrStreamedWorldPartRefObjectCreate,
         &OnReferenceObjectCreate,
         g_streamedWorldPartRefObjCreateHook,
@@ -1362,21 +1391,25 @@ void EnsurePreEntityBusHooksInstalled() {
         sizeof(kExpectedStreamedRefObjCreateProlog));
 
     // Belt-and-suspenders fallback hooks:
-    TryInstallMidHook(
+    anyHookInstalled |= TryInstallMidHook(
         kAddrEntityFactoryInternalCreate,
         &OnEntityFactoryInternalCreate,
         g_entityFactoryCreateHook,
         "EntityFactory::internalCreate");
-    TryInstallMidHook(
+    anyHookInstalled |= TryInstallMidHook(
         kAddrEntityBusCreateFieldOverride,
         &OnEntityBusCreateFieldOverride,
         g_fieldOverrideHook,
         "EntityBus::internalCreateFieldOverride");
 
-    g_hooksInstalled.store(true, std::memory_order_release);
+    g_hooksInstalled.store(anyHookInstalled, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_installHooksLock);
 
-    log::Info("BlueprintPatcher active (pre-FullEntityBus + ReferenceObject + EntityFactory zero-syscall hooks).");
+    if (anyHookInstalled) {
+        log::Info("BlueprintPatcher active (pre-FullEntityBus + ReferenceObject + EntityFactory zero-syscall hooks).");
+    } else {
+        log::Error("BlueprintPatcher: all pre-EntityBus hooks failed to install; leaving hooksInstalled=false.");
+    }
 }
 
 } // namespace
@@ -1385,23 +1418,27 @@ void RegisterPreInstantiateCallback(PreInstantiateBlueprintCallback callback) {
     if (!callback) {
         return;
     }
-    const size_t count = g_preInstantiateCallbackCount.load(std::memory_order_acquire);
+
+    AcquireSRWLockExclusive(&g_callbackRegLock);
+    const size_t count = g_preInstantiateCallbackCount.load(std::memory_order_relaxed);
     for (size_t i = 0; i < count && i < kMaxPreInstantiateCallbacks; ++i) {
         if (g_preInstantiateCallbacks[i].load(std::memory_order_relaxed) == callback) {
+            ReleaseSRWLockExclusive(&g_callbackRegLock);
             return;
         }
     }
-    const size_t slot = g_preInstantiateCallbackCount.fetch_add(1, std::memory_order_acq_rel);
-    if (slot < kMaxPreInstantiateCallbacks) {
-        g_preInstantiateCallbacks[slot].store(callback, std::memory_order_release);
-    } else {
-        g_preInstantiateCallbackCount.store(kMaxPreInstantiateCallbacks, std::memory_order_release);
+    if (count >= kMaxPreInstantiateCallbacks) {
+        ReleaseSRWLockExclusive(&g_callbackRegLock);
         return;
     }
+    g_preInstantiateCallbacks[count].store(callback, std::memory_order_release);
+    g_preInstantiateCallbackCount.store(count + 1, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_callbackRegLock);
 
     AcquireSRWLockExclusive(&g_stateLock);
     g_visitedBuses->clear();
     ReleaseSRWLockExclusive(&g_stateLock);
+    g_entityBusCacheEpoch.fetch_add(1, std::memory_order_acq_rel);
 
     if (g_installed.load(std::memory_order_acquire)) {
         EnsurePreEntityBusHooksInstalled();
@@ -1479,6 +1516,7 @@ bool IsInterpolatedMultiplierData(const void* dataContainerPtr) {
         if (const auto it = g_interpolatedMultipliers->find(dataAddr);
             it != g_interpolatedMultipliers->end() && it->second == expectedVft) {
             g_interpolatedMultipliers->erase(it);
+            g_interpolatedMultiplierCount.store(g_interpolatedMultipliers->size(), std::memory_order_release);
         }
         ReleaseSRWLockExclusive(&g_stateLock);
         return false;
