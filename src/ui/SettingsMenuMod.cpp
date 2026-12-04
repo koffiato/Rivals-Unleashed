@@ -752,7 +752,19 @@ ru::NoDestruct<SafetyHookInline> g_updateMasterPatchHook{};
 ru::NoDestruct<SafetyHookInline> g_menuRootSetActiveSubMenuHook{};
 
 std::atomic<LaunchPhotoModeCallback> g_launchPhotoModeCallback{nullptr};
-std::atomic<const void*> g_photoModeSubMenuData{nullptr};
+std::atomic<void*> g_photoModeSubMenuData{nullptr};
+
+void SyncPhotoModeMenuTabAvailability(bool enabled) noexcept {
+    if (void* pmSubData = g_photoModeSubMenuData.load(std::memory_order_acquire); pmSubData != nullptr) {
+        const auto addr = reinterpret_cast<uintptr_t>(pmSubData);
+        if (IsPlausibleAddr(addr)) {
+            __try {
+                *reinterpret_cast<uint8_t*>(addr + 0xD3) = enabled ? 1U : 0U;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+            }
+        }
+    }
+}
 
 void* GetProfileOptionsCategoryPtr(int categoryIndex) noexcept {
     uintptr_t mgr = 0;
@@ -1143,6 +1155,29 @@ static_assert(std::is_trivially_destructible_v<decltype(g_patchedBlueprints)>);
 std::atomic<void*> g_cachedGettingStartedBp{nullptr};
 alignas(16) uint8_t g_templateListIfaceBytes[0x38]{};
 std::atomic<bool> g_hasTemplateListIfaceSnapshot{false};
+
+struct DisplayScrollTemplate {
+    const void* subMenuObj  = nullptr;
+    const void* seqEntity   = nullptr;
+    const void* vecBuilder  = nullptr;
+    const void* mathOp      = nullptr;
+    const void* propCast    = nullptr;
+    const void* logicRef    = nullptr;
+    const void* floatA      = nullptr;
+    const void* floatB      = nullptr;
+    const void* notTop      = nullptr;
+    const void* notBot      = nullptr;
+    const void* topArrow    = nullptr;
+    const void* bottomArrow = nullptr;
+    std::vector<void*> textureMappings;
+    std::vector<fb::PropertyConnection> scrollProps;
+    std::vector<EventConnection> scrollEvents;
+    std::vector<fb::LinkConnection> scrollLinks;
+};
+SRWLOCK g_scrollTemplateLock = SRWLOCK_INIT;
+ru::NoDestruct<DisplayScrollTemplate> g_displayScrollTemplate{};
+static_assert(std::is_trivially_destructible_v<decltype(g_displayScrollTemplate)>);
+std::atomic<bool> g_hasScrollTemplate{false};
 
 int ClampResolutionScaleStep(int rawScale) noexcept {
     return std::clamp(rawScale, 50, 150);
@@ -1901,6 +1936,7 @@ void SyncStagedStateFromLiveConfig() noexcept {
             reinterpret_cast<uintptr_t>(resIface) + 0x30,
             ScalePercentToNormalized(clampedScale));
     }
+    SyncPhotoModeMenuTabAvailability(cfg.enablePhotoMode);
 }
 
 void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApply) noexcept {
@@ -1954,7 +1990,7 @@ int GetCustomSelectorIndexAndCount(CustomSelectorKind kind, int& outCount) noexc
     }
     if (kind == CustomSelectorKind::PhotoModeCropToGuide) {
         outCount = 2;
-        return Config::Get().photoModeCropToGuide ? 1 : 0; // 0 = "Off", 1 = "On"
+        return Config::Get().photoModeCropToGuide ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
     }
     if (kind == CustomSelectorKind::GraphicsPreset) {
         outCount = 4; // 0..3 = Low..Ultra; 4 = Custom (CanPrev = true, CanNext = false)
@@ -2027,6 +2063,7 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         const int nextIdx = std::clamp(curIdx + delta, 0, 1);
         cfg.enablePhotoMode = (nextIdx == 0);
         Config::Update(cfg);
+        SyncPhotoModeMenuTabAvailability(cfg.enablePhotoMode);
         return;
     }
     if (kind == CustomSelectorKind::PhotoModeButton) {
@@ -2045,9 +2082,9 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
     }
     if (kind == CustomSelectorKind::PhotoModeCropToGuide) {
         Config cfg = Config::Get();
-        const int curIdx = cfg.photoModeCropToGuide ? 1 : 0;
+        const int curIdx = cfg.photoModeCropToGuide ? 0 : 1;
         const int nextIdx = std::clamp(curIdx + delta, 0, 1);
-        cfg.photoModeCropToGuide = (nextIdx == 1);
+        cfg.photoModeCropToGuide = (nextIdx == 0);
         Config::Update(cfg);
         return;
     }
@@ -2122,16 +2159,10 @@ const char* FormatCustomSelectorValue(CustomSelectorKind kind) noexcept {
     case CustomSelectorKind::SkipIntro:
     case CustomSelectorKind::SinglePlayerPause:
     case CustomSelectorKind::PhotoModeEnable:
+    case CustomSelectorKind::PhotoModeCropToGuide:
     case CustomSelectorKind::VSync:
         LocalizeSidToBuffer(
             idx == 0 ? "ID_MENU_CONTENT_SETTINGS_ON" : "ID_MENU_CONTENT_SETTINGS_OFF",
-            outBuf,
-            kBufCap);
-        return outBuf;
-
-    case CustomSelectorKind::PhotoModeCropToGuide:
-        LocalizeSidToBuffer(
-            idx == 0 ? "ID_MENU_CONTENT_SETTINGS_OFF" : "ID_MENU_CONTENT_SETTINGS_ON",
             outBuf,
             kBufCap);
         return outBuf;
@@ -2249,10 +2280,16 @@ void __fastcall Hooked_LocMgrGetStringVt17(void* self, const char* sid, char* ou
 void PatchAmbientOcclusionFourthTier(void* aoOptionEnumAsset) noexcept;
 
 void SyncAmbientOcclusionProfileFromConfig() noexcept {
-    if (g_aoPromotedToProfile.exchange(true, std::memory_order_acq_rel)) {
+    if (g_aoPromotedToProfile.load(std::memory_order_acquire)) {
         return;
     }
     const int32_t curAo = GetProfileEnumIndexSeh(1, "AmbientOcclusion", -1);
+    if (curAo < 0) {
+        return;
+    }
+    if (g_aoPromotedToProfile.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
     Config cfg = Config::Get();
     if (curAo == 3) {
         // Legacy PROFILEOPTIONS_profile already saved index 3: adopt into INI config.
@@ -2885,7 +2922,7 @@ void* CreateSelectorListInterfaceData(
     const auto addr = reinterpret_cast<uintptr_t>(data);
     *reinterpret_cast<const char**>(addr + 0x18) = labelSid;
     *reinterpret_cast<const char**>(addr + 0x20) = helpSid;
-    *reinterpret_cast<const char**>(addr + 0x28) = "";
+    *reinterpret_cast<const char**>(addr + 0x28) = GetEmptyFbCString();
     *reinterpret_cast<uint8_t*>(addr + 0x30) = 1; // CanSelectPrevious
     *reinterpret_cast<uint8_t*>(addr + 0x31) = 1; // CanSelectNext
     return data;
@@ -3375,6 +3412,282 @@ void AppendCascadeSequenceConnections(
 // 2. Patch GAME Settings (UI/Menu/Settings/SubMenuSettingsGameplayWidget)
 // ============================================================================
 
+void CaptureDisplayScrollTemplate(
+    uintptr_t subMenuObj,
+    const fb::DataContainer* seqEntityData,
+    const fb::PropertyConnection* origProps,
+    size_t propCount,
+    const fb::LinkConnection* origLinks,
+    size_t linkCount,
+    const EventConnection* origEvents,
+    size_t eventCount) noexcept {
+    constexpr fb::s32 kField_MathOut      = static_cast<fb::s32>(0x0B87DF4Bu);
+    constexpr fb::s32 kField_VecY         = static_cast<fb::s32>(0x0002B5FCu);
+    constexpr fb::s32 kField_MathIn1      = static_cast<fb::s32>(0x0B87D371u);
+    constexpr fb::s32 kField_MathIn2      = static_cast<fb::s32>(0x0B87D372u);
+    constexpr fb::s32 kField_MathIn3      = static_cast<fb::s32>(0x0B87D373u);
+    constexpr fb::s32 kField_TopArrowSrc  = static_cast<fb::s32>(0x4797DF91u);
+    constexpr fb::s32 kField_BotArrowSrc  = static_cast<fb::s32>(0x87C46161u);
+    constexpr fb::s32 kField_NotIn        = static_cast<fb::s32>(0x00597302u);
+    constexpr fb::s32 kField_ElemVisible  = static_cast<fb::s32>(0x35BC69ABu);
+
+    const auto* subDc = reinterpret_cast<const fb::DataContainer*>(subMenuObj);
+    const fb::DataContainer* vecBuilder = nullptr;
+    for (size_t i = 0; i < propCount; ++i) {
+        const auto& pc = origProps[i];
+        if (pc.sourceFieldId == kProp_Vec3 && pc.targetFieldId == kProp_PositionOffset && pc.source) {
+            vecBuilder = pc.source;
+            break;
+        }
+    }
+    if (!vecBuilder) {
+        return;
+    }
+
+    const fb::DataContainer* mathOp      = nullptr;
+    const fb::DataContainer* propCast    = nullptr;
+    const fb::DataContainer* logicRef    = nullptr;
+    const fb::DataContainer* floatA      = nullptr;
+    const fb::DataContainer* floatB      = nullptr;
+    const fb::DataContainer* notTop      = nullptr;
+    const fb::DataContainer* notBot      = nullptr;
+    const fb::DataContainer* topArrow    = nullptr;
+    const fb::DataContainer* bottomArrow = nullptr;
+
+    for (size_t i = 0; i < propCount; ++i) {
+        const auto& pc = origProps[i];
+        if (pc.target == vecBuilder && pc.targetFieldId == kField_VecY && pc.sourceFieldId == kField_MathOut && pc.source) {
+            mathOp = pc.source;
+        } else if (pc.source == subDc && pc.sourceFieldId == kField_TopArrowSrc && pc.targetFieldId == kField_NotIn && pc.target) {
+            notTop = pc.target;
+        } else if (pc.source == subDc && pc.sourceFieldId == kField_BotArrowSrc && pc.targetFieldId == kField_NotIn && pc.target) {
+            notBot = pc.target;
+        }
+    }
+    if (!mathOp) {
+        return;
+    }
+
+    for (size_t i = 0; i < propCount; ++i) {
+        const auto& pc = origProps[i];
+        if (pc.target == mathOp && pc.source) {
+            if (pc.targetFieldId == kField_MathIn2) {
+                propCast = pc.source;
+            } else if (pc.targetFieldId == kField_MathIn1) {
+                logicRef = pc.source;
+            } else if (pc.targetFieldId == kField_MathIn3) {
+                floatA = pc.source;
+            } else if (pc.targetFieldId == static_cast<fb::s32>(0x0B87D370u)) {
+                floatB = pc.source;
+            }
+        } else if (notTop && pc.source == notTop && pc.sourceFieldId == kField_MathOut && pc.targetFieldId == kField_ElemVisible && pc.target) {
+            topArrow = pc.target;
+        } else if (notBot && pc.source == notBot && pc.sourceFieldId == kField_MathOut && pc.targetFieldId == kField_ElemVisible && pc.target) {
+            bottomArrow = pc.target;
+        }
+    }
+    if (!propCast) {
+        return;
+    }
+
+    auto isScrollNode = [&](const void* p) noexcept -> bool {
+        return p != nullptr &&
+               (p == vecBuilder || p == mathOp || p == propCast || p == logicRef ||
+                p == floatA || p == floatB || p == notTop || p == notBot ||
+                p == topArrow || p == bottomArrow);
+    };
+    auto isKnownEndpoint = [&](const void* p) noexcept -> bool {
+        return isScrollNode(p) || p == subDc || (seqEntityData != nullptr && p == seqEntityData);
+    };
+
+    AcquireSRWLockExclusive(&g_scrollTemplateLock);
+    DisplayScrollTemplate& tmpl = *g_displayScrollTemplate.get();
+    tmpl.subMenuObj  = subDc;
+    tmpl.seqEntity   = seqEntityData;
+    tmpl.vecBuilder  = vecBuilder;
+    tmpl.mathOp      = mathOp;
+    tmpl.propCast    = propCast;
+    tmpl.logicRef    = logicRef;
+    tmpl.floatA      = floatA;
+    tmpl.floatB      = floatB;
+    tmpl.notTop      = notTop;
+    tmpl.notBot      = notBot;
+    tmpl.topArrow    = topArrow;
+    tmpl.bottomArrow = bottomArrow;
+
+    tmpl.textureMappings.clear();
+    void* const* texMaps = nullptr;
+    const size_t texMapCount = ReadFbArraySpan<void*>(subMenuObj + 0x28, texMaps);
+    if (texMapCount > 0 && texMaps) {
+        tmpl.textureMappings.assign(texMaps, texMaps + texMapCount);
+    }
+
+    tmpl.scrollProps.clear();
+    for (size_t i = 0; i < propCount; ++i) {
+        const auto& pc = origProps[i];
+        if (pc.source == vecBuilder && pc.sourceFieldId == kProp_Vec3 && pc.targetFieldId == kProp_PositionOffset) {
+            continue; // Synthesized dynamically for each target row
+        }
+        if ((isScrollNode(pc.source) || isScrollNode(pc.target)) &&
+            isKnownEndpoint(pc.source) && isKnownEndpoint(pc.target)) {
+            tmpl.scrollProps.push_back(pc);
+        }
+    }
+
+    tmpl.scrollEvents.clear();
+    for (size_t i = 0; i < eventCount; ++i) {
+        const auto& ec = origEvents[i];
+        if ((isScrollNode(ec.source) || isScrollNode(ec.target)) &&
+            isKnownEndpoint(ec.source) && isKnownEndpoint(ec.target)) {
+            tmpl.scrollEvents.push_back(ec);
+        }
+    }
+
+    tmpl.scrollLinks.clear();
+    for (size_t i = 0; i < linkCount; ++i) {
+        const auto& lc = origLinks[i];
+        if ((isScrollNode(lc.source) || isScrollNode(lc.target)) &&
+            isKnownEndpoint(lc.source) && isKnownEndpoint(lc.target)) {
+            tmpl.scrollLinks.push_back(lc);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_scrollTemplateLock);
+
+    g_hasScrollTemplate.store(true, std::memory_order_release);
+}
+
+void SynthesizeGameplayScrollSchematic(
+    uintptr_t subMenuObj,
+    const fb::DataContainer* seqEntityData,
+    const std::vector<fb::DataContainer*>& orderedRows,
+    std::vector<void*>& ioElems,
+    std::vector<void*>& ioComps,
+    std::vector<fb::LinkConnection>& ioLinks,
+    std::vector<fb::PropertyConnection>& ioProps,
+    std::vector<EventConnection>& ioEvents) noexcept {
+    if (!g_hasScrollTemplate.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    AcquireSRWLockShared(&g_scrollTemplateLock);
+    const DisplayScrollTemplate& tmpl = *g_displayScrollTemplate.get();
+
+    void* const gpVec    = CloneDataContainer(tmpl.vecBuilder, 0x30);
+    void* const gpMath   = CloneDataContainer(tmpl.mathOp, 0x28);
+    void* const gpCast   = CloneDataContainer(tmpl.propCast, 0x38);
+    void* const gpLogic  = tmpl.logicRef    ? CloneDataContainer(tmpl.logicRef, 0x90)    : nullptr;
+    void* const gpFloatA = tmpl.floatA      ? CloneDataContainer(tmpl.floatA, 0x28)      : nullptr;
+    void* const gpFloatB = tmpl.floatB      ? CloneDataContainer(tmpl.floatB, 0x28)      : nullptr;
+    void* const gpNotTop = tmpl.notTop      ? CloneDataContainer(tmpl.notTop, 0x20)      : nullptr;
+    void* const gpNotBot = tmpl.notBot      ? CloneDataContainer(tmpl.notBot, 0x20)      : nullptr;
+    void* const gpTopArr = tmpl.topArrow    ? CloneDataContainer(tmpl.topArrow, 0x110)   : nullptr;
+    void* const gpBotArr = tmpl.bottomArrow ? CloneDataContainer(tmpl.bottomArrow, 0x110): nullptr;
+
+    if (!gpVec || !gpMath || !gpCast) {
+        ReleaseSRWLockShared(&g_scrollTemplateLock);
+        return;
+    }
+
+    // Deep-copy MathOpEntityData::Operators (+0x20) so it never points into DisplayWidget's EBX array.
+    if (tmpl.mathOp) {
+        const int32_t* ops = nullptr;
+        const size_t opCount = ReadFbArraySpan<int32_t>(reinterpret_cast<uintptr_t>(tmpl.mathOp) + 0x20, ops);
+        if (opCount > 0 && ops) {
+            WriteFieldSafe<int32_t*>(reinterpret_cast<uintptr_t>(gpMath) + 0x20, AllocFbArray(ops, opCount));
+        } else {
+            WriteFieldSafe<void*>(reinterpret_cast<uintptr_t>(gpMath) + 0x20, GetEmptyFbArray());
+        }
+    }
+
+    auto* const gpSubMenu = reinterpret_cast<fb::DataContainer*>(subMenuObj);
+    auto remapPtr = [&](fb::DataContainer* p) noexcept -> fb::DataContainer* {
+        if (!p) {
+            return nullptr;
+        }
+        if (p == tmpl.subMenuObj) return gpSubMenu;
+        if (p == tmpl.seqEntity)  return const_cast<fb::DataContainer*>(seqEntityData);
+        if (p == tmpl.vecBuilder) return static_cast<fb::DataContainer*>(gpVec);
+        if (p == tmpl.mathOp)     return static_cast<fb::DataContainer*>(gpMath);
+        if (p == tmpl.propCast)   return static_cast<fb::DataContainer*>(gpCast);
+        if (p == tmpl.logicRef)   return static_cast<fb::DataContainer*>(gpLogic);
+        if (p == tmpl.floatA)     return static_cast<fb::DataContainer*>(gpFloatA);
+        if (p == tmpl.floatB)     return static_cast<fb::DataContainer*>(gpFloatB);
+        if (p == tmpl.notTop)     return static_cast<fb::DataContainer*>(gpNotTop);
+        if (p == tmpl.notBot)     return static_cast<fb::DataContainer*>(gpNotBot);
+        if (p == tmpl.topArrow)   return static_cast<fb::DataContainer*>(gpTopArr);
+        if (p == tmpl.bottomArrow)return static_cast<fb::DataContainer*>(gpBotArr);
+        return p;
+    };
+
+    for (void* c : {gpLogic, gpFloatA, gpFloatB, gpMath, gpCast, gpNotTop, gpNotBot, gpVec}) {
+        if (c) {
+            ioComps.push_back(c);
+        }
+    }
+    if (gpTopArr) {
+        ioElems.push_back(gpTopArr);
+    }
+    if (gpBotArr) {
+        ioElems.push_back(gpBotArr);
+    }
+
+    // Merge DisplayWidget TextureMappings (SharedEasyDriveTextureMap) so TopArrow/BottomArrow draw cleanly.
+    if (!tmpl.textureMappings.empty()) {
+        void* const* existingTex = nullptr;
+        const size_t existingCount = ReadFbArraySpan<void*>(subMenuObj + 0x28, existingTex);
+        std::vector<void*> mergedTex;
+        if (existingCount > 0 && existingTex) {
+            mergedTex.assign(existingTex, existingTex + existingCount);
+        }
+        for (void* tm : tmpl.textureMappings) {
+            if (tm && std::find(mergedTex.begin(), mergedTex.end(), tm) == mergedTex.end()) {
+                mergedTex.push_back(tm);
+            }
+        }
+        if (!mergedTex.empty()) {
+            WriteFieldSafe<void**>(subMenuObj + 0x28, AllocFbArray(mergedTex.data(), mergedTex.size()));
+        }
+    }
+
+    for (const auto& pc : tmpl.scrollProps) {
+        fb::PropertyConnection mapped = pc;
+        mapped.source = remapPtr(pc.source);
+        mapped.target = remapPtr(pc.target);
+        if (mapped.source && mapped.target) {
+            ioProps.push_back(mapped);
+        }
+    }
+    for (fb::DataContainer* row : orderedRows) {
+        if (row) {
+            ioProps.push_back(fb::PropertyConnection{
+                static_cast<fb::DataContainer*>(gpVec),
+                row,
+                kProp_Vec3,
+                kProp_PositionOffset,
+                false,
+            });
+        }
+    }
+    for (const auto& ec : tmpl.scrollEvents) {
+        EventConnection mapped = ec;
+        mapped.source = remapPtr(ec.source);
+        mapped.target = remapPtr(ec.target);
+        if (mapped.source && mapped.target) {
+            ioEvents.push_back(mapped);
+        }
+    }
+    for (const auto& lc : tmpl.scrollLinks) {
+        fb::LinkConnection mapped = lc;
+        mapped.source = remapPtr(lc.source);
+        mapped.target = remapPtr(lc.target);
+        if (mapped.source && mapped.target) {
+            ioLinks.push_back(mapped);
+        }
+    }
+
+    ReleaseSRWLockShared(&g_scrollTemplateLock);
+}
+
 void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
     uintptr_t subMenuObj = 0;
     if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleAddr(subMenuObj)) {
@@ -3644,10 +3957,27 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
     }
     AppendCascadeSequenceConnections(seqEntityData, orderedGameplayRows, newProps);
 
+    std::vector<EventConnection> newEvents;
+    if (eventCount > 0 && origEvents) {
+        newEvents.assign(origEvents, origEvents + eventCount);
+    }
+    SynthesizeGameplayScrollSchematic(
+        subMenuObj,
+        seqEntityData,
+        orderedGameplayRows,
+        newElems,
+        newComps,
+        newLinks,
+        newProps,
+        newEvents);
+
     WriteFieldSafe<void**>(buttonsLayerAddr + 0x20, AllocFbArray(newElems.data(), newElems.size()));
     WriteFieldSafe<void**>(subMenuObj + 0x30, AllocFbArray(newComps.data(), newComps.size()));
     WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, AllocFbArray(newLinks.data(), newLinks.size()));
     WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, AllocFbArray(newProps.data(), newProps.size()));
+    if (!newEvents.empty()) {
+        WriteFieldSafe<EventConnection*>(bpAddr + 0x38, AllocFbArray(newEvents.data(), newEvents.size()));
+    }
 
     log::Info("SettingsMenuMod: added RU Gameplay & Photo Mode rows to GAME settings (%zu rows).", menuItemLinks.size());
 }
@@ -3782,6 +4112,16 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     if (!vecBuilderData || !seqEntityData || !menuModBool) {
         return;
     }
+
+    CaptureDisplayScrollTemplate(
+        subMenuObj,
+        seqEntityData,
+        origProps,
+        propCount,
+        origLinks,
+        linkCount,
+        origEvents,
+        eventCount);
 
     // Locate the 5 EventSplitters (Snapshot, Apply x2 [Obj31 & Obj32], Revert, RestoreDefault)
     std::vector<fb::DataContainer*> snapshotSplitters;
@@ -4920,7 +5260,7 @@ void* BuildPhotoModeEmptySubMenuBlueprint(const void* templateBp) noexcept {
     *reinterpret_cast<uint8_t*>(subAddr + 0xD0) = 1;                      // UseInstantReturnToParent
     *reinterpret_cast<uint8_t*>(subAddr + 0xD1) = 0;                      // InfoBubbleVisible
     *reinterpret_cast<uint8_t*>(subAddr + 0xD2) = 0;                      // InfoBubbleButtonsVisible
-    *reinterpret_cast<uint8_t*>(subAddr + 0xD3) = 1;                      // Available
+    *reinterpret_cast<uint8_t*>(subAddr + 0xD3) = Config::Get().enablePhotoMode ? 1 : 0; // Available
     // UISubMenuEmptyWidgetEntityData
     *reinterpret_cast<uint8_t*>(subAddr + 0xE0) = 0;                      // SucceedOnPrimaryInput
 
