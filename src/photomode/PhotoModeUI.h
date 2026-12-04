@@ -88,7 +88,9 @@ void ShutdownPhotoModeUI();
 
 // Pushes the latest Photo Mode state for live per-frame native Frostbite UI updates
 // (works continuously even while Main::m_isPaused == true).
-void SyncPhotoModeUI(const PhotoModeUiViewModel& vm) noexcept;
+// Set allowAudio = false on teardown/shutdown or non-user exits (e.g. DLL unload, session/level change)
+// so native EventBroadcasterManager UI audio is never fired while audio schematics are tearing down.
+void SyncPhotoModeUI(const PhotoModeUiViewModel& vm, bool allowAudio = true) noexcept;
 
 // Displays a timed native Frostbite toast banner (e.g. "SNAPSHOT SAVED — 3840x2160 PNG").
 // Also renders cleanly during normal driving for Quick Snapshot feedback.
