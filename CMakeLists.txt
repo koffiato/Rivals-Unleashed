@@ -71,6 +71,13 @@ add_library(ru_common STATIC
     src/interpolation/WeaponInterpolation.cpp
     src/display/DisplayAndInputFix.cpp
     src/display/SmaaT2xFix.cpp
+    src/photomode/PhotoMode.cpp
+    src/photomode/PhotoModeCamera.cpp
+    src/photomode/PhotoModeCapture.cpp
+    src/photomode/PhotoModeEffects.cpp
+    src/photomode/PhotoModeLutLoader.cpp
+    src/photomode/PhotoModeUI.cpp
+    src/photomode/PhotoModeWorld.cpp
     src/ui/SettingsMenuMod.cpp
 )
 target_include_directories(ru_common PUBLIC

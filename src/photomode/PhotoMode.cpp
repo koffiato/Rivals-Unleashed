@@ -1,0 +1,2089 @@
+// SPDX-License-Identifier: MIT
+#include "photomode/PhotoMode.h"
+
+#include "core/Config.h"
+#include "core/EngineSettings.h"
+#include "core/Logger.h"
+#include "core/Memory.h"
+#include "core/NoDestruct.h"
+#include "display/DisplayAndInputFix.h"
+#include "gameplay/SinglePlayerPauseFix.h"
+#include "interpolation/CameraInterpolation.h"
+#include "photomode/PhotoModeCapture.h"
+#include "photomode/PhotoModeEffects.h"
+#include "photomode/PhotoModeLutLoader.h"
+#include "photomode/PhotoModeUI.h"
+#include "photomode/PhotoModeWorld.h"
+
+#include <windows.h>
+#pragma warning(push, 0)
+#include <safetyhook.hpp>
+#pragma warning(pop)
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+namespace ru::photomode {
+namespace {
+
+// ============================================================================
+// Verified NFS14.exe v1.4.0.0 x64 Addresses, Bounds & Prologues
+// ============================================================================
+
+constexpr uintptr_t kExeImageBase = 0x140000000ULL;
+
+constexpr uintptr_t kGlobalMainPtr              = 0x141A4A868ULL; // fb::Main*
+constexpr uintptr_t kAddrMainIsServerReady      = 0x14000CB40ULL; // Main::vt[12] (+0x60)
+constexpr size_t    kOffMainServer              = 0x50ULL;
+constexpr size_t    kOffMainClient              = 0x58ULL;
+constexpr size_t    kOffClientState             = 0x338ULL;
+constexpr int32_t   kClientStateIngame          = 11;
+
+constexpr uintptr_t kGlobalMenuRootWidgetPtr    = 0x141D9ECF0ULL; // ClientUIMenuRootWidgetEntity*
+constexpr uintptr_t kVtableMenuRootWidget       = 0x1415BE8A0ULL;
+constexpr size_t    kOffEntityData              = 0x28ULL;
+constexpr size_t    kOffMenuRootIsInGarage      = 0xC0ULL;
+
+constexpr uintptr_t kGlobalLocalPlayerVehicle   = 0x141D89B58ULL; // ClientRaceVehicleEntity*
+constexpr uintptr_t kAddrWindowFocusFlag        = 0x1419FBB21ULL; // uint8 != 0 when focused
+
+// InputCache::getLevel (0x14028AB50..0x14028AB8A) — 32 gameplay callers
+constexpr uintptr_t kAddrInputCacheGetLevel     = 0x14028AB50ULL;
+constexpr uintptr_t kAddrInputCacheGetLevelEnd  = 0x14028AB8AULL;
+constexpr uint8_t   kSigInputCacheGetLevel[16]  = {
+    0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x41, 0x70,
+    0x48, 0x85, 0xC0, 0x74, 0x25, 0x81, 0xFA, 0xD4,
+};
+
+// XInputGetState thunk (0x140D0BFDC) & IAT slot (0x1413AB150) — single caller at 0x14034A59E (XInputPad::read)
+constexpr uintptr_t kAddrXInputGetStateThunk    = 0x140D0BFDCULL;
+constexpr uintptr_t kAddrXInputGetStateIatSlot  = 0x1413AB150ULL;
+constexpr uint8_t   kSigXInputGetStateThunk[6]  = {
+    0xFF, 0x25, 0x6E, 0xF1, 0x69, 0x00,
+};
+
+// Verified Horn concepts bound to R3 (native_ui_re.md Section 4)
+constexpr uint32_t kConceptHornRaceVehicle = 0x25u; // ConceptBreathControl
+constexpr uint32_t kConceptHornDefault     = 0x68u; // ConceptSayAllChat
+
+// DirectInput8 keyboard scancodes (DIK_*)
+constexpr uint8_t kDikEscape    = 0x01;
+constexpr uint8_t kDik1         = 0x02;
+constexpr uint8_t kDik2         = 0x03;
+constexpr uint8_t kDik3         = 0x04;
+constexpr uint8_t kDik4         = 0x05;
+constexpr uint8_t kDikMinus     = 0x0C;
+constexpr uint8_t kDikEquals    = 0x0D;
+constexpr uint8_t kDikBack      = 0x0E;
+constexpr uint8_t kDikTab       = 0x0F;
+constexpr uint8_t kDikQ         = 0x10;
+constexpr uint8_t kDikW         = 0x11;
+constexpr uint8_t kDikE         = 0x12;
+constexpr uint8_t kDikR         = 0x13;
+constexpr uint8_t kDikT         = 0x14;
+constexpr uint8_t kDikP         = 0x19;
+constexpr uint8_t kDikLBracket  = 0x1A;
+constexpr uint8_t kDikRBracket  = 0x1B;
+constexpr uint8_t kDikReturn    = 0x1C;
+constexpr uint8_t kDikLControl  = 0x1D;
+constexpr uint8_t kDikA         = 0x1E;
+constexpr uint8_t kDikS         = 0x1F;
+constexpr uint8_t kDikD         = 0x20;
+constexpr uint8_t kDikF         = 0x21;
+constexpr uint8_t kDikH         = 0x23;
+constexpr uint8_t kDikLShift    = 0x2A;
+constexpr uint8_t kDikZ         = 0x2C;
+constexpr uint8_t kDikX         = 0x2D;
+constexpr uint8_t kDikC         = 0x2E;
+constexpr uint8_t kDikV         = 0x2F;
+constexpr uint8_t kDikRShift    = 0x36;
+constexpr uint8_t kDikLAlt      = 0x38;
+constexpr uint8_t kDikSpace     = 0x39;
+constexpr uint8_t kDikF1        = 0x3B;
+constexpr uint8_t kDikF2        = 0x3C;
+constexpr uint8_t kDikUp        = 0xC8;
+constexpr uint8_t kDikLeft      = 0xCB;
+constexpr uint8_t kDikRight     = 0xCD;
+constexpr uint8_t kDikDown      = 0xD0;
+
+// XInput bitmasks & struct matching Windows <xinput.h>
+constexpr WORD kXInputDpadUp        = 0x0001u;
+constexpr WORD kXInputDpadDown      = 0x0002u;
+constexpr WORD kXInputDpadLeft      = 0x0004u;
+constexpr WORD kXInputDpadRight     = 0x0008u;
+constexpr WORD kXInputStart         = 0x0010u;
+constexpr WORD kXInputBack          = 0x0020u;
+constexpr WORD kXInputLeftThumb     = 0x0040u; // L3
+constexpr WORD kXInputRightThumb    = 0x0080u; // R3
+constexpr WORD kXInputLeftShoulder  = 0x0100u; // LB
+constexpr WORD kXInputRightShoulder = 0x0200u; // RB
+constexpr WORD kXInputA             = 0x1000u;
+constexpr WORD kXInputB             = 0x2000u;
+constexpr WORD kXInputX             = 0x4000u;
+constexpr WORD kXInputY             = 0x8000u;
+
+#pragma pack(push, 1)
+struct RawXInputGamepad {
+    WORD  wButtons;
+    BYTE  bLeftTrigger;
+    BYTE  bRightTrigger;
+    SHORT sThumbLX;
+    SHORT sThumbLY;
+    SHORT sThumbRX;
+    SHORT sThumbRY;
+};
+struct RawXInputState {
+    DWORD            dwPacketNumber;
+    RawXInputGamepad Gamepad;
+};
+#pragma pack(pop)
+static_assert(sizeof(RawXInputGamepad) == 12, "Unexpected RawXInputGamepad size!");
+static_assert(sizeof(RawXInputState) == 16, "Unexpected RawXInputState size!");
+
+constexpr ULONGLONG kHoldThresholdMs   = 350ULL; // Tap < 350ms = Quick Snapshot, Hold >= 350ms = Photo Mode
+constexpr ULONGLONG kReleaseLatchMaxMs = 300ULL; // Anti-stuck-button latch after Photo Mode exit
+constexpr float     kNavRepeatDelaySec = 0.32f;
+constexpr float     kNavRepeatRateSec  = 0.09f;
+
+constexpr int kTonemapCycle[4] = {-1, 1, 2, 0}; // Default, Filmic, Filmic Neutral, Linear
+
+using FnXInputGetState    = DWORD(WINAPI*)(DWORD dwUserIndex, RawXInputState* pState);
+using FnMainIsServerReady = bool(__fastcall*)(void* mainPtr);
+
+// ============================================================================
+// Persistent Module State (Strictly Zero thread_local / Zero .tls Sections)
+// ============================================================================
+
+ru::NoDestruct<SafetyHookInline> g_inputCacheGetLevelHook;
+ru::NoDestruct<PhotoModeCamera>  g_camera;
+
+std::atomic<bool>             g_installed{false};
+std::atomic<bool>             g_xinputIatPatched{false};
+std::atomic<FnXInputGetState> g_origXInputGetState{nullptr};
+std::atomic<uint32_t>         g_activeHookCalls{0};
+
+std::atomic<uint8_t>          g_state{static_cast<uint8_t>(State::Inactive)};
+std::atomic<bool>             g_pendingEnter{false};
+std::atomic<bool>             g_pendingEnterFromMenu{false};
+std::atomic<bool>             g_pendingExit{false};
+std::atomic<bool>             g_pendingQuickSnapshot{false};
+
+std::atomic<bool>             g_uiHiddenByUser{false};
+std::atomic<bool>             g_simPausedInPhotoMode{false};
+std::atomic<bool>             g_pauseSupportedInSession{false};
+std::atomic<float>            g_slowMoScale{1.0f};
+std::atomic<bool>             g_usingGamepad{false};
+
+// Trigger & suppression atomics
+std::atomic<bool>             g_suppressR3Horn{false};
+std::atomic<bool>             g_keyboardHDown{false};
+std::atomic<bool>             g_releaseLatchActive{false};
+std::atomic<ULONGLONG>        g_releaseLatchUntilMs{0};
+std::atomic<bool>             g_latchKbClear{true};
+std::atomic<bool>             g_latchPadClear{true};
+
+// Monotonic QPC timer
+std::atomic<int64_t>          g_qpcFreq{0};
+
+// Trigger hold state machines (guarded by g_inputLock)
+SRWLOCK          g_inputLock = SRWLOCK_INIT;
+bool             g_kbF2Down      = false;
+bool             g_kbF2FiredHold = false;
+ULONGLONG        g_kbF2PressMs   = 0;
+
+bool             g_padTrigDown      = false;
+bool             g_padTrigFiredHold = false;
+ULONGLONG        g_padTrigPressMs   = 0;
+DWORD            g_activePadSlot    = 0;
+bool             g_hasPadSnapshot   = false;
+RawXInputGamepad g_latestPad{};
+
+// Per-frame edge detection & interactive 4-tab drawer state (main game thread only while Active)
+uint8_t   g_prevKeys[256]{};
+WORD      g_prevPadButtons = 0;
+bool      g_entryWaitF2Release      = false;
+bool      g_entryWaitPadTrigRelease = false;
+bool      g_padActiveTriggerDown    = false;
+ULONGLONG g_padActiveTriggerPressMs = 0;
+bool      g_padActiveTriggerHandled = false;
+
+bool             g_showEffectsDrawer   = true;
+bool             g_showControlsOverlay = false;
+PhotoModeTab     g_activeTab           = PhotoModeTab::Filters;
+int              g_selectedRowByTab[4] = {0, 0, 0, 0};
+CompositionGuide g_compositionGuide    = CompositionGuide::Off;
+
+PhotoModeEffectsState g_effectsState{};
+PhotoModeWorldState   g_worldState{};
+float                 g_initialTodHours = 12.0f;
+float                 g_initialRain     = 0.0f;
+float                 g_initialSnow     = 0.0f;
+float                 g_initialWetness  = 0.0f;
+bool                  g_isPlayerCop     = false;
+
+struct RepeatTimer {
+    bool  held  = false;
+    float timer = 0.0f;
+    bool Update(bool down, float dt) noexcept {
+        if (!down) {
+            held  = false;
+            timer = 0.0f;
+            return false;
+        }
+        if (!held) {
+            held  = true;
+            timer = kNavRepeatDelaySec;
+            return true;
+        }
+        timer -= dt;
+        if (timer <= 0.0f) {
+            timer = kNavRepeatRateSec;
+            return true;
+        }
+        return false;
+    }
+    void Reset() noexcept {
+        held  = false;
+        timer = 0.0f;
+    }
+};
+
+RepeatTimer g_repUp{};
+RepeatTimer g_repDown{};
+RepeatTimer g_repLeft{};
+RepeatTimer g_repRight{};
+
+// Optional external subsystem callback registries (direct wiring is active by default!)
+SRWLOCK            g_callbacksLock = SRWLOCK_INIT;
+CaptureCallbacks   g_captureCb{};
+SubsystemCallbacks g_effectsCb{};
+SubsystemCallbacks g_worldCb{};
+UiCallbacks        g_uiCb{};
+
+SRWLOCK            g_lifecycleLock = SRWLOCK_INIT;
+
+struct ScopedActiveHookCall {
+    ScopedActiveHookCall() noexcept {
+        g_activeHookCalls.fetch_add(1u, std::memory_order_acq_rel);
+    }
+    ~ScopedActiveHookCall() noexcept {
+        g_activeHookCalls.fetch_sub(1u, std::memory_order_release);
+    }
+    ScopedActiveHookCall(const ScopedActiveHookCall&) = delete;
+    ScopedActiveHookCall& operator=(const ScopedActiveHookCall&) = delete;
+};
+
+// ============================================================================
+// Low-Level Verification, Timing & SEH Safety Helpers
+// ============================================================================
+
+constexpr bool IsValidUserPtr(uintptr_t addr) noexcept {
+    return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
+}
+
+bool VerifyPdataBounds(uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
+    DWORD64 imageBase = 0;
+    const RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(
+        static_cast<DWORD64>(expectedBegin),
+        &imageBase,
+        nullptr);
+    if (!rf || imageBase != kExeImageBase) {
+        return false;
+    }
+    return (imageBase + static_cast<uintptr_t>(rf->BeginAddress)) == expectedBegin &&
+           (imageBase + static_cast<uintptr_t>(rf->EndAddress)) == expectedEnd;
+}
+
+ULONGLONG GetMonotonicTimeMs() noexcept {
+    int64_t freq = g_qpcFreq.load(std::memory_order_relaxed);
+    if (freq <= 0) {
+        LARGE_INTEGER f{};
+        if (QueryPerformanceFrequency(&f) && f.QuadPart > 0) {
+            freq = f.QuadPart;
+            g_qpcFreq.store(freq, std::memory_order_relaxed);
+        }
+    }
+    LARGE_INTEGER now{};
+    if (freq > 0 && QueryPerformanceCounter(&now) && now.QuadPart >= 0) {
+        return static_cast<ULONGLONG>(
+            (static_cast<uint64_t>(now.QuadPart) / static_cast<uint64_t>(freq)) * 1000ULL +
+            ((static_cast<uint64_t>(now.QuadPart) % static_cast<uint64_t>(freq)) * 1000ULL) /
+                static_cast<uint64_t>(freq));
+    }
+    return GetTickCount64();
+}
+
+bool IsWindowFocusedSeh() noexcept {
+    __try {
+        return *reinterpret_cast<const uint8_t*>(kAddrWindowFocusFlag) != 0u;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+struct SessionSafetySnapshot {
+    bool inGame          = false;
+    bool serverReady     = false;
+    bool hasPlayerCar    = false;
+    bool drivingMenuOpen = false;
+    bool inGarage        = false;
+};
+
+bool ReadSessionSafetySeh(SessionSafetySnapshot& out) noexcept {
+    out = {};
+    __try {
+        const uintptr_t mainAddr = *reinterpret_cast<const uintptr_t*>(kGlobalMainPtr);
+        if (!IsValidUserPtr(mainAddr)) {
+            return false;
+        }
+
+        const uintptr_t clientAddr = *reinterpret_cast<const uintptr_t*>(mainAddr + kOffMainClient);
+        if (IsValidUserPtr(clientAddr)) {
+            const int32_t clientState = *reinterpret_cast<const int32_t*>(clientAddr + kOffClientState);
+            out.inGame = (clientState == kClientStateIngame);
+        }
+
+        const uintptr_t serverAddr = *reinterpret_cast<const uintptr_t*>(mainAddr + kOffMainServer);
+        if (!IsValidUserPtr(serverAddr)) {
+            out.serverReady = out.inGame;
+        } else {
+            out.serverReady = reinterpret_cast<FnMainIsServerReady>(kAddrMainIsServerReady)(
+                reinterpret_cast<void*>(mainAddr));
+        }
+
+        const uintptr_t localCar = *reinterpret_cast<const uintptr_t*>(kGlobalLocalPlayerVehicle);
+        out.hasPlayerCar = IsValidUserPtr(localCar);
+
+        const uintptr_t menuRoot = *reinterpret_cast<const uintptr_t*>(kGlobalMenuRootWidgetPtr);
+        if (IsValidUserPtr(menuRoot) && *reinterpret_cast<const uintptr_t*>(menuRoot) == kVtableMenuRootWidget) {
+            const uintptr_t menuData = *reinterpret_cast<const uintptr_t*>(menuRoot + kOffEntityData);
+            if (IsValidUserPtr(menuData)) {
+                const uint8_t isInGarage = *reinterpret_cast<const uint8_t*>(menuData + kOffMenuRootIsInGarage);
+                if (isInGarage != 0u) {
+                    out.inGarage = true;
+                } else {
+                    out.drivingMenuOpen = true;
+                }
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out = {};
+        return false;
+    }
+}
+
+bool CanEnterPhotoMode(bool allowDrivingMenuOpen) noexcept {
+    if (!ru::Config::Get().enablePhotoMode) {
+        return false;
+    }
+    SessionSafetySnapshot snap{};
+    if (!ReadSessionSafetySeh(snap)) {
+        return false;
+    }
+    if (!snap.inGame || !snap.serverReady || !snap.hasPlayerCar || snap.inGarage) {
+        return false;
+    }
+    if (!allowDrivingMenuOpen && snap.drivingMenuOpen) {
+        return false;
+    }
+    return true;
+}
+
+bool IsSessionStillSafeWhileActive() noexcept {
+    SessionSafetySnapshot snap{};
+    if (!ReadSessionSafetySeh(snap)) {
+        return false;
+    }
+    return snap.inGame && snap.serverReady && snap.hasPlayerCar && !snap.inGarage;
+}
+
+float ResolveConfiguredCaptureScale() noexcept {
+    const int mode = ru::Config::Get().photoModeCaptureScale;
+    switch (mode) {
+        case 1:  return 1.5f;
+        case 2:  return 2.0f;
+        default: return 0.0f; // Current Render Scale
+    }
+}
+
+float GetGuideCropAspect(CompositionGuide guide) noexcept {
+    switch (guide) {
+        case CompositionGuide::Cinemascope239: return 2.39f;
+        case CompositionGuide::Portrait45:     return 0.80f; // 4:5
+        default:                               return 0.0f;
+    }
+}
+
+const char* GetGuideLabel(CompositionGuide guide) noexcept {
+    switch (guide) {
+        case CompositionGuide::RuleOfThirds:   return "Rule of Thirds";
+        case CompositionGuide::GoldenRatio:    return "Golden Ratio";
+        case CompositionGuide::Cinemascope239: return "2.39:1 Cinemascope";
+        case CompositionGuide::Portrait45:     return "4:5 Portrait";
+        case CompositionGuide::Off:
+        default:                               return "Off";
+    }
+}
+
+const char* GetCaptureScaleLabel(int scaleMode) noexcept {
+    switch (scaleMode) {
+        case 1:  return "150%";
+        case 2:  return "200%";
+        default: return "Render Scale";
+    }
+}
+
+void OnCaptureFinishedBridge(bool ok, const wchar_t* path, uint32_t w, uint32_t h) {
+    char toast[128]{};
+    if (ok && w > 0u && h > 0u) {
+        std::snprintf(toast, sizeof(toast), "SNAPSHOT SAVED - %ux%u PNG", w, h);
+    } else if (ok) {
+        std::snprintf(toast, sizeof(toast), "SNAPSHOT SAVED");
+    } else {
+        std::snprintf(toast, sizeof(toast), "SNAPSHOT FAILED");
+    }
+    ShowPhotoModeToast(toast, 2.8f);
+
+    UiCallbacks ui{};
+    AcquireSRWLockShared(&g_callbacksLock);
+    ui = g_uiCb;
+    ReleaseSRWLockShared(&g_callbacksLock);
+    if (ui.onCaptureFinished) {
+        ui.onCaptureFinished(ok, path, w, h);
+    }
+}
+
+bool IsCaptureCurrentlyBusy() noexcept {
+    CaptureCallbacks cap{};
+    AcquireSRWLockShared(&g_callbacksLock);
+    cap = g_captureCb;
+    ReleaseSRWLockShared(&g_callbacksLock);
+    if (cap.isCaptureBusy) {
+        return cap.isCaptureBusy();
+    }
+    return IsCaptureBusy();
+}
+
+void DispatchCaptureRequest(bool isQuickSnapshot) noexcept {
+    if (IsCaptureCurrentlyBusy()) {
+        return;
+    }
+
+    CaptureCallbacks cap{};
+    UiCallbacks ui{};
+    AcquireSRWLockShared(&g_callbacksLock);
+    cap = g_captureCb;
+    ui  = g_uiCb;
+    ReleaseSRWLockShared(&g_callbacksLock);
+
+    const Config cfg = ru::Config::Get();
+    const float targetScale = isQuickSnapshot ? 0.0f : ResolveConfiguredCaptureScale();
+    float cropAspect = 0.0f;
+    if (!isQuickSnapshot && cfg.photoModeCropToGuide) {
+        cropAspect = ui.getActiveGuideAspect ? ui.getActiveGuideAspect() : GetGuideCropAspect(g_compositionGuide);
+    }
+
+    if (ui.onCaptureStarted) {
+        ui.onCaptureStarted(isQuickSnapshot);
+    }
+
+    bool accepted = false;
+    if (cap.requestCapture) {
+        CaptureParams params{};
+        params.targetScale = targetScale;
+        params.cropAspect  = cropAspect;
+        params.onComplete  = &OnCaptureFinishedBridge;
+        accepted           = cap.requestCapture(params);
+    } else {
+        CaptureRequest req{};
+        req.targetScale = targetScale;
+        req.cropAspect  = cropAspect;
+        req.onComplete  = &OnCaptureFinishedBridge;
+        accepted        = RequestCapture(req);
+    }
+
+    if (!accepted) {
+        ru::log::Warn("PhotoMode: Capture request rejected (%s).", isQuickSnapshot ? "QuickSnapshot" : "Shutter");
+    }
+}
+
+void ArmReleaseLatch() noexcept {
+    g_latchKbClear.store(false, std::memory_order_release);
+    g_latchPadClear.store(false, std::memory_order_release);
+    g_releaseLatchUntilMs.store(GetMonotonicTimeMs() + kReleaseLatchMaxMs, std::memory_order_release);
+    g_releaseLatchActive.store(true, std::memory_order_release);
+}
+
+void TryDisarmReleaseLatch() noexcept {
+    if (!g_releaseLatchActive.load(std::memory_order_acquire)) {
+        return;
+    }
+    const ULONGLONG nowMs = GetMonotonicTimeMs();
+    if (nowMs >= g_releaseLatchUntilMs.load(std::memory_order_acquire) ||
+        (g_latchKbClear.load(std::memory_order_acquire) && g_latchPadClear.load(std::memory_order_acquire))) {
+        g_releaseLatchActive.store(false, std::memory_order_release);
+    }
+}
+
+WORD GetConfiguredPadTriggerMask() noexcept {
+    const int btn = ru::Config::Get().photoModeControllerButton;
+    if (btn == 0) {
+        return kXInputLeftThumb;  // L3 (default, 100% unbound in vanilla NFS Rivals)
+    }
+    if (btn == 1) {
+        return kXInputRightThumb; // R3 (NFS 2015 parity)
+    }
+    return 0u; // Off
+}
+
+float ApplyStickDeadzone(SHORT rawVal, float deadzone = 0.16f) noexcept {
+    const float norm = (rawVal >= 0) ? (static_cast<float>(rawVal) / 32767.0f)
+                                     : (static_cast<float>(rawVal) / 32768.0f);
+    const float mag = std::fabs(norm);
+    if (mag <= deadzone) {
+        return 0.0f;
+    }
+    const float scaled = (mag - deadzone) / (1.0f - deadzone);
+    return (norm >= 0.0f) ? scaled : -scaled;
+}
+
+float ApplyTriggerDeadzone(BYTE rawVal, float deadzone = 0.08f) noexcept {
+    const float norm = static_cast<float>(rawVal) / 255.0f;
+    if (norm <= deadzone) {
+        return 0.0f;
+    }
+    return (norm - deadzone) / (1.0f - deadzone);
+}
+
+inline bool KeyDown(const uint8_t keys[256], uint8_t dik) noexcept {
+    return (keys[dik] & 0x80u) != 0u;
+}
+
+inline bool KeyPressedEdge(const uint8_t keys[256], const uint8_t prev[256], uint8_t dik) noexcept {
+    return KeyDown(keys, dik) && !KeyDown(prev, dik);
+}
+
+inline bool PadDown(WORD buttons, WORD mask) noexcept {
+    return (buttons & mask) != 0u;
+}
+
+inline bool PadPressedEdge(WORD buttons, WORD prev, WORD mask) noexcept {
+    return ((buttons & mask) != 0u) && ((prev & mask) == 0u);
+}
+
+// ============================================================================
+// 4-Tab Interactive Drawer Controller & PhotoModeUiViewModel Builder
+// ============================================================================
+
+void ResetEffectsAndWorldOverrides() noexcept {
+    g_effectsState = PhotoModeEffectsState{};
+    g_worldState   = PhotoModeWorldState{};
+    g_worldState.todHours = g_initialTodHours;
+    g_worldState.rain     = g_initialRain;
+    g_worldState.snow     = g_initialSnow;
+    g_worldState.wetness  = g_initialWetness;
+    g_compositionGuide    = CompositionGuide::Off;
+    SetSlowMoTimeScale(1.0f);
+    ShowPhotoModeToast("EFFECTS RESET TO SCENE DEFAULTS", 2.0f);
+}
+
+int GetTabRowCount(PhotoModeTab tab) noexcept {
+    switch (tab) {
+        case PhotoModeTab::Filters:     return 2;
+        case PhotoModeTab::Camera:      return 10;
+        case PhotoModeTab::Color:       return 9;
+        case PhotoModeTab::WorldAndCar: return g_isPlayerCop ? 18 : 17;
+        default:                        return 0;
+    }
+}
+
+// Maps logical row index in Tab 4 when player is Racer (skips Sirens row 12) vs Cop (includes Sirens row 12)
+int MapWorldTabLogicalRow(int rowIdx) noexcept {
+    if (!g_isPlayerCop && rowIdx >= 12) {
+        return rowIdx + 1; // skip logical slot 12 (Sirens)
+    }
+    return rowIdx;
+}
+
+void FormatTimeOfDay(float hours, char (&buf)[64]) noexcept {
+    float wrapped = std::fmod(hours, 24.0f);
+    if (wrapped < 0.0f) wrapped += 24.0f;
+    const int totalMin = static_cast<int>(std::lround(wrapped * 60.0f)) % (24 * 60);
+    const int hh = totalMin / 60;
+    const int mm = totalMin % 60;
+    std::snprintf(buf, sizeof(buf), "%02d:%02d", hh, mm);
+}
+
+void HandleDrawerRowInteraction(
+    PhotoModeTab tab,
+    int rowIdx,
+    int discreteDir,      // -1 left press/repeat, +1 right press/repeat, 0 none
+    float continuousDir,  // -1..+1 held left/right
+    bool acceptPressed,
+    float dt) noexcept {
+    const bool pauseSupported = g_pauseSupportedInSession.load(std::memory_order_acquire);
+    const bool isPaused       = g_simPausedInPhotoMode.load(std::memory_order_acquire);
+
+    auto stepFloat = [&](float& val, float minV, float maxV, float clickStep, float ratePerSec) -> bool {
+        const float before = val;
+        if (std::fabs(continuousDir) > 0.01f) {
+            val = fb::clamp(val + continuousDir * ratePerSec * dt, minV, maxV);
+        } else if (discreteDir != 0) {
+            val = fb::clamp(val + static_cast<float>(discreteDir) * clickStep, minV, maxV);
+        }
+        return std::fabs(val - before) > 1e-6f;
+    };
+
+    switch (tab) {
+        case PhotoModeTab::Filters: {
+            if (rowIdx == 0) {
+                if (discreteDir != 0) {
+                    const int maxSlot = kTotalLutSlotCount - 1;
+                    g_effectsState.lutIndex = (g_effectsState.lutIndex + discreteDir + kTotalLutSlotCount) % kTotalLutSlotCount;
+                    if (g_effectsState.lutIndex > maxSlot) g_effectsState.lutIndex = 0;
+                }
+            } else if (rowIdx == 1 && g_effectsState.lutIndex > 0) {
+                stepFloat(g_effectsState.lutStrength, 0.0f, 1.0f, 0.05f, 0.65f);
+            }
+            break;
+        }
+
+        case PhotoModeTab::Camera: {
+            switch (rowIdx) {
+                case 0: // Optical Prime Focal Length (14..200mm)
+                    if (discreteDir != 0) {
+                        g_camera->StepPrimeZoom(discreteDir);
+                    }
+                    break;
+                case 1: { // Dutch Roll (-90..+90 deg)
+                    float roll = g_camera->GetRollDegrees();
+                    if (acceptPressed) {
+                        g_camera->SetRollDegrees(0.0f);
+                    } else if (stepFloat(roll, -90.0f, 90.0f, 1.0f, 55.0f)) {
+                        g_camera->SetRollDegrees(roll);
+                    }
+                    break;
+                }
+                case 2: // DoF Method (Bokeh / Gaussian Near+Far)
+                    if (discreteDir != 0 || acceptPressed) {
+                        g_effectsState.dofMode = (g_effectsState.dofMode == 0) ? 1 : 0;
+                    }
+                    break;
+                case 3: // Aperture f-Stop (Off, f/1.4..f/22)
+                    if (discreteDir != 0) {
+                        g_effectsState.fStopIndex = fb::clamp(g_effectsState.fStopIndex + discreteDir, 0, kFStopCount - 1);
+                    }
+                    break;
+                case 4: // Focus Mode (Auto / Manual)
+                    if (g_effectsState.fStopIndex > 0 && (discreteDir != 0 || acceptPressed)) {
+                        g_effectsState.autoFocus = !g_effectsState.autoFocus;
+                        if (!g_effectsState.autoFocus) {
+                            g_effectsState.manualFocusDist = g_camera->GetAutoFocusDistance();
+                        }
+                    }
+                    break;
+                case 5: // Manual Focus Distance (0.5m..500m, logarithmic feel)
+                    if (g_effectsState.fStopIndex > 0 && !g_effectsState.autoFocus) {
+                        float logVal = std::log(fb::clamp(g_effectsState.manualFocusDist, 0.5f, 500.0f));
+                        const float minLog = std::log(0.5f);
+                        const float maxLog = std::log(500.0f);
+                        if (stepFloat(logVal, minLog, maxLog, 0.12f, 2.2f)) {
+                            g_effectsState.manualFocusDist = fb::clamp(std::exp(logVal), 0.5f, 500.0f);
+                        }
+                    }
+                    break;
+                case 6: // Vignette
+                    stepFloat(g_effectsState.vignette, 0.0f, 1.0f, 0.05f, 0.65f);
+                    break;
+                case 7: // Film Grain
+                    stepFloat(g_effectsState.filmGrain, 0.0f, 1.0f, 0.05f, 0.65f);
+                    break;
+                case 8: // Chromatic Aberration (Native LensScope)
+                    stepFloat(g_effectsState.chromaticAberration, 0.0f, 1.0f, 0.05f, 0.65f);
+                    break;
+                case 9: // Lens Flare
+                    if (discreteDir != 0 || acceptPressed) {
+                        g_effectsState.lensFlare = !g_effectsState.lensFlare;
+                    }
+                    break;
+                default:
+                    break;
+            }
+            break;
+        }
+
+        case PhotoModeTab::Color: {
+            switch (rowIdx) {
+                case 0: // Exposure (EV -3..+3)
+                    if (acceptPressed) {
+                        g_effectsState.exposureEv = 0.0f;
+                    } else {
+                        stepFloat(g_effectsState.exposureEv, -3.0f, 3.0f, 0.10f, 2.2f);
+                    }
+                    break;
+                case 1: // Tonemapper
+                    if (discreteDir != 0 || acceptPressed) {
+                        int curSlot = 0;
+                        for (int i = 0; i < 4; ++i) {
+                            if (kTonemapCycle[i] == g_effectsState.tonemapMethod) {
+                                curSlot = i;
+                                break;
+                            }
+                        }
+                        const int step = (discreteDir != 0) ? discreteDir : 1;
+                        curSlot = (curSlot + step + 4) % 4;
+                        g_effectsState.tonemapMethod = kTonemapCycle[curSlot];
+                    }
+                    break;
+                case 2: // Bloom (0..2)
+                    if (acceptPressed) g_effectsState.bloom = 1.0f;
+                    else stepFloat(g_effectsState.bloom, 0.0f, 2.0f, 0.05f, 0.9f);
+                    break;
+                case 3: // Saturation (0..2)
+                    if (acceptPressed) g_effectsState.saturation = 1.0f;
+                    else stepFloat(g_effectsState.saturation, 0.0f, 2.0f, 0.05f, 0.9f);
+                    break;
+                case 4: // Contrast (0.5..1.5)
+                    if (acceptPressed) g_effectsState.contrast = 1.0f;
+                    else stepFloat(g_effectsState.contrast, 0.5f, 1.5f, 0.02f, 0.55f);
+                    break;
+                case 5: // Red Tint (0.5..1.5)
+                    if (acceptPressed) g_effectsState.redTint = 1.0f;
+                    else stepFloat(g_effectsState.redTint, 0.5f, 1.5f, 0.02f, 0.55f);
+                    break;
+                case 6: // Green Tint (0.5..1.5)
+                    if (acceptPressed) g_effectsState.greenTint = 1.0f;
+                    else stepFloat(g_effectsState.greenTint, 0.5f, 1.5f, 0.02f, 0.55f);
+                    break;
+                case 7: // Blue Tint (0.5..1.5)
+                    if (acceptPressed) g_effectsState.blueTint = 1.0f;
+                    else stepFloat(g_effectsState.blueTint, 0.5f, 1.5f, 0.02f, 0.55f);
+                    break;
+                case 8: // Hue (-180..+180 deg)
+                    if (acceptPressed) g_effectsState.hue = 0.0f;
+                    else stepFloat(g_effectsState.hue, -180.0f, 180.0f, 5.0f, 120.0f);
+                    break;
+                default:
+                    break;
+            }
+            break;
+        }
+
+        case PhotoModeTab::WorldAndCar: {
+            const int logical = MapWorldTabLogicalRow(rowIdx);
+            switch (logical) {
+                case 0: // Camera Mode (Orbit / Free-Fly)
+                    if (discreteDir != 0 || acceptPressed) {
+                        g_camera->ToggleMode();
+                    }
+                    break;
+                case 1: // World Pause (Paused / Live)
+                    if (pauseSupported && (discreteDir != 0 || acceptPressed)) {
+                        SetSimulationPausedInPhotoMode(!isPaused);
+                    }
+                    break;
+                case 2: // Frame Step (+1 Tick)
+                    if (pauseSupported && isPaused && (acceptPressed || discreteDir > 0)) {
+                        RequestFrameStep();
+                    }
+                    break;
+                case 3: { // Game Speed / Slow-Mo (0.05..1.00)
+                    if (pauseSupported && !isPaused) {
+                        float ts = GetSlowMoTimeScale();
+                        if (acceptPressed) {
+                            SetSlowMoTimeScale(1.0f);
+                        } else if (stepFloat(ts, 0.05f, 1.0f, 0.05f, 0.55f)) {
+                            SetSlowMoTimeScale(ts);
+                        }
+                    }
+                    break;
+                }
+                case 4: // Time of Day (0..24h)
+                    if (stepFloat(g_worldState.todHours, 0.0f, 24.0f, 0.25f, 6.0f)) {
+                        g_worldState.overrideTod = true;
+                    }
+                    break;
+                case 5: // Rain (0..1)
+                    if (stepFloat(g_worldState.rain, 0.0f, 1.0f, 0.05f, 0.65f)) {
+                        g_worldState.overrideWeather = true;
+                    }
+                    break;
+                case 6: // Snow (0..1)
+                    if (stepFloat(g_worldState.snow, 0.0f, 1.0f, 0.05f, 0.65f)) {
+                        g_worldState.overrideWeather = true;
+                    }
+                    break;
+                case 7: // Wet Roads (0..1)
+                    if (stepFloat(g_worldState.wetness, 0.0f, 1.0f, 0.05f, 0.65f)) {
+                        g_worldState.overrideWeather = true;
+                    }
+                    break;
+                case 8: // Driver Visibility
+                    if (discreteDir != 0 || acceptPressed) {
+                        g_worldState.showDriver = !g_worldState.showDriver;
+                    }
+                    break;
+                case 9: // Headlights (Auto/On/Off)
+                    if (discreteDir != 0 || acceptPressed) {
+                        const int step = (discreteDir != 0) ? discreteDir : 1;
+                        g_worldState.headlightsMode = (g_worldState.headlightsMode + step + 3) % 3;
+                    }
+                    break;
+                case 10: // Brake Lights (Auto/On/Off)
+                    if (discreteDir != 0 || acceptPressed) {
+                        const int step = (discreteDir != 0) ? discreteDir : 1;
+                        g_worldState.brakeLightsMode = (g_worldState.brakeLightsMode + step + 3) % 3;
+                    }
+                    break;
+                case 11: // Hazards
+                    if (discreteDir != 0 || acceptPressed) {
+                        g_worldState.hazardsOn = !g_worldState.hazardsOn;
+                    }
+                    break;
+                case 12: // Sirens (Cop only)
+                    if (g_isPlayerCop && (discreteDir != 0 || acceptPressed)) {
+                        const int step = (discreteDir != 0) ? discreteDir : 1;
+                        g_worldState.sirensMode = (g_worldState.sirensMode + step + 3) % 3;
+                    }
+                    break;
+                case 13: // Active Aero (Auto/Retracted/Deployed/Airbrake Full)
+                    if (discreteDir != 0 || acceptPressed) {
+                        const int step = (discreteDir != 0) ? discreteDir : 1;
+                        g_worldState.aeroMode = (g_worldState.aeroMode + step + 4) % 4;
+                    }
+                    break;
+                case 14: // Hide Gameplay FX
+                    if (discreteDir != 0 || acceptPressed) {
+                        g_effectsState.hideGameplayFx = !g_effectsState.hideGameplayFx;
+                    }
+                    break;
+                case 15: // Composition Guide
+                    if (discreteDir != 0 || acceptPressed) {
+                        const int step = (discreteDir != 0) ? discreteDir : 1;
+                        const int cnt  = static_cast<int>(CompositionGuide::Count);
+                        g_compositionGuide = static_cast<CompositionGuide>(
+                            (static_cast<int>(g_compositionGuide) + step + cnt) % cnt);
+                    }
+                    break;
+                case 16: // Capture Resolution (Render Scale / 150% / 200%)
+                    if (discreteDir != 0 || acceptPressed) {
+                        const int step = (discreteDir != 0) ? discreteDir : 1;
+                        Config cfg = ru::Config::Get();
+                        cfg.photoModeCaptureScale = (cfg.photoModeCaptureScale + step + 3) % 3;
+                        ru::Config::Update(cfg);
+                        (void)ru::Config::Save();
+                    }
+                    break;
+                case 17: // Reset All Effects
+                    if (acceptPressed) {
+                        ResetEffectsAndWorldOverrides();
+                    }
+                    break;
+                default:
+                    break;
+            }
+            break;
+        }
+        default:
+            break;
+    }
+}
+
+void BuildPhotoModeUiViewModel(
+    const CameraTelemetry& cam,
+    bool captureBusy,
+    PhotoModeUiViewModel& vm) noexcept {
+    vm = PhotoModeUiViewModel{};
+    const Config cfg          = ru::Config::Get();
+    const bool pauseSupported = g_pauseSupportedInSession.load(std::memory_order_acquire);
+    const bool isPaused       = g_simPausedInPhotoMode.load(std::memory_order_acquire);
+
+    vm.active               = true;
+    vm.hideUi               = g_uiHiddenByUser.load(std::memory_order_acquire);
+    vm.hideAllForCapture    = captureBusy;
+    vm.showEffectsDrawer    = g_showEffectsDrawer;
+    vm.showControlsOverlay  = g_showControlsOverlay;
+    vm.isCopFaction         = g_isPlayerCop || IsCurrentHudCopFaction();
+    vm.usingController      = g_usingGamepad.load(std::memory_order_acquire);
+    vm.controllerButtonMode = cfg.photoModeControllerButton;
+    vm.isWorldPaused        = isPaused;
+    vm.isLiveOnlineSession  = !pauseSupported;
+    vm.isFreeFlyMode        = (cam.mode == CameraMode::FreeFly);
+    vm.guide                = g_compositionGuide;
+
+    vm.activePrimeIndex    = cam.primeIndex;
+    vm.focalLengthMm       = cam.focalLengthMm;
+    vm.rollDegrees         = cam.rollDegrees;
+    vm.dofEnabled          = (g_effectsState.fStopIndex > 0);
+    vm.fStop               = GetFStopValue(g_effectsState.fStopIndex);
+    vm.autoFocus           = g_effectsState.autoFocus;
+    vm.focusDistanceMeters = g_effectsState.autoFocus ? cam.autoFocusDistance : g_effectsState.manualFocusDist;
+    vm.exposureEv          = g_effectsState.exposureEv;
+
+    vm.activeTab = g_activeTab;
+    const int tabIdx = fb::clamp(static_cast<int>(g_activeTab), 0, static_cast<int>(PhotoModeTab::Count) - 1);
+    const int total  = GetTabRowCount(g_activeTab);
+    vm.totalRowCount = std::min(total, PhotoModeUiViewModel::kMaxRowsPerTab);
+    g_selectedRowByTab[tabIdx] = (vm.totalRowCount > 0)
+                                     ? fb::clamp(g_selectedRowByTab[tabIdx], 0, vm.totalRowCount - 1)
+                                     : 0;
+    vm.selectedRowIndex = g_selectedRowByTab[tabIdx];
+
+    int r = 0;
+    auto pushSelector = [&](const char* label, const char* value, bool enabled = true, bool canPrev = true, bool canNext = true) {
+        if (r >= PhotoModeUiViewModel::kMaxRowsPerTab) return;
+        PhotoModeUiRow& row = vm.rows[r++];
+        row.label   = label;
+        row.kind    = UiRowKind::Selector;
+        row.enabled = enabled;
+        row.canPrev = canPrev && enabled;
+        row.canNext = canNext && enabled;
+        std::snprintf(row.valueText, sizeof(row.valueText), "%s", value ? value : "");
+    };
+    auto pushSlider = [&](const char* label, float norm, const char* value, bool bipolar = false, bool enabled = true) {
+        if (r >= PhotoModeUiViewModel::kMaxRowsPerTab) return;
+        PhotoModeUiRow& row = vm.rows[r++];
+        row.label           = label;
+        row.kind            = bipolar ? UiRowKind::BipolarSlider : UiRowKind::Slider;
+        row.normalizedValue = bipolar ? fb::clamp(norm, -1.0f, 1.0f) : fb::clamp(norm, 0.0f, 1.0f);
+        row.enabled         = enabled;
+        std::snprintf(row.valueText, sizeof(row.valueText), "%s", value ? value : "");
+    };
+    auto pushAction = [&](const char* label, const char* badge, bool enabled = true) {
+        if (r >= PhotoModeUiViewModel::kMaxRowsPerTab) return;
+        PhotoModeUiRow& row = vm.rows[r++];
+        row.label   = label;
+        row.kind    = UiRowKind::Action;
+        row.enabled = enabled;
+        std::snprintf(row.valueText, sizeof(row.valueText), "%s", badge ? badge : "[ENTER]");
+    };
+
+    char val[64]{};
+
+    switch (g_activeTab) {
+        case PhotoModeTab::Filters: {
+            pushSelector("ID_RU_PHOTO_MODE_LUT", GetLutDisplayName(g_effectsState.lutIndex));
+            std::snprintf(val, sizeof(val), "%d%%", static_cast<int>(std::lround(g_effectsState.lutStrength * 100.0f)));
+            pushSlider("ID_RU_PHOTO_MODE_LUT_STRENGTH", g_effectsState.lutStrength, val, false, g_effectsState.lutIndex > 0);
+            break;
+        }
+
+        case PhotoModeTab::Camera: {
+            std::snprintf(val, sizeof(val), "%.0fmm", cam.focalLengthMm);
+            pushSelector("ID_RU_PHOTO_MODE_FOCAL_LENGTH", val, true, cam.primeIndex > 0, cam.primeIndex < PhotoModeCamera::kPrimeCount - 1);
+
+            std::snprintf(val, sizeof(val), "%+.0f deg", cam.rollDegrees);
+            pushSlider("ID_RU_PHOTO_MODE_ROLL", cam.rollDegrees / 90.0f, val, true);
+
+            pushSelector("ID_RU_PHOTO_MODE_DOF_MODE", (g_effectsState.dofMode == 0) ? "Bokeh" : "Gaussian Near+Far");
+            pushSelector("ID_RU_PHOTO_MODE_APERTURE", GetFStopLabel(g_effectsState.fStopIndex), true,
+                         g_effectsState.fStopIndex > 0, g_effectsState.fStopIndex < kFStopCount - 1);
+            pushSelector("ID_RU_PHOTO_MODE_FOCUS_MODE", g_effectsState.autoFocus ? "Auto (Car)" : "Manual", g_effectsState.fStopIndex > 0);
+
+            const float focusDist = g_effectsState.autoFocus ? cam.autoFocusDistance : g_effectsState.manualFocusDist;
+            const float logNorm = (std::log(fb::clamp(focusDist, 0.5f, 500.0f)) - std::log(0.5f)) /
+                                  (std::log(500.0f) - std::log(0.5f));
+            std::snprintf(val, sizeof(val), "%.1fm", focusDist);
+            pushSlider("ID_RU_PHOTO_MODE_FOCUS_DIST", logNorm, val, false, g_effectsState.fStopIndex > 0 && !g_effectsState.autoFocus);
+
+            std::snprintf(val, sizeof(val), "%d%%", static_cast<int>(std::lround(g_effectsState.vignette * 100.0f)));
+            pushSlider("ID_RU_PHOTO_MODE_VIGNETTE", g_effectsState.vignette, val);
+
+            std::snprintf(val, sizeof(val), "%d%%", static_cast<int>(std::lround(g_effectsState.filmGrain * 100.0f)));
+            pushSlider("ID_RU_PHOTO_MODE_FILM_GRAIN", g_effectsState.filmGrain, val);
+
+            std::snprintf(val, sizeof(val), "%d%%", static_cast<int>(std::lround(g_effectsState.chromaticAberration * 100.0f)));
+            pushSlider("ID_RU_PHOTO_MODE_CHROMATIC_AB", g_effectsState.chromaticAberration, val);
+
+            pushSelector("ID_RU_PHOTO_MODE_LENS_FLARE", g_effectsState.lensFlare ? "On" : "Off");
+            break;
+        }
+
+        case PhotoModeTab::Color: {
+            std::snprintf(val, sizeof(val), "%+.2f EV", g_effectsState.exposureEv);
+            pushSlider("ID_RU_PHOTO_MODE_EXPOSURE", g_effectsState.exposureEv / 3.0f, val, true);
+
+            pushSelector("ID_RU_PHOTO_MODE_TONEMAPPER", GetTonemapMethodLabel(g_effectsState.tonemapMethod));
+
+            std::snprintf(val, sizeof(val), "%d%%", static_cast<int>(std::lround(g_effectsState.bloom * 100.0f)));
+            pushSlider("ID_RU_PHOTO_MODE_BLOOM", g_effectsState.bloom * 0.5f, val);
+
+            std::snprintf(val, sizeof(val), "%d%%", static_cast<int>(std::lround(g_effectsState.saturation * 100.0f)));
+            pushSlider("ID_RU_PHOTO_MODE_SATURATION", g_effectsState.saturation * 0.5f, val);
+
+            std::snprintf(val, sizeof(val), "%+.0f%%", (g_effectsState.contrast - 1.0f) * 100.0f);
+            pushSlider("ID_RU_PHOTO_MODE_CONTRAST", (g_effectsState.contrast - 1.0f) * 2.0f, val, true);
+
+            std::snprintf(val, sizeof(val), "%+.0f%%", (g_effectsState.redTint - 1.0f) * 100.0f);
+            pushSlider("ID_RU_PHOTO_MODE_TINT_R", (g_effectsState.redTint - 1.0f) * 2.0f, val, true);
+
+            std::snprintf(val, sizeof(val), "%+.0f%%", (g_effectsState.greenTint - 1.0f) * 100.0f);
+            pushSlider("ID_RU_PHOTO_MODE_TINT_G", (g_effectsState.greenTint - 1.0f) * 2.0f, val, true);
+
+            std::snprintf(val, sizeof(val), "%+.0f%%", (g_effectsState.blueTint - 1.0f) * 100.0f);
+            pushSlider("ID_RU_PHOTO_MODE_TINT_B", (g_effectsState.blueTint - 1.0f) * 2.0f, val, true);
+
+            std::snprintf(val, sizeof(val), "%+.0f deg", g_effectsState.hue);
+            pushSlider("ID_RU_PHOTO_MODE_HUE", g_effectsState.hue / 180.0f, val, true);
+            break;
+        }
+
+        case PhotoModeTab::WorldAndCar: {
+            pushSelector("ID_RU_PHOTO_MODE_CAMERA_MODE", (cam.mode == CameraMode::FreeFly) ? "Free-Fly" : "Orbit");
+            pushSelector("ID_RU_PHOTO_MODE_WORLD_PAUSE",
+                         pauseSupported ? (isPaused ? "Paused" : "Live") : "Live (Online)",
+                         pauseSupported);
+            pushAction("Frame Step (+1 Tick)", vm.usingController ? "[A] STEP" : "[T] STEP", pauseSupported && isPaused);
+
+            const float ts = GetSlowMoTimeScale();
+            std::snprintf(val, sizeof(val), "%.2fx", ts);
+            pushSlider("ID_RU_PHOTO_MODE_TIME_SCALE", (ts - 0.05f) / 0.95f, val, false, pauseSupported && !isPaused);
+
+            FormatTimeOfDay(g_worldState.todHours, val);
+            pushSlider("ID_RU_PHOTO_MODE_TOD", g_worldState.todHours / 24.0f, val);
+
+            std::snprintf(val, sizeof(val), "%d%%", static_cast<int>(std::lround(g_worldState.rain * 100.0f)));
+            pushSlider("Rain", g_worldState.rain, val);
+
+            std::snprintf(val, sizeof(val), "%d%%", static_cast<int>(std::lround(g_worldState.snow * 100.0f)));
+            pushSlider("Snow", g_worldState.snow, val);
+
+            std::snprintf(val, sizeof(val), "%d%%", static_cast<int>(std::lround(g_worldState.wetness * 100.0f)));
+            pushSlider("Wet Roads", g_worldState.wetness, val);
+
+            pushSelector("ID_RU_PHOTO_MODE_DRIVER", g_worldState.showDriver ? "Visible" : "Hidden");
+            pushSelector("Headlights", GetLightModeLabel(g_worldState.headlightsMode));
+            pushSelector("Brake Lights", GetLightModeLabel(g_worldState.brakeLightsMode));
+            pushSelector("Hazard Lights", g_worldState.hazardsOn ? "On" : "Off");
+            if (g_isPlayerCop) {
+                pushSelector("Sirens", GetLightModeLabel(g_worldState.sirensMode));
+            }
+            pushSelector("ID_RU_PHOTO_MODE_AERO", GetAeroModeLabel(g_worldState.aeroMode));
+            pushSelector("Hide Gameplay FX", g_effectsState.hideGameplayFx ? "On" : "Off");
+            pushSelector("ID_RU_PHOTO_MODE_GUIDE", GetGuideLabel(g_compositionGuide));
+            pushSelector("ID_RU_PHOTO_MODE_CAPTURE_RES", GetCaptureScaleLabel(cfg.photoModeCaptureScale));
+            pushAction("ID_RU_PHOTO_MODE_RESET_ALL", vm.usingController ? "[A] RESET" : "[ENTER] RESET");
+            break;
+        }
+        default:
+            break;
+    }
+
+    vm.totalRowCount = r;
+}
+
+// ============================================================================
+// State Machine Transitions (Enter / Exit)
+// ============================================================================
+
+void EnterPhotoModeInternal(
+    bool fromMenu,
+    const fb::LinearTransform& initialTransform,
+    float initialFovDeg) noexcept {
+    AcquireSRWLockExclusive(&g_lifecycleLock);
+    if (g_state.load(std::memory_order_acquire) == static_cast<uint8_t>(State::Active)) {
+        ReleaseSRWLockExclusive(&g_lifecycleLock);
+        return;
+    }
+    if (!CanEnterPhotoMode(fromMenu)) {
+        ReleaseSRWLockExclusive(&g_lifecycleLock);
+        return;
+    }
+
+    // 1. Initialize camera seamlessly from current gameplay pose
+    g_camera->BeginSession(initialTransform, initialFovDeg);
+
+    // 2. Engage Solo SP simulation pause by default when eligible (Live-Action fallback in Online MP)
+    const bool pauseEligible = ru::gameplay::IsPhotoModePauseEligible();
+    g_pauseSupportedInSession.store(pauseEligible, std::memory_order_release);
+    g_slowMoScale.store(1.0f, std::memory_order_release);
+    ru::gameplay::SetPhotoModeTimeScale(1.0f);
+    if (pauseEligible) {
+        ru::gameplay::SetPhotoModePauseRequested(true);
+        g_simPausedInPhotoMode.store(true, std::memory_order_release);
+    } else {
+        ru::gameplay::SetPhotoModePauseRequested(false);
+        g_simPausedInPhotoMode.store(false, std::memory_order_release);
+    }
+
+    // 3. Initialize Tab 1-4 states from live scene (ToD, Weather, Cop/Racer faction)
+    g_effectsState        = PhotoModeEffectsState{};
+    g_worldState          = PhotoModeWorldState{};
+    g_initialTodHours     = 12.0f;
+    g_initialRain         = 0.0f;
+    g_initialSnow         = 0.0f;
+    g_initialWetness      = 0.0f;
+    (void)TryReadCurrentTimeOfDayHours(g_initialTodHours);
+    (void)TryReadCurrentWeather(g_initialRain, g_initialSnow, g_initialWetness);
+    g_worldState.todHours = g_initialTodHours;
+    g_worldState.rain     = g_initialRain;
+    g_worldState.snow     = g_initialSnow;
+    g_worldState.wetness  = g_initialWetness;
+    g_isPlayerCop         = IsPlayerVehicleCop() || IsCurrentHudCopFaction();
+
+    g_showEffectsDrawer   = true;
+    g_showControlsOverlay = false;
+    g_activeTab           = PhotoModeTab::Filters;
+    for (int& idx : g_selectedRowByTab) {
+        idx = 0;
+    }
+
+    // 4. Reset per-session input/UI flags
+    g_uiHiddenByUser.store(false, std::memory_order_release);
+    g_releaseLatchActive.store(false, std::memory_order_release);
+    g_suppressR3Horn.store(false, std::memory_order_release);
+    g_padActiveTriggerDown    = false;
+    g_padActiveTriggerHandled = false;
+    g_repUp.Reset();
+    g_repDown.Reset();
+    g_repLeft.Reset();
+    g_repRight.Reset();
+
+    // Snapshot currently held keys/buttons so holding F2/L3/R3 to enter doesn't immediately re-trigger exit!
+    uint8_t curKeys[256]{};
+    (void)ru::display::GetRawKeyboardState(curKeys);
+    std::memcpy(g_prevKeys, curKeys, sizeof(g_prevKeys));
+    g_entryWaitF2Release = KeyDown(curKeys, kDikF2);
+
+    AcquireSRWLockShared(&g_inputLock);
+    g_prevPadButtons          = g_hasPadSnapshot ? g_latestPad.wButtons : 0u;
+    g_entryWaitPadTrigRelease = g_hasPadSnapshot && ((g_latestPad.wButtons & GetConfiguredPadTriggerMask()) != 0u);
+    ReleaseSRWLockShared(&g_inputLock);
+
+    // 5. Enable raw mouse capture & suppression
+    ru::display::SetMouseInputSuppressed(true);
+
+    // 6. Publish Active state
+    g_state.store(static_cast<uint8_t>(State::Active), std::memory_order_release);
+
+    // Snapshot optional external callbacks
+    SubsystemCallbacks fx{};
+    SubsystemCallbacks world{};
+    UiCallbacks ui{};
+    AcquireSRWLockShared(&g_callbacksLock);
+    fx    = g_effectsCb;
+    world = g_worldCb;
+    ui    = g_uiCb;
+    ReleaseSRWLockShared(&g_callbacksLock);
+
+    ReleaseSRWLockExclusive(&g_lifecycleLock);
+
+    // 7. Lazily load all 20 shipped Redview County LUTs and snapshot Effects/World state
+    (void)EnsureShippedLutsLoaded();
+    OnPhotoModeEnterEffects();
+    OnPhotoModeEnterWorld();
+    if (fx.onEnter)    fx.onEnter();
+    if (world.onEnter) world.onEnter();
+    if (ui.onEnter)    ui.onEnter();
+
+    // Push initial UI ViewModel immediately on entry
+    const CameraTelemetry camTel = g_camera->GetTelemetry();
+    PhotoModeUiViewModel initVm{};
+    BuildPhotoModeUiViewModel(camTel, false, initVm);
+    SyncPhotoModeUI(initVm);
+
+    if (!pauseEligible) {
+        ShowPhotoModeToast("LIVE SESSION - PAUSE DISABLED", 3.0f);
+    }
+
+    ru::log::Info(
+        "PhotoMode: Entered (fromMenu=%d, soloPauseEligible=%d, cop=%d, initialFov=%.1f, prime=%.0fmm, tod=%.2fh).",
+        fromMenu ? 1 : 0,
+        pauseEligible ? 1 : 0,
+        g_isPlayerCop ? 1 : 0,
+        initialFovDeg,
+        g_camera->GetFocalLengthMm(),
+        g_initialTodHours);
+}
+
+void ExitPhotoModeInternal(const char* reason) noexcept {
+    AcquireSRWLockExclusive(&g_lifecycleLock);
+    if (g_state.load(std::memory_order_acquire) != static_cast<uint8_t>(State::Active)) {
+        ReleaseSRWLockExclusive(&g_lifecycleLock);
+        return;
+    }
+
+    // 1. Transition Inactive & arm ReleaseLatch immediately so exit keys/buttons never bleed into gameplay
+    g_state.store(static_cast<uint8_t>(State::Inactive), std::memory_order_release);
+    g_uiHiddenByUser.store(false, std::memory_order_release);
+    g_suppressR3Horn.store(false, std::memory_order_release);
+    ArmReleaseLatch();
+
+    // 2. Release mouse capture & mark CinebotCamera discontinuity + restore RenderView near plane
+    ru::display::SetMouseInputSuppressed(false);
+    ru::interp::NotifyPhotoModeCameraExit();
+
+    // 3. Release simulation pause & restore Slow-Mo time scale cleanly
+    g_simPausedInPhotoMode.store(false, std::memory_order_release);
+    g_slowMoScale.store(1.0f, std::memory_order_release);
+    ru::gameplay::SetPhotoModeTimeScale(1.0f);
+    ru::gameplay::SetPhotoModePauseRequested(false);
+
+    // Snapshot optional external callbacks before releasing lifecycle lock
+    SubsystemCallbacks fx{};
+    SubsystemCallbacks world{};
+    UiCallbacks ui{};
+    AcquireSRWLockShared(&g_callbacksLock);
+    fx    = g_effectsCb;
+    world = g_worldCb;
+    ui    = g_uiCb;
+    ReleaseSRWLockShared(&g_callbacksLock);
+
+    ReleaseSRWLockExclusive(&g_lifecycleLock);
+
+    // 4. Restore UI, World, and Effects bit-identically in reverse order
+    PhotoModeUiViewModel inactiveVm{};
+    inactiveVm.active = false;
+    SyncPhotoModeUI(inactiveVm);
+
+    if (ui.onExit)    ui.onExit();
+    if (world.onExit) world.onExit();
+    if (fx.onExit)    fx.onExit();
+    OnPhotoModeExitWorld();
+    OnPhotoModeExitEffects();
+
+    ru::log::Info("PhotoMode: Exited (%s).", reason ? reason : "user");
+}
+
+// ============================================================================
+// Low-Level Input Interception Hooks (XInput IAT, InputCache::getLevel, DI8 KB)
+// ============================================================================
+
+DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
+    ScopedActiveHookCall callGuard;
+    const FnXInputGetState orig = g_origXInputGetState.load(std::memory_order_acquire);
+    if (!orig) {
+        return ERROR_DEVICE_NOT_CONNECTED;
+    }
+
+    const DWORD res = orig(dwUserIndex, pState);
+    if (res != ERROR_SUCCESS || pState == nullptr) {
+        return res;
+    }
+
+    const RawXInputGamepad raw = pState->Gamepad;
+
+    // Prefer slot 0 or first connected slot as active controller
+    bool isPrimaryPad = false;
+    AcquireSRWLockExclusive(&g_inputLock);
+    if (!g_hasPadSnapshot || dwUserIndex == g_activePadSlot || dwUserIndex == 0u) {
+        g_activePadSlot  = dwUserIndex;
+        g_hasPadSnapshot = true;
+        g_latestPad      = raw;
+        isPrimaryPad     = true;
+    }
+    ReleaseSRWLockExclusive(&g_inputLock);
+
+    const bool active = IsPhotoModeActive();
+    if (active) {
+        if (isPrimaryPad && !IsSessionStillSafeWhileActive()) {
+            ExitPhotoModeInternal("session/level changed");
+        }
+        std::memset(&pState->Gamepad, 0, sizeof(pState->Gamepad));
+        return res;
+    }
+
+    if (g_releaseLatchActive.load(std::memory_order_acquire)) {
+        if (isPrimaryPad) {
+            if (raw.wButtons == 0u && raw.bLeftTrigger < 30u && raw.bRightTrigger < 30u) {
+                g_latchPadClear.store(true, std::memory_order_release);
+                TryDisarmReleaseLatch();
+            } else {
+                pState->Gamepad.wButtons      = 0u;
+                pState->Gamepad.bLeftTrigger  = 0u;
+                pState->Gamepad.bRightTrigger = 0u;
+            }
+        }
+        return res;
+    }
+
+    if (!isPrimaryPad) {
+        return res;
+    }
+
+    // Inactive gameplay: handle L3 / R3 stick-click Tap (<350ms Quick Snapshot) vs Hold (>=350ms Photo Mode)
+    const WORD trigMask = GetConfiguredPadTriggerMask();
+    if (trigMask == 0u || !ru::Config::Get().enablePhotoMode) {
+        g_suppressR3Horn.store(false, std::memory_order_release);
+        return res;
+    }
+
+    const bool trigDown = (raw.wButtons & trigMask) != 0u;
+    const bool focused  = IsWindowFocusedSeh();
+    const bool canOpen  = focused && CanEnterPhotoMode(/*allowDrivingMenuOpen=*/false);
+    const ULONGLONG nowMs = GetMonotonicTimeMs();
+
+    bool fireQuickSnap = false;
+    bool fireEnterPm   = false;
+    bool maskFromGame  = false;
+
+    AcquireSRWLockExclusive(&g_inputLock);
+    if (trigDown) {
+        if (!g_padTrigDown) {
+            if (canOpen) {
+                g_padTrigDown      = true;
+                g_padTrigFiredHold = false;
+                g_padTrigPressMs   = nowMs;
+                maskFromGame       = true;
+            }
+        } else {
+            maskFromGame = true;
+            if (!g_padTrigFiredHold && (nowMs - g_padTrigPressMs) >= kHoldThresholdMs) {
+                g_padTrigFiredHold = true;
+                fireEnterPm        = true;
+            }
+        }
+    } else if (g_padTrigDown) {
+        if (!g_padTrigFiredHold && (nowMs - g_padTrigPressMs) < kHoldThresholdMs && canOpen) {
+            fireQuickSnap = true;
+        }
+        g_padTrigDown      = false;
+        g_padTrigFiredHold = false;
+    }
+    ReleaseSRWLockExclusive(&g_inputLock);
+
+    if (maskFromGame) {
+        pState->Gamepad.wButtons &= static_cast<WORD>(~trigMask);
+    }
+
+    // If R3 is configured and pressed, mask Horn concepts (0x25 / 0x68) in InputCache::getLevel
+    // without touching keyboard 'H'.
+    const bool isR3Selected = (trigMask == kXInputRightThumb);
+    g_suppressR3Horn.store(isR3Selected && maskFromGame, std::memory_order_release);
+
+    if (fireEnterPm) {
+        g_usingGamepad.store(true, std::memory_order_release);
+        g_pendingEnterFromMenu.store(false, std::memory_order_release);
+        g_pendingEnter.store(true, std::memory_order_release);
+    } else if (fireQuickSnap) {
+        g_pendingQuickSnapshot.store(true, std::memory_order_release);
+    }
+
+    return res;
+}
+
+float __fastcall Hooked_InputCacheGetLevel(void* self, uint32_t conceptId, bool someFlag) {
+    ScopedActiveHookCall callGuard;
+
+    if (IsPhotoModeActive() || g_releaseLatchActive.load(std::memory_order_acquire)) {
+        return 0.0f;
+    }
+
+    // When R3 is configured and held, suppress ONLY Horn concepts (0x25 / 0x68) unless KB 'H' is held.
+    if (g_suppressR3Horn.load(std::memory_order_acquire) &&
+        (conceptId == kConceptHornRaceVehicle || conceptId == kConceptHornDefault) &&
+        !g_keyboardHDown.load(std::memory_order_acquire)) {
+        return 0.0f;
+    }
+
+    return g_inputCacheGetLevelHook->fastcall<float>(self, conceptId, someFlag);
+}
+
+bool PhotoModeKeyboardFilter(const uint8_t rawKeys[256], uint8_t mutableGameKeys[256]) noexcept {
+    g_keyboardHDown.store(KeyDown(rawKeys, kDikH), std::memory_order_release);
+
+    if (IsPhotoModeActive()) {
+        if (!IsSessionStillSafeWhileActive()) {
+            ExitPhotoModeInternal("session/level changed");
+        }
+        return true;
+    }
+
+    if (g_releaseLatchActive.load(std::memory_order_acquire)) {
+        const bool exitKeysClear =
+            !KeyDown(rawKeys, kDikEscape) &&
+            !KeyDown(rawKeys, kDikF2) &&
+            !KeyDown(rawKeys, kDikSpace) &&
+            !KeyDown(rawKeys, kDikReturn) &&
+            !KeyDown(rawKeys, kDikBack) &&
+            !KeyDown(rawKeys, kDikTab);
+        if (exitKeysClear) {
+            g_latchKbClear.store(true, std::memory_order_release);
+            TryDisarmReleaseLatch();
+        }
+        return true;
+    }
+
+    if (!ru::Config::Get().enablePhotoMode) {
+        return false;
+    }
+
+    // Inactive gameplay: handle F2 Tap (<350ms Quick Snapshot) vs Hold (>=350ms Photo Mode)
+    const bool f2Down  = KeyDown(rawKeys, kDikF2);
+    const bool focused = IsWindowFocusedSeh();
+    const bool canOpen = focused && CanEnterPhotoMode(/*allowDrivingMenuOpen=*/false);
+    const ULONGLONG nowMs = GetMonotonicTimeMs();
+
+    bool fireQuickSnap = false;
+    bool fireEnterPm   = false;
+    bool maskF2        = false;
+
+    AcquireSRWLockExclusive(&g_inputLock);
+    if (f2Down) {
+        if (!g_kbF2Down) {
+            if (canOpen) {
+                g_kbF2Down      = true;
+                g_kbF2FiredHold = false;
+                g_kbF2PressMs   = nowMs;
+                maskF2          = true;
+            }
+        } else {
+            maskF2 = true;
+            if (!g_kbF2FiredHold && (nowMs - g_kbF2PressMs) >= kHoldThresholdMs) {
+                g_kbF2FiredHold = true;
+                fireEnterPm     = true;
+            }
+        }
+    } else if (g_kbF2Down) {
+        if (!g_kbF2FiredHold && (nowMs - g_kbF2PressMs) < kHoldThresholdMs && canOpen) {
+            fireQuickSnap = true;
+        }
+        g_kbF2Down      = false;
+        g_kbF2FiredHold = false;
+    }
+    ReleaseSRWLockExclusive(&g_inputLock);
+
+    if (maskF2 && mutableGameKeys != nullptr) {
+        mutableGameKeys[kDikF2] = 0u;
+    }
+
+    if (fireEnterPm) {
+        g_usingGamepad.store(false, std::memory_order_release);
+        g_pendingEnterFromMenu.store(false, std::memory_order_release);
+        g_pendingEnter.store(true, std::memory_order_release);
+    } else if (fireQuickSnap) {
+        g_pendingQuickSnapshot.store(true, std::memory_order_release);
+    }
+
+    return false;
+}
+
+// ============================================================================
+// Per-Frame Master Update Callback (Invoked inside CinebotCamera::postFrameUpdate)
+// ============================================================================
+
+bool OnCameraPostFrameUpdate(
+    const fb::LinearTransform& lastGameplayTransform,
+    float lastGameplayFovDeg,
+    float renderDeltaTime,
+    ru::interp::PhotoModeCameraOverride& outOverride) noexcept {
+    // 1. Drain pending transitions & quick snapshots on the main game thread
+    if (g_pendingExit.exchange(false, std::memory_order_acq_rel)) {
+        ExitPhotoModeInternal("requested");
+    }
+
+    if (g_pendingEnter.exchange(false, std::memory_order_acq_rel)) {
+        const bool fromMenu = g_pendingEnterFromMenu.exchange(false, std::memory_order_acq_rel);
+        EnterPhotoModeInternal(fromMenu, lastGameplayTransform, lastGameplayFovDeg);
+    }
+
+    if (g_pendingQuickSnapshot.exchange(false, std::memory_order_acq_rel)) {
+        if (!IsPhotoModeActive() && CanEnterPhotoMode(/*allowDrivingMenuOpen=*/false)) {
+            DispatchCaptureRequest(/*isQuickSnapshot=*/true);
+        }
+    }
+
+    if (!IsPhotoModeActive()) {
+        TryDisarmReleaseLatch();
+        return false;
+    }
+
+    // 2. Verify session safety every frame (level unload / disconnect / Hideout auto-exit)
+    if (!IsSessionStillSafeWhileActive()) {
+        ExitPhotoModeInternal("session/level unloaded");
+        return false;
+    }
+
+    const float dt = (std::isfinite(renderDeltaTime) && renderDeltaTime > 0.0f)
+                         ? fb::clamp(renderDeltaTime, 0.0001f, 0.1f)
+                         : (1.0f / 60.0f);
+
+    // 3. Gather live raw KB + Mouse + XInput snapshots
+    uint8_t keys[256]{};
+    (void)ru::display::GetRawKeyboardState(keys);
+
+    const ru::display::RawMouseState mouse = ru::display::ConsumeRawMouseState();
+
+    RawXInputGamepad pad{};
+    bool hasPad = false;
+    AcquireSRWLockShared(&g_inputLock);
+    hasPad = g_hasPadSnapshot;
+    if (hasPad) {
+        pad = g_latestPad;
+    }
+    ReleaseSRWLockShared(&g_inputLock);
+
+    const WORD padBtns     = hasPad ? pad.wButtons : 0u;
+    const WORD padTrigMask = GetConfiguredPadTriggerMask();
+    const WORD padResetMask =
+        (padTrigMask == kXInputRightThumb) ? kXInputLeftThumb : kXInputRightThumb;
+
+    // Update active input device heuristic (PC vs Xbox prompts)
+    const bool kbOrMouseActivity =
+        mouse.deltaX != 0 || mouse.deltaY != 0 || mouse.wheelDelta != 0 || mouse.buttons != 0u ||
+        KeyDown(keys, kDikW) || KeyDown(keys, kDikA) || KeyDown(keys, kDikS) || KeyDown(keys, kDikD) ||
+        KeyDown(keys, kDikUp) || KeyDown(keys, kDikDown) || KeyDown(keys, kDikLeft) || KeyDown(keys, kDikRight) ||
+        KeyDown(keys, kDikTab) || KeyDown(keys, kDikSpace) || KeyDown(keys, kDikEscape) ||
+        KeyDown(keys, kDikV) || KeyDown(keys, kDikH);
+    const bool padActivity =
+        hasPad && (padBtns != 0u ||
+                   std::fabs(ApplyStickDeadzone(pad.sThumbLX)) > 0.0f ||
+                   std::fabs(ApplyStickDeadzone(pad.sThumbLY)) > 0.0f ||
+                   std::fabs(ApplyStickDeadzone(pad.sThumbRX)) > 0.0f ||
+                   std::fabs(ApplyStickDeadzone(pad.sThumbRY)) > 0.0f ||
+                   ApplyTriggerDeadzone(pad.bLeftTrigger) > 0.0f ||
+                   ApplyTriggerDeadzone(pad.bRightTrigger) > 0.0f);
+    if (padActivity) {
+        g_usingGamepad.store(true, std::memory_order_release);
+    } else if (kbOrMouseActivity) {
+        g_usingGamepad.store(false, std::memory_order_release);
+    }
+
+    // Track release of entry-hold F2 / stick-click before allowing them to exit Photo Mode
+    if (g_entryWaitF2Release && !KeyDown(keys, kDikF2)) {
+        g_entryWaitF2Release = false;
+    }
+    if (g_entryWaitPadTrigRelease && (padTrigMask == 0u || !PadDown(padBtns, padTrigMask))) {
+        g_entryWaitPadTrigRelease = false;
+    }
+
+    // Stick-click hold while inside Photo Mode also exits cleanly
+    bool padHoldExit = false;
+    if (!g_entryWaitPadTrigRelease && padTrigMask != 0u) {
+        const ULONGLONG nowMs = GetMonotonicTimeMs();
+        if (PadDown(padBtns, padTrigMask)) {
+            if (!g_padActiveTriggerDown) {
+                g_padActiveTriggerDown    = true;
+                g_padActiveTriggerPressMs = nowMs;
+                g_padActiveTriggerHandled = false;
+            } else if (!g_padActiveTriggerHandled && (nowMs - g_padActiveTriggerPressMs) >= kHoldThresholdMs) {
+                g_padActiveTriggerHandled = true;
+                padHoldExit               = true;
+            }
+        } else {
+            g_padActiveTriggerDown    = false;
+            g_padActiveTriggerHandled = false;
+        }
+    }
+
+    const bool captureBusy = IsCaptureCurrentlyBusy();
+    const bool drawerVisibleAndActive =
+        !g_uiHiddenByUser.load(std::memory_order_acquire) && g_showEffectsDrawer;
+
+    // 4. Build UI input snapshot (exact parity with PhotoModeUI Controls Overlay & Bottom Prompt Bar)
+    UiInputSnapshot uiIn{};
+    uiIn.usingGamepad = g_usingGamepad.load(std::memory_order_acquire);
+
+    const bool rawNavUp    = KeyDown(keys, kDikUp)    || PadDown(padBtns, kXInputDpadUp);
+    const bool rawNavDown  = KeyDown(keys, kDikDown)  || PadDown(padBtns, kXInputDpadDown);
+    const bool rawNavLeft  = KeyDown(keys, kDikLeft)  || PadDown(padBtns, kXInputDpadLeft);
+    const bool rawNavRight = KeyDown(keys, kDikRight) || PadDown(padBtns, kXInputDpadRight);
+
+    bool directTab1 = false, directTab2 = false, directTab3 = false, directTab4 = false;
+    bool kbZoomOut  = false, kbZoomIn   = false;
+    bool padZoomIn  = false, padZoomOut = false;
+
+    if (!captureBusy) {
+        uiIn.navUp          = g_repUp.Update(rawNavUp, dt);
+        uiIn.navDown        = g_repDown.Update(rawNavDown, dt);
+        uiIn.navLeft        = g_repLeft.Update(rawNavLeft, dt);
+        uiIn.navRight       = g_repRight.Update(rawNavRight, dt);
+        uiIn.tabPrev        = KeyPressedEdge(keys, g_prevKeys, kDikLBracket) ||
+                              (drawerVisibleAndActive && PadPressedEdge(padBtns, g_prevPadButtons, kXInputLeftShoulder));
+        uiIn.tabNext        = KeyPressedEdge(keys, g_prevKeys, kDikRBracket) ||
+                              (drawerVisibleAndActive && PadPressedEdge(padBtns, g_prevPadButtons, kXInputRightShoulder));
+        uiIn.accept         = KeyPressedEdge(keys, g_prevKeys, kDikReturn);
+        uiIn.cancel         = KeyPressedEdge(keys, g_prevKeys, kDikEscape) ||
+                              KeyPressedEdge(keys, g_prevKeys, kDikBack) ||
+                              PadPressedEdge(padBtns, g_prevPadButtons, kXInputB);
+        // Bottom Prompt Bar & Controls Overlay parity:
+        //   KB: SPACE = Snapshot, TAB = Effects, H/F1 = Controls, V = Hide UI, P = Pause, T = +1 Tick, R = Reset, ESC = Exit
+        //   Pad: A = Snapshot (or Action row), Y = Effects, VIEW = Controls, X = Hide UI, START = Pause, RS = Reset, B = Exit
+        uiIn.toggleDrawer   = KeyPressedEdge(keys, g_prevKeys, kDikTab) ||
+                              PadPressedEdge(padBtns, g_prevPadButtons, kXInputY);
+        uiIn.toggleControls = KeyPressedEdge(keys, g_prevKeys, kDikH) ||
+                              KeyPressedEdge(keys, g_prevKeys, kDikF1) ||
+                              PadPressedEdge(padBtns, g_prevPadButtons, kXInputBack);
+        uiIn.toggleUi       = KeyPressedEdge(keys, g_prevKeys, kDikV) ||
+                              PadPressedEdge(padBtns, g_prevPadButtons, kXInputX);
+        uiIn.togglePause    = KeyPressedEdge(keys, g_prevKeys, kDikP) ||
+                              PadPressedEdge(padBtns, g_prevPadButtons, kXInputStart);
+        uiIn.frameStep      = KeyPressedEdge(keys, g_prevKeys, kDikT);
+        uiIn.resetCamera    = KeyPressedEdge(keys, g_prevKeys, kDikR) ||
+                              PadPressedEdge(padBtns, g_prevPadButtons, padResetMask);
+        uiIn.toggleCamMode  = KeyPressedEdge(keys, g_prevKeys, kDikF);
+        uiIn.sliderDelta    = (rawNavRight ? 1.0f : 0.0f) - (rawNavLeft ? 1.0f : 0.0f);
+
+        const bool padAPressed = PadPressedEdge(padBtns, g_prevPadButtons, kXInputA);
+        // Check if current focused drawer row is an Action row (Frame Step / Reset Effects) so A activates it
+        bool focusedRowIsAction = false;
+        if (drawerVisibleAndActive && g_activeTab == PhotoModeTab::WorldAndCar) {
+            const int tabIdx  = static_cast<int>(PhotoModeTab::WorldAndCar);
+            const int logical = MapWorldTabLogicalRow(g_selectedRowByTab[tabIdx]);
+            focusedRowIsAction = (logical == 2 || logical == 17);
+        }
+        if (padAPressed && focusedRowIsAction) {
+            uiIn.accept = true;
+        } else {
+            uiIn.shutter = KeyPressedEdge(keys, g_prevKeys, kDikSpace) || padAPressed;
+        }
+
+        directTab1 = KeyPressedEdge(keys, g_prevKeys, kDik1);
+        directTab2 = KeyPressedEdge(keys, g_prevKeys, kDik2);
+        directTab3 = KeyPressedEdge(keys, g_prevKeys, kDik3);
+        directTab4 = KeyPressedEdge(keys, g_prevKeys, kDik4);
+        kbZoomOut  = KeyPressedEdge(keys, g_prevKeys, kDikMinus);
+        kbZoomIn   = KeyPressedEdge(keys, g_prevKeys, kDikEquals);
+        padZoomIn  = PadPressedEdge(padBtns, g_prevPadButtons, kXInputDpadRight);
+        padZoomOut = PadPressedEdge(padBtns, g_prevPadButtons, kXInputDpadLeft);
+    }
+
+    const bool f2ExitPressed = !captureBusy && !g_entryWaitF2Release && KeyPressedEdge(keys, g_prevKeys, kDikF2);
+
+    // Save current raw state as previous for next frame's edge detection
+    std::memcpy(g_prevKeys, keys, sizeof(g_prevKeys));
+    g_prevPadButtons = padBtns;
+
+    // 5. Invoke optional external UI callback (if registered)
+    UiCallbacks ui{};
+    SubsystemCallbacks fx{};
+    SubsystemCallbacks world{};
+    AcquireSRWLockShared(&g_callbacksLock);
+    ui    = g_uiCb;
+    fx    = g_effectsCb;
+    world = g_worldCb;
+    ReleaseSRWLockShared(&g_callbacksLock);
+
+    bool externalUiOwns = false;
+    if (ui.onFrameUpdate) {
+        externalUiOwns = ui.onFrameUpdate(dt, uiIn);
+    }
+
+    // 6. Core global & 4-Tab interactive drawer actions
+    if (!captureBusy) {
+        if (f2ExitPressed || padHoldExit) {
+            ExitPhotoModeInternal("user");
+            return false;
+        }
+
+        if (uiIn.cancel) {
+            if (g_showControlsOverlay) {
+                g_showControlsOverlay = false;
+            } else {
+                ExitPhotoModeInternal("user");
+                return false;
+            }
+        }
+
+        if (uiIn.toggleUi) {
+            SetPhotoModeUiHidden(!g_uiHiddenByUser.load(std::memory_order_acquire));
+        }
+        if (uiIn.toggleDrawer) {
+            g_uiHiddenByUser.store(false, std::memory_order_release);
+            g_showEffectsDrawer = !g_showEffectsDrawer;
+        }
+        if (uiIn.toggleControls) {
+            g_uiHiddenByUser.store(false, std::memory_order_release);
+            g_showControlsOverlay = !g_showControlsOverlay;
+        }
+        if (uiIn.shutter) {
+            TriggerPhotoModeShutter();
+        }
+        if (uiIn.resetCamera) {
+            g_camera->Reset();
+        }
+        if (uiIn.toggleCamMode) {
+            g_camera->ToggleMode();
+        }
+        if (uiIn.togglePause && g_pauseSupportedInSession.load(std::memory_order_acquire)) {
+            SetSimulationPausedInPhotoMode(!g_simPausedInPhotoMode.load(std::memory_order_acquire));
+        }
+        if (uiIn.frameStep && g_simPausedInPhotoMode.load(std::memory_order_acquire)) {
+            RequestFrameStep();
+        }
+
+        // Built-in 4-Tab Drawer navigation & editing when visible
+        if (drawerVisibleAndActive && !externalUiOwns) {
+            const int tabCount = static_cast<int>(PhotoModeTab::Count);
+            if (directTab1) g_activeTab = PhotoModeTab::Filters;
+            if (directTab2) g_activeTab = PhotoModeTab::Camera;
+            if (directTab3) g_activeTab = PhotoModeTab::Color;
+            if (directTab4) g_activeTab = PhotoModeTab::WorldAndCar;
+            if (uiIn.tabPrev) {
+                g_activeTab = static_cast<PhotoModeTab>((static_cast<int>(g_activeTab) - 1 + tabCount) % tabCount);
+            }
+            if (uiIn.tabNext) {
+                g_activeTab = static_cast<PhotoModeTab>((static_cast<int>(g_activeTab) + 1) % tabCount);
+            }
+
+            const int tabIdx   = static_cast<int>(g_activeTab);
+            const int rowCount = GetTabRowCount(g_activeTab);
+            if (rowCount > 0) {
+                if (uiIn.navUp) {
+                    g_selectedRowByTab[tabIdx] = (g_selectedRowByTab[tabIdx] - 1 + rowCount) % rowCount;
+                }
+                if (uiIn.navDown) {
+                    g_selectedRowByTab[tabIdx] = (g_selectedRowByTab[tabIdx] + 1) % rowCount;
+                }
+                g_selectedRowByTab[tabIdx] = fb::clamp(g_selectedRowByTab[tabIdx], 0, rowCount - 1);
+
+                const int discreteDir = (uiIn.navRight ? 1 : 0) - (uiIn.navLeft ? 1 : 0);
+                if (discreteDir != 0 || std::fabs(uiIn.sliderDelta) > 0.01f || uiIn.accept) {
+                    HandleDrawerRowInteraction(
+                        g_activeTab,
+                        g_selectedRowByTab[tabIdx],
+                        discreteDir,
+                        uiIn.sliderDelta,
+                        uiIn.accept,
+                        dt);
+                }
+            }
+        }
+    }
+
+    // 7. Build CameraInput (frozen during Shutter Capture settle; yields D-Pad/LB/RB when Drawer is open)
+    CameraInput camIn{};
+    if (!captureBusy) {
+        const float kbFwd   = (KeyDown(keys, kDikW) ? 1.0f : 0.0f) - (KeyDown(keys, kDikS) ? 1.0f : 0.0f);
+        const float kbRight = (KeyDown(keys, kDikD) ? 1.0f : 0.0f) - (KeyDown(keys, kDikA) ? 1.0f : 0.0f);
+        const float kbUp    = (KeyDown(keys, kDikE) ? 1.0f : 0.0f) - (KeyDown(keys, kDikQ) ? 1.0f : 0.0f);
+        const float kbRoll  = (KeyDown(keys, kDikC) ? 1.0f : 0.0f) - (KeyDown(keys, kDikZ) ? 1.0f : 0.0f);
+
+        const float padFwd   = hasPad ? ApplyStickDeadzone(pad.sThumbLY) : 0.0f;
+        const float padRight = hasPad ? ApplyStickDeadzone(pad.sThumbLX) : 0.0f;
+        const float padUp    = hasPad ? (ApplyTriggerDeadzone(pad.bRightTrigger) - ApplyTriggerDeadzone(pad.bLeftTrigger)) : 0.0f;
+        const float padYaw   = hasPad ? ApplyStickDeadzone(pad.sThumbRX) * 2.4f : 0.0f;
+        const float padPitch = hasPad ? -ApplyStickDeadzone(pad.sThumbRY) * 1.9f : 0.0f;
+        const float padRoll  = (!drawerVisibleAndActive && hasPad)
+                                   ? ((PadDown(padBtns, kXInputRightShoulder) ? 1.0f : 0.0f) -
+                                      (PadDown(padBtns, kXInputLeftShoulder) ? 1.0f : 0.0f))
+                                   : 0.0f;
+
+        // Arrow keys also rotate camera smoothly when Effects Drawer is hidden
+        float kbArrowYaw = 0.0f;
+        float kbArrowPitch = 0.0f;
+        if (!drawerVisibleAndActive) {
+            kbArrowYaw   = ((KeyDown(keys, kDikRight) ? 1.0f : 0.0f) - (KeyDown(keys, kDikLeft) ? 1.0f : 0.0f)) * 1.8f;
+            kbArrowPitch = ((KeyDown(keys, kDikDown)  ? 1.0f : 0.0f) - (KeyDown(keys, kDikUp)   ? 1.0f : 0.0f)) * 1.4f;
+        }
+
+        // Smooth raw mouse orbit/look (divide radians by dt so Camera::Update's * dt yields exact radians)
+        constexpr float kMouseSensitivityRadPerCount = 0.0028f;
+        const float mouseYawRate   = (static_cast<float>(mouse.deltaX) * kMouseSensitivityRadPerCount) / dt;
+        const float mousePitchRate = (static_cast<float>(mouse.deltaY) * kMouseSensitivityRadPerCount) / dt;
+
+        camIn.moveForward   = fb::clamp(kbFwd + padFwd, -1.0f, 1.0f);
+        camIn.moveRight     = fb::clamp(kbRight + padRight, -1.0f, 1.0f);
+        camIn.moveUp        = fb::clamp(kbUp + padUp, -1.0f, 1.0f);
+        camIn.lookYaw       = mouseYawRate + padYaw + kbArrowYaw;
+        camIn.lookPitch     = mousePitchRate + padPitch + kbArrowPitch;
+        camIn.rollInput     = fb::clamp(kbRoll + padRoll, -1.0f, 1.0f);
+        camIn.boostSpeed    = KeyDown(keys, kDikLShift) || KeyDown(keys, kDikRShift);
+        camIn.precisionSlow = KeyDown(keys, kDikLControl) || KeyDown(keys, kDikLAlt);
+        camIn.resetRoll     = KeyDown(keys, kDikX);
+
+        // Prime optical lens click-stops: Mouse Wheel, KB -/=, OR D-Pad Left/Right when Drawer is hidden
+        int zoomSteps = 0;
+        if (mouse.wheelDelta != 0) {
+            zoomSteps += (mouse.wheelDelta > 0) ? 1 : -1;
+        }
+        if (kbZoomIn)  ++zoomSteps;
+        if (kbZoomOut) --zoomSteps;
+        if (!drawerVisibleAndActive) {
+            if (padZoomIn)  ++zoomSteps;
+            if (padZoomOut) --zoomSteps;
+        }
+        camIn.primeZoomStep = zoomSteps;
+    }
+
+    // 8. Update PhotoModeCamera (transform, vertical FoV, adaptive near plane, live Auto-Focus distance)
+    g_camera->Update(
+        dt,
+        camIn,
+        captureBusy,
+        outOverride.transform,
+        outOverride.fovDegrees,
+        outOverride.nearPlane,
+        outOverride.dofFocusDistance);
+
+    // 9. Apply 100% Native Frostbite 3 Effects & World/Vehicle staging live every render frame
+    const CameraTelemetry camTel = g_camera->GetTelemetry();
+    ApplyPhotoModeWorld(g_worldState);
+    ApplyPhotoModeEffects(g_effectsState, camTel.focalLengthMm, camTel.autoFocusDistance);
+
+    const bool isPaused = g_simPausedInPhotoMode.load(std::memory_order_acquire);
+    if (world.onFrameUpdate) world.onFrameUpdate(dt, isPaused);
+    if (fx.onFrameUpdate)    fx.onFrameUpdate(dt, isPaused);
+
+    // 10. Sync 100% Native Frostbite 3 Photo Mode UI ViewModel
+    PhotoModeUiViewModel vm{};
+    BuildPhotoModeUiViewModel(camTel, captureBusy, vm);
+    SyncPhotoModeUI(vm);
+
+    return true;
+}
+
+} // namespace
+
+// ============================================================================
+// Public API
+// ============================================================================
+
+void InstallPhotoMode() noexcept {
+    if (!ru::mem::IsMainExecutableRivalsX64()) {
+        return;
+    }
+    if (g_installed.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    // 1. Verify InputCache::getLevel (0x14028AB50) .pdata bounds + 16-byte unpacked prologue
+    if (!VerifyPdataBounds(kAddrInputCacheGetLevel, kAddrInputCacheGetLevelEnd) ||
+        !ru::mem::IsMemoryReadable(kAddrInputCacheGetLevel, sizeof(kSigInputCacheGetLevel)) ||
+        std::memcmp(
+            reinterpret_cast<const void*>(kAddrInputCacheGetLevel),
+            kSigInputCacheGetLevel,
+            sizeof(kSigInputCacheGetLevel)) != 0) {
+        g_installed.store(false, std::memory_order_release);
+        ru::log::Warn("PhotoMode: InputCache::getLevel (0x14028AB50) .pdata/prologue mismatch; aborting install.");
+        return;
+    }
+
+    // 2. Verify XInputGetState thunk (0x140D0BFDC -> IAT 0x1413AB150)
+    const bool xinputSigOk =
+        ru::mem::IsMemoryReadable(kAddrXInputGetStateThunk, sizeof(kSigXInputGetStateThunk)) &&
+        std::memcmp(
+            reinterpret_cast<const void*>(kAddrXInputGetStateThunk),
+            kSigXInputGetStateThunk,
+            sizeof(kSigXInputGetStateThunk)) == 0 &&
+        ru::mem::IsMemoryReadable(kAddrXInputGetStateIatSlot, sizeof(uintptr_t));
+
+    // 3. Install SafetyHookInline on InputCache::getLevel via ru::NoDestruct<SafetyHookInline>
+    auto hookRes = SafetyHookInline::create(
+        reinterpret_cast<void*>(kAddrInputCacheGetLevel),
+        reinterpret_cast<void*>(&Hooked_InputCacheGetLevel));
+    if (!hookRes) {
+        g_installed.store(false, std::memory_order_release);
+        ru::log::Error("PhotoMode: SafetyHookInline::create(InputCache::getLevel) failed.");
+        return;
+    }
+    *g_inputCacheGetLevelHook = std::move(*hookRes);
+
+    // 4. Patch XInputGetState IAT slot (0x1413AB150) — single caller inside XInputPad::read (0x14034A59E)
+    if (xinputSigOk) {
+        void* origXInput = nullptr;
+        if (ru::mem::PatchVtableSlot(
+                kAddrXInputGetStateIatSlot,
+                reinterpret_cast<void*>(&Hooked_XInputGetState),
+                &origXInput)) {
+            g_origXInputGetState.store(reinterpret_cast<FnXInputGetState>(origXInput), std::memory_order_release);
+            g_xinputIatPatched.store(true, std::memory_order_release);
+        } else {
+            ru::log::Warn("PhotoMode: Failed to patch XInputGetState IAT slot (0x1413AB150); controller shortcut unavailable.");
+        }
+    } else {
+        ru::log::Warn("PhotoMode: XInputGetState thunk signature mismatch at 0x140D0BFDC; controller shortcut unavailable.");
+    }
+
+    // 5. Wire keyboard routing, camera override callback, and Driving Pause Menu PHOTO MODE tab callback
+    ru::display::SetKeyboardFilterCallback(&PhotoModeKeyboardFilter);
+    ru::interp::SetPhotoModeCameraCallback(&OnCameraPostFrameUpdate);
+    SetLaunchFromMenuCallback(&EnterPhotoModeFromMenu);
+
+    const Config cfg = ru::Config::Get();
+    const char* padBtnLabel =
+        (cfg.photoModeControllerButton == 0) ? "L3" :
+        (cfg.photoModeControllerButton == 1) ? "R3" : "Off";
+    ru::log::Info(
+        "PhotoMode: Installed core controller (Enabled=%d, KB=F2, Pad=%s, CaptureScale=%d, CropToGuide=%d).",
+        cfg.enablePhotoMode ? 1 : 0,
+        padBtnLabel,
+        cfg.photoModeCaptureScale,
+        cfg.photoModeCropToGuide ? 1 : 0);
+}
+
+void ShutdownPhotoMode() noexcept {
+    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    if (IsPhotoModeActive()) {
+        ExitPhotoModeInternal("DLL shutdown");
+    }
+
+    g_releaseLatchActive.store(false, std::memory_order_release);
+    g_suppressR3Horn.store(false, std::memory_order_release);
+    g_pendingEnter.store(false, std::memory_order_release);
+    g_pendingExit.store(false, std::memory_order_release);
+    g_pendingQuickSnapshot.store(false, std::memory_order_release);
+
+    SetLaunchFromMenuCallback(nullptr);
+    ru::interp::SetPhotoModeCameraCallback(nullptr);
+    ru::display::SetKeyboardFilterCallback(nullptr);
+    ru::display::SetMouseInputSuppressed(false);
+
+    // Restore XInputGetState IAT slot (0x1413AB150)
+    if (g_xinputIatPatched.exchange(false, std::memory_order_acq_rel)) {
+        const FnXInputGetState orig = g_origXInputGetState.load(std::memory_order_acquire);
+        if (orig != nullptr) {
+            (void)ru::mem::PatchVtableSlot(
+                kAddrXInputGetStateIatSlot,
+                reinterpret_cast<void*>(orig),
+                nullptr);
+        }
+    }
+
+    // Remove SafetyHookInline on InputCache::getLevel and drain active calls before clearing orig pointer
+    if (*g_inputCacheGetLevelHook) {
+        g_inputCacheGetLevelHook->reset();
+    }
+
+    for (int i = 0; i < 100 && g_activeHookCalls.load(std::memory_order_acquire) != 0u; ++i) {
+        Sleep(1);
+    }
+
+    if (g_activeHookCalls.load(std::memory_order_acquire) == 0u) {
+        g_origXInputGetState.store(nullptr, std::memory_order_release);
+    } else {
+        ru::log::Warn("PhotoMode: %u hook call(s) still active at shutdown; retaining XInput fallback pointer.",
+                      g_activeHookCalls.load(std::memory_order_acquire));
+    }
+}
+
+bool IsPhotoModeActive() noexcept {
+    return g_state.load(std::memory_order_acquire) == static_cast<uint8_t>(State::Active);
+}
+
+State GetPhotoModeState() noexcept {
+    return static_cast<State>(g_state.load(std::memory_order_acquire));
+}
+
+void EnterPhotoModeFromMenu() noexcept {
+    if (!g_installed.load(std::memory_order_acquire) || !ru::Config::Get().enablePhotoMode) {
+        return;
+    }
+    if (IsPhotoModeActive()) {
+        return;
+    }
+    g_pendingEnterFromMenu.store(true, std::memory_order_release);
+    g_pendingEnter.store(true, std::memory_order_release);
+}
+
+void ExitPhotoMode() noexcept {
+    if (!IsPhotoModeActive()) {
+        return;
+    }
+    g_pendingExit.store(true, std::memory_order_release);
+}
+
+void TriggerQuickSnapshot() noexcept {
+    if (!g_installed.load(std::memory_order_acquire) || !ru::Config::Get().enablePhotoMode) {
+        return;
+    }
+    if (IsPhotoModeActive()) {
+        TriggerPhotoModeShutter();
+        return;
+    }
+    g_pendingQuickSnapshot.store(true, std::memory_order_release);
+}
+
+void TriggerPhotoModeShutter() noexcept {
+    if (!IsPhotoModeActive()) {
+        return;
+    }
+    DispatchCaptureRequest(/*isQuickSnapshot=*/false);
+}
+
+bool IsSimulationPausedInPhotoMode() noexcept {
+    return IsPhotoModeActive() && g_simPausedInPhotoMode.load(std::memory_order_acquire);
+}
+
+bool IsPauseSupportedInCurrentSession() noexcept {
+    return g_pauseSupportedInSession.load(std::memory_order_acquire);
+}
+
+void SetSimulationPausedInPhotoMode(bool paused) noexcept {
+    if (!IsPhotoModeActive()) {
+        return;
+    }
+    if (paused && !ru::gameplay::IsPhotoModePauseEligible()) {
+        g_pauseSupportedInSession.store(false, std::memory_order_release);
+        g_simPausedInPhotoMode.store(false, std::memory_order_release);
+        ru::gameplay::SetPhotoModePauseRequested(false);
+        return;
+    }
+    g_simPausedInPhotoMode.store(paused, std::memory_order_release);
+    ru::gameplay::SetPhotoModePauseRequested(paused);
+    if (!paused) {
+        ru::gameplay::SetPhotoModeTimeScale(g_slowMoScale.load(std::memory_order_acquire));
+    }
+}
+
+void RequestFrameStep() noexcept {
+    if (!IsPhotoModeActive() || !g_simPausedInPhotoMode.load(std::memory_order_acquire)) {
+        return;
+    }
+    ru::gameplay::RequestPhotoModeFrameStep();
+}
+
+void SetSlowMoTimeScale(float scale) noexcept {
+    const float sanitized =
+        (!std::isfinite(scale) || scale <= 0.0f || scale >= 0.9999f)
+            ? 1.0f
+            : fb::clamp(scale, 0.05f, 1.0f);
+    g_slowMoScale.store(sanitized, std::memory_order_release);
+    if (IsPhotoModeActive()) {
+        ru::gameplay::SetPhotoModeTimeScale(sanitized);
+    }
+}
+
+float GetSlowMoTimeScale() noexcept {
+    return g_slowMoScale.load(std::memory_order_acquire);
+}
+
+bool IsPhotoModeUiHidden() noexcept {
+    return g_uiHiddenByUser.load(std::memory_order_acquire) || IsCaptureCurrentlyBusy();
+}
+
+void SetPhotoModeUiHidden(bool hidden) noexcept {
+    g_uiHiddenByUser.store(hidden, std::memory_order_release);
+}
+
+bool IsUsingGamepadInput() noexcept {
+    return g_usingGamepad.load(std::memory_order_acquire);
+}
+
+PhotoModeCamera& GetCamera() noexcept {
+    return *g_camera;
+}
+
+void RegisterCaptureCallbacks(const CaptureCallbacks& cb) noexcept {
+    AcquireSRWLockExclusive(&g_callbacksLock);
+    g_captureCb = cb;
+    ReleaseSRWLockExclusive(&g_callbacksLock);
+}
+
+void RegisterEffectsCallbacks(const SubsystemCallbacks& cb) noexcept {
+    AcquireSRWLockExclusive(&g_callbacksLock);
+    g_effectsCb = cb;
+    ReleaseSRWLockExclusive(&g_callbacksLock);
+}
+
+void RegisterWorldCallbacks(const SubsystemCallbacks& cb) noexcept {
+    AcquireSRWLockExclusive(&g_callbacksLock);
+    g_worldCb = cb;
+    ReleaseSRWLockExclusive(&g_callbacksLock);
+}
+
+void RegisterUiCallbacks(const UiCallbacks& cb) noexcept {
+    AcquireSRWLockExclusive(&g_callbacksLock);
+    g_uiCb = cb;
+    ReleaseSRWLockExclusive(&g_callbacksLock);
+}
+
+} // namespace ru::photomode

@@ -24,6 +24,12 @@
 #include "interpolation/VehicleInterpolation.h"
 #include "interpolation/WeaponInterpolation.h"
 #include "interpolation/WheelAndFxInterpolation.h"
+#include "photomode/PhotoMode.h"
+#include "photomode/PhotoModeCapture.h"
+#include "photomode/PhotoModeEffects.h"
+#include "photomode/PhotoModeLutLoader.h"
+#include "photomode/PhotoModeUI.h"
+#include "photomode/PhotoModeWorld.h"
 #include "ui/SettingsMenuMod.h"
 
 #include <windows.h>
@@ -153,6 +159,12 @@ void InitializeAllSubsystems() {
         audio::InstallHeadphoneBinauralFix();
     }
 
+    photomode::InstallPhotoModeCapture();
+    photomode::InstallPhotoModeEffects();
+    photomode::InstallPhotoModeWorld();
+    photomode::InstallPhotoModeUI();
+    photomode::InstallPhotoMode();
+
     log::Info("All enabled Rivals-Unleashed subsystems initialized.");
 }
 
@@ -226,6 +238,13 @@ void OnProcessDetach(LPVOID lpvReserved) {
         return;
     }
 
+    photomode::ShutdownPhotoMode();
+    photomode::ShutdownPhotoModeUI();
+    photomode::ShutdownPhotoModeWorld();
+    photomode::ShutdownPhotoModeEffects();
+    photomode::ShutdownPhotoModeCapture();
+    photomode::ShutdownShippedLuts();
+    display::ShutdownDisplayAndInputHooks();
     input::ShutdownImpulseTriggerSupport();
     interp::ShutdownHelicopterInterpolation();
     audio::ShutdownHeadphoneBinauralFix();
