@@ -134,6 +134,22 @@ constexpr uint8_t kExpectedVehAudioUpdaterRegBytes[7] = {
     0x48, 0x89, 0x87, 0x88, 0x00, 0x00, 0x00,
 };
 
+// Verified WallTrackerNode::update lerp scaling addresses in NFS14.exe v1.4.0.0 x64.
+constexpr uintptr_t kAddrWallTrackerChunk2             = 0x140A05101ULL;
+constexpr uintptr_t kAddrWallTrackerChunk2End          = 0x140A0556DULL;
+constexpr uintptr_t kAddrWallTrackerOrientLerpHook     = 0x140A051F4ULL; // 8B: mov rax, qword ptr [rsp + 0x160]
+constexpr uintptr_t kAddrWallTrackerLevelDelayLerpHook = 0x140A0542DULL; // 8B: mov r14, qword ptr [rsp + 0x160]
+constexpr size_t    kOffWallTrackerStackAgCtx          = 0x168ULL;       // AudioGraphContext* saved at [rsp + 0x168]
+constexpr size_t    kOffAudioGraphContextDt            = 0x40ULL;        // verified via AudioGraphContext::getDeltaTime
+
+constexpr uint8_t kExpectedWallTrackerOrientLerpBytes[8] = {
+    0x48, 0x8B, 0x84, 0x24, 0x60, 0x01, 0x00, 0x00,
+};
+
+constexpr uint8_t kExpectedWallTrackerLevelDelayLerpBytes[8] = {
+    0x4C, 0x8B, 0xB4, 0x24, 0x60, 0x01, 0x00, 0x00,
+};
+
 constexpr uint8_t kExpectedListenerOffsetPassBytes[9] = {
     0x45, 0x33, 0xC0,
     0x33, 0xD2,
@@ -184,6 +200,8 @@ ru::NoDestruct<SafetyHookMid> g_listenerOffsetPassHook{};
 ru::NoDestruct<SafetyHookMid> g_soundMgrAddOffsetHook{};
 ru::NoDestruct<SafetyHookMid> g_soundMgrCommitOffsetHook{};
 ru::NoDestruct<SafetyHookMid> g_vehAudioUpdaterRegHook{};
+ru::NoDestruct<SafetyHookMid> g_wallTrackerOrientLerpHook{};
+ru::NoDestruct<SafetyHookMid> g_wallTrackerLevelDelayLerpHook{};
 
 alignas(16) StagingSoundManager   g_stagedListenerMgr{};
 FnListenerOffsetUpdaterUpdate     g_origListenerOffsetUpdaterUpdate = nullptr;
@@ -538,6 +556,80 @@ void InstallVehicleAudioLogicWheelInterpFix() {
     log::Info("GinsuAudioFix: ClientVehicleAudioLogicEntity 4-wheel audio transform PostFrame interpolation installed.");
 }
 
+float ReadWallTrackerDt(uintptr_t rsp) noexcept {
+    constexpr float kFallback30HzDt = 1.0f / 30.0f;
+    if (!IsPlausibleUserAddr(rsp) || (rsp & 0x7ULL) != 0) {
+        return kFallback30HzDt;
+    }
+    const uintptr_t agCtxPtr = *reinterpret_cast<const uintptr_t*>(rsp + kOffWallTrackerStackAgCtx);
+    if (!IsPlausibleUserAddr(agCtxPtr) || (agCtxPtr & 0x7ULL) != 0) {
+        return kFallback30HzDt;
+    }
+    const float dt = *reinterpret_cast<const float*>(agCtxPtr + kOffAudioGraphContextDt);
+    if (!std::isfinite(dt) || dt <= 0.0f) {
+        return kFallback30HzDt;
+    }
+    return fb::clamp(dt, 1.0f / 1000.0f, 1.0f / 15.0f);
+}
+
+float ScalePerFrameLerpForDt(float alpha30Hz, float dt) noexcept {
+    if (!std::isfinite(alpha30Hz) || alpha30Hz <= 0.0f || alpha30Hz >= 1.0f) {
+        return alpha30Hz;
+    }
+    return 1.0f - std::pow(1.0f - alpha30Hz, dt * 30.0f);
+}
+
+void OnWallTrackerOrientLerp(SafetyHookContext& ctx) {
+    const float dt = ReadWallTrackerDt(ctx.rsp);
+    ctx.xmm14.f32[0] = ScalePerFrameLerpForDt(ctx.xmm14.f32[0], dt);
+}
+
+void OnWallTrackerLevelDelayLerp(SafetyHookContext& ctx) {
+    const float dt = ReadWallTrackerDt(ctx.rsp);
+    ctx.xmm0.f32[0] = ScalePerFrameLerpForDt(ctx.xmm0.f32[0], dt);
+    ctx.xmm1.f32[0] = ScalePerFrameLerpForDt(ctx.xmm1.f32[0], dt);
+}
+
+void InstallWallTrackerLerpDtFix() {
+    if (!VerifyPdataBounds(kAddrWallTrackerOrientLerpHook, kAddrWallTrackerChunk2, kAddrWallTrackerChunk2End) ||
+        !VerifyPdataBounds(kAddrWallTrackerLevelDelayLerpHook, kAddrWallTrackerChunk2, kAddrWallTrackerChunk2End) ||
+        !mem::IsMemoryReadable(kAddrWallTrackerOrientLerpHook, sizeof(kExpectedWallTrackerOrientLerpBytes)) ||
+        !mem::IsMemoryReadable(kAddrWallTrackerLevelDelayLerpHook, sizeof(kExpectedWallTrackerLevelDelayLerpBytes)) ||
+        std::memcmp(reinterpret_cast<const void*>(kAddrWallTrackerOrientLerpHook),
+                    kExpectedWallTrackerOrientLerpBytes,
+                    sizeof(kExpectedWallTrackerOrientLerpBytes)) != 0 ||
+        std::memcmp(reinterpret_cast<const void*>(kAddrWallTrackerLevelDelayLerpHook),
+                    kExpectedWallTrackerLevelDelayLerpBytes,
+                    sizeof(kExpectedWallTrackerLevelDelayLerpBytes)) != 0) {
+        log::Warn("GinsuAudioFix: WallTrackerNode::update verification failed; skipping lerp dt scaling.");
+        return;
+    }
+
+    auto orientRes = SafetyHookMid::create(
+        reinterpret_cast<void*>(kAddrWallTrackerOrientLerpHook),
+        &OnWallTrackerOrientLerp);
+    if (!orientRes) {
+        log::Warn("GinsuAudioFix: failed to install WallTrackerNode OrientationLerp MidHook at 0x%llX.",
+                  static_cast<unsigned long long>(kAddrWallTrackerOrientLerpHook));
+        return;
+    }
+
+    auto levelDelayRes = SafetyHookMid::create(
+        reinterpret_cast<void*>(kAddrWallTrackerLevelDelayLerpHook),
+        &OnWallTrackerLevelDelayLerp);
+    if (!levelDelayRes) {
+        orientRes->reset();
+        log::Warn("GinsuAudioFix: failed to install WallTrackerNode MainLevel/DelayLerp MidHook at 0x%llX.",
+                  static_cast<unsigned long long>(kAddrWallTrackerLevelDelayLerpHook));
+        return;
+    }
+
+    g_wallTrackerOrientLerpHook     = std::move(*orientRes);
+    g_wallTrackerLevelDelayLerpHook = std::move(*levelDelayRes);
+
+    log::Info("GinsuAudioFix: WallTrackerNode per-frame lerps scaled for high-FPS AudioGraph delta time.");
+}
+
 void OnGinsuComputeSlewSamples(SafetyHookContext& ctx) {
     // Standalone C++ replacement for Frosty's PlayerCar_EnginePatch_NiD FrameRateNodeData:
     // xmm3 holds mSampleRate on entry; scale it by the EMA-smoothed render frame delta
@@ -662,6 +754,7 @@ void ApplyGinsuAudioFixes() {
 
     InstallListenerOffsetPostFrameFix();
     InstallVehicleAudioLogicWheelInterpFix();
+    InstallWallTrackerLerpDtFix();
 }
 
 } // namespace ru::audio
