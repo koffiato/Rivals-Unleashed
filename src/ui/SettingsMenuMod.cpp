@@ -85,6 +85,7 @@ constexpr uintptr_t kAddrProfileOptionBoolOnEvent   = 0x140988E50ULL; // vt[5]  
 constexpr uintptr_t kAddrProfileOptionResOnEvent    = 0x1409896A0ULL; // vt[5]  .pdata 0x1409896A0..0x140989B0E
 constexpr uintptr_t kAddrProfileOptionBoolSyncOut   = 0x14098E0C0ULL; // vt[22] .pdata 0x14098E0C0..0x14098E137
 constexpr uintptr_t kAddrProfileOptionEnumSyncOut   = 0x14098E760ULL; // helper .pdata 0x14098E760..0x14098E954
+constexpr uintptr_t kAddrMenuRootSetActiveSubMenu   = 0x1409F0510ULL; // helper .pdata 0x1409F0510..0x1409F0680
 
 // Runtime Entity Vtables & EBX DataContainer Vtable Fallbacks
 constexpr uintptr_t kVtableProfileOptionEntityBool  = 0x14159E2F0ULL;
@@ -96,6 +97,7 @@ constexpr uintptr_t kVtableUIWidgetBlueprint        = 0x1414AB278ULL;
 constexpr uintptr_t kVtableWidgetRefEntityData      = 0x1414AB7D8ULL;
 constexpr uintptr_t kVtableSelectorListIfaceData    = 0x1415E3710ULL;
 constexpr uintptr_t kVtableProfileOptionEnumData    = 0x1415DF628ULL;
+constexpr uintptr_t kVtableSubMenuEmptyData         = 0x1415E12F0ULL;
 
 constexpr uint8_t kPrologGetStringById[16] = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
@@ -169,6 +171,10 @@ constexpr uint8_t kPrologUpdateMasterPatchParams[16] = {
     0x48, 0x83, 0xEC, 0x48, 0x48, 0x8B, 0x05, 0x9D,
     0xC9, 0x59, 0x01, 0x0F, 0x29, 0x7C, 0x24, 0x20,
 };
+constexpr uint8_t kPrologMenuRootSetActiveSubMenu[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C,
+    0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57,
+};
 
 // ============================================================================
 // Frostbite 32-bit FNV-1 / DJB2 Field, Event & Link Hashes
@@ -178,6 +184,7 @@ constexpr fb::s32 kLink_MenuItems             = static_cast<fb::s32>(0x8CEFF3B0u
 constexpr fb::s32 kLink_Interface             = static_cast<fb::s32>(0xE2BAAAE0u);
 constexpr fb::s32 kLink_ButtonInterfaces      = static_cast<fb::s32>(0xDA8D77C5u);
 constexpr fb::s32 kLink_SubMenu               = static_cast<fb::s32>(0x7F422412u);
+constexpr fb::s32 kLink_SubMenus              = static_cast<fb::s32>(0x6786A621u);
 constexpr fb::s32 kLink_Manual                = static_cast<fb::s32>(0x35BC2CCEu);
 constexpr fb::s32 kLink_RivalsUnleashed       = static_cast<fb::s32>(0x52554558u); // Custom link pin
 
@@ -206,6 +213,7 @@ constexpr fb::s32 kEvent_Snapshot             = static_cast<fb::s32>(0x24823778u
 constexpr fb::s32 kEvent_Apply                = static_cast<fb::s32>(0x0C487271u);
 constexpr fb::s32 kEvent_Revert               = static_cast<fb::s32>(0xEF818526u);
 constexpr fb::s32 kEvent_RestoreDefault       = static_cast<fb::s32>(0x4B4ED1A6u);
+constexpr uint32_t kEvent_CloseMenu           = 0x25B81880U;
 
 constexpr uint32_t kEventTargetClient         = 2U;
 
@@ -271,6 +279,116 @@ constexpr LocEntry kCustomStrings[] = {
     {"ID_RU_SP_PAUSE", "Pause in Single-Player"},
     {"ID_RU_SP_PAUSE_HELP",
      "Pauses gameplay simulation and world audio when opening the Pause Menu while driving in Single-Player mode."},
+
+    // GAME Settings - Photo Mode
+    {"ID_RU_PHOTO_MODE", "PHOTO MODE"},
+    {"ID_RU_PHOTO_MODE_ENABLE", "Photo Mode"},
+    {"ID_RU_PHOTO_MODE_ENABLE_HELP",
+     "Enables native Frostbite 3 Photo Mode with optical prime lenses, post-processing, world controls, and lossless PNG snapshots."},
+    {"ID_RU_PHOTO_MODE_BUTTON", "Photo Mode Button"},
+    {"ID_RU_PHOTO_MODE_BUTTON_HELP",
+     "Selects the controller stick button for Quick Snapshot (tap) and Photo Mode (hold). Keyboard F2 is always available."},
+    {"ID_RU_PHOTO_MODE_BTN_L3", "L3"},
+    {"ID_RU_PHOTO_MODE_BTN_R3", "R3 (NFS 2015)"},
+    {"ID_RU_PHOTO_MODE_CAPTURE_RES", "Photo Capture Resolution"},
+    {"ID_RU_PHOTO_MODE_CAPTURE_RES_HELP",
+     "Sets the internal super-sampling scale used when taking Photo Mode snapshots."},
+    {"ID_RU_PHOTO_MODE_SCALE_CURRENT", "Render Scale"},
+    {"ID_RU_PHOTO_MODE_SCALE_150", "150%"},
+    {"ID_RU_PHOTO_MODE_SCALE_200", "200%"},
+    {"ID_RU_PHOTO_MODE_CROP_GUIDE", "Crop Photo to Guide"},
+    {"ID_RU_PHOTO_MODE_CROP_GUIDE_HELP",
+     "Automatically crops saved PNG snapshots to match the active 2.39:1 Cinemascope or 4:5 Portrait composition guide."},
+
+    // Photo Mode UI - Tabs
+    {"ID_RU_PHOTO_MODE_TAB_FILTERS", "FILTERS"},
+    {"ID_RU_PHOTO_MODE_TAB_CAMERA", "CAMERA"},
+    {"ID_RU_PHOTO_MODE_TAB_COLOR", "COLOR"},
+    {"ID_RU_PHOTO_MODE_TAB_WORLD", "WORLD & CAR"},
+
+    // Photo Mode UI - Sliders & Selectors
+    {"ID_RU_PHOTO_MODE_LUT", "Color Filter (LUT)"},
+    {"ID_RU_PHOTO_MODE_LUT_STRENGTH", "Filter Strength"},
+    {"ID_RU_PHOTO_MODE_CAMERA_MODE", "Camera Mode"},
+    {"ID_RU_PHOTO_MODE_CAM_ORBIT", "Orbit"},
+    {"ID_RU_PHOTO_MODE_CAM_FREEFLY", "Free-Fly"},
+    {"ID_RU_PHOTO_MODE_FOCAL_LENGTH", "Focal Length"},
+    {"ID_RU_PHOTO_MODE_ROLL", "Camera Roll"},
+    {"ID_RU_PHOTO_MODE_DOF_ENABLE", "Depth of Field"},
+    {"ID_RU_PHOTO_MODE_DOF_MODE", "DoF Method"},
+    {"ID_RU_PHOTO_MODE_DOF_BOKEH", "Bokeh"},
+    {"ID_RU_PHOTO_MODE_DOF_GAUSSIAN", "Gaussian Near+Far"},
+    {"ID_RU_PHOTO_MODE_APERTURE", "Aperture"},
+    {"ID_RU_PHOTO_MODE_FOCUS_MODE", "Focus Mode"},
+    {"ID_RU_PHOTO_MODE_FOCUS_AF", "Auto Focus"},
+    {"ID_RU_PHOTO_MODE_FOCUS_MF", "Manual Focus"},
+    {"ID_RU_PHOTO_MODE_FOCUS_DIST", "Focus Distance"},
+    {"ID_RU_PHOTO_MODE_VIGNETTE", "Vignette"},
+    {"ID_RU_PHOTO_MODE_FILM_GRAIN", "Film Grain"},
+    {"ID_RU_PHOTO_MODE_CHROMATIC_AB", "Chromatic Aberration"},
+    {"ID_RU_PHOTO_MODE_LENS_DISTORT", "Lens Distortion"},
+    {"ID_RU_PHOTO_MODE_LENS_FLARE", "Lens Flare"},
+    {"ID_RU_PHOTO_MODE_EXPOSURE", "Exposure (EV)"},
+    {"ID_RU_PHOTO_MODE_CONTRAST", "Contrast"},
+    {"ID_RU_PHOTO_MODE_BRIGHTNESS", "Brightness"},
+    {"ID_RU_PHOTO_MODE_SATURATION", "Saturation"},
+    {"ID_RU_PHOTO_MODE_HUE", "Hue Shift"},
+    {"ID_RU_PHOTO_MODE_TINT_R", "Red Tint"},
+    {"ID_RU_PHOTO_MODE_TINT_G", "Green Tint"},
+    {"ID_RU_PHOTO_MODE_TINT_B", "Blue Tint"},
+    {"ID_RU_PHOTO_MODE_BLOOM", "Bloom Scale"},
+    {"ID_RU_PHOTO_MODE_TONEMAPPER", "Tonemapper"},
+    {"ID_RU_PHOTO_MODE_WORLD_PAUSE", "World Simulation"},
+    {"ID_RU_PHOTO_MODE_TIME_SCALE", "Slow-Motion"},
+    {"ID_RU_PHOTO_MODE_TOD", "Time of Day"},
+    {"ID_RU_PHOTO_MODE_WEATHER", "Weather"},
+    {"ID_RU_PHOTO_MODE_DRIVER", "Driver Visibility"},
+    {"ID_RU_PHOTO_MODE_LIGHTS", "Vehicle Lights"},
+    {"ID_RU_PHOTO_MODE_AERO", "Active Aero"},
+    {"ID_RU_PHOTO_MODE_GUIDE", "Composition Guide"},
+    {"ID_RU_PHOTO_MODE_GUIDE_OFF", "Off"},
+    {"ID_RU_PHOTO_MODE_GUIDE_THIRDS", "Rule of Thirds"},
+    {"ID_RU_PHOTO_MODE_GUIDE_GOLDEN", "Golden Ratio"},
+    {"ID_RU_PHOTO_MODE_GUIDE_239", "2.39:1 Cinemascope"},
+    {"ID_RU_PHOTO_MODE_GUIDE_45", "4:5 Portrait"},
+    {"ID_RU_PHOTO_MODE_RESET_ALL", "Reset Effects"},
+
+    // Photo Mode UI - Optical Primes & F-Stops
+    {"ID_RU_PHOTO_MODE_PRIME_14", "14mm"},
+    {"ID_RU_PHOTO_MODE_PRIME_18", "18mm"},
+    {"ID_RU_PHOTO_MODE_PRIME_24", "24mm"},
+    {"ID_RU_PHOTO_MODE_PRIME_28", "28mm"},
+    {"ID_RU_PHOTO_MODE_PRIME_35", "35mm"},
+    {"ID_RU_PHOTO_MODE_PRIME_50", "50mm"},
+    {"ID_RU_PHOTO_MODE_PRIME_55", "55mm"},
+    {"ID_RU_PHOTO_MODE_PRIME_85", "85mm"},
+    {"ID_RU_PHOTO_MODE_PRIME_105", "105mm"},
+    {"ID_RU_PHOTO_MODE_PRIME_135", "135mm"},
+    {"ID_RU_PHOTO_MODE_PRIME_200", "200mm"},
+    {"ID_RU_PHOTO_MODE_FSTOP_OFF", "OFF"},
+    {"ID_RU_PHOTO_MODE_FSTOP_14", "f/1.4"},
+    {"ID_RU_PHOTO_MODE_FSTOP_20", "f/2.0"},
+    {"ID_RU_PHOTO_MODE_FSTOP_28", "f/2.8"},
+    {"ID_RU_PHOTO_MODE_FSTOP_40", "f/4.0"},
+    {"ID_RU_PHOTO_MODE_FSTOP_56", "f/5.6"},
+    {"ID_RU_PHOTO_MODE_FSTOP_80", "f/8.0"},
+    {"ID_RU_PHOTO_MODE_FSTOP_11", "f/11"},
+    {"ID_RU_PHOTO_MODE_FSTOP_16", "f/16"},
+    {"ID_RU_PHOTO_MODE_FSTOP_22", "f/22"},
+
+    // Photo Mode UI - Controls Legend, Prompts & Toasts
+    {"ID_RU_PHOTO_MODE_CTRL_TITLE", "CAMERA & UI CONTROLS"},
+    {"ID_RU_PHOTO_MODE_PROMPT_SNAP", "TAKE SNAPSHOT"},
+    {"ID_RU_PHOTO_MODE_PROMPT_EFFECTS", "EFFECTS"},
+    {"ID_RU_PHOTO_MODE_PROMPT_CONTROLS", "CONTROLS"},
+    {"ID_RU_PHOTO_MODE_PROMPT_HIDE_UI", "HIDE UI"},
+    {"ID_RU_PHOTO_MODE_PROMPT_PAUSE", "PAUSE / +1 TICK"},
+    {"ID_RU_PHOTO_MODE_PROMPT_RESET", "RESET CAMERA"},
+    {"ID_RU_PHOTO_MODE_PROMPT_EXIT", "EXIT"},
+    {"ID_RU_PHOTO_MODE_BADGE_PAUSED", "PAUSED"},
+    {"ID_RU_PHOTO_MODE_BADGE_LIVE", "LIVE"},
+    {"ID_RU_PHOTO_MODE_TOAST_SAVED", "SNAPSHOT SAVED"},
+    {"ID_RU_PHOTO_MODE_TOAST_LIVE", "LIVE SESSION — PAUSE DISABLED"},
 
     // AUDIO Settings
     {"ID_RU_AUDIO_SPEAKERS_HELP",
@@ -605,6 +723,10 @@ ru::NoDestruct<SafetyHookInline> g_profileOptionResCtorHook{};
 ru::NoDestruct<SafetyHookInline> g_profileOptionResOnEventHook{};
 ru::NoDestruct<SafetyHookInline> g_profileOptionEnumSyncOutHook{};
 ru::NoDestruct<SafetyHookInline> g_updateMasterPatchHook{};
+ru::NoDestruct<SafetyHookInline> g_menuRootSetActiveSubMenuHook{};
+
+std::atomic<LaunchPhotoModeCallback> g_launchPhotoModeCallback{nullptr};
+std::atomic<const void*> g_photoModeSubMenuData{nullptr};
 
 void* GetProfileOptionsCategoryPtr(int categoryIndex) noexcept {
     uintptr_t mgr = 0;
@@ -895,16 +1017,20 @@ void FireEntityEventOnSelfSeh(void* entity, uint32_t eventId) noexcept {
 // ============================================================================
 
 enum class CustomSelectorKind : size_t {
-    ImpulseTriggers   = 0,
-    SkipIntro         = 1,
-    WindowMode        = 2,
-    VSync             = 3,
-    LimitFps          = 4,
-    AntiAliasing      = 5,
-    GraphicsPreset    = 6,
-    AudioSpeakers     = 7,
-    SinglePlayerPause = 8,
-    Count             = 9,
+    ImpulseTriggers       = 0,
+    SkipIntro             = 1,
+    WindowMode            = 2,
+    VSync                 = 3,
+    LimitFps              = 4,
+    AntiAliasing          = 5,
+    GraphicsPreset        = 6,
+    AudioSpeakers         = 7,
+    SinglePlayerPause     = 8,
+    PhotoModeEnable       = 9,
+    PhotoModeButton       = 10,
+    PhotoModeCaptureScale = 11,
+    PhotoModeCropToGuide  = 12,
+    Count                 = 13,
 };
 
 struct EnumSelectorBinding {
@@ -1145,6 +1271,22 @@ bool TryFindCustomSelectorKindSeh(const void* ifaceEntity, CustomSelectorKind& o
     }
     if (std::strcmp(sid, "ID_RU_SP_PAUSE") == 0) {
         outKind = CustomSelectorKind::SinglePlayerPause;
+        return true;
+    }
+    if (std::strcmp(sid, "ID_RU_PHOTO_MODE_ENABLE") == 0) {
+        outKind = CustomSelectorKind::PhotoModeEnable;
+        return true;
+    }
+    if (std::strcmp(sid, "ID_RU_PHOTO_MODE_BUTTON") == 0) {
+        outKind = CustomSelectorKind::PhotoModeButton;
+        return true;
+    }
+    if (std::strcmp(sid, "ID_RU_PHOTO_MODE_CAPTURE_RES") == 0) {
+        outKind = CustomSelectorKind::PhotoModeCaptureScale;
+        return true;
+    }
+    if (std::strcmp(sid, "ID_RU_PHOTO_MODE_CROP_GUIDE") == 0) {
+        outKind = CustomSelectorKind::PhotoModeCropToGuide;
         return true;
     }
     if (std::strcmp(sid, "ID_RU_WINDOW_MODE") == 0) {
@@ -1767,6 +1909,22 @@ int GetCustomSelectorIndexAndCount(CustomSelectorKind kind, int& outCount) noexc
         outCount = 2;
         return Config::IsSinglePlayerPauseEnabled() ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
     }
+    if (kind == CustomSelectorKind::PhotoModeEnable) {
+        outCount = 2;
+        return Config::Get().enablePhotoMode ? 0 : 1; // 0 = "On", 1 = "Off"
+    }
+    if (kind == CustomSelectorKind::PhotoModeButton) {
+        outCount = 3; // 0 = L3, 1 = R3 (NFS 2015), 2 = Off
+        return std::clamp(Config::Get().photoModeControllerButton, 0, 2);
+    }
+    if (kind == CustomSelectorKind::PhotoModeCaptureScale) {
+        outCount = 3; // 0 = Render Scale, 1 = 150%, 2 = 200%
+        return std::clamp(Config::Get().photoModeCaptureScale, 0, 2);
+    }
+    if (kind == CustomSelectorKind::PhotoModeCropToGuide) {
+        outCount = 2;
+        return Config::Get().photoModeCropToGuide ? 1 : 0; // 0 = "Off", 1 = "On"
+    }
     if (kind == CustomSelectorKind::GraphicsPreset) {
         outCount = 4; // 0..3 = Low..Ultra; 4 = Custom (CanPrev = true, CanNext = false)
         return DetectCurrentGraphicsPreset();
@@ -1830,6 +1988,36 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         const int nextIdx = std::clamp(curIdx + delta, 0, 1);
         const bool enabled = (nextIdx == 0);
         Config::SetSinglePlayerPauseEnabled(enabled);
+        return;
+    }
+    if (kind == CustomSelectorKind::PhotoModeEnable) {
+        Config cfg = Config::Get();
+        const int curIdx = cfg.enablePhotoMode ? 0 : 1;
+        const int nextIdx = std::clamp(curIdx + delta, 0, 1);
+        cfg.enablePhotoMode = (nextIdx == 0);
+        Config::Update(cfg);
+        return;
+    }
+    if (kind == CustomSelectorKind::PhotoModeButton) {
+        Config cfg = Config::Get();
+        const int curIdx = std::clamp(cfg.photoModeControllerButton, 0, 2);
+        cfg.photoModeControllerButton = std::clamp(curIdx + delta, 0, 2);
+        Config::Update(cfg);
+        return;
+    }
+    if (kind == CustomSelectorKind::PhotoModeCaptureScale) {
+        Config cfg = Config::Get();
+        const int curIdx = std::clamp(cfg.photoModeCaptureScale, 0, 2);
+        cfg.photoModeCaptureScale = std::clamp(curIdx + delta, 0, 2);
+        Config::Update(cfg);
+        return;
+    }
+    if (kind == CustomSelectorKind::PhotoModeCropToGuide) {
+        Config cfg = Config::Get();
+        const int curIdx = cfg.photoModeCropToGuide ? 1 : 0;
+        const int nextIdx = std::clamp(curIdx + delta, 0, 1);
+        cfg.photoModeCropToGuide = (nextIdx == 1);
+        Config::Update(cfg);
         return;
     }
     if (kind == CustomSelectorKind::GraphicsPreset) {
@@ -1902,12 +2090,42 @@ const char* FormatCustomSelectorValue(CustomSelectorKind kind) noexcept {
     case CustomSelectorKind::ImpulseTriggers:
     case CustomSelectorKind::SkipIntro:
     case CustomSelectorKind::SinglePlayerPause:
+    case CustomSelectorKind::PhotoModeEnable:
     case CustomSelectorKind::VSync:
         LocalizeSidToBuffer(
             idx == 0 ? "ID_MENU_CONTENT_SETTINGS_ON" : "ID_MENU_CONTENT_SETTINGS_OFF",
             outBuf,
             kBufCap);
         return outBuf;
+
+    case CustomSelectorKind::PhotoModeCropToGuide:
+        LocalizeSidToBuffer(
+            idx == 0 ? "ID_MENU_CONTENT_SETTINGS_OFF" : "ID_MENU_CONTENT_SETTINGS_ON",
+            outBuf,
+            kBufCap);
+        return outBuf;
+
+    case CustomSelectorKind::PhotoModeButton: {
+        const char* sid = "ID_RU_PHOTO_MODE_BTN_L3";
+        if (idx == 1) {
+            sid = "ID_RU_PHOTO_MODE_BTN_R3";
+        } else if (idx == 2) {
+            sid = "ID_MENU_CONTENT_SETTINGS_OFF";
+        }
+        LocalizeSidToBuffer(sid, outBuf, kBufCap);
+        return outBuf;
+    }
+
+    case CustomSelectorKind::PhotoModeCaptureScale: {
+        const char* sid = "ID_RU_PHOTO_MODE_SCALE_CURRENT";
+        if (idx == 1) {
+            sid = "ID_RU_PHOTO_MODE_SCALE_150";
+        } else if (idx == 2) {
+            sid = "ID_RU_PHOTO_MODE_SCALE_200";
+        }
+        LocalizeSidToBuffer(sid, outBuf, kBufCap);
+        return outBuf;
+    }
 
     case CustomSelectorKind::WindowMode: {
         const char* sid = "ID_RU_WM_BORDERLESS";
@@ -2339,6 +2557,10 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             cfg.enableImpulseTriggers = shipped.enableImpulseTriggers;
             cfg.skipIntro = shipped.skipIntro;
             cfg.singlePlayerPause = shipped.singlePlayerPause;
+            cfg.enablePhotoMode = shipped.enablePhotoMode;
+            cfg.photoModeControllerButton = shipped.photoModeControllerButton;
+            cfg.photoModeCaptureScale = shipped.photoModeCaptureScale;
+            cfg.photoModeCropToGuide = shipped.photoModeCropToGuide;
             Config::Update(cfg);
 
             input::SetImpulseTriggersEnabled(shipped.enableImpulseTriggers);
@@ -2347,6 +2569,10 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::ImpulseTriggers);
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::SkipIntro);
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::SinglePlayerPause);
+            RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::PhotoModeEnable);
+            RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::PhotoModeButton);
+            RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::PhotoModeCaptureScale);
+            RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::PhotoModeCropToGuide);
         }
         return;
     }
@@ -2468,6 +2694,57 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
          evId == kEvent_Revert || evId == kEvent_RestoreDefault)) {
         RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::GraphicsPreset);
     }
+}
+
+bool IsPhotoModeMenuTabSelectionSeh(const void* menuRoot, const void* subMenu) noexcept {
+    if (!menuRoot || !subMenu) {
+        return false;
+    }
+    // Only intercept in Driving Pause Menu (IsInGarage == 0)
+    uintptr_t rootData = 0;
+    uint8_t isInGarage = 1;
+    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(menuRoot) + 0x28, rootData) || !IsPlausibleAddr(rootData) ||
+        !SafeReadU8(rootData + 0xC0, isInGarage) || isInGarage != 0) {
+        return false;
+    }
+
+    uintptr_t subData = 0;
+    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(subMenu) + 0x28, subData) || !IsPlausibleAddr(subData)) {
+        return false;
+    }
+
+    const void* expectedData = g_photoModeSubMenuData.load(std::memory_order_acquire);
+    if (expectedData != nullptr && reinterpret_cast<const void*>(subData) == expectedData) {
+        return true;
+    }
+
+    const char* headingSid = nullptr;
+    if (SafeReadCStr(subData + 0xB8, headingSid) && headingSid != nullptr &&
+        std::strcmp(headingSid, "ID_RU_PHOTO_MODE") == 0) {
+        return true;
+    }
+    return false;
+}
+
+void InvokeLaunchPhotoModeCallbackSeh(LaunchPhotoModeCallback cb) noexcept {
+    if (!cb) {
+        return;
+    }
+    __try {
+        cb();
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void __fastcall Hooked_MenuRootSetActiveSubMenu(void* self, void* subMenu, int r8d, int r9d) {
+    if (IsPhotoModeMenuTabSelectionSeh(self, subMenu)) {
+        if (Config::Get().enablePhotoMode) {
+            FireEntityEventOnSelfSeh(self, kEvent_CloseMenu);
+            InvokeLaunchPhotoModeCallbackSeh(g_launchPhotoModeCallback.load(std::memory_order_acquire));
+        }
+        return;
+    }
+    g_menuRootSetActiveSubMenuHook->call<void>(self, subMenu, r8d, r9d);
 }
 
 // ============================================================================
@@ -3098,14 +3375,48 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         "ID_RU_SP_PAUSE",
         "ID_RU_SP_PAUSE_HELP");
 
-    if (!impulseRef || !impulseIface || !skipIntroRef || !skipIntroIface || !spPauseRef || !spPauseIface) {
+    void* pmEnableRef = CloneWidgetRef(templateSelectorRef, "ru_photo_mode_enable");
+    void* pmEnableIface = CreateSelectorListInterfaceData(
+        tmplListIface,
+        fallbackIfaceFlags,
+        "ID_RU_PHOTO_MODE_ENABLE",
+        "ID_RU_PHOTO_MODE_ENABLE_HELP");
+
+    void* pmButtonRef = CloneWidgetRef(templateSelectorRef, "ru_photo_mode_button");
+    void* pmButtonIface = CreateSelectorListInterfaceData(
+        tmplListIface,
+        fallbackIfaceFlags,
+        "ID_RU_PHOTO_MODE_BUTTON",
+        "ID_RU_PHOTO_MODE_BUTTON_HELP");
+
+    void* pmScaleRef = CloneWidgetRef(templateSelectorRef, "ru_photo_mode_capture_res");
+    void* pmScaleIface = CreateSelectorListInterfaceData(
+        tmplListIface,
+        fallbackIfaceFlags,
+        "ID_RU_PHOTO_MODE_CAPTURE_RES",
+        "ID_RU_PHOTO_MODE_CAPTURE_RES_HELP");
+
+    void* pmCropRef = CloneWidgetRef(templateSelectorRef, "ru_photo_mode_crop_guide");
+    void* pmCropIface = CreateSelectorListInterfaceData(
+        tmplListIface,
+        fallbackIfaceFlags,
+        "ID_RU_PHOTO_MODE_CROP_GUIDE",
+        "ID_RU_PHOTO_MODE_CROP_GUIDE_HELP");
+
+    if (!impulseRef || !impulseIface || !skipIntroRef || !skipIntroIface || !spPauseRef || !spPauseIface ||
+        !pmEnableRef || !pmEnableIface || !pmButtonRef || !pmButtonIface ||
+        !pmScaleRef || !pmScaleIface || !pmCropRef || !pmCropIface) {
         return;
     }
 
     AcquireSRWLockExclusive(&g_uiLock);
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::ImpulseTriggers)]   = impulseIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::SkipIntro)]         = skipIntroIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::SinglePlayerPause)] = spPauseIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::ImpulseTriggers)]       = impulseIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::SkipIntro)]             = skipIntroIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::SinglePlayerPause)]     = spPauseIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::PhotoModeEnable)]       = pmEnableIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::PhotoModeButton)]       = pmButtonIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::PhotoModeCaptureScale)] = pmScaleIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::PhotoModeCropToGuide)]  = pmCropIface;
     ReleaseSRWLockExclusive(&g_uiLock);
 
     // Insert custom rows immediately before reset_to_default
@@ -3116,29 +3427,18 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
             break;
         }
     }
-    const fb::LinkConnection impulseMenuLink{
-        reinterpret_cast<fb::DataContainer*>(subMenuObj),
-        static_cast<fb::DataContainer*>(impulseRef),
-        kLink_MenuItems,
-        0,
+    const fb::LinkConnection customMenuLinks[] = {
+        {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(impulseRef),   kLink_MenuItems, 0},
+        {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(skipIntroRef), kLink_MenuItems, 0},
+        {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(spPauseRef),   kLink_MenuItems, 0},
+        {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(pmEnableRef),  kLink_MenuItems, 0},
+        {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(pmButtonRef),  kLink_MenuItems, 0},
+        {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(pmScaleRef),   kLink_MenuItems, 0},
+        {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(pmCropRef),    kLink_MenuItems, 0},
     };
-    const fb::LinkConnection skipMenuLink{
-        reinterpret_cast<fb::DataContainer*>(subMenuObj),
-        static_cast<fb::DataContainer*>(skipIntroRef),
-        kLink_MenuItems,
-        0,
-    };
-    const fb::LinkConnection spPauseMenuLink{
-        reinterpret_cast<fb::DataContainer*>(subMenuObj),
-        static_cast<fb::DataContainer*>(spPauseRef),
-        kLink_MenuItems,
-        0,
-    };
-    insertPos = menuItemLinks.insert(insertPos, spPauseMenuLink);
-    insertPos = menuItemLinks.insert(insertPos, skipMenuLink);
-    menuItemLinks.insert(insertPos, impulseMenuLink);
+    menuItemLinks.insert(insertPos, std::begin(customMenuLinks), std::end(customMenuLinks));
 
-    // Repack OffsetY = 4.0f + 72.0f * i across all 9 Gameplay rows (== VisibleButtonCount = 9)
+    // Repack OffsetY = 4.0f + 72.0f * i across all Gameplay rows (scrollable > 9 rows)
     for (size_t i = 0; i < menuItemLinks.size(); ++i) {
         if (menuItemLinks[i].target) {
             const float offsetY = 4.0f + 72.0f * static_cast<float>(i);
@@ -3164,6 +3464,30 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         kLink_Interface,
         0,
     });
+    otherLinks.push_back(fb::LinkConnection{
+        static_cast<fb::DataContainer*>(pmEnableRef),
+        static_cast<fb::DataContainer*>(pmEnableIface),
+        kLink_Interface,
+        0,
+    });
+    otherLinks.push_back(fb::LinkConnection{
+        static_cast<fb::DataContainer*>(pmButtonRef),
+        static_cast<fb::DataContainer*>(pmButtonIface),
+        kLink_Interface,
+        0,
+    });
+    otherLinks.push_back(fb::LinkConnection{
+        static_cast<fb::DataContainer*>(pmScaleRef),
+        static_cast<fb::DataContainer*>(pmScaleIface),
+        kLink_Interface,
+        0,
+    });
+    otherLinks.push_back(fb::LinkConnection{
+        static_cast<fb::DataContainer*>(pmCropRef),
+        static_cast<fb::DataContainer*>(pmCropIface),
+        kLink_Interface,
+        0,
+    });
 
     std::vector<fb::LinkConnection> newLinks;
     newLinks.reserve(menuItemLinks.size() + otherLinks.size());
@@ -3174,11 +3498,19 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
     newElems.push_back(impulseRef);
     newElems.push_back(skipIntroRef);
     newElems.push_back(spPauseRef);
+    newElems.push_back(pmEnableRef);
+    newElems.push_back(pmButtonRef);
+    newElems.push_back(pmScaleRef);
+    newElems.push_back(pmCropRef);
 
     std::vector<void*> newComps(comps, comps + compCount);
     newComps.push_back(impulseIface);
     newComps.push_back(skipIntroIface);
     newComps.push_back(spPauseIface);
+    newComps.push_back(pmEnableIface);
+    newComps.push_back(pmButtonIface);
+    newComps.push_back(pmScaleIface);
+    newComps.push_back(pmCropIface);
 
     std::vector<fb::PropertyConnection> newProps;
     newProps.reserve(propCount + menuItemLinks.size() * 2);
@@ -3205,7 +3537,7 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
     WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, AllocFbArray(newLinks.data(), newLinks.size()));
     WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, AllocFbArray(newProps.data(), newProps.size()));
 
-    log::Info("SettingsMenuMod: added Impulse Triggers, Skip Intro & Pause in Single-Player to GAME settings (%zu rows).", menuItemLinks.size());
+    log::Info("SettingsMenuMod: added RU Gameplay & Photo Mode rows to GAME settings (%zu rows).", menuItemLinks.size());
 }
 
 // ============================================================================
@@ -4416,6 +4748,180 @@ void PatchSubMenuExtraContainerWidget(uintptr_t bpAddr) {
 }
 
 // ============================================================================
+// 5. Patch Driving Pause Menu (UI/Menu/MenuDrivingWidget) - PHOTO MODE Tab
+// ============================================================================
+
+void* BuildPhotoModeEmptySubMenuBlueprint(const void* templateBp) noexcept {
+    void* clonedBp = nullptr;
+    if (templateBp) {
+        clonedBp = CloneDataContainer(templateBp, 0x48);
+    } else {
+        clonedBp = AllocPermanentAligned(0x48, 16);
+        if (clonedBp) {
+            uintptr_t bpVft = fb_patch::FindVtableForClass("UIWidgetBlueprint");
+            if (bpVft == 0) {
+                bpVft = kVtableUIWidgetBlueprint;
+            }
+            *reinterpret_cast<uintptr_t*>(clonedBp) = bpVft;
+            PinDataContainerRefCount(clonedBp);
+        }
+    }
+    void* subMenuData = AllocPermanentAligned(0xF0, 16);
+    if (!clonedBp || !subMenuData) {
+        return nullptr;
+    }
+
+    uintptr_t emptyVft = fb_patch::FindVtableForClass("UISubMenuEmptyWidgetEntityData");
+    if (emptyVft == 0) {
+        emptyVft = kVtableSubMenuEmptyData;
+    }
+    const auto subAddr = reinterpret_cast<uintptr_t>(subMenuData);
+    *reinterpret_cast<uintptr_t*>(subAddr + 0x00) = emptyVft;
+    PinDataContainerRefCount(subMenuData);
+    *reinterpret_cast<uint32_t*>(subAddr + 0x10) = 0x02000000U; // Flags
+    // UIWidgetEntityData
+    *reinterpret_cast<float*>(subAddr + 0x18) = 1920.0f;
+    *reinterpret_cast<float*>(subAddr + 0x1C) = 1080.0f;
+    *reinterpret_cast<void**>(subAddr + 0x20) = nullptr; // Layers
+    *reinterpret_cast<void**>(subAddr + 0x28) = nullptr; // TextureMappings
+    *reinterpret_cast<void**>(subAddr + 0x30) = nullptr; // Components
+    *reinterpret_cast<const char**>(subAddr + 0x48) = "";
+    *reinterpret_cast<const char**>(subAddr + 0x50) = "";
+    *reinterpret_cast<uint8_t*>(subAddr + 0x60) = 0; // Visible = false (launches Photo Mode immediately)
+    // RaceUIWidgetEntityData
+    *reinterpret_cast<float*>(subAddr + 0x68) = 1.0f; // WidgetAlpha
+    *reinterpret_cast<float*>(subAddr + 0x70) = 1.0f; // WidgetTint.x
+    *reinterpret_cast<float*>(subAddr + 0x74) = 1.0f; // WidgetTint.y
+    *reinterpret_cast<float*>(subAddr + 0x78) = 1.0f; // WidgetTint.z
+    *reinterpret_cast<float*>(subAddr + 0xA0) = 1.0f; // WidgetScale.x
+    *reinterpret_cast<float*>(subAddr + 0xA4) = 1.0f; // WidgetScale.y
+    *reinterpret_cast<float*>(subAddr + 0xA8) = 1.0f; // WidgetScale.z
+    // UISubMenuWidgetEntityData
+    *reinterpret_cast<const char**>(subAddr + 0xB8) = "ID_RU_PHOTO_MODE"; // HeadingStringId
+    *reinterpret_cast<const char**>(subAddr + 0xC0) = "";                 // InfoBubbleLine1Text
+    *reinterpret_cast<const char**>(subAddr + 0xC8) = "";                 // InfoBubbleLine2Text
+    *reinterpret_cast<uint8_t*>(subAddr + 0xD0) = 1;                      // UseInstantReturnToParent
+    *reinterpret_cast<uint8_t*>(subAddr + 0xD1) = 0;                      // InfoBubbleVisible
+    *reinterpret_cast<uint8_t*>(subAddr + 0xD2) = 0;                      // InfoBubbleButtonsVisible
+    *reinterpret_cast<uint8_t*>(subAddr + 0xD3) = 1;                      // Available
+    // UISubMenuEmptyWidgetEntityData
+    *reinterpret_cast<uint8_t*>(subAddr + 0xE0) = 0;                      // SucceedOnPrimaryInput
+
+    const auto bpAddr = reinterpret_cast<uintptr_t>(clonedBp);
+    *reinterpret_cast<const char**>(bpAddr + 0x10) = "UI/Menu/PhotoMode/SubMenuPhotoModeWidget";
+    *reinterpret_cast<void**>(bpAddr + 0x18) = nullptr; // PropertyConnections
+    *reinterpret_cast<void**>(bpAddr + 0x20) = nullptr; // LinkConnections
+    *reinterpret_cast<void**>(bpAddr + 0x28) = nullptr; // Interface
+    *reinterpret_cast<void**>(bpAddr + 0x38) = nullptr; // EventConnections
+    *reinterpret_cast<void**>(bpAddr + 0x40) = subMenuData;
+
+    g_photoModeSubMenuData.store(subMenuData, std::memory_order_release);
+    return clonedBp;
+}
+
+void PatchMenuDrivingWidget(uintptr_t bpAddr) {
+    uintptr_t rootObj = 0;
+    if (!SafeReadPtr(bpAddr + 0x40, rootObj) || !IsPlausibleAddr(rootObj)) {
+        return;
+    }
+
+    // Verify Driving Pause Menu (IsInGarage == 0)
+    uint8_t isInGarage = 1;
+    if (!SafeReadU8(rootObj + 0xC0, isInGarage) || isInGarage != 0) {
+        return;
+    }
+
+    void* const* layers = nullptr;
+    const size_t layerCount = ReadFbArraySpan<void*>(rootObj + 0x20, layers);
+    const fb::LinkConnection* origLinks = nullptr;
+    const size_t linkCount = ReadFbArraySpan<fb::LinkConnection>(bpAddr + 0x20, origLinks);
+    if (layerCount == 0 || !layers || linkCount == 0 || !origLinks) {
+        return;
+    }
+
+    // Collect existing SubMenus links (must keep map at index 0, profile at 1, settings at 2)
+    const void* templateSubMenuRef = nullptr;
+    size_t lastSubMenuLinkIdx = 0;
+    size_t subMenuCount = 0;
+    for (size_t i = 0; i < linkCount; ++i) {
+        const auto& lc = origLinks[i];
+        if (lc.source == reinterpret_cast<const void*>(rootObj) &&
+            lc.sourceFieldId == kLink_SubMenus && lc.target != nullptr) {
+            const char* instName = nullptr;
+            if (SafeReadCStr(reinterpret_cast<uintptr_t>(lc.target) + 0x100, instName) &&
+                instName && std::strcmp(instName, "photo_mode") == 0) {
+                return; // Already patched
+            }
+            templateSubMenuRef = lc.target; // Ends up pointing to "settings" (index 2)
+            lastSubMenuLinkIdx = i;
+            ++subMenuCount;
+        }
+    }
+    if (subMenuCount == 0 || !templateSubMenuRef) {
+        return;
+    }
+
+    // Find the Layout layer containing templateSubMenuRef
+    uintptr_t layoutLayerAddr = 0;
+    void* const* layerElems = nullptr;
+    size_t elemCount = 0;
+    for (size_t li = 0; li < layerCount; ++li) {
+        if (!layers[li]) {
+            continue;
+        }
+        void* const* elems = nullptr;
+        const size_t cnt = ReadFbArraySpan<void*>(reinterpret_cast<uintptr_t>(layers[li]) + 0x20, elems);
+        for (size_t ei = 0; ei < cnt; ++ei) {
+            if (elems[ei] == templateSubMenuRef) {
+                layoutLayerAddr = reinterpret_cast<uintptr_t>(layers[li]);
+                layerElems = elems;
+                elemCount = cnt;
+                break;
+            }
+        }
+        if (layoutLayerAddr != 0) {
+            break;
+        }
+    }
+    if (layoutLayerAddr == 0 || !layerElems || elemCount == 0) {
+        return;
+    }
+
+    uintptr_t templateBp = 0;
+    (void)SafeReadPtr(reinterpret_cast<uintptr_t>(templateSubMenuRef) + 0x18, templateBp);
+
+    void* photoModeBp = BuildPhotoModeEmptySubMenuBlueprint(
+        IsPlausibleAddr(templateBp) ? reinterpret_cast<const void*>(templateBp) : nullptr);
+    void* photoModeRef = CloneWidgetRef(templateSubMenuRef, "photo_mode", photoModeBp);
+    if (!photoModeBp || !photoModeRef) {
+        return;
+    }
+
+    std::vector<void*> newElems(layerElems, layerElems + elemCount);
+    newElems.push_back(photoModeRef);
+
+    // Append photo_mode SubMenus link immediately after the last existing SubMenus link (index 3)
+    std::vector<fb::LinkConnection> newLinks;
+    newLinks.reserve(linkCount + 1);
+    for (size_t i = 0; i < linkCount; ++i) {
+        newLinks.push_back(origLinks[i]);
+        if (i == lastSubMenuLinkIdx) {
+            newLinks.push_back(fb::LinkConnection{
+                reinterpret_cast<fb::DataContainer*>(rootObj),
+                static_cast<fb::DataContainer*>(photoModeRef),
+                kLink_SubMenus,
+                0,
+            });
+        }
+    }
+
+    WriteFieldSafe<void**>(layoutLayerAddr + 0x20, AllocFbArray(newElems.data(), newElems.size()));
+    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, AllocFbArray(newLinks.data(), newLinks.size()));
+
+    log::Info("SettingsMenuMod: added PHOTO MODE tab (index %zu) to MenuDrivingWidget.", subMenuCount);
+}
+
+// ============================================================================
 // Blueprint Dispatch & Container Pre-Walk
 // ============================================================================
 
@@ -4511,15 +5017,16 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
         return;
     }
 
-    const bool isContainer = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsContainerWidget");
-    const bool isHub       = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsWidget");
-    const bool isGameplay  = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsGameplayWidget");
-    const bool isDisplay   = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsDisplayWidget");
-    const bool isAudio     = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsAudioWidget");
-    const bool isExtra     = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuExtraWidget");
-    const bool isExtraCont = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuExtraContainerWidget");
+    const bool isContainer    = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsContainerWidget");
+    const bool isHub          = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsWidget");
+    const bool isGameplay     = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsGameplayWidget");
+    const bool isDisplay      = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsDisplayWidget");
+    const bool isAudio        = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsAudioWidget");
+    const bool isExtra        = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuExtraWidget");
+    const bool isExtraCont    = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuExtraContainerWidget");
+    const bool isMenuDriving  = MatchSuffixIgnoreCase(name, "UI/Menu/MenuDrivingWidget");
 
-    if (!isContainer && !isHub && !isGameplay && !isDisplay && !isAudio && !isExtra && !isExtraCont) {
+    if (!isContainer && !isHub && !isGameplay && !isDisplay && !isAudio && !isExtra && !isExtraCont && !isMenuDriving) {
         return;
     }
 
@@ -4559,6 +5066,8 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
         PatchSubMenuExtraWidget(bpAddr);
     } else if (isExtraCont) {
         PatchSubMenuExtraContainerWidget(bpAddr);
+    } else if (isMenuDriving) {
+        PatchMenuDrivingWidget(bpAddr);
     }
 
     uintptr_t postLinks = 0;
@@ -4687,11 +5196,18 @@ void InstallSettingsMenuMod() {
     hooked += TryInstallInlineHook(
         kAddrUpdateMasterPatchParams, &Hooked_UpdateMasterPatchParams, g_updateMasterPatchHook,
         "RaceAudio::updateMasterPatchParams", kPrologUpdateMasterPatchParams) ? 1 : 0;
+    hooked += TryInstallInlineHook(
+        kAddrMenuRootSetActiveSubMenu, &Hooked_MenuRootSetActiveSubMenu, g_menuRootSetActiveSubMenuHook,
+        "MenuRootWidget::setActiveSubMenu", kPrologMenuRootSetActiveSubMenu) ? 1 : 0;
 
     fb_patch::RegisterPreInstantiateCallback(&OnPreInstantiateBlueprint);
     fb_patch::InstallBlueprintPatcher();
 
-    log::Info("SettingsMenuMod active (%zu/18 inline UI/Audio hooks + pre-EntityBus blueprint patcher).", hooked);
+    log::Info("SettingsMenuMod active (%zu/19 inline UI/Audio hooks + pre-EntityBus blueprint patcher).", hooked);
+}
+
+void SetLaunchPhotoModeFromMenuCallback(LaunchPhotoModeCallback callback) noexcept {
+    g_launchPhotoModeCallback.store(callback, std::memory_order_release);
 }
 
 } // namespace ru::ui
