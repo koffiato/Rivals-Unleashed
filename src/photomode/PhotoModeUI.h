@@ -66,8 +66,8 @@ struct PhotoModeUiViewModel {
     int   activePrimeIndex    = 4;     // 0..10: 14, 18, 24, 28, 35, 50, 55, 85, 105, 135, 200 mm
     float focalLengthMm       = 35.0f;
     float rollDegrees         = 0.0f;
-    bool  dofEnabled          = false;
-    float fStop               = 2.8f;  // <= 0.0f displays OFF
+    bool  dofEnabled          = true;  // Physical camera DoF is always active (f/1.4 .. f/22)
+    float fStop               = 5.6f;  // Active aperture f-number (default f/5.6)
     bool  autoFocus           = true;
     float focusDistanceMeters = 4.2f;
     float exposureEv          = 0.0f;
@@ -93,6 +93,9 @@ void SyncPhotoModeUI(const PhotoModeUiViewModel& vm) noexcept;
 // Displays a timed native Frostbite toast banner (e.g. "SNAPSHOT SAVED — 3840x2160 PNG").
 // Also renders cleanly during normal driving for Quick Snapshot feedback.
 void ShowPhotoModeToast(const char* text, float seconds = 2.5f) noexcept;
+
+// Triggers a crisp camera-shutter white flash decay animation on the native Frostbite UI layer.
+void TriggerPhotoModeShutterFlash() noexcept;
 
 // Registers the callback invoked when the player selects the PHOTO MODE tab in the Driving Pause Menu.
 void SetLaunchFromMenuCallback(void (*callback)()) noexcept;
