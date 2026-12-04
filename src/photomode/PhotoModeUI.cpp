@@ -323,18 +323,27 @@ void* CloneDataContainer(const void* src, size_t byteSize) noexcept {
     return dst;
 }
 
+// Frostbite 3 fb::Array<T> / fb::RefArray<T> NEVER allows nullptr: every empty array MUST
+// point to a 16B-aligned buffer whose preceding int32_t ([-1]) == 0 (matching NFS14.exe's
+// global empty sentinel at 0x141CA6E18).
+void* GetEmptyFbArray() noexcept {
+    alignas(16) static uint8_t s_emptyArrayBuf[32]{};
+    return s_emptyArrayBuf + 16;
+}
+
 template <typename T>
 T* AllocFbArray(const T* items, size_t count) noexcept {
-    const size_t totalBytes = 16 + std::max<size_t>(count, 1) * sizeof(T);
+    if (count == 0 || items == nullptr) {
+        return static_cast<T*>(GetEmptyFbArray());
+    }
+    const size_t totalBytes = 16 + count * sizeof(T);
     auto* raw = static_cast<uint8_t*>(AllocPermanentAligned(totalBytes, 16));
     if (!raw) {
-        return nullptr;
+        return static_cast<T*>(GetEmptyFbArray());
     }
     auto* firstElem = reinterpret_cast<T*>(raw + 16);
     reinterpret_cast<int32_t*>(firstElem)[-1] = static_cast<int32_t>(count);
-    if (count > 0 && items != nullptr) {
-        std::memcpy(firstElem, items, count * sizeof(T));
-    }
+    std::memcpy(firstElem, items, count * sizeof(T));
     return firstElem;
 }
 
@@ -855,14 +864,14 @@ void* CreateLayerData(const char* layerName, const std::vector<void*>& elems) no
     *reinterpret_cast<uintptr_t*>(addr + 0x00)   = vft;
     PinDataContainerRefCount(layer);
     *reinterpret_cast<uint32_t*>(addr + 0x10)    = 0x02000000U;
-    *reinterpret_cast<const char**>(addr + 0x18) = layerName;
-    *reinterpret_cast<void***>(addr + 0x20)      = elems.empty() ? nullptr : AllocFbArray(elems.data(), elems.size());
-    // UIElementInclusionSettings (+0x28): SP + MP + Win32 + SD + HD
-    *reinterpret_cast<uint8_t*>(addr + 0x30)     = 1; // IsSingleplayerLayer
-    *reinterpret_cast<uint8_t*>(addr + 0x31)     = 1; // IsMultiplayerLayer
-    *reinterpret_cast<uint8_t*>(addr + 0x32)     = 1; // IsWin32Layer
-    *reinterpret_cast<uint8_t*>(addr + 0x37)     = 1; // IsSDLayer
-    *reinterpret_cast<uint8_t*>(addr + 0x38)     = 1; // IsHDLayer
+    *reinterpret_cast<const char**>(addr + 0x18) = layerName ? layerName : "";
+    *reinterpret_cast<void***>(addr + 0x20)      =
+        elems.empty() ? static_cast<void**>(GetEmptyFbArray()) : AllocFbArray(elems.data(), elems.size());
+    // UIElementInclusionSettings (+0x28): CustomInclusionCritera MUST be valid empty fb::Array, not nullptr
+    *reinterpret_cast<void**>(addr + 0x28)       = GetEmptyFbArray();
+    *reinterpret_cast<uint32_t*>(addr + 0x30)    = 0x01010101U; // SP, MP, Win32, Xenon
+    *reinterpret_cast<uint32_t*>(addr + 0x34)    = 0x01010101U; // Ps3, Gen4a, Gen4b, SD
+    *reinterpret_cast<uint8_t*>(addr + 0x38)     = 1;           // HD
     *reinterpret_cast<const char**>(addr + 0x50) = "";
     *reinterpret_cast<const char**>(addr + 0x58) = "";
     *reinterpret_cast<uint8_t*>(addr + 0x60)     = 1; // Visible
@@ -1075,10 +1084,11 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     *reinterpret_cast<float*>(wAddr + 0x18)       = 1920.0f;
     *reinterpret_cast<float*>(wAddr + 0x1C)       = 1080.0f;
     *reinterpret_cast<void***>(wAddr + 0x20)      = AllocFbArray(allLayers, 5);
-    *reinterpret_cast<void**>(wAddr + 0x28)       = res.textureMappingsArr;
-    *reinterpret_cast<void**>(wAddr + 0x30)       = nullptr; // Components
+    *reinterpret_cast<void**>(wAddr + 0x28)       = res.textureMappingsArr ? res.textureMappingsArr : GetEmptyFbArray();
+    *reinterpret_cast<void**>(wAddr + 0x30)       = GetEmptyFbArray(); // Components
     *reinterpret_cast<const char**>(wAddr + 0x48) = "";
     *reinterpret_cast<const char**>(wAddr + 0x50) = "";
+    *reinterpret_cast<void**>(wAddr + 0x58)       = GetEmptyFbArray(); // InputEvents
     *reinterpret_cast<uint8_t*>(wAddr + 0x60)     = 1;    // Visible
     *reinterpret_cast<float*>(wAddr + 0x68)       = 1.0f; // WidgetAlpha
     *reinterpret_cast<float*>(wAddr + 0x70)       = 1.0f; // WidgetTint
@@ -1092,6 +1102,10 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     *reinterpret_cast<uintptr_t*>(bAddr + 0x00)   = bpVft;
     PinDataContainerRefCount(rootBp);
     *reinterpret_cast<const char**>(bAddr + 0x10) = kPhotoModeBlueprintName;
+    *reinterpret_cast<void**>(bAddr + 0x18)       = GetEmptyFbArray(); // PropertyConnections
+    *reinterpret_cast<void**>(bAddr + 0x20)       = GetEmptyFbArray(); // LinkConnections
+    *reinterpret_cast<void**>(bAddr + 0x28)       = nullptr;           // Interface
+    *reinterpret_cast<void**>(bAddr + 0x38)       = GetEmptyFbArray(); // EventConnections
     *reinterpret_cast<void**>(bAddr + 0x40)       = rootWidget;
 
     g_layout.rootWidgetData = rootWidget;
@@ -1733,16 +1747,18 @@ void PatchDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
     *reinterpret_cast<int32_t*>(psAddr + 0x9C)  = kProjDefault;    // ProjectionMode = Default (2D)
     *reinterpret_cast<int32_t*>(psAddr + 0xA0)  = kPassAboveFlash; // RenderPass = AboveFlash
     *reinterpret_cast<int32_t*>(psAddr + 0xA8)  = 0;               // RenderToRootView = 0
-    // Clear dynamic property/event lists so PhotoModeScreenData doesn't depend on HUD schematics
-    *reinterpret_cast<void**>(psAddr + 0xB0)    = nullptr;
-    *reinterpret_cast<void**>(psAddr + 0xB8)    = nullptr;
-    *reinterpret_cast<void**>(psAddr + 0xC0)    = nullptr;
-    *reinterpret_cast<void**>(psAddr + 0xC8)    = nullptr;
-    *reinterpret_cast<void**>(psAddr + 0xD0)    = nullptr;
-    *reinterpret_cast<void**>(psAddr + 0xD8)    = nullptr;
-    *reinterpret_cast<void**>(psAddr + 0xE0)    = nullptr;
-    *reinterpret_cast<void**>(psAddr + 0xE8)    = nullptr;
-    *reinterpret_cast<void**>(psAddr + 0xF0)    = nullptr;
+    // Clear dynamic property/event lists using valid empty fb::Array sentinel (NEVER nullptr!
+    // ClientUIScreenRenderEntity::initMembers 0x14038A1E8 & property helpers read [ptr - 4] unguarded).
+    void* const emptyArr = GetEmptyFbArray();
+    *reinterpret_cast<void**>(psAddr + 0xB0)    = emptyArr; // InputEvents
+    *reinterpret_cast<void**>(psAddr + 0xB8)    = emptyArr; // OutputEvents
+    *reinterpret_cast<void**>(psAddr + 0xC0)    = emptyArr; // InputFloatProperties
+    *reinterpret_cast<void**>(psAddr + 0xC8)    = emptyArr; // InputIntProperties
+    *reinterpret_cast<void**>(psAddr + 0xD0)    = emptyArr; // InputBoolProperties
+    *reinterpret_cast<void**>(psAddr + 0xD8)    = emptyArr; // InputStringProperties
+    *reinterpret_cast<void**>(psAddr + 0xE0)    = emptyArr; // InputTransformProperties
+    *reinterpret_cast<void**>(psAddr + 0xE8)    = emptyArr; // InputVec3Properties
+    *reinterpret_cast<void**>(psAddr + 0xF0)    = emptyArr; // InputVec4Properties
 
     // Append photoScreenData to PrefabBlueprint::Objects (+0x40)
     std::vector<void*> newObjects(origObjects, origObjects + objCount);

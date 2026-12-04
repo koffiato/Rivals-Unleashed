@@ -638,19 +638,27 @@ void* CloneDataContainer(const void* src, size_t byteSize) noexcept {
 }
 
 // Frostbite fb::Array<T> stores `int32_t size` at `((int32_t*)m_firstElement)[-1]`.
+// Frostbite 3 fb::Array<T> / fb::RefArray<T> NEVER allows nullptr: every empty array MUST
+// point to a 16B-aligned buffer whose preceding int32_t ([-1]) == 0 (matching NFS14.exe 0x141CA6E18).
+void* GetEmptyFbArray() noexcept {
+    alignas(16) static uint8_t s_emptyArrayBuf[32]{};
+    return s_emptyArrayBuf + 16;
+}
+
 // Allocate with a 16-byte prefix so `m_firstElement` is 16-byte aligned and `[-1]` holds count.
 template <typename T>
 T* AllocFbArray(const T* items, size_t count) noexcept {
-    const size_t totalBytes = 16 + std::max<size_t>(count, 1) * sizeof(T);
+    if (count == 0 || items == nullptr) {
+        return static_cast<T*>(GetEmptyFbArray());
+    }
+    const size_t totalBytes = 16 + count * sizeof(T);
     auto* raw = static_cast<uint8_t*>(AllocPermanentAligned(totalBytes, 16));
     if (!raw) {
-        return nullptr;
+        return static_cast<T*>(GetEmptyFbArray());
     }
     auto* firstElem = reinterpret_cast<T*>(raw + 16);
     reinterpret_cast<int32_t*>(firstElem)[-1] = static_cast<int32_t>(count);
-    if (count > 0 && items != nullptr) {
-        std::memcpy(firstElem, items, count * sizeof(T));
-    }
+    std::memcpy(firstElem, items, count * sizeof(T));
     return firstElem;
 }
 
@@ -2796,7 +2804,7 @@ void* CloneWidgetRef(const void* templateWidgetRef, const char* instanceName, vo
     *reinterpret_cast<uint8_t*>(addr + 0x74) = 0; // Excluded = false
     *reinterpret_cast<const char**>(addr + 0x100) = instanceName;
     *reinterpret_cast<uint32_t*>(addr + 0x108) = Fnv1Hash32(instanceName);
-    *reinterpret_cast<void**>(addr + 0x110) = nullptr; // CustomInclusionCritera = empty
+    *reinterpret_cast<void**>(addr + 0x110) = GetEmptyFbArray(); // CustomInclusionCritera = empty fb::Array (NEVER nullptr)
     *reinterpret_cast<uint8_t*>(addr + 0x118) = 1; // IsSingleplayerLayer = true
     *reinterpret_cast<uint8_t*>(addr + 0x119) = 1; // IsMultiplayerLayer = true
     *reinterpret_cast<uint8_t*>(addr + 0x11A) = 1; // IsWin32Layer = true
@@ -4779,14 +4787,16 @@ void* BuildPhotoModeEmptySubMenuBlueprint(const void* templateBp) noexcept {
     *reinterpret_cast<uintptr_t*>(subAddr + 0x00) = emptyVft;
     PinDataContainerRefCount(subMenuData);
     *reinterpret_cast<uint32_t*>(subAddr + 0x10) = 0x02000000U; // Flags
-    // UIWidgetEntityData
+    // UIWidgetEntityData (all fb::Array fields MUST use valid empty sentinel, NEVER nullptr)
+    void* const emptyArr = GetEmptyFbArray();
     *reinterpret_cast<float*>(subAddr + 0x18) = 1920.0f;
     *reinterpret_cast<float*>(subAddr + 0x1C) = 1080.0f;
-    *reinterpret_cast<void**>(subAddr + 0x20) = nullptr; // Layers
-    *reinterpret_cast<void**>(subAddr + 0x28) = nullptr; // TextureMappings
-    *reinterpret_cast<void**>(subAddr + 0x30) = nullptr; // Components
+    *reinterpret_cast<void**>(subAddr + 0x20) = emptyArr; // Layers
+    *reinterpret_cast<void**>(subAddr + 0x28) = emptyArr; // TextureMappings
+    *reinterpret_cast<void**>(subAddr + 0x30) = emptyArr; // Components
     *reinterpret_cast<const char**>(subAddr + 0x48) = "";
     *reinterpret_cast<const char**>(subAddr + 0x50) = "";
+    *reinterpret_cast<void**>(subAddr + 0x58) = emptyArr; // InputEvents
     *reinterpret_cast<uint8_t*>(subAddr + 0x60) = 0; // Visible = false (launches Photo Mode immediately)
     // RaceUIWidgetEntityData
     *reinterpret_cast<float*>(subAddr + 0x68) = 1.0f; // WidgetAlpha
@@ -4797,6 +4807,8 @@ void* BuildPhotoModeEmptySubMenuBlueprint(const void* templateBp) noexcept {
     *reinterpret_cast<float*>(subAddr + 0xA4) = 1.0f; // WidgetScale.y
     *reinterpret_cast<float*>(subAddr + 0xA8) = 1.0f; // WidgetScale.z
     // UISubMenuWidgetEntityData
+    *reinterpret_cast<int32_t*>(subAddr + 0xB0) = 1;                      // SelectNextAction
+    *reinterpret_cast<int32_t*>(subAddr + 0xB4) = 0;                      // SelectPreviousAction
     *reinterpret_cast<const char**>(subAddr + 0xB8) = "ID_RU_PHOTO_MODE"; // HeadingStringId
     *reinterpret_cast<const char**>(subAddr + 0xC0) = "";                 // InfoBubbleLine1Text
     *reinterpret_cast<const char**>(subAddr + 0xC8) = "";                 // InfoBubbleLine2Text
@@ -4809,10 +4821,10 @@ void* BuildPhotoModeEmptySubMenuBlueprint(const void* templateBp) noexcept {
 
     const auto bpAddr = reinterpret_cast<uintptr_t>(clonedBp);
     *reinterpret_cast<const char**>(bpAddr + 0x10) = "UI/Menu/PhotoMode/SubMenuPhotoModeWidget";
-    *reinterpret_cast<void**>(bpAddr + 0x18) = nullptr; // PropertyConnections
-    *reinterpret_cast<void**>(bpAddr + 0x20) = nullptr; // LinkConnections
-    *reinterpret_cast<void**>(bpAddr + 0x28) = nullptr; // Interface
-    *reinterpret_cast<void**>(bpAddr + 0x38) = nullptr; // EventConnections
+    *reinterpret_cast<void**>(bpAddr + 0x18) = emptyArr; // PropertyConnections
+    *reinterpret_cast<void**>(bpAddr + 0x20) = emptyArr; // LinkConnections
+    *reinterpret_cast<void**>(bpAddr + 0x28) = nullptr;  // Interface
+    *reinterpret_cast<void**>(bpAddr + 0x38) = emptyArr; // EventConnections
     *reinterpret_cast<void**>(bpAddr + 0x40) = subMenuData;
 
     g_photoModeSubMenuData.store(subMenuData, std::memory_order_release);
