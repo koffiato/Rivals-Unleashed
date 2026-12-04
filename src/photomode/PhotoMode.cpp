@@ -1721,11 +1721,11 @@ bool OnCameraPostFrameUpdate(
                               PadPressedEdge(padBtns, g_prevPadButtons, kXInputB);
         // Bottom Prompt Bar parity:
         //   KB:  SPACE = Snapshot, TAB = Effects, V = Hide UI, P = Pause, C/F = Orbit/Free, ESC = Exit
-        //   Pad: A = Snapshot (or Action row), Y = Effects, X = Hide UI, START = Pause, RS = Orbit/Free, B = Exit
+        //   Pad: A = Snapshot (or Action row), X = Effects, Y = Hide UI, START = Pause, RS = Orbit/Free, B = Exit
         uiIn.toggleDrawer   = KeyPressedEdge(keys, g_prevKeys, kDikTab) ||
-                              PadPressedEdge(padBtns, g_prevPadButtons, kXInputY);
-        uiIn.toggleUi       = KeyPressedEdge(keys, g_prevKeys, kDikV) ||
                               PadPressedEdge(padBtns, g_prevPadButtons, kXInputX);
+        uiIn.toggleUi       = KeyPressedEdge(keys, g_prevKeys, kDikV) ||
+                              PadPressedEdge(padBtns, g_prevPadButtons, kXInputY);
         uiIn.togglePause    = KeyPressedEdge(keys, g_prevKeys, kDikP) ||
                               PadPressedEdge(padBtns, g_prevPadButtons, kXInputStart);
         const bool rsToggleCam = (padTrigMask == kXInputRightThumb)

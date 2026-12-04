@@ -137,7 +137,7 @@ void ExtractYawPitchRollFromFrostbiteTransform(
     const fb::Vec3 worldUp(0.0f, 1.0f, 0.0f);
     const fb::Vec3 right0 = NormalizeVec3(CrossVec3(lookDir, worldUp), fb::Vec3(1.0f, 0.0f, 0.0f));
     const fb::Vec3 up0    = NormalizeVec3(CrossVec3(right0, lookDir), worldUp);
-    const float rollRad   = std::atan2(DotVec3(t.left, up0), DotVec3(t.left, right0));
+    const float rollRad   = std::atan2(-DotVec3(t.left, up0), DotVec3(t.left, right0));
     outRollDeg            = fb::clamp(rollRad * kRad2Deg, -PhotoModeCamera::kMaxRollDegrees, PhotoModeCamera::kMaxRollDegrees);
 }
 
@@ -348,8 +348,8 @@ fb::LinearTransform PhotoModeCamera::BuildFrostbiteCameraTransform(
 
     const float c = std::cos(rollRad);
     const float s = std::sin(rollRad);
-    const fb::Vec3 right = right0 * c + up0 * s;
-    const fb::Vec3 up    = up0 * c - right0 * s;
+    const fb::Vec3 right = right0 * c - up0 * s;
+    const fb::Vec3 up    = up0 * c + right0 * s;
     const fb::Vec3 back(-lookDir.x, -lookDir.y, -lookDir.z);
 
     // Verified Frostbite RH camera basis: row0 = +Right, row1 = +Up, row2 = +Back (-LookDir), row3 = Position.
