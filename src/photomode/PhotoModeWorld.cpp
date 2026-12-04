@@ -60,9 +60,10 @@ constexpr uintptr_t kVtClientAntAnimatableComp    = 0x1414362E0ULL; // MeshModel
 constexpr uintptr_t kVtClientMeshComp             = 0x141456E00ULL; // MeshModel* at +0x38
 constexpr uintptr_t kVtClientTrackComp            = 0x141457500ULL; // Subclass of ClientMeshComponent (+0x38)
 constexpr uintptr_t kVtClientWeaponComp           = 0x141457DD0ULL; // MeshModel* at +0xD8
-constexpr uintptr_t kVtClientDynamicModelEntity   = 0x141428EE0ULL; // MeshModel* at +0xA0
-constexpr uintptr_t kVtClientStaticModelEntity    = 0x141429250ULL; // MeshModel* at +0x830
-constexpr uintptr_t kVtClientBangerEntity         = 0x14144CE30ULL; // MeshModel* at +0x1B0
+constexpr uintptr_t kVtClientDynamicModelEntity   = 0x141428EE0ULL; // MeshModel* at +0xA0 (verified @ 0x1402713AC)
+constexpr uintptr_t kVtClientStaticModelEntity    = 0x141429250ULL; // sizeof=0x180, MeshModel* at +0xE0 (verified @ 0x140271470 / 0x140270EA4)
+constexpr uintptr_t kVtClientLadderEntity         = 0x1414294A0ULL; // Subclass of ClientStaticModelEntity (MeshModel* at +0xE0)
+constexpr uintptr_t kVtClientBangerEntity         = 0x14144CE30ULL; // MeshModel* at +0x1B0 (verified @ 0x140324FCD)
 
 // Callable native Frostbite helpers (100% verified in world_cam_re.md):
 // CRITICAL ABI: EntityIterator::first takes (TypeInfo* rcx, EntityWorld* rdx)!
@@ -178,9 +179,9 @@ constexpr size_t kOffAntAnimMeshVecBegin       = 0x528ULL; // MeshModel** (Clien
 constexpr size_t kOffAntAnimMeshVecEnd         = 0x530ULL; // MeshModel** (ClientAntAnimatableComponent)
 constexpr size_t kOffMeshCompModel             = 0x038ULL; // MeshModel* (ClientMeshComponent / ClientTrackComponent)
 constexpr size_t kOffWeaponCompModel           = 0x0D8ULL; // MeshModel* (ClientWeaponComponent)
-constexpr size_t kOffDynModelEntModel          = 0x0A0ULL; // MeshModel* (ClientDynamicModelEntity)
-constexpr size_t kOffStatModelEntModel         = 0x830ULL; // MeshModel* (ClientStaticModelEntity)
-constexpr size_t kOffBangerEntModel            = 0x1B0ULL; // MeshModel* (ClientBangerEntity)
+constexpr size_t kOffDynModelEntModel          = 0x0A0ULL; // MeshModel* (ClientDynamicModelEntity, verified @ 0x1402713AC)
+constexpr size_t kOffStatModelEntModel         = 0x0E0ULL; // MeshModel* (ClientStaticModelEntity/Ladder, sizeof=0x180, verified @ 0x140271470)
+constexpr size_t kOffBangerEntModel            = 0x1B0ULL; // MeshModel* (ClientBangerEntity, verified @ 0x140324FCD)
 constexpr size_t kOffMeshModelRenderHandle     = 0x030ULL; // uint16 (0xFFFF == hidden)
 
 // ClientRaceLightComponent offsets (0x141541170, size 0x350):
@@ -1064,14 +1065,32 @@ const fb::LinearTransform* ComputeEntityRootWorldTransform(void* entity) noexcep
     return reinterpret_cast<const fb::LinearTransform*>(col + (qwordOff16 << 4));
 }
 
-int CollectDriverEntitiesFromAllCarsSeh(void* outDrivers[32]) noexcept {
+struct DriverScanStats {
+    int       vehicleCount      = 0;
+    int       driverCompCount   = 0;
+    int       driverEntityCount = 0;
+    int       hiddenMeshCount   = 0;
+    uintptr_t firstDriverVt     = 0;
+};
+
+int CollectDriverEntitiesFromAllCarsSeh(
+    void* outDrivers[32],
+    int* outVehicleCount,
+    int* outDriverCompCount) noexcept {
     void* cars[64]{};
     const int carCount = CollectRaceVehiclesSeh(cars);
+    if (outVehicleCount) {
+        *outVehicleCount = carCount;
+    }
+    int driverCompCount = 0;
     int driverCount = 0;
 
     __try {
         for (int ci = 0; ci < carCount && driverCount < 32; ++ci) {
             auto* car = static_cast<uint8_t*>(cars[ci]);
+            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(car))) {
+                continue;
+            }
             auto* col = *reinterpret_cast<uint8_t* const*>(car + kOffEntityComponentCollection);
             if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(col))) {
                 continue;
@@ -1085,6 +1104,7 @@ int CollectDriverEntitiesFromAllCarsSeh(void* outDrivers[32]) noexcept {
                 if (*reinterpret_cast<const uintptr_t*>(comp) != kVtClientAnimatedDriverComp) {
                     continue;
                 }
+                ++driverCompCount;
                 const uintptr_t weakSlot = *reinterpret_cast<const uintptr_t*>(
                     static_cast<const uint8_t*>(comp) + kOffDriverWeakEntitySlot);
                 if (!IsPlausiblePtr(weakSlot)) {
@@ -1109,10 +1129,13 @@ int CollectDriverEntitiesFromAllCarsSeh(void* outDrivers[32]) noexcept {
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    if (outDriverCompCount) {
+        *outDriverCompCount = driverCompCount;
+    }
     return driverCount;
 }
 
-void TryHideSingleMeshModel(
+void TryHideSingleMeshModelSeh(
     void* driverEntity,
     void* ownerComp,
     uintptr_t ownerVtable,
@@ -1123,63 +1146,47 @@ void TryHideSingleMeshModel(
     if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(meshModel)) || *ioCount >= kMaxHiddenDriverMeshes) {
         return;
     }
-    const uint16_t handle = *reinterpret_cast<const uint16_t*>(
-        static_cast<const uint8_t*>(meshModel) + kOffMeshModelRenderHandle);
-    if (handle == 0xFFFFu) {
-        return;
-    }
-    auto removeFromRenderer = reinterpret_cast<FnMeshModelVoid>(kAddrMeshModelRemoveFromRend);
-    removeFromRenderer(meshModel);
+    __try {
+        const uint16_t handle = *reinterpret_cast<const uint16_t*>(
+            static_cast<const uint8_t*>(meshModel) + kOffMeshModelRenderHandle);
+        if (handle == 0xFFFFu) {
+            return;
+        }
+        auto removeFromRenderer = reinterpret_cast<FnMeshModelVoid>(kAddrMeshModelRemoveFromRend);
+        removeFromRenderer(meshModel);
 
-    HiddenMeshEntry& e = outEntries[(*ioCount)++];
-    e.driverEntity = driverEntity;
-    e.ownerComp    = ownerComp;
-    e.ownerVtable  = ownerVtable;
-    e.meshModel    = meshModel;
-    e.isMeshComp   = isMeshComp;
+        HiddenMeshEntry& e = outEntries[(*ioCount)++];
+        e.driverEntity = driverEntity;
+        e.ownerComp    = ownerComp;
+        e.ownerVtable  = ownerVtable;
+        e.meshModel    = meshModel;
+        e.isMeshComp   = isMeshComp;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
 }
 
-int HideAllDriverMeshesSeh(
+void HideSingleDriverEntityMeshesSeh(
+    uint8_t* driverEnt,
+    uintptr_t* outEntVt,
     HiddenMeshEntry outEntries[kMaxHiddenDriverMeshes],
-    uintptr_t* outFirstDriverVt,
-    int* outDriverCount) noexcept {
-    void* drivers[32]{};
-    const int driverCount = CollectDriverEntitiesFromAllCarsSeh(drivers);
-    if (outDriverCount) {
-        *outDriverCount = driverCount;
+    int* ioHiddenCount) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(driverEnt)) || *ioHiddenCount >= kMaxHiddenDriverMeshes) {
+        return;
     }
-    if (outFirstDriverVt) {
-        *outFirstDriverVt = 0;
-    }
-
-    int hiddenCount = 0;
     __try {
-        for (int di = 0; di < driverCount && hiddenCount < kMaxHiddenDriverMeshes; ++di) {
-            auto* driverEnt = static_cast<uint8_t*>(drivers[di]);
-            const uintptr_t entVt = *reinterpret_cast<const uintptr_t*>(driverEnt);
-            if (di == 0 && outFirstDriverVt) {
-                *outFirstDriverVt = entVt;
-            }
+        const uintptr_t entVt = *reinterpret_cast<const uintptr_t*>(driverEnt);
+        if (outEntVt != nullptr && *outEntVt == 0) {
+            *outEntVt = entVt;
+        }
 
-            // 1. Check direct entity-owned MeshModels (ClientDynamicModelEntity / StaticModel / Banger).
-            if (entVt == kVtClientDynamicModelEntity) {
-                void* mm = *reinterpret_cast<void* const*>(driverEnt + kOffDynModelEntModel);
-                TryHideSingleMeshModel(driverEnt, nullptr, entVt, mm, 0u, outEntries, &hiddenCount);
-            } else if (entVt == kVtClientStaticModelEntity) {
-                void* mm = *reinterpret_cast<void* const*>(driverEnt + kOffStatModelEntModel);
-                TryHideSingleMeshModel(driverEnt, nullptr, entVt, mm, 0u, outEntries, &hiddenCount);
-            } else if (entVt == kVtClientBangerEntity) {
-                void* mm = *reinterpret_cast<void* const*>(driverEnt + kOffBangerEntModel);
-                TryHideSingleMeshModel(driverEnt, nullptr, entVt, mm, 0u, outEntries, &hiddenCount);
-            }
-
-            // 2. Walk driverEntity->ComponentCollection for ALL mesh-bearing components!
-            auto* col = *reinterpret_cast<uint8_t* const*>(driverEnt + kOffEntityComponentCollection);
-            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(col))) {
-                continue;
-            }
+        // 1. Walk driverEntity->ComponentCollection for ALL mesh-bearing components.
+        //    For char_driver.ebx & char_driver_harness.ebx, the root entity is ClientStaticModelEntity
+        //    (0x141429250, sizeof=0x180) and its skinned driver mesh lives on ClientAntAnimatableComponent
+        //    (0x1414362E0) in its std::vector<MeshModel*> at +0x528..+0x530!
+        auto* col = *reinterpret_cast<uint8_t* const*>(driverEnt + kOffEntityComponentCollection);
+        if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(col))) {
             const uint8_t compCount = col[0x08];
-            for (uint8_t i = 0; i < compCount && hiddenCount < kMaxHiddenDriverMeshes; ++i) {
+            for (uint8_t i = 0; i < compCount && *ioHiddenCount < kMaxHiddenDriverMeshes; ++i) {
                 void* comp = *reinterpret_cast<void* const*>(col + 0x10 + static_cast<size_t>(i) * 0x10 + 0x08);
                 if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(comp))) {
                     continue;
@@ -1194,21 +1201,56 @@ int HideAllDriverMeshesSeh(
                     if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(vecBegin)) &&
                         vecEnd > vecBegin && (vecEnd - vecBegin) <= 32) {
                         const ptrdiff_t meshCount = vecEnd - vecBegin;
-                        for (ptrdiff_t m = 0; m < meshCount && hiddenCount < kMaxHiddenDriverMeshes; ++m) {
-                            TryHideSingleMeshModel(
-                                driverEnt, comp, compVt, vecBegin[m], 0u, outEntries, &hiddenCount);
+                        for (ptrdiff_t m = 0; m < meshCount && *ioHiddenCount < kMaxHiddenDriverMeshes; ++m) {
+                            TryHideSingleMeshModelSeh(
+                                driverEnt, comp, compVt, vecBegin[m], 0u, outEntries, ioHiddenCount);
                         }
                     }
                 } else if (compVt == kVtClientMeshComp || compVt == kVtClientTrackComp) {
                     void* mm = *reinterpret_cast<void* const*>(compBytes + kOffMeshCompModel);
-                    TryHideSingleMeshModel(driverEnt, comp, compVt, mm, 1u, outEntries, &hiddenCount);
+                    TryHideSingleMeshModelSeh(driverEnt, comp, compVt, mm, 1u, outEntries, ioHiddenCount);
                 } else if (compVt == kVtClientWeaponComp) {
                     void* mm = *reinterpret_cast<void* const*>(compBytes + kOffWeaponCompModel);
-                    TryHideSingleMeshModel(driverEnt, comp, compVt, mm, 0u, outEntries, &hiddenCount);
+                    TryHideSingleMeshModelSeh(driverEnt, comp, compVt, mm, 0u, outEntries, ioHiddenCount);
                 }
             }
         }
+
+        // 2. Also check direct entity-owned MeshModel* (ClientStaticModelEntity/Ladder +0xE0,
+        //    ClientDynamicModelEntity +0xA0, ClientBangerEntity +0x1B0).
+        if (entVt == kVtClientStaticModelEntity || entVt == kVtClientLadderEntity) {
+            void* mm = *reinterpret_cast<void* const*>(driverEnt + kOffStatModelEntModel);
+            TryHideSingleMeshModelSeh(driverEnt, nullptr, entVt, mm, 0u, outEntries, ioHiddenCount);
+        } else if (entVt == kVtClientDynamicModelEntity) {
+            void* mm = *reinterpret_cast<void* const*>(driverEnt + kOffDynModelEntModel);
+            TryHideSingleMeshModelSeh(driverEnt, nullptr, entVt, mm, 0u, outEntries, ioHiddenCount);
+        } else if (entVt == kVtClientBangerEntity) {
+            void* mm = *reinterpret_cast<void* const*>(driverEnt + kOffBangerEntModel);
+            TryHideSingleMeshModelSeh(driverEnt, nullptr, entVt, mm, 0u, outEntries, ioHiddenCount);
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+int HideAllDriverMeshesSeh(
+    HiddenMeshEntry outEntries[kMaxHiddenDriverMeshes],
+    DriverScanStats* outStats) noexcept {
+    void* drivers[32]{};
+    DriverScanStats stats{};
+    stats.driverEntityCount = CollectDriverEntitiesFromAllCarsSeh(
+        drivers, &stats.vehicleCount, &stats.driverCompCount);
+
+    int hiddenCount = 0;
+    for (int di = 0; di < stats.driverEntityCount && hiddenCount < kMaxHiddenDriverMeshes; ++di) {
+        HideSingleDriverEntityMeshesSeh(
+            static_cast<uint8_t*>(drivers[di]),
+            &stats.firstDriverVt,
+            outEntries,
+            &hiddenCount);
+    }
+    stats.hiddenMeshCount = hiddenCount;
+    if (outStats != nullptr) {
+        *outStats = stats;
     }
     return hiddenCount;
 }
@@ -1235,11 +1277,11 @@ bool VerifyHiddenEntryStillOwned(
         if (entVt != entry.ownerVtable) {
             return false;
         }
+        if (entVt == kVtClientStaticModelEntity || entVt == kVtClientLadderEntity) {
+            return *reinterpret_cast<void* const*>(driverEnt + kOffStatModelEntModel) == entry.meshModel;
+        }
         if (entVt == kVtClientDynamicModelEntity) {
             return *reinterpret_cast<void* const*>(driverEnt + kOffDynModelEntModel) == entry.meshModel;
-        }
-        if (entVt == kVtClientStaticModelEntity) {
-            return *reinterpret_cast<void* const*>(driverEnt + kOffStatModelEntModel) == entry.meshModel;
         }
         if (entVt == kVtClientBangerEntity) {
             return *reinterpret_cast<void* const*>(driverEnt + kOffBangerEntModel) == entry.meshModel;
@@ -1285,47 +1327,66 @@ bool VerifyHiddenEntryStillOwned(
     return false;
 }
 
-void RestoreAllDriverMeshesSeh(
-    const HiddenMeshEntry entries[kMaxHiddenDriverMeshes],
-    int count) noexcept {
-    if (count <= 0) {
-        return;
-    }
-    void* liveDrivers[32]{};
-    const int liveDriverCount = CollectDriverEntitiesFromAllCarsSeh(liveDrivers);
-    if (liveDriverCount <= 0) {
-        return;
-    }
-
+bool RestoreSingleDriverMeshSeh(
+    const HiddenMeshEntry& e,
+    void* const liveDrivers[32],
+    int liveDriverCount) noexcept {
     __try {
+        if (!VerifyHiddenEntryStillOwned(e, liveDrivers, liveDriverCount)) {
+            return false;
+        }
+        const uint16_t handle = *reinterpret_cast<const uint16_t*>(
+            static_cast<const uint8_t*>(e.meshModel) + kOffMeshModelRenderHandle);
+        if (handle != 0xFFFFu) {
+            return false;
+        }
         auto addToRenderer = reinterpret_cast<FnMeshModelVoid>(kAddrMeshModelAddToRend);
         auto setTransform  = reinterpret_cast<FnMeshModelSetTransform>(kAddrMeshModelSetTransform);
         auto updateMesh    = reinterpret_cast<FnClientMeshUpdateModel>(kAddrClientMeshUpdateModel);
 
-        for (int idx = 0; idx < count; ++idx) {
-            const HiddenMeshEntry& e = entries[idx];
-            if (!VerifyHiddenEntryStillOwned(e, liveDrivers, liveDriverCount)) {
-                continue;
-            }
-            const uint16_t handle = *reinterpret_cast<const uint16_t*>(
-                static_cast<const uint8_t*>(e.meshModel) + kOffMeshModelRenderHandle);
-            if (handle != 0xFFFFu) {
-                continue;
-            }
-            addToRenderer(e.meshModel);
+        addToRenderer(e.meshModel);
 
-            const fb::LinearTransform* worldTx = (e.ownerComp != nullptr)
-                ? ComputeComponentWorldTransform(e.ownerComp)
-                : ComputeEntityRootWorldTransform(e.driverEntity);
-            if (worldTx != nullptr) {
-                setTransform(e.meshModel, worldTx, 1.0f);
-            }
-            if (e.isMeshComp != 0u && e.ownerComp != nullptr) {
-                updateMesh(e.ownerComp, 1.0f);
-            }
+        const fb::LinearTransform* worldTx = (e.ownerComp != nullptr)
+            ? ComputeComponentWorldTransform(e.ownerComp)
+            : ComputeEntityRootWorldTransform(e.driverEntity);
+        if (worldTx != nullptr) {
+            setTransform(e.meshModel, worldTx, 1.0f);
         }
+        if (e.isMeshComp != 0u && e.ownerComp != nullptr) {
+            updateMesh(e.ownerComp, 1.0f);
+        }
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
     }
+}
+
+int RestoreAllDriverMeshesSeh(
+    const HiddenMeshEntry entries[kMaxHiddenDriverMeshes],
+    int count,
+    int* outLiveDriverCount) noexcept {
+    if (outLiveDriverCount != nullptr) {
+        *outLiveDriverCount = 0;
+    }
+    if (count <= 0) {
+        return 0;
+    }
+    void* liveDrivers[32]{};
+    const int liveDriverCount = CollectDriverEntitiesFromAllCarsSeh(liveDrivers, nullptr, nullptr);
+    if (outLiveDriverCount != nullptr) {
+        *outLiveDriverCount = liveDriverCount;
+    }
+    if (liveDriverCount <= 0) {
+        return 0;
+    }
+
+    int restored = 0;
+    for (int idx = 0; idx < count; ++idx) {
+        if (RestoreSingleDriverMeshSeh(entries[idx], liveDrivers, liveDriverCount)) {
+            ++restored;
+        }
+    }
+    return restored;
 }
 
 // ============================================================================
@@ -1926,7 +1987,10 @@ void OnPhotoModeExitWorld() noexcept {
 
     // 1. Always restore all hidden driver meshes on exit!
     if (hiddenCount > 0) {
-        RestoreAllDriverMeshesSeh(hiddenCopy, hiddenCount);
+        int liveDriverCount = 0;
+        const int restored = RestoreAllDriverMeshesSeh(hiddenCopy, hiddenCount, &liveDriverCount);
+        ru::log::Info("PhotoModeWorld: Drivers restored on exit (restored=%d/%d, liveDrivers=%d).",
+                      restored, hiddenCount, liveDriverCount);
     }
 
     // 2. Restore Active Aero override & snapshotted wing state.
@@ -2073,12 +2137,13 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
     // ------------------------------------------------------------------------
     // 3. Drivers Toggle (Instant Hide/Show While Paused, Preserves Exact Pose)
     // ------------------------------------------------------------------------
+    const bool driverToggleChanged = !hasPrev || (state.showDriver != prev.showDriver);
     g_showDriverDesired.store(state.showDriver, std::memory_order_release);
     if (!state.showDriver) {
         HiddenMeshEntry newlyHidden[kMaxHiddenDriverMeshes]{};
-        uintptr_t firstDriverVt = 0;
-        int driverCount = 0;
-        const int newlyCount = HideAllDriverMeshesSeh(newlyHidden, &firstDriverVt, &driverCount);
+        DriverScanStats stats{};
+        const int newlyCount = HideAllDriverMeshesSeh(newlyHidden, &stats);
+        int totalHiddenCount = 0;
         if (newlyCount > 0) {
             AcquireSRWLockExclusive(&g_worldLock);
             for (int i = 0; i < newlyCount && g_hiddenDriverMeshCount < kMaxHiddenDriverMeshes; ++i) {
@@ -2093,11 +2158,23 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
                     g_hiddenDriverMeshes[g_hiddenDriverMeshCount++] = newlyHidden[i];
                 }
             }
+            totalHiddenCount = g_hiddenDriverMeshCount;
             ReleaseSRWLockExclusive(&g_worldLock);
-            if (!g_loggedDriverHideOnce.exchange(true, std::memory_order_acq_rel)) {
-                ru::log::Info("PhotoModeWorld: Hid %d driver mesh(es) across %d driver entity(s) (firstVt=0x%llX).",
-                              newlyCount, driverCount, static_cast<unsigned long long>(firstDriverVt));
-            }
+        } else {
+            AcquireSRWLockShared(&g_worldLock);
+            totalHiddenCount = g_hiddenDriverMeshCount;
+            ReleaseSRWLockShared(&g_worldLock);
+        }
+        if (driverToggleChanged || (!g_loggedDriverHideOnce.load(std::memory_order_acquire) && newlyCount > 0)) {
+            g_loggedDriverHideOnce.store(true, std::memory_order_release);
+            ru::log::Info(
+                "PhotoModeWorld: Drivers hidden (vehicles=%d, driverComps=%d, driverEntities=%d, newlyHidden=%d, totalHidden=%d, firstVt=0x%llX).",
+                stats.vehicleCount,
+                stats.driverCompCount,
+                stats.driverEntityCount,
+                newlyCount,
+                totalHiddenCount,
+                static_cast<unsigned long long>(stats.firstDriverVt));
         }
     } else {
         HiddenMeshEntry toRestore[kMaxHiddenDriverMeshes]{};
@@ -2110,7 +2187,18 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
         }
         ReleaseSRWLockExclusive(&g_worldLock);
         if (restoreCount > 0) {
-            RestoreAllDriverMeshesSeh(toRestore, restoreCount);
+            int liveDriverCount = 0;
+            const int restored = RestoreAllDriverMeshesSeh(toRestore, restoreCount, &liveDriverCount);
+            ru::log::Info(
+                "PhotoModeWorld: Drivers shown (restored=%d/%d, liveDrivers=%d).",
+                restored,
+                restoreCount,
+                liveDriverCount);
+        } else if (driverToggleChanged && hasPrev) {
+            ru::log::Info("PhotoModeWorld: Drivers shown (no hidden meshes tracked).");
+        }
+        if (driverToggleChanged) {
+            g_loggedDriverHideOnce.store(false, std::memory_order_release);
         }
     }
 
