@@ -1040,10 +1040,10 @@ void BuildPhotoModeUiViewModel(
         case PhotoModeTab::WorldAndCar: {
             pushSelector("ID_RU_PHOTO_MODE_CAMERA_MODE", (cam.mode == CameraMode::FreeFly) ? "Free-Fly" : "Orbit");
             pushSelector("ID_RU_PHOTO_MODE_WORLD_PAUSE",
-                         pauseSupported ? (isPaused ? "Paused" : "Live") : "LIVE (ONLINE)",
+                         pauseSupported ? (isPaused ? "Paused" : "Live") : "Live (Online)",
                          pauseSupported);
             pushAction("Frame Step (+1 Tick)",
-                       pauseSupported ? (vm.usingController ? "[A] STEP" : "[T] STEP") : "UNAVAILABLE",
+                       pauseSupported ? (vm.usingController ? "A" : "T") : "Unavailable",
                        pauseSupported && isPaused);
 
             const float ts = GetSlowMoTimeScale();
@@ -1051,7 +1051,7 @@ void BuildPhotoModeUiViewModel(
                 std::snprintf(val, sizeof(val), "%.2fx", ts);
                 pushSlider("ID_RU_PHOTO_MODE_TIME_SCALE", (ts - 0.05f) / 0.95f, val, false, !isPaused);
             } else {
-                pushSlider("ID_RU_PHOTO_MODE_TIME_SCALE", 1.0f, "UNAVAILABLE", false, false);
+                pushSlider("ID_RU_PHOTO_MODE_TIME_SCALE", 1.0f, "Unavailable", false, false);
             }
 
             FormatTimeOfDay(g_worldState.todHours, val);
@@ -1077,7 +1077,7 @@ void BuildPhotoModeUiViewModel(
             pushSelector("Hide Gameplay FX", g_effectsState.hideGameplayFx ? "On" : "Off");
             pushSelector("ID_RU_PHOTO_MODE_GUIDE", GetGuideLabel(g_compositionGuide));
             pushSelector("ID_RU_PHOTO_MODE_CAPTURE_RES", GetCaptureScaleLabel(cfg.photoModeCaptureScale));
-            pushAction("ID_RU_PHOTO_MODE_RESET_ALL", vm.usingController ? "[A] RESET" : "[ENTER] RESET");
+            pushAction("ID_RU_PHOTO_MODE_RESET_ALL", vm.usingController ? "Press A" : "Press Enter");
             break;
         }
         default:
