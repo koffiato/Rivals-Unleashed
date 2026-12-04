@@ -177,6 +177,124 @@ std::atomic<int32_t>  g_mouseDeltaY{0};
 std::atomic<int32_t>  g_mouseWheelDelta{0};
 std::atomic<uint32_t> g_mouseButtons{0};
 
+// One-shot first-boot foreground focus recovery:
+// Vanilla NFS14.exe only calls SetForegroundWindow inside its exclusive-fullscreen path (0x140343F42),
+// relying on ShowWindow(SW_SHOWNORMAL) + SetFocus at CreateWindowExA (0x140006785..0x14000678E).
+// In Borderless/Windowed mode after the 3-4s Steam -> EA App -> Activation64 unpack delay, Windows'
+// foreground-lock policy can deny activation. Claim focus once on the HWND owner thread at boot,
+// then permanently disarm so Alt+Tab and user window switches are never fought.
+std::atomic<bool>      g_initialBootFocusDone{false};
+std::atomic<bool>      g_pendingInitialBootFocus{false};
+std::atomic<uint32_t>  g_initialBootFocusAttempts{0};
+std::atomic<ULONGLONG> g_initialBootFocusStartTick{0};
+std::atomic<ULONGLONG> g_nextInitialBootFocusTick{0};
+
+void ClaimInitialBootFocusOnOwnerThread(HWND hwnd) noexcept {
+    if (g_initialBootFocusDone.load(std::memory_order_acquire) || !hwnd || !IsWindow(hwnd)) {
+        return;
+    }
+
+    if (IsIconic(hwnd)) {
+        g_initialBootFocusDone.store(true, std::memory_order_release);
+        return;
+    }
+
+    if (GetForegroundWindow() == hwnd) {
+        g_initialBootFocusDone.store(true, std::memory_order_release);
+        return;
+    }
+
+    const uint32_t attempt = g_initialBootFocusAttempts.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+
+    ShowWindow(hwnd, SW_SHOW);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    SetActiveWindow(hwnd);
+    SetFocus(hwnd);
+
+    bool usedThreadAttach = false;
+    if (GetForegroundWindow() != hwnd) {
+        const HWND fgHwnd = GetForegroundWindow();
+        const DWORD curTid = GetCurrentThreadId();
+        const DWORD fgTid = fgHwnd ? GetWindowThreadProcessId(fgHwnd, nullptr) : 0u;
+        if (fgHwnd != nullptr && fgTid != 0u && fgTid != curTid && !IsHungAppWindow(fgHwnd)) {
+            const bool attached = (AttachThreadInput(curTid, fgTid, TRUE) != FALSE);
+            usedThreadAttach = attached;
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            SetActiveWindow(hwnd);
+            SetFocus(hwnd);
+            if (attached) {
+                AttachThreadInput(curTid, fgTid, FALSE);
+            }
+        }
+    }
+
+    if (GetForegroundWindow() != hwnd) {
+        // Brief z-order nudge for DWM/launcher overlay races, immediately restoring non-topmost state.
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        SetForegroundWindow(hwnd);
+        SetActiveWindow(hwnd);
+        SetFocus(hwnd);
+    }
+
+    if (GetForegroundWindow() == hwnd) {
+        g_initialBootFocusDone.store(true, std::memory_order_release);
+        ru::log::Info(
+            "Display: Claimed initial foreground focus on boot (HWND=0x%p, attempt=%u, attach=%d).",
+            static_cast<void*>(hwnd),
+            attempt,
+            usedThreadAttach ? 1 : 0);
+        return;
+    }
+
+    constexpr uint32_t kMaxBootFocusAttempts = 3u;
+    if (attempt >= kMaxBootFocusAttempts) {
+        g_initialBootFocusDone.store(true, std::memory_order_release);
+        ru::log::Debug(
+            "Display: Deferred initial focus after %u attempt(s); respecting current foreground window.",
+            attempt);
+    } else {
+        g_nextInitialBootFocusTick.store(GetTickCount64() + 450ULL, std::memory_order_release);
+    }
+}
+
+void RequestInitialBootFocusIfNeeded(HWND hwnd) noexcept {
+    if (g_initialBootFocusDone.load(std::memory_order_acquire) || !hwnd || !IsWindow(hwnd)) {
+        return;
+    }
+
+    if (GetForegroundWindow() == hwnd) {
+        g_initialBootFocusDone.store(true, std::memory_order_release);
+        return;
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    ULONGLONG startTick = g_initialBootFocusStartTick.load(std::memory_order_relaxed);
+    if (startTick == 0ULL) {
+        if (g_initialBootFocusStartTick.compare_exchange_strong(
+                startTick, now, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            startTick = now;
+        }
+    }
+
+    // Only attempt during the first 3.5s after swapchain creation so later Alt+Tab is never touched.
+    if (now - startTick > 3500ULL) {
+        g_initialBootFocusDone.store(true, std::memory_order_release);
+        return;
+    }
+
+    const ULONGLONG nextTick = g_nextInitialBootFocusTick.load(std::memory_order_acquire);
+    if (now < nextTick) {
+        return;
+    }
+
+    if (!g_pendingInitialBootFocus.exchange(true, std::memory_order_acq_rel)) {
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+    }
+}
+
 void EnsureRawMouseRegisteredOnOwnerThread(HWND hwnd) noexcept {
     if (!hwnd || !IsWindow(hwnd)) {
         return;
@@ -213,6 +331,10 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
     if (g_pendingRegisterRawMouse.exchange(false, std::memory_order_acq_rel)) {
         EnsureRawMouseRegisteredOnOwnerThread(hwnd);
+    }
+
+    if (g_pendingInitialBootFocus.exchange(false, std::memory_order_acq_rel)) {
+        ClaimInitialBootFocusOnOwnerThread(hwnd);
     }
 
     const bool suppressed = g_mouseInputSuppressed.load(std::memory_order_acquire);
@@ -296,7 +418,9 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             g_mouseButtons.store(0u, std::memory_order_release);
             break;
         case WM_ACTIVATEAPP:
-            if (wParam == FALSE) {
+            if (wParam != FALSE) {
+                g_initialBootFocusDone.store(true, std::memory_order_release);
+            } else {
                 g_mouseButtons.store(0u, std::memory_order_release);
             }
             break;
@@ -597,7 +721,13 @@ void GetMonitorBoundsForWindow(HWND hwnd, IDXGIOutput* pTarget, RECT& outMonRect
     }
 }
 
-void ApplyBorderlessWindow(HWND hwnd, int width, int height, IDXGIOutput* pTarget, bool forceApply = false) {
+void ApplyBorderlessWindow(
+    HWND hwnd,
+    int width,
+    int height,
+    IDXGIOutput* pTarget,
+    bool forceApply = false,
+    bool allowActivate = false) {
     if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
         return;
     }
@@ -640,6 +770,8 @@ void ApplyBorderlessWindow(HWND hwnd, int width, int height, IDXGIOutput* pTarge
         return;
     }
 
+    const UINT swpFlags = (allowActivate ? 0u : static_cast<UINT>(SWP_NOACTIVATE)) |
+                          SWP_FRAMECHANGED | SWP_SHOWWINDOW;
     DispatchWindowStyleAndPos(
         hwnd,
         HWND_NOTOPMOST,
@@ -649,7 +781,7 @@ void ApplyBorderlessWindow(HWND hwnd, int width, int height, IDXGIOutput* pTarge
         monRect.top,
         targetW,
         targetH,
-        SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        swpFlags);
 
     ru::log::Debug("Display: Applied borderless window rect (%ld,%ld %dx%d) for requested %dx%d.",
                    monRect.left, monRect.top, targetW, targetH, width, height);
@@ -707,7 +839,12 @@ void AdjustWindowRectForTargetMonitor(HWND hwnd, RECT& rect, DWORD style, DWORD 
     AdjustWindowRectEx(&rect, style, FALSE, exStyle);
 }
 
-void ApplyWindowedMode(HWND hwnd, int clientWidth, int clientHeight, bool forceApply = false) {
+void ApplyWindowedMode(
+    HWND hwnd,
+    int clientWidth,
+    int clientHeight,
+    bool forceApply = false,
+    bool allowActivate = false) {
     if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
         return;
     }
@@ -754,6 +891,8 @@ void ApplyWindowedMode(HWND hwnd, int clientWidth, int clientHeight, bool forceA
         return;
     }
 
+    const UINT swpFlags = (allowActivate ? 0u : static_cast<UINT>(SWP_NOACTIVATE)) |
+                          SWP_FRAMECHANGED | SWP_SHOWWINDOW;
     DispatchWindowStyleAndPos(
         hwnd,
         HWND_NOTOPMOST,
@@ -763,7 +902,7 @@ void ApplyWindowedMode(HWND hwnd, int clientWidth, int clientHeight, bool forceA
         posY,
         outerW,
         outerH,
-        SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        swpFlags);
 
     ru::log::Info("Display: Applied centered Windowed mode (%dx%d client, outer %dx%d at %d,%d).",
                   reqW, reqH, outerW, outerH, posX, posY);
@@ -942,6 +1081,9 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
     const HWND cachedHwnd = reinterpret_cast<HWND>(g_cachedSwapChainHwnd.load(std::memory_order_relaxed));
     if (cachedHwnd != nullptr) {
         EnsureGameWindowSubclassed(cachedHwnd);
+        if (!g_initialBootFocusDone.load(std::memory_order_acquire) && (Flags & DXGI_PRESENT_TEST) == 0) {
+            RequestInitialBootFocusIfNeeded(cachedHwnd);
+        }
     }
     if ((Flags & DXGI_PRESENT_TEST) == 0) {
         ru::diag::NotifyPresentFrame(cachedHwnd);
@@ -1067,17 +1209,22 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
         const bool wasExclusive = !localDesc.Windowed;
         localDesc.Windowed = TRUE;
 
+        const bool initialBootActivate = !g_initialBootFocusDone.load(std::memory_order_acquire);
         if (mode == WindowMode::Borderless) {
             ApplyBorderlessWindow(
                 localDesc.OutputWindow,
                 static_cast<int>(localDesc.BufferDesc.Width),
                 static_cast<int>(localDesc.BufferDesc.Height),
-                nullptr);
+                nullptr,
+                false,
+                initialBootActivate);
         } else {
             ApplyWindowedMode(
                 localDesc.OutputWindow,
                 static_cast<int>(localDesc.BufferDesc.Width),
-                static_cast<int>(localDesc.BufferDesc.Height));
+                static_cast<int>(localDesc.BufferDesc.Height),
+                false,
+                initialBootActivate);
         }
 
         hr = g_origCreateSwapChain(pFactory, pDevice, &localDesc, ppSwapChain);
@@ -1101,6 +1248,10 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
         g_cachedSwapChainHwnd.store(reinterpret_cast<uintptr_t>(pDesc->OutputWindow), std::memory_order_relaxed);
         g_cachedBufferWidth.store(static_cast<int>(pDesc->BufferDesc.Width), std::memory_order_relaxed);
         g_cachedBufferHeight.store(static_cast<int>(pDesc->BufferDesc.Height), std::memory_order_relaxed);
+        EnsureGameWindowSubclassed(pDesc->OutputWindow);
+        if (SUCCEEDED(hr) && !g_initialBootFocusDone.load(std::memory_order_acquire)) {
+            RequestInitialBootFocusIfNeeded(pDesc->OutputWindow);
+        }
     }
 
     if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) {
@@ -1891,6 +2042,8 @@ HWND GetGameWindowHwnd() noexcept {
 }
 
 void ShutdownDisplayAndInputHooks() noexcept {
+    g_initialBootFocusDone.store(true, std::memory_order_release);
+    g_pendingInitialBootFocus.store(false, std::memory_order_release);
     g_keyboardFilterCallback.store(nullptr, std::memory_order_release);
     g_suppressBufferedKeyboard.store(false, std::memory_order_release);
     g_mouseInputSuppressed.store(false, std::memory_order_release);
