@@ -4,7 +4,9 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "display/DiaphragmDof.h"
 #include "frostbite/Types.h"
+#include "photomode/PhotoModeCapture.h"
 #include "photomode/PhotoModeLutLoader.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -831,7 +833,8 @@ void WriteGppsAndWrsApplySeh(
     float focusDistM,
     float internalRenderHeight,
     const TonemapBaseline* baseTonemap,
-    bool snapExposureNow) noexcept {
+    bool snapExposureNow,
+    bool useDiaphragmDof) noexcept {
     __try {
         if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(gpps))) {
             // Ensure native 3D LUT and 4x4 ColorTransform pipelines are enabled.
@@ -902,7 +905,10 @@ void WriteGppsAndWrsApplySeh(
                 // maxBlurPx = viewH * clamp(spriteBlurMax * 0.01f, 0, 1).
                 const float rawSpriteBlurMax = (std::clamp)(cocInfFrac * 220.0f, 0.0f, kSpriteDofMaxBlurCap);
                 const float maxDiaPx         = internalRenderHeight * (std::clamp)(rawSpriteBlurMax * 0.01f, 0.0f, 1.0f);
-                const bool  skipSub2Px       = (maxDiaPx <= 2.0f);
+                // When custom 7-blade Near+Far DiaphragmDof is active, never skip drawSpriteDof on small
+                // Far CoC: foreground Near bokeh & center-crosshair spot-focus metering still run there,
+                // and DiaphragmDof has its own 1-pass fast copy for deep-focus frames!
+                const bool  skipSub2Px       = (!useDiaphragmDof) && (maxDiaPx <= 2.0f);
                 const int32_t forceDofEnable = skipSub2Px ? 0 : 1;
                 const float   spriteBlurMax  = skipSub2Px ? 0.0f : rawSpriteBlurMax;
 
@@ -1357,6 +1363,7 @@ void InstallPhotoModeEffects() noexcept {
 }
 
 void ShutdownPhotoModeEffects() noexcept {
+    ru::display::SetDiaphragmDofPhotoParams(ru::display::DiaphragmDofPhotoParams{});
     if (g_effectsActive.load(std::memory_order_acquire)) {
         OnPhotoModeExitEffects();
     }
@@ -1434,6 +1441,7 @@ void OnPhotoModeEnterEffects() noexcept {
 }
 
 void OnPhotoModeExitEffects() noexcept {
+    ru::display::SetDiaphragmDofPhotoParams(ru::display::DiaphragmDofPhotoParams{});
     g_effectsActive.store(false, std::memory_order_release);
     g_activeLutIndex.store(0, std::memory_order_release);
     g_activeLutStrength.store(1.0f, std::memory_order_release);
@@ -1501,8 +1509,21 @@ void ApplyPhotoModeEffects(
     const float internalRenderHeight = TryGetInternalRenderHeightSeh();
     const float spriteBlurMax = (std::clamp)(cocInfFrac * 220.0f, 0.0f, kSpriteDofMaxBlurCap);
     const float maxSpriteDiaPx = internalRenderHeight * (std::clamp)(spriteBlurMax * 0.01f, 0.0f, 1.0f);
-    // 100% lossless skip: SpriteDofCombine (0x14918DB) outputs 0.0 blend for cocDia <= 2.0px.
-    const bool  dofEnabledForShot = (state.dofMode != 0) || (maxSpriteDiaPx > 2.0f);
+    const bool  useDiaphragmDof = (state.dofMode == 0) && ru::display::IsDiaphragmDofInstalled();
+    if (useDiaphragmDof) {
+        ru::display::DiaphragmDofPhotoParams dofParams{};
+        dofParams.active        = true;
+        dofParams.focalLengthMm = fMm;
+        dofParams.fStop         = N;
+        dofParams.focusDistM    = S;
+        dofParams.captureBoost  = IsCaptureBusy();
+        ru::display::SetDiaphragmDofPhotoParams(dofParams);
+    } else {
+        ru::display::SetDiaphragmDofPhotoParams(ru::display::DiaphragmDofPhotoParams{});
+    }
+    // 100% lossless skip: SpriteDofCombine (0x14918DB) outputs 0.0 blend for cocDia <= 2.0px
+    // (when DiaphragmDof is active, keep drawSpriteDof enabled for Near bokeh & crosshair spot-focus).
+    const bool  dofEnabledForShot = (state.dofMode != 0) || useDiaphragmDof || (maxSpriteDiaPx > 2.0f);
     const float simpleSigma = (std::clamp)(1.0f + cocInfFrac * 420.0f, 1.0f, 10.0f);
     int32_t blurFilter = 4; // BfGaussian9Pixels default for SpriteDof pre-filter
     if (state.dofMode != 0) {
@@ -1569,7 +1590,7 @@ void ApplyPhotoModeEffects(
 
     WriteGppsAndWrsApplySeh(
         gpps, wrs, &gppsSnap, &wrsSnap, &state,
-        focalLengthMm, focusDist, internalRenderHeight, &baseTm, snapExposureNow);
+        focalLengthMm, focusDist, internalRenderHeight, &baseTm, snapExposureNow, useDiaphragmDof);
 
     // Apply merged VEM overrides immediately (covers paused frames where VEM wasn't dirty yet),
     // and trigger a VEM rebuild if restoring a previously suppressed VE substate (e.g. SunFlare / 0.0 EV limits).
