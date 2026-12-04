@@ -126,7 +126,6 @@ constexpr size_t kOffGppsHue                          = 0x110ULL; // f32 (0.0 ne
 constexpr size_t kOffGppsDofMethod                    = 0x13CULL; // s32 (0=Gaussian, 1=Sprite)
 constexpr size_t kOffGppsSpriteDofMinRadiusLayer1     = 0x144ULL; // f32 (ctor default 33.0f; unlocks L1 W/4 pyramid)
 constexpr size_t kOffGppsSpriteDofMinRadiusLayer2     = 0x148ULL; // f32 (ctor default 33.0f; L2 W/8 pyramid threshold)
-constexpr size_t kOffGppsSpriteDofMergeColorThreshold = 0x14CULL; // f32 (ctor default 0.20f; linear HDR 2x2 merge)
 constexpr size_t kOffGppsExposureClampEnable          = 0x1E5ULL; // u8 (1 = clamp exposure to VE [MinExposure, MaxExposure])
 constexpr size_t kOffGppsDirectExposureEnable         = 0x1E6ULL; // u8 (1 = instant 1-frame exposure snap, bypasses ExposureAdjustTime)
 constexpr size_t kOffGppsBlurEnable                   = 0x1E8ULL; // u8 (0 kills Vignette-Edge-Blur)
@@ -148,11 +147,10 @@ constexpr size_t kOffGppsForceLensScopeActive         = 0x207ULL; // u8
 // GameRenderSettings verified offset:
 constexpr size_t kOffGrsResolutionScale = 0x18ULL; // f32 (0.50f..1.50f)
 
-// Verified lossless / perceptually-lossless Frostbite 3 SpriteDof pyramid constants (visual_fx_re.md §7):
-constexpr float kSpriteDofMinRadiusLayer1     = 14.0f;                     // Unlocks dead L1 (W/4 x H/4); ctor had 33==33
-constexpr float kSpriteDofMinRadiusLayer2     = 28.0f;                     // Smooth L1->L2 (W/8 x H/8) handoff
-constexpr float kSpriteDofMergeColorThreshold = 0.45f;                     // Linear HDR 2x2 merge (ctor 0.20 too tight)
-constexpr float kSpriteDofMaxBlurCap          = (64.0f / 1080.0f) * 100.0f; // 5.925926f (matches Frostbite SpriteDofMaxBlurScale)
+// Verified lossless Frostbite 3 SpriteDof pyramid constants (visual_fx_re.md §7):
+constexpr float kSpriteDofMinRadiusLayer1 = 14.0f;                     // Unlocks dead L1 (W/4 x H/4); ctor had 33==33
+constexpr float kSpriteDofMinRadiusLayer2 = 28.0f;                     // Smooth L1->L2 (W/8 x H/8) handoff
+constexpr float kSpriteDofMaxBlurCap      = (64.0f / 1080.0f) * 100.0f; // 5.925926f (matches Frostbite SpriteDofMaxBlurScale)
 
 // WorldRenderSettings verified offsets:
 constexpr size_t kOffWrsMotionBlurEnable   = 0x106ULL; // u8
@@ -232,11 +230,10 @@ struct GppsSnapshot {
 };
 
 struct GlobalSpriteDofSnapshot {
-    bool  captured             = false;
-    bool  loggedOnce           = false;
-    float origMinRadiusLayer1  = 33.0f;
-    float origMinRadiusLayer2  = 33.0f;
-    float origMergeColorThresh = 0.2f;
+    bool  captured            = false;
+    bool  loggedOnce          = false;
+    float origMinRadiusLayer1 = 33.0f;
+    float origMinRadiusLayer2 = 33.0f;
 };
 
 struct WrsSnapshot {
@@ -456,8 +453,7 @@ bool TryApplyGlobalSpriteDofPerfFixSeh(
     uint8_t* gpps,
     bool* outDidWrite,
     float* outPrevR1,
-    float* outPrevR2,
-    float* outPrevMerge) noexcept {
+    float* outPrevR2) noexcept {
     if (outDidWrite != nullptr) {
         *outDidWrite = false;
     }
@@ -465,30 +461,22 @@ bool TryApplyGlobalSpriteDofPerfFixSeh(
         return false;
     }
     __try {
-        float curR1    = 33.0f;
-        float curR2    = 33.0f;
-        float curMerge = 0.2f;
-        std::memcpy(&curR1,    gpps + kOffGppsSpriteDofMinRadiusLayer1,     sizeof(float));
-        std::memcpy(&curR2,    gpps + kOffGppsSpriteDofMinRadiusLayer2,     sizeof(float));
-        std::memcpy(&curMerge, gpps + kOffGppsSpriteDofMergeColorThreshold, sizeof(float));
+        float curR1 = 33.0f;
+        float curR2 = 33.0f;
+        std::memcpy(&curR1, gpps + kOffGppsSpriteDofMinRadiusLayer1, sizeof(float));
+        std::memcpy(&curR2, gpps + kOffGppsSpriteDofMinRadiusLayer2, sizeof(float));
         if (outPrevR1 != nullptr) {
             *outPrevR1 = curR1;
         }
         if (outPrevR2 != nullptr) {
             *outPrevR2 = curR2;
         }
-        if (outPrevMerge != nullptr) {
-            *outPrevMerge = curMerge;
-        }
         if (curR1 != kSpriteDofMinRadiusLayer1 ||
-            curR2 != kSpriteDofMinRadiusLayer2 ||
-            curMerge != kSpriteDofMergeColorThreshold) {
-            const float r1    = kSpriteDofMinRadiusLayer1;
-            const float r2    = kSpriteDofMinRadiusLayer2;
-            const float merge = kSpriteDofMergeColorThreshold;
-            std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer1,     &r1,    sizeof(float));
-            std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer2,     &r2,    sizeof(float));
-            std::memcpy(gpps + kOffGppsSpriteDofMergeColorThreshold, &merge, sizeof(float));
+            curR2 != kSpriteDofMinRadiusLayer2) {
+            const float r1 = kSpriteDofMinRadiusLayer1;
+            const float r2 = kSpriteDofMinRadiusLayer2;
+            std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer1, &r1, sizeof(float));
+            std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer2, &r2, sizeof(float));
             if (outDidWrite != nullptr) {
                 *outDidWrite = true;
             }
@@ -504,15 +492,12 @@ bool IsGlobalSpriteDofPerfFixActiveSeh(const uint8_t* gpps) noexcept {
         return false;
     }
     __try {
-        float curR1    = 0.0f;
-        float curR2    = 0.0f;
-        float curMerge = 0.0f;
-        std::memcpy(&curR1,    gpps + kOffGppsSpriteDofMinRadiusLayer1,     sizeof(float));
-        std::memcpy(&curR2,    gpps + kOffGppsSpriteDofMinRadiusLayer2,     sizeof(float));
-        std::memcpy(&curMerge, gpps + kOffGppsSpriteDofMergeColorThreshold, sizeof(float));
+        float curR1 = 0.0f;
+        float curR2 = 0.0f;
+        std::memcpy(&curR1, gpps + kOffGppsSpriteDofMinRadiusLayer1, sizeof(float));
+        std::memcpy(&curR2, gpps + kOffGppsSpriteDofMinRadiusLayer2, sizeof(float));
         return curR1 == kSpriteDofMinRadiusLayer1 &&
-               curR2 == kSpriteDofMinRadiusLayer2 &&
-               curMerge == kSpriteDofMergeColorThreshold;
+               curR2 == kSpriteDofMinRadiusLayer2;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -523,9 +508,8 @@ void RestoreGlobalSpriteDofPerfFixSeh(uint8_t* gpps, const GlobalSpriteDofSnapsh
         return;
     }
     __try {
-        std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer1,     &snap->origMinRadiusLayer1,  sizeof(float));
-        std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer2,     &snap->origMinRadiusLayer2,  sizeof(float));
-        std::memcpy(gpps + kOffGppsSpriteDofMergeColorThreshold, &snap->origMergeColorThresh, sizeof(float));
+        std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer1, &snap->origMinRadiusLayer1, sizeof(float));
+        std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer2, &snap->origMinRadiusLayer2, sizeof(float));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
@@ -547,18 +531,15 @@ void ApplyGlobalSpriteDofPerfFix() noexcept {
     bool  shouldLog = false;
     float logOrigR1 = 33.0f;
     float logOrigR2 = 33.0f;
-    float logOrigM  = 0.2f;
     AcquireSRWLockExclusive(&g_effectsLock);
-    bool  didWrite  = false;
-    float prevR1    = 33.0f;
-    float prevR2    = 33.0f;
-    float prevMerge = 0.2f;
-    if (TryApplyGlobalSpriteDofPerfFixSeh(gpps, &didWrite, &prevR1, &prevR2, &prevMerge)) {
+    bool  didWrite = false;
+    float prevR1   = 33.0f;
+    float prevR2   = 33.0f;
+    if (TryApplyGlobalSpriteDofPerfFixSeh(gpps, &didWrite, &prevR1, &prevR2)) {
         if (!g_globalSpriteDofSnapshot.captured) {
-            g_globalSpriteDofSnapshot.origMinRadiusLayer1  = prevR1;
-            g_globalSpriteDofSnapshot.origMinRadiusLayer2  = prevR2;
-            g_globalSpriteDofSnapshot.origMergeColorThresh = prevMerge;
-            g_globalSpriteDofSnapshot.captured             = true;
+            g_globalSpriteDofSnapshot.origMinRadiusLayer1 = prevR1;
+            g_globalSpriteDofSnapshot.origMinRadiusLayer2 = prevR2;
+            g_globalSpriteDofSnapshot.captured            = true;
         }
         if (didWrite && !g_globalSpriteDofSnapshot.loggedOnce) {
             g_globalSpriteDofSnapshot.loggedOnce = true;
@@ -566,7 +547,6 @@ void ApplyGlobalSpriteDofPerfFix() noexcept {
             shouldLog = true;
             logOrigR1 = g_globalSpriteDofSnapshot.origMinRadiusLayer1;
             logOrigR2 = g_globalSpriteDofSnapshot.origMinRadiusLayer2;
-            logOrigM  = g_globalSpriteDofSnapshot.origMergeColorThresh;
         } else if (!didWrite && g_globalSpriteDofSnapshot.captured && !g_globalSpriteDofSnapshot.loggedOnce) {
             g_globalSpriteDofSnapshot.loggedOnce = true;
             g_globalSpriteDofLogged.store(true, std::memory_order_release);
@@ -576,10 +556,9 @@ void ApplyGlobalSpriteDofPerfFix() noexcept {
 
     if (shouldLog) {
         ru::log::Info(
-            "PhotoModeEffects: Applied global SpriteDof pyramid fix (MinR1=%.1f->%.1f, MinR2=%.1f->%.1f, MergeCol=%.2f->%.2f).",
+            "PhotoModeEffects: Applied global SpriteDof pyramid fix (MinR1=%.1f->%.1f, MinR2=%.1f->%.1f).",
             logOrigR1, kSpriteDofMinRadiusLayer1,
-            logOrigR2, kSpriteDofMinRadiusLayer2,
-            logOrigM,  kSpriteDofMergeColorThreshold);
+            logOrigR2, kSpriteDofMinRadiusLayer2);
     }
 }
 
@@ -870,7 +849,7 @@ void WriteGppsAndWrsApplySeh(
             //       HalfRes = 1 (16x less overdraw + restores DepthFilterEnable edge-bleed filter),
             //       Buffer32bit = 0 (RGBA16F, 2x less ROP BW, min weight >= 2.38e-4 > 4x FP16 normal),
             //       MinRadiusLayer1/2 = 14/28 (unlocks dead L1 W/4 pyramid, exact DXBC energy conservation),
-            //       MergeEnable = 1 + MergeColorThreshold = 0.45f (linear HDR 2x2 TGSM merge),
+            //       MergeEnable = 1 (vanilla 2x2 TGSM sprite merge),
             //       BlurMax capped to Frostbite's 64/1080*100 = 5.925926f (<=128px @ 4K),
             //       and skip when maxDiaPx <= 2.0f (SpriteDofCombine outputs 0.0 blend for cocDia <= 2.0).
             //   - Gaussian DoF (0x1405C5447..0x1405C5475 + DXBC ba02bcf4):
@@ -907,12 +886,10 @@ void WriteGppsAndWrsApplySeh(
             gpps[kOffGppsSpriteDofHalfRes]           = 1u;
             gpps[kOffGppsDownsampleBeforeBlurEnable] = 1u;
 
-            const float minR1    = kSpriteDofMinRadiusLayer1;
-            const float minR2    = kSpriteDofMinRadiusLayer2;
-            const float mergeCol = kSpriteDofMergeColorThreshold;
-            std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer1,     &minR1,    4);
-            std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer2,     &minR2,    4);
-            std::memcpy(gpps + kOffGppsSpriteDofMergeColorThreshold, &mergeCol, 4);
+            const float minR1 = kSpriteDofMinRadiusLayer1;
+            const float minR2 = kSpriteDofMinRadiusLayer2;
+            std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer1, &minR1, 4);
+            std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer2, &minR2, 4);
 
             if (s->dofMode == 0) {
                 // Bokeh mode (DofMethod_Sprite = 1, Far-field bokeh)
@@ -1222,7 +1199,7 @@ void __fastcall Hook_Vem_UpdateStates(void* vem) {
 
     g_hookVemUpdateStates->fastcall<void>(vem);
 
-    // Ensure the lossless game-wide SpriteDof 3-layer pyramid fix (MinR1=14, MinR2=28, MergeCol=0.45)
+    // Ensure the lossless game-wide SpriteDof 3-layer pyramid fix (MinR1=14, MinR2=28)
     // stays active even outside Photo Mode (e.g., hideout/garage exit cutscenes & level reloads).
     ApplyGlobalSpriteDofPerfFix();
 
@@ -1452,7 +1429,7 @@ void OnPhotoModeEnterEffects() noexcept {
 
     g_activeLutIndex.store(0, std::memory_order_release);
     g_activeLutStrength.store(1.0f, std::memory_order_release);
-    g_suppressRadialMotionBlur.store(true, std::memory_order_release);
+    g_suppressRadialMotionBlur.store(false, std::memory_order_release);
     g_effectsActive.store(true, std::memory_order_release);
 }
 

@@ -40,7 +40,7 @@ struct PhotoModeEffectsState {
     float hue           = 0.0f; // -180.0f..+180.0f degrees (0.0f = neutral)
 
     // Gameplay Screen-FX Suppression (EMP static, low-health damage vignette/blur, NOS radial blur)
-    bool hideGameplayFx        = true;
+    bool hideGameplayFx        = false;
     bool rollingShotMotionBlur = false; // If true, keeps MotionBlurEnable active for rolling shots
 };
 
