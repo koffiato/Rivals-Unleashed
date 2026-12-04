@@ -626,7 +626,7 @@ void HandleDrawerRowInteraction(
     float continuousDir,  // -1..+1 held left/right
     bool acceptPressed,
     float dt) noexcept {
-    const bool pauseSupported = g_pauseSupportedInSession.load(std::memory_order_acquire);
+    const bool pauseSupported = IsPauseSupportedInCurrentSession();
     const bool isPaused       = g_simPausedInPhotoMode.load(std::memory_order_acquire);
 
     auto stepFloat = [&](float& val, float minV, float maxV, float clickStep, float ratePerSec) -> bool {
@@ -782,24 +782,31 @@ void HandleDrawerRowInteraction(
                         g_camera->ToggleMode();
                     }
                     break;
-                case 1: // World Pause (Paused / Live)
-                    if (pauseSupported && (discreteDir != 0 || acceptPressed)) {
+                case 1: // World Pause (Paused / Live) — disabled in online MP
+                    if (!pauseSupported) {
+                        break;
+                    }
+                    if (discreteDir != 0 || acceptPressed) {
                         SetSimulationPausedInPhotoMode(!isPaused);
                     }
                     break;
-                case 2: // Frame Step (+1 Tick)
-                    if (pauseSupported && isPaused && (acceptPressed || discreteDir > 0)) {
+                case 2: // Frame Step (+1 Tick) — disabled in online MP or while unpaused
+                    if (!pauseSupported || !isPaused) {
+                        break;
+                    }
+                    if (acceptPressed || discreteDir > 0) {
                         RequestFrameStep();
                     }
                     break;
-                case 3: { // Game Speed / Slow-Mo (0.05..1.00)
-                    if (pauseSupported && !isPaused) {
-                        float ts = GetSlowMoTimeScale();
-                        if (acceptPressed) {
-                            SetSlowMoTimeScale(1.0f);
-                        } else if (stepFloat(ts, 0.05f, 1.0f, 0.05f, 0.55f)) {
-                            SetSlowMoTimeScale(ts);
-                        }
+                case 3: { // Game Speed / Slow-Mo (0.05..1.00) — disabled in online MP or while paused
+                    if (!pauseSupported || isPaused) {
+                        break;
+                    }
+                    float ts = GetSlowMoTimeScale();
+                    if (acceptPressed) {
+                        SetSlowMoTimeScale(1.0f);
+                    } else if (stepFloat(ts, 0.05f, 1.0f, 0.05f, 0.55f)) {
+                        SetSlowMoTimeScale(ts);
                     }
                     break;
                 }
@@ -900,7 +907,7 @@ void BuildPhotoModeUiViewModel(
     PhotoModeUiViewModel& vm) noexcept {
     vm = PhotoModeUiViewModel{};
     const Config cfg          = ru::Config::Get();
-    const bool pauseSupported = g_pauseSupportedInSession.load(std::memory_order_acquire);
+    const bool pauseSupported = IsPauseSupportedInCurrentSession();
     const bool isPaused       = g_simPausedInPhotoMode.load(std::memory_order_acquire);
 
     vm.active               = true;
@@ -938,11 +945,12 @@ void BuildPhotoModeUiViewModel(
     auto pushSelector = [&](const char* label, const char* value, bool enabled = true, bool canPrev = true, bool canNext = true) {
         if (r >= PhotoModeUiViewModel::kMaxRowsPerTab) return;
         PhotoModeUiRow& row = vm.rows[r++];
-        row.label   = label;
-        row.kind    = UiRowKind::Selector;
-        row.enabled = enabled;
-        row.canPrev = canPrev && enabled;
-        row.canNext = canNext && enabled;
+        row.label    = label;
+        row.kind     = UiRowKind::Selector;
+        row.enabled  = enabled;
+        row.disabled = !enabled;
+        row.canPrev  = canPrev && enabled;
+        row.canNext  = canNext && enabled;
         std::snprintf(row.valueText, sizeof(row.valueText), "%s", value ? value : "");
     };
     auto pushSlider = [&](const char* label, float norm, const char* value, bool bipolar = false, bool enabled = true) {
@@ -952,14 +960,16 @@ void BuildPhotoModeUiViewModel(
         row.kind            = bipolar ? UiRowKind::BipolarSlider : UiRowKind::Slider;
         row.normalizedValue = bipolar ? fb::clamp(norm, -1.0f, 1.0f) : fb::clamp(norm, 0.0f, 1.0f);
         row.enabled         = enabled;
+        row.disabled        = !enabled;
         std::snprintf(row.valueText, sizeof(row.valueText), "%s", value ? value : "");
     };
     auto pushAction = [&](const char* label, const char* badge, bool enabled = true) {
         if (r >= PhotoModeUiViewModel::kMaxRowsPerTab) return;
         PhotoModeUiRow& row = vm.rows[r++];
-        row.label   = label;
-        row.kind    = UiRowKind::Action;
-        row.enabled = enabled;
+        row.label    = label;
+        row.kind     = UiRowKind::Action;
+        row.enabled  = enabled;
+        row.disabled = !enabled;
         std::snprintf(row.valueText, sizeof(row.valueText), "%s", badge ? badge : "[ENTER]");
     };
 
@@ -1036,13 +1046,19 @@ void BuildPhotoModeUiViewModel(
         case PhotoModeTab::WorldAndCar: {
             pushSelector("ID_RU_PHOTO_MODE_CAMERA_MODE", (cam.mode == CameraMode::FreeFly) ? "Free-Fly" : "Orbit");
             pushSelector("ID_RU_PHOTO_MODE_WORLD_PAUSE",
-                         pauseSupported ? (isPaused ? "Paused" : "Live") : "Live (Online)",
+                         pauseSupported ? (isPaused ? "Paused" : "Live") : "LIVE (ONLINE)",
                          pauseSupported);
-            pushAction("Frame Step (+1 Tick)", vm.usingController ? "[A] STEP" : "[T] STEP", pauseSupported && isPaused);
+            pushAction("Frame Step (+1 Tick)",
+                       pauseSupported ? (vm.usingController ? "[A] STEP" : "[T] STEP") : "UNAVAILABLE",
+                       pauseSupported && isPaused);
 
             const float ts = GetSlowMoTimeScale();
-            std::snprintf(val, sizeof(val), "%.2fx", ts);
-            pushSlider("ID_RU_PHOTO_MODE_TIME_SCALE", (ts - 0.05f) / 0.95f, val, false, pauseSupported && !isPaused);
+            if (pauseSupported) {
+                std::snprintf(val, sizeof(val), "%.2fx", ts);
+                pushSlider("ID_RU_PHOTO_MODE_TIME_SCALE", (ts - 0.05f) / 0.95f, val, false, !isPaused);
+            } else {
+                pushSlider("ID_RU_PHOTO_MODE_TIME_SCALE", 1.0f, "UNAVAILABLE", false, false);
+            }
 
             FormatTimeOfDay(g_worldState.todHours, val);
             pushSlider("ID_RU_PHOTO_MODE_TOD", g_worldState.todHours / 24.0f, val);
@@ -1648,6 +1664,21 @@ bool OnCameraPostFrameUpdate(
     // Save current raw state as previous for next frame's edge detection
     std::memcpy(g_prevKeys, keys, sizeof(g_prevKeys));
     g_prevPadButtons = padBtns;
+
+    // Refresh 5-factor Solo SP pause eligibility live each frame (handles remote player joining mid-session)
+    const bool livePauseEligible = ru::gameplay::IsPhotoModePauseEligible();
+    const bool prevPauseEligible = g_pauseSupportedInSession.exchange(livePauseEligible, std::memory_order_acq_rel);
+    if (!livePauseEligible) {
+        if (g_simPausedInPhotoMode.exchange(false, std::memory_order_acq_rel)) {
+            ru::gameplay::SetPhotoModePauseRequested(false);
+        }
+        if (g_slowMoScale.exchange(1.0f, std::memory_order_acq_rel) != 1.0f) {
+            ru::gameplay::SetPhotoModeTimeScale(1.0f);
+        }
+        if (prevPauseEligible) {
+            ShowPhotoModeToast("LIVE SESSION - PAUSE DISABLED", 3.0f);
+        }
+    }
 
     // 5. Invoke optional external UI callback (if registered)
     UiCallbacks ui{};

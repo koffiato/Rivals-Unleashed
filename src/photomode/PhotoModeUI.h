@@ -36,7 +36,8 @@ struct PhotoModeUiRow {
     float normalizedValue = 0.0f; // [0..1] for Slider, [-1..+1] for BipolarSlider
     bool canPrev = true;          // Left chevron state for Selector rows
     bool canNext = true;          // Right chevron state for Selector rows
-    bool enabled = true;          // False dims row (e.g. Pause/ToD/Weather in live multiplayer)
+    bool enabled = true;          // False dims row (kept synced with !disabled)
+    bool disabled = false;        // True greys out row & suppresses selector arrows (e.g. Pause/Time in MP)
 };
 
 struct PhotoModeUiViewModel {

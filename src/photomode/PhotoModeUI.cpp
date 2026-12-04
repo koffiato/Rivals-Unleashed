@@ -1525,20 +1525,25 @@ void ApplyLiveVisualsToEntities(
             }
 
             const PhotoModeUiRow& row = vm.rows[rowIdx];
-            const bool isSel = (rowIdx == selIdx);
+            const bool isSel      = (rowIdx == selIdx);
+            const bool isDisabled = row.disabled || !row.enabled;
             const float ry = 256.0f + static_cast<float>(vis) * 72.0f;
 
             SetSlotVisible(slot.bg, true);
-            SetSlotColor(slot.bg, isSel ? kColorRowFocus : kColorRowIdle, isSel ? 0.90f : 0.52f);
+            SetSlotColor(
+                slot.bg,
+                isDisabled ? (isSel ? kColorRowIdle : kColorPanelBg) : (isSel ? kColorRowFocus : kColorRowIdle),
+                isDisabled ? (isSel ? 0.52f : 0.34f) : (isSel ? 0.90f : 0.52f));
 
             SetSlotVisible(slot.accentBar, isSel);
             if (isSel) {
-                SetSlotColor(slot.accentBar, row.enabled ? accent : kColorMutedGrey, 1.0f);
+                SetSlotColor(slot.accentBar, isDisabled ? kColorDimGrey : accent, isDisabled ? 0.45f : 1.0f);
             }
 
-            const RgbColor lblCol = !row.enabled ? kColorDimGrey : (isSel ? kColorWhite : kColorLightGrey);
+            const RgbColor textCol = isDisabled ? kColorDimGrey : (isSel ? kColorWhite : kColorLightGrey);
+            const float textAlpha  = isDisabled ? 0.45f : 0.96f;
             SetSlotVisible(slot.label, true);
-            SetSlotColor(slot.label, lblCol, row.enabled ? 0.96f : 0.65f);
+            SetSlotColor(slot.label, textCol, textAlpha);
             SetSlotText(slot.label, row.label);
 
             const bool isSlider  = (row.kind == UiRowKind::Slider || row.kind == UiRowKind::BipolarSlider);
@@ -1546,9 +1551,14 @@ void ApplyLiveVisualsToEntities(
 
             char valBuf[80]{};
             if (row.kind == UiRowKind::Selector) {
-                const char* leftArrow  = row.canPrev ? "< " : "  ";
-                const char* rightArrow = row.canNext ? " >" : "  ";
-                std::snprintf(valBuf, sizeof(valBuf), "%s%s%s", leftArrow, row.valueText, rightArrow);
+                if (isDisabled) {
+                    // Never show active < > selector arrows on disabled rows, even when highlighted
+                    std::snprintf(valBuf, sizeof(valBuf), "%s", row.valueText);
+                } else {
+                    const char* leftArrow  = row.canPrev ? "< " : "  ";
+                    const char* rightArrow = row.canNext ? " >" : "  ";
+                    std::snprintf(valBuf, sizeof(valBuf), "%s%s%s", leftArrow, row.valueText, rightArrow);
+                }
                 SetSlotRect(slot.value, 512.0f, ry, 292.0f, 64.0f);
             } else if (row.kind == UiRowKind::Action) {
                 std::snprintf(valBuf, sizeof(valBuf), "%s", row.valueText[0] ? row.valueText : "[ENTER]");
@@ -1558,7 +1568,7 @@ void ApplyLiveVisualsToEntities(
                 SetSlotRect(slot.value, 512.0f, ry + 4.0f, 292.0f, 36.0f);
             }
             SetSlotVisible(slot.value, true);
-            SetSlotColor(slot.value, !row.enabled ? kColorDimGrey : (isSel ? kColorWhite : kColorLightGrey), row.enabled ? 0.96f : 0.65f);
+            SetSlotColor(slot.value, textCol, textAlpha);
             SetSlotText(slot.value, valBuf);
 
             SetSlotVisible(slot.track, isSlider);
@@ -1581,10 +1591,14 @@ void ApplyLiveVisualsToEntities(
                     const float fillW = std::max(2.0f, t * kTrackW);
                     SetSlotRect(slot.fill, kTrackX, barY, fillW, 6.0f);
                 }
+                SetSlotColor(slot.track, isDisabled ? kColorDimGrey : kColorTrackBg, isDisabled ? 0.35f : 0.85f);
                 SetSlotColor(
                     slot.fill,
-                    !row.enabled ? kColorDimGrey : (isSel ? accent : kColorLightGrey),
-                    row.enabled ? 0.98f : 0.55f);
+                    isDisabled ? kColorDimGrey : (isSel ? accent : kColorLightGrey),
+                    isDisabled ? 0.35f : 0.98f);
+                if (isBipolar) {
+                    SetSlotColor(slot.zeroTick, isDisabled ? kColorDimGrey : kColorWhite, isDisabled ? 0.30f : 0.65f);
+                }
             }
         }
     } else {
