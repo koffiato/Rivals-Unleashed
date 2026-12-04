@@ -1084,6 +1084,7 @@ struct StagedDisplayState {
     int resolutionScale = 100;
     AntiAliasingMode antiAliasing = AntiAliasingMode::SMAA;
     int aaIndex = 2;
+    bool hbaoFull = false;
 };
 
 constexpr size_t kSelectorKindCount = static_cast<size_t>(CustomSelectorKind::Count);
@@ -1127,6 +1128,7 @@ std::array<void*, kMaxTrackedWidgetSlots> g_activeScreenResWidgets{};
 std::array<void*, kMaxTrackedRenderEntities> g_activeRenderEnumEntities{};
 std::array<void*, kMaxTrackedRenderBoolEntities> g_activeRenderBoolEntities{};
 std::atomic<bool> g_applyingGraphicsPreset{false};
+std::atomic<bool> g_aoPromotedToProfile{false};
 
 std::atomic<const void*> g_gameplayAnchorBoolData{nullptr};
 std::atomic<const void*> g_gameplayAnchorOptionAsset{nullptr};
@@ -1888,6 +1890,7 @@ void SyncStagedStateFromLiveConfig() noexcept {
     g_stagedDisplay.vsyncOn = liveVsync;
     g_stagedDisplay.configVsync = cfg.vsync;
     g_stagedDisplay.resolutionScale = clampedScale;
+    g_stagedDisplay.hbaoFull = cfg.hbaoFull;
     RebuildDisplayChoiceTablesLocked(cfg.maxFps, cfg.antiAliasing, refreshHz);
     g_snapshotDisplay = g_stagedDisplay;
     ReleaseSRWLockExclusive(&g_uiLock);
@@ -1911,6 +1914,7 @@ void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApp
     cfg.maxFps = state.maxFps;
     cfg.resolutionScale = ClampResolutionScaleStep(state.resolutionScale);
     cfg.antiAliasing = state.antiAliasing;
+    cfg.hbaoFull = state.hbaoFull;
     Config::Update(cfg);
 
     SetRenderProfileBoolSeh("FullscreenEnabled", state.windowMode == WindowMode::Fullscreen);
@@ -2241,8 +2245,56 @@ void __fastcall Hooked_LocMgrGetStringVt17(void* self, const char* sid, char* ou
     g_locMgrVt17Hook->call<void>(self, sid, outBuf, bufSize);
 }
 
+void PatchAmbientOcclusionFourthTier(void* aoOptionEnumAsset) noexcept;
+
+void SyncAmbientOcclusionProfileFromConfig() noexcept {
+    if (g_aoPromotedToProfile.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    const int32_t curAo = GetProfileEnumIndexSeh(1, "AmbientOcclusion", -1);
+    Config cfg = Config::Get();
+    if (curAo == 3) {
+        // Legacy PROFILEOPTIONS_profile already saved index 3: adopt into INI config.
+        if (!cfg.hbaoFull) {
+            cfg.hbaoFull = true;
+            Config::Update(cfg);
+        }
+    } else if (curAo == 2 && cfg.hbaoFull) {
+        // Promote stock-safe saved HBAO (2) back to HBAO Full (3) in memory.
+        SetProfileEnumIndexSeh(1, "AmbientOcclusion", 3);
+    } else if ((curAo == 0 || curAo == 1) && cfg.hbaoFull) {
+        // User lowered AO to Off/SSAO in stock; respect it and clear stale HbaoFull flag.
+        cfg.hbaoFull = false;
+        Config::Update(cfg);
+    }
+}
+
 bool __fastcall Hooked_ProfileOptionsSaveSettings(void* mgr) {
+    const int32_t curAo = GetProfileEnumIndexSeh(1, "AmbientOcclusion", -1);
+    const bool wasHbaoFull = (curAo == 3);
+    if (wasHbaoFull) {
+        Config cfg = Config::Get();
+        if (!cfg.hbaoFull) {
+            cfg.hbaoFull = true;
+            Config::Update(cfg);
+        }
+        // Clamp to stock-valid HBAO (2) while Frostbite synchronously serializes
+        // PROFILEOPTIONS_profile so disabling the mod never crashes stock NFS14.exe.
+        SetProfileEnumIndexSeh(1, "AmbientOcclusion", 2);
+    } else if (curAo == 0 || curAo == 1 ||
+               (curAo == 2 && g_aoPromotedToProfile.load(std::memory_order_acquire))) {
+        Config cfg = Config::Get();
+        if (cfg.hbaoFull) {
+            cfg.hbaoFull = false;
+            Config::Update(cfg);
+        }
+    }
+
     const bool ok = g_saveSettingsHook->call<bool>(mgr);
+
+    if (wasHbaoFull) {
+        SetProfileEnumIndexSeh(1, "AmbientOcclusion", 3);
+    }
     (void)Config::Save();
     return ok;
 }
@@ -2387,6 +2439,30 @@ void __fastcall Hooked_ProfileOptionResOnEvent(void* self, const void* entityEve
 }
 
 void __fastcall Hooked_ProfileOptionEnumSyncOutput(void* self) {
+    if (self) {
+        uintptr_t selfData = 0;
+        uintptr_t optPtr = 0;
+        int32_t cat = -1;
+        const char* uid = nullptr;
+        if (SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x28, selfData) && IsPlausibleAddr(selfData) &&
+            SafeReadPtr(selfData + 0x18, optPtr) && IsPlausibleAddr(optPtr) &&
+            SafeReadI32(optPtr + 0x20, cat) &&
+            SafeReadCStr(optPtr + 0x18, uid) && uid) {
+            if (cat == 1 && std::strcmp(uid, "AmbientOcclusion") == 0) {
+                PatchAmbientOcclusionFourthTier(reinterpret_cast<void*>(optPtr));
+            }
+            const ProfileOptionDataEnumItem* items = nullptr;
+            const size_t count = ReadFbArraySpan<ProfileOptionDataEnumItem>(optPtr + 0x28, items);
+            if (count > 0) {
+                const int32_t curIdx = GetProfileEnumIndexSeh(cat, uid, 0);
+                if (curIdx < 0 || static_cast<size_t>(curIdx) >= count) {
+                    SetProfileEnumIndexSeh(
+                        cat, uid, std::clamp(curIdx, 0, static_cast<int32_t>(count - 1)));
+                }
+            }
+        }
+    }
+
     g_profileOptionEnumSyncOutHook->call<void>(self);
 
     if (!self) {
@@ -2678,10 +2754,13 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             SyncStagedStateFromLiveConfig();
             RefreshAllDisplayCustomWidgets();
         } else if (evId == kEvent_Apply) {
+            const int32_t curAo = GetProfileEnumIndexSeh(1, "AmbientOcclusion", 2);
+            const bool wantHbaoFull = (curAo == 3);
             StagedDisplayState toApply{};
-            AcquireSRWLockShared(&g_uiLock);
+            AcquireSRWLockExclusive(&g_uiLock);
+            g_stagedDisplay.hbaoFull = wantHbaoFull;
             toApply = g_stagedDisplay;
-            ReleaseSRWLockShared(&g_uiLock);
+            ReleaseSRWLockExclusive(&g_uiLock);
 
             CommitDisplayStateLive(toApply, true);
         } else if (evId == kEvent_Revert) {
@@ -2704,6 +2783,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             g_stagedDisplay.vsyncOn = defaultVsync;
             g_stagedDisplay.configVsync = shipped.vsync;
             g_stagedDisplay.resolutionScale = defaultScale;
+            g_stagedDisplay.hbaoFull = shipped.hbaoFull;
             RebuildDisplayChoiceTablesLocked(shipped.maxFps, shipped.antiAliasing, refreshHz);
             ReleaseSRWLockExclusive(&g_uiLock);
 
@@ -2892,6 +2972,10 @@ void PatchAmbientOcclusionFourthTier(void* aoOptionEnumAsset) noexcept {
     const auto optAddr = reinterpret_cast<uintptr_t>(aoOptionEnumAsset);
     const ProfileOptionDataEnumItem* oldItems = nullptr;
     const size_t count = ReadFbArraySpan<ProfileOptionDataEnumItem>(optAddr + 0x28, oldItems);
+    if (count == 4) {
+        SyncAmbientOcclusionProfileFromConfig();
+        return;
+    }
     if (count != 3 || !oldItems) {
         return;
     }
@@ -2903,6 +2987,7 @@ void PatchAmbientOcclusionFourthTier(void* aoOptionEnumAsset) noexcept {
     items[3].isDefault = false;
     if (auto* newArr = AllocFbArray(items, 4)) {
         WriteFieldSafe<ProfileOptionDataEnumItem*>(optAddr + 0x28, newArr);
+        SyncAmbientOcclusionProfileFromConfig();
     }
 }
 
