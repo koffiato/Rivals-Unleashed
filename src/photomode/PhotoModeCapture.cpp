@@ -91,8 +91,8 @@ constexpr GUID kGuidContainerFormatPng = {
 constexpr GUID kGuidWicPixelFormat24bppBGR = {
     0x6fddc324, 0x4e03, 0x4bfe, {0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0c}
 };
-constexpr GUID kFolderIdPictures = {
-    0x33E28130, 0x4E1E, 0x4676, {0x83, 0x5A, 0x98, 0x39, 0x5C, 0x3B, 0xC3, 0xBB}
+constexpr GUID kFolderIdDocuments = {
+    0xFDD39AD0, 0x238F, 0x46AF, {0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7}
 };
 
 enum class CapturePhase : uint32_t {
@@ -888,13 +888,13 @@ bool ConvertToOpaque24bppBgr(
 
 std::wstring ResolveScreenshotOutputDir() {
     std::wstring baseDir;
-    PWSTR knownPictures = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(kFolderIdPictures, KF_FLAG_CREATE, nullptr, &knownPictures)) &&
-        knownPictures != nullptr && knownPictures[0] != L'\0') {
-        baseDir.assign(knownPictures);
+    PWSTR knownDocuments = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(kFolderIdDocuments, KF_FLAG_CREATE, nullptr, &knownDocuments)) &&
+        knownDocuments != nullptr && knownDocuments[0] != L'\0') {
+        baseDir.assign(knownDocuments);
     }
-    if (knownPictures) {
-        CoTaskMemFree(knownPictures);
+    if (knownDocuments) {
+        CoTaskMemFree(knownDocuments);
     }
 
     if (baseDir.empty()) {
@@ -902,7 +902,7 @@ std::wstring ResolveScreenshotOutputDir() {
         const DWORD len = GetEnvironmentVariableW(L"USERPROFILE", userProfile, MAX_PATH);
         if (len > 0 && len < MAX_PATH) {
             baseDir.assign(userProfile, len);
-            baseDir += L"\\Pictures";
+            baseDir += L"\\Documents";
         } else {
             baseDir = L".";
         }
@@ -911,7 +911,7 @@ std::wstring ResolveScreenshotOutputDir() {
     if (!baseDir.empty() && baseDir.back() != L'\\' && baseDir.back() != L'/') {
         baseDir.push_back(L'\\');
     }
-    baseDir += L"Need for Speed Rivals";
+    baseDir += L"Ghost Games\\Need for Speed(TM) Rivals\\Screenshots";
 
     SHCreateDirectoryExW(nullptr, baseDir.c_str(), nullptr);
     return baseDir;
