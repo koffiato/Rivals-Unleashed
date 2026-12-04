@@ -224,7 +224,7 @@ struct MasterPatchTargets {
 #pragma warning(disable : 4324) // Intentional 64-byte cache-line padding to prevent worker false sharing
 #endif
 struct Tier2DryState {
-    MasterPatchTargets    targets[2]{};
+    MasterPatchTargets    targets[4]{};
     std::atomic<uint32_t> activeTargetIdx{0};
     std::atomic<bool>     tier2Armed{false};
 
@@ -849,7 +849,8 @@ void PublishDiagRecordLocked(const DiagRecord& rec) noexcept {
     }
     g_lastPublishedDiag = rec;
     const uint32_t seq = g_diagSeq.load(std::memory_order_relaxed);
-    g_diagSeq.store(seq + 1U, std::memory_order_release); // odd = write in progress
+    g_diagSeq.store(seq + 1U, std::memory_order_relaxed); // odd = write in progress
+    std::atomic_thread_fence(std::memory_order_release);
     g_diagRecord = rec;
     g_diagSeq.store(seq + 2U, std::memory_order_release); // even = stable
 }
@@ -878,8 +879,8 @@ bool TryRefreshMasterPatch(int64_t nowQpc) noexcept {
         return wasArmed;
     }
 
-    const uint32_t curIdx = g_tier2.activeTargetIdx.load(std::memory_order_acquire);
-    const MasterPatchTargets& curTargets = g_tier2.targets[curIdx];
+    const uint32_t curIdx = g_tier2.activeTargetIdx.load(std::memory_order_acquire) & 3U;
+    const MasterPatchTargets curTargets = g_tier2.targets[curIdx];
 
     // Steady-state fast path: same GraphRunner already fingerprinted.
     if (g_tier2.tier2Armed.load(std::memory_order_acquire) && curTargets.graphRunner == liveRunner) {
@@ -904,7 +905,7 @@ bool TryRefreshMasterPatch(int64_t nowQpc) noexcept {
 
     if (TryFingerprintMasterPatchSeh(liveRunner, nextTargets, voiceCount, failStage, failDetail)) {
         const uint32_t lfeStatus = MaintainLfeRoutePatchSeh(nextTargets.lfeRoutePtr);
-        const uint32_t nextIdx   = 1U - curIdx;
+        const uint32_t nextIdx   = (curIdx + 1U) & 3U;
         g_tier2.targets[nextIdx] = nextTargets;
         g_tier2.activeTargetIdx.store(nextIdx, std::memory_order_release);
         g_tier2.activeSlotMask.store(0U, std::memory_order_release);
@@ -1009,7 +1010,7 @@ int __fastcall Hooked_SendProcess(uint8_t* self, uint8_t* ctx, uint8_t forceGain
         return orig ? orig(self, ctx, forceGainJump) : 1;
     }
 
-    const MasterPatchTargets& t = g_tier2.targets[g_tier2.activeTargetIdx.load(std::memory_order_acquire)];
+    const MasterPatchTargets t = g_tier2.targets[g_tier2.activeTargetIdx.load(std::memory_order_acquire) & 3U];
 
     uint32_t slot = kDrySlotCount;
     for (uint32_t s = 0; s < kDrySlotCount; ++s) {
@@ -1330,7 +1331,7 @@ void __fastcall Hooked_HrtfEncoderProcess(
     }
 
     if (tier2Active && dryMask != 0U) {
-        const MasterPatchTargets& t = g_tier2.targets[g_tier2.activeTargetIdx.load(std::memory_order_acquire)];
+        const MasterPatchTargets t = g_tier2.targets[g_tier2.activeTargetIdx.load(std::memory_order_acquire) & 3U];
         float gSfx    = 1.0f;
         float gMaster = 1.0f;
         if (!TryReadMasterPatchGainsSeh(t, gSfx, gMaster)) {
@@ -1411,8 +1412,8 @@ void RestoreLfeRouteOnShutdownSeh() noexcept {
     if (!TryReadMasterPatchRunnerSeh(liveRunner)) {
         return;
     }
-    const uint32_t curIdx = g_tier2.activeTargetIdx.load(std::memory_order_acquire);
-    const MasterPatchTargets& t = g_tier2.targets[curIdx];
+    const uint32_t curIdx = g_tier2.activeTargetIdx.load(std::memory_order_acquire) & 3U;
+    const MasterPatchTargets t = g_tier2.targets[curIdx];
     if (t.graphRunner != liveRunner || !t.lfeRoutePtr) {
         return;
     }
