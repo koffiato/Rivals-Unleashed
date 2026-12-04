@@ -11,6 +11,7 @@
 
 #include <filesystem>
 #include <mutex>
+#include <string>
 
 namespace {
 
@@ -30,6 +31,24 @@ FnDllRegisterServer g_pDllRegisterServer = nullptr;
 FnDllUnregisterServer g_pDllUnregisterServer = nullptr;
 FnGetdfDIJoystick g_pGetdfDIJoystick = nullptr;
 
+std::string WideToUtf8(const std::wstring& wide) noexcept {
+    if (wide.empty()) {
+        return {};
+    }
+    const int needed = WideCharToMultiByte(
+        CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return {};
+    }
+    std::string out(static_cast<size_t>(needed), '\0');
+    const int written = WideCharToMultiByte(
+        CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), out.data(), needed, nullptr, nullptr);
+    if (written <= 0) {
+        return {};
+    }
+    return out;
+}
+
 void EnsureRealDInput8Loaded() {
     std::call_once(g_loadRealDllOnce, []() {
         wchar_t sysDir[MAX_PATH * 2]{};
@@ -43,7 +62,7 @@ void EnsureRealDInput8Loaded() {
             g_realDInput8 = LoadLibraryW(dllPath.c_str());
         }
         if (!g_realDInput8) {
-            ru::log::Error("Failed to load system dinput8.dll from %s (err=%lu)", dllPath.string().c_str(), GetLastError());
+            ru::log::Error("Failed to load system dinput8.dll from %s (err=%lu)", WideToUtf8(dllPath.native()).c_str(), GetLastError());
             return;
         }
 

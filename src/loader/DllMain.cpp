@@ -57,13 +57,22 @@ std::filesystem::path GetModuleDirectory(HMODULE mod) {
     return std::filesystem::path(buf).parent_path();
 }
 
-std::wstring GetExecutableFilename() {
-    wchar_t buf[MAX_PATH * 4]{};
-    const DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
-    if (len == 0 || len >= std::size(buf)) {
+std::string WideToUtf8(const std::wstring& wide) noexcept {
+    if (wide.empty()) {
         return {};
     }
-    return std::filesystem::path(buf).filename().wstring();
+    const int needed = WideCharToMultiByte(
+        CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return {};
+    }
+    std::string out(static_cast<size_t>(needed), '\0');
+    const int written = WideCharToMultiByte(
+        CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), out.data(), needed, nullptr, nullptr);
+    if (written <= 0) {
+        return {};
+    }
+    return out;
 }
 
 const char* GetBuildTargetName() {
@@ -80,10 +89,14 @@ void InitializeAllSubsystems() {
     // Pin our module for the lifetime of the process so COM CoFreeUnusedLibraries or
     // external FreeLibrary calls cannot unmap active detours, vtable patches, or cloned strings.
     HMODULE pinnedMod = nullptr;
-    GetModuleHandleExW(
-        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-        reinterpret_cast<LPCWSTR>(&InitializeAllSubsystems),
-        &pinnedMod);
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(&InitializeAllSubsystems),
+            &pinnedMod)) {
+        log::Error("Failed to pin Rivals-Unleashed module in memory (err=%lu); aborting hook installation.",
+                   GetLastError());
+        return;
+    }
 
     const MH_STATUS mhStatus = MH_Initialize();
     if (mhStatus == MH_OK || mhStatus == MH_ERROR_ALREADY_INITIALIZED) {
@@ -175,15 +188,6 @@ void OnProcessAttach(HINSTANCE hinstDLL) {
 
     // Quick check before creating mutex/log: ignore helper processes like ActivationUI.exe
     if (!mem::IsMainExecutableRivalsX64()) {
-        const std::wstring exeName = GetExecutableFilename();
-        if (_wcsicmp(exeName.c_str(), L"NFS14_x86.exe") == 0) {
-            const std::filesystem::path exeDir = GetModuleDirectory(nullptr);
-            if (!exeDir.empty()) {
-                log::Init(exeDir / L"RivalsUnleashed.log", false);
-                log::Warn("Detected 32-bit NFS14_x86.exe. Rivals-Unleashed requires 64-bit NFS14.exe; staying inactive.");
-                log::Shutdown();
-            }
-        }
         return;
     }
 
@@ -217,7 +221,7 @@ void OnProcessAttach(HINSTANCE hinstDLL) {
     log::Init(exeDir / L"RivalsUnleashed.log", cfg.debugLog);
     log::Info("Rivals-Unleashed v1.4.0 attached via %s (PID=%lu)", GetBuildTargetName(), GetCurrentProcessId());
     if (iniFound) {
-        log::Info("Loaded configuration from %s", iniPath.string().c_str());
+        log::Info("Loaded configuration from %s", WideToUtf8(iniPath.native()).c_str());
     } else {
         log::Info("RivalsUnleashed.ini not found; using built-in defaults (MaxFps=%d)", cfg.maxFps);
     }
@@ -240,20 +244,22 @@ void OnProcessDetach(LPVOID lpvReserved) {
         return;
     }
 
+    photomode::ShutdownPhotoModeCapture();
     photomode::ShutdownPhotoMode();
     photomode::ShutdownPhotoModeUI();
     photomode::ShutdownPhotoModeWorld();
     photomode::ShutdownPhotoModeEffects();
-    photomode::ShutdownPhotoModeCapture();
     photomode::ShutdownShippedLuts();
     display::ShutdownDisplayAndInputHooks();
-    input::ShutdownImpulseTriggerSupport();
+    input::ShutdownImpulseTriggerSupport(true);
+    audio::ShutdownGinsuAudioFixes();
     interp::ShutdownHelicopterInterpolation();
     audio::ShutdownHeadphoneBinauralFix();
     display::ShutdownDiaphragmDof();
     display::ShutdownSmaaT2xFix();
-    engine::ShutdownEngineSettings();
     gameplay::ShutdownSinglePlayerPauseFix();
+    gameplay::ShutdownLoadingFixes();
+    engine::ShutdownEngineSettings();
     pathfinding::ShutdownPathfindingFix();
     diag::ShutdownHangDebugger();
 
