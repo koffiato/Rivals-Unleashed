@@ -5,7 +5,8 @@
 
 namespace ru::photomode {
 
-inline constexpr int kFStopCount = 10; // 0 = Off, 1..9 = f/1.4 .. f/22
+inline constexpr int kFStopCount        = 9; // 0..8 = f/1.4, f/2.0, f/2.8, f/4.0, f/5.6, f/8.0, f/11, f/16, f/22 (NO Off state)
+inline constexpr int kDefaultFStopIndex = 4; // f/5.6
 
 // Complete 100% native Frostbite 3 Photo Mode post-processing state (Tabs 1, 2, 3).
 // NOTE: Lens Distortion is intentionally omitted (verified zero native fullscreen distortion shader in NFS14.exe).
@@ -15,14 +16,14 @@ struct PhotoModeEffectsState {
     float lutStrength = 1.0f;  // 0.0f..1.0f native ColorGradingUpdater blend weight
 
     // Tab 2: CAMERA EFFECTS (100% native Frostbite 3 pipelines)
-    int   dofMode             = 0;     // 0 = Bokeh (DofMethod_Sprite=1), 1 = Gaussian Near+Far (DofMethod_Gaussian=0)
-    int   fStopIndex          = 0;     // 0 = Off, 1..9 = f/1.4, f/2.0, f/2.8, f/4.0, f/5.6, f/8.0, f/11, f/16, f/22
-    bool  autoFocus           = true;  // true = use autoFocusDistM, false = use manualFocusDist
-    float manualFocusDist     = 6.0f;  // 0.5f..500.0f meters
-    float vignette            = 0.0f;  // 0.0f..1.0f (ForceVignette* with BlurEnable=0 to kill edge-blur)
-    float filmGrain           = 0.0f;  // 0.0f..1.0f (GPPS FilmGrain with VE FilmGrain.Enable=0)
-    float chromaticAberration = 0.0f;  // 0.0f..1.0f (native LensScope CA, complementary RGB channels)
-    bool  lensFlare           = true;  // WorldRenderSettings::LensFlaresEnable + SunFlareEffectState::Enable
+    int   dofMode             = 0;                  // 0 = Bokeh (DofMethod_Sprite=1), 1 = Gaussian Near+Far (DofMethod_Gaussian=0)
+    int   fStopIndex          = kDefaultFStopIndex; // 0..8 = f/1.4, f/2.0, f/2.8, f/4.0, f/5.6, f/8.0, f/11, f/16, f/22 (always-on)
+    bool  autoFocus           = true;               // true = use autoFocusDistM, false = use manualFocusDist
+    float manualFocusDist     = 6.0f;               // 0.5f..500.0f meters
+    float vignette            = 0.0f;               // 0.0f..1.0f (ForceVignette* with BlurEnable=0 to kill edge-blur)
+    float filmGrain           = 0.0f;               // 0.0f..1.0f (GPPS FilmGrain with VE FilmGrain.Enable=0)
+    float chromaticAberration = 0.0f;               // 0.0f..1.0f (native full-res Chromostereopsis radial RGB CA in Combine)
+    bool  lensFlare           = true;               // WorldRenderSettings::LensFlaresEnable + SunFlareEffectState::Enable
 
     // Tab 3: COLOR & EXPOSURE (100% native GlobalPostProcessSettings)
     float exposureEv    = 0.0f; // -3.0f..+3.0f EV stops (0.0f = scene auto-exposure untouched)
@@ -40,10 +41,10 @@ struct PhotoModeEffectsState {
     bool rollingShotMotionBlur = false; // If true, keeps MotionBlurEnable active for rolling shots
 };
 
-// Returns aperture N for fStopIndex (1..9), or 0.0f when Off (0).
+// Clamps fStopIndex to [0, kFStopCount - 1] and returns physical aperture N (1.4f..22.0f).
 float GetFStopValue(int fStopIndex) noexcept;
 
-// Returns human-readable aperture label ("OFF", "f/1.4", ..., "f/22").
+// Clamps fStopIndex to [0, kFStopCount - 1] and returns human-readable aperture label ("f/1.4" .. "f/22").
 const char* GetFStopLabel(int fStopIndex) noexcept;
 
 // Returns human-readable tonemapper label ("Default", "Linear", "Filmic", "Filmic Neutral").

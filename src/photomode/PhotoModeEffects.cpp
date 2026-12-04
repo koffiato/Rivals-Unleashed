@@ -81,9 +81,10 @@ constexpr uint8_t   kPrologueDrawRadialMotionBlur[16] = {
 constexpr size_t kOffVemTonemapBloomScale = 0x12A0ULL; // Vec3 (0x1150 + 0x150 + 0x00)
 constexpr size_t kOffVemTonemapMiddleGray = 0x12B8ULL; // float (0x1150 + 0x150 + 0x18)
 constexpr size_t kOffVemSunFlareEnable    = 0x1844ULL; // bool (0x1150 + 0x4C0 + 0x234)
+constexpr size_t kOffVemDofBlurFilter     = 0x18B0ULL; // s32 BlurFilter (0x1150 + 0x750 + 0x10; 0=None,1=3px..6=31px)
 constexpr size_t kOffVemDofEnable         = 0x18F8ULL; // bool (0x1150 + 0x750 + 0x58)
 constexpr size_t kOffVemFilmGrainEnable   = 0x1978ULL; // bool (0x1150 + 0x800 + 0x28)
-constexpr size_t kOffVemLensScopeState    = 0x1990ULL; // LensScopeState (0x1150 + 0x840)
+constexpr size_t kOffVemLensScopeEnable   = 0x19E0ULL; // bool (0x1150 + 0x840 + 0x50)
 
 // ColorGradingUpdater always-resident identity LUT pointer offset:
 constexpr size_t kOffCguIdentityLutTex    = 0x11F0ULL;
@@ -112,11 +113,15 @@ constexpr size_t kOffGppsForceSpriteDofBlurMax        = 0x0E4ULL; // f32 (== -1 
 constexpr size_t kOffGppsForceVignetteScale           = 0x0E8ULL; // Vec2 (.x == -1 sentinel)
 constexpr size_t kOffGppsForceVignetteExponent        = 0x0F0ULL; // f32 (== -1 sentinel)
 constexpr size_t kOffGppsForceTonemapMethod           = 0x0F4ULL; // s32 (== -1 sentinel; 0..2)
+constexpr size_t kOffGppsForceChromoEnable            = 0x0F8ULL; // s32 (-1 defer, 0 off, 1 on)
+constexpr size_t kOffGppsForceChromoOffset            = 0x0FCULL; // s32 (-1 sentinel; radial shift in pixels)
+constexpr size_t kOffGppsForceChromoScale             = 0x100ULL; // f32 (-1 sentinel; blend 0..1)
 constexpr size_t kOffGppsFilmGrainTextureScale        = 0x104ULL; // Vec2
-constexpr size_t kOffGppsLensScopeColorScale          = 0x10CULL; // f32 (default 6.0; use 1.0!)
+constexpr size_t kOffGppsLensScopeColorScale          = 0x10CULL; // f32 (default 6.0)
 constexpr size_t kOffGppsHue                          = 0x110ULL; // f32 (0.0 neutral)
 constexpr size_t kOffGppsDofMethod                    = 0x13CULL; // s32 (0=Gaussian, 1=Sprite)
 constexpr size_t kOffGppsBlurEnable                   = 0x1E8ULL; // u8 (0 kills Vignette-Edge-Blur)
+constexpr size_t kOffGppsDownsampleBeforeBlurEnable   = 0x1F0ULL; // u8 (1 = half-res separable Gaussian blur)
 constexpr size_t kOffGppsVignetteEnable               = 0x1F2ULL; // u8
 constexpr size_t kOffGppsColorGradingEnable           = 0x1F3ULL; // u8
 constexpr size_t kOffGppsColorTransformEnable         = 0x1F4ULL; // u8
@@ -161,22 +166,6 @@ struct MappedTexture {
 };
 static_assert(sizeof(MappedTexture) == 0x10, "Wrong MappedTexture size!");
 
-struct alignas(16) LensScopeStateLayout {
-    float   color1[4];        // +0x00 Vec3 ChromaticAberrationColor1
-    float   color2[4];        // +0x10 Vec3 ChromaticAberrationColor2
-    int32_t realm;            // +0x20
-    float   blurScale;        // +0x24
-    float   blurCenter[2];    // +0x28 Vec2
-    float   strengths[2];     // +0x30 Vec2 ChromaticAberrationStrengths
-    float   displacement1[2]; // +0x38 Vec2
-    float   displacement2[2]; // +0x40 Vec2
-    float   radialCoeffs[2];  // +0x48 Vec2 RadialBlendDistanceCoefficients
-    uint8_t enable;           // +0x50
-    uint8_t pad[15];          // +0x51..+0x5F
-};
-static_assert(offsetof(LensScopeStateLayout, blurScale) == 0x24, "Wrong LensScopeState::blurScale!");
-static_assert(offsetof(LensScopeStateLayout, enable) == 0x50, "Wrong LensScopeState::enable!");
-
 struct GppsSnapshot {
     bool    valid = false;
     float   forceBloomScale[4]{};
@@ -196,11 +185,15 @@ struct GppsSnapshot {
     float   forceVignetteScale[2]{};
     float   forceVignetteExponent = -1.0f;
     int32_t forceTonemapMethod = -1;
+    int32_t forceChromoEnable = -1;
+    int32_t forceChromoOffset = -1;
+    float   forceChromoScale = -1.0f;
     float   filmGrainTextureScale[2]{};
     float   lensScopeColorScale = 6.0f;
     float   hue = 0.0f;
     int32_t dofMethod = 0;
     uint8_t blurEnable = 1;
+    uint8_t downsampleBeforeBlurEnable = 1;
     uint8_t vignetteEnable = 1;
     uint8_t colorGradingEnable = 1;
     uint8_t colorTransformEnable = 1;
@@ -224,13 +217,12 @@ struct WrsSnapshot {
 
 // Render-thread visible override snapshot (trivially copyable, synced under SRWLOCK).
 struct ActiveVemOverrides {
-    bool  forceDofEnable = false;
-    bool  dofEnabled = false;
-    bool  overrideFilmGrain = true;
-    bool  overrideLensScope = false;
-    bool  lensScopeActive = false;
-    float caAmount = 0.0f;
-    bool  suppressSunFlare = false;
+    bool    forceDofEnable = false;
+    bool    dofEnabled = false;
+    int32_t dofBlurFilter = 4; // BlurFilter enum: 1=3px, 2=5px, 3=7px, 4=9px, 5=15px, 6=31px
+    bool    overrideFilmGrain = true;
+    bool    suppressLensScope = true;
+    bool    suppressSunFlare = false;
 };
 
 // ============================================================================
@@ -401,12 +393,16 @@ bool SnapshotGppsSeh(uint8_t* gpps, GppsSnapshot* out) noexcept {
         std::memcpy(out->forceVignetteScale,     gpps + kOffGppsForceVignetteScale,       8);
         std::memcpy(&out->forceVignetteExponent, gpps + kOffGppsForceVignetteExponent,    4);
         std::memcpy(&out->forceTonemapMethod,    gpps + kOffGppsForceTonemapMethod,       4);
+        std::memcpy(&out->forceChromoEnable,     gpps + kOffGppsForceChromoEnable,        4);
+        std::memcpy(&out->forceChromoOffset,     gpps + kOffGppsForceChromoOffset,        4);
+        std::memcpy(&out->forceChromoScale,      gpps + kOffGppsForceChromoScale,         4);
         std::memcpy(out->filmGrainTextureScale,  gpps + kOffGppsFilmGrainTextureScale,    8);
         std::memcpy(&out->lensScopeColorScale,   gpps + kOffGppsLensScopeColorScale,      4);
         std::memcpy(&out->hue,                   gpps + kOffGppsHue,                      4);
         std::memcpy(&out->dofMethod,             gpps + kOffGppsDofMethod,                4);
-        out->blurEnable            = gpps[kOffGppsBlurEnable];
-        out->vignetteEnable        = gpps[kOffGppsVignetteEnable];
+        out->blurEnable                 = gpps[kOffGppsBlurEnable];
+        out->downsampleBeforeBlurEnable = gpps[kOffGppsDownsampleBeforeBlurEnable];
+        out->vignetteEnable             = gpps[kOffGppsVignetteEnable];
         out->colorGradingEnable    = gpps[kOffGppsColorGradingEnable];
         out->colorTransformEnable  = gpps[kOffGppsColorTransformEnable];
         out->filmGrainEnable       = gpps[kOffGppsFilmGrainEnable];
@@ -447,12 +443,16 @@ void RestoreGppsSeh(uint8_t* gpps, const GppsSnapshot* snap) noexcept {
         std::memcpy(gpps + kOffGppsForceVignetteScale,      snap->forceVignetteScale,    8);
         std::memcpy(gpps + kOffGppsForceVignetteExponent,  &snap->forceVignetteExponent, 4);
         std::memcpy(gpps + kOffGppsForceTonemapMethod,     &snap->forceTonemapMethod,    4);
+        std::memcpy(gpps + kOffGppsForceChromoEnable,      &snap->forceChromoEnable,     4);
+        std::memcpy(gpps + kOffGppsForceChromoOffset,      &snap->forceChromoOffset,     4);
+        std::memcpy(gpps + kOffGppsForceChromoScale,       &snap->forceChromoScale,      4);
         std::memcpy(gpps + kOffGppsFilmGrainTextureScale,   snap->filmGrainTextureScale, 8);
         std::memcpy(gpps + kOffGppsLensScopeColorScale,    &snap->lensScopeColorScale,   4);
         std::memcpy(gpps + kOffGppsHue,                    &snap->hue,                   4);
         std::memcpy(gpps + kOffGppsDofMethod,              &snap->dofMethod,             4);
-        gpps[kOffGppsBlurEnable]            = snap->blurEnable;
-        gpps[kOffGppsVignetteEnable]        = snap->vignetteEnable;
+        gpps[kOffGppsBlurEnable]                 = snap->blurEnable;
+        gpps[kOffGppsDownsampleBeforeBlurEnable] = snap->downsampleBeforeBlurEnable;
+        gpps[kOffGppsVignetteEnable]             = snap->vignetteEnable;
         gpps[kOffGppsColorGradingEnable]    = snap->colorGradingEnable;
         gpps[kOffGppsColorTransformEnable]  = snap->colorTransformEnable;
         gpps[kOffGppsFilmGrainEnable]       = snap->filmGrainEnable;
@@ -526,8 +526,12 @@ void ApplyVemOverridesSeh(uint8_t* vem, const ActiveVemOverrides* ov) noexcept {
     __try {
         // GOTCHA #4: SpriteDoF setup in WorldRenderer::setupView (0x1406D068F) ONLY checks
         // merged VE.Dof.Enable (vem + 0x18F8) and ignores gpps->ForceDofEnable (+0xB0).
+        // ALSO: Gaussian DoF blur pass (0x1405C51E6 -> 0x1405BC14A) reads VE.Dof.SimpleDofBlurFilter
+        // (vem + 0x18B0); if a biome VE has BfNone (0), Gaussian blur is skipped entirely!
         if (ov->forceDofEnable) {
             vem[kOffVemDofEnable] = ov->dofEnabled ? 1u : 0u;
+            const int32_t filter = (std::clamp)(ov->dofBlurFilter, 1, 6);
+            std::memcpy(vem + kOffVemDofBlurFilter, &filter, sizeof(int32_t));
         }
 
         // GOTCHA #3: VE.FilmGrain.Enable takes precedence over GPPS FilmGrain settings.
@@ -541,32 +545,9 @@ void ApplyVemOverridesSeh(uint8_t* vem, const ActiveVemOverrides* ov) noexcept {
             vem[kOffVemSunFlareEnable] = 0u;
         }
 
-        // Native LensScope Chromatic Aberration (vem + 0x1990).
-        // Complementary Color1/Color2 sum to (1,1,1) to work around the engine bug at
-        // 0x1405C1107..0x1405C111C where aberrationColor0 is forced to (0,0,0,1).
-        if (ov->overrideLensScope) {
-            auto* ls = reinterpret_cast<LensScopeStateLayout*>(vem + kOffVemLensScopeState);
-            if (ov->lensScopeActive && ov->caAmount > 0.001f) {
-                const float ca = (std::clamp)(ov->caAmount, 0.0f, 1.0f);
-                const float disp = 0.0015f + 0.0115f * ca;
-                ls->color1[0] = 1.0f; ls->color1[1] = 0.5f; ls->color1[2] = 0.0f; ls->color1[3] = 0.0f;
-                ls->color2[0] = 0.0f; ls->color2[1] = 0.5f; ls->color2[2] = 1.0f; ls->color2[3] = 0.0f;
-                ls->blurScale = 0.0f;
-                ls->blurCenter[0] = 0.5f;
-                ls->blurCenter[1] = 0.5f;
-                ls->strengths[0] = 1.0f;
-                ls->strengths[1] = 1.0f;
-                ls->displacement1[0] = disp;
-                ls->displacement1[1] = disp;
-                ls->displacement2[0] = -disp;
-                ls->displacement2[1] = -disp;
-                // Keep screen center razor-sharp (alpha ~ 0 at center) while fringing cleanly toward edges.
-                ls->radialCoeffs[0] = 0.25f;
-                ls->radialCoeffs[1] = 0.15f + 0.70f * ca;
-                ls->enable = 1u;
-            } else {
-                ls->enable = 0u;
-            }
+        // Suppress half-res LensScope pass while Photo Mode uses full-res Combine Chromostereopsis CA.
+        if (ov->suppressLensScope) {
+            vem[kOffVemLensScopeEnable] = 0u;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -629,91 +610,89 @@ void WriteGppsAndWrsApplySeh(
             gpps[kOffGppsColorGradingEnable]   = 1u;
             gpps[kOffGppsColorTransformEnable] = 1u;
 
-            // --- Tab 2: Native Depth of Field (Real 35mm Thin-Lens Optical Math) ---
-            const float N = GetFStopValue(s->fStopIndex);
-            if (N > 0.0f) {
-                const float fMm = (std::clamp)(focalLengthMm, 10.0f, 300.0f);
-                const float fM  = fMm * 0.001f;
-                const float S   = (std::clamp)(focusDistM, 0.3f, 500.0f);
-                constexpr float kCocM = 0.00003f; // 0.03 mm 35mm full-frame circle of confusion
-                constexpr float kSensorHeightM = 0.024f; // 24 mm vertical full-frame height
+            // --- Tab 2: Always-On Native Physical Camera Depth of Field (35mm Thin-Lens Math) ---
+            // Verified:
+            //   - PostProcessSystem::checkSettingsChanged (0x1405DB7F4) detects SpriteDofEnable (+0x1FC)
+            //     immediately on the next rendered frame (even while paused) and triggers
+            //     PostProcessView::allocTargets (0x1405D76C0) + WorldRenderer::prepareView (0x1406CA210).
+            //   - Keep SpriteDofEnable = 1 throughout Photo Mode so toggling Bokeh <-> Gaussian is instant.
+            //   - Gaussian DoF (0x1405C5447..0x1405C5475 + DXBC ba02bcf4):
+            //       nearStart_world = S - SimpleDofNearStart, nearSpan = SimpleDofNearStart - SimpleDofNearEnd (< 0!)
+            //       farStart_world  = S + SimpleDofFarStart,  farSpan  = SimpleDofFarEnd - SimpleDofFarStart (> 0!)
+            //       Gaussian sigma (half-res px) = max(1.0f, BlurFactor * SimpleDofBlurMax) (0x1405C521D -> 0x1405BCE15).
+            const float N   = GetFStopValue(s->fStopIndex); // Always physical: 1.4f..22.0f
+            const float fMm = (std::clamp)(focalLengthMm, 14.0f, 200.0f);
+            const float fM  = fMm * 0.001f;
+            const float S   = (std::clamp)(focusDistM, 0.3f, 500.0f);
+            constexpr float kCocM          = 0.00003f; // 0.03 mm 35mm full-frame circle of confusion
+            constexpr float kSensorHeightM = 0.024f;   // 24 mm vertical full-frame height
 
-                const float H = (fM * fM) / (N * kCocM) + fM;
-                const float dNear = (std::clamp)(
-                    (S * (H - fM)) / (std::max)(H + S - 2.0f * fM, 0.01f),
-                    0.05f, (std::max)(0.05f, S - 0.05f));
-                const float dFar = (S < (H - fM - 1e-4f))
-                    ? (std::min)((S * (H - fM)) / (std::max)(H - S, 1e-4f), 5000.0f)
-                    : 5000.0f;
+            const float H = (fM * fM) / (N * kCocM) + fM;
+            const float dNear = (std::clamp)(
+                (S * (H - fM)) / (std::max)(H + S - 2.0f * fM, 0.01f),
+                0.05f, (std::max)(0.05f, S - 0.05f));
+            const float dFar = (S < (H - fM - 1e-4f))
+                ? (std::min)((S * (H - fM)) / (std::max)(H - S, 1e-4f), 5000.0f)
+                : 5000.0f;
 
-                const float cocInfFrac = (fM * fM) / (N * (std::max)(S - fM, 0.1f) * kSensorHeightM);
-                const float negOne = -1.0f;
-                const float one    = 1.0f;
-                const int32_t dofOn = 1;
+            const float cocInfFrac = (fM * fM) / (N * (std::max)(S - fM, 0.1f) * kSensorHeightM);
+            const float negOne = -1.0f;
+            const float one    = 1.0f;
+            const int32_t dofOn = 1;
 
-                std::memcpy(gpps + kOffGppsForceDofEnable,        &dofOn, 4);
-                std::memcpy(gpps + kOffGppsForceDofBlurFactor,    &one,   4);
-                std::memcpy(gpps + kOffGppsForceDofBlurAdd,       &negOne, 4);
-                std::memcpy(gpps + kOffGppsForceDofFocusDistance, &S,     4);
+            std::memcpy(gpps + kOffGppsForceDofEnable,        &dofOn,  4);
+            std::memcpy(gpps + kOffGppsForceDofBlurFactor,    &one,    4);
+            std::memcpy(gpps + kOffGppsForceDofBlurAdd,       &negOne, 4);
+            std::memcpy(gpps + kOffGppsForceDofFocusDistance, &S,      4);
 
-                if (s->dofMode == 0) {
-                    // Bokeh mode (DofMethod_Sprite = 1, Far-field bokeh)
-                    const int32_t methodSprite = 1;
-                    const float farSpan = (std::max)(0.05f, dFar - S);
-                    const float farStart = (std::clamp)(farSpan, 0.05f, 2000.0f);
-                    const float farEnd   = (std::clamp)(
-                        farStart + (std::max)(0.5f, farSpan * 2.5f + S * 0.35f),
-                        farStart + 0.25f, 5000.0f);
-                    const float spriteBlurMax = (std::clamp)(cocInfFrac * 100.0f, 0.35f, 8.0f);
+            gpps[kOffGppsSpriteDofEnable]            = 1u;
+            gpps[kOffGppsSpriteDofBuffer32bit]       = 1u;
+            gpps[kOffGppsSpriteDofHalfRes]           = 0u;
+            gpps[kOffGppsDownsampleBeforeBlurEnable] = 1u;
 
-                    std::memcpy(gpps + kOffGppsDofMethod, &methodSprite, 4);
-                    gpps[kOffGppsSpriteDofEnable]      = 1u;
-                    gpps[kOffGppsSpriteDofBuffer32bit] = 1u;
-                    gpps[kOffGppsSpriteDofHalfRes]     = 0u;
+            if (s->dofMode == 0) {
+                // Bokeh mode (DofMethod_Sprite = 1, Far-field bokeh)
+                const int32_t methodSprite = 1;
+                const float farSpan = (std::max)(0.05f, dFar - S);
+                const float farStart = (std::clamp)(farSpan, 0.05f, 2000.0f);
+                const float farEnd   = (std::clamp)(
+                    farStart + (std::max)(0.5f, farSpan * 2.5f + S * 0.35f),
+                    farStart + 0.25f, 5000.0f);
+                // maxBlurPx = viewH * clamp(spriteBlurMax * 0.01f, 0, 1).
+                // Allows f/22 to approach razor-sharp deep focus while f/1.4 delivers creamy bokeh.
+                const float spriteBlurMax = (std::clamp)(cocInfFrac * 220.0f, 0.05f, 7.5f);
 
-                    std::memcpy(gpps + kOffGppsForceSpriteDofFarStart, &farStart,      4);
-                    std::memcpy(gpps + kOffGppsForceSpriteDofFarEnd,   &farEnd,        4);
-                    std::memcpy(gpps + kOffGppsForceSpriteDofBlurMax,  &spriteBlurMax, 4);
+                std::memcpy(gpps + kOffGppsDofMethod,              &methodSprite,  4);
+                std::memcpy(gpps + kOffGppsForceSpriteDofFarStart, &farStart,      4);
+                std::memcpy(gpps + kOffGppsForceSpriteDofFarEnd,   &farEnd,        4);
+                std::memcpy(gpps + kOffGppsForceSpriteDofBlurMax,  &spriteBlurMax, 4);
 
-                    // Clear Gaussian overrides to sentinel -1.0f.
-                    const float resetSimple[5] = {-1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
-                    std::memcpy(gpps + kOffGppsForceSimpleDofNearStart, resetSimple, 20);
-                } else {
-                    // Gaussian Near+Far mode (DofMethod_Gaussian = 0)
-                    const int32_t methodGaussian = 0;
-                    const float nearEnd   = (std::clamp)(dNear, 0.05f, (std::max)(0.05f, S - 0.05f));
-                    const float nearStart = (std::clamp)(dNear * 0.45f, 0.02f, (std::max)(0.02f, nearEnd - 0.03f));
-                    const float farStart  = (std::clamp)(dFar, S + 0.05f, 2500.0f);
-                    const float farEnd    = (std::clamp)(
-                        dFar + (std::max)(1.0f, (dFar - S) * 2.5f + S * 0.5f),
-                        farStart + 0.25f, 5000.0f);
-                    const float simpleBlurMax = (std::clamp)(cocInfFrac * 18.0f, 0.15f, 1.0f);
-
-                    std::memcpy(gpps + kOffGppsDofMethod, &methodGaussian, 4);
-                    const float simpleVals[5] = {nearStart, nearEnd, farStart, farEnd, simpleBlurMax};
-                    std::memcpy(gpps + kOffGppsForceSimpleDofNearStart, simpleVals, 20);
-
-                    const float resetSprite[3] = {-1.0f, -1.0f, -1.0f};
-                    std::memcpy(gpps + kOffGppsForceSpriteDofFarStart, resetSprite, 12);
-                }
-            } else {
-                // DoF explicitly OFF: reset all force overrides and force Gaussian DoF disabled.
-                const int32_t dofOff = 0;
-                const float negOne = -1.0f;
+                // Clear Gaussian overrides to sentinel -1.0f.
                 const float resetSimple[5] = {-1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
-                const float resetSprite[3] = {-1.0f, -1.0f, -1.0f};
-                std::memcpy(gpps + kOffGppsForceDofEnable,          &dofOff,     4);
-                std::memcpy(gpps + kOffGppsForceDofBlurFactor,      &negOne,     4);
-                std::memcpy(gpps + kOffGppsForceDofBlurAdd,         &negOne,     4);
-                std::memcpy(gpps + kOffGppsForceDofFocusDistance,   &negOne,     4);
                 std::memcpy(gpps + kOffGppsForceSimpleDofNearStart, resetSimple, 20);
-                std::memcpy(gpps + kOffGppsForceSpriteDofFarStart,  resetSprite, 12);
-                if (origGpps != nullptr && origGpps->valid) {
-                    std::memcpy(gpps + kOffGppsDofMethod, &origGpps->dofMethod, 4);
-                    gpps[kOffGppsSpriteDofEnable]      = origGpps->spriteDofEnable;
-                    gpps[kOffGppsSpriteDofBuffer32bit] = origGpps->spriteDofBuffer32bit;
-                    gpps[kOffGppsSpriteDofHalfRes]     = origGpps->spriteDofHalfRes;
-                }
+            } else {
+                // Gaussian Near+Far mode (DofMethod_Gaussian = 0)
+                // All 4 distances are RELATIVE offsets from S, with nearEndRel > nearStartRel!
+                const int32_t methodGaussian = 0;
+                const float nearStartRel = (std::clamp)(
+                    (std::max)(0.05f, S - dNear), 0.05f, (std::max)(0.05f, S - 0.05f));
+                const float nearSpan = (std::max)(
+                    0.25f, (std::min)(dNear * 0.55f, nearStartRel * 1.5f + 0.35f));
+                const float nearEndRel = nearStartRel + nearSpan;
+
+                const float farStartRel = (std::clamp)((std::max)(0.05f, dFar - S), 0.05f, 2500.0f);
+                const float farSpan     = (std::max)(0.5f, farStartRel * 2.5f + S * 0.40f);
+                const float farEndRel   = (std::clamp)(farStartRel + farSpan, farStartRel + 0.25f, 5000.0f);
+
+                // Gaussian sigma in half-res pixels (engine clamps >= 1.0f at 0x1405C521D).
+                const float simpleSigma = (std::clamp)(1.0f + cocInfFrac * 420.0f, 1.0f, 10.0f);
+
+                std::memcpy(gpps + kOffGppsDofMethod, &methodGaussian, 4);
+                const float simpleVals[5] = {nearStartRel, nearEndRel, farStartRel, farEndRel, simpleSigma};
+                std::memcpy(gpps + kOffGppsForceSimpleDofNearStart, simpleVals, 20);
+
+                const float resetSprite[3] = {-1.0f, -1.0f, -1.0f};
+                std::memcpy(gpps + kOffGppsForceSpriteDofFarStart, resetSprite, 12);
             }
 
             // --- Tab 2: Native Vignette (GOTCHA #1 & #2) ---
@@ -742,36 +721,55 @@ void WriteGppsAndWrsApplySeh(
             }
 
             // --- Tab 2: Native Film Grain (GOTCHA #3 handled in VEM post-hook) ---
+            // Verified in Globals.sb & DXBC (11f6e9c7): Systems/PostProcess/FilmGrainNoise is 512x512 R8
+            // (mean=0.5925, std=0.1876). Point sampling (LinearFilter=0) + static per-shot pattern
+            // (RandomEnable=0) prevents bilinear contrast loss & SMAA T2x temporal averaging while paused;
+            // TextureScale=(0.55,0.55) yields crisp ~1.8px 35mm grain clumps visible at 1080p/1440p/4K.
             const float grain = (std::clamp)(s->filmGrain, 0.0f, 1.0f);
             if (grain > 0.001f) {
                 gpps[kOffGppsFilmGrainEnable]       = 1u;
-                gpps[kOffGppsFilmGrainLinearFilter] = 1u;
-                gpps[kOffGppsFilmGrainRandomEnable] = 1u;
-                const float grainAmp = grain * 0.09f; // Default 0.005 is subtle; 0.09 gives rich 35mm grain
+                gpps[kOffGppsFilmGrainLinearFilter] = 0u;
+                gpps[kOffGppsFilmGrainRandomEnable] = 0u;
+                const float grainAmp = 0.22f * grain + 0.20f * grain * grain; // 0.024 @ 10%, 0.16 @ 50%, 0.42 @ 100%
                 const float grainColor[4] = {grainAmp, grainAmp, grainAmp, 0.0f};
-                const float grainTexScale[2] = {1.0f, 1.0f};
+                const float grainTexScale[2] = {0.55f, 0.55f};
                 std::memcpy(gpps + kOffGppsFilmGrainColorScale,   grainColor,    16);
                 std::memcpy(gpps + kOffGppsFilmGrainTextureScale, grainTexScale,  8);
             } else {
                 gpps[kOffGppsFilmGrainEnable]       = 0u;
+                gpps[kOffGppsFilmGrainLinearFilter] = 0u;
                 gpps[kOffGppsFilmGrainRandomEnable] = 0u;
                 const float zeroGrain[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 std::memcpy(gpps + kOffGppsFilmGrainColorScale, zeroGrain, 16);
             }
 
-            // --- Tab 2: Native LensScope Chromatic Aberration ---
+            // --- Tab 2: Native Full-Res Radial Chromatic Aberration (Combine Chromostereopsis) ---
+            // Verified in drawFinalPost (0x1405C4B97..0x1405C4BF2), 0x1405CEC0E, and DXBC (11f6e9c7):
+            //   uv_plus/minus = uv +/- (uv - 0.5) * (Offset / screenWidth) -> 0px shift at center,
+            //   linearly increasing radial RGB dispersion toward screen edges at 100% native resolution
+            //   with zero downsample, zero blur, and zero HDR blowout!
+            // Keep broken half-res LensScope disabled in Photo Mode.
+            gpps[kOffGppsForceLensScopeActive] = 0u;
+            gpps[kOffGppsLensScopeEnable]      = 0u;
+            if (origGpps != nullptr && origGpps->valid) {
+                std::memcpy(gpps + kOffGppsLensScopeColorScale, &origGpps->lensScopeColorScale, 4);
+            }
+
             const float ca = (std::clamp)(s->chromaticAberration, 0.0f, 1.0f);
             if (ca > 0.001f) {
-                gpps[kOffGppsLensScopeEnable]      = 1u;
-                gpps[kOffGppsForceLensScopeActive] = 1u;
-                const float unityScale = 1.0f; // CRITICAL: default 6.0f blows out HDR!
-                std::memcpy(gpps + kOffGppsLensScopeColorScale, &unityScale, 4);
+                const int32_t chromoOn     = 1;
+                const int32_t chromoOffset = (std::clamp)(static_cast<int32_t>(std::lround(2.0f + 22.0f * ca)), 2, 24);
+                const float   chromoScale  = (std::clamp)(ca * 3.5f, 0.0f, 1.0f);
+                std::memcpy(gpps + kOffGppsForceChromoEnable, &chromoOn,     4);
+                std::memcpy(gpps + kOffGppsForceChromoOffset, &chromoOffset, 4);
+                std::memcpy(gpps + kOffGppsForceChromoScale,  &chromoScale,  4);
             } else {
-                gpps[kOffGppsForceLensScopeActive] = 0u;
-                gpps[kOffGppsLensScopeEnable]      = 0u;
-                if (origGpps != nullptr && origGpps->valid) {
-                    std::memcpy(gpps + kOffGppsLensScopeColorScale, &origGpps->lensScopeColorScale, 4);
-                }
+                const int32_t chromoOff = 0;
+                const int32_t offReset  = -1;
+                const float   sclReset  = -1.0f;
+                std::memcpy(gpps + kOffGppsForceChromoEnable, &chromoOff, 4);
+                std::memcpy(gpps + kOffGppsForceChromoOffset, &offReset,  4);
+                std::memcpy(gpps + kOffGppsForceChromoScale,  &sclReset,  4);
             }
 
             // --- Tab 3: Native Color & Exposure ---
@@ -974,22 +972,18 @@ void __fastcall Hook_RacingFeatures_DrawRadialMotionBlur(
 
 float GetFStopValue(int fStopIndex) noexcept {
     static constexpr std::array<float, kFStopCount> kFStops = {
-        0.0f, 1.4f, 2.0f, 2.8f, 4.0f, 5.6f, 8.0f, 11.0f, 16.0f, 22.0f
+        1.4f, 2.0f, 2.8f, 4.0f, 5.6f, 8.0f, 11.0f, 16.0f, 22.0f
     };
-    if (fStopIndex <= 0 || fStopIndex >= kFStopCount) {
-        return 0.0f;
-    }
-    return kFStops[static_cast<size_t>(fStopIndex)];
+    const int idx = (std::clamp)(fStopIndex, 0, kFStopCount - 1);
+    return kFStops[static_cast<size_t>(idx)];
 }
 
 const char* GetFStopLabel(int fStopIndex) noexcept {
     static constexpr std::array<const char*, kFStopCount> kLabels = {
-        "OFF", "f/1.4", "f/2.0", "f/2.8", "f/4.0", "f/5.6", "f/8.0", "f/11", "f/16", "f/22"
+        "f/1.4", "f/2.0", "f/2.8", "f/4.0", "f/5.6", "f/8.0", "f/11", "f/16", "f/22"
     };
-    if (fStopIndex < 0 || fStopIndex >= kFStopCount) {
-        return "OFF";
-    }
-    return kLabels[static_cast<size_t>(fStopIndex)];
+    const int idx = (std::clamp)(fStopIndex, 0, kFStopCount - 1);
+    return kLabels[static_cast<size_t>(idx)];
 }
 
 const char* GetTonemapMethodLabel(int tonemapMethod) noexcept {
@@ -1163,14 +1157,36 @@ void ApplyPhotoModeEffects(
     g_activeLutStrength.store(clampedStrength, std::memory_order_release);
     g_suppressRadialMotionBlur.store(state.hideGameplayFx, std::memory_order_release);
 
+    const float focusDist = state.autoFocus ? autoFocusDistM : state.manualFocusDist;
+
+    // Compute appropriate Gaussian BlurFilter tap count (1=3px..6=31px) from physical CoC
+    // so VE.Dof.SimpleDofBlurFilter (vem + 0x18B0) is never BfNone (0) in Gaussian mode.
+    const float fMm = (std::clamp)(focalLengthMm, 14.0f, 200.0f);
+    const float fM  = fMm * 0.001f;
+    const float S   = (std::clamp)(focusDist, 0.3f, 500.0f);
+    const float N   = GetFStopValue(state.fStopIndex);
+    const float cocInfFrac = (fM * fM) / (N * (std::max)(S - fM, 0.1f) * 0.024f);
+    const float simpleSigma = (std::clamp)(1.0f + cocInfFrac * 420.0f, 1.0f, 10.0f);
+    int32_t blurFilter = 4; // BfGaussian9Pixels default for SpriteDof pre-filter
+    if (state.dofMode != 0) {
+        if (simpleSigma >= 3.5f) {
+            blurFilter = 6; // BfGaussian31Pixels
+        } else if (simpleSigma >= 2.2f) {
+            blurFilter = 5; // BfGaussian15Pixels
+        } else if (simpleSigma >= 1.5f) {
+            blurFilter = 4; // BfGaussian9Pixels
+        } else {
+            blurFilter = 2; // BfGaussian5Pixels
+        }
+    }
+
     // Prepare VEM post-hook override block.
     ActiveVemOverrides nextOv{};
     nextOv.forceDofEnable    = true;
-    nextOv.dofEnabled        = (state.fStopIndex > 0 && state.fStopIndex < kFStopCount);
+    nextOv.dofEnabled        = true; // Always-on physical camera DoF (f/1.4..f/22)
+    nextOv.dofBlurFilter     = blurFilter;
     nextOv.overrideFilmGrain = true;
-    nextOv.overrideLensScope = true;
-    nextOv.lensScopeActive   = (state.chromaticAberration > 0.001f);
-    nextOv.caAmount          = (std::clamp)(state.chromaticAberration, 0.0f, 1.0f);
+    nextOv.suppressLensScope = true;
     nextOv.suppressSunFlare  = !state.lensFlare;
 
     GppsSnapshot gppsSnap{};
@@ -1183,9 +1199,6 @@ void ApplyPhotoModeEffects(
     if (g_vemOverrides.suppressSunFlare && !nextOv.suppressSunFlare) {
         needVemRebuild = true;
     }
-    if (g_vemOverrides.lensScopeActive && !nextOv.lensScopeActive) {
-        needVemRebuild = true;
-    }
     g_vemOverrides = nextOv;
     gppsSnap       = g_gppsSnapshot;
     wrsSnap        = g_wrsSnapshot;
@@ -1196,8 +1209,6 @@ void ApplyPhotoModeEffects(
     uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh();
     uint8_t* wrs  = TryGetWorldRenderSettingsSeh();
     uint8_t* vem  = TryGetVisualEnvironmentManagerSeh();
-
-    const float focusDist = state.autoFocus ? autoFocusDistM : state.manualFocusDist;
 
     WriteGppsAndWrsApplySeh(
         gpps, wrs, &gppsSnap, &wrsSnap, &state,

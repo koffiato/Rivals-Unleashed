@@ -659,13 +659,13 @@ void HandleDrawerRowInteraction(
                         g_effectsState.dofMode = (g_effectsState.dofMode == 0) ? 1 : 0;
                     }
                     break;
-                case 3: // Aperture f-Stop (Off, f/1.4..f/22)
+                case 3: // Aperture f-Stop (f/1.4..f/22, always-on physical camera DoF)
                     if (discreteDir != 0) {
                         g_effectsState.fStopIndex = fb::clamp(g_effectsState.fStopIndex + discreteDir, 0, kFStopCount - 1);
                     }
                     break;
                 case 4: // Focus Mode (Auto / Manual)
-                    if (g_effectsState.fStopIndex > 0 && (discreteDir != 0 || acceptPressed)) {
+                    if (discreteDir != 0 || acceptPressed) {
                         g_effectsState.autoFocus = !g_effectsState.autoFocus;
                         if (!g_effectsState.autoFocus) {
                             g_effectsState.manualFocusDist = g_camera->GetAutoFocusDistance();
@@ -673,7 +673,7 @@ void HandleDrawerRowInteraction(
                     }
                     break;
                 case 5: // Manual Focus Distance (0.5m..500m, logarithmic feel)
-                    if (g_effectsState.fStopIndex > 0 && !g_effectsState.autoFocus) {
+                    if (!g_effectsState.autoFocus) {
                         float logVal = std::log(fb::clamp(g_effectsState.manualFocusDist, 0.5f, 500.0f));
                         const float minLog = std::log(0.5f);
                         const float maxLog = std::log(500.0f);
@@ -923,7 +923,7 @@ void BuildPhotoModeUiViewModel(
     vm.activePrimeIndex    = cam.primeIndex;
     vm.focalLengthMm       = cam.focalLengthMm;
     vm.rollDegrees         = cam.rollDegrees;
-    vm.dofEnabled          = (g_effectsState.fStopIndex > 0);
+    vm.dofEnabled          = true; // Always-on physical camera DoF (f/1.4..f/22)
     vm.fStop               = GetFStopValue(g_effectsState.fStopIndex);
     vm.autoFocus           = g_effectsState.autoFocus;
     vm.focusDistanceMeters = g_effectsState.autoFocus ? cam.autoFocusDistance : g_effectsState.manualFocusDist;
@@ -983,13 +983,13 @@ void BuildPhotoModeUiViewModel(
             pushSelector("ID_RU_PHOTO_MODE_DOF_MODE", (g_effectsState.dofMode == 0) ? "Bokeh" : "Gaussian Near+Far");
             pushSelector("ID_RU_PHOTO_MODE_APERTURE", GetFStopLabel(g_effectsState.fStopIndex), true,
                          g_effectsState.fStopIndex > 0, g_effectsState.fStopIndex < kFStopCount - 1);
-            pushSelector("ID_RU_PHOTO_MODE_FOCUS_MODE", g_effectsState.autoFocus ? "Auto (Car)" : "Manual", g_effectsState.fStopIndex > 0);
+            pushSelector("ID_RU_PHOTO_MODE_FOCUS_MODE", g_effectsState.autoFocus ? "Auto (Car)" : "Manual", true);
 
             const float focusDist = g_effectsState.autoFocus ? cam.autoFocusDistance : g_effectsState.manualFocusDist;
             const float logNorm = (std::log(fb::clamp(focusDist, 0.5f, 500.0f)) - std::log(0.5f)) /
                                   (std::log(500.0f) - std::log(0.5f));
             std::snprintf(val, sizeof(val), "%.1fm", focusDist);
-            pushSlider("ID_RU_PHOTO_MODE_FOCUS_DIST", logNorm, val, false, g_effectsState.fStopIndex > 0 && !g_effectsState.autoFocus);
+            pushSlider("ID_RU_PHOTO_MODE_FOCUS_DIST", logNorm, val, false, !g_effectsState.autoFocus);
 
             std::snprintf(val, sizeof(val), "%d%%", static_cast<int>(std::lround(g_effectsState.vignette * 100.0f)));
             pushSlider("ID_RU_PHOTO_MODE_VIGNETTE", g_effectsState.vignette, val);
