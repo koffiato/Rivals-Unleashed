@@ -448,36 +448,58 @@ void ApplyVehicleInterpolation() {
     constexpr uint8_t kExpectedSize[2] = {0xD0, 0x13};
     constexpr uint8_t kExpandedSize[2] = {0x30, 0x15};
 
-    if (!ru::mem::PatchBytesVerified(
-            0x141FA9D82,
-            kExpectedSize,
-            kExpandedSize,
-            sizeof(kExpandedSize),
-            "ClientRaceVehicleComponent::TypeInfo::totalSize") ||
-        !ru::mem::PatchBytesVerified(
-            0x14081CD5A,
-            kExpectedSize,
-            kExpandedSize,
-            sizeof(kExpandedSize),
-            "ClientRaceVehicleComponent::creatorAllocSize")) {
+    const bool typeInfoExpanded = ru::mem::PatchBytesVerified(
+        0x141FA9D82,
+        kExpectedSize,
+        kExpandedSize,
+        sizeof(kExpandedSize),
+        "ClientRaceVehicleComponent::TypeInfo::totalSize");
+    const bool creatorAllocExpanded = typeInfoExpanded && ru::mem::PatchBytesVerified(
+        0x14081CD5A,
+        kExpectedSize,
+        kExpandedSize,
+        sizeof(kExpandedSize),
+        "ClientRaceVehicleComponent::creatorAllocSize");
+    if (!typeInfoExpanded || !creatorAllocExpanded) {
+        if (typeInfoExpanded) {
+            ru::mem::PatchBytes(0x141FA9D82, kExpectedSize, sizeof(kExpectedSize));
+        }
         ru::log::Error("VehicleInterpolation: aborting hook setup because size expansion failed verification.");
         return;
     }
 
     // 2. Hook ctor, onPostPhysicsUpdateSync, and onFrameInterpolationUpdate.
-    const bool hooksOk =
-        InstallMinHook(0x1408184B0ULL, 0x140819995ULL, reinterpret_cast<void*>(&hkCtor),
-                       reinterpret_cast<void**>(&g_origCtor),
-                       "ClientRaceVehicleComponent::ctor") &&
-        InstallMinHook(0x140822400ULL, 0x1408225ECULL, reinterpret_cast<void*>(&hkOnPostPhysicsUpdateSync),
-                       reinterpret_cast<void**>(&g_origPostPhysics),
-                       "ClientRaceVehicleComponent::onPostPhysicsUpdateSync") &&
-        InstallMinHook(0x1408202E0ULL, 0x140820341ULL, reinterpret_cast<void*>(&hkOnFrameInterpolationUpdate),
-                       reinterpret_cast<void**>(&g_origFrameInterp),
-                       "ClientRaceVehicleComponent::onFrameInterpolationUpdate");
+    const bool ctorOk = InstallMinHook(
+        0x1408184B0ULL, 0x140819995ULL, reinterpret_cast<void*>(&hkCtor),
+        reinterpret_cast<void**>(&g_origCtor),
+        "ClientRaceVehicleComponent::ctor");
+    const bool postPhysOk = ctorOk && InstallMinHook(
+        0x140822400ULL, 0x1408225ECULL, reinterpret_cast<void*>(&hkOnPostPhysicsUpdateSync),
+        reinterpret_cast<void**>(&g_origPostPhysics),
+        "ClientRaceVehicleComponent::onPostPhysicsUpdateSync");
+    const bool frameInterpOk = postPhysOk && InstallMinHook(
+        0x1408202E0ULL, 0x140820341ULL, reinterpret_cast<void*>(&hkOnFrameInterpolationUpdate),
+        reinterpret_cast<void**>(&g_origFrameInterp),
+        "ClientRaceVehicleComponent::onFrameInterpolationUpdate");
 
-    if (!hooksOk) {
-        ru::log::Error("VehicleInterpolation: one or more ClientRaceVehicleComponent hooks failed.");
+    if (!ctorOk || !postPhysOk || !frameInterpOk) {
+        auto rollbackMinHook = [](uintptr_t addr, void** orig) {
+            MH_DisableHook(reinterpret_cast<LPVOID>(addr));
+            MH_RemoveHook(reinterpret_cast<LPVOID>(addr));
+            *orig = nullptr;
+        };
+        if (frameInterpOk) {
+            rollbackMinHook(0x1408202E0ULL, reinterpret_cast<void**>(&g_origFrameInterp));
+        }
+        if (postPhysOk) {
+            rollbackMinHook(0x140822400ULL, reinterpret_cast<void**>(&g_origPostPhysics));
+        }
+        if (ctorOk) {
+            rollbackMinHook(0x1408184B0ULL, reinterpret_cast<void**>(&g_origCtor));
+        }
+        ru::mem::PatchBytes(0x14081CD5A, kExpectedSize, sizeof(kExpectedSize));
+        ru::mem::PatchBytes(0x141FA9D82, kExpectedSize, sizeof(kExpectedSize));
+        ru::log::Error("VehicleInterpolation: one or more ClientRaceVehicleComponent hooks failed; rolled back.");
         return;
     }
 
@@ -504,22 +526,34 @@ void ApplyVehicleInterpolation() {
         *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotSub2F0) == kExpectedVehicleSub2F0) {
         g_origOnDeinit     = reinterpret_cast<OnDeinitFn>(kExpectedVehicleOnDeinit);
         g_origDeletingDtor = reinterpret_cast<DeletingDtorFn>(kExpectedVehicleDtor);
-        ru::mem::PatchVtableSlot(
+        const bool p1 = ru::mem::PatchVtableSlot(
             kAddrVehicleSlotOnDeinit,
             reinterpret_cast<void*>(&hkOnDeinit),
             reinterpret_cast<void**>(&g_origOnDeinit));
-        ru::mem::PatchVtableSlot(
+        const bool p2 = p1 && ru::mem::PatchVtableSlot(
             kAddrVehicleSlotDtor,
             reinterpret_cast<void*>(&hkDeletingDtor),
             reinterpret_cast<void**>(&g_origDeletingDtor));
-        ru::mem::PatchVtableSlot(
+        const bool p3 = p2 && ru::mem::PatchVtableSlot(
             kAddrVehicleSlotSub70,
             reinterpret_cast<void*>(&hkSubDeletingDtor<0x70>),
             nullptr);
-        ru::mem::PatchVtableSlot(
+        const bool p4 = p3 && ru::mem::PatchVtableSlot(
             kAddrVehicleSlotSub2F0,
             reinterpret_cast<void*>(&hkSubDeletingDtor<0x2F0>),
             nullptr);
+        if (!p1 || !p2 || !p3 || !p4) {
+            if (p3) {
+                ru::mem::PatchVtableSlot(kAddrVehicleSlotSub70, reinterpret_cast<void*>(kExpectedVehicleSub70), nullptr);
+            }
+            if (p2) {
+                ru::mem::PatchVtableSlot(kAddrVehicleSlotDtor, reinterpret_cast<void*>(kExpectedVehicleDtor), nullptr);
+            }
+            if (p1) {
+                ru::mem::PatchVtableSlot(kAddrVehicleSlotOnDeinit, reinterpret_cast<void*>(kExpectedVehicleOnDeinit), nullptr);
+            }
+            ru::log::Warn("VehicleInterpolation: partial vtable slot patch failure; rolled back slots.");
+        }
     } else {
         ru::log::Warn("VehicleInterpolation: ClientRaceVehicleComponent primary/MI vtable slots did not match expected values.");
     }

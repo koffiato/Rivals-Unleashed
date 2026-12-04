@@ -148,21 +148,23 @@ void ApplyWheelNfsPatches() {
             kNop8,
             sizeof(kNop8),
             "WheelNFS::getFrameInterpolationState(nopContactCall)")) {
-        TryInstallVerifiedMidHook(
-            0x1405794F8ULL,
-            0x1405790F0ULL,
-            0x140579562ULL,
-            [](SafetyHookContext& ctx) {
-                if (ctx.rdi == 0 || ctx.rbx == 0) {
-                    return;
-                }
-                const float factor = fb::clamp(ctx.xmm11.f32[0], 0.0f, 1.0f);
-                const fb::Vec prevContactPos = _mm_loadu_ps(reinterpret_cast<const float*>(ctx.rdi + 0x60));
-                const fb::Vec currContactPos = _mm_loadu_ps(reinterpret_cast<const float*>(ctx.rbx + 0x60));
-                _mm_storeu_ps(ctx.xmm0.f32, fb::VecLerp(prevContactPos, currContactPos, factor));
-            },
-            g_wheelContactPosMidHook,
-            "WheelNFS::getFrameInterpolationState(contactPos)");
+        if (!TryInstallVerifiedMidHook(
+                0x1405794F8ULL,
+                0x1405790F0ULL,
+                0x140579562ULL,
+                [](SafetyHookContext& ctx) {
+                    if (ctx.rdi == 0 || ctx.rbx == 0) {
+                        return;
+                    }
+                    const float factor = fb::clamp(ctx.xmm11.f32[0], 0.0f, 1.0f);
+                    const fb::Vec prevContactPos = _mm_loadu_ps(reinterpret_cast<const float*>(ctx.rdi + 0x60));
+                    const fb::Vec currContactPos = _mm_loadu_ps(reinterpret_cast<const float*>(ctx.rbx + 0x60));
+                    _mm_storeu_ps(ctx.xmm0.f32, fb::VecLerp(prevContactPos, currContactPos, factor));
+                },
+                g_wheelContactPosMidHook,
+                "WheelNFS::getFrameInterpolationState(contactPos)")) {
+            ru::mem::PatchBytes(0x1405794ECULL, kExpectedContactCall, sizeof(kExpectedContactCall));
+        }
     }
 }
 
@@ -189,43 +191,52 @@ void ApplyRaceLightPatches() {
 
     const uintptr_t expectedFalse = kFnReturnFalse;
     const uintptr_t patchedTrue   = kFnReturnTrue;
-    ru::mem::PatchBytesVerified(
-        0x141541268,
-        &expectedFalse,
-        &patchedTrue,
-        sizeof(uintptr_t),
-        "ClientRaceLightComponent::componentFrameInterpolationUpdateRequired");
+    if (!ru::mem::PatchBytesVerified(
+            0x141541268,
+            &expectedFalse,
+            &patchedTrue,
+            sizeof(uintptr_t),
+            "ClientRaceLightComponent::componentFrameInterpolationUpdateRequired")) {
+        return;
+    }
 
-    const uintptr_t expectedNoop  = kFnNoopStub;
+    const uintptr_t expectedNoop   = kFnNoopStub;
     const uintptr_t patchedLightFn = reinterpret_cast<uintptr_t>(&hkRaceLightOnFrameInterpolationUpdate);
-    ru::mem::PatchBytesVerified(
-        0x1415412F0,
-        &expectedNoop,
-        &patchedLightFn,
-        sizeof(uintptr_t),
-        "ClientRaceLightComponent::onFrameInterpolationUpdate");
+    if (!ru::mem::PatchBytesVerified(
+            0x1415412F0,
+            &expectedNoop,
+            &patchedLightFn,
+            sizeof(uintptr_t),
+            "ClientRaceLightComponent::onFrameInterpolationUpdate")) {
+        ru::mem::PatchBytes(0x141541268, &expectedFalse, sizeof(uintptr_t));
+    }
 }
 
 void ApplyFxComponentPatches() {
     const uintptr_t expectedFalse = kFnReturnFalse;
     const uintptr_t patchedTrue   = kFnReturnTrue;
-    ru::mem::PatchBytesVerified(
-        0x14154E958,
-        &expectedFalse,
-        &patchedTrue,
-        sizeof(uintptr_t),
-        "ClientFxComponent::componentFrameInterpolationUpdateRequired");
+    if (!ru::mem::PatchBytesVerified(
+            0x14154E958,
+            &expectedFalse,
+            &patchedTrue,
+            sizeof(uintptr_t),
+            "ClientFxComponent::componentFrameInterpolationUpdateRequired")) {
+        return;
+    }
 
     const uintptr_t expectedNoop = kFnNoopStub;
     const uintptr_t patchedFxFn  = kFnFxOnPostPhysicsUpdateSync;
-    ru::mem::PatchBytesVerified(
-        0x14154E9E0,
-        &expectedNoop,
-        &patchedFxFn,
-        sizeof(uintptr_t),
-        "ClientFxComponent::onFrameInterpolationUpdate");
+    if (!ru::mem::PatchBytesVerified(
+            0x14154E9E0,
+            &expectedNoop,
+            &patchedFxFn,
+            sizeof(uintptr_t),
+            "ClientFxComponent::onFrameInterpolationUpdate")) {
+        ru::mem::PatchBytes(0x14154E958, &expectedFalse, sizeof(uintptr_t));
+        return;
+    }
 
-    TryInstallVerifiedMidHook(
+    const bool normalOk = TryInstallVerifiedMidHook(
         0x140872D05ULL,
         0x140872B20ULL,
         0x140873429ULL,
@@ -241,7 +252,7 @@ void ApplyFxComponentPatches() {
         g_fxContactNormalMidHook,
         "ClientFxComponent::contactNormal");
 
-    TryInstallVerifiedMidHook(
+    const bool posOk = normalOk && TryInstallVerifiedMidHook(
         0x140872DDCULL,
         0x140872B20ULL,
         0x140873429ULL,
@@ -256,6 +267,14 @@ void ApplyFxComponentPatches() {
         },
         g_fxContactPosMidHook,
         "ClientFxComponent::contactPosition");
+
+    if (!normalOk || !posOk) {
+        if (normalOk) {
+            g_fxContactNormalMidHook->reset();
+        }
+        ru::mem::PatchBytes(0x14154E9E0, &expectedNoop, sizeof(uintptr_t));
+        ru::mem::PatchBytes(0x14154E958, &expectedFalse, sizeof(uintptr_t));
+    }
 }
 
 } // namespace

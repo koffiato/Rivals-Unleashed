@@ -146,6 +146,7 @@ AnimDeletingDtorFn g_origAnimDtor     = nullptr;
 ru::NoDestruct<ru::SideTable<ClientAnimationComponentLayout, AeroHistoryState>> g_aeroStates{};
 static_assert(std::is_trivially_destructible_v<decltype(g_aeroStates)>);
 std::atomic<uintptr_t> g_photoModeAeroOverrideComp{0};
+std::atomic<bool>      g_activeAeroPatched{false};
 
 __forceinline float MoveTowards(float current, float target, float maxDelta) {
     const float diff = target - current;
@@ -218,9 +219,8 @@ void __fastcall hkAnimOnDeinit(ClientAnimationComponentLayout* self) {
 void* __fastcall hkAnimDeletingDtor(ClientAnimationComponentLayout* self, uintptr_t flags) {
     uintptr_t expected = reinterpret_cast<uintptr_t>(self);
     g_photoModeAeroOverrideComp.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
-    void* ret = g_origAnimDtor ? g_origAnimDtor(self, flags) : nullptr;
     g_aeroStates->Erase(self);
-    return ret;
+    return g_origAnimDtor ? g_origAnimDtor(self, flags) : nullptr;
 }
 
 void __fastcall hkAnimOnPostPhysicsUpdateSync(
@@ -389,33 +389,51 @@ void ApplyActiveAeroPatches() {
     g_origAnimOnDeinit = reinterpret_cast<AnimOnDeinitFn>(kExpectedAnimOnDeinit);
     g_origAnimDtor     = reinterpret_cast<AnimDeletingDtorFn>(kExpectedAnimDtor);
 
-    ru::mem::PatchVtableSlot(
+    const bool pOnDeinit = ru::mem::PatchVtableSlot(
         kAddrAnimSlotOnDeinit,
         reinterpret_cast<void*>(&hkAnimOnDeinit),
         reinterpret_cast<void**>(&g_origAnimOnDeinit));
-    ru::mem::PatchVtableSlot(
+    const bool pDtor = pOnDeinit && ru::mem::PatchVtableSlot(
         kAddrAnimSlotDtor,
         reinterpret_cast<void*>(&hkAnimDeletingDtor),
         reinterpret_cast<void**>(&g_origAnimDtor));
 
     const uintptr_t expectedFalse = kFnReturnFalse;
     const uintptr_t patchedTrue   = kFnReturnTrue;
-    ru::mem::PatchBytesVerified(
+    const bool pReqFI = pDtor && ru::mem::PatchBytesVerified(
         kAddrAnimSlotReqFI,
         &expectedFalse,
         &patchedTrue,
         sizeof(uintptr_t),
         "ClientAnimationComponent::componentFrameInterpolationUpdateRequired");
 
-    ru::mem::PatchVtableSlot(
+    const bool pPostPhys = pReqFI && ru::mem::PatchVtableSlot(
         kAddrAnimSlotPostPhys,
         reinterpret_cast<void*>(&hkAnimOnPostPhysicsUpdateSync),
         nullptr);
-    ru::mem::PatchVtableSlot(
+    const bool pOnFI = pPostPhys && ru::mem::PatchVtableSlot(
         kAddrAnimSlotOnFI,
         reinterpret_cast<void*>(&hkAnimOnFrameInterpolationUpdate),
         nullptr);
 
+    if (!pOnFI) {
+        if (pPostPhys) {
+            ru::mem::PatchVtableSlot(kAddrAnimSlotPostPhys, reinterpret_cast<void*>(kExpectedAnimPostPhys), nullptr);
+        }
+        if (pReqFI) {
+            ru::mem::PatchBytes(kAddrAnimSlotReqFI, &expectedFalse, sizeof(uintptr_t));
+        }
+        if (pDtor) {
+            ru::mem::PatchVtableSlot(kAddrAnimSlotDtor, reinterpret_cast<void*>(kExpectedAnimDtor), nullptr);
+        }
+        if (pOnDeinit) {
+            ru::mem::PatchVtableSlot(kAddrAnimSlotOnDeinit, reinterpret_cast<void*>(kExpectedAnimOnDeinit), nullptr);
+        }
+        ru::log::Error("DriverAndAero: partial active-aero patch failure; rolled back.");
+        return;
+    }
+
+    g_activeAeroPatched.store(true, std::memory_order_release);
     ru::log::Info("DriverAndAero: applied SideTable-backed ClientAnimationComponent active-aero interpolation (wing math bugs fixed).");
 }
 
@@ -427,7 +445,7 @@ void ApplyDriverAndAeroInterpolation() {
 }
 
 void SyncActiveAeroHistory(void* animComponent, const float values[8]) noexcept {
-    if (animComponent == nullptr || values == nullptr) {
+    if (!g_activeAeroPatched.load(std::memory_order_acquire) || animComponent == nullptr || values == nullptr) {
         return;
     }
     auto* self = static_cast<ClientAnimationComponentLayout*>(animComponent);

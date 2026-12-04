@@ -283,7 +283,8 @@ void ApplyWeaponInterpolation() {
             })) {
         s_weaponPostPhysicsMidHook = std::move(*res);
     } else {
-        ru::log::Error("WeaponInterpolation: failed to install weapon postPhysics MidHook.");
+        s_weaponCreateMidHook->reset();
+        ru::log::Error("WeaponInterpolation: failed to install weapon postPhysics MidHook; rolled back.");
         return;
     }
 
@@ -291,52 +292,75 @@ void ApplyWeaponInterpolation() {
     o_weaponOnDeinit = reinterpret_cast<WeaponOnDeinitFn>(kExpectedWeaponOnDeinit);
     o_weaponDtor     = reinterpret_cast<WeaponDtorFn>(kExpectedWeaponDtor);
 
-    // Opt ClientVehicleWeaponEntity into UpdatePass_FrameInterpolation:
-    PatchVtableSlotVerified(
+    // Opt ClientVehicleWeaponEntity into UpdatePass_FrameInterpolation and hook lifecycle cleanup
+    // with reverse-order rollback on partial failure.
+    const bool pNeedFI = PatchVtableSlotVerified(
         kSlotWeaponNeedFI,
         kExpectedWeaponNeedFI,
         reinterpret_cast<void*>(0x140759840ULL),
         nullptr,
         "ClientVehicleWeaponEntity::needFrameInterpolationUpdate");
-    PatchVtableSlotVerified(
+    const bool pOnFI = pNeedFI && PatchVtableSlotVerified(
         kSlotWeaponOnFI,
         kExpectedWeaponOnFI,
         reinterpret_cast<void*>(&Hook_Weapon_FrameInterpolationUpdate),
         nullptr,
         "ClientVehicleWeaponEntity::onFrameInterpolationUpdate");
-
-    // Clean up SideTable on onDeinit (0x1415713B0), primary dtor (0x141571370),
-    // and all 3 secondary MI deleting-dtor adjustor thunks (+0x58, +0xB0, +0xC8).
-    PatchVtableSlotVerified(
+    const bool pOnDeinit = pOnFI && PatchVtableSlotVerified(
         kSlotWeaponOnDeinit,
         kExpectedWeaponOnDeinit,
         reinterpret_cast<void*>(&Hook_Weapon_OnDeinit),
         reinterpret_cast<void**>(&o_weaponOnDeinit),
         "ClientVehicleWeaponEntity::onDeinit");
-    PatchVtableSlotVerified(
+    const bool pDtor = pOnDeinit && PatchVtableSlotVerified(
         kSlotWeaponDtor,
         kExpectedWeaponDtor,
         reinterpret_cast<void*>(&Hook_Weapon_Dtor),
         reinterpret_cast<void**>(&o_weaponDtor),
         "ClientVehicleWeaponEntity::dtor");
-    PatchVtableSlotVerified(
+    const bool pSub58 = pDtor && PatchVtableSlotVerified(
         kSlotWeaponSub58,
         kExpectedWeaponSub58,
         reinterpret_cast<void*>(&Hook_Weapon_SubDtor<0x58>),
         nullptr,
         "ClientVehicleWeaponEntity::sub58::dtor");
-    PatchVtableSlotVerified(
+    const bool pSubB0 = pSub58 && PatchVtableSlotVerified(
         kSlotWeaponSubB0,
         kExpectedWeaponSubB0,
         reinterpret_cast<void*>(&Hook_Weapon_SubDtor<0xB0>),
         nullptr,
         "ClientVehicleWeaponEntity::subB0::dtor");
-    PatchVtableSlotVerified(
+    const bool pSubC8 = pSubB0 && PatchVtableSlotVerified(
         kSlotWeaponSubC8,
         kExpectedWeaponSubC8,
         reinterpret_cast<void*>(&Hook_Weapon_SubDtor<0xC8>),
         nullptr,
         "ClientVehicleWeaponEntity::subC8::dtor");
+
+    if (!pSubC8) {
+        if (pSubB0) {
+            ru::mem::PatchVtableSlot(kSlotWeaponSubB0, reinterpret_cast<void*>(kExpectedWeaponSubB0), nullptr);
+        }
+        if (pSub58) {
+            ru::mem::PatchVtableSlot(kSlotWeaponSub58, reinterpret_cast<void*>(kExpectedWeaponSub58), nullptr);
+        }
+        if (pDtor) {
+            ru::mem::PatchVtableSlot(kSlotWeaponDtor, reinterpret_cast<void*>(kExpectedWeaponDtor), nullptr);
+        }
+        if (pOnDeinit) {
+            ru::mem::PatchVtableSlot(kSlotWeaponOnDeinit, reinterpret_cast<void*>(kExpectedWeaponOnDeinit), nullptr);
+        }
+        if (pOnFI) {
+            ru::mem::PatchVtableSlot(kSlotWeaponOnFI, reinterpret_cast<void*>(kExpectedWeaponOnFI), nullptr);
+        }
+        if (pNeedFI) {
+            ru::mem::PatchVtableSlot(kSlotWeaponNeedFI, reinterpret_cast<void*>(kExpectedWeaponNeedFI), nullptr);
+        }
+        s_weaponPostPhysicsMidHook->reset();
+        s_weaponCreateMidHook->reset();
+        ru::log::Error("WeaponInterpolation: partial vtable slot patch failure; rolled back all weapon hooks.");
+        return;
+    }
 
     ru::log::Info("WeaponInterpolation installed (arena-safe ClientVehicleWeaponEntity SideTable + MI dtor hooks active).");
 }

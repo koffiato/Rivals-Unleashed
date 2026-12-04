@@ -724,10 +724,25 @@ void ApplyUIAndWorldInterpolation() {
         constexpr uint8_t kPat2[2] = {0x00, 0x14};
         constexpr uint8_t kPat3[2] = {0x10, 0x14};
         constexpr uint8_t kPat4[2] = {0x20, 0x14};
-        ru::mem::PatchBytesVerified(0x140914CAFULL, kExp1, kPat1, sizeof(kPat1), "ClientUIVehicleDisplayEntity::update(+0x13F0)");
-        ru::mem::PatchBytesVerified(0x140914CB7ULL, kExp2, kPat2, sizeof(kPat2), "ClientUIVehicleDisplayEntity::update(+0x1400)");
-        ru::mem::PatchBytesVerified(0x140914CBFULL, kExp3, kPat3, sizeof(kPat3), "ClientUIVehicleDisplayEntity::update(+0x1410)");
-        ru::mem::PatchBytesVerified(0x140914CC6ULL, kExp4, kPat4, sizeof(kPat4), "ClientUIVehicleDisplayEntity::update(+0x1420)");
+        const bool ok1 = ru::mem::PatchBytesVerified(
+            0x140914CAFULL, kExp1, kPat1, sizeof(kPat1), "ClientUIVehicleDisplayEntity::update(+0x13F0)");
+        const bool ok2 = ok1 && ru::mem::PatchBytesVerified(
+            0x140914CB7ULL, kExp2, kPat2, sizeof(kPat2), "ClientUIVehicleDisplayEntity::update(+0x1400)");
+        const bool ok3 = ok2 && ru::mem::PatchBytesVerified(
+            0x140914CBFULL, kExp3, kPat3, sizeof(kPat3), "ClientUIVehicleDisplayEntity::update(+0x1410)");
+        const bool ok4 = ok3 && ru::mem::PatchBytesVerified(
+            0x140914CC6ULL, kExp4, kPat4, sizeof(kPat4), "ClientUIVehicleDisplayEntity::update(+0x1420)");
+        if (!ok4) {
+            if (ok3) {
+                ru::mem::PatchBytes(0x140914CBFULL, kExp3, sizeof(kExp3));
+            }
+            if (ok2) {
+                ru::mem::PatchBytes(0x140914CB7ULL, kExp2, sizeof(kExp2));
+            }
+            if (ok1) {
+                ru::mem::PatchBytes(0x140914CAFULL, kExp1, sizeof(kExp1));
+            }
+        }
     }
 
     // 2. Map UI cursor exponential friction: unconditionally stable (0, 1] even across loading/Alt-Tab dt spikes.
@@ -760,7 +775,7 @@ void ApplyUIAndWorldInterpolation() {
             reinterpret_cast<void*>(&Hook_ScreenEffect_Ctor),
             reinterpret_cast<void**>(&o_screenEffectCtor),
             "ClientUIScreenEffectEntity::ctor");
-        const bool onInitOk = InstallVerifiedMinHook(
+        const bool onInitOk = ctorOk && InstallVerifiedMinHook(
             0x14098C150ULL,
             0x14098C24EULL,
             reinterpret_cast<void*>(&Hook_ScreenEffect_OnInit),
@@ -769,30 +784,51 @@ void ApplyUIAndWorldInterpolation() {
         if (ctorOk && onInitOk) {
             o_screenEffectOnDeinit = reinterpret_cast<ScreenEffectOnDeinitFn>(0x14098BAB0ULL);
             o_screenEffectDtor     = reinterpret_cast<ScreenEffectDtorFn>(0x140985760ULL);
-            PatchVtableSlotVerified(
+            const bool v1 = PatchVtableSlotVerified(
                 0x14159EB30ULL,
                 0x14098BAB0ULL,
                 reinterpret_cast<void*>(&Hook_ScreenEffect_OnDeinit),
                 reinterpret_cast<void**>(&o_screenEffectOnDeinit),
                 "ClientUIScreenEffectEntity::onDeinit");
-            PatchVtableSlotVerified(
+            const bool v2 = v1 && PatchVtableSlotVerified(
                 0x14159EAF0ULL,
                 0x140985760ULL,
                 reinterpret_cast<void*>(&Hook_ScreenEffect_Dtor),
                 reinterpret_cast<void**>(&o_screenEffectDtor),
                 "ClientUIScreenEffectEntity::dtor");
-            PatchVtableSlotVerified(
+            const bool v3 = v2 && PatchVtableSlotVerified(
                 0x14159EBA0ULL,
                 0x1407618E0ULL,
                 ru::mem::MemberFuncToPtr(&ScreenEffectUpdaterProxy::dtorHook),
                 nullptr,
                 "ClientUIScreenEffectEntityUpdater::dtor");
-            PatchVtableSlotVerified(
+            const bool v4 = v3 && PatchVtableSlotVerified(
                 0x14159EBB0ULL,
                 0x14098D780ULL,
                 ru::mem::MemberFuncToPtr(&ScreenEffectUpdaterProxy::postQueryUpdate),
                 nullptr,
                 "ClientUIScreenEffectEntityUpdater::postQueryUpdate");
+            if (!v4) {
+                if (v3) {
+                    ru::mem::PatchVtableSlot(0x14159EBA0ULL, reinterpret_cast<void*>(0x1407618E0ULL), nullptr);
+                }
+                if (v2) {
+                    ru::mem::PatchVtableSlot(0x14159EAF0ULL, reinterpret_cast<void*>(0x140985760ULL), nullptr);
+                }
+                if (v1) {
+                    ru::mem::PatchVtableSlot(0x14159EB30ULL, reinterpret_cast<void*>(0x14098BAB0ULL), nullptr);
+                }
+                MH_DisableHook(reinterpret_cast<LPVOID>(0x14098C150ULL));
+                MH_RemoveHook(reinterpret_cast<LPVOID>(0x14098C150ULL));
+                o_screenEffectOnInit = nullptr;
+                MH_DisableHook(reinterpret_cast<LPVOID>(0x1409847F0ULL));
+                MH_RemoveHook(reinterpret_cast<LPVOID>(0x1409847F0ULL));
+                o_screenEffectCtor = nullptr;
+            }
+        } else if (ctorOk) {
+            MH_DisableHook(reinterpret_cast<LPVOID>(0x1409847F0ULL));
+            MH_RemoveHook(reinterpret_cast<LPVOID>(0x1409847F0ULL));
+            o_screenEffectCtor = nullptr;
         }
     }
 
@@ -804,13 +840,13 @@ void ApplyUIAndWorldInterpolation() {
             reinterpret_cast<void*>(&Hook_TransformMul_OnCreate),
             reinterpret_cast<void**>(&o_transformMulOnCreate),
             "TransformMultiplierEntity::onCreate");
-        const bool onInitOk = InstallVerifiedMinHook(
+        const bool onInitOk = onCreateOk && InstallVerifiedMinHook(
             0x1402233F0ULL,
             0x140223489ULL,
             reinterpret_cast<void*>(&Hook_TransformMul_OnInit),
             reinterpret_cast<void**>(&o_transformMulOnInit),
             "TransformMultiplierEntity::onInit");
-        const bool writeOutOk = InstallVerifiedMinHook(
+        const bool writeOutOk = onInitOk && InstallVerifiedMinHook(
             0x140229F90ULL,
             0x140229FB4ULL,
             reinterpret_cast<void*>(&Hook_TransformMul_WriteOut),
@@ -819,18 +855,43 @@ void ApplyUIAndWorldInterpolation() {
         if (onCreateOk && onInitOk && writeOutOk) {
             o_transformMulOnDeinit = reinterpret_cast<TransformMulOnDeinitFn>(0x140221FC0ULL);
             o_transformMulDtor     = reinterpret_cast<TransformMulDtorFn>(0x140211660ULL);
-            PatchVtableSlotVerified(
+            const bool v1 = PatchVtableSlotVerified(
                 0x141412D60ULL,
                 0x140221FC0ULL,
                 reinterpret_cast<void*>(&Hook_TransformMul_OnDeinit),
                 reinterpret_cast<void**>(&o_transformMulOnDeinit),
                 "TransformMultiplierEntity::onDeinit");
-            PatchVtableSlotVerified(
+            const bool v2 = v1 && PatchVtableSlotVerified(
                 0x141412D20ULL,
                 0x140211660ULL,
                 reinterpret_cast<void*>(&Hook_TransformMul_Dtor),
                 reinterpret_cast<void**>(&o_transformMulDtor),
                 "TransformMultiplierEntity::dtor");
+            if (!v2) {
+                if (v1) {
+                    ru::mem::PatchVtableSlot(0x141412D60ULL, reinterpret_cast<void*>(0x140221FC0ULL), nullptr);
+                }
+                MH_DisableHook(reinterpret_cast<LPVOID>(0x140229F90ULL));
+                MH_RemoveHook(reinterpret_cast<LPVOID>(0x140229F90ULL));
+                o_transformMulWriteOut = nullptr;
+                MH_DisableHook(reinterpret_cast<LPVOID>(0x1402233F0ULL));
+                MH_RemoveHook(reinterpret_cast<LPVOID>(0x1402233F0ULL));
+                o_transformMulOnInit = nullptr;
+                MH_DisableHook(reinterpret_cast<LPVOID>(0x140221200ULL));
+                MH_RemoveHook(reinterpret_cast<LPVOID>(0x140221200ULL));
+                o_transformMulOnCreate = nullptr;
+            }
+        } else {
+            if (onInitOk) {
+                MH_DisableHook(reinterpret_cast<LPVOID>(0x1402233F0ULL));
+                MH_RemoveHook(reinterpret_cast<LPVOID>(0x1402233F0ULL));
+                o_transformMulOnInit = nullptr;
+            }
+            if (onCreateOk) {
+                MH_DisableHook(reinterpret_cast<LPVOID>(0x140221200ULL));
+                MH_RemoveHook(reinterpret_cast<LPVOID>(0x140221200ULL));
+                o_transformMulOnCreate = nullptr;
+            }
         }
     }
 

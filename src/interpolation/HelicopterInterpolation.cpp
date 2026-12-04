@@ -271,11 +271,17 @@ EntityUpdateFn      g_origProjPrePhysics    = nullptr;
 EntityUpdateFn      g_origProjPostPhysics   = nullptr;
 EntityUpdateFn      g_origProjFrameInterp   = nullptr;
 
-DeletingDtorFn      g_origHeliDtor          = nullptr;
-OnInitFn            g_origHeliOnInit        = nullptr;
-OnDeinitFn          g_origHeliOnDeinit      = nullptr;
-EntityUpdateFn      g_origHeliUpdate        = nullptr;
-HeliRepApplyStateFn g_origHeliRepApplyState = nullptr;
+DeletingDtorFn              g_origHeliDtor          = nullptr;
+OnInitFn                    g_origHeliOnInit        = nullptr;
+OnDeinitFn                  g_origHeliOnDeinit      = nullptr;
+std::atomic<EntityUpdateFn> g_origHeliUpdate{nullptr};
+HeliRepApplyStateFn         g_origHeliRepApplyState = nullptr;
+
+std::atomic<uint32_t> g_activeHookCalls{0};
+struct ScopedHeliHookCall {
+    ScopedHeliHookCall() noexcept { g_activeHookCalls.fetch_add(1U, std::memory_order_acq_rel); }
+    ~ScopedHeliHookCall() noexcept { g_activeHookCalls.fetch_sub(1U, std::memory_order_acq_rel); }
+};
 
 struct PatchedVtableSlot {
     uintptr_t slotAddr = 0;
@@ -644,7 +650,7 @@ bool WriteHeliSpotlightWorldAndPropSeh(
         *reinterpret_cast<uintptr_t*>(propHandle) = raw | 3ULL;
         std::memcpy(reinterpret_cast<void*>(dstAddr), &transform, sizeof(fb::LinearTransform));
         outPropHandle = propHandle;
-        outNotify     = (((~raw) & 1ULL) != 0ULL);
+        outNotify     = false;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         outPropHandle = 0;
@@ -681,7 +687,7 @@ bool WriteHeliGroundWashOutPropSeh(
         *reinterpret_cast<uintptr_t*>(propHandle) = raw | 3ULL;
         std::memcpy(reinterpret_cast<void*>(dstAddr), &transform, sizeof(fb::LinearTransform));
         outPropHandle = propHandle;
-        outNotify     = (((~raw) & 1ULL) != 0ULL);
+        outNotify     = false;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         outPropHandle = 0;
@@ -1099,12 +1105,14 @@ void ApplyProjectileVisualInterpolation(void* self, ProjectileInterpState& st, f
 // ============================================================================
 
 void* __fastcall hkProjDeletingDtor(void* self, uintptr_t flags) {
+    ScopedHeliHookCall activeGuard;
     UnlinkProjectile(self);
     return g_origProjDtor(self, flags);
 }
 
 template <size_t SubOffset>
 void* __fastcall hkProjSubDeletingDtor(void* subSelf, uintptr_t flags) {
+    ScopedHeliHookCall activeGuard;
     if (!subSelf) {
         return nullptr;
     }
@@ -1114,23 +1122,27 @@ void* __fastcall hkProjSubDeletingDtor(void* subSelf, uintptr_t flags) {
 }
 
 void __fastcall hkProjOnInit(void* self, void* initInfo) {
+    ScopedHeliHookCall activeGuard;
     // Clear any stale SideTable state if Frostbite's MemoryArena reused this entity address.
     UnlinkProjectile(self);
     g_origProjOnInit(self, initInfo);
 }
 
 void __fastcall hkProjOnDeinit(void* self, void* deinitInfo) {
+    ScopedHeliHookCall activeGuard;
     UnlinkProjectile(self);
     g_origProjOnDeinit(self, deinitInfo);
 }
 
 void __fastcall hkProjPrePhysicsUpdate(void* self, const fb::EntityUpdateInfo& info) {
+    ScopedHeliHookCall activeGuard;
     // Restore authoritative 30 Hz sim transform before PrePhysics components step.
     RestoreSimTransformIfApplied(self);
     g_origProjPrePhysics(self, info);
 }
 
 void __fastcall hkProjPostPhysicsUpdate(void* self, const fb::EntityUpdateInfo& info) {
+    ScopedHeliHookCall activeGuard;
     // Belt-and-suspenders restore in case prePhysicsUpdate did not run for this tick.
     RestoreSimTransformIfApplied(self);
 
@@ -1193,6 +1205,7 @@ void __fastcall hkProjPostPhysicsUpdate(void* self, const fb::EntityUpdateInfo& 
 }
 
 void __fastcall hkProjOnFrameInterpolationUpdate(void* self, const fb::EntityUpdateInfo& info) {
+    ScopedHeliHookCall activeGuard;
     g_origProjFrameInterp(self, info);
 
     if (!IsVisualFrameInterpolationEnabled()) {
@@ -1241,22 +1254,26 @@ void __fastcall hkProjOnFrameInterpolationUpdate(void* self, const fb::EntityUpd
 // ============================================================================
 
 void __fastcall hkHeliOnInit(void* self, void* initInfo) {
+    ScopedHeliHookCall activeGuard;
     g_origHeliOnInit(self, initInfo);
     RegisterActiveHeli(self, ResolveHeliProjectileWeakPtrSeh(self));
 }
 
 void __fastcall hkHeliOnDeinit(void* self, void* deinitInfo) {
+    ScopedHeliHookCall activeGuard;
     UnlinkHeli(self);
     g_origHeliOnDeinit(self, deinitInfo);
 }
 
 void* __fastcall hkHeliDeletingDtor(void* self, uintptr_t flags) {
+    ScopedHeliHookCall activeGuard;
     UnlinkHeli(self);
     return g_origHeliDtor(self, flags);
 }
 
 template <size_t SubOffset>
 void* __fastcall hkHeliSubDeletingDtor(void* subSelf, uintptr_t flags) {
+    ScopedHeliHookCall activeGuard;
     if (!subSelf) {
         return nullptr;
     }
@@ -1266,6 +1283,7 @@ void* __fastcall hkHeliSubDeletingDtor(void* subSelf, uintptr_t flags) {
 }
 
 void __fastcall hkHeliUpdate(void* self, const fb::EntityUpdateInfo& info) {
+    ScopedHeliHookCall activeGuard;
     // Ensure authoritative 30 Hz projectile transform is restored before PreSim flight AI
     // reads [proj + 0x38] at 0x14088D2F2, using a shared-lock fast path once (self, proj) is linked.
     void* proj = ResolveHeliProjectileWeakPtrSeh(self);
@@ -1275,7 +1293,9 @@ void __fastcall hkHeliUpdate(void* self, const fb::EntityUpdateInfo& info) {
         }
         RestoreSimTransformIfApplied(proj);
     }
-    g_origHeliUpdate(self, info);
+    if (const auto origUpdate = g_origHeliUpdate.load(std::memory_order_acquire)) {
+        origUpdate(self, info);
+    }
 
     // For local player helicopters ([proj + 0x80c] != 0), g_origHeliUpdate just computed
     // [heli + 0x4E0] (world spotlight) from [proj + 0x38] (still at PreSim authoritative P(N))
@@ -1306,6 +1326,7 @@ void __fastcall hkHeliUpdate(void* self, const fb::EntityUpdateInfo& info) {
 // ============================================================================
 
 void __fastcall hkHeliRepApplyState(void* repComp) {
+    ScopedHeliHookCall activeGuard;
     // Runs inside Proj::postPhysicsUpdate (0x14077B94C -> 0x1408FFFF0) while [proj + 0x38]
     // is at authoritative P(N+1). For AI police pursuit helicopters ([proj + 0x80c] == 0),
     // 0x1408FF5F0 applies replicated spotlight gimbal ([heli + 0x4E0]/[heli + 0x5B0]) and
@@ -1470,12 +1491,12 @@ void ApplyHelicopterInterpolation() {
                        static_cast<int>(createStatus));
         return;
     }
-    g_origHeliUpdate = reinterpret_cast<EntityUpdateFn>(origHeliUpdate);
+    g_origHeliUpdate.store(reinterpret_cast<EntityUpdateFn>(origHeliUpdate), std::memory_order_release);
 
     const MH_STATUS enableStatus = MH_EnableHook(reinterpret_cast<LPVOID>(kAddrHeliUpdate));
     if (enableStatus != MH_OK) {
         MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrHeliUpdate));
-        g_origHeliUpdate = nullptr;
+        g_origHeliUpdate.store(nullptr, std::memory_order_release);
         g_installed.store(false, std::memory_order_release);
         ru::log::Error("HelicopterInterpolation: MH_EnableHook(ClientAttackHeliEntity::update) failed (%d).",
                        static_cast<int>(enableStatus));
@@ -1551,8 +1572,13 @@ void ApplyHelicopterInterpolation() {
             }
             g_patchedVtableSlotCount = 0;
             MH_DisableHook(reinterpret_cast<LPVOID>(kAddrHeliUpdate));
-            MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrHeliUpdate));
-            g_origHeliUpdate = nullptr;
+            for (int w = 0; w < 200 && g_activeHookCalls.load(std::memory_order_acquire) != 0U; ++w) {
+                Sleep(1);
+            }
+            if (g_activeHookCalls.load(std::memory_order_acquire) == 0U) {
+                MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrHeliUpdate));
+                g_origHeliUpdate.store(nullptr, std::memory_order_release);
+            }
             g_installed.store(false, std::memory_order_release);
             return;
         }
@@ -1596,8 +1622,16 @@ void ShutdownHelicopterInterpolation() {
     g_patchedVtableSlotCount = 0;
 
     MH_DisableHook(reinterpret_cast<LPVOID>(kAddrHeliUpdate));
-    MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrHeliUpdate));
-    g_origHeliUpdate = nullptr;
+    for (int i = 0; i < 200 && g_activeHookCalls.load(std::memory_order_acquire) != 0U; ++i) {
+        Sleep(1);
+    }
+    if (g_activeHookCalls.load(std::memory_order_acquire) == 0U) {
+        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrHeliUpdate));
+        g_origHeliUpdate.store(nullptr, std::memory_order_release);
+    } else {
+        ru::log::Warn("HelicopterInterpolation: %u hook call(s) active at shutdown; retaining trampoline.",
+                      g_activeHookCalls.load(std::memory_order_acquire));
+    }
 
     std::vector<void*> projectilesToRestore;
     AcquireSRWLockExclusive(&g_heliLinkLock);
