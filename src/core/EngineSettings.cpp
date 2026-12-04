@@ -58,6 +58,7 @@ constexpr uintptr_t kClassInfoDxDisplaySettings        = 0x141F8A060ULL;
 constexpr uintptr_t kClassInfoTerrainStreamingSettings = 0x141F90E30ULL;
 constexpr uintptr_t kClassInfoVisualTerrainSettings    = 0x141F92350ULL;
 constexpr uintptr_t kClassInfoWorldRenderSettings      = 0x141F9BBC0ULL;
+constexpr uintptr_t kClassInfoGlobalPostProcessSettings = 0x141F8D1F0ULL;
 constexpr uintptr_t kGameRenderSettingsGlobalPtr       = 0x141A4A8E0ULL;
 constexpr uintptr_t kWorldRenderSettingsGlobalPtr      = 0x141D04600ULL;
 constexpr uintptr_t kPrimaryWindowHwndGlobalPtr        = 0x1419F6108ULL;
@@ -244,6 +245,10 @@ constexpr size_t kFallbackOffWrPostProcessAaMode            = 0x244ULL;
 constexpr size_t kFallbackOffWrRenderScaleResampleMode      = 0x24CULL;
 constexpr size_t kFallbackOffWrRenderScaleResampleEnable    = 0x2BCULL;
 
+constexpr size_t kFallbackOffGppsDynamicAoMethod            = 0x16CULL; // DynamicAOMethod (0=SSAO, 1=HBAO)
+constexpr size_t kFallbackOffGppsDynamicAoEnable            = 0x201ULL; // Boolean
+constexpr size_t kFallbackOffGppsHbaoHalfResEnable          = 0x208ULL; // Boolean
+
 constexpr size_t kFallbackOffVtTextureSkipMipSpeed          = 0x28ULL;
 constexpr size_t kFallbackOffVtAtlasSampleXFactor           = 0x38ULL;
 constexpr size_t kFallbackOffVtAtlasSampleYFactor           = 0x3CULL;
@@ -384,6 +389,11 @@ struct SettingsReflectionCache {
     size_t offRenderScaleResampleMode          = 0; // +0x24C (ScaleResampleMode / Int32)
     size_t offRenderScaleResampleEnable        = 0; // +0x2BC (Boolean)
 
+    const fb::ClassInfo* ciGlobalPostProcessSettings = nullptr;
+    size_t offGppsDynamicAoMethod                    = 0; // +0x16C (DynamicAOMethod / Int32)
+    size_t offGppsDynamicAoEnable                    = 0; // +0x201 (Boolean)
+    size_t offGppsHbaoHalfResEnable                  = 0; // +0x208 (Boolean)
+
     const fb::ClassInfo* ciVisualTerrainSettings = nullptr;
     size_t offVtTextureSkipMipSpeed              = kFallbackOffVtTextureSkipMipSpeed;
     size_t offVtAtlasSampleXFactor               = kFallbackOffVtAtlasSampleXFactor;
@@ -420,6 +430,7 @@ std::atomic<bool> g_pendingResampleRestore{false};
 bool g_savedResampleValid   = false;
 uint8_t g_savedResampleEnable = 0u;
 int32_t g_savedResampleMode   = 2;
+bool g_prevHbaoFullApplied    = false;
 SRWLOCK g_refreshRateCacheLock = SRWLOCK_INIT;
 HMONITOR g_cachedRefreshMonitor = nullptr;
 double g_cachedRefreshRateHz    = 0.0;
@@ -1218,6 +1229,7 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
     const auto* ciDx     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoDxDisplaySettings);
     const auto* ciRender = reinterpret_cast<const fb::ClassInfo*>(kClassInfoGameRenderSettings);
     const auto* ciWorld  = reinterpret_cast<const fb::ClassInfo*>(kClassInfoWorldRenderSettings);
+    const auto* ciGpps   = reinterpret_cast<const fb::ClassInfo*>(kClassInfoGlobalPostProcessSettings);
     const auto* ciVt     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoVisualTerrainSettings);
     const auto* ciTs     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoTerrainStreamingSettings);
 
@@ -1273,6 +1285,14 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
         g_settingsMeta.offRenderScaleResampleEnable = FindVerifiedBoolFieldOffset(*cache, ciWorld, "WorldRenderSettings", "RenderScaleResampleEnable", kFallbackOffWrRenderScaleResampleEnable);
     }
 
+    const char* gppsName = SafeGetClassInfoName(*cache, ciGpps);
+    if (gppsName && std::strcmp(gppsName, "GlobalPostProcessSettings") == 0 && ciGpps->getSize() >= 0x220) {
+        g_settingsMeta.ciGlobalPostProcessSettings = ciGpps;
+        g_settingsMeta.offGppsDynamicAoMethod      = FindVerifiedEnumOrInt32FieldOffset(*cache, ciGpps, "GlobalPostProcessSettings", "DynamicAOMethod", "DynamicAOMethod", kFallbackOffGppsDynamicAoMethod);
+        g_settingsMeta.offGppsDynamicAoEnable      = FindVerifiedBoolFieldOffset(*cache, ciGpps, "GlobalPostProcessSettings", "DynamicAOEnable", kFallbackOffGppsDynamicAoEnable);
+        g_settingsMeta.offGppsHbaoHalfResEnable    = FindVerifiedBoolFieldOffset(*cache, ciGpps, "GlobalPostProcessSettings", "HbaoHalfResEnable", kFallbackOffGppsHbaoHalfResEnable);
+    }
+
     const char* vtName = SafeGetClassInfoName(*cache, ciVt);
     if (vtName && std::strcmp(vtName, "VisualTerrainSettings") == 0 && ciVt->getSize() >= 0xD0) {
         g_settingsMeta.ciVisualTerrainSettings           = ciVt;
@@ -1325,6 +1345,7 @@ void EnsureSettingsMetadataResolved() {
             "Client=%p(VFI=+0x%zX,Vsync=+0x%zX), Ant=%p(Interp=+0x%zX,Force=+0x%zX), "
             "Window=%p(Borders=+0x%zX,FsAuto=+0x%zX), DxDisplay=%p(W=+0x%zX,H=+0x%zX,FsMode=+0x%zX,Fs=+0x%zX,VSync=+0x%zX), "
             "GameRender=%p(ResScale=+0x%zX,Fs=+0x%zX,ForceVSync=+0x%zX), WorldRender=%p(AA=+0x%zX,ResampleMode=+0x%zX,ResampleEn=+0x%zX), "
+            "GlobalPostProcess=%p(AOEn=+0x%zX,AOMethod=+0x%zX,HbaoHalf=+0x%zX), "
             "VisualTerrain=%p(SkipMip=+0x%zX,Atlas=+0x%zX/+0x%zX,Clod=+0x%zX,StreamInstBuf=+0x%zX,Wait=+0x%zX,PatchSlots=+0x%zX), "
             "TerrainStreaming=%p(FreeJobs=+0x%zX)",
             reinterpret_cast<const void*>(g_settingsMeta.ciGameTimeSettings),
@@ -1354,6 +1375,10 @@ void EnsureSettingsMetadataResolved() {
             g_settingsMeta.offPostProcessAaMode,
             g_settingsMeta.offRenderScaleResampleMode,
             g_settingsMeta.offRenderScaleResampleEnable,
+            reinterpret_cast<const void*>(g_settingsMeta.ciGlobalPostProcessSettings),
+            g_settingsMeta.offGppsDynamicAoEnable,
+            g_settingsMeta.offGppsDynamicAoMethod,
+            g_settingsMeta.offGppsHbaoHalfResEnable,
             reinterpret_cast<const void*>(g_settingsMeta.ciVisualTerrainSettings),
             g_settingsMeta.offVtTextureSkipMipSpeed,
             g_settingsMeta.offVtAtlasSampleXFactor,
@@ -1788,6 +1813,35 @@ void ApplySettingsToContainer(
         return;
     }
 
+    if (typeInfo == g_settingsMeta.ciGlobalPostProcessSettings) {
+        AcquireSRWLockExclusive(&g_settingsSyncLock);
+        if (g_settingsMeta.offGppsDynamicAoEnable != 0 &&
+            g_settingsMeta.offGppsDynamicAoMethod != 0 &&
+            g_settingsMeta.offGppsHbaoHalfResEnable != 0) {
+            const uint8_t aoEnable = *reinterpret_cast<const uint8_t*>(bytes + g_settingsMeta.offGppsDynamicAoEnable);
+            const int32_t aoMethod = *reinterpret_cast<const int32_t*>(bytes + g_settingsMeta.offGppsDynamicAoMethod);
+            auto* halfResPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offGppsHbaoHalfResEnable);
+            if (cfg.hbaoFull) {
+                // Only promote HBAO (DynamicAOEnable != 0 && DynamicAOMethod_HBAO == 1) to full-res HBAO.
+                if (aoEnable != 0u && aoMethod == 1) {
+                    if (*halfResPtr != 0u) {
+                        *halfResPtr = 0u;
+                        log::Info("SettingsManager: set GlobalPostProcessSettings.HbaoHalfResEnable=0 (HBAO Full)");
+                    }
+                    g_prevHbaoFullApplied = true;
+                }
+            } else if (g_prevHbaoFullApplied) {
+                if (aoEnable != 0u && aoMethod == 1 && *halfResPtr != 1u) {
+                    *halfResPtr = 1u;
+                    log::Info("SettingsManager: restored GlobalPostProcessSettings.HbaoHalfResEnable=1 (HBAO)");
+                }
+                g_prevHbaoFullApplied = false;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_settingsSyncLock);
+        return;
+    }
+
     if (typeInfo == g_settingsMeta.ciVisualTerrainSettings) {
         const uint32_t waitFrames = g_vtSlotWaitFrames.load(std::memory_order_relaxed);
         AcquireSRWLockExclusive(&g_settingsSyncLock);
@@ -1851,6 +1905,7 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
         g_settingsMeta.ciDxDisplaySettings,
         g_settingsMeta.ciGameRenderSettings,
         g_settingsMeta.ciWorldRenderSettings,
+        g_settingsMeta.ciGlobalPostProcessSettings,
         g_settingsMeta.ciVisualTerrainSettings,
         g_settingsMeta.ciTerrainStreamingSettings,
     };
