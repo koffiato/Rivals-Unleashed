@@ -49,6 +49,10 @@ struct Config {
     bool skippableIntro = true;
     bool fastLoading = true;
     bool singlePlayerPause = true;
+    bool enablePhotoMode = true;
+    int photoModeControllerButton = 0; // 0 = L3 (unbound in vanilla), 1 = R3 (NFS 2015), 2 = Off
+    int photoModeCaptureScale = 0;     // 0 = Current Render Scale, 1 = 150%, 2 = 200%
+    bool photoModeCropToGuide = false;
     bool debugLog = false;
     bool hangWatchdog = true;
 

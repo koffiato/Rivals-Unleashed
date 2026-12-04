@@ -11,6 +11,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "frostbite/Types.h"
+#include "photomode/PhotoMode.h"
 
 #include <windows.h>
 #include <dxgi.h>
@@ -152,6 +153,201 @@ std::mutex g_dxgiHookMutex;
 bool g_factoryVtableHooked = false;
 bool g_swapChainVtableHooked = false;
 bool g_windowedMoveHooked = false;
+
+// ---------------------------------------------------------------------------
+// 2.5 Photo Mode Keyboard Snapshot & Raw Mouse / WndProc Subclass State
+// ---------------------------------------------------------------------------
+
+SRWLOCK                             g_kbStateLock = SRWLOCK_INIT;
+uint8_t                             g_rawKeyboardKeys[256]{};
+std::atomic<bool>                   g_hasRawKeyboardState{false};
+std::atomic<KeyboardFilterCallback> g_keyboardFilterCallback{nullptr};
+std::atomic<bool>                   g_suppressBufferedKeyboard{false};
+
+SRWLOCK               g_wndProcLock = SRWLOCK_INIT;
+HWND                  g_subclassedHwnd = nullptr;
+WNDPROC               g_origGameWndProc = nullptr;
+std::atomic<uint32_t> g_activeWndProcCalls{0};
+std::atomic<bool>     g_mouseInputSuppressed{false};
+std::atomic<bool>     g_pendingRegisterRawMouse{false};
+std::atomic<bool>     g_sawRawMouseInput{false};
+std::atomic<bool>     g_sawRawMouseWheel{false};
+std::atomic<int32_t>  g_mouseDeltaX{0};
+std::atomic<int32_t>  g_mouseDeltaY{0};
+std::atomic<int32_t>  g_mouseWheelDelta{0};
+std::atomic<uint32_t> g_mouseButtons{0};
+
+void EnsureRawMouseRegisteredOnOwnerThread(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd)) {
+        return;
+    }
+    UINT deviceCount = 0;
+    if (GetRegisteredRawInputDevices(nullptr, &deviceCount, sizeof(RAWINPUTDEVICE)) == 0 && deviceCount > 0 && deviceCount <= 32) {
+        RAWINPUTDEVICE existing[32]{};
+        UINT fetched = deviceCount;
+        if (GetRegisteredRawInputDevices(existing, &fetched, sizeof(RAWINPUTDEVICE)) != static_cast<UINT>(-1)) {
+            for (UINT i = 0; i < fetched; ++i) {
+                if (existing[i].usUsagePage == 0x01 && existing[i].usUsage == 0x02 &&
+                    (existing[i].hwndTarget == hwnd || existing[i].hwndTarget == nullptr)) {
+                    return; // Mouse raw input already registered for this window
+                }
+            }
+        }
+    }
+
+    RAWINPUTDEVICE rid{};
+    rid.usUsagePage = 0x01; // HID_USAGE_PAGE_GENERIC
+    rid.usUsage     = 0x02; // HID_USAGE_GENERIC_MOUSE
+    rid.dwFlags     = 0;
+    rid.hwndTarget  = hwnd;
+    if (RegisterRawInputDevices(&rid, 1, sizeof(rid))) {
+        ru::log::Debug("Input: Registered mouse Raw Input on game HWND 0x%p for Photo Mode.", static_cast<void*>(hwnd));
+    }
+}
+
+LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    struct ScopedWndProcCall {
+        ScopedWndProcCall() noexcept { g_activeWndProcCalls.fetch_add(1u, std::memory_order_acq_rel); }
+        ~ScopedWndProcCall() noexcept { g_activeWndProcCalls.fetch_sub(1u, std::memory_order_release); }
+    } callGuard;
+
+    if (g_pendingRegisterRawMouse.exchange(false, std::memory_order_acq_rel)) {
+        EnsureRawMouseRegisteredOnOwnerThread(hwnd);
+    }
+
+    const bool suppressed = g_mouseInputSuppressed.load(std::memory_order_acquire);
+
+    switch (msg) {
+        case WM_INPUT: {
+            UINT size = 0;
+            if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) == 0 &&
+                size > 0 && size <= 128) {
+                alignas(8) uint8_t buf[128]{};
+                if (GetRawInputData(reinterpret_cast<HRAWINPUT>(lParam), RID_INPUT, buf, &size, sizeof(RAWINPUTHEADER)) == size) {
+                    const auto* raw = reinterpret_cast<const RAWINPUT*>(buf);
+                    if (raw->header.dwType == RIM_TYPEMOUSE) {
+                        const RAWMOUSE& m = raw->data.mouse;
+                        if ((m.usFlags & MOUSE_MOVE_ABSOLUTE) == 0) {
+                            if (m.lLastX != 0) {
+                                g_mouseDeltaX.fetch_add(static_cast<int32_t>(m.lLastX), std::memory_order_relaxed);
+                            }
+                            if (m.lLastY != 0) {
+                                g_mouseDeltaY.fetch_add(static_cast<int32_t>(m.lLastY), std::memory_order_relaxed);
+                            }
+                            g_sawRawMouseInput.store(true, std::memory_order_release);
+                        }
+                        if (m.usButtonFlags != 0) {
+                            uint32_t btns = g_mouseButtons.load(std::memory_order_relaxed);
+                            if (m.usButtonFlags & RI_MOUSE_LEFT_BUTTON_DOWN)   btns |= 0x1u;
+                            if (m.usButtonFlags & RI_MOUSE_LEFT_BUTTON_UP)     btns &= ~0x1u;
+                            if (m.usButtonFlags & RI_MOUSE_RIGHT_BUTTON_DOWN)  btns |= 0x2u;
+                            if (m.usButtonFlags & RI_MOUSE_RIGHT_BUTTON_UP)    btns &= ~0x2u;
+                            if (m.usButtonFlags & RI_MOUSE_MIDDLE_BUTTON_DOWN) btns |= 0x4u;
+                            if (m.usButtonFlags & RI_MOUSE_MIDDLE_BUTTON_UP)   btns &= ~0x4u;
+                            g_mouseButtons.store(btns, std::memory_order_release);
+
+                            if (m.usButtonFlags & RI_MOUSE_WHEEL) {
+                                const int16_t wheel = static_cast<int16_t>(m.usButtonData);
+                                g_mouseWheelDelta.fetch_add(static_cast<int32_t>(wheel), std::memory_order_relaxed);
+                                g_sawRawMouseWheel.store(true, std::memory_order_release);
+                            }
+                        }
+                        if (suppressed) {
+                            return 0;
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case WM_LBUTTONDOWN:
+            g_mouseButtons.fetch_or(0x1u, std::memory_order_release);
+            if (suppressed) return 0;
+            break;
+        case WM_LBUTTONUP:
+            g_mouseButtons.fetch_and(~0x1u, std::memory_order_release);
+            if (suppressed) return 0;
+            break;
+        case WM_RBUTTONDOWN:
+            g_mouseButtons.fetch_or(0x2u, std::memory_order_release);
+            if (suppressed) return 0;
+            break;
+        case WM_RBUTTONUP:
+            g_mouseButtons.fetch_and(~0x2u, std::memory_order_release);
+            if (suppressed) return 0;
+            break;
+        case WM_MBUTTONDOWN:
+            g_mouseButtons.fetch_or(0x4u, std::memory_order_release);
+            if (suppressed) return 0;
+            break;
+        case WM_MBUTTONUP:
+            g_mouseButtons.fetch_and(~0x4u, std::memory_order_release);
+            if (suppressed) return 0;
+            break;
+        case WM_MOUSEWHEEL: {
+            if (!g_sawRawMouseWheel.load(std::memory_order_acquire)) {
+                const int16_t wheel = static_cast<int16_t>(GET_WHEEL_DELTA_WPARAM(wParam));
+                g_mouseWheelDelta.fetch_add(static_cast<int32_t>(wheel), std::memory_order_relaxed);
+            }
+            if (suppressed) return 0;
+            break;
+        }
+        case WM_KILLFOCUS:
+            g_mouseButtons.store(0u, std::memory_order_release);
+            break;
+        case WM_ACTIVATEAPP:
+            if (wParam == FALSE) {
+                g_mouseButtons.store(0u, std::memory_order_release);
+            }
+            break;
+        case WM_NCDESTROY: {
+            WNDPROC origProc = nullptr;
+            AcquireSRWLockExclusive(&g_wndProcLock);
+            if (g_subclassedHwnd == hwnd) {
+                origProc          = g_origGameWndProc;
+                g_subclassedHwnd  = nullptr;
+                g_origGameWndProc = nullptr;
+            }
+            ReleaseSRWLockExclusive(&g_wndProcLock);
+            if (origProc) {
+                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origProc));
+                return CallWindowProcW(origProc, hwnd, msg, wParam, lParam);
+            }
+            return DefWindowProcW(hwnd, msg, wParam, lParam);
+        }
+        default:
+            break;
+    }
+
+    AcquireSRWLockShared(&g_wndProcLock);
+    WNDPROC origProc = (g_subclassedHwnd == hwnd) ? g_origGameWndProc : nullptr;
+    ReleaseSRWLockShared(&g_wndProcLock);
+    return origProc ? CallWindowProcW(origProc, hwnd, msg, wParam, lParam)
+                    : DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void EnsureGameWindowSubclassed(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd)) {
+        return;
+    }
+    AcquireSRWLockShared(&g_wndProcLock);
+    const bool alreadyDone = (g_subclassedHwnd == hwnd && g_origGameWndProc != nullptr);
+    ReleaseSRWLockShared(&g_wndProcLock);
+    if (alreadyDone) {
+        return;
+    }
+
+    AcquireSRWLockExclusive(&g_wndProcLock);
+    if (g_subclassedHwnd == nullptr && IsWindow(hwnd)) {
+        const LONG_PTR prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&Hooked_GameWndProc));
+        if (prev != 0 && prev != reinterpret_cast<LONG_PTR>(&Hooked_GameWndProc)) {
+            g_subclassedHwnd  = hwnd;
+            g_origGameWndProc = reinterpret_cast<WNDPROC>(prev);
+            ru::log::Info("Input: Subclassed game HWND 0x%p WndProc for Photo Mode raw mouse input.", static_cast<void*>(hwnd));
+        }
+    }
+    ReleaseSRWLockExclusive(&g_wndProcLock);
+}
 
 bool VerifyPdataBounds(uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
     DWORD64 imageBase = 0;
@@ -744,6 +940,9 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         g_cachedSwapChain.store(pSwapChain, std::memory_order_relaxed);
     }
     const HWND cachedHwnd = reinterpret_cast<HWND>(g_cachedSwapChainHwnd.load(std::memory_order_relaxed));
+    if (cachedHwnd != nullptr) {
+        EnsureGameWindowSubclassed(cachedHwnd);
+    }
     if ((Flags & DXGI_PRESENT_TEST) == 0) {
         ru::diag::NotifyPresentFrame(cachedHwnd);
         if (!g_isSwapChainExclusive.load(std::memory_order_acquire)) {
@@ -789,9 +988,9 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
                 ru::log::Info("Display: Enforcing VSync=1 (SyncInterval=1, gameRequested=%u) in IDXGISwapChain::Present.", SyncInterval);
             }
             SyncInterval = 1u;
-        } else if (vsyncCfg == 0 && (SyncInterval == 0u || ru::engine::IsGameplaySimActive() || ru::engine::IsSimulationPaused())) {
+        } else if (vsyncCfg == 0 && (SyncInterval == 0u || ru::engine::IsGameplaySimActive() || ru::engine::IsSimulationPaused() || ru::photomode::IsPhotoModeActive())) {
             // Respect Frostbite's intentional SyncInterval=1 during loading screens so streaming threads
-            // are never starved, while guaranteeing SyncInterval=0 throughout active gameplay, native SP pause, and menus.
+            // are never starved, while guaranteeing SyncInterval=0 throughout active gameplay, native SP pause, Photo Mode, and menus.
             if (!g_loggedPresentVsync.exchange(true, std::memory_order_relaxed)) {
                 ru::log::Info("Display: Enforcing VSync=0 (SyncInterval=0, gameRequested=%u) in IDXGISwapChain::Present.", SyncInterval);
             }
@@ -1070,6 +1269,26 @@ public:
                 hr = m_real->GetDeviceState(cbData, lpvData);
             }
         }
+        if (SUCCEEDED(hr) && lpvData != nullptr && cbData == 256u) {
+            auto* keyBuf = static_cast<uint8_t*>(lpvData);
+            uint8_t rawSnapshot[256];
+            std::memcpy(rawSnapshot, keyBuf, 256u);
+
+            AcquireSRWLockExclusive(&g_kbStateLock);
+            std::memcpy(g_rawKeyboardKeys, rawSnapshot, 256u);
+            ReleaseSRWLockExclusive(&g_kbStateLock);
+            g_hasRawKeyboardState.store(true, std::memory_order_release);
+
+            if (const KeyboardFilterCallback cb = g_keyboardFilterCallback.load(std::memory_order_acquire)) {
+                const bool suppressAll = cb(rawSnapshot, keyBuf);
+                g_suppressBufferedKeyboard.store(suppressAll, std::memory_order_release);
+                if (suppressAll) {
+                    std::memset(keyBuf, 0, 256u);
+                }
+            } else {
+                g_suppressBufferedKeyboard.store(false, std::memory_order_release);
+            }
+        }
         return hr;
     }
 
@@ -1088,6 +1307,9 @@ public:
                 hr = m_real->GetDeviceData(cbObjectData, rgdod, pdwInOut, dwFlags);
             }
         }
+        if (SUCCEEDED(hr) && pdwInOut != nullptr && g_suppressBufferedKeyboard.load(std::memory_order_acquire)) {
+            *pdwInOut = 0;
+        }
         return hr;
     }
 
@@ -1100,6 +1322,9 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE SetCooperativeLevel(HWND hwnd, DWORD dwFlags) override {
+        if (!ru::Config::Get().fixKeyboardInput) {
+            return m_real->SetCooperativeLevel(hwnd, dwFlags);
+        }
         DWORD adjusted = (dwFlags & ~static_cast<DWORD>(DISCL_EXCLUSIVE)) | DISCL_NONEXCLUSIVE;
         if ((adjusted & (DISCL_FOREGROUND | DISCL_BACKGROUND)) == 0) {
             adjusted |= DISCL_FOREGROUND;
@@ -1353,7 +1578,7 @@ HRESULT WINAPI Hooked_DirectInput8Create(
     LPVOID* ppvOut,
     LPUNKNOWN punkOuter) {
     const HRESULT hr = g_origDirectInput8Create(hinst, dwVersion, riidltf, ppvOut, punkOuter);
-    if (SUCCEEDED(hr) && punkOuter == nullptr && ppvOut && *ppvOut && ru::Config::Get().fixKeyboardInput) {
+    if (SUCCEEDED(hr) && punkOuter == nullptr && ppvOut && *ppvOut) {
         WrapDirectInput8Interface(riidltf, ppvOut);
     }
     return hr;
@@ -1439,7 +1664,10 @@ void InstallDisplayAndInputHooks() {
     }
 
 #ifndef RU_PROXY_DINPUT8
-    if (cfg.fixKeyboardInput) {
+    // Always arm the DirectInput8 keyboard wrapper in standby so live GAME Settings Photo Mode
+    // toggling works even when launched with FixKeyboardInput=false & EnablePhotoMode=false
+    // (SetCooperativeLevel checks cfg.fixKeyboardInput dynamically before altering flags).
+    {
         // Because DisplayAndInputFix.cpp is linked via ru_common into all targets,
         // verify at runtime that dinput8.dll is NOT our own module before hooking it.
         HMODULE selfModule = nullptr;
@@ -1462,7 +1690,7 @@ void InstallDisplayAndInputHooks() {
                     reinterpret_cast<void**>(&g_origDirectInput8Create),
                     &diTarget) == MH_OK) {
                 MH_EnableHook(diTarget);
-                ru::log::Info("Input: Hooked dinput8.dll!DirectInput8Create for keyboard fix.");
+                ru::log::Info("Input: Hooked dinput8.dll!DirectInput8Create for keyboard fix & Photo Mode standby.");
             } else {
                 ru::log::Warn("Input: Failed to hook dinput8.dll!DirectInput8Create.");
             }
@@ -1474,7 +1702,7 @@ void InstallDisplayAndInputHooks() {
 }
 
 void WrapDirectInput8Interface(const IID& riid, void** ppvOut) {
-    if (!ppvOut || !*ppvOut || !ru::Config::Get().fixKeyboardInput) {
+    if (!ppvOut || !*ppvOut) {
         return;
     }
 
@@ -1606,6 +1834,86 @@ void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
             SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     }
     ru::log::Info("Display: Staged Exclusive Fullscreen (%ux%u) for Dx11Render transition.", resW, resH);
+}
+
+void SetKeyboardFilterCallback(KeyboardFilterCallback callback) noexcept {
+    g_keyboardFilterCallback.store(callback, std::memory_order_release);
+    if (callback == nullptr) {
+        g_suppressBufferedKeyboard.store(false, std::memory_order_release);
+    }
+}
+
+bool GetRawKeyboardState(uint8_t outKeys[256]) noexcept {
+    if (!outKeys) {
+        return false;
+    }
+    if (!g_hasRawKeyboardState.load(std::memory_order_acquire)) {
+        std::memset(outKeys, 0, 256u);
+        return false;
+    }
+    AcquireSRWLockShared(&g_kbStateLock);
+    std::memcpy(outKeys, g_rawKeyboardKeys, 256u);
+    ReleaseSRWLockShared(&g_kbStateLock);
+    return true;
+}
+
+RawMouseState ConsumeRawMouseState() noexcept {
+    RawMouseState state{};
+    state.deltaX      = g_mouseDeltaX.exchange(0, std::memory_order_acq_rel);
+    state.deltaY      = g_mouseDeltaY.exchange(0, std::memory_order_acq_rel);
+    state.wheelDelta  = g_mouseWheelDelta.exchange(0, std::memory_order_acq_rel);
+    state.buttons     = g_mouseButtons.load(std::memory_order_acquire);
+    state.hasRawInput = g_sawRawMouseInput.load(std::memory_order_acquire);
+    return state;
+}
+
+void SetMouseInputSuppressed(bool suppressed) noexcept {
+    const bool prev = g_mouseInputSuppressed.exchange(suppressed, std::memory_order_acq_rel);
+    // Reset accumulated deltas on mode edge so no stale movement leaps on entry or exit.
+    if (prev != suppressed) {
+        g_mouseDeltaX.store(0, std::memory_order_relaxed);
+        g_mouseDeltaY.store(0, std::memory_order_relaxed);
+        g_mouseWheelDelta.store(0, std::memory_order_relaxed);
+    }
+    if (suppressed) {
+        if (const HWND hwnd = ResolveGameWindowHwnd()) {
+            EnsureGameWindowSubclassed(hwnd);
+            if (!g_sawRawMouseInput.load(std::memory_order_acquire)) {
+                g_pendingRegisterRawMouse.store(true, std::memory_order_release);
+                PostMessageW(hwnd, WM_NULL, 0, 0);
+            }
+        }
+    }
+}
+
+HWND GetGameWindowHwnd() noexcept {
+    return ResolveGameWindowHwnd();
+}
+
+void ShutdownDisplayAndInputHooks() noexcept {
+    g_keyboardFilterCallback.store(nullptr, std::memory_order_release);
+    g_suppressBufferedKeyboard.store(false, std::memory_order_release);
+    g_mouseInputSuppressed.store(false, std::memory_order_release);
+
+    HWND hwnd = nullptr;
+    WNDPROC origProc = nullptr;
+    AcquireSRWLockExclusive(&g_wndProcLock);
+    hwnd              = g_subclassedHwnd;
+    origProc          = g_origGameWndProc;
+    g_subclassedHwnd  = nullptr;
+    g_origGameWndProc = nullptr;
+    ReleaseSRWLockExclusive(&g_wndProcLock);
+
+    if (hwnd && origProc && IsWindow(hwnd)) {
+        const LONG_PTR cur = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        if (cur == reinterpret_cast<LONG_PTR>(&Hooked_GameWndProc)) {
+            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origProc));
+        }
+    }
+
+    for (int i = 0; i < 50 && g_activeWndProcCalls.load(std::memory_order_acquire) != 0u; ++i) {
+        Sleep(1);
+    }
 }
 
 } // namespace ru::display

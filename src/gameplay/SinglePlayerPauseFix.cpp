@@ -48,6 +48,11 @@ constexpr uintptr_t kAddrGetSessionClockTimeEnd = 0x1404D30D2ULL;
 
 constexpr size_t    kOffMainServer            = 0x50ULL;        // Main::m_server (Server*)
 constexpr size_t    kOffMainClient            = 0x58ULL;        // Main::m_client (Client*)
+constexpr size_t    kOffMainGameTime          = 0x68ULL;        // Main::m_gameTime (GameTime*)
+constexpr size_t    kOffGameTimeTickCounter   = 0x3CULL;        // GameTime sim tick counter (uint32)
+constexpr uintptr_t kGlobalGameTimeSettings   = 0x141A4A8C8ULL; // GameTimeSettings*
+constexpr size_t    kOffGtsClampTicks         = 0x44ULL;        // GameTimeSettings::ClampTicks (int32)
+constexpr size_t    kOffGtsTimeScale          = 0x48ULL;        // GameTimeSettings::TimeScale (float)
 constexpr size_t    kOffClientState           = 0x338ULL;       // Client::m_clientState (int32)
 constexpr int32_t   kClientStateIngame        = 11;             // ClientState_Ingame (TI=0x141F495C0)
 constexpr size_t    kOffServerPeer            = 0x90ULL;        // Server::m_peer (ServerPeer*)
@@ -423,6 +428,7 @@ constexpr const char* kExcludedMixGroupNames[3] = {
 // UI/Menu EntityBus Asset::Name prefixes allowed to tick on realDeltaTime while paused
 constexpr const char* kAllowedUiBusPrefixes[] = {
     "UI/Menu/",
+    "UI/PhotoMode/",
     "UI/Bootflow/",
     "UI/SignInFlow/",
     "UI/Common/",
@@ -542,6 +548,7 @@ enum class GateFailReason : uint8_t {
     RemoteClientsPresent,
     NotOfflineSinglePlayer,
     DrivingMenuClosed,
+    PhotoModeResumed,
     ExternalUnpause,
     Shutdown,
 };
@@ -555,6 +562,7 @@ const char* DescribeReason(GateFailReason reason) noexcept {
     case GateFailReason::RemoteClientsPresent:   return "remote client detected";
     case GateFailReason::NotOfflineSinglePlayer: return "left offline Single-Player mode";
     case GateFailReason::DrivingMenuClosed:      return "Driving Pause Menu closed";
+    case GateFailReason::PhotoModeResumed:       return "Photo Mode resumed/exited";
     case GateFailReason::ExternalUnpause:        return "engine cleared Main::m_isPaused";
     case GateFailReason::Shutdown:               return "DLL shutdown";
     default:                                     return "unknown";
@@ -571,6 +579,20 @@ std::atomic<FnUpdateGraphVoices>   g_origUpdateGraphVoices{nullptr};
 std::atomic<bool>                  g_installed{false};
 std::atomic<bool>                  g_pausedByUs{false};
 std::atomic<uint32_t>              g_activeHookCalls{0};
+
+// Photo Mode pause / deterministic +1 tick frame-step / Slow-Mo state
+std::atomic<bool>                  g_photoModePauseRequested{false};
+std::atomic<bool>                  g_photoModeStepRequested{false};
+std::atomic<bool>                  g_photoModeTimeScaleActive{false};
+std::atomic<float>                 g_photoModeTimeScale{1.0f};
+bool                               g_stepActive             = false;
+uint32_t                           g_stepPrevTick           = 0;
+uint32_t                           g_stepFramesWaited       = 0;
+int32_t                            g_stepSavedClampTicks    = 0;
+uintptr_t                          g_stepSavedGtsAddr       = 0;
+bool                               g_savedTimeScaleValid    = false;
+float                              g_savedOriginalTimeScale = 1.0f;
+uintptr_t                          g_savedTimeScaleGtsAddr  = 0;
 
 class ScopedHookCallGuard {
 public:
@@ -775,6 +797,8 @@ bool ReadMainPausedSeh(void* mainPtr, bool& outPaused) noexcept {
 struct PauseGateSnapshot {
     GateFailReason reason          = GateFailReason::NotInGame;
     bool           drivingMenuOpen = false;
+    bool           soloSpEligible  = false;
+    bool           inGarage        = false;
     int32_t        clientState     = -1;
     uintptr_t      menuRoot        = 0;
     int32_t        isInGarage      = -1;
@@ -804,7 +828,11 @@ void CopySafeAsciiName(const char* src, char (&dst)[64]) noexcept {
     dst[i] = '\0';
 }
 
-GateFailReason EvaluatePauseEligibilitySeh(void* mainPtr, PauseGateSnapshot& outSnap) noexcept {
+GateFailReason EvaluatePauseEligibilitySeh(
+    void* mainPtr,
+    bool photoModeWantsPause,
+    bool photoModeNeedsSoloEval,
+    PauseGateSnapshot& outSnap) noexcept {
     outSnap = {};
 
     const auto mainAddr = reinterpret_cast<uintptr_t>(mainPtr);
@@ -823,28 +851,30 @@ GateFailReason EvaluatePauseEligibilitySeh(void* mainPtr, PauseGateSnapshot& out
             inGameOk = (outSnap.clientState == kClientStateIngame);
         }
 
-        // Fast early-out check 5: Driving Pause Menu singleton active with IsInGarage == false.
-        // Keeps per-frame overhead near zero while driving normally or in Hideout.
+        // Check 5: Driving Pause Menu singleton active with IsInGarage == false.
+        // Also detects Hideout/Garage (IsInGarage != 0) for Photo Mode safety gating.
         const uintptr_t menuRootAddr = *reinterpret_cast<const uintptr_t*>(kGlobalMenuRootWidgetPtr);
         outSnap.menuRoot = menuRootAddr;
-        if (!IsValidUserPtr(menuRootAddr) ||
-            *reinterpret_cast<const uintptr_t*>(menuRootAddr) != kVtableMenuRootWidget) {
-            outSnap.reason = GateFailReason::DrivingMenuClosed;
-            return outSnap.reason;
-        }
-        const uintptr_t menuDataAddr = *reinterpret_cast<const uintptr_t*>(menuRootAddr + kOffEntityData);
-        if (!IsValidUserPtr(menuDataAddr)) {
-            outSnap.reason = GateFailReason::DrivingMenuClosed;
-            return outSnap.reason;
-        }
-        const uint8_t isInGarage = *reinterpret_cast<const uint8_t*>(menuDataAddr + kOffMenuRootIsInGarage);
-        outSnap.isInGarage = static_cast<int32_t>(isInGarage);
-        if (isInGarage != 0u) {
-            outSnap.reason = GateFailReason::DrivingMenuClosed;
-            return outSnap.reason;
+        if (IsValidUserPtr(menuRootAddr) &&
+            *reinterpret_cast<const uintptr_t*>(menuRootAddr) == kVtableMenuRootWidget) {
+            const uintptr_t menuDataAddr = *reinterpret_cast<const uintptr_t*>(menuRootAddr + kOffEntityData);
+            if (IsValidUserPtr(menuDataAddr)) {
+                const uint8_t isInGarage = *reinterpret_cast<const uint8_t*>(menuDataAddr + kOffMenuRootIsInGarage);
+                outSnap.isInGarage = static_cast<int32_t>(isInGarage);
+                if (isInGarage != 0u) {
+                    outSnap.inGarage = true;
+                } else {
+                    outSnap.drivingMenuOpen = true;
+                }
+            }
         }
 
-        outSnap.drivingMenuOpen = true;
+        // Fast early-out while driving normally or in Hideout with neither Driving Pause Menu
+        // nor Photo Mode active: keeps per-frame overhead near zero.
+        if (outSnap.inGarage || (!outSnap.drivingMenuOpen && !photoModeWantsPause && !photoModeNeedsSoloEval)) {
+            outSnap.reason = GateFailReason::DrivingMenuClosed;
+            return outSnap.reason;
+        }
 
         // Check 2: Local host authority (Server != nullptr && Server::m_isLoadingLevel == 0)
         // Main::vt[12] (0x14000CB40) returns (m_server == nullptr || [m_server + 0x80] == 0).
@@ -948,9 +978,12 @@ GateFailReason EvaluatePauseEligibilitySeh(void* mainPtr, PauseGateSnapshot& out
             }
         }
 
-        if (!Config::IsSinglePlayerPauseEnabled()) {
-            outSnap.reason = GateFailReason::ConfigDisabled;
-        } else if (!inGameOk) {
+        outSnap.soloSpEligible =
+            inGameOk && !outSnap.inGarage && localServerOk && noRemoteClientsOk && offlineSinglePlayerOk;
+
+        const bool drivingMenuWantsPause = outSnap.drivingMenuOpen && Config::IsSinglePlayerPauseEnabled();
+
+        if (!inGameOk) {
             outSnap.reason = GateFailReason::NotInGame;
         } else if (!localServerOk) {
             outSnap.reason = GateFailReason::NoLocalServer;
@@ -958,8 +991,12 @@ GateFailReason EvaluatePauseEligibilitySeh(void* mainPtr, PauseGateSnapshot& out
             outSnap.reason = GateFailReason::RemoteClientsPresent;
         } else if (!offlineSinglePlayerOk) {
             outSnap.reason = GateFailReason::NotOfflineSinglePlayer;
-        } else {
+        } else if (photoModeWantsPause || drivingMenuWantsPause) {
             outSnap.reason = GateFailReason::Eligible;
+        } else if (outSnap.drivingMenuOpen && !Config::IsSinglePlayerPauseEnabled()) {
+            outSnap.reason = GateFailReason::ConfigDisabled;
+        } else {
+            outSnap.reason = GateFailReason::PhotoModeResumed;
         }
 
         return outSnap.reason;
@@ -967,6 +1004,117 @@ GateFailReason EvaluatePauseEligibilitySeh(void* mainPtr, PauseGateSnapshot& out
         outSnap.reason = GateFailReason::NotInGame;
         return outSnap.reason;
     }
+}
+
+bool ReadGameTimeTickCounterSeh(void* mainPtr, uint32_t& outTick) noexcept {
+    outTick = 0;
+    const auto mainAddr = reinterpret_cast<uintptr_t>(mainPtr);
+    if (!IsValidUserPtr(mainAddr)) {
+        return false;
+    }
+    __try {
+        const uintptr_t gameTimeAddr = *reinterpret_cast<const uintptr_t*>(mainAddr + kOffMainGameTime);
+        if (!IsValidUserPtr(gameTimeAddr)) {
+            return false;
+        }
+        outTick = *reinterpret_cast<const uint32_t*>(gameTimeAddr + kOffGameTimeTickCounter);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outTick = 0;
+        return false;
+    }
+}
+
+bool ReadGameTimeSettingsClampTicksSeh(uintptr_t& outGtsAddr, int32_t& outClampTicks) noexcept {
+    outGtsAddr    = 0;
+    outClampTicks = 0;
+    __try {
+        const uintptr_t gtsAddr = *reinterpret_cast<const uintptr_t*>(kGlobalGameTimeSettings);
+        if (!IsValidUserPtr(gtsAddr)) {
+            return false;
+        }
+        outGtsAddr    = gtsAddr;
+        outClampTicks = *reinterpret_cast<const int32_t*>(gtsAddr + kOffGtsClampTicks);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outGtsAddr    = 0;
+        outClampTicks = 0;
+        return false;
+    }
+}
+
+bool WriteGameTimeSettingsClampTicksSeh(uintptr_t gtsAddr, int32_t clampTicks) noexcept {
+    if (!IsValidUserPtr(gtsAddr)) {
+        return false;
+    }
+    __try {
+        *reinterpret_cast<int32_t*>(gtsAddr + kOffGtsClampTicks) = clampTicks;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ReadGameTimeSettingsTimeScaleSeh(uintptr_t& outGtsAddr, float& outScale) noexcept {
+    outGtsAddr = 0;
+    outScale   = 1.0f;
+    __try {
+        const uintptr_t gtsAddr = *reinterpret_cast<const uintptr_t*>(kGlobalGameTimeSettings);
+        if (!IsValidUserPtr(gtsAddr)) {
+            return false;
+        }
+        outGtsAddr = gtsAddr;
+        outScale   = *reinterpret_cast<const float*>(gtsAddr + kOffGtsTimeScale);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outGtsAddr = 0;
+        outScale   = 1.0f;
+        return false;
+    }
+}
+
+bool WriteGameTimeSettingsTimeScaleSeh(uintptr_t gtsAddr, float scale) noexcept {
+    if (!IsValidUserPtr(gtsAddr)) {
+        return false;
+    }
+    __try {
+        *reinterpret_cast<float*>(gtsAddr + kOffGtsTimeScale) = scale;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void RestoreStepClampTicksIfActive() noexcept {
+    if (!g_stepActive) {
+        return;
+    }
+    uintptr_t liveGts = 0;
+    int32_t unused = 0;
+    if (ReadGameTimeSettingsClampTicksSeh(liveGts, unused) && liveGts == g_stepSavedGtsAddr) {
+        WriteGameTimeSettingsClampTicksSeh(liveGts, g_stepSavedClampTicks);
+    }
+    g_stepActive       = false;
+    g_stepFramesWaited = 0;
+    g_stepSavedGtsAddr = 0;
+}
+
+void RestoreSavedTimeScaleIfActive() noexcept {
+    if (!g_savedTimeScaleValid) {
+        return;
+    }
+    uintptr_t liveGts = 0;
+    float curScale = 1.0f;
+    if (ReadGameTimeSettingsTimeScaleSeh(liveGts, curScale) && liveGts == g_savedTimeScaleGtsAddr) {
+        const float restoreVal =
+            (std::isfinite(g_savedOriginalTimeScale) && g_savedOriginalTimeScale > 0.0f)
+                ? g_savedOriginalTimeScale
+                : 1.0f;
+        WriteGameTimeSettingsTimeScaleSeh(liveGts, restoreVal);
+    }
+    g_savedTimeScaleValid    = false;
+    g_savedOriginalTimeScale = 1.0f;
+    g_savedTimeScaleGtsAddr  = 0;
 }
 
 // ============================================================================
@@ -2756,10 +2904,17 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
     ScopedHookCallGuard hookGuard;
     const FnMainUpdate orig = g_origMainUpdate.load(std::memory_order_acquire);
 
+    const bool photoModeWantsPause = g_photoModePauseRequested.load(std::memory_order_acquire);
+    const bool photoModeWantsSlowMo = g_photoModeTimeScaleActive.load(std::memory_order_acquire);
+
     PauseGateSnapshot snap{};
-    const GateFailReason gate = EvaluatePauseEligibilitySeh(mainPtr, snap);
-    const bool wantPause      = (gate == GateFailReason::Eligible);
-    const bool isPausedByUs   = g_pausedByUs.load(std::memory_order_acquire);
+    const GateFailReason gate = EvaluatePauseEligibilitySeh(
+        mainPtr,
+        photoModeWantsPause,
+        photoModeWantsSlowMo || g_stepActive,
+        snap);
+    const bool wantPause    = (gate == GateFailReason::Eligible);
+    const bool isPausedByUs = g_pausedByUs.load(std::memory_order_acquire);
 
     if (!snap.drivingMenuOpen) {
         g_lastLoggedBlockedMenuRoot = 0;
@@ -2767,19 +2922,53 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
     }
 
     if (wantPause && !isPausedByUs) {
+        RestoreStepClampTicksIfActive();
+        RestoreSavedTimeScaleIfActive();
         EngagePause(mainPtr, snap);
     } else if (!wantPause && isPausedByUs) {
+        RestoreStepClampTicksIfActive();
         DisengagePause(mainPtr, gate);
         if (snap.drivingMenuOpen) {
             g_lastLoggedBlockedMenuRoot = snap.menuRoot;
             g_lastLoggedBlockedReason   = gate;
         }
     } else if (isPausedByUs) {
-        // Detect if Frostbite externally cleared Main::m_isPaused (e.g. level unload path 0x1402811A0)
-        // so our MixManager ref-counts, session clock, and EngineSettings pause flag never drift.
-        bool enginePaused = false;
-        if (!ReadMainPausedSeh(mainPtr, enginePaused) || !enginePaused) {
-            DisengagePause(mainPtr, GateFailReason::ExternalUnpause);
+        if (g_stepActive) {
+            // Mid +1 Tick step: if Photo Mode released pause or session stopped being Solo SP,
+            // abort stepping cleanly and re-sync pause state.
+            if (!photoModeWantsPause || !snap.soloSpEligible) {
+                RestoreStepClampTicksIfActive();
+                if (!wantPause) {
+                    DisengagePause(mainPtr, gate);
+                }
+            }
+        } else if (g_photoModeStepRequested.exchange(false, std::memory_order_acq_rel) &&
+                   photoModeWantsPause && snap.soloSpEligible) {
+            // Begin deterministic +1 Tick frame-step: ClampTicks = 1, keep world audio paused
+            // so there is zero pop/stutter, and unpause Main::m_isPaused until m_gameTime+0x3C increments.
+            uint32_t prevTick = 0;
+            uintptr_t gtsAddr = 0;
+            int32_t origClamp = 0;
+            if (ReadGameTimeTickCounterSeh(mainPtr, prevTick) &&
+                ReadGameTimeSettingsClampTicksSeh(gtsAddr, origClamp) &&
+                WriteGameTimeSettingsClampTicksSeh(gtsAddr, 1)) {
+                g_stepPrevTick        = prevTick;
+                g_stepFramesWaited    = 0;
+                g_stepSavedClampTicks = origClamp;
+                g_stepSavedGtsAddr    = gtsAddr;
+                g_stepActive          = true;
+
+                OnSessionClockUnpaused();
+                reinterpret_cast<FnMainSetPaused>(kAddrMainSetPaused)(mainPtr, false);
+                engine::SetSimulationPaused(false);
+            }
+        } else {
+            // Detect if Frostbite externally cleared Main::m_isPaused (e.g. level unload path 0x1402811A0)
+            // so our MixManager ref-counts, session clock, and EngineSettings pause flag never drift.
+            bool enginePaused = false;
+            if (!ReadMainPausedSeh(mainPtr, enginePaused) || !enginePaused) {
+                DisengagePause(mainPtr, GateFailReason::ExternalUnpause);
+            }
         }
     } else if (snap.drivingMenuOpen &&
                (snap.menuRoot != g_lastLoggedBlockedMenuRoot || gate != g_lastLoggedBlockedReason)) {
@@ -2804,13 +2993,58 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
             snap.smMode);
     }
 
+    // Apply or restore Photo Mode Slow-Mo GameTimeSettings::TimeScale (+0x48) right before
+    // orig(mainPtr) so CinebotCamera::commitShot's setTimeScale cannot override it on sim ticks.
+    if (photoModeWantsSlowMo && !wantPause && !g_pausedByUs.load(std::memory_order_acquire) && snap.soloSpEligible) {
+        uintptr_t gtsAddr = 0;
+        float curScale = 1.0f;
+        if (ReadGameTimeSettingsTimeScaleSeh(gtsAddr, curScale)) {
+            if (!g_savedTimeScaleValid || g_savedTimeScaleGtsAddr != gtsAddr) {
+                g_savedOriginalTimeScale = (std::isfinite(curScale) && curScale > 0.0f) ? curScale : 1.0f;
+                g_savedTimeScaleGtsAddr  = gtsAddr;
+                g_savedTimeScaleValid    = true;
+            }
+            const float targetScale = fb::clamp(g_photoModeTimeScale.load(std::memory_order_acquire), 0.05f, 1.0f);
+            WriteGameTimeSettingsTimeScaleSeh(gtsAddr, targetScale);
+        }
+    } else if (g_savedTimeScaleValid) {
+        RestoreSavedTimeScaleIfActive();
+    }
+
     // Reset accumulated pause clock offset cleanly whenever we are unpaused and outside ClientState_Ingame
     // (prevents negative times after returning to Main Menu or loading a fresh session).
     if (!g_pausedByUs.load(std::memory_order_acquire) && snap.clientState != kClientStateIngame) {
         ResetSessionClockOffset();
     }
 
-    return orig ? orig(mainPtr) : false;
+    const bool result = orig ? orig(mainPtr) : false;
+
+    // Complete deterministic +1 Tick step on the exact frame m_gameTime (+0x68) + 0x3C increments.
+    if (g_stepActive) {
+        ++g_stepFramesWaited;
+        uint32_t curTick = g_stepPrevTick;
+        const bool tickReadOk = ReadGameTimeTickCounterSeh(mainPtr, curTick);
+        if (!tickReadOk || curTick != g_stepPrevTick || g_stepFramesWaited >= 12u) {
+            const uint32_t prevTick = g_stepPrevTick;
+            const uint32_t frames   = g_stepFramesWaited;
+            RestoreStepClampTicksIfActive();
+
+            if (g_photoModePauseRequested.load(std::memory_order_acquire) &&
+                g_pausedByUs.load(std::memory_order_acquire)) {
+                OnSessionClockPaused();
+                reinterpret_cast<FnMainSetPaused>(kAddrMainSetPaused)(mainPtr, true);
+                engine::SetSimulationPaused(true);
+                SilenceXInputRumbleFallback();
+            }
+            log::Debug(
+                "SinglePlayerPauseFix: Photo Mode +1 tick step complete (tick %u -> %u, frames=%u).",
+                prevTick,
+                curTick,
+                frames);
+        }
+    }
+
+    return result;
 }
 
 } // namespace
@@ -3022,6 +3256,10 @@ void InstallSinglePlayerPauseFix() {
 
 void ShutdownSinglePlayerPauseFix() {
     SetPostUISystemUpdateCallback(nullptr);
+    g_photoModePauseRequested.store(false, std::memory_order_release);
+    g_photoModeStepRequested.store(false, std::memory_order_release);
+    g_photoModeTimeScaleActive.store(false, std::memory_order_release);
+    g_photoModeTimeScale.store(1.0f, std::memory_order_release);
 
     if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
         return;
@@ -3052,6 +3290,9 @@ void ShutdownSinglePlayerPauseFix() {
                   g_activeHookCalls.load(std::memory_order_acquire));
     }
 
+    RestoreStepClampTicksIfActive();
+    RestoreSavedTimeScaleIfActive();
+
     if (g_pausedByUs.load(std::memory_order_acquire) || g_audioPausedRoot) {
         uintptr_t mainAddr = 0;
         ReadPtrSeh(kGlobalMainPtr, mainAddr);
@@ -3068,6 +3309,45 @@ void ShutdownSinglePlayerPauseFix() {
     // stranded non-'Pau0' voices, and wait for [audioCoreSys + 0x220] to advance by
     // 2 mix cycles so zero ASI .text pointers remain in flight before DLL unload.
     CleanupAndDrainAudioCoreOnShutdown();
+}
+
+bool IsPhotoModePauseEligible() noexcept {
+    if (!g_installed.load(std::memory_order_acquire)) {
+        return false;
+    }
+    uintptr_t mainAddr = 0;
+    if (!ReadPtrSeh(kGlobalMainPtr, mainAddr) || !IsValidUserPtr(mainAddr)) {
+        return false;
+    }
+    PauseGateSnapshot snap{};
+    EvaluatePauseEligibilitySeh(reinterpret_cast<void*>(mainAddr), false, true, snap);
+    return snap.soloSpEligible;
+}
+
+void SetPhotoModePauseRequested(bool paused) noexcept {
+    if (!paused) {
+        g_photoModeStepRequested.store(false, std::memory_order_release);
+    }
+    g_photoModePauseRequested.store(paused, std::memory_order_release);
+}
+
+void RequestPhotoModeFrameStep() noexcept {
+    if (!g_installed.load(std::memory_order_acquire) ||
+        !g_photoModePauseRequested.load(std::memory_order_acquire)) {
+        return;
+    }
+    g_photoModeStepRequested.store(true, std::memory_order_release);
+}
+
+void SetPhotoModeTimeScale(float scale) noexcept {
+    if (!std::isfinite(scale) || scale <= 0.0f || scale >= 0.9999f) {
+        g_photoModeTimeScale.store(1.0f, std::memory_order_release);
+        g_photoModeTimeScaleActive.store(false, std::memory_order_release);
+        return;
+    }
+    const float clamped = fb::clamp(scale, 0.05f, 1.0f);
+    g_photoModeTimeScale.store(clamped, std::memory_order_release);
+    g_photoModeTimeScaleActive.store(true, std::memory_order_release);
 }
 
 } // namespace ru::gameplay

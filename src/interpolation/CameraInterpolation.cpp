@@ -11,6 +11,7 @@
 #include <MinHook.h>
 #include <windows.h>
 
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -54,6 +55,10 @@ struct alignas(16) CinebotInterpState {
     float prevFov = 0.0f;
     float currentFov = 0.0f;
     const void* prevTransition = nullptr;
+    uint64_t seenPhotoModeExitGen = 0;
+    float savedPhotoModeNearPlaneOverride = 0.0f;
+    float savedPhotoModeDofFocusDistance = 0.0f;
+    bool hasSavedPhotoModeProps = false;
     bool cameraCut = false;
     bool useFrameInterpolation = false;
     bool hasValidShot = false;
@@ -69,6 +74,8 @@ using CameraActivateFn = void(__fastcall*)(CinebotCameraNative*);
 using CameraDeactivateFn = void(__fastcall*)(CinebotCameraNative*);
 using CommitShotFn = void(__fastcall*)(CinebotCameraNative*, const fb::CinebotCameraShot&);
 using StateLogicOnEventFn = void(__fastcall*)(void*, const void*);
+using ClientCameraViewPostFrameUpdateFn = void(__fastcall*)(void* view, float simDt, float filteredDt, float interpFactor, int realm);
+using RenderViewSetNearPlaneFn = void(__fastcall*)(void* renderView, float nearPlane);
 
 CtorFn o_ctor = nullptr;
 DtorFn o_dtor = nullptr;
@@ -78,6 +85,22 @@ CameraActivateFn o_onActivate = nullptr;
 CameraDeactivateFn o_onDeactivate = nullptr;
 CommitShotFn o_commitShot = nullptr;
 StateLogicOnEventFn o_stateLogicOnEvent = nullptr;
+ClientCameraViewPostFrameUpdateFn o_clientCameraViewPostFrameUpdate = nullptr;
+
+// Photo Mode camera override & RenderView near-plane state (zero TLS / SRWLOCK + atomics only)
+std::atomic<PhotoModeCameraCallback> g_photoModeCallback{nullptr};
+std::atomic<uint64_t>                g_photoModeExitGen{0};
+std::atomic<float>                   g_activePhotoModeNearPlane{0.0f};
+std::atomic<bool>                    g_renderViewSetNearPlaneVerified{false};
+std::atomic<int64_t>                 g_pmLastFrameQpc{0};
+std::atomic<int64_t>                 g_qpcFreq{0};
+
+SRWLOCK             g_gameplayPoseLock = SRWLOCK_INIT;
+fb::LinearTransform g_lastGameplayTransform(fb::LinearTransform::Identity);
+float               g_lastGameplayFovDeg   = 55.0f;
+bool                g_hasGameplayPose      = false;
+bool                g_hasSavedNearPlane    = false;
+float               g_savedNearPlane       = 0.25f;
 
 // Verified NFS14.exe v1.4.0.0 x64 constants
 constexpr uintptr_t kCinebotCameraVtOnEvent       = 0x1413E7948ULL; // vt[5]  -> 0x1400F5C40
@@ -86,14 +109,34 @@ constexpr uintptr_t kCinebotCameraVtPostSimUpdate = 0x1413E7A48ULL; // vt[37] ->
 constexpr uintptr_t kCinebotCameraVtOnActivate    = 0x1413E7A78ULL; // vt[43] -> 0x1400F1510
 constexpr uintptr_t kCinebotCameraVtOnDeactivate  = 0x1413E7A80ULL; // vt[44] -> 0x1400F5740
 
-constexpr uintptr_t kAddrCinebotCameraCtor            = 0x1400EF920ULL;
-constexpr uintptr_t kAddrCinebotCameraPostFrameUpdate = 0x1400F7D30ULL;
-constexpr uintptr_t kAddrCinebotCameraCommitShot      = 0x1400F47F0ULL;
-constexpr uintptr_t kAddrCinebotStateLogicOnEvent     = 0x140102960ULL;
+constexpr uintptr_t kAddrCinebotCameraCtor             = 0x1400EF920ULL;
+constexpr uintptr_t kAddrCinebotCameraPostFrameUpdate  = 0x1400F7D30ULL;
+constexpr uintptr_t kAddrCinebotCameraCommitShot       = 0x1400F47F0ULL;
+constexpr uintptr_t kAddrCinebotStateLogicOnEvent      = 0x140102960ULL;
+constexpr uintptr_t kAddrClientCameraViewPostFrame     = 0x1402C8710ULL;
+constexpr uintptr_t kAddrClientCameraViewPostFrameEnd  = 0x1402C875AULL;
+constexpr uintptr_t kAddrRenderViewSetNearPlane        = 0x1405AF460ULL;
+constexpr uintptr_t kGlobalCameraViewManagerPtr        = 0x141D06058ULL;
+constexpr size_t    kOffClientCameraViewRenderView     = 0xE50ULL;
+constexpr size_t    kOffRenderViewNearPlane            = 0x6CULL;
+constexpr size_t    kOffCameraDofFocusDistance         = 0xB4ULL;
+constexpr size_t    kOffCinebotNearPlaneOverride       = 0x654ULL;
 
 constexpr uint8_t kPrologStateLogicOnEvent[16] = {
     0x4C, 0x8B, 0xDC, 0x57, 0x48, 0x81, 0xEC, 0xA0,
     0x00, 0x00, 0x00, 0x49, 0xC7, 0x43, 0x88, 0xFE,
+};
+constexpr uint8_t kPrologCinebotPostFrameUpdate[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+    0xEC, 0x20, 0x48, 0x8B, 0xFA, 0x48, 0x8B, 0xD9,
+};
+constexpr uint8_t kPrologClientCameraViewPostFrame[16] = {
+    0x4C, 0x8B, 0xDC, 0x53, 0x48, 0x81, 0xEC, 0x90,
+    0x00, 0x00, 0x00, 0x0F, 0x29, 0x74, 0x24, 0x70,
+};
+constexpr uint8_t kPrologRenderViewSetNearPlane[16] = {
+    0x0F, 0x2E, 0x49, 0x6C, 0x74, 0x0C, 0x83, 0x89,
+    0x90, 0x00, 0x00, 0x00, 0x09, 0xF3, 0x0F, 0x11,
 };
 
 constexpr uint32_t kEvent_CinebotStateStart   = 0x0C9380A2U; // "Start"
@@ -429,8 +472,207 @@ void __fastcall Hook_CinebotCamera_PostSimUpdate(CinebotCameraNative* self, cons
     }
 }
 
+float ComputePhotoModeRenderDeltaSec() noexcept {
+    int64_t freq = g_qpcFreq.load(std::memory_order_relaxed);
+    if (freq <= 0) {
+        LARGE_INTEGER f{};
+        if (QueryPerformanceFrequency(&f) && f.QuadPart > 0) {
+            freq = f.QuadPart;
+            g_qpcFreq.store(freq, std::memory_order_relaxed);
+        }
+    }
+    LARGE_INTEGER now{};
+    if (freq > 0 && QueryPerformanceCounter(&now)) {
+        const int64_t prev = g_pmLastFrameQpc.exchange(now.QuadPart, std::memory_order_relaxed);
+        if (prev > 0 && now.QuadPart > prev) {
+            const float dt = static_cast<float>(static_cast<double>(now.QuadPart - prev) / static_cast<double>(freq));
+            if (std::isfinite(dt) && dt > 0.0f) {
+                return fb::clamp(dt, 0.0001f, 0.1f);
+            }
+        }
+    }
+    const float fallback = ru::engine::GetSmoothedFrameDelta();
+    return (std::isfinite(fallback) && fallback > 0.0001f) ? fb::clamp(fallback, 0.0001f, 0.1f) : (1.0f / 60.0f);
+}
+
+bool IsPrimaryCameraViewSeh(const void* viewPtr) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(viewPtr))) {
+        return false;
+    }
+    __try {
+        const uintptr_t mgr = *reinterpret_cast<const uintptr_t*>(kGlobalCameraViewManagerPtr);
+        if (!IsPlausiblePtr(mgr)) {
+            return false;
+        }
+        const uint32_t count = *reinterpret_cast<const uint32_t*>(mgr + 0x10ULL);
+        if (count == 0u || count > 16u) {
+            return false;
+        }
+        const uintptr_t viewsArr = *reinterpret_cast<const uintptr_t*>(mgr + 0x08ULL);
+        if (!IsPlausiblePtr(viewsArr)) {
+            return false;
+        }
+        const uintptr_t view0 = *reinterpret_cast<const uintptr_t*>(viewsArr);
+        return view0 == reinterpret_cast<uintptr_t>(viewPtr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void ApplyRenderViewNearPlaneSeh(void* viewPtr, float nearPlane, bool saveOriginal) noexcept {
+    if (!g_renderViewSetNearPlaneVerified.load(std::memory_order_acquire) ||
+        !IsPlausiblePtr(reinterpret_cast<uintptr_t>(viewPtr))) {
+        return;
+    }
+    __try {
+        auto* renderView = reinterpret_cast<uint8_t*>(viewPtr) + kOffClientCameraViewRenderView;
+        if (saveOriginal && !g_hasSavedNearPlane) {
+            const float curNear = *reinterpret_cast<const float*>(renderView + kOffRenderViewNearPlane);
+            if (std::isfinite(curNear) && curNear > 0.001f && curNear < 100.0f) {
+                g_savedNearPlane    = curNear;
+                g_hasSavedNearPlane = true;
+            }
+        }
+        reinterpret_cast<RenderViewSetNearPlaneFn>(kAddrRenderViewSetNearPlane)(renderView, nearPlane);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+bool ReadCameraFloatFieldSeh(const CinebotCameraNative* self, size_t offset, float& outVal) noexcept {
+    outVal = 0.0f;
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(self);
+    if (!IsPlausiblePtr(addr)) {
+        return false;
+    }
+    __try {
+        outVal = *reinterpret_cast<const float*>(addr + offset);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outVal = 0.0f;
+        return false;
+    }
+}
+
+void WriteCameraDofFocusDistanceSeh(CinebotCameraNative* self, float focusDist) noexcept {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(self);
+    if (!IsPlausiblePtr(addr)) {
+        return;
+    }
+    __try {
+        *reinterpret_cast<float*>(addr + kOffCameraDofFocusDistance) = focusDist;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void RestorePhotoModeCameraProps(CinebotCameraNative* self, CinebotInterpState& st) noexcept {
+    if (!st.hasSavedPhotoModeProps) {
+        return;
+    }
+    self->setNearPlaneOverride(st.savedPhotoModeNearPlaneOverride);
+    WriteCameraDofFocusDistanceSeh(self, st.savedPhotoModeDofFocusDistance);
+    st.hasSavedPhotoModeProps = false;
+}
+
+void __fastcall Hook_ClientCameraView_PostFrameUpdate(
+    void* view,
+    float simDt,
+    float filteredDt,
+    float interpFactor,
+    int realm) {
+    if (o_clientCameraViewPostFrameUpdate) {
+        o_clientCameraViewPostFrameUpdate(view, simDt, filteredDt, interpFactor, realm);
+    }
+
+    if (!IsPrimaryCameraViewSeh(view)) {
+        return;
+    }
+
+    const float pmNear = g_activePhotoModeNearPlane.load(std::memory_order_acquire);
+    if (pmNear > 0.0f && std::isfinite(pmNear)) {
+        ApplyRenderViewNearPlaneSeh(view, pmNear, /*saveOriginal=*/true);
+    } else if (g_hasSavedNearPlane) {
+        const float restoreNear = g_savedNearPlane;
+        g_hasSavedNearPlane     = false;
+        ApplyRenderViewNearPlaneSeh(view, restoreNear, /*saveOriginal=*/false);
+    }
+}
+
 void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, const fb::CameraUpdateInfo& info) {
     auto& st = s_cameraStates.GetOrCreate(self);
+
+    // Sync any Photo Mode exit discontinuity immediately so returning to gameplay never
+    // interpolates from the Photo Mode pose or leaves a 1-frame stale Photo Mode frame.
+    const uint64_t exitGen = g_photoModeExitGen.load(std::memory_order_acquire);
+    if (st.seenPhotoModeExitGen != exitGen) {
+        st.seenPhotoModeExitGen = exitGen;
+        MarkCameraDiscontinuity(st);
+        RestorePhotoModeCameraProps(self, st);
+        fb::LinearTransform restoreT(fb::LinearTransform::Identity);
+        float restoreFov = 0.0f;
+        bool hasRestore  = false;
+        AcquireSRWLockShared(&g_gameplayPoseLock);
+        if (g_hasGameplayPose) {
+            restoreT   = g_lastGameplayTransform;
+            restoreFov = g_lastGameplayFovDeg;
+            hasRestore = true;
+        }
+        ReleaseSRWLockShared(&g_gameplayPoseLock);
+        if (hasRestore && restoreT.trans.lengthSq() > 1e-6f && restoreFov > 0.1f) {
+            self->setTransform(restoreT);
+            self->setFov(restoreFov);
+        }
+    }
+
+    // Photo Mode camera override runs every render frame EVEN WHILE engine::IsSimulationPaused() is true.
+    if (const PhotoModeCameraCallback pmCb = g_photoModeCallback.load(std::memory_order_acquire)) {
+        fb::LinearTransform lastT = self->getTransform();
+        float lastFov             = self->getFov();
+        AcquireSRWLockShared(&g_gameplayPoseLock);
+        if (g_hasGameplayPose) {
+            lastT   = g_lastGameplayTransform;
+            lastFov = g_lastGameplayFovDeg;
+        }
+        ReleaseSRWLockShared(&g_gameplayPoseLock);
+
+        const float renderDt = ComputePhotoModeRenderDeltaSec();
+        PhotoModeCameraOverride overridePose{};
+        if (pmCb(lastT, lastFov, renderDt, overridePose)) {
+            if (!st.hasSavedPhotoModeProps) {
+                float origNear = 0.0f;
+                float origDof  = 0.0f;
+                (void)ReadCameraFloatFieldSeh(self, kOffCinebotNearPlaneOverride, origNear);
+                (void)ReadCameraFloatFieldSeh(self, kOffCameraDofFocusDistance, origDof);
+                st.savedPhotoModeNearPlaneOverride = origNear;
+                st.savedPhotoModeDofFocusDistance  = origDof;
+                st.hasSavedPhotoModeProps          = true;
+            }
+            if (overridePose.transform.trans.lengthSq() > 1e-6f &&
+                std::isfinite(overridePose.transform.trans.x) &&
+                std::isfinite(overridePose.transform.trans.y) &&
+                std::isfinite(overridePose.transform.trans.z)) {
+                self->setTransform(overridePose.transform);
+            }
+            if (std::isfinite(overridePose.fovDegrees) &&
+                overridePose.fovDegrees > 0.05f && overridePose.fovDegrees < 179.0f) {
+                self->setFov(overridePose.fovDegrees);
+            }
+            if (std::isfinite(overridePose.dofFocusDistance) && overridePose.dofFocusDistance > 0.0f) {
+                WriteCameraDofFocusDistanceSeh(self, overridePose.dofFocusDistance);
+            }
+            if (std::isfinite(overridePose.nearPlane) && overridePose.nearPlane > 0.0f) {
+                self->setNearPlaneOverride(overridePose.nearPlane);
+                g_activePhotoModeNearPlane.store(overridePose.nearPlane, std::memory_order_release);
+            } else {
+                g_activePhotoModeNearPlane.store(0.0f, std::memory_order_release);
+            }
+            return;
+        }
+    }
+
+    RestorePhotoModeCameraProps(self, st);
+    g_activePhotoModeNearPlane.store(0.0f, std::memory_order_release);
+    g_pmLastFrameQpc.store(0, std::memory_order_relaxed);
+
     if (st.useFrameInterpolation) {
         // While simulation is paused, Client::calcInterpolationFactor hardcodes
         // interpolationFactor = 1.0f while Pass 3 (VehicleInterpolation) stays frozen
@@ -462,6 +704,18 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
             o_postFrameUpdate(self, info);
         }
     }
+
+    // Snapshot latest valid gameplay camera pose so Photo Mode inherits it seamlessly on open.
+    const fb::LinearTransform liveT = self->getTransform();
+    const float liveFov             = self->getFov();
+    if (liveT.trans.lengthSq() > 1e-6f && std::isfinite(liveT.trans.x) &&
+        std::isfinite(liveFov) && liveFov > 1.0f && liveFov < 179.0f) {
+        AcquireSRWLockExclusive(&g_gameplayPoseLock);
+        g_lastGameplayTransform = liveT;
+        g_lastGameplayFovDeg    = liveFov;
+        g_hasGameplayPose       = true;
+        ReleaseSRWLockExclusive(&g_gameplayPoseLock);
+    }
 }
 
 void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const fb::CinebotCameraShot& shot) {
@@ -470,6 +724,12 @@ void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const f
     }
 
     auto& st = s_cameraStates.GetOrCreate(self);
+
+    const uint64_t exitGen = g_photoModeExitGen.load(std::memory_order_acquire);
+    if (st.seenPhotoModeExitGen != exitGen) {
+        st.seenPhotoModeExitGen = exitGen;
+        MarkCameraDiscontinuity(st);
+    }
 
     fb::LinearTransform transform = self->getTransform();
     shot.calcTransform(transform);
@@ -590,8 +850,37 @@ void ApplyCameraInterpolation() {
         "CinebotStateLogicEntity::onEvent",
         kPrologStateLogicOnEvent);
 
-    if (!ru::Config::Get().enableVehicleAndCamera) {
-        ru::log::Info("CameraInterpolation skipped (disabled in config; Hideout camera state fix active).");
+    // Always arm RenderView::setNearPlane (0x1405AF460) verification and ClientCameraView::postFrameUpdate
+    // (0x1402C8710) in standby (zero-cost pass-through when inactive) so live GAME Settings Photo Mode
+    // toggling works even if launched with EnablePhotoMode=false.
+    const Config cfg = ru::Config::Get();
+    if (ru::mem::IsMemoryReadable(kAddrRenderViewSetNearPlane, sizeof(kPrologRenderViewSetNearPlane)) &&
+        std::memcmp(
+            reinterpret_cast<const void*>(kAddrRenderViewSetNearPlane),
+            kPrologRenderViewSetNearPlane,
+            sizeof(kPrologRenderViewSetNearPlane)) == 0) {
+        g_renderViewSetNearPlaneVerified.store(true, std::memory_order_release);
+    } else {
+        ru::log::Warn("CameraInterpolation: RenderView::setNearPlane (0x1405AF460) prologue mismatch; near-plane override disabled.");
+    }
+
+    InstallVerifiedMinHook(
+        kAddrClientCameraViewPostFrame,
+        reinterpret_cast<void*>(&Hook_ClientCameraView_PostFrameUpdate),
+        reinterpret_cast<void**>(&o_clientCameraViewPostFrameUpdate),
+        "ClientCameraView::postFrameUpdate",
+        kPrologClientCameraViewPostFrame,
+        kAddrClientCameraViewPostFrameEnd);
+
+    if (!cfg.enableVehicleAndCamera) {
+        InstallVerifiedMinHook(
+            kAddrCinebotCameraPostFrameUpdate,
+            reinterpret_cast<void*>(&Hook_CinebotCamera_PostFrameUpdate),
+            reinterpret_cast<void**>(&o_postFrameUpdate),
+            "CinebotCamera::postFrameUpdate",
+            kPrologCinebotPostFrameUpdate,
+            0x1400F7DFCULL);
+        ru::log::Info("CameraInterpolation skipped (disabled in config; Hideout camera state fix + Photo Mode standby hook active).");
         return;
     }
 
@@ -630,7 +919,7 @@ void ApplyCameraInterpolation() {
         reinterpret_cast<void*>(&Hook_CinebotCamera_PostFrameUpdate),
         reinterpret_cast<void**>(&o_postFrameUpdate),
         "CinebotCamera::postFrameUpdate",
-        nullptr,
+        kPrologCinebotPostFrameUpdate,
         0x1400F7DFCULL);
     if (!postFrameOk) {
         MH_DisableHook(reinterpret_cast<void*>(kAddrCinebotCameraCtor));
@@ -673,7 +962,32 @@ void ApplyCameraInterpolation() {
     ru::mem::PatchVtableSlot(kCinebotCameraVtOnActivate, reinterpret_cast<void*>(&Hook_CinebotCamera_OnActivate), reinterpret_cast<void**>(&o_onActivate));
     ru::mem::PatchVtableSlot(kCinebotCameraVtOnDeactivate, reinterpret_cast<void*>(&Hook_CinebotCamera_OnDeactivate), reinterpret_cast<void**>(&o_onDeactivate));
 
-    ru::log::Info("CameraInterpolation installed (Cinebot SideTable + Hideout camera state fix active).");
+    ru::log::Info("CameraInterpolation installed (Cinebot SideTable + Hideout camera state fix + Photo Mode hook active).");
+}
+
+void SetPhotoModeCameraCallback(PhotoModeCameraCallback callback) noexcept {
+    g_photoModeCallback.store(callback, std::memory_order_release);
+    if (callback == nullptr) {
+        g_activePhotoModeNearPlane.store(0.0f, std::memory_order_release);
+        g_pmLastFrameQpc.store(0, std::memory_order_relaxed);
+    }
+}
+
+void NotifyPhotoModeCameraExit() noexcept {
+    g_activePhotoModeNearPlane.store(0.0f, std::memory_order_release);
+    g_pmLastFrameQpc.store(0, std::memory_order_relaxed);
+    g_photoModeExitGen.fetch_add(1ULL, std::memory_order_acq_rel);
+}
+
+bool GetLastGameplayCameraPose(fb::LinearTransform& outTransform, float& outFovDegrees) noexcept {
+    AcquireSRWLockShared(&g_gameplayPoseLock);
+    const bool valid = g_hasGameplayPose;
+    if (valid) {
+        outTransform  = g_lastGameplayTransform;
+        outFovDegrees = g_lastGameplayFovDeg;
+    }
+    ReleaseSRWLockShared(&g_gameplayPoseLock);
+    return valid;
 }
 
 } // namespace ru::interp

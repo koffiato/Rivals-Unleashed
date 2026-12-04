@@ -235,6 +235,39 @@ int ParseResolutionScale(std::string_view raw, int fallback) {
     return std::clamp(static_cast<int>(parsed), 50, 150);
 }
 
+int ParsePhotoModeControllerButton(std::string_view raw, int fallback) {
+    const std::string tok = NormalizeToken(raw);
+    if (tok == "l3" || tok == "leftstick" || tok == "leftthumb" || tok == "ls" || tok == "0") {
+        return 0;
+    }
+    if (tok == "r3" || tok == "rightstick" || tok == "rightthumb" || tok == "rs" || tok == "1") {
+        return 1;
+    }
+    if (tok == "off" || tok == "none" || tok == "disabled" || tok == "2") {
+        return 2;
+    }
+    const int parsed = ParseInt(raw, fallback);
+    return std::clamp(parsed, 0, 2);
+}
+
+int ParsePhotoModeCaptureScale(std::string_view raw, int fallback) {
+    std::string tok = NormalizeToken(raw);
+    if (!tok.empty() && tok.back() == '%') {
+        tok.pop_back();
+    }
+    if (tok == "current" || tok == "native" || tok == "default" || tok == "100" || tok == "0") {
+        return 0;
+    }
+    if (tok == "150" || tok == "1.5" || tok == "1.5x" || tok == "1") {
+        return 1;
+    }
+    if (tok == "200" || tok == "2.0" || tok == "2x" || tok == "2") {
+        return 2;
+    }
+    const int parsed = ParseInt(raw, fallback);
+    return std::clamp(parsed, 0, 2);
+}
+
 Config SanitizeConfig(Config cfg) noexcept {
     if (cfg.maxFps < 0) {
         cfg.maxFps = -1;
@@ -264,6 +297,9 @@ Config SanitizeConfig(Config cfg) noexcept {
         spk > static_cast<int>(AudioSpeakersMode::Surround71)) {
         cfg.speakers = AudioSpeakersMode::Stereo;
     }
+
+    cfg.photoModeControllerButton = std::clamp(cfg.photoModeControllerButton, 0, 2);
+    cfg.photoModeCaptureScale = std::clamp(cfg.photoModeCaptureScale, 0, 2);
     return cfg;
 }
 
@@ -616,6 +652,27 @@ bool Config::Load(const std::filesystem::path& iniPath) {
             }
         }
 
+        if (section == "photomode" || section.empty()) {
+            if (key == "enablephotomode") {
+                loaded.enablePhotoMode = ParseBool(val, loaded.enablePhotoMode);
+                continue;
+            }
+            if (key == "photomodecontrollerbutton" || key == "controllerbutton" || key == "padbutton") {
+                loaded.photoModeControllerButton =
+                    ParsePhotoModeControllerButton(val, loaded.photoModeControllerButton);
+                continue;
+            }
+            if (key == "photomodecapturescale" || key == "capturescale") {
+                loaded.photoModeCaptureScale =
+                    ParsePhotoModeCaptureScale(val, loaded.photoModeCaptureScale);
+                continue;
+            }
+            if (key == "photomodecroptoguide" || key == "croptoguide") {
+                loaded.photoModeCropToGuide = ParseBool(val, loaded.photoModeCropToGuide);
+                continue;
+            }
+        }
+
         if (section == "diagnostics" || section.empty()) {
             if (key == "debuglog") {
                 loaded.debugLog = ParseBool(val, loaded.debugLog);
@@ -673,9 +730,13 @@ bool Config::Save() {
     const std::string valResolutionScale = std::to_string(snap.resolutionScale);
     const std::string valMasterVolume    = std::to_string(snap.masterVolume);
     const std::string valSpeakers        = FormatAudioSpeakersValue(snap.speakers);
-    const std::string valImpulseTriggers   = FormatBoolValue(snap.enableImpulseTriggers);
-    const std::string valSkipIntro         = FormatBoolValue(snap.skipIntro);
-    const std::string valSinglePlayerPause = FormatBoolValue(snap.singlePlayerPause);
+    const std::string valImpulseTriggers         = FormatBoolValue(snap.enableImpulseTriggers);
+    const std::string valSkipIntro               = FormatBoolValue(snap.skipIntro);
+    const std::string valSinglePlayerPause       = FormatBoolValue(snap.singlePlayerPause);
+    const std::string valEnablePhotoMode         = FormatBoolValue(snap.enablePhotoMode);
+    const std::string valPhotoModeControllerBtn  = std::to_string(snap.photoModeControllerButton);
+    const std::string valPhotoModeCaptureScale   = std::to_string(snap.photoModeCaptureScale);
+    const std::string valPhotoModeCropToGuide    = FormatBoolValue(snap.photoModeCropToGuide);
 
     std::string rawContent;
     {
@@ -737,10 +798,14 @@ bool Config::Save() {
     bool updatedResolutionScale = false;
     bool updatedMasterVolume    = false;
     bool updatedSpeakers        = false;
-    bool updatedImpulseTriggers   = false;
-    bool updatedSkipIntro         = false;
-    bool updatedSinglePlayerPause = false;
-    bool hasGraphicsSection       = false;
+    bool updatedImpulseTriggers        = false;
+    bool updatedSkipIntro              = false;
+    bool updatedSinglePlayerPause      = false;
+    bool updatedEnablePhotoMode        = false;
+    bool updatedPhotoModeControllerBtn = false;
+    bool updatedPhotoModeCaptureScale  = false;
+    bool updatedPhotoModeCropToGuide   = false;
+    bool hasGraphicsSection            = false;
 
     size_t writeIdx = 0;
     std::string section;
@@ -805,6 +870,21 @@ bool Config::Save() {
                            (key == "singleplayerpause" || key == "pauseinsingleplayer")) {
                     line = ReplaceKeyLineValue(line, "SinglePlayerPause", valSinglePlayerPause);
                     updatedSinglePlayerPause = true;
+                } else if ((section == "photomode" || section.empty()) && key == "enablephotomode") {
+                    line = ReplaceKeyLineValue(line, "EnablePhotoMode", valEnablePhotoMode);
+                    updatedEnablePhotoMode = true;
+                } else if ((section == "photomode" || section.empty()) &&
+                           (key == "photomodecontrollerbutton" || key == "controllerbutton" || key == "padbutton")) {
+                    line = ReplaceKeyLineValue(line, "PhotoModeControllerButton", valPhotoModeControllerBtn);
+                    updatedPhotoModeControllerBtn = true;
+                } else if ((section == "photomode" || section.empty()) &&
+                           (key == "photomodecapturescale" || key == "capturescale")) {
+                    line = ReplaceKeyLineValue(line, "PhotoModeCaptureScale", valPhotoModeCaptureScale);
+                    updatedPhotoModeCaptureScale = true;
+                } else if ((section == "photomode" || section.empty()) &&
+                           (key == "photomodecroptoguide" || key == "croptoguide")) {
+                    line = ReplaceKeyLineValue(line, "PhotoModeCropToGuide", valPhotoModeCropToGuide);
+                    updatedPhotoModeCropToGuide = true;
                 }
             }
         }
@@ -897,6 +977,18 @@ bool Config::Save() {
     }
     if (!updatedSinglePlayerPause) {
         insertUnderSection("Gameplay", "gameplay", "SinglePlayerPause = " + valSinglePlayerPause);
+    }
+    if (!updatedEnablePhotoMode) {
+        insertUnderSection("PhotoMode", "photomode", "EnablePhotoMode = " + valEnablePhotoMode);
+    }
+    if (!updatedPhotoModeControllerBtn) {
+        insertUnderSection("PhotoMode", "photomode", "PhotoModeControllerButton = " + valPhotoModeControllerBtn);
+    }
+    if (!updatedPhotoModeCaptureScale) {
+        insertUnderSection("PhotoMode", "photomode", "PhotoModeCaptureScale = " + valPhotoModeCaptureScale);
+    }
+    if (!updatedPhotoModeCropToGuide) {
+        insertUnderSection("PhotoMode", "photomode", "PhotoModeCropToGuide = " + valPhotoModeCropToGuide);
     }
 
     std::string outBytes;
