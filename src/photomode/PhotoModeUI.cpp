@@ -719,9 +719,9 @@ struct PhotoModeUiLayout {
     };
     DrawerRowSlots drawerRows[PhotoModeUiViewModel::kMaxVisibleRows]{};
 
-    // Layer 4: Exact MenuOverlayBaseWidget Footer, 7 Uncrowded Prompts (Controls Removed!),
+    // Layer 4: Exact MenuOverlayBaseWidget Footer, up to 8 Uncrowded Context-Aware Prompts,
     //          SharedTier1NotificationOneLineWidget Toast & Shutter Flash
-    static constexpr int kPromptCount = 7; // Slot 0 = Left Exit, Slots 1..6 = Right Context-Aware Prompts
+    static constexpr int kPromptCount = 8; // Slot 0 = Left Exit, Slots 1..7 = Right Context-Aware Prompts
     int footerRule     = -1; // RaceUIElementHorizontalThreeSliceEntityData (HeaderSection FlipV + HeaderEnd FlipV/FlipBoth, Alpha=0.50)
     int footerRuleFall = -1; // 1px hairline fallback
     int promptKeyBg[kPromptCount]{};
@@ -811,6 +811,8 @@ std::atomic<int32_t>     g_activeHookCalls{0};
 std::atomic<bool>        g_uiActive{false};
 std::atomic<bool>        g_currentHudIsCop{false};
 std::atomic<bool>        g_pendingShutterFlash{false};
+std::atomic<bool>        g_pendingFocusLockPulse{false};
+std::atomic<bool>        g_pendingFocusLockAudio{false};
 std::atomic<void*>       g_photoModeScreenEntity{nullptr};
 std::atomic<const void*> g_photoModeScreenDataRacer{nullptr};
 std::atomic<const void*> g_photoModeScreenDataCop{nullptr};
@@ -2647,7 +2649,8 @@ void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
         (g_anim.lastFocusDist > 0.0f) ? std::fabs(vm.focusDistanceMeters - g_anim.lastFocusDist) : 0.0f;
     const bool focusModeChanged = (vm.autoFocus != g_anim.lastAutoFocus);
     const bool focusDistChanged = (focusDistDelta > 0.08f);
-    if (focusModeChanged) {
+    const bool manualSpotLock   = g_pendingFocusLockPulse.exchange(false, std::memory_order_acq_rel);
+    if (manualSpotLock || focusModeChanged) {
         g_anim.focusLockPulse   = 1.0f;
         g_anim.focusTagActivity = 1.0f;
         g_anim.focusQuietTimer  = 1.0f;
@@ -3347,14 +3350,15 @@ void ApplyLiveVisualsToEntities(
     const bool showPause  = !vm.isLiveOnlineSession;
 
     // Slot 0 = Left-aligned Exit (exact MenuOverlayWidget bottom-left anchor at X=192, Y=958)
-    // Slots 1..6 = Right-aligned context-aware prompts (Controls, Reset Camera & Frame Step removed — super clean & uncrowded!)
+    // Slots 1..7 = Right-aligned context-aware prompts (LS Focus appears ONLY in Manual Focus on controller)
     const PromptSpec prompts[PhotoModeUiLayout::kPromptCount] = {
         // 0: Left-aligned Exit
         {"ID_CONTROL_ID_BUTTON_SECONDARY",   28.0f, 28.0f, nullptr,        0.0f,  0.0f, "B",     "ESC",   44.0f, "Exit",           58.0f, true},
-        // 1..6: Right-aligned group ending cleanly at X=1728 (8px icon gap, 24px inter-prompt gap)
+        // 1..7: Right-aligned group ending cleanly at X=1728 (8px icon gap, 24px inter-prompt gap)
         // Verified directly from BC3/DXT5 360ButtonIconTextureMappingAsset: MODIFIER = X (Effects), TERTIARY = Y (Hide UI)!
         {"ID_CONTROL_ID_BUTTON_D_ALL",       28.0f, 28.0f, nullptr,        0.0f,  0.0f, "D-PAD", "WHEEL", 62.0f, vm.usingController ? "Zoom / f-Stop" : "Prime Lens", vm.usingController ? 132.0f : 112.0f, !drawerOpen},
         {"ID_CONTROL_ID_BUTTON_MODIFIER",    28.0f, 28.0f, "btn_PC_Tab",    48.0f, 26.0f, "X",     "TAB",   48.0f, drawerOpen ? "Close Effects" : "Effects", drawerOpen ? 132.0f : 76.0f, true},
+        {"ID_CONTROL_ID_BUTTON_LEFT_CLICK",  30.0f, 30.0f, nullptr,        0.0f,  0.0f, "LS",    "",      30.0f, "Focus",          64.0f, vm.usingController && !vm.autoFocus},
         {"ID_CONTROL_ID_BUTTON_RIGHT_CLICK", 30.0f, 30.0f, nullptr,        0.0f,  0.0f, "RS",    "C",     30.0f, "Orbit / Free",  120.0f, true},
         {"ID_CONTROL_ID_BUTTON_START",       32.0f, 24.0f, nullptr,        0.0f,  0.0f, "START", "P",     30.0f, "Pause",          68.0f, showPause},
         {"ID_CONTROL_ID_BUTTON_TERTIARY",    28.0f, 28.0f, nullptr,        0.0f,  0.0f, "Y",     "V",     30.0f, "Hide UI",        78.0f, true},
@@ -4120,6 +4124,11 @@ void SyncPhotoModeUI(const PhotoModeUiViewModel& vm, bool allowAudio) noexcept {
     }
     ReleaseSRWLockExclusive(&g_stateLock);
 
+    if (g_pendingFocusLockAudio.exchange(false, std::memory_order_acq_rel) &&
+        vm.active && !vm.hideAllForCapture && sfxToPlay == 0U) {
+        sfxToPlay = kUiSfxToggle;
+    }
+
     g_uiActive.store(vm.active, std::memory_order_release);
 
     // EventBroadcasterManager::unregister (0x140898D30) is lock-free and frees mgr when the last receiver
@@ -4160,6 +4169,11 @@ void ShowPhotoModeToast(const char* text, float seconds) noexcept {
 
 void TriggerPhotoModeShutterFlash() noexcept {
     g_pendingShutterFlash.store(true, std::memory_order_release);
+}
+
+void TriggerPhotoModeFocusLockFeedback() noexcept {
+    g_pendingFocusLockPulse.store(true, std::memory_order_release);
+    g_pendingFocusLockAudio.store(true, std::memory_order_release);
 }
 
 void SetLaunchFromMenuCallback(void (*callback)()) noexcept {

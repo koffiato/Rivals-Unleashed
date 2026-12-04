@@ -98,6 +98,10 @@ void ShowPhotoModeToast(const char* text, float seconds = 2.5f) noexcept;
 // Triggers a crisp camera-shutter white flash decay animation on the native Frostbite UI layer.
 void TriggerPhotoModeShutterFlash() noexcept;
 
+// Triggers a crisp optical focus-lock reticle contraction + focus readout glint + subtle native click
+// (used when the player taps L3 to spot-focus in Manual Focus mode).
+void TriggerPhotoModeFocusLockFeedback() noexcept;
+
 // Registers the callback invoked when the player selects the PHOTO MODE tab in the Driving Pause Menu.
 void SetLaunchFromMenuCallback(void (*callback)()) noexcept;
 

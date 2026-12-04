@@ -6,6 +6,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "display/DiaphragmDof.h"
 #include "display/DisplayAndInputFix.h"
 #include "gameplay/SinglePlayerPauseFix.h"
 #include "interpolation/CameraInterpolation.h"
@@ -1640,8 +1641,10 @@ bool OnCameraPostFrameUpdate(
     }
 
     // Stick-click hold (>= 350ms) while inside Photo Mode exits cleanly;
-    // when R3 is configured as the entry trigger, a quick tap (< 350ms) toggles Orbit <-> Free-Fly!
+    // quick tap (< 350ms) on L3 spot-focuses when in Manual Focus (never auto-switches AF -> MF),
+    // and quick tap (< 350ms) on R3 toggles Orbit <-> Free-Fly!
     bool padHoldExit      = false;
+    bool lsTapManualFocus = false;
     bool rsTapToggleCam   = false;
     if (!g_entryWaitPadTrigRelease && padTrigMask != 0u) {
         const ULONGLONG nowMs = GetMonotonicTimeMs();
@@ -1655,8 +1658,12 @@ bool OnCameraPostFrameUpdate(
                 padHoldExit               = true;
             }
         } else {
-            if (g_padActiveTriggerDown && !g_padActiveTriggerHandled && padTrigMask == kXInputRightThumb) {
-                rsTapToggleCam = true;
+            if (g_padActiveTriggerDown && !g_padActiveTriggerHandled) {
+                if (padTrigMask == kXInputLeftThumb) {
+                    lsTapManualFocus = true;
+                } else if (padTrigMask == kXInputRightThumb) {
+                    rsTapToggleCam = true;
+                }
             }
             g_padActiveTriggerDown    = false;
             g_padActiveTriggerHandled = false;
@@ -1678,6 +1685,7 @@ bool OnCameraPostFrameUpdate(
 
     bool directTab1 = false, directTab2 = false, directTab3 = false;
     bool kbZoomOut  = false, kbZoomIn   = false;
+    bool l3FocusPressed = false;
     int  dpadFocalStep    = 0;
     int  dpadApertureStep = 0;
 
@@ -1731,6 +1739,9 @@ bool OnCameraPostFrameUpdate(
         const bool rsToggleCam = (padTrigMask == kXInputRightThumb)
                                      ? rsTapToggleCam
                                      : PadPressedEdge(padBtns, g_prevPadButtons, kXInputRightThumb);
+        l3FocusPressed = (padTrigMask == kXInputLeftThumb)
+                             ? lsTapManualFocus
+                             : PadPressedEdge(padBtns, g_prevPadButtons, kXInputLeftThumb);
         uiIn.toggleCamMode  = KeyPressedEdge(keys, g_prevKeys, kDikC) ||
                               KeyPressedEdge(keys, g_prevKeys, kDikF) ||
                               rsToggleCam;
@@ -1826,6 +1837,17 @@ bool OnCameraPostFrameUpdate(
         }
         if (uiIn.togglePause && g_pauseSupportedInSession.load(std::memory_order_acquire)) {
             SetSimulationPausedInPhotoMode(!g_simPausedInPhotoMode.load(std::memory_order_acquire));
+        }
+
+        // L3 one-shot Manual Focus crosshair spot-meter: strictly active ONLY when the user manually
+        // switched Focus Mode to Manual (never auto-switches out of Auto Focus!).
+        if (l3FocusPressed && !g_effectsState.autoFocus) {
+            const float spotDepthM = ru::display::GetCenterCrosshairDepthMeters();
+            const float focusTargetM = (spotDepthM >= 0.05f && std::isfinite(spotDepthM))
+                                           ? spotDepthM
+                                           : g_camera->GetTelemetry().autoFocusDistance;
+            g_effectsState.manualFocusDist = fb::clamp(focusTargetM, 0.5f, 500.0f);
+            TriggerPhotoModeFocusLockFeedback();
         }
 
         // Quick D-Pad Aperture stepping when Drawer is closed (L = wider f/1.4, R = narrower f/22)
