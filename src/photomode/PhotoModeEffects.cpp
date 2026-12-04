@@ -34,12 +34,14 @@ namespace {
 // Verified NFS14.exe v1.4.0.0 x64 Addresses, Offsets & Prologues
 // ============================================================================
 
-constexpr uintptr_t kGlobalSettingsManagerPtr  = 0x141CACD28ULL; // SettingsManager*
-constexpr uintptr_t kAddrSettingsGetContainer  = 0x14016FAC0ULL; // SettingsManager::getContainer (leaf)
-constexpr uintptr_t kClassInfoGlobalPostProc   = 0x141F8D1F0ULL; // GlobalPostProcessSettings TI (size 0x220)
-constexpr uintptr_t kGlobalWorldRenderSettings = 0x141D04600ULL; // WorldRenderSettings*
-constexpr uintptr_t kGlobalVemPtr              = 0x141D3BA10ULL; // VisualEnvironmentManager*
-constexpr uintptr_t kAddrVemSetDirty           = 0x1406D2DA0ULL; // leaf: mov byte [rcx+0x2750], 1; ret
+constexpr uintptr_t kGlobalSettingsManagerPtr    = 0x141CACD28ULL; // SettingsManager*
+constexpr uintptr_t kAddrSettingsGetContainer    = 0x14016FAC0ULL; // SettingsManager::getContainer (leaf)
+constexpr uintptr_t kClassInfoGlobalPostProc     = 0x141F8D1F0ULL; // GlobalPostProcessSettings TI (size 0x220)
+constexpr uintptr_t kClassInfoGameRenderSettings = 0x141F49760ULL; // GameRenderSettings TI (size 0xD0)
+constexpr uintptr_t kGlobalRenderDevicePtr       = 0x141D37498ULL; // Dx11RenderDevice* (getScreenInfo(0) @ 0x1405EF970)
+constexpr uintptr_t kGlobalWorldRenderSettings   = 0x141D04600ULL; // WorldRenderSettings*
+constexpr uintptr_t kGlobalVemPtr                = 0x141D3BA10ULL; // VisualEnvironmentManager*
+constexpr uintptr_t kAddrVemSetDirty             = 0x1406D2DA0ULL; // leaf: mov byte [rcx+0x2750], 1; ret
 
 // Inline hook targets (.pdata verified against unpacked NFS14.exe v1.4.0.0):
 constexpr uintptr_t kAddrColorGradingUpdate    = 0x1406F3C10ULL;
@@ -122,6 +124,9 @@ constexpr size_t kOffGppsFilmGrainTextureScale        = 0x104ULL; // Vec2
 constexpr size_t kOffGppsLensScopeColorScale          = 0x10CULL; // f32 (default 6.0)
 constexpr size_t kOffGppsHue                          = 0x110ULL; // f32 (0.0 neutral)
 constexpr size_t kOffGppsDofMethod                    = 0x13CULL; // s32 (0=Gaussian, 1=Sprite)
+constexpr size_t kOffGppsSpriteDofMinRadiusLayer1     = 0x144ULL; // f32 (ctor default 33.0f; unlocks L1 W/4 pyramid)
+constexpr size_t kOffGppsSpriteDofMinRadiusLayer2     = 0x148ULL; // f32 (ctor default 33.0f; L2 W/8 pyramid threshold)
+constexpr size_t kOffGppsSpriteDofMergeColorThreshold = 0x14CULL; // f32 (ctor default 0.20f; linear HDR 2x2 merge)
 constexpr size_t kOffGppsExposureClampEnable          = 0x1E5ULL; // u8 (1 = clamp exposure to VE [MinExposure, MaxExposure])
 constexpr size_t kOffGppsDirectExposureEnable         = 0x1E6ULL; // u8 (1 = instant 1-frame exposure snap, bypasses ExposureAdjustTime)
 constexpr size_t kOffGppsBlurEnable                   = 0x1E8ULL; // u8 (0 kills Vignette-Edge-Blur)
@@ -134,9 +139,20 @@ constexpr size_t kOffGppsFilmGrainLinearFilter        = 0x1F7ULL; // u8
 constexpr size_t kOffGppsFilmGrainRandomEnable        = 0x1F8ULL; // u8
 constexpr size_t kOffGppsLensScopeEnable              = 0x1F9ULL; // u8
 constexpr size_t kOffGppsSpriteDofEnable              = 0x1FCULL; // u8
-constexpr size_t kOffGppsSpriteDofBuffer32bit         = 0x1FFULL; // u8
-constexpr size_t kOffGppsSpriteDofHalfRes             = 0x200ULL; // u8
+constexpr size_t kOffGppsSpriteDofMergeEnable         = 0x1FDULL; // u8 (ctor default 1; 2x2 TGSM sprite merge)
+constexpr size_t kOffGppsSpriteDofDepthFilterEnable   = 0x1FEULL; // u8 (ctor default 1; half-res edge-bleed filter)
+constexpr size_t kOffGppsSpriteDofBuffer32bit         = 0x1FFULL; // u8 (ctor default 0; 0=RGBA16F, 1=RGBA32F)
+constexpr size_t kOffGppsSpriteDofHalfRes             = 0x200ULL; // u8 (ctor default 1; 1=half-res bokeh layers)
 constexpr size_t kOffGppsForceLensScopeActive         = 0x207ULL; // u8
+
+// GameRenderSettings verified offset:
+constexpr size_t kOffGrsResolutionScale = 0x18ULL; // f32 (0.50f..1.50f)
+
+// Verified lossless / perceptually-lossless Frostbite 3 SpriteDof pyramid constants (visual_fx_re.md §7):
+constexpr float kSpriteDofMinRadiusLayer1     = 14.0f;                     // Unlocks dead L1 (W/4 x H/4); ctor had 33==33
+constexpr float kSpriteDofMinRadiusLayer2     = 28.0f;                     // Smooth L1->L2 (W/8 x H/8) handoff
+constexpr float kSpriteDofMergeColorThreshold = 0.45f;                     // Linear HDR 2x2 merge (ctor 0.20 too tight)
+constexpr float kSpriteDofMaxBlurCap          = (64.0f / 1080.0f) * 100.0f; // 5.925926f (matches Frostbite SpriteDofMaxBlurScale)
 
 // WorldRenderSettings verified offsets:
 constexpr size_t kOffWrsMotionBlurEnable   = 0x106ULL; // u8
@@ -208,9 +224,19 @@ struct GppsSnapshot {
     uint8_t filmGrainRandomEnable = 0;
     uint8_t lensScopeEnable = 1;
     uint8_t spriteDofEnable = 0;
+    uint8_t spriteDofMergeEnable = 1;
+    uint8_t spriteDofDepthFilterEnable = 1;
     uint8_t spriteDofBuffer32bit = 0;
     uint8_t spriteDofHalfRes = 1;
     uint8_t forceLensScopeActive = 0;
+};
+
+struct GlobalSpriteDofSnapshot {
+    bool  captured             = false;
+    bool  loggedOnce           = false;
+    float origMinRadiusLayer1  = 33.0f;
+    float origMinRadiusLayer2  = 33.0f;
+    float origMergeColorThresh = 0.2f;
 };
 
 struct WrsSnapshot {
@@ -256,6 +282,7 @@ ru::NoDestruct<SafetyHookInline> g_hookDrawRadialMotionBlur{};
 SRWLOCK g_effectsLock = SRWLOCK_INIT;
 std::atomic<bool> g_hooksInstalled{false};
 std::atomic<bool> g_effectsActive{false};
+std::atomic<bool> g_globalSpriteDofLogged{false};
 std::atomic<int>  g_activeHookCalls{0};
 std::atomic<int>  g_activeCguCalls{0};
 
@@ -265,12 +292,13 @@ std::atomic<float> g_activeLutStrength{1.0f};
 std::atomic<bool>  g_suppressRadialMotionBlur{false};
 
 // Protected by g_effectsLock:
-GppsSnapshot       g_gppsSnapshot{};
-WrsSnapshot        g_wrsSnapshot{};
-ActiveVemOverrides g_vemOverrides{};
-TonemapBaseline    g_tonemapBaseline{};
-int                g_lastAppliedEvIndex = kDefaultExposureEvIndex;
-int                g_exposureSnapFrames = 0;
+GppsSnapshot            g_gppsSnapshot{};
+GlobalSpriteDofSnapshot g_globalSpriteDofSnapshot{};
+WrsSnapshot             g_wrsSnapshot{};
+ActiveVemOverrides      g_vemOverrides{};
+TonemapBaseline         g_tonemapBaseline{};
+int                     g_lastAppliedEvIndex = kDefaultExposureEvIndex;
+int                     g_exposureSnapFrames = 0;
 
 struct ActiveHookCallGuard {
     ActiveHookCallGuard() noexcept {
@@ -388,6 +416,173 @@ void TryMarkVemDirtySeh(uint8_t* vem) noexcept {
     }
 }
 
+float TryGetInternalRenderHeightSeh() noexcept {
+    constexpr float kFallbackHeight = 2160.0f; // Conservative high fallback: never falsely skips visible bokeh
+    __try {
+        const uintptr_t dev = *reinterpret_cast<const uintptr_t*>(kGlobalRenderDevicePtr);
+        if (!IsPlausiblePtr(dev)) {
+            return kFallbackHeight;
+        }
+        // Matches Dx11RenderDevice::getScreenInfo(0) @ 0x1405EF970: *(dev + 0x38) + 0x20, height @ +0x04.
+        const uintptr_t screenBase = *reinterpret_cast<const uintptr_t*>(dev + 0x38ULL);
+        if (!IsPlausiblePtr(screenBase)) {
+            return kFallbackHeight;
+        }
+        const uint32_t screenH = *reinterpret_cast<const uint32_t*>(screenBase + 0x24ULL);
+        if (screenH < 360u || screenH > 8640u) {
+            return kFallbackHeight;
+        }
+
+        float resScale = 1.0f;
+        const uintptr_t settingsMgr = *reinterpret_cast<const uintptr_t*>(kGlobalSettingsManagerPtr);
+        if (IsPlausiblePtr(settingsMgr)) {
+            auto getContainer = reinterpret_cast<FnSettingsGetContainer>(kAddrSettingsGetContainer);
+            void* grs = getContainer(settingsMgr, reinterpret_cast<const fb::TypeInfo*>(kClassInfoGameRenderSettings));
+            if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(grs))) {
+                float rawScale = 1.0f;
+                std::memcpy(&rawScale, static_cast<const uint8_t*>(grs) + kOffGrsResolutionScale, sizeof(float));
+                if (std::isfinite(rawScale) && rawScale >= 0.25f && rawScale <= 4.0f) {
+                    resScale = rawScale;
+                }
+            }
+        }
+        return (std::clamp)(static_cast<float>(screenH) * resScale, 360.0f, 8640.0f);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return kFallbackHeight;
+    }
+}
+
+bool TryApplyGlobalSpriteDofPerfFixSeh(
+    uint8_t* gpps,
+    bool* outDidWrite,
+    float* outPrevR1,
+    float* outPrevR2,
+    float* outPrevMerge) noexcept {
+    if (outDidWrite != nullptr) {
+        *outDidWrite = false;
+    }
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(gpps))) {
+        return false;
+    }
+    __try {
+        float curR1    = 33.0f;
+        float curR2    = 33.0f;
+        float curMerge = 0.2f;
+        std::memcpy(&curR1,    gpps + kOffGppsSpriteDofMinRadiusLayer1,     sizeof(float));
+        std::memcpy(&curR2,    gpps + kOffGppsSpriteDofMinRadiusLayer2,     sizeof(float));
+        std::memcpy(&curMerge, gpps + kOffGppsSpriteDofMergeColorThreshold, sizeof(float));
+        if (outPrevR1 != nullptr) {
+            *outPrevR1 = curR1;
+        }
+        if (outPrevR2 != nullptr) {
+            *outPrevR2 = curR2;
+        }
+        if (outPrevMerge != nullptr) {
+            *outPrevMerge = curMerge;
+        }
+        if (curR1 != kSpriteDofMinRadiusLayer1 ||
+            curR2 != kSpriteDofMinRadiusLayer2 ||
+            curMerge != kSpriteDofMergeColorThreshold) {
+            const float r1    = kSpriteDofMinRadiusLayer1;
+            const float r2    = kSpriteDofMinRadiusLayer2;
+            const float merge = kSpriteDofMergeColorThreshold;
+            std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer1,     &r1,    sizeof(float));
+            std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer2,     &r2,    sizeof(float));
+            std::memcpy(gpps + kOffGppsSpriteDofMergeColorThreshold, &merge, sizeof(float));
+            if (outDidWrite != nullptr) {
+                *outDidWrite = true;
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool IsGlobalSpriteDofPerfFixActiveSeh(const uint8_t* gpps) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(gpps))) {
+        return false;
+    }
+    __try {
+        float curR1    = 0.0f;
+        float curR2    = 0.0f;
+        float curMerge = 0.0f;
+        std::memcpy(&curR1,    gpps + kOffGppsSpriteDofMinRadiusLayer1,     sizeof(float));
+        std::memcpy(&curR2,    gpps + kOffGppsSpriteDofMinRadiusLayer2,     sizeof(float));
+        std::memcpy(&curMerge, gpps + kOffGppsSpriteDofMergeColorThreshold, sizeof(float));
+        return curR1 == kSpriteDofMinRadiusLayer1 &&
+               curR2 == kSpriteDofMinRadiusLayer2 &&
+               curMerge == kSpriteDofMergeColorThreshold;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void RestoreGlobalSpriteDofPerfFixSeh(uint8_t* gpps, const GlobalSpriteDofSnapshot* snap) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(gpps)) || snap == nullptr || !snap->captured) {
+        return;
+    }
+    __try {
+        std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer1,     &snap->origMinRadiusLayer1,  sizeof(float));
+        std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer2,     &snap->origMinRadiusLayer2,  sizeof(float));
+        std::memcpy(gpps + kOffGppsSpriteDofMergeColorThreshold, &snap->origMergeColorThresh, sizeof(float));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void ApplyGlobalSpriteDofPerfFix() noexcept {
+    uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh();
+    if (gpps == nullptr) {
+        return;
+    }
+
+    // Lock-free read-only fast path: zero locks and zero writes once applied & logged.
+    if (g_globalSpriteDofLogged.load(std::memory_order_acquire) &&
+        IsGlobalSpriteDofPerfFixActiveSeh(gpps)) {
+        return;
+    }
+
+    // Slow path: serialize read-original, write, capture, and log-once under g_effectsLock
+    // so concurrent init/render/VEM calls can never snapshot already-mutated values.
+    bool  shouldLog = false;
+    float logOrigR1 = 33.0f;
+    float logOrigR2 = 33.0f;
+    float logOrigM  = 0.2f;
+    AcquireSRWLockExclusive(&g_effectsLock);
+    bool  didWrite  = false;
+    float prevR1    = 33.0f;
+    float prevR2    = 33.0f;
+    float prevMerge = 0.2f;
+    if (TryApplyGlobalSpriteDofPerfFixSeh(gpps, &didWrite, &prevR1, &prevR2, &prevMerge)) {
+        if (!g_globalSpriteDofSnapshot.captured) {
+            g_globalSpriteDofSnapshot.origMinRadiusLayer1  = prevR1;
+            g_globalSpriteDofSnapshot.origMinRadiusLayer2  = prevR2;
+            g_globalSpriteDofSnapshot.origMergeColorThresh = prevMerge;
+            g_globalSpriteDofSnapshot.captured             = true;
+        }
+        if (didWrite && !g_globalSpriteDofSnapshot.loggedOnce) {
+            g_globalSpriteDofSnapshot.loggedOnce = true;
+            g_globalSpriteDofLogged.store(true, std::memory_order_release);
+            shouldLog = true;
+            logOrigR1 = g_globalSpriteDofSnapshot.origMinRadiusLayer1;
+            logOrigR2 = g_globalSpriteDofSnapshot.origMinRadiusLayer2;
+            logOrigM  = g_globalSpriteDofSnapshot.origMergeColorThresh;
+        } else if (!didWrite && g_globalSpriteDofSnapshot.captured && !g_globalSpriteDofSnapshot.loggedOnce) {
+            g_globalSpriteDofSnapshot.loggedOnce = true;
+            g_globalSpriteDofLogged.store(true, std::memory_order_release);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_effectsLock);
+
+    if (shouldLog) {
+        ru::log::Info(
+            "PhotoModeEffects: Applied global SpriteDof pyramid fix (MinR1=%.1f->%.1f, MinR2=%.1f->%.1f, MergeCol=%.2f->%.2f).",
+            logOrigR1, kSpriteDofMinRadiusLayer1,
+            logOrigR2, kSpriteDofMinRadiusLayer2,
+            logOrigM,  kSpriteDofMergeColorThreshold);
+    }
+}
+
 bool SnapshotGppsSeh(uint8_t* gpps, GppsSnapshot* out) noexcept {
     if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(gpps)) || out == nullptr) {
         return false;
@@ -427,11 +622,13 @@ bool SnapshotGppsSeh(uint8_t* gpps, GppsSnapshot* out) noexcept {
         out->filmGrainEnable       = gpps[kOffGppsFilmGrainEnable];
         out->filmGrainLinearFilter = gpps[kOffGppsFilmGrainLinearFilter];
         out->filmGrainRandomEnable = gpps[kOffGppsFilmGrainRandomEnable];
-        out->lensScopeEnable       = gpps[kOffGppsLensScopeEnable];
-        out->spriteDofEnable       = gpps[kOffGppsSpriteDofEnable];
-        out->spriteDofBuffer32bit  = gpps[kOffGppsSpriteDofBuffer32bit];
-        out->spriteDofHalfRes      = gpps[kOffGppsSpriteDofHalfRes];
-        out->forceLensScopeActive  = gpps[kOffGppsForceLensScopeActive];
+        out->lensScopeEnable            = gpps[kOffGppsLensScopeEnable];
+        out->spriteDofEnable            = gpps[kOffGppsSpriteDofEnable];
+        out->spriteDofMergeEnable       = gpps[kOffGppsSpriteDofMergeEnable];
+        out->spriteDofDepthFilterEnable = gpps[kOffGppsSpriteDofDepthFilterEnable];
+        out->spriteDofBuffer32bit       = gpps[kOffGppsSpriteDofBuffer32bit];
+        out->spriteDofHalfRes           = gpps[kOffGppsSpriteDofHalfRes];
+        out->forceLensScopeActive       = gpps[kOffGppsForceLensScopeActive];
         out->valid = true;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -479,11 +676,13 @@ void RestoreGppsSeh(uint8_t* gpps, const GppsSnapshot* snap) noexcept {
         gpps[kOffGppsFilmGrainEnable]       = snap->filmGrainEnable;
         gpps[kOffGppsFilmGrainLinearFilter] = snap->filmGrainLinearFilter;
         gpps[kOffGppsFilmGrainRandomEnable] = snap->filmGrainRandomEnable;
-        gpps[kOffGppsLensScopeEnable]       = snap->lensScopeEnable;
-        gpps[kOffGppsSpriteDofEnable]       = snap->spriteDofEnable;
-        gpps[kOffGppsSpriteDofBuffer32bit]  = snap->spriteDofBuffer32bit;
-        gpps[kOffGppsSpriteDofHalfRes]      = snap->spriteDofHalfRes;
-        gpps[kOffGppsForceLensScopeActive]  = snap->forceLensScopeActive;
+        gpps[kOffGppsLensScopeEnable]            = snap->lensScopeEnable;
+        gpps[kOffGppsSpriteDofEnable]            = snap->spriteDofEnable;
+        gpps[kOffGppsSpriteDofMergeEnable]       = snap->spriteDofMergeEnable;
+        gpps[kOffGppsSpriteDofDepthFilterEnable] = snap->spriteDofDepthFilterEnable;
+        gpps[kOffGppsSpriteDofBuffer32bit]       = snap->spriteDofBuffer32bit;
+        gpps[kOffGppsSpriteDofHalfRes]           = snap->spriteDofHalfRes;
+        gpps[kOffGppsForceLensScopeActive]       = snap->forceLensScopeActive;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
@@ -651,6 +850,7 @@ void WriteGppsAndWrsApplySeh(
     const PhotoModeEffectsState* s,
     float focalLengthMm,
     float focusDistM,
+    float internalRenderHeight,
     const TonemapBaseline* baseTonemap,
     bool snapExposureNow) noexcept {
     __try {
@@ -660,11 +860,19 @@ void WriteGppsAndWrsApplySeh(
             gpps[kOffGppsColorTransformEnable] = 1u;
 
             // --- Tab 2: Always-On Native Physical Camera Depth of Field (35mm Thin-Lens Math) ---
-            // Verified:
+            // Verified (visual_fx_re.md §6-§7):
             //   - PostProcessSystem::checkSettingsChanged (0x1405DB7F4) detects SpriteDofEnable (+0x1FC)
             //     immediately on the next rendered frame (even while paused) and triggers
             //     PostProcessView::allocTargets (0x1405D76C0) + WorldRenderer::prepareView (0x1406CA210).
-            //   - Keep SpriteDofEnable = 1 throughout Photo Mode so toggling Bokeh <-> Gaussian is instant.
+            //   - Keep SpriteDofEnable = 1 throughout Photo Mode so toggling Bokeh <-> Gaussian or
+            //     skipping sub-2px hyperfocal SpriteDof has zero RT reallocation hitch.
+            //   - SpriteDof lossless native perf config (0x1405CB8F0 + all 10 DXBC shaders):
+            //       HalfRes = 1 (16x less overdraw + restores DepthFilterEnable edge-bleed filter),
+            //       Buffer32bit = 0 (RGBA16F, 2x less ROP BW, min weight >= 2.38e-4 > 4x FP16 normal),
+            //       MinRadiusLayer1/2 = 14/28 (unlocks dead L1 W/4 pyramid, exact DXBC energy conservation),
+            //       MergeEnable = 1 + MergeColorThreshold = 0.45f (linear HDR 2x2 TGSM merge),
+            //       BlurMax capped to Frostbite's 64/1080*100 = 5.925926f (<=128px @ 4K),
+            //       and skip when maxDiaPx <= 2.0f (SpriteDofCombine outputs 0.0 blend for cocDia <= 2.0).
             //   - Gaussian DoF (0x1405C5447..0x1405C5475 + DXBC ba02bcf4):
             //       nearStart_world = S - SimpleDofNearStart, nearSpan = SimpleDofNearStart - SimpleDofNearEnd (< 0!)
             //       farStart_world  = S + SimpleDofFarStart,  farSpan  = SimpleDofFarEnd - SimpleDofFarStart (> 0!)
@@ -687,17 +895,24 @@ void WriteGppsAndWrsApplySeh(
             const float cocInfFrac = (fM * fM) / (N * (std::max)(S - fM, 0.1f) * kSensorHeightM);
             const float negOne = -1.0f;
             const float one    = 1.0f;
-            const int32_t dofOn = 1;
 
-            std::memcpy(gpps + kOffGppsForceDofEnable,        &dofOn,  4);
             std::memcpy(gpps + kOffGppsForceDofBlurFactor,    &one,    4);
             std::memcpy(gpps + kOffGppsForceDofBlurAdd,       &negOne, 4);
             std::memcpy(gpps + kOffGppsForceDofFocusDistance, &S,      4);
 
             gpps[kOffGppsSpriteDofEnable]            = 1u;
-            gpps[kOffGppsSpriteDofBuffer32bit]       = 1u;
-            gpps[kOffGppsSpriteDofHalfRes]           = 0u;
+            gpps[kOffGppsSpriteDofMergeEnable]       = 1u;
+            gpps[kOffGppsSpriteDofDepthFilterEnable] = 1u;
+            gpps[kOffGppsSpriteDofBuffer32bit]       = 0u;
+            gpps[kOffGppsSpriteDofHalfRes]           = 1u;
             gpps[kOffGppsDownsampleBeforeBlurEnable] = 1u;
+
+            const float minR1    = kSpriteDofMinRadiusLayer1;
+            const float minR2    = kSpriteDofMinRadiusLayer2;
+            const float mergeCol = kSpriteDofMergeColorThreshold;
+            std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer1,     &minR1,    4);
+            std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer2,     &minR2,    4);
+            std::memcpy(gpps + kOffGppsSpriteDofMergeColorThreshold, &mergeCol, 4);
 
             if (s->dofMode == 0) {
                 // Bokeh mode (DofMethod_Sprite = 1, Far-field bokeh)
@@ -708,13 +923,17 @@ void WriteGppsAndWrsApplySeh(
                     farStart + (std::max)(0.5f, farSpan * 2.5f + S * 0.35f),
                     farStart + 0.25f, 5000.0f);
                 // maxBlurPx = viewH * clamp(spriteBlurMax * 0.01f, 0, 1).
-                // Allows f/22 to approach razor-sharp deep focus while f/1.4 delivers creamy bokeh.
-                const float spriteBlurMax = (std::clamp)(cocInfFrac * 220.0f, 0.05f, 7.5f);
+                const float rawSpriteBlurMax = (std::clamp)(cocInfFrac * 220.0f, 0.0f, kSpriteDofMaxBlurCap);
+                const float maxDiaPx         = internalRenderHeight * (std::clamp)(rawSpriteBlurMax * 0.01f, 0.0f, 1.0f);
+                const bool  skipSub2Px       = (maxDiaPx <= 2.0f);
+                const int32_t forceDofEnable = skipSub2Px ? 0 : 1;
+                const float   spriteBlurMax  = skipSub2Px ? 0.0f : rawSpriteBlurMax;
 
-                std::memcpy(gpps + kOffGppsDofMethod,              &methodSprite,  4);
-                std::memcpy(gpps + kOffGppsForceSpriteDofFarStart, &farStart,      4);
-                std::memcpy(gpps + kOffGppsForceSpriteDofFarEnd,   &farEnd,        4);
-                std::memcpy(gpps + kOffGppsForceSpriteDofBlurMax,  &spriteBlurMax, 4);
+                std::memcpy(gpps + kOffGppsForceDofEnable,         &forceDofEnable, 4);
+                std::memcpy(gpps + kOffGppsDofMethod,              &methodSprite,   4);
+                std::memcpy(gpps + kOffGppsForceSpriteDofFarStart, &farStart,       4);
+                std::memcpy(gpps + kOffGppsForceSpriteDofFarEnd,   &farEnd,         4);
+                std::memcpy(gpps + kOffGppsForceSpriteDofBlurMax,  &spriteBlurMax,  4);
 
                 // Clear Gaussian overrides to sentinel -1.0f.
                 const float resetSimple[5] = {-1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
@@ -722,6 +941,7 @@ void WriteGppsAndWrsApplySeh(
             } else {
                 // Gaussian Near+Far mode (DofMethod_Gaussian = 0)
                 // All 4 distances are RELATIVE offsets from S, with nearEndRel > nearStartRel!
+                const int32_t dofOn          = 1;
                 const int32_t methodGaussian = 0;
                 const float nearStartRel = (std::clamp)(
                     (std::max)(0.05f, S - dNear), 0.05f, (std::max)(0.05f, S - 0.05f));
@@ -736,7 +956,8 @@ void WriteGppsAndWrsApplySeh(
                 // Gaussian sigma in half-res pixels (engine clamps >= 1.0f at 0x1405C521D).
                 const float simpleSigma = (std::clamp)(1.0f + cocInfFrac * 420.0f, 1.0f, 10.0f);
 
-                std::memcpy(gpps + kOffGppsDofMethod, &methodGaussian, 4);
+                std::memcpy(gpps + kOffGppsForceDofEnable, &dofOn,          4);
+                std::memcpy(gpps + kOffGppsDofMethod,      &methodGaussian, 4);
                 const float simpleVals[5] = {nearStartRel, nearEndRel, farStartRel, farEndRel, simpleSigma};
                 std::memcpy(gpps + kOffGppsForceSimpleDofNearStart, simpleVals, 20);
 
@@ -1001,6 +1222,10 @@ void __fastcall Hook_Vem_UpdateStates(void* vem) {
 
     g_hookVemUpdateStates->fastcall<void>(vem);
 
+    // Ensure the lossless game-wide SpriteDof 3-layer pyramid fix (MinR1=14, MinR2=28, MergeCol=0.45)
+    // stays active even outside Photo Mode (e.g., hideout/garage exit cutscenes & level reloads).
+    ApplyGlobalSpriteDofPerfFix();
+
     if (g_effectsActive.load(std::memory_order_acquire) && vem != nullptr) {
         auto* vemBytes = static_cast<uint8_t*>(vem);
         // Capture freshly merged clean VE Tonemap baseline (handles Time-of-Day & biome transitions)
@@ -1149,6 +1374,9 @@ void InstallPhotoModeEffects() noexcept {
     ru::log::Info(
         "PhotoModeEffects: installed hooks (cgu=%d lock=%d unlock=%d vem=%d rmb=%d).",
         okCgu ? 1 : 0, okLock ? 1 : 0, okUnlock ? 1 : 0, okVem ? 1 : 0, okRmb ? 1 : 0);
+
+    // Apply global lossless SpriteDof 3-layer pyramid fix immediately if SettingsManager is already live.
+    ApplyGlobalSpriteDofPerfFix();
 }
 
 void ShutdownPhotoModeEffects() noexcept {
@@ -1156,28 +1384,40 @@ void ShutdownPhotoModeEffects() noexcept {
         OnPhotoModeExitEffects();
     }
 
-    if (!g_hooksInstalled.exchange(false, std::memory_order_acq_rel)) {
-        return;
+    if (g_hooksInstalled.exchange(false, std::memory_order_acq_rel)) {
+        // Phase 1: unhook upstream callers (including ColorGradingUpdater::update) and wait until
+        // every in-flight ColorGradingUpdater::update call (which may hold a SentinelLutKey*) exits
+        // before unhooking Dx11RenderDevice::lockTexture / unlockTexture.
+        g_hookDrawRadialMotionBlur->reset();
+        g_hookVemUpdateStates->reset();
+        g_hookColorGradingUpdate->reset();
+
+        for (int spin = 0; spin < 200 && g_activeCguCalls.load(std::memory_order_acquire) > 0; ++spin) {
+            Sleep(1);
+        }
+
+        // Phase 2: now that no ColorGradingUpdater::update invocation can pass sentinel LUT keys,
+        // unhook lockTexture / unlockTexture and drain any remaining hook invocations.
+        g_hookDx11UnlockTexture->reset();
+        g_hookDx11LockTexture->reset();
+
+        for (int spin = 0; spin < 200 && g_activeHookCalls.load(std::memory_order_acquire) > 0; ++spin) {
+            Sleep(1);
+        }
     }
 
-    // Phase 1: unhook upstream callers (including ColorGradingUpdater::update) and wait until
-    // every in-flight ColorGradingUpdater::update call (which may hold a SentinelLutKey*) exits
-    // before unhooking Dx11RenderDevice::lockTexture / unlockTexture.
-    g_hookDrawRadialMotionBlur->reset();
-    g_hookVemUpdateStates->reset();
-    g_hookColorGradingUpdate->reset();
-
-    for (int spin = 0; spin < 200 && g_activeCguCalls.load(std::memory_order_acquire) > 0; ++spin) {
-        Sleep(1);
-    }
-
-    // Phase 2: now that no ColorGradingUpdater::update invocation can pass sentinel LUT keys,
-    // unhook lockTexture / unlockTexture and drain any remaining hook invocations.
-    g_hookDx11UnlockTexture->reset();
-    g_hookDx11LockTexture->reset();
-
-    for (int spin = 0; spin < 200 && g_activeHookCalls.load(std::memory_order_acquire) > 0; ++spin) {
-        Sleep(1);
+    // Now that all hooks (including VEM::updateStates) are unhooked & drained, restore original
+    // game-wide SpriteDof pyramid thresholds bit-identically.
+    GlobalSpriteDofSnapshot globalDofCopy{};
+    AcquireSRWLockExclusive(&g_effectsLock);
+    globalDofCopy             = g_globalSpriteDofSnapshot;
+    g_globalSpriteDofSnapshot = GlobalSpriteDofSnapshot{};
+    g_globalSpriteDofLogged.store(false, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_effectsLock);
+    if (globalDofCopy.captured) {
+        if (uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh(); gpps != nullptr) {
+            RestoreGlobalSpriteDofPerfFixSeh(gpps, &globalDofCopy);
+        }
     }
 
     ShutdownShippedLuts();
@@ -1186,6 +1426,9 @@ void ShutdownPhotoModeEffects() noexcept {
 void OnPhotoModeEnterEffects() noexcept {
     // Lazy one-time load of all 20 shipped Redview County 3D LUTs (~10 ms first time).
     EnsureShippedLutsLoaded();
+
+    // Ensure the global SpriteDof 3-layer pyramid fix is captured & applied before snapshotting GPPS.
+    ApplyGlobalSpriteDofPerfFix();
 
     uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh();
     uint8_t* wrs  = TryGetWorldRenderSettingsSeh();
@@ -1278,6 +1521,11 @@ void ApplyPhotoModeEffects(
     const float S   = (std::clamp)(focusDist, 0.3f, 500.0f);
     const float N   = GetFStopValue(state.fStopIndex);
     const float cocInfFrac = (fM * fM) / (N * (std::max)(S - fM, 0.1f) * 0.024f);
+    const float internalRenderHeight = TryGetInternalRenderHeightSeh();
+    const float spriteBlurMax = (std::clamp)(cocInfFrac * 220.0f, 0.0f, kSpriteDofMaxBlurCap);
+    const float maxSpriteDiaPx = internalRenderHeight * (std::clamp)(spriteBlurMax * 0.01f, 0.0f, 1.0f);
+    // 100% lossless skip: SpriteDofCombine (0x14918DB) outputs 0.0 blend for cocDia <= 2.0px.
+    const bool  dofEnabledForShot = (state.dofMode != 0) || (maxSpriteDiaPx > 2.0f);
     const float simpleSigma = (std::clamp)(1.0f + cocInfFrac * 420.0f, 1.0f, 10.0f);
     int32_t blurFilter = 4; // BfGaussian9Pixels default for SpriteDof pre-filter
     if (state.dofMode != 0) {
@@ -1297,7 +1545,7 @@ void ApplyPhotoModeEffects(
 
     ActiveVemOverrides nextOv{};
     nextOv.forceDofEnable         = true;
-    nextOv.dofEnabled             = true; // Always-on physical camera DoF (f/1.4..f/22)
+    nextOv.dofEnabled             = dofEnabledForShot;
     nextOv.dofBlurFilter          = blurFilter;
     nextOv.overrideFilmGrain      = true;
     nextOv.suppressLensScope      = true;
@@ -1344,7 +1592,7 @@ void ApplyPhotoModeEffects(
 
     WriteGppsAndWrsApplySeh(
         gpps, wrs, &gppsSnap, &wrsSnap, &state,
-        focalLengthMm, focusDist, &baseTm, snapExposureNow);
+        focalLengthMm, focusDist, internalRenderHeight, &baseTm, snapExposureNow);
 
     // Apply merged VEM overrides immediately (covers paused frames where VEM wasn't dirty yet),
     // and trigger a VEM rebuild if restoring a previously suppressed VE substate (e.g. SunFlare / 0.0 EV limits).
