@@ -7,17 +7,17 @@ namespace ru::photomode {
 
 // Tab 4 native Frostbite 3 World & Vehicle Staging controls.
 struct PhotoModeWorldState {
-    // Time of Day (ClientTimeOfDayGlobalTimeEntity + VEM::setDirty)
+    // Time of Day (ClientTimeOfDayEntity clean keyframe/VE controller + blendVE NaN guard)
     bool  overrideTod = false;
     float todHours    = 12.0f; // 0.0f..24.0f hours
 
-    // Weather & Wet Roads (WeatherGlobalEntity + WeatherQueryEntityUpdater)
+    // Weather & Wet Roads (WeatherGlobalEntity + WeatherQueryEntityUpdater + EffectEntity Stage 3 + ClientFxComponent)
     bool  overrideWeather = false;
     float rain            = 0.0f; // 0.0f..1.0f
     float snow            = 0.0f; // 0.0f..1.0f
     float wetness         = 0.0f; // 0.0f..1.0f (road wetness/puddles update instantaneously while paused)
 
-    // Driver visibility toggle (MeshModel::removeFromRenderer / addToRenderer + setTransform)
+    // Driver visibility toggle (ClientAntAnimatableComponent + ClientMeshComponent MeshModel hide/restore)
     bool showDriver = true;
 
     // Vehicle Lights & Sirens (ClientRaceLightComponent ProxyPropertyWriters + component events)
@@ -39,7 +39,8 @@ bool TryReadCurrentTimeOfDayHours(float& outHours) noexcept;
 bool TryReadCurrentWeather(float& outRain, float& outSnow, float& outWetness) noexcept;
 bool IsPlayerVehicleCop() noexcept;
 
-// Installs native world/vehicle staging hooks (ClientAnimatedDriverComponent::onPostPhysicsUpdateSync,
+// Installs native world/vehicle staging hooks (ClientTimeOfDayEntity::update/blendVE,
+// WeatherGlobalEntity::onPropertyChanged, ClientAnimatedDriverComponent::onPostPhysicsUpdateSync,
 // ClientRaceLightComponent::onPostPhysicsUpdateSync).
 void InstallPhotoModeWorld() noexcept;
 

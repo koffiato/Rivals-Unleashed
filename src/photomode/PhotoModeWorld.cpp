@@ -33,29 +33,51 @@ namespace {
 // Verified NFS14.exe v1.4.0.0 x64 Addresses, Vtables, TypeInfos & Prologues
 // ============================================================================
 
-constexpr uintptr_t kGlobalClientEntityWorldPtr   = 0x141D0C330ULL; // ClientEntityWorld*
+constexpr uintptr_t kGlobalClientEntityWorldPtr   = 0x141D0C330ULL; // ClientEntityWorld* (ToD / Weather entities)
+constexpr uintptr_t kGlobalClientGameWorldPtr     = 0x141CF8F08ULL; // ClientGameWorld* (ClientRaceVehicleEntity)
 constexpr uintptr_t kGlobalVemPtr                 = 0x141D3BA10ULL; // VisualEnvironmentManager*
 constexpr uintptr_t kGlobalTodGlobalTimeUpdater   = 0x141D87630ULL; // SimpleUpdaterWithAutoDelete* (Pass 0)
+constexpr uintptr_t kGlobalTodEntityUpdater       = 0x141D87638ULL; // SimpleUpdaterWithAutoDelete* (Pass 2)
 constexpr uintptr_t kGlobalWeatherQueryUpdater    = 0x141DA9998ULL; // WeatherQueryEntityUpdater* (Pass 0)
 constexpr uintptr_t kGlobalLocalPlayerVehiclePtr  = 0x141D89B58ULL; // ClientRaceVehicleEntity*
 
 // TypeInfos:
 constexpr uintptr_t kTiClientTodGlobalTimeEntity  = 0x141FA19B0ULL;
+constexpr uintptr_t kTiClientTodEntity            = 0x141FA1A50ULL;
 constexpr uintptr_t kTiWeatherGlobalEntity        = 0x141FEC380ULL;
+constexpr uintptr_t kTiClientRaceVehicleEntity    = 0x141FA41F0ULL;
 
 // Verified component/entity vtables:
 constexpr uintptr_t kVtClientTodGlobalTimeEntity  = 0x1415232B0ULL;
+constexpr uintptr_t kVtClientTodEntity            = 0x1415231B0ULL;
 constexpr uintptr_t kVtWeatherGlobalEntity        = 0x1415E5B60ULL;
+constexpr uintptr_t kVtClientRaceVehicleEntity    = 0x14152E290ULL;
 constexpr uintptr_t kVtClientAnimatedDriverComp   = 0x14154E3C0ULL;
 constexpr uintptr_t kVtClientRaceLightComp        = 0x141541170ULL;
 constexpr uintptr_t kVtClientAnimationComp        = 0x14154E620ULL;
-constexpr uintptr_t kVtClientMeshComp             = 0x141456E00ULL;
+constexpr uintptr_t kVtClientFxComp               = 0x14154E860ULL;
+constexpr uintptr_t kVtClientAntAnimatableComp    = 0x1414362E0ULL; // MeshModel** vector at +0x528..+0x530!
+constexpr uintptr_t kVtClientMeshComp             = 0x141456E00ULL; // MeshModel* at +0x38
+constexpr uintptr_t kVtClientTrackComp            = 0x141457500ULL; // Subclass of ClientMeshComponent (+0x38)
+constexpr uintptr_t kVtClientWeaponComp           = 0x141457DD0ULL; // MeshModel* at +0xD8
+constexpr uintptr_t kVtClientDynamicModelEntity   = 0x141428EE0ULL; // MeshModel* at +0xA0
+constexpr uintptr_t kVtClientStaticModelEntity    = 0x141429250ULL; // MeshModel* at +0x830
+constexpr uintptr_t kVtClientBangerEntity         = 0x14144CE30ULL; // MeshModel* at +0x1B0
 
-// Callable native Frostbite helpers (verified in world_cam_re.md):
-constexpr uintptr_t kAddrEntityIteratorFirst      = 0x14021ACD0ULL; // void* (world, typeInfo) [rcx=world, rdx=ti]
+// Callable native Frostbite helpers (100% verified in world_cam_re.md):
+// CRITICAL ABI: EntityIterator::first takes (TypeInfo* rcx, EntityWorld* rdx)!
+//   0x14021ACD0: movsxd rax, dword [rdx+0x28]; add rax, 6; add rax, rax; mov rax, [rcx+rax*8]; ret
+constexpr uintptr_t kAddrEntityIteratorFirst      = 0x14021ACD0ULL; // void* (typeInfo, entityWorld)
 constexpr uintptr_t kAddrVemSetDirty              = 0x1406D2DA0ULL; // leaf: vem+0x2750 = 1
 constexpr uintptr_t kAddrTodGlobalPostQueryUpdate = 0x14077BD10ULL; // (updater, updateInfo*, query*)
+constexpr uintptr_t kAddrTodFindKeyframeIndices   = 0x140778900ULL; // (todEnt*, float hours, uint32* outPrev, uint32* outNext)
+constexpr uintptr_t kAddrTodLoadBundle            = 0x1407799C0ULL; // uint32_t (todEnt*, entry*)
+constexpr uintptr_t kAddrTodUnloadBundle          = 0x14077D9C0ULL; // void (todEnt*, entry*)
+constexpr uintptr_t kAddrTodCheckLoadedEntry      = 0x14077B7D0ULL; // void (todEnt*, entry*)
+constexpr uintptr_t kAddrTodOnBundleLoaded        = 0x14077B570ULL; // void (todEnt*, entry*)
+constexpr uintptr_t kAddrSyncTodGroupsAndWeather  = 0x14077E170ULL; // uint32_t (float todHours, uint32 stage)
 constexpr uintptr_t kAddrWeatherQueryPostUpdate   = 0x140A54840ULL; // (updater, updateInfo*, query*)
+constexpr uintptr_t kAddrClientFxUpdateWeather    = 0x140872A50ULL; // void (ClientFxComponent*)
 constexpr uintptr_t kAddrCacheDataCallListeners   = 0x140150CB0ULL; // (cacheData*, bool firstWrite)
 constexpr uintptr_t kAddrMeshModelRemoveFromRend  = 0x1402A6B30ULL; // (meshModel*)
 constexpr uintptr_t kAddrMeshModelAddToRend       = 0x14029CF80ULL; // (meshModel*)
@@ -78,16 +100,37 @@ constexpr uint32_t kEvHazardsOn2     = 0x7C714006U;
 constexpr uint32_t kEvHazardsOff1    = 0x0A8ED0A5U;
 constexpr uint32_t kEvHazardsOff2    = 0xB631FC7EU;
 
-// Inline hook targets (.pdata + 16-byte unpacked prologues verified in world_cam_re.md §5):
-constexpr uintptr_t kAddrDriverPostPhysSync    = 0x14086CA90ULL;
-constexpr uintptr_t kAddrDriverPostPhysSyncEnd = 0x14086CB99ULL;
+// Inline hook targets (.pdata + 16-byte unpacked prologues verified against NFS14.exe):
+constexpr uintptr_t kAddrTodEntityUpdate          = 0x14077DCF0ULL;
+constexpr uintptr_t kAddrTodEntityUpdateEnd       = 0x14077DD0AULL;
+constexpr uint8_t   kPrologueTodEntityUpdate[16]  = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x56, 0x48, 0x83,
+    0xEC, 0x40, 0x80, 0x79, 0x6C, 0x00, 0x48, 0x8B
+};
+
+constexpr uintptr_t kAddrTodEntityBlendVE         = 0x140775F50ULL;
+constexpr uintptr_t kAddrTodEntityBlendVEEnd      = 0x140775FADULL;
+constexpr uint8_t   kPrologueTodEntityBlendVE[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x4C, 0x8B,
+    0x89, 0xB8, 0x00, 0x00, 0x00, 0x8B, 0xC2, 0x4C
+};
+
+constexpr uintptr_t kAddrWeatherOnPropChanged     = 0x140A54B20ULL;
+constexpr uintptr_t kAddrWeatherOnPropChangedEnd  = 0x140A54C74ULL;
+constexpr uint8_t   kPrologueWeatherOnPropChanged[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x81,
+    0xEC, 0xA0, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xDA
+};
+
+constexpr uintptr_t kAddrDriverPostPhysSync       = 0x14086CA90ULL;
+constexpr uintptr_t kAddrDriverPostPhysSyncEnd    = 0x14086CB99ULL;
 constexpr uint8_t   kPrologueDriverPostPhysSync[16] = {
     0x40, 0x53, 0x48, 0x83, 0xEC, 0x60, 0x48, 0x8B,
     0xD9, 0x48, 0x8B, 0x0D, 0xB8, 0x95, 0x49, 0x01
 };
 
-constexpr uintptr_t kAddrLightPostPhysSync     = 0x1408215D0ULL;
-constexpr uintptr_t kAddrLightPostPhysSyncEnd  = 0x14082160DULL;
+constexpr uintptr_t kAddrLightPostPhysSync        = 0x1408215D0ULL;
+constexpr uintptr_t kAddrLightPostPhysSyncEnd     = 0x14082160DULL;
 constexpr uint8_t   kPrologueLightPostPhysSync[16] = {
     0x40, 0x55, 0x53, 0x57, 0x48, 0x8D, 0x6C, 0x24,
     0x80, 0x48, 0x81, 0xEC, 0x80, 0x01, 0x00, 0x00
@@ -96,17 +139,48 @@ constexpr uint8_t   kPrologueLightPostPhysSync[16] = {
 // Entity / component member offsets:
 constexpr size_t kOffEntityComponentCollection = 0x038ULL;
 constexpr size_t kOffTodGlobalCurrentTime      = 0x058ULL; // float (0..24)
-constexpr size_t kOffTodGlobalOverrideActive   = 0x05CULL; // u8
+constexpr size_t kOffTodGlobalOverrideActive   = 0x05CULL; // u8 (NEVER set to 1 — triggers buggy setOverrideTime!)
+
+// ClientTimeOfDayEntity offsets (0x1415231B0, size 0xE0):
+constexpr size_t kOffTodEntPendingLoad         = 0x04CULL; // u8
+constexpr size_t kOffTodEntPendingUnload       = 0x054ULL; // u8
+constexpr size_t kOffTodEntPriorityA           = 0x064ULL; // u32
+constexpr size_t kOffTodEntEnabled             = 0x06CULL; // u8
+constexpr size_t kOffTodEntCurrentTime         = 0x070ULL; // float
+constexpr size_t kOffTodEntLastTime            = 0x074ULL; // float
+constexpr size_t kOffTodEntOverrideFlag        = 0x078ULL; // u8
+constexpr size_t kOffTodEntVisibility          = 0x07CULL; // float
+constexpr size_t kOffTodEntPrevIdx             = 0x08CULL; // u32
+constexpr size_t kOffTodEntNextIdx             = 0x090ULL; // u32
+constexpr size_t kOffTodEntDirtyIndices        = 0x09DULL; // u8
+constexpr size_t kOffTodEntEntriesBegin        = 0x0B8ULL; // entry* (stride 0x50)
+constexpr size_t kOffTodEntEntriesEnd          = 0x0C0ULL; // entry*
+constexpr size_t kOffTodEntOutputTimeProp      = 0x0D8ULL; // CacheData*
+constexpr size_t kTodEntryStride               = 0x050ULL;
+constexpr size_t kOffTodEntryBundlePtr         = 0x008ULL; // BlueprintBundle* (deref'd by onBundleLoaded 0x14077B57A!)
+constexpr size_t kOffTodEntryEntityBus         = 0x010ULL; // non-null when bundle is resident in BBM
+constexpr size_t kOffTodEntryState             = 0x020ULL; // u32: 0=unloaded, 1=loading, 2=loaded
+constexpr size_t kOffTodEntryVeHandle          = 0x028ULL; // VisualEnvironment wrapper* ([+0x08]+0x80 = VE state)
+
+// WeatherGlobalEntity offsets (0x1415E5B60, size 0x68):
 constexpr size_t kOffWeatherRain               = 0x040ULL; // float
 constexpr size_t kOffWeatherSnow               = 0x044ULL; // float
 constexpr size_t kOffWeatherWetness            = 0x048ULL; // float
 constexpr size_t kOffWeatherPropRain           = 0x050ULL; // CacheData*
 constexpr size_t kOffWeatherPropSnow           = 0x058ULL; // CacheData*
 constexpr size_t kOffWeatherPropWetness        = 0x060ULL; // CacheData*
+
+// Driver / Mesh component offsets:
 constexpr size_t kOffDriverWeakEntitySlot      = 0x238ULL; // WeakPtr<Entity> slot ptr
-constexpr size_t kOffMeshCompCollection        = 0x008ULL; // ComponentCollection*
-constexpr size_t kOffMeshCompIndex             = 0x018ULL; // uint8 component index
-constexpr size_t kOffMeshCompModel             = 0x038ULL; // MeshModel*
+constexpr size_t kOffCompCollectionBackPtr     = 0x008ULL; // ComponentCollection*
+constexpr size_t kOffCompIndexInCollection     = 0x018ULL; // uint8 component index
+constexpr size_t kOffAntAnimMeshVecBegin       = 0x528ULL; // MeshModel** (ClientAntAnimatableComponent)
+constexpr size_t kOffAntAnimMeshVecEnd         = 0x530ULL; // MeshModel** (ClientAntAnimatableComponent)
+constexpr size_t kOffMeshCompModel             = 0x038ULL; // MeshModel* (ClientMeshComponent / ClientTrackComponent)
+constexpr size_t kOffWeaponCompModel           = 0x0D8ULL; // MeshModel* (ClientWeaponComponent)
+constexpr size_t kOffDynModelEntModel          = 0x0A0ULL; // MeshModel* (ClientDynamicModelEntity)
+constexpr size_t kOffStatModelEntModel         = 0x830ULL; // MeshModel* (ClientStaticModelEntity)
+constexpr size_t kOffBangerEntModel            = 0x1B0ULL; // MeshModel* (ClientBangerEntity)
 constexpr size_t kOffMeshModelRenderHandle     = 0x030ULL; // uint16 (0xFFFF == hidden)
 
 // ClientRaceLightComponent offsets (0x141541170, size 0x350):
@@ -132,9 +206,8 @@ constexpr size_t kOffAnimAeroBackingFloats     = 0x2C8ULL; // float[8]
 // ============================================================================
 
 struct TodSnapshot {
-    bool    valid = false;
-    float   currentTime = 12.0f;
-    uint8_t overrideActive = 0;
+    bool  valid = false;
+    float currentTime = 12.0f;
 };
 
 struct WeatherSnapshot {
@@ -167,14 +240,22 @@ struct AeroSnapshot {
 };
 
 struct HiddenMeshEntry {
-    void* meshComp = nullptr;
-    void* meshModel = nullptr;
+    void*     driverEntity = nullptr;
+    void*     ownerComp    = nullptr; // nullptr when owned directly by driverEntity
+    uintptr_t ownerVtable  = 0;
+    void*     meshModel    = nullptr;
+    uint8_t   isMeshComp   = 0;
 };
 
-static constexpr int kMaxHiddenDriverMeshes = 16;
+static constexpr int       kMaxHiddenDriverMeshes = 64;
+static constexpr int       kMaxTodRestoreFrames   = 240;
+static constexpr ULONGLONG kTodRestoreTimeoutMs   = 5000ULL;
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 
+ru::NoDestruct<SafetyHookInline> g_hookTodEntityUpdate{};
+ru::NoDestruct<SafetyHookInline> g_hookTodEntityBlendVE{};
+ru::NoDestruct<SafetyHookInline> g_hookWeatherOnPropChanged{};
 ru::NoDestruct<SafetyHookInline> g_hookDriverPostPhysSync{};
 ru::NoDestruct<SafetyHookInline> g_hookLightPostPhysSync{};
 
@@ -185,6 +266,20 @@ std::atomic<int>  g_worldActiveHookCalls{0};
 std::atomic<bool> g_showDriverDesired{true};
 std::atomic<bool> g_anyLightOverrideActive{false};
 std::atomic<uintptr_t> g_stagedLightCompAddr{0};
+
+// Atomic ToD / Weather hook control flags (lock-free read inside engine hooks):
+std::atomic<bool>      g_todOverrideActive{false};
+std::atomic<bool>      g_todRestoring{false};
+std::atomic<float>     g_todTargetHours{12.0f};
+std::atomic<int>       g_todRestoreFramesLeft{0};
+std::atomic<uintptr_t> g_todRestoreEntityAddr{0};
+std::atomic<ULONGLONG> g_todRestoreDeadlineMs{0};
+std::atomic<uintptr_t> g_todRepairEntityAddr{0};
+std::atomic<uint64_t>  g_todRepairTriedMask{0};
+std::atomic<bool>      g_weatherOverrideActive{false};
+std::atomic<bool>  g_loggedDriverHideOnce{false};
+std::atomic<bool>  g_loggedWeatherApplyOnce{false};
+std::atomic<bool>  g_loggedTodApplyOnce{false};
 
 // Protected by g_worldLock:
 TodSnapshot         g_todSnap{};
@@ -199,7 +294,6 @@ bool                g_lightsWereOverridden = false;
 bool                g_aeroWasOverridden = false;
 HiddenMeshEntry     g_hiddenDriverMeshes[kMaxHiddenDriverMeshes]{};
 int                 g_hiddenDriverMeshCount = 0;
-uintptr_t           g_hiddenDriverEntityAddr = 0;
 
 struct WorldHookCallGuard {
     WorldHookCallGuard() noexcept {
@@ -214,6 +308,21 @@ struct WorldHookCallGuard {
 
 constexpr bool IsPlausiblePtr(uintptr_t addr) noexcept {
     return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
+}
+
+float WrapTodHours(float hours) noexcept {
+    if (!std::isfinite(hours)) {
+        return 12.0f;
+    }
+    float wrapped = std::fmod(hours, 24.0f);
+    if (wrapped < 0.0f) {
+        wrapped += 24.0f;
+    }
+    // Keep strictly inside [0.0f, 24.0f) so wrap-around edge 24.0f doesn't fall out of bounds.
+    if (wrapped >= 23.999f) {
+        wrapped = 23.999f;
+    }
+    return wrapped;
 }
 
 bool VerifyFunctionPdataAndPrologue(
@@ -251,9 +360,15 @@ bool VerifyFunctionPdataAndPrologue(
 // SEH-Guarded Leaf Engine Helpers (Trivially Destructible Locals Only)
 // ============================================================================
 
-using FnEntityIteratorFirst    = void*(__fastcall*)(void* entityWorld, const void* typeInfo);
+using FnEntityIteratorFirst    = void*(__fastcall*)(const void* typeInfo, void* entityWorld);
 using FnVemSetDirty            = void(__fastcall*)(void* vem);
 using FnUpdaterPostQueryUpdate = void(__fastcall*)(void* updater, const fb::UpdateInfo* updateInfo, void* queryResult);
+using FnTodFindKeyframes       = void(__fastcall*)(void* todEnt, float hours, uint32_t* outPrev, uint32_t* outNext);
+using FnTodBlendVe             = void(__fastcall*)(void* todEnt, uint32_t prevIdx, uint32_t nextIdx);
+using FnTodLoadBundle          = uint32_t(__fastcall*)(void* todEnt, void* entry);
+using FnTodEntryVoid           = void(__fastcall*)(void* todEnt, void* entry);
+using FnSyncTodGroupsWeather   = uint32_t(__fastcall*)(float todHours, uint32_t stage);
+using FnClientFxUpdateWeather  = void(__fastcall*)(void* fxComp);
 using FnCacheDataCallListeners = void(__fastcall*)(void* cacheData, bool firstWrite);
 using FnMeshModelVoid          = void(__fastcall*)(void* meshModel);
 using FnMeshModelSetTransform  = void(__fastcall*)(void* meshModel, const fb::LinearTransform* tx, float interp);
@@ -274,6 +389,23 @@ void MarkVemDirtySeh() noexcept {
     }
 }
 
+void PublishFloatCacheData(void* cacheDataPtr, float val) noexcept {
+    auto* cachePtr = static_cast<uintptr_t*>(cacheDataPtr);
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(cachePtr))) {
+        return;
+    }
+    const uintptr_t raw = *cachePtr;
+    const uintptr_t valAddr = raw & ~3ULL;
+    if (!IsPlausiblePtr(valAddr)) {
+        return;
+    }
+    *cachePtr = raw | 3ULL;
+    *reinterpret_cast<float*>(valAddr) = val;
+    const bool firstWrite = ((~raw) & 1ULL) != 0;
+    auto callListeners = reinterpret_cast<FnCacheDataCallListeners>(kAddrCacheDataCallListeners);
+    callListeners(cachePtr, firstWrite);
+}
+
 uint8_t* FindTodGlobalTimeEntitySeh() noexcept {
     __try {
         // Fast path: iterate ClientTimeOfDayGlobalTimeEntityUpdater->m_instances (+0x18..+0x20).
@@ -291,15 +423,15 @@ uint8_t* FindTodGlobalTimeEntitySeh() noexcept {
                 }
             }
         }
-        // Fallback: EntityIterator::first(clientEntityWorld, TI::ClientTimeOfDayGlobalTimeEntity).
+        // Fallback: EntityIterator::first(TI::ClientTimeOfDayGlobalTimeEntity, clientEntityWorld).
         const uintptr_t world = *reinterpret_cast<const uintptr_t*>(kGlobalClientEntityWorldPtr);
         if (!IsPlausiblePtr(world)) {
             return nullptr;
         }
         auto iterFirst = reinterpret_cast<FnEntityIteratorFirst>(kAddrEntityIteratorFirst);
         void* node = iterFirst(
-            reinterpret_cast<void*>(world),
-            reinterpret_cast<const void*>(kTiClientTodGlobalTimeEntity));
+            reinterpret_cast<const void*>(kTiClientTodGlobalTimeEntity),
+            reinterpret_cast<void*>(world));
         if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(node)) ||
             reinterpret_cast<uintptr_t>(node) <= 0x48ULL) {
             return nullptr;
@@ -314,28 +446,59 @@ uint8_t* FindTodGlobalTimeEntitySeh() noexcept {
     }
 }
 
-uint8_t* FindWeatherGlobalEntitySeh() noexcept {
+uint8_t* FindFirstTodEntitySeh() noexcept {
     __try {
-        const uintptr_t world = *reinterpret_cast<const uintptr_t*>(kGlobalClientEntityWorldPtr);
-        if (!IsPlausiblePtr(world)) {
-            return nullptr;
-        }
-        auto iterFirst = reinterpret_cast<FnEntityIteratorFirst>(kAddrEntityIteratorFirst);
-        void* node = iterFirst(
-            reinterpret_cast<void*>(world),
-            reinterpret_cast<const void*>(kTiWeatherGlobalEntity));
-        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(node)) ||
-            reinterpret_cast<uintptr_t>(node) <= 0x30ULL) {
-            return nullptr;
-        }
-        auto* entity = static_cast<uint8_t*>(node) - 0x30;
-        if (*reinterpret_cast<const uintptr_t*>(entity) == kVtWeatherGlobalEntity) {
-            return entity;
+        const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalTodEntityUpdater);
+        if (IsPlausiblePtr(updater)) {
+            const auto* u8 = reinterpret_cast<const uint8_t*>(updater);
+            const auto* begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
+            const auto* end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
+            if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) &&
+                end > begin && (end - begin) <= 64) {
+                const ptrdiff_t n = end - begin;
+                for (ptrdiff_t i = 0; i < n; ++i) {
+                    auto* inst = static_cast<uint8_t*>(begin[i]);
+                    if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(inst)) &&
+                        *reinterpret_cast<const uintptr_t*>(inst) == kVtClientTodEntity &&
+                        inst[kOffTodEntEnabled] != 0) {
+                        return inst;
+                    }
+                }
+            }
         }
         return nullptr;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return nullptr;
     }
+}
+
+int CollectWeatherGlobalEntitiesSeh(uint8_t* outList[16]) noexcept {
+    int count = 0;
+    __try {
+        const uintptr_t world = *reinterpret_cast<const uintptr_t*>(kGlobalClientEntityWorldPtr);
+        if (!IsPlausiblePtr(world)) {
+            return 0;
+        }
+        auto iterFirst = reinterpret_cast<FnEntityIteratorFirst>(kAddrEntityIteratorFirst);
+        // Verified ABI: RCX = TypeInfo*, RDX = EntityWorld*
+        void* node = iterFirst(
+            reinterpret_cast<const void*>(kTiWeatherGlobalEntity),
+            reinterpret_cast<void*>(world));
+        int safety = 0;
+        while (IsPlausiblePtr(reinterpret_cast<uintptr_t>(node)) &&
+               reinterpret_cast<uintptr_t>(node) > 0x30ULL &&
+               count < 16 && safety < 64) {
+            ++safety;
+            void* nextNode = *reinterpret_cast<void* const*>(node);
+            auto* entity = static_cast<uint8_t*>(node) - 0x30;
+            if (*reinterpret_cast<const uintptr_t*>(entity) == kVtWeatherGlobalEntity) {
+                outList[count++] = entity;
+            }
+            node = nextNode;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return count;
 }
 
 void* FindComponentByVtableSeh(void* entity, uintptr_t expectedVtable) noexcept {
@@ -374,33 +537,83 @@ void* GetLocalPlayerVehicleSeh() noexcept {
     }
 }
 
-// --- Time of Day SEH helpers ---
+int CollectRaceVehiclesSeh(void* outCars[64]) noexcept {
+    int count = 0;
+    __try {
+        void* localCar = GetLocalPlayerVehicleSeh();
+        if (localCar != nullptr) {
+            outCars[count++] = localCar;
+        }
+        const uintptr_t gameWorld = *reinterpret_cast<const uintptr_t*>(kGlobalClientGameWorldPtr);
+        if (!IsPlausiblePtr(gameWorld)) {
+            return count;
+        }
+        auto iterFirst = reinterpret_cast<FnEntityIteratorFirst>(kAddrEntityIteratorFirst);
+        // Verified @ 0x140756EED..0x140756F75: TI::ClientRaceVehicleEntity, *0x141CF8F08, node - 0x40.
+        void* node = iterFirst(
+            reinterpret_cast<const void*>(kTiClientRaceVehicleEntity),
+            reinterpret_cast<void*>(gameWorld));
+        int safety = 0;
+        while (IsPlausiblePtr(reinterpret_cast<uintptr_t>(node)) &&
+               reinterpret_cast<uintptr_t>(node) > 0x40ULL &&
+               count < 64 && safety < 256) {
+            ++safety;
+            void* nextNode = *reinterpret_cast<void* const*>(node);
+            auto* car = static_cast<uint8_t*>(node) - 0x40;
+            if (*reinterpret_cast<const uintptr_t*>(car) == kVtClientRaceVehicleEntity &&
+                car != localCar) {
+                outCars[count++] = car;
+            }
+            node = nextNode;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return count;
+}
 
-bool ReadTodSeh(uint8_t* todGlobal, float* outTime, uint8_t* outOverride) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(todGlobal))) {
+// ============================================================================
+// Time of Day SEH Helpers (NaN-Safe Blend + Zero-Flicker Keyframe Manager)
+// ============================================================================
+
+bool ReadTodHoursSeh(float* outTime) noexcept {
+    if (outTime == nullptr) {
         return false;
     }
     __try {
-        float t = 12.0f;
-        std::memcpy(&t, todGlobal + kOffTodGlobalCurrentTime, sizeof(float));
-        if (!std::isfinite(t)) {
-            return false;
+        uint8_t* todGlobal = FindTodGlobalTimeEntitySeh();
+        if (todGlobal != nullptr) {
+            float t = 12.0f;
+            std::memcpy(&t, todGlobal + kOffTodGlobalCurrentTime, sizeof(float));
+            if (std::isfinite(t)) {
+                *outTime = WrapTodHours(t);
+                return true;
+            }
         }
-        if (outTime) *outTime = t;
-        if (outOverride) *outOverride = todGlobal[kOffTodGlobalOverrideActive];
-        return true;
+        uint8_t* todEnt = FindFirstTodEntitySeh();
+        if (todEnt != nullptr) {
+            float t = 12.0f;
+            std::memcpy(&t, todEnt + kOffTodEntCurrentTime, sizeof(float));
+            if (std::isfinite(t)) {
+                *outTime = WrapTodHours(t);
+                return true;
+            }
+        }
+        return false;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
 }
 
-void WriteAndPumpTodSeh(uint8_t* todGlobal, float hours, uint8_t overrideActive) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(todGlobal))) {
-        return;
-    }
+void WriteTodGlobalTimeOnlySeh(float hours) noexcept {
     __try {
+        uint8_t* todGlobal = FindTodGlobalTimeEntitySeh();
+        if (todGlobal == nullptr) {
+            return;
+        }
         std::memcpy(todGlobal + kOffTodGlobalCurrentTime, &hours, sizeof(float));
-        todGlobal[kOffTodGlobalOverrideActive] = overrideActive;
+        // CRITICAL: ALWAYS keep m_overrideActive (+0x5C) == 0 so Frostbite's broken
+        // ClientTimeOfDayEntity::setOverrideTime (0x14077D530) is NEVER invoked!
+        todGlobal[kOffTodGlobalOverrideActive] = 0u;
 
         const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalTodGlobalTimeUpdater);
         if (IsPlausiblePtr(updater)) {
@@ -414,7 +627,341 @@ void WriteAndPumpTodSeh(uint8_t* todGlobal, float hours, uint8_t overrideActive)
     }
 }
 
-// --- Weather SEH helpers ---
+bool FixOneTodVeEntryVisibility(uint8_t* begin, uint32_t idx, float entityVis, bool isPrev) noexcept {
+    uint8_t* entry = begin + static_cast<size_t>(idx) * kTodEntryStride;
+    auto* veWrapper = *reinterpret_cast<uint8_t* const*>(entry + kOffTodEntryVeHandle);
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(veWrapper))) {
+        return false;
+    }
+    auto* veObj = *reinterpret_cast<uint8_t* const*>(veWrapper + 0x08);
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(veObj))) {
+        return false;
+    }
+    uint8_t* veState = veObj + 0x80;
+    float vis = 0.0f;
+    std::memcpy(&vis, veState, sizeof(float));
+    if (!std::isfinite(vis) || vis < 0.0f || vis > 1.0f) {
+        // Continuous limit of 1 - (1 - entityVis) / (1 - nextVis):
+        // when entityVis == 1.0f, prevVis -> 1.0f; when entityVis < 1.0f, prevVis -> 0.0f.
+        const float fixedVis = isPrev
+            ? ((entityVis >= 0.9999f) ? 1.0f : 0.0f)
+            : (std::isfinite(vis) ? (std::clamp)(vis, 0.0f, 1.0f) : entityVis);
+        std::memcpy(veState, &fixedVis, sizeof(float));
+        return true;
+    }
+    return false;
+}
+
+// Fixes Frostbite's 0.0f / 0.0f = -NaN bug in ClientTimeOfDayEntity::blendVE (0x140775F50)
+// when m_currentTime == nextEntry.ActivateTime and m_visibility == 1.0f!
+void SanitizeTodBlendVeSeh(uint8_t* todEnt, uint32_t prevIdx, uint32_t nextIdx) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(todEnt))) {
+        return;
+    }
+    __try {
+        auto* begin = *reinterpret_cast<uint8_t* const*>(todEnt + kOffTodEntEntriesBegin);
+        auto* end   = *reinterpret_cast<uint8_t* const*>(todEnt + kOffTodEntEntriesEnd);
+        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) || end <= begin) {
+            return;
+        }
+        const size_t entryCount = static_cast<size_t>(end - begin) / kTodEntryStride;
+        if (prevIdx >= entryCount || nextIdx >= entryCount) {
+            return;
+        }
+
+        float entityVis = 1.0f;
+        std::memcpy(&entityVis, todEnt + kOffTodEntVisibility, sizeof(float));
+        if (!std::isfinite(entityVis)) {
+            entityVis = 1.0f;
+        }
+        entityVis = (std::clamp)(entityVis, 0.0f, 1.0f);
+
+        const bool fixedPrev = FixOneTodVeEntryVisibility(begin, prevIdx, entityVis, true);
+        const bool fixedNext = FixOneTodVeEntryVisibility(begin, nextIdx, entityVis, false);
+        if (fixedPrev || fixedNext) {
+            MarkVemDirtySeh();
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void CallOriginalTodBlendVe(uint8_t* todEnt, uint32_t prevIdx, uint32_t nextIdx) noexcept {
+    FnTodBlendVe fn = static_cast<bool>(*g_hookTodEntityBlendVE)
+        ? g_hookTodEntityBlendVE->original<FnTodBlendVe>()
+        : reinterpret_cast<FnTodBlendVe>(kAddrTodEntityBlendVE);
+    if (fn != nullptr) {
+        fn(todEnt, prevIdx, nextIdx);
+    }
+}
+
+void DisableTodEntryVe(uint8_t* todEnt, uint8_t* entry) noexcept {
+    auto* veWrapper = *reinterpret_cast<uint8_t* const*>(entry + kOffTodEntryVeHandle);
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(veWrapper))) {
+        return;
+    }
+    auto* veObj = *reinterpret_cast<uint8_t* const*>(veWrapper + 0x08);
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(veObj))) {
+        return;
+    }
+    uint8_t* veState = veObj + 0x80;
+    const float zero = 0.0f;
+    const uint32_t prioA = *reinterpret_cast<const uint32_t*>(todEnt + kOffTodEntPriorityA);
+    std::memcpy(veState + 0x00, &zero, sizeof(float));
+    *reinterpret_cast<uint32_t*>(veState + 0x04) = prioA;
+    veState[0x09] = 1u; // excluded
+    std::memcpy(veState + 0x20, &zero, sizeof(float));
+    MarkVemDirtySeh();
+}
+
+bool IsTodEntityAliveInUpdaterSeh(uintptr_t entityAddr) noexcept {
+    if (!IsPlausiblePtr(entityAddr)) {
+        return false;
+    }
+    __try {
+        const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalTodEntityUpdater);
+        if (!IsPlausiblePtr(updater)) {
+            return false;
+        }
+        const auto* u8 = reinterpret_cast<const uint8_t*>(updater);
+        const auto* begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
+        const auto* end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
+        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) ||
+            end <= begin || (end - begin) > 64) {
+            return false;
+        }
+        for (auto* it = begin; it < end; ++it) {
+            if (reinterpret_cast<uintptr_t>(*it) == entityAddr) {
+                return true;
+            }
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void TryRepairResidentTodEntry(uint8_t* todEnt, uint8_t* entry, size_t entryIdx) noexcept {
+    if (entryIdx >= 64) {
+        return;
+    }
+    const uintptr_t bundlePtr = *reinterpret_cast<const uintptr_t*>(entry + kOffTodEntryBundlePtr);
+    const uintptr_t busPtr    = *reinterpret_cast<const uintptr_t*>(entry + kOffTodEntryEntityBus);
+    void* ve = *reinterpret_cast<void* const*>(entry + kOffTodEntryVeHandle);
+    // CRITICAL: onBundleLoaded (0x14077B570) unconditionally dereferences [entry+0x08]->+0x80!
+    if (!IsPlausiblePtr(bundlePtr) || !IsPlausiblePtr(busPtr) || ve != nullptr) {
+        return;
+    }
+    const uintptr_t entAddr = reinterpret_cast<uintptr_t>(todEnt);
+    if (g_todRepairEntityAddr.load(std::memory_order_acquire) != entAddr) {
+        g_todRepairEntityAddr.store(entAddr, std::memory_order_release);
+        g_todRepairTriedMask.store(0ULL, std::memory_order_release);
+    }
+    const uint64_t bit = 1ULL << entryIdx;
+    if ((g_todRepairTriedMask.fetch_or(bit, std::memory_order_acq_rel) & bit) != 0ULL) {
+        // Already invoked onBundleLoaded once for this load cycle; never spin-call every frame
+        // if createVEFromBundle (0x140777700) early-returned leaving ve == nullptr.
+        return;
+    }
+    auto onBundleLoaded = reinterpret_cast<FnTodEntryVoid>(kAddrTodOnBundleLoaded);
+    onBundleLoaded(todEnt, entry);
+}
+
+void ClearTodRepairBit(size_t entryIdx) noexcept {
+    if (entryIdx < 64) {
+        g_todRepairTriedMask.fetch_and(~(1ULL << entryIdx), std::memory_order_acq_rel);
+    }
+}
+
+void EnsureTodEntryLoadingOrReady(uint8_t* todEnt, uint8_t* entry, size_t entryIdx) noexcept {
+    auto checkLoadedEntry = reinterpret_cast<FnTodEntryVoid>(kAddrTodCheckLoadedEntry);
+    auto loadBundle       = reinterpret_cast<FnTodLoadBundle>(kAddrTodLoadBundle);
+
+    const uint32_t state = *reinterpret_cast<const uint32_t*>(entry + kOffTodEntryState);
+    void* ve = *reinterpret_cast<void* const*>(entry + kOffTodEntryVeHandle);
+
+    if (ve != nullptr && state == 2u) {
+        return;
+    }
+    if (state == 1u) {
+        checkLoadedEntry(todEnt, entry);
+    }
+    // CRITICAL FIX FOR FROSTBITE'S loadBundle BUG (0x140779A8A):
+    // If a bundle is already resident in BlueprintBundleManager (bundle != nullptr && bus != nullptr)
+    // but its VisualEnvironment entity was never created (ve == nullptr),
+    // call ClientTimeOfDayEntity::onBundleLoaded (0x14077B570) at most once for this load cycle.
+    TryRepairResidentTodEntry(todEnt, entry, entryIdx);
+    if (*reinterpret_cast<void* const*>(entry + kOffTodEntryVeHandle) != nullptr) {
+        return;
+    }
+    if (*reinterpret_cast<const uint32_t*>(entry + kOffTodEntryState) == 0u) {
+        ClearTodRepairBit(entryIdx);
+        (void)loadBundle(todEnt, entry);
+        TryRepairResidentTodEntry(todEnt, entry, entryIdx);
+    }
+}
+
+void CleanupStrayLoadingTodBundlesSeh(uint8_t* todEnt) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(todEnt))) {
+        return;
+    }
+    __try {
+        if (*reinterpret_cast<const uintptr_t*>(todEnt) != kVtClientTodEntity) {
+            return;
+        }
+        auto* begin = *reinterpret_cast<uint8_t* const*>(todEnt + kOffTodEntEntriesBegin);
+        auto* end   = *reinterpret_cast<uint8_t* const*>(todEnt + kOffTodEntEntriesEnd);
+        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) || end <= begin) {
+            return;
+        }
+        const size_t entryCount = static_cast<size_t>(end - begin) / kTodEntryStride;
+        if (entryCount < 2 || entryCount > 64) {
+            return;
+        }
+        const uint32_t curPrev = *reinterpret_cast<const uint32_t*>(todEnt + kOffTodEntPrevIdx);
+        const uint32_t curNext = *reinterpret_cast<const uint32_t*>(todEnt + kOffTodEntNextIdx);
+        auto unloadBundle = reinterpret_cast<FnTodEntryVoid>(kAddrTodUnloadBundle);
+        for (size_t i = 0; i < entryCount; ++i) {
+            if (i == curPrev || i == curNext) {
+                continue;
+            }
+            uint8_t* entry = begin + i * kTodEntryStride;
+            const uint32_t st = *reinterpret_cast<const uint32_t*>(entry + kOffTodEntryState);
+            if (st == 1u) {
+                ClearTodRepairBit(i);
+                unloadBundle(todEnt, entry);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Cleanly scrubs or restores a ClientTimeOfDayEntity without ever invoking Frostbite's
+// broken setOverrideTime (0x14077D530).
+// Returns: -1 = disabled/invalid (ignored), 0 = still streaming target bundles, 1 = target active!
+int RunCleanTodControllerSeh(uint8_t* todEnt, float targetHours) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(todEnt))) {
+        return -1;
+    }
+    __try {
+        if (*reinterpret_cast<const uintptr_t*>(todEnt) != kVtClientTodEntity) {
+            return -1;
+        }
+        if (todEnt[kOffTodEntEnabled] == 0) {
+            return -1;
+        }
+        auto* begin = *reinterpret_cast<uint8_t* const*>(todEnt + kOffTodEntEntriesBegin);
+        auto* end   = *reinterpret_cast<uint8_t* const*>(todEnt + kOffTodEntEntriesEnd);
+        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) || end <= begin) {
+            return -1;
+        }
+        const size_t entryCount = static_cast<size_t>(end - begin) / kTodEntryStride;
+        if (entryCount < 2 || entryCount > 64) {
+            return -1;
+        }
+
+        const float clampedTarget = WrapTodHours(targetHours);
+
+        // 1. Poll any in-flight loading bundles and safely repair resident-but-missing-VE entries once.
+        auto checkLoadedEntry = reinterpret_cast<FnTodEntryVoid>(kAddrTodCheckLoadedEntry);
+        for (size_t i = 0; i < entryCount; ++i) {
+            uint8_t* entry = begin + i * kTodEntryStride;
+            if (*reinterpret_cast<const uint32_t*>(entry + kOffTodEntryState) == 1u) {
+                checkLoadedEntry(todEnt, entry);
+            }
+            TryRepairResidentTodEntry(todEnt, entry, i);
+        }
+
+        // 2. Find the exact bracketing keyframe indices for clampedTarget.
+        uint32_t wantPrev = 0;
+        uint32_t wantNext = 1;
+        auto findKeyframes = reinterpret_cast<FnTodFindKeyframes>(kAddrTodFindKeyframeIndices);
+        findKeyframes(todEnt, clampedTarget, &wantPrev, &wantNext);
+        if (wantPrev >= entryCount || wantNext >= entryCount) {
+            return -1;
+        }
+
+        // 3. Ensure both target keyframes are loaded (or loading).
+        uint8_t* wantPrevEntry = begin + static_cast<size_t>(wantPrev) * kTodEntryStride;
+        uint8_t* wantNextEntry = begin + static_cast<size_t>(wantNext) * kTodEntryStride;
+        EnsureTodEntryLoadingOrReady(todEnt, wantPrevEntry, wantPrev);
+        if (wantNext != wantPrev) {
+            EnsureTodEntryLoadingOrReady(todEnt, wantNextEntry, wantNext);
+        }
+
+        const bool wantReady =
+            (*reinterpret_cast<void* const*>(wantPrevEntry + kOffTodEntryVeHandle) != nullptr) &&
+            (*reinterpret_cast<void* const*>(wantNextEntry + kOffTodEntryVeHandle) != nullptr);
+
+        if (wantReady) {
+            // 4a. Unload any OTHER keyframe bundles once the new pair is 100% ready (zero black frames!).
+            auto unloadBundle = reinterpret_cast<FnTodEntryVoid>(kAddrTodUnloadBundle);
+            for (size_t i = 0; i < entryCount; ++i) {
+                if (i == wantPrev || i == wantNext) {
+                    continue;
+                }
+                uint8_t* entry = begin + i * kTodEntryStride;
+                const bool hasVe  = (*reinterpret_cast<void* const*>(entry + kOffTodEntryVeHandle) != nullptr);
+                const bool hasBus = (*reinterpret_cast<void* const*>(entry + kOffTodEntryEntityBus) != nullptr);
+                const uint32_t st = *reinterpret_cast<const uint32_t*>(entry + kOffTodEntryState);
+                if (hasVe) {
+                    DisableTodEntryVe(todEnt, entry);
+                }
+                if (hasVe || hasBus || st != 0u) {
+                    ClearTodRepairBit(i);
+                    unloadBundle(todEnt, entry);
+                }
+            }
+
+            // 4b. Commit clean indices & time and publish schematic output.
+            *reinterpret_cast<uint32_t*>(todEnt + kOffTodEntPrevIdx) = wantPrev;
+            *reinterpret_cast<uint32_t*>(todEnt + kOffTodEntNextIdx) = wantNext;
+            std::memcpy(todEnt + kOffTodEntCurrentTime, &clampedTarget, sizeof(float));
+            std::memcpy(todEnt + kOffTodEntLastTime,    &clampedTarget, sizeof(float));
+            todEnt[kOffTodEntPendingLoad]   = 0u;
+            todEnt[kOffTodEntPendingUnload] = 0u;
+            todEnt[kOffTodEntOverrideFlag]  = 0u;
+            todEnt[kOffTodEntDirtyIndices]  = 0u;
+
+            void* outProp = *reinterpret_cast<void* const*>(todEnt + kOffTodEntOutputTimeProp);
+            if (outProp != nullptr) {
+                PublishFloatCacheData(outProp, clampedTarget);
+            }
+
+            // Sync ClientTimeOfDayGlobalTimeEntity time while keeping m_overrideActive == 0.
+            uint8_t* todGlobal = FindTodGlobalTimeEntitySeh();
+            if (todGlobal != nullptr) {
+                std::memcpy(todGlobal + kOffTodGlobalCurrentTime, &clampedTarget, sizeof(float));
+                todGlobal[kOffTodGlobalOverrideActive] = 0u;
+            }
+
+            // Call original blendVE + our NaN sanitizer.
+            CallOriginalTodBlendVe(todEnt, wantPrev, wantNext);
+            SanitizeTodBlendVeSeh(todEnt, wantPrev, wantNext);
+            return 1;
+        }
+
+        // 4c. Target bundles are still streaming asynchronously from disk:
+        // KEEP the currently active loaded pair visible so there is ZERO pitch-black frame!
+        const uint32_t curPrev = *reinterpret_cast<const uint32_t*>(todEnt + kOffTodEntPrevIdx);
+        const uint32_t curNext = *reinterpret_cast<const uint32_t*>(todEnt + kOffTodEntNextIdx);
+        if (curPrev < entryCount && curNext < entryCount) {
+            uint8_t* curPrevEntry = begin + static_cast<size_t>(curPrev) * kTodEntryStride;
+            uint8_t* curNextEntry = begin + static_cast<size_t>(curNext) * kTodEntryStride;
+            if (*reinterpret_cast<void* const*>(curPrevEntry + kOffTodEntryVeHandle) != nullptr &&
+                *reinterpret_cast<void* const*>(curNextEntry + kOffTodEntryVeHandle) != nullptr) {
+                CallOriginalTodBlendVe(todEnt, curPrev, curNext);
+                SanitizeTodBlendVeSeh(todEnt, curPrev, curNext);
+            }
+        }
+        return 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+// ============================================================================
+// Weather & Wet Roads SEH Helpers
+// ============================================================================
 
 bool ReadWeatherSeh(uint8_t* weatherEnt, float* outRain, float* outSnow, float* outWetness) noexcept {
     if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(weatherEnt))) {
@@ -437,36 +984,25 @@ bool ReadWeatherSeh(uint8_t* weatherEnt, float* outRain, float* outSnow, float* 
     }
 }
 
-void PublishWeatherFloatProp(uint8_t* weatherEnt, size_t propOffset, float val) noexcept {
-    auto* cachePtr = *reinterpret_cast<uintptr_t* const*>(weatherEnt + propOffset);
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(cachePtr))) {
-        return;
-    }
-    const uintptr_t raw = *cachePtr;
-    const uintptr_t valAddr = raw & ~3ULL;
-    if (!IsPlausiblePtr(valAddr)) {
-        return;
-    }
-    *cachePtr = raw | 3ULL;
-    *reinterpret_cast<float*>(valAddr) = val;
-    const bool firstWrite = ((~raw) & 1ULL) != 0;
-    auto callListeners = reinterpret_cast<FnCacheDataCallListeners>(kAddrCacheDataCallListeners);
-    callListeners(cachePtr, firstWrite);
-}
-
-void WriteAndPumpWeatherSeh(uint8_t* weatherEnt, float rain, float snow, float wetness) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(weatherEnt))) {
-        return;
+int WriteAndPumpAllWeatherSeh(float rain, float snow, float wetness, float currentTodHours) noexcept {
+    uint8_t* list[16]{};
+    const int count = CollectWeatherGlobalEntitiesSeh(list);
+    if (count <= 0) {
+        return 0;
     }
     __try {
-        std::memcpy(weatherEnt + kOffWeatherRain,    &rain,    sizeof(float));
-        std::memcpy(weatherEnt + kOffWeatherSnow,    &snow,    sizeof(float));
-        std::memcpy(weatherEnt + kOffWeatherWetness, &wetness, sizeof(float));
+        for (int i = 0; i < count; ++i) {
+            uint8_t* weatherEnt = list[i];
+            std::memcpy(weatherEnt + kOffWeatherRain,    &rain,    sizeof(float));
+            std::memcpy(weatherEnt + kOffWeatherSnow,    &snow,    sizeof(float));
+            std::memcpy(weatherEnt + kOffWeatherWetness, &wetness, sizeof(float));
 
-        PublishWeatherFloatProp(weatherEnt, kOffWeatherPropRain,    rain);
-        PublishWeatherFloatProp(weatherEnt, kOffWeatherPropSnow,    snow);
-        PublishWeatherFloatProp(weatherEnt, kOffWeatherPropWetness, wetness);
+            PublishFloatCacheData(*reinterpret_cast<void* const*>(weatherEnt + kOffWeatherPropRain),    rain);
+            PublishFloatCacheData(*reinterpret_cast<void* const*>(weatherEnt + kOffWeatherPropSnow),    snow);
+            PublishFloatCacheData(*reinterpret_cast<void* const*>(weatherEnt + kOffWeatherPropWetness), wetness);
+        }
 
+        // 1. Pump WeatherQueryEntityUpdater (Pass 0) so WeatherQueryEntity schematic outputs refresh immediately while paused.
         const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalWeatherQueryUpdater);
         if (IsPlausiblePtr(updater)) {
             fb::UpdateInfo ui{};
@@ -475,67 +1011,19 @@ void WriteAndPumpWeatherSeh(uint8_t* weatherEnt, float rain, float snow, float w
             auto pump = reinterpret_cast<FnUpdaterPostQueryUpdate>(kAddrWeatherQueryPostUpdate);
             pump(reinterpret_cast<void*>(updater), &ui, nullptr);
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-}
 
-// --- Driver Visibility SEH helpers ---
+        // 2. Immediately run Stage 3 of syncTimeOfDayGroupsAndWeather (0x14077E170) to start/stop
+        //    TimeAndWeatherControllable EffectEntity emitters (rain/snow effects) on this very frame!
+        auto syncWeatherFx = reinterpret_cast<FnSyncTodGroupsWeather>(kAddrSyncTodGroupsAndWeather);
+        (void)syncWeatherFx(WrapTodHours(currentTodHours), 3u);
 
-void* GetDriverEntityFromCarSeh(void* car) noexcept {
-    void* driverComp = FindComponentByVtableSeh(car, kVtClientAnimatedDriverComp);
-    if (driverComp == nullptr) {
-        return nullptr;
-    }
-    __try {
-        const uintptr_t weakSlot = *reinterpret_cast<const uintptr_t*>(
-            static_cast<const uint8_t*>(driverComp) + kOffDriverWeakEntitySlot);
-        if (!IsPlausiblePtr(weakSlot)) {
-            return nullptr;
-        }
-        const uintptr_t weakToken = *reinterpret_cast<const uintptr_t*>(weakSlot);
-        if (weakToken < 8ULL || !IsPlausiblePtr(weakToken - 8ULL)) {
-            return nullptr;
-        }
-        return reinterpret_cast<void*>(weakToken - 8ULL);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
-}
-
-int HideDriverMeshesSeh(void* driverEntity, HiddenMeshEntry outEntries[kMaxHiddenDriverMeshes]) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(driverEntity))) {
-        return 0;
-    }
-    int count = 0;
-    __try {
-        auto* col = *reinterpret_cast<uint8_t* const*>(
-            static_cast<const uint8_t*>(driverEntity) + kOffEntityComponentCollection);
-        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(col))) {
-            return 0;
-        }
-        const uint8_t compCount = col[0x08];
-        auto removeFromRenderer = reinterpret_cast<FnMeshModelVoid>(kAddrMeshModelRemoveFromRend);
-        for (uint8_t i = 0; i < compCount && count < kMaxHiddenDriverMeshes; ++i) {
-            const uint8_t* entry = col + 0x10 + static_cast<size_t>(i) * 0x10;
-            void* comp = *reinterpret_cast<void* const*>(entry + 0x08);
-            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(comp))) {
-                continue;
-            }
-            if (*reinterpret_cast<const uintptr_t*>(comp) != kVtClientMeshComp) {
-                continue;
-            }
-            void* meshModel = *reinterpret_cast<void* const*>(
-                static_cast<const uint8_t*>(comp) + kOffMeshCompModel);
-            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(meshModel))) {
-                continue;
-            }
-            const uint16_t handle = *reinterpret_cast<const uint16_t*>(
-                static_cast<const uint8_t*>(meshModel) + kOffMeshModelRenderHandle);
-            if (handle != 0xFFFFu) {
-                removeFromRenderer(meshModel);
-                outEntries[count].meshComp  = comp;
-                outEntries[count].meshModel = meshModel;
-                ++count;
+        // 3. Refresh local player vehicle ClientFxComponent rain/snow parameters immediately while paused.
+        void* car = GetLocalPlayerVehicleSeh();
+        if (car != nullptr) {
+            void* fxComp = FindComponentByVtableSeh(car, kVtClientFxComp);
+            if (fxComp != nullptr) {
+                auto updateCarWeatherFx = reinterpret_cast<FnClientFxUpdateWeather>(kAddrClientFxUpdateWeather);
+                updateCarWeatherFx(fxComp);
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -543,75 +1031,306 @@ int HideDriverMeshesSeh(void* driverEntity, HiddenMeshEntry outEntries[kMaxHidde
     return count;
 }
 
-void RestoreDriverMeshesSeh(
-    void* currentDriverEntity,
-    const HiddenMeshEntry entries[kMaxHiddenDriverMeshes],
-    int count) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(currentDriverEntity)) || count <= 0) {
+// ============================================================================
+// Driver Visibility SEH Helpers (ClientAntAnimatableComponent + ClientMeshComponent)
+// ============================================================================
+
+const fb::LinearTransform* ComputeComponentWorldTransform(void* comp) noexcept {
+    auto* compBytes = static_cast<uint8_t*>(comp);
+    auto* col = *reinterpret_cast<uint8_t* const*>(compBytes + kOffCompCollectionBackPtr);
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(col))) {
+        return nullptr;
+    }
+    const uint8_t compIdx        = compBytes[kOffCompIndexInCollection];
+    const uint32_t packed        = *reinterpret_cast<const uint32_t*>(col + static_cast<size_t>(compIdx) * 16u + 0x14u);
+    const uint8_t txIdx          = static_cast<uint8_t>(packed >> 18);
+    const uint8_t offsetCount    = col[0x09];
+    const uint8_t transformCount = col[0x0A];
+    const size_t qwordOff16 = (txIdx != 0xFFu)
+        ? (static_cast<size_t>(offsetCount) + 5u + (static_cast<size_t>(transformCount) + txIdx) * 4u)
+        : (static_cast<size_t>(transformCount) * 4u + 1u + static_cast<size_t>(offsetCount));
+    return reinterpret_cast<const fb::LinearTransform*>(col + (qwordOff16 << 4));
+}
+
+const fb::LinearTransform* ComputeEntityRootWorldTransform(void* entity) noexcept {
+    auto* col = *reinterpret_cast<uint8_t* const*>(
+        static_cast<const uint8_t*>(entity) + kOffEntityComponentCollection);
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(col))) {
+        return nullptr;
+    }
+    const uint8_t offsetCount    = col[0x09];
+    const uint8_t transformCount = col[0x0A];
+    const size_t qwordOff16      = static_cast<size_t>(transformCount) * 4u + 1u + static_cast<size_t>(offsetCount);
+    return reinterpret_cast<const fb::LinearTransform*>(col + (qwordOff16 << 4));
+}
+
+int CollectDriverEntitiesFromAllCarsSeh(void* outDrivers[32]) noexcept {
+    void* cars[64]{};
+    const int carCount = CollectRaceVehiclesSeh(cars);
+    int driverCount = 0;
+
+    __try {
+        for (int ci = 0; ci < carCount && driverCount < 32; ++ci) {
+            auto* car = static_cast<uint8_t*>(cars[ci]);
+            auto* col = *reinterpret_cast<uint8_t* const*>(car + kOffEntityComponentCollection);
+            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(col))) {
+                continue;
+            }
+            const uint8_t compCount = col[0x08];
+            for (uint8_t i = 0; i < compCount && driverCount < 32; ++i) {
+                void* comp = *reinterpret_cast<void* const*>(col + 0x10 + static_cast<size_t>(i) * 0x10 + 0x08);
+                if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(comp))) {
+                    continue;
+                }
+                if (*reinterpret_cast<const uintptr_t*>(comp) != kVtClientAnimatedDriverComp) {
+                    continue;
+                }
+                const uintptr_t weakSlot = *reinterpret_cast<const uintptr_t*>(
+                    static_cast<const uint8_t*>(comp) + kOffDriverWeakEntitySlot);
+                if (!IsPlausiblePtr(weakSlot)) {
+                    continue;
+                }
+                const uintptr_t weakToken = *reinterpret_cast<const uintptr_t*>(weakSlot);
+                if (weakToken < 8ULL || !IsPlausiblePtr(weakToken - 8ULL)) {
+                    continue;
+                }
+                void* driverEnt = reinterpret_cast<void*>(weakToken - 8ULL);
+                bool duplicate = false;
+                for (int d = 0; d < driverCount; ++d) {
+                    if (outDrivers[d] == driverEnt) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (!duplicate) {
+                    outDrivers[driverCount++] = driverEnt;
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return driverCount;
+}
+
+void TryHideSingleMeshModel(
+    void* driverEntity,
+    void* ownerComp,
+    uintptr_t ownerVtable,
+    void* meshModel,
+    uint8_t isMeshComp,
+    HiddenMeshEntry outEntries[kMaxHiddenDriverMeshes],
+    int* ioCount) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(meshModel)) || *ioCount >= kMaxHiddenDriverMeshes) {
         return;
     }
+    const uint16_t handle = *reinterpret_cast<const uint16_t*>(
+        static_cast<const uint8_t*>(meshModel) + kOffMeshModelRenderHandle);
+    if (handle == 0xFFFFu) {
+        return;
+    }
+    auto removeFromRenderer = reinterpret_cast<FnMeshModelVoid>(kAddrMeshModelRemoveFromRend);
+    removeFromRenderer(meshModel);
+
+    HiddenMeshEntry& e = outEntries[(*ioCount)++];
+    e.driverEntity = driverEntity;
+    e.ownerComp    = ownerComp;
+    e.ownerVtable  = ownerVtable;
+    e.meshModel    = meshModel;
+    e.isMeshComp   = isMeshComp;
+}
+
+int HideAllDriverMeshesSeh(
+    HiddenMeshEntry outEntries[kMaxHiddenDriverMeshes],
+    uintptr_t* outFirstDriverVt,
+    int* outDriverCount) noexcept {
+    void* drivers[32]{};
+    const int driverCount = CollectDriverEntitiesFromAllCarsSeh(drivers);
+    if (outDriverCount) {
+        *outDriverCount = driverCount;
+    }
+    if (outFirstDriverVt) {
+        *outFirstDriverVt = 0;
+    }
+
+    int hiddenCount = 0;
+    __try {
+        for (int di = 0; di < driverCount && hiddenCount < kMaxHiddenDriverMeshes; ++di) {
+            auto* driverEnt = static_cast<uint8_t*>(drivers[di]);
+            const uintptr_t entVt = *reinterpret_cast<const uintptr_t*>(driverEnt);
+            if (di == 0 && outFirstDriverVt) {
+                *outFirstDriverVt = entVt;
+            }
+
+            // 1. Check direct entity-owned MeshModels (ClientDynamicModelEntity / StaticModel / Banger).
+            if (entVt == kVtClientDynamicModelEntity) {
+                void* mm = *reinterpret_cast<void* const*>(driverEnt + kOffDynModelEntModel);
+                TryHideSingleMeshModel(driverEnt, nullptr, entVt, mm, 0u, outEntries, &hiddenCount);
+            } else if (entVt == kVtClientStaticModelEntity) {
+                void* mm = *reinterpret_cast<void* const*>(driverEnt + kOffStatModelEntModel);
+                TryHideSingleMeshModel(driverEnt, nullptr, entVt, mm, 0u, outEntries, &hiddenCount);
+            } else if (entVt == kVtClientBangerEntity) {
+                void* mm = *reinterpret_cast<void* const*>(driverEnt + kOffBangerEntModel);
+                TryHideSingleMeshModel(driverEnt, nullptr, entVt, mm, 0u, outEntries, &hiddenCount);
+            }
+
+            // 2. Walk driverEntity->ComponentCollection for ALL mesh-bearing components!
+            auto* col = *reinterpret_cast<uint8_t* const*>(driverEnt + kOffEntityComponentCollection);
+            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(col))) {
+                continue;
+            }
+            const uint8_t compCount = col[0x08];
+            for (uint8_t i = 0; i < compCount && hiddenCount < kMaxHiddenDriverMeshes; ++i) {
+                void* comp = *reinterpret_cast<void* const*>(col + 0x10 + static_cast<size_t>(i) * 0x10 + 0x08);
+                if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(comp))) {
+                    continue;
+                }
+                const uintptr_t compVt = *reinterpret_cast<const uintptr_t*>(comp);
+                auto* compBytes = static_cast<uint8_t*>(comp);
+
+                if (compVt == kVtClientAntAnimatableComp) {
+                    // PRIMARY DRIVER MESH HOLDER: std::vector<MeshModel*> at [+0x528 .. +0x530]!
+                    auto* vecBegin = *reinterpret_cast<void* const* const*>(compBytes + kOffAntAnimMeshVecBegin);
+                    auto* vecEnd   = *reinterpret_cast<void* const* const*>(compBytes + kOffAntAnimMeshVecEnd);
+                    if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(vecBegin)) &&
+                        vecEnd > vecBegin && (vecEnd - vecBegin) <= 32) {
+                        const ptrdiff_t meshCount = vecEnd - vecBegin;
+                        for (ptrdiff_t m = 0; m < meshCount && hiddenCount < kMaxHiddenDriverMeshes; ++m) {
+                            TryHideSingleMeshModel(
+                                driverEnt, comp, compVt, vecBegin[m], 0u, outEntries, &hiddenCount);
+                        }
+                    }
+                } else if (compVt == kVtClientMeshComp || compVt == kVtClientTrackComp) {
+                    void* mm = *reinterpret_cast<void* const*>(compBytes + kOffMeshCompModel);
+                    TryHideSingleMeshModel(driverEnt, comp, compVt, mm, 1u, outEntries, &hiddenCount);
+                } else if (compVt == kVtClientWeaponComp) {
+                    void* mm = *reinterpret_cast<void* const*>(compBytes + kOffWeaponCompModel);
+                    TryHideSingleMeshModel(driverEnt, comp, compVt, mm, 0u, outEntries, &hiddenCount);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return hiddenCount;
+}
+
+bool VerifyHiddenEntryStillOwned(
+    const HiddenMeshEntry& entry,
+    void* const liveDrivers[32],
+    int liveDriverCount) noexcept {
+    bool driverAlive = false;
+    for (int d = 0; d < liveDriverCount; ++d) {
+        if (liveDrivers[d] == entry.driverEntity) {
+            driverAlive = true;
+            break;
+        }
+    }
+    if (!driverAlive || !IsPlausiblePtr(reinterpret_cast<uintptr_t>(entry.driverEntity)) ||
+        !IsPlausiblePtr(reinterpret_cast<uintptr_t>(entry.meshModel))) {
+        return false;
+    }
+
+    auto* driverEnt = static_cast<uint8_t*>(entry.driverEntity);
+    if (entry.ownerComp == nullptr) {
+        const uintptr_t entVt = *reinterpret_cast<const uintptr_t*>(driverEnt);
+        if (entVt != entry.ownerVtable) {
+            return false;
+        }
+        if (entVt == kVtClientDynamicModelEntity) {
+            return *reinterpret_cast<void* const*>(driverEnt + kOffDynModelEntModel) == entry.meshModel;
+        }
+        if (entVt == kVtClientStaticModelEntity) {
+            return *reinterpret_cast<void* const*>(driverEnt + kOffStatModelEntModel) == entry.meshModel;
+        }
+        if (entVt == kVtClientBangerEntity) {
+            return *reinterpret_cast<void* const*>(driverEnt + kOffBangerEntModel) == entry.meshModel;
+        }
+        return false;
+    }
+
+    auto* col = *reinterpret_cast<uint8_t* const*>(driverEnt + kOffEntityComponentCollection);
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(col))) {
+        return false;
+    }
+    const uint8_t compCount = col[0x08];
+    for (uint8_t i = 0; i < compCount; ++i) {
+        void* comp = *reinterpret_cast<void* const*>(col + 0x10 + static_cast<size_t>(i) * 0x10 + 0x08);
+        if (comp != entry.ownerComp) {
+            continue;
+        }
+        if (*reinterpret_cast<const uintptr_t*>(comp) != entry.ownerVtable) {
+            return false;
+        }
+        auto* compBytes = static_cast<uint8_t*>(comp);
+        if (entry.ownerVtable == kVtClientAntAnimatableComp) {
+            auto* vecBegin = *reinterpret_cast<void* const* const*>(compBytes + kOffAntAnimMeshVecBegin);
+            auto* vecEnd   = *reinterpret_cast<void* const* const*>(compBytes + kOffAntAnimMeshVecEnd);
+            if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(vecBegin)) &&
+                vecEnd > vecBegin && (vecEnd - vecBegin) <= 32) {
+                for (auto* it = vecBegin; it < vecEnd; ++it) {
+                    if (*it == entry.meshModel) {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+        if (entry.ownerVtable == kVtClientMeshComp || entry.ownerVtable == kVtClientTrackComp) {
+            return *reinterpret_cast<void* const*>(compBytes + kOffMeshCompModel) == entry.meshModel;
+        }
+        if (entry.ownerVtable == kVtClientWeaponComp) {
+            return *reinterpret_cast<void* const*>(compBytes + kOffWeaponCompModel) == entry.meshModel;
+        }
+        return false;
+    }
+    return false;
+}
+
+void RestoreAllDriverMeshesSeh(
+    const HiddenMeshEntry entries[kMaxHiddenDriverMeshes],
+    int count) noexcept {
+    if (count <= 0) {
+        return;
+    }
+    void* liveDrivers[32]{};
+    const int liveDriverCount = CollectDriverEntitiesFromAllCarsSeh(liveDrivers);
+    if (liveDriverCount <= 0) {
+        return;
+    }
+
     __try {
         auto addToRenderer = reinterpret_cast<FnMeshModelVoid>(kAddrMeshModelAddToRend);
         auto setTransform  = reinterpret_cast<FnMeshModelSetTransform>(kAddrMeshModelSetTransform);
         auto updateMesh    = reinterpret_cast<FnClientMeshUpdateModel>(kAddrClientMeshUpdateModel);
 
-        // Re-verify each hidden meshComp still belongs to currentDriverEntity's ComponentCollection
-        // before re-adding (prevents UAF if the driver entity was recreated/destroyed).
-        auto* col = *reinterpret_cast<uint8_t* const*>(
-            static_cast<const uint8_t*>(currentDriverEntity) + kOffEntityComponentCollection);
-        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(col))) {
-            return;
-        }
-        const uint8_t compCount = col[0x08];
         for (int idx = 0; idx < count; ++idx) {
-            void* targetComp  = entries[idx].meshComp;
-            void* targetModel = entries[idx].meshModel;
-            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(targetComp)) ||
-                !IsPlausiblePtr(reinterpret_cast<uintptr_t>(targetModel))) {
+            const HiddenMeshEntry& e = entries[idx];
+            if (!VerifyHiddenEntryStillOwned(e, liveDrivers, liveDriverCount)) {
                 continue;
             }
-            bool stillPresent = false;
-            for (uint8_t i = 0; i < compCount; ++i) {
-                void* comp = *reinterpret_cast<void* const*>(col + 0x10 + static_cast<size_t>(i) * 0x10 + 0x08);
-                if (comp == targetComp &&
-                    *reinterpret_cast<const uintptr_t*>(comp) == kVtClientMeshComp &&
-                    *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(comp) + kOffMeshCompModel) == targetModel) {
-                    stillPresent = true;
-                    break;
-                }
-            }
-            if (!stillPresent) {
-                continue;
-            }
-
             const uint16_t handle = *reinterpret_cast<const uint16_t*>(
-                static_cast<const uint8_t*>(targetModel) + kOffMeshModelRenderHandle);
-            if (handle == 0xFFFFu) {
-                addToRenderer(targetModel);
+                static_cast<const uint8_t*>(e.meshModel) + kOffMeshModelRenderHandle);
+            if (handle != 0xFFFFu) {
+                continue;
+            }
+            addToRenderer(e.meshModel);
 
-                // Compute exact worldTransform slot from ComponentCollection (verified @ 0x14036584F..0x1403658A3).
-                auto* meshBytes = static_cast<uint8_t*>(targetComp);
-                auto* mcCol = *reinterpret_cast<uint8_t* const*>(meshBytes + kOffMeshCompCollection);
-                if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(mcCol))) {
-                    const uint8_t compIdx        = meshBytes[kOffMeshCompIndex];
-                    const uint32_t packed        = *reinterpret_cast<const uint32_t*>(mcCol + static_cast<size_t>(compIdx) * 16u + 0x14u);
-                    const uint8_t txIdx          = static_cast<uint8_t>(packed >> 18);
-                    const uint8_t offsetCount    = mcCol[0x09];
-                    const uint8_t transformCount = mcCol[0x0A];
-                    const size_t qwordOff16 = (txIdx != 0xFFu)
-                        ? (static_cast<size_t>(offsetCount) + 5u + (static_cast<size_t>(transformCount) + txIdx) * 4u)
-                        : (static_cast<size_t>(transformCount) * 4u + 1u + static_cast<size_t>(offsetCount));
-                    const auto* worldTx = reinterpret_cast<const fb::LinearTransform*>(mcCol + (qwordOff16 << 4));
-                    setTransform(targetModel, worldTx, 1.0f);
-                }
-                updateMesh(targetComp, 1.0f);
+            const fb::LinearTransform* worldTx = (e.ownerComp != nullptr)
+                ? ComputeComponentWorldTransform(e.ownerComp)
+                : ComputeEntityRootWorldTransform(e.driverEntity);
+            if (worldTx != nullptr) {
+                setTransform(e.meshModel, worldTx, 1.0f);
+            }
+            if (e.isMeshComp != 0u && e.ownerComp != nullptr) {
+                updateMesh(e.ownerComp, 1.0f);
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
 
-// --- Vehicle Lights & Sirens SEH helpers ---
+// ============================================================================
+// Vehicle Lights & Sirens SEH Helpers
+// ============================================================================
 
 void FireLightOffWithSubComps(uint8_t* comp, uint32_t eventHash) noexcept {
     auto fireOff    = reinterpret_cast<FnCompFireEvent>(kAddrCompFireEventOff);
@@ -770,7 +1489,9 @@ void ApplyLightsToCompSeh(
     }
 }
 
-// --- Active Aero SEH helpers ---
+// ============================================================================
+// Active Aero SEH Helpers
+// ============================================================================
 
 bool SnapshotAeroSeh(void* car, AeroSnapshot* out) noexcept {
     void* animComp = FindComponentByVtableSeh(car, kVtClientAnimationComp);
@@ -838,9 +1559,103 @@ bool TryDriverKeepAliveWhilePhotoModeSeh(void* driverComp) noexcept {
     }
 }
 
+void BeginTodRestore(float origHours) noexcept {
+    const float wrapped = WrapTodHours(origHours);
+    uint8_t* activeTodEnt = FindFirstTodEntitySeh();
+    g_todTargetHours.store(wrapped, std::memory_order_release);
+    g_todRestoreEntityAddr.store(reinterpret_cast<uintptr_t>(activeTodEnt), std::memory_order_release);
+    g_todRestoreFramesLeft.store(kMaxTodRestoreFrames, std::memory_order_release);
+    g_todRestoreDeadlineMs.store(GetTickCount64() + kTodRestoreTimeoutMs, std::memory_order_release);
+    g_todRepairTriedMask.store(0ULL, std::memory_order_release);
+    g_todOverrideActive.store(false, std::memory_order_release);
+    g_todRestoring.store(activeTodEnt != nullptr, std::memory_order_release);
+    WriteTodGlobalTimeOnlySeh(wrapped);
+}
+
+void CancelTodRestore() noexcept {
+    g_todRestoring.store(false, std::memory_order_release);
+    g_todRestoreEntityAddr.store(0ULL, std::memory_order_release);
+    g_todRestoreDeadlineMs.store(0ULL, std::memory_order_release);
+}
+
 // ============================================================================
 // Detours
 // ============================================================================
+
+void __fastcall Hook_TodEntity_Update(void* self, const fb::UpdateInfo* updateInfo) {
+    WorldHookCallGuard guard;
+
+    const bool overrideOn = g_todOverrideActive.load(std::memory_order_acquire);
+    if (overrideOn) {
+        const float target = g_todTargetHours.load(std::memory_order_acquire);
+        const int res = RunCleanTodControllerSeh(static_cast<uint8_t*>(self), target);
+        if (res >= 0) {
+            return;
+        }
+        g_hookTodEntityUpdate->fastcall<void>(self, updateInfo);
+        return;
+    }
+
+    if (g_todRestoring.load(std::memory_order_acquire)) {
+        const uintptr_t selfAddr    = reinterpret_cast<uintptr_t>(self);
+        const uintptr_t expectedEnt = g_todRestoreEntityAddr.load(std::memory_order_acquire);
+        const ULONGLONG deadlineMs  = g_todRestoreDeadlineMs.load(std::memory_order_acquire);
+        const bool timedOut         = (deadlineMs != 0ULL && GetTickCount64() >= deadlineMs);
+        const bool entityGone       = (expectedEnt != 0ULL && !IsTodEntityAliveInUpdaterSeh(expectedEnt));
+
+        if (timedOut || entityGone) {
+            if (selfAddr == expectedEnt) {
+                CleanupStrayLoadingTodBundlesSeh(static_cast<uint8_t*>(self));
+            }
+            CancelTodRestore();
+            g_hookTodEntityUpdate->fastcall<void>(self, updateInfo);
+            return;
+        }
+
+        if (expectedEnt != 0ULL && selfAddr != expectedEnt) {
+            // Different (e.g. secondary/disabled or newly loaded level) ToD entity: never hijack it!
+            g_hookTodEntityUpdate->fastcall<void>(self, updateInfo);
+            return;
+        }
+
+        const float target = g_todTargetHours.load(std::memory_order_acquire);
+        const int res = RunCleanTodControllerSeh(static_cast<uint8_t*>(self), target);
+        if (res == 1) {
+            CancelTodRestore();
+            return;
+        }
+        if (res < 0) {
+            // Disabled, entryCount < 2, or SEH fault: abort restore and fall through cleanly.
+            CancelTodRestore();
+            g_hookTodEntityUpdate->fastcall<void>(self, updateInfo);
+            return;
+        }
+        // res == 0 (still streaming target bundles): enforce frame cap & clean up stray loading entries on timeout.
+        if (g_todRestoreFramesLeft.fetch_sub(1, std::memory_order_acq_rel) <= 1) {
+            CleanupStrayLoadingTodBundlesSeh(static_cast<uint8_t*>(self));
+            CancelTodRestore();
+        }
+        return;
+    }
+
+    g_hookTodEntityUpdate->fastcall<void>(self, updateInfo);
+}
+
+void __fastcall Hook_TodEntity_BlendVE(void* self, uint32_t prevIdx, uint32_t nextIdx) {
+    WorldHookCallGuard guard;
+    g_hookTodEntityBlendVE->fastcall<void>(self, prevIdx, nextIdx);
+    SanitizeTodBlendVeSeh(static_cast<uint8_t*>(self), prevIdx, nextIdx);
+}
+
+void __fastcall Hook_Weather_OnPropertyChanged(void* self, const void* propNotification) {
+    WorldHookCallGuard guard;
+    if (g_worldActive.load(std::memory_order_acquire) &&
+        g_weatherOverrideActive.load(std::memory_order_acquire)) {
+        // Suppress dynamic weather schematic overwrites while Photo Mode weather override is active.
+        return;
+    }
+    g_hookWeatherOnPropChanged->fastcall<void>(self, propNotification);
+}
 
 void __fastcall Hook_Driver_OnPostPhysicsUpdateSync(
     void* self,
@@ -850,7 +1665,7 @@ void __fastcall Hook_Driver_OnPostPhysicsUpdateSync(
 
     if (g_worldActive.load(std::memory_order_acquire)) {
         if (!g_showDriverDesired.load(std::memory_order_acquire)) {
-            // Suppress driver spawn/cull while user explicitly hid the driver.
+            // Suppress driver spawn/cull while user explicitly hid drivers.
             return;
         }
         // When Drivers == ON in unpaused/live Photo Mode, prevent >15.8m telephoto distance culling
@@ -903,27 +1718,19 @@ const char* GetAeroModeLabel(int mode) noexcept {
 }
 
 bool TryReadCurrentTimeOfDayHours(float& outHours) noexcept {
-    uint8_t* tod = FindTodGlobalTimeEntitySeh();
-    if (tod == nullptr) {
-        return false;
+    if (g_todRestoring.load(std::memory_order_acquire)) {
+        outHours = WrapTodHours(g_todTargetHours.load(std::memory_order_acquire));
+        return true;
     }
-    float t = 12.0f;
-    if (!ReadTodSeh(tod, &t, nullptr)) {
-        return false;
-    }
-    outHours = std::fmod(t, 24.0f);
-    if (outHours < 0.0f) {
-        outHours += 24.0f;
-    }
-    return true;
+    return ReadTodHoursSeh(&outHours);
 }
 
 bool TryReadCurrentWeather(float& outRain, float& outSnow, float& outWetness) noexcept {
-    uint8_t* weather = FindWeatherGlobalEntitySeh();
-    if (weather == nullptr) {
+    uint8_t* list[16]{};
+    if (CollectWeatherGlobalEntitiesSeh(list) <= 0) {
         return false;
     }
-    return ReadWeatherSeh(weather, &outRain, &outSnow, &outWetness);
+    return ReadWeatherSeh(list[0], &outRain, &outSnow, &outWetness);
 }
 
 bool IsPlayerVehicleCop() noexcept {
@@ -956,6 +1763,18 @@ void InstallPhotoModeWorld() noexcept {
         return true;
     };
 
+    const bool okTodUpd = installOne(
+        g_hookTodEntityUpdate, kAddrTodEntityUpdate, kAddrTodEntityUpdateEnd,
+        kPrologueTodEntityUpdate, reinterpret_cast<void*>(&Hook_TodEntity_Update),
+        "ClientTimeOfDayEntity::update");
+    const bool okTodBlend = installOne(
+        g_hookTodEntityBlendVE, kAddrTodEntityBlendVE, kAddrTodEntityBlendVEEnd,
+        kPrologueTodEntityBlendVE, reinterpret_cast<void*>(&Hook_TodEntity_BlendVE),
+        "ClientTimeOfDayEntity::blendVE");
+    const bool okWeather = installOne(
+        g_hookWeatherOnPropChanged, kAddrWeatherOnPropChanged, kAddrWeatherOnPropChangedEnd,
+        kPrologueWeatherOnPropChanged, reinterpret_cast<void*>(&Hook_Weather_OnPropertyChanged),
+        "WeatherGlobalEntity::onPropertyChanged");
     const bool okDriver = installOne(
         g_hookDriverPostPhysSync, kAddrDriverPostPhysSync, kAddrDriverPostPhysSyncEnd,
         kPrologueDriverPostPhysSync, reinterpret_cast<void*>(&Hook_Driver_OnPostPhysicsUpdateSync),
@@ -966,7 +1785,8 @@ void InstallPhotoModeWorld() noexcept {
         "ClientRaceLightComponent::onPostPhysicsUpdateSync");
 
     g_worldHooksInstalled.store(true, std::memory_order_release);
-    ru::log::Info("PhotoModeWorld: installed hooks (driver=%d light=%d).",
+    ru::log::Info("PhotoModeWorld: installed hooks (todUpd=%d todBlend=%d weather=%d driver=%d light=%d).",
+                  okTodUpd ? 1 : 0, okTodBlend ? 1 : 0, okWeather ? 1 : 0,
                   okDriver ? 1 : 0, okLight ? 1 : 0);
 }
 
@@ -974,6 +1794,11 @@ void ShutdownPhotoModeWorld() noexcept {
     if (g_worldActive.load(std::memory_order_acquire)) {
         OnPhotoModeExitWorld();
     }
+    g_todOverrideActive.store(false, std::memory_order_release);
+    CancelTodRestore();
+    g_todRepairEntityAddr.store(0ULL, std::memory_order_release);
+    g_todRepairTriedMask.store(0ULL, std::memory_order_release);
+    g_weatherOverrideActive.store(false, std::memory_order_release);
 
     if (!g_worldHooksInstalled.exchange(false, std::memory_order_acq_rel)) {
         return;
@@ -981,6 +1806,9 @@ void ShutdownPhotoModeWorld() noexcept {
 
     g_hookLightPostPhysSync->reset();
     g_hookDriverPostPhysSync->reset();
+    g_hookWeatherOnPropChanged->reset();
+    g_hookTodEntityBlendVE->reset();
+    g_hookTodEntityUpdate->reset();
 
     for (int spin = 0; spin < 200 && g_worldActiveHookCalls.load(std::memory_order_acquire) > 0; ++spin) {
         Sleep(1);
@@ -988,18 +1816,36 @@ void ShutdownPhotoModeWorld() noexcept {
 }
 
 void OnPhotoModeEnterWorld() noexcept {
-    uint8_t* tod     = FindTodGlobalTimeEntitySeh();
-    uint8_t* weather = FindWeatherGlobalEntitySeh();
-    void*    car     = GetLocalPlayerVehicleSeh();
+    // If a previous exit's ToD bundle restore is still finishing on the SAME live level entity,
+    // preserve its original pre-Photo-Mode hour.
+    const uintptr_t prevRestoreEnt = g_todRestoreEntityAddr.load(std::memory_order_acquire);
+    const bool wasRestoringTod =
+        g_todRestoring.exchange(false, std::memory_order_acq_rel) &&
+        (prevRestoreEnt == 0ULL || IsTodEntityAliveInUpdaterSeh(prevRestoreEnt));
+    const float restoreTodHour = g_todTargetHours.load(std::memory_order_acquire);
+    CancelTodRestore();
+    g_todRepairTriedMask.store(0ULL, std::memory_order_release);
+
+    float liveTodHours = 12.0f;
+    const bool hasTod = wasRestoringTod ? true : ReadTodHoursSeh(&liveTodHours);
+    if (wasRestoringTod) {
+        liveTodHours = WrapTodHours(restoreTodHour);
+    }
+
+    uint8_t* weatherList[16]{};
+    const int weatherCount = CollectWeatherGlobalEntitiesSeh(weatherList);
+    void* car = GetLocalPlayerVehicleSeh();
 
     AcquireSRWLockExclusive(&g_worldLock);
     g_todSnap = TodSnapshot{};
-    if (tod != nullptr && ReadTodSeh(tod, &g_todSnap.currentTime, &g_todSnap.overrideActive)) {
-        g_todSnap.valid = true;
+    if (hasTod) {
+        g_todSnap.valid       = true;
+        g_todSnap.currentTime = liveTodHours;
     }
 
     g_weatherSnap = WeatherSnapshot{};
-    if (weather != nullptr && ReadWeatherSeh(weather, &g_weatherSnap.rain, &g_weatherSnap.snow, &g_weatherSnap.wetness)) {
+    if (weatherCount > 0 &&
+        ReadWeatherSeh(weatherList[0], &g_weatherSnap.rain, &g_weatherSnap.snow, &g_weatherSnap.wetness)) {
         g_weatherSnap.valid = true;
     }
 
@@ -1014,17 +1860,21 @@ void OnPhotoModeEnterWorld() noexcept {
     }
 
     g_hasLastAppliedState   = false;
-    g_todWasOverridden      = false;
+    g_todWasOverridden      = wasRestoringTod;
     g_weatherWasOverridden  = false;
     g_lightsWereOverridden  = false;
     g_aeroWasOverridden     = false;
     g_hiddenDriverMeshCount = 0;
-    g_hiddenDriverEntityAddr = 0;
     ReleaseSRWLockExclusive(&g_worldLock);
 
+    g_todOverrideActive.store(false, std::memory_order_release);
+    g_weatherOverrideActive.store(false, std::memory_order_release);
     g_showDriverDesired.store(true, std::memory_order_release);
     g_anyLightOverrideActive.store(false, std::memory_order_release);
     g_stagedLightCompAddr.store(g_lightSnap.valid ? g_lightSnap.lightCompAddr : 0ULL, std::memory_order_release);
+    g_loggedDriverHideOnce.store(false, std::memory_order_release);
+    g_loggedWeatherApplyOnce.store(false, std::memory_order_release);
+    g_loggedTodApplyOnce.store(false, std::memory_order_release);
     g_worldActive.store(true, std::memory_order_release);
 }
 
@@ -1033,6 +1883,7 @@ void OnPhotoModeExitWorld() noexcept {
     g_showDriverDesired.store(true, std::memory_order_release);
     g_anyLightOverrideActive.store(false, std::memory_order_release);
     g_stagedLightCompAddr.store(0ULL, std::memory_order_release);
+    g_weatherOverrideActive.store(false, std::memory_order_release);
 
     TodSnapshot     todCopy{};
     WeatherSnapshot weatherCopy{};
@@ -1045,12 +1896,14 @@ void OnPhotoModeExitWorld() noexcept {
     bool            restoreLights = false;
     bool            restoreAero = false;
 
+    const bool todRestoreInFlight = g_todRestoring.load(std::memory_order_acquire);
+
     AcquireSRWLockExclusive(&g_worldLock);
     todCopy        = g_todSnap;
     weatherCopy    = g_weatherSnap;
     lightCopy      = g_lightSnap;
     aeroCopy       = g_aeroSnap;
-    restoreTod     = g_todWasOverridden && g_todSnap.valid;
+    restoreTod     = (g_todWasOverridden || todRestoreInFlight) && g_todSnap.valid;
     restoreWeather = g_weatherWasOverridden && g_weatherSnap.valid;
     restoreLights  = g_lightsWereOverridden && g_lightSnap.valid;
     restoreAero    = g_aeroWasOverridden && g_aeroSnap.valid;
@@ -1069,19 +1922,15 @@ void OnPhotoModeExitWorld() noexcept {
     g_lightsWereOverridden  = false;
     g_aeroWasOverridden     = false;
     g_hiddenDriverMeshCount = 0;
-    g_hiddenDriverEntityAddr = 0;
     ReleaseSRWLockExclusive(&g_worldLock);
 
-    // 1. Always restore hidden driver meshes on exit!
-    void* car = GetLocalPlayerVehicleSeh();
-    if (hiddenCount > 0 && car != nullptr) {
-        void* driverEnt = GetDriverEntityFromCarSeh(car);
-        if (driverEnt != nullptr) {
-            RestoreDriverMeshesSeh(driverEnt, hiddenCopy, hiddenCount);
-        }
+    // 1. Always restore all hidden driver meshes on exit!
+    if (hiddenCount > 0) {
+        RestoreAllDriverMeshesSeh(hiddenCopy, hiddenCount);
     }
 
     // 2. Restore Active Aero override & snapshotted wing state.
+    void* car = GetLocalPlayerVehicleSeh();
     ru::interp::SetActiveAeroPhotoModeOverride(nullptr, false);
     if (restoreAero && car != nullptr) {
         void* animComp = FindComponentByVtableSeh(car, kVtClientAnimationComp);
@@ -1100,21 +1949,22 @@ void OnPhotoModeExitWorld() noexcept {
 
     // 4. Restore Weather & Wetness.
     bool dirtyVem = false;
+    const float restoreHour = todCopy.valid ? todCopy.currentTime : 12.0f;
     if (restoreWeather) {
-        uint8_t* weather = FindWeatherGlobalEntitySeh();
-        if (weather != nullptr) {
-            WriteAndPumpWeatherSeh(weather, weatherCopy.rain, weatherCopy.snow, weatherCopy.wetness);
+        if (WriteAndPumpAllWeatherSeh(weatherCopy.rain, weatherCopy.snow, weatherCopy.wetness, restoreHour) > 0) {
             dirtyVem = true;
         }
     }
 
-    // 5. Restore Time of Day.
+    // 5. Restore Time of Day cleanly via our zero-flicker keyframe controller!
+    //    Hook_TodEntity_Update keeps running RunCleanTodControllerSeh until original
+    //    (origPrev, origNext) VE bundles are loaded & active, then seamlessly hands back to vanilla.
     if (restoreTod) {
-        uint8_t* tod = FindTodGlobalTimeEntitySeh();
-        if (tod != nullptr) {
-            WriteAndPumpTodSeh(tod, todCopy.currentTime, todCopy.overrideActive);
-            dirtyVem = true;
-        }
+        BeginTodRestore(todCopy.currentTime);
+        dirtyVem = true;
+    } else {
+        g_todOverrideActive.store(false, std::memory_order_release);
+        CancelTodRestore();
     }
 
     if (dirtyVem) {
@@ -1146,28 +1996,33 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
     bool needVemDirty = false;
 
     // ------------------------------------------------------------------------
-    // 1. Time of Day (0..24h)
+    // 1. Time of Day (0..24h) — Driven cleanly by Hook_TodEntity_Update
     // ------------------------------------------------------------------------
-    const float clampedTod = std::fmod((std::max)(0.0f, state.todHours), 24.0f);
+    const float clampedTod = WrapTodHours(state.todHours);
     const bool todChanged = !hasPrev ||
                             (state.overrideTod != prev.overrideTod) ||
                             (state.overrideTod && std::fabs(clampedTod - prev.todHours) > 1e-3f);
     if (todChanged) {
-        uint8_t* tod = FindTodGlobalTimeEntitySeh();
-        if (tod != nullptr) {
-            if (state.overrideTod) {
-                WriteAndPumpTodSeh(tod, clampedTod, 1u);
-                AcquireSRWLockExclusive(&g_worldLock);
-                g_todWasOverridden = true;
-                ReleaseSRWLockExclusive(&g_worldLock);
-                needVemDirty = true;
-            } else if (todSnap.valid) {
-                WriteAndPumpTodSeh(tod, todSnap.currentTime, todSnap.overrideActive);
-                AcquireSRWLockExclusive(&g_worldLock);
-                g_todWasOverridden = false;
-                ReleaseSRWLockExclusive(&g_worldLock);
-                needVemDirty = true;
+        if (state.overrideTod) {
+            g_todTargetHours.store(clampedTod, std::memory_order_release);
+            CancelTodRestore();
+            g_todOverrideActive.store(true, std::memory_order_release);
+            WriteTodGlobalTimeOnlySeh(clampedTod);
+            AcquireSRWLockExclusive(&g_worldLock);
+            g_todWasOverridden = true;
+            ReleaseSRWLockExclusive(&g_worldLock);
+            needVemDirty = true;
+            if (!g_loggedTodApplyOnce.exchange(true, std::memory_order_acq_rel)) {
+                ru::log::Info("PhotoModeWorld: ToD override active (target=%.2fh, orig=%.2fh).",
+                              static_cast<double>(clampedTod),
+                              static_cast<double>(todSnap.valid ? todSnap.currentTime : -1.0f));
             }
+        } else if (todSnap.valid && g_todOverrideActive.load(std::memory_order_acquire)) {
+            BeginTodRestore(todSnap.currentTime);
+            AcquireSRWLockExclusive(&g_worldLock);
+            g_todWasOverridden = false;
+            ReleaseSRWLockExclusive(&g_worldLock);
+            needVemDirty = true;
         }
     }
 
@@ -1184,21 +2039,30 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
                                   std::fabs(cSnow - prev.snow) > 1e-3f ||
                                   std::fabs(cWet  - prev.wetness) > 1e-3f));
     if (weatherChanged) {
-        uint8_t* weather = FindWeatherGlobalEntitySeh();
-        if (weather != nullptr) {
-            if (state.overrideWeather) {
-                WriteAndPumpWeatherSeh(weather, cRain, cSnow, cWet);
-                AcquireSRWLockExclusive(&g_worldLock);
-                g_weatherWasOverridden = true;
-                ReleaseSRWLockExclusive(&g_worldLock);
-                needVemDirty = true;
-            } else if (weatherSnap.valid) {
-                WriteAndPumpWeatherSeh(weather, weatherSnap.rain, weatherSnap.snow, weatherSnap.wetness);
-                AcquireSRWLockExclusive(&g_worldLock);
-                g_weatherWasOverridden = false;
-                ReleaseSRWLockExclusive(&g_worldLock);
+        const float activeTod = state.overrideTod ? clampedTod : (todSnap.valid ? todSnap.currentTime : 12.0f);
+        if (state.overrideWeather) {
+            g_weatherOverrideActive.store(true, std::memory_order_release);
+            const int updated = WriteAndPumpAllWeatherSeh(cRain, cSnow, cWet, activeTod);
+            AcquireSRWLockExclusive(&g_worldLock);
+            g_weatherWasOverridden = (updated > 0);
+            ReleaseSRWLockExclusive(&g_worldLock);
+            if (updated > 0) {
                 needVemDirty = true;
             }
+            if (!g_loggedWeatherApplyOnce.exchange(true, std::memory_order_acq_rel)) {
+                ru::log::Info("PhotoModeWorld: Weather override applied (entities=%d, rain=%.2f, snow=%.2f, wet=%.2f).",
+                              updated, static_cast<double>(cRain),
+                              static_cast<double>(cSnow), static_cast<double>(cWet));
+            }
+        } else if (weatherSnap.valid) {
+            g_weatherOverrideActive.store(false, std::memory_order_release);
+            (void)WriteAndPumpAllWeatherSeh(weatherSnap.rain, weatherSnap.snow, weatherSnap.wetness, activeTod);
+            AcquireSRWLockExclusive(&g_worldLock);
+            g_weatherWasOverridden = false;
+            ReleaseSRWLockExclusive(&g_worldLock);
+            needVemDirty = true;
+        } else {
+            g_weatherOverrideActive.store(false, std::memory_order_release);
         }
     }
 
@@ -1206,46 +2070,51 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
         MarkVemDirtySeh();
     }
 
-    void* car = GetLocalPlayerVehicleSeh();
-
     // ------------------------------------------------------------------------
     // 3. Drivers Toggle (Instant Hide/Show While Paused, Preserves Exact Pose)
     // ------------------------------------------------------------------------
     g_showDriverDesired.store(state.showDriver, std::memory_order_release);
-    if (car != nullptr) {
-        void* driverEnt = GetDriverEntityFromCarSeh(car);
-        if (!state.showDriver) {
-            if (driverEnt != nullptr) {
-                HiddenMeshEntry newlyHidden[kMaxHiddenDriverMeshes]{};
-                const int newlyCount = HideDriverMeshesSeh(driverEnt, newlyHidden);
-                if (newlyCount > 0) {
-                    AcquireSRWLockExclusive(&g_worldLock);
-                    if (g_hiddenDriverEntityAddr != reinterpret_cast<uintptr_t>(driverEnt)) {
-                        g_hiddenDriverMeshCount  = 0;
-                        g_hiddenDriverEntityAddr = reinterpret_cast<uintptr_t>(driverEnt);
+    if (!state.showDriver) {
+        HiddenMeshEntry newlyHidden[kMaxHiddenDriverMeshes]{};
+        uintptr_t firstDriverVt = 0;
+        int driverCount = 0;
+        const int newlyCount = HideAllDriverMeshesSeh(newlyHidden, &firstDriverVt, &driverCount);
+        if (newlyCount > 0) {
+            AcquireSRWLockExclusive(&g_worldLock);
+            for (int i = 0; i < newlyCount && g_hiddenDriverMeshCount < kMaxHiddenDriverMeshes; ++i) {
+                bool dup = false;
+                for (int j = 0; j < g_hiddenDriverMeshCount; ++j) {
+                    if (g_hiddenDriverMeshes[j].meshModel == newlyHidden[i].meshModel) {
+                        dup = true;
+                        break;
                     }
-                    for (int i = 0; i < newlyCount && g_hiddenDriverMeshCount < kMaxHiddenDriverMeshes; ++i) {
-                        g_hiddenDriverMeshes[g_hiddenDriverMeshCount++] = newlyHidden[i];
-                    }
-                    ReleaseSRWLockExclusive(&g_worldLock);
+                }
+                if (!dup) {
+                    g_hiddenDriverMeshes[g_hiddenDriverMeshCount++] = newlyHidden[i];
                 }
             }
-        } else {
-            HiddenMeshEntry toRestore[kMaxHiddenDriverMeshes]{};
-            int restoreCount = 0;
-            AcquireSRWLockExclusive(&g_worldLock);
-            restoreCount = g_hiddenDriverMeshCount;
-            if (restoreCount > 0) {
-                std::memcpy(toRestore, g_hiddenDriverMeshes, static_cast<size_t>(restoreCount) * sizeof(HiddenMeshEntry));
-                g_hiddenDriverMeshCount  = 0;
-                g_hiddenDriverEntityAddr = 0;
-            }
             ReleaseSRWLockExclusive(&g_worldLock);
-            if (restoreCount > 0 && driverEnt != nullptr) {
-                RestoreDriverMeshesSeh(driverEnt, toRestore, restoreCount);
+            if (!g_loggedDriverHideOnce.exchange(true, std::memory_order_acq_rel)) {
+                ru::log::Info("PhotoModeWorld: Hid %d driver mesh(es) across %d driver entity(s) (firstVt=0x%llX).",
+                              newlyCount, driverCount, static_cast<unsigned long long>(firstDriverVt));
             }
         }
+    } else {
+        HiddenMeshEntry toRestore[kMaxHiddenDriverMeshes]{};
+        int restoreCount = 0;
+        AcquireSRWLockExclusive(&g_worldLock);
+        restoreCount = g_hiddenDriverMeshCount;
+        if (restoreCount > 0) {
+            std::memcpy(toRestore, g_hiddenDriverMeshes, static_cast<size_t>(restoreCount) * sizeof(HiddenMeshEntry));
+            g_hiddenDriverMeshCount = 0;
+        }
+        ReleaseSRWLockExclusive(&g_worldLock);
+        if (restoreCount > 0) {
+            RestoreAllDriverMeshesSeh(toRestore, restoreCount);
+        }
     }
+
+    void* car = GetLocalPlayerVehicleSeh();
 
     // ------------------------------------------------------------------------
     // 4. Vehicle Lights & Sirens
@@ -1340,12 +2209,12 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
     }
 
     AcquireSRWLockExclusive(&g_worldLock);
-    g_lastAppliedState    = state;
+    g_lastAppliedState          = state;
     g_lastAppliedState.todHours = clampedTod;
     g_lastAppliedState.rain     = cRain;
     g_lastAppliedState.snow     = cSnow;
     g_lastAppliedState.wetness  = cWet;
-    g_hasLastAppliedState = true;
+    g_hasLastAppliedState       = true;
     ReleaseSRWLockExclusive(&g_worldLock);
 }
 
