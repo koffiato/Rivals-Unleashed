@@ -599,31 +599,36 @@ void __fastcall Hook_ClientCameraView_PostFrameUpdate(
     }
 }
 
+void SyncPhotoModeExitDiscontinuity(CinebotCameraNative* self, CinebotInterpState& st) noexcept {
+    const uint64_t exitGen = g_photoModeExitGen.load(std::memory_order_acquire);
+    if (st.seenPhotoModeExitGen == exitGen) {
+        return;
+    }
+    st.seenPhotoModeExitGen = exitGen;
+    MarkCameraDiscontinuity(st);
+    RestorePhotoModeCameraProps(self, st);
+    fb::LinearTransform restoreT(fb::LinearTransform::Identity);
+    float restoreFov = 0.0f;
+    bool hasRestore  = false;
+    AcquireSRWLockShared(&g_gameplayPoseLock);
+    if (g_hasGameplayPose) {
+        restoreT   = g_lastGameplayTransform;
+        restoreFov = g_lastGameplayFovDeg;
+        hasRestore = true;
+    }
+    ReleaseSRWLockShared(&g_gameplayPoseLock);
+    if (hasRestore && restoreT.trans.lengthSq() > 1e-6f && restoreFov > 0.1f) {
+        self->setTransform(restoreT);
+        self->setFov(restoreFov);
+    }
+}
+
 void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, const fb::CameraUpdateInfo& info) {
     auto& st = s_cameraStates->GetOrCreate(self);
 
     // Sync any Photo Mode exit discontinuity immediately so returning to gameplay never
     // interpolates from the Photo Mode pose or leaves a 1-frame stale Photo Mode frame.
-    const uint64_t exitGen = g_photoModeExitGen.load(std::memory_order_acquire);
-    if (st.seenPhotoModeExitGen != exitGen) {
-        st.seenPhotoModeExitGen = exitGen;
-        MarkCameraDiscontinuity(st);
-        RestorePhotoModeCameraProps(self, st);
-        fb::LinearTransform restoreT(fb::LinearTransform::Identity);
-        float restoreFov = 0.0f;
-        bool hasRestore  = false;
-        AcquireSRWLockShared(&g_gameplayPoseLock);
-        if (g_hasGameplayPose) {
-            restoreT   = g_lastGameplayTransform;
-            restoreFov = g_lastGameplayFovDeg;
-            hasRestore = true;
-        }
-        ReleaseSRWLockShared(&g_gameplayPoseLock);
-        if (hasRestore && restoreT.trans.lengthSq() > 1e-6f && restoreFov > 0.1f) {
-            self->setTransform(restoreT);
-            self->setFov(restoreFov);
-        }
-    }
+    SyncPhotoModeExitDiscontinuity(self, st);
 
     // Photo Mode camera override runs every render frame EVEN WHILE engine::IsSimulationPaused() is true.
     if (const PhotoModeCameraCallback pmCb = g_photoModeCallback.load(std::memory_order_acquire)) {
@@ -672,6 +677,7 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
     }
 
     RestorePhotoModeCameraProps(self, st);
+    SyncPhotoModeExitDiscontinuity(self, st);
     g_activePhotoModeNearPlane.store(0.0f, std::memory_order_release);
     g_pmLastFrameQpc.store(0, std::memory_order_relaxed);
 
@@ -729,8 +735,10 @@ void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const f
 
     const uint64_t exitGen = g_photoModeExitGen.load(std::memory_order_acquire);
     if (st.seenPhotoModeExitGen != exitGen) {
-        st.seenPhotoModeExitGen = exitGen;
+        // Mark discontinuity & drop any saved override flag before CommitShot writes shot.nearPlane;
+        // leave st.seenPhotoModeExitGen for PostFrameUpdate so exit pose sync always runs there.
         MarkCameraDiscontinuity(st);
+        st.hasSavedPhotoModeProps = false;
     }
 
     fb::LinearTransform transform = self->getTransform();

@@ -31,6 +31,9 @@ void ShutdownPhotoModeCapture() noexcept;
 // Returns false if capture is not installed, already busy settling a capture, or the encode queue is full.
 bool RequestCapture(const CaptureRequest& req) noexcept;
 
+// Cancels any in-flight render-thread capture phase and restores temporary resolution scale override.
+void CancelCapture() noexcept;
+
 // Returns true while the render-thread capture state machine is settling/bumping/reading back a frame
 // so Photo Mode can freeze camera input until the frame has been acquired.
 bool IsCaptureBusy() noexcept;

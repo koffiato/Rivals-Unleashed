@@ -100,6 +100,7 @@ enum class CapturePhase : uint32_t {
     Armed,
     WaitingScaleBump,
     WaitingT2xConverge,
+    WaitingSettle,
 };
 
 struct DrawViewFrameInfo {
@@ -654,6 +655,13 @@ bool EnqueueReadbackJobOnRenderThread(
     }
 
     const size_t rowBytes = static_cast<size_t>(desc.Width) * static_cast<size_t>(bpp);
+    if (static_cast<size_t>(mapped.RowPitch) < rowBytes) {
+        log::Error("PhotoModeCapture: mapped RowPitch (%u) < rowBytes (%zu).",
+                   mapped.RowPitch, rowBytes);
+        info.d3dCtx->Unmap(stagingTex, 0U);
+        stagingTex->Release();
+        return false;
+    }
     const size_t totalBytes = rowBytes * static_cast<size_t>(desc.Height);
 
     bool ok = false;
@@ -904,7 +912,13 @@ std::wstring ResolveScreenshotOutputDir() {
             baseDir.assign(userProfile, len);
             baseDir += L"\\Documents";
         } else {
-            baseDir = L".";
+            wchar_t curDir[MAX_PATH]{};
+            const DWORD cLen = GetCurrentDirectoryW(MAX_PATH, curDir);
+            if (cLen > 0 && cLen < MAX_PATH) {
+                baseDir.assign(curDir, cLen);
+            } else {
+                baseDir = L".";
+            }
         }
     }
 
@@ -1038,6 +1052,9 @@ bool WriteLosslessPngWic(
     if (encoder) encoder->Release();
     if (stream) stream->Release();
     if (factory) factory->Release();
+    if (!ok) {
+        DeleteFileW(outPath.c_str());
+    }
     return ok;
 }
 
@@ -1073,21 +1090,23 @@ void ProcessEncodeJob(EncodeJob& job) noexcept {
 
             outPath = BuildUniquePngPath(outW, outH);
             ok = WriteLosslessPngWic(outPath, outW, outH, bgrData);
-            if (ok) {
+            if (ok && !g_shuttingDown.load(std::memory_order_acquire)) {
                 const std::string utf8Path = WideToUtf8BestEffort(outPath);
                 log::Info("PhotoModeCapture: saved lossless PNG (%ux%u) -> %s",
                           outW, outH, utf8Path.empty() ? "<path>" : utf8Path.c_str());
             }
-        } else {
+        } else if (!g_shuttingDown.load(std::memory_order_acquire)) {
             log::Error("PhotoModeCapture: pixel format conversion failed (fmt=%u, %ux%u).",
                        static_cast<unsigned>(job.format), job.width, job.height);
         }
     } catch (...) {
-        log::Error("PhotoModeCapture: unexpected exception while encoding PNG.");
+        if (!g_shuttingDown.load(std::memory_order_acquire)) {
+            log::Error("PhotoModeCapture: unexpected exception while encoding PNG.");
+        }
         ok = false;
     }
 
-    if (job.onComplete) {
+    if (job.onComplete && !g_shuttingDown.load(std::memory_order_acquire)) {
         job.onComplete(ok, ok ? outPath.c_str() : L"", ok ? outW : 0U, ok ? outH : 0U);
     }
 }
@@ -1185,13 +1204,24 @@ void MidHook_DrawViewPreResample(SafetyHookContext& ctx) {
                 g_phase = CapturePhase::WaitingT2xConverge;
                 g_phaseAtomic.store(static_cast<uint32_t>(g_phase), std::memory_order_release);
             } else {
-                // No resize + non-temporal AA: capture immediately on Frame N.
-                shouldCaptureNow = true;
-                shouldRestoreScale = g_scaleBumpApplied;
-                g_scaleBumpApplied = false;
-                g_phase = CapturePhase::Idle;
-                g_phaseAtomic.store(static_cast<uint32_t>(CapturePhase::Idle), std::memory_order_release);
+                // No resize + non-temporal AA: wait 1 full settled frame so Dx11Render sees
+                // frozen camera, hidden HUD, shutter SFX, and DiaphragmDof 6-ring captureBoost.
+                g_targetW = info.wInt;
+                g_targetH = info.hInt;
+                g_phaseFramesElapsed = 0U;
+                g_phase = CapturePhase::WaitingSettle;
+                g_phaseAtomic.store(static_cast<uint32_t>(CapturePhase::WaitingSettle), std::memory_order_release);
             }
+            break;
+        }
+
+        case CapturePhase::WaitingSettle: {
+            captureReq = g_activeReq;
+            shouldCaptureNow = true;
+            shouldRestoreScale = g_scaleBumpApplied;
+            g_scaleBumpApplied = false;
+            g_phase = CapturePhase::Idle;
+            g_phaseAtomic.store(static_cast<uint32_t>(CapturePhase::Idle), std::memory_order_release);
             break;
         }
 
@@ -1385,6 +1415,15 @@ void ShutdownPhotoModeCapture() noexcept {
         ru::engine::SetTemporaryResolutionScaleOverride(0.0f);
     }
 
+    // Drop queued unstarted jobs immediately so shutdown only waits for the in-flight WIC job.
+    AcquireSRWLockExclusive(&g_queueLock);
+    const size_t droppedCount = g_encodeQueue->size();
+    g_encodeQueue->clear();
+    if (droppedCount > 0U) {
+        g_pendingEncodeCount.fetch_sub(droppedCount, std::memory_order_release);
+    }
+    ReleaseSRWLockExclusive(&g_queueLock);
+
     g_workerStop.store(true, std::memory_order_release);
     if (g_workerWakeEvent) {
         SetEvent(g_workerWakeEvent);
@@ -1400,8 +1439,8 @@ void ShutdownPhotoModeCapture() noexcept {
                 processShuttingDown = (fn() != FALSE);
             }
         }
-        // Wait briefly for in-flight PNG encoding to finish without stalling under OS Loader Lock.
-        const DWORD waitMs = processShuttingDown ? 0U : 250U;
+        // Wait up to 4000 ms for in-flight PNG encoding to finish without stalling under OS Loader Lock.
+        const DWORD waitMs = processShuttingDown ? 0U : 4000U;
         threadExited = (WaitForSingleObject(g_workerThread, waitMs) == WAIT_OBJECT_0);
         CloseHandle(g_workerThread);
         g_workerThread = nullptr;
@@ -1451,6 +1490,27 @@ bool RequestCapture(const CaptureRequest& req) noexcept {
 
 bool IsCaptureBusy() noexcept {
     return g_phaseAtomic.load(std::memory_order_acquire) != static_cast<uint32_t>(CapturePhase::Idle);
+}
+
+void CancelCapture() noexcept {
+    bool restoreScale = false;
+    AcquireSRWLockExclusive(&g_stateLock);
+    if (g_phase != CapturePhase::Idle) {
+        restoreScale = g_scaleBumpApplied;
+        g_scaleBumpApplied = false;
+        g_targetW = 0U;
+        g_targetH = 0U;
+        g_phaseFramesElapsed = 0U;
+        g_warmupStartFrameCount = 0U;
+        g_phase = CapturePhase::Idle;
+        g_phaseAtomic.store(static_cast<uint32_t>(CapturePhase::Idle), std::memory_order_release);
+        g_activeReq = CaptureRequest{};
+    }
+    ReleaseSRWLockExclusive(&g_stateLock);
+
+    if (restoreScale) {
+        ru::engine::SetTemporaryResolutionScaleOverride(0.0f);
+    }
 }
 
 } // namespace ru::photomode
