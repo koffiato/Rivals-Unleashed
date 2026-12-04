@@ -14,6 +14,6 @@ void InstallImpulseTriggerSupport(bool enableImpulseTriggers);
 void SetImpulseTriggersEnabled(bool enabled);
 
 // Unregisters WGI hotplug events, zeroes active rumble motors, restores hooks/IAT, and releases COM refs.
-void ShutdownImpulseTriggerSupport();
+void ShutdownImpulseTriggerSupport(bool inDllMain = false);
 
 } // namespace ru::input

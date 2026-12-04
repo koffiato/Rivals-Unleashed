@@ -50,9 +50,7 @@ constexpr uintptr_t kAddrGetSessionClockTimeEnd = 0x1404D30D2ULL;
 constexpr size_t    kOffMainServer            = 0x50ULL;        // Main::m_server (Server*)
 constexpr size_t    kOffMainClient            = 0x58ULL;        // Main::m_client (Client*)
 constexpr size_t    kOffMainGameTime          = 0x68ULL;        // Main::m_gameTime (GameTime*)
-constexpr size_t    kOffGameTimeTickCounter   = 0x3CULL;        // GameTime sim tick counter (uint32)
 constexpr uintptr_t kGlobalGameTimeSettings   = 0x141A4A8C8ULL; // GameTimeSettings*
-constexpr size_t    kOffGtsClampTicks         = 0x44ULL;        // GameTimeSettings::ClampTicks (int32)
 constexpr size_t    kOffGtsTimeScale          = 0x48ULL;        // GameTimeSettings::TimeScale (float)
 constexpr size_t    kOffClientState           = 0x338ULL;       // Client::m_clientState (int32)
 constexpr int32_t   kClientStateIngame        = 11;             // ClientState_Ingame (TI=0x141F495C0)
@@ -581,16 +579,10 @@ std::atomic<bool>                  g_installed{false};
 std::atomic<bool>                  g_pausedByUs{false};
 std::atomic<uint32_t>              g_activeHookCalls{0};
 
-// Photo Mode pause / deterministic +1 tick frame-step / Slow-Mo state
+// Photo Mode pause / Slow-Mo state
 std::atomic<bool>                  g_photoModePauseRequested{false};
-std::atomic<bool>                  g_photoModeStepRequested{false};
 std::atomic<bool>                  g_photoModeTimeScaleActive{false};
 std::atomic<float>                 g_photoModeTimeScale{1.0f};
-bool                               g_stepActive             = false;
-uint32_t                           g_stepPrevTick           = 0;
-uint32_t                           g_stepFramesWaited       = 0;
-int32_t                            g_stepSavedClampTicks    = 0;
-uintptr_t                          g_stepSavedGtsAddr       = 0;
 bool                               g_savedTimeScaleValid    = false;
 float                              g_savedOriginalTimeScale = 1.0f;
 uintptr_t                          g_savedTimeScaleGtsAddr  = 0;
@@ -1009,55 +1001,6 @@ GateFailReason EvaluatePauseEligibilitySeh(
     }
 }
 
-bool ReadGameTimeTickCounterSeh(void* mainPtr, uint32_t& outTick) noexcept {
-    outTick = 0;
-    const auto mainAddr = reinterpret_cast<uintptr_t>(mainPtr);
-    if (!IsValidUserPtr(mainAddr)) {
-        return false;
-    }
-    __try {
-        const uintptr_t gameTimeAddr = *reinterpret_cast<const uintptr_t*>(mainAddr + kOffMainGameTime);
-        if (!IsValidUserPtr(gameTimeAddr)) {
-            return false;
-        }
-        outTick = *reinterpret_cast<const uint32_t*>(gameTimeAddr + kOffGameTimeTickCounter);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        outTick = 0;
-        return false;
-    }
-}
-
-bool ReadGameTimeSettingsClampTicksSeh(uintptr_t& outGtsAddr, int32_t& outClampTicks) noexcept {
-    outGtsAddr    = 0;
-    outClampTicks = 0;
-    __try {
-        const uintptr_t gtsAddr = *reinterpret_cast<const uintptr_t*>(kGlobalGameTimeSettings);
-        if (!IsValidUserPtr(gtsAddr)) {
-            return false;
-        }
-        outGtsAddr    = gtsAddr;
-        outClampTicks = *reinterpret_cast<const int32_t*>(gtsAddr + kOffGtsClampTicks);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        outGtsAddr    = 0;
-        outClampTicks = 0;
-        return false;
-    }
-}
-
-bool WriteGameTimeSettingsClampTicksSeh(uintptr_t gtsAddr, int32_t clampTicks) noexcept {
-    if (!IsValidUserPtr(gtsAddr)) {
-        return false;
-    }
-    __try {
-        *reinterpret_cast<int32_t*>(gtsAddr + kOffGtsClampTicks) = clampTicks;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 bool ReadGameTimeSettingsTimeScaleSeh(uintptr_t& outGtsAddr, float& outScale) noexcept {
     outGtsAddr = 0;
     outScale   = 1.0f;
@@ -1086,20 +1029,6 @@ bool WriteGameTimeSettingsTimeScaleSeh(uintptr_t gtsAddr, float scale) noexcept 
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
-}
-
-void RestoreStepClampTicksIfActive() noexcept {
-    if (!g_stepActive) {
-        return;
-    }
-    uintptr_t liveGts = 0;
-    int32_t unused = 0;
-    if (ReadGameTimeSettingsClampTicksSeh(liveGts, unused) && liveGts == g_stepSavedGtsAddr) {
-        WriteGameTimeSettingsClampTicksSeh(liveGts, g_stepSavedClampTicks);
-    }
-    g_stepActive       = false;
-    g_stepFramesWaited = 0;
-    g_stepSavedGtsAddr = 0;
 }
 
 void RestoreSavedTimeScaleIfActive() noexcept {
@@ -2914,7 +2843,7 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
     const GateFailReason gate = EvaluatePauseEligibilitySeh(
         mainPtr,
         photoModeWantsPause,
-        photoModeWantsSlowMo || g_stepActive,
+        photoModeWantsSlowMo,
         snap);
     const bool wantPause    = (gate == GateFailReason::Eligible);
     const bool isPausedByUs = g_pausedByUs.load(std::memory_order_acquire);
@@ -2925,53 +2854,20 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
     }
 
     if (wantPause && !isPausedByUs) {
-        RestoreStepClampTicksIfActive();
         RestoreSavedTimeScaleIfActive();
         EngagePause(mainPtr, snap);
     } else if (!wantPause && isPausedByUs) {
-        RestoreStepClampTicksIfActive();
         DisengagePause(mainPtr, gate);
         if (snap.drivingMenuOpen) {
             g_lastLoggedBlockedMenuRoot = snap.menuRoot;
             g_lastLoggedBlockedReason   = gate;
         }
     } else if (isPausedByUs) {
-        if (g_stepActive) {
-            // Mid +1 Tick step: if Photo Mode released pause or session stopped being Solo SP,
-            // abort stepping cleanly and re-sync pause state.
-            if (!photoModeWantsPause || !snap.soloSpEligible) {
-                RestoreStepClampTicksIfActive();
-                if (!wantPause) {
-                    DisengagePause(mainPtr, gate);
-                }
-            }
-        } else if (g_photoModeStepRequested.exchange(false, std::memory_order_acq_rel) &&
-                   photoModeWantsPause && snap.soloSpEligible) {
-            // Begin deterministic +1 Tick frame-step: ClampTicks = 1, keep world audio paused
-            // so there is zero pop/stutter, and unpause Main::m_isPaused until m_gameTime+0x3C increments.
-            uint32_t prevTick = 0;
-            uintptr_t gtsAddr = 0;
-            int32_t origClamp = 0;
-            if (ReadGameTimeTickCounterSeh(mainPtr, prevTick) &&
-                ReadGameTimeSettingsClampTicksSeh(gtsAddr, origClamp) &&
-                WriteGameTimeSettingsClampTicksSeh(gtsAddr, 1)) {
-                g_stepPrevTick        = prevTick;
-                g_stepFramesWaited    = 0;
-                g_stepSavedClampTicks = origClamp;
-                g_stepSavedGtsAddr    = gtsAddr;
-                g_stepActive          = true;
-
-                OnSessionClockUnpaused();
-                reinterpret_cast<FnMainSetPaused>(kAddrMainSetPaused)(mainPtr, false);
-                engine::SetSimulationPaused(false);
-            }
-        } else {
-            // Detect if Frostbite externally cleared Main::m_isPaused (e.g. level unload path 0x1402811A0)
-            // so our MixManager ref-counts, session clock, and EngineSettings pause flag never drift.
-            bool enginePaused = false;
-            if (!ReadMainPausedSeh(mainPtr, enginePaused) || !enginePaused) {
-                DisengagePause(mainPtr, GateFailReason::ExternalUnpause);
-            }
+        // Detect if Frostbite externally cleared Main::m_isPaused (e.g. level unload path 0x1402811A0)
+        // so our MixManager ref-counts, session clock, and EngineSettings pause flag never drift.
+        bool enginePaused = false;
+        if (!ReadMainPausedSeh(mainPtr, enginePaused) || !enginePaused) {
+            DisengagePause(mainPtr, GateFailReason::ExternalUnpause);
         }
     } else if (snap.drivingMenuOpen &&
                (snap.menuRoot != g_lastLoggedBlockedMenuRoot || gate != g_lastLoggedBlockedReason)) {
@@ -3020,34 +2916,7 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
         ResetSessionClockOffset();
     }
 
-    const bool result = orig ? orig(mainPtr) : false;
-
-    // Complete deterministic +1 Tick step on the exact frame m_gameTime (+0x68) + 0x3C increments.
-    if (g_stepActive) {
-        ++g_stepFramesWaited;
-        uint32_t curTick = g_stepPrevTick;
-        const bool tickReadOk = ReadGameTimeTickCounterSeh(mainPtr, curTick);
-        if (!tickReadOk || curTick != g_stepPrevTick || g_stepFramesWaited >= 12u) {
-            const uint32_t prevTick = g_stepPrevTick;
-            const uint32_t frames   = g_stepFramesWaited;
-            RestoreStepClampTicksIfActive();
-
-            if (g_photoModePauseRequested.load(std::memory_order_acquire) &&
-                g_pausedByUs.load(std::memory_order_acquire)) {
-                OnSessionClockPaused();
-                reinterpret_cast<FnMainSetPaused>(kAddrMainSetPaused)(mainPtr, true);
-                engine::SetSimulationPaused(true);
-                SilenceXInputRumbleFallback();
-            }
-            log::Debug(
-                "SinglePlayerPauseFix: Photo Mode +1 tick step complete (tick %u -> %u, frames=%u).",
-                prevTick,
-                curTick,
-                frames);
-        }
-    }
-
-    return result;
+    return orig ? orig(mainPtr) : false;
 }
 
 } // namespace
@@ -3260,7 +3129,6 @@ void InstallSinglePlayerPauseFix() {
 void ShutdownSinglePlayerPauseFix() {
     SetPostUISystemUpdateCallback(nullptr);
     g_photoModePauseRequested.store(false, std::memory_order_release);
-    g_photoModeStepRequested.store(false, std::memory_order_release);
     g_photoModeTimeScaleActive.store(false, std::memory_order_release);
     g_photoModeTimeScale.store(1.0f, std::memory_order_release);
 
@@ -3293,7 +3161,6 @@ void ShutdownSinglePlayerPauseFix() {
                   g_activeHookCalls.load(std::memory_order_acquire));
     }
 
-    RestoreStepClampTicksIfActive();
     RestoreSavedTimeScaleIfActive();
 
     if (g_pausedByUs.load(std::memory_order_acquire) || g_audioPausedRoot) {
@@ -3328,18 +3195,7 @@ bool IsPhotoModePauseEligible() noexcept {
 }
 
 void SetPhotoModePauseRequested(bool paused) noexcept {
-    if (!paused) {
-        g_photoModeStepRequested.store(false, std::memory_order_release);
-    }
     g_photoModePauseRequested.store(paused, std::memory_order_release);
-}
-
-void RequestPhotoModeFrameStep() noexcept {
-    if (!g_installed.load(std::memory_order_acquire) ||
-        !g_photoModePauseRequested.load(std::memory_order_acquire)) {
-        return;
-    }
-    g_photoModeStepRequested.store(true, std::memory_order_release);
 }
 
 void SetPhotoModeTimeScale(float scale) noexcept {

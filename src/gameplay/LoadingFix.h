@@ -22,5 +22,6 @@ namespace ru::gameplay {
 //   unmount hitch) while keeping all readiness gates (StreamingGateMgr, TextureStreamingManager,
 //   VisualTerrain, FadeManager) 100% intact.
 void InstallLoadingFixes(bool fastLoading);
+void ShutdownLoadingFixes();
 
 } // namespace ru::gameplay

@@ -461,9 +461,9 @@ void SyncXInputPadInternalStateSeh(
 static_assert(std::atomic<DWORD>::is_always_lock_free);
 std::atomic<DWORD> g_comInitializedTids[64]{};
 
-void EnsureThreadComInitialized() noexcept {
+bool EnsureThreadComInitialized() noexcept {
     if (g_pfnRoInitialize == nullptr) {
-        return;
+        return false;
     }
 
     const DWORD tid = GetCurrentThreadId();
@@ -471,24 +471,34 @@ void EnsureThreadComInitialized() noexcept {
         for (DWORD probe = 0; probe < 4U; ++probe) {
             const DWORD idx = ((tid * 2654435761U) + probe) & 63U;
             if (g_comInitializedTids[idx].load(std::memory_order_acquire) == tid) {
-                return;
+                return true;
             }
         }
     }
 
     const HRESULT hr = g_pfnRoInitialize(RO_INIT_MULTITHREADED);
     // S_OK, S_FALSE, and RPC_E_CHANGED_MODE (thread already STA) all allow agile WGI calls.
-    if ((SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) && tid != 0) {
-        for (DWORD probe = 0; probe < 4U; ++probe) {
-            const DWORD idx = ((tid * 2654435761U) + probe) & 63U;
-            DWORD expected = 0;
-            if (g_comInitializedTids[idx].compare_exchange_strong(
-                    expected, tid, std::memory_order_acq_rel, std::memory_order_acquire) ||
-                expected == tid) {
-                break;
+    if (SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE) {
+        if (tid != 0) {
+            const DWORD primaryIdx = (tid * 2654435761U) & 63U;
+            bool stored = false;
+            for (DWORD probe = 0; probe < 4U; ++probe) {
+                const DWORD idx = (primaryIdx + probe) & 63U;
+                DWORD expected = 0;
+                if (g_comInitializedTids[idx].compare_exchange_strong(
+                        expected, tid, std::memory_order_acq_rel, std::memory_order_acquire) ||
+                    expected == tid) {
+                    stored = true;
+                    break;
+                }
+            }
+            if (!stored) {
+                g_comInitializedTids[primaryIdx].store(tid, std::memory_order_release);
             }
         }
+        return true;
     }
+    return false;
 }
 
 bool InitializeWinRtGamepadStatics() noexcept {
@@ -593,8 +603,6 @@ ABI::Windows::Gaming::Input::IGamepad* AcquireWgiGamepadForSlot(
         return nullptr;
     }
 
-    EnsureThreadComInitialized();
-
     const bool slot0Connected = IsSlot0Connected(nowMs);
     bool needRefresh = g_gamepadsDirty.load(std::memory_order_acquire);
     if (!needRefresh) {
@@ -633,7 +641,11 @@ ABI::Windows::Gaming::Input::IGamepad* AcquireWgiGamepadForSlot(
 
         ABI::Windows::Foundation::Collections::IVectorView<
             ABI::Windows::Gaming::Input::Gamepad*>* view = nullptr;
-        if (SUCCEEDED(g_gamepadStatics->get_Gamepads(&view)) && view != nullptr) {
+        HRESULT hrView = g_gamepadStatics->get_Gamepads(&view);
+        if (hrView == CO_E_NOTINITIALIZED && EnsureThreadComInitialized()) {
+            hrView = g_gamepadStatics->get_Gamepads(&view);
+        }
+        if (SUCCEEDED(hrView) && view != nullptr) {
             unsigned int count = 0;
             if (SUCCEEDED(view->get_Size(&count)) && count > 0) {
                 const uint32_t limit = count < kMaxXInputUsers ? count : kMaxXInputUsers;
@@ -823,7 +835,10 @@ bool TryApplyWgiVibration(
     vib.LeftTrigger  = lt;
     vib.RightTrigger = rt;
 
-    const HRESULT hr = gamepad->put_Vibration(vib);
+    HRESULT hr = gamepad->put_Vibration(vib);
+    if (hr == CO_E_NOTINITIALIZED && EnsureThreadComInitialized()) {
+        hr = gamepad->put_Vibration(vib);
+    }
     gamepad->Release();
 
     if (FAILED(hr)) {
@@ -1294,22 +1309,32 @@ void InstallImpulseTriggerSupport(bool enableImpulseTriggers) {
         "XInputPad::updateRumble");
 
     if (!okUpdateRumble || !okContinuous) {
+        g_enabled.store(false, std::memory_order_release);
         if (g_iatPatched.exchange(false, std::memory_order_acq_rel) && g_origXInputSetState != nullptr) {
             (void)ru::mem::PatchVtableSlot(
                 kAddrXInputSetStateIatSlot,
                 reinterpret_cast<void*>(g_origXInputSetState),
                 nullptr);
-            g_origXInputSetState = nullptr;
         }
         if (okUpdateRumble) {
             (void)MH_DisableHook(reinterpret_cast<LPVOID>(kAddrXInputPadUpdateRumble));
-            (void)MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrXInputPadUpdateRumble));
-            g_origXInputPadUpdateRumble = nullptr;
         }
         if (okContinuous) {
             (void)MH_DisableHook(reinterpret_cast<LPVOID>(kAddrVehicleContinuousRumble));
-            (void)MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrVehicleContinuousRumble));
-            g_origVehicleContinuousRumble = nullptr;
+        }
+        for (int i = 0; i < 100 && g_activeHookCalls.load(std::memory_order_acquire) != 0U; ++i) {
+            Sleep(1);
+        }
+        if (g_activeHookCalls.load(std::memory_order_acquire) == 0U) {
+            if (okUpdateRumble) {
+                (void)MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrXInputPadUpdateRumble));
+                g_origXInputPadUpdateRumble = nullptr;
+            }
+            if (okContinuous) {
+                (void)MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrVehicleContinuousRumble));
+                g_origVehicleContinuousRumble = nullptr;
+            }
+            g_origXInputSetState = nullptr;
         }
         g_installed.store(false, std::memory_order_release);
         ru::log::Error("ImpulseTriggers: aborted hook installation due to inline hook failure.");
@@ -1366,7 +1391,7 @@ void SetImpulseTriggersEnabled(bool enabled) {
     }
 }
 
-void ShutdownImpulseTriggerSupport() {
+void ShutdownImpulseTriggerSupport(bool inDllMain) {
     g_enabled.store(false, std::memory_order_release);
 
     const bool wasInstalled = g_installed.exchange(false, std::memory_order_acq_rel);
@@ -1374,10 +1399,7 @@ void ShutdownImpulseTriggerSupport() {
         return;
     }
 
-    // 1. Silence all active WGI motors before unpatching hooks and releasing COM objects.
-    ZeroAllWgiMotorsAndHandBackToXInput();
-
-    // 2. Restore NFS14.exe's XInputSetState IAT slot (0x1413AB148) if we patched it.
+    // 1. Restore NFS14.exe's XInputSetState IAT slot (0x1413AB148) and disable MinHooks first.
     if (g_iatPatched.exchange(false, std::memory_order_acq_rel) && g_origXInputSetState != nullptr) {
         (void)ru::mem::PatchVtableSlot(
             kAddrXInputSetStateIatSlot,
@@ -1385,7 +1407,6 @@ void ShutdownImpulseTriggerSupport() {
             nullptr);
     }
 
-    // 3. Disable MinHooks so no new calls enter our detours, then drain active calls.
     if (g_origXInputPadUpdateRumble != nullptr) {
         (void)MH_DisableHook(reinterpret_cast<LPVOID>(kAddrXInputPadUpdateRumble));
     }
@@ -1393,8 +1414,11 @@ void ShutdownImpulseTriggerSupport() {
         (void)MH_DisableHook(reinterpret_cast<LPVOID>(kAddrVehicleContinuousRumble));
     }
 
-    for (int i = 0; i < 100 && g_activeHookCalls.load(std::memory_order_acquire) != 0U; ++i) {
-        Sleep(1);
+    // Drain active hook calls BEFORE removing trampolines or zeroing WGI motors.
+    if (!inDllMain) {
+        for (int i = 0; i < 100 && g_activeHookCalls.load(std::memory_order_acquire) != 0U; ++i) {
+            Sleep(1);
+        }
     }
 
     if (g_activeHookCalls.load(std::memory_order_acquire) == 0U) {
@@ -1409,7 +1433,15 @@ void ShutdownImpulseTriggerSupport() {
         g_origXInputSetState = nullptr;
     }
 
-    // 4. Unregister WGI hotplug handlers and release cached IGamepad / IGamepadStatics refs.
+    // 2. Skip WinRT / COM teardown inside DllMain(DLL_PROCESS_DETACH) to avoid loader-lock deadlocks.
+    if (inDllMain) {
+        g_wgiReady.store(false, std::memory_order_release);
+        g_slot0Connected.store(false, std::memory_order_release);
+        return;
+    }
+
+    // 3. Silence active WGI motors, then unregister hotplug handlers and release COM refs.
+    ZeroAllWgiMotorsAndHandBackToXInput();
     g_wgiReady.store(false, std::memory_order_release);
 
     ABI::Windows::Gaming::Input::IGamepadStatics* statics = nullptr;

@@ -190,17 +190,23 @@ using FnThreadSleep         = void(__fastcall*)(uint32_t milliseconds);
 using FnUiLoadingTransition = bool(__fastcall*)(void* self, bool immediate);
 using FnSettingsGetCont     = void*(__fastcall*)(void* settingsMgr, const fb::ClassInfo* classInfo);
 
-FnCasBundleTurboLoop  g_origCasBundleTurboLoop = nullptr;
-FnCasBundleUpdate     g_origCasBundleUpdate    = nullptr;
-FnThreadSleep         g_origThreadSleep        = nullptr;
-FnUiLoadingTransition g_origUiLoadingShow      = nullptr;
-FnUiLoadingTransition g_origUiLoadingHide      = nullptr;
+std::atomic<FnCasBundleTurboLoop>  g_origCasBundleTurboLoop{nullptr};
+std::atomic<FnCasBundleUpdate>     g_origCasBundleUpdate{nullptr};
+std::atomic<FnThreadSleep>         g_origThreadSleep{nullptr};
+std::atomic<FnUiLoadingTransition> g_origUiLoadingShow{nullptr};
+std::atomic<FnUiLoadingTransition> g_origUiLoadingHide{nullptr};
 
-std::atomic<bool>    g_fastLoadingEnabled{false};
-std::atomic<bool>    g_hooksInstalled{false};
-std::atomic<bool>    g_turboGlobalsVerified{false};
-std::atomic<bool>    g_shouldUseTurboSlice{false};
-std::atomic<uint8_t> g_verifiedPollSiteMask{0};
+std::atomic<bool>     g_fastLoadingEnabled{false};
+std::atomic<bool>     g_hooksInstalled{false};
+std::atomic<uint32_t> g_activeHookCalls{0};
+std::atomic<bool>     g_turboGlobalsVerified{false};
+std::atomic<bool>     g_shouldUseTurboSlice{false};
+std::atomic<uint8_t>  g_verifiedPollSiteMask{0};
+
+struct ScopedLoadingHookCall {
+    ScopedLoadingHookCall() noexcept { g_activeHookCalls.fetch_add(1U, std::memory_order_acq_rel); }
+    ~ScopedLoadingHookCall() noexcept { g_activeHookCalls.fetch_sub(1U, std::memory_order_acq_rel); }
+};
 
 // Zero-TLS lock-free per-TID burst counters for Hooked_ThreadSleep (avoids implicit .tls directory
 // hazards on pre-existing engine/server threads and Wine/Proton ASI loaders).
@@ -590,19 +596,25 @@ void RefreshTurboSliceDecision() noexcept {
 }
 
 void __fastcall Hooked_CasBundleUpdate(void* self) {
+    ScopedLoadingHookCall activeGuard;
     SyncLoadingSettingsThrottled();
     // Compute turbo-slice decision right before CasBundleReadManager::update schedules turboLoop
     // (0x14017E9A6 -> 0x14070F7D0) so the worker job reads a pure acquire-atomic bool.
     RefreshTurboSliceDecision();
-    g_origCasBundleUpdate(self);
+    if (const auto orig = g_origCasBundleUpdate.load(std::memory_order_acquire)) {
+        orig(self);
+    }
 }
 
 void __fastcall Hooked_CasBundleTurboLoop(void* self, uint64_t isTurbo) {
+    ScopedLoadingHookCall activeGuard;
     uint64_t effectiveTurbo = isTurbo;
     if (g_shouldUseTurboSlice.load(std::memory_order_acquire)) {
         effectiveTurbo = 1ULL;
     }
-    g_origCasBundleTurboLoop(self, effectiveTurbo);
+    if (const auto orig = g_origCasBundleTurboLoop.load(std::memory_order_acquire)) {
+        orig(self, effectiveTurbo);
+    }
 }
 
 bool IsVerifiedSyncBundlePollCaller(uintptr_t retAddr) noexcept {
@@ -641,6 +653,7 @@ uint32_t NextSyncPollCountForCurrentThread() noexcept {
 }
 
 void __fastcall Hooked_ThreadSleep(uint32_t milliseconds) {
+    ScopedLoadingHookCall activeGuard;
     if (g_fastLoadingEnabled.load(std::memory_order_acquire)) {
         const auto retAddr = reinterpret_cast<uintptr_t>(_ReturnAddress());
         if (IsVerifiedSyncBundlePollCaller(retAddr)) {
@@ -660,27 +673,33 @@ void __fastcall Hooked_ThreadSleep(uint32_t milliseconds) {
             return;
         }
     }
-    g_origThreadSleep(milliseconds);
+    if (const auto orig = g_origThreadSleep.load(std::memory_order_acquire)) {
+        orig(milliseconds);
+    }
 }
 
 bool __fastcall Hooked_UiLoadingShow(void* self, bool immediate) {
+    ScopedLoadingHookCall activeGuard;
     if (g_fastLoadingEnabled.load(std::memory_order_acquire)) {
         // Force ShowImmediate ([self + 0xC8] = 0.0f): getOverlayAlpha (0x1407AE010) renders 100%
         // opaque on frame 1 and OnShown (0x1407B2E71) still waits for Scaleform visual readiness
         // ([self + 0x118] == 1), removing the extra 300 ms State 4 timer wait.
         immediate = true;
     }
-    return g_origUiLoadingShow(self, immediate);
+    const auto orig = g_origUiLoadingShow.load(std::memory_order_acquire);
+    return orig ? orig(self, immediate) : false;
 }
 
 bool __fastcall Hooked_UiLoadingHide(void* self, bool immediate) {
+    ScopedLoadingHookCall activeGuard;
     if (g_fastLoadingEnabled.load(std::memory_order_acquire)) {
         // Force HideImmediate ([self + 0xC8] = 0.0f): removes the 300 ms post-load State 6 hold
         // after StreamingGateMgr has already finished and prevents %s_UiLoadingSp from unmounting
         // synchronously 300 ms into live gameplay.
         immediate = true;
     }
-    return g_origUiLoadingHide(self, immediate);
+    const auto orig = g_origUiLoadingHide.load(std::memory_order_acquire);
+    return orig ? orig(self, immediate) : false;
 }
 
 } // namespace
@@ -729,20 +748,32 @@ void InstallLoadingFixes(bool fastLoading) {
         mem::IsMemoryReadable(kAddrCasBundleUpdate, sizeof(kSigCasBundleUpdate)) &&
         std::memcmp(reinterpret_cast<const void*>(kAddrCasBundleTurboLoop), kSigCasBundleTurboLoop, sizeof(kSigCasBundleTurboLoop)) == 0 &&
         std::memcmp(reinterpret_cast<const void*>(kAddrCasBundleUpdate), kSigCasBundleUpdate, sizeof(kSigCasBundleUpdate)) == 0) {
+        FnCasBundleTurboLoop origTurbo  = nullptr;
+        FnCasBundleUpdate    origUpdate = nullptr;
         const MH_STATUS stTurbo = MH_CreateHook(
             reinterpret_cast<LPVOID>(kAddrCasBundleTurboLoop),
             reinterpret_cast<LPVOID>(&Hooked_CasBundleTurboLoop),
-            reinterpret_cast<LPVOID*>(&g_origCasBundleTurboLoop));
+            reinterpret_cast<LPVOID*>(&origTurbo));
         const MH_STATUS stUpdate = MH_CreateHook(
             reinterpret_cast<LPVOID>(kAddrCasBundleUpdate),
             reinterpret_cast<LPVOID>(&Hooked_CasBundleUpdate),
-            reinterpret_cast<LPVOID*>(&g_origCasBundleUpdate));
-        if (stTurbo == MH_OK && stUpdate == MH_OK &&
-            MH_EnableHook(reinterpret_cast<LPVOID>(kAddrCasBundleTurboLoop)) == MH_OK &&
-            MH_EnableHook(reinterpret_cast<LPVOID>(kAddrCasBundleUpdate)) == MH_OK) {
-            ++installedGroupCount;
-            SyncLoadingSettingsThrottled();
-            RefreshTurboSliceDecision();
+            reinterpret_cast<LPVOID*>(&origUpdate));
+        if (stTurbo == MH_OK && stUpdate == MH_OK) {
+            g_origCasBundleTurboLoop.store(origTurbo, std::memory_order_release);
+            g_origCasBundleUpdate.store(origUpdate, std::memory_order_release);
+            if (MH_QueueEnableHook(reinterpret_cast<LPVOID>(kAddrCasBundleTurboLoop)) == MH_OK &&
+                MH_QueueEnableHook(reinterpret_cast<LPVOID>(kAddrCasBundleUpdate)) == MH_OK &&
+                MH_ApplyQueued() == MH_OK) {
+                ++installedGroupCount;
+                SyncLoadingSettingsThrottled();
+                RefreshTurboSliceDecision();
+            } else {
+                RollbackMinHook(kAddrCasBundleTurboLoop);
+                RollbackMinHook(kAddrCasBundleUpdate);
+                g_origCasBundleTurboLoop.store(nullptr, std::memory_order_release);
+                g_origCasBundleUpdate.store(nullptr, std::memory_order_release);
+                log::Warn("LoadingFix: Failed to enable CasBundleReadManager hooks; rolled back.");
+            }
         } else {
             if (stTurbo == MH_OK) {
                 RollbackMinHook(kAddrCasBundleTurboLoop);
@@ -750,8 +781,8 @@ void InstallLoadingFixes(bool fastLoading) {
             if (stUpdate == MH_OK) {
                 RollbackMinHook(kAddrCasBundleUpdate);
             }
-            g_origCasBundleTurboLoop = nullptr;
-            g_origCasBundleUpdate    = nullptr;
+            g_origCasBundleTurboLoop.store(nullptr, std::memory_order_release);
+            g_origCasBundleUpdate.store(nullptr, std::memory_order_release);
             log::Warn(
                 "LoadingFix: Failed to hook CasBundleReadManager (turbo=%d, update=%d); rolled back.",
                 static_cast<int>(stTurbo),
@@ -782,17 +813,23 @@ void InstallLoadingFixes(bool fastLoading) {
         VerifyPdataBounds(kAddrThreadSleep, kAddrThreadSleepEnd) &&
         mem::IsMemoryReadable(kAddrThreadSleep, sizeof(kSigThreadSleep)) &&
         std::memcmp(reinterpret_cast<const void*>(kAddrThreadSleep), kSigThreadSleep, sizeof(kSigThreadSleep)) == 0) {
+        FnThreadSleep origSleep = nullptr;
         const MH_STATUS stSleep = MH_CreateHook(
             reinterpret_cast<LPVOID>(kAddrThreadSleep),
             reinterpret_cast<LPVOID>(&Hooked_ThreadSleep),
-            reinterpret_cast<LPVOID*>(&g_origThreadSleep));
-        if (stSleep == MH_OK && MH_EnableHook(reinterpret_cast<LPVOID>(kAddrThreadSleep)) == MH_OK) {
-            ++installedGroupCount;
-        } else {
-            if (stSleep == MH_OK) {
+            reinterpret_cast<LPVOID*>(&origSleep));
+        if (stSleep == MH_OK) {
+            g_origThreadSleep.store(origSleep, std::memory_order_release);
+            if (MH_QueueEnableHook(reinterpret_cast<LPVOID>(kAddrThreadSleep)) == MH_OK &&
+                MH_ApplyQueued() == MH_OK) {
+                ++installedGroupCount;
+            } else {
                 RollbackMinHook(kAddrThreadSleep);
+                g_origThreadSleep.store(nullptr, std::memory_order_release);
+                log::Warn("LoadingFix: Failed to enable Thread::sleep hook at 0x%llX; rolled back.",
+                          static_cast<unsigned long long>(kAddrThreadSleep));
             }
-            g_origThreadSleep = nullptr;
+        } else {
             log::Warn("LoadingFix: Failed to hook Thread::sleep at 0x%llX (status=%d).",
                       static_cast<unsigned long long>(kAddrThreadSleep),
                       static_cast<int>(stSleep));
@@ -813,18 +850,30 @@ void InstallLoadingFixes(bool fastLoading) {
         std::memcmp(reinterpret_cast<const void*>(kAddrUiLoadingHide), kSigUiLoadingPrologue, sizeof(kSigUiLoadingPrologue)) == 0 &&
         std::memcmp(reinterpret_cast<const void*>(kAddrUiLoadingShowTimer), kSigUiLoadingHoldTimer, sizeof(kSigUiLoadingHoldTimer)) == 0 &&
         std::memcmp(reinterpret_cast<const void*>(kAddrUiLoadingHideTimer), kSigUiLoadingHoldTimer, sizeof(kSigUiLoadingHoldTimer)) == 0) {
+        FnUiLoadingTransition origShow = nullptr;
+        FnUiLoadingTransition origHide = nullptr;
         const MH_STATUS stShow = MH_CreateHook(
             reinterpret_cast<LPVOID>(kAddrUiLoadingShow),
             reinterpret_cast<LPVOID>(&Hooked_UiLoadingShow),
-            reinterpret_cast<LPVOID*>(&g_origUiLoadingShow));
+            reinterpret_cast<LPVOID*>(&origShow));
         const MH_STATUS stHide = MH_CreateHook(
             reinterpret_cast<LPVOID>(kAddrUiLoadingHide),
             reinterpret_cast<LPVOID>(&Hooked_UiLoadingHide),
-            reinterpret_cast<LPVOID*>(&g_origUiLoadingHide));
-        if (stShow == MH_OK && stHide == MH_OK &&
-            MH_EnableHook(reinterpret_cast<LPVOID>(kAddrUiLoadingShow)) == MH_OK &&
-            MH_EnableHook(reinterpret_cast<LPVOID>(kAddrUiLoadingHide)) == MH_OK) {
-            ++installedGroupCount;
+            reinterpret_cast<LPVOID*>(&origHide));
+        if (stShow == MH_OK && stHide == MH_OK) {
+            g_origUiLoadingShow.store(origShow, std::memory_order_release);
+            g_origUiLoadingHide.store(origHide, std::memory_order_release);
+            if (MH_QueueEnableHook(reinterpret_cast<LPVOID>(kAddrUiLoadingShow)) == MH_OK &&
+                MH_QueueEnableHook(reinterpret_cast<LPVOID>(kAddrUiLoadingHide)) == MH_OK &&
+                MH_ApplyQueued() == MH_OK) {
+                ++installedGroupCount;
+            } else {
+                RollbackMinHook(kAddrUiLoadingShow);
+                RollbackMinHook(kAddrUiLoadingHide);
+                g_origUiLoadingShow.store(nullptr, std::memory_order_release);
+                g_origUiLoadingHide.store(nullptr, std::memory_order_release);
+                log::Warn("LoadingFix: Failed to enable UiLoadingScreen show/hide hooks; rolled back.");
+            }
         } else {
             if (stShow == MH_OK) {
                 RollbackMinHook(kAddrUiLoadingShow);
@@ -832,8 +881,8 @@ void InstallLoadingFixes(bool fastLoading) {
             if (stHide == MH_OK) {
                 RollbackMinHook(kAddrUiLoadingHide);
             }
-            g_origUiLoadingShow = nullptr;
-            g_origUiLoadingHide = nullptr;
+            g_origUiLoadingShow.store(nullptr, std::memory_order_release);
+            g_origUiLoadingHide.store(nullptr, std::memory_order_release);
             log::Warn(
                 "LoadingFix: Failed to hook UiLoadingScreen show/hide (show=%d, hide=%d); rolled back.",
                 static_cast<int>(stShow),
@@ -851,6 +900,40 @@ void InstallLoadingFixes(bool fastLoading) {
         validPollCount,
         static_cast<unsigned long long>(kAddrUiLoadingShow),
         static_cast<unsigned long long>(kAddrUiLoadingHide));
+}
+
+void ShutdownLoadingFixes() {
+    g_fastLoadingEnabled.store(false, std::memory_order_release);
+    if (!g_hooksInstalled.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    static constexpr uintptr_t kTargets[5] = {
+        kAddrCasBundleTurboLoop,
+        kAddrCasBundleUpdate,
+        kAddrThreadSleep,
+        kAddrUiLoadingShow,
+        kAddrUiLoadingHide,
+    };
+    for (const uintptr_t addr : kTargets) {
+        (void)MH_QueueDisableHook(reinterpret_cast<LPVOID>(addr));
+    }
+    (void)MH_ApplyQueued();
+
+    for (int i = 0; i < 200 && g_activeHookCalls.load(std::memory_order_acquire) != 0U; ++i) {
+        Sleep(1);
+    }
+
+    if (g_activeHookCalls.load(std::memory_order_acquire) == 0U) {
+        for (const uintptr_t addr : kTargets) {
+            (void)MH_RemoveHook(reinterpret_cast<LPVOID>(addr));
+        }
+        g_origCasBundleTurboLoop.store(nullptr, std::memory_order_release);
+        g_origCasBundleUpdate.store(nullptr, std::memory_order_release);
+        g_origThreadSleep.store(nullptr, std::memory_order_release);
+        g_origUiLoadingShow.store(nullptr, std::memory_order_release);
+        g_origUiLoadingHide.store(nullptr, std::memory_order_release);
+    }
 }
 
 } // namespace ru::gameplay

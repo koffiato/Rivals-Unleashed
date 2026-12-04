@@ -34,7 +34,7 @@ void InstallSinglePlayerPauseFix();
 // mixer cycles ([audioCoreSys + 0x220]), and clears EngineSettings pause state.
 void ShutdownSinglePlayerPauseFix();
 
-// Photo Mode pause / frame-step / slow-mo integration API (reuses verified 5-factor Solo SP gate):
+// Photo Mode pause / slow-mo integration API (reuses verified 5-factor Solo SP gate):
 // Returns true if the current session is eligible for simulation pause in Photo Mode
 // (ClientState_Ingame, not in Hideout/Garage, local non-loading Server, <= 1 ServerPeer
 // connection, offline/Single-Player AllDrive state). Independent of SinglePlayerPause INI toggle.
@@ -43,10 +43,6 @@ bool IsPhotoModePauseEligible() noexcept;
 // Engages or disengages simulation pause on behalf of Photo Mode (coexists cleanly with
 // Driving Pause Menu pause via logical OR; silences world audio clicklessly & zeroes rumble).
 void SetPhotoModePauseRequested(bool paused) noexcept;
-
-// Deterministically advances simulation by strictly +1 physics tick (1/30 s) while paused
-// in Photo Mode via GameTimeSettings::ClampTicks (+0x44) = 1 and Main::m_gameTime (+0x68) + 0x3C.
-void RequestPhotoModeFrameStep() noexcept;
 
 // Sets Slow-Mo GameTimeSettings::TimeScale (+0x48) in [0.05f, 1.0f] when unpaused in Solo SP.
 // Passing <= 0.0f or >= 0.9999f restores normal time scale cleanly.
