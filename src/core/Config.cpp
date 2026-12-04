@@ -525,6 +525,10 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.resolutionScale = ParseResolutionScale(val, loaded.resolutionScale);
                 continue;
             }
+            if (key == "hbaofull") {
+                loaded.hbaoFull = ParseBool(val, loaded.hbaoFull);
+                continue;
+            }
         }
 
         if (section == "framerate" || section.empty()) {
@@ -728,6 +732,7 @@ bool Config::Save() {
     const std::string valWindowMode      = FormatWindowModeValue(snap.windowMode);
     const std::string valAntiAliasing    = FormatAntiAliasingValue(snap.antiAliasing);
     const std::string valResolutionScale = std::to_string(snap.resolutionScale);
+    const std::string valHbaoFull        = FormatBoolValue(snap.hbaoFull);
     const std::string valMasterVolume    = std::to_string(snap.masterVolume);
     const std::string valSpeakers        = FormatAudioSpeakersValue(snap.speakers);
     const std::string valImpulseTriggers         = FormatBoolValue(snap.enableImpulseTriggers);
@@ -796,6 +801,7 @@ bool Config::Save() {
     bool updatedWindowMode      = false;
     bool updatedAntiAliasing    = false;
     bool updatedResolutionScale = false;
+    bool updatedHbaoFull        = false;
     bool updatedMasterVolume    = false;
     bool updatedSpeakers        = false;
     bool updatedImpulseTriggers        = false;
@@ -846,6 +852,9 @@ bool Config::Save() {
                            (key == "resolutionscale" || key == "renderscale")) {
                     line = ReplaceKeyLineValue(line, "ResolutionScale", valResolutionScale);
                     updatedResolutionScale = true;
+                } else if (isDisplayGraphicsOrFramerate && key == "hbaofull") {
+                    line = ReplaceKeyLineValue(line, "HbaoFull", valHbaoFull);
+                    updatedHbaoFull = true;
                 } else if ((section == "displayandinput" || section.empty()) &&
                            (key == "enableimpulsetriggers" || key == "impulsetriggers")) {
                     line = ReplaceKeyLineValue(line, "EnableImpulseTriggers", valImpulseTriggers);
@@ -961,6 +970,13 @@ bool Config::Save() {
             insertUnderSection("Graphics", "graphics", "ResolutionScale = " + valResolutionScale);
         } else {
             insertUnderSection("DisplayAndInput", "displayandinput", "ResolutionScale = " + valResolutionScale);
+        }
+    }
+    if (!updatedHbaoFull) {
+        if (hasGraphicsSection) {
+            insertUnderSection("Graphics", "graphics", "HbaoFull = " + valHbaoFull);
+        } else {
+            insertUnderSection("DisplayAndInput", "displayandinput", "HbaoFull = " + valHbaoFull);
         }
     }
     if (!updatedMasterVolume) {

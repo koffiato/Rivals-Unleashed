@@ -41,6 +41,7 @@ struct Config {
     WindowMode windowMode = WindowMode::Borderless;
     AntiAliasingMode antiAliasing = AntiAliasingMode::SMAA;
     int resolutionScale = 100;
+    bool hbaoFull = false;
     bool fixHighDpiScaling = true;
     bool fixKeyboardInput = true;
     bool enableImpulseTriggers = true;
