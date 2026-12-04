@@ -195,8 +195,24 @@ std::atomic<uint32_t>  g_initialBootFocusAttempts{0};
 std::atomic<ULONGLONG> g_initialBootFocusStartTick{0};
 std::atomic<ULONGLONG> g_nextInitialBootFocusTick{0};
 
+void ClearCachedInputOnFocusLoss() noexcept {
+    AcquireSRWLockExclusive(&g_kbStateLock);
+    std::memset(g_rawKeyboardKeys, 0, sizeof(g_rawKeyboardKeys));
+    ReleaseSRWLockExclusive(&g_kbStateLock);
+    g_hasRawKeyboardState.store(false, std::memory_order_release);
+    g_mouseButtons.store(0u, std::memory_order_release);
+    g_mouseDeltaX.store(0, std::memory_order_relaxed);
+    g_mouseDeltaY.store(0, std::memory_order_relaxed);
+    g_mouseWheelDelta.store(0, std::memory_order_relaxed);
+}
+
 void ClaimInitialBootFocusOnOwnerThread(HWND hwnd) noexcept {
     if (g_initialBootFocusDone.load(std::memory_order_acquire) || !hwnd || !IsWindow(hwnd)) {
+        return;
+    }
+    if (Config::Get().windowMode == WindowMode::Fullscreen ||
+        g_isSwapChainExclusive.load(std::memory_order_acquire)) {
+        g_initialBootFocusDone.store(true, std::memory_order_release);
         return;
     }
 
@@ -268,6 +284,11 @@ void ClaimInitialBootFocusOnOwnerThread(HWND hwnd) noexcept {
 
 void RequestInitialBootFocusIfNeeded(HWND hwnd) noexcept {
     if (g_initialBootFocusDone.load(std::memory_order_acquire) || !hwnd || !IsWindow(hwnd)) {
+        return;
+    }
+    if (Config::Get().windowMode == WindowMode::Fullscreen ||
+        g_isSwapChainExclusive.load(std::memory_order_acquire)) {
+        g_initialBootFocusDone.store(true, std::memory_order_release);
         return;
     }
 
@@ -381,7 +402,7 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                             }
                         }
                         if (suppressed) {
-                            return 0;
+                            return DefWindowProcW(hwnd, msg, wParam, lParam);
                         }
                     }
                 }
@@ -421,13 +442,13 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             break;
         }
         case WM_KILLFOCUS:
-            g_mouseButtons.store(0u, std::memory_order_release);
+            ClearCachedInputOnFocusLoss();
             break;
         case WM_ACTIVATEAPP:
             if (wParam != FALSE) {
                 g_initialBootFocusDone.store(true, std::memory_order_release);
             } else {
-                g_mouseButtons.store(0u, std::memory_order_release);
+                ClearCachedInputOnFocusLoss();
             }
             break;
         case WM_NCDESTROY: {
@@ -1445,6 +1466,11 @@ public:
             } else {
                 g_suppressBufferedKeyboard.store(false, std::memory_order_release);
             }
+        } else if (FAILED(hr) && cbData == 256u) {
+            AcquireSRWLockExclusive(&g_kbStateLock);
+            std::memset(g_rawKeyboardKeys, 0, sizeof(g_rawKeyboardKeys));
+            ReleaseSRWLockExclusive(&g_kbStateLock);
+            g_hasRawKeyboardState.store(false, std::memory_order_release);
         }
         return hr;
     }
@@ -2057,17 +2083,28 @@ void ShutdownDisplayAndInputHooks() noexcept {
     HWND hwnd = nullptr;
     WNDPROC origProc = nullptr;
     AcquireSRWLockExclusive(&g_wndProcLock);
-    hwnd              = g_subclassedHwnd;
-    origProc          = g_origGameWndProc;
-    g_subclassedHwnd  = nullptr;
-    g_origGameWndProc = nullptr;
+    hwnd     = g_subclassedHwnd;
+    origProc = g_origGameWndProc;
     ReleaseSRWLockExclusive(&g_wndProcLock);
 
     if (hwnd && origProc && IsWindow(hwnd)) {
         const LONG_PTR cur = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
         if (cur == reinterpret_cast<LONG_PTR>(&Hooked_GameWndProc)) {
-            SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origProc));
+            if (SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origProc)) != 0 ||
+                GetLastError() == ERROR_SUCCESS) {
+                AcquireSRWLockExclusive(&g_wndProcLock);
+                if (g_subclassedHwnd == hwnd && g_origGameWndProc == origProc) {
+                    g_subclassedHwnd  = nullptr;
+                    g_origGameWndProc = nullptr;
+                }
+                ReleaseSRWLockExclusive(&g_wndProcLock);
+            }
         }
+    } else {
+        AcquireSRWLockExclusive(&g_wndProcLock);
+        g_subclassedHwnd  = nullptr;
+        g_origGameWndProc = nullptr;
+        ReleaseSRWLockExclusive(&g_wndProcLock);
     }
 
     for (int i = 0; i < 50 && g_activeWndProcCalls.load(std::memory_order_acquire) != 0u; ++i) {
