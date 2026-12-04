@@ -312,9 +312,9 @@ using FnRenderViewSetJitterOffset     = void(__fastcall*)(void* renderView, cons
 using FnRenderViewUpdateMatrices      = void(__fastcall*)(void* renderView);
 
 SRWLOCK g_iatHookLock = SRWLOCK_INIT;
-FnGetMainArgs g_origGetMainArgs         = nullptr;
-FnInitTerm g_origInitTerm               = nullptr;
-FnGetCommandLineA g_origGetCommandLineA = nullptr;
+std::atomic<FnGetMainArgs> g_origGetMainArgs{nullptr};
+std::atomic<FnInitTerm> g_origInitTerm{nullptr};
+std::atomic<FnGetCommandLineA> g_origGetCommandLineA{nullptr};
 bool g_hookedGetMainArgs     = false;
 bool g_hookedInitTerm        = false;
 bool g_hookedGetCommandLineA = false;
@@ -652,16 +652,22 @@ bool IsPointerInsideModule(HMODULE mod, const void* ptr) {
 
 void RestoreEarlyIatHooks() {
     AcquireSRWLockExclusive(&g_iatHookLock);
-    if (g_hookedGetMainArgs && g_origGetMainArgs) {
-        mem::PatchVtableSlot(kIatMsvcrGetMainArgs, reinterpret_cast<void*>(g_origGetMainArgs), nullptr);
+    if (g_hookedGetMainArgs) {
+        if (const FnGetMainArgs orig = g_origGetMainArgs.load(std::memory_order_acquire)) {
+            mem::PatchVtableSlot(kIatMsvcrGetMainArgs, reinterpret_cast<void*>(orig), nullptr);
+        }
         g_hookedGetMainArgs = false;
     }
-    if (g_hookedInitTerm && g_origInitTerm) {
-        mem::PatchVtableSlot(kIatMsvcrInitTerm, reinterpret_cast<void*>(g_origInitTerm), nullptr);
+    if (g_hookedInitTerm) {
+        if (const FnInitTerm orig = g_origInitTerm.load(std::memory_order_acquire)) {
+            mem::PatchVtableSlot(kIatMsvcrInitTerm, reinterpret_cast<void*>(orig), nullptr);
+        }
         g_hookedInitTerm = false;
     }
-    if (g_hookedGetCommandLineA && g_origGetCommandLineA) {
-        mem::PatchVtableSlot(kIatKernelGetCmdLineA, reinterpret_cast<void*>(g_origGetCommandLineA), nullptr);
+    if (g_hookedGetCommandLineA) {
+        if (const FnGetCommandLineA orig = g_origGetCommandLineA.load(std::memory_order_acquire)) {
+            mem::PatchVtableSlot(kIatKernelGetCmdLineA, reinterpret_cast<void*>(orig), nullptr);
+        }
         g_hookedGetCommandLineA = false;
     }
     g_armedIatHookCount.store(0, std::memory_order_release);
@@ -931,7 +937,7 @@ void FireEngineReadyInternal(const char* triggerSource) {
 }
 
 void __cdecl Hooked_InitTerm(void* pfbegin, void* pfend) {
-    const FnInitTerm orig = g_origInitTerm;
+    const FnInitTerm orig = g_origInitTerm.load(std::memory_order_acquire);
     if (orig) {
         orig(pfbegin, pfend);
     }
@@ -948,12 +954,12 @@ int __cdecl Hooked_GetMainArgs(int* argc, char*** argv, char*** env, int doWildC
     if (!g_engineReadyFired.load(std::memory_order_acquire) && mem::IsExecutableUnpacked()) {
         FireEngineReadyInternal("MSVCR110!__getmainargs");
     }
-    const FnGetMainArgs orig = g_origGetMainArgs;
+    const FnGetMainArgs orig = g_origGetMainArgs.load(std::memory_order_acquire);
     return orig ? orig(argc, argv, env, doWildCard, startInfo) : 0;
 }
 
 LPSTR WINAPI Hooked_GetCommandLineA() {
-    const FnGetCommandLineA orig = g_origGetCommandLineA;
+    const FnGetCommandLineA orig = g_origGetCommandLineA.load(std::memory_order_acquire);
     LPSTR cmd = orig ? orig() : nullptr;
     if (!g_engineReadyFired.load(std::memory_order_acquire) && mem::IsExecutableUnpacked()) {
         FireEngineReadyInternal("KERNEL32!GetCommandLineA");
@@ -978,11 +984,16 @@ int TryArmEarlyIatHooks(bool logDiagnostics) {
         if (!g_hookedInitTerm && mem::IsMemoryReadable(kIatMsvcrInitTerm, sizeof(void*))) {
             void* cur = *reinterpret_cast<void* const*>(kIatMsvcrInitTerm);
             if (IsPointerInsideModule(hMsvcr, cur)) {
+                g_origInitTerm.store(reinterpret_cast<FnInitTerm>(cur), std::memory_order_release);
                 void* orig = nullptr;
                 if (mem::PatchVtableSlot(kIatMsvcrInitTerm, reinterpret_cast<void*>(&Hooked_InitTerm), &orig)) {
-                    g_origInitTerm = reinterpret_cast<FnInitTerm>(orig);
+                    if (orig) {
+                        g_origInitTerm.store(reinterpret_cast<FnInitTerm>(orig), std::memory_order_release);
+                    }
                     g_hookedInitTerm = true;
                     ++newlyArmed;
+                } else {
+                    g_origInitTerm.store(nullptr, std::memory_order_release);
                 }
             }
         }
@@ -990,11 +1001,16 @@ int TryArmEarlyIatHooks(bool logDiagnostics) {
         if (!g_hookedGetMainArgs && mem::IsMemoryReadable(kIatMsvcrGetMainArgs, sizeof(void*))) {
             void* cur = *reinterpret_cast<void* const*>(kIatMsvcrGetMainArgs);
             if (IsPointerInsideModule(hMsvcr, cur)) {
+                g_origGetMainArgs.store(reinterpret_cast<FnGetMainArgs>(cur), std::memory_order_release);
                 void* orig = nullptr;
                 if (mem::PatchVtableSlot(kIatMsvcrGetMainArgs, reinterpret_cast<void*>(&Hooked_GetMainArgs), &orig)) {
-                    g_origGetMainArgs = reinterpret_cast<FnGetMainArgs>(orig);
+                    if (orig) {
+                        g_origGetMainArgs.store(reinterpret_cast<FnGetMainArgs>(orig), std::memory_order_release);
+                    }
                     g_hookedGetMainArgs = true;
                     ++newlyArmed;
+                } else {
+                    g_origGetMainArgs.store(nullptr, std::memory_order_release);
                 }
             }
         }
@@ -1004,11 +1020,16 @@ int TryArmEarlyIatHooks(bool logDiagnostics) {
     if (hKernel32 && !g_hookedGetCommandLineA && mem::IsMemoryReadable(kIatKernelGetCmdLineA, sizeof(void*))) {
         void* cur = *reinterpret_cast<void* const*>(kIatKernelGetCmdLineA);
         if (IsPointerInsideModule(hKernel32, cur)) {
+            g_origGetCommandLineA.store(reinterpret_cast<FnGetCommandLineA>(cur), std::memory_order_release);
             void* orig = nullptr;
             if (mem::PatchVtableSlot(kIatKernelGetCmdLineA, reinterpret_cast<void*>(&Hooked_GetCommandLineA), &orig)) {
-                g_origGetCommandLineA = reinterpret_cast<FnGetCommandLineA>(orig);
+                if (orig) {
+                    g_origGetCommandLineA.store(reinterpret_cast<FnGetCommandLineA>(orig), std::memory_order_release);
+                }
                 g_hookedGetCommandLineA = true;
                 ++newlyArmed;
+            } else {
+                g_origGetCommandLineA.store(nullptr, std::memory_order_release);
             }
         }
     }
@@ -1514,7 +1535,8 @@ void ApplySettingsToContainer(
     const fb::ClassInfo* typeInfo,
     void* rawContainer,
     bool forceDisplayRequery,
-    bool enforceFullscreenFlags) {
+    bool enforceFullscreenFlags,
+    bool* outRestoredResample = nullptr) {
     if (!typeInfo || !rawContainer) {
         return;
     }
@@ -1810,6 +1832,9 @@ void ApplySettingsToContainer(
             if (g_settingsMeta.offRenderScaleResampleMode != 0) {
                 *reinterpret_cast<int32_t*>(bytes + g_settingsMeta.offRenderScaleResampleMode) = g_savedResampleMode;
             }
+            if (outRestoredResample) {
+                *outRestoredResample = true;
+            }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
         return;
@@ -1914,6 +1939,7 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
 
     uintptr_t syncedGameRenderAddr  = 0;
     uintptr_t syncedWorldRenderAddr = 0;
+    bool restoredResample           = false;
     for (const fb::ClassInfo* ci : targets) {
         if (!ci) {
             continue;
@@ -1923,7 +1949,7 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
         uintptr_t contVft = 0;
         if (ValidateSettingsContainerSeh(contAddr, ci->getSize(), contVft) &&
             mem::IsRangeWithin(contVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
-            ApplySettingsToContainer(ci, container, forceDisplayRequery, enforceFullscreenFlags);
+            ApplySettingsToContainer(ci, container, forceDisplayRequery, enforceFullscreenFlags, &restoredResample);
             if (ci == g_settingsMeta.ciGameRenderSettings) {
                 syncedGameRenderAddr = contAddr;
             } else if (ci == g_settingsMeta.ciWorldRenderSettings) {
@@ -1971,12 +1997,13 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
                     g_settingsMeta.ciWorldRenderSettings,
                     reinterpret_cast<void*>(globalWrs),
                     forceDisplayRequery,
-                    enforceFullscreenFlags);
+                    enforceFullscreenFlags,
+                    &restoredResample);
             }
         }
     }
 
-    if (g_pendingResampleRestore.load(std::memory_order_acquire)) {
+    if (restoredResample) {
         AcquireSRWLockExclusive(&g_settingsSyncLock);
         const float activeTemp = g_tempResolutionScaleOverride.load(std::memory_order_acquire);
         if (!std::isfinite(activeTemp) || activeTemp <= 0.0f) {
@@ -2000,6 +2027,7 @@ void SyncResolutionScaleContainersOnly() {
 
     uintptr_t syncedGameRenderAddr  = 0;
     uintptr_t syncedWorldRenderAddr = 0;
+    bool restoredResample           = false;
     const fb::ClassInfo* const targets[] = {
         g_settingsMeta.ciGameRenderSettings,
         g_settingsMeta.ciWorldRenderSettings,
@@ -2013,7 +2041,7 @@ void SyncResolutionScaleContainersOnly() {
         uintptr_t contVft = 0;
         if (ValidateSettingsContainerSeh(contAddr, ci->getSize(), contVft) &&
             mem::IsRangeWithin(contVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
-            ApplySettingsToContainer(ci, container, false, false);
+            ApplySettingsToContainer(ci, container, false, false, &restoredResample);
             if (ci == g_settingsMeta.ciGameRenderSettings) {
                 syncedGameRenderAddr = contAddr;
             } else if (ci == g_settingsMeta.ciWorldRenderSettings) {
@@ -2057,12 +2085,13 @@ void SyncResolutionScaleContainersOnly() {
                     g_settingsMeta.ciWorldRenderSettings,
                     reinterpret_cast<void*>(globalWrs),
                     false,
-                    false);
+                    false,
+                    &restoredResample);
             }
         }
     }
 
-    if (g_pendingResampleRestore.load(std::memory_order_acquire)) {
+    if (restoredResample) {
         AcquireSRWLockExclusive(&g_settingsSyncLock);
         const float activeTemp = g_tempResolutionScaleOverride.load(std::memory_order_acquire);
         if (!std::isfinite(activeTemp) || activeTemp <= 0.0f) {
@@ -2255,16 +2284,20 @@ void InstallStartupPopupBypassHook() {
         return;
     }
 
+    g_origClientPresenceEvent = *reinterpret_cast<const FnEntityEvent*>(kVtableSlotClientPresenceEvent);
     void* orig = nullptr;
     if (mem::PatchVtableSlot(
             kVtableSlotClientPresenceEvent,
             reinterpret_cast<void*>(&Hooked_ClientPresenceEntityEvent),
             &orig)) {
-        g_origClientPresenceEvent = reinterpret_cast<FnEntityEvent>(orig);
+        if (orig) {
+            g_origClientPresenceEvent = reinterpret_cast<FnEntityEvent>(orig);
+        }
         log::Info(
             "StartupFlow: installed ClientPresenceEntity::event startup popup bypass at vtable slot 0x%llX.",
             static_cast<unsigned long long>(kVtableSlotClientPresenceEvent));
     } else {
+        g_origClientPresenceEvent = nullptr;
         log::Error(
             "StartupFlow: failed to patch ClientPresenceEntity vtable slot 0x%llX.",
             static_cast<unsigned long long>(kVtableSlotClientPresenceEvent));
@@ -2759,12 +2792,19 @@ void InstallHotPursuitLauncherFixHook() {
         void*     detour;
         void**    origOut;
     };
-    void* origSpawnOk   = nullptr;
-    void* origSpawnFail = nullptr;
-    void* origRacerCan  = nullptr;
-    void* origRacerDo   = nullptr;
-    void* origHpCopCan  = nullptr;
-    void* origRaceInit  = nullptr;
+    void* origSpawnOk   = *reinterpret_cast<void* const*>(kVtableSlotSpawnerOnAiSpawnSucceeded);
+    void* origSpawnFail = *reinterpret_cast<void* const*>(kVtableSlotSpawnerOnAiSpawnFailed);
+    void* origRacerCan  = *reinterpret_cast<void* const*>(kVtableSlotAiRacerCanSpawn);
+    void* origRacerDo   = *reinterpret_cast<void* const*>(kVtableSlotAiRacerDoSpawn);
+    void* origHpCopCan  = *reinterpret_cast<void* const*>(kVtableSlotAiHpCopCanSpawn);
+    void* origRaceInit  = *reinterpret_cast<void* const*>(kVtableSlotRaceGameModeInit);
+
+    g_origSpawnerOnAiSpawnSucceeded = reinterpret_cast<FnSpawnerOnAiSpawnSucceeded>(origSpawnOk);
+    g_origSpawnerOnAiSpawnFailed    = reinterpret_cast<FnSpawnerOnAiSpawnFailed>(origSpawnFail);
+    g_origAiWaypointRacerCanSpawn   = reinterpret_cast<FnSpawnerListenerSpawnHook>(origRacerCan);
+    g_origAiWaypointRacerDoSpawn    = reinterpret_cast<FnSpawnerListenerSpawnHook>(origRacerDo);
+    g_origAiHpCopCanSpawn           = reinterpret_cast<FnSpawnerListenerSpawnHook>(origHpCopCan);
+    g_origRaceGameModeInit          = reinterpret_cast<FnRaceGameModeInit>(origRaceInit);
 
     const VtablePatchSpec specs[6] = {
         {kVtableSlotSpawnerOnAiSpawnSucceeded, reinterpret_cast<void*>(&Hooked_SpawnerOnAiSpawnSucceeded),     &origSpawnOk},
@@ -2785,6 +2825,12 @@ void InstallHotPursuitLauncherFixHook() {
                 --patchedCount;
                 mem::PatchVtableSlot(specs[patchedCount].slotAddr, *specs[patchedCount].origOut, nullptr);
             }
+            g_origSpawnerOnAiSpawnSucceeded = nullptr;
+            g_origSpawnerOnAiSpawnFailed    = nullptr;
+            g_origAiWaypointRacerCanSpawn   = nullptr;
+            g_origAiWaypointRacerDoSpawn    = nullptr;
+            g_origAiHpCopCanSpawn           = nullptr;
+            g_origRaceGameModeInit          = nullptr;
             g_hpSpawnerEmptyCopHook->reset();
             return;
         }
@@ -3576,7 +3622,7 @@ void ResampleArDepthBuffer(
     d3dCtx->Draw(3, 0);
 
     // Unbind srcSrv from t0 FIRST before restoring OM render targets / DSV, then restore all state bit-for-bit.
-    d3dCtx->PSSetShaderResources(0, 1, &prevPsSrv0);
+    d3dCtx->PSSetShaderResources(0, 1, &nullSrv);
     d3dCtx->PSSetConstantBuffers(0, 1, &prevPsCb0);
     d3dCtx->VSSetShader(prevVs, prevVsInstCount > 0U ? prevVsInst : nullptr, prevVsInstCount);
     d3dCtx->PSSetShader(prevPs, prevPsInstCount > 0U ? prevPsInst : nullptr, prevPsInstCount);
@@ -3589,6 +3635,7 @@ void ResampleArDepthBuffer(
     d3dCtx->RSSetViewports(numVps, numVps > 0U ? prevVps : nullptr);
     d3dCtx->OMSetDepthStencilState(prevDs, prevStencilRef);
     d3dCtx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, prevRtvs, prevDsv);
+    d3dCtx->PSSetShaderResources(0, 1, &prevPsSrv0);
 
     auto releaseClassInstances = [](ID3D11ClassInstance** arr, UINT count) noexcept {
         const UINT n = (count < kMaxClassInstances) ? count : kMaxClassInstances;

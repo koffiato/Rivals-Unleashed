@@ -36,11 +36,75 @@ std::atomic<int64_t>  g_lastPresentQpc{0};
 std::atomic<uintptr_t> g_gameHwnd{0};
 int64_t               g_qpcFreq = 0;
 
-HANDLE                     g_stopEvent                  = nullptr;
-HANDLE                     g_watchdogThread             = nullptr;
-LPVOID                     g_uefHookTarget              = nullptr;
-FnUnhandledExceptionFilter g_origUnhandledExceptionFilter = nullptr;
-std::atomic<bool>          g_crashLogged{false};
+HANDLE                                  g_stopEvent                  = nullptr;
+HANDLE                                  g_watchdogThread             = nullptr;
+LPVOID                                  g_uefHookTarget              = nullptr;
+std::atomic<FnUnhandledExceptionFilter> g_origUnhandledExceptionFilter{nullptr};
+std::atomic<uint32_t>                   g_activeExceptionFilterCalls{0};
+std::atomic<bool>                       g_crashLogged{false};
+
+struct CachedModuleRange {
+    uintptr_t base = 0;
+    uintptr_t end  = 0;
+    char      name[32]{};
+};
+
+constexpr size_t  kMaxCachedModules = 8;
+CachedModuleRange g_cachedModules[kMaxCachedModules]{};
+size_t            g_cachedModuleCount = 0;
+uintptr_t         g_ntdllBase         = 0;
+uintptr_t         g_ntdllEnd          = 0;
+
+void CacheKnownModuleRanges() noexcept {
+    static const struct {
+        const wchar_t* wideName;
+        const char*    shortName;
+        bool           isNtdll;
+    } kModules[] = {
+        {L"ntdll.dll",           "ntdll.dll",          true},
+        {L"KERNELBASE.dll",      "KERNELBASE.dll",     false},
+        {L"kernel32.dll",        "kernel32.dll",       false},
+        {L"d3d11.dll",           "d3d11.dll",          false},
+        {L"dxgi.dll",            "dxgi.dll",           false},
+        {L"dinput8.dll",         "dinput8.dll",        false},
+        {L"RivalsUnleashed.asi", "RivalsUnleashed.asi",false},
+    };
+    g_cachedModuleCount = 0;
+    for (const auto& m : kModules) {
+        if (g_cachedModuleCount >= kMaxCachedModules) {
+            break;
+        }
+        HMODULE hMod = GetModuleHandleW(m.wideName);
+        if (!hMod) {
+            continue;
+        }
+        const auto base = reinterpret_cast<uintptr_t>(hMod);
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) {
+            continue;
+        }
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + static_cast<uintptr_t>(dos->e_lfanew));
+        if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.SizeOfImage == 0) {
+            continue;
+        }
+        const uintptr_t end = base + static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage);
+        CachedModuleRange& entry = g_cachedModules[g_cachedModuleCount++];
+        entry.base = base;
+        entry.end  = end;
+        std::snprintf(entry.name, sizeof(entry.name), "%s", m.shortName);
+        if (m.isNtdll) {
+            g_ntdllBase = base;
+            g_ntdllEnd  = end;
+        }
+    }
+}
+
+struct ScopedExceptionFilterGuard {
+    ScopedExceptionFilterGuard() noexcept { g_activeExceptionFilterCalls.fetch_add(1U, std::memory_order_acq_rel); }
+    ~ScopedExceptionFilterGuard() noexcept { g_activeExceptionFilterCalls.fetch_sub(1U, std::memory_order_acq_rel); }
+    ScopedExceptionFilterGuard(const ScopedExceptionFilterGuard&) = delete;
+    ScopedExceptionFilterGuard& operator=(const ScopedExceptionFilterGuard&) = delete;
+};
 
 struct UnwindResult {
     uintptr_t frames[kMaxUnwindFrames];
@@ -136,35 +200,27 @@ void FormatAddressSymbol(uintptr_t addr, char* outBuf, size_t outSize) noexcept 
         return;
     }
 
-    HMODULE mod = nullptr;
-    if (GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCWSTR>(addr),
-            &mod) &&
-        mod != nullptr) {
-        wchar_t pathBuf[MAX_PATH]{};
-        const DWORD len = GetModuleFileNameW(mod, pathBuf, MAX_PATH);
-        const wchar_t* baseName = pathBuf;
-        for (DWORD i = 0; i < len; ++i) {
-            if (pathBuf[i] == L'\\' || pathBuf[i] == L'/') {
-                baseName = &pathBuf[i + 1];
-            }
+    for (size_t i = 0; i < g_cachedModuleCount; ++i) {
+        if (mem::IsRangeWithin(addr, 1, g_cachedModules[i].base, g_cachedModules[i].end)) {
+            std::snprintf(
+                outBuf,
+                outSize,
+                "%s+0x%llX",
+                g_cachedModules[i].name,
+                static_cast<unsigned long long>(addr - g_cachedModules[i].base));
+            return;
         }
-        char narrowName[96]{};
-        size_t pos = 0;
-        while (baseName[pos] != L'\0' && pos + 1 < sizeof(narrowName)) {
-            const wchar_t wc = baseName[pos];
-            narrowName[pos] = (wc >= 0x20 && wc <= 0x7E) ? static_cast<char>(wc) : '?';
-            ++pos;
-        }
-        narrowName[pos] = '\0';
+    }
 
-        const uintptr_t modBase = reinterpret_cast<uintptr_t>(mod);
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) != 0 &&
+        mbi.AllocationBase != nullptr) {
+        const auto modBase = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
         std::snprintf(
             outBuf,
             outSize,
-            "%s+0x%llX",
-            narrowName[0] ? narrowName : "module",
+            "mod(0x%llX)+0x%llX",
+            static_cast<unsigned long long>(modBase),
             static_cast<unsigned long long>(addr - modBase));
         return;
     }
@@ -254,7 +310,9 @@ void CaptureProcessHangReport(double stallSeconds, uint64_t frameCount) {
         }
     }
 
-    Sleep(250);
+    if (g_stopEvent && WaitForSingleObject(g_stopEvent, 250) == WAIT_OBJECT_0) {
+        return;
+    }
 
     for (DWORD tid : tids) {
         HANDLE ht = OpenThread(
@@ -285,7 +343,15 @@ void CaptureProcessHangReport(double stallSeconds, uint64_t frameCount) {
         if (SuspendThread(ht) != static_cast<DWORD>(-1)) {
             if (GetThreadContext(ht, &ctx)) {
                 gotCtx = true;
-                UnwindContextFramesSeh(&ctx, &unwound);
+                const auto rip = static_cast<uintptr_t>(ctx.Rip);
+                // Avoid calling RtlLookupFunctionEntry while a thread is suspended inside ntdll
+                // (it may hold LdrpInvertedFunctionTableSRWLock, causing self-deadlock).
+                if (g_ntdllBase != 0 && mem::IsRangeWithin(rip, 1, g_ntdllBase, g_ntdllEnd)) {
+                    unwound.frames[0] = rip;
+                    unwound.count     = 1;
+                } else {
+                    UnwindContextFramesSeh(&ctx, &unwound);
+                }
             }
             ResumeThread(ht);
         }
@@ -313,7 +379,7 @@ void CaptureProcessHangReport(double stallSeconds, uint64_t frameCount) {
                 "%s%s",
                 (i == 0 ? "" : " -> "),
                 sym);
-            if (n <= 0) {
+            if (n <= 0 || static_cast<size_t>(n) >= sizeof(stackLine) - pos) {
                 break;
             }
             pos += static_cast<size_t>(n);
@@ -341,6 +407,7 @@ void CaptureProcessHangReport(double stallSeconds, uint64_t frameCount) {
 }
 
 LONG WINAPI Hooked_UnhandledExceptionFilter(PEXCEPTION_POINTERS ep) {
+    ScopedExceptionFilterGuard callGuard;
     if (ep && ep->ExceptionRecord && ep->ContextRecord) {
         const EXCEPTION_RECORD* er = ep->ExceptionRecord;
         const CONTEXT* ctx         = ep->ContextRecord;
@@ -424,7 +491,9 @@ LONG WINAPI Hooked_UnhandledExceptionFilter(PEXCEPTION_POINTERS ep) {
 
             char stackLine[1900]{};
             int headerLen = std::snprintf(stackLine, sizeof(stackLine), "Stack (%zu frames): ", unwound.count);
-            size_t pos = (headerLen > 0) ? static_cast<size_t>(headerLen) : 0;
+            size_t pos = (headerLen > 0 && static_cast<size_t>(headerLen) < sizeof(stackLine))
+                             ? static_cast<size_t>(headerLen)
+                             : 0;
             for (size_t i = 0; i < unwound.count && pos + 96 < sizeof(stackLine); ++i) {
                 char sym[96]{};
                 FormatAddressSymbol(unwound.frames[i], sym, sizeof(sym));
@@ -435,7 +504,7 @@ LONG WINAPI Hooked_UnhandledExceptionFilter(PEXCEPTION_POINTERS ep) {
                     (i == 0 ? "" : " -> "),
                     i,
                     sym);
-                if (n <= 0) {
+                if (n <= 0 || static_cast<size_t>(n) >= sizeof(stackLine) - pos) {
                     break;
                 }
                 pos += static_cast<size_t>(n);
@@ -444,7 +513,8 @@ LONG WINAPI Hooked_UnhandledExceptionFilter(PEXCEPTION_POINTERS ep) {
         }
     }
 
-    return g_origUnhandledExceptionFilter ? g_origUnhandledExceptionFilter(ep) : EXCEPTION_CONTINUE_SEARCH;
+    const FnUnhandledExceptionFilter orig = g_origUnhandledExceptionFilter.load(std::memory_order_acquire);
+    return orig ? orig(ep) : EXCEPTION_CONTINUE_SEARCH;
 }
 
 bool InstallUnhandledCrashFilterHook() {
@@ -466,15 +536,19 @@ bool InstallUnhandledCrashFilterHook() {
     }
 
     LPVOID targetAddr = reinterpret_cast<LPVOID>(targetProc);
+    FnUnhandledExceptionFilter origLocal = nullptr;
     const MH_STATUS stCreate = MH_CreateHook(
         targetAddr,
         reinterpret_cast<LPVOID>(&Hooked_UnhandledExceptionFilter),
-        reinterpret_cast<LPVOID*>(&g_origUnhandledExceptionFilter));
+        reinterpret_cast<LPVOID*>(&origLocal));
     if (stCreate != MH_OK) {
         log::Warn("HangDebugger: MH_CreateHook(%s!UnhandledExceptionFilter) failed (%d).", moduleUsed, static_cast<int>(stCreate));
         return false;
     }
+    g_origUnhandledExceptionFilter.store(origLocal, std::memory_order_release);
     if (MH_EnableHook(targetAddr) != MH_OK) {
+        MH_RemoveHook(targetAddr);
+        g_origUnhandledExceptionFilter.store(nullptr, std::memory_order_release);
         log::Warn("HangDebugger: MH_EnableHook(%s!UnhandledExceptionFilter) failed.", moduleUsed);
         return false;
     }
@@ -534,6 +608,8 @@ void InstallHangDebugger() {
         return;
     }
 
+    CacheKnownModuleRanges();
+
     LARGE_INTEGER freq{};
     if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
         g_qpcFreq = freq.QuadPart;
@@ -545,6 +621,10 @@ void InstallHangDebugger() {
         g_stopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
         if (g_stopEvent) {
             g_watchdogThread = CreateThread(nullptr, 0, &HangWatchdogThreadProc, nullptr, 0, nullptr);
+            if (!g_watchdogThread) {
+                CloseHandle(g_stopEvent);
+                g_stopEvent = nullptr;
+            }
         }
         log::Info(
             "HangDebugger active (4.0s frame-stall profiler & UnhandledExceptionFilter crash unwinder=%d).",
@@ -574,7 +654,7 @@ void ShutdownHangDebugger() {
         }
         // Avoid stalling 1000 ms under Loader Lock when detaching or during process shutdown
         // (the watchdog thread cannot complete LdrShutdownThread while Loader Lock is held).
-        const DWORD waitMs = shuttingDown ? 0U : 50U;
+        const DWORD waitMs = shuttingDown ? 0U : 500U;
         threadExited = (WaitForSingleObject(g_watchdogThread, waitMs) == WAIT_OBJECT_0);
         CloseHandle(g_watchdogThread);
         g_watchdogThread = nullptr;
@@ -585,6 +665,11 @@ void ShutdownHangDebugger() {
     }
     if (g_uefHookTarget) {
         MH_DisableHook(g_uefHookTarget);
+        for (int i = 0; i < 200 && g_activeExceptionFilterCalls.load(std::memory_order_acquire) != 0U; ++i) {
+            Sleep(1);
+        }
+        MH_RemoveHook(g_uefHookTarget);
+        g_origUnhandledExceptionFilter.store(nullptr, std::memory_order_release);
         g_uefHookTarget = nullptr;
     }
 }
