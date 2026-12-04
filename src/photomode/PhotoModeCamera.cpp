@@ -186,10 +186,10 @@ void PhotoModeCamera::BeginSession(const fb::LinearTransform& initialCameraTrans
 
     AcquireSRWLockExclusive(&m_lock);
 
-    m_initialTransform = initialCameraTransform;
-    m_initialFovDeg    = (std::isfinite(initialFovDeg) && initialFovDeg > 1.0f && initialFovDeg < 150.0f)
-                             ? initialFovDeg
-                             : FocalLengthMmToVerticalFovDeg(kPrimeFocalLengthsMm[kDefaultPrimeIndex]);
+    const float safeInitialFovDeg =
+        (std::isfinite(initialFovDeg) && initialFovDeg > 1.0f && initialFovDeg < 150.0f)
+            ? initialFovDeg
+            : FocalLengthMmToVerticalFovDeg(kPrimeFocalLengthsMm[kDefaultPrimeIndex]);
 
     m_hasCar = hasCar;
     if (hasCar) {
@@ -204,13 +204,11 @@ void PhotoModeCamera::BeginSession(const fb::LinearTransform& initialCameraTrans
     }
 
     // Match closest 35mm prime click-stop to the gameplay vertical FoV for a seamless open.
-    const float equivMm = VerticalFovDegToFocalLengthMm(m_initialFovDeg);
+    const float equivMm = VerticalFovDegToFocalLengthMm(safeInitialFovDeg);
     m_primeIndex        = FindNearestPrimeIndex(equivMm);
-    m_liveFovDeg        = m_initialFovDeg;
+    m_liveFovDeg        = safeInitialFovDeg;
 
     m_mode           = CameraMode::Orbit;
-    m_tetherRadius   = kDefaultTetherRadius;
-    m_tetherUnlocked = false;
 
     float initYaw = 0.0f;
     float initPitch = 0.0f;
@@ -240,39 +238,10 @@ void PhotoModeCamera::BeginSession(const fb::LinearTransform& initialCameraTrans
     ReleaseSRWLockExclusive(&m_lock);
 }
 
-void PhotoModeCamera::Reset() noexcept {
-    fb::LinearTransform carT(fb::LinearTransform::Identity);
-    const bool hasCar = TryReadPlayerCarTransform(carT);
-
-    AcquireSRWLockExclusive(&m_lock);
-
-    if (hasCar) {
-        m_hasCar    = true;
-        m_carPos    = carT.trans;
-        m_anchorPos = m_carPos + fb::Vec3(0.0f, kCarLookAtHeightOffset, 0.0f);
-    }
-
-    m_mode          = CameraMode::Orbit;
-    m_primeIndex    = kDefaultPrimeIndex; // 35mm hero lens
-    m_targetRollDeg = 0.0f;
-    m_orbitTargetPan = fb::Vec3(0.0f, 0.0f, 0.0f);
-
-    // Classic 3/4 front-quarter automotive hero angle relative to car heading if available.
-    float carYaw = 0.0f;
-    if (hasCar) {
-        carYaw = std::atan2(carT.forward.x, carT.forward.z);
-    }
-    m_orbitTargetYaw    = WrapAngleRad(carYaw + 0.55f);
-    m_orbitTargetPitch  = 10.0f * kDeg2Rad;
-    m_orbitTargetRadius = 4.6f;
-
-    ReleaseSRWLockExclusive(&m_lock);
-}
-
 void PhotoModeCamera::SyncOrbitFromPose(const fb::Vec3& camPos, float yawRad, float pitchRad) noexcept {
     const fb::Vec3 offset = camPos - m_anchorPos;
     const float dist      = offset.length();
-    const float maxR      = m_tetherUnlocked ? kUnlockedTetherRadius : m_tetherRadius;
+    constexpr float maxR  = kDefaultTetherRadius;
 
     if (dist > 0.2f && std::isfinite(dist)) {
         const fb::Vec3 dirFromAnchor = offset * (1.0f / dist);
@@ -317,10 +286,8 @@ void PhotoModeCamera::SyncFreeFlyFromOrbit() noexcept {
 }
 
 void PhotoModeCamera::ClampToTether(fb::Vec3& pos) const noexcept {
-    const float limit = m_tetherUnlocked ? kUnlockedTetherRadius : m_tetherRadius;
-    if (limit <= 0.0f) {
-        return;
-    }
+    constexpr float limit = kDefaultTetherRadius;
+    static_assert(limit > 0.0f, "Tether radius must be positive");
     const fb::Vec3 delta = pos - m_anchorPos;
     const float distSq   = delta.lengthSq();
     if (distSq > limit * limit && std::isfinite(distSq)) {
@@ -403,9 +370,7 @@ void PhotoModeCamera::Update(
         }
 
         // 2. Dutch roll [-90, +90 deg]
-        if (input.resetRoll) {
-            m_targetRollDeg = 0.0f;
-        } else if (std::fabs(input.rollInput) > 1e-4f) {
+        if (std::fabs(input.rollInput) > 1e-4f) {
             const float rollScale = input.precisionSlow ? 0.35f : (input.boostSpeed ? 1.8f : 1.0f);
             m_targetRollDeg = fb::clamp(
                 m_targetRollDeg + input.rollInput * kRollSpeedDegPerSec * rollScale * dt,
@@ -421,7 +386,7 @@ void PhotoModeCamera::Update(
         const float speedMult =
             input.boostSpeed ? kBoostMultiplier : (input.precisionSlow ? kPrecisionMultiplier : 1.0f);
 
-        const float maxR = m_tetherUnlocked ? kUnlockedTetherRadius : m_tetherRadius;
+        constexpr float maxR = kDefaultTetherRadius;
 
         if (m_mode == CameraMode::Orbit) {
             // Look rotates camera smoothly around the car
@@ -633,31 +598,9 @@ float PhotoModeCamera::GetRollDegrees() const noexcept {
     return r;
 }
 
-void PhotoModeCamera::SetTetherUnlocked(bool unlocked) noexcept {
-    AcquireSRWLockExclusive(&m_lock);
-    m_tetherUnlocked = unlocked;
-    ReleaseSRWLockExclusive(&m_lock);
-}
-
-bool PhotoModeCamera::IsTetherUnlocked() const noexcept {
+float PhotoModeCamera::GetTargetRollDegrees() const noexcept {
     AcquireSRWLockShared(&m_lock);
-    const bool u = m_tetherUnlocked;
-    ReleaseSRWLockShared(&m_lock);
-    return u;
-}
-
-void PhotoModeCamera::SetTetherRadius(float meters) noexcept {
-    if (!std::isfinite(meters)) {
-        return;
-    }
-    AcquireSRWLockExclusive(&m_lock);
-    m_tetherRadius = fb::clamp(meters, 10.0f, kUnlockedTetherRadius);
-    ReleaseSRWLockExclusive(&m_lock);
-}
-
-float PhotoModeCamera::GetTetherRadius() const noexcept {
-    AcquireSRWLockShared(&m_lock);
-    const float r = m_tetherRadius;
+    const float r = m_targetRollDeg;
     ReleaseSRWLockShared(&m_lock);
     return r;
 }
@@ -684,8 +627,6 @@ CameraTelemetry PhotoModeCamera::GetTelemetry() const noexcept {
     t.nearPlane         = m_liveNearPlane;
     t.orbitRadius       = m_orbitRadius;
     t.distanceFromCar   = (m_anchorPos - m_liveTransform.trans).length();
-    t.tetherRadius      = m_tetherUnlocked ? kUnlockedTetherRadius : m_tetherRadius;
-    t.tetherUnlocked    = m_tetherUnlocked;
     ReleaseSRWLockShared(&m_lock);
     return t;
 }

@@ -19,11 +19,10 @@ struct CameraInput {
     float moveUp        = 0.0f; // [-1, +1] E/Q or RT/LT (Orbit: pan up/down; FreeFly: world up/down)
     float lookYaw       = 0.0f; // radians/sec (or mouse-scaled delta already folded into rate)
     float lookPitch     = 0.0f; // radians/sec
-    float rollInput     = 0.0f; // [-1, +1] C/Z or RB/LB Dutch roll rate
+    float rollInput     = 0.0f; // [-1, +1] Z/X or RB/LB Dutch roll rate
     int   primeZoomStep = 0;    // discrete click-stop delta (+1 = longer/zoom in, -1 = wider/zoom out)
     bool  boostSpeed    = false;// Shift (3x speed)
     bool  precisionSlow = false;// Ctrl/Alt (0.25x speed)
-    bool  resetRoll     = false;// snaps Dutch roll back to 0 deg
 };
 
 // Read-only camera telemetry for Phase 2 Effects (DoF thin-lens optics) & Phase 3 Native UI.
@@ -40,8 +39,6 @@ struct CameraTelemetry {
     float               nearPlane         = 0.05f; // active adaptive near plane in meters
     float               orbitRadius       = 4.8f;
     float               distanceFromCar   = 4.8f;
-    float               tetherRadius      = 50.0f;
-    bool                tetherUnlocked    = false;
 };
 
 class PhotoModeCamera {
@@ -53,7 +50,6 @@ public:
     static constexpr int   kDefaultPrimeIndex       = 4;     // 35mm
     static constexpr float kSensorHeightMm          = 24.0f; // 35mm full-frame gate (36x24mm)
     static constexpr float kDefaultTetherRadius     = 50.0f;
-    static constexpr float kUnlockedTetherRadius    = 500.0f;
     static constexpr float kMinNearPlane            = 0.05f;
     static constexpr float kFarAdaptiveNearPlane    = 0.15f;
     static constexpr float kMinGroundClearance      = 0.20f;
@@ -71,9 +67,6 @@ public:
 
     // Initializes a new Photo Mode session from the live gameplay camera pose.
     void BeginSession(const fb::LinearTransform& initialCameraTransform, float initialFovDeg) noexcept;
-
-    // Resets camera back to the default Orbit framing around the player car (35mm, 0 roll).
-    void Reset() noexcept;
 
     // Advances camera smoothing/kinematics for the current render frame.
     // Pass frozen=true while Shutter Capture is settling SMAA T2x / super-sampled RTs.
@@ -98,11 +91,7 @@ public:
 
     void  SetRollDegrees(float degrees) noexcept;
     float GetRollDegrees() const noexcept;
-
-    void  SetTetherUnlocked(bool unlocked) noexcept;
-    bool  IsTetherUnlocked() const noexcept;
-    void  SetTetherRadius(float meters) noexcept;
-    float GetTetherRadius() const noexcept;
+    float GetTargetRollDegrees() const noexcept;
 
     float           GetAutoFocusDistance() const noexcept;
     CameraTelemetry GetTelemetry() const noexcept;
@@ -126,10 +115,6 @@ private:
     fb::Vec3 m_carPos{};
     fb::Vec3 m_anchorPos{};
     bool     m_hasCar = false;
-
-    // Initial entry snapshot for clean Reset()
-    fb::LinearTransform m_initialTransform{};
-    float               m_initialFovDeg = 37.85f;
 
     // Orbit target & damped state
     float    m_orbitTargetYaw    = 0.0f;
@@ -155,10 +140,6 @@ private:
     float m_rollDeg       = 0.0f;
     int   m_primeIndex    = kDefaultPrimeIndex;
     float m_liveFovDeg    = 37.85f;
-
-    // Tether configuration
-    float m_tetherRadius   = kDefaultTetherRadius;
-    bool  m_tetherUnlocked = false;
 
     // Latest computed outputs (for telemetry queries)
     fb::LinearTransform m_liveTransform{};

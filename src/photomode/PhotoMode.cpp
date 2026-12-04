@@ -201,7 +201,7 @@ DWORD            g_activePadSlot    = 0;
 bool             g_hasPadSnapshot   = false;
 RawXInputGamepad g_latestPad{};
 
-// Per-frame edge detection & interactive 4-tab drawer state (main game thread only while Active)
+// Per-frame edge detection & interactive 3-tab drawer state (main game thread only while Active)
 uint8_t   g_prevKeys[256]{};
 WORD      g_prevPadButtons = 0;
 bool      g_entryWaitF2Release      = false;
@@ -288,14 +288,21 @@ void ResetAllRepeatTimers() noexcept {
     g_repDpadLensRight.Reset();
 }
 
-// Optional external subsystem callback registries (direct wiring is active by default!)
-SRWLOCK            g_callbacksLock = SRWLOCK_INIT;
-CaptureCallbacks   g_captureCb{};
-SubsystemCallbacks g_effectsCb{};
-SubsystemCallbacks g_worldCb{};
-UiCallbacks        g_uiCb{};
+SRWLOCK g_lifecycleLock = SRWLOCK_INIT;
 
-SRWLOCK            g_lifecycleLock = SRWLOCK_INIT;
+struct ScopedSrwExclusive {
+    SRWLOCK* lock = nullptr;
+    explicit ScopedSrwExclusive(SRWLOCK* l) noexcept : lock(l) {
+        AcquireSRWLockExclusive(lock);
+    }
+    ~ScopedSrwExclusive() noexcept {
+        if (lock) {
+            ReleaseSRWLockExclusive(lock);
+        }
+    }
+    ScopedSrwExclusive(const ScopedSrwExclusive&) = delete;
+    ScopedSrwExclusive& operator=(const ScopedSrwExclusive&) = delete;
+};
 
 struct ScopedActiveHookCall {
     ScopedActiveHookCall() noexcept {
@@ -469,7 +476,11 @@ const char* GetCaptureScaleLabel(int scaleMode) noexcept {
     }
 }
 
-void OnCaptureFinishedBridge(bool ok, const wchar_t* path, uint32_t w, uint32_t h) {
+void OnCaptureFinishedBridge(bool ok, const wchar_t* /*path*/, uint32_t w, uint32_t h) {
+    if (!g_installed.load(std::memory_order_acquire)) {
+        return;
+    }
+
     char toast[128]{};
     if (ok && w > 0u && h > 0u) {
         std::snprintf(toast, sizeof(toast), "SNAPSHOT SAVED - %ux%u PNG", w, h);
@@ -479,24 +490,9 @@ void OnCaptureFinishedBridge(bool ok, const wchar_t* path, uint32_t w, uint32_t 
         std::snprintf(toast, sizeof(toast), "SNAPSHOT FAILED");
     }
     ShowPhotoModeToast(toast, 2.8f);
-
-    UiCallbacks ui{};
-    AcquireSRWLockShared(&g_callbacksLock);
-    ui = g_uiCb;
-    ReleaseSRWLockShared(&g_callbacksLock);
-    if (ui.onCaptureFinished) {
-        ui.onCaptureFinished(ok, path, w, h);
-    }
 }
 
 bool IsCaptureCurrentlyBusy() noexcept {
-    CaptureCallbacks cap{};
-    AcquireSRWLockShared(&g_callbacksLock);
-    cap = g_captureCb;
-    ReleaseSRWLockShared(&g_callbacksLock);
-    if (cap.isCaptureBusy) {
-        return cap.isCaptureBusy();
-    }
     return IsCaptureBusy();
 }
 
@@ -505,38 +501,18 @@ void DispatchCaptureRequest(bool isQuickSnapshot) noexcept {
         return;
     }
 
-    CaptureCallbacks cap{};
-    UiCallbacks ui{};
-    AcquireSRWLockShared(&g_callbacksLock);
-    cap = g_captureCb;
-    ui  = g_uiCb;
-    ReleaseSRWLockShared(&g_callbacksLock);
-
     const Config cfg = ru::Config::Get();
     const float targetScale = isQuickSnapshot ? 0.0f : ResolveConfiguredCaptureScale();
     float cropAspect = 0.0f;
     if (!isQuickSnapshot && cfg.photoModeCropToGuide) {
-        cropAspect = ui.getActiveGuideAspect ? ui.getActiveGuideAspect() : GetGuideCropAspect(g_compositionGuide);
+        cropAspect = GetGuideCropAspect(g_compositionGuide);
     }
 
-    if (ui.onCaptureStarted) {
-        ui.onCaptureStarted(isQuickSnapshot);
-    }
-
-    bool accepted = false;
-    if (cap.requestCapture) {
-        CaptureParams params{};
-        params.targetScale = targetScale;
-        params.cropAspect  = cropAspect;
-        params.onComplete  = &OnCaptureFinishedBridge;
-        accepted           = cap.requestCapture(params);
-    } else {
-        CaptureRequest req{};
-        req.targetScale = targetScale;
-        req.cropAspect  = cropAspect;
-        req.onComplete  = &OnCaptureFinishedBridge;
-        accepted        = RequestCapture(req);
-    }
+    CaptureRequest req{};
+    req.targetScale = targetScale;
+    req.cropAspect  = cropAspect;
+    req.onComplete  = &OnCaptureFinishedBridge;
+    const bool accepted = RequestCapture(req);
 
     if (!accepted) {
         ru::log::Warn("PhotoMode: Capture request rejected (%s).", isQuickSnapshot ? "QuickSnapshot" : "Shutter");
@@ -544,8 +520,12 @@ void DispatchCaptureRequest(bool isQuickSnapshot) noexcept {
 }
 
 void ArmReleaseLatch() noexcept {
+    AcquireSRWLockShared(&g_inputLock);
+    const bool hasPad = g_hasPadSnapshot;
+    ReleaseSRWLockShared(&g_inputLock);
+
     g_latchKbClear.store(false, std::memory_order_release);
-    g_latchPadClear.store(false, std::memory_order_release);
+    g_latchPadClear.store(!hasPad, std::memory_order_release);
     g_releaseLatchUntilMs.store(GetMonotonicTimeMs() + kReleaseLatchMaxMs, std::memory_order_release);
     g_releaseLatchActive.store(true, std::memory_order_release);
 }
@@ -608,7 +588,7 @@ inline bool PadPressedEdge(WORD buttons, WORD prev, WORD mask) noexcept {
 }
 
 // ============================================================================
-// 4-Tab Interactive Drawer Controller & PhotoModeUiViewModel Builder
+// 3-Tab Interactive Drawer Controller & PhotoModeUiViewModel Builder
 // ============================================================================
 
 void ResetEffectsAndWorldOverrides() noexcept {
@@ -732,7 +712,7 @@ void HandleDrawerRowInteraction(
                     }
                     break;
                 case 1: { // Dutch Roll (-90..+90 deg, 1 deg steps)
-                    float roll = g_camera->GetRollDegrees();
+                    float roll = g_camera->GetTargetRollDegrees();
                     if (acceptPressed) {
                         g_camera->SetRollDegrees(0.0f);
                     } else if (StepDiscreteFloat(roll, -90.0f, 90.0f, 1.0f, discreteDir)) {
@@ -1171,17 +1151,15 @@ void BuildPhotoModeUiViewModel(
 // State Machine Transitions (Enter / Exit)
 // ============================================================================
 
-void EnterPhotoModeInternal(
+// Caller MUST hold g_lifecycleLock exclusively.
+void EnterPhotoModeLocked(
     bool fromMenu,
     const fb::LinearTransform& initialTransform,
     float initialFovDeg) noexcept {
-    AcquireSRWLockExclusive(&g_lifecycleLock);
     if (g_state.load(std::memory_order_acquire) == static_cast<uint8_t>(State::Active)) {
-        ReleaseSRWLockExclusive(&g_lifecycleLock);
         return;
     }
     if (!CanEnterPhotoMode(fromMenu)) {
-        ReleaseSRWLockExclusive(&g_lifecycleLock);
         return;
     }
 
@@ -1201,7 +1179,7 @@ void EnterPhotoModeInternal(
         g_simPausedInPhotoMode.store(false, std::memory_order_release);
     }
 
-    // 3. Initialize Tab 1-4 states from live scene (ToD, Weather, Cop/Racer faction)
+    // 3. Initialize Tab 1-3 states from live scene (ToD, Weather, Cop/Racer faction)
     g_effectsState        = PhotoModeEffectsState{};
     g_worldState          = PhotoModeWorldState{};
     g_initialTodHours     = 12.0f;
@@ -1222,7 +1200,7 @@ void EnterPhotoModeInternal(
         idx = 0;
     }
 
-    // 4. Reset per-session input/UI flags
+    // 4. Reset per-session input/UI flags & clear any held trigger state
     g_uiHiddenByUser.store(false, std::memory_order_release);
     g_releaseLatchActive.store(false, std::memory_order_release);
     g_suppressR3Horn.store(false, std::memory_order_release);
@@ -1236,10 +1214,14 @@ void EnterPhotoModeInternal(
     std::memcpy(g_prevKeys, curKeys, sizeof(g_prevKeys));
     g_entryWaitF2Release = KeyDown(curKeys, kDikF2);
 
-    AcquireSRWLockShared(&g_inputLock);
+    AcquireSRWLockExclusive(&g_inputLock);
+    g_kbF2Down                = false;
+    g_kbF2FiredHold           = false;
+    g_padTrigDown             = false;
+    g_padTrigFiredHold        = false;
     g_prevPadButtons          = g_hasPadSnapshot ? g_latestPad.wButtons : 0u;
     g_entryWaitPadTrigRelease = g_hasPadSnapshot && ((g_latestPad.wButtons & GetConfiguredPadTriggerMask()) != 0u);
-    ReleaseSRWLockShared(&g_inputLock);
+    ReleaseSRWLockExclusive(&g_inputLock);
 
     // 5. Enable raw mouse capture & suppression
     ru::display::SetMouseInputSuppressed(true);
@@ -1247,27 +1229,12 @@ void EnterPhotoModeInternal(
     // 6. Publish Active state
     g_state.store(static_cast<uint8_t>(State::Active), std::memory_order_release);
 
-    // Snapshot optional external callbacks
-    SubsystemCallbacks fx{};
-    SubsystemCallbacks world{};
-    UiCallbacks ui{};
-    AcquireSRWLockShared(&g_callbacksLock);
-    fx    = g_effectsCb;
-    world = g_worldCb;
-    ui    = g_uiCb;
-    ReleaseSRWLockShared(&g_callbacksLock);
-
-    ReleaseSRWLockExclusive(&g_lifecycleLock);
-
     // 7. Lazily load all 20 shipped Redview County LUTs and snapshot Effects/World state
     (void)EnsureShippedLutsLoaded();
     OnPhotoModeEnterEffects();
     OnPhotoModeEnterWorld();
-    if (fx.onEnter)    fx.onEnter();
-    if (world.onEnter) world.onEnter();
-    if (ui.onEnter)    ui.onEnter();
 
-    // Push initial UI ViewModel immediately on entry
+    // Push initial UI ViewModel immediately on entry while lifecycle lock stays held
     const CameraTelemetry camTel = g_camera->GetTelemetry();
     PhotoModeUiViewModel initVm{};
     BuildPhotoModeUiViewModel(camTel, false, initVm);
@@ -1287,10 +1254,9 @@ void EnterPhotoModeInternal(
         g_initialTodHours);
 }
 
-void ExitPhotoModeInternal(const char* reason) noexcept {
-    AcquireSRWLockExclusive(&g_lifecycleLock);
+// Caller MUST hold g_lifecycleLock exclusively.
+void ExitPhotoModeLocked(const char* reason) noexcept {
     if (g_state.load(std::memory_order_acquire) != static_cast<uint8_t>(State::Active)) {
-        ReleaseSRWLockExclusive(&g_lifecycleLock);
         return;
     }
 
@@ -1298,31 +1264,33 @@ void ExitPhotoModeInternal(const char* reason) noexcept {
     g_state.store(static_cast<uint8_t>(State::Inactive), std::memory_order_release);
     g_uiHiddenByUser.store(false, std::memory_order_release);
     g_suppressR3Horn.store(false, std::memory_order_release);
+    g_padActiveTriggerDown    = false;
+    g_padActiveTriggerHandled = false;
+    ResetAllRepeatTimers();
+
+    AcquireSRWLockExclusive(&g_inputLock);
+    g_kbF2Down         = false;
+    g_kbF2FiredHold    = false;
+    g_padTrigDown      = false;
+    g_padTrigFiredHold = false;
+    ReleaseSRWLockExclusive(&g_inputLock);
+
     ArmReleaseLatch();
 
-    // 2. Release mouse capture & mark CinebotCamera discontinuity + restore RenderView near plane
+    // 2. Cancel any in-flight multi-frame shutter capture cleanly before restoring world/UI
+    CancelCapture();
+
+    // 3. Release mouse capture & mark CinebotCamera discontinuity + restore RenderView near plane
     ru::display::SetMouseInputSuppressed(false);
     ru::interp::NotifyPhotoModeCameraExit();
 
-    // 3. Release simulation pause & restore Slow-Mo time scale cleanly
+    // 4. Release simulation pause & restore Slow-Mo time scale cleanly
     g_simPausedInPhotoMode.store(false, std::memory_order_release);
     g_slowMoScale.store(1.0f, std::memory_order_release);
     ru::gameplay::SetPhotoModeTimeScale(1.0f);
     ru::gameplay::SetPhotoModePauseRequested(false);
 
-    // Snapshot optional external callbacks before releasing lifecycle lock
-    SubsystemCallbacks fx{};
-    SubsystemCallbacks world{};
-    UiCallbacks ui{};
-    AcquireSRWLockShared(&g_callbacksLock);
-    fx    = g_effectsCb;
-    world = g_worldCb;
-    ui    = g_uiCb;
-    ReleaseSRWLockShared(&g_callbacksLock);
-
-    ReleaseSRWLockExclusive(&g_lifecycleLock);
-
-    // 4. Restore UI, World, and Effects bit-identically in reverse order
+    // 5. Restore UI, World, and Effects bit-identically in reverse order under g_lifecycleLock
     PhotoModeUiViewModel inactiveVm{};
     inactiveVm.active = false;
     const bool allowExitAudio =
@@ -1330,13 +1298,15 @@ void ExitPhotoModeInternal(const char* reason) noexcept {
         (std::strcmp(reason, "user") == 0 || std::strcmp(reason, "requested") == 0);
     SyncPhotoModeUI(inactiveVm, allowExitAudio);
 
-    if (ui.onExit)    ui.onExit();
-    if (world.onExit) world.onExit();
-    if (fx.onExit)    fx.onExit();
     OnPhotoModeExitWorld();
     OnPhotoModeExitEffects();
 
     ru::log::Info("PhotoMode: Exited (%s).", reason ? reason : "user");
+}
+
+void ExitPhotoModeInternal(const char* reason) noexcept {
+    ScopedSrwExclusive lifecycle(&g_lifecycleLock);
+    ExitPhotoModeLocked(reason);
 }
 
 // ============================================================================
@@ -1352,6 +1322,23 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
 
     const DWORD res = orig(dwUserIndex, pState);
     if (res != ERROR_SUCCESS || pState == nullptr) {
+        bool clearedActivePad = false;
+        AcquireSRWLockExclusive(&g_inputLock);
+        if (g_hasPadSnapshot && dwUserIndex == g_activePadSlot) {
+            g_hasPadSnapshot   = false;
+            g_latestPad        = {};
+            g_padTrigDown      = false;
+            g_padTrigFiredHold = false;
+            clearedActivePad   = true;
+        }
+        ReleaseSRWLockExclusive(&g_inputLock);
+        if (clearedActivePad) {
+            g_suppressR3Horn.store(false, std::memory_order_release);
+            if (g_releaseLatchActive.load(std::memory_order_acquire)) {
+                g_latchPadClear.store(true, std::memory_order_release);
+                TryDisarmReleaseLatch();
+            }
+        }
         return res;
     }
 
@@ -1412,7 +1399,10 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
     bool maskFromGame  = false;
 
     AcquireSRWLockExclusive(&g_inputLock);
-    if (trigDown) {
+    if (!focused) {
+        g_padTrigDown      = false;
+        g_padTrigFiredHold = false;
+    } else if (trigDown) {
         if (!g_padTrigDown) {
             if (canOpen) {
                 g_padTrigDown      = true;
@@ -1495,7 +1485,9 @@ bool PhotoModeKeyboardFilter(const uint8_t rawKeys[256], uint8_t mutableGameKeys
             g_latchKbClear.store(true, std::memory_order_release);
             TryDisarmReleaseLatch();
         }
-        return true;
+        if (g_releaseLatchActive.load(std::memory_order_acquire)) {
+            return true;
+        }
     }
 
     if (!ru::Config::Get().enablePhotoMode) {
@@ -1513,7 +1505,10 @@ bool PhotoModeKeyboardFilter(const uint8_t rawKeys[256], uint8_t mutableGameKeys
     bool maskF2        = false;
 
     AcquireSRWLockExclusive(&g_inputLock);
-    if (f2Down) {
+    if (!focused) {
+        g_kbF2Down      = false;
+        g_kbF2FiredHold = false;
+    } else if (f2Down) {
         if (!g_kbF2Down) {
             if (canOpen) {
                 g_kbF2Down      = true;
@@ -1561,14 +1556,16 @@ bool OnCameraPostFrameUpdate(
     float lastGameplayFovDeg,
     float renderDeltaTime,
     ru::interp::PhotoModeCameraOverride& outOverride) noexcept {
+    ScopedSrwExclusive lifecycle(&g_lifecycleLock);
+
     // 1. Drain pending transitions & quick snapshots on the main game thread
     if (g_pendingExit.exchange(false, std::memory_order_acq_rel)) {
-        ExitPhotoModeInternal("requested");
+        ExitPhotoModeLocked("requested");
     }
 
     if (g_pendingEnter.exchange(false, std::memory_order_acq_rel)) {
         const bool fromMenu = g_pendingEnterFromMenu.exchange(false, std::memory_order_acq_rel);
-        EnterPhotoModeInternal(fromMenu, lastGameplayTransform, lastGameplayFovDeg);
+        EnterPhotoModeLocked(fromMenu, lastGameplayTransform, lastGameplayFovDeg);
     }
 
     if (g_pendingQuickSnapshot.exchange(false, std::memory_order_acq_rel)) {
@@ -1584,7 +1581,7 @@ bool OnCameraPostFrameUpdate(
 
     // 2. Verify session safety every frame (level unload / disconnect / Hideout auto-exit)
     if (!IsSessionStillSafeWhileActive()) {
-        ExitPhotoModeInternal("session/level unloaded");
+        ExitPhotoModeLocked("session/level unloaded");
         return false;
     }
 
@@ -1609,171 +1606,8 @@ bool OnCameraPostFrameUpdate(
 
     const WORD padBtns     = hasPad ? pad.wButtons : 0u;
     const WORD padTrigMask = GetConfiguredPadTriggerMask();
-
-    // Update active input device heuristic (PC vs Xbox prompts)
-    const bool kbOrMouseActivity =
-        mouse.deltaX != 0 || mouse.deltaY != 0 || mouse.wheelDelta != 0 || mouse.buttons != 0u ||
-        KeyDown(keys, kDikW) || KeyDown(keys, kDikA) || KeyDown(keys, kDikS) || KeyDown(keys, kDikD) ||
-        KeyDown(keys, kDikUp) || KeyDown(keys, kDikDown) || KeyDown(keys, kDikLeft) || KeyDown(keys, kDikRight) ||
-        KeyDown(keys, kDikTab) || KeyDown(keys, kDikSpace) || KeyDown(keys, kDikEscape) ||
-        KeyDown(keys, kDikV) || KeyDown(keys, kDikC) ||
-        KeyDown(keys, kDikP) || KeyDown(keys, kDikF);
-    const bool padActivity =
-        hasPad && (padBtns != 0u ||
-                   std::fabs(ApplyStickDeadzone(pad.sThumbLX)) > 0.0f ||
-                   std::fabs(ApplyStickDeadzone(pad.sThumbLY)) > 0.0f ||
-                   std::fabs(ApplyStickDeadzone(pad.sThumbRX)) > 0.0f ||
-                   std::fabs(ApplyStickDeadzone(pad.sThumbRY)) > 0.0f ||
-                   ApplyTriggerDeadzone(pad.bLeftTrigger) > 0.0f ||
-                   ApplyTriggerDeadzone(pad.bRightTrigger) > 0.0f);
-    if (padActivity) {
-        g_usingGamepad.store(true, std::memory_order_release);
-    } else if (kbOrMouseActivity) {
-        g_usingGamepad.store(false, std::memory_order_release);
-    }
-
-    // Track release of entry-hold F2 / stick-click before allowing them to exit Photo Mode
-    if (g_entryWaitF2Release && !KeyDown(keys, kDikF2)) {
-        g_entryWaitF2Release = false;
-    }
-    if (g_entryWaitPadTrigRelease && (padTrigMask == 0u || !PadDown(padBtns, padTrigMask))) {
-        g_entryWaitPadTrigRelease = false;
-    }
-
-    // Stick-click hold (>= 350ms) while inside Photo Mode exits cleanly;
-    // quick tap (< 350ms) on L3 spot-focuses when in Manual Focus (never auto-switches AF -> MF),
-    // and quick tap (< 350ms) on R3 toggles Orbit <-> Free-Fly!
-    bool padHoldExit      = false;
-    bool lsTapManualFocus = false;
-    bool rsTapToggleCam   = false;
-    if (!g_entryWaitPadTrigRelease && padTrigMask != 0u) {
-        const ULONGLONG nowMs = GetMonotonicTimeMs();
-        if (PadDown(padBtns, padTrigMask)) {
-            if (!g_padActiveTriggerDown) {
-                g_padActiveTriggerDown    = true;
-                g_padActiveTriggerPressMs = nowMs;
-                g_padActiveTriggerHandled = false;
-            } else if (!g_padActiveTriggerHandled && (nowMs - g_padActiveTriggerPressMs) >= kHoldThresholdMs) {
-                g_padActiveTriggerHandled = true;
-                padHoldExit               = true;
-            }
-        } else {
-            if (g_padActiveTriggerDown && !g_padActiveTriggerHandled) {
-                if (padTrigMask == kXInputLeftThumb) {
-                    lsTapManualFocus = true;
-                } else if (padTrigMask == kXInputRightThumb) {
-                    rsTapToggleCam = true;
-                }
-            }
-            g_padActiveTriggerDown    = false;
-            g_padActiveTriggerHandled = false;
-        }
-    }
-
+    const bool focused     = IsWindowFocusedSeh();
     const bool captureBusy = IsCaptureCurrentlyBusy();
-    const bool drawerVisibleAndActive =
-        !g_uiHiddenByUser.load(std::memory_order_acquire) && g_showEffectsDrawer;
-
-    // 4. Build UI input snapshot (discrete tap + controlled key-repeat for all menus/sliders)
-    UiInputSnapshot uiIn{};
-    uiIn.usingGamepad = g_usingGamepad.load(std::memory_order_acquire);
-
-    const bool rawNavUp    = KeyDown(keys, kDikUp)    || PadDown(padBtns, kXInputDpadUp);
-    const bool rawNavDown  = KeyDown(keys, kDikDown)  || PadDown(padBtns, kXInputDpadDown);
-    const bool rawNavLeft  = KeyDown(keys, kDikLeft)  || PadDown(padBtns, kXInputDpadLeft);
-    const bool rawNavRight = KeyDown(keys, kDikRight) || PadDown(padBtns, kXInputDpadRight);
-
-    bool directTab1 = false, directTab2 = false, directTab3 = false;
-    bool kbZoomOut  = false, kbZoomIn   = false;
-    bool l3FocusPressed = false;
-    int  dpadFocalStep    = 0;
-    int  dpadApertureStep = 0;
-
-    if (!captureBusy) {
-        if (drawerVisibleAndActive) {
-            // Up/Down row nav: immediate 1-step tap + 320ms hold delay + 10 steps/sec repeat
-            uiIn.navUp    = g_repUp.Update(rawNavUp && !rawNavDown, dt, /*allowFastAccel=*/false);
-            uiIn.navDown  = g_repDown.Update(rawNavDown && !rawNavUp, dt, /*allowFastAccel=*/false);
-            // Left/Right sliders & selectors: immediate 1-step tap + 320ms delay + 10/s -> 16/s after 1.2s
-            uiIn.navLeft  = g_repLeft.Update(rawNavLeft && !rawNavRight, dt, /*allowFastAccel=*/true);
-            uiIn.navRight = g_repRight.Update(rawNavRight && !rawNavLeft, dt, /*allowFastAccel=*/true);
-            g_repDpadLensUp.Reset();
-            g_repDpadLensDown.Reset();
-            g_repDpadLensLeft.Reset();
-            g_repDpadLensRight.Reset();
-        } else {
-            g_repUp.Reset();
-            g_repDown.Reset();
-            g_repLeft.Reset();
-            g_repRight.Reset();
-            // Drawer CLOSED:
-            //   D-Pad U/D steps 35mm Prime Focal Length (U = zoom in toward 200mm, D = zoom out toward 14mm)
-            //   D-Pad L/R steps Aperture f-Stop (L = wider toward f/1.4, R = narrower toward f/22)
-            const bool dpadU = PadDown(padBtns, kXInputDpadUp);
-            const bool dpadD = PadDown(padBtns, kXInputDpadDown);
-            const bool dpadL = PadDown(padBtns, kXInputDpadLeft);
-            const bool dpadR = PadDown(padBtns, kXInputDpadRight);
-            if (g_repDpadLensUp.Update(dpadU && !dpadD, dt, /*allowFastAccel=*/true))     ++dpadFocalStep;
-            if (g_repDpadLensDown.Update(dpadD && !dpadU, dt, /*allowFastAccel=*/true))   --dpadFocalStep;
-            if (g_repDpadLensLeft.Update(dpadL && !dpadR, dt, /*allowFastAccel=*/false))  --dpadApertureStep;
-            if (g_repDpadLensRight.Update(dpadR && !dpadL, dt, /*allowFastAccel=*/false)) ++dpadApertureStep;
-        }
-
-        uiIn.tabPrev        = KeyPressedEdge(keys, g_prevKeys, kDikLBracket) ||
-                              (drawerVisibleAndActive && PadPressedEdge(padBtns, g_prevPadButtons, kXInputLeftShoulder));
-        uiIn.tabNext        = KeyPressedEdge(keys, g_prevKeys, kDikRBracket) ||
-                              (drawerVisibleAndActive && PadPressedEdge(padBtns, g_prevPadButtons, kXInputRightShoulder));
-        uiIn.accept         = KeyPressedEdge(keys, g_prevKeys, kDikReturn);
-        uiIn.cancel         = KeyPressedEdge(keys, g_prevKeys, kDikEscape) ||
-                              KeyPressedEdge(keys, g_prevKeys, kDikBack) ||
-                              PadPressedEdge(padBtns, g_prevPadButtons, kXInputB);
-        // Bottom Prompt Bar parity:
-        //   KB:  SPACE = Snapshot, TAB = Effects, V = Hide UI, P = Pause, C/F = Orbit/Free, ESC = Exit
-        //   Pad: A = Snapshot (or Action row), X = Effects, Y = Hide UI, START = Pause, RS = Orbit/Free, B = Exit
-        uiIn.toggleDrawer   = KeyPressedEdge(keys, g_prevKeys, kDikTab) ||
-                              PadPressedEdge(padBtns, g_prevPadButtons, kXInputX);
-        uiIn.toggleUi       = KeyPressedEdge(keys, g_prevKeys, kDikV) ||
-                              PadPressedEdge(padBtns, g_prevPadButtons, kXInputY);
-        uiIn.togglePause    = KeyPressedEdge(keys, g_prevKeys, kDikP) ||
-                              PadPressedEdge(padBtns, g_prevPadButtons, kXInputStart);
-        const bool rsToggleCam = (padTrigMask == kXInputRightThumb)
-                                     ? rsTapToggleCam
-                                     : PadPressedEdge(padBtns, g_prevPadButtons, kXInputRightThumb);
-        l3FocusPressed = (padTrigMask == kXInputLeftThumb)
-                             ? lsTapManualFocus
-                             : PadPressedEdge(padBtns, g_prevPadButtons, kXInputLeftThumb);
-        uiIn.toggleCamMode  = KeyPressedEdge(keys, g_prevKeys, kDikC) ||
-                              KeyPressedEdge(keys, g_prevKeys, kDikF) ||
-                              rsToggleCam;
-        uiIn.sliderDelta    = 0.0f;
-
-        const bool padAPressed = PadPressedEdge(padBtns, g_prevPadButtons, kXInputA);
-        // Check if current focused drawer row is an Action row (Reset Effects) so A activates it
-        bool focusedRowIsAction = false;
-        if (drawerVisibleAndActive && g_activeTab == PhotoModeTab::WorldAndCar) {
-            const int tabIdx = static_cast<int>(g_activeTab);
-            focusedRowIsAction = (MapWorldTabLogicalRow(g_selectedRowByTab[tabIdx]) == 16);
-        }
-        if (padAPressed && focusedRowIsAction) {
-            uiIn.accept = true;
-        } else {
-            uiIn.shutter = KeyPressedEdge(keys, g_prevKeys, kDikSpace) || padAPressed;
-        }
-
-        directTab1 = KeyPressedEdge(keys, g_prevKeys, kDik1);
-        directTab2 = KeyPressedEdge(keys, g_prevKeys, kDik2);
-        directTab3 = KeyPressedEdge(keys, g_prevKeys, kDik3);
-        kbZoomOut  = KeyPressedEdge(keys, g_prevKeys, kDikMinus);
-        kbZoomIn   = KeyPressedEdge(keys, g_prevKeys, kDikEquals);
-    } else {
-        ResetAllRepeatTimers();
-    }
-
-    const bool f2ExitPressed = !captureBusy && !g_entryWaitF2Release && KeyPressedEdge(keys, g_prevKeys, kDikF2);
-
-    // Save current raw state as previous for next frame's edge detection
-    std::memcpy(g_prevKeys, keys, sizeof(g_prevKeys));
-    g_prevPadButtons = padBtns;
 
     // Refresh 5-factor Solo SP pause eligibility live each frame (handles remote player joining mid-session)
     const bool livePauseEligible = ru::gameplay::IsPhotoModePauseEligible();
@@ -1790,180 +1624,353 @@ bool OnCameraPostFrameUpdate(
         }
     }
 
-    // 5. Invoke optional external UI callback (if registered)
-    UiCallbacks ui{};
-    SubsystemCallbacks fx{};
-    SubsystemCallbacks world{};
-    AcquireSRWLockShared(&g_callbacksLock);
-    ui    = g_uiCb;
-    fx    = g_effectsCb;
-    world = g_worldCb;
-    ReleaseSRWLockShared(&g_callbacksLock);
-
-    bool externalUiOwns = false;
-    if (ui.onFrameUpdate) {
-        externalUiOwns = ui.onFrameUpdate(dt, uiIn);
-    }
-
-    // 6. Core global & 4-Tab interactive drawer actions
-    if (!captureBusy) {
-        if (f2ExitPressed || padHoldExit) {
-            ExitPhotoModeInternal("user");
-            return false;
-        }
-
-        if (uiIn.cancel) {
-            ExitPhotoModeInternal("user");
-            return false;
-        }
-
-        if (uiIn.toggleUi) {
-            SetPhotoModeUiHidden(!g_uiHiddenByUser.load(std::memory_order_acquire));
-            ResetAllRepeatTimers();
-        }
-        if (uiIn.toggleDrawer) {
-            g_uiHiddenByUser.store(false, std::memory_order_release);
-            g_showEffectsDrawer = !g_showEffectsDrawer;
-            ResetAllRepeatTimers();
-        }
-        if (uiIn.shutter) {
-            TriggerPhotoModeShutter();
-        }
-        if (uiIn.toggleCamMode) {
-            g_camera->ToggleMode();
-            ShowPhotoModeToast(
-                (g_camera->GetMode() == CameraMode::FreeFly) ? "FREE-FLY CAMERA" : "ORBIT CAMERA",
-                1.4f);
-        }
-        if (uiIn.togglePause && g_pauseSupportedInSession.load(std::memory_order_acquire)) {
-            SetSimulationPausedInPhotoMode(!g_simPausedInPhotoMode.load(std::memory_order_acquire));
-        }
-
-        // L3 one-shot Manual Focus crosshair spot-meter: strictly active ONLY when the user manually
-        // switched Focus Mode to Manual (never auto-switches out of Auto Focus!).
-        if (l3FocusPressed && !g_effectsState.autoFocus) {
-            const float spotDepthM = ru::display::GetCenterCrosshairDepthMeters();
-            const float focusTargetM = (spotDepthM >= 0.05f && std::isfinite(spotDepthM))
-                                           ? spotDepthM
-                                           : g_camera->GetTelemetry().autoFocusDistance;
-            g_effectsState.manualFocusDist = fb::clamp(focusTargetM, 0.5f, 500.0f);
-            TriggerPhotoModeFocusLockFeedback();
-        }
-
-        // Quick D-Pad Aperture stepping when Drawer is closed (L = wider f/1.4, R = narrower f/22)
-        if (dpadApertureStep != 0) {
-            g_effectsState.fStopIndex = fb::clamp(g_effectsState.fStopIndex + dpadApertureStep, 0, kFStopCount - 1);
-        }
-
-        // Built-in 3-Tab Drawer navigation & discrete step editing when visible
-        if (drawerVisibleAndActive && !externalUiOwns) {
-            const int tabCount = static_cast<int>(PhotoModeTab::Count);
-            if (directTab1) g_activeTab = PhotoModeTab::Camera;
-            if (directTab2) g_activeTab = PhotoModeTab::Color;
-            if (directTab3) g_activeTab = PhotoModeTab::WorldAndCar;
-            if (uiIn.tabPrev) {
-                g_activeTab = static_cast<PhotoModeTab>((static_cast<int>(g_activeTab) - 1 + tabCount) % tabCount);
-            }
-            if (uiIn.tabNext) {
-                g_activeTab = static_cast<PhotoModeTab>((static_cast<int>(g_activeTab) + 1) % tabCount);
-            }
-
-            const int tabIdx   = static_cast<int>(g_activeTab);
-            const int rowCount = GetTabRowCount(g_activeTab);
-            if (rowCount > 0) {
-                if (uiIn.navUp) {
-                    g_selectedRowByTab[tabIdx] = (g_selectedRowByTab[tabIdx] - 1 + rowCount) % rowCount;
-                }
-                if (uiIn.navDown) {
-                    g_selectedRowByTab[tabIdx] = (g_selectedRowByTab[tabIdx] + 1) % rowCount;
-                }
-                g_selectedRowByTab[tabIdx] = fb::clamp(g_selectedRowByTab[tabIdx], 0, rowCount - 1);
-
-                const int discreteDir = (uiIn.navRight ? 1 : 0) - (uiIn.navLeft ? 1 : 0);
-                if (discreteDir != 0 || uiIn.accept) {
-                    HandleDrawerRowInteraction(
-                        g_activeTab,
-                        g_selectedRowByTab[tabIdx],
-                        discreteDir,
-                        uiIn.accept);
-                }
-            }
-        }
-    }
-
-    // 7. Build CameraInput (frozen during Shutter Capture settle; yields D-Pad/LB/RB when Drawer is open)
+    bool drawerVisibleAndActive =
+        !g_uiHiddenByUser.load(std::memory_order_acquire) && g_showEffectsDrawer;
     CameraInput camIn{};
-    if (!captureBusy) {
-        const float kbFwd   = (KeyDown(keys, kDikW) ? 1.0f : 0.0f) - (KeyDown(keys, kDikS) ? 1.0f : 0.0f);
-        const float kbRight = (KeyDown(keys, kDikD) ? 1.0f : 0.0f) - (KeyDown(keys, kDikA) ? 1.0f : 0.0f);
-        const float kbUp    = (KeyDown(keys, kDikE) ? 1.0f : 0.0f) - (KeyDown(keys, kDikQ) ? 1.0f : 0.0f);
-        const float kbRoll  = (KeyDown(keys, kDikX) ? 1.0f : 0.0f) - (KeyDown(keys, kDikZ) ? 1.0f : 0.0f);
+    bool effectiveCaptureBusy = captureBusy;
 
-        const float padFwd   = hasPad ? ApplyStickDeadzone(pad.sThumbLY) : 0.0f;
-        const float padRight = hasPad ? ApplyStickDeadzone(pad.sThumbLX) : 0.0f;
-        const float padUp    = hasPad ? (ApplyTriggerDeadzone(pad.bRightTrigger) - ApplyTriggerDeadzone(pad.bLeftTrigger)) : 0.0f;
-        const float padYaw   = hasPad ? ApplyStickDeadzone(pad.sThumbRX) * 2.4f : 0.0f;
-        const float padPitch = hasPad ? -ApplyStickDeadzone(pad.sThumbRY) * 1.9f : 0.0f;
-        const float padRoll  = (!drawerVisibleAndActive && hasPad)
-                                   ? ((PadDown(padBtns, kXInputRightShoulder) ? 1.0f : 0.0f) -
-                                      (PadDown(padBtns, kXInputLeftShoulder) ? 1.0f : 0.0f))
-                                   : 0.0f;
-
-        // Arrow keys also rotate camera smoothly when Effects Drawer is hidden
-        float kbArrowYaw = 0.0f;
-        float kbArrowPitch = 0.0f;
-        if (!drawerVisibleAndActive) {
-            kbArrowYaw   = ((KeyDown(keys, kDikRight) ? 1.0f : 0.0f) - (KeyDown(keys, kDikLeft) ? 1.0f : 0.0f)) * 1.8f;
-            kbArrowPitch = ((KeyDown(keys, kDikDown)  ? 1.0f : 0.0f) - (KeyDown(keys, kDikUp)   ? 1.0f : 0.0f)) * 1.4f;
+    if (!focused) {
+        std::memset(g_prevKeys, 0, sizeof(g_prevKeys));
+        g_prevPadButtons          = 0u;
+        g_entryWaitF2Release      = false;
+        g_entryWaitPadTrigRelease = false;
+        g_padActiveTriggerDown    = false;
+        g_padActiveTriggerHandled = false;
+        ResetAllRepeatTimers();
+    } else {
+        // Update active input device heuristic (PC vs Xbox prompts)
+        static constexpr uint8_t kPhotoModeDikKeys[] = {
+            kDikW, kDikA, kDikS, kDikD, kDikQ, kDikE, kDikZ, kDikX,
+            kDikUp, kDikDown, kDikLeft, kDikRight,
+            kDikTab, kDikSpace, kDikEscape, kDikReturn, kDikBack,
+            kDikV, kDikC, kDikP, kDikF,
+            kDik1, kDik2, kDik3, kDikMinus, kDikEquals, kDikLBracket, kDikRBracket,
+            kDikLShift, kDikRShift, kDikLControl, kDikLAlt,
+        };
+        bool kbKeyDown = false;
+        for (uint8_t dik : kPhotoModeDikKeys) {
+            if (KeyDown(keys, dik)) {
+                kbKeyDown = true;
+                break;
+            }
+        }
+        const bool kbOrMouseActivity =
+            mouse.deltaX != 0 || mouse.deltaY != 0 || mouse.wheelDelta != 0 || mouse.buttons != 0u || kbKeyDown;
+        const bool padActivity =
+            hasPad && (padBtns != 0u ||
+                       std::fabs(ApplyStickDeadzone(pad.sThumbLX)) > 0.0f ||
+                       std::fabs(ApplyStickDeadzone(pad.sThumbLY)) > 0.0f ||
+                       std::fabs(ApplyStickDeadzone(pad.sThumbRX)) > 0.0f ||
+                       std::fabs(ApplyStickDeadzone(pad.sThumbRY)) > 0.0f ||
+                       ApplyTriggerDeadzone(pad.bLeftTrigger) > 0.0f ||
+                       ApplyTriggerDeadzone(pad.bRightTrigger) > 0.0f);
+        if (padActivity) {
+            g_usingGamepad.store(true, std::memory_order_release);
+        } else if (kbOrMouseActivity) {
+            g_usingGamepad.store(false, std::memory_order_release);
         }
 
-        // Smooth raw mouse orbit/look (divide radians by dt so Camera::Update's * dt yields exact radians)
-        constexpr float kMouseSensitivityRadPerCount = 0.0028f;
-        const float mouseYawRate   = (static_cast<float>(mouse.deltaX) * kMouseSensitivityRadPerCount) / dt;
-        const float mousePitchRate = (static_cast<float>(mouse.deltaY) * kMouseSensitivityRadPerCount) / dt;
-
-        camIn.moveForward   = fb::clamp(kbFwd + padFwd, -1.0f, 1.0f);
-        camIn.moveRight     = fb::clamp(kbRight + padRight, -1.0f, 1.0f);
-        camIn.moveUp        = fb::clamp(kbUp + padUp, -1.0f, 1.0f);
-        camIn.lookYaw       = mouseYawRate + padYaw + kbArrowYaw;
-        camIn.lookPitch     = mousePitchRate + padPitch + kbArrowPitch;
-        camIn.rollInput     = fb::clamp(kbRoll + padRoll, -1.0f, 1.0f);
-        camIn.boostSpeed    = KeyDown(keys, kDikLShift) || KeyDown(keys, kDikRShift);
-        camIn.precisionSlow = KeyDown(keys, kDikLControl) || KeyDown(keys, kDikLAlt);
-        camIn.resetRoll     = false;
-
-        // Prime optical lens click-stops: Mouse Wheel, KB -/=, OR D-Pad Up/Down when Drawer is closed
-        int zoomSteps = dpadFocalStep;
-        if (mouse.wheelDelta != 0) {
-            zoomSteps += (mouse.wheelDelta > 0) ? 1 : -1;
+        // Track release of entry-hold F2 / stick-click before allowing them to exit Photo Mode
+        if (g_entryWaitF2Release && !KeyDown(keys, kDikF2)) {
+            g_entryWaitF2Release = false;
         }
-        if (kbZoomIn)  ++zoomSteps;
-        if (kbZoomOut) --zoomSteps;
-        camIn.primeZoomStep = zoomSteps;
+        if (!hasPad || (g_entryWaitPadTrigRelease && (padTrigMask == 0u || !PadDown(padBtns, padTrigMask)))) {
+            g_entryWaitPadTrigRelease = false;
+        }
+
+        // Stick-click hold (>= 350ms) while inside Photo Mode exits cleanly;
+        // quick tap (< 350ms) on L3 spot-focuses when in Manual Focus (never auto-switches AF -> MF),
+        // and quick tap (< 350ms) on R3 toggles Orbit <-> Free-Fly!
+        bool padHoldExit      = false;
+        bool lsTapManualFocus = false;
+        bool rsTapToggleCam   = false;
+        if (!captureBusy && !g_entryWaitPadTrigRelease && padTrigMask != 0u && hasPad) {
+            const ULONGLONG nowMs = GetMonotonicTimeMs();
+            if (PadDown(padBtns, padTrigMask)) {
+                if (!g_padActiveTriggerDown) {
+                    g_padActiveTriggerDown    = true;
+                    g_padActiveTriggerPressMs = nowMs;
+                    g_padActiveTriggerHandled = false;
+                } else if (!g_padActiveTriggerHandled && (nowMs - g_padActiveTriggerPressMs) >= kHoldThresholdMs) {
+                    g_padActiveTriggerHandled = true;
+                    padHoldExit               = true;
+                }
+            } else {
+                if (g_padActiveTriggerDown && !g_padActiveTriggerHandled) {
+                    if (padTrigMask == kXInputLeftThumb) {
+                        lsTapManualFocus = true;
+                    } else if (padTrigMask == kXInputRightThumb) {
+                        rsTapToggleCam = true;
+                    }
+                }
+                g_padActiveTriggerDown    = false;
+                g_padActiveTriggerHandled = false;
+            }
+        } else {
+            g_padActiveTriggerDown    = false;
+            g_padActiveTriggerHandled = false;
+        }
+
+        // 4. Build UI input snapshot (discrete tap + controlled key-repeat for all menus/sliders)
+        UiInputSnapshot uiIn{};
+        uiIn.usingGamepad = g_usingGamepad.load(std::memory_order_acquire);
+
+        const bool rawNavUp    = KeyDown(keys, kDikUp)    || PadDown(padBtns, kXInputDpadUp);
+        const bool rawNavDown  = KeyDown(keys, kDikDown)  || PadDown(padBtns, kXInputDpadDown);
+        const bool rawNavLeft  = KeyDown(keys, kDikLeft)  || PadDown(padBtns, kXInputDpadLeft);
+        const bool rawNavRight = KeyDown(keys, kDikRight) || PadDown(padBtns, kXInputDpadRight);
+
+        bool directTab1 = false, directTab2 = false, directTab3 = false;
+        bool kbZoomOut  = false, kbZoomIn   = false;
+        bool l3FocusPressed = false;
+        int  dpadFocalStep    = 0;
+        int  dpadApertureStep = 0;
+
+        if (!captureBusy) {
+            if (drawerVisibleAndActive) {
+                // Up/Down row nav: immediate 1-step tap + 320ms hold delay + 10 steps/sec repeat
+                uiIn.navUp    = g_repUp.Update(rawNavUp && !rawNavDown, dt, /*allowFastAccel=*/false);
+                uiIn.navDown  = g_repDown.Update(rawNavDown && !rawNavUp, dt, /*allowFastAccel=*/false);
+                // Left/Right sliders & selectors: immediate 1-step tap + 320ms delay + 10/s -> 16/s after 1.2s
+                uiIn.navLeft  = g_repLeft.Update(rawNavLeft && !rawNavRight, dt, /*allowFastAccel=*/true);
+                uiIn.navRight = g_repRight.Update(rawNavRight && !rawNavLeft, dt, /*allowFastAccel=*/true);
+                g_repDpadLensUp.Reset();
+                g_repDpadLensDown.Reset();
+                g_repDpadLensLeft.Reset();
+                g_repDpadLensRight.Reset();
+            } else {
+                g_repUp.Reset();
+                g_repDown.Reset();
+                g_repLeft.Reset();
+                g_repRight.Reset();
+                // Drawer CLOSED:
+                //   D-Pad U/D steps 35mm Prime Focal Length (U = zoom in toward 200mm, D = zoom out toward 14mm)
+                //   D-Pad L/R steps Aperture f-Stop (L = wider toward f/1.4, R = narrower toward f/22)
+                const bool dpadU = PadDown(padBtns, kXInputDpadUp);
+                const bool dpadD = PadDown(padBtns, kXInputDpadDown);
+                const bool dpadL = PadDown(padBtns, kXInputDpadLeft);
+                const bool dpadR = PadDown(padBtns, kXInputDpadRight);
+                if (g_repDpadLensUp.Update(dpadU && !dpadD, dt, /*allowFastAccel=*/true))     ++dpadFocalStep;
+                if (g_repDpadLensDown.Update(dpadD && !dpadU, dt, /*allowFastAccel=*/true))   --dpadFocalStep;
+                if (g_repDpadLensLeft.Update(dpadL && !dpadR, dt, /*allowFastAccel=*/false))  --dpadApertureStep;
+                if (g_repDpadLensRight.Update(dpadR && !dpadL, dt, /*allowFastAccel=*/false)) ++dpadApertureStep;
+            }
+
+            uiIn.tabPrev        = KeyPressedEdge(keys, g_prevKeys, kDikLBracket) ||
+                                  (drawerVisibleAndActive && PadPressedEdge(padBtns, g_prevPadButtons, kXInputLeftShoulder));
+            uiIn.tabNext        = KeyPressedEdge(keys, g_prevKeys, kDikRBracket) ||
+                                  (drawerVisibleAndActive && PadPressedEdge(padBtns, g_prevPadButtons, kXInputRightShoulder));
+            uiIn.accept         = KeyPressedEdge(keys, g_prevKeys, kDikReturn);
+            uiIn.cancel         = KeyPressedEdge(keys, g_prevKeys, kDikEscape) ||
+                                  KeyPressedEdge(keys, g_prevKeys, kDikBack) ||
+                                  PadPressedEdge(padBtns, g_prevPadButtons, kXInputB);
+            // Bottom Prompt Bar parity:
+            //   KB:  SPACE = Snapshot, TAB = Effects, V = Hide UI, P = Pause, C/F = Orbit/Free, ESC = Exit
+            //   Pad: A = Snapshot (or Action row), X = Effects, Y = Hide UI, START = Pause, RS = Orbit/Free, B = Exit
+            uiIn.toggleDrawer   = KeyPressedEdge(keys, g_prevKeys, kDikTab) ||
+                                  PadPressedEdge(padBtns, g_prevPadButtons, kXInputX);
+            uiIn.toggleUi       = KeyPressedEdge(keys, g_prevKeys, kDikV) ||
+                                  PadPressedEdge(padBtns, g_prevPadButtons, kXInputY);
+            uiIn.togglePause    = KeyPressedEdge(keys, g_prevKeys, kDikP) ||
+                                  PadPressedEdge(padBtns, g_prevPadButtons, kXInputStart);
+            const bool rsToggleCam = (padTrigMask == kXInputRightThumb)
+                                         ? rsTapToggleCam
+                                         : PadPressedEdge(padBtns, g_prevPadButtons, kXInputRightThumb);
+            l3FocusPressed = (padTrigMask == kXInputLeftThumb)
+                                 ? lsTapManualFocus
+                                 : PadPressedEdge(padBtns, g_prevPadButtons, kXInputLeftThumb);
+            uiIn.toggleCamMode  = KeyPressedEdge(keys, g_prevKeys, kDikC) ||
+                                  KeyPressedEdge(keys, g_prevKeys, kDikF) ||
+                                  rsToggleCam;
+            uiIn.sliderDelta    = 0.0f;
+
+            const bool padAPressed = PadPressedEdge(padBtns, g_prevPadButtons, kXInputA);
+            // Check if current focused drawer row is an Action row (Reset Effects) so A activates it
+            bool focusedRowIsAction = false;
+            if (drawerVisibleAndActive && g_activeTab == PhotoModeTab::WorldAndCar) {
+                const int tabIdx = static_cast<int>(g_activeTab);
+                focusedRowIsAction = (MapWorldTabLogicalRow(g_selectedRowByTab[tabIdx]) == 16);
+            }
+            if (padAPressed && focusedRowIsAction) {
+                uiIn.accept = true;
+            } else {
+                uiIn.shutter = KeyPressedEdge(keys, g_prevKeys, kDikSpace) || padAPressed;
+            }
+
+            directTab1 = KeyPressedEdge(keys, g_prevKeys, kDik1);
+            directTab2 = KeyPressedEdge(keys, g_prevKeys, kDik2);
+            directTab3 = KeyPressedEdge(keys, g_prevKeys, kDik3);
+            kbZoomOut  = KeyPressedEdge(keys, g_prevKeys, kDikMinus);
+            kbZoomIn   = KeyPressedEdge(keys, g_prevKeys, kDikEquals);
+        } else {
+            ResetAllRepeatTimers();
+        }
+
+        const bool f2ExitPressed = !captureBusy && !g_entryWaitF2Release && KeyPressedEdge(keys, g_prevKeys, kDikF2);
+
+        // Save current raw state as previous for next frame's edge detection
+        std::memcpy(g_prevKeys, keys, sizeof(g_prevKeys));
+        g_prevPadButtons = padBtns;
+
+        // 5. Core global & 3-Tab interactive drawer actions
+        if (!captureBusy) {
+            if (f2ExitPressed || padHoldExit) {
+                ExitPhotoModeLocked("user");
+                return false;
+            }
+
+            if (uiIn.cancel) {
+                ExitPhotoModeLocked("user");
+                return false;
+            }
+
+            if (uiIn.toggleUi) {
+                SetPhotoModeUiHidden(!g_uiHiddenByUser.load(std::memory_order_acquire));
+                ResetAllRepeatTimers();
+            }
+            if (uiIn.toggleDrawer) {
+                const bool wasUiHidden = g_uiHiddenByUser.exchange(false, std::memory_order_acq_rel);
+                g_showEffectsDrawer = wasUiHidden ? true : !g_showEffectsDrawer;
+                ResetAllRepeatTimers();
+            }
+            drawerVisibleAndActive =
+                !g_uiHiddenByUser.load(std::memory_order_acquire) && g_showEffectsDrawer;
+
+            if (uiIn.shutter) {
+                TriggerPhotoModeShutter();
+            }
+            if (uiIn.toggleCamMode) {
+                g_camera->ToggleMode();
+                ShowPhotoModeToast(
+                    (g_camera->GetMode() == CameraMode::FreeFly) ? "FREE-FLY CAMERA" : "ORBIT CAMERA",
+                    1.4f);
+            }
+            if (uiIn.togglePause && g_pauseSupportedInSession.load(std::memory_order_acquire)) {
+                SetSimulationPausedInPhotoMode(!g_simPausedInPhotoMode.load(std::memory_order_acquire));
+            }
+
+            // L3 one-shot Manual Focus crosshair spot-meter: strictly active ONLY when the user manually
+            // switched Focus Mode to Manual (never auto-switches out of Auto Focus!).
+            if (l3FocusPressed && !g_effectsState.autoFocus) {
+                const float spotDepthM = ru::display::GetCenterCrosshairDepthMeters();
+                const float focusTargetM = (std::isfinite(spotDepthM) && spotDepthM > 0.0f)
+                                               ? spotDepthM
+                                               : g_camera->GetTelemetry().autoFocusDistance;
+                g_effectsState.manualFocusDist = fb::clamp(focusTargetM, 0.5f, 500.0f);
+                TriggerPhotoModeFocusLockFeedback();
+            }
+
+            // Quick D-Pad Aperture stepping when Drawer is closed (L = wider f/1.4, R = narrower f/22)
+            if (dpadApertureStep != 0) {
+                g_effectsState.fStopIndex = fb::clamp(g_effectsState.fStopIndex + dpadApertureStep, 0, kFStopCount - 1);
+            }
+
+            // Built-in 3-Tab Drawer navigation & discrete step editing when visible
+            if (drawerVisibleAndActive) {
+                const int tabCount = static_cast<int>(PhotoModeTab::Count);
+                if (directTab1) g_activeTab = PhotoModeTab::Camera;
+                if (directTab2) g_activeTab = PhotoModeTab::Color;
+                if (directTab3) g_activeTab = PhotoModeTab::WorldAndCar;
+                if (uiIn.tabPrev) {
+                    g_activeTab = static_cast<PhotoModeTab>((static_cast<int>(g_activeTab) - 1 + tabCount) % tabCount);
+                }
+                if (uiIn.tabNext) {
+                    g_activeTab = static_cast<PhotoModeTab>((static_cast<int>(g_activeTab) + 1) % tabCount);
+                }
+
+                const int tabIdx   = static_cast<int>(g_activeTab);
+                const int rowCount = GetTabRowCount(g_activeTab);
+                if (rowCount > 0) {
+                    if (uiIn.navUp) {
+                        g_selectedRowByTab[tabIdx] = (g_selectedRowByTab[tabIdx] - 1 + rowCount) % rowCount;
+                    }
+                    if (uiIn.navDown) {
+                        g_selectedRowByTab[tabIdx] = (g_selectedRowByTab[tabIdx] + 1) % rowCount;
+                    }
+                    g_selectedRowByTab[tabIdx] = fb::clamp(g_selectedRowByTab[tabIdx], 0, rowCount - 1);
+
+                    const int discreteDir = (uiIn.navRight ? 1 : 0) - (uiIn.navLeft ? 1 : 0);
+                    if (discreteDir != 0 || uiIn.accept) {
+                        HandleDrawerRowInteraction(
+                            g_activeTab,
+                            g_selectedRowByTab[tabIdx],
+                            discreteDir,
+                            uiIn.accept);
+                    }
+                }
+            }
+        }
+
+        effectiveCaptureBusy = captureBusy || IsCaptureCurrentlyBusy();
+
+        // 6. Build CameraInput (frozen during Shutter Capture settle; yields D-Pad/LB/RB when Drawer is open)
+        if (!effectiveCaptureBusy) {
+            const float kbFwd   = (KeyDown(keys, kDikW) ? 1.0f : 0.0f) - (KeyDown(keys, kDikS) ? 1.0f : 0.0f);
+            const float kbRight = (KeyDown(keys, kDikD) ? 1.0f : 0.0f) - (KeyDown(keys, kDikA) ? 1.0f : 0.0f);
+            const float kbUp    = (KeyDown(keys, kDikE) ? 1.0f : 0.0f) - (KeyDown(keys, kDikQ) ? 1.0f : 0.0f);
+            const float kbRoll  = (KeyDown(keys, kDikX) ? 1.0f : 0.0f) - (KeyDown(keys, kDikZ) ? 1.0f : 0.0f);
+
+            const float padFwd   = hasPad ? ApplyStickDeadzone(pad.sThumbLY) : 0.0f;
+            const float padRight = hasPad ? ApplyStickDeadzone(pad.sThumbLX) : 0.0f;
+            const float padUp    = hasPad ? (ApplyTriggerDeadzone(pad.bRightTrigger) - ApplyTriggerDeadzone(pad.bLeftTrigger)) : 0.0f;
+            const float padYaw   = hasPad ? ApplyStickDeadzone(pad.sThumbRX) * 2.4f : 0.0f;
+            const float padPitch = hasPad ? -ApplyStickDeadzone(pad.sThumbRY) * 1.9f : 0.0f;
+            const float padRoll  = (!drawerVisibleAndActive && hasPad)
+                                       ? ((PadDown(padBtns, kXInputRightShoulder) ? 1.0f : 0.0f) -
+                                          (PadDown(padBtns, kXInputLeftShoulder) ? 1.0f : 0.0f))
+                                       : 0.0f;
+
+            // Arrow keys also rotate camera smoothly when Effects Drawer is hidden
+            float kbArrowYaw = 0.0f;
+            float kbArrowPitch = 0.0f;
+            if (!drawerVisibleAndActive) {
+                kbArrowYaw   = ((KeyDown(keys, kDikRight) ? 1.0f : 0.0f) - (KeyDown(keys, kDikLeft) ? 1.0f : 0.0f)) * 1.8f;
+                kbArrowPitch = ((KeyDown(keys, kDikDown)  ? 1.0f : 0.0f) - (KeyDown(keys, kDikUp)   ? 1.0f : 0.0f)) * 1.4f;
+            }
+
+            // Smooth raw mouse orbit/look (divide radians by dt so Camera::Update's * dt yields exact radians)
+            constexpr float kMouseSensitivityRadPerCount = 0.0028f;
+            const float mouseYawRate   = (static_cast<float>(mouse.deltaX) * kMouseSensitivityRadPerCount) / dt;
+            const float mousePitchRate = (static_cast<float>(mouse.deltaY) * kMouseSensitivityRadPerCount) / dt;
+
+            camIn.moveForward   = fb::clamp(kbFwd + padFwd, -1.0f, 1.0f);
+            camIn.moveRight     = fb::clamp(kbRight + padRight, -1.0f, 1.0f);
+            camIn.moveUp        = fb::clamp(kbUp + padUp, -1.0f, 1.0f);
+            camIn.lookYaw       = mouseYawRate + padYaw + kbArrowYaw;
+            camIn.lookPitch     = mousePitchRate + padPitch + kbArrowPitch;
+            camIn.rollInput     = fb::clamp(kbRoll + padRoll, -1.0f, 1.0f);
+            camIn.boostSpeed    = KeyDown(keys, kDikLShift) || KeyDown(keys, kDikRShift);
+            camIn.precisionSlow = KeyDown(keys, kDikLControl) || KeyDown(keys, kDikLAlt);
+
+            // Prime optical lens click-stops: Mouse Wheel, KB -/=, OR D-Pad Up/Down when Drawer is closed
+            int zoomSteps = dpadFocalStep;
+            if (mouse.wheelDelta != 0) {
+                zoomSteps += (mouse.wheelDelta > 0) ? 1 : -1;
+            }
+            if (kbZoomIn)  ++zoomSteps;
+            if (kbZoomOut) --zoomSteps;
+            camIn.primeZoomStep = zoomSteps;
+        }
     }
 
-    // 8. Update PhotoModeCamera (transform, vertical FoV, adaptive near plane, live Auto-Focus distance)
+    // 7. Update PhotoModeCamera (transform, vertical FoV, adaptive near plane, live Auto-Focus distance)
     g_camera->Update(
         dt,
         camIn,
-        captureBusy,
+        effectiveCaptureBusy || !focused,
         outOverride.transform,
         outOverride.fovDegrees,
         outOverride.nearPlane,
         outOverride.dofFocusDistance);
 
-    // 9. Apply 100% Native Frostbite 3 Effects & World/Vehicle staging live every render frame
+    // 8. Apply 100% Native Frostbite 3 Effects & World/Vehicle staging live every render frame
     const CameraTelemetry camTel = g_camera->GetTelemetry();
     ApplyPhotoModeWorld(g_worldState);
     ApplyPhotoModeEffects(g_effectsState, camTel.focalLengthMm, camTel.autoFocusDistance);
 
-    const bool isPaused = g_simPausedInPhotoMode.load(std::memory_order_acquire);
-    if (world.onFrameUpdate) world.onFrameUpdate(dt, isPaused);
-    if (fx.onFrameUpdate)    fx.onFrameUpdate(dt, isPaused);
-
-    // 10. Sync 100% Native Frostbite 3 Photo Mode UI ViewModel
+    // 9. Sync 100% Native Frostbite 3 Photo Mode UI ViewModel
     PhotoModeUiViewModel vm{};
-    BuildPhotoModeUiViewModel(camTel, captureBusy, vm);
+    BuildPhotoModeUiViewModel(camTel, effectiveCaptureBusy, vm);
     SyncPhotoModeUI(vm);
 
     return true;
@@ -2053,9 +2060,7 @@ void ShutdownPhotoMode() noexcept {
         return;
     }
 
-    if (IsPhotoModeActive()) {
-        ExitPhotoModeInternal("DLL shutdown");
-    }
+    ExitPhotoModeInternal("DLL shutdown");
 
     g_releaseLatchActive.store(false, std::memory_order_release);
     g_suppressR3Horn.store(false, std::memory_order_release);
@@ -2194,30 +2199,6 @@ bool IsUsingGamepadInput() noexcept {
 
 PhotoModeCamera& GetCamera() noexcept {
     return *g_camera;
-}
-
-void RegisterCaptureCallbacks(const CaptureCallbacks& cb) noexcept {
-    AcquireSRWLockExclusive(&g_callbacksLock);
-    g_captureCb = cb;
-    ReleaseSRWLockExclusive(&g_callbacksLock);
-}
-
-void RegisterEffectsCallbacks(const SubsystemCallbacks& cb) noexcept {
-    AcquireSRWLockExclusive(&g_callbacksLock);
-    g_effectsCb = cb;
-    ReleaseSRWLockExclusive(&g_callbacksLock);
-}
-
-void RegisterWorldCallbacks(const SubsystemCallbacks& cb) noexcept {
-    AcquireSRWLockExclusive(&g_callbacksLock);
-    g_worldCb = cb;
-    ReleaseSRWLockExclusive(&g_callbacksLock);
-}
-
-void RegisterUiCallbacks(const UiCallbacks& cb) noexcept {
-    AcquireSRWLockExclusive(&g_callbacksLock);
-    g_uiCb = cb;
-    ReleaseSRWLockExclusive(&g_callbacksLock);
 }
 
 } // namespace ru::photomode
