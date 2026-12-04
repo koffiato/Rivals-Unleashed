@@ -1336,7 +1336,10 @@ void ExitPhotoModeInternal(const char* reason) noexcept {
     // 4. Restore UI, World, and Effects bit-identically in reverse order
     PhotoModeUiViewModel inactiveVm{};
     inactiveVm.active = false;
-    SyncPhotoModeUI(inactiveVm);
+    const bool allowExitAudio =
+        (reason != nullptr) &&
+        (std::strcmp(reason, "user") == 0 || std::strcmp(reason, "requested") == 0);
+    SyncPhotoModeUI(inactiveVm, allowExitAudio);
 
     if (ui.onExit)    ui.onExit();
     if (world.onExit) world.onExit();
@@ -1709,15 +1712,17 @@ bool OnCameraPostFrameUpdate(
             g_repLeft.Reset();
             g_repRight.Reset();
             if (dpadLensControlActive) {
-                // Drawer & Controls CLOSED: D-Pad L/R steps 35mm Prime Focal Length, U/D steps Aperture f-Stop
-                const bool dpadL = PadDown(padBtns, kXInputDpadLeft);
-                const bool dpadR = PadDown(padBtns, kXInputDpadRight);
+                // Drawer & Controls CLOSED:
+                //   D-Pad U/D steps 35mm Prime Focal Length (U = zoom in toward 200mm, D = zoom out toward 14mm)
+                //   D-Pad L/R steps Aperture f-Stop (L = wider toward f/1.4, R = narrower toward f/22)
                 const bool dpadU = PadDown(padBtns, kXInputDpadUp);
                 const bool dpadD = PadDown(padBtns, kXInputDpadDown);
-                if (g_repDpadLensLeft.Update(dpadL && !dpadR, dt, /*allowFastAccel=*/true))  --dpadFocalStep;
-                if (g_repDpadLensRight.Update(dpadR && !dpadL, dt, /*allowFastAccel=*/true)) ++dpadFocalStep;
-                if (g_repDpadLensUp.Update(dpadU && !dpadD, dt, /*allowFastAccel=*/false))   --dpadApertureStep;
-                if (g_repDpadLensDown.Update(dpadD && !dpadU, dt, /*allowFastAccel=*/false)) ++dpadApertureStep;
+                const bool dpadL = PadDown(padBtns, kXInputDpadLeft);
+                const bool dpadR = PadDown(padBtns, kXInputDpadRight);
+                if (g_repDpadLensUp.Update(dpadU && !dpadD, dt, /*allowFastAccel=*/true))     ++dpadFocalStep;
+                if (g_repDpadLensDown.Update(dpadD && !dpadU, dt, /*allowFastAccel=*/true))   --dpadFocalStep;
+                if (g_repDpadLensLeft.Update(dpadL && !dpadR, dt, /*allowFastAccel=*/false))  --dpadApertureStep;
+                if (g_repDpadLensRight.Update(dpadR && !dpadL, dt, /*allowFastAccel=*/false)) ++dpadApertureStep;
             } else {
                 g_repDpadLensUp.Reset();
                 g_repDpadLensDown.Reset();
@@ -1864,7 +1869,7 @@ bool OnCameraPostFrameUpdate(
             SetSimulationPausedInPhotoMode(!g_simPausedInPhotoMode.load(std::memory_order_acquire));
         }
 
-        // Quick D-Pad Aperture stepping when Drawer & Controls are closed (U = wider f/1.4, D = narrower f/22)
+        // Quick D-Pad Aperture stepping when Drawer & Controls are closed (L = wider f/1.4, R = narrower f/22)
         if (dpadApertureStep != 0) {
             g_effectsState.fStopIndex = fb::clamp(g_effectsState.fStopIndex + dpadApertureStep, 0, kFStopCount - 1);
         }
@@ -1946,7 +1951,7 @@ bool OnCameraPostFrameUpdate(
         camIn.precisionSlow = KeyDown(keys, kDikLControl) || KeyDown(keys, kDikLAlt);
         camIn.resetRoll     = false;
 
-        // Prime optical lens click-stops: Mouse Wheel, KB -/=, OR D-Pad Left/Right when Drawer & Controls are closed
+        // Prime optical lens click-stops: Mouse Wheel, KB -/=, OR D-Pad Up/Down when Drawer & Controls are closed
         int zoomSteps = dpadFocalStep;
         if (mouse.wheelDelta != 0) {
             zoomSteps += (mouse.wheelDelta > 0) ? 1 : -1;
