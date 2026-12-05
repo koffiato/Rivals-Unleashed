@@ -17,7 +17,7 @@ struct PhotoModeWorldState {
     float snow            = 0.0f; // 0.0f..1.0f
     float wetness         = 0.0f; // 0.0f..1.0f (road wetness/puddles update instantaneously while paused)
 
-    // Driver visibility toggle (ClientAntAnimatableComponent + ClientMeshComponent MeshModel hide/restore)
+    // Driver visibility toggle (ClientStaticModelEntity::m_hidden + SpatialEntity::setRenderable)
     bool showDriver = true;
 
     // Vehicle Lights & Sirens (ClientRaceLightComponent ProxyPropertyWriters + component events)
