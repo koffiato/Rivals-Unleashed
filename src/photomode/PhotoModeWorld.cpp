@@ -1601,13 +1601,14 @@ void ApplyLightsToCompSeh(
                 tailBrake = 0.0f;
             }
 
-            if (st->hazardsOn) {
+            if (st->hazardsMode == 1) {
                 wantHazards = true;
                 blinkers[0] = 1.0f; blinkers[1] = 1.0f; blinkers[2] = 1.0f; blinkers[3] = 1.0f;
-            } else {
+            } else if (st->hazardsMode == 2) {
                 wantHazards = false;
                 blinkers[0] = 0.0f; blinkers[1] = 0.0f; blinkers[2] = 0.0f; blinkers[3] = 0.0f;
             }
+            // hazardsMode == 0 (Auto): preserves live vehicle snap->flagHazardsA/B & snap->carLightsBlinkers untouched.
 
             const bool isCop = (*reinterpret_cast<void* const*>(lc + kOffLightCopComponent) != nullptr);
             if (isCop) {
@@ -1659,7 +1660,9 @@ void ApplyLightsToCompSeh(
         }
 
         if (restoreOnly) {
-            lc[kOffLightFlagReverse] = snap->flagReverse;
+            lc[kOffLightFlagHazardsA] = snap->flagHazardsA;
+            lc[kOffLightFlagHazardsB] = snap->flagHazardsB;
+            lc[kOffLightFlagReverse]  = snap->flagReverse;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
@@ -2475,14 +2478,14 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
     // ------------------------------------------------------------------------
     const bool anyLightOverride = (state.headlightsMode != 0) ||
                                   (state.brakeLightsMode != 0) ||
-                                  state.hazardsOn ||
+                                  (state.hazardsMode != 0) ||
                                   (state.sirensMode != 0);
     g_anyLightOverrideActive.store(anyLightOverride, std::memory_order_release);
 
     const bool lightsChanged = !hasPrev ||
                                (state.headlightsMode  != prev.headlightsMode) ||
                                (state.brakeLightsMode != prev.brakeLightsMode) ||
-                               (state.hazardsOn       != prev.hazardsOn) ||
+                               (state.hazardsMode     != prev.hazardsMode) ||
                                (state.sirensMode      != prev.sirensMode);
     if (lightsChanged && car != nullptr) {
         void* lightComp = FindComponentByVtableSeh(car, kVtClientRaceLightComp);

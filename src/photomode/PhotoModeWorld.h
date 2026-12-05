@@ -21,10 +21,10 @@ struct PhotoModeWorldState {
     bool showDriver = true;
 
     // Vehicle Lights & Sirens (ClientRaceLightComponent ProxyPropertyWriters + component events)
-    int  headlightsMode  = 0;     // 0 = Auto, 1 = On, 2 = Off
-    int  brakeLightsMode = 0;     // 0 = Auto, 1 = On, 2 = Off
-    bool hazardsOn       = false; // Emergency 4-way flashers
-    int  sirensMode      = 0;     // 0 = Auto, 1 = On, 2 = Off (Cop vehicles only)
+    int  headlightsMode  = 0; // 0 = Auto, 1 = On, 2 = Off
+    int  brakeLightsMode = 0; // 0 = Auto, 1 = On, 2 = Off
+    int  hazardsMode     = 0; // 0 = Auto, 1 = On, 2 = Off (Emergency 4-way flashers)
+    int  sirensMode      = 0; // 0 = Auto, 1 = On, 2 = Off (Cop vehicles only)
 
     // Active Aero / Spoiler staging (ClientAnimationComponent 8 channels + DriverAndAero history sync)
     int aeroMode = 0; // 0 = Auto, 1 = Retracted, 2 = Deployed, 3 = Airbrake Full

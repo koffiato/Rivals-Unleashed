@@ -895,9 +895,10 @@ void HandleDrawerRowInteraction(
                         g_worldState.brakeLightsMode = (g_worldState.brakeLightsMode + step + 3) % 3;
                     }
                     break;
-                case 10: // Hazards
+                case 10: // Hazards (Auto/On/Off)
                     if (discreteDir != 0 || acceptPressed) {
-                        g_worldState.hazardsOn = !g_worldState.hazardsOn;
+                        const int step = (discreteDir != 0) ? discreteDir : 1;
+                        g_worldState.hazardsMode = (g_worldState.hazardsMode + step + 3) % 3;
                     }
                     break;
                 case 11: // Sirens (Cop only)
@@ -1123,7 +1124,7 @@ void BuildPhotoModeUiViewModel(
             pushSelector("ID_RU_PHOTO_MODE_DRIVER", g_worldState.showDriver ? "Visible" : "Hidden");
             pushSelector("Headlights", GetLightModeLabel(g_worldState.headlightsMode));
             pushSelector("Brake Lights", GetLightModeLabel(g_worldState.brakeLightsMode));
-            pushSelector("Hazard Lights", g_worldState.hazardsOn ? "On" : "Off");
+            pushSelector("Hazard Lights", GetLightModeLabel(g_worldState.hazardsMode));
             if (g_isPlayerCop) {
                 pushSelector("Sirens", GetLightModeLabel(g_worldState.sirensMode));
             }
