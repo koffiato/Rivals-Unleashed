@@ -605,7 +605,7 @@ void ResetEffectsAndWorldOverrides() noexcept {
 
 int GetTabRowCount(PhotoModeTab tab) noexcept {
     switch (tab) {
-        case PhotoModeTab::Camera:      return 10; // 10 camera/optical rows
+        case PhotoModeTab::Camera:      return 9;  // 9 camera/optical rows
         case PhotoModeTab::Color:       return 11; // 2 LUT filter rows + 9 color grading rows
         case PhotoModeTab::WorldAndCar: return g_isPlayerCop ? 17 : 16; // Sirens shown for Cop only (Frame Step removed)
         default:                        return 0;
@@ -720,17 +720,12 @@ void HandleDrawerRowInteraction(
                     }
                     break;
                 }
-                case 2: // DoF Method (Bokeh / Gaussian Near+Far)
-                    if (discreteDir != 0 || acceptPressed) {
-                        g_effectsState.dofMode = (g_effectsState.dofMode == 0) ? 1 : 0;
-                    }
-                    break;
-                case 3: // Aperture f-Stop (f/1.4..f/22, always-on physical camera DoF)
+                case 2: // Aperture f-Stop (f/1.4..f/22, always-on physical Bokeh DoF)
                     if (discreteDir != 0) {
                         g_effectsState.fStopIndex = fb::clamp(g_effectsState.fStopIndex + discreteDir, 0, kFStopCount - 1);
                     }
                     break;
-                case 4: // Focus Mode (Auto / Manual)
+                case 3: // Focus Mode (Auto / Manual)
                     if (discreteDir != 0 || acceptPressed) {
                         g_effectsState.autoFocus = !g_effectsState.autoFocus;
                         if (!g_effectsState.autoFocus) {
@@ -738,21 +733,21 @@ void HandleDrawerRowInteraction(
                         }
                     }
                     break;
-                case 5: // Manual Focus Distance (0.5m..500m, photographic focus ring steps)
+                case 4: // Manual Focus Distance (0.5m..500m, photographic focus ring steps)
                     if (!g_effectsState.autoFocus && discreteDir != 0) {
                         g_effectsState.manualFocusDist = StepManualFocusDistance(g_effectsState.manualFocusDist, discreteDir);
                     }
                     break;
-                case 6: // Vignette (5% detents, 0..100%)
+                case 5: // Vignette (5% detents, 0..100%)
                     StepDiscreteFloat(g_effectsState.vignette, 0.0f, 1.0f, 0.05f, discreteDir);
                     break;
-                case 7: // Film Grain (5% detents, 0..100%)
+                case 6: // Film Grain (5% detents, 0..100%)
                     StepDiscreteFloat(g_effectsState.filmGrain, 0.0f, 1.0f, 0.05f, discreteDir);
                     break;
-                case 8: // Chromatic Aberration (5% detents, 0..100%)
+                case 7: // Chromatic Aberration (5% detents, 0..100%)
                     StepDiscreteFloat(g_effectsState.chromaticAberration, 0.0f, 1.0f, 0.05f, discreteDir);
                     break;
-                case 9: // Lens Flare
+                case 8: // Lens Flare
                     if (discreteDir != 0 || acceptPressed) {
                         g_effectsState.lensFlare = !g_effectsState.lensFlare;
                     }
@@ -1036,7 +1031,6 @@ void BuildPhotoModeUiViewModel(
             std::snprintf(val, sizeof(val), "%+.0f deg", cam.rollDegrees);
             pushSlider("ID_RU_PHOTO_MODE_ROLL", cam.rollDegrees / 90.0f, val, true);
 
-            pushSelector("ID_RU_PHOTO_MODE_DOF_MODE", (g_effectsState.dofMode == 0) ? "Bokeh" : "Gaussian Near+Far");
             pushSelector("ID_RU_PHOTO_MODE_APERTURE", GetFStopLabel(g_effectsState.fStopIndex), true,
                          g_effectsState.fStopIndex > 0, g_effectsState.fStopIndex < kFStopCount - 1);
             pushSelector("ID_RU_PHOTO_MODE_FOCUS_MODE", g_effectsState.autoFocus ? "Auto (Car)" : "Manual", true);

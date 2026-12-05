@@ -19,8 +19,7 @@ struct PhotoModeEffectsState {
     float lutStrength = 1.0f;  // 0.0f..1.0f native ColorGradingUpdater blend weight
 
     // Tab 2: CAMERA EFFECTS (100% native Frostbite 3 pipelines)
-    int   dofMode             = 0;                  // 0 = Bokeh (DofMethod_Sprite=1), 1 = Gaussian Near+Far (DofMethod_Gaussian=0)
-    int   fStopIndex          = kDefaultFStopIndex; // 0..8 = f/1.4, f/2.0, f/2.8, f/4.0, f/5.6, f/8.0, f/11, f/16, f/22 (always-on)
+    int   fStopIndex          = kDefaultFStopIndex; // 0..8 = f/1.4, f/2.0, f/2.8, f/4.0, f/5.6, f/8.0, f/11, f/16, f/22 (always-on Bokeh DoF)
     bool  autoFocus           = true;               // true = use autoFocusDistM, false = use manualFocusDist
     float manualFocusDist     = 6.0f;               // 0.5f..500.0f meters
     float vignette            = 0.0f;               // 0.0f..1.0f (ForceVignette* with BlurEnable=0 to kill edge-blur)

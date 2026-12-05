@@ -748,8 +748,7 @@ void ApplyVemOverridesSeh(uint8_t* vem, const ActiveVemOverrides* ov) noexcept {
     __try {
         // GOTCHA #4: SpriteDoF setup in WorldRenderer::setupView (0x1406D068F) ONLY checks
         // merged VE.Dof.Enable (vem + 0x18F8) and ignores gpps->ForceDofEnable (+0xB0).
-        // ALSO: Gaussian DoF blur pass (0x1405C51E6 -> 0x1405BC14A) reads VE.Dof.SimpleDofBlurFilter
-        // (vem + 0x18B0); if a biome VE has BfNone (0), Gaussian blur is skipped entirely!
+        // Keep VE.Dof.SimpleDofBlurFilter (vem + 0x18B0) non-zero (BfGaussian9Pixels) for the SpriteDof pre-filter.
         if (ov->forceDofEnable) {
             vem[kOffVemDofEnable] = ov->dofEnabled ? 1u : 0u;
             const int32_t filter = (std::clamp)(ov->dofBlurFilter, 1, 6);
@@ -846,13 +845,13 @@ void WriteGppsAndWrsApplySeh(
             gpps[kOffGppsColorGradingEnable]   = 1u;
             gpps[kOffGppsColorTransformEnable] = 1u;
 
-            // --- Tab 2: Always-On Native Physical Camera Depth of Field (35mm Thin-Lens Math) ---
+            // --- Tab 2: Always-On Native Physical Camera Bokeh DoF (35mm Thin-Lens Math) ---
             // Verified (visual_fx_re.md §6-§7):
             //   - PostProcessSystem::checkSettingsChanged (0x1405DB7F4) detects SpriteDofEnable (+0x1FC)
             //     immediately on the next rendered frame (even while paused) and triggers
             //     PostProcessView::allocTargets (0x1405D76C0) + WorldRenderer::prepareView (0x1406CA210).
-            //   - Keep SpriteDofEnable = 1 throughout Photo Mode so toggling Bokeh <-> Gaussian or
-            //     skipping sub-2px hyperfocal SpriteDof has zero RT reallocation hitch.
+            //   - Keep SpriteDofEnable = 1 throughout Photo Mode so skipping sub-2px hyperfocal SpriteDof
+            //     has zero RT reallocation hitch (and DiaphragmDof always runs on drawSpriteDof).
             //   - SpriteDof lossless native perf config (0x1405CB8F0 + all 10 DXBC shaders):
             //       HalfRes = 1 (16x less overdraw + restores DepthFilterEnable edge-bleed filter),
             //       Buffer32bit = 0 (RGBA16F, 2x less ROP BW, min weight >= 2.38e-4 > 4x FP16 normal),
@@ -860,10 +859,6 @@ void WriteGppsAndWrsApplySeh(
             //       MergeEnable = 1 (vanilla 2x2 TGSM sprite merge),
             //       BlurMax capped to Frostbite's 64/1080*100 = 5.925926f (<=128px @ 4K),
             //       and skip when maxDiaPx <= 2.0f (SpriteDofCombine outputs 0.0 blend for cocDia <= 2.0).
-            //   - Gaussian DoF (0x1405C5447..0x1405C5475 + DXBC ba02bcf4):
-            //       nearStart_world = S - SimpleDofNearStart, nearSpan = SimpleDofNearStart - SimpleDofNearEnd (< 0!)
-            //       farStart_world  = S + SimpleDofFarStart,  farSpan  = SimpleDofFarEnd - SimpleDofFarStart (> 0!)
-            //       Gaussian sigma (half-res px) = max(1.0f, BlurFactor * SimpleDofBlurMax) (0x1405C521D -> 0x1405BCE15).
             const float N   = GetFStopValue(s->fStopIndex); // Always physical: 1.4f..22.0f
             const float fMm = (std::clamp)(SanitizeFinite(focalLengthMm, 35.0f), 14.0f, 200.0f);
             const float fM  = fMm * 0.001f;
@@ -873,9 +868,6 @@ void WriteGppsAndWrsApplySeh(
             constexpr float kSensorHeightM = 0.024f;   // 24 mm vertical full-frame height
 
             const float H = (fM * fM) / (N * kCocM) + fM;
-            const float dNear = (std::clamp)(
-                (S * (H - fM)) / (std::max)(H + S - 2.0f * fM, 0.01f),
-                0.05f, (std::max)(0.05f, S - 0.05f));
             const float dFar = (S < (H - fM - 1e-4f))
                 ? (std::min)((S * (H - fM)) / (std::max)(H - S, 1e-4f), 5000.0f)
                 : 5000.0f;
@@ -900,59 +892,33 @@ void WriteGppsAndWrsApplySeh(
             std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer1, &minR1, 4);
             std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer2, &minR2, 4);
 
-            if (s->dofMode == 0) {
-                // Bokeh mode (DofMethod_Sprite = 1, Far-field bokeh)
-                const int32_t methodSprite = 1;
-                const float farSpan = (std::max)(0.05f, dFar - S);
-                const float farStart = (std::clamp)(farSpan, 0.05f, 2000.0f);
-                const float farEnd   = (std::clamp)(
-                    farStart + (std::max)(0.5f, farSpan * 2.5f + S * 0.35f),
-                    farStart + 0.25f, 5000.0f);
-                // maxBlurPx = viewH * clamp(spriteBlurMax * 0.01f, 0, 1).
-                const float rawSpriteBlurMax = (std::clamp)(cocInfFrac * 220.0f, 0.0f, kSpriteDofMaxBlurCap);
-                const float maxDiaPx         = renderH * (std::clamp)(rawSpriteBlurMax * 0.01f, 0.0f, 1.0f);
-                // When custom 7-blade Near+Far DiaphragmDof is active, never skip drawSpriteDof on small
-                // Far CoC: foreground Near bokeh & center-crosshair spot-focus metering still run there,
-                // and DiaphragmDof has its own 1-pass fast copy for deep-focus frames!
-                const bool  skipSub2Px       = (!useDiaphragmDof) && (maxDiaPx <= 2.0f);
-                const int32_t forceDofEnable = skipSub2Px ? 0 : 1;
-                const float   spriteBlurMax  = skipSub2Px ? 0.0f : rawSpriteBlurMax;
+            // Always Bokeh (DofMethod_Sprite = 1; 7-blade Near+Far DiaphragmDof when installed,
+            // lossless 3-layer SpriteDof fallback).
+            const int32_t methodSprite = 1;
+            const float farSpan = (std::max)(0.05f, dFar - S);
+            const float farStart = (std::clamp)(farSpan, 0.05f, 2000.0f);
+            const float farEnd   = (std::clamp)(
+                farStart + (std::max)(0.5f, farSpan * 2.5f + S * 0.35f),
+                farStart + 0.25f, 5000.0f);
+            // maxBlurPx = viewH * clamp(spriteBlurMax * 0.01f, 0, 1).
+            const float rawSpriteBlurMax = (std::clamp)(cocInfFrac * 220.0f, 0.0f, kSpriteDofMaxBlurCap);
+            const float maxDiaPx         = renderH * (std::clamp)(rawSpriteBlurMax * 0.01f, 0.0f, 1.0f);
+            // When custom 7-blade Near+Far DiaphragmDof is active, never skip drawSpriteDof on small
+            // Far CoC: foreground Near bokeh & center-crosshair spot-focus metering still run there,
+            // and DiaphragmDof has its own 1-pass fast copy for deep-focus frames!
+            const bool    skipSub2Px     = (!useDiaphragmDof) && (maxDiaPx <= 2.0f);
+            const int32_t forceDofEnable = skipSub2Px ? 0 : 1;
+            const float   spriteBlurMax  = skipSub2Px ? 0.0f : rawSpriteBlurMax;
 
-                std::memcpy(gpps + kOffGppsForceDofEnable,         &forceDofEnable, 4);
-                std::memcpy(gpps + kOffGppsDofMethod,              &methodSprite,   4);
-                std::memcpy(gpps + kOffGppsForceSpriteDofFarStart, &farStart,       4);
-                std::memcpy(gpps + kOffGppsForceSpriteDofFarEnd,   &farEnd,         4);
-                std::memcpy(gpps + kOffGppsForceSpriteDofBlurMax,  &spriteBlurMax,  4);
+            std::memcpy(gpps + kOffGppsForceDofEnable,         &forceDofEnable, 4);
+            std::memcpy(gpps + kOffGppsDofMethod,              &methodSprite,   4);
+            std::memcpy(gpps + kOffGppsForceSpriteDofFarStart, &farStart,       4);
+            std::memcpy(gpps + kOffGppsForceSpriteDofFarEnd,   &farEnd,         4);
+            std::memcpy(gpps + kOffGppsForceSpriteDofBlurMax,  &spriteBlurMax,  4);
 
-                // Clear Gaussian overrides to sentinel -1.0f.
-                const float resetSimple[5] = {-1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
-                std::memcpy(gpps + kOffGppsForceSimpleDofNearStart, resetSimple, 20);
-            } else {
-                // Gaussian Near+Far mode (DofMethod_Gaussian = 0)
-                // All 4 distances are RELATIVE offsets from S, with nearEndRel > nearStartRel!
-                const int32_t dofOn          = 1;
-                const int32_t methodGaussian = 0;
-                const float nearStartRel = (std::clamp)(
-                    (std::max)(0.05f, S - dNear), 0.05f, (std::max)(0.05f, S - 0.05f));
-                const float nearSpan = (std::max)(
-                    0.25f, (std::min)(dNear * 0.55f, nearStartRel * 1.5f + 0.35f));
-                const float nearEndRel = nearStartRel + nearSpan;
-
-                const float farStartRel = (std::clamp)((std::max)(0.05f, dFar - S), 0.05f, 2500.0f);
-                const float farSpan     = (std::max)(0.5f, farStartRel * 2.5f + S * 0.40f);
-                const float farEndRel   = (std::clamp)(farStartRel + farSpan, farStartRel + 0.25f, 5000.0f);
-
-                // Gaussian sigma in half-res pixels (engine clamps >= 1.0f at 0x1405C521D).
-                const float simpleSigma = (std::clamp)(1.0f + cocInfFrac * 420.0f, 1.0f, 10.0f);
-
-                std::memcpy(gpps + kOffGppsForceDofEnable, &dofOn,          4);
-                std::memcpy(gpps + kOffGppsDofMethod,      &methodGaussian, 4);
-                const float simpleVals[5] = {nearStartRel, nearEndRel, farStartRel, farEndRel, simpleSigma};
-                std::memcpy(gpps + kOffGppsForceSimpleDofNearStart, simpleVals, 20);
-
-                const float resetSprite[3] = {-1.0f, -1.0f, -1.0f};
-                std::memcpy(gpps + kOffGppsForceSpriteDofFarStart, resetSprite, 12);
-            }
+            // Clear legacy Gaussian overrides to sentinel -1.0f.
+            const float resetSimple[5] = {-1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
+            std::memcpy(gpps + kOffGppsForceSimpleDofNearStart, resetSimple, 20);
 
             // --- Tab 2: Native Vignette (GOTCHA #1 & #2) ---
             // GOTCHA #2: Always set gpps->BlurEnable (+0x1E8) = 0 in Photo Mode so ForceVignette*
@@ -1533,8 +1499,8 @@ void ApplyPhotoModeEffects(
         ? SanitizeFinite(autoFocusDistM, 5.0f)
         : SanitizeFinite(state.manualFocusDist, 5.0f);
 
-    // Compute appropriate Gaussian BlurFilter tap count (1=3px..6=31px) from physical CoC
-    // so VE.Dof.SimpleDofBlurFilter (vem + 0x18B0) is never BfNone (0) in Gaussian mode.
+    // Always-on physical Bokeh DoF (7-blade Near+Far DiaphragmDof when installed,
+    // lossless 3-layer SpriteDof fallback).
     const float fMm = (std::clamp)(SanitizeFinite(focalLengthMm, 35.0f), 14.0f, 200.0f);
     const float fM  = fMm * 0.001f;
     const float S   = (std::clamp)(focusDist, 0.3f, 500.0f);
@@ -1543,7 +1509,7 @@ void ApplyPhotoModeEffects(
     const float internalRenderHeight = (std::clamp)(SanitizeFinite(TryGetInternalRenderHeightSeh(), 1080.0f), 64.0f, 16384.0f);
     const float spriteBlurMax = (std::clamp)(cocInfFrac * 220.0f, 0.0f, kSpriteDofMaxBlurCap);
     const float maxSpriteDiaPx = internalRenderHeight * (std::clamp)(spriteBlurMax * 0.01f, 0.0f, 1.0f);
-    const bool  useDiaphragmDof = (state.dofMode == 0) && ru::display::IsDiaphragmDofInstalled();
+    const bool  useDiaphragmDof = ru::display::IsDiaphragmDofInstalled();
     if (useDiaphragmDof) {
         ru::display::DiaphragmDofPhotoParams dofParams{};
         dofParams.active        = true;
@@ -1557,20 +1523,8 @@ void ApplyPhotoModeEffects(
     }
     // 100% lossless skip: SpriteDofCombine (0x14918DB) outputs 0.0 blend for cocDia <= 2.0px
     // (when DiaphragmDof is active, keep drawSpriteDof enabled for Near bokeh & crosshair spot-focus).
-    const bool  dofEnabledForShot = (state.dofMode != 0) || useDiaphragmDof || (maxSpriteDiaPx > 2.0f);
-    const float simpleSigma = (std::clamp)(1.0f + cocInfFrac * 420.0f, 1.0f, 10.0f);
-    int32_t blurFilter = 4; // BfGaussian9Pixels default for SpriteDof pre-filter
-    if (state.dofMode != 0) {
-        if (simpleSigma >= 3.5f) {
-            blurFilter = 6; // BfGaussian31Pixels
-        } else if (simpleSigma >= 2.2f) {
-            blurFilter = 5; // BfGaussian15Pixels
-        } else if (simpleSigma >= 1.5f) {
-            blurFilter = 4; // BfGaussian9Pixels
-        } else {
-            blurFilter = 2; // BfGaussian5Pixels
-        }
-    }
+    const bool    dofEnabledForShot = useDiaphragmDof || (maxSpriteDiaPx > 2.0f);
+    const int32_t blurFilter        = 4; // BfGaussian9Pixels default for SpriteDof pre-filter
 
     // Prepare VEM post-hook override block.
     const int evIdx = GetExposureEvIndex(state.exposureEv);
