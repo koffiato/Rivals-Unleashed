@@ -164,9 +164,18 @@ constexpr uintptr_t kAddrProfileOptionResOnEvent    = 0x1409896A0ULL; // vt[5]  
 constexpr uintptr_t kAddrProfileOptionBoolSyncOut   = 0x14098E0C0ULL; // vt[22] .pdata 0x14098E0C0..0x14098E137
 constexpr uintptr_t kAddrProfileOptionEnumSyncOut   = 0x14098E760ULL; // helper .pdata 0x14098E760..0x14098E954
 
-// Gamepad diagram live-refresh hook (NFS14.exe v1.4.0.0)
+// Gamepad diagram live-refresh & Keyboard virtual-row hooks (NFS14.exe v1.4.0.0)
 constexpr uintptr_t kAddrRaceTextFieldDraw          = 0x140913B20ULL; // vt[24] .pdata 0x140913B20..0x140913C61
 constexpr uintptr_t kAddrRaceTextFieldDrawEnd       = 0x140913C61ULL;
+constexpr uintptr_t kAddrKbGetRowCount              = 0x1409A9F30ULL; // vt[45] LEAF (45B before 0xCC)
+constexpr uintptr_t kAddrKbGetRowLabelSid           = 0x1409AA050ULL; // vt[62] LEAF (18B before 0xCC)
+constexpr uintptr_t kAddrKbGetRowKeyName            = 0x1409AA090ULL; // helper .pdata 0x1409AA090..0x1409AA0F3
+constexpr uintptr_t kAddrKbGetRowKeyNameEnd         = 0x1409AA0F3ULL;
+constexpr uintptr_t kAddrKbOnSelect                 = 0x1409AF250ULL; // vt[53] .pdata 0x1409AF250..0x1409AF28F
+constexpr uintptr_t kAddrKbOnSelectEnd              = 0x1409AF28FULL;
+constexpr uintptr_t kAddrInputKeyGetDisplayName     = 0x14028C690ULL; // direct .pdata 0x14028C690..0x14028C790
+constexpr uintptr_t kAddrInputKeyGetDisplayNameEnd  = 0x14028C790ULL;
+constexpr uint32_t  kDikPhotoModeF2                 = 0x3CU;          // DirectInput8 DIK_F2 / IDK_F2
 
 // Runtime Entity Vtables & EBX DataContainer Vtable Fallbacks
 constexpr uintptr_t kVtableProfileOptionEntityBool  = 0x14159E2F0ULL;
@@ -251,6 +260,26 @@ constexpr uint8_t kPrologRaceTextFieldDraw[16] = {
     0x40, 0x53, 0x56, 0x57, 0x48, 0x81, 0xEC, 0x90,
     0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x4E, 0x56,
 };
+constexpr uint8_t kPrologKbGetRowCount[16] = {
+    0x48, 0x8B, 0xC1, 0x48, 0x8B, 0x89, 0x00, 0x03,
+    0x00, 0x00, 0x48, 0x2B, 0x88, 0xF8, 0x02, 0x00,
+};
+constexpr uint8_t kPrologKbGetRowLabelSid[16] = {
+    0x48, 0x8B, 0x81, 0xF8, 0x02, 0x00, 0x00, 0x8B,
+    0xD2, 0x48, 0x6B, 0xD2, 0x68, 0x48, 0x8B, 0x04,
+};
+constexpr uint8_t kPrologKbGetRowKeyName[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B,
+    0x89, 0xF8, 0x02, 0x00, 0x00, 0x48, 0x8B, 0xDA,
+};
+constexpr uint8_t kPrologKbOnSelect[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
+    0xD9, 0xE8, 0x12, 0xE9, 0x03, 0x00, 0x80, 0xBB,
+};
+constexpr uint8_t kPrologInputKeyGetDisplayName[16] = {
+    0x48, 0x8B, 0xC4, 0x57, 0x48, 0x81, 0xEC, 0x70,
+    0x0C, 0x00, 0x00, 0x48, 0xC7, 0x44, 0x24, 0x30,
+};
 
 
 // ============================================================================
@@ -272,6 +301,7 @@ using FnResolutionGetModes     = void(__fastcall*)(void**, uint32_t*);
 using FnSoundGetMasterPatch    = void*(__fastcall*)(void*);
 using FnPatchSetParamFloat     = void(__fastcall*)(void*, uint32_t, float);
 using FnWidgetAction           = void(__fastcall*)(void*);
+using FnInputKeyGetDisplayName = void*(__fastcall*)(void*, uint32_t);
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 
@@ -298,6 +328,56 @@ ru::NoDestruct<SafetyHookInline> g_profileOptionResOnEventHook{};
 ru::NoDestruct<SafetyHookInline> g_profileOptionEnumSyncOutHook{};
 ru::NoDestruct<SafetyHookInline> g_updateMasterPatchHook{};
 ru::NoDestruct<SafetyHookInline> g_raceTextFieldDrawHook{};
+ru::NoDestruct<SafetyHookInline> g_kbGetRowCountHook{};
+ru::NoDestruct<SafetyHookInline> g_kbGetRowLabelSidHook{};
+ru::NoDestruct<SafetyHookInline> g_kbGetRowKeyNameHook{};
+ru::NoDestruct<SafetyHookInline> g_kbOnSelectHook{};
+
+void* CallInputKeyGetDisplayNameSeh(void* outEastlStr, uint32_t dikCode) noexcept {
+    if (!outEastlStr) {
+        return nullptr;
+    }
+    __try {
+        const auto fn = reinterpret_cast<FnInputKeyGetDisplayName>(kAddrInputKeyGetDisplayName);
+        return fn(outEastlStr, dikCode);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+void* InitEmptyEastlStringSeh(void* outEastlStr) noexcept {
+    if (!outEastlStr) {
+        return nullptr;
+    }
+    static constexpr char kEmptyStr[1] = {'\0'};
+    __try {
+        auto* q = reinterpret_cast<uintptr_t*>(outEastlStr);
+        const auto emptyAddr = reinterpret_cast<uintptr_t>(kEmptyStr);
+        q[0] = emptyAddr; // mpBegin (non-null empty NUL-terminated string)
+        q[1] = emptyAddr; // mpEnd
+        q[2] = emptyAddr; // mpCap (mpCap - mpBegin == 0 <= 1 -> dtor skips heap free)
+        q[3] = 0;         // allocator
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return outEastlStr;
+}
+
+// Reads vanilla eastl::vector<KeyboardBindingRow> count at [kbWidget + 0x2F8..0x300] (stride 0x68).
+// Avoids cross-hook trampoline dependency on g_kbGetRowCountHook during install/shutdown races.
+int64_t ReadKeyboardVanillaRowCountSeh(const void* kbWidget) noexcept {
+    if (!kbWidget) {
+        return 0;
+    }
+    constexpr uintptr_t kRowStride = 0x68ULL;
+    const auto base = reinterpret_cast<uintptr_t>(kbWidget);
+    uintptr_t mpBegin = 0;
+    uintptr_t mpEnd   = 0;
+    if (!SafeReadPtr(base + 0x2F8ULL, mpBegin) || !SafeReadPtr(base + 0x300ULL, mpEnd) ||
+        mpEnd < mpBegin) {
+        return 0;
+    }
+    return static_cast<int64_t>((mpEnd - mpBegin) / kRowStride);
+}
 
 void* GetProfileOptionsCategoryPtr(int categoryIndex) noexcept {
     uintptr_t mgr = 0;
@@ -2263,6 +2343,52 @@ void __fastcall Hooked_RaceTextFieldDraw(
     g_raceTextFieldDrawHook->call<void>(drawSubObj, a2, a3, a4, a5);
 }
 
+// Keyboard Configuration pure virtual-row overlay (zero eastl::vector mutation):
+// Appends read-only "Photo Mode / Quick Snapshot" | "F2" row when Photo Mode is enabled.
+int64_t __fastcall Hooked_KeyboardGetRowCount(void* self) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
+    const int64_t origCount = g_kbGetRowCountHook->call<int64_t>(self);
+    if (origCount > 0 && Config::Get().enablePhotoMode) {
+        return origCount + 1;
+    }
+    return origCount;
+}
+
+const char* __fastcall Hooked_KeyboardGetRowLabelSid(void* self, uint32_t rowIndex) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
+    const int64_t origCount = ReadKeyboardVanillaRowCountSeh(self);
+    if (origCount > 0 && static_cast<int64_t>(rowIndex) >= origCount) {
+        if (static_cast<int64_t>(rowIndex) == origCount && Config::Get().enablePhotoMode) {
+            return "ID_RU_CTRL_KB_PHOTO_MODE";
+        }
+        return "";
+    }
+    return g_kbGetRowLabelSidHook->call<const char*>(self, rowIndex);
+}
+
+void* __fastcall Hooked_KeyboardGetRowKeyName(void* self, void* outEastlStr, uint32_t rowIndex) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
+    const int64_t origCount = ReadKeyboardVanillaRowCountSeh(self);
+    if (origCount > 0 && static_cast<int64_t>(rowIndex) >= origCount) {
+        if (static_cast<int64_t>(rowIndex) == origCount && Config::Get().enablePhotoMode) {
+            if (void* res = CallInputKeyGetDisplayNameSeh(outEastlStr, kDikPhotoModeF2); res != nullptr) {
+                return res;
+            }
+        }
+        return InitEmptyEastlStringSeh(outEastlStr);
+    }
+    return g_kbGetRowKeyNameHook->call<void*>(self, outEastlStr, rowIndex);
+}
+
+void __fastcall Hooked_KeyboardOnSelect(void* self, uint32_t selectedIndex) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
+    const int64_t origCount = ReadKeyboardVanillaRowCountSeh(self);
+    if (origCount <= 0 || static_cast<int64_t>(selectedIndex) >= origCount) {
+        return;
+    }
+    g_kbOnSelectHook->call<void>(self, selectedIndex);
+}
+
 
 // Verified Inline Hook Installer (.pdata BeginAddress + 16B Prologue Check)
 // ============================================================================
@@ -2289,6 +2415,85 @@ bool TryInstallInlineHook(
     }
     outHook = std::move(*res);
     return true;
+}
+
+bool VerifyLeafFunctionAndPrologue(
+    uintptr_t fnStart,
+    const uint8_t (&expectedProlog)[16],
+    const char* label) noexcept {
+    DWORD64 imageBase = 0;
+    const PRUNTIME_FUNCTION rf =
+        RtlLookupFunctionEntry(static_cast<DWORD64>(fnStart), &imageBase, nullptr);
+    if (rf != nullptr) {
+        log::Warn(
+            "SettingsMenuMod: expected leaf function (no .pdata) for %s @ 0x%llX (found 0x%llX..0x%llX).",
+            label ? label : "LeafHook",
+            static_cast<unsigned long long>(fnStart),
+            static_cast<unsigned long long>(static_cast<uintptr_t>(imageBase) + rf->BeginAddress),
+            static_cast<unsigned long long>(static_cast<uintptr_t>(imageBase) + rf->EndAddress));
+        return false;
+    }
+    return ru::hooks::VerifyPrologueBytes(fnStart, expectedProlog, sizeof(expectedProlog), label);
+}
+
+size_t TryInstallKeyboardVirtualRowHooksAtomic() {
+    const bool allVerified =
+        VerifyLeafFunctionAndPrologue(kAddrKbGetRowCount, kPrologKbGetRowCount, "KeyboardWidget::vt45_getRowCount") &&
+        VerifyLeafFunctionAndPrologue(kAddrKbGetRowLabelSid, kPrologKbGetRowLabelSid, "KeyboardWidget::vt62_getRowLabelSid") &&
+        ru::hooks::VerifyFunctionPdataAndPrologue(
+            kAddrKbGetRowKeyName,
+            kAddrKbGetRowKeyNameEnd,
+            kPrologKbGetRowKeyName,
+            sizeof(kPrologKbGetRowKeyName),
+            "KeyboardWidget::getRowKeyName",
+            true) &&
+        ru::hooks::VerifyFunctionPdataAndPrologue(
+            kAddrKbOnSelect,
+            kAddrKbOnSelectEnd,
+            kPrologKbOnSelect,
+            sizeof(kPrologKbOnSelect),
+            "KeyboardWidget::vt53_onSelect",
+            true) &&
+        ru::hooks::VerifyFunctionPdataAndPrologue(
+            kAddrInputKeyGetDisplayName,
+            kAddrInputKeyGetDisplayNameEnd,
+            kPrologInputKeyGetDisplayName,
+            sizeof(kPrologInputKeyGetDisplayName),
+            "InputDeviceKeys::getDisplayName",
+            true);
+    if (!allVerified) {
+        return 0;
+    }
+
+    // Install all 4 keyboard virtual-row hooks atomically (guarding label/key/select before count)
+    // so a partial failure rolls back cleanly and never exposes an unguarded virtual row index.
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 200);
+    if (!tx.AddInline(
+            g_kbGetRowLabelSidHook,
+            kAddrKbGetRowLabelSid,
+            reinterpret_cast<void*>(&Hooked_KeyboardGetRowLabelSid),
+            "KeyboardWidget::vt62_getRowLabelSid") ||
+        !tx.AddInline(
+            g_kbGetRowKeyNameHook,
+            kAddrKbGetRowKeyName,
+            reinterpret_cast<void*>(&Hooked_KeyboardGetRowKeyName),
+            "KeyboardWidget::getRowKeyName") ||
+        !tx.AddInline(
+            g_kbOnSelectHook,
+            kAddrKbOnSelect,
+            reinterpret_cast<void*>(&Hooked_KeyboardOnSelect),
+            "KeyboardWidget::vt53_onSelect") ||
+        !tx.AddInline(
+            g_kbGetRowCountHook,
+            kAddrKbGetRowCount,
+            reinterpret_cast<void*>(&Hooked_KeyboardGetRowCount),
+            "KeyboardWidget::vt45_getRowCount")) {
+        return 0;
+    }
+
+    tx.Commit();
+    return 4;
 }
 
 std::atomic<bool> g_installed{false};
@@ -2468,11 +2673,12 @@ void InstallSettingsMenuMod() {
         kAddrRaceTextFieldDraw, &Hooked_RaceTextFieldDraw, g_raceTextFieldDrawHook,
         "RaceUIElementTextField::vt24_draw", kPrologRaceTextFieldDraw,
         kAddrRaceTextFieldDrawEnd, true) ? 1 : 0;
+    hooked += TryInstallKeyboardVirtualRowHooksAtomic();
 
     fb_patch::RegisterPreInstantiateCallback(&OnPreInstantiateBlueprint);
     fb_patch::InstallBlueprintPatcher();
 
-    log::Info("SettingsMenuMod active (%zu/19 inline UI/Audio hooks + pre-EntityBus blueprint patcher).", hooked);
+    log::Info("SettingsMenuMod active (%zu/23 inline UI/Audio hooks + pre-EntityBus blueprint patcher).", hooked);
 }
 
 void ShutdownSettingsMenuMod() {
@@ -2481,7 +2687,13 @@ void ShutdownSettingsMenuMod() {
         return;
     }
 
+    // Reset vt45_getRowCount FIRST among the keyboard virtual-row hooks so no caller requests
+    // row index `origCount` while label/key/select guards are being torn down.
     ru::NoDestruct<SafetyHookInline>* const kHooks[] = {
+        &g_kbGetRowCountHook,
+        &g_kbOnSelectHook,
+        &g_kbGetRowKeyNameHook,
+        &g_kbGetRowLabelSidHook,
         &g_raceTextFieldDrawHook,
         &g_updateMasterPatchHook,
         &g_profileOptionEnumSyncOutHook,

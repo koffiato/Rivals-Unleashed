@@ -60,6 +60,9 @@ constexpr LocEntry kCustomStrings[] = {
     {"ID_RU_PHOTO_MODE_CROP_GUIDE_HELP",
      "Automatically crops saved PNG snapshots to match the active 2.39:1 Cinemascope or 4:5 Portrait composition guide."},
 
+    // Controls Configuration - Keyboard virtual row
+    {"ID_RU_CTRL_KB_PHOTO_MODE", "Photo Mode / Quick Snapshot"},
+
     // Photo Mode UI - Tabs
     {"ID_RU_PHOTO_MODE_TAB_FILTERS", "FILTERS"},
     {"ID_RU_PHOTO_MODE_TAB_CAMERA", "CAMERA"},
