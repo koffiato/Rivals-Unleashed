@@ -37,7 +37,6 @@
 #include "ui/SettingsMenuMod.h"
 
 #include <windows.h>
-#include <MinHook.h>
 
 #include <array>
 #include <atomic>
@@ -51,7 +50,6 @@ namespace {
 
 HANDLE g_singleInstanceMutex = nullptr;
 std::atomic<bool> g_isRivalsActive{false};
-std::atomic<bool> g_minHookInitialized{false};
 
 std::filesystem::path GetModuleDirectory(HMODULE mod) {
     wchar_t buf[MAX_PATH * 4]{};
@@ -295,14 +293,6 @@ void InitializeAllSubsystems() {
         return;
     }
 
-    const MH_STATUS mhStatus = MH_Initialize();
-    if (mhStatus == MH_OK || mhStatus == MH_ERROR_ALREADY_INITIALIZED) {
-        g_minHookInitialized.store(mhStatus == MH_OK, std::memory_order_release);
-    } else {
-        log::Error("MinHook initialization failed with status %d", static_cast<int>(mhStatus));
-        return;
-    }
-
     const Config& cfg = Config::Get();
     log::Info(
         "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Binaural=%d, WinMode=%d, AA=%d, ResScale=%d, HighDPI=%d, Keyboard=%d, ImpulseTriggers=%d, SkipPopups=%d, SkipIntro=%d, SkippableIntro=%d, FastLoad=%d, SPPause=%d, Watchdog=%d",
@@ -390,7 +380,7 @@ void OnProcessAttach(HINSTANCE hinstDLL) {
         display::ApplyEarlyDpiFix();
     }
 
-    // Arm Loader-Lock-safe deferred initialization (never suspends threads or calls MinHook inside DllMain)
+    // Arm Loader-Lock-safe deferred initialization (never suspends threads or installs hooks inside DllMain)
     engine::InstallEarlyExecutionContextHook(&InitializeAllSubsystems);
 }
 
@@ -407,10 +397,6 @@ void OnProcessDetach(LPVOID lpvReserved) {
             kSubsystems[i].shutdown != nullptr) {
             kSubsystems[i].shutdown();
         }
-    }
-
-    if (g_minHookInitialized.exchange(false, std::memory_order_acq_rel)) {
-        MH_Uninitialize();
     }
 
     if (g_isRivalsActive.exchange(false, std::memory_order_acq_rel)) {

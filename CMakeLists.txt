@@ -19,20 +19,6 @@ if(MSVC)
     add_compile_options(/W4 /EHsc /MP /Zc:threadSafeInit- $<$<CONFIG:Release>:/O2>)
 endif()
 
-# Third-party: MinHook
-add_library(minhook STATIC
-    external/minhook/src/buffer.c
-    external/minhook/src/hook.c
-    external/minhook/src/trampoline.c
-    external/minhook/src/hde/hde64.c
-)
-target_include_directories(minhook PUBLIC
-    ${CMAKE_SOURCE_DIR}/external/minhook/include
-)
-if(MSVC)
-    target_compile_options(minhook PRIVATE /w)
-endif()
-
 # Third-party: SafetyHook + Zydis
 add_library(safetyhook STATIC
     external/safetyhook/safetyhook.cpp
@@ -91,7 +77,6 @@ add_library(ru_common STATIC
 )
 target_include_directories(ru_common PUBLIC
     ${CMAKE_SOURCE_DIR}/src
-    ${CMAKE_SOURCE_DIR}/external/minhook/include
     ${CMAKE_SOURCE_DIR}/external/safetyhook
 )
 target_compile_definitions(ru_common PUBLIC
@@ -108,7 +93,6 @@ target_link_libraries(ru_common PUBLIC
     ole32
     dxgi
     dxguid
-    minhook
     safetyhook
 )
 
