@@ -57,6 +57,7 @@ std::atomic<const void*> g_displayAnchorOptionAsset{nullptr};
 
 std::atomic<const void*> g_xbox360L3TextData{nullptr};
 std::atomic<const void*> g_xbox360R3TextData{nullptr};
+std::array<std::atomic<void*>, kXbox360L3DotCount> g_xbox360L3DotDataPtrs{};
 
 // Allocator & shared scale helpers declared in SettingsMenuInternal.h
 void* AllocPermanentAligned(size_t size, size_t alignment) noexcept {
@@ -1544,6 +1545,7 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         const int nextIdx = std::clamp(curIdx + delta, 0, 1);
         cfg.enablePhotoMode = (nextIdx == 0);
         Config::Update(cfg);
+        SyncXbox360L3VisualAlpha();
         return;
     }
     if (kind == CustomSelectorKind::PhotoModeButton) {
@@ -1551,6 +1553,7 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         const int curIdx = std::clamp(cfg.photoModeControllerButton, 0, 2);
         cfg.photoModeControllerButton = std::clamp(curIdx + delta, 0, 2);
         Config::Update(cfg);
+        SyncXbox360L3VisualAlpha();
         return;
     }
     if (kind == CustomSelectorKind::PhotoModeCaptureScale) {
@@ -2182,6 +2185,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::PhotoModeButton);
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::PhotoModeCaptureScale);
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::PhotoModeCropToGuide);
+            SyncXbox360L3VisualAlpha();
         }
         return;
     }
@@ -2309,14 +2313,16 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
     }
 }
 
-// Live same-session Scaleform dirty-flag refresh for Gamepad diagram L3 / R3 callouts
-// (ClientRaceUIElementTextFieldEntity::vt24_draw @ 0x140913B20, 5 args: drawSubObj, a2, a3, a4, a5).
+// Live same-session Scaleform dirty-flag & Color.Alpha refresh for Gamepad diagram L3 / R3 callouts
+// (ClientRaceUIElementTextFieldEntity::vt24_draw @ 0x140913B20, 6 args from UIDrawList::dispatch 0x140376E22:
+//  rcx=drawSubObj, rdx=a2, r8=a3, r9=drawItem (+0x50=RGBA, +0x5C=Alpha), a5=UIRenderContext*, a6=elemCtx).
 void __fastcall Hooked_RaceTextFieldDraw(
     void* drawSubObj,
     uintptr_t a2,
     uintptr_t a3,
-    uintptr_t a4,
-    uintptr_t a5) {
+    uintptr_t drawItem,
+    uintptr_t a5,
+    uintptr_t a6) {
     ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     if (drawSubObj != nullptr) {
         const void* const l3Data = g_xbox360L3TextData.load(std::memory_order_acquire);
@@ -2328,19 +2334,27 @@ void __fastcall Hooked_RaceTextFieldDraw(
                 const auto* const dataPtr = reinterpret_cast<const void*>(mData);
                 if (dataPtr == l3Data || dataPtr == r3Data) {
                     const Config cfg = Config::Get();
+                    const bool l3Active = cfg.enablePhotoMode && (cfg.photoModeControllerButton == 0);
                     const uint32_t curState =
                         (cfg.enablePhotoMode ? 0x10U : 0U) |
                         (static_cast<uint32_t>(cfg.photoModeControllerButton) & 0x0FU);
                     auto& lastState = (dataPtr == l3Data) ? g_lastSyncedL3State : g_lastSyncedR3State;
                     const uint32_t prevState = lastState.exchange(curState, std::memory_order_acq_rel);
                     if (prevState != curState) {
-                        (void)ru::seh::SafeWriteU8(subAddr + 0x90ULL, uint8_t{1});
+                        SyncXbox360L3VisualAlpha();
+                        (void)ru::seh::SafeWriteU8(subAddr + 0x90ULL, uint8_t{1}); // m_textDirty -> syncText
+                        if (dataPtr == l3Data) {
+                            (void)ru::seh::SafeWriteU8(subAddr + 0x91ULL, uint8_t{1}); // m_colorDirty -> setColor
+                            if (IsPlausibleAddr(drawItem)) {
+                                WriteFieldSafe<float>(drawItem + 0x5CULL, l3Active ? 1.0f : 0.0f);
+                            }
+                        }
                     }
                 }
             }
         }
     }
-    g_raceTextFieldDrawHook->call<void>(drawSubObj, a2, a3, a4, a5);
+    g_raceTextFieldDrawHook->call<void>(drawSubObj, a2, a3, drawItem, a5, a6);
 }
 
 // Keyboard Configuration pure virtual-row overlay (zero eastl::vector mutation):
@@ -2500,6 +2514,20 @@ std::atomic<bool> g_installed{false};
 
 } // namespace
 
+void SyncXbox360L3VisualAlpha() noexcept {
+    const Config cfg = Config::Get();
+    const bool l3Active = cfg.enablePhotoMode && (cfg.photoModeControllerButton == 0);
+    if (const void* l3Data = g_xbox360L3TextData.load(std::memory_order_acquire); l3Data != nullptr) {
+        WriteFieldSafe<float>(reinterpret_cast<uintptr_t>(l3Data) + 0x60ULL, l3Active ? 1.0f : 0.0f);
+    }
+    for (size_t i = 0; i < kXbox360L3DotCount; ++i) {
+        if (void* dotData = g_xbox360L3DotDataPtrs[i].load(std::memory_order_acquire); dotData != nullptr) {
+            const float dotAlpha = l3Active ? (i == 0 ? 1.0f : 0.92f) : 0.0f;
+            WriteFieldSafe<float>(reinterpret_cast<uintptr_t>(dotData) + 0x60ULL, dotAlpha);
+        }
+    }
+}
+
 void OnXbox360CalloutTextDataPatched(const void* l3TextData, const void* r3TextData) noexcept {
     if (l3TextData != nullptr) {
         g_xbox360L3TextData.store(l3TextData, std::memory_order_release);
@@ -2509,6 +2537,7 @@ void OnXbox360CalloutTextDataPatched(const void* l3TextData, const void* r3TextD
         g_xbox360R3TextData.store(r3TextData, std::memory_order_release);
         g_lastSyncedR3State.store(0xFFFFFFFFU, std::memory_order_release);
     }
+    SyncXbox360L3VisualAlpha();
 }
 
 void* FindRenderProfileOptionDataSeh(const char* uniqueId) noexcept {

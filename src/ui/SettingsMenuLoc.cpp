@@ -352,8 +352,7 @@ bool ResolveCustomStringOrFallbackSeh(const char*& ioSid, char* outBuf, uint32_t
             if (cfg.enablePhotoMode && cfg.photoModeControllerButton == 0) {
                 return CopyLiteralToOutBufSeh("Photo Mode", outBuf, bufSize);
             }
-            ioSid = "ID_MENU_CONTENT_WEAPON_NONE";
-            return false;
+            return CopyLiteralToOutBufSeh("", outBuf, bufSize);
         }
         // DynamicPadSid::R3
         if (cfg.enablePhotoMode && cfg.photoModeControllerButton == 1) {

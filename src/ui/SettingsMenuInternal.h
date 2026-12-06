@@ -48,6 +48,7 @@ constexpr uintptr_t kAddrSelectorSyncValueText      = 0x1409F39D0ULL;
 
 constexpr uintptr_t kVtableUIWidgetBlueprint        = 0x1414AB278ULL;
 constexpr uintptr_t kVtableWidgetRefEntityData      = 0x1414AB7D8ULL;
+constexpr uintptr_t kVtableRaceFillEntityData       = 0x1415C4A18ULL;
 constexpr uintptr_t kVtableRaceTextFieldEntityData  = 0x1415C4FF8ULL;
 constexpr uintptr_t kVtableSelectorListIfaceData    = 0x1415E3710ULL;
 constexpr uintptr_t kVtableProfileOptionEnumData    = 0x1415DF628ULL;
@@ -165,8 +166,11 @@ extern std::atomic<const void*> g_audioAnchorOptionAsset;
 extern std::atomic<const void*> g_displayAnchorBoolData;
 extern std::atomic<const void*> g_displayAnchorOptionAsset;
 
+constexpr size_t kXbox360L3DotCount = 23;
+
 extern std::atomic<const void*> g_xbox360L3TextData;
 extern std::atomic<const void*> g_xbox360R3TextData;
+extern std::array<std::atomic<void*>, kXbox360L3DotCount> g_xbox360L3DotDataPtrs;
 
 // ============================================================================
 // Permanent Aligned EBX Allocator & Shared Low-Level SEH Helpers
@@ -236,6 +240,7 @@ void OnPreInstantiateBlueprint(void* dataBusPtr, const char* rawAssetName);
 
 // SettingsMenuMod.cpp
 void OnXbox360CalloutTextDataPatched(const void* l3TextData, const void* r3TextData) noexcept;
+void SyncXbox360L3VisualAlpha() noexcept;
 void* FindRenderProfileOptionDataSeh(const char* uniqueId) noexcept;
 void ApplyAudioSettingsLive() noexcept;
 float ScalePercentToNormalized(int scalePercent) noexcept;

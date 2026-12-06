@@ -2374,11 +2374,129 @@ void PatchSubMenuExtraContainerWidget(uintptr_t bpAddr) {
 // ============================================================================
 // Gamepad Configuration Diagram (UI/Menu/Settings/SubMenuSettingsXBOX360Widget)
 // ============================================================================
-// Idempotent patch (bypasses g_patchedBlueprints liveLinks cache since XBOX360Widget
-// has an empty LinkConnections array). Rewrites L3 (+0x120) -> "ID_RU_CTRL_PAD_L3",
-// copies R3's FrontEndControllers 30pt FontStyle (+0x100) onto L3, rewrites
-// R3 (+0x120) -> "ID_RU_CTRL_PAD_R3", and records both TextFieldEntityData pointers
-// for live same-session Scaleform dirty-flag refresh in vt24_draw.
+// Shipped XBOX360Widget authors OBJ[12] ("L3") with UIElementEntityData::Color.Alpha
+// (+0x60) = 0.0f so vanilla "None" is invisible, and XBOX360Controller.dds has no
+// baked dotted leader line for L3. We:
+//   1. Un-hide L3 by setting Color.Alpha (+0x60) = 1.0f when L3 Photo Mode is active
+//      (0.0f when R3 or Off is selected), copy R3's FrontEndControllers 30pt FontStyle
+//      (+0x100) onto L3, and rewrite L3/R3 String (+0x120) -> ID_RU_CTRL_PAD_{L3,R3}.
+//   2. Synthesize 23 permanent RaceUIElementFillEntityData dots (1 center stick marker
+//      5x5 + 15 diagonal 45-deg dots + 7 horizontal dots, matching R3's exact 3x3 / 9px
+//      pitch in 800x500 widget coords) into OBJ[18] UIElementLayerEntityData::Elements.
+//      UIElementColor::evaluate (0x140390A80) reads m_data + 0x60 live every frame, so
+//      toggling Color.Alpha live shows/hides the entire L3 leader with zero extra hooks.
+struct Xbox360DotSpec {
+    float x;
+    float y;
+    float w;
+    float h;
+    const char* name;
+};
+
+// Measured in 800x500 widget space from ui/textures/generic/settings/xbox360 (512x256 DXT5):
+// Left Stick cap center = (188.7, 316.7), 45-deg bend = (94.4, 411.0), leftmost dot = (28.0, 411.0),
+// matching LS ("Steering", Offset.Y=293, line Y=317 = Offset.Y+24) and L3 (Offset.Y=387, line Y=411).
+constexpr Xbox360DotSpec kXbox360L3DotSpecs[kXbox360L3DotCount] = {
+    {186.20f, 314.20f, 5.0f, 5.0f, "RuL3Dot00"}, // Left Stick center marker (matches R3 center dot)
+    {180.91f, 321.49f, 3.0f, 3.0f, "RuL3Dot01"},
+    {174.63f, 327.77f, 3.0f, 3.0f, "RuL3Dot02"},
+    {168.34f, 334.06f, 3.0f, 3.0f, "RuL3Dot03"},
+    {162.05f, 340.35f, 3.0f, 3.0f, "RuL3Dot04"},
+    {155.77f, 346.63f, 3.0f, 3.0f, "RuL3Dot05"},
+    {149.48f, 352.92f, 3.0f, 3.0f, "RuL3Dot06"},
+    {143.19f, 359.21f, 3.0f, 3.0f, "RuL3Dot07"},
+    {136.91f, 365.49f, 3.0f, 3.0f, "RuL3Dot08"},
+    {130.62f, 371.78f, 3.0f, 3.0f, "RuL3Dot09"},
+    {124.33f, 378.07f, 3.0f, 3.0f, "RuL3Dot10"},
+    {118.05f, 384.35f, 3.0f, 3.0f, "RuL3Dot11"},
+    {111.76f, 390.64f, 3.0f, 3.0f, "RuL3Dot12"},
+    {105.47f, 396.93f, 3.0f, 3.0f, "RuL3Dot13"},
+    { 99.19f, 403.21f, 3.0f, 3.0f, "RuL3Dot14"},
+    { 92.90f, 409.50f, 3.0f, 3.0f, "RuL3Dot15"}, // 45-deg corner
+    { 83.41f, 409.50f, 3.0f, 3.0f, "RuL3Dot16"},
+    { 73.93f, 409.50f, 3.0f, 3.0f, "RuL3Dot17"},
+    { 64.44f, 409.50f, 3.0f, 3.0f, "RuL3Dot18"},
+    { 54.96f, 409.50f, 3.0f, 3.0f, "RuL3Dot19"},
+    { 45.47f, 409.50f, 3.0f, 3.0f, "RuL3Dot20"},
+    { 35.99f, 409.50f, 3.0f, 3.0f, "RuL3Dot21"},
+    { 26.50f, 409.50f, 3.0f, 3.0f, "RuL3Dot22"}, // Leftmost dot (X=28.0 center, matching LS/DUp)
+};
+
+bool EnsureXbox360L3LeaderDots(uintptr_t l3TemplateElem, bool l3Active) noexcept {
+    if (l3TemplateElem == 0) {
+        return false;
+    }
+    if (g_xbox360L3DotDataPtrs[0].load(std::memory_order_acquire) != nullptr) {
+        return true;
+    }
+
+    AcquireSRWLockExclusive(&g_patchLock);
+    if (g_xbox360L3DotDataPtrs[0].load(std::memory_order_acquire) != nullptr) {
+        ReleaseSRWLockExclusive(&g_patchLock);
+        return true;
+    }
+
+    uintptr_t fillVft = fb_patch::FindVtableForClass("RaceUIElementFillEntityData");
+    if (fillVft == 0) {
+        fillVft = kVtableRaceFillEntityData;
+    }
+    const char* const emptyCStr = GetEmptyFbCString();
+
+    bool allAllocated = true;
+    std::array<void*, kXbox360L3DotCount> built{};
+    for (size_t i = 0; i < kXbox360L3DotCount; ++i) {
+        // RaceUIElementFillEntityData (size 0x100) has zero extra fields beyond RaceUIElementEntityData;
+        // cloning the first 0x100 bytes from OBJ[12] copies exact transform/color/tint/scale defaults.
+        void* dot = CloneDataContainer(reinterpret_cast<const void*>(l3TemplateElem), 0x100);
+        if (!dot) {
+            allAllocated = false;
+            break;
+        }
+        const auto dAddr = reinterpret_cast<uintptr_t>(dot);
+        const auto& spec = kXbox360L3DotSpecs[i];
+        const float dotAlpha = l3Active ? (i == 0 ? 1.0f : 0.92f) : 0.0f;
+
+        *reinterpret_cast<uintptr_t*>(dAddr + 0x00ULL)   = fillVft;
+        *reinterpret_cast<uint32_t*>(dAddr + 0x10ULL)    = 0U;                     // Flags
+        *reinterpret_cast<const char**>(dAddr + 0x18ULL) = spec.name;              // InstanceName
+        *reinterpret_cast<const char**>(dAddr + 0x48ULL) = emptyCStr;              // Transform.PropertyName
+        *reinterpret_cast<float*>(dAddr + 0x50ULL)       = 1.0f;                   // Color.Rgb.x
+        *reinterpret_cast<float*>(dAddr + 0x54ULL)       = 1.0f;                   // Color.Rgb.y
+        *reinterpret_cast<float*>(dAddr + 0x58ULL)       = 1.0f;                   // Color.Rgb.z
+        *reinterpret_cast<float*>(dAddr + 0x60ULL)       = dotAlpha;               // Color.Alpha (live-read!)
+        *reinterpret_cast<const char**>(dAddr + 0x68ULL) = emptyCStr;              // Color.PropertyName
+        *reinterpret_cast<uint32_t*>(dAddr + 0x90ULL)    = Fnv1Hash32(spec.name);  // InstanceNameHash
+        *reinterpret_cast<float*>(dAddr + 0x94ULL)       = spec.w;                 // Size.X
+        *reinterpret_cast<float*>(dAddr + 0x98ULL)       = spec.h;                 // Size.Y
+        *reinterpret_cast<int32_t*>(dAddr + 0x9CULL)     = 0;                      // UILayoutMode_AnchorOffset
+        *reinterpret_cast<float*>(dAddr + 0xA0ULL)       = spec.x;                 // Offset.X
+        *reinterpret_cast<float*>(dAddr + 0xA4ULL)       = spec.y;                 // Offset.Y
+        *reinterpret_cast<float*>(dAddr + 0xA8ULL)       = 0.0f;                   // Anchor.X
+        *reinterpret_cast<float*>(dAddr + 0xACULL)       = 0.0f;                   // Anchor.Y
+        *reinterpret_cast<uint8_t*>(dAddr + 0xC8ULL)     = 1U;                     // Visible = true
+        *reinterpret_cast<float*>(dAddr + 0xD0ULL)       = 1.0f;                   // Tint.x
+        *reinterpret_cast<float*>(dAddr + 0xD4ULL)       = 1.0f;                   // Tint.y
+        *reinterpret_cast<float*>(dAddr + 0xD8ULL)       = 1.0f;                   // Tint.z
+        *reinterpret_cast<float*>(dAddr + 0xE0ULL)       = 1.0f;                   // Scale.x
+        *reinterpret_cast<float*>(dAddr + 0xE4ULL)       = 1.0f;                   // Scale.y
+        *reinterpret_cast<float*>(dAddr + 0xE8ULL)       = 1.0f;                   // Scale.z
+        *reinterpret_cast<float*>(dAddr + 0xF0ULL)       = 1.0f;                   // RaceUIElementEntityData::Alpha
+        *reinterpret_cast<int32_t*>(dAddr + 0xF4ULL)     = 1;                      // UIElementBlendType_AlphaBlend
+        built[i] = dot;
+    }
+
+    if (allAllocated) {
+        // Store index 1..N-1 first, then index 0 with release semantics as the published sentinel.
+        for (size_t i = 1; i < kXbox360L3DotCount; ++i) {
+            g_xbox360L3DotDataPtrs[i].store(built[i], std::memory_order_relaxed);
+        }
+        g_xbox360L3DotDataPtrs[0].store(built[0], std::memory_order_release);
+    }
+
+    ReleaseSRWLockExclusive(&g_patchLock);
+    return allAllocated;
+}
+
 void PatchSubMenuSettingsXBOX360Widget(uintptr_t bpAddr) {
     uintptr_t rootObj = 0;
     if (!SafeReadPtr(bpAddr + 0x40, rootObj) || !IsPlausibleAddr(rootObj)) {
@@ -2398,12 +2516,14 @@ void PatchSubMenuSettingsXBOX360Widget(uintptr_t bpAddr) {
 
     uintptr_t l3Elem = 0;
     uintptr_t r3Elem = 0;
+    uintptr_t l3LayerAddr = 0;
     for (size_t li = 0; li < layerCount; ++li) {
         if (!layers[li]) {
             continue;
         }
+        const auto curLayerAddr = reinterpret_cast<uintptr_t>(layers[li]);
         void* const* elems = nullptr;
-        const size_t elemCount = ReadFbArraySpan<void*>(reinterpret_cast<uintptr_t>(layers[li]) + 0x20, elems);
+        const size_t elemCount = ReadFbArraySpan<void*>(curLayerAddr + 0x20, elems);
         for (size_t ei = 0; ei < elemCount; ++ei) {
             if (!elems[ei]) {
                 continue;
@@ -2419,6 +2539,7 @@ void PatchSubMenuSettingsXBOX360Widget(uintptr_t bpAddr) {
             }
             if (std::strcmp(instName, "L3") == 0) {
                 l3Elem = elemAddr;
+                l3LayerAddr = curLayerAddr;
             } else if (std::strcmp(instName, "R3") == 0) {
                 r3Elem = elemAddr;
             }
@@ -2429,11 +2550,14 @@ void PatchSubMenuSettingsXBOX360Widget(uintptr_t bpAddr) {
         return;
     }
 
+    const Config cfg = Config::Get();
+    const bool l3Active = cfg.enablePhotoMode && (cfg.photoModeControllerButton == 0);
     bool mutated = false;
+    bool dotsInjected = false;
+
     if (l3Elem != 0) {
-        // Pin refcount before mutating CString (+0x120) / FontStyle (+0x100) so compartment unload
-        // never runs ~RaceUIElementTextFieldEntityData (avoids 0x14074AB95 CString::~CString on
-        // DLL .rdata literals and unbalanced DataContainer::release on shared FrontEndControllers font).
+        // Pin refcount before mutating CString (+0x120) / FontStyle (+0x100) / Color.Alpha (+0x60)
+        // so compartment unload never runs ~RaceUIElementTextFieldEntityData.
         PinDataContainerRefCount(reinterpret_cast<void*>(l3Elem));
         const char* curStr = nullptr;
         if (!SafeReadCStr(l3Elem + 0x120, curStr) || !curStr ||
@@ -2448,6 +2572,44 @@ void PatchSubMenuSettingsXBOX360Widget(uintptr_t bpAddr) {
             (!SafeReadPtr(l3Elem + 0x100, l3Font) || l3Font != r3Font)) {
             WriteFieldSafe<uintptr_t>(l3Elem + 0x100, r3Font);
             mutated = true;
+        }
+        // Shipped OBJ[12] ("L3") has UIElementEntityData::Color.Alpha (+0x60) = 0.0f; un-hide
+        // when L3 Photo Mode is active and ensure Visible (+0xC8) / Color.Rgb / RaceAlpha are valid.
+        WriteFieldSafe<float>(l3Elem + 0x50ULL, 1.0f);
+        WriteFieldSafe<float>(l3Elem + 0x54ULL, 1.0f);
+        WriteFieldSafe<float>(l3Elem + 0x58ULL, 1.0f);
+        WriteFieldSafe<float>(l3Elem + 0x60ULL, l3Active ? 1.0f : 0.0f);
+        WriteFieldSafe<uint8_t>(l3Elem + 0xC8ULL, uint8_t{1});
+        WriteFieldSafe<float>(l3Elem + 0xF0ULL, 1.0f);
+
+        // Append synthesized native RaceUIElementFillEntityData dotted leader line to OBJ[18]->Elements.
+        if (l3LayerAddr != 0 && EnsureXbox360L3LeaderDots(l3Elem, l3Active)) {
+            void* const firstDot = g_xbox360L3DotDataPtrs[0].load(std::memory_order_acquire);
+            void* const* layerElems = nullptr;
+            const size_t layerElemCount = ReadFbArraySpan<void*>(l3LayerAddr + 0x20, layerElems);
+            bool alreadyHasDots = false;
+            for (size_t ei = 0; ei < layerElemCount; ++ei) {
+                if (layerElems[ei] == firstDot) {
+                    alreadyHasDots = true;
+                    break;
+                }
+            }
+            if (!alreadyHasDots && layerElems != nullptr && layerElemCount > 0) {
+                PinDataContainerRefCount(reinterpret_cast<void*>(l3LayerAddr));
+                std::vector<void*> newElems;
+                newElems.reserve(layerElemCount + kXbox360L3DotCount);
+                newElems.insert(newElems.end(), layerElems, layerElems + layerElemCount);
+                for (size_t di = 0; di < kXbox360L3DotCount; ++di) {
+                    if (void* d = g_xbox360L3DotDataPtrs[di].load(std::memory_order_acquire); d != nullptr) {
+                        newElems.push_back(d);
+                    }
+                }
+                if (void** newArr = AllocFbArray(newElems.data(), newElems.size())) {
+                    WriteFieldSafe<void**>(l3LayerAddr + 0x20ULL, newArr);
+                    dotsInjected = true;
+                    mutated = true;
+                }
+            }
         }
     }
     if (r3Elem != 0) {
@@ -2466,9 +2628,12 @@ void PatchSubMenuSettingsXBOX360Widget(uintptr_t bpAddr) {
 
     if (mutated) {
         log::Info(
-            "SettingsMenuMod: patched SubMenuSettingsXBOX360Widget L3/R3 callouts (L3=0x%llX, R3=0x%llX).",
+            "SettingsMenuMod: patched SubMenuSettingsXBOX360Widget L3/R3 callouts "
+            "(L3=0x%llX, R3=0x%llX, L3Alpha=%.1f, dots=%s).",
             static_cast<unsigned long long>(l3Elem),
-            static_cast<unsigned long long>(r3Elem));
+            static_cast<unsigned long long>(r3Elem),
+            l3Active ? 1.0f : 0.0f,
+            dotsInjected ? "injected(23)" : "reused");
     }
 }
 
