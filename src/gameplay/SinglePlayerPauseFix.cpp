@@ -3,6 +3,7 @@
 
 #include "core/Config.h"
 #include "core/EngineSettings.h"
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -17,13 +18,13 @@
 #endif
 #include <windows.h>
 #include <intrin.h>
-#include <MinHook.h>
 
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 #include <vector>
 
 namespace ru::gameplay {
@@ -572,9 +573,10 @@ const char* DescribeReason(GateFailReason reason) noexcept {
 // Module State (Main / UI Thread Owned, Atomic Guards for Cross-Thread Queries)
 // ============================================================================
 
-std::atomic<FnMainUpdate>          g_origMainUpdate{nullptr};
-std::atomic<FnGetSessionClockTime> g_origGetSessionClockTime{nullptr};
-std::atomic<FnUpdateGraphVoices>   g_origUpdateGraphVoices{nullptr};
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+ru::NoDestruct<SafetyHookInline>   g_mainUpdateHook{};
+ru::NoDestruct<SafetyHookInline>   g_getSessionClockTimeHook{};
+ru::NoDestruct<SafetyHookInline>   g_updateGraphVoicesHook{};
 std::atomic<bool>                  g_installed{false};
 std::atomic<bool>                  g_pausedByUs{false};
 std::atomic<uint32_t>              g_activeHookCalls{0};
@@ -1634,7 +1636,7 @@ bool ComputeNonPau0VoiceCmdSeh(
 
 void __fastcall Hooked_UpdateGraphVoices(void* graphRunner) {
     ScopedHookCallGuard hookGuard;
-    const FnUpdateGraphVoices orig = g_origUpdateGraphVoices.load(std::memory_order_acquire);
+    const FnUpdateGraphVoices orig = g_updateGraphVoicesHook->original<FnUpdateGraphVoices>();
 
     GraphRunnerVoicesInfo preInfo{};
     SavedSpawnGate        savedGates[256]{};
@@ -2793,7 +2795,7 @@ double __fastcall Hooked_GetSessionClockTime(void* clockPtr) {
         return 0.0;
     }
 
-    const FnGetSessionClockTime orig = g_origGetSessionClockTime.load(std::memory_order_acquire);
+    const FnGetSessionClockTime orig = g_getSessionClockTimeHook->original<FnGetSessionClockTime>();
     if (!orig) {
         return 0.0;
     }
@@ -2834,7 +2836,7 @@ void DisengagePause(void* mainPtr, GateFailReason reason) noexcept {
 
 bool __fastcall Hooked_MainUpdate(void* mainPtr) {
     ScopedHookCallGuard hookGuard;
-    const FnMainUpdate orig = g_origMainUpdate.load(std::memory_order_acquire);
+    const FnMainUpdate orig = g_mainUpdateHook->original<FnMainUpdate>();
 
     const bool photoModeWantsPause = g_photoModePauseRequested.load(std::memory_order_acquire);
     const bool photoModeWantsSlowMo = g_photoModeTimeScaleActive.load(std::memory_order_acquire);
@@ -3037,88 +3039,30 @@ void InstallSinglePlayerPauseFix() {
     }
     g_invQpcFreq = 1.0 / static_cast<double>(qpcFreq.QuadPart);
 
-    // 3. Install MinHook detours on SessionClock::getTime (0x1404D30B0),
+    // 3. Install SafetyHookInline detours atomically on SessionClock::getTime (0x1404D30B0),
     //    SoundGraphVoiceUpdater::update (0x141077CF0), & Main::update (0x14000C380)
-    void* origGetSessionClock = nullptr;
-    const MH_STATUS createClockStatus = MH_CreateHook(
-        reinterpret_cast<LPVOID>(kAddrGetSessionClockTime),
-        reinterpret_cast<LPVOID>(&Hooked_GetSessionClockTime),
-        &origGetSessionClock);
-    if (createClockStatus != MH_OK) {
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 50);
+    if (!tx.AddInline(
+            g_getSessionClockTimeHook,
+            kAddrGetSessionClockTime,
+            reinterpret_cast<void*>(&Hooked_GetSessionClockTime),
+            "SinglePlayerPauseFix(SessionClock::getTime)") ||
+        !tx.AddInline(
+            g_updateGraphVoicesHook,
+            kAddrUpdateGraphVoices,
+            reinterpret_cast<void*>(&Hooked_UpdateGraphVoices),
+            "SinglePlayerPauseFix(SoundGraphVoiceUpdater::update)") ||
+        !tx.AddInline(
+            g_mainUpdateHook,
+            kAddrMainUpdate,
+            reinterpret_cast<void*>(&Hooked_MainUpdate),
+            "SinglePlayerPauseFix(Main::update)")) {
         g_installed.store(false, std::memory_order_release);
-        log::Error("SinglePlayerPauseFix: MH_CreateHook(SessionClock::getTime) failed (%d).", static_cast<int>(createClockStatus));
+        log::Error("SinglePlayerPauseFix: Failed to install required inline hooks; rolled back.");
         return;
     }
-    g_origGetSessionClockTime.store(reinterpret_cast<FnGetSessionClockTime>(origGetSessionClock), std::memory_order_release);
-
-    const MH_STATUS enableClockStatus = MH_EnableHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
-    if (enableClockStatus != MH_OK) {
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
-        g_origGetSessionClockTime.store(nullptr, std::memory_order_release);
-        g_installed.store(false, std::memory_order_release);
-        log::Error("SinglePlayerPauseFix: MH_EnableHook(SessionClock::getTime) failed (%d).", static_cast<int>(enableClockStatus));
-        return;
-    }
-
-    void* origUpdateGraphVoices = nullptr;
-    const MH_STATUS createVoicesStatus = MH_CreateHook(
-        reinterpret_cast<LPVOID>(kAddrUpdateGraphVoices),
-        reinterpret_cast<LPVOID>(&Hooked_UpdateGraphVoices),
-        &origUpdateGraphVoices);
-    if (createVoicesStatus != MH_OK) {
-        MH_DisableHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
-        g_origGetSessionClockTime.store(nullptr, std::memory_order_release);
-        g_installed.store(false, std::memory_order_release);
-        log::Error("SinglePlayerPauseFix: MH_CreateHook(UpdateGraphVoices) failed (%d).", static_cast<int>(createVoicesStatus));
-        return;
-    }
-    g_origUpdateGraphVoices.store(reinterpret_cast<FnUpdateGraphVoices>(origUpdateGraphVoices), std::memory_order_release);
-
-    const MH_STATUS enableVoicesStatus = MH_EnableHook(reinterpret_cast<LPVOID>(kAddrUpdateGraphVoices));
-    if (enableVoicesStatus != MH_OK) {
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrUpdateGraphVoices));
-        MH_DisableHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
-        g_origUpdateGraphVoices.store(nullptr, std::memory_order_release);
-        g_origGetSessionClockTime.store(nullptr, std::memory_order_release);
-        g_installed.store(false, std::memory_order_release);
-        log::Error("SinglePlayerPauseFix: MH_EnableHook(UpdateGraphVoices) failed (%d).", static_cast<int>(enableVoicesStatus));
-        return;
-    }
-
-    void* origMainUpdate = nullptr;
-    const MH_STATUS createStatus = MH_CreateHook(
-        reinterpret_cast<LPVOID>(kAddrMainUpdate),
-        reinterpret_cast<LPVOID>(&Hooked_MainUpdate),
-        &origMainUpdate);
-    if (createStatus != MH_OK) {
-        MH_DisableHook(reinterpret_cast<LPVOID>(kAddrUpdateGraphVoices));
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrUpdateGraphVoices));
-        MH_DisableHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
-        g_origUpdateGraphVoices.store(nullptr, std::memory_order_release);
-        g_origGetSessionClockTime.store(nullptr, std::memory_order_release);
-        g_installed.store(false, std::memory_order_release);
-        log::Error("SinglePlayerPauseFix: MH_CreateHook(Main::update) failed (%d).", static_cast<int>(createStatus));
-        return;
-    }
-
-    g_origMainUpdate.store(reinterpret_cast<FnMainUpdate>(origMainUpdate), std::memory_order_release);
-    const MH_STATUS enableStatus = MH_EnableHook(reinterpret_cast<LPVOID>(kAddrMainUpdate));
-    if (enableStatus != MH_OK) {
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrMainUpdate));
-        MH_DisableHook(reinterpret_cast<LPVOID>(kAddrUpdateGraphVoices));
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrUpdateGraphVoices));
-        MH_DisableHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
-        g_origMainUpdate.store(nullptr, std::memory_order_release);
-        g_origUpdateGraphVoices.store(nullptr, std::memory_order_release);
-        g_origGetSessionClockTime.store(nullptr, std::memory_order_release);
-        g_installed.store(false, std::memory_order_release);
-        log::Error("SinglePlayerPauseFix: MH_EnableHook(Main::update) failed (%d).", static_cast<int>(enableStatus));
-        return;
-    }
+    tx.Commit();
 
     SetPostUISystemUpdateCallback(&OnPostUISystemUpdate);
 
@@ -3136,28 +3080,21 @@ void ShutdownSinglePlayerPauseFix() {
         return;
     }
 
-    MH_DisableHook(reinterpret_cast<LPVOID>(kAddrMainUpdate));
-    MH_DisableHook(reinterpret_cast<LPVOID>(kAddrUpdateGraphVoices));
-    MH_DisableHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
-
-    // Drain any in-flight hook calls before removing trampolines or nulling original pointers.
-    for (int i = 0; i < 50 && g_activeHookCalls.load(std::memory_order_acquire) != 0U; ++i) {
-        Sleep(1);
+    if (*g_mainUpdateHook) {
+        g_mainUpdateHook->reset();
     }
+    if (*g_updateGraphVoicesHook) {
+        g_updateGraphVoicesHook->reset();
+    }
+    AcquireSRWLockExclusive(&g_clockLock);
+    if (*g_getSessionClockTimeHook) {
+        g_getSessionClockTimeHook->reset();
+    }
+    ReleaseSRWLockExclusive(&g_clockLock);
 
-    if (g_activeHookCalls.load(std::memory_order_acquire) == 0U) {
-        AcquireSRWLockExclusive(&g_clockLock);
-        g_origGetSessionClockTime.store(nullptr, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_clockLock);
-
-        g_origMainUpdate.store(nullptr, std::memory_order_release);
-        g_origUpdateGraphVoices.store(nullptr, std::memory_order_release);
-
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrMainUpdate));
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrUpdateGraphVoices));
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrGetSessionClockTime));
-    } else {
-        log::Warn("SinglePlayerPauseFix: %u hook call(s) still active at shutdown; retaining trampolines.",
+    // Drain any in-flight hook calls before cleaning up audio state.
+    if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 50)) {
+        log::Warn("SinglePlayerPauseFix: %u hook call(s) still active at shutdown.",
                   g_activeHookCalls.load(std::memory_order_acquire));
     }
 

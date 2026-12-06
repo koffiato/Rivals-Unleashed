@@ -8,15 +8,16 @@
 #include "core/Config.h"
 #include "core/EngineSettings.h"
 #include "core/HangDebugger.h"
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/NoDestruct.h"
 #include "frostbite/Types.h"
 #include "photomode/PhotoMode.h"
 
 #include <windows.h>
 #include <dxgi.h>
 #include <dinput.h>
-#include <MinHook.h>
 
 #include <algorithm>
 #include <atomic>
@@ -24,6 +25,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <type_traits>
 
 namespace ru::display {
 namespace {
@@ -128,13 +130,39 @@ using ApplyWindowedMoveFn = void(__fastcall*)(int width, int height);
 using ProfileOptionGetFloatFn = float(__fastcall*)(void* catMap, const char* key, float fallback);
 using SettingsGetContainerFn = void*(__fastcall*)(uintptr_t settingsMgr, const fb::TypeInfo* typeInfo);
 
-CreateDXGIFactoryFn g_origCreateDXGIFactory = nullptr;
-CreateDXGIFactoryFn g_origCreateDXGIFactory1 = nullptr;
-CreateSwapChainFn g_origCreateSwapChain = nullptr;
-PresentFn g_origPresent = nullptr;
-SetFullscreenStateFn g_origSetFullscreenState = nullptr;
-ResizeTargetFn g_origResizeTarget = nullptr;
-ApplyWindowedMoveFn g_origApplyWindowedMove = nullptr;
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+ru::NoDestruct<SafetyHookInline> g_createDXGIFactoryHook{};
+ru::NoDestruct<SafetyHookInline> g_createDXGIFactory1Hook{};
+ru::NoDestruct<SafetyHookInline> g_createSwapChainHook{};
+ru::NoDestruct<SafetyHookInline> g_presentHook{};
+ru::NoDestruct<SafetyHookInline> g_setFullscreenStateHook{};
+ru::NoDestruct<SafetyHookInline> g_resizeTargetHook{};
+ru::NoDestruct<SafetyHookInline> g_applyWindowedMoveHook{};
+
+bool CreateApiHook(
+    const wchar_t* moduleName,
+    const char* procName,
+    void* detour,
+    ru::NoDestruct<SafetyHookInline>& outHook,
+    bool allowLoadLibrary = false) noexcept {
+    HMODULE mod = GetModuleHandleW(moduleName);
+    if (!mod && allowLoadLibrary) {
+        mod = LoadLibraryW(moduleName);
+    }
+    if (!mod) {
+        return false;
+    }
+    const FARPROC proc = GetProcAddress(mod, procName);
+    if (!proc) {
+        return false;
+    }
+    auto res = SafetyHookInline::create(reinterpret_cast<void*>(proc), detour);
+    if (!res) {
+        return false;
+    }
+    outHook = std::move(*res);
+    return true;
+}
 
 std::atomic<bool> g_loggedPresentVsync{false};
 std::atomic<bool> g_triedLoadShcore{false};
@@ -954,8 +982,8 @@ void __fastcall Hooked_ApplyWindowedMove(int width, int height) {
         return;
     }
 
-    if (g_origApplyWindowedMove) {
-        g_origApplyWindowedMove(width, height);
+    if (const auto orig = g_applyWindowedMoveHook->original<ApplyWindowedMoveFn>()) {
+        orig(width, height);
     }
 }
 
@@ -975,7 +1003,8 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
             g_cachedBufferWidth.store(static_cast<int>(sd.BufferDesc.Width), std::memory_order_relaxed);
             g_cachedBufferHeight.store(static_cast<int>(sd.BufferDesc.Height), std::memory_order_relaxed);
         }
-        const HRESULT hr = g_origSetFullscreenState(pSwapChain, Fullscreen, pTarget);
+        const auto orig = g_setFullscreenStateHook->original<SetFullscreenStateFn>();
+        const HRESULT hr = orig ? orig(pSwapChain, Fullscreen, pTarget) : E_FAIL;
         if (SUCCEEDED(hr)) {
             g_isSwapChainExclusive.store(Fullscreen != FALSE, std::memory_order_release);
         }
@@ -985,7 +1014,8 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
     if (Fullscreen) {
         // Keep DXGI's real swapchain state honestly windowed in both Borderless and Windowed modes
         // (NEVER spoof IDXGISwapChain::GetFullscreenState, which deadlocks dxgi.dll / overlays!).
-        const HRESULT hr = g_origSetFullscreenState(pSwapChain, FALSE, nullptr);
+        const auto orig = g_setFullscreenStateHook->original<SetFullscreenStateFn>();
+        const HRESULT hr = orig ? orig(pSwapChain, FALSE, nullptr) : E_FAIL;
         if (SUCCEEDED(hr)) {
             g_isSwapChainExclusive.store(false, std::memory_order_release);
         }
@@ -1020,7 +1050,8 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
         return SUCCEEDED(hr) ? S_OK : hr;
     }
 
-    const HRESULT hr = g_origSetFullscreenState(pSwapChain, FALSE, pTarget);
+    const auto orig = g_setFullscreenStateHook->original<SetFullscreenStateFn>();
+    const HRESULT hr = orig ? orig(pSwapChain, FALSE, pTarget) : E_FAIL;
     if (SUCCEEDED(hr)) {
         g_isSwapChainExclusive.store(false, std::memory_order_release);
     }
@@ -1058,7 +1089,8 @@ HRESULT STDMETHODCALLTYPE Hooked_ResizeTarget(
 
     const WindowMode mode = ru::Config::Get().windowMode;
     if (mode == WindowMode::Fullscreen) {
-        return g_origResizeTarget ? g_origResizeTarget(pSwapChain, pNewTargetParameters) : S_OK;
+        const auto orig = g_resizeTargetHook->original<ResizeTargetFn>();
+        return orig ? orig(pSwapChain, pNewTargetParameters) : S_OK;
     }
 
     if (mode == WindowMode::Borderless) {
@@ -1167,7 +1199,8 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         }
     }
 
-    return g_origPresent(pSwapChain, SyncInterval, Flags);
+    const auto orig = g_presentHook->original<PresentFn>();
+    return orig ? orig(pSwapChain, SyncInterval, Flags) : E_FAIL;
 }
 
 void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
@@ -1194,23 +1227,20 @@ void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
     void* resizeTargetSlot14 = vtable[14];
 
     bool ok = true;
-    if (MH_CreateHook(presentTarget, reinterpret_cast<LPVOID>(&Hooked_Present),
-                      reinterpret_cast<void**>(&g_origPresent)) == MH_OK) {
-        MH_EnableHook(presentTarget);
+    if (auto res = SafetyHookInline::create(presentTarget, reinterpret_cast<void*>(&Hooked_Present))) {
+        g_presentHook = std::move(*res);
     } else {
         ok = false;
     }
 
-    if (MH_CreateHook(setFsTarget, reinterpret_cast<LPVOID>(&Hooked_SetFullscreenState),
-                      reinterpret_cast<void**>(&g_origSetFullscreenState)) == MH_OK) {
-        MH_EnableHook(setFsTarget);
+    if (auto res = SafetyHookInline::create(setFsTarget, reinterpret_cast<void*>(&Hooked_SetFullscreenState))) {
+        g_setFullscreenStateHook = std::move(*res);
     } else {
         ok = false;
     }
 
-    if (MH_CreateHook(resizeTargetSlot14, reinterpret_cast<LPVOID>(&Hooked_ResizeTarget),
-                      reinterpret_cast<void**>(&g_origResizeTarget)) == MH_OK) {
-        MH_EnableHook(resizeTargetSlot14);
+    if (auto res = SafetyHookInline::create(resizeTargetSlot14, reinterpret_cast<void*>(&Hooked_ResizeTarget))) {
+        g_resizeTargetHook = std::move(*res);
     } else {
         ok = false;
     }
@@ -1254,7 +1284,8 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
                 initialBootActivate);
         }
 
-        hr = g_origCreateSwapChain(pFactory, pDevice, &localDesc, ppSwapChain);
+        const auto orig = g_createSwapChainHook->original<CreateSwapChainFn>();
+        hr = orig ? orig(pFactory, pDevice, &localDesc, ppSwapChain) : E_FAIL;
         if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) {
             g_isSwapChainExclusive.store(false, std::memory_order_release);
             ru::log::Info(
@@ -1265,7 +1296,8 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
                 wasExclusive ? 0 : 1);
         }
     } else {
-        hr = g_origCreateSwapChain(pFactory, pDevice, pDesc, ppSwapChain);
+        const auto orig = g_createSwapChainHook->original<CreateSwapChainFn>();
+        hr = orig ? orig(pFactory, pDevice, pDesc, ppSwapChain) : E_FAIL;
         if (SUCCEEDED(hr) && pDesc) {
             g_isSwapChainExclusive.store(pDesc->Windowed == FALSE, std::memory_order_release);
         }
@@ -1303,9 +1335,9 @@ void HookFactoryVtable(void* pFactory) {
     }
 
     void* createSwapChainTarget = vtable[10];
-    if (MH_CreateHook(createSwapChainTarget, reinterpret_cast<LPVOID>(&Hooked_CreateSwapChain),
-                      reinterpret_cast<void**>(&g_origCreateSwapChain)) == MH_OK) {
-        MH_EnableHook(createSwapChainTarget);
+    if (auto res = SafetyHookInline::create(
+            createSwapChainTarget, reinterpret_cast<void*>(&Hooked_CreateSwapChain))) {
+        g_createSwapChainHook = std::move(*res);
         g_factoryVtableHooked = true;
         ru::log::Info("Display: Hooked IDXGIFactory::CreateSwapChain.");
     } else {
@@ -1314,7 +1346,8 @@ void HookFactoryVtable(void* pFactory) {
 }
 
 HRESULT WINAPI Hooked_CreateDXGIFactory(REFIID riid, void** ppFactory) {
-    const HRESULT hr = g_origCreateDXGIFactory(riid, ppFactory);
+    const auto orig = g_createDXGIFactoryHook->original<CreateDXGIFactoryFn>();
+    const HRESULT hr = orig ? orig(riid, ppFactory) : E_FAIL;
     if (SUCCEEDED(hr) && ppFactory && *ppFactory) {
         HookFactoryVtable(*ppFactory);
     }
@@ -1322,7 +1355,8 @@ HRESULT WINAPI Hooked_CreateDXGIFactory(REFIID riid, void** ppFactory) {
 }
 
 HRESULT WINAPI Hooked_CreateDXGIFactory1(REFIID riid, void** ppFactory) {
-    const HRESULT hr = g_origCreateDXGIFactory1(riid, ppFactory);
+    const auto orig = g_createDXGIFactory1Hook->original<CreateDXGIFactoryFn>();
+    const HRESULT hr = orig ? orig(riid, ppFactory) : E_FAIL;
     if (SUCCEEDED(hr) && ppFactory && *ppFactory) {
         HookFactoryVtable(*ppFactory);
     }
@@ -1752,7 +1786,7 @@ using WrappedDirectInput8A = WrappedDirectInput8T<DirectInputTraitsA>;
 using DirectInput8CreateFn = HRESULT(WINAPI*)(
     HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
 
-DirectInput8CreateFn g_origDirectInput8Create = nullptr;
+ru::NoDestruct<SafetyHookInline> g_directInput8CreateHook{};
 
 HRESULT WINAPI Hooked_DirectInput8Create(
     HINSTANCE hinst,
@@ -1760,7 +1794,8 @@ HRESULT WINAPI Hooked_DirectInput8Create(
     REFIID riidltf,
     LPVOID* ppvOut,
     LPUNKNOWN punkOuter) {
-    const HRESULT hr = g_origDirectInput8Create(hinst, dwVersion, riidltf, ppvOut, punkOuter);
+    const auto orig = g_directInput8CreateHook->original<DirectInput8CreateFn>();
+    const HRESULT hr = orig ? orig(hinst, dwVersion, riidltf, ppvOut, punkOuter) : E_FAIL;
     if (SUCCEEDED(hr) && punkOuter == nullptr && ppvOut && *ppvOut) {
         WrapDirectInput8Interface(riidltf, ppvOut);
     }
@@ -1788,27 +1823,23 @@ void InstallDisplayAndInputHooks() {
     // Always hook DXGI factory creation so IDXGISwapChain::Present enforces VSync,
     // SettingsManager sync, and live WindowMode switching regardless of startup mode.
     {
-        void* target0 = nullptr;
-        if (MH_CreateHookApiEx(
+        if (CreateApiHook(
                 L"dxgi.dll",
                 "CreateDXGIFactory",
-                reinterpret_cast<LPVOID>(&Hooked_CreateDXGIFactory),
-                reinterpret_cast<void**>(&g_origCreateDXGIFactory),
-                &target0) == MH_OK) {
-            MH_EnableHook(target0);
+                reinterpret_cast<void*>(&Hooked_CreateDXGIFactory),
+                g_createDXGIFactoryHook,
+                true)) {
             ru::log::Info("Display: Hooked dxgi.dll!CreateDXGIFactory.");
         } else {
             ru::log::Warn("Display: Failed to hook dxgi.dll!CreateDXGIFactory.");
         }
 
-        void* target1 = nullptr;
-        if (MH_CreateHookApiEx(
+        if (CreateApiHook(
                 L"dxgi.dll",
                 "CreateDXGIFactory1",
-                reinterpret_cast<LPVOID>(&Hooked_CreateDXGIFactory1),
-                reinterpret_cast<void**>(&g_origCreateDXGIFactory1),
-                &target1) == MH_OK) {
-            MH_EnableHook(target1);
+                reinterpret_cast<void*>(&Hooked_CreateDXGIFactory1),
+                g_createDXGIFactory1Hook,
+                true)) {
             ru::log::Info("Display: Hooked dxgi.dll!CreateDXGIFactory1.");
         } else {
             ru::log::Warn("Display: Failed to hook dxgi.dll!CreateDXGIFactory1.");
@@ -1828,11 +1859,10 @@ void InstallDisplayAndInputHooks() {
                 reinterpret_cast<const void*>(kAddrApplyWindowedMove),
                 kSigApplyWindowedMove,
                 sizeof(kSigApplyWindowedMove)) == 0) {
-            if (MH_CreateHook(
-                    reinterpret_cast<LPVOID>(kAddrApplyWindowedMove),
-                    reinterpret_cast<LPVOID>(&Hooked_ApplyWindowedMove),
-                    reinterpret_cast<void**>(&g_origApplyWindowedMove)) == MH_OK &&
-                MH_EnableHook(reinterpret_cast<LPVOID>(kAddrApplyWindowedMove)) == MH_OK) {
+            if (auto res = SafetyHookInline::create(
+                    reinterpret_cast<void*>(kAddrApplyWindowedMove),
+                    reinterpret_cast<void*>(&Hooked_ApplyWindowedMove))) {
+                g_applyWindowedMoveHook = std::move(*res);
                 g_windowedMoveHooked = true;
                 ru::log::Info("Display: Hooked vanilla windowed MoveWindow helper at 0x%llX.",
                               static_cast<unsigned long long>(kAddrApplyWindowedMove));
@@ -1865,17 +1895,18 @@ void InstallDisplayAndInputHooks() {
         }
 
         if (dinput8Mod && dinput8Mod != selfModule) {
-            void* diTarget = nullptr;
-            if (MH_CreateHookApiEx(
-                    L"dinput8.dll",
-                    "DirectInput8Create",
-                    reinterpret_cast<LPVOID>(&Hooked_DirectInput8Create),
-                    reinterpret_cast<void**>(&g_origDirectInput8Create),
-                    &diTarget) == MH_OK) {
-                MH_EnableHook(diTarget);
-                ru::log::Info("Input: Hooked dinput8.dll!DirectInput8Create for keyboard fix & Photo Mode standby.");
+            const FARPROC diProc = GetProcAddress(dinput8Mod, "DirectInput8Create");
+            if (diProc) {
+                if (auto res = SafetyHookInline::create(
+                        reinterpret_cast<void*>(diProc),
+                        reinterpret_cast<void*>(&Hooked_DirectInput8Create))) {
+                    g_directInput8CreateHook = std::move(*res);
+                    ru::log::Info("Input: Hooked dinput8.dll!DirectInput8Create for keyboard fix & Photo Mode standby.");
+                } else {
+                    ru::log::Warn("Input: Failed to hook dinput8.dll!DirectInput8Create.");
+                }
             } else {
-                ru::log::Warn("Input: Failed to hook dinput8.dll!DirectInput8Create.");
+                ru::log::Warn("Input: DirectInput8Create export not found in dinput8.dll.");
             }
         } else if (dinput8Mod == selfModule) {
             ru::log::Debug("Input: Running as dinput8.dll proxy; DirectInput8Create handled directly by proxy.");

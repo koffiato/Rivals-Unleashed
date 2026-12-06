@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "frostbite/PathfindingFix.h"
 
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 
 #include <windows.h>
-#include <MinHook.h>
 #pragma warning(push, 0)
 #include <Zydis.h>
 #pragma warning(pop)
@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <malloc.h>
+#include <type_traits>
 #include <vector>
 
 namespace ru::pathfinding {
@@ -88,10 +89,11 @@ using FnBfxSpaceRemoveResource = void(__fastcall*)(void* spaceHandle, const void
 using FnBfxSpaceRemoveByPtr    = void(__fastcall*)(void* spaceHandle, const void* imagePtr);
 using FnEntityOnDeinit         = void(__fastcall*)(void* self, const void* deinitInfo);
 
-FnBfxSpaceAddResource    g_origBfxSpaceAddResource    = nullptr;
-FnBfxSpaceRemoveResource g_origBfxSpaceRemoveResource = nullptr;
-FnBfxSpaceRemoveByPtr    g_origBfxSpaceRemoveByPtr    = nullptr;
-FnEntityOnDeinit         g_origSystemOnDeinit         = nullptr;
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+ru::NoDestruct<SafetyHookInline> g_bfxSpaceAddResourceHook{};
+ru::NoDestruct<SafetyHookInline> g_bfxSpaceRemoveResourceHook{};
+ru::NoDestruct<SafetyHookInline> g_bfxSpaceRemoveByPtrHook{};
+FnEntityOnDeinit                 g_origSystemOnDeinit = nullptr;
 
 std::atomic<bool>     g_installed{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
@@ -219,8 +221,12 @@ bool InvokeOrigSpaceAddResourceSeh(
     const void* offsetParams,
     void** outNode) noexcept {
     *outNode = nullptr;
+    const auto orig = g_bfxSpaceAddResourceHook->original<FnBfxSpaceAddResource>();
+    if (!orig) {
+        return false;
+    }
     __try {
-        *outNode = g_origBfxSpaceAddResource(spaceHandle, imagePtr, offsetParams);
+        *outNode = orig(spaceHandle, imagePtr, offsetParams);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         *outNode = nullptr;
@@ -229,8 +235,12 @@ bool InvokeOrigSpaceAddResourceSeh(
 }
 
 bool InvokeOrigSpaceRemoveResourceSeh(void* spaceHandle, const void* resourceHandle) noexcept {
+    const auto orig = g_bfxSpaceRemoveResourceHook->original<FnBfxSpaceRemoveResource>();
+    if (!orig) {
+        return false;
+    }
     __try {
-        g_origBfxSpaceRemoveResource(spaceHandle, resourceHandle);
+        orig(spaceHandle, resourceHandle);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -238,8 +248,12 @@ bool InvokeOrigSpaceRemoveResourceSeh(void* spaceHandle, const void* resourceHan
 }
 
 bool InvokeOrigSpaceRemoveByPtrSeh(void* spaceHandle, const void* imagePtr) noexcept {
+    const auto orig = g_bfxSpaceRemoveByPtrHook->original<FnBfxSpaceRemoveByPtr>();
+    if (!orig) {
+        return false;
+    }
     __try {
-        g_origBfxSpaceRemoveByPtr(spaceHandle, imagePtr);
+        orig(spaceHandle, imagePtr);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -569,71 +583,27 @@ void InstallPathfindingFix() {
     g_activeShadows->reserve(64);
     ReleaseSRWLockExclusive(&g_shadowLock);
 
-    const MH_STATUS stAdd = MH_CreateHook(
-        reinterpret_cast<LPVOID>(kAddrBfxSpaceAddResource),
-        reinterpret_cast<LPVOID>(&Hooked_BfxSpaceAddResource),
-        reinterpret_cast<LPVOID*>(&g_origBfxSpaceAddResource));
-    if (stAdd != MH_OK) {
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 200);
+    if (!tx.AddInline(
+            g_bfxSpaceAddResourceHook,
+            kAddrBfxSpaceAddResource,
+            reinterpret_cast<void*>(&Hooked_BfxSpaceAddResource),
+            "PathfindingFix(AddResource)") ||
+        !tx.AddInline(
+            g_bfxSpaceRemoveByPtrHook,
+            kAddrBfxSpaceRemoveByPtr,
+            reinterpret_cast<void*>(&Hooked_BfxSpaceRemoveResourceByPtr),
+            "PathfindingFix(RemoveByPtr)") ||
+        !tx.AddInline(
+            g_bfxSpaceRemoveResourceHook,
+            kAddrBfxSpaceRemoveResource,
+            reinterpret_cast<void*>(&Hooked_BfxSpaceRemoveResource),
+            "PathfindingFix(RemoveResource)")) {
         g_installed.store(false, std::memory_order_release);
-        log::Error("PathfindingFix: MH_CreateHook(AddResource) failed (%d).", static_cast<int>(stAdd));
         return;
     }
-
-    const MH_STATUS stRemoveByPtr = MH_CreateHook(
-        reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveByPtr),
-        reinterpret_cast<LPVOID>(&Hooked_BfxSpaceRemoveResourceByPtr),
-        reinterpret_cast<LPVOID*>(&g_origBfxSpaceRemoveByPtr));
-    if (stRemoveByPtr != MH_OK) {
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceAddResource));
-        g_origBfxSpaceAddResource = nullptr;
-        g_installed.store(false, std::memory_order_release);
-        log::Error("PathfindingFix: MH_CreateHook(RemoveByPtr) failed (%d).", static_cast<int>(stRemoveByPtr));
-        return;
-    }
-
-    const MH_STATUS stRemoveHandle = MH_CreateHook(
-        reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveResource),
-        reinterpret_cast<LPVOID>(&Hooked_BfxSpaceRemoveResource),
-        reinterpret_cast<LPVOID*>(&g_origBfxSpaceRemoveResource));
-    if (stRemoveHandle != MH_OK) {
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveByPtr));
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceAddResource));
-        g_origBfxSpaceRemoveByPtr = nullptr;
-        g_origBfxSpaceAddResource = nullptr;
-        g_installed.store(false, std::memory_order_release);
-        log::Error("PathfindingFix: MH_CreateHook(RemoveResource) failed (%d).", static_cast<int>(stRemoveHandle));
-        return;
-    }
-
-    const MH_STATUS enAdd = MH_EnableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceAddResource));
-    const MH_STATUS enRemoveByPtr = (enAdd == MH_OK)
-        ? MH_EnableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveByPtr))
-        : MH_ERROR_NOT_CREATED;
-    const MH_STATUS enRemoveHandle = (enAdd == MH_OK && enRemoveByPtr == MH_OK)
-        ? MH_EnableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveResource))
-        : MH_ERROR_NOT_CREATED;
-
-    if (enAdd != MH_OK || enRemoveByPtr != MH_OK || enRemoveHandle != MH_OK) {
-        if (enRemoveByPtr == MH_OK) {
-            MH_DisableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveByPtr));
-        }
-        if (enAdd == MH_OK) {
-            MH_DisableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceAddResource));
-        }
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveResource));
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveByPtr));
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceAddResource));
-        g_origBfxSpaceRemoveResource = nullptr;
-        g_origBfxSpaceRemoveByPtr    = nullptr;
-        g_origBfxSpaceAddResource    = nullptr;
-        g_installed.store(false, std::memory_order_release);
-        log::Error(
-            "PathfindingFix: MH_EnableHook failed (Add=%d, RemoveByPtr=%d, RemoveHandle=%d); rolled back.",
-            static_cast<int>(enAdd),
-            static_cast<int>(enRemoveByPtr),
-            static_cast<int>(enRemoveHandle));
-        return;
-    }
+    tx.Commit();
 
     if (mem::IsMemoryReadable(kVtableSlotSystemEntityDeinit, sizeof(void*))) {
         const uintptr_t curSlot = *reinterpret_cast<const uintptr_t*>(kVtableSlotSystemEntityDeinit);
@@ -667,22 +637,19 @@ void ShutdownPathfindingFix() {
             nullptr);
     }
 
-    MH_DisableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveResource));
-    MH_DisableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveByPtr));
-    MH_DisableHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceAddResource));
-
-    for (int i = 0; i < 2000 && g_activeHookCalls.load(std::memory_order_acquire) > 0; ++i) {
-        Sleep(1);
+    if (*g_bfxSpaceRemoveResourceHook) {
+        g_bfxSpaceRemoveResourceHook->reset();
+    }
+    if (*g_bfxSpaceRemoveByPtrHook) {
+        g_bfxSpaceRemoveByPtrHook->reset();
+    }
+    if (*g_bfxSpaceAddResourceHook) {
+        g_bfxSpaceAddResourceHook->reset();
     }
 
-    MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveResource));
-    MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceRemoveByPtr));
-    MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrBfxSpaceAddResource));
+    (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 2000);
 
-    g_origBfxSpaceRemoveResource = nullptr;
-    g_origBfxSpaceRemoveByPtr    = nullptr;
-    g_origBfxSpaceAddResource    = nullptr;
-    g_origSystemOnDeinit         = nullptr;
+    g_origSystemOnDeinit = nullptr;
 }
 
 } // namespace ru::pathfinding
