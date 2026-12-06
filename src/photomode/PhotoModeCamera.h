@@ -52,7 +52,9 @@ public:
     static constexpr float kDefaultTetherRadius     = 50.0f;
     static constexpr float kMinNearPlane            = 0.05f;
     static constexpr float kFarAdaptiveNearPlane    = 0.15f;
-    static constexpr float kMinGroundClearance      = 0.20f;
+    static constexpr float kMinGroundClearance      = 0.15f; // local terrain/road clearance (allows razor-low shots & below-car elevation)
+    static constexpr float kCollisionClearance      = 0.18f; // world/wall/bridge surface pull-back margin
+    static constexpr float kFallbackMaxDropBelowCar = 25.0f; // safe drop margin if physics raycaster is temporarily unavailable
     static constexpr float kMaxRollDegrees          = 90.0f;
 
     PhotoModeCamera() noexcept = default;
@@ -100,6 +102,8 @@ private:
     void SyncOrbitFromPose(const fb::Vec3& camPos, float yawRad, float pitchRad) noexcept;
     void SyncFreeFlyFromOrbit() noexcept;
     void ClampToTether(fb::Vec3& pos) const noexcept;
+    void ResolveOrbitCollision(fb::Vec3& inOutPivot, fb::Vec3& inOutCamPos) const noexcept;
+    void ResolveFreeFlyCollision(const fb::Vec3& prevSafePos, fb::Vec3& inOutPos, fb::Vec3* inOutTargetPos) const noexcept;
     fb::LinearTransform BuildFrostbiteCameraTransform(
         const fb::Vec3& pos,
         float yawRad,
@@ -130,6 +134,7 @@ private:
     // Free-Fly target & damped state
     fb::Vec3 m_freeTargetPos{};
     fb::Vec3 m_freePos{};
+    fb::Vec3 m_lastSafeFreePos{};
     float    m_freeTargetYaw   = 0.0f;
     float    m_freeTargetPitch = 0.0f;
     float    m_freeYaw         = 0.0f;
