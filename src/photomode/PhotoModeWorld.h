@@ -11,12 +11,12 @@ struct PhotoModeWorldState {
     bool  overrideTod = false;
     float todHours    = 12.0f; // 0.0f..24.0f hours
 
-    // Weather & Wet Roads (WeatherGlobalEntity + WeatherQueryEntityUpdater + EffectEntity Stage 3
-    // + ClientFxComponent + VisualEnvironmentManager::updateStates ShaderParams & PlanarReflectionState)
+    // Weather & Car Wetness (WeatherGlobalEntity + WeatherQueryEntityUpdater + EffectEntity Stage 3
+    // + ClientFxComponent + VisualEnvironmentManager::updateStates Car Wetness ShaderParams)
     bool  overrideWeather = false;
     float rain            = 0.0f; // 0.0f..1.0f
     float snow            = 0.0f; // 0.0f..1.0f
-    float wetness         = 0.0f; // 0.0f..1.0f (live GPU ShaderParams + PlanarReflection + WeatherGlobalEntity, pause-safe)
+    float carWetness      = 0.0f; // 0.0f..1.0f (live GPU Car Wetness ShaderParams + WeatherGlobalEntity, pause-safe)
 
     // Driver visibility toggle (ClientStaticModelEntity::m_hidden + SpatialEntity::setRenderable)
     bool showDriver = true;
@@ -37,12 +37,12 @@ const char* GetAeroModeLabel(int mode) noexcept;
 
 // Optional read-only queries so Photo Mode UI can initialize sliders to the live scene state on enter.
 bool TryReadCurrentTimeOfDayHours(float& outHours) noexcept;
-bool TryReadCurrentWeather(float& outRain, float& outSnow, float& outWetness) noexcept;
+bool TryReadCurrentWeather(float& outRain, float& outSnow, float& outCarWetness) noexcept;
 bool IsPlayerVehicleCop() noexcept;
 
 // Installs native world/vehicle staging hooks (ClientTimeOfDayEntity::update/blendVE,
 // WeatherGlobalEntity::onPropertyChanged, ClientAnimatedDriverComponent::onPostPhysicsUpdateSync,
-// ClientRaceLightComponent::onPostPhysicsUpdateSync). Live GPU wetness/PlanarReflection updates
+// ClientRaceLightComponent::onPostPhysicsUpdateSync). Live GPU Car Wetness ShaderParams updates
 // run via OnVemUpdateStatesPostHook invoked from PhotoModeEffects' single hook on 0x1406F3F60.
 void InstallPhotoModeWorld() noexcept;
 

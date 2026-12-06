@@ -1139,7 +1139,7 @@ void __fastcall Hook_Vem_UpdateStates(void* vem) {
 
     g_hookVemUpdateStates->fastcall<void>(vem);
 
-    // Apply Photo Mode World live GPU wetness (ShaderParams + PlanarReflectionState) via single shared VEM hook.
+    // Apply Photo Mode World live GPU Car Wetness (ShaderParams) via single shared VEM hook.
     if (vem != nullptr) {
         OnVemUpdateStatesPostHook(vem);
     }

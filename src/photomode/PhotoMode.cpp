@@ -219,7 +219,7 @@ PhotoModeWorldState   g_worldState{};
 float                 g_initialTodHours = 12.0f;
 float                 g_initialRain     = 0.0f;
 float                 g_initialSnow     = 0.0f;
-float                 g_initialWetness  = 0.0f;
+float                 g_initialCarWetness = 0.0f;
 bool                  g_isPlayerCop     = false;
 
 struct RepeatTimer {
@@ -624,9 +624,9 @@ void ResetEffectsAndWorldOverrides() noexcept {
     g_worldState   = PhotoModeWorldState{};
     g_worldState.todHours = g_initialTodHours;
     g_worldState.rain     = g_initialRain;
-    g_worldState.snow     = g_initialSnow;
-    g_worldState.wetness  = g_initialWetness;
-    g_compositionGuide    = CompositionGuide::Off;
+    g_worldState.snow       = g_initialSnow;
+    g_worldState.carWetness = g_initialCarWetness;
+    g_compositionGuide      = CompositionGuide::Off;
     SetSlowMoTimeScale(1.0f);
     ShowPhotoModeToast("EFFECTS RESET TO SCENE DEFAULTS", 2.0f);
 }
@@ -901,8 +901,8 @@ void HandleDrawerRowInteraction(
                         g_worldState.overrideWeather = true;
                     }
                     break;
-                case 6: // Wet Roads (5% detents, 0..100%)
-                    if (StepDiscreteFloat(g_worldState.wetness, 0.0f, 1.0f, 0.05f, discreteDir)) {
+                case 6: // Car Wetness (5% detents, 0..100%)
+                    if (StepDiscreteFloat(g_worldState.carWetness, 0.0f, 1.0f, 0.05f, discreteDir)) {
                         g_worldState.overrideWeather = true;
                     }
                     break;
@@ -1146,8 +1146,8 @@ void BuildPhotoModeUiViewModel(
             std::snprintf(val, sizeof(val), "%d%%", static_cast<int>(std::lround(g_worldState.snow * 100.0f)));
             pushSlider("Snow", g_worldState.snow, val);
 
-            std::snprintf(val, sizeof(val), "%d%%", static_cast<int>(std::lround(g_worldState.wetness * 100.0f)));
-            pushSlider("Wet Roads", g_worldState.wetness, val);
+            std::snprintf(val, sizeof(val), "%d%%", static_cast<int>(std::lround(g_worldState.carWetness * 100.0f)));
+            pushSlider("Car Wetness", g_worldState.carWetness, val);
 
             pushSelector("ID_RU_PHOTO_MODE_DRIVER", g_worldState.showDriver ? "Visible" : "Hidden");
             pushSelector("Headlights", GetLightModeLabel(g_worldState.headlightsMode));
@@ -1207,13 +1207,13 @@ void EnterPhotoModeLocked(
     g_initialTodHours     = 12.0f;
     g_initialRain         = 0.0f;
     g_initialSnow         = 0.0f;
-    g_initialWetness      = 0.0f;
+    g_initialCarWetness   = 0.0f;
     (void)TryReadCurrentTimeOfDayHours(g_initialTodHours);
-    (void)TryReadCurrentWeather(g_initialRain, g_initialSnow, g_initialWetness);
-    g_worldState.todHours = g_initialTodHours;
-    g_worldState.rain     = g_initialRain;
-    g_worldState.snow     = g_initialSnow;
-    g_worldState.wetness  = g_initialWetness;
+    (void)TryReadCurrentWeather(g_initialRain, g_initialSnow, g_initialCarWetness);
+    g_worldState.todHours   = g_initialTodHours;
+    g_worldState.rain       = g_initialRain;
+    g_worldState.snow       = g_initialSnow;
+    g_worldState.carWetness = g_initialCarWetness;
     g_isPlayerCop         = IsPlayerVehicleCop() || IsCurrentHudCopFaction();
 
     g_showEffectsDrawer   = true;
