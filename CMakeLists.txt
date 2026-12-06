@@ -84,6 +84,8 @@ add_library(ru_common STATIC
     src/photomode/PhotoModeLutLoader.cpp
     src/photomode/PhotoModeUI.cpp
     src/photomode/PhotoModeWorld.cpp
+    src/ui/SettingsMenuBlueprints.cpp
+    src/ui/SettingsMenuLoc.cpp
     src/ui/SettingsMenuMod.cpp
 )
 target_include_directories(ru_common PUBLIC
