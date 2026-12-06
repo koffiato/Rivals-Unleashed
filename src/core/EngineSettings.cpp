@@ -6,11 +6,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
-#include "display/ArOverlayFix.h"
-#include "frostbite/TerrainVtFix.h"
 #include "frostbite/Types.h"
-#include "gameplay/EventSpawnerFix.h"
-#include "gameplay/IntroSkipFix.h"
 
 #include <windows.h>
 #include <MinHook.h>
@@ -2058,11 +2054,7 @@ void InstallSettingsManagerSync() {
     const float initialDesiredFps = ResolveDesiredMaxVariableFps(cfg, nullptr, false);
     g_vtSlotWaitFrames.store(ComputeTerrainWaitFrames(cfg, initialDesiredFps), std::memory_order_relaxed);
 
-    ru::frostbite::InstallVisualTerrainHooks();
     InstallLuaOptionSetFlushHooks();
-    ru::display::InstallArOverlayFix();
-    ru::gameplay::InstallStartupPopupBypassHook();
-    ru::gameplay::InstallEventSpawnerFix();
 
     // Metadata resolution and SettingsManager container sync run lazily on Present once
     // Frostbite's SettingsManager is live (zero inline hook on leaf 0x14016FAC0).
@@ -2205,11 +2197,6 @@ void ClampVisualTerrainSettings(uint8_t* bytes, uint32_t waitFrames, const char*
 }
 
 void ShutdownEngineSettings() {
-    ru::display::ShutdownArOverlayFix();
-    ru::gameplay::ShutdownEventSpawnerFix();
-    ru::gameplay::ShutdownStartupPopupBypassHook();
-    ru::frostbite::ShutdownVisualTerrainHooks();
-
     g_tempResolutionScaleOverride.store(0.0f, std::memory_order_release);
     g_pendingResampleRestore.store(false, std::memory_order_release);
     AcquireSRWLockExclusive(&g_settingsSyncLock);

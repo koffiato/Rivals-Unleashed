@@ -10,11 +10,14 @@
 
 #include "audio/GinsuAudioFix.h"
 #include "audio/HeadphoneBinauralFix.h"
+#include "display/ArOverlayFix.h"
 #include "display/DiaphragmDof.h"
 #include "display/DisplayAndInputFix.h"
 #include "display/SmaaT2xFix.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/PathfindingFix.h"
+#include "frostbite/TerrainVtFix.h"
+#include "gameplay/EventSpawnerFix.h"
 #include "gameplay/IntroSkipFix.h"
 #include "gameplay/LoadingFix.h"
 #include "gameplay/SinglePlayerPauseFix.h"
@@ -29,7 +32,6 @@
 #include "photomode/PhotoMode.h"
 #include "photomode/PhotoModeCapture.h"
 #include "photomode/PhotoModeEffects.h"
-#include "photomode/PhotoModeLutLoader.h"
 #include "photomode/PhotoModeUI.h"
 #include "photomode/PhotoModeWorld.h"
 #include "ui/SettingsMenuMod.h"
@@ -37,9 +39,11 @@
 #include <windows.h>
 #include <MinHook.h>
 
+#include <array>
 #include <atomic>
 #include <cwchar>
 #include <filesystem>
+#include <iterator>
 #include <string>
 
 namespace ru::loader {
@@ -85,6 +89,198 @@ const char* GetBuildTargetName() {
     return "RivalsUnleashed";
 #endif
 }
+
+struct SubsystemDesc {
+    const char* name;
+    bool (*isEnabled)(const Config&) noexcept;
+    void (*init)(const Config&);
+    void (*shutdown)();
+};
+
+constexpr SubsystemDesc kSubsystems[] = {
+    {
+        "HangDebugger",
+        nullptr,
+        [](const Config&) { diag::InstallHangDebugger(); },
+        []() { diag::ShutdownHangDebugger(); },
+    },
+    {
+        "PathfindingFix",
+        nullptr,
+        [](const Config&) { pathfinding::InstallPathfindingFix(); },
+        []() { pathfinding::ShutdownPathfindingFix(); },
+    },
+    {
+        "EngineSettings",
+        nullptr,
+        [](const Config&) { engine::InstallSettingsManagerSync(); },
+        []() { engine::ShutdownEngineSettings(); },
+    },
+    {
+        "TerrainVtFix",
+        nullptr,
+        [](const Config&) { frostbite::InstallVisualTerrainHooks(); },
+        []() { frostbite::ShutdownVisualTerrainHooks(); },
+    },
+    {
+        "EventSpawnerFix",
+        nullptr,
+        [](const Config&) { gameplay::InstallEventSpawnerFix(); },
+        []() { gameplay::ShutdownEventSpawnerFix(); },
+    },
+    {
+        "BlueprintPatcher",
+        nullptr,
+        [](const Config&) { fb_patch::InstallBlueprintPatcher(); },
+        nullptr,
+    },
+    {
+        "SettingsMenuMod",
+        nullptr,
+        [](const Config&) { ui::InstallSettingsMenuMod(); },
+        nullptr,
+    },
+    {
+        "IntroSkipFix",
+        nullptr,
+        [](const Config& cfg) { gameplay::InstallIntroSkipFixes(cfg.skipIntro, cfg.skippableIntro); },
+        nullptr,
+    },
+    {
+        "StartupPopupBypass",
+        nullptr,
+        [](const Config&) { gameplay::InstallStartupPopupBypassHook(); },
+        []() { gameplay::ShutdownStartupPopupBypassHook(); },
+    },
+    {
+        "SinglePlayerPauseFix",
+        nullptr,
+        [](const Config&) { gameplay::InstallSinglePlayerPauseFix(); },
+        []() { gameplay::ShutdownSinglePlayerPauseFix(); },
+    },
+    {
+        "LoadingFix",
+        nullptr,
+        [](const Config& cfg) { gameplay::InstallLoadingFixes(cfg.fastLoading); },
+        []() { gameplay::ShutdownLoadingFixes(); },
+    },
+    {
+        "ImpulseTriggerFix",
+        nullptr,
+        [](const Config& cfg) { input::InstallImpulseTriggerSupport(cfg.enableImpulseTriggers); },
+        []() { input::ShutdownImpulseTriggerSupport(true); },
+    },
+    {
+        "VehicleInterpolation",
+        [](const Config& cfg) noexcept { return cfg.enableVehicleAndCamera; },
+        [](const Config&) { interp::ApplyVehicleInterpolation(); },
+        nullptr,
+    },
+    {
+        "WheelAndFxInterpolation",
+        [](const Config& cfg) noexcept { return cfg.enableVehicleAndCamera; },
+        [](const Config&) { interp::ApplyWheelAndFxInterpolation(); },
+        nullptr,
+    },
+    {
+        "CameraInterpolation",
+        nullptr,
+        [](const Config&) { interp::ApplyCameraInterpolation(); },
+        nullptr,
+    },
+    {
+        "DriverAndAeroInterpolation",
+        [](const Config& cfg) noexcept { return cfg.enableVehicleAndCamera || cfg.fixDriverAnimation; },
+        [](const Config&) { interp::ApplyDriverAndAeroInterpolation(); },
+        nullptr,
+    },
+    {
+        "HelicopterInterpolation",
+        [](const Config& cfg) noexcept { return cfg.enableHelicoptersAndProjectiles; },
+        [](const Config&) { interp::ApplyHelicopterInterpolation(); },
+        []() { interp::ShutdownHelicopterInterpolation(); },
+    },
+    {
+        "UIAndWorldInterpolation",
+        [](const Config& cfg) noexcept { return cfg.enableVehicleAndCamera || cfg.enableUIAndHud; },
+        [](const Config&) { interp::ApplyUIAndWorldInterpolation(); },
+        nullptr,
+    },
+    {
+        "WeaponInterpolation",
+        [](const Config& cfg) noexcept { return cfg.enableVehicleAndCamera || cfg.enableUIAndHud; },
+        [](const Config&) { interp::ApplyWeaponInterpolation(); },
+        nullptr,
+    },
+    {
+        "GinsuAudioFix",
+        [](const Config& cfg) noexcept { return cfg.fixEngineAudio; },
+        [](const Config&) { audio::ApplyGinsuAudioFixes(); },
+        []() { audio::ShutdownGinsuAudioFixes(); },
+    },
+    {
+        "HeadphoneBinauralFix",
+        [](const Config& cfg) noexcept { return cfg.fixHeadphoneBinaural; },
+        [](const Config&) { audio::InstallHeadphoneBinauralFix(); },
+        []() { audio::ShutdownHeadphoneBinauralFix(); },
+    },
+    {
+        "ArOverlayFix",
+        nullptr,
+        [](const Config&) { display::InstallArOverlayFix(); },
+        []() { display::ShutdownArOverlayFix(); },
+    },
+    {
+        "SmaaT2xFix",
+        nullptr,
+        [](const Config&) { display::InstallSmaaT2xFix(); },
+        []() { display::ShutdownSmaaT2xFix(); },
+    },
+    {
+        "DiaphragmDof",
+        nullptr,
+        [](const Config&) { display::InstallDiaphragmDof(); },
+        []() { display::ShutdownDiaphragmDof(); },
+    },
+    {
+        "DisplayAndInputFix",
+        nullptr,
+        [](const Config&) { display::InstallDisplayAndInputHooks(); },
+        []() { display::ShutdownDisplayAndInputHooks(); },
+    },
+    {
+        "PhotoModeEffects",
+        nullptr,
+        [](const Config&) { photomode::InstallPhotoModeEffects(); },
+        []() { photomode::ShutdownPhotoModeEffects(); },
+    },
+    {
+        "PhotoModeWorld",
+        nullptr,
+        [](const Config&) { photomode::InstallPhotoModeWorld(); },
+        []() { photomode::ShutdownPhotoModeWorld(); },
+    },
+    {
+        "PhotoModeUI",
+        nullptr,
+        [](const Config&) { photomode::InstallPhotoModeUI(); },
+        []() { photomode::ShutdownPhotoModeUI(); },
+    },
+    {
+        "PhotoMode",
+        nullptr,
+        [](const Config&) { photomode::InstallPhotoMode(); },
+        []() { photomode::ShutdownPhotoMode(); },
+    },
+    {
+        "PhotoModeCapture",
+        nullptr,
+        [](const Config&) { photomode::InstallPhotoModeCapture(); },
+        []() { photomode::ShutdownPhotoModeCapture(); },
+    },
+};
+
+std::array<std::atomic<bool>, std::size(kSubsystems)> g_subsystemInitialized{};
 
 void InitializeAllSubsystems() {
     // Pin our module for the lifetime of the process so COM CoFreeUnusedLibraries or
@@ -132,54 +328,14 @@ void InitializeAllSubsystems() {
         cfg.singlePlayerPause ? 1 : 0,
         cfg.hangWatchdog ? 1 : 0);
 
-    diag::InstallHangDebugger();
-    display::InstallDisplayAndInputHooks();
-    display::InstallSmaaT2xFix();
-    display::InstallDiaphragmDof();
-    engine::InstallSettingsManagerSync();
-    fb_patch::InstallBlueprintPatcher();
-    ui::InstallSettingsMenuMod();
-    pathfinding::InstallPathfindingFix();
-    gameplay::InstallIntroSkipFixes(cfg.skipIntro, cfg.skippableIntro);
-    gameplay::InstallSinglePlayerPauseFix();
-    gameplay::InstallLoadingFixes(cfg.fastLoading);
-    input::InstallImpulseTriggerSupport(cfg.enableImpulseTriggers);
-
-    if (cfg.enableVehicleAndCamera) {
-        interp::ApplyVehicleInterpolation();
-        interp::ApplyWheelAndFxInterpolation();
+    for (size_t i = 0; i < std::size(kSubsystems); ++i) {
+        const SubsystemDesc& desc = kSubsystems[i];
+        if (desc.isEnabled != nullptr && !desc.isEnabled(cfg)) {
+            continue;
+        }
+        g_subsystemInitialized[i].store(true, std::memory_order_release);
+        desc.init(cfg);
     }
-
-    // Always invoke ApplyCameraInterpolation so the Hideout camera reset fix is armed
-    // even when EnableVehicleAndCamera=0 (camera interpolation itself checks the flag).
-    interp::ApplyCameraInterpolation();
-
-    if (cfg.enableVehicleAndCamera || cfg.fixDriverAnimation) {
-        interp::ApplyDriverAndAeroInterpolation();
-    }
-
-    if (cfg.enableHelicoptersAndProjectiles) {
-        interp::ApplyHelicopterInterpolation();
-    }
-
-    if (cfg.enableVehicleAndCamera || cfg.enableUIAndHud) {
-        interp::ApplyUIAndWorldInterpolation();
-        interp::ApplyWeaponInterpolation();
-    }
-
-    if (cfg.fixEngineAudio) {
-        audio::ApplyGinsuAudioFixes();
-    }
-
-    if (cfg.fixHeadphoneBinaural) {
-        audio::InstallHeadphoneBinauralFix();
-    }
-
-    photomode::InstallPhotoModeCapture();
-    photomode::InstallPhotoModeEffects();
-    photomode::InstallPhotoModeWorld();
-    photomode::InstallPhotoModeUI();
-    photomode::InstallPhotoMode();
 
     log::Info("All enabled Rivals-Unleashed subsystems initialized.");
 }
@@ -245,24 +401,13 @@ void OnProcessDetach(LPVOID lpvReserved) {
         return;
     }
 
-    photomode::ShutdownPhotoModeCapture();
-    photomode::ShutdownPhotoMode();
-    photomode::ShutdownPhotoModeUI();
-    photomode::ShutdownPhotoModeWorld();
-    photomode::ShutdownPhotoModeEffects();
-    photomode::ShutdownShippedLuts();
-    display::ShutdownDisplayAndInputHooks();
-    input::ShutdownImpulseTriggerSupport(true);
-    audio::ShutdownGinsuAudioFixes();
-    interp::ShutdownHelicopterInterpolation();
-    audio::ShutdownHeadphoneBinauralFix();
-    display::ShutdownDiaphragmDof();
-    display::ShutdownSmaaT2xFix();
-    gameplay::ShutdownSinglePlayerPauseFix();
-    gameplay::ShutdownLoadingFixes();
-    engine::ShutdownEngineSettings();
-    pathfinding::ShutdownPathfindingFix();
-    diag::ShutdownHangDebugger();
+    for (size_t idx = std::size(kSubsystems); idx > 0; --idx) {
+        const size_t i = idx - 1u;
+        if (g_subsystemInitialized[i].exchange(false, std::memory_order_acq_rel) &&
+            kSubsystems[i].shutdown != nullptr) {
+            kSubsystems[i].shutdown();
+        }
+    }
 
     if (g_minHookInitialized.exchange(false, std::memory_order_acq_rel)) {
         MH_Uninitialize();
