@@ -10,6 +10,7 @@
 #include "frostbite/Types.h"
 #include "photomode/PhotoModeCapture.h"
 #include "photomode/PhotoModeLutLoader.h"
+#include "photomode/PhotoModeWorld.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -1137,6 +1138,11 @@ void __fastcall Hook_Vem_UpdateStates(void* vem) {
     ActiveHookCallGuard guard(g_activeHookCalls);
 
     g_hookVemUpdateStates->fastcall<void>(vem);
+
+    // Apply Photo Mode World live GPU wetness (ShaderParams + PlanarReflectionState) via single shared VEM hook.
+    if (vem != nullptr) {
+        OnVemUpdateStatesPostHook(vem);
+    }
 
     // Ensure the lossless game-wide SpriteDof 3-layer pyramid fix (MinR1=14, MinR2=28)
     // stays active even outside Photo Mode (e.g., hideout/garage exit cutscenes & level reloads).

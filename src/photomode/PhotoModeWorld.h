@@ -11,11 +11,12 @@ struct PhotoModeWorldState {
     bool  overrideTod = false;
     float todHours    = 12.0f; // 0.0f..24.0f hours
 
-    // Weather & Wet Roads (WeatherGlobalEntity + WeatherQueryEntityUpdater + EffectEntity Stage 3 + ClientFxComponent)
+    // Weather & Wet Roads (WeatherGlobalEntity + WeatherQueryEntityUpdater + EffectEntity Stage 3
+    // + ClientFxComponent + VisualEnvironmentManager::updateStates ShaderParams & PlanarReflectionState)
     bool  overrideWeather = false;
     float rain            = 0.0f; // 0.0f..1.0f
     float snow            = 0.0f; // 0.0f..1.0f
-    float wetness         = 0.0f; // 0.0f..1.0f (road wetness/puddles update instantaneously while paused)
+    float wetness         = 0.0f; // 0.0f..1.0f (live GPU ShaderParams + PlanarReflection + WeatherGlobalEntity, pause-safe)
 
     // Driver visibility toggle (ClientStaticModelEntity::m_hidden + SpatialEntity::setRenderable)
     bool showDriver = true;
@@ -41,8 +42,13 @@ bool IsPlayerVehicleCop() noexcept;
 
 // Installs native world/vehicle staging hooks (ClientTimeOfDayEntity::update/blendVE,
 // WeatherGlobalEntity::onPropertyChanged, ClientAnimatedDriverComponent::onPostPhysicsUpdateSync,
-// ClientRaceLightComponent::onPostPhysicsUpdateSync).
+// ClientRaceLightComponent::onPostPhysicsUpdateSync). Live GPU wetness/PlanarReflection updates
+// run via OnVemUpdateStatesPostHook invoked from PhotoModeEffects' single hook on 0x1406F3F60.
 void InstallPhotoModeWorld() noexcept;
+
+// Post-hook callback invoked from PhotoModeEffects::Hook_Vem_UpdateStates (0x1406F3F60)
+// right after vanilla VisualEnvironmentManager::updateStates populates vem + 0x1150.
+void OnVemUpdateStatesPostHook(void* vem) noexcept;
 
 // Restores any active Photo Mode world/vehicle overrides and tears down hooks cleanly.
 void ShutdownPhotoModeWorld() noexcept;

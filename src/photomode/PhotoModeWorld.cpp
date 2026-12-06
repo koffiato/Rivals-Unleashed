@@ -166,6 +166,29 @@ constexpr size_t kOffWeatherPropRain           = 0x050ULL; // CacheData*
 constexpr size_t kOffWeatherPropSnow           = 0x058ULL; // CacheData*
 constexpr size_t kOffWeatherPropWetness        = 0x060ULL; // CacheData*
 
+// VisualEnvironmentManager::m_activeState (vem + 0x1150) & GPU Wetness / PlanarReflection offsets
+// (100% verified in VisualEnvironmentManager::updateStates 0x1406F3F60, PlanarReflectionState::blend
+//  0x141332DD0, WorldRenderer::setupViewShaderParams 0x1406F20C0..0x1406F2647, and renderPlanarReflection 0x1406DC5E0):
+constexpr size_t   kOffVemActiveState               = 0x1150ULL; // VisualEnvironmentState inside VEM
+constexpr size_t   kOffVeOutdoorSunColor            = 0x0000ULL; // Vec4 (OutdoorLightState::SunColor)
+constexpr size_t   kOffVeOutdoorSkyColor            = 0x0010ULL; // Vec4 (OutdoorLightState::SkyColor)
+constexpr size_t   kOffVeOutdoorGroundColor         = 0x0020ULL; // Vec4 (OutdoorLightState::GroundColor)
+constexpr size_t   kOffVeShaderParams               = 0x09A0ULL; // ShaderParamsEntry[16], stride 0x30 (ends at 0xCA0)
+constexpr size_t   kVeShaderParamStride             = 0x0030ULL; // +0x00 Vec4 Value, +0x18 const char* ParameterName
+constexpr size_t   kOffVeShaderParamName            = 0x0018ULL; // const char* (hashed via djb2_ci @ 0x1405A9230)
+constexpr size_t   kOffVeShaderParamCount           = 0x0EF8ULL; // uint32_t count (0..16)
+constexpr uint32_t kMaxVeShaderParams               = 16U;
+constexpr size_t   kOffVePlanarReflection           = 0x0CA0ULL; // PlanarReflectionState (0x58 bytes)
+constexpr size_t   kOffPlanarKeyColor               = 0x0000ULL; // Vec4 KeyColorReflection
+constexpr size_t   kOffPlanarSkyColor               = 0x0010ULL; // Vec4 SkyColorReflection
+constexpr size_t   kOffPlanarGroundColor            = 0x0020ULL; // Vec4 GroundColorReflection
+constexpr size_t   kOffPlanarVertDev                = 0x0044ULL; // float VerticalDeviation
+constexpr size_t   kOffPlanarHorizDev               = 0x004CULL; // float HorizontalDeviation
+constexpr size_t   kOffPlanarEnable                 = 0x0050ULL; // uint8 Enable
+constexpr size_t   kOffPlanarTerrainEnable          = 0x0051ULL; // uint8 TerrainReflectionsEnable
+constexpr size_t   kOffPlanarSkyEnable              = 0x0052ULL; // uint8 SkyRenderEnable
+constexpr size_t   kOffPlanarOverrideOutdoorColors  = 0x0053ULL; // uint8 OverideOutdoorLightColors
+
 // Driver / SpatialEntity visibility offsets (verified in world_cam_re.md §8):
 constexpr size_t   kOffDriverWeakEntitySlot      = 0x238ULL; // WeakPtr<Entity> slot ptr (ClientAnimatedDriverComponent)
 constexpr size_t   kOffEntityFlags               = 0x018ULL; // uint32 Entity::m_flags (bit 18 = 0x40000 SpatialEntity::Flag_Renderable)
@@ -285,8 +308,13 @@ size_t                 g_todRepairNextEvict = 0;
 SRWLOCK                g_todRestoreLock = SRWLOCK_INIT;
 TodRestoreSlot         g_todRestoreSlots[kMaxTrackedTodEntities]{};
 std::atomic<bool>      g_weatherOverrideActive{false};
+std::atomic<float>     g_weatherTargetRain{0.0f};
+std::atomic<float>     g_weatherTargetWetness{0.0f};
+std::atomic<int>       g_wetPlanarClearFrames{0};
+std::atomic<float>     g_lastVanillaVeWetness{0.0f};
 std::atomic<bool>  g_loggedDriverHideOnce{false};
 std::atomic<bool>  g_loggedWeatherApplyOnce{false};
+std::atomic<bool>  g_loggedWetVeApplyOnce{false};
 std::atomic<bool>  g_loggedTodApplyOnce{false};
 
 // Protected by g_worldLock:
@@ -476,6 +504,7 @@ int CollectWeatherGlobalEntitiesSeh(uint8_t* outList[16]) noexcept {
     return count;
 }
 
+
 void* FindComponentByVtableSeh(void* entity, uintptr_t expectedVtable) noexcept {
     if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(entity))) {
         return nullptr;
@@ -545,6 +574,7 @@ int CollectRaceVehiclesSeh(void* outCars[64]) noexcept {
     }
     return count;
 }
+
 
 // ============================================================================
 // Time of Day SEH Helpers (NaN-Safe Blend + Zero-Flicker Keyframe Manager)
@@ -739,6 +769,7 @@ int CollectTodEntitiesSeh(uintptr_t outAddrs[kMaxTrackedTodEntities]) noexcept {
     }
     return count;
 }
+
 
 void ResetAllTodRepairMasks() noexcept {
     AcquireSRWLockExclusive(&g_todRepairLock);
@@ -1074,6 +1105,234 @@ int WriteAndPumpAllWeatherSeh(float rain, float snow, float wetness, float curre
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
     return count;
+}
+
+
+// ============================================================================
+// Live GPU Wetness & Planar Reflection Override (VisualEnvironmentState)
+// ============================================================================
+
+struct WetVeDiagStats {
+    uint32_t shaderParamCountBefore = 0;
+    uint32_t shaderParamCountAfter  = 0;
+    uint32_t upsertedCount          = 0;
+    uint8_t  planarEnableBefore     = 0;
+    uint8_t  planarEnableAfter      = 0;
+    uint8_t  planarSkyAfter         = 0;
+    uint8_t  planarOverrideAfter    = 0;
+    float    reflScale              = 0.0f;
+    float    wetness                = 0.0f;
+    float    carRainIntensity       = 0.0f;
+};
+
+bool AsciiEqualsIgnoreCase(const char* a, const char* b) noexcept {
+    if (a == nullptr || b == nullptr) {
+        return false;
+    }
+    for (size_t i = 0; i < 64; ++i) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca >= 'A' && ca <= 'Z') {
+            ca = static_cast<char>(ca + ('a' - 'A'));
+        }
+        if (cb >= 'A' && cb <= 'Z') {
+            cb = static_cast<char>(cb + ('a' - 'A'));
+        }
+        if (ca != cb) {
+            return false;
+        }
+        if (ca == '\0') {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool UpsertVeShaderParamUnchecked(uint8_t* veState, const char* paramName, float value) noexcept {
+    uint32_t count = *reinterpret_cast<const uint32_t*>(veState + kOffVeShaderParamCount);
+    if (count > kMaxVeShaderParams) {
+        return false;
+    }
+    const float vec[4] = { value, value, value, value };
+    uint8_t* base = veState + kOffVeShaderParams;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t* entry = base + static_cast<size_t>(i) * kVeShaderParamStride;
+        const char* existingName = *reinterpret_cast<const char* const*>(entry + kOffVeShaderParamName);
+        if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(existingName)) &&
+            AsciiEqualsIgnoreCase(existingName, paramName)) {
+            std::memcpy(entry, vec, sizeof(vec));
+            return true;
+        }
+    }
+    if (count >= kMaxVeShaderParams) {
+        return false;
+    }
+    uint8_t* dst = base + static_cast<size_t>(count) * kVeShaderParamStride;
+    std::memset(dst, 0, kVeShaderParamStride);
+    std::memcpy(dst, vec, sizeof(vec));
+    *reinterpret_cast<const char**>(dst + kOffVeShaderParamName) = paramName;
+    *reinterpret_cast<uint32_t*>(veState + kOffVeShaderParamCount) = count + 1U;
+    return true;
+}
+
+float ReadVanillaVeWetnessUnchecked(const uint8_t* veState) noexcept {
+    const uint32_t count = *reinterpret_cast<const uint32_t*>(veState + kOffVeShaderParamCount);
+    if (count > kMaxVeShaderParams) {
+        return 0.0f;
+    }
+    float bestWet = 0.0f;
+    const uint8_t* base = veState + kOffVeShaderParams;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint8_t* entry = base + static_cast<size_t>(i) * kVeShaderParamStride;
+        const char* name = *reinterpret_cast<const char* const*>(entry + kOffVeShaderParamName);
+        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(name))) {
+            continue;
+        }
+        if (AsciiEqualsIgnoreCase(name, "WetCarAmount") ||
+            AsciiEqualsIgnoreCase(name, "WetTerrainAmount") ||
+            AsciiEqualsIgnoreCase(name, "Wetness")) {
+            float v = 0.0f;
+            std::memcpy(&v, entry, sizeof(float));
+            if (std::isfinite(v) && v > bestWet) {
+                bestWet = v;
+            }
+        }
+    }
+    return (std::clamp)(bestWet, 0.0f, 1.0f);
+}
+
+// SEH leaf helper called immediately after VisualEnvironmentManager::updateStates (0x1406F3F60).
+// Injects live GPU ShaderParams ("Wetness", "RaindropMask", "WetCarAmount", "rainIntensity",
+// "WetTerrainAmount") into VisualEnvironmentState::m_shaderParams (+0x9A0/+0xEF8) and modulates
+// VisualEnvironmentState::m_planarReflection (+0xCA0) before WorldRenderer copies VEState into RenderView.
+bool ApplyWetnessToVeStateSeh(
+    uint8_t* vem,
+    bool overrideActive,
+    float targetWetness,
+    float targetRain,
+    int* ioClearFrames,
+    float* outVanillaWetness,
+    WetVeDiagStats* outDiag) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(vem))) {
+        return false;
+    }
+    __try {
+        uint8_t* veState = vem + kOffVemActiveState;
+        const uint32_t countBefore = *reinterpret_cast<const uint32_t*>(veState + kOffVeShaderParamCount);
+        if (countBefore > kMaxVeShaderParams) {
+            return false;
+        }
+
+        if (!overrideActive) {
+            if (outVanillaWetness != nullptr) {
+                *outVanillaWetness = ReadVanillaVeWetnessUnchecked(veState);
+            }
+            return false;
+        }
+
+        const float w = (std::clamp)(std::isfinite(targetWetness) ? targetWetness : 0.0f, 0.0f, 1.0f);
+        const float r = (std::clamp)(std::isfinite(targetRain) ? targetRain : 0.0f, 0.0f, 1.0f);
+        // Car paint/glass shaders compute (external_WetCarAmount.x * external_rainIntensity).
+        // Road seam/slick/puddle decals read external_Wetness / external_wetness (same djb2_ci hash 0x73E3F188)
+        // and external_RaindropMask (0xF9053B0C).
+        const float carRainInt   = (w > 0.001f) ? (std::max)(r, w) : 0.0f;
+        const float raindropMask = (w > 0.001f) ? (std::max)(r, w * 0.65f) : 0.0f;
+
+        // Static string literals reside in our DLL's read-only .rdata and are hashed (not freed/retained)
+        // by WorldRenderer::setupViewShaderParams (0x1406F258A -> 0x1405A9230).
+        static constexpr const char kParamWetness[]          = "Wetness";
+        static constexpr const char kParamRaindropMask[]     = "RaindropMask";
+        static constexpr const char kParamWetCarAmount[]     = "WetCarAmount";
+        static constexpr const char kParamRainIntensity[]    = "rainIntensity";
+        static constexpr const char kParamWetTerrainAmount[] = "WetTerrainAmount";
+
+        uint32_t upserted = 0;
+        if (UpsertVeShaderParamUnchecked(veState, kParamWetness, w))                 ++upserted;
+        if (UpsertVeShaderParamUnchecked(veState, kParamRaindropMask, raindropMask)) ++upserted;
+        if (UpsertVeShaderParamUnchecked(veState, kParamWetCarAmount, w))            ++upserted;
+        if (UpsertVeShaderParamUnchecked(veState, kParamRainIntensity, carRainInt))  ++upserted;
+        if (UpsertVeShaderParamUnchecked(veState, kParamWetTerrainAmount, w))        ++upserted;
+
+        // Modulate VisualEnvironmentState::m_planarReflection (+0xCA0) which drives
+        // texture_planarReflectionNoBlur/VBlur/HBlur (t8/t9/t10) on all 2,392 wetroad_driveablesurface_* meshes.
+        uint8_t* planar = veState + kOffVePlanarReflection;
+        const uint8_t enableBefore = planar[kOffPlanarEnable];
+        float reflScale = 0.0f;
+
+        if (w <= 0.001f) {
+            // Run 2 black-clear frames so WorldRenderer::renderPlanarReflection (0x1406DC619) clears
+            // NoBlur/VBlur/HBlur to (0,0,0,0), then disable planar reflection pass cleanly.
+            const float zeroVec[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            std::memcpy(planar + kOffPlanarKeyColor,    zeroVec, sizeof(zeroVec));
+            std::memcpy(planar + kOffPlanarSkyColor,    zeroVec, sizeof(zeroVec));
+            std::memcpy(planar + kOffPlanarGroundColor, zeroVec, sizeof(zeroVec));
+            planar[kOffPlanarTerrainEnable]         = 0U;
+            planar[kOffPlanarSkyEnable]             = 0U;
+            planar[kOffPlanarOverrideOutdoorColors] = 1U;
+            if (ioClearFrames != nullptr && *ioClearFrames > 0) {
+                --(*ioClearFrames);
+                planar[kOffPlanarEnable] = 1U;
+            } else {
+                planar[kOffPlanarEnable] = 0U;
+            }
+        } else {
+            // Compute base reflection colors using the exact same fallback as WorldRenderer (0x1406CFC43..0x1406CFC87):
+            // if vanilla OverideOutdoorLightColors is set, use PlanarReflection colors; otherwise OutdoorLight colors.
+            const uint8_t* colorSrc = (planar[kOffPlanarOverrideOutdoorColors] != 0U)
+                ? planar
+                : veState;
+            float keyCol[4]{}, skyCol[4]{}, gndCol[4]{};
+            std::memcpy(keyCol, colorSrc + kOffVeOutdoorSunColor,    sizeof(keyCol));
+            std::memcpy(skyCol, colorSrc + kOffVeOutdoorSkyColor,    sizeof(skyCol));
+            std::memcpy(gndCol, colorSrc + kOffVeOutdoorGroundColor, sizeof(gndCol));
+
+            // Smooth non-linear ramp from subtle damp reflection to rich 1.25x mirror puddles at 100%.
+            reflScale = w * (0.35f + 0.90f * w);
+            for (int c = 0; c < 3; ++c) {
+                keyCol[c] = std::isfinite(keyCol[c]) ? (keyCol[c] * reflScale) : 0.0f;
+                skyCol[c] = std::isfinite(skyCol[c]) ? (skyCol[c] * reflScale) : 0.0f;
+                gndCol[c] = std::isfinite(gndCol[c]) ? (gndCol[c] * reflScale) : 0.0f;
+            }
+            std::memcpy(planar + kOffPlanarKeyColor,    keyCol, sizeof(keyCol));
+            std::memcpy(planar + kOffPlanarSkyColor,    skyCol, sizeof(skyCol));
+            std::memcpy(planar + kOffPlanarGroundColor, gndCol, sizeof(gndCol));
+
+            // Slightly softer reflection blur when damp, crisper mirror reflection at full wetness.
+            float vDev = 0.0f, hDev = 0.0f;
+            std::memcpy(&vDev, planar + kOffPlanarVertDev,  sizeof(float));
+            std::memcpy(&hDev, planar + kOffPlanarHorizDev, sizeof(float));
+            const float blurMult = 1.50f - 0.65f * w; // 1.50 (damp) -> 0.85 (mirror wet)
+            if (std::isfinite(vDev) && vDev > 0.0f) {
+                vDev = (std::clamp)(vDev * blurMult, 0.25f, 32.0f);
+                std::memcpy(planar + kOffPlanarVertDev, &vDev, sizeof(float));
+            }
+            if (std::isfinite(hDev) && hDev > 0.0f) {
+                hDev = (std::clamp)(hDev * blurMult, 0.25f, 32.0f);
+                std::memcpy(planar + kOffPlanarHorizDev, &hDev, sizeof(float));
+            }
+
+            planar[kOffPlanarEnable]                = 1U;
+            planar[kOffPlanarTerrainEnable]         = 1U;
+            planar[kOffPlanarSkyEnable]             = (w >= 0.15f) ? 1U : 0U;
+            planar[kOffPlanarOverrideOutdoorColors] = 1U;
+        }
+
+        if (outDiag != nullptr) {
+            outDiag->shaderParamCountBefore = countBefore;
+            outDiag->shaderParamCountAfter  = *reinterpret_cast<const uint32_t*>(veState + kOffVeShaderParamCount);
+            outDiag->upsertedCount          = upserted;
+            outDiag->planarEnableBefore     = enableBefore;
+            outDiag->planarEnableAfter      = planar[kOffPlanarEnable];
+            outDiag->planarSkyAfter         = planar[kOffPlanarSkyEnable];
+            outDiag->planarOverrideAfter    = planar[kOffPlanarOverrideOutdoorColors];
+            outDiag->reflScale              = reflScale;
+            outDiag->wetness                = w;
+            outDiag->carRainIntensity       = carRainInt;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
 }
 
 // ============================================================================
@@ -1918,10 +2177,20 @@ bool TryReadCurrentTimeOfDayHours(float& outHours) noexcept {
 
 bool TryReadCurrentWeather(float& outRain, float& outSnow, float& outWetness) noexcept {
     uint8_t* list[16]{};
-    if (CollectWeatherGlobalEntitiesSeh(list) <= 0) {
-        return false;
+    const bool hasEntity = (CollectWeatherGlobalEntitiesSeh(list) > 0) &&
+                           ReadWeatherSeh(list[0], &outRain, &outSnow, &outWetness);
+    if (!hasEntity) {
+        outRain = 0.0f;
+        outSnow = 0.0f;
+        outWetness = 0.0f;
     }
-    return ReadWeatherSeh(list[0], &outRain, &outSnow, &outWetness);
+    // In vanilla NFS Rivals, WeatherGlobalEntity::m_wetness (+0x48) is often 0.0 even on wet
+    // Forest/Mountain regions where VisualEnvironment ShaderParams (WetCarAmount/WetTerrainAmount) are 1.0.
+    const float liveVeWet = g_lastVanillaVeWetness.load(std::memory_order_acquire);
+    if (std::isfinite(liveVeWet) && liveVeWet > outWetness) {
+        outWetness = (std::clamp)(liveVeWet, 0.0f, 1.0f);
+    }
+    return hasEntity || (liveVeWet > 0.0f);
 }
 
 bool IsPlayerVehicleCop() noexcept {
@@ -1981,6 +2250,53 @@ void InstallPhotoModeWorld() noexcept {
                   okDriver ? 1 : 0, okLight ? 1 : 0);
 }
 
+void OnVemUpdateStatesPostHook(void* vem) noexcept {
+    if (!g_worldHooksInstalled.load(std::memory_order_acquire) || vem == nullptr) {
+        return;
+    }
+    WorldHookCallGuard guard(g_worldActiveHookCalls);
+
+    const bool overrideActive =
+        g_worldActive.load(std::memory_order_acquire) &&
+        g_weatherOverrideActive.load(std::memory_order_acquire);
+
+    float vanillaWet = 0.0f;
+    WetVeDiagStats diag{};
+    int clearFrames = g_wetPlanarClearFrames.load(std::memory_order_acquire);
+    const int clearFramesBefore = clearFrames;
+
+    const bool applied = ApplyWetnessToVeStateSeh(
+        static_cast<uint8_t*>(vem),
+        overrideActive,
+        g_weatherTargetWetness.load(std::memory_order_acquire),
+        g_weatherTargetRain.load(std::memory_order_acquire),
+        &clearFrames,
+        &vanillaWet,
+        &diag);
+
+    if (!overrideActive) {
+        g_lastVanillaVeWetness.store(vanillaWet, std::memory_order_release);
+    } else if (applied) {
+        if (clearFrames != clearFramesBefore) {
+            g_wetPlanarClearFrames.store(clearFrames, std::memory_order_release);
+        }
+        if (!g_loggedWetVeApplyOnce.exchange(true, std::memory_order_acq_rel)) {
+            ru::log::Info(
+                "PhotoModeWorld: Live GPU Wetness active (VEM ShaderParams %u->%u [upserted=%u: Wetness/RaindropMask/WetCarAmount/rainIntensity/WetTerrainAmount], wet=%.2f, carRain=%.2f, planarEn=%u->%u, sky=%u, ovrCol=%u, reflScale=%.2f).",
+                diag.shaderParamCountBefore,
+                diag.shaderParamCountAfter,
+                diag.upsertedCount,
+                static_cast<double>(diag.wetness),
+                static_cast<double>(diag.carRainIntensity),
+                static_cast<unsigned>(diag.planarEnableBefore),
+                static_cast<unsigned>(diag.planarEnableAfter),
+                static_cast<unsigned>(diag.planarSkyAfter),
+                static_cast<unsigned>(diag.planarOverrideAfter),
+                static_cast<double>(diag.reflScale));
+        }
+    }
+}
+
 void ShutdownPhotoModeWorld() noexcept {
     if (g_worldActive.load(std::memory_order_acquire)) {
         OnPhotoModeExitWorld();
@@ -1989,6 +2305,8 @@ void ShutdownPhotoModeWorld() noexcept {
     CancelTodRestore();
     ResetAllTodRepairMasks();
     g_weatherOverrideActive.store(false, std::memory_order_release);
+    g_wetPlanarClearFrames.store(0, std::memory_order_release);
+    MarkVemDirtySeh();
 
     if (!g_worldHooksInstalled.exchange(false, std::memory_order_acq_rel)) {
         return;
@@ -2073,11 +2391,13 @@ void OnPhotoModeEnterWorld() noexcept {
 
     g_todOverrideActive.store(false, std::memory_order_release);
     g_weatherOverrideActive.store(false, std::memory_order_release);
+    g_wetPlanarClearFrames.store(0, std::memory_order_release);
     g_showDriverDesired.store(true, std::memory_order_release);
     g_anyLightOverrideActive.store(false, std::memory_order_release);
     g_stagedLightCompAddr.store(g_lightSnap.valid ? g_lightSnap.lightCompAddr : 0ULL, std::memory_order_release);
     g_loggedDriverHideOnce.store(false, std::memory_order_release);
     g_loggedWeatherApplyOnce.store(false, std::memory_order_release);
+    g_loggedWetVeApplyOnce.store(false, std::memory_order_release);
     g_loggedTodApplyOnce.store(false, std::memory_order_release);
     g_worldActive.store(true, std::memory_order_release);
 }
@@ -2088,6 +2408,7 @@ void OnPhotoModeExitWorld() noexcept {
     g_anyLightOverrideActive.store(false, std::memory_order_release);
     g_stagedLightCompAddr.store(0ULL, std::memory_order_release);
     g_weatherOverrideActive.store(false, std::memory_order_release);
+    g_wetPlanarClearFrames.store(0, std::memory_order_release);
 
     TodSnapshot     todCopy{};
     WeatherSnapshot weatherCopy{};
@@ -2154,13 +2475,15 @@ void OnPhotoModeExitWorld() noexcept {
         }
     }
 
-    // 4. Restore Weather & Wetness.
+    // 4. Restore Weather & Wetness (WeatherGlobalEntity + VEM ShaderParams/PlanarReflection).
     bool dirtyVem = false;
     const float restoreHour = todCopy.valid ? todCopy.currentTime : 12.0f;
     if (restoreWeather) {
-        if (WriteAndPumpAllWeatherSeh(weatherCopy.rain, weatherCopy.snow, weatherCopy.wetness, restoreHour) > 0) {
-            dirtyVem = true;
-        }
+        (void)WriteAndPumpAllWeatherSeh(weatherCopy.rain, weatherCopy.snow, weatherCopy.wetness, restoreHour);
+        dirtyVem = true;
+    } else if (g_loggedWetVeApplyOnce.load(std::memory_order_acquire)) {
+        // Ensure VEM recomputes vanilla ShaderParams/PlanarReflection even if WeatherGlobalEntity snapshot was absent.
+        dirtyVem = true;
     }
 
     // 5. Restore Time of Day cleanly via our zero-flicker keyframe controller!
@@ -2266,25 +2589,34 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
                     ReleaseSRWLockExclusive(&g_worldLock);
                 }
             }
+            const bool wasDry = hasPrev && prev.overrideWeather && (prev.wetness <= 0.001f);
+            const bool isDry  = (cWet <= 0.001f);
+            if (isDry && !wasDry) {
+                g_wetPlanarClearFrames.store(2, std::memory_order_release);
+            } else if (!isDry) {
+                g_wetPlanarClearFrames.store(0, std::memory_order_release);
+            }
+            g_weatherTargetRain.store(cRain, std::memory_order_release);
+            g_weatherTargetWetness.store(cWet, std::memory_order_release);
             g_weatherOverrideActive.store(true, std::memory_order_release);
             const int updated = WriteAndPumpAllWeatherSeh(cRain, cSnow, cWet, activeTod);
             AcquireSRWLockExclusive(&g_worldLock);
-            if (updated > 0) {
-                g_weatherWasOverridden = true;
-            }
+            g_weatherWasOverridden = true;
             ReleaseSRWLockExclusive(&g_worldLock);
-            if (updated > 0) {
-                needVemDirty = true;
-            }
+            needVemDirty = true;
             if (!g_loggedWeatherApplyOnce.exchange(true, std::memory_order_acq_rel)) {
-                ru::log::Info("PhotoModeWorld: Weather override applied (entities=%d, rain=%.2f, snow=%.2f, wet=%.2f).",
+                ru::log::Info("PhotoModeWorld: Weather override applied (entities=%d, rain=%.2f, snow=%.2f, wet=%.2f; VEM ShaderParams + PlanarReflection hooked).",
                               updated, static_cast<double>(cRain),
                               static_cast<double>(cSnow), static_cast<double>(cWet));
             }
         } else {
             g_weatherOverrideActive.store(false, std::memory_order_release);
-            if (weatherSnap.valid && weatherWasOverridden) {
-                (void)WriteAndPumpAllWeatherSeh(weatherSnap.rain, weatherSnap.snow, weatherSnap.wetness, activeTod);
+            g_wetPlanarClearFrames.store(0, std::memory_order_release);
+            g_loggedWetVeApplyOnce.store(false, std::memory_order_release);
+            if (weatherWasOverridden) {
+                if (weatherSnap.valid) {
+                    (void)WriteAndPumpAllWeatherSeh(weatherSnap.rain, weatherSnap.snow, weatherSnap.wetness, activeTod);
+                }
                 AcquireSRWLockExclusive(&g_worldLock);
                 g_weatherWasOverridden = false;
                 ReleaseSRWLockExclusive(&g_worldLock);
