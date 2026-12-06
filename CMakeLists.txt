@@ -52,6 +52,8 @@ add_library(ru_common STATIC
     src/core/Memory.cpp
     src/core/EngineSettings.cpp
     src/core/HangDebugger.cpp
+    src/core/HookTransaction.cpp
+    src/core/SehMemory.cpp
     src/frostbite/Math.cpp
     src/frostbite/BlueprintPatcher.cpp
     src/frostbite/PathfindingFix.cpp

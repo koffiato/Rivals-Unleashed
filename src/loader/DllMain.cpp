@@ -6,6 +6,7 @@
 #include "core/HangDebugger.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/SehMemory.h"
 
 #include "audio/GinsuAudioFix.h"
 #include "audio/HeadphoneBinauralFix.h"
@@ -268,6 +269,7 @@ void OnProcessDetach(LPVOID lpvReserved) {
     }
 
     if (g_isRivalsActive.exchange(false, std::memory_order_acq_rel)) {
+        ru::seh::DumpFaultSummary();
         log::Info("Rivals-Unleashed detaching cleanly.");
         log::Shutdown();
     }
