@@ -633,7 +633,7 @@ int ClampResolutionScaleStep(int rawScale) noexcept {
 void RebuildDisplayChoiceTablesLocked(int currentMaxFps, AntiAliasingMode currentAa, double primaryHz) noexcept {
     const double safeHz = (primaryHz >= 24.0 && primaryHz <= 1000.0) ? primaryHz : 60.0;
     const int nativeHz = std::max(30, static_cast<int>(std::lround(safeHz)));
-    const int native95Hz = std::max(30, static_cast<int>(std::lround(safeHz * 0.95)));
+    const int vrrCapHz = std::max(30, static_cast<int>(std::lround(safeHz - (safeHz * safeHz) / 3600.0)));
 
     struct CandidateFps {
         int hz;
@@ -643,7 +643,7 @@ void RebuildDisplayChoiceTablesLocked(int currentMaxFps, AntiAliasingMode curren
         {30, false},
         {60, false},
         {120, false},
-        {native95Hz, false},
+        {vrrCapHz, false},
         {nativeHz, true},
         {0, false},
     };
