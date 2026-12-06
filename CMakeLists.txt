@@ -83,6 +83,7 @@ add_library(ru_common STATIC
     src/photomode/PhotoModeEffects.cpp
     src/photomode/PhotoModeLutLoader.cpp
     src/photomode/PhotoModeUI.cpp
+    src/photomode/PhotoModeUiBuilder.cpp
     src/photomode/PhotoModeWorld.cpp
     src/ui/SettingsMenuBlueprints.cpp
     src/ui/SettingsMenuLoc.cpp
