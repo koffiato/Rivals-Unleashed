@@ -42,9 +42,6 @@ void ShutdownPhotoMode() noexcept;
 bool  IsPhotoModeActive() noexcept;
 State GetPhotoModeState() noexcept;
 
-// Enters Photo Mode from the Driving Pause Menu (bypasses the menu-closed hotkey gate).
-void EnterPhotoModeFromMenu() noexcept;
-
 // Cleanly exits Photo Mode, arms ReleaseLatch, and restores simulation/camera/effects/world/UI.
 void ExitPhotoMode() noexcept;
 

@@ -167,7 +167,6 @@ std::atomic<uint32_t>         g_activeHookCalls{0};
 
 std::atomic<uint8_t>          g_state{static_cast<uint8_t>(State::Inactive)};
 std::atomic<bool>             g_pendingEnter{false};
-std::atomic<bool>             g_pendingEnterFromMenu{false};
 std::atomic<bool>             g_pendingExit{false};
 std::atomic<bool>             g_pendingQuickSnapshot{false};
 
@@ -415,7 +414,7 @@ bool ReadSessionSafetySeh(SessionSafetySnapshot& out) noexcept {
     }
 }
 
-bool CanEnterPhotoMode(bool allowDrivingMenuOpen) noexcept {
+bool CanEnterPhotoMode() noexcept {
     if (!ru::Config::Get().enablePhotoMode) {
         return false;
     }
@@ -423,10 +422,7 @@ bool CanEnterPhotoMode(bool allowDrivingMenuOpen) noexcept {
     if (!ReadSessionSafetySeh(snap)) {
         return false;
     }
-    if (!snap.inGame || !snap.serverReady || !snap.hasPlayerCar || snap.inGarage) {
-        return false;
-    }
-    if (!allowDrivingMenuOpen && snap.drivingMenuOpen) {
+    if (!snap.inGame || !snap.serverReady || !snap.hasPlayerCar || snap.inGarage || snap.drivingMenuOpen) {
         return false;
     }
     return true;
@@ -1148,13 +1144,12 @@ void BuildPhotoModeUiViewModel(
 
 // Caller MUST hold g_lifecycleLock exclusively.
 void EnterPhotoModeLocked(
-    bool fromMenu,
     const fb::LinearTransform& initialTransform,
     float initialFovDeg) noexcept {
     if (g_state.load(std::memory_order_acquire) == static_cast<uint8_t>(State::Active)) {
         return;
     }
-    if (!CanEnterPhotoMode(fromMenu)) {
+    if (!CanEnterPhotoMode()) {
         return;
     }
 
@@ -1240,8 +1235,7 @@ void EnterPhotoModeLocked(
     }
 
     ru::log::Info(
-        "PhotoMode: Entered (fromMenu=%d, soloPauseEligible=%d, cop=%d, initialFov=%.1f, prime=%.0fmm, tod=%.2fh).",
-        fromMenu ? 1 : 0,
+        "PhotoMode: Entered (soloPauseEligible=%d, cop=%d, initialFov=%.1f, prime=%.0fmm, tod=%.2fh).",
         pauseEligible ? 1 : 0,
         g_isPlayerCop ? 1 : 0,
         initialFovDeg,
@@ -1386,7 +1380,7 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
 
     const bool trigDown = (raw.wButtons & trigMask) != 0u;
     const bool focused  = IsWindowFocusedSeh();
-    const bool canOpen  = focused && CanEnterPhotoMode(/*allowDrivingMenuOpen=*/false);
+    const bool canOpen  = focused && CanEnterPhotoMode();
     const ULONGLONG nowMs = GetMonotonicTimeMs();
 
     bool fireQuickSnap = false;
@@ -1432,7 +1426,6 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
 
     if (fireEnterPm) {
         g_usingGamepad.store(true, std::memory_order_release);
-        g_pendingEnterFromMenu.store(false, std::memory_order_release);
         g_pendingEnter.store(true, std::memory_order_release);
     } else if (fireQuickSnap) {
         g_pendingQuickSnapshot.store(true, std::memory_order_release);
@@ -1492,7 +1485,7 @@ bool PhotoModeKeyboardFilter(const uint8_t rawKeys[256], uint8_t mutableGameKeys
     // Inactive gameplay: handle F2 Tap (<350ms Quick Snapshot) vs Hold (>=350ms Photo Mode)
     const bool f2Down  = KeyDown(rawKeys, kDikF2);
     const bool focused = IsWindowFocusedSeh();
-    const bool canOpen = focused && CanEnterPhotoMode(/*allowDrivingMenuOpen=*/false);
+    const bool canOpen = focused && CanEnterPhotoMode();
     const ULONGLONG nowMs = GetMonotonicTimeMs();
 
     bool fireQuickSnap = false;
@@ -1533,7 +1526,6 @@ bool PhotoModeKeyboardFilter(const uint8_t rawKeys[256], uint8_t mutableGameKeys
 
     if (fireEnterPm) {
         g_usingGamepad.store(false, std::memory_order_release);
-        g_pendingEnterFromMenu.store(false, std::memory_order_release);
         g_pendingEnter.store(true, std::memory_order_release);
     } else if (fireQuickSnap) {
         g_pendingQuickSnapshot.store(true, std::memory_order_release);
@@ -1559,12 +1551,11 @@ bool OnCameraPostFrameUpdate(
     }
 
     if (g_pendingEnter.exchange(false, std::memory_order_acq_rel)) {
-        const bool fromMenu = g_pendingEnterFromMenu.exchange(false, std::memory_order_acq_rel);
-        EnterPhotoModeLocked(fromMenu, lastGameplayTransform, lastGameplayFovDeg);
+        EnterPhotoModeLocked(lastGameplayTransform, lastGameplayFovDeg);
     }
 
     if (g_pendingQuickSnapshot.exchange(false, std::memory_order_acq_rel)) {
-        if (!IsPhotoModeActive() && CanEnterPhotoMode(/*allowDrivingMenuOpen=*/false)) {
+        if (!IsPhotoModeActive() && CanEnterPhotoMode()) {
             DispatchCaptureRequest(/*isQuickSnapshot=*/true);
         }
     }
@@ -2033,10 +2024,9 @@ void InstallPhotoMode() noexcept {
         ru::log::Warn("PhotoMode: XInputGetState thunk signature mismatch at 0x140D0BFDC; controller shortcut unavailable.");
     }
 
-    // 5. Wire keyboard routing, camera override callback, and Driving Pause Menu PHOTO MODE tab callback
+    // 5. Wire keyboard routing and camera override callback
     ru::display::SetKeyboardFilterCallback(&PhotoModeKeyboardFilter);
     ru::interp::SetPhotoModeCameraCallback(&OnCameraPostFrameUpdate);
-    SetLaunchFromMenuCallback(&EnterPhotoModeFromMenu);
 
     const Config cfg = ru::Config::Get();
     const char* padBtnLabel =
@@ -2063,7 +2053,6 @@ void ShutdownPhotoMode() noexcept {
     g_pendingExit.store(false, std::memory_order_release);
     g_pendingQuickSnapshot.store(false, std::memory_order_release);
 
-    SetLaunchFromMenuCallback(nullptr);
     ru::interp::SetPhotoModeCameraCallback(nullptr);
     ru::display::SetKeyboardFilterCallback(nullptr);
     ru::display::SetMouseInputSuppressed(false);
@@ -2102,17 +2091,6 @@ bool IsPhotoModeActive() noexcept {
 
 State GetPhotoModeState() noexcept {
     return static_cast<State>(g_state.load(std::memory_order_acquire));
-}
-
-void EnterPhotoModeFromMenu() noexcept {
-    if (!g_installed.load(std::memory_order_acquire) || !ru::Config::Get().enablePhotoMode) {
-        return;
-    }
-    if (IsPhotoModeActive()) {
-        return;
-    }
-    g_pendingEnterFromMenu.store(true, std::memory_order_release);
-    g_pendingEnter.store(true, std::memory_order_release);
 }
 
 void ExitPhotoMode() noexcept {

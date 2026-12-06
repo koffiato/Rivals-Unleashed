@@ -42,7 +42,6 @@ constexpr LocEntry kCustomStrings[] = {
      "Pauses gameplay simulation and world audio when opening the Pause Menu while driving in Single-Player mode."},
 
     // GAME Settings - Photo Mode
-    {"ID_RU_PHOTO_MODE", "PHOTO MODE"},
     {"ID_RU_PHOTO_MODE_ENABLE", "Photo Mode"},
     {"ID_RU_PHOTO_MODE_ENABLE_HELP",
      "Enables native Frostbite 3 Photo Mode with optical prime lenses, post-processing, world controls, and lossless PNG snapshots."},

@@ -2372,185 +2372,6 @@ void PatchSubMenuExtraContainerWidget(uintptr_t bpAddr) {
 }
 
 // ============================================================================
-// 5. Patch Driving Pause Menu (UI/Menu/MenuDrivingWidget) - PHOTO MODE Tab
-// ============================================================================
-
-void* BuildPhotoModeEmptySubMenuBlueprint(const void* templateBp) noexcept {
-    void* clonedBp = nullptr;
-    if (templateBp) {
-        clonedBp = CloneDataContainer(templateBp, 0x48);
-    } else {
-        clonedBp = AllocPermanentAligned(0x48, 16);
-        if (clonedBp) {
-            uintptr_t bpVft = fb_patch::FindVtableForClass("UIWidgetBlueprint");
-            if (bpVft == 0) {
-                bpVft = kVtableUIWidgetBlueprint;
-            }
-            *reinterpret_cast<uintptr_t*>(clonedBp) = bpVft;
-            PinDataContainerRefCount(clonedBp);
-        }
-    }
-    void* subMenuData = AllocPermanentAligned(0xF0, 16);
-    if (!clonedBp || !subMenuData) {
-        return nullptr;
-    }
-
-    uintptr_t emptyVft = fb_patch::FindVtableForClass("UISubMenuEmptyWidgetEntityData");
-    if (emptyVft == 0) {
-        emptyVft = kVtableSubMenuEmptyData;
-    }
-    const auto subAddr = reinterpret_cast<uintptr_t>(subMenuData);
-    *reinterpret_cast<uintptr_t*>(subAddr + 0x00) = emptyVft;
-    PinDataContainerRefCount(subMenuData);
-    *reinterpret_cast<uint32_t*>(subAddr + 0x10) = 0x02000000U; // Flags
-    // UIWidgetEntityData (all fb::Array fields MUST use valid empty sentinel, NEVER nullptr)
-    void* const emptyArr = GetEmptyFbArray();
-    const char* const emptyStr = GetEmptyFbCString();
-    *reinterpret_cast<float*>(subAddr + 0x18) = 1920.0f;
-    *reinterpret_cast<float*>(subAddr + 0x1C) = 1080.0f;
-    *reinterpret_cast<void**>(subAddr + 0x20) = emptyArr; // Layers
-    *reinterpret_cast<void**>(subAddr + 0x28) = emptyArr; // TextureMappings
-    *reinterpret_cast<void**>(subAddr + 0x30) = emptyArr; // Components
-    *reinterpret_cast<const char**>(subAddr + 0x48) = emptyStr;
-    *reinterpret_cast<const char**>(subAddr + 0x50) = emptyStr;
-    *reinterpret_cast<void**>(subAddr + 0x58) = emptyArr; // InputEvents
-    *reinterpret_cast<uint8_t*>(subAddr + 0x60) = 0; // Visible = false (launches Photo Mode immediately)
-    // RaceUIWidgetEntityData
-    *reinterpret_cast<float*>(subAddr + 0x68) = 1.0f; // WidgetAlpha
-    *reinterpret_cast<float*>(subAddr + 0x70) = 1.0f; // WidgetTint.x
-    *reinterpret_cast<float*>(subAddr + 0x74) = 1.0f; // WidgetTint.y
-    *reinterpret_cast<float*>(subAddr + 0x78) = 1.0f; // WidgetTint.z
-    *reinterpret_cast<float*>(subAddr + 0xA0) = 1.0f; // WidgetScale.x
-    *reinterpret_cast<float*>(subAddr + 0xA4) = 1.0f; // WidgetScale.y
-    *reinterpret_cast<float*>(subAddr + 0xA8) = 1.0f; // WidgetScale.z
-    // UISubMenuWidgetEntityData
-    *reinterpret_cast<int32_t*>(subAddr + 0xB0) = 1;                      // SelectNextAction
-    *reinterpret_cast<int32_t*>(subAddr + 0xB4) = 0;                      // SelectPreviousAction
-    *reinterpret_cast<const char**>(subAddr + 0xB8) = "ID_RU_PHOTO_MODE"; // HeadingStringId
-    *reinterpret_cast<const char**>(subAddr + 0xC0) = emptyStr;           // InfoBubbleLine1Text
-    *reinterpret_cast<const char**>(subAddr + 0xC8) = emptyStr;           // InfoBubbleLine2Text
-    *reinterpret_cast<uint8_t*>(subAddr + 0xD0) = 1;                      // UseInstantReturnToParent
-    *reinterpret_cast<uint8_t*>(subAddr + 0xD1) = 0;                      // InfoBubbleVisible
-    *reinterpret_cast<uint8_t*>(subAddr + 0xD2) = 0;                      // InfoBubbleButtonsVisible
-    *reinterpret_cast<uint8_t*>(subAddr + 0xD3) = Config::Get().enablePhotoMode ? 1 : 0; // Available
-    // UISubMenuEmptyWidgetEntityData
-    *reinterpret_cast<uint8_t*>(subAddr + 0xE0) = 0;                      // SucceedOnPrimaryInput
-
-    const auto bpAddr = reinterpret_cast<uintptr_t>(clonedBp);
-    *reinterpret_cast<const char**>(bpAddr + 0x10) = "UI/Menu/PhotoMode/SubMenuPhotoModeWidget";
-    *reinterpret_cast<void**>(bpAddr + 0x18) = emptyArr; // PropertyConnections
-    *reinterpret_cast<void**>(bpAddr + 0x20) = emptyArr; // LinkConnections
-    *reinterpret_cast<void**>(bpAddr + 0x28) = nullptr;  // Interface
-    *reinterpret_cast<void**>(bpAddr + 0x38) = emptyArr; // EventConnections
-    *reinterpret_cast<void**>(bpAddr + 0x40) = subMenuData;
-
-    g_photoModeSubMenuData.store(subMenuData, std::memory_order_release);
-    return clonedBp;
-}
-
-void PatchMenuDrivingWidget(uintptr_t bpAddr) {
-    uintptr_t rootObj = 0;
-    if (!SafeReadPtr(bpAddr + 0x40, rootObj) || !IsPlausibleAddr(rootObj)) {
-        return;
-    }
-
-    // Verify Driving Pause Menu (IsInGarage == 0)
-    uint8_t isInGarage = 1;
-    if (!SafeReadU8(rootObj + 0xC0, isInGarage) || isInGarage != 0) {
-        return;
-    }
-
-    void* const* layers = nullptr;
-    const size_t layerCount = ReadFbArraySpan<void*>(rootObj + 0x20, layers);
-    const fb::LinkConnection* origLinks = nullptr;
-    const size_t linkCount = ReadFbArraySpan<fb::LinkConnection>(bpAddr + 0x20, origLinks);
-    if (layerCount == 0 || !layers || linkCount == 0 || !origLinks) {
-        return;
-    }
-
-    // Collect existing SubMenus links (must keep map at index 0, profile at 1, settings at 2)
-    const void* templateSubMenuRef = nullptr;
-    size_t lastSubMenuLinkIdx = 0;
-    size_t subMenuCount = 0;
-    for (size_t i = 0; i < linkCount; ++i) {
-        const auto& lc = origLinks[i];
-        if (lc.source == reinterpret_cast<const void*>(rootObj) &&
-            lc.sourceFieldId == kLink_SubMenus && lc.target != nullptr) {
-            const char* instName = nullptr;
-            if (SafeReadCStr(reinterpret_cast<uintptr_t>(lc.target) + 0x100, instName) &&
-                instName && std::strcmp(instName, "photo_mode") == 0) {
-                return; // Already patched
-            }
-            templateSubMenuRef = lc.target; // Ends up pointing to "settings" (index 2)
-            lastSubMenuLinkIdx = i;
-            ++subMenuCount;
-        }
-    }
-    if (subMenuCount == 0 || !templateSubMenuRef) {
-        return;
-    }
-
-    // Find the Layout layer containing templateSubMenuRef
-    uintptr_t layoutLayerAddr = 0;
-    void* const* layerElems = nullptr;
-    size_t elemCount = 0;
-    for (size_t li = 0; li < layerCount; ++li) {
-        if (!layers[li]) {
-            continue;
-        }
-        void* const* elems = nullptr;
-        const size_t cnt = ReadFbArraySpan<void*>(reinterpret_cast<uintptr_t>(layers[li]) + 0x20, elems);
-        for (size_t ei = 0; ei < cnt; ++ei) {
-            if (elems[ei] == templateSubMenuRef) {
-                layoutLayerAddr = reinterpret_cast<uintptr_t>(layers[li]);
-                layerElems = elems;
-                elemCount = cnt;
-                break;
-            }
-        }
-        if (layoutLayerAddr != 0) {
-            break;
-        }
-    }
-    if (layoutLayerAddr == 0 || !layerElems || elemCount == 0) {
-        return;
-    }
-
-    uintptr_t templateBp = 0;
-    (void)SafeReadPtr(reinterpret_cast<uintptr_t>(templateSubMenuRef) + 0x18, templateBp);
-
-    void* photoModeBp = BuildPhotoModeEmptySubMenuBlueprint(
-        IsPlausibleAddr(templateBp) ? reinterpret_cast<const void*>(templateBp) : nullptr);
-    void* photoModeRef = CloneWidgetRef(templateSubMenuRef, "photo_mode", photoModeBp);
-    if (!photoModeBp || !photoModeRef) {
-        return;
-    }
-
-    std::vector<void*> newElems(layerElems, layerElems + elemCount);
-    newElems.push_back(photoModeRef);
-
-    // Append photo_mode SubMenus link immediately after the last existing SubMenus link (index 3)
-    std::vector<fb::LinkConnection> newLinks;
-    newLinks.reserve(linkCount + 1);
-    for (size_t i = 0; i < linkCount; ++i) {
-        newLinks.push_back(origLinks[i]);
-        if (i == lastSubMenuLinkIdx) {
-            newLinks.push_back(fb::LinkConnection{
-                reinterpret_cast<fb::DataContainer*>(rootObj),
-                static_cast<fb::DataContainer*>(photoModeRef),
-                kLink_SubMenus,
-                0,
-            });
-        }
-    }
-
-    WriteFieldSafe<void**>(layoutLayerAddr + 0x20, AllocFbArray(newElems.data(), newElems.size()));
-    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, AllocFbArray(newLinks.data(), newLinks.size()));
-
-    log::Info("SettingsMenuMod: added PHOTO MODE tab (index %zu) to MenuDrivingWidget.", subMenuCount);
-}
-
-// ============================================================================
 // Blueprint Dispatch & Container Pre-Walk
 // ============================================================================
 
@@ -2653,9 +2474,8 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
     const bool isAudio        = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsAudioWidget");
     const bool isExtra        = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuExtraWidget");
     const bool isExtraCont    = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuExtraContainerWidget");
-    const bool isMenuDriving  = MatchSuffixIgnoreCase(name, "UI/Menu/MenuDrivingWidget");
 
-    if (!isContainer && !isHub && !isGameplay && !isDisplay && !isAudio && !isExtra && !isExtraCont && !isMenuDriving) {
+    if (!isContainer && !isHub && !isGameplay && !isDisplay && !isAudio && !isExtra && !isExtraCont) {
         return;
     }
 
@@ -2695,8 +2515,6 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
         PatchSubMenuExtraWidget(bpAddr);
     } else if (isExtraCont) {
         PatchSubMenuExtraContainerWidget(bpAddr);
-    } else if (isMenuDriving) {
-        PatchMenuDrivingWidget(bpAddr);
     }
 
     uintptr_t postLinks = 0;

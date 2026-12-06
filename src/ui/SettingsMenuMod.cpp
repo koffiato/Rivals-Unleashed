@@ -47,7 +47,6 @@ std::array<const void*, kSelectorKindCount> g_selectorIfaceDataPtrs{};
 std::atomic<void*> g_resScaleIfaceData{nullptr};
 std::atomic<void*> g_masterVolIfaceData{nullptr};
 std::atomic<const void*> g_screenResIfaceData{nullptr};
-std::atomic<void*> g_photoModeSubMenuData{nullptr};
 
 std::atomic<const void*> g_gameplayAnchorBoolData{nullptr};
 std::atomic<const void*> g_gameplayAnchorOptionAsset{nullptr};
@@ -161,7 +160,6 @@ constexpr uintptr_t kAddrProfileOptionBoolOnEvent   = 0x140988E50ULL; // vt[5]  
 constexpr uintptr_t kAddrProfileOptionResOnEvent    = 0x1409896A0ULL; // vt[5]  .pdata 0x1409896A0..0x140989B0E
 constexpr uintptr_t kAddrProfileOptionBoolSyncOut   = 0x14098E0C0ULL; // vt[22] .pdata 0x14098E0C0..0x14098E137
 constexpr uintptr_t kAddrProfileOptionEnumSyncOut   = 0x14098E760ULL; // helper .pdata 0x14098E760..0x14098E954
-constexpr uintptr_t kAddrMenuRootSetActiveSubMenu   = 0x1409F0510ULL; // helper .pdata 0x1409F0510..0x1409F0680
 
 // Runtime Entity Vtables & EBX DataContainer Vtable Fallbacks
 constexpr uintptr_t kVtableProfileOptionEntityBool  = 0x14159E2F0ULL;
@@ -242,10 +240,6 @@ constexpr uint8_t kPrologUpdateMasterPatchParams[16] = {
     0x48, 0x83, 0xEC, 0x48, 0x48, 0x8B, 0x05, 0x9D,
     0xC9, 0x59, 0x01, 0x0F, 0x29, 0x7C, 0x24, 0x20,
 };
-constexpr uint8_t kPrologMenuRootSetActiveSubMenu[16] = {
-    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C,
-    0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57,
-};
 
 
 // ============================================================================
@@ -288,21 +282,6 @@ ru::NoDestruct<SafetyHookInline> g_profileOptionResCtorHook{};
 ru::NoDestruct<SafetyHookInline> g_profileOptionResOnEventHook{};
 ru::NoDestruct<SafetyHookInline> g_profileOptionEnumSyncOutHook{};
 ru::NoDestruct<SafetyHookInline> g_updateMasterPatchHook{};
-ru::NoDestruct<SafetyHookInline> g_menuRootSetActiveSubMenuHook{};
-
-std::atomic<LaunchPhotoModeCallback> g_launchPhotoModeCallback{nullptr};
-
-void SyncPhotoModeMenuTabAvailability(bool enabled) noexcept {
-    if (void* pmSubData = g_photoModeSubMenuData.load(std::memory_order_acquire); pmSubData != nullptr) {
-        const auto addr = reinterpret_cast<uintptr_t>(pmSubData);
-        if (IsPlausibleAddr(addr)) {
-            __try {
-                *reinterpret_cast<uint8_t*>(addr + 0xD3) = enabled ? 1U : 0U;
-            } __except (EXCEPTION_EXECUTE_HANDLER) {
-            }
-        }
-    }
-}
 
 void* GetProfileOptionsCategoryPtr(int categoryIndex) noexcept {
     uintptr_t mgr = 0;
@@ -1469,7 +1448,6 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         const int nextIdx = std::clamp(curIdx + delta, 0, 1);
         cfg.enablePhotoMode = (nextIdx == 0);
         Config::Update(cfg);
-        SyncPhotoModeMenuTabAvailability(cfg.enablePhotoMode);
         return;
     }
     if (kind == CustomSelectorKind::PhotoModeButton) {
@@ -2217,57 +2195,6 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
     }
 }
 
-bool IsPhotoModeMenuTabSelectionSeh(const void* menuRoot, const void* subMenu) noexcept {
-    if (!menuRoot || !subMenu) {
-        return false;
-    }
-    // Only intercept in Driving Pause Menu (IsInGarage == 0)
-    uintptr_t rootData = 0;
-    uint8_t isInGarage = 1;
-    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(menuRoot) + 0x28, rootData) || !IsPlausibleAddr(rootData) ||
-        !SafeReadU8(rootData + 0xC0, isInGarage) || isInGarage != 0) {
-        return false;
-    }
-
-    uintptr_t subData = 0;
-    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(subMenu) + 0x28, subData) || !IsPlausibleAddr(subData)) {
-        return false;
-    }
-
-    const void* expectedData = g_photoModeSubMenuData.load(std::memory_order_acquire);
-    if (expectedData != nullptr && reinterpret_cast<const void*>(subData) == expectedData) {
-        return true;
-    }
-
-    const char* headingSid = nullptr;
-    if (SafeReadCStr(subData + 0xB8, headingSid) && headingSid != nullptr &&
-        std::strcmp(headingSid, "ID_RU_PHOTO_MODE") == 0) {
-        return true;
-    }
-    return false;
-}
-
-void InvokeLaunchPhotoModeCallbackSeh(LaunchPhotoModeCallback cb) noexcept {
-    if (!cb) {
-        return;
-    }
-    __try {
-        cb();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-}
-
-void __fastcall Hooked_MenuRootSetActiveSubMenu(void* self, void* subMenu, int r8d, int r9d) {
-    if (IsPhotoModeMenuTabSelectionSeh(self, subMenu)) {
-        if (Config::Get().enablePhotoMode) {
-            FireEntityEventOnSelfSeh(self, kEvent_CloseMenu);
-            InvokeLaunchPhotoModeCallbackSeh(g_launchPhotoModeCallback.load(std::memory_order_acquire));
-        }
-        return;
-    }
-    g_menuRootSetActiveSubMenuHook->call<void>(self, subMenu, r8d, r9d);
-}
-
 
 // Verified Inline Hook Installer (.pdata BeginAddress + 16B Prologue Check)
 // ============================================================================
@@ -2354,7 +2281,6 @@ void SyncStagedStateFromLiveConfig() noexcept {
             reinterpret_cast<uintptr_t>(resIface) + 0x30,
             ScalePercentToNormalized(clampedScale));
     }
-    SyncPhotoModeMenuTabAvailability(cfg.enablePhotoMode);
 }
 
 
@@ -2456,19 +2382,11 @@ void InstallSettingsMenuMod() {
     hooked += TryInstallInlineHook(
         kAddrUpdateMasterPatchParams, &Hooked_UpdateMasterPatchParams, g_updateMasterPatchHook,
         "RaceAudio::updateMasterPatchParams", kPrologUpdateMasterPatchParams) ? 1 : 0;
-    hooked += TryInstallInlineHook(
-        kAddrMenuRootSetActiveSubMenu, &Hooked_MenuRootSetActiveSubMenu, g_menuRootSetActiveSubMenuHook,
-        "MenuRootWidget::setActiveSubMenu", kPrologMenuRootSetActiveSubMenu) ? 1 : 0;
 
     fb_patch::RegisterPreInstantiateCallback(&OnPreInstantiateBlueprint);
     fb_patch::InstallBlueprintPatcher();
 
-    log::Info("SettingsMenuMod active (%zu/19 inline UI/Audio hooks + pre-EntityBus blueprint patcher).", hooked);
+    log::Info("SettingsMenuMod active (%zu/18 inline UI/Audio hooks + pre-EntityBus blueprint patcher).", hooked);
 }
-
-void SetLaunchPhotoModeFromMenuCallback(LaunchPhotoModeCallback callback) noexcept {
-    detail::g_launchPhotoModeCallback.store(callback, std::memory_order_release);
-}
-
 
 } // namespace ru::ui

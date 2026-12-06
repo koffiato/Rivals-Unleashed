@@ -50,13 +50,11 @@ constexpr uintptr_t kVtableUIWidgetBlueprint        = 0x1414AB278ULL;
 constexpr uintptr_t kVtableWidgetRefEntityData      = 0x1414AB7D8ULL;
 constexpr uintptr_t kVtableSelectorListIfaceData    = 0x1415E3710ULL;
 constexpr uintptr_t kVtableProfileOptionEnumData    = 0x1415DF628ULL;
-constexpr uintptr_t kVtableSubMenuEmptyData         = 0x1415E12F0ULL;
 
 constexpr fb::s32 kLink_MenuItems             = static_cast<fb::s32>(0x8CEFF3B0u);
 constexpr fb::s32 kLink_Interface             = static_cast<fb::s32>(0xE2BAAAE0u);
 constexpr fb::s32 kLink_ButtonInterfaces      = static_cast<fb::s32>(0xDA8D77C5u);
 constexpr fb::s32 kLink_SubMenu               = static_cast<fb::s32>(0x7F422412u);
-constexpr fb::s32 kLink_SubMenus              = static_cast<fb::s32>(0x6786A621u);
 constexpr fb::s32 kLink_Manual                = static_cast<fb::s32>(0x35BC2CCEu);
 constexpr fb::s32 kLink_RivalsUnleashed       = static_cast<fb::s32>(0x52554558u); // Custom link pin
 
@@ -85,7 +83,6 @@ constexpr fb::s32 kEvent_Snapshot             = static_cast<fb::s32>(0x24823778u
 constexpr fb::s32 kEvent_Apply                = static_cast<fb::s32>(0x0C487271u);
 constexpr fb::s32 kEvent_Revert               = static_cast<fb::s32>(0xEF818526u);
 constexpr fb::s32 kEvent_RestoreDefault       = static_cast<fb::s32>(0x4B4ED1A6u);
-constexpr uint32_t kEvent_CloseMenu           = 0x25B81880U;
 
 constexpr uint32_t kEventTargetClient         = 2U;
 
@@ -159,7 +156,6 @@ extern std::array<const void*, kSelectorKindCount> g_selectorIfaceDataPtrs;
 extern std::atomic<void*> g_resScaleIfaceData;
 extern std::atomic<void*> g_masterVolIfaceData;
 extern std::atomic<const void*> g_screenResIfaceData;
-extern std::atomic<void*> g_photoModeSubMenuData;
 
 extern std::atomic<const void*> g_gameplayAnchorBoolData;
 extern std::atomic<const void*> g_gameplayAnchorOptionAsset;

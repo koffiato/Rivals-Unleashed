@@ -102,9 +102,6 @@ void TriggerPhotoModeShutterFlash() noexcept;
 // (used when the player taps L3 to spot-focus in Manual Focus mode).
 void TriggerPhotoModeFocusLockFeedback() noexcept;
 
-// Registers the callback invoked when the player selects the PHOTO MODE tab in the Driving Pause Menu.
-void SetLaunchFromMenuCallback(void (*callback)()) noexcept;
-
 // Returns true while Photo Mode UI / HUD suppression is active.
 bool IsPhotoModeUiActive() noexcept;
 

@@ -9,7 +9,6 @@
 #include "core/SehMemory.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
-#include "ui/SettingsMenuMod.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -2115,7 +2114,6 @@ void ShutdownPhotoModeUI() {
     g_uiActive.store(false, std::memory_order_release);
     g_uiAudioReady.store(false, std::memory_order_release);
     g_mainAudioThreadId.store(0, std::memory_order_release);
-    ru::ui::SetLaunchPhotoModeFromMenuCallback(nullptr);
 
     g_screenRenderHook->reset();
     g_screenDestroyHook->reset();
@@ -2265,10 +2263,6 @@ void TriggerPhotoModeShutterFlash() noexcept {
 void TriggerPhotoModeFocusLockFeedback() noexcept {
     g_pendingFocusLockPulse.store(true, std::memory_order_release);
     g_pendingFocusLockAudio.store(true, std::memory_order_release);
-}
-
-void SetLaunchFromMenuCallback(void (*callback)()) noexcept {
-    ru::ui::SetLaunchPhotoModeFromMenuCallback(callback);
 }
 
 bool IsPhotoModeUiActive() noexcept {
