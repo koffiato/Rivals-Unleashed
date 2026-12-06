@@ -3,20 +3,24 @@
 
 #include "core/Config.h"
 #include "core/EngineSettings.h"
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SideTable.h"
 #include "frostbite/Types.h"
 
-#include <MinHook.h>
 #include <windows.h>
+#pragma warning(push, 0)
+#include <safetyhook.hpp>
+#pragma warning(pop)
 
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 namespace ru::interp {
 
@@ -79,15 +83,16 @@ using StateLogicOnEventFn = void(__fastcall*)(void*, const void*);
 using ClientCameraViewPostFrameUpdateFn = void(__fastcall*)(void* view, float simDt, float filteredDt, float interpFactor, int realm);
 using RenderViewSetNearPlaneFn = void(__fastcall*)(void* renderView, float nearPlane);
 
-CtorFn o_ctor = nullptr;
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+ru::NoDestruct<SafetyHookInline> g_ctorHook{};
 DtorFn o_dtor = nullptr;
 CameraOnEventFn o_cameraOnEvent = nullptr;
-PostFrameUpdateFn o_postFrameUpdate = nullptr;
+ru::NoDestruct<SafetyHookInline> g_postFrameUpdateHook{};
 CameraActivateFn o_onActivate = nullptr;
 CameraDeactivateFn o_onDeactivate = nullptr;
-CommitShotFn o_commitShot = nullptr;
-StateLogicOnEventFn o_stateLogicOnEvent = nullptr;
-ClientCameraViewPostFrameUpdateFn o_clientCameraViewPostFrameUpdate = nullptr;
+ru::NoDestruct<SafetyHookInline> g_commitShotHook{};
+ru::NoDestruct<SafetyHookInline> g_stateLogicOnEventHook{};
+ru::NoDestruct<SafetyHookInline> g_clientCameraViewPostFrameHook{};
 
 // Photo Mode camera override & RenderView near-plane state (zero TLS / SRWLOCK + atomics only)
 std::atomic<PhotoModeCameraCallback> g_photoModeCallback{nullptr};
@@ -393,8 +398,8 @@ void __fastcall Hook_CinebotStateLogicEntity_OnEvent(void* self, const void* ent
     if (ShouldSuppressRedundantCinebotStateStartSeh(self, entityEvent)) {
         return;
     }
-    if (o_stateLogicOnEvent) {
-        o_stateLogicOnEvent(self, entityEvent);
+    if (*g_stateLogicOnEventHook) {
+        g_stateLogicOnEventHook->original<StateLogicOnEventFn>()(self, entityEvent);
     }
 }
 
@@ -420,7 +425,9 @@ CinebotCameraNative* __fastcall Hook_CinebotCamera_Ctor(
     CinebotCameraNative* self,
     fb::Camera::CreationInfo& info,
     const CinebotCameraData& cameraData) {
-    CinebotCameraNative* result = o_ctor(self, info, cameraData);
+    CinebotCameraNative* result = *g_ctorHook
+        ? g_ctorHook->original<CtorFn>()(self, info, cameraData)
+        : nullptr;
     if (result) {
         auto& st = s_cameraStates->GetOrCreate(result);
         st = CinebotInterpState{};
@@ -466,8 +473,8 @@ void __fastcall Hook_CinebotCamera_PostSimUpdate(CinebotCameraNative* self, cons
     auto& st = s_cameraStates->GetOrCreate(self);
     if (IsVisualFrameInterpolationEnabled()) {
         st.useFrameInterpolation = true;
-        if (o_postFrameUpdate) {
-            o_postFrameUpdate(self, info);
+        if (*g_postFrameUpdateHook) {
+            g_postFrameUpdateHook->original<PostFrameUpdateFn>()(self, info);
         }
     } else {
         st.useFrameInterpolation = false;
@@ -581,8 +588,9 @@ void __fastcall Hook_ClientCameraView_PostFrameUpdate(
     float filteredDt,
     float interpFactor,
     int realm) {
-    if (o_clientCameraViewPostFrameUpdate) {
-        o_clientCameraViewPostFrameUpdate(view, simDt, filteredDt, interpFactor, realm);
+    if (*g_clientCameraViewPostFrameHook) {
+        g_clientCameraViewPostFrameHook->original<ClientCameraViewPostFrameUpdateFn>()(
+            view, simDt, filteredDt, interpFactor, realm);
     }
 
     if (!IsPrimaryCameraViewSeh(view)) {
@@ -687,16 +695,16 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
         // at t_pre_pause. Keep m_transform and m_fov frozen at t_pre_pause so the
         // camera never jumps forward onto the vehicle rear decklid.
         if (ru::engine::IsSimulationPaused()) {
-            if (!st.hasValidShot && o_postFrameUpdate) {
-                o_postFrameUpdate(self, info);
+            if (!st.hasValidShot && *g_postFrameUpdateHook) {
+                g_postFrameUpdateHook->original<PostFrameUpdateFn>()(self, info);
             }
             return;
         }
 
         // If activated or reset after PostSimUpdate already ran on this frame, step once so
         // m_transform never remains at world origin (0, 0, 0) before the next 30 Hz sim tick.
-        if (!st.hasValidShot && o_postFrameUpdate) {
-            o_postFrameUpdate(self, info);
+        if (!st.hasValidShot && *g_postFrameUpdateHook) {
+            g_postFrameUpdateHook->original<PostFrameUpdateFn>()(self, info);
         }
 
         if (st.hasValidShot) {
@@ -708,8 +716,8 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
             self->setFov(fb::lerp(st.prevFov, st.currentFov, t));
         }
     } else {
-        if (o_postFrameUpdate) {
-            o_postFrameUpdate(self, info);
+        if (*g_postFrameUpdateHook) {
+            g_postFrameUpdateHook->original<PostFrameUpdateFn>()(self, info);
         }
     }
 
@@ -807,44 +815,25 @@ void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const f
     }
 }
 
-bool InstallVerifiedMinHook(
+bool InstallVerifiedSafetyHook(
     uintptr_t targetAddr,
     void* detour,
-    void** outOrig,
+    ru::NoDestruct<SafetyHookInline>& outHook,
     const char* label,
     const uint8_t* expectedProlog16 = nullptr,
     uintptr_t expectedEnd = 0) {
-    if (!ru::mem::IsMemoryReadable(targetAddr, 16)) {
-        ru::log::Error("CameraInterpolation: %s (0x%llX) not readable.", label, static_cast<unsigned long long>(targetAddr));
+    const uintptr_t expectedMinEnd = (expectedEnd != 0) ? expectedEnd : targetAddr;
+    if (!ru::hooks::VerifyFunctionPdataAndPrologue(
+            targetAddr, expectedMinEnd, expectedProlog16, expectedProlog16 ? 16 : 0, label, expectedEnd != 0)) {
         return false;
     }
 
-    DWORD64 imageBase = 0;
-    RUNTIME_FUNCTION* rtFn = RtlLookupFunctionEntry(static_cast<DWORD64>(targetAddr), &imageBase, nullptr);
-    if (!rtFn || (static_cast<uintptr_t>(imageBase) + static_cast<uintptr_t>(rtFn->BeginAddress)) != targetAddr ||
-        (expectedEnd != 0 && (static_cast<uintptr_t>(imageBase) + static_cast<uintptr_t>(rtFn->EndAddress)) != expectedEnd)) {
-        ru::log::Error("CameraInterpolation: %s (0x%llX) .pdata bounds mismatch.", label, static_cast<unsigned long long>(targetAddr));
+    auto res = SafetyHookInline::create(reinterpret_cast<void*>(targetAddr), detour);
+    if (!res) {
+        ru::log::Error("CameraInterpolation: SafetyHookInline failed for %s (0x%llX).", label, static_cast<unsigned long long>(targetAddr));
         return false;
     }
-
-    if (expectedProlog16 && std::memcmp(reinterpret_cast<const void*>(targetAddr), expectedProlog16, 16) != 0) {
-        ru::log::Error("CameraInterpolation: %s (0x%llX) prologue mismatch.", label, static_cast<unsigned long long>(targetAddr));
-        return false;
-    }
-
-    void* const targetPtr = reinterpret_cast<void*>(targetAddr);
-    if (MH_CreateHook(targetPtr, detour, outOrig) != MH_OK) {
-        ru::log::Error("CameraInterpolation: MH_CreateHook failed for %s (0x%llX).", label, static_cast<unsigned long long>(targetAddr));
-        return false;
-    }
-    if (MH_EnableHook(targetPtr) != MH_OK) {
-        MH_RemoveHook(targetPtr);
-        if (outOrig) {
-            *outOrig = nullptr;
-        }
-        ru::log::Error("CameraInterpolation: MH_EnableHook failed for %s (0x%llX).", label, static_cast<unsigned long long>(targetAddr));
-        return false;
-    }
+    outHook = std::move(*res);
     return true;
 }
 
@@ -853,10 +842,10 @@ bool InstallVerifiedMinHook(
 void ApplyCameraInterpolation() {
     // Always install the Hideout CinebotStateLogicEntity re-entry fix even if frame interpolation is toggled off,
     // as re-firing Start (0x0C9380A2) on an already-top-active mode is a vanilla Hideout camera bug.
-    InstallVerifiedMinHook(
+    InstallVerifiedSafetyHook(
         kAddrCinebotStateLogicOnEvent,
         reinterpret_cast<void*>(&Hook_CinebotStateLogicEntity_OnEvent),
-        reinterpret_cast<void**>(&o_stateLogicOnEvent),
+        g_stateLogicOnEventHook,
         "CinebotStateLogicEntity::onEvent",
         kPrologStateLogicOnEvent);
 
@@ -874,19 +863,19 @@ void ApplyCameraInterpolation() {
         ru::log::Warn("CameraInterpolation: RenderView::setNearPlane (0x1405AF460) prologue mismatch; near-plane override disabled.");
     }
 
-    InstallVerifiedMinHook(
+    InstallVerifiedSafetyHook(
         kAddrClientCameraViewPostFrame,
         reinterpret_cast<void*>(&Hook_ClientCameraView_PostFrameUpdate),
-        reinterpret_cast<void**>(&o_clientCameraViewPostFrameUpdate),
+        g_clientCameraViewPostFrameHook,
         "ClientCameraView::postFrameUpdate",
         kPrologClientCameraViewPostFrame,
         kAddrClientCameraViewPostFrameEnd);
 
     if (!cfg.enableVehicleAndCamera) {
-        InstallVerifiedMinHook(
+        InstallVerifiedSafetyHook(
             kAddrCinebotCameraPostFrameUpdate,
             reinterpret_cast<void*>(&Hook_CinebotCamera_PostFrameUpdate),
-            reinterpret_cast<void**>(&o_postFrameUpdate),
+            g_postFrameUpdateHook,
             "CinebotCamera::postFrameUpdate",
             kPrologCinebotPostFrameUpdate,
             0x1400F7DFCULL);
@@ -911,49 +900,38 @@ void ApplyCameraInterpolation() {
         return;
     }
 
-    // Install all 3 CinebotCamera MinHooks BEFORE patching the 5 CinebotCamera vtable slots,
-    // rolling back cleanly if any MinHook fails.
-    const bool ctorOk = InstallVerifiedMinHook(
-        kAddrCinebotCameraCtor,
-        reinterpret_cast<void*>(&Hook_CinebotCamera_Ctor),
-        reinterpret_cast<void**>(&o_ctor),
-        "CinebotCamera::ctor",
-        nullptr,
-        0x1400EFAEDULL);
-    if (!ctorOk) {
+    // Install all 3 CinebotCamera hooks atomically BEFORE patching the 5 CinebotCamera vtable slots.
+    ru::hooks::HookTransaction tx;
+    if (!tx.AddInlineVerified(
+            g_ctorHook,
+            kAddrCinebotCameraCtor,
+            0x1400EFAEDULL,
+            nullptr,
+            0,
+            reinterpret_cast<void*>(&Hook_CinebotCamera_Ctor),
+            "CinebotCamera::ctor",
+            true) ||
+        !tx.AddInlineVerified(
+            g_postFrameUpdateHook,
+            kAddrCinebotCameraPostFrameUpdate,
+            0x1400F7DFCULL,
+            kPrologCinebotPostFrameUpdate,
+            sizeof(kPrologCinebotPostFrameUpdate),
+            reinterpret_cast<void*>(&Hook_CinebotCamera_PostFrameUpdate),
+            "CinebotCamera::postFrameUpdate",
+            true) ||
+        !tx.AddInlineVerified(
+            g_commitShotHook,
+            kAddrCinebotCameraCommitShot,
+            0x1400F481CULL,
+            nullptr,
+            0,
+            reinterpret_cast<void*>(&Hook_CinebotCamera_CommitShot),
+            "CinebotCamera::commitShot",
+            true)) {
         return;
     }
-
-    const bool postFrameOk = InstallVerifiedMinHook(
-        kAddrCinebotCameraPostFrameUpdate,
-        reinterpret_cast<void*>(&Hook_CinebotCamera_PostFrameUpdate),
-        reinterpret_cast<void**>(&o_postFrameUpdate),
-        "CinebotCamera::postFrameUpdate",
-        kPrologCinebotPostFrameUpdate,
-        0x1400F7DFCULL);
-    if (!postFrameOk) {
-        MH_DisableHook(reinterpret_cast<void*>(kAddrCinebotCameraCtor));
-        MH_RemoveHook(reinterpret_cast<void*>(kAddrCinebotCameraCtor));
-        o_ctor = nullptr;
-        return;
-    }
-
-    const bool commitShotOk = InstallVerifiedMinHook(
-        kAddrCinebotCameraCommitShot,
-        reinterpret_cast<void*>(&Hook_CinebotCamera_CommitShot),
-        reinterpret_cast<void**>(&o_commitShot),
-        "CinebotCamera::commitShot",
-        nullptr,
-        0x1400F481CULL);
-    if (!commitShotOk) {
-        MH_DisableHook(reinterpret_cast<void*>(kAddrCinebotCameraPostFrameUpdate));
-        MH_RemoveHook(reinterpret_cast<void*>(kAddrCinebotCameraPostFrameUpdate));
-        MH_DisableHook(reinterpret_cast<void*>(kAddrCinebotCameraCtor));
-        MH_RemoveHook(reinterpret_cast<void*>(kAddrCinebotCameraCtor));
-        o_postFrameUpdate = nullptr;
-        o_ctor            = nullptr;
-        return;
-    }
+    tx.Commit();
 
     // Pre-populate original vtable pointers and patch all 5 CinebotCamera vtable slots:
     //   vt[5]  onEvent       (0x1413E7948)

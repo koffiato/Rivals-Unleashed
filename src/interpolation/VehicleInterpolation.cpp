@@ -2,15 +2,19 @@
 #include "interpolation/VehicleInterpolation.h"
 
 #include <windows.h>
+#pragma warning(push, 0)
+#include <safetyhook.hpp>
+#pragma warning(pop)
 
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
-#include "MinHook.h"
 #include "core/Config.h"
 #include "core/EngineSettings.h"
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -114,11 +118,12 @@ using PostPhysicsFn = void(__fastcall*)(
 using FrameInterpFn = void(__fastcall*)(
     ClientRaceVehicleComponentLayout*, const fb::EntityUpdateInfo&);
 
-CtorFn g_origCtor                 = nullptr;
-OnDeinitFn g_origOnDeinit         = nullptr;
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+ru::NoDestruct<SafetyHookInline> g_ctorHook{};
+OnDeinitFn     g_origOnDeinit     = nullptr;
 DeletingDtorFn g_origDeletingDtor = nullptr;
-PostPhysicsFn g_origPostPhysics   = nullptr;
-FrameInterpFn g_origFrameInterp   = nullptr;
+ru::NoDestruct<SafetyHookInline> g_postPhysicsHook{};
+ru::NoDestruct<SafetyHookInline> g_frameInterpHook{};
 
 ru::NoDestruct<ru::SideTable<ClientRaceVehicleComponentLayout, VehicleExtraState>> g_vehicleExtra{};
 static_assert(std::is_trivially_destructible_v<decltype(g_vehicleExtra)>);
@@ -215,7 +220,9 @@ ClientRaceVehicleComponentLayout* __fastcall hkCtor(
     auto createOverrideTransform = reinterpret_cast<CreateOverrideTransformFn>(0x140816630);
     auto createOverrideFloat     = reinterpret_cast<CreateOverrideFloatFn>(0x140816310);
 
-    ClientRaceVehicleComponentLayout* ret = g_origCtor(self, creationInfo, componentData);
+    ClientRaceVehicleComponentLayout* ret = *g_ctorHook
+        ? g_ctorHook->original<CtorFn>()(self, creationInfo, componentData)
+        : nullptr;
 
     self->m_vehicleTransformHistory     = TransformHistory{};
     self->m_vehicleBodyTransformHistory = TransformHistory{};
@@ -298,7 +305,9 @@ void __fastcall hkOnPostPhysicsUpdateSync(
     ClientRaceVehicleComponentLayout* self,
     const fb::EntityUpdateInfo& updateInfo) {
     ru::engine::NotifyGameplaySimTick();
-    g_origPostPhysics(self, updateInfo);
+    if (*g_postPhysicsHook) {
+        g_postPhysicsHook->original<PostPhysicsFn>()(self, updateInfo);
+    }
 
     VehicleExtraState& extra = g_vehicleExtra->GetOrCreate(self);
 
@@ -352,53 +361,14 @@ void __fastcall hkOnFrameInterpolationUpdate(
     const fb::EntityUpdateInfo& updateInfo) {
     RecordRenderFrameDeltaOncePerFrame(updateInfo.deltaTime);
 
-    g_origFrameInterp(self, updateInfo);
+    if (*g_frameInterpHook) {
+        g_frameInterpHook->original<FrameInterpFn>()(self, updateInfo);
+    }
 
     const VehicleExtraState* extra = g_vehicleExtra->Find(self);
     if (extra != nullptr && extra->hasValidHistory.load(std::memory_order_acquire)) {
         ApplyVehicleComponentInterpolation(self, updateInfo.interpolationFactor, false);
     }
-}
-
-bool InstallMinHook(
-    uintptr_t targetAddr,
-    uintptr_t expectedEnd,
-    void* detour,
-    void** outOrig,
-    const char* label) {
-    if (!ru::mem::IsMemoryReadable(targetAddr, 16)) {
-        ru::log::Error("VehicleInterpolation: %s @ 0x%llX not readable.",
-                       label, static_cast<unsigned long long>(targetAddr));
-        return false;
-    }
-    DWORD64 imageBase = 0;
-    const RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(static_cast<DWORD64>(targetAddr), &imageBase, nullptr);
-    if (!rf || imageBase != 0x140000000ULL ||
-        (imageBase + static_cast<uintptr_t>(rf->BeginAddress)) != targetAddr ||
-        (imageBase + static_cast<uintptr_t>(rf->EndAddress)) != expectedEnd) {
-        ru::log::Error("VehicleInterpolation: .pdata bounds mismatch for %s @ 0x%llX.",
-                       label, static_cast<unsigned long long>(targetAddr));
-        return false;
-    }
-
-    void* target = reinterpret_cast<void*>(targetAddr);
-    const MH_STATUS createSt = MH_CreateHook(target, detour, outOrig);
-    if (createSt != MH_OK) {
-        ru::log::Error("VehicleInterpolation: MH_CreateHook failed for %s @ 0x%llX (status=%d)",
-                       label, static_cast<unsigned long long>(targetAddr), static_cast<int>(createSt));
-        return false;
-    }
-    const MH_STATUS enableSt = MH_EnableHook(target);
-    if (enableSt != MH_OK) {
-        MH_RemoveHook(target);
-        if (outOrig) {
-            *outOrig = nullptr;
-        }
-        ru::log::Error("VehicleInterpolation: MH_EnableHook failed for %s @ 0x%llX (status=%d)",
-                       label, static_cast<unsigned long long>(targetAddr), static_cast<int>(enableSt));
-        return false;
-    }
-    return true;
 }
 
 } // namespace
@@ -468,40 +438,41 @@ void ApplyVehicleInterpolation() {
         return;
     }
 
-    // 2. Hook ctor, onPostPhysicsUpdateSync, and onFrameInterpolationUpdate.
-    const bool ctorOk = InstallMinHook(
-        0x1408184B0ULL, 0x140819995ULL, reinterpret_cast<void*>(&hkCtor),
-        reinterpret_cast<void**>(&g_origCtor),
-        "ClientRaceVehicleComponent::ctor");
-    const bool postPhysOk = ctorOk && InstallMinHook(
-        0x140822400ULL, 0x1408225ECULL, reinterpret_cast<void*>(&hkOnPostPhysicsUpdateSync),
-        reinterpret_cast<void**>(&g_origPostPhysics),
-        "ClientRaceVehicleComponent::onPostPhysicsUpdateSync");
-    const bool frameInterpOk = postPhysOk && InstallMinHook(
-        0x1408202E0ULL, 0x140820341ULL, reinterpret_cast<void*>(&hkOnFrameInterpolationUpdate),
-        reinterpret_cast<void**>(&g_origFrameInterp),
-        "ClientRaceVehicleComponent::onFrameInterpolationUpdate");
-
-    if (!ctorOk || !postPhysOk || !frameInterpOk) {
-        auto rollbackMinHook = [](uintptr_t addr, void** orig) {
-            MH_DisableHook(reinterpret_cast<LPVOID>(addr));
-            MH_RemoveHook(reinterpret_cast<LPVOID>(addr));
-            *orig = nullptr;
-        };
-        if (frameInterpOk) {
-            rollbackMinHook(0x1408202E0ULL, reinterpret_cast<void**>(&g_origFrameInterp));
-        }
-        if (postPhysOk) {
-            rollbackMinHook(0x140822400ULL, reinterpret_cast<void**>(&g_origPostPhysics));
-        }
-        if (ctorOk) {
-            rollbackMinHook(0x1408184B0ULL, reinterpret_cast<void**>(&g_origCtor));
-        }
+    // 2. Hook ctor, onPostPhysicsUpdateSync, and onFrameInterpolationUpdate atomically.
+    ru::hooks::HookTransaction tx;
+    if (!tx.AddInlineVerified(
+            g_ctorHook,
+            0x1408184B0ULL,
+            0x140819995ULL,
+            nullptr,
+            0,
+            reinterpret_cast<void*>(&hkCtor),
+            "ClientRaceVehicleComponent::ctor",
+            true) ||
+        !tx.AddInlineVerified(
+            g_postPhysicsHook,
+            0x140822400ULL,
+            0x1408225ECULL,
+            nullptr,
+            0,
+            reinterpret_cast<void*>(&hkOnPostPhysicsUpdateSync),
+            "ClientRaceVehicleComponent::onPostPhysicsUpdateSync",
+            true) ||
+        !tx.AddInlineVerified(
+            g_frameInterpHook,
+            0x1408202E0ULL,
+            0x140820341ULL,
+            nullptr,
+            0,
+            reinterpret_cast<void*>(&hkOnFrameInterpolationUpdate),
+            "ClientRaceVehicleComponent::onFrameInterpolationUpdate",
+            true)) {
         ru::mem::PatchBytes(0x14081CD5A, kExpectedSize, sizeof(kExpectedSize));
         ru::mem::PatchBytes(0x141FA9D82, kExpectedSize, sizeof(kExpectedSize));
         ru::log::Error("VehicleInterpolation: one or more ClientRaceVehicleComponent hooks failed; rolled back.");
         return;
     }
+    tx.Commit();
 
     // 3. Patch ClientRaceVehicleComponent primary vtable (0x1415404A0) and secondary MI deleting-dtor thunks:
     //    slot[7] @ 0x1415404D8 = 0x140820280 (onDeinit)          -> reset hasValidHistory = false

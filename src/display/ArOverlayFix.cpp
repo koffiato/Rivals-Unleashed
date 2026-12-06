@@ -4,6 +4,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "photomode/PhotoMode.h"
 
@@ -15,12 +16,15 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <MinHook.h>
+#pragma warning(push, 0)
+#include <safetyhook.hpp>
+#pragma warning(pop)
 
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 namespace ru::display {
 namespace {
@@ -141,7 +145,8 @@ float main(float4 pos : SV_Position) : SV_Depth {
 }
 )HLSL";
 
-FnRacingFeaturesDrawArOverlays g_origRacingFeaturesDrawArOverlays = nullptr;
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+ru::NoDestruct<SafetyHookInline> g_drawArOverlaysHook{};
 std::atomic<bool>              g_canCallRenderViewUpdateMatrices{false};
 std::atomic<bool>              g_canCallRenderViewSetJitterOffset{false};
 
@@ -908,8 +913,9 @@ void __fastcall Hooked_RacingFeaturesDrawArOverlays(
             ReadArOverlayJitterSeh(renderView, &readOnlyJitter);
             ResampleArDepthBuffer(renderCtx, depthTexture, readOnlyJitter, /*allowSameSizeJitterResample=*/false);
         }
-        if (g_origRacingFeaturesDrawArOverlays) {
-            g_origRacingFeaturesDrawArOverlays(self, renderCtx, viewIndex, renderView, depthTexture);
+        if (*g_drawArOverlaysHook) {
+            g_drawArOverlaysHook->original<FnRacingFeaturesDrawArOverlays>()(
+                self, renderCtx, viewIndex, renderView, depthTexture);
         }
         return;
     }
@@ -923,8 +929,9 @@ void __fastcall Hooked_RacingFeaturesDrawArOverlays(
     ResampleArDepthBuffer(renderCtx, depthTexture, savedJitter, /*allowSameSizeJitterResample=*/true);
 
     // Step 7: Execute original AR overlay pass and restore currView jitter.
-    if (g_origRacingFeaturesDrawArOverlays) {
-        g_origRacingFeaturesDrawArOverlays(self, renderCtx, viewIndex, renderView, depthTexture);
+    if (*g_drawArOverlaysHook) {
+        g_drawArOverlaysHook->original<FnRacingFeaturesDrawArOverlays>()(
+            self, renderCtx, viewIndex, renderView, depthTexture);
     }
     if (savedJitter.modified) {
         RestoreArOverlayJitterSeh(renderView, &savedJitter);
@@ -935,13 +942,6 @@ void __fastcall Hooked_RacingFeaturesDrawArOverlays(
 
 void InstallArOverlayFix() {
     if (!mem::IsMainExecutableRivalsX64()) {
-        return;
-    }
-
-    const MH_STATUS mhInit = MH_Initialize();
-    if (mhInit != MH_OK && mhInit != MH_ERROR_ALREADY_INITIALIZED) {
-        log::Warn("ResolutionScaleFix: MH_Initialize unavailable (%d); skipping RacingFeatures::drawAROverlays hook.",
-                  static_cast<int>(mhInit));
         return;
     }
 
@@ -1006,15 +1006,15 @@ void InstallArOverlayFix() {
         return;
     }
 
-    if (MH_CreateHook(
-            reinterpret_cast<LPVOID>(kAddrRacingFeaturesDrawArOverlays),
-            reinterpret_cast<LPVOID>(&Hooked_RacingFeaturesDrawArOverlays),
-            reinterpret_cast<LPVOID*>(&g_origRacingFeaturesDrawArOverlays)) != MH_OK ||
-        MH_EnableHook(reinterpret_cast<LPVOID>(kAddrRacingFeaturesDrawArOverlays)) != MH_OK) {
+    auto res = SafetyHookInline::create(
+        reinterpret_cast<void*>(kAddrRacingFeaturesDrawArOverlays),
+        reinterpret_cast<void*>(&Hooked_RacingFeaturesDrawArOverlays));
+    if (!res) {
         log::Warn("ResolutionScaleFix: failed to hook RacingFeatures::drawAROverlays at 0x%llX.",
                   static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlays));
         return;
     }
+    g_drawArOverlaysHook = std::move(*res);
 
     log::Info(
         "ResolutionScaleFix: armed RacingFeatures::drawAROverlays viewport sync, AR de-jitter & SV_Depth resample hook @ 0x%llX..0x%llX (updateMatrices=%d, setJitterOffset=%d).",
@@ -1027,16 +1027,8 @@ void InstallArOverlayFix() {
 void ShutdownArOverlayFix() {
     g_shuttingDownArOverlay.store(true, std::memory_order_release);
 
-    auto* arTarget = reinterpret_cast<LPVOID>(kAddrRacingFeaturesDrawArOverlays);
-    if (g_origRacingFeaturesDrawArOverlays) {
-        MH_DisableHook(arTarget);
-    }
-
-    if (ru::hooks::DrainActiveCalls(g_activeArOverlayHookCalls, 100) &&
-        g_origRacingFeaturesDrawArOverlays) {
-        MH_RemoveHook(arTarget);
-        g_origRacingFeaturesDrawArOverlays = nullptr;
-    }
+    g_drawArOverlaysHook->reset();
+    (void)ru::hooks::DrainActiveCalls(g_activeArOverlayHookCalls, 100);
 
     AcquireSRWLockExclusive(&g_arDepthD3dLock);
     ReleaseArDepthResourcesLocked();

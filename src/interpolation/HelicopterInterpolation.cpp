@@ -3,6 +3,7 @@
 
 #include "core/Config.h"
 #include "core/EngineSettings.h"
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -16,7 +17,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#include <MinHook.h>
+#pragma warning(push, 0)
+#include <safetyhook.hpp>
+#pragma warning(pop)
 
 #include <algorithm>
 #include <atomic>
@@ -274,7 +277,8 @@ EntityUpdateFn      g_origProjFrameInterp   = nullptr;
 DeletingDtorFn              g_origHeliDtor          = nullptr;
 OnInitFn                    g_origHeliOnInit        = nullptr;
 OnDeinitFn                  g_origHeliOnDeinit      = nullptr;
-std::atomic<EntityUpdateFn> g_origHeliUpdate{nullptr};
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+ru::NoDestruct<SafetyHookInline> g_heliUpdateHook{};
 HeliRepApplyStateFn         g_origHeliRepApplyState = nullptr;
 
 std::atomic<uint32_t> g_activeHookCalls{0};
@@ -1293,11 +1297,11 @@ void __fastcall hkHeliUpdate(void* self, const fb::EntityUpdateInfo& info) {
         }
         RestoreSimTransformIfApplied(proj);
     }
-    if (const auto origUpdate = g_origHeliUpdate.load(std::memory_order_acquire)) {
-        origUpdate(self, info);
+    if (*g_heliUpdateHook) {
+        g_heliUpdateHook->original<EntityUpdateFn>()(self, info);
     }
 
-    // For local player helicopters ([proj + 0x80c] != 0), g_origHeliUpdate just computed
+    // For local player helicopters ([proj + 0x80c] != 0), original ClientAttackHeliEntity::update just computed
     // [heli + 0x4E0] (world spotlight) from [proj + 0x38] (still at PreSim authoritative P(N))
     // and published ground rotor-wash to [heli + 0x5B8]. Capture mount-offset-exact relative
     // gimbal right now so PartComponentData[13] mount offset is preserved with zero 1-tick lag.
@@ -1479,29 +1483,16 @@ void ApplyHelicopterInterpolation() {
         return;
     }
 
-    // 1. Install MinHook detour on ClientAttackHeliEntity::update (Pass 0 PreSim @ 0x14088D260)
-    void* origHeliUpdate = nullptr;
-    const MH_STATUS createStatus = MH_CreateHook(
-        reinterpret_cast<LPVOID>(kAddrHeliUpdate),
-        reinterpret_cast<LPVOID>(&hkHeliUpdate),
-        &origHeliUpdate);
-    if (createStatus != MH_OK) {
+    // 1. Install SafetyHookInline detour on ClientAttackHeliEntity::update (Pass 0 PreSim @ 0x14088D260)
+    auto hookRes = SafetyHookInline::create(
+        reinterpret_cast<void*>(kAddrHeliUpdate),
+        reinterpret_cast<void*>(&hkHeliUpdate));
+    if (!hookRes) {
         g_installed.store(false, std::memory_order_release);
-        ru::log::Error("HelicopterInterpolation: MH_CreateHook(ClientAttackHeliEntity::update) failed (%d).",
-                       static_cast<int>(createStatus));
+        ru::log::Error("HelicopterInterpolation: SafetyHookInline(ClientAttackHeliEntity::update) failed.");
         return;
     }
-    g_origHeliUpdate.store(reinterpret_cast<EntityUpdateFn>(origHeliUpdate), std::memory_order_release);
-
-    const MH_STATUS enableStatus = MH_EnableHook(reinterpret_cast<LPVOID>(kAddrHeliUpdate));
-    if (enableStatus != MH_OK) {
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrHeliUpdate));
-        g_origHeliUpdate.store(nullptr, std::memory_order_release);
-        g_installed.store(false, std::memory_order_release);
-        ru::log::Error("HelicopterInterpolation: MH_EnableHook(ClientAttackHeliEntity::update) failed (%d).",
-                       static_cast<int>(enableStatus));
-        return;
-    }
+    g_heliUpdateHook = std::move(*hookRes);
 
     // 2. Atomically patch primary & secondary MI vtable slots on ClientVehicleWeaponProjectileEntity
     //    and ClientAttackHeliEntity with rollback on any failure.
@@ -1571,14 +1562,8 @@ void ApplyHelicopterInterpolation() {
                 ru::mem::PatchVtableSlot(specs[i].slotAddr, *specs[i].origOut, nullptr);
             }
             g_patchedVtableSlotCount = 0;
-            MH_DisableHook(reinterpret_cast<LPVOID>(kAddrHeliUpdate));
-            for (int w = 0; w < 200 && g_activeHookCalls.load(std::memory_order_acquire) != 0U; ++w) {
-                Sleep(1);
-            }
-            if (g_activeHookCalls.load(std::memory_order_acquire) == 0U) {
-                MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrHeliUpdate));
-                g_origHeliUpdate.store(nullptr, std::memory_order_release);
-            }
+            g_heliUpdateHook->reset();
+            (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
             g_installed.store(false, std::memory_order_release);
             return;
         }
@@ -1621,15 +1606,9 @@ void ShutdownHelicopterInterpolation() {
     }
     g_patchedVtableSlotCount = 0;
 
-    MH_DisableHook(reinterpret_cast<LPVOID>(kAddrHeliUpdate));
-    for (int i = 0; i < 200 && g_activeHookCalls.load(std::memory_order_acquire) != 0U; ++i) {
-        Sleep(1);
-    }
-    if (g_activeHookCalls.load(std::memory_order_acquire) == 0U) {
-        MH_RemoveHook(reinterpret_cast<LPVOID>(kAddrHeliUpdate));
-        g_origHeliUpdate.store(nullptr, std::memory_order_release);
-    } else {
-        ru::log::Warn("HelicopterInterpolation: %u hook call(s) active at shutdown; retaining trampoline.",
+    g_heliUpdateHook->reset();
+    if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+        ru::log::Warn("HelicopterInterpolation: %u hook call(s) active at shutdown.",
                       g_activeHookCalls.load(std::memory_order_acquire));
     }
 

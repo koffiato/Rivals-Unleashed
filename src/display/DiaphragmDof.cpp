@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "display/DiaphragmDof.h"
 
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/NoDestruct.h"
 
-#include <MinHook.h>
+#pragma warning(push, 0)
+#include <safetyhook.hpp>
+#pragma warning(pop)
 
 #include <d3d11.h>
 #include <windows.h>
@@ -14,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 namespace ru::display {
 
@@ -751,22 +756,12 @@ int                       g_cachedKernelRings = -1;
 int                       g_cachedTapCount    = 0;
 float                     g_cachedCatsEye     = 0.0f;
 
-std::atomic<FnDrawSpriteDof> g_origDrawSpriteDof{nullptr};
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+ru::NoDestruct<SafetyHookInline> g_drawSpriteDofHook{};
 std::atomic<bool>         g_installed{false};
 std::atomic<bool>         g_shuttingDown{false};
 std::atomic<uint32_t>     g_activeHookCalls{0};
 std::atomic<bool>         g_loggedFirstDraw{false};
-
-struct ActiveHookCallGuard {
-    ActiveHookCallGuard() noexcept {
-        g_activeHookCalls.fetch_add(1U, std::memory_order_acq_rel);
-    }
-    ~ActiveHookCallGuard() noexcept {
-        g_activeHookCalls.fetch_sub(1U, std::memory_order_release);
-    }
-    ActiveHookCallGuard(const ActiveHookCallGuard&) = delete;
-    ActiveHookCallGuard& operator=(const ActiveHookCallGuard&) = delete;
-};
 
 constexpr bool IsPlausiblePtr(uintptr_t addr) noexcept {
     return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
@@ -1838,7 +1833,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
 }
 
 void __fastcall Hooked_DrawSpriteDof(void* pps, void* renderCtx, const void* params) {
-    ActiveHookCallGuard guard;
+    ru::hooks::ScopedActiveCall<uint32_t> guard(g_activeHookCalls);
     if (!g_shuttingDown.load(std::memory_order_acquire)) {
         SpriteDofCallInputs inputs{};
         if (ExtractDrawSpriteDofInputsSeh(pps, renderCtx, params, inputs)) {
@@ -1849,8 +1844,8 @@ void __fastcall Hooked_DrawSpriteDof(void* pps, void* renderCtx, const void* par
     }
 
     // Fallback to original Frostbite drawSpriteDof if initialization failed or shutting down
-    if (const auto orig = g_origDrawSpriteDof.load(std::memory_order_acquire)) {
-        orig(pps, renderCtx, params);
+    if (*g_drawSpriteDofHook) {
+        g_drawSpriteDofHook->original<FnDrawSpriteDof>()(pps, renderCtx, params);
     }
 }
 
@@ -1871,32 +1866,16 @@ void InstallDiaphragmDof() noexcept {
         return;
     }
 
-    const MH_STATUS mhInit = MH_Initialize();
-    if (mhInit != MH_OK && mhInit != MH_ERROR_ALREADY_INITIALIZED) {
-        log::Error("DiaphragmDof: MH_Initialize failed (%d).", static_cast<int>(mhInit));
-        return;
-    }
-
-    auto* target = reinterpret_cast<LPVOID>(kAddrDrawSpriteDof);
-    FnDrawSpriteDof origFn = nullptr;
-    if (MH_CreateHook(
-            target,
-            reinterpret_cast<LPVOID>(&Hooked_DrawSpriteDof),
-            reinterpret_cast<LPVOID*>(&origFn)) != MH_OK) {
-        log::Error("DiaphragmDof: failed to create hook for PostProcessSystem::drawSpriteDof at 0x%llX.",
-                   static_cast<unsigned long long>(kAddrDrawSpriteDof));
-        return;
-    }
-    g_origDrawSpriteDof.store(origFn, std::memory_order_release);
     g_shuttingDown.store(false, std::memory_order_release);
-
-    if (MH_EnableHook(target) != MH_OK) {
-        MH_RemoveHook(target);
-        g_origDrawSpriteDof.store(nullptr, std::memory_order_release);
-        log::Error("DiaphragmDof: failed to enable hook for PostProcessSystem::drawSpriteDof at 0x%llX.",
+    auto hookRes = SafetyHookInline::create(
+        reinterpret_cast<void*>(kAddrDrawSpriteDof),
+        reinterpret_cast<void*>(&Hooked_DrawSpriteDof));
+    if (!hookRes) {
+        log::Error("DiaphragmDof: failed to create SafetyHookInline for PostProcessSystem::drawSpriteDof at 0x%llX.",
                    static_cast<unsigned long long>(kAddrDrawSpriteDof));
         return;
     }
+    g_drawSpriteDofHook = std::move(*hookRes);
 
     g_installed.store(true, std::memory_order_release);
     log::Info("DiaphragmDof: installed global 7-blade Cinema Prime Near+Far Bokeh hook @ 0x%llX.",
@@ -1909,19 +1888,10 @@ void ShutdownDiaphragmDof() noexcept {
     }
 
     g_shuttingDown.store(true, std::memory_order_release);
+    g_drawSpriteDofHook->reset();
 
-    auto* target = reinterpret_cast<LPVOID>(kAddrDrawSpriteDof);
-    MH_DisableHook(target);
-
-    for (int i = 0; i < 200 && g_activeHookCalls.load(std::memory_order_acquire) != 0U; ++i) {
-        Sleep(1);
-    }
-
-    if (g_activeHookCalls.load(std::memory_order_acquire) == 0U) {
-        MH_RemoveHook(target);
-        g_origDrawSpriteDof.store(nullptr, std::memory_order_release);
-    } else {
-        log::Warn("DiaphragmDof: %u hook call(s) still active at shutdown; retaining trampoline.",
+    if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+        log::Warn("DiaphragmDof: %u hook call(s) still active at shutdown.",
                   g_activeHookCalls.load(std::memory_order_acquire));
     }
 

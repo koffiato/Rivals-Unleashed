@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "display/SmaaT2xFix.h"
 
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 
-#include <MinHook.h>
+#pragma warning(push, 0)
 #include <safetyhook.hpp>
+#pragma warning(pop)
 
 #include <d3d11.h>
 #include <windows.h>
@@ -16,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <type_traits>
 
 namespace ru::display {
 
@@ -332,23 +335,15 @@ ID3D11Buffer* g_cb1 = nullptr;
 bool g_shaderCompileFailed = false;
 HMODULE g_d3dCompilerModule = nullptr;
 
-ru::NoDestruct<SafetyHookMid> g_midHookCaptureSmaaT2x{};
-FnDrawSmaaTemporalReprojection g_origDrawSmaaTemporalReprojection = nullptr;
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
+
+ru::NoDestruct<SafetyHookMid>    g_midHookCaptureSmaaT2x{};
+ru::NoDestruct<SafetyHookInline> g_drawSmaaHook{};
 bool g_canCallUpdateMatrices = false;
 std::atomic<bool> g_installed{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
 std::atomic<bool> g_loggedFirstCustomDraw{false};
-
-struct ActiveHookCallGuard {
-    ActiveHookCallGuard() noexcept {
-        g_activeHookCalls.fetch_add(1U, std::memory_order_acq_rel);
-    }
-    ~ActiveHookCallGuard() noexcept {
-        g_activeHookCalls.fetch_sub(1U, std::memory_order_release);
-    }
-    ActiveHookCallGuard(const ActiveHookCallGuard&) = delete;
-    ActiveHookCallGuard& operator=(const ActiveHookCallGuard&) = delete;
-};
 
 constexpr bool IsPlausiblePtr(uintptr_t addr) noexcept {
     return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
@@ -599,7 +594,7 @@ bool ComputeReprojectionMatrixFromViewsSeh(
 }
 
 void MidHook_CaptureSmaaT2xView(SafetyHookContext& ctx) {
-    ActiveHookCallGuard activeGuard;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     PendingT2xFrame frame{};
     if (!ComputeReprojectionMatrixFromViewsSeh(ctx.rsi, ctx.r15, frame)) {
         AcquireSRWLockExclusive(&g_frameLock);
@@ -922,8 +917,7 @@ void __fastcall Hooked_DrawSmaaTemporalReprojection(
     void* currTex,
     void* prevTex,
     void* velTex) {
-    ActiveHookCallGuard activeGuard;
-    const auto orig = g_origDrawSmaaTemporalReprojection;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
 
     PendingT2xFrame frame{};
     AcquireSRWLockExclusive(&g_frameLock);
@@ -944,8 +938,8 @@ void __fastcall Hooked_DrawSmaaTemporalReprojection(
         return;
     }
 
-    if (orig) {
-        orig(ppDrawCtx, currTex, prevTex, velTex);
+    if (*g_drawSmaaHook) {
+        g_drawSmaaHook->original<FnDrawSmaaTemporalReprojection>()(ppDrawCtx, currTex, prevTex, velTex);
     }
 }
 
@@ -1014,39 +1008,22 @@ void InstallSmaaT2xFix() {
                     kSigRenderViewUpdateMatrices,
                     sizeof(kSigRenderViewUpdateMatrices)) == 0;
 
-    auto midRes = safetyhook::MidHook::create(
-        reinterpret_cast<void*>(kAddrWorldRendererSmaaT2xHook),
-        &MidHook_CaptureSmaaT2xView);
-    if (!midRes) {
-        log::Error("SmaaT2xFix: failed to install mid-hook at 0x%llX.",
-                   static_cast<unsigned long long>(kAddrWorldRendererSmaaT2xHook));
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 100);
+    if (!tx.AddMid(
+            g_midHookCaptureSmaaT2x,
+            kAddrWorldRendererSmaaT2xHook,
+            &MidHook_CaptureSmaaT2xView,
+            "SmaaT2xFix::CaptureView") ||
+        !tx.AddInline(
+            g_drawSmaaHook,
+            kAddrDrawSmaaTemporalReprojection,
+            reinterpret_cast<void*>(&Hooked_DrawSmaaTemporalReprojection),
+            "SmaaT2xFix::DrawTemporalReprojection")) {
         g_installed.store(false, std::memory_order_release);
         return;
     }
-    g_midHookCaptureSmaaT2x = std::move(*midRes);
-
-    const MH_STATUS mhInit = MH_Initialize();
-    if (mhInit != MH_OK && mhInit != MH_ERROR_ALREADY_INITIALIZED) {
-        g_midHookCaptureSmaaT2x->reset();
-        g_installed.store(false, std::memory_order_release);
-        log::Error("SmaaT2xFix: MH_Initialize failed (%d).", static_cast<int>(mhInit));
-        return;
-    }
-
-    auto* drawSmaaTarget = reinterpret_cast<LPVOID>(kAddrDrawSmaaTemporalReprojection);
-    if (MH_CreateHook(
-            drawSmaaTarget,
-            reinterpret_cast<LPVOID>(&Hooked_DrawSmaaTemporalReprojection),
-            reinterpret_cast<LPVOID*>(&g_origDrawSmaaTemporalReprojection)) != MH_OK ||
-        MH_EnableHook(drawSmaaTarget) != MH_OK) {
-        MH_RemoveHook(drawSmaaTarget);
-        g_origDrawSmaaTemporalReprojection = nullptr;
-        g_midHookCaptureSmaaT2x->reset();
-        g_installed.store(false, std::memory_order_release);
-        log::Error("SmaaT2xFix: failed to hook drawSmaaTemporalReprojection at 0x%llX.",
-                   static_cast<unsigned long long>(kAddrDrawSmaaTemporalReprojection));
-        return;
-    }
+    tx.Commit();
 
     log::Info("SmaaT2xFix: armed view-capture mid-hook @ 0x%llX and temporal reprojection hook @ 0x%llX.",
               static_cast<unsigned long long>(kAddrWorldRendererSmaaT2xHook),
@@ -1075,21 +1052,10 @@ void ShutdownSmaaT2xFix() {
         return;
     }
 
-    auto* target = reinterpret_cast<LPVOID>(kAddrDrawSmaaTemporalReprojection);
-    if (g_origDrawSmaaTemporalReprojection) {
-        MH_DisableHook(target);
-    }
+    g_drawSmaaHook->reset();
     g_midHookCaptureSmaaT2x->reset();
 
-    for (int i = 0; i < 100 && g_activeHookCalls.load(std::memory_order_acquire) != 0U; ++i) {
-        Sleep(1);
-    }
-
-    if (g_origDrawSmaaTemporalReprojection &&
-        g_activeHookCalls.load(std::memory_order_acquire) == 0U) {
-        MH_RemoveHook(target);
-        g_origDrawSmaaTemporalReprojection = nullptr;
-    }
+    (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 100);
 
     AcquireSRWLockExclusive(&g_frameLock);
     g_pendingFrame = PendingT2xFrame{};

@@ -9,7 +9,6 @@
 #include "frostbite/Types.h"
 
 #include <windows.h>
-#include <MinHook.h>
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
 #pragma warning(pop)
@@ -42,7 +41,7 @@ constexpr uintptr_t kIatKernelGetCmdLineA    = 0x1413AA1F8ULL;
 constexpr uintptr_t kExecutionContextMidAddr = 0x14016860DULL;
 
 // Frostbite 3 SettingsManager singleton & leaf lookup routine in NFS14.exe v1.4.0.0 x64:
-// NOTE: 0x14016FAC0 is a leaf function (no .pdata entry), so we NEVER inline-hook it with MinHook;
+// NOTE: 0x14016FAC0 is a leaf function (no .pdata entry), so we NEVER inline-hook it;
 // instead we invoke it directly once Frostbite has initialized SettingsManager (*0x141CACD28 != 0).
 constexpr uintptr_t kSettingsManagerSingleton = 0x141CACD28ULL;
 constexpr uintptr_t kAddrSettingsGetContainer = 0x14016FAC0ULL;
@@ -156,12 +155,13 @@ void (*g_onEngineReadyCallback)() = nullptr;
 std::once_flag g_engineReadyOnce;
 std::atomic<bool> g_engineReadyFired{false};
 
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
-ru::NoDestruct<SafetyHookMid> g_executionContextHook{};
-FnLuaOptionSetFlush g_origLuaOptionSetFlush                           = nullptr;
-FnSettingsManagerApply g_origSettingsManagerApply                     = nullptr;
-FnConsoleFlushCommands g_origConsoleFlushCommands                     = nullptr;
+ru::NoDestruct<SafetyHookMid>    g_executionContextHook{};
+ru::NoDestruct<SafetyHookInline> g_luaOptionSetFlushHook{};
+ru::NoDestruct<SafetyHookInline> g_settingsManagerApplyHook{};
+ru::NoDestruct<SafetyHookInline> g_consoleFlushCommandsHook{};
 
 ru::NoDestruct<std::vector<std::string>> g_persistedArgStrings{};
 ru::NoDestruct<std::vector<char*>> g_persistedArgv{};
@@ -1919,34 +1919,29 @@ void SyncResolutionScaleContainersOnly() {
 }
 
 bool __fastcall Hooked_LuaOptionSetFlush(void* self) {
-    const bool flushed = g_origLuaOptionSetFlush ? g_origLuaOptionSetFlush(self) : false;
+    const bool flushed = *g_luaOptionSetFlushHook
+                             ? g_luaOptionSetFlushHook->original<FnLuaOptionSetFlush>()(self)
+                             : false;
     SyncFrostbiteSettings(false, true);
     return flushed;
 }
 
 void __fastcall Hooked_SettingsManagerApply(void* settingsMgr) {
-    if (g_origSettingsManagerApply) {
-        g_origSettingsManagerApply(settingsMgr);
+    if (*g_settingsManagerApplyHook) {
+        g_settingsManagerApplyHook->original<FnSettingsManagerApply>()(settingsMgr);
     }
     SyncFrostbiteSettings(false, true);
 }
 
 void __fastcall Hooked_ConsoleFlushCommands() {
-    if (g_origConsoleFlushCommands) {
-        g_origConsoleFlushCommands();
+    if (*g_consoleFlushCommandsHook) {
+        g_consoleFlushCommandsHook->original<FnConsoleFlushCommands>()();
     }
     SyncFrostbiteSettings(false, true);
 }
 
 void InstallLuaOptionSetFlushHooks() {
     if (!mem::IsMainExecutableRivalsX64()) {
-        return;
-    }
-
-    const MH_STATUS mhInit = MH_Initialize();
-    if (mhInit != MH_OK && mhInit != MH_ERROR_ALREADY_INITIALIZED) {
-        log::Warn("SettingsSync: MH_Initialize unavailable (%d); skipping LuaOptionSetManager flush hooks.",
-                  static_cast<int>(mhInit));
         return;
     }
 
@@ -1967,23 +1962,23 @@ void InstallLuaOptionSetFlushHooks() {
                              uintptr_t endAddr,
                              const uint8_t (&expectedSig)[16],
                              void* detour,
-                             void** origOut,
+                             ru::NoDestruct<SafetyHookInline>& outHook,
                              const char* label) -> bool {
-        if (!ru::hooks::VerifyFunctionPdata(beginAddr, endAddr, label, true) ||
-            !mem::IsMemoryReadable(beginAddr, sizeof(expectedSig)) ||
-            std::memcmp(reinterpret_cast<const void*>(beginAddr), expectedSig, sizeof(expectedSig)) != 0) {
+        if (!ru::hooks::VerifyFunctionPdataAndPrologue(
+                beginAddr, endAddr, expectedSig, sizeof(expectedSig), label, true)) {
             log::Warn("SettingsSync: .pdata or prologue mismatch on %s (0x%llX); skipping hook.",
                       label,
                       static_cast<unsigned long long>(beginAddr));
             return false;
         }
-        if (MH_CreateHook(reinterpret_cast<LPVOID>(beginAddr), detour, origOut) != MH_OK ||
-            MH_EnableHook(reinterpret_cast<LPVOID>(beginAddr)) != MH_OK) {
+        auto res = SafetyHookInline::create(reinterpret_cast<void*>(beginAddr), detour);
+        if (!res) {
             log::Warn("SettingsSync: failed to hook %s at 0x%llX.",
                       label,
                       static_cast<unsigned long long>(beginAddr));
             return false;
         }
+        outHook = std::move(*res);
         return true;
     };
 
@@ -1992,7 +1987,7 @@ void InstallLuaOptionSetFlushHooks() {
         kAddrLuaOptionSetFlushEnd,
         kSigLuaOptionSetFlush,
         reinterpret_cast<void*>(&Hooked_LuaOptionSetFlush),
-        reinterpret_cast<void**>(&g_origLuaOptionSetFlush),
+        g_luaOptionSetFlushHook,
         "LuaOptionSetManager::flush");
 
     const bool okSmApply = tryHookChecked(
@@ -2000,7 +1995,7 @@ void InstallLuaOptionSetFlushHooks() {
         kAddrSettingsManagerApplyEnd,
         kSigSettingsManagerApply,
         reinterpret_cast<void*>(&Hooked_SettingsManagerApply),
-        reinterpret_cast<void**>(&g_origSettingsManagerApply),
+        g_settingsManagerApplyHook,
         "SettingsManager::apply");
 
     const bool okConsoleFlush = tryHookChecked(
@@ -2008,7 +2003,7 @@ void InstallLuaOptionSetFlushHooks() {
         kAddrConsoleFlushCommandsEnd,
         kSigConsoleFlushCommands,
         reinterpret_cast<void*>(&Hooked_ConsoleFlushCommands),
-        reinterpret_cast<void**>(&g_origConsoleFlushCommands),
+        g_consoleFlushCommandsHook,
         "Console::flushQueuedCommands");
 
     log::Info(

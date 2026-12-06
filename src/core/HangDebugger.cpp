@@ -2,14 +2,16 @@
 #include "core/HangDebugger.h"
 
 #include "core/Config.h"
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/NoDestruct.h"
 
 #include <windows.h>
 #include <tlhelp32.h>
-#include <MinHook.h>
 #pragma warning(push, 0)
 #include <Zydis.h>
+#include <safetyhook.hpp>
 #pragma warning(pop)
 
 #include <algorithm>
@@ -18,6 +20,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <type_traits>
 #include <vector>
 
 namespace ru::diag {
@@ -38,8 +41,8 @@ int64_t               g_qpcFreq = 0;
 
 HANDLE                                  g_stopEvent                  = nullptr;
 HANDLE                                  g_watchdogThread             = nullptr;
-LPVOID                                  g_uefHookTarget              = nullptr;
-std::atomic<FnUnhandledExceptionFilter> g_origUnhandledExceptionFilter{nullptr};
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+ru::NoDestruct<SafetyHookInline>        g_uefHook{};
 std::atomic<uint32_t>                   g_activeExceptionFilterCalls{0};
 std::atomic<bool>                       g_crashLogged{false};
 
@@ -513,8 +516,9 @@ LONG WINAPI Hooked_UnhandledExceptionFilter(PEXCEPTION_POINTERS ep) {
         }
     }
 
-    const FnUnhandledExceptionFilter orig = g_origUnhandledExceptionFilter.load(std::memory_order_acquire);
-    return orig ? orig(ep) : EXCEPTION_CONTINUE_SEARCH;
+    return *g_uefHook
+               ? g_uefHook->original<FnUnhandledExceptionFilter>()(ep)
+               : EXCEPTION_CONTINUE_SEARCH;
 }
 
 bool InstallUnhandledCrashFilterHook() {
@@ -535,25 +539,14 @@ bool InstallUnhandledCrashFilterHook() {
         return false;
     }
 
-    LPVOID targetAddr = reinterpret_cast<LPVOID>(targetProc);
-    FnUnhandledExceptionFilter origLocal = nullptr;
-    const MH_STATUS stCreate = MH_CreateHook(
-        targetAddr,
-        reinterpret_cast<LPVOID>(&Hooked_UnhandledExceptionFilter),
-        reinterpret_cast<LPVOID*>(&origLocal));
-    if (stCreate != MH_OK) {
-        log::Warn("HangDebugger: MH_CreateHook(%s!UnhandledExceptionFilter) failed (%d).", moduleUsed, static_cast<int>(stCreate));
+    auto res = SafetyHookInline::create(
+        reinterpret_cast<void*>(targetProc),
+        reinterpret_cast<void*>(&Hooked_UnhandledExceptionFilter));
+    if (!res) {
+        log::Warn("HangDebugger: SafetyHookInline(%s!UnhandledExceptionFilter) failed.", moduleUsed);
         return false;
     }
-    g_origUnhandledExceptionFilter.store(origLocal, std::memory_order_release);
-    if (MH_EnableHook(targetAddr) != MH_OK) {
-        MH_RemoveHook(targetAddr);
-        g_origUnhandledExceptionFilter.store(nullptr, std::memory_order_release);
-        log::Warn("HangDebugger: MH_EnableHook(%s!UnhandledExceptionFilter) failed.", moduleUsed);
-        return false;
-    }
-
-    g_uefHookTarget = targetAddr;
+    g_uefHook = std::move(*res);
     return true;
 }
 
@@ -663,14 +656,9 @@ void ShutdownHangDebugger() {
         CloseHandle(g_stopEvent);
         g_stopEvent = nullptr;
     }
-    if (g_uefHookTarget) {
-        MH_DisableHook(g_uefHookTarget);
-        for (int i = 0; i < 200 && g_activeExceptionFilterCalls.load(std::memory_order_acquire) != 0U; ++i) {
-            Sleep(1);
-        }
-        MH_RemoveHook(g_uefHookTarget);
-        g_origUnhandledExceptionFilter.store(nullptr, std::memory_order_release);
-        g_uefHookTarget = nullptr;
+    if (*g_uefHook) {
+        g_uefHook->reset();
+        (void)ru::hooks::DrainActiveCalls(g_activeExceptionFilterCalls, 200);
     }
 }
 
