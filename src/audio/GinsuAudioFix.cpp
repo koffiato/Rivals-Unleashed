@@ -3,9 +3,11 @@
 
 #include "core/Config.h"
 #include "core/EngineSettings.h"
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 #include "core/SideTable.h"
 #include "frostbite/Types.h"
 
@@ -219,7 +221,7 @@ FnVehAudioEntityDtor                       g_origVehAudioEntityDtor    = nullptr
 std::atomic<bool>                 g_audioPatched{false};
 
 constexpr bool IsPlausibleUserAddr(uintptr_t addr) noexcept {
-    return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
+    return ru::seh::IsPlausibleUserPtr(addr);
 }
 
 bool VerifyPdataBounds(uintptr_t addr, uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
@@ -272,10 +274,8 @@ void InstallListenerOffsetPostFrameFix() {
     // Verify all 4 targets upfront before installing any hook so a mismatch cannot leave
     // Hook 1 active without race-free SoundManager staging.
     if (!VerifyPdataBounds(kAddrListenerOffsetPassHook, kAddrListenerOffsetCtor, kAddrListenerOffsetCtorEnd) ||
-        !mem::IsMemoryReadable(kAddrListenerOffsetPassCheck, sizeof(kExpectedListenerOffsetPassBytes)) ||
-        std::memcmp(reinterpret_cast<const void*>(kAddrListenerOffsetPassCheck),
-                    kExpectedListenerOffsetPassBytes,
-                    sizeof(kExpectedListenerOffsetPassBytes)) != 0) {
+        !ru::hooks::VerifyPrologueBytes(
+            kAddrListenerOffsetPassCheck, kExpectedListenerOffsetPassBytes, sizeof(kExpectedListenerOffsetPassBytes), "GinsuAudioFix::ListenerPass")) {
         log::Error("GinsuAudioFix: ClientListenerOffsetEntity::ctor bounds/bytes check failed at 0x%llX.",
                    static_cast<unsigned long long>(kAddrListenerOffsetPassHook));
         return;
@@ -288,65 +288,33 @@ void InstallListenerOffsetPostFrameFix() {
         return;
     }
 
-    if (!mem::IsMemoryReadable(kAddrSoundManagerAddListenerOff, sizeof(kExpectedAddListenerOffsetBytes)) ||
-        std::memcmp(reinterpret_cast<const void*>(kAddrSoundManagerAddListenerOff),
-                    kExpectedAddListenerOffsetBytes,
-                    sizeof(kExpectedAddListenerOffsetBytes)) != 0) {
-        log::Warn("GinsuAudioFix: SoundManager::addListenerOffset bytes mismatch at 0x%llX; skipping PostFrame listener offset.",
-                  static_cast<unsigned long long>(kAddrSoundManagerAddListenerOff));
+    if (!ru::hooks::VerifyPrologueBytes(
+            kAddrSoundManagerAddListenerOff, kExpectedAddListenerOffsetBytes, sizeof(kExpectedAddListenerOffsetBytes), "GinsuAudioFix::AddListenerOffset")) {
         return;
     }
 
     if (!VerifyPdataBounds(kAddrSoundManagerPostWaitAudio,
                            kAddrSoundManagerUpdateChunk2,
                            kAddrSoundManagerUpdateChunk2End) ||
-        !mem::IsMemoryReadable(kAddrSoundManagerWaitAudioCall, sizeof(kExpectedWaitAudioCallBytes)) ||
-        std::memcmp(reinterpret_cast<const void*>(kAddrSoundManagerWaitAudioCall),
-                    kExpectedWaitAudioCallBytes,
-                    sizeof(kExpectedWaitAudioCallBytes)) != 0) {
-        log::Warn("GinsuAudioFix: SoundManager::update waitAudio site mismatch at 0x%llX; skipping PostFrame listener offset.",
-                  static_cast<unsigned long long>(kAddrSoundManagerWaitAudioCall));
+        !ru::hooks::VerifyPrologueBytes(
+            kAddrSoundManagerWaitAudioCall, kExpectedWaitAudioCallBytes, sizeof(kExpectedWaitAudioCallBytes), "GinsuAudioFix::WaitAudio")) {
         return;
     }
 
-    auto passRes = SafetyHookMid::create(
-        reinterpret_cast<void*>(kAddrListenerOffsetPassHook),
-        &OnListenerOffsetUpdaterRegister);
-    auto commitRes = SafetyHookMid::create(
-        reinterpret_cast<void*>(kAddrSoundManagerPostWaitAudio),
-        &OnSoundManagerCommitListenerOffset);
-    auto addRes = SafetyHookMid::create(
-        reinterpret_cast<void*>(kAddrSoundManagerAddListenerOff),
-        &OnSoundManagerAddListenerOffset);
-    if (!passRes || !commitRes || !addRes) {
-        if (addRes) {
-            addRes->reset();
-        }
-        if (commitRes) {
-            commitRes->reset();
-        }
-        if (passRes) {
-            passRes->reset();
-        }
+    ru::hooks::HookTransaction tx;
+    if (!tx.AddMid(g_listenerOffsetPassHook, kAddrListenerOffsetPassHook, &OnListenerOffsetUpdaterRegister, "ListenerOffsetPassHook") ||
+        !tx.AddMid(g_soundMgrCommitOffsetHook, kAddrSoundManagerPostWaitAudio, &OnSoundManagerCommitListenerOffset, "SoundManagerPostWaitAudio") ||
+        !tx.AddMid(g_soundMgrAddOffsetHook, kAddrSoundManagerAddListenerOff, &OnSoundManagerAddListenerOffset, "SoundManagerAddListenerOffset") ||
+        !tx.AddVtablePatch(kVtableSlotListenerOffsetUpdate,
+                           reinterpret_cast<void*>(&Hook_ListenerOffsetUpdater_Update),
+                           reinterpret_cast<void**>(&g_origListenerOffsetUpdaterUpdate),
+                           "ClientListenerOffsetEntityUpdater::vt[2]")) {
+        tx.Rollback();
+        g_origListenerOffsetUpdaterUpdate = nullptr;
         log::Error("GinsuAudioFix: failed to install ListenerOffset PostFrame/staging hooks; rolled back.");
         return;
     }
-
-    if (!mem::PatchVtableSlot(
-            kVtableSlotListenerOffsetUpdate,
-            reinterpret_cast<void*>(&Hook_ListenerOffsetUpdater_Update),
-            reinterpret_cast<void**>(&g_origListenerOffsetUpdaterUpdate))) {
-        addRes->reset();
-        commitRes->reset();
-        passRes->reset();
-        log::Error("GinsuAudioFix: failed to patch ClientListenerOffsetEntityUpdater::vt[2] at 0x%llX; rolled back.",
-                   static_cast<unsigned long long>(kVtableSlotListenerOffsetUpdate));
-        return;
-    }
-
-    g_listenerOffsetPassHook   = std::move(*passRes);
-    g_soundMgrCommitOffsetHook = std::move(*commitRes);
-    g_soundMgrAddOffsetHook    = std::move(*addRes);
+    tx.Commit();
     g_listenerOffsetStagingArmed.store(true, std::memory_order_release);
 
     // Late-injection support: migrate an already-constructed updater from PreSim -> PostFrame.
@@ -546,12 +514,8 @@ void __fastcall Hook_VehAudioUpdater_Update(void* self, const fb::UpdateInfo* in
 
 void InstallVehicleAudioLogicWheelInterpFix() {
     if (!VerifyPdataBounds(kAddrVehAudioLogicUpdaterRegHook, kAddrVehAudioLogicCtor, kAddrVehAudioLogicCtorEnd) ||
-        !mem::IsMemoryReadable(kAddrVehAudioLogicUpdaterRegHook, sizeof(kExpectedVehAudioUpdaterRegBytes)) ||
-        std::memcmp(reinterpret_cast<const void*>(kAddrVehAudioLogicUpdaterRegHook),
-                    kExpectedVehAudioUpdaterRegBytes,
-                    sizeof(kExpectedVehAudioUpdaterRegBytes)) != 0) {
-        log::Warn("GinsuAudioFix: ClientVehicleAudioLogicEntity::ctor verification failed at 0x%llX.",
-                  static_cast<unsigned long long>(kAddrVehAudioLogicUpdaterRegHook));
+        !ru::hooks::VerifyPrologueBytes(
+            kAddrVehAudioLogicUpdaterRegHook, kExpectedVehAudioUpdaterRegBytes, sizeof(kExpectedVehAudioUpdaterRegBytes), "GinsuAudioFix::VehAudioCtor")) {
         return;
     }
 
@@ -565,52 +529,28 @@ void InstallVehicleAudioLogicWheelInterpFix() {
         return;
     }
 
-    auto regRes = SafetyHookMid::create(
-        reinterpret_cast<void*>(kAddrVehAudioLogicUpdaterRegHook),
-        &OnVehAudioUpdaterCreated);
-    if (!regRes) {
-        log::Warn("GinsuAudioFix: failed to install ClientVehicleAudioLogicEntity updater MidHook at 0x%llX.",
-                  static_cast<unsigned long long>(kAddrVehAudioLogicUpdaterRegHook));
-        return;
-    }
-
-    if (!mem::PatchVtableSlot(
-            kVtableSlotVehAudioUpdaterDtor,
-            reinterpret_cast<void*>(&Hook_VehAudioUpdater_Dtor),
-            reinterpret_cast<void**>(&g_origVehAudioUpdaterDtor))) {
-        regRes->reset();
-        log::Warn("GinsuAudioFix: failed to patch ClientVehicleAudioLogicEntityUpdater::dtor vtable slot.");
-        return;
-    }
-
-    if (!mem::PatchVtableSlot(
-            kVtableSlotVehAudioUpdaterUpdate,
-            reinterpret_cast<void*>(&Hook_VehAudioUpdater_Update),
-            reinterpret_cast<void**>(&g_origVehAudioUpdaterUpdate))) {
-        mem::PatchVtableSlot(kVtableSlotVehAudioUpdaterDtor,
-                             reinterpret_cast<void*>(g_origVehAudioUpdaterDtor), nullptr);
-        g_origVehAudioUpdaterDtor = nullptr;
-        regRes->reset();
-        log::Warn("GinsuAudioFix: failed to patch ClientVehicleAudioLogicEntityUpdater::update vtable slot; rolled back.");
-        return;
-    }
-
-    if (!mem::PatchVtableSlot(
-            kVtableSlotVehAudioEntityDtor,
-            reinterpret_cast<void*>(&Hook_VehAudioEntity_Dtor),
-            reinterpret_cast<void**>(&g_origVehAudioEntityDtor))) {
-        mem::PatchVtableSlot(kVtableSlotVehAudioUpdaterUpdate,
-                             reinterpret_cast<void*>(g_origVehAudioUpdaterUpdate), nullptr);
-        mem::PatchVtableSlot(kVtableSlotVehAudioUpdaterDtor,
-                             reinterpret_cast<void*>(g_origVehAudioUpdaterDtor), nullptr);
+    ru::hooks::HookTransaction tx;
+    if (!tx.AddMid(g_vehAudioUpdaterRegHook, kAddrVehAudioLogicUpdaterRegHook, &OnVehAudioUpdaterCreated, "VehAudioLogicUpdaterReg") ||
+        !tx.AddVtablePatch(kVtableSlotVehAudioUpdaterDtor,
+                           reinterpret_cast<void*>(&Hook_VehAudioUpdater_Dtor),
+                           reinterpret_cast<void**>(&g_origVehAudioUpdaterDtor),
+                           "VehAudioUpdater::dtor") ||
+        !tx.AddVtablePatch(kVtableSlotVehAudioUpdaterUpdate,
+                           reinterpret_cast<void*>(&Hook_VehAudioUpdater_Update),
+                           reinterpret_cast<void**>(&g_origVehAudioUpdaterUpdate),
+                           "VehAudioUpdater::update") ||
+        !tx.AddVtablePatch(kVtableSlotVehAudioEntityDtor,
+                           reinterpret_cast<void*>(&Hook_VehAudioEntity_Dtor),
+                           reinterpret_cast<void**>(&g_origVehAudioEntityDtor),
+                           "VehAudioEntity::dtor")) {
+        tx.Rollback();
+        g_origVehAudioEntityDtor    = nullptr;
         g_origVehAudioUpdaterUpdate = nullptr;
         g_origVehAudioUpdaterDtor   = nullptr;
-        regRes->reset();
-        log::Warn("GinsuAudioFix: failed to patch ClientVehicleAudioLogicEntity::dtor vtable slot; rolled back.");
+        log::Warn("GinsuAudioFix: failed to install ClientVehicleAudioLogicEntity wheel interp hooks; rolled back.");
         return;
     }
-
-    g_vehAudioUpdaterRegHook = std::move(*regRes);
+    tx.Commit();
 
     if (mem::IsMemoryReadable(kGlobalVehAudioLogicUpdater, sizeof(uintptr_t))) {
         void* const existing = *reinterpret_cast<void* const*>(kGlobalVehAudioLogicUpdater);
@@ -657,41 +597,25 @@ void OnWallTrackerLevelDelayLerp(SafetyHookContext& ctx) {
 }
 
 void InstallWallTrackerLerpDtFix() {
+    ru::hooks::HookTransaction tx;
     if (!VerifyPdataBounds(kAddrWallTrackerOrientLerpHook, kAddrWallTrackerChunk2, kAddrWallTrackerChunk2End) ||
         !VerifyPdataBounds(kAddrWallTrackerLevelDelayLerpHook, kAddrWallTrackerChunk2, kAddrWallTrackerChunk2End) ||
-        !mem::IsMemoryReadable(kAddrWallTrackerOrientLerpHook, sizeof(kExpectedWallTrackerOrientLerpBytes)) ||
-        !mem::IsMemoryReadable(kAddrWallTrackerLevelDelayLerpHook, sizeof(kExpectedWallTrackerLevelDelayLerpBytes)) ||
-        std::memcmp(reinterpret_cast<const void*>(kAddrWallTrackerOrientLerpHook),
-                    kExpectedWallTrackerOrientLerpBytes,
-                    sizeof(kExpectedWallTrackerOrientLerpBytes)) != 0 ||
-        std::memcmp(reinterpret_cast<const void*>(kAddrWallTrackerLevelDelayLerpHook),
-                    kExpectedWallTrackerLevelDelayLerpBytes,
-                    sizeof(kExpectedWallTrackerLevelDelayLerpBytes)) != 0) {
-        log::Warn("GinsuAudioFix: WallTrackerNode::update verification failed; skipping lerp dt scaling.");
+        !tx.AddMidVerified(g_wallTrackerOrientLerpHook,
+                           kAddrWallTrackerOrientLerpHook,
+                           kExpectedWallTrackerOrientLerpBytes,
+                           sizeof(kExpectedWallTrackerOrientLerpBytes),
+                           &OnWallTrackerOrientLerp,
+                           "WallTrackerNode::OrientationLerp") ||
+        !tx.AddMidVerified(g_wallTrackerLevelDelayLerpHook,
+                           kAddrWallTrackerLevelDelayLerpHook,
+                           kExpectedWallTrackerLevelDelayLerpBytes,
+                           sizeof(kExpectedWallTrackerLevelDelayLerpBytes),
+                           &OnWallTrackerLevelDelayLerp,
+                           "WallTrackerNode::MainLevelDelayLerp")) {
+        log::Warn("GinsuAudioFix: WallTrackerNode::update verification/hook failed; skipping lerp dt scaling.");
         return;
     }
-
-    auto orientRes = SafetyHookMid::create(
-        reinterpret_cast<void*>(kAddrWallTrackerOrientLerpHook),
-        &OnWallTrackerOrientLerp);
-    if (!orientRes) {
-        log::Warn("GinsuAudioFix: failed to install WallTrackerNode OrientationLerp MidHook at 0x%llX.",
-                  static_cast<unsigned long long>(kAddrWallTrackerOrientLerpHook));
-        return;
-    }
-
-    auto levelDelayRes = SafetyHookMid::create(
-        reinterpret_cast<void*>(kAddrWallTrackerLevelDelayLerpHook),
-        &OnWallTrackerLevelDelayLerp);
-    if (!levelDelayRes) {
-        orientRes->reset();
-        log::Warn("GinsuAudioFix: failed to install WallTrackerNode MainLevel/DelayLerp MidHook at 0x%llX.",
-                  static_cast<unsigned long long>(kAddrWallTrackerLevelDelayLerpHook));
-        return;
-    }
-
-    g_wallTrackerOrientLerpHook     = std::move(*orientRes);
-    g_wallTrackerLevelDelayLerpHook = std::move(*levelDelayRes);
+    tx.Commit();
 
     log::Info("GinsuAudioFix: WallTrackerNode per-frame lerps scaled for high-FPS AudioGraph delta time.");
 }

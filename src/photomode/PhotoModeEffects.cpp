@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "photomode/PhotoModeEffects.h"
 
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 #include "display/DiaphragmDof.h"
 #include "frostbite/Types.h"
 #include "photomode/PhotoModeCapture.h"
@@ -300,30 +302,11 @@ TonemapBaseline         g_tonemapBaseline{};
 int                     g_lastAppliedEvIndex = kDefaultExposureEvIndex;
 int                     g_exposureSnapFrames = 0;
 
-struct ActiveHookCallGuard {
-    ActiveHookCallGuard() noexcept {
-        g_activeHookCalls.fetch_add(1, std::memory_order_acq_rel);
-    }
-    ~ActiveHookCallGuard() noexcept {
-        g_activeHookCalls.fetch_sub(1, std::memory_order_acq_rel);
-    }
-    ActiveHookCallGuard(const ActiveHookCallGuard&) = delete;
-    ActiveHookCallGuard& operator=(const ActiveHookCallGuard&) = delete;
-};
-
-struct ActiveCguCallGuard {
-    ActiveCguCallGuard() noexcept {
-        g_activeCguCalls.fetch_add(1, std::memory_order_acq_rel);
-    }
-    ~ActiveCguCallGuard() noexcept {
-        g_activeCguCalls.fetch_sub(1, std::memory_order_acq_rel);
-    }
-    ActiveCguCallGuard(const ActiveCguCallGuard&) = delete;
-    ActiveCguCallGuard& operator=(const ActiveCguCallGuard&) = delete;
-};
+using ActiveHookCallGuard = ru::hooks::ScopedActiveCall<int>;
+using ActiveCguCallGuard  = ru::hooks::ScopedActiveCall<int>;
 
 constexpr bool IsPlausiblePtr(uintptr_t addr) noexcept {
-    return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
+    return ru::seh::IsPlausibleUserPtr(addr);
 }
 
 bool VerifyFunctionPdataAndPrologue(
@@ -331,30 +314,7 @@ bool VerifyFunctionPdataAndPrologue(
     uintptr_t expectedMinEnd,
     const uint8_t expectedPrologue[16],
     const char* name) noexcept {
-    DWORD64 imageBase = 0;
-    const PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(static_cast<DWORD64>(fnStart), &imageBase, nullptr);
-    if (!rf || imageBase == 0) {
-        ru::log::Error("PhotoModeEffects: .pdata missing for %s @ 0x%llX.", name, static_cast<unsigned long long>(fnStart));
-        return false;
-    }
-    const uintptr_t actualStart = static_cast<uintptr_t>(imageBase) + rf->BeginAddress;
-    const uintptr_t actualEnd   = static_cast<uintptr_t>(imageBase) + rf->EndAddress;
-    if (actualStart != fnStart || actualEnd < expectedMinEnd) {
-        ru::log::Error(
-            "PhotoModeEffects: .pdata mismatch for %s (got 0x%llX..0x%llX, expected 0x%llX..>=0x%llX).",
-            name,
-            static_cast<unsigned long long>(actualStart),
-            static_cast<unsigned long long>(actualEnd),
-            static_cast<unsigned long long>(fnStart),
-            static_cast<unsigned long long>(expectedMinEnd));
-        return false;
-    }
-    if (!ru::mem::IsMemoryReadable(fnStart, 16) ||
-        std::memcmp(reinterpret_cast<const void*>(fnStart), expectedPrologue, 16) != 0) {
-        ru::log::Error("PhotoModeEffects: 16-byte prologue mismatch for %s @ 0x%llX.", name, static_cast<unsigned long long>(fnStart));
-        return false;
-    }
-    return true;
+    return ru::hooks::VerifyFunctionPdataAndPrologue(fnStart, expectedMinEnd, expectedPrologue, 16, name, false);
 }
 
 // ============================================================================
@@ -1090,8 +1050,8 @@ void __fastcall Hook_ColorGradingUpdater_Update(
     void* lutVecPtr,
     const void* colorTransformMat4,
     void* gpps) {
-    ActiveHookCallGuard guard;
-    ActiveCguCallGuard cguGuard;
+    ActiveHookCallGuard guard(g_activeHookCalls);
+    ActiveCguCallGuard cguGuard(g_activeCguCalls);
 
     if (g_effectsActive.load(std::memory_order_acquire) &&
         g_lutHooksReady.load(std::memory_order_acquire)) {
@@ -1146,7 +1106,7 @@ bool __fastcall Hook_Dx11RenderDevice_LockTexture(
     uint32_t mipLevel,
     uint32_t lockFlags,
     MappedTexture* outMapped) {
-    ActiveHookCallGuard guard;
+    ActiveHookCallGuard guard(g_activeHookCalls);
 
     if (const uint8_t* pixels = LookupShippedLutPixels(tex); pixels != nullptr) {
         if (outMapped != nullptr) {
@@ -1164,7 +1124,7 @@ void __fastcall Hook_Dx11RenderDevice_UnlockTexture(
     void* device,
     void* tex,
     uint32_t mipLevel) {
-    ActiveHookCallGuard guard;
+    ActiveHookCallGuard guard(g_activeHookCalls);
 
     if (IsShippedLutSentinelTexture(tex)) {
         return;
@@ -1174,7 +1134,7 @@ void __fastcall Hook_Dx11RenderDevice_UnlockTexture(
 }
 
 void __fastcall Hook_Vem_UpdateStates(void* vem) {
-    ActiveHookCallGuard guard;
+    ActiveHookCallGuard guard(g_activeHookCalls);
 
     g_hookVemUpdateStates->fastcall<void>(vem);
 
@@ -1212,7 +1172,7 @@ void __fastcall Hook_RacingFeatures_DrawRadialMotionBlur(
     void* renderView,
     void* param5,
     void* param6) {
-    ActiveHookCallGuard guard;
+    ActiveHookCallGuard guard(g_activeHookCalls);
 
     if (g_effectsActive.load(std::memory_order_acquire) &&
         g_suppressRadialMotionBlur.load(std::memory_order_acquire)) {
@@ -1307,18 +1267,35 @@ void InstallPhotoModeEffects() noexcept {
 
     g_lutHooksReady.store(false, std::memory_order_release);
 
-    const bool okCgu    = installOne(
+    ru::hooks::HookTransaction lutTx;
+    lutTx.SetDrainCounter(&g_activeCguCalls, 200);
+    const bool okCgu = lutTx.AddInlineVerified(
         g_hookColorGradingUpdate, kAddrColorGradingUpdate, kAddrColorGradingUpdateEnd,
-        kPrologueColorGradingUpdate, reinterpret_cast<void*>(&Hook_ColorGradingUpdater_Update),
+        kPrologueColorGradingUpdate, sizeof(kPrologueColorGradingUpdate),
+        reinterpret_cast<void*>(&Hook_ColorGradingUpdater_Update),
         "ColorGradingUpdater::update");
-    const bool okLock   = installOne(
+    const bool okLock = okCgu && lutTx.AddInlineVerified(
         g_hookDx11LockTexture, kAddrDx11LockTexture, kAddrDx11LockTextureEnd,
-        kPrologueDx11LockTexture, reinterpret_cast<void*>(&Hook_Dx11RenderDevice_LockTexture),
+        kPrologueDx11LockTexture, sizeof(kPrologueDx11LockTexture),
+        reinterpret_cast<void*>(&Hook_Dx11RenderDevice_LockTexture),
         "Dx11RenderDevice::lockTexture");
-    const bool okUnlock = installOne(
+    const bool okUnlock = okLock && lutTx.AddInlineVerified(
         g_hookDx11UnlockTexture, kAddrDx11UnlockTexture, kAddrDx11UnlockTextureEnd,
-        kPrologueDx11UnlockTexture, reinterpret_cast<void*>(&Hook_Dx11RenderDevice_UnlockTexture),
+        kPrologueDx11UnlockTexture, sizeof(kPrologueDx11UnlockTexture),
+        reinterpret_cast<void*>(&Hook_Dx11RenderDevice_UnlockTexture),
         "Dx11RenderDevice::unlockTexture");
+
+    if (okCgu && okLock && okUnlock) {
+        lutTx.Commit();
+        g_lutHooksReady.store(true, std::memory_order_release);
+    } else {
+        g_lutHooksReady.store(false, std::memory_order_release);
+        lutTx.Rollback();
+        ru::log::Error(
+            "PhotoModeEffects: partial LUT hook failure (cgu=%d lock=%d unlock=%d); rolled back LUT hooks.",
+            okCgu ? 1 : 0, okLock ? 1 : 0, okUnlock ? 1 : 0);
+    }
+
     const bool okVem    = installOne(
         g_hookVemUpdateStates, kAddrVemUpdateStates, kAddrVemUpdateStatesEnd,
         kPrologueVemUpdateStates, reinterpret_cast<void*>(&Hook_Vem_UpdateStates),
@@ -1327,27 +1304,6 @@ void InstallPhotoModeEffects() noexcept {
         g_hookDrawRadialMotionBlur, kAddrDrawRadialMotionBlur, kAddrDrawRadialMotionBlurEnd,
         kPrologueDrawRadialMotionBlur, reinterpret_cast<void*>(&Hook_RacingFeatures_DrawRadialMotionBlur),
         "RacingFeatures::drawRadialMotionBlur");
-
-    if (okCgu && okLock && okUnlock) {
-        g_lutHooksReady.store(true, std::memory_order_release);
-    } else {
-        g_lutHooksReady.store(false, std::memory_order_release);
-        if (okCgu && *g_hookColorGradingUpdate) {
-            g_hookColorGradingUpdate->reset();
-            for (int spin = 0; spin < 200 && g_activeCguCalls.load(std::memory_order_acquire) > 0; ++spin) {
-                Sleep(1);
-            }
-        }
-        if (okUnlock && *g_hookDx11UnlockTexture) {
-            g_hookDx11UnlockTexture->reset();
-        }
-        if (okLock && *g_hookDx11LockTexture) {
-            g_hookDx11LockTexture->reset();
-        }
-        ru::log::Error(
-            "PhotoModeEffects: partial LUT hook failure (cgu=%d lock=%d unlock=%d); rolled back LUT hooks.",
-            okCgu ? 1 : 0, okLock ? 1 : 0, okUnlock ? 1 : 0);
-    }
 
     g_hooksInstalled.store(true, std::memory_order_release);
     ru::log::Info(
@@ -1374,18 +1330,14 @@ void ShutdownPhotoModeEffects() noexcept {
         g_hookVemUpdateStates->reset();
         g_hookColorGradingUpdate->reset();
 
-        for (int spin = 0; spin < 200 && g_activeCguCalls.load(std::memory_order_acquire) > 0; ++spin) {
-            Sleep(1);
-        }
+        (void)ru::hooks::DrainActiveCalls(g_activeCguCalls, 200);
 
         // Phase 2: now that no ColorGradingUpdater::update invocation can pass sentinel LUT keys,
         // unhook lockTexture / unlockTexture and drain any remaining hook invocations.
         g_hookDx11UnlockTexture->reset();
         g_hookDx11LockTexture->reset();
 
-        for (int spin = 0; spin < 200 && g_activeHookCalls.load(std::memory_order_acquire) > 0; ++spin) {
-            Sleep(1);
-        }
+        (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
     }
 
     // Now that all hooks (including VEM::updateStates) are unhooked & drained, restore original

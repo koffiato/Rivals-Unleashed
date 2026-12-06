@@ -5,6 +5,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 #include "frostbite/Types.h"
 
 #include <windows.h>
@@ -249,7 +250,7 @@ std::atomic<size_t> g_interpolatedMultiplierCount{0};
 // ============================================================================
 
 __forceinline bool IsPlausibleUserAddr(uintptr_t addr) noexcept {
-    return addr >= 0x100000ULL && addr <= 0x00007FFFFFFEFFFFULL;
+    return ru::seh::IsPlausibleUserPtr(addr);
 }
 
 __forceinline bool IsPlausibleInstanceAddr(uintptr_t addr) noexcept {
@@ -271,27 +272,11 @@ __forceinline bool IsPlausibleInstanceAddr(uintptr_t addr) noexcept {
 }
 
 bool SafeReadPtrSeh(uintptr_t addr, uintptr_t& outVal) noexcept {
-    if (!IsPlausibleUserAddr(addr) || (addr & 0x7ULL) != 0) {
-        return false;
-    }
-    __try {
-        outVal = *reinterpret_cast<const uintptr_t*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return ru::seh::SafeReadPtr(addr, outVal);
 }
 
 bool SafeReadI32Seh(uintptr_t addr, fb::s32& outVal) noexcept {
-    if (!IsPlausibleUserAddr(addr) || (addr & 0x3ULL) != 0) {
-        return false;
-    }
-    __try {
-        outVal = *reinterpret_cast<const fb::s32*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+    return ru::seh::SafeReadI32(addr, outVal);
 }
 
 bool SafeTouchSpanSeh(uintptr_t addr, size_t byteLen) noexcept {

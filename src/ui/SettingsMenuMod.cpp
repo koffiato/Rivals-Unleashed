@@ -3,9 +3,11 @@
 
 #include "core/Config.h"
 #include "core/EngineSettings.h"
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 #include "display/DisplayAndInputFix.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
@@ -532,79 +534,18 @@ bool SafeCopyCustomStringSeh(const char* sid, char* outBuf, uint32_t bufSize) no
 }
 
 // ============================================================================
-// Permanent Aligned EBX Allocator & Low-Level SEH Helpers
+// Permanent Aligned EBX Allocator & Shared Low-Level SEH Helpers
 // ============================================================================
 
-__forceinline bool IsPlausibleAddr(uintptr_t addr) noexcept {
-    return addr >= 0x100000ULL && addr <= 0x00007FFFFFFEFFFFULL;
-}
+using ru::seh::SafeReadPtr;
+using ru::seh::SafeReadI32;
+using ru::seh::SafeReadU32;
+using ru::seh::SafeReadU8;
+using ru::seh::SafeReadCStr;
+using ru::seh::WriteFieldSafe;
 
-bool SafeReadPtr(uintptr_t addr, uintptr_t& out) noexcept {
-    if (!IsPlausibleAddr(addr) || (addr & 0x7ULL) != 0) {
-        return false;
-    }
-    __try {
-        out = *reinterpret_cast<const uintptr_t*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool SafeReadI32(uintptr_t addr, int32_t& out) noexcept {
-    if (!IsPlausibleAddr(addr) || (addr & 0x3ULL) != 0) {
-        return false;
-    }
-    __try {
-        out = *reinterpret_cast<const int32_t*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool SafeReadU32(uintptr_t addr, uint32_t& out) noexcept {
-    if (!IsPlausibleAddr(addr) || (addr & 0x3ULL) != 0) {
-        return false;
-    }
-    __try {
-        out = *reinterpret_cast<const uint32_t*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool SafeReadU8(uintptr_t addr, uint8_t& out) noexcept {
-    if (!IsPlausibleAddr(addr)) {
-        return false;
-    }
-    __try {
-        out = *reinterpret_cast<const uint8_t*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool SafeReadCStr(uintptr_t ptrAddr, const char*& outStr) noexcept {
-    outStr = nullptr;
-    uintptr_t strPtr = 0;
-    if (!SafeReadPtr(ptrAddr, strPtr) || !IsPlausibleAddr(strPtr)) {
-        return false;
-    }
-    __try {
-        const char* p = reinterpret_cast<const char*>(strPtr);
-        for (size_t i = 0; i < 256; ++i) {
-            if (p[i] == '\0') {
-                outStr = p;
-                return true;
-            }
-        }
-        return false;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+constexpr bool IsPlausibleAddr(uintptr_t addr) noexcept {
+    return ru::seh::IsPlausibleUserPtr(addr);
 }
 
 void* AllocPermanentAligned(size_t size, size_t alignment = 16) noexcept {
@@ -693,20 +634,6 @@ size_t ReadFbArraySpan(uintptr_t arrayFieldAddr, const T*& outPtr) noexcept {
     }
     outPtr = reinterpret_cast<const T*>(dataAddr);
     return static_cast<size_t>(count);
-}
-
-template <typename T>
-void WriteFieldSafe(uintptr_t fieldAddr, const T& value) {
-    bool wroteDirect = false;
-    __try {
-        *reinterpret_cast<T*>(fieldAddr) = value;
-        wroteDirect = true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        wroteDirect = false;
-    }
-    if (!wroteDirect) {
-        mem::PatchBytes(fieldAddr, &value, sizeof(T));
-    }
 }
 
 // ============================================================================
@@ -5550,29 +5477,8 @@ bool TryInstallInlineHook(
     ru::NoDestruct<SafetyHookInline>& outHook,
     const char* label,
     const uint8_t (&expectedProlog)[16]) {
-    if (!mem::IsMemoryReadable(targetAddr, sizeof(expectedProlog))) {
-        log::Warn("SettingsMenuMod: %s (0x%llX) not readable; skipping.", label, static_cast<unsigned long long>(targetAddr));
-        return false;
-    }
-
-    DWORD64 imageBase = 0;
-    RUNTIME_FUNCTION* rtFn = RtlLookupFunctionEntry(static_cast<DWORD64>(targetAddr), &imageBase, nullptr);
-    if (!rtFn) {
-        log::Warn("SettingsMenuMod: %s (0x%llX) missing .pdata entry; skipping.", label, static_cast<unsigned long long>(targetAddr));
-        return false;
-    }
-    const uintptr_t beginAddr = static_cast<uintptr_t>(imageBase) + static_cast<uintptr_t>(rtFn->BeginAddress);
-    if (beginAddr != targetAddr) {
-        log::Warn(
-            "SettingsMenuMod: %s (0x%llX) .pdata BeginAddress mismatch (0x%llX); skipping.",
-            label,
-            static_cast<unsigned long long>(targetAddr),
-            static_cast<unsigned long long>(beginAddr));
-        return false;
-    }
-
-    if (std::memcmp(reinterpret_cast<const void*>(targetAddr), expectedProlog, sizeof(expectedProlog)) != 0) {
-        log::Warn("SettingsMenuMod: %s (0x%llX) prologue mismatch; skipping.", label, static_cast<unsigned long long>(targetAddr));
+    if (!ru::hooks::VerifyFunctionPdataAndPrologue(
+            targetAddr, targetAddr, expectedProlog, sizeof(expectedProlog), label, false)) {
         return false;
     }
 

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "photomode/PhotoModeWorld.h"
 
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 #include "frostbite/Types.h"
 #include "interpolation/DriverAndAero.h"
 
@@ -301,19 +303,10 @@ bool                g_aeroWasOverridden = false;
 HiddenDriverEntry   g_hiddenDrivers[kMaxHiddenDrivers]{};
 int                 g_hiddenDriverCount = 0;
 
-struct WorldHookCallGuard {
-    WorldHookCallGuard() noexcept {
-        g_worldActiveHookCalls.fetch_add(1, std::memory_order_acq_rel);
-    }
-    ~WorldHookCallGuard() noexcept {
-        g_worldActiveHookCalls.fetch_sub(1, std::memory_order_acq_rel);
-    }
-    WorldHookCallGuard(const WorldHookCallGuard&) = delete;
-    WorldHookCallGuard& operator=(const WorldHookCallGuard&) = delete;
-};
+using WorldHookCallGuard = ru::hooks::ScopedActiveCall<int>;
 
 constexpr bool IsPlausiblePtr(uintptr_t addr) noexcept {
-    return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
+    return ru::seh::IsPlausibleUserPtr(addr);
 }
 
 float WrapTodHours(float hours) noexcept {
@@ -336,30 +329,7 @@ bool VerifyFunctionPdataAndPrologue(
     uintptr_t expectedMinEnd,
     const uint8_t expectedPrologue[16],
     const char* name) noexcept {
-    DWORD64 imageBase = 0;
-    const PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(static_cast<DWORD64>(fnStart), &imageBase, nullptr);
-    if (!rf || imageBase == 0) {
-        ru::log::Error("PhotoModeWorld: .pdata missing for %s @ 0x%llX.", name, static_cast<unsigned long long>(fnStart));
-        return false;
-    }
-    const uintptr_t actualStart = static_cast<uintptr_t>(imageBase) + rf->BeginAddress;
-    const uintptr_t actualEnd   = static_cast<uintptr_t>(imageBase) + rf->EndAddress;
-    if (actualStart != fnStart || actualEnd < expectedMinEnd) {
-        ru::log::Error(
-            "PhotoModeWorld: .pdata mismatch for %s (got 0x%llX..0x%llX, expected 0x%llX..>=0x%llX).",
-            name,
-            static_cast<unsigned long long>(actualStart),
-            static_cast<unsigned long long>(actualEnd),
-            static_cast<unsigned long long>(fnStart),
-            static_cast<unsigned long long>(expectedMinEnd));
-        return false;
-    }
-    if (!ru::mem::IsMemoryReadable(fnStart, 16) ||
-        std::memcmp(reinterpret_cast<const void*>(fnStart), expectedPrologue, 16) != 0) {
-        ru::log::Error("PhotoModeWorld: 16-byte prologue mismatch for %s @ 0x%llX.", name, static_cast<unsigned long long>(fnStart));
-        return false;
-    }
-    return true;
+    return ru::hooks::VerifyFunctionPdataAndPrologue(fnStart, expectedMinEnd, expectedPrologue, 16, name, false);
 }
 
 // ============================================================================
@@ -1714,7 +1684,7 @@ void CancelTodRestore() noexcept {
 // ============================================================================
 
 void __fastcall Hook_TodEntity_Update(void* self, const fb::UpdateInfo* updateInfo) {
-    WorldHookCallGuard guard;
+    WorldHookCallGuard guard(g_worldActiveHookCalls);
 
     const bool overrideOn = g_todOverrideActive.load(std::memory_order_acquire);
     if (overrideOn) {
@@ -1863,13 +1833,13 @@ void __fastcall Hook_TodEntity_Update(void* self, const fb::UpdateInfo* updateIn
 }
 
 void __fastcall Hook_TodEntity_BlendVE(void* self, uint32_t prevIdx, uint32_t nextIdx) {
-    WorldHookCallGuard guard;
+    WorldHookCallGuard guard(g_worldActiveHookCalls);
     g_hookTodEntityBlendVE->fastcall<void>(self, prevIdx, nextIdx);
     SanitizeTodBlendVeSeh(static_cast<uint8_t*>(self), prevIdx, nextIdx);
 }
 
 void __fastcall Hook_Weather_OnPropertyChanged(void* self, const void* propNotification) {
-    WorldHookCallGuard guard;
+    WorldHookCallGuard guard(g_worldActiveHookCalls);
     if (g_worldActive.load(std::memory_order_acquire) &&
         g_weatherOverrideActive.load(std::memory_order_acquire)) {
         // Suppress dynamic weather schematic overwrites while Photo Mode weather override is active.
@@ -1882,7 +1852,7 @@ void __fastcall Hook_Driver_OnPostPhysicsUpdateSync(
     void* self,
     const fb::UpdateInfo* updateInfo,
     void* player) {
-    WorldHookCallGuard guard;
+    WorldHookCallGuard guard(g_worldActiveHookCalls);
 
     if (g_worldActive.load(std::memory_order_acquire)) {
         if (!g_showDriverDesired.load(std::memory_order_acquire)) {
@@ -1903,7 +1873,7 @@ void __fastcall Hook_Light_OnPostPhysicsUpdateSync(
     void* self,
     const fb::UpdateInfo* updateInfo,
     void* player) {
-    WorldHookCallGuard guard;
+    WorldHookCallGuard guard(g_worldActiveHookCalls);
 
     if (g_worldActive.load(std::memory_order_acquire) &&
         g_anyLightOverrideActive.load(std::memory_order_acquire) &&
@@ -2030,9 +2000,7 @@ void ShutdownPhotoModeWorld() noexcept {
     g_hookTodEntityBlendVE->reset();
     g_hookTodEntityUpdate->reset();
 
-    for (int spin = 0; spin < 200 && g_worldActiveHookCalls.load(std::memory_order_acquire) > 0; ++spin) {
-        Sleep(1);
-    }
+    (void)ru::hooks::DrainActiveCalls(g_worldActiveHookCalls, 200);
 }
 
 void OnPhotoModeEnterWorld() noexcept {

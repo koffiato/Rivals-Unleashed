@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "photomode/PhotoModeUI.h"
 
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
 #include "ui/SettingsMenuMod.h"
@@ -338,93 +340,18 @@ float EvalVanillaButtonFlashAlpha(float bgClockSec) noexcept {
 }
 
 // ============================================================================
-// Low-Level SEH Memory Helpers (Zero-Syscall, Trivially Destructible Locals)
+// Shared Low-Level SEH Memory Helpers
 // ============================================================================
 
-__forceinline bool IsPlausibleAddr(uintptr_t addr) noexcept {
-    return addr >= 0x100000ULL && addr <= 0x00007FFFFFFEFFFFULL;
-}
+using ru::seh::SafeReadPtr;
+using ru::seh::SafeReadI32;
+using ru::seh::SafeReadU8;
+using ru::seh::SafeReadCStr;
+using ru::seh::SafeWriteU8;
+using ru::seh::WriteFieldSafe;
 
-bool SafeReadPtr(uintptr_t addr, uintptr_t& out) noexcept {
-    if (!IsPlausibleAddr(addr) || (addr & 0x7ULL) != 0) {
-        return false;
-    }
-    __try {
-        out = *reinterpret_cast<const uintptr_t*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool SafeReadI32(uintptr_t addr, int32_t& out) noexcept {
-    if (!IsPlausibleAddr(addr) || (addr & 0x3ULL) != 0) {
-        return false;
-    }
-    __try {
-        out = *reinterpret_cast<const int32_t*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool SafeReadU8(uintptr_t addr, uint8_t& out) noexcept {
-    if (!IsPlausibleAddr(addr)) {
-        return false;
-    }
-    __try {
-        out = *reinterpret_cast<const uint8_t*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool SafeReadCStr(uintptr_t ptrAddr, const char*& outStr) noexcept {
-    outStr = nullptr;
-    uintptr_t strPtr = 0;
-    if (!SafeReadPtr(ptrAddr, strPtr) || !IsPlausibleAddr(strPtr)) {
-        return false;
-    }
-    __try {
-        const char* p = reinterpret_cast<const char*>(strPtr);
-        for (size_t i = 0; i < 256; ++i) {
-            if (p[i] == '\0') {
-                outStr = p;
-                return true;
-            }
-        }
-        return false;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-template <typename T>
-void WriteFieldSafe(uintptr_t fieldAddr, const T& value) noexcept {
-    bool wroteDirect = false;
-    __try {
-        *reinterpret_cast<T*>(fieldAddr) = value;
-        wroteDirect = true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        wroteDirect = false;
-    }
-    if (!wroteDirect) {
-        mem::PatchBytes(fieldAddr, &value, sizeof(T));
-    }
-}
-
-bool SafeWriteU8(uintptr_t addr, uint8_t val) noexcept {
-    if (!IsPlausibleAddr(addr)) {
-        return false;
-    }
-    __try {
-        *reinterpret_cast<uint8_t*>(addr) = val;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
+constexpr bool IsPlausibleAddr(uintptr_t addr) noexcept {
+    return ru::seh::IsPlausibleUserPtr(addr);
 }
 
 bool SafeWriteVec3(uintptr_t addr, float x, float y, float z) noexcept {
@@ -867,14 +794,7 @@ ru::NoDestruct<SafetyHookInline> g_screenDestroyHook{};
 ru::NoDestruct<SafetyHookInline> g_waypointRenderHook{};
 ru::NoDestruct<SafetyHookInline> g_uiElementInitHook{};
 
-struct ScopedHookCall {
-    ScopedHookCall() noexcept {
-        g_activeHookCalls.fetch_add(1, std::memory_order_acq_rel);
-    }
-    ~ScopedHookCall() noexcept {
-        g_activeHookCalls.fetch_sub(1, std::memory_order_acq_rel);
-    }
-};
+using ScopedHookCall = ru::hooks::ScopedActiveCall<int32_t>;
 
 int64_t QueryNowQpc() noexcept {
     LARGE_INTEGER li{};
@@ -3787,7 +3707,7 @@ bool IsPhotoModeScreenEntitySeh(const void* screenRenderEnt) noexcept {
 }
 
 void __fastcall Hooked_ScreenRenderEntityRender(void* self) {
-    ScopedHookCall activeCall;
+    ScopedHookCall activeCall(g_activeHookCalls);
 
     if (g_shuttingDown.load(std::memory_order_acquire) || !self) {
         g_screenRenderHook->call<void>(self);
@@ -3877,7 +3797,7 @@ void __fastcall Hooked_ScreenRenderEntityRender(void* self) {
 }
 
 void __fastcall Hooked_ScreenRenderDestroyScreen(void* self) {
-    ScopedHookCall activeCall;
+    ScopedHookCall activeCall(g_activeHookCalls);
 
     if (!g_shuttingDown.load(std::memory_order_acquire) && self && IsPhotoModeScreenEntitySeh(self)) {
         uint8_t inRender = 0;
@@ -3894,7 +3814,7 @@ void __fastcall Hooked_ScreenRenderDestroyScreen(void* self) {
 }
 
 void __fastcall Hooked_WaypointRenderEntityRender(void* self) {
-    ScopedHookCall activeCall;
+    ScopedHookCall activeCall(g_activeHookCalls);
 
     if (!g_shuttingDown.load(std::memory_order_acquire) &&
         g_uiActive.load(std::memory_order_acquire)) {
@@ -3904,7 +3824,7 @@ void __fastcall Hooked_WaypointRenderEntityRender(void* self) {
 }
 
 void __fastcall Hooked_UIElementEntityInit(void* self) {
-    ScopedHookCall activeCall;
+    ScopedHookCall activeCall(g_activeHookCalls);
 
     g_uiElementInitHook->call<void>(self);
 
@@ -3941,29 +3861,8 @@ bool TryInstallInlineHook(
     ru::NoDestruct<SafetyHookInline>& outHook,
     const char* label,
     const uint8_t (&expectedProlog)[16]) {
-    if (!mem::IsMemoryReadable(targetAddr, sizeof(expectedProlog))) {
-        log::Warn("PhotoModeUI: %s (0x%llX) not readable; skipping.", label, static_cast<unsigned long long>(targetAddr));
-        return false;
-    }
-
-    DWORD64 imageBase = 0;
-    RUNTIME_FUNCTION* rtFn = RtlLookupFunctionEntry(static_cast<DWORD64>(targetAddr), &imageBase, nullptr);
-    if (!rtFn) {
-        log::Warn("PhotoModeUI: %s (0x%llX) missing .pdata entry; skipping.", label, static_cast<unsigned long long>(targetAddr));
-        return false;
-    }
-    const uintptr_t beginAddr = static_cast<uintptr_t>(imageBase) + static_cast<uintptr_t>(rtFn->BeginAddress);
-    if (beginAddr != targetAddr) {
-        log::Warn(
-            "PhotoModeUI: %s (0x%llX) .pdata BeginAddress mismatch (0x%llX); skipping.",
-            label,
-            static_cast<unsigned long long>(targetAddr),
-            static_cast<unsigned long long>(beginAddr));
-        return false;
-    }
-
-    if (std::memcmp(reinterpret_cast<const void*>(targetAddr), expectedProlog, sizeof(expectedProlog)) != 0) {
-        log::Warn("PhotoModeUI: %s (0x%llX) prologue mismatch; skipping.", label, static_cast<unsigned long long>(targetAddr));
+    if (!ru::hooks::VerifyFunctionPdataAndPrologue(
+            targetAddr, targetAddr, expectedProlog, sizeof(expectedProlog), label, false)) {
         return false;
     }
 
@@ -4025,21 +3924,13 @@ void InstallPhotoModeUI() {
     fb_patch::InstallBlueprintPatcher();
 
     // Verify native Frostbite EventBroadcasterManager::broadcast (0x140897FE0) once for resident UI menu audio
-    bool audioVerified = false;
-    if (mem::IsMemoryReadable(kAddrEventBroadcasterBroadcast, sizeof(kPrologEventBroadcasterBroadcast))) {
-        DWORD64 audioImgBase = 0;
-        if (RUNTIME_FUNCTION* rtFn = RtlLookupFunctionEntry(
-                static_cast<DWORD64>(kAddrEventBroadcasterBroadcast), &audioImgBase, nullptr)) {
-            const uintptr_t beginAddr = static_cast<uintptr_t>(audioImgBase) + static_cast<uintptr_t>(rtFn->BeginAddress);
-            if (beginAddr == kAddrEventBroadcasterBroadcast &&
-                std::memcmp(
-                    reinterpret_cast<const void*>(kAddrEventBroadcasterBroadcast),
-                    kPrologEventBroadcasterBroadcast,
-                    sizeof(kPrologEventBroadcasterBroadcast)) == 0) {
-                audioVerified = true;
-            }
-        }
-    }
+    const bool audioVerified = ru::hooks::VerifyFunctionPdataAndPrologue(
+        kAddrEventBroadcasterBroadcast,
+        kAddrEventBroadcasterBroadcast,
+        kPrologEventBroadcasterBroadcast,
+        sizeof(kPrologEventBroadcasterBroadcast),
+        "EventBroadcasterManager::broadcast",
+        false);
     g_uiAudioReady.store(audioVerified, std::memory_order_release);
 
     log::Info(
@@ -4065,9 +3956,7 @@ void ShutdownPhotoModeUI() {
     g_uiElementInitHook->reset();
 
     // Drain any in-flight hook calls cleanly (bounded wait)
-    for (int i = 0; i < 200 && g_activeHookCalls.load(std::memory_order_acquire) > 0; ++i) {
-        Sleep(1);
-    }
+    (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
 
     g_photoModeScreenEntity.store(nullptr, std::memory_order_release);
     ClearAllLiveEntities();
