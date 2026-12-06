@@ -271,6 +271,50 @@ const char* LookupCustomString(const char* sid) noexcept {
 }
 
 
+enum class DynamicPadSid : uint8_t {
+    None = 0,
+    L3   = 1,
+    R3   = 2,
+};
+
+DynamicPadSid ClassifyDynamicPadSidSeh(const char* sid) noexcept {
+    if (!sid) {
+        return DynamicPadSid::None;
+    }
+    __try {
+        if (sid[0] != 'I' || sid[1] != 'D' || sid[2] != '_' ||
+            sid[3] != 'R' || sid[4] != 'U' || sid[5] != '_') {
+            return DynamicPadSid::None;
+        }
+        if (std::strcmp(sid, "ID_RU_CTRL_PAD_L3") == 0) {
+            return DynamicPadSid::L3;
+        }
+        if (std::strcmp(sid, "ID_RU_CTRL_PAD_R3") == 0) {
+            return DynamicPadSid::R3;
+        }
+        return DynamicPadSid::None;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return DynamicPadSid::None;
+    }
+}
+
+bool CopyLiteralToOutBufSeh(const char* text, char* outBuf, uint32_t bufSize) noexcept {
+    if (!text || !outBuf || bufSize == 0) {
+        return false;
+    }
+    __try {
+        const size_t len = std::strlen(text);
+        const size_t copyLen = std::min<size_t>(len, static_cast<size_t>(bufSize - 1U));
+        if (copyLen > 0) {
+            std::memcpy(outBuf, text, copyLen);
+        }
+        outBuf[copyLen] = '\0';
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 } // namespace
 
 bool SafeCopyCustomStringSeh(const char* sid, char* outBuf, uint32_t bufSize) noexcept {
@@ -294,6 +338,30 @@ bool SafeCopyCustomStringSeh(const char* sid, char* outBuf, uint32_t bufSize) no
     }
 }
 
+bool ResolveCustomStringOrFallbackSeh(const char*& ioSid, char* outBuf, uint32_t bufSize) noexcept {
+    if (!ioSid || !outBuf || bufSize == 0) {
+        return false;
+    }
+    const DynamicPadSid padSid = ClassifyDynamicPadSidSeh(ioSid);
+    if (padSid != DynamicPadSid::None) {
+        const Config cfg = Config::Get();
+        if (padSid == DynamicPadSid::L3) {
+            if (cfg.enablePhotoMode && cfg.photoModeControllerButton == 0) {
+                return CopyLiteralToOutBufSeh("Photo Mode", outBuf, bufSize);
+            }
+            ioSid = "ID_MENU_CONTENT_WEAPON_NONE";
+            return false;
+        }
+        // DynamicPadSid::R3
+        if (cfg.enablePhotoMode && cfg.photoModeControllerButton == 1) {
+            return CopyLiteralToOutBufSeh("Photo Mode", outBuf, bufSize);
+        }
+        ioSid = "ID_MENU_CONTENT_CONTROLLER_HONK";
+        return false;
+    }
+    return SafeCopyCustomStringSeh(ioSid, outBuf, bufSize);
+}
+
 
 void LocalizeSidToBuffer(const char* sid, char* outBuf, uint32_t bufSize) noexcept {
     if (!outBuf || bufSize == 0) {
@@ -303,14 +371,15 @@ void LocalizeSidToBuffer(const char* sid, char* outBuf, uint32_t bufSize) noexce
     if (!sid || sid[0] == '\0') {
         return;
     }
-    if (SafeCopyCustomStringSeh(sid, outBuf, bufSize)) {
+    const char* effectiveSid = sid;
+    if (ResolveCustomStringOrFallbackSeh(effectiveSid, outBuf, bufSize)) {
         return;
     }
     __try {
         const auto fn = reinterpret_cast<FnGetStringById>(kAddrGetStringById);
-        fn(sid, outBuf, bufSize);
+        fn(effectiveSid, outBuf, bufSize);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        std::snprintf(outBuf, bufSize, "%s", sid);
+        std::snprintf(outBuf, bufSize, "%s", effectiveSid);
     }
 }
 

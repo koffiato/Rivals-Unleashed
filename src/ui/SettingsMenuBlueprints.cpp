@@ -2372,6 +2372,107 @@ void PatchSubMenuExtraContainerWidget(uintptr_t bpAddr) {
 }
 
 // ============================================================================
+// Gamepad Configuration Diagram (UI/Menu/Settings/SubMenuSettingsXBOX360Widget)
+// ============================================================================
+// Idempotent patch (bypasses g_patchedBlueprints liveLinks cache since XBOX360Widget
+// has an empty LinkConnections array). Rewrites L3 (+0x120) -> "ID_RU_CTRL_PAD_L3",
+// copies R3's FrontEndControllers 30pt FontStyle (+0x100) onto L3, rewrites
+// R3 (+0x120) -> "ID_RU_CTRL_PAD_R3", and records both TextFieldEntityData pointers
+// for live same-session Scaleform dirty-flag refresh in vt24_draw.
+void PatchSubMenuSettingsXBOX360Widget(uintptr_t bpAddr) {
+    uintptr_t rootObj = 0;
+    if (!SafeReadPtr(bpAddr + 0x40, rootObj) || !IsPlausibleAddr(rootObj)) {
+        return;
+    }
+
+    uintptr_t textFieldVft = fb_patch::FindVtableForClass("RaceUIElementTextFieldEntityData");
+    if (textFieldVft == 0) {
+        textFieldVft = kVtableRaceTextFieldEntityData;
+    }
+
+    void* const* layers = nullptr;
+    const size_t layerCount = ReadFbArraySpan<void*>(rootObj + 0x20, layers);
+    if (layerCount == 0 || !layers) {
+        return;
+    }
+
+    uintptr_t l3Elem = 0;
+    uintptr_t r3Elem = 0;
+    for (size_t li = 0; li < layerCount; ++li) {
+        if (!layers[li]) {
+            continue;
+        }
+        void* const* elems = nullptr;
+        const size_t elemCount = ReadFbArraySpan<void*>(reinterpret_cast<uintptr_t>(layers[li]) + 0x20, elems);
+        for (size_t ei = 0; ei < elemCount; ++ei) {
+            if (!elems[ei]) {
+                continue;
+            }
+            const auto elemAddr = reinterpret_cast<uintptr_t>(elems[ei]);
+            uintptr_t elemVft = 0;
+            if (!SafeReadPtr(elemAddr, elemVft) || elemVft != textFieldVft) {
+                continue;
+            }
+            const char* instName = nullptr;
+            if (!SafeReadCStr(elemAddr + 0x18, instName) || !instName) {
+                continue;
+            }
+            if (std::strcmp(instName, "L3") == 0) {
+                l3Elem = elemAddr;
+            } else if (std::strcmp(instName, "R3") == 0) {
+                r3Elem = elemAddr;
+            }
+        }
+    }
+
+    if (l3Elem == 0 && r3Elem == 0) {
+        return;
+    }
+
+    bool mutated = false;
+    if (l3Elem != 0) {
+        // Pin refcount before mutating CString (+0x120) / FontStyle (+0x100) so compartment unload
+        // never runs ~RaceUIElementTextFieldEntityData (avoids 0x14074AB95 CString::~CString on
+        // DLL .rdata literals and unbalanced DataContainer::release on shared FrontEndControllers font).
+        PinDataContainerRefCount(reinterpret_cast<void*>(l3Elem));
+        const char* curStr = nullptr;
+        if (!SafeReadCStr(l3Elem + 0x120, curStr) || !curStr ||
+            std::strcmp(curStr, "ID_RU_CTRL_PAD_L3") != 0) {
+            WriteFieldSafe<const char*>(l3Elem + 0x120, "ID_RU_CTRL_PAD_L3");
+            mutated = true;
+        }
+        uintptr_t r3Font = 0;
+        uintptr_t l3Font = 0;
+        if (r3Elem != 0 &&
+            SafeReadPtr(r3Elem + 0x100, r3Font) && IsPlausibleAddr(r3Font) &&
+            (!SafeReadPtr(l3Elem + 0x100, l3Font) || l3Font != r3Font)) {
+            WriteFieldSafe<uintptr_t>(l3Elem + 0x100, r3Font);
+            mutated = true;
+        }
+    }
+    if (r3Elem != 0) {
+        PinDataContainerRefCount(reinterpret_cast<void*>(r3Elem));
+        const char* curStr = nullptr;
+        if (!SafeReadCStr(r3Elem + 0x120, curStr) || !curStr ||
+            std::strcmp(curStr, "ID_RU_CTRL_PAD_R3") != 0) {
+            WriteFieldSafe<const char*>(r3Elem + 0x120, "ID_RU_CTRL_PAD_R3");
+            mutated = true;
+        }
+    }
+
+    OnXbox360CalloutTextDataPatched(
+        reinterpret_cast<const void*>(l3Elem),
+        reinterpret_cast<const void*>(r3Elem));
+
+    if (mutated) {
+        log::Info(
+            "SettingsMenuMod: patched SubMenuSettingsXBOX360Widget L3/R3 callouts (L3=0x%llX, R3=0x%llX).",
+            static_cast<unsigned long long>(l3Elem),
+            static_cast<unsigned long long>(r3Elem));
+    }
+}
+
+// ============================================================================
 // Blueprint Dispatch & Container Pre-Walk
 // ============================================================================
 
@@ -2468,6 +2569,8 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
     }
 
     const bool isContainer    = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsContainerWidget");
+    const bool isControls     = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsControlsWidget");
+    const bool isXbox360      = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsXBOX360Widget");
     const bool isHub          = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsWidget");
     const bool isGameplay     = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsGameplayWidget");
     const bool isDisplay      = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsDisplayWidget");
@@ -2475,7 +2578,8 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
     const bool isExtra        = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuExtraWidget");
     const bool isExtraCont    = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuExtraContainerWidget");
 
-    if (!isContainer && !isHub && !isGameplay && !isDisplay && !isAudio && !isExtra && !isExtraCont) {
+    if (!isContainer && !isControls && !isXbox360 && !isHub &&
+        !isGameplay && !isDisplay && !isAudio && !isExtra && !isExtraCont) {
         return;
     }
 
@@ -2485,10 +2589,17 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
         return;
     }
 
-    // Container blueprints do not replace their own LinkConnections; always walk children so
-    // streamed compartment reloads (Hideout <-> Driving) verify each child's live LinkConnections.
-    if (isContainer) {
+    // Container / Controls blueprints do not replace their own LinkConnections; always walk children so
+    // streamed compartment reloads (Hideout <-> Driving) verify each child blueprint.
+    if (isContainer || isControls) {
         PatchSubMenuSettingsContainerChildren(bpAddr);
+        return;
+    }
+
+    // SubMenuSettingsXBOX360Widget has an empty LinkConnections array; patch directly & idempotently
+    // without caching in g_patchedBlueprints so Hideout <-> Driving reloads never skip it.
+    if (isXbox360) {
+        PatchSubMenuSettingsXBOX360Widget(bpAddr);
         return;
     }
 

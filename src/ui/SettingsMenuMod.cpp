@@ -55,6 +55,9 @@ std::atomic<const void*> g_audioAnchorOptionAsset{nullptr};
 std::atomic<const void*> g_displayAnchorBoolData{nullptr};
 std::atomic<const void*> g_displayAnchorOptionAsset{nullptr};
 
+std::atomic<const void*> g_xbox360L3TextData{nullptr};
+std::atomic<const void*> g_xbox360R3TextData{nullptr};
+
 // Allocator & shared scale helpers declared in SettingsMenuInternal.h
 void* AllocPermanentAligned(size_t size, size_t alignment) noexcept {
     const size_t safeSize = std::max<size_t>(size, 16);
@@ -161,6 +164,10 @@ constexpr uintptr_t kAddrProfileOptionResOnEvent    = 0x1409896A0ULL; // vt[5]  
 constexpr uintptr_t kAddrProfileOptionBoolSyncOut   = 0x14098E0C0ULL; // vt[22] .pdata 0x14098E0C0..0x14098E137
 constexpr uintptr_t kAddrProfileOptionEnumSyncOut   = 0x14098E760ULL; // helper .pdata 0x14098E760..0x14098E954
 
+// Gamepad diagram live-refresh hook (NFS14.exe v1.4.0.0)
+constexpr uintptr_t kAddrRaceTextFieldDraw          = 0x140913B20ULL; // vt[24] .pdata 0x140913B20..0x140913C61
+constexpr uintptr_t kAddrRaceTextFieldDrawEnd       = 0x140913C61ULL;
+
 // Runtime Entity Vtables & EBX DataContainer Vtable Fallbacks
 constexpr uintptr_t kVtableProfileOptionEntityBool  = 0x14159E2F0ULL;
 constexpr uintptr_t kVtableProfileOptionEntityEnum  = 0x14159E3B0ULL;
@@ -240,6 +247,10 @@ constexpr uint8_t kPrologUpdateMasterPatchParams[16] = {
     0x48, 0x83, 0xEC, 0x48, 0x48, 0x8B, 0x05, 0x9D,
     0xC9, 0x59, 0x01, 0x0F, 0x29, 0x7C, 0x24, 0x20,
 };
+constexpr uint8_t kPrologRaceTextFieldDraw[16] = {
+    0x40, 0x53, 0x56, 0x57, 0x48, 0x81, 0xEC, 0x90,
+    0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x4E, 0x56,
+};
 
 
 // ============================================================================
@@ -264,6 +275,10 @@ using FnWidgetAction           = void(__fastcall*)(void*);
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 
+std::atomic<uint32_t> g_activeHookCalls{0};
+std::atomic<uint32_t> g_lastSyncedL3State{0xFFFFFFFFU};
+std::atomic<uint32_t> g_lastSyncedR3State{0xFFFFFFFFU};
+
 ru::NoDestruct<SafetyHookInline> g_getStringByIdHook{};
 ru::NoDestruct<SafetyHookInline> g_locMgrVt17Hook{};
 ru::NoDestruct<SafetyHookInline> g_saveSettingsHook{};
@@ -282,6 +297,7 @@ ru::NoDestruct<SafetyHookInline> g_profileOptionResCtorHook{};
 ru::NoDestruct<SafetyHookInline> g_profileOptionResOnEventHook{};
 ru::NoDestruct<SafetyHookInline> g_profileOptionEnumSyncOutHook{};
 ru::NoDestruct<SafetyHookInline> g_updateMasterPatchHook{};
+ru::NoDestruct<SafetyHookInline> g_raceTextFieldDrawHook{};
 
 void* GetProfileOptionsCategoryPtr(int categoryIndex) noexcept {
     uintptr_t mgr = 0;
@@ -1648,14 +1664,16 @@ const char* FormatCustomSelectorValue(CustomSelectorKind kind) noexcept {
 // ============================================================================
 
 void __fastcall Hooked_GetStringById(const char* sid, char* outBuf, uint32_t bufSize) {
-    if (SafeCopyCustomStringSeh(sid, outBuf, bufSize)) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
+    if (ResolveCustomStringOrFallbackSeh(sid, outBuf, bufSize)) {
         return;
     }
     g_getStringByIdHook->call<void>(sid, outBuf, bufSize);
 }
 
 void __fastcall Hooked_LocMgrGetStringVt17(void* self, const char* sid, char* outBuf, uint32_t bufSize) {
-    if (SafeCopyCustomStringSeh(sid, outBuf, bufSize)) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
+    if (ResolveCustomStringOrFallbackSeh(sid, outBuf, bufSize)) {
         return;
     }
     g_locMgrVt17Hook->call<void>(self, sid, outBuf, bufSize);
@@ -1663,6 +1681,7 @@ void __fastcall Hooked_LocMgrGetStringVt17(void* self, const char* sid, char* ou
 
 
 bool __fastcall Hooked_ProfileOptionsSaveSettings(void* mgr) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     const int32_t curAo = GetProfileEnumIndexSeh(1, "AmbientOcclusion", -1);
     const bool wasHbaoFull = (curAo == 3);
     if (wasHbaoFull) {
@@ -1693,11 +1712,13 @@ bool __fastcall Hooked_ProfileOptionsSaveSettings(void* mgr) {
 }
 
 void __fastcall Hooked_UpdateMasterPatchParams(float paramXmm0) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     g_updateMasterPatchHook->call<void>(paramXmm0);
     ApplyAudioSettingsLive();
 }
 
 const char* __fastcall Hooked_SelectorListGetValue(void* self) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     CustomSelectorKind kind{};
     if (TryFindCustomSelectorKindSeh(self, kind)) {
         return FormatCustomSelectorValue(kind);
@@ -1706,6 +1727,7 @@ const char* __fastcall Hooked_SelectorListGetValue(void* self) {
 }
 
 bool __fastcall Hooked_SelectorListCanPrev(void* self) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     CustomSelectorKind kind{};
     if (TryFindCustomSelectorKindSeh(self, kind)) {
         int count = 0;
@@ -1724,6 +1746,7 @@ bool __fastcall Hooked_SelectorListCanPrev(void* self) {
 }
 
 bool __fastcall Hooked_SelectorListCanNext(void* self) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     CustomSelectorKind kind{};
     if (TryFindCustomSelectorKindSeh(self, kind)) {
         int count = 0;
@@ -1742,6 +1765,7 @@ bool __fastcall Hooked_SelectorListCanNext(void* self) {
 }
 
 bool __fastcall Hooked_SelectorListSelPrev(void* self) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     CustomSelectorKind kind{};
     if (TryFindCustomSelectorKindSeh(self, kind)) {
         // Original selPrev checks vt[24] (canSelectPrevious) and fires SelectPrevious (0xD15A9D7C),
@@ -1756,6 +1780,7 @@ bool __fastcall Hooked_SelectorListSelPrev(void* self) {
 }
 
 bool __fastcall Hooked_SelectorListSelNext(void* self) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     CustomSelectorKind kind{};
     if (TryFindCustomSelectorKindSeh(self, kind)) {
         const bool moved = g_selectorSelNextHook->call<bool>(self);
@@ -1768,6 +1793,7 @@ bool __fastcall Hooked_SelectorListSelNext(void* self) {
 }
 
 void __fastcall Hooked_SelectorIfaceOnPropChanged(void* self, const uint32_t* propIdPtr) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     uint32_t propId = 0;
     if (propIdPtr) {
         (void)SafeReadU32(reinterpret_cast<uintptr_t>(propIdPtr), propId);
@@ -1794,6 +1820,7 @@ void __fastcall Hooked_SelectorIfaceOnPropChanged(void* self, const uint32_t* pr
 }
 
 void __fastcall Hooked_ProfileOptionBoolSyncOutput(void* self) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     g_profileOptionBoolSyncOutHook->call<void>(self);
 
     if (!self) {
@@ -1815,6 +1842,7 @@ void __fastcall Hooked_ProfileOptionBoolSyncOutput(void* self) {
 }
 
 void* __fastcall Hooked_ProfileOptionResCtor(void* self, void* params, const void* data) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     void* constructed = g_profileOptionResCtorHook->call<void*>(self, params, data);
     if (constructed) {
         g_activeResolutionEntity.store(constructed, std::memory_order_release);
@@ -1824,6 +1852,7 @@ void* __fastcall Hooked_ProfileOptionResCtor(void* self, void* params, const voi
 }
 
 void __fastcall Hooked_ProfileOptionResOnEvent(void* self, const void* entityEvent) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     if (self) {
         g_activeResolutionEntity.store(self, std::memory_order_release);
     }
@@ -1832,6 +1861,7 @@ void __fastcall Hooked_ProfileOptionResOnEvent(void* self, const void* entityEve
 }
 
 void __fastcall Hooked_ProfileOptionEnumSyncOutput(void* self) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     if (self) {
         uintptr_t selfData = 0;
         uintptr_t optPtr = 0;
@@ -1878,6 +1908,7 @@ void __fastcall Hooked_ProfileOptionEnumSyncOutput(void* self) {
 }
 
 void __fastcall Hooked_SelectorWidgetOnInit(void* widget) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     g_selectorWidgetOnInitHook->call<void>(widget);
     if (!widget) {
         return;
@@ -1907,6 +1938,7 @@ void __fastcall Hooked_SelectorWidgetOnInit(void* widget) {
 }
 
 void __fastcall Hooked_SliderWidgetOnInit(void* widget) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     if (void* resIface = g_resScaleIfaceData.load(std::memory_order_acquire); resIface != nullptr) {
         int scale = 100;
         AcquireSRWLockShared(&g_uiLock);
@@ -1947,6 +1979,7 @@ void __fastcall Hooked_SliderWidgetOnInit(void* widget) {
 }
 
 bool __fastcall Hooked_SliderWidgetOnInput(void* widget, int action) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     const bool isMasterVol = IsCustomMasterVolSliderWidgetSeh(widget);
     const bool isResScale  = !isMasterVol && IsCustomResScaleSliderWidgetSeh(widget);
     if (!isMasterVol && !isResScale) {
@@ -2023,6 +2056,7 @@ bool __fastcall Hooked_SliderWidgetOnInput(void* widget, int action) {
 }
 
 void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEvent) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     uintptr_t selfData = 0;
     uint32_t rawEventId = 0;
     if (self && entityEvent) {
@@ -2195,6 +2229,40 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
     }
 }
 
+// Live same-session Scaleform dirty-flag refresh for Gamepad diagram L3 / R3 callouts
+// (ClientRaceUIElementTextFieldEntity::vt24_draw @ 0x140913B20, 5 args: drawSubObj, a2, a3, a4, a5).
+void __fastcall Hooked_RaceTextFieldDraw(
+    void* drawSubObj,
+    uintptr_t a2,
+    uintptr_t a3,
+    uintptr_t a4,
+    uintptr_t a5) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
+    if (drawSubObj != nullptr) {
+        const void* const l3Data = g_xbox360L3TextData.load(std::memory_order_acquire);
+        const void* const r3Data = g_xbox360R3TextData.load(std::memory_order_acquire);
+        if (l3Data != nullptr || r3Data != nullptr) {
+            const auto subAddr = reinterpret_cast<uintptr_t>(drawSubObj);
+            uintptr_t mData = 0;
+            if (SafeReadPtr(subAddr - 0x08ULL, mData) && mData != 0) {
+                const auto* const dataPtr = reinterpret_cast<const void*>(mData);
+                if (dataPtr == l3Data || dataPtr == r3Data) {
+                    const Config cfg = Config::Get();
+                    const uint32_t curState =
+                        (cfg.enablePhotoMode ? 0x10U : 0U) |
+                        (static_cast<uint32_t>(cfg.photoModeControllerButton) & 0x0FU);
+                    auto& lastState = (dataPtr == l3Data) ? g_lastSyncedL3State : g_lastSyncedR3State;
+                    const uint32_t prevState = lastState.exchange(curState, std::memory_order_acq_rel);
+                    if (prevState != curState) {
+                        (void)ru::seh::SafeWriteU8(subAddr + 0x90ULL, uint8_t{1});
+                    }
+                }
+            }
+        }
+    }
+    g_raceTextFieldDrawHook->call<void>(drawSubObj, a2, a3, a4, a5);
+}
+
 
 // Verified Inline Hook Installer (.pdata BeginAddress + 16B Prologue Check)
 // ============================================================================
@@ -2205,9 +2273,12 @@ bool TryInstallInlineHook(
     FnPtr detour,
     ru::NoDestruct<SafetyHookInline>& outHook,
     const char* label,
-    const uint8_t (&expectedProlog)[16]) {
+    const uint8_t (&expectedProlog)[16],
+    uintptr_t expectedEnd = 0,
+    bool exactEnd = false) {
+    const uintptr_t pdataEnd = (expectedEnd != 0) ? expectedEnd : targetAddr;
     if (!ru::hooks::VerifyFunctionPdataAndPrologue(
-            targetAddr, targetAddr, expectedProlog, sizeof(expectedProlog), label, false)) {
+            targetAddr, pdataEnd, expectedProlog, sizeof(expectedProlog), label, exactEnd)) {
         return false;
     }
 
@@ -2223,6 +2294,17 @@ bool TryInstallInlineHook(
 std::atomic<bool> g_installed{false};
 
 } // namespace
+
+void OnXbox360CalloutTextDataPatched(const void* l3TextData, const void* r3TextData) noexcept {
+    if (l3TextData != nullptr) {
+        g_xbox360L3TextData.store(l3TextData, std::memory_order_release);
+        g_lastSyncedL3State.store(0xFFFFFFFFU, std::memory_order_release);
+    }
+    if (r3TextData != nullptr) {
+        g_xbox360R3TextData.store(r3TextData, std::memory_order_release);
+        g_lastSyncedR3State.store(0xFFFFFFFFU, std::memory_order_release);
+    }
+}
 
 void* FindRenderProfileOptionDataSeh(const char* uniqueId) noexcept {
     return FindProfileOptionDataSeh(1, uniqueId); // 1 = GstRender
@@ -2382,11 +2464,56 @@ void InstallSettingsMenuMod() {
     hooked += TryInstallInlineHook(
         kAddrUpdateMasterPatchParams, &Hooked_UpdateMasterPatchParams, g_updateMasterPatchHook,
         "RaceAudio::updateMasterPatchParams", kPrologUpdateMasterPatchParams) ? 1 : 0;
+    hooked += TryInstallInlineHook(
+        kAddrRaceTextFieldDraw, &Hooked_RaceTextFieldDraw, g_raceTextFieldDrawHook,
+        "RaceUIElementTextField::vt24_draw", kPrologRaceTextFieldDraw,
+        kAddrRaceTextFieldDrawEnd, true) ? 1 : 0;
 
     fb_patch::RegisterPreInstantiateCallback(&OnPreInstantiateBlueprint);
     fb_patch::InstallBlueprintPatcher();
 
-    log::Info("SettingsMenuMod active (%zu/18 inline UI/Audio hooks + pre-EntityBus blueprint patcher).", hooked);
+    log::Info("SettingsMenuMod active (%zu/19 inline UI/Audio hooks + pre-EntityBus blueprint patcher).", hooked);
+}
+
+void ShutdownSettingsMenuMod() {
+    using namespace detail;
+    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    ru::NoDestruct<SafetyHookInline>* const kHooks[] = {
+        &g_raceTextFieldDrawHook,
+        &g_updateMasterPatchHook,
+        &g_profileOptionEnumSyncOutHook,
+        &g_profileOptionResOnEventHook,
+        &g_profileOptionResCtorHook,
+        &g_profileOptionBoolSyncOutHook,
+        &g_profileOptionBoolOnEventHook,
+        &g_sliderWidgetOnInitHook,
+        &g_sliderWidgetOnInputHook,
+        &g_selectorWidgetOnInitHook,
+        &g_selectorIfaceOnPropChangedHook,
+        &g_selectorSelNextHook,
+        &g_selectorSelPrevHook,
+        &g_selectorCanNextHook,
+        &g_selectorCanPrevHook,
+        &g_selectorGetValueHook,
+        &g_saveSettingsHook,
+        &g_locMgrVt17Hook,
+        &g_getStringByIdHook,
+    };
+    for (auto* hook : kHooks) {
+        if (hook && **hook) {
+            (*hook)->reset();
+        }
+    }
+
+    (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
+
+    g_xbox360L3TextData.store(nullptr, std::memory_order_release);
+    g_xbox360R3TextData.store(nullptr, std::memory_order_release);
+    g_lastSyncedL3State.store(0xFFFFFFFFU, std::memory_order_release);
+    g_lastSyncedR3State.store(0xFFFFFFFFU, std::memory_order_release);
 }
 
 } // namespace ru::ui

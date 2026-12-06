@@ -136,7 +136,7 @@ constexpr SubsystemDesc kSubsystems[] = {
         "SettingsMenuMod",
         nullptr,
         [](const Config&) { ui::InstallSettingsMenuMod(); },
-        nullptr,
+        []() { ui::ShutdownSettingsMenuMod(); },
     },
     {
         "IntroSkipFix",

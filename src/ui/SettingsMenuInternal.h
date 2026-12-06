@@ -48,6 +48,7 @@ constexpr uintptr_t kAddrSelectorSyncValueText      = 0x1409F39D0ULL;
 
 constexpr uintptr_t kVtableUIWidgetBlueprint        = 0x1414AB278ULL;
 constexpr uintptr_t kVtableWidgetRefEntityData      = 0x1414AB7D8ULL;
+constexpr uintptr_t kVtableRaceTextFieldEntityData  = 0x1415C4FF8ULL;
 constexpr uintptr_t kVtableSelectorListIfaceData    = 0x1415E3710ULL;
 constexpr uintptr_t kVtableProfileOptionEnumData    = 0x1415DF628ULL;
 
@@ -164,6 +165,9 @@ extern std::atomic<const void*> g_audioAnchorOptionAsset;
 extern std::atomic<const void*> g_displayAnchorBoolData;
 extern std::atomic<const void*> g_displayAnchorOptionAsset;
 
+extern std::atomic<const void*> g_xbox360L3TextData;
+extern std::atomic<const void*> g_xbox360R3TextData;
+
 // ============================================================================
 // Permanent Aligned EBX Allocator & Shared Low-Level SEH Helpers
 // ============================================================================
@@ -223,6 +227,7 @@ size_t ReadFbArraySpan(uintptr_t arrayFieldAddr, const T*& outPtr) noexcept {
 
 // SettingsMenuLoc.cpp
 bool SafeCopyCustomStringSeh(const char* sid, char* outBuf, uint32_t bufSize) noexcept;
+bool ResolveCustomStringOrFallbackSeh(const char*& ioSid, char* outBuf, uint32_t bufSize) noexcept;
 void LocalizeSidToBuffer(const char* sid, char* outBuf, uint32_t bufSize) noexcept;
 
 // SettingsMenuBlueprints.cpp
@@ -230,6 +235,7 @@ void PatchAmbientOcclusionFourthTier(void* aoOptionEnumAsset) noexcept;
 void OnPreInstantiateBlueprint(void* dataBusPtr, const char* rawAssetName);
 
 // SettingsMenuMod.cpp
+void OnXbox360CalloutTextDataPatched(const void* l3TextData, const void* r3TextData) noexcept;
 void* FindRenderProfileOptionDataSeh(const char* uniqueId) noexcept;
 void ApplyAudioSettingsLive() noexcept;
 float ScalePercentToNormalized(int scalePercent) noexcept;
