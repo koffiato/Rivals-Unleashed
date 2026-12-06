@@ -2,8 +2,23 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 namespace ru::photomode {
+
+// Trivially-copyable camera EXIF metadata carried by value to the background PNG encoder thread
+// for W3C PNG eXIf / EXIF 2.32 / TIFF 6.0 embedding (strictly zero pointers / allocations).
+struct CaptureExifMetadata {
+    bool  fromPhotoMode       = false;
+    float focalLengthMm       = 35.0f; // Photo Mode: active 35mm prime; Quick Snapshot: live FoV eq or 0 = omit focal tags
+    float fStop               = 5.6f;  // Photo Mode: active aperture 1.4..22.0; Quick Snapshot: 0.0f = omit FNumber
+    int   exposureEvThirds    = 0;     // exact integer thirds of a stop (-9..+9) -> SRATIONAL k/3
+    float focusDistanceMeters = 0.0f;  // active AF or MF distance in meters (<= 0 = omit SubjectDistance)
+};
+static_assert(std::is_trivially_copyable_v<CaptureExifMetadata>,
+              "CaptureExifMetadata must be trivially copyable for cross-thread queue handoff");
+static_assert(std::is_trivially_destructible_v<CaptureExifMetadata>,
+              "CaptureExifMetadata must be trivially destructible");
 
 struct CaptureRequest {
     // Desired temporary internal resolution scale for shutter capture (e.g. 1.5f or 2.0f).
@@ -13,6 +28,9 @@ struct CaptureRequest {
     // Optional exact center-crop aspect ratio (width / height, e.g. 2.39f for 2.39:1 or 0.8f for 4:5).
     // Values <= 0.0f disable cropping and preserve the full internal render resolution.
     float cropAspect = 0.0f;
+
+    // EXIF 2.32 / PNG eXIf metadata snapshot captured at shutter trigger time.
+    CaptureExifMetadata exif{};
 
     // Optional completion callback invoked on the background PNG encoder thread once encoding finishes
     // (or immediately on failure). May be nullptr.

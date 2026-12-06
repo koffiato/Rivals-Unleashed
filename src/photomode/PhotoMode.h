@@ -2,6 +2,7 @@
 #pragma once
 
 #include "photomode/PhotoModeCamera.h"
+#include "photomode/PhotoModeCapture.h"
 
 #include <cstdint>
 

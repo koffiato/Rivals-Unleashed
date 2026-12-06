@@ -26,6 +26,7 @@
 #pragma warning(pop)
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -122,6 +123,8 @@ struct EncodeJob {
     uint32_t height = 0;
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
     float cropAspect = 0.0f;
+    CaptureExifMetadata exif{};
+    SYSTEMTIME captureTime{};
     void (*onComplete)(bool ok, const wchar_t* path, uint32_t w, uint32_t h) = nullptr;
 };
 
@@ -672,6 +675,8 @@ bool EnqueueReadbackJobOnRenderThread(
         job.height     = desc.Height;
         job.format     = desc.Format;
         job.cropAspect = req.cropAspect;
+        job.exif       = req.exif;
+        GetLocalTime(&job.captureTime);
         job.onComplete = req.onComplete;
 
         const auto* srcBytes = static_cast<const uint8_t*>(mapped.pData);
@@ -931,10 +936,8 @@ std::wstring ResolveScreenshotOutputDir() {
     return baseDir;
 }
 
-std::wstring BuildUniquePngPath(uint32_t w, uint32_t h) {
+std::wstring BuildUniquePngPath(uint32_t w, uint32_t h, const SYSTEMTIME& st) {
     const std::wstring dir = ResolveScreenshotOutputDir();
-    SYSTEMTIME st{};
-    GetLocalTime(&st);
 
     wchar_t stem[128]{};
     std::swprintf(
@@ -969,11 +972,499 @@ std::wstring BuildUniquePngPath(uint32_t w, uint32_t h) {
     return dir + L"\\" + stem + tickBuf;
 }
 
+// ============================================================================
+// Pure C++23 W3C PNG eXIf & EXIF 2.32 / TIFF 6.0 Metadata Builder
+// (Zero external libraries, zero thread_local, compile-time IEEE 802.3 CRC-32)
+// ============================================================================
+
+consteval std::array<uint32_t, 256> MakePngCrc32Table() noexcept {
+    std::array<uint32_t, 256> table{};
+    for (uint32_t n = 0U; n < 256U; ++n) {
+        uint32_t c = n;
+        for (int k = 0; k < 8; ++k) {
+            c = ((c & 1U) != 0U) ? (0xEDB88320U ^ (c >> 1U)) : (c >> 1U);
+        }
+        table[n] = c;
+    }
+    return table;
+}
+
+constexpr std::array<uint32_t, 256> kPngCrc32Table = MakePngCrc32Table();
+
+constexpr uint32_t UpdatePngCrc32(uint32_t crc, const uint8_t* data, size_t len) noexcept {
+    for (size_t i = 0; i < len; ++i) {
+        crc = kPngCrc32Table[(crc ^ data[i]) & 0xFFU] ^ (crc >> 8U);
+    }
+    return crc;
+}
+
+constexpr uint32_t ComputePngCrc32Literal(const char* str, size_t len) noexcept {
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0; i < len; ++i) {
+        crc = kPngCrc32Table[(crc ^ static_cast<uint8_t>(str[i])) & 0xFFU] ^ (crc >> 8U);
+    }
+    return crc ^ 0xFFFFFFFFU;
+}
+
+static_assert(ComputePngCrc32Literal("123456789", 9) == 0xCBF43926U,
+              "IEEE 802.3 CRC-32 check vector mismatch");
+static_assert(ComputePngCrc32Literal("IEND", 4) == 0xAE426082U,
+              "PNG IEND CRC-32 check vector mismatch");
+
+constexpr uint16_t kTiffTypeAscii     = 2U;
+constexpr uint16_t kTiffTypeShort     = 3U;
+constexpr uint16_t kTiffTypeLong      = 4U;
+constexpr uint16_t kTiffTypeRational  = 5U;
+constexpr uint16_t kTiffTypeUndefined = 7U;
+constexpr uint16_t kTiffTypeSRational = 10U;
+
+struct TiffIfdEntry {
+    uint16_t tag   = 0U;
+    uint16_t type  = 0U;
+    uint32_t count = 0U;
+    std::vector<uint8_t> data; // raw little-endian value bytes (exact count * elemSize)
+};
+
+void AppendU16Le(std::vector<uint8_t>& out, uint16_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+}
+
+void AppendU32Le(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>(v & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 16U) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 24U) & 0xFFU));
+}
+
+void PatchU32Le(std::vector<uint8_t>& out, size_t offset, uint32_t v) noexcept {
+    if (offset + 4U > out.size()) {
+        return;
+    }
+    out[offset + 0U] = static_cast<uint8_t>(v & 0xFFU);
+    out[offset + 1U] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+    out[offset + 2U] = static_cast<uint8_t>((v >> 16U) & 0xFFU);
+    out[offset + 3U] = static_cast<uint8_t>((v >> 24U) & 0xFFU);
+}
+
+void AppendU32Be(std::vector<uint8_t>& out, uint32_t v) {
+    out.push_back(static_cast<uint8_t>((v >> 24U) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 16U) & 0xFFU));
+    out.push_back(static_cast<uint8_t>((v >> 8U) & 0xFFU));
+    out.push_back(static_cast<uint8_t>(v & 0xFFU));
+}
+
+uint32_t ReadU32Be(const uint8_t* p) noexcept {
+    return (static_cast<uint32_t>(p[0]) << 24U) |
+           (static_cast<uint32_t>(p[1]) << 16U) |
+           (static_cast<uint32_t>(p[2]) << 8U) |
+           static_cast<uint32_t>(p[3]);
+}
+
+TiffIfdEntry MakeAsciiEntry(uint16_t tag, const char* str) {
+    TiffIfdEntry e{};
+    e.tag  = tag;
+    e.type = kTiffTypeAscii;
+    const size_t len = (str != nullptr) ? std::strlen(str) : 0U;
+    e.data.reserve(len + 1U);
+    for (size_t i = 0; i < len; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(str[i]);
+        e.data.push_back((ch >= 0x20U && ch <= 0x7EU) ? static_cast<uint8_t>(ch) : static_cast<uint8_t>('?'));
+    }
+    e.data.push_back(0U); // TIFF 6.0 / EXIF 2.32 requires trailing NUL included in count
+    e.count = static_cast<uint32_t>(e.data.size());
+    return e;
+}
+
+TiffIfdEntry MakeShortEntry(uint16_t tag, uint16_t val) {
+    TiffIfdEntry e{};
+    e.tag   = tag;
+    e.type  = kTiffTypeShort;
+    e.count = 1U;
+    e.data.reserve(2U);
+    AppendU16Le(e.data, val);
+    return e;
+}
+
+TiffIfdEntry MakeLongEntry(uint16_t tag, uint32_t val) {
+    TiffIfdEntry e{};
+    e.tag   = tag;
+    e.type  = kTiffTypeLong;
+    e.count = 1U;
+    e.data.reserve(4U);
+    AppendU32Le(e.data, val);
+    return e;
+}
+
+TiffIfdEntry MakeRationalEntry(uint16_t tag, uint32_t num, uint32_t den) {
+    TiffIfdEntry e{};
+    e.tag   = tag;
+    e.type  = kTiffTypeRational;
+    e.count = 1U;
+    e.data.reserve(8U);
+    AppendU32Le(e.data, num);
+    AppendU32Le(e.data, den);
+    return e;
+}
+
+TiffIfdEntry MakeSRationalEntry(uint16_t tag, int32_t num, int32_t den) {
+    TiffIfdEntry e{};
+    e.tag   = tag;
+    e.type  = kTiffTypeSRational;
+    e.count = 1U;
+    e.data.reserve(8U);
+    AppendU32Le(e.data, static_cast<uint32_t>(num));
+    AppendU32Le(e.data, static_cast<uint32_t>(den));
+    return e;
+}
+
+TiffIfdEntry MakeUndefined4Entry(uint16_t tag, uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3) {
+    TiffIfdEntry e{};
+    e.tag   = tag;
+    e.type  = kTiffTypeUndefined;
+    e.count = 4U;
+    e.data  = {b0, b1, b2, b3};
+    return e;
+}
+
+// Serializes a TIFF 6.0 IFD at the current end of `out` (word-aligned), sorting entries strictly
+// in ascending numerical tag order, inlining values <= 4 bytes left-aligned with zero-padding,
+// and placing > 4 byte values on word-aligned TIFF-relative offsets after Next-IFD (0).
+// If `trackTag != 0`, records the byte offset of that tag's 4-byte Value/Offset field in `outTrackedValueOffset`.
+void SerializeTiffIfd(
+    std::vector<uint8_t>& out,
+    std::vector<TiffIfdEntry>& entries,
+    uint16_t trackTag = 0U,
+    size_t* outTrackedValueOffset = nullptr) {
+    std::sort(entries.begin(), entries.end(), [](const TiffIfdEntry& a, const TiffIfdEntry& b) noexcept {
+        return a.tag < b.tag;
+    });
+
+    if ((out.size() & 1U) != 0U) {
+        out.push_back(0U);
+    }
+
+    const size_t ifdStart   = out.size();
+    size_t dataCursor       = ifdStart + 2U + entries.size() * 12U + 4U;
+
+    AppendU16Le(out, static_cast<uint16_t>(entries.size()));
+
+    for (const TiffIfdEntry& e : entries) {
+        AppendU16Le(out, e.tag);
+        AppendU16Le(out, e.type);
+        AppendU32Le(out, e.count);
+
+        const size_t valueFieldOffset = out.size();
+        if (trackTag != 0U && e.tag == trackTag && outTrackedValueOffset != nullptr) {
+            *outTrackedValueOffset = valueFieldOffset;
+        }
+
+        if (e.data.size() <= 4U) {
+            for (size_t i = 0; i < e.data.size(); ++i) {
+                out.push_back(e.data[i]);
+            }
+            for (size_t i = e.data.size(); i < 4U; ++i) {
+                out.push_back(0U);
+            }
+        } else {
+            AppendU32Le(out, static_cast<uint32_t>(dataCursor));
+            dataCursor += e.data.size();
+            if ((dataCursor & 1U) != 0U) {
+                ++dataCursor;
+            }
+        }
+    }
+
+    // Next-IFD offset = 0 (no IFD1 / no thumbnail).
+    AppendU32Le(out, 0U);
+
+    // Emit out-of-line data area in exact directory order with 2-byte word alignment.
+    for (const TiffIfdEntry& e : entries) {
+        if (e.data.size() > 4U) {
+            out.insert(out.end(), e.data.begin(), e.data.end());
+            if ((e.data.size() & 1U) != 0U) {
+                out.push_back(0U);
+            }
+        }
+    }
+}
+
+// Builds a W3C PNG `eXIf`-ready EXIF 2.32 / TIFF 6.0 little-endian payload.
+// CRITICAL W3C PNG eXIf rule: begins directly with the 8-byte TIFF header ("II\x2A\x00\x08\x00\x00\x00")
+// with NO JPEG "Exif\0\0" APP1 prefix.
+std::vector<uint8_t> BuildExifTiffPayload(
+    const CaptureExifMetadata& exif,
+    uint32_t outW,
+    uint32_t outH,
+    const SYSTEMTIME& st) {
+    const unsigned year   = std::clamp<unsigned>(st.wYear, 1970U, 9999U);
+    const unsigned month  = std::clamp<unsigned>(st.wMonth, 1U, 12U);
+    const unsigned day    = std::clamp<unsigned>(st.wDay, 1U, 31U);
+    const unsigned hour   = std::min<unsigned>(st.wHour, 23U);
+    const unsigned minute = std::min<unsigned>(st.wMinute, 59U);
+    const unsigned second = std::min<unsigned>(st.wSecond, 59U);
+
+    char dateTime[20]{};
+    std::snprintf(dateTime, sizeof(dateTime), "%04u:%02u:%02u %02u:%02u:%02u",
+                  year, month, day, hour, minute, second);
+
+    const bool hasFocal     = std::isfinite(exif.focalLengthMm) && exif.focalLengthMm > 0.05f && exif.focalLengthMm < 10000.0f;
+    const bool hasFStop     = std::isfinite(exif.fStop) && exif.fStop > 0.05f && exif.fStop < 1000.0f;
+    const bool hasFocusDist = std::isfinite(exif.focusDistanceMeters) && exif.focusDistanceMeters > 0.005f && exif.focusDistanceMeters < 100000.0f;
+    const int clampedEvThirds = std::clamp(exif.exposureEvThirds, -90, 90);
+
+    char descBuf[128]{};
+    if (exif.fromPhotoMode) {
+        char focalPart[24]{};
+        if (hasFocal) {
+            const double roundedFocal = std::round(static_cast<double>(exif.focalLengthMm));
+            if (std::fabs(static_cast<double>(exif.focalLengthMm) - roundedFocal) < 0.05) {
+                std::snprintf(focalPart, sizeof(focalPart), "%.0fmm", roundedFocal);
+            } else {
+                std::snprintf(focalPart, sizeof(focalPart), "%.1fmm", static_cast<double>(exif.focalLengthMm));
+            }
+        }
+
+        char fStopPart[24]{};
+        if (hasFStop) {
+            const double roundedF = std::round(static_cast<double>(exif.fStop));
+            if (exif.fStop >= 9.95f && std::fabs(static_cast<double>(exif.fStop) - roundedF) < 0.05) {
+                std::snprintf(fStopPart, sizeof(fStopPart), "f/%.0f", roundedF);
+            } else {
+                std::snprintf(fStopPart, sizeof(fStopPart), "f/%.1f", static_cast<double>(exif.fStop));
+            }
+        }
+
+        char evPart[24]{};
+        if (clampedEvThirds == 0) {
+            std::snprintf(evPart, sizeof(evPart), "0.0 EV");
+        } else {
+            const double evVal = static_cast<double>(clampedEvThirds) / 3.0;
+            std::snprintf(evPart, sizeof(evPart), "%+.1f EV", evVal);
+        }
+
+        if (focalPart[0] != '\0' && fStopPart[0] != '\0') {
+            std::snprintf(descBuf, sizeof(descBuf), "Need for Speed Rivals - %s %s, %s",
+                          focalPart, fStopPart, evPart);
+        } else if (focalPart[0] != '\0') {
+            std::snprintf(descBuf, sizeof(descBuf), "Need for Speed Rivals - %s, %s",
+                          focalPart, evPart);
+        } else if (fStopPart[0] != '\0') {
+            std::snprintf(descBuf, sizeof(descBuf), "Need for Speed Rivals - %s, %s",
+                          fStopPart, evPart);
+        } else {
+            std::snprintf(descBuf, sizeof(descBuf), "Need for Speed Rivals - Photo Mode, %s", evPart);
+        }
+    } else {
+        std::snprintf(descBuf, sizeof(descBuf), "Need for Speed Rivals - Quick Snapshot");
+    }
+
+    // IFD0 entries (strictly ascending: 0x010E, 0x010F, 0x0110, 0x0131, 0x0132, 0x8769):
+    std::vector<TiffIfdEntry> ifd0;
+    ifd0.reserve(6U);
+    ifd0.push_back(MakeAsciiEntry(0x010EU, descBuf));                         // ImageDescription
+    ifd0.push_back(MakeAsciiEntry(0x010FU, "Ghost Games"));                   // Make
+    ifd0.push_back(MakeAsciiEntry(0x0110U, "Rivals-Unleashed Snapshot Pro")); // Model
+    ifd0.push_back(MakeAsciiEntry(0x0131U, "Rivals-Unleashed v1.4.0"));       // Software
+    ifd0.push_back(MakeAsciiEntry(0x0132U, dateTime));                        // DateTime (20 bytes incl. NUL)
+    ifd0.push_back(MakeLongEntry(0x8769U, 0U));                               // ExifIFDPointer (patched below)
+
+    // Exif SubIFD entries (strictly ascending: 0x829D..0xA434):
+    std::vector<TiffIfdEntry> exifIfd;
+    exifIfd.reserve(13U);
+
+    if (hasFStop) {
+        const uint32_t fNum = static_cast<uint32_t>(std::clamp<long long>(
+            std::llround(static_cast<double>(exif.fStop) * 10.0), 1LL, 10000LL));
+        exifIfd.push_back(MakeRationalEntry(0x829DU, fNum, 10U)); // FNumber
+    }
+    if (exif.fromPhotoMode) {
+        exifIfd.push_back(MakeShortEntry(0x8822U, 3U)); // ExposureProgram = 3 (Aperture Priority)
+    }
+    exifIfd.push_back(MakeUndefined4Entry(0x9000U, '0', '2', '3', '2')); // ExifVersion = "0232"
+    exifIfd.push_back(MakeAsciiEntry(0x9003U, dateTime));                // DateTimeOriginal
+    exifIfd.push_back(MakeAsciiEntry(0x9004U, dateTime));                // DateTimeDigitized
+    if (exif.fromPhotoMode) {
+        exifIfd.push_back(MakeSRationalEntry(0x9204U, static_cast<int32_t>(clampedEvThirds), 3)); // ExposureBiasValue (exact k/3)
+    }
+    if (hasFocusDist) {
+        const uint32_t distCm = static_cast<uint32_t>(std::clamp<long long>(
+            std::llround(static_cast<double>(exif.focusDistanceMeters) * 100.0), 1LL, 10000000LL));
+        exifIfd.push_back(MakeRationalEntry(0x9206U, distCm, 100U)); // SubjectDistance (meters)
+    }
+    if (hasFocal) {
+        const uint32_t focalTenths = static_cast<uint32_t>(std::clamp<long long>(
+            std::llround(static_cast<double>(exif.focalLengthMm) * 10.0), 1LL, 100000LL));
+        exifIfd.push_back(MakeRationalEntry(0x920AU, focalTenths, 10U)); // FocalLength (mm)
+    }
+    exifIfd.push_back(MakeShortEntry(0xA001U, 1U));   // ColorSpace = 1 (sRGB)
+    exifIfd.push_back(MakeLongEntry(0xA002U, outW));  // PixelXDimension
+    exifIfd.push_back(MakeLongEntry(0xA003U, outH));  // PixelYDimension
+    if (hasFocal) {
+        const uint16_t focal35 = static_cast<uint16_t>(std::clamp<long long>(
+            std::llround(static_cast<double>(exif.focalLengthMm)), 1LL, 65535LL));
+        exifIfd.push_back(MakeShortEntry(0xA405U, focal35)); // FocalLengthIn35mmFilm
+
+        char lensModel[64]{};
+        if (exif.fromPhotoMode) {
+            std::snprintf(lensModel, sizeof(lensModel), "Snapshot Pro %umm f/1.4-22 Prime",
+                          static_cast<unsigned>(focal35));
+        } else {
+            std::snprintf(lensModel, sizeof(lensModel), "NFS Rivals Gameplay Camera");
+        }
+        exifIfd.push_back(MakeAsciiEntry(0xA434U, lensModel)); // LensModel
+    }
+
+    // Assemble complete little-endian TIFF 6.0 payload:
+    //   [0..7] TIFF Header: "II" + 0x002A + IFD0 offset (8)
+    //   [8.. ] IFD0 directory + IFD0 data area
+    //   [..  ] Exif SubIFD directory + Exif SubIFD data area
+    std::vector<uint8_t> tiff;
+    tiff.reserve(512U);
+    tiff.push_back(static_cast<uint8_t>('I'));
+    tiff.push_back(static_cast<uint8_t>('I'));
+    AppendU16Le(tiff, 0x002AU);
+    AppendU32Le(tiff, 8U);
+
+    size_t exifPtrValueOffset = 0U;
+    SerializeTiffIfd(tiff, ifd0, 0x8769U, &exifPtrValueOffset);
+
+    if ((tiff.size() & 1U) != 0U) {
+        tiff.push_back(0U);
+    }
+    const uint32_t exifIfdOffset = static_cast<uint32_t>(tiff.size());
+    PatchU32Le(tiff, exifPtrValueOffset, exifIfdOffset);
+
+    SerializeTiffIfd(tiff, exifIfd);
+    return tiff;
+}
+
+std::vector<uint8_t> BuildPngExifChunk(const std::vector<uint8_t>& exifTiff) {
+    std::vector<uint8_t> chunk;
+    if (exifTiff.empty() || exifTiff.size() > 0x7FFFFFFFU) {
+        return chunk;
+    }
+
+    static constexpr uint8_t kChunkTypeExif[4] = {'e', 'X', 'I', 'f'};
+    chunk.reserve(12U + exifTiff.size());
+    AppendU32Be(chunk, static_cast<uint32_t>(exifTiff.size()));
+    chunk.insert(chunk.end(), std::begin(kChunkTypeExif), std::end(kChunkTypeExif));
+    chunk.insert(chunk.end(), exifTiff.begin(), exifTiff.end());
+
+    uint32_t crc = 0xFFFFFFFFU;
+    crc = UpdatePngCrc32(crc, kChunkTypeExif, sizeof(kChunkTypeExif));
+    crc = UpdatePngCrc32(crc, exifTiff.data(), exifTiff.size());
+    crc ^= 0xFFFFFFFFU;
+    AppendU32Be(chunk, crc);
+    return chunk;
+}
+
+bool FindPngIhdrEndOffset(const uint8_t* pngData, size_t pngSize, size_t& outInsertPos) noexcept {
+    static constexpr uint8_t kPngSig[8]  = {0x89U, 0x50U, 0x4EU, 0x47U, 0x0DU, 0x0AU, 0x1AU, 0x0AU};
+    static constexpr uint8_t kTypeIhdr[4] = {'I', 'H', 'D', 'R'};
+
+    if (!pngData || pngSize < 33U) {
+        return false;
+    }
+    if (std::memcmp(pngData, kPngSig, sizeof(kPngSig)) != 0) {
+        return false;
+    }
+    if (std::memcmp(pngData + 12U, kTypeIhdr, sizeof(kTypeIhdr)) != 0) {
+        return false;
+    }
+    const uint32_t ihdrLen = ReadU32Be(pngData + 8U);
+    if (ihdrLen != 13U || static_cast<size_t>(ihdrLen) > pngSize - 20U) {
+        return false;
+    }
+    outInsertPos = 8U + 12U + static_cast<size_t>(ihdrLen); // 33: immediately after IHDR, before IDAT
+    return true;
+}
+
+bool WriteAllBytesToHandle(HANDLE hFile, const uint8_t* data, size_t len) noexcept {
+    size_t offset = 0U;
+    while (offset < len) {
+        const size_t remaining = len - offset;
+        const DWORD chunkSize  = static_cast<DWORD>(std::min<size_t>(remaining, 64U * 1024U * 1024U));
+        DWORD written = 0U;
+        if (!WriteFile(hFile, data + offset, chunkSize, &written, nullptr) || written == 0U) {
+            return false;
+        }
+        offset += static_cast<size_t>(written);
+    }
+    return true;
+}
+
+bool WritePngAtomicallyWithExif(
+    const std::wstring& outPath,
+    const uint8_t* pngData,
+    size_t pngSize,
+    const CaptureExifMetadata& exif,
+    uint32_t width,
+    uint32_t height,
+    const SYSTEMTIME& captureTime) noexcept {
+    size_t insertPos = 0U;
+    if (!FindPngIhdrEndOffset(pngData, pngSize, insertPos)) {
+        log::Error("PhotoModeCapture: invalid WIC PNG stream header (%zu bytes).", pngSize);
+        return false;
+    }
+
+    std::vector<uint8_t> exifChunk;
+    std::wstring tmpPath;
+    try {
+        const std::vector<uint8_t> exifTiff = BuildExifTiffPayload(exif, width, height, captureTime);
+        exifChunk = BuildPngExifChunk(exifTiff);
+        tmpPath   = outPath + L".tmp";
+    } catch (...) {
+        log::Error("PhotoModeCapture: failed to allocate PNG eXIf chunk buffer.");
+        return false;
+    }
+
+    if (exifChunk.empty()) {
+        log::Error("PhotoModeCapture: generated empty PNG eXIf chunk.");
+        return false;
+    }
+
+    HANDLE hFile = CreateFileW(
+        tmpPath.c_str(),
+        GENERIC_WRITE,
+        0U,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        log::Error("PhotoModeCapture: CreateFileW failed for temp PNG (err=%lu).", GetLastError());
+        return false;
+    }
+
+    const bool writeOk =
+        WriteAllBytesToHandle(hFile, pngData, insertPos) &&
+        WriteAllBytesToHandle(hFile, exifChunk.data(), exifChunk.size()) &&
+        WriteAllBytesToHandle(hFile, pngData + insertPos, pngSize - insertPos);
+
+    const bool closeOk = (CloseHandle(hFile) != FALSE);
+    if (!writeOk || !closeOk) {
+        log::Error("PhotoModeCapture: failed writing PNG with eXIf chunk (err=%lu).", GetLastError());
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+
+    if (!MoveFileExW(tmpPath.c_str(), outPath.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        log::Error("PhotoModeCapture: atomic MoveFileExW failed (err=%lu).", GetLastError());
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+
+    return true;
+}
+
 bool WriteLosslessPngWic(
     const std::wstring& outPath,
     uint32_t width,
     uint32_t height,
-    std::vector<uint8_t>& bgrData) noexcept {
+    std::vector<uint8_t>& bgrData,
+    const CaptureExifMetadata& exif,
+    const SYSTEMTIME& captureTime) noexcept {
     if (width == 0U || height == 0U || bgrData.empty()) {
         return false;
     }
@@ -984,7 +1475,7 @@ bool WriteLosslessPngWic(
     }
 
     IWICImagingFactory* factory = nullptr;
-    IWICStream* stream = nullptr;
+    IStream* memStream = nullptr;
     IWICBitmapEncoder* encoder = nullptr;
     IWICBitmapFrameEncode* frame = nullptr;
     bool ok = false;
@@ -1001,15 +1492,12 @@ bool WriteLosslessPngWic(
         return false;
     }
 
-    hr = factory->CreateStream(&stream);
-    if (SUCCEEDED(hr) && stream) {
-        hr = stream->InitializeFromFilename(outPath.c_str(), GENERIC_WRITE);
-    }
-    if (SUCCEEDED(hr)) {
+    hr = CreateStreamOnHGlobal(nullptr, TRUE, &memStream);
+    if (SUCCEEDED(hr) && memStream) {
         hr = factory->CreateEncoder(kGuidContainerFormatPng, nullptr, &encoder);
     }
     if (SUCCEEDED(hr) && encoder) {
-        hr = encoder->Initialize(stream, WICBitmapEncoderNoCache);
+        hr = encoder->Initialize(memStream, WICBitmapEncoderNoCache);
     }
     if (SUCCEEDED(hr)) {
         hr = encoder->CreateNewFrame(&frame, nullptr);
@@ -1041,19 +1529,54 @@ bool WriteLosslessPngWic(
         hr = encoder->Commit();
     }
 
-    if (SUCCEEDED(hr)) {
-        ok = true;
+    // Release WIC COM objects & uncompressed 24bpp BGR buffer before splicing eXIf + writing disk.
+    if (frame) {
+        frame->Release();
+        frame = nullptr;
+    }
+    if (encoder) {
+        encoder->Release();
+        encoder = nullptr;
+    }
+    if (factory) {
+        factory->Release();
+        factory = nullptr;
+    }
+    bgrData.clear();
+    bgrData.shrink_to_fit();
+
+    if (SUCCEEDED(hr) && memStream) {
+        STATSTG stat{};
+        HGLOBAL hGlobal = nullptr;
+        hr = memStream->Stat(&stat, STATFLAG_NONAME);
+        if (SUCCEEDED(hr)) {
+            hr = GetHGlobalFromStream(memStream, &hGlobal);
+        }
+        if (SUCCEEDED(hr) && hGlobal != nullptr && stat.cbSize.QuadPart >= 33ULL) {
+            const size_t pngSize    = static_cast<size_t>(stat.cbSize.QuadPart);
+            const size_t globalSize = static_cast<size_t>(GlobalSize(hGlobal));
+            if (globalSize >= pngSize) {
+                const auto* pngPtr = static_cast<const uint8_t*>(GlobalLock(hGlobal));
+                if (pngPtr != nullptr) {
+                    ok = WritePngAtomicallyWithExif(outPath, pngPtr, pngSize, exif, width, height, captureTime);
+                    GlobalUnlock(hGlobal);
+                } else {
+                    log::Error("PhotoModeCapture: GlobalLock failed on WIC PNG stream.");
+                }
+            } else {
+                log::Error("PhotoModeCapture: WIC stream HGLOBAL size (%zu) < stat size (%zu).", globalSize, pngSize);
+            }
+        } else {
+            log::Error("PhotoModeCapture: failed to inspect in-memory WIC PNG stream (hr=0x%08lX).",
+                       static_cast<unsigned long>(hr));
+        }
     } else {
         log::Error("PhotoModeCapture: WIC PNG encode failed (hr=0x%08lX) for %ux%u.",
                    static_cast<unsigned long>(hr), width, height);
     }
 
-    if (frame) frame->Release();
-    if (encoder) encoder->Release();
-    if (stream) stream->Release();
-    if (factory) factory->Release();
-    if (!ok) {
-        DeleteFileW(outPath.c_str());
+    if (memStream) {
+        memStream->Release();
     }
     return ok;
 }
@@ -1088,11 +1611,11 @@ void ProcessEncodeJob(EncodeJob& job) noexcept {
             job.rawPixels.clear();
             job.rawPixels.shrink_to_fit();
 
-            outPath = BuildUniquePngPath(outW, outH);
-            ok = WriteLosslessPngWic(outPath, outW, outH, bgrData);
+            outPath = BuildUniquePngPath(outW, outH, job.captureTime);
+            ok = WriteLosslessPngWic(outPath, outW, outH, bgrData, job.exif, job.captureTime);
             if (ok && !g_shuttingDown.load(std::memory_order_acquire)) {
                 const std::string utf8Path = WideToUtf8BestEffort(outPath);
-                log::Info("PhotoModeCapture: saved lossless PNG (%ux%u) -> %s",
+                log::Info("PhotoModeCapture: saved lossless PNG with EXIF (%ux%u) -> %s",
                           outW, outH, utf8Path.empty() ? "<path>" : utf8Path.c_str());
             }
         } else if (!g_shuttingDown.load(std::memory_order_acquire)) {

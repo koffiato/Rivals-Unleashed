@@ -492,7 +492,7 @@ bool IsCaptureCurrentlyBusy() noexcept {
     return IsCaptureBusy();
 }
 
-void DispatchCaptureRequest(bool isQuickSnapshot) noexcept {
+void DispatchCaptureRequest(bool isQuickSnapshot, float gameplayFovDeg = 0.0f) noexcept {
     if (IsCaptureCurrentlyBusy()) {
         return;
     }
@@ -508,6 +508,38 @@ void DispatchCaptureRequest(bool isQuickSnapshot) noexcept {
     req.targetScale = targetScale;
     req.cropAspect  = cropAspect;
     req.onComplete  = &OnCaptureFinishedBridge;
+
+    if (!isQuickSnapshot) {
+        const CameraTelemetry camTel = g_camera->GetTelemetry();
+        const int evIdx              = GetExposureEvIndex(g_effectsState.exposureEv);
+        req.exif.fromPhotoMode       = true;
+        req.exif.focalLengthMm       = camTel.focalLengthMm;
+        req.exif.fStop               = GetFStopValue(g_effectsState.fStopIndex);
+        req.exif.exposureEvThirds    = evIdx - kDefaultExposureEvIndex;
+        req.exif.focusDistanceMeters = g_effectsState.autoFocus
+                                           ? camTel.autoFocusDistance
+                                           : g_effectsState.manualFocusDist;
+    } else {
+        float liveFov = gameplayFovDeg;
+        if (!std::isfinite(liveFov) || liveFov < 1.0f || liveFov > 150.0f) {
+            fb::LinearTransform lastTf{};
+            float queriedFov = 0.0f;
+            if (ru::interp::GetLastGameplayCameraPose(lastTf, queriedFov) &&
+                std::isfinite(queriedFov) && queriedFov >= 1.0f && queriedFov <= 150.0f) {
+                liveFov = queriedFov;
+            } else {
+                liveFov = 0.0f;
+            }
+        }
+        req.exif.fromPhotoMode       = false;
+        req.exif.focalLengthMm       = (liveFov >= 1.0f && liveFov <= 150.0f)
+                                           ? PhotoModeCamera::VerticalFovDegToFocalLengthMm(liveFov)
+                                           : 0.0f;
+        req.exif.fStop               = 0.0f;
+        req.exif.exposureEvThirds    = 0;
+        req.exif.focusDistanceMeters = 0.0f;
+    }
+
     const bool accepted = RequestCapture(req);
 
     if (!accepted) {
@@ -1556,7 +1588,7 @@ bool OnCameraPostFrameUpdate(
 
     if (g_pendingQuickSnapshot.exchange(false, std::memory_order_acq_rel)) {
         if (!IsPhotoModeActive() && CanEnterPhotoMode()) {
-            DispatchCaptureRequest(/*isQuickSnapshot=*/true);
+            DispatchCaptureRequest(/*isQuickSnapshot=*/true, lastGameplayFovDeg);
         }
     }
 
