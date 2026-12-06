@@ -57,6 +57,8 @@ add_library(ru_common STATIC
     src/frostbite/Math.cpp
     src/frostbite/BlueprintPatcher.cpp
     src/frostbite/PathfindingFix.cpp
+    src/frostbite/TerrainVtFix.cpp
+    src/gameplay/EventSpawnerFix.cpp
     src/gameplay/IntroSkipFix.cpp
     src/gameplay/LoadingFix.cpp
     src/gameplay/SinglePlayerPauseFix.cpp
@@ -71,6 +73,7 @@ add_library(ru_common STATIC
     src/interpolation/CameraInterpolation.cpp
     src/interpolation/UIAndWorldInterpolation.cpp
     src/interpolation/WeaponInterpolation.cpp
+    src/display/ArOverlayFix.cpp
     src/display/DisplayAndInputFix.cpp
     src/display/DiaphragmDof.cpp
     src/display/SmaaT2xFix.cpp

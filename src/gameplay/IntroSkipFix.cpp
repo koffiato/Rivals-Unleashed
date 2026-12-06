@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "gameplay/IntroSkipFix.h"
 
+#include "core/Config.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "frostbite/Types.h"
@@ -98,6 +99,21 @@ constexpr uintptr_t kAddrEntityFireEvent          = 0x140240550ULL;
 constexpr uintptr_t kAddrEntityFireEventEnd       = 0x140240603ULL;
 constexpr uintptr_t kAddrPlayVideoPlay            = 0x140357F90ULL;
 constexpr uintptr_t kAddrPlayVideoPlayEnd         = 0x14035835BULL;
+
+// Verified ClientPresenceEntity startup Blaze sign-in bypass addresses in NFS14.exe v1.4.0.0 x64:
+// - ClientPresenceEntity vtable: 0x14154C910 (slot[0] = 0x14085E470 getType -> ClassInfo 0x141FAB080, slot[5] @ 0x14154C938 = 0x14085CA70 event)
+// - Native SkipSignIn (0x018A8B10) handler inside ClientPresenceEntity::event: 0x14085CC2A..0x14085CC5A (48 bytes)
+// - OnlineManager::getInstance = 0x140842B30, OnlineManager::onSkipSignIn = 0x1408546B0
+constexpr uintptr_t kVtableClientPresence          = 0x14154C910ULL;
+constexpr uintptr_t kVtableSlotClientPresenceEvent = 0x14154C938ULL;
+constexpr uintptr_t kExpectedClientPresenceGetType = 0x14085E470ULL;
+constexpr uintptr_t kExpectedClientPresenceEvent   = 0x14085CA70ULL;
+constexpr uintptr_t kAddrClientPresenceSkipBlock   = 0x14085CC2AULL;
+constexpr uintptr_t kAddrGetOnlineManager          = 0x140842B30ULL;
+constexpr uintptr_t kAddrOnlineManagerOnSkipSignIn = 0x1408546B0ULL;
+
+constexpr uint32_t kEventIdBootSignIn      = 0xC7C3EA71U; // "SignIn" (FrontEnd auto-boot only; Hideout menu uses 0x83CE4262 "SignInMenu")
+constexpr uint32_t kEventIdSignInSucceeded = 0xB7EAD0D2U; // "SignInSucceeded" (destroys AttractScreen immediately & pulses layer7_dlccheck once)
 constexpr uintptr_t kAddrVideoSlotStopAndDone     = 0x1403597C0ULL;
 constexpr uintptr_t kAddrVideoSlotStopAndDoneEnd  = 0x140359977ULL;
 constexpr uintptr_t kAddrInputCacheGetLevel       = 0x14028AB50ULL;
@@ -186,8 +202,18 @@ using FnPlayVideoOnMessage = void(__fastcall*)(void* listener, const void* messa
 using FnPlayVideoPlay      = void(__fastcall*)(void* self);
 using FnEntityFireEvent    = void(__fastcall*)(void* self, void* entityBus, const void* data, uint32_t eventId);
 using FnVideoSlotStopDone  = void(__fastcall*)(void* videoSlot, bool clearQueued);
-using FnUISystemUpdate     = void(__fastcall*)(void* uiSystem, float deltaTime);
-using FnInputCacheGetLevel = float(__fastcall*)(void* borderInputNode, uint32_t conceptId, bool checkIgnore);
+using FnUISystemUpdate           = void(__fastcall*)(void* uiSystem, float deltaTime);
+using FnInputCacheGetLevel       = float(__fastcall*)(void* borderInputNode, uint32_t conceptId, bool checkIgnore);
+
+struct EntityEventView {
+    void*    vtable;  // +0x00
+    uint32_t eventId; // +0x08 (verified @ 0x14085CA97: mov r8d, dword ptr [rbx + 8])
+};
+static_assert(offsetof(EntityEventView, eventId) == 0x08, "Wrong EntityEventView::eventId offset!");
+
+using FnEntityEvent              = void(__fastcall*)(void* self, const EntityEventView* ev);
+using FnGetOnlineManager         = void*(__fastcall*)();
+using FnOnlineManagerOnSkipSignIn = void(__fastcall*)(void* onlineMgr);
 
 FnPlayVideoCreate    g_origPlayVideoCreate      = nullptr;
 FnPlayVideoEvent     g_origPlayVideoEvent       = nullptr;
@@ -196,6 +222,34 @@ FnPlayVideoDtor      g_origPlayVideoDtor        = nullptr;
 FnPlayVideoOnMessage g_origPlayVideoOnMessage   = nullptr;
 FnUISystemUpdate     g_origUISystemUpdate       = nullptr;
 FnUISystemUpdate     g_origRaceUISystemUpdate   = nullptr;
+FnEntityEvent        g_origClientPresenceEvent  = nullptr;
+
+void __fastcall Hooked_ClientPresenceEntityEvent(void* self, const EntityEventView* ev) {
+    if (self != nullptr && ev != nullptr && ev->eventId == kEventIdBootSignIn && Config::Get().skipServerShutdownPopups) {
+        auto getOnlineMgr = reinterpret_cast<FnGetOnlineManager>(kAddrGetOnlineManager);
+        auto onSkipSignIn = reinterpret_cast<FnOnlineManagerOnSkipSignIn>(kAddrOnlineManagerOnSkipSignIn);
+        auto fireEvent    = reinterpret_cast<FnEntityFireEvent>(kAddrEntityFireEvent);
+
+        if (void* mgr = getOnlineMgr()) {
+            onSkipSignIn(mgr);
+        }
+
+        // ClientPresenceEntity layout verified @ 0x14085CC4A..0x14085CC55:
+        //   +0x20 = EntityBus* m_entityBus
+        //   +0x28 = const PresenceEntityData* m_data
+        const auto selfAddr = reinterpret_cast<uintptr_t>(self);
+        void* entityBus     = *reinterpret_cast<void* const*>(selfAddr + 0x20ULL);
+        const void* data    = *reinterpret_cast<const void* const*>(selfAddr + 0x28ULL);
+        fireEvent(self, entityBus, data, kEventIdSignInSucceeded);
+
+        log::Info("StartupFlow: skipped dead Blaze server sign-in (00090005 / shutdown popups bypassed -> Offline Singleplayer).");
+        return;
+    }
+
+    if (g_origClientPresenceEvent) {
+        g_origClientPresenceEvent(self, ev);
+    }
+}
 
 std::atomic<bool> g_hooksInstalled{false};
 std::atomic<bool> g_skipIntroEnabled{false};
@@ -1242,6 +1296,87 @@ void SetPostUISystemUpdateCallback(PostUISystemUpdateCallback callback) noexcept
 
 bool AreUISystemUpdateHooksInstalled() noexcept {
     return g_hooksInstalled.load(std::memory_order_acquire);
+}
+
+void InstallStartupPopupBypassHook() {
+    if (!mem::IsMainExecutableRivalsX64()) {
+        return;
+    }
+    if (!Config::Get().skipServerShutdownPopups) {
+        log::Info("StartupFlow: SkipServerShutdownPopups=0; keeping stock Blaze startup sign-in flow.");
+        return;
+    }
+
+    // Native SkipSignIn block inside ClientPresenceEntity::event @ 0x14085CC2A..0x14085CC5A (48 bytes):
+    //   41 81 F8 10 8B 8A 01 | 0F 85 A3 03 00 00 | E8 F4 5E FE FF | 48 8B C8 | E8 6C 7A FF FF |
+    //   41 B9 52 34 B3 A9    | 4C 8B 46 28       | 48 8B 56 20    | 48 8B CE | E8 F6 38 9E FF
+    static constexpr uint8_t kExpectedSkipBlockBytes[48] = {
+        0x41, 0x81, 0xF8, 0x10, 0x8B, 0x8A, 0x01,
+        0x0F, 0x85, 0xA3, 0x03, 0x00, 0x00,
+        0xE8, 0xF4, 0x5E, 0xFE, 0xFF,
+        0x48, 0x8B, 0xC8,
+        0xE8, 0x6C, 0x7A, 0xFF, 0xFF,
+        0x41, 0xB9, 0x52, 0x34, 0xB3, 0xA9,
+        0x4C, 0x8B, 0x46, 0x28,
+        0x48, 0x8B, 0x56, 0x20,
+        0x48, 0x8B, 0xCE,
+        0xE8, 0xF6, 0x38, 0x9E, 0xFF,
+    };
+
+    if (!mem::IsMemoryReadable(kVtableClientPresence, 0x30) ||
+        !mem::IsMemoryReadable(kAddrClientPresenceSkipBlock, sizeof(kExpectedSkipBlockBytes))) {
+        log::Warn("StartupFlow: ClientPresenceEntity vtable or SkipSignIn code page is not readable; skipping hook.");
+        return;
+    }
+
+    const uintptr_t curSlot0 = *reinterpret_cast<const uintptr_t*>(kVtableClientPresence);
+    const uintptr_t curSlot5 = *reinterpret_cast<const uintptr_t*>(kVtableSlotClientPresenceEvent);
+    if (curSlot0 != kExpectedClientPresenceGetType || curSlot5 != kExpectedClientPresenceEvent) {
+        log::Warn(
+            "StartupFlow: ClientPresenceEntity vtable mismatch (slot[0]=0x%llX, slot[5]=0x%llX); skipping hook.",
+            static_cast<unsigned long long>(curSlot0),
+            static_cast<unsigned long long>(curSlot5));
+        return;
+    }
+
+    if (std::memcmp(
+            reinterpret_cast<const void*>(kAddrClientPresenceSkipBlock),
+            kExpectedSkipBlockBytes,
+            sizeof(kExpectedSkipBlockBytes)) != 0) {
+        log::Warn(
+            "StartupFlow: native SkipSignIn signature mismatch at 0x%llX; skipping hook.",
+            static_cast<unsigned long long>(kAddrClientPresenceSkipBlock));
+        return;
+    }
+
+    g_origClientPresenceEvent = *reinterpret_cast<const FnEntityEvent*>(kVtableSlotClientPresenceEvent);
+    void* orig = nullptr;
+    if (mem::PatchVtableSlot(
+            kVtableSlotClientPresenceEvent,
+            reinterpret_cast<void*>(&Hooked_ClientPresenceEntityEvent),
+            &orig)) {
+        if (orig) {
+            g_origClientPresenceEvent = reinterpret_cast<FnEntityEvent>(orig);
+        }
+        log::Info(
+            "StartupFlow: installed ClientPresenceEntity::event startup popup bypass at vtable slot 0x%llX.",
+            static_cast<unsigned long long>(kVtableSlotClientPresenceEvent));
+    } else {
+        g_origClientPresenceEvent = nullptr;
+        log::Error(
+            "StartupFlow: failed to patch ClientPresenceEntity vtable slot 0x%llX.",
+            static_cast<unsigned long long>(kVtableSlotClientPresenceEvent));
+    }
+}
+
+void ShutdownStartupPopupBypassHook() {
+    if (g_origClientPresenceEvent) {
+        mem::PatchVtableSlot(
+            kVtableSlotClientPresenceEvent,
+            reinterpret_cast<void*>(g_origClientPresenceEvent),
+            nullptr);
+        g_origClientPresenceEvent = nullptr;
+    }
 }
 
 } // namespace ru::gameplay

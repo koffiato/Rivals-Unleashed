@@ -24,4 +24,8 @@ using PostUISystemUpdateCallback = void (*)(float realDeltaTime);
 void SetPostUISystemUpdateCallback(PostUISystemUpdateCallback callback) noexcept;
 bool AreUISystemUpdateHooksInstalled() noexcept;
 
+// Installs/removes the ClientPresenceEntity::event startup Blaze sign-in bypass hook.
+void InstallStartupPopupBypassHook();
+void ShutdownStartupPopupBypassHook();
+
 } // namespace ru::gameplay

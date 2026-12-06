@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <cstdint>
+
 namespace ru::engine {
 
 // Arms a Loader-Lock-safe early bootstrap hook so onEngineReadyCallback() fires on the main
@@ -44,6 +46,11 @@ void SetSimulationPaused(bool paused) noexcept;
 // Updates and retrieves the exponentially smoothed render frame delta (clamped to [1/240s, 1/30s]).
 void UpdateFrameDelta(float dtSeconds);
 float GetSmoothedFrameDelta();
+
+// Shared VisualTerrain slot-reuse wait-frame count and locked settings clamp helper
+// used by TerrainVtFix's VisualTerrain::applySettings hook.
+uint32_t GetTerrainVtSlotWaitFrames() noexcept;
+void ClampVisualTerrainSettings(uint8_t* bytes, uint32_t waitFrames, const char* sourceTag);
 
 // Releases cached D3D11 resources and drains active EngineSettings hooks on clean DLL detach.
 void ShutdownEngineSettings();
