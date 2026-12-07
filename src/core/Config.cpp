@@ -302,7 +302,36 @@ Config SanitizeConfig(Config cfg) noexcept {
 
     cfg.photoModeControllerButton = std::clamp(cfg.photoModeControllerButton, 0, 2);
     cfg.photoModeCaptureScale = std::clamp(cfg.photoModeCaptureScale, 0, 2);
+
+    // Discord Application IDs are 16-22 digit snowflakes; reject invalid values.
+    size_t idLen = 0;
+    bool idValid = true;
+    while (idLen < sizeof(cfg.discordClientId) && cfg.discordClientId[idLen] != '\0') {
+        const unsigned char ch = static_cast<unsigned char>(cfg.discordClientId[idLen]);
+        if (ch < '0' || ch > '9') {
+            idValid = false;
+            break;
+        }
+        ++idLen;
+    }
+    if (!idValid || idLen == 0 || idLen < 16 || idLen > 22) {
+        std::memset(cfg.discordClientId, 0, sizeof(cfg.discordClientId));
+    }
     return cfg;
+}
+
+void ParseDiscordClientId(std::string_view raw, char (&outBuf)[32]) noexcept {
+    const std::string v = Unquote(raw);
+    if (v.size() < 16 || v.size() > 22 || v.size() >= sizeof(outBuf)) {
+        return;
+    }
+    for (unsigned char ch : v) {
+        if (ch < '0' || ch > '9') {
+            return;
+        }
+    }
+    std::memset(outBuf, 0, sizeof(outBuf));
+    std::memcpy(outBuf, v.data(), v.size());
 }
 
 const char* FormatAudioSpeakersValue(AudioSpeakersMode mode) noexcept {
@@ -656,6 +685,25 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.singlePlayerPause = ParseBool(val, loaded.singlePlayerPause);
                 continue;
             }
+            if (key == "enablediscordrichpresence" || key == "discordrichpresence") {
+                loaded.enableDiscordRichPresence = ParseBool(val, loaded.enableDiscordRichPresence);
+                continue;
+            }
+            if (key == "discordclientid" || key == "discordappid") {
+                ParseDiscordClientId(val, loaded.discordClientId);
+                continue;
+            }
+        }
+
+        if (section == "discord") {
+            if (key == "enablediscordrichpresence" || key == "discordrichpresence" || key == "enabled") {
+                loaded.enableDiscordRichPresence = ParseBool(val, loaded.enableDiscordRichPresence);
+                continue;
+            }
+            if (key == "discordclientid" || key == "discordappid" || key == "clientid" || key == "appid") {
+                ParseDiscordClientId(val, loaded.discordClientId);
+                continue;
+            }
         }
 
         if (section == "photomode" || section.empty()) {
@@ -740,6 +788,8 @@ bool Config::Save() {
     const std::string valImpulseTriggers         = FormatBoolValue(snap.enableImpulseTriggers);
     const std::string valSkipIntro               = FormatBoolValue(snap.skipIntro);
     const std::string valSinglePlayerPause       = FormatBoolValue(snap.singlePlayerPause);
+    const std::string valEnableDiscordRP         = FormatBoolValue(snap.enableDiscordRichPresence);
+    const std::string valDiscordClientId         = snap.discordClientId;
     const std::string valEnablePhotoMode         = FormatBoolValue(snap.enablePhotoMode);
     const std::string valPhotoModeControllerBtn  = std::to_string(snap.photoModeControllerButton);
     const std::string valPhotoModeCaptureScale   = std::to_string(snap.photoModeCaptureScale);
@@ -809,6 +859,8 @@ bool Config::Save() {
     bool updatedImpulseTriggers        = false;
     bool updatedSkipIntro              = false;
     bool updatedSinglePlayerPause      = false;
+    bool updatedEnableDiscordRP        = false;
+    bool updatedDiscordClientId        = false;
     bool updatedEnablePhotoMode        = false;
     bool updatedPhotoModeControllerBtn = false;
     bool updatedPhotoModeCaptureScale  = false;
@@ -881,6 +933,14 @@ bool Config::Save() {
                            (key == "singleplayerpause" || key == "pauseinsingleplayer")) {
                     line = ReplaceKeyLineValue(line, "SinglePlayerPause", valSinglePlayerPause);
                     updatedSinglePlayerPause = true;
+                } else if ((section == "discord" || section == "gameplay" || section.empty()) &&
+                           (key == "enablediscordrichpresence" || key == "discordrichpresence")) {
+                    line = ReplaceKeyLineValue(line, "EnableDiscordRichPresence", valEnableDiscordRP);
+                    updatedEnableDiscordRP = true;
+                } else if ((section == "discord" || section == "gameplay" || section.empty()) &&
+                           (key == "discordclientid" || key == "discordappid")) {
+                    line = ReplaceKeyLineValue(line, "DiscordClientId", valDiscordClientId);
+                    updatedDiscordClientId = true;
                 } else if ((section == "photomode" || section.empty()) && key == "enablephotomode") {
                     line = ReplaceKeyLineValue(line, "EnablePhotoMode", valEnablePhotoMode);
                     updatedEnablePhotoMode = true;
@@ -995,6 +1055,12 @@ bool Config::Save() {
     }
     if (!updatedSinglePlayerPause) {
         insertUnderSection("Gameplay", "gameplay", "SinglePlayerPause = " + valSinglePlayerPause);
+    }
+    if (!updatedEnableDiscordRP) {
+        insertUnderSection("Discord", "discord", "EnableDiscordRichPresence = " + valEnableDiscordRP);
+    }
+    if (!updatedDiscordClientId && !valDiscordClientId.empty()) {
+        insertUnderSection("Discord", "discord", "DiscordClientId = " + valDiscordClientId);
     }
     if (!updatedEnablePhotoMode) {
         insertUnderSection("PhotoMode", "photomode", "EnablePhotoMode = " + valEnablePhotoMode);

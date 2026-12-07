@@ -44,6 +44,8 @@ add_library(ru_common STATIC
     src/frostbite/BlueprintPatcher.cpp
     src/frostbite/PathfindingFix.cpp
     src/frostbite/TerrainVtFix.cpp
+    src/gameplay/DiscordIpcClient.cpp
+    src/gameplay/DiscordRichPresence.cpp
     src/gameplay/EventSpawnerFix.cpp
     src/gameplay/IntroSkipFix.cpp
     src/gameplay/LoadingFix.cpp

@@ -17,6 +17,7 @@
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/PathfindingFix.h"
 #include "frostbite/TerrainVtFix.h"
+#include "gameplay/DiscordRichPresence.h"
 #include "gameplay/EventSpawnerFix.h"
 #include "gameplay/IntroSkipFix.h"
 #include "gameplay/LoadingFix.h"
@@ -157,6 +158,12 @@ constexpr SubsystemDesc kSubsystems[] = {
         []() { gameplay::ShutdownSinglePlayerPauseFix(); },
     },
     {
+        "DiscordRichPresence",
+        nullptr,
+        [](const Config& cfg) { gameplay::InstallDiscordRichPresence(cfg.enableDiscordRichPresence, cfg.discordClientId); },
+        []() { gameplay::ShutdownDiscordRichPresence(); },
+    },
+    {
         "LoadingFix",
         nullptr,
         [](const Config& cfg) { gameplay::InstallLoadingFixes(cfg.fastLoading); },
@@ -295,7 +302,7 @@ void InitializeAllSubsystems() {
 
     const Config& cfg = Config::Get();
     log::Info(
-        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Binaural=%d, WinMode=%d, AA=%d, ResScale=%d, HighDPI=%d, Keyboard=%d, ImpulseTriggers=%d, SkipPopups=%d, SkipIntro=%d, SkippableIntro=%d, FastLoad=%d, SPPause=%d, Watchdog=%d",
+        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Binaural=%d, WinMode=%d, AA=%d, ResScale=%d, HighDPI=%d, Keyboard=%d, ImpulseTriggers=%d, SkipPopups=%d, SkipIntro=%d, SkippableIntro=%d, FastLoad=%d, SPPause=%d, DiscordRP=%d, Watchdog=%d",
         GetBuildTargetName(),
         cfg.maxFps,
         cfg.vsync,
@@ -316,6 +323,7 @@ void InitializeAllSubsystems() {
         cfg.skippableIntro ? 1 : 0,
         cfg.fastLoading ? 1 : 0,
         cfg.singlePlayerPause ? 1 : 0,
+        cfg.enableDiscordRichPresence ? 1 : 0,
         cfg.hangWatchdog ? 1 : 0);
 
     for (size_t i = 0; i < std::size(kSubsystems); ++i) {
