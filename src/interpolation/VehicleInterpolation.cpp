@@ -18,6 +18,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 #include "core/SideTable.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
@@ -38,6 +39,17 @@ constexpr uint32_t kWorldSpaceTransformTag = 0xAFAFAFAFU;
 // respawn, wreck reset, or garage car switch; snap history immediately to prevent streaking.
 constexpr float kTeleportDistanceSqThreshold = 400.0f;
 
+// ClientRaceVehicleComponentReplication (0x14153FFC0) & adapter (0x1415421E0) for non-local
+// vehicles (MP remote players, MP/SP AI racers/cops, civilian traffic):
+//   adapter[0] = 0x1415421E0, adapter[1] = ClientRaceVehicleComponent*, adapter[2] = IRaceVehicle*.
+constexpr uintptr_t kVtableRaceVehicleReplication    = 0x14153FFC0ULL;
+constexpr uintptr_t kAddrRepSlotWorldTransform       = 0x14153FFD8ULL; // vt[3]
+constexpr uintptr_t kExpectedRepWorldTransform       = 0x14082A110ULL;
+constexpr uintptr_t kAddrRepSlotFrameInterpReq       = 0x14153FFF0ULL; // vt[6]
+constexpr uintptr_t kExpectedReturnFalse             = 0x14030A0B0ULL;
+constexpr uintptr_t kPatchedReturnTrue               = 0x140759840ULL;
+constexpr uintptr_t kVtableVehicleReplicationAdapter = 0x1415421E0ULL;
+
 struct alignas(16) TransformHistory {
     fb::Quat m_prevOrientation{};
     fb::Quat m_currentOrientation{};
@@ -48,6 +60,10 @@ static_assert(sizeof(TransformHistory) == 0x40, "Wrong TransformHistory size!");
 
 struct VehicleExtraState {
     std::atomic<bool> hasValidHistory{false};
+    uint32_t rawBodyTagW = 0;
+    float lastInterpFactor = -1.0f;
+    bool postPhysicsSeenSinceWrap = false;
+    bool isReplicated = false;
 };
 
 // Verify ProxyPropertyWriter sizes match Frostbite 3 binary layout.
@@ -117,13 +133,26 @@ using PostPhysicsFn = void(__fastcall*)(
     ClientRaceVehicleComponentLayout*, const fb::EntityUpdateInfo&);
 using FrameInterpFn = void(__fastcall*)(
     ClientRaceVehicleComponentLayout*, const fb::EntityUpdateInfo&);
+using ReplicationWorldTransformFn = fb::LinearTransform*(__fastcall*)(
+    void* repSelf, fb::LinearTransform* outTransform);
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-ru::NoDestruct<SafetyHookInline> g_ctorHook{};
-std::atomic<OnDeinitFn>          g_origOnDeinit{nullptr};
-std::atomic<DeletingDtorFn>      g_origDeletingDtor{nullptr};
-ru::NoDestruct<SafetyHookInline> g_postPhysicsHook{};
-ru::NoDestruct<SafetyHookInline> g_frameInterpHook{};
+ru::NoDestruct<SafetyHookInline>         g_ctorHook{};
+std::atomic<OnDeinitFn>                  g_origOnDeinit{nullptr};
+std::atomic<DeletingDtorFn>              g_origDeletingDtor{nullptr};
+ru::NoDestruct<SafetyHookInline>         g_postPhysicsHook{};
+ru::NoDestruct<SafetyHookInline>         g_frameInterpHook{};
+std::atomic<ReplicationWorldTransformFn> g_origRepWorldTransform{nullptr};
+
+bool IsReplicationController(const void* controller) noexcept {
+    const uintptr_t ctrlAddr = reinterpret_cast<uintptr_t>(controller);
+    if (!ru::seh::IsPlausibleUserPtr(ctrlAddr)) {
+        return false;
+    }
+    uintptr_t vtableAddr = 0;
+    return ru::seh::SafeReadPtr(ctrlAddr, vtableAddr) &&
+           vtableAddr == kVtableRaceVehicleReplication;
+}
 
 inline bool IsFiniteVec3(const fb::Vec3& v) noexcept {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
@@ -162,7 +191,8 @@ void RecordRenderFrameDeltaOncePerFrame(float deltaTime) {
 void ApplyVehicleComponentInterpolation(
     ClientRaceVehicleComponentLayout* self,
     float rawFactor,
-    bool forceWrite) {
+    bool forceWrite,
+    uint32_t rawBodyTagW) {
     if (!std::isfinite(rawFactor)) {
         return;
     }
@@ -205,9 +235,18 @@ void ApplyVehicleComponentInterpolation(
         self->m_vehicleBodyTransformHistory.m_currentOrientation,
         t);
     fb::LinearTransform interpBodyT(interpBodyRot, fb::Vec3(interpBodyPos));
-    interpBodyT.trans.simdValue.m128_u32[3] =
-        self->m_raceVehicleBodyTransform.get().trans.simdValue.m128_u32[3];
+    interpBodyT.trans.simdValue.m128_u32[3] = rawBodyTagW;
     self->m_interpolatedBodyTransform = interpBodyT;
+
+    // Publish interpolated body transform onto m_raceVehicleBodyTransform (+0x7D0, hash 0xF61A2B34)
+    // so civilian traffic headlight/taillight flare prefabs stay locked to the chassis at render FPS
+    // (postPhysicsSync 0x140822400 runs before hkOnPostPhysicsUpdateSync and always overwrites +0x7D0).
+    const fb::LinearTransform& curBodyProp = self->m_raceVehicleBodyTransform.get();
+    if (forceWrite ||
+        interpBodyT != curBodyProp ||
+        interpBodyT.trans.simdValue.m128_u32[3] != curBodyProp.trans.simdValue.m128_u32[3]) {
+        self->m_raceVehicleBodyTransform = interpBodyT;
+    }
 }
 
 ClientRaceVehicleComponentLayout* __fastcall hkCtor(
@@ -274,6 +313,10 @@ ClientRaceVehicleComponentLayout* __fastcall hkCtor(
 
     g_vehicleExtra->WithOrCreateMut(self, [](VehicleExtraState& extra) {
         extra.hasValidHistory.store(false, std::memory_order_release);
+        extra.rawBodyTagW = 0;
+        extra.lastInterpFactor = -1.0f;
+        extra.postPhysicsSeenSinceWrap = false;
+        extra.isReplicated = false;
     });
 
     return ret;
@@ -282,6 +325,8 @@ ClientRaceVehicleComponentLayout* __fastcall hkCtor(
 void __fastcall hkOnDeinit(ClientRaceVehicleComponentLayout* self) {
     g_vehicleExtra->WithFoundMut(self, [](VehicleExtraState& extra) {
         extra.hasValidHistory.store(false, std::memory_order_release);
+        extra.lastInterpFactor = -1.0f;
+        extra.postPhysicsSeenSinceWrap = false;
     });
     if (const OnDeinitFn orig = g_origOnDeinit.load(std::memory_order_acquire)) {
         orig(self);
@@ -293,6 +338,8 @@ void* __fastcall hkDeletingDtor(
     uintptr_t flags) {
     g_vehicleExtra->WithFoundMut(self, [](VehicleExtraState& extra) {
         extra.hasValidHistory.store(false, std::memory_order_release);
+        extra.lastInterpFactor = -1.0f;
+        extra.postPhysicsSeenSinceWrap = false;
     });
     const DeletingDtorFn orig = g_origDeletingDtor.load(std::memory_order_acquire);
     void* ret = (orig != nullptr) ? orig(self, flags) : nullptr;
@@ -309,6 +356,8 @@ void* __fastcall hkSubDeletingDtor(void* subSelf, uintptr_t flags) {
         reinterpret_cast<uintptr_t>(subSelf) - SubOffset);
     g_vehicleExtra->WithFoundMut(primarySelf, [](VehicleExtraState& extra) {
         extra.hasValidHistory.store(false, std::memory_order_release);
+        extra.lastInterpFactor = -1.0f;
+        extra.postPhysicsSeenSinceWrap = false;
     });
     const DeletingDtorFn orig = g_origDeletingDtor.load(std::memory_order_acquire);
     void* ret = (orig != nullptr) ? orig(primarySelf, flags) : nullptr;
@@ -330,6 +379,7 @@ void __fastcall hkOnPostPhysicsUpdateSync(
     const fb::LinearTransform rawBodyT = self->m_raceVehicleBodyTransform.get();
     const fb::Vec3 newBodyPos = rawBodyT.trans;
     const fb::Quat newBodyRot(rawBodyT);
+    const uint32_t rawBodyTagW = rawBodyT.trans.simdValue.m128_u32[3];
 
     const float newRpm = (self->m_vehiclePhysics != nullptr) ? self->m_vehiclePhysics->rpm() : 0.0f;
 
@@ -338,6 +388,7 @@ void __fastcall hkOnPostPhysicsUpdateSync(
         return;
     }
 
+    const bool isRep = IsReplicationController(self->m_controller);
     bool snapNow = false;
     g_vehicleExtra->WithOrCreateMut(self, [&](VehicleExtraState& extra) {
         snapNow = !extra.hasValidHistory.load(std::memory_order_acquire) ||
@@ -372,9 +423,13 @@ void __fastcall hkOnPostPhysicsUpdateSync(
             self->m_prevRpm    = self->m_currentRpm;
             self->m_currentRpm = newRpm;
         }
+        extra.rawBodyTagW = rawBodyTagW;
+        extra.lastInterpFactor = -1.0f;
+        extra.postPhysicsSeenSinceWrap = true;
+        extra.isReplicated = isRep;
     });
 
-    ApplyVehicleComponentInterpolation(self, updateInfo.interpolationFactor, snapNow);
+    ApplyVehicleComponentInterpolation(self, updateInfo.interpolationFactor, snapNow, rawBodyTagW);
 }
 
 void __fastcall hkOnFrameInterpolationUpdate(
@@ -382,17 +437,67 @@ void __fastcall hkOnFrameInterpolationUpdate(
     const fb::EntityUpdateInfo& updateInfo) {
     RecordRenderFrameDeltaOncePerFrame(updateInfo.deltaTime);
 
+    bool hasValid = false;
+    uint32_t rawBodyTagW = 0;
+    (void)g_vehicleExtra->WithFoundMut(self, [&](VehicleExtraState& extra) {
+        hasValid = extra.hasValidHistory.load(std::memory_order_acquire);
+        rawBodyTagW = extra.rawBodyTagW;
+        if (hasValid && extra.isReplicated && std::isfinite(updateInfo.interpolationFactor)) {
+            const float clampedT = fb::clamp(updateInfo.interpolationFactor, 0.0f, 1.0f);
+            if (extra.lastInterpFactor >= 0.0f &&
+                clampedT < extra.lastInterpFactor - 0.05f &&
+                !extra.postPhysicsSeenSinceWrap) {
+                // Replicated vehicle skipped postPhysicsSync across a 30 Hz sim boundary (Havok asleep/parked).
+                // Snap prev = current so stationary replicated vehicles do not oscillate across their last tick.
+                self->m_vehicleTransformHistory.m_prevPosition           = self->m_vehicleTransformHistory.m_currentPosition;
+                self->m_vehicleTransformHistory.m_prevOrientation        = self->m_vehicleTransformHistory.m_currentOrientation;
+                self->m_vehicleBodyTransformHistory.m_prevPosition       = self->m_vehicleBodyTransformHistory.m_currentPosition;
+                self->m_vehicleBodyTransformHistory.m_prevOrientation    = self->m_vehicleBodyTransformHistory.m_currentOrientation;
+                self->m_prevRpm                                          = self->m_currentRpm;
+            }
+            extra.lastInterpFactor = clampedT;
+            extra.postPhysicsSeenSinceWrap = false;
+        }
+    });
+
+    // Compute and publish interpolated transforms BEFORE native onFrameInterpolationUpdate runs
+    // Component::ownerTransformChanged() -> ClientRaceVehicleEntity::vfunc_26 -> worldTransform().
+    if (hasValid) {
+        ApplyVehicleComponentInterpolation(self, updateInfo.interpolationFactor, false, rawBodyTagW);
+    }
+
     if (*g_frameInterpHook) {
         g_frameInterpHook->call<void, ClientRaceVehicleComponentLayout*, const fb::EntityUpdateInfo&>(self, updateInfo);
     }
+}
 
-    bool hasValid = false;
-    (void)g_vehicleExtra->WithFoundConst(self, [&](const VehicleExtraState& extra) {
-        hasValid = extra.hasValidHistory.load(std::memory_order_acquire);
-    });
-    if (hasValid) {
-        ApplyVehicleComponentInterpolation(self, updateInfo.interpolationFactor, false);
+fb::LinearTransform* __fastcall hkReplicationWorldTransform(
+    void* repSelf,
+    fb::LinearTransform* outTransform) {
+    if (repSelf != nullptr && outTransform != nullptr &&
+        g_vehicleInterpActive.load(std::memory_order_acquire)) {
+        uintptr_t adapterAddr = 0;
+        uintptr_t adapterVt   = 0;
+        uintptr_t compAddr    = 0;
+        if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(repSelf) + 0x08ULL, adapterAddr) &&
+            ru::seh::IsPlausibleUserPtr(adapterAddr) &&
+            ru::seh::SafeReadPtr(adapterAddr, adapterVt) &&
+            adapterVt == kVtableVehicleReplicationAdapter &&
+            ru::seh::SafeReadPtr(adapterAddr + 0x08ULL, compAddr) &&
+            ru::seh::IsPlausibleUserPtr(compAddr)) {
+            const auto* comp = reinterpret_cast<const ClientRaceVehicleComponentLayout*>(compAddr);
+            bool hasValid = false;
+            (void)g_vehicleExtra->WithFoundConst(comp, [&](const VehicleExtraState& extra) {
+                hasValid = extra.hasValidHistory.load(std::memory_order_acquire);
+            });
+            if (hasValid) {
+                *outTransform = comp->m_interpolatedBodyTransform;
+                return outTransform;
+            }
+        }
     }
+    const auto orig = g_origRepWorldTransform.load(std::memory_order_acquire);
+    return orig ? orig(repSelf, outTransform) : outTransform;
 }
 
 } // namespace
@@ -559,8 +664,45 @@ void ApplyVehicleInterpolation() {
         sizeof(uintptr_t),
         "ClientRaceVehicleComponentPrediction::worldTransform");
 
+    // 5. Patch ClientRaceVehicleComponentReplication (0x14153FFC0) for non-local AI/MP/Traffic chassis
+    //    interpolation: vt[3] (worldTransform) and vt[6] (componentFrameInterpolationUpdateRequired).
+    bool repPatched = false;
+    if (ru::mem::IsMemoryReadable(kAddrRepSlotWorldTransform, sizeof(uintptr_t)) &&
+        ru::mem::IsMemoryReadable(kAddrRepSlotFrameInterpReq, sizeof(uintptr_t)) &&
+        *reinterpret_cast<const uintptr_t*>(kAddrRepSlotWorldTransform) == kExpectedRepWorldTransform &&
+        *reinterpret_cast<const uintptr_t*>(kAddrRepSlotFrameInterpReq) == kExpectedReturnFalse) {
+        void* origRepWt = reinterpret_cast<void*>(kExpectedRepWorldTransform);
+        g_origRepWorldTransform.store(
+            reinterpret_cast<ReplicationWorldTransformFn>(origRepWt), std::memory_order_release);
+
+        ru::hooks::HookTransaction repTx;
+        if (!repTx.AddVtablePatch(
+                kAddrRepSlotWorldTransform,
+                reinterpret_cast<void*>(&hkReplicationWorldTransform),
+                &origRepWt,
+                "ClientRaceVehicleComponentReplication::worldTransform") ||
+            !repTx.AddVtablePatch(
+                kAddrRepSlotFrameInterpReq,
+                reinterpret_cast<void*>(kPatchedReturnTrue),
+                nullptr,
+                "ClientRaceVehicleComponentReplication::frameInterpReq")) {
+            repTx.Rollback();
+            g_origRepWorldTransform.store(nullptr, std::memory_order_release);
+            ru::log::Warn("VehicleInterpolation: ClientRaceVehicleComponentReplication vtable patch failed; rolled back.");
+        } else {
+            repTx.Commit();
+            g_origRepWorldTransform.store(
+                reinterpret_cast<ReplicationWorldTransformFn>(origRepWt), std::memory_order_release);
+            repPatched = true;
+        }
+    } else {
+        ru::log::Warn("VehicleInterpolation: ClientRaceVehicleComponentReplication vtable slots did not match expected values.");
+    }
+
     g_vehicleInterpActive.store(true, std::memory_order_release);
-    ru::log::Info("VehicleInterpolation: applied prediction worldTransform + teleport-safe chassis/body/RPM interpolation.");
+    ru::log::Info(
+        "VehicleInterpolation: applied prediction/replication (%s) worldTransform + chassis/body(+0x7D0)/RPM interpolation.",
+        repPatched ? "OK" : "SKIPPED");
 }
 
 } // namespace ru::interp
