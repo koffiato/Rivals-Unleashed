@@ -1101,7 +1101,7 @@ void __fastcall Hook_ColorGradingUpdater_Update(
     g_hookColorGradingUpdate->fastcall<void>(cgu, lutVecPtr, colorTransformMat4, gpps);
 }
 
-bool __fastcall Hook_Dx11RenderDevice_LockTexture(
+void __fastcall Hook_Dx11RenderDevice_LockTexture(
     void* device,
     void* tex,
     uint32_t mipLevel,
@@ -1115,10 +1115,10 @@ bool __fastcall Hook_Dx11RenderDevice_LockTexture(
             outMapped->rowPitch   = kLutRowPitch;   // 128
             outMapped->slicePitch = kLutSlicePitch; // 4096
         }
-        return true;
+        return;
     }
 
-    return g_hookDx11LockTexture->fastcall<bool>(device, tex, mipLevel, lockFlags, outMapped);
+    g_hookDx11LockTexture->fastcall<void>(device, tex, mipLevel, lockFlags, outMapped);
 }
 
 void __fastcall Hook_Dx11RenderDevice_UnlockTexture(
