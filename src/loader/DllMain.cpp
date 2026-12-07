@@ -135,7 +135,7 @@ constexpr SubsystemDesc kSubsystems[] = {
         "BlueprintPatcher",
         nullptr,
         [](const Config&) { fb_patch::InstallBlueprintPatcher(); },
-        nullptr,
+        []() { fb_patch::ShutdownBlueprintPatcher(); },
     },
     {
         "SettingsMenuMod",

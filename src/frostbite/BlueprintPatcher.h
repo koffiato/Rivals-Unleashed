@@ -11,6 +11,7 @@ void RegisterPreInstantiateCallback(PreInstantiateBlueprintCallback callback);
 uintptr_t FindVtableForClass(const char* className);
 
 void InstallBlueprintPatcher();
+void ShutdownBlueprintPatcher();
 void NotifyEntityBus(const void* entityBus, const void* dataContainerPtr);
 bool IsInterpolatedMultiplierData(const void* dataContainerPtr);
 

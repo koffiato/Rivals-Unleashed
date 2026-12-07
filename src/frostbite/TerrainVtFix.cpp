@@ -2,6 +2,7 @@
 #include "frostbite/TerrainVtFix.h"
 
 #include "core/EngineSettings.h"
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -43,10 +44,12 @@ static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid> g_terrainVtRetire1Hook{};
 ru::NoDestruct<SafetyHookMid> g_terrainVtRetire2Hook{};
 ru::NoDestruct<SafetyHookMid> g_visualTerrainApplyHook{};
+std::atomic<uint32_t>         g_activeTerrainCalls{0};
 
 ru::seh::FaultSite g_vtReadSourceFault{"TerrainVtFix::ReadSourceSettings"};
 
 void OnTerrainVtRetire1(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
     if (!ru::seh::IsPlausibleUserPtr(ctx.rbx)) {
         return;
     }
@@ -56,6 +59,7 @@ void OnTerrainVtRetire1(SafetyHookContext& ctx) {
 }
 
 void OnTerrainVtRetire2(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
     if (!ru::seh::IsPlausibleUserPtr(ctx.rdi)) {
         return;
     }
@@ -86,6 +90,7 @@ uint8_t* ReadVisualTerrainSourceSettingsSeh(uintptr_t visualTerrainAddr) noexcep
 }
 
 void OnVisualTerrainApplySettings(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
     uint8_t* srcBytes = ReadVisualTerrainSourceSettingsSeh(ctx.rsi);
     if (!srcBytes) {
         return;
@@ -155,6 +160,16 @@ void InstallVisualTerrainHooks() {
 }
 
 void ShutdownVisualTerrainHooks() {
+    if (*g_visualTerrainApplyHook) {
+        g_visualTerrainApplyHook->disable();
+    }
+    if (*g_terrainVtRetire2Hook) {
+        g_terrainVtRetire2Hook->disable();
+    }
+    if (*g_terrainVtRetire1Hook) {
+        g_terrainVtRetire1Hook->disable();
+    }
+    (void)ru::hooks::DrainActiveCalls(g_activeTerrainCalls, 200);
     g_visualTerrainApplyHook->reset();
     g_terrainVtRetire2Hook->reset();
     g_terrainVtRetire1Hook->reset();

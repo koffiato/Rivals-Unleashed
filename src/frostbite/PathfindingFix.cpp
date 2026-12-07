@@ -41,7 +41,7 @@ namespace {
 // - 0x141CE2570: fb::Thread descriptor for "AI Worker Thread" (+0x08 = tid, +0x0C = isRunning)
 
 constexpr uintptr_t kExeImageBase                   = 0x140000000ULL;
-constexpr uintptr_t kExeImageEnd                    = 0x142100000ULL;
+constexpr uintptr_t kExeImageEnd                    = 0x1420BD000ULL;
 
 constexpr uintptr_t kAddrAiWorkerConsumer           = 0x140A67310ULL;
 constexpr uintptr_t kEndAiWorkerConsumer            = 0x140A675A5ULL;
@@ -93,7 +93,7 @@ static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>
 ru::NoDestruct<SafetyHookInline> g_bfxSpaceAddResourceHook{};
 ru::NoDestruct<SafetyHookInline> g_bfxSpaceRemoveResourceHook{};
 ru::NoDestruct<SafetyHookInline> g_bfxSpaceRemoveByPtrHook{};
-FnEntityOnDeinit                 g_origSystemOnDeinit = nullptr;
+std::atomic<FnEntityOnDeinit>    g_origSystemOnDeinit{nullptr};
 
 std::atomic<bool>     g_installed{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
@@ -416,8 +416,8 @@ void __fastcall Hooked_BfxSpaceRemoveResource(void* spaceHandle, const void* res
 
 void __fastcall Hooked_SystemEntityOnDeinit(void* self, const void* deinitInfo) {
     ScopedHookCall activeGuard;
-    if (g_origSystemOnDeinit) {
-        g_origSystemOnDeinit(self, deinitInfo);
+    if (const FnEntityOnDeinit orig = g_origSystemOnDeinit.load(std::memory_order_acquire)) {
+        orig(self, deinitInfo);
     }
 
     if (!SafeIsAiWorkerRunningSeh()) {
@@ -466,6 +466,9 @@ uintptr_t FollowTailJumpsZydis(const ZydisDecoder& decoder, uintptr_t targetAddr
         uintptr_t p = cur;
         uintptr_t nextTarget = 0;
         while (p < scanEnd) {
+            if (!mem::IsMemoryReadable(p, static_cast<size_t>(scanEnd - p))) {
+                break;
+            }
             ZydisDecodedInstruction ix{};
             ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
             if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, reinterpret_cast<const void*>(p), scanEnd - p, &ix, ops))) {
@@ -504,6 +507,9 @@ uintptr_t FollowTailJumpsZydis(const ZydisDecoder& decoder, uintptr_t targetAddr
 }
 
 bool VerifyCallSiteZydis(uintptr_t callAddr, uintptr_t expectedTarget) noexcept {
+    if (!mem::IsMemoryReadable(callAddr, 16)) {
+        return false;
+    }
     ZydisDecoder decoder{};
     if (!ZYAN_SUCCESS(ZydisDecoderInit(&decoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64))) {
         return false;
@@ -608,12 +614,15 @@ void InstallPathfindingFix() {
     if (mem::IsMemoryReadable(kVtableSlotSystemEntityDeinit, sizeof(void*))) {
         const uintptr_t curSlot = *reinterpret_cast<const uintptr_t*>(kVtableSlotSystemEntityDeinit);
         if (curSlot == kExpectedSystemEntityDeinit) {
+            g_origSystemOnDeinit.store(reinterpret_cast<FnEntityOnDeinit>(curSlot), std::memory_order_release);
             void* orig = nullptr;
-            if (mem::PatchVtableSlot(
+            if (!mem::PatchVtableSlot(
                     kVtableSlotSystemEntityDeinit,
                     reinterpret_cast<void*>(&Hooked_SystemEntityOnDeinit),
                     &orig)) {
-                g_origSystemOnDeinit = reinterpret_cast<FnEntityOnDeinit>(orig);
+                g_origSystemOnDeinit.store(nullptr, std::memory_order_release);
+            } else if (orig != nullptr) {
+                g_origSystemOnDeinit.store(reinterpret_cast<FnEntityOnDeinit>(orig), std::memory_order_release);
             }
         }
     }
@@ -630,26 +639,29 @@ void ShutdownPathfindingFix() {
         return;
     }
 
-    if (g_origSystemOnDeinit != nullptr) {
+    if (const FnEntityOnDeinit orig = g_origSystemOnDeinit.load(std::memory_order_acquire)) {
         mem::PatchVtableSlot(
             kVtableSlotSystemEntityDeinit,
-            reinterpret_cast<void*>(g_origSystemOnDeinit),
+            reinterpret_cast<void*>(orig),
             nullptr);
     }
 
     if (*g_bfxSpaceRemoveResourceHook) {
-        g_bfxSpaceRemoveResourceHook->reset();
+        g_bfxSpaceRemoveResourceHook->disable();
     }
     if (*g_bfxSpaceRemoveByPtrHook) {
-        g_bfxSpaceRemoveByPtrHook->reset();
+        g_bfxSpaceRemoveByPtrHook->disable();
     }
     if (*g_bfxSpaceAddResourceHook) {
-        g_bfxSpaceAddResourceHook->reset();
+        g_bfxSpaceAddResourceHook->disable();
     }
 
     (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 2000);
 
-    g_origSystemOnDeinit = nullptr;
+    g_bfxSpaceRemoveResourceHook->reset();
+    g_bfxSpaceRemoveByPtrHook->reset();
+    g_bfxSpaceAddResourceHook->reset();
+    g_origSystemOnDeinit.store(nullptr, std::memory_order_release);
 }
 
 } // namespace ru::pathfinding
