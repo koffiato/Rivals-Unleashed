@@ -635,11 +635,12 @@ void ApplyEmitterRibbonPatches() {
             const float actualLifetime = ctx.xmm6.f32[0];
             float scaledDt = 0.0f;
             float timeScale = 1.0f;
-            if (std::isfinite(actualLifetime) && actualLifetime > 1e-3f &&
+            if (std::isfinite(actualLifetime) && actualLifetime > 0.0f &&
                 TryReadRibbonSimTimingSeh(ctx.rdi, ctx.rbp, scaledDt, timeScale)) {
                 const float refDt = kReferenceTick30Hz * timeScale;
-                if (scaledDt > 1e-5f && scaledDt < refDt) {
-                    ctx.xmm6.f32[0] = actualLifetime + (refDt - scaledDt);
+                if (scaledDt > 1e-5f && scaledDt < refDt && actualLifetime > scaledDt) {
+                    const float taper = fb::clamp((actualLifetime - scaledDt) / (refDt - scaledDt), 0.0f, 1.0f);
+                    ctx.xmm6.f32[0] = actualLifetime + (refDt - scaledDt) * taper;
                 }
             }
         },
