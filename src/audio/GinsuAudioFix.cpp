@@ -86,7 +86,7 @@ static_assert(offsetof(GinsuPlayer, mSampleRate) == 0x210, "Wrong GinsuPlayer::m
 static_assert(offsetof(GinsuPlayer, mfSlewSamplesRemaining) == 0x218, "Wrong GinsuPlayer::mfSlewSamplesRemaining offset!");
 
 // Verified GinsuPlayer synthesis patch addresses in NFS14.exe v1.4.0.0 x64.
-constexpr uintptr_t kAddrGinsuSlewMul          = 0x14103152FULL; // 8-byte `mulss xmm3, [rip+disp32]` (1/30s)
+constexpr uintptr_t kAddrGinsuSlewMul          = 0x14103152FULL; // 8-byte `mulss xmm3, [rip+disp32]` (33.0f ms before unpatched 0x14103154C `* 0.001f`)
 constexpr uintptr_t kAddrGinsuSlewRemaining    = 0x141031552ULL;
 constexpr uintptr_t kAddrGinsuSlewStoreReg     = 0x14103155BULL; // ModRM byte swapping xmm3 -> xmm1
 constexpr uintptr_t kAddrGinsuFreqAddNop       = 0x141031643ULL;
@@ -138,12 +138,14 @@ constexpr uint8_t kExpectedVehAudioUpdaterRegBytes[7] = {
     0x48, 0x89, 0x87, 0x88, 0x00, 0x00, 0x00,
 };
 
-// Verified WallTrackerNode::update lerp scaling addresses in NFS14.exe v1.4.0.0 x64.
+// Verified WallTrackerNode::update and Race AudioGraph dt scaling addresses in NFS14.exe v1.4.0.0 x64.
+// SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - sizeof(uintptr_t).
+constexpr size_t    kSafetyHookMidRspShift             = sizeof(uintptr_t);
 constexpr uintptr_t kAddrWallTrackerChunk2             = 0x140A05101ULL;
 constexpr uintptr_t kAddrWallTrackerChunk2End          = 0x140A0556DULL;
 constexpr uintptr_t kAddrWallTrackerOrientLerpHook     = 0x140A051F4ULL; // 8B: mov rax, qword ptr [rsp + 0x160]
 constexpr uintptr_t kAddrWallTrackerLevelDelayLerpHook = 0x140A0542DULL; // 8B: mov r14, qword ptr [rsp + 0x160]
-constexpr size_t    kOffWallTrackerStackAgCtx          = 0x168ULL;       // AudioGraphContext* saved at [rsp + 0x168]
+constexpr size_t    kOffWallTrackerStackAgCtx          = 0x168ULL;       // AudioGraphContext* saved at [orig_rsp + 0x168]
 constexpr size_t    kOffAudioGraphContextDt            = 0x40ULL;        // verified via AudioGraphContext::getDeltaTime
 
 constexpr uint8_t kExpectedWallTrackerOrientLerpBytes[8] = {
@@ -152,6 +154,43 @@ constexpr uint8_t kExpectedWallTrackerOrientLerpBytes[8] = {
 
 constexpr uint8_t kExpectedWallTrackerLevelDelayLerpBytes[8] = {
     0x4C, 0x8B, 0xB4, 0x24, 0x60, 0x01, 0x00, 0x00,
+};
+
+constexpr uintptr_t kAddrDynamicsGainBegin          = 0x140A0269EULL;
+constexpr uintptr_t kAddrDynamicsGainEnd            = 0x140A02800ULL;
+constexpr uintptr_t kAddrDynamicsGainLerpHook       = 0x140A027A1ULL; // movss xmm1, [rsi]; movss xmm2, xmm8; movss xmm0, xmm6
+constexpr uint8_t kExpectedDynamicsGainLerpBytes[13] = {
+    0xF3, 0x0F, 0x10, 0x0E,
+    0xF3, 0x41, 0x0F, 0x10, 0xD0,
+    0xF3, 0x0F, 0x10, 0xC6,
+};
+
+constexpr uintptr_t kAddrAutoNormBegin              = 0x140A03BF0ULL;
+constexpr uintptr_t kAddrAutoNormEnd                = 0x140A03DF6ULL;
+constexpr uintptr_t kAddrAutoNormBipolarDecayHook   = 0x140A03CCCULL; // mulss xmm3, [rbx]; comiss xmm2, xmm3
+constexpr uintptr_t kAddrAutoNormMinWeightHook      = 0x140A03D32ULL; // movaps xmm4, xmm2; subss xmm4, xmm0; mulss xmm0, [rbx+4]
+constexpr uintptr_t kAddrAutoNormMaxWeightHook      = 0x140A03D58ULL; // subss xmm2, xmm0; mulss xmm0, [rbx]; mulss xmm2, xmm1
+constexpr uint8_t kExpectedAutoNormBipolarDecayBytes[7] = {
+    0xF3, 0x0F, 0x59, 0x1B,
+    0x0F, 0x2F, 0xD3,
+};
+constexpr uint8_t kExpectedAutoNormMinWeightBytes[12] = {
+    0x0F, 0x28, 0xE2,
+    0xF3, 0x0F, 0x5C, 0xE0,
+    0xF3, 0x0F, 0x59, 0x43, 0x04,
+};
+constexpr uint8_t kExpectedAutoNormMaxWeightBytes[12] = {
+    0xF3, 0x0F, 0x5C, 0xD0,
+    0xF3, 0x0F, 0x59, 0x03,
+    0xF3, 0x0F, 0x59, 0xD1,
+};
+
+constexpr uintptr_t kAddrSpikeFilterBegin           = 0x140A03EB0ULL;
+constexpr uintptr_t kAddrSpikeFilterEnd             = 0x140A04155ULL;
+constexpr uintptr_t kAddrSpikeFilterWeightHook      = 0x140A0401AULL; // mulss xmm3, xmm9; movss xmm9, [rip+0xc98f58]
+constexpr uint8_t kExpectedSpikeFilterWeightBytes[14] = {
+    0xF3, 0x41, 0x0F, 0x59, 0xD9,
+    0xF3, 0x44, 0x0F, 0x10, 0x0D, 0x58, 0x8F, 0xC9, 0x00,
 };
 
 constexpr uint8_t kExpectedListenerOffsetPassBytes[9] = {
@@ -181,7 +220,7 @@ static_assert(offsetof(StagingSoundManager, listenerOffset) == kOffSoundManagerL
               "Wrong StagingSoundManager::listenerOffset offset!");
 
 using FnListenerOffsetUpdaterUpdate = void(__fastcall*)(void* self, const void* updateInfo);
-using FnVehAudioUpdaterDtor         = void(__fastcall*)(void* self, bool deleting);
+using FnVehAudioUpdaterDtor         = void*(__fastcall*)(void* self, uintptr_t flags);
 using FnVehAudioUpdaterUpdate       = void(__fastcall*)(void* self, const fb::UpdateInfo* updateInfo);
 using FnVehAudioEntityDtor          = void*(__fastcall*)(void* self, uintptr_t flags);
 using FnSimpleUpdaterFlush          = void(__fastcall*)(void* self);
@@ -206,6 +245,11 @@ ru::NoDestruct<SafetyHookMid> g_soundMgrCommitOffsetHook{};
 ru::NoDestruct<SafetyHookMid> g_vehAudioUpdaterRegHook{};
 ru::NoDestruct<SafetyHookMid> g_wallTrackerOrientLerpHook{};
 ru::NoDestruct<SafetyHookMid> g_wallTrackerLevelDelayLerpHook{};
+ru::NoDestruct<SafetyHookMid> g_dynamicsGainLerpHook{};
+ru::NoDestruct<SafetyHookMid> g_autoNormBipolarDecayHook{};
+ru::NoDestruct<SafetyHookMid> g_autoNormMinWeightHook{};
+ru::NoDestruct<SafetyHookMid> g_autoNormMaxWeightHook{};
+ru::NoDestruct<SafetyHookMid> g_spikeFilterWeightHook{};
 
 alignas(16) StagingSoundManager              g_stagedListenerMgr{};
 std::atomic<FnListenerOffsetUpdaterUpdate> g_origListenerOffsetUpdaterUpdate{nullptr};
@@ -443,7 +487,7 @@ void OnVehAudioUpdaterCreated(SafetyHookContext& ctx) {
     RegisterVehAudioUpdaterPostFrame(reinterpret_cast<void*>(ctx.rdi));
 }
 
-void __fastcall Hook_VehAudioUpdater_Dtor(void* self, bool deleting) {
+void* __fastcall Hook_VehAudioUpdater_Dtor(void* self, uintptr_t flags) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     void* expected = self;
     if (g_vehAudioPostFrameUpdater.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel) &&
@@ -451,9 +495,11 @@ void __fastcall Hook_VehAudioUpdater_Dtor(void* self, bool deleting) {
         fb::g_updateManagers[0].manager[fb::UpdatePass_PostFrame].removeUpdater(
             reinterpret_cast<fb::Updater*>(self));
     }
+    void* result = self;
     if (const FnVehAudioUpdaterDtor orig = g_origVehAudioUpdaterDtor.load(std::memory_order_acquire)) {
-        orig(self, deleting);
+        result = orig(self, flags);
     }
+    return result;
 }
 
 bool ValidateSimpleUpdaterSpan(void** begin, void** end) noexcept {
@@ -614,20 +660,23 @@ void InstallVehicleAudioLogicWheelInterpFix() {
     log::Info("GinsuAudioFix: ClientVehicleAudioLogicEntity 4-wheel audio transform PostFrame interpolation installed.");
 }
 
-float ReadWallTrackerDt(uintptr_t rsp) noexcept {
+float ReadAudioGraphContextDt(uintptr_t agCtxPtr) noexcept {
     constexpr float kFallback30HzDt = 1.0f / 30.0f;
-    if (!IsPlausibleUserAddr(rsp) || (rsp & 0x7ULL) != 0) {
-        return kFallback30HzDt;
-    }
-    const uintptr_t agCtxPtr = *reinterpret_cast<const uintptr_t*>(rsp + kOffWallTrackerStackAgCtx);
-    if (!IsPlausibleUserAddr(agCtxPtr) || (agCtxPtr & 0x7ULL) != 0) {
-        return kFallback30HzDt;
-    }
-    const float dt = *reinterpret_cast<const float*>(agCtxPtr + kOffAudioGraphContextDt);
-    if (!std::isfinite(dt) || dt <= 0.0f) {
+    float dt = 0.0f;
+    if (!ru::seh::SafeReadF32(agCtxPtr + kOffAudioGraphContextDt, dt) ||
+        !std::isfinite(dt) || dt <= 0.0f) {
         return kFallback30HzDt;
     }
     return fb::clamp(dt, 1.0f / 1000.0f, 1.0f / 15.0f);
+}
+
+float ReadWallTrackerDt(uintptr_t rsp) noexcept {
+    constexpr float kFallback30HzDt = 1.0f / 30.0f;
+    uintptr_t agCtxPtr = 0;
+    if (!rsp || !ru::seh::SafeReadPtr(rsp + kSafetyHookMidRspShift + kOffWallTrackerStackAgCtx, agCtxPtr)) {
+        return kFallback30HzDt;
+    }
+    return ReadAudioGraphContextDt(agCtxPtr);
 }
 
 float ScalePerFrameLerpForDt(float alpha30Hz, float dt) noexcept {
@@ -635,6 +684,13 @@ float ScalePerFrameLerpForDt(float alpha30Hz, float dt) noexcept {
         return alpha30Hz;
     }
     return 1.0f - std::pow(1.0f - alpha30Hz, dt * 30.0f);
+}
+
+float ScalePerFrameDecayForDt(float weight30Hz, float dt) noexcept {
+    if (!std::isfinite(weight30Hz) || weight30Hz <= 0.0f || weight30Hz >= 1.0f) {
+        return weight30Hz;
+    }
+    return std::pow(weight30Hz, dt * 30.0f);
 }
 
 void OnWallTrackerOrientLerp(SafetyHookContext& ctx) {
@@ -648,6 +704,39 @@ void OnWallTrackerLevelDelayLerp(SafetyHookContext& ctx) {
     const float dt = ReadWallTrackerDt(ctx.rsp);
     ctx.xmm0.f32[0] = ScalePerFrameLerpForDt(ctx.xmm0.f32[0], dt);
     ctx.xmm1.f32[0] = ScalePerFrameLerpForDt(ctx.xmm1.f32[0], dt);
+}
+
+void OnDynamicsGainLerp(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    const float dt = ReadAudioGraphContextDt(ctx.rdi);
+    ctx.xmm6.f32[0] = ScalePerFrameLerpForDt(ctx.xmm6.f32[0], dt);
+}
+
+void OnAutoNormBipolarDecay(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    const float dt = ReadAudioGraphContextDt(ctx.rsi);
+    ctx.xmm3.f32[0] = ScalePerFrameDecayForDt(ctx.xmm3.f32[0], dt);
+}
+
+void OnAutoNormMinWeight(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    const float dt = ReadAudioGraphContextDt(ctx.rsi);
+    ctx.xmm0.f32[0] = ScalePerFrameDecayForDt(ctx.xmm0.f32[0], dt);
+}
+
+void OnAutoNormMaxWeight(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    const float dt = ReadAudioGraphContextDt(ctx.rsi);
+    ctx.xmm0.f32[0] = ScalePerFrameDecayForDt(ctx.xmm0.f32[0], dt);
+}
+
+void OnSpikeFilterWeightAndMaxDelta(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    const float dt = ReadAudioGraphContextDt(ctx.rbp);
+    ctx.xmm9.f32[0] = ScalePerFrameDecayForDt(ctx.xmm9.f32[0], dt);
+    if (std::isfinite(ctx.xmm10.f32[0]) && ctx.xmm10.f32[0] > 0.0f && ctx.xmm10.f32[0] < 1e20f) {
+        ctx.xmm10.f32[0] *= (dt * 30.0f);
+    }
 }
 
 void InstallWallTrackerLerpDtFix() {
@@ -675,13 +764,99 @@ void InstallWallTrackerLerpDtFix() {
     log::Info("GinsuAudioFix: WallTrackerNode per-frame lerps scaled for high-FPS AudioGraph delta time.");
 }
 
+void InstallRaceAudioGraphDtFixes() {
+    bool dynamicsOk = false;
+    {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeHookCalls, 200);
+        if (VerifyPdataBounds(kAddrDynamicsGainLerpHook, kAddrDynamicsGainBegin, kAddrDynamicsGainEnd) &&
+            tx.AddMidVerified(g_dynamicsGainLerpHook,
+                              kAddrDynamicsGainLerpHook,
+                              kExpectedDynamicsGainLerpBytes,
+                              sizeof(kExpectedDynamicsGainLerpBytes),
+                              &OnDynamicsGainLerp,
+                              "DynamicsGainNode::Lerp")) {
+            tx.Commit();
+            dynamicsOk = true;
+        } else {
+            tx.Rollback();
+            log::Warn("GinsuAudioFix: DynamicsGainNode::update verification/hook failed; skipping.");
+        }
+    }
+
+    bool autoNormOk = false;
+    {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeHookCalls, 200);
+        if (VerifyPdataBounds(kAddrAutoNormBipolarDecayHook, kAddrAutoNormBegin, kAddrAutoNormEnd) &&
+            VerifyPdataBounds(kAddrAutoNormMinWeightHook, kAddrAutoNormBegin, kAddrAutoNormEnd) &&
+            VerifyPdataBounds(kAddrAutoNormMaxWeightHook, kAddrAutoNormBegin, kAddrAutoNormEnd) &&
+            tx.AddMidVerified(g_autoNormBipolarDecayHook,
+                              kAddrAutoNormBipolarDecayHook,
+                              kExpectedAutoNormBipolarDecayBytes,
+                              sizeof(kExpectedAutoNormBipolarDecayBytes),
+                              &OnAutoNormBipolarDecay,
+                              "ParameterAutoNormalizeNode::BipolarDecay") &&
+            tx.AddMidVerified(g_autoNormMinWeightHook,
+                              kAddrAutoNormMinWeightHook,
+                              kExpectedAutoNormMinWeightBytes,
+                              sizeof(kExpectedAutoNormMinWeightBytes),
+                              &OnAutoNormMinWeight,
+                              "ParameterAutoNormalizeNode::WeightMin") &&
+            tx.AddMidVerified(g_autoNormMaxWeightHook,
+                              kAddrAutoNormMaxWeightHook,
+                              kExpectedAutoNormMaxWeightBytes,
+                              sizeof(kExpectedAutoNormMaxWeightBytes),
+                              &OnAutoNormMaxWeight,
+                              "ParameterAutoNormalizeNode::WeightMax")) {
+            tx.Commit();
+            autoNormOk = true;
+        } else {
+            tx.Rollback();
+            log::Warn("GinsuAudioFix: ParameterAutoNormalizeNode::update verification/hook failed; skipping.");
+        }
+    }
+
+    bool spikeFilterOk = false;
+    {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeHookCalls, 200);
+        if (VerifyPdataBounds(kAddrSpikeFilterWeightHook, kAddrSpikeFilterBegin, kAddrSpikeFilterEnd) &&
+            tx.AddMidVerified(g_spikeFilterWeightHook,
+                              kAddrSpikeFilterWeightHook,
+                              kExpectedSpikeFilterWeightBytes,
+                              sizeof(kExpectedSpikeFilterWeightBytes),
+                              &OnSpikeFilterWeightAndMaxDelta,
+                              "ParameterSpikeFilterNode::WeightAndMaxDelta")) {
+            tx.Commit();
+            spikeFilterOk = true;
+        } else {
+            tx.Rollback();
+            log::Warn("GinsuAudioFix: ParameterSpikeFilterNode::update verification/hook failed; skipping.");
+        }
+    }
+
+    log::Info("GinsuAudioFix: Race AudioGraph dt scaling (dynamics=%d autoNorm=%d spikeFilter=%d).",
+              dynamicsOk ? 1 : 0, autoNormOk ? 1 : 0, spikeFilterOk ? 1 : 0);
+}
+
 void OnGinsuComputeSlewSamples(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     // Standalone C++ replacement for Frosty's PlayerCar_EnginePatch_NiD FrameRateNodeData:
-    // xmm3 holds mSampleRate on entry; scale it by the EMA-smoothed render frame delta
-    // clamped to [1/240s, 1/30s] so every car's engine/NOS synth works with zero crackling.
+    // xmm3 holds mSampleRate on entry and unpatched 0x14103154C multiplies by xmm1 (0.001f),
+    // so scale by slewSec * 1000.0f (milliseconds) to match vanilla's 33.0f constant at 0x1413EFBA4.
+    const float sampleRate = ctx.xmm3.f32[0];
     const float slewSec = fb::clamp(engine::GetSmoothedFrameDelta(), 1.0f / 240.0f, 1.0f / 30.0f);
-    ctx.xmm3.f32[0] *= slewSec;
+    ctx.xmm3.f32[0] = sampleRate * (slewSec * 1000.0f);
+
+    // Prevent negative t = (xmm3 - remaining) / xmm3 on subsequent blocks if slewSec shrinks mid-slew.
+    const float totalSlewSamples = sampleRate * slewSec;
+    if (std::isfinite(totalSlewSamples) && totalSlewSamples > 0.0f && IsPlausibleUserAddr(ctx.rbx)) {
+        auto* ginsuPlayer = reinterpret_cast<GinsuPlayer*>(ctx.rbx);
+        if (ginsuPlayer->mfSlewSamplesRemaining > totalSlewSamples) {
+            ginsuPlayer->mfSlewSamplesRemaining = totalSlewSamples;
+        }
+    }
 }
 
 void OnGinsuClampSlewRemaining(SafetyHookContext& ctx) {
@@ -700,16 +875,16 @@ void OnGinsuClampSlewRemaining(SafetyHookContext& ctx) {
 
 void OnGinsuClampSamplesR8(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
-    if (ctx.r8 > kMaxSafeGinsuSamples) {
-        ctx.r8 = kMaxSafeGinsuSamples;
-    }
+    const int32_t samples = static_cast<int32_t>(ctx.r8);
+    const int32_t clamped = fb::clamp(samples, 0, static_cast<int32_t>(kMaxSafeGinsuSamples));
+    ctx.r8 = static_cast<uintptr_t>(clamped);
 }
 
 void OnGinsuClampSamplesRcx(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
-    if (ctx.rcx > kMaxSafeGinsuSamples) {
-        ctx.rcx = kMaxSafeGinsuSamples;
-    }
+    const int32_t samples = static_cast<int32_t>(ctx.rcx);
+    const int32_t clamped = fb::clamp(samples, 0, static_cast<int32_t>(kMaxSafeGinsuSamples));
+    ctx.rcx = static_cast<uintptr_t>(clamped);
 }
 
 } // namespace
@@ -767,6 +942,7 @@ void ApplyGinsuAudioFixes() {
     InstallListenerOffsetPostFrameFix();
     InstallVehicleAudioLogicWheelInterpFix();
     InstallWallTrackerLerpDtFix();
+    InstallRaceAudioGraphDtFixes();
 }
 
 void ShutdownGinsuAudioFixes() {
@@ -800,6 +976,11 @@ void ShutdownGinsuAudioFixes() {
     }
 
     ru::NoDestruct<SafetyHookMid>* const kMidHooks[] = {
+        &g_spikeFilterWeightHook,
+        &g_autoNormMaxWeightHook,
+        &g_autoNormMinWeightHook,
+        &g_autoNormBipolarDecayHook,
+        &g_dynamicsGainLerpHook,
         &g_wallTrackerLevelDelayLerpHook,
         &g_wallTrackerOrientLerpHook,
         &g_vehAudioUpdaterRegHook,
