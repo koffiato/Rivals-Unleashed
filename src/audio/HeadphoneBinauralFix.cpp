@@ -991,9 +991,11 @@ int __fastcall Hooked_SendProcess(uint8_t* self, uint8_t* ctx, uint8_t forceGain
     ScopedSendCallGuard callGuard;
     const ScopedFtzDaz  ftzGuard;
 
-    const FnSendProcess orig = g_sendProcessHook->original<FnSendProcess>();
+    auto callOrigSend = [&](uint8_t* s, uint8_t* c, uint8_t fgj) noexcept -> int {
+        return (*g_sendProcessHook) ? g_sendProcessHook->call<int>(s, c, fgj) : 1;
+    };
     if (!g_enabled.load(std::memory_order_acquire) || !self || !ctx) {
-        return orig ? orig(self, ctx, forceGainJump) : 1;
+        return callOrigSend(self, ctx, forceGainJump);
     }
 
     // Throttled MasterPatch resolution & V26 LFE maintenance (also keeps V26 fixed
@@ -1010,7 +1012,7 @@ int __fastcall Hooked_SendProcess(uint8_t* self, uint8_t* ctx, uint8_t forceGain
 
     if (!g_tier2.tier2Armed.load(std::memory_order_acquire) ||
         g_tier1FallbackActive.load(std::memory_order_acquire)) {
-        return orig ? orig(self, ctx, forceGainJump) : 1;
+        return callOrigSend(self, ctx, forceGainJump);
     }
 
     const MasterPatchTargets t = g_tier2.targets[g_tier2.activeTargetIdx.load(std::memory_order_acquire) & 3U];
@@ -1023,7 +1025,7 @@ int __fastcall Hooked_SendProcess(uint8_t* self, uint8_t* ctx, uint8_t forceGain
         }
     }
     if (slot == kDrySlotCount) {
-        return orig ? orig(self, ctx, forceGainJump) : 1;
+        return callOrigSend(self, ctx, forceGainJump);
     }
 
     SendBypassParams params{};
@@ -1033,7 +1035,7 @@ int __fastcall Hooked_SendProcess(uint8_t* self, uint8_t* ctx, uint8_t forceGain
             g_tier2.tier2Armed.store(false, std::memory_order_release);
             g_tier2.activeSlotMask.store(0U, std::memory_order_release);
         }
-        return orig ? orig(self, ctx, forceGainJump) : 1;
+        return callOrigSend(self, ctx, forceGainJump);
     }
 
     // Match stock Send::Process (0x14103C763..0x14103C86A) 1-block gain/mute/pause ramping
@@ -1165,15 +1167,17 @@ void __fastcall Hooked_HrtfEncoderProcess(
     // can never leak across resets, bypasses, or mode toggles.
     const uint32_t dryMask = g_tier2.activeSlotMask.exchange(0U, std::memory_order_acq_rel);
 
-    const FnHrtfEncoderProcess orig = g_hrtfEncoderHook->original<FnHrtfEncoderProcess>();
+    auto callOrigHrtf = [&](EaHrtfEncoderHeader* s, uint8_t* c, uint32_t oc) noexcept {
+        if (*g_hrtfEncoderHook) {
+            g_hrtfEncoderHook->call<void>(s, c, oc);
+        }
+    };
     if (!g_enabled.load(std::memory_order_acquire)) {
         g_tier1FallbackActive.store(false, std::memory_order_release);
         g_wasBypassed = true;
         g_tier2.prevSlotGainInit = false;
         g_tier2.voDuckEnv = 0.0f;
-        if (orig) {
-            orig(self, ctx, outChannels);
-        }
+        callOrigHrtf(self, ctx, outChannels);
         return;
     }
 
@@ -1182,9 +1186,7 @@ void __fastcall Hooked_HrtfEncoderProcess(
         g_wasBypassed = true;
         g_tier2.prevSlotGainInit = false;
         g_tier2.voDuckEnv = 0.0f;
-        if (orig) {
-            orig(self, ctx, outChannels);
-        }
+        callOrigHrtf(self, ctx, outChannels);
         return;
     }
 
@@ -1196,9 +1198,7 @@ void __fastcall Hooked_HrtfEncoderProcess(
         g_wasBypassed = true;
         g_tier2.prevSlotGainInit = false;
         g_tier2.voDuckEnv = 0.0f;
-        if (orig) {
-            orig(self, ctx, outChannels);
-        }
+        callOrigHrtf(self, ctx, outChannels);
         return;
     }
 
@@ -1223,9 +1223,7 @@ void __fastcall Hooked_HrtfEncoderProcess(
         g_wasBypassed = true;
         g_tier2.prevSlotGainInit = false;
         g_tier2.voDuckEnv = 0.0f;
-        if (orig) {
-            orig(self, ctx, outChannels);
-        }
+        callOrigHrtf(self, ctx, outChannels);
         return;
     }
 
@@ -1242,9 +1240,7 @@ void __fastcall Hooked_HrtfEncoderProcess(
         g_wasBypassed = true;
         g_tier2.prevSlotGainInit = false;
         g_tier2.voDuckEnv = 0.0f;
-        if (orig) {
-            orig(self, ctx, outChannels);
-        }
+        callOrigHrtf(self, ctx, outChannels);
         return;
     }
 
@@ -1546,7 +1542,8 @@ void InstallHeadphoneBinauralFix() {
     g_enabled.store(true, std::memory_order_release);
     auto hrtfRes = SafetyHookInline::create(
         reinterpret_cast<void*>(kAddrHrtfEncoderProcess),
-        reinterpret_cast<void*>(&Hooked_HrtfEncoderProcess));
+        reinterpret_cast<void*>(&Hooked_HrtfEncoderProcess),
+        SafetyHookInline::StartDisabled);
     if (!hrtfRes) {
         g_enabled.store(false, std::memory_order_release);
         g_hookInstalled.store(false, std::memory_order_release);
@@ -1555,6 +1552,14 @@ void InstallHeadphoneBinauralFix() {
         return;
     }
     g_hrtfEncoderHook = std::move(*hrtfRes);
+    if (!g_hrtfEncoderHook->enable()) {
+        g_hrtfEncoderHook->reset();
+        g_enabled.store(false, std::memory_order_release);
+        g_hookInstalled.store(false, std::memory_order_release);
+        log::Error("HeadphoneBinauralFix: enable(HrtfEncoder::Process @ 0x%llX) failed.",
+                   static_cast<unsigned long long>(kAddrHrtfEncoderProcess));
+        return;
+    }
 
     // Tier 2: hook Send::Process (0x14103C750) for dry stereo bypass & V26 LFE routing fix.
     bool sendHookActive = false;
@@ -1575,14 +1580,22 @@ void InstallHeadphoneBinauralFix() {
             g_sendHookInstalled.store(true, std::memory_order_release);
             auto sendRes = SafetyHookInline::create(
                 reinterpret_cast<void*>(kAddrSendProcess),
-                reinterpret_cast<void*>(&Hooked_SendProcess));
+                reinterpret_cast<void*>(&Hooked_SendProcess),
+                SafetyHookInline::StartDisabled);
             if (!sendRes) {
                 g_sendHookInstalled.store(false, std::memory_order_release);
                 log::Warn("HeadphoneBinauralFix: SafetyHookInline(Send::Process @ 0x%llX) failed; Tier 2 disabled.",
                           static_cast<unsigned long long>(kAddrSendProcess));
             } else {
                 g_sendProcessHook = std::move(*sendRes);
-                sendHookActive = true;
+                if (!g_sendProcessHook->enable()) {
+                    g_sendProcessHook->reset();
+                    g_sendHookInstalled.store(false, std::memory_order_release);
+                    log::Warn("HeadphoneBinauralFix: enable(Send::Process @ 0x%llX) failed; Tier 2 disabled.",
+                              static_cast<unsigned long long>(kAddrSendProcess));
+                } else {
+                    sendHookActive = true;
+                }
             }
         }
     }
@@ -1606,18 +1619,25 @@ void ShutdownHeadphoneBinauralFix() {
     }
 
     if (hadSendHook && *g_sendProcessHook) {
-        g_sendProcessHook->reset();
+        g_sendProcessHook->disable();
     }
     if (hadHrtfHook && *g_hrtfEncoderHook) {
-        g_hrtfEncoderHook->reset();
+        g_hrtfEncoderHook->disable();
     }
 
-    // Drain any in-flight audio callbacks on both hooks before restoring V26 or unloading.
+    // Drain any in-flight audio callbacks on both hooks before resetting trampolines, restoring V26, or unloading.
     if (!ru::hooks::DrainActiveCalls(g_activeSendCalls, 100)) {
         log::Warn("HeadphoneBinauralFix: Send::Process callback still active at shutdown.");
     }
     if (!ru::hooks::DrainActiveCalls(g_activeAudioCalls, 100)) {
         log::Warn("HeadphoneBinauralFix: HrtfEncoder::Process callback still active at shutdown.");
+    }
+
+    if (hadSendHook && *g_sendProcessHook) {
+        g_sendProcessHook->reset();
+    }
+    if (hadHrtfHook && *g_hrtfEncoderHook) {
+        g_hrtfEncoderHook->reset();
     }
 
     RestoreLfeRouteOnShutdownSeh();

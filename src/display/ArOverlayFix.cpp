@@ -160,6 +160,7 @@ ID3D11RasterizerState*         g_arDepthRsState     = nullptr;
 bool                           g_arDepthInitFailed  = false;
 HMODULE                        g_arDepthCompilerMod = nullptr;
 std::atomic<uint32_t>          g_activeArOverlayHookCalls{0};
+std::atomic<bool>              g_installed{false};
 std::atomic<bool>              g_shuttingDownArOverlay{false};
 std::atomic<bool>              g_loggedFirstArDepthResample{false};
 
@@ -914,7 +915,7 @@ void __fastcall Hooked_RacingFeaturesDrawArOverlays(
             ResampleArDepthBuffer(renderCtx, depthTexture, readOnlyJitter, /*allowSameSizeJitterResample=*/false);
         }
         if (*g_drawArOverlaysHook) {
-            g_drawArOverlaysHook->original<FnRacingFeaturesDrawArOverlays>()(
+            g_drawArOverlaysHook->call<void>(
                 self, renderCtx, viewIndex, renderView, depthTexture);
         }
         return;
@@ -930,7 +931,7 @@ void __fastcall Hooked_RacingFeaturesDrawArOverlays(
 
     // Step 7: Execute original AR overlay pass and restore currView jitter.
     if (*g_drawArOverlaysHook) {
-        g_drawArOverlaysHook->original<FnRacingFeaturesDrawArOverlays>()(
+        g_drawArOverlaysHook->call<void>(
             self, renderCtx, viewIndex, renderView, depthTexture);
     }
     if (savedJitter.modified) {
@@ -941,7 +942,11 @@ void __fastcall Hooked_RacingFeaturesDrawArOverlays(
 } // namespace
 
 void InstallArOverlayFix() {
+    if (g_installed.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
     if (!mem::IsMainExecutableRivalsX64()) {
+        g_installed.store(false, std::memory_order_release);
         return;
     }
 
@@ -1003,18 +1008,29 @@ void InstallArOverlayFix() {
             true)) {
         log::Warn("ResolutionScaleFix: .pdata or prologue mismatch on RacingFeatures::drawAROverlays (0x%llX); skipping hook.",
                   static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlays));
+        g_installed.store(false, std::memory_order_release);
         return;
     }
 
+    g_shuttingDownArOverlay.store(false, std::memory_order_release);
     auto res = SafetyHookInline::create(
         reinterpret_cast<void*>(kAddrRacingFeaturesDrawArOverlays),
-        reinterpret_cast<void*>(&Hooked_RacingFeaturesDrawArOverlays));
+        reinterpret_cast<void*>(&Hooked_RacingFeaturesDrawArOverlays),
+        SafetyHookInline::StartDisabled);
     if (!res) {
         log::Warn("ResolutionScaleFix: failed to hook RacingFeatures::drawAROverlays at 0x%llX.",
                   static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlays));
+        g_installed.store(false, std::memory_order_release);
         return;
     }
     g_drawArOverlaysHook = std::move(*res);
+    if (!g_drawArOverlaysHook->enable()) {
+        log::Warn("ResolutionScaleFix: failed to enable RacingFeatures::drawAROverlays hook at 0x%llX.",
+                  static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlays));
+        g_drawArOverlaysHook->reset();
+        g_installed.store(false, std::memory_order_release);
+        return;
+    }
 
     log::Info(
         "ResolutionScaleFix: armed RacingFeatures::drawAROverlays viewport sync, AR de-jitter & SV_Depth resample hook @ 0x%llX..0x%llX (updateMatrices=%d, setJitterOffset=%d).",
@@ -1026,9 +1042,15 @@ void InstallArOverlayFix() {
 
 void ShutdownArOverlayFix() {
     g_shuttingDownArOverlay.store(true, std::memory_order_release);
+    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
 
-    g_drawArOverlaysHook->reset();
+    if (*g_drawArOverlaysHook) {
+        g_drawArOverlaysHook->disable();
+    }
     (void)ru::hooks::DrainActiveCalls(g_activeArOverlayHookCalls, 100);
+    g_drawArOverlaysHook->reset();
 
     AcquireSRWLockExclusive(&g_arDepthD3dLock);
     ReleaseArDepthResourcesLocked();

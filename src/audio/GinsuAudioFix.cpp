@@ -207,18 +207,41 @@ ru::NoDestruct<SafetyHookMid> g_vehAudioUpdaterRegHook{};
 ru::NoDestruct<SafetyHookMid> g_wallTrackerOrientLerpHook{};
 ru::NoDestruct<SafetyHookMid> g_wallTrackerLevelDelayLerpHook{};
 
-alignas(16) StagingSoundManager   g_stagedListenerMgr{};
-FnListenerOffsetUpdaterUpdate     g_origListenerOffsetUpdaterUpdate = nullptr;
-std::atomic<bool>                 g_listenerOffsetStagingArmed{false};
+alignas(16) StagingSoundManager              g_stagedListenerMgr{};
+std::atomic<FnListenerOffsetUpdaterUpdate> g_origListenerOffsetUpdaterUpdate{nullptr};
+std::atomic<bool>                          g_listenerOffsetStagingArmed{false};
+std::atomic<uint32_t>                      g_activeHookCalls{0};
 
 ru::NoDestruct<ru::SideTable<void, WheelAudioInterpState>> g_wheelAudioStates{};
 static_assert(std::is_trivially_destructible_v<decltype(g_wheelAudioStates)>);
 std::atomic<void*>                         g_vehAudioPostFrameUpdater{nullptr};
-FnVehAudioUpdaterDtor                      g_origVehAudioUpdaterDtor   = nullptr;
-FnVehAudioUpdaterUpdate                    g_origVehAudioUpdaterUpdate = nullptr;
-FnVehAudioEntityDtor                       g_origVehAudioEntityDtor    = nullptr;
+std::atomic<FnVehAudioUpdaterDtor>         g_origVehAudioUpdaterDtor{nullptr};
+std::atomic<FnVehAudioUpdaterUpdate>       g_origVehAudioUpdaterUpdate{nullptr};
+std::atomic<FnVehAudioEntityDtor>          g_origVehAudioEntityDtor{nullptr};
 
 std::atomic<bool>                 g_audioPatched{false};
+
+// Expected/replacement GinsuPlayer code bytes (shared across Apply & Shutdown).
+constexpr uintptr_t kAddrGinsuSlewOuterBegin = 0x14103143CULL;
+constexpr uintptr_t kAddrGinsuSlewOuterEnd   = 0x14103153CULL;
+constexpr uintptr_t kAddrGinsuSynthBegin     = 0x14103153CULL;
+constexpr uintptr_t kAddrGinsuSynthEnd       = 0x141031BB2ULL;
+
+constexpr uint8_t kExpectedSlewMul[8]       = { 0xF3, 0x0F, 0x59, 0x1D, 0x6D, 0xE6, 0x3B, 0x00 };
+constexpr uint8_t kNop8[8]                  = { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 };
+constexpr uint8_t kExpectedFreqAddNop[4]    = { 0xF3, 0x0F, 0x58, 0xCE };
+constexpr uint8_t kNop4[4]                  = { 0x90, 0x90, 0x90, 0x90 };
+constexpr uint8_t kExpectedFreqStepAdd[4]   = { 0xF3, 0x0F, 0x5C, 0xE1 };
+constexpr uint8_t kAddXmm4[4]               = { 0xF3, 0x0F, 0x58, 0xE2 };
+constexpr uint8_t kExpectedFreqCopy[3]      = { 0x0F, 0x2F, 0xE5 };
+constexpr uint8_t kMovXmm7[3]               = { 0x0F, 0x28, 0xFC };
+constexpr uint8_t kExpectedFreqJump[2]      = { 0x77, 0x13 };
+constexpr uint8_t kJmpShort[2]              = { 0xEB, 0x2D };
+constexpr uint8_t kExpectedModRmXmm3[1]     = { 0x9B };
+constexpr uint8_t kPatchedModRmXmm1[1]      = { 0x8B };
+constexpr uint8_t kExpectedSlewRemaining[8] = { 0x8B, 0x83, 0x24, 0x02, 0x00, 0x00, 0xF3, 0x0F };
+constexpr uint8_t kExpectedSampleClampR8[8] = { 0xE8, 0x60, 0x20, 0x00, 0x00, 0x4D, 0x8B, 0xC6 };
+constexpr uint8_t kExpectedSampleClampRcx[8]= { 0x89, 0x8C, 0x24, 0xF0, 0x00, 0x00, 0x00, 0x44 };
 
 constexpr bool IsPlausibleUserAddr(uintptr_t addr) noexcept {
     return ru::seh::IsPlausibleUserPtr(addr);
@@ -235,26 +258,30 @@ bool VerifyPdataBounds(uintptr_t addr, uintptr_t expectedBegin, uintptr_t expect
 }
 
 void OnListenerOffsetUpdaterRegister(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     // Move ClientListenerOffsetEntity from UpdatePass_PreSim (0, 30 Hz) to UpdatePass_PostFrame (2, every render frame).
     ctx.r8 = kUpdatePassPostFrame;
 }
 
 void __fastcall Hook_ListenerOffsetUpdater_Update(void* self, const void* updateInfo) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     for (float& v : g_stagedListenerMgr.listenerOffset) {
         v = 0.0f;
     }
-    if (g_origListenerOffsetUpdaterUpdate) {
-        g_origListenerOffsetUpdaterUpdate(self, updateInfo);
+    if (const FnListenerOffsetUpdaterUpdate orig = g_origListenerOffsetUpdaterUpdate.load(std::memory_order_acquire)) {
+        orig(self, updateInfo);
     }
 }
 
 void OnSoundManagerAddListenerOffset(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (g_listenerOffsetStagingArmed.load(std::memory_order_acquire)) {
         ctx.rcx = reinterpret_cast<uintptr_t>(&g_stagedListenerMgr);
     }
 }
 
 void OnSoundManagerCommitListenerOffset(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (!g_listenerOffsetStagingArmed.load(std::memory_order_acquire)) {
         return;
     }
@@ -301,20 +328,29 @@ void InstallListenerOffsetPostFrameFix() {
         return;
     }
 
+    void* origListenerUpdate = *reinterpret_cast<void* const*>(kVtableSlotListenerOffsetUpdate);
+    g_origListenerOffsetUpdaterUpdate.store(
+        reinterpret_cast<FnListenerOffsetUpdaterUpdate>(origListenerUpdate),
+        std::memory_order_release);
+
     ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 200);
     if (!tx.AddMid(g_listenerOffsetPassHook, kAddrListenerOffsetPassHook, &OnListenerOffsetUpdaterRegister, "ListenerOffsetPassHook") ||
         !tx.AddMid(g_soundMgrCommitOffsetHook, kAddrSoundManagerPostWaitAudio, &OnSoundManagerCommitListenerOffset, "SoundManagerPostWaitAudio") ||
         !tx.AddMid(g_soundMgrAddOffsetHook, kAddrSoundManagerAddListenerOff, &OnSoundManagerAddListenerOffset, "SoundManagerAddListenerOffset") ||
         !tx.AddVtablePatch(kVtableSlotListenerOffsetUpdate,
                            reinterpret_cast<void*>(&Hook_ListenerOffsetUpdater_Update),
-                           reinterpret_cast<void**>(&g_origListenerOffsetUpdaterUpdate),
+                           &origListenerUpdate,
                            "ClientListenerOffsetEntityUpdater::vt[2]")) {
         tx.Rollback();
-        g_origListenerOffsetUpdaterUpdate = nullptr;
+        g_origListenerOffsetUpdaterUpdate.store(nullptr, std::memory_order_release);
         log::Error("GinsuAudioFix: failed to install ListenerOffset PostFrame/staging hooks; rolled back.");
         return;
     }
     tx.Commit();
+    g_origListenerOffsetUpdaterUpdate.store(
+        reinterpret_cast<FnListenerOffsetUpdaterUpdate>(origListenerUpdate),
+        std::memory_order_release);
     g_listenerOffsetStagingArmed.store(true, std::memory_order_release);
 
     // Late-injection support: migrate an already-constructed updater from PreSim -> PostFrame.
@@ -403,18 +439,20 @@ void RegisterVehAudioUpdaterPostFrame(void* updater) {
 }
 
 void OnVehAudioUpdaterCreated(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     RegisterVehAudioUpdaterPostFrame(reinterpret_cast<void*>(ctx.rdi));
 }
 
 void __fastcall Hook_VehAudioUpdater_Dtor(void* self, bool deleting) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     void* expected = self;
     if (g_vehAudioPostFrameUpdater.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel) &&
         fb::g_updateManagers != nullptr) {
         fb::g_updateManagers[0].manager[fb::UpdatePass_PostFrame].removeUpdater(
             reinterpret_cast<fb::Updater*>(self));
     }
-    if (g_origVehAudioUpdaterDtor) {
-        g_origVehAudioUpdaterDtor(self, deleting);
+    if (const FnVehAudioUpdaterDtor orig = g_origVehAudioUpdaterDtor.load(std::memory_order_acquire)) {
+        orig(self, deleting);
     }
 }
 
@@ -430,21 +468,24 @@ bool ValidateSimpleUpdaterSpan(void** begin, void** end) noexcept {
 }
 
 void* __fastcall Hook_VehAudioEntity_Dtor(void* self, uintptr_t flags) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     g_wheelAudioStates->Erase(self);
-    return g_origVehAudioEntityDtor ? g_origVehAudioEntityDtor(self, flags) : nullptr;
+    const FnVehAudioEntityDtor orig = g_origVehAudioEntityDtor.load(std::memory_order_acquire);
+    return orig ? orig(self, flags) : nullptr;
 }
 
 void __fastcall Hook_VehAudioUpdater_Update(void* self, const fb::UpdateInfo* info) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (!info) {
-        if (g_origVehAudioUpdaterUpdate) {
-            g_origVehAudioUpdaterUpdate(self, info);
+        if (const FnVehAudioUpdaterUpdate orig = g_origVehAudioUpdaterUpdate.load(std::memory_order_acquire)) {
+            orig(self, info);
         }
         return;
     }
 
     if (info->updatePass == fb::UpdatePass_PostSim) {
-        if (g_origVehAudioUpdaterUpdate) {
-            g_origVehAudioUpdaterUpdate(self, info);
+        if (const FnVehAudioUpdaterUpdate orig = g_origVehAudioUpdaterUpdate.load(std::memory_order_acquire)) {
+            orig(self, info);
         }
 
         auto* const base = reinterpret_cast<uint8_t*>(self);
@@ -529,28 +570,39 @@ void InstallVehicleAudioLogicWheelInterpFix() {
         return;
     }
 
+    void* origUpdaterDtor   = *reinterpret_cast<void* const*>(kVtableSlotVehAudioUpdaterDtor);
+    void* origUpdaterUpdate = *reinterpret_cast<void* const*>(kVtableSlotVehAudioUpdaterUpdate);
+    void* origEntityDtor    = *reinterpret_cast<void* const*>(kVtableSlotVehAudioEntityDtor);
+    g_origVehAudioUpdaterDtor.store(reinterpret_cast<FnVehAudioUpdaterDtor>(origUpdaterDtor), std::memory_order_release);
+    g_origVehAudioUpdaterUpdate.store(reinterpret_cast<FnVehAudioUpdaterUpdate>(origUpdaterUpdate), std::memory_order_release);
+    g_origVehAudioEntityDtor.store(reinterpret_cast<FnVehAudioEntityDtor>(origEntityDtor), std::memory_order_release);
+
     ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 200);
     if (!tx.AddMid(g_vehAudioUpdaterRegHook, kAddrVehAudioLogicUpdaterRegHook, &OnVehAudioUpdaterCreated, "VehAudioLogicUpdaterReg") ||
         !tx.AddVtablePatch(kVtableSlotVehAudioUpdaterDtor,
                            reinterpret_cast<void*>(&Hook_VehAudioUpdater_Dtor),
-                           reinterpret_cast<void**>(&g_origVehAudioUpdaterDtor),
+                           &origUpdaterDtor,
                            "VehAudioUpdater::dtor") ||
         !tx.AddVtablePatch(kVtableSlotVehAudioUpdaterUpdate,
                            reinterpret_cast<void*>(&Hook_VehAudioUpdater_Update),
-                           reinterpret_cast<void**>(&g_origVehAudioUpdaterUpdate),
+                           &origUpdaterUpdate,
                            "VehAudioUpdater::update") ||
         !tx.AddVtablePatch(kVtableSlotVehAudioEntityDtor,
                            reinterpret_cast<void*>(&Hook_VehAudioEntity_Dtor),
-                           reinterpret_cast<void**>(&g_origVehAudioEntityDtor),
+                           &origEntityDtor,
                            "VehAudioEntity::dtor")) {
         tx.Rollback();
-        g_origVehAudioEntityDtor    = nullptr;
-        g_origVehAudioUpdaterUpdate = nullptr;
-        g_origVehAudioUpdaterDtor   = nullptr;
+        g_origVehAudioEntityDtor.store(nullptr, std::memory_order_release);
+        g_origVehAudioUpdaterUpdate.store(nullptr, std::memory_order_release);
+        g_origVehAudioUpdaterDtor.store(nullptr, std::memory_order_release);
         log::Warn("GinsuAudioFix: failed to install ClientVehicleAudioLogicEntity wheel interp hooks; rolled back.");
         return;
     }
     tx.Commit();
+    g_origVehAudioUpdaterDtor.store(reinterpret_cast<FnVehAudioUpdaterDtor>(origUpdaterDtor), std::memory_order_release);
+    g_origVehAudioUpdaterUpdate.store(reinterpret_cast<FnVehAudioUpdaterUpdate>(origUpdaterUpdate), std::memory_order_release);
+    g_origVehAudioEntityDtor.store(reinterpret_cast<FnVehAudioEntityDtor>(origEntityDtor), std::memory_order_release);
 
     if (mem::IsMemoryReadable(kGlobalVehAudioLogicUpdater, sizeof(uintptr_t))) {
         void* const existing = *reinterpret_cast<void* const*>(kGlobalVehAudioLogicUpdater);
@@ -586,11 +638,13 @@ float ScalePerFrameLerpForDt(float alpha30Hz, float dt) noexcept {
 }
 
 void OnWallTrackerOrientLerp(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     const float dt = ReadWallTrackerDt(ctx.rsp);
     ctx.xmm14.f32[0] = ScalePerFrameLerpForDt(ctx.xmm14.f32[0], dt);
 }
 
 void OnWallTrackerLevelDelayLerp(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     const float dt = ReadWallTrackerDt(ctx.rsp);
     ctx.xmm0.f32[0] = ScalePerFrameLerpForDt(ctx.xmm0.f32[0], dt);
     ctx.xmm1.f32[0] = ScalePerFrameLerpForDt(ctx.xmm1.f32[0], dt);
@@ -598,6 +652,7 @@ void OnWallTrackerLevelDelayLerp(SafetyHookContext& ctx) {
 
 void InstallWallTrackerLerpDtFix() {
     ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 200);
     if (!VerifyPdataBounds(kAddrWallTrackerOrientLerpHook, kAddrWallTrackerChunk2, kAddrWallTrackerChunk2End) ||
         !VerifyPdataBounds(kAddrWallTrackerLevelDelayLerpHook, kAddrWallTrackerChunk2, kAddrWallTrackerChunk2End) ||
         !tx.AddMidVerified(g_wallTrackerOrientLerpHook,
@@ -621,6 +676,7 @@ void InstallWallTrackerLerpDtFix() {
 }
 
 void OnGinsuComputeSlewSamples(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     // Standalone C++ replacement for Frosty's PlayerCar_EnginePatch_NiD FrameRateNodeData:
     // xmm3 holds mSampleRate on entry; scale it by the EMA-smoothed render frame delta
     // clamped to [1/240s, 1/30s] so every car's engine/NOS synth works with zero crackling.
@@ -629,6 +685,7 @@ void OnGinsuComputeSlewSamples(SafetyHookContext& ctx) {
 }
 
 void OnGinsuClampSlewRemaining(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     const auto* ginsuPlayer = reinterpret_cast<const GinsuPlayer*>(ctx.rbx);
     if (!ginsuPlayer) {
         return;
@@ -642,12 +699,14 @@ void OnGinsuClampSlewRemaining(SafetyHookContext& ctx) {
 }
 
 void OnGinsuClampSamplesR8(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (ctx.r8 > kMaxSafeGinsuSamples) {
         ctx.r8 = kMaxSafeGinsuSamples;
     }
 }
 
 void OnGinsuClampSamplesRcx(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (ctx.rcx > kMaxSafeGinsuSamples) {
         ctx.rcx = kMaxSafeGinsuSamples;
     }
@@ -670,74 +729,38 @@ void ApplyGinsuAudioFixes() {
         return;
     }
 
-    // Verify expected `mulss xmm3, dword ptr [rip+disp32]` (F3 0F 59 1D ...) before replacing with 8 NOPs + MidHook.
-    static constexpr uint8_t kExpectedSlewMul[8] = { 0xF3, 0x0F, 0x59, 0x1D, 0x6D, 0xE6, 0x3B, 0x00 };
-    static constexpr uint8_t kNop8[8]            = { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 };
-    if (!mem::PatchBytesVerified(kAddrGinsuSlewMul, kExpectedSlewMul, kNop8, sizeof(kNop8), "GinsuPlayer::slewMul")) {
+    if (!VerifyPdataBounds(kAddrGinsuSlewMul, kAddrGinsuSlewOuterBegin, kAddrGinsuSlewOuterEnd) ||
+        !VerifyPdataBounds(kAddrGinsuSlewRemaining, kAddrGinsuSynthBegin, kAddrGinsuSynthEnd) ||
+        !VerifyPdataBounds(kAddrGinsuSampleClampR8, kAddrGinsuSynthBegin, kAddrGinsuSynthEnd) ||
+        !VerifyPdataBounds(kAddrGinsuSampleClampRcx, kAddrGinsuSynthBegin, kAddrGinsuSynthEnd)) {
+        log::Error("GinsuAudioFix: .pdata bounds mismatch in GinsuPlayer synthesis functions; aborting.");
         g_audioPatched.store(false, std::memory_order_release);
         return;
     }
 
-    if (auto res = SafetyHookMid::create(reinterpret_cast<void*>(kAddrGinsuSlewMul), &OnGinsuComputeSlewSamples)) {
-        g_slewTimeHook = std::move(*res);
-    } else {
-        mem::PatchBytes(kAddrGinsuSlewMul, kExpectedSlewMul, sizeof(kExpectedSlewMul));
-        log::Error("GinsuAudioFix: failed to install dynamic slew MidHook at 0x%llX.",
-                   static_cast<unsigned long long>(kAddrGinsuSlewMul));
-        g_audioPatched.store(false, std::memory_order_release);
-        return;
-    }
-
-    // Companion Ginsu synth frequency accumulation fixes for >30 FPS stability.
-    static constexpr uint8_t kExpFreqAddNop[4]  = { 0xF3, 0x0F, 0x58, 0xCE }; // addss xmm1, xmm6
-    static constexpr uint8_t kNop4[4]           = { 0x90, 0x90, 0x90, 0x90 }; // nop 4
-    static constexpr uint8_t kExpFreqStepAdd[4] = { 0xF3, 0x0F, 0x5C, 0xE1 }; // subss xmm4, xmm1
-    static constexpr uint8_t kAddXmm4[4]        = { 0xF3, 0x0F, 0x58, 0xE2 }; // addss xmm4, xmm2
-    static constexpr uint8_t kExpFreqCopy[3]    = { 0x0F, 0x2F, 0xE5 };       // comiss xmm4, xmm5
-    static constexpr uint8_t kMovXmm7[3]        = { 0x0F, 0x28, 0xFC };       // movaps xmm7, xmm4
-    static constexpr uint8_t kExpFreqJump[2]    = { 0x77, 0x13 };             // ja 0x1410316B7
-    static constexpr uint8_t kJmpShort[2]       = { 0xEB, 0x2D };             // jmp 0x1410316D1
-
-    mem::PatchBytesVerified(kAddrGinsuFreqAddNop, kExpFreqAddNop, kNop4, sizeof(kNop4), "GinsuPlayer::freqAdd");
-    mem::PatchBytesVerified(kAddrGinsuFreqStepAdd, kExpFreqStepAdd, kAddXmm4, sizeof(kAddXmm4), "GinsuPlayer::freqStepAdd");
-    mem::PatchBytesVerified(kAddrGinsuFreqCopy, kExpFreqCopy, kMovXmm7, sizeof(kMovXmm7), "GinsuPlayer::freqCopy");
-    mem::PatchBytesVerified(kAddrGinsuFreqJump, kExpFreqJump, kJmpShort, sizeof(kJmpShort), "GinsuPlayer::freqJump");
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 200);
 
     // Swap `movss [rbx+0x218], xmm3` (0x9B) -> `xmm1` (0x8B) BEFORE installing SafetyHookMid at
     // 0x141031552 so neither instruction relocation into a trampoline nor 14-byte FF 25 fallback
     // can ever miss the register swap or overwrite a jump address!
-    static constexpr uint8_t kExpectedModRmXmm3[1] = { 0x9B };
-    static constexpr uint8_t kPatchedModRmXmm1[1]  = { 0x8B };
-    if (mem::PatchBytesVerified(
-            kAddrGinsuSlewStoreReg,
-            kExpectedModRmXmm3,
-            kPatchedModRmXmm1,
-            sizeof(kPatchedModRmXmm1),
-            "GinsuPlayer::mfSlewSamplesRemaining(xmm3->xmm1)")) {
-        if (auto res = SafetyHookMid::create(reinterpret_cast<void*>(kAddrGinsuSlewRemaining), &OnGinsuClampSlewRemaining)) {
-            g_slewRemainingHook = std::move(*res);
-        } else {
-            // Roll back ModRM swap if MidHook failed so original xmm3 store stays intact.
-            mem::PatchBytes(kAddrGinsuSlewStoreReg, kExpectedModRmXmm3, sizeof(kExpectedModRmXmm3));
-            log::Error("GinsuAudioFix: failed to install slew-remaining MidHook at 0x%llX.",
-                       static_cast<unsigned long long>(kAddrGinsuSlewRemaining));
-        }
+    if (!tx.AddBytePatchVerified(kAddrGinsuSlewMul, kExpectedSlewMul, kNop8, sizeof(kNop8), "GinsuPlayer::slewMul") ||
+        !tx.AddMid(g_slewTimeHook, kAddrGinsuSlewMul, &OnGinsuComputeSlewSamples, "GinsuPlayer::slewTime") ||
+        !tx.AddBytePatchVerified(kAddrGinsuFreqAddNop, kExpectedFreqAddNop, kNop4, sizeof(kNop4), "GinsuPlayer::freqAdd") ||
+        !tx.AddBytePatchVerified(kAddrGinsuFreqStepAdd, kExpectedFreqStepAdd, kAddXmm4, sizeof(kAddXmm4), "GinsuPlayer::freqStepAdd") ||
+        !tx.AddBytePatchVerified(kAddrGinsuFreqCopy, kExpectedFreqCopy, kMovXmm7, sizeof(kMovXmm7), "GinsuPlayer::freqCopy") ||
+        !tx.AddBytePatchVerified(kAddrGinsuFreqJump, kExpectedFreqJump, kJmpShort, sizeof(kJmpShort), "GinsuPlayer::freqJump") ||
+        !tx.AddMidVerified(g_sampleClampR8Hook, kAddrGinsuSampleClampR8, kExpectedSampleClampR8, sizeof(kExpectedSampleClampR8), &OnGinsuClampSamplesR8, "GinsuPlayer::clampR8") ||
+        !tx.AddMidVerified(g_sampleClampRcxHook, kAddrGinsuSampleClampRcx, kExpectedSampleClampRcx, sizeof(kExpectedSampleClampRcx), &OnGinsuClampSamplesRcx, "GinsuPlayer::clampRcx") ||
+        !ru::hooks::VerifyPrologueBytes(kAddrGinsuSlewRemaining, kExpectedSlewRemaining, sizeof(kExpectedSlewRemaining), "GinsuPlayer::slewRemaining") ||
+        !tx.AddBytePatchVerified(kAddrGinsuSlewStoreReg, kExpectedModRmXmm3, kPatchedModRmXmm1, sizeof(kPatchedModRmXmm1), "GinsuPlayer::slewStoreReg") ||
+        !tx.AddMid(g_slewRemainingHook, kAddrGinsuSlewRemaining, &OnGinsuClampSlewRemaining, "GinsuPlayer::slewRemaining")) {
+        tx.Rollback();
+        log::Error("GinsuAudioFix: GinsuPlayer verification or patch failed; rolled back cleanly.");
+        g_audioPatched.store(false, std::memory_order_release);
+        return;
     }
-
-    // Prevent Ginsu synthesis buffer overruns (>223 samples).
-    if (auto res = SafetyHookMid::create(reinterpret_cast<void*>(kAddrGinsuSampleClampR8), &OnGinsuClampSamplesR8)) {
-        g_sampleClampR8Hook = std::move(*res);
-    } else {
-        log::Warn("GinsuAudioFix: failed to install sample clamp MidHook at 0x%llX.",
-                  static_cast<unsigned long long>(kAddrGinsuSampleClampR8));
-    }
-
-    if (auto res = SafetyHookMid::create(reinterpret_cast<void*>(kAddrGinsuSampleClampRcx), &OnGinsuClampSamplesRcx)) {
-        g_sampleClampRcxHook = std::move(*res);
-    } else {
-        log::Warn("GinsuAudioFix: failed to install sample clamp MidHook at 0x%llX.",
-                  static_cast<unsigned long long>(kAddrGinsuSampleClampRcx));
-    }
+    tx.Commit();
 
     log::Info("GinsuAudioFix: standalone GinsuPlayer dynamic slew and sample clamp hooks installed.");
 
@@ -747,38 +770,87 @@ void ApplyGinsuAudioFixes() {
 }
 
 void ShutdownGinsuAudioFixes() {
+    if (!g_audioPatched.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
     g_listenerOffsetStagingArmed.store(false, std::memory_order_release);
 
-    g_wallTrackerLevelDelayLerpHook->reset();
-    g_wallTrackerOrientLerpHook->reset();
-    g_vehAudioUpdaterRegHook->reset();
-    g_soundMgrAddOffsetHook->reset();
-    g_soundMgrCommitOffsetHook->reset();
-    g_listenerOffsetPassHook->reset();
-    g_sampleClampRcxHook->reset();
-    g_sampleClampR8Hook->reset();
-    g_slewRemainingHook->reset();
-    g_slewTimeHook->reset();
-
-    if (g_origListenerOffsetUpdaterUpdate) {
-        mem::PatchVtableSlot(kVtableSlotListenerOffsetUpdate,
-                             reinterpret_cast<void*>(g_origListenerOffsetUpdaterUpdate), nullptr);
-    }
-    if (g_origVehAudioEntityDtor) {
-        mem::PatchVtableSlot(kVtableSlotVehAudioEntityDtor,
-                             reinterpret_cast<void*>(g_origVehAudioEntityDtor), nullptr);
-    }
-    if (g_origVehAudioUpdaterUpdate) {
-        mem::PatchVtableSlot(kVtableSlotVehAudioUpdaterUpdate,
-                             reinterpret_cast<void*>(g_origVehAudioUpdaterUpdate), nullptr);
-    }
-    if (g_origVehAudioUpdaterDtor) {
-        mem::PatchVtableSlot(kVtableSlotVehAudioUpdaterDtor,
-                             reinterpret_cast<void*>(g_origVehAudioUpdaterDtor), nullptr);
+    if (fb::g_updateManagers != nullptr) {
+        if (void* const updater = g_vehAudioPostFrameUpdater.exchange(nullptr, std::memory_order_acq_rel)) {
+            fb::g_updateManagers[0].manager[fb::UpdatePass_PostFrame].removeUpdater(
+                reinterpret_cast<fb::Updater*>(updater));
+        }
+        if (mem::IsMemoryReadable(kGlobalListenerOffsetUpdater, sizeof(uintptr_t))) {
+            auto* const existing = *reinterpret_cast<uint8_t* const*>(kGlobalListenerOffsetUpdater);
+            const uintptr_t existingAddr = reinterpret_cast<uintptr_t>(existing);
+            if (IsPlausibleUserAddr(existingAddr) &&
+                mem::IsMemoryReadable(existingAddr + kOffSimpleUpdaterUpdatePass, sizeof(int32_t))) {
+                auto* const passPtr = reinterpret_cast<int32_t*>(existing + kOffSimpleUpdaterUpdatePass);
+                if (*passPtr == static_cast<int32_t>(kUpdatePassPostFrame)) {
+                    fb::g_updateManagers[0].manager[fb::UpdatePass_PostFrame].removeUpdater(
+                        reinterpret_cast<fb::Updater*>(existing));
+                    *passPtr = static_cast<int32_t>(fb::UpdatePass_PreSim);
+                    fb::g_updateManagers[0].manager[fb::UpdatePass_PreSim].addUpdater(
+                        reinterpret_cast<fb::Updater*>(existing));
+                }
+            }
+        }
+    } else {
+        g_vehAudioPostFrameUpdater.store(nullptr, std::memory_order_release);
     }
 
-    g_vehAudioPostFrameUpdater.store(nullptr, std::memory_order_release);
-    g_audioPatched.store(false, std::memory_order_release);
+    ru::NoDestruct<SafetyHookMid>* const kMidHooks[] = {
+        &g_wallTrackerLevelDelayLerpHook,
+        &g_wallTrackerOrientLerpHook,
+        &g_vehAudioUpdaterRegHook,
+        &g_soundMgrAddOffsetHook,
+        &g_soundMgrCommitOffsetHook,
+        &g_listenerOffsetPassHook,
+        &g_sampleClampRcxHook,
+        &g_sampleClampR8Hook,
+        &g_slewRemainingHook,
+        &g_slewTimeHook,
+    };
+    for (auto* hook : kMidHooks) {
+        if (*hook && **hook) {
+            (*hook)->disable();
+        }
+    }
+
+    if (const auto orig = g_origListenerOffsetUpdaterUpdate.load(std::memory_order_acquire)) {
+        mem::PatchVtableSlot(kVtableSlotListenerOffsetUpdate, reinterpret_cast<void*>(orig), nullptr);
+    }
+    if (const auto orig = g_origVehAudioEntityDtor.load(std::memory_order_acquire)) {
+        mem::PatchVtableSlot(kVtableSlotVehAudioEntityDtor, reinterpret_cast<void*>(orig), nullptr);
+    }
+    if (const auto orig = g_origVehAudioUpdaterUpdate.load(std::memory_order_acquire)) {
+        mem::PatchVtableSlot(kVtableSlotVehAudioUpdaterUpdate, reinterpret_cast<void*>(orig), nullptr);
+    }
+    if (const auto orig = g_origVehAudioUpdaterDtor.load(std::memory_order_acquire)) {
+        mem::PatchVtableSlot(kVtableSlotVehAudioUpdaterDtor, reinterpret_cast<void*>(orig), nullptr);
+    }
+
+    (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
+
+    for (auto* hook : kMidHooks) {
+        if (*hook && **hook) {
+            (*hook)->reset();
+        }
+    }
+
+    g_origListenerOffsetUpdaterUpdate.store(nullptr, std::memory_order_release);
+    g_origVehAudioEntityDtor.store(nullptr, std::memory_order_release);
+    g_origVehAudioUpdaterUpdate.store(nullptr, std::memory_order_release);
+    g_origVehAudioUpdaterDtor.store(nullptr, std::memory_order_release);
+
+    mem::PatchBytes(kAddrGinsuSlewStoreReg, kExpectedModRmXmm3, sizeof(kExpectedModRmXmm3));
+    mem::PatchBytes(kAddrGinsuFreqJump, kExpectedFreqJump, sizeof(kExpectedFreqJump));
+    mem::PatchBytes(kAddrGinsuFreqCopy, kExpectedFreqCopy, sizeof(kExpectedFreqCopy));
+    mem::PatchBytes(kAddrGinsuFreqStepAdd, kExpectedFreqStepAdd, sizeof(kExpectedFreqStepAdd));
+    mem::PatchBytes(kAddrGinsuFreqAddNop, kExpectedFreqAddNop, sizeof(kExpectedFreqAddNop));
+    mem::PatchBytes(kAddrGinsuSlewMul, kExpectedSlewMul, sizeof(kExpectedSlewMul));
+
+    g_wheelAudioStates->Clear();
 }
 
 } // namespace ru::audio

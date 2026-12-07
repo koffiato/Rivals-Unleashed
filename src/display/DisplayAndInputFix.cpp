@@ -131,6 +131,8 @@ using ProfileOptionGetFloatFn = float(__fastcall*)(void* catMap, const char* key
 using SettingsGetContainerFn = void*(__fastcall*)(uintptr_t settingsMgr, const fb::TypeInfo* typeInfo);
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+std::atomic<bool>     g_installed{false};
+std::atomic<uint32_t> g_activeDxgiCalls{0};
 ru::NoDestruct<SafetyHookInline> g_createDXGIFactoryHook{};
 ru::NoDestruct<SafetyHookInline> g_createDXGIFactory1Hook{};
 ru::NoDestruct<SafetyHookInline> g_createSwapChainHook{};
@@ -138,6 +140,25 @@ ru::NoDestruct<SafetyHookInline> g_presentHook{};
 ru::NoDestruct<SafetyHookInline> g_setFullscreenStateHook{};
 ru::NoDestruct<SafetyHookInline> g_resizeTargetHook{};
 ru::NoDestruct<SafetyHookInline> g_applyWindowedMoveHook{};
+
+bool InstallInlineHookStartDisabled(
+    void* target,
+    void* detour,
+    ru::NoDestruct<SafetyHookInline>& outHook) noexcept {
+    if (!target || !detour) {
+        return false;
+    }
+    auto res = SafetyHookInline::create(target, detour, SafetyHookInline::StartDisabled);
+    if (!res) {
+        return false;
+    }
+    outHook = std::move(*res);
+    if (!outHook->enable()) {
+        outHook->reset();
+        return false;
+    }
+    return true;
+}
 
 bool CreateApiHook(
     const wchar_t* moduleName,
@@ -156,12 +177,7 @@ bool CreateApiHook(
     if (!proc) {
         return false;
     }
-    auto res = SafetyHookInline::create(reinterpret_cast<void*>(proc), detour);
-    if (!res) {
-        return false;
-    }
-    outHook = std::move(*res);
-    return true;
+    return InstallInlineHookStartDisabled(reinterpret_cast<void*>(proc), detour, outHook);
 }
 
 std::atomic<bool> g_loggedPresentVsync{false};
@@ -650,15 +666,21 @@ SRWLOCK g_windowPosLock = SRWLOCK_INIT;
 AsyncWindowPosParams g_pendingWindowPos{};
 bool g_hasPendingWindowPos = false;
 bool g_windowWorkerActive = false;
+PTP_WORK g_windowPosWork = nullptr;
+std::atomic<bool> g_shuttingDownWindowWorker{false};
 
-DWORD WINAPI ApplyWindowPosAsyncWorker(LPVOID /*param*/) {
+VOID CALLBACK ApplyWindowPosWorkCallback(
+    PTP_CALLBACK_INSTANCE /*instance*/,
+    PVOID /*context*/,
+    PTP_WORK /*work*/) {
     for (;;) {
         AsyncWindowPosParams p{};
         AcquireSRWLockExclusive(&g_windowPosLock);
-        if (!g_hasPendingWindowPos) {
+        if (!g_hasPendingWindowPos || g_shuttingDownWindowWorker.load(std::memory_order_acquire)) {
             g_windowWorkerActive = false;
+            g_hasPendingWindowPos = false;
             ReleaseSRWLockExclusive(&g_windowPosLock);
-            return 0;
+            return;
         }
         p = g_pendingWindowPos;
         g_hasPendingWindowPos = false;
@@ -717,31 +739,40 @@ void DispatchWindowStyleAndPos(
         // Never send synchronous cross-thread WM_STYLECHANGED / WM_NCCALCSIZE / WM_SIZE from a DXGI
         // render thread while WinMain may be waiting on an engine/render lock during level transitions!
         // Use a latest-wins SRWLOCK mailbox so back-to-back style/rect updates are never dropped.
-        bool needSpawn = false;
+        PTP_WORK workToSubmit = nullptr;
+        bool fallbackSync = false;
         AcquireSRWLockExclusive(&g_windowPosLock);
-        g_pendingWindowPos = AsyncWindowPosParams{
-            hwnd,
-            insertAfter,
-            desiredStyle,
-            desiredExStyle,
-            x,
-            y,
-            w,
-            h,
-            swpFlags,
-        };
-        g_hasPendingWindowPos = true;
-        if (!g_windowWorkerActive) {
-            g_windowWorkerActive = true;
-            needSpawn = true;
+        if (!g_shuttingDownWindowWorker.load(std::memory_order_acquire)) {
+            g_pendingWindowPos = AsyncWindowPosParams{
+                hwnd,
+                insertAfter,
+                desiredStyle,
+                desiredExStyle,
+                x,
+                y,
+                w,
+                h,
+                swpFlags,
+            };
+            g_hasPendingWindowPos = true;
+            if (!g_windowWorkerActive) {
+                if (!g_windowPosWork) {
+                    g_windowPosWork = CreateThreadpoolWork(&ApplyWindowPosWorkCallback, nullptr, nullptr);
+                }
+                if (g_windowPosWork) {
+                    g_windowWorkerActive = true;
+                    workToSubmit = g_windowPosWork;
+                } else {
+                    g_hasPendingWindowPos = false;
+                    fallbackSync = true;
+                }
+            }
         }
         ReleaseSRWLockExclusive(&g_windowPosLock);
 
-        if (needSpawn && !QueueUserWorkItem(&ApplyWindowPosAsyncWorker, nullptr, WT_EXECUTEDEFAULT)) {
-            AcquireSRWLockExclusive(&g_windowPosLock);
-            g_windowWorkerActive = false;
-            g_hasPendingWindowPos = false;
-            ReleaseSRWLockExclusive(&g_windowPosLock);
+        if (workToSubmit) {
+            SubmitThreadpoolWork(workToSubmit);
+        } else if (fallbackSync) {
             SetWindowPos(hwnd, insertAfter, x, y, w, h, swpFlags | SWP_ASYNCWINDOWPOS);
         }
     }
@@ -964,6 +995,7 @@ void ApplyWindowedMode(
 }
 
 void __fastcall Hooked_ApplyWindowedMove(int width, int height) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
     const WindowMode mode = ru::Config::Get().windowMode;
     const HWND hwnd = ResolveGameWindowHwnd();
 
@@ -982,8 +1014,8 @@ void __fastcall Hooked_ApplyWindowedMove(int width, int height) {
         return;
     }
 
-    if (const auto orig = g_applyWindowedMoveHook->original<ApplyWindowedMoveFn>()) {
-        orig(width, height);
+    if (*g_applyWindowedMoveHook) {
+        g_applyWindowedMoveHook->call<void>(width, height);
     }
 }
 
@@ -991,6 +1023,7 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
     IDXGISwapChain* pSwapChain,
     BOOL Fullscreen,
     IDXGIOutput* pTarget) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
     if (pSwapChain) {
         g_cachedSwapChain.store(pSwapChain, std::memory_order_relaxed);
     }
@@ -1003,8 +1036,9 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
             g_cachedBufferWidth.store(static_cast<int>(sd.BufferDesc.Width), std::memory_order_relaxed);
             g_cachedBufferHeight.store(static_cast<int>(sd.BufferDesc.Height), std::memory_order_relaxed);
         }
-        const auto orig = g_setFullscreenStateHook->original<SetFullscreenStateFn>();
-        const HRESULT hr = orig ? orig(pSwapChain, Fullscreen, pTarget) : E_FAIL;
+        const HRESULT hr = (*g_setFullscreenStateHook)
+                               ? g_setFullscreenStateHook->stdcall<HRESULT>(pSwapChain, Fullscreen, pTarget)
+                               : E_FAIL;
         if (SUCCEEDED(hr)) {
             g_isSwapChainExclusive.store(Fullscreen != FALSE, std::memory_order_release);
         }
@@ -1014,8 +1048,9 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
     if (Fullscreen) {
         // Keep DXGI's real swapchain state honestly windowed in both Borderless and Windowed modes
         // (NEVER spoof IDXGISwapChain::GetFullscreenState, which deadlocks dxgi.dll / overlays!).
-        const auto orig = g_setFullscreenStateHook->original<SetFullscreenStateFn>();
-        const HRESULT hr = orig ? orig(pSwapChain, FALSE, nullptr) : E_FAIL;
+        const HRESULT hr = (*g_setFullscreenStateHook)
+                               ? g_setFullscreenStateHook->stdcall<HRESULT>(pSwapChain, FALSE, nullptr)
+                               : E_FAIL;
         if (SUCCEEDED(hr)) {
             g_isSwapChainExclusive.store(false, std::memory_order_release);
         }
@@ -1050,8 +1085,9 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
         return SUCCEEDED(hr) ? S_OK : hr;
     }
 
-    const auto orig = g_setFullscreenStateHook->original<SetFullscreenStateFn>();
-    const HRESULT hr = orig ? orig(pSwapChain, FALSE, pTarget) : E_FAIL;
+    const HRESULT hr = (*g_setFullscreenStateHook)
+                           ? g_setFullscreenStateHook->stdcall<HRESULT>(pSwapChain, FALSE, pTarget)
+                           : E_FAIL;
     if (SUCCEEDED(hr)) {
         g_isSwapChainExclusive.store(false, std::memory_order_release);
     }
@@ -1083,14 +1119,16 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
 HRESULT STDMETHODCALLTYPE Hooked_ResizeTarget(
     IDXGISwapChain* pSwapChain,
     const DXGI_MODE_DESC* pNewTargetParameters) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
     if (pSwapChain) {
         g_cachedSwapChain.store(pSwapChain, std::memory_order_relaxed);
     }
 
     const WindowMode mode = ru::Config::Get().windowMode;
     if (mode == WindowMode::Fullscreen) {
-        const auto orig = g_resizeTargetHook->original<ResizeTargetFn>();
-        return orig ? orig(pSwapChain, pNewTargetParameters) : S_OK;
+        return (*g_resizeTargetHook)
+                   ? g_resizeTargetHook->stdcall<HRESULT>(pSwapChain, pNewTargetParameters)
+                   : S_OK;
     }
 
     if (mode == WindowMode::Borderless) {
@@ -1134,6 +1172,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
     IDXGISwapChain* pSwapChain,
     UINT SyncInterval,
     UINT Flags) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
     if (pSwapChain) {
         g_cachedSwapChain.store(pSwapChain, std::memory_order_relaxed);
     }
@@ -1199,8 +1238,9 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         }
     }
 
-    const auto orig = g_presentHook->original<PresentFn>();
-    return orig ? orig(pSwapChain, SyncInterval, Flags) : E_FAIL;
+    return (*g_presentHook)
+               ? g_presentHook->stdcall<HRESULT>(pSwapChain, SyncInterval, Flags)
+               : E_FAIL;
 }
 
 void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
@@ -1210,7 +1250,7 @@ void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
     g_cachedSwapChain.store(pSwapChain, std::memory_order_release);
 
     ScopedDxgiHookLock lock;
-    if (g_swapChainVtableHooked) {
+    if (g_swapChainVtableHooked || !g_installed.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -1227,23 +1267,9 @@ void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
     void* resizeTargetSlot14 = vtable[14];
 
     bool ok = true;
-    if (auto res = SafetyHookInline::create(presentTarget, reinterpret_cast<void*>(&Hooked_Present))) {
-        g_presentHook = std::move(*res);
-    } else {
-        ok = false;
-    }
-
-    if (auto res = SafetyHookInline::create(setFsTarget, reinterpret_cast<void*>(&Hooked_SetFullscreenState))) {
-        g_setFullscreenStateHook = std::move(*res);
-    } else {
-        ok = false;
-    }
-
-    if (auto res = SafetyHookInline::create(resizeTargetSlot14, reinterpret_cast<void*>(&Hooked_ResizeTarget))) {
-        g_resizeTargetHook = std::move(*res);
-    } else {
-        ok = false;
-    }
+    ok = InstallInlineHookStartDisabled(presentTarget, reinterpret_cast<void*>(&Hooked_Present), g_presentHook) && ok;
+    ok = InstallInlineHookStartDisabled(setFsTarget, reinterpret_cast<void*>(&Hooked_SetFullscreenState), g_setFullscreenStateHook) && ok;
+    ok = InstallInlineHookStartDisabled(resizeTargetSlot14, reinterpret_cast<void*>(&Hooked_ResizeTarget), g_resizeTargetHook) && ok;
 
     g_swapChainVtableHooked = true;
     if (ok) {
@@ -1258,6 +1284,7 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
     IUnknown* pDevice,
     DXGI_SWAP_CHAIN_DESC* pDesc,
     IDXGISwapChain** ppSwapChain) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
     HRESULT hr = E_FAIL;
     const WindowMode mode = ru::Config::Get().windowMode;
 
@@ -1284,8 +1311,9 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
                 initialBootActivate);
         }
 
-        const auto orig = g_createSwapChainHook->original<CreateSwapChainFn>();
-        hr = orig ? orig(pFactory, pDevice, &localDesc, ppSwapChain) : E_FAIL;
+        hr = (*g_createSwapChainHook)
+                 ? g_createSwapChainHook->stdcall<HRESULT>(pFactory, pDevice, &localDesc, ppSwapChain)
+                 : E_FAIL;
         if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) {
             g_isSwapChainExclusive.store(false, std::memory_order_release);
             ru::log::Info(
@@ -1296,8 +1324,9 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
                 wasExclusive ? 0 : 1);
         }
     } else {
-        const auto orig = g_createSwapChainHook->original<CreateSwapChainFn>();
-        hr = orig ? orig(pFactory, pDevice, pDesc, ppSwapChain) : E_FAIL;
+        hr = (*g_createSwapChainHook)
+                 ? g_createSwapChainHook->stdcall<HRESULT>(pFactory, pDevice, pDesc, ppSwapChain)
+                 : E_FAIL;
         if (SUCCEEDED(hr) && pDesc) {
             g_isSwapChainExclusive.store(pDesc->Windowed == FALSE, std::memory_order_release);
         }
@@ -1325,7 +1354,7 @@ void HookFactoryVtable(void* pFactory) {
         return;
     }
     ScopedDxgiHookLock lock;
-    if (g_factoryVtableHooked) {
+    if (g_factoryVtableHooked || !g_installed.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -1335,9 +1364,8 @@ void HookFactoryVtable(void* pFactory) {
     }
 
     void* createSwapChainTarget = vtable[10];
-    if (auto res = SafetyHookInline::create(
-            createSwapChainTarget, reinterpret_cast<void*>(&Hooked_CreateSwapChain))) {
-        g_createSwapChainHook = std::move(*res);
+    if (InstallInlineHookStartDisabled(
+            createSwapChainTarget, reinterpret_cast<void*>(&Hooked_CreateSwapChain), g_createSwapChainHook)) {
         g_factoryVtableHooked = true;
         ru::log::Info("Display: Hooked IDXGIFactory::CreateSwapChain.");
     } else {
@@ -1346,8 +1374,10 @@ void HookFactoryVtable(void* pFactory) {
 }
 
 HRESULT WINAPI Hooked_CreateDXGIFactory(REFIID riid, void** ppFactory) {
-    const auto orig = g_createDXGIFactoryHook->original<CreateDXGIFactoryFn>();
-    const HRESULT hr = orig ? orig(riid, ppFactory) : E_FAIL;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    const HRESULT hr = (*g_createDXGIFactoryHook)
+                           ? g_createDXGIFactoryHook->stdcall<HRESULT>(riid, ppFactory)
+                           : E_FAIL;
     if (SUCCEEDED(hr) && ppFactory && *ppFactory) {
         HookFactoryVtable(*ppFactory);
     }
@@ -1355,8 +1385,10 @@ HRESULT WINAPI Hooked_CreateDXGIFactory(REFIID riid, void** ppFactory) {
 }
 
 HRESULT WINAPI Hooked_CreateDXGIFactory1(REFIID riid, void** ppFactory) {
-    const auto orig = g_createDXGIFactory1Hook->original<CreateDXGIFactoryFn>();
-    const HRESULT hr = orig ? orig(riid, ppFactory) : E_FAIL;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    const HRESULT hr = (*g_createDXGIFactory1Hook)
+                           ? g_createDXGIFactory1Hook->stdcall<HRESULT>(riid, ppFactory)
+                           : E_FAIL;
     if (SUCCEEDED(hr) && ppFactory && *ppFactory) {
         HookFactoryVtable(*ppFactory);
     }
@@ -1794,8 +1826,10 @@ HRESULT WINAPI Hooked_DirectInput8Create(
     REFIID riidltf,
     LPVOID* ppvOut,
     LPUNKNOWN punkOuter) {
-    const auto orig = g_directInput8CreateHook->original<DirectInput8CreateFn>();
-    const HRESULT hr = orig ? orig(hinst, dwVersion, riidltf, ppvOut, punkOuter) : E_FAIL;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    const HRESULT hr = (*g_directInput8CreateHook)
+                           ? g_directInput8CreateHook->stdcall<HRESULT>(hinst, dwVersion, riidltf, ppvOut, punkOuter)
+                           : E_FAIL;
     if (SUCCEEDED(hr) && punkOuter == nullptr && ppvOut && *ppvOut) {
         WrapDirectInput8Interface(riidltf, ppvOut);
     }
@@ -1814,6 +1848,11 @@ void ApplyEarlyDpiFix() {
 }
 
 void InstallDisplayAndInputHooks() {
+    if (g_installed.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    g_shuttingDownWindowWorker.store(false, std::memory_order_release);
+
     const auto& cfg = ru::Config::Get();
 
     if (cfg.fixHighDpiScaling && !g_dpiFixApplied.load(std::memory_order_acquire)) {
@@ -1859,10 +1898,10 @@ void InstallDisplayAndInputHooks() {
                 reinterpret_cast<const void*>(kAddrApplyWindowedMove),
                 kSigApplyWindowedMove,
                 sizeof(kSigApplyWindowedMove)) == 0) {
-            if (auto res = SafetyHookInline::create(
+            if (InstallInlineHookStartDisabled(
                     reinterpret_cast<void*>(kAddrApplyWindowedMove),
-                    reinterpret_cast<void*>(&Hooked_ApplyWindowedMove))) {
-                g_applyWindowedMoveHook = std::move(*res);
+                    reinterpret_cast<void*>(&Hooked_ApplyWindowedMove),
+                    g_applyWindowedMoveHook)) {
                 g_windowedMoveHooked = true;
                 ru::log::Info("Display: Hooked vanilla windowed MoveWindow helper at 0x%llX.",
                               static_cast<unsigned long long>(kAddrApplyWindowedMove));
@@ -1897,10 +1936,10 @@ void InstallDisplayAndInputHooks() {
         if (dinput8Mod && dinput8Mod != selfModule) {
             const FARPROC diProc = GetProcAddress(dinput8Mod, "DirectInput8Create");
             if (diProc) {
-                if (auto res = SafetyHookInline::create(
+                if (InstallInlineHookStartDisabled(
                         reinterpret_cast<void*>(diProc),
-                        reinterpret_cast<void*>(&Hooked_DirectInput8Create))) {
-                    g_directInput8CreateHook = std::move(*res);
+                        reinterpret_cast<void*>(&Hooked_DirectInput8Create),
+                        g_directInput8CreateHook)) {
                     ru::log::Info("Input: Hooked dinput8.dll!DirectInput8Create for keyboard fix & Photo Mode standby.");
                 } else {
                     ru::log::Warn("Input: Failed to hook dinput8.dll!DirectInput8Create.");
@@ -2105,42 +2144,82 @@ HWND GetGameWindowHwnd() noexcept {
 }
 
 void ShutdownDisplayAndInputHooks() noexcept {
+    g_installed.store(false, std::memory_order_release);
+    g_shuttingDownWindowWorker.store(true, std::memory_order_release);
     g_initialBootFocusDone.store(true, std::memory_order_release);
     g_pendingInitialBootFocus.store(false, std::memory_order_release);
     g_keyboardFilterCallback.store(nullptr, std::memory_order_release);
     g_suppressBufferedKeyboard.store(false, std::memory_order_release);
     g_mouseInputSuppressed.store(false, std::memory_order_release);
 
+    PTP_WORK workToClose = nullptr;
+    AcquireSRWLockExclusive(&g_windowPosLock);
+    g_hasPendingWindowPos = false;
+    workToClose = g_windowPosWork;
+    g_windowPosWork = nullptr;
+    ReleaseSRWLockExclusive(&g_windowPosLock);
+    if (workToClose) {
+        WaitForThreadpoolWorkCallbacks(workToClose, TRUE);
+        CloseThreadpoolWork(workToClose);
+    }
+
+    ru::NoDestruct<SafetyHookInline>* const kHooks[] = {
+        &g_createDXGIFactoryHook,
+        &g_createDXGIFactory1Hook,
+        &g_createSwapChainHook,
+        &g_presentHook,
+        &g_setFullscreenStateHook,
+        &g_resizeTargetHook,
+        &g_applyWindowedMoveHook,
+#ifndef RU_PROXY_DINPUT8
+        &g_directInput8CreateHook,
+#endif
+    };
+    for (auto* hook : kHooks) {
+        if (hook && **hook) {
+            (*hook)->disable();
+        }
+    }
+
+    (void)ru::hooks::DrainActiveCalls(g_activeDxgiCalls, 200);
+
+    for (auto* hook : kHooks) {
+        if (hook && **hook) {
+            (*hook)->reset();
+        }
+    }
+    {
+        ScopedDxgiHookLock lock;
+        g_factoryVtableHooked = false;
+        g_swapChainVtableHooked = false;
+        g_windowedMoveHooked = false;
+    }
+
     HWND hwnd = nullptr;
     WNDPROC origProc = nullptr;
-    AcquireSRWLockExclusive(&g_wndProcLock);
+    AcquireSRWLockShared(&g_wndProcLock);
     hwnd     = g_subclassedHwnd;
     origProc = g_origGameWndProc;
-    ReleaseSRWLockExclusive(&g_wndProcLock);
+    ReleaseSRWLockShared(&g_wndProcLock);
 
     if (hwnd && origProc && IsWindow(hwnd)) {
         const LONG_PTR cur = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
         if (cur == reinterpret_cast<LONG_PTR>(&Hooked_GameWndProc)) {
-            if (SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origProc)) != 0 ||
-                GetLastError() == ERROR_SUCCESS) {
-                AcquireSRWLockExclusive(&g_wndProcLock);
-                if (g_subclassedHwnd == hwnd && g_origGameWndProc == origProc) {
-                    g_subclassedHwnd  = nullptr;
-                    g_origGameWndProc = nullptr;
-                }
-                ReleaseSRWLockExclusive(&g_wndProcLock);
-            }
+            (void)SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origProc));
         }
-    } else {
-        AcquireSRWLockExclusive(&g_wndProcLock);
-        g_subclassedHwnd  = nullptr;
-        g_origGameWndProc = nullptr;
-        ReleaseSRWLockExclusive(&g_wndProcLock);
     }
 
-    for (int i = 0; i < 50 && g_activeWndProcCalls.load(std::memory_order_acquire) != 0u; ++i) {
-        Sleep(1);
+    (void)ru::hooks::DrainActiveCalls(g_activeWndProcCalls, 50);
+
+    AcquireSRWLockExclusive(&g_wndProcLock);
+    if (g_subclassedHwnd == hwnd && g_origGameWndProc == origProc) {
+        g_subclassedHwnd  = nullptr;
+        g_origGameWndProc = nullptr;
+    } else if (!hwnd || !IsWindow(hwnd)) {
+        g_subclassedHwnd  = nullptr;
+        g_origGameWndProc = nullptr;
     }
+    ReleaseSRWLockExclusive(&g_wndProcLock);
 }
 
 } // namespace ru::display

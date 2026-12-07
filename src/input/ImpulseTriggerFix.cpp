@@ -24,6 +24,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <objbase.h>
 #include <type_traits>
 
 namespace ru::input {
@@ -139,9 +140,9 @@ PfnWindowsCreateStringReference g_pfnWindowsCreateStringReference = nullptr;
 PfnRoGetActivationFactory       g_pfnRoGetActivationFactory       = nullptr;
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-PfnXInputSetState                g_origXInputSetState = nullptr;
-ru::NoDestruct<SafetyHookInline> g_xinputPadUpdateRumbleHook{};
-ru::NoDestruct<SafetyHookInline> g_vehicleContinuousRumbleHook{};
+std::atomic<PfnXInputSetState>     g_origXInputSetState{nullptr};
+ru::NoDestruct<SafetyHookInline>   g_xinputPadUpdateRumbleHook{};
+ru::NoDestruct<SafetyHookInline>   g_vehicleContinuousRumbleHook{};
 
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_enabled{true};
@@ -452,6 +453,24 @@ void SyncXInputPadInternalStateSeh(
 // ============================================================================
 // Dynamic Windows.Gaming.Input Initialization & Gamepad Cache
 // ============================================================================
+
+class ScopedComInit {
+public:
+    ScopedComInit() noexcept {
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        m_shouldUninit = (hr == S_OK || hr == S_FALSE);
+    }
+    ~ScopedComInit() noexcept {
+        if (m_shouldUninit) {
+            CoUninitialize();
+        }
+    }
+    ScopedComInit(const ScopedComInit&) = delete;
+    ScopedComInit& operator=(const ScopedComInit&) = delete;
+
+private:
+    bool m_shouldUninit = false;
+};
 
 static_assert(std::atomic<DWORD>::is_always_lock_free);
 std::atomic<DWORD> g_comInitializedTids[64]{};
@@ -796,6 +815,7 @@ bool TryApplyWgiVibration(
         if (allZero && wasZero && !cache.xinputDirty) {
             needSend = false;
         } else if (!allZero &&
+                   !cache.xinputDirty &&
                    std::fabs(lm - cache.leftMotor) < 0.0035 &&
                    std::fabs(rm - cache.rightMotor) < 0.0035 &&
                    std::fabs(lt - cache.leftTrigger) < 0.0035 &&
@@ -813,7 +833,7 @@ bool TryApplyWgiVibration(
 
     // Ensure XInput's legacy 2-motor state is zeroed once on WGI handoff so the
     // driver never blends stale XInput vibration with WGI GamepadVibration.
-    const auto origSetState = g_origXInputSetState;
+    const auto origSetState = g_origXInputSetState.load(std::memory_order_acquire);
     if (clearXInputOnce && origSetState != nullptr) {
         XInputVibration zeroVib{0, 0};
         (void)origSetState(userIndex, &zeroVib);
@@ -866,6 +886,7 @@ bool TryApplyWgiVibration(
 }
 
 void ZeroAllWgiMotorsAndHandBackToXInput() noexcept {
+    ScopedComInit comGuard;
     AcquireSRWLockExclusive(&g_telemetryLock);
     g_gearShiftPending   = false;
     g_gearShiftUntilTick = 0;
@@ -909,7 +930,7 @@ void __fastcall hkVehicleContinuousRumble(
     float lateralSlip) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     if (*g_vehicleContinuousRumbleHook) {
-        g_vehicleContinuousRumbleHook->original<PfnVehicleContinuousRumble>()(
+        g_vehicleContinuousRumbleHook->call<void>(
             vehicleEntity,
             forwardSpeed,
             surfaceLow,
@@ -973,10 +994,10 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     auto callOrigUpdate = [&](void* padSelf) noexcept -> DWORD {
         return *g_xinputPadUpdateRumbleHook
-                   ? g_xinputPadUpdateRumbleHook->original<PfnXInputPadUpdateRumble>()(padSelf)
+                   ? g_xinputPadUpdateRumbleHook->call<DWORD>(padSelf)
                    : ERROR_SUCCESS;
     };
-    const auto origSetState = g_origXInputSetState;
+    const auto origSetState = g_origXInputSetState.load(std::memory_order_acquire);
 
     const bool simPaused = ru::engine::IsSimulationPaused();
     const bool enabled   = g_enabled.load(std::memory_order_acquire);
@@ -1099,7 +1120,7 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
 // (0x1403419A5) cleanly zero all 4 WGI motors and XInput rumble before forwarding.
 DWORD WINAPI hkXInputSetState(DWORD dwUserIndex, XInputVibration* pVibration) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
-    const auto origSetState = g_origXInputSetState;
+    const auto origSetState = g_origXInputSetState.load(std::memory_order_acquire);
 
     const bool simPaused = ru::engine::IsSimulationPaused();
     if (!g_enabled.load(std::memory_order_acquire)) {
@@ -1253,10 +1274,20 @@ void InstallImpulseTriggerSupport(bool enableImpulseTriggers) {
         return;
     }
 
+    void* origXInputPtr = nullptr;
+    if (ru::mem::IsMemoryReadable(kAddrXInputSetStateIatSlot, sizeof(void*))) {
+        origXInputPtr = *reinterpret_cast<void* const*>(kAddrXInputSetStateIatSlot);
+        g_origXInputSetState.store(reinterpret_cast<PfnXInputSetState>(origXInputPtr), std::memory_order_release);
+    }
     const bool patchedIat = ru::mem::PatchVtableSlot(
         kAddrXInputSetStateIatSlot,
         reinterpret_cast<void*>(&hkXInputSetState),
-        reinterpret_cast<void**>(&g_origXInputSetState));
+        &origXInputPtr);
+    if (patchedIat && origXInputPtr != nullptr) {
+        g_origXInputSetState.store(reinterpret_cast<PfnXInputSetState>(origXInputPtr), std::memory_order_release);
+    } else if (!patchedIat) {
+        g_origXInputSetState.store(nullptr, std::memory_order_release);
+    }
     g_iatPatched.store(patchedIat, std::memory_order_release);
     if (!patchedIat) {
         ru::log::Warn("ImpulseTriggers: failed to patch XInputSetState IAT slot @ 0x%llX.",
@@ -1276,13 +1307,17 @@ void InstallImpulseTriggerSupport(bool enableImpulseTriggers) {
             reinterpret_cast<void*>(&hkXInputPadUpdateRumble),
             "XInputPad::updateRumble")) {
         g_enabled.store(false, std::memory_order_release);
-        if (g_iatPatched.exchange(false, std::memory_order_acq_rel) && g_origXInputSetState != nullptr) {
-            (void)ru::mem::PatchVtableSlot(
-                kAddrXInputSetStateIatSlot,
-                reinterpret_cast<void*>(g_origXInputSetState),
-                nullptr);
+        tx.Rollback();
+        if (g_iatPatched.exchange(false, std::memory_order_acq_rel)) {
+            if (const auto origSetState = g_origXInputSetState.load(std::memory_order_acquire)) {
+                (void)ru::mem::PatchVtableSlot(
+                    kAddrXInputSetStateIatSlot,
+                    reinterpret_cast<void*>(origSetState),
+                    nullptr);
+            }
         }
-        g_origXInputSetState = nullptr;
+        (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 100);
+        g_origXInputSetState.store(nullptr, std::memory_order_release);
         g_installed.store(false, std::memory_order_release);
         ru::log::Error("ImpulseTriggers: aborted hook installation due to inline hook failure.");
         return;
@@ -1347,23 +1382,32 @@ void ShutdownImpulseTriggerSupport(bool inDllMain) {
         return;
     }
 
-    // 1. Restore NFS14.exe's XInputSetState IAT slot (0x1413AB148) and remove SafetyHooks first.
-    if (g_iatPatched.exchange(false, std::memory_order_acq_rel) && g_origXInputSetState != nullptr) {
-        (void)ru::mem::PatchVtableSlot(
-            kAddrXInputSetStateIatSlot,
-            reinterpret_cast<void*>(g_origXInputSetState),
-            nullptr);
+    // 1. Restore NFS14.exe's XInputSetState IAT slot (0x1413AB148) and disable SafetyHooks first.
+    if (g_iatPatched.exchange(false, std::memory_order_acq_rel)) {
+        if (const auto origSetState = g_origXInputSetState.load(std::memory_order_acquire)) {
+            (void)ru::mem::PatchVtableSlot(
+                kAddrXInputSetStateIatSlot,
+                reinterpret_cast<void*>(origSetState),
+                nullptr);
+        }
+    }
+
+    if (*g_xinputPadUpdateRumbleHook) {
+        g_xinputPadUpdateRumbleHook->disable();
+    }
+    if (*g_vehicleContinuousRumbleHook) {
+        g_vehicleContinuousRumbleHook->disable();
+    }
+
+    // Drain active hook calls BEFORE resetting trampolines and zeroing WGI motors.
+    if (!inDllMain) {
+        if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 100)) {
+            g_origXInputSetState.store(nullptr, std::memory_order_release);
+        }
     }
 
     g_xinputPadUpdateRumbleHook->reset();
     g_vehicleContinuousRumbleHook->reset();
-
-    // Drain active hook calls BEFORE zeroing WGI motors.
-    if (!inDllMain) {
-        if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 100)) {
-            g_origXInputSetState = nullptr;
-        }
-    }
 
     // 2. Skip WinRT / COM teardown inside DllMain(DLL_PROCESS_DETACH) to avoid loader-lock deadlocks.
     if (inDllMain) {
@@ -1373,8 +1417,8 @@ void ShutdownImpulseTriggerSupport(bool inDllMain) {
     }
 
     // 3. Silence active WGI motors, then unregister hotplug handlers and release COM refs.
+    ScopedComInit comGuard;
     ZeroAllWgiMotorsAndHandBackToXInput();
-    g_wgiReady.store(false, std::memory_order_release);
 
     ABI::Windows::Gaming::Input::IGamepadStatics* statics = nullptr;
     EventRegistrationToken addedToken{};
@@ -1384,6 +1428,7 @@ void ShutdownImpulseTriggerSupport(bool inDllMain) {
     ABI::Windows::Gaming::Input::IGamepad* cachedPads[kMaxXInputUsers]{};
 
     AcquireSRWLockExclusive(&g_wgiInitLock);
+    g_wgiReady.store(false, std::memory_order_release);
     AcquireSRWLockExclusive(&g_wgiLock);
     statics                  = g_gamepadStatics;
     g_gamepadStatics         = nullptr;

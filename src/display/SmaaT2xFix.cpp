@@ -845,6 +845,8 @@ bool ExecuteCustomTemporalReprojectionSeh(
 
             // 3. Swap PS to our custom ps_5_0 and bind cb1 (Frostbite's flushState at 0x1405EE0D0
             //    only touches cb0 and never overwrites PSSetShader or cb1).
+            ID3D11Buffer* prevPsCb1 = nullptr;
+            d3dCtx->PSGetConstantBuffers(1, 1, &prevPsCb1);
             d3dCtx->PSSetShader(psLocal, nullptr, 0);
             swappedPsAndCb1 = true;
             d3dCtx->PSSetConstantBuffers(1, 1, &cbLocal);
@@ -854,15 +856,18 @@ bool ExecuteCustomTemporalReprojectionSeh(
 
             // 5. Cleanly unbind depth SRV (t3) FIRST while [renderCtx + kOffDx11CtxCachedPS]
             //    still points to ShaderProgram 0x6A's Dx11PixelShader (setTexture dereferences
-            //    [rcx + 0x1D00] without a null check), then unbind cb1 + D3D11 PS and invalidate
+            //    [rcx + 0x1D00] without a null check), then restore cb1 + clear D3D11 PS and invalidate
             //    Frostbite's cached PS pointer so the next pass re-binds its own shader cleanly.
             fnSetTex(renderCtx, paramMainTex4, nullptr, &linearClamp);
             ID3D11ShaderResourceView* nullSrv = nullptr;
             d3dCtx->PSSetShaderResources(3, 1, &nullSrv);
             boundDepthTex = false;
 
-            ID3D11Buffer* nullCb = nullptr;
-            d3dCtx->PSSetConstantBuffers(1, 1, &nullCb);
+            d3dCtx->PSSetConstantBuffers(1, 1, &prevPsCb1);
+            if (prevPsCb1) {
+                prevPsCb1->Release();
+                prevPsCb1 = nullptr;
+            }
             d3dCtx->PSSetShader(nullptr, nullptr, 0);
             *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedPS) = nullptr;
             swappedPsAndCb1 = false;
@@ -939,7 +944,7 @@ void __fastcall Hooked_DrawSmaaTemporalReprojection(
     }
 
     if (*g_drawSmaaHook) {
-        g_drawSmaaHook->original<FnDrawSmaaTemporalReprojection>()(ppDrawCtx, currTex, prevTex, velTex);
+        g_drawSmaaHook->call<void>(ppDrawCtx, currTex, prevTex, velTex);
     }
 }
 
@@ -1052,10 +1057,17 @@ void ShutdownSmaaT2xFix() {
         return;
     }
 
-    g_drawSmaaHook->reset();
-    g_midHookCaptureSmaaT2x->reset();
+    if (*g_drawSmaaHook) {
+        g_drawSmaaHook->disable();
+    }
+    if (*g_midHookCaptureSmaaT2x) {
+        g_midHookCaptureSmaaT2x->disable();
+    }
 
     (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 100);
+
+    g_drawSmaaHook->reset();
+    g_midHookCaptureSmaaT2x->reset();
 
     AcquireSRWLockExclusive(&g_frameLock);
     g_pendingFrame = PendingT2xFrame{};

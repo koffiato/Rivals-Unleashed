@@ -1848,14 +1848,14 @@ void __fastcall Hooked_DrawSpriteDof(void* pps, void* renderCtx, const void* par
 
     // Fallback to original Frostbite drawSpriteDof if initialization failed or shutting down
     if (*g_drawSpriteDofHook) {
-        g_drawSpriteDofHook->original<FnDrawSpriteDof>()(pps, renderCtx, params);
+        g_drawSpriteDofHook->call<void>(pps, renderCtx, params);
     }
 }
 
 } // namespace
 
 void InstallDiaphragmDof() noexcept {
-    if (g_installed.load(std::memory_order_acquire)) {
+    if (g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
 
@@ -1866,21 +1866,29 @@ void InstallDiaphragmDof() noexcept {
                     sizeof(kSigDrawSpriteDof)) != 0) {
         log::Warn("DiaphragmDof: PostProcessSystem::drawSpriteDof .pdata/prologue mismatch at 0x%llX; skipping.",
                   static_cast<unsigned long long>(kAddrDrawSpriteDof));
+        g_installed.store(false, std::memory_order_release);
         return;
     }
 
     g_shuttingDown.store(false, std::memory_order_release);
     auto hookRes = SafetyHookInline::create(
         reinterpret_cast<void*>(kAddrDrawSpriteDof),
-        reinterpret_cast<void*>(&Hooked_DrawSpriteDof));
+        reinterpret_cast<void*>(&Hooked_DrawSpriteDof),
+        SafetyHookInline::StartDisabled);
     if (!hookRes) {
         log::Error("DiaphragmDof: failed to create SafetyHookInline for PostProcessSystem::drawSpriteDof at 0x%llX.",
                    static_cast<unsigned long long>(kAddrDrawSpriteDof));
+        g_installed.store(false, std::memory_order_release);
         return;
     }
     g_drawSpriteDofHook = std::move(*hookRes);
-
-    g_installed.store(true, std::memory_order_release);
+    if (!g_drawSpriteDofHook->enable()) {
+        log::Error("DiaphragmDof: failed to enable SafetyHookInline for PostProcessSystem::drawSpriteDof at 0x%llX.",
+                   static_cast<unsigned long long>(kAddrDrawSpriteDof));
+        g_drawSpriteDofHook->reset();
+        g_installed.store(false, std::memory_order_release);
+        return;
+    }
     log::Info("DiaphragmDof: installed global 7-blade Cinema Prime Near+Far Bokeh hook @ 0x%llX.",
               static_cast<unsigned long long>(kAddrDrawSpriteDof));
 }
@@ -1891,12 +1899,15 @@ void ShutdownDiaphragmDof() noexcept {
     }
 
     g_shuttingDown.store(true, std::memory_order_release);
-    g_drawSpriteDofHook->reset();
+    if (*g_drawSpriteDofHook) {
+        g_drawSpriteDofHook->disable();
+    }
 
     if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
         log::Warn("DiaphragmDof: %u hook call(s) still active at shutdown.",
                   g_activeHookCalls.load(std::memory_order_acquire));
     }
+    g_drawSpriteDofHook->reset();
 
     AcquireSRWLockExclusive(&g_d3dLock);
     ReleaseAllD3DResourcesLocked();
