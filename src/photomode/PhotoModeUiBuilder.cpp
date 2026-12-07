@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "photomode/PhotoModeUiInternal.h"
 
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -328,16 +329,17 @@ void InitRaceUIElementPart(uintptr_t addr, RgbColor tint, float alpha, int32_t b
 
 int AllocSlot(ElementKind kind, void*& outDataPtr) noexcept {
     outDataPtr = nullptr;
-    if (g_slotCount >= kMaxUiSlots || !EnsureElementArenaAllocated()) {
+    const size_t idx = g_slotCount.load(std::memory_order_acquire);
+    if (idx >= kMaxUiSlots || !EnsureElementArenaAllocated()) {
         return -1;
     }
-    const size_t idx = g_slotCount++;
     void* ptr = g_elementArena + idx * kArenaStride;
     std::memset(ptr, 0, kArenaStride);
     g_slots[idx].dataPtr = ptr;
     g_slots[idx].liveEntity.store(nullptr, std::memory_order_relaxed);
     g_slots[idx].kind       = kind;
     g_slots[idx].textBuf[0] = '\0';
+    g_slotCount.store(idx + 1, std::memory_order_release);
     outDataPtr              = ptr;
     return static_cast<int>(idx);
 }
@@ -761,8 +763,9 @@ void* CreateLayerData(const char* layerName, const std::vector<void*>& elems) no
     PinDataContainerRefCount(layer);
     *reinterpret_cast<uint32_t*>(addr + 0x10)    = 0x02000000U;
     *reinterpret_cast<const char**>(addr + 0x18) = (layerName && layerName[0] != '\0') ? layerName : emptyStr;
+    void** elemArr = elems.empty() ? nullptr : AllocFbArray(elems.data(), elems.size());
     *reinterpret_cast<void***>(addr + 0x20)      =
-        elems.empty() ? static_cast<void**>(GetEmptyFbArray()) : AllocFbArray(elems.data(), elems.size());
+        elemArr ? elemArr : static_cast<void**>(GetEmptyFbArray());
     *reinterpret_cast<void**>(addr + 0x28)       = GetEmptyFbArray(); // CustomInclusionCritera (NEVER nullptr)
     *reinterpret_cast<uint32_t*>(addr + 0x30)    = 0x01010101U;       // SP, MP, Win32, Xenon
     *reinterpret_cast<uint32_t*>(addr + 0x34)    = 0x01010101U;       // Ps3, Gen4a, Gen4b, SD
@@ -785,7 +788,8 @@ void RefreshBlueprintResources(const HarvestedHudResources& res) noexcept {
     if (g_layout.rootWidgetData && res.textureMappingsArr) {
         *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(g_layout.rootWidgetData) + 0x28) = res.textureMappingsArr;
     }
-    for (size_t i = 0; i < g_slotCount && i < kMaxUiSlots; ++i) {
+    const size_t slotCount = g_slotCount.load(std::memory_order_acquire);
+    for (size_t i = 0; i < slotCount && i < kMaxUiSlots; ++i) {
         if (g_slots[i].kind == ElementKind::TextField && g_slots[i].dataPtr) {
             if (void* f = ResolveFontForTier(res, g_slots[i].fontTier); f != nullptr) {
                 *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(g_slots[i].dataPtr) + 0x100) = f;
@@ -803,7 +807,7 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     if (!EnsureElementArenaAllocated()) {
         return nullptr;
     }
-    g_slotCount                   = 0;
+    g_slotCount.store(0, std::memory_order_release);
     g_layout.hasMenuTextures      = res.hasMenuTextures;
     g_layout.hasEasyDriveTextures = res.hasEasyDriveTextures;
     g_layout.has360ButtonIcons    = res.has360ButtonIcons;
@@ -1191,7 +1195,8 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     *reinterpret_cast<uint32_t*>(wAddr + 0x10)    = 0x02000000U;
     *reinterpret_cast<float*>(wAddr + 0x18)       = 1920.0f;
     *reinterpret_cast<float*>(wAddr + 0x1C)       = 1080.0f;
-    *reinterpret_cast<void***>(wAddr + 0x20)      = AllocFbArray(allLayers, 4);
+    void** layerArr = AllocFbArray(allLayers, 4);
+    *reinterpret_cast<void***>(wAddr + 0x20)      = layerArr ? layerArr : static_cast<void**>(GetEmptyFbArray());
     *reinterpret_cast<void**>(wAddr + 0x28)       = res.textureMappingsArr ? res.textureMappingsArr : GetEmptyFbArray();
     *reinterpret_cast<void**>(wAddr + 0x30)       = GetEmptyFbArray(); // Components
     *reinterpret_cast<const char**>(wAddr + 0x48) = emptyStr;
@@ -1222,7 +1227,7 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
 
     log::Info(
         "PhotoModeUI: built 1:1 vanilla Frostbite UIWidgetBlueprint (%zu/%zu slots, menuTex=%s, easyDriveTex=%s, 360icons=%s, pcIcons=%s).",
-        g_slotCount,
+        g_slotCount.load(std::memory_order_acquire),
         kMaxUiSlots,
         res.hasMenuTextures ? "yes" : "no",
         res.hasEasyDriveTextures ? "yes" : "no",
@@ -1526,6 +1531,7 @@ void TryHarvestStaticBundleFonts(uintptr_t bpAddr) noexcept {
 } // namespace
 
 void OnPreInstantiateBlueprint(void* dataBusPtr, const char* rawAssetName) {
+    ru::hooks::ScopedActiveCall<int32_t> activeCall(g_activeHookCalls);
     if (g_shuttingDown.load(std::memory_order_acquire) || !dataBusPtr || !rawAssetName) {
         return;
     }

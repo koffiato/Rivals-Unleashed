@@ -172,7 +172,7 @@ T* AllocFbArray(const T* items, size_t count) noexcept {
     const size_t totalBytes = 16 + count * sizeof(T);
     auto* raw = static_cast<uint8_t*>(AllocPermanentAligned(totalBytes, 16));
     if (!raw) {
-        return static_cast<T*>(GetEmptyFbArray());
+        return nullptr;
     }
     auto* firstElem = reinterpret_cast<T*>(raw + 16);
     reinterpret_cast<int32_t*>(firstElem)[-1] = static_cast<int32_t>(count);
@@ -342,7 +342,10 @@ extern uint8_t*  g_elementArena;
 extern uintptr_t g_arenaBegin;
 extern uintptr_t g_arenaEnd;
 extern std::array<UiElementSlot, kMaxUiSlots> g_slots;
-extern size_t g_slotCount;
+extern std::atomic<size_t> g_slotCount;
+extern std::atomic<int32_t> g_activeHookCalls;
+void LockScreenState() noexcept;
+void UnlockScreenState() noexcept;
 extern PhotoModeUiLayout g_layout;
 
 extern std::atomic<bool>        g_shuttingDown;

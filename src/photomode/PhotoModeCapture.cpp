@@ -201,6 +201,8 @@ void ComputeFrostbiteScaledDimensions(
     outH = (h > 0) ? static_cast<uint32_t>(h) : 0U;
 }
 
+SRWLOCK g_scaleOverrideLock = SRWLOCK_INIT;
+
 bool ReadDrawViewContextSeh(
     uintptr_t rsi,
     uintptr_t r15,
@@ -301,9 +303,6 @@ bool QueryTexture2DFromViewSeh(ID3D11View* view, ID3D11Texture2D*& outTex2d) noe
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        if (res) {
-            res->Release();
-        }
         outTex2d = nullptr;
         return false;
     }
@@ -693,13 +692,19 @@ bool EnqueueReadbackJobOnRenderThread(
         stagingTex = nullptr;
 
         AcquireSRWLockExclusive(&g_queueLock);
+        if (g_shuttingDown.load(std::memory_order_acquire) ||
+            g_workerStop.load(std::memory_order_acquire) ||
+            !g_workerWakeEvent) {
+            ReleaseSRWLockExclusive(&g_queueLock);
+            return false;
+        }
         g_encodeQueue->push_back(std::move(job));
         g_pendingEncodeCount.fetch_add(1U, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_queueLock);
-
-        if (g_workerWakeEvent) {
-            SetEvent(g_workerWakeEvent);
+        HANDLE wakeEvent = g_workerWakeEvent;
+        if (wakeEvent) {
+            SetEvent(wakeEvent);
         }
+        ReleaseSRWLockExclusive(&g_queueLock);
         ok = true;
     } catch (...) {
         if (stagingTex) {
@@ -1660,8 +1665,13 @@ DWORD WINAPI CaptureWorkerThreadProc(LPVOID /*param*/) {
             break;
         }
 
-        if (g_workerWakeEvent) {
-            WaitForSingleObject(g_workerWakeEvent, 250U);
+        HANDLE wakeEvent = nullptr;
+        AcquireSRWLockExclusive(&g_queueLock);
+        wakeEvent = g_workerWakeEvent;
+        ReleaseSRWLockExclusive(&g_queueLock);
+
+        if (wakeEvent) {
+            WaitForSingleObject(wakeEvent, 250U);
         } else {
             Sleep(10U);
         }
@@ -1835,13 +1845,22 @@ void MidHook_DrawViewPreResample(SafetyHookContext& ctx) {
     ReleaseSRWLockExclusive(&g_stateLock);
 
     if (scaleToApply > 0.0f) {
-        ru::engine::SetTemporaryResolutionScaleOverride(scaleToApply);
+        AcquireSRWLockExclusive(&g_scaleOverrideLock);
+        AcquireSRWLockShared(&g_stateLock);
+        const bool stillBumped = !g_shuttingDown.load(std::memory_order_acquire) && g_scaleBumpApplied;
+        ReleaseSRWLockShared(&g_stateLock);
+        if (stillBumped) {
+            ru::engine::SetTemporaryResolutionScaleOverride(scaleToApply);
+        }
+        ReleaseSRWLockExclusive(&g_scaleOverrideLock);
     }
 
     if (shouldCaptureNow) {
         const bool enqueued = EnqueueReadbackJobOnRenderThread(info, captureReq);
         if (shouldRestoreScale) {
+            AcquireSRWLockExclusive(&g_scaleOverrideLock);
             ru::engine::SetTemporaryResolutionScaleOverride(0.0f);
+            ReleaseSRWLockExclusive(&g_scaleOverrideLock);
         }
         if (!enqueued && captureReq.onComplete) {
             captureReq.onComplete(false, L"", 0U, 0U);
@@ -1921,7 +1940,7 @@ void ShutdownPhotoModeCapture() noexcept {
     g_shuttingDown.store(true, std::memory_order_release);
     g_midHookDrawViewPreResample->reset();
 
-    for (int i = 0; i < 100 && g_activeHookCalls.load(std::memory_order_acquire) != 0U; ++i) {
+    for (int i = 0; i < 200 && g_activeHookCalls.load(std::memory_order_acquire) != 0U; ++i) {
         Sleep(1U);
     }
 
@@ -1935,7 +1954,9 @@ void ShutdownPhotoModeCapture() noexcept {
     ReleaseSRWLockExclusive(&g_stateLock);
 
     if (restoreScale) {
+        AcquireSRWLockExclusive(&g_scaleOverrideLock);
         ru::engine::SetTemporaryResolutionScaleOverride(0.0f);
+        ReleaseSRWLockExclusive(&g_scaleOverrideLock);
     }
 
     // Drop queued unstarted jobs immediately so shutdown only waits for the in-flight WIC job.
@@ -1945,11 +1966,12 @@ void ShutdownPhotoModeCapture() noexcept {
     if (droppedCount > 0U) {
         g_pendingEncodeCount.fetch_sub(droppedCount, std::memory_order_release);
     }
+    g_workerStop.store(true, std::memory_order_release);
+    HANDLE wakeEvent = g_workerWakeEvent;
     ReleaseSRWLockExclusive(&g_queueLock);
 
-    g_workerStop.store(true, std::memory_order_release);
-    if (g_workerWakeEvent) {
-        SetEvent(g_workerWakeEvent);
+    if (wakeEvent) {
+        SetEvent(wakeEvent);
     }
 
     bool threadExited = true;
@@ -1968,9 +1990,13 @@ void ShutdownPhotoModeCapture() noexcept {
         CloseHandle(g_workerThread);
         g_workerThread = nullptr;
     }
-    if (g_workerWakeEvent && threadExited) {
-        CloseHandle(g_workerWakeEvent);
-        g_workerWakeEvent = nullptr;
+    if (threadExited) {
+        AcquireSRWLockExclusive(&g_queueLock);
+        if (g_workerWakeEvent) {
+            CloseHandle(g_workerWakeEvent);
+            g_workerWakeEvent = nullptr;
+        }
+        ReleaseSRWLockExclusive(&g_queueLock);
     }
 
     if (threadExited) {
@@ -2032,7 +2058,9 @@ void CancelCapture() noexcept {
     ReleaseSRWLockExclusive(&g_stateLock);
 
     if (restoreScale) {
+        AcquireSRWLockExclusive(&g_scaleOverrideLock);
         ru::engine::SetTemporaryResolutionScaleOverride(0.0f);
+        ReleaseSRWLockExclusive(&g_scaleOverrideLock);
     }
 }
 

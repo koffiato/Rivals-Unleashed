@@ -39,8 +39,18 @@ uint8_t*  g_elementArena = nullptr;
 uintptr_t g_arenaBegin   = 0;
 uintptr_t g_arenaEnd     = 0;
 std::array<UiElementSlot, kMaxUiSlots> g_slots{};
-size_t g_slotCount = 0;
+std::atomic<size_t> g_slotCount{0};
+std::atomic<int32_t> g_activeHookCalls{0};
 PhotoModeUiLayout g_layout{};
+SRWLOCK g_screenStateLock = SRWLOCK_INIT;
+
+void LockScreenState() noexcept {
+    AcquireSRWLockExclusive(&g_screenStateLock);
+}
+
+void UnlockScreenState() noexcept {
+    ReleaseSRWLockExclusive(&g_screenStateLock);
+}
 
 std::atomic<bool>        g_shuttingDown{false};
 std::atomic<bool>        g_currentHudIsCop{false};
@@ -402,7 +412,6 @@ int64_t g_qpcFreq        = 0;
 std::atomic<bool>        g_installed{false};
 std::atomic<bool>        g_uiAudioReady{false};
 std::atomic<DWORD>       g_mainAudioThreadId{0};
-std::atomic<int32_t>     g_activeHookCalls{0};
 std::atomic<bool>        g_uiActive{false};
 
 std::atomic<bool>        g_pendingShutterFlash{false};
@@ -492,7 +501,8 @@ bool HasActiveToastLocked(
 }
 
 void ClearAllLiveEntities() noexcept {
-    for (size_t i = 0; i < g_slotCount && i < kMaxUiSlots; ++i) {
+    const size_t slotCount = g_slotCount.load(std::memory_order_acquire);
+    for (size_t i = 0; i < slotCount && i < kMaxUiSlots; ++i) {
         g_slots[i].liveEntity.store(nullptr, std::memory_order_release);
     }
 }
@@ -503,7 +513,7 @@ void ClearAllLiveEntities() noexcept {
 // ============================================================================
 
 void SetSlotVisible(int slotIdx, bool visible) noexcept {
-    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount) {
+    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount.load(std::memory_order_acquire)) {
         return;
     }
     UiElementSlot& s = g_slots[static_cast<size_t>(slotIdx)];
@@ -521,7 +531,7 @@ void SetSlotVisible(int slotIdx, bool visible) noexcept {
 }
 
 void SetSlotRect(int slotIdx, float x, float y, float w, float h) noexcept {
-    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount) {
+    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount.load(std::memory_order_acquire)) {
         return;
     }
     UiElementSlot& s = g_slots[static_cast<size_t>(slotIdx)];
@@ -546,7 +556,7 @@ void SetSlotRect(int slotIdx, float x, float y, float w, float h) noexcept {
 }
 
 void SetSlotPositionOffset(int slotIdx, float dx, float dy) noexcept {
-    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount) {
+    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount.load(std::memory_order_acquire)) {
         return;
     }
     UiElementSlot& s = g_slots[static_cast<size_t>(slotIdx)];
@@ -571,7 +581,7 @@ void SetSlotPositionOffset(int slotIdx, float dx, float dy) noexcept {
 // UIElementEntity::init (0x1403791B7) copies m_data+0x80 into entity+0x70 once; draw (0x14037080D)
 // reads entity+0x70 every frame, so we update BOTH m_data+0x88 (persistence) and entity+0x70 (live)!
 void SetSlotRotationZ(int slotIdx, float deg) noexcept {
-    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount) {
+    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount.load(std::memory_order_acquire)) {
         return;
     }
     UiElementSlot& s = g_slots[static_cast<size_t>(slotIdx)];
@@ -591,7 +601,7 @@ void SetSlotRotationZ(int slotIdx, float deg) noexcept {
 }
 
 void SetSlotColor(int slotIdx, RgbColor tint, float alpha) noexcept {
-    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount) {
+    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount.load(std::memory_order_acquire)) {
         return;
     }
     UiElementSlot& s = g_slots[static_cast<size_t>(slotIdx)];
@@ -623,7 +633,7 @@ void SetSlotColor(int slotIdx, RgbColor tint, float alpha) noexcept {
 }
 
 void SetSlotText(int slotIdx, const char* text) noexcept {
-    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount) {
+    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount.load(std::memory_order_acquire)) {
         return;
     }
     UiElementSlot& s = g_slots[static_cast<size_t>(slotIdx)];
@@ -643,7 +653,7 @@ void SetSlotText(int slotIdx, const char* text) noexcept {
 }
 
 void SetSlotAnchor(int slotIdx, float anchorX, float anchorY) noexcept {
-    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount) {
+    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount.load(std::memory_order_acquire)) {
         return;
     }
     UiElementSlot& s = g_slots[static_cast<size_t>(slotIdx)];
@@ -661,7 +671,7 @@ void SetSlotAnchor(int slotIdx, float anchorX, float anchorY) noexcept {
 }
 
 void SetSlotTextureId(int slotIdx, const char* textureId) noexcept {
-    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount) {
+    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount.load(std::memory_order_acquire)) {
         return;
     }
     UiElementSlot& s = g_slots[static_cast<size_t>(slotIdx)];
@@ -680,7 +690,7 @@ void SetSlotTextureId(int slotIdx, const char* textureId) noexcept {
 // Live per-frame Scale mutation (m_data + 0xE0 = Vec3{sx, sy, sz}), verified read every frame in
 // ClientRaceUIWidgetEntity::vt[27] (0x140999150 -> BuildElementTransform 0x140869D40) around RotationPivot={0.5, 0.5, 0}!
 void SetSlotScale(int slotIdx, float sx, float sy) noexcept {
-    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount) {
+    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount.load(std::memory_order_acquire)) {
         return;
     }
     UiElementSlot& s = g_slots[static_cast<size_t>(slotIdx)];
@@ -746,7 +756,7 @@ void SetChromaticPanelColor(
 }
 
 void SetLetterBoxMode(int slotIdx, CompositionGuide guide, bool visible) noexcept {
-    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount) {
+    if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount.load(std::memory_order_acquire)) {
         return;
     }
     UiElementSlot& s = g_slots[static_cast<size_t>(slotIdx)];
@@ -1882,10 +1892,12 @@ void __fastcall Hooked_ScreenRenderEntityRender(void* self) {
     const bool isPhotoScreen = IsPhotoModeScreenEntitySeh(self);
     if (pendingDestroy != 0) {
         if (isPhotoScreen) {
-            if (g_photoModeScreenEntity.load(std::memory_order_acquire) == self) {
-                g_photoModeScreenEntity.store(nullptr, std::memory_order_release);
+            LockScreenState();
+            void* expected = self;
+            if (g_photoModeScreenEntity.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
                 ClearAllLiveEntities();
             }
+            UnlockScreenState();
         }
         g_screenRenderHook->call<void>(self);
         return;
@@ -1896,18 +1908,6 @@ void __fastcall Hooked_ScreenRenderEntityRender(void* self) {
         if (!SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x40, mScreen) || !IsPlausibleAddr(mScreen)) {
             g_screenRenderHook->call<void>(self);
             return;
-        }
-
-        g_photoModeScreenEntity.store(self, std::memory_order_release);
-
-        uintptr_t selfData = 0;
-        if (SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x28, selfData) && IsPlausibleAddr(selfData)) {
-            const void* rawData = reinterpret_cast<const void*>(selfData);
-            if (rawData == g_photoModeScreenDataCop.load(std::memory_order_acquire)) {
-                g_currentHudIsCop.store(true, std::memory_order_release);
-            } else if (rawData == g_photoModeScreenDataRacer.load(std::memory_order_acquire)) {
-                g_currentHudIsCop.store(false, std::memory_order_release);
-            }
         }
 
         PhotoModeUiViewModel snap{};
@@ -1923,29 +1923,47 @@ void __fastcall Hooked_ScreenRenderEntityRender(void* self) {
         hasToast = HasActiveToastLocked(nowQpc, toastBuf, toastAlpha, toastFlashAlpha, toastSlideProgress);
         ReleaseSRWLockShared(&g_stateLock);
 
+        bool shouldRenderPhotoScreen = true;
+        LockScreenState();
+        g_photoModeScreenEntity.store(self, std::memory_order_release);
+
+        uintptr_t selfData = 0;
+        if (SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x28, selfData) && IsPlausibleAddr(selfData)) {
+            const void* rawData = reinterpret_cast<const void*>(selfData);
+            if (rawData == g_photoModeScreenDataCop.load(std::memory_order_acquire)) {
+                g_currentHudIsCop.store(true, std::memory_order_release);
+            } else if (rawData == g_photoModeScreenDataRacer.load(std::memory_order_acquire)) {
+                g_currentHudIsCop.store(false, std::memory_order_release);
+            }
+        }
+
         const float dt = ComputeFrameDeltaSeconds(nowQpc);
 
         if (snap.hideAllForCapture) {
             g_anim.wasHideAllForCapture = true;
-            return; // Completely hidden during Shutter Capture
+            shouldRenderPhotoScreen = false;
+        } else {
+            const bool hasFlash =
+                g_anim.shutterFlashAlpha > 0.005f || g_pendingShutterFlash.load(std::memory_order_acquire);
+            if (!snap.active && !hasToast && !hasFlash) {
+                g_anim.wasActive = false;
+                shouldRenderPhotoScreen = false;
+            } else {
+                // Allow smooth Hide-UI fade-out to complete before skipping screen draw
+                const bool hudFullyFadedOut = snap.hideUi && g_anim.hudProgress <= 0.001f;
+                if (snap.active && hudFullyFadedOut && snap.guide == CompositionGuide::Off && !hasToast && !hasFlash) {
+                    AdvanceUiAnimations(snap, dt);
+                    shouldRenderPhotoScreen = false;
+                } else {
+                    ApplyLiveVisualsToEntities(snap, dt, hasToast, toastBuf, toastAlpha, toastFlashAlpha, toastSlideProgress);
+                }
+            }
         }
+        UnlockScreenState();
 
-        const bool hasFlash =
-            g_anim.shutterFlashAlpha > 0.005f || g_pendingShutterFlash.load(std::memory_order_acquire);
-        if (!snap.active && !hasToast && !hasFlash) {
-            g_anim.wasActive = false;
-            return; // Idle zero-cost skip during normal driving
+        if (shouldRenderPhotoScreen) {
+            g_screenRenderHook->call<void>(self);
         }
-
-        // Allow smooth Hide-UI fade-out to complete before skipping screen draw
-        const bool hudFullyFadedOut = snap.hideUi && g_anim.hudProgress <= 0.001f;
-        if (snap.active && hudFullyFadedOut && snap.guide == CompositionGuide::Off && !hasToast && !hasFlash) {
-            AdvanceUiAnimations(snap, dt);
-            return;
-        }
-
-        ApplyLiveVisualsToEntities(snap, dt, hasToast, toastBuf, toastAlpha, toastFlashAlpha, toastSlideProgress);
-        g_screenRenderHook->call<void>(self);
         return;
     }
 
@@ -1964,10 +1982,12 @@ void __fastcall Hooked_ScreenRenderDestroyScreen(void* self) {
         uint8_t inRender = 0;
         (void)SafeReadU8(reinterpret_cast<uintptr_t>(self) + 0x49, inRender);
         if (inRender == 0) {
-            if (g_photoModeScreenEntity.load(std::memory_order_acquire) == self) {
-                g_photoModeScreenEntity.store(nullptr, std::memory_order_release);
+            LockScreenState();
+            void* expected = self;
+            if (g_photoModeScreenEntity.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+                ClearAllLiveEntities();
             }
-            ClearAllLiveEntities();
+            UnlockScreenState();
         }
     }
 
@@ -2006,7 +2026,7 @@ void __fastcall Hooked_UIElementEntityInit(void* self) {
         return;
     }
     const size_t slotIdx = offset / kArenaStride;
-    if (slotIdx < g_slotCount && g_slots[slotIdx].dataPtr == reinterpret_cast<void*>(dataPtr)) {
+    if (slotIdx < g_slotCount.load(std::memory_order_acquire) && g_slots[slotIdx].dataPtr == reinterpret_cast<void*>(dataPtr)) {
         g_slots[slotIdx].liveEntity.store(self, std::memory_order_release);
     }
 }
@@ -2027,12 +2047,20 @@ bool TryInstallInlineHook(
         return false;
     }
 
-    auto res = SafetyHookInline::create(reinterpret_cast<void*>(targetAddr), reinterpret_cast<void*>(detour));
+    auto res = SafetyHookInline::create(
+        reinterpret_cast<void*>(targetAddr),
+        reinterpret_cast<void*>(detour),
+        SafetyHookInline::StartDisabled);
     if (!res) {
         log::Warn("PhotoModeUI: failed to hook %s (0x%llX).", label, static_cast<unsigned long long>(targetAddr));
         return false;
     }
     outHook = std::move(*res);
+    if (auto en = outHook->enable(); !en) {
+        log::Warn("PhotoModeUI: failed to enable hook %s (0x%llX).", label, static_cast<unsigned long long>(targetAddr));
+        outHook->reset();
+        return false;
+    }
     return true;
 }
 
@@ -2115,16 +2143,32 @@ void ShutdownPhotoModeUI() {
     g_uiAudioReady.store(false, std::memory_order_release);
     g_mainAudioThreadId.store(0, std::memory_order_release);
 
+    fb_patch::RegisterPreInstantiateCallback(nullptr);
+
+    LockScreenState();
+    if (g_layout.built) {
+        HideAllPhotoModeLayersExceptToastAndFlash();
+        ApplyToastAndShutterFlash("", 0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    UnlockScreenState();
+
+    (void)g_screenRenderHook->disable();
+    (void)g_screenDestroyHook->disable();
+    (void)g_waypointRenderHook->disable();
+    (void)g_uiElementInitHook->disable();
+
+    // Drain any in-flight hook calls cleanly (bounded wait)
+    (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
+
     g_screenRenderHook->reset();
     g_screenDestroyHook->reset();
     g_waypointRenderHook->reset();
     g_uiElementInitHook->reset();
 
-    // Drain any in-flight hook calls cleanly (bounded wait)
-    (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
-
+    LockScreenState();
     g_photoModeScreenEntity.store(nullptr, std::memory_order_release);
     ClearAllLiveEntities();
+    UnlockScreenState();
 
     AcquireSRWLockExclusive(&g_stateLock);
     g_audioPrev = UiAudioPrevState{};
@@ -2176,7 +2220,10 @@ void SyncPhotoModeUI(const PhotoModeUiViewModel& vm, bool allowAudio) noexcept {
                         sfxToPlay = kUiSfxTabSwitch;
                     } else if (selIdx >= 0 && selIdx != g_audioPrev.selectedRow) {
                         sfxToPlay = kUiSfxNavUpDown;
-                    } else if (selIdx >= 0 && std::strcmp(g_audioPrev.selectedVal, vm.rows[selIdx].valueText) != 0) {
+                    } else if (selIdx >= 0 &&
+                               !vm.rows[selIdx].disabled &&
+                               vm.rows[selIdx].enabled &&
+                               std::strcmp(g_audioPrev.selectedVal, vm.rows[selIdx].valueText) != 0) {
                         const UiRowKind rk = vm.rows[selIdx].kind;
                         if (rk == UiRowKind::Slider || rk == UiRowKind::BipolarSlider) {
                             const int64_t minGap = (g_qpcFreq > 0) ? (g_qpcFreq / 18) : 550000LL; // ~55ms smooth slider tick throttle
@@ -2214,7 +2261,7 @@ void SyncPhotoModeUI(const PhotoModeUiViewModel& vm, bool allowAudio) noexcept {
     ReleaseSRWLockExclusive(&g_stateLock);
 
     if (g_pendingFocusLockAudio.exchange(false, std::memory_order_acq_rel) &&
-        vm.active && !vm.hideAllForCapture && sfxToPlay == 0U) {
+        vm.active && !vm.hideAllForCapture && !vm.autoFocus && sfxToPlay == 0U) {
         sfxToPlay = kUiSfxToggle;
     }
 
@@ -2245,7 +2292,7 @@ void ShowPhotoModeToast(const char* text, float seconds) noexcept {
     const int64_t nowQpc   = QueryNowQpc();
     const int64_t expire   = nowQpc + static_cast<int64_t>(static_cast<double>(clampedSec) * static_cast<double>(g_qpcFreq));
 
-    if (ContainsIgnoreCase(text, "SNAPSHOT SAVED")) {
+    if (!g_uiActive.load(std::memory_order_acquire) && ContainsIgnoreCase(text, "SNAPSHOT SAVED")) {
         g_pendingShutterFlash.store(true, std::memory_order_release);
     }
 

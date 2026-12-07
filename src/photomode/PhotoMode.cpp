@@ -473,6 +473,7 @@ const char* GetCaptureScaleLabel(int scaleMode) noexcept {
 }
 
 void OnCaptureFinishedBridge(bool ok, const wchar_t* /*path*/, uint32_t w, uint32_t h) {
+    ScopedActiveHookCall callGuard;
     if (!g_installed.load(std::memory_order_acquire)) {
         return;
     }
@@ -1178,6 +1179,9 @@ void BuildPhotoModeUiViewModel(
 void EnterPhotoModeLocked(
     const fb::LinearTransform& initialTransform,
     float initialFovDeg) noexcept {
+    if (!g_installed.load(std::memory_order_acquire)) {
+        return;
+    }
     if (g_state.load(std::memory_order_acquire) == static_cast<uint8_t>(State::Active)) {
         return;
     }
@@ -1484,6 +1488,10 @@ float __fastcall Hooked_InputCacheGetLevel(void* self, uint32_t conceptId, bool 
 }
 
 bool PhotoModeKeyboardFilter(const uint8_t rawKeys[256], uint8_t mutableGameKeys[256]) noexcept {
+    ScopedActiveHookCall callGuard;
+    if (!g_installed.load(std::memory_order_acquire)) {
+        return false;
+    }
     g_keyboardHDown.store(KeyDown(rawKeys, kDikH), std::memory_order_release);
 
     if (IsPhotoModeActive()) {
@@ -1575,6 +1583,10 @@ bool OnCameraPostFrameUpdate(
     float lastGameplayFovDeg,
     float renderDeltaTime,
     ru::interp::PhotoModeCameraOverride& outOverride) noexcept {
+    ScopedActiveHookCall callGuard;
+    if (!g_installed.load(std::memory_order_acquire)) {
+        return false;
+    }
     ScopedSrwExclusive lifecycle(&g_lifecycleLock);
 
     // 1. Drain pending transitions & quick snapshots on the main game thread
@@ -2032,24 +2044,38 @@ void InstallPhotoMode() noexcept {
     // 3. Install SafetyHookInline on InputCache::getLevel via ru::NoDestruct<SafetyHookInline>
     auto hookRes = SafetyHookInline::create(
         reinterpret_cast<void*>(kAddrInputCacheGetLevel),
-        reinterpret_cast<void*>(&Hooked_InputCacheGetLevel));
+        reinterpret_cast<void*>(&Hooked_InputCacheGetLevel),
+        SafetyHookInline::StartDisabled);
     if (!hookRes) {
         g_installed.store(false, std::memory_order_release);
         ru::log::Error("PhotoMode: SafetyHookInline::create(InputCache::getLevel) failed.");
         return;
     }
     *g_inputCacheGetLevelHook = std::move(*hookRes);
+    if (auto en = g_inputCacheGetLevelHook->enable(); !en) {
+        g_inputCacheGetLevelHook->reset();
+        g_installed.store(false, std::memory_order_release);
+        ru::log::Error("PhotoMode: SafetyHookInline::enable(InputCache::getLevel) failed.");
+        return;
+    }
 
     // 4. Patch XInputGetState IAT slot (0x1413AB150) — single caller inside XInputPad::read (0x14034A59E)
     if (xinputSigOk) {
+        uintptr_t currentSlotFn = 0;
+        std::memcpy(&currentSlotFn, reinterpret_cast<const void*>(kAddrXInputGetStateIatSlot), sizeof(currentSlotFn));
+        g_origXInputGetState.store(reinterpret_cast<FnXInputGetState>(currentSlotFn), std::memory_order_release);
+
         void* origXInput = nullptr;
         if (ru::mem::PatchVtableSlot(
                 kAddrXInputGetStateIatSlot,
                 reinterpret_cast<void*>(&Hooked_XInputGetState),
                 &origXInput)) {
-            g_origXInputGetState.store(reinterpret_cast<FnXInputGetState>(origXInput), std::memory_order_release);
+            if (origXInput != nullptr) {
+                g_origXInputGetState.store(reinterpret_cast<FnXInputGetState>(origXInput), std::memory_order_release);
+            }
             g_xinputIatPatched.store(true, std::memory_order_release);
         } else {
+            g_origXInputGetState.store(nullptr, std::memory_order_release);
             ru::log::Warn("PhotoMode: Failed to patch XInputGetState IAT slot (0x1413AB150); controller shortcut unavailable.");
         }
     } else {
@@ -2077,8 +2103,6 @@ void ShutdownPhotoMode() noexcept {
         return;
     }
 
-    ExitPhotoModeInternal("DLL shutdown");
-
     g_releaseLatchActive.store(false, std::memory_order_release);
     g_suppressR3Horn.store(false, std::memory_order_release);
     g_pendingEnter.store(false, std::memory_order_release);
@@ -2100,21 +2124,28 @@ void ShutdownPhotoMode() noexcept {
         }
     }
 
-    // Remove SafetyHookInline on InputCache::getLevel and drain active calls before clearing orig pointer
+    // Two-phase disable -> drain -> reset for SafetyHookInline on InputCache::getLevel
+    if (*g_inputCacheGetLevelHook) {
+        (void)g_inputCacheGetLevelHook->disable();
+    }
+
+    for (int i = 0; i < 200 && g_activeHookCalls.load(std::memory_order_acquire) != 0u; ++i) {
+        Sleep(1);
+    }
+
+    const bool allDrained = (g_activeHookCalls.load(std::memory_order_acquire) == 0u);
     if (*g_inputCacheGetLevelHook) {
         g_inputCacheGetLevelHook->reset();
     }
 
-    for (int i = 0; i < 100 && g_activeHookCalls.load(std::memory_order_acquire) != 0u; ++i) {
-        Sleep(1);
-    }
-
-    if (g_activeHookCalls.load(std::memory_order_acquire) == 0u) {
+    if (allDrained) {
         g_origXInputGetState.store(nullptr, std::memory_order_release);
     } else {
         ru::log::Warn("PhotoMode: %u hook call(s) still active at shutdown; retaining XInput fallback pointer.",
                       g_activeHookCalls.load(std::memory_order_acquire));
     }
+
+    ExitPhotoModeInternal("DLL shutdown");
 }
 
 bool IsPhotoModeActive() noexcept {

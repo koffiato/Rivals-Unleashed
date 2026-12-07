@@ -455,6 +455,7 @@ bool DecompressLz4Block(
         const uint8_t token = src[i++];
         const size_t remBeforeLit = expectedOutputSize - (dst.size() - dstStart);
         size_t litLen = static_cast<size_t>(token >> 4);
+        if (litLen > remBeforeLit) return false;
         if (litLen == 15) {
             while (true) {
                 if (i >= srcSize) return false;

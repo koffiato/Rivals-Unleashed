@@ -677,9 +677,11 @@ void SanitizeTodBlendVeSeh(uint8_t* todEnt, uint32_t prevIdx, uint32_t nextIdx) 
 }
 
 void CallOriginalTodBlendVe(uint8_t* todEnt, uint32_t prevIdx, uint32_t nextIdx) noexcept {
-    FnTodBlendVe fn = static_cast<bool>(*g_hookTodEntityBlendVE)
-        ? g_hookTodEntityBlendVE->original<FnTodBlendVe>()
-        : reinterpret_cast<FnTodBlendVe>(kAddrTodEntityBlendVE);
+    if (static_cast<bool>(*g_hookTodEntityBlendVE)) {
+        g_hookTodEntityBlendVE->fastcall<void>(todEnt, prevIdx, nextIdx);
+        return;
+    }
+    auto* fn = reinterpret_cast<FnTodBlendVe>(kAddrTodEntityBlendVE);
     if (fn != nullptr) {
         fn(todEnt, prevIdx, nextIdx);
     }
@@ -2115,13 +2117,22 @@ void InstallPhotoModeWorld() noexcept {
         if (!VerifyFunctionPdataAndPrologue(addr, minEnd, prologue, label)) {
             return false;
         }
-        auto res = safetyhook::InlineHook::create(reinterpret_cast<void*>(addr), detour);
+        auto res = safetyhook::InlineHook::create(
+            reinterpret_cast<void*>(addr),
+            detour,
+            safetyhook::InlineHook::StartDisabled);
         if (!res) {
             ru::log::Error("PhotoModeWorld: SafetyHookInline failed for %s @ 0x%llX.",
                            label, static_cast<unsigned long long>(addr));
             return false;
         }
         *slot = std::move(*res);
+        if (auto en = slot->enable(); !en) {
+            ru::log::Error("PhotoModeWorld: SafetyHookInline enable failed for %s @ 0x%llX.",
+                           label, static_cast<unsigned long long>(addr));
+            slot->reset();
+            return false;
+        }
         return true;
     };
 
@@ -2202,13 +2213,19 @@ void ShutdownPhotoModeWorld() noexcept {
         return;
     }
 
+    (void)g_hookLightPostPhysSync->disable();
+    (void)g_hookDriverPostPhysSync->disable();
+    (void)g_hookWeatherOnPropChanged->disable();
+    (void)g_hookTodEntityBlendVE->disable();
+    (void)g_hookTodEntityUpdate->disable();
+
+    (void)ru::hooks::DrainActiveCalls(g_worldActiveHookCalls, 200);
+
     g_hookLightPostPhysSync->reset();
     g_hookDriverPostPhysSync->reset();
     g_hookWeatherOnPropChanged->reset();
     g_hookTodEntityBlendVE->reset();
     g_hookTodEntityUpdate->reset();
-
-    (void)ru::hooks::DrainActiveCalls(g_worldActiveHookCalls, 200);
 }
 
 void OnPhotoModeEnterWorld() noexcept {
