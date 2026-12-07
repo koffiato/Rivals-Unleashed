@@ -7,6 +7,7 @@
 #include <cstdint>
 
 #include "core/Config.h"
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -47,43 +48,81 @@ void ApplyAnimatedDriverPatches() {
         return;
     }
 
+    // Verified vtable slots & updater registration bytes for ClientAnimatedDriverComponent
+    // (.pdata: 0x14087BBD0..0x14087BCE3 ctor, 0x14087C3B0..0x14087C452 updater check).
+    constexpr uintptr_t kAddrDriverSlotReqFI  = 0x14154E4B8ULL;
+    constexpr uintptr_t kAddrDriverSlotOnFI   = 0x14154E540ULL;
+    constexpr uintptr_t kAddrRegPostSimPass   = 0x14087BC3AULL;
+    constexpr uintptr_t kAddrRegPostFramePass = 0x14087BC91ULL;
+    constexpr uintptr_t kAddrChkPreAnimPass   = 0x14087C3E8ULL;
+    constexpr uintptr_t kAddrChkPostAnimPass  = 0x14087C429ULL;
+
+    static constexpr uint8_t kSigRegPostSim[8]   = { 0x44, 0x8D, 0x42, 0x01, 0x48, 0x8B, 0xC8, 0xE8 };
+    static constexpr uint8_t kSigRegPostFrame[8] = { 0x44, 0x8D, 0x42, 0x02, 0x48, 0x8B, 0xC8, 0xE8 };
+    static constexpr uint8_t kSigChkPreAnim[8]   = { 0x83, 0xF8, 0x01, 0x75, 0x3C, 0x48, 0x83, 0xBB };
+    static constexpr uint8_t kSigChkPostAnim[8]  = { 0x83, 0xF8, 0x02, 0x75, 0x08, 0x48, 0x8B, 0xCB };
+
+    if (!ru::hooks::VerifyFunctionPdata(0x14087BBD0ULL, 0x14087BCE3ULL, "DriverAndAero::DriverCtor", true) ||
+        !ru::hooks::VerifyFunctionPdata(0x14087C3B0ULL, 0x14087C452ULL, "DriverAndAero::DriverUpdater", true) ||
+        !ru::hooks::VerifyPrologueBytes(0x14087BC37ULL, kSigRegPostSim, sizeof(kSigRegPostSim), "DriverCtor::postSim") ||
+        !ru::hooks::VerifyPrologueBytes(0x14087BC8EULL, kSigRegPostFrame, sizeof(kSigRegPostFrame), "DriverCtor::postFrame") ||
+        !ru::hooks::VerifyPrologueBytes(0x14087C3E6ULL, kSigChkPreAnim, sizeof(kSigChkPreAnim), "DriverUpdater::preAnim") ||
+        !ru::hooks::VerifyPrologueBytes(0x14087C427ULL, kSigChkPostAnim, sizeof(kSigChkPostAnim), "DriverUpdater::postAnim")) {
+        ru::log::Warn("DriverAndAero: driver animation .pdata or signature verification failed; skipping.");
+        return;
+    }
+
     const uintptr_t expectedFalse = kFnReturnFalse;
     const uintptr_t patchedTrue   = kFnReturnTrue;
-    ru::mem::PatchBytesVerified(
-        0x14154E4B8,
-        &expectedFalse,
-        &patchedTrue,
-        sizeof(uintptr_t),
-        "ClientAnimatedDriverComponent::componentFrameInterpolationUpdateRequired");
-
     const uintptr_t expectedNoop  = kFnNoopStub;
     const uintptr_t patchedDriver = reinterpret_cast<uintptr_t>(&hkAnimatedDriverOnFrameInterpolationUpdate);
-    ru::mem::PatchBytesVerified(
-        0x14154E540,
-        &expectedNoop,
-        &patchedDriver,
-        sizeof(uintptr_t),
-        "ClientAnimatedDriverComponent::onFrameInterpolationUpdate");
 
-    // Shift ClientAnimatedDriverGameStateInterfaceComponent updaters from PostSim(1)/PostFrame(2)
-    // to PreAnimation(6)/PostAnimation(8) so driver steering/shift pose updates every render frame.
     constexpr uint8_t kExpectedPostSim   = 0x01;
     constexpr uint8_t kPatchedPreAnim    = 0x06;
     constexpr uint8_t kExpectedPostFrame = 0x02;
     constexpr uint8_t kPatchedPostAnim   = 0x08;
 
-    ru::mem::PatchBytesVerified(
-        0x14087BC3A, &kExpectedPostSim, &kPatchedPreAnim, 1,
-        "ClientAnimatedDriverGameStateInterfaceComponent::s_postSimUpdater(PreAnimation)");
-    ru::mem::PatchBytesVerified(
-        0x14087BC91, &kExpectedPostFrame, &kPatchedPostAnim, 1,
-        "ClientAnimatedDriverGameStateInterfaceComponent::s_postFrameUpdater(PostAnimation)");
-    ru::mem::PatchBytesVerified(
-        0x14087C3E8, &kExpectedPostSim, &kPatchedPreAnim, 1,
-        "ClientAnimatedDriverGameStateInterfaceComponentUpdater::checkPreAnimation");
-    ru::mem::PatchBytesVerified(
-        0x14087C429, &kExpectedPostFrame, &kPatchedPostAnim, 1,
-        "ClientAnimatedDriverGameStateInterfaceComponentUpdater::checkPostAnimation");
+    ru::hooks::HookTransaction tx;
+    if (!tx.AddBytePatchVerified(
+            kAddrDriverSlotReqFI,
+            &expectedFalse,
+            &patchedTrue,
+            sizeof(uintptr_t),
+            "ClientAnimatedDriverComponent::componentFrameInterpolationUpdateRequired") ||
+        !tx.AddBytePatchVerified(
+            kAddrDriverSlotOnFI,
+            &expectedNoop,
+            &patchedDriver,
+            sizeof(uintptr_t),
+            "ClientAnimatedDriverComponent::onFrameInterpolationUpdate") ||
+        !tx.AddBytePatchVerified(
+            kAddrRegPostSimPass,
+            &kExpectedPostSim,
+            &kPatchedPreAnim,
+            1,
+            "ClientAnimatedDriverGameStateInterfaceComponent::s_postSimUpdater(PreAnimation)") ||
+        !tx.AddBytePatchVerified(
+            kAddrRegPostFramePass,
+            &kExpectedPostFrame,
+            &kPatchedPostAnim,
+            1,
+            "ClientAnimatedDriverGameStateInterfaceComponent::s_postFrameUpdater(PostAnimation)") ||
+        !tx.AddBytePatchVerified(
+            kAddrChkPreAnimPass,
+            &kExpectedPostSim,
+            &kPatchedPreAnim,
+            1,
+            "ClientAnimatedDriverGameStateInterfaceComponentUpdater::checkPreAnimation") ||
+        !tx.AddBytePatchVerified(
+            kAddrChkPostAnimPass,
+            &kExpectedPostFrame,
+            &kPatchedPostAnim,
+            1,
+            "ClientAnimatedDriverGameStateInterfaceComponentUpdater::checkPostAnimation")) {
+        ru::log::Warn("DriverAndAero: failed to patch driver animation passes; rolled back.");
+        return;
+    }
+    tx.Commit();
 
     ru::log::Info("DriverAndAero: applied ClientAnimatedDriverComponent PreAnimation/PostAnimation fixes.");
 }
@@ -140,13 +179,21 @@ struct AeroHistoryState {
 using AnimOnDeinitFn     = void(__fastcall*)(ClientAnimationComponentLayout* self);
 using AnimDeletingDtorFn = void*(__fastcall*)(ClientAnimationComponentLayout* self, uintptr_t flags);
 
-AnimOnDeinitFn     g_origAnimOnDeinit = nullptr;
-AnimDeletingDtorFn g_origAnimDtor     = nullptr;
+std::atomic<AnimOnDeinitFn>     g_origAnimOnDeinit{nullptr};
+std::atomic<AnimDeletingDtorFn> g_origAnimDtor{nullptr};
 
 ru::NoDestruct<ru::SideTable<ClientAnimationComponentLayout, AeroHistoryState>> g_aeroStates{};
 static_assert(std::is_trivially_destructible_v<decltype(g_aeroStates)>);
 std::atomic<uintptr_t> g_photoModeAeroOverrideComp{0};
 std::atomic<bool>      g_activeAeroPatched{false};
+
+SRWLOCK g_pendingAeroLock = SRWLOCK_INIT;
+struct PendingPhotoModeAeroSync {
+    void* comp = nullptr;
+    float values[8]{};
+    bool  pending = false;
+};
+PendingPhotoModeAeroSync g_pendingAeroSync{};
 
 __forceinline float MoveTowards(float current, float target, float maxDelta) {
     const float diff = target - current;
@@ -207,20 +254,78 @@ void ApplyAeroInterpolation(
         forceWrite);
 }
 
+void ClearPendingAeroSyncForComp(const void* comp) noexcept {
+    AcquireSRWLockExclusive(&g_pendingAeroLock);
+    if (g_pendingAeroSync.comp == comp) {
+        g_pendingAeroSync.comp = nullptr;
+        g_pendingAeroSync.pending = false;
+    }
+    ReleaseSRWLockExclusive(&g_pendingAeroLock);
+}
+
+void ConsumePendingAeroSyncIfMatching(ClientAnimationComponentLayout* self) {
+    if (!self) {
+        return;
+    }
+    float values[8]{};
+    bool hasPending = false;
+    AcquireSRWLockExclusive(&g_pendingAeroLock);
+    if (g_pendingAeroSync.pending && g_pendingAeroSync.comp == self) {
+        for (size_t i = 0; i < 8; ++i) {
+            values[i] = g_pendingAeroSync.values[i];
+        }
+        g_pendingAeroSync.pending = false;
+        hasPending = true;
+    }
+    ReleaseSRWLockExclusive(&g_pendingAeroLock);
+
+    if (!hasPending) {
+        return;
+    }
+
+    self->m_highSpeedWingMovement             = values[0];
+    self->m_highSpeedWingMovementSimple       = values[1];
+    self->m_airbrakeMovement                  = values[2];
+    self->m_airbrakeMovementSimple            = values[3];
+    self->m_airbrakeSimplePlusHighSpeedSimple = values[4];
+    self->m_airbrakeSimplePlusHighSpeed       = values[5];
+    self->m_airbrakePlusHighSpeedSimple       = values[6];
+    self->m_airbrakePlusHighSpeed             = values[7];
+
+    AeroHistoryState localSt{};
+    g_aeroStates->WithOrCreateMut(self, [&](AeroHistoryState& st) {
+        st.highSpeedWingMovementPrev             = values[0];
+        st.highSpeedWingMovementSimplePrev       = values[1];
+        st.airbrakeMovementPrev                  = values[2];
+        st.airbrakeMovementSimplePrev            = values[3];
+        st.airbrakeSimplePlusHighSpeedSimplePrev = values[4];
+        st.airbrakeSimplePlusHighSpeedPrev       = values[5];
+        st.airbrakePlusHighSpeedSimplePrev       = values[6];
+        st.airbrakePlusHighSpeedPrev             = values[7];
+        st.initialized                           = true;
+        localSt                                  = st;
+    });
+
+    ApplyAeroInterpolation(self, localSt, 1.0f, true);
+}
+
 void __fastcall hkAnimOnDeinit(ClientAnimationComponentLayout* self) {
     uintptr_t expected = reinterpret_cast<uintptr_t>(self);
     g_photoModeAeroOverrideComp.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
+    ClearPendingAeroSyncForComp(self);
     g_aeroStates->Erase(self);
-    if (g_origAnimOnDeinit) {
-        g_origAnimOnDeinit(self);
+    if (const AnimOnDeinitFn orig = g_origAnimOnDeinit.load(std::memory_order_acquire)) {
+        orig(self);
     }
 }
 
 void* __fastcall hkAnimDeletingDtor(ClientAnimationComponentLayout* self, uintptr_t flags) {
     uintptr_t expected = reinterpret_cast<uintptr_t>(self);
     g_photoModeAeroOverrideComp.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
+    ClearPendingAeroSyncForComp(self);
     g_aeroStates->Erase(self);
-    return g_origAnimDtor ? g_origAnimDtor(self, flags) : nullptr;
+    const AnimDeletingDtorFn orig = g_origAnimDtor.load(std::memory_order_acquire);
+    return orig ? orig(self, flags) : nullptr;
 }
 
 void __fastcall hkAnimOnPostPhysicsUpdateSync(
@@ -230,6 +335,8 @@ void __fastcall hkAnimOnPostPhysicsUpdateSync(
     if (self == nullptr || self->m_data == nullptr || self->m_vehicleComponent == nullptr) {
         return;
     }
+
+    ConsumePendingAeroSyncIfMatching(self);
 
     if (g_photoModeAeroOverrideComp.load(std::memory_order_acquire) == reinterpret_cast<uintptr_t>(self)) {
         return;
@@ -280,53 +387,11 @@ void __fastcall hkAnimOnPostPhysicsUpdateSync(
     }
     airbrakeMovementSimpleFinal = fb::clamp(airbrakeMovementSimpleFinal * finalBrake, 0.0f, 1.0f);
 
-    AeroHistoryState& st = g_aeroStates->GetOrCreate(self);
-    const bool firstTick = !st.initialized;
+    AeroHistoryState localSt{};
+    bool firstTick = false;
+    g_aeroStates->WithOrCreateMut(self, [&](AeroHistoryState& st) {
+        firstTick = !st.initialized;
 
-    st.highSpeedWingMovementPrev             = self->m_highSpeedWingMovement;
-    st.highSpeedWingMovementSimplePrev       = self->m_highSpeedWingMovementSimple;
-    st.airbrakeMovementPrev                  = self->m_airbrakeMovement;
-    st.airbrakeMovementSimplePrev            = self->m_airbrakeMovementSimple;
-    st.airbrakeSimplePlusHighSpeedSimplePrev = self->m_airbrakeSimplePlusHighSpeedSimple;
-    st.airbrakeSimplePlusHighSpeedPrev       = self->m_airbrakeSimplePlusHighSpeed;
-    st.airbrakePlusHighSpeedSimplePrev       = self->m_airbrakePlusHighSpeedSimple;
-    st.airbrakePlusHighSpeedPrev             = self->m_airbrakePlusHighSpeed;
-
-    const float maxStep = fb::max(0.0f, data.getWingMovementSpeed() * updateInfo.deltaTime);
-
-    // MoveTowards fixes BOTH Brawltendo's copy-paste bug on highSpeedWingMovementSimple
-    // (where highSpeedWingMovementSimpleFinal - m_highSpeedWingMovement was used) AND
-    // the 4 combined wing/airbrake targets (where local - local == 0.0f froze them at 0).
-    self->m_airbrakeMovement = MoveTowards(
-        self->m_airbrakeMovement, airbrakeMovementFinal, maxStep);
-    self->m_highSpeedWingMovement = MoveTowards(
-        self->m_highSpeedWingMovement, highSpeedMovementFinal, maxStep);
-    self->m_highSpeedWingMovementSimple = MoveTowards(
-        self->m_highSpeedWingMovementSimple, highSpeedWingMovementSimpleFinal, maxStep);
-    self->m_airbrakeMovementSimple = MoveTowards(
-        self->m_airbrakeMovementSimple, airbrakeMovementSimpleFinal, maxStep);
-
-    const float targetSimplePlusSimple = fb::clamp(
-        self->m_airbrakeMovementSimple + self->m_highSpeedWingMovementSimple, 0.0f, 1.0f);
-    self->m_airbrakeSimplePlusHighSpeedSimple = MoveTowards(
-        self->m_airbrakeSimplePlusHighSpeedSimple, targetSimplePlusSimple, maxStep);
-
-    const float targetSimplePlusHigh = fb::clamp(
-        self->m_airbrakeMovementSimple + highSpeedMovementFinal, 0.0f, 1.0f);
-    self->m_airbrakeSimplePlusHighSpeed = MoveTowards(
-        self->m_airbrakeSimplePlusHighSpeed, targetSimplePlusHigh, maxStep);
-
-    const float targetAirPlusSimple = fb::clamp(
-        airbrakeMovementFinal + self->m_highSpeedWingMovementSimple, 0.0f, 1.0f);
-    self->m_airbrakePlusHighSpeedSimple = MoveTowards(
-        self->m_airbrakePlusHighSpeedSimple, targetAirPlusSimple, maxStep);
-
-    const float targetAirPlusHigh = fb::clamp(
-        airbrakeMovementFinal + highSpeedMovementFinal, 0.0f, 1.0f);
-    self->m_airbrakePlusHighSpeed = MoveTowards(
-        self->m_airbrakePlusHighSpeed, targetAirPlusHigh, maxStep);
-
-    if (firstTick) {
         st.highSpeedWingMovementPrev             = self->m_highSpeedWingMovement;
         st.highSpeedWingMovementSimplePrev       = self->m_highSpeedWingMovementSimple;
         st.airbrakeMovementPrev                  = self->m_airbrakeMovement;
@@ -335,10 +400,56 @@ void __fastcall hkAnimOnPostPhysicsUpdateSync(
         st.airbrakeSimplePlusHighSpeedPrev       = self->m_airbrakeSimplePlusHighSpeed;
         st.airbrakePlusHighSpeedSimplePrev       = self->m_airbrakePlusHighSpeedSimple;
         st.airbrakePlusHighSpeedPrev             = self->m_airbrakePlusHighSpeed;
-        st.initialized                           = true;
-    }
 
-    ApplyAeroInterpolation(self, st, updateInfo.interpolationFactor, firstTick);
+        const float maxStep = fb::max(0.0f, data.getWingMovementSpeed() * updateInfo.deltaTime);
+
+        // MoveTowards fixes BOTH Brawltendo's copy-paste bug on highSpeedWingMovementSimple
+        // (where highSpeedWingMovementSimpleFinal - m_highSpeedWingMovement was used) AND
+        // the 4 combined wing/airbrake targets (where local - local == 0.0f froze them at 0).
+        self->m_airbrakeMovement = MoveTowards(
+            self->m_airbrakeMovement, airbrakeMovementFinal, maxStep);
+        self->m_highSpeedWingMovement = MoveTowards(
+            self->m_highSpeedWingMovement, highSpeedMovementFinal, maxStep);
+        self->m_highSpeedWingMovementSimple = MoveTowards(
+            self->m_highSpeedWingMovementSimple, highSpeedWingMovementSimpleFinal, maxStep);
+        self->m_airbrakeMovementSimple = MoveTowards(
+            self->m_airbrakeMovementSimple, airbrakeMovementSimpleFinal, maxStep);
+
+        const float targetSimplePlusSimple = fb::clamp(
+            self->m_airbrakeMovementSimple + self->m_highSpeedWingMovementSimple, 0.0f, 1.0f);
+        self->m_airbrakeSimplePlusHighSpeedSimple = MoveTowards(
+            self->m_airbrakeSimplePlusHighSpeedSimple, targetSimplePlusSimple, maxStep);
+
+        const float targetSimplePlusHigh = fb::clamp(
+            self->m_airbrakeMovementSimple + highSpeedMovementFinal, 0.0f, 1.0f);
+        self->m_airbrakeSimplePlusHighSpeed = MoveTowards(
+            self->m_airbrakeSimplePlusHighSpeed, targetSimplePlusHigh, maxStep);
+
+        const float targetAirPlusSimple = fb::clamp(
+            airbrakeMovementFinal + self->m_highSpeedWingMovementSimple, 0.0f, 1.0f);
+        self->m_airbrakePlusHighSpeedSimple = MoveTowards(
+            self->m_airbrakePlusHighSpeedSimple, targetAirPlusSimple, maxStep);
+
+        const float targetAirPlusHigh = fb::clamp(
+            airbrakeMovementFinal + highSpeedMovementFinal, 0.0f, 1.0f);
+        self->m_airbrakePlusHighSpeed = MoveTowards(
+            self->m_airbrakePlusHighSpeed, targetAirPlusHigh, maxStep);
+
+        if (firstTick) {
+            st.highSpeedWingMovementPrev             = self->m_highSpeedWingMovement;
+            st.highSpeedWingMovementSimplePrev       = self->m_highSpeedWingMovementSimple;
+            st.airbrakeMovementPrev                  = self->m_airbrakeMovement;
+            st.airbrakeMovementSimplePrev            = self->m_airbrakeMovementSimple;
+            st.airbrakeSimplePlusHighSpeedSimplePrev = self->m_airbrakeSimplePlusHighSpeedSimple;
+            st.airbrakeSimplePlusHighSpeedPrev       = self->m_airbrakeSimplePlusHighSpeed;
+            st.airbrakePlusHighSpeedSimplePrev       = self->m_airbrakePlusHighSpeedSimple;
+            st.airbrakePlusHighSpeedPrev             = self->m_airbrakePlusHighSpeed;
+            st.initialized                           = true;
+        }
+        localSt = st;
+    });
+
+    ApplyAeroInterpolation(self, localSt, updateInfo.interpolationFactor, firstTick);
 }
 
 void __fastcall hkAnimOnFrameInterpolationUpdate(
@@ -348,9 +459,16 @@ void __fastcall hkAnimOnFrameInterpolationUpdate(
         return;
     }
 
-    const AeroHistoryState* st = g_aeroStates->Find(self);
-    if (st != nullptr && st->initialized) {
-        ApplyAeroInterpolation(self, *st, updateInfo.interpolationFactor, false);
+    ConsumePendingAeroSyncIfMatching(self);
+
+    AeroHistoryState localSt{};
+    const bool hasInit = g_aeroStates->WithFoundConst(self, [&](const AeroHistoryState& st) {
+        if (st.initialized) {
+            localSt = st;
+        }
+    });
+    if (hasInit && localSt.initialized) {
+        ApplyAeroInterpolation(self, localSt, updateInfo.interpolationFactor, false);
     }
 }
 
@@ -386,52 +504,34 @@ void ApplyActiveAeroPatches() {
         return;
     }
 
-    g_origAnimOnDeinit = reinterpret_cast<AnimOnDeinitFn>(kExpectedAnimOnDeinit);
-    g_origAnimDtor     = reinterpret_cast<AnimDeletingDtorFn>(kExpectedAnimDtor);
-
-    const bool pOnDeinit = ru::mem::PatchVtableSlot(
-        kAddrAnimSlotOnDeinit,
-        reinterpret_cast<void*>(&hkAnimOnDeinit),
-        reinterpret_cast<void**>(&g_origAnimOnDeinit));
-    const bool pDtor = pOnDeinit && ru::mem::PatchVtableSlot(
-        kAddrAnimSlotDtor,
-        reinterpret_cast<void*>(&hkAnimDeletingDtor),
-        reinterpret_cast<void**>(&g_origAnimDtor));
+    void* origOnDeinit = reinterpret_cast<void*>(kExpectedAnimOnDeinit);
+    void* origDtor     = reinterpret_cast<void*>(kExpectedAnimDtor);
+    g_origAnimOnDeinit.store(reinterpret_cast<AnimOnDeinitFn>(origOnDeinit), std::memory_order_release);
+    g_origAnimDtor.store(reinterpret_cast<AnimDeletingDtorFn>(origDtor), std::memory_order_release);
 
     const uintptr_t expectedFalse = kFnReturnFalse;
     const uintptr_t patchedTrue   = kFnReturnTrue;
-    const bool pReqFI = pDtor && ru::mem::PatchBytesVerified(
-        kAddrAnimSlotReqFI,
-        &expectedFalse,
-        &patchedTrue,
-        sizeof(uintptr_t),
-        "ClientAnimationComponent::componentFrameInterpolationUpdateRequired");
 
-    const bool pPostPhys = pReqFI && ru::mem::PatchVtableSlot(
-        kAddrAnimSlotPostPhys,
-        reinterpret_cast<void*>(&hkAnimOnPostPhysicsUpdateSync),
-        nullptr);
-    const bool pOnFI = pPostPhys && ru::mem::PatchVtableSlot(
-        kAddrAnimSlotOnFI,
-        reinterpret_cast<void*>(&hkAnimOnFrameInterpolationUpdate),
-        nullptr);
-
-    if (!pOnFI) {
-        if (pPostPhys) {
-            ru::mem::PatchVtableSlot(kAddrAnimSlotPostPhys, reinterpret_cast<void*>(kExpectedAnimPostPhys), nullptr);
-        }
-        if (pReqFI) {
-            ru::mem::PatchBytes(kAddrAnimSlotReqFI, &expectedFalse, sizeof(uintptr_t));
-        }
-        if (pDtor) {
-            ru::mem::PatchVtableSlot(kAddrAnimSlotDtor, reinterpret_cast<void*>(kExpectedAnimDtor), nullptr);
-        }
-        if (pOnDeinit) {
-            ru::mem::PatchVtableSlot(kAddrAnimSlotOnDeinit, reinterpret_cast<void*>(kExpectedAnimOnDeinit), nullptr);
-        }
+    ru::hooks::HookTransaction tx;
+    if (!tx.AddVtablePatch(kAddrAnimSlotOnDeinit, reinterpret_cast<void*>(&hkAnimOnDeinit), &origOnDeinit, "ClientAnimationComponent::onDeinit") ||
+        !tx.AddVtablePatch(kAddrAnimSlotDtor, reinterpret_cast<void*>(&hkAnimDeletingDtor), &origDtor, "ClientAnimationComponent::dtor") ||
+        !tx.AddBytePatchVerified(
+            kAddrAnimSlotReqFI,
+            &expectedFalse,
+            &patchedTrue,
+            sizeof(uintptr_t),
+            "ClientAnimationComponent::componentFrameInterpolationUpdateRequired") ||
+        !tx.AddVtablePatch(kAddrAnimSlotPostPhys, reinterpret_cast<void*>(&hkAnimOnPostPhysicsUpdateSync), nullptr, "ClientAnimationComponent::onPostPhysicsUpdateSync") ||
+        !tx.AddVtablePatch(kAddrAnimSlotOnFI, reinterpret_cast<void*>(&hkAnimOnFrameInterpolationUpdate), nullptr, "ClientAnimationComponent::onFrameInterpolationUpdate")) {
+        tx.Rollback();
+        g_origAnimOnDeinit.store(nullptr, std::memory_order_release);
+        g_origAnimDtor.store(nullptr, std::memory_order_release);
         ru::log::Error("DriverAndAero: partial active-aero patch failure; rolled back.");
         return;
     }
+    tx.Commit();
+    g_origAnimOnDeinit.store(reinterpret_cast<AnimOnDeinitFn>(origOnDeinit), std::memory_order_release);
+    g_origAnimDtor.store(reinterpret_cast<AnimDeletingDtorFn>(origDtor), std::memory_order_release);
 
     g_activeAeroPatched.store(true, std::memory_order_release);
     ru::log::Info("DriverAndAero: applied SideTable-backed ClientAnimationComponent active-aero interpolation (wing math bugs fixed).");
@@ -448,29 +548,13 @@ void SyncActiveAeroHistory(void* animComponent, const float values[8]) noexcept 
     if (!g_activeAeroPatched.load(std::memory_order_acquire) || animComponent == nullptr || values == nullptr) {
         return;
     }
-    auto* self = static_cast<ClientAnimationComponentLayout*>(animComponent);
-    AeroHistoryState& st = g_aeroStates->GetOrCreate(self);
-
-    self->m_highSpeedWingMovement             = values[0];
-    self->m_highSpeedWingMovementSimple       = values[1];
-    self->m_airbrakeMovement                  = values[2];
-    self->m_airbrakeMovementSimple            = values[3];
-    self->m_airbrakeSimplePlusHighSpeedSimple = values[4];
-    self->m_airbrakeSimplePlusHighSpeed       = values[5];
-    self->m_airbrakePlusHighSpeedSimple       = values[6];
-    self->m_airbrakePlusHighSpeed             = values[7];
-
-    st.highSpeedWingMovementPrev             = values[0];
-    st.highSpeedWingMovementSimplePrev       = values[1];
-    st.airbrakeMovementPrev                  = values[2];
-    st.airbrakeMovementSimplePrev            = values[3];
-    st.airbrakeSimplePlusHighSpeedSimplePrev = values[4];
-    st.airbrakeSimplePlusHighSpeedPrev       = values[5];
-    st.airbrakePlusHighSpeedSimplePrev       = values[6];
-    st.airbrakePlusHighSpeedPrev             = values[7];
-    st.initialized                           = true;
-
-    ApplyAeroInterpolation(self, st, 1.0f, true);
+    AcquireSRWLockExclusive(&g_pendingAeroLock);
+    g_pendingAeroSync.comp = animComponent;
+    for (size_t i = 0; i < 8; ++i) {
+        g_pendingAeroSync.values[i] = values[i];
+    }
+    g_pendingAeroSync.pending = true;
+    ReleaseSRWLockExclusive(&g_pendingAeroLock);
 }
 
 void SetActiveAeroPhotoModeOverride(void* animComponent, bool active) noexcept {

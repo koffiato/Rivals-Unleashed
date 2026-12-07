@@ -263,6 +263,12 @@ void ApplyWeaponInterpolation() {
 
                 const fb::LinearTransform currTrans = self->m_transformOutput.get();
                 const fb::Quat currRot(currTrans);
+                if (!std::isfinite(currTrans.trans.x) || !std::isfinite(currTrans.trans.y) ||
+                    !std::isfinite(currTrans.trans.z) || !std::isfinite(currRot.vec.x) ||
+                    !std::isfinite(currRot.vec.y) || !std::isfinite(currRot.vec.z) ||
+                    !std::isfinite(currRot.vec.w)) {
+                    return;
+                }
                 st->transTagW = currTrans.trans.simdValue.m128_u32[3];
 
                 constexpr float kTeleportThresholdSq = 400.0f;

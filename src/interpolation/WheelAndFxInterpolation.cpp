@@ -117,6 +117,7 @@ static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
 std::atomic<uint32_t> g_activeRibbonCalls{0};
 std::atomic<uint32_t> g_activeLightCalls{0};
+std::atomic<uint32_t> g_activeVehicleFxCalls{0};
 std::atomic<bool>     g_turboAccessoryPatched{false};
 std::atomic<bool>     g_wheelContactNopPatched{false};
 std::atomic<bool>     g_raceLightVtablePatched{false};
@@ -180,6 +181,7 @@ void ApplyWheelNfsPatches() {
         0x14057A430ULL,
         0x14057A4D5ULL,
         [](SafetyHookContext& ctx) {
+            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleFxCalls);
             if (ctx.rbx == 0) {
                 return;
             }
@@ -200,6 +202,7 @@ void ApplyWheelNfsPatches() {
         0x1405790F0ULL,
         0x140579562ULL,
         [](SafetyHookContext& ctx) {
+            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleFxCalls);
             if (ctx.r8 == 0 || ctx.r9 == 0) {
                 return;
             }
@@ -223,6 +226,7 @@ void ApplyWheelNfsPatches() {
                 0x1405790F0ULL,
                 0x140579562ULL,
                 [](SafetyHookContext& ctx) {
+                    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleFxCalls);
                     if (ctx.rdi == 0 || ctx.rbx == 0) {
                         return;
                     }
@@ -246,6 +250,7 @@ void ApplyRaceLightPatches() {
         0x14082160DULL,
         0x140821DF7ULL,
         [](SafetyHookContext& ctx) {
+            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleFxCalls);
             if (ctx.rbx == 0 || ctx.rbp == 0) {
                 return;
             }
@@ -316,6 +321,7 @@ void ApplyFxComponentPatches() {
         0x140872B20ULL,
         0x140873429ULL,
         [](SafetyHookContext& ctx) {
+            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleFxCalls);
             if (ctx.r15 == 0 || ctx.rbp == 0) {
                 return;
             }
@@ -334,6 +340,7 @@ void ApplyFxComponentPatches() {
         0x140872B20ULL,
         0x140873429ULL,
         [](SafetyHookContext& ctx) {
+            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleFxCalls);
             if (ctx.r15 == 0) {
                 return;
             }
@@ -411,22 +418,29 @@ bool TryReadRibbonSimTimingSeh(
     float& outScaledDt,
     float& outTimeScale) noexcept {
     __try {
-        if (rbpAddr == 0) {
+        if (rbpAddr == 0 || emitterAddr == 0) {
             return false;
         }
-        outScaledDt = *reinterpret_cast<const float*>(rbpAddr - 0x78);
+        const uint8_t* tpl = *reinterpret_cast<const uint8_t* const*>(emitterAddr + 0x198);
+        if (tpl == nullptr) {
+            return false;
+        }
+        const uint8_t* tplData = *reinterpret_cast<const uint8_t* const*>(tpl + 0x08);
+        if (tplData == nullptr) {
+            return false;
+        }
+        if (*reinterpret_cast<const uint32_t*>(tplData + 0x4C) != kEmittableTypeRibbon) {
+            return false;
+        }
+        const float scaledDt = *reinterpret_cast<const float*>(rbpAddr - 0x78);
+        if (!std::isfinite(scaledDt)) {
+            return false;
+        }
+        outScaledDt = scaledDt;
         outTimeScale = 1.0f;
-        if (emitterAddr != 0) {
-            const uint8_t* tpl = *reinterpret_cast<const uint8_t* const*>(emitterAddr + 0x198);
-            if (tpl != nullptr) {
-                const uint8_t* tplData = *reinterpret_cast<const uint8_t* const*>(tpl + 0x08);
-                if (tplData != nullptr) {
-                    const float ts = *reinterpret_cast<const float*>(tplData + 0x44);
-                    if (ts > 0.0f && ts < 1000.0f) {
-                        outTimeScale = ts;
-                    }
-                }
-            }
+        const float ts = *reinterpret_cast<const float*>(tplData + 0x44);
+        if (std::isfinite(ts) && ts > 0.0f && ts < 1000.0f) {
+            outTimeScale = ts;
         }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -453,18 +467,26 @@ uint32_t __fastcall hkSpawnRibbonRateDist(void* emitterPtr, const void* moveDirP
     auto* stateBytes = static_cast<uint8_t*>(statePtr);
 
     RibbonDistInputs in{};
-    if (!TryReadRibbonDistInputsSeh(emitterBytes, moveDirBytes, stateBytes, in)) {
+    if (!TryReadRibbonDistInputsSeh(emitterBytes, moveDirBytes, stateBytes, in) ||
+        !std::isfinite(in.spawnRate) ||
+        !std::isfinite(in.totalDist) ||
+        !std::isfinite(in.prevTotalDist) ||
+        !std::isfinite(in.lastRibbonDist) ||
+        !std::isfinite(in.minCosAngle) ||
+        !std::isfinite(in.moveDir[0]) || !std::isfinite(in.moveDir[1]) || !std::isfinite(in.moveDir[2]) ||
+        !std::isfinite(in.lastSpawnDir[0]) || !std::isfinite(in.lastSpawnDir[1]) || !std::isfinite(in.lastSpawnDir[2])) {
         return g_spawnRibbonRateDistHook->call<uint32_t>(emitterPtr, moveDirPtr, statePtr);
     }
 
     // Engage rate throttling only under real ring-buffer pool pressure so short-lived
     // speed-scaled ribbons retain their full authored vertex density.
-    float effectiveRate = in.spawnRate;
+    float effectiveRate = fb::clamp(in.spawnRate, 0.0f, 10000.0f);
     if (effectiveRate > 0.0f && in.maxCount > 8u) {
         const uint32_t reserveSlots = in.maxCount / 4u;
         if (in.freeSlots < reserveSlots) {
-            const float pressureScale =
+            const float rawScale =
                 static_cast<float>(in.freeSlots) / static_cast<float>(reserveSlots);
+            const float pressureScale = fb::clamp(rawScale, 0.05f, 1.0f);
             effectiveRate = (std::max)(0.5f, effectiveRate * pressureScale);
             *reinterpret_cast<float*>(stateBytes + 0x08) = effectiveRate;
         }
@@ -486,7 +508,10 @@ uint32_t __fastcall hkSpawnRibbonRateDist(void* emitterPtr, const void* moveDirP
     uint32_t distCount = 0u;
     if (effectiveRate > 0.0f) {
         const float deltaDist = (std::max)(0.0f, in.totalDist - lastRibbonDist);
-        distCount = static_cast<uint32_t>(std::floor(deltaDist * effectiveRate));
+        const float rawCount = std::floor(deltaDist * effectiveRate);
+        if (std::isfinite(rawCount) && rawCount > 0.0f) {
+            distCount = static_cast<uint32_t>((std::min)(rawCount, 256.0f));
+        }
     }
     *reinterpret_cast<uint32_t*>(stateBytes + 0x04) = distCount;
 
@@ -516,7 +541,8 @@ uint32_t __fastcall hkSpawnRibbonRateDist(void* emitterPtr, const void* moveDirP
 void ClampBuilderRibbonNormTime(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
     if (IsRibbonBuilderTemplateSeh(ctx.rbx)) {
-        ctx.xmm0.f32[0] = (std::clamp)(ctx.xmm0.f32[0], 0.0f, 1.0f);
+        const float v = ctx.xmm0.f32[0];
+        ctx.xmm0.f32[0] = std::isfinite(v) ? fb::clamp(v, 0.0f, 1.0f) : 1.0f;
     }
 }
 
@@ -553,30 +579,6 @@ void ApplyEmitterRibbonPatches() {
         "Emitter::SpawnRibbonRate_dist",
         true);
 
-    // Compensate ribbon UpdateAgeData lifetime so visible duration matches 30 Hz (actualLifetime + frameDt).
-    const bool lifetimeOk = TryAddPdataVerifiedRibbonMidHook(
-        tx,
-        g_ribbonLifetimeMidHook,
-        kAddrRibbonSimulateUpdateAge,
-        kAddrRibbonSimulateFnBegin,
-        kAddrRibbonSimulateFnEnd,
-        kSigRibbonSimulateUpdateAge,
-        sizeof(kSigRibbonSimulateUpdateAge),
-        [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
-            const float actualLifetime = ctx.xmm6.f32[0];
-            float scaledDt = 0.0f;
-            float timeScale = 1.0f;
-            if (actualLifetime > 1e-6f &&
-                TryReadRibbonSimTimingSeh(ctx.rdi, ctx.rbp, scaledDt, timeScale)) {
-                const float refDt = kReferenceTick30Hz * timeScale;
-                if (scaledDt > 1e-5f && scaledDt < refDt) {
-                    ctx.xmm6.f32[0] = actualLifetime + (refDt - scaledDt);
-                }
-            }
-        },
-        "EmitterInstance::simulate(ribbonLifetime30Hz)");
-
     // Clamp EfNormTime ([rbp+0x140] -> [rbp+0x1050]) without touching raw culling age in [rbp+0x800]/[r14+0x70].
     const bool simNormOk = TryAddPdataVerifiedRibbonMidHook(
         tx,
@@ -589,7 +591,8 @@ void ApplyEmitterRibbonPatches() {
         [](SafetyHookContext& ctx) {
             ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
             for (int i = 0; i < 4; ++i) {
-                ctx.xmm0.f32[i] = (std::clamp)(ctx.xmm0.f32[i], 0.0f, 1.0f);
+                const float v = ctx.xmm0.f32[i];
+                ctx.xmm0.f32[i] = std::isfinite(v) ? fb::clamp(v, 0.0f, 1.0f) : 1.0f;
             }
         },
         "EmitterInstance::simulate(ribbonEfNormTimeClamp)");
@@ -615,6 +618,32 @@ void ApplyEmitterRibbonPatches() {
         sizeof(kSigRibbonBuilder2NormTime),
         &ClampBuilderRibbonNormTime,
         "RibbonBuilder::variant2(EfNormTimeClamp)");
+
+    // Only extend ribbon UpdateAgeData lifetime when ALL THREE EfNormTime clamp hooks succeeded
+    // so normalized alpha never exceeds 1.0 during shader/ribbon builds.
+    const bool allNormOk = simNormOk && build1NormOk && build2NormOk;
+    const bool lifetimeOk = allNormOk && TryAddPdataVerifiedRibbonMidHook(
+        tx,
+        g_ribbonLifetimeMidHook,
+        kAddrRibbonSimulateUpdateAge,
+        kAddrRibbonSimulateFnBegin,
+        kAddrRibbonSimulateFnEnd,
+        kSigRibbonSimulateUpdateAge,
+        sizeof(kSigRibbonSimulateUpdateAge),
+        [](SafetyHookContext& ctx) {
+            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
+            const float actualLifetime = ctx.xmm6.f32[0];
+            float scaledDt = 0.0f;
+            float timeScale = 1.0f;
+            if (std::isfinite(actualLifetime) && actualLifetime > 1e-3f &&
+                TryReadRibbonSimTimingSeh(ctx.rdi, ctx.rbp, scaledDt, timeScale)) {
+                const float refDt = kReferenceTick30Hz * timeScale;
+                if (scaledDt > 1e-5f && scaledDt < refDt) {
+                    ctx.xmm6.f32[0] = actualLifetime + (refDt - scaledDt);
+                }
+            }
+        },
+        "EmitterInstance::simulate(ribbonLifetime30Hz)");
 
     bool turboFlagOk = false;
     if (ru::mem::IsMemoryReadable(kAddrTurboAccessoryFlagCheck, sizeof(kExpectedTurboAccessoryFlagBytes)) &&
@@ -703,11 +732,21 @@ void ShutdownWheelAndFxInterpolation() {
             "ClientFxComponent::componentFrameInterpolationUpdateRequired(revert)");
     }
 
-    g_spawnRibbonRateDistHook->reset();
-    g_ribbonLifetimeMidHook->reset();
-    g_ribbonSimNormTimeMidHook->reset();
-    g_ribbonBuild1NormTimeMidHook->reset();
-    g_ribbonBuild2NormTimeMidHook->reset();
+    if (*g_spawnRibbonRateDistHook) {
+        g_spawnRibbonRateDistHook->disable();
+    }
+    if (*g_ribbonLifetimeMidHook) {
+        g_ribbonLifetimeMidHook->disable();
+    }
+    if (*g_ribbonSimNormTimeMidHook) {
+        g_ribbonSimNormTimeMidHook->disable();
+    }
+    if (*g_ribbonBuild1NormTimeMidHook) {
+        g_ribbonBuild1NormTimeMidHook->disable();
+    }
+    if (*g_ribbonBuild2NormTimeMidHook) {
+        g_ribbonBuild2NormTimeMidHook->disable();
+    }
     if (g_turboAccessoryPatched.exchange(false, std::memory_order_acq_rel)) {
         ru::mem::PatchBytesVerified(
             kAddrTurboAccessoryFlagCheck,
@@ -717,7 +756,39 @@ void ShutdownWheelAndFxInterpolation() {
             "ClientFxComponent::TurboAccessoryFlagCheck(revert)");
     }
 
-    if (g_vehicleFxPatchesApplied.exchange(false, std::memory_order_acq_rel)) {
+    const bool hadVehicleFx = g_vehicleFxPatchesApplied.exchange(false, std::memory_order_acq_rel);
+    if (hadVehicleFx) {
+        if (*g_wheelGetStateMidHook) {
+            g_wheelGetStateMidHook->disable();
+        }
+        if (*g_wheelRotationMidHook) {
+            g_wheelRotationMidHook->disable();
+        }
+        if (*g_wheelContactPosMidHook) {
+            g_wheelContactPosMidHook->disable();
+        }
+        if (*g_lightBodyTransformMidHook) {
+            g_lightBodyTransformMidHook->disable();
+        }
+        if (*g_fxContactNormalMidHook) {
+            g_fxContactNormalMidHook->disable();
+        }
+        if (*g_fxContactPosMidHook) {
+            g_fxContactPosMidHook->disable();
+        }
+    }
+
+    ru::hooks::DrainActiveCalls(g_activeRibbonCalls, 200);
+    ru::hooks::DrainActiveCalls(g_activeLightCalls, 200);
+    ru::hooks::DrainActiveCalls(g_activeVehicleFxCalls, 200);
+
+    g_spawnRibbonRateDistHook->reset();
+    g_ribbonLifetimeMidHook->reset();
+    g_ribbonSimNormTimeMidHook->reset();
+    g_ribbonBuild1NormTimeMidHook->reset();
+    g_ribbonBuild2NormTimeMidHook->reset();
+
+    if (hadVehicleFx) {
         g_wheelGetStateMidHook->reset();
         g_wheelRotationMidHook->reset();
         g_wheelContactPosMidHook->reset();
@@ -734,9 +805,6 @@ void ShutdownWheelAndFxInterpolation() {
             sizeof(kExpectedContactCall),
             "WheelNFS::getFrameInterpolationState(restoreContactCall)");
     }
-
-    ru::hooks::DrainActiveCalls(g_activeRibbonCalls, 200);
-    ru::hooks::DrainActiveCalls(g_activeLightCalls, 200);
 }
 
 } // namespace ru::interp

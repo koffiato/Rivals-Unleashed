@@ -754,15 +754,15 @@ void RegisterActiveHeli(void* heli, void* proj) {
     ReleaseSRWLockExclusive(&g_heliLinkLock);
 
     if (proj) {
-        if (ProjectileInterpState* st = g_projectileStates->Find(proj)) {
-            if (st->linkedHeli != heli) {
-                st->linkedHeli            = heli;
-                st->spotInitialized       = false;
-                st->hasStagedSpot         = false;
-                st->groundWashInitialized = false;
-                st->hasStagedGroundWash   = false;
+        g_projectileStates->WithFoundMut(proj, [heli](ProjectileInterpState& st) {
+            if (st.linkedHeli != heli) {
+                st.linkedHeli            = heli;
+                st.spotInitialized       = false;
+                st.hasStagedSpot         = false;
+                st.groundWashInitialized = false;
+                st.hasStagedGroundWash   = false;
             }
-        }
+        });
     }
 }
 
@@ -785,15 +785,15 @@ void UnlinkHeli(void* heli) {
     ReleaseSRWLockExclusive(&g_heliLinkLock);
 
     if (oldProj) {
-        if (ProjectileInterpState* st = g_projectileStates->Find(oldProj)) {
-            if (st->linkedHeli == heli) {
-                st->linkedHeli            = nullptr;
-                st->spotInitialized       = false;
-                st->hasStagedSpot         = false;
-                st->groundWashInitialized = false;
-                st->hasStagedGroundWash   = false;
+        g_projectileStates->WithFoundMut(oldProj, [heli](ProjectileInterpState& st) {
+            if (st.linkedHeli == heli) {
+                st.linkedHeli            = nullptr;
+                st.spotInitialized       = false;
+                st.hasStagedSpot         = false;
+                st.groundWashInitialized = false;
+                st.hasStagedGroundWash   = false;
             }
-        }
+        });
     }
 }
 
@@ -898,24 +898,17 @@ inline void SetTransformNoNotify(void* self, const fb::LinearTransform& inTransf
 }
 
 inline void RestoreSimTransformIfApplied(void* proj) {
-    if (ProjectileInterpState* st = g_projectileStates->Find(proj)) {
-        if (st->hasSimTransform && st->visualApplied) {
-            SetTransformNoNotify(proj, st->currSimTransform);
-            st->visualApplied = false;
+    bool needRestore = false;
+    fb::LinearTransform restoreT(fb::LinearTransform::Identity);
+    g_projectileStates->WithFoundMut(proj, [&](ProjectileInterpState& st) {
+        if (st.hasSimTransform && st.visualApplied) {
+            restoreT = st.currSimTransform;
+            st.visualApplied = false;
+            needRestore = true;
         }
-    }
-}
-
-void RestoreSimTransformOnShutdownSeh(void* proj, const fb::LinearTransform& simTransform) noexcept {
-    const auto projAddr = reinterpret_cast<uintptr_t>(proj);
-    if (!IsValidUserPtr(projAddr)) {
-        return;
-    }
-    __try {
-        if (*reinterpret_cast<const uintptr_t*>(projAddr) == kVtableProjectileEntity) {
-            SetTransformNoNotify(proj, simTransform);
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    });
+    if (needRestore) {
+        SetTransformNoNotify(proj, restoreT);
     }
 }
 
@@ -937,7 +930,15 @@ void StageHeliSpotlightAndWash(
         return;
     }
 
-    ProjectileInterpState& st = g_projectileStates->GetOrCreate(proj);
+    auto stPtr = g_projectileStates->FindShared(proj);
+    if (!stPtr) {
+        g_projectileStates->WithOrCreateMut(proj, [](ProjectileInterpState&) {});
+        stPtr = g_projectileStates->FindShared(proj);
+        if (!stPtr) {
+            return;
+        }
+    }
+    ProjectileInterpState& st = *stPtr;
     if (st.linkedHeli != heli) {
         st.linkedHeli            = heli;
         st.spotInitialized       = false;
@@ -1164,7 +1165,15 @@ void __fastcall hkProjPostPhysicsUpdate(void* self, const fb::EntityUpdateInfo& 
         return;
     }
 
-    ProjectileInterpState& st = g_projectileStates->GetOrCreate(self);
+    auto stPtr = g_projectileStates->FindShared(self);
+    if (!stPtr) {
+        g_projectileStates->WithOrCreateMut(self, [](ProjectileInterpState&) {});
+        stPtr = g_projectileStates->FindShared(self);
+        if (!stPtr) {
+            return;
+        }
+    }
+    ProjectileInterpState& st = *stPtr;
     if (!st.hasSimTransform) {
         TrackActiveProjectile(self);
     }
@@ -1189,6 +1198,9 @@ void __fastcall hkProjPostPhysicsUpdate(void* self, const fb::EntityUpdateInfo& 
         st.currPos  = newPos;
         st.currRot  = newRot;
         st.lastTick = info.currentTick;
+    } else {
+        st.currPos = newPos;
+        st.currRot = newRot;
     }
 
     // Commit mount-offset-exact spotlight gimbal & ground rotor-wash samples staged by either
@@ -1222,8 +1234,8 @@ void __fastcall hkProjOnFrameInterpolationUpdate(void* self, const fb::EntityUpd
         return;
     }
 
-    ProjectileInterpState* st = g_projectileStates->Find(self);
-    if (st == nullptr || !st->initialized) {
+    auto stPtr = g_projectileStates->FindShared(self);
+    if (!stPtr || !stPtr->initialized) {
         fb::LinearTransform simT(fb::LinearTransform::Identity);
         QuerySpatialTransform(self, simT);
         if (!IsFiniteLinearTransform(simT)) {
@@ -1234,23 +1246,28 @@ void __fastcall hkProjOnFrameInterpolationUpdate(void* self, const fb::EntityUpd
             return;
         }
 
-        ProjectileInterpState& seeded = g_projectileStates->GetOrCreate(self);
-        if (!seeded.hasSimTransform) {
+        bool trackNew = false;
+        g_projectileStates->WithOrCreateMut(self, [&](ProjectileInterpState& seeded) {
+            if (!seeded.hasSimTransform) {
+                trackNew = true;
+            }
+            seeded.currSimTransform = simT;
+            seeded.hasSimTransform  = true;
+            seeded.visualApplied    = false;
+            seeded.prevPos          = simT.trans;
+            seeded.currPos          = simT.trans;
+            seeded.prevRot          = seedRot;
+            seeded.currRot          = seedRot;
+            seeded.lastTick         = info.currentTick;
+            seeded.initialized      = true;
+        });
+        if (trackNew) {
             TrackActiveProjectile(self);
         }
-        seeded.currSimTransform = simT;
-        seeded.hasSimTransform  = true;
-        seeded.visualApplied    = false;
-        seeded.prevPos          = simT.trans;
-        seeded.currPos          = simT.trans;
-        seeded.prevRot          = seedRot;
-        seeded.currRot          = seedRot;
-        seeded.lastTick         = info.currentTick;
-        seeded.initialized      = true;
         return;
     }
 
-    ApplyProjectileVisualInterpolation(self, *st, info.interpolationFactor);
+    ApplyProjectileVisualInterpolation(self, *stPtr, info.interpolationFactor);
 }
 
 // ============================================================================
@@ -1486,13 +1503,20 @@ void ApplyHelicopterInterpolation() {
     // 1. Install SafetyHookInline detour on ClientAttackHeliEntity::update (Pass 0 PreSim @ 0x14088D260)
     auto hookRes = SafetyHookInline::create(
         reinterpret_cast<void*>(kAddrHeliUpdate),
-        reinterpret_cast<void*>(&hkHeliUpdate));
+        reinterpret_cast<void*>(&hkHeliUpdate),
+        SafetyHookInline::StartDisabled);
     if (!hookRes) {
         g_installed.store(false, std::memory_order_release);
         ru::log::Error("HelicopterInterpolation: SafetyHookInline(ClientAttackHeliEntity::update) failed.");
         return;
     }
     g_heliUpdateHook = std::move(*hookRes);
+    if (!g_heliUpdateHook->enable()) {
+        g_heliUpdateHook->reset();
+        g_installed.store(false, std::memory_order_release);
+        ru::log::Error("HelicopterInterpolation: enable(ClientAttackHeliEntity::update) failed.");
+        return;
+    }
 
     // 2. Atomically patch primary & secondary MI vtable slots on ClientVehicleWeaponProjectileEntity
     //    and ClientAttackHeliEntity with rollback on any failure.
@@ -1562,8 +1586,11 @@ void ApplyHelicopterInterpolation() {
                 ru::mem::PatchVtableSlot(specs[i].slotAddr, *specs[i].origOut, nullptr);
             }
             g_patchedVtableSlotCount = 0;
-            g_heliUpdateHook->reset();
+            if (*g_heliUpdateHook) {
+                g_heliUpdateHook->disable();
+            }
             (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
+            g_heliUpdateHook->reset();
             g_installed.store(false, std::memory_order_release);
             return;
         }
@@ -1596,7 +1623,7 @@ void ShutdownHelicopterInterpolation() {
         return;
     }
 
-    // Restore all patched .rdata vtable slots in reverse order before DLL unload.
+    // Restore all patched .rdata vtable slots in reverse order and disable inline hook first.
     for (size_t i = g_patchedVtableSlotCount; i > 0u; --i) {
         const PatchedVtableSlot& entry = g_patchedVtableSlots[i - 1u];
         if (entry.slotAddr != 0ULL && entry.origFunc != nullptr) {
@@ -1606,29 +1633,25 @@ void ShutdownHelicopterInterpolation() {
     }
     g_patchedVtableSlotCount = 0;
 
-    g_heliUpdateHook->reset();
-    if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+    if (*g_heliUpdateHook) {
+        g_heliUpdateHook->disable();
+    }
+    const bool drained = ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
+    if (!drained) {
         ru::log::Warn("HelicopterInterpolation: %u hook call(s) active at shutdown.",
                       g_activeHookCalls.load(std::memory_order_acquire));
     }
+    g_heliUpdateHook->reset();
 
-    std::vector<void*> projectilesToRestore;
     AcquireSRWLockExclusive(&g_heliLinkLock);
-    projectilesToRestore.swap(*g_activeProjectiles);
+    g_activeProjectiles->clear();
     g_activeHelis->clear();
     g_heliLinks->clear();
     ReleaseSRWLockExclusive(&g_heliLinkLock);
 
-    for (void* proj : projectilesToRestore) {
-        if (ProjectileInterpState* st = g_projectileStates->Find(proj)) {
-            if (st->hasSimTransform && st->visualApplied) {
-                RestoreSimTransformOnShutdownSeh(proj, st->currSimTransform);
-                st->visualApplied = false;
-            }
-        }
+    if (drained) {
+        g_projectileStates->Clear();
     }
-
-    g_projectileStates->Clear();
 }
 
 } // namespace ru::interp

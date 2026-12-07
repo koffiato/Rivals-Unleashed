@@ -120,10 +120,19 @@ using FrameInterpFn = void(__fastcall*)(
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline> g_ctorHook{};
-OnDeinitFn     g_origOnDeinit     = nullptr;
-DeletingDtorFn g_origDeletingDtor = nullptr;
+std::atomic<OnDeinitFn>          g_origOnDeinit{nullptr};
+std::atomic<DeletingDtorFn>      g_origDeletingDtor{nullptr};
 ru::NoDestruct<SafetyHookInline> g_postPhysicsHook{};
 ru::NoDestruct<SafetyHookInline> g_frameInterpHook{};
+
+inline bool IsFiniteVec3(const fb::Vec3& v) noexcept {
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+inline bool IsFiniteQuat(const fb::Quat& q) noexcept {
+    return std::isfinite(q.vec.x) && std::isfinite(q.vec.y) &&
+           std::isfinite(q.vec.z) && std::isfinite(q.vec.w);
+}
 
 ru::NoDestruct<ru::SideTable<ClientRaceVehicleComponentLayout, VehicleExtraState>> g_vehicleExtra{};
 static_assert(std::is_trivially_destructible_v<decltype(g_vehicleExtra)>);
@@ -154,6 +163,9 @@ void ApplyVehicleComponentInterpolation(
     ClientRaceVehicleComponentLayout* self,
     float rawFactor,
     bool forceWrite) {
+    if (!std::isfinite(rawFactor)) {
+        return;
+    }
     const float t = fb::clamp(rawFactor, 0.0f, 1.0f);
 
     const fb::Vec interpChassisPos = fb::VecLerp(
@@ -221,7 +233,7 @@ ClientRaceVehicleComponentLayout* __fastcall hkCtor(
     auto createOverrideFloat     = reinterpret_cast<CreateOverrideFloatFn>(0x140816310);
 
     ClientRaceVehicleComponentLayout* ret = *g_ctorHook
-        ? g_ctorHook->original<CtorFn>()(self, creationInfo, componentData)
+        ? g_ctorHook->call<ClientRaceVehicleComponentLayout*>(self, creationInfo, componentData)
         : nullptr;
 
     self->m_vehicleTransformHistory     = TransformHistory{};
@@ -260,28 +272,30 @@ ClientRaceVehicleComponentLayout* __fastcall hkCtor(
         }
     }
 
-    VehicleExtraState& extra = g_vehicleExtra->GetOrCreate(self);
-    extra.hasValidHistory.store(false, std::memory_order_release);
+    g_vehicleExtra->WithOrCreateMut(self, [](VehicleExtraState& extra) {
+        extra.hasValidHistory.store(false, std::memory_order_release);
+    });
 
     return ret;
 }
 
 void __fastcall hkOnDeinit(ClientRaceVehicleComponentLayout* self) {
-    if (VehicleExtraState* extra = g_vehicleExtra->Find(self)) {
-        extra->hasValidHistory.store(false, std::memory_order_release);
-    }
-    if (g_origOnDeinit != nullptr) {
-        g_origOnDeinit(self);
+    g_vehicleExtra->WithFoundMut(self, [](VehicleExtraState& extra) {
+        extra.hasValidHistory.store(false, std::memory_order_release);
+    });
+    if (const OnDeinitFn orig = g_origOnDeinit.load(std::memory_order_acquire)) {
+        orig(self);
     }
 }
 
 void* __fastcall hkDeletingDtor(
     ClientRaceVehicleComponentLayout* self,
     uintptr_t flags) {
-    if (VehicleExtraState* extra = g_vehicleExtra->Find(self)) {
-        extra->hasValidHistory.store(false, std::memory_order_release);
-    }
-    void* ret = (g_origDeletingDtor != nullptr) ? g_origDeletingDtor(self, flags) : nullptr;
+    g_vehicleExtra->WithFoundMut(self, [](VehicleExtraState& extra) {
+        extra.hasValidHistory.store(false, std::memory_order_release);
+    });
+    const DeletingDtorFn orig = g_origDeletingDtor.load(std::memory_order_acquire);
+    void* ret = (orig != nullptr) ? orig(self, flags) : nullptr;
     g_vehicleExtra->Erase(self);
     return ret;
 }
@@ -293,10 +307,11 @@ void* __fastcall hkSubDeletingDtor(void* subSelf, uintptr_t flags) {
     }
     auto* primarySelf = reinterpret_cast<ClientRaceVehicleComponentLayout*>(
         reinterpret_cast<uintptr_t>(subSelf) - SubOffset);
-    if (VehicleExtraState* extra = g_vehicleExtra->Find(primarySelf)) {
-        extra->hasValidHistory.store(false, std::memory_order_release);
-    }
-    void* ret = (g_origDeletingDtor != nullptr) ? g_origDeletingDtor(primarySelf, flags) : nullptr;
+    g_vehicleExtra->WithFoundMut(primarySelf, [](VehicleExtraState& extra) {
+        extra.hasValidHistory.store(false, std::memory_order_release);
+    });
+    const DeletingDtorFn orig = g_origDeletingDtor.load(std::memory_order_acquire);
+    void* ret = (orig != nullptr) ? orig(primarySelf, flags) : nullptr;
     g_vehicleExtra->Erase(primarySelf);
     return ret;
 }
@@ -306,10 +321,8 @@ void __fastcall hkOnPostPhysicsUpdateSync(
     const fb::EntityUpdateInfo& updateInfo) {
     ru::engine::NotifyGameplaySimTick();
     if (*g_postPhysicsHook) {
-        g_postPhysicsHook->original<PostPhysicsFn>()(self, updateInfo);
+        g_postPhysicsHook->call<void>(self, updateInfo);
     }
-
-    VehicleExtraState& extra = g_vehicleExtra->GetOrCreate(self);
 
     const fb::Vec3 newChassisPos = self->m_raceVehicleTransformCache.trans;
     const fb::Quat newChassisRot(self->m_raceVehicleTransformCache);
@@ -320,38 +333,46 @@ void __fastcall hkOnPostPhysicsUpdateSync(
 
     const float newRpm = (self->m_vehiclePhysics != nullptr) ? self->m_vehiclePhysics->rpm() : 0.0f;
 
-    const bool snapNow = !extra.hasValidHistory.load(std::memory_order_acquire) ||
-                         (newChassisPos.distanceSq(self->m_vehicleTransformHistory.m_currentPosition) >
-                          kTeleportDistanceSqThreshold);
-
-    if (snapNow) {
-        self->m_vehicleTransformHistory.m_prevPosition       = newChassisPos;
-        self->m_vehicleTransformHistory.m_currentPosition    = newChassisPos;
-        self->m_vehicleTransformHistory.m_prevOrientation    = newChassisRot;
-        self->m_vehicleTransformHistory.m_currentOrientation = newChassisRot;
-
-        self->m_vehicleBodyTransformHistory.m_prevPosition       = newBodyPos;
-        self->m_vehicleBodyTransformHistory.m_currentPosition    = newBodyPos;
-        self->m_vehicleBodyTransformHistory.m_prevOrientation    = newBodyRot;
-        self->m_vehicleBodyTransformHistory.m_currentOrientation = newBodyRot;
-
-        self->m_prevRpm    = newRpm;
-        self->m_currentRpm = newRpm;
-        extra.hasValidHistory.store(true, std::memory_order_release);
-    } else {
-        self->m_vehicleTransformHistory.m_prevPosition       = self->m_vehicleTransformHistory.m_currentPosition;
-        self->m_vehicleTransformHistory.m_currentPosition    = newChassisPos;
-        self->m_vehicleTransformHistory.m_prevOrientation    = self->m_vehicleTransformHistory.m_currentOrientation;
-        self->m_vehicleTransformHistory.m_currentOrientation = newChassisRot;
-
-        self->m_vehicleBodyTransformHistory.m_prevPosition       = self->m_vehicleBodyTransformHistory.m_currentPosition;
-        self->m_vehicleBodyTransformHistory.m_currentPosition    = newBodyPos;
-        self->m_vehicleBodyTransformHistory.m_prevOrientation    = self->m_vehicleBodyTransformHistory.m_currentOrientation;
-        self->m_vehicleBodyTransformHistory.m_currentOrientation = newBodyRot;
-
-        self->m_prevRpm    = self->m_currentRpm;
-        self->m_currentRpm = newRpm;
+    if (!IsFiniteVec3(newChassisPos) || !IsFiniteQuat(newChassisRot) ||
+        !IsFiniteVec3(newBodyPos) || !IsFiniteQuat(newBodyRot) || !std::isfinite(newRpm)) {
+        return;
     }
+
+    bool snapNow = false;
+    g_vehicleExtra->WithOrCreateMut(self, [&](VehicleExtraState& extra) {
+        snapNow = !extra.hasValidHistory.load(std::memory_order_acquire) ||
+                  (newChassisPos.distanceSq(self->m_vehicleTransformHistory.m_currentPosition) >
+                   kTeleportDistanceSqThreshold);
+
+        if (snapNow) {
+            self->m_vehicleTransformHistory.m_prevPosition       = newChassisPos;
+            self->m_vehicleTransformHistory.m_currentPosition    = newChassisPos;
+            self->m_vehicleTransformHistory.m_prevOrientation    = newChassisRot;
+            self->m_vehicleTransformHistory.m_currentOrientation = newChassisRot;
+
+            self->m_vehicleBodyTransformHistory.m_prevPosition       = newBodyPos;
+            self->m_vehicleBodyTransformHistory.m_currentPosition    = newBodyPos;
+            self->m_vehicleBodyTransformHistory.m_prevOrientation    = newBodyRot;
+            self->m_vehicleBodyTransformHistory.m_currentOrientation = newBodyRot;
+
+            self->m_prevRpm    = newRpm;
+            self->m_currentRpm = newRpm;
+            extra.hasValidHistory.store(true, std::memory_order_release);
+        } else {
+            self->m_vehicleTransformHistory.m_prevPosition       = self->m_vehicleTransformHistory.m_currentPosition;
+            self->m_vehicleTransformHistory.m_currentPosition    = newChassisPos;
+            self->m_vehicleTransformHistory.m_prevOrientation    = self->m_vehicleTransformHistory.m_currentOrientation;
+            self->m_vehicleTransformHistory.m_currentOrientation = newChassisRot;
+
+            self->m_vehicleBodyTransformHistory.m_prevPosition       = self->m_vehicleBodyTransformHistory.m_currentPosition;
+            self->m_vehicleBodyTransformHistory.m_currentPosition    = newBodyPos;
+            self->m_vehicleBodyTransformHistory.m_prevOrientation    = self->m_vehicleBodyTransformHistory.m_currentOrientation;
+            self->m_vehicleBodyTransformHistory.m_currentOrientation = newBodyRot;
+
+            self->m_prevRpm    = self->m_currentRpm;
+            self->m_currentRpm = newRpm;
+        }
+    });
 
     ApplyVehicleComponentInterpolation(self, updateInfo.interpolationFactor, snapNow);
 }
@@ -362,11 +383,14 @@ void __fastcall hkOnFrameInterpolationUpdate(
     RecordRenderFrameDeltaOncePerFrame(updateInfo.deltaTime);
 
     if (*g_frameInterpHook) {
-        g_frameInterpHook->original<FrameInterpFn>()(self, updateInfo);
+        g_frameInterpHook->call<void>(self, updateInfo);
     }
 
-    const VehicleExtraState* extra = g_vehicleExtra->Find(self);
-    if (extra != nullptr && extra->hasValidHistory.load(std::memory_order_acquire)) {
+    bool hasValid = false;
+    (void)g_vehicleExtra->WithFoundConst(self, [&](const VehicleExtraState& extra) {
+        hasValid = extra.hasValidHistory.load(std::memory_order_acquire);
+    });
+    if (hasValid) {
         ApplyVehicleComponentInterpolation(self, updateInfo.interpolationFactor, false);
     }
 }
@@ -380,13 +404,16 @@ bool IsVehicleInterpolationActive() {
 bool TryGetVehicleInterpolatedBodyTransform(
     const void* clientRaceVehicleComponent,
     fb::LinearTransform& outTransform) {
-    if (clientRaceVehicleComponent == nullptr || !g_vehicleInterpActive.load(std::memory_order_relaxed)) {
+    if (clientRaceVehicleComponent == nullptr || !g_vehicleInterpActive.load(std::memory_order_acquire)) {
         return false;
     }
 
     const auto* comp = static_cast<const ClientRaceVehicleComponentLayout*>(clientRaceVehicleComponent);
-    const VehicleExtraState* extra = g_vehicleExtra->Find(comp);
-    if (extra != nullptr && extra->hasValidHistory.load(std::memory_order_acquire)) {
+    bool hasValid = false;
+    (void)g_vehicleExtra->WithFoundConst(comp, [&](const VehicleExtraState& extra) {
+        hasValid = extra.hasValidHistory.load(std::memory_order_acquire);
+    });
+    if (hasValid) {
         outTransform = comp->m_interpolatedBodyTransform;
     } else {
         outTransform = comp->m_raceVehicleBodyTransform.get();
@@ -495,35 +522,24 @@ void ApplyVehicleInterpolation() {
         *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotDtor) == kExpectedVehicleDtor &&
         *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotSub70) == kExpectedVehicleSub70 &&
         *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotSub2F0) == kExpectedVehicleSub2F0) {
-        g_origOnDeinit     = reinterpret_cast<OnDeinitFn>(kExpectedVehicleOnDeinit);
-        g_origDeletingDtor = reinterpret_cast<DeletingDtorFn>(kExpectedVehicleDtor);
-        const bool p1 = ru::mem::PatchVtableSlot(
-            kAddrVehicleSlotOnDeinit,
-            reinterpret_cast<void*>(&hkOnDeinit),
-            reinterpret_cast<void**>(&g_origOnDeinit));
-        const bool p2 = p1 && ru::mem::PatchVtableSlot(
-            kAddrVehicleSlotDtor,
-            reinterpret_cast<void*>(&hkDeletingDtor),
-            reinterpret_cast<void**>(&g_origDeletingDtor));
-        const bool p3 = p2 && ru::mem::PatchVtableSlot(
-            kAddrVehicleSlotSub70,
-            reinterpret_cast<void*>(&hkSubDeletingDtor<0x70>),
-            nullptr);
-        const bool p4 = p3 && ru::mem::PatchVtableSlot(
-            kAddrVehicleSlotSub2F0,
-            reinterpret_cast<void*>(&hkSubDeletingDtor<0x2F0>),
-            nullptr);
-        if (!p1 || !p2 || !p3 || !p4) {
-            if (p3) {
-                ru::mem::PatchVtableSlot(kAddrVehicleSlotSub70, reinterpret_cast<void*>(kExpectedVehicleSub70), nullptr);
-            }
-            if (p2) {
-                ru::mem::PatchVtableSlot(kAddrVehicleSlotDtor, reinterpret_cast<void*>(kExpectedVehicleDtor), nullptr);
-            }
-            if (p1) {
-                ru::mem::PatchVtableSlot(kAddrVehicleSlotOnDeinit, reinterpret_cast<void*>(kExpectedVehicleOnDeinit), nullptr);
-            }
+        void* origDeinit = reinterpret_cast<void*>(kExpectedVehicleOnDeinit);
+        void* origDtor   = reinterpret_cast<void*>(kExpectedVehicleDtor);
+        g_origOnDeinit.store(reinterpret_cast<OnDeinitFn>(origDeinit), std::memory_order_release);
+        g_origDeletingDtor.store(reinterpret_cast<DeletingDtorFn>(origDtor), std::memory_order_release);
+
+        ru::hooks::HookTransaction vtTx;
+        if (!vtTx.AddVtablePatch(kAddrVehicleSlotOnDeinit, reinterpret_cast<void*>(&hkOnDeinit), &origDeinit, "ClientRaceVehicleComponent::onDeinit") ||
+            !vtTx.AddVtablePatch(kAddrVehicleSlotDtor, reinterpret_cast<void*>(&hkDeletingDtor), &origDtor, "ClientRaceVehicleComponent::dtor") ||
+            !vtTx.AddVtablePatch(kAddrVehicleSlotSub70, reinterpret_cast<void*>(&hkSubDeletingDtor<0x70>), nullptr, "ClientRaceVehicleComponent::sub70_dtor") ||
+            !vtTx.AddVtablePatch(kAddrVehicleSlotSub2F0, reinterpret_cast<void*>(&hkSubDeletingDtor<0x2F0>), nullptr, "ClientRaceVehicleComponent::sub2F0_dtor")) {
+            vtTx.Rollback();
+            g_origOnDeinit.store(nullptr, std::memory_order_release);
+            g_origDeletingDtor.store(nullptr, std::memory_order_release);
             ru::log::Warn("VehicleInterpolation: partial vtable slot patch failure; rolled back slots.");
+        } else {
+            vtTx.Commit();
+            g_origOnDeinit.store(reinterpret_cast<OnDeinitFn>(origDeinit), std::memory_order_release);
+            g_origDeletingDtor.store(reinterpret_cast<DeletingDtorFn>(origDtor), std::memory_order_release);
         }
     } else {
         ru::log::Warn("VehicleInterpolation: ClientRaceVehicleComponent primary/MI vtable slots did not match expected values.");
