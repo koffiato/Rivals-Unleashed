@@ -2,6 +2,7 @@
 #include "ui/SettingsMenuInternal.h"
 
 #include "core/Config.h"
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -26,12 +27,62 @@
 namespace ru::ui::detail {
 namespace {
 
-SRWLOCK g_patchLock = SRWLOCK_INIT;
+INIT_ONCE g_blueprintCsOnce = INIT_ONCE_STATIC_INIT;
+CRITICAL_SECTION g_blueprintCs{};
+
+BOOL CALLBACK InitBlueprintCsCallback(PINIT_ONCE, PVOID, PVOID*) noexcept {
+    InitializeCriticalSectionAndSpinCount(&g_blueprintCs, 4000u);
+    return TRUE;
+}
+
+class ScopedBlueprintCs {
+public:
+    ScopedBlueprintCs() noexcept {
+        (void)InitOnceExecuteOnce(&g_blueprintCsOnce, &InitBlueprintCsCallback, nullptr, nullptr);
+        EnterCriticalSection(&g_blueprintCs);
+    }
+    ~ScopedBlueprintCs() noexcept {
+        LeaveCriticalSection(&g_blueprintCs);
+    }
+    ScopedBlueprintCs(const ScopedBlueprintCs&) = delete;
+    ScopedBlueprintCs& operator=(const ScopedBlueprintCs&) = delete;
+};
+
 ru::NoDestruct<std::unordered_map<uintptr_t, uintptr_t>> g_patchedBlueprints{};
 static_assert(std::is_trivially_destructible_v<decltype(g_patchedBlueprints)>);
 std::atomic<void*> g_cachedGettingStartedBp{nullptr};
 alignas(16) uint8_t g_templateListIfaceBytes[0x38]{};
 std::atomic<bool> g_hasTemplateListIfaceSnapshot{false};
+
+bool IsValidDataContainerSeh(const void* ptr) noexcept {
+    const auto addr = reinterpret_cast<uintptr_t>(ptr);
+    if (!IsPlausibleAddr(addr)) {
+        return false;
+    }
+    __try {
+        const uintptr_t vft = *reinterpret_cast<const uintptr_t*>(addr);
+        return mem::IsRangeWithin(vft, sizeof(uintptr_t), kRdataStart, kRdataEnd);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void* CloneDataContainerSeh(const void* src, size_t byteSize) noexcept {
+    if (!src || byteSize < 0x10u || !IsValidDataContainerSeh(src)) {
+        return nullptr;
+    }
+    void* dst = AllocPermanentAligned(byteSize, 16);
+    if (!dst) {
+        return nullptr;
+    }
+    __try {
+        std::memcpy(dst, src, byteSize);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+    PinDataContainerRefCount(dst);
+    return dst;
+}
 
 struct DisplayScrollTemplate {
     const void* subMenuObj  = nullptr;
@@ -672,26 +723,73 @@ void CaptureDisplayScrollTemplate(
         return isScrollNode(p) || p == subDc || (seqEntityData != nullptr && p == seqEntityData);
     };
 
+    auto* const clonedVec    = static_cast<const fb::DataContainer*>(CloneDataContainerSeh(vecBuilder, 0x30));
+    auto* const clonedMath   = static_cast<fb::DataContainer*>(CloneDataContainerSeh(mathOp, 0x28));
+    auto* const clonedCast   = static_cast<const fb::DataContainer*>(CloneDataContainerSeh(propCast, 0x38));
+    auto* const clonedLogic  = logicRef    ? static_cast<const fb::DataContainer*>(CloneDataContainerSeh(logicRef, 0x90))     : nullptr;
+    auto* const clonedFloatA = floatA      ? static_cast<const fb::DataContainer*>(CloneDataContainerSeh(floatA, 0x28))       : nullptr;
+    auto* const clonedFloatB = floatB      ? static_cast<const fb::DataContainer*>(CloneDataContainerSeh(floatB, 0x28))       : nullptr;
+    auto* const clonedNotTop = notTop      ? static_cast<const fb::DataContainer*>(CloneDataContainerSeh(notTop, 0x20))       : nullptr;
+    auto* const clonedNotBot = notBot      ? static_cast<const fb::DataContainer*>(CloneDataContainerSeh(notBot, 0x20))       : nullptr;
+    auto* const clonedTopArr = topArrow    ? static_cast<const fb::DataContainer*>(CloneDataContainerSeh(topArrow, 0x110))    : nullptr;
+    auto* const clonedBotArr = bottomArrow ? static_cast<const fb::DataContainer*>(CloneDataContainerSeh(bottomArrow, 0x110)) : nullptr;
+    if (!clonedVec || !clonedMath || !clonedCast) {
+        return;
+    }
+
+    // Deep-copy MathOpEntityData::Operators (+0x20) into permanent memory so clonedMath never
+    // aliases DisplayWidget's EBX array across compartment unloads.
+    {
+        const int32_t* ops = nullptr;
+        const size_t opCount = ReadFbArraySpan<int32_t>(reinterpret_cast<uintptr_t>(mathOp) + 0x20, ops);
+        if (opCount > 0 && ops) {
+            WriteFieldSafe<int32_t*>(reinterpret_cast<uintptr_t>(clonedMath) + 0x20, AllocFbArray(ops, opCount));
+        } else {
+            WriteFieldSafe<void*>(reinterpret_cast<uintptr_t>(clonedMath) + 0x20, GetEmptyFbArray());
+        }
+    }
+
+    auto remapCapturedPtr = [&](fb::DataContainer* p) noexcept -> fb::DataContainer* {
+        if (!p) {
+            return nullptr;
+        }
+        if (p == vecBuilder)  return const_cast<fb::DataContainer*>(clonedVec);
+        if (p == mathOp)      return clonedMath;
+        if (p == propCast)    return const_cast<fb::DataContainer*>(clonedCast);
+        if (p == logicRef)    return const_cast<fb::DataContainer*>(clonedLogic);
+        if (p == floatA)      return const_cast<fb::DataContainer*>(clonedFloatA);
+        if (p == floatB)      return const_cast<fb::DataContainer*>(clonedFloatB);
+        if (p == notTop)      return const_cast<fb::DataContainer*>(clonedNotTop);
+        if (p == notBot)      return const_cast<fb::DataContainer*>(clonedNotBot);
+        if (p == topArrow)    return const_cast<fb::DataContainer*>(clonedTopArr);
+        if (p == bottomArrow) return const_cast<fb::DataContainer*>(clonedBotArr);
+        return p;
+    };
+
     AcquireSRWLockExclusive(&g_scrollTemplateLock);
     DisplayScrollTemplate& tmpl = *g_displayScrollTemplate.get();
     tmpl.subMenuObj  = subDc;
     tmpl.seqEntity   = seqEntityData;
-    tmpl.vecBuilder  = vecBuilder;
-    tmpl.mathOp      = mathOp;
-    tmpl.propCast    = propCast;
-    tmpl.logicRef    = logicRef;
-    tmpl.floatA      = floatA;
-    tmpl.floatB      = floatB;
-    tmpl.notTop      = notTop;
-    tmpl.notBot      = notBot;
-    tmpl.topArrow    = topArrow;
-    tmpl.bottomArrow = bottomArrow;
+    tmpl.vecBuilder  = clonedVec;
+    tmpl.mathOp      = clonedMath;
+    tmpl.propCast    = clonedCast;
+    tmpl.logicRef    = clonedLogic;
+    tmpl.floatA      = clonedFloatA;
+    tmpl.floatB      = clonedFloatB;
+    tmpl.notTop      = clonedNotTop;
+    tmpl.notBot      = clonedNotBot;
+    tmpl.topArrow    = clonedTopArr;
+    tmpl.bottomArrow = clonedBotArr;
 
     tmpl.textureMappings.clear();
     void* const* texMaps = nullptr;
     const size_t texMapCount = ReadFbArraySpan<void*>(subMenuObj + 0x28, texMaps);
     if (texMapCount > 0 && texMaps) {
-        tmpl.textureMappings.assign(texMaps, texMaps + texMapCount);
+        for (size_t i = 0; i < texMapCount; ++i) {
+            if (IsValidDataContainerSeh(texMaps[i])) {
+                tmpl.textureMappings.push_back(texMaps[i]);
+            }
+        }
     }
 
     tmpl.scrollProps.clear();
@@ -702,7 +800,12 @@ void CaptureDisplayScrollTemplate(
         }
         if ((isScrollNode(pc.source) || isScrollNode(pc.target)) &&
             isKnownEndpoint(pc.source) && isKnownEndpoint(pc.target)) {
-            tmpl.scrollProps.push_back(pc);
+            fb::PropertyConnection remapped = pc;
+            remapped.source = remapCapturedPtr(pc.source);
+            remapped.target = remapCapturedPtr(pc.target);
+            if (remapped.source && remapped.target) {
+                tmpl.scrollProps.push_back(remapped);
+            }
         }
     }
 
@@ -711,7 +814,12 @@ void CaptureDisplayScrollTemplate(
         const auto& ec = origEvents[i];
         if ((isScrollNode(ec.source) || isScrollNode(ec.target)) &&
             isKnownEndpoint(ec.source) && isKnownEndpoint(ec.target)) {
-            tmpl.scrollEvents.push_back(ec);
+            EventConnection remapped = ec;
+            remapped.source = remapCapturedPtr(ec.source);
+            remapped.target = remapCapturedPtr(ec.target);
+            if (remapped.source && remapped.target) {
+                tmpl.scrollEvents.push_back(remapped);
+            }
         }
     }
 
@@ -720,7 +828,12 @@ void CaptureDisplayScrollTemplate(
         const auto& lc = origLinks[i];
         if ((isScrollNode(lc.source) || isScrollNode(lc.target)) &&
             isKnownEndpoint(lc.source) && isKnownEndpoint(lc.target)) {
-            tmpl.scrollLinks.push_back(lc);
+            fb::LinkConnection remapped = lc;
+            remapped.source = remapCapturedPtr(lc.source);
+            remapped.target = remapCapturedPtr(lc.target);
+            if (remapped.source && remapped.target) {
+                tmpl.scrollLinks.push_back(remapped);
+            }
         }
     }
     ReleaseSRWLockExclusive(&g_scrollTemplateLock);
@@ -744,16 +857,16 @@ void SynthesizeGameplayScrollSchematic(
     AcquireSRWLockShared(&g_scrollTemplateLock);
     const DisplayScrollTemplate& tmpl = *g_displayScrollTemplate.get();
 
-    void* const gpVec    = CloneDataContainer(tmpl.vecBuilder, 0x30);
-    void* const gpMath   = CloneDataContainer(tmpl.mathOp, 0x28);
-    void* const gpCast   = CloneDataContainer(tmpl.propCast, 0x38);
-    void* const gpLogic  = tmpl.logicRef    ? CloneDataContainer(tmpl.logicRef, 0x90)    : nullptr;
-    void* const gpFloatA = tmpl.floatA      ? CloneDataContainer(tmpl.floatA, 0x28)      : nullptr;
-    void* const gpFloatB = tmpl.floatB      ? CloneDataContainer(tmpl.floatB, 0x28)      : nullptr;
-    void* const gpNotTop = tmpl.notTop      ? CloneDataContainer(tmpl.notTop, 0x20)      : nullptr;
-    void* const gpNotBot = tmpl.notBot      ? CloneDataContainer(tmpl.notBot, 0x20)      : nullptr;
-    void* const gpTopArr = tmpl.topArrow    ? CloneDataContainer(tmpl.topArrow, 0x110)   : nullptr;
-    void* const gpBotArr = tmpl.bottomArrow ? CloneDataContainer(tmpl.bottomArrow, 0x110): nullptr;
+    void* const gpVec    = CloneDataContainerSeh(tmpl.vecBuilder, 0x30);
+    void* const gpMath   = CloneDataContainerSeh(tmpl.mathOp, 0x28);
+    void* const gpCast   = CloneDataContainerSeh(tmpl.propCast, 0x38);
+    void* const gpLogic  = IsValidDataContainerSeh(tmpl.logicRef) ? CloneDataContainerSeh(tmpl.logicRef, 0x90) : nullptr;
+    void* const gpFloatA = tmpl.floatA      ? CloneDataContainerSeh(tmpl.floatA, 0x28)      : nullptr;
+    void* const gpFloatB = tmpl.floatB      ? CloneDataContainerSeh(tmpl.floatB, 0x28)      : nullptr;
+    void* const gpNotTop = tmpl.notTop      ? CloneDataContainerSeh(tmpl.notTop, 0x20)      : nullptr;
+    void* const gpNotBot = tmpl.notBot      ? CloneDataContainerSeh(tmpl.notBot, 0x20)      : nullptr;
+    void* const gpTopArr = tmpl.topArrow    ? CloneDataContainerSeh(tmpl.topArrow, 0x110)   : nullptr;
+    void* const gpBotArr = tmpl.bottomArrow ? CloneDataContainerSeh(tmpl.bottomArrow, 0x110): nullptr;
 
     if (!gpVec || !gpMath || !gpCast) {
         ReleaseSRWLockShared(&g_scrollTemplateLock);
@@ -812,7 +925,8 @@ void SynthesizeGameplayScrollSchematic(
             mergedTex.assign(existingTex, existingTex + existingCount);
         }
         for (void* tm : tmpl.textureMappings) {
-            if (tm && std::find(mergedTex.begin(), mergedTex.end(), tm) == mergedTex.end()) {
+            if (IsValidDataContainerSeh(tm) &&
+                std::find(mergedTex.begin(), mergedTex.end(), tm) == mergedTex.end()) {
                 mergedTex.push_back(tm);
             }
         }
@@ -2448,9 +2562,8 @@ bool EnsureXbox360L3LeaderDots(uintptr_t l3TemplateElem, bool l3Active) noexcept
         return true;
     }
 
-    AcquireSRWLockExclusive(&g_patchLock);
+    ScopedBlueprintCs cs;
     if (g_xbox360L3DotDataPtrs[0].load(std::memory_order_acquire) != nullptr) {
-        ReleaseSRWLockExclusive(&g_patchLock);
         return true;
     }
 
@@ -2511,7 +2624,6 @@ bool EnsureXbox360L3LeaderDots(uintptr_t l3TemplateElem, bool l3Active) noexcept
         g_xbox360L3DotDataPtrs[0].store(built[0], std::memory_order_release);
     }
 
-    ReleaseSRWLockExclusive(&g_patchLock);
     return allAllocated;
 }
 
@@ -2741,6 +2853,7 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
     if (!IsPlausibleAddr(bpAddr)) {
         return;
     }
+    ScopedBlueprintCs cs;
     const char* name = nullptr;
     if (!SafeReadCStr(bpAddr + 0x10, name) || !name) {
         return;
@@ -2789,10 +2902,8 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
     uintptr_t liveLinks = 0;
     (void)SafeReadPtr(bpAddr + 0x20, liveLinks);
 
-    AcquireSRWLockExclusive(&g_patchLock);
     const auto it = g_patchedBlueprints->find(bpAddr);
     const bool alreadyPatched = (it != g_patchedBlueprints->end() && liveLinks != 0 && it->second == liveLinks);
-    ReleaseSRWLockExclusive(&g_patchLock);
     if (alreadyPatched) {
         return;
     }
@@ -2813,15 +2924,17 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
 
     uintptr_t postLinks = 0;
     if (SafeReadPtr(bpAddr + 0x20, postLinks) && postLinks != 0) {
-        AcquireSRWLockExclusive(&g_patchLock);
         (*g_patchedBlueprints)[bpAddr] = postLinks;
-        ReleaseSRWLockExclusive(&g_patchLock);
     }
 }
 
 } // namespace
 
 void OnPreInstantiateBlueprint(void* dataBusPtr, [[maybe_unused]] const char* rawAssetName) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeCall(g_activeHookCalls);
+    if (!g_installed.load(std::memory_order_acquire)) {
+        return;
+    }
     EnsureBlueprintPatchedOnce(reinterpret_cast<uintptr_t>(dataBusPtr));
 }
 

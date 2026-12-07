@@ -44,6 +44,8 @@ namespace ru::ui::detail {
 
 // Shared state externs declared in SettingsMenuInternal.h
 SRWLOCK g_uiLock = SRWLOCK_INIT;
+std::atomic<bool> g_installed{false};
+std::atomic<uint32_t> g_activeHookCalls{0};
 std::array<const void*, kSelectorKindCount> g_selectorIfaceDataPtrs{};
 std::atomic<void*> g_resScaleIfaceData{nullptr};
 std::atomic<void*> g_masterVolIfaceData{nullptr};
@@ -307,7 +309,6 @@ using FnInputKeyGetDisplayName = void*(__fastcall*)(void*, uint32_t);
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 
-std::atomic<uint32_t> g_activeHookCalls{0};
 std::atomic<uint32_t> g_lastSyncedL3State{0xFFFFFFFFU};
 std::atomic<uint32_t> g_lastSyncedR3State{0xFFFFFFFFU};
 
@@ -2427,12 +2428,20 @@ bool TryInstallInlineHook(
         return false;
     }
 
-    auto res = SafetyHookInline::create(reinterpret_cast<void*>(targetAddr), reinterpret_cast<void*>(detour));
+    auto res = SafetyHookInline::create(
+        reinterpret_cast<void*>(targetAddr),
+        reinterpret_cast<void*>(detour),
+        SafetyHookInline::StartDisabled);
     if (!res) {
         log::Warn("SettingsMenuMod: failed to hook %s (0x%llX).", label, static_cast<unsigned long long>(targetAddr));
         return false;
     }
     outHook = std::move(*res);
+    if (!outHook->enable()) {
+        log::Warn("SettingsMenuMod: failed to enable hook %s (0x%llX).", label, static_cast<unsigned long long>(targetAddr));
+        outHook->reset();
+        return false;
+    }
     return true;
 }
 
@@ -2515,7 +2524,26 @@ size_t TryInstallKeyboardVirtualRowHooksAtomic() {
     return 4;
 }
 
-std::atomic<bool> g_installed{false};
+bool WriteXbox360L3AlphaIfValidSeh(uintptr_t l3Addr, float alpha) noexcept {
+    if (!IsPlausibleAddr(l3Addr)) {
+        return false;
+    }
+    __try {
+        const uintptr_t vft = *reinterpret_cast<const uintptr_t*>(l3Addr);
+        if (vft != kVtableRaceTextFieldEntityData) {
+            return false;
+        }
+        const char* instName = *reinterpret_cast<const char* const*>(l3Addr + 0x18ULL);
+        if (!IsPlausibleAddr(reinterpret_cast<uintptr_t>(instName)) ||
+            instName[0] != 'L' || instName[1] != '3' || instName[2] != '\0') {
+            return false;
+        }
+        *reinterpret_cast<float*>(l3Addr + 0x60ULL) = alpha;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 
 } // namespace
 
@@ -2523,7 +2551,11 @@ void SyncXbox360L3VisualAlpha() noexcept {
     const Config cfg = Config::Get();
     const bool l3Active = cfg.enablePhotoMode && (cfg.photoModeControllerButton == 0);
     if (const void* l3Data = g_xbox360L3TextData.load(std::memory_order_acquire); l3Data != nullptr) {
-        WriteFieldSafe<float>(reinterpret_cast<uintptr_t>(l3Data) + 0x60ULL, l3Active ? 1.0f : 0.0f);
+        if (!WriteXbox360L3AlphaIfValidSeh(reinterpret_cast<uintptr_t>(l3Data), l3Active ? 1.0f : 0.0f)) {
+            const void* expected = l3Data;
+            (void)g_xbox360L3TextData.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+            return;
+        }
     }
     for (size_t i = 0; i < kXbox360L3DotCount; ++i) {
         if (void* dotData = g_xbox360L3DotDataPtrs[i].load(std::memory_order_acquire); dotData != nullptr) {
@@ -2721,7 +2753,9 @@ void ShutdownSettingsMenuMod() {
         return;
     }
 
-    // Reset vt45_getRowCount FIRST among the keyboard virtual-row hooks so no caller requests
+    fb_patch::RegisterPreInstantiateCallback(nullptr);
+
+    // Disable vt45_getRowCount FIRST among the keyboard virtual-row hooks so no caller requests
     // row index `origCount` while label/key/select guards are being torn down.
     ru::NoDestruct<SafetyHookInline>* const kHooks[] = {
         &g_kbGetRowCountHook,
@@ -2750,11 +2784,17 @@ void ShutdownSettingsMenuMod() {
     };
     for (auto* hook : kHooks) {
         if (hook && **hook) {
-            (*hook)->reset();
+            (*hook)->disable();
         }
     }
 
     (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
+
+    for (auto* hook : kHooks) {
+        if (hook && **hook) {
+            (*hook)->reset();
+        }
+    }
 
     g_xbox360L3TextData.store(nullptr, std::memory_order_release);
     g_xbox360R3TextData.store(nullptr, std::memory_order_release);
