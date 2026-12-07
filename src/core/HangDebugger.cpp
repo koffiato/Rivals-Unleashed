@@ -416,6 +416,22 @@ LONG WINAPI Hooked_UnhandledExceptionFilter(PEXCEPTION_POINTERS ep) {
         const CONTEXT* ctx         = ep->ContextRecord;
         const DWORD code           = er->ExceptionCode;
 
+        if (code == EXCEPTION_STACK_OVERFLOW) {
+            if (!g_crashLogged.exchange(true, std::memory_order_acq_rel)) {
+                static char s_overflowLine[256]{};
+                std::snprintf(
+                    s_overflowLine,
+                    sizeof(s_overflowLine),
+                    "=== Unhandled EXCEPTION_STACK_OVERFLOW on TID=%lu (frame=#%llu, RIP=0x%016llX, RSP=0x%016llX) ===",
+                    static_cast<unsigned long>(GetCurrentThreadId()),
+                    static_cast<unsigned long long>(g_presentCount.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(ctx->Rip),
+                    static_cast<unsigned long long>(ctx->Rsp));
+                log::WriteCrashLine(s_overflowLine);
+            }
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+
         if (code >= 0x80000000U && code != EXCEPTION_BREAKPOINT && code != EXCEPTION_SINGLE_STEP &&
             !g_crashLogged.exchange(true, std::memory_order_acq_rel)) {
             const DWORD tid      = GetCurrentThreadId();
@@ -516,9 +532,7 @@ LONG WINAPI Hooked_UnhandledExceptionFilter(PEXCEPTION_POINTERS ep) {
         }
     }
 
-    return *g_uefHook
-               ? g_uefHook->original<FnUnhandledExceptionFilter>()(ep)
-               : EXCEPTION_CONTINUE_SEARCH;
+    return g_uefHook->stdcall<LONG>(ep);
 }
 
 bool InstallUnhandledCrashFilterHook() {
@@ -541,12 +555,18 @@ bool InstallUnhandledCrashFilterHook() {
 
     auto res = SafetyHookInline::create(
         reinterpret_cast<void*>(targetProc),
-        reinterpret_cast<void*>(&Hooked_UnhandledExceptionFilter));
+        reinterpret_cast<void*>(&Hooked_UnhandledExceptionFilter),
+        SafetyHookInline::StartDisabled);
     if (!res) {
         log::Warn("HangDebugger: SafetyHookInline(%s!UnhandledExceptionFilter) failed.", moduleUsed);
         return false;
     }
     g_uefHook = std::move(*res);
+    if (!g_uefHook->enable()) {
+        g_uefHook->reset();
+        log::Warn("HangDebugger: failed to enable %s!UnhandledExceptionFilter hook.", moduleUsed);
+        return false;
+    }
     return true;
 }
 
@@ -657,8 +677,9 @@ void ShutdownHangDebugger() {
         g_stopEvent = nullptr;
     }
     if (*g_uefHook) {
-        g_uefHook->reset();
+        g_uefHook->disable();
         (void)ru::hooks::DrainActiveCalls(g_activeExceptionFilterCalls, 200);
+        g_uefHook->reset();
     }
 }
 

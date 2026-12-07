@@ -149,7 +149,10 @@ std::atomic<FnGetCommandLineA> g_origGetCommandLineA{nullptr};
 bool g_hookedGetMainArgs     = false;
 bool g_hookedInitTerm        = false;
 bool g_hookedGetCommandLineA = false;
+std::atomic<bool> g_iatHooksClosed{false};
 std::atomic<int> g_armedIatHookCount{0};
+HANDLE g_watchdogStopEvent = nullptr;
+HANDLE g_watchdogThread    = nullptr;
 
 void (*g_onEngineReadyCallback)() = nullptr;
 std::once_flag g_engineReadyOnce;
@@ -162,6 +165,7 @@ ru::NoDestruct<SafetyHookMid>    g_executionContextHook{};
 ru::NoDestruct<SafetyHookInline> g_luaOptionSetFlushHook{};
 ru::NoDestruct<SafetyHookInline> g_settingsManagerApplyHook{};
 ru::NoDestruct<SafetyHookInline> g_consoleFlushCommandsHook{};
+std::atomic<uint32_t>            g_activeEngineSettingsCalls{0};
 
 ru::NoDestruct<std::vector<std::string>> g_persistedArgStrings{};
 ru::NoDestruct<std::vector<char*>> g_persistedArgv{};
@@ -238,6 +242,7 @@ SettingsReflectionCache g_settingsMeta{};
 std::once_flag g_resolveMetadataOnce;
 std::atomic<bool> g_metadataValid{false};
 SRWLOCK g_settingsSyncLock = SRWLOCK_INIT;
+std::atomic<bool> g_settingsSyncInitStarted{false};
 std::atomic<bool> g_settingsSyncInstalled{false};
 std::atomic<int64_t> g_nextRefreshQpc{0};
 std::atomic<int64_t> g_lastGameplaySimQpc{0};
@@ -253,7 +258,7 @@ SRWLOCK g_refreshRateCacheLock = SRWLOCK_INIT;
 HMONITOR g_cachedRefreshMonitor = nullptr;
 double g_cachedRefreshRateHz    = 0.0;
 bool g_loggedUnlimitedMode      = false;
-int64_t g_qpcFreq = 0;
+std::atomic<int64_t> g_qpcFreq{0};
 bool g_loggedSimRateBaseline        = false;
 bool g_loggedClientSettingsBaseline = false;
 bool g_loggedVisualTerrainClamp     = false;
@@ -468,6 +473,7 @@ bool IsPointerInsideModule(HMODULE mod, const void* ptr) {
 
 void RestoreEarlyIatHooks() {
     AcquireSRWLockExclusive(&g_iatHookLock);
+    g_iatHooksClosed.store(true, std::memory_order_release);
     if (g_hookedGetMainArgs) {
         if (const FnGetMainArgs orig = g_origGetMainArgs.load(std::memory_order_acquire)) {
             mem::PatchVtableSlot(kIatMsvcrGetMainArgs, reinterpret_cast<void*>(orig), nullptr);
@@ -491,6 +497,7 @@ void RestoreEarlyIatHooks() {
 }
 
 void OnExecutionContextCtor(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEngineSettingsCalls);
     const int argcOld = static_cast<int>(ctx.rdx);
     char** const argvOld = reinterpret_cast<char**>(ctx.r8);
 
@@ -506,6 +513,16 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
     // Preserve argv[0] (executable path)
     args.emplace_back(argvOld[0] ? argvOld[0] : "NFS14.exe");
 
+    auto isOptionValueToken = [](const char* tok) noexcept -> bool {
+        if (!tok || tok[0] == '\0') {
+            return false;
+        }
+        if (tok[0] != '-') {
+            return true;
+        }
+        return std::isdigit(static_cast<unsigned char>(tok[1])) != 0;
+    };
+
     for (int i = 1; i < argcOld; ++i) {
         if (!argvOld[i]) {
             continue;
@@ -519,7 +536,7 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
                 "Removed conflicting launch argument '%.*s' so Frostbite physics remain locked at 30 Hz.",
                 static_cast<int>(tok.size()),
                 tok.data());
-            if (i + 1 < argcOld && argvOld[i + 1] && argvOld[i + 1][0] != '-') {
+            if (i + 1 < argcOld && isOptionValueToken(argvOld[i + 1])) {
                 ++i;
             }
             continue;
@@ -551,7 +568,7 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
             (cfg.fixDriverAnimation && (low == "-ant.interpolateposes" || low == "-ant.forceposeupdate"));
 
         if (managedFlag) {
-            if (i + 1 < argcOld && argvOld[i + 1] && argvOld[i + 1][0] != '-') {
+            if (i + 1 < argcOld && isOptionValueToken(argvOld[i + 1])) {
                 ++i;
             }
             continue;
@@ -728,7 +745,6 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
 
 void FireEngineReadyInternal(const char* triggerSource) {
     std::call_once(g_engineReadyOnce, [triggerSource]() {
-        g_engineReadyFired.store(true, std::memory_order_release);
         RestoreEarlyIatHooks();
 
         log::Info("Engine unpack barrier passed via %s; installing hooks.", triggerSource ? triggerSource : "unknown");
@@ -749,6 +765,7 @@ void FireEngineReadyInternal(const char* triggerSource) {
         if (g_onEngineReadyCallback) {
             g_onEngineReadyCallback();
         }
+        g_engineReadyFired.store(true, std::memory_order_release);
     });
 }
 
@@ -784,12 +801,14 @@ LPSTR WINAPI Hooked_GetCommandLineA() {
 }
 
 int TryArmEarlyIatHooks(bool logDiagnostics) {
-    if (g_engineReadyFired.load(std::memory_order_acquire)) {
+    if (g_engineReadyFired.load(std::memory_order_acquire) ||
+        g_iatHooksClosed.load(std::memory_order_acquire)) {
         return 0;
     }
 
     AcquireSRWLockExclusive(&g_iatHookLock);
-    if (g_engineReadyFired.load(std::memory_order_acquire)) {
+    if (g_engineReadyFired.load(std::memory_order_acquire) ||
+        g_iatHooksClosed.load(std::memory_order_acquire)) {
         ReleaseSRWLockExclusive(&g_iatHookLock);
         return 0;
     }
@@ -870,11 +889,19 @@ DWORD WINAPI DeferredUnpackWatchdogThread(LPVOID) {
     ULONGLONG unpackDetectedTick = 0;
 
     for (int attempt = 0; attempt < 12000; ++attempt) {
-        if (g_engineReadyFired.load(std::memory_order_acquire)) {
+        if (g_engineReadyFired.load(std::memory_order_acquire) ||
+            g_iatHooksClosed.load(std::memory_order_acquire)) {
             return 0;
         }
-        Sleep(5);
-        if (g_engineReadyFired.load(std::memory_order_acquire)) {
+        if (g_watchdogStopEvent != nullptr) {
+            if (WaitForSingleObject(g_watchdogStopEvent, 5) != WAIT_TIMEOUT) {
+                return 0;
+            }
+        } else {
+            Sleep(5);
+        }
+        if (g_engineReadyFired.load(std::memory_order_acquire) ||
+            g_iatHooksClosed.load(std::memory_order_acquire)) {
             return 0;
         }
 
@@ -1919,24 +1946,21 @@ void SyncResolutionScaleContainersOnly() {
 }
 
 bool __fastcall Hooked_LuaOptionSetFlush(void* self) {
-    const bool flushed = *g_luaOptionSetFlushHook
-                             ? g_luaOptionSetFlushHook->original<FnLuaOptionSetFlush>()(self)
-                             : false;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEngineSettingsCalls);
+    const bool flushed = g_luaOptionSetFlushHook->call<bool>(self);
     SyncFrostbiteSettings(false, true);
     return flushed;
 }
 
 void __fastcall Hooked_SettingsManagerApply(void* settingsMgr) {
-    if (*g_settingsManagerApplyHook) {
-        g_settingsManagerApplyHook->original<FnSettingsManagerApply>()(settingsMgr);
-    }
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEngineSettingsCalls);
+    g_settingsManagerApplyHook->call<void>(settingsMgr);
     SyncFrostbiteSettings(false, true);
 }
 
 void __fastcall Hooked_ConsoleFlushCommands() {
-    if (*g_consoleFlushCommandsHook) {
-        g_consoleFlushCommandsHook->original<FnConsoleFlushCommands>()();
-    }
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEngineSettingsCalls);
+    g_consoleFlushCommandsHook->call<void>();
     SyncFrostbiteSettings(false, true);
 }
 
@@ -1971,7 +1995,8 @@ void InstallLuaOptionSetFlushHooks() {
                       static_cast<unsigned long long>(beginAddr));
             return false;
         }
-        auto res = SafetyHookInline::create(reinterpret_cast<void*>(beginAddr), detour);
+        auto res = SafetyHookInline::create(
+            reinterpret_cast<void*>(beginAddr), detour, SafetyHookInline::StartDisabled);
         if (!res) {
             log::Warn("SettingsSync: failed to hook %s at 0x%llX.",
                       label,
@@ -1979,6 +2004,13 @@ void InstallLuaOptionSetFlushHooks() {
             return false;
         }
         outHook = std::move(*res);
+        if (!outHook->enable()) {
+            outHook->reset();
+            log::Warn("SettingsSync: failed to enable hook %s at 0x%llX.",
+                      label,
+                      static_cast<unsigned long long>(beginAddr));
+            return false;
+        }
         return true;
     };
 
@@ -2023,10 +2055,10 @@ void InstallEarlyExecutionContextHook(void (*onEngineReadyCallback)()) {
 
     TryArmEarlyIatHooks(true);
 
-    HANDLE hThread = CreateThread(nullptr, 0, &DeferredUnpackWatchdogThread, nullptr, 0, nullptr);
-    if (hThread) {
-        CloseHandle(hThread);
+    if (g_watchdogStopEvent == nullptr) {
+        g_watchdogStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     }
+    g_watchdogThread = CreateThread(nullptr, 0, &DeferredUnpackWatchdogThread, nullptr, 0, nullptr);
 }
 
 void TriggerEngineReadyIfUnpacked() {
@@ -2036,13 +2068,13 @@ void TriggerEngineReadyIfUnpacked() {
 }
 
 void InstallSettingsManagerSync() {
-    if (g_settingsSyncInstalled.exchange(true, std::memory_order_acq_rel)) {
+    if (g_settingsSyncInitStarted.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
 
     LARGE_INTEGER freq{};
     if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
-        g_qpcFreq = freq.QuadPart;
+        g_qpcFreq.store(freq.QuadPart, std::memory_order_release);
     }
 
     const Config& cfg = Config::Get();
@@ -2050,6 +2082,8 @@ void InstallSettingsManagerSync() {
     g_vtSlotWaitFrames.store(ComputeTerrainWaitFrames(cfg, initialDesiredFps), std::memory_order_relaxed);
 
     InstallLuaOptionSetFlushHooks();
+
+    g_settingsSyncInstalled.store(true, std::memory_order_release);
 
     // Metadata resolution and SettingsManager container sync run lazily on Present once
     // Frostbite's SettingsManager is live (zero inline hook on leaf 0x14016FAC0).
@@ -2060,7 +2094,8 @@ void RefreshEngineSettings(void* hwnd) {
     if (hwnd != nullptr) {
         g_targetWindowHwnd.store(reinterpret_cast<uintptr_t>(hwnd), std::memory_order_relaxed);
     }
-    if (!g_settingsSyncInstalled.load(std::memory_order_acquire) || g_qpcFreq <= 0) {
+    const int64_t qpcFreq = g_qpcFreq.load(std::memory_order_acquire);
+    if (!g_settingsSyncInstalled.load(std::memory_order_acquire) || qpcFreq <= 0) {
         return;
     }
 
@@ -2072,7 +2107,7 @@ void RefreshEngineSettings(void* hwnd) {
     }
 
     // Throttle container re-verification to once every 0.5 seconds so Present overhead is zero.
-    const int64_t interval = g_qpcFreq / 2;
+    const int64_t interval = qpcFreq / 2;
     if (g_nextRefreshQpc.compare_exchange_strong(
             nextAllowed,
             now.QuadPart + interval,
@@ -2135,7 +2170,8 @@ void NotifyGameplaySimTick() noexcept {
 }
 
 bool IsGameplaySimActive() noexcept {
-    if (g_qpcFreq <= 0) {
+    const int64_t qpcFreq = g_qpcFreq.load(std::memory_order_acquire);
+    if (qpcFreq <= 0) {
         return false;
     }
     const int64_t lastSim = g_lastGameplaySimQpc.load(std::memory_order_relaxed);
@@ -2146,7 +2182,7 @@ bool IsGameplaySimActive() noexcept {
     QueryPerformanceCounter(&now);
     // Active if a 30 Hz vehicle simulation tick ran within the last 0.20 seconds (6 physics ticks),
     // allowing VSync to yield immediately when simulation pauses for sector streaming.
-    return now.QuadPart >= lastSim && (now.QuadPart - lastSim) <= (g_qpcFreq / 5);
+    return now.QuadPart >= lastSim && (now.QuadPart - lastSim) <= (qpcFreq / 5);
 }
 
 bool IsSimulationPaused() noexcept {
@@ -2192,6 +2228,52 @@ void ClampVisualTerrainSettings(uint8_t* bytes, uint32_t waitFrames, const char*
 }
 
 void ShutdownEngineSettings() {
+    g_settingsSyncInstalled.store(false, std::memory_order_release);
+    RestoreEarlyIatHooks();
+
+    if (g_watchdogStopEvent != nullptr) {
+        SetEvent(g_watchdogStopEvent);
+    }
+    bool watchdogExited = true;
+    if (g_watchdogThread != nullptr) {
+        using FnRtlDllShutdownInProgress = BOOLEAN(NTAPI*)();
+        bool shuttingDown = false;
+        if (HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll")) {
+            if (auto fn = reinterpret_cast<FnRtlDllShutdownInProgress>(
+                    GetProcAddress(hNtdll, "RtlDllShutdownInProgress"))) {
+                shuttingDown = (fn() != FALSE);
+            }
+        }
+        const DWORD waitMs = shuttingDown ? 0U : 200U;
+        watchdogExited = (WaitForSingleObject(g_watchdogThread, waitMs) == WAIT_OBJECT_0);
+        CloseHandle(g_watchdogThread);
+        g_watchdogThread = nullptr;
+    }
+    if (g_watchdogStopEvent != nullptr && watchdogExited) {
+        CloseHandle(g_watchdogStopEvent);
+        g_watchdogStopEvent = nullptr;
+    }
+
+    if (*g_executionContextHook) {
+        g_executionContextHook->disable();
+    }
+    if (*g_luaOptionSetFlushHook) {
+        g_luaOptionSetFlushHook->disable();
+    }
+    if (*g_settingsManagerApplyHook) {
+        g_settingsManagerApplyHook->disable();
+    }
+    if (*g_consoleFlushCommandsHook) {
+        g_consoleFlushCommandsHook->disable();
+    }
+
+    (void)ru::hooks::DrainActiveCalls(g_activeEngineSettingsCalls, 200);
+
+    g_executionContextHook->reset();
+    g_luaOptionSetFlushHook->reset();
+    g_settingsManagerApplyHook->reset();
+    g_consoleFlushCommandsHook->reset();
+
     g_tempResolutionScaleOverride.store(0.0f, std::memory_order_release);
     g_pendingResampleRestore.store(false, std::memory_order_release);
     AcquireSRWLockExclusive(&g_settingsSyncLock);

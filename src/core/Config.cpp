@@ -805,10 +805,15 @@ bool Config::Save() {
             }
             in.seekg(0, std::ios::end);
             const std::streamoff sz = in.tellg();
-            if (sz > 0 && sz < (4 * 1024 * 1024)) {
+            if (sz < 0 || sz >= (4 * 1024 * 1024)) {
+                return false;
+            }
+            if (sz > 0) {
                 rawContent.resize(static_cast<size_t>(sz));
                 in.seekg(0, std::ios::beg);
-                in.read(rawContent.data(), sz);
+                if (!in.read(rawContent.data(), sz) || in.gcount() != sz) {
+                    return false;
+                }
             }
         }
     }
@@ -934,11 +939,13 @@ bool Config::Save() {
                     line = ReplaceKeyLineValue(line, "SinglePlayerPause", valSinglePlayerPause);
                     updatedSinglePlayerPause = true;
                 } else if ((section == "discord" || section == "gameplay" || section.empty()) &&
-                           (key == "enablediscordrichpresence" || key == "discordrichpresence")) {
+                           (key == "enablediscordrichpresence" || key == "discordrichpresence" ||
+                            (section == "discord" && key == "enabled"))) {
                     line = ReplaceKeyLineValue(line, "EnableDiscordRichPresence", valEnableDiscordRP);
                     updatedEnableDiscordRP = true;
                 } else if ((section == "discord" || section == "gameplay" || section.empty()) &&
-                           (key == "discordclientid" || key == "discordappid")) {
+                           (key == "discordclientid" || key == "discordappid" ||
+                            (section == "discord" && (key == "clientid" || key == "appid")))) {
                     line = ReplaceKeyLineValue(line, "DiscordClientId", valDiscordClientId);
                     updatedDiscordClientId = true;
                 } else if ((section == "photomode" || section.empty()) && key == "enablephotomode") {

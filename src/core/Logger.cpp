@@ -76,8 +76,9 @@ void Init(const std::filesystem::path& logPath, bool debugEnabled) {
     g_debugEnabled.store(debugEnabled, std::memory_order_relaxed);
     ScopedLogLock lock;
     if (g_logFile) {
-        std::fclose(g_logFile);
+        FILE* oldFile = g_logFile;
         g_logFile = nullptr;
+        std::fclose(oldFile);
     }
     g_logPathW[0] = L'\0';
     const wchar_t* rawPath = logPath.c_str();
@@ -90,9 +91,10 @@ void Init(const std::filesystem::path& logPath, bool debugEnabled) {
 void Shutdown() {
     ScopedLogLock lock;
     if (g_logFile) {
-        std::fflush(g_logFile);
-        std::fclose(g_logFile);
+        FILE* oldFile = g_logFile;
         g_logFile = nullptr;
+        std::fflush(oldFile);
+        std::fclose(oldFile);
     }
 }
 
@@ -141,7 +143,7 @@ void WriteCrashLine(const char* text) noexcept {
     if (locked) {
         g_logOwnerTid.store(tid, std::memory_order_release);
     }
-    if ((reentrantSameThread || locked) && g_logFile != nullptr) {
+    if (!reentrantSameThread && locked && g_logFile != nullptr) {
         std::fprintf(
             g_logFile,
             "%04u-%02u-%02u %02u:%02u:%02u.%03u [T:%05lu] [CRASH] %s\n",
@@ -162,10 +164,8 @@ void WriteCrashLine(const char* text) noexcept {
                 FlushFileBuffers(reinterpret_cast<HANDLE>(osHandle));
             }
         }
-        if (locked) {
-            g_logOwnerTid.store(0, std::memory_order_release);
-            ReleaseSRWLockExclusive(&g_logLock);
-        }
+        g_logOwnerTid.store(0, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_logLock);
         return;
     }
     if (locked) {

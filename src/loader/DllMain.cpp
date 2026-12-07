@@ -37,6 +37,10 @@
 #include "photomode/PhotoModeWorld.h"
 #include "ui/SettingsMenuMod.h"
 
+#pragma warning(push, 0)
+#include <safetyhook.hpp>
+#pragma warning(pop)
+
 #include <windows.h>
 
 #include <array>
@@ -288,17 +292,9 @@ constexpr SubsystemDesc kSubsystems[] = {
 std::array<std::atomic<bool>, std::size(kSubsystems)> g_subsystemInitialized{};
 
 void InitializeAllSubsystems() {
-    // Pin our module for the lifetime of the process so COM CoFreeUnusedLibraries or
-    // external FreeLibrary calls cannot unmap active detours, vtable patches, or cloned strings.
-    HMODULE pinnedMod = nullptr;
-    if (!GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-            reinterpret_cast<LPCWSTR>(&InitializeAllSubsystems),
-            &pinnedMod)) {
-        log::Error("Failed to pin Rivals-Unleashed module in memory (err=%lu); aborting hook installation.",
-                   GetLastError());
-        return;
-    }
+    // Pre-warm SafetyHook's global allocator on this single bootstrap thread before
+    // any concurrent subsystem installs hooks (mitigates /Zc:threadSafeInit- static init).
+    (void)safetyhook::Allocator::global();
 
     const Config& cfg = Config::Get();
     log::Info(
@@ -358,6 +354,18 @@ void OnProcessAttach(HINSTANCE hinstDLL) {
         return;
     }
     g_singleInstanceMutex = hMutex;
+
+    // Pin our module immediately in process attach so external FreeLibrary calls
+    // cannot unmap early IAT detours, the unpack watchdog thread, or cloned strings.
+    HMODULE pinnedMod = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+            reinterpret_cast<LPCWSTR>(&OnProcessAttach),
+            &pinnedMod)) {
+        CloseHandle(hMutex);
+        g_singleInstanceMutex = nullptr;
+        return;
+    }
 
     const std::filesystem::path exeDir = GetModuleDirectory(nullptr);
     const std::filesystem::path dllDir = GetModuleDirectory(hinstDLL);
