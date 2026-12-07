@@ -821,12 +821,20 @@ void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const f
         hasCutInfo && (curTrans != nullptr) && (curTrans != st.prevTransition) && !isTransitioning;
     st.prevTransition = curTrans;
 
-    // Snap history on initial shot, explicit camera cut / reset / activate, 0-tick cut, or >20 m jump.
+    // Snap history on initial shot, explicit camera cut / reset / activate, 0-tick cut, >20 m jump,
+    // or >120 deg single-tick orientation snap (e.g. Look Back press/release in
+    // ExternalDrivingControllerEntity::updateLookBack @ 0x140113760, where Look Left/Right pans
+    // smoothly at <= 9.0 rad/s while Look Back snaps yaw ~180 deg in 1 sim tick without cameraCut).
     constexpr float kTeleportThresholdSq = 400.0f;
+    constexpr float kOrientationSnapDotThreshold = 0.5f;
+    const bool isOrientationSnap =
+        st.hasValidShot &&
+        (std::fabs(fb::dot(st.currentOrientation, newRot)) < kOrientationSnapDotThreshold);
     const bool isDiscontinuous =
         !st.hasValidShot ||
         st.cameraCut ||
         isZeroTickCut ||
+        isOrientationSnap ||
         (DistanceSqVec3(newT.trans, st.currentPosition) > kTeleportThresholdSq);
 
     if (isDiscontinuous) {
