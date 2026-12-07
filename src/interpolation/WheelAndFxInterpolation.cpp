@@ -12,7 +12,6 @@
 #include <type_traits>
 
 #include "core/Config.h"
-#include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -40,7 +39,34 @@ constexpr uint8_t   kSigSpawnRibbonRateDist[16]     = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C,
     0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57,
 };
-constexpr uintptr_t kUpdateAgeDataVtable            = 0x14140BF08ULL;
+
+constexpr uintptr_t kAddrRibbonSimulateFnBegin      = 0x1401D7D30ULL;
+constexpr uintptr_t kAddrRibbonSimulateFnEnd        = 0x1401DDF02ULL;
+constexpr uintptr_t kAddrRibbonSimulateUpdateAge    = 0x1401D8E6FULL;
+constexpr uint8_t   kSigRibbonSimulateUpdateAge[12] = {
+    0x41, 0x0F, 0x2F, 0xF1, 0xF3, 0x0F, 0x11, 0x74, 0x24, 0x58, 0x76, 0x12,
+};
+constexpr uintptr_t kAddrRibbonSimulateNormTime     = 0x1401DC7A0ULL;
+constexpr uint8_t   kSigRibbonSimulateNormTime[12]  = {
+    0x0F, 0x29, 0x4D, 0x00, 0x0F, 0x29, 0x85, 0x40, 0x01, 0x00, 0x00, 0x41,
+};
+
+constexpr uintptr_t kAddrRibbonBuilder1FnBegin      = 0x1401EA399ULL;
+constexpr uintptr_t kAddrRibbonBuilder1FnEnd        = 0x1401EED31ULL;
+constexpr uintptr_t kAddrRibbonBuilder1NormTime     = 0x1401EAF9DULL;
+constexpr uint8_t   kSigRibbonBuilder1NormTime[12]  = {
+    0x0F, 0xC6, 0xC0, 0x00, 0x0F, 0x29, 0x85, 0xC0, 0x06, 0x00, 0x00, 0x66,
+};
+
+constexpr uintptr_t kAddrRibbonBuilder2FnBegin      = 0x1401EEF16ULL;
+constexpr uintptr_t kAddrRibbonBuilder2FnEnd        = 0x1401F332EULL;
+constexpr uintptr_t kAddrRibbonBuilder2NormTime     = 0x1401EFB33ULL;
+constexpr uint8_t   kSigRibbonBuilder2NormTime[12]  = {
+    0x0F, 0xC6, 0xC0, 0x00, 0x0F, 0x29, 0x85, 0x90, 0x06, 0x00, 0x00, 0x66,
+};
+
+constexpr uint32_t  kEmittableTypeRibbon            = 0x12Cu;
+constexpr float     kReferenceTick30Hz              = 1.0f / 30.0f;
 
 constexpr uintptr_t kAddrTurboAccessoryFlagFnBegin  = 0x140872010ULL;
 constexpr uintptr_t kAddrTurboAccessoryFlagFnEnd    = 0x140872630ULL;
@@ -82,7 +108,12 @@ ru::NoDestruct<SafetyHookMid> g_lightBodyTransformMidHook{};
 ru::NoDestruct<SafetyHookMid> g_fxContactNormalMidHook{};
 ru::NoDestruct<SafetyHookMid> g_fxContactPosMidHook{};
 ru::NoDestruct<SafetyHookInline> g_spawnRibbonRateDistHook{};
+ru::NoDestruct<SafetyHookMid> g_ribbonLifetimeMidHook{};
+ru::NoDestruct<SafetyHookMid> g_ribbonSimNormTimeMidHook{};
+ru::NoDestruct<SafetyHookMid> g_ribbonBuild1NormTimeMidHook{};
+ru::NoDestruct<SafetyHookMid> g_ribbonBuild2NormTimeMidHook{};
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
 std::atomic<uint32_t> g_activeRibbonCalls{0};
 std::atomic<uint32_t> g_activeLightCalls{0};
@@ -334,8 +365,6 @@ struct RibbonDistInputs {
     float          totalDist;
     float          prevTotalDist;
     float          lastRibbonDist;
-    float          timeScale;
-    float          lifetime;
     float          lastSpawnDir[4];
     float          moveDir[4];
     float          spawnRate;
@@ -343,7 +372,7 @@ struct RibbonDistInputs {
     uint32_t       angleSpawnCount;
 };
 
-// Pure-SEH reader isolated from C++ destructors so /W4 C2712 cannot trigger.
+// Pure-SEH readers isolated from C++ destructors so /W4 C2712 cannot trigger.
 bool TryReadRibbonDistInputsSeh(
     const uint8_t* emitter,
     const uint8_t* moveDir,
@@ -365,37 +394,52 @@ bool TryReadRibbonDistInputsSeh(
         out.totalDist       = *reinterpret_cast<const float*>(emitter + 0x100);
         out.prevTotalDist   = *reinterpret_cast<const float*>(emitter + 0x104);
         out.lastRibbonDist  = *reinterpret_cast<const float*>(emitter + 0x10C);
-        out.timeScale       = 1.0f;
-        out.lifetime        = 0.0f;
         std::memcpy(out.lastSpawnDir, emitter + 0x120, sizeof(out.lastSpawnDir));
         std::memcpy(out.moveDir, moveDir, sizeof(out.moveDir));
         out.angleSpawnCount = *reinterpret_cast<const uint32_t*>(state + 0x00);
         out.spawnRate       = *reinterpret_cast<const float*>(state + 0x08);
         out.minCosAngle     = *reinterpret_cast<const float*>(state + 0x0C);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 
-        const uint8_t* tpl = *reinterpret_cast<const uint8_t* const*>(emitter + 0x198);
-        if (tpl != nullptr) {
-            const uint8_t* tplData = *reinterpret_cast<const uint8_t* const*>(tpl + 0x08);
-            if (tplData != nullptr) {
-                const float ts = *reinterpret_cast<const float*>(tplData + 0x44);
-                if (ts > 0.0f && ts < 1000.0f) {
-                    out.timeScale = ts;
-                }
-                const uint8_t* proc = *reinterpret_cast<const uint8_t* const*>(tplData + 0x10);
-                for (uint32_t steps = 0; proc != nullptr && steps < 32u; ++steps) {
-                    const uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(proc);
-                    if (vtbl == kUpdateAgeDataVtable) {
-                        const float lt = *reinterpret_cast<const float*>(proc + 0x30);
-                        if (lt > 0.0f && lt < 1000.0f) {
-                            out.lifetime = lt;
-                        }
-                        break;
+bool TryReadRibbonSimTimingSeh(
+    uintptr_t emitterAddr,
+    uintptr_t rbpAddr,
+    float& outScaledDt,
+    float& outTimeScale) noexcept {
+    __try {
+        if (rbpAddr == 0) {
+            return false;
+        }
+        outScaledDt = *reinterpret_cast<const float*>(rbpAddr - 0x78);
+        outTimeScale = 1.0f;
+        if (emitterAddr != 0) {
+            const uint8_t* tpl = *reinterpret_cast<const uint8_t* const*>(emitterAddr + 0x198);
+            if (tpl != nullptr) {
+                const uint8_t* tplData = *reinterpret_cast<const uint8_t* const*>(tpl + 0x08);
+                if (tplData != nullptr) {
+                    const float ts = *reinterpret_cast<const float*>(tplData + 0x44);
+                    if (ts > 0.0f && ts < 1000.0f) {
+                        outTimeScale = ts;
                     }
-                    proc = *reinterpret_cast<const uint8_t* const*>(proc + 0x18);
                 }
             }
         }
         return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool IsRibbonBuilderTemplateSeh(uintptr_t rbxAddr) noexcept {
+    __try {
+        if (rbxAddr == 0) {
+            return false;
+        }
+        return *reinterpret_cast<const uint32_t*>(rbxAddr + 0x538) == kEmittableTypeRibbon;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -413,21 +457,17 @@ uint32_t __fastcall hkSpawnRibbonRateDist(void* emitterPtr, const void* moveDirP
         return g_spawnRibbonRateDistHook->call<uint32_t>(emitterPtr, moveDirPtr, statePtr);
     }
 
-    // Cap distance spawn rate dynamically at extreme speeds (e.g. Turbo) so active particles
-    // never saturate MaxCount and leave m_lastRibbonDistance lagging meters behind the emitter.
+    // Engage rate throttling only under real ring-buffer pool pressure so short-lived
+    // speed-scaled ribbons retain their full authored vertex density.
     float effectiveRate = in.spawnRate;
-    const float frameDist = (std::max)(0.0f, in.totalDist - in.prevTotalDist);
-    float dt = ru::engine::GetSmoothedFrameDelta();
-    if (!(dt > 1e-4f && dt <= 0.25f)) {
-        dt = 1.0f / 60.0f;
-    }
-    const float speed = frameDist / dt;
-    const float effLifetime = (in.lifetime > 0.0f) ? (in.lifetime / (std::max)(in.timeScale, 0.01f)) : 0.25f;
-    if (effectiveRate > 0.0f && speed > 1.0f && in.maxCount > 4u) {
-        const float budget = 0.85f * static_cast<float>(in.maxCount - 2u);
-        const float maxSustainableRate = budget / (speed * effLifetime);
-        effectiveRate = (std::min)(effectiveRate, (std::max)(0.5f, maxSustainableRate));
-        *reinterpret_cast<float*>(stateBytes + 0x08) = effectiveRate;
+    if (effectiveRate > 0.0f && in.maxCount > 8u) {
+        const uint32_t reserveSlots = in.maxCount / 4u;
+        if (in.freeSlots < reserveSlots) {
+            const float pressureScale =
+                static_cast<float>(in.freeSlots) / static_cast<float>(reserveSlots);
+            effectiveRate = (std::max)(0.5f, effectiveRate * pressureScale);
+            *reinterpret_cast<float*>(stateBytes + 0x08) = effectiveRate;
+        }
     }
 
     // Clamp stale m_lastRibbonDistance so newly spawned segments always start inside [prevPos, curPos].
@@ -473,6 +513,32 @@ uint32_t __fastcall hkSpawnRibbonRateDist(void* emitterPtr, const void* moveDirP
     return distCount + angleCount + isFirst;
 }
 
+void ClampBuilderRibbonNormTime(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
+    if (IsRibbonBuilderTemplateSeh(ctx.rbx)) {
+        ctx.xmm0.f32[0] = (std::clamp)(ctx.xmm0.f32[0], 0.0f, 1.0f);
+    }
+}
+
+bool TryAddPdataVerifiedRibbonMidHook(
+    ru::hooks::HookTransaction& tx,
+    ru::NoDestruct<SafetyHookMid>& slot,
+    uintptr_t targetAddr,
+    uintptr_t expectedBegin,
+    uintptr_t expectedEnd,
+    const uint8_t* expectedBytes,
+    size_t expectedLen,
+    safetyhook::MidHookFn detour,
+    const char* label) {
+    if (!ru::mem::IsMemoryReadable(targetAddr, expectedLen) ||
+        !VerifyPdataBoundsContaining(targetAddr, expectedBegin, expectedEnd)) {
+        ru::log::Warn("WheelAndFxInterpolation: %s (0x%llX) failed .pdata verification; skipping.",
+                      label, static_cast<unsigned long long>(targetAddr));
+        return false;
+    }
+    return tx.AddMidVerified(slot, targetAddr, expectedBytes, expectedLen, detour, label);
+}
+
 void ApplyEmitterRibbonPatches() {
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeRibbonCalls, 200);
@@ -487,6 +553,69 @@ void ApplyEmitterRibbonPatches() {
         "Emitter::SpawnRibbonRate_dist",
         true);
 
+    // Compensate ribbon UpdateAgeData lifetime so visible duration matches 30 Hz (actualLifetime + frameDt).
+    const bool lifetimeOk = TryAddPdataVerifiedRibbonMidHook(
+        tx,
+        g_ribbonLifetimeMidHook,
+        kAddrRibbonSimulateUpdateAge,
+        kAddrRibbonSimulateFnBegin,
+        kAddrRibbonSimulateFnEnd,
+        kSigRibbonSimulateUpdateAge,
+        sizeof(kSigRibbonSimulateUpdateAge),
+        [](SafetyHookContext& ctx) {
+            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
+            const float actualLifetime = ctx.xmm6.f32[0];
+            float scaledDt = 0.0f;
+            float timeScale = 1.0f;
+            if (actualLifetime > 1e-6f &&
+                TryReadRibbonSimTimingSeh(ctx.rdi, ctx.rbp, scaledDt, timeScale)) {
+                const float refDt = kReferenceTick30Hz * timeScale;
+                if (scaledDt > 1e-5f && scaledDt < refDt) {
+                    ctx.xmm6.f32[0] = actualLifetime + (refDt - scaledDt);
+                }
+            }
+        },
+        "EmitterInstance::simulate(ribbonLifetime30Hz)");
+
+    // Clamp EfNormTime ([rbp+0x140] -> [rbp+0x1050]) without touching raw culling age in [rbp+0x800]/[r14+0x70].
+    const bool simNormOk = TryAddPdataVerifiedRibbonMidHook(
+        tx,
+        g_ribbonSimNormTimeMidHook,
+        kAddrRibbonSimulateNormTime,
+        kAddrRibbonSimulateFnBegin,
+        kAddrRibbonSimulateFnEnd,
+        kSigRibbonSimulateNormTime,
+        sizeof(kSigRibbonSimulateNormTime),
+        [](SafetyHookContext& ctx) {
+            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
+            for (int i = 0; i < 4; ++i) {
+                ctx.xmm0.f32[i] = (std::clamp)(ctx.xmm0.f32[i], 0.0f, 1.0f);
+            }
+        },
+        "EmitterInstance::simulate(ribbonEfNormTimeClamp)");
+
+    const bool build1NormOk = TryAddPdataVerifiedRibbonMidHook(
+        tx,
+        g_ribbonBuild1NormTimeMidHook,
+        kAddrRibbonBuilder1NormTime,
+        kAddrRibbonBuilder1FnBegin,
+        kAddrRibbonBuilder1FnEnd,
+        kSigRibbonBuilder1NormTime,
+        sizeof(kSigRibbonBuilder1NormTime),
+        &ClampBuilderRibbonNormTime,
+        "RibbonBuilder::variant1(EfNormTimeClamp)");
+
+    const bool build2NormOk = TryAddPdataVerifiedRibbonMidHook(
+        tx,
+        g_ribbonBuild2NormTimeMidHook,
+        kAddrRibbonBuilder2NormTime,
+        kAddrRibbonBuilder2FnBegin,
+        kAddrRibbonBuilder2FnEnd,
+        kSigRibbonBuilder2NormTime,
+        sizeof(kSigRibbonBuilder2NormTime),
+        &ClampBuilderRibbonNormTime,
+        "RibbonBuilder::variant2(EfNormTimeClamp)");
+
     bool turboFlagOk = false;
     if (ru::mem::IsMemoryReadable(kAddrTurboAccessoryFlagCheck, sizeof(kExpectedTurboAccessoryFlagBytes)) &&
         VerifyPdataBoundsContaining(kAddrTurboAccessoryFlagCheck, kAddrTurboAccessoryFlagFnBegin, kAddrTurboAccessoryFlagFnEnd)) {
@@ -500,16 +629,21 @@ void ApplyEmitterRibbonPatches() {
         ru::log::Warn("WheelAndFxInterpolation: ClientFxComponent::TurboAccessoryFlagCheck failed .pdata check; skipping.");
     }
 
-    if (!ribbonOk && !turboFlagOk) {
+    if (!ribbonOk && !lifetimeOk && !simNormOk && !build1NormOk && !build2NormOk && !turboFlagOk) {
         ru::log::Warn("WheelAndFxInterpolation: emitter ribbon and Turbo accessory patches skipped.");
         return;
     }
 
     g_turboAccessoryPatched.store(turboFlagOk, std::memory_order_release);
     tx.Commit();
-    ru::log::Info("WheelAndFxInterpolation: applied emitter ribbonSpawnRate (%s) and TurboAccessoryActive (%s) fixes.",
-                  ribbonOk ? "OK" : "SKIPPED",
-                  turboFlagOk ? "OK" : "SKIPPED");
+    ru::log::Info(
+        "WheelAndFxInterpolation: applied ribbonSpawnRate (%s), lifetime30Hz (%s), normTimeClamp (%s/%s/%s), and TurboAccessoryActive (%s) fixes.",
+        ribbonOk ? "OK" : "SKIPPED",
+        lifetimeOk ? "OK" : "SKIPPED",
+        simNormOk ? "OK" : "SKIPPED",
+        build1NormOk ? "OK" : "SKIPPED",
+        build2NormOk ? "OK" : "SKIPPED",
+        turboFlagOk ? "OK" : "SKIPPED");
 }
 
 } // namespace
@@ -570,6 +704,10 @@ void ShutdownWheelAndFxInterpolation() {
     }
 
     g_spawnRibbonRateDistHook->reset();
+    g_ribbonLifetimeMidHook->reset();
+    g_ribbonSimNormTimeMidHook->reset();
+    g_ribbonBuild1NormTimeMidHook->reset();
+    g_ribbonBuild2NormTimeMidHook->reset();
     if (g_turboAccessoryPatched.exchange(false, std::memory_order_acq_rel)) {
         ru::mem::PatchBytesVerified(
             kAddrTurboAccessoryFlagCheck,
