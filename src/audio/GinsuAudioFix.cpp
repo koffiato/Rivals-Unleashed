@@ -11,8 +11,11 @@
 #include "core/SideTable.h"
 #include "frostbite/Types.h"
 
+#include <windows.h>
+
 #include <safetyhook.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -193,6 +196,20 @@ constexpr uint8_t kExpectedSpikeFilterWeightBytes[14] = {
     0xF3, 0x44, 0x0F, 0x10, 0x0D, 0x58, 0x8F, 0xC9, 0x00,
 };
 
+// SamplerNode::update Position chunk (0x141075466..0x1410754A2 inside SamplerNode::update 0x1410749F0):
+// AudioCore::DacMixThread (0x14101B710) advances mix position on a 10 ms (100 Hz) tick. At >100 FPS,
+// consecutive render frames observe Delta(Position) == 0 < 0.0001, causing PassbyPatch to re-enable EventGate.
+constexpr uintptr_t kAddrSamplerPosChunkBegin   = 0x141075466ULL;
+constexpr uintptr_t kAddrSamplerPosChunkEnd     = 0x1410754A2ULL;
+constexpr uintptr_t kAddrSamplerPosHook         = 0x14107547BULL; // lea rdx, [rbx+0x88]; mov rcx, rsi; cvtsd2ss xmm2, xmm7
+constexpr size_t    kOffSamplerStackPlayingFade = 0x140ULL;       // bStackX_8 at orig_rsp + 0x140
+constexpr size_t    kOffSamplerStackPlayingMain = 0x150ULL;       // cStackX_18 at orig_rsp + 0x150
+constexpr uint8_t kExpectedSamplerPosBytes[14] = {
+    0x48, 0x8D, 0x93, 0x88, 0x00, 0x00, 0x00,
+    0x48, 0x8B, 0xCE,
+    0xF2, 0x0F, 0x5A, 0xD7,
+};
+
 constexpr uint8_t kExpectedListenerOffsetPassBytes[9] = {
     0x45, 0x33, 0xC0,
     0x33, 0xD2,
@@ -250,6 +267,20 @@ ru::NoDestruct<SafetyHookMid> g_autoNormBipolarDecayHook{};
 ru::NoDestruct<SafetyHookMid> g_autoNormMinWeightHook{};
 ru::NoDestruct<SafetyHookMid> g_autoNormMaxWeightHook{};
 ru::NoDestruct<SafetyHookMid> g_spikeFilterWeightHook{};
+ru::NoDestruct<SafetyHookMid> g_samplerPosHook{};
+
+struct SamplerPosCacheEntry {
+    uintptr_t instancePtr;
+    uint64_t  lastSeq;
+    double    lastRawPos;
+    double    lastPublished;
+    double    subTickAccum;
+};
+constexpr size_t kSamplerCacheSets = 64;
+constexpr size_t kSamplerCacheWays = 4;
+SRWLOCK g_samplerPosLock = SRWLOCK_INIT;
+SamplerPosCacheEntry g_samplerPosCache[kSamplerCacheSets * kSamplerCacheWays]{};
+uint64_t g_samplerPosSeq = 0;
 
 alignas(16) StagingSoundManager              g_stagedListenerMgr{};
 std::atomic<FnListenerOffsetUpdaterUpdate> g_origListenerOffsetUpdaterUpdate{nullptr};
@@ -840,6 +871,122 @@ void InstallRaceAudioGraphDtFixes() {
               dynamicsOk ? 1 : 0, autoNormOk ? 1 : 0, spikeFilterOk ? 1 : 0);
 }
 
+void OnSamplerNodeWritePosition(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    if (!IsPlausibleUserAddr(ctx.rdi) || !IsPlausibleUserAddr(ctx.rsi) || !IsPlausibleUserAddr(ctx.rsp)) {
+        return;
+    }
+
+    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
+    uint8_t isPlayingMain = 0;
+    uint8_t isPlayingFade = 0;
+    float dt = 0.0f;
+    if (!seh::SafeReadU8(origRsp + kOffSamplerStackPlayingMain, isPlayingMain) ||
+        !seh::SafeReadU8(origRsp + kOffSamplerStackPlayingFade, isPlayingFade) ||
+        !seh::SafeReadF32(ctx.rsi + kOffAudioGraphContextDt, dt)) {
+        return;
+    }
+
+    const double rawPos = ctx.xmm7.f64[0];
+    const size_t base = (((ctx.rdi >> 6) ^ (ctx.rdi >> 14)) & (kSamplerCacheSets - 1u)) * kSamplerCacheWays;
+    const bool activePlayback =
+        (isPlayingMain != 0 || isPlayingFade != 0) &&
+        (dt > 0.0f && dt < 0.25f) &&
+        std::isfinite(rawPos) &&
+        !engine::IsSimulationPaused();
+
+    AcquireSRWLockExclusive(&g_samplerPosLock);
+    SamplerPosCacheEntry* found = nullptr;
+    SamplerPosCacheEntry* emptySlot = nullptr;
+    SamplerPosCacheEntry* oldestSlot = &g_samplerPosCache[base];
+    for (size_t w = 0; w < kSamplerCacheWays; ++w) {
+        SamplerPosCacheEntry& e = g_samplerPosCache[base + w];
+        if (e.instancePtr == ctx.rdi) {
+            found = &e;
+            break;
+        }
+        if (e.instancePtr == 0 && emptySlot == nullptr) {
+            emptySlot = &e;
+        }
+        if (e.lastSeq < oldestSlot->lastSeq) {
+            oldestSlot = &e;
+        }
+    }
+
+    if (!activePlayback) {
+        if (found != nullptr) {
+            found->instancePtr = 0;
+        }
+        ReleaseSRWLockExclusive(&g_samplerPosLock);
+        return;
+    }
+
+    if (found == nullptr) {
+        SamplerPosCacheEntry* dst = (emptySlot != nullptr) ? emptySlot : oldestSlot;
+        dst->instancePtr   = ctx.rdi;
+        dst->lastSeq       = ++g_samplerPosSeq;
+        dst->lastRawPos    = rawPos;
+        dst->lastPublished = rawPos;
+        dst->subTickAccum  = 0.0;
+        ReleaseSRWLockExclusive(&g_samplerPosLock);
+        return;
+    }
+
+    found->lastSeq = ++g_samplerPosSeq;
+    if (rawPos < found->lastRawPos - 0.001) {
+        // Loop wrap or sample restart: reset continuity state cleanly.
+        found->lastRawPos    = rawPos;
+        found->lastPublished = rawPos;
+        found->subTickAccum  = 0.0;
+        ReleaseSRWLockExclusive(&g_samplerPosLock);
+        return;
+    }
+
+    constexpr double kMinForwardStep      = 0.00025; // >2.5x PassbyPatch ConditionGroup threshold (0.0001)
+    constexpr double kMaxExtrapolationSec = 0.020;   // <=2 DAC mix ticks; freezes cleanly if a voice stalls
+    if (rawPos > found->lastRawPos + 1e-6) {
+        found->lastRawPos   = rawPos;
+        found->subTickAccum = 0.0;
+        const double maxAllowed = rawPos + kMaxExtrapolationSec;
+        double published = rawPos;
+        if (published <= found->lastPublished + kMinForwardStep &&
+            found->lastPublished + kMinForwardStep <= maxAllowed) {
+            published = found->lastPublished + kMinForwardStep;
+        }
+        found->lastPublished = published;
+        ctx.xmm7.f64[0] = published;
+    } else {
+        found->subTickAccum = (std::min)(found->subTickAccum + static_cast<double>(dt), kMaxExtrapolationSec);
+        const double maxAllowed = rawPos + kMaxExtrapolationSec;
+        double published = (std::min)(rawPos + found->subTickAccum, maxAllowed);
+        if (published <= found->lastPublished + kMinForwardStep &&
+            found->lastPublished + kMinForwardStep <= maxAllowed) {
+            published = found->lastPublished + kMinForwardStep;
+        }
+        found->lastPublished = published;
+        ctx.xmm7.f64[0] = published;
+    }
+    ReleaseSRWLockExclusive(&g_samplerPosLock);
+}
+
+void InstallSamplerNodePositionFix() {
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 200);
+    if (!VerifyPdataBounds(kAddrSamplerPosHook, kAddrSamplerPosChunkBegin, kAddrSamplerPosChunkEnd) ||
+        !tx.AddMidVerified(g_samplerPosHook,
+                           kAddrSamplerPosHook,
+                           kExpectedSamplerPosBytes,
+                           sizeof(kExpectedSamplerPosBytes),
+                           &OnSamplerNodeWritePosition,
+                           "SamplerNode::PositionContinuity")) {
+        tx.Rollback();
+        log::Warn("GinsuAudioFix: SamplerNode::update Position continuity verification/hook failed; skipping.");
+        return;
+    }
+    tx.Commit();
+    log::Info("GinsuAudioFix: SamplerNode Position sub-10ms continuity fix installed for >100 FPS passby stability.");
+}
+
 void OnGinsuComputeSlewSamples(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     // Standalone C++ replacement for Frosty's PlayerCar_EnginePatch_NiD FrameRateNodeData:
@@ -943,6 +1090,7 @@ void ApplyGinsuAudioFixes() {
     InstallVehicleAudioLogicWheelInterpFix();
     InstallWallTrackerLerpDtFix();
     InstallRaceAudioGraphDtFixes();
+    InstallSamplerNodePositionFix();
 }
 
 void ShutdownGinsuAudioFixes() {
@@ -976,6 +1124,7 @@ void ShutdownGinsuAudioFixes() {
     }
 
     ru::NoDestruct<SafetyHookMid>* const kMidHooks[] = {
+        &g_samplerPosHook,
         &g_spikeFilterWeightHook,
         &g_autoNormMaxWeightHook,
         &g_autoNormMinWeightHook,
@@ -1032,6 +1181,10 @@ void ShutdownGinsuAudioFixes() {
     mem::PatchBytes(kAddrGinsuSlewMul, kExpectedSlewMul, sizeof(kExpectedSlewMul));
 
     g_wheelAudioStates->Clear();
+    AcquireSRWLockExclusive(&g_samplerPosLock);
+    std::memset(g_samplerPosCache, 0, sizeof(g_samplerPosCache));
+    g_samplerPosSeq = 0;
+    ReleaseSRWLockExclusive(&g_samplerPosLock);
 }
 
 } // namespace ru::audio

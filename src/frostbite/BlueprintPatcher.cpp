@@ -947,7 +947,10 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
     // Strictly protect level / SubWorldData / WorldPartData schematics (e.g. 'Levels/HP2/Freedrive')
     // where RaceVehicleComponentProxyData connections run on server/spawn logic before interpolation!
     // Scope client rewiring 1:1 to Frosty's RivalsUnlocked.fbproject asset domains:
-    //   - Rule A Transform: UI/*, Audio/*, and Gameplay/Collectibles/*
+    //   - Rule A Transform: UI/*, Audio/*, Gameplay/Collectibles/*, and
+    //                       vehicles/traffic/standardtrafficvehiclelogic (all 5 RaceVehicleComponentProxyData
+    //                       0x054E3844 connections in StandardTrafficVehicleLogic target SoundEntityData/
+    //                       RaceSoundEntityData::Transform 0x87525469, including INST[6] TrafficPassbyPatch)
     //                       (CopHUD, RacerHUD, CollectiblesOffCarLogic, SharedRaceVehicleAudio, SirenAudio, InWorldJumpUI)
     //   - Rule A RPM:       UI/Hud/* ONLY (CopHUD, RacerHUD — SharedRaceVehicleAudio keeps raw RPM!)
     //   - Rule B Weapon:    Weapons/* and UI/* (EMPWeapon, EMPRacerWeapon)
@@ -963,7 +966,8 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
         g_enableRuleA && !isLevelAsset &&
         (StartsWithPrefix(normPath, "ui/") ||
          StartsWithPrefix(normPath, "audio/") ||
-         StartsWithPrefix(normPath, "gameplay/collectibles/"));
+         StartsWithPrefix(normPath, "gameplay/collectibles/") ||
+         (std::strcmp(normPath, "vehicles/traffic/standardtrafficvehiclelogic") == 0));
     const bool allowRuleARpm =
         g_enableRuleA && !isLevelAsset &&
         StartsWithPrefix(normPath, "ui/hud/");
