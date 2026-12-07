@@ -3,10 +3,17 @@
 
 #include <windows.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <type_traits>
 
 #include "core/Config.h"
+#include "core/EngineSettings.h"
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -23,6 +30,29 @@ constexpr uintptr_t kFnReturnTrue                   = 0x140759840ULL;
 constexpr uintptr_t kFnNoopStub                     = 0x140169F90ULL;
 constexpr uintptr_t kFnFxOnPostPhysicsUpdateSync    = 0x14086D060ULL;
 constexpr uintptr_t kFnWheelComputeContactPosition  = 0x140577330ULL;
+
+constexpr uint8_t   kExpectedContactCall[8]         = {0xE8, 0x3F, 0xDE, 0xFF, 0xFF, 0x0F, 0x28, 0x00};
+constexpr uint8_t   kNop8[8]                        = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+
+constexpr uintptr_t kAddrSpawnRibbonRateDist        = 0x140206250ULL;
+constexpr uintptr_t kAddrSpawnRibbonRateDistEnd     = 0x14020634CULL;
+constexpr uint8_t   kSigSpawnRibbonRateDist[16]     = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C,
+    0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57,
+};
+constexpr uintptr_t kUpdateAgeDataVtable            = 0x14140BF08ULL;
+
+constexpr uintptr_t kAddrTurboAccessoryFlagFnBegin  = 0x140872010ULL;
+constexpr uintptr_t kAddrTurboAccessoryFlagFnEnd    = 0x140872630ULL;
+constexpr uintptr_t kAddrTurboAccessoryFlagCheck    = 0x14087236CULL;
+constexpr uint8_t   kExpectedTurboAccessoryFlagBytes[16] = {
+    0x80, 0xBB, 0x09, 0x06, 0x00, 0x00, 0x00, 0x74,
+    0x17, 0x80, 0xBB, 0x11, 0x06, 0x00, 0x00, 0x00,
+};
+constexpr uint8_t   kPatchedTurboAccessoryFlagBytes[16] = {
+    0x80, 0xBB, 0x0A, 0x06, 0x00, 0x00, 0x00, 0x74,
+    0x17, 0x80, 0xBB, 0x12, 0x06, 0x00, 0x00, 0x00,
+};
 
 // Exact layout verification for fb::ClientRaceLightComponent (sizeof == 0x350).
 struct alignas(16) ClientRaceLightComponentLayout {
@@ -51,6 +81,16 @@ ru::NoDestruct<SafetyHookMid> g_wheelContactPosMidHook{};
 ru::NoDestruct<SafetyHookMid> g_lightBodyTransformMidHook{};
 ru::NoDestruct<SafetyHookMid> g_fxContactNormalMidHook{};
 ru::NoDestruct<SafetyHookMid> g_fxContactPosMidHook{};
+ru::NoDestruct<SafetyHookInline> g_spawnRibbonRateDistHook{};
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+
+std::atomic<uint32_t> g_activeRibbonCalls{0};
+std::atomic<uint32_t> g_activeLightCalls{0};
+std::atomic<bool>     g_turboAccessoryPatched{false};
+std::atomic<bool>     g_wheelContactNopPatched{false};
+std::atomic<bool>     g_raceLightVtablePatched{false};
+std::atomic<bool>     g_fxVtablePatched{false};
+std::atomic<bool>     g_vehicleFxPatchesApplied{false};
 
 bool VerifyPdataBoundsContaining(uintptr_t addr, uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
     DWORD64 imageBase = 0;
@@ -87,6 +127,7 @@ bool TryInstallVerifiedMidHook(
 void __fastcall hkRaceLightOnFrameInterpolationUpdate(
     ClientRaceLightComponentLayout* self,
     const fb::EntityUpdateInfo& /*updateInfo*/) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeLightCalls);
     if (self == nullptr || self->m_vehicleComponent == nullptr) {
         return;
     }
@@ -140,15 +181,13 @@ void ApplyWheelNfsPatches() {
         "WheelNFS::getFrameInterpolationState(rot)");
 
     // 3. NOP redundant uninterpolated contact call at 0x1405794EC (8 bytes) and lerp contact position at 0x1405794F8.
-    constexpr uint8_t kExpectedContactCall[8] = {0xE8, 0x3F, 0xDE, 0xFF, 0xFF, 0x0F, 0x28, 0x00};
-    constexpr uint8_t kNop8[8]                = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
     if (ru::mem::PatchBytesVerified(
             0x1405794ECULL,
             kExpectedContactCall,
             kNop8,
             sizeof(kNop8),
             "WheelNFS::getFrameInterpolationState(nopContactCall)")) {
-        if (!TryInstallVerifiedMidHook(
+        if (TryInstallVerifiedMidHook(
                 0x1405794F8ULL,
                 0x1405790F0ULL,
                 0x140579562ULL,
@@ -163,6 +202,8 @@ void ApplyWheelNfsPatches() {
                 },
                 g_wheelContactPosMidHook,
                 "WheelNFS::getFrameInterpolationState(contactPos)")) {
+            g_wheelContactNopPatched.store(true, std::memory_order_release);
+        } else {
             ru::mem::PatchBytes(0x1405794ECULL, kExpectedContactCall, sizeof(kExpectedContactCall));
         }
     }
@@ -209,7 +250,10 @@ void ApplyRaceLightPatches() {
             sizeof(uintptr_t),
             "ClientRaceLightComponent::onFrameInterpolationUpdate")) {
         ru::mem::PatchBytes(0x141541268, &expectedFalse, sizeof(uintptr_t));
+        return;
     }
+
+    g_raceLightVtablePatched.store(true, std::memory_order_release);
 }
 
 void ApplyFxComponentPatches() {
@@ -246,7 +290,9 @@ void ApplyFxComponentPatches() {
             }
             auto* wheelSim = *reinterpret_cast<fb::ClientRaceWheelComponentSimulation**>(ctx.r15 + 0x338);
             if (wheelSim != nullptr && *reinterpret_cast<void* const*>(wheelSim) != nullptr) {
-                *reinterpret_cast<fb::Vec*>(ctx.rbp - 0x40) = wheelSim->contactNormal();
+                const fb::Vec normal = wheelSim->contactNormal();
+                *reinterpret_cast<fb::Vec*>(ctx.rbp - 0x40) = normal;
+                _mm_storeu_ps(ctx.xmm5.f32, normal);
             }
         },
         g_fxContactNormalMidHook,
@@ -274,22 +320,285 @@ void ApplyFxComponentPatches() {
         }
         ru::mem::PatchBytes(0x14154E9E0, &expectedNoop, sizeof(uintptr_t));
         ru::mem::PatchBytes(0x14154E958, &expectedFalse, sizeof(uintptr_t));
+        return;
     }
+
+    g_fxVtablePatched.store(true, std::memory_order_release);
+}
+
+struct RibbonDistInputs {
+    const uint8_t* pool;
+    uint32_t       maxCount;
+    uint32_t       freeSlots;
+    double         time;
+    float          totalDist;
+    float          prevTotalDist;
+    float          lastRibbonDist;
+    float          timeScale;
+    float          lifetime;
+    float          lastSpawnDir[4];
+    float          moveDir[4];
+    float          spawnRate;
+    float          minCosAngle;
+    uint32_t       angleSpawnCount;
+};
+
+// Pure-SEH reader isolated from C++ destructors so /W4 C2712 cannot trigger.
+bool TryReadRibbonDistInputsSeh(
+    const uint8_t* emitter,
+    const uint8_t* moveDir,
+    const uint8_t* state,
+    RibbonDistInputs& out) noexcept {
+    __try {
+        if (emitter == nullptr || moveDir == nullptr || state == nullptr) {
+            return false;
+        }
+        const uint8_t* pool = *reinterpret_cast<const uint8_t* const*>(emitter + 0xE0);
+        if (pool == nullptr) {
+            return false;
+        }
+
+        out.pool            = pool;
+        out.maxCount        = *reinterpret_cast<const uint32_t*>(pool + 0x08);
+        out.freeSlots       = *reinterpret_cast<const uint32_t*>(pool + 0x10);
+        out.time            = *reinterpret_cast<const double*>(emitter + 0xF8);
+        out.totalDist       = *reinterpret_cast<const float*>(emitter + 0x100);
+        out.prevTotalDist   = *reinterpret_cast<const float*>(emitter + 0x104);
+        out.lastRibbonDist  = *reinterpret_cast<const float*>(emitter + 0x10C);
+        out.timeScale       = 1.0f;
+        out.lifetime        = 0.0f;
+        std::memcpy(out.lastSpawnDir, emitter + 0x120, sizeof(out.lastSpawnDir));
+        std::memcpy(out.moveDir, moveDir, sizeof(out.moveDir));
+        out.angleSpawnCount = *reinterpret_cast<const uint32_t*>(state + 0x00);
+        out.spawnRate       = *reinterpret_cast<const float*>(state + 0x08);
+        out.minCosAngle     = *reinterpret_cast<const float*>(state + 0x0C);
+
+        const uint8_t* tpl = *reinterpret_cast<const uint8_t* const*>(emitter + 0x198);
+        if (tpl != nullptr) {
+            const uint8_t* tplData = *reinterpret_cast<const uint8_t* const*>(tpl + 0x08);
+            if (tplData != nullptr) {
+                const float ts = *reinterpret_cast<const float*>(tplData + 0x44);
+                if (ts > 0.0f && ts < 1000.0f) {
+                    out.timeScale = ts;
+                }
+                const uint8_t* proc = *reinterpret_cast<const uint8_t* const*>(tplData + 0x10);
+                for (uint32_t steps = 0; proc != nullptr && steps < 32u; ++steps) {
+                    const uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(proc);
+                    if (vtbl == kUpdateAgeDataVtable) {
+                        const float lt = *reinterpret_cast<const float*>(proc + 0x30);
+                        if (lt > 0.0f && lt < 1000.0f) {
+                            out.lifetime = lt;
+                        }
+                        break;
+                    }
+                    proc = *reinterpret_cast<const uint8_t* const*>(proc + 0x18);
+                }
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+uint32_t __fastcall hkSpawnRibbonRateDist(void* emitterPtr, const void* moveDirPtr, void* statePtr) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
+
+    auto* emitterBytes = static_cast<uint8_t*>(emitterPtr);
+    const auto* moveDirBytes = static_cast<const uint8_t*>(moveDirPtr);
+    auto* stateBytes = static_cast<uint8_t*>(statePtr);
+
+    RibbonDistInputs in{};
+    if (!TryReadRibbonDistInputsSeh(emitterBytes, moveDirBytes, stateBytes, in)) {
+        return g_spawnRibbonRateDistHook->call<uint32_t>(emitterPtr, moveDirPtr, statePtr);
+    }
+
+    // Cap distance spawn rate dynamically at extreme speeds (e.g. Turbo) so active particles
+    // never saturate MaxCount and leave m_lastRibbonDistance lagging meters behind the emitter.
+    float effectiveRate = in.spawnRate;
+    const float frameDist = (std::max)(0.0f, in.totalDist - in.prevTotalDist);
+    float dt = ru::engine::GetSmoothedFrameDelta();
+    if (!(dt > 1e-4f && dt <= 0.25f)) {
+        dt = 1.0f / 60.0f;
+    }
+    const float speed = frameDist / dt;
+    const float effLifetime = (in.lifetime > 0.0f) ? (in.lifetime / (std::max)(in.timeScale, 0.01f)) : 0.25f;
+    if (effectiveRate > 0.0f && speed > 1.0f && in.maxCount > 4u) {
+        const float budget = 0.85f * static_cast<float>(in.maxCount - 2u);
+        const float maxSustainableRate = budget / (speed * effLifetime);
+        effectiveRate = (std::min)(effectiveRate, (std::max)(0.5f, maxSustainableRate));
+        *reinterpret_cast<float*>(stateBytes + 0x08) = effectiveRate;
+    }
+
+    // Clamp stale m_lastRibbonDistance so newly spawned segments always start inside [prevPos, curPos].
+    float lastRibbonDist = in.lastRibbonDist;
+    if (effectiveRate > 0.0f) {
+        const float step = 1.0f / effectiveRate;
+        const float minValidLastDist = in.prevTotalDist - step * 0.999f;
+        if (lastRibbonDist < minValidLastDist || in.totalDist < lastRibbonDist) {
+            lastRibbonDist = (in.totalDist < lastRibbonDist) ? in.prevTotalDist : minValidLastDist;
+            *reinterpret_cast<float*>(emitterBytes + 0x10C) = lastRibbonDist;
+        }
+    }
+
+    // Engine bug at 0x1402062A6 called floorf(totalDist - lastRibbonDist) * spawnRate,
+    // dropping to 0 spawns whenever frame distance < 1.0 m at >60 FPS. Multiply before floorf.
+    uint32_t distCount = 0u;
+    if (effectiveRate > 0.0f) {
+        const float deltaDist = (std::max)(0.0f, in.totalDist - lastRibbonDist);
+        distCount = static_cast<uint32_t>(std::floor(deltaDist * effectiveRate));
+    }
+    *reinterpret_cast<uint32_t*>(stateBytes + 0x04) = distCount;
+
+    const float lenSq =
+        in.moveDir[0] * in.moveDir[0] +
+        in.moveDir[1] * in.moveDir[1] +
+        in.moveDir[2] * in.moveDir[2];
+    const float dot =
+        in.moveDir[0] * in.lastSpawnDir[0] +
+        in.moveDir[1] * in.lastSpawnDir[1] +
+        in.moveDir[2] * in.lastSpawnDir[2];
+
+    uint32_t angleCount = in.angleSpawnCount;
+    if (lenSq > 1e-6f && in.minCosAngle < 0.999999f && distCount == 0u && dot <= in.minCosAngle) {
+        ++angleCount;
+        *reinterpret_cast<uint32_t*>(stateBytes + 0x00) = angleCount;
+    }
+
+    if (angleCount > 0u || distCount > 0u) {
+        std::memcpy(emitterBytes + 0x120, in.moveDir, sizeof(in.moveDir));
+    }
+
+    const uint32_t isFirst = (in.time == 0.0 && in.maxCount == in.freeSlots) ? 1u : 0u;
+    return distCount + angleCount + isFirst;
+}
+
+void ApplyEmitterRibbonPatches() {
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeRibbonCalls, 200);
+
+    const bool ribbonOk = tx.AddInlineVerified(
+        g_spawnRibbonRateDistHook,
+        kAddrSpawnRibbonRateDist,
+        kAddrSpawnRibbonRateDistEnd,
+        kSigSpawnRibbonRateDist,
+        sizeof(kSigSpawnRibbonRateDist),
+        reinterpret_cast<void*>(&hkSpawnRibbonRateDist),
+        "Emitter::SpawnRibbonRate_dist",
+        true);
+
+    bool turboFlagOk = false;
+    if (ru::mem::IsMemoryReadable(kAddrTurboAccessoryFlagCheck, sizeof(kExpectedTurboAccessoryFlagBytes)) &&
+        VerifyPdataBoundsContaining(kAddrTurboAccessoryFlagCheck, kAddrTurboAccessoryFlagFnBegin, kAddrTurboAccessoryFlagFnEnd)) {
+        turboFlagOk = tx.AddBytePatchVerified(
+            kAddrTurboAccessoryFlagCheck,
+            kExpectedTurboAccessoryFlagBytes,
+            kPatchedTurboAccessoryFlagBytes,
+            sizeof(kExpectedTurboAccessoryFlagBytes),
+            "ClientFxComponent::TurboAccessoryFlagCheck");
+    } else {
+        ru::log::Warn("WheelAndFxInterpolation: ClientFxComponent::TurboAccessoryFlagCheck failed .pdata check; skipping.");
+    }
+
+    if (!ribbonOk && !turboFlagOk) {
+        ru::log::Warn("WheelAndFxInterpolation: emitter ribbon and Turbo accessory patches skipped.");
+        return;
+    }
+
+    g_turboAccessoryPatched.store(turboFlagOk, std::memory_order_release);
+    tx.Commit();
+    ru::log::Info("WheelAndFxInterpolation: applied emitter ribbonSpawnRate (%s) and TurboAccessoryActive (%s) fixes.",
+                  ribbonOk ? "OK" : "SKIPPED",
+                  turboFlagOk ? "OK" : "SKIPPED");
 }
 
 } // namespace
 
 void ApplyWheelAndFxInterpolation() {
+    ApplyEmitterRibbonPatches();
+
     if (!ru::Config::Get().enableVehicleAndCamera) {
-        ru::log::Info("WheelAndFxInterpolation: skipped (EnableVehicleAndCamera=false).");
+        ru::log::Info("WheelAndFxInterpolation: vehicle/FX sync skipped (EnableVehicleAndCamera=false).");
         return;
     }
 
     ApplyWheelNfsPatches();
     ApplyRaceLightPatches();
     ApplyFxComponentPatches();
+    g_vehicleFxPatchesApplied.store(true, std::memory_order_release);
 
     ru::log::Info("WheelAndFxInterpolation: applied null-guarded WheelNFS, ClientRaceLightComponent, and ClientFxComponent hooks.");
+}
+
+void ShutdownWheelAndFxInterpolation() {
+    if (g_raceLightVtablePatched.exchange(false, std::memory_order_acq_rel)) {
+        const uintptr_t patchedLightFn = reinterpret_cast<uintptr_t>(&hkRaceLightOnFrameInterpolationUpdate);
+        const uintptr_t expectedNoop   = kFnNoopStub;
+        const uintptr_t patchedTrue    = kFnReturnTrue;
+        const uintptr_t expectedFalse  = kFnReturnFalse;
+        ru::mem::PatchBytesVerified(
+            0x1415412F0,
+            &patchedLightFn,
+            &expectedNoop,
+            sizeof(uintptr_t),
+            "ClientRaceLightComponent::onFrameInterpolationUpdate(revert)");
+        ru::mem::PatchBytesVerified(
+            0x141541268,
+            &patchedTrue,
+            &expectedFalse,
+            sizeof(uintptr_t),
+            "ClientRaceLightComponent::componentFrameInterpolationUpdateRequired(revert)");
+    }
+
+    if (g_fxVtablePatched.exchange(false, std::memory_order_acq_rel)) {
+        const uintptr_t patchedFxFn   = kFnFxOnPostPhysicsUpdateSync;
+        const uintptr_t expectedNoop  = kFnNoopStub;
+        const uintptr_t patchedTrue   = kFnReturnTrue;
+        const uintptr_t expectedFalse = kFnReturnFalse;
+        ru::mem::PatchBytesVerified(
+            0x14154E9E0,
+            &patchedFxFn,
+            &expectedNoop,
+            sizeof(uintptr_t),
+            "ClientFxComponent::onFrameInterpolationUpdate(revert)");
+        ru::mem::PatchBytesVerified(
+            0x14154E958,
+            &patchedTrue,
+            &expectedFalse,
+            sizeof(uintptr_t),
+            "ClientFxComponent::componentFrameInterpolationUpdateRequired(revert)");
+    }
+
+    g_spawnRibbonRateDistHook->reset();
+    if (g_turboAccessoryPatched.exchange(false, std::memory_order_acq_rel)) {
+        ru::mem::PatchBytesVerified(
+            kAddrTurboAccessoryFlagCheck,
+            kPatchedTurboAccessoryFlagBytes,
+            kExpectedTurboAccessoryFlagBytes,
+            sizeof(kExpectedTurboAccessoryFlagBytes),
+            "ClientFxComponent::TurboAccessoryFlagCheck(revert)");
+    }
+
+    if (g_vehicleFxPatchesApplied.exchange(false, std::memory_order_acq_rel)) {
+        g_wheelGetStateMidHook->reset();
+        g_wheelRotationMidHook->reset();
+        g_wheelContactPosMidHook->reset();
+        g_lightBodyTransformMidHook->reset();
+        g_fxContactNormalMidHook->reset();
+        g_fxContactPosMidHook->reset();
+    }
+
+    if (g_wheelContactNopPatched.exchange(false, std::memory_order_acq_rel)) {
+        ru::mem::PatchBytesVerified(
+            0x1405794ECULL,
+            kNop8,
+            kExpectedContactCall,
+            sizeof(kExpectedContactCall),
+            "WheelNFS::getFrameInterpolationState(restoreContactCall)");
+    }
+
+    ru::hooks::DrainActiveCalls(g_activeRibbonCalls, 200);
+    ru::hooks::DrainActiveCalls(g_activeLightCalls, 200);
 }
 
 } // namespace ru::interp

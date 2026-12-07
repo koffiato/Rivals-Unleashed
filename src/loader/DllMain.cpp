@@ -183,9 +183,9 @@ constexpr SubsystemDesc kSubsystems[] = {
     },
     {
         "WheelAndFxInterpolation",
-        [](const Config& cfg) noexcept { return cfg.enableVehicleAndCamera; },
-        [](const Config&) { interp::ApplyWheelAndFxInterpolation(); },
         nullptr,
+        [](const Config&) { interp::ApplyWheelAndFxInterpolation(); },
+        []() { interp::ShutdownWheelAndFxInterpolation(); },
     },
     {
         "CameraInterpolation",
