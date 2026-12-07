@@ -196,23 +196,56 @@ void ApplyWheelNfsPatches() {
         g_wheelGetStateMidHook,
         "WheelNFS::getState");
 
-    // 2. Slerp wheel spin rotation alongside steering orientation in fb::WheelNFS::getFrameInterpolationState.
-    TryInstallVerifiedMidHook(
-        0x140579150ULL,
-        0x1405790F0ULL,
-        0x140579562ULL,
-        [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleFxCalls);
-            if (ctx.r8 == 0 || ctx.r9 == 0) {
-                return;
-            }
-            const float factor = fb::clamp(ctx.xmm11.f32[0], 0.0f, 1.0f);
-            const fb::Quat prevRotation(_mm_loadu_ps(reinterpret_cast<const float*>(ctx.r8 + 0x30)));
-            const fb::Quat currRotation(_mm_loadu_ps(reinterpret_cast<const float*>(ctx.r9 + 0x30)));
-            _mm_storeu_ps(ctx.xmm9.f32, fb::slerp(prevRotation, currRotation, factor).vec.simdValue);
-        },
-        g_wheelRotationMidHook,
-        "WheelNFS::getFrameInterpolationState(rot)");
+    // 2. Interpolate wheel spin rotation using unwrapped scalar spin angle (WheelState +0x28 / WheelNFS +0xC4)
+    //    around the WheelNFS spin axis (+0x228; note +0x22C is steering axis). Avoids shortest-arc fb::slerp
+    //    reversal above ~115 km/h (DeltaTheta > pi rad per 30 Hz tick) and guards against WheelNFS::reset
+    //    (0x140580FF0) / Havok idle-wake stale prevState mismatches.
+    constexpr uint8_t kExpectedWheelRotationBytes[7] = {0x48, 0x63, 0x81, 0x2C, 0x02, 0x00, 0x00};
+    if (ru::hooks::VerifyPrologueBytes(
+            0x140579150ULL,
+            kExpectedWheelRotationBytes,
+            sizeof(kExpectedWheelRotationBytes),
+            "WheelNFS::getFrameInterpolationState(rot)")) {
+        TryInstallVerifiedMidHook(
+            0x140579150ULL,
+            0x1405790F0ULL,
+            0x140579562ULL,
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleFxCalls);
+                if (ctx.rcx == 0 || ctx.r8 == 0 || ctx.r9 == 0) {
+                    return;
+                }
+                const float factor     = fb::clamp(ctx.xmm11.f32[0], 0.0f, 1.0f);
+                const int32_t spinAxis = *reinterpret_cast<const int32_t*>(ctx.rcx + 0x228);
+                const float prevAngle  = *reinterpret_cast<const float*>(ctx.r8 + 0x28);
+                const float currAngle  = *reinterpret_cast<const float*>(ctx.r9 + 0x28);
+                const float currAngVel = *reinterpret_cast<const float*>(ctx.r9 + 0x48);
+
+                if (spinAxis >= 0 && spinAxis <= 2 &&
+                    std::isfinite(prevAngle) && std::isfinite(currAngle) && std::isfinite(currAngVel)) {
+                    const float rawDelta = currAngle - prevAngle;
+                    const float maxStep  = std::fabs(currAngVel) * kReferenceTick30Hz;
+                    const bool isResetOrStale =
+                        (std::fabs(rawDelta) > maxStep * 1.25f + 0.15f) ||
+                        (std::fabs(rawDelta) > 0.25f && (rawDelta * currAngVel) < -0.05f);
+                    const double effectiveDelta = static_cast<double>(
+                        isResetOrStale ? (currAngVel * kReferenceTick30Hz) : rawDelta);
+                    const double interpAngle =
+                        static_cast<double>(currAngle) - effectiveDelta * static_cast<double>(1.0f - factor);
+                    const double halfAngle = interpAngle * 0.5;
+                    alignas(16) float q[4] = {0.0f, 0.0f, 0.0f, static_cast<float>(std::cos(halfAngle))};
+                    q[spinAxis] = static_cast<float>(std::sin(halfAngle));
+                    _mm_storeu_ps(ctx.xmm9.f32, _mm_load_ps(q));
+                    return;
+                }
+
+                const fb::Quat prevRotation(_mm_loadu_ps(reinterpret_cast<const float*>(ctx.r8 + 0x30)));
+                const fb::Quat currRotation(_mm_loadu_ps(reinterpret_cast<const float*>(ctx.r9 + 0x30)));
+                _mm_storeu_ps(ctx.xmm9.f32, fb::slerp(prevRotation, currRotation, factor).vec.simdValue);
+            },
+            g_wheelRotationMidHook,
+            "WheelNFS::getFrameInterpolationState(rot)");
+    }
 
     // 3. NOP redundant uninterpolated contact call at 0x1405794EC (8 bytes) and lerp contact position at 0x1405794F8.
     if (ru::mem::PatchBytesVerified(
