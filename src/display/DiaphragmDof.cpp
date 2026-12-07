@@ -78,7 +78,7 @@ constexpr uintptr_t kOffGppsForceSpriteFarEnd   = 0xE0ULL; // float (-1 = defer)
 constexpr uintptr_t kOffGppsForceSpriteBlurMax  = 0xE4ULL; // float (-1 = defer)
 
 constexpr uint32_t kMaxKernelTaps = 160U; // Max 6 concentric 7-blade rings = 1 + 7 + 14 + 21 + 28 + 35 + 42 = 148 taps
-constexpr uint32_t kPyramidMips   = 4U;   // Mips 0..3 (W/2, W/4, W/8, W/16) for gap-free solid bokeh discs!
+constexpr uint32_t kPyramidMips   = 5U;   // Mips 0..4 (W/2..W/32) for gap-free solid bokeh discs!
 constexpr float    kPi            = 3.14159265358979323846f;
 
 using FnDrawSpriteDof = void(__fastcall*)(void* pps, void* renderCtx, const void* params);
@@ -328,9 +328,9 @@ PrefilterOut PS_Prefilter(VSOut inp)
 }
 
 // ----------------------------------------------------------------------------
-// Pass 1B: Bleed-Free Energy-Conserving 2x2 Pyramid Downsample (Mips 1..3)
+// Pass 1B: Bleed-Free Energy-Conserving 12-Tap Tent Pyramid Downsample (Mips 1..4)
 // Keeps sharp in-focus car pixels (s.a == 0) completely isolated from Far mips
-// while letting Gather sample adaptive LOD for 100% solid, gap-free 7-blade orbs!
+// while filtering 1-2px HDR highlights cleanly for solid, dot-free 7-blade orbs!
 // ----------------------------------------------------------------------------
 struct PyramidDownOut
 {
@@ -342,48 +342,55 @@ PyramidDownOut PS_DownsamplePyramid(VSOut inp)
 {
     uint sw = 1, sh = 1;
     gHalfFar.GetDimensions(sw, sh);
-    float2 h = 0.5 / float2(max(sw, 1U), max(sh, 1U));
+    float2 t = 1.0 / float2(max(sw, 1U), max(sh, 1U));
 
-    float2 uvs[4] = {
-        inp.uv + float2(-h.x, -h.y),
-        inp.uv + float2( h.x, -h.y),
-        inp.uv + float2(-h.x,  h.y),
-        inp.uv + float2( h.x,  h.y)
+    float2 offs[12] = {
+        float2(-0.5, -0.5), float2( 0.5, -0.5), float2(-0.5,  0.5), float2( 0.5,  0.5),
+        float2(-1.5, -0.5), float2(-1.5,  0.5), float2( 1.5, -0.5), float2( 1.5,  0.5),
+        float2(-0.5, -1.5), float2( 0.5, -1.5), float2(-0.5,  1.5), float2( 0.5,  1.5)
+    };
+    float kW[12] = {
+        3.0, 3.0, 3.0, 3.0,
+        1.0, 1.0, 1.0, 1.0,
+        1.0, 1.0, 1.0, 1.0
     };
 
     float3 farRgb  = 0.0;
     float  farRSum = 0.0;
-    float  farCnt  = 0.0;
+    float  farWSum = 0.0;
 
     float3 nearRgb  = 0.0;
     float  nearRMax = 0.0;
-    float  nearCnt  = 0.0;
+    float  nearWSum = 0.0;
     float3 nearFall = 0.0;
 
     [unroll]
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 12; ++i)
     {
-        float4 sf = gHalfFar.SampleLevel(gPointClamp, uvs[i], 0);
+        float2 uv = inp.uv + offs[i] * t;
+        float  w  = kW[i];
+
+        float4 sf = gHalfFar.SampleLevel(gPointClamp, uv, 0);
         if (sf.a > 0.08)
         {
-            farRgb  += sf.rgb;
-            farRSum += sf.a;
-            farCnt  += 1.0;
+            farRgb  += sf.rgb * w;
+            farRSum += sf.a * w;
+            farWSum += w;
         }
 
-        float4 sn = gHalfNear.SampleLevel(gPointClamp, uvs[i], 0);
-        nearFall += sn.rgb * 0.25;
+        float4 sn = gHalfNear.SampleLevel(gPointClamp, uv, 0);
+        nearFall += sn.rgb * (w * (1.0 / 20.0));
         if (sn.a > 0.08)
         {
-            nearRgb  += sn.rgb;
-            nearCnt  += 1.0;
+            nearRgb  += sn.rgb * w;
+            nearWSum += w;
             nearRMax  = max(nearRMax, sn.a);
         }
     }
 
     PyramidDownOut o;
-    o.farMip  = (farCnt  > 0.5) ? float4(farRgb  / farCnt,  farRSum / farCnt) : float4(0.0, 0.0, 0.0, 0.0);
-    o.nearMip = (nearCnt > 0.5) ? float4(nearRgb / nearCnt, nearRMax)         : float4(nearFall, 0.0);
+    o.farMip  = (farWSum  > 1e-5) ? float4(farRgb  / farWSum,  farRSum / farWSum) : float4(0.0, 0.0, 0.0, 0.0);
+    o.nearMip = (nearWSum > 1e-5) ? float4(nearRgb / nearWSum, nearRMax)          : float4(nearFall, 0.0);
     return o;
 }
 )HLSL" R"HLSL(
@@ -472,7 +479,7 @@ GatherOut PS_DiaphragmGather(VSOut inp)
         float2 uvScale = gRcpHalfSize * centerFarR;
         // Adaptive mip LOD fills Voronoi footprint between concentric rings -> ZERO sparse-tap holes!
         float  tapSpacingPx = centerFarR * gRcpRingCount;
-        float  farLod       = clamp(log2(max(tapSpacingPx * 0.68, 1.0)), 0.0, 3.0);
+        float  farLod       = clamp(log2(max(tapSpacingPx * 1.18, 1.0)), 0.0, 4.0);
 
         [loop]
         for (int i = 0; i < tapCount; ++i)
@@ -492,25 +499,21 @@ GatherOut PS_DiaphragmGather(VSOut inp)
             }
 
             float2 suv = inp.uv + off * uvScale;
-            float4 sp  = gHalfFar.SampleLevel(gPointClamp, suv, farLod);
-            if (sp.a > 0.10)
+            float4 s   = gHalfFar.SampleLevel(gLinearClamp, suv, farLod);
+            float  sR  = s.a;
+            if (sR > 0.08)
             {
-                float4 s   = gHalfFar.SampleLevel(gLinearClamp, suv, farLod);
-                float  sR  = s.a;
-                if (sR > 0.10)
-                {
-                    float covFrac   = saturate(sR / sp.a);
-                    float effR      = sp.a;
-                    float tapDistPx = length(off) * centerFarR;
-                    float reach     = smoothstep(tapDistPx - 1.5, tapDistPx - 0.1, effR + 0.75);
-                    float depthGate = saturate(effR / max(centerFarR * 0.65, 0.25));
-                    // Specular bokeh highlight prominence (cancels out identically on uniform sky/road!)
-                    float3 normRgb  = s.rgb / max(covFrac, 0.15);
-                    float luma      = dot(normRgb, float3(0.2126, 0.7152, 0.0722));
-                    float hlBoost   = 1.0 + smoothstep(0.35, 4.0, luma) * gBokehHighlightPop;
-                    float w         = k.z * ceMask * reach * depthGate * hlBoost;
-                    farAcc += float4(s.rgb * w, w * covFrac);
-                }
+                float4 sp        = gHalfFar.SampleLevel(gPointClamp, suv, farLod);
+                float  effR      = max(sp.a, sR);
+                float  covFrac   = saturate(sR / max(effR, 1e-4));
+                float  tapDistPx = length(off) * centerFarR;
+                float  reach     = smoothstep(tapDistPx - 1.5, tapDistPx - 0.1, effR + 0.75);
+                float  depthGate = saturate(effR / max(centerFarR * 0.65, 0.25));
+                // Specular bokeh highlight prominence (without inverting partial foreground coverage)
+                float  luma      = dot(s.rgb, float3(0.2126, 0.7152, 0.0722));
+                float  hlBoost   = 1.0 + smoothstep(0.50, 5.0, luma) * gBokehHighlightPop;
+                float  w         = k.z * ceMask * reach * depthGate * hlBoost;
+                farAcc += float4(s.rgb * w, w * covFrac);
             }
         }
 
@@ -535,7 +538,7 @@ GatherOut PS_DiaphragmGather(VSOut inp)
         float  covSum   = 0.0;
         float  wTotal   = 0.0;
         float2 uvScale  = gRcpHalfSize * dilNearR;
-        float  nearLod  = clamp(log2(max(dilNearR * gRcpRingCount * 0.90, 1.0)), 0.0, 3.0);
+        float  nearLod  = clamp(log2(max(dilNearR * gRcpRingCount * 1.18, 1.0)), 0.0, 4.0);
 
         [loop]
         for (int i = 0; i < tapCount; ++i)
@@ -736,8 +739,8 @@ uint32_t                  g_rtHalfH       = 0;
 uint32_t                  g_rtTileW       = 0;
 uint32_t                  g_rtTileH       = 0;
 
-PyramidTarget             g_rtFarPyr{};     // Half-res RGBA16F 4-mip pyramid (bleed-free Far color + radius)
-PyramidTarget             g_rtNearPyr{};    // Half-res RGBA16F 4-mip pyramid (Near color + radius)
+PyramidTarget             g_rtFarPyr{};     // Half-res RGBA16F 5-mip pyramid (bleed-free Far color + radius)
+PyramidTarget             g_rtNearPyr{};    // Half-res RGBA16F 5-mip pyramid (Near color + radius)
 RenderTargetPair          g_rtCocHalf{};    // Half-res RG16F   (maxNearR, maxFarR)
 RenderTargetPair          g_rtFarB{};       // Half-res RGBA16F (Direct crisp Far Gather -> Composite!)
 RenderTargetPair          g_rtNearB{};      // Half-res RGBA16F (Near Gather output)
@@ -851,8 +854,8 @@ int Build7BladeCinemaKernel(float fStop, int ringCount, DofKernelCB& outCb, floa
         // Asymmetric Spherical Aberration:
         //   Far: punchy glowing outer cinema rim (u^4 concentrates luminous ring cleanly on the 7-blade perimeter!)
         //   Near: creamy feathered soft-edge melt (Rim = 0.0)
-        const float centerFar = 1.0f - 0.74f * curve.farRim;
-        const float rimFar    = 1.0f + 1.85f * curve.farRim;
+        const float centerFar = 1.0f - 0.32f * curve.farRim;
+        const float rimFar    = 1.0f + 0.95f * curve.farRim;
         const float u2        = u * u;
         wFar  = centerFar + (rimFar - centerFar) * (u2 * u2);
         wNear = 0.90f * (1.0f - 0.36f * u2);
@@ -1617,9 +1620,9 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
     int targetRings = 4;
     if (pm.active && pm.captureBoost) {
         targetRings = 6; // 148 taps: museum-grade 4K PNG bokeh!
-    } else if (estHalfRadius <= 4.5f) {
+    } else if (estHalfRadius <= 3.5f) {
         targetRings = 3; // 43 taps: crisp ~0.45ms @ 4K
-    } else if (estHalfRadius <= 11.5f) {
+    } else if (estHalfRadius <= 9.0f) {
         targetRings = 4; // 71 taps: sharp 7-blade ~0.75ms @ 4K
     } else {
         targetRings = 5; // 106 taps: lush wide-open f/1.4 ~1.15ms @ 4K
@@ -1648,7 +1651,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
     fcb.catsEyeStrength   = g_cachedCatsEye;
     fcb.tapCountF         = static_cast<float>(g_cachedTapCount);
     fcb.rcpRingCount      = 1.0f / static_cast<float>((std::max)(targetRings, 1));
-    fcb.bokehHighlightPop = 1.85f;
+    fcb.bokehHighlightPop = 0.55f;
 
     {
         D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -1709,7 +1712,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
             in.d3dCtx->PSSetShaderResources(0, 2, p1Srvs);
             in.d3dCtx->Draw(3, 0);
 
-            // Pass 1B: Bleed-Free 3-Level Pyramid Downsample (Mips 1..3: W/4, W/8, W/16)
+            // Pass 1B: Bleed-Free 4-Level Pyramid Downsample (Mips 1..4: W/4, W/8, W/16, W/32)
             // Gives PS_DiaphragmGather hardware trilinear Voronoi footprints -> 100% SOLID, gap-free 7-blade bokeh!
             in.d3dCtx->PSSetShader(g_psDownsamplePyr, nullptr, 0);
             for (uint32_t m = 1; m < kPyramidMips; ++m) {
