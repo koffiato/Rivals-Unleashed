@@ -3,6 +3,7 @@
 
 #include "core/Memory.h"
 
+#include <excpt.h>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -55,17 +56,19 @@ bool SafeWriteU8(uintptr_t addr, uint8_t val) noexcept;
 template <typename T>
 void WriteFieldSafe(uintptr_t fieldAddr, const T& value) noexcept {
     static_assert(std::is_trivially_copyable_v<T>, "WriteFieldSafe requires trivially copyable types");
-    if (!IsPlausibleUserPtr(fieldAddr)) {
+    constexpr unsigned long kExceptionAccessViolation = 0xC0000005UL;
+    if (!IsPlausibleUserPtr(fieldAddr) || fieldAddr > (0x00007FFFFFFEFFFFULL - sizeof(T))) {
         return;
     }
     bool wroteDirect = false;
+    unsigned long exCode = 0;
     __try {
         *reinterpret_cast<T*>(fieldAddr) = value;
         wroteDirect = true;
-    } __except (1 /* EXCEPTION_EXECUTE_HANDLER */) {
+    } __except ((exCode = GetExceptionCode()), 1 /* EXCEPTION_EXECUTE_HANDLER */) {
         wroteDirect = false;
     }
-    if (!wroteDirect) {
+    if (!wroteDirect && exCode == kExceptionAccessViolation) {
         (void)ru::mem::PatchBytes(fieldAddr, &value, sizeof(T));
     }
 }

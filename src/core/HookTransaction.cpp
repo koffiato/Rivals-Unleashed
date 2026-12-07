@@ -106,7 +106,8 @@ bool HookTransaction::AddInline(
     if (m_count >= kMaxEntries || target == 0 || detour == nullptr) {
         return false;
     }
-    auto res = safetyhook::InlineHook::create(reinterpret_cast<void*>(target), detour);
+    auto res = safetyhook::InlineHook::create(
+        reinterpret_cast<void*>(target), detour, safetyhook::InlineHook::StartDisabled);
     if (!res) {
         ru::log::Error(
             "HookTransaction: SafetyHookInline failed for %s @ 0x%llX.",
@@ -115,6 +116,14 @@ bool HookTransaction::AddInline(
         return false;
     }
     slot = std::move(*res);
+    if (const auto enableRes = slot->enable(); !enableRes) {
+        slot->reset();
+        ru::log::Error(
+            "HookTransaction: SafetyHookInline enable failed for %s @ 0x%llX.",
+            label ? label : "<unnamed>",
+            static_cast<unsigned long long>(target));
+        return false;
+    }
     Entry& e = m_entries[m_count++];
     e.kind             = Kind::Inline;
     e.slotPtr          = &slot;
@@ -192,14 +201,14 @@ bool HookTransaction::AddVtablePatch(
             static_cast<unsigned long long>(slotAddr));
         return false;
     }
-    if (outOrig != nullptr) {
+    if (outOrig != nullptr && prev != nullptr && prev != newFunc) {
         *outOrig = prev;
     }
     Entry& e = m_entries[m_count++];
     e.kind             = Kind::Vtable;
     e.target           = slotAddr;
     e.origPtr          = prev;
-    e.revertOnRollback = (prev != newFunc);
+    e.revertOnRollback = (prev != nullptr && prev != newFunc);
     return true;
 }
 
@@ -232,8 +241,8 @@ bool HookTransaction::AddBytePatchVerified(
 
 void HookTransaction::Rollback() noexcept {
     bool anyHookReset = false;
-    while (m_count > 0) {
-        const Entry& e = m_entries[--m_count];
+    for (size_t idx = m_count; idx > 0; --idx) {
+        const Entry& e = m_entries[idx - 1u];
         if (!e.revertOnRollback) {
             continue;
         }
@@ -241,7 +250,7 @@ void HookTransaction::Rollback() noexcept {
             case Kind::Inline: {
                 auto* slot = static_cast<ru::NoDestruct<SafetyHookInline>*>(e.slotPtr);
                 if (slot != nullptr && **slot) {
-                    (*slot)->reset();
+                    (*slot)->disable();
                     anyHookReset = true;
                 }
                 break;
@@ -249,7 +258,7 @@ void HookTransaction::Rollback() noexcept {
             case Kind::Mid: {
                 auto* slot = static_cast<ru::NoDestruct<SafetyHookMid>*>(e.slotPtr);
                 if (slot != nullptr && **slot) {
-                    (*slot)->reset();
+                    (*slot)->disable();
                     anyHookReset = true;
                 }
                 break;
@@ -257,6 +266,7 @@ void HookTransaction::Rollback() noexcept {
             case Kind::Vtable: {
                 if (e.target != 0 && e.origPtr != nullptr) {
                     (void)ru::mem::PatchVtableSlot(e.target, e.origPtr, nullptr);
+                    anyHookReset = true;
                 }
                 break;
             }
@@ -274,6 +284,24 @@ void HookTransaction::Rollback() noexcept {
             (void)DrainActiveCalls(*m_drainU32, m_drainMs);
         } else if (m_drainI32 != nullptr) {
             (void)DrainActiveCalls(*m_drainI32, m_drainMs);
+        }
+    }
+
+    while (m_count > 0) {
+        const Entry& e = m_entries[--m_count];
+        if (!e.revertOnRollback) {
+            continue;
+        }
+        if (e.kind == Kind::Inline) {
+            auto* slot = static_cast<ru::NoDestruct<SafetyHookInline>*>(e.slotPtr);
+            if (slot != nullptr && **slot) {
+                (*slot)->reset();
+            }
+        } else if (e.kind == Kind::Mid) {
+            auto* slot = static_cast<ru::NoDestruct<SafetyHookMid>*>(e.slotPtr);
+            if (slot != nullptr && **slot) {
+                (*slot)->reset();
+            }
         }
     }
 }

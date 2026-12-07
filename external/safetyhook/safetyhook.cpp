@@ -448,16 +448,16 @@ static bool decode(ZydisDecodedInstruction* ix, uint8_t* ip) {
     return ZYAN_SUCCESS(ZydisDecoderDecodeInstruction(&decoder, nullptr, ip, 15, ix));
 }
 
-std::expected<InlineHook, InlineHook::Error> InlineHook::create(void* target, void* destination) {
-    return create(Allocator::global(), target, destination);
+std::expected<InlineHook, InlineHook::Error> InlineHook::create(void* target, void* destination, Flags flags) {
+    return create(Allocator::global(), target, destination, flags);
 }
 
 std::expected<InlineHook, InlineHook::Error> InlineHook::create(
-    const std::shared_ptr<Allocator>& allocator, void* target, void* destination) {
+    const std::shared_ptr<Allocator>& allocator, void* target, void* destination, Flags flags) {
     InlineHook hook{};
 
     if (const auto setup_result =
-            hook.setup(allocator, reinterpret_cast<uint8_t*>(target), reinterpret_cast<uint8_t*>(destination));
+            hook.setup(allocator, reinterpret_cast<uint8_t*>(target), reinterpret_cast<uint8_t*>(destination), flags);
         !setup_result) {
         return std::unexpected{setup_result.error()};
     }
@@ -480,10 +480,14 @@ InlineHook& InlineHook::operator=(InlineHook&& other) noexcept {
         m_trampoline = std::move(other.m_trampoline);
         m_trampoline_size = other.m_trampoline_size;
         m_original_bytes = std::move(other.m_original_bytes);
+        m_enabled = other.m_enabled;
+        m_type = other.m_type;
 
         other.m_target = 0;
         other.m_destination = 0;
         other.m_trampoline_size = 0;
+        other.m_enabled = false;
+        other.m_type = Type::Unset;
     }
 
     return *this;
@@ -498,13 +502,15 @@ void InlineHook::reset() {
 }
 
 std::expected<void, InlineHook::Error> InlineHook::setup(
-    const std::shared_ptr<Allocator>& allocator, uint8_t* target, uint8_t* destination) {
+    const std::shared_ptr<Allocator>& allocator, uint8_t* target, uint8_t* destination, Flags flags) {
     m_target = target;
     m_destination = destination;
+    m_enabled = false;
+    m_type = Type::Unset;
 
-    if (auto e9_result = e9_hook(allocator); !e9_result) {
+    if (auto e9_result = e9_hook(allocator, flags); !e9_result) {
 #ifdef _M_X64
-        if (auto ff_result = ff_hook(allocator); !ff_result) {
+        if (auto ff_result = ff_hook(allocator, flags); !ff_result) {
             return ff_result;
         }
 #else
@@ -515,7 +521,7 @@ std::expected<void, InlineHook::Error> InlineHook::setup(
     return {};
 }
 
-std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr<Allocator>& allocator) {
+std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr<Allocator>& allocator, Flags flags) {
     m_original_bytes.clear();
     m_trampoline_size = sizeof(TrampolineEpilogueE9);
 
@@ -631,24 +637,17 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
     emit_jmp_e9(src, dst);
 #endif
 
-    // jmp from original to trampoline.
-    execute_while_frozen(
-        [this, &trampoline_epilogue] {
-            const auto src = m_target;
-            const auto dst = reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_destination);
-            emit_jmp_e9(src, dst, m_original_bytes.size());
-        },
-        [this](uint32_t, HANDLE, CONTEXT& ctx) {
-            for (size_t i = 0; i < m_original_bytes.size(); ++i) {
-                fix_ip(ctx, m_target + i, m_trampoline.data() + i);
-            }
-        });
+    m_type = Type::E9;
+
+    if ((flags & StartDisabled) == 0) {
+        return enable();
+    }
 
     return {};
 }
 
 #ifdef _M_X64
-std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr<Allocator>& allocator) {
+std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr<Allocator>& allocator, Flags flags) {
     m_original_bytes.clear();
     m_trampoline_size = sizeof(TrampolineEpilogueFF);
     ZydisDecodedInstruction ix{};
@@ -688,28 +687,67 @@ std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr
     auto data = reinterpret_cast<uint8_t*>(&trampoline_epilogue->original_address);
     emit_jmp_ff(src, dst, data);
 
-    // jmp from original to trampoline.
-    execute_while_frozen(
-        [this] {
-            const auto src = m_target;
-            const auto dst = m_destination;
-            const auto data = src + sizeof(JmpFF);
-            emit_jmp_ff(src, dst, data, m_original_bytes.size());
-        },
-        [this](uint32_t, HANDLE, CONTEXT& ctx) {
-            for (size_t i = 0; i < m_original_bytes.size(); ++i) {
-                fix_ip(ctx, m_target + i, m_trampoline.data() + i);
-            }
-        });
+    m_type = Type::FF;
+
+    if ((flags & StartDisabled) == 0) {
+        return enable();
+    }
 
     return {};
 }
 #endif
 
-void InlineHook::destroy() {
+std::expected<void, InlineHook::Error> InlineHook::enable() {
     std::scoped_lock lock{m_mutex};
 
-    if (!m_trampoline) {
+    if (!m_trampoline || m_enabled) {
+        return {};
+    }
+
+    if (m_type == Type::E9) {
+        auto trampoline_epilogue = reinterpret_cast<TrampolineEpilogueE9*>(
+            m_trampoline.address() + m_trampoline_size - sizeof(TrampolineEpilogueE9));
+
+        execute_while_frozen(
+            [this, trampoline_epilogue] {
+                const auto src = m_target;
+                const auto dst = reinterpret_cast<uint8_t*>(&trampoline_epilogue->jmp_to_destination);
+                emit_jmp_e9(src, dst, m_original_bytes.size());
+            },
+            [this](uint32_t, HANDLE, CONTEXT& ctx) {
+                for (size_t i = 0; i < m_original_bytes.size(); ++i) {
+                    fix_ip(ctx, m_target + i, m_trampoline.data() + i);
+                }
+            });
+
+        m_enabled = true;
+    }
+#ifdef _M_X64
+    else if (m_type == Type::FF) {
+        execute_while_frozen(
+            [this] {
+                const auto src = m_target;
+                const auto dst = m_destination;
+                const auto data = src + sizeof(JmpFF);
+                emit_jmp_ff(src, dst, data, m_original_bytes.size());
+            },
+            [this](uint32_t, HANDLE, CONTEXT& ctx) {
+                for (size_t i = 0; i < m_original_bytes.size(); ++i) {
+                    fix_ip(ctx, m_target + i, m_trampoline.data() + i);
+                }
+            });
+
+        m_enabled = true;
+    }
+#endif
+
+    return {};
+}
+
+void InlineHook::disable() {
+    std::scoped_lock lock{m_mutex};
+
+    if (!m_trampoline || !m_enabled) {
         return;
     }
 
@@ -724,7 +762,19 @@ void InlineHook::destroy() {
             }
         });
 
+    m_enabled = false;
+}
+
+void InlineHook::destroy() {
+    std::scoped_lock lock{m_mutex};
+
+    if (!m_trampoline) {
+        return;
+    }
+
+    disable();
     m_trampoline.free();
+    m_type = Type::Unset;
 }
 } // namespace safetyhook
 
@@ -888,6 +938,10 @@ MidHook& MidHook::operator=(MidHook&& other) noexcept {
     return *this;
 }
 
+void MidHook::disable() {
+    m_hook.disable();
+}
+
 void MidHook::reset() {
     *this = {};
 }
@@ -917,7 +971,7 @@ std::expected<void, MidHook::Error> MidHook::setup(
     store(m_stub.data() + 0x47, m_stub.data() + m_stub.size() - 8);
 #endif
 
-    auto hook_result = InlineHook::create(allocator, m_target, m_stub.data());
+    auto hook_result = InlineHook::create(allocator, m_target, m_stub.data(), InlineHook::StartDisabled);
 
     if (!hook_result) {
         m_stub.free();
@@ -931,6 +985,12 @@ std::expected<void, MidHook::Error> MidHook::setup(
 #else
     store(m_stub.data() + sizeof(asm_data) - 4, m_hook.trampoline().data());
 #endif
+
+    if (const auto enable_result = m_hook.enable(); !enable_result) {
+        m_hook.reset();
+        m_stub.free();
+        return std::unexpected{Error::bad_inline_hook(enable_result.error())};
+    }
 
     return {};
 }

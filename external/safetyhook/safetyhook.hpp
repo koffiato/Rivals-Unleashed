@@ -209,6 +209,11 @@ namespace safetyhook {
 /// @brief An inline hook.
 class InlineHook final {
 public:
+    enum Flags : int {
+        Default = 0,
+        StartDisabled = 1,
+    };
+
     /// @brief Error type for InlineHook.
     struct Error {
         /// @brief The type of error.
@@ -268,36 +273,44 @@ public:
     /// @return The InlineHook or an InlineHook::Error if an error occurred.
     /// @note This will use the default global Allocator.
     /// @note If you don't care about error handling, use the easy API (safetyhook::create_inline).
-    [[nodiscard]] static std::expected<InlineHook, Error> create(void* target, void* destination);
+    [[nodiscard]] static std::expected<InlineHook, Error> create(
+        void* target, void* destination, Flags flags = Default);
 
     /// @brief Create an inline hook.
     /// @param target The address of the function to hook.
     /// @param destination The destination address.
+    /// @param flags Optional creation flags.
     /// @return The InlineHook or an InlineHook::Error if an error occurred.
     /// @note This will use the default global Allocator.
     /// @note If you don't care about error handling, use the easy API (safetyhook::create_inline).
-    [[nodiscard]] static std::expected<InlineHook, Error> create(FnPtr auto target, FnPtr auto destination) {
-        return create(reinterpret_cast<void*>(target), reinterpret_cast<void*>(destination));
+    [[nodiscard]] static std::expected<InlineHook, Error> create(
+        FnPtr auto target, FnPtr auto destination, Flags flags = Default) {
+        return create(reinterpret_cast<void*>(target), reinterpret_cast<void*>(destination), flags);
     }
 
     /// @brief Create an inline hook with a given Allocator.
     /// @param allocator The allocator to use.
     /// @param target The address of the function to hook.
     /// @param destination The destination address.
+    /// @param flags Optional creation flags.
     /// @return The InlineHook or an InlineHook::Error if an error occurred.
     /// @note If you don't care about error handling, use the easy API (safetyhook::create_inline).
     [[nodiscard]] static std::expected<InlineHook, Error> create(
-        const std::shared_ptr<Allocator>& allocator, void* target, void* destination);
+        const std::shared_ptr<Allocator>& allocator, void* target, void* destination, Flags flags = Default);
 
     /// @brief Create an inline hook with a given Allocator.
     /// @param allocator The allocator to use.
     /// @param target The address of the function to hook.
     /// @param destination The destination address.
+    /// @param flags Optional creation flags.
     /// @return The InlineHook or an InlineHook::Error if an error occurred.
     /// @note If you don't care about error handling, use the easy API (safetyhook::create_inline).
     [[nodiscard]] static std::expected<InlineHook, Error> create(
-        const std::shared_ptr<Allocator>& allocator, FnPtr auto target, FnPtr auto destination) {
-        return create(allocator, reinterpret_cast<void*>(target), reinterpret_cast<void*>(destination));
+        const std::shared_ptr<Allocator>& allocator,
+        FnPtr auto target,
+        FnPtr auto destination,
+        Flags flags = Default) {
+        return create(allocator, reinterpret_cast<void*>(target), reinterpret_cast<void*>(destination), flags);
     }
 
     InlineHook() = default;
@@ -306,6 +319,15 @@ public:
     InlineHook& operator=(const InlineHook&) = delete;
     InlineHook& operator=(InlineHook&& other) noexcept;
     ~InlineHook();
+
+    /// @brief Enable the hook (patches target bytes).
+    [[nodiscard]] std::expected<void, Error> enable();
+
+    /// @brief Disable the hook (restores target bytes while keeping the trampoline alive).
+    void disable();
+
+    /// @brief Tests whether the hook is currently enabled.
+    [[nodiscard]] bool enabled() const { return m_enabled; }
 
     /// @brief Reset the hook.
     /// @details This will restore the original function and remove the hook.
@@ -457,19 +479,27 @@ public:
     }
 
 private:
+    enum class Type : uint8_t {
+        Unset = 0,
+        E9,
+        FF,
+    };
+
     uint8_t* m_target{};
     uint8_t* m_destination{};
     Allocation m_trampoline{};
     std::vector<uint8_t> m_original_bytes{};
     uintptr_t m_trampoline_size{};
     std::recursive_mutex m_mutex{};
+    bool m_enabled{false};
+    Type m_type{Type::Unset};
 
     std::expected<void, Error> setup(
-        const std::shared_ptr<Allocator>& allocator, uint8_t* target, uint8_t* destination);
-    std::expected<void, Error> e9_hook(const std::shared_ptr<Allocator>& allocator);
+        const std::shared_ptr<Allocator>& allocator, uint8_t* target, uint8_t* destination, Flags flags);
+    std::expected<void, Error> e9_hook(const std::shared_ptr<Allocator>& allocator, Flags flags);
 
 #ifdef _M_X64
-    std::expected<void, Error> ff_hook(const std::shared_ptr<Allocator>& allocator);
+    std::expected<void, Error> ff_hook(const std::shared_ptr<Allocator>& allocator, Flags flags);
 #endif
 
     void destroy();
@@ -632,6 +662,9 @@ public:
     MidHook& operator=(const MidHook&) = delete;
     MidHook& operator=(MidHook&& other) noexcept;
     ~MidHook() = default;
+
+    /// @brief Disable the mid-hook (restores target bytes while keeping stub and trampoline alive).
+    void disable();
 
     /// @brief Reset the hook.
     /// @details This will remove the hook and free the stub.
