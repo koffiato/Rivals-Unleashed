@@ -1636,7 +1636,6 @@ bool ComputeNonPau0VoiceCmdSeh(
 
 void __fastcall Hooked_UpdateGraphVoices(void* graphRunner) {
     ScopedHookCallGuard hookGuard;
-    const FnUpdateGraphVoices orig = g_updateGraphVoicesHook->original<FnUpdateGraphVoices>();
 
     GraphRunnerVoicesInfo preInfo{};
     SavedSpawnGate        savedGates[256]{};
@@ -1646,8 +1645,8 @@ void __fastcall Hooked_UpdateGraphVoices(void* graphRunner) {
         SuppressPausedNonPau0SpawnsSeh(preInfo, savedGates, savedGateCount);
     }
 
-    if (orig != nullptr) {
-        orig(graphRunner);
+    if (*g_updateGraphVoicesHook) {
+        g_updateGraphVoicesHook->call<void>(graphRunner);
     }
 
     if (hadPreInfo && savedGateCount > 0u) {
@@ -2609,6 +2608,7 @@ void PumpSingletonUpdater(uintptr_t globalPtrAddr, uintptr_t expectedFnAddr, fb:
 }
 
 void OnPostUISystemUpdate(float realDeltaTime) {
+    ScopedHookCallGuard hookGuard;
     if (!g_pausedByUs.load(std::memory_order_acquire) || !engine::IsSimulationPaused()) {
         return;
     }
@@ -2700,14 +2700,18 @@ void ResetSessionClockOffset() noexcept {
     ReleaseSRWLockExclusive(&g_clockLock);
 }
 
-double GetSessionClockTimeLockedSeh(void* clockPtr, uintptr_t key, FnGetSessionClockTime orig) noexcept {
+double CallOrigSessionClockTime(void* clockPtr) noexcept {
+    return (*g_getSessionClockTimeHook) ? g_getSessionClockTimeHook->call<double>(clockPtr) : 0.0;
+}
+
+double GetSessionClockTimeLockedSeh(void* clockPtr, uintptr_t key) noexcept {
     double outVal = 0.0;
 
     // Serialize original call (pure lock-free QPC math on [clockPtr + 0xA0..0xB8]) together
     // with slot->lastRaw / virtual offset updates to eliminate data & preemption races.
     AcquireSRWLockExclusive(&g_clockLock);
     __try {
-        const double rawNow = orig(clockPtr);
+        const double rawNow = CallOrigSessionClockTime(clockPtr);
 
         double curTotalPausedSec = g_totalPausedSec;
         if (g_clockPaused) {
@@ -2795,12 +2799,11 @@ double __fastcall Hooked_GetSessionClockTime(void* clockPtr) {
         return 0.0;
     }
 
-    const FnGetSessionClockTime orig = g_getSessionClockTimeHook->original<FnGetSessionClockTime>();
-    if (!orig) {
+    if (!*g_getSessionClockTimeHook) {
         return 0.0;
     }
 
-    return GetSessionClockTimeLockedSeh(clockPtr, key, orig);
+    return GetSessionClockTimeLockedSeh(clockPtr, key);
 }
 
 void EngagePause(void* mainPtr, const PauseGateSnapshot& snap) noexcept {
@@ -2836,7 +2839,6 @@ void DisengagePause(void* mainPtr, GateFailReason reason) noexcept {
 
 bool __fastcall Hooked_MainUpdate(void* mainPtr) {
     ScopedHookCallGuard hookGuard;
-    const FnMainUpdate orig = g_mainUpdateHook->original<FnMainUpdate>();
 
     const bool photoModeWantsPause = g_photoModePauseRequested.load(std::memory_order_acquire);
     const bool photoModeWantsSlowMo = g_photoModeTimeScaleActive.load(std::memory_order_acquire);
@@ -2918,7 +2920,7 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
         ResetSessionClockOffset();
     }
 
-    return orig ? orig(mainPtr) : false;
+    return (*g_mainUpdateHook) ? g_mainUpdateHook->call<bool>(mainPtr) : false;
 }
 
 } // namespace
@@ -3081,21 +3083,29 @@ void ShutdownSinglePlayerPauseFix() {
     }
 
     if (*g_mainUpdateHook) {
+        g_mainUpdateHook->disable();
+    }
+    if (*g_updateGraphVoicesHook) {
+        g_updateGraphVoicesHook->disable();
+    }
+    if (*g_getSessionClockTimeHook) {
+        g_getSessionClockTimeHook->disable();
+    }
+
+    // Drain any in-flight hook calls before destroying trampolines or cleaning up audio state.
+    if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 50)) {
+        log::Warn("SinglePlayerPauseFix: %u hook call(s) still active at shutdown.",
+                  g_activeHookCalls.load(std::memory_order_acquire));
+    }
+
+    if (*g_mainUpdateHook) {
         g_mainUpdateHook->reset();
     }
     if (*g_updateGraphVoicesHook) {
         g_updateGraphVoicesHook->reset();
     }
-    AcquireSRWLockExclusive(&g_clockLock);
     if (*g_getSessionClockTimeHook) {
         g_getSessionClockTimeHook->reset();
-    }
-    ReleaseSRWLockExclusive(&g_clockLock);
-
-    // Drain any in-flight hook calls before cleaning up audio state.
-    if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 50)) {
-        log::Warn("SinglePlayerPauseFix: %u hook call(s) still active at shutdown.",
-                  g_activeHookCalls.load(std::memory_order_acquire));
     }
 
     RestoreSavedTimeScaleIfActive();

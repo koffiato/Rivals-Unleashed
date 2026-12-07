@@ -2,6 +2,7 @@
 #include "gameplay/IntroSkipFix.h"
 
 #include "core/Config.h"
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "frostbite/Types.h"
@@ -222,9 +223,11 @@ FnPlayVideoDtor      g_origPlayVideoDtor        = nullptr;
 FnPlayVideoOnMessage g_origPlayVideoOnMessage   = nullptr;
 FnUISystemUpdate     g_origUISystemUpdate       = nullptr;
 FnUISystemUpdate     g_origRaceUISystemUpdate   = nullptr;
-FnEntityEvent        g_origClientPresenceEvent  = nullptr;
+std::atomic<FnEntityEvent> g_origClientPresenceEvent{nullptr};
+std::atomic<uint32_t>      g_activePresenceCalls{0};
 
 void __fastcall Hooked_ClientPresenceEntityEvent(void* self, const EntityEventView* ev) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePresenceCalls);
     if (self != nullptr && ev != nullptr && ev->eventId == kEventIdBootSignIn && Config::Get().skipServerShutdownPopups) {
         auto getOnlineMgr = reinterpret_cast<FnGetOnlineManager>(kAddrGetOnlineManager);
         auto onSkipSignIn = reinterpret_cast<FnOnlineManagerOnSkipSignIn>(kAddrOnlineManagerOnSkipSignIn);
@@ -246,8 +249,8 @@ void __fastcall Hooked_ClientPresenceEntityEvent(void* self, const EntityEventVi
         return;
     }
 
-    if (g_origClientPresenceEvent) {
-        g_origClientPresenceEvent(self, ev);
+    if (const FnEntityEvent orig = g_origClientPresenceEvent.load(std::memory_order_acquire)) {
+        orig(self, ev);
     }
 }
 
@@ -1349,20 +1352,22 @@ void InstallStartupPopupBypassHook() {
         return;
     }
 
-    g_origClientPresenceEvent = *reinterpret_cast<const FnEntityEvent*>(kVtableSlotClientPresenceEvent);
+    g_origClientPresenceEvent.store(
+        *reinterpret_cast<const FnEntityEvent*>(kVtableSlotClientPresenceEvent),
+        std::memory_order_release);
     void* orig = nullptr;
     if (mem::PatchVtableSlot(
             kVtableSlotClientPresenceEvent,
             reinterpret_cast<void*>(&Hooked_ClientPresenceEntityEvent),
             &orig)) {
         if (orig) {
-            g_origClientPresenceEvent = reinterpret_cast<FnEntityEvent>(orig);
+            g_origClientPresenceEvent.store(reinterpret_cast<FnEntityEvent>(orig), std::memory_order_release);
         }
         log::Info(
             "StartupFlow: installed ClientPresenceEntity::event startup popup bypass at vtable slot 0x%llX.",
             static_cast<unsigned long long>(kVtableSlotClientPresenceEvent));
     } else {
-        g_origClientPresenceEvent = nullptr;
+        g_origClientPresenceEvent.store(nullptr, std::memory_order_release);
         log::Error(
             "StartupFlow: failed to patch ClientPresenceEntity vtable slot 0x%llX.",
             static_cast<unsigned long long>(kVtableSlotClientPresenceEvent));
@@ -1370,12 +1375,13 @@ void InstallStartupPopupBypassHook() {
 }
 
 void ShutdownStartupPopupBypassHook() {
-    if (g_origClientPresenceEvent) {
+    if (const FnEntityEvent orig = g_origClientPresenceEvent.load(std::memory_order_acquire)) {
         mem::PatchVtableSlot(
             kVtableSlotClientPresenceEvent,
-            reinterpret_cast<void*>(g_origClientPresenceEvent),
+            reinterpret_cast<void*>(orig),
             nullptr);
-        g_origClientPresenceEvent = nullptr;
+        (void)ru::hooks::DrainActiveCalls(g_activePresenceCalls, 200);
+        g_origClientPresenceEvent.store(nullptr, std::memory_order_release);
     }
 }
 

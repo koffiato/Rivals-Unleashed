@@ -114,13 +114,14 @@ using FnSpawnerStartCountdown     = void(__fastcall*)(void* spawner, uint64_t si
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid> g_hpSpawnerEmptyCopHook{};
-FnSpawnerOnAiSpawnFailed    g_origSpawnerOnAiSpawnFailed     = nullptr;
-FnSpawnerOnAiSpawnSucceeded g_origSpawnerOnAiSpawnSucceeded  = nullptr;
-FnSpawnerListenerSpawnHook  g_origAiWaypointRacerCanSpawn    = nullptr;
-FnSpawnerListenerSpawnHook  g_origAiWaypointRacerDoSpawn     = nullptr;
-FnSpawnerListenerSpawnHook  g_origAiHpCopCanSpawn            = nullptr;
-FnRaceGameModeInit          g_origRaceGameModeInit           = nullptr;
-std::atomic<bool>           g_hooksInstalled{false};
+std::atomic<FnSpawnerOnAiSpawnFailed>    g_origSpawnerOnAiSpawnFailed{nullptr};
+std::atomic<FnSpawnerOnAiSpawnSucceeded> g_origSpawnerOnAiSpawnSucceeded{nullptr};
+std::atomic<FnSpawnerListenerSpawnHook>  g_origAiWaypointRacerCanSpawn{nullptr};
+std::atomic<FnSpawnerListenerSpawnHook>  g_origAiWaypointRacerDoSpawn{nullptr};
+std::atomic<FnSpawnerListenerSpawnHook>  g_origAiHpCopCanSpawn{nullptr};
+std::atomic<FnRaceGameModeInit>          g_origRaceGameModeInit{nullptr};
+std::atomic<bool>                        g_hooksInstalled{false};
+std::atomic<uint32_t>                    g_activeHookCalls{0};
 alignas(16) float           g_lastHpFallbackStartPos[4]      = {0.0f, 0.0f, 0.0f, 0.0f};
 
 ru::seh::FaultSite g_resolveLauncherFault{"EventSpawnerFix::ResolveLauncher"};
@@ -305,8 +306,9 @@ bool AdvanceSpawnerToCountdownSeh(void* spawner, uintptr_t spawnerAddr) noexcept
 }
 
 void __fastcall Hooked_SpawnerOnAiSpawnSucceeded(void* spawner, void* spawnedAiVec) {
-    if (g_origSpawnerOnAiSpawnSucceeded) {
-        g_origSpawnerOnAiSpawnSucceeded(spawner, spawnedAiVec);
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    if (const FnSpawnerOnAiSpawnSucceeded orig = g_origSpawnerOnAiSpawnSucceeded.load(std::memory_order_acquire)) {
+        orig(spawner, spawnedAiVec);
     }
 
     const auto spawnerAddr = reinterpret_cast<uintptr_t>(spawner);
@@ -325,17 +327,19 @@ void __fastcall Hooked_SpawnerOnAiSpawnSucceeded(void* spawner, void* spawnedAiV
 }
 
 void __fastcall Hooked_SpawnerOnAiSpawnFailed(void* spawner) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     const auto spawnerAddr = reinterpret_cast<uintptr_t>(spawner);
     uintptr_t spawnerState = 0;
     const uintptr_t hpAddr = ResolveActiveHotPursuitLauncherFromSpawnerSeh(spawnerAddr, spawnerState);
 
-    if (hpAddr != 0 && g_origSpawnerOnAiSpawnSucceeded != nullptr) {
+    const FnSpawnerOnAiSpawnSucceeded origSucceeded = g_origSpawnerOnAiSpawnSucceeded.load(std::memory_order_acquire);
+    if (hpAddr != 0 && origSucceeded != nullptr) {
         // Gate A (async fallback): AI spawn manager (0x140B58790) rejected spawn in WaitingForAiSpawnState (+0x4E8)
         // due to full Heat-4 ambient cop AI budget -> promote cleanly via empty-vector onAiSpawnSucceeded
         // so HP transitions WaitingForAiSpawn (+0x438) -> WaitingForAiAlive (+0x4D8) -> Countdown (+0x578).
         if (spawnerState == (spawnerAddr + 0x4E8ULL)) {
             uintptr_t emptyAiVec[4] = {0, 0, 0, 0};
-            g_origSpawnerOnAiSpawnSucceeded(spawner, emptyAiVec);
+            origSucceeded(spawner, emptyAiVec);
             bool spawnedEmpty = false;
             ApplySpawnerFreeRoamWaitOverrideSeh(spawnerAddr, spawnedEmpty);
             log::Info(
@@ -355,15 +359,15 @@ void __fastcall Hooked_SpawnerOnAiSpawnFailed(void* spawner) {
         }
     }
 
-    if (g_origSpawnerOnAiSpawnFailed) {
-        g_origSpawnerOnAiSpawnFailed(spawner);
+    if (const FnSpawnerOnAiSpawnFailed origFailed = g_origSpawnerOnAiSpawnFailed.load(std::memory_order_acquire)) {
+        origFailed(spawner);
     }
 }
 
 bool __fastcall Hooked_AiWaypointRacerCanSpawn(void* listener, void* pendingPlayersSet, void* leaderPlayer) {
-    const bool ok = g_origAiWaypointRacerCanSpawn
-                        ? g_origAiWaypointRacerCanSpawn(listener, pendingPlayersSet, leaderPlayer)
-                        : true;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    const FnSpawnerListenerSpawnHook origCan = g_origAiWaypointRacerCanSpawn.load(std::memory_order_acquire);
+    const bool ok = origCan ? origCan(listener, pendingPlayersSet, leaderPlayer) : true;
     if (ok) {
         return true;
     }
@@ -384,9 +388,9 @@ bool __fastcall Hooked_AiWaypointRacerCanSpawn(void* listener, void* pendingPlay
 }
 
 bool __fastcall Hooked_AiHpCopCanSpawn(void* listener, void* pendingPlayersSet, void* leaderPlayer) {
-    const bool ok = g_origAiHpCopCanSpawn
-                        ? g_origAiHpCopCanSpawn(listener, pendingPlayersSet, leaderPlayer)
-                        : true;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    const FnSpawnerListenerSpawnHook origCan = g_origAiHpCopCanSpawn.load(std::memory_order_acquire);
+    const bool ok = origCan ? origCan(listener, pendingPlayersSet, leaderPlayer) : true;
     if (ok) {
         return true;
     }
@@ -407,9 +411,9 @@ bool __fastcall Hooked_AiHpCopCanSpawn(void* listener, void* pendingPlayersSet, 
 }
 
 bool __fastcall Hooked_AiWaypointRacerDoSpawn(void* listener, void* pendingPlayersSet, void* leaderPlayer) {
-    const bool ok = g_origAiWaypointRacerDoSpawn
-                        ? g_origAiWaypointRacerDoSpawn(listener, pendingPlayersSet, leaderPlayer)
-                        : true;
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    const FnSpawnerListenerSpawnHook origDo = g_origAiWaypointRacerDoSpawn.load(std::memory_order_acquire);
+    const bool ok = origDo ? origDo(listener, pendingPlayersSet, leaderPlayer) : true;
     if (ok) {
         return true;
     }
@@ -419,7 +423,8 @@ bool __fastcall Hooked_AiWaypointRacerDoSpawn(void* listener, void* pendingPlaye
         kVtableAiWaypointRacerListener);
     uintptr_t spawnerState = 0;
     const uintptr_t hpAddr = ResolveActiveHotPursuitLauncherFromSpawnerSeh(spawnerAddr, spawnerState);
-    if (hpAddr != 0 && spawnerState == (spawnerAddr + 0x4E8ULL) && g_origSpawnerOnAiSpawnSucceeded != nullptr) {
+    if (hpAddr != 0 && spawnerState == (spawnerAddr + 0x4E8ULL) &&
+        g_origSpawnerOnAiSpawnSucceeded.load(std::memory_order_acquire) != nullptr) {
         // Mirror Frostbite's multiplayer 0-AI-slot path @ 0x140B27978..0x140B27A03 so 0x140B7CB30
         // creates [spawner+0x3B0] and returns true to 0x140B7A735, registering the human Racer in
         // spawner->m_pendingPlayers (+0x2C0 @ 0x140B7A7A9) instead of launching with 0 participants!
@@ -435,8 +440,9 @@ bool __fastcall Hooked_AiWaypointRacerDoSpawn(void* listener, void* pendingPlaye
 }
 
 void __fastcall Hooked_RaceGameModeInitFromLaunchInfo(void* raceGameMode, void* launchInfo) {
-    if (g_origRaceGameModeInit) {
-        g_origRaceGameModeInit(raceGameMode, launchInfo);
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    if (const FnRaceGameModeInit origInit = g_origRaceGameModeInit.load(std::memory_order_acquire)) {
+        origInit(raceGameMode, launchInfo);
     }
     if (SanitizeRaceGameModeCentroidSeh(reinterpret_cast<uintptr_t>(raceGameMode))) {
         log::Warn(
@@ -446,6 +452,7 @@ void __fastcall Hooked_RaceGameModeInitFromLaunchInfo(void* raceGameMode, void* 
 }
 
 void OnHpSpawnerEmptyCopList(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     uintptr_t spawnerState = 0;
     const uintptr_t hpAddr = ResolveActiveHotPursuitLauncherFromSpawnerSeh(ctx.r13, spawnerState);
     if (hpAddr == 0) {
@@ -601,14 +608,15 @@ void InstallEventSpawnerFix() {
     void* origRaceInit  = *reinterpret_cast<void* const*>(kVtableSlotRaceGameModeInit);
 
     // Pre-populate original pointers before publishing vtable entries so concurrent calls never see nullptr.
-    g_origSpawnerOnAiSpawnSucceeded = reinterpret_cast<FnSpawnerOnAiSpawnSucceeded>(origSpawnOk);
-    g_origSpawnerOnAiSpawnFailed    = reinterpret_cast<FnSpawnerOnAiSpawnFailed>(origSpawnFail);
-    g_origAiWaypointRacerCanSpawn   = reinterpret_cast<FnSpawnerListenerSpawnHook>(origRacerCan);
-    g_origAiWaypointRacerDoSpawn    = reinterpret_cast<FnSpawnerListenerSpawnHook>(origRacerDo);
-    g_origAiHpCopCanSpawn           = reinterpret_cast<FnSpawnerListenerSpawnHook>(origHpCopCan);
-    g_origRaceGameModeInit          = reinterpret_cast<FnRaceGameModeInit>(origRaceInit);
+    g_origSpawnerOnAiSpawnSucceeded.store(reinterpret_cast<FnSpawnerOnAiSpawnSucceeded>(origSpawnOk), std::memory_order_release);
+    g_origSpawnerOnAiSpawnFailed.store(reinterpret_cast<FnSpawnerOnAiSpawnFailed>(origSpawnFail), std::memory_order_release);
+    g_origAiWaypointRacerCanSpawn.store(reinterpret_cast<FnSpawnerListenerSpawnHook>(origRacerCan), std::memory_order_release);
+    g_origAiWaypointRacerDoSpawn.store(reinterpret_cast<FnSpawnerListenerSpawnHook>(origRacerDo), std::memory_order_release);
+    g_origAiHpCopCanSpawn.store(reinterpret_cast<FnSpawnerListenerSpawnHook>(origHpCopCan), std::memory_order_release);
+    g_origRaceGameModeInit.store(reinterpret_cast<FnRaceGameModeInit>(origRaceInit), std::memory_order_release);
 
     ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 200);
     if (!tx.AddMid(g_hpSpawnerEmptyCopHook, kAddrSpawnerEmptyCopMidHook, &OnHpSpawnerEmptyCopList, "HotPursuitFix::EmptyCopList") ||
         !tx.AddVtablePatch(kVtableSlotSpawnerOnAiSpawnSucceeded, reinterpret_cast<void*>(&Hooked_SpawnerOnAiSpawnSucceeded), &origSpawnOk, "HotPursuitFix::vtSpawnOk") ||
         !tx.AddVtablePatch(kVtableSlotSpawnerOnAiSpawnFailed, reinterpret_cast<void*>(&Hooked_SpawnerOnAiSpawnFailed), &origSpawnFail, "HotPursuitFix::vtSpawnFail") ||
@@ -616,23 +624,24 @@ void InstallEventSpawnerFix() {
         !tx.AddVtablePatch(kVtableSlotAiRacerDoSpawn, reinterpret_cast<void*>(&Hooked_AiWaypointRacerDoSpawn), &origRacerDo, "HotPursuitFix::vtRacerDo") ||
         !tx.AddVtablePatch(kVtableSlotAiHpCopCanSpawn, reinterpret_cast<void*>(&Hooked_AiHpCopCanSpawn), &origHpCopCan, "HotPursuitFix::vtHpCopCan") ||
         !tx.AddVtablePatch(kVtableSlotRaceGameModeInit, reinterpret_cast<void*>(&Hooked_RaceGameModeInitFromLaunchInfo), &origRaceInit, "HotPursuitFix::vtRaceInit")) {
-        g_origSpawnerOnAiSpawnSucceeded = nullptr;
-        g_origSpawnerOnAiSpawnFailed    = nullptr;
-        g_origAiWaypointRacerCanSpawn   = nullptr;
-        g_origAiWaypointRacerDoSpawn    = nullptr;
-        g_origAiHpCopCanSpawn           = nullptr;
-        g_origRaceGameModeInit          = nullptr;
+        tx.Rollback();
+        g_origSpawnerOnAiSpawnSucceeded.store(nullptr, std::memory_order_release);
+        g_origSpawnerOnAiSpawnFailed.store(nullptr, std::memory_order_release);
+        g_origAiWaypointRacerCanSpawn.store(nullptr, std::memory_order_release);
+        g_origAiWaypointRacerDoSpawn.store(nullptr, std::memory_order_release);
+        g_origAiHpCopCanSpawn.store(nullptr, std::memory_order_release);
+        g_origRaceGameModeInit.store(nullptr, std::memory_order_release);
         return;
     }
 
     tx.Commit();
 
-    g_origSpawnerOnAiSpawnSucceeded = reinterpret_cast<FnSpawnerOnAiSpawnSucceeded>(origSpawnOk);
-    g_origSpawnerOnAiSpawnFailed    = reinterpret_cast<FnSpawnerOnAiSpawnFailed>(origSpawnFail);
-    g_origAiWaypointRacerCanSpawn   = reinterpret_cast<FnSpawnerListenerSpawnHook>(origRacerCan);
-    g_origAiWaypointRacerDoSpawn    = reinterpret_cast<FnSpawnerListenerSpawnHook>(origRacerDo);
-    g_origAiHpCopCanSpawn           = reinterpret_cast<FnSpawnerListenerSpawnHook>(origHpCopCan);
-    g_origRaceGameModeInit          = reinterpret_cast<FnRaceGameModeInit>(origRaceInit);
+    g_origSpawnerOnAiSpawnSucceeded.store(reinterpret_cast<FnSpawnerOnAiSpawnSucceeded>(origSpawnOk), std::memory_order_release);
+    g_origSpawnerOnAiSpawnFailed.store(reinterpret_cast<FnSpawnerOnAiSpawnFailed>(origSpawnFail), std::memory_order_release);
+    g_origAiWaypointRacerCanSpawn.store(reinterpret_cast<FnSpawnerListenerSpawnHook>(origRacerCan), std::memory_order_release);
+    g_origAiWaypointRacerDoSpawn.store(reinterpret_cast<FnSpawnerListenerSpawnHook>(origRacerDo), std::memory_order_release);
+    g_origAiHpCopCanSpawn.store(reinterpret_cast<FnSpawnerListenerSpawnHook>(origHpCopCan), std::memory_order_release);
+    g_origRaceGameModeInit.store(reinterpret_cast<FnRaceGameModeInit>(origRaceInit), std::memory_order_release);
     g_hooksInstalled.store(true, std::memory_order_release);
 
     log::Info(
@@ -652,31 +661,37 @@ void ShutdownEventSpawnerFix() {
         return;
     }
 
-    if (g_origRaceGameModeInit) {
-        mem::PatchVtableSlot(kVtableSlotRaceGameModeInit, reinterpret_cast<void*>(g_origRaceGameModeInit), nullptr);
-        g_origRaceGameModeInit = nullptr;
+    if (*g_hpSpawnerEmptyCopHook) {
+        g_hpSpawnerEmptyCopHook->disable();
     }
-    if (g_origAiHpCopCanSpawn) {
-        mem::PatchVtableSlot(kVtableSlotAiHpCopCanSpawn, reinterpret_cast<void*>(g_origAiHpCopCanSpawn), nullptr);
-        g_origAiHpCopCanSpawn = nullptr;
+    if (const auto orig = g_origRaceGameModeInit.load(std::memory_order_acquire)) {
+        mem::PatchVtableSlot(kVtableSlotRaceGameModeInit, reinterpret_cast<void*>(orig), nullptr);
     }
-    if (g_origAiWaypointRacerDoSpawn) {
-        mem::PatchVtableSlot(kVtableSlotAiRacerDoSpawn, reinterpret_cast<void*>(g_origAiWaypointRacerDoSpawn), nullptr);
-        g_origAiWaypointRacerDoSpawn = nullptr;
+    if (const auto orig = g_origAiHpCopCanSpawn.load(std::memory_order_acquire)) {
+        mem::PatchVtableSlot(kVtableSlotAiHpCopCanSpawn, reinterpret_cast<void*>(orig), nullptr);
     }
-    if (g_origAiWaypointRacerCanSpawn) {
-        mem::PatchVtableSlot(kVtableSlotAiRacerCanSpawn, reinterpret_cast<void*>(g_origAiWaypointRacerCanSpawn), nullptr);
-        g_origAiWaypointRacerCanSpawn = nullptr;
+    if (const auto orig = g_origAiWaypointRacerDoSpawn.load(std::memory_order_acquire)) {
+        mem::PatchVtableSlot(kVtableSlotAiRacerDoSpawn, reinterpret_cast<void*>(orig), nullptr);
     }
-    if (g_origSpawnerOnAiSpawnFailed) {
-        mem::PatchVtableSlot(kVtableSlotSpawnerOnAiSpawnFailed, reinterpret_cast<void*>(g_origSpawnerOnAiSpawnFailed), nullptr);
-        g_origSpawnerOnAiSpawnFailed = nullptr;
+    if (const auto orig = g_origAiWaypointRacerCanSpawn.load(std::memory_order_acquire)) {
+        mem::PatchVtableSlot(kVtableSlotAiRacerCanSpawn, reinterpret_cast<void*>(orig), nullptr);
     }
-    if (g_origSpawnerOnAiSpawnSucceeded) {
-        mem::PatchVtableSlot(kVtableSlotSpawnerOnAiSpawnSucceeded, reinterpret_cast<void*>(g_origSpawnerOnAiSpawnSucceeded), nullptr);
-        g_origSpawnerOnAiSpawnSucceeded = nullptr;
+    if (const auto orig = g_origSpawnerOnAiSpawnFailed.load(std::memory_order_acquire)) {
+        mem::PatchVtableSlot(kVtableSlotSpawnerOnAiSpawnFailed, reinterpret_cast<void*>(orig), nullptr);
     }
+    if (const auto orig = g_origSpawnerOnAiSpawnSucceeded.load(std::memory_order_acquire)) {
+        mem::PatchVtableSlot(kVtableSlotSpawnerOnAiSpawnSucceeded, reinterpret_cast<void*>(orig), nullptr);
+    }
+
+    (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
+
     g_hpSpawnerEmptyCopHook->reset();
+    g_origRaceGameModeInit.store(nullptr, std::memory_order_release);
+    g_origAiHpCopCanSpawn.store(nullptr, std::memory_order_release);
+    g_origAiWaypointRacerDoSpawn.store(nullptr, std::memory_order_release);
+    g_origAiWaypointRacerCanSpawn.store(nullptr, std::memory_order_release);
+    g_origSpawnerOnAiSpawnFailed.store(nullptr, std::memory_order_release);
+    g_origSpawnerOnAiSpawnSucceeded.store(nullptr, std::memory_order_release);
 }
 
 } // namespace ru::gameplay

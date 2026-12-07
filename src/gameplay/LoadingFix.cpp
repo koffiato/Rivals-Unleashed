@@ -599,8 +599,8 @@ void __fastcall Hooked_CasBundleUpdate(void* self) {
     // Compute turbo-slice decision right before CasBundleReadManager::update schedules turboLoop
     // (0x14017E9A6 -> 0x14070F7D0) so the worker job reads a pure acquire-atomic bool.
     RefreshTurboSliceDecision();
-    if (const auto orig = g_casBundleUpdateHook->original<FnCasBundleUpdate>()) {
-        orig(self);
+    if (*g_casBundleUpdateHook) {
+        g_casBundleUpdateHook->call<void>(self);
     }
 }
 
@@ -610,8 +610,8 @@ void __fastcall Hooked_CasBundleTurboLoop(void* self, uint64_t isTurbo) {
     if (g_shouldUseTurboSlice.load(std::memory_order_acquire)) {
         effectiveTurbo = 1ULL;
     }
-    if (const auto orig = g_casBundleTurboLoopHook->original<FnCasBundleTurboLoop>()) {
-        orig(self, effectiveTurbo);
+    if (*g_casBundleTurboLoopHook) {
+        g_casBundleTurboLoopHook->call<void>(self, effectiveTurbo);
     }
 }
 
@@ -671,8 +671,8 @@ void __fastcall Hooked_ThreadSleep(uint32_t milliseconds) {
             return;
         }
     }
-    if (const auto orig = g_threadSleepHook->original<FnThreadSleep>()) {
-        orig(milliseconds);
+    if (*g_threadSleepHook) {
+        g_threadSleepHook->call<void>(milliseconds);
     }
 }
 
@@ -684,8 +684,7 @@ bool __fastcall Hooked_UiLoadingShow(void* self, bool immediate) {
         // ([self + 0x118] == 1), removing the extra 300 ms State 4 timer wait.
         immediate = true;
     }
-    const auto orig = g_uiLoadingShowHook->original<FnUiLoadingTransition>();
-    return orig ? orig(self, immediate) : false;
+    return (*g_uiLoadingShowHook) ? g_uiLoadingShowHook->call<bool>(self, immediate) : false;
 }
 
 bool __fastcall Hooked_UiLoadingHide(void* self, bool immediate) {
@@ -696,8 +695,7 @@ bool __fastcall Hooked_UiLoadingHide(void* self, bool immediate) {
         // synchronously 300 ms into live gameplay.
         immediate = true;
     }
-    const auto orig = g_uiLoadingHideHook->original<FnUiLoadingTransition>();
-    return orig ? orig(self, immediate) : false;
+    return (*g_uiLoadingHideHook) ? g_uiLoadingHideHook->call<bool>(self, immediate) : false;
 }
 
 } // namespace
@@ -862,11 +860,17 @@ void ShutdownLoadingFixes() {
     };
     for (auto* hook : kHooks) {
         if (*hook && **hook) {
-            (*hook)->reset();
+            (*hook)->disable();
         }
     }
 
     (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
+
+    for (auto* hook : kHooks) {
+        if (*hook && **hook) {
+            (*hook)->reset();
+        }
+    }
 }
 
 } // namespace ru::gameplay

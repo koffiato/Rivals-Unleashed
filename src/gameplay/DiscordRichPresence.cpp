@@ -3,6 +3,7 @@
 
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
+#include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "gameplay/DiscordIpcClient.h"
@@ -463,8 +464,6 @@ void __fastcall Hooked_OnRichPresenceChanged(void* self) {
 
     if (static_cast<bool>(*g_onRichPresenceChangedHook)) {
         g_onRichPresenceChangedHook->call<void>(self);
-    } else {
-        reinterpret_cast<FnOnRichPresenceChanged>(kAddrOnRichPresenceChanged)(self);
     }
 
     if (!self) {
@@ -516,8 +515,6 @@ void __fastcall Hooked_SetRichPresenceCarMap(void* onlineWrapper, const void* ca
 
     if (static_cast<bool>(*g_setRichPresenceCarMapHook)) {
         g_setRichPresenceCarMapHook->call<void>(onlineWrapper, carMap);
-    } else {
-        reinterpret_cast<FnSetRichPresenceCarMap>(kAddrSetRichPresenceCarMap)(onlineWrapper, carMap);
     }
 }
 
@@ -526,8 +523,6 @@ void __fastcall Hooked_SetRichPresenceState(void* onlineWrapper, const NativeRic
 
     if (static_cast<bool>(*g_setRichPresenceStateHook)) {
         g_setRichPresenceStateHook->call<void>(onlineWrapper, state);
-    } else {
-        reinterpret_cast<FnSetRichPresenceState>(kAddrSetRichPresenceState)(onlineWrapper, state);
     }
 
     if (!state || !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(state))) {
@@ -553,6 +548,30 @@ void __fastcall Hooked_SetRichPresenceState(void* onlineWrapper, const NativeRic
     } else {
         ru::seh::ReportFaultOnce(g_faultStateFallback);
     }
+}
+
+bool VerifyLocLookupWithHookTolerance() noexcept {
+    if (!ru::hooks::VerifyFunctionPdata(kAddrLocLookup, kAddrLocLookupEnd, "LocLookup", true)) {
+        return false;
+    }
+    if (!ru::mem::IsMemoryReadable(kAddrLocLookup, sizeof(kSigLocLookup))) {
+        ru::log::Warn("DiscordRichPresence: LocLookup prologue unreadable.");
+        return false;
+    }
+    const auto* bytes = reinterpret_cast<const uint8_t*>(kAddrLocLookup);
+    if (std::memcmp(bytes, kSigLocLookup, sizeof(kSigLocLookup)) == 0) {
+        return true;
+    }
+    if (bytes[0] == 0xE9u &&
+        std::memcmp(bytes + 5u, kSigLocLookup + 5u, sizeof(kSigLocLookup) - 5u) == 0) {
+        return true;
+    }
+    if (bytes[0] == 0xFFu && bytes[1] == 0x25u &&
+        std::memcmp(bytes + 14u, kSigLocLookup + 14u, sizeof(kSigLocLookup) - 14u) == 0) {
+        return true;
+    }
+    ru::log::Warn("DiscordRichPresence: LocLookup prologue signature mismatch.");
+    return false;
 }
 
 } // namespace
@@ -583,13 +602,7 @@ void InstallDiscordRichPresence(bool enabled, const char* clientIdOverride) noex
             sizeof(kSigLocFormatString),
             "LocFormatString",
             true) &&
-        ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrLocLookup,
-            kAddrLocLookupEnd,
-            kSigLocLookup,
-            sizeof(kSigLocLookup),
-            "LocLookup",
-            true) &&
+        VerifyLocLookupWithHookTolerance() &&
         ru::hooks::VerifyFunctionPdataAndPrologue(
             kAddrLocGetLanguage,
             kAddrLocGetLanguageEnd,
@@ -704,16 +717,25 @@ bool IsDiscordRichPresenceEnabled() noexcept {
 
 void ShutdownDiscordRichPresence() noexcept {
     const bool wasInstalled = g_installed.exchange(false, std::memory_order_acq_rel);
-    g_enabled.store(false, std::memory_order_release);
 
     if (wasInstalled) {
+        if (*g_onRichPresenceChangedHook) {
+            g_onRichPresenceChangedHook->disable();
+        }
+        if (*g_setRichPresenceCarMapHook) {
+            g_setRichPresenceCarMapHook->disable();
+        }
+        if (*g_setRichPresenceStateHook) {
+            g_setRichPresenceStateHook->disable();
+        }
+        (void)ru::hooks::DrainActiveCalls(g_activeHookCalls);
         g_onRichPresenceChangedHook->reset();
         g_setRichPresenceCarMapHook->reset();
         g_setRichPresenceStateHook->reset();
-        (void)ru::hooks::DrainActiveCalls(g_activeHookCalls);
     }
 
     AcquireSRWLockExclusive(&g_toggleLock);
+    g_enabled.store(false, std::memory_order_release);
     g_ipcClient->Stop();
     ReleaseSRWLockExclusive(&g_toggleLock);
 

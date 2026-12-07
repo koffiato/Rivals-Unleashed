@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "gameplay/DiscordIpcClient.h"
 
+#include "core/Logger.h"
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -101,14 +103,53 @@ std::string ClampUtf8(std::string_view input, size_t maxBytes) {
 
     std::string trimmed = cleaned.substr(start, end - start);
     if (trimmed.size() > maxBytes) {
-        size_t cut = maxBytes;
-        while (cut > 0 && (static_cast<unsigned char>(trimmed[cut]) & 0xC0u) == 0x80u) {
-            --cut;
+        trimmed.resize(maxBytes);
+    }
+
+    // Strip any trailing incomplete or malformed UTF-8 sequences (both after maxBytes
+    // truncation and if the caller passed a pre-truncated string).
+    size_t validEnd = trimmed.size();
+    while (validEnd > 0) {
+        const unsigned char last = static_cast<unsigned char>(trimmed[validEnd - 1]);
+        if (last < 0x80u) {
+            break;
         }
-        trimmed.resize(cut);
-        while (!trimmed.empty() && trimmed.back() == ' ') {
-            trimmed.pop_back();
+        size_t seqStart = validEnd;
+        while (seqStart > 0 && (static_cast<unsigned char>(trimmed[seqStart - 1]) & 0xC0u) == 0x80u) {
+            --seqStart;
         }
+        if (seqStart == 0) {
+            validEnd = 0;
+            break;
+        }
+        --seqStart;
+        const unsigned char lead = static_cast<unsigned char>(trimmed[seqStart]);
+        if (lead < 0x80u) {
+            // Orphaned continuation byte(s) after ASCII.
+            validEnd = seqStart + 1u;
+            break;
+        }
+        size_t expectedLen = 0u;
+        if (lead >= 0xC2u && lead <= 0xDFu) {
+            expectedLen = 2u;
+        } else if (lead >= 0xE0u && lead <= 0xEFu) {
+            expectedLen = 3u;
+        } else if (lead >= 0xF0u && lead <= 0xF4u) {
+            expectedLen = 4u;
+        }
+        const size_t actualLen = validEnd - seqStart;
+        if (expectedLen == 0u || actualLen < expectedLen) {
+            validEnd = seqStart;
+            continue;
+        }
+        if (actualLen > expectedLen) {
+            validEnd = seqStart + expectedLen;
+        }
+        break;
+    }
+    trimmed.resize(validEnd);
+    while (!trimmed.empty() && trimmed.back() == ' ') {
+        trimmed.pop_back();
     }
 
     if (trimmed.size() < 2u) {
@@ -923,7 +964,14 @@ void DiscordIpcClient::Stop() noexcept {
         SetEvent(impl->stopEvent);
     }
     if (impl->thread) {
-        WaitForSingleObject(impl->thread, INFINITE);
+        const DWORD waitRes = WaitForSingleObject(impl->thread, 2000u);
+        if (waitRes != WAIT_OBJECT_0) {
+            ru::log::Warn(
+                "DiscordIpcClient: worker thread did not exit within 2000 ms (wait=0x%lX); skipping cleanup to avoid UAF.",
+                static_cast<unsigned long>(waitRes));
+            ReleaseSRWLockExclusive(AsSrwLock(m_lifecycleLock));
+            return;
+        }
         CloseHandle(impl->thread);
         impl->thread = nullptr;
     }
