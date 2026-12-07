@@ -1134,10 +1134,10 @@ void __fastcall Hook_Dx11RenderDevice_UnlockTexture(
     g_hookDx11UnlockTexture->fastcall<void>(device, tex, mipLevel);
 }
 
-void __fastcall Hook_Vem_UpdateStates(void* vem) {
+void __fastcall Hook_Vem_UpdateStates(void* vem, const void* renderViewState) {
     ActiveHookCallGuard guard(g_activeHookCalls);
 
-    g_hookVemUpdateStates->fastcall<void>(vem);
+    g_hookVemUpdateStates->fastcall<void>(vem, renderViewState);
 
     // Apply Photo Mode World live GPU Car Wetness (ShaderParams) via single shared VEM hook.
     if (vem != nullptr) {
