@@ -40,6 +40,9 @@ constexpr LocEntry kCustomStrings[] = {
     {"ID_RU_SP_PAUSE", "Pause in Single-Player"},
     {"ID_RU_SP_PAUSE_HELP",
      "Pauses gameplay simulation and world audio when opening the Pause Menu while driving in Single-Player mode."},
+    {"ID_RU_DISCORD_RP", "Discord Rich Presence"},
+    {"ID_RU_DISCORD_RP_HELP",
+     "Shows your live Redview County activity and vehicle on Discord. Automatically connects or reconnects if Discord starts or restarts while playing."},
 
     // GAME Settings - Photo Mode
     {"ID_RU_PHOTO_MODE_ENABLE", "Photo Mode"},

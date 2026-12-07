@@ -972,6 +972,13 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         "ID_RU_SP_PAUSE",
         "ID_RU_SP_PAUSE_HELP");
 
+    void* discordRpRef = CloneWidgetRef(templateSelectorRef, "ru_discord_rich_presence");
+    void* discordRpIface = CreateSelectorListInterfaceData(
+        tmplListIface,
+        fallbackIfaceFlags,
+        "ID_RU_DISCORD_RP",
+        "ID_RU_DISCORD_RP_HELP");
+
     void* pmEnableRef = CloneWidgetRef(templateSelectorRef, "ru_photo_mode_enable");
     void* pmEnableIface = CreateSelectorListInterfaceData(
         tmplListIface,
@@ -1001,6 +1008,7 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         "ID_RU_PHOTO_MODE_CROP_GUIDE_HELP");
 
     if (!impulseRef || !impulseIface || !skipIntroRef || !skipIntroIface || !spPauseRef || !spPauseIface ||
+        !discordRpRef || !discordRpIface ||
         !pmEnableRef || !pmEnableIface || !pmButtonRef || !pmButtonIface ||
         !pmScaleRef || !pmScaleIface || !pmCropRef || !pmCropIface) {
         return;
@@ -1010,6 +1018,7 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::ImpulseTriggers)]       = impulseIface;
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::SkipIntro)]             = skipIntroIface;
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::SinglePlayerPause)]     = spPauseIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::DiscordRichPresence)]   = discordRpIface;
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::PhotoModeEnable)]       = pmEnableIface;
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::PhotoModeButton)]       = pmButtonIface;
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::PhotoModeCaptureScale)] = pmScaleIface;
@@ -1028,6 +1037,7 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(impulseRef),   kLink_MenuItems, 0},
         {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(skipIntroRef), kLink_MenuItems, 0},
         {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(spPauseRef),   kLink_MenuItems, 0},
+        {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(discordRpRef), kLink_MenuItems, 0},
         {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(pmEnableRef),  kLink_MenuItems, 0},
         {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(pmButtonRef),  kLink_MenuItems, 0},
         {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(pmScaleRef),   kLink_MenuItems, 0},
@@ -1058,6 +1068,12 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
     otherLinks.push_back(fb::LinkConnection{
         static_cast<fb::DataContainer*>(spPauseRef),
         static_cast<fb::DataContainer*>(spPauseIface),
+        kLink_Interface,
+        0,
+    });
+    otherLinks.push_back(fb::LinkConnection{
+        static_cast<fb::DataContainer*>(discordRpRef),
+        static_cast<fb::DataContainer*>(discordRpIface),
         kLink_Interface,
         0,
     });
@@ -1095,6 +1111,7 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
     newElems.push_back(impulseRef);
     newElems.push_back(skipIntroRef);
     newElems.push_back(spPauseRef);
+    newElems.push_back(discordRpRef);
     newElems.push_back(pmEnableRef);
     newElems.push_back(pmButtonRef);
     newElems.push_back(pmScaleRef);
@@ -1104,6 +1121,7 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
     newComps.push_back(impulseIface);
     newComps.push_back(skipIntroIface);
     newComps.push_back(spPauseIface);
+    newComps.push_back(discordRpIface);
     newComps.push_back(pmEnableIface);
     newComps.push_back(pmButtonIface);
     newComps.push_back(pmScaleIface);

@@ -12,6 +12,7 @@
 #include "display/DisplayAndInputFix.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
+#include "gameplay/DiscordRichPresence.h"
 #include "gameplay/IntroSkipFix.h"
 #include "input/ImpulseTriggerFix.h"
 
@@ -641,23 +642,6 @@ void FireEntityEventOnSelfSeh(void* entity, uint32_t eventId) noexcept {
 // Custom Settings State & Active Widget Registry
 // ============================================================================
 
-enum class CustomSelectorKind : size_t {
-    ImpulseTriggers       = 0,
-    SkipIntro             = 1,
-    WindowMode            = 2,
-    VSync                 = 3,
-    LimitFps              = 4,
-    AntiAliasing          = 5,
-    GraphicsPreset        = 6,
-    AudioSpeakers         = 7,
-    SinglePlayerPause     = 8,
-    PhotoModeEnable       = 9,
-    PhotoModeButton       = 10,
-    PhotoModeCaptureScale = 11,
-    PhotoModeCropToGuide  = 12,
-    Count                 = 13,
-};
-
 struct EnumSelectorBinding {
     const void* listIfaceData = nullptr;
     const void* optionAsset   = nullptr;
@@ -686,7 +670,6 @@ struct StagedDisplayState {
     bool hbaoFull = false;
 };
 
-constexpr size_t kSelectorKindCount = static_cast<size_t>(CustomSelectorKind::Count);
 constexpr size_t kMaxFpsChoices = 8;
 constexpr size_t kMaxAaChoices  = 6;
 constexpr size_t kMaxEnumSelectorBindings = 32;
@@ -862,6 +845,10 @@ bool TryFindCustomSelectorKindSeh(const void* ifaceEntity, CustomSelectorKind& o
     }
     if (std::strcmp(sid, "ID_RU_SP_PAUSE") == 0) {
         outKind = CustomSelectorKind::SinglePlayerPause;
+        return true;
+    }
+    if (std::strcmp(sid, "ID_RU_DISCORD_RP") == 0) {
+        outKind = CustomSelectorKind::DiscordRichPresence;
         return true;
     }
     if (std::strcmp(sid, "ID_RU_PHOTO_MODE_ENABLE") == 0) {
@@ -1458,6 +1445,10 @@ int GetCustomSelectorIndexAndCount(CustomSelectorKind kind, int& outCount) noexc
         outCount = 2;
         return Config::IsSinglePlayerPauseEnabled() ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
     }
+    if (kind == CustomSelectorKind::DiscordRichPresence) {
+        outCount = 2;
+        return Config::Get().enableDiscordRichPresence ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
+    }
     if (kind == CustomSelectorKind::PhotoModeEnable) {
         outCount = 2;
         return Config::Get().enablePhotoMode ? 0 : 1; // 0 = "On", 1 = "Off"
@@ -1537,6 +1528,16 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         const int nextIdx = std::clamp(curIdx + delta, 0, 1);
         const bool enabled = (nextIdx == 0);
         Config::SetSinglePlayerPauseEnabled(enabled);
+        return;
+    }
+    if (kind == CustomSelectorKind::DiscordRichPresence) {
+        Config cfg = Config::Get();
+        const int curIdx = cfg.enableDiscordRichPresence ? 0 : 1;
+        const int nextIdx = std::clamp(curIdx + delta, 0, 1);
+        const bool enabled = (nextIdx == 0);
+        cfg.enableDiscordRichPresence = enabled;
+        Config::Update(cfg);
+        gameplay::SetDiscordRichPresenceEnabled(enabled);
         return;
     }
     if (kind == CustomSelectorKind::PhotoModeEnable) {
@@ -1641,6 +1642,7 @@ const char* FormatCustomSelectorValue(CustomSelectorKind kind) noexcept {
     case CustomSelectorKind::ImpulseTriggers:
     case CustomSelectorKind::SkipIntro:
     case CustomSelectorKind::SinglePlayerPause:
+    case CustomSelectorKind::DiscordRichPresence:
     case CustomSelectorKind::PhotoModeEnable:
     case CustomSelectorKind::PhotoModeCropToGuide:
     case CustomSelectorKind::VSync:
@@ -2169,6 +2171,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             cfg.enableImpulseTriggers = shipped.enableImpulseTriggers;
             cfg.skipIntro = shipped.skipIntro;
             cfg.singlePlayerPause = shipped.singlePlayerPause;
+            cfg.enableDiscordRichPresence = shipped.enableDiscordRichPresence;
             cfg.enablePhotoMode = shipped.enablePhotoMode;
             cfg.photoModeControllerButton = shipped.photoModeControllerButton;
             cfg.photoModeCaptureScale = shipped.photoModeCaptureScale;
@@ -2177,10 +2180,12 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
 
             input::SetImpulseTriggersEnabled(shipped.enableImpulseTriggers);
             gameplay::SetSkipIntroEnabled(shipped.skipIntro);
+            gameplay::SetDiscordRichPresenceEnabled(shipped.enableDiscordRichPresence);
 
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::ImpulseTriggers);
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::SkipIntro);
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::SinglePlayerPause);
+            RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::DiscordRichPresence);
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::PhotoModeEnable);
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::PhotoModeButton);
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::PhotoModeCaptureScale);
