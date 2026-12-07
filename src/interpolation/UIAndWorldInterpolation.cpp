@@ -601,8 +601,54 @@ void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
 // ============================================================================
 
 ru::NoDestruct<SafetyHookMid> s_uiCursorMidHook{};
+ru::NoDestruct<SafetyHookMid> s_allDriveMapRingMidHook{};
 ru::NoDestruct<SafetyHookMid> s_rigidMeshProcAnimMidHook{};
 ru::NoDestruct<SafetyHookMid> s_staticMeshProcAnimMidHook{};
+
+struct MapRingTimestampSlot {
+    uintptr_t entity;
+    int64_t lastQpc;
+};
+
+SRWLOCK g_mapRingLock = SRWLOCK_INIT;
+MapRingTimestampSlot g_mapRingSlots[8]{};
+size_t g_mapRingNextEvict = 0;
+int64_t g_mapRingQpcFreq = 0;
+
+float ComputeMapRingDeltaSec(uintptr_t entityAddr) noexcept {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+
+    int64_t prevQpc = 0;
+    AcquireSRWLockExclusive(&g_mapRingLock);
+    int emptyIdx = -1;
+    bool found = false;
+    for (int i = 0; i < 8; ++i) {
+        if (g_mapRingSlots[i].entity == entityAddr) {
+            prevQpc = g_mapRingSlots[i].lastQpc;
+            g_mapRingSlots[i].lastQpc = now.QuadPart;
+            found = true;
+            break;
+        }
+        if (g_mapRingSlots[i].entity == 0 && emptyIdx < 0) {
+            emptyIdx = i;
+        }
+    }
+    if (!found) {
+        const size_t slotIdx = (emptyIdx >= 0) ? static_cast<size_t>(emptyIdx) : (g_mapRingNextEvict++ & 7u);
+        g_mapRingSlots[slotIdx] = MapRingTimestampSlot{entityAddr, now.QuadPart};
+    }
+    ReleaseSRWLockExclusive(&g_mapRingLock);
+
+    if (found && g_mapRingQpcFreq > 0 && now.QuadPart > prevQpc) {
+        const double elapsed =
+            static_cast<double>(now.QuadPart - prevQpc) / static_cast<double>(g_mapRingQpcFreq);
+        if (elapsed > 0.0001 && elapsed < 0.25) {
+            return static_cast<float>(elapsed);
+        }
+    }
+    return ru::engine::GetSmoothedFrameDelta();
+}
 
 bool VerifyPdataBoundsContaining(uintptr_t addr, uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
     DWORD64 imageBase = 0;
@@ -775,6 +821,52 @@ void ApplyUIAndWorldInterpolation() {
         },
         s_uiCursorMidHook,
         "MapUiCursorFriction");
+
+    // 2b. AllDrive player rotating map ring: scale per-PostFrame step by actual render delta time (vs 30 Hz ref).
+    {
+        LARGE_INTEGER freq{};
+        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+            g_mapRingQpcFreq = freq.QuadPart;
+        }
+        constexpr uintptr_t kAddrAllDriveMapRingStore = 0x140990072ULL;
+        constexpr uint8_t kSigAllDriveMapRingStore[9] = {
+            0xF3, 0x41, 0x0F, 0x11, 0x97, 0x80, 0x00, 0x00, 0x00,
+        };
+        if (ru::hooks::VerifyPrologueBytes(
+                kAddrAllDriveMapRingStore,
+                kSigAllDriveMapRingStore,
+                sizeof(kSigAllDriveMapRingStore),
+                "AllDriveMapRingRotation")) {
+            TryInstallVerifiedMidHook(
+                kAddrAllDriveMapRingStore,
+                0x14098FFF0ULL,
+                0x14099033DULL,
+                [](SafetyHookContext& ctx) {
+                    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                    if (!ru::seh::IsPlausibleUserPtr(ctx.r15) || !ru::seh::IsPlausibleUserPtr(ctx.rdx)) {
+                        return;
+                    }
+                    float prevAngle = 0.0f;
+                    float rotSpeed  = 0.0f;
+                    if (!ru::seh::SafeReadF32(ctx.r15 + 0x80ULL, prevAngle) ||
+                        !ru::seh::SafeReadF32(ctx.rdx + 0x50ULL, rotSpeed) ||
+                        !std::isfinite(prevAngle) || !std::isfinite(rotSpeed)) {
+                        return;
+                    }
+                    const float dtSec = ComputeMapRingDeltaSec(ctx.r15);
+                    const float scale = fb::clamp(dtSec * 30.0f, 0.0f, 4.0f);
+                    float newAngle = prevAngle - rotSpeed * scale;
+                    if (std::fabs(newAngle) > 36000.0f) {
+                        newAngle = std::fmod(newAngle, 360.0f);
+                    }
+                    if (std::isfinite(newAngle)) {
+                        ctx.xmm2.f32[0] = newAngle;
+                    }
+                },
+                s_allDriveMapRingMidHook,
+                "AllDriveMapRingRotation");
+        }
+    }
 
     // 3. ClientUIScreenEffectEntity (native 0x78 allocation preserved; SideTable prevents 16B arena overflow)
     {
