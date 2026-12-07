@@ -1091,7 +1091,15 @@ protected:
     Array<void*> m_fields;
 };
 
-class InterfaceDescriptorData : public DynamicDataContainer {};
+class InterfaceDescriptorData : public DynamicDataContainer
+{
+protected:
+    Array<void*> m_inputEvents;  // +0x18 (Array<DynamicEvent>)
+    Array<void*> m_outputEvents; // +0x20 (Array<DynamicEvent>)
+    Array<void*> m_inputLinks;   // +0x28 (Array<DynamicLink>)
+    Array<void*> m_outputLinks;  // +0x30 (Array<DynamicLink>)
+};
+static_assert(sizeof(InterfaceDescriptorData) == 0x38, "Wrong InterfaceDescriptorData size!");
 
 class DataBusData : public Asset
 {
@@ -1706,7 +1714,7 @@ public:
     {
     }
 
-    void dtor(bool deleting)
+    void* dtor(uintptr_t flags)
     {
         if (m_ptrToThis && *m_ptrToThis == static_cast<Updater*>(this))
         {
@@ -1715,10 +1723,11 @@ public:
         auto baseDtor     = reinterpret_cast<void(__fastcall*)(SimpleUpdaterBase*)>(0x140248300);
         auto nativeDelete = reinterpret_cast<void(__fastcall*)(void*)>(0x140116300);
         baseDtor(this);
-        if (deleting)
+        if ((flags & 1u) != 0u)
         {
             nativeDelete(this);
         }
+        return this;
     }
 
 protected:
@@ -1879,11 +1888,15 @@ public:
         }
     }
 
-    void onDtor(bool deleting)
+    void* onDtor(uintptr_t flags)
     {
-        UpdaterSrwLockGuard guard(lock());
-        unregisterSecondaryPass();
-        SimpleUpdaterWithAutoDelete<InstanceType>::dtor(deleting);
+        void* result = nullptr;
+        {
+            UpdaterSrwLockGuard guard(lock());
+            unregisterSecondaryPass();
+            result = SimpleUpdaterWithAutoDelete<InstanceType>::dtor(flags);
+        }
+        return result;
     }
 
     void onExitLevel()

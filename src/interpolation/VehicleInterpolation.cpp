@@ -321,7 +321,7 @@ void __fastcall hkOnPostPhysicsUpdateSync(
     const fb::EntityUpdateInfo& updateInfo) {
     ru::engine::NotifyGameplaySimTick();
     if (*g_postPhysicsHook) {
-        g_postPhysicsHook->call<void>(self, updateInfo);
+        g_postPhysicsHook->call<void, ClientRaceVehicleComponentLayout*, const fb::EntityUpdateInfo&>(self, updateInfo);
     }
 
     const fb::Vec3 newChassisPos = self->m_raceVehicleTransformCache.trans;
@@ -383,7 +383,7 @@ void __fastcall hkOnFrameInterpolationUpdate(
     RecordRenderFrameDeltaOncePerFrame(updateInfo.deltaTime);
 
     if (*g_frameInterpHook) {
-        g_frameInterpHook->call<void>(self, updateInfo);
+        g_frameInterpHook->call<void, ClientRaceVehicleComponentLayout*, const fb::EntityUpdateInfo&>(self, updateInfo);
     }
 
     bool hasValid = false;

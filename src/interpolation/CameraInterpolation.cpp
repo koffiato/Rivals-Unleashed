@@ -497,7 +497,7 @@ void __fastcall Hook_CinebotCamera_PostSimUpdate(CinebotCameraNative* self, cons
         st.useFrameInterpolation = enableInterp;
     });
     if (enableInterp && *g_postFrameUpdateHook) {
-        g_postFrameUpdateHook->call<void>(self, info);
+        g_postFrameUpdateHook->call<void, CinebotCameraNative*, const fb::CameraUpdateInfo&>(self, info);
     }
 }
 
@@ -726,7 +726,7 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
         // camera never jumps forward onto the vehicle rear decklid.
         if (ru::engine::IsSimulationPaused()) {
             if (!st.hasValidShot && *g_postFrameUpdateHook) {
-                g_postFrameUpdateHook->call<void>(self, info);
+                g_postFrameUpdateHook->call<void, CinebotCameraNative*, const fb::CameraUpdateInfo&>(self, info);
             }
             return;
         }
@@ -734,7 +734,7 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
         // If activated or reset after PostSimUpdate already ran on this frame, step once so
         // m_transform never remains at world origin (0, 0, 0) before the next 30 Hz sim tick.
         if (!st.hasValidShot && *g_postFrameUpdateHook) {
-            g_postFrameUpdateHook->call<void>(self, info);
+            g_postFrameUpdateHook->call<void, CinebotCameraNative*, const fb::CameraUpdateInfo&>(self, info);
         }
 
         if (st.hasValidShot) {
@@ -753,7 +753,7 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
         }
     } else {
         if (*g_postFrameUpdateHook) {
-            g_postFrameUpdateHook->call<void>(self, info);
+            g_postFrameUpdateHook->call<void, CinebotCameraNative*, const fb::CameraUpdateInfo&>(self, info);
         }
     }
 

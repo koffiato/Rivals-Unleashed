@@ -7,6 +7,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 #include "core/SideTable.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
@@ -145,11 +146,11 @@ static_assert(std::is_trivially_destructible_v<decltype(s_screenEffectStates)>);
 
 class ScreenEffectUpdaterProxy : public fb::SimpleUpdater<ScreenEffectEntityNative> {
 public:
-    void dtorHook(bool deleting) {
-        using NativeDtorFn = void(__fastcall*)(ScreenEffectUpdaterProxy*, bool);
+    void* dtorHook(uintptr_t flags) {
+        using NativeDtorFn = void*(__fastcall*)(ScreenEffectUpdaterProxy*, uintptr_t);
         auto nativeDtor = reinterpret_cast<NativeDtorFn>(0x1407618E0ULL);
         fb::g_updateManagers[m_realm].manager[fb::UpdatePass_PostSim].removeUpdater(this);
-        nativeDtor(this, deleting);
+        return nativeDtor(this, flags);
     }
 
     void addToPass(fb::UpdatePass pass) {
@@ -427,7 +428,7 @@ void UnregisterTransformMulFromUpdater(TransformMultiplierNative* self, Transfor
 void __fastcall Hook_TransformMul_OnCreate(TransformMultiplierNative* self, const EntityCreationInfoStub& info) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
     if (*s_transformMulOnCreateHook) {
-        s_transformMulOnCreateHook->call<void>(self, info);
+        s_transformMulOnCreateHook->call<void, TransformMultiplierNative*, const EntityCreationInfoStub&>(self, info);
     }
     if (auto* prevSt = s_transformMulStates->Find(self)) {
         UnregisterTransformMulFromUpdater(self, *prevSt);
@@ -692,18 +693,22 @@ void ApplyUIAndWorldInterpolation() {
             0x14029BA11ULL,
             [](SafetyHookContext& ctx) {
                 ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
-                if (!ctx.rsp) {
+                // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8;
+                // orig_rsp + 0x48 (StaticModelProxy::cullCallback builder slot) lives at ctx.rsp + 0x50.
+                constexpr size_t kSafetyHookMidRspShift = sizeof(uintptr_t);
+                uintptr_t builderAddr = 0;
+                uintptr_t viewInfoAddr = 0;
+                float rawDt = 0.0f;
+                if (!ctx.rsp ||
+                    !ru::seh::SafeReadPtr(ctx.rsp + 0x48ULL + kSafetyHookMidRspShift, builderAddr) ||
+                    !ru::seh::IsPlausibleAlignedPtr(builderAddr, 8u) ||
+                    !ru::seh::SafeReadPtr(builderAddr + 0x8ULL, viewInfoAddr) ||
+                    !ru::seh::IsPlausibleAlignedPtr(viewInfoAddr, 8u) ||
+                    !ru::seh::SafeReadF32(viewInfoAddr + 0x210ULL, rawDt) ||
+                    !std::isfinite(rawDt)) {
                     return;
                 }
-                const char* builder = *reinterpret_cast<const char* const*>(ctx.rsp + 0x50);
-                if (!builder) {
-                    return;
-                }
-                const char* viewInfo = *reinterpret_cast<const char* const*>(builder + 0x8);
-                if (!viewInfo) {
-                    return;
-                }
-                const float simDeltaTime = fb::clamp(*reinterpret_cast<const float*>(viewInfo + 0x210), 0.0f, 0.25f);
+                const float simDeltaTime = fb::clamp(rawDt, 0.0f, 0.25f);
                 constexpr float kDt30 = 1.0f / 30.0f;
                 ctx.xmm5.f32[0] *= (simDeltaTime / kDt30);
             },
