@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <cstddef>
+
 namespace ru::interp {
 
 void ApplyDriverAndAeroInterpolation();
 
-// Synchronizes ClientAnimationComponent's 8 active-aero channels (both backing floats + SideTable
-// prev history + ProxyPropertyWriter<float> outputs) so Photo Mode wing staging is never reverted
-// by hkAnimOnFrameInterpolationUpdate.
+// Synchronizes ClientAnimationComponent's 8 active-aero channels in DriverAndAero's SideTable
+// prev history immediately so hkAnimOnFrameInterpolationUpdate never reverts Photo Mode wing
+// staging upon unpause or interpolation ticks.
 // Order of values[8]:
 //   [0] highSpeedWingMovement, [1] highSpeedWingMovementSimple,
 //   [2] airbrakeMovement,      [3] airbrakeMovementSimple,
@@ -15,8 +17,13 @@ void ApplyDriverAndAeroInterpolation();
 //   [6] airbrakePlusHighSpeedSimple,       [7] airbrakePlusHighSpeed
 void SyncActiveAeroHistory(void* animComponent, const float values[8]) noexcept;
 
-// Suppresses/resumes physics-driven wing target recalculation in hkAnimOnPostPhysicsUpdateSync
-// for the specified ClientAnimationComponent while Photo Mode is overriding Active Aero.
+// Suppresses/resumes physics-driven wing target recalculation and frame interpolation
+// for a single ClientAnimationComponent while Photo Mode is overriding Active Aero.
 void SetActiveAeroPhotoModeOverride(void* animComponent, bool active) noexcept;
+
+// Suppresses/resumes physics-driven wing target recalculation and frame interpolation
+// for up to 8 ClientAnimationComponent instances (dual-aero vehicles such as Aventador,
+// Veyron, and Venom GT carry 2 ClientAnimationComponents on the same vehicle entity).
+void SetActiveAeroPhotoModeOverrides(void* const* animComponents, size_t count) noexcept;
 
 } // namespace ru::interp

@@ -184,16 +184,34 @@ std::atomic<AnimDeletingDtorFn> g_origAnimDtor{nullptr};
 
 ru::NoDestruct<ru::SideTable<ClientAnimationComponentLayout, AeroHistoryState>> g_aeroStates{};
 static_assert(std::is_trivially_destructible_v<decltype(g_aeroStates)>);
-std::atomic<uintptr_t> g_photoModeAeroOverrideComp{0};
+
+constexpr size_t kMaxPhotoModeAeroOverrides = 8;
+std::atomic<uintptr_t> g_photoModeAeroOverrideComps[kMaxPhotoModeAeroOverrides]{};
 std::atomic<bool>      g_activeAeroPatched{false};
 
-SRWLOCK g_pendingAeroLock = SRWLOCK_INIT;
-struct PendingPhotoModeAeroSync {
-    void* comp = nullptr;
-    float values[8]{};
-    bool  pending = false;
-};
-PendingPhotoModeAeroSync g_pendingAeroSync{};
+bool IsAeroPhotoModeOverridden(const void* comp) noexcept {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(comp);
+    if (addr == 0ULL) {
+        return false;
+    }
+    for (const auto& slot : g_photoModeAeroOverrideComps) {
+        if (slot.load(std::memory_order_acquire) == addr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ClearAeroPhotoModeOverrideSlot(const void* comp) noexcept {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(comp);
+    if (addr == 0ULL) {
+        return;
+    }
+    for (auto& slot : g_photoModeAeroOverrideComps) {
+        uintptr_t expected = addr;
+        slot.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
+    }
+}
 
 __forceinline float MoveTowards(float current, float target, float maxDelta) {
     const float diff = target - current;
@@ -254,65 +272,8 @@ void ApplyAeroInterpolation(
         forceWrite);
 }
 
-void ClearPendingAeroSyncForComp(const void* comp) noexcept {
-    AcquireSRWLockExclusive(&g_pendingAeroLock);
-    if (g_pendingAeroSync.comp == comp) {
-        g_pendingAeroSync.comp = nullptr;
-        g_pendingAeroSync.pending = false;
-    }
-    ReleaseSRWLockExclusive(&g_pendingAeroLock);
-}
-
-void ConsumePendingAeroSyncIfMatching(ClientAnimationComponentLayout* self) {
-    if (!self) {
-        return;
-    }
-    float values[8]{};
-    bool hasPending = false;
-    AcquireSRWLockExclusive(&g_pendingAeroLock);
-    if (g_pendingAeroSync.pending && g_pendingAeroSync.comp == self) {
-        for (size_t i = 0; i < 8; ++i) {
-            values[i] = g_pendingAeroSync.values[i];
-        }
-        g_pendingAeroSync.pending = false;
-        hasPending = true;
-    }
-    ReleaseSRWLockExclusive(&g_pendingAeroLock);
-
-    if (!hasPending) {
-        return;
-    }
-
-    self->m_highSpeedWingMovement             = values[0];
-    self->m_highSpeedWingMovementSimple       = values[1];
-    self->m_airbrakeMovement                  = values[2];
-    self->m_airbrakeMovementSimple            = values[3];
-    self->m_airbrakeSimplePlusHighSpeedSimple = values[4];
-    self->m_airbrakeSimplePlusHighSpeed       = values[5];
-    self->m_airbrakePlusHighSpeedSimple       = values[6];
-    self->m_airbrakePlusHighSpeed             = values[7];
-
-    AeroHistoryState localSt{};
-    g_aeroStates->WithOrCreateMut(self, [&](AeroHistoryState& st) {
-        st.highSpeedWingMovementPrev             = values[0];
-        st.highSpeedWingMovementSimplePrev       = values[1];
-        st.airbrakeMovementPrev                  = values[2];
-        st.airbrakeMovementSimplePrev            = values[3];
-        st.airbrakeSimplePlusHighSpeedSimplePrev = values[4];
-        st.airbrakeSimplePlusHighSpeedPrev       = values[5];
-        st.airbrakePlusHighSpeedSimplePrev       = values[6];
-        st.airbrakePlusHighSpeedPrev             = values[7];
-        st.initialized                           = true;
-        localSt                                  = st;
-    });
-
-    ApplyAeroInterpolation(self, localSt, 1.0f, true);
-}
-
 void __fastcall hkAnimOnDeinit(ClientAnimationComponentLayout* self) {
-    uintptr_t expected = reinterpret_cast<uintptr_t>(self);
-    g_photoModeAeroOverrideComp.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
-    ClearPendingAeroSyncForComp(self);
+    ClearAeroPhotoModeOverrideSlot(self);
     g_aeroStates->Erase(self);
     if (const AnimOnDeinitFn orig = g_origAnimOnDeinit.load(std::memory_order_acquire)) {
         orig(self);
@@ -320,9 +281,7 @@ void __fastcall hkAnimOnDeinit(ClientAnimationComponentLayout* self) {
 }
 
 void* __fastcall hkAnimDeletingDtor(ClientAnimationComponentLayout* self, uintptr_t flags) {
-    uintptr_t expected = reinterpret_cast<uintptr_t>(self);
-    g_photoModeAeroOverrideComp.compare_exchange_strong(expected, 0ULL, std::memory_order_acq_rel);
-    ClearPendingAeroSyncForComp(self);
+    ClearAeroPhotoModeOverrideSlot(self);
     g_aeroStates->Erase(self);
     const AnimDeletingDtorFn orig = g_origAnimDtor.load(std::memory_order_acquire);
     return orig ? orig(self, flags) : nullptr;
@@ -336,9 +295,7 @@ void __fastcall hkAnimOnPostPhysicsUpdateSync(
         return;
     }
 
-    ConsumePendingAeroSyncIfMatching(self);
-
-    if (g_photoModeAeroOverrideComp.load(std::memory_order_acquire) == reinterpret_cast<uintptr_t>(self)) {
+    if (IsAeroPhotoModeOverridden(self)) {
         return;
     }
 
@@ -459,7 +416,9 @@ void __fastcall hkAnimOnFrameInterpolationUpdate(
         return;
     }
 
-    ConsumePendingAeroSyncIfMatching(self);
+    if (IsAeroPhotoModeOverridden(self)) {
+        return;
+    }
 
     AeroHistoryState localSt{};
     const bool hasInit = g_aeroStates->WithFoundConst(self, [&](const AeroHistoryState& st) {
@@ -548,21 +507,39 @@ void SyncActiveAeroHistory(void* animComponent, const float values[8]) noexcept 
     if (!g_activeAeroPatched.load(std::memory_order_acquire) || animComponent == nullptr || values == nullptr) {
         return;
     }
-    AcquireSRWLockExclusive(&g_pendingAeroLock);
-    g_pendingAeroSync.comp = animComponent;
-    for (size_t i = 0; i < 8; ++i) {
-        g_pendingAeroSync.values[i] = values[i];
+    auto* comp = static_cast<ClientAnimationComponentLayout*>(animComponent);
+    g_aeroStates->WithOrCreateMut(comp, [&](AeroHistoryState& st) {
+        st.highSpeedWingMovementPrev             = values[0];
+        st.highSpeedWingMovementSimplePrev       = values[1];
+        st.airbrakeMovementPrev                  = values[2];
+        st.airbrakeMovementSimplePrev            = values[3];
+        st.airbrakeSimplePlusHighSpeedSimplePrev = values[4];
+        st.airbrakeSimplePlusHighSpeedPrev       = values[5];
+        st.airbrakePlusHighSpeedSimplePrev       = values[6];
+        st.airbrakePlusHighSpeedPrev             = values[7];
+        st.initialized                           = true;
+    });
+}
+
+void SetActiveAeroPhotoModeOverrides(void* const* animComponents, size_t count) noexcept {
+    const size_t clamped = (animComponents != nullptr && count > 0)
+                               ? (count < kMaxPhotoModeAeroOverrides ? count : kMaxPhotoModeAeroOverrides)
+                               : 0;
+    for (size_t i = 0; i < kMaxPhotoModeAeroOverrides; ++i) {
+        const uintptr_t addr = (i < clamped && animComponents[i] != nullptr)
+                                   ? reinterpret_cast<uintptr_t>(animComponents[i])
+                                   : 0ULL;
+        g_photoModeAeroOverrideComps[i].store(addr, std::memory_order_release);
     }
-    g_pendingAeroSync.pending = true;
-    ReleaseSRWLockExclusive(&g_pendingAeroLock);
 }
 
 void SetActiveAeroPhotoModeOverride(void* animComponent, bool active) noexcept {
-    if (!active) {
-        g_photoModeAeroOverrideComp.store(0ULL, std::memory_order_release);
+    if (!active || animComponent == nullptr) {
+        SetActiveAeroPhotoModeOverrides(nullptr, 0);
         return;
     }
-    g_photoModeAeroOverrideComp.store(reinterpret_cast<uintptr_t>(animComponent), std::memory_order_release);
+    void* single[1] = {animComponent};
+    SetActiveAeroPhotoModeOverrides(single, 1);
 }
 
 } // namespace ru::interp

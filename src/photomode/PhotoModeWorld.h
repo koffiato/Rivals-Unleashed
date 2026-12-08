@@ -42,7 +42,8 @@ bool IsPlayerVehicleCop() noexcept;
 
 // Installs native world/vehicle staging hooks (ClientTimeOfDayEntity::update/blendVE,
 // WeatherGlobalEntity::onPropertyChanged, ClientAnimatedDriverComponent::onPostPhysicsUpdateSync,
-// ClientRaceLightComponent::onPostPhysicsUpdateSync). Live GPU Car Wetness ShaderParams updates
+// ClientRaceLightComponent::onPostPhysicsUpdateSync, and ClientAnimationComponent::onPostPhysicsUpdateSync
+// fallback when DriverAndAero is disabled). Live GPU Car Wetness ShaderParams updates
 // run via OnVemUpdateStatesPostHook invoked from PhotoModeEffects' single hook on 0x1406F3F60.
 void InstallPhotoModeWorld() noexcept;
 

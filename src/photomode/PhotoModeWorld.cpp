@@ -42,12 +42,15 @@ constexpr uintptr_t kGlobalTodGlobalTimeUpdater   = 0x141D87630ULL; // SimpleUpd
 constexpr uintptr_t kGlobalTodEntityUpdater       = 0x141D87638ULL; // SimpleUpdaterWithAutoDelete* (Pass 2)
 constexpr uintptr_t kGlobalWeatherQueryUpdater    = 0x141DA9998ULL; // WeatherQueryEntityUpdater* (Pass 0)
 constexpr uintptr_t kGlobalLocalPlayerVehiclePtr  = 0x141D89B58ULL; // ClientRaceVehicleEntity*
+constexpr uintptr_t kGlobalClientSeqUpdaters      = 0x141CF5370ULL; // SequenceEntityUpdater*[9] (UpdatePass 0..8; cars use Pass 2 PostFrame)
+constexpr uintptr_t kGlobalClientValTrackUpdater  = 0x141DB1430ULL; // ValueTrackingEntityUpdater* (Realm_Client, Pass 1 PostSim; Pagani Huayra)
 
 // TypeInfos:
 constexpr uintptr_t kTiClientTodGlobalTimeEntity  = 0x141FA19B0ULL;
 constexpr uintptr_t kTiClientTodEntity            = 0x141FA1A50ULL;
 constexpr uintptr_t kTiWeatherGlobalEntity        = 0x141FEC380ULL;
 constexpr uintptr_t kTiClientRaceVehicleEntity    = 0x141FA41F0ULL;
+constexpr uintptr_t kTiFloat32                    = 0x141F2F2A8ULL;
 
 // Verified component/entity vtables:
 constexpr uintptr_t kVtClientTodGlobalTimeEntity  = 0x1415232B0ULL;
@@ -61,6 +64,8 @@ constexpr uintptr_t kVtClientFxComp               = 0x14154E860ULL;
 constexpr uintptr_t kVtClientAntAnimatableComp    = 0x1414362E0ULL; // MeshModel** vector at +0x528..+0x530, active flag +0x4F0
 constexpr uintptr_t kVtClientStaticModelEntity    = 0x141429250ULL; // sizeof=0x180, visFlags +0x102 (bit 4 = hidden), MeshModel* +0xE0
 constexpr uintptr_t kVtClientLadderEntity         = 0x1414294A0ULL; // Subclass of ClientStaticModelEntity (+0x102 bit 4)
+constexpr uintptr_t kVtSequenceEntity             = 0x14141C760ULL; // Active aero TransformPartPropertyTrack evaluator (ExternalTime @ +0x58)
+constexpr uintptr_t kVtValueTrackingEntity        = 0x141602930ULL; // Pagani Huayra aero flap tracker (m_currentValue @ +0x30, outCache @ +0x38)
 
 // Callable native Frostbite helpers (100% verified in world_cam_re.md):
 // CRITICAL ABI: EntityIterator::first takes (TypeInfo* rcx, EntityWorld* rdx)!
@@ -85,6 +90,30 @@ constexpr uintptr_t kAddrProxyWriterVec4Assign    = 0x1407B7340ULL; // (writer*,
 constexpr uintptr_t kAddrCompFireEventOn          = 0x14081E4B0ULL; // (comp*, uint32 eventHash)
 constexpr uintptr_t kAddrCompFireEventOff         = 0x1402554A0ULL; // (comp*, uint32 eventHash)
 constexpr uintptr_t kAddrSubCompFireEventOff      = 0x1408E2370ULL; // (subComp*, uint32 eventHash)
+constexpr uintptr_t kAddrSeqUpdateSingle          = 0x140241120ULL; // void (SequenceEntity*, float targetTime, float curTime, bool fireEvents)
+constexpr uintptr_t kAddrSeqUpdateSingleEnd       = 0x140241421ULL;
+constexpr uintptr_t kAddrGetBusInfo               = 0x14023B600ULL; // void (EntityBus*, void* outBusInfo24)
+constexpr uintptr_t kAddrGetBusInfoEnd            = 0x14023B64AULL;
+constexpr uintptr_t kAddrValTrackGetTargetProp    = 0x141384620ULL; // void* (ValueTrackingEntityData*, void* outPropRef16, const void* busInfo)
+constexpr uintptr_t kAddrValTrackGetTargetPropEnd = 0x141384667ULL;
+constexpr uintptr_t kAddrPropGetPtr               = 0x140156620ULL; // const void* (void* propRef, const void* typeInfo) (leaf)
+
+constexpr uint8_t kPrologueSeqUpdateSingle[16] = {
+    0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41,
+    0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x00
+};
+constexpr uint8_t kPrologueGetBusInfo[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x41,
+    0x14, 0x48, 0x8B, 0xDA, 0xC1, 0xE8, 0x1A, 0x83
+};
+constexpr uint8_t kPrologueValTrackGetTargetProp[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x33, 0xC0,
+    0x4D, 0x8B, 0xD0, 0x48, 0x8B, 0xDA, 0x48, 0x89
+};
+constexpr uint8_t kProloguePropGetPtr[16] = {
+    0x48, 0x8B, 0x01, 0x48, 0x85, 0xC0, 0x74, 0x11,
+    0x48, 0x8B, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x09
+};
 
 // Verified component light event hashes (0x140821E0F..0x140822238):
 constexpr uint32_t kEvHeadlightsOn   = 0x8FE87A7FU;
@@ -132,7 +161,20 @@ constexpr uint8_t   kPrologueLightPostPhysSync[16] = {
     0x80, 0x48, 0x81, 0xEC, 0x80, 0x01, 0x00, 0x00
 };
 
+// ClientAnimationComponent::onPostPhysicsUpdateSync (0x14086CBA0..0x14086D055):
+// Fallback suppression hook when EnableVehicleAndCamera == false (DriverAndAero replaces
+// vtable slot[44] @ 0x14154E780 when enabled and never calls 0x14086CBA0, so zero conflict).
+constexpr uintptr_t kAddrAnimPostPhysSync         = 0x14086CBA0ULL;
+constexpr uintptr_t kAddrAnimPostPhysSyncEnd      = 0x14086D055ULL;
+constexpr uint8_t   kPrologueAnimPostPhysSync[16] = {
+    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48,
+    0x89, 0x68, 0x10, 0x48, 0x89, 0x70, 0x18, 0x57
+};
+
 // Entity / component member offsets:
+constexpr size_t kOffEntityBus                 = 0x020ULL; // Entity::m_entityBus (SequenceEntity, ValueTrackingEntity)
+constexpr size_t kOffEntityData                = 0x028ULL; // Entity::m_data (SequenceEntity, ValueTrackingEntity)
+constexpr size_t kOffSpatialEntityBus          = 0x028ULL; // SpatialEntity::m_entityBus (ClientRaceVehicleEntity, verified @ 0x140247B40 & 0x1407C37BB)
 constexpr size_t kOffEntityComponentCollection = 0x038ULL;
 constexpr size_t kOffTodGlobalCurrentTime      = 0x058ULL; // float (0..24)
 constexpr size_t kOffTodGlobalOverrideActive   = 0x05CULL; // u8 (NEVER set to 1 — triggers buggy setOverrideTime!)
@@ -201,8 +243,20 @@ constexpr size_t kOffLightFlagHazardsA         = 0x33DULL; // u8
 constexpr size_t kOffLightFlagHazardsB         = 0x33EULL; // u8
 constexpr size_t kOffLightFlagReverse          = 0x343ULL; // u8
 
-// ClientAnimationComponent backing floats (+0x2C8..+0x2E4):
+// ClientAnimationComponent & active-aero pipeline offsets (verified in world_cam_re.md §11):
+constexpr size_t kOffAnimData                  = 0x010ULL; // AnimationComponentData*
+constexpr size_t kOffAnimDataMaxWingMovement   = 0x084ULL; // float AnimationComponentData::MaxWingMovement (0.5 on MP4-12C/Huayra, 1.0 elsewhere)
+constexpr size_t kOffAnimAeroWritersBase       = 0x188ULL; // ProxyPropertyWriter<float>[8], stride 0x28
+constexpr size_t kAnimAeroWriterStride         = 0x028ULL;
 constexpr size_t kOffAnimAeroBackingFloats     = 0x2C8ULL; // float[8]
+
+// SequenceEntity offsets (vtable 0x14141C760, verified @ 0x1402343A0 & 0x140244B10):
+constexpr size_t kOffSeqExternalTimePtr        = 0x058ULL; // float* live ExternalTime backing storage (non-null iff wired via PropertyConnection)
+constexpr size_t kOffSeqCurrentTime            = 0x06CULL; // float m_currentTime
+
+// ValueTrackingEntity offsets (vtable 0x141602930, verified @ 0x140AAFF30 & 0x140AB0BEB):
+constexpr size_t kOffValTrackCurrentVal        = 0x030ULL; // float m_currentValue
+constexpr size_t kOffValTrackOutCache          = 0x038ULL; // CacheData* Output (0xAC996E7A)
 
 // ============================================================================
 // Snapshots & Persistent State (Zero thread_local, NoDestruct hooks)
@@ -236,10 +290,26 @@ struct LightSnapshot {
     uint8_t   flagReverse = 0;
 };
 
+static constexpr int kMaxAeroComps    = 8;
+static constexpr int kMaxAeroTrackers = 8;
+
 struct AeroSnapshot {
-    bool      valid = false;
-    uintptr_t animCompAddr = 0;
-    float     values[8]{};
+    bool      valid          = false;
+    uintptr_t vehicleAddr    = 0;
+    uintptr_t vehicleBusAddr = 0;
+    int       compCount      = 0;
+    uintptr_t animCompAddrs[kMaxAeroComps]{};
+    float     values[kMaxAeroComps][8]{};
+    int       trackerCount   = 0;
+    uintptr_t trackerAddrs[kMaxAeroTrackers]{};
+    float     trackerOrigValues[kMaxAeroTrackers]{};
+};
+
+struct AeroApplyStats {
+    int compsFound      = 0;
+    int compsUpdated    = 0;
+    int trackersUpdated = 0;
+    int seqsUpdated     = 0;
 };
 
 struct HiddenDriverEntry {
@@ -275,6 +345,7 @@ ru::NoDestruct<SafetyHookInline> g_hookTodEntityBlendVE{};
 ru::NoDestruct<SafetyHookInline> g_hookWeatherOnPropChanged{};
 ru::NoDestruct<SafetyHookInline> g_hookDriverPostPhysSync{};
 ru::NoDestruct<SafetyHookInline> g_hookLightPostPhysSync{};
+ru::NoDestruct<SafetyHookInline> g_hookAnimPostPhysSync{};
 
 SRWLOCK g_worldLock = SRWLOCK_INIT;
 std::atomic<bool> g_worldHooksInstalled{false};
@@ -283,6 +354,10 @@ std::atomic<int>  g_worldActiveHookCalls{0};
 std::atomic<bool> g_showDriverDesired{true};
 std::atomic<bool> g_anyLightOverrideActive{false};
 std::atomic<uintptr_t> g_stagedLightCompAddr{0};
+std::atomic<bool>      g_aeroOverrideActive{false};
+std::atomic<uintptr_t> g_stagedAeroCompAddrs[kMaxAeroComps]{};
+std::atomic<bool>      g_seqUpdateSingleVerified{false};
+std::atomic<bool>      g_valTrackHelpersVerified{false};
 
 // Atomic ToD / Weather hook control flags (lock-free read inside engine hooks):
 std::atomic<bool>      g_todOverrideActive{false};
@@ -366,6 +441,10 @@ using FnDriverUpdateRuntime    = void(__fastcall*)(void* driverComp);
 using FnProxyWriterFloatAssign = void(__fastcall*)(void* writer, const float* value);
 using FnProxyWriterVec4Assign  = void(__fastcall*)(void* writer, const float* value4);
 using FnCompFireEvent          = void(__fastcall*)(void* comp, uint32_t eventHash);
+using FnSeqUpdateSingle        = void(__fastcall*)(void* seqEntity, float targetTime, float curTime, bool fireEvents);
+using FnGetBusInfo             = void(__fastcall*)(void* entityBus, void* outBusInfo);
+using FnValTrackGetTargetProp  = void*(__fastcall*)(void* entityData, void* outPropRef, const void* busInfo);
+using FnPropGetPtr             = const void*(__fastcall*)(void* propRef, const void* typeInfo);
 
 void MarkVemDirtySeh() noexcept {
     __try {
@@ -1738,40 +1817,444 @@ void ApplyLightsToCompSeh(
 }
 
 // ============================================================================
-// Active Aero SEH Helpers
+// Active Aero SEH Helpers (Pause-Safe Multi-Component + SequenceEntity Pump)
 // ============================================================================
 
-bool SnapshotAeroSeh(void* car, AeroSnapshot* out) noexcept {
-    void* animComp = FindComponentByVtableSeh(car, kVtClientAnimationComp);
-    if (animComp == nullptr || out == nullptr) {
-        return false;
+int CollectComponentsByVtableSeh(
+    void* entity,
+    uintptr_t expectedVtable,
+    void* outComps[kMaxAeroComps],
+    int maxComps) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(entity)) || outComps == nullptr || maxComps <= 0) {
+        return 0;
+    }
+    int found = 0;
+    __try {
+        auto* col = *reinterpret_cast<uint8_t* const*>(
+            static_cast<const uint8_t*>(entity) + kOffEntityComponentCollection);
+        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(col))) {
+            return 0;
+        }
+        const uint8_t count = col[0x08];
+        for (uint8_t i = 0; i < count && found < maxComps; ++i) {
+            const uint8_t* entry = col + 0x10 + static_cast<size_t>(i) * 0x10;
+            void* comp = *reinterpret_cast<void* const*>(entry + 0x08);
+            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(comp))) {
+                continue;
+            }
+            if (*reinterpret_cast<const uintptr_t*>(comp) == expectedVtable) {
+                outComps[found++] = comp;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return found;
+}
+
+void* ReadCarEntityBusSeh(void* car) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(car))) {
+        return nullptr;
     }
     __try {
-        out->animCompAddr = reinterpret_cast<uintptr_t>(animComp);
-        std::memcpy(
-            out->values,
-            static_cast<const uint8_t*>(animComp) + kOffAnimAeroBackingFloats,
-            sizeof(out->values));
-        out->valid = true;
-        return true;
+        const uintptr_t bus = *reinterpret_cast<const uintptr_t*>(
+            static_cast<const uint8_t*>(car) + kOffSpatialEntityBus);
+        return IsPlausiblePtr(bus) ? reinterpret_cast<void*>(bus) : nullptr;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        out->valid = false;
-        return false;
+        return nullptr;
     }
 }
 
-void ApplyAeroValuesSeh(void* animComp, const float values[8], bool overrideActive) noexcept {
+float ReadAnimMaxWingMovementSeh(void* animComp) noexcept {
     if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(animComp))) {
-        return;
+        return 1.0f;
     }
     __try {
         if (*reinterpret_cast<const uintptr_t*>(animComp) != kVtClientAnimationComp) {
-            return;
+            return 1.0f;
         }
-        ru::interp::SetActiveAeroPhotoModeOverride(animComp, overrideActive);
-        ru::interp::SyncActiveAeroHistory(animComp, values);
+        const uintptr_t dataPtr = *reinterpret_cast<const uintptr_t*>(
+            static_cast<const uint8_t*>(animComp) + kOffAnimData);
+        if (!IsPlausiblePtr(dataPtr)) {
+            return 1.0f;
+        }
+        float maxWing = 1.0f;
+        std::memcpy(&maxWing, reinterpret_cast<const uint8_t*>(dataPtr) + kOffAnimDataMaxWingMovement, sizeof(float));
+        if (!std::isfinite(maxWing) || maxWing <= 0.0f) {
+            return 1.0f;
+        }
+        return (std::clamp)(maxWing, 0.0f, 1.0f);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 1.0f;
+    }
+}
+
+int SnapshotVehicleValueTrackersSeh(void* carBus, AeroSnapshot* out) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(carBus)) || out == nullptr) {
+        return 0;
+    }
+    int count = 0;
+    __try {
+        const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalClientValTrackUpdater);
+        if (!IsPlausiblePtr(updater)) {
+            return 0;
+        }
+        const auto* u8    = reinterpret_cast<const uint8_t*>(updater);
+        const auto* begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
+        const auto* end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
+        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) ||
+            end <= begin || (end - begin) > 4096) {
+            return 0;
+        }
+        for (auto* it = begin; it < end && count < kMaxAeroTrackers; ++it) {
+            auto* ent = static_cast<uint8_t*>(*it);
+            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(ent))) {
+                continue;
+            }
+            if (*reinterpret_cast<const uintptr_t*>(ent) != kVtValueTrackingEntity) {
+                continue;
+            }
+            if (*reinterpret_cast<void* const*>(ent + kOffEntityBus) != carBus) {
+                continue;
+            }
+            float curVal = 0.0f;
+            std::memcpy(&curVal, ent + kOffValTrackCurrentVal, sizeof(float));
+            out->trackerAddrs[count]      = reinterpret_cast<uintptr_t>(ent);
+            out->trackerOrigValues[count] = std::isfinite(curVal) ? curVal : 0.0f;
+            ++count;
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+    out->trackerCount = count;
+    return count;
+}
+
+bool SnapshotAeroSeh(void* car, AeroSnapshot* out) noexcept {
+    if (out == nullptr) {
+        return false;
+    }
+    *out = AeroSnapshot{};
+    void* comps[kMaxAeroComps]{};
+    const int compCount = CollectComponentsByVtableSeh(car, kVtClientAnimationComp, comps, kMaxAeroComps);
+    if (compCount <= 0) {
+        return false;
+    }
+    void* carBus = ReadCarEntityBusSeh(car);
+    __try {
+        out->vehicleAddr    = reinterpret_cast<uintptr_t>(car);
+        out->vehicleBusAddr = reinterpret_cast<uintptr_t>(carBus);
+        out->compCount      = compCount;
+        for (int i = 0; i < compCount; ++i) {
+            out->animCompAddrs[i] = reinterpret_cast<uintptr_t>(comps[i]);
+            std::memcpy(
+                out->values[i],
+                static_cast<const uint8_t*>(comps[i]) + kOffAnimAeroBackingFloats,
+                sizeof(out->values[i]));
+        }
+        out->valid = true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *out = AeroSnapshot{};
+        return false;
+    }
+    if (carBus != nullptr) {
+        (void)SnapshotVehicleValueTrackersSeh(carBus, out);
+    }
+    return true;
+}
+
+bool WriteAeroValuesToCompSeh(void* animComp, const float values[8]) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(animComp)) || values == nullptr) {
+        return false;
+    }
+    __try {
+        if (*reinterpret_cast<const uintptr_t*>(animComp) != kVtClientAnimationComp) {
+            return false;
+        }
+        auto* compBytes = static_cast<uint8_t*>(animComp);
+        // 1. Write all 8 backing floats (+0x2C8..+0x2E4) immediately.
+        std::memcpy(compBytes + kOffAnimAeroBackingFloats, values, 8 * sizeof(float));
+
+        // 2. Synchronously push all 8 ProxyPropertyWriter<float> outputs (+0x188..+0x2A0, stride 0x28)
+        //    so downstream SequenceEntity::ExternalTime / MathOpEntity / ClampEntity receive them
+        //    immediately even while Main::m_isPaused == true or EnableVehicleAndCamera == false.
+        auto writeFloat = reinterpret_cast<FnProxyWriterFloatAssign>(kAddrProxyWriterFloatAssign);
+        for (size_t i = 0; i < 8; ++i) {
+            uint8_t* writer = compBytes + kOffAnimAeroWritersBase + i * kAnimAeroWriterStride;
+            const uintptr_t proxySource = *reinterpret_cast<const uintptr_t*>(writer + 0x08);
+            if (IsPlausiblePtr(proxySource)) {
+                writeFloat(writer, &values[i]);
+            } else {
+                std::memcpy(writer + 0x18, &values[i], sizeof(float));
+                void* cacheData = *reinterpret_cast<void* const*>(writer + 0x20);
+                if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(cacheData))) {
+                    PublishFloatCacheData(cacheData, values[i]);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    // 3. Synchronize DriverAndAero's SideTable prev history immediately so unpausing never
+    //    lerps back toward stale pre-Photo-Mode aero values.
+    ru::interp::SyncActiveAeroHistory(animComp, values);
+    return true;
+}
+
+int SyncVehicleValueTrackersSeh(void* carBus, const AeroSnapshot* restoreSnap) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(carBus))) {
+        return 0;
+    }
+    if (restoreSnap == nullptr && !g_valTrackHelpersVerified.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    int updated = 0;
+    __try {
+        const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalClientValTrackUpdater);
+        if (!IsPlausiblePtr(updater)) {
+            return 0;
+        }
+        const auto* u8    = reinterpret_cast<const uint8_t*>(updater);
+        const auto* begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
+        const auto* end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
+        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) ||
+            end <= begin || (end - begin) > 4096) {
+            return 0;
+        }
+        auto getBusInfo = reinterpret_cast<FnGetBusInfo>(kAddrGetBusInfo);
+        auto getTarget  = reinterpret_cast<FnValTrackGetTargetProp>(kAddrValTrackGetTargetProp);
+        auto propGetPtr = reinterpret_cast<FnPropGetPtr>(kAddrPropGetPtr);
+
+        for (auto* it = begin; it < end; ++it) {
+            auto* ent = static_cast<uint8_t*>(*it);
+            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(ent))) {
+                continue;
+            }
+            if (*reinterpret_cast<const uintptr_t*>(ent) != kVtValueTrackingEntity) {
+                continue;
+            }
+            if (*reinterpret_cast<void* const*>(ent + kOffEntityBus) != carBus) {
+                continue;
+            }
+
+            float newVal = 0.0f;
+            bool hasVal = false;
+            if (restoreSnap != nullptr) {
+                const uintptr_t entAddr = reinterpret_cast<uintptr_t>(ent);
+                for (int i = 0; i < restoreSnap->trackerCount; ++i) {
+                    if (restoreSnap->trackerAddrs[i] == entAddr) {
+                        newVal = restoreSnap->trackerOrigValues[i];
+                        hasVal = true;
+                        break;
+                    }
+                }
+            } else {
+                void* entData = *reinterpret_cast<void* const*>(ent + kOffEntityData);
+                if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(entData))) {
+                    uint8_t busInfo[32]{};
+                    uint8_t propRef[16]{};
+                    getBusInfo(carBus, busInfo);
+                    void* refPtr = getTarget(entData, propRef, busInfo);
+                    const void* valPtr = propGetPtr(refPtr, reinterpret_cast<const void*>(kTiFloat32));
+                    if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(valPtr))) {
+                        std::memcpy(&newVal, valPtr, sizeof(float));
+                        if (std::isfinite(newVal)) {
+                            hasVal = true;
+                        }
+                    }
+                }
+            }
+
+            if (!hasVal) {
+                continue;
+            }
+
+            std::memcpy(ent + kOffValTrackCurrentVal, &newVal, sizeof(float));
+            void* outCache = *reinterpret_cast<void* const*>(ent + kOffValTrackOutCache);
+            if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(outCache))) {
+                PublishFloatCacheData(outCache, newVal);
+            }
+            ++updated;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return updated;
+}
+
+int PumpVehicleAeroSequencesSeh(void* carBus) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(carBus)) ||
+        !g_seqUpdateSingleVerified.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    int updated = 0;
+    __try {
+        auto updateSingle = reinterpret_cast<FnSeqUpdateSingle>(kAddrSeqUpdateSingle);
+        const auto* updaters = reinterpret_cast<const uintptr_t*>(kGlobalClientSeqUpdaters);
+        for (int pass = 0; pass < 9; ++pass) {
+            const uintptr_t updater = updaters[pass];
+            if (!IsPlausiblePtr(updater)) {
+                continue;
+            }
+            const auto* u8    = reinterpret_cast<const uint8_t*>(updater);
+            const auto* begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
+            const auto* end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
+            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) ||
+                end <= begin || (end - begin) > 4096) {
+                continue;
+            }
+            for (auto* it = begin; it < end; ++it) {
+                auto* seq = static_cast<uint8_t*>(*it);
+                if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(seq))) {
+                    continue;
+                }
+                if (*reinterpret_cast<const uintptr_t*>(seq) != kVtSequenceEntity) {
+                    continue;
+                }
+                if (*reinterpret_cast<void* const*>(seq + kOffEntityBus) != carBus) {
+                    continue;
+                }
+                const auto* extTimePtr = *reinterpret_cast<const float* const*>(seq + kOffSeqExternalTimePtr);
+                if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(extTimePtr))) {
+                    continue;
+                }
+                const float extTime = *extTimePtr;
+                if (!std::isfinite(extTime)) {
+                    continue;
+                }
+                float prevTime = 0.0f;
+                std::memcpy(&prevTime, seq + kOffSeqCurrentTime, sizeof(float));
+                if (!std::isfinite(prevTime)) {
+                    prevTime = 0.0f;
+                }
+                // Passing curTime > targetTime forces SequenceEntity::updateSingle to reset track
+                // cursors before evaluating *ExternalTime (0x14024116E..0x140241211), and
+                // fireEvents=false prevents any stop-command or audio/gameplay event side effects.
+                const float curTimeArg = (extTime <= prevTime) ? (prevTime + 1e-4f) : prevTime;
+                updateSingle(seq, extTime, curTimeArg, false);
+                ++updated;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    return updated;
+}
+
+void BuildAeroValuesForMode(int aeroMode, float maxWing, float outValues[8]) noexcept {
+    const float clampedMax = std::isfinite(maxWing) ? (std::clamp)(maxWing, 0.0f, 1.0f) : 1.0f;
+    if (aeroMode == 1) {
+        // Retracted: all 8 channels 0.0f
+        for (int i = 0; i < 8; ++i) {
+            outValues[i] = 0.0f;
+        }
+    } else if (aeroMode == 2) {
+        // Deployed (High-Speed Wing Up, Airbrake Flat): respects per-car AnimationComponentData::MaxWingMovement
+        // (0.50f on MP4-12C & Pagani Huayra where AirbrakeSimplePlusHighSpeed drives 0..0.5 wing, 0.5..1.0 airbrake).
+        outValues[0] = clampedMax; // highSpeedWingMovement
+        outValues[1] = 1.0f;       // highSpeedWingMovementSimple
+        outValues[2] = 0.0f;       // airbrakeMovement
+        outValues[3] = 0.0f;       // airbrakeMovementSimple
+        outValues[4] = 1.0f;       // airbrakeSimplePlusHighSpeedSimple
+        outValues[5] = clampedMax; // airbrakeSimplePlusHighSpeed
+        outValues[6] = 1.0f;       // airbrakePlusHighSpeedSimple
+        outValues[7] = clampedMax; // airbrakePlusHighSpeed
+    } else {
+        // Airbrake Full: full wing + full airbrake across all 8 channels.
+        outValues[0] = clampedMax; // highSpeedWingMovement
+        outValues[1] = 1.0f;       // highSpeedWingMovementSimple
+        outValues[2] = 1.0f;       // airbrakeMovement
+        outValues[3] = 1.0f;       // airbrakeMovementSimple
+        outValues[4] = 1.0f;       // airbrakeSimplePlusHighSpeedSimple
+        outValues[5] = 1.0f;       // airbrakeSimplePlusHighSpeed
+        outValues[6] = 1.0f;       // airbrakePlusHighSpeedSimple
+        outValues[7] = 1.0f;       // airbrakePlusHighSpeed
+    }
+}
+
+void SetStagedAeroOverrides(void* const* comps, int count, bool active) noexcept {
+    if (!active || comps == nullptr || count <= 0) {
+        g_aeroOverrideActive.store(false, std::memory_order_release);
+        for (auto& slot : g_stagedAeroCompAddrs) {
+            slot.store(0ULL, std::memory_order_release);
+        }
+        ru::interp::SetActiveAeroPhotoModeOverrides(nullptr, 0);
+        return;
+    }
+    const int clamped = (count < kMaxAeroComps) ? count : kMaxAeroComps;
+    for (int i = 0; i < kMaxAeroComps; ++i) {
+        const uintptr_t addr = (i < clamped && comps[i] != nullptr)
+                                   ? reinterpret_cast<uintptr_t>(comps[i])
+                                   : 0ULL;
+        g_stagedAeroCompAddrs[i].store(addr, std::memory_order_release);
+    }
+    g_aeroOverrideActive.store(true, std::memory_order_release);
+    ru::interp::SetActiveAeroPhotoModeOverrides(comps, static_cast<size_t>(clamped));
+}
+
+bool IsAeroCompStagedForOverride(const void* comp) noexcept {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(comp);
+    if (addr == 0ULL) {
+        return false;
+    }
+    for (const auto& slot : g_stagedAeroCompAddrs) {
+        if (slot.load(std::memory_order_acquire) == addr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+AeroApplyStats ApplyAeroModeToCar(void* car, int aeroMode) noexcept {
+    AeroApplyStats stats{};
+    void* comps[kMaxAeroComps]{};
+    stats.compsFound = CollectComponentsByVtableSeh(car, kVtClientAnimationComp, comps, kMaxAeroComps);
+    if (stats.compsFound <= 0) {
+        SetStagedAeroOverrides(nullptr, 0, false);
+        return stats;
+    }
+
+    SetStagedAeroOverrides(comps, stats.compsFound, true);
+    for (int i = 0; i < stats.compsFound; ++i) {
+        const float maxWing = ReadAnimMaxWingMovementSeh(comps[i]);
+        float vals[8]{};
+        BuildAeroValuesForMode(aeroMode, maxWing, vals);
+        if (WriteAeroValuesToCompSeh(comps[i], vals)) {
+            ++stats.compsUpdated;
+        }
+    }
+
+    void* carBus = ReadCarEntityBusSeh(car);
+    if (carBus != nullptr) {
+        stats.trackersUpdated = SyncVehicleValueTrackersSeh(carBus, nullptr);
+        stats.seqsUpdated     = PumpVehicleAeroSequencesSeh(carBus);
+    }
+    return stats;
+}
+
+AeroApplyStats RestoreAeroFromSnapshot(void* car, const AeroSnapshot& snap) noexcept {
+    AeroApplyStats stats{};
+    SetStagedAeroOverrides(nullptr, 0, false);
+    if (!snap.valid || car == nullptr) {
+        return stats;
+    }
+
+    void* liveComps[kMaxAeroComps]{};
+    stats.compsFound = CollectComponentsByVtableSeh(car, kVtClientAnimationComp, liveComps, kMaxAeroComps);
+    for (int i = 0; i < stats.compsFound; ++i) {
+        const uintptr_t liveAddr = reinterpret_cast<uintptr_t>(liveComps[i]);
+        for (int j = 0; j < snap.compCount; ++j) {
+            if (snap.animCompAddrs[j] == liveAddr) {
+                if (WriteAeroValuesToCompSeh(liveComps[i], snap.values[j])) {
+                    ++stats.compsUpdated;
+                }
+                break;
+            }
+        }
+    }
+
+    void* carBus = ReadCarEntityBusSeh(car);
+    if (carBus != nullptr && reinterpret_cast<uintptr_t>(carBus) == snap.vehicleBusAddr) {
+        stats.trackersUpdated = SyncVehicleValueTrackersSeh(carBus, &snap);
+        stats.seqsUpdated     = PumpVehicleAeroSequencesSeh(carBus);
+    }
+    return stats;
 }
 
 bool CheckIsCopVehicleSeh(void* car) noexcept {
@@ -2048,6 +2531,23 @@ void __fastcall Hook_Light_OnPostPhysicsUpdateSync(
     g_hookLightPostPhysSync->fastcall<void>(self, updateInfo, player);
 }
 
+void __fastcall Hook_Anim_OnPostPhysicsUpdateSync(
+    void* self,
+    const fb::UpdateInfo* updateInfo,
+    void* player) {
+    WorldHookCallGuard guard(g_worldActiveHookCalls);
+
+    if (g_worldActive.load(std::memory_order_acquire) &&
+        g_aeroOverrideActive.load(std::memory_order_acquire) &&
+        IsAeroCompStagedForOverride(self)) {
+        // Fallback suppression when EnableVehicleAndCamera == false (DriverAndAero disabled):
+        // skip vanilla physics-driven aero recalculation on our staged player vehicle.
+        return;
+    }
+
+    g_hookAnimPostPhysSync->fastcall<void>(self, updateInfo, player);
+}
+
 } // namespace
 
 // ============================================================================
@@ -2156,11 +2656,34 @@ void InstallPhotoModeWorld() noexcept {
         g_hookLightPostPhysSync, kAddrLightPostPhysSync, kAddrLightPostPhysSyncEnd,
         kPrologueLightPostPhysSync, reinterpret_cast<void*>(&Hook_Light_OnPostPhysicsUpdateSync),
         "ClientRaceLightComponent::onPostPhysicsUpdateSync");
+    const bool okAnim = installOne(
+        g_hookAnimPostPhysSync, kAddrAnimPostPhysSync, kAddrAnimPostPhysSyncEnd,
+        kPrologueAnimPostPhysSync, reinterpret_cast<void*>(&Hook_Anim_OnPostPhysicsUpdateSync),
+        "ClientAnimationComponent::onPostPhysicsUpdateSync");
+
+    const bool okSeq = VerifyFunctionPdataAndPrologue(
+        kAddrSeqUpdateSingle, kAddrSeqUpdateSingleEnd, kPrologueSeqUpdateSingle,
+        "SequenceEntity::updateSingle");
+    g_seqUpdateSingleVerified.store(okSeq, std::memory_order_release);
+
+    const bool okValTrack =
+        VerifyFunctionPdataAndPrologue(
+            kAddrGetBusInfo, kAddrGetBusInfoEnd, kPrologueGetBusInfo,
+            "EntityBus::getBusInfo") &&
+        VerifyFunctionPdataAndPrologue(
+            kAddrValTrackGetTargetProp, kAddrValTrackGetTargetPropEnd, kPrologueValTrackGetTargetProp,
+            "ValueTrackingEntityData::getTargetProp") &&
+        ru::hooks::VerifyPrologueBytes(
+            kAddrPropGetPtr, kProloguePropGetPtr, sizeof(kProloguePropGetPtr),
+            "PropGetPtr");
+    g_valTrackHelpersVerified.store(okValTrack, std::memory_order_release);
 
     g_worldHooksInstalled.store(true, std::memory_order_release);
-    ru::log::Info("PhotoModeWorld: installed hooks (todUpd=%d todBlend=%d weather=%d driver=%d light=%d).",
-                  okTodUpd ? 1 : 0, okTodBlend ? 1 : 0, okWeather ? 1 : 0,
-                  okDriver ? 1 : 0, okLight ? 1 : 0);
+    ru::log::Info(
+        "PhotoModeWorld: installed hooks (todUpd=%d todBlend=%d weather=%d driver=%d light=%d anim=%d seq=%d valTrack=%d).",
+        okTodUpd ? 1 : 0, okTodBlend ? 1 : 0, okWeather ? 1 : 0,
+        okDriver ? 1 : 0, okLight ? 1 : 0, okAnim ? 1 : 0,
+        okSeq ? 1 : 0, okValTrack ? 1 : 0);
 }
 
 void OnVemUpdateStatesPostHook(void* vem) noexcept {
@@ -2207,12 +2730,14 @@ void ShutdownPhotoModeWorld() noexcept {
     CancelTodRestore();
     ResetAllTodRepairMasks();
     g_weatherOverrideActive.store(false, std::memory_order_release);
+    SetStagedAeroOverrides(nullptr, 0, false);
     MarkVemDirtySeh();
 
     if (!g_worldHooksInstalled.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
 
+    (void)g_hookAnimPostPhysSync->disable();
     (void)g_hookLightPostPhysSync->disable();
     (void)g_hookDriverPostPhysSync->disable();
     (void)g_hookWeatherOnPropChanged->disable();
@@ -2220,6 +2745,7 @@ void ShutdownPhotoModeWorld() noexcept {
     (void)g_hookTodEntityUpdate->disable();
 
     if (ru::hooks::DrainActiveCalls(g_worldActiveHookCalls, 200)) {
+        g_hookAnimPostPhysSync->reset();
         g_hookLightPostPhysSync->reset();
         g_hookDriverPostPhysSync->reset();
         g_hookWeatherOnPropChanged->reset();
@@ -2301,6 +2827,7 @@ void OnPhotoModeEnterWorld() noexcept {
     g_showDriverDesired.store(true, std::memory_order_release);
     g_anyLightOverrideActive.store(false, std::memory_order_release);
     g_stagedLightCompAddr.store(g_lightSnap.valid ? g_lightSnap.lightCompAddr : 0ULL, std::memory_order_release);
+    SetStagedAeroOverrides(nullptr, 0, false);
     g_loggedDriverHideOnce.store(false, std::memory_order_release);
     g_loggedWeatherApplyOnce.store(false, std::memory_order_release);
     g_loggedWetVeApplyOnce.store(false, std::memory_order_release);
@@ -2362,14 +2889,17 @@ void OnPhotoModeExitWorld() noexcept {
                       restored, hiddenCount, liveDriverCount);
     }
 
-    // 2. Restore Active Aero override & snapshotted wing state.
+    // 2. Restore Active Aero override & snapshotted wing/tracker/sequence state immediately.
     void* car = GetLocalPlayerVehicleSeh();
-    ru::interp::SetActiveAeroPhotoModeOverride(nullptr, false);
+    SetStagedAeroOverrides(nullptr, 0, false);
     if (restoreAero && car != nullptr) {
-        void* animComp = FindComponentByVtableSeh(car, kVtClientAnimationComp);
-        if (animComp != nullptr && reinterpret_cast<uintptr_t>(animComp) == aeroCopy.animCompAddr) {
-            ApplyAeroValuesSeh(animComp, aeroCopy.values, false);
-        }
+        const AeroApplyStats aeroStats = RestoreAeroFromSnapshot(car, aeroCopy);
+        ru::log::Info(
+            "PhotoModeWorld: Active Aero -> Auto on exit (comps=%d, trackers=%d, seqs=%d, updated=%d).",
+            aeroStats.compsFound,
+            aeroStats.trackersUpdated,
+            aeroStats.seqsUpdated,
+            aeroStats.compsUpdated);
     }
 
     // 3. Restore Vehicle Lights & Sirens.
@@ -2662,55 +3192,45 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
     }
 
     // ------------------------------------------------------------------------
-    // 5. Active Aero / Spoiler Staging
+    // 5. Active Aero / Spoiler Staging (Pause-Safe Multi-Component + SequenceEntity Pump)
     // ------------------------------------------------------------------------
     const bool aeroChanged = !hasPrev || (state.aeroMode != prev.aeroMode);
     if (aeroChanged && car != nullptr) {
-        void* animComp = FindComponentByVtableSeh(car, kVtClientAnimationComp);
-        if (animComp != nullptr) {
-            if (!aeroSnap.valid || aeroSnap.animCompAddr != reinterpret_cast<uintptr_t>(animComp)) {
+        if (state.aeroMode == 0) {
+            if (aeroWasOverridden) {
+                const AeroApplyStats stats = RestoreAeroFromSnapshot(car, aeroSnap);
+                AcquireSRWLockExclusive(&g_worldLock);
+                g_aeroWasOverridden = false;
+                ReleaseSRWLockExclusive(&g_worldLock);
+                ru::log::Info(
+                    "PhotoModeWorld: Active Aero -> Auto (comps=%d, trackers=%d, seqs=%d, updated=%d).",
+                    stats.compsFound,
+                    stats.trackersUpdated,
+                    stats.seqsUpdated,
+                    stats.compsUpdated);
+            }
+        } else {
+            const uintptr_t carAddr = reinterpret_cast<uintptr_t>(car);
+            if (!aeroSnap.valid || aeroSnap.vehicleAddr != carAddr) {
                 if (SnapshotAeroSeh(car, &aeroSnap)) {
                     AcquireSRWLockExclusive(&g_worldLock);
                     g_aeroSnap = aeroSnap;
                     ReleaseSRWLockExclusive(&g_worldLock);
                 }
             }
-            if (state.aeroMode == 0) {
-                if (aeroWasOverridden) {
-                    if (aeroSnap.valid) {
-                        ApplyAeroValuesSeh(animComp, aeroSnap.values, false);
-                    } else {
-                        ru::interp::SetActiveAeroPhotoModeOverride(animComp, false);
-                    }
-                    AcquireSRWLockExclusive(&g_worldLock);
-                    g_aeroWasOverridden = false;
-                    ReleaseSRWLockExclusive(&g_worldLock);
-                }
-            } else {
-                float vals[8]{};
-                if (state.aeroMode == 1) {
-                    // Retracted: all 8 channels 0.0f
-                } else if (state.aeroMode == 2) {
-                    // Deployed (High-Speed Wing Up): highSpeed=1, airbrake=0, combined=1
-                    vals[0] = 1.0f; // highSpeedWingMovement
-                    vals[1] = 1.0f; // highSpeedWingMovementSimple
-                    vals[2] = 0.0f; // airbrakeMovement
-                    vals[3] = 0.0f; // airbrakeMovementSimple
-                    vals[4] = 1.0f; // airbrakeSimplePlusHighSpeedSimple
-                    vals[5] = 1.0f; // airbrakeSimplePlusHighSpeed
-                    vals[6] = 1.0f; // airbrakePlusHighSpeedSimple
-                    vals[7] = 1.0f; // airbrakePlusHighSpeed
-                } else {
-                    // Airbrake Full: all 8 channels 1.0f
-                    for (float& v : vals) {
-                        v = 1.0f;
-                    }
-                }
-                ApplyAeroValuesSeh(animComp, vals, true);
+            const AeroApplyStats stats = ApplyAeroModeToCar(car, state.aeroMode);
+            if (stats.compsUpdated > 0) {
                 AcquireSRWLockExclusive(&g_worldLock);
                 g_aeroWasOverridden = true;
                 ReleaseSRWLockExclusive(&g_worldLock);
             }
+            ru::log::Info(
+                "PhotoModeWorld: Active Aero -> %s (comps=%d, trackers=%d, seqs=%d, updated=%d).",
+                GetAeroModeLabel(state.aeroMode),
+                stats.compsFound,
+                stats.trackersUpdated,
+                stats.seqsUpdated,
+                stats.compsUpdated);
         }
     }
 
