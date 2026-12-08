@@ -161,6 +161,7 @@ extern std::atomic<uint32_t> g_activeHookCalls;
 extern std::array<const void*, kSelectorKindCount> g_selectorIfaceDataPtrs;
 extern std::atomic<void*> g_resScaleIfaceData;
 extern std::atomic<void*> g_masterVolIfaceData;
+extern std::atomic<void*> g_stickDeadzoneIfaceData;
 extern std::atomic<const void*> g_screenResIfaceData;
 
 extern std::atomic<const void*> g_gameplayAnchorBoolData;
@@ -249,6 +250,7 @@ void* FindRenderProfileOptionDataSeh(const char* uniqueId) noexcept;
 void ApplyAudioSettingsLive() noexcept;
 float ScalePercentToNormalized(int scalePercent) noexcept;
 float MasterVolumeToSliderNorm(int volPercent) noexcept;
+float StickDeadzoneToSliderNorm(int deadzonePercent) noexcept;
 void RegisterEnumSelectorBinding(const void* listIfaceData, const void* optionAsset) noexcept;
 void SyncStagedStateFromLiveConfig() noexcept;
 void SyncAmbientOcclusionProfileFromConfig() noexcept;

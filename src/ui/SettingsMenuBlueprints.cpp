@@ -54,6 +54,11 @@ static_assert(std::is_trivially_destructible_v<decltype(g_patchedBlueprints)>);
 std::atomic<void*> g_cachedGettingStartedBp{nullptr};
 alignas(16) uint8_t g_templateListIfaceBytes[0x38]{};
 std::atomic<bool> g_hasTemplateListIfaceSnapshot{false};
+alignas(16) uint8_t g_templateSliderIfaceBytes[0x38]{};
+std::atomic<bool> g_hasTemplateSliderIfaceSnapshot{false};
+alignas(16) uint8_t g_templateSliderWidgetRefBytes[0x170]{};
+std::atomic<bool> g_hasTemplateSliderWidgetRefSnapshot{false};
+std::atomic<void*> g_latestStickDeadzoneSliderBp{nullptr};
 
 bool IsValidDataContainerSeh(const void* ptr) noexcept {
     const auto addr = reinterpret_cast<uintptr_t>(ptr);
@@ -253,9 +258,14 @@ void PatchAmbientOcclusionFourthTier(void* aoOptionEnumAsset) noexcept {
 namespace {
 
 
-// Clones UI/Menu/UIMenuSliderButton so unfocused Obj[9] displays "50%".."150%" (BarValue + 0.5 -> Percent)
-// while both unfocused Obj[8] and focused Obj[10] natively display localized "Resolution Scale".
-void* BuildResolutionScaleSliderBlueprint(const void* origSliderBp) noexcept {
+// Clones UI/Menu/UIMenuSliderButton with a custom MathOp (0=Add, 2=Multiply) and float constant
+// feeding LocalizationUnits_Percent (11, Precision=0) so unfocused Obj[9] displays custom percent ranges
+// (e.g. "50%".."150%" for Resolution Scale, "0%".."50%" for Stick Deadzone).
+void* BuildCustomPercentSliderBlueprint(
+    const void* origSliderBp,
+    const char* clonedBpName,
+    int32_t mathOp,
+    float floatOperand) noexcept {
     const auto bpAddr = reinterpret_cast<uintptr_t>(origSliderBp);
     uintptr_t origSliderObj = 0;
     if (!IsPlausibleAddr(bpAddr) || !SafeReadPtr(bpAddr + 0x40, origSliderObj) || !IsPlausibleAddr(origSliderObj)) {
@@ -310,15 +320,11 @@ void* BuildResolutionScaleSliderBlueprint(const void* origSliderBp) noexcept {
         return nullptr;
     }
 
-    *reinterpret_cast<const char**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x10) =
-        "UI/Menu/UIMenuResolutionScaleSliderButton";
+    *reinterpret_cast<const char**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x10) = clonedBpName;
     *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x40) = clonedSliderObj;
 
-    // BarValue (0.0 .. 1.0) + 0.5005f -> LocalizationUnits_Percent (11) => "50%" .. "150%"
-    // (+0.0005f = +0.05% bias prevents cvttsd2si truncation at 0.55f + 0.5f = 104.999992% -> "105%")
-    *reinterpret_cast<float*>(reinterpret_cast<uintptr_t>(clonedFloat) + 0x1C) = 0.5005f;
-    const int32_t addOp = 0; // MathOp_Add
-    *reinterpret_cast<int32_t**>(reinterpret_cast<uintptr_t>(clonedMathOp) + 0x20) = AllocFbArray(&addOp, 1);
+    *reinterpret_cast<float*>(reinterpret_cast<uintptr_t>(clonedFloat) + 0x1C) = floatOperand;
+    *reinterpret_cast<int32_t**>(reinterpret_cast<uintptr_t>(clonedMathOp) + 0x20) = AllocFbArray(&mathOp, 1);
     *reinterpret_cast<int32_t*>(reinterpret_cast<uintptr_t>(clonedUnitLoc) + 0x20) = 11; // LocalizationUnits_Percent
     *reinterpret_cast<int32_t*>(reinterpret_cast<uintptr_t>(clonedUnitLoc) + 0x24) = 0;  // Precision = 0
 
@@ -374,6 +380,27 @@ void* BuildResolutionScaleSliderBlueprint(const void* origSliderBp) noexcept {
     }
 
     return clonedBp;
+}
+
+// Clones UI/Menu/UIMenuSliderButton so unfocused Obj[9] displays "50%".."150%" (BarValue + 0.5 -> Percent)
+// while both unfocused Obj[8] and focused Obj[10] natively display localized "Resolution Scale".
+void* BuildResolutionScaleSliderBlueprint(const void* origSliderBp) noexcept {
+    // (+0.0005f = +0.05% bias prevents cvttsd2si truncation at 0.55f + 0.5f = 104.999992% -> "105%")
+    return BuildCustomPercentSliderBlueprint(
+        origSliderBp,
+        "UI/Menu/UIMenuResolutionScaleSliderButton",
+        0 /* MathOp_Add */,
+        0.5005f);
+}
+
+// Clones UI/Menu/UIMenuSliderButton so Obj[9] displays "0%".."50%" (BarValue * 0.5005 -> Percent).
+// Verified across all integers 0..50 in IEEE-754 float32 for both truncation and nearest rounding.
+void* BuildStickDeadzoneSliderBlueprint(const void* origSliderBp) noexcept {
+    return BuildCustomPercentSliderBlueprint(
+        origSliderBp,
+        "UI/Menu/UIMenuStickDeadzoneSliderButton",
+        2 /* MathOp_Multiply */,
+        0.5005f);
 }
 
 // ============================================================================
@@ -1073,6 +1100,33 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         "ID_RU_IMPULSE_TRIGGERS",
         "ID_RU_IMPULSE_TRIGGERS_HELP");
 
+    void* stickDzRef   = nullptr;
+    void* stickDzIface = nullptr;
+    void* stickDzBp    = g_latestStickDeadzoneSliderBp.load(std::memory_order_acquire);
+    if (stickDzBp != nullptr &&
+        g_hasTemplateSliderIfaceSnapshot.load(std::memory_order_acquire) &&
+        g_hasTemplateSliderWidgetRefSnapshot.load(std::memory_order_acquire)) {
+        stickDzRef   = CloneWidgetRef(g_templateSliderWidgetRefBytes, "ru_stick_deadzone", stickDzBp);
+        stickDzIface = CloneDataContainer(g_templateSliderIfaceBytes, 0x38);
+        if (stickDzRef && stickDzIface) {
+            // Match Gameplay row horizontal alignment cleanly.
+            float templateOffsetX = 0.0f;
+            if (mem::IsMemoryReadable(reinterpret_cast<uintptr_t>(templateSelectorRef) + 0x134, sizeof(float))) {
+                std::memcpy(&templateOffsetX, reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(templateSelectorRef) + 0x134), sizeof(float));
+                WriteFieldSafe<float>(reinterpret_cast<uintptr_t>(stickDzRef) + 0x134, templateOffsetX);
+            }
+            const auto sdiAddr = reinterpret_cast<uintptr_t>(stickDzIface);
+            *reinterpret_cast<const char**>(sdiAddr + 0x18) = "ID_RU_STICK_DEADZONE";
+            *reinterpret_cast<const char**>(sdiAddr + 0x20) = "ID_RU_STICK_DEADZONE_HELP";
+            *reinterpret_cast<float*>(sdiAddr + 0x28) = 0.0f; // Min (must be 0.0..1.0)
+            *reinterpret_cast<float*>(sdiAddr + 0x2C) = 1.0f; // Max
+            *reinterpret_cast<float*>(sdiAddr + 0x30) = StickDeadzoneToSliderNorm(Config::Get().stickDeadzone);
+        } else {
+            stickDzRef   = nullptr;
+            stickDzIface = nullptr;
+        }
+    }
+
     void* skipIntroRef = CloneWidgetRef(templateSelectorRef, "ru_skip_intro");
     void* skipIntroIface = CreateSelectorListInterfaceData(
         tmplListIface,
@@ -1139,6 +1193,9 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::PhotoModeCaptureScale)] = pmScaleIface;
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::PhotoModeCropToGuide)]  = pmCropIface;
     ReleaseSRWLockExclusive(&g_uiLock);
+    if (stickDzIface) {
+        g_stickDeadzoneIfaceData.store(stickDzIface, std::memory_order_release);
+    }
 
     // Insert custom rows immediately before reset_to_default
     auto insertPos = menuItemLinks.end();
@@ -1148,17 +1205,20 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
             break;
         }
     }
-    const fb::LinkConnection customMenuLinks[] = {
-        {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(impulseRef),   kLink_MenuItems, 0},
-        {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(skipIntroRef), kLink_MenuItems, 0},
-        {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(spPauseRef),   kLink_MenuItems, 0},
-        {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(discordRpRef), kLink_MenuItems, 0},
-        {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(pmEnableRef),  kLink_MenuItems, 0},
-        {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(pmButtonRef),  kLink_MenuItems, 0},
-        {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(pmScaleRef),   kLink_MenuItems, 0},
-        {reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(pmCropRef),    kLink_MenuItems, 0},
-    };
-    menuItemLinks.insert(insertPos, std::begin(customMenuLinks), std::end(customMenuLinks));
+    std::vector<fb::LinkConnection> customMenuLinks;
+    customMenuLinks.reserve(9);
+    customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(impulseRef),   kLink_MenuItems, 0});
+    if (stickDzRef && stickDzIface) {
+        customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(stickDzRef), kLink_MenuItems, 0});
+    }
+    customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(skipIntroRef), kLink_MenuItems, 0});
+    customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(spPauseRef),   kLink_MenuItems, 0});
+    customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(discordRpRef), kLink_MenuItems, 0});
+    customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(pmEnableRef),  kLink_MenuItems, 0});
+    customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(pmButtonRef),  kLink_MenuItems, 0});
+    customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(pmScaleRef),   kLink_MenuItems, 0});
+    customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(pmCropRef),    kLink_MenuItems, 0});
+    menuItemLinks.insert(insertPos, customMenuLinks.begin(), customMenuLinks.end());
 
     // Repack OffsetY = 4.0f + 72.0f * i across all Gameplay rows (scrollable > 9 rows)
     for (size_t i = 0; i < menuItemLinks.size(); ++i) {
@@ -1174,6 +1234,14 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         kLink_Interface,
         0,
     });
+    if (stickDzRef && stickDzIface) {
+        otherLinks.push_back(fb::LinkConnection{
+            static_cast<fb::DataContainer*>(stickDzRef),
+            static_cast<fb::DataContainer*>(stickDzIface),
+            kLink_Interface,
+            0,
+        });
+    }
     otherLinks.push_back(fb::LinkConnection{
         static_cast<fb::DataContainer*>(skipIntroRef),
         static_cast<fb::DataContainer*>(skipIntroIface),
@@ -1224,6 +1292,9 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
 
     std::vector<void*> newElems(layerElems, layerElems + elemCount);
     newElems.push_back(impulseRef);
+    if (stickDzRef && stickDzIface) {
+        newElems.push_back(stickDzRef);
+    }
     newElems.push_back(skipIntroRef);
     newElems.push_back(spPauseRef);
     newElems.push_back(discordRpRef);
@@ -1234,6 +1305,9 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
 
     std::vector<void*> newComps(comps, comps + compCount);
     newComps.push_back(impulseIface);
+    if (stickDzRef && stickDzIface) {
+        newComps.push_back(stickDzIface);
+    }
     newComps.push_back(skipIntroIface);
     newComps.push_back(spPauseIface);
     newComps.push_back(discordRpIface);
@@ -1380,6 +1454,14 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
         std::memcpy(g_templateListIfaceBytes, templateListIface, sizeof(g_templateListIfaceBytes));
         g_hasTemplateListIfaceSnapshot.store(true, std::memory_order_release);
     }
+    if (mem::IsMemoryReadable(reinterpret_cast<uintptr_t>(templateSliderIface), sizeof(g_templateSliderIfaceBytes))) {
+        std::memcpy(g_templateSliderIfaceBytes, templateSliderIface, sizeof(g_templateSliderIfaceBytes));
+        g_hasTemplateSliderIfaceSnapshot.store(true, std::memory_order_release);
+    }
+    if (mem::IsMemoryReadable(reinterpret_cast<uintptr_t>(rowGamma), sizeof(g_templateSliderWidgetRefBytes))) {
+        std::memcpy(g_templateSliderWidgetRefBytes, rowGamma, sizeof(g_templateSliderWidgetRefBytes));
+        g_hasTemplateSliderWidgetRefSnapshot.store(true, std::memory_order_release);
+    }
 
     fb::DataContainer* vecBuilderData = nullptr;
     fb::DataContainer* seqEntityData  = nullptr;
@@ -1488,6 +1570,9 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
 
     uintptr_t origSliderBp = 0;
     (void)SafeReadPtr(reinterpret_cast<uintptr_t>(rowGamma) + 0x18, origSliderBp);
+    if (void* stickDzBp = BuildStickDeadzoneSliderBlueprint(reinterpret_cast<const void*>(origSliderBp))) {
+        g_latestStickDeadzoneSliderBp.store(stickDzBp, std::memory_order_release);
+    }
     void* clonedSliderBp = BuildResolutionScaleSliderBlueprint(reinterpret_cast<const void*>(origSliderBp));
     void* resScaleRef = CloneWidgetRef(rowGamma, "ru_resolution_scale", clonedSliderBp);
     void* resScaleIface = CloneDataContainer(templateSliderIface, 0x38);

@@ -49,6 +49,7 @@ std::atomic<uint32_t> g_activeHookCalls{0};
 std::array<const void*, kSelectorKindCount> g_selectorIfaceDataPtrs{};
 std::atomic<void*> g_resScaleIfaceData{nullptr};
 std::atomic<void*> g_masterVolIfaceData{nullptr};
+std::atomic<void*> g_stickDeadzoneIfaceData{nullptr};
 std::atomic<const void*> g_screenResIfaceData{nullptr};
 
 std::atomic<const void*> g_gameplayAnchorBoolData{nullptr};
@@ -135,6 +136,11 @@ float MasterVolumeToSliderNorm(int volPercent) noexcept {
         return 1.0f;
     }
     return (static_cast<float>(clamped) + 0.005f) / 100.0f;
+}
+
+float StickDeadzoneToSliderNorm(int deadzonePercent) noexcept {
+    const int clamped = std::clamp(deadzonePercent, 0, 50);
+    return static_cast<float>(clamped) / 50.0f;
 }
 
 namespace {
@@ -819,6 +825,7 @@ constexpr size_t kMaxTrackedWidgetSlots = 4;
 std::array<std::array<void*, kMaxTrackedWidgetSlots>, kSelectorKindCount> g_activeSelectorWidgets{};
 std::array<void*, kMaxTrackedWidgetSlots> g_activeResScaleSliderWidgets{};
 std::array<void*, kMaxTrackedWidgetSlots> g_activeMasterVolSliderWidgets{};
+std::array<void*, kMaxTrackedWidgetSlots> g_activeStickDeadzoneSliderWidgets{};
 
 std::atomic<void*> g_activeResolutionEntity{nullptr};
 std::array<void*, kMaxTrackedWidgetSlots> g_activeScreenResWidgets{};
@@ -1229,6 +1236,57 @@ void SyncMasterVolSliderWidgetVisuals(void* sliderWidget, int volPercent) noexce
         WriteFieldSafe<float>(liveIfaceData + 0x30, norm);
     }
     if (void* cached = g_masterVolIfaceData.load(std::memory_order_acquire);
+        cached != nullptr && reinterpret_cast<uintptr_t>(cached) != liveIfaceData) {
+        WriteFieldSafe<float>(reinterpret_cast<uintptr_t>(cached) + 0x30, norm);
+    }
+    const auto wAddr = reinterpret_cast<uintptr_t>(sliderWidget);
+    WritePropertyWriterFloatSeh(wAddr + 0x1C8, norm);
+}
+
+bool IsCustomStickDeadzoneSliderWidgetSeh(const void* sliderWidget, uintptr_t* outIfaceData = nullptr) noexcept {
+    if (outIfaceData) {
+        *outIfaceData = 0;
+    }
+    if (!sliderWidget) {
+        return false;
+    }
+    const auto wAddr = reinterpret_cast<uintptr_t>(sliderWidget);
+    uintptr_t vft = 0;
+    uintptr_t ifaceAddr = 0;
+    uintptr_t ifaceData = 0;
+    if (!SafeReadPtr(wAddr, vft) || vft != kVtableSliderWidget ||
+        !SafeReadPtr(wAddr + 0x1D8, ifaceAddr) || !IsPlausibleAddr(ifaceAddr) ||
+        !SafeReadPtr(ifaceAddr + 0x28, ifaceData) || !IsPlausibleAddr(ifaceData)) {
+        return false;
+    }
+    const void* cachedIfaceData = g_stickDeadzoneIfaceData.load(std::memory_order_acquire);
+    if (cachedIfaceData != nullptr && reinterpret_cast<const void*>(ifaceData) == cachedIfaceData) {
+        if (outIfaceData) {
+            *outIfaceData = ifaceData;
+        }
+        return true;
+    }
+    const char* sid = nullptr;
+    if (SafeReadCStr(ifaceData + 0x18, sid) && sid &&
+        std::strcmp(sid, "ID_RU_STICK_DEADZONE") == 0) {
+        if (outIfaceData) {
+            *outIfaceData = ifaceData;
+        }
+        return true;
+    }
+    return false;
+}
+
+void SyncStickDeadzoneSliderWidgetVisuals(void* sliderWidget, int deadzonePercent) noexcept {
+    uintptr_t liveIfaceData = 0;
+    if (!IsCustomStickDeadzoneSliderWidgetSeh(sliderWidget, &liveIfaceData)) {
+        return;
+    }
+    const float norm = StickDeadzoneToSliderNorm(deadzonePercent);
+    if (liveIfaceData != 0) {
+        WriteFieldSafe<float>(liveIfaceData + 0x30, norm);
+    }
+    if (void* cached = g_stickDeadzoneIfaceData.load(std::memory_order_acquire);
         cached != nullptr && reinterpret_cast<uintptr_t>(cached) != liveIfaceData) {
         WriteFieldSafe<float>(reinterpret_cast<uintptr_t>(cached) + 0x30, norm);
     }
@@ -2178,6 +2236,11 @@ void __fastcall Hooked_SliderWidgetOnInit(void* widget) {
             reinterpret_cast<uintptr_t>(masterIface) + 0x30,
             MasterVolumeToSliderNorm(Config::Get().masterVolume));
     }
+    if (void* dzIface = g_stickDeadzoneIfaceData.load(std::memory_order_acquire); dzIface != nullptr) {
+        WriteFieldSafe<float>(
+            reinterpret_cast<uintptr_t>(dzIface) + 0x30,
+            StickDeadzoneToSliderNorm(Config::Get().stickDeadzone));
+    }
 
     g_sliderWidgetOnInitHook->call<void>(widget);
 
@@ -2187,6 +2250,15 @@ void __fastcall Hooked_SliderWidgetOnInit(void* widget) {
         ReleaseSRWLockExclusive(&g_uiLock);
 
         SyncMasterVolSliderWidgetVisuals(widget, Config::Get().masterVolume);
+        return;
+    }
+
+    if (IsCustomStickDeadzoneSliderWidgetSeh(widget)) {
+        AcquireSRWLockExclusive(&g_uiLock);
+        RegisterWidgetSlotLocked(g_activeStickDeadzoneSliderWidgets, widget, kVtableSliderWidget);
+        ReleaseSRWLockExclusive(&g_uiLock);
+
+        SyncStickDeadzoneSliderWidgetVisuals(widget, Config::Get().stickDeadzone);
         return;
     }
 
@@ -2205,9 +2277,10 @@ void __fastcall Hooked_SliderWidgetOnInit(void* widget) {
 
 bool __fastcall Hooked_SliderWidgetOnInput(void* widget, int action) {
     ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
-    const bool isMasterVol = IsCustomMasterVolSliderWidgetSeh(widget);
-    const bool isResScale  = !isMasterVol && IsCustomResScaleSliderWidgetSeh(widget);
-    if (!isMasterVol && !isResScale) {
+    const bool isMasterVol     = IsCustomMasterVolSliderWidgetSeh(widget);
+    const bool isStickDeadzone = !isMasterVol && IsCustomStickDeadzoneSliderWidgetSeh(widget);
+    const bool isResScale      = !isMasterVol && !isStickDeadzone && IsCustomResScaleSliderWidgetSeh(widget);
+    if (!isMasterVol && !isStickDeadzone && !isResScale) {
         return g_sliderWidgetOnInputHook->call<bool>(widget, action);
     }
 
@@ -2244,6 +2317,28 @@ bool __fastcall Hooked_SliderWidgetOnInput(void* widget, int action) {
             Config::Update(cfg);
             ApplyMasterVolumeLiveSeh(newVol);
             SyncMasterVolSliderWidgetVisuals(widget, newVol);
+        }
+        return true;
+    }
+
+    if (isStickDeadzone) {
+        Config cfg = Config::Get();
+        const int curDz = std::clamp(cfg.stickDeadzone, 0, 50);
+        int newDz = curDz;
+        if (action == decAction) {
+            if (curDz > 0) {
+                newDz = curDz - 1;
+            }
+        } else if (action == incAction) {
+            if (curDz < 50) {
+                newDz = curDz + 1;
+            }
+        }
+        if (newDz != curDz) {
+            cfg.stickDeadzone = newDz;
+            Config::Update(cfg);
+            engine::RequestImmediateSettingsSync();
+            SyncStickDeadzoneSliderWidgetVisuals(widget, newDz);
         }
         return true;
     }
@@ -2309,6 +2404,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             const Config shipped = Config::GetShippedDefaults();
             Config cfg = Config::Get();
             cfg.enableImpulseTriggers = shipped.enableImpulseTriggers;
+            cfg.stickDeadzone = shipped.stickDeadzone;
             cfg.skipIntro = shipped.skipIntro;
             cfg.singlePlayerPause = shipped.singlePlayerPause;
             cfg.enableDiscordRichPresence = shipped.enableDiscordRichPresence;
@@ -2319,6 +2415,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             Config::Update(cfg);
 
             input::SetImpulseTriggersEnabled(shipped.enableImpulseTriggers);
+            engine::RequestImmediateSettingsSync();
             gameplay::SetSkipIntroEnabled(shipped.skipIntro);
             gameplay::SetDiscordRichPresenceEnabled(shipped.enableDiscordRichPresence);
 
@@ -2331,6 +2428,16 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::PhotoModeCaptureScale);
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::PhotoModeCropToGuide);
             SyncXbox360L3VisualAlpha();
+
+            std::array<void*, kMaxTrackedWidgetSlots> dzSliders{};
+            AcquireSRWLockShared(&g_uiLock);
+            dzSliders = g_activeStickDeadzoneSliderWidgets;
+            ReleaseSRWLockShared(&g_uiLock);
+            for (void* sliderWidget : dzSliders) {
+                if (sliderWidget) {
+                    SyncStickDeadzoneSliderWidgetVisuals(sliderWidget, shipped.stickDeadzone);
+                }
+            }
         }
         return;
     }
