@@ -862,14 +862,15 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
         kMarginX, 72.0f, 420.0f, 48.0f, kAlignLeft, kColorWhite, 1.00f, true, 0.0f, 0.0f, /*squashable=*/true);
 
     // Exact MenuOverlayWidget Tab Paginator (ZERO animation!, Color.Alpha = 1.00):
-    // ButtonText uses Tier 1 FrontEndButtons (24pt), 42px NineSlice (Y=114), 32px text (Y=118);
+    // ButtonText uses Tier 1 FrontEndButtons (24pt), 42px NineSlice (Y=114), 32px text (Y=118),
+    // matching vanilla MAP widths: "Page Up" = 78px, "Page Down" = 100px;
     // LB/RB use 70x40 -> 40x22.86 proportional fit inside LeftAlignButton 40x40 box centered at Y=134.
     g_layout.headerLbBg = CreateNineSliceElement(
         layer2Elems, "pm_hdr_lb_bg", kSpecPillFill,
-        kMarginX - kNineSliceBleed, 114.0f, 90.0f + 2.0f * kNineSliceBleed, 42.0f, kColorWhite, 1.00f, true, 0.0f, 0.0f);
+        kMarginX - kNineSliceBleed, 114.0f, 78.0f + 2.0f * kNineSliceBleed, 42.0f, kColorWhite, 1.00f, true, 0.0f, 0.0f);
     g_layout.headerLbText = CreateTextElement(
         layer2Elems, res, 1, "pm_hdr_lb_tx", "Page Up",
-        kMarginX + 2.0f, 118.0f, 86.0f, 32.0f, kAlignCenter, kColorBlack, 1.00f, true, 0.0f, 0.0f, /*squashable=*/true);
+        kMarginX + 2.0f, 118.0f, 74.0f, 32.0f, kAlignCenter, kColorBlack, 1.00f, true, 0.0f, 0.0f, /*squashable=*/true);
     g_layout.headerLbIcon = CreateBitmapElement(
         layer2Elems, "pm_hdr_lb_ic", "ID_CONTROL_ID_BUTTON_LEFT_1",
         kMarginX, 122.57f, 40.0f, 22.86f, kColorWhite, 1.00f, false, 0.0f, 0.0f);
@@ -889,10 +890,10 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
 
     g_layout.headerRbBg = CreateNineSliceElement(
         layer2Elems, "pm_hdr_rb_bg", kSpecPillFill,
-        390.0f - kNineSliceBleed, 114.0f, 116.0f + 2.0f * kNineSliceBleed, 42.0f, kColorWhite, 1.00f, true, 0.0f, 0.0f);
+        378.0f - kNineSliceBleed, 114.0f, 100.0f + 2.0f * kNineSliceBleed, 42.0f, kColorWhite, 1.00f, true, 0.0f, 0.0f);
     g_layout.headerRbText = CreateTextElement(
         layer2Elems, res, 1, "pm_hdr_rb_tx", "Page Down",
-        390.0f + 2.0f, 118.0f, 112.0f, 32.0f, kAlignCenter, kColorBlack, 1.00f, true, 0.0f, 0.0f, /*squashable=*/true);
+        378.0f + 2.0f, 118.0f, 96.0f, 32.0f, kAlignCenter, kColorBlack, 1.00f, true, 0.0f, 0.0f, /*squashable=*/true);
     g_layout.headerRbIcon = CreateBitmapElement(
         layer2Elems, "pm_hdr_rb_ic", "ID_CONTROL_ID_BUTTON_RIGHT_1",
         328.0f, 122.57f, 40.0f, 22.86f, kColorWhite, 1.00f, false, 0.0f, 0.0f);
@@ -1133,10 +1134,10 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
         // and MenuOverlayWidget exit/prompt1..5 Color.Alpha = 0.75 across icon, pill bg, pill text, and label!
         g_layout.promptKeyBg[i] = CreateNineSliceElement(
             layer4Elems, nKBg, kSpecPillFill,
-            kMarginX - kNineSliceBleed, -100.0f, 46.0f, 42.0f, kColorWhite, 0.75f, false, 0.0f, 1.0f);
+            kMarginX - kNineSliceBleed, -100.0f, 42.0f, 42.0f, kColorWhite, 0.75f, false, 0.0f, 1.0f);
         g_layout.promptKeyText[i] = CreateTextElement(
             layer4Elems, res, 1, nKTxt, "",
-            kMarginX + 2.0f, -106.0f, 28.0f, 32.0f, kAlignCenter, kColorBlack, 0.75f, false, 0.0f, 1.0f, /*squashable=*/true);
+            kMarginX + 2.0f, -106.0f, 24.0f, 32.0f, kAlignCenter, kColorBlack, 0.75f, false, 0.0f, 1.0f, /*squashable=*/true);
         g_layout.promptKeyIcon[i] = CreateBitmapElement(
             layer4Elems, nKIco, "ID_CONTROL_ID_BUTTON_PRIMARY",
             kMarginX, -102.0f, 40.0f, 40.0f, kColorWhite, 0.75f, false, 0.0f, 1.0f);
