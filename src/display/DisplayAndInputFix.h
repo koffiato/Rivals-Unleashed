@@ -35,4 +35,9 @@ RawMouseState ConsumeRawMouseState() noexcept;
 void SetMouseInputSuppressed(bool suppressed) noexcept;
 HWND GetGameWindowHwnd() noexcept;
 
+// Active input device tracking (keyboard vs gamepad) for rumble suppression
+void NotifyKeyboardActivity() noexcept;
+void NotifyGamepadActivity() noexcept;
+bool IsKeyboardActiveInputDevice() noexcept;
+
 } // namespace ru::display

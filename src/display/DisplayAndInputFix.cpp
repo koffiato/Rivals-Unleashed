@@ -118,6 +118,14 @@ constexpr uintptr_t kAddrProfileOptionGetFloatEnd = 0x1402A166CULL;
 constexpr uintptr_t kAddrApplyWindowedMove    = 0x14098E650ULL;
 constexpr uintptr_t kAddrApplyWindowedMoveEnd = 0x14098E702ULL;
 
+// Win32RawKeyboard (vtable 0x141453670, ctor 0x140340EA0, WndProc 0x14034D4F0):
+// NFS14.exe reads PC keyboard input via WM_INPUT (RIM_TYPEKEYBOARD) into [self + 0x1A8],
+// and vt[1] (0x14034A7B0, 50B leaf routine bounded by 0xCC at 0x14034A7AF / 0x14034A7E3)
+// latches [self + 0x1A8] -> [self + 0xA8] every frame (bit 0 = held, bit 1 = wentDown, bit 2 = wentUp).
+constexpr uintptr_t kVtableWin32RawKeyboard   = 0x141453670ULL;
+constexpr uintptr_t kAddrRawKeyboardUpdate    = 0x14034A7B0ULL;
+constexpr uintptr_t kAddrRawKeyboardUpdateEnd = 0x14034A7E3ULL;
+
 using CreateDXGIFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
 using CreateSwapChainFn = HRESULT(STDMETHODCALLTYPE*)(
     IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
@@ -144,6 +152,7 @@ ru::NoDestruct<SafetyHookInline> g_setFullscreenStateHook{};
 ru::NoDestruct<SafetyHookInline> g_resizeBuffersHook{};
 ru::NoDestruct<SafetyHookInline> g_resizeTargetHook{};
 ru::NoDestruct<SafetyHookInline> g_applyWindowedMoveHook{};
+ru::NoDestruct<SafetyHookInline> g_rawKeyboardUpdateHook{};
 
 bool InstallInlineHookStartDisabled(
     void* target,
@@ -211,6 +220,7 @@ struct ScopedDxgiHookLock {
 bool g_factoryVtableHooked = false;
 bool g_swapChainVtableHooked = false;
 bool g_windowedMoveHooked = false;
+bool g_rawKeyboardUpdateHooked = false;
 
 // ---------------------------------------------------------------------------
 // 2.5 Photo Mode Keyboard Snapshot & Raw Mouse / WndProc Subclass State
@@ -218,9 +228,11 @@ bool g_windowedMoveHooked = false;
 
 SRWLOCK                             g_kbStateLock = SRWLOCK_INIT;
 uint8_t                             g_rawKeyboardKeys[256]{};
+uint8_t                             g_maskedRawKeys[256]{};
 std::atomic<bool>                   g_hasRawKeyboardState{false};
 std::atomic<KeyboardFilterCallback> g_keyboardFilterCallback{nullptr};
 std::atomic<bool>                   g_suppressBufferedKeyboard{false};
+std::atomic<bool>                   g_keyboardActiveInputDevice{false};
 
 SRWLOCK               g_wndProcLock = SRWLOCK_INIT;
 HWND                  g_subclassedHwnd = nullptr;
@@ -250,12 +262,111 @@ std::atomic<ULONGLONG> g_nextInitialBootFocusTick{0};
 void ClearCachedInputOnFocusLoss() noexcept {
     AcquireSRWLockExclusive(&g_kbStateLock);
     std::memset(g_rawKeyboardKeys, 0, sizeof(g_rawKeyboardKeys));
+    std::memset(g_maskedRawKeys, 0, sizeof(g_maskedRawKeys));
     ReleaseSRWLockExclusive(&g_kbStateLock);
     g_hasRawKeyboardState.store(false, std::memory_order_release);
     g_mouseButtons.store(0u, std::memory_order_release);
     g_mouseDeltaX.store(0, std::memory_order_relaxed);
     g_mouseDeltaY.store(0, std::memory_order_relaxed);
     g_mouseWheelDelta.store(0, std::memory_order_relaxed);
+}
+
+bool ReadRawKeyboardFrameSeh(const void* rawKb, uint8_t outFrame[256]) noexcept {
+    if (!rawKb || !outFrame) {
+        return false;
+    }
+    __try {
+        const auto* src = static_cast<const uint8_t*>(rawKb) + 0xA8;
+        std::memcpy(outFrame, src, 256u);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void WriteRawKeyboardFrameSeh(void* rawKb, const uint8_t inFrame[256]) noexcept {
+    if (!rawKb || !inFrame) {
+        return;
+    }
+    __try {
+        auto* dst = static_cast<uint8_t*>(rawKb) + 0xA8;
+        std::memcpy(dst, inFrame, 256u);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void __fastcall Hooked_RawKeyboardUpdate(void* self, float dt, uint8_t skipFlag) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    if (*g_rawKeyboardUpdateHook) {
+        g_rawKeyboardUpdateHook->call<void>(self, dt, skipFlag);
+    }
+    if (!self || skipFlag != 0u) {
+        return;
+    }
+
+    uint8_t frameKeys[256]{};
+    if (!ReadRawKeyboardFrameSeh(self, frameKeys)) {
+        return;
+    }
+
+    uint8_t rawSnapshot[256]{};
+    uint8_t mutableGameKeys[256]{};
+    bool anyKeyActivity = false;
+    for (size_t i = 0; i < 256u; ++i) {
+        if ((frameKeys[i] & 0x03u) != 0u) {
+            rawSnapshot[i]     = 0x80u;
+            mutableGameKeys[i] = 0x80u;
+            if (i != 0u) {
+                anyKeyActivity = true;
+            }
+        }
+    }
+
+    if (anyKeyActivity) {
+        g_keyboardActiveInputDevice.store(true, std::memory_order_release);
+    }
+
+    AcquireSRWLockExclusive(&g_kbStateLock);
+    std::memcpy(g_rawKeyboardKeys, rawSnapshot, 256u);
+    ReleaseSRWLockExclusive(&g_kbStateLock);
+    g_hasRawKeyboardState.store(true, std::memory_order_release);
+
+    if (const KeyboardFilterCallback cb = g_keyboardFilterCallback.load(std::memory_order_acquire)) {
+        const bool suppressAll = cb(rawSnapshot, mutableGameKeys);
+        g_suppressBufferedKeyboard.store(suppressAll, std::memory_order_release);
+        if (suppressAll) {
+            std::memset(frameKeys, 0, 256u);
+            AcquireSRWLockExclusive(&g_kbStateLock);
+            std::memset(g_maskedRawKeys, 0, sizeof(g_maskedRawKeys));
+            ReleaseSRWLockExclusive(&g_kbStateLock);
+            WriteRawKeyboardFrameSeh(self, frameKeys);
+        } else {
+            bool modified = false;
+            AcquireSRWLockExclusive(&g_kbStateLock);
+            for (size_t i = 0; i < 256u; ++i) {
+                if (rawSnapshot[i] != 0u && mutableGameKeys[i] == 0u) {
+                    frameKeys[i]       = 0u;
+                    g_maskedRawKeys[i] = 1u;
+                    modified           = true;
+                } else if (rawSnapshot[i] == 0u && g_maskedRawKeys[i] != 0u) {
+                    g_maskedRawKeys[i] = 0u;
+                    if (frameKeys[i] != 0u) {
+                        frameKeys[i] = 0u;
+                        modified     = true;
+                    }
+                }
+            }
+            ReleaseSRWLockExclusive(&g_kbStateLock);
+            if (modified) {
+                WriteRawKeyboardFrameSeh(self, frameKeys);
+            }
+        }
+    } else {
+        g_suppressBufferedKeyboard.store(false, std::memory_order_release);
+        AcquireSRWLockExclusive(&g_kbStateLock);
+        std::memset(g_maskedRawKeys, 0, sizeof(g_maskedRawKeys));
+        ReleaseSRWLockExclusive(&g_kbStateLock);
+    }
 }
 
 void ClaimInitialBootFocusOnOwnerThread(HWND hwnd) noexcept {
@@ -493,6 +604,19 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             if (suppressed) return 0;
             break;
         }
+        case WM_KEYDOWN:
+        case WM_KEYUP:
+        case WM_CHAR:
+            if (g_suppressBufferedKeyboard.load(std::memory_order_acquire)) {
+                return 0;
+            }
+            break;
+        case WM_SYSKEYDOWN:
+        case WM_SYSKEYUP:
+            if (g_suppressBufferedKeyboard.load(std::memory_order_acquire) && wParam != VK_F4) {
+                return 0;
+            }
+            break;
         case WM_KILLFOCUS:
             ClearCachedInputOnFocusLoss();
             break;
@@ -1672,6 +1796,13 @@ public:
             uint8_t rawSnapshot[256];
             std::memcpy(rawSnapshot, keyBuf, 256u);
 
+            for (size_t i = 1; i < 256u; ++i) {
+                if ((rawSnapshot[i] & 0x80u) != 0u) {
+                    g_keyboardActiveInputDevice.store(true, std::memory_order_release);
+                    break;
+                }
+            }
+
             AcquireSRWLockExclusive(&g_kbStateLock);
             std::memcpy(g_rawKeyboardKeys, rawSnapshot, 256u);
             ReleaseSRWLockExclusive(&g_kbStateLock);
@@ -2069,6 +2200,47 @@ void InstallDisplayAndInputHooks() {
         }
     }
 
+    // Hook Win32RawKeyboard::update (0x14034A7B0, vtable 0x141453670 slot 1) so Photo Mode
+    // receives live Raw Input keyboard state, masks its toggle key, and suppresses gameplay keys
+    // cleanly while active (NFS14.exe uses WM_INPUT RIM_TYPEKEYBOARD rather than DirectInput8
+    // GetDeviceState for PC keyboard polling).
+    if (!g_rawKeyboardUpdateHooked && ru::mem::IsMainExecutableRivalsX64()) {
+        static constexpr uint8_t kSigRawKeyboardUpdate[16] = {
+            0x45, 0x84, 0xC0, 0x75, 0x2C, 0x48, 0x8D, 0x81,
+            0xA8, 0x01, 0x00, 0x00, 0xBA, 0x00, 0x01, 0x00,
+        };
+        const bool vtableOk =
+            ru::mem::IsMemoryReadable(kVtableWin32RawKeyboard + 0x08ULL, sizeof(uintptr_t)) &&
+            (*reinterpret_cast<const uintptr_t*>(kVtableWin32RawKeyboard + 0x08ULL) == kAddrRawKeyboardUpdate);
+        const bool leafBoundsOk =
+            ru::mem::IsMemoryReadable(kAddrRawKeyboardUpdate - 1ULL, 1u) &&
+            (*reinterpret_cast<const uint8_t*>(kAddrRawKeyboardUpdate - 1ULL) == 0xCCu) &&
+            ru::mem::IsMemoryReadable(kAddrRawKeyboardUpdateEnd, 1u) &&
+            (*reinterpret_cast<const uint8_t*>(kAddrRawKeyboardUpdateEnd) == 0xCCu);
+        const bool prologOk =
+            ru::mem::IsMemoryReadable(kAddrRawKeyboardUpdate, sizeof(kSigRawKeyboardUpdate)) &&
+            (std::memcmp(
+                 reinterpret_cast<const void*>(kAddrRawKeyboardUpdate),
+                 kSigRawKeyboardUpdate,
+                 sizeof(kSigRawKeyboardUpdate)) == 0);
+        if (vtableOk && leafBoundsOk && prologOk) {
+            if (InstallInlineHookStartDisabled(
+                    reinterpret_cast<void*>(kAddrRawKeyboardUpdate),
+                    reinterpret_cast<void*>(&Hooked_RawKeyboardUpdate),
+                    g_rawKeyboardUpdateHook)) {
+                g_rawKeyboardUpdateHooked = true;
+                ru::log::Info("Input: Hooked Win32RawKeyboard::update at 0x%llX.",
+                              static_cast<unsigned long long>(kAddrRawKeyboardUpdate));
+            } else {
+                ru::log::Warn("Input: Failed to hook Win32RawKeyboard::update at 0x%llX.",
+                              static_cast<unsigned long long>(kAddrRawKeyboardUpdate));
+            }
+        } else {
+            ru::log::Warn("Input: Signature/vtable mismatch at Win32RawKeyboard::update (0x%llX); skipping hook.",
+                          static_cast<unsigned long long>(kAddrRawKeyboardUpdate));
+        }
+    }
+
 #ifndef RU_PROXY_DINPUT8
     // Always arm the DirectInput8 keyboard wrapper in standby so live GAME Settings Photo Mode
     // toggling works even when launched with FixKeyboardInput=false & EnablePhotoMode=false
@@ -2297,6 +2469,18 @@ HWND GetGameWindowHwnd() noexcept {
     return ResolveGameWindowHwnd();
 }
 
+void NotifyKeyboardActivity() noexcept {
+    g_keyboardActiveInputDevice.store(true, std::memory_order_release);
+}
+
+void NotifyGamepadActivity() noexcept {
+    g_keyboardActiveInputDevice.store(false, std::memory_order_release);
+}
+
+bool IsKeyboardActiveInputDevice() noexcept {
+    return g_keyboardActiveInputDevice.load(std::memory_order_acquire);
+}
+
 void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
     g_installed.store(false, std::memory_order_release);
     g_shuttingDownWindowWorker.store(true, std::memory_order_release);
@@ -2326,6 +2510,7 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
         &g_resizeBuffersHook,
         &g_resizeTargetHook,
         &g_applyWindowedMoveHook,
+        &g_rawKeyboardUpdateHook,
 #ifndef RU_PROXY_DINPUT8
         &g_directInput8CreateHook,
 #endif
@@ -2348,6 +2533,7 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
         g_factoryVtableHooked = false;
         g_swapChainVtableHooked = false;
         g_windowedMoveHooked = false;
+        g_rawKeyboardUpdateHooked = false;
     }
     g_swapChainFlipModel.store(false, std::memory_order_release);
     g_swapChainAllowTearing.store(false, std::memory_order_release);
