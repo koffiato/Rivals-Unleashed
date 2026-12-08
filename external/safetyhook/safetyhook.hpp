@@ -485,10 +485,16 @@ private:
         FF,
     };
 
+    struct IpMapping {
+        size_t target_offset{};
+        size_t trampoline_offset{};
+    };
+
     uint8_t* m_target{};
     uint8_t* m_destination{};
     Allocation m_trampoline{};
     std::vector<uint8_t> m_original_bytes{};
+    std::vector<IpMapping> m_ip_mappings{};
     uintptr_t m_trampoline_size{};
     std::recursive_mutex m_mutex{};
     bool m_enabled{false};

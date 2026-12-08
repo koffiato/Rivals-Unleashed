@@ -480,6 +480,7 @@ InlineHook& InlineHook::operator=(InlineHook&& other) noexcept {
         m_trampoline = std::move(other.m_trampoline);
         m_trampoline_size = other.m_trampoline_size;
         m_original_bytes = std::move(other.m_original_bytes);
+        m_ip_mappings = std::move(other.m_ip_mappings);
         m_enabled = other.m_enabled;
         m_type = other.m_type;
 
@@ -523,6 +524,7 @@ std::expected<void, InlineHook::Error> InlineHook::setup(
 
 std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr<Allocator>& allocator, Flags flags) {
     m_original_bytes.clear();
+    m_ip_mappings.clear();
     m_trampoline_size = sizeof(TrampolineEpilogueE9);
 
     std::vector<uint8_t*> desired_addresses{m_target};
@@ -572,6 +574,11 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
             m_trampoline.free();
             return std::unexpected{Error::failed_to_decode_instruction(ip)};
         }
+
+        m_ip_mappings.push_back(IpMapping{
+            static_cast<size_t>(ip - m_target),
+            static_cast<size_t>(tramp_ip - m_trampoline.data()),
+        });
 
         const auto is_relative = (ix.attributes & ZYDIS_ATTRIB_IS_RELATIVE) != 0;
 
@@ -649,6 +656,7 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
 #ifdef _M_X64
 std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr<Allocator>& allocator, Flags flags) {
     m_original_bytes.clear();
+    m_ip_mappings.clear();
     m_trampoline_size = sizeof(TrampolineEpilogueFF);
     ZydisDecodedInstruction ix{};
 
@@ -664,6 +672,8 @@ std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr
             return std::unexpected{Error::ip_relative_instruction_out_of_range(ip)};
         }
 
+        const auto offset = static_cast<size_t>(ip - m_target);
+        m_ip_mappings.push_back(IpMapping{offset, offset});
         m_original_bytes.insert(m_original_bytes.end(), ip, ip + ix.length);
         m_trampoline_size += ix.length;
     }
@@ -715,8 +725,8 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
                 emit_jmp_e9(src, dst, m_original_bytes.size());
             },
             [this](uint32_t, HANDLE, CONTEXT& ctx) {
-                for (size_t i = 0; i < m_original_bytes.size(); ++i) {
-                    fix_ip(ctx, m_target + i, m_trampoline.data() + i);
+                for (const auto& mapping : m_ip_mappings) {
+                    fix_ip(ctx, m_target + mapping.target_offset, m_trampoline.data() + mapping.trampoline_offset);
                 }
             });
 
@@ -732,8 +742,8 @@ std::expected<void, InlineHook::Error> InlineHook::enable() {
                 emit_jmp_ff(src, dst, data, m_original_bytes.size());
             },
             [this](uint32_t, HANDLE, CONTEXT& ctx) {
-                for (size_t i = 0; i < m_original_bytes.size(); ++i) {
-                    fix_ip(ctx, m_target + i, m_trampoline.data() + i);
+                for (const auto& mapping : m_ip_mappings) {
+                    fix_ip(ctx, m_target + mapping.target_offset, m_trampoline.data() + mapping.trampoline_offset);
                 }
             });
 
@@ -757,8 +767,8 @@ void InlineHook::disable() {
             std::copy(m_original_bytes.begin(), m_original_bytes.end(), m_target);
         },
         [this](uint32_t, HANDLE, CONTEXT& ctx) {
-            for (size_t i = 0; i < m_original_bytes.size(); ++i) {
-                fix_ip(ctx, m_trampoline.data() + i, m_target + i);
+            for (const auto& mapping : m_ip_mappings) {
+                fix_ip(ctx, m_trampoline.data() + mapping.trampoline_offset, m_target + mapping.target_offset);
             }
         });
 
@@ -774,6 +784,7 @@ void InlineHook::destroy() {
 
     disable();
     m_trampoline.free();
+    m_ip_mappings.clear();
     m_type = Type::Unset;
 }
 } // namespace safetyhook
@@ -1016,13 +1027,20 @@ NtGetNextThread(HANDLE ProcessHandle, HANDLE ThreadHandle, ACCESS_MASK DesiredAc
 namespace safetyhook {
 void execute_while_frozen(
     const std::function<void()>& run_fn, const std::function<void(uint32_t, HANDLE, CONTEXT&)>& visit_fn) {
-    // Freeze all threads.
+    struct FrozenThread {
+        uint32_t id{};
+        HANDLE handle{};
+    };
+
+    std::vector<FrozenThread> frozen_threads{};
+
+    // Freeze all threads, tracking each suspended thread handle so suspend/resume counts stay balanced.
     int num_threads_frozen;
-    auto first_run = true;
 
     do {
         num_threads_frozen = 0;
         HANDLE thread{};
+        bool keep_thread_handle = false;
 
         while (true) {
             HANDLE next_thread{};
@@ -1030,9 +1048,10 @@ void execute_while_frozen(
                 THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, 0,
                 0, &next_thread);
 
-            if (thread != nullptr) {
+            if (thread != nullptr && !keep_thread_handle) {
                 CloseHandle(thread);
             }
+            keep_thread_handle = false;
 
             if (!NT_SUCCESS(status)) {
                 break;
@@ -1046,21 +1065,28 @@ void execute_while_frozen(
                 continue;
             }
 
+            bool already_frozen = false;
+            for (const auto& ft : frozen_threads) {
+                if (ft.id == thread_id) {
+                    already_frozen = true;
+                    break;
+                }
+            }
+            if (already_frozen) {
+                continue;
+            }
+
             const auto suspend_count = SuspendThread(thread);
 
             if (suspend_count == static_cast<DWORD>(-1)) {
                 continue;
             }
 
-            // Check if the thread was already frozen. Only resume if the thread was already frozen, and it wasn't the
-            // first run of this freeze loop to account for threads that may have already been frozen for other reasons.
-            if (suspend_count != 0 && !first_run) {
-                ResumeThread(thread);
-                continue;
-            }
+            frozen_threads.push_back(FrozenThread{thread_id, thread});
+            keep_thread_handle = true;
+            ++num_threads_frozen;
 
             CONTEXT thread_ctx{};
-
             thread_ctx.ContextFlags = CONTEXT_FULL;
 
             if (GetThreadContext(thread, &thread_ctx) == FALSE) {
@@ -1068,13 +1094,22 @@ void execute_while_frozen(
             }
 
             if (visit_fn) {
+#ifdef _M_X64
+                const auto prev_ip = thread_ctx.Rip;
+#else
+                const auto prev_ip = thread_ctx.Eip;
+#endif
                 visit_fn(thread_id, thread, thread_ctx);
+#ifdef _M_X64
+                const auto next_ip = thread_ctx.Rip;
+#else
+                const auto next_ip = thread_ctx.Eip;
+#endif
+                if (next_ip != prev_ip) {
+                    SetThreadContext(thread, &thread_ctx);
+                }
             }
-
-            ++num_threads_frozen;
         }
-
-        first_run = false;
     } while (num_threads_frozen != 0);
 
     // Run the function.
@@ -1082,32 +1117,10 @@ void execute_while_frozen(
         run_fn();
     }
 
-    // Resume all threads.
-    HANDLE thread{};
-
-    while (true) {
-        HANDLE next_thread{};
-        const auto status = NtGetNextThread(GetCurrentProcess(), thread,
-            THREAD_QUERY_LIMITED_INFORMATION | THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, 0, 0,
-            &next_thread);
-
-        if (thread != nullptr) {
-            CloseHandle(thread);
-        }
-
-        if (!NT_SUCCESS(status)) {
-            break;
-        }
-
-        thread = next_thread;
-
-        const auto thread_id = GetThreadId(thread);
-
-        if (thread_id == 0 || thread_id == GetCurrentThreadId()) {
-            continue;
-        }
-
-        ResumeThread(thread);
+    // Resume only the exact threads we suspended.
+    for (const auto& ft : frozen_threads) {
+        ResumeThread(ft.handle);
+        CloseHandle(ft.handle);
     }
 }
 
