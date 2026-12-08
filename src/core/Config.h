@@ -46,7 +46,7 @@ struct Config {
     bool fixHighDpiScaling = true;
     bool fixKeyboardInput = true;
     bool enableImpulseTriggers = true;
-    int stickDeadzone = 22; // 0..50 percent (vanilla default 22%; 0 = no deadzone for TMR/Hall sticks)
+    int stickDeadzone = 22; // 0..30 percent (vanilla default 22%; 0 = no deadzone)
     bool skipServerShutdownPopups = true;
     bool skipIntro = false;
     bool skippableIntro = true;

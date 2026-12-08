@@ -223,7 +223,7 @@ int ParseStickDeadzone(std::string_view raw, int fallback) {
             const int pct = (d <= 1.0)
                                 ? static_cast<int>(std::lround(d * 100.0))
                                 : static_cast<int>(std::lround(d));
-            return std::clamp(pct, 0, 50);
+            return std::clamp(pct, 0, 30);
         }
         return fallback;
     }
@@ -232,7 +232,7 @@ int ParseStickDeadzone(std::string_view raw, int fallback) {
     if (endPtr == v.c_str() || *endPtr != '\0') {
         return fallback;
     }
-    return std::clamp(static_cast<int>(parsed), 0, 50);
+    return std::clamp(static_cast<int>(parsed), 0, 30);
 }
 
 int ParseResolutionScale(std::string_view raw, int fallback) {
@@ -345,7 +345,7 @@ Config SanitizeConfig(Config cfg) noexcept {
 
     cfg.resolutionScale = std::clamp(cfg.resolutionScale, 50, 150);
     cfg.masterVolume = std::clamp(cfg.masterVolume, 0, 100);
-    cfg.stickDeadzone = std::clamp(cfg.stickDeadzone, 0, 50);
+    cfg.stickDeadzone = std::clamp(cfg.stickDeadzone, 0, 30);
 
     const int spk = static_cast<int>(cfg.speakers);
     if (spk < static_cast<int>(AudioSpeakersMode::Stereo) ||

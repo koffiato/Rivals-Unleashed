@@ -1739,7 +1739,7 @@ bool OnCameraPostFrameUpdate(
                 break;
             }
         }
-        const float cfgStickDz = static_cast<float>(std::clamp(Config::Get().stickDeadzone, 0, 50)) * 0.01f;
+        const float cfgStickDz = static_cast<float>(std::clamp(Config::Get().stickDeadzone, 0, 30)) * 0.01f;
         const float promptStickDz = std::max(0.05f, cfgStickDz);
         const bool kbOrMouseActivity =
             mouse.deltaX != 0 || mouse.deltaY != 0 || mouse.wheelDelta != 0 || mouse.buttons != 0u || kbKeyDown;

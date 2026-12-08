@@ -36,7 +36,7 @@ constexpr LocEntry kCustomStrings[] = {
      "Enables trigger vibration feedback for throttle, braking, wheel slip, and impacts on Xbox controllers."},
     {"ID_RU_STICK_DEADZONE", "Stick Deadzone"},
     {"ID_RU_STICK_DEADZONE_HELP",
-     "Adjusts controller thumbstick deadzone from 0% to 50% in 1% steps. Set to 0% for TMR or Hall-effect sticks, or 22% for the default."},
+     "Adjusts controller thumbstick deadzone. Lower values make steering more responsive, while higher values help prevent stick drift."},
     {"ID_RU_SKIP_INTRO", "Skip Intro"},
     {"ID_RU_SKIP_INTRO_HELP",
      "Automatically skips the startup logos and opening intro video when launching the game."},

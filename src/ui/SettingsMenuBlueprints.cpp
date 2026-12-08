@@ -393,14 +393,14 @@ void* BuildResolutionScaleSliderBlueprint(const void* origSliderBp) noexcept {
         0.5005f);
 }
 
-// Clones UI/Menu/UIMenuSliderButton so Obj[9] displays "0%".."50%" (BarValue * 0.5005 -> Percent).
-// Verified across all integers 0..50 in IEEE-754 float32 for both truncation and nearest rounding.
+// Clones UI/Menu/UIMenuSliderButton so Obj[9] displays "0%".."30%" (BarValue * 0.3005 -> Percent).
+// Verified across all integers 0..30 in IEEE-754 float32 for both truncation and nearest rounding.
 void* BuildStickDeadzoneSliderBlueprint(const void* origSliderBp) noexcept {
     return BuildCustomPercentSliderBlueprint(
         origSliderBp,
         "UI/Menu/UIMenuStickDeadzoneSliderButton",
         2 /* MathOp_Multiply */,
-        0.5005f);
+        0.3005f);
 }
 
 // ============================================================================

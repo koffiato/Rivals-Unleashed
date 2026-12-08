@@ -139,8 +139,8 @@ float MasterVolumeToSliderNorm(int volPercent) noexcept {
 }
 
 float StickDeadzoneToSliderNorm(int deadzonePercent) noexcept {
-    const int clamped = std::clamp(deadzonePercent, 0, 50);
-    return static_cast<float>(clamped) / 50.0f;
+    const int clamped = std::clamp(deadzonePercent, 0, 30);
+    return static_cast<float>(clamped) / 30.0f;
 }
 
 namespace {
@@ -2323,15 +2323,15 @@ bool __fastcall Hooked_SliderWidgetOnInput(void* widget, int action) {
 
     if (isStickDeadzone) {
         Config cfg = Config::Get();
-        const int curDz = std::clamp(cfg.stickDeadzone, 0, 50);
+        const int curDz = std::clamp(cfg.stickDeadzone, 0, 30);
         int newDz = curDz;
         if (action == decAction) {
             if (curDz > 0) {
-                newDz = curDz - 1;
+                newDz = std::max(0, ((curDz - 1) / 2) * 2);
             }
         } else if (action == incAction) {
-            if (curDz < 50) {
-                newDz = curDz + 1;
+            if (curDz < 30) {
+                newDz = std::min(30, ((curDz + 2) / 2) * 2);
             }
         }
         if (newDz != curDz) {

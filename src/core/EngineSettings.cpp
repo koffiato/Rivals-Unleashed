@@ -1530,7 +1530,7 @@ void ApplySettingsToContainer(
     }
 
     if (typeInfo == g_settingsMeta.ciClientSettings) {
-        const float wantDeadzoneCenter = static_cast<float>(std::clamp(cfg.stickDeadzone, 0, 50)) * 0.01f;
+        const float wantDeadzoneCenter = static_cast<float>(std::clamp(cfg.stickDeadzone, 0, 30)) * 0.01f;
         // Scale axial deadzone proportionally with center deadzone (vanilla: 0.22 center, 0.15 axis; 0% -> 0.0 / 0.0).
         const float wantDeadzoneAxis   = wantDeadzoneCenter * (0.15f / 0.22f);
 
@@ -1591,7 +1591,7 @@ void ApplySettingsToContainer(
                 "SettingsManager: set ClientSettings stick deadzone (Center=%.2f, Axis=%.3f, %d%%)",
                 wantDeadzoneCenter,
                 wantDeadzoneAxis,
-                std::clamp(cfg.stickDeadzone, 0, 50));
+                std::clamp(cfg.stickDeadzone, 0, 30));
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
 
