@@ -39,6 +39,23 @@ constexpr uint8_t kPrologClientUpdate[16] = {
     0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x8D,
 };
 
+// Verified NFS14.exe v1.4.0.0 x64 GameTime::tick (.pdata 0x1403B7230..0x1403B78B5) Mode 4 non-sim path.
+// On non-sim render frames (~80% of frames at high FPS), Mode 4 computes:
+//   xmm1 = 1.0 / MaxVariableFps (or 1.0 / MaxInactiveVariableFps when minimized)
+//   if (xmm1 <= xmm7) xmm1 = xmm7; // xmm7 = [GameTime + 0x298], 8-sample moving avg of 30 Hz sim frame times
+//   GameTime::waitForFrameTime(this, xmm1, this);
+// When Anti-Lag 2 owns frame pacing, zeroing xmm7 at 0x1403B73BB removes Frostbite's trailing ~267 ms
+// sim-frame average clamp and prevents Frostbite's SleepEx(1)+QPC spin from double-pacing against Anti-Lag 2,
+// while still preserving MaxInactiveVariableFps (100 ms) when the window is minimized.
+constexpr uintptr_t kAddrGameTimeTick            = 0x1403B7230ULL;
+constexpr uintptr_t kAddrGameTimeTickEnd         = 0x1403B78B5ULL;
+constexpr uintptr_t kAddrGameTimeMode4NonSimCalc = 0x1403B73BBULL;
+constexpr uint8_t kBytesGameTimeMode4NonSimCalc[11] = {
+    0x0F, 0x5A, 0xC6,       // cvtps2pd xmm0, xmm6
+    0x41, 0x0F, 0x28, 0xCD, // movaps   xmm1, xmm13
+    0xF2, 0x0F, 0x5E, 0xC8, // divsd    xmm1, xmm0
+};
+
 // Minimal zero-SDK runtime ABI matching AMD FidelityFX Anti-Lag 2 DX11 (MIT, amdxx64.dll!AmdDxExtCreate11).
 class IAmdDxExtInterface {
 public:
@@ -80,9 +97,12 @@ std::atomic<IAmdDxExtAntiLagApi*> g_api{nullptr};
 bool g_appliedStateValid = false;
 bool g_appliedEnabled    = false;
 unsigned int g_appliedMaxFps = 0u;
+std::atomic<bool> g_mode4ClampBypassActive{false};
 
 ru::NoDestruct<SafetyHookInline> g_clientUpdateHook{};
+ru::NoDestruct<SafetyHookMid>    g_gameTimeMode4ClampHook{};
 static_assert(std::is_trivially_destructible_v<decltype(g_clientUpdateHook)>);
+static_assert(std::is_trivially_destructible_v<decltype(g_gameTimeMode4ClampHook)>);
 std::atomic<uint32_t> g_activeCalls{0u};
 
 HRESULT CallAmdDxExtCreate11Seh(
@@ -161,6 +181,7 @@ void StepAntiLag2BeforeInput() noexcept {
             g_appliedStateValid = true;
             g_appliedEnabled    = wantEnabled;
             g_appliedMaxFps     = wantMaxFps;
+            g_mode4ClampBypassActive.store(wantEnabled, std::memory_order_release);
             if (wantEnabled) {
                 if (wantMaxFps == 0u) {
                     ru::log::Info("AntiLag2: enabled (maxFPS=Unlimited; Frostbite FPS cap bypassed).");
@@ -174,6 +195,7 @@ void StepAntiLag2BeforeInput() noexcept {
             ru::log::Warn(
                 "AntiLag2: UpdateAntiLagStateDx11(state) failed (hr=0x%08lX); disabling Anti-Lag 2.",
                 static_cast<unsigned long>(stateHr));
+            g_mode4ClampBypassActive.store(false, std::memory_order_release);
             g_available.store(false, std::memory_order_release);
             if (IAmdDxExtAntiLagApi* failedApi = g_api.exchange(nullptr, std::memory_order_acq_rel)) {
                 (void)CallReleaseAntiLagSeh(failedApi);
@@ -197,6 +219,13 @@ void __fastcall Hooked_ClientUpdate(void* self, void* updateInfo) {
     }
 }
 
+void MidHook_GameTimeMode4Clamp(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    if (g_mode4ClampBypassActive.load(std::memory_order_acquire)) {
+        ctx.xmm7.f64[0] = 0.0;
+    }
+}
+
 } // namespace
 
 void InstallAntiLag2Hooks() {
@@ -215,9 +244,31 @@ void InstallAntiLag2Hooks() {
         ru::log::Warn("AntiLag2: failed to hook Client::update @ 0x140281470; Anti-Lag 2 disabled.");
         return;
     }
+
+    bool mode4BypassArmed = false;
+    if (ru::hooks::VerifyFunctionPdata(
+            kAddrGameTimeTick,
+            kAddrGameTimeTickEnd,
+            "GameTime::tick (AntiLag2 Mode 4 clamp bypass)",
+            true) &&
+        tx.AddMidVerified(
+            g_gameTimeMode4ClampHook,
+            kAddrGameTimeMode4NonSimCalc,
+            kBytesGameTimeMode4NonSimCalc,
+            sizeof(kBytesGameTimeMode4NonSimCalc),
+            &MidHook_GameTimeMode4Clamp,
+            "GameTime::tick Mode 4 avgSimFrameTime clamp bypass")) {
+        mode4BypassArmed = true;
+    } else {
+        ru::log::Warn(
+            "AntiLag2: failed to hook GameTime::tick Mode 4 clamp @ 0x1403B73BB; continuing without Mode 4 clamp bypass.");
+    }
+
     tx.Commit();
     g_hookInstalled.store(true, std::memory_order_release);
-    ru::log::Debug("AntiLag2: armed Client::update pre-input hook @ 0x140281470 (awaiting DX11 driver probe).");
+    ru::log::Debug(
+        "AntiLag2: armed Client::update pre-input hook @ 0x140281470 (Mode 4 clamp bypass: %s).",
+        mode4BypassArmed ? "armed" : "unavailable");
 }
 
 bool TryInitAntiLag2() noexcept {
@@ -311,15 +362,24 @@ bool IsAntiLag2LimiterActive() noexcept {
 }
 
 void ShutdownAntiLag2(bool inDllMain) noexcept {
+    g_mode4ClampBypassActive.store(false, std::memory_order_release);
     g_available.store(false, std::memory_order_release);
     g_hookInstalled.store(false, std::memory_order_release);
 
+    if (*g_gameTimeMode4ClampHook) {
+        g_gameTimeMode4ClampHook->disable();
+    }
     if (*g_clientUpdateHook) {
         g_clientUpdateHook->disable();
     }
     const bool drained = ru::hooks::DrainActiveCalls(g_activeCalls, inDllMain ? 0u : 200u);
-    if (drained && *g_clientUpdateHook) {
-        g_clientUpdateHook->reset();
+    if (drained) {
+        if (*g_gameTimeMode4ClampHook) {
+            g_gameTimeMode4ClampHook->reset();
+        }
+        if (*g_clientUpdateHook) {
+            g_clientUpdateHook->reset();
+        }
     }
 
     AcquireSRWLockExclusive(&g_initLock);
