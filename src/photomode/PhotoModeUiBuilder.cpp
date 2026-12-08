@@ -577,13 +577,13 @@ int CreateNineSliceElement(
 }
 
 // Preset NineSlice specs verified byte-for-byte from shipped NFS Rivals EBX
-// Compact 8px corner NineSlice for small pure white PC ButtonText keycap pills
+// Exact UI/Core/Input/ButtonText OBJ[1] textBg NineSlice (16x16 slices -> 7px transparent bleed, 42px H = 28px visible pill)
 constexpr NineSliceSpec kSpecPillFill = {
     "frontend_fill_center", "frontend_fill_left", "frontend_fill_left",
     "frontend_fill_top", "frontend_fill_top",
     "frontend_fill_corner", "frontend_fill_corner",
     "frontend_fill_corner", "frontend_fill_corner",
-    8.0f, 8.0f, 8.0f,
+    16.0f, 16.0f, 16.0f,
 };
 // Exact UIMenuButtonBackground right-fading frosted selection highlight specs!
 // NOTE: RightWidth = 0.0 on fill_bg (OBJ[6]) so frontend_fill_center_fade stretches smoothly to right edge!
@@ -861,40 +861,41 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
         layer2Elems, res, 4, "pm_hdr_title", kTabBreadcrumbTitles[0],
         kMarginX, 72.0f, 420.0f, 48.0f, kAlignLeft, kColorWhite, 1.00f, true, 0.0f, 0.0f, /*squashable=*/true);
 
-    // Exact MenuOverlayWidget Tab Paginator (ZERO animation!):
-    // LB at (192, 118), TabSquare at (230 + t*30, 122) @ 0.50, instant-snap TabBox @ 1.00, RB at (320, 118)
+    // Exact MenuOverlayWidget Tab Paginator (ZERO animation!, Color.Alpha = 1.00):
+    // ButtonText uses Tier 1 FrontEndButtons (24pt), 42px NineSlice (Y=114), 32px text (Y=118);
+    // LB/RB use 70x40 -> 40x22.86 proportional fit inside LeftAlignButton 40x40 box centered at Y=134.
     g_layout.headerLbBg = CreateNineSliceElement(
         layer2Elems, "pm_hdr_lb_bg", kSpecPillFill,
-        kMarginX - 3.5f, 118.5f, 87.0f, 31.0f, kColorWhite, 1.00f, true, 0.0f, 0.0f);
+        kMarginX - kNineSliceBleed, 114.0f, 90.0f + 2.0f * kNineSliceBleed, 42.0f, kColorWhite, 1.00f, true, 0.0f, 0.0f);
     g_layout.headerLbText = CreateTextElement(
-        layer2Elems, res, 0, "pm_hdr_lb_tx", "Page Up",
-        kMarginX, 122.0f, 80.0f, 24.0f, kAlignCenter, kColorBlack, 1.00f, true, 0.0f, 0.0f, /*squashable=*/true);
+        layer2Elems, res, 1, "pm_hdr_lb_tx", "Page Up",
+        kMarginX + 2.0f, 118.0f, 86.0f, 32.0f, kAlignCenter, kColorBlack, 1.00f, true, 0.0f, 0.0f, /*squashable=*/true);
     g_layout.headerLbIcon = CreateBitmapElement(
         layer2Elems, "pm_hdr_lb_ic", "ID_CONTROL_ID_BUTTON_LEFT_1",
-        kMarginX, 124.0f, 35.0f, 20.0f, kColorWhite, 1.00f, false, 0.0f, 0.0f);
+        kMarginX, 122.57f, 40.0f, 22.86f, kColorWhite, 1.00f, false, 0.0f, 0.0f);
 
     for (size_t t = 0; t < static_cast<size_t>(PhotoModeTab::Count); ++t) {
         char nm[24]{};
         std::snprintf(nm, sizeof(nm), "pm_tpip_%zu", t);
         g_layout.headerTabPips[t] = CreateBitmapElement(
             layer2Elems, nm, "TabSquare",
-            230.0f + static_cast<float>(t) * 30.0f, 122.0f, 24.0f, 24.0f,
+            238.0f + static_cast<float>(t) * 30.0f, 122.0f, 24.0f, 24.0f,
             kColorWhite, 0.50f, true, 0.0f, 0.0f);
     }
     // Instant-snap solid pure white "TabBox" active tab square (MenuOverlayWidget OBJ[6])
     g_layout.headerTabHi = CreateBitmapElement(
         layer2Elems, "pm_tpip_hi", "TabBox",
-        230.0f, 122.0f, 24.0f, 24.0f, kColorWhite, 1.00f, true, 0.0f, 0.0f);
+        238.0f, 122.0f, 24.0f, 24.0f, kColorWhite, 1.00f, true, 0.0f, 0.0f);
 
     g_layout.headerRbBg = CreateNineSliceElement(
         layer2Elems, "pm_hdr_rb_bg", kSpecPillFill,
-        380.0f - 3.5f, 118.5f, 107.0f, 31.0f, kColorWhite, 1.00f, true, 0.0f, 0.0f);
+        390.0f - kNineSliceBleed, 114.0f, 116.0f + 2.0f * kNineSliceBleed, 42.0f, kColorWhite, 1.00f, true, 0.0f, 0.0f);
     g_layout.headerRbText = CreateTextElement(
-        layer2Elems, res, 0, "pm_hdr_rb_tx", "Page Down",
-        380.0f, 122.0f, 100.0f, 24.0f, kAlignCenter, kColorBlack, 1.00f, true, 0.0f, 0.0f, /*squashable=*/true);
+        layer2Elems, res, 1, "pm_hdr_rb_tx", "Page Down",
+        390.0f + 2.0f, 118.0f, 112.0f, 32.0f, kAlignCenter, kColorBlack, 1.00f, true, 0.0f, 0.0f, /*squashable=*/true);
     g_layout.headerRbIcon = CreateBitmapElement(
         layer2Elems, "pm_hdr_rb_ic", "ID_CONTROL_ID_BUTTON_RIGHT_1",
-        320.0f, 124.0f, 35.0f, 20.0f, kColorWhite, 1.00f, false, 0.0f, 0.0f);
+        328.0f, 122.57f, 40.0f, 22.86f, kColorWhite, 1.00f, false, 0.0f, 0.0f);
 
     // ------------------------------------------------------------------------
     // Top-Center: Unified Ghost Games Dual-Axis Visual Optical Compass
@@ -1120,7 +1121,7 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     g_layout.footerRuleFall = CreateFillElement(
         layer4Elems, "pm_ftr_divf", 0.0f, -158.0f, 1728.0f, 1.0f, kColorWhite, 0.50f, false, 0.5f, 1.0f);
 
-    // 7 dynamically positioned prompt slots (Anchor=(0, 1), centerline exact Y=958 / -122 from bottom!)
+    // 8 dynamically positioned prompt slots (Anchor=(0, 1), centerline exact Y=958 / -122 from bottom, Alpha=0.75!)
     for (int i = 0; i < PhotoModeUiLayout::kPromptCount; ++i) {
         char nKBg[32]{}, nKTxt[32]{}, nKIco[32]{}, nLbl[32]{};
         std::snprintf(nKBg,  sizeof(nKBg),  "pm_pkbg_%d", i);
@@ -1128,19 +1129,21 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
         std::snprintf(nKIco, sizeof(nKIco), "pm_pkic_%d", i);
         std::snprintf(nLbl,  sizeof(nLbl),  "pm_plb_%d",  i);
 
+        // Exact UI/Core/Input/ButtonText (16px NineSlice H=42 @ Y=-100, Tier 1 FrontEndButtons 24pt H=32 @ Y=-106)
+        // and MenuOverlayWidget exit/prompt1..5 Color.Alpha = 0.75 across icon, pill bg, pill text, and label!
         g_layout.promptKeyBg[i] = CreateNineSliceElement(
             layer4Elems, nKBg, kSpecPillFill,
-            kMarginX, -106.5f, 52.0f, 31.0f, kColorWhite, 1.00f, false, 0.0f, 1.0f);
+            kMarginX - kNineSliceBleed, -100.0f, 46.0f, 42.0f, kColorWhite, 0.75f, false, 0.0f, 1.0f);
         g_layout.promptKeyText[i] = CreateTextElement(
-            layer4Elems, res, 0, nKTxt, "",
-            kMarginX, -110.0f, 45.0f, 24.0f, kAlignCenter, kColorBlack, 1.00f, false, 0.0f, 1.0f);
+            layer4Elems, res, 1, nKTxt, "",
+            kMarginX + 2.0f, -106.0f, 28.0f, 32.0f, kAlignCenter, kColorBlack, 0.75f, false, 0.0f, 1.0f, /*squashable=*/true);
         g_layout.promptKeyIcon[i] = CreateBitmapElement(
             layer4Elems, nKIco, "ID_CONTROL_ID_BUTTON_PRIMARY",
-            kMarginX, -108.0f, 28.0f, 28.0f, kColorWhite, 1.00f, false, 0.0f, 1.0f);
+            kMarginX, -102.0f, 40.0f, 40.0f, kColorWhite, 0.75f, false, 0.0f, 1.0f);
         // Tier 1 (24pt FrontEndButtons + DropShadow): exact shipped MenuOverlayWidget prompt font (Alpha=0.75)!
         g_layout.promptLabelText[i] = CreateTextElement(
             layer4Elems, res, 1, nLbl, "",
-            kMarginX + 36.0f, -108.0f, 150.0f, 28.0f, kAlignLeft, kColorWhite, 0.75f, false, 0.0f, 1.0f);
+            kMarginX + 48.0f, -106.0f, 150.0f, 32.0f, kAlignLeft, kColorWhite, 0.75f, false, 0.0f, 1.0f);
     }
 
     // Exact SharedTier1NotificationOneLineWidget Toast Banner (top-center below header rule, works while driving too!)

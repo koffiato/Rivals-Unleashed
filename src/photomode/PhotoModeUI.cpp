@@ -1171,6 +1171,7 @@ void ApplyLiveVisualsToEntities(
     const bool showDrawer    = (drawerEase > 0.01f);
     const bool useMenuTex    = g_layout.hasMenuTextures;
     const bool use360Icons   = vm.usingController && g_layout.has360ButtonIcons;
+    const bool usePcIcons    = !vm.usingController && g_layout.hasPcButtonIcons;
 
     const float headerSlideY = (1.0f - hudEase) * -24.0f;
     const float footerSlideY = (1.0f - hudEase) *  24.0f;
@@ -1223,7 +1224,10 @@ void ApplyLiveVisualsToEntities(
     const int tabIdx       = std::clamp(static_cast<int>(vm.activeTab), 0, static_cast<int>(PhotoModeTab::Count) - 1);
     const float pagerAlpha = hudEase * drawerEase;
     const bool showPager   = (pagerAlpha > 0.01f);
-    const float pipsStartX = vm.usingController ? 230.0f : 284.0f;
+    // Exact MenuOverlayWidget TabLeftButtonPrompt spacing:
+    //   Controller (LB 40px): pips start at X=238 (RB at X=328);
+    //   PC ("Page Up" 90px visible ButtonText pill): pips start at X=294 ("Page Down" at X=390).
+    const float pipsStartX = vm.usingController ? (use360Icons ? 238.0f : 244.0f) : 294.0f;
 
     SetSlotVisible(g_layout.headerLbIcon, showPager && use360Icons);
     SetSlotVisible(g_layout.headerLbBg,   showPager && !use360Icons);
@@ -1348,13 +1352,13 @@ void ApplyLiveVisualsToEntities(
             SetSlotColor(g_layout.headerRbText, kColorBlack, 1.00f * pagerAlpha);
 
             if (!use360Icons) {
-                const float lbW = vm.usingController ? 32.0f : 80.0f;
-                const float rbX = vm.usingController ? 320.0f : 380.0f;
-                const float rbW = vm.usingController ? 32.0f : 100.0f;
-                SetSlotRect(g_layout.headerLbBg,   kMarginX - 3.5f, 118.5f, lbW + 7.0f, 31.0f);
-                SetSlotRect(g_layout.headerLbText, kMarginX,        122.0f, lbW,        24.0f);
-                SetSlotRect(g_layout.headerRbBg,   rbX - 3.5f,      118.5f, rbW + 7.0f, 31.0f);
-                SetSlotRect(g_layout.headerRbText, rbX,             122.0f, rbW,        24.0f);
+                const float lbVisW = vm.usingController ? 40.0f : 90.0f;
+                const float rbX    = vm.usingController ? 334.0f : 390.0f;
+                const float rbVisW = vm.usingController ? 40.0f : 116.0f;
+                SetSlotRect(g_layout.headerLbBg,   kMarginX - kNineSliceBleed, 114.0f, lbVisW + 2.0f * kNineSliceBleed, 42.0f);
+                SetSlotRect(g_layout.headerLbText, kMarginX + 2.0f,            118.0f, lbVisW - 4.0f,                   32.0f);
+                SetSlotRect(g_layout.headerRbBg,   rbX - kNineSliceBleed,      114.0f, rbVisW + 2.0f * kNineSliceBleed, 42.0f);
+                SetSlotRect(g_layout.headerRbText, rbX + 2.0f,                 118.0f, rbVisW - 4.0f,                   32.0f);
                 SetSlotText(g_layout.headerLbText, vm.usingController ? "LB" : "Page Up");
                 SetSlotText(g_layout.headerRbText, vm.usingController ? "RB" : "Page Down");
             }
@@ -1750,9 +1754,12 @@ void ApplyLiveVisualsToEntities(
         const char* icon360;
         float       w360;
         float       h360;
+        const char* iconPc;
+        float       wPc;
+        float       hPc;
         const char* keyLabelPad;
         const char* keyLabelKb;
-        float       pillW;
+        float       pillVisW; // Visible white pill width (ButtonText NineSlice adds 2 * kNineSliceBleed = 14px)
         const char* caption;
         float       captionW;
         bool        visible;
@@ -1761,32 +1768,57 @@ void ApplyLiveVisualsToEntities(
     const bool drawerOpen = vm.showEffectsDrawer;
     const bool showPause  = !vm.isLiveOnlineSession;
 
-    // Slot 0 = Left-aligned Exit (exact MenuOverlayWidget bottom-left anchor at X=192, Y=958)
+    // Slot 0 = Left-aligned Exit (exact MenuOverlayWidget bottom-left anchor at X=192, Y=958, Color.Alpha=0.75)
     // Slots 1..7 = Right-aligned context-aware prompts (LS Focus appears ONLY in Manual Focus on controller)
-    // PC prompts use consistent crisp white rounded keycap pills with dark text (matching native Page Up/Down/Home/End)
-    // rather than PCButtonIconTextureMappingAsset's unlabeled btn_PC_Space / tiny btn_PC_Tab glyphs.
+    // Native shipped icons sized via exact LeftAlignButton/RightAlignButton 40x40 proportional fit (0x140911E60):
+    //   - PCButtonIconTextureMappingAsset (512x128 BC3): btn_PC_Backspace, btn_PC_Tab, btn_PC_Space (80x48 -> 40.0x24.0)
+    //   - 360ButtonIconTextureMappingAsset (512x512 BC3): A/B/X/Y (48x48), LS/RS (66x66), D_ALL (88x88) -> 40x40; START (54x40) -> 40x29.6
+    //   - Unmapped PC keys (Wheel, C, P, V) use exact vanilla UI/Core/Input/ButtonText (24pt FrontEndButtons, 16px NineSlice H=42).
     const PromptSpec prompts[PhotoModeUiLayout::kPromptCount] = {
-        // 0: Left-aligned Exit
-        {"ID_CONTROL_ID_BUTTON_SECONDARY",   28.0f, 28.0f, "B",     "ESC",   44.0f, "Exit",           58.0f, true},
+        // 0: Left-aligned Exit (PhotoMode.cpp binds both Backspace & Esc; vanilla menus use btn_PC_Backspace)
+        {"ID_CONTROL_ID_BUTTON_SECONDARY",   40.0f, 40.0f, "btn_PC_Backspace", 40.0f, 24.0f, "B",     "Esc",   54.0f, "Exit",           54.0f, true},
         // 1..7: Right-aligned group ending cleanly at X=1728 (8px icon gap, 24px inter-prompt gap)
         // Verified directly from BC3/DXT5 360ButtonIconTextureMappingAsset: MODIFIER = X (Effects), TERTIARY = Y (Hide UI)!
-        {"ID_CONTROL_ID_BUTTON_D_ALL",       28.0f, 28.0f, "D-PAD", "WHEEL", 62.0f, vm.usingController ? "Zoom / f-Stop" : "Prime Lens", vm.usingController ? 132.0f : 112.0f, !drawerOpen},
-        {"ID_CONTROL_ID_BUTTON_MODIFIER",    28.0f, 28.0f, "X",     "TAB",   48.0f, drawerOpen ? "Close Effects" : "Effects", drawerOpen ? 132.0f : 76.0f, true},
-        {"ID_CONTROL_ID_BUTTON_LEFT_CLICK",  30.0f, 30.0f, "LS",    "",      30.0f, "Focus",          64.0f, vm.usingController && !vm.autoFocus},
-        {"ID_CONTROL_ID_BUTTON_RIGHT_CLICK", 30.0f, 30.0f, "RS",    "C",     30.0f, "Orbit / Free",  120.0f, true},
-        {"ID_CONTROL_ID_BUTTON_START",       32.0f, 24.0f, "START", "P",     vm.usingController ? 62.0f : 30.0f, "Pause", 68.0f, showPause},
-        {"ID_CONTROL_ID_BUTTON_TERTIARY",    28.0f, 28.0f, "Y",     "V",     30.0f, "Hide UI",        78.0f, true},
-        {"ID_CONTROL_ID_BUTTON_PRIMARY",     28.0f, 28.0f, "A",     "SPACE", 68.0f, "Snapshot",       96.0f, true},
+        {"ID_CONTROL_ID_BUTTON_D_ALL",       40.0f, 40.0f, nullptr,             0.0f,  0.0f, "D-PAD", "Wheel", 72.0f, vm.usingController ? "Zoom / f-Stop" : "Prime Lens", vm.usingController ? 134.0f : 110.0f, !drawerOpen},
+        {"ID_CONTROL_ID_BUTTON_MODIFIER",    40.0f, 40.0f, "btn_PC_Tab",       40.0f, 24.0f, "X",     "Tab",   54.0f, drawerOpen ? "Close Effects" : "Effects", drawerOpen ? 132.0f : 76.0f, true},
+        {"ID_CONTROL_ID_BUTTON_LEFT_CLICK",  40.0f, 40.0f, nullptr,             0.0f,  0.0f, "LS",    "",      32.0f, "Focus",          64.0f, vm.usingController && !vm.autoFocus},
+        {"ID_CONTROL_ID_BUTTON_RIGHT_CLICK", 40.0f, 40.0f, nullptr,             0.0f,  0.0f, "RS",    "C",     32.0f, "Orbit / Free",  120.0f, true},
+        {"ID_CONTROL_ID_BUTTON_START",       40.0f, 29.6f, nullptr,             0.0f,  0.0f, "START", "P",     vm.usingController ? 72.0f : 32.0f, "Pause", 66.0f, showPause},
+        {"ID_CONTROL_ID_BUTTON_TERTIARY",    40.0f, 40.0f, nullptr,             0.0f,  0.0f, "Y",     "V",     32.0f, "Hide UI",        76.0f, true},
+        {"ID_CONTROL_ID_BUTTON_PRIMARY",     40.0f, 40.0f, "btn_PC_Space",     40.0f, 24.0f, "A",     "Space", 74.0f, "Snapshot",       96.0f, true},
     };
 
     constexpr float kFooterCenterFromBottom = -122.0f; // Exact vanilla MenuOverlayWidget Y=958 centerline!
+    constexpr float kFooterPromptAlpha      = 0.75f;   // Exact MenuOverlayWidget exit/prompt1..5 Color.Alpha (0x140999150)!
     constexpr float kPromptIconGap          = 8.0f;    // Exact RightAlignMenuButtonPrompt OBJ[6] 8.0px gap!
     constexpr float kPromptInterGap         = 24.0f;   // Exact MenuOverlayWidget OBJ[22] 24.0px inter-prompt spacing!
+
+    auto resolvePromptIcon = [&](const PromptSpec& pr, const char*& outTex, float& outW, float& outH) noexcept -> bool {
+        if (use360Icons && pr.icon360 != nullptr) {
+            outTex = pr.icon360;
+            outW   = pr.w360;
+            outH   = pr.h360;
+            return true;
+        }
+        if (usePcIcons && pr.iconPc != nullptr) {
+            outTex = pr.iconPc;
+            outW   = pr.wPc;
+            outH   = pr.hPc;
+            return true;
+        }
+        outTex = nullptr;
+        outW   = pr.pillVisW;
+        outH   = 28.0f;
+        return false;
+    };
 
     auto applyPromptAt = [&](int idx, float startX) noexcept {
         const PromptSpec& pr = prompts[idx];
         const bool vis = showHudChrome && pr.visible;
-        const bool useNative = vis && use360Icons && pr.icon360 != nullptr;
+        const char* nativeTex = nullptr;
+        float nativeW = 0.0f;
+        float nativeH = 0.0f;
+        const bool useNative = vis && resolvePromptIcon(pr, nativeTex, nativeW, nativeH);
         const bool usePill = vis && !useNative;
 
         SetSlotVisible(g_layout.promptKeyIcon[idx], useNative);
@@ -1797,40 +1829,38 @@ void ApplyLiveVisualsToEntities(
             return;
         }
 
-        float glyphW = pr.pillW;
+        const float promptAlpha = kFooterPromptAlpha * hudEase;
+        float glyphW = pr.pillVisW;
         if (useNative) {
-            const char* texId = pr.icon360;
-            const float iw    = pr.w360;
-            const float ih    = pr.h360;
-            glyphW            = iw;
-            SetSlotTextureId(g_layout.promptKeyIcon[idx], texId);
-            SetSlotRect(g_layout.promptKeyIcon[idx], startX, kFooterCenterFromBottom + ih * 0.5f, iw, ih);
+            glyphW = nativeW;
+            SetSlotTextureId(g_layout.promptKeyIcon[idx], nativeTex);
+            SetSlotRect(g_layout.promptKeyIcon[idx], startX, kFooterCenterFromBottom + nativeH * 0.5f, nativeW, nativeH);
             SetSlotPositionOffset(g_layout.promptKeyIcon[idx], 0.0f, footerSlideY);
-            SetSlotColor(g_layout.promptKeyIcon[idx], kColorWhite, 1.00f * hudEase);
+            SetSlotColor(g_layout.promptKeyIcon[idx], kColorWhite, promptAlpha);
         } else {
-            const float pw = pr.pillW;
-            const float ph = 24.0f;
-            glyphW         = pw;
-            SetSlotRect(g_layout.promptKeyBg[idx],   startX - 3.5f, kFooterCenterFromBottom + (ph + 7.0f) * 0.5f, pw + 7.0f, ph + 7.0f);
-            SetSlotRect(g_layout.promptKeyText[idx], startX,        kFooterCenterFromBottom + ph * 0.5f,          pw,        ph);
+            const float visW = pr.pillVisW;
+            glyphW           = visW;
+            // Exact UI/Core/Input/ButtonText geometry: 42px NineSlice (Y=938..980 -> offset -100) + 32px 24pt text (Y=942..974 -> offset -106)
+            SetSlotRect(g_layout.promptKeyBg[idx],   startX - kNineSliceBleed, kFooterCenterFromBottom + 22.0f, visW + 2.0f * kNineSliceBleed, 42.0f);
+            SetSlotRect(g_layout.promptKeyText[idx], startX + 2.0f,            kFooterCenterFromBottom + 16.0f, visW - 4.0f,                     32.0f);
             SetSlotPositionOffset(g_layout.promptKeyBg[idx],   0.0f, footerSlideY);
             SetSlotPositionOffset(g_layout.promptKeyText[idx], 0.0f, footerSlideY);
-            SetSlotColor(g_layout.promptKeyBg[idx],   kColorWhite, 1.00f * hudEase);
-            SetSlotColor(g_layout.promptKeyText[idx], kColorBlack, 1.00f * hudEase);
+            SetSlotColor(g_layout.promptKeyBg[idx],   kColorWhite, promptAlpha);
+            SetSlotColor(g_layout.promptKeyText[idx], kColorBlack, promptAlpha);
             SetSlotText(g_layout.promptKeyText[idx], vm.usingController ? pr.keyLabelPad : pr.keyLabelKb);
         }
 
         const float lblX = startX + glyphW + kPromptIconGap;
-        SetSlotRect(g_layout.promptLabelText[idx], lblX, kFooterCenterFromBottom + 14.0f, pr.captionW + 12.0f, 28.0f);
+        SetSlotRect(g_layout.promptLabelText[idx], lblX, kFooterCenterFromBottom + 16.0f, pr.captionW + 12.0f, 32.0f);
         SetSlotPositionOffset(g_layout.promptLabelText[idx], 0.0f, footerSlideY);
-        SetSlotColor(g_layout.promptLabelText[idx], kColorWhite, 0.75f * hudEase);
+        SetSlotColor(g_layout.promptLabelText[idx], kColorWhite, promptAlpha);
         SetSlotText(g_layout.promptLabelText[idx], pr.caption);
     };
 
     // Prompt 0: Bottom-Left Exit at exact X = 192
     applyPromptAt(0, kMarginX);
 
-    // Prompts 1..6: Computed right-to-left from exact right margin X = 1728 with exact vanilla 24px spacing!
+    // Prompts 1..7: Computed right-to-left from exact right margin X = 1728 with exact vanilla 24px spacing!
     float cursorRight = 1920.0f - kMarginX;
     for (int i = PhotoModeUiLayout::kPromptCount - 1; i >= 1; --i) {
         const PromptSpec& pr = prompts[i];
@@ -1838,9 +1868,11 @@ void ApplyLiveVisualsToEntities(
             applyPromptAt(i, 0.0f);
             continue;
         }
-        const bool useNative = use360Icons && pr.icon360 != nullptr;
-        const float glyphW   = useNative ? pr.w360 : pr.pillW;
-        const float itemW    = glyphW + kPromptIconGap + pr.captionW;
+        const char* unusedTex = nullptr;
+        float glyphW = 0.0f;
+        float unusedH = 0.0f;
+        (void)resolvePromptIcon(pr, unusedTex, glyphW, unusedH);
+        const float itemW = glyphW + kPromptIconGap + pr.captionW;
         cursorRight -= itemW;
         applyPromptAt(i, cursorRight);
         cursorRight -= kPromptInterGap;
