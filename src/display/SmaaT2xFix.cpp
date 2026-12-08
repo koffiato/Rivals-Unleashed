@@ -1064,10 +1064,10 @@ void ShutdownSmaaT2xFix() {
         g_midHookCaptureSmaaT2x->disable();
     }
 
-    (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 100);
-
-    g_drawSmaaHook->reset();
-    g_midHookCaptureSmaaT2x->reset();
+    if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 100)) {
+        g_drawSmaaHook->reset();
+        g_midHookCaptureSmaaT2x->reset();
+    }
 
     AcquireSRWLockExclusive(&g_frameLock);
     g_pendingFrame = PendingT2xFrame{};

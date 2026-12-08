@@ -2158,12 +2158,12 @@ void ShutdownPhotoModeUI() {
     (void)g_uiElementInitHook->disable();
 
     // Drain any in-flight hook calls cleanly (bounded wait)
-    (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
-
-    g_screenRenderHook->reset();
-    g_screenDestroyHook->reset();
-    g_waypointRenderHook->reset();
-    g_uiElementInitHook->reset();
+    if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+        g_screenRenderHook->reset();
+        g_screenDestroyHook->reset();
+        g_waypointRenderHook->reset();
+        g_uiElementInitHook->reset();
+    }
 
     LockScreenState();
     g_photoModeScreenEntity.store(nullptr, std::memory_order_release);

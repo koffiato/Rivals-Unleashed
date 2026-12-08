@@ -1049,8 +1049,9 @@ void ShutdownArOverlayFix() {
     if (*g_drawArOverlaysHook) {
         g_drawArOverlaysHook->disable();
     }
-    (void)ru::hooks::DrainActiveCalls(g_activeArOverlayHookCalls, 100);
-    g_drawArOverlaysHook->reset();
+    if (ru::hooks::DrainActiveCalls(g_activeArOverlayHookCalls, 100)) {
+        g_drawArOverlaysHook->reset();
+    }
 
     AcquireSRWLockExclusive(&g_arDepthD3dLock);
     ReleaseArDepthResourcesLocked();

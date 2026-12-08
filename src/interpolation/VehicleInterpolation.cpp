@@ -166,6 +166,7 @@ inline bool IsFiniteQuat(const fb::Quat& q) noexcept {
 ru::NoDestruct<ru::SideTable<ClientRaceVehicleComponentLayout, VehicleExtraState>> g_vehicleExtra{};
 static_assert(std::is_trivially_destructible_v<decltype(g_vehicleExtra)>);
 std::atomic<bool> g_vehicleInterpActive{false};
+std::atomic<uint32_t> g_activeVehicleHookCalls{0};
 std::atomic<int64_t> g_lastFrameDeltaQpc{0};
 int64_t g_qpcMinFrameInterval = 0;
 
@@ -253,6 +254,7 @@ ClientRaceVehicleComponentLayout* __fastcall hkCtor(
     ClientRaceVehicleComponentLayout* self,
     void* creationInfo,
     const void* componentData) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleHookCalls);
     using CreateOverrideTransformFn = void(__fastcall*)(
         void*,
         fb::ProxyPropertyWriter<fb::LinearTransform>*,
@@ -323,6 +325,7 @@ ClientRaceVehicleComponentLayout* __fastcall hkCtor(
 }
 
 void __fastcall hkOnDeinit(ClientRaceVehicleComponentLayout* self) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleHookCalls);
     g_vehicleExtra->WithFoundMut(self, [](VehicleExtraState& extra) {
         extra.hasValidHistory.store(false, std::memory_order_release);
         extra.lastInterpFactor = -1.0f;
@@ -336,6 +339,7 @@ void __fastcall hkOnDeinit(ClientRaceVehicleComponentLayout* self) {
 void* __fastcall hkDeletingDtor(
     ClientRaceVehicleComponentLayout* self,
     uintptr_t flags) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleHookCalls);
     g_vehicleExtra->WithFoundMut(self, [](VehicleExtraState& extra) {
         extra.hasValidHistory.store(false, std::memory_order_release);
         extra.lastInterpFactor = -1.0f;
@@ -348,6 +352,7 @@ void* __fastcall hkDeletingDtor(
 
 template <size_t SubOffset>
 void* __fastcall hkSubDeletingDtor(void* subSelf, uintptr_t flags) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleHookCalls);
     if (subSelf == nullptr) {
         return nullptr;
     }
@@ -366,6 +371,7 @@ void* __fastcall hkSubDeletingDtor(void* subSelf, uintptr_t flags) {
 void __fastcall hkOnPostPhysicsUpdateSync(
     ClientRaceVehicleComponentLayout* self,
     const fb::EntityUpdateInfo& updateInfo) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleHookCalls);
     ru::engine::NotifyGameplaySimTick();
     if (*g_postPhysicsHook) {
         g_postPhysicsHook->call<void, ClientRaceVehicleComponentLayout*, const fb::EntityUpdateInfo&>(self, updateInfo);
@@ -433,6 +439,7 @@ void __fastcall hkOnPostPhysicsUpdateSync(
 void __fastcall hkOnFrameInterpolationUpdate(
     ClientRaceVehicleComponentLayout* self,
     const fb::EntityUpdateInfo& updateInfo) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleHookCalls);
     RecordRenderFrameDeltaOncePerFrame(updateInfo.deltaTime);
 
     bool hasValid = false;
@@ -472,6 +479,7 @@ void __fastcall hkOnFrameInterpolationUpdate(
 fb::LinearTransform* __fastcall hkReplicationWorldTransform(
     void* repSelf,
     fb::LinearTransform* outTransform) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleHookCalls);
     if (repSelf != nullptr && outTransform != nullptr &&
         g_vehicleInterpActive.load(std::memory_order_acquire)) {
         uintptr_t adapterAddr = 0;
@@ -605,6 +613,7 @@ void ApplyVehicleInterpolation() {
     g_origDeletingDtor.store(reinterpret_cast<DeletingDtorFn>(origDtor), std::memory_order_release);
 
     ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeVehicleHookCalls, 200);
     if (!tx.AddInlineVerified(
             g_ctorHook,
             0x1408184B0ULL,
@@ -674,6 +683,7 @@ void ApplyVehicleInterpolation() {
             reinterpret_cast<ReplicationWorldTransformFn>(origRepWt), std::memory_order_release);
 
         ru::hooks::HookTransaction repTx;
+        repTx.SetDrainCounter(&g_activeVehicleHookCalls, 200);
         if (!repTx.AddVtablePatch(
                 kAddrRepSlotWorldTransform,
                 reinterpret_cast<void*>(&hkReplicationWorldTransform),

@@ -2219,13 +2219,13 @@ void ShutdownPhotoModeWorld() noexcept {
     (void)g_hookTodEntityBlendVE->disable();
     (void)g_hookTodEntityUpdate->disable();
 
-    (void)ru::hooks::DrainActiveCalls(g_worldActiveHookCalls, 200);
-
-    g_hookLightPostPhysSync->reset();
-    g_hookDriverPostPhysSync->reset();
-    g_hookWeatherOnPropChanged->reset();
-    g_hookTodEntityBlendVE->reset();
-    g_hookTodEntityUpdate->reset();
+    if (ru::hooks::DrainActiveCalls(g_worldActiveHookCalls, 200)) {
+        g_hookLightPostPhysSync->reset();
+        g_hookDriverPostPhysSync->reset();
+        g_hookWeatherOnPropChanged->reset();
+        g_hookTodEntityBlendVE->reset();
+        g_hookTodEntityUpdate->reset();
+    }
 }
 
 void OnPhotoModeEnterWorld() noexcept {

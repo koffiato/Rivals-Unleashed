@@ -1181,18 +1181,20 @@ void ShutdownGinsuAudioFixes() {
         mem::PatchVtableSlot(kVtableSlotVehAudioUpdaterDtor, reinterpret_cast<void*>(orig), nullptr);
     }
 
-    (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
-
-    for (auto* hook : kMidHooks) {
-        if (*hook && **hook) {
-            (*hook)->reset();
+    if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+        for (auto* hook : kMidHooks) {
+            if (*hook && **hook) {
+                (*hook)->reset();
+            }
         }
-    }
 
-    g_origListenerOffsetUpdaterUpdate.store(nullptr, std::memory_order_release);
-    g_origVehAudioEntityDtor.store(nullptr, std::memory_order_release);
-    g_origVehAudioUpdaterUpdate.store(nullptr, std::memory_order_release);
-    g_origVehAudioUpdaterDtor.store(nullptr, std::memory_order_release);
+        g_origListenerOffsetUpdaterUpdate.store(nullptr, std::memory_order_release);
+        g_origVehAudioEntityDtor.store(nullptr, std::memory_order_release);
+        g_origVehAudioUpdaterUpdate.store(nullptr, std::memory_order_release);
+        g_origVehAudioUpdaterDtor.store(nullptr, std::memory_order_release);
+    } else {
+        log::Warn("GinsuAudioFix: shutdown drain timed out; retaining disabled hooks.");
+    }
 
     mem::PatchBytes(kAddrGinsuSlewStoreReg, kExpectedModRmXmm3, sizeof(kExpectedModRmXmm3));
     mem::PatchBytes(kAddrGinsuFreqJump, kExpectedFreqJump, sizeof(kExpectedFreqJump));

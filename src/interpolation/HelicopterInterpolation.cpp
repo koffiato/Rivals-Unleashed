@@ -1589,8 +1589,9 @@ void ApplyHelicopterInterpolation() {
             if (*g_heliUpdateHook) {
                 g_heliUpdateHook->disable();
             }
-            (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
-            g_heliUpdateHook->reset();
+            if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+                g_heliUpdateHook->reset();
+            }
             g_installed.store(false, std::memory_order_release);
             return;
         }

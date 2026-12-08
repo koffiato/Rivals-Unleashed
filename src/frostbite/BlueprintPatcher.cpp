@@ -1594,9 +1594,10 @@ void ShutdownBlueprintPatcher() {
             (*h)->disable();
         }
     }
-    (void)ru::hooks::DrainActiveCalls(g_activeBlueprintCalls, 200);
-    for (auto* h : hooks) {
-        (*h)->reset();
+    if (ru::hooks::DrainActiveCalls(g_activeBlueprintCalls, 200)) {
+        for (auto* h : hooks) {
+            (*h)->reset();
+        }
     }
     ReleaseSRWLockExclusive(&g_installHooksLock);
 }

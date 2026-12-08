@@ -2788,11 +2788,11 @@ void ShutdownSettingsMenuMod() {
         }
     }
 
-    (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
-
-    for (auto* hook : kHooks) {
-        if (hook && **hook) {
-            (*hook)->reset();
+    if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+        for (auto* hook : kHooks) {
+            if (hook && **hook) {
+                (*hook)->reset();
+            }
         }
     }
 

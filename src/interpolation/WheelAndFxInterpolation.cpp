@@ -812,23 +812,29 @@ void ShutdownWheelAndFxInterpolation() {
         }
     }
 
-    ru::hooks::DrainActiveCalls(g_activeRibbonCalls, 200);
-    ru::hooks::DrainActiveCalls(g_activeLightCalls, 200);
-    ru::hooks::DrainActiveCalls(g_activeVehicleFxCalls, 200);
+    const bool ribbonDrained    = ru::hooks::DrainActiveCalls(g_activeRibbonCalls, 200);
+    const bool lightDrained     = ru::hooks::DrainActiveCalls(g_activeLightCalls, 200);
+    const bool vehicleFxDrained = ru::hooks::DrainActiveCalls(g_activeVehicleFxCalls, 200);
 
-    g_spawnRibbonRateDistHook->reset();
-    g_ribbonLifetimeMidHook->reset();
-    g_ribbonSimNormTimeMidHook->reset();
-    g_ribbonBuild1NormTimeMidHook->reset();
-    g_ribbonBuild2NormTimeMidHook->reset();
+    if (ribbonDrained) {
+        g_spawnRibbonRateDistHook->reset();
+        g_ribbonLifetimeMidHook->reset();
+        g_ribbonSimNormTimeMidHook->reset();
+        g_ribbonBuild1NormTimeMidHook->reset();
+        g_ribbonBuild2NormTimeMidHook->reset();
+    }
 
     if (hadVehicleFx) {
-        g_wheelGetStateMidHook->reset();
-        g_wheelRotationMidHook->reset();
-        g_wheelContactPosMidHook->reset();
-        g_lightBodyTransformMidHook->reset();
-        g_fxContactNormalMidHook->reset();
-        g_fxContactPosMidHook->reset();
+        if (vehicleFxDrained) {
+            g_wheelGetStateMidHook->reset();
+            g_wheelRotationMidHook->reset();
+            g_wheelContactPosMidHook->reset();
+            g_fxContactNormalMidHook->reset();
+            g_fxContactPosMidHook->reset();
+        }
+        if (lightDrained) {
+            g_lightBodyTransformMidHook->reset();
+        }
     }
 
     if (g_wheelContactNopPatched.exchange(false, std::memory_order_acq_rel)) {

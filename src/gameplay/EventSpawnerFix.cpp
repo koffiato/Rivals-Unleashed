@@ -683,15 +683,15 @@ void ShutdownEventSpawnerFix() {
         mem::PatchVtableSlot(kVtableSlotSpawnerOnAiSpawnSucceeded, reinterpret_cast<void*>(orig), nullptr);
     }
 
-    (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
-
-    g_hpSpawnerEmptyCopHook->reset();
-    g_origRaceGameModeInit.store(nullptr, std::memory_order_release);
-    g_origAiHpCopCanSpawn.store(nullptr, std::memory_order_release);
-    g_origAiWaypointRacerDoSpawn.store(nullptr, std::memory_order_release);
-    g_origAiWaypointRacerCanSpawn.store(nullptr, std::memory_order_release);
-    g_origSpawnerOnAiSpawnFailed.store(nullptr, std::memory_order_release);
-    g_origSpawnerOnAiSpawnSucceeded.store(nullptr, std::memory_order_release);
+    if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+        g_hpSpawnerEmptyCopHook->reset();
+        g_origRaceGameModeInit.store(nullptr, std::memory_order_release);
+        g_origAiHpCopCanSpawn.store(nullptr, std::memory_order_release);
+        g_origAiWaypointRacerDoSpawn.store(nullptr, std::memory_order_release);
+        g_origAiWaypointRacerCanSpawn.store(nullptr, std::memory_order_release);
+        g_origSpawnerOnAiSpawnFailed.store(nullptr, std::memory_order_release);
+        g_origSpawnerOnAiSpawnSucceeded.store(nullptr, std::memory_order_release);
+    }
 }
 
 } // namespace ru::gameplay

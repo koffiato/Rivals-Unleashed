@@ -429,10 +429,13 @@ inline bool IsVisualFrameInterpolationEnabled() {
     return container && *reinterpret_cast<const bool*>(container + 0xCA);
 }
 
+std::atomic<uint32_t> g_activeCameraHookCalls{0};
+
 CinebotCameraNative* __fastcall Hook_CinebotCamera_Ctor(
     CinebotCameraNative* self,
     fb::Camera::CreationInfo& info,
     const CinebotCameraData& cameraData) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     CinebotCameraNative* result = *g_ctorHook
         ? g_ctorHook->call<CinebotCameraNative*, CinebotCameraNative*, fb::Camera::CreationInfo&, const CinebotCameraData&>(
               self, info, cameraData)
@@ -446,6 +449,7 @@ CinebotCameraNative* __fastcall Hook_CinebotCamera_Ctor(
 }
 
 void* __fastcall Hook_CinebotCamera_Dtor(CinebotCameraNative* self, uintptr_t flags) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     if (self) {
         s_cameraStates->Erase(self);
     }
@@ -454,6 +458,7 @@ void* __fastcall Hook_CinebotCamera_Dtor(CinebotCameraNative* self, uintptr_t fl
 }
 
 void __fastcall Hook_CinebotCamera_OnActivate(CinebotCameraNative* self) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     if (self) {
         s_cameraStates->WithOrCreateMut(self, [](CinebotInterpState& st) {
             MarkCameraDiscontinuity(st);
@@ -465,6 +470,7 @@ void __fastcall Hook_CinebotCamera_OnActivate(CinebotCameraNative* self) {
 }
 
 void __fastcall Hook_CinebotCamera_OnDeactivate(CinebotCameraNative* self) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     if (self) {
         s_cameraStates->WithOrCreateMut(self, [](CinebotInterpState& st) {
             MarkCameraDiscontinuity(st);
@@ -476,6 +482,7 @@ void __fastcall Hook_CinebotCamera_OnDeactivate(CinebotCameraNative* self) {
 }
 
 void __fastcall Hook_CinebotCamera_OnEvent(CinebotCameraNative* self, const void* entityEvent) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     uint32_t eventId = 0;
     if (self && TryReadEntityEventIdSeh(entityEvent, eventId) && eventId == kEvent_CinebotCameraReset) {
         s_cameraStates->WithOrCreateMut(self, [](CinebotInterpState& st) {
@@ -488,6 +495,7 @@ void __fastcall Hook_CinebotCamera_OnEvent(CinebotCameraNative* self, const void
 }
 
 void __fastcall Hook_CinebotCamera_PostSimUpdate(CinebotCameraNative* self, const fb::CameraUpdateInfo& info) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     if (!self) {
         return;
     }
@@ -652,6 +660,7 @@ void SyncPhotoModeExitDiscontinuity(CinebotCameraNative* self, CinebotInterpStat
 }
 
 void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, const fb::CameraUpdateInfo& info) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     if (!self) {
         return;
     }
@@ -770,6 +779,7 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
 }
 
 void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const fb::CinebotCameraShot& shot) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     if (!self || !shot.valid) {
         return;
     }
@@ -992,6 +1002,7 @@ void ApplyCameraInterpolation() {
     o_onDeactivate.store(reinterpret_cast<CameraDeactivateFn>(origOnDeact), std::memory_order_release);
 
     ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeCameraHookCalls, 200);
     if (!tx.AddInlineVerified(
             g_ctorHook,
             kAddrCinebotCameraCtor,

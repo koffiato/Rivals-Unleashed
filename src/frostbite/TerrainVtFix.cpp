@@ -169,10 +169,13 @@ void ShutdownVisualTerrainHooks() {
     if (*g_terrainVtRetire1Hook) {
         g_terrainVtRetire1Hook->disable();
     }
-    (void)ru::hooks::DrainActiveCalls(g_activeTerrainCalls, 200);
-    g_visualTerrainApplyHook->reset();
-    g_terrainVtRetire2Hook->reset();
-    g_terrainVtRetire1Hook->reset();
+    if (ru::hooks::DrainActiveCalls(g_activeTerrainCalls, 200)) {
+        g_visualTerrainApplyHook->reset();
+        g_terrainVtRetire2Hook->reset();
+        g_terrainVtRetire1Hook->reset();
+    } else {
+        log::Warn("VisualTerrainFix: shutdown drain timed out; retaining disabled mid-hook stubs.");
+    }
 }
 
 } // namespace ru::frostbite

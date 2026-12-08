@@ -311,17 +311,23 @@ void HookTransaction::Rollback() noexcept {
         }
     }
 
+    bool drained = true;
     if (anyHookReset) {
         if (m_drainU32 != nullptr) {
-            (void)DrainActiveCalls(*m_drainU32, m_drainMs);
+            drained = DrainActiveCalls(*m_drainU32, m_drainMs);
         } else if (m_drainI32 != nullptr) {
-            (void)DrainActiveCalls(*m_drainI32, m_drainMs);
+            drained = DrainActiveCalls(*m_drainI32, m_drainMs);
+        }
+        if (!drained) {
+            ru::log::Warn(
+                "HookTransaction: rollback drain timed out after %d ms; retaining disabled trampolines.",
+                m_drainMs);
         }
     }
 
     while (m_count > 0) {
         const Entry& e = m_entries[--m_count];
-        if (!e.revertOnRollback) {
+        if (!e.revertOnRollback || !drained) {
             continue;
         }
         if (e.kind == Kind::Inline) {

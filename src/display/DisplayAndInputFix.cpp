@@ -2181,11 +2181,11 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
         }
     }
 
-    (void)ru::hooks::DrainActiveCalls(g_activeDxgiCalls, 200);
-
-    for (auto* hook : kHooks) {
-        if (hook && **hook) {
-            (*hook)->reset();
+    if (ru::hooks::DrainActiveCalls(g_activeDxgiCalls, 200)) {
+        for (auto* hook : kHooks) {
+            if (hook && **hook) {
+                (*hook)->reset();
+            }
         }
     }
     {
