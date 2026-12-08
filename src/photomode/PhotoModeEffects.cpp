@@ -1329,21 +1329,33 @@ void ShutdownPhotoModeEffects() noexcept {
 
     g_lutHooksReady.store(false, std::memory_order_release);
     if (g_hooksInstalled.exchange(false, std::memory_order_acq_rel)) {
-        // Phase 1: unhook upstream callers (including ColorGradingUpdater::update) and wait until
-        // every in-flight ColorGradingUpdater::update call (which may hold a SentinelLutKey*) exits
-        // before unhooking Dx11RenderDevice::lockTexture / unlockTexture.
-        g_hookDrawRadialMotionBlur->reset();
-        g_hookVemUpdateStates->reset();
-        g_hookColorGradingUpdate->reset();
+        // Phase 1: disable upstream callers (restoring target bytes while keeping trampolines alive)
+        // and wait until every in-flight ColorGradingUpdater::update call (which may hold a
+        // SentinelLutKey*) exits before disabling Dx11RenderDevice::lockTexture / unlockTexture.
+        g_hookDrawRadialMotionBlur->disable();
+        g_hookVemUpdateStates->disable();
+        g_hookColorGradingUpdate->disable();
 
-        (void)ru::hooks::DrainActiveCalls(g_activeCguCalls, 200);
+        const bool cguDrained = ru::hooks::DrainActiveCalls(g_activeCguCalls, 200);
 
-        // Phase 2: now that no ColorGradingUpdater::update invocation can pass sentinel LUT keys,
-        // unhook lockTexture / unlockTexture and drain any remaining hook invocations.
-        g_hookDx11UnlockTexture->reset();
-        g_hookDx11LockTexture->reset();
+        // Phase 2: now that no new ColorGradingUpdater::update invocation can pass sentinel LUT keys,
+        // disable lockTexture / unlockTexture and drain all remaining hook invocations before
+        // freeing trampoline allocations.
+        g_hookDx11UnlockTexture->disable();
+        g_hookDx11LockTexture->disable();
 
-        (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
+        const bool allDrained = ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
+
+        if (cguDrained && allDrained) {
+            g_hookDrawRadialMotionBlur->reset();
+            g_hookVemUpdateStates->reset();
+            g_hookColorGradingUpdate->reset();
+            g_hookDx11UnlockTexture->reset();
+            g_hookDx11LockTexture->reset();
+        } else {
+            log::Warn("PhotoModeEffects: shutdown drain timed out (cguDrained=%d, allDrained=%d); retaining disabled trampolines.",
+                      cguDrained ? 1 : 0, allDrained ? 1 : 0);
+        }
     }
 
     // Now that all hooks (including VEM::updateStates) are unhooked & drained, restore original

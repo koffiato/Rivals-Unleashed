@@ -3,6 +3,7 @@
 
 #include "core/Config.h"
 #include "core/EngineSettings.h"
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
@@ -1938,10 +1939,15 @@ void ShutdownPhotoModeCapture() noexcept {
     }
 
     g_shuttingDown.store(true, std::memory_order_release);
-    g_midHookDrawViewPreResample->reset();
+    if (*g_midHookDrawViewPreResample) {
+        g_midHookDrawViewPreResample->disable();
+    }
 
-    for (int i = 0; i < 200 && g_activeHookCalls.load(std::memory_order_acquire) != 0U; ++i) {
-        Sleep(1U);
+    const bool drained = ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
+    if (drained) {
+        g_midHookDrawViewPreResample->reset();
+    } else {
+        log::Warn("PhotoModeCapture: shutdown drain timed out; retaining disabled mid-hook stub.");
     }
 
     bool restoreScale = false;
