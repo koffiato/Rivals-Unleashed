@@ -560,6 +560,10 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.hbaoFull = ParseBool(val, loaded.hbaoFull);
                 continue;
             }
+            if (key == "antilag2" || key == "amdantilag2" || key == "enableantilag2") {
+                loaded.antiLag2 = ParseBool(val, loaded.antiLag2);
+                continue;
+            }
         }
 
         if (section == "framerate" || section.empty()) {
@@ -779,6 +783,7 @@ bool Config::Save() {
 
     const std::string valMaxFps          = std::to_string(snap.maxFps);
     const std::string valVsync           = std::to_string(snap.vsync);
+    const std::string valAntiLag2        = FormatBoolValue(snap.antiLag2);
     const std::string valWindowMode      = FormatWindowModeValue(snap.windowMode);
     const std::string valAntiAliasing    = FormatAntiAliasingValue(snap.antiAliasing);
     const std::string valResolutionScale = std::to_string(snap.resolutionScale);
@@ -855,6 +860,7 @@ bool Config::Save() {
 
     bool updatedMaxFps          = false;
     bool updatedVsync           = false;
+    bool updatedAntiLag2        = false;
     bool updatedWindowMode      = false;
     bool updatedAntiAliasing    = false;
     bool updatedResolutionScale = false;
@@ -897,6 +903,10 @@ bool Config::Save() {
                 } else if ((section == "framerate" || section.empty()) && key == "vsync") {
                     line = ReplaceKeyLineValue(line, "VSync", valVsync);
                     updatedVsync = true;
+                } else if (isDisplayGraphicsOrFramerate &&
+                           (key == "antilag2" || key == "amdantilag2" || key == "enableantilag2")) {
+                    line = ReplaceKeyLineValue(line, "AntiLag2", valAntiLag2);
+                    updatedAntiLag2 = true;
                 } else if (isDisplayGraphicsOrFramerate && key == "windowmode") {
                     line = ReplaceKeyLineValue(line, "WindowMode", valWindowMode);
                     updatedWindowMode = true;
@@ -1023,6 +1033,9 @@ bool Config::Save() {
     }
     if (!updatedVsync) {
         insertUnderSection("Framerate", "framerate", "VSync = " + valVsync);
+    }
+    if (!updatedAntiLag2) {
+        insertUnderSection("Framerate", "framerate", "AntiLag2 = " + valAntiLag2);
     }
     if (!updatedWindowMode) {
         insertUnderSection("DisplayAndInput", "displayandinput", "WindowMode = " + valWindowMode);
