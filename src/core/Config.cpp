@@ -237,6 +237,31 @@ int ParseResolutionScale(std::string_view raw, int fallback) {
     return std::clamp(static_cast<int>(parsed), 50, 150);
 }
 
+int ParsePhotoModeKeyboardKey(std::string_view raw, int fallback) {
+    const std::string v = Unquote(raw);
+    if (v.empty()) {
+        return fallback;
+    }
+    char* endPtr = nullptr;
+    const long parsed = std::strtol(v.c_str(), &endPtr, 0);
+    if (endPtr == v.c_str() || *endPtr != '\0') {
+        return fallback;
+    }
+    if (parsed < 2 || parsed > 0xFE) {
+        return fallback;
+    }
+    return static_cast<int>(parsed);
+}
+
+std::string FormatHexByteValue(int value) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    const unsigned int u = static_cast<unsigned int>(value) & 0xFFu;
+    std::string out = "0x00";
+    out[2] = kHex[(u >> 4) & 0x0Fu];
+    out[3] = kHex[u & 0x0Fu];
+    return out;
+}
+
 int ParsePhotoModeControllerButton(std::string_view raw, int fallback) {
     const std::string tok = NormalizeToken(raw);
     if (tok == "l3" || tok == "leftstick" || tok == "leftthumb" || tok == "ls" || tok == "0") {
@@ -300,6 +325,9 @@ Config SanitizeConfig(Config cfg) noexcept {
         cfg.speakers = AudioSpeakersMode::Stereo;
     }
 
+    if (cfg.photoModeKeyboardKey < 2 || cfg.photoModeKeyboardKey > 0xFE) {
+        cfg.photoModeKeyboardKey = 0x3C; // DIK_F2
+    }
     cfg.photoModeControllerButton = std::clamp(cfg.photoModeControllerButton, 0, 2);
     cfg.photoModeCaptureScale = std::clamp(cfg.photoModeCaptureScale, 0, 2);
 
@@ -715,6 +743,11 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.enablePhotoMode = ParseBool(val, loaded.enablePhotoMode);
                 continue;
             }
+            if (key == "photomodekeyboardkey" || key == "keyboardkey" || key == "keybind") {
+                loaded.photoModeKeyboardKey =
+                    ParsePhotoModeKeyboardKey(val, loaded.photoModeKeyboardKey);
+                continue;
+            }
             if (key == "photomodecontrollerbutton" || key == "controllerbutton" || key == "padbutton") {
                 loaded.photoModeControllerButton =
                     ParsePhotoModeControllerButton(val, loaded.photoModeControllerButton);
@@ -796,6 +829,7 @@ bool Config::Save() {
     const std::string valEnableDiscordRP         = FormatBoolValue(snap.enableDiscordRichPresence);
     const std::string valDiscordClientId         = snap.discordClientId;
     const std::string valEnablePhotoMode         = FormatBoolValue(snap.enablePhotoMode);
+    const std::string valPhotoModeKeyboardKey    = FormatHexByteValue(snap.photoModeKeyboardKey);
     const std::string valPhotoModeControllerBtn  = std::to_string(snap.photoModeControllerButton);
     const std::string valPhotoModeCaptureScale   = std::to_string(snap.photoModeCaptureScale);
     const std::string valPhotoModeCropToGuide    = FormatBoolValue(snap.photoModeCropToGuide);
@@ -873,6 +907,7 @@ bool Config::Save() {
     bool updatedEnableDiscordRP        = false;
     bool updatedDiscordClientId        = false;
     bool updatedEnablePhotoMode        = false;
+    bool updatedPhotoModeKeyboardKey   = false;
     bool updatedPhotoModeControllerBtn = false;
     bool updatedPhotoModeCaptureScale  = false;
     bool updatedPhotoModeCropToGuide   = false;
@@ -961,6 +996,10 @@ bool Config::Save() {
                 } else if ((section == "photomode" || section.empty()) && key == "enablephotomode") {
                     line = ReplaceKeyLineValue(line, "EnablePhotoMode", valEnablePhotoMode);
                     updatedEnablePhotoMode = true;
+                } else if ((section == "photomode" || section.empty()) &&
+                           (key == "photomodekeyboardkey" || key == "keyboardkey" || key == "keybind")) {
+                    line = ReplaceKeyLineValue(line, "PhotoModeKeyboardKey", valPhotoModeKeyboardKey);
+                    updatedPhotoModeKeyboardKey = true;
                 } else if ((section == "photomode" || section.empty()) &&
                            (key == "photomodecontrollerbutton" || key == "controllerbutton" || key == "padbutton")) {
                     line = ReplaceKeyLineValue(line, "PhotoModeControllerButton", valPhotoModeControllerBtn);
@@ -1084,6 +1123,9 @@ bool Config::Save() {
     }
     if (!updatedEnablePhotoMode) {
         insertUnderSection("PhotoMode", "photomode", "EnablePhotoMode = " + valEnablePhotoMode);
+    }
+    if (!updatedPhotoModeKeyboardKey) {
+        insertUnderSection("PhotoMode", "photomode", "PhotoModeKeyboardKey = " + valPhotoModeKeyboardKey);
     }
     if (!updatedPhotoModeControllerBtn) {
         insertUnderSection("PhotoMode", "photomode", "PhotoModeControllerButton = " + valPhotoModeControllerBtn);

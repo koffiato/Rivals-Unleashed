@@ -581,6 +581,54 @@ WORD GetConfiguredPadTriggerMask() noexcept {
     return 0u; // Off
 }
 
+uint8_t GetConfiguredKeyboardToggleDik() noexcept {
+    const int key = ru::Config::Get().photoModeKeyboardKey;
+    if (key >= 2 && key <= 0xFE) {
+        return static_cast<uint8_t>(key);
+    }
+    return kDikF2;
+}
+
+bool IsInternalPhotoModeHotkey(uint8_t dik) noexcept {
+    switch (dik) {
+        case kDikEscape:
+        case kDik1:
+        case kDik2:
+        case kDik3:
+        case kDikMinus:
+        case kDikEquals:
+        case kDikBack:
+        case kDikTab:
+        case kDikQ:
+        case kDikW:
+        case kDikE:
+        case kDikP:
+        case kDikLBracket:
+        case kDikRBracket:
+        case kDikReturn:
+        case kDikLControl:
+        case kDikA:
+        case kDikS:
+        case kDikD:
+        case kDikF:
+        case kDikLShift:
+        case kDikZ:
+        case kDikX:
+        case kDikC:
+        case kDikV:
+        case kDikRShift:
+        case kDikLAlt:
+        case kDikSpace:
+        case kDikUp:
+        case kDikLeft:
+        case kDikRight:
+        case kDikDown:
+            return true;
+        default:
+            return false;
+    }
+}
+
 float ApplyStickDeadzone(SHORT rawVal, float deadzone = 0.16f) noexcept {
     const float norm = (rawVal >= 0) ? (static_cast<float>(rawVal) / 32767.0f)
                                      : (static_cast<float>(rawVal) / 32768.0f);
@@ -1234,11 +1282,11 @@ void EnterPhotoModeLocked(
     g_padActiveTriggerHandled = false;
     ResetAllRepeatTimers();
 
-    // Snapshot currently held keys/buttons so holding F2/L3/R3 to enter doesn't immediately re-trigger exit!
+    // Snapshot currently held keys/buttons so holding the toggle key/L3/R3 to enter doesn't immediately re-trigger exit!
     uint8_t curKeys[256]{};
     (void)ru::display::GetRawKeyboardState(curKeys);
     std::memcpy(g_prevKeys, curKeys, sizeof(g_prevKeys));
-    g_entryWaitF2Release = KeyDown(curKeys, kDikF2);
+    g_entryWaitF2Release = KeyDown(curKeys, GetConfiguredKeyboardToggleDik());
 
     AcquireSRWLockExclusive(&g_inputLock);
     g_kbF2Down                = false;
@@ -1501,10 +1549,12 @@ bool PhotoModeKeyboardFilter(const uint8_t rawKeys[256], uint8_t mutableGameKeys
         return true;
     }
 
+    const uint8_t toggleDik = GetConfiguredKeyboardToggleDik();
+
     if (g_releaseLatchActive.load(std::memory_order_acquire)) {
         const bool exitKeysClear =
             !KeyDown(rawKeys, kDikEscape) &&
-            !KeyDown(rawKeys, kDikF2) &&
+            !KeyDown(rawKeys, toggleDik) &&
             !KeyDown(rawKeys, kDikSpace) &&
             !KeyDown(rawKeys, kDikReturn) &&
             !KeyDown(rawKeys, kDikBack) &&
@@ -1522,8 +1572,8 @@ bool PhotoModeKeyboardFilter(const uint8_t rawKeys[256], uint8_t mutableGameKeys
         return false;
     }
 
-    // Inactive gameplay: handle F2 Tap (<350ms Quick Snapshot) vs Hold (>=350ms Photo Mode)
-    const bool f2Down  = KeyDown(rawKeys, kDikF2);
+    // Inactive gameplay: handle configured key Tap (<350ms Quick Snapshot) vs Hold (>=350ms Photo Mode)
+    const bool f2Down  = KeyDown(rawKeys, toggleDik);
     const bool focused = IsWindowFocusedSeh();
     const bool canOpen = focused && CanEnterPhotoMode();
     const ULONGLONG nowMs = GetMonotonicTimeMs();
@@ -1561,7 +1611,7 @@ bool PhotoModeKeyboardFilter(const uint8_t rawKeys[256], uint8_t mutableGameKeys
     ReleaseSRWLockExclusive(&g_inputLock);
 
     if (maskF2 && mutableGameKeys != nullptr) {
-        mutableGameKeys[kDikF2] = 0u;
+        mutableGameKeys[toggleDik] = 0u;
     }
 
     if (fireEnterPm) {
@@ -1700,8 +1750,9 @@ bool OnCameraPostFrameUpdate(
             g_usingGamepad.store(false, std::memory_order_release);
         }
 
-        // Track release of entry-hold F2 / stick-click before allowing them to exit Photo Mode
-        if (g_entryWaitF2Release && !KeyDown(keys, kDikF2)) {
+        // Track release of entry-hold keyboard toggle / stick-click before allowing them to exit Photo Mode
+        const uint8_t toggleDik = GetConfiguredKeyboardToggleDik();
+        if (g_entryWaitF2Release && !KeyDown(keys, toggleDik)) {
             g_entryWaitF2Release = false;
         }
         if (!hasPad || (g_entryWaitPadTrigRelease && (padTrigMask == 0u || !PadDown(padBtns, padTrigMask)))) {
@@ -1836,7 +1887,11 @@ bool OnCameraPostFrameUpdate(
             ResetAllRepeatTimers();
         }
 
-        const bool f2ExitPressed = !captureBusy && !g_entryWaitF2Release && KeyPressedEdge(keys, g_prevKeys, kDikF2);
+        const bool f2ExitPressed =
+            !captureBusy &&
+            !g_entryWaitF2Release &&
+            !IsInternalPhotoModeHotkey(toggleDik) &&
+            KeyPressedEdge(keys, g_prevKeys, toggleDik);
 
         // Save current raw state as previous for next frame's edge detection
         std::memcpy(g_prevKeys, keys, sizeof(g_prevKeys));
@@ -2091,8 +2146,9 @@ void InstallPhotoMode() noexcept {
         (cfg.photoModeControllerButton == 0) ? "L3" :
         (cfg.photoModeControllerButton == 1) ? "R3" : "Off";
     ru::log::Info(
-        "PhotoMode: Installed core controller (Enabled=%d, KB=F2, Pad=%s, CaptureScale=%d, CropToGuide=%d).",
+        "PhotoMode: Installed core controller (Enabled=%d, KB=0x%02X, Pad=%s, CaptureScale=%d, CropToGuide=%d).",
         cfg.enablePhotoMode ? 1 : 0,
+        static_cast<unsigned int>(GetConfiguredKeyboardToggleDik()),
         padBtnLabel,
         cfg.photoModeCaptureScale,
         cfg.photoModeCropToGuide ? 1 : 0);

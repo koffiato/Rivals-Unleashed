@@ -50,7 +50,7 @@ constexpr LocEntry kCustomStrings[] = {
      "Enables native Frostbite 3 Photo Mode with optical prime lenses, post-processing, world controls, and lossless PNG snapshots."},
     {"ID_RU_PHOTO_MODE_BUTTON", "Photo Mode Button"},
     {"ID_RU_PHOTO_MODE_BUTTON_HELP",
-     "Selects the controller stick button for Quick Snapshot (tap) and Photo Mode (hold). Keyboard F2 is always available."},
+     "Selects the controller stick button for Quick Snapshot (tap) and Photo Mode (hold). The keyboard key can be rebound in Controls > Keyboard."},
     {"ID_RU_PHOTO_MODE_BTN_L3", "L3"},
     {"ID_RU_PHOTO_MODE_BTN_R3", "R3 (NFS 2015)"},
     {"ID_RU_PHOTO_MODE_CAPTURE_RES", "Photo Capture Resolution"},
