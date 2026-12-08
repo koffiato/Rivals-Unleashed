@@ -16,7 +16,7 @@
 #include "photomode/PhotoMode.h"
 
 #include <windows.h>
-#include <dxgi.h>
+#include <dxgi1_5.h>
 #include <dinput.h>
 
 #include <algorithm>
@@ -124,6 +124,8 @@ using PresentFn = HRESULT(STDMETHODCALLTYPE*)(
     IDXGISwapChain*, UINT, UINT);
 using SetFullscreenStateFn = HRESULT(STDMETHODCALLTYPE*)(
     IDXGISwapChain*, BOOL, IDXGIOutput*);
+using ResizeBuffersFn = HRESULT(STDMETHODCALLTYPE*)(
+    IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 using ResizeTargetFn = HRESULT(STDMETHODCALLTYPE*)(
     IDXGISwapChain*, const DXGI_MODE_DESC*);
 using ApplyWindowedMoveFn = void(__fastcall*)(int width, int height);
@@ -138,6 +140,7 @@ ru::NoDestruct<SafetyHookInline> g_createDXGIFactory1Hook{};
 ru::NoDestruct<SafetyHookInline> g_createSwapChainHook{};
 ru::NoDestruct<SafetyHookInline> g_presentHook{};
 ru::NoDestruct<SafetyHookInline> g_setFullscreenStateHook{};
+ru::NoDestruct<SafetyHookInline> g_resizeBuffersHook{};
 ru::NoDestruct<SafetyHookInline> g_resizeTargetHook{};
 ru::NoDestruct<SafetyHookInline> g_applyWindowedMoveHook{};
 
@@ -188,6 +191,10 @@ std::atomic<uintptr_t> g_cachedSwapChainHwnd{0};
 std::atomic<int> g_cachedBufferWidth{0};
 std::atomic<int> g_cachedBufferHeight{0};
 std::atomic<bool> g_isSwapChainExclusive{false};
+std::atomic<bool> g_swapChainFlipModel{false};
+std::atomic<bool> g_swapChainAllowTearing{false};
+std::atomic<UINT> g_swapChainAddedFlags{0u};
+std::atomic<bool> g_loggedTearingPresent{false};
 std::atomic<uint32_t> g_desiredWindowedWidth{0};
 std::atomic<uint32_t> g_desiredWindowedHeight{0};
 std::atomic<bool> g_pendingWindowApplyAfterFsExit{false};
@@ -1116,6 +1123,34 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
     return hr;
 }
 
+HRESULT STDMETHODCALLTYPE Hooked_ResizeBuffers(
+    IDXGISwapChain* pSwapChain,
+    UINT BufferCount,
+    UINT Width,
+    UINT Height,
+    DXGI_FORMAT NewFormat,
+    UINT SwapChainFlags) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    if (pSwapChain) {
+        g_cachedSwapChain.store(pSwapChain, std::memory_order_relaxed);
+    }
+
+    // Preserve any swapchain flags added at creation (e.g. DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING),
+    // because NFS14.exe's ResizeBuffers worker (0x1405F5469) hardcodes SwapChainFlags = 2
+    // (DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH) and aborts via fatalError on INVALID_CALL.
+    const UINT addedFlags = g_swapChainAddedFlags.load(std::memory_order_acquire);
+    const UINT effectiveFlags = SwapChainFlags | addedFlags;
+    const HRESULT hr = (*g_resizeBuffersHook)
+                           ? g_resizeBuffersHook->stdcall<HRESULT>(
+                                 pSwapChain, BufferCount, Width, Height, NewFormat, effectiveFlags)
+                           : E_FAIL;
+    if (SUCCEEDED(hr) && Width >= 320u && Height >= 200u) {
+        g_cachedBufferWidth.store(static_cast<int>(Width), std::memory_order_relaxed);
+        g_cachedBufferHeight.store(static_cast<int>(Height), std::memory_order_relaxed);
+    }
+    return hr;
+}
+
 HRESULT STDMETHODCALLTYPE Hooked_ResizeTarget(
     IDXGISwapChain* pSwapChain,
     const DXGI_MODE_DESC* pNewTargetParameters) {
@@ -1236,9 +1271,28 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         }
     }
 
-    return (*g_presentHook)
-               ? g_presentHook->stdcall<HRESULT>(pSwapChain, SyncInterval, Flags)
-               : E_FAIL;
+    bool addedTearingFlag = false;
+    if (SyncInterval == 0u &&
+        (Flags & DXGI_PRESENT_TEST) == 0u &&
+        (Flags & DXGI_PRESENT_ALLOW_TEARING) == 0u &&
+        g_swapChainAllowTearing.load(std::memory_order_acquire) &&
+        cfg.windowMode != WindowMode::Fullscreen &&
+        !g_isSwapChainExclusive.load(std::memory_order_acquire)) {
+        Flags |= DXGI_PRESENT_ALLOW_TEARING;
+        addedTearingFlag = true;
+        if (!g_loggedTearingPresent.exchange(true, std::memory_order_relaxed)) {
+            ru::log::Info("Display: Presenting with DXGI_PRESENT_ALLOW_TEARING (VSync=0, Flip Model).");
+        }
+    }
+
+    HRESULT hr = (*g_presentHook)
+                     ? g_presentHook->stdcall<HRESULT>(pSwapChain, SyncInterval, Flags)
+                     : E_FAIL;
+    if (addedTearingFlag && hr == DXGI_ERROR_INVALID_CALL && (*g_presentHook)) {
+        // Defensive fallback if an OS/Alt+Tab/overlay fullscreen transition desynced g_isSwapChainExclusive.
+        hr = g_presentHook->stdcall<HRESULT>(pSwapChain, SyncInterval, Flags & ~DXGI_PRESENT_ALLOW_TEARING);
+    }
+    return hr;
 }
 
 void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
@@ -1257,24 +1311,41 @@ void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
         return;
     }
 
-    // Hook Present (slot 8), SetFullscreenState (slot 10), and ResizeTarget (slot 14).
+    // Hook Present (slot 8), SetFullscreenState (slot 10), ResizeBuffers (slot 13), and ResizeTarget (slot 14).
     // NEVER hook GetFullscreenState (slot 11): dxgi.dll, IGO64.dll (EA App overlay), and amdxx64.dll
     // query GetFullscreenState internally during Present/ResizeBuffers and lock up when lied to!
     void* presentTarget      = vtable[8];
     void* setFsTarget        = vtable[10];
+    void* resizeBuffersSlot13 = vtable[13];
     void* resizeTargetSlot14 = vtable[14];
 
     bool ok = true;
     ok = InstallInlineHookStartDisabled(presentTarget, reinterpret_cast<void*>(&Hooked_Present), g_presentHook) && ok;
     ok = InstallInlineHookStartDisabled(setFsTarget, reinterpret_cast<void*>(&Hooked_SetFullscreenState), g_setFullscreenStateHook) && ok;
+    ok = InstallInlineHookStartDisabled(resizeBuffersSlot13, reinterpret_cast<void*>(&Hooked_ResizeBuffers), g_resizeBuffersHook) && ok;
     ok = InstallInlineHookStartDisabled(resizeTargetSlot14, reinterpret_cast<void*>(&Hooked_ResizeTarget), g_resizeTargetHook) && ok;
 
     g_swapChainVtableHooked = true;
     if (ok) {
-        ru::log::Info("Display: Hooked IDXGISwapChain (Present/SetFullscreenState/ResizeTarget; honest windowed state).");
+        ru::log::Info("Display: Hooked IDXGISwapChain (Present/SetFullscreenState/ResizeBuffers/ResizeTarget; honest windowed state).");
     } else {
         ru::log::Warn("Display: Partial failure hooking IDXGISwapChain vtable slots.");
     }
+}
+
+bool QueryDxgiTearingSupport(IDXGIFactory* pFactory) noexcept {
+    if (!pFactory) {
+        return false;
+    }
+    IDXGIFactory5* factory5 = nullptr;
+    if (FAILED(pFactory->QueryInterface(__uuidof(IDXGIFactory5), reinterpret_cast<void**>(&factory5))) || !factory5) {
+        return false;
+    }
+    BOOL allowTearing = FALSE;
+    const HRESULT hr = factory5->CheckFeatureSupport(
+        DXGI_FEATURE_PRESENT_ALLOW_TEARING, &allowTearing, sizeof(allowTearing));
+    factory5->Release();
+    return SUCCEEDED(hr) && allowTearing != FALSE;
 }
 
 HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
@@ -1286,48 +1357,108 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
     HRESULT hr = E_FAIL;
     const WindowMode mode = ru::Config::Get().windowMode;
 
-    if (mode != WindowMode::Fullscreen && pDesc) {
+    if (pDesc) {
         DXGI_SWAP_CHAIN_DESC localDesc = *pDesc;
         const bool wasExclusive = !localDesc.Windowed;
-        localDesc.Windowed = TRUE;
 
-        const bool initialBootActivate = !g_initialBootFocusDone.load(std::memory_order_acquire);
-        if (mode == WindowMode::Borderless) {
-            ApplyBorderlessWindow(
-                localDesc.OutputWindow,
-                static_cast<int>(localDesc.BufferDesc.Width),
-                static_cast<int>(localDesc.BufferDesc.Height),
-                nullptr,
-                false,
-                initialBootActivate);
-        } else {
-            ApplyWindowedMode(
-                localDesc.OutputWindow,
-                static_cast<int>(localDesc.BufferDesc.Width),
-                static_cast<int>(localDesc.BufferDesc.Height),
-                false,
-                initialBootActivate);
+        if (mode != WindowMode::Fullscreen) {
+            localDesc.Windowed = TRUE;
+
+            const bool initialBootActivate = !g_initialBootFocusDone.load(std::memory_order_acquire);
+            if (mode == WindowMode::Borderless) {
+                ApplyBorderlessWindow(
+                    localDesc.OutputWindow,
+                    static_cast<int>(localDesc.BufferDesc.Width),
+                    static_cast<int>(localDesc.BufferDesc.Height),
+                    nullptr,
+                    false,
+                    initialBootActivate);
+            } else {
+                ApplyWindowedMode(
+                    localDesc.OutputWindow,
+                    static_cast<int>(localDesc.BufferDesc.Width),
+                    static_cast<int>(localDesc.BufferDesc.Height),
+                    false,
+                    initialBootActivate);
+            }
         }
 
-        hr = (*g_createSwapChainHook)
-                 ? g_createSwapChainHook->stdcall<HRESULT>(pFactory, pDevice, &localDesc, ppSwapChain)
-                 : E_FAIL;
+        // Upgrade legacy BitBlt DISCARD swapchains to DXGI_SWAP_EFFECT_FLIP_DISCARD (+ ALLOW_TEARING
+        // when supported) for Independent Flip / DWM bypass and lower latency. Keep BufferCount=3
+        // (TripleBufferingEnable=1) intact so Flip Model never stalls against scanout under RenderAheadLimit=2.
+        const bool canTryFlip =
+            localDesc.SampleDesc.Count <= 1u &&
+            localDesc.BufferCount >= 2u &&
+            (localDesc.SwapEffect == DXGI_SWAP_EFFECT_DISCARD ||
+             localDesc.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL);
+        const bool tearingSupported =
+            canTryFlip && localDesc.Windowed != FALSE && QueryDxgiTearingSupport(pFactory);
+
+        bool usedFlipModel = false;
+        bool usedAllowTearing = false;
+        UINT acceptedAddedFlags = 0u;
+
+        if (*g_createSwapChainHook) {
+            if (canTryFlip) {
+                DXGI_SWAP_CHAIN_DESC flipDesc = localDesc;
+                flipDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+                if (tearingSupported) {
+                    flipDesc.Flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+                }
+
+                hr = g_createSwapChainHook->stdcall<HRESULT>(pFactory, pDevice, &flipDesc, ppSwapChain);
+                if (SUCCEEDED(hr)) {
+                    usedFlipModel = true;
+                    usedAllowTearing = tearingSupported;
+                    acceptedAddedFlags = tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+                } else if (tearingSupported) {
+                    ru::log::Debug(
+                        "Display: FLIP_DISCARD+ALLOW_TEARING CreateSwapChain failed (hr=0x%08lX); retrying FLIP_DISCARD without ALLOW_TEARING.",
+                        static_cast<unsigned long>(hr));
+                    flipDesc.Flags = localDesc.Flags;
+                    hr = g_createSwapChainHook->stdcall<HRESULT>(pFactory, pDevice, &flipDesc, ppSwapChain);
+                    if (SUCCEEDED(hr)) {
+                        usedFlipModel = true;
+                    }
+                }
+            }
+
+            if (FAILED(hr)) {
+                if (canTryFlip) {
+                    ru::log::Warn(
+                        "Display: FLIP_DISCARD CreateSwapChain failed (hr=0x%08lX); falling back to legacy swap effect.",
+                        static_cast<unsigned long>(hr));
+                }
+                hr = g_createSwapChainHook->stdcall<HRESULT>(pFactory, pDevice, &localDesc, ppSwapChain);
+            }
+        }
+
         if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) {
-            g_isSwapChainExclusive.store(false, std::memory_order_release);
+            g_swapChainFlipModel.store(usedFlipModel, std::memory_order_release);
+            g_swapChainAllowTearing.store(usedAllowTearing, std::memory_order_release);
+            g_swapChainAddedFlags.store(acceptedAddedFlags, std::memory_order_release);
+            g_loggedTearingPresent.store(false, std::memory_order_relaxed);
+            g_isSwapChainExclusive.store(
+                mode == WindowMode::Fullscreen && localDesc.Windowed == FALSE,
+                std::memory_order_release);
+
+            const char* modeLabel = (mode == WindowMode::Borderless)
+                                        ? "borderless windowed"
+                                        : (mode == WindowMode::Windowed ? "windowed" : "fullscreen");
             ru::log::Info(
-                "Display: Created %s swapchain (%ux%u, gameRequestedWindowed=%d).",
-                mode == WindowMode::Borderless ? "borderless windowed" : "windowed",
+                "Display: Created %s swapchain (%ux%u, buffers=%u, swapEffect=%s, tearing=%d, gameRequestedWindowed=%d).",
+                modeLabel,
                 localDesc.BufferDesc.Width,
                 localDesc.BufferDesc.Height,
+                localDesc.BufferCount,
+                usedFlipModel ? "FLIP_DISCARD" : "DISCARD",
+                usedAllowTearing ? 1 : 0,
                 wasExclusive ? 0 : 1);
         }
     } else {
         hr = (*g_createSwapChainHook)
                  ? g_createSwapChainHook->stdcall<HRESULT>(pFactory, pDevice, pDesc, ppSwapChain)
                  : E_FAIL;
-        if (SUCCEEDED(hr) && pDesc) {
-            g_isSwapChainExclusive.store(pDesc->Windowed == FALSE, std::memory_order_release);
-        }
     }
 
     if (pDesc && pDesc->OutputWindow) {
@@ -2167,6 +2298,7 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
         &g_createSwapChainHook,
         &g_presentHook,
         &g_setFullscreenStateHook,
+        &g_resizeBuffersHook,
         &g_resizeTargetHook,
         &g_applyWindowedMoveHook,
 #ifndef RU_PROXY_DINPUT8
@@ -2192,6 +2324,10 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
         g_swapChainVtableHooked = false;
         g_windowedMoveHooked = false;
     }
+    g_swapChainFlipModel.store(false, std::memory_order_release);
+    g_swapChainAllowTearing.store(false, std::memory_order_release);
+    g_swapChainAddedFlags.store(0u, std::memory_order_release);
+    g_loggedTearingPresent.store(false, std::memory_order_relaxed);
 
     HWND hwnd = nullptr;
     WNDPROC origProc = nullptr;
