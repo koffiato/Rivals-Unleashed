@@ -103,9 +103,11 @@ constexpr uint8_t kDikLAlt      = 0x38;
 constexpr uint8_t kDikSpace     = 0x39;
 constexpr uint8_t kDikF2        = 0x3C;
 constexpr uint8_t kDikUp        = 0xC8;
+constexpr uint8_t kDikPrior     = 0xC9; // Page Up
 constexpr uint8_t kDikLeft      = 0xCB;
 constexpr uint8_t kDikRight     = 0xCD;
 constexpr uint8_t kDikDown      = 0xD0;
+constexpr uint8_t kDikNext      = 0xD1; // Page Down
 
 // XInput bitmasks & struct matching Windows <xinput.h>
 constexpr WORD kXInputDpadUp        = 0x0001u;
@@ -620,9 +622,11 @@ bool IsInternalPhotoModeHotkey(uint8_t dik) noexcept {
         case kDikLAlt:
         case kDikSpace:
         case kDikUp:
+        case kDikPrior:
         case kDikLeft:
         case kDikRight:
         case kDikDown:
+        case kDikNext:
             return true;
         default:
             return false;
@@ -1725,6 +1729,7 @@ bool OnCameraPostFrameUpdate(
             kDikTab, kDikSpace, kDikEscape, kDikReturn, kDikBack,
             kDikV, kDikC, kDikP, kDikF,
             kDik1, kDik2, kDik3, kDikMinus, kDikEquals, kDikLBracket, kDikRBracket,
+            kDikPrior, kDikNext,
             kDikLShift, kDikRShift, kDikLControl, kDikLAlt,
         };
         bool kbKeyDown = false;
@@ -1839,9 +1844,11 @@ bool OnCameraPostFrameUpdate(
                 if (g_repDpadLensRight.Update(dpadR && !dpadL, dt, /*allowFastAccel=*/false)) ++dpadApertureStep;
             }
 
-            uiIn.tabPrev        = KeyPressedEdge(keys, g_prevKeys, kDikLBracket) ||
+            uiIn.tabPrev        = KeyPressedEdge(keys, g_prevKeys, kDikPrior) ||
+                                  KeyPressedEdge(keys, g_prevKeys, kDikLBracket) ||
                                   (drawerVisibleAndActive && PadPressedEdge(padBtns, g_prevPadButtons, kXInputLeftShoulder));
-            uiIn.tabNext        = KeyPressedEdge(keys, g_prevKeys, kDikRBracket) ||
+            uiIn.tabNext        = KeyPressedEdge(keys, g_prevKeys, kDikNext) ||
+                                  KeyPressedEdge(keys, g_prevKeys, kDikRBracket) ||
                                   (drawerVisibleAndActive && PadPressedEdge(padBtns, g_prevPadButtons, kXInputRightShoulder));
             uiIn.accept         = KeyPressedEdge(keys, g_prevKeys, kDikReturn);
             uiIn.cancel         = KeyPressedEdge(keys, g_prevKeys, kDikEscape) ||

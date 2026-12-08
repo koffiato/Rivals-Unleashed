@@ -865,10 +865,10 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     // LB at (192, 118), TabSquare at (230 + t*30, 122) @ 0.50, instant-snap TabBox @ 1.00, RB at (320, 118)
     g_layout.headerLbBg = CreateNineSliceElement(
         layer2Elems, "pm_hdr_lb_bg", kSpecPillFill,
-        kMarginX - 3.5f, 118.5f, 39.0f, 31.0f, kColorWhite, 1.00f, true, 0.0f, 0.0f);
+        kMarginX - 3.5f, 118.5f, 87.0f, 31.0f, kColorWhite, 1.00f, true, 0.0f, 0.0f);
     g_layout.headerLbText = CreateTextElement(
-        layer2Elems, res, 0, "pm_hdr_lb_tx", "[",
-        kMarginX, 122.0f, 32.0f, 24.0f, kAlignCenter, kColorBlack, 1.00f, true, 0.0f, 0.0f);
+        layer2Elems, res, 0, "pm_hdr_lb_tx", "Page Up",
+        kMarginX, 122.0f, 80.0f, 24.0f, kAlignCenter, kColorBlack, 1.00f, true, 0.0f, 0.0f, /*squashable=*/true);
     g_layout.headerLbIcon = CreateBitmapElement(
         layer2Elems, "pm_hdr_lb_ic", "ID_CONTROL_ID_BUTTON_LEFT_1",
         kMarginX, 124.0f, 35.0f, 20.0f, kColorWhite, 1.00f, false, 0.0f, 0.0f);
@@ -888,10 +888,10 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
 
     g_layout.headerRbBg = CreateNineSliceElement(
         layer2Elems, "pm_hdr_rb_bg", kSpecPillFill,
-        320.0f - 3.5f, 118.5f, 39.0f, 31.0f, kColorWhite, 1.00f, true, 0.0f, 0.0f);
+        380.0f - 3.5f, 118.5f, 107.0f, 31.0f, kColorWhite, 1.00f, true, 0.0f, 0.0f);
     g_layout.headerRbText = CreateTextElement(
-        layer2Elems, res, 0, "pm_hdr_rb_tx", "]",
-        320.0f, 122.0f, 32.0f, 24.0f, kAlignCenter, kColorBlack, 1.00f, true, 0.0f, 0.0f);
+        layer2Elems, res, 0, "pm_hdr_rb_tx", "Page Down",
+        380.0f, 122.0f, 100.0f, 24.0f, kAlignCenter, kColorBlack, 1.00f, true, 0.0f, 0.0f, /*squashable=*/true);
     g_layout.headerRbIcon = CreateBitmapElement(
         layer2Elems, "pm_hdr_rb_ic", "ID_CONTROL_ID_BUTTON_RIGHT_1",
         320.0f, 124.0f, 35.0f, 20.0f, kColorWhite, 1.00f, false, 0.0f, 0.0f);

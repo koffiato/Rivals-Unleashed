@@ -1171,7 +1171,6 @@ void ApplyLiveVisualsToEntities(
     const bool showDrawer    = (drawerEase > 0.01f);
     const bool useMenuTex    = g_layout.hasMenuTextures;
     const bool use360Icons   = vm.usingController && g_layout.has360ButtonIcons;
-    const bool usePcIcons    = !vm.usingController && g_layout.hasPcButtonIcons;
 
     const float headerSlideY = (1.0f - hudEase) * -24.0f;
     const float footerSlideY = (1.0f - hudEase) *  24.0f;
@@ -1224,6 +1223,7 @@ void ApplyLiveVisualsToEntities(
     const int tabIdx       = std::clamp(static_cast<int>(vm.activeTab), 0, static_cast<int>(PhotoModeTab::Count) - 1);
     const float pagerAlpha = hudEase * drawerEase;
     const bool showPager   = (pagerAlpha > 0.01f);
+    const float pipsStartX = vm.usingController ? 230.0f : 284.0f;
 
     SetSlotVisible(g_layout.headerLbIcon, showPager && use360Icons);
     SetSlotVisible(g_layout.headerLbBg,   showPager && !use360Icons);
@@ -1235,12 +1235,14 @@ void ApplyLiveVisualsToEntities(
     for (int t = 0; t < static_cast<int>(PhotoModeTab::Count); ++t) {
         SetSlotVisible(g_layout.headerTabPips[t], showPager && useMenuTex);
         if (showPager && useMenuTex) {
+            SetSlotRect(g_layout.headerTabPips[t], pipsStartX + static_cast<float>(t) * 30.0f, 122.0f, 24.0f, 24.0f);
             SetSlotPositionOffset(g_layout.headerTabPips[t], 0.0f, headerSlideY);
             SetSlotColor(g_layout.headerTabPips[t], kColorWhite, 0.50f * pagerAlpha);
         }
     }
     if (showPager && useMenuTex) {
         // Exact MenuOverlayWidget OBJ[6]: INSTANT 0ms snap to activeTab * 30.0 (ZERO gliding!)
+        SetSlotRect(g_layout.headerTabHi, pipsStartX, 122.0f, 24.0f, 24.0f);
         SetSlotPositionOffset(g_layout.headerTabHi, static_cast<float>(tabIdx) * 30.0f, headerSlideY);
         SetSlotColor(g_layout.headerTabHi, kColorWhite, 1.00f * pagerAlpha);
     }
@@ -1346,8 +1348,15 @@ void ApplyLiveVisualsToEntities(
             SetSlotColor(g_layout.headerRbText, kColorBlack, 1.00f * pagerAlpha);
 
             if (!use360Icons) {
-                SetSlotText(g_layout.headerLbText, vm.usingController ? "LB" : "[");
-                SetSlotText(g_layout.headerRbText, vm.usingController ? "RB" : "]");
+                const float lbW = vm.usingController ? 32.0f : 80.0f;
+                const float rbX = vm.usingController ? 320.0f : 380.0f;
+                const float rbW = vm.usingController ? 32.0f : 100.0f;
+                SetSlotRect(g_layout.headerLbBg,   kMarginX - 3.5f, 118.5f, lbW + 7.0f, 31.0f);
+                SetSlotRect(g_layout.headerLbText, kMarginX,        122.0f, lbW,        24.0f);
+                SetSlotRect(g_layout.headerRbBg,   rbX - 3.5f,      118.5f, rbW + 7.0f, 31.0f);
+                SetSlotRect(g_layout.headerRbText, rbX,             122.0f, rbW,        24.0f);
+                SetSlotText(g_layout.headerLbText, vm.usingController ? "LB" : "Page Up");
+                SetSlotText(g_layout.headerRbText, vm.usingController ? "RB" : "Page Down");
             }
         }
 
@@ -1741,9 +1750,6 @@ void ApplyLiveVisualsToEntities(
         const char* icon360;
         float       w360;
         float       h360;
-        const char* iconPc;
-        float       wPc;
-        float       hPc;
         const char* keyLabelPad;
         const char* keyLabelKb;
         float       pillW;
@@ -1757,18 +1763,20 @@ void ApplyLiveVisualsToEntities(
 
     // Slot 0 = Left-aligned Exit (exact MenuOverlayWidget bottom-left anchor at X=192, Y=958)
     // Slots 1..7 = Right-aligned context-aware prompts (LS Focus appears ONLY in Manual Focus on controller)
+    // PC prompts use consistent crisp white rounded keycap pills with dark text (matching native Page Up/Down/Home/End)
+    // rather than PCButtonIconTextureMappingAsset's unlabeled btn_PC_Space / tiny btn_PC_Tab glyphs.
     const PromptSpec prompts[PhotoModeUiLayout::kPromptCount] = {
         // 0: Left-aligned Exit
-        {"ID_CONTROL_ID_BUTTON_SECONDARY",   28.0f, 28.0f, nullptr,        0.0f,  0.0f, "B",     "ESC",   44.0f, "Exit",           58.0f, true},
+        {"ID_CONTROL_ID_BUTTON_SECONDARY",   28.0f, 28.0f, "B",     "ESC",   44.0f, "Exit",           58.0f, true},
         // 1..7: Right-aligned group ending cleanly at X=1728 (8px icon gap, 24px inter-prompt gap)
         // Verified directly from BC3/DXT5 360ButtonIconTextureMappingAsset: MODIFIER = X (Effects), TERTIARY = Y (Hide UI)!
-        {"ID_CONTROL_ID_BUTTON_D_ALL",       28.0f, 28.0f, nullptr,        0.0f,  0.0f, "D-PAD", "WHEEL", 62.0f, vm.usingController ? "Zoom / f-Stop" : "Prime Lens", vm.usingController ? 132.0f : 112.0f, !drawerOpen},
-        {"ID_CONTROL_ID_BUTTON_MODIFIER",    28.0f, 28.0f, "btn_PC_Tab",    48.0f, 26.0f, "X",     "TAB",   48.0f, drawerOpen ? "Close Effects" : "Effects", drawerOpen ? 132.0f : 76.0f, true},
-        {"ID_CONTROL_ID_BUTTON_LEFT_CLICK",  30.0f, 30.0f, nullptr,        0.0f,  0.0f, "LS",    "",      30.0f, "Focus",          64.0f, vm.usingController && !vm.autoFocus},
-        {"ID_CONTROL_ID_BUTTON_RIGHT_CLICK", 30.0f, 30.0f, nullptr,        0.0f,  0.0f, "RS",    "C",     30.0f, "Orbit / Free",  120.0f, true},
-        {"ID_CONTROL_ID_BUTTON_START",       32.0f, 24.0f, nullptr,        0.0f,  0.0f, "START", "P",     vm.usingController ? 62.0f : 30.0f, "Pause", 68.0f, showPause},
-        {"ID_CONTROL_ID_BUTTON_TERTIARY",    28.0f, 28.0f, nullptr,        0.0f,  0.0f, "Y",     "V",     30.0f, "Hide UI",        78.0f, true},
-        {"ID_CONTROL_ID_BUTTON_PRIMARY",     28.0f, 28.0f, "btn_PC_Space",  62.0f, 26.0f, "A",     "SPACE", 62.0f, "Snapshot",       96.0f, true},
+        {"ID_CONTROL_ID_BUTTON_D_ALL",       28.0f, 28.0f, "D-PAD", "WHEEL", 62.0f, vm.usingController ? "Zoom / f-Stop" : "Prime Lens", vm.usingController ? 132.0f : 112.0f, !drawerOpen},
+        {"ID_CONTROL_ID_BUTTON_MODIFIER",    28.0f, 28.0f, "X",     "TAB",   48.0f, drawerOpen ? "Close Effects" : "Effects", drawerOpen ? 132.0f : 76.0f, true},
+        {"ID_CONTROL_ID_BUTTON_LEFT_CLICK",  30.0f, 30.0f, "LS",    "",      30.0f, "Focus",          64.0f, vm.usingController && !vm.autoFocus},
+        {"ID_CONTROL_ID_BUTTON_RIGHT_CLICK", 30.0f, 30.0f, "RS",    "C",     30.0f, "Orbit / Free",  120.0f, true},
+        {"ID_CONTROL_ID_BUTTON_START",       32.0f, 24.0f, "START", "P",     vm.usingController ? 62.0f : 30.0f, "Pause", 68.0f, showPause},
+        {"ID_CONTROL_ID_BUTTON_TERTIARY",    28.0f, 28.0f, "Y",     "V",     30.0f, "Hide UI",        78.0f, true},
+        {"ID_CONTROL_ID_BUTTON_PRIMARY",     28.0f, 28.0f, "A",     "SPACE", 68.0f, "Snapshot",       96.0f, true},
     };
 
     constexpr float kFooterCenterFromBottom = -122.0f; // Exact vanilla MenuOverlayWidget Y=958 centerline!
@@ -1778,8 +1786,7 @@ void ApplyLiveVisualsToEntities(
     auto applyPromptAt = [&](int idx, float startX) noexcept {
         const PromptSpec& pr = prompts[idx];
         const bool vis = showHudChrome && pr.visible;
-        const bool useNative =
-            vis && ((use360Icons && pr.icon360 != nullptr) || (usePcIcons && pr.iconPc != nullptr));
+        const bool useNative = vis && use360Icons && pr.icon360 != nullptr;
         const bool usePill = vis && !useNative;
 
         SetSlotVisible(g_layout.promptKeyIcon[idx], useNative);
@@ -1792,9 +1799,9 @@ void ApplyLiveVisualsToEntities(
 
         float glyphW = pr.pillW;
         if (useNative) {
-            const char* texId = use360Icons ? pr.icon360 : pr.iconPc;
-            const float iw    = use360Icons ? pr.w360    : pr.wPc;
-            const float ih    = use360Icons ? pr.h360    : pr.hPc;
+            const char* texId = pr.icon360;
+            const float iw    = pr.w360;
+            const float ih    = pr.h360;
             glyphW            = iw;
             SetSlotTextureId(g_layout.promptKeyIcon[idx], texId);
             SetSlotRect(g_layout.promptKeyIcon[idx], startX, kFooterCenterFromBottom + ih * 0.5f, iw, ih);
@@ -1831,8 +1838,8 @@ void ApplyLiveVisualsToEntities(
             applyPromptAt(i, 0.0f);
             continue;
         }
-        const bool useNative = (use360Icons && pr.icon360 != nullptr) || (usePcIcons && pr.iconPc != nullptr);
-        const float glyphW   = useNative ? (use360Icons ? pr.w360 : pr.wPc) : pr.pillW;
+        const bool useNative = use360Icons && pr.icon360 != nullptr;
+        const float glyphW   = useNative ? pr.w360 : pr.pillW;
         const float itemW    = glyphW + kPromptIconGap + pr.captionW;
         cursorRight -= itemW;
         applyPromptAt(i, cursorRight);
