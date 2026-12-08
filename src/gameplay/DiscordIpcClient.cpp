@@ -184,76 +184,73 @@ void AppendJsonEscaped(std::string& out, std::string_view text) {
 
 bool JsonHasStringField(std::string_view json, std::string_view key, std::string_view expected) noexcept {
     size_t pos = 0;
-    bool inString = false;
-    bool escaped  = false;
 
     while (pos < json.size()) {
-        const char ch = json[pos];
-        if (!inString) {
-            if (ch == '"') {
-                const size_t keyStart = pos + 1;
-                size_t scan = keyStart;
-                bool keyEscaped = false;
-                while (scan < json.size()) {
-                    const char kc = json[scan];
-                    if (keyEscaped) {
-                        keyEscaped = false;
-                    } else if (kc == '\\') {
-                        keyEscaped = true;
-                    } else if (kc == '"') {
+        if (json[pos] != '"') {
+            ++pos;
+            continue;
+        }
+
+        const size_t keyStart = pos + 1;
+        size_t scan = keyStart;
+        bool keyEscaped = false;
+        bool keyHasEscape = false;
+        while (scan < json.size()) {
+            const char kc = json[scan];
+            if (keyEscaped) {
+                keyEscaped = false;
+            } else if (kc == '\\') {
+                keyEscaped = true;
+                keyHasEscape = true;
+            } else if (kc == '"') {
+                break;
+            }
+            ++scan;
+        }
+        if (scan >= json.size()) {
+            return false;
+        }
+
+        const std::string_view foundKey = json.substr(keyStart, scan - keyStart);
+        size_t after = scan + 1;
+        while (after < json.size() && IsAsciiWhitespace(json[after])) {
+            ++after;
+        }
+        if (after < json.size() && json[after] == ':') {
+            ++after;
+            while (after < json.size() && IsAsciiWhitespace(json[after])) {
+                ++after;
+            }
+            if (after < json.size() && json[after] == '"') {
+                const size_t valStart = after + 1;
+                size_t valEnd = valStart;
+                bool valEscaped = false;
+                bool valHasEscape = false;
+                while (valEnd < json.size()) {
+                    const char vc = json[valEnd];
+                    if (valEscaped) {
+                        valEscaped = false;
+                    } else if (vc == '\\') {
+                        valEscaped = true;
+                        valHasEscape = true;
+                    } else if (vc == '"') {
                         break;
                     }
-                    ++scan;
+                    ++valEnd;
                 }
-                if (scan >= json.size()) {
+                if (valEnd >= json.size()) {
                     return false;
                 }
-
-                const std::string_view foundKey = json.substr(keyStart, scan - keyStart);
-                size_t after = scan + 1;
-                while (after < json.size() && IsAsciiWhitespace(json[after])) {
-                    ++after;
+                if (!keyHasEscape && !valHasEscape &&
+                    foundKey == key &&
+                    json.substr(valStart, valEnd - valStart) == expected) {
+                    return true;
                 }
-                if (after < json.size() && json[after] == ':') {
-                    ++after;
-                    while (after < json.size() && IsAsciiWhitespace(json[after])) {
-                        ++after;
-                    }
-                    if (!keyEscaped && foundKey == key && after < json.size() && json[after] == '"') {
-                        const size_t valStart = after + 1;
-                        size_t valEnd = valStart;
-                        bool valEscaped = false;
-                        while (valEnd < json.size()) {
-                            const char vc = json[valEnd];
-                            if (valEscaped) {
-                                valEscaped = false;
-                            } else if (vc == '\\') {
-                                valEscaped = true;
-                            } else if (vc == '"') {
-                                break;
-                            }
-                            ++valEnd;
-                        }
-                        if (valEnd < json.size() && !valEscaped &&
-                            json.substr(valStart, valEnd - valStart) == expected) {
-                            return true;
-                        }
-                    }
-                }
-                pos = scan + 1;
+                pos = valEnd + 1;
                 continue;
             }
-            ++pos;
-        } else {
-            if (escaped) {
-                escaped = false;
-            } else if (ch == '\\') {
-                escaped = true;
-            } else if (ch == '"') {
-                inString = false;
-            }
-            ++pos;
         }
+        pos = scan + 1;
     }
     return false;
 }
@@ -598,7 +595,7 @@ struct DiscordIpcClient::Impl {
             0,
             nullptr,
             OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
             nullptr);
         if (h == INVALID_HANDLE_VALUE) {
             const DWORD err = GetLastError();
@@ -835,8 +832,15 @@ struct DiscordIpcClient::Impl {
                 if (res == WAIT_OBJECT_0 + 2) {
                     DWORD bytes = 0;
                     const BOOL ok = GetOverlappedResult(pipe, &readOv, &bytes, FALSE);
+                    if (!ok) {
+                        if (GetLastError() == ERROR_IO_INCOMPLETE) {
+                            continue;
+                        }
+                        readPending = false;
+                        break;
+                    }
                     readPending = false;
-                    if (!ok || bytes == 0) {
+                    if (bytes == 0) {
                         break;
                     }
                     hdrFilled += bytes;
