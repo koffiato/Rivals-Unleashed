@@ -172,9 +172,10 @@ static_assert(std::is_trivially_destructible_v<decltype(g_inFlightBuses)>);
 static_assert(std::is_trivially_destructible_v<decltype(g_interpolatedMultipliers)>);
 static_assert(std::is_trivially_destructible_v<decltype(g_loggedRewiredAssets)>);
 
-// Zero-lock, zero-TLS per-thread MRU cache for EntityBus scanning (invalidates automatically if
-// an EntityBus heap block is recycled with new internal pointers). Once ownerTid transitions
-// 0 -> tid, only thread tid ever reads or writes bank.entries, guaranteeing zero C++ data races.
+// Low-contention, zero-TLS per-thread MRU cache for EntityBus scanning (invalidates automatically if
+// an EntityBus heap block is recycled with new internal pointers). Up to 64 threads claim dedicated
+// banks via ownerTid; past 64 threads, g_entityBusVictimCursor reuses banks round-robin and
+// TryAcquireSRWLockExclusive(&bank->lock) guards all reads and writes to bank.entries.
 struct EntityBusCacheEntry {
     uintptr_t busAddr;
     uintptr_t sig1;

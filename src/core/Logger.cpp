@@ -85,7 +85,12 @@ void Init(const std::filesystem::path& logPath, bool debugEnabled) {
     if (rawPath) {
         wcsncpy_s(g_logPathW, rawPath, _TRUNCATE);
     }
-    g_logFile = _wfopen(logPath.c_str(), L"w");
+    // Truncate once on init, then keep the CRT stream in append mode so concurrent
+    // WriteCrashLine() FILE_APPEND_DATA fallback writes can never be overwritten.
+    if (FILE* truncFile = _wfopen(logPath.c_str(), L"w")) {
+        std::fclose(truncFile);
+    }
+    g_logFile = _wfopen(logPath.c_str(), L"a");
 }
 
 void Shutdown() {
