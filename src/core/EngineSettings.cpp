@@ -94,6 +94,8 @@ constexpr float kUnlimitedMaxVariableFps = 10000.0f;
 // DxDisplaySettings (0x141F8A060, size 0x88), GameRenderSettings (0x141F49760, size 0xD0),
 // WorldRenderSettings (0x141F9BBC0, size 0x2D0), VisualTerrainSettings (0x141F92350, size 0x188),
 // and TerrainStreamingSettings (0x141F90E30, size 0x48):
+constexpr size_t kFallbackOffDoubleNoTickWait               = 0x51ULL;
+
 constexpr size_t kFallbackOffWinBordersEnable               = 0x30ULL;
 constexpr size_t kFallbackOffWinFullscreenAutoSize          = 0x32ULL;
 
@@ -181,6 +183,7 @@ struct SettingsReflectionCache {
     size_t offMaxVariableFps                  = 0; // +0x34 (Float32)
     size_t offMaxSimFps                       = 0; // +0x2C (Float32)
     size_t offForceSimRate                    = 0; // +0x30 (Uint32)
+    size_t offDoubleNoTickWait                = 0; // +0x51 (Boolean)
 
     const fb::ClassInfo* ciClientSettings     = nullptr;
     size_t offVisualFrameInterp               = 0; // +0xCA (Boolean)
@@ -545,6 +548,7 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
         // Deduplicate settings managed by RivalsUnleashed.ini so INI settings take clean precedence.
         const bool managedFlag =
             low == "-gametime.maxvariablefps" ||
+            low == "-gametime.doublenotickwait" ||
             low == "-client.visualframeinterpolation" ||
             low == "-disable-client-correction" ||
             low == "-gamerender.resolutionscale" ||
@@ -595,6 +599,11 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
 
     args.emplace_back("-GameTime.MaxVariableFps");
     args.emplace_back(std::to_string(effectiveCliMaxFps));
+
+    // Prevent GameTime::tick Mode 4 (0x1403B73E6) from sleeping a second time on non-sim frames
+    // whenever a 30 Hz simulation tick runs slower than non-sim frames.
+    args.emplace_back("-GameTime.DoubleNoTickWait");
+    args.emplace_back("0");
 
     if (cfg.windowMode == WindowMode::Borderless) {
         RECT monRect{0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)};
@@ -1099,9 +1108,10 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
     const auto* ciVt     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoVisualTerrainSettings);
     const auto* ciTs     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoTerrainStreamingSettings);
 
-    g_settingsMeta.offMaxVariableFps = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxVariableFps", "Float32");
-    g_settingsMeta.offMaxSimFps      = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxSimFps", "Float32");
-    g_settingsMeta.offForceSimRate   = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "ForceSimRate", "Uint32");
+    g_settingsMeta.offMaxVariableFps   = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxVariableFps", "Float32");
+    g_settingsMeta.offMaxSimFps        = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxSimFps", "Float32");
+    g_settingsMeta.offForceSimRate     = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "ForceSimRate", "Uint32");
+    g_settingsMeta.offDoubleNoTickWait = FindVerifiedBoolFieldOffset(*cache, ciTime, "GameTimeSettings", "DoubleNoTickWait", kFallbackOffDoubleNoTickWait);
     if (g_settingsMeta.offMaxVariableFps != 0) {
         g_settingsMeta.ciGameTimeSettings = ciTime;
     }
@@ -1207,7 +1217,7 @@ void EnsureSettingsMetadataResolved() {
         }
 
         log::Info(
-            "SettingsManager reflection verified: GameTime=%p(MaxVarFps=+0x%zX,MaxSim=+0x%zX,ForceSim=+0x%zX), "
+            "SettingsManager reflection verified: GameTime=%p(MaxVarFps=+0x%zX,MaxSim=+0x%zX,ForceSim=+0x%zX,DoubleNoTick=+0x%zX), "
             "Client=%p(VFI=+0x%zX,Vsync=+0x%zX), Ant=%p(Interp=+0x%zX,Force=+0x%zX), "
             "Window=%p(Borders=+0x%zX,FsAuto=+0x%zX), DxDisplay=%p(W=+0x%zX,H=+0x%zX,FsMode=+0x%zX,Fs=+0x%zX,VSync=+0x%zX), "
             "GameRender=%p(ResScale=+0x%zX,Fs=+0x%zX,ForceVSync=+0x%zX), WorldRender=%p(AA=+0x%zX,ResampleMode=+0x%zX,ResampleEn=+0x%zX), "
@@ -1218,6 +1228,7 @@ void EnsureSettingsMetadataResolved() {
             g_settingsMeta.offMaxVariableFps,
             g_settingsMeta.offMaxSimFps,
             g_settingsMeta.offForceSimRate,
+            g_settingsMeta.offDoubleNoTickWait,
             reinterpret_cast<const void*>(g_settingsMeta.ciClientSettings),
             g_settingsMeta.offVisualFrameInterp,
             g_settingsMeta.offClientVsyncEnable,
@@ -1450,6 +1461,13 @@ void ApplySettingsToContainer(
                 const uint32_t prev = *forceSimPtr;
                 *forceSimPtr = 0u;
                 log::Warn("SettingsManager: reset GameTimeSettings.ForceSimRate: %u -> 0", prev);
+            }
+        }
+        if (g_settingsMeta.offDoubleNoTickWait != 0) {
+            auto* dntPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDoubleNoTickWait);
+            if (*dntPtr != 0u) {
+                *dntPtr = 0u;
+                log::Info("SettingsManager: set GameTimeSettings.DoubleNoTickWait=0");
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
