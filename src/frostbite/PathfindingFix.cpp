@@ -37,8 +37,9 @@ namespace {
 //   - 0x1410AD9ED: E8 4E 00 00 00 -> call 0x1410ADA40
 // - 0x1410ADA40..0x1410ADB91: bfxCoreSystem::RemoveResource(core /*RCX*/, space /*RDX*/, imagePtr /*R8*/)
 //   - 0x1410ADAA5: E8 F6 49 01 00 -> call 0x1410C24A0 (.bfx section header reader, faults @ 0x1410C2566 if VirtualFree'd)
-// - 0x141536F70: ClientRacePathfindingSystemEntity vtable (0x141536EF0) slot[16] (onDeinit = 0x1407DB190)
-// - 0x141CE2570: fb::Thread descriptor for "AI Worker Thread" (+0x08 = tid, +0x0C = isRunning)
+// Native cleanup drains every remaining resource through bfxSystem::RemoveResource (0x1410AD830 -> 0x1410AD940):
+// ClientRacePathfindingSystemEntity::~ClientRacePathfindingSystemEntity (0x1407E3430 -> 0x1407E25E0 ->
+// NavMeshResource::~NavMeshResource 0x140A9AD50) and NavigationSystem teardown (0x1407D44F0 -> 0x140A67070 -> 0x140A5E4E0).
 
 constexpr uintptr_t kExeImageBase                   = 0x140000000ULL;
 constexpr uintptr_t kExeImageEnd                    = 0x1420BD000ULL;
@@ -72,10 +73,6 @@ constexpr uintptr_t kAddrBfxCoreRemoveHeaderCall    = 0x1410ADAA5ULL;
 constexpr uintptr_t kAddrBfxHeaderReader            = 0x1410C24A0ULL;
 constexpr uintptr_t kAddrBfxHeaderCrashSite         = 0x1410C2566ULL;
 
-constexpr uintptr_t kVtableSlotSystemEntityDeinit   = 0x141536F70ULL;
-constexpr uintptr_t kExpectedSystemEntityDeinit     = 0x1407DB190ULL;
-constexpr uintptr_t kAddrAiWorkerThreadGlobal       = 0x141CE2570ULL;
-
 constexpr uintptr_t kMinValidUserAddr               = 0x10000ULL;
 constexpr uintptr_t kMaxValidUserAddr               = 0x00007FFFFFFEFFFFULL;
 constexpr uint32_t  kMaxBfxPayloadBytes             = 64U * 1024U * 1024U; // 64 MB upper sanity bound
@@ -87,13 +84,11 @@ constexpr size_t    kShadowAlignment                = 64ULL;
 using FnBfxSpaceAddResource    = void*(__fastcall*)(void* spaceHandle, const void* imagePtr, const void* offsetParams);
 using FnBfxSpaceRemoveResource = void(__fastcall*)(void* spaceHandle, const void* resourceHandle);
 using FnBfxSpaceRemoveByPtr    = void(__fastcall*)(void* spaceHandle, const void* imagePtr);
-using FnEntityOnDeinit         = void(__fastcall*)(void* self, const void* deinitInfo);
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline> g_bfxSpaceAddResourceHook{};
 ru::NoDestruct<SafetyHookInline> g_bfxSpaceRemoveResourceHook{};
 ru::NoDestruct<SafetyHookInline> g_bfxSpaceRemoveByPtrHook{};
-std::atomic<FnEntityOnDeinit>    g_origSystemOnDeinit{nullptr};
 
 std::atomic<bool>     g_installed{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
@@ -203,15 +198,6 @@ bool SafeIsReadableRangeSeh(uintptr_t addr, size_t len) noexcept {
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
-    }
-}
-
-bool SafeIsAiWorkerRunningSeh() noexcept {
-    __try {
-        const uint32_t running = *reinterpret_cast<const volatile uint32_t*>(kAddrAiWorkerThreadGlobal + 0x0CULL);
-        return running != 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return true;
     }
 }
 
@@ -414,30 +400,6 @@ void __fastcall Hooked_BfxSpaceRemoveResource(void* spaceHandle, const void* res
     }
 }
 
-void __fastcall Hooked_SystemEntityOnDeinit(void* self, const void* deinitInfo) {
-    ScopedHookCall activeGuard;
-    if (const FnEntityOnDeinit orig = g_origSystemOnDeinit.load(std::memory_order_acquire)) {
-        orig(self, deinitInfo);
-    }
-
-    if (!SafeIsAiWorkerRunningSeh()) {
-        std::vector<void*> toFree;
-        AcquireSRWLockExclusive(&g_shadowLock);
-        toFree.reserve(g_activeShadows->size());
-        for (const ShadowBfxEntry& e : *g_activeShadows) {
-            if (e.shadowBuf != nullptr) {
-                toFree.push_back(e.shadowBuf);
-            }
-        }
-        g_activeShadows->clear();
-        ReleaseSRWLockExclusive(&g_shadowLock);
-
-        for (void* buf : toFree) {
-            _aligned_free(buf);
-        }
-    }
-}
-
 bool VerifyPdataBounds(uintptr_t expectedStart, uintptr_t expectedEnd) noexcept {
     DWORD64 imageBase = 0;
     const PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(expectedStart, &imageBase, nullptr);
@@ -611,22 +573,6 @@ void InstallPathfindingFix() {
     }
     tx.Commit();
 
-    if (mem::IsMemoryReadable(kVtableSlotSystemEntityDeinit, sizeof(void*))) {
-        const uintptr_t curSlot = *reinterpret_cast<const uintptr_t*>(kVtableSlotSystemEntityDeinit);
-        if (curSlot == kExpectedSystemEntityDeinit) {
-            g_origSystemOnDeinit.store(reinterpret_cast<FnEntityOnDeinit>(curSlot), std::memory_order_release);
-            void* orig = nullptr;
-            if (!mem::PatchVtableSlot(
-                    kVtableSlotSystemEntityDeinit,
-                    reinterpret_cast<void*>(&Hooked_SystemEntityOnDeinit),
-                    &orig)) {
-                g_origSystemOnDeinit.store(nullptr, std::memory_order_release);
-            } else if (orig != nullptr) {
-                g_origSystemOnDeinit.store(reinterpret_cast<FnEntityOnDeinit>(orig), std::memory_order_release);
-            }
-        }
-    }
-
     log::Info(
         "PathfindingFix: installed NavPower .bfx shadow-lifetime hooks (Add=0x%llX, RemoveByPtr=0x%llX, RemoveHandle=0x%llX).",
         static_cast<unsigned long long>(kAddrBfxSpaceAddResource),
@@ -639,13 +585,6 @@ void ShutdownPathfindingFix() {
         return;
     }
 
-    if (const FnEntityOnDeinit orig = g_origSystemOnDeinit.load(std::memory_order_acquire)) {
-        mem::PatchVtableSlot(
-            kVtableSlotSystemEntityDeinit,
-            reinterpret_cast<void*>(orig),
-            nullptr);
-    }
-
     if (*g_bfxSpaceRemoveResourceHook) {
         g_bfxSpaceRemoveResourceHook->disable();
     }
@@ -656,12 +595,13 @@ void ShutdownPathfindingFix() {
         g_bfxSpaceAddResourceHook->disable();
     }
 
-    (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 2000);
-
-    g_bfxSpaceRemoveResourceHook->reset();
-    g_bfxSpaceRemoveByPtrHook->reset();
-    g_bfxSpaceAddResourceHook->reset();
-    g_origSystemOnDeinit.store(nullptr, std::memory_order_release);
+    if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 2000)) {
+        g_bfxSpaceRemoveResourceHook->reset();
+        g_bfxSpaceRemoveByPtrHook->reset();
+        g_bfxSpaceAddResourceHook->reset();
+    } else {
+        log::Warn("PathfindingFix: shutdown drain timed out; retaining disabled trampolines.");
+    }
 }
 
 } // namespace ru::pathfinding
