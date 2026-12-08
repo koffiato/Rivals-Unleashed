@@ -1566,16 +1566,11 @@ void ApplySettingsToContainer(
             }
         }
         if (cfg.vsync != -1 && g_settingsMeta.offDxVsyncEnable != 0) {
-            // Frostbite intentionally sets DxDisplaySettings.VSyncEnable=1 during loading screens so
-            // the render thread yields on VBlank while streaming world bundles; only force VSync=0
-            // during active gameplay or native single-player pause (or always when VSync=1 is explicitly requested).
-            if (cfg.vsync == 1 || IsGameplaySimActive() || IsSimulationPaused()) {
-                const uint8_t want = (cfg.vsync == 1) ? 1u : 0u;
-                auto* vsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxVsyncEnable);
-                if (*vsPtr != want) {
-                    *vsPtr = want;
-                    log::Info("SettingsManager: set DxDisplaySettings.VSyncEnable=%u", static_cast<unsigned>(want));
-                }
+            const uint8_t want = (cfg.vsync == 1) ? 1u : 0u;
+            auto* vsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxVsyncEnable);
+            if (*vsPtr != want) {
+                *vsPtr = want;
+                log::Info("SettingsManager: set DxDisplaySettings.VSyncEnable=%u", static_cast<unsigned>(want));
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);

@@ -1228,9 +1228,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
                 ru::log::Info("Display: Enforcing VSync=1 (SyncInterval=1, gameRequested=%u) in IDXGISwapChain::Present.", SyncInterval);
             }
             SyncInterval = 1u;
-        } else if (vsyncCfg == 0 && (SyncInterval == 0u || ru::engine::IsGameplaySimActive() || ru::engine::IsSimulationPaused() || ru::photomode::IsPhotoModeActive())) {
-            // Respect Frostbite's intentional SyncInterval=1 during loading screens so streaming threads
-            // are never starved, while guaranteeing SyncInterval=0 throughout active gameplay, native SP pause, Photo Mode, and menus.
+        } else if (vsyncCfg == 0) {
             if (!g_loggedPresentVsync.exchange(true, std::memory_order_relaxed)) {
                 ru::log::Info("Display: Enforcing VSync=0 (SyncInterval=0, gameRequested=%u) in IDXGISwapChain::Present.", SyncInterval);
             }
