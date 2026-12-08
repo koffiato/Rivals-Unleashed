@@ -190,7 +190,7 @@ ScreenEffectEntityNative* __fastcall Hook_ScreenEffect_Ctor(
         ret->m_rotationZ = 0.0f;
         ret->m_prevRotationZ = 0.0f;
         ret->m_prevDeltaTime = 1.0f / 30.0f;
-        s_screenEffectStates->GetOrCreate(ret) = ScreenEffectInterpState{};
+        *s_screenEffectStates->GetOrCreateShared(ret) = ScreenEffectInterpState{};
     }
     return ret;
 }
@@ -208,7 +208,7 @@ void __fastcall Hook_ScreenEffect_OnInit(ScreenEffectEntityNative* self, const E
 
 void __fastcall Hook_ScreenEffect_OnDeinit(ScreenEffectEntityNative* self, const EntityDeinitInfo& info) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
-    if (auto* st = s_screenEffectStates->Find(self)) {
+    if (auto st = s_screenEffectStates->FindShared(self)) {
         st->simInitialized = false;
         st->rotInitialized = false;
     }
@@ -219,10 +219,9 @@ void __fastcall Hook_ScreenEffect_OnDeinit(ScreenEffectEntityNative* self, const
 
 void* __fastcall Hook_ScreenEffect_Dtor(ScreenEffectEntityNative* self, uintptr_t flags) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
-    const ScreenEffectDtorFn orig = o_screenEffectDtor.load(std::memory_order_acquire);
-    void* ret = orig ? orig(self, flags) : nullptr;
     s_screenEffectStates->Erase(self);
-    return ret;
+    const ScreenEffectDtorFn orig = o_screenEffectDtor.load(std::memory_order_acquire);
+    return orig ? orig(self, flags) : nullptr;
 }
 
 void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
@@ -244,23 +243,23 @@ void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
     }
 
     const fb::LinearTransform& cameraTransform = activeCamera->getTransform();
-    auto& st = s_screenEffectStates->GetOrCreate(this);
+    auto st = s_screenEffectStates->GetOrCreateShared(this);
 
     if (info.updatePass == fb::UpdatePass_PostSim) {
         fb::Vec3 curVel{};
         if (vehicle->tryGetLinearVelocity(curVel)) {
             const fb::Vec3 curAcc = vehicle->accelerationWorldSpace();
-            if (!st.simInitialized) {
-                st.prevVehicleVel = curVel;
-                st.currentVehicleVel = curVel;
-                st.prevVehicleAccel = curAcc;
-                st.currentVehicleAccel = curAcc;
-                st.simInitialized = true;
+            if (!st->simInitialized) {
+                st->prevVehicleVel = curVel;
+                st->currentVehicleVel = curVel;
+                st->prevVehicleAccel = curAcc;
+                st->currentVehicleAccel = curAcc;
+                st->simInitialized = true;
             } else {
-                st.prevVehicleVel = st.currentVehicleVel;
-                st.currentVehicleVel = curVel;
-                st.prevVehicleAccel = st.currentVehicleAccel;
-                st.currentVehicleAccel = curAcc;
+                st->prevVehicleVel = st->currentVehicleVel;
+                st->currentVehicleVel = curVel;
+                st->prevVehicleAccel = st->currentVehicleAccel;
+                st->currentVehicleAccel = curAcc;
             }
         }
 
@@ -285,13 +284,13 @@ void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
         return;
     }
 
-    if (st.simInitialized) {
+    if (st->simInitialized) {
         const float t = fb::clamp(info.interpolationFactor, 0.0f, 1.0f);
 
-        const fb::Vec3 lerpVel = LerpVec3(st.prevVehicleVel, st.currentVehicleVel, t);
+        const fb::Vec3 lerpVel = LerpVec3(st->prevVehicleVel, st->currentVehicleVel, t);
         m_velocity = fb::invRotate(lerpVel, cameraTransform);
 
-        const fb::Vec3 lerpAccel = LerpVec3(st.prevVehicleAccel, st.currentVehicleAccel, t);
+        const fb::Vec3 lerpAccel = LerpVec3(st->prevVehicleAccel, st->currentVehicleAccel, t);
         m_acceleration = fb::invRotate(lerpAccel, cameraTransform);
     }
 
@@ -304,12 +303,12 @@ void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
         auto getRotationZ = reinterpret_cast<GetRotationZFn>(0x1402AEC20ULL);
         const float rotationZ = getRotationZ(&cameraTransform);
 
-        if (!st.rotInitialized) {
+        if (!st->rotInitialized) {
             m_rotationZ = rotationZ;
             m_prevRotationZ = rotationZ;
             m_prevDeltaTime = (info.deltaTime > 1e-5f) ? info.deltaTime : (1.0f / 30.0f);
             m_cameraAngularVelocityZ = 0.0f;
-            st.rotInitialized = true;
+            st->rotInitialized = true;
         } else {
             // Wrap heading delta into [-pi, pi] to prevent +/-180 deg discontinuity spikes,
             // and guard denominator against zero/negative dt to prevent NaN propagation.
@@ -408,7 +407,7 @@ std::atomic<TransformMulDtorFn>     o_transformMulDtor{nullptr};
 ru::NoDestruct<SafetyHookInline> s_transformMulWriteOutHook{};
 
 bool __fastcall IsTransformMulInstanceActive(const TransformMultiplierNative* self) {
-    const auto* st = s_transformMulStates->Find(self);
+    const auto st = s_transformMulStates->FindShared(self);
     return st != nullptr && st->optedIn && st->registeredInUpdater.load(std::memory_order_acquire);
 }
 
@@ -430,7 +429,7 @@ void __fastcall Hook_TransformMul_OnCreate(TransformMultiplierNative* self, cons
     if (*s_transformMulOnCreateHook) {
         s_transformMulOnCreateHook->call<void, TransformMultiplierNative*, const EntityCreationInfoStub&>(self, info);
     }
-    if (auto* prevSt = s_transformMulStates->Find(self)) {
+    if (auto prevSt = s_transformMulStates->FindShared(self)) {
         UnregisterTransformMulFromUpdater(self, *prevSt);
         s_transformMulStates->Erase(self);
     }
@@ -447,9 +446,9 @@ void __fastcall Hook_TransformMul_OnCreate(TransformMultiplierNative* self, cons
         ru::fb_patch::IsInterpolatedMultiplierData(self->m_data) || (transZBits == kLegacyFrostyOptInMagic);
 
     if (shouldOptIn) {
-        auto& st = s_transformMulStates->GetOrCreate(self);
-        st.ResetForCreate();
-        st.optedIn = true;
+        auto st = s_transformMulStates->GetOrCreateShared(self);
+        st->ResetForCreate();
+        st->optedIn = true;
 
         fb::LinearTransform ident(fb::LinearTransform::Identity);
         using CreateFieldOverrideFn = fb::PropertyWriterBase*(__fastcall*)(
@@ -457,7 +456,7 @@ void __fastcall Hook_TransformMul_OnCreate(TransformMultiplierNative* self, cons
         auto createFieldOverride = reinterpret_cast<CreateFieldOverrideFn>(0x14023FC00ULL);
         createFieldOverride(
             info.entityBus,
-            &st.interpolatedOut,
+            &st->interpolatedOut,
             self->m_data,
             kFieldHash_InterpolatedOut,
             0x1419F5640ULL,
@@ -471,7 +470,7 @@ void __fastcall Hook_TransformMul_OnInit(TransformMultiplierNative* self, const 
         s_transformMulOnInitHook->call<void, TransformMultiplierNative*, const EntityInitInfo&>(self, info);
     }
 
-    auto* st = s_transformMulStates->Find(self);
+    auto st = s_transformMulStates->FindShared(self);
     if (!st || !st->optedIn || !st->interpolatedOut.hasOutgoingConnections()) {
         return;
     }
@@ -503,7 +502,7 @@ void __fastcall Hook_TransformMul_OnInit(TransformMultiplierNative* self, const 
 
 void __fastcall Hook_TransformMul_OnDeinit(TransformMultiplierNative* self, const EntityDeinitInfo& info) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
-    if (auto* st = s_transformMulStates->Find(self)) {
+    if (auto st = s_transformMulStates->FindShared(self)) {
         UnregisterTransformMulFromUpdater(self, *st);
     }
     if (const TransformMulOnDeinitFn orig = o_transformMulOnDeinit.load(std::memory_order_acquire)) {
@@ -513,18 +512,18 @@ void __fastcall Hook_TransformMul_OnDeinit(TransformMultiplierNative* self, cons
 
 void* __fastcall Hook_TransformMul_Dtor(TransformMultiplierNative* self, uintptr_t flags) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
-    if (auto* st = s_transformMulStates->Find(self)) {
+    auto st = s_transformMulStates->FindShared(self);
+    if (st) {
         UnregisterTransformMulFromUpdater(self, *st);
     }
-    const TransformMulDtorFn orig = o_transformMulDtor.load(std::memory_order_acquire);
-    void* ret = orig ? orig(self, flags) : nullptr;
     s_transformMulStates->Erase(self);
-    return ret;
+    const TransformMulDtorFn orig = o_transformMulDtor.load(std::memory_order_acquire);
+    return orig ? orig(self, flags) : nullptr;
 }
 
 void __fastcall Hook_TransformMul_WriteOut(TransformMultiplierNative* self) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
-    auto* st = s_transformMulStates->Find(self);
+    auto st = s_transformMulStates->FindShared(self);
     if (!st || !st->optedIn) {
         // Fast path for the 99.9% of TransformMultiplierEntity instances that do not interpolate.
         if (*s_transformMulWriteOutHook) {
@@ -553,7 +552,7 @@ void __fastcall Hook_TransformMul_WriteOut(TransformMultiplierNative* self) {
 }
 
 void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
-    auto* st = s_transformMulStates->Find(this);
+    auto st = s_transformMulStates->FindShared(this);
     if (!st ||
         !st->optedIn ||
         !st->registeredInUpdater.load(std::memory_order_acquire) ||

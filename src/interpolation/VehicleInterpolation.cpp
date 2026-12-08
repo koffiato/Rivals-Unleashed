@@ -341,10 +341,9 @@ void* __fastcall hkDeletingDtor(
         extra.lastInterpFactor = -1.0f;
         extra.postPhysicsSeenSinceWrap = false;
     });
-    const DeletingDtorFn orig = g_origDeletingDtor.load(std::memory_order_acquire);
-    void* ret = (orig != nullptr) ? orig(self, flags) : nullptr;
     g_vehicleExtra->Erase(self);
-    return ret;
+    const DeletingDtorFn orig = g_origDeletingDtor.load(std::memory_order_acquire);
+    return (orig != nullptr) ? orig(self, flags) : nullptr;
 }
 
 template <size_t SubOffset>
@@ -359,10 +358,9 @@ void* __fastcall hkSubDeletingDtor(void* subSelf, uintptr_t flags) {
         extra.lastInterpFactor = -1.0f;
         extra.postPhysicsSeenSinceWrap = false;
     });
-    const DeletingDtorFn orig = g_origDeletingDtor.load(std::memory_order_acquire);
-    void* ret = (orig != nullptr) ? orig(primarySelf, flags) : nullptr;
     g_vehicleExtra->Erase(primarySelf);
-    return ret;
+    const DeletingDtorFn orig = g_origDeletingDtor.load(std::memory_order_acquire);
+    return (orig != nullptr) ? orig(primarySelf, flags) : nullptr;
 }
 
 void __fastcall hkOnPostPhysicsUpdateSync(
@@ -570,7 +568,42 @@ void ApplyVehicleInterpolation() {
         return;
     }
 
-    // 2. Hook ctor, onPostPhysicsUpdateSync, and onFrameInterpolationUpdate atomically.
+    // 2 & 3. Verify primary/MI vtable slots first, then atomically install ctor /
+    //        onPostPhysicsUpdateSync / onFrameInterpolationUpdate hooks AND primary/MI
+    //        onDeinit + deleting-dtor vtable patches in a single HookTransaction so any
+    //        failure rolls back cleanly (including the allocation-size expansion) instead
+    //        of leaking g_vehicleExtra SideTable entries.
+    //    slot[7] @ 0x1415404D8 = 0x140820280 (onDeinit)          -> reset hasValidHistory = false
+    //    slot[8] @ 0x1415404E0 = 0x14081AB40 (deletingDtor)      -> Erase(self) before o_dtor
+    //    sub70   @ 0x1415406C8 = 0x14081A840 (+0x70 MI dtor)     -> adjustor + Erase(primarySelf)
+    //    sub2F0  @ 0x1415406F0 = 0x14081A834 (+0x2F0 MI dtor)    -> adjustor + Erase(primarySelf)
+    constexpr uintptr_t kAddrVehicleSlotOnDeinit = 0x1415404D8ULL;
+    constexpr uintptr_t kAddrVehicleSlotDtor     = 0x1415404E0ULL;
+    constexpr uintptr_t kAddrVehicleSlotSub70    = 0x1415406C8ULL;
+    constexpr uintptr_t kAddrVehicleSlotSub2F0   = 0x1415406F0ULL;
+    constexpr uintptr_t kExpectedVehicleOnDeinit = 0x140820280ULL;
+    constexpr uintptr_t kExpectedVehicleDtor     = 0x14081AB40ULL;
+    constexpr uintptr_t kExpectedVehicleSub70    = 0x14081A840ULL;
+    constexpr uintptr_t kExpectedVehicleSub2F0   = 0x14081A834ULL;
+
+    if (!ru::mem::IsMemoryReadable(kAddrVehicleSlotOnDeinit, 2 * sizeof(uintptr_t)) ||
+        !ru::mem::IsMemoryReadable(kAddrVehicleSlotSub70, sizeof(uintptr_t)) ||
+        !ru::mem::IsMemoryReadable(kAddrVehicleSlotSub2F0, sizeof(uintptr_t)) ||
+        *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotOnDeinit) != kExpectedVehicleOnDeinit ||
+        *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotDtor) != kExpectedVehicleDtor ||
+        *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotSub70) != kExpectedVehicleSub70 ||
+        *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotSub2F0) != kExpectedVehicleSub2F0) {
+        ru::mem::PatchBytes(0x14081CD5A, kExpectedSize, sizeof(kExpectedSize));
+        ru::mem::PatchBytes(0x141FA9D82, kExpectedSize, sizeof(kExpectedSize));
+        ru::log::Error("VehicleInterpolation: ClientRaceVehicleComponent primary/MI vtable slots did not match expected values; rolled back.");
+        return;
+    }
+
+    void* origDeinit = reinterpret_cast<void*>(kExpectedVehicleOnDeinit);
+    void* origDtor   = reinterpret_cast<void*>(kExpectedVehicleDtor);
+    g_origOnDeinit.store(reinterpret_cast<OnDeinitFn>(origDeinit), std::memory_order_release);
+    g_origDeletingDtor.store(reinterpret_cast<DeletingDtorFn>(origDtor), std::memory_order_release);
+
     ru::hooks::HookTransaction tx;
     if (!tx.AddInlineVerified(
             g_ctorHook,
@@ -598,57 +631,22 @@ void ApplyVehicleInterpolation() {
             0,
             reinterpret_cast<void*>(&hkOnFrameInterpolationUpdate),
             "ClientRaceVehicleComponent::onFrameInterpolationUpdate",
-            true)) {
+            true) ||
+        !tx.AddVtablePatch(kAddrVehicleSlotOnDeinit, reinterpret_cast<void*>(&hkOnDeinit), &origDeinit, "ClientRaceVehicleComponent::onDeinit") ||
+        !tx.AddVtablePatch(kAddrVehicleSlotDtor, reinterpret_cast<void*>(&hkDeletingDtor), &origDtor, "ClientRaceVehicleComponent::dtor") ||
+        !tx.AddVtablePatch(kAddrVehicleSlotSub70, reinterpret_cast<void*>(&hkSubDeletingDtor<0x70>), nullptr, "ClientRaceVehicleComponent::sub70_dtor") ||
+        !tx.AddVtablePatch(kAddrVehicleSlotSub2F0, reinterpret_cast<void*>(&hkSubDeletingDtor<0x2F0>), nullptr, "ClientRaceVehicleComponent::sub2F0_dtor")) {
+        tx.Rollback();
+        g_origOnDeinit.store(nullptr, std::memory_order_release);
+        g_origDeletingDtor.store(nullptr, std::memory_order_release);
         ru::mem::PatchBytes(0x14081CD5A, kExpectedSize, sizeof(kExpectedSize));
         ru::mem::PatchBytes(0x141FA9D82, kExpectedSize, sizeof(kExpectedSize));
-        ru::log::Error("VehicleInterpolation: one or more ClientRaceVehicleComponent hooks failed; rolled back.");
+        ru::log::Error("VehicleInterpolation: one or more ClientRaceVehicleComponent hooks/vtable patches failed; rolled back.");
         return;
     }
     tx.Commit();
-
-    // 3. Patch ClientRaceVehicleComponent primary vtable (0x1415404A0) and secondary MI deleting-dtor thunks:
-    //    slot[7] @ 0x1415404D8 = 0x140820280 (onDeinit)          -> reset hasValidHistory = false
-    //    slot[8] @ 0x1415404E0 = 0x14081AB40 (deletingDtor)      -> Erase(self) after o_dtor returns
-    //    sub70   @ 0x1415406C8 = 0x14081A840 (+0x70 MI dtor)     -> adjustor + Erase(primarySelf)
-    //    sub2F0  @ 0x1415406F0 = 0x14081A834 (+0x2F0 MI dtor)    -> adjustor + Erase(primarySelf)
-    constexpr uintptr_t kAddrVehicleSlotOnDeinit = 0x1415404D8ULL;
-    constexpr uintptr_t kAddrVehicleSlotDtor     = 0x1415404E0ULL;
-    constexpr uintptr_t kAddrVehicleSlotSub70    = 0x1415406C8ULL;
-    constexpr uintptr_t kAddrVehicleSlotSub2F0   = 0x1415406F0ULL;
-    constexpr uintptr_t kExpectedVehicleOnDeinit = 0x140820280ULL;
-    constexpr uintptr_t kExpectedVehicleDtor     = 0x14081AB40ULL;
-    constexpr uintptr_t kExpectedVehicleSub70    = 0x14081A840ULL;
-    constexpr uintptr_t kExpectedVehicleSub2F0   = 0x14081A834ULL;
-
-    if (ru::mem::IsMemoryReadable(kAddrVehicleSlotOnDeinit, 2 * sizeof(uintptr_t)) &&
-        ru::mem::IsMemoryReadable(kAddrVehicleSlotSub70, sizeof(uintptr_t)) &&
-        ru::mem::IsMemoryReadable(kAddrVehicleSlotSub2F0, sizeof(uintptr_t)) &&
-        *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotOnDeinit) == kExpectedVehicleOnDeinit &&
-        *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotDtor) == kExpectedVehicleDtor &&
-        *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotSub70) == kExpectedVehicleSub70 &&
-        *reinterpret_cast<const uintptr_t*>(kAddrVehicleSlotSub2F0) == kExpectedVehicleSub2F0) {
-        void* origDeinit = reinterpret_cast<void*>(kExpectedVehicleOnDeinit);
-        void* origDtor   = reinterpret_cast<void*>(kExpectedVehicleDtor);
-        g_origOnDeinit.store(reinterpret_cast<OnDeinitFn>(origDeinit), std::memory_order_release);
-        g_origDeletingDtor.store(reinterpret_cast<DeletingDtorFn>(origDtor), std::memory_order_release);
-
-        ru::hooks::HookTransaction vtTx;
-        if (!vtTx.AddVtablePatch(kAddrVehicleSlotOnDeinit, reinterpret_cast<void*>(&hkOnDeinit), &origDeinit, "ClientRaceVehicleComponent::onDeinit") ||
-            !vtTx.AddVtablePatch(kAddrVehicleSlotDtor, reinterpret_cast<void*>(&hkDeletingDtor), &origDtor, "ClientRaceVehicleComponent::dtor") ||
-            !vtTx.AddVtablePatch(kAddrVehicleSlotSub70, reinterpret_cast<void*>(&hkSubDeletingDtor<0x70>), nullptr, "ClientRaceVehicleComponent::sub70_dtor") ||
-            !vtTx.AddVtablePatch(kAddrVehicleSlotSub2F0, reinterpret_cast<void*>(&hkSubDeletingDtor<0x2F0>), nullptr, "ClientRaceVehicleComponent::sub2F0_dtor")) {
-            vtTx.Rollback();
-            g_origOnDeinit.store(nullptr, std::memory_order_release);
-            g_origDeletingDtor.store(nullptr, std::memory_order_release);
-            ru::log::Warn("VehicleInterpolation: partial vtable slot patch failure; rolled back slots.");
-        } else {
-            vtTx.Commit();
-            g_origOnDeinit.store(reinterpret_cast<OnDeinitFn>(origDeinit), std::memory_order_release);
-            g_origDeletingDtor.store(reinterpret_cast<DeletingDtorFn>(origDtor), std::memory_order_release);
-        }
-    } else {
-        ru::log::Warn("VehicleInterpolation: ClientRaceVehicleComponent primary/MI vtable slots did not match expected values.");
-    }
+    g_origOnDeinit.store(reinterpret_cast<OnDeinitFn>(origDeinit), std::memory_order_release);
+    g_origDeletingDtor.store(reinterpret_cast<DeletingDtorFn>(origDtor), std::memory_order_release);
 
     // 4. Redirect ClientRaceVehicleComponentPrediction::worldTransform (0x141542188: 0x14082A0E0 -> 0x1402EC1B0
     //    ClientChassisComponentPrediction::worldTransform).

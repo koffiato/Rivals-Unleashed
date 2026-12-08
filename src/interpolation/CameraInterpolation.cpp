@@ -446,12 +446,11 @@ CinebotCameraNative* __fastcall Hook_CinebotCamera_Ctor(
 }
 
 void* __fastcall Hook_CinebotCamera_Dtor(CinebotCameraNative* self, uintptr_t flags) {
-    const DtorFn orig = o_dtor.load(std::memory_order_acquire);
-    void* ret = orig ? orig(self, flags) : nullptr;
     if (self) {
         s_cameraStates->Erase(self);
     }
-    return ret;
+    const DtorFn orig = o_dtor.load(std::memory_order_acquire);
+    return orig ? orig(self, flags) : nullptr;
 }
 
 void __fastcall Hook_CinebotCamera_OnActivate(CinebotCameraNative* self) {

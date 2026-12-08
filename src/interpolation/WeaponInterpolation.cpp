@@ -96,7 +96,7 @@ void __fastcall Hook_Weapon_FrameInterpolationUpdate(
         return;
     }
 
-    if (auto* st = s_weaponStates->Find(self)) {
+    if (auto st = s_weaponStates->FindShared(self)) {
         if (st->interpolatedTransform.hasOutgoingConnections()) {
             ApplyWeaponStateInterpolation(*st, info.interpolationFactor);
         }
@@ -104,7 +104,7 @@ void __fastcall Hook_Weapon_FrameInterpolationUpdate(
 }
 
 void __fastcall Hook_Weapon_OnDeinit(ClientVehicleWeaponEntityNative* self, const EntityDeinitInfo& info) {
-    if (auto* st = s_weaponStates->Find(self)) {
+    if (auto st = s_weaponStates->FindShared(self)) {
         st->hasValidHistory = false;
         st->interpolatedTransform = {};
     }
@@ -114,9 +114,10 @@ void __fastcall Hook_Weapon_OnDeinit(ClientVehicleWeaponEntityNative* self, cons
 }
 
 void* __fastcall Hook_Weapon_Dtor(ClientVehicleWeaponEntityNative* self, uintptr_t flags) {
-    void* ret = o_weaponDtor ? o_weaponDtor(self, flags) : nullptr;
+    auto st = s_weaponStates->FindShared(self);
+    (void)st;
     s_weaponStates->Erase(self);
-    return ret;
+    return o_weaponDtor ? o_weaponDtor(self, flags) : nullptr;
 }
 
 template <size_t SubOffset>
@@ -126,9 +127,10 @@ void* __fastcall Hook_Weapon_SubDtor(void* subSelf, uintptr_t flags) {
     }
     auto* primarySelf = reinterpret_cast<ClientVehicleWeaponEntityNative*>(
         reinterpret_cast<uintptr_t>(subSelf) - SubOffset);
-    void* ret = o_weaponDtor ? o_weaponDtor(primarySelf, flags) : nullptr;
+    auto st = s_weaponStates->FindShared(primarySelf);
+    (void)st;
     s_weaponStates->Erase(primarySelf);
-    return ret;
+    return o_weaponDtor ? o_weaponDtor(primarySelf, flags) : nullptr;
 }
 
 bool VerifyPdataBoundsContaining(uintptr_t addr, uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
@@ -225,8 +227,8 @@ void ApplyWeaponInterpolation() {
 
                 ru::fb_patch::NotifyEntityBus(params->base.entityBus, params->data);
 
-                auto& st = s_weaponStates->GetOrCreate(entity);
-                st = WeaponInterpState{};
+                auto st = s_weaponStates->GetOrCreateShared(entity);
+                *st = WeaponInterpState{};
 
                 fb::LinearTransform ident(fb::LinearTransform::Identity);
                 using CreateFieldOverrideFn = fb::PropertyWriterBase*(__fastcall*)(
@@ -234,7 +236,7 @@ void ApplyWeaponInterpolation() {
                 auto createFieldOverride = reinterpret_cast<CreateFieldOverrideFn>(0x14023FC00ULL);
                 createFieldOverride(
                     params->base.entityBus,
-                    &st.interpolatedTransform,
+                    &st->interpolatedTransform,
                     params->data,
                     kFieldHash_InterpolatedTransform,
                     0x1419F5640ULL,
@@ -256,7 +258,7 @@ void ApplyWeaponInterpolation() {
                     return;
                 }
 
-                auto* st = s_weaponStates->Find(self);
+                auto st = s_weaponStates->FindShared(self);
                 if (!st || !st->interpolatedTransform.hasOutgoingConnections()) {
                     return;
                 }
