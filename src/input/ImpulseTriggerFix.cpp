@@ -87,6 +87,10 @@ constexpr uintptr_t kAddrVehicleContinuousRumble = 0x1407C7D70ULL;
 constexpr uintptr_t kAddrWindowFocusRumbleFlag   = 0x1419FBB21ULL;
 constexpr uintptr_t kAddrPadRumbleSingletonPtr   = 0x141D037E8ULL;
 constexpr uintptr_t kAddrLocalPlayerVehiclePtr   = 0x141D89B58ULL;
+constexpr uintptr_t kAddrCachedClientSettingsPtr = 0x141A4A8D0ULL; // ClientSettings* (+0x84 = PCGamepadDeadZoneCenter)
+constexpr uintptr_t kAddrProfileOptionsMgrPtr    = 0x141D043A8ULL; // ProfileOptionsManager* (+0xD0 = GstInput)
+constexpr uintptr_t kAddrProfileOptionGetFloat   = 0x1402A15B0ULL; // ProfileOptionsCategory::getFloat
+constexpr uintptr_t kAddrProfileOptionGetFloatEnd = 0x1402A166CULL;
 
 // Expected unpacked prologues for safety verification prior to hooking.
 constexpr uint8_t kSigXInputPadUpdateRumble[7] = {
@@ -99,6 +103,10 @@ constexpr uint8_t kSigVehicleContinuousRumble[11] = {
 };
 constexpr uint8_t kSigXInputSetStateThunk[6] = {
     0xFF, 0x25, 0x60, 0xF1, 0x69, 0x00              // jmp qword ptr [0x1413AB148]
+};
+constexpr uint8_t kSigProfileOptionGetFloat[16] = {
+    0x40, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x48, 0xC7,
+    0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
 };
 
 constexpr uint32_t kMaxXInputUsers = 4;
@@ -127,6 +135,7 @@ using PfnRoGetActivationFactory = HRESULT(WINAPI*)(
     void** factory);
 
 using PfnXInputSetState = DWORD(WINAPI*)(DWORD dwUserIndex, XInputVibration* pVibration);
+using PfnProfileOptionGetFloat = float(__fastcall*)(void* catMap, const char* key, float fallback);
 using PfnXInputPadUpdateRumble = DWORD(__fastcall*)(void* self);
 using PfnVehicleContinuousRumble = void(__fastcall*)(
     void* vehicleEntity,
@@ -179,6 +188,7 @@ SRWLOCK g_vibCacheLock = SRWLOCK_INIT;
 PadVibrationCache g_vibCache[kMaxXInputUsers]{};
 std::atomic<bool> g_pauseXInputSilenced[kMaxXInputUsers]{};
 std::atomic<bool> g_pauseTelemetryCleared{false};
+std::atomic<bool> g_profileGetFloatVerified{false};
 
 // Immortal, heap-free COM/WinRT event handler for GamepadAdded / GamepadRemoved
 // so hot-plugging controllers invalidates g_cachedGamepads without per-frame
@@ -446,16 +456,69 @@ bool ReadXInputPadFieldsSeh(const void* xinputPad, RawXInputPadFields* out) noex
     }
 }
 
+// Polls Frostbite's live PC stick center deadzone from the exact same sources
+// used by Pad::applyStickDeadzone (0x14033ABB0 -> 0x14033AD50):
+//   1. ClientSettings::PCGamepadDeadZoneCenter ([0x141A4A8D0] + 0x84, default 0.22f)
+//   2. ProfileOptionsCategory("GstInput")::getFloat([0x141D043A8] + 0xD0, "DeadzoneCenter", fallback)
+float ReadGameStickDeadzoneCenterSeh() noexcept {
+    constexpr float kDefaultDeadzoneCenter = 0.22f; // ClientSettings::ctor (0x1412E23C0)
+    float dz = kDefaultDeadzoneCenter;
+    __try {
+        const auto* clientSettings = *reinterpret_cast<const uint8_t* const*>(kAddrCachedClientSettingsPtr);
+        if (clientSettings != nullptr) {
+            const float csDz = *reinterpret_cast<const float*>(clientSettings + 0x84);
+            if (std::isfinite(csDz)) {
+                dz = Clamp01(csDz);
+            }
+        }
+        if (g_profileGetFloatVerified.load(std::memory_order_acquire)) {
+            const auto* profileMgr = *reinterpret_cast<const uint8_t* const*>(kAddrProfileOptionsMgrPtr);
+            if (profileMgr != nullptr) {
+                const auto getFloat = reinterpret_cast<PfnProfileOptionGetFloat>(kAddrProfileOptionGetFloat);
+                const float profDz = getFloat(
+                    const_cast<uint8_t*>(profileMgr + 0xD0), // Category 2 = GstInput (0x10 + 2*0x60)
+                    "DeadzoneCenter",
+                    dz);
+                if (std::isfinite(profDz)) {
+                    dz = Clamp01(profDz);
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return kDefaultDeadzoneCenter;
+    }
+    return dz;
+}
+
+float NormalizeXInputAxis(int16_t raw) noexcept {
+    // Matches Frostbite XInputPad stick normalization (0x1403451F0..0x1403452B0).
+    const float v = static_cast<float>(raw);
+    return (v >= 0.0f) ? (v * (1.0f / 32767.0f)) : (v * (1.0f / 32768.0f));
+}
+
 bool HasGamepadInputActivity(const RawXInputPadFields& pad) noexcept {
-    constexpr int32_t kStickWakeDeadzone   = 8689; // XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE (~26.5%)
-    constexpr uint8_t kTriggerWakeDeadzone = 30;   // XINPUT_GAMEPAD_TRIGGER_THRESHOLD
-    return (pad.buttons != 0u) ||
-           (pad.leftTriggerByte >= kTriggerWakeDeadzone) ||
-           (pad.rightTriggerByte >= kTriggerWakeDeadzone) ||
-           (std::abs(static_cast<int32_t>(pad.thumbLX)) >= kStickWakeDeadzone) ||
-           (std::abs(static_cast<int32_t>(pad.thumbLY)) >= kStickWakeDeadzone) ||
-           (std::abs(static_cast<int32_t>(pad.thumbRX)) >= kStickWakeDeadzone) ||
-           (std::abs(static_cast<int32_t>(pad.thumbRY)) >= kStickWakeDeadzone);
+    constexpr uint8_t kTriggerWakeDeadzone = 30; // XINPUT_GAMEPAD_TRIGGER_THRESHOLD
+    if (pad.buttons != 0u ||
+        pad.leftTriggerByte >= kTriggerWakeDeadzone ||
+        pad.rightTriggerByte >= kTriggerWakeDeadzone) {
+        return true;
+    }
+
+    // Match Frostbite's radial center deadzone test (0x14033ABB0 -> 0x14033AD50):
+    //   sqrt(x*x + y*y) > deadzoneCenter && deadzoneCenter < 1.0f
+    const float dz = ReadGameStickDeadzoneCenterSeh();
+    if (!(dz < 1.0f)) {
+        return false;
+    }
+    const float dzSq = dz * dz;
+    const float lx   = NormalizeXInputAxis(pad.thumbLX);
+    const float ly   = NormalizeXInputAxis(pad.thumbLY);
+    if ((lx * lx + ly * ly) > dzSq) {
+        return true;
+    }
+    const float rx = NormalizeXInputAxis(pad.thumbRX);
+    const float ry = NormalizeXInputAxis(pad.thumbRY);
+    return (rx * rx + ry * ry) > dzSq;
 }
 
 void SyncXInputPadInternalStateSeh(
@@ -1308,6 +1371,19 @@ void InstallImpulseTriggerSupport(bool enableImpulseTriggers) {
         g_installed.store(false, std::memory_order_release);
         return;
     }
+
+    const bool profileGetFloatOk =
+        VerifyPdataBounds(
+            kAddrProfileOptionGetFloat,
+            kAddrProfileOptionGetFloatEnd,
+            false,
+            "ProfileOptionsCategory::getFloat") &&
+        VerifyBytesMatch(
+            kAddrProfileOptionGetFloat,
+            kSigProfileOptionGetFloat,
+            sizeof(kSigProfileOptionGetFloat),
+            "ProfileOptionsCategory::getFloat");
+    g_profileGetFloatVerified.store(profileGetFloatOk, std::memory_order_release);
 
     void* origXInputPtr = nullptr;
     if (ru::mem::IsMemoryReadable(kAddrXInputSetStateIatSlot, sizeof(void*))) {
