@@ -6,6 +6,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "display/AntiLag2.h"
 #include "frostbite/BlueprintPatcher.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1473,6 +1474,18 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     void* fpsIface = CreateSelectorListInterfaceData(
         templateListIface, 0x0A000000U, "ID_RU_LIMIT_FPS", "ID_RU_LIMIT_FPS_HELP");
 
+    void* antiLag2Ref   = nullptr;
+    void* antiLag2Iface = nullptr;
+    if (ru::display::IsAntiLag2Available()) {
+        antiLag2Ref   = CloneWidgetRef(rowShadowLevel, "ru_antilag2");
+        antiLag2Iface = CreateSelectorListInterfaceData(
+            templateListIface, 0x0A000000U, "ID_RU_ANTILAG2", "ID_RU_ANTILAG2_HELP");
+        if (!antiLag2Ref || !antiLag2Iface) {
+            antiLag2Ref   = nullptr;
+            antiLag2Iface = nullptr;
+        }
+    }
+
     uintptr_t origSliderBp = 0;
     (void)SafeReadPtr(reinterpret_cast<uintptr_t>(rowGamma) + 0x18, origSliderBp);
     void* clonedSliderBp = BuildResolutionScaleSliderBlueprint(reinterpret_cast<const void*>(origSliderBp));
@@ -1504,6 +1517,7 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::WindowMode)]     = windowModeIface;
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::VSync)]          = vsyncIface;
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::LimitFps)]       = fpsIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::AntiLag2)]       = antiLag2Iface;
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::GraphicsPreset)] = presetIface;
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::AntiAliasing)]   = aaIface;
     ReleaseSRWLockExclusive(&g_uiLock);
@@ -1513,6 +1527,10 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
 
     std::vector<void*> addedElemRefs{vsyncRef, fpsRef, resScaleRef, presetRef, aaRef};
     std::vector<void*> addedComps{windowModeIface, vsyncIface, fpsIface, resScaleIface, presetIface, aaIface};
+    if (antiLag2Ref && antiLag2Iface) {
+        addedElemRefs.push_back(antiLag2Ref);
+        addedComps.push_back(antiLag2Iface);
+    }
 
     std::vector<fb::PropertyConnection> newProps;
     newProps.reserve(propCount + 56);
@@ -1595,9 +1613,13 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     for (auto [rowRef, listIface] : {
              std::pair{vsyncRef, vsyncIface},
              std::pair{fpsRef, fpsIface},
+             std::pair{antiLag2Ref, antiLag2Iface},
              std::pair{presetRef, presetIface},
              std::pair{aaRef, aaIface},
          }) {
+        if (!rowRef || !listIface) {
+            continue;
+        }
         wireNewRowScrollOffset(rowRef);
         wireSelectorModifiedEvents(listIface);
         nonMenuLinks.push_back(fb::LinkConnection{
@@ -1716,13 +1738,14 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     fb::DataContainer* rowUndergrowthQuality = buildUnlockedQualityRow(
         "ru_undergrowth_quality", "ID_RU_UNDERGROWTH_QUALITY", "ID_RU_UNDERGROWTH_QUALITY_HELP", undergrowthOpt);
 
-    // Exact 19-row PC-first layout (with Graphics Preset at top of the Graphics Quality block)
+    // Ordered PC-first layout (AMD Anti-Lag 2 row is inserted only when detected on this system)
     fb::DataContainer* const desiredRows[] = {
         rowScreenRes,                                        // 1. Screen Resolution
         rowFullScreen,                                       // 2. Window Mode
         static_cast<fb::DataContainer*>(vsyncRef),           // 3. VSync
         static_cast<fb::DataContainer*>(fpsRef),             // 4. Limit FPS
-        static_cast<fb::DataContainer*>(resScaleRef),        // 5. Resolution Scale
+        static_cast<fb::DataContainer*>(antiLag2Ref),        // 5. AMD Anti-Lag 2 (optional, detected-only)
+        static_cast<fb::DataContainer*>(resScaleRef),        // 6. Resolution Scale
         rowGamma,                                            // 6. Gamma Correction
         static_cast<fb::DataContainer*>(presetRef),          // 7. Graphics Preset
         static_cast<fb::DataContainer*>(aaRef),              // 8. Anti-Aliasing

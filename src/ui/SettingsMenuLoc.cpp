@@ -182,6 +182,10 @@ constexpr LocEntry kCustomStrings[] = {
      "Limits the maximum frame rate to match your display, keep frame pacing consistent, or run uncapped."},
     {"ID_RU_FPS_UNLIMITED", "Unlimited"},
 
+    {"ID_RU_ANTILAG2", "AMD Anti-Lag 2"},
+    {"ID_RU_ANTILAG2_HELP",
+     "Uses AMD Radeon Anti-Lag 2 to reduce input latency and pace the frame rate limit directly in the driver."},
+
     {"ID_RU_RESOLUTION_SCALE", "Resolution Scale"},
     {"ID_RU_RESOLUTION_SCALE_HELP",
      "Scales internal 3D rendering resolution from 50% to 150% while keeping menus and HUD elements sharp."},

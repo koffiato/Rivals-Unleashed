@@ -665,6 +665,7 @@ struct StagedDisplayState {
     int configVsync = -1;
     int maxFps = -1;
     int fpsIndex = 0;
+    bool antiLag2 = true;
     int resolutionScale = 100;
     AntiAliasingMode antiAliasing = AntiAliasingMode::SMAA;
     int aaIndex = 2;
@@ -878,6 +879,10 @@ bool TryFindCustomSelectorKindSeh(const void* ifaceEntity, CustomSelectorKind& o
     }
     if (std::strcmp(sid, "ID_RU_LIMIT_FPS") == 0) {
         outKind = CustomSelectorKind::LimitFps;
+        return true;
+    }
+    if (std::strcmp(sid, "ID_RU_ANTILAG2") == 0) {
+        outKind = CustomSelectorKind::AntiLag2;
         return true;
     }
     if (std::strcmp(sid, "ID_RU_ANTIALIASING") == 0) {
@@ -1391,6 +1396,7 @@ void RefreshAllDisplayCustomWidgets() noexcept {
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::WindowMode);
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::VSync);
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::LimitFps);
+    RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::AntiLag2);
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::GraphicsPreset);
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::AntiAliasing);
 
@@ -1419,6 +1425,7 @@ void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApp
     cfg.windowMode = state.windowMode;
     cfg.vsync = targetVsync;
     cfg.maxFps = state.maxFps;
+    cfg.antiLag2 = state.antiLag2;
     cfg.resolutionScale = ClampResolutionScaleStep(state.resolutionScale);
     cfg.antiAliasing = state.antiAliasing;
     cfg.hbaoFull = state.hbaoFull;
@@ -1489,6 +1496,10 @@ int GetCustomSelectorIndexAndCount(CustomSelectorKind kind, int& outCount) noexc
     case CustomSelectorKind::LimitFps:
         outCount = static_cast<int>(g_fpsChoiceCount);
         curIdx = (outCount > 0) ? std::clamp(g_stagedDisplay.fpsIndex, 0, outCount - 1) : 0;
+        break;
+    case CustomSelectorKind::AntiLag2:
+        outCount = 2;
+        curIdx = g_stagedDisplay.antiLag2 ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
         break;
     case CustomSelectorKind::AntiAliasing:
         outCount = static_cast<int>(g_aaChoiceCount);
@@ -1613,6 +1624,12 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         }
         break;
     }
+    case CustomSelectorKind::AntiLag2: {
+        const int cur = g_stagedDisplay.antiLag2 ? 0 : 1;
+        const int nxt = std::clamp(cur + delta, 0, 1);
+        g_stagedDisplay.antiLag2 = (nxt == 0);
+        break;
+    }
     case CustomSelectorKind::AntiAliasing: {
         if (g_aaChoiceCount > 0) {
             const int maxIdx = static_cast<int>(g_aaChoiceCount) - 1;
@@ -1647,6 +1664,7 @@ const char* FormatCustomSelectorValue(CustomSelectorKind kind) noexcept {
     case CustomSelectorKind::PhotoModeEnable:
     case CustomSelectorKind::PhotoModeCropToGuide:
     case CustomSelectorKind::VSync:
+    case CustomSelectorKind::AntiLag2:
         LocalizeSidToBuffer(
             idx == 0 ? "ID_MENU_CONTENT_SETTINGS_ON" : "ID_MENU_CONTENT_SETTINGS_OFF",
             outBuf,
@@ -2299,6 +2317,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             g_stagedDisplay.windowMode = shipped.windowMode; // Borderless
             g_stagedDisplay.vsyncOn = defaultVsync;
             g_stagedDisplay.configVsync = shipped.vsync;
+            g_stagedDisplay.antiLag2 = shipped.antiLag2;
             g_stagedDisplay.resolutionScale = defaultScale;
             g_stagedDisplay.hbaoFull = shipped.hbaoFull;
             RebuildDisplayChoiceTablesLocked(shipped.maxFps, shipped.antiAliasing, refreshHz);
@@ -2623,6 +2642,7 @@ void SyncStagedStateFromLiveConfig() noexcept {
     g_stagedDisplay.windowMode = cfg.windowMode;
     g_stagedDisplay.vsyncOn = liveVsync;
     g_stagedDisplay.configVsync = cfg.vsync;
+    g_stagedDisplay.antiLag2 = cfg.antiLag2;
     g_stagedDisplay.resolutionScale = clampedScale;
     g_stagedDisplay.hbaoFull = cfg.hbaoFull;
     RebuildDisplayChoiceTablesLocked(cfg.maxFps, cfg.antiAliasing, refreshHz);
