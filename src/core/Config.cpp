@@ -208,6 +208,33 @@ int ParseMasterVolume(std::string_view raw, int fallback) {
     return std::clamp(static_cast<int>(parsed), 0, 100);
 }
 
+int ParseStickDeadzone(std::string_view raw, int fallback) {
+    std::string v = Unquote(raw);
+    if (!v.empty() && v.back() == '%') {
+        v = Trim(std::string_view(v).substr(0, v.size() - 1));
+    }
+    if (v.empty()) {
+        return fallback;
+    }
+    if (v.find('.') != std::string::npos) {
+        char* endPtr = nullptr;
+        const double d = std::strtod(v.c_str(), &endPtr);
+        if (endPtr != v.c_str() && *endPtr == '\0' && std::isfinite(d) && d >= 0.0) {
+            const int pct = (d <= 1.0)
+                                ? static_cast<int>(std::lround(d * 100.0))
+                                : static_cast<int>(std::lround(d));
+            return std::clamp(pct, 0, 50);
+        }
+        return fallback;
+    }
+    char* endPtr = nullptr;
+    const long parsed = std::strtol(v.c_str(), &endPtr, 10);
+    if (endPtr == v.c_str() || *endPtr != '\0') {
+        return fallback;
+    }
+    return std::clamp(static_cast<int>(parsed), 0, 50);
+}
+
 int ParseResolutionScale(std::string_view raw, int fallback) {
     std::string v = Unquote(raw);
     if (!v.empty() && v.back() == '%') {
@@ -318,6 +345,7 @@ Config SanitizeConfig(Config cfg) noexcept {
 
     cfg.resolutionScale = std::clamp(cfg.resolutionScale, 50, 150);
     cfg.masterVolume = std::clamp(cfg.masterVolume, 0, 100);
+    cfg.stickDeadzone = std::clamp(cfg.stickDeadzone, 0, 50);
 
     const int spk = static_cast<int>(cfg.speakers);
     if (spk < static_cast<int>(AudioSpeakersMode::Stereo) ||
@@ -694,6 +722,10 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.enableImpulseTriggers = ParseBool(val, loaded.enableImpulseTriggers);
                 continue;
             }
+            if (key == "stickdeadzone" || key == "deadzone") {
+                loaded.stickDeadzone = ParseStickDeadzone(val, loaded.stickDeadzone);
+                continue;
+            }
         }
 
         if (section == "gameplay" || section.empty()) {
@@ -824,6 +856,7 @@ bool Config::Save() {
     const std::string valMasterVolume    = std::to_string(snap.masterVolume);
     const std::string valSpeakers        = FormatAudioSpeakersValue(snap.speakers);
     const std::string valImpulseTriggers         = FormatBoolValue(snap.enableImpulseTriggers);
+    const std::string valStickDeadzone           = std::to_string(snap.stickDeadzone);
     const std::string valSkipIntro               = FormatBoolValue(snap.skipIntro);
     const std::string valSinglePlayerPause       = FormatBoolValue(snap.singlePlayerPause);
     const std::string valEnableDiscordRP         = FormatBoolValue(snap.enableDiscordRichPresence);
@@ -902,6 +935,7 @@ bool Config::Save() {
     bool updatedMasterVolume    = false;
     bool updatedSpeakers        = false;
     bool updatedImpulseTriggers        = false;
+    bool updatedStickDeadzone          = false;
     bool updatedSkipIntro              = false;
     bool updatedSinglePlayerPause      = false;
     bool updatedEnableDiscordRP        = false;
@@ -963,6 +997,10 @@ bool Config::Save() {
                            (key == "enableimpulsetriggers" || key == "impulsetriggers")) {
                     line = ReplaceKeyLineValue(line, "EnableImpulseTriggers", valImpulseTriggers);
                     updatedImpulseTriggers = true;
+                } else if ((section == "displayandinput" || section.empty()) &&
+                           (key == "stickdeadzone" || key == "deadzone")) {
+                    line = ReplaceKeyLineValue(line, "StickDeadzone", valStickDeadzone);
+                    updatedStickDeadzone = true;
                 } else if ((section == "audio" || section.empty()) &&
                            (key == "mastervolume" || key == "volume")) {
                     line = ReplaceKeyLineValue(line, "MasterVolume", valMasterVolume);
@@ -1108,6 +1146,9 @@ bool Config::Save() {
     }
     if (!updatedImpulseTriggers) {
         insertUnderSection("DisplayAndInput", "displayandinput", "EnableImpulseTriggers = " + valImpulseTriggers);
+    }
+    if (!updatedStickDeadzone) {
+        insertUnderSection("DisplayAndInput", "displayandinput", "StickDeadzone = " + valStickDeadzone);
     }
     if (!updatedSkipIntro) {
         insertUnderSection("Gameplay", "gameplay", "SkipIntro = " + valSkipIntro);
