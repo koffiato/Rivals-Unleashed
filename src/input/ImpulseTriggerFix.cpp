@@ -6,6 +6,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "display/DisplayAndInputFix.h"
 
 #include <windows.h>
 #pragma warning(push, 0)
@@ -389,8 +390,13 @@ RawPadRumbleState ReadGlobalRumbleStateSeh() noexcept {
 
 struct RawXInputPadFields {
     uint32_t connectedSlotPlusOne;
+    WORD buttons;
     uint8_t leftTriggerByte;
     uint8_t rightTriggerByte;
+    int16_t thumbLX;
+    int16_t thumbLY;
+    int16_t thumbRX;
+    int16_t thumbRY;
     uint8_t deviceRumbleEnabled;
     WORD leftMotorWord;
     WORD rightMotorWord;
@@ -399,10 +405,15 @@ struct RawXInputPadFields {
     bool valid;
 };
 
-// Verified XInputPad layout (0x14034A5E0..0x14034A66D & 0x14034D260):
+// Verified XInputPad layout (0x14034A510, 0x14034A5E0..0x14034A66D & 0x14034D260):
 //   +0x0C: uint32_t m_connectedSlotPlusOne (0 = disconnected, 1..4 = userIndex + 1)
+//   +0x14: WORD     m_wButtons
 //   +0x16: uint8_t  m_bLeftTrigger  (0..255)
 //   +0x17: uint8_t  m_bRightTrigger (0..255)
+//   +0x18: int16_t  m_sThumbLX
+//   +0x1A: int16_t  m_sThumbLY
+//   +0x1C: int16_t  m_sThumbRX
+//   +0x1E: int16_t  m_sThumbRY
 //   +0x34: float    m_leftLowMotor  ([0..1])
 //   +0x38: float    m_rightHighMotor([0..1])
 //   +0x40: bool     m_rumbleEnabled
@@ -415,10 +426,15 @@ bool ReadXInputPadFieldsSeh(const void* xinputPad, RawXInputPadFields* out) noex
     __try {
         const auto* bytes = static_cast<const uint8_t*>(xinputPad);
         out->connectedSlotPlusOne = *reinterpret_cast<const uint32_t*>(bytes + 0x0C);
+        out->buttons              = *reinterpret_cast<const WORD*>(bytes + 0x14);
         out->leftTriggerByte      = bytes[0x16];
         out->rightTriggerByte     = bytes[0x17];
+        out->thumbLX              = *reinterpret_cast<const int16_t*>(bytes + 0x18);
+        out->thumbLY              = *reinterpret_cast<const int16_t*>(bytes + 0x1A);
+        out->thumbRX              = *reinterpret_cast<const int16_t*>(bytes + 0x1C);
+        out->thumbRY              = *reinterpret_cast<const int16_t*>(bytes + 0x1E);
         out->leftLowMotor         = *reinterpret_cast<const float*>(bytes + 0x34);
-        out->rightHighMotor        = *reinterpret_cast<const float*>(bytes + 0x38);
+        out->rightHighMotor       = *reinterpret_cast<const float*>(bytes + 0x38);
         out->deviceRumbleEnabled  = bytes[0x40];
         out->leftMotorWord        = *reinterpret_cast<const WORD*>(bytes + 0x42);
         out->rightMotorWord       = *reinterpret_cast<const WORD*>(bytes + 0x44);
@@ -428,6 +444,18 @@ bool ReadXInputPadFieldsSeh(const void* xinputPad, RawXInputPadFields* out) noex
         out->valid = false;
         return false;
     }
+}
+
+bool HasGamepadInputActivity(const RawXInputPadFields& pad) noexcept {
+    constexpr int32_t kStickWakeDeadzone   = 8689; // XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE (~26.5%)
+    constexpr uint8_t kTriggerWakeDeadzone = 30;   // XINPUT_GAMEPAD_TRIGGER_THRESHOLD
+    return (pad.buttons != 0u) ||
+           (pad.leftTriggerByte >= kTriggerWakeDeadzone) ||
+           (pad.rightTriggerByte >= kTriggerWakeDeadzone) ||
+           (std::abs(static_cast<int32_t>(pad.thumbLX)) >= kStickWakeDeadzone) ||
+           (std::abs(static_cast<int32_t>(pad.thumbLY)) >= kStickWakeDeadzone) ||
+           (std::abs(static_cast<int32_t>(pad.thumbRX)) >= kStickWakeDeadzone) ||
+           (std::abs(static_cast<int32_t>(pad.thumbRY)) >= kStickWakeDeadzone);
 }
 
 void SyncXInputPadInternalStateSeh(
@@ -1006,34 +1034,40 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
         ClearTelemetryForSimulationPauseOnce();
     } else if (g_pauseTelemetryCleared.load(std::memory_order_relaxed)) {
         g_pauseTelemetryCleared.store(false, std::memory_order_release);
-        for (auto& flag : g_pauseXInputSilenced) {
-            flag.store(false, std::memory_order_release);
-        }
+    }
+
+    RawXInputPadFields pad{};
+    const bool hasPad = ReadXInputPadFieldsSeh(self, &pad) && pad.valid;
+    if (hasPad && pad.connectedSlotPlusOne != 0 && HasGamepadInputActivity(pad)) {
+        ru::display::NotifyGamepadActivity();
+    }
+
+    const bool suppressRumble = simPaused || ru::display::IsKeyboardActiveInputDevice();
+    if (!suppressRumble && hasPad && pad.connectedSlotPlusOne > 0 &&
+        (pad.connectedSlotPlusOne - 1U) < kMaxXInputUsers) {
+        g_pauseXInputSilenced[pad.connectedSlotPlusOne - 1U].store(false, std::memory_order_release);
     }
 
     if (!enabled) {
-        if (simPaused) {
-            RawXInputPadFields pad{};
-            if (ReadXInputPadFieldsSeh(self, &pad) && pad.valid) {
-                if (pad.connectedSlotPlusOne == 0) {
-                    return ERROR_SUCCESS;
+        if (suppressRumble && hasPad) {
+            if (pad.connectedSlotPlusOne == 0) {
+                return ERROR_SUCCESS;
+            }
+            const uint32_t userIndex = pad.connectedSlotPlusOne - 1U;
+            if (userIndex == 0U) {
+                g_slot0LastSeenMs.store(GetMonotonicTimeMs(), std::memory_order_release);
+                g_slot0Connected.store(true, std::memory_order_release);
+            }
+            if (userIndex < kMaxXInputUsers) {
+                const bool firstSilence =
+                    !g_pauseXInputSilenced[userIndex].exchange(true, std::memory_order_acq_rel);
+                SyncXInputPadInternalStateSeh(self, /*zeroFloatChannels=*/true, 0, 0);
+                if ((firstSilence || pad.leftMotorWord != 0 || pad.rightMotorWord != 0) &&
+                    origSetState != nullptr) {
+                    XInputVibration zeroVib{0, 0};
+                    (void)origSetState(userIndex, &zeroVib);
                 }
-                const uint32_t userIndex = pad.connectedSlotPlusOne - 1U;
-                if (userIndex == 0U) {
-                    g_slot0LastSeenMs.store(GetMonotonicTimeMs(), std::memory_order_release);
-                    g_slot0Connected.store(true, std::memory_order_release);
-                }
-                if (userIndex < kMaxXInputUsers) {
-                    const bool firstSilence =
-                        !g_pauseXInputSilenced[userIndex].exchange(true, std::memory_order_acq_rel);
-                    SyncXInputPadInternalStateSeh(self, /*zeroFloatChannels=*/true, 0, 0);
-                    if ((firstSilence || pad.leftMotorWord != 0 || pad.rightMotorWord != 0) &&
-                        origSetState != nullptr) {
-                        XInputVibration zeroVib{0, 0};
-                        (void)origSetState(userIndex, &zeroVib);
-                    }
-                    return ERROR_SUCCESS;
-                }
+                return ERROR_SUCCESS;
             }
         }
         return callOrigUpdate(self);
@@ -1042,8 +1076,7 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
     const bool wgiAvailable =
         g_wgiReady.load(std::memory_order_acquire) || EnsureWinRtGamepadStaticsInitialized();
 
-    RawXInputPadFields pad{};
-    if (!ReadXInputPadFieldsSeh(self, &pad) || !pad.valid) {
+    if (!hasPad) {
         return callOrigUpdate(self);
     }
 
@@ -1063,7 +1096,7 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
     }
 
     const RawPadRumbleState globalState = ReadGlobalRumbleStateSeh();
-    const bool allowRumble = !simPaused &&
+    const bool allowRumble = !suppressRumble &&
                              (pad.deviceRumbleEnabled != 0) &&
                              globalState.windowFocused &&
                              globalState.padRumbleEnabled;
@@ -1096,7 +1129,7 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
         return ERROR_SUCCESS;
     }
 
-    if (simPaused) {
+    if (suppressRumble) {
         const bool firstSilence =
             !g_pauseXInputSilenced[userIndex].exchange(true, std::memory_order_acq_rel);
         SyncXInputPadInternalStateSeh(self, /*zeroFloatChannels=*/true, 0, 0);
@@ -1116,16 +1149,18 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
 }
 
 // Intercepts NFS14.exe's XInputSetState IAT slot (0x1413AB148) so controller
-// disconnects (0x14034379B), simulation pause, and XInputPad destruction/shutdown
-// (0x1403419A5) cleanly zero all 4 WGI motors and XInput rumble before forwarding.
+// disconnects (0x14034379B), simulation pause, keyboard-active play, and
+// XInputPad destruction/shutdown (0x1403419A5) cleanly zero all 4 WGI motors
+// and XInput rumble before forwarding.
 DWORD WINAPI hkXInputSetState(DWORD dwUserIndex, XInputVibration* pVibration) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     const auto origSetState = g_origXInputSetState.load(std::memory_order_acquire);
 
-    const bool simPaused = ru::engine::IsSimulationPaused();
+    const bool simPaused      = ru::engine::IsSimulationPaused();
+    const bool suppressRumble = simPaused || ru::display::IsKeyboardActiveInputDevice();
     if (!g_enabled.load(std::memory_order_acquire)) {
         if (dwUserIndex < kMaxXInputUsers && pVibration != nullptr) {
-            if (simPaused) {
+            if (suppressRumble) {
                 if (g_wgiReady.load(std::memory_order_acquire)) {
                     (void)TryApplyWgiVibration(dwUserIndex, 0.0f, 0.0f, 0.0f, 0.0f, GetMonotonicTimeMs());
                 }
@@ -1145,7 +1180,7 @@ DWORD WINAPI hkXInputSetState(DWORD dwUserIndex, XInputVibration* pVibration) {
 
     if (dwUserIndex < kMaxXInputUsers && pVibration != nullptr) {
         const ULONGLONG nowMs = GetMonotonicTimeMs();
-        if (simPaused || (pVibration->wLeftMotorSpeed == 0 && pVibration->wRightMotorSpeed == 0)) {
+        if (suppressRumble || (pVibration->wLeftMotorSpeed == 0 && pVibration->wRightMotorSpeed == 0)) {
             (void)TryApplyWgiVibration(dwUserIndex, 0.0f, 0.0f, 0.0f, 0.0f, nowMs);
             XInputVibration zeroVib{0, 0};
             return origSetState ? origSetState(dwUserIndex, &zeroVib)
