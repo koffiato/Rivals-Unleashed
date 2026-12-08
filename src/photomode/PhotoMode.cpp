@@ -1734,14 +1734,16 @@ bool OnCameraPostFrameUpdate(
                 break;
             }
         }
+        const float cfgStickDz = static_cast<float>(std::clamp(Config::Get().stickDeadzone, 0, 50)) * 0.01f;
+        const float promptStickDz = std::max(0.05f, cfgStickDz);
         const bool kbOrMouseActivity =
             mouse.deltaX != 0 || mouse.deltaY != 0 || mouse.wheelDelta != 0 || mouse.buttons != 0u || kbKeyDown;
         const bool padActivity =
             hasPad && (padBtns != 0u ||
-                       std::fabs(ApplyStickDeadzone(pad.sThumbLX)) > 0.0f ||
-                       std::fabs(ApplyStickDeadzone(pad.sThumbLY)) > 0.0f ||
-                       std::fabs(ApplyStickDeadzone(pad.sThumbRX)) > 0.0f ||
-                       std::fabs(ApplyStickDeadzone(pad.sThumbRY)) > 0.0f ||
+                       std::fabs(ApplyStickDeadzone(pad.sThumbLX, promptStickDz)) > 0.0f ||
+                       std::fabs(ApplyStickDeadzone(pad.sThumbLY, promptStickDz)) > 0.0f ||
+                       std::fabs(ApplyStickDeadzone(pad.sThumbRX, promptStickDz)) > 0.0f ||
+                       std::fabs(ApplyStickDeadzone(pad.sThumbRY, promptStickDz)) > 0.0f ||
                        ApplyTriggerDeadzone(pad.bLeftTrigger) > 0.0f ||
                        ApplyTriggerDeadzone(pad.bRightTrigger) > 0.0f);
         if (padActivity) {
@@ -1995,11 +1997,11 @@ bool OnCameraPostFrameUpdate(
             const float kbUp    = (KeyDown(keys, kDikE) ? 1.0f : 0.0f) - (KeyDown(keys, kDikQ) ? 1.0f : 0.0f);
             const float kbRoll  = (KeyDown(keys, kDikX) ? 1.0f : 0.0f) - (KeyDown(keys, kDikZ) ? 1.0f : 0.0f);
 
-            const float padFwd   = hasPad ? ApplyStickDeadzone(pad.sThumbLY) : 0.0f;
-            const float padRight = hasPad ? ApplyStickDeadzone(pad.sThumbLX) : 0.0f;
+            const float padFwd   = hasPad ? ApplyStickDeadzone(pad.sThumbLY, cfgStickDz) : 0.0f;
+            const float padRight = hasPad ? ApplyStickDeadzone(pad.sThumbLX, cfgStickDz) : 0.0f;
             const float padUp    = hasPad ? (ApplyTriggerDeadzone(pad.bRightTrigger) - ApplyTriggerDeadzone(pad.bLeftTrigger)) : 0.0f;
-            const float padYaw   = hasPad ? ApplyStickDeadzone(pad.sThumbRX) * 2.4f : 0.0f;
-            const float padPitch = hasPad ? -ApplyStickDeadzone(pad.sThumbRY) * 1.9f : 0.0f;
+            const float padYaw   = hasPad ? ApplyStickDeadzone(pad.sThumbRX, cfgStickDz) * 2.4f : 0.0f;
+            const float padPitch = hasPad ? -ApplyStickDeadzone(pad.sThumbRY, cfgStickDz) * 1.9f : 0.0f;
             const float padRoll  = (!drawerVisibleAndActive && hasPad)
                                        ? ((PadDown(padBtns, kXInputRightShoulder) ? 1.0f : 0.0f) -
                                           (PadDown(padBtns, kXInputLeftShoulder) ? 1.0f : 0.0f))

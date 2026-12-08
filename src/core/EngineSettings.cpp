@@ -61,6 +61,22 @@ constexpr uintptr_t kClassInfoGlobalPostProcessSettings = 0x141F8D1F0ULL;
 constexpr uintptr_t kGameRenderSettingsGlobalPtr       = 0x141A4A8E0ULL;
 constexpr uintptr_t kWorldRenderSettingsGlobalPtr      = 0x141D04600ULL;
 constexpr uintptr_t kPrimaryWindowHwndGlobalPtr        = 0x1419F6108ULL;
+constexpr uintptr_t kProfileOptionsMgrGlobalPtr        = 0x141D043A8ULL;
+
+// Verified ProfileOptionsCategory float lookup/write helpers (Category 2 = GstInput at mgr + 0xD0):
+constexpr uintptr_t kAddrProfileCategoryGetFloat       = 0x1402A15B0ULL;
+constexpr uintptr_t kAddrProfileCategoryGetFloatEnd    = 0x1402A166CULL;
+constexpr uint8_t kPrologProfileCategoryGetFloat[16]   = {
+    0x40, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x48, 0xC7,
+    0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
+};
+constexpr uintptr_t kAddrProfileCategorySetFloat       = 0x1402A7DB0ULL;
+constexpr uintptr_t kAddrProfileCategorySetFloatEnd    = 0x1402A7E6FULL;
+constexpr uint8_t kPrologProfileCategorySetFloat[16]   = {
+    0x48, 0x8B, 0xC4, 0x57, 0x48, 0x83, 0xEC, 0x60,
+    0x48, 0xC7, 0x40, 0xB8, 0xFE, 0xFF, 0xFF, 0xFF,
+};
+constexpr size_t kOffProfileOptionsGstInput            = 0xD0ULL;
 
 // Verified LuaOptionSetManager / SettingsManager / Console flush functions (.pdata + prologues):
 // - 0x14027D9D0..0x14027DB80: LuaOptionSetManager::flush (queues *.Enable CVars when [rcx+0x38] != 0)
@@ -96,6 +112,8 @@ constexpr float kUnlimitedMaxVariableFps = 10000.0f;
 // WorldRenderSettings (0x141F9BBC0, size 0x2D0), VisualTerrainSettings (0x141F92350, size 0x188),
 // and TerrainStreamingSettings (0x141F90E30, size 0x48):
 constexpr size_t kFallbackOffDoubleNoTickWait               = 0x51ULL;
+constexpr size_t kFallbackOffClientPcDeadZoneCenter         = 0x84ULL;
+constexpr size_t kFallbackOffClientPcDeadZoneAxis           = 0x88ULL;
 
 constexpr size_t kFallbackOffWinBordersEnable               = 0x30ULL;
 constexpr size_t kFallbackOffWinFullscreenAutoSize          = 0x32ULL;
@@ -189,6 +207,8 @@ struct SettingsReflectionCache {
     const fb::ClassInfo* ciClientSettings     = nullptr;
     size_t offVisualFrameInterp               = 0; // +0xCA (Boolean)
     size_t offClientVsyncEnable               = 0; // +0xC9 (Boolean)
+    size_t offPcGamepadDeadZoneCenter         = 0; // +0x84 (Float32)
+    size_t offPcGamepadDeadZoneAxis           = 0; // +0x88 (Float32)
 
     const fb::ClassInfo* ciAntSettings        = nullptr;
     size_t offInterpolatePoses                = 0; // +0x47 (Boolean)
@@ -244,6 +264,8 @@ struct SettingsReflectionCache {
 
 SettingsReflectionCache g_settingsMeta{};
 std::once_flag g_resolveMetadataOnce;
+std::once_flag g_verifyProfileFloatOnce;
+std::atomic<bool> g_profileFloatHelpersReady{false};
 std::atomic<bool> g_metadataValid{false};
 SRWLOCK g_settingsSyncLock = SRWLOCK_INIT;
 std::atomic<bool> g_settingsSyncInitStarted{false};
@@ -267,6 +289,29 @@ bool g_loggedSimRateBaseline        = false;
 bool g_loggedClientSettingsBaseline = false;
 bool g_loggedVisualTerrainClamp     = false;
 bool g_loggedTerrainStreamingClamp  = false;
+
+void SyncExistingGstInputDeadzoneOverridesSeh(float wantCenter, float wantAxis) noexcept {
+    __try {
+        using FnCatGetFloat = float(__fastcall*)(void* cat, const char* key, float fallback);
+        using FnCatSetFloat = void(__fastcall*)(void* cat, const char* key, float value);
+        const auto getFloat = reinterpret_cast<FnCatGetFloat>(kAddrProfileCategoryGetFloat);
+        const auto setFloat = reinterpret_cast<FnCatSetFloat>(kAddrProfileCategorySetFloat);
+        uint8_t* const profileMgr = *reinterpret_cast<uint8_t* const*>(kProfileOptionsMgrGlobalPtr);
+        if (profileMgr == nullptr) {
+            return;
+        }
+        void* const gstInput = profileMgr + kOffProfileOptionsGstInput;
+        const float existingCenter = getFloat(gstInput, "DeadzoneCenter", -1.0f);
+        if (existingCenter >= 0.0f && std::fabs(existingCenter - wantCenter) > 0.0005f) {
+            setFloat(gstInput, "DeadzoneCenter", wantCenter);
+        }
+        const float existingAxis = getFloat(gstInput, "DeadzoneAxis", -1.0f);
+        if (existingAxis >= 0.0f && std::fabs(existingAxis - wantAxis) > 0.0005f) {
+            setFloat(gstInput, "DeadzoneAxis", wantAxis);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
 
 HWND ResolveKnownGameHwnd(HWND candidate) noexcept {
     if (candidate != nullptr && IsWindow(candidate)) {
@@ -1117,8 +1162,10 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
         g_settingsMeta.ciGameTimeSettings = ciTime;
     }
 
-    g_settingsMeta.offVisualFrameInterp = FindVerifiedFieldOffset(*cache, ciClient, "ClientSettings", "VisualFrameInterpolation", "Boolean");
-    g_settingsMeta.offClientVsyncEnable = FindVerifiedFieldOffset(*cache, ciClient, "ClientSettings", "VsyncEnable", "Boolean");
+    g_settingsMeta.offVisualFrameInterp       = FindVerifiedFieldOffset(*cache, ciClient, "ClientSettings", "VisualFrameInterpolation", "Boolean");
+    g_settingsMeta.offClientVsyncEnable       = FindVerifiedFieldOffset(*cache, ciClient, "ClientSettings", "VsyncEnable", "Boolean");
+    g_settingsMeta.offPcGamepadDeadZoneCenter = FindVerifiedFloat32FieldOffset(*cache, ciClient, "ClientSettings", "PCGamepadDeadZoneCenter", kFallbackOffClientPcDeadZoneCenter);
+    g_settingsMeta.offPcGamepadDeadZoneAxis   = FindVerifiedFloat32FieldOffset(*cache, ciClient, "ClientSettings", "PCGamepadDeadZoneAxis", kFallbackOffClientPcDeadZoneAxis);
     if (g_settingsMeta.offVisualFrameInterp != 0) {
         g_settingsMeta.ciClientSettings = ciClient;
     }
@@ -1483,6 +1530,10 @@ void ApplySettingsToContainer(
     }
 
     if (typeInfo == g_settingsMeta.ciClientSettings) {
+        const float wantDeadzoneCenter = static_cast<float>(std::clamp(cfg.stickDeadzone, 0, 50)) * 0.01f;
+        // Scale axial deadzone proportionally with center deadzone (vanilla: 0.22 center, 0.15 axis; 0% -> 0.0 / 0.0).
+        const float wantDeadzoneAxis   = wantDeadzoneCenter * (0.15f / 0.22f);
+
         AcquireSRWLockExclusive(&g_settingsSyncLock);
         if (!g_loggedClientSettingsBaseline) {
             const unsigned curVfi = (g_settingsMeta.offVisualFrameInterp != 0)
@@ -1491,10 +1542,18 @@ void ApplySettingsToContainer(
             const unsigned curVs = (g_settingsMeta.offClientVsyncEnable != 0)
                                        ? *reinterpret_cast<const uint8_t*>(bytes + g_settingsMeta.offClientVsyncEnable)
                                        : 0u;
+            const float curDzC = (g_settingsMeta.offPcGamepadDeadZoneCenter != 0)
+                                     ? *reinterpret_cast<const float*>(bytes + g_settingsMeta.offPcGamepadDeadZoneCenter)
+                                     : 0.22f;
+            const float curDzA = (g_settingsMeta.offPcGamepadDeadZoneAxis != 0)
+                                     ? *reinterpret_cast<const float*>(bytes + g_settingsMeta.offPcGamepadDeadZoneAxis)
+                                     : 0.15f;
             log::Info(
-                "SettingsManager: live ClientSettings (VisualFrameInterpolation=%u, VsyncEnable=%u)",
+                "SettingsManager: live ClientSettings (VisualFrameInterpolation=%u, VsyncEnable=%u, PCGamepadDeadZoneCenter=%.2f, PCGamepadDeadZoneAxis=%.2f)",
                 curVfi,
-                curVs);
+                curVs,
+                curDzC,
+                curDzA);
             g_loggedClientSettingsBaseline = true;
         }
         if (g_settingsMeta.offVisualFrameInterp != 0) {
@@ -1512,7 +1571,52 @@ void ApplySettingsToContainer(
                 log::Info("SettingsManager: set ClientSettings.VsyncEnable=%u", static_cast<unsigned>(want));
             }
         }
+        bool deadzoneChanged = false;
+        if (g_settingsMeta.offPcGamepadDeadZoneCenter != 0) {
+            auto* dzCPtr = reinterpret_cast<float*>(bytes + g_settingsMeta.offPcGamepadDeadZoneCenter);
+            if (std::fabs(*dzCPtr - wantDeadzoneCenter) > 0.0005f) {
+                *dzCPtr = wantDeadzoneCenter;
+                deadzoneChanged = true;
+            }
+        }
+        if (g_settingsMeta.offPcGamepadDeadZoneAxis != 0) {
+            auto* dzAPtr = reinterpret_cast<float*>(bytes + g_settingsMeta.offPcGamepadDeadZoneAxis);
+            if (std::fabs(*dzAPtr - wantDeadzoneAxis) > 0.0005f) {
+                *dzAPtr = wantDeadzoneAxis;
+                deadzoneChanged = true;
+            }
+        }
+        if (deadzoneChanged) {
+            log::Info(
+                "SettingsManager: set ClientSettings stick deadzone (Center=%.2f, Axis=%.3f, %d%%)",
+                wantDeadzoneCenter,
+                wantDeadzoneAxis,
+                std::clamp(cfg.stickDeadzone, 0, 50));
+        }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
+
+        // If the user's PROF_SAVE_profile already contains explicit GstInput.DeadzoneCenter/Axis overrides,
+        // update them in-place (never inserting new keys into clean profiles) so they cannot shadow StickDeadzone.
+        std::call_once(g_verifyProfileFloatOnce, []() {
+            const bool okGet = ru::hooks::VerifyFunctionPdataAndPrologue(
+                kAddrProfileCategoryGetFloat,
+                kAddrProfileCategoryGetFloatEnd,
+                kPrologProfileCategoryGetFloat,
+                sizeof(kPrologProfileCategoryGetFloat),
+                "ProfileOptionsCategory::getFloat",
+                true);
+            const bool okSet = ru::hooks::VerifyFunctionPdataAndPrologue(
+                kAddrProfileCategorySetFloat,
+                kAddrProfileCategorySetFloatEnd,
+                kPrologProfileCategorySetFloat,
+                sizeof(kPrologProfileCategorySetFloat),
+                "ProfileOptionsCategory::setFloat",
+                true);
+            g_profileFloatHelpersReady.store(okGet && okSet, std::memory_order_release);
+        });
+        if (g_profileFloatHelpersReady.load(std::memory_order_acquire)) {
+            SyncExistingGstInputDeadzoneOverridesSeh(wantDeadzoneCenter, wantDeadzoneAxis);
+        }
         return;
     }
 
