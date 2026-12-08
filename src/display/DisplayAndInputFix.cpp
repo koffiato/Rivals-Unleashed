@@ -1348,6 +1348,25 @@ bool QueryDxgiTearingSupport(IDXGIFactory* pFactory) noexcept {
     return SUCCEEDED(hr) && allowTearing != FALSE;
 }
 
+void ConfigureDxgiMaxFrameLatency(IUnknown* pDevice) noexcept {
+    if (!pDevice) {
+        return;
+    }
+    IDXGIDevice1* dxgiDevice1 = nullptr;
+    if (FAILED(pDevice->QueryInterface(__uuidof(IDXGIDevice1), reinterpret_cast<void**>(&dxgiDevice1))) || !dxgiDevice1) {
+        return;
+    }
+    // Align DXGI's present queue with Frostbite's RenderAheadLimit=2 instead of Windows' default 3.
+    const HRESULT hr = dxgiDevice1->SetMaximumFrameLatency(2u);
+    dxgiDevice1->Release();
+    if (SUCCEEDED(hr)) {
+        ru::log::Info("Display: Set IDXGIDevice1::SetMaximumFrameLatency(2).");
+    } else {
+        ru::log::Debug("Display: IDXGIDevice1::SetMaximumFrameLatency(2) returned hr=0x%08lX.",
+                       static_cast<unsigned long>(hr));
+    }
+}
+
 HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
     IDXGIFactory* pFactory,
     IUnknown* pDevice,
@@ -1441,6 +1460,8 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
             g_isSwapChainExclusive.store(
                 mode == WindowMode::Fullscreen && localDesc.Windowed == FALSE,
                 std::memory_order_release);
+
+            ConfigureDxgiMaxFrameLatency(pDevice);
 
             const char* modeLabel = (mode == WindowMode::Borderless)
                                         ? "borderless windowed"
