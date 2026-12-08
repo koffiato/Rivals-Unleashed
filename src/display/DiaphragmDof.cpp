@@ -1588,7 +1588,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
         skipDofPassthrough   = (nearEstR < 0.35f);
     } else {
         // Preserve native vignette-edge-blur / non-sprite calls cleanly outside Photo Mode.
-        if (in.dofIsSprite == 0) {
+        if (in.dofIsSprite == 0 || in.vignetteEdgeBlur != 0) {
             g_depthStagingPrimed = false;
             ReleaseSRWLockExclusive(&g_d3dLock);
             return false;
