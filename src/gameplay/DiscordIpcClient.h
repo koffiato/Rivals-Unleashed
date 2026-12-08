@@ -50,7 +50,7 @@ public:
     DiscordIpcClient& operator=(const DiscordIpcClient&) = delete;
 
     bool Start(const DiscordIpcConfig& cfg) noexcept;
-    void Stop() noexcept;
+    void Stop(bool inDllMain = false) noexcept;
 
     // Thread-safe, non-blocking status update (coalesced and rate-limited on worker thread).
     void SetStatus(std::string_view detailsUtf8) noexcept;

@@ -105,7 +105,7 @@ constexpr SubsystemDesc kSubsystems[] = {
         "HangDebugger",
         nullptr,
         [](const Config&) { diag::InstallHangDebugger(); },
-        []() { diag::ShutdownHangDebugger(); },
+        []() { diag::ShutdownHangDebugger(true); },
     },
     {
         "PathfindingFix",
@@ -117,7 +117,7 @@ constexpr SubsystemDesc kSubsystems[] = {
         "EngineSettings",
         nullptr,
         [](const Config&) { engine::InstallSettingsManagerSync(); },
-        []() { engine::ShutdownEngineSettings(); },
+        []() { engine::ShutdownEngineSettings(true); },
     },
     {
         "TerrainVtFix",
@@ -165,7 +165,7 @@ constexpr SubsystemDesc kSubsystems[] = {
         "DiscordRichPresence",
         nullptr,
         [](const Config& cfg) { gameplay::InstallDiscordRichPresence(cfg.enableDiscordRichPresence, cfg.discordClientId); },
-        []() { gameplay::ShutdownDiscordRichPresence(); },
+        []() { gameplay::ShutdownDiscordRichPresence(true); },
     },
     {
         "LoadingFix",
@@ -255,7 +255,7 @@ constexpr SubsystemDesc kSubsystems[] = {
         "DisplayAndInputFix",
         nullptr,
         [](const Config&) { display::InstallDisplayAndInputHooks(); },
-        []() { display::ShutdownDisplayAndInputHooks(); },
+        []() { display::ShutdownDisplayAndInputHooks(true); },
     },
     {
         "PhotoModeEffects",
@@ -285,7 +285,7 @@ constexpr SubsystemDesc kSubsystems[] = {
         "PhotoModeCapture",
         nullptr,
         [](const Config&) { photomode::InstallPhotoModeCapture(); },
-        []() { photomode::ShutdownPhotoModeCapture(); },
+        []() { photomode::ShutdownPhotoModeCapture(true); },
     },
 };
 
@@ -403,6 +403,10 @@ void OnProcessAttach(HINSTANCE hinstDLL) {
 void OnProcessDetach(LPVOID lpvReserved) {
     // When lpvReserved != nullptr, the process is terminating: do NOT unhook or touch locks
     // across potentially terminated threads (prevents exit-time crashes).
+    // Note: OnProcessAttach pins this module via GET_MODULE_HANDLE_EX_FLAG_PIN so dynamic
+    // FreeLibrary cannot unmap it (making nullptr shutdowns for pinned interpolation/intro
+    // hooks safe). Any subsystem shutdown invoked here still receives inDllMain=true so it
+    // never blocks on worker threads or threadpool callbacks under LdrpLoaderLock.
     if (lpvReserved != nullptr) {
         return;
     }

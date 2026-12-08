@@ -2143,7 +2143,7 @@ HWND GetGameWindowHwnd() noexcept {
     return ResolveGameWindowHwnd();
 }
 
-void ShutdownDisplayAndInputHooks() noexcept {
+void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
     g_installed.store(false, std::memory_order_release);
     g_shuttingDownWindowWorker.store(true, std::memory_order_release);
     g_initialBootFocusDone.store(true, std::memory_order_release);
@@ -2158,7 +2158,7 @@ void ShutdownDisplayAndInputHooks() noexcept {
     workToClose = g_windowPosWork;
     g_windowPosWork = nullptr;
     ReleaseSRWLockExclusive(&g_windowPosLock);
-    if (workToClose) {
+    if (workToClose && !inDllMain) {
         WaitForThreadpoolWorkCallbacks(workToClose, TRUE);
         CloseThreadpoolWork(workToClose);
     }

@@ -647,7 +647,7 @@ void InstallHangDebugger() {
     }
 }
 
-void ShutdownHangDebugger() {
+void ShutdownHangDebugger(bool inDllMain) {
     if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
@@ -665,9 +665,9 @@ void ShutdownHangDebugger() {
                 shuttingDown = (fn() != FALSE);
             }
         }
-        // Avoid stalling 1000 ms under Loader Lock when detaching or during process shutdown
+        // Avoid stalling under Loader Lock when detaching or during process shutdown
         // (the watchdog thread cannot complete LdrShutdownThread while Loader Lock is held).
-        const DWORD waitMs = shuttingDown ? 0U : 500U;
+        const DWORD waitMs = (inDllMain || shuttingDown) ? 0U : 500U;
         threadExited = (WaitForSingleObject(g_watchdogThread, waitMs) == WAIT_OBJECT_0);
         CloseHandle(g_watchdogThread);
         g_watchdogThread = nullptr;
@@ -678,8 +678,9 @@ void ShutdownHangDebugger() {
     }
     if (*g_uefHook) {
         g_uefHook->disable();
-        (void)ru::hooks::DrainActiveCalls(g_activeExceptionFilterCalls, 200);
-        g_uefHook->reset();
+        if (ru::hooks::DrainActiveCalls(g_activeExceptionFilterCalls, 200)) {
+            g_uefHook->reset();
+        }
     }
 }
 

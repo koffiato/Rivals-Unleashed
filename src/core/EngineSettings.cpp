@@ -916,7 +916,7 @@ DWORD WINAPI DeferredUnpackWatchdogThread(LPVOID) {
             }
             const ULONGLONG elapsedMs = now - unpackDetectedTick;
             const bool hasIatHooks = g_armedIatHookCount.load(std::memory_order_acquire) > 0;
-            const ULONGLONG graceMs = hasIatHooks ? 2500ULL : 500ULL;
+            const ULONGLONG graceMs = hasIatHooks ? 15000ULL : 500ULL;
 
             if (elapsedMs >= graceMs) {
                 FireEngineReadyInternal("DeferredUnpackWatchdog");
@@ -2059,6 +2059,10 @@ void InstallEarlyExecutionContextHook(void (*onEngineReadyCallback)()) {
         g_watchdogStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     }
     g_watchdogThread = CreateThread(nullptr, 0, &DeferredUnpackWatchdogThread, nullptr, 0, nullptr);
+    if (g_watchdogThread == nullptr && g_watchdogStopEvent != nullptr) {
+        CloseHandle(g_watchdogStopEvent);
+        g_watchdogStopEvent = nullptr;
+    }
 }
 
 void TriggerEngineReadyIfUnpacked() {
@@ -2227,7 +2231,7 @@ void ClampVisualTerrainSettings(uint8_t* bytes, uint32_t waitFrames, const char*
     ReleaseSRWLockExclusive(&g_settingsSyncLock);
 }
 
-void ShutdownEngineSettings() {
+void ShutdownEngineSettings(bool inDllMain) {
     g_settingsSyncInstalled.store(false, std::memory_order_release);
     RestoreEarlyIatHooks();
 
@@ -2244,7 +2248,7 @@ void ShutdownEngineSettings() {
                 shuttingDown = (fn() != FALSE);
             }
         }
-        const DWORD waitMs = shuttingDown ? 0U : 200U;
+        const DWORD waitMs = (inDllMain || shuttingDown) ? 0U : 200U;
         watchdogExited = (WaitForSingleObject(g_watchdogThread, waitMs) == WAIT_OBJECT_0);
         CloseHandle(g_watchdogThread);
         g_watchdogThread = nullptr;
@@ -2267,12 +2271,12 @@ void ShutdownEngineSettings() {
         g_consoleFlushCommandsHook->disable();
     }
 
-    (void)ru::hooks::DrainActiveCalls(g_activeEngineSettingsCalls, 200);
-
-    g_executionContextHook->reset();
-    g_luaOptionSetFlushHook->reset();
-    g_settingsManagerApplyHook->reset();
-    g_consoleFlushCommandsHook->reset();
+    if (ru::hooks::DrainActiveCalls(g_activeEngineSettingsCalls, 200)) {
+        g_executionContextHook->reset();
+        g_luaOptionSetFlushHook->reset();
+        g_settingsManagerApplyHook->reset();
+        g_consoleFlushCommandsHook->reset();
+    }
 
     g_tempResolutionScaleOverride.store(0.0f, std::memory_order_release);
     g_pendingResampleRestore.store(false, std::memory_order_release);

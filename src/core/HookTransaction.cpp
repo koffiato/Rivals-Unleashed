@@ -103,7 +103,15 @@ bool HookTransaction::AddInline(
     uintptr_t target,
     void* detour,
     const char* label) noexcept {
-    if (m_count >= kMaxEntries || target == 0 || detour == nullptr) {
+    if (m_count >= kMaxEntries) {
+        ru::log::Error(
+            "HookTransaction: capacity exceeded (%zu/%zu) while adding %s.",
+            m_count,
+            kMaxEntries,
+            label ? label : "<unnamed>");
+        return false;
+    }
+    if (target == 0 || detour == nullptr) {
         return false;
     }
     auto res = safetyhook::InlineHook::create(
@@ -152,7 +160,15 @@ bool HookTransaction::AddMid(
     uintptr_t target,
     safetyhook::MidHookFn detour,
     const char* label) noexcept {
-    if (m_count >= kMaxEntries || target == 0 || detour == nullptr) {
+    if (m_count >= kMaxEntries) {
+        ru::log::Error(
+            "HookTransaction: capacity exceeded (%zu/%zu) while adding %s.",
+            m_count,
+            kMaxEntries,
+            label ? label : "<unnamed>");
+        return false;
+    }
+    if (target == 0 || detour == nullptr) {
         return false;
     }
     auto res = safetyhook::MidHook::create(reinterpret_cast<void*>(target), detour);
@@ -190,7 +206,15 @@ bool HookTransaction::AddVtablePatch(
     void* newFunc,
     void** outOrig,
     const char* label) noexcept {
-    if (m_count >= kMaxEntries || slotAddr == 0 || newFunc == nullptr) {
+    if (m_count >= kMaxEntries) {
+        ru::log::Error(
+            "HookTransaction: capacity exceeded (%zu/%zu) while adding %s.",
+            m_count,
+            kMaxEntries,
+            label ? label : "<unnamed>");
+        return false;
+    }
+    if (slotAddr == 0 || newFunc == nullptr) {
         return false;
     }
     void* prev = nullptr;
@@ -218,7 +242,15 @@ bool HookTransaction::AddBytePatchVerified(
     const void* replacement,
     size_t size,
     const char* label) noexcept {
-    if (m_count >= kMaxEntries || addr == 0 || expected == nullptr || replacement == nullptr ||
+    if (m_count >= kMaxEntries) {
+        ru::log::Error(
+            "HookTransaction: capacity exceeded (%zu/%zu) while adding %s.",
+            m_count,
+            kMaxEntries,
+            label ? label : "<unnamed>");
+        return false;
+    }
+    if (addr == 0 || expected == nullptr || replacement == nullptr ||
         size == 0 || size > sizeof(Entry::origBytes)) {
         return false;
     }

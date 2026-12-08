@@ -43,7 +43,7 @@ void InstallPhotoModeCapture() noexcept;
 
 // Tears down the drawView mid-hook, drains active hook calls, restores any temporary resolution
 // scale override, flushes and joins the PNG worker thread cleanly (never calls FreeLibrary).
-void ShutdownPhotoModeCapture() noexcept;
+void ShutdownPhotoModeCapture(bool inDllMain = false) noexcept;
 
 // Arms a single internal-resolution lossless PNG capture.
 // Returns false if capture is not installed, already busy settling a capture, or the encode queue is full.

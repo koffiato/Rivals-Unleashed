@@ -1933,7 +1933,7 @@ void InstallPhotoModeCapture() noexcept {
               static_cast<unsigned long long>(kAddrDrawViewPreResample));
 }
 
-void ShutdownPhotoModeCapture() noexcept {
+void ShutdownPhotoModeCapture(bool inDllMain) noexcept {
     if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
@@ -1991,7 +1991,7 @@ void ShutdownPhotoModeCapture() noexcept {
             }
         }
         // Wait up to 4000 ms for in-flight PNG encoding to finish without stalling under OS Loader Lock.
-        const DWORD waitMs = processShuttingDown ? 0U : 4000U;
+        const DWORD waitMs = (inDllMain || processShuttingDown) ? 0U : 4000U;
         threadExited = (WaitForSingleObject(g_workerThread, waitMs) == WAIT_OBJECT_0);
         CloseHandle(g_workerThread);
         g_workerThread = nullptr;

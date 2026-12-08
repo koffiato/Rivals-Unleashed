@@ -16,6 +16,6 @@ void SetDiscordRichPresenceEnabled(bool enabled) noexcept;
 bool IsDiscordRichPresenceEnabled() noexcept;
 
 // Drains active hook calls, unhooks, and stops the Discord IPC client cleanly.
-void ShutdownDiscordRichPresence() noexcept;
+void ShutdownDiscordRichPresence(bool inDllMain = false) noexcept;
 
 } // namespace ru::gameplay

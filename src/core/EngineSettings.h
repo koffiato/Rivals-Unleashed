@@ -53,6 +53,6 @@ uint32_t GetTerrainVtSlotWaitFrames() noexcept;
 void ClampVisualTerrainSettings(uint8_t* bytes, uint32_t waitFrames, const char* sourceTag);
 
 // Releases cached D3D11 resources and drains active EngineSettings hooks on clean DLL detach.
-void ShutdownEngineSettings();
+void ShutdownEngineSettings(bool inDllMain = false);
 
 } // namespace ru::engine

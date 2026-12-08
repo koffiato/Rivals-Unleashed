@@ -947,7 +947,7 @@ bool DiscordIpcClient::Start(const DiscordIpcConfig& cfg) noexcept {
     return true;
 }
 
-void DiscordIpcClient::Stop() noexcept {
+void DiscordIpcClient::Stop(bool inDllMain) noexcept {
     AcquireSRWLockExclusive(AsSrwLock(m_lifecycleLock));
 
     AcquireSRWLockExclusive(AsSrwLock(m_implLock));
@@ -964,11 +964,14 @@ void DiscordIpcClient::Stop() noexcept {
         SetEvent(impl->stopEvent);
     }
     if (impl->thread) {
-        const DWORD waitRes = WaitForSingleObject(impl->thread, 2000u);
+        const DWORD waitMs = inDllMain ? 0u : 2000u;
+        const DWORD waitRes = WaitForSingleObject(impl->thread, waitMs);
         if (waitRes != WAIT_OBJECT_0) {
-            ru::log::Warn(
-                "DiscordIpcClient: worker thread did not exit within 2000 ms (wait=0x%lX); skipping cleanup to avoid UAF.",
-                static_cast<unsigned long>(waitRes));
+            if (!inDllMain) {
+                ru::log::Warn(
+                    "DiscordIpcClient: worker thread did not exit within 2000 ms (wait=0x%lX); skipping cleanup to avoid UAF.",
+                    static_cast<unsigned long>(waitRes));
+            }
             ReleaseSRWLockExclusive(AsSrwLock(m_lifecycleLock));
             return;
         }
