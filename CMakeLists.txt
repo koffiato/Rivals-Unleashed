@@ -61,6 +61,7 @@ add_library(ru_common STATIC
     src/interpolation/CameraInterpolation.cpp
     src/interpolation/UIAndWorldInterpolation.cpp
     src/interpolation/WeaponInterpolation.cpp
+    src/display/AntiLag2.cpp
     src/display/ArOverlayFix.cpp
     src/display/DisplayAndInputFix.cpp
     src/display/DiaphragmDof.cpp

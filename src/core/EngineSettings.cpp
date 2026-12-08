@@ -2,6 +2,7 @@
 #include "core/EngineSettings.h"
 #include "audio/HeadphoneBinauralFix.h"
 #include "core/Config.h"
+#include "display/AntiLag2.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -1400,8 +1401,10 @@ void ApplySettingsToContainer(
 
     if (typeInfo == g_settingsMeta.ciGameTimeSettings) {
         const HWND targetHwnd = reinterpret_cast<HWND>(g_targetWindowHwnd.load(std::memory_order_relaxed));
-        const float desiredMaxFps = ResolveDesiredMaxVariableFps(cfg, targetHwnd, forceDisplayRequery);
-        g_vtSlotWaitFrames.store(ComputeTerrainWaitFrames(cfg, desiredMaxFps), std::memory_order_relaxed);
+        const float userTargetFps = ResolveDesiredMaxVariableFps(cfg, targetHwnd, forceDisplayRequery);
+        g_vtSlotWaitFrames.store(ComputeTerrainWaitFrames(cfg, userTargetFps), std::memory_order_relaxed);
+        const bool antiLag2LimiterActive = display::IsAntiLag2LimiterActive();
+        const float desiredMaxFps = antiLag2LimiterActive ? kUnlimitedMaxVariableFps : userTargetFps;
 
         AcquireSRWLockExclusive(&g_settingsSyncLock);
         if (cfg.maxFps == 0 && !g_loggedUnlimitedMode) {
@@ -1438,7 +1441,12 @@ void ApplySettingsToContainer(
             if (std::fabs(*maxVarPtr - desiredMaxFps) > 0.05f) {
                 const float prev = *maxVarPtr;
                 *maxVarPtr = desiredMaxFps;
-                if (cfg.maxFps == 0) {
+                if (antiLag2LimiterActive) {
+                    log::Info(
+                        "SettingsManager: set GameTimeSettings.MaxVariableFps: %.2f -> Unlimited (%.0f; AMD Anti-Lag 2 limiter active)",
+                        prev,
+                        desiredMaxFps);
+                } else if (cfg.maxFps == 0) {
                     log::Info("SettingsManager: set GameTimeSettings.MaxVariableFps: %.2f -> Unlimited (%.0f)", prev, desiredMaxFps);
                 } else {
                     log::Info("SettingsManager: set GameTimeSettings.MaxVariableFps: %.2f -> %.2f", prev, desiredMaxFps);

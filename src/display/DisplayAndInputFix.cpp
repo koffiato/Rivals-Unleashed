@@ -4,6 +4,7 @@
 #endif
 
 #include "display/DisplayAndInputFix.h"
+#include "display/AntiLag2.h"
 
 #include "core/Config.h"
 #include "core/EngineSettings.h"
@@ -1462,6 +1463,9 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
                 std::memory_order_release);
 
             ConfigureDxgiMaxFrameLatency(pDevice);
+            if (TryInitAntiLag2()) {
+                ru::engine::ForceRefreshEngineSettings(localDesc.OutputWindow);
+            }
 
             const char* modeLabel = (mode == WindowMode::Borderless)
                                         ? "borderless windowed"

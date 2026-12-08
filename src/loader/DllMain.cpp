@@ -10,6 +10,7 @@
 
 #include "audio/GinsuAudioFix.h"
 #include "audio/HeadphoneBinauralFix.h"
+#include "display/AntiLag2.h"
 #include "display/ArOverlayFix.h"
 #include "display/DiaphragmDof.h"
 #include "display/DisplayAndInputFix.h"
@@ -258,6 +259,12 @@ constexpr SubsystemDesc kSubsystems[] = {
         []() { display::ShutdownDisplayAndInputHooks(true); },
     },
     {
+        "AntiLag2",
+        nullptr,
+        [](const Config&) { display::InstallAntiLag2Hooks(); },
+        []() { display::ShutdownAntiLag2(true); },
+    },
+    {
         "PhotoModeEffects",
         nullptr,
         [](const Config&) { photomode::InstallPhotoModeEffects(); },
@@ -298,10 +305,11 @@ void InitializeAllSubsystems() {
 
     const Config& cfg = Config::Get();
     log::Info(
-        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Binaural=%d, WinMode=%d, AA=%d, ResScale=%d, HighDPI=%d, Keyboard=%d, ImpulseTriggers=%d, SkipPopups=%d, SkipIntro=%d, SkippableIntro=%d, FastLoad=%d, SPPause=%d, DiscordRP=%d, Watchdog=%d",
+        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Binaural=%d, WinMode=%d, AA=%d, ResScale=%d, HighDPI=%d, Keyboard=%d, ImpulseTriggers=%d, SkipPopups=%d, SkipIntro=%d, SkippableIntro=%d, FastLoad=%d, SPPause=%d, DiscordRP=%d, Watchdog=%d",
         GetBuildTargetName(),
         cfg.maxFps,
         cfg.vsync,
+        cfg.antiLag2 ? 1 : 0,
         cfg.enableVehicleAndCamera ? 1 : 0,
         cfg.enableHelicoptersAndProjectiles ? 1 : 0,
         cfg.enableUIAndHud ? 1 : 0,
