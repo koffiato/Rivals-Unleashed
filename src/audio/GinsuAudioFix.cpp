@@ -578,7 +578,7 @@ void __fastcall Hook_VehAudioUpdater_Update(void* self, const fb::UpdateInfo* in
             if (!IsPlausibleUserAddr(reinterpret_cast<uintptr_t>(entity))) {
                 continue;
             }
-            WheelAudioInterpState& st = g_wheelAudioStates->GetOrCreate(entity);
+            auto st = g_wheelAudioStates->GetOrCreateShared(entity);
             for (size_t w = 0; w < 4; ++w) {
                 fb::LinearTransform rawT{};
                 if (!TryReadWheelOverrideTransform(entity, kOffVehAudioWheelOverrides[w], rawT)) {
@@ -587,22 +587,22 @@ void __fastcall Hook_VehAudioUpdater_Update(void* self, const fb::UpdateInfo* in
                 const fb::Vec3 pos = rawT.trans;
                 const fb::Quat rot(rawT);
                 const uint32_t tagW = rawT.trans.simdValue.m128_u32[3];
-                if (!st.valid[w] || pos.distanceSq(st.currPos[w]) > kWheelTeleportDistSqThreshold) {
-                    st.prevPos[w] = pos;
-                    st.currPos[w] = pos;
-                    st.prevRot[w] = rot;
-                    st.currRot[w] = rot;
-                    st.valid[w] = true;
+                if (!st->valid[w] || pos.distanceSq(st->currPos[w]) > kWheelTeleportDistSqThreshold) {
+                    st->prevPos[w] = pos;
+                    st->currPos[w] = pos;
+                    st->prevRot[w] = rot;
+                    st->currRot[w] = rot;
+                    st->valid[w] = true;
                 } else {
-                    st.prevPos[w] = st.currPos[w];
-                    st.currPos[w] = pos;
-                    st.prevRot[w] = st.currRot[w];
-                    st.currRot[w] = rot;
+                    st->prevPos[w] = st->currPos[w];
+                    st->currPos[w] = pos;
+                    st->prevRot[w] = st->currRot[w];
+                    st->currRot[w] = rot;
                 }
-                st.tagW[w] = tagW;
+                st->tagW[w] = tagW;
             }
             if (t < 1.0f - 1e-4f) {
-                PublishInterpolatedWheelTransforms(entity, st, t);
+                PublishInterpolatedWheelTransforms(entity, *st, t);
             }
         }
         return;
@@ -623,7 +623,7 @@ void __fastcall Hook_VehAudioUpdater_Update(void* self, const fb::UpdateInfo* in
             if (!IsPlausibleUserAddr(reinterpret_cast<uintptr_t>(entity))) {
                 continue;
             }
-            if (const WheelAudioInterpState* st = g_wheelAudioStates->Find(entity)) {
+            if (auto st = g_wheelAudioStates->FindShared(entity)) {
                 PublishInterpolatedWheelTransforms(entity, *st, t);
             }
         }
@@ -889,11 +889,8 @@ void OnSamplerNodeWritePosition(SafetyHookContext& ctx) {
 
     const double rawPos = ctx.xmm7.f64[0];
     const size_t base = (((ctx.rdi >> 6) ^ (ctx.rdi >> 14)) & (kSamplerCacheSets - 1u)) * kSamplerCacheWays;
-    const bool activePlayback =
-        (isPlayingMain != 0 || isPlayingFade != 0) &&
-        (dt > 0.0f && dt < 0.25f) &&
-        std::isfinite(rawPos) &&
-        !engine::IsSimulationPaused();
+    const bool isPlaying = (isPlayingMain != 0 || isPlayingFade != 0);
+    const bool validStep = (dt > 0.0f && dt < 0.25f) && !engine::IsSimulationPaused();
 
     AcquireSRWLockExclusive(&g_samplerPosLock);
     SamplerPosCacheEntry* found = nullptr;
@@ -913,9 +910,33 @@ void OnSamplerNodeWritePosition(SafetyHookContext& ctx) {
         }
     }
 
-    if (!activePlayback) {
+    if (!isPlaying || !std::isfinite(rawPos)) {
         if (found != nullptr) {
             found->instancePtr = 0;
+        }
+        ReleaseSRWLockExclusive(&g_samplerPosLock);
+        return;
+    }
+
+    if (!validStep) {
+        // SP Pause (dt == 0) or frame hitch (dt >= 0.25 s) while still playing:
+        // preserve continuity state without adding synthetic lead, and hold monotonic
+        // published position so resume does not snap backward into PassbyPatch.
+        if (found != nullptr) {
+            found->lastSeq = ++g_samplerPosSeq;
+            if (rawPos < found->lastRawPos - 0.001) {
+                found->lastRawPos    = rawPos;
+                found->lastPublished = rawPos;
+                found->subTickAccum  = 0.0;
+            } else {
+                if (rawPos > found->lastRawPos + 1e-6) {
+                    found->lastRawPos   = rawPos;
+                    found->subTickAccum = 0.0;
+                }
+                const double published = (std::max)(rawPos, found->lastPublished);
+                found->lastPublished   = published;
+                ctx.xmm7.f64[0]        = published;
+            }
         }
         ReleaseSRWLockExclusive(&g_samplerPosLock);
         return;
@@ -1008,10 +1029,10 @@ void OnGinsuComputeSlewSamples(SafetyHookContext& ctx) {
 
 void OnGinsuClampSlewRemaining(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
-    const auto* ginsuPlayer = reinterpret_cast<const GinsuPlayer*>(ctx.rbx);
-    if (!ginsuPlayer) {
+    if (!IsPlausibleUserAddr(ctx.rbx)) {
         return;
     }
+    const auto* ginsuPlayer = reinterpret_cast<const GinsuPlayer*>(ctx.rbx);
 
     float slewSamplesRemaining = ctx.xmm3.f32[0] - static_cast<float>(ginsuPlayer->mOutputSamplesRequested);
     if (slewSamplesRemaining < 0.0f) {
