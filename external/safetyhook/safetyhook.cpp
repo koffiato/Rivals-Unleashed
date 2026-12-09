@@ -484,6 +484,9 @@ InlineHook& InlineHook::operator=(InlineHook&& other) noexcept {
         m_enabled = other.m_enabled;
         m_type = other.m_type;
 
+        other.m_trampoline_addr.store(0, std::memory_order_release);
+        m_trampoline_addr.store(m_trampoline ? m_trampoline.address() : 0, std::memory_order_release);
+
         other.m_target = 0;
         other.m_destination = 0;
         other.m_trampoline_size = 0;
@@ -508,13 +511,16 @@ std::expected<void, InlineHook::Error> InlineHook::setup(
     m_destination = destination;
     m_enabled = false;
     m_type = Type::Unset;
+    m_trampoline_addr.store(0, std::memory_order_release);
 
     if (auto e9_result = e9_hook(allocator, flags); !e9_result) {
 #ifdef _M_X64
         if (auto ff_result = ff_hook(allocator, flags); !ff_result) {
+            m_trampoline_addr.store(0, std::memory_order_release);
             return ff_result;
         }
 #else
+        m_trampoline_addr.store(0, std::memory_order_release);
         return e9_result;
 #endif
     }
@@ -571,6 +577,7 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
 
     for (auto ip = m_target, tramp_ip = m_trampoline.data(); ip < m_target + m_original_bytes.size(); ip += ix.length) {
         if (!decode(&ix, ip)) {
+            m_trampoline_addr.store(0, std::memory_order_release);
             m_trampoline.free();
             return std::unexpected{Error::failed_to_decode_instruction(ip)};
         }
@@ -645,6 +652,7 @@ std::expected<void, InlineHook::Error> InlineHook::e9_hook(const std::shared_ptr
 #endif
 
     m_type = Type::E9;
+    m_trampoline_addr.store(m_trampoline ? m_trampoline.address() : 0, std::memory_order_release);
 
     if ((flags & StartDisabled) == 0) {
         return enable();
@@ -698,6 +706,7 @@ std::expected<void, InlineHook::Error> InlineHook::ff_hook(const std::shared_ptr
     emit_jmp_ff(src, dst, data);
 
     m_type = Type::FF;
+    m_trampoline_addr.store(m_trampoline ? m_trampoline.address() : 0, std::memory_order_release);
 
     if ((flags & StartDisabled) == 0) {
         return enable();
@@ -779,10 +788,12 @@ void InlineHook::destroy() {
     std::scoped_lock lock{m_mutex};
 
     if (!m_trampoline) {
+        m_trampoline_addr.store(0, std::memory_order_release);
         return;
     }
 
     disable();
+    m_trampoline_addr.store(0, std::memory_order_release);
     m_trampoline.free();
     m_ip_mappings.clear();
     m_type = Type::Unset;

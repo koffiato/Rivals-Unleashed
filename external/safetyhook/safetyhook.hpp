@@ -34,6 +34,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <expected>
 #include <memory>
@@ -356,12 +357,14 @@ public:
 
     /// @brief Tests if the hook is valid.
     /// @return True if the hook is valid, false otherwise.
-    explicit operator bool() const { return static_cast<bool>(m_trampoline); }
+    explicit operator bool() const { return m_trampoline_addr.load(std::memory_order_acquire) != 0; }
 
     /// @brief Returns the address of the trampoline to call the original function.
     /// @tparam T The type of the function pointer.
     /// @return The address of the trampoline to call the original function.
-    template <typename T> [[nodiscard]] T original() const { return reinterpret_cast<T>(m_trampoline.address()); }
+    template <typename T> [[nodiscard]] T original() const {
+        return reinterpret_cast<T>(m_trampoline_addr.load(std::memory_order_acquire));
+    }
 
     /// @brief Calls the original function.
     /// @tparam RetT The return type of the function.
@@ -370,8 +373,8 @@ public:
     /// @return The result of calling the original function.
     /// @note This function will use the default calling convention set by your compiler.
     template <typename RetT = void, typename... Args> RetT call(Args... args) {
-        std::scoped_lock lock{m_mutex};
-        return m_trampoline ? original<RetT (*)(Args...)>()(args...) : RetT();
+        const auto addr = m_trampoline_addr.load(std::memory_order_acquire);
+        return addr ? reinterpret_cast<RetT (*)(Args...)>(addr)(args...) : RetT();
     }
 
     /// @brief Calls the original function.
@@ -381,8 +384,8 @@ public:
     /// @return The result of calling the original function.
     /// @note This function will use the __cdecl calling convention.
     template <typename RetT = void, typename... Args> RetT ccall(Args... args) {
-        std::scoped_lock lock{m_mutex};
-        return m_trampoline ? original<RetT(__cdecl*)(Args...)>()(args...) : RetT();
+        const auto addr = m_trampoline_addr.load(std::memory_order_acquire);
+        return addr ? reinterpret_cast<RetT(__cdecl*)(Args...)>(addr)(args...) : RetT();
     }
 
     /// @brief Calls the original function.
@@ -392,8 +395,8 @@ public:
     /// @return The result of calling the original function.
     /// @note This function will use the __thiscall calling convention.
     template <typename RetT = void, typename... Args> RetT thiscall(Args... args) {
-        std::scoped_lock lock{m_mutex};
-        return m_trampoline ? original<RetT(__thiscall*)(Args...)>()(args...) : RetT();
+        const auto addr = m_trampoline_addr.load(std::memory_order_acquire);
+        return addr ? reinterpret_cast<RetT(__thiscall*)(Args...)>(addr)(args...) : RetT();
     }
 
     /// @brief Calls the original function.
@@ -403,8 +406,8 @@ public:
     /// @return The result of calling the original function.
     /// @note This function will use the __stdcall calling convention.
     template <typename RetT = void, typename... Args> RetT stdcall(Args... args) {
-        std::scoped_lock lock{m_mutex};
-        return m_trampoline ? original<RetT(__stdcall*)(Args...)>()(args...) : RetT();
+        const auto addr = m_trampoline_addr.load(std::memory_order_acquire);
+        return addr ? reinterpret_cast<RetT(__stdcall*)(Args...)>(addr)(args...) : RetT();
     }
 
     /// @brief Calls the original function.
@@ -414,8 +417,8 @@ public:
     /// @return The result of calling the original function.
     /// @note This function will use the __fastcall calling convention.
     template <typename RetT = void, typename... Args> RetT fastcall(Args... args) {
-        std::scoped_lock lock{m_mutex};
-        return m_trampoline ? original<RetT(__fastcall*)(Args...)>()(args...) : RetT();
+        const auto addr = m_trampoline_addr.load(std::memory_order_acquire);
+        return addr ? reinterpret_cast<RetT(__fastcall*)(Args...)>(addr)(args...) : RetT();
     }
 
     /// @brief Calls the original function.
@@ -493,6 +496,7 @@ private:
     uint8_t* m_target{};
     uint8_t* m_destination{};
     Allocation m_trampoline{};
+    std::atomic<uintptr_t> m_trampoline_addr{0};
     std::vector<uint8_t> m_original_bytes{};
     std::vector<IpMapping> m_ip_mappings{};
     uintptr_t m_trampoline_size{};
