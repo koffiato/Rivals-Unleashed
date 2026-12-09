@@ -83,10 +83,6 @@ constexpr uint8_t   kSigXInputGetStateThunk[6]  = {
     0xFF, 0x25, 0x6E, 0xF1, 0x69, 0x00,
 };
 
-// Verified Horn concepts bound to R3 (native_ui_re.md Section 4)
-constexpr uint32_t kConceptHornRaceVehicle = 0x25u; // ConceptBreathControl
-constexpr uint32_t kConceptHornDefault     = 0x68u; // ConceptSayAllChat
-
 // DirectInput8 keyboard scancodes (DIK_*)
 constexpr uint8_t kDikEscape    = 0x01;
 constexpr uint8_t kDik1         = 0x02;
@@ -108,7 +104,6 @@ constexpr uint8_t kDikA         = 0x1E;
 constexpr uint8_t kDikS         = 0x1F;
 constexpr uint8_t kDikD         = 0x20;
 constexpr uint8_t kDikF         = 0x21;
-constexpr uint8_t kDikH         = 0x23;
 constexpr uint8_t kDikLShift    = 0x2A;
 constexpr uint8_t kDikZ         = 0x2C;
 constexpr uint8_t kDikX         = 0x2D;
@@ -195,8 +190,6 @@ std::atomic<float>            g_slowMoScale{1.0f};
 std::atomic<bool>             g_usingGamepad{false};
 
 // Trigger & suppression atomics
-std::atomic<bool>             g_suppressR3Horn{false};
-std::atomic<bool>             g_keyboardHDown{false};
 std::atomic<bool>             g_releaseLatchActive{false};
 std::atomic<ULONGLONG>        g_releaseLatchUntilMs{0};
 std::atomic<bool>             g_latchKbClear{true};
@@ -660,17 +653,6 @@ void TryDisarmReleaseLatch() noexcept {
         (g_latchKbClear.load(std::memory_order_acquire) && g_latchPadClear.load(std::memory_order_acquire))) {
         g_releaseLatchActive.store(false, std::memory_order_release);
     }
-}
-
-WORD GetConfiguredPadTriggerMask() noexcept {
-    const int btn = ru::Config::Get().photoModeControllerButton;
-    if (btn == 0) {
-        return kXInputLeftThumb;  // L3 (default, 100% unbound in vanilla NFS Rivals)
-    }
-    if (btn == 1) {
-        return kXInputRightThumb; // R3 (NFS 2015 parity)
-    }
-    return 0u; // Off
 }
 
 uint8_t GetConfiguredKeyboardToggleDik() noexcept {
@@ -1173,7 +1155,6 @@ void BuildPhotoModeUiViewModel(
     vm.showEffectsDrawer    = g_showEffectsDrawer;
     vm.isCopFaction         = g_isPlayerCop || IsCurrentHudCopFaction();
     vm.usingController      = g_usingGamepad.load(std::memory_order_acquire);
-    vm.controllerButtonMode = cfg.photoModeControllerButton;
     vm.isWorldPaused        = isPaused;
     vm.isLiveOnlineSession  = !pauseSupported;
     vm.isFreeFlyMode        = (cam.mode == CameraMode::FreeFly);
@@ -1446,12 +1427,11 @@ void EnterPhotoModeLocked(
     // 4. Reset per-session input/UI flags & clear any held trigger state
     g_uiHiddenByUser.store(false, std::memory_order_release);
     g_releaseLatchActive.store(false, std::memory_order_release);
-    g_suppressR3Horn.store(false, std::memory_order_release);
     g_padActiveTriggerDown    = false;
     g_padActiveTriggerHandled = false;
     ResetAllRepeatTimers();
 
-    // Snapshot currently held keys/buttons so holding the toggle key/L3/R3 to enter doesn't immediately re-trigger exit!
+    // Snapshot currently held keys/buttons so holding the toggle key/L3 to enter doesn't immediately re-trigger exit!
     uint8_t curKeys[256]{};
     (void)ru::display::GetRawKeyboardState(curKeys);
     std::memcpy(g_prevKeys, curKeys, sizeof(g_prevKeys));
@@ -1463,7 +1443,7 @@ void EnterPhotoModeLocked(
     g_padTrigDown             = false;
     g_padTrigFiredHold        = false;
     g_prevPadButtons          = g_hasPadSnapshot ? g_latestPad.wButtons : 0u;
-    g_entryWaitPadTrigRelease = g_hasPadSnapshot && ((g_latestPad.wButtons & GetConfiguredPadTriggerMask()) != 0u);
+    g_entryWaitPadTrigRelease = g_hasPadSnapshot && ((g_latestPad.wButtons & kXInputLeftThumb) != 0u);
     ReleaseSRWLockExclusive(&g_inputLock);
 
     // 5. Enable raw mouse capture & suppression
@@ -1505,7 +1485,6 @@ void ExitPhotoModeLocked(const char* reason) noexcept {
     // 1. Transition Inactive & arm ReleaseLatch immediately so exit keys/buttons never bleed into gameplay
     g_state.store(static_cast<uint8_t>(State::Inactive), std::memory_order_release);
     g_uiHiddenByUser.store(false, std::memory_order_release);
-    g_suppressR3Horn.store(false, std::memory_order_release);
     g_padActiveTriggerDown    = false;
     g_padActiveTriggerHandled = false;
     ResetAllRepeatTimers();
@@ -1575,7 +1554,6 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
         }
         ReleaseSRWLockExclusive(&g_inputLock);
         if (clearedActivePad) {
-            g_suppressR3Horn.store(false, std::memory_order_release);
             if (g_releaseLatchActive.load(std::memory_order_acquire)) {
                 g_latchPadClear.store(true, std::memory_order_release);
                 TryDisarmReleaseLatch();
@@ -1624,14 +1602,12 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
         return res;
     }
 
-    // Inactive gameplay: handle L3 / R3 stick-click Tap (<350ms Quick Snapshot) vs Hold (>=350ms Photo Mode)
-    const WORD trigMask = GetConfiguredPadTriggerMask();
-    if (trigMask == 0u || !ru::Config::Get().enablePhotoMode) {
-        g_suppressR3Horn.store(false, std::memory_order_release);
+    // Inactive gameplay: handle L3 stick-click Tap (<350ms Quick Snapshot) vs Hold (>=350ms Photo Mode)
+    if (!ru::Config::Get().enablePhotoMode) {
         return res;
     }
 
-    const bool trigDown = (raw.wButtons & trigMask) != 0u;
+    const bool trigDown = (raw.wButtons & kXInputLeftThumb) != 0u;
     const bool focused  = IsWindowFocusedSeh();
     const bool canOpen  = focused && CanEnterPhotoMode();
     const ULONGLONG nowMs = GetMonotonicTimeMs();
@@ -1669,13 +1645,8 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
     ReleaseSRWLockExclusive(&g_inputLock);
 
     if (maskFromGame) {
-        pState->Gamepad.wButtons &= static_cast<WORD>(~trigMask);
+        pState->Gamepad.wButtons &= static_cast<WORD>(~kXInputLeftThumb);
     }
-
-    // If R3 is configured and pressed, mask Horn concepts (0x25 / 0x68) in InputCache::getLevel
-    // without touching keyboard 'H'.
-    const bool isR3Selected = (trigMask == kXInputRightThumb);
-    g_suppressR3Horn.store(isR3Selected && maskFromGame, std::memory_order_release);
 
     if (fireEnterPm) {
         g_usingGamepad.store(true, std::memory_order_release);
@@ -1694,13 +1665,6 @@ float __fastcall Hooked_InputCacheGetLevel(void* self, uint32_t conceptId, bool 
         return 0.0f;
     }
 
-    // When R3 is configured and held, suppress ONLY Horn concepts (0x25 / 0x68) unless KB 'H' is held.
-    if (g_suppressR3Horn.load(std::memory_order_acquire) &&
-        (conceptId == kConceptHornRaceVehicle || conceptId == kConceptHornDefault) &&
-        !g_keyboardHDown.load(std::memory_order_acquire)) {
-        return 0.0f;
-    }
-
     return g_inputCacheGetLevelHook->fastcall<float>(self, conceptId, someFlag);
 }
 
@@ -1709,7 +1673,6 @@ bool PhotoModeKeyboardFilter(const uint8_t rawKeys[256], uint8_t mutableGameKeys
     if (!g_installed.load(std::memory_order_acquire)) {
         return false;
     }
-    g_keyboardHDown.store(KeyDown(rawKeys, kDikH), std::memory_order_release);
 
     if (IsPhotoModeActive()) {
         if (!IsSessionStillSafeWhileActive()) {
@@ -1855,7 +1818,6 @@ bool OnCameraPostFrameUpdate(
     ReleaseSRWLockShared(&g_inputLock);
 
     const WORD padBtns     = hasPad ? pad.wButtons : 0u;
-    const WORD padTrigMask = GetConfiguredPadTriggerMask();
     const bool focused     = IsWindowFocusedSeh();
     const bool captureBusy = IsCaptureCurrentlyBusy();
 
@@ -1923,24 +1885,22 @@ bool OnCameraPostFrameUpdate(
             g_usingGamepad.store(false, std::memory_order_release);
         }
 
-        // Track release of entry-hold keyboard toggle / stick-click before allowing them to exit Photo Mode
+        // Track release of entry-hold keyboard toggle / L3 before allowing them to exit Photo Mode
         const uint8_t toggleDik = GetConfiguredKeyboardToggleDik();
         if (g_entryWaitF2Release && !KeyDown(keys, toggleDik)) {
             g_entryWaitF2Release = false;
         }
-        if (!hasPad || (g_entryWaitPadTrigRelease && (padTrigMask == 0u || !PadDown(padBtns, padTrigMask)))) {
+        if (!hasPad || (g_entryWaitPadTrigRelease && !PadDown(padBtns, kXInputLeftThumb))) {
             g_entryWaitPadTrigRelease = false;
         }
 
-        // Stick-click hold (>= 350ms) while inside Photo Mode exits cleanly;
-        // quick tap (< 350ms) on L3 spot-focuses when in Manual Focus (never auto-switches AF -> MF),
-        // and quick tap (< 350ms) on R3 toggles Orbit <-> Free-Fly!
+        // L3 hold (>= 350ms) while inside Photo Mode exits cleanly;
+        // quick tap (< 350ms) on L3 spot-focuses when in Manual Focus (never auto-switches AF -> MF).
         bool padHoldExit      = false;
         bool lsTapManualFocus = false;
-        bool rsTapToggleCam   = false;
-        if (!captureBusy && !g_entryWaitPadTrigRelease && padTrigMask != 0u && hasPad) {
+        if (!captureBusy && !g_entryWaitPadTrigRelease && hasPad) {
             const ULONGLONG nowMs = GetMonotonicTimeMs();
-            if (PadDown(padBtns, padTrigMask)) {
+            if (PadDown(padBtns, kXInputLeftThumb)) {
                 if (!g_padActiveTriggerDown) {
                     g_padActiveTriggerDown    = true;
                     g_padActiveTriggerPressMs = nowMs;
@@ -1951,11 +1911,7 @@ bool OnCameraPostFrameUpdate(
                 }
             } else {
                 if (g_padActiveTriggerDown && !g_padActiveTriggerHandled) {
-                    if (padTrigMask == kXInputLeftThumb) {
-                        lsTapManualFocus = true;
-                    } else if (padTrigMask == kXInputRightThumb) {
-                        rsTapToggleCam = true;
-                    }
+                    lsTapManualFocus = true;
                 }
                 g_padActiveTriggerDown    = false;
                 g_padActiveTriggerHandled = false;
@@ -2029,15 +1985,10 @@ bool OnCameraPostFrameUpdate(
                                   PadPressedEdge(padBtns, g_prevPadButtons, kXInputY);
             uiIn.togglePause    = KeyPressedEdge(keys, g_prevKeys, kDikP) ||
                                   PadPressedEdge(padBtns, g_prevPadButtons, kXInputStart);
-            const bool rsToggleCam = (padTrigMask == kXInputRightThumb)
-                                         ? rsTapToggleCam
-                                         : PadPressedEdge(padBtns, g_prevPadButtons, kXInputRightThumb);
-            l3FocusPressed = (padTrigMask == kXInputLeftThumb)
-                                 ? lsTapManualFocus
-                                 : PadPressedEdge(padBtns, g_prevPadButtons, kXInputLeftThumb);
+            l3FocusPressed      = lsTapManualFocus;
             uiIn.toggleCamMode  = KeyPressedEdge(keys, g_prevKeys, kDikC) ||
                                   KeyPressedEdge(keys, g_prevKeys, kDikF) ||
-                                  rsToggleCam;
+                                  PadPressedEdge(padBtns, g_prevPadButtons, kXInputRightThumb);
             uiIn.sliderDelta    = 0.0f;
 
             const bool padAPressed = PadPressedEdge(padBtns, g_prevPadButtons, kXInputA);
@@ -2322,14 +2273,10 @@ void InstallPhotoMode() noexcept {
     ru::interp::SetPhotoModeCameraCallback(&OnCameraPostFrameUpdate);
 
     const Config cfg = ru::Config::Get();
-    const char* padBtnLabel =
-        (cfg.photoModeControllerButton == 0) ? "L3" :
-        (cfg.photoModeControllerButton == 1) ? "R3" : "Off";
     ru::log::Info(
-        "PhotoMode: Installed core controller (Enabled=%d, KB=0x%02X, Pad=%s, CaptureScale=%d, CropToGuide=%d).",
+        "PhotoMode: Installed core controller (Enabled=%d, KB=0x%02X, Pad=L3, CaptureScale=%d, CropToGuide=%d).",
         cfg.enablePhotoMode ? 1 : 0,
         static_cast<unsigned int>(GetConfiguredKeyboardToggleDik()),
-        padBtnLabel,
         cfg.photoModeCaptureScale,
         cfg.photoModeCropToGuide ? 1 : 0);
 }
@@ -2340,7 +2287,6 @@ void ShutdownPhotoMode() noexcept {
     }
 
     g_releaseLatchActive.store(false, std::memory_order_release);
-    g_suppressR3Horn.store(false, std::memory_order_release);
     g_pendingEnter.store(false, std::memory_order_release);
     g_pendingExit.store(false, std::memory_order_release);
     g_pendingQuickSnapshot.store(false, std::memory_order_release);

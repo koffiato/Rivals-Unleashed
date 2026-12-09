@@ -170,7 +170,6 @@ extern std::atomic<const void*> g_displayAnchorOptionAsset;
 constexpr size_t kXbox360L3DotCount = 23;
 
 extern std::atomic<const void*> g_xbox360L3TextData;
-extern std::atomic<const void*> g_xbox360R3TextData;
 extern std::array<std::atomic<void*>, kXbox360L3DotCount> g_xbox360L3DotDataPtrs;
 
 // ============================================================================
@@ -240,7 +239,7 @@ void PatchAmbientOcclusionFourthTier(void* aoOptionEnumAsset) noexcept;
 void OnPreInstantiateBlueprint(void* dataBusPtr, const char* rawAssetName);
 
 // SettingsMenuMod.cpp
-void OnXbox360CalloutTextDataPatched(const void* l3TextData, const void* r3TextData) noexcept;
+void OnXbox360CalloutTextDataPatched(const void* l3TextData) noexcept;
 void SyncXbox360L3VisualAlpha() noexcept;
 void* FindRenderProfileOptionDataSeh(const char* uniqueId) noexcept;
 void ApplyAudioSettingsLive() noexcept;

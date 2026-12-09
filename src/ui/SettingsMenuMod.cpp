@@ -60,7 +60,6 @@ std::atomic<const void*> g_displayAnchorBoolData{nullptr};
 std::atomic<const void*> g_displayAnchorOptionAsset{nullptr};
 
 std::atomic<const void*> g_xbox360L3TextData{nullptr};
-std::atomic<const void*> g_xbox360R3TextData{nullptr};
 std::array<std::atomic<void*>, kXbox360L3DotCount> g_xbox360L3DotDataPtrs{};
 
 // Allocator & shared scale helpers declared in SettingsMenuInternal.h
@@ -344,7 +343,6 @@ using FnButtonListRefreshList  = void(__fastcall*)(void*, uint32_t, uint32_t);
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 
 std::atomic<uint32_t> g_lastSyncedL3State{0xFFFFFFFFU};
-std::atomic<uint32_t> g_lastSyncedR3State{0xFFFFFFFFU};
 
 ru::NoDestruct<SafetyHookInline> g_getStringByIdHook{};
 ru::NoDestruct<SafetyHookInline> g_locMgrVt17Hook{};
@@ -2469,7 +2467,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
     }
 }
 
-// Live same-session Scaleform dirty-flag & Color.Alpha refresh for Gamepad diagram L3 / R3 callouts
+// Live same-session Scaleform dirty-flag & Color.Alpha refresh for Gamepad diagram L3 callout
 // (ClientRaceUIElementTextFieldEntity::vt24_draw @ 0x140913B20, 6 args from UIDrawList::dispatch 0x140376E22:
 //  rcx=drawSubObj, rdx=a2, r8=a3, r9=drawItem (+0x50=RGBA, +0x5C=Alpha), a5=UIRenderContext*, a6=elemCtx).
 void __fastcall Hooked_RaceTextFieldDraw(
@@ -2482,28 +2480,21 @@ void __fastcall Hooked_RaceTextFieldDraw(
     ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     if (drawSubObj != nullptr) {
         const void* const l3Data = g_xbox360L3TextData.load(std::memory_order_acquire);
-        const void* const r3Data = g_xbox360R3TextData.load(std::memory_order_acquire);
-        if (l3Data != nullptr || r3Data != nullptr) {
+        if (l3Data != nullptr) {
             const auto subAddr = reinterpret_cast<uintptr_t>(drawSubObj);
             uintptr_t mData = 0;
             if (SafeReadPtr(subAddr - 0x08ULL, mData) && mData != 0) {
-                const auto* const dataPtr = reinterpret_cast<const void*>(mData);
-                if (dataPtr == l3Data || dataPtr == r3Data) {
+                if (reinterpret_cast<const void*>(mData) == l3Data) {
                     const Config cfg = Config::Get();
-                    const bool l3Active = cfg.enablePhotoMode && (cfg.photoModeControllerButton == 0);
-                    const uint32_t curState =
-                        (cfg.enablePhotoMode ? 0x10U : 0U) |
-                        (static_cast<uint32_t>(cfg.photoModeControllerButton) & 0x0FU);
-                    auto& lastState = (dataPtr == l3Data) ? g_lastSyncedL3State : g_lastSyncedR3State;
-                    const uint32_t prevState = lastState.exchange(curState, std::memory_order_acq_rel);
+                    const bool l3Active = cfg.enablePhotoMode;
+                    const uint32_t curState = l3Active ? 1U : 0U;
+                    const uint32_t prevState = g_lastSyncedL3State.exchange(curState, std::memory_order_acq_rel);
                     if (prevState != curState) {
                         SyncXbox360L3VisualAlpha();
                         (void)ru::seh::SafeWriteU8(subAddr + 0x90ULL, uint8_t{1}); // m_textDirty -> syncText
-                        if (dataPtr == l3Data) {
-                            (void)ru::seh::SafeWriteU8(subAddr + 0x91ULL, uint8_t{1}); // m_colorDirty -> setColor
-                            if (IsPlausibleAddr(drawItem)) {
-                                WriteFieldSafe<float>(drawItem + 0x5CULL, l3Active ? 1.0f : 0.0f);
-                            }
+                        (void)ru::seh::SafeWriteU8(subAddr + 0x91ULL, uint8_t{1}); // m_colorDirty -> setColor
+                        if (IsPlausibleAddr(drawItem)) {
+                            WriteFieldSafe<float>(drawItem + 0x5CULL, l3Active ? 1.0f : 0.0f);
                         }
                     }
                 }
@@ -2780,7 +2771,7 @@ bool WriteXbox360L3AlphaIfValidSeh(uintptr_t l3Addr, float alpha) noexcept {
 
 void SyncXbox360L3VisualAlpha() noexcept {
     const Config cfg = Config::Get();
-    const bool l3Active = cfg.enablePhotoMode && (cfg.photoModeControllerButton == 0);
+    const bool l3Active = cfg.enablePhotoMode;
     if (const void* l3Data = g_xbox360L3TextData.load(std::memory_order_acquire); l3Data != nullptr) {
         if (!WriteXbox360L3AlphaIfValidSeh(reinterpret_cast<uintptr_t>(l3Data), l3Active ? 1.0f : 0.0f)) {
             const void* expected = l3Data;
@@ -2796,14 +2787,10 @@ void SyncXbox360L3VisualAlpha() noexcept {
     }
 }
 
-void OnXbox360CalloutTextDataPatched(const void* l3TextData, const void* r3TextData) noexcept {
+void OnXbox360CalloutTextDataPatched(const void* l3TextData) noexcept {
     if (l3TextData != nullptr) {
         g_xbox360L3TextData.store(l3TextData, std::memory_order_release);
         g_lastSyncedL3State.store(0xFFFFFFFFU, std::memory_order_release);
-    }
-    if (r3TextData != nullptr) {
-        g_xbox360R3TextData.store(r3TextData, std::memory_order_release);
-        g_lastSyncedR3State.store(0xFFFFFFFFU, std::memory_order_release);
     }
     SyncXbox360L3VisualAlpha();
 }
@@ -3031,9 +3018,7 @@ void ShutdownSettingsMenuMod() {
     }
 
     g_xbox360L3TextData.store(nullptr, std::memory_order_release);
-    g_xbox360R3TextData.store(nullptr, std::memory_order_release);
     g_lastSyncedL3State.store(0xFFFFFFFFU, std::memory_order_release);
-    g_lastSyncedR3State.store(0xFFFFFFFFU, std::memory_order_release);
 }
 
 } // namespace ru::ui

@@ -51,7 +51,6 @@ struct PhotoModeUiViewModel {
     bool showEffectsDrawer   = true;
     bool isCopFaction        = false; // False = Racer Red accent, True = Cop Cyan accent
     bool usingController     = false; // Adapts Paginator & Prompt Bar glyphs/labels
-    int  controllerButtonMode = 0;    // 0 = L3, 1 = R3 (NFS 2015), 2 = Off
 
     // Simulation & camera state badges
     bool isWorldPaused       = true;

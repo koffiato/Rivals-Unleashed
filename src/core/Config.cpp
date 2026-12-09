@@ -308,21 +308,6 @@ std::string FormatHexByteValue(int value) {
     return out;
 }
 
-int ParsePhotoModeControllerButton(std::string_view raw, int fallback) {
-    const std::string tok = NormalizeToken(raw);
-    if (tok == "l3" || tok == "leftstick" || tok == "leftthumb" || tok == "ls" || tok == "0") {
-        return 0;
-    }
-    if (tok == "r3" || tok == "rightstick" || tok == "rightthumb" || tok == "rs" || tok == "1") {
-        return 1;
-    }
-    if (tok == "off" || tok == "none" || tok == "disabled" || tok == "2") {
-        return 2;
-    }
-    const int parsed = ParseInt(raw, fallback);
-    return std::clamp(parsed, 0, 2);
-}
-
 int ParsePhotoModeCaptureScale(std::string_view raw, int fallback) {
     std::string tok = NormalizeToken(raw);
     if (!tok.empty() && tok.back() == '%') {
@@ -380,7 +365,6 @@ Config SanitizeConfig(Config cfg) noexcept {
     if (cfg.photoModeKeyboardKey < 2 || cfg.photoModeKeyboardKey > 0xFE) {
         cfg.photoModeKeyboardKey = 0x3C; // DIK_F2
     }
-    cfg.photoModeControllerButton = std::clamp(cfg.photoModeControllerButton, 0, 2);
     cfg.photoModeCaptureScale = std::clamp(cfg.photoModeCaptureScale, 0, 2);
     return cfg;
 }
@@ -732,11 +716,6 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                     ParsePhotoModeKeyboardKey(val, loaded.photoModeKeyboardKey);
                 continue;
             }
-            if (key == "photomodecontrollerbutton" || key == "controllerbutton" || key == "padbutton") {
-                loaded.photoModeControllerButton =
-                    ParsePhotoModeControllerButton(val, loaded.photoModeControllerButton);
-                continue;
-            }
             if (key == "photomodecapturescale" || key == "capturescale") {
                 loaded.photoModeCaptureScale =
                     ParsePhotoModeCaptureScale(val, loaded.photoModeCaptureScale);
@@ -820,7 +799,6 @@ bool Config::Save() {
     const std::string valEnableDiscordRP         = FormatBoolValue(snap.enableDiscordRichPresence);
     const std::string valEnablePhotoMode         = FormatBoolValue(snap.enablePhotoMode);
     const std::string valPhotoModeKeyboardKey    = FormatHexByteValue(snap.photoModeKeyboardKey);
-    const std::string valPhotoModeControllerBtn  = std::to_string(snap.photoModeControllerButton);
     const std::string valPhotoModeCaptureScale   = std::to_string(snap.photoModeCaptureScale);
     const std::string valPhotoModeCropToGuide    = FormatBoolValue(snap.photoModeCropToGuide);
 
@@ -899,7 +877,6 @@ bool Config::Save() {
     bool updatedEnableDiscordRP        = false;
     bool updatedEnablePhotoMode        = false;
     bool updatedPhotoModeKeyboardKey   = false;
-    bool updatedPhotoModeControllerBtn = false;
     bool updatedPhotoModeCaptureScale  = false;
     bool updatedPhotoModeCropToGuide   = false;
     bool hasGraphicsSection            = false;
@@ -997,8 +974,8 @@ bool Config::Save() {
                     updatedPhotoModeKeyboardKey = true;
                 } else if ((section == "photomode" || section.empty()) &&
                            (key == "photomodecontrollerbutton" || key == "controllerbutton" || key == "padbutton")) {
-                    line = ReplaceKeyLineValue(line, "PhotoModeControllerButton", valPhotoModeControllerBtn);
-                    updatedPhotoModeControllerBtn = true;
+                    // Strip obsolete legacy PhotoModeControllerButton key; L3 is fixed as the controller shortcut.
+                    dropLine = true;
                 } else if ((section == "photomode" || section.empty()) &&
                            (key == "photomodecapturescale" || key == "capturescale")) {
                     line = ReplaceKeyLineValue(line, "PhotoModeCaptureScale", valPhotoModeCaptureScale);
@@ -1131,9 +1108,6 @@ bool Config::Save() {
     }
     if (!updatedPhotoModeKeyboardKey) {
         insertUnderSection("PhotoMode", "photomode", "PhotoModeKeyboardKey = " + valPhotoModeKeyboardKey);
-    }
-    if (!updatedPhotoModeControllerBtn) {
-        insertUnderSection("PhotoMode", "photomode", "PhotoModeControllerButton = " + valPhotoModeControllerBtn);
     }
     if (!updatedPhotoModeCaptureScale) {
         insertUnderSection("PhotoMode", "photomode", "PhotoModeCaptureScale = " + valPhotoModeCaptureScale);
