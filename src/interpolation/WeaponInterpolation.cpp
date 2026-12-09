@@ -169,12 +169,6 @@ bool PatchVtableSlotVerified(
 } // namespace
 
 void ApplyWeaponInterpolation() {
-    const auto& cfg = ru::Config::Get();
-    if (!cfg.enableVehicleAndCamera && !cfg.enableUIAndHud) {
-        ru::log::Info("WeaponInterpolation skipped (disabled in config).");
-        return;
-    }
-
     constexpr uintptr_t kAddrWeaponCreateMid      = 0x1408F2878ULL;
     constexpr uintptr_t kAddrWeaponPostPhysicsMid = 0x1408FFD95ULL;
     if (!ru::mem::IsMemoryReadable(kAddrWeaponCreateMid, 16) ||

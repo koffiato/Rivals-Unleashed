@@ -1481,11 +1481,6 @@ void PollHeadphoneBinauralDiagnostics() noexcept {
 }
 
 void InstallHeadphoneBinauralFix() {
-    const Config cfg = Config::Get();
-    if (!cfg.fixHeadphoneBinaural) {
-        log::Info("HeadphoneBinauralFix: disabled by configuration (FixHeadphoneBinaural=false).");
-        return;
-    }
     if (g_hookInstalled.exchange(true, std::memory_order_acq_rel)) {
         return;
     }

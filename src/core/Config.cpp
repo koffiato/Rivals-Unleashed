@@ -382,36 +382,7 @@ Config SanitizeConfig(Config cfg) noexcept {
     }
     cfg.photoModeControllerButton = std::clamp(cfg.photoModeControllerButton, 0, 2);
     cfg.photoModeCaptureScale = std::clamp(cfg.photoModeCaptureScale, 0, 2);
-
-    // Discord Application IDs are 16-22 digit snowflakes; reject invalid values.
-    size_t idLen = 0;
-    bool idValid = true;
-    while (idLen < sizeof(cfg.discordClientId) && cfg.discordClientId[idLen] != '\0') {
-        const unsigned char ch = static_cast<unsigned char>(cfg.discordClientId[idLen]);
-        if (ch < '0' || ch > '9') {
-            idValid = false;
-            break;
-        }
-        ++idLen;
-    }
-    if (!idValid || idLen == 0 || idLen < 16 || idLen > 22) {
-        std::memset(cfg.discordClientId, 0, sizeof(cfg.discordClientId));
-    }
     return cfg;
-}
-
-void ParseDiscordClientId(std::string_view raw, char (&outBuf)[32]) noexcept {
-    const std::string v = Unquote(raw);
-    if (v.size() < 16 || v.size() > 22 || v.size() >= sizeof(outBuf)) {
-        return;
-    }
-    for (unsigned char ch : v) {
-        if (ch < '0' || ch > '9') {
-            return;
-        }
-    }
-    std::memset(outBuf, 0, sizeof(outBuf));
-    std::memcpy(outBuf, v.data(), v.size());
 }
 
 const char* FormatAudioSpeakersValue(AudioSpeakersMode mode) noexcept {
@@ -686,34 +657,7 @@ bool Config::Load(const std::filesystem::path& iniPath) {
             }
         }
 
-        if (section == "interpolation" || section.empty()) {
-            if (key == "enablevehicleandcamera") {
-                loaded.enableVehicleAndCamera = ParseBool(val, loaded.enableVehicleAndCamera);
-                continue;
-            }
-            if (key == "enablehelicoptersandprojectiles") {
-                loaded.enableHelicoptersAndProjectiles = ParseBool(val, loaded.enableHelicoptersAndProjectiles);
-                continue;
-            }
-            if (key == "enableuiandhud") {
-                loaded.enableUIAndHud = ParseBool(val, loaded.enableUIAndHud);
-                continue;
-            }
-            if (key == "fixdriveranimation") {
-                loaded.fixDriverAnimation = ParseBool(val, loaded.fixDriverAnimation);
-                continue;
-            }
-        }
-
         if (section == "audio" || section.empty()) {
-            if (key == "fixengineaudio") {
-                loaded.fixEngineAudio = ParseBool(val, loaded.fixEngineAudio);
-                continue;
-            }
-            if (key == "fixheadphonebinaural" || key == "headphonebinauralfix" || key == "fixheadphonesaudio") {
-                loaded.fixHeadphoneBinaural = ParseBool(val, loaded.fixHeadphoneBinaural);
-                continue;
-            }
             if (key == "mastervolume" || key == "volume") {
                 loaded.masterVolume = ParseMasterVolume(val, loaded.masterVolume);
                 continue;
@@ -734,16 +678,8 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 sawLegacyBorderlessKey = true;
                 continue;
             }
-            if (key == "fixhighdpiscaling") {
-                loaded.fixHighDpiScaling = ParseBool(val, loaded.fixHighDpiScaling);
-                continue;
-            }
             if (key == "useflipmodel" || key == "flipmodel") {
                 loaded.useFlipModel = ParseBool(val, loaded.useFlipModel);
-                continue;
-            }
-            if (key == "fixkeyboardinput") {
-                loaded.fixKeyboardInput = ParseBool(val, loaded.fixKeyboardInput);
                 continue;
             }
             if (key == "enableimpulsetriggers" || key == "impulsetriggers") {
@@ -769,14 +705,6 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.skipIntro = ParseBool(val, loaded.skipIntro);
                 continue;
             }
-            if (key == "skippableintro" || key == "introskippablewithanykey") {
-                loaded.skippableIntro = ParseBool(val, loaded.skippableIntro);
-                continue;
-            }
-            if (key == "fastloading") {
-                loaded.fastLoading = ParseBool(val, loaded.fastLoading);
-                continue;
-            }
             if (key == "singleplayerpause" || key == "pauseinsingleplayer") {
                 loaded.singlePlayerPause = ParseBool(val, loaded.singlePlayerPause);
                 continue;
@@ -785,19 +713,11 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.enableDiscordRichPresence = ParseBool(val, loaded.enableDiscordRichPresence);
                 continue;
             }
-            if (key == "discordclientid" || key == "discordappid") {
-                ParseDiscordClientId(val, loaded.discordClientId);
-                continue;
-            }
         }
 
         if (section == "discord") {
             if (key == "enablediscordrichpresence" || key == "discordrichpresence" || key == "enabled") {
                 loaded.enableDiscordRichPresence = ParseBool(val, loaded.enableDiscordRichPresence);
-                continue;
-            }
-            if (key == "discordclientid" || key == "discordappid" || key == "clientid" || key == "appid") {
-                ParseDiscordClientId(val, loaded.discordClientId);
                 continue;
             }
         }
@@ -897,7 +817,6 @@ bool Config::Save() {
     const std::string valSkipIntro               = FormatBoolValue(snap.skipIntro);
     const std::string valSinglePlayerPause       = FormatBoolValue(snap.singlePlayerPause);
     const std::string valEnableDiscordRP         = FormatBoolValue(snap.enableDiscordRichPresence);
-    const std::string valDiscordClientId         = snap.discordClientId;
     const std::string valEnablePhotoMode         = FormatBoolValue(snap.enablePhotoMode);
     const std::string valPhotoModeKeyboardKey    = FormatHexByteValue(snap.photoModeKeyboardKey);
     const std::string valPhotoModeControllerBtn  = std::to_string(snap.photoModeControllerButton);
@@ -976,7 +895,6 @@ bool Config::Save() {
     bool updatedSkipIntro              = false;
     bool updatedSinglePlayerPause      = false;
     bool updatedEnableDiscordRP        = false;
-    bool updatedDiscordClientId        = false;
     bool updatedEnablePhotoMode        = false;
     bool updatedPhotoModeKeyboardKey   = false;
     bool updatedPhotoModeControllerBtn = false;
@@ -1063,11 +981,6 @@ bool Config::Save() {
                             (section == "discord" && key == "enabled"))) {
                     line = ReplaceKeyLineValue(line, "EnableDiscordRichPresence", valEnableDiscordRP);
                     updatedEnableDiscordRP = true;
-                } else if ((section == "discord" || section == "gameplay" || section.empty()) &&
-                           (key == "discordclientid" || key == "discordappid" ||
-                            (section == "discord" && (key == "clientid" || key == "appid")))) {
-                    line = ReplaceKeyLineValue(line, "DiscordClientId", valDiscordClientId);
-                    updatedDiscordClientId = true;
                 } else if ((section == "photomode" || section.empty()) && key == "enablephotomode") {
                     line = ReplaceKeyLineValue(line, "EnablePhotoMode", valEnablePhotoMode);
                     updatedEnablePhotoMode = true;
@@ -1195,9 +1108,6 @@ bool Config::Save() {
     }
     if (!updatedEnableDiscordRP) {
         insertUnderSection("Discord", "discord", "EnableDiscordRichPresence = " + valEnableDiscordRP);
-    }
-    if (!updatedDiscordClientId && !valDiscordClientId.empty()) {
-        insertUnderSection("Discord", "discord", "DiscordClientId = " + valDiscordClientId);
     }
     if (!updatedEnablePhotoMode) {
         insertUnderSection("PhotoMode", "photomode", "EnablePhotoMode = " + valEnablePhotoMode);

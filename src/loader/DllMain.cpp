@@ -147,7 +147,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     {
         "IntroSkipFix",
         nullptr,
-        [](const Config& cfg) { gameplay::InstallIntroSkipFixes(cfg.skipIntro, cfg.skippableIntro); },
+        [](const Config& cfg) { gameplay::InstallIntroSkipFixes(cfg.skipIntro, true); },
         nullptr,
     },
     {
@@ -165,13 +165,13 @@ constexpr SubsystemDesc kSubsystems[] = {
     {
         "DiscordRichPresence",
         nullptr,
-        [](const Config& cfg) { gameplay::InstallDiscordRichPresence(cfg.enableDiscordRichPresence, cfg.discordClientId); },
+        [](const Config& cfg) { gameplay::InstallDiscordRichPresence(cfg.enableDiscordRichPresence, nullptr); },
         []() { gameplay::ShutdownDiscordRichPresence(true); },
     },
     {
         "LoadingFix",
         nullptr,
-        [](const Config& cfg) { gameplay::InstallLoadingFixes(cfg.fastLoading); },
+        [](const Config&) { gameplay::InstallLoadingFixes(true); },
         []() { gameplay::ShutdownLoadingFixes(); },
     },
     {
@@ -182,7 +182,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     },
     {
         "VehicleInterpolation",
-        [](const Config& cfg) noexcept { return cfg.enableVehicleAndCamera; },
+        nullptr,
         [](const Config&) { interp::ApplyVehicleInterpolation(); },
         nullptr,
     },
@@ -200,37 +200,37 @@ constexpr SubsystemDesc kSubsystems[] = {
     },
     {
         "DriverAndAeroInterpolation",
-        [](const Config& cfg) noexcept { return cfg.enableVehicleAndCamera || cfg.fixDriverAnimation; },
+        nullptr,
         [](const Config&) { interp::ApplyDriverAndAeroInterpolation(); },
         nullptr,
     },
     {
         "HelicopterInterpolation",
-        [](const Config& cfg) noexcept { return cfg.enableHelicoptersAndProjectiles; },
+        nullptr,
         [](const Config&) { interp::ApplyHelicopterInterpolation(); },
         []() { interp::ShutdownHelicopterInterpolation(); },
     },
     {
         "UIAndWorldInterpolation",
-        [](const Config& cfg) noexcept { return cfg.enableVehicleAndCamera || cfg.enableUIAndHud; },
+        nullptr,
         [](const Config&) { interp::ApplyUIAndWorldInterpolation(); },
         nullptr,
     },
     {
         "WeaponInterpolation",
-        [](const Config& cfg) noexcept { return cfg.enableVehicleAndCamera || cfg.enableUIAndHud; },
+        nullptr,
         [](const Config&) { interp::ApplyWeaponInterpolation(); },
         nullptr,
     },
     {
         "GinsuAudioFix",
-        [](const Config& cfg) noexcept { return cfg.fixEngineAudio; },
+        nullptr,
         [](const Config&) { audio::ApplyGinsuAudioFixes(); },
         []() { audio::ShutdownGinsuAudioFixes(); },
     },
     {
         "HeadphoneBinauralFix",
-        [](const Config& cfg) noexcept { return cfg.fixHeadphoneBinaural; },
+        nullptr,
         [](const Config&) { audio::InstallHeadphoneBinauralFix(); },
         []() { audio::ShutdownHeadphoneBinauralFix(); },
     },
@@ -305,27 +305,20 @@ void InitializeAllSubsystems() {
 
     const Config& cfg = Config::Get();
     log::Info(
-        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, VehCam=%d, Heli=%d, UI=%d, Driver=%d, Audio=%d, Binaural=%d, WinMode=%d, AA=%d, ResScale=%d, HighDPI=%d, Keyboard=%d, ImpulseTriggers=%d, SkipPopups=%d, SkipIntro=%d, SkippableIntro=%d, FastLoad=%d, SPPause=%d, DiscordRP=%d, Watchdog=%d",
+        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, WinMode=%d, FlipModel=%d, AA=%d, ResScale=%d, ImpulseTriggers=%d, MuteKbRumble=%d, Deadzone=%d%%, SkipPopups=%d, SkipIntro=%d, SPPause=%d, DiscordRP=%d, Watchdog=%d",
         GetBuildTargetName(),
         cfg.maxFps,
         cfg.vsync,
         cfg.antiLag2 ? 1 : 0,
-        cfg.enableVehicleAndCamera ? 1 : 0,
-        cfg.enableHelicoptersAndProjectiles ? 1 : 0,
-        cfg.enableUIAndHud ? 1 : 0,
-        cfg.fixDriverAnimation ? 1 : 0,
-        cfg.fixEngineAudio ? 1 : 0,
-        cfg.fixHeadphoneBinaural ? 1 : 0,
         static_cast<int>(cfg.windowMode),
+        cfg.useFlipModel ? 1 : 0,
         static_cast<int>(cfg.antiAliasing),
         cfg.resolutionScale,
-        cfg.fixHighDpiScaling ? 1 : 0,
-        cfg.fixKeyboardInput ? 1 : 0,
         cfg.enableImpulseTriggers ? 1 : 0,
+        cfg.muteControllerRumbleOnKeyboard ? 1 : 0,
+        cfg.stickDeadzone,
         cfg.skipServerShutdownPopups ? 1 : 0,
         cfg.skipIntro ? 1 : 0,
-        cfg.skippableIntro ? 1 : 0,
-        cfg.fastLoading ? 1 : 0,
         cfg.singlePlayerPause ? 1 : 0,
         cfg.enableDiscordRichPresence ? 1 : 0,
         cfg.hangWatchdog ? 1 : 0);
@@ -400,9 +393,7 @@ void OnProcessAttach(HINSTANCE hinstDLL) {
     g_isRivalsActive.store(true, std::memory_order_release);
 
     // Apply Per-Monitor DPI Awareness V2 immediately before any game window is created
-    if (cfg.fixHighDpiScaling) {
-        display::ApplyEarlyDpiFix();
-    }
+    display::ApplyEarlyDpiFix();
 
     // Arm Loader-Lock-safe deferred initialization (never suspends threads or installs hooks inside DllMain)
     engine::InstallEarlyExecutionContextHook(&InitializeAllSubsystems);

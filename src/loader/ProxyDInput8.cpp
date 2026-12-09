@@ -96,8 +96,7 @@ HRESULT WINAPI Proxy_DirectInput8Create(
 
     const HRESULT hr = g_pDirectInput8Create(hinst, dwVersion, riidltf, ppvOut, punkOuter);
     if (SUCCEEDED(hr) && punkOuter == nullptr && ppvOut && *ppvOut &&
-        ru::loader::IsRivalsActiveForProcess() &&
-        ru::Config::Get().fixKeyboardInput) {
+        ru::loader::IsRivalsActiveForProcess()) {
         ru::display::WrapDirectInput8Interface(riidltf, ppvOut);
     }
     return hr;

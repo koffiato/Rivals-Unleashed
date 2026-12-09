@@ -541,11 +541,6 @@ fb::IRaceVehicle* TryGetVehiclePhysics(const void* clientRaceVehicleComponent) {
 }
 
 void ApplyVehicleInterpolation() {
-    if (!ru::Config::Get().enableVehicleAndCamera) {
-        ru::log::Info("VehicleInterpolation: skipped (EnableVehicleAndCamera=false).");
-        return;
-    }
-
     LARGE_INTEGER freq{};
     if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
         // Deduplicate per-vehicle UpdateFrameDelta calls within ~0.25 ms (supports up to 4000 FPS).

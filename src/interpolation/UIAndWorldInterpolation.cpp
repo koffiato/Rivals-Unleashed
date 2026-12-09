@@ -708,67 +708,58 @@ bool AddVerifiedVtablePatch(
 } // namespace
 
 void ApplyUIAndWorldInterpolation() {
-    const auto& cfg = ru::Config::Get();
-
     // Procedural world mesh animations (wind/foliage/props) belong to world rendering.
-    if (cfg.enableVehicleAndCamera || cfg.enableUIAndHud) {
-        TryInstallVerifiedMidHook(
-            0x1406AF293ULL,
-            0x1406AEC38ULL,
-            0x1406AFF07ULL,
-            [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
-                if (!ctx.r12) {
-                    return;
-                }
-                const char* viewInfo = *reinterpret_cast<const char* const*>(ctx.r12 + 0x8);
-                if (!viewInfo) {
-                    return;
-                }
-                const float simDeltaTime = fb::clamp(*reinterpret_cast<const float*>(viewInfo + 0x210), 0.0f, 0.25f);
-                constexpr float kDt30 = 1.0f / 30.0f;
-                ctx.xmm2.f32[0] *= (simDeltaTime / kDt30);
-            },
-            s_rigidMeshProcAnimMidHook,
-            "RigidMeshProcAnim");
+    TryInstallVerifiedMidHook(
+        0x1406AF293ULL,
+        0x1406AEC38ULL,
+        0x1406AFF07ULL,
+        [](SafetyHookContext& ctx) {
+            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+            if (!ctx.r12) {
+                return;
+            }
+            const char* viewInfo = *reinterpret_cast<const char* const*>(ctx.r12 + 0x8);
+            if (!viewInfo) {
+                return;
+            }
+            const float simDeltaTime = fb::clamp(*reinterpret_cast<const float*>(viewInfo + 0x210), 0.0f, 0.25f);
+            constexpr float kDt30 = 1.0f / 30.0f;
+            ctx.xmm2.f32[0] *= (simDeltaTime / kDt30);
+        },
+        s_rigidMeshProcAnimMidHook,
+        "RigidMeshProcAnim");
 
-        TryInstallVerifiedMidHook(
-            0x14029AD4AULL,
-            0x140299BA0ULL,
-            0x14029BA11ULL,
-            [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
-                // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8;
-                // orig_rsp + 0x48 (StaticModelProxy::cullCallback builder slot) lives at ctx.rsp + 0x50.
-                constexpr size_t kSafetyHookMidRspShift = sizeof(uintptr_t);
-                uintptr_t builderAddr = 0;
-                uintptr_t viewInfoAddr = 0;
-                float rawDt = 0.0f;
-                if (!ctx.rsp ||
-                    !ru::seh::SafeReadPtr(ctx.rsp + 0x48ULL + kSafetyHookMidRspShift, builderAddr) ||
-                    !ru::seh::IsPlausibleAlignedPtr(builderAddr, 8u) ||
-                    !ru::seh::SafeReadPtr(builderAddr + 0x8ULL, viewInfoAddr) ||
-                    !ru::seh::IsPlausibleAlignedPtr(viewInfoAddr, 8u) ||
-                    !ru::seh::SafeReadF32(viewInfoAddr + 0x210ULL, rawDt) ||
-                    !std::isfinite(rawDt)) {
-                    return;
-                }
-                const float simDeltaTime = fb::clamp(rawDt, 0.0f, 0.25f);
-                constexpr float kDt30 = 1.0f / 30.0f;
-                ctx.xmm5.f32[0] *= (simDeltaTime / kDt30);
-            },
-            s_staticMeshProcAnimMidHook,
-            "StaticMeshProcAnim");
-    }
-
-    if (!cfg.enableUIAndHud) {
-        ru::log::Info("UIAndWorldInterpolation: UI/HUD hooks skipped (disabled in config).");
-        return;
-    }
+    TryInstallVerifiedMidHook(
+        0x14029AD4AULL,
+        0x140299BA0ULL,
+        0x14029BA11ULL,
+        [](SafetyHookContext& ctx) {
+            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+            // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8;
+            // orig_rsp + 0x48 (StaticModelProxy::cullCallback builder slot) lives at ctx.rsp + 0x50.
+            constexpr size_t kSafetyHookMidRspShift = sizeof(uintptr_t);
+            uintptr_t builderAddr = 0;
+            uintptr_t viewInfoAddr = 0;
+            float rawDt = 0.0f;
+            if (!ctx.rsp ||
+                !ru::seh::SafeReadPtr(ctx.rsp + 0x48ULL + kSafetyHookMidRspShift, builderAddr) ||
+                !ru::seh::IsPlausibleAlignedPtr(builderAddr, 8u) ||
+                !ru::seh::SafeReadPtr(builderAddr + 0x8ULL, viewInfoAddr) ||
+                !ru::seh::IsPlausibleAlignedPtr(viewInfoAddr, 8u) ||
+                !ru::seh::SafeReadF32(viewInfoAddr + 0x210ULL, rawDt) ||
+                !std::isfinite(rawDt)) {
+                return;
+            }
+            const float simDeltaTime = fb::clamp(rawDt, 0.0f, 0.25f);
+            constexpr float kDt30 = 1.0f / 30.0f;
+            ctx.xmm5.f32[0] *= (simDeltaTime / kDt30);
+        },
+        s_staticMeshProcAnimMidHook,
+        "StaticMeshProcAnim");
 
     // 1. ClientUIVehicleDisplayEntity::update -> read ClientRaceVehicleComponent::m_interpolatedTransform (+0x13F0)
     // Only redirect if VehicleInterpolation actually expanded ClientRaceVehicleComponent to 0x1530.
-    if (cfg.enableVehicleAndCamera && IsVehicleInterpolationActive()) {
+    if (IsVehicleInterpolationActive()) {
         constexpr uint8_t kExp1[2] = {0x60, 0x13};
         constexpr uint8_t kExp2[2] = {0x70, 0x13};
         constexpr uint8_t kExp3[2] = {0x80, 0x13};

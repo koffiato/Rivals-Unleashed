@@ -1858,9 +1858,6 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE SetCooperativeLevel(HWND hwnd, DWORD dwFlags) override {
-        if (!ru::Config::Get().fixKeyboardInput) {
-            return m_real->SetCooperativeLevel(hwnd, dwFlags);
-        }
         DWORD adjusted = (dwFlags & ~static_cast<DWORD>(DISCL_EXCLUSIVE)) | DISCL_NONEXCLUSIVE;
         if ((adjusted & (DISCL_FOREGROUND | DISCL_BACKGROUND)) == 0) {
             adjusted |= DISCL_FOREGROUND;
@@ -2127,9 +2124,6 @@ HRESULT WINAPI Hooked_DirectInput8Create(
 } // namespace
 
 void ApplyEarlyDpiFix() {
-    if (!ru::Config::Get().fixHighDpiScaling) {
-        return;
-    }
     // Safe to call from DllMain: never invokes LoadLibraryW.
     ApplyDpiFixInternal(false);
 }
@@ -2140,9 +2134,7 @@ void InstallDisplayAndInputHooks() {
     }
     g_shuttingDownWindowWorker.store(false, std::memory_order_release);
 
-    const auto& cfg = ru::Config::Get();
-
-    if (cfg.fixHighDpiScaling && !g_dpiFixApplied.load(std::memory_order_acquire)) {
+    if (!g_dpiFixApplied.load(std::memory_order_acquire)) {
         ApplyDpiFixInternal(true);
     }
 

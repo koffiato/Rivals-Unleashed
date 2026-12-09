@@ -1058,9 +1058,6 @@ void OnGinsuClampSamplesRcx(SafetyHookContext& ctx) {
 } // namespace
 
 void ApplyGinsuAudioFixes() {
-    if (!Config::Get().fixEngineAudio) {
-        return;
-    }
     if (g_audioPatched.exchange(true, std::memory_order_acq_rel)) {
         return;
     }

@@ -632,8 +632,9 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
              low == "-window.fullscreenautosize" ||
              low == "-dxdisplay.fullscreenmodeenable" ||
              low == "-dxdisplay.fullscreen" ||
-             low == "-gamerender.fullscreen") ||
-            (cfg.fixDriverAnimation && (low == "-ant.interpolateposes" || low == "-ant.forceposeupdate"));
+             low == "-gamerender.fullscreen" ||
+             low == "-ant.interpolateposes" ||
+             low == "-ant.forceposeupdate");
 
         if (managedFlag) {
             if (i + 1 < argcOld && isOptionValueToken(argvOld[i + 1])) {
@@ -748,12 +749,10 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
         args.emplace_back("1");
     }
 
-    if (cfg.fixDriverAnimation) {
-        args.emplace_back("-Ant.InterpolatePoses");
-        args.emplace_back("0");
-        args.emplace_back("-Ant.ForcePoseUpdate");
-        args.emplace_back("1");
-    }
+    args.emplace_back("-Ant.InterpolatePoses");
+    args.emplace_back("0");
+    args.emplace_back("-Ant.ForcePoseUpdate");
+    args.emplace_back("1");
 
     // High-FPS / high-speed VisualTerrain & TerrainStreaming settings (preventing distant mountain VT
     // atlas tile thrashing, mip-skip square artifacts, 4-bit CLOD nibble overflow, fixed node pool
@@ -1638,7 +1637,7 @@ void ApplySettingsToContainer(
         return;
     }
 
-    if (typeInfo == g_settingsMeta.ciAntSettings && cfg.fixDriverAnimation) {
+    if (typeInfo == g_settingsMeta.ciAntSettings) {
         AcquireSRWLockExclusive(&g_settingsSyncLock);
         if (g_settingsMeta.offInterpolatePoses != 0) {
             auto* ipPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offInterpolatePoses);

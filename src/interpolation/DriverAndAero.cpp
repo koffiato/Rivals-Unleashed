@@ -43,11 +43,6 @@ void __fastcall hkAnimatedDriverOnFrameInterpolationUpdate(
 }
 
 void ApplyAnimatedDriverPatches() {
-    if (!ru::Config::Get().fixDriverAnimation) {
-        ru::log::Info("DriverAndAero: skipped driver animation pass patches (FixDriverAnimation=false).");
-        return;
-    }
-
     // Verified vtable slots & updater registration bytes for ClientAnimatedDriverComponent
     // (.pdata: 0x14087BBD0..0x14087BCE3 ctor, 0x14087C3B0..0x14087C452 updater check).
     constexpr uintptr_t kAddrDriverSlotReqFI  = 0x14154E4B8ULL;
@@ -432,11 +427,6 @@ void __fastcall hkAnimOnFrameInterpolationUpdate(
 }
 
 void ApplyActiveAeroPatches() {
-    if (!ru::Config::Get().enableVehicleAndCamera) {
-        ru::log::Info("DriverAndAero: skipped active aero interpolation (EnableVehicleAndCamera=false).");
-        return;
-    }
-
     // Verified ClientAnimationComponent primary vtable starts at 0x14154E620 (slot[0] = 0x14086A100):
     //   slot[7]  @ 0x14154E658 = 0x1407DB280 (onDeinit)
     //   slot[8]  @ 0x14154E660 = 0x1407D4B80 (deleting destructor — shared with ClientRaceLightComponent)

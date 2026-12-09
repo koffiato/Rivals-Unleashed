@@ -31,12 +31,6 @@ struct Config {
     int maxFps = -1;             // -1 = display refresh rate, 0 = unlimited, >=30 = custom FPS cap
     int vsync = -1;              // -1 = game default, 0 = force off, 1 = force on
     bool antiLag2 = true;        // AMD Radeon Anti-Lag 2 DX11 (auto-gated behind driver detection)
-    bool enableVehicleAndCamera = true;
-    bool enableHelicoptersAndProjectiles = true;
-    bool enableUIAndHud = true;
-    bool fixDriverAnimation = true;
-    bool fixEngineAudio = true;
-    bool fixHeadphoneBinaural = true;
     int masterVolume = 100;      // 0..100 overall EAAudioCore DacAmplitude percentage
     AudioSpeakersMode speakers = AudioSpeakersMode::Stereo;
     WindowMode windowMode = WindowMode::Borderless;
@@ -44,18 +38,13 @@ struct Config {
     AntiAliasingMode antiAliasing = AntiAliasingMode::SMAA;
     int resolutionScale = 100;
     bool hbaoFull = false;
-    bool fixHighDpiScaling = true;
-    bool fixKeyboardInput = true;
     bool enableImpulseTriggers = true;
     bool muteControllerRumbleOnKeyboard = true;
     int stickDeadzone = 22; // 0..30 percent (vanilla default 22%; 0 = no deadzone)
     bool skipServerShutdownPopups = true;
     bool skipIntro = false;
-    bool skippableIntro = true;
-    bool fastLoading = true;
     bool singlePlayerPause = true;
     bool enableDiscordRichPresence = true;
-    char discordClientId[32]{};
     bool enablePhotoMode = true;
     int photoModeKeyboardKey = 0x3C;   // DirectInput8 DIK scancode (default 0x3C = F2; 1..254, excluding Esc 0x01)
     int photoModeControllerButton = 0; // 0 = L3 (unbound in vanilla), 1 = R3 (NFS 2015), 2 = Off

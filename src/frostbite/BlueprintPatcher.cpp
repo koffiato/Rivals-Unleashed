@@ -1551,15 +1551,8 @@ void InstallBlueprintPatcher() {
         return;
     }
 
-    const Config& cfg = Config::Get();
-    g_enableRuleA  = cfg.enableVehicleAndCamera;
-    g_enableRuleBC = cfg.enableUIAndHud;
-
-    if (!g_enableRuleA && !g_enableRuleBC &&
-        g_preInstantiateCallbackCount.load(std::memory_order_acquire) == 0) {
-        log::Info("BlueprintPatcher: vehicle and UI interpolation disabled; deferring blueprint hooks.");
-        return;
-    }
+    g_enableRuleA  = true;
+    g_enableRuleBC = true;
 
     EnsurePreEntityBusHooksInstalled();
 }

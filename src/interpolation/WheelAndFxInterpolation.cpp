@@ -714,11 +714,6 @@ void ApplyEmitterRibbonPatches() {
 void ApplyWheelAndFxInterpolation() {
     ApplyEmitterRibbonPatches();
 
-    if (!ru::Config::Get().enableVehicleAndCamera) {
-        ru::log::Info("WheelAndFxInterpolation: vehicle/FX sync skipped (EnableVehicleAndCamera=false).");
-        return;
-    }
-
     ApplyWheelNfsPatches();
     ApplyRaceLightPatches();
     ApplyFxComponentPatches();

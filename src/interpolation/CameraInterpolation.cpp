@@ -928,7 +928,6 @@ void ApplyCameraInterpolation() {
     // Always arm RenderView::setNearPlane (0x1405AF460) verification and ClientCameraView::postFrameUpdate
     // (0x1402C8710) in standby (zero-cost pass-through when inactive) so live GAME Settings Photo Mode
     // toggling works even if launched with EnablePhotoMode=false.
-    const Config cfg = ru::Config::Get();
     if (ru::mem::IsMemoryReadable(kAddrRenderViewSetNearPlane, sizeof(kPrologRenderViewSetNearPlane)) &&
         std::memcmp(
             reinterpret_cast<const void*>(kAddrRenderViewSetNearPlane),
@@ -948,31 +947,6 @@ void ApplyCameraInterpolation() {
         kAddrClientCameraViewPostFrameEnd);
 
     constexpr uintptr_t kExpectedVtDtor = 0x1400F07C0ULL;
-
-    if (!cfg.enableVehicleAndCamera) {
-        if (ru::mem::IsMemoryReadable(kCinebotCameraVtDtor, sizeof(uintptr_t)) &&
-            *reinterpret_cast<const uintptr_t*>(kCinebotCameraVtDtor) == kExpectedVtDtor) {
-            void* origDtor = reinterpret_cast<void*>(kExpectedVtDtor);
-            o_dtor.store(reinterpret_cast<DtorFn>(origDtor), std::memory_order_release);
-            if (ru::mem::PatchVtableSlot(
-                    kCinebotCameraVtDtor,
-                    reinterpret_cast<void*>(&Hook_CinebotCamera_Dtor),
-                    &origDtor)) {
-                o_dtor.store(reinterpret_cast<DtorFn>(origDtor), std::memory_order_release);
-            } else {
-                o_dtor.store(nullptr, std::memory_order_release);
-            }
-        }
-        InstallVerifiedSafetyHook(
-            kAddrCinebotCameraPostFrameUpdate,
-            reinterpret_cast<void*>(&Hook_CinebotCamera_PostFrameUpdate),
-            g_postFrameUpdateHook,
-            "CinebotCamera::postFrameUpdate",
-            kPrologCinebotPostFrameUpdate,
-            0x1400F7DFCULL);
-        ru::log::Info("CameraInterpolation skipped (disabled in config; Hideout camera state fix + Photo Mode standby hook active).");
-        return;
-    }
 
     // Verify all 5 CinebotCamera vtable slots before hooking or patching.
     constexpr uintptr_t kExpectedVtOnEvent       = 0x1400F5C40ULL;

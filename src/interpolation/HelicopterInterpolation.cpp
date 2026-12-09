@@ -1482,11 +1482,6 @@ bool VerifyBinaryTargets() {
 } // namespace
 
 void ApplyHelicopterInterpolation() {
-    if (!ru::Config::Get().enableHelicoptersAndProjectiles) {
-        ru::log::Info("HelicopterInterpolation: skipped (EnableHelicoptersAndProjectiles=false).");
-        return;
-    }
-
     if (!ru::mem::IsMainExecutableRivalsX64()) {
         return;
     }
