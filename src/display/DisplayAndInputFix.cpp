@@ -1530,7 +1530,9 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
         // Upgrade legacy BitBlt DISCARD swapchains to DXGI_SWAP_EFFECT_FLIP_DISCARD (+ ALLOW_TEARING
         // when supported) for Independent Flip / DWM bypass and lower latency. Keep BufferCount=3
         // (TripleBufferingEnable=1) intact so Flip Model never stalls against scanout under RenderAheadLimit=2.
+        const bool wantFlipModel = ru::Config::Get().useFlipModel;
         const bool canTryFlip =
+            wantFlipModel &&
             localDesc.SampleDesc.Count <= 1u &&
             localDesc.BufferCount >= 2u &&
             (localDesc.SwapEffect == DXGI_SWAP_EFFECT_DISCARD ||

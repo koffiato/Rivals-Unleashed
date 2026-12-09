@@ -2100,8 +2100,10 @@ bool OnCameraPostFrameUpdate(
 
             // Smooth raw mouse orbit/look (divide radians by dt so Camera::Update's * dt yields exact radians)
             constexpr float kMouseSensitivityRadPerCount = 0.0028f;
-            const float mouseYawRate   = (static_cast<float>(mouse.deltaX) * kMouseSensitivityRadPerCount) / dt;
-            const float mousePitchRate = (static_cast<float>(mouse.deltaY) * kMouseSensitivityRadPerCount) / dt;
+            const float mouseSensScale = std::clamp(Config::Get().photoModeMouseSensitivity, 0.1f, 5.0f);
+            const float radPerCount    = kMouseSensitivityRadPerCount * mouseSensScale;
+            const float mouseYawRate   = (static_cast<float>(mouse.deltaX) * radPerCount) / dt;
+            const float mousePitchRate = (static_cast<float>(mouse.deltaY) * radPerCount) / dt;
 
             camIn.moveForward   = fb::clamp(kbFwd + padFwd, -1.0f, 1.0f);
             camIn.moveRight     = fb::clamp(kbRight + padRight, -1.0f, 1.0f);

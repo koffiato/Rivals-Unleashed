@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "input/ImpulseTriggerFix.h"
 
+#include "core/Config.h"
 #include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -1105,7 +1106,9 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
         ru::display::NotifyGamepadActivity();
     }
 
-    const bool suppressRumble = simPaused || ru::display::IsKeyboardActiveInputDevice();
+    const bool muteOnKeyboard =
+        Config::Get().muteControllerRumbleOnKeyboard && ru::display::IsKeyboardActiveInputDevice();
+    const bool suppressRumble = simPaused || muteOnKeyboard;
     if (!suppressRumble && hasPad && pad.connectedSlotPlusOne > 0 &&
         (pad.connectedSlotPlusOne - 1U) < kMaxXInputUsers) {
         g_pauseXInputSilenced[pad.connectedSlotPlusOne - 1U].store(false, std::memory_order_release);
@@ -1220,7 +1223,9 @@ DWORD WINAPI hkXInputSetState(DWORD dwUserIndex, XInputVibration* pVibration) {
     const auto origSetState = g_origXInputSetState.load(std::memory_order_acquire);
 
     const bool simPaused      = ru::engine::IsSimulationPaused();
-    const bool suppressRumble = simPaused || ru::display::IsKeyboardActiveInputDevice();
+    const bool muteOnKeyboard =
+        Config::Get().muteControllerRumbleOnKeyboard && ru::display::IsKeyboardActiveInputDevice();
+    const bool suppressRumble = simPaused || muteOnKeyboard;
     if (!g_enabled.load(std::memory_order_acquire)) {
         if (dwUserIndex < kMaxXInputUsers && pVibration != nullptr) {
             if (suppressRumble) {
