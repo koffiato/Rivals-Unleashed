@@ -133,11 +133,11 @@ ru::seh::FaultSite g_advanceCountdownFault{"EventSpawnerFix::AdvanceCountdown"};
 
 // Note on ServerHotPursuitRacerGameModeLauncherEntity::onLaunchMsg (0x140B658B0):
 // Erasing the player from m_forwardPromptPlayers (+0x290, sentinel +0x298) at 0x140B65968..0x140B659A7
-// BEFORE the server-side canShowPrompt re-check (0x140B659D0) is intentional HUD protocol tracking:
-// the client already closed its local prompt when sending LaunchMsg (msg 8, 0x1409B8AF0), so if
-// 0x140B659D0 transiently fails and returns early in WaitingForParticipants, clearing +0x298 allows
-// WaitingForParticipants::update (0x140B6C180..0x140B6C223) to re-send ShowStartPrompt (msg 2) on the
-// next tick rather than leaving a stationary player permanently promptless.
+// BEFORE the server-side canShowPrompt re-check (0x140B659D0 -> vt[+0xF0] 0x140B61C10) is intentional
+// HUD protocol tracking: the client already closed its local prompt before sending LaunchMsg, so if
+// canShowPrompt transiently fails and returns early in WaitingForParticipants, clearing +0x298 allows
+// WaitingForParticipants::update (0x140B6C040..0x140B6C343) to re-send the start prompt on the next
+// tick rather than leaving a stationary player permanently promptless.
 
 uintptr_t ResolveActiveHotPursuitLauncherFromSpawnerSeh(
     uintptr_t spawnerAddr,
@@ -175,7 +175,9 @@ uintptr_t ResolveActiveHotPursuitLauncherFromSpawnerSeh(
                 continue;
             }
 
-            // Probe entity layouts before invoking state-machine getters.
+            // Probe entity layouts before invoking state-machine getters:
+            // spawner+0x6D0 lies inside state k4 (StateMachineState::enterFn @ +0x8, object size 0x7E0);
+            // hp+0x780 is activeGameMode (object size 0x788).
             (void)*reinterpret_cast<const volatile uint8_t*>(spawnerAddr + 0x6D0ULL);
             (void)*reinterpret_cast<const volatile uint8_t*>(hpAddr + 0x780ULL);
 
@@ -262,7 +264,7 @@ bool ApplySpawnerFreeRoamWaitOverrideSeh(uintptr_t spawnerAddr, bool& outSpawned
     __try {
         // Allow WaitingForAiAliveState::update (0x140B7A551: cmp byte ptr [rsi+0x405], 0) to
         // advance after the 3.0s spawn window even if Heat-4 pursuit aggroed spawned AI cops
-        // out of FreeRoam (player+0x4F8), avoiding the 15.0s stall/abort @ 0x140B7A488.
+        // out of FreeRoam (player+0x4F8), avoiding the 15.0s deadline (+0x3F8) abort @ 0x140B7A488.
         *reinterpret_cast<uint8_t*>(spawnerAddr + 0x405ULL) = 1u;
 
         // m_spawnedAiPlayers RB-tree sentinel is at +0x2F8 and begin node is at +0x300
@@ -315,6 +317,7 @@ void __fastcall Hooked_SpawnerOnAiSpawnSucceeded(void* spawner, void* spawnedAiV
     uintptr_t spawnerState = 0;
     const uintptr_t hpAddr = ResolveActiveHotPursuitLauncherFromSpawnerSeh(spawnerAddr, spawnerState);
     if (hpAddr != 0) {
+        CaptureSpawnerFallbackStartPosSeh(spawnerAddr);
         bool spawnedEmpty = false;
         if (ApplySpawnerFreeRoamWaitOverrideSeh(spawnerAddr, spawnedEmpty)) {
             log::Info(
@@ -334,10 +337,12 @@ void __fastcall Hooked_SpawnerOnAiSpawnFailed(void* spawner) {
 
     const FnSpawnerOnAiSpawnSucceeded origSucceeded = g_origSpawnerOnAiSpawnSucceeded.load(std::memory_order_acquire);
     if (hpAddr != 0 && origSucceeded != nullptr) {
-        // Gate A (async fallback): AI spawn manager (0x140B58790) rejected spawn in WaitingForAiSpawnState (+0x4E8)
+        // Gate A (async fallback): AI budget / slot reclamation (ServerAiDirectorEntity ->
+        // ServerWorldInstancingEntity 0x140B509D0) rejected spawn in WaitingForAiSpawnState (+0x4E8)
         // due to full Heat-4 ambient cop AI budget -> promote cleanly via empty-vector onAiSpawnSucceeded
         // so HP transitions WaitingForAiSpawn (+0x438) -> WaitingForAiAlive (+0x4D8) -> Countdown (+0x578).
         if (spawnerState == (spawnerAddr + 0x4E8ULL)) {
+            CaptureSpawnerFallbackStartPosSeh(spawnerAddr);
             uintptr_t emptyAiVec[4] = {0, 0, 0, 0};
             origSucceeded(spawner, emptyAiVec);
             bool spawnedEmpty = false;
@@ -426,8 +431,9 @@ bool __fastcall Hooked_AiWaypointRacerDoSpawn(void* listener, void* pendingPlaye
     if (hpAddr != 0 && spawnerState == (spawnerAddr + 0x4E8ULL) &&
         g_origSpawnerOnAiSpawnSucceeded.load(std::memory_order_acquire) != nullptr) {
         // Mirror Frostbite's multiplayer 0-AI-slot path @ 0x140B27978..0x140B27A03 so 0x140B7CB30
-        // creates [spawner+0x3B0] and returns true to 0x140B7A735, registering the human Racer in
-        // spawner->m_pendingPlayers (+0x2C0 @ 0x140B7A7A9) instead of launching with 0 participants!
+        // creates [spawner+0x3B0] via fb::spawnAiGroupEntity (0x140B58790) and returns true to
+        // 0x140B7A735, registering the human Racer in spawner->m_pendingPlayers (+0x2C0, lea @
+        // 0x140B7A794, insert @ 0x140B7A7A9) instead of launching with 0 participants!
         uintptr_t emptyAiVec[4] = {0, 0, 0, 0};
         Hooked_SpawnerOnAiSpawnSucceeded(reinterpret_cast<void*>(spawnerAddr), emptyAiVec);
         log::Info(
@@ -460,7 +466,8 @@ void OnHpSpawnerEmptyCopList(SafetyHookContext& ctx) {
     }
 
     // Gate C: 0 participants in 0x140B7D080 @ 0x140B7DE12. Capture [spawner+0x420] for centroid fallback
-    // and redirect to 0x140B7DE21 (registers ebx=1 & r13=spawner match 0x140B7DE10: jne 0x140B7DE21).
+    // and redirect to 0x140B7DE21 (fb::findFirstClearBit(&[r13+0x3C0]) -> createGameMode 0x140B6ED20;
+    // registers ebx=1 & r13=spawner match 0x140B7DE10: jne 0x140B7DE21).
     CaptureSpawnerFallbackStartPosSeh(ctx.r13);
     ctx.rip = kAddrSpawnerCreateCopGameMode;
     log::Info(
@@ -691,6 +698,8 @@ void ShutdownEventSpawnerFix() {
         g_origAiWaypointRacerCanSpawn.store(nullptr, std::memory_order_release);
         g_origSpawnerOnAiSpawnFailed.store(nullptr, std::memory_order_release);
         g_origSpawnerOnAiSpawnSucceeded.store(nullptr, std::memory_order_release);
+    } else {
+        log::Warn("HotPursuitFix: active calls did not drain during shutdown; retaining hook trampolines.");
     }
 }
 
