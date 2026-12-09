@@ -193,7 +193,8 @@ void ApplyVehicleComponentInterpolation(
     ClientRaceVehicleComponentLayout* self,
     float rawFactor,
     bool forceWrite,
-    uint32_t rawBodyTagW) {
+    uint32_t rawBodyTagW,
+    bool publishBodyTransform) {
     if (!std::isfinite(rawFactor)) {
         return;
     }
@@ -240,13 +241,19 @@ void ApplyVehicleComponentInterpolation(
     self->m_interpolatedBodyTransform = interpBodyT;
 
     // Publish interpolated body transform onto m_raceVehicleBodyTransform (+0x7D0, hash 0xF61A2B34)
-    // so civilian traffic headlight/taillight flare prefabs stay locked to the chassis at render FPS
-    // (postPhysicsSync 0x140822400 runs before hkOnPostPhysicsUpdateSync and always overwrites +0x7D0).
-    const fb::LinearTransform& curBodyProp = self->m_raceVehicleBodyTransform.get();
-    if (forceWrite ||
-        interpBodyT != curBodyProp ||
-        interpBodyT.trans.simdValue.m128_u32[3] != curBodyProp.trans.simdValue.m128_u32[3]) {
-        self->m_raceVehicleBodyTransform = interpBodyT;
+    // ONLY for replicated non-local vehicles (civilian traffic / AI / remote MP) so traffic
+    // headlight/taillight flare prefabs stay locked to the chassis at render FPS.
+    // On the local player vehicle (prediction controller), cameras/cameraprefab/hoodcamera reads
+    // 0xF61A2B34 during 30 Hz PostSim (INST[30] -> INST[8] TransformDamperEntityData -> CinebotCamera);
+    // overwriting +0x7D0 with sub-tick interpolated data in PostPhysics pushes Hood Camera a full
+    // 30 Hz tick behind the car chassis (clipping into the cabin/driver) and breaks interpolation.
+    if (publishBodyTransform) {
+        const fb::LinearTransform& curBodyProp = self->m_raceVehicleBodyTransform.get();
+        if (forceWrite ||
+            interpBodyT != curBodyProp ||
+            interpBodyT.trans.simdValue.m128_u32[3] != curBodyProp.trans.simdValue.m128_u32[3]) {
+            self->m_raceVehicleBodyTransform = interpBodyT;
+        }
     }
 }
 
@@ -433,7 +440,7 @@ void __fastcall hkOnPostPhysicsUpdateSync(
         extra.isReplicated = isRep;
     });
 
-    ApplyVehicleComponentInterpolation(self, updateInfo.interpolationFactor, snapNow, rawBodyTagW);
+    ApplyVehicleComponentInterpolation(self, updateInfo.interpolationFactor, snapNow, rawBodyTagW, isRep);
 }
 
 void __fastcall hkOnFrameInterpolationUpdate(
@@ -443,9 +450,11 @@ void __fastcall hkOnFrameInterpolationUpdate(
     RecordRenderFrameDeltaOncePerFrame(updateInfo.deltaTime);
 
     bool hasValid = false;
+    bool isRep = false;
     uint32_t rawBodyTagW = 0;
     (void)g_vehicleExtra->WithFoundMut(self, [&](VehicleExtraState& extra) {
         hasValid = extra.hasValidHistory.load(std::memory_order_acquire);
+        isRep = extra.isReplicated;
         rawBodyTagW = extra.rawBodyTagW;
         if (hasValid && extra.isReplicated && std::isfinite(updateInfo.interpolationFactor)) {
             const float clampedT = fb::clamp(updateInfo.interpolationFactor, 0.0f, 1.0f);
@@ -468,7 +477,7 @@ void __fastcall hkOnFrameInterpolationUpdate(
     // Compute and publish interpolated transforms BEFORE native onFrameInterpolationUpdate runs
     // Component::ownerTransformChanged() -> ClientRaceVehicleEntity::vfunc_26 -> worldTransform().
     if (hasValid) {
-        ApplyVehicleComponentInterpolation(self, updateInfo.interpolationFactor, false, rawBodyTagW);
+        ApplyVehicleComponentInterpolation(self, updateInfo.interpolationFactor, false, rawBodyTagW, isRep);
     }
 
     if (*g_frameInterpHook) {
