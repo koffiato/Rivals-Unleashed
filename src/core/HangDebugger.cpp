@@ -349,7 +349,18 @@ void CaptureProcessHangReport(double stallSeconds, uint64_t frameCount) {
                 const auto rip = static_cast<uintptr_t>(ctx.Rip);
                 // Avoid calling RtlLookupFunctionEntry while a thread is suspended inside ntdll
                 // (it may hold LdrpInvertedFunctionTableSRWLock, causing self-deadlock).
+                // However, a thread parked at a kernel syscall boundary (0F 05 / CD 2E) cannot be
+                // inside RtlInsertInvertedFunctionTable, so unwind it normally to capture deadlocks.
+                bool inNtdllNonSyscall = false;
                 if (g_ntdllBase != 0 && mem::IsRangeWithin(rip, 1, g_ntdllBase, g_ntdllEnd)) {
+                    uint8_t prev2[2]{};
+                    const bool atSyscallBoundary =
+                        (rip >= g_ntdllBase + 2) &&
+                        SafeReadBytesSeh(rip - 2, prev2, sizeof(prev2)) &&
+                        ((prev2[0] == 0x0F && prev2[1] == 0x05) || (prev2[0] == 0xCD && prev2[1] == 0x2E));
+                    inNtdllNonSyscall = !atSyscallBoundary;
+                }
+                if (inNtdllNonSyscall) {
                     unwound.frames[0] = rip;
                     unwound.count     = 1;
                 } else {
