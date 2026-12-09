@@ -35,10 +35,18 @@ struct PhotoModeWorldState {
 const char* GetLightModeLabel(int mode) noexcept;
 const char* GetAeroModeLabel(int mode) noexcept;
 
+// Live active-aero capabilities probed from the local player vehicle's
+// ClientAnimationComponent ProxyPropertyWriter<float> connections (zero LUT).
+struct PlayerVehicleAeroCapabilities {
+    bool hasActiveAero = false; // Any ClientAnimationComponent channel 0..7 has a live outgoing connection
+    bool hasAirbrake   = false; // Any airbrake channel 2..7 has a live outgoing connection
+};
+
 // Optional read-only queries so Photo Mode UI can initialize sliders to the live scene state on enter.
 bool TryReadCurrentTimeOfDayHours(float& outHours) noexcept;
 bool TryReadCurrentWeather(float& outRain, float& outSnow, float& outCarWetness) noexcept;
 bool IsPlayerVehicleCop() noexcept;
+PlayerVehicleAeroCapabilities QueryPlayerVehicleAeroCapabilities() noexcept;
 
 // Installs native world/vehicle staging hooks (ClientTimeOfDayEntity::update/blendVE,
 // WeatherGlobalEntity::onPropertyChanged, ClientAnimatedDriverComponent::onPostPhysicsUpdateSync,

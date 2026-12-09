@@ -245,12 +245,21 @@ constexpr size_t kOffLightFlagHazardsA         = 0x33DULL; // u8
 constexpr size_t kOffLightFlagHazardsB         = 0x33EULL; // u8
 constexpr size_t kOffLightFlagReverse          = 0x343ULL; // u8
 
-// ClientAnimationComponent & active-aero pipeline offsets (verified in world_cam_re.md §11):
+// ClientAnimationComponent & active-aero pipeline offsets (verified in world_cam_re.md §11
+// and ClientAnimationComponent ctor 0x140863CC0 / 0x140816180 / ProxyPropertyWriter::assign 0x1407B7270):
 constexpr size_t kOffAnimData                  = 0x010ULL; // AnimationComponentData*
 constexpr size_t kOffAnimDataMaxWingMovement   = 0x084ULL; // float AnimationComponentData::MaxWingMovement (0.5 on MP4-12C/Huayra, 1.0 elsewhere)
-constexpr size_t kOffAnimAeroWritersBase       = 0x188ULL; // ProxyPropertyWriter<float>[8], stride 0x28
+constexpr size_t kOffAnimAeroWritersBase       = 0x188ULL; // ProxyPropertyWriter<float>[8], stride 0x28 (0..1 wing, 2..7 airbrake)
 constexpr size_t kAnimAeroWriterStride         = 0x028ULL;
+constexpr size_t kAnimAeroFirstAirbrakeChannel = 2ULL;     // +0x1D8..+0x2A0: Airbrake* channels
 constexpr size_t kOffAnimAeroBackingFloats     = 0x2C8ULL; // float[8]
+// ProxyPropertyWriter<float> internal layout (verified @ 0x1407C85E0 & 0x1407B7270):
+constexpr size_t kOffWriterProxySource         = 0x008ULL; // eastl::vector<ProxyEntry>* (stride 0x10; [+0x00]=proxy, [+0x08]=active u8)
+constexpr size_t kOffWriterPropIndex           = 0x014ULL; // uint32 property index in proxy slot map (proxy + 0x42 + propIdx)
+constexpr size_t kOffWriterDirectCache         = 0x020ULL; // CacheData* (non-null iff EntityBus has an outgoing PropertyConnection)
+constexpr size_t kOffProxySlotMapBase          = 0x042ULL; // uint8[86] slot index (0xFF = unwired)
+constexpr size_t kOffProxyCacheTable           = 0x098ULL; // CacheData** indexed by slot
+constexpr uint32_t kMaxProxyPropIndex          = 80U;      // 0x98 - 0x42 = 0x56 (86) bytes before kOffProxyCacheTable
 
 // SequenceEntity offsets (vtable 0x14141C760, verified @ 0x1402343A0 & 0x140244B10):
 constexpr size_t kOffSeqExternalTimePtr        = 0x058ULL; // float* live ExternalTime backing storage (non-null iff wired via PropertyConnection)
@@ -2223,8 +2232,102 @@ bool IsAeroCompStagedForOverride(const void* comp) noexcept {
     return false;
 }
 
+// Live check for whether a ClientAnimationComponent ProxyPropertyWriter<float> slot has any
+// outgoing Frostbite PropertyConnection (direct CacheData* at +0x20 populated by
+// EntityBus::internalCreateFieldOverride 0x140152890 with createIfMissing=0, OR an active
+// proxy target in IProxySource at +0x08 matching ProxyPropertyWriter<float>::assign 0x1407B72BD).
+// Caller must invoke inside an SEH __try block.
+bool IsAnimWriterConnectedRaw(const uint8_t* writer) noexcept {
+    const uintptr_t directCache = *reinterpret_cast<const uintptr_t*>(writer + kOffWriterDirectCache);
+    if (IsPlausiblePtr(directCache)) {
+        return true;
+    }
+
+    const uintptr_t proxySource = *reinterpret_cast<const uintptr_t*>(writer + kOffWriterProxySource);
+    if (!IsPlausiblePtr(proxySource)) {
+        return false;
+    }
+    const uintptr_t begin = *reinterpret_cast<const uintptr_t*>(proxySource + 0x00ULL);
+    const uintptr_t end   = *reinterpret_cast<const uintptr_t*>(proxySource + 0x08ULL);
+    if (!IsPlausiblePtr(begin) || end <= begin || ((end - begin) % 0x10ULL) != 0ULL) {
+        return false;
+    }
+    const size_t entryCount = static_cast<size_t>((end - begin) / 0x10ULL);
+    if (entryCount > 256U) {
+        return false;
+    }
+    const uint32_t propIdx = *reinterpret_cast<const uint32_t*>(writer + kOffWriterPropIndex);
+    if (propIdx >= kMaxProxyPropIndex) {
+        return false;
+    }
+    for (size_t i = 0; i < entryCount; ++i) {
+        const uintptr_t entry = begin + i * 0x10ULL;
+        if (*reinterpret_cast<const uint8_t*>(entry + 0x08ULL) == 0U) {
+            continue;
+        }
+        const uintptr_t proxy = *reinterpret_cast<const uintptr_t*>(entry);
+        if (!IsPlausiblePtr(proxy)) {
+            continue;
+        }
+        const uint8_t slot = *reinterpret_cast<const uint8_t*>(proxy + kOffProxySlotMapBase + propIdx);
+        if (slot == 0xFFU) {
+            continue;
+        }
+        const uintptr_t cacheTable = *reinterpret_cast<const uintptr_t*>(proxy + kOffProxyCacheTable);
+        if (!IsPlausiblePtr(cacheTable)) {
+            continue;
+        }
+        const uintptr_t proxyCache = *reinterpret_cast<const uintptr_t*>(
+            cacheTable + static_cast<uintptr_t>(slot) * sizeof(uintptr_t));
+        if (IsPlausiblePtr(proxyCache)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+PlayerVehicleAeroCapabilities QueryCarAeroCapabilitiesSeh(void* car) noexcept {
+    PlayerVehicleAeroCapabilities caps{};
+    if (car == nullptr) {
+        return caps;
+    }
+    void* comps[kMaxAeroComps]{};
+    const int compCount = CollectComponentsByVtableSeh(car, kVtClientAnimationComp, comps, kMaxAeroComps);
+    if (compCount <= 0) {
+        return caps;
+    }
+    __try {
+        for (int c = 0; c < compCount; ++c) {
+            const auto* compBytes = static_cast<const uint8_t*>(comps[c]);
+            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(compBytes)) ||
+                *reinterpret_cast<const uintptr_t*>(compBytes) != kVtClientAnimationComp) {
+                continue;
+            }
+            for (size_t ch = 0; ch < 8U; ++ch) {
+                const uint8_t* writer = compBytes + kOffAnimAeroWritersBase + ch * kAnimAeroWriterStride;
+                if (IsAnimWriterConnectedRaw(writer)) {
+                    caps.hasActiveAero = true;
+                    if (ch >= kAnimAeroFirstAirbrakeChannel) {
+                        caps.hasAirbrake = true;
+                    }
+                }
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return PlayerVehicleAeroCapabilities{};
+    }
+    return caps;
+}
+
 AeroApplyStats ApplyAeroModeToCar(void* car, int aeroMode) noexcept {
     AeroApplyStats stats{};
+    const PlayerVehicleAeroCapabilities caps = QueryCarAeroCapabilitiesSeh(car);
+    if (!caps.hasActiveAero) {
+        SetStagedAeroOverrides(nullptr, 0, false);
+        return stats;
+    }
+    const int effectiveMode = (aeroMode == 3 && !caps.hasAirbrake) ? 2 : aeroMode;
+
     void* comps[kMaxAeroComps]{};
     stats.compsFound = CollectComponentsByVtableSeh(car, kVtClientAnimationComp, comps, kMaxAeroComps);
     if (stats.compsFound <= 0) {
@@ -2236,7 +2339,7 @@ AeroApplyStats ApplyAeroModeToCar(void* car, int aeroMode) noexcept {
     for (int i = 0; i < stats.compsFound; ++i) {
         const float maxWing = ReadAnimMaxWingMovementSeh(comps[i]);
         float vals[8]{};
-        BuildAeroValuesForMode(aeroMode, maxWing, vals);
+        BuildAeroValuesForMode(effectiveMode, maxWing, vals);
         if (WriteAeroValuesToCompSeh(comps[i], vals)) {
             ++stats.compsUpdated;
         }
@@ -2652,6 +2755,11 @@ bool TryReadCurrentWeather(float& outRain, float& outSnow, float& outCarWetness)
 bool IsPlayerVehicleCop() noexcept {
     void* car = GetLocalPlayerVehicleSeh();
     return car != nullptr && CheckIsCopVehicleSeh(car);
+}
+
+PlayerVehicleAeroCapabilities QueryPlayerVehicleAeroCapabilities() noexcept {
+    void* car = GetLocalPlayerVehicleSeh();
+    return QueryCarAeroCapabilitiesSeh(car);
 }
 
 void InstallPhotoModeWorld() noexcept {

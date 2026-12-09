@@ -231,7 +231,8 @@ float                 g_initialTodHours = 12.0f;
 float                 g_initialRain     = 0.0f;
 float                 g_initialSnow     = 0.0f;
 float                 g_initialCarWetness = 0.0f;
-bool                  g_isPlayerCop     = false;
+bool                          g_isPlayerCop     = false;
+PlayerVehicleAeroCapabilities g_playerAeroCaps{};
 
 struct RepeatTimer {
     bool  held        = false;
@@ -762,17 +763,31 @@ int GetTabRowCount(PhotoModeTab tab) noexcept {
     switch (tab) {
         case PhotoModeTab::Camera:      return 9;  // 9 camera/optical rows
         case PhotoModeTab::Color:       return 11; // 2 LUT filter rows + 9 color grading rows
-        case PhotoModeTab::WorldAndCar: return g_isPlayerCop ? 17 : 16; // Sirens shown for Cop only
+        case PhotoModeTab::WorldAndCar: {
+            int count = 15; // Base rows excluding Sirens (11) and Active Aero (12)
+            if (g_isPlayerCop) {
+                ++count; // Sirens shown for Cop only
+            }
+            if (g_playerAeroCaps.hasActiveAero) {
+                ++count; // Active Aero shown only when the live car has wired aero channels
+            }
+            return count;
+        }
         default:                        return 0;
     }
 }
 
-// Maps logical row index in Tab 3 when player is Racer (skips Sirens logical slot 11) vs Cop (includes Sirens)
+// Maps visible row index in Tab 3 to logical slot, skipping Sirens (11) for Racer
+// and Active Aero (12) for vehicles without any live-wired ClientAnimationComponent channels.
 int MapWorldTabLogicalRow(int rowIdx) noexcept {
-    if (!g_isPlayerCop && rowIdx >= 11) {
-        return rowIdx + 1; // skip logical slot 11 (Sirens)
+    int logical = rowIdx;
+    if (!g_isPlayerCop && logical >= 11) {
+        ++logical; // skip logical slot 11 (Sirens)
     }
-    return rowIdx;
+    if (!g_playerAeroCaps.hasActiveAero && logical >= 12) {
+        ++logical; // skip logical slot 12 (Active Aero)
+    }
+    return logical;
 }
 
 constexpr int   kMaxTodQuarterHour = 95;     // 00:00 (0) .. 23:45 (95)
@@ -1097,8 +1112,11 @@ void HandleDrawerRowInteraction(
                         (void)StepClampedIndex(g_worldState.sirensMode, 0, 2, discreteDir);
                     }
                     break;
-                case 12: // Active Aero (0 = Auto, 1 = Retracted, 2 = Deployed, 3 = Airbrake Full, strictly clamped)
-                    (void)StepClampedIndex(g_worldState.aeroMode, 0, 3, discreteDir);
+                case 12: // Active Aero (0 = Auto, 1 = Retracted, 2 = Deployed, [3 = Airbrake Full if live-wired])
+                    if (g_playerAeroCaps.hasActiveAero) {
+                        const int maxAeroIdx = g_playerAeroCaps.hasAirbrake ? 3 : 2;
+                        (void)StepClampedIndex(g_worldState.aeroMode, 0, maxAeroIdx, discreteDir);
+                    }
                     break;
                 case 13: // Hide Gameplay FX (0 = Off, 1 = On, strictly clamped)
                     (void)StepClampedBool(g_effectsState.hideGameplayFx, discreteDir);
@@ -1344,8 +1362,12 @@ void BuildPhotoModeUiViewModel(
                 pushSelector("Sirens", GetLightModeLabel(sirensIdx), true, sirensIdx > 0, sirensIdx < 2);
             }
 
-            const int aeroIdx = fb::clamp(g_worldState.aeroMode, 0, 3);
-            pushSelector("ID_RU_PHOTO_MODE_AERO", GetAeroModeLabel(aeroIdx), true, aeroIdx > 0, aeroIdx < 3);
+            if (g_playerAeroCaps.hasActiveAero) {
+                const int maxAeroIdx = g_playerAeroCaps.hasAirbrake ? 3 : 2;
+                const int aeroIdx    = fb::clamp(g_worldState.aeroMode, 0, maxAeroIdx);
+                pushSelector("ID_RU_PHOTO_MODE_AERO", GetAeroModeLabel(aeroIdx), true,
+                             aeroIdx > 0, aeroIdx < maxAeroIdx);
+            }
 
             pushSelector("Hide Gameplay FX", g_effectsState.hideGameplayFx ? "On" : "Off", true,
                          g_effectsState.hideGameplayFx, !g_effectsState.hideGameplayFx);
@@ -1417,6 +1439,7 @@ void EnterPhotoModeLocked(
     g_worldState.snow       = g_initialSnow;
     g_worldState.carWetness = g_initialCarWetness;
     g_isPlayerCop         = IsPlayerVehicleCop() || IsCurrentHudCopFaction();
+    g_playerAeroCaps      = QueryPlayerVehicleAeroCapabilities();
 
     g_showEffectsDrawer   = true;
     g_activeTab           = PhotoModeTab::Camera;
@@ -1468,9 +1491,11 @@ void EnterPhotoModeLocked(
     }
 
     ru::log::Info(
-        "PhotoMode: Entered (soloPauseEligible=%d, cop=%d, initialFov=%.1f, prime=%.0fmm, tod=%.2fh).",
+        "PhotoMode: Entered (soloPauseEligible=%d, cop=%d, aero=%d, airbrake=%d, initialFov=%.1f, prime=%.0fmm, tod=%.2fh).",
         pauseEligible ? 1 : 0,
         g_isPlayerCop ? 1 : 0,
+        g_playerAeroCaps.hasActiveAero ? 1 : 0,
+        g_playerAeroCaps.hasAirbrake ? 1 : 0,
         initialFovDeg,
         g_camera->GetFocalLengthMm(),
         g_initialTodHours);
