@@ -102,6 +102,7 @@ struct ScopedHookCall {
 };
 
 struct ShadowBfxEntry {
+    void*     spaceHandle  = nullptr;
     void*     shadowBuf    = nullptr;
     uintptr_t origImagePtr = 0;
     uintptr_t resourceNode = 0;
@@ -285,6 +286,7 @@ void* __fastcall Hooked_BfxSpaceAddResource(
     // triggered before AddResource returns can still match/free it cleanly.
     AcquireSRWLockExclusive(&g_shadowLock);
     g_activeShadows->push_back(ShadowBfxEntry{
+        spaceHandle,
         shadowBuf,
         reinterpret_cast<uintptr_t>(imagePtr),
         0,
@@ -345,10 +347,13 @@ void __fastcall Hooked_BfxSpaceRemoveResourceByPtr(void* spaceHandle, const void
                 break;
             }
         }
-        // Pass 2: fallback match against origImagePtr if caller bypassed bfxResourceNode::m_imagePtr.
+        // Pass 2: fallback match against (spaceHandle, origImagePtr) if caller bypassed
+        // bfxResourceNode::m_imagePtr. Scoping by spaceHandle prevents a Client/Server
+        // bfxSpace sharing the same streamed origImagePtr from freeing the other space's shadow.
         if (matchIdx == g_activeShadows->size()) {
             for (size_t idx = 0; idx < g_activeShadows->size(); ++idx) {
-                if (inAddr == (*g_activeShadows)[idx].origImagePtr) {
+                if ((*g_activeShadows)[idx].spaceHandle == spaceHandle &&
+                    inAddr == (*g_activeShadows)[idx].origImagePtr) {
                     matchIdx = idx;
                     break;
                 }
