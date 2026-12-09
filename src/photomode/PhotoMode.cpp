@@ -49,6 +49,22 @@ constexpr uintptr_t kVtableMenuRootWidget       = 0x1415BE8A0ULL;
 constexpr size_t    kOffEntityData              = 0x28ULL;
 constexpr size_t    kOffMenuRootIsInGarage      = 0xC0ULL;
 
+// Authoritative AllDrive / Online StateMachine chain (verified via 0x140A1955F & 0x140854900)
+constexpr uintptr_t kGlobalOnlineInitFlag       = 0x141D8D888ULL; // uint32 bit 0 == initialized
+constexpr uintptr_t kGlobalOnlineMgrPtr         = 0x141D8D870ULL; // OnlineManager*
+constexpr size_t    kOffOnlineMgrRoot           = 0x58ULL;        // OnlineRoot* (vtable 0x141526150)
+constexpr uintptr_t kVtableOnlineRoot           = 0x141526150ULL;
+constexpr size_t    kOffOnlineRootController    = 0x1518ULL;      // OnlineController*
+constexpr size_t    kOffOnlineCtrlStateMach     = 0x40ULL;        // AllDriveSM* (vtable 0x1415CCAA0)
+constexpr uintptr_t kVtableAllDriveSM           = 0x1415CCAA0ULL;
+constexpr size_t    kOffSMCurrentState          = 0x68ULL;        // StateMachineEngine::m_currentState
+constexpr size_t    kOffSMIdleState             = 0x80ULL;        // IdleState*
+constexpr size_t    kOffSMSinglePlayerState     = 0xA8ULL;        // SinglePlayerGameState*
+constexpr uintptr_t kVtableSinglePlayerState    = 0x1415CCF08ULL;
+constexpr uintptr_t kVtableMultiplayerState     = 0x1415CCE30ULL; // MultiplayerGameState (nested SM at +0xE0)
+constexpr size_t    kOffMpSubSMCurrentState     = 0xE0ULL;        // MultiplayerGameState nested SM currentState
+constexpr size_t    kOffStateName               = 0x98ULL;        // State::m_name (const char*)
+
 constexpr uintptr_t kGlobalLocalPlayerVehicle   = 0x141D89B58ULL; // ClientRaceVehicleEntity*
 constexpr uintptr_t kAddrWindowFocusFlag        = 0x1419FBB21ULL; // uint8 != 0 when focused
 
@@ -364,12 +380,29 @@ bool IsWindowFocusedSeh() noexcept {
     }
 }
 
+void CopySafeAsciiName(const char* src, char (&dst)[64]) noexcept {
+    dst[0] = '\0';
+    if (!IsValidUserPtr(reinterpret_cast<uintptr_t>(src))) {
+        return;
+    }
+    size_t i = 0;
+    for (; i < sizeof(dst) - 1u; ++i) {
+        const char c = src[i];
+        if (c == '\0') {
+            break;
+        }
+        dst[i] = (c >= 0x20 && c <= 0x7E) ? c : '?';
+    }
+    dst[i] = '\0';
+}
+
 struct SessionSafetySnapshot {
-    bool inGame          = false;
-    bool serverReady     = false;
-    bool hasPlayerCar    = false;
-    bool drivingMenuOpen = false;
-    bool inGarage        = false;
+    bool inGame            = false;
+    bool serverReady       = false;
+    bool hasPlayerCar      = false;
+    bool drivingMenuOpen   = false;
+    bool inGarage          = false;
+    bool allDriveDrivingOk = true;
 };
 
 bool ReadSessionSafetySeh(SessionSafetySnapshot& out) noexcept {
@@ -409,6 +442,61 @@ bool ReadSessionSafetySeh(SessionSafetySnapshot& out) noexcept {
                 }
             }
         }
+
+        // Default true when OnlineManager / AllDriveSM is null so offline/early states never false-fail.
+        out.allDriveDrivingOk = true;
+        if ((*reinterpret_cast<const uint32_t*>(kGlobalOnlineInitFlag) & 1u) != 0u) {
+            const uintptr_t onlineMgr = *reinterpret_cast<const uintptr_t*>(kGlobalOnlineMgrPtr);
+            if (IsValidUserPtr(onlineMgr)) {
+                const uintptr_t onlineRoot = *reinterpret_cast<const uintptr_t*>(onlineMgr + kOffOnlineMgrRoot);
+                if (IsValidUserPtr(onlineRoot) &&
+                    *reinterpret_cast<const uintptr_t*>(onlineRoot) == kVtableOnlineRoot) {
+                    const uintptr_t onlineCtrl = *reinterpret_cast<const uintptr_t*>(onlineRoot + kOffOnlineRootController);
+                    if (IsValidUserPtr(onlineCtrl)) {
+                        const uintptr_t candidateSM = *reinterpret_cast<const uintptr_t*>(onlineCtrl + kOffOnlineCtrlStateMach);
+                        if (candidateSM != 0ULL) {
+                            if (!IsValidUserPtr(candidateSM) ||
+                                *reinterpret_cast<const uintptr_t*>(candidateSM) != kVtableAllDriveSM) {
+                                out.allDriveDrivingOk = false;
+                            } else {
+                                const uintptr_t curState  = *reinterpret_cast<const uintptr_t*>(candidateSM + kOffSMCurrentState);
+                                const uintptr_t spState   = *reinterpret_cast<const uintptr_t*>(candidateSM + kOffSMSinglePlayerState);
+                                const uintptr_t idleState = *reinterpret_cast<const uintptr_t*>(candidateSM + kOffSMIdleState);
+                                if (!IsValidUserPtr(curState) || curState == idleState) {
+                                    out.allDriveDrivingOk = false;
+                                } else {
+                                    const bool isSpState =
+                                        (curState == spState &&
+                                         *reinterpret_cast<const uintptr_t*>(curState) == kVtableSinglePlayerState);
+                                    char stateNameBuf[64]{};
+                                    const char* stateNamePtr = *reinterpret_cast<const char* const*>(curState + kOffStateName);
+                                    CopySafeAsciiName(stateNamePtr, stateNameBuf);
+
+                                    bool isMpState = (std::strcmp(stateNameBuf, "MultiplayerGameState") == 0);
+                                    if (isMpState &&
+                                        *reinterpret_cast<const uintptr_t*>(curState) == kVtableMultiplayerState) {
+                                        const uintptr_t mpSubState =
+                                            *reinterpret_cast<const uintptr_t*>(curState + kOffMpSubSMCurrentState);
+                                        if (IsValidUserPtr(mpSubState)) {
+                                            char subNameBuf[64]{};
+                                            const char* subNamePtr =
+                                                *reinterpret_cast<const char* const*>(mpSubState + kOffStateName);
+                                            CopySafeAsciiName(subNamePtr, subNameBuf);
+                                            if (std::strcmp(subNameBuf, "WaitingForHostMigration") == 0 ||
+                                                std::strcmp(subNameBuf, "HostMigration") == 0) {
+                                                isMpState = false;
+                                            }
+                                        }
+                                    }
+
+                                    out.allDriveDrivingOk = isSpState || isMpState;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         out = {};
@@ -424,7 +512,8 @@ bool CanEnterPhotoMode() noexcept {
     if (!ReadSessionSafetySeh(snap)) {
         return false;
     }
-    if (!snap.inGame || !snap.serverReady || !snap.hasPlayerCar || snap.inGarage || snap.drivingMenuOpen) {
+    if (!snap.inGame || !snap.serverReady || !snap.hasPlayerCar ||
+        snap.inGarage || snap.drivingMenuOpen || !snap.allDriveDrivingOk) {
         return false;
     }
     return true;
@@ -435,7 +524,8 @@ bool IsSessionStillSafeWhileActive() noexcept {
     if (!ReadSessionSafetySeh(snap)) {
         return false;
     }
-    return snap.inGame && snap.serverReady && snap.hasPlayerCar && !snap.inGarage;
+    return snap.inGame && snap.serverReady && snap.hasPlayerCar &&
+           !snap.inGarage && !snap.drivingMenuOpen && snap.allDriveDrivingOk;
 }
 
 float ResolveConfiguredCaptureScale() noexcept {
@@ -1522,7 +1612,7 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
     const bool active = IsPhotoModeActive();
     if (active) {
         if (isPrimaryPad && !IsSessionStillSafeWhileActive()) {
-            ExitPhotoModeInternal("session/level changed");
+            g_pendingExit.store(true, std::memory_order_release);
         }
         std::memset(&pState->Gamepad, 0, sizeof(pState->Gamepad));
         return res;
@@ -1635,7 +1725,7 @@ bool PhotoModeKeyboardFilter(const uint8_t rawKeys[256], uint8_t mutableGameKeys
 
     if (IsPhotoModeActive()) {
         if (!IsSessionStillSafeWhileActive()) {
-            ExitPhotoModeInternal("session/level changed");
+            g_pendingExit.store(true, std::memory_order_release);
         }
         return true;
     }
@@ -1732,7 +1822,8 @@ bool OnCameraPostFrameUpdate(
 
     // 1. Drain pending transitions & quick snapshots on the main game thread
     if (g_pendingExit.exchange(false, std::memory_order_acq_rel)) {
-        ExitPhotoModeLocked("requested");
+        const char* exitReason = IsSessionStillSafeWhileActive() ? "requested" : "session/level changed";
+        ExitPhotoModeLocked(exitReason);
     }
 
     if (g_pendingEnter.exchange(false, std::memory_order_acq_rel)) {

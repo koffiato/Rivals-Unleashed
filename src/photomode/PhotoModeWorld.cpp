@@ -7,6 +7,7 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "frostbite/Types.h"
+#include "gameplay/SinglePlayerPauseFix.h"
 #include "interpolation/DriverAndAero.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -36,7 +37,6 @@ namespace {
 // ============================================================================
 
 constexpr uintptr_t kGlobalClientEntityWorldPtr   = 0x141D0C330ULL; // ClientEntityWorld* (ToD / Weather entities)
-constexpr uintptr_t kGlobalClientGameWorldPtr     = 0x141CF8F08ULL; // ClientGameWorld* (ClientRaceVehicleEntity)
 constexpr uintptr_t kGlobalVemPtr                 = 0x141D3BA10ULL; // VisualEnvironmentManager*
 constexpr uintptr_t kGlobalTodGlobalTimeUpdater   = 0x141D87630ULL; // SimpleUpdaterWithAutoDelete* (Pass 0)
 constexpr uintptr_t kGlobalTodEntityUpdater       = 0x141D87638ULL; // SimpleUpdaterWithAutoDelete* (Pass 2)
@@ -49,14 +49,12 @@ constexpr uintptr_t kGlobalClientValTrackUpdater  = 0x141DB1430ULL; // ValueTrac
 constexpr uintptr_t kTiClientTodGlobalTimeEntity  = 0x141FA19B0ULL;
 constexpr uintptr_t kTiClientTodEntity            = 0x141FA1A50ULL;
 constexpr uintptr_t kTiWeatherGlobalEntity        = 0x141FEC380ULL;
-constexpr uintptr_t kTiClientRaceVehicleEntity    = 0x141FA41F0ULL;
 constexpr uintptr_t kTiFloat32                    = 0x141F2F2A8ULL;
 
 // Verified component/entity vtables:
 constexpr uintptr_t kVtClientTodGlobalTimeEntity  = 0x1415232B0ULL;
 constexpr uintptr_t kVtClientTodEntity            = 0x1415231B0ULL;
 constexpr uintptr_t kVtWeatherGlobalEntity        = 0x1415E5B60ULL;
-constexpr uintptr_t kVtClientRaceVehicleEntity    = 0x14152E290ULL;
 constexpr uintptr_t kVtClientAnimatedDriverComp   = 0x14154E3C0ULL;
 constexpr uintptr_t kVtClientRaceLightComp        = 0x141541170ULL;
 constexpr uintptr_t kVtClientAnimationComp        = 0x14154E620ULL;
@@ -172,6 +170,7 @@ constexpr uint8_t   kPrologueAnimPostPhysSync[16] = {
 };
 
 // Entity / component member offsets:
+constexpr size_t kOffCompCollectionPtr         = 0x008ULL; // Component::m_collection ([col + 0x00] = owner Entity*)
 constexpr size_t kOffEntityBus                 = 0x020ULL; // Entity::m_entityBus (SequenceEntity, ValueTrackingEntity)
 constexpr size_t kOffEntityData                = 0x028ULL; // Entity::m_data (SequenceEntity, ValueTrackingEntity)
 constexpr size_t kOffSpatialEntityBus          = 0x028ULL; // SpatialEntity::m_entityBus (ClientRaceVehicleEntity, verified @ 0x140247B40 & 0x1407C37BB)
@@ -207,6 +206,9 @@ constexpr size_t kOffWeatherWetness            = 0x048ULL; // float
 constexpr size_t kOffWeatherPropRain           = 0x050ULL; // CacheData*
 constexpr size_t kOffWeatherPropSnow           = 0x058ULL; // CacheData*
 constexpr size_t kOffWeatherPropWetness        = 0x060ULL; // CacheData*
+constexpr uint32_t kPropWeatherOverideRain     = 0xCA1BA037U; // djb2("OverideRain")
+constexpr uint32_t kPropWeatherOverideSnow     = 0xCA1C6906U; // djb2("OverideSnow")
+constexpr uint32_t kPropWeatherOverideWetness  = 0x2F7EA1CEU; // djb2("OverideWetness")
 
 // VisualEnvironmentManager::m_activeState (vem + 0x1150) & GPU Car Wetness ShaderParams offsets
 // (100% verified in VisualEnvironmentManager::updateStates 0x1406F3F60 and
@@ -319,10 +321,9 @@ struct HiddenDriverEntry {
     uint8_t   setStatModelHidden = 0;       // 1 if we set bit 4 (0x10) of [driverEntity + 0x102]
     uint8_t   clearedRenderable  = 0;       // 1 if we called SpatialEntity::setRenderable(driverEntity, false)
     uint8_t   deactivatedAntAnim = 0;       // 1 if we called ClientAntAnimatableComponent::setActive(antAnimComp, false)
-    uint8_t   isLocalPlayerCar   = 0;
 };
 
-static constexpr int       kMaxHiddenDrivers      = 64;
+static constexpr int       kMaxHiddenDrivers      = 16;
 static constexpr size_t    kMaxTrackedTodEntities = 4;
 static constexpr int       kMaxTodRestoreFrames   = 240;
 static constexpr ULONGLONG kTodRestoreTimeoutMs   = 5000ULL;
@@ -361,6 +362,7 @@ std::atomic<bool>      g_valTrackHelpersVerified{false};
 
 // Atomic ToD / Weather hook control flags (lock-free read inside engine hooks):
 std::atomic<bool>      g_todOverrideActive{false};
+std::atomic<bool>      g_todSyncGlobalTime{false};
 std::atomic<bool>      g_todRestoring{false};
 std::atomic<float>     g_todTargetHours{12.0f};
 std::atomic<ULONGLONG> g_todRestoreDeadlineMs{0};
@@ -370,6 +372,7 @@ size_t                 g_todRepairNextEvict = 0;
 SRWLOCK                g_todRestoreLock = SRWLOCK_INIT;
 TodRestoreSlot         g_todRestoreSlots[kMaxTrackedTodEntities]{};
 std::atomic<bool>      g_weatherOverrideActive{false};
+std::atomic<uint32_t>  g_weatherLiveDirtyMask{0u};
 std::atomic<float>     g_weatherTargetRain{0.0f};
 std::atomic<float>     g_weatherTargetCarWetness{0.0f};
 std::atomic<float>     g_lastVanillaVeCarWetness{0.0f};
@@ -606,46 +609,11 @@ void* GetLocalPlayerVehicleSeh() noexcept {
     }
 }
 
-int CollectRaceVehiclesSeh(void* outCars[64]) noexcept {
-    int count = 0;
-    __try {
-        void* localCar = GetLocalPlayerVehicleSeh();
-        if (localCar != nullptr) {
-            outCars[count++] = localCar;
-        }
-        const uintptr_t gameWorld = *reinterpret_cast<const uintptr_t*>(kGlobalClientGameWorldPtr);
-        if (!IsPlausiblePtr(gameWorld)) {
-            return count;
-        }
-        auto iterFirst = reinterpret_cast<FnEntityIteratorFirst>(kAddrEntityIteratorFirst);
-        // Verified @ 0x140756EED..0x140756F75: TI::ClientRaceVehicleEntity, *0x141CF8F08, node - 0x40.
-        void* node = iterFirst(
-            reinterpret_cast<const void*>(kTiClientRaceVehicleEntity),
-            reinterpret_cast<void*>(gameWorld));
-        int safety = 0;
-        while (IsPlausiblePtr(reinterpret_cast<uintptr_t>(node)) &&
-               reinterpret_cast<uintptr_t>(node) > 0x40ULL &&
-               count < 64 && safety < 256) {
-            ++safety;
-            void* nextNode = *reinterpret_cast<void* const*>(node);
-            auto* car = static_cast<uint8_t*>(node) - 0x40;
-            if (*reinterpret_cast<const uintptr_t*>(car) == kVtClientRaceVehicleEntity &&
-                car != localCar) {
-                outCars[count++] = car;
-            }
-            node = nextNode;
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-    return count;
-}
-
-
 // ============================================================================
 // Time of Day SEH Helpers (NaN-Safe Blend + Zero-Flicker Keyframe Manager)
 // ============================================================================
 
-bool ReadTodHoursSeh(float* outTime) noexcept {
+bool ReadTodGlobalTimeOnlySeh(float* outTime) noexcept {
     if (outTime == nullptr) {
         return false;
     }
@@ -659,6 +627,20 @@ bool ReadTodHoursSeh(float* outTime) noexcept {
                 return true;
             }
         }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ReadTodHoursSeh(float* outTime) noexcept {
+    if (outTime == nullptr) {
+        return false;
+    }
+    if (ReadTodGlobalTimeOnlySeh(outTime)) {
+        return true;
+    }
+    __try {
         uint8_t* todEnt = FindFirstTodEntitySeh();
         if (todEnt != nullptr) {
             float t = 12.0f;
@@ -1070,11 +1052,14 @@ int RunCleanTodControllerSeh(uint8_t* todEnt, float targetHours) noexcept {
                 PublishFloatCacheData(outProp, clampedTarget);
             }
 
-            // Sync ClientTimeOfDayGlobalTimeEntity time while keeping m_overrideActive == 0.
-            uint8_t* todGlobal = FindTodGlobalTimeEntitySeh();
-            if (todGlobal != nullptr) {
-                std::memcpy(todGlobal + kOffTodGlobalCurrentTime, &clampedTarget, sizeof(float));
-                todGlobal[kOffTodGlobalOverrideActive] = 0u;
+            // Sync ClientTimeOfDayGlobalTimeEntity in Solo SP only while keeping m_overrideActive == 0.
+            // In Live MP, leave ClientTimeOfDayGlobalTimeEntity untouched so the host's replicated clock keeps advancing.
+            if (g_todSyncGlobalTime.load(std::memory_order_acquire)) {
+                uint8_t* todGlobal = FindTodGlobalTimeEntitySeh();
+                if (todGlobal != nullptr) {
+                    std::memcpy(todGlobal + kOffTodGlobalCurrentTime, &clampedTarget, sizeof(float));
+                    todGlobal[kOffTodGlobalOverrideActive] = 0u;
+                }
             }
 
             // Call original blendVE + our NaN sanitizer.
@@ -1127,24 +1112,8 @@ bool ReadWeatherSeh(uint8_t* weatherEnt, float* outRain, float* outSnow, float* 
     }
 }
 
-int WriteAndPumpAllWeatherSeh(float rain, float snow, float wetness, float currentTodHours) noexcept {
-    uint8_t* list[16]{};
-    const int count = CollectWeatherGlobalEntitiesSeh(list);
-    if (count <= 0) {
-        return 0;
-    }
+void PumpWeatherEffectsSeh(float currentTodHours) noexcept {
     __try {
-        for (int i = 0; i < count; ++i) {
-            uint8_t* weatherEnt = list[i];
-            std::memcpy(weatherEnt + kOffWeatherRain,    &rain,    sizeof(float));
-            std::memcpy(weatherEnt + kOffWeatherSnow,    &snow,    sizeof(float));
-            std::memcpy(weatherEnt + kOffWeatherWetness, &wetness, sizeof(float));
-
-            PublishFloatCacheData(*reinterpret_cast<void* const*>(weatherEnt + kOffWeatherPropRain),    rain);
-            PublishFloatCacheData(*reinterpret_cast<void* const*>(weatherEnt + kOffWeatherPropSnow),    snow);
-            PublishFloatCacheData(*reinterpret_cast<void* const*>(weatherEnt + kOffWeatherPropWetness), wetness);
-        }
-
         // 1. Pump WeatherQueryEntityUpdater (Pass 0) so WeatherQueryEntity schematic outputs refresh immediately while paused.
         const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalWeatherQueryUpdater);
         if (IsPlausiblePtr(updater)) {
@@ -1171,7 +1140,70 @@ int WriteAndPumpAllWeatherSeh(float rain, float snow, float wetness, float curre
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
+}
+
+uint32_t ReadWeatherPropHashSeh(const void* propNotification) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(propNotification))) {
+        return 0u;
+    }
+    __try {
+        return *reinterpret_cast<const uint32_t*>(propNotification);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0u;
+    }
+}
+
+int WriteAndPumpAllWeatherSeh(float rain, float snow, float wetness, float currentTodHours) noexcept {
+    uint8_t* list[16]{};
+    const int count = CollectWeatherGlobalEntitiesSeh(list);
+    if (count <= 0) {
+        return 0;
+    }
+    __try {
+        for (int i = 0; i < count; ++i) {
+            uint8_t* weatherEnt = list[i];
+            std::memcpy(weatherEnt + kOffWeatherRain,    &rain,    sizeof(float));
+            std::memcpy(weatherEnt + kOffWeatherSnow,    &snow,    sizeof(float));
+            std::memcpy(weatherEnt + kOffWeatherWetness, &wetness, sizeof(float));
+
+            PublishFloatCacheData(*reinterpret_cast<void* const*>(weatherEnt + kOffWeatherPropRain),    rain);
+            PublishFloatCacheData(*reinterpret_cast<void* const*>(weatherEnt + kOffWeatherPropSnow),    snow);
+            PublishFloatCacheData(*reinterpret_cast<void* const*>(weatherEnt + kOffWeatherPropWetness), wetness);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    PumpWeatherEffectsSeh(currentTodHours);
     return count;
+}
+
+void ReplayWeatherPropNotificationsSeh(uint32_t dirtyMask, float currentTodHours) noexcept {
+    if (dirtyMask == 0u || !static_cast<bool>(*g_hookWeatherOnPropChanged)) {
+        return;
+    }
+    uint8_t* list[16]{};
+    const int count = CollectWeatherGlobalEntitiesSeh(list);
+    if (count <= 0) {
+        return;
+    }
+    __try {
+        for (int i = 0; i < count; ++i) {
+            uint8_t* weatherEnt = list[i];
+            if ((dirtyMask & 1u) != 0u) {
+                uint32_t propHash = kPropWeatherOverideRain;
+                g_hookWeatherOnPropChanged->fastcall<void>(weatherEnt, &propHash);
+            }
+            if ((dirtyMask & 2u) != 0u) {
+                uint32_t propHash = kPropWeatherOverideSnow;
+                g_hookWeatherOnPropChanged->fastcall<void>(weatherEnt, &propHash);
+            }
+            if ((dirtyMask & 4u) != 0u) {
+                uint32_t propHash = kPropWeatherOverideWetness;
+                g_hookWeatherOnPropChanged->fastcall<void>(weatherEnt, &propHash);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+    PumpWeatherEffectsSeh(currentTodHours);
 }
 
 
@@ -1323,11 +1355,9 @@ bool ApplyCarWetnessToVeStateSeh(
 // ============================================================================
 
 struct DriverScanStats {
-    int       vehicleCount        = 0;
+    int       hasLocalVehicle     = 0;
     int       driverCompCount     = 0;
     int       driverEntityCount   = 0;
-    int       localDriverFound    = 0;
-    int       localDriverHidden   = 0;
     int       newlyHiddenCount    = 0;
     uintptr_t firstDriverVt       = 0;
     uint8_t   firstVisFlagsBefore = 0;
@@ -1336,89 +1366,87 @@ struct DriverScanStats {
     uint32_t  firstEntFlagsAfter  = 0;
 };
 
-int CollectDriverEntitiesFromAllCarsSeh(
-    void* outDrivers[32],
-    uint8_t outIsLocal[32],
-    int* outVehicleCount,
-    int* outDriverCompCount,
-    int* outLocalDriverFound) noexcept {
+bool IsDriverComponentOnLocalCarSeh(void* driverComp, void* localCar) noexcept {
+    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(driverComp)) ||
+        !IsPlausiblePtr(reinterpret_cast<uintptr_t>(localCar))) {
+        return false;
+    }
+    __try {
+        if (*reinterpret_cast<const uintptr_t*>(driverComp) != kVtClientAnimatedDriverComp) {
+            return false;
+        }
+        const uintptr_t col = *reinterpret_cast<const uintptr_t*>(
+            static_cast<const uint8_t*>(driverComp) + kOffCompCollectionPtr);
+        if (!IsPlausiblePtr(col)) {
+            return false;
+        }
+        void* ownerEntity = *reinterpret_cast<void* const*>(col);
+        return ownerEntity == localCar;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+int CollectLocalPlayerDriversSeh(
+    void* outDrivers[kMaxHiddenDrivers],
+    int* outHasLocalVehicle,
+    int* outDriverCompCount) noexcept {
     void* localCar = GetLocalPlayerVehicleSeh();
-    void* cars[64]{};
-    const int carCount = CollectRaceVehiclesSeh(cars);
-    if (outVehicleCount) {
-        *outVehicleCount = carCount;
+    if (outHasLocalVehicle != nullptr) {
+        *outHasLocalVehicle = (localCar != nullptr) ? 1 : 0;
     }
     int driverCompCount = 0;
     int driverCount = 0;
-    int localFound = 0;
 
-    __try {
-        for (int ci = 0; ci < carCount && driverCount < 32; ++ci) {
-            auto* car = static_cast<uint8_t*>(cars[ci]);
-            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(car))) {
-                continue;
-            }
-            const bool isLocal = (localCar != nullptr && cars[ci] == localCar);
-            auto* col = *reinterpret_cast<uint8_t* const*>(car + kOffEntityComponentCollection);
-            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(col))) {
-                continue;
-            }
-            const uint8_t compCount = col[0x08];
-            for (uint8_t i = 0; i < compCount && driverCount < 32; ++i) {
-                void* comp = *reinterpret_cast<void* const*>(col + 0x10 + static_cast<size_t>(i) * 0x10 + 0x08);
-                if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(comp))) {
-                    continue;
-                }
-                if (*reinterpret_cast<const uintptr_t*>(comp) != kVtClientAnimatedDriverComp) {
-                    continue;
-                }
-                ++driverCompCount;
-                const uintptr_t weakSlot = *reinterpret_cast<const uintptr_t*>(
-                    static_cast<const uint8_t*>(comp) + kOffDriverWeakEntitySlot);
-                if (!IsPlausiblePtr(weakSlot)) {
-                    continue;
-                }
-                const uintptr_t weakToken = *reinterpret_cast<const uintptr_t*>(weakSlot);
-                if (weakToken < 8ULL || !IsPlausiblePtr(weakToken - 8ULL)) {
-                    continue;
-                }
-                void* driverEnt = reinterpret_cast<void*>(weakToken - 8ULL);
-                if (isLocal) {
-                    ++localFound;
-                }
-                bool duplicate = false;
-                for (int d = 0; d < driverCount; ++d) {
-                    if (outDrivers[d] == driverEnt) {
-                        if (isLocal && outIsLocal != nullptr) {
-                            outIsLocal[d] = 1u;
+    if (localCar != nullptr) {
+        __try {
+            auto* col = *reinterpret_cast<uint8_t* const*>(
+                static_cast<const uint8_t*>(localCar) + kOffEntityComponentCollection);
+            if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(col))) {
+                const uint8_t compCount = col[0x08];
+                for (uint8_t i = 0; i < compCount && driverCount < kMaxHiddenDrivers; ++i) {
+                    void* comp = *reinterpret_cast<void* const*>(
+                        col + 0x10 + static_cast<size_t>(i) * 0x10 + 0x08);
+                    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(comp))) {
+                        continue;
+                    }
+                    if (*reinterpret_cast<const uintptr_t*>(comp) != kVtClientAnimatedDriverComp) {
+                        continue;
+                    }
+                    ++driverCompCount;
+                    const uintptr_t weakSlot = *reinterpret_cast<const uintptr_t*>(
+                        static_cast<const uint8_t*>(comp) + kOffDriverWeakEntitySlot);
+                    if (!IsPlausiblePtr(weakSlot)) {
+                        continue;
+                    }
+                    const uintptr_t weakToken = *reinterpret_cast<const uintptr_t*>(weakSlot);
+                    if (weakToken < 8ULL || !IsPlausiblePtr(weakToken - 8ULL)) {
+                        continue;
+                    }
+                    void* driverEnt = reinterpret_cast<void*>(weakToken - 8ULL);
+                    bool duplicate = false;
+                    for (int d = 0; d < driverCount; ++d) {
+                        if (outDrivers[d] == driverEnt) {
+                            duplicate = true;
+                            break;
                         }
-                        duplicate = true;
-                        break;
                     }
-                }
-                if (!duplicate) {
-                    outDrivers[driverCount] = driverEnt;
-                    if (outIsLocal != nullptr) {
-                        outIsLocal[driverCount] = isLocal ? 1u : 0u;
+                    if (!duplicate) {
+                        outDrivers[driverCount++] = driverEnt;
                     }
-                    ++driverCount;
                 }
             }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
-    if (outDriverCompCount) {
+    if (outDriverCompCount != nullptr) {
         *outDriverCompCount = driverCompCount;
-    }
-    if (outLocalDriverFound) {
-        *outLocalDriverFound = localFound;
     }
     return driverCount;
 }
 
 bool HideSingleDriverEntitySeh(
     uint8_t* driverEnt,
-    bool isLocalCar,
     DriverScanStats* ioStats,
     HiddenDriverEntry* outEntry) noexcept {
     if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(driverEnt)) || outEntry == nullptr) {
@@ -1431,9 +1459,8 @@ bool HideSingleDriverEntitySeh(
         const uint32_t beforeFlags = *reinterpret_cast<const uint32_t*>(driverEnt + kOffEntityFlags);
 
         HiddenDriverEntry entry{};
-        entry.driverEntity     = driverEnt;
-        entry.entityVtable     = entVt;
-        entry.isLocalPlayerCar = isLocalCar ? 1u : 0u;
+        entry.driverEntity = driverEnt;
+        entry.entityVtable = entVt;
 
         // 1. Primary path for ClientStaticModelEntity (char_driver.ebx / char_driver_harness.ebx / char_cop.ebx):
         //    Set bit 4 (0x10 = m_hidden) of [driverEnt + 0x102]. Checked at 0x14026ECD6 inside
@@ -1496,9 +1523,6 @@ bool HideSingleDriverEntitySeh(
                              (entry.deactivatedAntAnim != 0u);
         if (changed) {
             *outEntry = entry;
-            if (isLocalCar && ioStats != nullptr) {
-                ++ioStats->localDriverHidden;
-            }
             return true;
         }
         return false;
@@ -1507,15 +1531,14 @@ bool HideSingleDriverEntitySeh(
     }
 }
 
-int HideAllDriversSeh(
+int HideLocalDriversSeh(
     HiddenDriverEntry outEntries[kMaxHiddenDrivers],
     DriverScanStats* outStats,
     int maxToHide) noexcept {
-    void* drivers[32]{};
-    uint8_t isLocal[32]{};
+    void* drivers[kMaxHiddenDrivers]{};
     DriverScanStats stats{};
-    stats.driverEntityCount = CollectDriverEntitiesFromAllCarsSeh(
-        drivers, isLocal, &stats.vehicleCount, &stats.driverCompCount, &stats.localDriverFound);
+    stats.driverEntityCount = CollectLocalPlayerDriversSeh(
+        drivers, &stats.hasLocalVehicle, &stats.driverCompCount);
 
     const int limit = (std::min)(maxToHide, kMaxHiddenDrivers);
     int hiddenCount = 0;
@@ -1524,7 +1547,6 @@ int HideAllDriversSeh(
             HiddenDriverEntry entry{};
             if (HideSingleDriverEntitySeh(
                     static_cast<uint8_t*>(drivers[di]),
-                    isLocal[di] != 0u,
                     &stats,
                     &entry)) {
                 outEntries[hiddenCount++] = entry;
@@ -1540,7 +1562,7 @@ int HideAllDriversSeh(
 
 bool VerifyHiddenDriverStillAlive(
     const HiddenDriverEntry& entry,
-    void* const liveDrivers[32],
+    void* const liveDrivers[kMaxHiddenDrivers],
     int liveDriverCount) noexcept {
     bool driverAlive = false;
     for (int d = 0; d < liveDriverCount; ++d) {
@@ -1558,7 +1580,7 @@ bool VerifyHiddenDriverStillAlive(
 
 bool RestoreSingleDriverSeh(
     const HiddenDriverEntry& e,
-    void* const liveDrivers[32],
+    void* const liveDrivers[kMaxHiddenDrivers],
     int liveDriverCount) noexcept {
     __try {
         if (!VerifyHiddenDriverStillAlive(e, liveDrivers, liveDriverCount)) {
@@ -1605,7 +1627,7 @@ bool RestoreSingleDriverSeh(
 int PruneStaleHiddenDriversSeh(
     HiddenDriverEntry entries[kMaxHiddenDrivers],
     int count,
-    void* const liveDrivers[32],
+    void* const liveDrivers[kMaxHiddenDrivers],
     int liveDriverCount) noexcept {
     int kept = 0;
     __try {
@@ -1633,9 +1655,9 @@ int RestoreAllDriversSeh(
     if (count <= 0) {
         return 0;
     }
-    void* liveDrivers[32]{};
-    const int liveDriverCount = CollectDriverEntitiesFromAllCarsSeh(
-        liveDrivers, nullptr, nullptr, nullptr, nullptr);
+    void* liveDrivers[kMaxHiddenDrivers]{};
+    const int liveDriverCount = CollectLocalPlayerDriversSeh(
+        liveDrivers, nullptr, nullptr);
     if (outLiveDriverCount != nullptr) {
         *outLiveDriverCount = liveDriverCount;
     }
@@ -2290,11 +2312,12 @@ bool TryDriverKeepAliveWhilePhotoModeSeh(void* driverComp) noexcept {
     }
 }
 
-void BeginTodRestore(float origHours) noexcept {
-    const float wrapped = WrapTodHours(origHours);
+void BeginTodRestore(float targetHours, bool writeGlobalTime) noexcept {
+    const float wrapped = WrapTodHours(targetHours);
     uintptr_t entAddrs[kMaxTrackedTodEntities]{};
     const int count = CollectTodEntitiesSeh(entAddrs);
 
+    g_todSyncGlobalTime.store(writeGlobalTime, std::memory_order_release);
     g_todTargetHours.store(wrapped, std::memory_order_release);
     AcquireSRWLockExclusive(&g_todRestoreLock);
     for (size_t i = 0; i < kMaxTrackedTodEntities; ++i) {
@@ -2312,11 +2335,14 @@ void BeginTodRestore(float origHours) noexcept {
     ResetAllTodRepairMasks();
     g_todOverrideActive.store(false, std::memory_order_release);
     g_todRestoring.store(count > 0, std::memory_order_release);
-    WriteTodGlobalTimeOnlySeh(wrapped);
+    if (writeGlobalTime) {
+        WriteTodGlobalTimeOnlySeh(wrapped);
+    }
 }
 
 void CancelTodRestore() noexcept {
     g_todRestoring.store(false, std::memory_order_release);
+    g_todSyncGlobalTime.store(false, std::memory_order_release);
     AcquireSRWLockExclusive(&g_todRestoreLock);
     for (auto& sl : g_todRestoreSlots) {
         sl = TodRestoreSlot{};
@@ -2420,7 +2446,13 @@ void __fastcall Hook_TodEntity_Update(void* self, const fb::UpdateInfo* updateIn
             return;
         }
 
-        const float target = g_todTargetHours.load(std::memory_order_acquire);
+        float target = g_todTargetHours.load(std::memory_order_acquire);
+        if (!g_todSyncGlobalTime.load(std::memory_order_acquire)) {
+            float liveGlobal = target;
+            if (ReadTodGlobalTimeOnlySeh(&liveGlobal)) {
+                target = liveGlobal;
+            }
+        }
         const int res = RunCleanTodControllerSeh(static_cast<uint8_t*>(self), target);
         auto finishSelfSlot = [&](bool clearDeadAll) {
             bool anyLeft = false;
@@ -2435,6 +2467,7 @@ void __fastcall Hook_TodEntity_Update(void* self, const fb::UpdateInfo* updateIn
             ReleaseSRWLockExclusive(&g_todRestoreLock);
             if (!anyLeft) {
                 g_todRestoring.store(false, std::memory_order_release);
+                g_todSyncGlobalTime.store(false, std::memory_order_release);
                 g_todRestoreDeadlineMs.store(0ULL, std::memory_order_release);
             }
         };
@@ -2470,6 +2503,7 @@ void __fastcall Hook_TodEntity_Update(void* self, const fb::UpdateInfo* updateIn
         }
         if (!anyLeft) {
             g_todRestoring.store(false, std::memory_order_release);
+            g_todSyncGlobalTime.store(false, std::memory_order_release);
             g_todRestoreDeadlineMs.store(0ULL, std::memory_order_release);
         }
         return;
@@ -2488,6 +2522,15 @@ void __fastcall Hook_Weather_OnPropertyChanged(void* self, const void* propNotif
     WorldHookCallGuard guard(g_worldActiveHookCalls);
     if (g_worldActive.load(std::memory_order_acquire) &&
         g_weatherOverrideActive.load(std::memory_order_acquire)) {
+        // Track which weather channels received live updates so Live MP can replay them on exit/reset.
+        const uint32_t hash = ReadWeatherPropHashSeh(propNotification);
+        if (hash == kPropWeatherOverideRain) {
+            g_weatherLiveDirtyMask.fetch_or(1u, std::memory_order_release);
+        } else if (hash == kPropWeatherOverideSnow) {
+            g_weatherLiveDirtyMask.fetch_or(2u, std::memory_order_release);
+        } else if (hash == kPropWeatherOverideWetness) {
+            g_weatherLiveDirtyMask.fetch_or(4u, std::memory_order_release);
+        }
         // Suppress dynamic weather schematic overwrites while Photo Mode weather override is active.
         return;
     }
@@ -2502,7 +2545,13 @@ void __fastcall Hook_Driver_OnPostPhysicsUpdateSync(
 
     if (g_worldActive.load(std::memory_order_acquire)) {
         if (!g_showDriverDesired.load(std::memory_order_acquire)) {
-            // Suppress driver spawn/cull while user explicitly hid drivers.
+            void* localCar = GetLocalPlayerVehicleSeh();
+            if (IsDriverComponentOnLocalCarSeh(self, localCar)) {
+                // Suppress driver spawn/cull strictly on the local player's vehicle while hidden.
+                return;
+            }
+            // Let AI cops/racers and remote human players run normally.
+            g_hookDriverPostPhysSync->fastcall<void>(self, updateInfo, player);
             return;
         }
         // When Drivers == ON in unpaused/live Photo Mode, prevent >15.8m telephoto distance culling
@@ -2573,6 +2622,9 @@ const char* GetAeroModeLabel(int mode) noexcept {
 
 bool TryReadCurrentTimeOfDayHours(float& outHours) noexcept {
     if (g_todRestoring.load(std::memory_order_acquire)) {
+        if (!g_todSyncGlobalTime.load(std::memory_order_acquire) && ReadTodGlobalTimeOnlySeh(&outHours)) {
+            return true;
+        }
         outHours = WrapTodHours(g_todTargetHours.load(std::memory_order_acquire));
         return true;
     }
@@ -2727,9 +2779,11 @@ void ShutdownPhotoModeWorld() noexcept {
         OnPhotoModeExitWorld();
     }
     g_todOverrideActive.store(false, std::memory_order_release);
+    g_todSyncGlobalTime.store(false, std::memory_order_release);
     CancelTodRestore();
     ResetAllTodRepairMasks();
     g_weatherOverrideActive.store(false, std::memory_order_release);
+    g_weatherLiveDirtyMask.store(0u, std::memory_order_release);
     SetStagedAeroOverrides(nullptr, 0, false);
     MarkVemDirtySeh();
 
@@ -2777,14 +2831,23 @@ void OnPhotoModeEnterWorld() noexcept {
             }
         }
     }
+    const bool prevSyncGlobal = g_todSyncGlobalTime.load(std::memory_order_acquire);
     const float restoreTodHour = g_todTargetHours.load(std::memory_order_acquire);
     CancelTodRestore();
     ResetAllTodRepairMasks();
 
     float liveTodHours = 12.0f;
-    const bool hasTod = wasRestoringTod ? true : ReadTodHoursSeh(&liveTodHours);
+    bool hasTod = false;
     if (wasRestoringTod) {
-        liveTodHours = WrapTodHours(restoreTodHour);
+        if ((!prevSyncGlobal || !ru::gameplay::IsPhotoModePauseEligible()) &&
+            ReadTodGlobalTimeOnlySeh(&liveTodHours)) {
+            hasTod = true;
+        } else {
+            liveTodHours = WrapTodHours(restoreTodHour);
+            hasTod = true;
+        }
+    } else {
+        hasTod = ReadTodHoursSeh(&liveTodHours);
     }
 
     uint8_t* weatherList[16]{};
@@ -2823,7 +2886,9 @@ void OnPhotoModeEnterWorld() noexcept {
     ReleaseSRWLockExclusive(&g_worldLock);
 
     g_todOverrideActive.store(false, std::memory_order_release);
+    g_todSyncGlobalTime.store(false, std::memory_order_release);
     g_weatherOverrideActive.store(false, std::memory_order_release);
+    g_weatherLiveDirtyMask.store(0u, std::memory_order_release);
     g_showDriverDesired.store(true, std::memory_order_release);
     g_anyLightOverrideActive.store(false, std::memory_order_release);
     g_stagedLightCompAddr.store(g_lightSnap.valid ? g_lightSnap.lightCompAddr : 0ULL, std::memory_order_release);
@@ -2848,23 +2913,24 @@ void OnPhotoModeExitWorld() noexcept {
     AeroSnapshot      aeroCopy{};
     HiddenDriverEntry hiddenCopy[kMaxHiddenDrivers]{};
     int               hiddenCount = 0;
-    bool              restoreTod = false;
-    bool              restoreWeather = false;
+    bool              todWasOverridden = false;
+    bool              weatherWasOverridden = false;
     bool              restoreLights = false;
     bool              restoreAero = false;
 
     const bool todRestoreInFlight = g_todRestoring.load(std::memory_order_acquire);
+    const uint32_t dirtyWeatherMask = g_weatherLiveDirtyMask.exchange(0u, std::memory_order_acq_rel);
 
     AcquireSRWLockExclusive(&g_worldLock);
-    todCopy        = g_todSnap;
-    weatherCopy    = g_weatherSnap;
-    lightCopy      = g_lightSnap;
-    aeroCopy       = g_aeroSnap;
-    restoreTod     = (g_todWasOverridden || todRestoreInFlight) && g_todSnap.valid;
-    restoreWeather = g_weatherWasOverridden && g_weatherSnap.valid;
-    restoreLights  = g_lightsWereOverridden && g_lightSnap.valid;
-    restoreAero    = g_aeroWasOverridden && g_aeroSnap.valid;
-    hiddenCount    = g_hiddenDriverCount;
+    todCopy            = g_todSnap;
+    weatherCopy        = g_weatherSnap;
+    lightCopy          = g_lightSnap;
+    aeroCopy           = g_aeroSnap;
+    todWasOverridden   = (g_todWasOverridden || todRestoreInFlight);
+    weatherWasOverridden = g_weatherWasOverridden;
+    restoreLights      = g_lightsWereOverridden && g_lightSnap.valid;
+    restoreAero        = g_aeroWasOverridden && g_aeroSnap.valid;
+    hiddenCount        = g_hiddenDriverCount;
     if (hiddenCount > 0) {
         std::memcpy(hiddenCopy, g_hiddenDrivers, static_cast<size_t>(hiddenCount) * sizeof(HiddenDriverEntry));
     }
@@ -2881,11 +2947,11 @@ void OnPhotoModeExitWorld() noexcept {
     g_hiddenDriverCount     = 0;
     ReleaseSRWLockExclusive(&g_worldLock);
 
-    // 1. Always restore all hidden drivers on exit!
+    // 1. Always restore all hidden local drivers on exit.
     if (hiddenCount > 0) {
         int liveDriverCount = 0;
         const int restored = RestoreAllDriversSeh(hiddenCopy, hiddenCount, &liveDriverCount);
-        ru::log::Info("PhotoModeWorld: Drivers restored on exit (restored=%d/%d, liveDrivers=%d).",
+        ru::log::Info("PhotoModeWorld: Local driver restored on exit (restored=%d/%d, liveDrivers=%d).",
                       restored, hiddenCount, liveDriverCount);
     }
 
@@ -2910,25 +2976,59 @@ void OnPhotoModeExitWorld() noexcept {
         }
     }
 
+    const bool isSoloSp = ru::gameplay::IsPhotoModePauseEligible();
+
     // 4. Restore Weather & Car Wetness (WeatherGlobalEntity + VEM Car Wetness ShaderParams).
+    //    In Live MP, never overwrite WeatherGlobalEntity with stale entry snapshots unless Photo Mode
+    //    overrode weather, and replay any live host/schematic updates received while overridden.
     bool dirtyVem = false;
-    const float restoreHour = todCopy.valid ? todCopy.currentTime : 12.0f;
-    if (restoreWeather) {
-        (void)WriteAndPumpAllWeatherSeh(weatherCopy.rain, weatherCopy.snow, weatherCopy.wetness, restoreHour);
-        dirtyVem = true;
-    } else if (g_loggedWetVeApplyOnce.load(std::memory_order_acquire)) {
-        // Ensure VEM recomputes vanilla ShaderParams even if WeatherGlobalEntity snapshot was absent.
-        dirtyVem = true;
+    float liveGlobalHour = 12.0f;
+    const bool hasLiveGlobalHour = !isSoloSp && ReadTodGlobalTimeOnlySeh(&liveGlobalHour);
+    const float weatherRestoreHour = hasLiveGlobalHour
+                                         ? liveGlobalHour
+                                         : (todCopy.valid ? todCopy.currentTime : 12.0f);
+    if (isSoloSp) {
+        if (weatherWasOverridden && weatherCopy.valid) {
+            (void)WriteAndPumpAllWeatherSeh(
+                weatherCopy.rain, weatherCopy.snow, weatherCopy.wetness, weatherRestoreHour);
+            dirtyVem = true;
+        } else if (g_loggedWetVeApplyOnce.load(std::memory_order_acquire)) {
+            dirtyVem = true;
+        }
+    } else {
+        if (weatherWasOverridden) {
+            if (weatherCopy.valid) {
+                (void)WriteAndPumpAllWeatherSeh(
+                    weatherCopy.rain, weatherCopy.snow, weatherCopy.wetness, weatherRestoreHour);
+            }
+            if (dirtyWeatherMask != 0u) {
+                ReplayWeatherPropNotificationsSeh(dirtyWeatherMask, weatherRestoreHour);
+            }
+            dirtyVem = true;
+        } else if (g_loggedWetVeApplyOnce.load(std::memory_order_acquire)) {
+            dirtyVem = true;
+        }
     }
 
-    // 5. Restore Time of Day cleanly via our zero-flicker keyframe controller!
-    //    Hook_TodEntity_Update keeps running RunCleanTodControllerSeh until original
-    //    (origPrev, origNext) VE bundles are loaded & active, then seamlessly hands back to vanilla.
-    if (restoreTod) {
-        BeginTodRestore(todCopy.currentTime);
+    // 5. Restore Time of Day cleanly via our zero-flicker keyframe controller.
+    //    - Solo SP: write back snapshotted entry-time global hour & restore pre-entry keyframe bundles.
+    //    - Live MP: never overwrite ClientTimeOfDayGlobalTimeEntity with stale entry time; if ToD was
+    //      overridden, transition bundles cleanly back to the host's live advancing global hour.
+    if (isSoloSp) {
+        if (todWasOverridden && todCopy.valid) {
+            BeginTodRestore(todCopy.currentTime, /*writeGlobalTime=*/true);
+            dirtyVem = true;
+        } else {
+            g_todOverrideActive.store(false, std::memory_order_release);
+            g_todSyncGlobalTime.store(false, std::memory_order_release);
+            CancelTodRestore();
+        }
+    } else if (todWasOverridden && hasLiveGlobalHour) {
+        BeginTodRestore(liveGlobalHour, /*writeGlobalTime=*/false);
         dirtyVem = true;
     } else {
         g_todOverrideActive.store(false, std::memory_order_release);
+        g_todSyncGlobalTime.store(false, std::memory_order_release);
         CancelTodRestore();
     }
 
@@ -2964,12 +3064,16 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
     aeroWasOverridden    = g_aeroWasOverridden;
     ReleaseSRWLockShared(&g_worldLock);
 
+    const bool isSoloSp = ru::gameplay::IsPhotoModePauseEligible();
     bool needVemDirty = false;
 
     // ------------------------------------------------------------------------
-    // 1. Time of Day (0..24h) — Driven cleanly by Hook_TodEntity_Update
+    // 1. Time of Day (0..24h) - Driven cleanly by Hook_TodEntity_Update
     // ------------------------------------------------------------------------
     const float clampedTod = WrapTodHours(state.todHours);
+    if (state.overrideTod) {
+        g_todSyncGlobalTime.store(isSoloSp, std::memory_order_release);
+    }
     const bool todChanged = !hasPrev ||
                             (state.overrideTod != prev.overrideTod) ||
                             (state.overrideTod && std::fabs(clampedTod - prev.todHours) > 1e-3f);
@@ -2977,23 +3081,44 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
         if (state.overrideTod) {
             g_todTargetHours.store(clampedTod, std::memory_order_release);
             CancelTodRestore();
+            g_todSyncGlobalTime.store(isSoloSp, std::memory_order_release);
             g_todOverrideActive.store(true, std::memory_order_release);
-            WriteTodGlobalTimeOnlySeh(clampedTod);
+            if (isSoloSp) {
+                WriteTodGlobalTimeOnlySeh(clampedTod);
+            }
             AcquireSRWLockExclusive(&g_worldLock);
             g_todWasOverridden = true;
             ReleaseSRWLockExclusive(&g_worldLock);
             needVemDirty = true;
             if (!g_loggedTodApplyOnce.exchange(true, std::memory_order_acq_rel)) {
-                ru::log::Info("PhotoModeWorld: ToD override active (target=%.2fh, orig=%.2fh).",
+                ru::log::Info("PhotoModeWorld: ToD override active (target=%.2fh, orig=%.2fh, soloSp=%d).",
                               static_cast<double>(clampedTod),
-                              static_cast<double>(todSnap.valid ? todSnap.currentTime : -1.0f));
+                              static_cast<double>(todSnap.valid ? todSnap.currentTime : -1.0f),
+                              isSoloSp ? 1 : 0);
             }
-        } else if (todSnap.valid && g_todOverrideActive.load(std::memory_order_acquire)) {
-            BeginTodRestore(todSnap.currentTime);
+        } else if (g_todOverrideActive.load(std::memory_order_acquire)) {
+            float restoreHour = todSnap.valid ? todSnap.currentTime : 12.0f;
+            bool canRestore = todSnap.valid;
+            if (!isSoloSp) {
+                float liveGlobalHour = restoreHour;
+                if (ReadTodGlobalTimeOnlySeh(&liveGlobalHour)) {
+                    restoreHour = liveGlobalHour;
+                    canRestore = true;
+                } else {
+                    canRestore = false;
+                }
+            }
+            if (canRestore) {
+                BeginTodRestore(restoreHour, /*writeGlobalTime=*/isSoloSp);
+                needVemDirty = true;
+            } else {
+                g_todOverrideActive.store(false, std::memory_order_release);
+                g_todSyncGlobalTime.store(false, std::memory_order_release);
+                CancelTodRestore();
+            }
             AcquireSRWLockExclusive(&g_worldLock);
             g_todWasOverridden = false;
             ReleaseSRWLockExclusive(&g_worldLock);
-            needVemDirty = true;
         }
     }
 
@@ -3010,7 +3135,13 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
                                   std::fabs(cSnow - prev.snow) > 1e-3f ||
                                   std::fabs(cWet  - prev.carWetness) > 1e-3f));
     if (weatherChanged) {
-        const float activeTod = state.overrideTod ? clampedTod : (todSnap.valid ? todSnap.currentTime : 12.0f);
+        float activeTod = state.overrideTod ? clampedTod : (todSnap.valid ? todSnap.currentTime : 12.0f);
+        if (!state.overrideTod && !isSoloSp) {
+            float liveGlobalHour = activeTod;
+            if (ReadTodGlobalTimeOnlySeh(&liveGlobalHour)) {
+                activeTod = liveGlobalHour;
+            }
+        }
         if (state.overrideWeather) {
             if (!weatherSnap.valid) {
                 uint8_t* weatherList[16]{};
@@ -3040,9 +3171,13 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
         } else {
             g_weatherOverrideActive.store(false, std::memory_order_release);
             g_loggedWetVeApplyOnce.store(false, std::memory_order_release);
+            const uint32_t dirtyWeatherMask = g_weatherLiveDirtyMask.exchange(0u, std::memory_order_acq_rel);
             if (weatherWasOverridden) {
                 if (weatherSnap.valid) {
                     (void)WriteAndPumpAllWeatherSeh(weatherSnap.rain, weatherSnap.snow, weatherSnap.wetness, activeTod);
+                }
+                if (!isSoloSp && dirtyWeatherMask != 0u) {
+                    ReplayWeatherPropNotificationsSeh(dirtyWeatherMask, activeTod);
                 }
                 AcquireSRWLockExclusive(&g_worldLock);
                 g_weatherWasOverridden = false;
@@ -3057,14 +3192,14 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
     }
 
     // ------------------------------------------------------------------------
-    // 3. Drivers Toggle (Instant Hide/Show While Paused, Preserves Exact Pose)
+    // 3. Drivers Toggle (Local Player Car Only in SP + MP, Preserves Exact Pose)
     // ------------------------------------------------------------------------
     const bool driverToggleChanged = !hasPrev || (state.showDriver != prev.showDriver);
     g_showDriverDesired.store(state.showDriver, std::memory_order_release);
     if (!state.showDriver) {
-        void* liveDrivers[32]{};
-        const int liveDriverCount = CollectDriverEntitiesFromAllCarsSeh(
-            liveDrivers, nullptr, nullptr, nullptr, nullptr);
+        void* liveDrivers[kMaxHiddenDrivers]{};
+        const int liveDriverCount = CollectLocalPlayerDriversSeh(
+            liveDrivers, nullptr, nullptr);
 
         AcquireSRWLockExclusive(&g_worldLock);
         g_hiddenDriverCount = PruneStaleHiddenDriversSeh(
@@ -3074,7 +3209,7 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
 
         HiddenDriverEntry newlyHidden[kMaxHiddenDrivers]{};
         DriverScanStats stats{};
-        const int newlyCount = HideAllDriversSeh(newlyHidden, &stats, remainingCap);
+        const int newlyCount = HideLocalDriversSeh(newlyHidden, &stats, remainingCap);
         int totalHiddenCount = 0;
         if (newlyCount > 0) {
             AcquireSRWLockExclusive(&g_worldLock);
@@ -3089,7 +3224,6 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
                         if (newlyHidden[i].antAnimComp != nullptr) {
                             g_hiddenDrivers[j].antAnimComp = newlyHidden[i].antAnimComp;
                         }
-                        g_hiddenDrivers[j].isLocalPlayerCar |= newlyHidden[i].isLocalPlayerCar;
                         merged = true;
                         break;
                     }
@@ -3108,12 +3242,10 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
         if (driverToggleChanged || (!g_loggedDriverHideOnce.load(std::memory_order_acquire) && newlyCount > 0)) {
             g_loggedDriverHideOnce.store(true, std::memory_order_release);
             ru::log::Info(
-                "PhotoModeWorld: Drivers hidden (vehicles=%d, driverComps=%d, driverEntities=%d, localFound=%d, localHidden=%d, newlyHidden=%d, totalHidden=%d, firstVt=0x%llX, visFlags=0x%02X->0x%02X, entFlags=0x%08X->0x%08X).",
-                stats.vehicleCount,
+                "PhotoModeWorld: Local driver hidden (hasLocalCar=%d, driverComps=%d, driverEntities=%d, newlyHidden=%d, totalHidden=%d, firstVt=0x%llX, visFlags=0x%02X->0x%02X, entFlags=0x%08X->0x%08X).",
+                stats.hasLocalVehicle,
                 stats.driverCompCount,
                 stats.driverEntityCount,
-                stats.localDriverFound,
-                stats.localDriverHidden,
                 newlyCount,
                 totalHiddenCount,
                 static_cast<unsigned long long>(stats.firstDriverVt),
@@ -3136,12 +3268,12 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
             int liveDriverCount = 0;
             const int restored = RestoreAllDriversSeh(toRestore, restoreCount, &liveDriverCount);
             ru::log::Info(
-                "PhotoModeWorld: Drivers shown (restored=%d/%d, liveDrivers=%d).",
+                "PhotoModeWorld: Local driver shown (restored=%d/%d, liveDrivers=%d).",
                 restored,
                 restoreCount,
                 liveDriverCount);
         } else if (driverToggleChanged && hasPrev) {
-            ru::log::Info("PhotoModeWorld: Drivers shown (no hidden drivers tracked).");
+            ru::log::Info("PhotoModeWorld: Local driver shown (no hidden drivers tracked).");
         }
         if (driverToggleChanged) {
             g_loggedDriverHideOnce.store(false, std::memory_order_release);
