@@ -725,6 +725,163 @@ bool IsProcessShuttingDown() noexcept {
     return false;
 }
 
+constexpr uintptr_t kIatSlotGethostbyname        = 0x1413AB050ULL; // NFS14.exe IAT slot for WS2_32.dll!gethostbyname
+constexpr uintptr_t kThunkGethostbyname          = 0x140D0DEFCULL; // jmp qword ptr [rip + 0x69D14E] -> 0x1413AB050
+using FnGetHostByName = hostent*(WSAAPI*)(const char* name);
+
+std::atomic<FnGetHostByName> g_origGethostbyname{nullptr};
+std::atomic<uint32_t>        g_activeDnsCalls{0};
+std::atomic<bool>            g_loggedDnsRedirectOnce{false};
+char                         g_configuredBlazeRedirector[256]{};
+
+bool AsciiEqualsIgnoreCase(const char* a, size_t aLen, const char* b) noexcept {
+    size_t i = 0;
+    for (; i < aLen; ++i) {
+        const char bc = b[i];
+        if (bc == '\0') {
+            return false;
+        }
+        unsigned char ac = static_cast<unsigned char>(a[i]);
+        unsigned char uc = static_cast<unsigned char>(bc);
+        if (ac >= 'A' && ac <= 'Z') {
+            ac = static_cast<unsigned char>(ac + ('a' - 'A'));
+        }
+        if (uc >= 'A' && uc <= 'Z') {
+            uc = static_cast<unsigned char>(uc + ('a' - 'A'));
+        }
+        if (ac != uc) {
+            return false;
+        }
+    }
+    return b[i] == '\0';
+}
+
+bool ShouldForwardBlazeHost(const char* name) noexcept {
+    if (!name || name[0] == '\0') {
+        return false;
+    }
+    size_t len = 0;
+    while (len < 256u && name[len] != '\0') {
+        ++len;
+    }
+    if (len == 0 || len >= 256u) {
+        return false;
+    }
+    if (name[len - 1u] == '.') {
+        --len;
+        if (len == 0) {
+            return false;
+        }
+    }
+
+    // Exact Blaze / TurboRivals hostnames referenced by NFS14.exe.
+    static constexpr const char* kBlazeHosts[] = {
+        "gosredirector.ea.com",
+        "gosredirector.online.ea.com",
+        "gosredirector.scert.ea.com",
+        "gosredirector.stest.ea.com",
+        "demangler.ea.com",
+        "gosca.ea.com",
+        "peach.online.ea.com",
+    };
+    for (const char* host : kBlazeHosts) {
+        if (AsciiEqualsIgnoreCase(name, len, host)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+hostent* WSAAPI Hooked_Gethostbyname(const char* name) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDnsCalls);
+    const FnGetHostByName orig = g_origGethostbyname.load(std::memory_order_acquire);
+    if (!orig) {
+        return nullptr;
+    }
+    if (g_configuredBlazeRedirector[0] != '\0' && ShouldForwardBlazeHost(name)) {
+        if (!g_loggedDnsRedirectOnce.exchange(true, std::memory_order_acq_rel)) {
+            log::Info(
+                "BlazeRedirector: forwarding '%s' -> '%s' via WS2_32!gethostbyname.",
+                name,
+                g_configuredBlazeRedirector);
+        } else {
+            log::Debug(
+                "BlazeRedirector: forwarding '%s' -> '%s'.",
+                name,
+                g_configuredBlazeRedirector);
+        }
+        return orig(g_configuredBlazeRedirector);
+    }
+    return orig(name);
+}
+
+bool InstallBlazeRedirectorIatHook(const char* redirectHost) {
+    if (!redirectHost || redirectHost[0] == '\0') {
+        return false;
+    }
+    if (g_origGethostbyname.load(std::memory_order_acquire) != nullptr) {
+        return true;
+    }
+
+    // Verify NFS14.exe's WS2_32.dll!gethostbyname import thunk @ 0x140D0DEFC:
+    //   FF 25 4E D1 69 00   jmp qword ptr [rip + 0x69D14E]  (-> 0x1413AB050)
+    static constexpr uint8_t kExpectedThunkBytes[6] = {
+        0xFF, 0x25, 0x4E, 0xD1, 0x69, 0x00,
+    };
+    if (!mem::IsMemoryReadable(kThunkGethostbyname, sizeof(kExpectedThunkBytes)) ||
+        !mem::IsMemoryReadable(kIatSlotGethostbyname, sizeof(uintptr_t)) ||
+        std::memcmp(
+            reinterpret_cast<const void*>(kThunkGethostbyname),
+            kExpectedThunkBytes,
+            sizeof(kExpectedThunkBytes)) != 0) {
+        log::Warn("BlazeRedirector: gethostbyname IAT/thunk signature mismatch; skipping redirector hook.");
+        return false;
+    }
+
+    const auto curSlot = *reinterpret_cast<const FnGetHostByName*>(kIatSlotGethostbyname);
+    if (!curSlot) {
+        log::Warn("BlazeRedirector: gethostbyname IAT slot 0x1413AB050 is null; skipping redirector hook.");
+        return false;
+    }
+
+    std::snprintf(g_configuredBlazeRedirector, sizeof(g_configuredBlazeRedirector), "%s", redirectHost);
+    g_loggedDnsRedirectOnce.store(false, std::memory_order_release);
+    g_origGethostbyname.store(curSlot, std::memory_order_release);
+
+    void* orig = nullptr;
+    if (!mem::PatchVtableSlot(
+            kIatSlotGethostbyname,
+            reinterpret_cast<void*>(&Hooked_Gethostbyname),
+            &orig)) {
+        g_origGethostbyname.store(nullptr, std::memory_order_release);
+        g_configuredBlazeRedirector[0] = '\0';
+        log::Error("BlazeRedirector: failed to patch WS2_32!gethostbyname IAT slot 0x1413AB050.");
+        return false;
+    }
+    if (orig) {
+        g_origGethostbyname.store(reinterpret_cast<FnGetHostByName>(orig), std::memory_order_release);
+    }
+
+    log::Info(
+        "BlazeRedirector: hooked WS2_32!gethostbyname IAT slot 0x%llX -> '%s' (in-process Blaze forwarding).",
+        static_cast<unsigned long long>(kIatSlotGethostbyname),
+        g_configuredBlazeRedirector);
+    return true;
+}
+
+void ShutdownBlazeRedirectorIatHook() {
+    if (const FnGetHostByName orig = g_origGethostbyname.load(std::memory_order_acquire)) {
+        mem::PatchVtableSlot(
+            kIatSlotGethostbyname,
+            reinterpret_cast<void*>(orig),
+            nullptr);
+        if (ru::hooks::DrainActiveCalls(g_activeDnsCalls, 200)) {
+            g_origGethostbyname.store(nullptr, std::memory_order_release);
+            g_configuredBlazeRedirector[0] = '\0';
+        }
+    }
+}
+
 void __fastcall Hooked_ClientPresenceEntityEvent(void* self, const EntityEventView* ev) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePresenceCalls);
     if (self != nullptr && ev != nullptr && ev->eventId == kEventIdBootSignIn && Config::Get().skipServerShutdownPopups) {
@@ -1824,8 +1981,19 @@ void InstallStartupPopupBypassHook() {
     if (!mem::IsMainExecutableRivalsX64()) {
         return;
     }
-    if (!Config::Get().skipServerShutdownPopups) {
+
+    const Config cfg = Config::Get();
+    const bool redirectorActive =
+        (cfg.blazeRedirector[0] != '\0') && InstallBlazeRedirectorIatHook(cfg.blazeRedirector);
+
+    if (!cfg.skipServerShutdownPopups) {
         log::Info("StartupFlow: SkipServerShutdownPopups=0; keeping stock Blaze startup sign-in flow.");
+        return;
+    }
+    if (redirectorActive) {
+        log::Info(
+            "StartupFlow: BlazeRedirector='%s' configured in INI; keeping stock Blaze startup sign-in flow.",
+            cfg.blazeRedirector);
         return;
     }
     if (g_origClientPresenceEvent.load(std::memory_order_acquire) != nullptr) {
@@ -1918,6 +2086,8 @@ void InstallStartupPopupBypassHook() {
 }
 
 void ShutdownStartupPopupBypassHook() {
+    ShutdownBlazeRedirectorIatHook();
+
     RedirectorProbeContext* ctx = g_redirectorProbeCtx.exchange(nullptr, std::memory_order_acq_rel);
     if (ctx) {
         ctx->cancelled.store(true, std::memory_order_release);

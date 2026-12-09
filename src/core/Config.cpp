@@ -15,6 +15,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <string>
 #include <string_view>
@@ -299,6 +300,33 @@ int ParsePhotoModeKeyboardKey(std::string_view raw, int fallback) {
     return static_cast<int>(parsed);
 }
 
+void ParseBlazeRedirector(std::string_view raw, char (&out)[256]) noexcept {
+    std::memset(out, 0, sizeof(out));
+    const std::string v = Unquote(raw);
+    if (v.empty() || v.size() > 253u) {
+        return;
+    }
+    // Accept only bare DNS hostnames or IPv4 literals (no port/scheme/path/whitespace).
+    if (v.front() == '.' || v.front() == '-' || v.back() == '-' || v.back() == '.') {
+        return;
+    }
+    char prev = '\0';
+    for (char ch : v) {
+        const unsigned char u = static_cast<unsigned char>(ch);
+        const bool ok =
+            (u >= 'a' && u <= 'z') ||
+            (u >= 'A' && u <= 'Z') ||
+            (u >= '0' && u <= '9') ||
+            u == '.' || u == '-';
+        if (!ok || (ch == '.' && prev == '.')) {
+            return;
+        }
+        prev = ch;
+    }
+    std::memcpy(out, v.data(), v.size());
+    out[v.size()] = '\0';
+}
+
 std::string FormatHexByteValue(int value) {
     static constexpr char kHex[] = "0123456789ABCDEF";
     const unsigned int u = static_cast<unsigned int>(value) & 0xFFu;
@@ -366,6 +394,10 @@ Config SanitizeConfig(Config cfg) noexcept {
         cfg.photoModeKeyboardKey = 0x3C; // DIK_F2
     }
     cfg.photoModeCaptureScale = std::clamp(cfg.photoModeCaptureScale, 0, 2);
+    cfg.blazeRedirector[sizeof(cfg.blazeRedirector) - 1u] = '\0';
+    char sanitizedRedirector[256]{};
+    ParseBlazeRedirector(cfg.blazeRedirector, sanitizedRedirector);
+    std::memcpy(cfg.blazeRedirector, sanitizedRedirector, sizeof(cfg.blazeRedirector));
     return cfg;
 }
 
@@ -441,7 +473,7 @@ std::string ReplaceKeyLineValue(std::string_view rawLine, std::string_view canon
     rebuilt.reserve(leading.size() + canonicalKey.size() + 3 + newVal.size() + suffix.size());
     rebuilt.append(leading);
     rebuilt.append(canonicalKey);
-    rebuilt.append(" = ");
+    rebuilt.append(newVal.empty() ? " =" : " = ");
     rebuilt.append(newVal);
     rebuilt.append(suffix);
     return rebuilt;
@@ -685,6 +717,10 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.skipServerShutdownPopups = ParseBool(val, loaded.skipServerShutdownPopups);
                 continue;
             }
+            if (key == "blazeredirector") {
+                ParseBlazeRedirector(val, loaded.blazeRedirector);
+                continue;
+            }
             if (key == "skipintro") {
                 loaded.skipIntro = ParseBool(val, loaded.skipIntro);
                 continue;
@@ -794,6 +830,7 @@ bool Config::Save() {
     const std::string valImpulseTriggers         = FormatBoolValue(snap.enableImpulseTriggers);
     const std::string valStickDeadzone           = std::to_string(snap.stickDeadzone);
     const std::string valSkipServerShutdownPopups = FormatBoolValue(snap.skipServerShutdownPopups);
+    const std::string valBlazeRedirector          = snap.blazeRedirector;
     const std::string valSkipIntro               = FormatBoolValue(snap.skipIntro);
     const std::string valSinglePlayerPause       = FormatBoolValue(snap.singlePlayerPause);
     const std::string valEnableDiscordRP         = FormatBoolValue(snap.enableDiscordRichPresence);
@@ -872,6 +909,7 @@ bool Config::Save() {
     bool updatedImpulseTriggers          = false;
     bool updatedStickDeadzone            = false;
     bool updatedSkipServerShutdownPopups = false;
+    bool updatedBlazeRedirector          = false;
     bool updatedSkipIntro                = false;
     bool updatedSinglePlayerPause      = false;
     bool updatedEnableDiscordRP        = false;
@@ -953,6 +991,10 @@ bool Config::Save() {
                     line = ReplaceKeyLineValue(
                         line, "SkipServerShutdownPopups", valSkipServerShutdownPopups);
                     updatedSkipServerShutdownPopups = true;
+                } else if ((section == "gameplay" || section.empty()) &&
+                           key == "blazeredirector") {
+                    line = ReplaceKeyLineValue(line, "BlazeRedirector", valBlazeRedirector);
+                    updatedBlazeRedirector = true;
                 } else if ((section == "gameplay" || section.empty()) && key == "skipintro") {
                     line = ReplaceKeyLineValue(line, "SkipIntro", valSkipIntro);
                     updatedSkipIntro = true;
@@ -1093,6 +1135,9 @@ bool Config::Save() {
             "gameplay",
             "SkipServerShutdownPopups = " + valSkipServerShutdownPopups +
                 " ; When true, skips dead official EA Blaze sign-in at boot unless gosredirector.ea.com resolves to an active custom server");
+    }
+    if (!updatedBlazeRedirector && !valBlazeRedirector.empty()) {
+        insertUnderSection("Gameplay", "gameplay", "BlazeRedirector = " + valBlazeRedirector);
     }
     if (!updatedSkipIntro) {
         insertUnderSection("Gameplay", "gameplay", "SkipIntro = " + valSkipIntro);

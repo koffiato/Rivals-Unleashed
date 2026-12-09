@@ -42,6 +42,7 @@ struct Config {
     bool muteControllerRumbleOnKeyboard = true;
     int stickDeadzone = 22; // 0..30 percent (vanilla default 22%; 0 = no deadzone)
     bool skipServerShutdownPopups = true;
+    char blazeRedirector[256]{}; // Empty = stock/system hosts; set hostname or IPv4 to forward Blaze hosts inside NFS14.exe
     bool skipIntro = false;
     bool singlePlayerPause = true;
     bool enableDiscordRichPresence = true;
