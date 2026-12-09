@@ -981,22 +981,6 @@ bool TryFindCustomSelectorKindSeh(const void* ifaceEntity, CustomSelectorKind& o
         outKind = CustomSelectorKind::DiscordRichPresence;
         return true;
     }
-    if (std::strcmp(sid, "ID_RU_PHOTO_MODE_ENABLE") == 0) {
-        outKind = CustomSelectorKind::PhotoModeEnable;
-        return true;
-    }
-    if (std::strcmp(sid, "ID_RU_PHOTO_MODE_BUTTON") == 0) {
-        outKind = CustomSelectorKind::PhotoModeButton;
-        return true;
-    }
-    if (std::strcmp(sid, "ID_RU_PHOTO_MODE_CAPTURE_RES") == 0) {
-        outKind = CustomSelectorKind::PhotoModeCaptureScale;
-        return true;
-    }
-    if (std::strcmp(sid, "ID_RU_PHOTO_MODE_CROP_GUIDE") == 0) {
-        outKind = CustomSelectorKind::PhotoModeCropToGuide;
-        return true;
-    }
     if (std::strcmp(sid, "ID_RU_WINDOW_MODE") == 0) {
         outKind = CustomSelectorKind::WindowMode;
         return true;
@@ -1636,22 +1620,6 @@ int GetCustomSelectorIndexAndCount(CustomSelectorKind kind, int& outCount) noexc
         outCount = 2;
         return Config::Get().enableDiscordRichPresence ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
     }
-    if (kind == CustomSelectorKind::PhotoModeEnable) {
-        outCount = 2;
-        return Config::Get().enablePhotoMode ? 0 : 1; // 0 = "On", 1 = "Off"
-    }
-    if (kind == CustomSelectorKind::PhotoModeButton) {
-        outCount = 3; // 0 = L3, 1 = R3 (NFS 2015), 2 = Off
-        return std::clamp(Config::Get().photoModeControllerButton, 0, 2);
-    }
-    if (kind == CustomSelectorKind::PhotoModeCaptureScale) {
-        outCount = 3; // 0 = Render Scale, 1 = 150%, 2 = 200%
-        return std::clamp(Config::Get().photoModeCaptureScale, 0, 2);
-    }
-    if (kind == CustomSelectorKind::PhotoModeCropToGuide) {
-        outCount = 2;
-        return Config::Get().photoModeCropToGuide ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
-    }
     if (kind == CustomSelectorKind::GraphicsPreset) {
         outCount = 4; // 0..3 = Low..Ultra; 4 = Custom (CanPrev = true, CanNext = false)
         return DetectCurrentGraphicsPreset();
@@ -1731,38 +1699,6 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         gameplay::SetDiscordRichPresenceEnabled(enabled);
         return;
     }
-    if (kind == CustomSelectorKind::PhotoModeEnable) {
-        Config cfg = Config::Get();
-        const int curIdx = cfg.enablePhotoMode ? 0 : 1;
-        const int nextIdx = std::clamp(curIdx + delta, 0, 1);
-        cfg.enablePhotoMode = (nextIdx == 0);
-        Config::Update(cfg);
-        SyncXbox360L3VisualAlpha();
-        return;
-    }
-    if (kind == CustomSelectorKind::PhotoModeButton) {
-        Config cfg = Config::Get();
-        const int curIdx = std::clamp(cfg.photoModeControllerButton, 0, 2);
-        cfg.photoModeControllerButton = std::clamp(curIdx + delta, 0, 2);
-        Config::Update(cfg);
-        SyncXbox360L3VisualAlpha();
-        return;
-    }
-    if (kind == CustomSelectorKind::PhotoModeCaptureScale) {
-        Config cfg = Config::Get();
-        const int curIdx = std::clamp(cfg.photoModeCaptureScale, 0, 2);
-        cfg.photoModeCaptureScale = std::clamp(curIdx + delta, 0, 2);
-        Config::Update(cfg);
-        return;
-    }
-    if (kind == CustomSelectorKind::PhotoModeCropToGuide) {
-        Config cfg = Config::Get();
-        const int curIdx = cfg.photoModeCropToGuide ? 0 : 1;
-        const int nextIdx = std::clamp(curIdx + delta, 0, 1);
-        cfg.photoModeCropToGuide = (nextIdx == 0);
-        Config::Update(cfg);
-        return;
-    }
     if (kind == CustomSelectorKind::GraphicsPreset) {
         const int cur = DetectCurrentGraphicsPreset();
         const int target = (delta < 0) ? std::clamp(cur - 1, 0, 3) : std::clamp(cur + 1, 0, 3);
@@ -1840,8 +1776,6 @@ const char* FormatCustomSelectorValue(CustomSelectorKind kind) noexcept {
     case CustomSelectorKind::SkipIntro:
     case CustomSelectorKind::SinglePlayerPause:
     case CustomSelectorKind::DiscordRichPresence:
-    case CustomSelectorKind::PhotoModeEnable:
-    case CustomSelectorKind::PhotoModeCropToGuide:
     case CustomSelectorKind::VSync:
     case CustomSelectorKind::AntiLag2:
         LocalizeSidToBuffer(
@@ -1849,28 +1783,6 @@ const char* FormatCustomSelectorValue(CustomSelectorKind kind) noexcept {
             outBuf,
             kBufCap);
         return outBuf;
-
-    case CustomSelectorKind::PhotoModeButton: {
-        const char* sid = "ID_RU_PHOTO_MODE_BTN_L3";
-        if (idx == 1) {
-            sid = "ID_RU_PHOTO_MODE_BTN_R3";
-        } else if (idx == 2) {
-            sid = "ID_MENU_CONTENT_SETTINGS_OFF";
-        }
-        LocalizeSidToBuffer(sid, outBuf, kBufCap);
-        return outBuf;
-    }
-
-    case CustomSelectorKind::PhotoModeCaptureScale: {
-        const char* sid = "ID_RU_PHOTO_MODE_SCALE_CURRENT";
-        if (idx == 1) {
-            sid = "ID_RU_PHOTO_MODE_SCALE_150";
-        } else if (idx == 2) {
-            sid = "ID_RU_PHOTO_MODE_SCALE_200";
-        }
-        LocalizeSidToBuffer(sid, outBuf, kBufCap);
-        return outBuf;
-    }
 
     case CustomSelectorKind::WindowMode: {
         const char* sid = "ID_RU_WM_BORDERLESS";
@@ -2408,10 +2320,6 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             cfg.skipIntro = shipped.skipIntro;
             cfg.singlePlayerPause = shipped.singlePlayerPause;
             cfg.enableDiscordRichPresence = shipped.enableDiscordRichPresence;
-            cfg.enablePhotoMode = shipped.enablePhotoMode;
-            cfg.photoModeControllerButton = shipped.photoModeControllerButton;
-            cfg.photoModeCaptureScale = shipped.photoModeCaptureScale;
-            cfg.photoModeCropToGuide = shipped.photoModeCropToGuide;
             Config::Update(cfg);
 
             input::SetImpulseTriggersEnabled(shipped.enableImpulseTriggers);
@@ -2423,11 +2331,6 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::SkipIntro);
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::SinglePlayerPause);
             RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::DiscordRichPresence);
-            RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::PhotoModeEnable);
-            RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::PhotoModeButton);
-            RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::PhotoModeCaptureScale);
-            RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::PhotoModeCropToGuide);
-            SyncXbox360L3VisualAlpha();
 
             std::array<void*, kMaxTrackedWidgetSlots> dzSliders{};
             AcquireSRWLockShared(&g_uiLock);

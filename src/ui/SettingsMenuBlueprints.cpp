@@ -1148,50 +1148,16 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         "ID_RU_DISCORD_RP",
         "ID_RU_DISCORD_RP_HELP");
 
-    void* pmEnableRef = CloneWidgetRef(templateSelectorRef, "ru_photo_mode_enable");
-    void* pmEnableIface = CreateSelectorListInterfaceData(
-        tmplListIface,
-        fallbackIfaceFlags,
-        "ID_RU_PHOTO_MODE_ENABLE",
-        "ID_RU_PHOTO_MODE_ENABLE_HELP");
-
-    void* pmButtonRef = CloneWidgetRef(templateSelectorRef, "ru_photo_mode_button");
-    void* pmButtonIface = CreateSelectorListInterfaceData(
-        tmplListIface,
-        fallbackIfaceFlags,
-        "ID_RU_PHOTO_MODE_BUTTON",
-        "ID_RU_PHOTO_MODE_BUTTON_HELP");
-
-    void* pmScaleRef = CloneWidgetRef(templateSelectorRef, "ru_photo_mode_capture_res");
-    void* pmScaleIface = CreateSelectorListInterfaceData(
-        tmplListIface,
-        fallbackIfaceFlags,
-        "ID_RU_PHOTO_MODE_CAPTURE_RES",
-        "ID_RU_PHOTO_MODE_CAPTURE_RES_HELP");
-
-    void* pmCropRef = CloneWidgetRef(templateSelectorRef, "ru_photo_mode_crop_guide");
-    void* pmCropIface = CreateSelectorListInterfaceData(
-        tmplListIface,
-        fallbackIfaceFlags,
-        "ID_RU_PHOTO_MODE_CROP_GUIDE",
-        "ID_RU_PHOTO_MODE_CROP_GUIDE_HELP");
-
     if (!impulseRef || !impulseIface || !skipIntroRef || !skipIntroIface || !spPauseRef || !spPauseIface ||
-        !discordRpRef || !discordRpIface ||
-        !pmEnableRef || !pmEnableIface || !pmButtonRef || !pmButtonIface ||
-        !pmScaleRef || !pmScaleIface || !pmCropRef || !pmCropIface) {
+        !discordRpRef || !discordRpIface) {
         return;
     }
 
     AcquireSRWLockExclusive(&g_uiLock);
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::ImpulseTriggers)]       = impulseIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::SkipIntro)]             = skipIntroIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::SinglePlayerPause)]     = spPauseIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::DiscordRichPresence)]   = discordRpIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::PhotoModeEnable)]       = pmEnableIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::PhotoModeButton)]       = pmButtonIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::PhotoModeCaptureScale)] = pmScaleIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::PhotoModeCropToGuide)]  = pmCropIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::ImpulseTriggers)]     = impulseIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::SkipIntro)]           = skipIntroIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::SinglePlayerPause)]   = spPauseIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::DiscordRichPresence)] = discordRpIface;
     ReleaseSRWLockExclusive(&g_uiLock);
     if (stickDzIface) {
         g_stickDeadzoneIfaceData.store(stickDzIface, std::memory_order_release);
@@ -1206,7 +1172,7 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         }
     }
     std::vector<fb::LinkConnection> customMenuLinks;
-    customMenuLinks.reserve(9);
+    customMenuLinks.reserve(5);
     customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(impulseRef),   kLink_MenuItems, 0});
     if (stickDzRef && stickDzIface) {
         customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(stickDzRef), kLink_MenuItems, 0});
@@ -1214,10 +1180,6 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
     customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(skipIntroRef), kLink_MenuItems, 0});
     customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(spPauseRef),   kLink_MenuItems, 0});
     customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(discordRpRef), kLink_MenuItems, 0});
-    customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(pmEnableRef),  kLink_MenuItems, 0});
-    customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(pmButtonRef),  kLink_MenuItems, 0});
-    customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(pmScaleRef),   kLink_MenuItems, 0});
-    customMenuLinks.push_back({reinterpret_cast<fb::DataContainer*>(subMenuObj), static_cast<fb::DataContainer*>(pmCropRef),    kLink_MenuItems, 0});
     menuItemLinks.insert(insertPos, customMenuLinks.begin(), customMenuLinks.end());
 
     // Repack OffsetY = 4.0f + 72.0f * i across all Gameplay rows (scrollable > 9 rows)
@@ -1260,30 +1222,6 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         kLink_Interface,
         0,
     });
-    otherLinks.push_back(fb::LinkConnection{
-        static_cast<fb::DataContainer*>(pmEnableRef),
-        static_cast<fb::DataContainer*>(pmEnableIface),
-        kLink_Interface,
-        0,
-    });
-    otherLinks.push_back(fb::LinkConnection{
-        static_cast<fb::DataContainer*>(pmButtonRef),
-        static_cast<fb::DataContainer*>(pmButtonIface),
-        kLink_Interface,
-        0,
-    });
-    otherLinks.push_back(fb::LinkConnection{
-        static_cast<fb::DataContainer*>(pmScaleRef),
-        static_cast<fb::DataContainer*>(pmScaleIface),
-        kLink_Interface,
-        0,
-    });
-    otherLinks.push_back(fb::LinkConnection{
-        static_cast<fb::DataContainer*>(pmCropRef),
-        static_cast<fb::DataContainer*>(pmCropIface),
-        kLink_Interface,
-        0,
-    });
 
     std::vector<fb::LinkConnection> newLinks;
     newLinks.reserve(menuItemLinks.size() + otherLinks.size());
@@ -1298,10 +1236,6 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
     newElems.push_back(skipIntroRef);
     newElems.push_back(spPauseRef);
     newElems.push_back(discordRpRef);
-    newElems.push_back(pmEnableRef);
-    newElems.push_back(pmButtonRef);
-    newElems.push_back(pmScaleRef);
-    newElems.push_back(pmCropRef);
 
     std::vector<void*> newComps(comps, comps + compCount);
     newComps.push_back(impulseIface);
@@ -1311,10 +1245,6 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
     newComps.push_back(skipIntroIface);
     newComps.push_back(spPauseIface);
     newComps.push_back(discordRpIface);
-    newComps.push_back(pmEnableIface);
-    newComps.push_back(pmButtonIface);
-    newComps.push_back(pmScaleIface);
-    newComps.push_back(pmCropIface);
 
     std::vector<fb::PropertyConnection> newProps;
     newProps.reserve(propCount + menuItemLinks.size() * 2);
@@ -1358,7 +1288,7 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         WriteFieldSafe<EventConnection*>(bpAddr + 0x38, AllocFbArray(newEvents.data(), newEvents.size()));
     }
 
-    log::Info("SettingsMenuMod: added RU Gameplay & Photo Mode rows to GAME settings (%zu rows).", menuItemLinks.size());
+    log::Info("SettingsMenuMod: added RU Gameplay rows to GAME settings (%zu rows).", menuItemLinks.size());
 }
 
 // ============================================================================

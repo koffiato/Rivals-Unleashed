@@ -144,13 +144,9 @@ enum class CustomSelectorKind : size_t {
     GraphicsPreset        = 6,
     AudioSpeakers         = 7,
     SinglePlayerPause     = 8,
-    PhotoModeEnable       = 9,
-    PhotoModeButton       = 10,
-    PhotoModeCaptureScale = 11,
-    PhotoModeCropToGuide  = 12,
-    DiscordRichPresence   = 13,
-    AntiLag2              = 14,
-    Count                 = 15,
+    DiscordRichPresence   = 9,
+    AntiLag2              = 10,
+    Count                 = 11,
 };
 
 constexpr size_t kSelectorKindCount = static_cast<size_t>(CustomSelectorKind::Count);

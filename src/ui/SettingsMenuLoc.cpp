@@ -47,24 +47,9 @@ constexpr LocEntry kCustomStrings[] = {
     {"ID_RU_DISCORD_RP_HELP",
      "Shows your live Redview County activity and vehicle on Discord. Automatically connects or reconnects if Discord starts or restarts while playing."},
 
-    // GAME Settings - Photo Mode
-    {"ID_RU_PHOTO_MODE_ENABLE", "Photo Mode"},
-    {"ID_RU_PHOTO_MODE_ENABLE_HELP",
-     "Enables native Frostbite 3 Photo Mode with optical prime lenses, post-processing, world controls, and lossless PNG snapshots."},
-    {"ID_RU_PHOTO_MODE_BUTTON", "Photo Mode Button"},
-    {"ID_RU_PHOTO_MODE_BUTTON_HELP",
-     "Selects the controller stick button for Quick Snapshot (tap) and Photo Mode (hold). The keyboard key can be rebound in Controls > Keyboard."},
-    {"ID_RU_PHOTO_MODE_BTN_L3", "L3"},
-    {"ID_RU_PHOTO_MODE_BTN_R3", "R3 (NFS 2015)"},
+    // Photo Mode - Capture Options (shown inside Photo Mode drawer)
     {"ID_RU_PHOTO_MODE_CAPTURE_RES", "Photo Capture Resolution"},
-    {"ID_RU_PHOTO_MODE_CAPTURE_RES_HELP",
-     "Sets the internal super-sampling scale used when taking Photo Mode snapshots."},
-    {"ID_RU_PHOTO_MODE_SCALE_CURRENT", "Render Scale"},
-    {"ID_RU_PHOTO_MODE_SCALE_150", "150%"},
-    {"ID_RU_PHOTO_MODE_SCALE_200", "200%"},
     {"ID_RU_PHOTO_MODE_CROP_GUIDE", "Crop Photo to Guide"},
-    {"ID_RU_PHOTO_MODE_CROP_GUIDE_HELP",
-     "Automatically crops saved PNG snapshots to match the active 2.39:1 Cinemascope or 4:5 Portrait composition guide."},
 
     // Controls Configuration - Keyboard virtual row
     {"ID_RU_CTRL_KB_PHOTO_MODE", "Photo Mode / Quick Snapshot"},
