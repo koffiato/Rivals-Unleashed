@@ -774,13 +774,13 @@ void ResetEffectsAndWorldOverrides() noexcept {
     ShowPhotoModeToast("EFFECTS RESET TO SCENE DEFAULTS", 2.0f);
 }
 
-constexpr int kWorldTabLogicalResetAll = 17;
+constexpr int kWorldTabLogicalResetAll = 16;
 
 int GetTabRowCount(PhotoModeTab tab) noexcept {
     switch (tab) {
         case PhotoModeTab::Camera:      return 9;  // 9 camera/optical rows
         case PhotoModeTab::Color:       return 11; // 2 LUT filter rows + 9 color grading rows
-        case PhotoModeTab::WorldAndCar: return g_isPlayerCop ? 18 : 17; // Sirens shown for Cop only
+        case PhotoModeTab::WorldAndCar: return g_isPlayerCop ? 17 : 16; // Sirens shown for Cop only
         default:                        return 0;
     }
 }
@@ -1131,16 +1131,7 @@ void HandleDrawerRowInteraction(
                         }
                     }
                     break;
-                case 15: // Crop Photo to Guide (0 = Off, 1 = On, strictly clamped, persisted to INI)
-                    if (discreteDir != 0) {
-                        Config cfg = ru::Config::Get();
-                        if (StepClampedBool(cfg.photoModeCropToGuide, discreteDir)) {
-                            ru::Config::Update(cfg);
-                            (void)ru::Config::Save();
-                        }
-                    }
-                    break;
-                case 16: // Capture Resolution (0 = Render Scale, 1 = 150%, 2 = 200%, strictly clamped)
+                case 15: // Capture Resolution (0 = Render Scale, 1 = 150%, 2 = 200%, strictly clamped)
                     if (discreteDir != 0) {
                         Config cfg        = ru::Config::Get();
                         const int curIdx  = fb::clamp(cfg.photoModeCaptureScale, 0, 2);
@@ -1382,9 +1373,6 @@ void BuildPhotoModeUiViewModel(
             const int guideIdx    = fb::clamp(static_cast<int>(g_compositionGuide), 0, maxGuideIdx);
             pushSelector("ID_RU_PHOTO_MODE_GUIDE", GetGuideLabel(g_compositionGuide), true,
                          guideIdx > 0, guideIdx < maxGuideIdx);
-
-            pushSelector("ID_RU_PHOTO_MODE_CROP_GUIDE", cfg.photoModeCropToGuide ? "On" : "Off", true,
-                         cfg.photoModeCropToGuide, !cfg.photoModeCropToGuide);
 
             const int capScaleIdx = fb::clamp(cfg.photoModeCaptureScale, 0, 2);
             pushSelector("ID_RU_PHOTO_MODE_CAPTURE_RES", GetCaptureScaleLabel(capScaleIdx), true,

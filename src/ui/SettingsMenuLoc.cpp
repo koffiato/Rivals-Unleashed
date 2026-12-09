@@ -49,7 +49,6 @@ constexpr LocEntry kCustomStrings[] = {
 
     // Photo Mode - Capture Options (shown inside Photo Mode drawer)
     {"ID_RU_PHOTO_MODE_CAPTURE_RES", "Photo Capture Resolution"},
-    {"ID_RU_PHOTO_MODE_CROP_GUIDE", "Crop Photo to Guide"},
 
     // Controls Configuration - Keyboard virtual row
     {"ID_RU_CTRL_KB_PHOTO_MODE", "Photo Mode / Quick Snapshot"},

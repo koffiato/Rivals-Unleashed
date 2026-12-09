@@ -49,7 +49,7 @@ struct Config {
     int photoModeKeyboardKey = 0x3C;   // DirectInput8 DIK scancode (default 0x3C = F2; 1..254, excluding Esc 0x01)
     int photoModeControllerButton = 0; // 0 = L3 (unbound in vanilla), 1 = R3 (NFS 2015), 2 = Off
     int photoModeCaptureScale = 0;     // 0 = Current Render Scale, 1 = 150%, 2 = 200%
-    bool photoModeCropToGuide = false;
+    bool photoModeCropToGuide = true;
     float photoModeMouseSensitivity = 1.0f; // 0.1..5.0 multiplier for Photo Mode mouse look
     bool debugLog = false;
     bool hangWatchdog = true;
