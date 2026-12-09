@@ -89,6 +89,23 @@ constexpr uintptr_t kAddrSettingsManagerApplyEnd       = 0x14016ED71ULL;
 constexpr uintptr_t kAddrConsoleFlushCommands          = 0x140141E20ULL;
 constexpr uintptr_t kAddrConsoleFlushCommandsEnd       = 0x140141EE2ULL;
 
+// Verified NFS14.exe v1.4.0.0 x64 GameTime::tick (.pdata 0x1403B7230..0x1403B78B5) Mode 4 non-sim path.
+// On non-sim render frames (~80% of frames at high FPS), Mode 4 computes:
+//   xmm1 = 1.0 / MaxVariableFps (or 1.0 / MaxInactiveVariableFps when minimized)
+//   if (xmm1 <= xmm7) xmm1 = xmm7; // xmm7 = [GameTime + 0x298], 8-sample moving avg of 30 Hz sim frame times
+//   GameTime::waitForFrameTime(this, xmm1, this);
+// Zeroing xmm7 at 0x1403B73BB removes Frostbite's trailing ~267 ms sim-frame average clamp across all GPUs
+// and limiters (Anti-Lag 2, RTSS, NVCP, MaxFps=0, and Frostbite's own cap) while preserving
+// MaxInactiveVariableFps (100 ms) when the window is minimized.
+constexpr uintptr_t kAddrGameTimeTick                  = 0x1403B7230ULL;
+constexpr uintptr_t kAddrGameTimeTickEnd               = 0x1403B78B5ULL;
+constexpr uintptr_t kAddrGameTimeMode4NonSimCalc       = 0x1403B73BBULL;
+constexpr uint8_t kBytesGameTimeMode4NonSimCalc[11]    = {
+    0x0F, 0x5A, 0xC6,       // cvtps2pd xmm0, xmm6
+    0x41, 0x0F, 0x28, 0xCD, // movaps   xmm1, xmm13
+    0xF2, 0x0F, 0x5E, 0xC8, // divsd    xmm1, xmm0
+};
+
 // NFS14.exe section bounds for overflow-safe reflection validation:
 constexpr uintptr_t kExeScanStart  = 0x140000000ULL;
 constexpr uintptr_t kExeScanEnd    = 0x1420BD000ULL;
@@ -186,6 +203,7 @@ ru::NoDestruct<SafetyHookMid>    g_executionContextHook{};
 ru::NoDestruct<SafetyHookInline> g_luaOptionSetFlushHook{};
 ru::NoDestruct<SafetyHookInline> g_settingsManagerApplyHook{};
 ru::NoDestruct<SafetyHookInline> g_consoleFlushCommandsHook{};
+ru::NoDestruct<SafetyHookMid>    g_gameTimeMode4ClampHook{};
 std::atomic<uint32_t>            g_activeEngineSettingsCalls{0};
 
 ru::NoDestruct<std::vector<std::string>> g_persistedArgStrings{};
@@ -2089,6 +2107,11 @@ void __fastcall Hooked_ConsoleFlushCommands() {
     SyncFrostbiteSettings(false, true);
 }
 
+void MidHook_GameTimeMode4Clamp(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEngineSettingsCalls);
+    ctx.xmm7.f64[0] = 0.0;
+}
+
 void InstallLuaOptionSetFlushHooks() {
     if (!mem::IsMainExecutableRivalsX64()) {
         return;
@@ -2163,14 +2186,37 @@ void InstallLuaOptionSetFlushHooks() {
         g_consoleFlushCommandsHook,
         "Console::flushQueuedCommands");
 
+    bool okMode4Clamp = false;
+    {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeEngineSettingsCalls, 200u);
+        if (ru::hooks::VerifyFunctionPdata(
+                kAddrGameTimeTick,
+                kAddrGameTimeTickEnd,
+                "GameTime::tick (Mode 4 clamp bypass)",
+                true) &&
+            tx.AddMidVerified(
+                g_gameTimeMode4ClampHook,
+                kAddrGameTimeMode4NonSimCalc,
+                kBytesGameTimeMode4NonSimCalc,
+                sizeof(kBytesGameTimeMode4NonSimCalc),
+                &MidHook_GameTimeMode4Clamp,
+                "GameTime::tick Mode 4 avgSimFrameTime clamp bypass")) {
+            tx.Commit();
+            okMode4Clamp = true;
+        }
+    }
+
     log::Info(
-        "SettingsSync: armed zero-flicker Lua/CVar flush hooks (LuaFlush=%d @ 0x%llX, SettingsApply=%d @ 0x%llX, ConsoleFlush=%d @ 0x%llX).",
+        "SettingsSync: armed flush & pacing hooks (LuaFlush=%d @ 0x%llX, SettingsApply=%d @ 0x%llX, ConsoleFlush=%d @ 0x%llX, Mode4ClampBypass=%d @ 0x%llX).",
         okLuaFlush ? 1 : 0,
         static_cast<unsigned long long>(kAddrLuaOptionSetFlush),
         okSmApply ? 1 : 0,
         static_cast<unsigned long long>(kAddrSettingsManagerApply),
         okConsoleFlush ? 1 : 0,
-        static_cast<unsigned long long>(kAddrConsoleFlushCommands));
+        static_cast<unsigned long long>(kAddrConsoleFlushCommands),
+        okMode4Clamp ? 1 : 0,
+        static_cast<unsigned long long>(kAddrGameTimeMode4NonSimCalc));
 }
 
 } // namespace
@@ -2395,12 +2441,16 @@ void ShutdownEngineSettings(bool inDllMain) {
     if (*g_consoleFlushCommandsHook) {
         g_consoleFlushCommandsHook->disable();
     }
+    if (*g_gameTimeMode4ClampHook) {
+        g_gameTimeMode4ClampHook->disable();
+    }
 
     if (ru::hooks::DrainActiveCalls(g_activeEngineSettingsCalls, 200)) {
         g_executionContextHook->reset();
         g_luaOptionSetFlushHook->reset();
         g_settingsManagerApplyHook->reset();
         g_consoleFlushCommandsHook->reset();
+        g_gameTimeMode4ClampHook->reset();
     }
 
     g_tempResolutionScaleOverride.store(0.0f, std::memory_order_release);
