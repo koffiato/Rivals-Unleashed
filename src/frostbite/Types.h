@@ -1365,6 +1365,22 @@ public:
         return reinterpret_cast<Fn>(__vftable[254])(this);
     }
 
+    // Verified in ClientRaceVehicleComponent::onPostPhysicsUpdateSync (0x14082251E):
+    // vt[+0x2F0] (slot 94) writes the 64-byte chassis world LinearTransform into outTransform.
+    void getChassisTransform(LinearTransform& outTransform)
+    {
+        using Fn = void(__fastcall*)(IRaceVehicle*, LinearTransform*);
+        reinterpret_cast<Fn>(__vftable[94])(this, &outTransform);
+    }
+
+    // Verified in ClientRaceVehicleComponent::onPostPhysicsUpdateSync (0x140822577):
+    // vt[+0x50] (slot 10) populates outBuf (64B aligned) and returns const LinearTransform*.
+    const LinearTransform* getBodyTransform(LinearTransform& outBuf)
+    {
+        using Fn = const LinearTransform*(__fastcall*)(IRaceVehicle*, LinearTransform*);
+        return reinterpret_cast<Fn>(__vftable[10])(this, &outBuf);
+    }
+
     LinearTransform& localGroundTransform()
     {
         return *reinterpret_cast<LinearTransform*>(reinterpret_cast<char*>(this) + 0x1870);

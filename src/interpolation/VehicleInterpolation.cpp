@@ -384,6 +384,14 @@ void __fastcall hkOnPostPhysicsUpdateSync(
         g_postPhysicsHook->call<void, ClientRaceVehicleComponentLayout*, const fb::EntityUpdateInfo&>(self, updateInfo);
     }
 
+    // Native ClientRaceVehicleComponent::onPostPhysicsUpdateSync (0x140822400) skips updating both
+    // m_raceVehicleTransformCache (+0x1360) and m_raceVehicleBodyTransform (+0x7D0) whenever
+    // m_vehiclePhysics == nullptr (pre-physics / culled / despawning vehicles). Match that guard
+    // here so we never read back our own interpolated +0x7D0 or overwrite history with RPM 0.
+    if (self->m_vehiclePhysics == nullptr) {
+        return;
+    }
+
     const fb::Vec3 newChassisPos = self->m_raceVehicleTransformCache.trans;
     const fb::Quat newChassisRot(self->m_raceVehicleTransformCache);
 
@@ -392,7 +400,7 @@ void __fastcall hkOnPostPhysicsUpdateSync(
     const fb::Quat newBodyRot(rawBodyT);
     const uint32_t rawBodyTagW = rawBodyT.trans.simdValue.m128_u32[3];
 
-    const float newRpm = (self->m_vehiclePhysics != nullptr) ? self->m_vehiclePhysics->rpm() : 0.0f;
+    const float newRpm = self->m_vehiclePhysics->rpm();
 
     if (!IsFiniteVec3(newChassisPos) || !IsFiniteQuat(newChassisRot) ||
         !IsFiniteVec3(newBodyPos) || !IsFiniteQuat(newBodyRot) || !std::isfinite(newRpm)) {
@@ -451,6 +459,7 @@ void __fastcall hkOnFrameInterpolationUpdate(
 
     bool hasValid = false;
     bool isRep = false;
+    bool seededNow = false;
     uint32_t rawBodyTagW = 0;
     (void)g_vehicleExtra->WithFoundMut(self, [&](VehicleExtraState& extra) {
         hasValid = extra.hasValidHistory.load(std::memory_order_acquire);
@@ -474,10 +483,55 @@ void __fastcall hkOnFrameInterpolationUpdate(
         }
     });
 
+    // If a newly spawned vehicle hits a 0-tick render frame before its first postPhysicsSync,
+    // seed history directly from IRaceVehicle so HUD/UI readers of m_interpolatedTransform (+0x13F0)
+    // never observe the ctor's worldIdentity (0,0,0) for a frame.
+    if (!hasValid && self->m_vehiclePhysics != nullptr) {
+        fb::LinearTransform seedChassisT(fb::LinearTransform::Identity);
+        fb::LinearTransform seedBodyBuf(fb::LinearTransform::Identity);
+        self->m_vehiclePhysics->getChassisTransform(seedChassisT);
+        const fb::LinearTransform* seedBodyPtr = self->m_vehiclePhysics->getBodyTransform(seedBodyBuf);
+        const fb::LinearTransform& seedBodyT = (seedBodyPtr != nullptr) ? *seedBodyPtr : seedBodyBuf;
+
+        const fb::Vec3 seedChassisPos = seedChassisT.trans;
+        const fb::Quat seedChassisRot(seedChassisT);
+        const fb::Vec3 seedBodyPos = seedBodyT.trans;
+        const fb::Quat seedBodyRot(seedBodyT);
+        const float seedRpm = self->m_vehiclePhysics->rpm();
+
+        if (IsFiniteVec3(seedChassisPos) && IsFiniteQuat(seedChassisRot) &&
+            IsFiniteVec3(seedBodyPos) && IsFiniteQuat(seedBodyRot) && std::isfinite(seedRpm)) {
+            isRep = IsReplicationController(self->m_controller);
+            rawBodyTagW = seedBodyT.trans.simdValue.m128_u32[3];
+            g_vehicleExtra->WithOrCreateMut(self, [&](VehicleExtraState& extra) {
+                self->m_vehicleTransformHistory.m_prevPosition       = seedChassisPos;
+                self->m_vehicleTransformHistory.m_currentPosition    = seedChassisPos;
+                self->m_vehicleTransformHistory.m_prevOrientation    = seedChassisRot;
+                self->m_vehicleTransformHistory.m_currentOrientation = seedChassisRot;
+
+                self->m_vehicleBodyTransformHistory.m_prevPosition       = seedBodyPos;
+                self->m_vehicleBodyTransformHistory.m_currentPosition    = seedBodyPos;
+                self->m_vehicleBodyTransformHistory.m_prevOrientation    = seedBodyRot;
+                self->m_vehicleBodyTransformHistory.m_currentOrientation = seedBodyRot;
+
+                self->m_prevRpm    = seedRpm;
+                self->m_currentRpm = seedRpm;
+
+                extra.rawBodyTagW = rawBodyTagW;
+                extra.lastInterpFactor = -1.0f;
+                extra.postPhysicsSeenSinceWrap = true;
+                extra.isReplicated = isRep;
+                extra.hasValidHistory.store(true, std::memory_order_release);
+            });
+            hasValid = true;
+            seededNow = true;
+        }
+    }
+
     // Compute and publish interpolated transforms BEFORE native onFrameInterpolationUpdate runs
     // Component::ownerTransformChanged() -> ClientRaceVehicleEntity::vfunc_26 -> worldTransform().
     if (hasValid) {
-        ApplyVehicleComponentInterpolation(self, updateInfo.interpolationFactor, false, rawBodyTagW, isRep);
+        ApplyVehicleComponentInterpolation(self, updateInfo.interpolationFactor, seededNow, rawBodyTagW, isRep);
     }
 
     if (*g_frameInterpHook) {
