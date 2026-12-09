@@ -40,12 +40,14 @@ struct Config {
     int masterVolume = 100;      // 0..100 overall EAAudioCore DacAmplitude percentage
     AudioSpeakersMode speakers = AudioSpeakersMode::Stereo;
     WindowMode windowMode = WindowMode::Borderless;
+    bool useFlipModel = true;
     AntiAliasingMode antiAliasing = AntiAliasingMode::SMAA;
     int resolutionScale = 100;
     bool hbaoFull = false;
     bool fixHighDpiScaling = true;
     bool fixKeyboardInput = true;
     bool enableImpulseTriggers = true;
+    bool muteControllerRumbleOnKeyboard = true;
     int stickDeadzone = 22; // 0..30 percent (vanilla default 22%; 0 = no deadzone)
     bool skipServerShutdownPopups = true;
     bool skipIntro = false;
@@ -59,6 +61,7 @@ struct Config {
     int photoModeControllerButton = 0; // 0 = L3 (unbound in vanilla), 1 = R3 (NFS 2015), 2 = Off
     int photoModeCaptureScale = 0;     // 0 = Current Render Scale, 1 = 150%, 2 = 200%
     bool photoModeCropToGuide = false;
+    float photoModeMouseSensitivity = 1.0f; // 0.1..5.0 multiplier for Photo Mode mouse look
     bool debugLog = false;
     bool hangWatchdog = true;
 

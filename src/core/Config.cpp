@@ -235,6 +235,25 @@ int ParseStickDeadzone(std::string_view raw, int fallback) {
     return std::clamp(static_cast<int>(parsed), 0, 30);
 }
 
+float ParsePhotoModeMouseSensitivity(std::string_view raw, float fallback) {
+    std::string v = Unquote(raw);
+    bool isPercent = false;
+    if (!v.empty() && v.back() == '%') {
+        isPercent = true;
+        v = Trim(std::string_view(v).substr(0, v.size() - 1));
+    }
+    if (v.empty()) {
+        return fallback;
+    }
+    char* endPtr = nullptr;
+    const double d = std::strtod(v.c_str(), &endPtr);
+    if (endPtr == v.c_str() || *endPtr != '\0' || !std::isfinite(d) || d <= 0.0) {
+        return fallback;
+    }
+    const double val = isPercent ? (d / 100.0) : d;
+    return std::clamp(static_cast<float>(val), 0.1f, 5.0f);
+}
+
 int ParseResolutionScale(std::string_view raw, int fallback) {
     std::string v = Unquote(raw);
     if (!v.empty() && v.back() == '%') {
@@ -346,6 +365,11 @@ Config SanitizeConfig(Config cfg) noexcept {
     cfg.resolutionScale = std::clamp(cfg.resolutionScale, 50, 150);
     cfg.masterVolume = std::clamp(cfg.masterVolume, 0, 100);
     cfg.stickDeadzone = std::clamp(cfg.stickDeadzone, 0, 30);
+    if (!std::isfinite(cfg.photoModeMouseSensitivity)) {
+        cfg.photoModeMouseSensitivity = 1.0f;
+    } else {
+        cfg.photoModeMouseSensitivity = std::clamp(cfg.photoModeMouseSensitivity, 0.1f, 5.0f);
+    }
 
     const int spk = static_cast<int>(cfg.speakers);
     if (spk < static_cast<int>(AudioSpeakersMode::Stereo) ||
@@ -714,12 +738,20 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.fixHighDpiScaling = ParseBool(val, loaded.fixHighDpiScaling);
                 continue;
             }
+            if (key == "useflipmodel" || key == "flipmodel") {
+                loaded.useFlipModel = ParseBool(val, loaded.useFlipModel);
+                continue;
+            }
             if (key == "fixkeyboardinput") {
                 loaded.fixKeyboardInput = ParseBool(val, loaded.fixKeyboardInput);
                 continue;
             }
             if (key == "enableimpulsetriggers" || key == "impulsetriggers") {
                 loaded.enableImpulseTriggers = ParseBool(val, loaded.enableImpulseTriggers);
+                continue;
+            }
+            if (key == "mutecontrollerrumbleonkeyboard" || key == "muterumbleonkeyboard") {
+                loaded.muteControllerRumbleOnKeyboard = ParseBool(val, loaded.muteControllerRumbleOnKeyboard);
                 continue;
             }
             if (key == "stickdeadzone" || key == "deadzone") {
@@ -792,6 +824,11 @@ bool Config::Load(const std::filesystem::path& iniPath) {
             }
             if (key == "photomodecroptoguide" || key == "croptoguide") {
                 loaded.photoModeCropToGuide = ParseBool(val, loaded.photoModeCropToGuide);
+                continue;
+            }
+            if (key == "photomodemousesensitivity" || key == "mousesensitivity") {
+                loaded.photoModeMouseSensitivity =
+                    ParsePhotoModeMouseSensitivity(val, loaded.photoModeMouseSensitivity);
                 continue;
             }
         }
