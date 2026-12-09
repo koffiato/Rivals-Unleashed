@@ -792,6 +792,19 @@ bool ShouldForwardBlazeHost(const char* name) noexcept {
     return false;
 }
 
+void FormatFirstHostentIpv4(const hostent* he, char* outBuf, size_t outCap) noexcept {
+    if (!outBuf || outCap == 0) {
+        return;
+    }
+    outBuf[0] = '\0';
+    if (!he || he->h_addrtype != AF_INET || he->h_length < 4 || !he->h_addr_list || !he->h_addr_list[0]) {
+        std::snprintf(outBuf, outCap, "unknown");
+        return;
+    }
+    const auto* b = reinterpret_cast<const uint8_t*>(he->h_addr_list[0]);
+    std::snprintf(outBuf, outCap, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+}
+
 hostent* WSAAPI Hooked_Gethostbyname(const char* name) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDnsCalls);
     const FnGetHostByName orig = g_origGethostbyname.load(std::memory_order_acquire);
@@ -799,18 +812,34 @@ hostent* WSAAPI Hooked_Gethostbyname(const char* name) {
         return nullptr;
     }
     if (g_configuredBlazeRedirector[0] != '\0' && ShouldForwardBlazeHost(name)) {
+        hostent* res = orig(g_configuredBlazeRedirector);
+        if (!res) {
+            log::Warn(
+                "BlazeRedirector: failed to resolve override '%s' for '%s' (err=%lu).",
+                g_configuredBlazeRedirector,
+                name,
+                GetLastError());
+            return nullptr;
+        }
+        char resolvedIp[32]{};
+        FormatFirstHostentIpv4(res, resolvedIp, sizeof(resolvedIp));
         if (!g_loggedDnsRedirectOnce.exchange(true, std::memory_order_acq_rel)) {
             log::Info(
-                "BlazeRedirector: forwarding '%s' -> '%s' via WS2_32!gethostbyname.",
+                "BlazeRedirector: redirected '%s' -> '%s' (resolved %s) via WS2_32!gethostbyname.",
                 name,
-                g_configuredBlazeRedirector);
+                g_configuredBlazeRedirector,
+                resolvedIp);
         } else {
             log::Debug(
-                "BlazeRedirector: forwarding '%s' -> '%s'.",
+                "BlazeRedirector: redirected '%s' -> '%s' (resolved %s).",
                 name,
-                g_configuredBlazeRedirector);
+                g_configuredBlazeRedirector,
+                resolvedIp);
         }
-        return orig(g_configuredBlazeRedirector);
+        return res;
+    }
+    if (name && name[0] != '\0') {
+        log::Debug("BlazeRedirector: passthrough '%s'.", name);
     }
     return orig(name);
 }
@@ -863,9 +892,9 @@ bool InstallBlazeRedirectorIatHook(const char* redirectHost) {
     }
 
     log::Info(
-        "BlazeRedirector: hooked WS2_32!gethostbyname IAT slot 0x%llX -> '%s' (in-process Blaze forwarding).",
-        static_cast<unsigned long long>(kIatSlotGethostbyname),
-        g_configuredBlazeRedirector);
+        "BlazeRedirector: override active -> '%s' (hooked WS2_32!gethostbyname IAT slot 0x%llX).",
+        g_configuredBlazeRedirector,
+        static_cast<unsigned long long>(kIatSlotGethostbyname));
     return true;
 }
 
@@ -878,6 +907,8 @@ void ShutdownBlazeRedirectorIatHook() {
         if (ru::hooks::DrainActiveCalls(g_activeDnsCalls, 200)) {
             g_origGethostbyname.store(nullptr, std::memory_order_release);
             g_configuredBlazeRedirector[0] = '\0';
+        } else {
+            log::Warn("BlazeRedirector: active gethostbyname calls did not drain during shutdown; retaining detour.");
         }
     }
 }
@@ -1985,6 +2016,9 @@ void InstallStartupPopupBypassHook() {
     const Config cfg = Config::Get();
     const bool redirectorActive =
         (cfg.blazeRedirector[0] != '\0') && InstallBlazeRedirectorIatHook(cfg.blazeRedirector);
+    if (cfg.blazeRedirector[0] == '\0') {
+        log::Debug("BlazeRedirector: not configured in INI; using system DNS / hosts.");
+    }
 
     if (!cfg.skipServerShutdownPopups) {
         log::Info("StartupFlow: SkipServerShutdownPopups=0; keeping stock Blaze startup sign-in flow.");

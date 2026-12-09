@@ -312,7 +312,7 @@ void InitializeAllSubsystems() {
 
     const Config& cfg = Config::Get();
     log::Info(
-        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, WinMode=%d, FlipModel=%d, AA=%d, ResScale=%d, ImpulseTriggers=%d, MuteKbRumble=%d, Deadzone=%d%%, SkipPopups=%d, SkipIntro=%d, SPPause=%d, DiscordRP=%d, Watchdog=%d",
+        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, WinMode=%d, FlipModel=%d, AA=%d, ResScale=%d, ImpulseTriggers=%d, MuteKbRumble=%d, Deadzone=%d%%, SkipPopups=%d, BlazeRedirector=%s, SkipIntro=%d, SPPause=%d, DiscordRP=%d, Watchdog=%d",
         GetBuildTargetName(),
         cfg.maxFps,
         cfg.vsync,
@@ -325,6 +325,7 @@ void InitializeAllSubsystems() {
         cfg.muteControllerRumbleOnKeyboard ? 1 : 0,
         cfg.stickDeadzone,
         cfg.skipServerShutdownPopups ? 1 : 0,
+        cfg.blazeRedirector[0] != '\0' ? cfg.blazeRedirector : "auto",
         cfg.skipIntro ? 1 : 0,
         cfg.singlePlayerPause ? 1 : 0,
         cfg.enableDiscordRichPresence ? 1 : 0,
@@ -395,6 +396,12 @@ void OnProcessAttach(HINSTANCE hinstDLL) {
         log::Info("Loaded configuration from %s", WideToUtf8(iniPath.native()).c_str());
     } else {
         log::Info("RivalsUnleashed.ini not found; using built-in defaults (MaxFps=%d)", cfg.maxFps);
+    }
+    char invalidRedirector[256]{};
+    if (Config::ConsumeInvalidBlazeRedirector(invalidRedirector, sizeof(invalidRedirector))) {
+        log::Warn(
+            "Config: ignored invalid BlazeRedirector='%s' in RivalsUnleashed.ini (expected bare hostname or IPv4 without scheme or port).",
+            invalidRedirector);
     }
 
     g_isRivalsActive.store(true, std::memory_order_release);

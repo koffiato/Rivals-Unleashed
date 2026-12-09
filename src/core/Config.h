@@ -60,6 +60,7 @@ struct Config {
     static void Update(const Config& updated);
     static bool IsSinglePlayerPauseEnabled() noexcept;
     static void SetSinglePlayerPauseEnabled(bool enabled) noexcept;
+    static bool ConsumeInvalidBlazeRedirector(char* outBuf, size_t outCap) noexcept;
     static bool Load(const std::filesystem::path& iniPath);
     static bool Save();
 };

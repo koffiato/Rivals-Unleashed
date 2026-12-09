@@ -27,6 +27,7 @@ namespace {
 SRWLOCK g_configLock = SRWLOCK_INIT;
 SRWLOCK g_saveLock = SRWLOCK_INIT;
 Config g_config{};
+char g_invalidBlazeRedirector[256]{};
 std::atomic<bool> g_singlePlayerPauseEnabled{true};
 ru::NoDestruct<std::filesystem::path> g_iniPath{};
 static_assert(std::is_trivially_destructible_v<decltype(g_iniPath)>);
@@ -529,8 +530,23 @@ void Config::SetSinglePlayerPauseEnabled(bool enabled) noexcept {
     ReleaseSRWLockExclusive(&g_configLock);
 }
 
+bool Config::ConsumeInvalidBlazeRedirector(char* outBuf, size_t outCap) noexcept {
+    AcquireSRWLockExclusive(&g_configLock);
+    const bool hadInvalid = (g_invalidBlazeRedirector[0] != '\0');
+    if (hadInvalid && outBuf && outCap > 0) {
+        const size_t len = std::strlen(g_invalidBlazeRedirector);
+        const size_t copyLen = (len < outCap - 1u) ? len : (outCap - 1u);
+        std::memcpy(outBuf, g_invalidBlazeRedirector, copyLen);
+        outBuf[copyLen] = '\0';
+    }
+    g_invalidBlazeRedirector[0] = '\0';
+    ReleaseSRWLockExclusive(&g_configLock);
+    return hadInvalid;
+}
+
 bool Config::Load(const std::filesystem::path& iniPath) {
     Config loaded{};
+    char rejectedRedirector[256]{};
 
     std::error_code ec;
     const bool fileExists = std::filesystem::exists(iniPath, ec) && !ec;
@@ -719,6 +735,14 @@ bool Config::Load(const std::filesystem::path& iniPath) {
             }
             if (key == "blazeredirector") {
                 ParseBlazeRedirector(val, loaded.blazeRedirector);
+                const std::string unquoted = Unquote(val);
+                if (!unquoted.empty() && loaded.blazeRedirector[0] == '\0') {
+                    const size_t copyLen = (std::min)(unquoted.size(), sizeof(rejectedRedirector) - 1u);
+                    std::memcpy(rejectedRedirector, unquoted.data(), copyLen);
+                    rejectedRedirector[copyLen] = '\0';
+                } else {
+                    rejectedRedirector[0] = '\0';
+                }
                 continue;
             }
             if (key == "skipintro") {
@@ -789,6 +813,7 @@ bool Config::Load(const std::filesystem::path& iniPath) {
 
     AcquireSRWLockExclusive(&g_configLock);
     g_config = loaded;
+    std::memcpy(g_invalidBlazeRedirector, rejectedRedirector, sizeof(g_invalidBlazeRedirector));
     g_singlePlayerPauseEnabled.store(loaded.singlePlayerPause, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_configLock);
     return true;
