@@ -622,6 +622,7 @@ double            g_totalPausedSec = 0.0;
 uint64_t          g_clockUseSeq = 0;
 SessionClockSlot  g_clockSlots[4]{};
 std::atomic<bool> g_clockNeedsReset{false};
+std::atomic<bool> g_soloSpSessionActive{false};
 
 // Audio ref-count tracking (main thread only, always restored symmetrically)
 bool      g_audioPausedRoot = false;
@@ -794,6 +795,7 @@ bool ReadMainPausedSeh(void* mainPtr, bool& outPaused) noexcept {
 struct PauseGateSnapshot {
     GateFailReason reason          = GateFailReason::NotInGame;
     bool           drivingMenuOpen = false;
+    bool           soloSpSession   = false;
     bool           soloSpEligible  = false;
     bool           inGarage        = false;
     int32_t        clientState     = -1;
@@ -866,9 +868,12 @@ GateFailReason EvaluatePauseEligibilitySeh(
             }
         }
 
-        // Fast early-out while driving normally or in Hideout with neither Driving Pause Menu
-        // nor Photo Mode active: keeps per-frame overhead near zero.
-        if (outSnap.inGarage || (!outSnap.drivingMenuOpen && !photoModeWantsPause && !photoModeNeedsSoloEval)) {
+        const bool pauseBlockedByMenuOrMode =
+            outSnap.inGarage || (!outSnap.drivingMenuOpen && !photoModeWantsPause && !photoModeNeedsSoloEval);
+
+        // Fast early-out outside ClientState_Ingame when neither Driving Pause Menu nor Photo Mode
+        // is active (or while in Hideout): soloSpSession and soloSpEligible are guaranteed false.
+        if (!inGameOk && pauseBlockedByMenuOrMode) {
             outSnap.reason = GateFailReason::DrivingMenuClosed;
             return outSnap.reason;
         }
@@ -975,8 +980,14 @@ GateFailReason EvaluatePauseEligibilitySeh(
             }
         }
 
-        outSnap.soloSpEligible =
-            inGameOk && !outSnap.inGarage && localServerOk && noRemoteClientsOk && offlineSinglePlayerOk;
+        outSnap.soloSpSession =
+            inGameOk && localServerOk && noRemoteClientsOk && offlineSinglePlayerOk;
+        outSnap.soloSpEligible = outSnap.soloSpSession && !outSnap.inGarage;
+
+        if (pauseBlockedByMenuOrMode) {
+            outSnap.reason = GateFailReason::DrivingMenuClosed;
+            return outSnap.reason;
+        }
 
         const bool drivingMenuWantsPause = outSnap.drivingMenuOpen && Config::IsSinglePlayerPauseEnabled();
 
@@ -2803,6 +2814,11 @@ double __fastcall Hooked_GetSessionClockTime(void* clockPtr) {
         return 0.0;
     }
 
+    if (!g_soloSpSessionActive.load(std::memory_order_acquire) &&
+        !g_pausedByUs.load(std::memory_order_acquire)) {
+        return CallOrigSessionClockTime(clockPtr);
+    }
+
     return GetSessionClockTimeLockedSeh(clockPtr, key);
 }
 
@@ -2914,9 +2930,11 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
         RestoreSavedTimeScaleIfActive();
     }
 
-    // Reset accumulated pause clock offset cleanly whenever we are unpaused and outside ClientState_Ingame
-    // (prevents negative times after returning to Main Menu or loading a fresh session).
-    if (!g_pausedByUs.load(std::memory_order_acquire) && snap.clientState != kClientStateIngame) {
+    g_soloSpSessionActive.store(snap.soloSpSession, std::memory_order_release);
+
+    // Reset accumulated pause clock offset cleanly whenever we are unpaused and outside an active
+    // solo Single-Player session (leaving ClientState_Ingame or transitioning into Multiplayer).
+    if (!g_pausedByUs.load(std::memory_order_acquire) && !snap.soloSpSession) {
         ResetSessionClockOffset();
     }
 
@@ -3077,6 +3095,7 @@ void ShutdownSinglePlayerPauseFix() {
     g_photoModePauseRequested.store(false, std::memory_order_release);
     g_photoModeTimeScaleActive.store(false, std::memory_order_release);
     g_photoModeTimeScale.store(1.0f, std::memory_order_release);
+    g_soloSpSessionActive.store(false, std::memory_order_release);
 
     if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
         return;
@@ -3121,6 +3140,7 @@ void ShutdownSinglePlayerPauseFix() {
         engine::SetSimulationPaused(false);
     }
     ResetSessionClockOffset();
+    g_soloSpSessionActive.store(false, std::memory_order_release);
 
     // Under [audioCoreSys + 0x118]: destroy slot-0 callback node, directly resume any
     // stranded non-'Pau0' voices, and wait for [audioCoreSys + 0x220] to advance by

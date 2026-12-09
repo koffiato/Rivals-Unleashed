@@ -5,7 +5,6 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
-#include "frostbite/Types.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -13,14 +12,21 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <iphlpapi.h>
 #include <windows.h>
 
+#include "frostbite/Types.h"
+
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <new>
 
 namespace ru::gameplay {
 namespace {
@@ -226,27 +232,540 @@ FnUISystemUpdate     g_origRaceUISystemUpdate   = nullptr;
 std::atomic<FnEntityEvent> g_origClientPresenceEvent{nullptr};
 std::atomic<uint32_t>      g_activePresenceCalls{0};
 
+// ============================================================================
+// Redirector-Aware Blaze Sign-In Detection (Zero Static Imports, Loader-Lock Safe)
+// ============================================================================
+
+constexpr wchar_t  kBlazeRedirectorHost[]    = L"gosredirector.ea.com";
+constexpr uint16_t kBlazeRedirectorPort      = 42127u;
+constexpr uint32_t kBlazeRedirectorPortNbo   =
+    ((static_cast<uint32_t>(kBlazeRedirectorPort) & 0xFFu) << 8) |
+    ((static_cast<uint32_t>(kBlazeRedirectorPort) >> 8) & 0xFFu);
+static_assert(kBlazeRedirectorPortNbo == 0x8FA4u, "Unexpected NBO port for TCP 42127!");
+
+struct RedirectorProbeContext {
+    std::atomic<LONG> refCount{2}; // 1 held by subsystem + 1 held by submitted TP_WORK
+    std::atomic<bool> cancelled{false};
+    std::atomic<bool> finished{false};
+};
+
+SRWLOCK g_redirectorStateLock = SRWLOCK_INIT;
+char    g_customRedirectorIp[64]{};
+char    g_staleLoopbackIp[64]{};
+std::atomic<bool>                    g_customRedirectorActive{false};
+std::atomic<bool>                    g_staleLoopbackDetected{false};
+std::atomic<PTP_WORK>                g_redirectorProbeWork{nullptr};
+std::atomic<RedirectorProbeContext*> g_redirectorProbeCtx{nullptr};
+
+struct ScopedModuleHandle {
+    HMODULE mod = nullptr;
+    ~ScopedModuleHandle() noexcept {
+        if (mod) {
+            FreeLibrary(mod);
+        }
+    }
+    ScopedModuleHandle() = default;
+    ScopedModuleHandle(const ScopedModuleHandle&) = delete;
+    ScopedModuleHandle& operator=(const ScopedModuleHandle&) = delete;
+};
+
+struct ScopedWsaSession {
+    using FnWSACleanup = int(WSAAPI*)();
+    FnWSACleanup cleanup = nullptr;
+    bool         active  = false;
+    ~ScopedWsaSession() noexcept {
+        if (active && cleanup) {
+            cleanup();
+        }
+    }
+    ScopedWsaSession() = default;
+    ScopedWsaSession(const ScopedWsaSession&) = delete;
+    ScopedWsaSession& operator=(const ScopedWsaSession&) = delete;
+};
+
+struct ScopedAddrInfo {
+    using FnFreeAddrInfoW = VOID(WSAAPI*)(PADDRINFOW);
+    FnFreeAddrInfoW freeFn = nullptr;
+    PADDRINFOW      head   = nullptr;
+    ~ScopedAddrInfo() noexcept {
+        if (head && freeFn) {
+            freeFn(head);
+        }
+    }
+    ScopedAddrInfo() = default;
+    ScopedAddrInfo(const ScopedAddrInfo&) = delete;
+    ScopedAddrInfo& operator=(const ScopedAddrInfo&) = delete;
+};
+
+struct ScopedHeapBuffer {
+    uint8_t* data = nullptr;
+    size_t   size = 0;
+    ~ScopedHeapBuffer() noexcept {
+        if (data) {
+            HeapFree(GetProcessHeap(), 0, data);
+        }
+    }
+    bool Allocate(size_t bytes) noexcept {
+        if (data) {
+            HeapFree(GetProcessHeap(), 0, data);
+            data = nullptr;
+            size = 0;
+        }
+        data = static_cast<uint8_t*>(HeapAlloc(GetProcessHeap(), 0, bytes));
+        if (!data) {
+            return false;
+        }
+        size = bytes;
+        return true;
+    }
+    ScopedHeapBuffer() = default;
+    ScopedHeapBuffer(const ScopedHeapBuffer&) = delete;
+    ScopedHeapBuffer& operator=(const ScopedHeapBuffer&) = delete;
+};
+
+HMODULE LoadSystemDllDynamic(const wchar_t* dllName) noexcept {
+    HMODULE mod = LoadLibraryExW(dllName, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!mod) {
+        mod = LoadLibraryW(dllName);
+    }
+    return mod;
+}
+
+template <typename TableT, typename FnQuery>
+bool QueryTcpTableBuffer(FnQuery fn, ScopedHeapBuffer& outBuf) noexcept {
+    if (!fn) {
+        return false;
+    }
+    ULONG size   = 0;
+    ULONG status = fn(nullptr, &size, FALSE);
+    if (status != ERROR_INSUFFICIENT_BUFFER) {
+        return false;
+    }
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        if (size == 0 || size > (16u * 1024u * 1024u)) {
+            return false;
+        }
+        if (!outBuf.Allocate(static_cast<size_t>(size))) {
+            return false;
+        }
+        status = fn(reinterpret_cast<TableT*>(outBuf.data), &size, FALSE);
+        if (status == NO_ERROR) {
+            return outBuf.size >= offsetof(TableT, table);
+        }
+        if (status != ERROR_INSUFFICIENT_BUFFER) {
+            return false;
+        }
+        size += 4096u;
+    }
+    return false;
+}
+
+class TcpListenerChecker {
+public:
+    using FnGetTcpTable2  = ULONG(WINAPI*)(PMIB_TCPTABLE2, PULONG, BOOL);
+    using FnGetTcp6Table2 = ULONG(WINAPI*)(PMIB_TCP6TABLE2, PULONG, BOOL);
+
+    bool IsIpv4LoopbackListening() noexcept {
+        return HasIpv4Tcp42127Listener(true);
+    }
+
+    bool IsIpv6LoopbackListening() noexcept {
+        if (!EnsureLoaded()) {
+            return false;
+        }
+        if (m_getTcp6Table2) {
+            ScopedHeapBuffer buf;
+            if (QueryTcpTableBuffer<MIB_TCP6TABLE2>(m_getTcp6Table2, buf)) {
+                const auto*  table   = reinterpret_cast<const MIB_TCP6TABLE2*>(buf.data);
+                const size_t maxRows = (buf.size - offsetof(MIB_TCP6TABLE2, table)) / sizeof(MIB_TCP6ROW2);
+                const size_t count   = (std::min)(static_cast<size_t>(table->dwNumEntries), maxRows);
+
+                for (size_t i = 0; i < count; ++i) {
+                    const MIB_TCP6ROW2& row = table->table[i];
+                    if (row.State != MIB_TCP_STATE_LISTEN) {
+                        continue;
+                    }
+                    if ((row.dwLocalPort & 0xFFFFu) != kBlazeRedirectorPortNbo) {
+                        continue;
+                    }
+                    if (IN6_IS_ADDR_UNSPECIFIED(&row.LocalAddr) ||
+                        IN6_IS_ADDR_LOOPBACK(&row.LocalAddr)) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Also accept an IPv4 0.0.0.0:42127 wildcard/dual-stack listener when hosts resolves ::1.
+        return HasIpv4Tcp42127Listener(false);
+    }
+
+private:
+    bool HasIpv4Tcp42127Listener(bool allowLoopbackBind) noexcept {
+        if (!EnsureLoaded() || !m_getTcpTable2) {
+            return false;
+        }
+        ScopedHeapBuffer buf;
+        if (!QueryTcpTableBuffer<MIB_TCPTABLE2>(m_getTcpTable2, buf)) {
+            return false;
+        }
+        const auto*  table   = reinterpret_cast<const MIB_TCPTABLE2*>(buf.data);
+        const size_t maxRows = (buf.size - offsetof(MIB_TCPTABLE2, table)) / sizeof(MIB_TCPROW2);
+        const size_t count   = (std::min)(static_cast<size_t>(table->dwNumEntries), maxRows);
+
+        for (size_t i = 0; i < count; ++i) {
+            const MIB_TCPROW2& row = table->table[i];
+            if (row.dwState != MIB_TCP_STATE_LISTEN) {
+                continue;
+            }
+            if ((row.dwLocalPort & 0xFFFFu) != kBlazeRedirectorPortNbo) {
+                continue;
+            }
+            const uint32_t addrNbo = row.dwLocalAddr;
+            if (addrNbo == 0u) {
+                return true;
+            }
+            if (allowLoopbackBind) {
+                const uint32_t addrHost =
+                    ((addrNbo & 0x000000FFu) << 24) |
+                    ((addrNbo & 0x0000FF00u) << 8)  |
+                    ((addrNbo & 0x00FF0000u) >> 8)  |
+                    ((addrNbo & 0xFF000000u) >> 24);
+                if ((addrHost & 0xFF000000u) == 0x7F000000u) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    bool EnsureLoaded() noexcept {
+        if (m_probed) {
+            return m_iphlpMod.mod != nullptr;
+        }
+        m_probed = true;
+        m_iphlpMod.mod = LoadSystemDllDynamic(L"iphlpapi.dll");
+        if (!m_iphlpMod.mod) {
+            return false;
+        }
+        m_getTcpTable2 = reinterpret_cast<FnGetTcpTable2>(
+            GetProcAddress(m_iphlpMod.mod, "GetTcpTable2"));
+        m_getTcp6Table2 = reinterpret_cast<FnGetTcp6Table2>(
+            GetProcAddress(m_iphlpMod.mod, "GetTcp6Table2"));
+        return (m_getTcpTable2 != nullptr || m_getTcp6Table2 != nullptr);
+    }
+
+    ScopedModuleHandle m_iphlpMod{};
+    FnGetTcpTable2     m_getTcpTable2  = nullptr;
+    FnGetTcp6Table2    m_getTcp6Table2 = nullptr;
+    bool               m_probed        = false;
+};
+
+void FormatIpv6Address(const IN6_ADDR& addr, char* outBuf, size_t outCap) noexcept {
+    if (!outBuf || outCap == 0) {
+        return;
+    }
+    if (IN6_IS_ADDR_LOOPBACK(&addr)) {
+        std::snprintf(outBuf, outCap, "::1");
+        return;
+    }
+    uint16_t words[8]{};
+    for (size_t i = 0; i < 8; ++i) {
+        words[i] = static_cast<uint16_t>(
+            (static_cast<uint16_t>(addr.u.Byte[i * 2]) << 8) |
+            static_cast<uint16_t>(addr.u.Byte[i * 2 + 1]));
+    }
+    std::snprintf(
+        outBuf,
+        outCap,
+        "%x:%x:%x:%x:%x:%x:%x:%x",
+        words[0], words[1], words[2], words[3],
+        words[4], words[5], words[6], words[7]);
+}
+
+bool EvaluateIpv4Bytes(
+    uint8_t b0,
+    uint8_t b1,
+    uint8_t b2,
+    uint8_t b3,
+    TcpListenerChecker& tcpChecker,
+    char* activeIpOut,
+    size_t activeIpCap,
+    char* staleLoopbackOut,
+    size_t staleLoopbackCap) noexcept {
+    const uint32_t ipHost =
+        (static_cast<uint32_t>(b0) << 24) |
+        (static_cast<uint32_t>(b1) << 16) |
+        (static_cast<uint32_t>(b2) << 8)  |
+        static_cast<uint32_t>(b3);
+
+    // Ignore 0.0.0.0 sinkholes, broadcast, and the dead official EA Blaze 159.153.0.0/16 subnet.
+    if (ipHost == 0u || ipHost == 0xFFFFFFFFu || (ipHost & 0xFFFF0000u) == 0x9F990000u) {
+        return false;
+    }
+
+    char ipStr[32]{};
+    std::snprintf(ipStr, sizeof(ipStr), "%u.%u.%u.%u", b0, b1, b2, b3);
+
+    if ((ipHost & 0xFF000000u) == 0x7F000000u) {
+        if (tcpChecker.IsIpv4LoopbackListening()) {
+            std::snprintf(activeIpOut, activeIpCap, "%s", ipStr);
+            return true;
+        }
+        if (staleLoopbackOut[0] == '\0') {
+            std::snprintf(staleLoopbackOut, staleLoopbackCap, "%s", ipStr);
+        }
+        return false;
+    }
+
+    std::snprintf(activeIpOut, activeIpCap, "%s", ipStr);
+    return true;
+}
+
+bool EvaluateAddrInfoNode(
+    const ADDRINFOW* ai,
+    TcpListenerChecker& tcpChecker,
+    char* activeIpOut,
+    size_t activeIpCap,
+    char* staleLoopbackOut,
+    size_t staleLoopbackCap) noexcept {
+    if (!ai || !ai->ai_addr) {
+        return false;
+    }
+
+    if (ai->ai_family == AF_INET && ai->ai_addrlen >= sizeof(sockaddr_in)) {
+        const auto* sin = reinterpret_cast<const sockaddr_in*>(ai->ai_addr);
+        return EvaluateIpv4Bytes(
+            sin->sin_addr.S_un.S_un_b.s_b1,
+            sin->sin_addr.S_un.S_un_b.s_b2,
+            sin->sin_addr.S_un.S_un_b.s_b3,
+            sin->sin_addr.S_un.S_un_b.s_b4,
+            tcpChecker,
+            activeIpOut,
+            activeIpCap,
+            staleLoopbackOut,
+            staleLoopbackCap);
+    }
+
+    if (ai->ai_family == AF_INET6 && ai->ai_addrlen >= sizeof(sockaddr_in6)) {
+        const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(ai->ai_addr);
+        if (IN6_IS_ADDR_UNSPECIFIED(&sin6->sin6_addr)) {
+            return false;
+        }
+
+        // Unwrap IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) through the IPv4 rules.
+        const uint8_t* bytes = sin6->sin6_addr.u.Byte;
+        bool isV4Mapped = (bytes[10] == 0xFFu && bytes[11] == 0xFFu);
+        for (size_t i = 0; i < 10 && isV4Mapped; ++i) {
+            if (bytes[i] != 0u) {
+                isV4Mapped = false;
+            }
+        }
+        if (isV4Mapped) {
+            return EvaluateIpv4Bytes(
+                bytes[12],
+                bytes[13],
+                bytes[14],
+                bytes[15],
+                tcpChecker,
+                activeIpOut,
+                activeIpCap,
+                staleLoopbackOut,
+                staleLoopbackCap);
+        }
+
+        if (IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) {
+            if (tcpChecker.IsIpv6LoopbackListening()) {
+                std::snprintf(activeIpOut, activeIpCap, "::1");
+                return true;
+            }
+            if (staleLoopbackOut[0] == '\0') {
+                std::snprintf(staleLoopbackOut, staleLoopbackCap, "::1");
+            }
+            return false;
+        }
+
+        FormatIpv6Address(sin6->sin6_addr, activeIpOut, activeIpCap);
+        return true;
+    }
+
+    return false;
+}
+
+void ProbeCustomBlazeRedirector(const RedirectorProbeContext& ctx) noexcept {
+    using FnWSAStartup  = int(WSAAPI*)(WORD, LPWSADATA);
+    using FnGetAddrInfoW = INT(WSAAPI*)(PCWSTR, PCWSTR, const ADDRINFOW*, PADDRINFOW*);
+
+    ScopedModuleHandle ws2Mod;
+    ws2Mod.mod = LoadSystemDllDynamic(L"ws2_32.dll");
+    if (!ws2Mod.mod) {
+        log::Debug("StartupFlow: failed to load ws2_32.dll dynamically (err=%lu).", GetLastError());
+        return;
+    }
+
+    const auto fnWsaStartup = reinterpret_cast<FnWSAStartup>(
+        GetProcAddress(ws2Mod.mod, "WSAStartup"));
+    const auto fnWsaCleanup = reinterpret_cast<ScopedWsaSession::FnWSACleanup>(
+        GetProcAddress(ws2Mod.mod, "WSACleanup"));
+    const auto fnGetAddrInfoW = reinterpret_cast<FnGetAddrInfoW>(
+        GetProcAddress(ws2Mod.mod, "GetAddrInfoW"));
+    const auto fnFreeAddrInfoW = reinterpret_cast<ScopedAddrInfo::FnFreeAddrInfoW>(
+        GetProcAddress(ws2Mod.mod, "FreeAddrInfoW"));
+
+    if (!fnWsaStartup || !fnWsaCleanup || !fnGetAddrInfoW || !fnFreeAddrInfoW) {
+        log::Debug("StartupFlow: failed to resolve ws2_32.dll exports.");
+        return;
+    }
+
+    WSADATA wsaData{};
+    const int wsaErr = fnWsaStartup(MAKEWORD(2, 2), &wsaData);
+    if (wsaErr != 0) {
+        log::Debug("StartupFlow: WSAStartup failed during redirector probe (err=%d).", wsaErr);
+        return;
+    }
+
+    ScopedWsaSession wsaSession;
+    wsaSession.cleanup = fnWsaCleanup;
+    wsaSession.active  = true;
+
+    if (ctx.cancelled.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    ADDRINFOW hints{};
+    hints.ai_family   = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    ScopedAddrInfo addrResult;
+    addrResult.freeFn = fnFreeAddrInfoW;
+    const INT gaiRes = fnGetAddrInfoW(kBlazeRedirectorHost, nullptr, &hints, &addrResult.head);
+    if (gaiRes != 0) {
+        log::Debug("StartupFlow: GetAddrInfoW(gosredirector.ea.com) returned %d.", gaiRes);
+        return;
+    }
+
+    if (ctx.cancelled.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    TcpListenerChecker tcpChecker;
+    char activeIp[64]{};
+    char staleLoopbackIp[64]{};
+    bool foundActive = false;
+
+    for (const ADDRINFOW* ai = addrResult.head; ai != nullptr; ai = ai->ai_next) {
+        if (ctx.cancelled.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (EvaluateAddrInfoNode(
+                ai,
+                tcpChecker,
+                activeIp,
+                sizeof(activeIp),
+                staleLoopbackIp,
+                sizeof(staleLoopbackIp))) {
+            foundActive = true;
+            break;
+        }
+    }
+
+    if (ctx.cancelled.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    if (foundActive) {
+        AcquireSRWLockExclusive(&g_redirectorStateLock);
+        std::snprintf(g_customRedirectorIp, sizeof(g_customRedirectorIp), "%s", activeIp);
+        ReleaseSRWLockExclusive(&g_redirectorStateLock);
+        g_staleLoopbackDetected.store(false, std::memory_order_release);
+        g_customRedirectorActive.store(true, std::memory_order_release);
+        log::Debug("StartupFlow: async probe found active custom Blaze redirector (%s).", activeIp);
+    } else if (staleLoopbackIp[0] != '\0') {
+        AcquireSRWLockExclusive(&g_redirectorStateLock);
+        std::snprintf(g_staleLoopbackIp, sizeof(g_staleLoopbackIp), "%s", staleLoopbackIp);
+        ReleaseSRWLockExclusive(&g_redirectorStateLock);
+        g_staleLoopbackDetected.store(true, std::memory_order_release);
+        log::Debug(
+            "StartupFlow: async probe saw %s for gosredirector.ea.com with no TCP 42127 listener.",
+            staleLoopbackIp);
+    } else {
+        log::Debug("StartupFlow: async probe found no active custom Blaze redirector for gosredirector.ea.com.");
+    }
+}
+
+VOID CALLBACK DetectCustomRedirectorWorkCallback(
+    PTP_CALLBACK_INSTANCE /*instance*/,
+    PVOID context,
+    PTP_WORK /*work*/) {
+    auto* ctx = static_cast<RedirectorProbeContext*>(context);
+    if (!ctx) {
+        return;
+    }
+
+    if (!ctx->cancelled.load(std::memory_order_acquire)) {
+        ProbeCustomBlazeRedirector(*ctx);
+    }
+
+    // Mark finished only after all LoadLibraryW / FreeLibrary / Winsock calls return so
+    // ShutdownStartupPopupBypassHook never blocks on LdrpLoaderLock inside DllMain.
+    ctx->finished.store(true, std::memory_order_release);
+    if (ctx->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete ctx;
+    }
+}
+
+bool IsProcessShuttingDown() noexcept {
+    using FnRtlDllShutdownInProgress = BOOLEAN(NTAPI*)();
+    if (HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll")) {
+        if (auto fn = reinterpret_cast<FnRtlDllShutdownInProgress>(
+                GetProcAddress(hNtdll, "RtlDllShutdownInProgress"))) {
+            return fn() != FALSE;
+        }
+    }
+    return false;
+}
+
 void __fastcall Hooked_ClientPresenceEntityEvent(void* self, const EntityEventView* ev) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePresenceCalls);
     if (self != nullptr && ev != nullptr && ev->eventId == kEventIdBootSignIn && Config::Get().skipServerShutdownPopups) {
-        auto getOnlineMgr = reinterpret_cast<FnGetOnlineManager>(kAddrGetOnlineManager);
-        auto onSkipSignIn = reinterpret_cast<FnOnlineManagerOnSkipSignIn>(kAddrOnlineManagerOnSkipSignIn);
-        auto fireEvent    = reinterpret_cast<FnEntityFireEvent>(kAddrEntityFireEvent);
+        if (g_customRedirectorActive.load(std::memory_order_acquire)) {
+            char ipBuf[64]{};
+            AcquireSRWLockShared(&g_redirectorStateLock);
+            std::snprintf(ipBuf, sizeof(ipBuf), "%s", g_customRedirectorIp);
+            ReleaseSRWLockShared(&g_redirectorStateLock);
+            log::Info(
+                "StartupFlow: custom Blaze redirector detected for gosredirector.ea.com (%s); keeping boot sign-in active.",
+                ipBuf[0] != '\0' ? ipBuf : "unknown");
+        } else {
+            auto getOnlineMgr = reinterpret_cast<FnGetOnlineManager>(kAddrGetOnlineManager);
+            auto onSkipSignIn = reinterpret_cast<FnOnlineManagerOnSkipSignIn>(kAddrOnlineManagerOnSkipSignIn);
+            auto fireEvent    = reinterpret_cast<FnEntityFireEvent>(kAddrEntityFireEvent);
 
-        if (void* mgr = getOnlineMgr()) {
-            onSkipSignIn(mgr);
+            if (void* mgr = getOnlineMgr()) {
+                onSkipSignIn(mgr);
+            }
+
+            // ClientPresenceEntity layout verified @ 0x14085CC4A..0x14085CC55:
+            //   +0x20 = EntityBus* m_entityBus
+            //   +0x28 = const PresenceEntityData* m_data
+            const auto selfAddr = reinterpret_cast<uintptr_t>(self);
+            void* entityBus     = *reinterpret_cast<void* const*>(selfAddr + 0x20ULL);
+            const void* data    = *reinterpret_cast<const void* const*>(selfAddr + 0x28ULL);
+            fireEvent(self, entityBus, data, kEventIdSignInSucceeded);
+
+            if (g_staleLoopbackDetected.load(std::memory_order_acquire)) {
+                char staleBuf[64]{};
+                AcquireSRWLockShared(&g_redirectorStateLock);
+                std::snprintf(staleBuf, sizeof(staleBuf), "%s", g_staleLoopbackIp);
+                ReleaseSRWLockShared(&g_redirectorStateLock);
+                log::Info(
+                    "StartupFlow: gosredirector.ea.com resolves to %s but nothing is listening on TCP 42127 (stale hosts entry?); skipping dead Blaze sign-in.",
+                    staleBuf[0] != '\0' ? staleBuf : "127.0.0.1");
+            } else {
+                log::Info("StartupFlow: skipped dead Blaze server sign-in (00090005 / shutdown popups bypassed -> Offline Singleplayer).");
+            }
+            return;
         }
-
-        // ClientPresenceEntity layout verified @ 0x14085CC4A..0x14085CC55:
-        //   +0x20 = EntityBus* m_entityBus
-        //   +0x28 = const PresenceEntityData* m_data
-        const auto selfAddr = reinterpret_cast<uintptr_t>(self);
-        void* entityBus     = *reinterpret_cast<void* const*>(selfAddr + 0x20ULL);
-        const void* data    = *reinterpret_cast<const void* const*>(selfAddr + 0x28ULL);
-        fireEvent(self, entityBus, data, kEventIdSignInSucceeded);
-
-        log::Info("StartupFlow: skipped dead Blaze server sign-in (00090005 / shutdown popups bypassed -> Offline Singleplayer).");
-        return;
     }
 
     if (const FnEntityEvent orig = g_origClientPresenceEvent.load(std::memory_order_acquire)) {
@@ -1309,6 +1828,9 @@ void InstallStartupPopupBypassHook() {
         log::Info("StartupFlow: SkipServerShutdownPopups=0; keeping stock Blaze startup sign-in flow.");
         return;
     }
+    if (g_origClientPresenceEvent.load(std::memory_order_acquire) != nullptr) {
+        return;
+    }
 
     // Native SkipSignIn block inside ClientPresenceEntity::event @ 0x14085CC2A..0x14085CC5A (48 bytes):
     //   41 81 F8 10 8B 8A 01 | 0F 85 A3 03 00 00 | E8 F4 5E FE FF | 48 8B C8 | E8 6C 7A FF FF |
@@ -1352,6 +1874,13 @@ void InstallStartupPopupBypassHook() {
         return;
     }
 
+    g_customRedirectorActive.store(false, std::memory_order_release);
+    g_staleLoopbackDetected.store(false, std::memory_order_release);
+    AcquireSRWLockExclusive(&g_redirectorStateLock);
+    g_customRedirectorIp[0] = '\0';
+    g_staleLoopbackIp[0]    = '\0';
+    ReleaseSRWLockExclusive(&g_redirectorStateLock);
+
     g_origClientPresenceEvent.store(
         *reinterpret_cast<const FnEntityEvent*>(kVtableSlotClientPresenceEvent),
         std::memory_order_release);
@@ -1363,6 +1892,20 @@ void InstallStartupPopupBypassHook() {
         if (orig) {
             g_origClientPresenceEvent.store(reinterpret_cast<FnEntityEvent>(orig), std::memory_order_release);
         }
+
+        // Launch non-blocking redirector detection on the Windows threadpool (outside DllMain /
+        // LdrpLoaderLock) so custom Blaze redirectors (local or remote) keep boot sign-in active.
+        if (auto* ctx = new (std::nothrow) RedirectorProbeContext{}) {
+            if (PTP_WORK work = CreateThreadpoolWork(&DetectCustomRedirectorWorkCallback, ctx, nullptr)) {
+                g_redirectorProbeCtx.store(ctx, std::memory_order_release);
+                g_redirectorProbeWork.store(work, std::memory_order_release);
+                SubmitThreadpoolWork(work);
+            } else {
+                delete ctx;
+                log::Warn("StartupFlow: CreateThreadpoolWork failed (err=%lu); defaulting to Blaze skip.", GetLastError());
+            }
+        }
+
         log::Info(
             "StartupFlow: installed ClientPresenceEntity::event startup popup bypass at vtable slot 0x%llX.",
             static_cast<unsigned long long>(kVtableSlotClientPresenceEvent));
@@ -1375,6 +1918,26 @@ void InstallStartupPopupBypassHook() {
 }
 
 void ShutdownStartupPopupBypassHook() {
+    RedirectorProbeContext* ctx = g_redirectorProbeCtx.exchange(nullptr, std::memory_order_acq_rel);
+    if (ctx) {
+        ctx->cancelled.store(true, std::memory_order_release);
+    }
+
+    if (PTP_WORK work = g_redirectorProbeWork.exchange(nullptr, std::memory_order_acq_rel)) {
+        // ShutdownStartupPopupBypassHook() is invoked from DllMain (OnProcessDetach with
+        // lpvReserved == nullptr) under LdrpLoaderLock. Only wait synchronously if the worker
+        // already finished all LoadLibraryW / FreeLibrary / Winsock calls and process shutdown
+        // is not active; otherwise close the TP_WORK asynchronously so DllMain never deadlocks.
+        if (ctx && ctx->finished.load(std::memory_order_acquire) && !IsProcessShuttingDown()) {
+            WaitForThreadpoolWorkCallbacks(work, TRUE);
+        }
+        CloseThreadpoolWork(work);
+    }
+
+    if (ctx && ctx->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete ctx;
+    }
+
     if (const FnEntityEvent orig = g_origClientPresenceEvent.load(std::memory_order_acquire)) {
         mem::PatchVtableSlot(
             kVtableSlotClientPresenceEvent,

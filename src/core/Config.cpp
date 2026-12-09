@@ -814,6 +814,7 @@ bool Config::Save() {
     const std::string valSpeakers        = FormatAudioSpeakersValue(snap.speakers);
     const std::string valImpulseTriggers         = FormatBoolValue(snap.enableImpulseTriggers);
     const std::string valStickDeadzone           = std::to_string(snap.stickDeadzone);
+    const std::string valSkipServerShutdownPopups = FormatBoolValue(snap.skipServerShutdownPopups);
     const std::string valSkipIntro               = FormatBoolValue(snap.skipIntro);
     const std::string valSinglePlayerPause       = FormatBoolValue(snap.singlePlayerPause);
     const std::string valEnableDiscordRP         = FormatBoolValue(snap.enableDiscordRichPresence);
@@ -890,9 +891,10 @@ bool Config::Save() {
     bool updatedHbaoFull        = false;
     bool updatedMasterVolume    = false;
     bool updatedSpeakers        = false;
-    bool updatedImpulseTriggers        = false;
-    bool updatedStickDeadzone          = false;
-    bool updatedSkipIntro              = false;
+    bool updatedImpulseTriggers          = false;
+    bool updatedStickDeadzone            = false;
+    bool updatedSkipServerShutdownPopups = false;
+    bool updatedSkipIntro                = false;
     bool updatedSinglePlayerPause      = false;
     bool updatedEnableDiscordRP        = false;
     bool updatedEnablePhotoMode        = false;
@@ -969,6 +971,11 @@ bool Config::Save() {
                             key == "fixlfeeffectsrouting" || key == "fixlferouting" || key == "lfeeffectsroutingfix")) {
                     // Strip obsolete sub-toggles folded into FixHeadphoneBinaural.
                     dropLine = true;
+                } else if ((section == "gameplay" || section.empty()) &&
+                           key == "skipservershutdownpopups") {
+                    line = ReplaceKeyLineValue(
+                        line, "SkipServerShutdownPopups", valSkipServerShutdownPopups);
+                    updatedSkipServerShutdownPopups = true;
                 } else if ((section == "gameplay" || section.empty()) && key == "skipintro") {
                     line = ReplaceKeyLineValue(line, "SkipIntro", valSkipIntro);
                     updatedSkipIntro = true;
@@ -1099,6 +1106,16 @@ bool Config::Save() {
     }
     if (!updatedStickDeadzone) {
         insertUnderSection("DisplayAndInput", "displayandinput", "StickDeadzone = " + valStickDeadzone);
+    }
+    // Persist SkipServerShutdownPopups under [Gameplay]; when true, dead official EA
+    // Blaze sign-in at boot is skipped automatically unless gosredirector.ea.com
+    // resolves to an active custom server.
+    if (!updatedSkipServerShutdownPopups) {
+        insertUnderSection(
+            "Gameplay",
+            "gameplay",
+            "SkipServerShutdownPopups = " + valSkipServerShutdownPopups +
+                " ; When true, skips dead official EA Blaze sign-in at boot unless gosredirector.ea.com resolves to an active custom server");
     }
     if (!updatedSkipIntro) {
         insertUnderSection("Gameplay", "gameplay", "SkipIntro = " + valSkipIntro);
