@@ -603,6 +603,9 @@ ru::NoDestruct<SafetyHookMid> s_uiCursorMidHook{};
 ru::NoDestruct<SafetyHookMid> s_allDriveMapRingMidHook{};
 ru::NoDestruct<SafetyHookMid> s_rigidMeshProcAnimMidHook{};
 ru::NoDestruct<SafetyHookMid> s_staticMeshProcAnimMidHook{};
+ru::NoDestruct<SafetyHookMid> s_breakableLaunchClampMidHook{};
+ru::NoDestruct<SafetyHookMid> s_debrisActivateBudgetMidHook{};
+ru::NoDestruct<SafetyHookMid> s_debrisManagerUpdateMidHook{};
 
 struct MapRingTimestampSlot {
     uintptr_t entity;
@@ -981,7 +984,169 @@ void ApplyUIAndWorldInterpolation() {
         }
     }
 
-    ru::log::Info("UIAndWorldInterpolation installed (arena-safe ScreenEffect & TransformMultiplier active).");
+    // 5. Breakables & Debris responsiveness fixes (SP & MP safe; all client-local Havok/Debris):
+    //    a) sub_14026B680 @ 0x14026B6F5: raise 80 mph (35.7624 m/s) launch clamp to 110 m/s (~246 mph)
+    //       for both spawned ClientDynamicModelEntity (*_banger) and ClientDebrisCluster pieces.
+    //    b) sub_1401D0240 @ 0x1401D02E2: raise Havok debris activation budget from [2, 6] to [8, 16]/frame.
+    //    c) DebrisManager::update (0x1401D1FD0) @ 0x1401D2041: poll Havok VFI transforms (0x1401D2780)
+    //       BEFORE pushing to WorldRenderObjectManager (0x1401CFF90) to remove 1-frame stale render lag,
+    //       and drain [DebrisSystem+0x100]->vt[2] (0x14055C770, hard-capped at 3/call) up to 4x/frame
+    //       while head (+0x30) != tail (+0x50) so up to 12 shards enter Havok per frame.
+    {
+        constexpr uintptr_t kAddrBreakableLoadClamp   = 0x14026B6ECULL;
+        constexpr uintptr_t kAddrBreakableLaunchHook  = 0x14026B6F5ULL;
+        constexpr uintptr_t kAddrBreakableClampConst  = 0x14142A8ACULL;
+        constexpr uint8_t   kSigBreakableLoadClamp[9] = {
+            0xF3, 0x44, 0x0F, 0x10, 0x05, 0xB7, 0xF1, 0x1B, 0x01,
+        };
+        constexpr uint8_t kSigBreakableLaunchHook[11] = {
+            0x0F, 0x57, 0xFF, 0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00,
+        };
+        float vanillaClampMps = 0.0f;
+        const bool okClampConst =
+            ru::seh::SafeReadF32(kAddrBreakableClampConst, vanillaClampMps) &&
+            std::fabs(vanillaClampMps - 35.7624f) < 0.01f;
+        if (okClampConst &&
+            ru::hooks::VerifyPrologueBytes(
+                kAddrBreakableLoadClamp, kSigBreakableLoadClamp, sizeof(kSigBreakableLoadClamp),
+                "BreakableLaunchClampLoad") &&
+            ru::hooks::VerifyPrologueBytes(
+                kAddrBreakableLaunchHook, kSigBreakableLaunchHook, sizeof(kSigBreakableLaunchHook),
+                "BreakableLaunchClamp")) {
+            TryInstallVerifiedMidHook(
+                kAddrBreakableLaunchHook,
+                0x14026B6E3ULL,
+                0x14026B814ULL,
+                [](SafetyHookContext& ctx) {
+                    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                    constexpr float kRaisedBreakableLaunchSpeedMps = 110.0f; // ~246 mph
+                    if (std::isfinite(ctx.xmm8.f32[0]) && ctx.xmm8.f32[0] < kRaisedBreakableLaunchSpeedMps) {
+                        ctx.xmm8.f32[0] = kRaisedBreakableLaunchSpeedMps;
+                    }
+                },
+                s_breakableLaunchClampMidHook,
+                "BreakableLaunchClamp");
+        } else {
+            ru::log::Warn(
+                "UIAndWorldInterpolation: BreakableLaunchClamp signature/const mismatch (const=%.4f); skipping.",
+                vanillaClampMps);
+        }
+
+        constexpr uintptr_t kAddrDebrisBudgetHook   = 0x1401D02E2ULL;
+        constexpr uint8_t   kSigDebrisBudgetHook[16] = {
+            0x4D, 0x8D, 0xB5, 0x10, 0x02, 0x00, 0x00, 0x49,
+            0x8B, 0x56, 0x08, 0x49, 0x2B, 0x16, 0x48, 0xC1,
+        };
+        if (ru::hooks::VerifyPrologueBytes(
+                kAddrDebrisBudgetHook, kSigDebrisBudgetHook, sizeof(kSigDebrisBudgetHook),
+                "DebrisActivationBudget")) {
+            TryInstallVerifiedMidHook(
+                kAddrDebrisBudgetHook,
+                0x1401D0240ULL,
+                0x1401D07EFULL,
+                [](SafetyHookContext& ctx) {
+                    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                    const float rawBudget = ctx.xmm1.f32[0];
+                    uint32_t raised = 8u;
+                    if (std::isfinite(rawBudget) && rawBudget > 8.0f) {
+                        raised = (rawBudget >= 16.0f) ? 16u : static_cast<uint32_t>(rawBudget);
+                    }
+                    const uint32_t vanilla = static_cast<uint32_t>(ctx.rax);
+                    ctx.rax = static_cast<uintptr_t>((raised > vanilla) ? raised : vanilla);
+                },
+                s_debrisActivateBudgetMidHook,
+                "DebrisActivationBudget");
+        }
+
+        constexpr uintptr_t kAddrDebrisMgrReorderHook = 0x1401D2041ULL;
+        constexpr uintptr_t kAddrDebrisMgrPollVfi     = 0x1401D2780ULL;
+        constexpr uintptr_t kAddrDebrisMgrPushPool    = 0x1401CFF90ULL;
+        constexpr uintptr_t kAddrDebrisQueueDrain     = 0x14055C770ULL;
+        constexpr uint8_t   kSigDebrisMgrReorder[20]  = {
+            0x0F, 0x28, 0xCE, 0x48, 0x8B, 0xCB, 0xE8, 0x44, 0xDF, 0xFF,
+            0xFF, 0x48, 0x8B, 0x8B, 0x00, 0x01, 0x00, 0x00, 0x48, 0x8B,
+        };
+        constexpr uint8_t kSigDebrisMgrPollVfi[16] = {
+            0x48, 0x8B, 0xC4, 0x53, 0x57, 0x41, 0x55, 0x48,
+            0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0x48, 0x8B,
+        };
+        constexpr uint8_t kSigDebrisMgrPushPool[16] = {
+            0x48, 0x8B, 0xC4, 0x53, 0x56, 0x57, 0x41, 0x54,
+            0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00, 0x0F,
+        };
+        constexpr uint8_t kSigDebrisQueueDrain[16] = {
+            0x48, 0x89, 0x5C, 0x24, 0x18, 0x56, 0x41, 0x56,
+            0x41, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x45, 0x33,
+        };
+        if (ru::hooks::VerifyPrologueBytes(
+                kAddrDebrisMgrReorderHook, kSigDebrisMgrReorder, sizeof(kSigDebrisMgrReorder),
+                "DebrisManagerUpdateReorder") &&
+            ru::hooks::VerifyPrologueBytes(
+                kAddrDebrisMgrPollVfi, kSigDebrisMgrPollVfi, sizeof(kSigDebrisMgrPollVfi),
+                "DebrisManagerPollVfi") &&
+            ru::hooks::VerifyPrologueBytes(
+                kAddrDebrisMgrPushPool, kSigDebrisMgrPushPool, sizeof(kSigDebrisMgrPushPool),
+                "DebrisManagerPushPool") &&
+            ru::hooks::VerifyPrologueBytes(
+                kAddrDebrisQueueDrain, kSigDebrisQueueDrain, sizeof(kSigDebrisQueueDrain),
+                "DebrisQueueDrain")) {
+            TryInstallVerifiedMidHook(
+                kAddrDebrisMgrReorderHook,
+                0x1401D1FD0ULL,
+                0x1401D207EULL,
+                [](SafetyHookContext& ctx) {
+                    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                    if (!ru::seh::IsPlausibleUserPtr(ctx.rbx)) {
+                        return;
+                    }
+                    void* mgr = reinterpret_cast<void*>(ctx.rbx);
+                    const float dt = ctx.xmm6.f32[0];
+                    using DebrisStepFn  = void(__fastcall*)(void*, float);
+                    using DebrisDrainFn = void(__fastcall*)(void*);
+                    auto pollVfi  = reinterpret_cast<DebrisStepFn>(0x1401D2780ULL);
+                    auto pushPool = reinterpret_cast<DebrisStepFn>(0x1401CFF90ULL);
+
+                    // Poll current-frame Havok VFI transforms before pushing them to WorldRenderObjectManager.
+                    pollVfi(mgr, dt);
+                    pushPool(mgr, dt);
+
+                    // Drain deferred Havok add-entity queue ([mgr+0x100]->vt[2], 3/call) up to 4x while non-empty.
+                    uintptr_t queuePtr = 0;
+                    if (ru::seh::SafeReadPtr(ctx.rbx + 0x100ULL, queuePtr) &&
+                        ru::seh::IsPlausibleUserPtr(queuePtr)) {
+                        uintptr_t vtablePtr = 0;
+                        uintptr_t drainVa   = 0;
+                        if (ru::seh::SafeReadPtr(queuePtr, vtablePtr) &&
+                            ru::seh::IsPlausibleUserPtr(vtablePtr) &&
+                            ru::seh::SafeReadPtr(vtablePtr + 0x10ULL, drainVa) &&
+                            ru::seh::IsPlausibleUserPtr(drainVa)) {
+                            auto drainFn = reinterpret_cast<DebrisDrainFn>(drainVa);
+                            for (int pass = 0; pass < 4; ++pass) {
+                                uintptr_t head = 0;
+                                uintptr_t tail = 0;
+                                if (!ru::seh::SafeReadPtr(queuePtr + 0x30ULL, head) ||
+                                    !ru::seh::SafeReadPtr(queuePtr + 0x50ULL, tail) ||
+                                    head == tail) {
+                                    break;
+                                }
+                                drainFn(reinterpret_cast<void*>(queuePtr));
+                            }
+                        }
+                    }
+
+                    // Resume at `0x1401D2064: mov bl, 1` -> SRW unlock -> epilogue.
+                    ctx.rip = 0x1401D2064ULL;
+                },
+                s_debrisManagerUpdateMidHook,
+                "DebrisManagerUpdateReorder");
+        }
+    }
+
+    ru::log::Info(
+        "UIAndWorldInterpolation installed (ScreenEffect, TransformMultiplier, Breakables launch=%d/budget=%d/debrisOrder=%d).",
+        static_cast<bool>(*s_breakableLaunchClampMidHook) ? 1 : 0,
+        static_cast<bool>(*s_debrisActivateBudgetMidHook) ? 1 : 0,
+        static_cast<bool>(*s_debrisManagerUpdateMidHook) ? 1 : 0);
 }
 
 } // namespace ru::interp
