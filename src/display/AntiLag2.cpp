@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "display/AntiLag2.h"
+#include "display/NvidiaReflex.h"
 
 #include "core/Config.h"
 #include "core/EngineSettings.h"
@@ -14,6 +15,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <dxgi.h>
 
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
@@ -68,7 +70,8 @@ public:
 using PfnAmdDxExtCreate11 = HRESULT(__cdecl*)(void* pDevice, IAmdDxExtInterface** ppAntiLagApi);
 
 constexpr uint64_t kAntiLag2ExtMagic = 0xbf380ebc5ab4d0a6ULL;
-constexpr char kAntiLag2ControlStr[] = "delag_next_osd_supported_in_dxxp = 1";
+constexpr UINT     kPciVendorAmd      = 0x1002u;
+constexpr char     kAntiLag2ControlStr[] = "delag_next_osd_supported_in_dxxp = 1";
 
 SRWLOCK g_initLock = SRWLOCK_INIT;
 std::atomic<bool> g_hookInstalled{false};
@@ -126,15 +129,7 @@ unsigned int ResolveAntiLag2MaxFps(const Config& cfg) noexcept {
     if (!cfg.antiLag2) {
         return 0u;
     }
-    if (cfg.maxFps == 0) {
-        return 0u; // Unlimited: Anti-Lag 2 still paces GPU-bound work without imposing an FPS cap.
-    }
-    if (cfg.maxFps < 0) {
-        const double hz = ru::engine::GetPrimaryDisplayRefreshHz();
-        const long rounded = std::lround((hz >= 30.0 && hz <= 10000.0) ? hz : 60.0);
-        return static_cast<unsigned int>(std::clamp<long>(rounded, 30L, 10000L));
-    }
-    return static_cast<unsigned int>(std::clamp(cfg.maxFps, 30, 10000));
+    return ResolveDriverTargetFps(cfg);
 }
 
 void StepAntiLag2BeforeInput() noexcept {
@@ -189,15 +184,87 @@ void StepAntiLag2BeforeInput() noexcept {
 
 void __fastcall Hooked_ClientUpdate(void* self, void* updateInfo) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    bool reflexMarked = false;
     if (g_available.load(std::memory_order_acquire)) {
         StepAntiLag2BeforeInput();
+    } else if (IsNvidiaReflexAvailable()) {
+        reflexMarked = StepNvidiaReflexBeforeInput();
     }
     if (*g_clientUpdateHook) {
         g_clientUpdateHook->call<void>(self, updateInfo);
     }
+    if (reflexMarked) {
+        EndNvidiaReflexSimulation();
+    }
 }
 
 } // namespace
+
+bool IsLowLatencyHookArmed() noexcept {
+    return g_hookInstalled.load(std::memory_order_acquire);
+}
+
+bool QueryDxgiAdapterInfoSeh(
+    IUnknown* pDevice,
+    unsigned int& outVendorId,
+    unsigned int& outDeviceId,
+    char (&outDesc)[128]) noexcept {
+    outVendorId = 0u;
+    outDeviceId = 0u;
+    outDesc[0]  = '\0';
+    if (!pDevice) {
+        return false;
+    }
+
+    __try {
+        IDXGIDevice* dxgiDevice = nullptr;
+        if (FAILED(pDevice->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgiDevice))) ||
+            !dxgiDevice) {
+            return false;
+        }
+
+        IDXGIAdapter* adapter = nullptr;
+        const HRESULT adapterHr = dxgiDevice->GetAdapter(&adapter);
+        dxgiDevice->Release();
+        if (FAILED(adapterHr) || !adapter) {
+            return false;
+        }
+
+        DXGI_ADAPTER_DESC desc{};
+        const HRESULT descHr = adapter->GetDesc(&desc);
+        adapter->Release();
+        if (FAILED(descHr)) {
+            return false;
+        }
+
+        outVendorId = static_cast<unsigned int>(desc.VendorId);
+        outDeviceId = static_cast<unsigned int>(desc.DeviceId);
+        size_t i    = 0;
+        for (; i + 1 < sizeof(outDesc) && desc.Description[i] != L'\0'; ++i) {
+            const wchar_t wc = desc.Description[i];
+            outDesc[i] = (wc >= 0x20 && wc <= 0x7E) ? static_cast<char>(wc) : '?';
+        }
+        outDesc[i] = '\0';
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outVendorId = 0u;
+        outDeviceId = 0u;
+        outDesc[0]  = '\0';
+        return false;
+    }
+}
+
+unsigned int ResolveDriverTargetFps(const Config& cfg) noexcept {
+    if (cfg.maxFps == 0) {
+        return 0u;
+    }
+    if (cfg.maxFps < 0) {
+        const double hz    = ru::engine::GetPrimaryDisplayRefreshHz();
+        const long rounded = std::lround((hz >= 30.0 && hz <= 10000.0) ? hz : 60.0);
+        return static_cast<unsigned int>(std::clamp<long>(rounded, 30L, 10000L));
+    }
+    return static_cast<unsigned int>(std::clamp(cfg.maxFps, 30, 10000));
+}
 
 void InstallAntiLag2Hooks() {
     ru::hooks::HookTransaction tx;
@@ -221,7 +288,7 @@ void InstallAntiLag2Hooks() {
     ru::log::Debug("AntiLag2: armed Client::update pre-input hook @ 0x140281470 (awaiting DX11 driver probe).");
 }
 
-bool TryInitAntiLag2() noexcept {
+bool TryInitAntiLag2(IUnknown* pDevice) noexcept {
     if (!g_hookInstalled.load(std::memory_order_acquire)) {
         return false;
     }
@@ -239,6 +306,32 @@ bool TryInitAntiLag2() noexcept {
     }
     if (g_initAttempted.load(std::memory_order_acquire)) {
         ReleaseSRWLockExclusive(&g_initLock);
+        return false;
+    }
+
+    if (!pDevice) {
+        ReleaseSRWLockExclusive(&g_initLock);
+        return false;
+    }
+
+    UINT vendorId = 0u;
+    UINT deviceId = 0u;
+    char adapterName[128]{};
+    if (!QueryDxgiAdapterInfoSeh(pDevice, vendorId, deviceId, adapterName)) {
+        g_initAttempted.store(true, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_initLock);
+        ru::log::Debug("AntiLag2: failed to query active DXGI adapter from D3D11 device; Anti-Lag 2 disabled.");
+        return false;
+    }
+
+    if (vendorId != kPciVendorAmd) {
+        g_initAttempted.store(true, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_initLock);
+        ru::log::Info(
+            "AntiLag2: active DXGI adapter is non-AMD (vendor=0x%04X, device=0x%04X, '%s'); AMD Anti-Lag 2 DX11 disabled.",
+            vendorId,
+            deviceId,
+            adapterName);
         return false;
     }
 
@@ -299,7 +392,11 @@ bool TryInitAntiLag2() noexcept {
     g_initAttempted.store(true, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_initLock);
 
-    ru::log::Info("AntiLag2: AMD Radeon Anti-Lag 2 DX11 detected and initialized via amdxx64.dll.");
+    ru::log::Info(
+        "AntiLag2: AMD Radeon Anti-Lag 2 DX11 detected and initialized via amdxx64.dll (vendor=0x%04X, device=0x%04X, '%s').",
+        vendorId,
+        deviceId,
+        adapterName);
     return true;
 }
 

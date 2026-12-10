@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+
+struct IUnknown;
+
+namespace ru::display {
+
+// Probes the active D3D11 device's DXGI adapter and nvapi64.dll for NVIDIA Reflex DX11 support
+// (safe to call after D3D11 device/swapchain creation). Strictly rejects non-NVIDIA adapters
+// and GPUs/drivers that fail the NVAPI Reflex sleep-mode capability check.
+// Returns true if NVIDIA Reflex DX11 is available and initialized for the active NVIDIA device.
+bool TryInitNvidiaReflex(IUnknown* pDevice = nullptr) noexcept;
+
+// Returns true once NVIDIA Reflex DX11 has been detected and initialized on the active device.
+bool IsNvidiaReflexAvailable() noexcept;
+
+// Returns true when NVIDIA Reflex is both detected and enabled in Config (On or Boost), meaning
+// Reflex owns frame-rate pacing instead of Frostbite's GameTimeSettings.MaxVariableFps.
+bool IsNvidiaReflexLimiterActive() noexcept;
+
+// Applies any changed Reflex mode / FPS interval, executes NvAPI_D3D_Sleep on the main thread
+// before input polling, and emits SIMULATION_START when markers are available.
+// Returns true if SIMULATION_START was emitted and EndNvidiaReflexSimulation() should run after update.
+bool StepNvidiaReflexBeforeInput() noexcept;
+
+// Emits SIMULATION_END for the active frame started by StepNvidiaReflexBeforeInput().
+void EndNvidiaReflexSimulation() noexcept;
+
+// Disables Reflex sleep mode and releases NVAPI / D3D11 device references cleanly.
+// Must avoid FreeLibrary / COM Release under DllMain loader lock when inDllMain is true.
+void ShutdownNvidiaReflex(bool inDllMain = false) noexcept;
+
+} // namespace ru::display

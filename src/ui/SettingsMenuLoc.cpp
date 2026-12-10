@@ -173,6 +173,11 @@ constexpr LocEntry kCustomStrings[] = {
     {"ID_RU_ANTILAG2_HELP",
      "Uses AMD Radeon Anti-Lag 2 to reduce input latency and pace the frame rate limit directly in the driver."},
 
+    {"ID_RU_NVIDIA_REFLEX", "NVIDIA Reflex"},
+    {"ID_RU_NVIDIA_REFLEX_HELP",
+     "Uses NVIDIA Reflex Low Latency to reduce input latency and pace the frame rate limit in the driver. On + Boost keeps GPU clocks high when CPU-bound."},
+    {"ID_RU_REFLEX_ON_BOOST", "On + Boost"},
+
     {"ID_RU_RESOLUTION_SCALE", "Resolution Scale"},
     {"ID_RU_RESOLUTION_SCALE_HELP",
      "Scales internal 3D rendering resolution from 50% to 150% while keeping menus and HUD elements sharp."},

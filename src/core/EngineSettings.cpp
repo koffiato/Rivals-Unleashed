@@ -3,6 +3,7 @@
 #include "audio/HeadphoneBinauralFix.h"
 #include "core/Config.h"
 #include "display/AntiLag2.h"
+#include "display/NvidiaReflex.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -56,10 +57,12 @@ constexpr uintptr_t kClassInfoClientSettings           = 0x141F717F0ULL;
 constexpr uintptr_t kClassInfoDxDisplaySettings        = 0x141F8A060ULL;
 constexpr uintptr_t kClassInfoTerrainStreamingSettings = 0x141F90E30ULL;
 constexpr uintptr_t kClassInfoVisualTerrainSettings    = 0x141F92350ULL;
-constexpr uintptr_t kClassInfoWorldRenderSettings      = 0x141F9BBC0ULL;
+constexpr uintptr_t kClassInfoWorldRenderSettings       = 0x141F9BBC0ULL;
 constexpr uintptr_t kClassInfoGlobalPostProcessSettings = 0x141F8D1F0ULL;
-constexpr uintptr_t kGameRenderSettingsGlobalPtr       = 0x141A4A8E0ULL;
-constexpr uintptr_t kWorldRenderSettingsGlobalPtr      = 0x141D04600ULL;
+constexpr uintptr_t kClassInfoAudioSettings             = 0x142022C60ULL;
+constexpr uintptr_t kGameRenderSettingsGlobalPtr        = 0x141A4A8E0ULL;
+constexpr uintptr_t kWorldRenderSettingsGlobalPtr       = 0x141D04600ULL;
+constexpr uintptr_t kAudioSettingsGlobalPtr             = 0x141DF2BD0ULL;
 constexpr uintptr_t kPrimaryWindowHwndGlobalPtr        = 0x1419F6108ULL;
 constexpr uintptr_t kProfileOptionsMgrGlobalPtr        = 0x141D043A8ULL;
 
@@ -172,6 +175,11 @@ constexpr size_t kFallbackOffTsMaskAtlasYFactor             = 0x30ULL;
 constexpr size_t kFallbackOffTsColorAtlasXFactor            = 0x38ULL;
 constexpr size_t kFallbackOffTsColorAtlasYFactor            = 0x3CULL;
 
+constexpr size_t kFallbackOffAudioDataMgrMaxReadIssue       = 0x18ULL;
+constexpr size_t kFallbackOffAudioDataMgrMaxReadActive      = 0x1CULL;
+constexpr uint32_t kTargetAudioDataMgrMaxReadIssueCount     = 16u;       // stock 1
+constexpr uint32_t kTargetAudioDataMgrMaxReadActiveCount    = 32u;       // stock 2
+
 using FnGetMainArgs                   = int(__cdecl*)(int*, char***, char***, int, void*);
 using FnInitTerm                      = void(__cdecl*)(void*, void*);
 using FnGetCommandLineA               = LPSTR(WINAPI*)();
@@ -278,6 +286,10 @@ struct SettingsReflectionCache {
     size_t offTsMaskAtlasYFactor                    = kFallbackOffTsMaskAtlasYFactor;
     size_t offTsColorAtlasXFactor                   = kFallbackOffTsColorAtlasXFactor;
     size_t offTsColorAtlasYFactor                   = kFallbackOffTsColorAtlasYFactor;
+
+    const fb::ClassInfo* ciAudioSettings     = nullptr;
+    size_t offAudioDataMgrMaxReadIssue       = kFallbackOffAudioDataMgrMaxReadIssue;
+    size_t offAudioDataMgrMaxReadActive      = kFallbackOffAudioDataMgrMaxReadActive;
 };
 
 SettingsReflectionCache g_settingsMeta{};
@@ -307,6 +319,7 @@ bool g_loggedSimRateBaseline        = false;
 bool g_loggedClientSettingsBaseline = false;
 bool g_loggedVisualTerrainClamp     = false;
 bool g_loggedTerrainStreamingClamp  = false;
+bool g_loggedAudioSettingsClamp     = false;
 
 void SyncExistingGstInputDeadzoneOverridesSeh(float wantCenter, float wantAxis) noexcept {
     __try {
@@ -793,6 +806,15 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
     args.emplace_back("-TerrainStreaming.ColorAtlasSampleCountYFactor");
     args.emplace_back("2");
 
+    // Un-choke SoundDataManager chunk I/O issue/active caps (stock 1 issue/frame, 2 active reads)
+    // so first-load UI waves in Hideout are not starved behind world/texture/mesh CAS streaming.
+    // Note: vanilla Win32 initfs_Win32 already overrides Audio.DataManagerCacheSize to 104857600 (100 MiB);
+    // do not override DataManagerCacheSize downward because HP2 mounts >32 MiB of bundle audio.
+    args.emplace_back("-Audio.DataManagerMaxReadIssueCount");
+    args.emplace_back(std::to_string(kTargetAudioDataMgrMaxReadIssueCount));
+    args.emplace_back("-Audio.DataManagerMaxReadActiveCount");
+    args.emplace_back(std::to_string(kTargetAudioDataMgrMaxReadActiveCount));
+
     *g_persistedArgStrings = std::move(args);
     g_persistedArgv->clear();
     g_persistedArgv->reserve(g_persistedArgStrings->size() + 1);
@@ -1170,6 +1192,7 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
     const auto* ciGpps   = reinterpret_cast<const fb::ClassInfo*>(kClassInfoGlobalPostProcessSettings);
     const auto* ciVt     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoVisualTerrainSettings);
     const auto* ciTs     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoTerrainStreamingSettings);
+    const auto* ciAudio  = reinterpret_cast<const fb::ClassInfo*>(kClassInfoAudioSettings);
 
     g_settingsMeta.offMaxVariableFps   = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxVariableFps", "Float32");
     g_settingsMeta.offMaxSimFps        = FindVerifiedFieldOffset(*cache, ciTime, "GameTimeSettings", "MaxSimFps", "Float32");
@@ -1260,6 +1283,13 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
         g_settingsMeta.offTsColorAtlasXFactor           = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "ColorAtlasSampleCountXFactor", kFallbackOffTsColorAtlasXFactor);
         g_settingsMeta.offTsColorAtlasYFactor           = FindVerifiedInt32FieldOffset(*cache, ciTs, "TerrainStreamingSettings", "ColorAtlasSampleCountYFactor", kFallbackOffTsColorAtlasYFactor);
     }
+
+    const char* audioName = SafeGetClassInfoName(*cache, ciAudio);
+    if (audioName && std::strcmp(audioName, "AudioSettings") == 0 && ciAudio->getSize() >= 0x70) {
+        g_settingsMeta.ciAudioSettings              = ciAudio;
+        g_settingsMeta.offAudioDataMgrMaxReadIssue  = FindVerifiedInt32FieldOffset(*cache, ciAudio, "AudioSettings", "DataManagerMaxReadIssueCount", kFallbackOffAudioDataMgrMaxReadIssue);
+        g_settingsMeta.offAudioDataMgrMaxReadActive = FindVerifiedInt32FieldOffset(*cache, ciAudio, "AudioSettings", "DataManagerMaxReadActiveCount", kFallbackOffAudioDataMgrMaxReadActive);
+    }
 }
 
 bool PopulateSettingsMetadataSeh(const mem::ReadableRangeCache* cache) noexcept {
@@ -1288,7 +1318,8 @@ void EnsureSettingsMetadataResolved() {
             "GameRender=%p(ResScale=+0x%zX,Fs=+0x%zX,ForceVSync=+0x%zX), WorldRender=%p(AA=+0x%zX,ResampleMode=+0x%zX,ResampleEn=+0x%zX), "
             "GlobalPostProcess=%p(AOEn=+0x%zX,AOMethod=+0x%zX,HbaoHalf=+0x%zX), "
             "VisualTerrain=%p(SkipMip=+0x%zX,Atlas=+0x%zX/+0x%zX,Clod=+0x%zX,StreamInstBuf=+0x%zX,Wait=+0x%zX,PatchSlots=+0x%zX), "
-            "TerrainStreaming=%p(FreeJobs=+0x%zX)",
+            "TerrainStreaming=%p(FreeJobs=+0x%zX), "
+            "Audio=%p(MaxIssue=+0x%zX,MaxActive=+0x%zX)",
             reinterpret_cast<const void*>(g_settingsMeta.ciGameTimeSettings),
             g_settingsMeta.offMaxVariableFps,
             g_settingsMeta.offMaxSimFps,
@@ -1330,7 +1361,10 @@ void EnsureSettingsMetadataResolved() {
             g_settingsMeta.offVtSlotReuseWaitCount,
             g_settingsMeta.offVtPatchSlotCount,
             reinterpret_cast<const void*>(g_settingsMeta.ciTerrainStreamingSettings),
-            g_settingsMeta.offTsActiveFreeDataLoadJobCount);
+            g_settingsMeta.offTsActiveFreeDataLoadJobCount,
+            reinterpret_cast<const void*>(g_settingsMeta.ciAudioSettings),
+            g_settingsMeta.offAudioDataMgrMaxReadIssue,
+            g_settingsMeta.offAudioDataMgrMaxReadActive);
 
         g_metadataValid.store(g_settingsMeta.ciGameTimeSettings != nullptr, std::memory_order_release);
     });
@@ -1450,6 +1484,32 @@ void ClampTerrainStreamingSettingsLocked(uint8_t* bytes) {
     }
 }
 
+void ClampAudioSettingsLocked(uint8_t* bytes) {
+    bool changed = false;
+
+    auto clampMinU32 = [&](size_t off, uint32_t minVal) {
+        if (off == 0) {
+            return;
+        }
+        auto* p = reinterpret_cast<uint32_t*>(bytes + off);
+        if (*p < minVal) {
+            *p = minVal;
+            changed = true;
+        }
+    };
+
+    clampMinU32(g_settingsMeta.offAudioDataMgrMaxReadIssue, kTargetAudioDataMgrMaxReadIssueCount);
+    clampMinU32(g_settingsMeta.offAudioDataMgrMaxReadActive, kTargetAudioDataMgrMaxReadActiveCount);
+
+    if (changed || !g_loggedAudioSettingsClamp) {
+        g_loggedAudioSettingsClamp = true;
+        log::Info(
+            "SettingsManager: enforced AudioSettings (DataManagerMaxReadIssue=%u, DataManagerMaxReadActive=%u)",
+            *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offAudioDataMgrMaxReadIssue),
+            *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offAudioDataMgrMaxReadActive));
+    }
+}
+
 void ApplySettingsToContainer(
     const fb::ClassInfo* typeInfo,
     void* rawContainer,
@@ -1468,7 +1528,9 @@ void ApplySettingsToContainer(
         const float userTargetFps = ResolveDesiredMaxVariableFps(cfg, targetHwnd, forceDisplayRequery);
         g_vtSlotWaitFrames.store(ComputeTerrainWaitFrames(cfg, userTargetFps), std::memory_order_relaxed);
         const bool antiLag2LimiterActive = display::IsAntiLag2LimiterActive();
-        const float desiredMaxFps = antiLag2LimiterActive ? kUnlimitedMaxVariableFps : userTargetFps;
+        const bool reflexLimiterActive   = display::IsNvidiaReflexLimiterActive();
+        const bool driverLimiterActive   = antiLag2LimiterActive || reflexLimiterActive;
+        const float desiredMaxFps        = driverLimiterActive ? kUnlimitedMaxVariableFps : userTargetFps;
 
         AcquireSRWLockExclusive(&g_settingsSyncLock);
         if (cfg.maxFps == 0 && !g_loggedUnlimitedMode) {
@@ -1505,11 +1567,12 @@ void ApplySettingsToContainer(
             if (std::fabs(*maxVarPtr - desiredMaxFps) > 0.05f) {
                 const float prev = *maxVarPtr;
                 *maxVarPtr = desiredMaxFps;
-                if (antiLag2LimiterActive) {
+                if (driverLimiterActive) {
                     log::Info(
-                        "SettingsManager: set GameTimeSettings.MaxVariableFps: %.2f -> Unlimited (%.0f; AMD Anti-Lag 2 limiter active)",
+                        "SettingsManager: set GameTimeSettings.MaxVariableFps: %.2f -> Unlimited (%.0f; %s limiter active)",
                         prev,
-                        desiredMaxFps);
+                        desiredMaxFps,
+                        antiLag2LimiterActive ? "AMD Anti-Lag 2" : "NVIDIA Reflex");
                 } else if (cfg.maxFps == 0) {
                     log::Info("SettingsManager: set GameTimeSettings.MaxVariableFps: %.2f -> Unlimited (%.0f)", prev, desiredMaxFps);
                 } else {
@@ -1868,6 +1931,13 @@ void ApplySettingsToContainer(
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
         return;
     }
+
+    if (typeInfo == g_settingsMeta.ciAudioSettings) {
+        AcquireSRWLockExclusive(&g_settingsSyncLock);
+        ClampAudioSettingsLocked(bytes);
+        ReleaseSRWLockExclusive(&g_settingsSyncLock);
+        return;
+    }
 }
 
 bool ReadSettingsManagerPtrSeh(uintptr_t& outMgr) noexcept {
@@ -1920,10 +1990,12 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
         g_settingsMeta.ciGlobalPostProcessSettings,
         g_settingsMeta.ciVisualTerrainSettings,
         g_settingsMeta.ciTerrainStreamingSettings,
+        g_settingsMeta.ciAudioSettings,
     };
 
     uintptr_t syncedGameRenderAddr  = 0;
     uintptr_t syncedWorldRenderAddr = 0;
+    uintptr_t syncedAudioAddr       = 0;
     bool restoredResample           = false;
     for (const fb::ClassInfo* ci : targets) {
         if (!ci) {
@@ -1939,6 +2011,8 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
                 syncedGameRenderAddr = contAddr;
             } else if (ci == g_settingsMeta.ciWorldRenderSettings) {
                 syncedWorldRenderAddr = contAddr;
+            } else if (ci == g_settingsMeta.ciAudioSettings) {
+                syncedAudioAddr = contAddr;
             }
         }
     }
@@ -1984,6 +2058,26 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
                     forceDisplayRequery,
                     enforceFullscreenFlags,
                     &restoredResample);
+            }
+        }
+    }
+
+    if (g_settingsMeta.ciAudioSettings != nullptr) {
+        uintptr_t globalAudio = 0;
+        __try {
+            globalAudio = *reinterpret_cast<const uintptr_t*>(kAudioSettingsGlobalPtr);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            globalAudio = 0;
+        }
+        if (globalAudio != 0 && globalAudio != syncedAudioAddr) {
+            uintptr_t audioVft = 0;
+            if (ValidateSettingsContainerSeh(globalAudio, g_settingsMeta.ciAudioSettings->getSize(), audioVft) &&
+                mem::IsRangeWithin(audioVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
+                ApplySettingsToContainer(
+                    g_settingsMeta.ciAudioSettings,
+                    reinterpret_cast<void*>(globalAudio),
+                    forceDisplayRequery,
+                    enforceFullscreenFlags);
             }
         }
     }

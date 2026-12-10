@@ -17,6 +17,7 @@
 #include <iphlpapi.h>
 #include <windows.h>
 
+#include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
 
 #include <algorithm>
@@ -56,8 +57,27 @@ enum class IntroMovieKind : uint8_t {
 // Frostbite DJB2 event hashes on PlayVideoEntityData / ClientPlayVideoEntity
 constexpr uint32_t kEventPlay        = 0x7C8AA301u; // "Play"
 constexpr uint32_t kEventSkip        = 0x7C8A12E4u; // "Skip"
-constexpr uint32_t kEventOnStarted   = 0xAA90C040u; // "OnStarted"
-constexpr uint32_t kEventOnMovieDone = 0x5F7A2F17u; // "OnMovieDone"
+constexpr uint32_t kEventOnStarted        = 0xAA90C040u; // "OnStarted"
+constexpr uint32_t kEventOnMovieDone      = 0x5F7A2F17u; // "OnMovieDone"
+constexpr uint32_t kEventEnable           = 0x8BA423E4u; // "Enable" (UIScreenRenderEntityData)
+constexpr uint32_t kEventSkipAttractOut   = 0xBCB68BC6u; // HighQualitySplashFlow native AttractScreen bypass
+
+// Verified SplashFlow DataContainer vtables & offsets (NFS14.exe v1.4.0.0 x64)
+constexpr uintptr_t kVtableInterfaceDescriptorData  = 0x141419AC8ULL;
+constexpr uintptr_t kVtablePlayVideoEntityData      = 0x14148F510ULL;
+constexpr uintptr_t kVtableUIScreenRenderEntityData = 0x1414AB838ULL;
+constexpr size_t    kOffSubWorldInterface           = 0x28ULL; // DataBusData::Interface
+constexpr size_t    kOffEntityBusEventConnections   = 0x38ULL; // EntityBusData::EventConnections
+
+struct SplashEventConnectionView {
+    uintptr_t source;
+    uintptr_t target;
+    uint32_t  sourceEventId;
+    uint32_t  targetEventId;
+    uint32_t  targetType;
+    uint32_t  reserved;
+};
+static_assert(sizeof(SplashEventConnectionView) == 0x20, "Wrong EventConnection stride!");
 
 // UISystem base vtable (0x141454A00) & RaceUISystem derived vtable (0x14152BB70, live *0x141D09F10)
 constexpr uintptr_t kVtableUISystem                 = 0x141454A00ULL;
@@ -996,6 +1016,7 @@ uint32_t g_gameIntroDataId = 0;
 bool g_delayedLoopPlayFired       = false;
 bool g_suppressNextDelayedLoopPlay = false;
 bool g_logoLoopStopRequested      = false;
+std::atomic<bool> g_splashFlowBypassedAttract{false};
 
 // ============================================================================
 // XInput Dynamic Binding (No Static Import Dependency)
@@ -1475,8 +1496,9 @@ void StartLogoLoopEarlyIfNeeded(uintptr_t bootLogoBus) noexcept {
 void UntrackPlayVideoEntity(uintptr_t entityAddr) noexcept {
     AcquireSRWLockExclusive(&g_splashStateLock);
     if (entityAddr == g_bootLogoEntity) {
-        g_bootLogoEntity = 0;
-        g_bootLogoDataId = 0;
+        g_bootLogoEntity       = 0;
+        g_bootLogoDataId       = 0;
+        g_splashFlowBypassedAttract.store(false, std::memory_order_release);
     }
     if (entityAddr == g_logoLoopEntity) {
         g_logoLoopEntity             = 0;
@@ -1490,6 +1512,112 @@ void UntrackPlayVideoEntity(uintptr_t entityAddr) noexcept {
         g_gameIntroDataId = 0;
     }
     ReleaseSRWLockExclusive(&g_splashStateLock);
+}
+
+// ============================================================================
+// Native AttractScreen Bypass Helpers (No Hacks, Pure SEH)
+// ============================================================================
+
+bool EqualsAssetNameIgnoreCase(const char* a, const char* b) noexcept {
+    if (!a || !b) {
+        return false;
+    }
+    size_t i = 0;
+    for (; a[i] != '\0' && b[i] != '\0'; ++i) {
+        char ca = a[i];
+        char cb = b[i];
+        if (ca == '\\') ca = '/';
+        if (cb == '\\') cb = '/';
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb - 'A' + 'a');
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return a[i] == '\0' && b[i] == '\0';
+}
+
+bool RewireSplashFlowBypassAttractScreenSeh(uintptr_t subWorldAddr) noexcept {
+    if (!IsValidUserPtr(subWorldAddr)) {
+        return false;
+    }
+    __try {
+        const uintptr_t ifaceAddr = *reinterpret_cast<const uintptr_t*>(subWorldAddr + kOffSubWorldInterface);
+        if (!IsValidUserPtr(ifaceAddr) ||
+            *reinterpret_cast<const uintptr_t*>(ifaceAddr) != kVtableInterfaceDescriptorData) {
+            return false;
+        }
+        const uintptr_t connsArr = *reinterpret_cast<const uintptr_t*>(subWorldAddr + kOffEntityBusEventConnections);
+        if (!IsValidUserPtr(connsArr)) {
+            return false;
+        }
+        const int32_t count = *reinterpret_cast<const int32_t*>(connsArr - sizeof(int32_t));
+        if (count <= 0 || count > 512) {
+            return false;
+        }
+        auto* conns = reinterpret_cast<SplashEventConnectionView*>(connsArr);
+
+        // Verify this SubWorldData exports the native AttractScreen bypass (0xBCB68BC6).
+        bool hasBypassPort = false;
+        for (int32_t i = 0; i < count; ++i) {
+            if (conns[i].target == ifaceAddr && conns[i].targetEventId == kEventSkipAttractOut) {
+                hasBypassPort = true;
+                break;
+            }
+        }
+        if (!hasBypassPort) {
+            return false;
+        }
+
+        // Rewire BootLogo.OnMovieDone (0x5F7A2F17) -> AttractScreen.Enable (0x8BA423E4)
+        // to the native AttractScreen bypass output port (0xBCB68BC6).
+        for (int32_t i = 0; i < count; ++i) {
+            SplashEventConnectionView& c = conns[i];
+            if (c.sourceEventId != kEventOnMovieDone || c.targetEventId != kEventEnable) {
+                continue;
+            }
+            if (!IsValidUserPtr(c.source) || !IsValidUserPtr(c.target)) {
+                continue;
+            }
+            if (*reinterpret_cast<const uintptr_t*>(c.source) != kVtablePlayVideoEntityData ||
+                *reinterpret_cast<const uintptr_t*>(c.target) != kVtableUIScreenRenderEntityData) {
+                continue;
+            }
+            const uintptr_t movieAsset = *reinterpret_cast<const uintptr_t*>(c.source + kOffDataMovieAsset);
+            if (!IsValidUserPtr(movieAsset)) {
+                continue;
+            }
+            const char* movieName = *reinterpret_cast<const char* const*>(movieAsset + kOffAssetName);
+            if (!IsValidUserPtr(reinterpret_cast<uintptr_t>(movieName)) ||
+                !EqualsAssetNameIgnoreCase(movieName, kMovieBootLogo)) {
+                continue;
+            }
+            c.target        = ifaceAddr;
+            c.targetEventId = kEventSkipAttractOut;
+            return true;
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void OnPreInstantiateBootflowBlueprint(void* dataBusPtr, const char* rawAssetName) {
+    if (!dataBusPtr || !rawAssetName || rawAssetName[0] == '\0') {
+        return;
+    }
+
+    if (EqualsAssetNameIgnoreCase(rawAssetName, "Levels/FrontEnd/HighQualitySplashFlow") ||
+        EqualsAssetNameIgnoreCase(rawAssetName, "Levels/FrontEnd/SplashFlow")) {
+        bool bypassed = false;
+        if (g_skipIntroEnabled.load(std::memory_order_acquire) &&
+            RewireSplashFlowBypassAttractScreenSeh(reinterpret_cast<uintptr_t>(dataBusPtr))) {
+            bypassed = true;
+            log::Info("IntroSkipFix: Rewired '%s' BootLogo.OnMovieDone -> native AttractScreen bypass (0xBCB68BC6).",
+                      rawAssetName);
+        }
+        g_splashFlowBypassedAttract.store(bypassed, std::memory_order_release);
+    }
 }
 
 // ============================================================================
@@ -1615,11 +1743,11 @@ void __fastcall Hooked_PlayVideoEvent(void* self, void* entityEvent) {
     if (eventId == kEventPlay) {
         AcquireSRWLockExclusive(&g_splashStateLock);
         if (kind == IntroMovieKind::BootLogo) {
-            g_bootLogoEntity             = entityAddr;
-            g_bootLogoDataId             = dataId;
-            g_delayedLoopPlayFired       = false;
+            g_bootLogoEntity              = entityAddr;
+            g_bootLogoDataId              = dataId;
+            g_delayedLoopPlayFired        = false;
             g_suppressNextDelayedLoopPlay = false;
-            g_logoLoopStopRequested      = false;
+            g_logoLoopStopRequested       = false;
         } else {
             g_gameIntroEntity = entityAddr;
             g_gameIntroDataId = dataId;
@@ -1637,7 +1765,15 @@ void __fastcall Hooked_PlayVideoEvent(void* self, void* entityEvent) {
             fireEvent(self, reinterpret_cast<void*>(entityBus), reinterpret_cast<const void*>(dataAddr), kEventOnMovieDone);
 
             if (kind == IntroMovieKind::BootLogo) {
-                StartLogoLoopEarlyIfNeeded(entityBus);
+                if (g_splashFlowBypassedAttract.load(std::memory_order_acquire)) {
+                    AcquireSRWLockExclusive(&g_splashStateLock);
+                    g_suppressNextDelayedLoopPlay = true;
+                    ReleaseSRWLockExclusive(&g_splashStateLock);
+                    log::Debug("IntroSkipFix: AttractScreen bypassed natively; skipping '%s' background loop.",
+                               kMovieLogoLoop);
+                } else {
+                    StartLogoLoopEarlyIfNeeded(entityBus);
+                }
             }
             return;
         }
@@ -1998,6 +2134,9 @@ void InstallIntroSkipFixes(bool skipIntro, bool skippableWithAnyKey) {
     g_origPlayVideoOnMessage = reinterpret_cast<FnPlayVideoOnMessage>(origOnMsg);
     g_origUISystemUpdate     = reinterpret_cast<FnUISystemUpdate>(origUiUpdate);
     g_origRaceUISystemUpdate = reinterpret_cast<FnUISystemUpdate>(origRaceUiUpdate);
+
+    fb_patch::RegisterPreInstantiateCallback(&OnPreInstantiateBootflowBlueprint);
+    fb_patch::InstallBlueprintPatcher();
 
     log::Info("IntroSkipFix: Installed startup intro hooks (SkipIntro=%d, SkippableAnyKey=%d).",
               skipIntro ? 1 : 0, skippableWithAnyKey ? 1 : 0);

@@ -146,7 +146,8 @@ enum class CustomSelectorKind : size_t {
     SinglePlayerPause     = 8,
     DiscordRichPresence   = 9,
     AntiLag2              = 10,
-    Count                 = 11,
+    NvidiaReflex          = 11,
+    Count                 = 12,
 };
 
 constexpr size_t kSelectorKindCount = static_cast<size_t>(CustomSelectorKind::Count);

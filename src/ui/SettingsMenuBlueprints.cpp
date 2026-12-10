@@ -7,6 +7,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "display/AntiLag2.h"
+#include "display/NvidiaReflex.h"
 #include "frostbite/BlueprintPatcher.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -1486,17 +1487,43 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     void* fpsIface = CreateSelectorListInterfaceData(
         templateListIface, 0x0A000000U, "ID_RU_LIMIT_FPS", "ID_RU_LIMIT_FPS_HELP");
 
-    void* antiLag2Ref   = nullptr;
-    void* antiLag2Iface = nullptr;
-    if (ru::display::IsAntiLag2Available()) {
-        antiLag2Ref   = CloneWidgetRef(rowShadowLevel, "ru_antilag2");
-        antiLag2Iface = CreateSelectorListInterfaceData(
-            templateListIface, 0x0A000000U, "ID_RU_ANTILAG2", "ID_RU_ANTILAG2_HELP");
-        if (!antiLag2Ref || !antiLag2Iface) {
-            antiLag2Ref   = nullptr;
-            antiLag2Iface = nullptr;
+    auto createOptionalDriverRow = [&](bool available,
+                                       const char* instName,
+                                       const char* labelSid,
+                                       const char* helpSid,
+                                       void*& outRef,
+                                       void*& outIface) {
+        outRef   = nullptr;
+        outIface = nullptr;
+        if (!available) {
+            return;
         }
-    }
+        outRef   = CloneWidgetRef(rowShadowLevel, instName);
+        outIface = CreateSelectorListInterfaceData(templateListIface, 0x0A000000U, labelSid, helpSid);
+        if (!outRef || !outIface) {
+            outRef   = nullptr;
+            outIface = nullptr;
+        }
+    };
+
+    void* antiLag2Ref     = nullptr;
+    void* antiLag2Iface   = nullptr;
+    void* nvidiaReflexRef = nullptr;
+    void* nvidiaReflexIface = nullptr;
+    createOptionalDriverRow(
+        ru::display::IsAntiLag2Available(),
+        "ru_antilag2",
+        "ID_RU_ANTILAG2",
+        "ID_RU_ANTILAG2_HELP",
+        antiLag2Ref,
+        antiLag2Iface);
+    createOptionalDriverRow(
+        ru::display::IsNvidiaReflexAvailable(),
+        "ru_nvidia_reflex",
+        "ID_RU_NVIDIA_REFLEX",
+        "ID_RU_NVIDIA_REFLEX_HELP",
+        nvidiaReflexRef,
+        nvidiaReflexIface);
 
     uintptr_t origSliderBp = 0;
     (void)SafeReadPtr(reinterpret_cast<uintptr_t>(rowGamma) + 0x18, origSliderBp);
@@ -1533,6 +1560,7 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::VSync)]          = vsyncIface;
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::LimitFps)]       = fpsIface;
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::AntiLag2)]       = antiLag2Iface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::NvidiaReflex)]   = nvidiaReflexIface;
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::GraphicsPreset)] = presetIface;
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::AntiAliasing)]   = aaIface;
     ReleaseSRWLockExclusive(&g_uiLock);
@@ -1545,6 +1573,10 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     if (antiLag2Ref && antiLag2Iface) {
         addedElemRefs.push_back(antiLag2Ref);
         addedComps.push_back(antiLag2Iface);
+    }
+    if (nvidiaReflexRef && nvidiaReflexIface) {
+        addedElemRefs.push_back(nvidiaReflexRef);
+        addedComps.push_back(nvidiaReflexIface);
     }
 
     std::vector<fb::PropertyConnection> newProps;
@@ -1629,6 +1661,7 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
              std::pair{vsyncRef, vsyncIface},
              std::pair{fpsRef, fpsIface},
              std::pair{antiLag2Ref, antiLag2Iface},
+             std::pair{nvidiaReflexRef, nvidiaReflexIface},
              std::pair{presetRef, presetIface},
              std::pair{aaRef, aaIface},
          }) {
@@ -1753,13 +1786,14 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     fb::DataContainer* rowUndergrowthQuality = buildUnlockedQualityRow(
         "ru_undergrowth_quality", "ID_RU_UNDERGROWTH_QUALITY", "ID_RU_UNDERGROWTH_QUALITY_HELP", undergrowthOpt);
 
-    // Ordered PC-first layout (AMD Anti-Lag 2 row is inserted only when detected on this system)
+    // Ordered PC-first layout (AMD Anti-Lag 2 / NVIDIA Reflex row is inserted only when detected on this system)
     fb::DataContainer* const desiredRows[] = {
         rowScreenRes,                                        // 1. Screen Resolution
         rowFullScreen,                                       // 2. Window Mode
         static_cast<fb::DataContainer*>(vsyncRef),           // 3. VSync
         static_cast<fb::DataContainer*>(fpsRef),             // 4. Limit FPS
-        static_cast<fb::DataContainer*>(antiLag2Ref),        // 5. AMD Anti-Lag 2 (optional, detected-only)
+        static_cast<fb::DataContainer*>(antiLag2Ref),        // 5a. AMD Anti-Lag 2 (optional, detected-only)
+        static_cast<fb::DataContainer*>(nvidiaReflexRef),    // 5b. NVIDIA Reflex (optional, detected-only)
         static_cast<fb::DataContainer*>(resScaleRef),        // 6. Resolution Scale
         rowGamma,                                            // 6. Gamma Correction
         static_cast<fb::DataContainer*>(presetRef),          // 7. Graphics Preset

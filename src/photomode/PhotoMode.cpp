@@ -68,6 +68,42 @@ constexpr size_t    kOffStateName               = 0x98ULL;        // State::m_na
 constexpr uintptr_t kGlobalLocalPlayerVehicle   = 0x141D89B58ULL; // ClientRaceVehicleEntity*
 constexpr uintptr_t kAddrWindowFocusFlag        = 0x1419FBB21ULL; // uint8 != 0 when focused
 
+// AllDrive world-entry intro widget (ClientUIEnterWorldServerListWidgetEntity in win32/levels/hp2/uienterworldserverlist)
+// and flow LetterBoxUpdater (ClientLetterBoxEntity singleton)
+constexpr uint32_t  kConceptMenu                 = 81u; // InputConceptIdentifiers::ConceptMenu
+constexpr uintptr_t kGlobalLetterBoxUpdater      = 0x141D8B898ULL;
+constexpr uintptr_t kVtableLetterBoxUpdater      = 0x141539290ULL;
+constexpr size_t    kOffLetterBoxCurHeight       = 0x88ULL;
+constexpr size_t    kOffLetterBoxTargetHeight    = 0x8CULL;
+
+constexpr uintptr_t kVtableEnterWorldCreator     = 0x14157B4C0ULL;
+constexpr uintptr_t kExpectedEnterWorldCreator0  = 0x1403CFB90ULL;
+constexpr uintptr_t kVtableSlotEnterWorldCreate  = 0x14157B4C8ULL; // vt[1] (+0x08)
+constexpr uintptr_t kAddrEnterWorldCreate        = 0x140919F10ULL;
+constexpr uintptr_t kAddrEnterWorldCreateEnd     = 0x140919FBFULL;
+constexpr uint8_t   kSigEnterWorldCreate[16]     = {
+    0x40, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7,
+    0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
+};
+
+constexpr uintptr_t kVtableEnterWorldEntity      = 0x14157B350ULL;
+constexpr uintptr_t kExpectedEnterWorldEntity0   = 0x14091BA70ULL;
+constexpr uintptr_t kVtableSlotEnterWorldDtor    = 0x14157B390ULL; // vt[8] (+0x40)
+constexpr uintptr_t kAddrEnterWorldDtor          = 0x140918490ULL;
+constexpr uintptr_t kAddrEnterWorldDtorEnd       = 0x1409184BFULL;
+constexpr uint8_t   kSigEnterWorldDtor[16]       = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+    0xEC, 0x20, 0x8B, 0xDA, 0x48, 0x8B, 0xF9, 0xE8,
+};
+
+constexpr uintptr_t kVtableSlotEnterWorldDeinit  = 0x14157B3D0ULL; // vt[16] (+0x80)
+constexpr uintptr_t kAddrEnterWorldDeinit        = 0x140378640ULL;
+constexpr uintptr_t kAddrEnterWorldDeinitEnd     = 0x14037877EULL;
+constexpr uint8_t   kSigEnterWorldDeinit[16]     = {
+    0x40, 0x53, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41,
+    0x55, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x50, 0x48,
+};
+
 // InputCache::getLevel (0x14028AB50..0x14028AB8A) — 32 gameplay callers
 constexpr uintptr_t kAddrInputCacheGetLevel     = 0x14028AB50ULL;
 constexpr uintptr_t kAddrInputCacheGetLevelEnd  = 0x14028AB8AULL;
@@ -165,6 +201,9 @@ constexpr int kTonemapCycle[4] = {-1, 1, 2, 0}; // Default, Filmic, Filmic Neutr
 
 using FnXInputGetState    = DWORD(WINAPI*)(DWORD dwUserIndex, RawXInputState* pState);
 using FnMainIsServerReady = bool(__fastcall*)(void* mainPtr);
+using FnEnterWorldCreate  = void*(__fastcall*)(void* creator, void* initInfo);
+using FnEnterWorldDeinit  = void(__fastcall*)(void* self);
+using FnEnterWorldDtor    = void*(__fastcall*)(void* self, uint32_t flags);
 
 // ============================================================================
 // Persistent Module State (Strictly Zero thread_local / Zero .tls Sections)
@@ -176,7 +215,15 @@ ru::NoDestruct<PhotoModeCamera>  g_camera;
 std::atomic<bool>             g_installed{false};
 std::atomic<bool>             g_xinputIatPatched{false};
 std::atomic<FnXInputGetState> g_origXInputGetState{nullptr};
+std::atomic<bool>               g_enterWorldVtableHooked{false};
+std::atomic<FnEnterWorldCreate> g_origEnterWorldCreate{nullptr};
+std::atomic<FnEnterWorldDeinit> g_origEnterWorldDeinit{nullptr};
+std::atomic<FnEnterWorldDtor>   g_origEnterWorldDtor{nullptr};
+std::atomic<bool>               g_enterWorldIntroActive{false};
 std::atomic<uint32_t>         g_activeHookCalls{0};
+
+SRWLOCK   g_enterWorldLock = SRWLOCK_INIT;
+uintptr_t g_enterWorldEntities[8]{};
 
 std::atomic<uint8_t>          g_state{static_cast<uint8_t>(State::Inactive)};
 std::atomic<bool>             g_pendingEnter{false};
@@ -391,13 +438,150 @@ void CopySafeAsciiName(const char* src, char (&dst)[64]) noexcept {
 }
 
 struct SessionSafetySnapshot {
-    bool inGame            = false;
-    bool serverReady       = false;
-    bool hasPlayerCar      = false;
-    bool drivingMenuOpen   = false;
-    bool inGarage          = false;
-    bool allDriveDrivingOk = true;
+    bool inGame                   = false;
+    bool serverReady              = false;
+    bool hasPlayerCar             = false;
+    bool drivingMenuOpen          = false;
+    bool inGarage                 = false;
+    bool enterWorldIntroActive    = false;
+    bool cinematicLetterBoxActive = false;
+    bool allDriveDrivingOk        = true;
 };
+
+void TrackEnterWorldEntity(uintptr_t entityAddr) noexcept {
+    if (entityAddr == 0ULL) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_enterWorldLock);
+    bool exists    = false;
+    size_t freeIdx = 8u;
+    for (size_t i = 0; i < 8u; ++i) {
+        if (g_enterWorldEntities[i] == entityAddr) {
+            exists = true;
+            break;
+        }
+        if (g_enterWorldEntities[i] == 0ULL && freeIdx == 8u) {
+            freeIdx = i;
+        }
+    }
+    if (!exists && freeIdx < 8u) {
+        g_enterWorldEntities[freeIdx] = entityAddr;
+    }
+    g_enterWorldIntroActive.store(true, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_enterWorldLock);
+}
+
+void UntrackEnterWorldEntity(uintptr_t entityAddr) noexcept {
+    if (entityAddr == 0ULL) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_enterWorldLock);
+    bool anyActive = false;
+    for (uintptr_t& slot : g_enterWorldEntities) {
+        if (slot == entityAddr) {
+            slot = 0ULL;
+        } else if (slot != 0ULL) {
+            anyActive = true;
+        }
+    }
+    g_enterWorldIntroActive.store(anyActive, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_enterWorldLock);
+}
+
+void ClearEnterWorldEntities() noexcept {
+    AcquireSRWLockExclusive(&g_enterWorldLock);
+    for (uintptr_t& slot : g_enterWorldEntities) {
+        slot = 0ULL;
+    }
+    g_enterWorldIntroActive.store(false, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_enterWorldLock);
+}
+
+bool IsEnterWorldVtableSeh(uintptr_t entityAddr) noexcept {
+    if (!IsValidUserPtr(entityAddr)) {
+        return false;
+    }
+    __try {
+        return *reinterpret_cast<const uintptr_t*>(entityAddr) == kVtableEnterWorldEntity;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool IsCinematicLetterBoxActiveSeh() noexcept {
+    __try {
+        const uintptr_t lb = *reinterpret_cast<const uintptr_t*>(kGlobalLetterBoxUpdater);
+        if (!IsValidUserPtr(lb) || *reinterpret_cast<const uintptr_t*>(lb) != kVtableLetterBoxUpdater) {
+            return false;
+        }
+        const float cur    = *reinterpret_cast<const float*>(lb + kOffLetterBoxCurHeight);
+        const float target = *reinterpret_cast<const float*>(lb + kOffLetterBoxTargetHeight);
+        return (std::isfinite(cur) && cur > 0.001f) || (std::isfinite(target) && target > 0.001f);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ReadMenuRootStateSeh(bool& outInGarage, bool& outDrivingMenuOpen) noexcept {
+    outInGarage        = false;
+    outDrivingMenuOpen = false;
+    __try {
+        const uintptr_t menuRoot = *reinterpret_cast<const uintptr_t*>(kGlobalMenuRootWidgetPtr);
+        if (IsValidUserPtr(menuRoot) && *reinterpret_cast<const uintptr_t*>(menuRoot) == kVtableMenuRootWidget) {
+            const uintptr_t menuData = *reinterpret_cast<const uintptr_t*>(menuRoot + kOffEntityData);
+            if (IsValidUserPtr(menuData)) {
+                const uint8_t isInGarage = *reinterpret_cast<const uint8_t*>(menuData + kOffMenuRootIsInGarage);
+                if (isInGarage != 0u) {
+                    outInGarage = true;
+                } else {
+                    outDrivingMenuOpen = true;
+                }
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outInGarage        = false;
+        outDrivingMenuOpen = false;
+        return false;
+    }
+}
+
+bool ShouldSuppressMenuConceptInIntro() noexcept {
+    const bool introEntityAlive = g_enterWorldIntroActive.load(std::memory_order_acquire);
+    const bool letterBoxActive  = IsCinematicLetterBoxActiveSeh();
+    if (!introEntityAlive && !letterBoxActive) {
+        return false;
+    }
+
+    bool inGame = false;
+    __try {
+        const uintptr_t mainAddr = *reinterpret_cast<const uintptr_t*>(kGlobalMainPtr);
+        if (IsValidUserPtr(mainAddr)) {
+            const uintptr_t clientAddr = *reinterpret_cast<const uintptr_t*>(mainAddr + kOffMainClient);
+            if (IsValidUserPtr(clientAddr)) {
+                inGame = (*reinterpret_cast<const int32_t*>(clientAddr + kOffClientState) == kClientStateIngame);
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        inGame = false;
+    }
+
+    if (!inGame) {
+        if (introEntityAlive) {
+            ClearEnterWorldEntities();
+        }
+        return false;
+    }
+
+    bool inGarage        = false;
+    bool drivingMenuOpen = false;
+    (void)ReadMenuRootStateSeh(inGarage, drivingMenuOpen);
+    if (inGarage || drivingMenuOpen) {
+        return false;
+    }
+
+    return introEntityAlive || letterBoxActive;
+}
 
 bool ReadSessionSafetySeh(SessionSafetySnapshot& out) noexcept {
     out = {};
@@ -424,17 +608,18 @@ bool ReadSessionSafetySeh(SessionSafetySnapshot& out) noexcept {
         const uintptr_t localCar = *reinterpret_cast<const uintptr_t*>(kGlobalLocalPlayerVehicle);
         out.hasPlayerCar = IsValidUserPtr(localCar);
 
-        const uintptr_t menuRoot = *reinterpret_cast<const uintptr_t*>(kGlobalMenuRootWidgetPtr);
-        if (IsValidUserPtr(menuRoot) && *reinterpret_cast<const uintptr_t*>(menuRoot) == kVtableMenuRootWidget) {
-            const uintptr_t menuData = *reinterpret_cast<const uintptr_t*>(menuRoot + kOffEntityData);
-            if (IsValidUserPtr(menuData)) {
-                const uint8_t isInGarage = *reinterpret_cast<const uint8_t*>(menuData + kOffMenuRootIsInGarage);
-                if (isInGarage != 0u) {
-                    out.inGarage = true;
-                } else {
-                    out.drivingMenuOpen = true;
-                }
+        (void)ReadMenuRootStateSeh(out.inGarage, out.drivingMenuOpen);
+
+        if (!out.inGame) {
+            if (g_enterWorldIntroActive.load(std::memory_order_acquire)) {
+                ClearEnterWorldEntities();
             }
+            out.enterWorldIntroActive    = false;
+            out.cinematicLetterBoxActive = false;
+        } else {
+            out.enterWorldIntroActive = g_enterWorldIntroActive.load(std::memory_order_acquire);
+            out.cinematicLetterBoxActive =
+                (!out.inGarage && !out.drivingMenuOpen) && IsCinematicLetterBoxActiveSeh();
         }
 
         // Default true when OnlineManager / AllDriveSM is null so offline/early states never false-fail.
@@ -507,7 +692,9 @@ bool CanEnterPhotoMode() noexcept {
         return false;
     }
     if (!snap.inGame || !snap.serverReady || !snap.hasPlayerCar ||
-        snap.inGarage || snap.drivingMenuOpen || !snap.allDriveDrivingOk) {
+        snap.inGarage || snap.drivingMenuOpen ||
+        snap.enterWorldIntroActive || snap.cinematicLetterBoxActive ||
+        !snap.allDriveDrivingOk) {
         return false;
     }
     return true;
@@ -519,7 +706,9 @@ bool IsSessionStillSafeWhileActive() noexcept {
         return false;
     }
     return snap.inGame && snap.serverReady && snap.hasPlayerCar &&
-           !snap.inGarage && !snap.drivingMenuOpen && snap.allDriveDrivingOk;
+           !snap.inGarage && !snap.drivingMenuOpen &&
+           !snap.enterWorldIntroActive && !snap.cinematicLetterBoxActive &&
+           snap.allDriveDrivingOk;
 }
 
 float ResolveConfiguredCaptureScale() noexcept {
@@ -1683,10 +1872,127 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
     return res;
 }
 
+void* __fastcall Hooked_EnterWorldCreate(void* creator, void* initInfo) {
+    ScopedActiveHookCall callGuard;
+    const FnEnterWorldCreate orig = g_origEnterWorldCreate.load(std::memory_order_acquire);
+    void* created                 = orig ? orig(creator, initInfo) : nullptr;
+    const auto entityAddr         = reinterpret_cast<uintptr_t>(created);
+    if (entityAddr != 0ULL && IsEnterWorldVtableSeh(entityAddr)) {
+        TrackEnterWorldEntity(entityAddr);
+    }
+    return created;
+}
+
+void __fastcall Hooked_EnterWorldDeinit(void* self) {
+    ScopedActiveHookCall callGuard;
+    UntrackEnterWorldEntity(reinterpret_cast<uintptr_t>(self));
+    if (const FnEnterWorldDeinit orig = g_origEnterWorldDeinit.load(std::memory_order_acquire)) {
+        orig(self);
+    }
+}
+
+void* __fastcall Hooked_EnterWorldDtor(void* self, uint32_t flags) {
+    ScopedActiveHookCall callGuard;
+    UntrackEnterWorldEntity(reinterpret_cast<uintptr_t>(self));
+    if (const FnEnterWorldDtor orig = g_origEnterWorldDtor.load(std::memory_order_acquire)) {
+        return orig(self, flags);
+    }
+    return self;
+}
+
+bool InstallEnterWorldIntroHooks() noexcept {
+    auto verifyTarget = [](uintptr_t slotAddr,
+                           uintptr_t expectedTarget,
+                           uintptr_t fnBegin,
+                           uintptr_t fnEnd,
+                           const uint8_t (&sig)[16]) -> bool {
+        if (!ru::mem::IsMemoryReadable(slotAddr, sizeof(uintptr_t)) ||
+            !VerifyPdataBounds(fnBegin, fnEnd) ||
+            !ru::mem::IsMemoryReadable(fnBegin, sizeof(sig)) ||
+            std::memcmp(reinterpret_cast<const void*>(fnBegin), sig, sizeof(sig)) != 0) {
+            return false;
+        }
+        return *reinterpret_cast<const uintptr_t*>(slotAddr) == expectedTarget;
+    };
+
+    if (!ru::mem::IsMemoryReadable(kVtableEnterWorldCreator, sizeof(uintptr_t) * 2u) ||
+        !ru::mem::IsMemoryReadable(kVtableEnterWorldEntity, sizeof(uintptr_t) * 17u) ||
+        *reinterpret_cast<const uintptr_t*>(kVtableEnterWorldCreator) != kExpectedEnterWorldCreator0 ||
+        *reinterpret_cast<const uintptr_t*>(kVtableEnterWorldEntity) != kExpectedEnterWorldEntity0 ||
+        !verifyTarget(
+            kVtableSlotEnterWorldCreate,
+            kAddrEnterWorldCreate,
+            kAddrEnterWorldCreate,
+            kAddrEnterWorldCreateEnd,
+            kSigEnterWorldCreate) ||
+        !verifyTarget(
+            kVtableSlotEnterWorldDtor,
+            kAddrEnterWorldDtor,
+            kAddrEnterWorldDtor,
+            kAddrEnterWorldDtorEnd,
+            kSigEnterWorldDtor) ||
+        !verifyTarget(
+            kVtableSlotEnterWorldDeinit,
+            kAddrEnterWorldDeinit,
+            kAddrEnterWorldDeinit,
+            kAddrEnterWorldDeinitEnd,
+            kSigEnterWorldDeinit)) {
+        ru::log::Warn("PhotoMode: EnterWorld widget vtable/.pdata signature mismatch; intro Pause guard inactive.");
+        return false;
+    }
+
+    g_origEnterWorldCreate.store(reinterpret_cast<FnEnterWorldCreate>(kAddrEnterWorldCreate), std::memory_order_release);
+    g_origEnterWorldDeinit.store(reinterpret_cast<FnEnterWorldDeinit>(kAddrEnterWorldDeinit), std::memory_order_release);
+    g_origEnterWorldDtor.store(reinterpret_cast<FnEnterWorldDtor>(kAddrEnterWorldDtor), std::memory_order_release);
+
+    void* origCreate = nullptr;
+    void* origDeinit = nullptr;
+    void* origDtor   = nullptr;
+    if (!ru::mem::PatchVtableSlot(
+            kVtableSlotEnterWorldCreate,
+            reinterpret_cast<void*>(&Hooked_EnterWorldCreate),
+            &origCreate) ||
+        !ru::mem::PatchVtableSlot(
+            kVtableSlotEnterWorldDeinit,
+            reinterpret_cast<void*>(&Hooked_EnterWorldDeinit),
+            &origDeinit) ||
+        !ru::mem::PatchVtableSlot(
+            kVtableSlotEnterWorldDtor,
+            reinterpret_cast<void*>(&Hooked_EnterWorldDtor),
+            &origDtor)) {
+        (void)ru::mem::PatchVtableSlot(
+            kVtableSlotEnterWorldCreate,
+            reinterpret_cast<void*>(kAddrEnterWorldCreate),
+            nullptr);
+        (void)ru::mem::PatchVtableSlot(
+            kVtableSlotEnterWorldDeinit,
+            reinterpret_cast<void*>(kAddrEnterWorldDeinit),
+            nullptr);
+        (void)ru::mem::PatchVtableSlot(
+            kVtableSlotEnterWorldDtor,
+            reinterpret_cast<void*>(kAddrEnterWorldDtor),
+            nullptr);
+        g_origEnterWorldCreate.store(nullptr, std::memory_order_release);
+        g_origEnterWorldDeinit.store(nullptr, std::memory_order_release);
+        g_origEnterWorldDtor.store(nullptr, std::memory_order_release);
+        ru::log::Warn("PhotoMode: failed to patch EnterWorld widget vtable slots; intro Pause guard inactive.");
+        return false;
+    }
+
+    if (origCreate) g_origEnterWorldCreate.store(reinterpret_cast<FnEnterWorldCreate>(origCreate), std::memory_order_release);
+    if (origDeinit) g_origEnterWorldDeinit.store(reinterpret_cast<FnEnterWorldDeinit>(origDeinit), std::memory_order_release);
+    if (origDtor) g_origEnterWorldDtor.store(reinterpret_cast<FnEnterWorldDtor>(origDtor), std::memory_order_release);
+    g_enterWorldVtableHooked.store(true, std::memory_order_release);
+    return true;
+}
+
 float __fastcall Hooked_InputCacheGetLevel(void* self, uint32_t conceptId, bool someFlag) {
     ScopedActiveHookCall callGuard;
 
     if (IsPhotoModeActive() || g_releaseLatchActive.load(std::memory_order_acquire)) {
+        return 0.0f;
+    }
+    if (conceptId == kConceptMenu && ShouldSuppressMenuConceptInIntro()) {
         return 0.0f;
     }
 
@@ -2293,7 +2599,10 @@ void InstallPhotoMode() noexcept {
         ru::log::Warn("PhotoMode: XInputGetState thunk signature mismatch at 0x140D0BFDC; controller shortcut unavailable.");
     }
 
-    // 5. Wire keyboard routing and camera override callback
+    // 5. Track ClientUIEnterWorldServerListWidgetEntity (AllDrive world-entry intro) to block Pause & Photo Mode cleanly
+    (void)InstallEnterWorldIntroHooks();
+
+    // 6. Wire keyboard routing and camera override callback
     ru::display::SetKeyboardFilterCallback(&PhotoModeKeyboardFilter);
     ru::interp::SetPhotoModeCameraCallback(&OnCameraPostFrameUpdate);
 
@@ -2331,6 +2640,20 @@ void ShutdownPhotoMode() noexcept {
         }
     }
 
+    // Restore EnterWorld widget vtable slots (before draining g_activeHookCalls)
+    if (g_enterWorldVtableHooked.exchange(false, std::memory_order_acq_rel)) {
+        if (const FnEnterWorldCreate origCreate = g_origEnterWorldCreate.load(std::memory_order_acquire)) {
+            (void)ru::mem::PatchVtableSlot(kVtableSlotEnterWorldCreate, reinterpret_cast<void*>(origCreate), nullptr);
+        }
+        if (const FnEnterWorldDeinit origDeinit = g_origEnterWorldDeinit.load(std::memory_order_acquire)) {
+            (void)ru::mem::PatchVtableSlot(kVtableSlotEnterWorldDeinit, reinterpret_cast<void*>(origDeinit), nullptr);
+        }
+        if (const FnEnterWorldDtor origDtor = g_origEnterWorldDtor.load(std::memory_order_acquire)) {
+            (void)ru::mem::PatchVtableSlot(kVtableSlotEnterWorldDtor, reinterpret_cast<void*>(origDtor), nullptr);
+        }
+    }
+    ClearEnterWorldEntities();
+
     // Two-phase disable -> drain -> reset for SafetyHookInline on InputCache::getLevel
     if (*g_inputCacheGetLevelHook) {
         (void)g_inputCacheGetLevelHook->disable();
@@ -2347,6 +2670,9 @@ void ShutdownPhotoMode() noexcept {
 
     if (allDrained) {
         g_origXInputGetState.store(nullptr, std::memory_order_release);
+        g_origEnterWorldCreate.store(nullptr, std::memory_order_release);
+        g_origEnterWorldDeinit.store(nullptr, std::memory_order_release);
+        g_origEnterWorldDtor.store(nullptr, std::memory_order_release);
     } else {
         ru::log::Warn("PhotoMode: %u hook call(s) still active at shutdown; retaining XInput fallback pointer.",
                       g_activeHookCalls.load(std::memory_order_acquire));

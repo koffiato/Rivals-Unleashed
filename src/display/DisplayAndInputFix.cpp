@@ -5,6 +5,7 @@
 
 #include "display/DisplayAndInputFix.h"
 #include "display/AntiLag2.h"
+#include "display/NvidiaReflex.h"
 
 #include "core/Config.h"
 #include "core/EngineSettings.h"
@@ -1663,7 +1664,8 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
                 std::memory_order_release);
 
             ConfigureDxgiMaxFrameLatency(pDevice);
-            if (TryInitAntiLag2()) {
+            const bool lowLatencyReady = TryInitAntiLag2(pDevice) || TryInitNvidiaReflex(pDevice);
+            if (lowLatencyReady) {
                 ru::engine::ForceRefreshEngineSettings(localDesc.OutputWindow);
             }
 

@@ -11,6 +11,7 @@
 #include "audio/GinsuAudioFix.h"
 #include "audio/HeadphoneBinauralFix.h"
 #include "display/AntiLag2.h"
+#include "display/NvidiaReflex.h"
 #include "display/ArOverlayFix.h"
 #include "display/DiaphragmDof.h"
 #include "display/DisplayAndInputFix.h"
@@ -266,6 +267,12 @@ constexpr SubsystemDesc kSubsystems[] = {
         []() { display::ShutdownDisplayAndInputHooks(true); },
     },
     {
+        "NvidiaReflex",
+        nullptr,
+        nullptr,
+        []() { display::ShutdownNvidiaReflex(true); },
+    },
+    {
         "AntiLag2",
         nullptr,
         [](const Config&) { display::InstallAntiLag2Hooks(); },
@@ -312,11 +319,12 @@ void InitializeAllSubsystems() {
 
     const Config& cfg = Config::Get();
     log::Info(
-        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, WinMode=%d, FlipModel=%d, AA=%d, ResScale=%d, ImpulseTriggers=%d, MuteKbRumble=%d, Deadzone=%d%%, SkipPopups=%d, BlazeRedirector=%s, SkipIntro=%d, SPPause=%d, DiscordRP=%d, Watchdog=%d",
+        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, Reflex=%d, WinMode=%d, FlipModel=%d, AA=%d, ResScale=%d, ImpulseTriggers=%d, MuteKbRumble=%d, Deadzone=%d%%, SkipPopups=%d, BlazeRedirector=%s, SkipIntro=%d, SPPause=%d, DiscordRP=%d, Watchdog=%d",
         GetBuildTargetName(),
         cfg.maxFps,
         cfg.vsync,
         cfg.antiLag2 ? 1 : 0,
+        static_cast<int>(cfg.nvidiaReflex),
         static_cast<int>(cfg.windowMode),
         cfg.useFlipModel ? 1 : 0,
         static_cast<int>(cfg.antiAliasing),

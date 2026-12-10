@@ -45,24 +45,44 @@ void __fastcall hkAnimatedDriverOnFrameInterpolationUpdate(
 void ApplyAnimatedDriverPatches() {
     // Verified vtable slots & updater registration bytes for ClientAnimatedDriverComponent
     // (.pdata: 0x14087BBD0..0x14087BCE3 ctor, 0x14087C3B0..0x14087C452 updater check).
-    constexpr uintptr_t kAddrDriverSlotReqFI  = 0x14154E4B8ULL;
-    constexpr uintptr_t kAddrDriverSlotOnFI   = 0x14154E540ULL;
-    constexpr uintptr_t kAddrRegPostSimPass   = 0x14087BC3AULL;
-    constexpr uintptr_t kAddrRegPostFramePass = 0x14087BC91ULL;
-    constexpr uintptr_t kAddrChkPreAnimPass   = 0x14087C3E8ULL;
-    constexpr uintptr_t kAddrChkPostAnimPass  = 0x14087C429ULL;
+    constexpr uintptr_t kAddrDriverSlotReqFI        = 0x14154E4B8ULL;
+    constexpr uintptr_t kAddrDriverSlotOnFI         = 0x14154E540ULL;
+    constexpr uintptr_t kAddrRegPostSimPass         = 0x14087BC3AULL;
+    constexpr uintptr_t kAddrRegPostFramePass       = 0x14087BC91ULL;
+    constexpr uintptr_t kAddrChkPreAnimPass         = 0x14087C3E8ULL;
+    constexpr uintptr_t kAddrChkPostAnimPass        = 0x14087C429ULL;
+    constexpr uintptr_t kAddrDriverPostFrameStart   = 0x14086C9D0ULL;
+    constexpr uintptr_t kAddrDriverPostFrameEnd     = 0x14086CA8AULL;
+    constexpr uintptr_t kAddrDriverPostPhysStart    = 0x14086CA90ULL;
+    constexpr uintptr_t kAddrDriverPostPhysEnd      = 0x14086CB99ULL;
+    constexpr uintptr_t kAddrDriverPostFrameCheck   = 0x14086CA5EULL;
+    constexpr uintptr_t kAddrDriverPostFrameSpawnCall = 0x14086CA6BULL;
 
     static constexpr uint8_t kSigRegPostSim[8]   = { 0x44, 0x8D, 0x42, 0x01, 0x48, 0x8B, 0xC8, 0xE8 };
     static constexpr uint8_t kSigRegPostFrame[8] = { 0x44, 0x8D, 0x42, 0x02, 0x48, 0x8B, 0xC8, 0xE8 };
     static constexpr uint8_t kSigChkPreAnim[8]   = { 0x83, 0xF8, 0x01, 0x75, 0x3C, 0x48, 0x83, 0xBB };
     static constexpr uint8_t kSigChkPostAnim[8]  = { 0x83, 0xF8, 0x02, 0x75, 0x08, 0x48, 0x8B, 0xCB };
+    static constexpr uint8_t kSigPostFrameSpawn[28] = {
+        0x48, 0x83, 0xBB, 0x30, 0x02, 0x00, 0x00, 0x00,
+        0x74, 0x12,
+        0x48, 0x8B, 0xCB,
+        0xE8, 0xB0, 0xBA, 0xFF, 0xFF,
+        0x33, 0xD2,
+        0x48, 0x8B, 0xCB,
+        0xE8, 0x66, 0x20, 0xB4, 0xFF,
+    };
+    static constexpr uint8_t kExpectedPostFrameSpawnCall[5] = { 0xE8, 0xB0, 0xBA, 0xFF, 0xFF };
+    static constexpr uint8_t kNop5[5]                       = { 0x90, 0x90, 0x90, 0x90, 0x90 };
 
     if (!ru::hooks::VerifyFunctionPdata(0x14087BBD0ULL, 0x14087BCE3ULL, "DriverAndAero::DriverCtor", true) ||
         !ru::hooks::VerifyFunctionPdata(0x14087C3B0ULL, 0x14087C452ULL, "DriverAndAero::DriverUpdater", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrDriverPostFrameStart, kAddrDriverPostFrameEnd, "DriverAndAero::DriverPostFrame", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrDriverPostPhysStart, kAddrDriverPostPhysEnd, "DriverAndAero::DriverPostPhys", true) ||
         !ru::hooks::VerifyPrologueBytes(0x14087BC37ULL, kSigRegPostSim, sizeof(kSigRegPostSim), "DriverCtor::postSim") ||
         !ru::hooks::VerifyPrologueBytes(0x14087BC8EULL, kSigRegPostFrame, sizeof(kSigRegPostFrame), "DriverCtor::postFrame") ||
         !ru::hooks::VerifyPrologueBytes(0x14087C3E6ULL, kSigChkPreAnim, sizeof(kSigChkPreAnim), "DriverUpdater::preAnim") ||
-        !ru::hooks::VerifyPrologueBytes(0x14087C427ULL, kSigChkPostAnim, sizeof(kSigChkPostAnim), "DriverUpdater::postAnim")) {
+        !ru::hooks::VerifyPrologueBytes(0x14087C427ULL, kSigChkPostAnim, sizeof(kSigChkPostAnim), "DriverUpdater::postAnim") ||
+        !ru::hooks::VerifyPrologueBytes(kAddrDriverPostFrameCheck, kSigPostFrameSpawn, sizeof(kSigPostFrameSpawn), "DriverPostFrame::spawnCall")) {
         ru::log::Warn("DriverAndAero: driver animation .pdata or signature verification failed; skipping.");
         return;
     }
@@ -113,13 +133,20 @@ void ApplyAnimatedDriverPatches() {
             &kExpectedPostFrame,
             &kPatchedPostAnim,
             1,
-            "ClientAnimatedDriverGameStateInterfaceComponentUpdater::checkPostAnimation")) {
+            "ClientAnimatedDriverGameStateInterfaceComponentUpdater::checkPostAnimation") ||
+        !tx.AddBytePatchVerified(
+            kAddrDriverPostFrameSpawnCall,
+            kExpectedPostFrameSpawnCall,
+            kNop5,
+            sizeof(kNop5),
+            "ClientAnimatedDriverComponent::postFrameUpdate(deferSpawnToPostPhysicsSync)")) {
         ru::log::Warn("DriverAndAero: failed to patch driver animation passes; rolled back.");
         return;
     }
     tx.Commit();
 
-    ru::log::Info("DriverAndAero: applied ClientAnimatedDriverComponent PreAnimation/PostAnimation fixes.");
+    ru::log::Info(
+        "DriverAndAero: applied ClientAnimatedDriverComponent PreAnimation/PostAnimation & deferred-spawn fixes.");
 }
 
 // ============================================================================

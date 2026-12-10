@@ -148,8 +148,11 @@ namespace {
 // Hooked Targets, Vtable Verification & Prologues (SettingsMenuMod-only)
 // ============================================================================
 
-constexpr uintptr_t kAddrUpdateMasterPatchParams    = 0x14075C560ULL; // .pdata 0x14075C560..0x14075C5A6
-constexpr uintptr_t kAddrSpeakerCountToDacMode      = 0x141A464B8ULL; // uint32_t[9]: SpeakerCount -> Dac mode
+constexpr uintptr_t kAddrUpdateMasterPatchParams        = 0x14075C560ULL; // .pdata 0x14075C560..0x14075C5A6
+constexpr uintptr_t kAddrMasterPatchSpeakerChunkBegin   = 0x14075C5BAULL; // .pdata 0x14075C5BA..0x14075C65F
+constexpr uintptr_t kAddrMasterPatchSpeakerChunkEnd     = 0x14075C65FULL;
+constexpr uintptr_t kAddrMasterPatchSpeakerHook         = 0x14075C654ULL; // mov rcx, rbx; call [rax+0x18]; movaps xmm6, [rsp+0x30]
+constexpr uintptr_t kAddrSpeakerCountToDacMode          = 0x141A464B8ULL; // uint32_t[9]: SpeakerCount -> Dac mode
 constexpr uintptr_t kAddrSoundMasterPatchReady      = 0x141D85E89ULL; // uint8_t
 constexpr uintptr_t kAddrSupportedDacModes          = 0x141DF2330ULL; // uint32_t[6]
 constexpr uintptr_t kAddrSupportedDacModeCount      = 0x141DF2348ULL; // uint8_t
@@ -280,6 +283,11 @@ constexpr uint8_t kPrologUpdateMasterPatchParams[16] = {
     0x48, 0x83, 0xEC, 0x48, 0x48, 0x8B, 0x05, 0x9D,
     0xC9, 0x59, 0x01, 0x0F, 0x29, 0x7C, 0x24, 0x20,
 };
+constexpr uint8_t kExpectedMasterPatchSpeakerBytes[11] = {
+    0x48, 0x8B, 0xCB,       // mov rcx, rbx
+    0xFF, 0x50, 0x18,       // call qword ptr [rax + 0x18]
+    0x0F, 0x28, 0x74, 0x24, 0x30, // movaps xmm6, [rsp + 0x30]
+};
 constexpr uint8_t kPrologRaceTextFieldDraw[16] = {
     0x40, 0x53, 0x56, 0x57, 0x48, 0x81, 0xEC, 0x90,
     0x00, 0x00, 0x00, 0x48, 0x8B, 0x05, 0x4E, 0x56,
@@ -362,6 +370,8 @@ ru::NoDestruct<SafetyHookInline> g_profileOptionResCtorHook{};
 ru::NoDestruct<SafetyHookInline> g_profileOptionResOnEventHook{};
 ru::NoDestruct<SafetyHookInline> g_profileOptionEnumSyncOutHook{};
 ru::NoDestruct<SafetyHookInline> g_updateMasterPatchHook{};
+ru::NoDestruct<SafetyHookMid>    g_masterPatchSpeakerHook{};
+std::atomic<bool>                g_masterPatchSpeakerHookActive{false};
 ru::NoDestruct<SafetyHookInline> g_raceTextFieldDrawHook{};
 ru::NoDestruct<SafetyHookInline> g_kbGetRowCountHook{};
 ru::NoDestruct<SafetyHookInline> g_kbGetRowLabelSidHook{};
@@ -791,6 +801,7 @@ struct StagedDisplayState {
     int maxFps = -1;
     int fpsIndex = 0;
     bool antiLag2 = true;
+    ReflexMode nvidiaReflex = ReflexMode::On;
     int resolutionScale = 100;
     AntiAliasingMode antiAliasing = AntiAliasingMode::SMAA;
     int aaIndex = 2;
@@ -993,6 +1004,10 @@ bool TryFindCustomSelectorKindSeh(const void* ifaceEntity, CustomSelectorKind& o
     }
     if (std::strcmp(sid, "ID_RU_ANTILAG2") == 0) {
         outKind = CustomSelectorKind::AntiLag2;
+        return true;
+    }
+    if (std::strcmp(sid, "ID_RU_NVIDIA_REFLEX") == 0) {
+        outKind = CustomSelectorKind::NvidiaReflex;
         return true;
     }
     if (std::strcmp(sid, "ID_RU_ANTIALIASING") == 0) {
@@ -1558,6 +1573,7 @@ void RefreshAllDisplayCustomWidgets() noexcept {
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::VSync);
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::LimitFps);
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::AntiLag2);
+    RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::NvidiaReflex);
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::GraphicsPreset);
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::AntiAliasing);
 
@@ -1587,6 +1603,7 @@ void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApp
     cfg.vsync = targetVsync;
     cfg.maxFps = state.maxFps;
     cfg.antiLag2 = state.antiLag2;
+    cfg.nvidiaReflex = state.nvidiaReflex;
     cfg.resolutionScale = ClampResolutionScaleStep(state.resolutionScale);
     cfg.antiAliasing = state.antiAliasing;
     cfg.hbaoFull = state.hbaoFull;
@@ -1645,6 +1662,10 @@ int GetCustomSelectorIndexAndCount(CustomSelectorKind kind, int& outCount) noexc
     case CustomSelectorKind::AntiLag2:
         outCount = 2;
         curIdx = g_stagedDisplay.antiLag2 ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
+        break;
+    case CustomSelectorKind::NvidiaReflex:
+        outCount = 3;
+        curIdx = std::clamp(static_cast<int>(g_stagedDisplay.nvidiaReflex), 0, 2); // 0=Off, 1=On, 2=On+Boost
         break;
     case CustomSelectorKind::AntiAliasing:
         outCount = static_cast<int>(g_aaChoiceCount);
@@ -1743,6 +1764,12 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         g_stagedDisplay.antiLag2 = (nxt == 0);
         break;
     }
+    case CustomSelectorKind::NvidiaReflex: {
+        const int cur = std::clamp(static_cast<int>(g_stagedDisplay.nvidiaReflex), 0, 2);
+        const int nxt = std::clamp(cur + delta, 0, 2);
+        g_stagedDisplay.nvidiaReflex = static_cast<ReflexMode>(nxt);
+        break;
+    }
     case CustomSelectorKind::AntiAliasing: {
         if (g_aaChoiceCount > 0) {
             const int maxIdx = static_cast<int>(g_aaChoiceCount) - 1;
@@ -1781,6 +1808,17 @@ const char* FormatCustomSelectorValue(CustomSelectorKind kind) noexcept {
             outBuf,
             kBufCap);
         return outBuf;
+
+    case CustomSelectorKind::NvidiaReflex: {
+        const char* sid = "ID_MENU_CONTENT_SETTINGS_ON";
+        if (idx == 0) {
+            sid = "ID_MENU_CONTENT_SETTINGS_OFF";
+        } else if (idx == 2) {
+            sid = "ID_RU_REFLEX_ON_BOOST";
+        }
+        LocalizeSidToBuffer(sid, outBuf, kBufCap);
+        return outBuf;
+    }
 
     case CustomSelectorKind::WindowMode: {
         const char* sid = "ID_RU_WM_BORDERLESS";
@@ -1904,10 +1942,21 @@ bool __fastcall Hooked_ProfileOptionsSaveSettings(void* mgr) {
     return ok;
 }
 
+void OnMasterPatchSetSpeakerCount(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
+    if (static_cast<uint32_t>(ctx.rdx) == kParam_MasterPatchSpeakerCount) {
+        ctx.xmm2.f32[0] = ResolveSpeakerCountFloatForMode(Config::Get().speakers);
+    }
+}
+
 void __fastcall Hooked_UpdateMasterPatchParams(float paramXmm0) {
     ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     g_updateMasterPatchHook->call<void>(paramXmm0);
-    ApplyAudioSettingsLive();
+    if (g_masterPatchSpeakerHookActive.load(std::memory_order_acquire)) {
+        ApplyMasterVolumeLiveSeh(Config::Get().masterVolume);
+    } else {
+        ApplyAudioSettingsLive();
+    }
 }
 
 const char* __fastcall Hooked_SelectorListGetValue(void* self) {
@@ -2447,6 +2496,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             g_stagedDisplay.vsyncOn = defaultVsync;
             g_stagedDisplay.configVsync = shipped.vsync;
             g_stagedDisplay.antiLag2 = shipped.antiLag2;
+            g_stagedDisplay.nvidiaReflex = shipped.nvidiaReflex;
             g_stagedDisplay.resolutionScale = defaultScale;
             g_stagedDisplay.hbaoFull = shipped.hbaoFull;
             RebuildDisplayChoiceTablesLocked(shipped.maxFps, shipped.antiAliasing, refreshHz);
@@ -2842,6 +2892,7 @@ void SyncStagedStateFromLiveConfig() noexcept {
     g_stagedDisplay.vsyncOn = liveVsync;
     g_stagedDisplay.configVsync = cfg.vsync;
     g_stagedDisplay.antiLag2 = cfg.antiLag2;
+    g_stagedDisplay.nvidiaReflex = cfg.nvidiaReflex;
     g_stagedDisplay.resolutionScale = clampedScale;
     g_stagedDisplay.hbaoFull = cfg.hbaoFull;
     RebuildDisplayChoiceTablesLocked(cfg.maxFps, cfg.antiAliasing, refreshHz);
@@ -2954,6 +3005,34 @@ void InstallSettingsMenuMod() {
     hooked += TryInstallInlineHook(
         kAddrUpdateMasterPatchParams, &Hooked_UpdateMasterPatchParams, g_updateMasterPatchHook,
         "RaceAudio::updateMasterPatchParams", kPrologUpdateMasterPatchParams) ? 1 : 0;
+
+    bool speakerMidOk = false;
+    {
+        DWORD64 imageBase = 0;
+        const PRUNTIME_FUNCTION rf =
+            RtlLookupFunctionEntry(static_cast<DWORD64>(kAddrMasterPatchSpeakerHook), &imageBase, nullptr);
+        if (rf &&
+            (static_cast<uintptr_t>(imageBase) + rf->BeginAddress) == kAddrMasterPatchSpeakerChunkBegin &&
+            (static_cast<uintptr_t>(imageBase) + rf->EndAddress) == kAddrMasterPatchSpeakerChunkEnd) {
+            ru::hooks::HookTransaction tx;
+            tx.SetDrainCounter(&g_activeHookCalls, 200);
+            if (tx.AddMidVerified(
+                    g_masterPatchSpeakerHook,
+                    kAddrMasterPatchSpeakerHook,
+                    kExpectedMasterPatchSpeakerBytes,
+                    sizeof(kExpectedMasterPatchSpeakerBytes),
+                    &OnMasterPatchSetSpeakerCount,
+                    "RaceAudio::updateMasterPatchParams(SpeakerCount)")) {
+                tx.Commit();
+                speakerMidOk = true;
+            }
+        }
+    }
+    g_masterPatchSpeakerHookActive.store(speakerMidOk, std::memory_order_release);
+    if (!speakerMidOk) {
+        log::Warn("SettingsMenuMod: RaceAudio::updateMasterPatchParams(SpeakerCount) mid-hook inactive; keeping post-call fallback.");
+    }
+
     hooked += TryInstallInlineHook(
         kAddrRaceTextFieldDraw, &Hooked_RaceTextFieldDraw, g_raceTextFieldDrawHook,
         "RaceUIElementTextField::vt24_draw", kPrologRaceTextFieldDraw,
@@ -3009,7 +3088,15 @@ void ShutdownSettingsMenuMod() {
         }
     }
 
+    g_masterPatchSpeakerHookActive.store(false, std::memory_order_release);
+    if (g_masterPatchSpeakerHook && *g_masterPatchSpeakerHook) {
+        g_masterPatchSpeakerHook->disable();
+    }
+
     if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+        if (g_masterPatchSpeakerHook && *g_masterPatchSpeakerHook) {
+            g_masterPatchSpeakerHook->reset();
+        }
         for (auto* hook : kHooks) {
             if (hook && **hook) {
                 (*hook)->reset();

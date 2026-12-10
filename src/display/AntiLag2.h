@@ -1,14 +1,36 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+struct IUnknown;
+
+namespace ru {
+struct Config;
+}
+
 namespace ru::display {
 
-// Installs the Client::update pre-input hook used to pace frames via AMD Anti-Lag 2 DX11.
+// Installs the Client::update pre-input hook used to pace frames via AMD Anti-Lag 2 or NVIDIA Reflex DX11.
 void InstallAntiLag2Hooks();
 
-// Probes amdxx64.dll for AMD Radeon Anti-Lag 2 DX11 support (safe to call after D3D11 device/swapchain creation).
-// Returns true if Anti-Lag 2 DX11 is available and initialized on this system.
-bool TryInitAntiLag2() noexcept;
+// Returns true once the Client::update pre-input latency hook has been armed.
+bool IsLowLatencyHookArmed() noexcept;
+
+// Queries PCI vendor/device IDs and sanitized adapter description from a D3D11/DXGI device under SEH.
+bool QueryDxgiAdapterInfoSeh(
+    IUnknown* pDevice,
+    unsigned int& outVendorId,
+    unsigned int& outDeviceId,
+    char (&outDesc)[128]) noexcept;
+
+// Resolves a driver-side target FPS limit from Config::maxFps (0 = unlimited, negative = active display Hz).
+unsigned int ResolveDriverTargetFps(const Config& cfg) noexcept;
+
+// Probes the active D3D11 device's DXGI adapter and amdxx64.dll for AMD Radeon Anti-Lag 2 DX11
+// support (safe to call after D3D11 device/swapchain creation).
+// Strictly rejects non-AMD DX11 adapters (e.g., hybrid AMD iGPU + NVIDIA RTX systems where amdxx64.dll
+// may still be loaded in-process during DXGI enumeration).
+// Returns true if Anti-Lag 2 DX11 is available and initialized for the active AMD adapter.
+bool TryInitAntiLag2(IUnknown* pDevice = nullptr) noexcept;
 
 // Returns true once AMD Radeon Anti-Lag 2 DX11 has been detected and initialized.
 bool IsAntiLag2Available() noexcept;

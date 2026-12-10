@@ -186,6 +186,23 @@ bool TryParseAudioSpeakers(std::string_view raw, AudioSpeakersMode& outMode) {
     return false;
 }
 
+bool TryParseReflexMode(std::string_view raw, ReflexMode& outMode) {
+    const std::string tok = NormalizeToken(raw);
+    if (tok == "off" || tok == "false" || tok == "0" || tok == "no" || tok == "disabled") {
+        outMode = ReflexMode::Off;
+        return true;
+    }
+    if (tok == "on" || tok == "true" || tok == "1" || tok == "yes" || tok == "enabled") {
+        outMode = ReflexMode::On;
+        return true;
+    }
+    if (tok == "boost" || tok == "on+boost" || tok == "onboost" || tok == "2") {
+        outMode = ReflexMode::Boost;
+        return true;
+    }
+    return false;
+}
+
 int ParseMasterVolume(std::string_view raw, int fallback) {
     std::string v = Unquote(raw);
     if (!v.empty() && v.back() == '%') {
@@ -437,6 +454,15 @@ const char* FormatBoolValue(bool v) noexcept {
     return v ? "true" : "false";
 }
 
+const char* FormatReflexModeValue(ReflexMode mode) noexcept {
+    switch (mode) {
+        case ReflexMode::Off:   return "Off";
+        case ReflexMode::Boost: return "Boost";
+        case ReflexMode::On:
+        default:                return "On";
+    }
+}
+
 std::filesystem::path ResolveDefaultIniPath() {
     wchar_t buf[MAX_PATH * 4]{};
     const DWORD len = GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
@@ -647,6 +673,13 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.antiLag2 = ParseBool(val, loaded.antiLag2);
                 continue;
             }
+            if (key == "nvidiareflex" || key == "reflex" || key == "enablereflex") {
+                ReflexMode parsedReflex = loaded.nvidiaReflex;
+                if (TryParseReflexMode(val, parsedReflex)) {
+                    loaded.nvidiaReflex = parsedReflex;
+                }
+                continue;
+            }
         }
 
         if (section == "framerate" || section.empty()) {
@@ -846,6 +879,7 @@ bool Config::Save() {
     const std::string valMaxFps          = std::to_string(snap.maxFps);
     const std::string valVsync           = std::to_string(snap.vsync);
     const std::string valAntiLag2        = FormatBoolValue(snap.antiLag2);
+    const std::string valNvidiaReflex    = FormatReflexModeValue(snap.nvidiaReflex);
     const std::string valWindowMode      = FormatWindowModeValue(snap.windowMode);
     const std::string valAntiAliasing    = FormatAntiAliasingValue(snap.antiAliasing);
     const std::string valResolutionScale = std::to_string(snap.resolutionScale);
@@ -925,6 +959,7 @@ bool Config::Save() {
     bool updatedMaxFps          = false;
     bool updatedVsync           = false;
     bool updatedAntiLag2        = false;
+    bool updatedNvidiaReflex    = false;
     bool updatedWindowMode      = false;
     bool updatedAntiAliasing    = false;
     bool updatedResolutionScale = false;
@@ -973,6 +1008,10 @@ bool Config::Save() {
                            (key == "antilag2" || key == "amdantilag2" || key == "enableantilag2")) {
                     line = ReplaceKeyLineValue(line, "AntiLag2", valAntiLag2);
                     updatedAntiLag2 = true;
+                } else if (isDisplayGraphicsOrFramerate &&
+                           (key == "nvidiareflex" || key == "reflex" || key == "enablereflex")) {
+                    line = ReplaceKeyLineValue(line, "NvidiaReflex", valNvidiaReflex);
+                    updatedNvidiaReflex = true;
                 } else if (isDisplayGraphicsOrFramerate && key == "windowmode") {
                     line = ReplaceKeyLineValue(line, "WindowMode", valWindowMode);
                     updatedWindowMode = true;
@@ -1114,6 +1153,9 @@ bool Config::Save() {
     }
     if (!updatedAntiLag2) {
         insertUnderSection("Framerate", "framerate", "AntiLag2 = " + valAntiLag2);
+    }
+    if (!updatedNvidiaReflex) {
+        insertUnderSection("Framerate", "framerate", "NvidiaReflex = " + valNvidiaReflex);
     }
     if (!updatedWindowMode) {
         insertUnderSection("DisplayAndInput", "displayandinput", "WindowMode = " + valWindowMode);

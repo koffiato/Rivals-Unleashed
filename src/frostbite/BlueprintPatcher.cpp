@@ -244,7 +244,7 @@ std::atomic<bool> g_hooksInstalled{false};
 std::atomic<uint32_t> g_activeBlueprintCalls{0};
 SRWLOCK g_installHooksLock = SRWLOCK_INIT;
 
-constexpr size_t kMaxPreInstantiateCallbacks = 4;
+constexpr size_t kMaxPreInstantiateCallbacks = 8;
 SRWLOCK g_callbackRegLock = SRWLOCK_INIT;
 std::atomic<PreInstantiateBlueprintCallback> g_preInstantiateCallbacks[kMaxPreInstantiateCallbacks]{};
 std::atomic<size_t> g_preInstantiateCallbackCount{0};

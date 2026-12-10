@@ -41,7 +41,7 @@
   - **Stick Deadzone**: Adjustable from `0%` to `30%` (vanilla default: `22%`), supporting modern deadzone-free controllers.
   - **Keyboard Input Hardening**: Automatically reacquires keyboard input after Alt-Tab, fixes stale input, and mutes controller vibration and Impulse Trigger rumble while driving on keyboard.
   - **DXGI Flip Discard**: Modernizes DirectX 11 presentation with DXGI Flip Model and a shorter frame queue for smoother borderless fullscreen and lower input lag.
-  - **AMD Radeon Anti-Lag 2**: Reduces input latency and provides smarter framerate capping with a driver-level limiter when `MaxFps` is set. Exposed in PC Settings if the hardware supports it.
+  - **Reflex & Anti-Lag 2**: Reduces input latency and provides smarter framerate capping with a driver-level limiter when `MaxFps` is set. Only exposed in PC Settings if the hardware supports it.
 - **Impulse Triggers**: Restores Xbox Impulse Trigger haptics by porting official `XBSXRumbleConfigAsset`/`PS5RumbleConfigAsset` trigger rules and constants from *Need for Speed Unbound*.
 - **Discord Rich Presence**: Shows your live Redview County activity, faction, current car, and nearby player count on Discord, connecting and reconnecting automatically if Discord starts or restarts mid-game.
 - **Faster Loading Screens**: Unlocks a 20 ms CAS bundle decompression slice during loads (vs. vanilla's 3 ms slice that sits idle 91% of each 30 FPS frame), boosts pending texture/mesh streaming queues, removes artificial 300 ms fade hold timers, and yields synchronous poll loops.
