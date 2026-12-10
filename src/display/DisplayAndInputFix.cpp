@@ -691,11 +691,7 @@ bool VerifyPdataBounds(uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept 
            (imageBase + static_cast<uintptr_t>(rf->EndAddress)) == expectedEnd;
 }
 
-HWND ResolveGameWindowHwnd() noexcept {
-    const HWND cached = reinterpret_cast<HWND>(g_cachedSwapChainHwnd.load(std::memory_order_relaxed));
-    if (cached != nullptr && IsWindow(cached)) {
-        return cached;
-    }
+HWND ReadPrimaryGameHwndSeh() noexcept {
     if (ru::mem::IsMainExecutableRivalsX64()) {
         __try {
             const HWND primary = *reinterpret_cast<HWND const*>(kPrimaryWindowHwndGlobalPtr);
@@ -706,6 +702,14 @@ HWND ResolveGameWindowHwnd() noexcept {
         }
     }
     return nullptr;
+}
+
+HWND ResolveGameWindowHwnd() noexcept {
+    const HWND cached = reinterpret_cast<HWND>(g_cachedSwapChainHwnd.load(std::memory_order_relaxed));
+    if (cached != nullptr && IsWindow(cached)) {
+        return cached;
+    }
+    return ReadPrimaryGameHwndSeh();
 }
 
 bool TryReadGstRenderResolutionSeh(uint32_t& outWidth, uint32_t& outHeight) noexcept {
@@ -1158,6 +1162,14 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
     BOOL Fullscreen,
     IDXGIOutput* pTarget) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    const IDXGISwapChain* primary = g_primarySwapChain.load(std::memory_order_acquire);
+    const bool isPrimary = (primary == nullptr || pSwapChain == primary);
+    if (!isPrimary) {
+        return (*g_setFullscreenStateHook)
+                   ? g_setFullscreenStateHook->stdcall<HRESULT>(pSwapChain, Fullscreen, pTarget)
+                   : E_FAIL;
+    }
+
     if (pSwapChain) {
         g_cachedSwapChain.store(pSwapChain, std::memory_order_relaxed);
     }
@@ -1291,6 +1303,14 @@ HRESULT STDMETHODCALLTYPE Hooked_ResizeTarget(
     IDXGISwapChain* pSwapChain,
     const DXGI_MODE_DESC* pNewTargetParameters) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    const IDXGISwapChain* primary = g_primarySwapChain.load(std::memory_order_acquire);
+    const bool isPrimary = (primary == nullptr || pSwapChain == primary);
+    if (!isPrimary) {
+        return (*g_resizeTargetHook)
+                   ? g_resizeTargetHook->stdcall<HRESULT>(pSwapChain, pNewTargetParameters)
+                   : E_FAIL;
+    }
+
     if (pSwapChain) {
         g_cachedSwapChain.store(pSwapChain, std::memory_order_relaxed);
     }
@@ -1520,12 +1540,23 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
     DXGI_SWAP_CHAIN_DESC* pDesc,
     IDXGISwapChain** ppSwapChain) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    const HWND gamePrimaryHwnd = ReadPrimaryGameHwndSeh();
+    const bool matchesGamePrimaryHwnd =
+        (pDesc != nullptr && pDesc->OutputWindow != nullptr &&
+         gamePrimaryHwnd != nullptr && pDesc->OutputWindow == gamePrimaryHwnd);
     const HWND existingHwnd = reinterpret_cast<HWND>(g_cachedSwapChainHwnd.load(std::memory_order_acquire));
     const bool hasValidExistingHwnd = (existingHwnd != nullptr && IsWindow(existingHwnd) != FALSE);
+    const bool isExplicitSmallProbe =
+        (pDesc != nullptr) &&
+        ((pDesc->BufferDesc.Width > 0u && pDesc->BufferDesc.Width < 320u) ||
+         (pDesc->BufferDesc.Height > 0u && pDesc->BufferDesc.Height < 200u));
+    const bool isDifferentHwnd =
+        (pDesc != nullptr && pDesc->OutputWindow != nullptr) &&
+        ((gamePrimaryHwnd != nullptr && pDesc->OutputWindow != gamePrimaryHwnd) ||
+         (hasValidExistingHwnd && pDesc->OutputWindow != existingHwnd));
     const bool isDummyOrSecondary =
         (pDesc == nullptr) ||
-        (pDesc->BufferDesc.Width < 320u || pDesc->BufferDesc.Height < 200u) ||
-        (hasValidExistingHwnd && pDesc->OutputWindow != nullptr && pDesc->OutputWindow != existingHwnd);
+        (!matchesGamePrimaryHwnd && (isExplicitSmallProbe || isDifferentHwnd));
     if (isDummyOrSecondary) {
         if (pDesc != nullptr) {
             ru::log::Debug(
@@ -1653,8 +1684,10 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
 
     if (pDesc->OutputWindow) {
         g_cachedSwapChainHwnd.store(reinterpret_cast<uintptr_t>(pDesc->OutputWindow), std::memory_order_release);
-        g_cachedBufferWidth.store(static_cast<int>(pDesc->BufferDesc.Width), std::memory_order_relaxed);
-        g_cachedBufferHeight.store(static_cast<int>(pDesc->BufferDesc.Height), std::memory_order_relaxed);
+        if (pDesc->BufferDesc.Width >= 320u && pDesc->BufferDesc.Height >= 200u) {
+            g_cachedBufferWidth.store(static_cast<int>(pDesc->BufferDesc.Width), std::memory_order_relaxed);
+            g_cachedBufferHeight.store(static_cast<int>(pDesc->BufferDesc.Height), std::memory_order_relaxed);
+        }
         EnsureGameWindowSubclassed(pDesc->OutputWindow);
         if (SUCCEEDED(hr) && !g_initialBootFocusDone.load(std::memory_order_acquire)) {
             RequestInitialBootFocusIfNeeded(pDesc->OutputWindow);
