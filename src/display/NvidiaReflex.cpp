@@ -7,16 +7,15 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 #include "display/AntiLag2.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 #include <d3d11.h>
+#include <evntrace.h>
+#include <TraceLoggingProvider.h>
+
+#pragma comment(lib, "advapi32.lib")
 
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
@@ -49,6 +48,17 @@ constexpr uint32_t kMarkerRenderSubmitEnd   = 3u;
 constexpr uint32_t kMarkerPresentStart      = 4u;
 constexpr uint32_t kMarkerPresentEnd        = 5u;
 constexpr uint32_t kMarkerInputSample       = 6u;
+constexpr uint32_t kMarkerPcLatencyPing     = 8u;
+
+// Official NVIDIA PCLStats TraceLogging ETW provider ({0D216F06-82A6-4D49-BC4F-8F38AE56EFAB})
+// consumed by NVIDIA App Overlay, GeForce Experience, FrameView, and PresentMon to display
+// live PC Latency (PCL) metrics without external SDK DLLs.
+TRACELOGGING_DEFINE_PROVIDER(
+    g_pclStatsProvider,
+    "PCLStatsTraceLoggingProvider",
+    (0x0d216f06, 0x82a6, 0x4d49, 0xbc, 0x4f, 0x8f, 0x38, 0xae, 0x56, 0xef, 0xab));
+
+constexpr wchar_t kPclStatsPingMsgName[] = L"PC_Latency_Stats_Ping";
 
 // Verified NFS14.exe v1.4.0.0 x64 addresses, .pdata bounds, vtable slots & signatures.
 constexpr uintptr_t kAddrClientUpdateInput       = 0x14027C3B0ULL;
@@ -142,8 +152,18 @@ SRWLOCK g_fifoLock   = SRWLOCK_INIT;
 
 std::atomic<bool>     g_initAttempted{false};
 std::atomic<bool>     g_available{false};
+std::atomic<bool>     g_markerHooksAttempted{false};
 std::atomic<bool>     g_markerPipelineReady{false};
 std::atomic<uint32_t> g_activeCalls{0u};
+std::atomic<bool>     g_loggedMarkerErrorOnce{false};
+
+// PCLStats ETW & PC_Latency_Stats_Ping thread state
+SRWLOCK               g_pclLock = SRWLOCK_INIT;
+std::atomic<bool>     g_pclStatsEnabled{false};
+std::atomic<UINT>     g_pclPingMessage{0u};
+bool                  g_pclProviderRegistered = false;
+HANDLE                g_pclQuitEvent          = nullptr;
+HANDLE                g_pclPingThread         = nullptr;
 
 HMODULE                     g_nvapiModule      = nullptr;
 bool                        g_nvapiLoadedByUs  = false;
@@ -170,6 +190,9 @@ uint32_t   g_appliedMinIntervalUs = 0u;
 uint64_t   g_nextFrameId          = 0u;
 std::atomic<uint64_t> g_mainFrameId{0u};
 std::atomic<uint64_t> g_inputSampledFrameId{0u};
+
+ru::seh::FaultSite g_nvApiFault{"NvidiaReflex::NvApi"};
+ru::seh::FaultSite g_d3dDevFault{"NvidiaReflex::D3dDevice"};
 
 struct ActiveFrameMarker {
     ID3D11Device* device  = nullptr;
@@ -231,7 +254,7 @@ void* QueryNvApiFnSeh(PfnNvApiQueryInterface qi, uint32_t id) noexcept {
     }
     __try {
         return qi(id);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_nvApiFault, GetExceptionCode())) {
         return nullptr;
     }
 }
@@ -242,7 +265,7 @@ int32_t CallNvApiNoArgSeh(int32_t(__cdecl* fn)()) noexcept {
     }
     __try {
         return fn();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_nvApiFault, GetExceptionCode())) {
         return -1;
     }
 }
@@ -256,7 +279,7 @@ int32_t CallSetSleepModeSeh(
     }
     __try {
         return fn(dev, params);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_nvApiFault, GetExceptionCode())) {
         return -1;
     }
 }
@@ -267,7 +290,7 @@ int32_t CallD3dSleepSeh(PfnNvApiD3dSleep fn, IUnknown* dev) noexcept {
     }
     __try {
         return fn(dev);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_nvApiFault, GetExceptionCode())) {
         return -1;
     }
 }
@@ -281,7 +304,7 @@ int32_t CallSetLatencyMarkerSeh(
     }
     __try {
         return fn(dev, params);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_nvApiFault, GetExceptionCode())) {
         return -1;
     }
 }
@@ -292,7 +315,7 @@ uint8_t ReadByteSeh(uintptr_t addr, uint8_t fallback) noexcept {
     }
     __try {
         return *reinterpret_cast<const uint8_t*>(addr);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_d3dDevFault, GetExceptionCode())) {
         return fallback;
     }
 }
@@ -307,7 +330,7 @@ ID3D11Device* QueryD3d11DeviceSeh(IUnknown* pDevice) noexcept {
             return nullptr;
         }
         return d3dDevice;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_d3dDevFault, GetExceptionCode())) {
         return nullptr;
     }
 }
@@ -318,7 +341,7 @@ void SafeReleaseDeviceSeh(ID3D11Device* dev) noexcept {
     }
     __try {
         dev->Release();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_d3dDevFault, GetExceptionCode())) {
     }
 }
 
@@ -328,7 +351,7 @@ ID3D11Device* AcquireActiveDeviceRef() noexcept {
     if (dev) {
         __try {
             dev->AddRef();
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        } __except (ru::seh::RecordFaultFilter(g_d3dDevFault, GetExceptionCode())) {
             dev = nullptr;
         }
     }
@@ -370,26 +393,193 @@ const char* DescribeReflexMode(ReflexMode mode) noexcept {
     }
 }
 
+void EmitPclStatsMarker(uint32_t markerType, uint64_t frameId) noexcept {
+    // PCLStats deprecates INPUT_SAMPLE (6); emit all standard Reflex/PCL pipeline markers + PC_LATENCY_PING (8).
+    if (frameId == 0u || markerType == kMarkerInputSample || !g_pclStatsEnabled.load(std::memory_order_acquire)) {
+        return;
+    }
+    TraceLoggingWrite(
+        g_pclStatsProvider,
+        "PCLStatsEvent",
+        TraceLoggingUInt32(markerType, "Marker"),
+        TraceLoggingUInt64(frameId, "FrameID"));
+}
+
+void WINAPI PclStatsProviderCallback(
+    LPCGUID /*sourceId*/,
+    ULONG controlCode,
+    UCHAR /*level*/,
+    ULONGLONG /*matchAnyKeyword*/,
+    ULONGLONG /*matchAllKeyword*/,
+    PEVENT_FILTER_DESCRIPTOR /*filterData*/,
+    PVOID /*callbackContext*/) noexcept {
+    switch (controlCode) {
+        case EVENT_CONTROL_CODE_ENABLE_PROVIDER:
+            g_pclStatsEnabled.store(true, std::memory_order_release);
+            break;
+        case EVENT_CONTROL_CODE_DISABLE_PROVIDER:
+            g_pclStatsEnabled.store(false, std::memory_order_release);
+            break;
+        case EVENT_CONTROL_CODE_CAPTURE_STATE:
+            TraceLoggingWrite(
+                g_pclStatsProvider,
+                "PCLStatsFlags",
+                TraceLoggingUInt32(0u, "Flags"));
+            break;
+        default:
+            break;
+    }
+}
+
+DWORD WINAPI PclStatsPingThreadProc(LPVOID /*param*/) noexcept {
+    constexpr DWORD kMinPingIntervalMs = 100u;
+    constexpr DWORD kPingRangeMs       = 200u; // 100..299 ms randomized interval matching NVIDIA pclstats.h
+    uint32_t rngState                  = static_cast<uint32_t>(GetTickCount64() ^ GetCurrentThreadId());
+    if (rngState == 0u) {
+        rngState = 0x9E3779B9u;
+    }
+
+    for (;;) {
+        rngState ^= rngState << 13;
+        rngState ^= rngState >> 17;
+        rngState ^= rngState << 5;
+        const DWORD waitMs = kMinPingIntervalMs + (rngState % kPingRangeMs);
+
+        HANDLE quitEvent = g_pclQuitEvent;
+        if (!quitEvent || WaitForSingleObject(quitEvent, waitMs) != WAIT_TIMEOUT) {
+            break;
+        }
+        if (!g_pclStatsEnabled.load(std::memory_order_acquire)) {
+            continue;
+        }
+        const UINT pingMsg = g_pclPingMessage.load(std::memory_order_acquire);
+        if (pingMsg == 0u) {
+            break;
+        }
+        const HWND fgHwnd = GetForegroundWindow();
+        if (!fgHwnd) {
+            continue;
+        }
+        DWORD fgPid = 0u;
+        (void)GetWindowThreadProcessId(fgHwnd, &fgPid);
+        if (fgPid == GetCurrentProcessId()) {
+            TraceLoggingWrite(
+                g_pclStatsProvider,
+                "PCLStatsInput",
+                TraceLoggingUInt32(pingMsg, "MsgId"));
+            PostMessageW(fgHwnd, pingMsg, 0, 0);
+        }
+    }
+    return 0u;
+}
+
+void StartPclStatsOnce() noexcept {
+    AcquireSRWLockExclusive(&g_pclLock);
+    if (g_pclProviderRegistered) {
+        ReleaseSRWLockExclusive(&g_pclLock);
+        return;
+    }
+
+    UINT msg = g_pclPingMessage.load(std::memory_order_acquire);
+    if (msg == 0u) {
+        msg = RegisterWindowMessageW(kPclStatsPingMsgName);
+        g_pclPingMessage.store(msg, std::memory_order_release);
+    }
+
+    if (!g_pclQuitEvent) {
+        g_pclQuitEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    }
+
+    if (g_pclQuitEvent) {
+        if (TraceLoggingRegisterEx(g_pclStatsProvider, &PclStatsProviderCallback, nullptr) == ERROR_SUCCESS) {
+            g_pclProviderRegistered = true;
+            TraceLoggingWrite(g_pclStatsProvider, "PCLStatsInit");
+            if (!g_pclPingThread && msg != 0u) {
+                g_pclPingThread = CreateThread(nullptr, 0, &PclStatsPingThreadProc, nullptr, 0, nullptr);
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_pclLock);
+}
+
+void ShutdownPclStats(bool inDllMain) noexcept {
+    g_pclStatsEnabled.store(false, std::memory_order_release);
+
+    AcquireSRWLockExclusive(&g_pclLock);
+    HANDLE threadHandle = g_pclPingThread;
+    HANDLE quitEvent    = g_pclQuitEvent;
+    const bool wasReg   = g_pclProviderRegistered;
+    if (!inDllMain) {
+        g_pclPingThread         = nullptr;
+        g_pclQuitEvent          = nullptr;
+        g_pclProviderRegistered = false;
+    }
+    ReleaseSRWLockExclusive(&g_pclLock);
+
+    if (quitEvent) {
+        SetEvent(quitEvent);
+    }
+    if (inDllMain) {
+        return;
+    }
+    if (threadHandle) {
+        (void)WaitForSingleObject(threadHandle, 1000u);
+        CloseHandle(threadHandle);
+    }
+    if (wasReg) {
+        TraceLoggingWrite(g_pclStatsProvider, "PCLStatsShutdown");
+        TraceLoggingUnregister(g_pclStatsProvider);
+    }
+    if (quitEvent) {
+        CloseHandle(quitEvent);
+    }
+}
+
 void EmitLatencyMarker(ID3D11Device* dev, uint64_t frameId, uint32_t markerType) noexcept {
+    if (frameId == 0u) {
+        return;
+    }
+    EmitPclStatsMarker(markerType, frameId);
+
     PfnNvApiD3dSetLatencyMarker markerFn = g_setLatencyMarker;
-    if (!markerFn || !dev || frameId == 0u) {
+    if (!markerFn || !dev) {
         return;
     }
     NvLatencyMarkerParamsV1 mp{};
     mp.version    = kNvLatencyMarkerParamsVer1;
     mp.frameID    = frameId;
     mp.markerType = markerType;
-    (void)CallSetLatencyMarkerSeh(markerFn, dev, &mp);
+    const int32_t status = CallSetLatencyMarkerSeh(markerFn, dev, &mp);
+    if (status != kNvApiOk && !g_loggedMarkerErrorOnce.exchange(true, std::memory_order_acq_rel)) {
+        ru::log::Warn(
+            "NvidiaReflex: NvAPI_D3D_SetLatencyMarker(marker=%u) returned status=%d.",
+            markerType,
+            status);
+    }
 }
 
 void EmitMarkerWithActiveDevice(uint64_t frameId, uint32_t markerType) noexcept {
-    if (frameId == 0u || !g_setLatencyMarker) {
+    if (frameId == 0u) {
+        return;
+    }
+    if (!g_setLatencyMarker) {
+        EmitPclStatsMarker(markerType, frameId);
         return;
     }
     if (ID3D11Device* dev = AcquireActiveDeviceRef()) {
         EmitLatencyMarker(dev, frameId, markerType);
         SafeReleaseDeviceSeh(dev);
+    } else {
+        EmitPclStatsMarker(markerType, frameId);
     }
+}
+
+ID3D11Device* DetachActiveDevice() noexcept {
+    AcquireSRWLockExclusive(&g_deviceLock);
+    ID3D11Device* dev = g_device;
+    g_device = nullptr;
+    ReleaseSRWLockExclusive(&g_deviceLock);
+    return dev;
 }
 
 void DisableAndReleaseDevice(ID3D11Device* dev, bool disableSleepMode) noexcept {
@@ -516,7 +706,9 @@ void __fastcall Hooked_GameRendererRender(void* gameRenderer) {
 }
 
 void InstallReflexMarkerHooksOnce() noexcept {
-    if (g_markerPipelineReady.load(std::memory_order_acquire) || !g_setLatencyMarker) {
+    if (g_markerPipelineReady.load(std::memory_order_acquire) ||
+        !g_setLatencyMarker ||
+        g_markerHooksAttempted.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
 
@@ -639,7 +831,7 @@ bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
     AcquireSRWLockShared(&g_deviceLock);
     const bool lockedSameDevice = (g_device == candidateDev);
     ReleaseSRWLockShared(&g_deviceLock);
-    if (lockedSameDevice && g_initAttempted.load(std::memory_order_acquire)) {
+    if (lockedSameDevice) {
         ReleaseSRWLockExclusive(&g_initLock);
         SafeReleaseDeviceSeh(candidateDev);
         return g_available.load(std::memory_order_acquire);
@@ -760,22 +952,28 @@ bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
     g_appliedMode          = ReflexMode::Off;
     g_appliedMinIntervalUs = 0u;
 
-    InstallReflexMarkerHooksOnce();
+    const bool hasMarkerApi = (g_setLatencyMarker != nullptr);
+    ReleaseSRWLockExclusive(&g_initLock);
+
+    if (hasMarkerApi) {
+        InstallReflexMarkerHooksOnce();
+    }
+    StartPclStatsOnce();
 
     g_available.store(true, std::memory_order_release);
     g_initAttempted.store(true, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_initLock);
 
     if (prevDev) {
         DisableAndReleaseDevice(prevDev, true);
     }
 
     ru::log::Info(
-        "NvidiaReflex: NVIDIA Reflex DX11 detected and initialized via nvapi64.dll (vendor=0x%04X, device=0x%04X, '%s', fullMarkers=%d).",
+        "NvidiaReflex: NVIDIA Reflex DX11 detected and initialized via nvapi64.dll (vendor=0x%04X, device=0x%04X, '%s', fullMarkers=%d, pclStats=%d).",
         vendorId,
         deviceId,
         adapterName,
-        g_markerPipelineReady.load(std::memory_order_acquire) ? 1 : 0);
+        g_markerPipelineReady.load(std::memory_order_acquire) ? 1 : 0,
+        g_pclProviderRegistered ? 1 : 0);
     return true;
 }
 
@@ -828,9 +1026,7 @@ bool StepNvidiaReflexBeforeInput() noexcept {
                         static_cast<unsigned int>(params.bUseMarkersToOptimize));
                 }
             } else {
-                g_mainFrameId.store(0u, std::memory_order_release);
-                ClearRenderFrameFifo();
-                ru::log::Info("NvidiaReflex: mode=Off (restored Frostbite frame limiter).");
+                ru::log::Info("NvidiaReflex: mode=Off (restored Frostbite frame limiter; PCLStats latency reporting stays active).");
             }
         } else {
             ru::log::Warn(
@@ -839,13 +1035,16 @@ bool StepNvidiaReflexBeforeInput() noexcept {
             g_available.store(false, std::memory_order_release);
             g_mainFrameId.store(0u, std::memory_order_release);
             ClearRenderFrameFifo();
+            ID3D11Device* storedDev = DetachActiveDevice();
             DisableAndReleaseDevice(dev, false);
+            if (storedDev) {
+                SafeReleaseDeviceSeh(storedDev);
+            }
             ru::engine::RequestImmediateSettingsSync();
             return false;
         }
     }
 
-    bool emittedSimStart = false;
     if (wantMode != ReflexMode::Off) {
         const int32_t sleepStatus = CallD3dSleepSeh(g_d3dSleep, dev);
         if (sleepStatus != kNvApiOk) {
@@ -855,23 +1054,29 @@ bool StepNvidiaReflexBeforeInput() noexcept {
             g_available.store(false, std::memory_order_release);
             g_mainFrameId.store(0u, std::memory_order_release);
             ClearRenderFrameFifo();
-            SafeReleaseDeviceSeh(dev);
+            ID3D11Device* storedDev = DetachActiveDevice();
+            DisableAndReleaseDevice(dev, true);
+            if (storedDev) {
+                SafeReleaseDeviceSeh(storedDev);
+            }
             ru::engine::RequestImmediateSettingsSync();
             return false;
         }
+    }
 
-        const uint64_t frameId = ++g_nextFrameId;
-        g_mainFrameId.store(frameId, std::memory_order_release);
-        g_inputSampledFrameId.store(0u, std::memory_order_release);
+    // Always advance frameID and emit Reflex/PCLStats markers while Reflex is initialized
+    // (including ReflexMode::Off) so NVIDIA App Overlay / FrameView report live PC Latency
+    // across Off, On, and On + Boost for direct A/B comparison.
+    const uint64_t frameId = ++g_nextFrameId;
+    g_mainFrameId.store(frameId, std::memory_order_release);
+    g_inputSampledFrameId.store(0u, std::memory_order_release);
 
-        if (g_setLatencyMarker) {
-            g_activeSimMarker.device  = dev; // Keeps ref until EndNvidiaReflexSimulation() on Thread 1.
-            g_activeSimMarker.frameId = frameId;
-            EmitLatencyMarker(dev, frameId, kMarkerSimStart);
-            emittedSimStart = true;
-        }
-    } else {
-        g_mainFrameId.store(0u, std::memory_order_release);
+    bool emittedSimStart = false;
+    if (g_setLatencyMarker || g_pclStatsEnabled.load(std::memory_order_acquire)) {
+        g_activeSimMarker.device  = dev; // Keeps ref until EndNvidiaReflexSimulation() on Thread 1.
+        g_activeSimMarker.frameId = frameId;
+        EmitLatencyMarker(dev, frameId, kMarkerSimStart);
+        emittedSimStart = true;
     }
 
     if (!emittedSimStart) {
@@ -938,9 +1143,25 @@ void NotifyNvidiaReflexPresentEnd() noexcept {
     SafeReleaseDeviceSeh(dev);
 }
 
+bool HandleNvidiaReflexWindowMessage(unsigned int msg) noexcept {
+    const UINT pingMsg = g_pclPingMessage.load(std::memory_order_acquire);
+    if (pingMsg == 0u || msg != pingMsg) {
+        return false;
+    }
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    if (g_available.load(std::memory_order_acquire)) {
+        const uint64_t frameId = g_mainFrameId.load(std::memory_order_acquire);
+        if (frameId != 0u) {
+            EmitMarkerWithActiveDevice(frameId, kMarkerPcLatencyPing);
+        }
+    }
+    return true;
+}
+
 void ShutdownNvidiaReflex(bool inDllMain) noexcept {
     g_available.store(false, std::memory_order_release);
     g_markerPipelineReady.store(false, std::memory_order_release);
+    ShutdownPclStats(inDllMain);
 
     if (g_fenceVtableHooked.exchange(false, std::memory_order_acq_rel)) {
         if (const FnDx11FenceWait orig = g_origDx11FenceWait.load(std::memory_order_acquire)) {
@@ -1003,6 +1224,7 @@ void ShutdownNvidiaReflex(bool inDllMain) noexcept {
     g_initAttempted.store(false, std::memory_order_release);
 
     if (!inDllMain && drained) {
+        g_markerHooksAttempted.store(false, std::memory_order_release);
         g_nvapiInitialized = false;
         g_nvapiLoadedByUs  = false;
         g_nvapiModule      = nullptr;

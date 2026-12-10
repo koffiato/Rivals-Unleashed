@@ -7,13 +7,8 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 #include <dxgi.h>
 
@@ -87,6 +82,7 @@ unsigned int g_appliedMaxFps = 0u;
 ru::NoDestruct<SafetyHookInline> g_clientUpdateHook{};
 static_assert(std::is_trivially_destructible_v<decltype(g_clientUpdateHook)>);
 std::atomic<uint32_t> g_activeCalls{0u};
+ru::seh::FaultSite g_driverApiFault{"AntiLag2::DriverApi"};
 
 HRESULT CallAmdDxExtCreate11Seh(
     PfnAmdDxExtCreate11 fn,
@@ -95,7 +91,7 @@ HRESULT CallAmdDxExtCreate11Seh(
         const uint64_t magic = kAntiLag2ExtMagic;
         std::memcpy(&outApi, &magic, sizeof(magic));
         return fn(nullptr, reinterpret_cast<IAmdDxExtInterface**>(&outApi));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_driverApiFault, GetExceptionCode())) {
         outApi = nullptr;
         return E_FAIL;
     }
@@ -109,7 +105,7 @@ HRESULT CallUpdateAntiLagStateSeh(
     }
     __try {
         return api->UpdateAntiLagStateDx11(data);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_driverApiFault, GetExceptionCode())) {
         return E_FAIL;
     }
 }
@@ -120,7 +116,7 @@ ULONG CallReleaseAntiLagSeh(IAmdDxExtAntiLagApi* api) noexcept {
     }
     __try {
         return api->Release();
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_driverApiFault, GetExceptionCode())) {
         return 0u;
     }
 }
@@ -246,7 +242,7 @@ bool QueryDxgiAdapterInfoSeh(
         }
         outDesc[i] = '\0';
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_driverApiFault, GetExceptionCode())) {
         outVendorId = 0u;
         outDeviceId = 0u;
         outDesc[0]  = '\0';

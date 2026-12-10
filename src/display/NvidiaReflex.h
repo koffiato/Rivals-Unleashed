@@ -32,6 +32,11 @@ void EndNvidiaReflexSimulation() noexcept;
 bool NotifyNvidiaReflexPresentStart() noexcept;
 void NotifyNvidiaReflexPresentEnd() noexcept;
 
+// Handles NVIDIA PCLStats ping window messages (PC_Latency_Stats_Ping) from the game's WndProc,
+// emitting PC_LATENCY_PING (marker 8) to both PCLStats ETW and NVAPI.
+// Returns true if msg matched the registered PCLStats ping message.
+bool HandleNvidiaReflexWindowMessage(unsigned int msg) noexcept;
+
 // Disables Reflex sleep mode and releases NVAPI / D3D11 device references cleanly.
 // Must avoid FreeLibrary / COM Release under DllMain loader lock when inDllMain is true.
 void ShutdownNvidiaReflex(bool inDllMain = false) noexcept;
