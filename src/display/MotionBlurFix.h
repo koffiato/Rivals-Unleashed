@@ -15,11 +15,6 @@ namespace ru::display {
 //   buffer quantization, restoring exact 1:1 vanilla 30 FPS blur length at any framerate.
 void InstallMotionBlurFix();
 
-// Optional shutter exposure override in seconds (e.g. 1/60s, 1/120s, 1/250s for Photo Mode).
-// Values <= 0.0f clear the override and revert to the default 1/30s vanilla shutter equivalence.
-void SetMotionBlurShutterOverride(float shutterSeconds) noexcept;
-void ClearMotionBlurShutterOverride() noexcept;
-
 // Unhooks cleanly on DLL unload (never invoked during process exit).
 void ShutdownMotionBlurFix();
 

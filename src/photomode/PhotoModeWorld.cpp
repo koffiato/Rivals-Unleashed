@@ -10,12 +10,6 @@
 #include "gameplay/SinglePlayerPauseFix.h"
 #include "interpolation/DriverAndAero.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
@@ -47,7 +41,6 @@ constexpr uintptr_t kGlobalClientValTrackUpdater  = 0x141DB1430ULL; // ValueTrac
 
 // TypeInfos:
 constexpr uintptr_t kTiClientTodGlobalTimeEntity  = 0x141FA19B0ULL;
-constexpr uintptr_t kTiClientTodEntity            = 0x141FA1A50ULL;
 constexpr uintptr_t kTiWeatherGlobalEntity        = 0x141FEC380ULL;
 constexpr uintptr_t kTiFloat32                    = 0x141F2F2A8ULL;
 
@@ -405,10 +398,7 @@ HiddenDriverEntry   g_hiddenDrivers[kMaxHiddenDrivers]{};
 int                 g_hiddenDriverCount = 0;
 
 using WorldHookCallGuard = ru::hooks::ScopedActiveCall<int>;
-
-constexpr bool IsPlausiblePtr(uintptr_t addr) noexcept {
-    return ru::seh::IsPlausibleUserPtr(addr);
-}
+ru::seh::FaultSite g_entityWalkFault{"PhotoModeWorld::EntityWalk"};
 
 float WrapTodHours(float hours) noexcept {
     if (!std::isfinite(hours)) {
@@ -461,22 +451,22 @@ using FnPropGetPtr             = const void*(__fastcall*)(void* propRef, const v
 void MarkVemDirtySeh() noexcept {
     __try {
         const uintptr_t vem = *reinterpret_cast<const uintptr_t*>(kGlobalVemPtr);
-        if (IsPlausiblePtr(vem)) {
+        if (ru::seh::IsPlausibleUserPtr(vem)) {
             auto setDirty = reinterpret_cast<FnVemSetDirty>(kAddrVemSetDirty);
             setDirty(reinterpret_cast<void*>(vem));
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
     }
 }
 
 void PublishFloatCacheData(void* cacheDataPtr, float val) noexcept {
     auto* cachePtr = static_cast<uintptr_t*>(cacheDataPtr);
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(cachePtr))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(cachePtr))) {
         return;
     }
     const uintptr_t raw = *cachePtr;
     const uintptr_t valAddr = raw & ~3ULL;
-    if (!IsPlausiblePtr(valAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(valAddr)) {
         return;
     }
     *cachePtr = raw | 3ULL;
@@ -490,14 +480,14 @@ uint8_t* FindTodGlobalTimeEntitySeh() noexcept {
     __try {
         // Fast path: iterate ClientTimeOfDayGlobalTimeEntityUpdater->m_instances (+0x18..+0x20).
         const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalTodGlobalTimeUpdater);
-        if (IsPlausiblePtr(updater)) {
+        if (ru::seh::IsPlausibleUserPtr(updater)) {
             const auto* u8 = reinterpret_cast<const uint8_t*>(updater);
             const auto* begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
             const auto* end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
-            if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) &&
+            if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) &&
                 end > begin && (end - begin) <= 64) {
                 void* inst = begin[0];
-                if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(inst)) &&
+                if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(inst)) &&
                     *reinterpret_cast<const uintptr_t*>(inst) == kVtClientTodGlobalTimeEntity) {
                     return static_cast<uint8_t*>(inst);
                 }
@@ -505,14 +495,14 @@ uint8_t* FindTodGlobalTimeEntitySeh() noexcept {
         }
         // Fallback: EntityIterator::first(TI::ClientTimeOfDayGlobalTimeEntity, clientEntityWorld).
         const uintptr_t world = *reinterpret_cast<const uintptr_t*>(kGlobalClientEntityWorldPtr);
-        if (!IsPlausiblePtr(world)) {
+        if (!ru::seh::IsPlausibleUserPtr(world)) {
             return nullptr;
         }
         auto iterFirst = reinterpret_cast<FnEntityIteratorFirst>(kAddrEntityIteratorFirst);
         void* node = iterFirst(
             reinterpret_cast<const void*>(kTiClientTodGlobalTimeEntity),
             reinterpret_cast<void*>(world));
-        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(node)) ||
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(node)) ||
             reinterpret_cast<uintptr_t>(node) <= 0x48ULL) {
             return nullptr;
         }
@@ -521,7 +511,7 @@ uint8_t* FindTodGlobalTimeEntitySeh() noexcept {
             return entity;
         }
         return nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return nullptr;
     }
 }
@@ -529,16 +519,16 @@ uint8_t* FindTodGlobalTimeEntitySeh() noexcept {
 uint8_t* FindFirstTodEntitySeh() noexcept {
     __try {
         const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalTodEntityUpdater);
-        if (IsPlausiblePtr(updater)) {
+        if (ru::seh::IsPlausibleUserPtr(updater)) {
             const auto* u8 = reinterpret_cast<const uint8_t*>(updater);
             const auto* begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
             const auto* end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
-            if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) &&
+            if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) &&
                 end > begin && (end - begin) <= 64) {
                 const ptrdiff_t n = end - begin;
                 for (ptrdiff_t i = 0; i < n; ++i) {
                     auto* inst = static_cast<uint8_t*>(begin[i]);
-                    if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(inst)) &&
+                    if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(inst)) &&
                         *reinterpret_cast<const uintptr_t*>(inst) == kVtClientTodEntity &&
                         inst[kOffTodEntEnabled] != 0) {
                         return inst;
@@ -547,7 +537,7 @@ uint8_t* FindFirstTodEntitySeh() noexcept {
             }
         }
         return nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return nullptr;
     }
 }
@@ -556,7 +546,7 @@ int CollectWeatherGlobalEntitiesSeh(uint8_t* outList[16]) noexcept {
     int count = 0;
     __try {
         const uintptr_t world = *reinterpret_cast<const uintptr_t*>(kGlobalClientEntityWorldPtr);
-        if (!IsPlausiblePtr(world)) {
+        if (!ru::seh::IsPlausibleUserPtr(world)) {
             return 0;
         }
         auto iterFirst = reinterpret_cast<FnEntityIteratorFirst>(kAddrEntityIteratorFirst);
@@ -565,7 +555,7 @@ int CollectWeatherGlobalEntitiesSeh(uint8_t* outList[16]) noexcept {
             reinterpret_cast<const void*>(kTiWeatherGlobalEntity),
             reinterpret_cast<void*>(world));
         int safety = 0;
-        while (IsPlausiblePtr(reinterpret_cast<uintptr_t>(node)) &&
+        while (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(node)) &&
                reinterpret_cast<uintptr_t>(node) > 0x30ULL &&
                count < 16 && safety < 64) {
             ++safety;
@@ -576,27 +566,27 @@ int CollectWeatherGlobalEntitiesSeh(uint8_t* outList[16]) noexcept {
             }
             node = nextNode;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
     }
     return count;
 }
 
 
 void* FindComponentByVtableSeh(void* entity, uintptr_t expectedVtable) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(entity))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(entity))) {
         return nullptr;
     }
     __try {
         auto* col = *reinterpret_cast<uint8_t* const*>(
             static_cast<const uint8_t*>(entity) + kOffEntityComponentCollection);
-        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(col))) {
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(col))) {
             return nullptr;
         }
         const uint8_t count = col[0x08];
         for (uint8_t i = 0; i < count; ++i) {
             const uint8_t* entry = col + 0x10 + static_cast<size_t>(i) * 0x10;
             void* comp = *reinterpret_cast<void* const*>(entry + 0x08);
-            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(comp))) {
+            if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(comp))) {
                 continue;
             }
             if (*reinterpret_cast<const uintptr_t*>(comp) == expectedVtable) {
@@ -604,7 +594,7 @@ void* FindComponentByVtableSeh(void* entity, uintptr_t expectedVtable) noexcept 
             }
         }
         return nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return nullptr;
     }
 }
@@ -612,8 +602,8 @@ void* FindComponentByVtableSeh(void* entity, uintptr_t expectedVtable) noexcept 
 void* GetLocalPlayerVehicleSeh() noexcept {
     __try {
         const uintptr_t car = *reinterpret_cast<const uintptr_t*>(kGlobalLocalPlayerVehiclePtr);
-        return IsPlausiblePtr(car) ? reinterpret_cast<void*>(car) : nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return ru::seh::IsPlausibleUserPtr(car) ? reinterpret_cast<void*>(car) : nullptr;
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return nullptr;
     }
 }
@@ -637,7 +627,7 @@ bool ReadTodGlobalTimeOnlySeh(float* outTime) noexcept {
             }
         }
         return false;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return false;
     }
 }
@@ -660,7 +650,7 @@ bool ReadTodHoursSeh(float* outTime) noexcept {
             }
         }
         return false;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return false;
     }
 }
@@ -677,25 +667,25 @@ void WriteTodGlobalTimeOnlySeh(float hours) noexcept {
         todGlobal[kOffTodGlobalOverrideActive] = 0u;
 
         const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalTodGlobalTimeUpdater);
-        if (IsPlausiblePtr(updater)) {
+        if (ru::seh::IsPlausibleUserPtr(updater)) {
             fb::UpdateInfo ui{};
             ui.deltaTime = 0.0f;
             ui.interpolationFactor = 1.0f;
             auto pump = reinterpret_cast<FnUpdaterPostQueryUpdate>(kAddrTodGlobalPostQueryUpdate);
             pump(reinterpret_cast<void*>(updater), &ui, nullptr);
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
     }
 }
 
 bool FixOneTodVeEntryVisibility(uint8_t* begin, uint32_t idx, float entityVis, bool isPrev) noexcept {
     uint8_t* entry = begin + static_cast<size_t>(idx) * kTodEntryStride;
     auto* veWrapper = *reinterpret_cast<uint8_t* const*>(entry + kOffTodEntryVeHandle);
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(veWrapper))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(veWrapper))) {
         return false;
     }
     auto* veObj = *reinterpret_cast<uint8_t* const*>(veWrapper + 0x08);
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(veObj))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(veObj))) {
         return false;
     }
     uint8_t* veState = veObj + 0x80;
@@ -716,13 +706,13 @@ bool FixOneTodVeEntryVisibility(uint8_t* begin, uint32_t idx, float entityVis, b
 // Fixes Frostbite's 0.0f / 0.0f = -NaN bug in ClientTimeOfDayEntity::blendVE (0x140775F50)
 // when m_currentTime == nextEntry.ActivateTime and m_visibility == 1.0f!
 void SanitizeTodBlendVeSeh(uint8_t* todEnt, uint32_t prevIdx, uint32_t nextIdx) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(todEnt))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(todEnt))) {
         return;
     }
     __try {
         auto* begin = *reinterpret_cast<uint8_t* const*>(todEnt + kOffTodEntEntriesBegin);
         auto* end   = *reinterpret_cast<uint8_t* const*>(todEnt + kOffTodEntEntriesEnd);
-        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) || end <= begin) {
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) || end <= begin) {
             return;
         }
         const size_t entryCount = static_cast<size_t>(end - begin) / kTodEntryStride;
@@ -742,7 +732,7 @@ void SanitizeTodBlendVeSeh(uint8_t* todEnt, uint32_t prevIdx, uint32_t nextIdx) 
         if (fixedPrev || fixedNext) {
             MarkVemDirtySeh();
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
     }
 }
 
@@ -759,11 +749,11 @@ void CallOriginalTodBlendVe(uint8_t* todEnt, uint32_t prevIdx, uint32_t nextIdx)
 
 void DisableTodEntryVe(uint8_t* todEnt, uint8_t* entry) noexcept {
     auto* veWrapper = *reinterpret_cast<uint8_t* const*>(entry + kOffTodEntryVeHandle);
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(veWrapper))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(veWrapper))) {
         return;
     }
     auto* veObj = *reinterpret_cast<uint8_t* const*>(veWrapper + 0x08);
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(veObj))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(veObj))) {
         return;
     }
     uint8_t* veState = veObj + 0x80;
@@ -777,18 +767,18 @@ void DisableTodEntryVe(uint8_t* todEnt, uint8_t* entry) noexcept {
 }
 
 bool IsTodEntityAliveInUpdaterSeh(uintptr_t entityAddr) noexcept {
-    if (!IsPlausiblePtr(entityAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(entityAddr)) {
         return false;
     }
     __try {
         const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalTodEntityUpdater);
-        if (!IsPlausiblePtr(updater)) {
+        if (!ru::seh::IsPlausibleUserPtr(updater)) {
             return false;
         }
         const auto* u8 = reinterpret_cast<const uint8_t*>(updater);
         const auto* begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
         const auto* end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
-        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) ||
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) ||
             end <= begin || (end - begin) > 64) {
             return false;
         }
@@ -798,7 +788,7 @@ bool IsTodEntityAliveInUpdaterSeh(uintptr_t entityAddr) noexcept {
             }
         }
         return false;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return false;
     }
 }
@@ -807,23 +797,23 @@ int CollectTodEntitiesSeh(uintptr_t outAddrs[kMaxTrackedTodEntities]) noexcept {
     int count = 0;
     __try {
         const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalTodEntityUpdater);
-        if (!IsPlausiblePtr(updater)) {
+        if (!ru::seh::IsPlausibleUserPtr(updater)) {
             return 0;
         }
         const auto* u8    = reinterpret_cast<const uint8_t*>(updater);
         const auto* begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
         const auto* end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
-        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) ||
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) ||
             end <= begin || (end - begin) > 64) {
             return 0;
         }
         for (auto* it = begin; it < end && count < static_cast<int>(kMaxTrackedTodEntities); ++it) {
             const uintptr_t addr = reinterpret_cast<uintptr_t>(*it);
-            if (IsPlausiblePtr(addr)) {
+            if (ru::seh::IsPlausibleUserPtr(addr)) {
                 outAddrs[count++] = addr;
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
     }
     return count;
 }
@@ -846,7 +836,7 @@ void TryRepairResidentTodEntry(uint8_t* todEnt, uint8_t* entry, size_t entryIdx)
     const uintptr_t busPtr    = *reinterpret_cast<const uintptr_t*>(entry + kOffTodEntryEntityBus);
     void* ve = *reinterpret_cast<void* const*>(entry + kOffTodEntryVeHandle);
     // CRITICAL: onBundleLoaded (0x14077B570) unconditionally dereferences [entry+0x08]->+0x80!
-    if (!IsPlausiblePtr(bundlePtr) || !IsPlausiblePtr(busPtr) || ve != nullptr) {
+    if (!ru::seh::IsPlausibleUserPtr(bundlePtr) || !ru::seh::IsPlausibleUserPtr(busPtr) || ve != nullptr) {
         return;
     }
     const uintptr_t entAddr = reinterpret_cast<uintptr_t>(todEnt);
@@ -930,7 +920,7 @@ void EnsureTodEntryLoadingOrReady(uint8_t* todEnt, uint8_t* entry, size_t entryI
 }
 
 void CleanupStrayLoadingTodBundlesSeh(uint8_t* todEnt) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(todEnt))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(todEnt))) {
         return;
     }
     __try {
@@ -939,7 +929,7 @@ void CleanupStrayLoadingTodBundlesSeh(uint8_t* todEnt) noexcept {
         }
         auto* begin = *reinterpret_cast<uint8_t* const*>(todEnt + kOffTodEntEntriesBegin);
         auto* end   = *reinterpret_cast<uint8_t* const*>(todEnt + kOffTodEntEntriesEnd);
-        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) || end <= begin) {
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) || end <= begin) {
             return;
         }
         const size_t entryCount = static_cast<size_t>(end - begin) / kTodEntryStride;
@@ -965,7 +955,7 @@ void CleanupStrayLoadingTodBundlesSeh(uint8_t* todEnt) noexcept {
                 unloadBundle(todEnt, entry);
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
     }
 }
 
@@ -973,7 +963,7 @@ void CleanupStrayLoadingTodBundlesSeh(uint8_t* todEnt) noexcept {
 // broken setOverrideTime (0x14077D530).
 // Returns: -1 = disabled/invalid (ignored), 0 = still streaming target bundles, 1 = target active!
 int RunCleanTodControllerSeh(uint8_t* todEnt, float targetHours) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(todEnt))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(todEnt))) {
         return -1;
     }
     __try {
@@ -985,7 +975,7 @@ int RunCleanTodControllerSeh(uint8_t* todEnt, float targetHours) noexcept {
         }
         auto* begin = *reinterpret_cast<uint8_t* const*>(todEnt + kOffTodEntEntriesBegin);
         auto* end   = *reinterpret_cast<uint8_t* const*>(todEnt + kOffTodEntEntriesEnd);
-        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) || end <= begin) {
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) || end <= begin) {
             return -1;
         }
         const size_t entryCount = static_cast<size_t>(end - begin) / kTodEntryStride;
@@ -1091,7 +1081,7 @@ int RunCleanTodControllerSeh(uint8_t* todEnt, float targetHours) noexcept {
             }
         }
         return 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return -1;
     }
 }
@@ -1101,7 +1091,7 @@ int RunCleanTodControllerSeh(uint8_t* todEnt, float targetHours) noexcept {
 // ============================================================================
 
 bool ReadWeatherSeh(uint8_t* weatherEnt, float* outRain, float* outSnow, float* outWetness) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(weatherEnt))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(weatherEnt))) {
         return false;
     }
     __try {
@@ -1116,7 +1106,7 @@ bool ReadWeatherSeh(uint8_t* weatherEnt, float* outRain, float* outSnow, float* 
         if (outSnow) *outSnow = s;
         if (outWetness) *outWetness = w;
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return false;
     }
 }
@@ -1125,7 +1115,7 @@ void PumpWeatherEffectsSeh(float currentTodHours) noexcept {
     __try {
         // 1. Pump WeatherQueryEntityUpdater (Pass 0) so WeatherQueryEntity schematic outputs refresh immediately while paused.
         const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalWeatherQueryUpdater);
-        if (IsPlausiblePtr(updater)) {
+        if (ru::seh::IsPlausibleUserPtr(updater)) {
             fb::UpdateInfo ui{};
             ui.deltaTime = 0.0f;
             ui.interpolationFactor = 1.0f;
@@ -1147,17 +1137,17 @@ void PumpWeatherEffectsSeh(float currentTodHours) noexcept {
                 updateCarWeatherFx(fxComp);
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
     }
 }
 
 uint32_t ReadWeatherPropHashSeh(const void* propNotification) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(propNotification))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(propNotification))) {
         return 0u;
     }
     __try {
         return *reinterpret_cast<const uint32_t*>(propNotification);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return 0u;
     }
 }
@@ -1179,7 +1169,7 @@ int WriteAndPumpAllWeatherSeh(float rain, float snow, float wetness, float curre
             PublishFloatCacheData(*reinterpret_cast<void* const*>(weatherEnt + kOffWeatherPropSnow),    snow);
             PublishFloatCacheData(*reinterpret_cast<void* const*>(weatherEnt + kOffWeatherPropWetness), wetness);
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
     }
     PumpWeatherEffectsSeh(currentTodHours);
     return count;
@@ -1210,7 +1200,7 @@ void ReplayWeatherPropNotificationsSeh(uint32_t dirtyMask, float currentTodHours
                 g_hookWeatherOnPropChanged->fastcall<void>(weatherEnt, &propHash);
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
     }
     PumpWeatherEffectsSeh(currentTodHours);
 }
@@ -1261,7 +1251,7 @@ bool UpsertVeShaderParamUnchecked(uint8_t* veState, const char* paramName, float
     for (uint32_t i = 0; i < count; ++i) {
         uint8_t* entry = base + static_cast<size_t>(i) * kVeShaderParamStride;
         const char* existingName = *reinterpret_cast<const char* const*>(entry + kOffVeShaderParamName);
-        if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(existingName)) &&
+        if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(existingName)) &&
             AsciiEqualsIgnoreCase(existingName, paramName)) {
             std::memcpy(entry, vec, sizeof(vec));
             return true;
@@ -1288,7 +1278,7 @@ float ReadVanillaVeCarWetnessUnchecked(const uint8_t* veState) noexcept {
     for (uint32_t i = 0; i < count; ++i) {
         const uint8_t* entry = base + static_cast<size_t>(i) * kVeShaderParamStride;
         const char* name = *reinterpret_cast<const char* const*>(entry + kOffVeShaderParamName);
-        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(name))) {
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(name))) {
             continue;
         }
         if (AsciiEqualsIgnoreCase(name, "WetCarAmount")) {
@@ -1313,7 +1303,7 @@ bool ApplyCarWetnessToVeStateSeh(
     float targetRain,
     float* outVanillaCarWetness,
     CarWetVeDiagStats* outDiag) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(vem))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(vem))) {
         return false;
     }
     __try {
@@ -1354,7 +1344,7 @@ bool ApplyCarWetnessToVeStateSeh(
             outDiag->rainIntensity          = rainIntensity;
         }
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return false;
     }
 }
@@ -1376,8 +1366,8 @@ struct DriverScanStats {
 };
 
 bool IsDriverComponentOnLocalCarSeh(void* driverComp, void* localCar) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(driverComp)) ||
-        !IsPlausiblePtr(reinterpret_cast<uintptr_t>(localCar))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(driverComp)) ||
+        !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(localCar))) {
         return false;
     }
     __try {
@@ -1386,12 +1376,12 @@ bool IsDriverComponentOnLocalCarSeh(void* driverComp, void* localCar) noexcept {
         }
         const uintptr_t col = *reinterpret_cast<const uintptr_t*>(
             static_cast<const uint8_t*>(driverComp) + kOffCompCollectionPtr);
-        if (!IsPlausiblePtr(col)) {
+        if (!ru::seh::IsPlausibleUserPtr(col)) {
             return false;
         }
         void* ownerEntity = *reinterpret_cast<void* const*>(col);
         return ownerEntity == localCar;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return false;
     }
 }
@@ -1411,12 +1401,12 @@ int CollectLocalPlayerDriversSeh(
         __try {
             auto* col = *reinterpret_cast<uint8_t* const*>(
                 static_cast<const uint8_t*>(localCar) + kOffEntityComponentCollection);
-            if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(col))) {
+            if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(col))) {
                 const uint8_t compCount = col[0x08];
                 for (uint8_t i = 0; i < compCount && driverCount < kMaxHiddenDrivers; ++i) {
                     void* comp = *reinterpret_cast<void* const*>(
                         col + 0x10 + static_cast<size_t>(i) * 0x10 + 0x08);
-                    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(comp))) {
+                    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(comp))) {
                         continue;
                     }
                     if (*reinterpret_cast<const uintptr_t*>(comp) != kVtClientAnimatedDriverComp) {
@@ -1425,11 +1415,11 @@ int CollectLocalPlayerDriversSeh(
                     ++driverCompCount;
                     const uintptr_t weakSlot = *reinterpret_cast<const uintptr_t*>(
                         static_cast<const uint8_t*>(comp) + kOffDriverWeakEntitySlot);
-                    if (!IsPlausiblePtr(weakSlot)) {
+                    if (!ru::seh::IsPlausibleUserPtr(weakSlot)) {
                         continue;
                     }
                     const uintptr_t weakToken = *reinterpret_cast<const uintptr_t*>(weakSlot);
-                    if (weakToken < 8ULL || !IsPlausiblePtr(weakToken - 8ULL)) {
+                    if (weakToken < 8ULL || !ru::seh::IsPlausibleUserPtr(weakToken - 8ULL)) {
                         continue;
                     }
                     void* driverEnt = reinterpret_cast<void*>(weakToken - 8ULL);
@@ -1445,7 +1435,7 @@ int CollectLocalPlayerDriversSeh(
                     }
                 }
             }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         }
     }
     if (outDriverCompCount != nullptr) {
@@ -1458,7 +1448,7 @@ bool HideSingleDriverEntitySeh(
     uint8_t* driverEnt,
     DriverScanStats* ioStats,
     HiddenDriverEntry* outEntry) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(driverEnt)) || outEntry == nullptr) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(driverEnt)) || outEntry == nullptr) {
         return false;
     }
     __try {
@@ -1493,18 +1483,18 @@ bool HideSingleDriverEntitySeh(
         //    directly owns non-empty MeshDatas (+0x528..+0x530). Standard char_driver has empty MeshDatas
         //    (skinned mesh is on ClientStaticModelEntity+0xE0) so we do NOT deactivate ANT animation there.
         auto* col = *reinterpret_cast<uint8_t* const*>(driverEnt + kOffEntityComponentCollection);
-        if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(col))) {
+        if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(col))) {
             const uint8_t compCount = col[0x08];
             for (uint8_t i = 0; i < compCount; ++i) {
                 void* comp = *reinterpret_cast<void* const*>(col + 0x10 + static_cast<size_t>(i) * 0x10 + 0x08);
-                if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(comp)) ||
+                if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(comp)) ||
                     *reinterpret_cast<const uintptr_t*>(comp) != kVtClientAntAnimatableComp) {
                     continue;
                 }
                 auto* compBytes = static_cast<uint8_t*>(comp);
                 auto* vecBegin = *reinterpret_cast<void* const* const*>(compBytes + kOffAntAnimMeshVecBegin);
                 auto* vecEnd   = *reinterpret_cast<void* const* const*>(compBytes + kOffAntAnimMeshVecEnd);
-                if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(vecBegin)) &&
+                if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(vecBegin)) &&
                     vecEnd > vecBegin && (vecEnd - vecBegin) <= 32 &&
                     compBytes[kOffAntAnimActiveFlag] != 0u) {
                     auto setActive = reinterpret_cast<FnAntAnimSetActive>(kAddrAntAnimSetActive);
@@ -1535,7 +1525,7 @@ bool HideSingleDriverEntitySeh(
             return true;
         }
         return false;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return false;
     }
 }
@@ -1580,7 +1570,7 @@ bool VerifyHiddenDriverStillAlive(
             break;
         }
     }
-    if (!driverAlive || !IsPlausiblePtr(reinterpret_cast<uintptr_t>(entry.driverEntity))) {
+    if (!driverAlive || !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(entry.driverEntity))) {
         return false;
     }
     const uintptr_t entVt = *reinterpret_cast<const uintptr_t*>(entry.driverEntity);
@@ -1611,9 +1601,9 @@ bool RestoreSingleDriverSeh(
             restoredAny = true;
         }
 
-        if (e.deactivatedAntAnim != 0u && IsPlausiblePtr(reinterpret_cast<uintptr_t>(e.antAnimComp))) {
+        if (e.deactivatedAntAnim != 0u && ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(e.antAnimComp))) {
             auto* col = *reinterpret_cast<uint8_t* const*>(driverEnt + kOffEntityComponentCollection);
-            if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(col))) {
+            if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(col))) {
                 const uint8_t compCount = col[0x08];
                 for (uint8_t i = 0; i < compCount; ++i) {
                     void* comp = *reinterpret_cast<void* const*>(col + 0x10 + static_cast<size_t>(i) * 0x10 + 0x08);
@@ -1628,7 +1618,7 @@ bool RestoreSingleDriverSeh(
             }
         }
         return restoredAny;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return false;
     }
 }
@@ -1648,7 +1638,7 @@ int PruneStaleHiddenDriversSeh(
                 ++kept;
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return kept;
     }
     return kept;
@@ -1694,12 +1684,12 @@ void FireLightOffWithSubComps(uint8_t* comp, uint32_t eventHash) noexcept {
 
     auto* begin = *reinterpret_cast<uint8_t* const*>(comp + kOffLightSubCompBegin);
     auto* end   = *reinterpret_cast<uint8_t* const*>(comp + kOffLightSubCompEnd);
-    if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) &&
+    if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) &&
         end > begin && ((end - begin) % 0x10) == 0 && ((end - begin) / 0x10) <= 64) {
         for (uint8_t* it = begin; it < end; it += 0x10) {
             if (it[0x08] != 0) {
                 void* sub = *reinterpret_cast<void* const*>(it);
-                if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(sub))) {
+                if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(sub))) {
                     fireSubOff(sub, eventHash);
                 }
             }
@@ -1728,7 +1718,7 @@ bool SnapshotLightsSeh(void* car, LightSnapshot* out) noexcept {
         out->flagReverse     = lc[kOffLightFlagReverse];
         out->valid = true;
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         out->valid = false;
         return false;
     }
@@ -1739,7 +1729,7 @@ void ApplyLightsToCompSeh(
     const LightSnapshot* snap,
     const PhotoModeWorldState* st,
     bool restoreOnly) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(lc)) || snap == nullptr || !snap->valid) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(lc)) || snap == nullptr || !snap->valid) {
         return;
     }
     __try {
@@ -1843,7 +1833,7 @@ void ApplyLightsToCompSeh(
             lc[kOffLightFlagHazardsB] = snap->flagHazardsB;
             lc[kOffLightFlagReverse]  = snap->flagReverse;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
     }
 }
 
@@ -1856,47 +1846,47 @@ int CollectComponentsByVtableSeh(
     uintptr_t expectedVtable,
     void* outComps[kMaxAeroComps],
     int maxComps) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(entity)) || outComps == nullptr || maxComps <= 0) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(entity)) || outComps == nullptr || maxComps <= 0) {
         return 0;
     }
     int found = 0;
     __try {
         auto* col = *reinterpret_cast<uint8_t* const*>(
             static_cast<const uint8_t*>(entity) + kOffEntityComponentCollection);
-        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(col))) {
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(col))) {
             return 0;
         }
         const uint8_t count = col[0x08];
         for (uint8_t i = 0; i < count && found < maxComps; ++i) {
             const uint8_t* entry = col + 0x10 + static_cast<size_t>(i) * 0x10;
             void* comp = *reinterpret_cast<void* const*>(entry + 0x08);
-            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(comp))) {
+            if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(comp))) {
                 continue;
             }
             if (*reinterpret_cast<const uintptr_t*>(comp) == expectedVtable) {
                 outComps[found++] = comp;
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
     }
     return found;
 }
 
 void* ReadCarEntityBusSeh(void* car) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(car))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(car))) {
         return nullptr;
     }
     __try {
         const uintptr_t bus = *reinterpret_cast<const uintptr_t*>(
             static_cast<const uint8_t*>(car) + kOffSpatialEntityBus);
-        return IsPlausiblePtr(bus) ? reinterpret_cast<void*>(bus) : nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return ru::seh::IsPlausibleUserPtr(bus) ? reinterpret_cast<void*>(bus) : nullptr;
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return nullptr;
     }
 }
 
 float ReadAnimMaxWingMovementSeh(void* animComp) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(animComp))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(animComp))) {
         return 1.0f;
     }
     __try {
@@ -1905,7 +1895,7 @@ float ReadAnimMaxWingMovementSeh(void* animComp) noexcept {
         }
         const uintptr_t dataPtr = *reinterpret_cast<const uintptr_t*>(
             static_cast<const uint8_t*>(animComp) + kOffAnimData);
-        if (!IsPlausiblePtr(dataPtr)) {
+        if (!ru::seh::IsPlausibleUserPtr(dataPtr)) {
             return 1.0f;
         }
         float maxWing = 1.0f;
@@ -1914,31 +1904,31 @@ float ReadAnimMaxWingMovementSeh(void* animComp) noexcept {
             return 1.0f;
         }
         return (std::clamp)(maxWing, 0.0f, 1.0f);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return 1.0f;
     }
 }
 
 int SnapshotVehicleValueTrackersSeh(void* carBus, AeroSnapshot* out) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(carBus)) || out == nullptr) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(carBus)) || out == nullptr) {
         return 0;
     }
     int count = 0;
     __try {
         const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalClientValTrackUpdater);
-        if (!IsPlausiblePtr(updater)) {
+        if (!ru::seh::IsPlausibleUserPtr(updater)) {
             return 0;
         }
         const auto* u8    = reinterpret_cast<const uint8_t*>(updater);
         const auto* begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
         const auto* end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
-        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) ||
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) ||
             end <= begin || (end - begin) > 4096) {
             return 0;
         }
         for (auto* it = begin; it < end && count < kMaxAeroTrackers; ++it) {
             auto* ent = static_cast<uint8_t*>(*it);
-            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(ent))) {
+            if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(ent))) {
                 continue;
             }
             if (*reinterpret_cast<const uintptr_t*>(ent) != kVtValueTrackingEntity) {
@@ -1953,7 +1943,7 @@ int SnapshotVehicleValueTrackersSeh(void* carBus, AeroSnapshot* out) noexcept {
             out->trackerOrigValues[count] = std::isfinite(curVal) ? curVal : 0.0f;
             ++count;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
     }
     out->trackerCount = count;
     return count;
@@ -1982,7 +1972,7 @@ bool SnapshotAeroSeh(void* car, AeroSnapshot* out) noexcept {
                 sizeof(out->values[i]));
         }
         out->valid = true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         *out = AeroSnapshot{};
         return false;
     }
@@ -1993,7 +1983,7 @@ bool SnapshotAeroSeh(void* car, AeroSnapshot* out) noexcept {
 }
 
 bool WriteAeroValuesToCompSeh(void* animComp, const float values[8]) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(animComp)) || values == nullptr) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(animComp)) || values == nullptr) {
         return false;
     }
     __try {
@@ -2011,17 +2001,17 @@ bool WriteAeroValuesToCompSeh(void* animComp, const float values[8]) noexcept {
         for (size_t i = 0; i < 8; ++i) {
             uint8_t* writer = compBytes + kOffAnimAeroWritersBase + i * kAnimAeroWriterStride;
             const uintptr_t proxySource = *reinterpret_cast<const uintptr_t*>(writer + 0x08);
-            if (IsPlausiblePtr(proxySource)) {
+            if (ru::seh::IsPlausibleUserPtr(proxySource)) {
                 writeFloat(writer, &values[i]);
             } else {
                 std::memcpy(writer + 0x18, &values[i], sizeof(float));
                 void* cacheData = *reinterpret_cast<void* const*>(writer + 0x20);
-                if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(cacheData))) {
+                if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(cacheData))) {
                     PublishFloatCacheData(cacheData, values[i]);
                 }
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return false;
     }
     // 3. Synchronize DriverAndAero's SideTable prev history immediately so unpausing never
@@ -2031,7 +2021,7 @@ bool WriteAeroValuesToCompSeh(void* animComp, const float values[8]) noexcept {
 }
 
 int SyncVehicleValueTrackersSeh(void* carBus, const AeroSnapshot* restoreSnap) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(carBus))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(carBus))) {
         return 0;
     }
     if (restoreSnap == nullptr && !g_valTrackHelpersVerified.load(std::memory_order_acquire)) {
@@ -2040,13 +2030,13 @@ int SyncVehicleValueTrackersSeh(void* carBus, const AeroSnapshot* restoreSnap) n
     int updated = 0;
     __try {
         const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalClientValTrackUpdater);
-        if (!IsPlausiblePtr(updater)) {
+        if (!ru::seh::IsPlausibleUserPtr(updater)) {
             return 0;
         }
         const auto* u8    = reinterpret_cast<const uint8_t*>(updater);
         const auto* begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
         const auto* end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
-        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) ||
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) ||
             end <= begin || (end - begin) > 4096) {
             return 0;
         }
@@ -2056,7 +2046,7 @@ int SyncVehicleValueTrackersSeh(void* carBus, const AeroSnapshot* restoreSnap) n
 
         for (auto* it = begin; it < end; ++it) {
             auto* ent = static_cast<uint8_t*>(*it);
-            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(ent))) {
+            if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(ent))) {
                 continue;
             }
             if (*reinterpret_cast<const uintptr_t*>(ent) != kVtValueTrackingEntity) {
@@ -2079,13 +2069,13 @@ int SyncVehicleValueTrackersSeh(void* carBus, const AeroSnapshot* restoreSnap) n
                 }
             } else {
                 void* entData = *reinterpret_cast<void* const*>(ent + kOffEntityData);
-                if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(entData))) {
+                if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(entData))) {
                     uint8_t busInfo[32]{};
                     uint8_t propRef[16]{};
                     getBusInfo(carBus, busInfo);
                     void* refPtr = getTarget(entData, propRef, busInfo);
                     const void* valPtr = propGetPtr(refPtr, reinterpret_cast<const void*>(kTiFloat32));
-                    if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(valPtr))) {
+                    if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(valPtr))) {
                         std::memcpy(&newVal, valPtr, sizeof(float));
                         if (std::isfinite(newVal)) {
                             hasVal = true;
@@ -2100,18 +2090,18 @@ int SyncVehicleValueTrackersSeh(void* carBus, const AeroSnapshot* restoreSnap) n
 
             std::memcpy(ent + kOffValTrackCurrentVal, &newVal, sizeof(float));
             void* outCache = *reinterpret_cast<void* const*>(ent + kOffValTrackOutCache);
-            if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(outCache))) {
+            if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(outCache))) {
                 PublishFloatCacheData(outCache, newVal);
             }
             ++updated;
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
     }
     return updated;
 }
 
 int PumpVehicleAeroSequencesSeh(void* carBus) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(carBus)) ||
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(carBus)) ||
         !g_seqUpdateSingleVerified.load(std::memory_order_acquire)) {
         return 0;
     }
@@ -2121,19 +2111,19 @@ int PumpVehicleAeroSequencesSeh(void* carBus) noexcept {
         const auto* updaters = reinterpret_cast<const uintptr_t*>(kGlobalClientSeqUpdaters);
         for (int pass = 0; pass < 9; ++pass) {
             const uintptr_t updater = updaters[pass];
-            if (!IsPlausiblePtr(updater)) {
+            if (!ru::seh::IsPlausibleUserPtr(updater)) {
                 continue;
             }
             const auto* u8    = reinterpret_cast<const uint8_t*>(updater);
             const auto* begin = *reinterpret_cast<void* const* const*>(u8 + 0x18);
             const auto* end   = *reinterpret_cast<void* const* const*>(u8 + 0x20);
-            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(begin)) ||
+            if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) ||
                 end <= begin || (end - begin) > 4096) {
                 continue;
             }
             for (auto* it = begin; it < end; ++it) {
                 auto* seq = static_cast<uint8_t*>(*it);
-                if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(seq))) {
+                if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(seq))) {
                     continue;
                 }
                 if (*reinterpret_cast<const uintptr_t*>(seq) != kVtSequenceEntity) {
@@ -2143,7 +2133,7 @@ int PumpVehicleAeroSequencesSeh(void* carBus) noexcept {
                     continue;
                 }
                 const auto* extTimePtr = *reinterpret_cast<const float* const*>(seq + kOffSeqExternalTimePtr);
-                if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(extTimePtr))) {
+                if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(extTimePtr))) {
                     continue;
                 }
                 const float extTime = *extTimePtr;
@@ -2163,7 +2153,7 @@ int PumpVehicleAeroSequencesSeh(void* carBus) noexcept {
                 ++updated;
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
     }
     return updated;
 }
@@ -2239,17 +2229,17 @@ bool IsAeroCompStagedForOverride(const void* comp) noexcept {
 // Caller must invoke inside an SEH __try block.
 bool IsAnimWriterConnectedRaw(const uint8_t* writer) noexcept {
     const uintptr_t directCache = *reinterpret_cast<const uintptr_t*>(writer + kOffWriterDirectCache);
-    if (IsPlausiblePtr(directCache)) {
+    if (ru::seh::IsPlausibleUserPtr(directCache)) {
         return true;
     }
 
     const uintptr_t proxySource = *reinterpret_cast<const uintptr_t*>(writer + kOffWriterProxySource);
-    if (!IsPlausiblePtr(proxySource)) {
+    if (!ru::seh::IsPlausibleUserPtr(proxySource)) {
         return false;
     }
     const uintptr_t begin = *reinterpret_cast<const uintptr_t*>(proxySource + 0x00ULL);
     const uintptr_t end   = *reinterpret_cast<const uintptr_t*>(proxySource + 0x08ULL);
-    if (!IsPlausiblePtr(begin) || end <= begin || ((end - begin) % 0x10ULL) != 0ULL) {
+    if (!ru::seh::IsPlausibleUserPtr(begin) || end <= begin || ((end - begin) % 0x10ULL) != 0ULL) {
         return false;
     }
     const size_t entryCount = static_cast<size_t>((end - begin) / 0x10ULL);
@@ -2266,7 +2256,7 @@ bool IsAnimWriterConnectedRaw(const uint8_t* writer) noexcept {
             continue;
         }
         const uintptr_t proxy = *reinterpret_cast<const uintptr_t*>(entry);
-        if (!IsPlausiblePtr(proxy)) {
+        if (!ru::seh::IsPlausibleUserPtr(proxy)) {
             continue;
         }
         const uint8_t slot = *reinterpret_cast<const uint8_t*>(proxy + kOffProxySlotMapBase + propIdx);
@@ -2274,12 +2264,12 @@ bool IsAnimWriterConnectedRaw(const uint8_t* writer) noexcept {
             continue;
         }
         const uintptr_t cacheTable = *reinterpret_cast<const uintptr_t*>(proxy + kOffProxyCacheTable);
-        if (!IsPlausiblePtr(cacheTable)) {
+        if (!ru::seh::IsPlausibleUserPtr(cacheTable)) {
             continue;
         }
         const uintptr_t proxyCache = *reinterpret_cast<const uintptr_t*>(
             cacheTable + static_cast<uintptr_t>(slot) * sizeof(uintptr_t));
-        if (IsPlausiblePtr(proxyCache)) {
+        if (ru::seh::IsPlausibleUserPtr(proxyCache)) {
             return true;
         }
     }
@@ -2299,7 +2289,7 @@ PlayerVehicleAeroCapabilities QueryCarAeroCapabilitiesSeh(void* car) noexcept {
     __try {
         for (int c = 0; c < compCount; ++c) {
             const auto* compBytes = static_cast<const uint8_t*>(comps[c]);
-            if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(compBytes)) ||
+            if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(compBytes)) ||
                 *reinterpret_cast<const uintptr_t*>(compBytes) != kVtClientAnimationComp) {
                 continue;
             }
@@ -2313,7 +2303,7 @@ PlayerVehicleAeroCapabilities QueryCarAeroCapabilitiesSeh(void* car) noexcept {
                 }
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return PlayerVehicleAeroCapabilities{};
     }
     return caps;
@@ -2390,19 +2380,19 @@ bool CheckIsCopVehicleSeh(void* car) noexcept {
     __try {
         return *reinterpret_cast<void* const*>(
             static_cast<const uint8_t*>(lightComp) + kOffLightCopComponent) != nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return false;
     }
 }
 
 bool TryDriverKeepAliveWhilePhotoModeSeh(void* driverComp) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(driverComp))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(driverComp))) {
         return false;
     }
     __try {
         const uintptr_t weakSlot = *reinterpret_cast<const uintptr_t*>(
             static_cast<const uint8_t*>(driverComp) + kOffDriverWeakEntitySlot);
-        if (IsPlausiblePtr(weakSlot) && *reinterpret_cast<const uintptr_t*>(weakSlot) != 0) {
+        if (ru::seh::IsPlausibleUserPtr(weakSlot) && *reinterpret_cast<const uintptr_t*>(weakSlot) != 0) {
             // Driver is already spawned: keep runtime parameters updated without running the
             // 15.8m camera distance-cull branch so telephoto Photo Mode shots never hide the driver.
             auto updateRuntime = reinterpret_cast<FnDriverUpdateRuntime>(kAddrDriverUpdateRuntimeParam);
@@ -2410,7 +2400,7 @@ bool TryDriverKeepAliveWhilePhotoModeSeh(void* driverComp) noexcept {
             return true;
         }
         return false;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return false;
     }
 }

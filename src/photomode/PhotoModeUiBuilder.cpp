@@ -8,12 +8,6 @@
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 
 #include <algorithm>
@@ -151,12 +145,12 @@ void HarvestHudResourcesRecursive(
     std::unordered_set<uintptr_t>& visited,
     std::unordered_set<uintptr_t>& seenMappings,
     HarvestedHudResources& out) {
-    if (depth > 8 || !IsPlausibleAddr(widgetBpAddr) || !visited.insert(widgetBpAddr).second) {
+    if (depth > 8 || !IsPlausibleUserPtr(widgetBpAddr) || !visited.insert(widgetBpAddr).second) {
         return;
     }
 
     uintptr_t rootObj = 0;
-    if (!SafeReadPtr(widgetBpAddr + 0x40, rootObj) || !IsPlausibleAddr(rootObj)) {
+    if (!SafeReadPtr(widgetBpAddr + 0x40, rootObj) || !IsPlausibleUserPtr(rootObj)) {
         return;
     }
 
@@ -169,7 +163,7 @@ void HarvestHudResourcesRecursive(
     const size_t mappingCount = ReadFbArraySpan<void*>(rootObj + 0x28, mappings);
     for (size_t mi = 0; mi < mappingCount && mi < 128; ++mi) {
         const auto mAddr = reinterpret_cast<uintptr_t>(mappings[mi]);
-        if (!IsPlausibleAddr(mAddr) || !seenMappings.insert(mAddr).second) {
+        if (!IsPlausibleUserPtr(mAddr) || !seenMappings.insert(mAddr).second) {
             continue;
         }
         out.textureMappings.push_back(mappings[mi]);
@@ -210,7 +204,7 @@ void HarvestHudResourcesRecursive(
 
             if (elemVft == vfts.widgetRef) {
                 uintptr_t childBp = 0;
-                if (SafeReadPtr(elemAddr + 0x18, childBp) && IsPlausibleAddr(childBp)) {
+                if (SafeReadPtr(elemAddr + 0x18, childBp) && IsPlausibleUserPtr(childBp)) {
                     HarvestHudResourcesRecursive(childBp, vfts, depth + 1, visited, seenMappings, out);
                 }
                 continue;
@@ -219,7 +213,7 @@ void HarvestHudResourcesRecursive(
             if (vfts.IsTextFieldBase(elemVft)) {
                 uintptr_t fontPtr = 0;
                 const char* fontName = nullptr;
-                if (SafeReadPtr(elemAddr + 0x100, fontPtr) && IsPlausibleAddr(fontPtr) &&
+                if (SafeReadPtr(elemAddr + 0x100, fontPtr) && IsPlausibleUserPtr(fontPtr) &&
                     SafeReadCStr(fontPtr + 0x10, fontName) && fontName && fontName[0] != '\0') {
                     ConsiderHarvestedFont(reinterpret_cast<void*>(fontPtr), fontName, out);
                 }
@@ -1276,7 +1270,7 @@ void PatchDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
         uintptr_t childBp  = 0;
         const char* childName = nullptr;
         if (SafeReadPtr(objAddr, vft) && vft == screenRenderVft &&
-            SafeReadPtr(objAddr + 0x18, childBp) && IsPlausibleAddr(childBp) &&
+            SafeReadPtr(objAddr + 0x18, childBp) && IsPlausibleUserPtr(childBp) &&
             SafeReadCStr(childBp + 0x10, childName) && childName) {
             if (std::strcmp(childName, kPhotoModeBlueprintName) == 0) {
                 alreadyHasPhotoScreen = true;
@@ -1320,12 +1314,12 @@ void PatchDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
     ReleaseSRWLockShared(&g_blueprintLock);
     auto isCachedFontLive = [](void* fontPtr, const char* expectedSubstr) noexcept -> bool {
         const uintptr_t addr = reinterpret_cast<uintptr_t>(fontPtr);
-        if (!IsPlausibleAddr(addr)) {
+        if (!IsPlausibleUserPtr(addr)) {
             return false;
         }
         uintptr_t vtbl = 0;
         const char* fontName = nullptr;
-        return SafeReadPtr(addr, vtbl) && IsPlausibleAddr(vtbl) &&
+        return SafeReadPtr(addr, vtbl) && IsPlausibleUserPtr(vtbl) &&
                SafeReadCStr(addr + 0x10, fontName) && fontName &&
                ContainsIgnoreCase(fontName, expectedSubstr);
     };
@@ -1381,7 +1375,7 @@ void PatchDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
     }
     const auto psAddr = reinterpret_cast<uintptr_t>(photoScreenData);
     uintptr_t origCppScreenData = 0;
-    if (SafeReadPtr(psAddr + 0x90, origCppScreenData) && IsPlausibleAddr(origCppScreenData)) {
+    if (SafeReadPtr(psAddr + 0x90, origCppScreenData) && IsPlausibleUserPtr(origCppScreenData)) {
         if (void* clonedCppScreen = CloneDataContainer(reinterpret_cast<const void*>(origCppScreenData), 0x28)) {
             *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(clonedCppScreen) + 0x27) = 0; // LayoutWithSafeZone = false
             *reinterpret_cast<void**>(psAddr + 0x90) = clonedCppScreen;
@@ -1457,7 +1451,7 @@ void PatchDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
 }
 
 void TryHarvestStaticBundleFonts(uintptr_t bpAddr) noexcept {
-    if (!IsPlausibleAddr(bpAddr)) {
+    if (!IsPlausibleUserPtr(bpAddr)) {
         return;
     }
     uintptr_t bpVft = 0;
@@ -1471,7 +1465,7 @@ void TryHarvestStaticBundleFonts(uintptr_t bpAddr) noexcept {
     }
 
     uintptr_t rootObj = 0;
-    if (!SafeReadPtr(bpAddr + 0x40, rootObj) || !IsPlausibleAddr(rootObj)) {
+    if (!SafeReadPtr(bpAddr + 0x40, rootObj) || !IsPlausibleUserPtr(rootObj)) {
         return;
     }
 
@@ -1508,7 +1502,7 @@ void TryHarvestStaticBundleFonts(uintptr_t bpAddr) noexcept {
             }
             uintptr_t fontPtr = 0;
             const char* fontName = nullptr;
-            if (SafeReadPtr(elemAddr + 0x100, fontPtr) && IsPlausibleAddr(fontPtr) &&
+            if (SafeReadPtr(elemAddr + 0x100, fontPtr) && IsPlausibleUserPtr(fontPtr) &&
                 SafeReadCStr(fontPtr + 0x10, fontName) && fontName) {
                 if (!foundTitle && ContainsIgnoreCase(fontName, "FrontEndTitle")) {
                     foundTitle = reinterpret_cast<void*>(fontPtr);

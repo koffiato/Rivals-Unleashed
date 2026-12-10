@@ -7,14 +7,9 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 #include "display/SmaaT2xFix.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi1_4.h>
@@ -167,24 +162,6 @@ struct ActiveHookCallGuard {
     ActiveHookCallGuard& operator=(const ActiveHookCallGuard&) = delete;
 };
 
-constexpr bool IsPlausiblePtr(uintptr_t addr) noexcept {
-    return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
-}
-
-bool VerifyPdataBoundsContaining(uintptr_t siteAddr, uintptr_t expectedStart, uintptr_t expectedMinEnd) noexcept {
-    DWORD64 imageBase = 0;
-    const PRUNTIME_FUNCTION rtFn = RtlLookupFunctionEntry(siteAddr, &imageBase, nullptr);
-    if (!rtFn || imageBase == 0) {
-        return false;
-    }
-    const uintptr_t actualStart = static_cast<uintptr_t>(imageBase) + rtFn->BeginAddress;
-    const uintptr_t actualEnd   = static_cast<uintptr_t>(imageBase) + rtFn->EndAddress;
-    return actualStart == expectedStart &&
-           actualEnd >= expectedMinEnd &&
-           siteAddr >= actualStart &&
-           siteAddr < actualEnd;
-}
-
 // Exact Frostbite 3 GameRenderer::buildViews (0x1402A89A9..0x1402A89FD) scaling math:
 void ComputeFrostbiteScaledDimensions(
     uint32_t vpW,
@@ -210,7 +187,7 @@ bool ReadDrawViewContextSeh(
     uintptr_t r14,
     uintptr_t rbx,
     DrawViewFrameInfo& outInfo) noexcept {
-    if (!IsPlausiblePtr(rsi) || !IsPlausiblePtr(r15) || !IsPlausiblePtr(r14)) {
+    if (!ru::seh::IsPlausibleUserPtr(rsi) || !ru::seh::IsPlausibleUserPtr(r15) || !ru::seh::IsPlausibleUserPtr(r14)) {
         return false;
     }
 
@@ -229,7 +206,7 @@ bool ReadDrawViewContextSeh(
         outInfo.d3dCtx       = *reinterpret_cast<ID3D11DeviceContext* const*>(r14 + kOffDx11CtxD3dContext);
 
         const uintptr_t wrsAddr = *reinterpret_cast<const uintptr_t*>(r15 + kOffWorldRendererSettings);
-        if (IsPlausiblePtr(wrsAddr)) {
+        if (ru::seh::IsPlausibleUserPtr(wrsAddr)) {
             outInfo.aaMode = *reinterpret_cast<const int32_t*>(wrsAddr + kOffWrsPostProcessAaMode);
         } else {
             outInfo.aaMode = -1;
@@ -245,7 +222,7 @@ bool ReadDrawViewContextSeh(
         return false;
     }
 
-    return IsPlausiblePtr(reinterpret_cast<uintptr_t>(outInfo.d3dCtx)) &&
+    return ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(outInfo.d3dCtx)) &&
            outInfo.wInt >= kMinCaptureDim &&
            outInfo.hInt >= kMinCaptureDim &&
            outInfo.wInt <= kMaxD3d11TextureDim &&
@@ -258,7 +235,7 @@ bool ReadDx11TexturePointersSeh(
     ID3D11Texture2D*& outTex) noexcept {
     outSrv = nullptr;
     outTex = nullptr;
-    if (!IsPlausiblePtr(fbTexAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(fbTexAddr)) {
         return false;
     }
     __try {
@@ -274,12 +251,12 @@ bool ReadDx11TexturePointersSeh(
 
 bool ReadDx11RenderTargetRtv0Seh(uintptr_t rtAddr, ID3D11RenderTargetView*& outRtv0) noexcept {
     outRtv0 = nullptr;
-    if (!IsPlausiblePtr(rtAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(rtAddr)) {
         return false;
     }
     __try {
         outRtv0 = *reinterpret_cast<ID3D11RenderTargetView* const*>(rtAddr + kOffDx11RtRtv0);
-        return IsPlausiblePtr(reinterpret_cast<uintptr_t>(outRtv0));
+        return ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(outRtv0));
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         outRtv0 = nullptr;
         return false;
@@ -288,7 +265,7 @@ bool ReadDx11RenderTargetRtv0Seh(uintptr_t rtAddr, ID3D11RenderTargetView*& outR
 
 bool QueryTexture2DFromViewSeh(ID3D11View* view, ID3D11Texture2D*& outTex2d) noexcept {
     outTex2d = nullptr;
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(view))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(view))) {
         return false;
     }
     ID3D11Resource* res = nullptr;
@@ -312,7 +289,7 @@ bool QueryTexture2DFromViewSeh(ID3D11View* view, ID3D11Texture2D*& outTex2d) noe
 
 bool AddRefTexture2DSeh(ID3D11Texture2D* rawTex, ID3D11Texture2D*& outTex2d) noexcept {
     outTex2d = nullptr;
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(rawTex))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(rawTex))) {
         return false;
     }
     __try {
@@ -1587,19 +1564,6 @@ bool WriteLosslessPngWic(
     return ok;
 }
 
-std::string WideToUtf8BestEffort(const std::wstring& w) {
-    if (w.empty()) {
-        return {};
-    }
-    const int needed = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    if (needed <= 0) {
-        return {};
-    }
-    std::string out(static_cast<size_t>(needed), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), out.data(), needed, nullptr, nullptr);
-    return out;
-}
-
 void ProcessEncodeJob(EncodeJob& job) noexcept {
     bool ok = false;
     std::wstring outPath;
@@ -1620,7 +1584,7 @@ void ProcessEncodeJob(EncodeJob& job) noexcept {
             outPath = BuildUniquePngPath(outW, outH, job.captureTime);
             ok = WriteLosslessPngWic(outPath, outW, outH, bgrData, job.exif, job.captureTime);
             if (ok && !g_shuttingDown.load(std::memory_order_acquire)) {
-                const std::string utf8Path = WideToUtf8BestEffort(outPath);
+                const std::string utf8Path = ru::mem::WideToUtf8(outPath);
                 log::Info("PhotoModeCapture: saved lossless PNG with EXIF (%ux%u) -> %s",
                           outW, outH, utf8Path.empty() ? "<path>" : utf8Path.c_str());
             }
@@ -1882,7 +1846,12 @@ void InstallPhotoModeCapture() noexcept {
         return;
     }
 
-    if (!VerifyPdataBoundsContaining(kAddrDrawViewPreResample, kAddrDrawViewStart, kAddrDrawViewMinEnd) ||
+    if (!ru::hooks::VerifyFunctionPdataContaining(
+            kAddrDrawViewPreResample,
+            kAddrDrawViewStart,
+            kAddrDrawViewMinEnd,
+            "WorldRenderer::drawView",
+            false) ||
         !mem::IsMemoryReadable(kAddrDrawViewPreResample, sizeof(kSigDrawViewPreResample)) ||
         std::memcmp(
             reinterpret_cast<const void*>(kAddrDrawViewPreResample),
@@ -1911,12 +1880,13 @@ void InstallPhotoModeCapture() noexcept {
         return;
     }
 
-    auto midRes = safetyhook::MidHook::create(
-        reinterpret_cast<void*>(kAddrDrawViewPreResample),
-        &MidHook_DrawViewPreResample);
-    if (!midRes) {
-        log::Error("PhotoModeCapture: failed to install mid-hook at 0x%llX.",
-                   static_cast<unsigned long long>(kAddrDrawViewPreResample));
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 200);
+    if (!tx.AddMid(
+            g_midHookDrawViewPreResample,
+            kAddrDrawViewPreResample,
+            &MidHook_DrawViewPreResample,
+            "WorldRenderer::drawView (PhotoModeCapture)")) {
         g_workerStop.store(true, std::memory_order_release);
         SetEvent(g_workerWakeEvent);
         WaitForSingleObject(g_workerThread, 1000U);
@@ -1927,7 +1897,7 @@ void InstallPhotoModeCapture() noexcept {
         g_installed.store(false, std::memory_order_release);
         return;
     }
-    g_midHookDrawViewPreResample = std::move(*midRes);
+    tx.Commit();
 
     log::Info("PhotoModeCapture: armed WorldRenderer::drawView pre-resample mid-hook @ 0x%llX + WIC lossless PNG worker.",
               static_cast<unsigned long long>(kAddrDrawViewPreResample));

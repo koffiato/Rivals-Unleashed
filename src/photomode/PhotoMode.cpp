@@ -3,13 +3,16 @@
 
 #include "core/Config.h"
 #include "core/EngineSettings.h"
+#include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 #include "display/DiaphragmDof.h"
 #include "display/DisplayAndInputFix.h"
 #include "gameplay/SinglePlayerPauseFix.h"
 #include "interpolation/CameraInterpolation.h"
+#include "photomode/PhotoModeCamera.h"
 #include "photomode/PhotoModeCapture.h"
 #include "photomode/PhotoModeEffects.h"
 #include "photomode/PhotoModeLutLoader.h"
@@ -31,11 +34,14 @@
 namespace ru::photomode {
 namespace {
 
+enum class State : uint8_t {
+    Inactive = 0,
+    Active   = 1,
+};
+
 // ============================================================================
 // Verified NFS14.exe v1.4.0.0 x64 Addresses, Bounds & Prologues
 // ============================================================================
-
-constexpr uintptr_t kExeImageBase = 0x140000000ULL;
 
 constexpr uintptr_t kGlobalMainPtr              = 0x141A4A868ULL; // fb::Main*
 constexpr uintptr_t kAddrMainIsServerReady      = 0x14000CB40ULL; // Main::vt[12] (+0x60)
@@ -162,7 +168,6 @@ constexpr WORD kXInputDpadDown      = 0x0002u;
 constexpr WORD kXInputDpadLeft      = 0x0004u;
 constexpr WORD kXInputDpadRight     = 0x0008u;
 constexpr WORD kXInputStart         = 0x0010u;
-constexpr WORD kXInputBack          = 0x0020u;
 constexpr WORD kXInputLeftThumb     = 0x0040u; // L3
 constexpr WORD kXInputRightThumb    = 0x0080u; // R3
 constexpr WORD kXInputLeftShoulder  = 0x0100u; // LB
@@ -377,23 +382,6 @@ struct ScopedActiveHookCall {
 // Low-Level Verification, Timing & SEH Safety Helpers
 // ============================================================================
 
-constexpr bool IsValidUserPtr(uintptr_t addr) noexcept {
-    return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
-}
-
-bool VerifyPdataBounds(uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
-    DWORD64 imageBase = 0;
-    const RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(
-        static_cast<DWORD64>(expectedBegin),
-        &imageBase,
-        nullptr);
-    if (!rf || imageBase != kExeImageBase) {
-        return false;
-    }
-    return (imageBase + static_cast<uintptr_t>(rf->BeginAddress)) == expectedBegin &&
-           (imageBase + static_cast<uintptr_t>(rf->EndAddress)) == expectedEnd;
-}
-
 ULONGLONG GetMonotonicTimeMs() noexcept {
     int64_t freq = g_qpcFreq.load(std::memory_order_relaxed);
     if (freq <= 0) {
@@ -423,7 +411,7 @@ bool IsWindowFocusedSeh() noexcept {
 
 void CopySafeAsciiName(const char* src, char (&dst)[64]) noexcept {
     dst[0] = '\0';
-    if (!IsValidUserPtr(reinterpret_cast<uintptr_t>(src))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(src))) {
         return;
     }
     size_t i = 0;
@@ -498,7 +486,7 @@ void ClearEnterWorldEntities() noexcept {
 }
 
 bool IsEnterWorldVtableSeh(uintptr_t entityAddr) noexcept {
-    if (!IsValidUserPtr(entityAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(entityAddr)) {
         return false;
     }
     __try {
@@ -511,7 +499,7 @@ bool IsEnterWorldVtableSeh(uintptr_t entityAddr) noexcept {
 bool IsCinematicLetterBoxActiveSeh() noexcept {
     __try {
         const uintptr_t lb = *reinterpret_cast<const uintptr_t*>(kGlobalLetterBoxUpdater);
-        if (!IsValidUserPtr(lb) || *reinterpret_cast<const uintptr_t*>(lb) != kVtableLetterBoxUpdater) {
+        if (!ru::seh::IsPlausibleUserPtr(lb) || *reinterpret_cast<const uintptr_t*>(lb) != kVtableLetterBoxUpdater) {
             return false;
         }
         const float cur    = *reinterpret_cast<const float*>(lb + kOffLetterBoxCurHeight);
@@ -527,9 +515,9 @@ bool ReadMenuRootStateSeh(bool& outInGarage, bool& outDrivingMenuOpen) noexcept 
     outDrivingMenuOpen = false;
     __try {
         const uintptr_t menuRoot = *reinterpret_cast<const uintptr_t*>(kGlobalMenuRootWidgetPtr);
-        if (IsValidUserPtr(menuRoot) && *reinterpret_cast<const uintptr_t*>(menuRoot) == kVtableMenuRootWidget) {
+        if (ru::seh::IsPlausibleUserPtr(menuRoot) && *reinterpret_cast<const uintptr_t*>(menuRoot) == kVtableMenuRootWidget) {
             const uintptr_t menuData = *reinterpret_cast<const uintptr_t*>(menuRoot + kOffEntityData);
-            if (IsValidUserPtr(menuData)) {
+            if (ru::seh::IsPlausibleUserPtr(menuData)) {
                 const uint8_t isInGarage = *reinterpret_cast<const uint8_t*>(menuData + kOffMenuRootIsInGarage);
                 if (isInGarage != 0u) {
                     outInGarage = true;
@@ -556,9 +544,9 @@ bool ShouldSuppressMenuConceptInIntro() noexcept {
     bool inGame = false;
     __try {
         const uintptr_t mainAddr = *reinterpret_cast<const uintptr_t*>(kGlobalMainPtr);
-        if (IsValidUserPtr(mainAddr)) {
+        if (ru::seh::IsPlausibleUserPtr(mainAddr)) {
             const uintptr_t clientAddr = *reinterpret_cast<const uintptr_t*>(mainAddr + kOffMainClient);
-            if (IsValidUserPtr(clientAddr)) {
+            if (ru::seh::IsPlausibleUserPtr(clientAddr)) {
                 inGame = (*reinterpret_cast<const int32_t*>(clientAddr + kOffClientState) == kClientStateIngame);
             }
         }
@@ -587,18 +575,18 @@ bool ReadSessionSafetySeh(SessionSafetySnapshot& out) noexcept {
     out = {};
     __try {
         const uintptr_t mainAddr = *reinterpret_cast<const uintptr_t*>(kGlobalMainPtr);
-        if (!IsValidUserPtr(mainAddr)) {
+        if (!ru::seh::IsPlausibleUserPtr(mainAddr)) {
             return false;
         }
 
         const uintptr_t clientAddr = *reinterpret_cast<const uintptr_t*>(mainAddr + kOffMainClient);
-        if (IsValidUserPtr(clientAddr)) {
+        if (ru::seh::IsPlausibleUserPtr(clientAddr)) {
             const int32_t clientState = *reinterpret_cast<const int32_t*>(clientAddr + kOffClientState);
             out.inGame = (clientState == kClientStateIngame);
         }
 
         const uintptr_t serverAddr = *reinterpret_cast<const uintptr_t*>(mainAddr + kOffMainServer);
-        if (!IsValidUserPtr(serverAddr)) {
+        if (!ru::seh::IsPlausibleUserPtr(serverAddr)) {
             out.serverReady = out.inGame;
         } else {
             out.serverReady = reinterpret_cast<FnMainIsServerReady>(kAddrMainIsServerReady)(
@@ -606,7 +594,7 @@ bool ReadSessionSafetySeh(SessionSafetySnapshot& out) noexcept {
         }
 
         const uintptr_t localCar = *reinterpret_cast<const uintptr_t*>(kGlobalLocalPlayerVehicle);
-        out.hasPlayerCar = IsValidUserPtr(localCar);
+        out.hasPlayerCar = ru::seh::IsPlausibleUserPtr(localCar);
 
         (void)ReadMenuRootStateSeh(out.inGarage, out.drivingMenuOpen);
 
@@ -626,22 +614,22 @@ bool ReadSessionSafetySeh(SessionSafetySnapshot& out) noexcept {
         out.allDriveDrivingOk = true;
         if ((*reinterpret_cast<const uint32_t*>(kGlobalOnlineInitFlag) & 1u) != 0u) {
             const uintptr_t onlineMgr = *reinterpret_cast<const uintptr_t*>(kGlobalOnlineMgrPtr);
-            if (IsValidUserPtr(onlineMgr)) {
+            if (ru::seh::IsPlausibleUserPtr(onlineMgr)) {
                 const uintptr_t onlineRoot = *reinterpret_cast<const uintptr_t*>(onlineMgr + kOffOnlineMgrRoot);
-                if (IsValidUserPtr(onlineRoot) &&
+                if (ru::seh::IsPlausibleUserPtr(onlineRoot) &&
                     *reinterpret_cast<const uintptr_t*>(onlineRoot) == kVtableOnlineRoot) {
                     const uintptr_t onlineCtrl = *reinterpret_cast<const uintptr_t*>(onlineRoot + kOffOnlineRootController);
-                    if (IsValidUserPtr(onlineCtrl)) {
+                    if (ru::seh::IsPlausibleUserPtr(onlineCtrl)) {
                         const uintptr_t candidateSM = *reinterpret_cast<const uintptr_t*>(onlineCtrl + kOffOnlineCtrlStateMach);
                         if (candidateSM != 0ULL) {
-                            if (!IsValidUserPtr(candidateSM) ||
+                            if (!ru::seh::IsPlausibleUserPtr(candidateSM) ||
                                 *reinterpret_cast<const uintptr_t*>(candidateSM) != kVtableAllDriveSM) {
                                 out.allDriveDrivingOk = false;
                             } else {
                                 const uintptr_t curState  = *reinterpret_cast<const uintptr_t*>(candidateSM + kOffSMCurrentState);
                                 const uintptr_t spState   = *reinterpret_cast<const uintptr_t*>(candidateSM + kOffSMSinglePlayerState);
                                 const uintptr_t idleState = *reinterpret_cast<const uintptr_t*>(candidateSM + kOffSMIdleState);
-                                if (!IsValidUserPtr(curState) || curState == idleState) {
+                                if (!ru::seh::IsPlausibleUserPtr(curState) || curState == idleState) {
                                     out.allDriveDrivingOk = false;
                                 } else {
                                     const bool isSpState =
@@ -656,7 +644,7 @@ bool ReadSessionSafetySeh(SessionSafetySnapshot& out) noexcept {
                                         *reinterpret_cast<const uintptr_t*>(curState) == kVtableMultiplayerState) {
                                         const uintptr_t mpSubState =
                                             *reinterpret_cast<const uintptr_t*>(curState + kOffMpSubSMCurrentState);
-                                        if (IsValidUserPtr(mpSubState)) {
+                                        if (ru::seh::IsPlausibleUserPtr(mpSubState)) {
                                             char subNameBuf[64]{};
                                             const char* subNamePtr =
                                                 *reinterpret_cast<const char* const*>(mpSubState + kOffStateName);
@@ -933,6 +921,13 @@ inline bool PadPressedEdge(WORD buttons, WORD prev, WORD mask) noexcept {
 // ============================================================================
 // 3-Tab Interactive Drawer Controller & PhotoModeUiViewModel Builder
 // ============================================================================
+
+void  TriggerPhotoModeShutter() noexcept;
+bool  IsPauseSupportedInCurrentSession() noexcept;
+void  SetSimulationPausedInPhotoMode(bool paused) noexcept;
+void  SetSlowMoTimeScale(float scale) noexcept;
+float GetSlowMoTimeScale() noexcept;
+void  SetPhotoModeUiHidden(bool hidden) noexcept;
 
 void ResetEffectsAndWorldOverrides() noexcept {
     g_effectsState = PhotoModeEffectsState{};
@@ -1360,7 +1355,6 @@ void BuildPhotoModeUiViewModel(
     vm.hideUi               = g_uiHiddenByUser.load(std::memory_order_acquire);
     vm.hideAllForCapture    = captureBusy;
     vm.showEffectsDrawer    = g_showEffectsDrawer;
-    vm.isCopFaction         = g_isPlayerCop || IsCurrentHudCopFaction();
     vm.usingController      = g_usingGamepad.load(std::memory_order_acquire);
     vm.isWorldPaused        = isPaused;
     vm.isLiveOnlineSession  = !pauseSupported;
@@ -1907,7 +1901,7 @@ bool InstallEnterWorldIntroHooks() noexcept {
                            uintptr_t fnEnd,
                            const uint8_t (&sig)[16]) -> bool {
         if (!ru::mem::IsMemoryReadable(slotAddr, sizeof(uintptr_t)) ||
-            !VerifyPdataBounds(fnBegin, fnEnd) ||
+            !ru::hooks::VerifyFunctionPdata(fnBegin, fnEnd, "PhotoMode(EnterWorld)", true) ||
             !ru::mem::IsMemoryReadable(fnBegin, sizeof(sig)) ||
             std::memcmp(reinterpret_cast<const void*>(fnBegin), sig, sizeof(sig)) != 0) {
             return false;
@@ -2523,6 +2517,53 @@ bool OnCameraPostFrameUpdate(
     return true;
 }
 
+void TriggerPhotoModeShutter() noexcept {
+    if (!IsPhotoModeActive()) {
+        return;
+    }
+    DispatchCaptureRequest(/*isQuickSnapshot=*/false);
+}
+
+bool IsPauseSupportedInCurrentSession() noexcept {
+    return g_pauseSupportedInSession.load(std::memory_order_acquire);
+}
+
+void SetSimulationPausedInPhotoMode(bool paused) noexcept {
+    if (!IsPhotoModeActive()) {
+        return;
+    }
+    if (paused && !ru::gameplay::IsPhotoModePauseEligible()) {
+        g_pauseSupportedInSession.store(false, std::memory_order_release);
+        g_simPausedInPhotoMode.store(false, std::memory_order_release);
+        ru::gameplay::SetPhotoModePauseRequested(false);
+        return;
+    }
+    g_simPausedInPhotoMode.store(paused, std::memory_order_release);
+    ru::gameplay::SetPhotoModePauseRequested(paused);
+    if (!paused) {
+        ru::gameplay::SetPhotoModeTimeScale(g_slowMoScale.load(std::memory_order_acquire));
+    }
+}
+
+void SetSlowMoTimeScale(float scale) noexcept {
+    const float sanitized =
+        (!std::isfinite(scale) || scale <= 0.0f || scale >= 0.9999f)
+            ? 1.0f
+            : fb::clamp(scale, 0.05f, 1.0f);
+    g_slowMoScale.store(sanitized, std::memory_order_release);
+    if (IsPhotoModeActive()) {
+        ru::gameplay::SetPhotoModeTimeScale(sanitized);
+    }
+}
+
+float GetSlowMoTimeScale() noexcept {
+    return g_slowMoScale.load(std::memory_order_acquire);
+}
+
+void SetPhotoModeUiHidden(bool hidden) noexcept {
+    g_uiHiddenByUser.store(hidden, std::memory_order_release);
+}
+
 } // namespace
 
 // ============================================================================
@@ -2538,7 +2579,7 @@ void InstallPhotoMode() noexcept {
     }
 
     // 1. Verify InputCache::getLevel (0x14028AB50) .pdata bounds + 16-byte unpacked prologue
-    if (!VerifyPdataBounds(kAddrInputCacheGetLevel, kAddrInputCacheGetLevelEnd) ||
+    if (!ru::hooks::VerifyFunctionPdata(kAddrInputCacheGetLevel, kAddrInputCacheGetLevelEnd, "InputCache::getLevel", true) ||
         !ru::mem::IsMemoryReadable(kAddrInputCacheGetLevel, sizeof(kSigInputCacheGetLevel)) ||
         std::memcmp(
             reinterpret_cast<const void*>(kAddrInputCacheGetLevel),
@@ -2683,91 +2724,6 @@ void ShutdownPhotoMode() noexcept {
 
 bool IsPhotoModeActive() noexcept {
     return g_state.load(std::memory_order_acquire) == static_cast<uint8_t>(State::Active);
-}
-
-State GetPhotoModeState() noexcept {
-    return static_cast<State>(g_state.load(std::memory_order_acquire));
-}
-
-void ExitPhotoMode() noexcept {
-    if (!IsPhotoModeActive()) {
-        return;
-    }
-    g_pendingExit.store(true, std::memory_order_release);
-}
-
-void TriggerQuickSnapshot() noexcept {
-    if (!g_installed.load(std::memory_order_acquire) || !ru::Config::Get().enablePhotoMode) {
-        return;
-    }
-    if (IsPhotoModeActive()) {
-        TriggerPhotoModeShutter();
-        return;
-    }
-    g_pendingQuickSnapshot.store(true, std::memory_order_release);
-}
-
-void TriggerPhotoModeShutter() noexcept {
-    if (!IsPhotoModeActive()) {
-        return;
-    }
-    DispatchCaptureRequest(/*isQuickSnapshot=*/false);
-}
-
-bool IsSimulationPausedInPhotoMode() noexcept {
-    return IsPhotoModeActive() && g_simPausedInPhotoMode.load(std::memory_order_acquire);
-}
-
-bool IsPauseSupportedInCurrentSession() noexcept {
-    return g_pauseSupportedInSession.load(std::memory_order_acquire);
-}
-
-void SetSimulationPausedInPhotoMode(bool paused) noexcept {
-    if (!IsPhotoModeActive()) {
-        return;
-    }
-    if (paused && !ru::gameplay::IsPhotoModePauseEligible()) {
-        g_pauseSupportedInSession.store(false, std::memory_order_release);
-        g_simPausedInPhotoMode.store(false, std::memory_order_release);
-        ru::gameplay::SetPhotoModePauseRequested(false);
-        return;
-    }
-    g_simPausedInPhotoMode.store(paused, std::memory_order_release);
-    ru::gameplay::SetPhotoModePauseRequested(paused);
-    if (!paused) {
-        ru::gameplay::SetPhotoModeTimeScale(g_slowMoScale.load(std::memory_order_acquire));
-    }
-}
-
-void SetSlowMoTimeScale(float scale) noexcept {
-    const float sanitized =
-        (!std::isfinite(scale) || scale <= 0.0f || scale >= 0.9999f)
-            ? 1.0f
-            : fb::clamp(scale, 0.05f, 1.0f);
-    g_slowMoScale.store(sanitized, std::memory_order_release);
-    if (IsPhotoModeActive()) {
-        ru::gameplay::SetPhotoModeTimeScale(sanitized);
-    }
-}
-
-float GetSlowMoTimeScale() noexcept {
-    return g_slowMoScale.load(std::memory_order_acquire);
-}
-
-bool IsPhotoModeUiHidden() noexcept {
-    return g_uiHiddenByUser.load(std::memory_order_acquire) || IsCaptureCurrentlyBusy();
-}
-
-void SetPhotoModeUiHidden(bool hidden) noexcept {
-    g_uiHiddenByUser.store(hidden, std::memory_order_release);
-}
-
-bool IsUsingGamepadInput() noexcept {
-    return g_usingGamepad.load(std::memory_order_acquire);
-}
-
-PhotoModeCamera& GetCamera() noexcept {
-    return *g_camera;
 }
 
 } // namespace ru::photomode

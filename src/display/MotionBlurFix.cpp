@@ -7,12 +7,6 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 
 #pragma warning(push, 0)
@@ -56,22 +50,8 @@ static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid> g_calcVelocityScaleHook{};
 std::atomic<bool>             g_installed{false};
 std::atomic<uint32_t>         g_activeHookCalls{0};
-std::atomic<float>            g_shutterOverrideSec{0.0f};
 
 ru::seh::FaultSite g_readRealDtFault{"MotionBlurFix::ReadRealDeltaTime"};
-
-bool VerifyDrawViewPdataBounds() noexcept {
-    DWORD64 imageBase = 0;
-    const PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(
-        static_cast<DWORD64>(kAddrWorldRendererDrawViewStart), &imageBase, nullptr);
-    if (!rf || imageBase == 0) {
-        return false;
-    }
-    const uintptr_t actualStart = static_cast<uintptr_t>(imageBase) + rf->BeginAddress;
-    const uintptr_t actualEnd   = static_cast<uintptr_t>(imageBase) + rf->EndAddress;
-    return actualStart == kAddrWorldRendererDrawViewStart &&
-           actualEnd == kAddrWorldRendererDrawViewEnd;
-}
 
 bool ReadRealDeltaTimeSeh(uintptr_t worldRendererAddr, float& outDt) noexcept {
     if (!ru::seh::IsPlausibleUserPtr(worldRendererAddr)) {
@@ -98,11 +78,8 @@ void OnCalcVelocityMotionBlurScale(SafetyHookContext& ctx) {
         return;
     }
 
-    const float overrideShutter = g_shutterOverrideSec.load(std::memory_order_acquire);
     float factor = 1.0f;
-    if (std::isfinite(overrideShutter) && overrideShutter > 0.0f) {
-        factor = std::clamp(overrideShutter / dt, 0.0f, kMaxVelocityScaleFactor);
-    } else if (dt < kVanilla30HzShutterSec) {
+    if (dt < kVanilla30HzShutterSec) {
         factor = std::clamp(kVanilla30HzShutterSec / dt, 1.0f, kMaxVelocityScaleFactor);
     } else {
         return;
@@ -128,7 +105,11 @@ void InstallMotionBlurFix() {
         0xF3, 0x0F, 0x11, 0x85, 0x98, 0x01, 0x00, 0x00, // movss dword ptr [rbp + 0x198], xmm0
     };
 
-    if (!VerifyDrawViewPdataBounds() ||
+    if (!ru::hooks::VerifyFunctionPdata(
+            kAddrWorldRendererDrawViewStart,
+            kAddrWorldRendererDrawViewEnd,
+            "WorldRenderer::drawView",
+            true) ||
         !mem::IsMemoryReadable(kAddrCalcVelocityScaleSig, sizeof(kSigCalcVelocityScale)) ||
         std::memcmp(reinterpret_cast<const void*>(kAddrCalcVelocityScaleSig),
                     kSigCalcVelocityScale,
@@ -155,23 +136,10 @@ void InstallMotionBlurFix() {
               static_cast<unsigned long long>(kAddrCalcVelocityScaleHook));
 }
 
-void SetMotionBlurShutterOverride(float shutterSeconds) noexcept {
-    if (!std::isfinite(shutterSeconds) || shutterSeconds <= 0.0f) {
-        g_shutterOverrideSec.store(0.0f, std::memory_order_release);
-        return;
-    }
-    g_shutterOverrideSec.store(shutterSeconds, std::memory_order_release);
-}
-
-void ClearMotionBlurShutterOverride() noexcept {
-    g_shutterOverrideSec.store(0.0f, std::memory_order_release);
-}
-
 void ShutdownMotionBlurFix() {
     if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
-    g_shutterOverrideSec.store(0.0f, std::memory_order_release);
 
     if (*g_calcVelocityScaleHook) {
         g_calcVelocityScaleHook->disable();

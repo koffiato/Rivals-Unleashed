@@ -10,12 +10,6 @@
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 #include <winnt.h>
 #pragma warning(push, 0)
@@ -340,7 +334,7 @@ float EvalVanillaButtonFlashAlpha(float bgClockSec) noexcept {
 
 
 bool SafeWriteVec3(uintptr_t addr, float x, float y, float z) noexcept {
-    if (!IsPlausibleAddr(addr) || (addr & 0x3ULL) != 0) {
+    if (!IsPlausibleUserPtr(addr) || (addr & 0x3ULL) != 0) {
         return false;
     }
     __try {
@@ -440,13 +434,13 @@ void TryBroadcastUiSoundMainThread(uint32_t eventNameHash) noexcept {
         return;
     }
     uintptr_t mgrAddr = 0;
-    if (!SafeReadPtr(kGlobalEventBroadcasterMgr, mgrAddr) || !IsPlausibleAddr(mgrAddr)) {
+    if (!SafeReadPtr(kGlobalEventBroadcasterMgr, mgrAddr) || !IsPlausibleUserPtr(mgrAddr)) {
         return;
     }
     uintptr_t vecBegin = 0;
     uintptr_t vecEnd   = 0;
     if (!SafeReadPtr(mgrAddr + 0x00, vecBegin) || !SafeReadPtr(mgrAddr + 0x08, vecEnd) ||
-        !IsPlausibleAddr(vecBegin) || !IsPlausibleAddr(vecEnd) ||
+        !IsPlausibleUserPtr(vecBegin) || !IsPlausibleUserPtr(vecEnd) ||
         vecEnd <= vecBegin || ((vecEnd - vecBegin) & 0x7ULL) != 0 ||
         (vecEnd - vecBegin) > (4096ULL * sizeof(void*))) {
         return;
@@ -1916,7 +1910,7 @@ bool IsPhotoModeScreenEntitySeh(const void* screenRenderEnt) noexcept {
         return true;
     }
     uintptr_t dataPtr = 0;
-    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(screenRenderEnt) + 0x28, dataPtr) || !IsPlausibleAddr(dataPtr)) {
+    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(screenRenderEnt) + 0x28, dataPtr) || !IsPlausibleUserPtr(dataPtr)) {
         return false;
     }
     const void* rawData = reinterpret_cast<const void*>(dataPtr);
@@ -1926,7 +1920,7 @@ bool IsPhotoModeScreenEntitySeh(const void* screenRenderEnt) noexcept {
     }
     uintptr_t bpPtr    = 0;
     const char* bpName = nullptr;
-    if (SafeReadPtr(dataPtr + 0x18, bpPtr) && IsPlausibleAddr(bpPtr) &&
+    if (SafeReadPtr(dataPtr + 0x18, bpPtr) && IsPlausibleUserPtr(bpPtr) &&
         SafeReadCStr(bpPtr + 0x10, bpName) && bpName) {
         return std::strcmp(bpName, kPhotoModeBlueprintName) == 0;
     }
@@ -1961,7 +1955,7 @@ void __fastcall Hooked_ScreenRenderEntityRender(void* self) {
 
     if (isPhotoScreen) {
         uintptr_t mScreen = 0;
-        if (!SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x40, mScreen) || !IsPlausibleAddr(mScreen)) {
+        if (!SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x40, mScreen) || !IsPlausibleUserPtr(mScreen)) {
             g_screenRenderHook->call<void>(self);
             return;
         }
@@ -1984,7 +1978,7 @@ void __fastcall Hooked_ScreenRenderEntityRender(void* self) {
         g_photoModeScreenEntity.store(self, std::memory_order_release);
 
         uintptr_t selfData = 0;
-        if (SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x28, selfData) && IsPlausibleAddr(selfData)) {
+        if (SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x28, selfData) && IsPlausibleUserPtr(selfData)) {
             const void* rawData = reinterpret_cast<const void*>(selfData);
             if (rawData == g_photoModeScreenDataCop.load(std::memory_order_acquire)) {
                 g_currentHudIsCop.store(true, std::memory_order_release);
@@ -2359,17 +2353,9 @@ void ShowPhotoModeToast(const char* text, float seconds) noexcept {
     ReleaseSRWLockExclusive(&g_stateLock);
 }
 
-void TriggerPhotoModeShutterFlash() noexcept {
-    g_pendingShutterFlash.store(true, std::memory_order_release);
-}
-
 void TriggerPhotoModeFocusLockFeedback() noexcept {
     g_pendingFocusLockPulse.store(true, std::memory_order_release);
     g_pendingFocusLockAudio.store(true, std::memory_order_release);
-}
-
-bool IsPhotoModeUiActive() noexcept {
-    return g_uiActive.load(std::memory_order_acquire);
 }
 
 bool IsCurrentHudCopFaction() noexcept {

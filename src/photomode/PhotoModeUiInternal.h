@@ -151,10 +151,7 @@ using ru::seh::SafeReadU8;
 using ru::seh::SafeReadCStr;
 using ru::seh::SafeWriteU8;
 using ru::seh::WriteFieldSafe;
-
-constexpr bool IsPlausibleAddr(uintptr_t addr) noexcept {
-    return ru::seh::IsPlausibleUserPtr(addr);
-}
+using ru::seh::IsPlausibleUserPtr;
 
 bool MatchSuffixIgnoreCase(const char* str, const char* suffix) noexcept;
 bool ContainsIgnoreCase(const char* haystack, const char* needle) noexcept;
@@ -184,7 +181,7 @@ template <typename T>
 size_t ReadFbArraySpan(uintptr_t arrayFieldAddr, const T*& outPtr) noexcept {
     outPtr = nullptr;
     uintptr_t dataAddr = 0;
-    if (!SafeReadPtr(arrayFieldAddr, dataAddr) || !IsPlausibleAddr(dataAddr)) {
+    if (!SafeReadPtr(arrayFieldAddr, dataAddr) || !IsPlausibleUserPtr(dataAddr)) {
         return 0;
     }
     int32_t count = 0;

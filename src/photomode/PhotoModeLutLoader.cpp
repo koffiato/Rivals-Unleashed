@@ -3,12 +3,6 @@
 
 #include "core/Logger.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 
 #include <algorithm>
@@ -1147,26 +1141,11 @@ int EnsureShippedLutsLoaded() noexcept {
     return count;
 }
 
-bool AreShippedLutsLoaded() noexcept {
-    return g_loadAttempted.load(std::memory_order_acquire);
-}
-
-int GetLoadedShippedLutCount() noexcept {
-    return g_loadedCount.load(std::memory_order_acquire);
-}
-
 const char* GetLutDisplayName(int lutIndex) noexcept {
     if (lutIndex <= 0 || lutIndex > kShippedLutCount) {
         return "None (Scene Default)";
     }
     return kShippedLuts[static_cast<size_t>(lutIndex - 1)].displayName;
-}
-
-const char* GetLutAssetPath(int lutIndex) noexcept {
-    if (lutIndex <= 0 || lutIndex > kShippedLutCount) {
-        return "";
-    }
-    return kShippedLuts[static_cast<size_t>(lutIndex - 1)].assetPath;
 }
 
 void* GetShippedLutSentinelTexture(int lutIndex) noexcept {

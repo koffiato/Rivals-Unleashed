@@ -24,19 +24,9 @@ inline constexpr uint32_t kLutByteSize   = kLutDimension * kLutSlicePitch;      
 // Returns the number of shipped LUTs loaded (expected: 20).
 int EnsureShippedLutsLoaded() noexcept;
 
-// Returns whether the lazy one-time load has already been attempted.
-bool AreShippedLutsLoaded() noexcept;
-
-// Returns the number of shipped LUTs currently resident in memory (0..20).
-int GetLoadedShippedLutCount() noexcept;
-
 // Returns the human-readable display name for slot 0..20.
 // Slot 0 returns "None (Scene Default)". Out-of-range indices clamp to slot 0.
 const char* GetLutDisplayName(int lutIndex) noexcept;
-
-// Returns the original Frostbite asset path for slot 1..20 (e.g.
-// "levels/hp2/lighting/ves_costal/lut_costal_midday"), or "" for slot 0 / out of range.
-const char* GetLutAssetPath(int lutIndex) noexcept;
 
 // Returns a stable, non-null sentinel ITexture* key for a loaded shipped LUT slot (1..20),
 // or nullptr if lutIndex is 0 / out of range / failed to load.

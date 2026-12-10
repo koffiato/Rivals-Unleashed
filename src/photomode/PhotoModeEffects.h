@@ -40,7 +40,6 @@ struct PhotoModeEffectsState {
 
     // Gameplay Screen-FX Suppression (EMP static, low-health damage vignette/blur, NOS radial blur)
     bool hideGameplayFx        = false;
-    bool rollingShotMotionBlur = false; // If true, keeps MotionBlurEnable active for rolling shots
 };
 
 // Clamps fStopIndex to [0, kFStopCount - 1] and returns physical aperture N (1.4f..22.0f).

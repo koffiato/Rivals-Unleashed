@@ -12,12 +12,6 @@
 #include "photomode/PhotoModeLutLoader.h"
 #include "photomode/PhotoModeWorld.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
@@ -112,10 +106,6 @@ constexpr size_t kOffGppsForceDofBlurFactor           = 0x0B4ULL; // f32 (== -1 
 constexpr size_t kOffGppsForceDofBlurAdd              = 0x0B8ULL; // f32 (== -1 sentinel)
 constexpr size_t kOffGppsForceDofFocusDistance        = 0x0BCULL; // f32 (== -1 sentinel)
 constexpr size_t kOffGppsForceSimpleDofNearStart      = 0x0C0ULL; // f32 (== -1 sentinel)
-constexpr size_t kOffGppsForceSimpleDofNearEnd        = 0x0C4ULL; // f32 (== -1 sentinel)
-constexpr size_t kOffGppsForceSimpleDofFarStart       = 0x0C8ULL; // f32 (== -1 sentinel)
-constexpr size_t kOffGppsForceSimpleDofFarEnd         = 0x0CCULL; // f32 (== -1 sentinel)
-constexpr size_t kOffGppsForceSimpleDofBlurMax        = 0x0D0ULL; // f32 (== -1 sentinel)
 constexpr size_t kOffGppsForceSpriteDofFarStart       = 0x0DCULL; // f32 (== -1 sentinel)
 constexpr size_t kOffGppsForceSpriteDofFarEnd         = 0x0E0ULL; // f32 (== -1 sentinel)
 constexpr size_t kOffGppsForceSpriteDofBlurMax        = 0x0E4ULL; // f32 (== -1 sentinel)
@@ -305,10 +295,7 @@ int                     g_exposureSnapFrames = 0;
 
 using ActiveHookCallGuard = ru::hooks::ScopedActiveCall<int>;
 using ActiveCguCallGuard  = ru::hooks::ScopedActiveCall<int>;
-
-constexpr bool IsPlausiblePtr(uintptr_t addr) noexcept {
-    return ru::seh::IsPlausibleUserPtr(addr);
-}
+ru::seh::FaultSite g_postProcessFault{"PhotoModeEffects::PostProcess"};
 
 bool VerifyFunctionPdataAndPrologue(
     uintptr_t fnStart,
@@ -328,16 +315,16 @@ using FnVemSetDirty          = void(__fastcall*)(void* vem);
 uint8_t* TryGetGlobalPostProcessSettingsSeh() noexcept {
     __try {
         const uintptr_t settingsMgr = *reinterpret_cast<const uintptr_t*>(kGlobalSettingsManagerPtr);
-        if (!IsPlausiblePtr(settingsMgr)) {
+        if (!ru::seh::IsPlausibleUserPtr(settingsMgr)) {
             return nullptr;
         }
         auto getContainer = reinterpret_cast<FnSettingsGetContainer>(kAddrSettingsGetContainer);
         void* obj = getContainer(settingsMgr, reinterpret_cast<const fb::TypeInfo*>(kClassInfoGlobalPostProc));
-        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(obj))) {
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(obj))) {
             return nullptr;
         }
         return static_cast<uint8_t*>(obj);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
         return nullptr;
     }
 }
@@ -345,11 +332,11 @@ uint8_t* TryGetGlobalPostProcessSettingsSeh() noexcept {
 uint8_t* TryGetWorldRenderSettingsSeh() noexcept {
     __try {
         const uintptr_t wrs = *reinterpret_cast<const uintptr_t*>(kGlobalWorldRenderSettings);
-        if (!IsPlausiblePtr(wrs)) {
+        if (!ru::seh::IsPlausibleUserPtr(wrs)) {
             return nullptr;
         }
         return reinterpret_cast<uint8_t*>(wrs);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
         return nullptr;
     }
 }
@@ -357,23 +344,23 @@ uint8_t* TryGetWorldRenderSettingsSeh() noexcept {
 uint8_t* TryGetVisualEnvironmentManagerSeh() noexcept {
     __try {
         const uintptr_t vem = *reinterpret_cast<const uintptr_t*>(kGlobalVemPtr);
-        if (!IsPlausiblePtr(vem)) {
+        if (!ru::seh::IsPlausibleUserPtr(vem)) {
             return nullptr;
         }
         return reinterpret_cast<uint8_t*>(vem);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
         return nullptr;
     }
 }
 
 void TryMarkVemDirtySeh(uint8_t* vem) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(vem))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(vem))) {
         return;
     }
     __try {
         auto setDirty = reinterpret_cast<FnVemSetDirty>(kAddrVemSetDirty);
         setDirty(vem);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
     }
 }
 
@@ -381,12 +368,12 @@ float TryGetInternalRenderHeightSeh() noexcept {
     constexpr float kFallbackHeight = 2160.0f; // Conservative high fallback: never falsely skips visible bokeh
     __try {
         const uintptr_t dev = *reinterpret_cast<const uintptr_t*>(kGlobalRenderDevicePtr);
-        if (!IsPlausiblePtr(dev)) {
+        if (!ru::seh::IsPlausibleUserPtr(dev)) {
             return kFallbackHeight;
         }
         // Matches Dx11RenderDevice::getScreenInfo(0) @ 0x1405EF970: *(dev + 0x38) + 0x20, height @ +0x04.
         const uintptr_t screenBase = *reinterpret_cast<const uintptr_t*>(dev + 0x38ULL);
-        if (!IsPlausiblePtr(screenBase)) {
+        if (!ru::seh::IsPlausibleUserPtr(screenBase)) {
             return kFallbackHeight;
         }
         const uint32_t screenH = *reinterpret_cast<const uint32_t*>(screenBase + 0x24ULL);
@@ -396,10 +383,10 @@ float TryGetInternalRenderHeightSeh() noexcept {
 
         float resScale = 1.0f;
         const uintptr_t settingsMgr = *reinterpret_cast<const uintptr_t*>(kGlobalSettingsManagerPtr);
-        if (IsPlausiblePtr(settingsMgr)) {
+        if (ru::seh::IsPlausibleUserPtr(settingsMgr)) {
             auto getContainer = reinterpret_cast<FnSettingsGetContainer>(kAddrSettingsGetContainer);
             void* grs = getContainer(settingsMgr, reinterpret_cast<const fb::TypeInfo*>(kClassInfoGameRenderSettings));
-            if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(grs))) {
+            if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(grs))) {
                 float rawScale = 1.0f;
                 std::memcpy(&rawScale, static_cast<const uint8_t*>(grs) + kOffGrsResolutionScale, sizeof(float));
                 if (std::isfinite(rawScale) && rawScale >= 0.25f && rawScale <= 4.0f) {
@@ -408,7 +395,7 @@ float TryGetInternalRenderHeightSeh() noexcept {
             }
         }
         return (std::clamp)(static_cast<float>(screenH) * resScale, 360.0f, 8640.0f);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
         return kFallbackHeight;
     }
 }
@@ -421,7 +408,7 @@ bool TryApplyGlobalSpriteDofPerfFixSeh(
     if (outDidWrite != nullptr) {
         *outDidWrite = false;
     }
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(gpps))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(gpps))) {
         return false;
     }
     __try {
@@ -446,13 +433,13 @@ bool TryApplyGlobalSpriteDofPerfFixSeh(
             }
         }
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
         return false;
     }
 }
 
 bool IsGlobalSpriteDofPerfFixActiveSeh(const uint8_t* gpps) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(gpps))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(gpps))) {
         return false;
     }
     __try {
@@ -462,19 +449,19 @@ bool IsGlobalSpriteDofPerfFixActiveSeh(const uint8_t* gpps) noexcept {
         std::memcpy(&curR2, gpps + kOffGppsSpriteDofMinRadiusLayer2, sizeof(float));
         return curR1 == kSpriteDofMinRadiusLayer1 &&
                curR2 == kSpriteDofMinRadiusLayer2;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
         return false;
     }
 }
 
 void RestoreGlobalSpriteDofPerfFixSeh(uint8_t* gpps, const GlobalSpriteDofSnapshot* snap) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(gpps)) || snap == nullptr || !snap->captured) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(gpps)) || snap == nullptr || !snap->captured) {
         return;
     }
     __try {
         std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer1, &snap->origMinRadiusLayer1, sizeof(float));
         std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer2, &snap->origMinRadiusLayer2, sizeof(float));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
     }
 }
 
@@ -527,7 +514,7 @@ void ApplyGlobalSpriteDofPerfFix() noexcept {
 }
 
 bool SnapshotGppsSeh(uint8_t* gpps, GppsSnapshot* out) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(gpps)) || out == nullptr) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(gpps)) || out == nullptr) {
         return false;
     }
     __try {
@@ -574,14 +561,14 @@ bool SnapshotGppsSeh(uint8_t* gpps, GppsSnapshot* out) noexcept {
         out->forceLensScopeActive       = gpps[kOffGppsForceLensScopeActive];
         out->valid = true;
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
         out->valid = false;
         return false;
     }
 }
 
 void RestoreGppsSeh(uint8_t* gpps, const GppsSnapshot* snap) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(gpps)) || snap == nullptr || !snap->valid) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(gpps)) || snap == nullptr || !snap->valid) {
         return;
     }
     __try {
@@ -626,12 +613,12 @@ void RestoreGppsSeh(uint8_t* gpps, const GppsSnapshot* snap) noexcept {
         gpps[kOffGppsSpriteDofBuffer32bit]       = snap->spriteDofBuffer32bit;
         gpps[kOffGppsSpriteDofHalfRes]           = snap->spriteDofHalfRes;
         gpps[kOffGppsForceLensScopeActive]       = snap->forceLensScopeActive;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
     }
 }
 
 bool SnapshotWrsSeh(uint8_t* wrs, WrsSnapshot* out) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(wrs)) || out == nullptr) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(wrs)) || out == nullptr) {
         return false;
     }
     __try {
@@ -641,14 +628,14 @@ bool SnapshotWrsSeh(uint8_t* wrs, WrsSnapshot* out) noexcept {
         out->viewFxEnable       = wrs[kOffWrsViewFxEnable];
         out->valid = true;
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
         out->valid = false;
         return false;
     }
 }
 
 void RestoreWrsSeh(uint8_t* wrs, const WrsSnapshot* snap) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(wrs)) || snap == nullptr || !snap->valid) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(wrs)) || snap == nullptr || !snap->valid) {
         return;
     }
     __try {
@@ -656,12 +643,12 @@ void RestoreWrsSeh(uint8_t* wrs, const WrsSnapshot* snap) noexcept {
         wrs[kOffWrsScreenEffectEnable] = snap->screenEffectEnable;
         wrs[kOffWrsLensFlaresEnable]   = snap->lensFlaresEnable;
         wrs[kOffWrsViewFxEnable]       = snap->viewFxEnable;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
     }
 }
 
 void ReadVemTonemapBaselineSeh(uint8_t* vem, TonemapBaseline* out) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(vem)) || out == nullptr) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(vem)) || out == nullptr) {
         return;
     }
     __try {
@@ -687,23 +674,23 @@ void ReadVemTonemapBaselineSeh(uint8_t* vem, TonemapBaseline* out) noexcept {
             out->bloomScale[1] = bs[1];
             out->bloomScale[2] = bs[2];
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
     }
 }
 
 void RestoreVemTonemapExposureLimitsSeh(uint8_t* vem, const TonemapBaseline* base) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(vem)) || base == nullptr) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(vem)) || base == nullptr) {
         return;
     }
     __try {
         std::memcpy(vem + kOffVemTonemapMinExposure, &base->minExposure, sizeof(float));
         std::memcpy(vem + kOffVemTonemapMaxExposure, &base->maxExposure, sizeof(float));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
     }
 }
 
 void ApplyVemOverridesSeh(uint8_t* vem, const ActiveVemOverrides* ov) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(vem)) || ov == nullptr) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(vem)) || ov == nullptr) {
         return;
     }
     __try {
@@ -739,7 +726,7 @@ void ApplyVemOverridesSeh(uint8_t* vem, const ActiveVemOverrides* ov) noexcept {
             std::memcpy(vem + kOffVemTonemapMinExposure, &ov->targetMinExposure, sizeof(float));
             std::memcpy(vem + kOffVemTonemapMaxExposure, &ov->targetMaxExposure, sizeof(float));
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
     }
 }
 
@@ -754,8 +741,8 @@ bool TryCopyLutEntriesSeh(
     *outCount = 0;
     __try {
         int count = 0;
-        if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(srcVec)) &&
-            IsPlausiblePtr(reinterpret_cast<uintptr_t>(srcVec->mpBegin)) &&
+        if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(srcVec)) &&
+            ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(srcVec->mpBegin)) &&
             srcVec->mpEnd >= srcVec->mpBegin) {
             const ptrdiff_t rawCount = srcVec->mpEnd - srcVec->mpBegin;
             if (rawCount > 0 && rawCount <= 64) {
@@ -766,10 +753,10 @@ bool TryCopyLutEntriesSeh(
                 count = copyN;
             }
         }
-        if (count == 0 && IsPlausiblePtr(reinterpret_cast<uintptr_t>(cgu))) {
+        if (count == 0 && ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(cgu))) {
             void* identityTex = *reinterpret_cast<void* const*>(
                 static_cast<const uint8_t*>(cgu) + kOffCguIdentityLutTex);
-            if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(identityTex))) {
+            if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(identityTex))) {
                 outEntries[0].weight  = 1.0f;
                 outEntries[0].pad     = 0u;
                 outEntries[0].texture = identityTex;
@@ -778,14 +765,10 @@ bool TryCopyLutEntriesSeh(
         }
         *outCount = count;
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
         *outCount = 0;
         return false;
     }
-}
-
-inline float SanitizeFinite(float v, float fallback) noexcept {
-    return std::isfinite(v) ? v : fallback;
 }
 
 void WriteGppsAndWrsApplySeh(
@@ -801,7 +784,7 @@ void WriteGppsAndWrsApplySeh(
     bool snapExposureNow,
     bool useDiaphragmDof) noexcept {
     __try {
-        if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(gpps))) {
+        if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(gpps))) {
             // Ensure native 3D LUT and 4x4 ColorTransform pipelines are enabled.
             gpps[kOffGppsColorGradingEnable]   = 1u;
             gpps[kOffGppsColorTransformEnable] = 1u;
@@ -821,10 +804,10 @@ void WriteGppsAndWrsApplySeh(
             //       BlurMax capped to Frostbite's 64/1080*100 = 5.925926f (<=128px @ 4K),
             //       and skip when maxDiaPx <= 2.0f (SpriteDofCombine outputs 0.0 blend for cocDia <= 2.0).
             const float N   = GetFStopValue(s->fStopIndex); // Always physical: 1.4f..22.0f
-            const float fMm = (std::clamp)(SanitizeFinite(focalLengthMm, 35.0f), 14.0f, 200.0f);
+            const float fMm = (std::clamp)(fb::SanitizeFinite(focalLengthMm, 35.0f), 14.0f, 200.0f);
             const float fM  = fMm * 0.001f;
-            const float S   = (std::clamp)(SanitizeFinite(focusDistM, 5.0f), 0.3f, 500.0f);
-            const float renderH = (std::clamp)(SanitizeFinite(internalRenderHeight, 1080.0f), 64.0f, 16384.0f);
+            const float S   = (std::clamp)(fb::SanitizeFinite(focusDistM, 5.0f), 0.3f, 500.0f);
+            const float renderH = (std::clamp)(fb::SanitizeFinite(internalRenderHeight, 1080.0f), 64.0f, 16384.0f);
             constexpr float kCocM          = 0.00003f; // 0.03 mm 35mm full-frame circle of confusion
             constexpr float kSensorHeightM = 0.024f;   // 24 mm vertical full-frame height
 
@@ -886,7 +869,7 @@ void WriteGppsAndWrsApplySeh(
             // never activates unwanted Vignette-Edge-Blur (and also suppresses ViewFx BlurAdd).
             gpps[kOffGppsBlurEnable] = 0u;
 
-            const float vig = (std::clamp)(SanitizeFinite(s->vignette, 0.0f), 0.0f, 1.0f);
+            const float vig = (std::clamp)(fb::SanitizeFinite(s->vignette, 0.0f), 0.0f, 1.0f);
             if (vig > 0.001f) {
                 gpps[kOffGppsVignetteEnable] = 1u;
                 const float scale[2] = {0.45f + 0.85f * vig, 0.45f + 0.85f * vig};
@@ -911,7 +894,7 @@ void WriteGppsAndWrsApplySeh(
             // (mean=0.5925, std=0.1876). Point sampling (LinearFilter=0) + static per-shot pattern
             // (RandomEnable=0) prevents bilinear contrast loss & SMAA T2x temporal averaging while paused;
             // TextureScale=(0.55,0.55) yields crisp ~1.8px 35mm grain clumps visible at 1080p/1440p/4K.
-            const float grain = (std::clamp)(SanitizeFinite(s->filmGrain, 0.0f), 0.0f, 1.0f);
+            const float grain = (std::clamp)(fb::SanitizeFinite(s->filmGrain, 0.0f), 0.0f, 1.0f);
             if (grain > 0.001f) {
                 gpps[kOffGppsFilmGrainEnable]       = 1u;
                 gpps[kOffGppsFilmGrainLinearFilter] = 0u;
@@ -941,7 +924,7 @@ void WriteGppsAndWrsApplySeh(
                 std::memcpy(gpps + kOffGppsLensScopeColorScale, &origGpps->lensScopeColorScale, 4);
             }
 
-            const float ca = (std::clamp)(SanitizeFinite(s->chromaticAberration, 0.0f), 0.0f, 1.0f);
+            const float ca = (std::clamp)(fb::SanitizeFinite(s->chromaticAberration, 0.0f), 0.0f, 1.0f);
             if (ca > 0.001f) {
                 const int32_t chromoOn     = 1;
                 const int32_t chromoOffset = (std::clamp)(static_cast<int32_t>(std::lround(2.0f + 22.0f * ca)), 2, 24);
@@ -993,7 +976,7 @@ void WriteGppsAndWrsApplySeh(
             std::memcpy(gpps + kOffGppsForceTonemapMethod, &tm, 4);
 
             // Bloom (1.0f = scene VE default sentinel (-1,-1,-1); 0.0f = off; otherwise scaled)
-            const float bloom = (std::clamp)(SanitizeFinite(s->bloom, 1.0f), 0.0f, 2.0f);
+            const float bloom = (std::clamp)(fb::SanitizeFinite(s->bloom, 1.0f), 0.0f, 2.0f);
             if (std::fabs(bloom - 1.0f) < 1e-3f) {
                 const float sentinelBloom[4] = {-1.0f, -1.0f, -1.0f, 0.0f};
                 std::memcpy(gpps + kOffGppsForceBloomScale, sentinelBloom, 16);
@@ -1001,20 +984,20 @@ void WriteGppsAndWrsApplySeh(
                 const float zeroBloom[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 std::memcpy(gpps + kOffGppsForceBloomScale, zeroBloom, 16);
             } else {
-                const float b0 = (baseTonemap != nullptr) ? SanitizeFinite(baseTonemap->bloomScale[0], 0.35f) : 0.35f;
-                const float b1 = (baseTonemap != nullptr) ? SanitizeFinite(baseTonemap->bloomScale[1], 0.35f) : 0.35f;
-                const float b2 = (baseTonemap != nullptr) ? SanitizeFinite(baseTonemap->bloomScale[2], 0.35f) : 0.35f;
+                const float b0 = (baseTonemap != nullptr) ? fb::SanitizeFinite(baseTonemap->bloomScale[0], 0.35f) : 0.35f;
+                const float b1 = (baseTonemap != nullptr) ? fb::SanitizeFinite(baseTonemap->bloomScale[1], 0.35f) : 0.35f;
+                const float b2 = (baseTonemap != nullptr) ? fb::SanitizeFinite(baseTonemap->bloomScale[2], 0.35f) : 0.35f;
                 const float scaledBloom[4] = {b0 * bloom, b1 * bloom, b2 * bloom, 0.0f};
                 std::memcpy(gpps + kOffGppsForceBloomScale, scaledBloom, 16);
             }
 
             // ColorTransform: Brightness (RGB Tint), Contrast, Saturation, Hue
-            const float sat = (std::clamp)(SanitizeFinite(s->saturation, 1.0f), 0.0f, 2.0f);
-            const float con = (std::clamp)(SanitizeFinite(s->contrast,   1.0f), 0.5f, 1.5f);
-            const float rT  = (std::clamp)(SanitizeFinite(s->redTint,    1.0f), 0.5f, 1.5f);
-            const float gT  = (std::clamp)(SanitizeFinite(s->greenTint,  1.0f), 0.5f, 1.5f);
-            const float bT  = (std::clamp)(SanitizeFinite(s->blueTint,   1.0f), 0.5f, 1.5f);
-            const float hue = (std::clamp)(SanitizeFinite(s->hue,        0.0f), -180.0f, 180.0f);
+            const float sat = (std::clamp)(fb::SanitizeFinite(s->saturation, 1.0f), 0.0f, 2.0f);
+            const float con = (std::clamp)(fb::SanitizeFinite(s->contrast,   1.0f), 0.5f, 1.5f);
+            const float rT  = (std::clamp)(fb::SanitizeFinite(s->redTint,    1.0f), 0.5f, 1.5f);
+            const float gT  = (std::clamp)(fb::SanitizeFinite(s->greenTint,  1.0f), 0.5f, 1.5f);
+            const float bT  = (std::clamp)(fb::SanitizeFinite(s->blueTint,   1.0f), 0.5f, 1.5f);
+            const float hue = (std::clamp)(fb::SanitizeFinite(s->hue,        0.0f), -180.0f, 180.0f);
 
             const float brightVec[4] = {rT,  gT,  bT,  0.0f};
             const float conVec[4]    = {con, con, con, 0.0f};
@@ -1026,19 +1009,19 @@ void WriteGppsAndWrsApplySeh(
         }
 
         // --- WorldRenderSettings: Lens Flare & Gameplay Screen-FX Suppression ---
-        if (IsPlausiblePtr(reinterpret_cast<uintptr_t>(wrs))) {
+        if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(wrs))) {
             wrs[kOffWrsLensFlaresEnable] = s->lensFlare ? 1u : 0u;
             if (s->hideGameplayFx) {
                 wrs[kOffWrsScreenEffectEnable] = 0u;
                 wrs[kOffWrsViewFxEnable]       = 0u;
-                wrs[kOffWrsMotionBlurEnable]   = s->rollingShotMotionBlur ? 1u : 0u;
+                wrs[kOffWrsMotionBlurEnable]   = 0u;
             } else if (origWrs != nullptr && origWrs->valid) {
                 wrs[kOffWrsScreenEffectEnable] = origWrs->screenEffectEnable;
                 wrs[kOffWrsViewFxEnable]       = origWrs->viewFxEnable;
-                wrs[kOffWrsMotionBlurEnable]   = s->rollingShotMotionBlur ? 1u : origWrs->motionBlurEnable;
+                wrs[kOffWrsMotionBlurEnable]   = origWrs->motionBlurEnable;
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
     }
 }
 
@@ -1057,7 +1040,7 @@ void __fastcall Hook_ColorGradingUpdater_Update(
     if (g_effectsActive.load(std::memory_order_acquire) &&
         g_lutHooksReady.load(std::memory_order_acquire)) {
         const int lutIdx = g_activeLutIndex.load(std::memory_order_acquire);
-        const float strength = (std::clamp)(SanitizeFinite(g_activeLutStrength.load(std::memory_order_acquire), 1.0f), 0.0f, 1.0f);
+        const float strength = (std::clamp)(fb::SanitizeFinite(g_activeLutStrength.load(std::memory_order_acquire), 1.0f), 0.0f, 1.0f);
         if (lutIdx >= 1 && lutIdx <= kShippedLutCount && strength > 0.001f) {
             void* sentinelTex = GetShippedLutSentinelTexture(lutIdx);
             if (sentinelTex != nullptr) {
@@ -1261,13 +1244,20 @@ void InstallPhotoModeEffects() noexcept {
         if (!VerifyFunctionPdataAndPrologue(addr, minEnd, prologue, label)) {
             return false;
         }
-        auto res = safetyhook::InlineHook::create(reinterpret_cast<void*>(addr), detour);
+        auto res = safetyhook::InlineHook::create(
+            reinterpret_cast<void*>(addr), detour, safetyhook::InlineHook::StartDisabled);
         if (!res) {
             ru::log::Error("PhotoModeEffects: SafetyHookInline failed for %s @ 0x%llX.",
                            label, static_cast<unsigned long long>(addr));
             return false;
         }
         *slot = std::move(*res);
+        if (const auto enableRes = slot->enable(); !enableRes) {
+            slot->reset();
+            ru::log::Error("PhotoModeEffects: SafetyHookInline enable failed for %s @ 0x%llX.",
+                           label, static_cast<unsigned long long>(addr));
+            return false;
+        }
         return true;
     };
 
@@ -1460,23 +1450,23 @@ void ApplyPhotoModeEffects(
 
     // Update atomic LUT & RadialMotionBlur state consumed by render-thread hooks.
     const int clampedLut = (state.lutIndex >= 0 && state.lutIndex <= kShippedLutCount) ? state.lutIndex : 0;
-    const float clampedStrength = (std::clamp)(SanitizeFinite(state.lutStrength, 1.0f), 0.0f, 1.0f);
+    const float clampedStrength = (std::clamp)(fb::SanitizeFinite(state.lutStrength, 1.0f), 0.0f, 1.0f);
     g_activeLutIndex.store(clampedLut, std::memory_order_release);
     g_activeLutStrength.store(clampedStrength, std::memory_order_release);
     g_suppressRadialMotionBlur.store(state.hideGameplayFx, std::memory_order_release);
 
     const float focusDist = state.autoFocus
-        ? SanitizeFinite(autoFocusDistM, 5.0f)
-        : SanitizeFinite(state.manualFocusDist, 5.0f);
+        ? fb::SanitizeFinite(autoFocusDistM, 5.0f)
+        : fb::SanitizeFinite(state.manualFocusDist, 5.0f);
 
     // Always-on physical Bokeh DoF (7-blade Near+Far DiaphragmDof when installed,
     // lossless 3-layer SpriteDof fallback).
-    const float fMm = (std::clamp)(SanitizeFinite(focalLengthMm, 35.0f), 14.0f, 200.0f);
+    const float fMm = (std::clamp)(fb::SanitizeFinite(focalLengthMm, 35.0f), 14.0f, 200.0f);
     const float fM  = fMm * 0.001f;
     const float S   = (std::clamp)(focusDist, 0.3f, 500.0f);
     const float N   = GetFStopValue(state.fStopIndex);
     const float cocInfFrac = (fM * fM) / (N * (std::max)(S - fM, 0.1f) * 0.024f);
-    const float internalRenderHeight = (std::clamp)(SanitizeFinite(TryGetInternalRenderHeightSeh(), 1080.0f), 64.0f, 16384.0f);
+    const float internalRenderHeight = (std::clamp)(fb::SanitizeFinite(TryGetInternalRenderHeightSeh(), 1080.0f), 64.0f, 16384.0f);
     const float spriteBlurMax = (std::clamp)(cocInfFrac * 220.0f, 0.0f, kSpriteDofMaxBlurCap);
     const float maxSpriteDiaPx = internalRenderHeight * (std::clamp)(spriteBlurMax * 0.01f, 0.0f, 1.0f);
     const bool  useDiaphragmDof = ru::display::IsDiaphragmDofInstalled();

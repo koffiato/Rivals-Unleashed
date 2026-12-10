@@ -3,6 +3,7 @@
 
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/SehMemory.h"
 #include "interpolation/VehicleInterpolation.h"
 
 #include <windows.h>
@@ -112,14 +113,6 @@ using FnPhysicsRayQuery = bool(__fastcall*)(
 
 std::atomic<bool> g_loggedRayCasterActive{ false };
 
-constexpr bool IsValidUserPtr(uintptr_t addr) noexcept {
-    return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
-}
-
-inline bool IsFiniteVec3(const fb::Vec3& v) noexcept {
-    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
-}
-
 inline fb::Vec3 CrossVec3(const fb::Vec3& a, const fb::Vec3& b) noexcept {
     return fb::Vec3(
         a.y * b.z - a.z * b.y,
@@ -164,24 +157,24 @@ bool ReadPlayerCarTransformSeh(bool readInterpolated, fb::LinearTransform* outTr
     }
     __try {
         const uintptr_t carEntity = *reinterpret_cast<const uintptr_t*>(kGlobalLocalPlayerVehiclePtr);
-        if (!IsValidUserPtr(carEntity)) {
+        if (!ru::seh::IsPlausibleUserPtr(carEntity)) {
             return false;
         }
         const uintptr_t comp = *reinterpret_cast<const uintptr_t*>(carEntity + kOffVehicleEntityComponent);
-        if (!IsValidUserPtr(comp)) {
+        if (!ru::seh::IsPlausibleUserPtr(comp)) {
             return false;
         }
 
         if (readInterpolated) {
             const auto* interpT = reinterpret_cast<const fb::LinearTransform*>(comp + kOffVehicleInterpolatedValue);
-            if (IsFiniteVec3(interpT->trans) && interpT->trans.lengthSq() > 1e-6f) {
+            if (fb::IsFiniteVec3(interpT->trans) && interpT->trans.lengthSq() > 1e-6f) {
                 *outTransform = *interpT;
                 return true;
             }
         }
 
         const auto* cacheT = reinterpret_cast<const fb::LinearTransform*>(comp + kOffVehicleTransformCache);
-        if (IsFiniteVec3(cacheT->trans) && cacheT->trans.lengthSq() > 1e-6f) {
+        if (fb::IsFiniteVec3(cacheT->trans) && cacheT->trans.lengthSq() > 1e-6f) {
             *outTransform = *cacheT;
             return true;
         }
@@ -197,12 +190,12 @@ bool ResolvePhysicsRayCasterSeh(void** outRayCaster, FnPhysicsRayQuery* outQuery
     }
     __try {
         const uintptr_t gameWorld = *reinterpret_cast<const uintptr_t*>(kGlobalClientGameWorldPtr);
-        if (!IsValidUserPtr(gameWorld)) {
+        if (!ru::seh::IsPlausibleUserPtr(gameWorld)) {
             return false;
         }
         const uintptr_t spatialMgr = *reinterpret_cast<const uintptr_t*>(gameWorld + kOffGameWorldSpatialQueryMgr);
         const uintptr_t physicsMgr = *reinterpret_cast<const uintptr_t*>(gameWorld + kOffGameWorldPhysicsMgr);
-        if (!IsValidUserPtr(spatialMgr) || !IsValidUserPtr(physicsMgr)) {
+        if (!ru::seh::IsPlausibleUserPtr(spatialMgr) || !ru::seh::IsPlausibleUserPtr(physicsMgr)) {
             return false;
         }
 
@@ -248,7 +241,7 @@ bool TryResolvePhysicsRayCaster(void*& outRayCaster, FnPhysicsRayQuery& outQuery
 
 bool IsDynamicOrNonWorldBodyUnsafe(const void* rigidBody) noexcept {
     const uintptr_t rbAddr = reinterpret_cast<uintptr_t>(rigidBody);
-    if (!IsValidUserPtr(rbAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(rbAddr)) {
         return false;
     }
     const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(rbAddr);
@@ -307,7 +300,7 @@ bool CastStaticWorldRaySeh(
                 return false;
             }
             if (!std::isfinite(localHit.m_lambda) || localHit.m_lambda < 0.0f || localHit.m_lambda > 1.0f ||
-                !IsFiniteVec3(localHit.m_position) || !IsFiniteVec3(localHit.m_normal)) {
+                !fb::IsFiniteVec3(localHit.m_position) || !fb::IsFiniteVec3(localHit.m_normal)) {
                 return false;
             }
 
@@ -345,7 +338,7 @@ bool CastStaticWorldRay(
     const fb::Vec3&   from,
     const fb::Vec3&   to,
     NativeRayCastHit& outHit) noexcept {
-    if (!IsFiniteVec3(from) || !IsFiniteVec3(to)) {
+    if (!fb::IsFiniteVec3(from) || !fb::IsFiniteVec3(to)) {
         return false;
     }
     // Guard against zero-length ray division-by-zero in RayPrep (0x140677467).
@@ -481,7 +474,7 @@ void PhotoModeCamera::BeginSession(const fb::LinearTransform& initialCameraTrans
     if (hasCar) {
         m_carPos    = carT.trans;
         m_anchorPos = m_carPos + fb::Vec3(0.0f, kCarLookAtHeightOffset, 0.0f);
-    } else if (IsFiniteVec3(initialCameraTransform.trans) && initialCameraTransform.trans.lengthSq() > 1e-6f) {
+    } else if (fb::IsFiniteVec3(initialCameraTransform.trans) && initialCameraTransform.trans.lengthSq() > 1e-6f) {
         const fb::Vec3 lookDir = NormalizeVec3(
             fb::Vec3(-initialCameraTransform.forward.x, -initialCameraTransform.forward.y, -initialCameraTransform.forward.z),
             fb::Vec3(0.0f, 0.0f, -1.0f));
@@ -505,7 +498,7 @@ void PhotoModeCamera::BeginSession(const fb::LinearTransform& initialCameraTrans
     m_rollDeg       = 0.0f;
 
     const fb::Vec3 startPos =
-        (IsFiniteVec3(initialCameraTransform.trans) && initialCameraTransform.trans.lengthSq() > 1e-6f)
+        (fb::IsFiniteVec3(initialCameraTransform.trans) && initialCameraTransform.trans.lengthSq() > 1e-6f)
             ? initialCameraTransform.trans
             : (m_anchorPos + fb::Vec3(0.0f, 1.2f, 4.8f));
 

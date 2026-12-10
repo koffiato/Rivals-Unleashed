@@ -49,7 +49,6 @@ struct PhotoModeUiViewModel {
     bool hideUi              = false; // Hides Reticle, Drawer & Prompt Bar (keeps active Guide visible)
     bool hideAllForCapture   = false; // Hides everything including Guides & Toast during Shutter Capture
     bool showEffectsDrawer   = true;
-    bool isCopFaction        = false; // False = Racer Red accent, True = Cop Cyan accent
     bool usingController     = false; // Adapts Paginator & Prompt Bar glyphs/labels
 
     // Simulation & camera state badges
@@ -94,15 +93,9 @@ void SyncPhotoModeUI(const PhotoModeUiViewModel& vm, bool allowAudio = true) noe
 // Also renders cleanly during normal driving for Quick Snapshot feedback.
 void ShowPhotoModeToast(const char* text, float seconds = 2.5f) noexcept;
 
-// Triggers a crisp camera-shutter white flash decay animation on the native Frostbite UI layer.
-void TriggerPhotoModeShutterFlash() noexcept;
-
 // Triggers a crisp optical focus-lock reticle contraction + focus readout glint + subtle native click
 // (used when the player taps L3 to spot-focus in Manual Focus mode).
 void TriggerPhotoModeFocusLockFeedback() noexcept;
-
-// Returns true while Photo Mode UI / HUD suppression is active.
-bool IsPhotoModeUiActive() noexcept;
 
 // Returns true if the most recently instantiated driving HUD blueprint was CopHUD (false = RacerHUD).
 bool IsCurrentHudCopFaction() noexcept;
