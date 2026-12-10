@@ -1,12 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 
 #include <atomic>
@@ -576,6 +570,28 @@ struct alignas(16) LinearTransform
     }
 };
 static_assert(sizeof(LinearTransform) == 0x40, "Wrong LinearTransform size!");
+
+__forceinline bool IsFiniteVec3(const Vec3& v) noexcept
+{
+    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
+}
+
+__forceinline bool IsFiniteQuat(const Quat& q) noexcept
+{
+    return std::isfinite(q.vec.x) && std::isfinite(q.vec.y) &&
+           std::isfinite(q.vec.z) && std::isfinite(q.vec.w);
+}
+
+__forceinline bool IsFiniteLinearTransform(const LinearTransform& t) noexcept
+{
+    return IsFiniteVec3(t.left) && IsFiniteVec3(t.up) &&
+           IsFiniteVec3(t.forward) && IsFiniteVec3(t.trans);
+}
+
+__forceinline float SanitizeFinite(float v, float fallback = 0.0f) noexcept
+{
+    return std::isfinite(v) ? v : fallback;
+}
 
 __forceinline Vec3 invRotate(Vec3Ref u, const LinearTransform& T)
 {

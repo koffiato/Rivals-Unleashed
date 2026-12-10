@@ -3,8 +3,12 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
+
+struct HINSTANCE__;
 
 namespace ru::mem {
 
@@ -32,8 +36,8 @@ private:
     std::vector<std::pair<uintptr_t, uintptr_t>> m_ranges;
 };
 
-// Allocates a RWX page within +/- 2 GB of targetAddr so 32-bit relative branches can reach it.
-void* AllocatePageNearAddress(void* targetAddr);
+// Converts a UTF-16 string to UTF-8 (returns empty string on empty input or error).
+std::string WideToUtf8(std::wstring_view wide) noexcept;
 
 // Safely patches memory, restoring original VirtualProtect permissions and flushing icache.
 bool PatchBytes(uintptr_t address, const void* data, size_t size);

@@ -10,35 +10,44 @@
 
 namespace ru::hooks {
 
-bool VerifyFunctionPdata(
-    uintptr_t fnStart,
+bool VerifyFunctionPdataContaining(
+    uintptr_t siteAddr,
+    uintptr_t expectedBegin,
     uintptr_t expectedEnd,
     const char* label,
     bool exactEnd) noexcept {
     DWORD64 imageBase = 0;
-    const PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(static_cast<DWORD64>(fnStart), &imageBase, nullptr);
+    const PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(static_cast<DWORD64>(siteAddr), &imageBase, nullptr);
     if (!rf || imageBase == 0) {
         ru::log::Warn(
             "%s: .pdata entry missing @ 0x%llX.",
             label ? label : "HookVerify",
-            static_cast<unsigned long long>(fnStart));
+            static_cast<unsigned long long>(siteAddr));
         return false;
     }
     const uintptr_t actualStart = static_cast<uintptr_t>(imageBase) + rf->BeginAddress;
     const uintptr_t actualEnd   = static_cast<uintptr_t>(imageBase) + rf->EndAddress;
     const bool endOk = exactEnd ? (actualEnd == expectedEnd) : (actualEnd >= expectedEnd);
-    if (actualStart != fnStart || !endOk) {
+    if (actualStart != expectedBegin || !endOk) {
         ru::log::Warn(
             "%s: .pdata mismatch (got 0x%llX..0x%llX, expected 0x%llX..%s0x%llX).",
             label ? label : "HookVerify",
             static_cast<unsigned long long>(actualStart),
             static_cast<unsigned long long>(actualEnd),
-            static_cast<unsigned long long>(fnStart),
+            static_cast<unsigned long long>(expectedBegin),
             exactEnd ? "" : ">=",
             static_cast<unsigned long long>(expectedEnd));
         return false;
     }
     return true;
+}
+
+bool VerifyFunctionPdata(
+    uintptr_t fnStart,
+    uintptr_t expectedEnd,
+    const char* label,
+    bool exactEnd) noexcept {
+    return VerifyFunctionPdataContaining(fnStart, fnStart, expectedEnd, label, exactEnd);
 }
 
 bool VerifyPrologueBytes(

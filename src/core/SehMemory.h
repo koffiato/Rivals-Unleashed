@@ -30,9 +30,6 @@ struct FaultSite {
     std::atomic<bool>     loggedOnce{false};
 };
 
-// Registers a fault site into the bounded process-wide table (called automatically on first fault).
-void RegisterFaultSite(FaultSite* site) noexcept;
-
 // Lock-free, zero-allocation SEH filter helper. Increments site.count, stores exceptionCode,
 // registers site on first hit, and returns EXCEPTION_EXECUTE_HANDLER (1).
 int RecordFaultFilter(FaultSite& site, unsigned long exceptionCode) noexcept;

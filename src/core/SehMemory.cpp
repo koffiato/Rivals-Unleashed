@@ -14,8 +14,6 @@ constexpr size_t kMaxFaultSites = 256u;
 std::atomic<FaultSite*> g_faultSites[kMaxFaultSites]{};
 std::atomic<size_t>     g_faultSiteCount{0};
 
-} // namespace
-
 void RegisterFaultSite(FaultSite* site) noexcept {
     if (site == nullptr) {
         return;
@@ -29,6 +27,8 @@ void RegisterFaultSite(FaultSite* site) noexcept {
         g_faultSites[idx].store(site, std::memory_order_release);
     }
 }
+
+} // namespace
 
 int RecordFaultFilter(FaultSite& site, unsigned long exceptionCode) noexcept {
     const uint32_t prev = site.count.fetch_add(1u, std::memory_order_acq_rel);

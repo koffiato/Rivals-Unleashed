@@ -31,8 +31,6 @@ constexpr uintptr_t kNfsExeEnd           = 0x1420BD000ULL;
 constexpr size_t    kMaxUnwindFrames     = 24;
 constexpr double    kStallSecondsThreshold = 4.0;
 
-using FnUnhandledExceptionFilter = LONG(WINAPI*)(PEXCEPTION_POINTERS);
-
 std::atomic<bool>     g_installed{false};
 std::atomic<uint64_t> g_presentCount{0};
 std::atomic<int64_t>  g_lastPresentQpc{0};

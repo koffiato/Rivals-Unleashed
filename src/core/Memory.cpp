@@ -16,7 +16,6 @@ namespace {
 
 constexpr uintptr_t kRivalsExpectedBase = 0x140000000ULL;
 constexpr uint32_t kRivalsExpectedTimestamp = 0x52F0EC6FU;
-constexpr uintptr_t kMaxRelJumpRange = 0x7FFF0000ULL;
 
 struct CiphertextProbe {
     uintptr_t address;
@@ -163,62 +162,27 @@ bool IsMemoryReadable(uintptr_t address, size_t size) {
     return true;
 }
 
-void* AllocatePageNearAddress(void* targetAddr) {
-    SYSTEM_INFO sysInfo{};
-    GetSystemInfo(&sysInfo);
-
-    const uintptr_t granularity = sysInfo.dwAllocationGranularity ? sysInfo.dwAllocationGranularity : 0x10000ULL;
-    const uintptr_t pageSize = sysInfo.dwPageSize ? sysInfo.dwPageSize : 0x1000ULL;
-    const uintptr_t target = reinterpret_cast<uintptr_t>(targetAddr);
-    const uintptr_t startAligned = target & ~(granularity - 1ULL);
-
-    const uintptr_t minApp = reinterpret_cast<uintptr_t>(sysInfo.lpMinimumApplicationAddress);
-    const uintptr_t maxApp = reinterpret_cast<uintptr_t>(sysInfo.lpMaximumApplicationAddress);
-
-    // Properly clamp search window to the intersection of [target - 2GB, target + 2GB] and OS user VA bounds.
-    const uintptr_t minAddr = std::max<uintptr_t>(target > kMaxRelJumpRange ? (target - kMaxRelJumpRange) : 0ULL, minApp);
-    const uintptr_t maxAddr = std::min<uintptr_t>(
-        (UINTPTR_MAX - kMaxRelJumpRange > target) ? (target + kMaxRelJumpRange) : maxApp,
-        maxApp);
-
-    for (uintptr_t step = granularity;; step += granularity) {
-        bool triedAny = false;
-
-        if (startAligned <= maxAddr && step <= (maxAddr - startAligned)) {
-            const uintptr_t highCandidate = startAligned + step;
-            triedAny = true;
-            void* mem = VirtualAlloc(
-                reinterpret_cast<void*>(highCandidate),
-                pageSize,
-                MEM_COMMIT | MEM_RESERVE,
-                PAGE_EXECUTE_READWRITE);
-            if (mem) {
-                return mem;
-            }
-        }
-
-        if (startAligned >= step) {
-            const uintptr_t lowCandidate = startAligned - step;
-            if (lowCandidate >= minAddr) {
-                triedAny = true;
-                void* mem = VirtualAlloc(
-                    reinterpret_cast<void*>(lowCandidate),
-                    pageSize,
-                    MEM_COMMIT | MEM_RESERVE,
-                    PAGE_EXECUTE_READWRITE);
-                if (mem) {
-                    return mem;
-                }
-            }
-        }
-
-        if (!triedAny) {
-            break;
-        }
+std::string WideToUtf8(std::wstring_view wide) noexcept {
+    if (wide.empty()) {
+        return {};
     }
-
-    log::Error("AllocatePageNearAddress failed for target 0x%llX", static_cast<unsigned long long>(target));
-    return nullptr;
+    try {
+        const int wideLen = static_cast<int>(wide.size());
+        const int needed = WideCharToMultiByte(
+            CP_UTF8, 0, wide.data(), wideLen, nullptr, 0, nullptr, nullptr);
+        if (needed <= 0) {
+            return {};
+        }
+        std::string out(static_cast<size_t>(needed), '\0');
+        const int written = WideCharToMultiByte(
+            CP_UTF8, 0, wide.data(), wideLen, out.data(), needed, nullptr, nullptr);
+        if (written <= 0) {
+            return {};
+        }
+        return out;
+    } catch (...) {
+        return {};
+    }
 }
 
 namespace {

@@ -21,6 +21,14 @@ bool VerifyFunctionPdata(
     const char* label,
     bool exactEnd = false) noexcept;
 
+// Verifies RtlLookupFunctionEntry(.pdata) bounds for the function containing `siteAddr`.
+bool VerifyFunctionPdataContaining(
+    uintptr_t siteAddr,
+    uintptr_t expectedBegin,
+    uintptr_t expectedEnd,
+    const char* label,
+    bool exactEnd = true) noexcept;
+
 // Verifies `len` readable bytes at `addr` match `expected`.
 bool VerifyPrologueBytes(
     uintptr_t addr,
