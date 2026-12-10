@@ -1149,4 +1149,49 @@ void ApplyUIAndWorldInterpolation() {
         static_cast<bool>(*s_debrisManagerUpdateMidHook) ? 1 : 0);
 }
 
+void ShutdownUIAndWorldInterpolation() {
+    ru::NoDestruct<SafetyHookInline>* const kInlineHooks[] = {
+        &s_transformMulWriteOutHook,
+        &s_transformMulOnInitHook,
+        &s_transformMulOnCreateHook,
+        &s_screenEffectOnInitHook,
+        &s_screenEffectCtorHook,
+    };
+    ru::NoDestruct<SafetyHookMid>* const kMidHooks[] = {
+        &s_debrisManagerUpdateMidHook,
+        &s_debrisActivateBudgetMidHook,
+        &s_breakableLaunchClampMidHook,
+        &s_allDriveMapRingMidHook,
+        &s_uiCursorMidHook,
+        &s_staticMeshProcAnimMidHook,
+        &s_rigidMeshProcAnimMidHook,
+    };
+
+    for (auto* hook : kMidHooks) {
+        if (hook && **hook) {
+            (void)(*hook)->disable();
+        }
+    }
+    for (auto* hook : kInlineHooks) {
+        if (hook && **hook) {
+            (void)(*hook)->disable();
+        }
+    }
+
+    if (ru::hooks::DrainActiveCalls(g_activeUiWorldCalls, 200)) {
+        for (auto* hook : kMidHooks) {
+            if (hook && **hook) {
+                (*hook)->reset();
+            }
+        }
+        for (auto* hook : kInlineHooks) {
+            if (hook && **hook) {
+                (*hook)->reset();
+            }
+        }
+    } else {
+        ru::log::Warn("UIAndWorldInterpolation: shutdown drain timed out; retaining disabled hook stubs.");
+    }
+}
+
 } // namespace ru::interp

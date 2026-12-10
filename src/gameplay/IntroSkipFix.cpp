@@ -254,6 +254,8 @@ char    g_customRedirectorIp[64]{};
 char    g_staleLoopbackIp[64]{};
 std::atomic<bool>                    g_customRedirectorActive{false};
 std::atomic<bool>                    g_staleLoopbackDetected{false};
+std::atomic<bool>                    g_redirectorProbeStarted{false};
+std::atomic<bool>                    g_redirectorProbeCompleted{false};
 std::atomic<PTP_WORK>                g_redirectorProbeWork{nullptr};
 std::atomic<RedirectorProbeContext*> g_redirectorProbeCtx{nullptr};
 
@@ -709,6 +711,7 @@ VOID CALLBACK DetectCustomRedirectorWorkCallback(
     // Mark finished only after all LoadLibraryW / FreeLibrary / Winsock calls return so
     // ShutdownStartupPopupBypassHook never blocks on LdrpLoaderLock inside DllMain.
     ctx->finished.store(true, std::memory_order_release);
+    g_redirectorProbeCompleted.store(true, std::memory_order_release);
     if (ctx->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         delete ctx;
     }
@@ -814,11 +817,13 @@ hostent* WSAAPI Hooked_Gethostbyname(const char* name) {
     if (g_configuredBlazeRedirector[0] != '\0' && ShouldForwardBlazeHost(name)) {
         hostent* res = orig(g_configuredBlazeRedirector);
         if (!res) {
+            const DWORD wsaErr = GetLastError();
             log::Warn(
                 "BlazeRedirector: failed to resolve override '%s' for '%s' (err=%lu).",
                 g_configuredBlazeRedirector,
                 name,
-                GetLastError());
+                wsaErr);
+            SetLastError(wsaErr);
             return nullptr;
         }
         char resolvedIp[32]{};
@@ -916,6 +921,14 @@ void ShutdownBlazeRedirectorIatHook() {
 void __fastcall Hooked_ClientPresenceEntityEvent(void* self, const EntityEventView* ev) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePresenceCalls);
     if (self != nullptr && ev != nullptr && ev->eventId == kEventIdBootSignIn && Config::Get().skipServerShutdownPopups) {
+        if (g_redirectorProbeStarted.load(std::memory_order_acquire) &&
+            !g_redirectorProbeCompleted.load(std::memory_order_acquire)) {
+            const ULONGLONG deadline = GetTickCount64() + 150ULL;
+            while (!g_redirectorProbeCompleted.load(std::memory_order_acquire) &&
+                   GetTickCount64() < deadline) {
+                Sleep(5);
+            }
+        }
         if (g_customRedirectorActive.load(std::memory_order_acquire)) {
             char ipBuf[64]{};
             AcquireSRWLockShared(&g_redirectorStateLock);
@@ -2078,6 +2091,8 @@ void InstallStartupPopupBypassHook() {
 
     g_customRedirectorActive.store(false, std::memory_order_release);
     g_staleLoopbackDetected.store(false, std::memory_order_release);
+    g_redirectorProbeStarted.store(false, std::memory_order_release);
+    g_redirectorProbeCompleted.store(false, std::memory_order_release);
     AcquireSRWLockExclusive(&g_redirectorStateLock);
     g_customRedirectorIp[0] = '\0';
     g_staleLoopbackIp[0]    = '\0';
@@ -2101,6 +2116,7 @@ void InstallStartupPopupBypassHook() {
             if (PTP_WORK work = CreateThreadpoolWork(&DetectCustomRedirectorWorkCallback, ctx, nullptr)) {
                 g_redirectorProbeCtx.store(ctx, std::memory_order_release);
                 g_redirectorProbeWork.store(work, std::memory_order_release);
+                g_redirectorProbeStarted.store(true, std::memory_order_release);
                 SubmitThreadpoolWork(work);
             } else {
                 delete ctx;

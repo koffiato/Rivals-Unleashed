@@ -215,7 +215,7 @@ constexpr SubsystemDesc kSubsystems[] = {
         "UIAndWorldInterpolation",
         nullptr,
         [](const Config&) { interp::ApplyUIAndWorldInterpolation(); },
-        nullptr,
+        []() { interp::ShutdownUIAndWorldInterpolation(); },
     },
     {
         "WeaponInterpolation",

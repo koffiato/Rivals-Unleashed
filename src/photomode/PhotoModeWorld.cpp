@@ -160,8 +160,8 @@ constexpr uint8_t   kPrologueLightPostPhysSync[16] = {
 };
 
 // ClientAnimationComponent::onPostPhysicsUpdateSync (0x14086CBA0..0x14086D055):
-// Fallback suppression hook when EnableVehicleAndCamera == false (DriverAndAero replaces
-// vtable slot[44] @ 0x14154E780 when enabled and never calls 0x14086CBA0, so zero conflict).
+// Fallback suppression hook when DriverAndAero did not patch ClientAnimationComponent::onPostPhysicsUpdateSync
+// (vtable slot[44] @ 0x14154E780; when patched, DriverAndAero never calls 0x14086CBA0).
 constexpr uintptr_t kAddrAnimPostPhysSync         = 0x14086CBA0ULL;
 constexpr uintptr_t kAddrAnimPostPhysSyncEnd      = 0x14086D055ULL;
 constexpr uint8_t   kPrologueAnimPostPhysSync[16] = {
@@ -2816,10 +2816,12 @@ void InstallPhotoModeWorld() noexcept {
         g_hookLightPostPhysSync, kAddrLightPostPhysSync, kAddrLightPostPhysSyncEnd,
         kPrologueLightPostPhysSync, reinterpret_cast<void*>(&Hook_Light_OnPostPhysicsUpdateSync),
         "ClientRaceLightComponent::onPostPhysicsUpdateSync");
-    const bool okAnim = installOne(
-        g_hookAnimPostPhysSync, kAddrAnimPostPhysSync, kAddrAnimPostPhysSyncEnd,
-        kPrologueAnimPostPhysSync, reinterpret_cast<void*>(&Hook_Anim_OnPostPhysicsUpdateSync),
-        "ClientAnimationComponent::onPostPhysicsUpdateSync");
+    const bool okAnim = !ru::interp::IsActiveAeroInterpolationPatched()
+                            ? installOne(
+                                  g_hookAnimPostPhysSync, kAddrAnimPostPhysSync, kAddrAnimPostPhysSyncEnd,
+                                  kPrologueAnimPostPhysSync, reinterpret_cast<void*>(&Hook_Anim_OnPostPhysicsUpdateSync),
+                                  "ClientAnimationComponent::onPostPhysicsUpdateSync")
+                            : false;
 
     const bool okSeq = VerifyFunctionPdataAndPrologue(
         kAddrSeqUpdateSingle, kAddrSeqUpdateSingleEnd, kPrologueSeqUpdateSingle,
@@ -2899,20 +2901,44 @@ void ShutdownPhotoModeWorld() noexcept {
         return;
     }
 
-    (void)g_hookAnimPostPhysSync->disable();
-    (void)g_hookLightPostPhysSync->disable();
-    (void)g_hookDriverPostPhysSync->disable();
-    (void)g_hookWeatherOnPropChanged->disable();
-    (void)g_hookTodEntityBlendVE->disable();
-    (void)g_hookTodEntityUpdate->disable();
+    if (*g_hookAnimPostPhysSync) {
+        (void)g_hookAnimPostPhysSync->disable();
+    }
+    if (*g_hookLightPostPhysSync) {
+        (void)g_hookLightPostPhysSync->disable();
+    }
+    if (*g_hookDriverPostPhysSync) {
+        (void)g_hookDriverPostPhysSync->disable();
+    }
+    if (*g_hookWeatherOnPropChanged) {
+        (void)g_hookWeatherOnPropChanged->disable();
+    }
+    if (*g_hookTodEntityBlendVE) {
+        (void)g_hookTodEntityBlendVE->disable();
+    }
+    if (*g_hookTodEntityUpdate) {
+        (void)g_hookTodEntityUpdate->disable();
+    }
 
     if (ru::hooks::DrainActiveCalls(g_worldActiveHookCalls, 200)) {
-        g_hookAnimPostPhysSync->reset();
-        g_hookLightPostPhysSync->reset();
-        g_hookDriverPostPhysSync->reset();
-        g_hookWeatherOnPropChanged->reset();
-        g_hookTodEntityBlendVE->reset();
-        g_hookTodEntityUpdate->reset();
+        if (*g_hookAnimPostPhysSync) {
+            g_hookAnimPostPhysSync->reset();
+        }
+        if (*g_hookLightPostPhysSync) {
+            g_hookLightPostPhysSync->reset();
+        }
+        if (*g_hookDriverPostPhysSync) {
+            g_hookDriverPostPhysSync->reset();
+        }
+        if (*g_hookWeatherOnPropChanged) {
+            g_hookWeatherOnPropChanged->reset();
+        }
+        if (*g_hookTodEntityBlendVE) {
+            g_hookTodEntityBlendVE->reset();
+        }
+        if (*g_hookTodEntityUpdate) {
+            g_hookTodEntityUpdate->reset();
+        }
     }
 }
 

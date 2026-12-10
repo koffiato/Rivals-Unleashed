@@ -37,17 +37,23 @@ constexpr uintptr_t kRdataEnd   = 0x1419F0288ULL;
 // - 0x140635F7B (8B `48 8B 56 18 48 8B 4E 10` = `mov rdx, [rsi+0x18]; mov rcx, [rsi+0x10]` in VisualTerrain::applySettings)
 // - 0x140630ECF (8B `4C 8D 9C 24 E0 00 00 00` = `lea r11, [rsp+0xE0]` epilogue of TerrainIndirectionTexture::init 0x140630950..0x140630F09, rsi=this)
 // - 0x1406365F7 (8B `41 0F 2E 65 D0 8B 47 10` = `ucomiss xmm4, [r13-0x30]; mov eax, [rdi+0x10]` in TerrainVtIndir job 0x140636421..0x140636886)
-constexpr uintptr_t kAddrTerrainVtRetire1Insn   = 0x14063F829ULL;
-constexpr uintptr_t kAddrTerrainVtRetire1Hook   = 0x14063F82FULL;
-constexpr uintptr_t kAddrTerrainVtRetire2Insn   = 0x1406418CDULL;
-constexpr uintptr_t kAddrTerrainVtRetire2Hook   = 0x1406418D4ULL;
-constexpr uintptr_t kAddrVisualTerrainApplyCopy = 0x140635F7BULL;
-constexpr uintptr_t kAddrIndirInitStart         = 0x140630950ULL;
-constexpr uintptr_t kAddrIndirInitEnd           = 0x140630F09ULL;
-constexpr uintptr_t kAddrIndirInitEpilogue      = 0x140630ECFULL;
-constexpr uintptr_t kAddrIndirJobChunkStart     = 0x140636421ULL;
-constexpr uintptr_t kAddrIndirJobChunkEnd       = 0x140636886ULL;
-constexpr uintptr_t kAddrIndirJobOriginCmp      = 0x1406365F7ULL;
+constexpr uintptr_t kAddrRetire1FuncStart         = 0x14063F7E0ULL;
+constexpr uintptr_t kAddrRetire1FuncEnd           = 0x14063FB51ULL;
+constexpr uintptr_t kAddrTerrainVtRetire1Insn     = 0x14063F829ULL;
+constexpr uintptr_t kAddrTerrainVtRetire1Hook     = 0x14063F82FULL;
+constexpr uintptr_t kAddrRetire2FuncStart         = 0x140641569ULL;
+constexpr uintptr_t kAddrRetire2FuncEnd           = 0x140641A95ULL;
+constexpr uintptr_t kAddrTerrainVtRetire2Insn     = 0x1406418CDULL;
+constexpr uintptr_t kAddrTerrainVtRetire2Hook     = 0x1406418D4ULL;
+constexpr uintptr_t kAddrApplySettingsStart       = 0x140635EB0ULL;
+constexpr uintptr_t kAddrApplySettingsEnd         = 0x1406363E9ULL;
+constexpr uintptr_t kAddrVisualTerrainApplyCopy   = 0x140635F7BULL;
+constexpr uintptr_t kAddrIndirInitStart           = 0x140630950ULL;
+constexpr uintptr_t kAddrIndirInitEnd             = 0x140630F09ULL;
+constexpr uintptr_t kAddrIndirInitEpilogue        = 0x140630ECFULL;
+constexpr uintptr_t kAddrIndirJobChunkStart       = 0x140636421ULL;
+constexpr uintptr_t kAddrIndirJobChunkEnd         = 0x140636886ULL;
+constexpr uintptr_t kAddrIndirJobOriginCmp        = 0x1406365F7ULL;
 
 constexpr float     kIndirOriginSentinel        = -1.0e9f;
 
@@ -66,21 +72,21 @@ ru::seh::FaultSite g_vtIndirOriginFault{"TerrainVtFix::SanitizeIndirOrigin"};
 
 void OnTerrainVtRetire1(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
-    if (!ru::seh::IsPlausibleUserPtr(ctx.rbx)) {
+    uint32_t fc = 0u;
+    if (!ru::seh::SafeReadU32(ctx.rbx + 0x178ULL, fc)) {
         return;
     }
     const uint32_t waitFrames = ru::engine::GetTerrainVtSlotWaitFrames();
-    const uint32_t fc         = *reinterpret_cast<const uint32_t*>(ctx.rbx + 0x178ULL);
     ctx.rsi                   = static_cast<uintptr_t>((fc > waitFrames) ? (fc - waitFrames) : 0u);
 }
 
 void OnTerrainVtRetire2(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
-    if (!ru::seh::IsPlausibleUserPtr(ctx.rdi)) {
+    uint32_t fc = 0u;
+    if (!ru::seh::SafeReadU32(ctx.rdi + 0x178ULL, fc)) {
         return;
     }
     const uint32_t waitFrames = ru::engine::GetTerrainVtSlotWaitFrames();
-    const uint32_t fc         = *reinterpret_cast<const uint32_t*>(ctx.rdi + 0x178ULL);
     ctx.r13                   = static_cast<uintptr_t>((fc > waitFrames) ? (fc - waitFrames) : 0u);
 }
 
@@ -134,7 +140,7 @@ uint32_t SanitizeTerrainIndirCascadesSeh(uintptr_t indirMgrAddr) noexcept {
         if (!ru::seh::IsPlausibleUserPtr(arrAddr) || cascadeCnt == 0u || cascadeCnt > 16u) {
             return 0u;
         }
-        const uint32_t clampedMips = (mipCnt <= 7u) ? mipCnt : 7u;
+        const uint32_t clampedMips = (mipCnt <= 5u) ? mipCnt : 5u;
         uint32_t sanitized = 0u;
         for (uint32_t i = 0u; i < cascadeCnt; ++i) {
             const uintptr_t entry = arrAddr + static_cast<uintptr_t>(i) * 0xB0ULL;
@@ -222,69 +228,69 @@ void InstallVisualTerrainHooks() {
         0x41, 0x0F, 0x2E, 0x65, 0xD0, 0x8B, 0x47, 0x10,
     };
 
-    if (mem::IsMemoryReadable(kAddrTerrainVtRetire1Insn, 24) &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrTerrainVtRetire1Insn), kExpectedRetire1Bytes, sizeof(kExpectedRetire1Bytes)) == 0) {
-        g_terrainVtRetire1Hook = safetyhook::create_mid(
-            reinterpret_cast<void*>(kAddrTerrainVtRetire1Hook),
-            &OnTerrainVtRetire1);
-    } else {
-        log::Warn("VisualTerrainFix: signature mismatch at 0x%llX; skipping retire1 hook.",
-                  static_cast<unsigned long long>(kAddrTerrainVtRetire1Insn));
-    }
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeTerrainCalls, 200);
 
-    if (mem::IsMemoryReadable(kAddrTerrainVtRetire2Insn, 24) &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrTerrainVtRetire2Insn), kExpectedRetire2Bytes, sizeof(kExpectedRetire2Bytes)) == 0) {
-        g_terrainVtRetire2Hook = safetyhook::create_mid(
-            reinterpret_cast<void*>(kAddrTerrainVtRetire2Hook),
-            &OnTerrainVtRetire2);
-    } else {
-        log::Warn("VisualTerrainFix: signature mismatch at 0x%llX; skipping retire2 hook.",
-                  static_cast<unsigned long long>(kAddrTerrainVtRetire2Insn));
-    }
+    const bool okRetire1 =
+        ru::hooks::VerifyFunctionPdata(kAddrRetire1FuncStart, kAddrRetire1FuncEnd, "TerrainVtFix::Retire1", true) &&
+        ru::hooks::VerifyPrologueBytes(
+            kAddrTerrainVtRetire1Insn, kExpectedRetire1Bytes, sizeof(kExpectedRetire1Bytes), "TerrainVtFix::Retire1") &&
+        tx.AddMid(g_terrainVtRetire1Hook, kAddrTerrainVtRetire1Hook, &OnTerrainVtRetire1, "TerrainVtFix::Retire1");
 
-    if (mem::IsMemoryReadable(kAddrVisualTerrainApplyCopy, 24) &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrVisualTerrainApplyCopy), kExpectedApplyCopyBytes, sizeof(kExpectedApplyCopyBytes)) == 0) {
-        g_visualTerrainApplyHook = safetyhook::create_mid(
-            reinterpret_cast<void*>(kAddrVisualTerrainApplyCopy),
-            &OnVisualTerrainApplySettings);
-    } else {
-        log::Warn("VisualTerrainFix: signature mismatch at 0x%llX; skipping applySettings hook.",
-                  static_cast<unsigned long long>(kAddrVisualTerrainApplyCopy));
-    }
+    const bool okRetire2 = okRetire1 &&
+        ru::hooks::VerifyFunctionPdata(kAddrRetire2FuncStart, kAddrRetire2FuncEnd, "TerrainVtFix::Retire2", true) &&
+        ru::hooks::VerifyPrologueBytes(
+            kAddrTerrainVtRetire2Insn, kExpectedRetire2Bytes, sizeof(kExpectedRetire2Bytes), "TerrainVtFix::Retire2") &&
+        tx.AddMid(g_terrainVtRetire2Hook, kAddrTerrainVtRetire2Hook, &OnTerrainVtRetire2, "TerrainVtFix::Retire2");
 
-    if (ru::hooks::VerifyFunctionPdata(kAddrIndirInitStart, kAddrIndirInitEnd, "TerrainIndirectionTexture::init", true) &&
-        mem::IsMemoryReadable(kAddrIndirInitEpilogue, sizeof(kExpectedIndirInitEpilogueBytes)) &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrIndirInitEpilogue), kExpectedIndirInitEpilogueBytes, sizeof(kExpectedIndirInitEpilogueBytes)) == 0) {
-        g_terrainIndirInitHook = safetyhook::create_mid(
-            reinterpret_cast<void*>(kAddrIndirInitEpilogue),
-            &OnTerrainIndirInitComplete);
-    } else {
-        log::Warn("VisualTerrainFix: signature/.pdata mismatch at 0x%llX; skipping TerrainIndirectionTexture::init hook.",
-                  static_cast<unsigned long long>(kAddrIndirInitEpilogue));
-    }
+    const bool okApply = okRetire2 &&
+        ru::hooks::VerifyFunctionPdata(kAddrApplySettingsStart, kAddrApplySettingsEnd, "VisualTerrain::applySettings", true) &&
+        tx.AddMidVerified(
+            g_visualTerrainApplyHook,
+            kAddrVisualTerrainApplyCopy,
+            kExpectedApplyCopyBytes,
+            sizeof(kExpectedApplyCopyBytes),
+            &OnVisualTerrainApplySettings,
+            "VisualTerrain::applySettings");
 
-    if (ru::hooks::VerifyFunctionPdata(kAddrIndirJobChunkStart, kAddrIndirJobChunkEnd, "TerrainVtIndir::updateJob", true) &&
-        mem::IsMemoryReadable(kAddrIndirJobOriginCmp, sizeof(kExpectedIndirOriginCmpBytes)) &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrIndirJobOriginCmp), kExpectedIndirOriginCmpBytes, sizeof(kExpectedIndirOriginCmpBytes)) == 0) {
-        g_terrainIndirOriginCmpHook = safetyhook::create_mid(
-            reinterpret_cast<void*>(kAddrIndirJobOriginCmp),
-            &OnTerrainIndirJobCompareOrigin);
+    const bool okIndirInit = okApply &&
+        ru::hooks::VerifyFunctionPdata(kAddrIndirInitStart, kAddrIndirInitEnd, "TerrainIndirectionTexture::init", true) &&
+        tx.AddMidVerified(
+            g_terrainIndirInitHook,
+            kAddrIndirInitEpilogue,
+            kExpectedIndirInitEpilogueBytes,
+            sizeof(kExpectedIndirInitEpilogueBytes),
+            &OnTerrainIndirInitComplete,
+            "TerrainIndirectionTexture::init");
+
+    const bool okIndirCmp = okIndirInit &&
+        ru::hooks::VerifyFunctionPdata(kAddrIndirJobChunkStart, kAddrIndirJobChunkEnd, "TerrainVtIndir::updateJob", true) &&
+        tx.AddMidVerified(
+            g_terrainIndirOriginCmpHook,
+            kAddrIndirJobOriginCmp,
+            kExpectedIndirOriginCmpBytes,
+            sizeof(kExpectedIndirOriginCmpBytes),
+            &OnTerrainIndirJobCompareOrigin,
+            "TerrainVtIndir::updateJob");
+
+    if (okIndirCmp) {
+        tx.Commit();
     } else {
-        log::Warn("VisualTerrainFix: signature/.pdata mismatch at 0x%llX; skipping TerrainVtIndir origin NaN guard hook.",
-                  static_cast<unsigned long long>(kAddrIndirJobOriginCmp));
+        tx.Rollback();
+        log::Warn("VisualTerrainFix: verification or mid-hook install failed; rolled back all terrain hooks.");
     }
 
     log::Info(
         "VisualTerrainFix: hooks armed (Retire1=%d @ 0x%llX, Retire2=%d @ 0x%llX, ApplySettings=%d @ 0x%llX, IndirInit=%d @ 0x%llX, IndirNanGuard=%d @ 0x%llX, initialWaitFrames=%u).",
-        g_terrainVtRetire1Hook ? 1 : 0,
+        static_cast<bool>(*g_terrainVtRetire1Hook) ? 1 : 0,
         static_cast<unsigned long long>(kAddrTerrainVtRetire1Hook),
-        g_terrainVtRetire2Hook ? 1 : 0,
+        static_cast<bool>(*g_terrainVtRetire2Hook) ? 1 : 0,
         static_cast<unsigned long long>(kAddrTerrainVtRetire2Hook),
-        g_visualTerrainApplyHook ? 1 : 0,
+        static_cast<bool>(*g_visualTerrainApplyHook) ? 1 : 0,
         static_cast<unsigned long long>(kAddrVisualTerrainApplyCopy),
-        g_terrainIndirInitHook ? 1 : 0,
+        static_cast<bool>(*g_terrainIndirInitHook) ? 1 : 0,
         static_cast<unsigned long long>(kAddrIndirInitEpilogue),
-        g_terrainIndirOriginCmpHook ? 1 : 0,
+        static_cast<bool>(*g_terrainIndirOriginCmpHook) ? 1 : 0,
         static_cast<unsigned long long>(kAddrIndirJobOriginCmp),
         ru::engine::GetTerrainVtSlotWaitFrames());
 }

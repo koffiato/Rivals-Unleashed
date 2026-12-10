@@ -8,5 +8,6 @@ namespace ru::interp {
 // cursor friction, rigid/static mesh procedural animation scaling, and breakables/debris
 // launch-speed, activation-budget, and same-frame VFI render-order fixes.
 void ApplyUIAndWorldInterpolation();
+void ShutdownUIAndWorldInterpolation();
 
 } // namespace ru::interp

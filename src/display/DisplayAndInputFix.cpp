@@ -197,6 +197,7 @@ std::atomic<bool> g_loggedPresentVsync{false};
 std::atomic<bool> g_triedLoadShcore{false};
 std::atomic<ULONGLONG> g_nextWindowStyleCheckTick{0};
 std::atomic<IDXGISwapChain*> g_cachedSwapChain{nullptr};
+std::atomic<IDXGISwapChain*> g_primarySwapChain{nullptr};
 std::atomic<uintptr_t> g_cachedSwapChainHwnd{0};
 std::atomic<int> g_cachedBufferWidth{0};
 std::atomic<int> g_cachedBufferHeight{0};
@@ -205,6 +206,7 @@ std::atomic<bool> g_swapChainFlipModel{false};
 std::atomic<bool> g_swapChainAllowTearing{false};
 std::atomic<UINT> g_swapChainAddedFlags{0u};
 std::atomic<bool> g_loggedTearingPresent{false};
+std::atomic<bool> g_loggedTearingRetryFallback{false};
 std::atomic<uint32_t> g_desiredWindowedWidth{0};
 std::atomic<uint32_t> g_desiredWindowedHeight{0};
 std::atomic<bool> g_pendingWindowApplyAfterFsExit{false};
@@ -1256,6 +1258,15 @@ HRESULT STDMETHODCALLTYPE Hooked_ResizeBuffers(
     DXGI_FORMAT NewFormat,
     UINT SwapChainFlags) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    const IDXGISwapChain* primary = g_primarySwapChain.load(std::memory_order_acquire);
+    const bool isPrimary = (primary == nullptr || pSwapChain == primary);
+    if (!isPrimary) {
+        return (*g_resizeBuffersHook)
+                   ? g_resizeBuffersHook->stdcall<HRESULT>(
+                         pSwapChain, BufferCount, Width, Height, NewFormat, SwapChainFlags)
+                   : E_FAIL;
+    }
+
     if (pSwapChain) {
         g_cachedSwapChain.store(pSwapChain, std::memory_order_relaxed);
     }
@@ -1333,6 +1344,14 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
     UINT SyncInterval,
     UINT Flags) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    const IDXGISwapChain* primary = g_primarySwapChain.load(std::memory_order_acquire);
+    const bool isPrimary = (primary == nullptr || pSwapChain == primary);
+    if (!isPrimary) {
+        return (*g_presentHook)
+                   ? g_presentHook->stdcall<HRESULT>(pSwapChain, SyncInterval, Flags)
+                   : E_FAIL;
+    }
+
     if (pSwapChain) {
         g_cachedSwapChain.store(pSwapChain, std::memory_order_relaxed);
     }
@@ -1415,6 +1434,9 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
                      : E_FAIL;
     if (addedTearingFlag && hr == DXGI_ERROR_INVALID_CALL && (*g_presentHook)) {
         // Defensive fallback if an OS/Alt+Tab/overlay fullscreen transition desynced g_isSwapChainExclusive.
+        if (!g_loggedTearingRetryFallback.exchange(true, std::memory_order_relaxed)) {
+            ru::log::Debug("Display: Present with DXGI_PRESENT_ALLOW_TEARING returned DXGI_ERROR_INVALID_CALL; retrying without tearing.");
+        }
         hr = g_presentHook->stdcall<HRESULT>(pSwapChain, SyncInterval, Flags & ~DXGI_PRESENT_ALLOW_TEARING);
     }
     return hr;
@@ -1498,10 +1520,29 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
     DXGI_SWAP_CHAIN_DESC* pDesc,
     IDXGISwapChain** ppSwapChain) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    const HWND existingHwnd = reinterpret_cast<HWND>(g_cachedSwapChainHwnd.load(std::memory_order_acquire));
+    const bool hasValidExistingHwnd = (existingHwnd != nullptr && IsWindow(existingHwnd) != FALSE);
+    const bool isDummyOrSecondary =
+        (pDesc == nullptr) ||
+        (pDesc->BufferDesc.Width < 320u || pDesc->BufferDesc.Height < 200u) ||
+        (hasValidExistingHwnd && pDesc->OutputWindow != nullptr && pDesc->OutputWindow != existingHwnd);
+    if (isDummyOrSecondary) {
+        if (pDesc != nullptr) {
+            ru::log::Debug(
+                "Display: Passing through secondary/dummy swapchain creation (%ux%u, hwnd=0x%llX).",
+                pDesc->BufferDesc.Width,
+                pDesc->BufferDesc.Height,
+                static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(pDesc->OutputWindow)));
+        }
+        return (*g_createSwapChainHook)
+                   ? g_createSwapChainHook->stdcall<HRESULT>(pFactory, pDevice, pDesc, ppSwapChain)
+                   : E_FAIL;
+    }
+
     HRESULT hr = E_FAIL;
     const WindowMode mode = ru::Config::Get().windowMode;
 
-    if (pDesc) {
+    {
         DXGI_SWAP_CHAIN_DESC localDesc = *pDesc;
         const bool wasExclusive = !localDesc.Windowed;
 
@@ -1580,10 +1621,12 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
         }
 
         if (SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) {
+            g_primarySwapChain.store(*ppSwapChain, std::memory_order_release);
             g_swapChainFlipModel.store(usedFlipModel, std::memory_order_release);
             g_swapChainAllowTearing.store(usedAllowTearing, std::memory_order_release);
             g_swapChainAddedFlags.store(acceptedAddedFlags, std::memory_order_release);
             g_loggedTearingPresent.store(false, std::memory_order_relaxed);
+            g_loggedTearingRetryFallback.store(false, std::memory_order_relaxed);
             g_isSwapChainExclusive.store(
                 mode == WindowMode::Fullscreen && localDesc.Windowed == FALSE,
                 std::memory_order_release);
@@ -1606,14 +1649,10 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
                 usedAllowTearing ? 1 : 0,
                 wasExclusive ? 0 : 1);
         }
-    } else {
-        hr = (*g_createSwapChainHook)
-                 ? g_createSwapChainHook->stdcall<HRESULT>(pFactory, pDevice, pDesc, ppSwapChain)
-                 : E_FAIL;
     }
 
-    if (pDesc && pDesc->OutputWindow) {
-        g_cachedSwapChainHwnd.store(reinterpret_cast<uintptr_t>(pDesc->OutputWindow), std::memory_order_relaxed);
+    if (pDesc->OutputWindow) {
+        g_cachedSwapChainHwnd.store(reinterpret_cast<uintptr_t>(pDesc->OutputWindow), std::memory_order_release);
         g_cachedBufferWidth.store(static_cast<int>(pDesc->BufferDesc.Width), std::memory_order_relaxed);
         g_cachedBufferHeight.store(static_cast<int>(pDesc->BufferDesc.Height), std::memory_order_relaxed);
         EnsureGameWindowSubclassed(pDesc->OutputWindow);
@@ -2529,10 +2568,12 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
         g_windowedMoveHooked = false;
         g_rawKeyboardUpdateHooked = false;
     }
+    g_primarySwapChain.store(nullptr, std::memory_order_release);
     g_swapChainFlipModel.store(false, std::memory_order_release);
     g_swapChainAllowTearing.store(false, std::memory_order_release);
     g_swapChainAddedFlags.store(0u, std::memory_order_release);
     g_loggedTearingPresent.store(false, std::memory_order_relaxed);
+    g_loggedTearingRetryFallback.store(false, std::memory_order_relaxed);
 
     HWND hwnd = nullptr;
     WNDPROC origProc = nullptr;

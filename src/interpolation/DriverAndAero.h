@@ -7,6 +7,10 @@ namespace ru::interp {
 
 void ApplyDriverAndAeroInterpolation();
 
+// Returns true when ClientAnimationComponent's active-aero vtable patch (replacing
+// onPostPhysicsUpdateSync @ slot[44]) is active.
+bool IsActiveAeroInterpolationPatched() noexcept;
+
 // Synchronizes ClientAnimationComponent's 8 active-aero channels in DriverAndAero's SideTable
 // prev history immediately so hkAnimOnFrameInterpolationUpdate never reverts Photo Mode wing
 // staging upon unpause or interpolation ticks.

@@ -2963,7 +2963,7 @@ void InstallSettingsMenuMod() {
     fb_patch::RegisterPreInstantiateCallback(&OnPreInstantiateBlueprint);
     fb_patch::InstallBlueprintPatcher();
 
-    log::Info("SettingsMenuMod active (%zu/23 inline UI/Audio hooks + pre-EntityBus blueprint patcher).", hooked);
+    log::Info("SettingsMenuMod active (%zu/25 inline UI/Audio hooks + pre-EntityBus blueprint patcher).", hooked);
 }
 
 void ShutdownSettingsMenuMod() {
