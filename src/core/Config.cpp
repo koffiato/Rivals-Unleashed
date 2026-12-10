@@ -2,12 +2,6 @@
 #include "core/Config.h"
 #include "core/NoDestruct.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 
 #include <algorithm>
@@ -605,9 +599,6 @@ bool Config::Load(const std::filesystem::path& iniPath) {
     std::string section;
     std::string line;
     bool firstLine = true;
-    bool sawWindowMode = false;
-    bool sawLegacyBorderlessKey = false;
-    bool legacyBorderlessVal = true;
 
     while (std::getline(file, line)) {
         if (firstLine) {
@@ -650,18 +641,17 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 WindowMode parsedMode = loaded.windowMode;
                 if (TryParseWindowMode(val, parsedMode)) {
                     loaded.windowMode = parsedMode;
-                    sawWindowMode = true;
                 }
                 continue;
             }
-            if (key == "antialiasing" || key == "antialiasingpost" || key == "postprocessaa") {
+            if (key == "antialiasing") {
                 AntiAliasingMode parsedAa = loaded.antiAliasing;
                 if (TryParseAntiAliasing(val, parsedAa)) {
                     loaded.antiAliasing = parsedAa;
                 }
                 continue;
             }
-            if (key == "resolutionscale" || key == "renderscale") {
+            if (key == "resolutionscale") {
                 loaded.resolutionScale = ParseResolutionScale(val, loaded.resolutionScale);
                 continue;
             }
@@ -669,11 +659,11 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.hbaoFull = ParseBool(val, loaded.hbaoFull);
                 continue;
             }
-            if (key == "antilag2" || key == "amdantilag2" || key == "enableantilag2") {
+            if (key == "antilag2") {
                 loaded.antiLag2 = ParseBool(val, loaded.antiLag2);
                 continue;
             }
-            if (key == "nvidiareflex" || key == "reflex" || key == "enablereflex") {
+            if (key == "reflex") {
                 ReflexMode parsedReflex = loaded.nvidiaReflex;
                 if (TryParseReflexMode(val, parsedReflex)) {
                     loaded.nvidiaReflex = parsedReflex;
@@ -723,11 +713,11 @@ bool Config::Load(const std::filesystem::path& iniPath) {
         }
 
         if (section == "audio" || section.empty()) {
-            if (key == "mastervolume" || key == "volume") {
+            if (key == "mastervolume") {
                 loaded.masterVolume = ParseMasterVolume(val, loaded.masterVolume);
                 continue;
             }
-            if (key == "speakers" || key == "speakermode" || key == "audiomix") {
+            if (key == "speakers") {
                 AudioSpeakersMode parsedSpeakers = loaded.speakers;
                 if (TryParseAudioSpeakers(val, parsedSpeakers)) {
                     loaded.speakers = parsedSpeakers;
@@ -737,25 +727,19 @@ bool Config::Load(const std::filesystem::path& iniPath) {
         }
 
         if (section == "displayandinput" || section.empty()) {
-            if (key == "borderlessfullscreen") {
-                // Legacy key migration only; WindowMode is the single source of truth.
-                legacyBorderlessVal = ParseBool(val, legacyBorderlessVal);
-                sawLegacyBorderlessKey = true;
-                continue;
-            }
-            if (key == "useflipmodel" || key == "flipmodel") {
+            if (key == "useflipmodel") {
                 loaded.useFlipModel = ParseBool(val, loaded.useFlipModel);
                 continue;
             }
-            if (key == "enableimpulsetriggers" || key == "impulsetriggers") {
+            if (key == "enableimpulsetriggers") {
                 loaded.enableImpulseTriggers = ParseBool(val, loaded.enableImpulseTriggers);
                 continue;
             }
-            if (key == "mutecontrollerrumbleonkeyboard" || key == "muterumbleonkeyboard") {
+            if (key == "mutecontrollerrumbleonkeyboard") {
                 loaded.muteControllerRumbleOnKeyboard = ParseBool(val, loaded.muteControllerRumbleOnKeyboard);
                 continue;
             }
-            if (key == "stickdeadzone" || key == "deadzone") {
+            if (key == "stickdeadzone") {
                 loaded.stickDeadzone = ParseStickDeadzone(val, loaded.stickDeadzone);
                 continue;
             }
@@ -782,18 +766,14 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.skipIntro = ParseBool(val, loaded.skipIntro);
                 continue;
             }
-            if (key == "singleplayerpause" || key == "pauseinsingleplayer") {
+            if (key == "singleplayerpause") {
                 loaded.singlePlayerPause = ParseBool(val, loaded.singlePlayerPause);
-                continue;
-            }
-            if (key == "enablediscordrichpresence" || key == "discordrichpresence") {
-                loaded.enableDiscordRichPresence = ParseBool(val, loaded.enableDiscordRichPresence);
                 continue;
             }
         }
 
-        if (section == "discord") {
-            if (key == "enablediscordrichpresence" || key == "discordrichpresence" || key == "enabled") {
+        if (section == "discord" || section.empty()) {
+            if (key == "enablediscordrichpresence") {
                 loaded.enableDiscordRichPresence = ParseBool(val, loaded.enableDiscordRichPresence);
                 continue;
             }
@@ -804,21 +784,21 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.enablePhotoMode = ParseBool(val, loaded.enablePhotoMode);
                 continue;
             }
-            if (key == "photomodekeyboardkey" || key == "keyboardkey" || key == "keybind") {
+            if (key == "photomodekeyboardkey") {
                 loaded.photoModeKeyboardKey =
                     ParsePhotoModeKeyboardKey(val, loaded.photoModeKeyboardKey);
                 continue;
             }
-            if (key == "photomodecapturescale" || key == "capturescale") {
+            if (key == "photomodecapturescale") {
                 loaded.photoModeCaptureScale =
                     ParsePhotoModeCaptureScale(val, loaded.photoModeCaptureScale);
                 continue;
             }
-            if (key == "photomodecroptoguide" || key == "croptoguide") {
+            if (key == "photomodecroptoguide") {
                 loaded.photoModeCropToGuide = ParseBool(val, loaded.photoModeCropToGuide);
                 continue;
             }
-            if (key == "photomodemousesensitivity" || key == "mousesensitivity") {
+            if (key == "photomodemousesensitivity") {
                 loaded.photoModeMouseSensitivity =
                     ParsePhotoModeMouseSensitivity(val, loaded.photoModeMouseSensitivity);
                 continue;
@@ -837,11 +817,6 @@ bool Config::Load(const std::filesystem::path& iniPath) {
         }
     }
 
-    if (!sawWindowMode && sawLegacyBorderlessKey) {
-        loaded.windowMode = legacyBorderlessVal
-                                ? WindowMode::Borderless
-                                : WindowMode::Fullscreen;
-    }
     loaded = SanitizeConfig(loaded);
 
     AcquireSRWLockExclusive(&g_configLock);
@@ -979,11 +954,8 @@ bool Config::Save() {
     bool updatedPhotoModeCropToGuide   = false;
     bool hasGraphicsSection            = false;
 
-    size_t writeIdx = 0;
     std::string section;
-    for (size_t readIdx = 0; readIdx < lines.size(); ++readIdx) {
-        std::string& line = lines[readIdx];
-        bool dropLine = false;
+    for (std::string& line : lines) {
         const std::string cleaned = StripInlineComment(line);
         if (!cleaned.empty()) {
             if (cleaned.front() == '[' && cleaned.back() == ']') {
@@ -1004,104 +976,68 @@ bool Config::Save() {
                 } else if ((section == "framerate" || section.empty()) && key == "vsync") {
                     line = ReplaceKeyLineValue(line, "VSync", valVsync);
                     updatedVsync = true;
-                } else if (isDisplayGraphicsOrFramerate &&
-                           (key == "antilag2" || key == "amdantilag2" || key == "enableantilag2")) {
+                } else if (isDisplayGraphicsOrFramerate && key == "antilag2") {
                     line = ReplaceKeyLineValue(line, "AntiLag2", valAntiLag2);
                     updatedAntiLag2 = true;
-                } else if (isDisplayGraphicsOrFramerate &&
-                           (key == "nvidiareflex" || key == "reflex" || key == "enablereflex")) {
-                    line = ReplaceKeyLineValue(line, "NvidiaReflex", valNvidiaReflex);
+                } else if (isDisplayGraphicsOrFramerate && key == "reflex") {
+                    line = ReplaceKeyLineValue(line, "Reflex", valNvidiaReflex);
                     updatedNvidiaReflex = true;
                 } else if (isDisplayGraphicsOrFramerate && key == "windowmode") {
                     line = ReplaceKeyLineValue(line, "WindowMode", valWindowMode);
                     updatedWindowMode = true;
-                } else if ((section == "displayandinput" || section.empty()) && key == "borderlessfullscreen") {
-                    // Strip obsolete legacy BorderlessFullscreen key; WindowMode is the single source of truth.
-                    dropLine = true;
-                } else if (isDisplayGraphicsOrFramerate &&
-                           (key == "antialiasing" || key == "antialiasingpost" || key == "postprocessaa")) {
+                } else if (isDisplayGraphicsOrFramerate && key == "antialiasing") {
                     line = ReplaceKeyLineValue(line, "AntiAliasing", valAntiAliasing);
                     updatedAntiAliasing = true;
-                } else if (isDisplayGraphicsOrFramerate &&
-                           (key == "resolutionscale" || key == "renderscale")) {
+                } else if (isDisplayGraphicsOrFramerate && key == "resolutionscale") {
                     line = ReplaceKeyLineValue(line, "ResolutionScale", valResolutionScale);
                     updatedResolutionScale = true;
                 } else if (isDisplayGraphicsOrFramerate && key == "hbaofull") {
                     line = ReplaceKeyLineValue(line, "HbaoFull", valHbaoFull);
                     updatedHbaoFull = true;
-                } else if ((section == "displayandinput" || section.empty()) &&
-                           (key == "enableimpulsetriggers" || key == "impulsetriggers")) {
+                } else if ((section == "displayandinput" || section.empty()) && key == "enableimpulsetriggers") {
                     line = ReplaceKeyLineValue(line, "EnableImpulseTriggers", valImpulseTriggers);
                     updatedImpulseTriggers = true;
-                } else if ((section == "displayandinput" || section.empty()) &&
-                           (key == "stickdeadzone" || key == "deadzone")) {
+                } else if ((section == "displayandinput" || section.empty()) && key == "stickdeadzone") {
                     line = ReplaceKeyLineValue(line, "StickDeadzone", valStickDeadzone);
                     updatedStickDeadzone = true;
-                } else if ((section == "audio" || section.empty()) &&
-                           (key == "mastervolume" || key == "volume")) {
+                } else if ((section == "audio" || section.empty()) && key == "mastervolume") {
                     line = ReplaceKeyLineValue(line, "MasterVolume", valMasterVolume);
                     updatedMasterVolume = true;
-                } else if ((section == "audio" || section.empty()) &&
-                           (key == "speakers" || key == "speakermode" || key == "audiomix")) {
+                } else if ((section == "audio" || section.empty()) && key == "speakers") {
                     line = ReplaceKeyLineValue(line, "Speakers", valSpeakers);
                     updatedSpeakers = true;
-                } else if ((section == "audio" || section.empty()) &&
-                           (key == "fixheadphonedrybypass" || key == "headphonedrybypass" || key == "drybypassnonspatial" ||
-                            key == "fixlfeeffectsrouting" || key == "fixlferouting" || key == "lfeeffectsroutingfix")) {
-                    // Strip obsolete sub-toggles folded into FixHeadphoneBinaural.
-                    dropLine = true;
-                } else if ((section == "gameplay" || section.empty()) &&
-                           key == "skipservershutdownpopups") {
+                } else if ((section == "gameplay" || section.empty()) && key == "skipservershutdownpopups") {
                     line = ReplaceKeyLineValue(
                         line, "SkipServerShutdownPopups", valSkipServerShutdownPopups);
                     updatedSkipServerShutdownPopups = true;
-                } else if ((section == "gameplay" || section.empty()) &&
-                           key == "blazeredirector") {
+                } else if ((section == "gameplay" || section.empty()) && key == "blazeredirector") {
                     line = ReplaceKeyLineValue(line, "BlazeRedirector", valBlazeRedirector);
                     updatedBlazeRedirector = true;
                 } else if ((section == "gameplay" || section.empty()) && key == "skipintro") {
                     line = ReplaceKeyLineValue(line, "SkipIntro", valSkipIntro);
                     updatedSkipIntro = true;
-                } else if ((section == "gameplay" || section.empty()) &&
-                           (key == "singleplayerpause" || key == "pauseinsingleplayer")) {
+                } else if ((section == "gameplay" || section.empty()) && key == "singleplayerpause") {
                     line = ReplaceKeyLineValue(line, "SinglePlayerPause", valSinglePlayerPause);
                     updatedSinglePlayerPause = true;
-                } else if ((section == "discord" || section == "gameplay" || section.empty()) &&
-                           (key == "enablediscordrichpresence" || key == "discordrichpresence" ||
-                            (section == "discord" && key == "enabled"))) {
+                } else if ((section == "discord" || section.empty()) && key == "enablediscordrichpresence") {
                     line = ReplaceKeyLineValue(line, "EnableDiscordRichPresence", valEnableDiscordRP);
                     updatedEnableDiscordRP = true;
                 } else if ((section == "photomode" || section.empty()) && key == "enablephotomode") {
                     line = ReplaceKeyLineValue(line, "EnablePhotoMode", valEnablePhotoMode);
                     updatedEnablePhotoMode = true;
-                } else if ((section == "photomode" || section.empty()) &&
-                           (key == "photomodekeyboardkey" || key == "keyboardkey" || key == "keybind")) {
+                } else if ((section == "photomode" || section.empty()) && key == "photomodekeyboardkey") {
                     line = ReplaceKeyLineValue(line, "PhotoModeKeyboardKey", valPhotoModeKeyboardKey);
                     updatedPhotoModeKeyboardKey = true;
-                } else if ((section == "photomode" || section.empty()) &&
-                           (key == "photomodecontrollerbutton" || key == "controllerbutton" || key == "padbutton")) {
-                    // Strip obsolete legacy PhotoModeControllerButton key; L3 is fixed as the controller shortcut.
-                    dropLine = true;
-                } else if ((section == "photomode" || section.empty()) &&
-                           (key == "photomodecapturescale" || key == "capturescale")) {
+                } else if ((section == "photomode" || section.empty()) && key == "photomodecapturescale") {
                     line = ReplaceKeyLineValue(line, "PhotoModeCaptureScale", valPhotoModeCaptureScale);
                     updatedPhotoModeCaptureScale = true;
-                } else if ((section == "photomode" || section.empty()) &&
-                           (key == "photomodecroptoguide" || key == "croptoguide")) {
+                } else if ((section == "photomode" || section.empty()) && key == "photomodecroptoguide") {
                     line = ReplaceKeyLineValue(line, "PhotoModeCropToGuide", valPhotoModeCropToGuide);
                     updatedPhotoModeCropToGuide = true;
                 }
             }
         }
-
-        if (!dropLine) {
-            if (writeIdx != readIdx) {
-                lines[writeIdx] = std::move(line);
-            }
-            ++writeIdx;
-        }
     }
-    lines.resize(writeIdx);
 
     auto insertUnderSection = [&](std::string_view sectionTitle,
                                   std::string_view sectionLower,
@@ -1155,7 +1091,7 @@ bool Config::Save() {
         insertUnderSection("Framerate", "framerate", "AntiLag2 = " + valAntiLag2);
     }
     if (!updatedNvidiaReflex) {
-        insertUnderSection("Framerate", "framerate", "NvidiaReflex = " + valNvidiaReflex);
+        insertUnderSection("Framerate", "framerate", "Reflex = " + valNvidiaReflex);
     }
     if (!updatedWindowMode) {
         insertUnderSection("DisplayAndInput", "displayandinput", "WindowMode = " + valWindowMode);
