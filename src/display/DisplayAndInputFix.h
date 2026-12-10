@@ -33,10 +33,8 @@ void SetKeyboardFilterCallback(KeyboardFilterCallback callback) noexcept;
 bool GetRawKeyboardState(uint8_t outKeys[256]) noexcept;
 RawMouseState ConsumeRawMouseState() noexcept;
 void SetMouseInputSuppressed(bool suppressed) noexcept;
-HWND GetGameWindowHwnd() noexcept;
 
 // Active input device tracking (keyboard vs gamepad) for rumble suppression
-void NotifyKeyboardActivity() noexcept;
 void NotifyGamepadActivity() noexcept;
 bool IsKeyboardActiveInputDevice() noexcept;
 

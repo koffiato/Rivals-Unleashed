@@ -8,6 +8,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 #include "frostbite/Types.h"
 
 #include <windows.h>
@@ -184,9 +185,6 @@ using FnGetMainArgs                   = int(__cdecl*)(int*, char***, char***, in
 using FnInitTerm                      = void(__cdecl*)(void*, void*);
 using FnGetCommandLineA               = LPSTR(WINAPI*)();
 using FnGetContainer                  = void*(__fastcall*)(uintptr_t settingsMgr, const fb::TypeInfo* typeInfo);
-using FnLuaOptionSetFlush             = bool(__fastcall*)(void* self);
-using FnSettingsManagerApply          = void(__fastcall*)(void* settingsMgr);
-using FnConsoleFlushCommands          = void(__fastcall*)();
 
 SRWLOCK g_iatHookLock = SRWLOCK_INIT;
 std::atomic<FnGetMainArgs> g_origGetMainArgs{nullptr};
@@ -195,6 +193,7 @@ std::atomic<FnGetCommandLineA> g_origGetCommandLineA{nullptr};
 bool g_hookedGetMainArgs     = false;
 bool g_hookedInitTerm        = false;
 bool g_hookedGetCommandLineA = false;
+ru::seh::FaultSite g_memFault{"EngineSettings::MemoryAccess"};
 std::atomic<bool> g_iatHooksClosed{false};
 std::atomic<int> g_armedIatHookCount{0};
 HANDLE g_watchdogStopEvent = nullptr;
@@ -340,7 +339,7 @@ void SyncExistingGstInputDeadzoneOverridesSeh(float wantCenter, float wantAxis) 
         if (existingAxis >= 0.0f && std::fabs(existingAxis - wantAxis) > 0.0005f) {
             setFloat(gstInput, "DeadzoneAxis", wantAxis);
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
     }
 }
 
@@ -358,7 +357,7 @@ HWND ResolveKnownGameHwnd(HWND candidate) noexcept {
             if (globalHwnd != nullptr && IsWindow(globalHwnd)) {
                 return globalHwnd;
             }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         }
     }
     return nullptr;
@@ -1296,7 +1295,7 @@ bool PopulateSettingsMetadataSeh(const mem::ReadableRangeCache* cache) noexcept 
     __try {
         PopulateSettingsMetadataBody(cache);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         return false;
     }
 }
@@ -1374,7 +1373,7 @@ void* QuerySettingsContainerSeh(uintptr_t settingsMgr, const fb::ClassInfo* ci) 
     __try {
         auto getContainer = reinterpret_cast<FnGetContainer>(kAddrSettingsGetContainer);
         return getContainer(settingsMgr, ci);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         return nullptr;
     }
 }
@@ -1744,7 +1743,7 @@ void ApplySettingsToContainer(
 
     if (typeInfo == g_settingsMeta.ciDxDisplaySettings) {
         AcquireSRWLockExclusive(&g_settingsSyncLock);
-        if (cfg.windowMode == WindowMode::Borderless || cfg.windowMode == WindowMode::Windowed) {
+        if (cfg.windowMode != WindowMode::Fullscreen) {
             if (g_settingsMeta.offDxFullscreenModeEnable != 0) {
                 auto* fsModePtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxFullscreenModeEnable);
                 if (*fsModePtr != 0) {
@@ -1759,7 +1758,7 @@ void ApplySettingsToContainer(
                     log::Info("SettingsManager: set DxDisplaySettings.Fullscreen=0");
                 }
             }
-        } else if (cfg.windowMode == WindowMode::Fullscreen && enforceFullscreenFlags) {
+        } else if (enforceFullscreenFlags) {
             if (g_settingsMeta.offDxFullscreenModeEnable != 0) {
                 auto* fsModePtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxFullscreenModeEnable);
                 if (*fsModePtr != 1u) {
@@ -1806,13 +1805,13 @@ void ApplySettingsToContainer(
             }
         }
         if (g_settingsMeta.offRenderFullscreen != 0) {
-            if (cfg.windowMode == WindowMode::Borderless || cfg.windowMode == WindowMode::Windowed) {
+            if (cfg.windowMode != WindowMode::Fullscreen) {
                 auto* rfsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offRenderFullscreen);
                 if (*rfsPtr != 0) {
                     *rfsPtr = 0;
                     log::Info("SettingsManager: set GameRenderSettings.Fullscreen=0");
                 }
-            } else if (cfg.windowMode == WindowMode::Fullscreen && enforceFullscreenFlags) {
+            } else if (enforceFullscreenFlags) {
                 auto* rfsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offRenderFullscreen);
                 if (*rfsPtr != 1u) {
                     *rfsPtr = 1u;
@@ -1868,8 +1867,11 @@ void ApplySettingsToContainer(
             }
             if (g_settingsMeta.offRenderScaleResampleMode != 0) {
                 auto* modePtr = reinterpret_cast<int32_t*>(bytes + g_settingsMeta.offRenderScaleResampleMode);
-                // Ensure Lanczos (2) or LanczosFast (3) resampling is active when scaling internal 3D resolution.
-                if (*modePtr != 2 && *modePtr != 3) {
+                // Force ScaleResampleMode_Lanczos (2, 16-tap Lanczos2 LUT) for all scaled resolutions.
+                // Stock default LanczosFast (3) degenerates into a 2-tap filter softer than bilinear because
+                // negative Lanczos lobes cannot be packed into hardware bilinear offsets, and Bicubic (1)
+                // is a soft Cubic B-Spline (B=1, C=0).
+                if (*modePtr != 2) {
                     *modePtr = 2;
                 }
             }
@@ -1949,7 +1951,7 @@ bool ReadSettingsManagerPtrSeh(uintptr_t& outMgr) noexcept {
         (void)*reinterpret_cast<const volatile uintptr_t*>(mgr);
         outMgr = mgr;
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         return false;
     }
 }
@@ -1962,7 +1964,7 @@ bool ValidateSettingsContainerSeh(uintptr_t contAddr, size_t totalSize, uintptr_
         outVft = *reinterpret_cast<const uintptr_t*>(contAddr);
         (void)*reinterpret_cast<const volatile uint8_t*>(contAddr + totalSize - 1);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         return false;
     }
 }
@@ -2023,7 +2025,7 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
         uintptr_t globalGrs = 0;
         __try {
             globalGrs = *reinterpret_cast<const uintptr_t*>(kGameRenderSettingsGlobalPtr);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
             globalGrs = 0;
         }
         if (globalGrs != 0 && globalGrs != syncedGameRenderAddr) {
@@ -2045,7 +2047,7 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
         uintptr_t globalWrs = 0;
         __try {
             globalWrs = *reinterpret_cast<const uintptr_t*>(kWorldRenderSettingsGlobalPtr);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
             globalWrs = 0;
         }
         if (globalWrs != 0 && globalWrs != syncedWorldRenderAddr) {
@@ -2066,7 +2068,7 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
         uintptr_t globalAudio = 0;
         __try {
             globalAudio = *reinterpret_cast<const uintptr_t*>(kAudioSettingsGlobalPtr);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
             globalAudio = 0;
         }
         if (globalAudio != 0 && globalAudio != syncedAudioAddr) {
@@ -2133,7 +2135,7 @@ void SyncResolutionScaleContainersOnly() {
         uintptr_t globalGrs = 0;
         __try {
             globalGrs = *reinterpret_cast<const uintptr_t*>(kGameRenderSettingsGlobalPtr);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
             globalGrs = 0;
         }
         if (globalGrs != 0 && globalGrs != syncedGameRenderAddr) {
@@ -2153,7 +2155,7 @@ void SyncResolutionScaleContainersOnly() {
         uintptr_t globalWrs = 0;
         __try {
             globalWrs = *reinterpret_cast<const uintptr_t*>(kWorldRenderSettingsGlobalPtr);
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
             globalWrs = 0;
         }
         if (globalWrs != 0 && globalWrs != syncedWorldRenderAddr) {

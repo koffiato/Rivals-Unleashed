@@ -104,10 +104,10 @@ void ApplyDpiFixInternal(bool allowLoadLibrary) {
 // 2. Live 3-Way Window Mode (Windowed / Borderless / Fullscreen) & DXGI Hooks
 // ---------------------------------------------------------------------------
 
-constexpr uintptr_t kExeImageBase               = 0x140000000ULL;
 constexpr uintptr_t kPrimaryWindowHwndGlobalPtr = 0x1419F6108ULL;
 constexpr uintptr_t kProfileOptionsMgrGlobalPtr = 0x141D043A8ULL;
 constexpr uintptr_t kSettingsManagerSingleton   = 0x141CACD28ULL;
+constexpr uintptr_t kDx11RenderDeviceGlobalPtr  = 0x141D37490ULL;
 constexpr uintptr_t kAddrSettingsGetContainer   = 0x14016FAC0ULL;
 constexpr uintptr_t kClassInfoDxDisplaySettings = 0x141F8A060ULL;
 
@@ -118,6 +118,18 @@ constexpr uintptr_t kAddrProfileOptionGetFloatEnd = 0x1402A166CULL;
 // Called at 0x14098976D when GstRender["FullscreenEnabled"] == 0, executing MoveWindow(hwnd, 0, 0, outerW, outerH, TRUE).
 constexpr uintptr_t kAddrApplyWindowedMove    = 0x14098E650ULL;
 constexpr uintptr_t kAddrApplyWindowedMoveEnd = 0x14098E702ULL;
+
+// Dx11RenderDevice::presentScreens (0x1405EC9D0..0x1405ECFA2) post-SetFullscreenState(TRUE) sites:
+// Frostbite calls 0x1405F44A0 (ResizeBuffers + DefaultRenderTarget RTV rebuild) BEFORE SetFullscreenState(TRUE)
+// at 0x1405ECC92 / 0x1405ECC43, then jumps past RTV rebuild on success (0x1405ECCA7 / 0x1405ECC58).
+// DXGI Flip Model (DXGI_SWAP_EFFECT_FLIP_DISCARD) requires ResizeBuffers AFTER SetFullscreenState(TRUE);
+// calling 0x1405F44A0 right after SetFullscreenState(TRUE) succeeds prevents permanent freeze on Alt-Tab refocus.
+constexpr uintptr_t kAddrPresentScreens             = 0x1405EC9D0ULL;
+constexpr uintptr_t kAddrPresentScreensEnd          = 0x1405ECFA2ULL;
+constexpr uintptr_t kAddrPostEnterFsCheck           = 0x1405ECCA5ULL;
+constexpr uintptr_t kAddrPostMonitorSwitchFsCheck   = 0x1405ECC56ULL;
+constexpr uintptr_t kAddrRebuildDefaultRenderTarget = 0x1405F44A0ULL;
+constexpr uintptr_t kAddrRebuildDefaultRenderTargetEnd = 0x1405F457FULL;
 
 // Win32RawKeyboard (vtable 0x141453670, ctor 0x140340EA0, WndProc 0x14034D4F0):
 // NFS14.exe reads PC keyboard input via WM_INPUT (RIM_TYPEKEYBOARD) into [self + 0x1A8],
@@ -138,7 +150,6 @@ using ResizeBuffersFn = HRESULT(STDMETHODCALLTYPE*)(
     IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
 using ResizeTargetFn = HRESULT(STDMETHODCALLTYPE*)(
     IDXGISwapChain*, const DXGI_MODE_DESC*);
-using ApplyWindowedMoveFn = void(__fastcall*)(int width, int height);
 using ProfileOptionGetFloatFn = float(__fastcall*)(void* catMap, const char* key, float fallback);
 using SettingsGetContainerFn = void*(__fastcall*)(uintptr_t settingsMgr, const fb::TypeInfo* typeInfo);
 
@@ -154,6 +165,9 @@ ru::NoDestruct<SafetyHookInline> g_resizeBuffersHook{};
 ru::NoDestruct<SafetyHookInline> g_resizeTargetHook{};
 ru::NoDestruct<SafetyHookInline> g_applyWindowedMoveHook{};
 ru::NoDestruct<SafetyHookInline> g_rawKeyboardUpdateHook{};
+ru::NoDestruct<SafetyHookMid>    g_postEnterFsMidHook{};
+ru::NoDestruct<SafetyHookMid>    g_postMonitorSwitchFsMidHook{};
+bool g_postEnterFsHooked = false;
 
 bool InstallInlineHookStartDisabled(
     void* target,
@@ -197,7 +211,6 @@ bool CreateApiHook(
 std::atomic<bool> g_loggedPresentVsync{false};
 std::atomic<bool> g_triedLoadShcore{false};
 std::atomic<ULONGLONG> g_nextWindowStyleCheckTick{0};
-std::atomic<IDXGISwapChain*> g_cachedSwapChain{nullptr};
 std::atomic<IDXGISwapChain*> g_primarySwapChain{nullptr};
 std::atomic<uintptr_t> g_cachedSwapChainHwnd{0};
 std::atomic<int> g_cachedBufferWidth{0};
@@ -258,9 +271,29 @@ std::atomic<uint32_t> g_mouseButtons{0};
 // then permanently disarm so Alt+Tab and user window switches are never fought.
 std::atomic<bool>      g_initialBootFocusDone{false};
 std::atomic<bool>      g_pendingInitialBootFocus{false};
+std::atomic<bool>      g_pendingFullscreenMinimize{false};
 std::atomic<uint32_t>  g_initialBootFocusAttempts{0};
 std::atomic<ULONGLONG> g_initialBootFocusStartTick{0};
 std::atomic<ULONGLONG> g_nextInitialBootFocusTick{0};
+
+using RebuildDefaultRenderTargetFn = void(__fastcall*)(void* dx11RenderDevice, void* dx11Screen);
+
+void OnPostEnterFullscreenMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    // eax holds HRESULT returned by SetFullscreenState(TRUE); rbx = Dx11RenderDevice*, rdi = Dx11Screen*.
+    if (static_cast<int32_t>(ctx.rax & 0xFFFFFFFFULL) < 0) {
+        return;
+    }
+    if (!g_swapChainFlipModel.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!ctx.rbx || !ctx.rdi) {
+        return;
+    }
+    auto rebuildRt = reinterpret_cast<RebuildDefaultRenderTargetFn>(kAddrRebuildDefaultRenderTarget);
+    rebuildRt(reinterpret_cast<void*>(ctx.rbx), reinterpret_cast<void*>(ctx.rdi));
+    ru::log::Debug("Display: Executed post-SetFullscreenState(TRUE) ResizeBuffers + RTV rebuild for Flip Model.");
+}
 
 void ClearCachedInputOnFocusLoss() noexcept {
     AcquireSRWLockExclusive(&g_kbStateLock);
@@ -522,12 +555,30 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         ~ScopedWndProcCall() noexcept { g_activeWndProcCalls.fetch_sub(1u, std::memory_order_release); }
     } callGuard;
 
+    if (HandleNvidiaReflexWindowMessage(msg)) {
+        return 0;
+    }
+
     if (g_pendingRegisterRawMouse.exchange(false, std::memory_order_acq_rel)) {
         EnsureRawMouseRegisteredOnOwnerThread(hwnd);
     }
 
     if (g_pendingInitialBootFocus.exchange(false, std::memory_order_acq_rel)) {
         ClaimInitialBootFocusOnOwnerThread(hwnd);
+    }
+
+    if (g_pendingFullscreenMinimize.load(std::memory_order_acquire) &&
+        !g_isSwapChainExclusive.load(std::memory_order_acquire)) {
+        if (g_pendingFullscreenMinimize.exchange(false, std::memory_order_acq_rel)) {
+            const Config cfg = ru::Config::Get();
+            if (cfg.windowMode == WindowMode::Fullscreen &&
+                g_installed.load(std::memory_order_acquire) &&
+                IsWindow(hwnd) &&
+                !IsIconic(hwnd) &&
+                GetForegroundWindow() != hwnd) {
+                ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
+            }
+        }
     }
 
     const bool suppressed = g_mouseInputSuppressed.load(std::memory_order_acquire);
@@ -625,9 +676,19 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             break;
         case WM_ACTIVATEAPP:
             if (wParam != FALSE) {
+                g_pendingFullscreenMinimize.store(false, std::memory_order_release);
                 g_initialBootFocusDone.store(true, std::memory_order_release);
             } else {
                 ClearCachedInputOnFocusLoss();
+                const Config cfg = ru::Config::Get();
+                if (cfg.windowMode == WindowMode::Fullscreen &&
+                    g_installed.load(std::memory_order_acquire) &&
+                    !IsIconic(hwnd)) {
+                    g_pendingFullscreenMinimize.store(true, std::memory_order_release);
+                    if (!g_isSwapChainExclusive.load(std::memory_order_acquire)) {
+                        PostMessageW(hwnd, WM_NULL, 0, 0);
+                    }
+                }
             }
             break;
         case WM_NCDESTROY: {
@@ -679,19 +740,6 @@ void EnsureGameWindowSubclassed(HWND hwnd) noexcept {
     ReleaseSRWLockExclusive(&g_wndProcLock);
 }
 
-bool VerifyPdataBounds(uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
-    DWORD64 imageBase = 0;
-    const RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(
-        static_cast<DWORD64>(expectedBegin),
-        &imageBase,
-        nullptr);
-    if (!rf || imageBase != kExeImageBase) {
-        return false;
-    }
-    return (imageBase + static_cast<uintptr_t>(rf->BeginAddress)) == expectedBegin &&
-           (imageBase + static_cast<uintptr_t>(rf->EndAddress)) == expectedEnd;
-}
-
 HWND ReadPrimaryGameHwndSeh() noexcept {
     if (ru::mem::IsMainExecutableRivalsX64()) {
         __try {
@@ -725,7 +773,7 @@ bool TryReadGstRenderResolutionSeh(uint32_t& outWidth, uint32_t& outHeight) noex
         0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
     };
 
-    if (!VerifyPdataBounds(kAddrProfileOptionGetFloat, kAddrProfileOptionGetFloatEnd) ||
+    if (!ru::hooks::VerifyFunctionPdata(kAddrProfileOptionGetFloat, kAddrProfileOptionGetFloatEnd, "ProfileOptionsCategory::getFloat", true) ||
         !ru::mem::IsMemoryReadable(kAddrProfileOptionGetFloat, sizeof(kSigGetFloat)) ||
         std::memcmp(reinterpret_cast<const void*>(kAddrProfileOptionGetFloat), kSigGetFloat, sizeof(kSigGetFloat)) != 0) {
         return false;
@@ -1135,12 +1183,13 @@ void ApplyWindowedMode(
 
 void __fastcall Hooked_ApplyWindowedMove(int width, int height) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
-    const WindowMode mode = ru::Config::Get().windowMode;
+    const Config cfg = ru::Config::Get();
+    const WindowMode mode = cfg.windowMode;
     const HWND hwnd = ResolveGameWindowHwnd();
 
     if (mode == WindowMode::Borderless) {
         // Prevent Display Apply / 15s Revert (0x14098976D -> 0x14098E650) from shrinking the
-        // borderless window to MoveWindow(0, 0, resW, resH) when FullscreenEnabled == 0.
+        // monitor-covering DirectFlip window to MoveWindow(0, 0, resW, resH) when FullscreenEnabled == 0.
         if (hwnd) {
             ApplyBorderlessWindow(hwnd, width, height, nullptr, false);
         }
@@ -1171,11 +1220,8 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
                    : E_FAIL;
     }
 
-    if (pSwapChain) {
-        g_cachedSwapChain.store(pSwapChain, std::memory_order_relaxed);
-    }
-
-    const WindowMode mode = ru::Config::Get().windowMode;
+    const Config cfg = ru::Config::Get();
+    const WindowMode mode = cfg.windowMode;
     if (mode == WindowMode::Fullscreen) {
         DXGI_SWAP_CHAIN_DESC sd{};
         if (pSwapChain && SUCCEEDED(pSwapChain->GetDesc(&sd)) && sd.OutputWindow) {
@@ -1193,12 +1239,20 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
     }
 
     if (Fullscreen) {
-        // Keep DXGI's real swapchain state honestly windowed in both Borderless and Windowed modes
+        // Keep DXGI's real swapchain state honestly windowed in Borderless and Windowed modes
         // (NEVER spoof IDXGISwapChain::GetFullscreenState, which deadlocks dxgi.dll / overlays!).
-        const HRESULT hr = (*g_setFullscreenStateHook)
-                               ? g_setFullscreenStateHook->stdcall<HRESULT>(pSwapChain, FALSE, nullptr)
-                               : E_FAIL;
-        if (SUCCEEDED(hr)) {
+        // Critically, return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE (not S_OK!) so:
+        //   1) 0x1405F6020 keeps [Dx11Screen+0x14] (m_isFullscreen) == 0, AND
+        //   2) Dx11RenderDevice::presentScreens (0x1405ECCA7 -> 0x1405ECD41) immediately runs its native
+        //      negative-HRESULT rollback on the same frame: clearing DxDisplaySettings.Fullscreen = 0 and
+        //      resizing backbuffer (+0x20/+0x24) + UI safe-rect (+0x44/+0x46) back to GetClientRect(hwnd).
+        // Returning S_OK previously set m_isFullscreen = 1 and skipped rollback, leaving m_backbuffer/m_uiSafeRect
+        // stuck at FullscreenWidthxHeight (e.g. 1920x1080) inside a 2560x1440 HWND, shrinking all UI to 75%.
+        HRESULT exitHr = S_OK;
+        if (g_isSwapChainExclusive.load(std::memory_order_acquire) && (*g_setFullscreenStateHook)) {
+            exitHr = g_setFullscreenStateHook->stdcall<HRESULT>(pSwapChain, FALSE, nullptr);
+        }
+        if (SUCCEEDED(exitHr)) {
             g_isSwapChainExclusive.store(false, std::memory_order_release);
         }
         g_pendingWindowApplyAfterFsExit.store(false, std::memory_order_release);
@@ -1226,10 +1280,11 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
         } else {
             ru::engine::ForceRefreshEngineSettings(ResolveGameWindowHwnd());
         }
-        ru::log::Info("Display: Blocked SetFullscreenState(TRUE) in %s mode (hr=0x%08lX).",
-                      mode == WindowMode::Borderless ? "Borderless" : "Windowed",
-                      static_cast<unsigned long>(hr));
-        return SUCCEEDED(hr) ? S_OK : hr;
+        ru::log::Info(
+            "Display: Rejected SetFullscreenState(TRUE) in %s mode (returning DXGI_ERROR_NOT_CURRENTLY_AVAILABLE; exitHr=0x%08lX).",
+            mode == WindowMode::Borderless ? "Borderless" : "Windowed",
+            static_cast<unsigned long>(exitHr));
+        return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
     }
 
     const HRESULT hr = (*g_setFullscreenStateHook)
@@ -1280,10 +1335,6 @@ HRESULT STDMETHODCALLTYPE Hooked_ResizeBuffers(
                    : E_FAIL;
     }
 
-    if (pSwapChain) {
-        g_cachedSwapChain.store(pSwapChain, std::memory_order_relaxed);
-    }
-
     // Preserve any swapchain flags added at creation (e.g. DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING),
     // because NFS14.exe's ResizeBuffers worker (0x1405F5469) hardcodes SwapChainFlags = 2
     // (DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH) and aborts via fatalError on INVALID_CALL.
@@ -1312,11 +1363,8 @@ HRESULT STDMETHODCALLTYPE Hooked_ResizeTarget(
                    : E_FAIL;
     }
 
-    if (pSwapChain) {
-        g_cachedSwapChain.store(pSwapChain, std::memory_order_relaxed);
-    }
-
-    const WindowMode mode = ru::Config::Get().windowMode;
+    const Config cfg = ru::Config::Get();
+    const WindowMode mode = cfg.windowMode;
     if (mode == WindowMode::Fullscreen) {
         return (*g_resizeTargetHook)
                    ? g_resizeTargetHook->stdcall<HRESULT>(pSwapChain, pNewTargetParameters)
@@ -1360,6 +1408,83 @@ HRESULT STDMETHODCALLTYPE Hooked_ResizeTarget(
     return S_OK;
 }
 
+// Safety net on the Dx11Render thread: in windowed / Borderless / Modern Flip Fullscreen modes,
+// UICppScreen::setupViewport (0x14037C8B0) pairs Dx11Screen+0x28/+0x2C (GetClientRect) with
+// Dx11Screen+0x44/+0x46 (m_uiSafeRect = m_backbufferWidth/Height). If backbuffer dimensions ever
+// drift out of sync with the live client rect without a WM_SIZE, arm [Dx11Screen+0x1A] (m_needResize)
+// so Dx11RenderDevice::presentScreens (0x1405ECD88 -> 0x1405F44A0) cleanly resizes on the next frame.
+void SyncWindowedDx11ScreenDimensionsSeh(
+    IDXGISwapChain* pSwapChain,
+    HWND hwnd,
+    bool& outTriggeredResize,
+    uint32_t& outOldW,
+    uint32_t& outOldH,
+    uint32_t& outNewW,
+    uint32_t& outNewH) noexcept {
+    outTriggeredResize = false;
+    if (!pSwapChain || !hwnd || !ru::mem::IsMainExecutableRivalsX64()) {
+        return;
+    }
+
+    __try {
+        const uintptr_t dev = *reinterpret_cast<const uintptr_t*>(kDx11RenderDeviceGlobalPtr);
+        if (dev < 0x10000ULL || dev > 0x00007FFFFFFEFFFFULL) {
+            return;
+        }
+        const uint32_t screenCount = *reinterpret_cast<const uint32_t*>(dev + 0x30ULL);
+        const uintptr_t screens = *reinterpret_cast<const uintptr_t*>(dev + 0x38ULL);
+        if (screenCount == 0u || screenCount > 8u ||
+            screens < 0x10000ULL || screens > 0x00007FFFFFFEFFFFULL) {
+            return;
+        }
+        for (uint32_t i = 0u; i < screenCount; ++i) {
+            auto* scr = reinterpret_cast<uint8_t*>(screens + static_cast<uintptr_t>(i) * 0xF0ULL);
+            const auto scrHwnd = *reinterpret_cast<const HWND*>(scr + 0x00ULL);
+            const auto scrSwap = *reinterpret_cast<IDXGISwapChain* const*>(scr + 0xB0ULL);
+            if (scrHwnd != hwnd || scrSwap != pSwapChain) {
+                continue;
+            }
+            const uint8_t isFs = *reinterpret_cast<const uint8_t*>(scr + 0x14ULL);
+            if (isFs != 0u) {
+                break;
+            }
+            const uint32_t bbW  = *reinterpret_cast<const uint32_t*>(scr + 0x20ULL);
+            const uint32_t bbH  = *reinterpret_cast<const uint32_t*>(scr + 0x24ULL);
+            const uint32_t winW = *reinterpret_cast<const uint32_t*>(scr + 0x28ULL);
+            const uint32_t winH = *reinterpret_cast<const uint32_t*>(scr + 0x2CULL);
+            if (winW >= 320u && winH >= 200u && winW <= 16384u && winH <= 16384u) {
+                if (bbW != winW || bbH != winH) {
+                    auto* needResize = reinterpret_cast<uint8_t*>(scr + 0x1AULL);
+                    if (*needResize == 0u) {
+                        *needResize = 1u;
+                        outTriggeredResize = true;
+                        outOldW = bbW;
+                        outOldH = bbH;
+                        outNewW = winW;
+                        outNewH = winH;
+                    }
+                } else {
+                    auto* safeX = reinterpret_cast<uint16_t*>(scr + 0x40ULL);
+                    auto* safeY = reinterpret_cast<uint16_t*>(scr + 0x42ULL);
+                    auto* safeW = reinterpret_cast<uint16_t*>(scr + 0x44ULL);
+                    auto* safeH = reinterpret_cast<uint16_t*>(scr + 0x46ULL);
+                    const auto targetW = static_cast<uint16_t>(bbW);
+                    const auto targetH = static_cast<uint16_t>(bbH);
+                    if (*safeX != 0u || *safeY != 0u || *safeW != targetW || *safeH != targetH) {
+                        *reinterpret_cast<uint8_t*>(scr + 0x38ULL) = 0u;
+                        *safeX = 0u;
+                        *safeY = 0u;
+                        *safeW = targetW;
+                        *safeH = targetH;
+                    }
+                }
+            }
+            break;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 HRESULT STDMETHODCALLTYPE Hooked_Present(
     IDXGISwapChain* pSwapChain,
     UINT SyncInterval,
@@ -1373,9 +1498,6 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
                    : E_FAIL;
     }
 
-    if (pSwapChain) {
-        g_cachedSwapChain.store(pSwapChain, std::memory_order_relaxed);
-    }
     const HWND cachedHwnd = reinterpret_cast<HWND>(g_cachedSwapChainHwnd.load(std::memory_order_relaxed));
     if (cachedHwnd != nullptr) {
         EnsureGameWindowSubclassed(cachedHwnd);
@@ -1402,7 +1524,34 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
     ru::engine::RefreshEngineSettings(cachedHwnd);
 
     const Config cfg = ru::Config::Get();
-    if (cfg.windowMode == WindowMode::Borderless && cachedHwnd && (Flags & DXGI_PRESENT_TEST) == 0) {
+    if (cfg.windowMode == WindowMode::Fullscreen &&
+        !g_isSwapChainExclusive.load(std::memory_order_acquire) &&
+        g_pendingFullscreenMinimize.load(std::memory_order_acquire) &&
+        cachedHwnd && IsWindow(cachedHwnd) && !IsIconic(cachedHwnd) &&
+        GetForegroundWindow() != cachedHwnd) {
+        // Frostbite's presentScreens (0x1405ECCBD) just exited exclusive fullscreen on focus loss
+        // without minimizing (MakeWindowAssociation(hwnd, 7) suppresses DXGI auto-minimize).
+        // Wake Hooked_GameWndProc on the window owner thread to minimize cleanly to the taskbar.
+        PostMessageW(cachedHwnd, WM_NULL, 0, 0);
+    }
+
+    if (cfg.windowMode != WindowMode::Fullscreen &&
+        !g_isSwapChainExclusive.load(std::memory_order_acquire) &&
+        cachedHwnd && (Flags & DXGI_PRESENT_TEST) == 0 &&
+        IsWindow(cachedHwnd) && !IsIconic(cachedHwnd)) {
+        bool triggeredResize = false;
+        uint32_t oldW = 0u, oldH = 0u, newW = 0u, newH = 0u;
+        SyncWindowedDx11ScreenDimensionsSeh(
+            pSwapChain, cachedHwnd, triggeredResize, oldW, oldH, newW, newH);
+        if (triggeredResize) {
+            ru::log::Info(
+                "Display: Armed Dx11Screen resize sync (%ux%u -> %ux%u) to keep backbuffer and UI viewport aligned.",
+                oldW, oldH, newW, newH);
+        }
+    }
+
+    if (cfg.windowMode == WindowMode::Borderless &&
+        cachedHwnd && (Flags & DXGI_PRESENT_TEST) == 0) {
         const ULONGLONG now = GetTickCount64();
         ULONGLONG nextTick = g_nextWindowStyleCheckTick.load(std::memory_order_relaxed);
         if (now >= nextTick &&
@@ -1441,7 +1590,6 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         (Flags & DXGI_PRESENT_TEST) == 0u &&
         (Flags & DXGI_PRESENT_ALLOW_TEARING) == 0u &&
         g_swapChainAllowTearing.load(std::memory_order_acquire) &&
-        cfg.windowMode != WindowMode::Fullscreen &&
         !g_isSwapChainExclusive.load(std::memory_order_acquire)) {
         Flags |= DXGI_PRESENT_ALLOW_TEARING;
         addedTearingFlag = true;
@@ -1472,7 +1620,6 @@ void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
     if (!pSwapChain) {
         return;
     }
-    g_cachedSwapChain.store(pSwapChain, std::memory_order_release);
 
     ScopedDxgiHookLock lock;
     if (g_swapChainVtableHooked || !g_installed.load(std::memory_order_acquire)) {
@@ -1577,13 +1724,15 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
     }
 
     HRESULT hr = E_FAIL;
-    const WindowMode mode = ru::Config::Get().windowMode;
+    const Config cfg = ru::Config::Get();
+    const WindowMode mode = cfg.windowMode;
 
     {
         DXGI_SWAP_CHAIN_DESC localDesc = *pDesc;
         const bool wasExclusive = !localDesc.Windowed;
 
         if (mode != WindowMode::Fullscreen) {
+            // Keep DXGI windowed in Borderless and Windowed modes.
             localDesc.Windowed = TRUE;
 
             const bool initialBootActivate = !g_initialBootFocusDone.load(std::memory_order_acquire);
@@ -1608,15 +1757,16 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
         // Upgrade legacy BitBlt DISCARD swapchains to DXGI_SWAP_EFFECT_FLIP_DISCARD (+ ALLOW_TEARING
         // when supported) for Independent Flip / DWM bypass and lower latency. Keep BufferCount=3
         // (TripleBufferingEnable=1) intact so Flip Model never stalls against scanout under RenderAheadLimit=2.
-        const bool wantFlipModel = ru::Config::Get().useFlipModel;
+        const bool wantFlipModel = cfg.useFlipModel;
         const bool canTryFlip =
             wantFlipModel &&
+            localDesc.Windowed != FALSE &&
             localDesc.SampleDesc.Count <= 1u &&
             localDesc.BufferCount >= 2u &&
             (localDesc.SwapEffect == DXGI_SWAP_EFFECT_DISCARD ||
              localDesc.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL);
         const bool tearingSupported =
-            canTryFlip && localDesc.Windowed != FALSE && QueryDxgiTearingSupport(pFactory);
+            canTryFlip && QueryDxgiTearingSupport(pFactory);
 
         bool usedFlipModel = false;
         bool usedAllowTearing = false;
@@ -2250,7 +2400,7 @@ void InstallDisplayAndInputHooks() {
             0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x6C,
             0x24, 0x20, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83,
         };
-        if (VerifyPdataBounds(kAddrApplyWindowedMove, kAddrApplyWindowedMoveEnd) &&
+        if (ru::hooks::VerifyFunctionPdata(kAddrApplyWindowedMove, kAddrApplyWindowedMoveEnd, "ApplyWindowedMove", true) &&
             ru::mem::IsMemoryReadable(kAddrApplyWindowedMove, sizeof(kSigApplyWindowedMove)) &&
             std::memcmp(
                 reinterpret_cast<const void*>(kAddrApplyWindowedMove),
@@ -2270,6 +2420,58 @@ void InstallDisplayAndInputHooks() {
         } else {
             ru::log::Warn("Display: .pdata or prologue mismatch at 0x%llX; skipping MoveWindow guard.",
                           static_cast<unsigned long long>(kAddrApplyWindowedMove));
+        }
+    }
+
+    // Hook presentScreens post-SetFullscreenState(TRUE) check sites (0x1405ECCA5 & 0x1405ECC56)
+    // so Flip Model swapchains execute 0x1405F44A0 (ResizeBuffers + RTV rebuild) immediately after
+    // entering true exclusive fullscreen (preventing permanent frozen frame on Alt-Tab refocus).
+    if (!g_postEnterFsHooked && ru::mem::IsMainExecutableRivalsX64()) {
+        static constexpr uint8_t kSigPostEnterFs[8] = {
+            0x85, 0xC0, 0x0F, 0x89, 0xAA, 0x00, 0x00, 0x00,
+        };
+        static constexpr uint8_t kSigPostMonitorSwitchFs[8] = {
+            0x85, 0xC0, 0x0F, 0x89, 0x35, 0x01, 0x00, 0x00,
+        };
+        const bool pdataOk =
+            ru::hooks::VerifyFunctionPdata(kAddrPresentScreens, kAddrPresentScreensEnd, "presentScreens", true) &&
+            ru::hooks::VerifyFunctionPdata(
+                kAddrRebuildDefaultRenderTarget, kAddrRebuildDefaultRenderTargetEnd, "rebuildDefaultRenderTarget", true);
+        const bool sig1Ok =
+            ru::mem::IsMemoryReadable(kAddrPostEnterFsCheck, sizeof(kSigPostEnterFs)) &&
+            std::memcmp(reinterpret_cast<const void*>(kAddrPostEnterFsCheck), kSigPostEnterFs, sizeof(kSigPostEnterFs)) == 0;
+        const bool sig2Ok =
+            ru::mem::IsMemoryReadable(kAddrPostMonitorSwitchFsCheck, sizeof(kSigPostMonitorSwitchFs)) &&
+            std::memcmp(reinterpret_cast<const void*>(kAddrPostMonitorSwitchFsCheck), kSigPostMonitorSwitchFs, sizeof(kSigPostMonitorSwitchFs)) == 0;
+        if (pdataOk && sig1Ok) {
+            auto h1 = safetyhook::MidHook::create(
+                reinterpret_cast<void*>(kAddrPostEnterFsCheck),
+                &OnPostEnterFullscreenMid);
+            bool ok = static_cast<bool>(h1);
+            if (ok) {
+                g_postEnterFsMidHook = std::move(*h1);
+                g_postEnterFsHooked = true;
+            }
+            bool ok2 = false;
+            if (ok && sig2Ok) {
+                auto h2 = safetyhook::MidHook::create(
+                    reinterpret_cast<void*>(kAddrPostMonitorSwitchFsCheck),
+                    &OnPostEnterFullscreenMid);
+                if (h2) {
+                    g_postMonitorSwitchFsMidHook = std::move(*h2);
+                    ok2 = true;
+                }
+            }
+            if (ok) {
+                ru::log::Info("Display: Armed post-SetFullscreenState(TRUE) Flip Model ResizeBuffers hooks (enter=1, monSwitch=%d).",
+                              ok2 ? 1 : 0);
+            } else {
+                ru::log::Warn("Display: Failed to arm post-SetFullscreenState(TRUE) mid-hook at 0x%llX.",
+                              static_cast<unsigned long long>(kAddrPostEnterFsCheck));
+            }
+        } else {
+            ru::log::Warn("Display: .pdata or signature mismatch at 0x%llX; skipping post-SetFullscreenState ResizeBuffers hook.",
+                          static_cast<unsigned long long>(kAddrPostEnterFsCheck));
         }
     }
 
@@ -2439,6 +2641,7 @@ void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
     }
 
     if (cfg.windowMode == WindowMode::Borderless) {
+        g_pendingFullscreenMinimize.store(false, std::memory_order_release);
         if (wasExclusive) {
             // Let Frostbite's Dx11Render thread (0x1405ECCCB) exit exclusive fullscreen cleanly
             // so [Dx11Screen+0x14] stays in sync; Hooked_SetFullscreenState immediately applies
@@ -2453,9 +2656,9 @@ void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
         return;
     }
 
-    // WindowMode::Fullscreen: strip window borders on HWND; Frostbite's Dx11Render thread
-    // (0x1405ECC79 / 0x1405ECD47) observes DxDisplaySettings.Fullscreen (+0x71) == 1 and executes
-    // FindClosestMatchingMode + ResizeTarget + SetFullscreenState(TRUE) + [Dx11Screen+0x14]=1 + RTV rebuild.
+    // True Exclusive Fullscreen (hardware mode switching): strip window borders on HWND; Frostbite's
+    // Dx11Render thread (0x1405ECC79 / 0x1405ECD47) observes DxDisplaySettings.Fullscreen (+0x71) == 1
+    // and executes FindClosestMatchingMode + ResizeTarget + SetFullscreenState(TRUE) + post-FS ResizeBuffers.
     g_pendingWindowApplyAfterFsExit.store(false, std::memory_order_release);
     g_fsExitGuardFrames.store(0u, std::memory_order_release);
     {
@@ -2538,14 +2741,6 @@ void SetMouseInputSuppressed(bool suppressed) noexcept {
     }
 }
 
-HWND GetGameWindowHwnd() noexcept {
-    return ResolveGameWindowHwnd();
-}
-
-void NotifyKeyboardActivity() noexcept {
-    g_keyboardActiveInputDevice.store(true, std::memory_order_release);
-}
-
 void NotifyGamepadActivity() noexcept {
     g_keyboardActiveInputDevice.store(false, std::memory_order_release);
 }
@@ -2559,6 +2754,7 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
     g_shuttingDownWindowWorker.store(true, std::memory_order_release);
     g_initialBootFocusDone.store(true, std::memory_order_release);
     g_pendingInitialBootFocus.store(false, std::memory_order_release);
+    g_pendingFullscreenMinimize.store(false, std::memory_order_release);
     g_keyboardFilterCallback.store(nullptr, std::memory_order_release);
     g_suppressBufferedKeyboard.store(false, std::memory_order_release);
     g_mouseInputSuppressed.store(false, std::memory_order_release);
@@ -2593,12 +2789,24 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
             (*hook)->disable();
         }
     }
+    if (*g_postEnterFsMidHook) {
+        g_postEnterFsMidHook->disable();
+    }
+    if (*g_postMonitorSwitchFsMidHook) {
+        g_postMonitorSwitchFsMidHook->disable();
+    }
 
     if (ru::hooks::DrainActiveCalls(g_activeDxgiCalls, 200)) {
         for (auto* hook : kHooks) {
             if (hook && **hook) {
                 (*hook)->reset();
             }
+        }
+        if (*g_postEnterFsMidHook) {
+            g_postEnterFsMidHook->reset();
+        }
+        if (*g_postMonitorSwitchFsMidHook) {
+            g_postMonitorSwitchFsMidHook->reset();
         }
     }
     {
@@ -2607,6 +2815,7 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
         g_swapChainVtableHooked = false;
         g_windowedMoveHooked = false;
         g_rawKeyboardUpdateHooked = false;
+        g_postEnterFsHooked = false;
     }
     g_primarySwapChain.store(nullptr, std::memory_order_release);
     g_swapChainFlipModel.store(false, std::memory_order_release);
