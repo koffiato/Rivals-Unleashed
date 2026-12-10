@@ -10,12 +10,6 @@
 #include "display/NvidiaReflex.h"
 #include "frostbite/BlueprintPatcher.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 
 #include <algorithm>
@@ -63,7 +57,7 @@ std::atomic<void*> g_latestStickDeadzoneSliderBp{nullptr};
 
 bool IsValidDataContainerSeh(const void* ptr) noexcept {
     const auto addr = reinterpret_cast<uintptr_t>(ptr);
-    if (!IsPlausibleAddr(addr)) {
+    if (!IsPlausibleUserPtr(addr)) {
         return false;
     }
     __try {
@@ -269,7 +263,7 @@ void* BuildCustomPercentSliderBlueprint(
     float floatOperand) noexcept {
     const auto bpAddr = reinterpret_cast<uintptr_t>(origSliderBp);
     uintptr_t origSliderObj = 0;
-    if (!IsPlausibleAddr(bpAddr) || !SafeReadPtr(bpAddr + 0x40, origSliderObj) || !IsPlausibleAddr(origSliderObj)) {
+    if (!IsPlausibleUserPtr(bpAddr) || !SafeReadPtr(bpAddr + 0x40, origSliderObj) || !IsPlausibleUserPtr(origSliderObj)) {
         return nullptr;
     }
 
@@ -410,7 +404,7 @@ void* BuildStickDeadzoneSliderBlueprint(const void* origSliderBp) noexcept {
 
 void PatchSubMenuSettingsWidget(uintptr_t bpAddr) {
     uintptr_t subMenuObj = 0;
-    if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleAddr(subMenuObj)) {
+    if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleUserPtr(subMenuObj)) {
         return;
     }
 
@@ -516,7 +510,7 @@ bool IsSliderWidgetRowRef(const fb::DataContainer* rowRef) noexcept {
     }
     uintptr_t childBp = 0;
     const char* bpName = nullptr;
-    if (SafeReadPtr(reinterpret_cast<uintptr_t>(rowRef) + 0x18, childBp) && IsPlausibleAddr(childBp) &&
+    if (SafeReadPtr(reinterpret_cast<uintptr_t>(rowRef) + 0x18, childBp) && IsPlausibleUserPtr(childBp) &&
         SafeReadCStr(childBp + 0x10, bpName) && bpName) {
         return std::strstr(bpName, "SliderButton") != nullptr;
     }
@@ -1005,7 +999,7 @@ void SynthesizeGameplayScrollSchematic(
 
 void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
     uintptr_t subMenuObj = 0;
-    if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleAddr(subMenuObj)) {
+    if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleUserPtr(subMenuObj)) {
         return;
     }
 
@@ -1082,7 +1076,7 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
             uintptr_t optPtr = 0;
             int32_t cat = -1;
             if (SafeReadPtr(reinterpret_cast<uintptr_t>(origEvents[i].target) + 0x18, optPtr) &&
-                IsPlausibleAddr(optPtr) && SafeReadI32(optPtr + 0x20, cat) && cat == 4) {
+                IsPlausibleUserPtr(optPtr) && SafeReadI32(optPtr + 0x20, cat) && cat == 4) {
                 g_gameplayAnchorBoolData.store(origEvents[i].target, std::memory_order_release);
                 g_gameplayAnchorOptionAsset.store(reinterpret_cast<const void*>(optPtr), std::memory_order_release);
                 break;
@@ -1298,7 +1292,7 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
 
 void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     uintptr_t subMenuObj = 0;
-    if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleAddr(subMenuObj)) {
+    if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleUserPtr(subMenuObj)) {
         return;
     }
 
@@ -1414,7 +1408,7 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
                 templateEnumEntity = pc.source;
             }
             uintptr_t enumOptPtr = 0;
-            if (SafeReadPtr(reinterpret_cast<uintptr_t>(pc.source) + 0x18, enumOptPtr) && IsPlausibleAddr(enumOptPtr)) {
+            if (SafeReadPtr(reinterpret_cast<uintptr_t>(pc.source) + 0x18, enumOptPtr) && IsPlausibleUserPtr(enumOptPtr)) {
                 RegisterEnumSelectorBinding(pc.target, reinterpret_cast<const void*>(enumOptPtr));
             }
         } else if (fullScreenOldIface && pc.target == fullScreenOldIface && pc.sourceFieldId == kProp_Value) {
@@ -1422,7 +1416,7 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
         } else if (motionBlurIface && pc.target == motionBlurIface && pc.sourceFieldId == kProp_Value && pc.source != nullptr) {
             g_displayAnchorBoolData.store(pc.source, std::memory_order_release);
             uintptr_t mbOptPtr = 0;
-            if (SafeReadPtr(reinterpret_cast<uintptr_t>(pc.source) + 0x18, mbOptPtr) && IsPlausibleAddr(mbOptPtr)) {
+            if (SafeReadPtr(reinterpret_cast<uintptr_t>(pc.source) + 0x18, mbOptPtr) && IsPlausibleUserPtr(mbOptPtr)) {
                 g_displayAnchorOptionAsset.store(reinterpret_cast<const void*>(mbOptPtr), std::memory_order_release);
             }
         }
@@ -1864,7 +1858,7 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
 
 void PatchSubMenuSettingsAudioWidget(uintptr_t bpAddr) {
     uintptr_t subMenuObj = 0;
-    if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleAddr(subMenuObj)) {
+    if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleUserPtr(subMenuObj)) {
         return;
     }
 
@@ -1980,7 +1974,7 @@ void PatchSubMenuSettingsAudioWidget(uintptr_t bpAddr) {
             int32_t cat = -1;
             const char* uid = nullptr;
             if (SafeReadPtr(reinterpret_cast<uintptr_t>(origEvents[i].target) + 0x18, optPtr) &&
-                IsPlausibleAddr(optPtr) && SafeReadI32(optPtr + 0x20, cat) && cat == 0 &&
+                IsPlausibleUserPtr(optPtr) && SafeReadI32(optPtr + 0x20, cat) && cat == 0 &&
                 SafeReadCStr(optPtr + 0x18, uid) && uid && std::strcmp(uid, "VoipEnabled") == 0) {
                 g_audioAnchorBoolData.store(origEvents[i].target, std::memory_order_release);
                 g_audioAnchorOptionAsset.store(reinterpret_cast<const void*>(optPtr), std::memory_order_release);
@@ -2141,8 +2135,8 @@ void PatchSubMenuSettingsAudioWidget(uintptr_t bpAddr) {
 void PatchSubMenuExtraWidget(uintptr_t bpAddr) {
     uintptr_t subMenuObj = 0;
     uintptr_t ifaceDesc  = 0;
-    if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleAddr(subMenuObj) ||
-        !SafeReadPtr(bpAddr + 0x28, ifaceDesc) || !IsPlausibleAddr(ifaceDesc)) {
+    if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleUserPtr(subMenuObj) ||
+        !SafeReadPtr(bpAddr + 0x28, ifaceDesc) || !IsPlausibleUserPtr(ifaceDesc)) {
         return;
     }
 
@@ -2238,11 +2232,11 @@ void PatchSubMenuExtraWidget(uintptr_t bpAddr) {
 }
 
 void* FindGettingStartedBlueprintFromManualContainer(uintptr_t manualContainerBpAddr) noexcept {
-    if (!IsPlausibleAddr(manualContainerBpAddr)) {
+    if (!IsPlausibleUserPtr(manualContainerBpAddr)) {
         return nullptr;
     }
     uintptr_t rootObj = 0;
-    if (!SafeReadPtr(manualContainerBpAddr + 0x40, rootObj) || !IsPlausibleAddr(rootObj)) {
+    if (!SafeReadPtr(manualContainerBpAddr + 0x40, rootObj) || !IsPlausibleUserPtr(rootObj)) {
         return nullptr;
     }
     uintptr_t widgetRefVft = fb_patch::FindVtableForClass("UIElementWidgetReferenceEntityData");
@@ -2272,7 +2266,7 @@ void* FindGettingStartedBlueprintFromManualContainer(uintptr_t manualContainerBp
             uintptr_t childBpVft = 0;
             const char* bpName = nullptr;
             if (SafeReadPtr(elemAddr, elemVft) && elemVft == widgetRefVft &&
-                SafeReadPtr(elemAddr + 0x18, childBp) && IsPlausibleAddr(childBp) &&
+                SafeReadPtr(elemAddr + 0x18, childBp) && IsPlausibleUserPtr(childBp) &&
                 SafeReadPtr(childBp, childBpVft) && childBpVft == widgetBpVft &&
                 SafeReadCStr(childBp + 0x10, bpName) && bpName) {
                 if (std::strstr(bpName, "SubMenuManualGettingStartedWidget") != nullptr) {
@@ -2287,7 +2281,7 @@ void* FindGettingStartedBlueprintFromManualContainer(uintptr_t manualContainerBp
 void* BuildRivalsUnleashedEasterEggBlueprint(const void* gettingStartedBp) noexcept {
     const auto srcBpAddr = reinterpret_cast<uintptr_t>(gettingStartedBp);
     uintptr_t srcSubMenu = 0;
-    if (!IsPlausibleAddr(srcBpAddr) || !SafeReadPtr(srcBpAddr + 0x40, srcSubMenu) || !IsPlausibleAddr(srcSubMenu)) {
+    if (!IsPlausibleUserPtr(srcBpAddr) || !SafeReadPtr(srcBpAddr + 0x40, srcSubMenu) || !IsPlausibleUserPtr(srcSubMenu)) {
         return nullptr;
     }
 
@@ -2449,7 +2443,7 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr);
 
 void PatchSubMenuExtraContainerWidget(uintptr_t bpAddr) {
     uintptr_t rootObj = 0;
-    if (!SafeReadPtr(bpAddr + 0x40, rootObj) || !IsPlausibleAddr(rootObj)) {
+    if (!SafeReadPtr(bpAddr + 0x40, rootObj) || !IsPlausibleUserPtr(rootObj)) {
         return;
     }
 
@@ -2486,7 +2480,7 @@ void PatchSubMenuExtraContainerWidget(uintptr_t bpAddr) {
 
     // Ensure child SubMenuExtraWidget is patched first so its OutputLinks has kLink_RivalsUnleashed!
     uintptr_t extrasChildBp = 0;
-    if (SafeReadPtr(reinterpret_cast<uintptr_t>(extrasRef) + 0x18, extrasChildBp) && IsPlausibleAddr(extrasChildBp)) {
+    if (SafeReadPtr(reinterpret_cast<uintptr_t>(extrasRef) + 0x18, extrasChildBp) && IsPlausibleUserPtr(extrasChildBp)) {
         EnsureBlueprintPatchedOnce(extrasChildBp);
     }
 
@@ -2494,7 +2488,7 @@ void PatchSubMenuExtraContainerWidget(uintptr_t bpAddr) {
     void* gettingStartedBp = nullptr;
     uintptr_t manualContainerBp = 0;
     if (SafeReadPtr(reinterpret_cast<uintptr_t>(manualRef) + 0x18, manualContainerBp) &&
-        IsPlausibleAddr(manualContainerBp)) {
+        IsPlausibleUserPtr(manualContainerBp)) {
         gettingStartedBp = FindGettingStartedBlueprintFromManualContainer(manualContainerBp);
         if (gettingStartedBp) {
             g_cachedGettingStartedBp.store(gettingStartedBp, std::memory_order_release);
@@ -2509,7 +2503,7 @@ void PatchSubMenuExtraContainerWidget(uintptr_t bpAddr) {
         }
         uintptr_t cachedVft = 0;
         const char* cachedName = nullptr;
-        if (IsPlausibleAddr(cachedAddr) &&
+        if (IsPlausibleUserPtr(cachedAddr) &&
             SafeReadPtr(cachedAddr, cachedVft) && cachedVft == widgetBpVft &&
             SafeReadCStr(cachedAddr + 0x10, cachedName) &&
             MatchSuffixIgnoreCase(cachedName, "UI/Menu/Settings/Manual/SubMenuManualGettingStartedWidget")) {
@@ -2701,7 +2695,7 @@ bool EnsureXbox360L3LeaderDots(uintptr_t l3TemplateElem, bool l3Active) noexcept
 
 void PatchSubMenuSettingsXBOX360Widget(uintptr_t bpAddr) {
     uintptr_t rootObj = 0;
-    if (!SafeReadPtr(bpAddr + 0x40, rootObj) || !IsPlausibleAddr(rootObj)) {
+    if (!SafeReadPtr(bpAddr + 0x40, rootObj) || !IsPlausibleUserPtr(rootObj)) {
         return;
     }
 
@@ -2769,7 +2763,7 @@ void PatchSubMenuSettingsXBOX360Widget(uintptr_t bpAddr) {
     uintptr_t r3Font = 0;
     uintptr_t l3Font = 0;
     if (r3Elem != 0 &&
-        SafeReadPtr(r3Elem + 0x100, r3Font) && IsPlausibleAddr(r3Font) &&
+        SafeReadPtr(r3Elem + 0x100, r3Font) && IsPlausibleUserPtr(r3Font) &&
         (!SafeReadPtr(l3Elem + 0x100, l3Font) || l3Font != r3Font)) {
         WriteFieldSafe<uintptr_t>(l3Elem + 0x100, r3Font);
         mutated = true;
@@ -2857,7 +2851,7 @@ bool MatchSuffixIgnoreCase(const char* str, const char* suffix) noexcept {
 
 void PatchSubMenuSettingsContainerChildren(uintptr_t containerBpAddr) {
     uintptr_t rootObj = 0;
-    if (!SafeReadPtr(containerBpAddr + 0x40, rootObj) || !IsPlausibleAddr(rootObj)) {
+    if (!SafeReadPtr(containerBpAddr + 0x40, rootObj) || !IsPlausibleUserPtr(rootObj)) {
         return;
     }
     uintptr_t widgetRefVft = fb_patch::FindVtableForClass("UIElementWidgetReferenceEntityData");
@@ -2888,7 +2882,7 @@ void PatchSubMenuSettingsContainerChildren(uintptr_t containerBpAddr) {
             uintptr_t childBp = 0;
             uintptr_t childBpVft = 0;
             if (SafeReadPtr(elemAddr, elemVft) && elemVft == widgetRefVft &&
-                SafeReadPtr(elemAddr + 0x18, childBp) && IsPlausibleAddr(childBp) &&
+                SafeReadPtr(elemAddr + 0x18, childBp) && IsPlausibleUserPtr(childBp) &&
                 SafeReadPtr(childBp, childBpVft) && childBpVft == widgetBpVft) {
                 childBps.push_back(childBp);
             }
@@ -2908,7 +2902,7 @@ void PatchSubMenuSettingsContainerChildren(uintptr_t containerBpAddr) {
 }
 
 void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
-    if (!IsPlausibleAddr(bpAddr)) {
+    if (!IsPlausibleUserPtr(bpAddr)) {
         return;
     }
     ScopedBlueprintCs cs;

@@ -12,12 +12,6 @@
 #include <cstdint>
 #include <cstring>
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 
 namespace ru::ui::detail {
@@ -183,10 +177,7 @@ using ru::seh::SafeReadU32;
 using ru::seh::SafeReadU8;
 using ru::seh::SafeReadCStr;
 using ru::seh::WriteFieldSafe;
-
-constexpr bool IsPlausibleAddr(uintptr_t addr) noexcept {
-    return ru::seh::IsPlausibleUserPtr(addr);
-}
+using ru::seh::IsPlausibleUserPtr;
 
 void* AllocPermanentAligned(size_t size, size_t alignment = 16) noexcept;
 void PinDataContainerRefCount(void* obj) noexcept;
@@ -215,7 +206,7 @@ template <typename T>
 size_t ReadFbArraySpan(uintptr_t arrayFieldAddr, const T*& outPtr) noexcept {
     outPtr = nullptr;
     uintptr_t dataAddr = 0;
-    if (!SafeReadPtr(arrayFieldAddr, dataAddr) || !IsPlausibleAddr(dataAddr)) {
+    if (!SafeReadPtr(arrayFieldAddr, dataAddr) || !IsPlausibleUserPtr(dataAddr)) {
         return 0;
     }
     int32_t count = 0;

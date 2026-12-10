@@ -28,6 +28,8 @@
 namespace ru::fb_patch {
 namespace {
 
+ru::seh::FaultSite g_memFault{"BlueprintPatcher::MemoryAccess"};
+
 // NFS14.exe v1.4.0.0 x64 section virtual address bounds (ImageBase = 0x140000000).
 constexpr uintptr_t kExeBase       = 0x140000000ULL;
 constexpr uintptr_t kExeScanEnd    = 0x1420BD000ULL;
@@ -296,7 +298,7 @@ bool SafeTouchSpanSeh(uintptr_t addr, size_t byteLen) noexcept {
         }
         (void)p[byteLen - 1];
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         return false;
     }
 }
@@ -311,7 +313,7 @@ bool SafeReadEntityBusSlotsSeh(uintptr_t busAddr, uintptr_t (&outSlots)[10]) noe
             outSlots[i] = words[i];
         }
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         return false;
     }
 }
@@ -338,7 +340,7 @@ bool SafeReadAssetNameSeh(uintptr_t busAddr, char (&outRaw)[192]) noexcept {
         }
         outRaw[0] = '\0';
         return false;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         outRaw[0] = '\0';
         return false;
     }
@@ -348,7 +350,7 @@ bool SafeWriteInt32DirectSeh(fb::s32* target, fb::s32 newValue) noexcept {
     __try {
         *target = newValue;
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         return false;
     }
 }
@@ -633,7 +635,7 @@ bool BuildReflectionCatalogSeh(const mem::ReadableRangeCache* cache) {
     __try {
         BuildReflectionCatalogImpl(*cache);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         return false;
     }
 }
@@ -786,7 +788,7 @@ void EvictStaleMultiplierDataIfPresent(const void* srcObj) noexcept {
 void InvokeSingleCallbackSeh(PreInstantiateBlueprintCallback cb, void* busPtr, const char* rawName) noexcept {
     __try {
         cb(busPtr, rawName);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
     }
 }
 
@@ -806,7 +808,7 @@ bool SafeReadPropConnSeh(uintptr_t addr, fb::PropertyConnection& out) noexcept {
     __try {
         std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(fb::PropertyConnection));
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         return false;
     }
 }
@@ -1397,13 +1399,12 @@ bool TryInstallMidHook(
             static_cast<unsigned long long>(targetAddr));
         return false;
     }
-    if (auto res = SafetyHookMid::create(reinterpret_cast<void*>(targetAddr), callback)) {
-        outHook = std::move(*res);
-        return true;
-    } else {
-        log::Warn("BlueprintPatcher: failed to hook %s (0x%llX).", label, static_cast<unsigned long long>(targetAddr));
+    ru::hooks::HookTransaction tx;
+    if (!tx.AddMid(outHook, targetAddr, callback, label)) {
         return false;
     }
+    tx.Commit();
+    return true;
 }
 
 void EnsurePreEntityBusHooksInstalled() {

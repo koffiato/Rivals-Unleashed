@@ -7,15 +7,10 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 #include "core/SideTable.h"
 #include "frostbite/Types.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
@@ -319,24 +314,6 @@ static_assert(std::is_trivially_destructible_v<decltype(g_heliLinks)>);
 // Verification, Math Safety & SEH Helpers
 // ============================================================================
 
-constexpr bool IsValidUserPtr(uintptr_t addr) noexcept {
-    return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
-}
-
-inline bool IsFiniteVec3(const fb::Vec3& v) noexcept {
-    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
-}
-
-inline bool IsFiniteQuat(const fb::Quat& q) noexcept {
-    return std::isfinite(q.vec.x) && std::isfinite(q.vec.y) &&
-           std::isfinite(q.vec.z) && std::isfinite(q.vec.w);
-}
-
-inline bool IsFiniteLinearTransform(const fb::LinearTransform& t) noexcept {
-    return IsFiniteVec3(t.left) && IsFiniteVec3(t.up) &&
-           IsFiniteVec3(t.forward) && IsFiniteVec3(t.trans);
-}
-
 inline bool IsVisualFrameInterpolationEnabled() {
     constexpr uintptr_t kSettingsManagerPtrAddr = 0x141CACD28ULL;
     auto* cachedClientSettings = reinterpret_cast<uintptr_t*>(0x141A4A8D0ULL);
@@ -347,12 +324,12 @@ inline bool IsVisualFrameInterpolationEnabled() {
     char* container = reinterpret_cast<char*>(*cachedClientSettings);
     if (!container) {
         const uintptr_t settingsMgr = *reinterpret_cast<const uintptr_t*>(kSettingsManagerPtrAddr);
-        if (IsValidUserPtr(settingsMgr)) {
+        if (ru::seh::IsPlausibleUserPtr(settingsMgr)) {
             container = getContainer(settingsMgr, kClientSettingsTypeInfo);
             *cachedClientSettings = reinterpret_cast<uintptr_t>(container);
         }
     }
-    return IsValidUserPtr(reinterpret_cast<uintptr_t>(container)) &&
+    return ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(container)) &&
            *reinterpret_cast<const bool*>(container + 0xCA);
 }
 
@@ -408,7 +385,7 @@ inline bool IsNonZeroOriginTransform(const fb::LinearTransform& t) noexcept {
 bool ReadProjIsLocalOwnerSeh(const void* proj, uint8_t& outIsLocalOwner) noexcept {
     outIsLocalOwner = 0;
     const auto projAddr = reinterpret_cast<uintptr_t>(proj);
-    if (!IsValidUserPtr(projAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(projAddr)) {
         return false;
     }
     __try {
@@ -426,20 +403,20 @@ bool ReadProjIsLocalOwnerSeh(const void* proj, uint8_t& outIsLocalOwner) noexcep
 // Resolves ClientAttackHeliEntity's linked ClientVehicleWeaponProjectileEntity* via WeakPtr at [heli + 0x5E0].
 void* ResolveHeliProjectileWeakPtrSeh(void* heli) noexcept {
     const auto heliAddr = reinterpret_cast<uintptr_t>(heli);
-    if (!IsValidUserPtr(heliAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(heliAddr)) {
         return nullptr;
     }
     __try {
         const uintptr_t weakSlot = *reinterpret_cast<const uintptr_t*>(heliAddr + kOffHeliProjectileWeakPtr);
-        if (!IsValidUserPtr(weakSlot)) {
+        if (!ru::seh::IsPlausibleUserPtr(weakSlot)) {
             return nullptr;
         }
         const uintptr_t token = *reinterpret_cast<const uintptr_t*>(weakSlot);
-        if (!IsValidUserPtr(token) || token < 8ULL) {
+        if (!ru::seh::IsPlausibleUserPtr(token) || token < 8ULL) {
             return nullptr;
         }
         const uintptr_t projAddr = token - 8ULL;
-        if (!IsValidUserPtr(projAddr)) {
+        if (!ru::seh::IsPlausibleUserPtr(projAddr)) {
             return nullptr;
         }
         if (*reinterpret_cast<const uintptr_t*>(projAddr) != kVtableProjectileEntity) {
@@ -475,7 +452,7 @@ bool ReadHeliRepApplyContextSeh(
     outWashWTag      = 0;
 
     const auto repAddr = reinterpret_cast<uintptr_t>(repComp);
-    if (!IsValidUserPtr(repAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(repAddr)) {
         return false;
     }
 
@@ -491,7 +468,7 @@ bool ReadHeliRepApplyContextSeh(
             return false;
         }
         projAddr = *reinterpret_cast<const uintptr_t*>(repAddr + kOffRepOwnerProjectile);
-        if (!IsValidUserPtr(projAddr) ||
+        if (!ru::seh::IsPlausibleUserPtr(projAddr) ||
             *reinterpret_cast<const uintptr_t*>(projAddr) != kVtableProjectileEntity) {
             return false;
         }
@@ -499,24 +476,24 @@ bool ReadHeliRepApplyContextSeh(
             return false;
         }
         const uintptr_t weakSlot = *reinterpret_cast<const uintptr_t*>(repAddr + kOffRepHeliWeakPtr);
-        if (!IsValidUserPtr(weakSlot)) {
+        if (!ru::seh::IsPlausibleUserPtr(weakSlot)) {
             return false;
         }
         const uintptr_t token = *reinterpret_cast<const uintptr_t*>(weakSlot);
-        if (!IsValidUserPtr(token) || token < 8ULL) {
+        if (!ru::seh::IsPlausibleUserPtr(token) || token < 8ULL) {
             return false;
         }
         heliAddr = token - 8ULL;
-        if (!IsValidUserPtr(heliAddr) ||
+        if (!ru::seh::IsPlausibleUserPtr(heliAddr) ||
             *reinterpret_cast<const uintptr_t*>(heliAddr) != kVtableAttackHeliEntity) {
             return false;
         }
 
         const uintptr_t gimbalPart = *reinterpret_cast<const uintptr_t*>(heliAddr + kOffHeliSpotlightGimbalPart);
         const uintptr_t spotProp   = *reinterpret_cast<const uintptr_t*>(heliAddr + kOffHeliSpotlightOutProp);
-        if (IsValidUserPtr(gimbalPart) && IsValidUserPtr(spotProp)) {
+        if (ru::seh::IsPlausibleUserPtr(gimbalPart) && ru::seh::IsPlausibleUserPtr(spotProp)) {
             const uintptr_t rawSpot = *reinterpret_cast<const uintptr_t*>(spotProp);
-            if ((rawSpot & 1ULL) != 0ULL && IsValidUserPtr(rawSpot & ~3ULL)) {
+            if ((rawSpot & 1ULL) != 0ULL && ru::seh::IsPlausibleUserPtr(rawSpot & ~3ULL)) {
                 std::memcpy(&worldSpot,
                             reinterpret_cast<const void*>(heliAddr + kOffHeliSpotlightWorldTransform),
                             sizeof(fb::LinearTransform));
@@ -525,9 +502,9 @@ bool ReadHeliRepApplyContextSeh(
         }
 
         const uintptr_t washProp = *reinterpret_cast<const uintptr_t*>(heliAddr + kOffHeliGroundWashOutProp);
-        if (IsValidUserPtr(washProp)) {
+        if (ru::seh::IsPlausibleUserPtr(washProp)) {
             const uintptr_t rawWash = *reinterpret_cast<const uintptr_t*>(washProp);
-            if ((rawWash & 1ULL) != 0ULL && IsValidUserPtr(rawWash & ~3ULL)) {
+            if ((rawWash & 1ULL) != 0ULL && ru::seh::IsPlausibleUserPtr(rawWash & ~3ULL)) {
                 std::memcpy(&groundWash,
                             reinterpret_cast<const void*>(repAddr + kOffRepGroundWashTransform),
                             sizeof(fb::LinearTransform));
@@ -541,12 +518,12 @@ bool ReadHeliRepApplyContextSeh(
     outProj = reinterpret_cast<void*>(projAddr);
     outHeli = reinterpret_cast<void*>(heliAddr);
 
-    if (rawHasSpot && IsFiniteLinearTransform(worldSpot) && IsNonZeroOriginTransform(worldSpot)) {
+    if (rawHasSpot && fb::IsFiniteLinearTransform(worldSpot) && IsNonZeroOriginTransform(worldSpot)) {
         outWorldSpot = worldSpot;
         outSpotWTag  = worldSpot.trans.simdValue.m128_u32[3];
         outHasSpot   = true;
     }
-    if (rawHasWash && IsFiniteLinearTransform(groundWash) && IsNonZeroOriginTransform(groundWash)) {
+    if (rawHasWash && fb::IsFiniteLinearTransform(groundWash) && IsNonZeroOriginTransform(groundWash)) {
         outGroundWash    = groundWash;
         outWashWTag      = groundWash.trans.simdValue.m128_u32[3];
         outHasGroundWash = true;
@@ -570,7 +547,7 @@ bool ReadHeliWorldSpotlightAndWashSeh(
     outWashWTag      = 0;
 
     const auto heliAddr = reinterpret_cast<uintptr_t>(heli);
-    if (!IsValidUserPtr(heliAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(heliAddr)) {
         return false;
     }
 
@@ -585,9 +562,9 @@ bool ReadHeliWorldSpotlightAndWashSeh(
         }
         const uintptr_t gimbalPart = *reinterpret_cast<const uintptr_t*>(heliAddr + kOffHeliSpotlightGimbalPart);
         const uintptr_t spotProp   = *reinterpret_cast<const uintptr_t*>(heliAddr + kOffHeliSpotlightOutProp);
-        if (IsValidUserPtr(gimbalPart) && IsValidUserPtr(spotProp)) {
+        if (ru::seh::IsPlausibleUserPtr(gimbalPart) && ru::seh::IsPlausibleUserPtr(spotProp)) {
             const uintptr_t rawSpot = *reinterpret_cast<const uintptr_t*>(spotProp);
-            if ((rawSpot & 1ULL) != 0ULL && IsValidUserPtr(rawSpot & ~3ULL)) {
+            if ((rawSpot & 1ULL) != 0ULL && ru::seh::IsPlausibleUserPtr(rawSpot & ~3ULL)) {
                 std::memcpy(&worldSpot,
                             reinterpret_cast<const void*>(heliAddr + kOffHeliSpotlightWorldTransform),
                             sizeof(fb::LinearTransform));
@@ -596,10 +573,10 @@ bool ReadHeliWorldSpotlightAndWashSeh(
         }
 
         const uintptr_t washProp = *reinterpret_cast<const uintptr_t*>(heliAddr + kOffHeliGroundWashOutProp);
-        if (IsValidUserPtr(washProp)) {
+        if (ru::seh::IsPlausibleUserPtr(washProp)) {
             const uintptr_t rawWash = *reinterpret_cast<const uintptr_t*>(washProp);
             const uintptr_t washDst = rawWash & ~3ULL;
-            if ((rawWash & 1ULL) != 0ULL && IsValidUserPtr(washDst)) {
+            if ((rawWash & 1ULL) != 0ULL && ru::seh::IsPlausibleUserPtr(washDst)) {
                 std::memcpy(&groundWash,
                             reinterpret_cast<const void*>(washDst),
                             sizeof(fb::LinearTransform));
@@ -610,12 +587,12 @@ bool ReadHeliWorldSpotlightAndWashSeh(
         return false;
     }
 
-    if (rawHasSpot && IsFiniteLinearTransform(worldSpot) && IsNonZeroOriginTransform(worldSpot)) {
+    if (rawHasSpot && fb::IsFiniteLinearTransform(worldSpot) && IsNonZeroOriginTransform(worldSpot)) {
         outWorldSpot = worldSpot;
         outSpotWTag  = worldSpot.trans.simdValue.m128_u32[3];
         outHasSpot   = true;
     }
-    if (rawHasWash && IsFiniteLinearTransform(groundWash) && IsNonZeroOriginTransform(groundWash)) {
+    if (rawHasWash && fb::IsFiniteLinearTransform(groundWash) && IsNonZeroOriginTransform(groundWash)) {
         outGroundWash    = groundWash;
         outWashWTag      = groundWash.trans.simdValue.m128_u32[3];
         outHasGroundWash = true;
@@ -632,7 +609,7 @@ bool WriteHeliSpotlightWorldAndPropSeh(
     outNotify     = false;
 
     const auto heliAddr = reinterpret_cast<uintptr_t>(heli);
-    if (!IsValidUserPtr(heliAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(heliAddr)) {
         return false;
     }
     __try {
@@ -640,12 +617,12 @@ bool WriteHeliSpotlightWorldAndPropSeh(
             return false;
         }
         const uintptr_t propHandle = *reinterpret_cast<const uintptr_t*>(heliAddr + kOffHeliSpotlightOutProp);
-        if (!IsValidUserPtr(propHandle)) {
+        if (!ru::seh::IsPlausibleUserPtr(propHandle)) {
             return false;
         }
         const uintptr_t raw     = *reinterpret_cast<const uintptr_t*>(propHandle);
         const uintptr_t dstAddr = raw & ~3ULL;
-        if ((raw & 1ULL) == 0ULL || !IsValidUserPtr(dstAddr)) {
+        if ((raw & 1ULL) == 0ULL || !ru::seh::IsPlausibleUserPtr(dstAddr)) {
             return false;
         }
         std::memcpy(reinterpret_cast<void*>(heliAddr + kOffHeliSpotlightWorldTransform),
@@ -672,7 +649,7 @@ bool WriteHeliGroundWashOutPropSeh(
     outNotify     = false;
 
     const auto heliAddr = reinterpret_cast<uintptr_t>(heli);
-    if (!IsValidUserPtr(heliAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(heliAddr)) {
         return false;
     }
     __try {
@@ -680,12 +657,12 @@ bool WriteHeliGroundWashOutPropSeh(
             return false;
         }
         const uintptr_t propHandle = *reinterpret_cast<const uintptr_t*>(heliAddr + kOffHeliGroundWashOutProp);
-        if (!IsValidUserPtr(propHandle)) {
+        if (!ru::seh::IsPlausibleUserPtr(propHandle)) {
             return false;
         }
         const uintptr_t raw     = *reinterpret_cast<const uintptr_t*>(propHandle);
         const uintptr_t dstAddr = raw & ~3ULL;
-        if ((raw & 1ULL) == 0ULL || !IsValidUserPtr(dstAddr)) {
+        if ((raw & 1ULL) == 0ULL || !ru::seh::IsPlausibleUserPtr(dstAddr)) {
             return false;
         }
         *reinterpret_cast<uintptr_t*>(propHandle) = raw | 3ULL;
@@ -926,7 +903,7 @@ void StageHeliSpotlightAndWash(
     bool hasGroundWash,
     const fb::LinearTransform& groundWash,
     uint32_t washWTag) {
-    if (!proj || !heli || !IsFiniteLinearTransform(projAuthSimT) || !IsOrthonormalBasis(projAuthSimT)) {
+    if (!proj || !heli || !fb::IsFiniteLinearTransform(projAuthSimT) || !IsOrthonormalBasis(projAuthSimT)) {
         return;
     }
 
@@ -954,10 +931,10 @@ void StageHeliSpotlightAndWash(
         // for both player-deployed and AI police pursuit helicopters.
         const fb::LinearTransform invProj = InverseRigidTransform(projAuthSimT);
         const fb::LinearTransform mountRelGimbal = worldSpot * invProj;
-        if (IsFiniteLinearTransform(mountRelGimbal)) {
+        if (fb::IsFiniteLinearTransform(mountRelGimbal)) {
             const fb::Vec3 relPos = mountRelGimbal.trans;
             const fb::Quat relRot = fb::normalize(fb::Quat(mountRelGimbal));
-            if (IsFiniteVec3(relPos) && IsFiniteQuat(relRot)) {
+            if (fb::IsFiniteVec3(relPos) && fb::IsFiniteQuat(relRot)) {
                 st.stagedMountRelSpotPos = relPos;
                 st.stagedMountRelSpotRot = relRot;
                 st.spotTransWTag         = spotWTag;
@@ -969,7 +946,7 @@ void StageHeliSpotlightAndWash(
     if (hasGroundWash) {
         const fb::Vec3 washPos = groundWash.trans;
         const fb::Quat washRot = fb::normalize(fb::Quat(groundWash));
-        if (IsFiniteVec3(washPos) && IsFiniteQuat(washRot)) {
+        if (fb::IsFiniteVec3(washPos) && fb::IsFiniteQuat(washRot)) {
             st.stagedGroundWashPos = washPos;
             st.stagedGroundWashRot = washRot;
             st.washTransWTag       = washWTag;
@@ -1044,12 +1021,12 @@ void UpdateInterpolatedSpotlights(
     if (st.spotInitialized) {
         const fb::Vec3 interpRelPos(fb::VecLerp(st.prevMountRelSpotPos, st.currMountRelSpotPos, alpha));
         const fb::Quat interpRelRot = fb::slerp(st.prevMountRelSpotRot, st.currMountRelSpotRot, alpha);
-        if (IsFiniteVec3(interpRelPos) && IsFiniteQuat(interpRelRot)) {
+        if (fb::IsFiniteVec3(interpRelPos) && fb::IsFiniteQuat(interpRelRot)) {
             const fb::LinearTransform interpMountRel(interpRelRot, interpRelPos);
-            if (IsFiniteLinearTransform(interpMountRel)) {
+            if (fb::IsFiniteLinearTransform(interpMountRel)) {
                 // Row-vector composition: worldSpot = interpMountRel * interpProjT.
                 fb::LinearTransform interpSpotWorld = interpMountRel * interpProjT;
-                if (IsFiniteLinearTransform(interpSpotWorld)) {
+                if (fb::IsFiniteLinearTransform(interpSpotWorld)) {
                     interpSpotWorld.trans.simdValue.m128_u32[3] = st.spotTransWTag;
 
                     uintptr_t propHandle = 0;
@@ -1066,9 +1043,9 @@ void UpdateInterpolatedSpotlights(
     if (st.groundWashInitialized) {
         const fb::Vec3 interpWashPos(fb::VecLerp(st.prevGroundWashPos, st.currGroundWashPos, alpha));
         const fb::Quat interpWashRot = fb::slerp(st.prevGroundWashRot, st.currGroundWashRot, alpha);
-        if (IsFiniteVec3(interpWashPos) && IsFiniteQuat(interpWashRot)) {
+        if (fb::IsFiniteVec3(interpWashPos) && fb::IsFiniteQuat(interpWashRot)) {
             fb::LinearTransform interpWashWorld(interpWashRot, interpWashPos);
-            if (IsFiniteLinearTransform(interpWashWorld)) {
+            if (fb::IsFiniteLinearTransform(interpWashWorld)) {
                 interpWashWorld.trans.simdValue.m128_u32[3] = st.washTransWTag;
 
                 uintptr_t propHandle = 0;
@@ -1090,12 +1067,12 @@ void ApplyProjectileVisualInterpolation(void* self, ProjectileInterpState& st, f
     const float alpha = fb::clamp(rawFactor, 0.0f, 1.0f);
     const fb::Vec3 interpPos(fb::VecLerp(st.prevPos, st.currPos, alpha));
     const fb::Quat interpRot = fb::slerp(st.prevRot, st.currRot, alpha);
-    if (!IsFiniteVec3(interpPos) || !IsFiniteQuat(interpRot)) {
+    if (!fb::IsFiniteVec3(interpPos) || !fb::IsFiniteQuat(interpRot)) {
         return;
     }
 
     const fb::LinearTransform interpT(interpRot, interpPos);
-    if (!IsFiniteLinearTransform(interpT)) {
+    if (!fb::IsFiniteLinearTransform(interpT)) {
         return;
     }
 
@@ -1155,13 +1132,13 @@ void __fastcall hkProjPostPhysicsUpdate(void* self, const fb::EntityUpdateInfo& 
 
     fb::LinearTransform simT(fb::LinearTransform::Identity);
     QuerySpatialTransform(self, simT);
-    if (!IsFiniteLinearTransform(simT)) {
+    if (!fb::IsFiniteLinearTransform(simT)) {
         return;
     }
 
     const fb::Vec3 newPos = simT.trans;
     const fb::Quat newRot = fb::normalize(fb::Quat(simT));
-    if (!IsFiniteVec3(newPos) || !IsFiniteQuat(newRot)) {
+    if (!fb::IsFiniteVec3(newPos) || !fb::IsFiniteQuat(newRot)) {
         return;
     }
 
@@ -1238,11 +1215,11 @@ void __fastcall hkProjOnFrameInterpolationUpdate(void* self, const fb::EntityUpd
     if (!stPtr || !stPtr->initialized) {
         fb::LinearTransform simT(fb::LinearTransform::Identity);
         QuerySpatialTransform(self, simT);
-        if (!IsFiniteLinearTransform(simT)) {
+        if (!fb::IsFiniteLinearTransform(simT)) {
             return;
         }
         const fb::Quat seedRot = fb::normalize(fb::Quat(simT));
-        if (!IsFiniteQuat(seedRot)) {
+        if (!fb::IsFiniteQuat(seedRot)) {
             return;
         }
 

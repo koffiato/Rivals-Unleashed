@@ -8,6 +8,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "display/DisplayAndInputFix.h"
+#include "frostbite/Types.h"
 
 #include <windows.h>
 #pragma warning(push, 0)
@@ -137,14 +138,6 @@ using PfnRoGetActivationFactory = HRESULT(WINAPI*)(
 
 using PfnXInputSetState = DWORD(WINAPI*)(DWORD dwUserIndex, XInputVibration* pVibration);
 using PfnProfileOptionGetFloat = float(__fastcall*)(void* catMap, const char* key, float fallback);
-using PfnXInputPadUpdateRumble = DWORD(__fastcall*)(void* self);
-using PfnVehicleContinuousRumble = void(__fastcall*)(
-    void* vehicleEntity,
-    float forwardSpeed,
-    float surfaceLow,
-    float surfaceHigh,
-    float longitudinalSlip,
-    float lateralSlip);
 
 PfnRoInitialize                 g_pfnRoInitialize                 = nullptr;
 PfnWindowsCreateStringReference g_pfnWindowsCreateStringReference = nullptr;
@@ -302,10 +295,6 @@ __forceinline float Clamp01(float v) noexcept {
         return 0.0f;
     }
     return v < 1.0f ? v : 1.0f;
-}
-
-__forceinline float SanitizeFinite(float v, float fallback = 0.0f) noexcept {
-    return std::isfinite(v) ? v : fallback;
 }
 
 // ============================================================================
@@ -1040,11 +1029,11 @@ void __fastcall hkVehicleContinuousRumble(
         return;
     }
 
-    const float sFL       = SanitizeFinite(props.slipFL);
-    const float sFR       = SanitizeFinite(props.slipFR);
-    const float sRL       = SanitizeFinite(props.slipRL);
-    const float sRR       = SanitizeFinite(props.slipRR);
-    const float gear      = SanitizeFinite(props.gear);
+    const float sFL       = fb::SanitizeFinite(props.slipFL);
+    const float sFR       = fb::SanitizeFinite(props.slipFR);
+    const float sRL       = fb::SanitizeFinite(props.slipRL);
+    const float sRR       = fb::SanitizeFinite(props.slipRR);
+    const float gear      = fb::SanitizeFinite(props.gear);
     const ULONGLONG nowMs = GetMonotonicTimeMs();
 
     AcquireSRWLockExclusive(&g_telemetryLock);
@@ -1173,8 +1162,8 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
     float rightTrigger = 0.0f;
 
     if (allowRumble) {
-        leftMotor  = Clamp01(SanitizeFinite(pad.leftLowMotor));
-        rightMotor = Clamp01(SanitizeFinite(pad.rightHighMotor));
+        leftMotor  = Clamp01(fb::SanitizeFinite(pad.leftLowMotor));
+        rightMotor = Clamp01(fb::SanitizeFinite(pad.rightHighMotor));
 
         const float ltPull = static_cast<float>(pad.leftTriggerByte) * (1.0f / 255.0f);
         const float rtPull = static_cast<float>(pad.rightTriggerByte) * (1.0f / 255.0f);

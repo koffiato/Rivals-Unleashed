@@ -154,15 +154,6 @@ bool IsReplicationController(const void* controller) noexcept {
            vtableAddr == kVtableRaceVehicleReplication;
 }
 
-inline bool IsFiniteVec3(const fb::Vec3& v) noexcept {
-    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
-}
-
-inline bool IsFiniteQuat(const fb::Quat& q) noexcept {
-    return std::isfinite(q.vec.x) && std::isfinite(q.vec.y) &&
-           std::isfinite(q.vec.z) && std::isfinite(q.vec.w);
-}
-
 ru::NoDestruct<ru::SideTable<ClientRaceVehicleComponentLayout, VehicleExtraState>> g_vehicleExtra{};
 static_assert(std::is_trivially_destructible_v<decltype(g_vehicleExtra)>);
 std::atomic<bool> g_vehicleInterpActive{false};
@@ -402,8 +393,8 @@ void __fastcall hkOnPostPhysicsUpdateSync(
 
     const float newRpm = self->m_vehiclePhysics->rpm();
 
-    if (!IsFiniteVec3(newChassisPos) || !IsFiniteQuat(newChassisRot) ||
-        !IsFiniteVec3(newBodyPos) || !IsFiniteQuat(newBodyRot) || !std::isfinite(newRpm)) {
+    if (!fb::IsFiniteVec3(newChassisPos) || !fb::IsFiniteQuat(newChassisRot) ||
+        !fb::IsFiniteVec3(newBodyPos) || !fb::IsFiniteQuat(newBodyRot) || !std::isfinite(newRpm)) {
         return;
     }
 
@@ -499,8 +490,8 @@ void __fastcall hkOnFrameInterpolationUpdate(
         const fb::Quat seedBodyRot(seedBodyT);
         const float seedRpm = self->m_vehiclePhysics->rpm();
 
-        if (IsFiniteVec3(seedChassisPos) && IsFiniteQuat(seedChassisRot) &&
-            IsFiniteVec3(seedBodyPos) && IsFiniteQuat(seedBodyRot) && std::isfinite(seedRpm)) {
+        if (fb::IsFiniteVec3(seedChassisPos) && fb::IsFiniteQuat(seedChassisRot) &&
+            fb::IsFiniteVec3(seedBodyPos) && fb::IsFiniteQuat(seedBodyRot) && std::isfinite(seedRpm)) {
             isRep = IsReplicationController(self->m_controller);
             rawBodyTagW = seedBodyT.trans.simdValue.m128_u32[3];
             g_vehicleExtra->WithOrCreateMut(self, [&](VehicleExtraState& extra) {

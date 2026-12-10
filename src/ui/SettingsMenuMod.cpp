@@ -16,12 +16,6 @@
 #include "gameplay/IntroSkipFix.h"
 #include "input/ImpulseTriggerFix.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 #include <winnt.h>
 #pragma warning(push, 0)
@@ -326,9 +320,6 @@ constexpr uint8_t kPrologInputKeyGetDisplayName[16] = {
 // Direct Engine Call Wrappers (SEH-Guarded)
 // ============================================================================
 
-using FnGetStringById          = void(__fastcall*)(const char*, char*, uint32_t);
-using FnLocMgrGetStringVt17    = void(__fastcall*)(void*, const char*, char*, uint32_t);
-using FnSaveSettings           = bool(__fastcall*)(void*);
 using FnNotifyPropChanged      = void(__fastcall*)(void*, uint8_t);
 using FnEntityFireEvent        = void(__fastcall*)(void*, void*, const void*, uint32_t);
 using FnCategoryGetBool        = bool(__fastcall*)(void*, const char*);
@@ -346,6 +337,8 @@ using FnLinkHandleCtor         = void*(__fastcall*)(void*, const void*, const vo
 using FnLinkHandleGet          = void*(__fastcall*)(void*, uint8_t);
 using FnLinkHandleDtor         = void(__fastcall*)(void*);
 using FnGetTypeInfo            = const void*(__fastcall*)(const void*);
+
+ru::seh::FaultSite g_uiMemFault{"SettingsMenuMod::UiMemory"};
 using FnButtonListRefreshList  = void(__fastcall*)(void*, uint32_t, uint32_t);
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
@@ -403,8 +396,8 @@ bool TryReadCapturedKeyboardDikSeh(void* kbWidget, uint32_t& outDik) noexcept {
         const auto base = reinterpret_cast<uintptr_t>(kbWidget);
         void* bus = *reinterpret_cast<void* const*>(base + 0x20ULL);
         const void* data = *reinterpret_cast<const void* const*>(base + 0x28ULL);
-        if (!IsPlausibleAddr(reinterpret_cast<uintptr_t>(bus)) ||
-            !IsPlausibleAddr(reinterpret_cast<uintptr_t>(data))) {
+        if (!IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(bus)) ||
+            !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(data))) {
             return false;
         }
 
@@ -424,15 +417,15 @@ bool TryReadCapturedKeyboardDikSeh(void* kbWidget, uint32_t& outDik) noexcept {
 
         bool captured = false;
         void* listener = fnGet(linkHandleBuf, 0u);
-        if (IsPlausibleAddr(reinterpret_cast<uintptr_t>(listener))) {
+        if (IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(listener))) {
             const void* action = *reinterpret_cast<const void* const*>(
                 reinterpret_cast<uintptr_t>(listener) + 0x40ULL);
-            if (IsPlausibleAddr(reinterpret_cast<uintptr_t>(action))) {
+            if (IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(action))) {
                 const uintptr_t actionVft = *reinterpret_cast<const uintptr_t*>(action);
                 if (mem::IsRangeWithin(actionVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
                     const auto fnGetType = *reinterpret_cast<FnGetTypeInfo const*>(actionVft);
                     const void* typeInfo = fnGetType ? fnGetType(action) : nullptr;
-                    if (IsPlausibleAddr(reinterpret_cast<uintptr_t>(typeInfo))) {
+                    if (IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(typeInfo))) {
                         const uint16_t typeId = *reinterpret_cast<const uint16_t*>(
                             reinterpret_cast<uintptr_t>(typeInfo) + 0x28ULL);
                         const uint16_t minId = *reinterpret_cast<const uint16_t*>(kAddrKeyboardActionTypeIdMin);
@@ -449,7 +442,7 @@ bool TryReadCapturedKeyboardDikSeh(void* kbWidget, uint32_t& outDik) noexcept {
 
         fnDtor(linkHandleBuf);
         return captured;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
         outDik = 0u;
         return false;
     }
@@ -462,12 +455,12 @@ void RefreshKeyboardButtonListSeh(void* kbWidget, uint32_t totalRows, uint32_t s
     __try {
         const auto base = reinterpret_cast<uintptr_t>(kbWidget);
         void* buttonList = *reinterpret_cast<void* const*>(base + 0x2E8ULL);
-        if (!IsPlausibleAddr(reinterpret_cast<uintptr_t>(buttonList))) {
+        if (!IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(buttonList))) {
             return;
         }
         const auto fnRefresh = reinterpret_cast<FnButtonListRefreshList>(kAddrButtonListRefreshList);
         fnRefresh(buttonList, totalRows, selectedIndex);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
     }
 }
 
@@ -478,7 +471,7 @@ void* CallInputKeyGetDisplayNameSeh(void* outEastlStr, uint32_t dikCode) noexcep
     __try {
         const auto fn = reinterpret_cast<FnInputKeyGetDisplayName>(kAddrInputKeyGetDisplayName);
         return fn(outEastlStr, dikCode);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
         return nullptr;
     }
 }
@@ -495,7 +488,7 @@ void* InitEmptyEastlStringSeh(void* outEastlStr) noexcept {
         q[1] = emptyAddr; // mpEnd
         q[2] = emptyAddr; // mpCap (mpCap - mpBegin == 0 <= 1 -> dtor skips heap free)
         q[3] = 0;         // allocator
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
     }
     return outEastlStr;
 }
@@ -519,7 +512,7 @@ int64_t ReadKeyboardVanillaRowCountSeh(const void* kbWidget) noexcept {
 
 void* GetProfileOptionsCategoryPtr(int categoryIndex) noexcept {
     uintptr_t mgr = 0;
-    if (!SafeReadPtr(kAddrProfileOptionsMgrGlobal, mgr) || !IsPlausibleAddr(mgr)) {
+    if (!SafeReadPtr(kAddrProfileOptionsMgrGlobal, mgr) || !IsPlausibleUserPtr(mgr)) {
         return nullptr;
     }
     return reinterpret_cast<void*>(mgr + 0x10ULL + static_cast<uintptr_t>(categoryIndex) * 0x60ULL);
@@ -533,7 +526,7 @@ void* FindProfileOptionDataSeh(int categoryIndex, const char* uniqueId) noexcept
     __try {
         const auto fn = reinterpret_cast<FnCategoryFindOptionData>(kAddrCategoryFindOptionData);
         return fn(cat, uniqueId);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
         return nullptr;
     }
 }
@@ -546,7 +539,7 @@ int32_t GetProfileEnumIndexSeh(int categoryIndex, const char* uniqueId, int32_t 
     __try {
         const auto fn = reinterpret_cast<FnCategoryGetEnumIndex>(kAddrCategoryGetEnumIndex);
         return fn(cat, uniqueId);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
         return fallback;
     }
 }
@@ -559,7 +552,7 @@ void SetProfileEnumIndexSeh(int categoryIndex, const char* uniqueId, int32_t ind
     __try {
         const auto fn = reinterpret_cast<FnCategorySetEnumIndex>(kAddrCategorySetEnumIndex);
         fn(cat, uniqueId, index);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
         return;
     }
 }
@@ -573,7 +566,7 @@ bool GetResolutionModeCountSeh(uint32_t& outCount) noexcept {
         fn(&modeList, &count);
         outCount = count;
         return modeList != nullptr || count > 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
         outCount = 0;
         return false;
     }
@@ -587,7 +580,7 @@ bool GetRenderProfileBoolSeh(const char* uniqueId, bool fallback) noexcept {
     __try {
         const auto fn = reinterpret_cast<FnCategoryGetBool>(kAddrCategoryGetBool);
         return fn(cat, uniqueId);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
         return fallback;
     }
 }
@@ -600,7 +593,7 @@ void SetProfileFloatSeh(int categoryIndex, const char* uniqueId, float value) no
     __try {
         const auto fn = reinterpret_cast<FnCategorySetFloat>(kAddrCategorySetFloat);
         fn(cat, uniqueId, value);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
         return;
     }
 }
@@ -679,10 +672,10 @@ float ResolveSpeakerCountFloatForMode(AudioSpeakersMode mode) noexcept {
 void ApplyMasterVolumeLiveSeh(int volPercent) noexcept {
     const float norm = static_cast<float>(std::clamp(volPercent, 0, 100)) / 100.0f;
     uintptr_t audioSettings = 0;
-    if (SafeReadPtr(kAddrAudioSettingsGlobal, audioSettings) && IsPlausibleAddr(audioSettings)) {
+    if (SafeReadPtr(kAddrAudioSettingsGlobal, audioSettings) && IsPlausibleUserPtr(audioSettings)) {
         __try {
             *reinterpret_cast<float*>(audioSettings + 0x6C) = norm;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
         }
     }
     SetProfileFloatSeh(0, "Volume", norm);
@@ -692,7 +685,7 @@ void ApplyAudioSpeakersLiveSeh(AudioSpeakersMode mode) noexcept {
     const float speakerCountFloat = ResolveSpeakerCountFloatForMode(mode);
     uintptr_t soundSys = 0;
     uint8_t ready = 0;
-    if (!SafeReadPtr(kAddrSoundSystemGlobal, soundSys) || !IsPlausibleAddr(soundSys) ||
+    if (!SafeReadPtr(kAddrSoundSystemGlobal, soundSys) || !IsPlausibleUserPtr(soundSys) ||
         !SafeReadU8(kAddrSoundMasterPatchReady, ready) || ready == 0) {
         return;
     }
@@ -705,7 +698,7 @@ void ApplyAudioSpeakersLiveSeh(AudioSpeakersMode mode) noexcept {
         const auto getPatchFn = *reinterpret_cast<FnSoundGetMasterPatch const*>(sysVft + 0x18);
         void* patch = getPatchFn ? getPatchFn(reinterpret_cast<void*>(soundSys)) : nullptr;
         const auto patchAddr = reinterpret_cast<uintptr_t>(patch);
-        if (!IsPlausibleAddr(patchAddr)) {
+        if (!IsPlausibleUserPtr(patchAddr)) {
             return;
         }
         const uintptr_t patchVft = *reinterpret_cast<const uintptr_t*>(patchAddr);
@@ -716,7 +709,7 @@ void ApplyAudioSpeakersLiveSeh(AudioSpeakersMode mode) noexcept {
         if (setParamFn) {
             setParamFn(patch, kParam_MasterPatchSpeakerCount, speakerCountFloat);
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
         return;
     }
 }
@@ -730,7 +723,7 @@ void SetRenderProfileBoolSeh(const char* uniqueId, bool enabled) noexcept {
     __try {
         const auto fn = reinterpret_cast<FnCategorySetBool>(kAddrCategorySetBool);
         fn(cat, uniqueId, enabled ? uint8_t{1} : uint8_t{0});
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
         return;
     }
 }
@@ -739,19 +732,19 @@ void SetRenderProfileBoolSeh(const char* uniqueId, bool enabled) noexcept {
 void WritePropertyWriterFloatSeh(uintptr_t propWriterFieldAddr, float value) noexcept {
     __try {
         const uintptr_t pw = *reinterpret_cast<const uintptr_t*>(propWriterFieldAddr);
-        if (!IsPlausibleAddr(pw)) {
+        if (!IsPlausibleUserPtr(pw)) {
             return;
         }
         const uintptr_t hdr = *reinterpret_cast<const uintptr_t*>(pw);
         const uintptr_t storage = hdr & ~uintptr_t{3};
-        if (!IsPlausibleAddr(storage)) {
+        if (!IsPlausibleUserPtr(storage)) {
             return;
         }
         *reinterpret_cast<uintptr_t*>(pw) = hdr | uintptr_t{3};
         *reinterpret_cast<float*>(storage) = value;
         const auto notifyFn = reinterpret_cast<FnNotifyPropChanged>(kAddrNotifyPropertyChanged);
         notifyFn(reinterpret_cast<void*>(pw), static_cast<uint8_t>((~hdr) & uintptr_t{1}));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
         return;
     }
 }
@@ -769,7 +762,7 @@ void FireEntityEventOnSelfSeh(void* entity, uint32_t eventId) noexcept {
         }
         const auto fireFn = reinterpret_cast<FnEntityFireEvent>(kAddrEntityFireEvent);
         fireFn(entity, bus, data, eventId);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
         return;
     }
 }
@@ -957,7 +950,7 @@ bool TryFindCustomSelectorKindSeh(const void* ifaceEntity, CustomSelectorKind& o
         return false;
     }
     uintptr_t dataPtr = 0;
-    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(ifaceEntity) + 0x28, dataPtr) || !IsPlausibleAddr(dataPtr)) {
+    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(ifaceEntity) + 0x28, dataPtr) || !IsPlausibleUserPtr(dataPtr)) {
         return false;
     }
     AcquireSRWLockShared(&g_uiLock);
@@ -1058,7 +1051,7 @@ bool TryEvalProfileEnumBoundsSeh(const void* ifaceEntity, bool& outCanPrev, bool
         return false;
     }
     uintptr_t ifaceData = 0;
-    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(ifaceEntity) + 0x28, ifaceData) || !IsPlausibleAddr(ifaceData)) {
+    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(ifaceEntity) + 0x28, ifaceData) || !IsPlausibleUserPtr(ifaceData)) {
         return false;
     }
 
@@ -1106,7 +1099,7 @@ bool IsScreenResSelectorIfaceSeh(const void* ifaceEntity) noexcept {
         return false;
     }
     uintptr_t ifaceData = 0;
-    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(ifaceEntity) + 0x28, ifaceData) || !IsPlausibleAddr(ifaceData)) {
+    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(ifaceEntity) + 0x28, ifaceData) || !IsPlausibleUserPtr(ifaceData)) {
         return false;
     }
     if (reinterpret_cast<const void*>(ifaceData) == g_screenResIfaceData.load(std::memory_order_acquire)) {
@@ -1127,7 +1120,7 @@ bool TryEvalResolutionBoundsSeh(const void* ifaceEntity, bool& outCanPrev, bool&
     uintptr_t resVft = 0;
     int32_t curIdx = 0;
     uint32_t modeCount = 0;
-    if (!IsPlausibleAddr(resAddr) ||
+    if (!IsPlausibleUserPtr(resAddr) ||
         !SafeReadPtr(resAddr, resVft) || resVft != kVtableProfileOptionEntityRes ||
         !SafeReadI32(resAddr + 0x44, curIdx) ||
         !GetResolutionModeCountSeh(modeCount)) {
@@ -1151,8 +1144,8 @@ bool IsCustomResScaleSliderWidgetSeh(const void* sliderWidget, uintptr_t* outIfa
     uintptr_t ifaceAddr = 0;
     uintptr_t ifaceData = 0;
     if (!SafeReadPtr(wAddr, vft) || vft != kVtableSliderWidget ||
-        !SafeReadPtr(wAddr + 0x1D8, ifaceAddr) || !IsPlausibleAddr(ifaceAddr) ||
-        !SafeReadPtr(ifaceAddr + 0x28, ifaceData) || !IsPlausibleAddr(ifaceData)) {
+        !SafeReadPtr(wAddr + 0x1D8, ifaceAddr) || !IsPlausibleUserPtr(ifaceAddr) ||
+        !SafeReadPtr(ifaceAddr + 0x28, ifaceData) || !IsPlausibleUserPtr(ifaceData)) {
         return false;
     }
     const void* cachedIfaceData = g_resScaleIfaceData.load(std::memory_order_acquire);
@@ -1201,8 +1194,8 @@ bool IsCustomMasterVolSliderWidgetSeh(const void* sliderWidget, uintptr_t* outIf
     uintptr_t ifaceAddr = 0;
     uintptr_t ifaceData = 0;
     if (!SafeReadPtr(wAddr, vft) || vft != kVtableSliderWidget ||
-        !SafeReadPtr(wAddr + 0x1D8, ifaceAddr) || !IsPlausibleAddr(ifaceAddr) ||
-        !SafeReadPtr(ifaceAddr + 0x28, ifaceData) || !IsPlausibleAddr(ifaceData)) {
+        !SafeReadPtr(wAddr + 0x1D8, ifaceAddr) || !IsPlausibleUserPtr(ifaceAddr) ||
+        !SafeReadPtr(ifaceAddr + 0x28, ifaceData) || !IsPlausibleUserPtr(ifaceData)) {
         return false;
     }
     const void* cachedIfaceData = g_masterVolIfaceData.load(std::memory_order_acquire);
@@ -1252,8 +1245,8 @@ bool IsCustomStickDeadzoneSliderWidgetSeh(const void* sliderWidget, uintptr_t* o
     uintptr_t ifaceAddr = 0;
     uintptr_t ifaceData = 0;
     if (!SafeReadPtr(wAddr, vft) || vft != kVtableSliderWidget ||
-        !SafeReadPtr(wAddr + 0x1D8, ifaceAddr) || !IsPlausibleAddr(ifaceAddr) ||
-        !SafeReadPtr(ifaceAddr + 0x28, ifaceData) || !IsPlausibleAddr(ifaceData)) {
+        !SafeReadPtr(wAddr + 0x1D8, ifaceAddr) || !IsPlausibleUserPtr(ifaceAddr) ||
+        !SafeReadPtr(ifaceAddr + 0x28, ifaceData) || !IsPlausibleUserPtr(ifaceData)) {
         return false;
     }
     const void* cachedIfaceData = g_stickDeadzoneIfaceData.load(std::memory_order_acquire);
@@ -1357,7 +1350,7 @@ void InvokeSelectorArrowsRefreshSeh(void* widget) noexcept {
     __try {
         const auto syncArrowsFn = reinterpret_cast<FnWidgetAction>(kAddrSelectorRefreshArrows);
         syncArrowsFn(widget);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
         return;
     }
 }
@@ -1369,7 +1362,7 @@ void InvokeProfileEntitySyncSeh(void* entity, uintptr_t syncFnAddr) noexcept {
     __try {
         const auto fn = reinterpret_cast<FnWidgetAction>(syncFnAddr);
         fn(entity);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
         return;
     }
 }
@@ -1380,7 +1373,7 @@ void InvokeSelectorWidgetRefreshSeh(void* widget) noexcept {
         const auto syncArrowsFn = reinterpret_cast<FnWidgetAction>(kAddrSelectorRefreshArrows);
         syncTextFn(widget);
         syncArrowsFn(widget);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
         return;
     }
 }
@@ -1400,7 +1393,7 @@ void RefreshTrackedSelectorWidgetSeh(CustomSelectorKind kind) noexcept {
         uintptr_t ifaceAddr = 0;
         const auto wAddr = reinterpret_cast<uintptr_t>(widget);
         if (!SafeReadPtr(wAddr, vft) || vft != kVtableSelectorWidget ||
-            !SafeReadPtr(wAddr + 0x1C8, ifaceAddr) || !IsPlausibleAddr(ifaceAddr)) {
+            !SafeReadPtr(wAddr + 0x1C8, ifaceAddr) || !IsPlausibleUserPtr(ifaceAddr)) {
             continue;
         }
         CustomSelectorKind liveKind{};
@@ -1512,10 +1505,10 @@ void ApplyGraphicsPreset(int presetIdx) noexcept {
         uintptr_t entData = 0;
         uintptr_t optAddr = 0;
         int32_t cat = -1;
-        if (IsPlausibleAddr(entAddr) &&
+        if (IsPlausibleUserPtr(entAddr) &&
             SafeReadPtr(entAddr, vft) && vft == kVtableProfileOptionEntityEnum &&
-            SafeReadPtr(entAddr + 0x28, entData) && IsPlausibleAddr(entData) &&
-            SafeReadPtr(entData + 0x18, optAddr) && IsPlausibleAddr(optAddr) &&
+            SafeReadPtr(entAddr + 0x28, entData) && IsPlausibleUserPtr(entData) &&
+            SafeReadPtr(entData + 0x18, optAddr) && IsPlausibleUserPtr(optAddr) &&
             SafeReadI32(optAddr + 0x20, cat) && cat == 1) {
             InvokeProfileEntitySyncSeh(ent, kAddrProfileOptionEnumSyncOut);
         }
@@ -1527,10 +1520,10 @@ void ApplyGraphicsPreset(int presetIdx) noexcept {
         uintptr_t optAddr = 0;
         int32_t cat = -1;
         const char* uid = nullptr;
-        if (IsPlausibleAddr(entAddr) &&
+        if (IsPlausibleUserPtr(entAddr) &&
             SafeReadPtr(entAddr, vft) && vft == kVtableProfileOptionEntityBool &&
-            SafeReadPtr(entAddr + 0x28, entData) && IsPlausibleAddr(entData) &&
-            SafeReadPtr(entData + 0x18, optAddr) && IsPlausibleAddr(optAddr) &&
+            SafeReadPtr(entAddr + 0x28, entData) && IsPlausibleUserPtr(entData) &&
+            SafeReadPtr(entData + 0x18, optAddr) && IsPlausibleUserPtr(optAddr) &&
             SafeReadI32(optAddr + 0x20, cat) && cat == 1 &&
             SafeReadCStr(optAddr + 0x18, uid) && uid &&
             (std::strcmp(uid, "HeadlightShadowsEnabled") == 0 || std::strcmp(uid, "MotionBlurEnabled") == 0)) {
@@ -1558,7 +1551,7 @@ void RefreshTrackedScreenResArrowsSeh() noexcept {
         uintptr_t ifaceAddr = 0;
         const auto wAddr = reinterpret_cast<uintptr_t>(widget);
         if (!SafeReadPtr(wAddr, vft) || vft != kVtableSelectorWidget ||
-            !SafeReadPtr(wAddr + 0x1C8, ifaceAddr) || !IsPlausibleAddr(ifaceAddr)) {
+            !SafeReadPtr(wAddr + 0x1C8, ifaceAddr) || !IsPlausibleUserPtr(ifaceAddr)) {
             continue;
         }
         if (IsScreenResSelectorIfaceSeh(reinterpret_cast<const void*>(ifaceAddr))) {
@@ -2050,7 +2043,7 @@ void __fastcall Hooked_SelectorIfaceOnPropChanged(void* self, const uint32_t* pr
     }
     uintptr_t weakToken = 0;
     uintptr_t rawTarget = 0;
-    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x80, weakToken) || !IsPlausibleAddr(weakToken) ||
+    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x80, weakToken) || !IsPlausibleUserPtr(weakToken) ||
         !SafeReadPtr(weakToken, rawTarget) || rawTarget <= 8ULL) {
         return;
     }
@@ -2072,8 +2065,8 @@ void __fastcall Hooked_ProfileOptionBoolSyncOutput(void* self) {
     uintptr_t optPtr = 0;
     int32_t cat = -1;
     const char* uid = nullptr;
-    if (SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x28, selfData) && IsPlausibleAddr(selfData) &&
-        SafeReadPtr(selfData + 0x18, optPtr) && IsPlausibleAddr(optPtr) &&
+    if (SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x28, selfData) && IsPlausibleUserPtr(selfData) &&
+        SafeReadPtr(selfData + 0x18, optPtr) && IsPlausibleUserPtr(optPtr) &&
         SafeReadI32(optPtr + 0x20, cat) && cat == 1 &&
         SafeReadCStr(optPtr + 0x18, uid) && uid &&
         (std::strcmp(uid, "HeadlightShadowsEnabled") == 0 || std::strcmp(uid, "MotionBlurEnabled") == 0)) {
@@ -2109,8 +2102,8 @@ void __fastcall Hooked_ProfileOptionEnumSyncOutput(void* self) {
         uintptr_t optPtr = 0;
         int32_t cat = -1;
         const char* uid = nullptr;
-        if (SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x28, selfData) && IsPlausibleAddr(selfData) &&
-            SafeReadPtr(selfData + 0x18, optPtr) && IsPlausibleAddr(optPtr) &&
+        if (SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x28, selfData) && IsPlausibleUserPtr(selfData) &&
+            SafeReadPtr(selfData + 0x18, optPtr) && IsPlausibleUserPtr(optPtr) &&
             SafeReadI32(optPtr + 0x20, cat) &&
             SafeReadCStr(optPtr + 0x18, uid) && uid) {
             if (cat == 1 && std::strcmp(uid, "AmbientOcclusion") == 0) {
@@ -2136,8 +2129,8 @@ void __fastcall Hooked_ProfileOptionEnumSyncOutput(void* self) {
     uintptr_t selfData = 0;
     uintptr_t optPtr = 0;
     int32_t cat = -1;
-    if (SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x28, selfData) && IsPlausibleAddr(selfData) &&
-        SafeReadPtr(selfData + 0x18, optPtr) && IsPlausibleAddr(optPtr) &&
+    if (SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x28, selfData) && IsPlausibleUserPtr(selfData) &&
+        SafeReadPtr(selfData + 0x18, optPtr) && IsPlausibleUserPtr(optPtr) &&
         SafeReadI32(optPtr + 0x20, cat) && cat == 1) {
         AcquireSRWLockExclusive(&g_uiLock);
         RegisterEntitySlotLocked(g_activeRenderEnumEntities, self, kVtableProfileOptionEntityEnum);
@@ -2156,7 +2149,7 @@ void __fastcall Hooked_SelectorWidgetOnInit(void* widget) {
         return;
     }
     uintptr_t ifaceAddr = 0;
-    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(widget) + 0x1C8, ifaceAddr) || !IsPlausibleAddr(ifaceAddr)) {
+    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(widget) + 0x1C8, ifaceAddr) || !IsPlausibleUserPtr(ifaceAddr)) {
         return;
     }
     if (IsScreenResSelectorIfaceSeh(reinterpret_cast<const void*>(ifaceAddr))) {
@@ -2248,7 +2241,7 @@ bool __fastcall Hooked_SliderWidgetOnInput(void* widget, int action) {
     int32_t incAction    = 3;
     int32_t decAction    = 2;
     const auto wAddr = reinterpret_cast<uintptr_t>(widget);
-    if (SafeReadPtr(wAddr + 0x28, widgetData) && IsPlausibleAddr(widgetData)) {
+    if (SafeReadPtr(wAddr + 0x28, widgetData) && IsPlausibleUserPtr(widgetData)) {
         (void)SafeReadI32(widgetData + 0xC0, incAction);
         (void)SafeReadI32(widgetData + 0xC4, decAction);
     }
@@ -2327,7 +2320,7 @@ bool __fastcall Hooked_SliderWidgetOnInput(void* widget, int action) {
         ReleaseSRWLockExclusive(&g_uiLock);
 
         SyncResScaleSliderWidgetVisuals(widget, newScale);
-        if (IsPlausibleAddr(ifaceAddr) && firedEventId != 0) {
+        if (IsPlausibleUserPtr(ifaceAddr) && firedEventId != 0) {
             FireEntityEventOnSelfSeh(reinterpret_cast<void*>(ifaceAddr), firedEventId);
         }
     }
@@ -2398,7 +2391,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
     bool isAudioAnchor =
         (auAnchorData != nullptr && reinterpret_cast<const void*>(selfData) == auAnchorData) ||
         (auAnchorOpt != nullptr && optPtr != 0 && reinterpret_cast<const void*>(optPtr) == auAnchorOpt);
-    if (!isAudioAnchor && IsPlausibleAddr(optPtr)) {
+    if (!isAudioAnchor && IsPlausibleUserPtr(optPtr)) {
         int32_t cat = -1;
         const char* uid = nullptr;
         if (SafeReadI32(optPtr + 0x20, cat) && cat == 0 &&
@@ -2434,7 +2427,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
 
     // Track HeadlightShadowsEnabled & MotionBlurEnabled bool changes so Graphics Preset stays live-synced
     bool isRenderPresetBool = false;
-    if (IsPlausibleAddr(optPtr)) {
+    if (IsPlausibleUserPtr(optPtr)) {
         int32_t cat = -1;
         const char* uid = nullptr;
         if (SafeReadI32(optPtr + 0x20, cat) && cat == 1 &&
@@ -2453,7 +2446,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
     bool isDisplayAnchor =
         (dispAnchorData != nullptr && reinterpret_cast<const void*>(selfData) == dispAnchorData) ||
         (dispAnchorOpt != nullptr && optPtr != 0 && reinterpret_cast<const void*>(optPtr) == dispAnchorOpt);
-    if (!isDisplayAnchor && IsPlausibleAddr(optPtr)) {
+    if (!isDisplayAnchor && IsPlausibleUserPtr(optPtr)) {
         int32_t cat = -1;
         const char* uid = nullptr;
         if (SafeReadI32(optPtr + 0x20, cat) && cat == 1 &&
@@ -2543,7 +2536,7 @@ void __fastcall Hooked_RaceTextFieldDraw(
                         SyncXbox360L3VisualAlpha();
                         (void)ru::seh::SafeWriteU8(subAddr + 0x90ULL, uint8_t{1}); // m_textDirty -> syncText
                         (void)ru::seh::SafeWriteU8(subAddr + 0x91ULL, uint8_t{1}); // m_colorDirty -> setColor
-                        if (IsPlausibleAddr(drawItem)) {
+                        if (IsPlausibleUserPtr(drawItem)) {
                             WriteFieldSafe<float>(drawItem + 0x5CULL, l3Active ? 1.0f : 0.0f);
                         }
                     }
@@ -2797,7 +2790,7 @@ size_t TryInstallKeyboardVirtualRowHooksAtomic() {
 }
 
 bool WriteXbox360L3AlphaIfValidSeh(uintptr_t l3Addr, float alpha) noexcept {
-    if (!IsPlausibleAddr(l3Addr)) {
+    if (!IsPlausibleUserPtr(l3Addr)) {
         return false;
     }
     __try {
@@ -2806,13 +2799,13 @@ bool WriteXbox360L3AlphaIfValidSeh(uintptr_t l3Addr, float alpha) noexcept {
             return false;
         }
         const char* instName = *reinterpret_cast<const char* const*>(l3Addr + 0x18ULL);
-        if (!IsPlausibleAddr(reinterpret_cast<uintptr_t>(instName)) ||
+        if (!IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(instName)) ||
             instName[0] != 'L' || instName[1] != '3' || instName[2] != '\0') {
             return false;
         }
         *reinterpret_cast<float*>(l3Addr + 0x60ULL) = alpha;
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
         return false;
     }
 }

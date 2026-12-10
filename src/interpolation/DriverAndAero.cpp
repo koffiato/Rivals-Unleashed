@@ -554,13 +554,4 @@ void SetActiveAeroPhotoModeOverrides(void* const* animComponents, size_t count) 
     }
 }
 
-void SetActiveAeroPhotoModeOverride(void* animComponent, bool active) noexcept {
-    if (!active || animComponent == nullptr) {
-        SetActiveAeroPhotoModeOverrides(nullptr, 0);
-        return;
-    }
-    void* single[1] = {animComponent};
-    SetActiveAeroPhotoModeOverrides(single, 1);
-}
-
 } // namespace ru::interp

@@ -12,9 +12,6 @@ void InstallDiscordRichPresence(bool enabled, const char* clientIdOverride = nul
 // clears Discord activity and stops the IPC worker when disabled).
 void SetDiscordRichPresenceEnabled(bool enabled) noexcept;
 
-// Returns whether Discord Rich Presence IPC output is currently enabled.
-bool IsDiscordRichPresenceEnabled() noexcept;
-
 // Drains active hook calls, unhooks, and stops the Discord IPC client cleanly.
 void ShutdownDiscordRichPresence(bool inDllMain = false) noexcept;
 

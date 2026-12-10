@@ -7,6 +7,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 #include "core/SideTable.h"
 #include "frostbite/Types.h"
 
@@ -72,15 +73,11 @@ struct alignas(16) CinebotInterpState {
 ru::NoDestruct<ru::SideTable<CinebotCameraNative, CinebotInterpState>> s_cameraStates{};
 static_assert(std::is_trivially_destructible_v<decltype(s_cameraStates)>);
 
-using CtorFn = CinebotCameraNative*(__fastcall*)(CinebotCameraNative*, fb::Camera::CreationInfo&, const CinebotCameraData&);
 using DtorFn = void*(__fastcall*)(CinebotCameraNative*, uintptr_t);
 using CameraOnEventFn = void(__fastcall*)(CinebotCameraNative*, const void*);
-using PostFrameUpdateFn = void(__fastcall*)(CinebotCameraNative*, const fb::CameraUpdateInfo&);
 using CameraActivateFn = void(__fastcall*)(CinebotCameraNative*);
 using CameraDeactivateFn = void(__fastcall*)(CinebotCameraNative*);
-using CommitShotFn = void(__fastcall*)(CinebotCameraNative*, const fb::CinebotCameraShot&);
 using StateLogicOnEventFn = void(__fastcall*)(void*, const void*);
-using ClientCameraViewPostFrameUpdateFn = void(__fastcall*)(void* view, float simDt, float filteredDt, float interpFactor, int realm);
 using RenderViewSetNearPlaneFn = void(__fastcall*)(void* renderView, float nearPlane);
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
@@ -94,14 +91,6 @@ ru::NoDestruct<SafetyHookInline> g_commitShotHook{};
 ru::NoDestruct<SafetyHookInline> g_stateLogicOnEventHook{};
 ru::NoDestruct<SafetyHookInline> g_clientCameraViewPostFrameHook{};
 
-inline bool IsFiniteVec3(const fb::Vec3& v) noexcept {
-    return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
-}
-
-inline bool IsFiniteLinearTransform(const fb::LinearTransform& t) noexcept {
-    return IsFiniteVec3(t.left) && IsFiniteVec3(t.up) && IsFiniteVec3(t.forward) && IsFiniteVec3(t.trans);
-}
-
 // Photo Mode camera override & RenderView near-plane state (zero TLS / SRWLOCK + atomics only)
 std::atomic<PhotoModeCameraCallback> g_photoModeCallback{nullptr};
 std::atomic<uint64_t>                g_photoModeExitGen{0};
@@ -109,6 +98,8 @@ std::atomic<float>                   g_activePhotoModeNearPlane{0.0f};
 std::atomic<bool>                    g_renderViewSetNearPlaneVerified{false};
 std::atomic<int64_t>                 g_pmLastFrameQpc{0};
 std::atomic<int64_t>                 g_qpcFreq{0};
+
+ru::seh::FaultSite                   g_memFault{"CameraInterpolation::MemoryAccess"};
 
 SRWLOCK             g_gameplayPoseLock = SRWLOCK_INIT;
 fb::LinearTransform g_lastGameplayTransform(fb::LinearTransform::Identity);
@@ -168,10 +159,6 @@ constexpr uintptr_t kVtableCinebotCameraEntity      = 0x1413E92E0ULL;
 constexpr uintptr_t kVtableCinebotCameraProxyEntity = 0x1413E93F0ULL;
 constexpr uintptr_t kCinebotActiveModeStride        = 0x38ULL;
 
-constexpr bool IsPlausiblePtr(uintptr_t addr) noexcept {
-    return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
-}
-
 inline fb::Vec3 LerpVec3(const fb::Vec3& a, const fb::Vec3& b, float t) noexcept {
     return fb::Vec3(
         a.x + (b.x - a.x) * t,
@@ -194,13 +181,13 @@ inline void MarkCameraDiscontinuity(CinebotInterpState& st) noexcept {
 
 bool TryReadEntityEventIdSeh(const void* entityEvent, uint32_t& outEventId) noexcept {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(entityEvent);
-    if (!IsPlausiblePtr(addr)) {
+    if (!ru::seh::IsPlausibleUserPtr(addr)) {
         return false;
     }
     __try {
         outEventId = *reinterpret_cast<const uint32_t*>(addr + 0x08ULL);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         return false;
     }
 }
@@ -210,18 +197,18 @@ bool ReadCinebotCutInfoSeh(
     const void*& outTailTrans,
     bool& outIsTransitioning) noexcept {
     const uintptr_t camAddr = reinterpret_cast<uintptr_t>(self);
-    if (!IsPlausiblePtr(camAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(camAddr)) {
         return false;
     }
     __try {
         const uintptr_t sentinel = camAddr + 0x460ULL;
         const uintptr_t tailNode = *reinterpret_cast<const uintptr_t*>(camAddr + 0x468ULL);
-        outTailTrans = (IsPlausiblePtr(tailNode) && tailNode != sentinel)
+        outTailTrans = (ru::seh::IsPlausibleUserPtr(tailNode) && tailNode != sentinel)
                            ? *reinterpret_cast<const void* const*>(tailNode + 0x10ULL)
                            : nullptr;
         outIsTransitioning = (*reinterpret_cast<const uint8_t*>(camAddr + 0x650ULL) != 0);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         outTailTrans = nullptr;
         outIsTransitioning = false;
         return false;
@@ -280,13 +267,13 @@ void* ResolveCinebotStateTargetInner(void* entityBus, const void* entityData) no
 void* ResolveCinebotStateTargetSeh(void* entityBus, const void* entityData) noexcept {
     __try {
         return ResolveCinebotStateTargetInner(entityBus, entityData);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         return nullptr;
     }
 }
 
 bool IsHandleTopActiveOnTargetSeh(uintptr_t targetAddr, uint32_t stateHandleId) noexcept {
-    if (!IsPlausiblePtr(targetAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(targetAddr)) {
         return false;
     }
     __try {
@@ -305,14 +292,14 @@ bool IsHandleTopActiveOnTargetSeh(uintptr_t targetAddr, uint32_t stateHandleId) 
             }
             const uint32_t bucketCount = *reinterpret_cast<const uint32_t*>(targetAddr + 0x50ULL);
             const uintptr_t bucketsAddr = *reinterpret_cast<const uintptr_t*>(targetAddr + 0x48ULL);
-            if (bucketCount == 0 || bucketCount > 0x10000U || !IsPlausiblePtr(bucketsAddr)) {
+            if (bucketCount == 0 || bucketCount > 0x10000U || !ru::seh::IsPlausibleUserPtr(bucketsAddr)) {
                 return false;
             }
 
             const uint32_t bucketIdx = stateHandleId % bucketCount;
             uintptr_t node = *reinterpret_cast<const uintptr_t*>(bucketsAddr + static_cast<uintptr_t>(bucketIdx) * 8ULL);
             bool found = false;
-            for (uint32_t step = 0; step < 256U && IsPlausiblePtr(node); ++step) {
+            for (uint32_t step = 0; step < 256U && ru::seh::IsPlausibleUserPtr(node); ++step) {
                 if (*reinterpret_cast<const uint32_t*>(node) == stateHandleId) {
                     camHandleId = *reinterpret_cast<const uint32_t*>(node + 0x08ULL);
                     found = true;
@@ -325,15 +312,15 @@ bool IsHandleTopActiveOnTargetSeh(uintptr_t targetAddr, uint32_t stateHandleId) 
             }
 
             const uintptr_t weakSlot = *reinterpret_cast<const uintptr_t*>(targetAddr + 0x38ULL);
-            if (!IsPlausiblePtr(weakSlot)) {
+            if (!ru::seh::IsPlausibleUserPtr(weakSlot)) {
                 return false;
             }
             const uintptr_t weakToken = *reinterpret_cast<const uintptr_t*>(weakSlot);
-            if (!IsPlausiblePtr(weakToken) || weakToken < 8ULL) {
+            if (!ru::seh::IsPlausibleUserPtr(weakToken) || weakToken < 8ULL) {
                 return false;
             }
             const uintptr_t camEntityAddr = weakToken - 8ULL;
-            if (!IsPlausiblePtr(camEntityAddr) ||
+            if (!ru::seh::IsPlausibleUserPtr(camEntityAddr) ||
                 *reinterpret_cast<const uintptr_t*>(camEntityAddr) != kVtableCinebotCameraEntity) {
                 return false;
             }
@@ -342,7 +329,7 @@ bool IsHandleTopActiveOnTargetSeh(uintptr_t targetAddr, uint32_t stateHandleId) 
             return false;
         }
 
-        if (!IsPlausiblePtr(camAddr)) {
+        if (!ru::seh::IsPlausibleUserPtr(camAddr)) {
             return false;
         }
 
@@ -350,14 +337,14 @@ bool IsHandleTopActiveOnTargetSeh(uintptr_t targetAddr, uint32_t stateHandleId) 
         // *(uint32_t*)(m_activeModesEnd - 0x38) == camHandleId.
         const uintptr_t activeBegin = *reinterpret_cast<const uintptr_t*>(camAddr + 0x108ULL);
         const uintptr_t activeEnd   = *reinterpret_cast<const uintptr_t*>(camAddr + 0x110ULL);
-        if (!IsPlausiblePtr(activeBegin) || !IsPlausiblePtr(activeEnd) ||
+        if (!ru::seh::IsPlausibleUserPtr(activeBegin) || !ru::seh::IsPlausibleUserPtr(activeEnd) ||
             activeEnd < activeBegin + kCinebotActiveModeStride) {
             return false;
         }
 
         const uint32_t topCamHandleId = *reinterpret_cast<const uint32_t*>(activeEnd - kCinebotActiveModeStride);
         return topCamHandleId == camHandleId;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         return false;
     }
 }
@@ -365,7 +352,7 @@ bool IsHandleTopActiveOnTargetSeh(uintptr_t targetAddr, uint32_t stateHandleId) 
 bool ShouldSuppressRedundantCinebotStateStartSeh(const void* stateEntity, const void* entityEvent) noexcept {
     const uintptr_t selfAddr  = reinterpret_cast<uintptr_t>(stateEntity);
     const uintptr_t eventAddr = reinterpret_cast<uintptr_t>(entityEvent);
-    if (!IsPlausiblePtr(selfAddr) || !IsPlausiblePtr(eventAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(selfAddr) || !ru::seh::IsPlausibleUserPtr(eventAddr)) {
         return false;
     }
 
@@ -384,12 +371,12 @@ bool ShouldSuppressRedundantCinebotStateStartSeh(const void* stateEntity, const 
         entityBus     = *reinterpret_cast<void* const*>(selfAddr + 0x20ULL);
         entityData    = *reinterpret_cast<const void* const*>(selfAddr + 0x28ULL);
         stateHandleId = *reinterpret_cast<const uint32_t*>(selfAddr + 0x34ULL);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         return false;
     }
 
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(entityBus)) ||
-        !IsPlausiblePtr(reinterpret_cast<uintptr_t>(entityData))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(entityBus)) ||
+        !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(entityData))) {
         return false;
     }
 
@@ -532,12 +519,12 @@ float ComputePhotoModeRenderDeltaSec() noexcept {
 }
 
 bool IsPrimaryCameraViewSeh(const void* viewPtr) noexcept {
-    if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(viewPtr))) {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(viewPtr))) {
         return false;
     }
     __try {
         const uintptr_t mgr = *reinterpret_cast<const uintptr_t*>(kGlobalCameraViewManagerPtr);
-        if (!IsPlausiblePtr(mgr)) {
+        if (!ru::seh::IsPlausibleUserPtr(mgr)) {
             return false;
         }
         const uint32_t count = *reinterpret_cast<const uint32_t*>(mgr + 0x10ULL);
@@ -545,19 +532,19 @@ bool IsPrimaryCameraViewSeh(const void* viewPtr) noexcept {
             return false;
         }
         const uintptr_t viewsArr = *reinterpret_cast<const uintptr_t*>(mgr + 0x08ULL);
-        if (!IsPlausiblePtr(viewsArr)) {
+        if (!ru::seh::IsPlausibleUserPtr(viewsArr)) {
             return false;
         }
         const uintptr_t view0 = *reinterpret_cast<const uintptr_t*>(viewsArr);
         return view0 == reinterpret_cast<uintptr_t>(viewPtr);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         return false;
     }
 }
 
 void ApplyRenderViewNearPlaneSeh(void* viewPtr, float nearPlane, bool saveOriginal) noexcept {
     if (!g_renderViewSetNearPlaneVerified.load(std::memory_order_acquire) ||
-        !IsPlausiblePtr(reinterpret_cast<uintptr_t>(viewPtr))) {
+        !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(viewPtr))) {
         return;
     }
     __try {
@@ -570,20 +557,20 @@ void ApplyRenderViewNearPlaneSeh(void* viewPtr, float nearPlane, bool saveOrigin
             }
         }
         reinterpret_cast<RenderViewSetNearPlaneFn>(kAddrRenderViewSetNearPlane)(renderView, nearPlane);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
     }
 }
 
 bool ReadCameraFloatFieldSeh(const CinebotCameraNative* self, size_t offset, float& outVal) noexcept {
     outVal = 0.0f;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(self);
-    if (!IsPlausiblePtr(addr)) {
+    if (!ru::seh::IsPlausibleUserPtr(addr)) {
         return false;
     }
     __try {
         outVal = *reinterpret_cast<const float*>(addr + offset);
         return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
         outVal = 0.0f;
         return false;
     }
@@ -591,12 +578,12 @@ bool ReadCameraFloatFieldSeh(const CinebotCameraNative* self, size_t offset, flo
 
 void WriteCameraDofFocusDistanceSeh(CinebotCameraNative* self, float focusDist) noexcept {
     const uintptr_t addr = reinterpret_cast<uintptr_t>(self);
-    if (!IsPlausiblePtr(addr)) {
+    if (!ru::seh::IsPlausibleUserPtr(addr)) {
         return;
     }
     __try {
         *reinterpret_cast<float*>(addr + kOffCameraDofFocusDistance) = focusDist;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
     }
 }
 
@@ -652,7 +639,7 @@ void SyncPhotoModeExitDiscontinuity(CinebotCameraNative* self, CinebotInterpStat
         hasRestore = true;
     }
     ReleaseSRWLockShared(&g_gameplayPoseLock);
-    if (hasRestore && IsFiniteLinearTransform(restoreT) && restoreT.trans.lengthSq() > 1e-6f &&
+    if (hasRestore && fb::IsFiniteLinearTransform(restoreT) && restoreT.trans.lengthSq() > 1e-6f &&
         std::isfinite(restoreFov) && restoreFov > 0.1f && restoreFov < 179.0f) {
         self->setTransform(restoreT);
         self->setFov(restoreFov);
@@ -702,7 +689,7 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
                 st.hasSavedPhotoModeProps          = true;
             }
             if (overridePose.transform.trans.lengthSq() > 1e-6f &&
-                IsFiniteLinearTransform(overridePose.transform)) {
+                fb::IsFiniteLinearTransform(overridePose.transform)) {
                 self->setTransform(overridePose.transform);
             }
             if (std::isfinite(overridePose.fovDegrees) &&
@@ -752,7 +739,7 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
             const fb::Quat interpRot = fb::slerp(st.prevOrientation, st.currentOrientation, t);
             const fb::LinearTransform interpTransform(interpRot, interpPos);
             const float interpFov = fb::lerp(st.prevFov, st.currentFov, t);
-            if (IsFiniteLinearTransform(interpTransform)) {
+            if (fb::IsFiniteLinearTransform(interpTransform)) {
                 self->setTransform(interpTransform);
             }
             if (std::isfinite(interpFov) && interpFov > 0.1f && interpFov < 179.0f) {
@@ -768,7 +755,7 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
     // Snapshot latest valid gameplay camera pose so Photo Mode inherits it seamlessly on open.
     const fb::LinearTransform liveT = self->getTransform();
     const float liveFov             = self->getFov();
-    if (liveT.trans.lengthSq() > 1e-6f && IsFiniteLinearTransform(liveT) &&
+    if (liveT.trans.lengthSq() > 1e-6f && fb::IsFiniteLinearTransform(liveT) &&
         std::isfinite(liveFov) && liveFov > 1.0f && liveFov < 179.0f) {
         AcquireSRWLockExclusive(&g_gameplayPoseLock);
         g_lastGameplayTransform = liveT;
@@ -813,7 +800,7 @@ void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const f
         fb::Vec3(0.0f, 0.0f, 0.0f));
     const fb::LinearTransform newT = rotYPi * transform;
     const fb::Quat newRot(newT);
-    const bool finitePose = IsFiniteLinearTransform(newT) &&
+    const bool finitePose = fb::IsFiniteLinearTransform(newT) &&
                             std::isfinite(newRot.vec.x) && std::isfinite(newRot.vec.y) &&
                             std::isfinite(newRot.vec.z) && std::isfinite(newRot.vec.w) &&
                             std::isfinite(shot.fov);

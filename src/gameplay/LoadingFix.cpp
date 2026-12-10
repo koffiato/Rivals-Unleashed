@@ -8,12 +8,6 @@
 #include "core/NoDestruct.h"
 #include "frostbite/Types.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 #include <intrin.h>
 
@@ -34,7 +28,6 @@ namespace {
 // Verified NFS14.exe v1.4.0.0 x64 Addresses, Bounds, Offsets & Signatures
 // ============================================================================
 
-constexpr uintptr_t kExeImageBase  = 0x140000000ULL;
 constexpr uintptr_t kExeScanStart  = 0x140000000ULL;
 constexpr uintptr_t kExeScanEnd    = 0x1420BD000ULL;
 constexpr uintptr_t kRdataStart    = 0x1413AA000ULL;
@@ -186,10 +179,6 @@ constexpr uint8_t kSigSettingsGetContainer[5] = {
 // Hook Function Pointer Typedefs & State
 // ============================================================================
 
-using FnCasBundleTurboLoop  = void(__fastcall*)(void* self, uint64_t isTurbo);
-using FnCasBundleUpdate     = void(__fastcall*)(void* self);
-using FnThreadSleep         = void(__fastcall*)(uint32_t milliseconds);
-using FnUiLoadingTransition = bool(__fastcall*)(void* self, bool immediate);
 using FnSettingsGetCont     = void*(__fastcall*)(void* settingsMgr, const fb::ClassInfo* classInfo);
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
@@ -252,17 +241,6 @@ struct SyncApplyResult {
 
 constexpr bool IsCanonicalUserPtr(uintptr_t addr) noexcept {
     return addr >= kMinValidUserAddr && addr <= kMaxValidUserAddr;
-}
-
-bool VerifyPdataBounds(uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
-    DWORD64 imageBase = 0;
-    PRUNTIME_FUNCTION rt = RtlLookupFunctionEntry(static_cast<DWORD64>(expectedBegin), &imageBase, nullptr);
-    if (!rt || imageBase != kExeImageBase) {
-        return false;
-    }
-    const uintptr_t actualBegin = static_cast<uintptr_t>(imageBase) + rt->BeginAddress;
-    const uintptr_t actualEnd   = static_cast<uintptr_t>(imageBase) + rt->EndAddress;
-    return actualBegin == expectedBegin && actualEnd == expectedEnd;
 }
 
 bool IsValidRdataCString(const mem::ReadableRangeCache& cache, const char* str) noexcept {
@@ -731,8 +709,8 @@ void InstallLoadingFixes(bool fastLoading) {
     g_turboGlobalsVerified.store(turboGlobalsOk, std::memory_order_release);
 
     if (turboGlobalsOk &&
-        VerifyPdataBounds(kAddrCasBundleTurboLoop, kAddrCasBundleTurboLoopEnd) &&
-        VerifyPdataBounds(kAddrCasBundleUpdate, kAddrCasBundleUpdateEnd) &&
+        ru::hooks::VerifyFunctionPdata(kAddrCasBundleTurboLoop, kAddrCasBundleTurboLoopEnd, "LoadingFix(CasBundleTurboLoop)", true) &&
+        ru::hooks::VerifyFunctionPdata(kAddrCasBundleUpdate, kAddrCasBundleUpdateEnd, "LoadingFix(CasBundleUpdate)", true) &&
         mem::IsMemoryReadable(kAddrCasBundleTurboLoop, sizeof(kSigCasBundleTurboLoop)) &&
         mem::IsMemoryReadable(kAddrCasBundleUpdate, sizeof(kSigCasBundleUpdate)) &&
         std::memcmp(reinterpret_cast<const void*>(kAddrCasBundleTurboLoop), kSigCasBundleTurboLoop, sizeof(kSigCasBundleTurboLoop)) == 0 &&
@@ -778,7 +756,7 @@ void InstallLoadingFixes(bool fastLoading) {
     g_verifiedPollSiteMask.store(validPollMask, std::memory_order_release);
 
     if (validPollMask != 0 &&
-        VerifyPdataBounds(kAddrThreadSleep, kAddrThreadSleepEnd) &&
+        ru::hooks::VerifyFunctionPdata(kAddrThreadSleep, kAddrThreadSleepEnd, "LoadingFix(Thread::sleep)", true) &&
         mem::IsMemoryReadable(kAddrThreadSleep, sizeof(kSigThreadSleep)) &&
         std::memcmp(reinterpret_cast<const void*>(kAddrThreadSleep), kSigThreadSleep, sizeof(kSigThreadSleep)) == 0) {
         ru::hooks::HookTransaction txB;
@@ -802,8 +780,8 @@ void InstallLoadingFixes(bool fastLoading) {
     // ------------------------------------------------------------------------
     // Group C: UiLoadingScreen::show / ::hide 300 ms artificial hold removal
     // ------------------------------------------------------------------------
-    if (VerifyPdataBounds(kAddrUiLoadingShow, kAddrUiLoadingShowEnd) &&
-        VerifyPdataBounds(kAddrUiLoadingHide, kAddrUiLoadingHideEnd) &&
+    if (ru::hooks::VerifyFunctionPdata(kAddrUiLoadingShow, kAddrUiLoadingShowEnd, "LoadingFix(UiLoadingScreen::show)", true) &&
+        ru::hooks::VerifyFunctionPdata(kAddrUiLoadingHide, kAddrUiLoadingHideEnd, "LoadingFix(UiLoadingScreen::hide)", true) &&
         mem::IsMemoryReadable(kAddrUiLoadingShow, kAddrUiLoadingShowEnd - kAddrUiLoadingShow) &&
         mem::IsMemoryReadable(kAddrUiLoadingHide, kAddrUiLoadingHideEnd - kAddrUiLoadingHide) &&
         std::memcmp(reinterpret_cast<const void*>(kAddrUiLoadingShow), kSigUiLoadingPrologue, sizeof(kSigUiLoadingPrologue)) == 0 &&

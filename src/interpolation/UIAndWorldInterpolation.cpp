@@ -161,8 +161,6 @@ public:
 auto** const g_screenEffectUpdater = reinterpret_cast<ScreenEffectUpdaterProxy**>(0x141D996D0ULL);
 auto** const g_cameraManagerPtr = reinterpret_cast<CameraManagerNative**>(0x141D0C7D0ULL);
 
-using ScreenEffectCtorFn = ScreenEffectEntityNative*(__fastcall*)(ScreenEffectEntityNative*, CreationInfo*, const UIScreenEffectEntityData&);
-using ScreenEffectOnInitFn = void(__fastcall*)(ScreenEffectEntityNative*, const EntityInitInfo&);
 using ScreenEffectOnDeinitFn = void(__fastcall*)(ScreenEffectEntityNative*, const EntityDeinitInfo&);
 using ScreenEffectDtorFn = void*(__fastcall*)(ScreenEffectEntityNative*, uintptr_t);
 
@@ -394,11 +392,8 @@ ru::NoDestruct<ru::SideTable<TransformMultiplierNative, TransformMulInterpState>
 static_assert(std::is_trivially_destructible_v<decltype(s_transformMulStates)>);
 TransformMulDualUpdater* s_transformMulUpdater = nullptr;
 
-using TransformMulOnCreateFn = void(__fastcall*)(TransformMultiplierNative*, const EntityCreationInfoStub&);
-using TransformMulOnInitFn = void(__fastcall*)(TransformMultiplierNative*, const EntityInitInfo&);
 using TransformMulOnDeinitFn = void(__fastcall*)(TransformMultiplierNative*, const EntityDeinitInfo&);
 using TransformMulDtorFn = void*(__fastcall*)(TransformMultiplierNative*, uintptr_t);
-using TransformMulWriteOutFn = void(__fastcall*)(TransformMultiplierNative*);
 
 ru::NoDestruct<SafetyHookInline> s_transformMulOnCreateHook{};
 ru::NoDestruct<SafetyHookInline> s_transformMulOnInitHook{};
@@ -652,16 +647,6 @@ float ComputeMapRingDeltaSec(uintptr_t entityAddr) noexcept {
     return ru::engine::GetSmoothedFrameDelta();
 }
 
-bool VerifyPdataBoundsContaining(uintptr_t addr, uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
-    DWORD64 imageBase = 0;
-    const RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(static_cast<DWORD64>(addr), &imageBase, nullptr);
-    if (!rf || imageBase != 0x140000000ULL) {
-        return false;
-    }
-    return (imageBase + static_cast<uintptr_t>(rf->BeginAddress)) == expectedBegin &&
-           (imageBase + static_cast<uintptr_t>(rf->EndAddress)) == expectedEnd;
-}
-
 bool TryInstallVerifiedMidHook(
     uintptr_t targetAddr,
     uintptr_t expectedBegin,
@@ -670,18 +655,17 @@ bool TryInstallVerifiedMidHook(
     ru::NoDestruct<SafetyHookMid>& outHook,
     const char* label) {
     if (!ru::mem::IsMemoryReadable(targetAddr, 16) ||
-        !VerifyPdataBoundsContaining(targetAddr, expectedBegin, expectedEnd)) {
+        !ru::hooks::VerifyFunctionPdataContaining(targetAddr, expectedBegin, expectedEnd, label, true)) {
         ru::log::Warn("UIAndWorldInterpolation: %s (0x%llX) failed .pdata verification; skipping.",
                       label, static_cast<unsigned long long>(targetAddr));
         return false;
     }
-    if (auto res = SafetyHookMid::create(reinterpret_cast<void*>(targetAddr), callback)) {
-        outHook = std::move(*res);
-        return true;
+    ru::hooks::HookTransaction tx;
+    if (!tx.AddMid(outHook, targetAddr, callback, label)) {
+        return false;
     }
-    ru::log::Warn("UIAndWorldInterpolation: failed to install %s MidHook at 0x%llX.",
-                  label, static_cast<unsigned long long>(targetAddr));
-    return false;
+    tx.Commit();
+    return true;
 }
 
 bool AddVerifiedVtablePatch(

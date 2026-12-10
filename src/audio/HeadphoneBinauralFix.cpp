@@ -8,12 +8,6 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 #include <intrin.h>
 
@@ -201,9 +195,6 @@ struct EaSampleBuffer {
 };
 static_assert(offsetof(EaSampleBuffer, data)          == 0x08, "Wrong SampleBuffer::data offset");
 static_assert(offsetof(EaSampleBuffer, channelStride) == 0x12, "Wrong SampleBuffer::channelStride offset");
-
-using FnHrtfEncoderProcess = void(__fastcall*)(EaHrtfEncoderHeader* self, uint8_t* ctx, uint32_t outChannels);
-using FnSendProcess        = int(__fastcall*)(uint8_t* self, uint8_t* ctx, uint8_t forceGainJump);
 
 // Double-buffered immutable snapshot of resolved MasterPatch_HP2 plugin pointers.
 struct MasterPatchTargets {

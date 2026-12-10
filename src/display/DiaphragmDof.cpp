@@ -5,6 +5,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
@@ -80,8 +81,6 @@ constexpr uintptr_t kOffGppsForceSpriteBlurMax  = 0xE4ULL; // float (-1 = defer)
 constexpr uint32_t kMaxKernelTaps = 160U; // Max 6 concentric 7-blade rings = 1 + 7 + 14 + 21 + 28 + 35 + 42 = 148 taps
 constexpr uint32_t kPyramidMips   = 5U;   // Mips 0..4 (W/2..W/32) for gap-free solid bokeh discs!
 constexpr float    kPi            = 3.14159265358979323846f;
-
-using FnDrawSpriteDof = void(__fastcall*)(void* pps, void* renderCtx, const void* params);
 
 using FnD3DCompile = HRESULT(WINAPI*)(
     LPCVOID pSrcData,
@@ -766,21 +765,6 @@ std::atomic<bool>         g_shuttingDown{false};
 std::atomic<uint32_t>     g_activeHookCalls{0};
 std::atomic<bool>         g_loggedFirstDraw{false};
 
-constexpr bool IsPlausiblePtr(uintptr_t addr) noexcept {
-    return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
-}
-
-bool VerifyPdataBounds(uintptr_t fnStart, uintptr_t expectedMinEnd) noexcept {
-    DWORD64 imageBase = 0;
-    const PRUNTIME_FUNCTION rtFn = RtlLookupFunctionEntry(fnStart, &imageBase, nullptr);
-    if (!rtFn || imageBase == 0) {
-        return false;
-    }
-    const uintptr_t actualStart = static_cast<uintptr_t>(imageBase) + rtFn->BeginAddress;
-    const uintptr_t actualEnd   = static_cast<uintptr_t>(imageBase) + rtFn->EndAddress;
-    return actualStart == fnStart && actualEnd >= expectedMinEnd;
-}
-
 // ============================================================================
 // Real 7-Blade Cinema Prime Dynamic Iris Curve & CPU Kernel Generator
 // ============================================================================
@@ -1407,7 +1391,7 @@ bool ExtractDrawSpriteDofInputsSeh(
     const auto ppsAddr = reinterpret_cast<uintptr_t>(pps);
     const auto ctxAddr = reinterpret_cast<uintptr_t>(renderCtx);
     const auto parAddr = reinterpret_cast<uintptr_t>(params);
-    if (!IsPlausiblePtr(ppsAddr) || !IsPlausiblePtr(ctxAddr) || !IsPlausiblePtr(parAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(ppsAddr) || !ru::seh::IsPlausibleUserPtr(ctxAddr) || !ru::seh::IsPlausibleUserPtr(parAddr)) {
         return false;
     }
 
@@ -1421,8 +1405,8 @@ bool ExtractDrawSpriteDofInputsSeh(
         const uint8_t   dofIsSprite  = par[kOffParamsDofIsSprite];
         const uint8_t   vignetteBlur = par[kOffParamsVignetteEdgeBlur];
 
-        if (!IsPlausiblePtr(depthTexAddr) || !IsPlausiblePtr(srcTexAddr) ||
-            !IsPlausiblePtr(dstRtAddr) || !IsPlausiblePtr(ppViewAddr)) {
+        if (!ru::seh::IsPlausibleUserPtr(depthTexAddr) || !ru::seh::IsPlausibleUserPtr(srcTexAddr) ||
+            !ru::seh::IsPlausibleUserPtr(dstRtAddr) || !ru::seh::IsPlausibleUserPtr(ppViewAddr)) {
             return false;
         }
 
@@ -1435,10 +1419,10 @@ bool ExtractDrawSpriteDofInputsSeh(
         out.dofIsSprite      = dofIsSprite;
         out.vignetteEdgeBlur = vignetteBlur;
 
-        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(out.d3dCtx))   ||
-            !IsPlausiblePtr(reinterpret_cast<uintptr_t>(out.depthSrv)) ||
-            !IsPlausiblePtr(reinterpret_cast<uintptr_t>(out.srcSrv))   ||
-            !IsPlausiblePtr(reinterpret_cast<uintptr_t>(out.dstRtv))) {
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.d3dCtx))   ||
+            !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.depthSrv)) ||
+            !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.srcSrv))   ||
+            !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.dstRtv))) {
             return false;
         }
 
@@ -1450,7 +1434,7 @@ bool ExtractDrawSpriteDofInputsSeh(
         float farEnd     = 20.0f;
         float blurMaxPct = 0.0f;
 
-        if (IsPlausiblePtr(dofStateAddr)) {
+        if (ru::seh::IsPlausibleUserPtr(dofStateAddr)) {
             const auto* ds = reinterpret_cast<const uint8_t*>(dofStateAddr);
             std::memcpy(&focusDist,  ds + kOffDofStateFocusDist,  4);
             std::memcpy(&blurFactor, ds + kOffDofStateBlurFactor, 4);
@@ -1461,7 +1445,7 @@ bool ExtractDrawSpriteDofInputsSeh(
                 std::memcpy(&blurMaxPct, ds + kOffDofStateMaxBlur, 4);
             }
         }
-        if (IsPlausiblePtr(gppsAddr)) {
+        if (ru::seh::IsPlausibleUserPtr(gppsAddr)) {
             const auto* gp = reinterpret_cast<const uint8_t*>(gppsAddr);
             float fVal = -1.0f;
             std::memcpy(&fVal, gp + kOffGppsForceDofBlurFactor,  4); if (fVal != -1.0f) blurFactor = fVal;
@@ -1859,7 +1843,11 @@ void InstallDiaphragmDof() noexcept {
         return;
     }
 
-    if (!VerifyPdataBounds(kAddrDrawSpriteDof, kAddrDrawSpriteDofMinEnd) ||
+    if (!ru::hooks::VerifyFunctionPdata(
+            kAddrDrawSpriteDof,
+            kAddrDrawSpriteDofMinEnd,
+            "PostProcessSystem::drawSpriteDof",
+            false) ||
         !mem::IsMemoryReadable(kAddrDrawSpriteDof, sizeof(kSigDrawSpriteDof)) ||
         std::memcmp(reinterpret_cast<const void*>(kAddrDrawSpriteDof),
                     kSigDrawSpriteDof,

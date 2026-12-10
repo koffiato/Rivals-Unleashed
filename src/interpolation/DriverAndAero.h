@@ -22,10 +22,6 @@ bool IsActiveAeroInterpolationPatched() noexcept;
 void SyncActiveAeroHistory(void* animComponent, const float values[8]) noexcept;
 
 // Suppresses/resumes physics-driven wing target recalculation and frame interpolation
-// for a single ClientAnimationComponent while Photo Mode is overriding Active Aero.
-void SetActiveAeroPhotoModeOverride(void* animComponent, bool active) noexcept;
-
-// Suppresses/resumes physics-driven wing target recalculation and frame interpolation
 // for up to 8 ClientAnimationComponent instances (dual-aero vehicles such as Aventador,
 // Veyron, and Venom GT carry 2 ClientAnimationComponents on the same vehicle entity).
 void SetActiveAeroPhotoModeOverrides(void* const* animComponents, size_t count) noexcept;

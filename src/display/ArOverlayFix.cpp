@@ -9,12 +9,6 @@
 #include "photomode/PhotoMode.h"
 
 #include <d3d11.h>
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
@@ -105,7 +99,6 @@ struct ArDepthResampleResources {
 };
 
 using FnRenderContextGetViewport     = const FrostbiteShaderViewport*(__fastcall*)(void* renderCtx);
-using FnRacingFeaturesDrawArOverlays = void(__fastcall*)(void* self, void* renderCtx, uint32_t viewIndex, void* renderView, void* depthTexture);
 using FnRenderViewSetJitterOffset    = void(__fastcall*)(void* renderView, const float* jitterXY);
 using FnRenderViewUpdateMatrices     = void(__fastcall*)(void* renderView);
 
@@ -386,12 +379,6 @@ bool EnsureArDepthResourcesLocked(ID3D11Device* device) noexcept {
 
     if (!g_arDepthCompilerMod) {
         g_arDepthCompilerMod = GetModuleHandleW(L"d3dcompiler_47.dll");
-        if (!g_arDepthCompilerMod) {
-            g_arDepthCompilerMod = LoadLibraryExW(
-                L"d3dcompiler_47.dll",
-                nullptr,
-                LOAD_LIBRARY_SEARCH_SYSTEM32);
-        }
         if (!g_arDepthCompilerMod) {
             g_arDepthCompilerMod = LoadLibraryW(L"d3dcompiler_47.dll");
         }

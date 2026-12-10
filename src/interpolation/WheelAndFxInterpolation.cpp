@@ -124,16 +124,6 @@ std::atomic<bool>     g_raceLightVtablePatched{false};
 std::atomic<bool>     g_fxVtablePatched{false};
 std::atomic<bool>     g_vehicleFxPatchesApplied{false};
 
-bool VerifyPdataBoundsContaining(uintptr_t addr, uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
-    DWORD64 imageBase = 0;
-    const RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(static_cast<DWORD64>(addr), &imageBase, nullptr);
-    if (!rf || imageBase != 0x140000000ULL) {
-        return false;
-    }
-    return (imageBase + static_cast<uintptr_t>(rf->BeginAddress)) == expectedBegin &&
-           (imageBase + static_cast<uintptr_t>(rf->EndAddress)) == expectedEnd;
-}
-
 bool TryInstallVerifiedMidHook(
     uintptr_t targetAddr,
     uintptr_t expectedBegin,
@@ -142,18 +132,17 @@ bool TryInstallVerifiedMidHook(
     ru::NoDestruct<SafetyHookMid>& outHook,
     const char* label) {
     if (!ru::mem::IsMemoryReadable(targetAddr, 16) ||
-        !VerifyPdataBoundsContaining(targetAddr, expectedBegin, expectedEnd)) {
+        !ru::hooks::VerifyFunctionPdataContaining(targetAddr, expectedBegin, expectedEnd, label, true)) {
         ru::log::Warn("WheelAndFxInterpolation: %s (0x%llX) failed .pdata verification; skipping.",
                       label, static_cast<unsigned long long>(targetAddr));
         return false;
     }
-    if (auto res = SafetyHookMid::create(reinterpret_cast<void*>(targetAddr), callback)) {
-        outHook = std::move(*res);
-        return true;
+    ru::hooks::HookTransaction tx;
+    if (!tx.AddMid(outHook, targetAddr, callback, label)) {
+        return false;
     }
-    ru::log::Warn("WheelAndFxInterpolation: failed to install %s MidHook at 0x%llX.",
-                  label, static_cast<unsigned long long>(targetAddr));
-    return false;
+    tx.Commit();
+    return true;
 }
 
 void __fastcall hkRaceLightOnFrameInterpolationUpdate(
@@ -590,7 +579,7 @@ bool TryAddPdataVerifiedRibbonMidHook(
     safetyhook::MidHookFn detour,
     const char* label) {
     if (!ru::mem::IsMemoryReadable(targetAddr, expectedLen) ||
-        !VerifyPdataBoundsContaining(targetAddr, expectedBegin, expectedEnd)) {
+        !ru::hooks::VerifyFunctionPdataContaining(targetAddr, expectedBegin, expectedEnd, label, true)) {
         ru::log::Warn("WheelAndFxInterpolation: %s (0x%llX) failed .pdata verification; skipping.",
                       label, static_cast<unsigned long long>(targetAddr));
         return false;
@@ -681,7 +670,12 @@ void ApplyEmitterRibbonPatches() {
 
     bool turboFlagOk = false;
     if (ru::mem::IsMemoryReadable(kAddrTurboAccessoryFlagCheck, sizeof(kExpectedTurboAccessoryFlagBytes)) &&
-        VerifyPdataBoundsContaining(kAddrTurboAccessoryFlagCheck, kAddrTurboAccessoryFlagFnBegin, kAddrTurboAccessoryFlagFnEnd)) {
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrTurboAccessoryFlagCheck,
+            kAddrTurboAccessoryFlagFnBegin,
+            kAddrTurboAccessoryFlagFnEnd,
+            "ClientFxComponent::TurboAccessoryFlagCheck",
+            true)) {
         turboFlagOk = tx.AddBytePatchVerified(
             kAddrTurboAccessoryFlagCheck,
             kExpectedTurboAccessoryFlagBytes,

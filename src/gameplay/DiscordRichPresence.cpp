@@ -8,12 +8,6 @@
 #include "core/SehMemory.h"
 #include "gameplay/DiscordIpcClient.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 
 #pragma warning(push, 0)
@@ -124,9 +118,6 @@ struct CarMapEntry {
     std::string sid;
 };
 
-using FnOnRichPresenceChanged = void(__fastcall*)(void* self);
-using FnSetRichPresenceState  = void(__fastcall*)(void* onlineWrapper, const NativeRichPresenceState* state);
-using FnSetRichPresenceCarMap = void(__fastcall*)(void* onlineWrapper, const void* carMap);
 using FnFormatRichPresence    = void(__fastcall*)(void* rpMgr, int32_t mode, uint32_t carId, int32_t count, char* outBuf, uint32_t outCap);
 using FnLocFormatString       = bool(__fastcall*)(char* outBuf, int32_t outCap, const char* sid, uintptr_t arg0, uintptr_t arg1, uintptr_t arg2);
 using FnLocLookup             = void(__fastcall*)(const char* sid, char* outBuf, uint32_t outCap);
@@ -709,10 +700,6 @@ void SetDiscordRichPresenceEnabled(bool enabled) noexcept {
     }
 
     ReleaseSRWLockExclusive(&g_toggleLock);
-}
-
-bool IsDiscordRichPresenceEnabled() noexcept {
-    return g_enabled.load(std::memory_order_acquire);
 }
 
 void ShutdownDiscordRichPresence(bool inDllMain) noexcept {

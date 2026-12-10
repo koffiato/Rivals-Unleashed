@@ -103,7 +103,6 @@ constexpr uintptr_t kAddrGinsuSampleClampRcx   = 0x1410319E4ULL;
 constexpr uintptr_t kMaxSafeGinsuSamples = 223;
 
 // Verified ClientListenerOffsetEntity & SoundManager listener-offset addresses in NFS14.exe v1.4.0.0 x64.
-constexpr uintptr_t kExeImageBase                   = 0x140000000ULL;
 constexpr uintptr_t kAddrListenerOffsetCtor         = 0x140808170ULL;
 constexpr uintptr_t kAddrListenerOffsetCtorEnd      = 0x14080821AULL;
 constexpr uintptr_t kAddrListenerOffsetPassCheck    = 0x1408081DCULL; // 9B: xor r8d, r8d; xor edx, edx; mov rcx, rax; call ...
@@ -381,16 +380,6 @@ constexpr bool IsPlausibleUserAddr(uintptr_t addr) noexcept {
     return ru::seh::IsPlausibleUserPtr(addr);
 }
 
-bool VerifyPdataBounds(uintptr_t addr, uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
-    DWORD64 imageBase = 0;
-    const RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(static_cast<DWORD64>(addr), &imageBase, nullptr);
-    if (!rf || imageBase != kExeImageBase) {
-        return false;
-    }
-    return (imageBase + static_cast<uintptr_t>(rf->BeginAddress)) == expectedBegin &&
-           (imageBase + static_cast<uintptr_t>(rf->EndAddress)) == expectedEnd;
-}
-
 void OnListenerOffsetUpdaterRegister(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     // Move ClientListenerOffsetEntity from UpdatePass_PreSim (0, 30 Hz) to UpdatePass_PostFrame (2, every render frame).
@@ -434,7 +423,7 @@ void OnSoundManagerCommitListenerOffset(SafetyHookContext& ctx) {
 void InstallListenerOffsetPostFrameFix() {
     // Verify all 4 targets upfront before installing any hook so a mismatch cannot leave
     // Hook 1 active without race-free SoundManager staging.
-    if (!VerifyPdataBounds(kAddrListenerOffsetPassHook, kAddrListenerOffsetCtor, kAddrListenerOffsetCtorEnd) ||
+    if (!ru::hooks::VerifyFunctionPdataContaining(kAddrListenerOffsetPassHook, kAddrListenerOffsetCtor, kAddrListenerOffsetCtorEnd, "GinsuAudioFix", true) ||
         !ru::hooks::VerifyPrologueBytes(
             kAddrListenerOffsetPassCheck, kExpectedListenerOffsetPassBytes, sizeof(kExpectedListenerOffsetPassBytes), "GinsuAudioFix::ListenerPass")) {
         log::Error("GinsuAudioFix: ClientListenerOffsetEntity::ctor bounds/bytes check failed at 0x%llX.",
@@ -454,9 +443,11 @@ void InstallListenerOffsetPostFrameFix() {
         return;
     }
 
-    if (!VerifyPdataBounds(kAddrSoundManagerPostWaitAudio,
-                           kAddrSoundManagerUpdateChunk2,
-                           kAddrSoundManagerUpdateChunk2End) ||
+    if (!ru::hooks::VerifyFunctionPdataContaining(kAddrSoundManagerPostWaitAudio,
+                                                  kAddrSoundManagerUpdateChunk2,
+                                                  kAddrSoundManagerUpdateChunk2End,
+                                                  "GinsuAudioFix",
+                                                  true) ||
         !ru::hooks::VerifyPrologueBytes(
             kAddrSoundManagerWaitAudioCall, kExpectedWaitAudioCallBytes, sizeof(kExpectedWaitAudioCallBytes), "GinsuAudioFix::WaitAudio")) {
         return;
@@ -690,7 +681,7 @@ void __fastcall Hook_VehAudioUpdater_Update(void* self, const fb::UpdateInfo* in
 }
 
 void InstallVehicleAudioLogicWheelInterpFix() {
-    if (!VerifyPdataBounds(kAddrVehAudioLogicUpdaterRegHook, kAddrVehAudioLogicCtor, kAddrVehAudioLogicCtorEnd) ||
+    if (!ru::hooks::VerifyFunctionPdataContaining(kAddrVehAudioLogicUpdaterRegHook, kAddrVehAudioLogicCtor, kAddrVehAudioLogicCtorEnd, "GinsuAudioFix", true) ||
         !ru::hooks::VerifyPrologueBytes(
             kAddrVehAudioLogicUpdaterRegHook, kExpectedVehAudioUpdaterRegBytes, sizeof(kExpectedVehAudioUpdaterRegBytes), "GinsuAudioFix::VehAudioCtor")) {
         return;
@@ -832,8 +823,8 @@ void OnSpikeFilterWeightAndMaxDelta(SafetyHookContext& ctx) {
 void InstallWallTrackerLerpDtFix() {
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 200);
-    if (!VerifyPdataBounds(kAddrWallTrackerOrientLerpHook, kAddrWallTrackerChunk2, kAddrWallTrackerChunk2End) ||
-        !VerifyPdataBounds(kAddrWallTrackerLevelDelayLerpHook, kAddrWallTrackerChunk2, kAddrWallTrackerChunk2End) ||
+    if (!ru::hooks::VerifyFunctionPdataContaining(kAddrWallTrackerOrientLerpHook, kAddrWallTrackerChunk2, kAddrWallTrackerChunk2End, "GinsuAudioFix", true) ||
+        !ru::hooks::VerifyFunctionPdataContaining(kAddrWallTrackerLevelDelayLerpHook, kAddrWallTrackerChunk2, kAddrWallTrackerChunk2End, "GinsuAudioFix", true) ||
         !tx.AddMidVerified(g_wallTrackerOrientLerpHook,
                            kAddrWallTrackerOrientLerpHook,
                            kExpectedWallTrackerOrientLerpBytes,
@@ -859,7 +850,7 @@ void InstallRaceAudioGraphDtFixes() {
     {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activeHookCalls, 200);
-        if (VerifyPdataBounds(kAddrDynamicsGainLerpHook, kAddrDynamicsGainBegin, kAddrDynamicsGainEnd) &&
+        if (ru::hooks::VerifyFunctionPdataContaining(kAddrDynamicsGainLerpHook, kAddrDynamicsGainBegin, kAddrDynamicsGainEnd, "GinsuAudioFix", true) &&
             tx.AddMidVerified(g_dynamicsGainLerpHook,
                               kAddrDynamicsGainLerpHook,
                               kExpectedDynamicsGainLerpBytes,
@@ -878,9 +869,9 @@ void InstallRaceAudioGraphDtFixes() {
     {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activeHookCalls, 200);
-        if (VerifyPdataBounds(kAddrAutoNormBipolarDecayHook, kAddrAutoNormBegin, kAddrAutoNormEnd) &&
-            VerifyPdataBounds(kAddrAutoNormMinWeightHook, kAddrAutoNormBegin, kAddrAutoNormEnd) &&
-            VerifyPdataBounds(kAddrAutoNormMaxWeightHook, kAddrAutoNormBegin, kAddrAutoNormEnd) &&
+        if (ru::hooks::VerifyFunctionPdataContaining(kAddrAutoNormBipolarDecayHook, kAddrAutoNormBegin, kAddrAutoNormEnd, "GinsuAudioFix", true) &&
+            ru::hooks::VerifyFunctionPdataContaining(kAddrAutoNormMinWeightHook, kAddrAutoNormBegin, kAddrAutoNormEnd, "GinsuAudioFix", true) &&
+            ru::hooks::VerifyFunctionPdataContaining(kAddrAutoNormMaxWeightHook, kAddrAutoNormBegin, kAddrAutoNormEnd, "GinsuAudioFix", true) &&
             tx.AddMidVerified(g_autoNormBipolarDecayHook,
                               kAddrAutoNormBipolarDecayHook,
                               kExpectedAutoNormBipolarDecayBytes,
@@ -911,7 +902,7 @@ void InstallRaceAudioGraphDtFixes() {
     {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activeHookCalls, 200);
-        if (VerifyPdataBounds(kAddrSpikeFilterWeightHook, kAddrSpikeFilterBegin, kAddrSpikeFilterEnd) &&
+        if (ru::hooks::VerifyFunctionPdataContaining(kAddrSpikeFilterWeightHook, kAddrSpikeFilterBegin, kAddrSpikeFilterEnd, "GinsuAudioFix", true) &&
             tx.AddMidVerified(g_spikeFilterWeightHook,
                               kAddrSpikeFilterWeightHook,
                               kExpectedSpikeFilterWeightBytes,
@@ -1052,7 +1043,7 @@ void OnSamplerNodeWritePosition(SafetyHookContext& ctx) {
 void InstallSamplerNodePositionFix() {
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 200);
-    if (!VerifyPdataBounds(kAddrSamplerPosHook, kAddrSamplerPosChunkBegin, kAddrSamplerPosChunkEnd) ||
+    if (!ru::hooks::VerifyFunctionPdataContaining(kAddrSamplerPosHook, kAddrSamplerPosChunkBegin, kAddrSamplerPosChunkEnd, "GinsuAudioFix", true) ||
         !tx.AddMidVerified(g_samplerPosHook,
                            kAddrSamplerPosHook,
                            kExpectedSamplerPosBytes,
@@ -1417,7 +1408,7 @@ void OnPreInstantiateUiAudioBlueprint(void* dataBusPtr, const char* rawAssetName
 }
 
 void InstallUiPlaybackChunkPrePrime() {
-    if (!VerifyPdataBounds(kAddrSoundDataMgrPrimeChunk, kAddrSoundDataMgrPrimeChunk, kAddrSoundDataMgrPrimeChunkEnd) ||
+    if (!ru::hooks::VerifyFunctionPdataContaining(kAddrSoundDataMgrPrimeChunk, kAddrSoundDataMgrPrimeChunk, kAddrSoundDataMgrPrimeChunkEnd, "GinsuAudioFix", true) ||
         !ru::hooks::VerifyPrologueBytes(
             kAddrSoundDataMgrPrimeChunk,
             kExpectedSoundDataMgrPrimeChunk,
@@ -1427,7 +1418,7 @@ void InstallUiPlaybackChunkPrePrime() {
         return;
     }
 
-    if (VerifyPdataBounds(kAddrSoundDataMgrPostUpdateHook, kAddrSoundDataMgrUpdateBegin, kAddrSoundDataMgrUpdateEnd)) {
+    if (ru::hooks::VerifyFunctionPdataContaining(kAddrSoundDataMgrPostUpdateHook, kAddrSoundDataMgrUpdateBegin, kAddrSoundDataMgrUpdateEnd, "GinsuAudioFix", true)) {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activeHookCalls, 200);
         if (tx.AddMidVerified(
@@ -1465,10 +1456,10 @@ void ApplyGinsuAudioFixes() {
         return;
     }
 
-    if (!VerifyPdataBounds(kAddrGinsuSlewMul, kAddrGinsuSlewOuterBegin, kAddrGinsuSlewOuterEnd) ||
-        !VerifyPdataBounds(kAddrGinsuSlewRemaining, kAddrGinsuSynthBegin, kAddrGinsuSynthEnd) ||
-        !VerifyPdataBounds(kAddrGinsuSampleClampR8, kAddrGinsuSynthBegin, kAddrGinsuSynthEnd) ||
-        !VerifyPdataBounds(kAddrGinsuSampleClampRcx, kAddrGinsuSynthBegin, kAddrGinsuSynthEnd)) {
+    if (!ru::hooks::VerifyFunctionPdataContaining(kAddrGinsuSlewMul, kAddrGinsuSlewOuterBegin, kAddrGinsuSlewOuterEnd, "GinsuAudioFix", true) ||
+        !ru::hooks::VerifyFunctionPdataContaining(kAddrGinsuSlewRemaining, kAddrGinsuSynthBegin, kAddrGinsuSynthEnd, "GinsuAudioFix", true) ||
+        !ru::hooks::VerifyFunctionPdataContaining(kAddrGinsuSampleClampR8, kAddrGinsuSynthBegin, kAddrGinsuSynthEnd, "GinsuAudioFix", true) ||
+        !ru::hooks::VerifyFunctionPdataContaining(kAddrGinsuSampleClampRcx, kAddrGinsuSynthBegin, kAddrGinsuSynthEnd, "GinsuAudioFix", true)) {
         log::Error("GinsuAudioFix: .pdata bounds mismatch in GinsuPlayer synthesis functions; aborting.");
         g_audioPatched.store(false, std::memory_order_release);
         return;

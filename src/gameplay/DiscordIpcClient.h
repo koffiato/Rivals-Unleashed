@@ -71,10 +71,4 @@ private:
 // and returns an empty string if the result is shorter than 2 bytes.
 std::string ClampUtf8(std::string_view input, size_t maxBytes = 128u);
 
-// Appends `text` JSON-escaped (without surrounding quotes) to `out`.
-void AppendJsonEscaped(std::string& out, std::string_view text);
-
-// Minimal, zero-dependency JSON field matcher for `"key":"expected"` (tolerates whitespace).
-bool JsonHasStringField(std::string_view json, std::string_view key, std::string_view expected) noexcept;
-
 } // namespace ru::gameplay

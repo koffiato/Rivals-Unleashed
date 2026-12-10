@@ -3,12 +3,6 @@
 
 #include "core/Logger.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 
 #include <algorithm>
@@ -72,90 +66,6 @@ static_assert(sizeof(SRWLOCK) == sizeof(void*) && alignof(SRWLOCK) == alignof(vo
 
 SRWLOCK* AsSrwLock(void*& storage) noexcept {
     return reinterpret_cast<SRWLOCK*>(&storage);
-}
-
-} // namespace
-
-std::string ClampUtf8(std::string_view input, size_t maxBytes) {
-    std::string cleaned;
-    cleaned.reserve((std::min)(input.size(), maxBytes));
-
-    for (unsigned char uc : input) {
-        if (uc == '\r' || uc == '\n' || uc == '\t') {
-            if (cleaned.empty() || cleaned.back() != ' ') {
-                cleaned.push_back(' ');
-            }
-        } else if (uc < 0x20u || uc == 0x7Fu) {
-            continue;
-        } else {
-            cleaned.push_back(static_cast<char>(uc));
-        }
-    }
-
-    size_t start = 0;
-    while (start < cleaned.size() && cleaned[start] == ' ') {
-        ++start;
-    }
-    size_t end = cleaned.size();
-    while (end > start && cleaned[end - 1] == ' ') {
-        --end;
-    }
-
-    std::string trimmed = cleaned.substr(start, end - start);
-    if (trimmed.size() > maxBytes) {
-        trimmed.resize(maxBytes);
-    }
-
-    // Strip any trailing incomplete or malformed UTF-8 sequences (both after maxBytes
-    // truncation and if the caller passed a pre-truncated string).
-    size_t validEnd = trimmed.size();
-    while (validEnd > 0) {
-        const unsigned char last = static_cast<unsigned char>(trimmed[validEnd - 1]);
-        if (last < 0x80u) {
-            break;
-        }
-        size_t seqStart = validEnd;
-        while (seqStart > 0 && (static_cast<unsigned char>(trimmed[seqStart - 1]) & 0xC0u) == 0x80u) {
-            --seqStart;
-        }
-        if (seqStart == 0) {
-            validEnd = 0;
-            break;
-        }
-        --seqStart;
-        const unsigned char lead = static_cast<unsigned char>(trimmed[seqStart]);
-        if (lead < 0x80u) {
-            // Orphaned continuation byte(s) after ASCII.
-            validEnd = seqStart + 1u;
-            break;
-        }
-        size_t expectedLen = 0u;
-        if (lead >= 0xC2u && lead <= 0xDFu) {
-            expectedLen = 2u;
-        } else if (lead >= 0xE0u && lead <= 0xEFu) {
-            expectedLen = 3u;
-        } else if (lead >= 0xF0u && lead <= 0xF4u) {
-            expectedLen = 4u;
-        }
-        const size_t actualLen = validEnd - seqStart;
-        if (expectedLen == 0u || actualLen < expectedLen) {
-            validEnd = seqStart;
-            continue;
-        }
-        if (actualLen > expectedLen) {
-            validEnd = seqStart + expectedLen;
-        }
-        break;
-    }
-    trimmed.resize(validEnd);
-    while (!trimmed.empty() && trimmed.back() == ' ') {
-        trimmed.pop_back();
-    }
-
-    if (trimmed.size() < 2u) {
-        return {};
-    }
-    return trimmed;
 }
 
 void AppendJsonEscaped(std::string& out, std::string_view text) {
@@ -253,6 +163,90 @@ bool JsonHasStringField(std::string_view json, std::string_view key, std::string
         pos = scan + 1;
     }
     return false;
+}
+
+} // namespace
+
+std::string ClampUtf8(std::string_view input, size_t maxBytes) {
+    std::string cleaned;
+    cleaned.reserve((std::min)(input.size(), maxBytes));
+
+    for (unsigned char uc : input) {
+        if (uc == '\r' || uc == '\n' || uc == '\t') {
+            if (cleaned.empty() || cleaned.back() != ' ') {
+                cleaned.push_back(' ');
+            }
+        } else if (uc < 0x20u || uc == 0x7Fu) {
+            continue;
+        } else {
+            cleaned.push_back(static_cast<char>(uc));
+        }
+    }
+
+    size_t start = 0;
+    while (start < cleaned.size() && cleaned[start] == ' ') {
+        ++start;
+    }
+    size_t end = cleaned.size();
+    while (end > start && cleaned[end - 1] == ' ') {
+        --end;
+    }
+
+    std::string trimmed = cleaned.substr(start, end - start);
+    if (trimmed.size() > maxBytes) {
+        trimmed.resize(maxBytes);
+    }
+
+    // Strip any trailing incomplete or malformed UTF-8 sequences (both after maxBytes
+    // truncation and if the caller passed a pre-truncated string).
+    size_t validEnd = trimmed.size();
+    while (validEnd > 0) {
+        const unsigned char last = static_cast<unsigned char>(trimmed[validEnd - 1]);
+        if (last < 0x80u) {
+            break;
+        }
+        size_t seqStart = validEnd;
+        while (seqStart > 0 && (static_cast<unsigned char>(trimmed[seqStart - 1]) & 0xC0u) == 0x80u) {
+            --seqStart;
+        }
+        if (seqStart == 0) {
+            validEnd = 0;
+            break;
+        }
+        --seqStart;
+        const unsigned char lead = static_cast<unsigned char>(trimmed[seqStart]);
+        if (lead < 0x80u) {
+            // Orphaned continuation byte(s) after ASCII.
+            validEnd = seqStart + 1u;
+            break;
+        }
+        size_t expectedLen = 0u;
+        if (lead >= 0xC2u && lead <= 0xDFu) {
+            expectedLen = 2u;
+        } else if (lead >= 0xE0u && lead <= 0xEFu) {
+            expectedLen = 3u;
+        } else if (lead >= 0xF0u && lead <= 0xF4u) {
+            expectedLen = 4u;
+        }
+        const size_t actualLen = validEnd - seqStart;
+        if (expectedLen == 0u || actualLen < expectedLen) {
+            validEnd = seqStart;
+            continue;
+        }
+        if (actualLen > expectedLen) {
+            validEnd = seqStart + expectedLen;
+        }
+        break;
+    }
+    trimmed.resize(validEnd);
+    while (!trimmed.empty() && trimmed.back() == ' ') {
+        trimmed.pop_back();
+    }
+
+    if (trimmed.size() < 2u) {
+        return {};
+    }
+    return trimmed;
 }
 
 struct DiscordIpcClient::Impl {

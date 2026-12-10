@@ -405,16 +405,6 @@ void __fastcall Hooked_BfxSpaceRemoveResource(void* spaceHandle, const void* res
     }
 }
 
-bool VerifyPdataBounds(uintptr_t expectedStart, uintptr_t expectedEnd) noexcept {
-    DWORD64 imageBase = 0;
-    const PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(expectedStart, &imageBase, nullptr);
-    if (!rf) {
-        return false;
-    }
-    return (imageBase + rf->BeginAddress) == expectedStart &&
-           (imageBase + rf->EndAddress) == expectedEnd;
-}
-
 uintptr_t FollowTailJumpsZydis(const ZydisDecoder& decoder, uintptr_t targetAddr, unsigned maxHops) noexcept {
     uintptr_t cur = targetAddr;
     for (unsigned hop = 0; hop < maxHops && IsInsideExeImage(cur); ++hop) {
@@ -518,13 +508,13 @@ void InstallPathfindingFix() {
         return;
     }
 
-    if (!VerifyPdataBounds(kAddrAiWorkerConsumer, kEndAiWorkerConsumer) ||
-        !VerifyPdataBounds(kAddrBfxCoreAddResource, kEndBfxCoreAddResource) ||
-        !VerifyPdataBounds(kAddrBfxSpaceAddResource, kEndBfxSpaceAddResource) ||
-        !VerifyPdataBounds(kAddrBfxDefaultRemoveResource, kEndBfxDefaultRemoveResource) ||
-        !VerifyPdataBounds(kAddrBfxSpaceRemoveResource, kEndBfxSpaceRemoveResource) ||
-        !VerifyPdataBounds(kAddrBfxSpaceRemoveByPtr, kEndBfxSpaceRemoveByPtr) ||
-        !VerifyPdataBounds(kAddrBfxCoreRemoveResource, kEndBfxCoreRemoveResource)) {
+    if (!ru::hooks::VerifyFunctionPdata(kAddrAiWorkerConsumer, kEndAiWorkerConsumer, "PathfindingFix", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrBfxCoreAddResource, kEndBfxCoreAddResource, "PathfindingFix", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrBfxSpaceAddResource, kEndBfxSpaceAddResource, "PathfindingFix", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrBfxDefaultRemoveResource, kEndBfxDefaultRemoveResource, "PathfindingFix", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrBfxSpaceRemoveResource, kEndBfxSpaceRemoveResource, "PathfindingFix", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrBfxSpaceRemoveByPtr, kEndBfxSpaceRemoveByPtr, "PathfindingFix", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrBfxCoreRemoveResource, kEndBfxCoreRemoveResource, "PathfindingFix", true)) {
         g_installed.store(false, std::memory_order_release);
         log::Warn("PathfindingFix: .pdata function bounds mismatch; skipping hook.");
         return;
