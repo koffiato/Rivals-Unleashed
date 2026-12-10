@@ -68,24 +68,6 @@ std::filesystem::path GetModuleDirectory(HMODULE mod) {
     return std::filesystem::path(buf).parent_path();
 }
 
-std::string WideToUtf8(const std::wstring& wide) noexcept {
-    if (wide.empty()) {
-        return {};
-    }
-    const int needed = WideCharToMultiByte(
-        CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
-    if (needed <= 0) {
-        return {};
-    }
-    std::string out(static_cast<size_t>(needed), '\0');
-    const int written = WideCharToMultiByte(
-        CP_UTF8, 0, wide.c_str(), static_cast<int>(wide.size()), out.data(), needed, nullptr, nullptr);
-    if (written <= 0) {
-        return {};
-    }
-    return out;
-}
-
 const char* GetBuildTargetName() {
 #if defined(RU_PROXY_DINPUT8)
     return "dinput8.dll proxy";
@@ -98,7 +80,6 @@ const char* GetBuildTargetName() {
 
 struct SubsystemDesc {
     const char* name;
-    bool (*isEnabled)(const Config&) noexcept;
     void (*init)(const Config&);
     void (*shutdown)();
 };
@@ -106,205 +87,171 @@ struct SubsystemDesc {
 constexpr SubsystemDesc kSubsystems[] = {
     {
         "HangDebugger",
-        nullptr,
         [](const Config&) { diag::InstallHangDebugger(); },
         []() { diag::ShutdownHangDebugger(true); },
     },
     {
         "PathfindingFix",
-        nullptr,
         [](const Config&) { pathfinding::InstallPathfindingFix(); },
         []() { pathfinding::ShutdownPathfindingFix(); },
     },
     {
         "EngineSettings",
-        nullptr,
         [](const Config&) { engine::InstallSettingsManagerSync(); },
         []() { engine::ShutdownEngineSettings(true); },
     },
     {
         "TerrainVtFix",
-        nullptr,
         [](const Config&) { frostbite::InstallVisualTerrainHooks(); },
         []() { frostbite::ShutdownVisualTerrainHooks(); },
     },
     {
         "EventSpawnerFix",
-        nullptr,
         [](const Config&) { gameplay::InstallEventSpawnerFix(); },
         []() { gameplay::ShutdownEventSpawnerFix(); },
     },
     {
         "BlueprintPatcher",
-        nullptr,
         [](const Config&) { fb_patch::InstallBlueprintPatcher(); },
         []() { fb_patch::ShutdownBlueprintPatcher(); },
     },
     {
         "SettingsMenuMod",
-        nullptr,
         [](const Config&) { ui::InstallSettingsMenuMod(); },
         []() { ui::ShutdownSettingsMenuMod(); },
     },
     {
         "IntroSkipFix",
-        nullptr,
         [](const Config& cfg) { gameplay::InstallIntroSkipFixes(cfg.skipIntro, true); },
         nullptr,
     },
     {
         "StartupPopupBypass",
-        nullptr,
         [](const Config&) { gameplay::InstallStartupPopupBypassHook(); },
         []() { gameplay::ShutdownStartupPopupBypassHook(); },
     },
     {
         "SinglePlayerPauseFix",
-        nullptr,
         [](const Config&) { gameplay::InstallSinglePlayerPauseFix(); },
         []() { gameplay::ShutdownSinglePlayerPauseFix(); },
     },
     {
         "DiscordRichPresence",
-        nullptr,
         [](const Config& cfg) { gameplay::InstallDiscordRichPresence(cfg.enableDiscordRichPresence, nullptr); },
         []() { gameplay::ShutdownDiscordRichPresence(true); },
     },
     {
         "LoadingFix",
-        nullptr,
         [](const Config&) { gameplay::InstallLoadingFixes(true); },
         []() { gameplay::ShutdownLoadingFixes(); },
     },
     {
         "ImpulseTriggerFix",
-        nullptr,
         [](const Config& cfg) { input::InstallImpulseTriggerSupport(cfg.enableImpulseTriggers); },
         []() { input::ShutdownImpulseTriggerSupport(true); },
     },
     {
         "VehicleInterpolation",
-        nullptr,
         [](const Config&) { interp::ApplyVehicleInterpolation(); },
         nullptr,
     },
     {
         "WheelAndFxInterpolation",
-        nullptr,
         [](const Config&) { interp::ApplyWheelAndFxInterpolation(); },
         []() { interp::ShutdownWheelAndFxInterpolation(); },
     },
     {
         "CameraInterpolation",
-        nullptr,
         [](const Config&) { interp::ApplyCameraInterpolation(); },
         nullptr,
     },
     {
         "DriverAndAeroInterpolation",
-        nullptr,
         [](const Config&) { interp::ApplyDriverAndAeroInterpolation(); },
         nullptr,
     },
     {
         "HelicopterInterpolation",
-        nullptr,
         [](const Config&) { interp::ApplyHelicopterInterpolation(); },
         []() { interp::ShutdownHelicopterInterpolation(); },
     },
     {
         "UIAndWorldInterpolation",
-        nullptr,
         [](const Config&) { interp::ApplyUIAndWorldInterpolation(); },
         []() { interp::ShutdownUIAndWorldInterpolation(); },
     },
     {
         "WeaponInterpolation",
-        nullptr,
         [](const Config&) { interp::ApplyWeaponInterpolation(); },
         nullptr,
     },
     {
         "GinsuAudioFix",
-        nullptr,
         [](const Config&) { audio::ApplyGinsuAudioFixes(); },
         []() { audio::ShutdownGinsuAudioFixes(); },
     },
     {
         "HeadphoneBinauralFix",
-        nullptr,
         [](const Config&) { audio::InstallHeadphoneBinauralFix(); },
         []() { audio::ShutdownHeadphoneBinauralFix(); },
     },
     {
         "ArOverlayFix",
-        nullptr,
         [](const Config&) { display::InstallArOverlayFix(); },
         []() { display::ShutdownArOverlayFix(); },
     },
     {
         "SmaaT2xFix",
-        nullptr,
         [](const Config&) { display::InstallSmaaT2xFix(); },
         []() { display::ShutdownSmaaT2xFix(); },
     },
     {
         "MotionBlurFix",
-        nullptr,
         [](const Config&) { display::InstallMotionBlurFix(); },
         []() { display::ShutdownMotionBlurFix(); },
     },
     {
         "DiaphragmDof",
-        nullptr,
         [](const Config&) { display::InstallDiaphragmDof(); },
         []() { display::ShutdownDiaphragmDof(); },
     },
     {
         "DisplayAndInputFix",
-        nullptr,
         [](const Config&) { display::InstallDisplayAndInputHooks(); },
         []() { display::ShutdownDisplayAndInputHooks(true); },
     },
     {
         "NvidiaReflex",
         nullptr,
-        nullptr,
         []() { display::ShutdownNvidiaReflex(true); },
     },
     {
         "AntiLag2",
-        nullptr,
         [](const Config&) { display::InstallAntiLag2Hooks(); },
         []() { display::ShutdownAntiLag2(true); },
     },
     {
         "PhotoModeEffects",
-        nullptr,
         [](const Config&) { photomode::InstallPhotoModeEffects(); },
         []() { photomode::ShutdownPhotoModeEffects(); },
     },
     {
         "PhotoModeWorld",
-        nullptr,
         [](const Config&) { photomode::InstallPhotoModeWorld(); },
         []() { photomode::ShutdownPhotoModeWorld(); },
     },
     {
         "PhotoModeUI",
-        nullptr,
         [](const Config&) { photomode::InstallPhotoModeUI(); },
         []() { photomode::ShutdownPhotoModeUI(); },
     },
     {
         "PhotoMode",
-        nullptr,
         [](const Config&) { photomode::InstallPhotoMode(); },
         []() { photomode::ShutdownPhotoMode(); },
     },
     {
         "PhotoModeCapture",
-        nullptr,
         [](const Config&) { photomode::InstallPhotoModeCapture(); },
         []() { photomode::ShutdownPhotoModeCapture(true); },
     },
@@ -341,11 +288,10 @@ void InitializeAllSubsystems() {
 
     for (size_t i = 0; i < std::size(kSubsystems); ++i) {
         const SubsystemDesc& desc = kSubsystems[i];
-        if (desc.isEnabled != nullptr && !desc.isEnabled(cfg)) {
-            continue;
-        }
         g_subsystemInitialized[i].store(true, std::memory_order_release);
-        desc.init(cfg);
+        if (desc.init != nullptr) {
+            desc.init(cfg);
+        }
     }
 
     log::Info("All enabled Rivals-Unleashed subsystems initialized.");
@@ -401,7 +347,7 @@ void OnProcessAttach(HINSTANCE hinstDLL) {
     log::Init(exeDir / L"RivalsUnleashed.log", cfg.debugLog);
     log::Info("Rivals-Unleashed v1.4.0 attached via %s (PID=%lu)", GetBuildTargetName(), GetCurrentProcessId());
     if (iniFound) {
-        log::Info("Loaded configuration from %s", WideToUtf8(iniPath.native()).c_str());
+        log::Info("Loaded configuration from %s", ru::mem::WideToUtf8(iniPath.native()).c_str());
     } else {
         log::Info("RivalsUnleashed.ini not found; using built-in defaults (MaxFps=%d)", cfg.maxFps);
     }
