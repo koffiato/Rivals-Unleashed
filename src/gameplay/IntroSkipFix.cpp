@@ -5,13 +5,8 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/SehMemory.h"
 
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
@@ -35,8 +30,6 @@ namespace {
 // ============================================================================
 // Verified NFS14.exe v1.4.0.0 x64 Addresses, Vtables, Offsets & Signatures
 // ============================================================================
-
-constexpr uintptr_t kExeImageBase = 0x140000000ULL;
 
 // Target FrontEnd startup movie assets in Data/Win32/Levels/FrontEnd/FrontEnd.sb
 // (levels/frontend/highqualitysplashflow/layer0_highqualitysplashflow_schematic).
@@ -62,12 +55,18 @@ constexpr uint32_t kEventOnMovieDone      = 0x5F7A2F17u; // "OnMovieDone"
 constexpr uint32_t kEventEnable           = 0x8BA423E4u; // "Enable" (UIScreenRenderEntityData)
 constexpr uint32_t kEventSkipAttractOut   = 0xBCB68BC6u; // HighQualitySplashFlow native AttractScreen bypass
 
-// Verified SplashFlow DataContainer vtables & offsets (NFS14.exe v1.4.0.0 x64)
+// Verified SplashFlow & AttractScreen DataContainer vtables & offsets (NFS14.exe v1.4.0.0 x64)
 constexpr uintptr_t kVtableInterfaceDescriptorData  = 0x141419AC8ULL;
+constexpr uintptr_t kVtableDelayEntityData          = 0x14141A398ULL;
 constexpr uintptr_t kVtablePlayVideoEntityData      = 0x14148F510ULL;
 constexpr uintptr_t kVtableUIScreenRenderEntityData = 0x1414AB838ULL;
 constexpr size_t    kOffSubWorldInterface           = 0x28ULL; // DataBusData::Interface
 constexpr size_t    kOffEntityBusEventConnections   = 0x38ULL; // EntityBusData::EventConnections
+constexpr size_t    kOffObjectBlueprintObject       = 0x40ULL; // UIWidgetBlueprint::Object
+constexpr size_t    kOffWidgetEntityComponents      = 0x30ULL; // UIWidgetEntityData::Components
+constexpr size_t    kOffDelayEntityDelay            = 0x18ULL; // DelayEntityData::Delay (float, vanilla 4.0f)
+constexpr size_t    kOffDelayEntityAutoStart        = 0x20ULL; // DelayEntityData::AutoStart (bool, 1 on Inst #14)
+constexpr float     kVanillaAttractDelaySec         = 4.0f;
 
 struct SplashEventConnectionView {
     uintptr_t source;
@@ -143,6 +142,10 @@ constexpr uint32_t kEventIdBootSignIn      = 0xC7C3EA71U; // "SignIn" (FrontEnd 
 constexpr uint32_t kEventIdSignInSucceeded = 0xB7EAD0D2U; // "SignInSucceeded" (destroys AttractScreen immediately & pulses layer7_dlccheck once)
 constexpr uintptr_t kAddrVideoSlotStopAndDone     = 0x1403597C0ULL;
 constexpr uintptr_t kAddrVideoSlotStopAndDoneEnd  = 0x140359977ULL;
+constexpr uintptr_t kAddrVideoSlotUpdate          = 0x14035A740ULL;
+constexpr uintptr_t kAddrVideoSlotUpdateEnd       = 0x14035A7DCULL;
+constexpr uintptr_t kAddrVideoSlotRender          = 0x1403531A0ULL;
+constexpr uintptr_t kAddrVideoSlotRenderEnd       = 0x140353227ULL;
 constexpr uintptr_t kAddrInputCacheGetLevel       = 0x14028AB50ULL;
 constexpr uintptr_t kAddrInputCacheGetLevelEnd    = 0x14028AB8AULL;
 constexpr uintptr_t kGlobalBorderInputNodePtr     = 0x141D037E0ULL; // read @ 0x14028B660
@@ -203,6 +206,14 @@ constexpr uint8_t kSigVideoSlotStopAndDone[16] = {
     0x48, 0x8B, 0xC4, 0x48, 0x89, 0x48, 0x08, 0x57,
     0x48, 0x81, 0xEC, 0x80, 0x00, 0x00, 0x00, 0x48,
 };
+constexpr uint8_t kSigVideoSlotUpdate[15] = {
+    0x40, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7,
+    0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF,
+};
+constexpr uint8_t kSigVideoSlotRender[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+    0xEC, 0x20, 0x0F, 0xB6, 0x81, 0xF0, 0x00, 0x00,
+};
 constexpr uint8_t kSigUISystemUpdate[16] = {
     0x48, 0x8B, 0xC4, 0x55, 0x56, 0x57, 0x41, 0x54,
     0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83,
@@ -251,6 +262,61 @@ FnUISystemUpdate     g_origUISystemUpdate       = nullptr;
 FnUISystemUpdate     g_origRaceUISystemUpdate   = nullptr;
 std::atomic<FnEntityEvent> g_origClientPresenceEvent{nullptr};
 std::atomic<uint32_t>      g_activePresenceCalls{0};
+
+// Vanilla Frostbite VideoSlot::moviePlayer (+0x08) UAF race fix:
+// VideoSlot::render (0x1403531A0, render thread) calls VideoSlot::stopAndFireDone (0x1403597C0),
+// which runs RtlDeleteCriticalSection + free(moviePlayer) BEFORE nulling slot->moviePlayer (+0x08).
+// Meanwhile VideoSlot::update (0x14035A740, main thread) reads slot->moviePlayer outside slot+0x30
+// and enters moviePlayer->cs (+0x10), crashing at ntdll!RtlEnterCriticalSection (DebugInfo == NULL)
+// at high FPS whenever any video finishes naturally (e.g. Rivals_Logo_Boot_Flow_G4 at t=9.5s).
+// Serializing update / render / stopAndFireDone with a re-entrant CRITICAL_SECTION fixes both
+// render->stop vs main->update AND main->stop vs render->draw races with zero lock-order inversion.
+CRITICAL_SECTION                 g_videoSlotMovieCs{};
+std::atomic<bool>                g_videoSlotMovieCsInit{false};
+std::atomic<uint32_t>            g_activeVideoSlotCalls{0};
+ru::NoDestruct<SafetyHookInline> g_videoSlotUpdateHook{};
+ru::NoDestruct<SafetyHookInline> g_videoSlotRenderHook{};
+ru::NoDestruct<SafetyHookInline> g_videoSlotStopDoneHook{};
+
+struct ScopedCsLock {
+    CRITICAL_SECTION* cs;
+    explicit ScopedCsLock(CRITICAL_SECTION* c) noexcept : cs(c) {
+        if (cs) {
+            EnterCriticalSection(cs);
+        }
+    }
+    ~ScopedCsLock() noexcept {
+        if (cs) {
+            LeaveCriticalSection(cs);
+        }
+    }
+    ScopedCsLock(const ScopedCsLock&) = delete;
+    ScopedCsLock& operator=(const ScopedCsLock&) = delete;
+};
+
+void __fastcall Hooked_VideoSlotUpdate(void* videoSlot) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVideoSlotCalls);
+    ScopedCsLock lock(g_videoSlotMovieCsInit.load(std::memory_order_acquire) ? &g_videoSlotMovieCs : nullptr);
+    if (*g_videoSlotUpdateHook) {
+        g_videoSlotUpdateHook->call<void>(videoSlot);
+    }
+}
+
+void __fastcall Hooked_VideoSlotRender(void* videoSlot, void* renderCtx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVideoSlotCalls);
+    ScopedCsLock lock(g_videoSlotMovieCsInit.load(std::memory_order_acquire) ? &g_videoSlotMovieCs : nullptr);
+    if (*g_videoSlotRenderHook) {
+        g_videoSlotRenderHook->call<void>(videoSlot, renderCtx);
+    }
+}
+
+void __fastcall Hooked_VideoSlotStopAndDone(void* videoSlot, bool clearQueued) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVideoSlotCalls);
+    ScopedCsLock lock(g_videoSlotMovieCsInit.load(std::memory_order_acquire) ? &g_videoSlotMovieCs : nullptr);
+    if (*g_videoSlotStopDoneHook) {
+        g_videoSlotStopDoneHook->call<void>(videoSlot, clearQueued);
+    }
+}
 
 // ============================================================================
 // Redirector-Aware Blaze Sign-In Detection (Zero Static Imports, Loader-Lock Safe)
@@ -344,14 +410,6 @@ struct ScopedHeapBuffer {
     ScopedHeapBuffer(const ScopedHeapBuffer&) = delete;
     ScopedHeapBuffer& operator=(const ScopedHeapBuffer&) = delete;
 };
-
-HMODULE LoadSystemDllDynamic(const wchar_t* dllName) noexcept {
-    HMODULE mod = LoadLibraryExW(dllName, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!mod) {
-        mod = LoadLibraryW(dllName);
-    }
-    return mod;
-}
 
 template <typename TableT, typename FnQuery>
 bool QueryTcpTableBuffer(FnQuery fn, ScopedHeapBuffer& outBuf) noexcept {
@@ -465,7 +523,7 @@ private:
             return m_iphlpMod.mod != nullptr;
         }
         m_probed = true;
-        m_iphlpMod.mod = LoadSystemDllDynamic(L"iphlpapi.dll");
+        m_iphlpMod.mod = LoadLibraryW(L"iphlpapi.dll");
         if (!m_iphlpMod.mod) {
             return false;
         }
@@ -618,7 +676,7 @@ void ProbeCustomBlazeRedirector(const RedirectorProbeContext& ctx) noexcept {
     using FnGetAddrInfoW = INT(WSAAPI*)(PCWSTR, PCWSTR, const ADDRINFOW*, PADDRINFOW*);
 
     ScopedModuleHandle ws2Mod;
-    ws2Mod.mod = LoadSystemDllDynamic(L"ws2_32.dll");
+    ws2Mod.mod = LoadLibraryW(L"ws2_32.dll");
     if (!ws2Mod.mod) {
         log::Debug("StartupFlow: failed to load ws2_32.dll dynamically (err=%lu).", GetLastError());
         return;
@@ -1016,7 +1074,9 @@ uint32_t g_gameIntroDataId = 0;
 bool g_delayedLoopPlayFired       = false;
 bool g_suppressNextDelayedLoopPlay = false;
 bool g_logoLoopStopRequested      = false;
-std::atomic<bool> g_splashFlowBypassedAttract{false};
+std::atomic<bool>      g_splashFlowBypassedAttract{false};
+std::atomic<bool>      g_bootLogoManuallySkipped{false};
+std::atomic<uintptr_t> g_cachedAttractDelayData{0};
 
 // ============================================================================
 // XInput Dynamic Binding (No Static Import Dependency)
@@ -1108,23 +1168,6 @@ constexpr float kHeldSkipIgnoreSec     = 0.15f;        // ~4.5 frames @ 30 FPS p
 ULONGLONG     g_xinputRetryTick[4]{};
 bool          g_xinputConnected[4]{true, true, true, true};
 
-constexpr bool IsValidUserPtr(uintptr_t addr) noexcept {
-    return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
-}
-
-bool VerifyPdataFunctionBounds(uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
-    DWORD64 imageBase = 0;
-    const RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(
-        static_cast<DWORD64>(expectedBegin),
-        &imageBase,
-        nullptr);
-    if (!rf || imageBase != kExeImageBase) {
-        return false;
-    }
-    return (imageBase + static_cast<uintptr_t>(rf->BeginAddress)) == expectedBegin &&
-           (imageBase + static_cast<uintptr_t>(rf->EndAddress)) == expectedEnd;
-}
-
 // ============================================================================
 // SEH-Guarded Low-Level Frostbite Struct Readers & Mutators
 // ============================================================================
@@ -1140,7 +1183,7 @@ bool ReadPlayVideoEntityInfoSeh(
     outMovieName = nullptr;
     outIsPlaying = false;
 
-    if (!IsValidUserPtr(entityAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(entityAddr)) {
         return false;
     }
 
@@ -1149,14 +1192,14 @@ bool ReadPlayVideoEntityInfoSeh(
         outDataAddr  = *reinterpret_cast<const uintptr_t*>(entityAddr + kOffEntityData);
         outIsPlaying = (*reinterpret_cast<const uint8_t*>(entityAddr + kOffEntityIsPlaying) != 0);
 
-        if (!IsValidUserPtr(outDataAddr)) {
+        if (!ru::seh::IsPlausibleUserPtr(outDataAddr)) {
             return false;
         }
 
         const uintptr_t movieAsset = *reinterpret_cast<const uintptr_t*>(outDataAddr + kOffDataMovieAsset);
-        if (IsValidUserPtr(movieAsset)) {
+        if (ru::seh::IsPlausibleUserPtr(movieAsset)) {
             const char* namePtr = *reinterpret_cast<const char* const*>(movieAsset + kOffAssetName);
-            if (IsValidUserPtr(reinterpret_cast<uintptr_t>(namePtr)) && namePtr[0] != '\0') {
+            if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(namePtr)) && namePtr[0] != '\0') {
                 outMovieName = namePtr;
             }
         }
@@ -1173,7 +1216,7 @@ bool ReadPlayVideoEntityInfoSeh(
 bool ReadEntityEventIdSeh(const void* entityEvent, uint32_t& outEventId) noexcept {
     outEventId = 0;
     const auto addr = reinterpret_cast<uintptr_t>(entityEvent);
-    if (!IsValidUserPtr(addr)) {
+    if (!ru::seh::IsPlausibleUserPtr(addr)) {
         return false;
     }
     __try {
@@ -1219,7 +1262,7 @@ struct VideoSlotSnapshot {
 bool InspectVideoSlotSeh(uintptr_t slotAddr, VideoSlotSnapshot& outSnap) noexcept {
     outSnap = {};
     outSnap.slotAddr = slotAddr;
-    if (!IsValidUserPtr(slotAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(slotAddr)) {
         return false;
     }
     __try {
@@ -1231,12 +1274,12 @@ bool InspectVideoSlotSeh(uintptr_t slotAddr, VideoSlotSnapshot& outSnap) noexcep
         const char* idCstr         = *reinterpret_cast<const char* const*>(slotAddr + kOffSlotVideoIdCstr);
 
         outSnap.stopGuardClear     = (stopGuard == 0);
-        outSnap.hasMoviePlayer     = IsValidUserPtr(playerPtr);
+        outSnap.hasMoviePlayer     = ru::seh::IsPlausibleUserPtr(playerPtr);
         outSnap.isPlaying          = (isPlaying != 0);
         outSnap.hasQueuedStart     = (queuedStart != 0);
         outSnap.hasStartedPlayback = (startedPlay != 0);
 
-        if (IsValidUserPtr(reinterpret_cast<uintptr_t>(idCstr))) {
+        if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(idCstr))) {
             uint32_t parsed = 0;
             if (ParseUnsignedDecimalId(idCstr, parsed)) {
                 outSnap.videoDataId = parsed;
@@ -1251,7 +1294,7 @@ bool InspectVideoSlotSeh(uintptr_t slotAddr, VideoSlotSnapshot& outSnap) noexcep
 }
 
 void ForceSlotAllowSkipSeh(uintptr_t slotAddr) noexcept {
-    if (!IsValidUserPtr(slotAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(slotAddr)) {
         return;
     }
     __try {
@@ -1261,12 +1304,12 @@ void ForceSlotAllowSkipSeh(uintptr_t slotAddr) noexcept {
 }
 
 void SetUIInputIgnoreTimerAtLeastSeh(uintptr_t uiSystemAddr, float minSeconds) noexcept {
-    if (!IsValidUserPtr(uiSystemAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(uiSystemAddr)) {
         return;
     }
     __try {
         const uintptr_t inputMgr = *reinterpret_cast<const uintptr_t*>(uiSystemAddr + kOffUISystemInputMgr);
-        if (!IsValidUserPtr(inputMgr)) {
+        if (!ru::seh::IsPlausibleUserPtr(inputMgr)) {
             return;
         }
         float* timerPtr = reinterpret_cast<float*>(inputMgr + kOffUIInputIgnoreTimer);
@@ -1281,23 +1324,23 @@ void SetUIInputIgnoreTimerAtLeastSeh(uintptr_t uiSystemAddr, float minSeconds) n
 void SampleFrostbiteUIActionsSeh(uintptr_t uiSystemAddr, uint64_t (&outActionBits)[2]) noexcept {
     outActionBits[0] = 0;
     outActionBits[1] = 0;
-    if (!IsValidUserPtr(uiSystemAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(uiSystemAddr)) {
         return;
     }
     __try {
         const uintptr_t borderInputNode = *reinterpret_cast<const uintptr_t*>(kGlobalBorderInputNodePtr);
         const uintptr_t inputMgr        = *reinterpret_cast<const uintptr_t*>(uiSystemAddr + kOffUISystemInputMgr);
-        if (!IsValidUserPtr(borderInputNode) || !IsValidUserPtr(inputMgr)) {
+        if (!ru::seh::IsPlausibleUserPtr(borderInputNode) || !ru::seh::IsPlausibleUserPtr(inputMgr)) {
             return;
         }
         const uintptr_t inputCache = *reinterpret_cast<const uintptr_t*>(borderInputNode + 0x70ULL);
-        if (!IsValidUserPtr(inputCache)) {
+        if (!ru::seh::IsPlausibleUserPtr(inputCache)) {
             return;
         }
 
         const auto* begin = *reinterpret_cast<const int32_t* const*>(inputMgr + kOffUIInputActionVecBegin);
         const auto* end   = *reinterpret_cast<const int32_t* const*>(inputMgr + kOffUIInputActionVecEnd);
-        if (!IsValidUserPtr(reinterpret_cast<uintptr_t>(begin)) || end <= begin) {
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) || end <= begin) {
             return;
         }
 
@@ -1538,17 +1581,17 @@ bool EqualsAssetNameIgnoreCase(const char* a, const char* b) noexcept {
 }
 
 bool RewireSplashFlowBypassAttractScreenSeh(uintptr_t subWorldAddr) noexcept {
-    if (!IsValidUserPtr(subWorldAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(subWorldAddr)) {
         return false;
     }
     __try {
         const uintptr_t ifaceAddr = *reinterpret_cast<const uintptr_t*>(subWorldAddr + kOffSubWorldInterface);
-        if (!IsValidUserPtr(ifaceAddr) ||
+        if (!ru::seh::IsPlausibleUserPtr(ifaceAddr) ||
             *reinterpret_cast<const uintptr_t*>(ifaceAddr) != kVtableInterfaceDescriptorData) {
             return false;
         }
         const uintptr_t connsArr = *reinterpret_cast<const uintptr_t*>(subWorldAddr + kOffEntityBusEventConnections);
-        if (!IsValidUserPtr(connsArr)) {
+        if (!ru::seh::IsPlausibleUserPtr(connsArr)) {
             return false;
         }
         const int32_t count = *reinterpret_cast<const int32_t*>(connsArr - sizeof(int32_t));
@@ -1576,7 +1619,7 @@ bool RewireSplashFlowBypassAttractScreenSeh(uintptr_t subWorldAddr) noexcept {
             if (c.sourceEventId != kEventOnMovieDone || c.targetEventId != kEventEnable) {
                 continue;
             }
-            if (!IsValidUserPtr(c.source) || !IsValidUserPtr(c.target)) {
+            if (!ru::seh::IsPlausibleUserPtr(c.source) || !ru::seh::IsPlausibleUserPtr(c.target)) {
                 continue;
             }
             if (*reinterpret_cast<const uintptr_t*>(c.source) != kVtablePlayVideoEntityData ||
@@ -1584,11 +1627,11 @@ bool RewireSplashFlowBypassAttractScreenSeh(uintptr_t subWorldAddr) noexcept {
                 continue;
             }
             const uintptr_t movieAsset = *reinterpret_cast<const uintptr_t*>(c.source + kOffDataMovieAsset);
-            if (!IsValidUserPtr(movieAsset)) {
+            if (!ru::seh::IsPlausibleUserPtr(movieAsset)) {
                 continue;
             }
             const char* movieName = *reinterpret_cast<const char* const*>(movieAsset + kOffAssetName);
-            if (!IsValidUserPtr(reinterpret_cast<uintptr_t>(movieName)) ||
+            if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(movieName)) ||
                 !EqualsAssetNameIgnoreCase(movieName, kMovieBootLogo)) {
                 continue;
             }
@@ -1602,6 +1645,80 @@ bool RewireSplashFlowBypassAttractScreenSeh(uintptr_t subWorldAddr) noexcept {
     }
 }
 
+bool PatchAttractDelayEntityDataSeh(uintptr_t delayDataAddr, float targetDelaySec) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(delayDataAddr)) {
+        return false;
+    }
+    __try {
+        if (*reinterpret_cast<const uintptr_t*>(delayDataAddr) != kVtableDelayEntityData) {
+            return false;
+        }
+        // Only patch AttractScreen Inst #14 (AutoStart == 1, initial 4.0s wait before Enter/A prompt).
+        // Never touch Inst #15 (AutoStart == 0, Delay == 1.0s) or any post-Enter transition timers.
+        if (*reinterpret_cast<const uint8_t*>(delayDataAddr + kOffDelayEntityAutoStart) == 0u) {
+            return false;
+        }
+        auto* delayPtr = reinterpret_cast<float*>(delayDataAddr + kOffDelayEntityDelay);
+        const float cur = *delayPtr;
+        if (!std::isfinite(cur) || cur < 0.0f || cur > 5.0f) {
+            return false;
+        }
+        *delayPtr = targetDelaySec;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool FindAndPatchAttractDelaySeh(
+    uintptr_t widgetBpAddr,
+    float targetDelaySec,
+    uintptr_t& outDelayDataAddr) noexcept {
+    outDelayDataAddr = 0;
+    if (!ru::seh::IsPlausibleUserPtr(widgetBpAddr)) {
+        return false;
+    }
+    __try {
+        const uintptr_t widgetData = *reinterpret_cast<const uintptr_t*>(widgetBpAddr + kOffObjectBlueprintObject);
+        if (!ru::seh::IsPlausibleUserPtr(widgetData)) {
+            return false;
+        }
+        const uintptr_t compArr = *reinterpret_cast<const uintptr_t*>(widgetData + kOffWidgetEntityComponents);
+        if (!ru::seh::IsPlausibleUserPtr(compArr)) {
+            return false;
+        }
+        const int32_t count = *reinterpret_cast<const int32_t*>(compArr - sizeof(int32_t));
+        if (count <= 0 || count > 256) {
+            return false;
+        }
+        const auto* comps = reinterpret_cast<const uintptr_t*>(compArr);
+        for (int32_t i = 0; i < count; ++i) {
+            const uintptr_t elem = comps[i];
+            if (!ru::seh::IsPlausibleUserPtr(elem)) {
+                continue;
+            }
+            if (*reinterpret_cast<const uintptr_t*>(elem) != kVtableDelayEntityData) {
+                continue;
+            }
+            if (*reinterpret_cast<const uint8_t*>(elem + kOffDelayEntityAutoStart) == 0u) {
+                continue;
+            }
+            auto* delayPtr = reinterpret_cast<float*>(elem + kOffDelayEntityDelay);
+            const float cur = *delayPtr;
+            if (!std::isfinite(cur) || cur < 0.0f || cur > 5.0f) {
+                continue;
+            }
+            *delayPtr        = targetDelaySec;
+            outDelayDataAddr = elem;
+            return true;
+        }
+        return false;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outDelayDataAddr = 0;
+        return false;
+    }
+}
+
 void OnPreInstantiateBootflowBlueprint(void* dataBusPtr, const char* rawAssetName) {
     if (!dataBusPtr || !rawAssetName || rawAssetName[0] == '\0') {
         return;
@@ -1609,6 +1726,8 @@ void OnPreInstantiateBootflowBlueprint(void* dataBusPtr, const char* rawAssetNam
 
     if (EqualsAssetNameIgnoreCase(rawAssetName, "Levels/FrontEnd/HighQualitySplashFlow") ||
         EqualsAssetNameIgnoreCase(rawAssetName, "Levels/FrontEnd/SplashFlow")) {
+        g_bootLogoManuallySkipped.store(false, std::memory_order_release);
+        g_cachedAttractDelayData.store(0u, std::memory_order_release);
         bool bypassed = false;
         if (g_skipIntroEnabled.load(std::memory_order_acquire) &&
             RewireSplashFlowBypassAttractScreenSeh(reinterpret_cast<uintptr_t>(dataBusPtr))) {
@@ -1617,6 +1736,19 @@ void OnPreInstantiateBootflowBlueprint(void* dataBusPtr, const char* rawAssetNam
                       rawAssetName);
         }
         g_splashFlowBypassedAttract.store(bypassed, std::memory_order_release);
+        return;
+    }
+
+    if (EqualsAssetNameIgnoreCase(rawAssetName, "UI/Bootflow/AttractScreen")) {
+        const bool skipWait = g_bootLogoManuallySkipped.load(std::memory_order_acquire);
+        const float targetDelay = skipWait ? 0.0f : kVanillaAttractDelaySec;
+        uintptr_t delayDataAddr = 0;
+        if (FindAndPatchAttractDelaySeh(reinterpret_cast<uintptr_t>(dataBusPtr), targetDelay, delayDataAddr)) {
+            g_cachedAttractDelayData.store(delayDataAddr, std::memory_order_release);
+            log::Info("IntroSkipFix: Set UI/Bootflow/AttractScreen initial delay to %.1fs (manualIntroSkip=%d).",
+                      targetDelay,
+                      skipWait ? 1 : 0);
+        }
     }
 }
 
@@ -1748,6 +1880,10 @@ void __fastcall Hooked_PlayVideoEvent(void* self, void* entityEvent) {
             g_delayedLoopPlayFired        = false;
             g_suppressNextDelayedLoopPlay = false;
             g_logoLoopStopRequested       = false;
+            g_bootLogoManuallySkipped.store(false, std::memory_order_release);
+            if (const uintptr_t cachedDelay = g_cachedAttractDelayData.load(std::memory_order_acquire)) {
+                (void)PatchAttractDelayEntityDataSeh(cachedDelay, kVanillaAttractDelaySec);
+            }
         } else {
             g_gameIntroEntity = entityAddr;
             g_gameIntroDataId = dataId;
@@ -1930,6 +2066,15 @@ void PreUpdateUISystemVideoSkip(void* uiSystem, float deltaTime) {
                 log::Info("IntroSkipFix: Skipping startup movie '%s' on user input.",
                           DescribeMovieKind(activeKind));
 
+                if (activeKind == IntroMovieKind::BootLogo) {
+                    g_bootLogoManuallySkipped.store(true, std::memory_order_release);
+                    if (const uintptr_t cachedDelay = g_cachedAttractDelayData.load(std::memory_order_acquire)) {
+                        if (PatchAttractDelayEntityDataSeh(cachedDelay, 0.0f)) {
+                            log::Info("IntroSkipFix: Zeroed pre-instantiated AttractScreen 4.0s wait after manual intro skip.");
+                        }
+                    }
+                }
+
                 auto stopDone = reinterpret_cast<FnVideoSlotStopDone>(kAddrVideoSlotStopAndDone);
                 stopDone(reinterpret_cast<void*>(activeIntroSlot), false);
 
@@ -2005,17 +2150,17 @@ void InstallIntroSkipFixes(bool skipIntro, bool skippableWithAnyKey) {
     }
 
     // 1. Verify .pdata RUNTIME_FUNCTION bounds for every hooked and directly invoked function
-    if (!VerifyPdataFunctionBounds(kAddrPlayVideoCreate, kAddrPlayVideoCreateEnd) ||
-        !VerifyPdataFunctionBounds(kAddrPlayVideoEvent, kAddrPlayVideoEventEnd) ||
-        !VerifyPdataFunctionBounds(kAddrPlayVideoOnDeinit, kAddrPlayVideoOnDeinitEnd) ||
-        !VerifyPdataFunctionBounds(kAddrPlayVideoOnMessage, kAddrPlayVideoOnMessageEnd) ||
-        !VerifyPdataFunctionBounds(kAddrPlayVideoDtor, kAddrPlayVideoDtorEnd) ||
-        !VerifyPdataFunctionBounds(kAddrPlayVideoPlay, kAddrPlayVideoPlayEnd) ||
-        !VerifyPdataFunctionBounds(kAddrVideoSlotStopAndDone, kAddrVideoSlotStopAndDoneEnd) ||
-        !VerifyPdataFunctionBounds(kAddrUISystemUpdate, kAddrUISystemUpdateEnd) ||
-        !VerifyPdataFunctionBounds(kAddrRaceUISystemUpdate, kAddrRaceUISystemUpdateEnd) ||
-        !VerifyPdataFunctionBounds(kAddrEntityFireEvent, kAddrEntityFireEventEnd) ||
-        !VerifyPdataFunctionBounds(kAddrInputCacheGetLevel, kAddrInputCacheGetLevelEnd)) {
+    if (!ru::hooks::VerifyFunctionPdata(kAddrPlayVideoCreate, kAddrPlayVideoCreateEnd, "ClientPlayVideoEntity::create", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrPlayVideoEvent, kAddrPlayVideoEventEnd, "ClientPlayVideoEntity::event", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrPlayVideoOnDeinit, kAddrPlayVideoOnDeinitEnd, "ClientPlayVideoEntity::onDeinit", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrPlayVideoOnMessage, kAddrPlayVideoOnMessageEnd, "ClientPlayVideoEntity::onMessage", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrPlayVideoDtor, kAddrPlayVideoDtorEnd, "ClientPlayVideoEntity::dtor", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrPlayVideoPlay, kAddrPlayVideoPlayEnd, "ClientPlayVideo::play", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrVideoSlotStopAndDone, kAddrVideoSlotStopAndDoneEnd, "VideoSlot::stopAndDone", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrUISystemUpdate, kAddrUISystemUpdateEnd, "UISystem::update", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrRaceUISystemUpdate, kAddrRaceUISystemUpdateEnd, "RaceUISystem::update", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrEntityFireEvent, kAddrEntityFireEventEnd, "Entity::fireEvent", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrInputCacheGetLevel, kAddrInputCacheGetLevelEnd, "InputCache::getLevel", true)) {
         g_hooksInstalled.store(false, std::memory_order_release);
         log::Warn("IntroSkipFix: .pdata RUNTIME_FUNCTION bounds verification failed; aborting hooks.");
         return;
@@ -2138,8 +2283,50 @@ void InstallIntroSkipFixes(bool skipIntro, bool skippableWithAnyKey) {
     fb_patch::RegisterPreInstantiateCallback(&OnPreInstantiateBootflowBlueprint);
     fb_patch::InstallBlueprintPatcher();
 
-    log::Info("IntroSkipFix: Installed startup intro hooks (SkipIntro=%d, SkippableAnyKey=%d).",
-              skipIntro ? 1 : 0, skippableWithAnyKey ? 1 : 0);
+    // 6. Install VideoSlot moviePlayer lifetime serializer (fixes high-FPS UAF crash in VideoSlot::update)
+    if (!g_videoSlotMovieCsInit.load(std::memory_order_acquire)) {
+        if (InitializeCriticalSectionEx(&g_videoSlotMovieCs, 4000u, 0u)) {
+            g_videoSlotMovieCsInit.store(true, std::memory_order_release);
+        }
+    }
+    bool videoSlotRaceFixed = false;
+    if (g_videoSlotMovieCsInit.load(std::memory_order_acquire)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeVideoSlotCalls, 200);
+        if (tx.AddInlineVerified(
+                g_videoSlotUpdateHook,
+                kAddrVideoSlotUpdate,
+                kAddrVideoSlotUpdateEnd,
+                kSigVideoSlotUpdate,
+                sizeof(kSigVideoSlotUpdate),
+                reinterpret_cast<void*>(&Hooked_VideoSlotUpdate),
+                "VideoSlot::update",
+                true) &&
+            tx.AddInlineVerified(
+                g_videoSlotRenderHook,
+                kAddrVideoSlotRender,
+                kAddrVideoSlotRenderEnd,
+                kSigVideoSlotRender,
+                sizeof(kSigVideoSlotRender),
+                reinterpret_cast<void*>(&Hooked_VideoSlotRender),
+                "VideoSlot::render",
+                true) &&
+            tx.AddInlineVerified(
+                g_videoSlotStopDoneHook,
+                kAddrVideoSlotStopAndDone,
+                kAddrVideoSlotStopAndDoneEnd,
+                kSigVideoSlotStopAndDone,
+                sizeof(kSigVideoSlotStopAndDone),
+                reinterpret_cast<void*>(&Hooked_VideoSlotStopAndDone),
+                "VideoSlot::stopAndFireDone",
+                true)) {
+            tx.Commit();
+            videoSlotRaceFixed = true;
+        }
+    }
+
+    log::Info("IntroSkipFix: Installed startup intro hooks (SkipIntro=%d, SkippableAnyKey=%d, VideoSlotUafFix=%d).",
+              skipIntro ? 1 : 0, skippableWithAnyKey ? 1 : 0, videoSlotRaceFixed ? 1 : 0);
 }
 
 void SetSkipIntroEnabled(bool enabled) {
@@ -2304,6 +2491,18 @@ void ShutdownStartupPopupBypassHook() {
             nullptr);
         (void)ru::hooks::DrainActiveCalls(g_activePresenceCalls, 200);
         g_origClientPresenceEvent.store(nullptr, std::memory_order_release);
+    }
+
+    if (*g_videoSlotUpdateHook)   g_videoSlotUpdateHook->disable();
+    if (*g_videoSlotRenderHook)   g_videoSlotRenderHook->disable();
+    if (*g_videoSlotStopDoneHook) g_videoSlotStopDoneHook->disable();
+    if (ru::hooks::DrainActiveCalls(g_activeVideoSlotCalls, 200)) {
+        if (*g_videoSlotUpdateHook)   g_videoSlotUpdateHook->reset();
+        if (*g_videoSlotRenderHook)   g_videoSlotRenderHook->reset();
+        if (*g_videoSlotStopDoneHook) g_videoSlotStopDoneHook->reset();
+        if (g_videoSlotMovieCsInit.exchange(false, std::memory_order_acq_rel)) {
+            DeleteCriticalSection(&g_videoSlotMovieCs);
+        }
     }
 }
 
