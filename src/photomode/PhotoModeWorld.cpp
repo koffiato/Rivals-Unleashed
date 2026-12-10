@@ -2816,7 +2816,8 @@ void InstallPhotoModeWorld() noexcept {
         g_hookLightPostPhysSync, kAddrLightPostPhysSync, kAddrLightPostPhysSyncEnd,
         kPrologueLightPostPhysSync, reinterpret_cast<void*>(&Hook_Light_OnPostPhysicsUpdateSync),
         "ClientRaceLightComponent::onPostPhysicsUpdateSync");
-    const bool okAnim = !ru::interp::IsActiveAeroInterpolationPatched()
+    const bool animHandledByDriverAndAero = ru::interp::IsActiveAeroInterpolationPatched();
+    const bool okAnim = !animHandledByDriverAndAero
                             ? installOne(
                                   g_hookAnimPostPhysSync, kAddrAnimPostPhysSync, kAddrAnimPostPhysSyncEnd,
                                   kPrologueAnimPostPhysSync, reinterpret_cast<void*>(&Hook_Anim_OnPostPhysicsUpdateSync),
@@ -2841,10 +2842,11 @@ void InstallPhotoModeWorld() noexcept {
     g_valTrackHelpersVerified.store(okValTrack, std::memory_order_release);
 
     g_worldHooksInstalled.store(true, std::memory_order_release);
+    const char* animStatus = animHandledByDriverAndAero ? "skipped" : (okAnim ? "1" : "0");
     ru::log::Info(
-        "PhotoModeWorld: installed hooks (todUpd=%d todBlend=%d weather=%d driver=%d light=%d anim=%d seq=%d valTrack=%d).",
+        "PhotoModeWorld: installed hooks (todUpd=%d todBlend=%d weather=%d driver=%d light=%d anim=%s seq=%d valTrack=%d).",
         okTodUpd ? 1 : 0, okTodBlend ? 1 : 0, okWeather ? 1 : 0,
-        okDriver ? 1 : 0, okLight ? 1 : 0, okAnim ? 1 : 0,
+        okDriver ? 1 : 0, okLight ? 1 : 0, animStatus,
         okSeq ? 1 : 0, okValTrack ? 1 : 0);
 }
 
