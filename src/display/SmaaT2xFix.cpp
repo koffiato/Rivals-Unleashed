@@ -5,6 +5,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
@@ -25,7 +26,6 @@ namespace ru::display {
 namespace {
 
 // Verified NFS14.exe v1.4.0.0 x64 (ImageBase = 0x140000000) addresses & signatures:
-constexpr uintptr_t kExeScanStart = 0x140001000ULL;
 constexpr uintptr_t kRdataStart   = 0x1413AA000ULL;
 constexpr uintptr_t kRdataEnd     = 0x1419F0288ULL;
 
@@ -166,7 +166,8 @@ float3 YCoCgToRGB(float3 ycc)
 
 // Ray-AABB intersection from prevYcc toward box center (Playdead/Inside TAA clip):
 // preserves hue/chroma on bright brake lights, police lightbars, and speculars without color clipping artifacts.
-float3 ClipAABB(float3 aabbMin, float3 aabbMax, float3 prevSample)
+// Returns the clamped color and outputs outClipRatio (0 = inside hull, >0 = how far outside hull prevSample was).
+float3 ClipAABB(float3 aabbMin, float3 aabbMax, float3 prevSample, out float outClipRatio)
 {
     float3 pClip = 0.5 * (aabbMax + aabbMin);
     float3 eClip = 0.5 * (aabbMax - aabbMin) + 1e-5;
@@ -176,8 +177,10 @@ float3 ClipAABB(float3 aabbMin, float3 aabbMax, float3 prevSample)
     float  maUnit = max(aUnit.x, max(aUnit.y, aUnit.z));
     if (maUnit > 1.0)
     {
+        outClipRatio = saturate((maUnit - 1.0) / 3.0);
         return pClip + vClip / maUnit;
     }
+    outClipRatio = 0.0;
     return prevSample;
 }
 
@@ -245,9 +248,11 @@ float4 main(PSInput input) : SV_Target
 
     float3 prevRgb = prevColorTex.SampleLevel(linearClamp, reprojUV, 0.0).rgb;
 
-    // 3. 3x3 YCoCg variance + min/max neighborhood clamping around current SMAA 1x frame.
-    //    Eliminates 1-frame ghosting on moving cops/traffic/wheels/taillights (since Rivals has
-    //    MotionBlurGeometryPassEnable=false) while preserving full 2x RGSS subpixel AA on wires/edges.
+    // 3. Full 3x3 YCoCg min/max neighborhood clamping around current SMAA 1x frame.
+    //    SMAA T2x is a 2-frame FIR (no multi-frame IIR feedback loop), so using the true 3x3
+    //    YCoCg hull prevents moving-car/taillight ghosting without tightening via m1 +/- gamma*sigma
+    //    (which clips 1-px distant foliage/wires asymmetrically across alternating +/-0.25 px RGSS
+    //    jitter phases and causes half-rate brightness strobing).
     float3 c00 = RGBToYCoCg(currColorTex.Load(int3(pxTL, 0)).rgb);
     float3 c10 = RGBToYCoCg(currColorTex.Load(int3(clamp(px + int2( 0, -1), int2(0, 0), maxPx), 0)).rgb);
     float3 c20 = RGBToYCoCg(currColorTex.Load(int3(pxTR, 0)).rgb);
@@ -261,28 +266,16 @@ float4 main(PSInput input) : SV_Target
     float3 minYcc = min(c11, min(min(min(c00, c10), min(c20, c01)), min(min(c21, c02), min(c12, c22))));
     float3 maxYcc = max(c11, max(max(max(c00, c10), max(c20, c01)), max(max(c21, c02), max(c12, c22))));
 
-    float3 m1    = (c00 + c10 + c20 + c01 + c11 + c21 + c02 + c12 + c22) * (1.0 / 9.0);
-    float3 m2    = (c00*c00 + c10*c10 + c20*c20 + c01*c01 + c11*c11 + c21*c21 + c02*c02 + c12*c12 + c22*c22) * (1.0 / 9.0);
-    float3 sigma = sqrt(max(m2 - m1 * m1, 0.0));
+    float  clipRatio  = 0.0;
+    float3 prevYcc    = RGBToYCoCg(prevRgb);
+    float3 clampedYcc = ClipAABB(minYcc, maxYcc, prevYcc, clipRatio);
+    float3 clampedRgb = YCoCgToRGB(clampedYcc);
 
-    // Pixel motion speed (pixels per render frame):
-    // - Near rest (< 0.35 px): wider box (gamma=2.0 clamped to 3x3 min/max) keeps 100% of 1-px wire/specular RGSS.
-    // - Under motion: tightens smoothly to gamma=1.0 to eliminate moving-car and disocclusion ghosting.
-    float velPx    = length(velocityUV * frameSize);
-    float motionT  = saturate((velPx - 0.35) / 8.0);
-    float gamma    = lerp(2.00, 1.00, motionT);
-
-    float3 boxMin  = max(minYcc, m1 - gamma * sigma);
-    float3 boxMax  = min(maxYcc, m1 + gamma * sigma);
-
-    float3 prevYcc     = RGBToYCoCg(prevRgb);
-    float3 clampedYcc  = ClipAABB(boxMin, boxMax, prevYcc);
-    float3 clampedRgb  = YCoCgToRGB(clampedYcc);
-
-    // 4. 2-frame FIR temporal blend:
-    //    True 0.50 weight at rest (exact 2x RGSS averaging of (+0.25,-0.25) and (-0.25,+0.25)),
-    //    tapering gently under high-speed bilinear reprojection to preserve texture sharpness.
-    float blendW = lerp(maxBlendWeight, 0.38, saturate(velPx / 24.0));
+    // 4. True symmetric 2-frame RGSS FIR blend:
+    //    Hold exact 0.50 weight whenever prevYcc lies inside the 3x3 YCoCg hull so the resolved
+    //    pixel centroid stays locked at (0, 0) on both even (+0.25,-0.25) and odd (-0.25,+0.25)
+    //    jitter phases. Taper gently (0.50 -> 0.35) only when ClipAABB rejects a genuine mismatch.
+    float blendW = lerp(maxBlendWeight, 0.35, clipRatio);
     float3 finalRgb = lerp(curr.rgb, clampedRgb, blendW);
 
     return float4(finalRgb, curr.a);
@@ -303,7 +296,6 @@ using FnD3DCompile = HRESULT(WINAPI*)(
     ID3DBlob** ppCode,
     ID3DBlob** ppErrorMsgs);
 
-using FnDrawSmaaTemporalReprojection = void(__fastcall*)(void* ppDrawCtx, void* currTex, void* prevTex, void* velTex);
 using FnPostProcessDrawQuad          = void(__fastcall*)(void* ppDrawCtx);
 using FnRenderViewUpdateMatrices     = void(__fastcall*)(void* renderView);
 
@@ -344,21 +336,6 @@ bool g_canCallUpdateMatrices = false;
 std::atomic<bool> g_installed{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
 std::atomic<bool> g_loggedFirstCustomDraw{false};
-
-constexpr bool IsPlausiblePtr(uintptr_t addr) noexcept {
-    return addr >= 0x10000ULL && addr <= 0x00007FFFFFFEFFFFULL;
-}
-
-bool VerifyPdataFunctionBounds(uintptr_t fnStart, uintptr_t expectedMinEnd) noexcept {
-    DWORD64 imageBase = 0;
-    const PRUNTIME_FUNCTION rtFn = RtlLookupFunctionEntry(fnStart, &imageBase, nullptr);
-    if (!rtFn || imageBase == 0) {
-        return false;
-    }
-    const uintptr_t actualStart = static_cast<uintptr_t>(imageBase) + rtFn->BeginAddress;
-    const uintptr_t actualEnd   = static_cast<uintptr_t>(imageBase) + rtFn->EndAddress;
-    return actualStart == fnStart && actualEnd >= expectedMinEnd;
-}
 
 // Double-precision 4x4 row-major matrix multiplication (C = A * B)
 void MulMat4d(const double A[4][4], const double B[4][4], double C[4][4]) noexcept {
@@ -432,7 +409,7 @@ bool ComputeReprojectionMatrixFromViewsSeh(
     uintptr_t wrViewAddr,
     uintptr_t wrAddr,
     PendingT2xFrame& outFrame) noexcept {
-    if (!IsPlausiblePtr(wrViewAddr) || !IsPlausiblePtr(wrAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(wrViewAddr) || !ru::seh::IsPlausibleUserPtr(wrAddr)) {
         return false;
     }
 
@@ -451,13 +428,13 @@ bool ComputeReprojectionMatrixFromViewsSeh(
 
     __try {
         const uintptr_t wrsAddr = *reinterpret_cast<const uintptr_t*>(wrAddr + kOffWorldRendererSettings);
-        if (!IsPlausiblePtr(wrsAddr)) {
+        if (!ru::seh::IsPlausibleUserPtr(wrsAddr)) {
             return false;
         }
         const uint8_t readOnlyDepth = *reinterpret_cast<const uint8_t*>(wrsAddr + kOffWrsReadOnlyDepthEnable);
         depthTex = *reinterpret_cast<void* const*>(
             wrViewAddr + (readOnlyDepth ? kOffViewDepthTexReadOnly : kOffViewDepthTexFallback));
-        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(depthTex))) {
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(depthTex))) {
             return false;
         }
 
@@ -740,7 +717,7 @@ bool ExecuteCustomTemporalReprojectionSeh(
         const auto ppAddr = reinterpret_cast<uintptr_t>(ppDrawCtx);
         std::memcpy(rcpFrameVec, reinterpret_cast<const void*>(ppAddr + kOffPpDrawCtxRcpFrame), sizeof(rcpFrameVec));
         renderCtxAddr = *reinterpret_cast<const uintptr_t*>(ppAddr + kOffPpDrawCtxRenderContext);
-        if (!IsPlausiblePtr(renderCtxAddr)) {
+        if (!ru::seh::IsPlausibleUserPtr(renderCtxAddr)) {
             return false;
         }
         renderCtxVft = *reinterpret_cast<const uintptr_t*>(renderCtxAddr);
@@ -748,7 +725,7 @@ bool ExecuteCustomTemporalReprojectionSeh(
             return false;
         }
         d3dCtx = *reinterpret_cast<ID3D11DeviceContext* const*>(renderCtxAddr + kOffDx11CtxD3D11Context);
-        if (!IsPlausiblePtr(reinterpret_cast<uintptr_t>(d3dCtx))) {
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(d3dCtx))) {
             return false;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -987,7 +964,11 @@ void InstallSmaaT2xFix() {
         0x48, 0x8B, 0xEC,             // mov rbp, rsp
         0x48,                         // sub rsp, 0x80 (prefix)
     };
-    if (!VerifyPdataFunctionBounds(kAddrDrawSmaaTemporalReprojection, kAddrDrawSmaaTemporalReprojection + 0x170ULL) ||
+    if (!ru::hooks::VerifyFunctionPdata(
+            kAddrDrawSmaaTemporalReprojection,
+            kAddrDrawSmaaTemporalReprojection + 0x170ULL,
+            "PostProcessSystem::drawSmaaTemporalReprojection",
+            false) ||
         !mem::IsMemoryReadable(kAddrDrawSmaaTemporalReprojection, sizeof(kSigDrawSmaaTemporal)) ||
         std::memcmp(reinterpret_cast<const void*>(kAddrDrawSmaaTemporalReprojection),
                     kSigDrawSmaaTemporal,
@@ -1007,7 +988,11 @@ void InstallSmaaT2xFix() {
         0x0F,                               // movaps [rax-0x28], xmm7 (prefix)
     };
     g_canCallUpdateMatrices =
-        VerifyPdataFunctionBounds(kAddrRenderViewUpdateMatrices, kAddrRenderViewUpdateMatrices + 0x200ULL) &&
+        ru::hooks::VerifyFunctionPdata(
+            kAddrRenderViewUpdateMatrices,
+            kAddrRenderViewUpdateMatrices + 0x200ULL,
+            "RenderView::updateMatrices",
+            false) &&
         mem::IsMemoryReadable(kAddrRenderViewUpdateMatrices, sizeof(kSigRenderViewUpdateMatrices)) &&
         std::memcmp(reinterpret_cast<const void*>(kAddrRenderViewUpdateMatrices),
                     kSigRenderViewUpdateMatrices,
