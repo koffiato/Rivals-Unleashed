@@ -5,6 +5,8 @@
 #include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
+#include "core/Memory.h"
+#include "core/NoDestruct.h"
 #include "display/AntiLag2.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -16,6 +18,11 @@
 #include <windows.h>
 #include <d3d11.h>
 
+#pragma warning(push, 0)
+#include <safetyhook.hpp>
+#pragma warning(pop)
+
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -34,9 +41,56 @@ constexpr uint32_t kNvApiIdD3dSetSleepMode     = 0xAC1CA9E0u;
 constexpr uint32_t kNvApiIdD3dSleep            = 0x852CD1D2u;
 constexpr uint32_t kNvApiIdD3dSetLatencyMarker = 0xD9984C05u;
 
-constexpr int32_t  kNvApiOk              = 0;
-constexpr uint32_t kMarkerSimStart       = 0u;
-constexpr uint32_t kMarkerSimEnd         = 1u;
+constexpr int32_t  kNvApiOk                 = 0;
+constexpr uint32_t kMarkerSimStart          = 0u;
+constexpr uint32_t kMarkerSimEnd            = 1u;
+constexpr uint32_t kMarkerRenderSubmitStart = 2u;
+constexpr uint32_t kMarkerRenderSubmitEnd   = 3u;
+constexpr uint32_t kMarkerPresentStart      = 4u;
+constexpr uint32_t kMarkerPresentEnd        = 5u;
+constexpr uint32_t kMarkerInputSample       = 6u;
+
+// Verified NFS14.exe v1.4.0.0 x64 addresses, .pdata bounds, vtable slots & signatures.
+constexpr uintptr_t kAddrClientUpdateInput       = 0x14027C3B0ULL;
+constexpr uintptr_t kAddrClientUpdateInputEnd    = 0x14027C49CULL;
+constexpr uint8_t   kSigClientUpdateInput[16]    = {
+    0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74,
+    0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x0F,
+};
+
+constexpr uintptr_t kAddrBeginFrame              = 0x14029CFE0ULL;
+constexpr uintptr_t kAddrBeginFrameEnd           = 0x14029D699ULL;
+constexpr uintptr_t kAddrBeginFrameDispatch      = 0x14029D49BULL; // Post-skip inline/worker dispatch point
+constexpr uint8_t   kSigBeginFrameDispatch[16]   = {
+    0x44, 0x38, 0xA6, 0x80, 0x00, 0x00, 0x00, 0x0F,
+    0x84, 0x21, 0x01, 0x00, 0x00, 0xE8, 0xD3, 0xB6,
+};
+
+constexpr uintptr_t kAddrGameRendererRender      = 0x1402A6B70ULL;
+constexpr uintptr_t kAddrGameRendererRenderEnd   = 0x1402A72BEULL;
+constexpr size_t    kOffGameRendererFenceFlag    = 0x81ULL;
+constexpr uint8_t   kSigGameRendererRender[16]   = {
+    0x48, 0x8B, 0xC4, 0x55, 0x41, 0x54, 0x41, 0x55,
+    0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0xB8,
+};
+
+constexpr uintptr_t kVtableDx11RenderDevice       = 0x1414E5400ULL;
+constexpr uintptr_t kExpectedDx11DeviceVt0       = 0x1405E3210ULL;
+constexpr uintptr_t kVtableSlotDx11FenceWait     = 0x1414E5420ULL; // vt[4]
+constexpr uintptr_t kAddrDx11FenceWait           = 0x1405E5360ULL;
+constexpr uintptr_t kAddrDx11FenceWaitEnd        = 0x1405E53A1ULL; // Chained .pdata [0x1405E5360..0x1405E564A)
+constexpr uint8_t   kSigDx11FenceWait[16]        = {
+    0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x6C,
+    0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x70, 0x48,
+};
+
+constexpr uintptr_t kVtableSlotDx11PresentScreens = 0x1414E5428ULL; // vt[5]
+constexpr uintptr_t kAddrDx11PresentScreens       = 0x1405EC9D0ULL;
+constexpr uintptr_t kAddrDx11PresentScreensEnd    = 0x1405ECFA2ULL;
+constexpr uint8_t   kSigDx11PresentScreens[16]    = {
+    0x48, 0x8B, 0xC4, 0x57, 0x41, 0x54, 0x41, 0x55,
+    0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC, 0x90,
+};
 
 #pragma pack(push, 8)
 struct NvSetSleepModeParamsV1 {
@@ -72,18 +126,23 @@ static_assert(offsetof(NvLatencyMarkerParamsV1, rsvd) == 32);
 constexpr uint32_t kNvSetSleepModeParamsVer1  = static_cast<uint32_t>(sizeof(NvSetSleepModeParamsV1) | (1u << 16));
 constexpr uint32_t kNvLatencyMarkerParamsVer1 = static_cast<uint32_t>(sizeof(NvLatencyMarkerParamsV1) | (1u << 16));
 
-using PfnNvApiQueryInterface     = void*(__cdecl*)(uint32_t id);
-using PfnNvApiInitialize         = int32_t(__cdecl*)();
-using PfnNvApiUnload             = int32_t(__cdecl*)();
-using PfnNvApiD3dSetSleepMode    = int32_t(__cdecl*)(IUnknown* pDev, NvSetSleepModeParamsV1* pParams);
-using PfnNvApiD3dSleep           = int32_t(__cdecl*)(IUnknown* pDev);
+using PfnNvApiQueryInterface      = void*(__cdecl*)(uint32_t id);
+using PfnNvApiInitialize          = int32_t(__cdecl*)();
+using PfnNvApiUnload              = int32_t(__cdecl*)();
+using PfnNvApiD3dSetSleepMode     = int32_t(__cdecl*)(IUnknown* pDev, NvSetSleepModeParamsV1* pParams);
+using PfnNvApiD3dSleep            = int32_t(__cdecl*)(IUnknown* pDev);
 using PfnNvApiD3dSetLatencyMarker = int32_t(__cdecl*)(IUnknown* pDev, NvLatencyMarkerParamsV1* pParams);
+
+using FnDx11FenceWait      = void(__fastcall*)(void* self, uint32_t frameParam);
+using FnDx11PresentScreens = void(__fastcall*)(void* self, uint8_t doPresent);
 
 SRWLOCK g_initLock   = SRWLOCK_INIT;
 SRWLOCK g_deviceLock = SRWLOCK_INIT;
+SRWLOCK g_fifoLock   = SRWLOCK_INIT;
 
 std::atomic<bool>     g_initAttempted{false};
 std::atomic<bool>     g_available{false};
+std::atomic<bool>     g_markerPipelineReady{false};
 std::atomic<uint32_t> g_activeCalls{0u};
 
 HMODULE                     g_nvapiModule      = nullptr;
@@ -95,17 +154,76 @@ PfnNvApiD3dSleep            g_d3dSleep         = nullptr;
 PfnNvApiD3dSetLatencyMarker g_setLatencyMarker = nullptr;
 ID3D11Device*               g_device           = nullptr;
 
-// Thread-1-owned applied state (all updates occur from Hooked_ClientUpdate).
+// Lazy Reflex-only marker hooks (never armed on non-NVIDIA / Reflex-incapable systems)
+ru::NoDestruct<SafetyHookInline> g_updateInputHook{};
+ru::NoDestruct<SafetyHookMid>    g_beginFrameDispatchHook{};
+ru::NoDestruct<SafetyHookInline> g_gameRendererRenderHook{};
+std::atomic<bool>                g_fenceVtableHooked{false};
+std::atomic<bool>                g_presentScreensVtableHooked{false};
+std::atomic<FnDx11FenceWait>     g_origDx11FenceWait{nullptr};
+std::atomic<FnDx11PresentScreens> g_origDx11PresentScreens{nullptr};
+
+// Main-thread (Thread 1) simulation/input tracking
 bool       g_appliedStateValid    = false;
 ReflexMode g_appliedMode          = ReflexMode::Off;
 uint32_t   g_appliedMinIntervalUs = 0u;
 uint64_t   g_nextFrameId          = 0u;
+std::atomic<uint64_t> g_mainFrameId{0u};
+std::atomic<uint64_t> g_inputSampledFrameId{0u};
 
-struct ActiveSimMarkerState {
+struct ActiveFrameMarker {
     ID3D11Device* device  = nullptr;
     uint64_t      frameId = 0u;
 };
-ActiveSimMarkerState g_activeSimMarker{};
+ActiveFrameMarker g_activeSimMarker{};
+ActiveFrameMarker g_activePresentMarker{};
+
+// Fixed-size FIFO passing exact main-thread frameIDs into GameRenderer::render
+constexpr size_t kRenderFifoCap = 16u;
+std::array<uint64_t, kRenderFifoCap> g_renderFrameFifo{};
+size_t g_fifoHead  = 0u;
+size_t g_fifoTail  = 0u;
+size_t g_fifoCount = 0u;
+
+// Render-thread state for the currently executing GameRenderer::render invocation
+std::atomic<DWORD>    g_renderThreadId{0u};
+std::atomic<uint64_t> g_renderActiveFrameId{0u};
+std::atomic<bool>     g_renderWaitingFence{false};
+std::atomic<bool>     g_renderSubmitStarted{false};
+std::atomic<bool>     g_insidePresentScreens{false};
+std::atomic<bool>     g_presentMarkedThisFrame{false};
+
+void PushRenderFrameId(uint64_t frameId) noexcept {
+    AcquireSRWLockExclusive(&g_fifoLock);
+    if (g_fifoCount == kRenderFifoCap) {
+        g_fifoHead = (g_fifoHead + 1u) % kRenderFifoCap;
+        --g_fifoCount;
+    }
+    g_renderFrameFifo[g_fifoTail] = frameId;
+    g_fifoTail                    = (g_fifoTail + 1u) % kRenderFifoCap;
+    ++g_fifoCount;
+    ReleaseSRWLockExclusive(&g_fifoLock);
+}
+
+uint64_t PopRenderFrameId() noexcept {
+    uint64_t out = 0u;
+    AcquireSRWLockExclusive(&g_fifoLock);
+    if (g_fifoCount > 0u) {
+        out        = g_renderFrameFifo[g_fifoHead];
+        g_fifoHead = (g_fifoHead + 1u) % kRenderFifoCap;
+        --g_fifoCount;
+    }
+    ReleaseSRWLockExclusive(&g_fifoLock);
+    return out;
+}
+
+void ClearRenderFrameFifo() noexcept {
+    AcquireSRWLockExclusive(&g_fifoLock);
+    g_fifoHead  = 0u;
+    g_fifoTail  = 0u;
+    g_fifoCount = 0u;
+    ReleaseSRWLockExclusive(&g_fifoLock);
+}
 
 void* QueryNvApiFnSeh(PfnNvApiQueryInterface qi, uint32_t id) noexcept {
     if (!qi) {
@@ -168,6 +286,17 @@ int32_t CallSetLatencyMarkerSeh(
     }
 }
 
+uint8_t ReadByteSeh(uintptr_t addr, uint8_t fallback) noexcept {
+    if (addr < 0x10000ULL) {
+        return fallback;
+    }
+    __try {
+        return *reinterpret_cast<const uint8_t*>(addr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return fallback;
+    }
+}
+
 ID3D11Device* QueryD3d11DeviceSeh(IUnknown* pDevice) noexcept {
     if (!pDevice) {
         return nullptr;
@@ -208,12 +337,13 @@ ID3D11Device* AcquireActiveDeviceRef() noexcept {
 }
 
 NvSetSleepModeParamsV1 BuildSleepModeParams(ReflexMode mode, uint32_t minIntervalUs) noexcept {
+    const bool enable = (mode != ReflexMode::Off);
     NvSetSleepModeParamsV1 p{};
     p.version               = kNvSetSleepModeParamsVer1;
-    p.bLowLatencyMode       = (mode != ReflexMode::Off) ? 1u : 0u;
+    p.bLowLatencyMode       = enable ? 1u : 0u;
     p.bLowLatencyBoost      = (mode == ReflexMode::Boost) ? 1u : 0u;
-    p.minimumIntervalUs     = (mode != ReflexMode::Off) ? minIntervalUs : 0u;
-    p.bUseMarkersToOptimize = 0u;
+    p.minimumIntervalUs     = enable ? minIntervalUs : 0u;
+    p.bUseMarkersToOptimize = (enable && g_markerPipelineReady.load(std::memory_order_acquire)) ? 1u : 0u;
     p.bUseMinQueueTime      = 0u;
     return p;
 }
@@ -226,7 +356,7 @@ uint32_t ResolveReflexMinIntervalUs(const Config& cfg) noexcept {
     if (fps == 0u) {
         return 0u;
     }
-    const double us = 1000000.0 / static_cast<double>(fps);
+    const double us    = 1000000.0 / static_cast<double>(fps);
     const long rounded = std::lround(us);
     return static_cast<uint32_t>((rounded > 0L) ? rounded : 1L);
 }
@@ -242,7 +372,7 @@ const char* DescribeReflexMode(ReflexMode mode) noexcept {
 
 void EmitLatencyMarker(ID3D11Device* dev, uint64_t frameId, uint32_t markerType) noexcept {
     PfnNvApiD3dSetLatencyMarker markerFn = g_setLatencyMarker;
-    if (!markerFn || !dev) {
+    if (!markerFn || !dev || frameId == 0u) {
         return;
     }
     NvLatencyMarkerParamsV1 mp{};
@@ -250,6 +380,16 @@ void EmitLatencyMarker(ID3D11Device* dev, uint64_t frameId, uint32_t markerType)
     mp.frameID    = frameId;
     mp.markerType = markerType;
     (void)CallSetLatencyMarkerSeh(markerFn, dev, &mp);
+}
+
+void EmitMarkerWithActiveDevice(uint64_t frameId, uint32_t markerType) noexcept {
+    if (frameId == 0u || !g_setLatencyMarker) {
+        return;
+    }
+    if (ID3D11Device* dev = AcquireActiveDeviceRef()) {
+        EmitLatencyMarker(dev, frameId, markerType);
+        SafeReleaseDeviceSeh(dev);
+    }
 }
 
 void DisableAndReleaseDevice(ID3D11Device* dev, bool disableSleepMode) noexcept {
@@ -261,6 +401,217 @@ void DisableAndReleaseDevice(ID3D11Device* dev, bool disableSleepMode) noexcept 
         (void)CallSetSleepModeSeh(g_setSleepMode, dev, &offParams);
     }
     SafeReleaseDeviceSeh(dev);
+}
+
+void __fastcall Hooked_ClientUpdateInput(void* self, float deltaTime, uint8_t isSimTick) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    if (g_markerPipelineReady.load(std::memory_order_acquire) &&
+        g_available.load(std::memory_order_acquire)) {
+        const uint64_t frameId = g_mainFrameId.load(std::memory_order_acquire);
+        if (frameId != 0u &&
+            g_inputSampledFrameId.exchange(frameId, std::memory_order_acq_rel) != frameId) {
+            EmitMarkerWithActiveDevice(frameId, kMarkerInputSample);
+        }
+    }
+    if (*g_updateInputHook) {
+        g_updateInputHook->call<void>(self, deltaTime, isSimTick);
+    }
+}
+
+void OnGameRendererDispatchFrame(SafetyHookContext& /*ctx*/) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    if (!g_markerPipelineReady.load(std::memory_order_acquire)) {
+        return;
+    }
+    const uint64_t frameId = g_available.load(std::memory_order_acquire)
+                                 ? g_mainFrameId.load(std::memory_order_acquire)
+                                 : 0u;
+    PushRenderFrameId(frameId);
+}
+
+void __fastcall Hooked_Dx11FenceWait(void* self, uint32_t frameParam) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    const FnDx11FenceWait orig = g_origDx11FenceWait.load(std::memory_order_acquire);
+    if (orig) {
+        orig(self, frameParam);
+    }
+    if (g_markerPipelineReady.load(std::memory_order_acquire) &&
+        g_available.load(std::memory_order_acquire) &&
+        GetCurrentThreadId() == g_renderThreadId.load(std::memory_order_acquire) &&
+        g_renderWaitingFence.exchange(false, std::memory_order_acq_rel)) {
+        const uint64_t frameId = g_renderActiveFrameId.load(std::memory_order_acquire);
+        if (frameId != 0u) {
+            EmitMarkerWithActiveDevice(frameId, kMarkerRenderSubmitStart);
+            g_renderSubmitStarted.store(true, std::memory_order_release);
+        }
+    }
+}
+
+void __fastcall Hooked_Dx11PresentScreens(void* self, uint8_t doPresent) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    const bool isRenderFrame =
+        g_markerPipelineReady.load(std::memory_order_acquire) &&
+        (GetCurrentThreadId() == g_renderThreadId.load(std::memory_order_acquire));
+    if (isRenderFrame) {
+        if (g_renderSubmitStarted.exchange(false, std::memory_order_acq_rel) &&
+            g_available.load(std::memory_order_acquire)) {
+            EmitMarkerWithActiveDevice(
+                g_renderActiveFrameId.load(std::memory_order_acquire),
+                kMarkerRenderSubmitEnd);
+        }
+        g_insidePresentScreens.store(true, std::memory_order_release);
+    }
+
+    if (const FnDx11PresentScreens orig = g_origDx11PresentScreens.load(std::memory_order_acquire)) {
+        orig(self, doPresent);
+    }
+
+    if (isRenderFrame) {
+        g_insidePresentScreens.store(false, std::memory_order_release);
+    }
+}
+
+void __fastcall Hooked_GameRendererRender(void* gameRenderer) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    if (!g_markerPipelineReady.load(std::memory_order_acquire)) {
+        if (*g_gameRendererRenderHook) {
+            g_gameRendererRenderHook->call<void>(gameRenderer);
+        }
+        return;
+    }
+
+    const uint64_t frameId = PopRenderFrameId();
+    g_renderThreadId.store(GetCurrentThreadId(), std::memory_order_release);
+    g_renderActiveFrameId.store(frameId, std::memory_order_release);
+    g_renderSubmitStarted.store(false, std::memory_order_release);
+    g_renderWaitingFence.store(false, std::memory_order_release);
+    g_presentMarkedThisFrame.store(false, std::memory_order_release);
+    g_insidePresentScreens.store(false, std::memory_order_release);
+
+    if (frameId != 0u && g_available.load(std::memory_order_acquire)) {
+        const uint8_t fenceAlreadyWaited =
+            ReadByteSeh(reinterpret_cast<uintptr_t>(gameRenderer) + kOffGameRendererFenceFlag, 0u);
+        if (fenceAlreadyWaited != 0u) {
+            EmitMarkerWithActiveDevice(frameId, kMarkerRenderSubmitStart);
+            g_renderSubmitStarted.store(true, std::memory_order_release);
+        } else {
+            g_renderWaitingFence.store(true, std::memory_order_release);
+        }
+    }
+
+    if (*g_gameRendererRenderHook) {
+        g_gameRendererRenderHook->call<void>(gameRenderer);
+    }
+
+    // Fail-safe close if GameRenderer::render returned without entering presentScreens.
+    g_renderWaitingFence.store(false, std::memory_order_release);
+    g_insidePresentScreens.store(false, std::memory_order_release);
+    if (g_renderSubmitStarted.exchange(false, std::memory_order_acq_rel) &&
+        frameId != 0u &&
+        g_available.load(std::memory_order_acquire)) {
+        EmitMarkerWithActiveDevice(frameId, kMarkerRenderSubmitEnd);
+    }
+    g_renderActiveFrameId.store(0u, std::memory_order_release);
+    g_renderThreadId.store(0u, std::memory_order_release);
+}
+
+void InstallReflexMarkerHooksOnce() noexcept {
+    if (g_markerPipelineReady.load(std::memory_order_acquire) || !g_setLatencyMarker) {
+        return;
+    }
+
+    if (!ru::mem::IsMemoryReadable(kVtableDx11RenderDevice, sizeof(uintptr_t) * 6u) ||
+        *reinterpret_cast<const uintptr_t*>(kVtableDx11RenderDevice) != kExpectedDx11DeviceVt0 ||
+        *reinterpret_cast<const uintptr_t*>(kVtableSlotDx11FenceWait) != kAddrDx11FenceWait ||
+        *reinterpret_cast<const uintptr_t*>(kVtableSlotDx11PresentScreens) != kAddrDx11PresentScreens ||
+        !ru::hooks::VerifyFunctionPdataAndPrologue(
+            kAddrDx11FenceWait,
+            kAddrDx11FenceWaitEnd,
+            kSigDx11FenceWait,
+            sizeof(kSigDx11FenceWait),
+            "Dx11RenderDevice::vfunc_4 (ReflexFence)",
+            true) ||
+        !ru::hooks::VerifyFunctionPdataAndPrologue(
+            kAddrDx11PresentScreens,
+            kAddrDx11PresentScreensEnd,
+            kSigDx11PresentScreens,
+            sizeof(kSigDx11PresentScreens),
+            "Dx11RenderDevice::presentScreens (ReflexRenderEnd)",
+            true) ||
+        !ru::hooks::VerifyFunctionPdata(
+            kAddrBeginFrame,
+            kAddrBeginFrameEnd,
+            "GameRenderer::beginFrame (ReflexFifoPush)",
+            true)) {
+        ru::log::Warn("NvidiaReflex: marker hook .pdata/vtable verification failed; using Sleep+Simulation markers only.");
+        return;
+    }
+
+    g_origDx11FenceWait.store(reinterpret_cast<FnDx11FenceWait>(kAddrDx11FenceWait), std::memory_order_release);
+    g_origDx11PresentScreens.store(
+        reinterpret_cast<FnDx11PresentScreens>(kAddrDx11PresentScreens),
+        std::memory_order_release);
+
+    void* origFenceWait      = nullptr;
+    void* origPresentScreens = nullptr;
+
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeCalls, 200);
+    if (!tx.AddInlineVerified(
+            g_updateInputHook,
+            kAddrClientUpdateInput,
+            kAddrClientUpdateInputEnd,
+            kSigClientUpdateInput,
+            sizeof(kSigClientUpdateInput),
+            reinterpret_cast<void*>(&Hooked_ClientUpdateInput),
+            "Client::updateInput (ReflexInputSample)",
+            true) ||
+        !tx.AddMidVerified(
+            g_beginFrameDispatchHook,
+            kAddrBeginFrameDispatch,
+            kSigBeginFrameDispatch,
+            sizeof(kSigBeginFrameDispatch),
+            &OnGameRendererDispatchFrame,
+            "GameRenderer::beginFrame dispatch (ReflexFifoPush)") ||
+        !tx.AddInlineVerified(
+            g_gameRendererRenderHook,
+            kAddrGameRendererRender,
+            kAddrGameRendererRenderEnd,
+            kSigGameRendererRender,
+            sizeof(kSigGameRendererRender),
+            reinterpret_cast<void*>(&Hooked_GameRendererRender),
+            "GameRenderer::render (ReflexRenderPop)",
+            true) ||
+        !tx.AddVtablePatch(
+            kVtableSlotDx11FenceWait,
+            reinterpret_cast<void*>(&Hooked_Dx11FenceWait),
+            &origFenceWait,
+            "Dx11RenderDevice::vt[4] (ReflexRenderSubmitStart)") ||
+        !tx.AddVtablePatch(
+            kVtableSlotDx11PresentScreens,
+            reinterpret_cast<void*>(&Hooked_Dx11PresentScreens),
+            &origPresentScreens,
+            "Dx11RenderDevice::vt[5] (ReflexRenderSubmitEnd)")) {
+        tx.Rollback();
+        g_origDx11FenceWait.store(nullptr, std::memory_order_release);
+        g_origDx11PresentScreens.store(nullptr, std::memory_order_release);
+        ru::log::Warn("NvidiaReflex: marker hook transaction failed; using Sleep+Simulation markers only.");
+        return;
+    }
+
+    tx.Commit();
+    if (origFenceWait) {
+        g_origDx11FenceWait.store(reinterpret_cast<FnDx11FenceWait>(origFenceWait), std::memory_order_release);
+    }
+    if (origPresentScreens) {
+        g_origDx11PresentScreens.store(
+            reinterpret_cast<FnDx11PresentScreens>(origPresentScreens),
+            std::memory_order_release);
+    }
+    g_fenceVtableHooked.store(true, std::memory_order_release);
+    g_presentScreensVtableHooked.store(true, std::memory_order_release);
+    ClearRenderFrameFifo();
+    g_markerPipelineReady.store(true, std::memory_order_release);
 }
 
 } // namespace
@@ -275,7 +626,6 @@ bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
         return false;
     }
 
-    // Fast path if the exact same device was already probed and initialized.
     AcquireSRWLockShared(&g_deviceLock);
     const bool sameDevice = (g_device == candidateDev);
     ReleaseSRWLockShared(&g_deviceLock);
@@ -384,7 +734,6 @@ bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
         g_setLatencyMarker = setMarker;
     }
 
-    // Capability probe on the active ID3D11Device in disabled state.
     NvSetSleepModeParamsV1 probeParams = BuildSleepModeParams(ReflexMode::Off, 0u);
     const int32_t probeStatus          = CallSetSleepModeSeh(g_setSleepMode, candidateDev, &probeParams);
     if (probeStatus != kNvApiOk) {
@@ -411,6 +760,8 @@ bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
     g_appliedMode          = ReflexMode::Off;
     g_appliedMinIntervalUs = 0u;
 
+    InstallReflexMarkerHooksOnce();
+
     g_available.store(true, std::memory_order_release);
     g_initAttempted.store(true, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_initLock);
@@ -420,11 +771,11 @@ bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
     }
 
     ru::log::Info(
-        "NvidiaReflex: NVIDIA Reflex DX11 detected and initialized via nvapi64.dll (vendor=0x%04X, device=0x%04X, '%s', markers=%d).",
+        "NvidiaReflex: NVIDIA Reflex DX11 detected and initialized via nvapi64.dll (vendor=0x%04X, device=0x%04X, '%s', fullMarkers=%d).",
         vendorId,
         deviceId,
         adapterName,
-        g_setLatencyMarker ? 1 : 0);
+        g_markerPipelineReady.load(std::memory_order_acquire) ? 1 : 0);
     return true;
 }
 
@@ -448,8 +799,8 @@ bool StepNvidiaReflexBeforeInput() noexcept {
         return false;
     }
 
-    const Config cfg = Config::Get();
-    const ReflexMode wantMode = cfg.nvidiaReflex;
+    const Config cfg               = Config::Get();
+    const ReflexMode wantMode      = cfg.nvidiaReflex;
     const uint32_t wantMinIntervalUs = ResolveReflexMinIntervalUs(cfg);
 
     if (!g_appliedStateValid ||
@@ -465,16 +816,20 @@ bool StepNvidiaReflexBeforeInput() noexcept {
                 const unsigned int targetFps = ResolveDriverTargetFps(cfg);
                 if (wantMinIntervalUs == 0u || targetFps == 0u) {
                     ru::log::Info(
-                        "NvidiaReflex: mode=%s (FPS limit=Unlimited; Frostbite FPS cap bypassed).",
-                        DescribeReflexMode(wantMode));
+                        "NvidiaReflex: mode=%s (FPS limit=Unlimited; Frostbite FPS cap bypassed, markerOpt=%u).",
+                        DescribeReflexMode(wantMode),
+                        static_cast<unsigned int>(params.bUseMarkersToOptimize));
                 } else {
                     ru::log::Info(
-                        "NvidiaReflex: mode=%s (FPS limit=%u, interval=%u us; using Reflex frame limiter).",
+                        "NvidiaReflex: mode=%s (FPS limit=%u, interval=%u us; using Reflex frame limiter, markerOpt=%u).",
                         DescribeReflexMode(wantMode),
                         targetFps,
-                        wantMinIntervalUs);
+                        wantMinIntervalUs,
+                        static_cast<unsigned int>(params.bUseMarkersToOptimize));
                 }
             } else {
+                g_mainFrameId.store(0u, std::memory_order_release);
+                ClearRenderFrameFifo();
                 ru::log::Info("NvidiaReflex: mode=Off (restored Frostbite frame limiter).");
             }
         } else {
@@ -482,6 +837,8 @@ bool StepNvidiaReflexBeforeInput() noexcept {
                 "NvidiaReflex: NvAPI_D3D_SetSleepMode failed (status=%d); disabling NVIDIA Reflex.",
                 status);
             g_available.store(false, std::memory_order_release);
+            g_mainFrameId.store(0u, std::memory_order_release);
+            ClearRenderFrameFifo();
             DisableAndReleaseDevice(dev, false);
             ru::engine::RequestImmediateSettingsSync();
             return false;
@@ -496,18 +853,25 @@ bool StepNvidiaReflexBeforeInput() noexcept {
                 "NvidiaReflex: NvAPI_D3D_Sleep failed (status=%d); disabling NVIDIA Reflex.",
                 sleepStatus);
             g_available.store(false, std::memory_order_release);
+            g_mainFrameId.store(0u, std::memory_order_release);
+            ClearRenderFrameFifo();
             SafeReleaseDeviceSeh(dev);
             ru::engine::RequestImmediateSettingsSync();
             return false;
         }
 
+        const uint64_t frameId = ++g_nextFrameId;
+        g_mainFrameId.store(frameId, std::memory_order_release);
+        g_inputSampledFrameId.store(0u, std::memory_order_release);
+
         if (g_setLatencyMarker) {
-            const uint64_t frameId    = ++g_nextFrameId;
             g_activeSimMarker.device  = dev; // Keeps ref until EndNvidiaReflexSimulation() on Thread 1.
             g_activeSimMarker.frameId = frameId;
             EmitLatencyMarker(dev, frameId, kMarkerSimStart);
             emittedSimStart = true;
         }
+    } else {
+        g_mainFrameId.store(0u, std::memory_order_release);
     }
 
     if (!emittedSimStart) {
@@ -532,9 +896,87 @@ void EndNvidiaReflexSimulation() noexcept {
     SafeReleaseDeviceSeh(dev);
 }
 
+bool NotifyNvidiaReflexPresentStart() noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    if (!g_available.load(std::memory_order_acquire) ||
+        !g_markerPipelineReady.load(std::memory_order_acquire) ||
+        !g_insidePresentScreens.load(std::memory_order_acquire) ||
+        GetCurrentThreadId() != g_renderThreadId.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    const uint64_t frameId = g_renderActiveFrameId.load(std::memory_order_acquire);
+    if (frameId == 0u ||
+        g_presentMarkedThisFrame.exchange(true, std::memory_order_acq_rel)) {
+        return false;
+    }
+
+    ID3D11Device* dev = AcquireActiveDeviceRef();
+    if (!dev) {
+        return false;
+    }
+
+    g_activePresentMarker.device  = dev;
+    g_activePresentMarker.frameId = frameId;
+    EmitLatencyMarker(dev, frameId, kMarkerPresentStart);
+    return true;
+}
+
+void NotifyNvidiaReflexPresentEnd() noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    ID3D11Device* dev      = g_activePresentMarker.device;
+    const uint64_t frameId = g_activePresentMarker.frameId;
+    g_activePresentMarker.device  = nullptr;
+    g_activePresentMarker.frameId = 0u;
+    if (!dev) {
+        return;
+    }
+
+    if (g_available.load(std::memory_order_acquire)) {
+        EmitLatencyMarker(dev, frameId, kMarkerPresentEnd);
+    }
+    SafeReleaseDeviceSeh(dev);
+}
+
 void ShutdownNvidiaReflex(bool inDllMain) noexcept {
     g_available.store(false, std::memory_order_release);
-    (void)ru::hooks::DrainActiveCalls(g_activeCalls, inDllMain ? 0u : 200u);
+    g_markerPipelineReady.store(false, std::memory_order_release);
+
+    if (g_fenceVtableHooked.exchange(false, std::memory_order_acq_rel)) {
+        if (const FnDx11FenceWait orig = g_origDx11FenceWait.load(std::memory_order_acquire)) {
+            (void)ru::mem::PatchVtableSlot(kVtableSlotDx11FenceWait, reinterpret_cast<void*>(orig), nullptr);
+        }
+    }
+    if (g_presentScreensVtableHooked.exchange(false, std::memory_order_acq_rel)) {
+        if (const FnDx11PresentScreens orig = g_origDx11PresentScreens.load(std::memory_order_acquire)) {
+            (void)ru::mem::PatchVtableSlot(kVtableSlotDx11PresentScreens, reinterpret_cast<void*>(orig), nullptr);
+        }
+    }
+
+    if (*g_updateInputHook) {
+        (void)g_updateInputHook->disable();
+    }
+    if (*g_beginFrameDispatchHook) {
+        (void)g_beginFrameDispatchHook->disable();
+    }
+    if (*g_gameRendererRenderHook) {
+        (void)g_gameRendererRenderHook->disable();
+    }
+
+    const bool drained = ru::hooks::DrainActiveCalls(g_activeCalls, inDllMain ? 0 : 200);
+    if (drained) {
+        if (*g_updateInputHook) {
+            g_updateInputHook->reset();
+        }
+        if (*g_beginFrameDispatchHook) {
+            g_beginFrameDispatchHook->reset();
+        }
+        if (*g_gameRendererRenderHook) {
+            g_gameRendererRenderHook->reset();
+        }
+        g_origDx11FenceWait.store(nullptr, std::memory_order_release);
+        g_origDx11PresentScreens.store(nullptr, std::memory_order_release);
+    }
 
     AcquireSRWLockExclusive(&g_initLock);
     AcquireSRWLockExclusive(&g_deviceLock);
@@ -542,15 +984,22 @@ void ShutdownNvidiaReflex(bool inDllMain) noexcept {
     g_device = nullptr;
     ReleaseSRWLockExclusive(&g_deviceLock);
 
-    const bool drained     = (g_activeCalls.load(std::memory_order_acquire) == 0u);
-    const bool didInit     = g_nvapiInitialized;
-    const bool loadedByUs  = g_nvapiLoadedByUs;
-    HMODULE nvMod          = g_nvapiModule;
-    PfnNvApiUnload unload  = g_nvUnload;
+    const bool didInit    = g_nvapiInitialized;
+    const bool loadedByUs = g_nvapiLoadedByUs;
+    HMODULE nvMod         = g_nvapiModule;
+    PfnNvApiUnload unload = g_nvUnload;
 
     g_appliedStateValid    = false;
     g_appliedMode          = ReflexMode::Off;
     g_appliedMinIntervalUs = 0u;
+    g_mainFrameId.store(0u, std::memory_order_release);
+    g_inputSampledFrameId.store(0u, std::memory_order_release);
+    g_renderActiveFrameId.store(0u, std::memory_order_release);
+    g_renderThreadId.store(0u, std::memory_order_release);
+    g_renderWaitingFence.store(false, std::memory_order_release);
+    g_renderSubmitStarted.store(false, std::memory_order_release);
+    g_insidePresentScreens.store(false, std::memory_order_release);
+    g_presentMarkedThisFrame.store(false, std::memory_order_release);
     g_initAttempted.store(false, std::memory_order_release);
 
     if (!inDllMain && drained) {
@@ -563,6 +1012,7 @@ void ShutdownNvidiaReflex(bool inDllMain) noexcept {
         g_setLatencyMarker = nullptr;
     }
     ReleaseSRWLockExclusive(&g_initLock);
+    ClearRenderFrameFifo();
 
     if (inDllMain || !drained) {
         return;

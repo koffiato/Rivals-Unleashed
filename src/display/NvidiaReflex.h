@@ -26,6 +26,12 @@ bool StepNvidiaReflexBeforeInput() noexcept;
 // Emits SIMULATION_END for the active frame started by StepNvidiaReflexBeforeInput().
 void EndNvidiaReflexSimulation() noexcept;
 
+// Emits PRESENT_START / PRESENT_END around the primary swapchain Present() call when a valid
+// frameID is active on the render thread. Callers must skip DXGI_PRESENT_TEST probes.
+// Returns true when PRESENT_START was emitted and NotifyNvidiaReflexPresentEnd() must run.
+bool NotifyNvidiaReflexPresentStart() noexcept;
+void NotifyNvidiaReflexPresentEnd() noexcept;
+
 // Disables Reflex sleep mode and releases NVAPI / D3D11 device references cleanly.
 // Must avoid FreeLibrary / COM Release under DllMain loader lock when inDllMain is true.
 void ShutdownNvidiaReflex(bool inDllMain = false) noexcept;

@@ -1450,6 +1450,8 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         }
     }
 
+    const bool markedReflexPresent =
+        ((Flags & DXGI_PRESENT_TEST) == 0u) && NotifyNvidiaReflexPresentStart();
     HRESULT hr = (*g_presentHook)
                      ? g_presentHook->stdcall<HRESULT>(pSwapChain, SyncInterval, Flags)
                      : E_FAIL;
@@ -1459,6 +1461,9 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
             ru::log::Debug("Display: Present with DXGI_PRESENT_ALLOW_TEARING returned DXGI_ERROR_INVALID_CALL; retrying without tearing.");
         }
         hr = g_presentHook->stdcall<HRESULT>(pSwapChain, SyncInterval, Flags & ~DXGI_PRESENT_ALLOW_TEARING);
+    }
+    if (markedReflexPresent) {
+        NotifyNvidiaReflexPresentEnd();
     }
     return hr;
 }
