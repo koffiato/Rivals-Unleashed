@@ -598,6 +598,8 @@ ru::NoDestruct<SafetyHookMid> s_uiCursorMidHook{};
 ru::NoDestruct<SafetyHookMid> s_allDriveMapRingMidHook{};
 ru::NoDestruct<SafetyHookMid> s_rigidMeshProcAnimMidHook{};
 ru::NoDestruct<SafetyHookMid> s_rigidMeshProcAnimSimpleMidHook{};
+ru::NoDestruct<SafetyHookMid> s_compositeMeshProcAnimMidHook{};
+ru::NoDestruct<SafetyHookMid> s_compositeMeshProcAnimSimpleMidHook{};
 ru::NoDestruct<SafetyHookMid> s_staticMeshProcAnimMidHook{};
 ru::NoDestruct<SafetyHookMid> s_staticMeshProcAnimSimpleMidHook{};
 ru::NoDestruct<SafetyHookInline> s_procAnimWindHelperHook{};
@@ -810,12 +812,23 @@ bool AddVerifiedVtablePatch(
 
 void ApplyUIAndWorldInterpolation() {
     // Procedural world mesh animations (wind/foliage/props) belong to world rendering.
-    // RigidMeshProcAnim::update (0x1406AEC38..0x1406AFF07) & StaticModelProxy::cullCallback
+    // RigidMeshProcAnim::update (0x1406AEC38..0x1406AFF07), CompositeMeshEntity cull
+    // (0x14068AAA0 / .pdata 0x14068AACA..0x14068BDD9), and StaticModelProxy::cullCallback
     // (0x140299BA0..0x14029BA11) each have two wind-phase accumulation paths (Undulation vs
     // Simple/Wind/Wiggle), plus the standalone helper sub_14029C3B0.
     static constexpr uint8_t kSigRigidMeshPhaseAccum[12] = {
         0xF3, 0x0F, 0x58, 0x96, 0x8C, 0x00, 0x00, 0x00, // addss xmm2, dword ptr [rsi + 0x8c]
         0xF3, 0x0F, 0x59, 0xC0,                         // mulss xmm0, xmm0
+    };
+    static constexpr uint8_t kSigCompositeMeshPhaseAccum1[20] = {
+        0xF3, 0x0F, 0x58, 0x96, 0xA0, 0x00, 0x00, 0x00, // addss xmm2, dword ptr [rsi + 0xa0]
+        0xF3, 0x0F, 0x59, 0xC0,                         // mulss xmm0, xmm0
+        0xF3, 0x0F, 0x11, 0x96, 0xA0, 0x00, 0x00, 0x00, // movss dword ptr [rsi + 0xa0], xmm2
+    };
+    static constexpr uint8_t kSigCompositeMeshPhaseAccum2[20] = {
+        0xF3, 0x0F, 0x58, 0xAE, 0xA0, 0x00, 0x00, 0x00, // addss xmm5, dword ptr [rsi + 0xa0]
+        0xF3, 0x0F, 0x59, 0xC0,                         // mulss xmm0, xmm0
+        0xF3, 0x0F, 0x11, 0xAE, 0xA0, 0x00, 0x00, 0x00, // movss dword ptr [rsi + 0xa0], xmm5
     };
     static constexpr uint8_t kSigStaticProxyPhaseAccum1[16] = {
         0xF3, 0x0F, 0x58, 0xAE, 0x34, 0x01, 0x00, 0x00, // addss xmm5, dword ptr [rsi + 0x134]
@@ -849,6 +862,42 @@ void ApplyUIAndWorldInterpolation() {
         "RigidMeshProcAnimSimple",
         kSigRigidMeshPhaseAccum,
         sizeof(kSigRigidMeshPhaseAccum));
+
+    TryInstallVerifiedMidHook(
+        0x14068B1A2ULL,
+        0x14068AACAULL,
+        0x14068BDD9ULL,
+        [](SafetyHookContext& ctx) {
+            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+            float simDeltaTime = 0.0f;
+            if (!ReadBuilderSimDeltaTime(ctx.r13, simDeltaTime)) {
+                return;
+            }
+            constexpr float kDt30 = 1.0f / 30.0f;
+            ctx.xmm2.f32[0] *= (simDeltaTime / kDt30);
+        },
+        s_compositeMeshProcAnimMidHook,
+        "CompositeMeshProcAnim",
+        kSigCompositeMeshPhaseAccum1,
+        sizeof(kSigCompositeMeshPhaseAccum1));
+
+    TryInstallVerifiedMidHook(
+        0x14068BC38ULL,
+        0x14068AACAULL,
+        0x14068BDD9ULL,
+        [](SafetyHookContext& ctx) {
+            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+            float simDeltaTime = 0.0f;
+            if (!ReadBuilderSimDeltaTime(ctx.r13, simDeltaTime)) {
+                return;
+            }
+            constexpr float kDt30 = 1.0f / 30.0f;
+            ctx.xmm5.f32[0] *= (simDeltaTime / kDt30);
+        },
+        s_compositeMeshProcAnimSimpleMidHook,
+        "CompositeMeshProcAnimSimple",
+        kSigCompositeMeshPhaseAccum2,
+        sizeof(kSigCompositeMeshPhaseAccum2));
 
     TryInstallVerifiedMidHook(
         0x14029AD4AULL,
@@ -1285,9 +1334,11 @@ void ApplyUIAndWorldInterpolation() {
     }
 
     ru::log::Info(
-        "UIAndWorldInterpolation installed (ScreenEffect, TransformMultiplier, ProcAnim rigid=%d/%d static=%d/%d helper=%d, Breakables launch=%d/budget=%d/debrisOrder=%d).",
+        "UIAndWorldInterpolation installed (ScreenEffect, TransformMultiplier, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/budget=%d/debrisOrder=%d).",
         static_cast<bool>(*s_rigidMeshProcAnimMidHook) ? 1 : 0,
         static_cast<bool>(*s_rigidMeshProcAnimSimpleMidHook) ? 1 : 0,
+        static_cast<bool>(*s_compositeMeshProcAnimMidHook) ? 1 : 0,
+        static_cast<bool>(*s_compositeMeshProcAnimSimpleMidHook) ? 1 : 0,
         static_cast<bool>(*s_staticMeshProcAnimMidHook) ? 1 : 0,
         static_cast<bool>(*s_staticMeshProcAnimSimpleMidHook) ? 1 : 0,
         static_cast<bool>(*s_procAnimWindHelperHook) ? 1 : 0,
@@ -1313,6 +1364,8 @@ void ShutdownUIAndWorldInterpolation() {
         &s_uiCursorMidHook,
         &s_staticMeshProcAnimSimpleMidHook,
         &s_staticMeshProcAnimMidHook,
+        &s_compositeMeshProcAnimSimpleMidHook,
+        &s_compositeMeshProcAnimMidHook,
         &s_rigidMeshProcAnimSimpleMidHook,
         &s_rigidMeshProcAnimMidHook,
     };
