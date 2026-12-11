@@ -4,6 +4,7 @@
 #include "core/Config.h"
 #include "display/AntiLag2.h"
 #include "display/NvidiaReflex.h"
+#include "display/ResampleFix.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -1867,10 +1868,9 @@ void ApplySettingsToContainer(
             }
             if (g_settingsMeta.offRenderScaleResampleMode != 0) {
                 auto* modePtr = reinterpret_cast<int32_t*>(bytes + g_settingsMeta.offRenderScaleResampleMode);
-                // Force ScaleResampleMode_Lanczos (2, 16-tap Lanczos2 LUT) for all scaled resolutions.
-                // Stock default LanczosFast (3) degenerates into a 2-tap filter softer than bilinear because
-                // negative Lanczos lobes cannot be packed into hardware bilinear offsets, and Bicubic (1)
-                // is a soft Cubic B-Spline (B=1, C=0).
+                // Force ScaleResampleMode_Lanczos (2) for all scaled resolutions so ResampleFix's
+                // 1-pass same-sign bilinear scaled windowed-sinc hook handles both upscaling
+                // (3x3) and downscaling (4x4, with stock 16-tap Lanczos2 LUT as fallback).
                 if (*modePtr != 2) {
                     *modePtr = 2;
                 }
@@ -1887,6 +1887,9 @@ void ApplySettingsToContainer(
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
+        if (!needResample) {
+            display::ReleaseResampleCache();
+        }
         return;
     }
 

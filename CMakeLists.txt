@@ -67,6 +67,7 @@ add_library(ru_common STATIC
     src/display/DisplayAndInputFix.cpp
     src/display/DiaphragmDof.cpp
     src/display/MotionBlurFix.cpp
+    src/display/ResampleFix.cpp
     src/display/SmaaT2xFix.cpp
     src/photomode/PhotoMode.cpp
     src/photomode/PhotoModeCamera.cpp
