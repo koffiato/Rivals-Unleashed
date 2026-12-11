@@ -597,7 +597,10 @@ void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
 ru::NoDestruct<SafetyHookMid> s_uiCursorMidHook{};
 ru::NoDestruct<SafetyHookMid> s_allDriveMapRingMidHook{};
 ru::NoDestruct<SafetyHookMid> s_rigidMeshProcAnimMidHook{};
+ru::NoDestruct<SafetyHookMid> s_rigidMeshProcAnimSimpleMidHook{};
 ru::NoDestruct<SafetyHookMid> s_staticMeshProcAnimMidHook{};
+ru::NoDestruct<SafetyHookMid> s_staticMeshProcAnimSimpleMidHook{};
+ru::NoDestruct<SafetyHookInline> s_procAnimWindHelperHook{};
 ru::NoDestruct<SafetyHookMid> s_breakableLaunchClampMidHook{};
 ru::NoDestruct<SafetyHookMid> s_debrisActivateBudgetMidHook{};
 ru::NoDestruct<SafetyHookMid> s_debrisManagerUpdateMidHook{};
@@ -653,7 +656,9 @@ bool TryInstallVerifiedMidHook(
     uintptr_t expectedEnd,
     safetyhook::MidHookFn callback,
     ru::NoDestruct<SafetyHookMid>& outHook,
-    const char* label) {
+    const char* label,
+    const uint8_t* expectedBytes = nullptr,
+    size_t expectedLen = 0) {
     if (!ru::mem::IsMemoryReadable(targetAddr, 16) ||
         !ru::hooks::VerifyFunctionPdataContaining(targetAddr, expectedBegin, expectedEnd, label, true)) {
         ru::log::Warn("UIAndWorldInterpolation: %s (0x%llX) failed .pdata verification; skipping.",
@@ -661,11 +666,120 @@ bool TryInstallVerifiedMidHook(
         return false;
     }
     ru::hooks::HookTransaction tx;
-    if (!tx.AddMid(outHook, targetAddr, callback, label)) {
+    tx.SetDrainCounter(&g_activeUiWorldCalls, 200);
+    const bool added = (expectedBytes != nullptr && expectedLen > 0)
+        ? tx.AddMidVerified(outHook, targetAddr, expectedBytes, expectedLen, callback, label)
+        : tx.AddMid(outHook, targetAddr, callback, label);
+    if (!added) {
         return false;
     }
     tx.Commit();
     return true;
+}
+
+bool ReadViewInfoSimDeltaTime(uintptr_t viewInfoAddr, float& outSimDt) noexcept {
+    float rawDt = 0.0f;
+    if (!ru::seh::IsPlausibleAlignedPtr(viewInfoAddr, 8u) ||
+        !ru::seh::SafeReadF32(viewInfoAddr + 0x210ULL, rawDt) ||
+        !std::isfinite(rawDt)) {
+        return false;
+    }
+    outSimDt = fb::clamp(rawDt, 0.0f, 0.25f);
+    return true;
+}
+
+bool ReadBuilderSimDeltaTime(uintptr_t builderAddr, float& outSimDt) noexcept {
+    uintptr_t viewInfoAddr = 0;
+    if (!ru::seh::IsPlausibleAlignedPtr(builderAddr, 8u) ||
+        !ru::seh::SafeReadPtr(builderAddr + 0x8ULL, viewInfoAddr)) {
+        return false;
+    }
+    return ReadViewInfoSimDeltaTime(viewInfoAddr, outSimDt);
+}
+
+bool ReadStaticProxySimDeltaTime(const SafetyHookContext& ctx, float& outSimDt) noexcept {
+    // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8;
+    // orig_rsp + 0x48 (StaticModelProxy::cullCallback builder slot) lives at ctx.rsp + 0x50.
+    constexpr size_t kSafetyHookMidRspShift = sizeof(uintptr_t);
+    uintptr_t builderAddr = 0;
+    if (!ctx.rsp ||
+        !ru::seh::SafeReadPtr(ctx.rsp + 0x48ULL + kSafetyHookMidRspShift, builderAddr)) {
+        return false;
+    }
+    return ReadBuilderSimDeltaTime(builderAddr, outSimDt);
+}
+
+bool SafeWriteF32(uintptr_t addr, float val) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(addr)) {
+        return false;
+    }
+    __try {
+        *reinterpret_cast<float*>(addr) = val;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void OnRigidMeshProcAnimPhaseScale(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    float simDeltaTime = 0.0f;
+    if (!ReadBuilderSimDeltaTime(ctx.r12, simDeltaTime)) {
+        return;
+    }
+    constexpr float kDt30 = 1.0f / 30.0f;
+    ctx.xmm2.f32[0] *= (simDeltaTime / kDt30);
+}
+
+void __fastcall DetourProcAnimWindHelper(
+    void* arg1,
+    const void* viewInfo,
+    const void* pos,
+    float* phasePtr,
+    float* outParams) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+
+    float oldPhase = 0.0f;
+    float simDt = 0.0f;
+    const uintptr_t phaseAddr = reinterpret_cast<uintptr_t>(phasePtr);
+    const bool hasOldPhase = ru::seh::IsPlausibleUserPtr(phaseAddr) && ru::seh::SafeReadF32(phaseAddr, oldPhase);
+    const bool hasSimDt = ReadViewInfoSimDeltaTime(reinterpret_cast<uintptr_t>(viewInfo), simDt);
+
+    if (*s_procAnimWindHelperHook) {
+        s_procAnimWindHelperHook->call<void, void*, const void*, const void*, float*, float*>(
+            arg1, viewInfo, pos, phasePtr, outParams);
+    }
+
+    if (!hasOldPhase || !hasSimDt || !std::isfinite(oldPhase)) {
+        return;
+    }
+
+    float newPhase = 0.0f;
+    if (!ru::seh::SafeReadF32(phaseAddr, newPhase) || !std::isfinite(newPhase)) {
+        return;
+    }
+
+    const float delta = newPhase - oldPhase;
+    if (!std::isfinite(delta) || delta == 0.0f) {
+        return;
+    }
+
+    constexpr float kDt30 = 1.0f / 30.0f;
+    const float scaledPhase = oldPhase + delta * (simDt / kDt30);
+    if (!std::isfinite(scaledPhase)) {
+        return;
+    }
+
+    (void)SafeWriteF32(phaseAddr, scaledPhase);
+
+    const uintptr_t outPhaseAddr = reinterpret_cast<uintptr_t>(outParams) + 4ULL;
+    float outPhase = 0.0f;
+    if (outParams &&
+        ru::seh::IsPlausibleUserPtr(outPhaseAddr) &&
+        ru::seh::SafeReadF32(outPhaseAddr, outPhase) &&
+        outPhase == newPhase) {
+        (void)SafeWriteF32(outPhaseAddr, scaledPhase);
+    }
 }
 
 bool AddVerifiedVtablePatch(
@@ -696,25 +810,45 @@ bool AddVerifiedVtablePatch(
 
 void ApplyUIAndWorldInterpolation() {
     // Procedural world mesh animations (wind/foliage/props) belong to world rendering.
+    // RigidMeshProcAnim::update (0x1406AEC38..0x1406AFF07) & StaticModelProxy::cullCallback
+    // (0x140299BA0..0x14029BA11) each have two wind-phase accumulation paths (Undulation vs
+    // Simple/Wind/Wiggle), plus the standalone helper sub_14029C3B0.
+    static constexpr uint8_t kSigRigidMeshPhaseAccum[12] = {
+        0xF3, 0x0F, 0x58, 0x96, 0x8C, 0x00, 0x00, 0x00, // addss xmm2, dword ptr [rsi + 0x8c]
+        0xF3, 0x0F, 0x59, 0xC0,                         // mulss xmm0, xmm0
+    };
+    static constexpr uint8_t kSigStaticProxyPhaseAccum1[16] = {
+        0xF3, 0x0F, 0x58, 0xAE, 0x34, 0x01, 0x00, 0x00, // addss xmm5, dword ptr [rsi + 0x134]
+        0xF3, 0x0F, 0x11, 0xAE, 0x34, 0x01, 0x00, 0x00, // movss dword ptr [rsi + 0x134], xmm5
+    };
+    static constexpr uint8_t kSigStaticProxyPhaseAccum2[16] = {
+        0xF3, 0x0F, 0x58, 0x96, 0x34, 0x01, 0x00, 0x00, // addss xmm2, dword ptr [rsi + 0x134]
+        0xF3, 0x0F, 0x11, 0x96, 0x34, 0x01, 0x00, 0x00, // movss dword ptr [rsi + 0x134], xmm2
+    };
+    static constexpr uint8_t kPrologueWindHelper[16] = {
+        0x48, 0x8B, 0xC4, 0x48, 0x89, 0x70, 0x10, 0x57,
+        0x48, 0x83, 0xEC, 0x70, 0x48, 0x8B, 0x3D, 0x7D,
+    };
+
     TryInstallVerifiedMidHook(
         0x1406AF293ULL,
         0x1406AEC38ULL,
         0x1406AFF07ULL,
-        [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
-            if (!ctx.r12) {
-                return;
-            }
-            const char* viewInfo = *reinterpret_cast<const char* const*>(ctx.r12 + 0x8);
-            if (!viewInfo) {
-                return;
-            }
-            const float simDeltaTime = fb::clamp(*reinterpret_cast<const float*>(viewInfo + 0x210), 0.0f, 0.25f);
-            constexpr float kDt30 = 1.0f / 30.0f;
-            ctx.xmm2.f32[0] *= (simDeltaTime / kDt30);
-        },
+        &OnRigidMeshProcAnimPhaseScale,
         s_rigidMeshProcAnimMidHook,
-        "RigidMeshProcAnim");
+        "RigidMeshProcAnim",
+        kSigRigidMeshPhaseAccum,
+        sizeof(kSigRigidMeshPhaseAccum));
+
+    TryInstallVerifiedMidHook(
+        0x1406AFD67ULL,
+        0x1406AEC38ULL,
+        0x1406AFF07ULL,
+        &OnRigidMeshProcAnimPhaseScale,
+        s_rigidMeshProcAnimSimpleMidHook,
+        "RigidMeshProcAnimSimple",
+        kSigRigidMeshPhaseAccum,
+        sizeof(kSigRigidMeshPhaseAccum));
 
     TryInstallVerifiedMidHook(
         0x14029AD4AULL,
@@ -722,27 +856,51 @@ void ApplyUIAndWorldInterpolation() {
         0x14029BA11ULL,
         [](SafetyHookContext& ctx) {
             ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
-            // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8;
-            // orig_rsp + 0x48 (StaticModelProxy::cullCallback builder slot) lives at ctx.rsp + 0x50.
-            constexpr size_t kSafetyHookMidRspShift = sizeof(uintptr_t);
-            uintptr_t builderAddr = 0;
-            uintptr_t viewInfoAddr = 0;
-            float rawDt = 0.0f;
-            if (!ctx.rsp ||
-                !ru::seh::SafeReadPtr(ctx.rsp + 0x48ULL + kSafetyHookMidRspShift, builderAddr) ||
-                !ru::seh::IsPlausibleAlignedPtr(builderAddr, 8u) ||
-                !ru::seh::SafeReadPtr(builderAddr + 0x8ULL, viewInfoAddr) ||
-                !ru::seh::IsPlausibleAlignedPtr(viewInfoAddr, 8u) ||
-                !ru::seh::SafeReadF32(viewInfoAddr + 0x210ULL, rawDt) ||
-                !std::isfinite(rawDt)) {
+            float simDeltaTime = 0.0f;
+            if (!ReadStaticProxySimDeltaTime(ctx, simDeltaTime)) {
                 return;
             }
-            const float simDeltaTime = fb::clamp(rawDt, 0.0f, 0.25f);
             constexpr float kDt30 = 1.0f / 30.0f;
             ctx.xmm5.f32[0] *= (simDeltaTime / kDt30);
         },
         s_staticMeshProcAnimMidHook,
-        "StaticMeshProcAnim");
+        "StaticMeshProcAnim",
+        kSigStaticProxyPhaseAccum1,
+        sizeof(kSigStaticProxyPhaseAccum1));
+
+    TryInstallVerifiedMidHook(
+        0x14029B815ULL,
+        0x140299BA0ULL,
+        0x14029BA11ULL,
+        [](SafetyHookContext& ctx) {
+            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+            float simDeltaTime = 0.0f;
+            if (!ReadStaticProxySimDeltaTime(ctx, simDeltaTime)) {
+                return;
+            }
+            constexpr float kDt30 = 1.0f / 30.0f;
+            ctx.xmm2.f32[0] *= (simDeltaTime / kDt30);
+        },
+        s_staticMeshProcAnimSimpleMidHook,
+        "StaticMeshProcAnimSimple",
+        kSigStaticProxyPhaseAccum2,
+        sizeof(kSigStaticProxyPhaseAccum2));
+
+    {
+        ru::hooks::HookTransaction windTx;
+        windTx.SetDrainCounter(&g_activeUiWorldCalls, 200);
+        if (windTx.AddInlineVerified(
+                s_procAnimWindHelperHook,
+                0x14029C3B0ULL,
+                0x14029C3D7ULL,
+                kPrologueWindHelper,
+                sizeof(kPrologueWindHelper),
+                reinterpret_cast<void*>(&DetourProcAnimWindHelper),
+                "ProcAnimWindHelper",
+                true)) {
+            windTx.Commit();
+        }
+    }
 
     // 1. ClientUIVehicleDisplayEntity::update -> read ClientRaceVehicleComponent::m_interpolatedTransform (+0x13F0)
     // Only redirect if VehicleInterpolation actually expanded ClientRaceVehicleComponent to 0x1530.
@@ -1127,7 +1285,12 @@ void ApplyUIAndWorldInterpolation() {
     }
 
     ru::log::Info(
-        "UIAndWorldInterpolation installed (ScreenEffect, TransformMultiplier, Breakables launch=%d/budget=%d/debrisOrder=%d).",
+        "UIAndWorldInterpolation installed (ScreenEffect, TransformMultiplier, ProcAnim rigid=%d/%d static=%d/%d helper=%d, Breakables launch=%d/budget=%d/debrisOrder=%d).",
+        static_cast<bool>(*s_rigidMeshProcAnimMidHook) ? 1 : 0,
+        static_cast<bool>(*s_rigidMeshProcAnimSimpleMidHook) ? 1 : 0,
+        static_cast<bool>(*s_staticMeshProcAnimMidHook) ? 1 : 0,
+        static_cast<bool>(*s_staticMeshProcAnimSimpleMidHook) ? 1 : 0,
+        static_cast<bool>(*s_procAnimWindHelperHook) ? 1 : 0,
         static_cast<bool>(*s_breakableLaunchClampMidHook) ? 1 : 0,
         static_cast<bool>(*s_debrisActivateBudgetMidHook) ? 1 : 0,
         static_cast<bool>(*s_debrisManagerUpdateMidHook) ? 1 : 0);
@@ -1135,6 +1298,7 @@ void ApplyUIAndWorldInterpolation() {
 
 void ShutdownUIAndWorldInterpolation() {
     ru::NoDestruct<SafetyHookInline>* const kInlineHooks[] = {
+        &s_procAnimWindHelperHook,
         &s_transformMulWriteOutHook,
         &s_transformMulOnInitHook,
         &s_transformMulOnCreateHook,
@@ -1147,7 +1311,9 @@ void ShutdownUIAndWorldInterpolation() {
         &s_breakableLaunchClampMidHook,
         &s_allDriveMapRingMidHook,
         &s_uiCursorMidHook,
+        &s_staticMeshProcAnimSimpleMidHook,
         &s_staticMeshProcAnimMidHook,
+        &s_rigidMeshProcAnimSimpleMidHook,
         &s_rigidMeshProcAnimMidHook,
     };
 
