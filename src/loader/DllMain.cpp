@@ -357,7 +357,7 @@ void OnProcessAttach(HINSTANCE hinstDLL) {
 
     const Config& cfg = Config::Get();
     log::Init(exeDir / L"RivalsUnleashed.log", cfg.debugLog);
-    log::Info("Rivals-Unleashed v1.4.0 attached via %s (PID=%lu)", GetBuildTargetName(), GetCurrentProcessId());
+    log::Info("Rivals-Unleashed v1.5.0-rc1 attached via %s (PID=%lu)", GetBuildTargetName(), GetCurrentProcessId());
     if (iniFound) {
         log::Info("Loaded configuration from %s", ru::mem::WideToUtf8(iniPath.native()).c_str());
     } else {

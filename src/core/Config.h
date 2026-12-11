@@ -58,7 +58,7 @@ struct Config {
     int photoModeCaptureScale = 0;     // 0 = Current Render Scale, 1 = 150%, 2 = 200%
     bool photoModeCropToGuide = true;
     float photoModeMouseSensitivity = 1.0f; // 0.1..5.0 multiplier for Photo Mode mouse look
-    bool debugLog = false;
+    bool debugLog = true; // Default true for RC builds
     bool hangWatchdog = true;
 
     static Config Get();

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.20)
 
-project(RivalsUnleashed VERSION 1.4.0 LANGUAGES C CXX)
+project(RivalsUnleashed VERSION 1.5.0 LANGUAGES C CXX)
 
 if(NOT WIN32)
     message(FATAL_ERROR "RivalsUnleashed only supports Windows.")
