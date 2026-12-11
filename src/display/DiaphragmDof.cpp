@@ -90,6 +90,18 @@ constexpr uintptr_t kOffGppsForceVignetteScale  = 0xE8ULL; // float (-1 = defer)
 constexpr uintptr_t kOffGppsForceVignetteExp    = 0xF0ULL; // float (-1 = defer)
 constexpr uintptr_t kOffGppsVignetteEnable      = 0x1E8ULL; // uint8_t
 
+// Verified WorldRendererView / RenderView / Player Vehicle offsets (WorldRenderer::drawView & SmaaT2xFix & PhotoModeCamera):
+constexpr uintptr_t kOffWrViewDofState          = 0x31DE0ULL; // DofComponentState inline inside WorldRendererView
+constexpr uintptr_t kOffWrViewLinearDepthTex    = 0x00518ULL; // Dx11Texture* linearDepthTex
+constexpr uintptr_t kOffWrViewCurrRenderView    = 0x005D0ULL; // RenderView inline inside WorldRendererView
+constexpr uintptr_t kOffRenderViewTransform     = 0x00000ULL; // float[16], world position at +0x30
+constexpr uintptr_t kOffRenderViewProjMatrix    = 0x002D0ULL; // float[16], m11 at +0x14 (index 5)
+
+constexpr uintptr_t kGlobalLocalPlayerVehiclePtr = 0x141D89B58ULL; // ClientRaceVehicleEntity*
+constexpr uintptr_t kOffVehicleEntityComponent   = 0x0618ULL;      // ClientRaceVehicleComponent*
+constexpr uintptr_t kOffVehicleTransformCache    = 0x1360ULL;      // fb::LinearTransform (pos at +0x30)
+constexpr uintptr_t kOffVehicleInterpolatedValue = 0x13F0ULL;      // fb::LinearTransform (pos at +0x30)
+
 constexpr uint32_t kMaxKernelTaps = 160U; // Max 6 concentric 7-blade rings = 1 + 7 + 14 + 21 + 28 + 35 + 42 = 148 taps
 constexpr uint32_t kPyramidMips   = 5U;   // Mips 0..4 (W/2..W/32) for gap-free solid bokeh discs!
 constexpr float    kPi            = 3.14159265358979323846f;
@@ -780,6 +792,7 @@ std::atomic<bool>         g_installed{false};
 std::atomic<bool>         g_shuttingDown{false};
 std::atomic<uint32_t>     g_activeHookCalls{0};
 std::atomic<bool>         g_loggedFirstDraw{false};
+std::atomic<bool>         g_loggedGameplayCinemaDof{false};
 ru::seh::FaultSite        g_sehFaultSite{"DiaphragmDof::ExtractInputs"};
 
 // ============================================================================
@@ -1398,6 +1411,11 @@ struct SpriteDofCallInputs {
     float                     vanillaFarEnd           = 20.0f;
     float                     vanillaBlurMaxPct       = 0.0f; // 0..100 (% of view height)
     float                     vanillaBlurFactor       = 1.0f;
+
+    // Live WorldRendererView / RenderView camera & player car focus telemetry (gameplay driving):
+    bool                      hasLiveCarFocus         = false;
+    float                     camToCarDist            = 0.0f;
+    float                     liveVerticalFovDeg      = 55.0f;
 };
 
 bool ExtractDrawSpriteDofInputsSeh(
@@ -1511,6 +1529,63 @@ bool ExtractDrawSpriteDofInputsSeh(
                 out.vanillaFarEnd     = std::isfinite(farEnd)     ? (std::clamp)(farEnd, out.vanillaFarStart + 0.05f, 10000.0f) : (out.vanillaFarStart + 10.0f);
                 out.vanillaBlurFactor = std::isfinite(blurFactor) ? (std::clamp)(blurFactor, 0.0f, 4.0f)    : 1.0f;
                 out.vanillaBlurMaxPct = std::isfinite(blurMaxPct) ? (std::clamp)(blurMaxPct, 0.0f, 100.0f)  : 0.0f;
+
+                if (dofStateAddr > kOffWrViewDofState) {
+                    const uintptr_t wrViewAddr = dofStateAddr - kOffWrViewDofState;
+                    if (ru::seh::IsPlausibleUserPtr(wrViewAddr) &&
+                        ru::seh::IsPlausibleUserPtr(wrViewAddr + kOffWrViewCurrRenderView + kOffRenderViewProjMatrix + 64ULL)) {
+                        const uintptr_t wrDepthTex = *reinterpret_cast<const uintptr_t*>(wrViewAddr + kOffWrViewLinearDepthTex);
+                        if (wrDepthTex == depthTexAddr) {
+                            const uintptr_t currViewAddr = wrViewAddr + kOffWrViewCurrRenderView;
+                            float camPos[3]{};
+                            std::memcpy(camPos, reinterpret_cast<const void*>(currViewAddr + kOffRenderViewTransform + 0x30ULL), sizeof(camPos));
+                            float m11 = 0.0f;
+                            std::memcpy(&m11, reinterpret_cast<const void*>(currViewAddr + kOffRenderViewProjMatrix + 5ULL * sizeof(float)), sizeof(float));
+                            if (std::isfinite(m11) && m11 > 0.1f && m11 < 20.0f) {
+                                out.liveVerticalFovDeg = 2.0f * std::atan(1.0f / m11) * (180.0f / kPi);
+                            }
+
+                            const uintptr_t carEntity = *reinterpret_cast<const uintptr_t*>(kGlobalLocalPlayerVehiclePtr);
+                            if (ru::seh::IsPlausibleUserPtr(carEntity)) {
+                                const uintptr_t comp = *reinterpret_cast<const uintptr_t*>(carEntity + kOffVehicleEntityComponent);
+                                if (ru::seh::IsPlausibleUserPtr(comp)) {
+                                    float carPos[3]{};
+                                    bool gotCarPos = false;
+                                    float interpPos[3]{};
+                                    std::memcpy(interpPos, reinterpret_cast<const void*>(comp + kOffVehicleInterpolatedValue + 0x30ULL), sizeof(interpPos));
+                                    const float interpSq = interpPos[0] * interpPos[0] + interpPos[1] * interpPos[1] + interpPos[2] * interpPos[2];
+                                    if (std::isfinite(interpPos[0]) && std::isfinite(interpPos[1]) && std::isfinite(interpPos[2]) &&
+                                        interpSq > 1e-6f) {
+                                        std::memcpy(carPos, interpPos, sizeof(carPos));
+                                        gotCarPos = true;
+                                    } else {
+                                        float cachePos[3]{};
+                                        std::memcpy(cachePos, reinterpret_cast<const void*>(comp + kOffVehicleTransformCache + 0x30ULL), sizeof(cachePos));
+                                        const float cacheSq = cachePos[0] * cachePos[0] + cachePos[1] * cachePos[1] + cachePos[2] * cachePos[2];
+                                        if (std::isfinite(cachePos[0]) && std::isfinite(cachePos[1]) && std::isfinite(cachePos[2]) &&
+                                            cacheSq > 1e-6f) {
+                                            std::memcpy(carPos, cachePos, sizeof(carPos));
+                                            gotCarPos = true;
+                                        }
+                                    }
+
+                                    if (gotCarPos &&
+                                        std::isfinite(camPos[0]) && std::isfinite(camPos[1]) && std::isfinite(camPos[2])) {
+                                        carPos[1] += 0.5f;
+                                        const float dx = carPos[0] - camPos[0];
+                                        const float dy = carPos[1] - camPos[1];
+                                        const float dz = carPos[2] - camPos[2];
+                                        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+                                        if (std::isfinite(dist) && dist < 500.0f) {
+                                            out.hasLiveCarFocus = true;
+                                            out.camToCarDist    = dist;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 ok = true;
             }
         }
@@ -1633,27 +1708,61 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
             return false;
         }
 
-        // Vanilla gameplay / Hideout garage exit / cutscenes:
-        // Preserve artists' razor-sharp foreground framing (maxNearRadiusPx = 0) while upgrading
-        // background SpriteDof bokeh to crisp 7-blade Cinema Prime f/2.8 discs with zero VRAM bloat.
-        const float S         = in.vanillaFocusDist;
-        const float maxFarDia = fcb.fullSize[1] * (std::clamp)(in.vanillaBlurMaxPct * in.vanillaBlurFactor * 0.01f, 0.0f, 1.0f);
-        const float maxFarR   = (std::min)(0.5f * maxFarDia, maxRadiusPx);
+        const float maxFarPct = (std::clamp)(in.vanillaBlurMaxPct * in.vanillaBlurFactor * 0.01f, 0.0f, 1.0f);
+        const bool isGameplayDriving =
+            (in.vanillaFarEnd > 500.0f) &&
+            (maxFarPct < 0.006f) &&
+            in.hasLiveCarFocus &&
+            (in.camToCarDist < 15.0f);
 
-        fcb.focusDistM       = S;
-        fcb.thinLensScalePx  = 0.0f; // Vanilla mode
-        fcb.farStartWorld    = S + in.vanillaFarStart;
-        fcb.farEndWorld      = S + in.vanillaFarEnd;
-        fcb.maxFarRadiusPx   = maxFarR;
-        fcb.maxNearRadiusPx  = 0.0f;
-        fcb.nearStartWorld   = 0.0f;
-        fcb.nearEndWorld     = 0.0f;
+        if (isGameplayDriving) {
+            // Open-world gameplay driving: match Photo Mode's 24mm f/11.0 (1.85x cinema sensor gate)
+            // locked onto the player car (or 10m down the road for Hood/Bumper cameras).
+            constexpr float kCinemaSensorBoost = 1.85f;
+            constexpr float fMm = 24.0f;
+            constexpr float N   = 11.0f;
+            const float S   = (in.camToCarDist < 2.2f) ? 10.0f : (std::clamp)(in.camToCarDist, 3.0f, 15.0f);
+            const float sMm = S * 1000.0f;
+            const float cocScalePx = 0.5f * kCinemaSensorBoost *
+                                     ((fMm * fMm) / (N * (std::max)(sMm - fMm, 100.0f))) *
+                                     (fcb.fullSize[1] / 24.0f);
 
-        // Classic cinema f/2.8 look on vanilla garage-exit & cutscene bokeh;
-        // match stock SpriteDofCombine's cocDia <= 2.0 px (rFull <= 1.0 px) lossless skip.
-        effectiveFStop       = 2.8f;
-        estHalfRadius        = 0.5f * maxFarR;
-        skipDofPassthrough   = (maxFarR <= 1.0f);
+            fcb.focusDistM      = S;
+            fcb.thinLensScalePx = cocScalePx;
+            effectiveFStop      = N;
+
+            const float farEstR  = (std::min)(cocScalePx, maxRadiusPx);
+            const float nearEstR = (std::min)(cocScalePx * 1.5f, maxRadiusPx);
+            estHalfRadius        = 0.5f * (std::max)(farEstR, nearEstR);
+            skipDofPassthrough   = (nearEstR < 0.35f);
+
+            if (!g_loggedGameplayCinemaDof.exchange(true, std::memory_order_acq_rel)) {
+                log::Info("DiaphragmDof: active gameplay 24mm f/11.0 cinema optics on %ux%u (S=%.2fm, camToCar=%.2fm, vFoV=%.1fdeg, cocScalePx=%.2fpx).",
+                          fullW, fullH, S, in.camToCarDist, in.liveVerticalFovDeg, cocScalePx);
+            }
+        } else {
+            // Hideout garage exit / cutscenes / flyovers:
+            // Preserve artists' razor-sharp foreground framing (maxNearRadiusPx = 0) while upgrading
+            // background SpriteDof bokeh to crisp 7-blade Cinema Prime f/2.8 discs with zero VRAM bloat.
+            const float S         = in.vanillaFocusDist;
+            const float maxFarDia = fcb.fullSize[1] * maxFarPct;
+            const float maxFarR   = (std::min)(0.5f * maxFarDia, maxRadiusPx);
+
+            fcb.focusDistM       = S;
+            fcb.thinLensScalePx  = 0.0f; // Vanilla mode
+            fcb.farStartWorld    = S + in.vanillaFarStart;
+            fcb.farEndWorld      = S + in.vanillaFarEnd;
+            fcb.maxFarRadiusPx   = maxFarR;
+            fcb.maxNearRadiusPx  = 0.0f;
+            fcb.nearStartWorld   = 0.0f;
+            fcb.nearEndWorld     = 0.0f;
+
+            // Classic cinema f/2.8 look on vanilla garage-exit & cutscene bokeh;
+            // match stock SpriteDofCombine's cocDia <= 2.0 px (rFull <= 1.0 px) lossless skip.
+            effectiveFStop       = 2.8f;
+            estHalfRadius        = 0.5f * maxFarR;
+            skipDofPassthrough   = (maxFarR <= 1.0f);
+        }
     }
 
     // Choose adaptive concentric 7-blade ring count (minimum R=3/43 taps for crisp heptagons;
@@ -1728,7 +1837,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
         in.d3dCtx->PSSetSamplers(0, 2, samplers);
         in.d3dCtx->PSSetConstantBuffers(0, 2, cbs);
 
-        const bool skipNearPasses = !pm.active && (fcb.maxNearRadiusPx <= 0.0f);
+        const bool skipNearPasses = (fcb.thinLensScalePx <= 0.0f) && (fcb.maxNearRadiusPx <= 0.0f);
 
         if (depthProbeOnly) {
             // DoF is non-sprite in Photo Mode (e.g. Gaussian): only run Pass 6 depth probe and fallback to native drawSpriteDof.
@@ -1954,6 +2063,7 @@ void ShutdownDiaphragmDof() noexcept {
     ReleaseAllD3DResourcesLocked();
     g_compileFailed = false;
     g_loggedFirstDraw.store(false, std::memory_order_release);
+    g_loggedGameplayCinemaDof.store(false, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_d3dLock);
 }
 
