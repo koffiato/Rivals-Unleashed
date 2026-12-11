@@ -16,6 +16,7 @@
 #include "display/DiaphragmDof.h"
 #include "display/DisplayAndInputFix.h"
 #include "display/MotionBlurFix.h"
+#include "display/OcclusionScaleFix.h"
 #include "display/ResampleFix.h"
 #include "display/SmaaT2xFix.h"
 #include "frostbite/BlueprintPatcher.h"
@@ -215,6 +216,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         "MotionBlurFix",
         [](const Config&) { display::InstallMotionBlurFix(); },
         []() { display::ShutdownMotionBlurFix(); },
+    },
+    {
+        "OcclusionScaleFix",
+        [](const Config&) { display::InstallOcclusionScaleFix(); },
+        []() { display::ShutdownOcclusionScaleFix(); },
     },
     {
         "DiaphragmDof",
