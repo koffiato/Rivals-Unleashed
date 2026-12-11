@@ -51,9 +51,10 @@ constexpr uintptr_t kOffParamsLinearDepthTex = 0x00ULL; // Dx11Texture* (already
 constexpr uintptr_t kOffParamsSrcHdrTex      = 0x08ULL; // Dx11Texture* (pre-tonemap linear HDR color)
 constexpr uintptr_t kOffParamsDstHdrRt       = 0x18ULL; // Dx11RenderTarget* (ping-pong linear HDR output)
 constexpr uintptr_t kOffParamsDofState       = 0x20ULL; // const DofComponentState*
-constexpr uintptr_t kOffParamsPpView            = 0x30ULL; // PostProcessView* (+0x14 width, +0x18 height)
-constexpr uintptr_t kOffParamsDofIsSprite       = 0x38ULL; // uint8_t (DofMethod == Sprite)
-constexpr uintptr_t kOffParamsVignetteEdgeBlur  = 0x39ULL; // uint8_t (Edge vignette blur active)
+constexpr uintptr_t kOffParamsVignetteState  = 0x28ULL; // const VignetteState* (nullable)
+constexpr uintptr_t kOffParamsPpView         = 0x30ULL; // PostProcessView* (+0x14 width, +0x18 height)
+constexpr uintptr_t kOffParamsDofIsSprite    = 0x38ULL; // uint8_t (DofMethod == Sprite)
+constexpr uintptr_t kOffParamsBlurIsSprite   = 0x39ULL; // uint8_t (BlurMethod == BlurMethod_Sprite)
 
 // Verified PostProcessSystem / PostProcessView / Dx11RenderContext / Dx11Texture / Dx11RenderTarget offsets:
 constexpr uintptr_t kOffPpsGpps              = 0x08ULL; // GlobalPostProcessSettings*
@@ -66,17 +67,28 @@ constexpr uintptr_t kOffDx11TextureSrv       = 0xB0ULL; // ID3D11ShaderResourceV
 // Verified DofComponentState offsets (0x1405CB9F0..0x1405CBAA7):
 constexpr uintptr_t kOffDofStateFocusDist    = 0x04ULL; // float FocusDistance (m)
 constexpr uintptr_t kOffDofStateBlurFactor   = 0x08ULL; // float BlurFactor
+constexpr uintptr_t kOffDofStateBlurAdd      = 0x0CULL; // float BlurAdd
+constexpr uintptr_t kOffDofStateBlurFilter   = 0x10ULL; // uint32_t BlurFilter (0=None)
 constexpr uintptr_t kOffDofStateFarStart     = 0x40ULL; // float SpriteDofFarStart (relative to FocusDist)
 constexpr uintptr_t kOffDofStateFarEnd       = 0x44ULL; // float SpriteDofFarEnd (relative to FocusDist)
 constexpr uintptr_t kOffDofStateMaxBlur      = 0x48ULL; // float SpriteDofMaxBlur (% of screen height)
 constexpr uintptr_t kOffDofStateEnable       = 0x58ULL; // uint8_t Enable
 
+// Verified VignetteState offsets (0x1405CBA70..0x1405CBB30 & 0x1405D4D70):
+constexpr uintptr_t kOffVignetteBlurScale    = 0x20ULL; // float (scaled by 9.0 when +0x70 != 0)
+constexpr uintptr_t kOffVignetteExtraBlurAdd = 0x24ULL; // float
+constexpr uintptr_t kOffVignetteBlurEnable   = 0x70ULL; // uint8_t
+
 // Verified GlobalPostProcessSettings override offsets (0x1405CB9F0..0x1405CBAAB):
-constexpr uintptr_t kOffGppsForceDofBlurFactor = 0xB4ULL; // float (-1 = defer)
-constexpr uintptr_t kOffGppsForceDofFocusDist  = 0xBCULL; // float (-1 = defer)
+constexpr uintptr_t kOffGppsForceDofBlurFactor  = 0xB4ULL; // float (-1 = defer)
+constexpr uintptr_t kOffGppsForceDofBlurAdd     = 0xB8ULL; // float (-1 = defer)
+constexpr uintptr_t kOffGppsForceDofFocusDist   = 0xBCULL; // float (-1 = defer)
 constexpr uintptr_t kOffGppsForceSpriteFarStart = 0xDCULL; // float (-1 = defer)
 constexpr uintptr_t kOffGppsForceSpriteFarEnd   = 0xE0ULL; // float (-1 = defer)
 constexpr uintptr_t kOffGppsForceSpriteBlurMax  = 0xE4ULL; // float (-1 = defer)
+constexpr uintptr_t kOffGppsForceVignetteScale  = 0xE8ULL; // float (-1 = defer)
+constexpr uintptr_t kOffGppsForceVignetteExp    = 0xF0ULL; // float (-1 = defer)
+constexpr uintptr_t kOffGppsVignetteEnable      = 0x1E8ULL; // uint8_t
 
 constexpr uint32_t kMaxKernelTaps = 160U; // Max 6 concentric 7-blade rings = 1 + 7 + 14 + 21 + 28 + 35 + 42 = 148 taps
 constexpr uint32_t kPyramidMips   = 5U;   // Mips 0..4 (W/2..W/32) for gap-free solid bokeh discs!
@@ -508,9 +520,10 @@ GatherOut PS_DiaphragmGather(VSOut inp)
                 float  tapDistPx = length(off) * centerFarR;
                 float  reach     = smoothstep(tapDistPx - 1.5, tapDistPx - 0.1, effR + 0.75);
                 float  depthGate = saturate(effR / max(centerFarR * 0.65, 0.25));
-                // Specular bokeh highlight prominence (without inverting partial foreground coverage)
+                // Specular bokeh highlight prominence (tapered off for sub-3px gameplay DoF so horizon foliage doesn't shimmer)
                 float  luma      = dot(s.rgb, float3(0.2126, 0.7152, 0.0722));
-                float  hlBoost   = 1.0 + smoothstep(0.50, 5.0, luma) * gBokehHighlightPop;
+                float  hlPop     = gBokehHighlightPop * smoothstep(1.0, 3.0, centerFarR);
+                float  hlBoost   = 1.0 + smoothstep(0.50, 5.0, luma) * hlPop;
                 float  w         = k.z * ceMask * reach * depthGate * hlBoost;
                 farAcc += float4(s.rgb * w, w * covFrac);
             }
@@ -619,8 +632,11 @@ float4 PS_Composite(VSOut inp) : SV_Target0
 
     // Un-premultiply cleanly (zero dark fringe around sharp car silhouette!)
     float3 farCol   = (farB.a > 1e-4) ? (farB.rgb / farB.a) : sharp.rgb;
-    // Smooth continuous Far roll-off starting from 0.25 px (zero abrupt 2px dead-zone shelf!)
-    float  farBlend = smoothstep(0.25, 2.25, max(0.0, rFull)) * saturate(farB.a * 2.5);
+    // Match stock SpriteDofCombine's 2px diameter (1px radius) deadzone in vanilla gameplay
+    // while keeping smooth 0.25..2.25 roll-off for Photo Mode optical lens bokeh.
+    float  farStartR = (gThinLensScalePx > 0.0) ? 0.25 : 1.00;
+    float  farEndR   = (gThinLensScalePx > 0.0) ? 2.25 : 2.50;
+    float  farBlend  = smoothstep(farStartR, farEndR, max(0.0, rFull)) * saturate(farB.a * 2.5);
     float3 col      = lerp(sharp.rgb, farCol, farBlend);
 
     // Creamy Near foreground bokeh composited smoothly OVER sharp car / Far background
@@ -764,6 +780,7 @@ std::atomic<bool>         g_installed{false};
 std::atomic<bool>         g_shuttingDown{false};
 std::atomic<uint32_t>     g_activeHookCalls{0};
 std::atomic<bool>         g_loggedFirstDraw{false};
+ru::seh::FaultSite        g_sehFaultSite{"DiaphragmDof::ExtractInputs"};
 
 // ============================================================================
 // Real 7-Blade Cinema Prime Dynamic Iris Curve & CPU Kernel Generator
@@ -1374,13 +1391,13 @@ struct SpriteDofCallInputs {
     uint32_t                  height   = 0;
 
     // Vanilla Frostbite DofComponentState / GPPS values (used outside Photo Mode, e.g. garage exit!)
-    uint8_t                   dofIsSprite       = 0;
-    uint8_t                   vignetteEdgeBlur  = 0;
-    float                     vanillaFocusDist  = 10.0f;
-    float                     vanillaFarStart   = 5.0f;
-    float                     vanillaFarEnd     = 20.0f;
-    float                     vanillaBlurMaxPct = 0.0f; // 0..100 (% of view height)
-    float                     vanillaBlurFactor = 1.0f;
+    uint8_t                   dofIsSprite             = 0;
+    uint8_t                   hasActiveVignetteOrAddBlur = 0;
+    float                     vanillaFocusDist        = 10.0f;
+    float                     vanillaFarStart         = 5.0f;
+    float                     vanillaFarEnd           = 20.0f;
+    float                     vanillaBlurMaxPct       = 0.0f; // 0..100 (% of view height)
+    float                     vanillaBlurFactor       = 1.0f;
 };
 
 bool ExtractDrawSpriteDofInputsSeh(
@@ -1395,75 +1412,113 @@ bool ExtractDrawSpriteDofInputsSeh(
         return false;
     }
 
+    bool ok = false;
     __try {
         const auto* par = static_cast<const uint8_t*>(params);
         const uintptr_t depthTexAddr = *reinterpret_cast<const uintptr_t*>(par + kOffParamsLinearDepthTex);
         const uintptr_t srcTexAddr   = *reinterpret_cast<const uintptr_t*>(par + kOffParamsSrcHdrTex);
         const uintptr_t dstRtAddr    = *reinterpret_cast<const uintptr_t*>(par + kOffParamsDstHdrRt);
         const uintptr_t dofStateAddr = *reinterpret_cast<const uintptr_t*>(par + kOffParamsDofState);
+        const uintptr_t vigStateAddr = *reinterpret_cast<const uintptr_t*>(par + kOffParamsVignetteState);
         const uintptr_t ppViewAddr   = *reinterpret_cast<const uintptr_t*>(par + kOffParamsPpView);
         const uint8_t   dofIsSprite  = par[kOffParamsDofIsSprite];
-        const uint8_t   vignetteBlur = par[kOffParamsVignetteEdgeBlur];
+        const uint8_t   blurIsSprite = par[kOffParamsBlurIsSprite];
 
-        if (!ru::seh::IsPlausibleUserPtr(depthTexAddr) || !ru::seh::IsPlausibleUserPtr(srcTexAddr) ||
-            !ru::seh::IsPlausibleUserPtr(dstRtAddr) || !ru::seh::IsPlausibleUserPtr(ppViewAddr)) {
-            return false;
-        }
+        if (ru::seh::IsPlausibleUserPtr(depthTexAddr) && ru::seh::IsPlausibleUserPtr(srcTexAddr) &&
+            ru::seh::IsPlausibleUserPtr(dstRtAddr) && ru::seh::IsPlausibleUserPtr(ppViewAddr)) {
+            out.d3dCtx      = *reinterpret_cast<ID3D11DeviceContext* const*>(ctxAddr + kOffDx11CtxD3dContext);
+            out.depthSrv    = *reinterpret_cast<ID3D11ShaderResourceView* const*>(depthTexAddr + kOffDx11TextureSrv);
+            out.srcSrv      = *reinterpret_cast<ID3D11ShaderResourceView* const*>(srcTexAddr   + kOffDx11TextureSrv);
+            out.dstRtv      = *reinterpret_cast<ID3D11RenderTargetView* const*>(dstRtAddr      + kOffDx11RtRtv0);
+            out.width       = *reinterpret_cast<const uint32_t*>(ppViewAddr + kOffPpViewWidth);
+            out.height      = *reinterpret_cast<const uint32_t*>(ppViewAddr + kOffPpViewHeight);
+            out.dofIsSprite = dofIsSprite;
 
-        out.d3dCtx           = *reinterpret_cast<ID3D11DeviceContext* const*>(ctxAddr + kOffDx11CtxD3dContext);
-        out.depthSrv         = *reinterpret_cast<ID3D11ShaderResourceView* const*>(depthTexAddr + kOffDx11TextureSrv);
-        out.srcSrv           = *reinterpret_cast<ID3D11ShaderResourceView* const*>(srcTexAddr   + kOffDx11TextureSrv);
-        out.dstRtv           = *reinterpret_cast<ID3D11RenderTargetView* const*>(dstRtAddr      + kOffDx11RtRtv0);
-        out.width            = *reinterpret_cast<const uint32_t*>(ppViewAddr + kOffPpViewWidth);
-        out.height           = *reinterpret_cast<const uint32_t*>(ppViewAddr + kOffPpViewHeight);
-        out.dofIsSprite      = dofIsSprite;
-        out.vignetteEdgeBlur = vignetteBlur;
+            if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.d3dCtx))   &&
+                ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.depthSrv)) &&
+                ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.srcSrv))   &&
+                ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.dstRtv))) {
+                // Read vanilla DofComponentState + VignetteState + GPPS overrides identically to 0x1405CB9F0..0x1405CBD30 & 0x1405D4D70
+                const uintptr_t gppsAddr = *reinterpret_cast<const uintptr_t*>(ppsAddr + kOffPpsGpps);
+                float    blurFactor        = 1.0f;
+                float    dofBlurAdd        = 0.0f;
+                uint32_t blurFilter        = 0u;
+                float    focusDist         = 10.0f;
+                float    farStart          = 5.0f;
+                float    farEnd            = 20.0f;
+                float    blurMaxPct        = 0.0f;
+                float    vigBlurScale      = 0.0f;
+                float    vigExtraBlurAdd   = 0.0f;
+                uint8_t  vigBlurEnable     = 0u;
+                float    gppsForceBlurAdd  = -1.0f;
+                float    gppsForceVigScale = -1.0f;
+                float    gppsForceVigExp   = -1.0f;
+                uint8_t  gppsVignetteEnable = 1u;
 
-        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.d3dCtx))   ||
-            !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.depthSrv)) ||
-            !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.srcSrv))   ||
-            !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.dstRtv))) {
-            return false;
-        }
+                if (ru::seh::IsPlausibleUserPtr(dofStateAddr)) {
+                    const auto* ds = reinterpret_cast<const uint8_t*>(dofStateAddr);
+                    std::memcpy(&focusDist,  ds + kOffDofStateFocusDist,  4);
+                    std::memcpy(&blurFactor, ds + kOffDofStateBlurFactor, 4);
+                    std::memcpy(&dofBlurAdd, ds + kOffDofStateBlurAdd,    4);
+                    std::memcpy(&blurFilter, ds + kOffDofStateBlurFilter, 4);
+                    std::memcpy(&farStart,   ds + kOffDofStateFarStart,   4);
+                    std::memcpy(&farEnd,     ds + kOffDofStateFarEnd,     4);
+                    const uint8_t dofEn = ds[kOffDofStateEnable];
+                    if (dofEn != 0u && dofIsSprite != 0u) {
+                        std::memcpy(&blurMaxPct, ds + kOffDofStateMaxBlur, 4);
+                    }
+                }
+                if (ru::seh::IsPlausibleUserPtr(vigStateAddr)) {
+                    const auto* vs = reinterpret_cast<const uint8_t*>(vigStateAddr);
+                    std::memcpy(&vigBlurScale,    vs + kOffVignetteBlurScale,    4);
+                    std::memcpy(&vigExtraBlurAdd, vs + kOffVignetteExtraBlurAdd, 4);
+                    vigBlurEnable = vs[kOffVignetteBlurEnable];
+                }
+                if (ru::seh::IsPlausibleUserPtr(gppsAddr)) {
+                    const auto* gp = reinterpret_cast<const uint8_t*>(gppsAddr);
+                    float fVal = -1.0f;
+                    std::memcpy(&fVal, gp + kOffGppsForceDofBlurFactor,  4); if (fVal != -1.0f) blurFactor = fVal;
+                    std::memcpy(&fVal, gp + kOffGppsForceDofFocusDist,   4); if (fVal != -1.0f) focusDist  = fVal;
+                    std::memcpy(&fVal, gp + kOffGppsForceSpriteFarStart, 4); if (fVal != -1.0f) farStart   = fVal;
+                    std::memcpy(&fVal, gp + kOffGppsForceSpriteFarEnd,   4); if (fVal != -1.0f) farEnd     = fVal;
+                    std::memcpy(&fVal, gp + kOffGppsForceSpriteBlurMax,  4); if (fVal != -1.0f) blurMaxPct = fVal;
+                    std::memcpy(&gppsForceBlurAdd,  gp + kOffGppsForceDofBlurAdd,    4);
+                    std::memcpy(&gppsForceVigScale, gp + kOffGppsForceVignetteScale, 4);
+                    std::memcpy(&gppsForceVigExp,   gp + kOffGppsForceVignetteExp,   4);
+                    gppsVignetteEnable = gp[kOffGppsVignetteEnable];
+                }
 
-        // Read vanilla DofComponentState + GPPS overrides identically to 0x1405CB9F0..0x1405CBBA2
-        const uintptr_t gppsAddr = *reinterpret_cast<const uintptr_t*>(ppsAddr + kOffPpsGpps);
-        float blurFactor = 1.0f;
-        float focusDist  = 10.0f;
-        float farStart   = 5.0f;
-        float farEnd     = 20.0f;
-        float blurMaxPct = 0.0f;
+                bool activeVigOrAdd = false;
+                if (blurIsSprite != 0u && blurFilter != 0u && gppsVignetteEnable != 0u) {
+                    float effBlurAdd = dofBlurAdd + vigExtraBlurAdd;
+                    if (gppsForceBlurAdd != -1.0f) {
+                        effBlurAdd = gppsForceBlurAdd;
+                    }
+                    float effVigScale = (vigBlurEnable != 0u && vigBlurScale > 1e-6f) ? (vigBlurScale * 9.0f) : 0.0f;
+                    if (gppsForceVigScale != -1.0f) {
+                        effVigScale = gppsForceVigScale;
+                    }
+                    if (gppsForceVigExp != -1.0f && gppsForceVigExp < 0.0f) {
+                        effVigScale = 0.0f;
+                    }
+                    activeVigOrAdd = (std::isfinite(effBlurAdd) && effBlurAdd > 1e-6f) ||
+                                     (std::isfinite(effVigScale) && effVigScale > 1e-6f);
+                }
+                out.hasActiveVignetteOrAddBlur = activeVigOrAdd ? 1u : 0u;
 
-        if (ru::seh::IsPlausibleUserPtr(dofStateAddr)) {
-            const auto* ds = reinterpret_cast<const uint8_t*>(dofStateAddr);
-            std::memcpy(&focusDist,  ds + kOffDofStateFocusDist,  4);
-            std::memcpy(&blurFactor, ds + kOffDofStateBlurFactor, 4);
-            std::memcpy(&farStart,   ds + kOffDofStateFarStart,   4);
-            std::memcpy(&farEnd,     ds + kOffDofStateFarEnd,     4);
-            const uint8_t dofEn = ds[kOffDofStateEnable];
-            if (dofEn != 0u && dofIsSprite != 0u) {
-                std::memcpy(&blurMaxPct, ds + kOffDofStateMaxBlur, 4);
+                out.vanillaFocusDist  = std::isfinite(focusDist)  ? (std::clamp)(focusDist,  0.2f, 5000.0f) : 10.0f;
+                out.vanillaFarStart   = std::isfinite(farStart)   ? (std::clamp)(farStart,   0.0f, 5000.0f) : 5.0f;
+                out.vanillaFarEnd     = std::isfinite(farEnd)     ? (std::clamp)(farEnd, out.vanillaFarStart + 0.05f, 10000.0f) : (out.vanillaFarStart + 10.0f);
+                out.vanillaBlurFactor = std::isfinite(blurFactor) ? (std::clamp)(blurFactor, 0.0f, 4.0f)    : 1.0f;
+                out.vanillaBlurMaxPct = std::isfinite(blurMaxPct) ? (std::clamp)(blurMaxPct, 0.0f, 100.0f)  : 0.0f;
+                ok = true;
             }
         }
-        if (ru::seh::IsPlausibleUserPtr(gppsAddr)) {
-            const auto* gp = reinterpret_cast<const uint8_t*>(gppsAddr);
-            float fVal = -1.0f;
-            std::memcpy(&fVal, gp + kOffGppsForceDofBlurFactor,  4); if (fVal != -1.0f) blurFactor = fVal;
-            std::memcpy(&fVal, gp + kOffGppsForceDofFocusDist,   4); if (fVal != -1.0f) focusDist  = fVal;
-            std::memcpy(&fVal, gp + kOffGppsForceSpriteFarStart, 4); if (fVal != -1.0f) farStart   = fVal;
-            std::memcpy(&fVal, gp + kOffGppsForceSpriteFarEnd,   4); if (fVal != -1.0f) farEnd     = fVal;
-            std::memcpy(&fVal, gp + kOffGppsForceSpriteBlurMax,  4); if (fVal != -1.0f) blurMaxPct = fVal;
-        }
-
-        out.vanillaFocusDist  = std::isfinite(focusDist)  ? (std::clamp)(focusDist,  0.2f, 5000.0f) : 10.0f;
-        out.vanillaFarStart   = std::isfinite(farStart)   ? (std::clamp)(farStart,   0.0f, 5000.0f) : 5.0f;
-        out.vanillaFarEnd     = std::isfinite(farEnd)     ? (std::clamp)(farEnd, out.vanillaFarStart + 0.05f, 10000.0f) : (out.vanillaFarStart + 10.0f);
-        out.vanillaBlurFactor = std::isfinite(blurFactor) ? (std::clamp)(blurFactor, 0.0f, 4.0f)    : 1.0f;
-        out.vanillaBlurMaxPct = std::isfinite(blurMaxPct) ? (std::clamp)(blurMaxPct, 0.0f, 100.0f)  : 0.0f;
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+    } __except (ru::seh::RecordFaultFilter(g_sehFaultSite, GetExceptionCode())) {
+        ok = false;
     }
+    ru::seh::ReportFaultOnce(g_sehFaultSite);
+    return ok;
 }
 
 void SetViewport(ID3D11DeviceContext* ctx, uint32_t w, uint32_t h) noexcept {
@@ -1571,15 +1626,16 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
         // Only passthrough if even a close foreground object produces < 0.35 px radius
         skipDofPassthrough   = (nearEstR < 0.35f);
     } else {
-        // Preserve native vignette-edge-blur / non-sprite calls cleanly outside Photo Mode.
-        if (in.dofIsSprite == 0 || in.vignetteEdgeBlur != 0) {
+        // Preserve native active vignette/add blur or non-sprite calls cleanly outside Photo Mode.
+        if (in.dofIsSprite == 0 || in.hasActiveVignetteOrAddBlur != 0) {
             g_depthStagingPrimed = false;
             ReleaseSRWLockExclusive(&g_d3dLock);
             return false;
         }
-        // Vanilla gameplay / Hideout garage exit / cutscenes!
+
+        // Vanilla gameplay / Hideout garage exit / cutscenes:
         // Preserve artists' razor-sharp foreground framing (maxNearRadiusPx = 0) while upgrading
-        // all background SpriteDof bokeh to crisp 7-blade Cinema Prime f/2.8 discs with zero VRAM bloat.
+        // background SpriteDof bokeh to crisp 7-blade Cinema Prime f/2.8 discs with zero VRAM bloat.
         const float S         = in.vanillaFocusDist;
         const float maxFarDia = fcb.fullSize[1] * (std::clamp)(in.vanillaBlurMaxPct * in.vanillaBlurFactor * 0.01f, 0.0f, 1.0f);
         const float maxFarR   = (std::min)(0.5f * maxFarDia, maxRadiusPx);
@@ -1593,10 +1649,11 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
         fcb.nearStartWorld   = 0.0f;
         fcb.nearEndWorld     = 0.0f;
 
-        // Classic cinema f/2.8 look on vanilla garage-exit & cutscene bokeh
+        // Classic cinema f/2.8 look on vanilla garage-exit & cutscene bokeh;
+        // match stock SpriteDofCombine's cocDia <= 2.0 px (rFull <= 1.0 px) lossless skip.
         effectiveFStop       = 2.8f;
         estHalfRadius        = 0.5f * maxFarR;
-        skipDofPassthrough   = (maxFarR < 0.35f);
+        skipDofPassthrough   = (maxFarR <= 1.0f);
     }
 
     // Choose adaptive concentric 7-blade ring count (minimum R=3/43 taps for crisp heptagons;
@@ -1843,17 +1900,13 @@ void InstallDiaphragmDof() noexcept {
         return;
     }
 
-    if (!ru::hooks::VerifyFunctionPdata(
+    if (!ru::hooks::VerifyFunctionPdataAndPrologue(
             kAddrDrawSpriteDof,
             kAddrDrawSpriteDofMinEnd,
+            kSigDrawSpriteDof,
+            sizeof(kSigDrawSpriteDof),
             "PostProcessSystem::drawSpriteDof",
-            false) ||
-        !mem::IsMemoryReadable(kAddrDrawSpriteDof, sizeof(kSigDrawSpriteDof)) ||
-        std::memcmp(reinterpret_cast<const void*>(kAddrDrawSpriteDof),
-                    kSigDrawSpriteDof,
-                    sizeof(kSigDrawSpriteDof)) != 0) {
-        log::Warn("DiaphragmDof: PostProcessSystem::drawSpriteDof .pdata/prologue mismatch at 0x%llX; skipping.",
-                  static_cast<unsigned long long>(kAddrDrawSpriteDof));
+            false)) {
         g_installed.store(false, std::memory_order_release);
         return;
     }
@@ -1900,6 +1953,7 @@ void ShutdownDiaphragmDof() noexcept {
     AcquireSRWLockExclusive(&g_d3dLock);
     ReleaseAllD3DResourcesLocked();
     g_compileFailed = false;
+    g_loggedFirstDraw.store(false, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_d3dLock);
 }
 
