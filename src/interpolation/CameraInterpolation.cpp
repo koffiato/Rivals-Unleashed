@@ -58,6 +58,8 @@ struct alignas(16) CinebotInterpState {
     fb::Quat currentOrientation{};
     fb::Vec3 prevPosition{};
     fb::Vec3 currentPosition{};
+    fb::Vec3 prevFocusPos{};
+    fb::Vec3 currentFocusPos{};
     float prevFov = 0.0f;
     float currentFov = 0.0f;
     float prevTargetDist = 0.0f;
@@ -70,6 +72,8 @@ struct alignas(16) CinebotInterpState {
     bool cameraCut = false;
     bool useFrameInterpolation = false;
     bool hasValidShot = false;
+    bool prevHasFocusPos = false;
+    bool currentHasFocusPos = false;
 };
 
 ru::NoDestruct<ru::SideTable<CinebotCameraNative, CinebotInterpState>> s_cameraStates{};
@@ -109,6 +113,9 @@ SRWLOCK             g_gameplayPoseLock = SRWLOCK_INIT;
 fb::LinearTransform g_lastGameplayTransform(fb::LinearTransform::Identity);
 float               g_lastGameplayFovDeg   = 55.0f;
 bool                g_hasGameplayPose      = false;
+fb::Vec3            g_lastCinebotFocusWorld{};
+float               g_lastCinebotFocusDist = -1.0f;
+bool                g_hasCinebotFocus      = false;
 bool                g_hasSavedNearPlane    = false;
 float               g_savedNearPlane       = 0.25f;
 
@@ -807,6 +814,9 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
         g_pmLastFrameQpc.store(0, std::memory_order_relaxed);
     }
 
+    fb::Vec3 pubFocusWorld{};
+    float    pubFocusDist  = -1.0f;
+    bool     hasPubFocus   = false;
     if (st.useFrameInterpolation) {
         // While simulation is paused, Client::calcInterpolationFactor hardcodes
         // interpolationFactor = 1.0f while Pass 3 (VehicleInterpolation) stays frozen
@@ -838,12 +848,26 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
             if (std::isfinite(interpFov) && interpFov > 0.1f && interpFov < 179.0f) {
                 self->setFov(interpFov);
             }
-            if (!isBackgroundCamera && std::isfinite(st.currentTargetDist) && st.currentTargetDist > 0.0f) {
-                const float pubTargetDist = (std::isfinite(st.prevTargetDist) && st.prevTargetDist > 0.0f)
-                    ? fb::lerp(st.prevTargetDist, st.currentTargetDist, t)
-                    : st.currentTargetDist;
-                if (std::isfinite(pubTargetDist) && pubTargetDist > 0.0f) {
-                    g_lastCinebotTargetDist.store(pubTargetDist, std::memory_order_release);
+            if (!isBackgroundCamera) {
+                if (st.currentHasFocusPos && fb::IsFiniteVec3(st.currentFocusPos)) {
+                    pubFocusWorld = (st.prevHasFocusPos && fb::IsFiniteVec3(st.prevFocusPos))
+                        ? LerpVec3(st.prevFocusPos, st.currentFocusPos, t)
+                        : st.currentFocusPos;
+                    const float distSq = DistanceSqVec3(pubFocusWorld, interpPos);
+                    if (std::isfinite(distSq) && distSq > 1e-4f) {
+                        pubFocusDist = std::sqrt(distSq);
+                        hasPubFocus  = true;
+                    }
+                }
+                if (hasPubFocus) {
+                    g_lastCinebotTargetDist.store(pubFocusDist, std::memory_order_release);
+                } else if (std::isfinite(st.currentTargetDist) && st.currentTargetDist > 0.0f) {
+                    const float pubTargetDist = (std::isfinite(st.prevTargetDist) && st.prevTargetDist > 0.0f)
+                        ? fb::lerp(st.prevTargetDist, st.currentTargetDist, t)
+                        : st.currentTargetDist;
+                    if (std::isfinite(pubTargetDist) && pubTargetDist > 0.0f) {
+                        g_lastCinebotTargetDist.store(pubTargetDist, std::memory_order_release);
+                    }
                 }
             }
         }
@@ -851,8 +875,18 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
         if (*g_postFrameUpdateHook) {
             g_postFrameUpdateHook->call<void, CinebotCameraNative*, const fb::CameraUpdateInfo&>(self, info);
         }
-        if (!isBackgroundCamera && std::isfinite(st.currentTargetDist) && st.currentTargetDist > 0.0f) {
-            g_lastCinebotTargetDist.store(st.currentTargetDist, std::memory_order_release);
+        if (!isBackgroundCamera) {
+            if (st.currentHasFocusPos && fb::IsFiniteVec3(st.currentFocusPos)) {
+                pubFocusWorld = st.currentFocusPos;
+                const float distSq = DistanceSqVec3(pubFocusWorld, st.currentPosition);
+                if (std::isfinite(distSq) && distSq > 1e-4f) {
+                    pubFocusDist = std::sqrt(distSq);
+                    hasPubFocus  = true;
+                    g_lastCinebotTargetDist.store(pubFocusDist, std::memory_order_release);
+                }
+            } else if (std::isfinite(st.currentTargetDist) && st.currentTargetDist > 0.0f) {
+                g_lastCinebotTargetDist.store(st.currentTargetDist, std::memory_order_release);
+            }
         }
     }
 
@@ -860,15 +894,24 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
         return;
     }
 
-    // Snapshot latest valid gameplay camera pose so Photo Mode inherits it seamlessly on open.
+    // Snapshot latest valid gameplay camera pose & 3D Cinebot focus point in a single lock acquisition.
     const fb::LinearTransform liveT = self->getTransform();
     const float liveFov             = self->getFov();
-    if (liveT.trans.lengthSq() > 1e-6f && fb::IsFiniteLinearTransform(liveT) &&
-        std::isfinite(liveFov) && liveFov > 1.0f && liveFov < 179.0f) {
+    const bool validLivePose =
+        liveT.trans.lengthSq() > 1e-6f && fb::IsFiniteLinearTransform(liveT) &&
+        std::isfinite(liveFov) && liveFov > 1.0f && liveFov < 179.0f;
+    if (validLivePose || hasPubFocus) {
         AcquireSRWLockExclusive(&g_gameplayPoseLock);
-        g_lastGameplayTransform = liveT;
-        g_lastGameplayFovDeg    = liveFov;
-        g_hasGameplayPose       = true;
+        if (validLivePose) {
+            g_lastGameplayTransform = liveT;
+            g_lastGameplayFovDeg    = liveFov;
+            g_hasGameplayPose       = true;
+        }
+        if (hasPubFocus) {
+            g_lastCinebotFocusWorld = pubFocusWorld;
+            g_lastCinebotFocusDist  = pubFocusDist;
+            g_hasCinebotFocus       = true;
+        }
         ReleaseSRWLockExclusive(&g_gameplayPoseLock);
     }
 }
@@ -941,7 +984,40 @@ void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const f
         isOrientationSnap ||
         (DistanceSqVec3(newT.trans, st.currentPosition) > kTeleportThresholdSq);
 
-    const float shotTargetDistSq = DistanceSqVec3(shot.target, shot.position);
+    // Prefer shot.focus (+0x20, actual tracked subject in Cinebot) -> shot.safeTarget (+0x90) ->
+    // shot.target (+0x10, which some modes normalize to 5.0 m along the camera look ray).
+    // Reject (0,0,0) on focus/safeTarget so unset zero vectors fall through, but allow (0,0,0)
+    // on shot.target because Hideout Garage places the showcase car at world origin (0,0,0).
+    auto isValidWorldPoint = [&](const fb::Vec3& pt, bool rejectOrigin) noexcept -> bool {
+        if (!fb::IsFiniteVec3(pt)) {
+            return false;
+        }
+        if (rejectOrigin) {
+            const float originSq = pt.x * pt.x + pt.y * pt.y + pt.z * pt.z;
+            if (!std::isfinite(originSq) || originSq <= 1e-4f) {
+                return false;
+            }
+        }
+        const float camDistSq = DistanceSqVec3(pt, shot.position);
+        return std::isfinite(camDistSq) && camDistSq > 0.25f;
+    };
+
+    fb::Vec3 shotFocusPos{};
+    bool     shotHasFocusPos = false;
+    if (isValidWorldPoint(shot.focus, true)) {
+        shotFocusPos    = shot.focus;
+        shotHasFocusPos = true;
+    } else if (shot.safeTargetValid && isValidWorldPoint(shot.safeTarget, true)) {
+        shotFocusPos    = shot.safeTarget;
+        shotHasFocusPos = true;
+    } else if (isValidWorldPoint(shot.target, false)) {
+        shotFocusPos    = shot.target;
+        shotHasFocusPos = true;
+    }
+
+    const float shotTargetDistSq = shotHasFocusPos
+        ? DistanceSqVec3(shotFocusPos, shot.position)
+        : DistanceSqVec3(shot.target, shot.position);
     const float shotTargetDist = (std::isfinite(shotTargetDistSq) && shotTargetDistSq > 1e-6f)
         ? std::sqrt(shotTargetDistSq)
         : 0.0f;
@@ -949,6 +1025,10 @@ void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const f
     if (isDiscontinuous) {
         st.prevPosition = newT.trans;
         st.currentPosition = newT.trans;
+        st.prevFocusPos = shotFocusPos;
+        st.currentFocusPos = shotFocusPos;
+        st.prevHasFocusPos = shotHasFocusPos;
+        st.currentHasFocusPos = shotHasFocusPos;
         st.prevOrientation = newRot;
         st.currentOrientation = newRot;
         st.prevFov = shot.fov;
@@ -960,6 +1040,10 @@ void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const f
     } else {
         st.prevPosition = st.currentPosition;
         st.currentPosition = newT.trans;
+        st.prevFocusPos = st.currentFocusPos;
+        st.currentFocusPos = shotFocusPos;
+        st.prevHasFocusPos = st.currentHasFocusPos;
+        st.currentHasFocusPos = shotHasFocusPos;
         st.prevOrientation = st.currentOrientation;
         st.currentOrientation = newRot;
         st.prevFov = st.currentFov;
@@ -1342,6 +1426,17 @@ bool GetLastGameplayCameraPose(fb::LinearTransform& outTransform, float& outFovD
     if (valid) {
         outTransform  = g_lastGameplayTransform;
         outFovDegrees = g_lastGameplayFovDeg;
+    }
+    ReleaseSRWLockShared(&g_gameplayPoseLock);
+    return valid;
+}
+
+bool GetLastCinebotFocus(fb::Vec3& outFocusWorld, float& outFocusDist) noexcept {
+    AcquireSRWLockShared(&g_gameplayPoseLock);
+    const bool valid = g_hasCinebotFocus;
+    if (valid) {
+        outFocusWorld = g_lastCinebotFocusWorld;
+        outFocusDist  = g_lastCinebotFocusDist;
     }
     ReleaseSRWLockShared(&g_gameplayPoseLock);
     return valid;

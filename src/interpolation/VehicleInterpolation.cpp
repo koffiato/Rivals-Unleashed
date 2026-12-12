@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 
 #include "core/Config.h"
@@ -804,10 +805,75 @@ void ShutdownSlowMoPhysicsFixes() noexcept {
     }
 }
 
+bool TryReadVehicleWorldTransformSeh(
+    const ClientRaceVehicleComponentLayout* comp,
+    float outXf[16]) noexcept {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(comp);
+    if (!ru::seh::IsPlausibleUserPtr(addr)) {
+        return false;
+    }
+    __try {
+        static_assert(sizeof(fb::LinearTransform) == 64, "Unexpected LinearTransform size");
+        float xf[16]{};
+        std::memcpy(xf, reinterpret_cast<const void*>(addr + offsetof(ClientRaceVehicleComponentLayout, m_interpolatedTransform) + 0x20ULL), sizeof(xf));
+        const float interpSq = xf[12] * xf[12] + xf[13] * xf[13] + xf[14] * xf[14];
+        if (!(std::isfinite(xf[12]) && std::isfinite(xf[13]) && std::isfinite(xf[14]) && interpSq > 1e-6f)) {
+            std::memcpy(xf, reinterpret_cast<const void*>(addr + offsetof(ClientRaceVehicleComponentLayout, m_raceVehicleTransformCache)), sizeof(xf));
+            const float cacheSq = xf[12] * xf[12] + xf[13] * xf[13] + xf[14] * xf[14];
+            if (!(std::isfinite(xf[12]) && std::isfinite(xf[13]) && std::isfinite(xf[14]) && cacheSq > 1e-6f)) {
+                return false;
+            }
+        }
+        std::memcpy(outXf, xf, sizeof(xf));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 } // namespace
 
 bool IsVehicleInterpolationActive() {
     return g_vehicleInterpActive.load(std::memory_order_acquire);
+}
+
+size_t SnapshotActiveVehicleTransforms(
+    const float origin[3],
+    float maxDistanceMeters,
+    ActiveVehicleSnapshot* outBuf,
+    size_t maxCount) noexcept {
+    if (!outBuf || maxCount == 0u || !origin ||
+        !g_vehicleInterpActive.load(std::memory_order_acquire) ||
+        !std::isfinite(origin[0]) || !std::isfinite(origin[1]) || !std::isfinite(origin[2])) {
+        return 0u;
+    }
+    const float maxDistSq =
+        (std::isfinite(maxDistanceMeters) && maxDistanceMeters > 0.0f)
+            ? (maxDistanceMeters * maxDistanceMeters)
+            : (250.0f * 250.0f);
+
+    size_t count = 0u;
+    g_vehicleExtra->ForEachConst([&](const ClientRaceVehicleComponentLayout* comp, const VehicleExtraState& extra) {
+        if (count >= maxCount || !comp || !extra.hasValidHistory.load(std::memory_order_acquire)) {
+            return;
+        }
+        float xf[16]{};
+        if (!TryReadVehicleWorldTransformSeh(comp, xf)) {
+            return;
+        }
+        const float dx = xf[12] - origin[0];
+        const float dy = xf[13] - origin[1];
+        const float dz = xf[14] - origin[2];
+        const float distSq = dx * dx + dy * dy + dz * dz;
+        if (!std::isfinite(distSq) || distSq > maxDistSq) {
+            return;
+        }
+        ActiveVehicleSnapshot& dst = outBuf[count++];
+        dst.component    = comp;
+        dst.isReplicated = extra.isReplicated;
+        std::memcpy(dst.transform, xf, sizeof(dst.transform));
+    });
+    return count;
 }
 
 bool TryGetVehicleInterpolatedBodyTransform(

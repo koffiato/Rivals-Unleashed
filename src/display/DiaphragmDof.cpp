@@ -7,6 +7,7 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "interpolation/CameraInterpolation.h"
+#include "interpolation/VehicleInterpolation.h"
 
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
@@ -1528,7 +1529,12 @@ struct SpriteDofCallInputs {
     uint8_t                   isCameraCut             = 0;
     bool                      hasCamPos               = false;
     float                     camPos[3]{};
+    bool                      hasCamMatrices          = false;
+    float                     camXf[16]{};
+    float                     camProj[16]{};
+    uintptr_t                 localCarComp            = 0;
     bool                      hasLiveCarFocus         = false;
+    float                     localCarCenter[3]{};
     float                     camToCarDist            = 0.0f;
     float                     liveVerticalFovDeg      = 53.0f;
     float                     liveFocalLengthMm       = 24.0f;
@@ -1538,6 +1544,108 @@ struct SpriteDofCallInputs {
     float                     carZMin                 = 0.35f;
     float                     carZMax                 = 250.0f;
 };
+
+struct ProjectedVehicleBox {
+    bool  hasFocus  = false;
+    bool  hasBox    = false;
+    float center[3]{};
+    float dist      = 0.0f;
+    float uvMin[2]{0.0f, 0.0f};
+    float uvMax[2]{1.0f, 1.0f};
+    float zMin      = 0.35f;
+    float zMax      = 250.0f;
+};
+
+ProjectedVehicleBox ProjectVehicleObb(
+    const float carXf[16],
+    const float camXf[16],
+    const float camProj[16],
+    bool camProjValid) noexcept {
+    ProjectedVehicleBox res{};
+    const float rSq = carXf[0] * carXf[0] + carXf[1] * carXf[1] + carXf[2] * carXf[2];
+    const float uSq = carXf[4] * carXf[4] + carXf[5] * carXf[5] + carXf[6] * carXf[6];
+    const float fSq = carXf[8] * carXf[8] + carXf[9] * carXf[9] + carXf[10] * carXf[10];
+    const bool carBasisOk =
+        std::isfinite(rSq) && std::isfinite(uSq) && std::isfinite(fSq) &&
+        rSq > 0.5f && rSq < 2.0f && uSq > 0.5f && uSq < 2.0f && fSq > 0.5f && fSq < 2.0f;
+
+    const float cx = carXf[12] + (carBasisOk ? (0.65f * carXf[4]) : 0.0f);
+    const float cy = carXf[13] + (carBasisOk ? (0.65f * carXf[5]) : 0.65f);
+    const float cz = carXf[14] + (carBasisOk ? (0.65f * carXf[6]) : 0.0f);
+    const float dx = cx - camXf[12];
+    const float dy = cy - camXf[13];
+    const float dz = cz - camXf[14];
+    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    if (!std::isfinite(dist) || dist >= 500.0f) {
+        return res;
+    }
+
+    res.hasFocus  = true;
+    res.center[0] = cx;
+    res.center[1] = cy;
+    res.center[2] = cz;
+    res.dist      = dist;
+
+    if (!camProjValid || !carBasisOk || dist < 1.2f) {
+        return res;
+    }
+
+    float uMin = 1.0f, vMin = 1.0f, uMax = 0.0f, vMax = 0.0f;
+    float zMin = 1e6f, zMax = 0.0f;
+    int projectedCorners = 0;
+    static constexpr float kLx[2] = {-1.05f, 1.05f};
+    static constexpr float kLy[2] = { 0.12f, 1.48f};
+    static constexpr float kLz[2] = {-2.45f, 2.45f};
+    for (int ix = 0; ix < 2; ++ix) {
+        for (int iy = 0; iy < 2; ++iy) {
+            for (int iz = 0; iz < 2; ++iz) {
+                const float wx = carXf[12] + carXf[0] * kLx[ix] + carXf[4] * kLy[iy] + carXf[8]  * kLz[iz];
+                const float wy = carXf[13] + carXf[1] * kLx[ix] + carXf[5] * kLy[iy] + carXf[9]  * kLz[iz];
+                const float wz = carXf[14] + carXf[2] * kLx[ix] + carXf[6] * kLy[iy] + carXf[10] * kLz[iz];
+                const float px = wx - camXf[12];
+                const float py = wy - camXf[13];
+                const float pz = wz - camXf[14];
+                const float vx = px * camXf[0] + py * camXf[1] + pz * camXf[2];
+                const float vy = px * camXf[4] + py * camXf[5] + pz * camXf[6];
+                const float vz = px * camXf[8] + py * camXf[9] + pz * camXf[10];
+                const float clipX = vx * camProj[0] + vy * camProj[4] + vz * camProj[8]  + camProj[12];
+                const float clipY = vx * camProj[1] + vy * camProj[5] + vz * camProj[9]  + camProj[13];
+                const float clipW = vx * camProj[3] + vy * camProj[7] + vz * camProj[11] + camProj[15];
+                if (std::isfinite(clipW) && clipW > 0.25f) {
+                    const float invW = 1.0f / clipW;
+                    const float u = 0.5f + 0.5f * (clipX * invW);
+                    const float v = 0.5f - 0.5f * (clipY * invW);
+                    if (std::isfinite(u) && std::isfinite(v)) {
+                        uMin = (std::min)(uMin, u);
+                        vMin = (std::min)(vMin, v);
+                        uMax = (std::max)(uMax, u);
+                        vMax = (std::max)(vMax, v);
+                        zMin = (std::min)(zMin, clipW);
+                        zMax = (std::max)(zMax, clipW);
+                        ++projectedCorners;
+                    }
+                }
+            }
+        }
+    }
+    if (projectedCorners >= 2) {
+        const float cuMin = (std::clamp)(uMin, 0.02f, 0.98f);
+        const float cvMin = (std::clamp)(vMin, 0.02f, 0.98f);
+        const float cuMax = (std::clamp)(uMax, 0.02f, 0.98f);
+        const float cvMax = (std::clamp)(vMax, 0.02f, 0.98f);
+        if ((cuMax - cuMin) >= 0.03f && (cvMax - cvMin) >= 0.03f &&
+            std::isfinite(zMin) && std::isfinite(zMax) && zMax >= zMin) {
+            res.hasBox   = true;
+            res.uvMin[0] = cuMin;
+            res.uvMin[1] = cvMin;
+            res.uvMax[0] = cuMax;
+            res.uvMax[1] = cvMax;
+            res.zMin     = zMin;
+            res.zMax     = zMax;
+        }
+    }
+    return res;
+}
 
 bool ExtractDrawSpriteDofInputsSeh(
     void* pps,
@@ -1681,11 +1789,17 @@ bool ExtractDrawSpriteDofInputsSeh(
                                 out.liveVerticalFovDeg = 2.0f * std::atan(1.0f / m11) * (180.0f / kPi);
                                 out.liveFocalLengthMm  = (std::clamp)(12.0f * m11, 14.0f, 200.0f);
                             }
+                            if (camPosValid && camProjValid) {
+                                out.hasCamMatrices = true;
+                                std::memcpy(out.camXf, camXf, sizeof(out.camXf));
+                                std::memcpy(out.camProj, camProj, sizeof(out.camProj));
+                            }
 
                             const uintptr_t carEntity = *reinterpret_cast<const uintptr_t*>(kGlobalLocalPlayerVehiclePtr);
                             if (ru::seh::IsPlausibleUserPtr(carEntity)) {
                                 const uintptr_t comp = *reinterpret_cast<const uintptr_t*>(carEntity + kOffVehicleEntityComponent);
                                 if (ru::seh::IsPlausibleUserPtr(comp)) {
+                                    out.localCarComp = comp;
                                     float carXf[16]{};
                                     bool gotCarXf = false;
                                     float interpXf[16]{};
@@ -1707,81 +1821,22 @@ bool ExtractDrawSpriteDofInputsSeh(
                                     }
 
                                     if (gotCarXf && camPosValid) {
-                                        const float rSq = carXf[0] * carXf[0] + carXf[1] * carXf[1] + carXf[2] * carXf[2];
-                                        const float uSq = carXf[4] * carXf[4] + carXf[5] * carXf[5] + carXf[6] * carXf[6];
-                                        const float fSq = carXf[8] * carXf[8] + carXf[9] * carXf[9] + carXf[10] * carXf[10];
-                                        const bool carBasisOk =
-                                            std::isfinite(rSq) && std::isfinite(uSq) && std::isfinite(fSq) &&
-                                            rSq > 0.5f && rSq < 2.0f && uSq > 0.5f && uSq < 2.0f && fSq > 0.5f && fSq < 2.0f;
-
-                                        const float cx = carXf[12] + (carBasisOk ? (0.65f * carXf[4]) : 0.0f);
-                                        const float cy = carXf[13] + (carBasisOk ? (0.65f * carXf[5]) : 0.65f);
-                                        const float cz = carXf[14] + (carBasisOk ? (0.65f * carXf[6]) : 0.0f);
-                                        const float dx = cx - camXf[12];
-                                        const float dy = cy - camXf[13];
-                                        const float dz = cz - camXf[14];
-                                        const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-                                        if (std::isfinite(dist) && dist < 500.0f) {
-                                            out.hasLiveCarFocus = true;
-                                            out.camToCarDist    = dist;
-
-                                            // Project the player car's oriented 3D bounding box into screen UV + linear-Z
-                                            // so GPU AF samples strictly on the player car body at any viewing angle.
-                                            if (camProjValid && carBasisOk && dist >= 1.2f) {
-                                                float uMin = 1.0f, vMin = 1.0f, uMax = 0.0f, vMax = 0.0f;
-                                                float zMin = 1e6f, zMax = 0.0f;
-                                                int projectedCorners = 0;
-                                                static constexpr float kLx[2] = {-1.05f, 1.05f};
-                                                static constexpr float kLy[2] = { 0.12f, 1.48f};
-                                                static constexpr float kLz[2] = {-2.45f, 2.45f};
-                                                for (int ix = 0; ix < 2; ++ix) {
-                                                    for (int iy = 0; iy < 2; ++iy) {
-                                                        for (int iz = 0; iz < 2; ++iz) {
-                                                            const float wx = carXf[12] + carXf[0] * kLx[ix] + carXf[4] * kLy[iy] + carXf[8]  * kLz[iz];
-                                                            const float wy = carXf[13] + carXf[1] * kLx[ix] + carXf[5] * kLy[iy] + carXf[9]  * kLz[iz];
-                                                            const float wz = carXf[14] + carXf[2] * kLx[ix] + carXf[6] * kLy[iy] + carXf[10] * kLz[iz];
-                                                            const float px = wx - camXf[12];
-                                                            const float py = wy - camXf[13];
-                                                            const float pz = wz - camXf[14];
-                                                            const float vx = px * camXf[0] + py * camXf[1] + pz * camXf[2];
-                                                            const float vy = px * camXf[4] + py * camXf[5] + pz * camXf[6];
-                                                            const float vz = px * camXf[8] + py * camXf[9] + pz * camXf[10];
-                                                            const float clipX = vx * camProj[0] + vy * camProj[4] + vz * camProj[8]  + camProj[12];
-                                                            const float clipY = vx * camProj[1] + vy * camProj[5] + vz * camProj[9]  + camProj[13];
-                                                            const float clipW = vx * camProj[3] + vy * camProj[7] + vz * camProj[11] + camProj[15];
-                                                            if (std::isfinite(clipW) && clipW > 0.25f) {
-                                                                const float invW = 1.0f / clipW;
-                                                                const float u = 0.5f + 0.5f * (clipX * invW);
-                                                                const float v = 0.5f - 0.5f * (clipY * invW);
-                                                                if (std::isfinite(u) && std::isfinite(v)) {
-                                                                    uMin = (std::min)(uMin, u);
-                                                                    vMin = (std::min)(vMin, v);
-                                                                    uMax = (std::max)(uMax, u);
-                                                                    vMax = (std::max)(vMax, v);
-                                                                    zMin = (std::min)(zMin, clipW);
-                                                                    zMax = (std::max)(zMax, clipW);
-                                                                    ++projectedCorners;
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                if (projectedCorners >= 2) {
-                                                    const float cuMin = (std::clamp)(uMin, 0.02f, 0.98f);
-                                                    const float cvMin = (std::clamp)(vMin, 0.02f, 0.98f);
-                                                    const float cuMax = (std::clamp)(uMax, 0.02f, 0.98f);
-                                                    const float cvMax = (std::clamp)(vMax, 0.02f, 0.98f);
-                                                    if ((cuMax - cuMin) >= 0.03f && (cvMax - cvMin) >= 0.03f &&
-                                                        std::isfinite(zMin) && std::isfinite(zMax) && zMax >= zMin) {
-                                                        out.hasCarScreenBox = true;
-                                                        out.carUvMin[0]     = cuMin;
-                                                        out.carUvMin[1]     = cvMin;
-                                                        out.carUvMax[0]     = cuMax;
-                                                        out.carUvMax[1]     = cvMax;
-                                                        out.carZMin         = zMin;
-                                                        out.carZMax         = zMax;
-                                                    }
-                                                }
+                                        const ProjectedVehicleBox localBox =
+                                            ProjectVehicleObb(carXf, camXf, camProj, camProjValid);
+                                        if (localBox.hasFocus) {
+                                            out.hasLiveCarFocus   = true;
+                                            out.localCarCenter[0] = localBox.center[0];
+                                            out.localCarCenter[1] = localBox.center[1];
+                                            out.localCarCenter[2] = localBox.center[2];
+                                            out.camToCarDist      = localBox.dist;
+                                            if (localBox.hasBox) {
+                                                out.hasCarScreenBox = true;
+                                                out.carUvMin[0]     = localBox.uvMin[0];
+                                                out.carUvMin[1]     = localBox.uvMin[1];
+                                                out.carUvMax[0]     = localBox.uvMax[0];
+                                                out.carUvMax[1]     = localBox.uvMax[1];
+                                                out.carZMin         = localBox.zMin;
+                                                out.carZMax         = localBox.zMax;
                                             }
                                         }
                                     }
@@ -2111,13 +2166,125 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
         const bool isHideoutVisEnv        = (in.vanillaFocusDist >= 1.0f) && (in.vanillaFarEnd <= 20.0f);
         const bool isGameplayOrTransition = (in.vanillaFocusDist > 0.5f)  && (in.vanillaFarEnd > 20.0f);
 
-        const float cinebotDist = ru::interp::GetLastCinebotTargetDistance();
-        const bool  hasCinebotDist =
+        fb::Vec3 cinebotFocusWorld{};
+        float    cinebotDist       = -1.0f;
+        const bool hasCinebotFocus = ru::interp::GetLastCinebotFocus(cinebotFocusWorld, cinebotDist);
+        if (!hasCinebotFocus) {
+            cinebotDist = ru::interp::GetLastCinebotTargetDistance();
+        }
+        const bool hasCinebotDist =
             std::isfinite(cinebotDist) && (cinebotDist >= 1.0f) && (cinebotDist <= 250.0f);
-        const bool isAiRivalCrash =
+
+        float localCarToFocusDist = 1e6f;
+        if (in.hasLiveCarFocus && hasCinebotFocus) {
+            const float dx = in.localCarCenter[0] - cinebotFocusWorld.x;
+            const float dy = in.localCarCenter[1] - cinebotFocusWorld.y;
+            const float dz = in.localCarCenter[2] - cinebotFocusWorld.z;
+            const float d  = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (std::isfinite(d)) {
+                localCarToFocusDist = d;
+            }
+        }
+
+        // Select a non-player targeted vehicle (event-start sweeps, Interceptor/Hot Pursuit reveals,
+        // AI crash/takedown cameras) whenever Cinebot's 3D shot.focus or sightline explicitly points
+        // away from the player car onto another live vehicle in VehicleInterpolation's active table.
+        // During normal driving (Chase / Hood / Bumper), Cinebot stays locked on the player car
+        // (localCarToFocusDist < 5m or camToCarDist <= 2.5m), so traffic/rivals never steal focus.
+        bool                hasTargetedOtherVehicle = false;
+        ProjectedVehicleBox targetedOtherBox{};
+        if (!isHideoutVisEnv && in.hasCamMatrices) {
+            const bool allowOtherSearch = isGameplayOrTransition
+                ? ((!in.hasLiveCarFocus || in.camToCarDist > 2.5f) &&
+                   ((hasCinebotFocus && (!in.hasLiveCarFocus || localCarToFocusDist > 5.0f)) ||
+                    ((!in.hasLiveCarFocus || !in.hasCarScreenBox) && ru::interp::IsActiveCameraTimelineCutscene())))
+                : (!in.hasLiveCarFocus || !in.hasCarScreenBox ||
+                   (hasCinebotFocus && localCarToFocusDist > 3.5f));
+
+            if (allowOtherSearch) {
+                ru::interp::ActiveVehicleSnapshot vehs[32]{};
+                const size_t vehCount =
+                    ru::interp::SnapshotActiveVehicleTransforms(in.camPos, 250.0f, vehs, 32u);
+                if (vehCount > 0u) {
+                    // Build unit camera/focus aim ray (note: Frostbite camera forward is -camXf[8..10]).
+                    float rayDir[3] = {-in.camXf[8], -in.camXf[9], -in.camXf[10]};
+                    if (hasCinebotFocus) {
+                        const float fx = cinebotFocusWorld.x - in.camPos[0];
+                        const float fy = cinebotFocusWorld.y - in.camPos[1];
+                        const float fz = cinebotFocusWorld.z - in.camPos[2];
+                        const float fLen = std::sqrt(fx * fx + fy * fy + fz * fz);
+                        if (std::isfinite(fLen) && fLen > 0.25f) {
+                            rayDir[0] = fx / fLen;
+                            rayDir[1] = fy / fLen;
+                            rayDir[2] = fz / fLen;
+                        }
+                    } else {
+                        const float rLen = std::sqrt(rayDir[0] * rayDir[0] + rayDir[1] * rayDir[1] + rayDir[2] * rayDir[2]);
+                        if (std::isfinite(rLen) && rLen > 1e-4f) {
+                            rayDir[0] /= rLen;
+                            rayDir[1] /= rLen;
+                            rayDir[2] /= rLen;
+                        }
+                    }
+
+                    float bestScore = 1e9f;
+                    for (size_t i = 0; i < vehCount; ++i) {
+                        if (reinterpret_cast<uintptr_t>(vehs[i].component) == in.localCarComp) {
+                            continue;
+                        }
+                        const ProjectedVehicleBox box =
+                            ProjectVehicleObb(vehs[i].transform, in.camXf, in.camProj, true);
+                        if (!box.hasFocus || !box.hasBox || box.dist < 1.2f || box.dist > 250.0f) {
+                            continue;
+                        }
+
+                        float dFocus3d = 1e6f;
+                        if (hasCinebotFocus) {
+                            const float fx = box.center[0] - cinebotFocusWorld.x;
+                            const float fy = box.center[1] - cinebotFocusWorld.y;
+                            const float fz = box.center[2] - cinebotFocusWorld.z;
+                            dFocus3d = std::sqrt(fx * fx + fy * fy + fz * fz);
+                        }
+
+                        const float rx = box.center[0] - in.camPos[0];
+                        const float ry = box.center[1] - in.camPos[1];
+                        const float rz = box.center[2] - in.camPos[2];
+                        const float along = rx * rayDir[0] + ry * rayDir[1] + rz * rayDir[2];
+                        if (along <= 0.5f) {
+                            continue;
+                        }
+                        const float px = rx - along * rayDir[0];
+                        const float py = ry - along * rayDir[1];
+                        const float pz = rz - along * rayDir[2];
+                        const float rayPerp = std::sqrt(px * px + py * py + pz * pz);
+
+                        float candScore = 1e9f;
+                        if (hasCinebotFocus && std::isfinite(dFocus3d) && dFocus3d <= 6.0f) {
+                            // Tier 0: Cinebot's 3D shot.focus sits directly on/adjacent to this vehicle.
+                            candScore = dFocus3d;
+                        } else if (std::isfinite(rayPerp) && rayPerp <= 2.5f &&
+                                   (!isGameplayOrTransition || !in.hasCarScreenBox)) {
+                            // Tier 1: camera aim ray passes right through this vehicle (handles 5m-normalized
+                            // shot.target modes and Timeline sweep-back shots where local car left frame).
+                            const float depthPenalty = hasCinebotDist ? (0.04f * std::fabs(along - cinebotDist)) : 0.0f;
+                            candScore = 10.0f + rayPerp + depthPenalty;
+                        }
+
+                        if (candScore < bestScore) {
+                            bestScore               = candScore;
+                            targetedOtherBox        = box;
+                            hasTargetedOtherVehicle = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        const bool isCinebotFallbackTarget =
             (!isHideoutVisEnv && !isGameplayOrTransition) &&
-            hasCinebotDist && in.hasLiveCarFocus &&
-            (std::fabs(in.camToCarDist - cinebotDist) > 6.0f);
+            !hasTargetedOtherVehicle && hasCinebotDist && in.hasLiveCarFocus &&
+            ((hasCinebotFocus && localCarToFocusDist > 6.0f) ||
+             (!hasCinebotFocus && std::fabs(in.camToCarDist - cinebotDist) > 6.0f));
 
         float targetFStop   = 4.0f;
         float targetAfBlend = 1.0f;
@@ -2128,6 +2295,11 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
             targetAfBlend = 1.0f;
             curMode       = 2;
             modeLabel     = "Garage";
+        } else if (hasTargetedOtherVehicle) {
+            targetFStop   = 4.0f;
+            targetAfBlend = 1.0f;
+            curMode       = 4;
+            modeLabel     = "Target/Event";
         } else if (isGameplayOrTransition) {
             targetFStop   = 11.0f;
             targetAfBlend = 0.0f;
@@ -2140,6 +2312,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
         float zBracketMin   = 0.35f;
         float zBracketMax   = 250.0f;
         float afPercentile  = 0.30f;
+        bool  usedCarObb    = false;
         if (isHideoutVisEnv) {
             // Hideout showcase car is a prop (0x141D89B58 is null); Cinebot target anchors to it,
             // though on front-on customization cams (Stripes/Decals) shot.target sits near the rear axle
@@ -2161,8 +2334,19 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
             zBracketMin     = 0.35f;
             zBracketMax     = anchorCarDist + 2.8f;
             afPercentile    = 0.14f + (0.30f - 0.14f) * closeUpT;
-        } else if (isAiRivalCrash) {
-            // Wrecking AI rival camera: bracket around the Cinebot-tracked rival car.
+        } else if (hasTargetedOtherVehicle) {
+            // Event start sweep / Interceptor reveal / AI takedown camera: project the exact 3D OBB
+            // of the targeted vehicle so GPU AF locks cleanly onto it as the camera sweeps.
+            anchorCarDist   = (std::clamp)(targetedOtherBox.dist, 1.0f, 250.0f);
+            fcb.afUvRect[0] = targetedOtherBox.uvMin[0];
+            fcb.afUvRect[1] = targetedOtherBox.uvMin[1];
+            fcb.afUvRect[2] = targetedOtherBox.uvMax[0];
+            fcb.afUvRect[3] = targetedOtherBox.uvMax[1];
+            zBracketMin     = (std::max)(targetedOtherBox.zMin - 0.35f, 0.35f);
+            zBracketMax     = targetedOtherBox.zMax + 0.35f;
+            usedCarObb      = true;
+        } else if (isCinebotFallbackTarget) {
+            // Fallback when VehicleInterpolation is inactive or Cinebot is mid-sweep between vehicles.
             anchorCarDist   = (std::clamp)(cinebotDist, 1.2f, 250.0f);
             fcb.afUvRect[0] = 0.28f;
             fcb.afUvRect[1] = 0.26f;
@@ -2183,6 +2367,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
                 fcb.afUvRect[3] = in.carUvMax[1];
                 zBracketMin     = (std::max)(in.carZMin - 0.35f, 0.35f);
                 zBracketMax     = in.carZMax + 0.35f;
+                usedCarObb      = true;
             } else {
                 fcb.afUvRect[0] = 0.28f;
                 fcb.afUvRect[1] = 0.26f;
@@ -2250,7 +2435,10 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
             const float afAlpha = 1.0f - std::exp(-afDtSec / kAfTauSec);
             g_afSmoothedDiopter += (g_afTargetDiopter - g_afSmoothedDiopter) * afAlpha;
             const float rawSmoothM = 1.0f / (std::max)(g_afSmoothedDiopter, 1.0f / 250.0f);
-            carSurfaceAfM = (std::clamp)(rawSmoothM, zBracketMin, zBracketMax);
+            // g_afTargetDiopter is already clamped to [zBracketMin, zBracketMax]; keeping the smoothed
+            // output unclamped against per-vehicle brackets lets smooth sweep-back focus pulls glide
+            // cleanly between vehicles while hard cuts still snap via g_afSnapPending.
+            carSurfaceAfM = (std::clamp)(rawSmoothM, 0.35f, 250.0f);
         } else {
             // Immediately hold known car distance during the 1-frame cut latency window (zero stale focus flash!)
             g_afSmoothedDiopter = anchorDiopter;
@@ -2283,9 +2471,10 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
         }
         const double logCadence = inTransition ? 0.35 : ((curMode == 1) ? 999999.0 : 1.0);
         if (!dofDisabledInScene && (modeChanged || sinceLogSec >= logCadence)) {
-            log::Debug("DiaphragmDof: [%s] %.1fmm f/%.1f->f/%.1f on %ux%u (S=%.2fm, afSurf=%.2fm, anchor=%.2fm, afBlend=%.2f, afRaw=%.2fm, zBox=[%.2f..%.2f], carBox=%d [%.2f..%.2f,%.2f..%.2f], vFoV=%.1fdeg, cocScale=%.2fpx).",
+            log::Debug("DiaphragmDof: [%s] %.1fmm f/%.1f->f/%.1f on %ux%u (S=%.2fm, afSurf=%.2fm, anchor=%.2fm, afBlend=%.2f, afRaw=%.2fm, cFoc=%.2fm, zBox=[%.2f..%.2f], carBox=%d [%.2f..%.2f,%.2f..%.2f], vFoV=%.1fdeg, cocScale=%.2fpx).",
                        modeLabel, fMm, liveN, targetFStop, fullW, fullH, S, carSurfaceAfM, anchorCarDist,
-                       g_liveAfBlend, g_afLastRawMeters, zBracketMin, zBracketMax, in.hasCarScreenBox ? 1 : 0,
+                       g_liveAfBlend, g_afLastRawMeters, hasCinebotDist ? cinebotDist : -1.0f,
+                       zBracketMin, zBracketMax, usedCarObb ? 1 : 0,
                        fcb.afUvRect[0], fcb.afUvRect[2], fcb.afUvRect[1], fcb.afUvRect[3],
                        in.liveVerticalFovDeg, cocScalePx);
             g_lastLoggedDofMode = curMode;

@@ -142,6 +142,16 @@ public:
         }
     }
 
+    template <typename Fn>
+    void ForEachConst(Fn&& fn) const {
+        SrwSharedGuard guard(m_lock);
+        for (const auto& kv : m_map) {
+            if (kv.second) {
+                fn(kv.first, static_cast<const Value&>(*kv.second));
+            }
+        }
+    }
+
     size_t Size() const {
         SrwSharedGuard guard(m_lock);
         return m_map.size();
