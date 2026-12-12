@@ -9,11 +9,12 @@ namespace ru::display {
 
 // Raw relative mouse snapshot accumulated from WM_INPUT / WndProc subclassing.
 struct RawMouseState {
-    int32_t  deltaX      = 0;
-    int32_t  deltaY      = 0;
-    int32_t  wheelDelta  = 0; // WHEEL_DELTA units (120 per notch)
-    uint32_t buttons     = 0; // bit 0 = LMB, bit 1 = RMB, bit 2 = MMB
-    bool     hasRawInput = false;
+    int32_t  deltaX         = 0;
+    int32_t  deltaY         = 0;
+    int32_t  wheelDelta     = 0; // WHEEL_DELTA units (120 per notch)
+    uint32_t buttons        = 0; // Live held mask: bit 0 = LMB, bit 1 = RMB, bit 2 = MMB
+    uint32_t buttonsPressed = 0; // Latched down-edge mask consumed once per frame (never misses fast clicks)
+    bool     hasRawInput    = false;
 };
 
 // Callback invoked right after DirectInput8 reads the live 256-byte keyboard array

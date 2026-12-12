@@ -258,10 +258,12 @@ std::atomic<bool>     g_mouseInputSuppressed{false};
 std::atomic<bool>     g_pendingRegisterRawMouse{false};
 std::atomic<bool>     g_sawRawMouseInput{false};
 std::atomic<bool>     g_sawRawMouseWheel{false};
+std::atomic<bool>     g_sawRawMouseButtons{false};
 std::atomic<int32_t>  g_mouseDeltaX{0};
 std::atomic<int32_t>  g_mouseDeltaY{0};
 std::atomic<int32_t>  g_mouseWheelDelta{0};
 std::atomic<uint32_t> g_mouseButtons{0};
+std::atomic<uint32_t> g_mouseButtonsPressed{0};
 
 // One-shot first-boot foreground focus recovery:
 // Vanilla NFS14.exe only calls SetForegroundWindow inside its exclusive-fullscreen path (0x140343F42),
@@ -302,6 +304,7 @@ void ClearCachedInputOnFocusLoss() noexcept {
     ReleaseSRWLockExclusive(&g_kbStateLock);
     g_hasRawKeyboardState.store(false, std::memory_order_release);
     g_mouseButtons.store(0u, std::memory_order_release);
+    g_mouseButtonsPressed.store(0u, std::memory_order_release);
     g_mouseDeltaX.store(0, std::memory_order_relaxed);
     g_mouseDeltaY.store(0, std::memory_order_relaxed);
     g_mouseWheelDelta.store(0, std::memory_order_relaxed);
@@ -603,14 +606,25 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                             g_sawRawMouseInput.store(true, std::memory_order_release);
                         }
                         if (m.usButtonFlags != 0) {
-                            uint32_t btns = g_mouseButtons.load(std::memory_order_relaxed);
-                            if (m.usButtonFlags & RI_MOUSE_LEFT_BUTTON_DOWN)   btns |= 0x1u;
-                            if (m.usButtonFlags & RI_MOUSE_LEFT_BUTTON_UP)     btns &= ~0x1u;
-                            if (m.usButtonFlags & RI_MOUSE_RIGHT_BUTTON_DOWN)  btns |= 0x2u;
-                            if (m.usButtonFlags & RI_MOUSE_RIGHT_BUTTON_UP)    btns &= ~0x2u;
-                            if (m.usButtonFlags & RI_MOUSE_MIDDLE_BUTTON_DOWN) btns |= 0x4u;
-                            if (m.usButtonFlags & RI_MOUSE_MIDDLE_BUTTON_UP)   btns &= ~0x4u;
-                            g_mouseButtons.store(btns, std::memory_order_release);
+                            constexpr uint32_t kRawBtnMask =
+                                RI_MOUSE_LEFT_BUTTON_DOWN | RI_MOUSE_LEFT_BUTTON_UP |
+                                RI_MOUSE_RIGHT_BUTTON_DOWN | RI_MOUSE_RIGHT_BUTTON_UP |
+                                RI_MOUSE_MIDDLE_BUTTON_DOWN | RI_MOUSE_MIDDLE_BUTTON_UP;
+                            if ((m.usButtonFlags & kRawBtnMask) != 0) {
+                                g_sawRawMouseButtons.store(true, std::memory_order_release);
+                                uint32_t btns    = g_mouseButtons.load(std::memory_order_relaxed);
+                                uint32_t pressed = 0u;
+                                if (m.usButtonFlags & RI_MOUSE_LEFT_BUTTON_DOWN)   { btns |= 0x1u; pressed |= 0x1u; }
+                                if (m.usButtonFlags & RI_MOUSE_LEFT_BUTTON_UP)     { btns &= ~0x1u; }
+                                if (m.usButtonFlags & RI_MOUSE_RIGHT_BUTTON_DOWN)  { btns |= 0x2u; pressed |= 0x2u; }
+                                if (m.usButtonFlags & RI_MOUSE_RIGHT_BUTTON_UP)    { btns &= ~0x2u; }
+                                if (m.usButtonFlags & RI_MOUSE_MIDDLE_BUTTON_DOWN) { btns |= 0x4u; pressed |= 0x4u; }
+                                if (m.usButtonFlags & RI_MOUSE_MIDDLE_BUTTON_UP)   { btns &= ~0x4u; }
+                                g_mouseButtons.store(btns, std::memory_order_release);
+                                if (pressed != 0u) {
+                                    g_mouseButtonsPressed.fetch_or(pressed, std::memory_order_release);
+                                }
+                            }
 
                             if (m.usButtonFlags & RI_MOUSE_WHEEL) {
                                 const int16_t wheel = static_cast<int16_t>(m.usButtonData);
@@ -627,27 +641,42 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             break;
         }
         case WM_LBUTTONDOWN:
-            g_mouseButtons.fetch_or(0x1u, std::memory_order_release);
+            if (!g_sawRawMouseButtons.load(std::memory_order_acquire)) {
+                g_mouseButtons.fetch_or(0x1u, std::memory_order_release);
+                g_mouseButtonsPressed.fetch_or(0x1u, std::memory_order_release);
+            }
             if (suppressed) return 0;
             break;
         case WM_LBUTTONUP:
-            g_mouseButtons.fetch_and(~0x1u, std::memory_order_release);
+            if (!g_sawRawMouseButtons.load(std::memory_order_acquire)) {
+                g_mouseButtons.fetch_and(~0x1u, std::memory_order_release);
+            }
             if (suppressed) return 0;
             break;
         case WM_RBUTTONDOWN:
-            g_mouseButtons.fetch_or(0x2u, std::memory_order_release);
+            if (!g_sawRawMouseButtons.load(std::memory_order_acquire)) {
+                g_mouseButtons.fetch_or(0x2u, std::memory_order_release);
+                g_mouseButtonsPressed.fetch_or(0x2u, std::memory_order_release);
+            }
             if (suppressed) return 0;
             break;
         case WM_RBUTTONUP:
-            g_mouseButtons.fetch_and(~0x2u, std::memory_order_release);
+            if (!g_sawRawMouseButtons.load(std::memory_order_acquire)) {
+                g_mouseButtons.fetch_and(~0x2u, std::memory_order_release);
+            }
             if (suppressed) return 0;
             break;
         case WM_MBUTTONDOWN:
-            g_mouseButtons.fetch_or(0x4u, std::memory_order_release);
+            if (!g_sawRawMouseButtons.load(std::memory_order_acquire)) {
+                g_mouseButtons.fetch_or(0x4u, std::memory_order_release);
+                g_mouseButtonsPressed.fetch_or(0x4u, std::memory_order_release);
+            }
             if (suppressed) return 0;
             break;
         case WM_MBUTTONUP:
-            g_mouseButtons.fetch_and(~0x4u, std::memory_order_release);
+            if (!g_sawRawMouseButtons.load(std::memory_order_acquire)) {
+                g_mouseButtons.fetch_and(~0x4u, std::memory_order_release);
+            }
             if (suppressed) return 0;
             break;
         case WM_MOUSEWHEEL: {
@@ -2714,11 +2743,12 @@ bool GetRawKeyboardState(uint8_t outKeys[256]) noexcept {
 
 RawMouseState ConsumeRawMouseState() noexcept {
     RawMouseState state{};
-    state.deltaX      = g_mouseDeltaX.exchange(0, std::memory_order_acq_rel);
-    state.deltaY      = g_mouseDeltaY.exchange(0, std::memory_order_acq_rel);
-    state.wheelDelta  = g_mouseWheelDelta.exchange(0, std::memory_order_acq_rel);
-    state.buttons     = g_mouseButtons.load(std::memory_order_acquire);
-    state.hasRawInput = g_sawRawMouseInput.load(std::memory_order_acquire);
+    state.deltaX         = g_mouseDeltaX.exchange(0, std::memory_order_acq_rel);
+    state.deltaY         = g_mouseDeltaY.exchange(0, std::memory_order_acq_rel);
+    state.wheelDelta     = g_mouseWheelDelta.exchange(0, std::memory_order_acq_rel);
+    state.buttons        = g_mouseButtons.load(std::memory_order_acquire);
+    state.buttonsPressed = g_mouseButtonsPressed.exchange(0u, std::memory_order_acq_rel);
+    state.hasRawInput    = g_sawRawMouseInput.load(std::memory_order_acquire);
     return state;
 }
 
@@ -2729,6 +2759,7 @@ void SetMouseInputSuppressed(bool suppressed) noexcept {
         g_mouseDeltaX.store(0, std::memory_order_relaxed);
         g_mouseDeltaY.store(0, std::memory_order_relaxed);
         g_mouseWheelDelta.store(0, std::memory_order_relaxed);
+        g_mouseButtonsPressed.store(0u, std::memory_order_release);
     }
     if (suppressed) {
         if (const HWND hwnd = ResolveGameWindowHwnd()) {

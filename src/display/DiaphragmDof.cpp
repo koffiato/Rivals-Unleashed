@@ -2013,9 +2013,16 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
                 const float rawSmoothM = 1.0f / (std::max)(g_afSmoothedDiopter, 1.0f / 500.0f);
                 S = (std::clamp)(rawSmoothM, zBracketMin, zBracketMax);
             } else {
-                g_afSmoothedDiopter = anchorDiopter;
-                g_afTargetDiopter   = anchorDiopter;
-                S = anchorCarDist;
+                // Hold the last Photo Mode focus distance across the 1-2 frame async staging latency
+                // when unlocking AF-L or switching Manual/Car -> Auto (avoids any transient blur flash);
+                // on fresh Photo Mode entry g_activeFocusMeters is -1.0f so it initializes to anchorCarDist.
+                const float prevPmFocus = g_activeFocusMeters.load(std::memory_order_relaxed);
+                const float holdM = (std::isfinite(prevPmFocus) && prevPmFocus >= 0.35f && prevPmFocus <= 500.0f)
+                    ? prevPmFocus
+                    : anchorCarDist;
+                g_afSmoothedDiopter = 1.0f / holdM;
+                g_afTargetDiopter   = g_afSmoothedDiopter;
+                S = holdM;
             }
         } else {
             g_pmWasAutoFocus  = false;

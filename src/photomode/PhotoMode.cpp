@@ -279,6 +279,12 @@ CompositionGuide g_compositionGuide    = CompositionGuide::Off;
 
 PhotoModeEffectsState g_effectsState{};
 PhotoModeWorldState   g_worldState{};
+bool                  g_afLockActive     = false;
+bool                  g_afLockIsInfinity = false;
+bool                  g_afLockOnCar      = false;
+fb::Vec3              g_afLockWorldPos{};
+fb::Vec3              g_afLockCarRel{};
+float                 g_afLockLastDistM  = 4.5f;
 float                 g_initialTodHours = 12.0f;
 float                 g_initialRain     = 0.0f;
 float                 g_initialSnow     = 0.0f;
@@ -756,17 +762,145 @@ bool IsCaptureCurrentlyBusy() noexcept {
     return IsCaptureBusy();
 }
 
+void ClearAfLock() noexcept {
+    g_afLockActive     = false;
+    g_afLockIsInfinity = false;
+    g_afLockOnCar      = false;
+    g_afLockWorldPos   = {};
+    g_afLockCarRel     = {};
+    g_afLockLastDistM  = 4.5f;
+}
+
+fb::Vec3 ExtractCameraLookDir(const fb::LinearTransform& xf) noexcept {
+    // Frostbite right-handed camera LinearTransform: forward = +Back (-LookDir).
+    const float lx    = -xf.forward.x;
+    const float ly    = -xf.forward.y;
+    const float lz    = -xf.forward.z;
+    const float lenSq = lx * lx + ly * ly + lz * lz;
+    if (std::isfinite(lenSq) && lenSq > 1e-6f) {
+        const float inv = 1.0f / std::sqrt(lenSq);
+        return fb::Vec3{lx * inv, ly * inv, lz * inv};
+    }
+    return fb::Vec3{0.0f, 0.0f, -1.0f};
+}
+
+float ComputeAfLockPlanarDistanceMeters(const CameraTelemetry& camTel) noexcept {
+    if (!g_afLockActive) {
+        return camTel.autoFocusDistance;
+    }
+    if (g_afLockIsInfinity) {
+        g_afLockLastDistM = 500.0f;
+        return 500.0f;
+    }
+
+    fb::Vec3 worldPt = g_afLockWorldPos;
+    if (g_afLockOnCar) {
+        fb::LinearTransform carXf{};
+        if (PhotoModeCamera::TryReadPlayerCarTransform(carXf)) {
+            const float rx  = carXf.left.x,    ry = carXf.left.y,    rz = carXf.left.z;
+            const float ux  = carXf.up.x,      uy = carXf.up.y,      uz = carXf.up.z;
+            const float fx  = carXf.forward.x, fy = carXf.forward.y, fz = carXf.forward.z;
+            const float rSq = rx * rx + ry * ry + rz * rz;
+            const float uSq = ux * ux + uy * uy + uz * uz;
+            const float fSq = fx * fx + fy * fy + fz * fz;
+            if (std::isfinite(rSq) && std::isfinite(uSq) && std::isfinite(fSq) &&
+                rSq > 0.5f && rSq < 2.0f && uSq > 0.5f && uSq < 2.0f && fSq > 0.5f && fSq < 2.0f &&
+                std::isfinite(carXf.trans.x) && std::isfinite(carXf.trans.y) && std::isfinite(carXf.trans.z)) {
+                worldPt.x = carXf.trans.x + rx * g_afLockCarRel.x + ux * g_afLockCarRel.y + fx * g_afLockCarRel.z;
+                worldPt.y = carXf.trans.y + ry * g_afLockCarRel.x + uy * g_afLockCarRel.y + fy * g_afLockCarRel.z;
+                worldPt.z = carXf.trans.z + rz * g_afLockCarRel.x + uz * g_afLockCarRel.y + fz * g_afLockCarRel.z;
+                g_afLockWorldPos = worldPt;
+            }
+        }
+    }
+
+    const fb::Vec3 lookDir = ExtractCameraLookDir(camTel.transform);
+    const float dx      = worldPt.x - camTel.transform.trans.x;
+    const float dy      = worldPt.y - camTel.transform.trans.y;
+    const float dz      = worldPt.z - camTel.transform.trans.z;
+    const float planarZ = dx * lookDir.x + dy * lookDir.y + dz * lookDir.z;
+    const float euclid  = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+    float dist = g_afLockLastDistM;
+    if (std::isfinite(planarZ) && planarZ > 0.25f) {
+        dist = fb::clamp(planarZ, 0.30f, 500.0f);
+    } else if (std::isfinite(euclid) && euclid > 0.0f) {
+        dist = fb::clamp(euclid, 0.35f, 500.0f);
+    }
+    g_afLockLastDistM = dist;
+    return dist;
+}
+
 float ResolveLiveFocusDistanceMeters(const CameraTelemetry& camTel) noexcept {
     if (g_effectsState.focusMode == PhotoModeFocusMode::Manual) {
         return g_effectsState.manualFocusDist;
     }
     if (g_effectsState.focusMode == PhotoModeFocusMode::Auto) {
+        if (g_afLockActive) {
+            return ComputeAfLockPlanarDistanceMeters(camTel);
+        }
         const float liveAf = ru::display::GetActiveDofFocusMeters();
         if (std::isfinite(liveAf) && liveAf >= 0.25f && liveAf <= 500.0f) {
             return liveAf;
         }
     }
     return camTel.autoFocusDistance;
+}
+
+void EngageAfLockFromCrosshair(const CameraTelemetry& camTel) noexcept {
+    const float spotDepthM = ru::display::GetCenterCrosshairDepthMeters();
+    if (std::isfinite(spotDepthM) && spotDepthM >= 499.0f) {
+        g_afLockActive     = true;
+        g_afLockIsInfinity = true;
+        g_afLockOnCar      = false;
+        g_afLockWorldPos   = {};
+        g_afLockCarRel     = {};
+        g_afLockLastDistM  = 500.0f;
+        return;
+    }
+
+    const float lockDistM = (std::isfinite(spotDepthM) && spotDepthM >= 0.25f)
+                                ? fb::clamp(spotDepthM, 0.30f, 499.0f)
+                                : fb::clamp(ResolveLiveFocusDistanceMeters(camTel), 0.35f, 499.0f);
+    const fb::Vec3 lookDir = ExtractCameraLookDir(camTel.transform);
+    const fb::Vec3 worldPt{
+        camTel.transform.trans.x + lookDir.x * lockDistM,
+        camTel.transform.trans.y + lookDir.y * lockDistM,
+        camTel.transform.trans.z + lookDir.z * lockDistM,
+    };
+
+    g_afLockActive     = true;
+    g_afLockIsInfinity = false;
+    g_afLockOnCar      = false;
+    g_afLockWorldPos   = worldPt;
+    g_afLockCarRel     = {};
+    g_afLockLastDistM  = lockDistM;
+
+    // Anchor car-surface locks in player-car local space so Live-Action / Online MP shots keep
+    // tracking the exact locked headlight, emblem, or wheel while the car moves.
+    fb::LinearTransform carXf{};
+    if (PhotoModeCamera::TryReadPlayerCarTransform(carXf)) {
+        const float rx  = carXf.left.x,    ry = carXf.left.y,    rz = carXf.left.z;
+        const float ux  = carXf.up.x,      uy = carXf.up.y,      uz = carXf.up.z;
+        const float fx  = carXf.forward.x, fy = carXf.forward.y, fz = carXf.forward.z;
+        const float rSq = rx * rx + ry * ry + rz * rz;
+        const float uSq = ux * ux + uy * uy + uz * uz;
+        const float fSq = fx * fx + fy * fy + fz * fz;
+        if (std::isfinite(rSq) && std::isfinite(uSq) && std::isfinite(fSq) &&
+            rSq > 0.5f && rSq < 2.0f && uSq > 0.5f && uSq < 2.0f && fSq > 0.5f && fSq < 2.0f &&
+            std::isfinite(carXf.trans.x) && std::isfinite(carXf.trans.y) && std::isfinite(carXf.trans.z)) {
+            const float dx = worldPt.x - carXf.trans.x;
+            const float dy = worldPt.y - carXf.trans.y;
+            const float dz = worldPt.z - carXf.trans.z;
+            const float lx = (dx * rx + dy * ry + dz * rz) / rSq;
+            const float ly = (dx * ux + dy * uy + dz * uz) / uSq;
+            const float lz = (dx * fx + dy * fy + dz * fz) / fSq;
+            if (std::fabs(lx) <= 1.35f && ly >= -0.25f && ly <= 1.75f && std::fabs(lz) <= 2.75f) {
+                g_afLockOnCar  = true;
+                g_afLockCarRel = fb::Vec3{lx, ly, lz};
+            }
+        }
+    }
 }
 
 void DispatchCaptureRequest(bool isQuickSnapshot, float gameplayFovDeg = 0.0f) noexcept {
@@ -942,6 +1076,7 @@ void  SetPhotoModeUiHidden(bool hidden) noexcept;
 
 void ResetEffectsAndWorldOverrides() noexcept {
     g_effectsState = PhotoModeEffectsState{};
+    ClearAfLock();
     g_worldState   = PhotoModeWorldState{};
     g_worldState.todHours = g_initialTodHours;
     g_worldState.rain     = g_initialRain;
@@ -1140,6 +1275,9 @@ void HandleDrawerRowInteraction(
                     int modeIdx = static_cast<int>(g_effectsState.focusMode);
                     if (StepClampedIndex(modeIdx, 0, static_cast<int>(PhotoModeFocusMode::Count) - 1, discreteDir)) {
                         g_effectsState.focusMode = static_cast<PhotoModeFocusMode>(modeIdx);
+                        if (g_effectsState.focusMode != PhotoModeFocusMode::Auto) {
+                            ClearAfLock();
+                        }
                         if (g_effectsState.focusMode == PhotoModeFocusMode::Manual) {
                             g_effectsState.manualFocusDist = fb::clamp(prevFocusDist, 0.5f, 500.0f);
                         }
@@ -1383,6 +1521,7 @@ void BuildPhotoModeUiViewModel(
     vm.dofEnabled          = true; // Always-on physical camera DoF (f/1.4..f/22)
     vm.fStop               = GetFStopValue(g_effectsState.fStopIndex);
     vm.focusMode           = g_effectsState.focusMode;
+    vm.afLocked            = (g_effectsState.focusMode == PhotoModeFocusMode::Auto) && g_afLockActive;
     vm.focusDistanceMeters = ResolveLiveFocusDistanceMeters(cam);
     vm.exposureEv          = GetExposureEvFromIndex(evIdx);
 
@@ -1448,7 +1587,8 @@ void BuildPhotoModeUiViewModel(
                          fStopIdx > 0, fStopIdx < kFStopCount - 1);
             const int focusModeIdx = fb::clamp(
                 static_cast<int>(g_effectsState.focusMode), 0, static_cast<int>(PhotoModeFocusMode::Count) - 1);
-            pushSelector("ID_RU_PHOTO_MODE_FOCUS_MODE", GetFocusModeLabel(g_effectsState.focusMode), true,
+            const char* focusModeVal = vm.afLocked ? "Auto (Lock)" : GetFocusModeLabel(g_effectsState.focusMode);
+            pushSelector("ID_RU_PHOTO_MODE_FOCUS_MODE", focusModeVal, true,
                          focusModeIdx > 0, focusModeIdx < static_cast<int>(PhotoModeFocusMode::Count) - 1);
 
             const bool  isManualFocus = (g_effectsState.focusMode == PhotoModeFocusMode::Manual);
@@ -1628,6 +1768,7 @@ void EnterPhotoModeLocked(
 
     // 3. Initialize Tab 1-3 states from live scene (ToD, Weather, Cop/Racer faction)
     g_effectsState        = PhotoModeEffectsState{};
+    ClearAfLock();
     g_worldState          = PhotoModeWorldState{};
     g_initialTodHours     = 12.0f;
     g_initialRain         = 0.0f;
@@ -1713,6 +1854,7 @@ void ExitPhotoModeLocked(const char* reason) noexcept {
     g_uiHiddenByUser.store(false, std::memory_order_release);
     g_padActiveTriggerDown    = false;
     g_padActiveTriggerHandled = false;
+    ClearAfLock();
     ResetAllRepeatTimers();
 
     AcquireSRWLockExclusive(&g_inputLock);
@@ -2213,7 +2355,8 @@ bool OnCameraPostFrameUpdate(
         const float cfgStickDz = static_cast<float>(std::clamp(Config::Get().stickDeadzone, 0, 30)) * 0.01f;
         const float promptStickDz = std::max(0.05f, cfgStickDz);
         const bool kbOrMouseActivity =
-            mouse.deltaX != 0 || mouse.deltaY != 0 || mouse.wheelDelta != 0 || mouse.buttons != 0u || kbKeyDown;
+            mouse.deltaX != 0 || mouse.deltaY != 0 || mouse.wheelDelta != 0 ||
+            mouse.buttons != 0u || mouse.buttonsPressed != 0u || kbKeyDown;
         const bool padActivity =
             hasPad && (padBtns != 0u ||
                        std::fabs(ApplyStickDeadzone(pad.sThumbLX, promptStickDz)) > 0.0f ||
@@ -2238,9 +2381,10 @@ bool OnCameraPostFrameUpdate(
         }
 
         // L3 hold (>= 350ms) while inside Photo Mode exits cleanly;
-        // quick tap (< 350ms) on L3 spot-focuses when in Manual Focus (never auto-switches AF -> MF).
+        // quick tap (< 350ms) on L3 (or MMB click on KB/M) toggles Focus-and-Recompose Lock (AF-L)
+        // in Auto mode or spot-focuses the crosshair in Manual mode (never switches Focus Mode).
         bool padHoldExit      = false;
-        bool lsTapManualFocus = false;
+        bool lsTapFocusAction = false;
         if (!captureBusy && !g_entryWaitPadTrigRelease && hasPad) {
             const ULONGLONG nowMs = GetMonotonicTimeMs();
             if (PadDown(padBtns, kXInputLeftThumb)) {
@@ -2254,7 +2398,7 @@ bool OnCameraPostFrameUpdate(
                 }
             } else {
                 if (g_padActiveTriggerDown && !g_padActiveTriggerHandled) {
-                    lsTapManualFocus = true;
+                    lsTapFocusAction = true;
                 }
                 g_padActiveTriggerDown    = false;
                 g_padActiveTriggerHandled = false;
@@ -2263,6 +2407,7 @@ bool OnCameraPostFrameUpdate(
             g_padActiveTriggerDown    = false;
             g_padActiveTriggerHandled = false;
         }
+        const bool mmbClickFocusAction = !captureBusy && ((mouse.buttonsPressed & 0x4u) != 0u);
 
         // 4. Build UI input snapshot (discrete tap + controlled key-repeat for all menus/sliders)
         UiInputSnapshot uiIn{};
@@ -2275,7 +2420,7 @@ bool OnCameraPostFrameUpdate(
 
         bool directTab1 = false, directTab2 = false, directTab3 = false;
         bool kbZoomOut  = false, kbZoomIn   = false;
-        bool l3FocusPressed = false;
+        bool focusActionPressed = false;
         int  dpadFocalStep    = 0;
         int  dpadApertureStep = 0;
 
@@ -2328,7 +2473,7 @@ bool OnCameraPostFrameUpdate(
                                   PadPressedEdge(padBtns, g_prevPadButtons, kXInputY);
             uiIn.togglePause    = KeyPressedEdge(keys, g_prevKeys, kDikP) ||
                                   PadPressedEdge(padBtns, g_prevPadButtons, kXInputStart);
-            l3FocusPressed      = lsTapManualFocus;
+            focusActionPressed  = lsTapFocusAction || mmbClickFocusAction;
             uiIn.toggleCamMode  = KeyPressedEdge(keys, g_prevKeys, kDikC) ||
                                   KeyPressedEdge(keys, g_prevKeys, kDikF) ||
                                   PadPressedEdge(padBtns, g_prevPadButtons, kXInputRightThumb);
@@ -2403,15 +2548,26 @@ bool OnCameraPostFrameUpdate(
                 SetSimulationPausedInPhotoMode(!g_simPausedInPhotoMode.load(std::memory_order_acquire));
             }
 
-            // L3 one-shot Manual Focus crosshair spot-meter: strictly active ONLY when the user manually
-            // switched Focus Mode to Manual (never auto-switches out of Auto or Car focus!).
-            if (l3FocusPressed && g_effectsState.focusMode == PhotoModeFocusMode::Manual) {
-                const float spotDepthM = ru::display::GetCenterCrosshairDepthMeters();
-                const float focusTargetM = (std::isfinite(spotDepthM) && spotDepthM > 0.0f)
-                                               ? spotDepthM
-                                               : g_camera->GetTelemetry().autoFocusDistance;
-                g_effectsState.manualFocusDist = fb::clamp(focusTargetM, 0.5f, 500.0f);
-                TriggerPhotoModeFocusLockFeedback();
+            // L3 quick tap / MMB click focus action:
+            //   - Auto mode: toggle 3D Focus-and-Recompose Lock (AF-L) on the center crosshair point
+            //     (uses planar Z projection so orbiting/panning to Rule of Thirds stays razor-sharp at f/1.4).
+            //   - Manual mode: one-shot crosshair spot-focus (never auto-switches Focus Mode).
+            if (focusActionPressed) {
+                if (g_effectsState.focusMode == PhotoModeFocusMode::Auto) {
+                    if (g_afLockActive) {
+                        ClearAfLock();
+                    } else {
+                        EngageAfLockFromCrosshair(g_camera->GetTelemetry());
+                    }
+                    TriggerPhotoModeFocusLockFeedback();
+                } else if (g_effectsState.focusMode == PhotoModeFocusMode::Manual) {
+                    const float spotDepthM = ru::display::GetCenterCrosshairDepthMeters();
+                    const float focusTargetM = (std::isfinite(spotDepthM) && spotDepthM > 0.0f)
+                                                   ? spotDepthM
+                                                   : g_camera->GetTelemetry().autoFocusDistance;
+                    g_effectsState.manualFocusDist = fb::clamp(focusTargetM, 0.5f, 500.0f);
+                    TriggerPhotoModeFocusLockFeedback();
+                }
             }
 
             // Quick D-Pad Aperture stepping when Drawer is closed (L = wider f/1.4, R = narrower f/22, strictly clamped)
@@ -2524,8 +2680,12 @@ bool OnCameraPostFrameUpdate(
 
     // 8. Apply 100% Native Frostbite 3 Effects & World/Vehicle staging live every render frame
     const CameraTelemetry camTel = g_camera->GetTelemetry();
+    const bool  afLocked         = (g_effectsState.focusMode == PhotoModeFocusMode::Auto) && g_afLockActive;
+    const float effectFocusDist  = afLocked
+                                       ? ComputeAfLockPlanarDistanceMeters(camTel)
+                                       : camTel.autoFocusDistance;
     ApplyPhotoModeWorld(g_worldState);
-    ApplyPhotoModeEffects(g_effectsState, camTel.focalLengthMm, camTel.autoFocusDistance);
+    ApplyPhotoModeEffects(g_effectsState, camTel.focalLengthMm, effectFocusDist, afLocked);
 
     // 9. Sync 100% Native Frostbite 3 Photo Mode UI ViewModel
     PhotoModeUiViewModel vm{};

@@ -68,6 +68,7 @@ struct PhotoModeUiViewModel {
     bool               dofEnabled          = true;  // Physical camera DoF is always active (f/1.4 .. f/22)
     float              fStop               = 5.6f;  // Active aperture f-number (default f/5.6)
     PhotoModeFocusMode focusMode           = PhotoModeFocusMode::Auto;
+    bool               afLocked            = false; // True when Focus-and-Recompose Lock (AF-L) is engaged in Auto mode
     float              focusDistanceMeters = 4.2f;
     float exposureEv          = 0.0f;
 
@@ -96,7 +97,7 @@ void SyncPhotoModeUI(const PhotoModeUiViewModel& vm, bool allowAudio = true) noe
 void ShowPhotoModeToast(const char* text, float seconds = 2.5f) noexcept;
 
 // Triggers a crisp optical focus-lock reticle contraction + focus readout glint + subtle native click
-// (used when the player taps L3 to spot-focus in Manual Focus mode).
+// (used when toggling Focus-and-Recompose AF-L in Auto mode or spot-focusing in Manual mode).
 void TriggerPhotoModeFocusLockFeedback() noexcept;
 
 // Returns true if the most recently instantiated driving HUD blueprint was CopHUD (false = RacerHUD).

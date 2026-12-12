@@ -1452,7 +1452,8 @@ void OnPhotoModeExitEffects() noexcept {
 void ApplyPhotoModeEffects(
     const PhotoModeEffectsState& state,
     float focalLengthMm,
-    float autoFocusDistM) noexcept {
+    float autoFocusDistM,
+    bool afLocked) noexcept {
     if (!g_effectsActive.load(std::memory_order_acquire)) {
         return;
     }
@@ -1464,7 +1465,7 @@ void ApplyPhotoModeEffects(
     g_activeLutStrength.store(clampedStrength, std::memory_order_release);
     g_suppressRadialMotionBlur.store(state.hideGameplayFx, std::memory_order_release);
 
-    const bool  isAutoFocus   = (state.focusMode == PhotoModeFocusMode::Auto);
+    const bool  isAutoFocus   = (state.focusMode == PhotoModeFocusMode::Auto) && !afLocked;
     const bool  isManualFocus = (state.focusMode == PhotoModeFocusMode::Manual);
     const float focusDist     = isManualFocus
         ? fb::SanitizeFinite(state.manualFocusDist, 5.0f)

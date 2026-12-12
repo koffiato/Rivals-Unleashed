@@ -12,9 +12,9 @@ inline constexpr int kExposureEvStepCount    = 19; // -3.0 EV .. +3.0 EV in exac
 inline constexpr int kDefaultExposureEvIndex = 9;  // 0.0 EV (scene auto-exposure untouched)
 
 enum class PhotoModeFocusMode : int {
-    Auto   = 0, // Live GPU car-bounded AF (default; tracks camera-facing car surface or center subject)
+    Auto   = 0, // Live GPU car-bounded AF (default; L3/MMB toggles Focus-and-Recompose AF-L)
     Car    = 1, // Fixed lock onto player car distance
-    Manual = 2, // Manual focus distance slider + L3 crosshair spot-focus
+    Manual = 2, // Manual focus distance slider + L3/MMB crosshair spot-focus
     Count  = 3,
 };
 
@@ -84,10 +84,13 @@ void OnPhotoModeEnterEffects() noexcept;
 // Restores all snapshotted engine settings bit-identically and marks VEM dirty for immediate rebuild.
 void OnPhotoModeExitEffects() noexcept;
 
-// Applies the current Photo Mode effects state using live 35mm focal length (mm) and auto-focus distance (m).
+// Applies the current Photo Mode effects state using live 35mm focal length (mm) and focus distance (m).
+// When afLocked is true in Auto focus mode, GPU continuous AF pauses and holds the exact locked focus plane
+// passed in autoFocusDistM.
 void ApplyPhotoModeEffects(
     const PhotoModeEffectsState& state,
     float focalLengthMm,
-    float autoFocusDistM) noexcept;
+    float autoFocusDistM,
+    bool afLocked = false) noexcept;
 
 } // namespace ru::photomode

@@ -363,6 +363,7 @@ struct UiAnimState {
     int     lastApertureIndex     = -1;
     float              lastFocusDist         = -1.0f;
     PhotoModeFocusMode lastFocusMode         = PhotoModeFocusMode::Auto;
+    bool               lastAfLocked          = false;
     float              lastExposureEv        = 0.0f;
 
     // Exact shipped UIMenuSelectorButton/SliderButton + UIMenuButtonBackground timers (restarted at t = 0 on row switch!)
@@ -954,6 +955,7 @@ void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
         g_anim.lastPrimeIndex            = -1;
         g_anim.lastApertureIndex         = -1;
         g_anim.lastFocusDist             = -1.0f;
+        g_anim.lastAfLocked              = false;
         g_anim.lastExposureEv            = 0.0f;
         return;
     }
@@ -987,6 +989,7 @@ void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
         g_anim.lastApertureIndex         = apIdx;
         g_anim.lastFocusDist             = vm.focusDistanceMeters;
         g_anim.lastFocusMode             = vm.focusMode;
+        g_anim.lastAfLocked              = vm.afLocked;
         g_anim.lastExposureEv            = vm.exposureEv;
     }
 
@@ -1042,12 +1045,14 @@ void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
     g_anim.lastApertureIndex = apIdx;
 
     // Mirrorless optical focus-lock feedback:
-    //   - Mode switch (Auto <-> Car <-> Manual): immediate crisp contraction + frost glint
+    //   - Mode switch (Auto <-> Car <-> Manual) or AF-L toggle: immediate crisp contraction + frost glint
     //   - Auto/Car panning (distance changing): brighten micro focus tag & arm lock confirmation; fire crisp lock contraction when settled (~85ms)
+    //   - AF-L recompose (planar Z changing while orbiting/panning): calmly brighten distance readout without re-hunting pulse
     //   - Manual Focus adjusting: immediate live tactile response & bright distance readout
     const float focusDistDelta =
         (g_anim.lastFocusDist > 0.0f) ? std::fabs(vm.focusDistanceMeters - g_anim.lastFocusDist) : 0.0f;
-    const bool focusModeChanged = (vm.focusMode != g_anim.lastFocusMode);
+    const bool focusModeChanged = (vm.focusMode != g_anim.lastFocusMode) ||
+                                  (vm.afLocked != g_anim.lastAfLocked);
     const bool focusDistChanged = (focusDistDelta > 0.08f);
     const bool manualSpotLock   = g_pendingFocusLockPulse.exchange(false, std::memory_order_acq_rel);
     if (manualSpotLock || focusModeChanged) {
@@ -1060,6 +1065,8 @@ void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
         g_anim.focusQuietTimer  = 0.0f;
         if (vm.focusMode == PhotoModeFocusMode::Manual) {
             g_anim.focusLockPulse   = std::max(g_anim.focusLockPulse, 0.55f);
+            g_anim.focusPendingLock = false;
+        } else if (vm.afLocked) {
             g_anim.focusPendingLock = false;
         } else {
             g_anim.focusLockPulse   = std::max(g_anim.focusLockPulse, 0.24f);
@@ -1075,6 +1082,7 @@ void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
     }
     g_anim.lastFocusDist = vm.focusDistanceMeters;
     g_anim.lastFocusMode = vm.focusMode;
+    g_anim.lastAfLocked  = vm.afLocked;
 
     if (std::fabs(vm.exposureEv - g_anim.lastExposureEv) > 0.02f) {
         g_anim.evActivity = 1.0f;
@@ -1415,8 +1423,9 @@ void ApplyLiveVisualsToEntities(
             SetSlotColor(g_layout.compassApertureNeedle, kColorWhite, 1.00f * hudEase);
         }
 
-        // Symmetrical Compass Flanks: Left = Focus ("AF 3.4m" / "CAR 4.5m" / "MF 6.0m" / "AF INF"), Right = Exposure ("0.0 EV" / "+0.3 EV")
-        const char* focusModeTag = "AF";
+        // Symmetrical Compass Flanks: Left = Focus ("AF 3.4m" / "AFL 3.4m" / "CAR 4.5m" / "MF 6.0m" / "AFL INF"), Right = Exposure ("0.0 EV" / "+0.3 EV")
+        const bool isAfLocked    = (vm.focusMode == PhotoModeFocusMode::Auto) && vm.afLocked;
+        const char* focusModeTag = isAfLocked ? "AFL" : "AF";
         if (vm.focusMode == PhotoModeFocusMode::Car) {
             focusModeTag = "CAR";
         } else if (vm.focusMode == PhotoModeFocusMode::Manual) {
@@ -1430,8 +1439,11 @@ void ApplyLiveVisualsToEntities(
             std::snprintf(focusBuf, sizeof(focusBuf), "%s %.1fm", focusModeTag, focusDistClamped);
         }
         const float focusAct    = g_anim.focusTagActivity;
-        const RgbColor focusCol = LerpColor(kColorSoftWhite, kColorWhite, focusAct);
-        const float focusA      = std::min(1.0f, 0.62f + focusAct * 0.36f) * hudEase;
+        const RgbColor focusCol = isAfLocked
+                                      ? LerpColor(kColorIceFrost, kColorWhite, focusAct * 0.5f)
+                                      : LerpColor(kColorSoftWhite, kColorWhite, focusAct);
+        const float focusBaseA  = isAfLocked ? (0.90f + focusAct * 0.10f) : (0.62f + focusAct * 0.36f);
+        const float focusA      = std::min(1.0f, focusBaseA) * hudEase;
         SetSlotPositionOffset(g_layout.compassFocusText, 0.0f, headerSlideY);
         SetSlotColor(g_layout.compassFocusText, focusCol, focusA);
         SetSlotText(g_layout.compassFocusText, focusBuf);
@@ -1471,9 +1483,10 @@ void ApplyLiveVisualsToEntities(
         const float afPullX     = afLock * 3.0f; // Gentle 3px inward contraction on 72x48px corner brackets
         const float afPullY     = afLock * 2.0f; // Proportional 3:2 vertical contraction
 
-        const RgbColor retCol = LerpColor(kColorWhite, kColorIceFrost, afLock);
-        const float cornerA   = std::min(1.0f, (0.40f + afLock * 0.38f) * drawerAtten) * hudEase;
-        const float dotA      = std::min(1.0f, (0.55f + afLock * 0.35f) * drawerAtten) * hudEase;
+        const float retTint   = std::max(afLock, isAfLocked ? 0.45f : 0.0f);
+        const RgbColor retCol = LerpColor(kColorWhite, kColorIceFrost, retTint);
+        const float cornerA   = std::min(1.0f, (0.40f + afLock * 0.38f + (isAfLocked ? 0.10f : 0.0f)) * drawerAtten) * hudEase;
+        const float dotA      = std::min(1.0f, (0.55f + afLock * 0.35f + (isAfLocked ? 0.12f : 0.0f)) * drawerAtten) * hudEase;
 
         constexpr float kSignX[8] = { 1.0f,  1.0f, -1.0f, -1.0f,  1.0f,  1.0f, -1.0f, -1.0f};
         constexpr float kSignY[8] = { 1.0f,  1.0f,  1.0f,  1.0f, -1.0f, -1.0f, -1.0f, -1.0f};
@@ -1764,16 +1777,21 @@ void ApplyLiveVisualsToEntities(
         bool        visible;
     };
 
-    const bool drawerOpen = vm.showEffectsDrawer;
-    const bool showPause  = !vm.isLiveOnlineSession;
+    const bool drawerOpen      = vm.showEffectsDrawer;
+    const bool showPause       = !vm.isLiveOnlineSession;
+    const bool isAutoMode      = (vm.focusMode == PhotoModeFocusMode::Auto);
+    const bool isManualMode    = (vm.focusMode == PhotoModeFocusMode::Manual);
+    const bool showFocusPrompt = isAutoMode || isManualMode;
+    const char* focusCaption   = isManualMode ? "Focus" : (vm.afLocked ? "Unlock AF" : "AF Lock");
+    const float focusCaptionW  = isManualMode ? 50.0f : (vm.afLocked ? 80.0f : 64.0f);
 
     // Slot 0 = Left-aligned Exit (exact MenuOverlayWidget bottom-left anchor at X=192, Y=958, Color.Alpha=0.75)
-    // Slots 1..7 = Right-aligned context-aware prompts (LS Focus appears ONLY in Manual Focus on controller)
+    // Slots 1..7 = Right-aligned context-aware prompts (LS / MMB shows AF Lock / Unlock AF in Auto and Focus in Manual)
     // Native shipped icons:
     //   - PCButtonIconTextureMappingAsset (512x128 BC3, 80x48 cells): btn_PC_Backspace, btn_PC_Tab, btn_PC_Space
     //     scaled to 60x36 (0.75x) with kPcIconInsetX = 4.5px -> 51x28px visible keycap matching ButtonText 28px pill height.
     //   - 360ButtonIconTextureMappingAsset (512x512 BC3): A/B/X/Y (48x48), LS/RS (66x66), D_ALL (88x88) -> 40x40; START (54x40) -> 40x29.6.
-    //   - Unmapped PC keys (Wheel, C, P, V) use exact vanilla UI/Core/Input/ButtonText (24pt FrontEndButtons, 16px NineSlice H=42).
+    //   - Unmapped PC keys (Wheel, MMB, C, P, V) use exact vanilla UI/Core/Input/ButtonText (24pt FrontEndButtons, 16px NineSlice H=42).
     const PromptSpec prompts[PhotoModeUiLayout::kPromptCount] = {
         // 0: Left-aligned Exit (PhotoMode.cpp binds both Backspace & Esc; vanilla menus use btn_PC_Backspace)
         {"ID_CONTROL_ID_BUTTON_SECONDARY",   40.0f, 40.0f, "btn_PC_Backspace", 60.0f, 36.0f, "B",     "Esc",   vm.usingController ? 28.0f : 46.0f, "Exit",           30.0f, true},
@@ -1781,7 +1799,7 @@ void ApplyLiveVisualsToEntities(
         // Verified directly from BC3/DXT5 360ButtonIconTextureMappingAsset: MODIFIER = X (Effects), TERTIARY = Y (Hide UI)!
         {"ID_CONTROL_ID_BUTTON_D_ALL",       40.0f, 40.0f, nullptr,             0.0f,  0.0f, "D-PAD", "Wheel", vm.usingController ? 68.0f : 64.0f, vm.usingController ? "Zoom / f-Stop" : "Prime Lens", vm.usingController ? 116.0f : 90.0f, !drawerOpen},
         {"ID_CONTROL_ID_BUTTON_MODIFIER",    40.0f, 40.0f, "btn_PC_Tab",       60.0f, 36.0f, "X",     "Tab",   vm.usingController ? 28.0f : 48.0f, drawerOpen ? "Close Effects" : "Effects", drawerOpen ? 105.0f : 56.0f, true},
-        {"ID_CONTROL_ID_BUTTON_LEFT_CLICK",  40.0f, 40.0f, nullptr,             0.0f,  0.0f, "LS",    "",      34.0f, "Focus",          50.0f, vm.usingController && (vm.focusMode == PhotoModeFocusMode::Manual)},
+        {"ID_CONTROL_ID_BUTTON_LEFT_CLICK",  40.0f, 40.0f, nullptr,             0.0f,  0.0f, "LS",    "MMB",   vm.usingController ? 34.0f : 46.0f, focusCaption,     focusCaptionW, showFocusPrompt},
         {"ID_CONTROL_ID_BUTTON_RIGHT_CLICK", 40.0f, 40.0f, nullptr,             0.0f,  0.0f, "RS",    "C",     vm.usingController ? 34.0f : 28.0f, "Orbit / Free",   88.0f, true},
         {"ID_CONTROL_ID_BUTTON_START",       40.0f, 29.6f, nullptr,             0.0f,  0.0f, "START", "P",     vm.usingController ? 68.0f : 28.0f, "Pause",          48.0f, showPause},
         {"ID_CONTROL_ID_BUTTON_TERTIARY",    40.0f, 40.0f, nullptr,             0.0f,  0.0f, "Y",     "V",     28.0f, "Hide UI",        56.0f, true},
@@ -2316,7 +2334,9 @@ void SyncPhotoModeUI(const PhotoModeUiViewModel& vm, bool allowAudio) noexcept {
     ReleaseSRWLockExclusive(&g_stateLock);
 
     if (g_pendingFocusLockAudio.exchange(false, std::memory_order_acq_rel) &&
-        vm.active && !vm.hideAllForCapture && (vm.focusMode == PhotoModeFocusMode::Manual) && sfxToPlay == 0U) {
+        vm.active && !vm.hideAllForCapture &&
+        (vm.focusMode == PhotoModeFocusMode::Auto || vm.focusMode == PhotoModeFocusMode::Manual) &&
+        sfxToPlay == 0U) {
         sfxToPlay = kUiSfxToggle;
     }
 
