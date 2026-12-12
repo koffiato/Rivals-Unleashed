@@ -158,6 +158,23 @@ constexpr uintptr_t kAddrRawMouseButtonsResume  = 0x14034DB0AULL; // mov ecx, 0x
 constexpr uintptr_t kAddrXInputPadRead          = 0x14034A510ULL;
 constexpr uintptr_t kAddrXInputPadReadEnd       = 0x14034A571ULL;
 
+// UICppScreen::setupViewport (chained .pdata chunk 0x14037CA54..0x14037CBC6):
+// ScaleUpAndKeepAspectRatio branch at 0x14037CAA2 checks W > H instead of W > layoutW, clobbers
+// layoutW (xmm1), and divides W / H (aspect ratio) instead of W / layoutW, shrinking UI at 4K
+// (2160x1215 virtual instead of 1920x1080) and clipping 6.25%-10% horizontally on 16:10 displays.
+constexpr uintptr_t kAddrUICppScreenSetupChunkStart = 0x14037CA54ULL;
+constexpr uintptr_t kAddrUICppScreenSetupChunkEnd   = 0x14037CBC6ULL;
+constexpr uintptr_t kAddrUICppScreenSetupSite       = 0x14037CAA2ULL;
+constexpr uintptr_t kAddrUICppScreenSetupResume     = 0x14037CAD1ULL;
+
+// PostProcessSystem::drawTonemap (.pdata 0x1405CE8B0..0x1405CF21A):
+// Chromostereopsis CA divides raw pixel offset ([rbx+0x98]) by W_int ([rdi+0x10] = 1/W_int) into
+// cb0[33].y (swizzled .yyyy by all 96 Combine shaders), weakening CA by 50% at 4K and halving CA
+// on 200% SSAA Photo Mode captures relative to live preview.
+constexpr uintptr_t kAddrDrawTonemapStart           = 0x1405CE8B0ULL;
+constexpr uintptr_t kAddrDrawTonemapEnd             = 0x1405CF21AULL;
+constexpr uintptr_t kAddrDrawTonemapCaSite          = 0x1405CEC36ULL;
+
 using CreateDXGIFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
 using CreateSwapChainFn = HRESULT(STDMETHODCALLTYPE*)(
     IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
@@ -190,9 +207,13 @@ ru::NoDestruct<SafetyHookMid>    g_postMonitorSwitchFsMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_rawKbKeyUpPauseMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_rawKbKeyUpMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_rawMouseButtonsMidHook{};
+ru::NoDestruct<SafetyHookMid>    g_uiViewportScaleMidHook{};
+ru::NoDestruct<SafetyHookMid>    g_drawTonemapCaMidHook{};
 bool g_postEnterFsHooked = false;
 bool g_rawInputTapHooksInstalled = false;
 bool g_xinputPadReadHooked = false;
+bool g_uiViewportScaleHooked = false;
+bool g_drawTonemapCaHooked = false;
 
 bool InstallInlineHookStartDisabled(
     void* target,
@@ -468,6 +489,46 @@ void OnRawKbKeyUpMid(SafetyHookContext& ctx) {
         PreserveWentDownOnRelease(ctx.rbx + ctx.rdx + 0x1A8ULL);
     }
     ctx.rip = kAddrRawKbKeyUpResume;
+}
+
+void OnUICppScreenSetupViewportMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    const float w       = ctx.xmm3.f32[0];
+    const float h       = ctx.xmm2.f32[0];
+    const float layoutW = ctx.xmm1.f32[0];
+    const float layoutH = ctx.xmm4.f32[0];
+    if (std::isfinite(w) && std::isfinite(h) &&
+        std::isfinite(layoutW) && std::isfinite(layoutH) &&
+        layoutW > 0.0f && layoutH > 0.0f &&
+        w > layoutW && h > layoutH) {
+        const float scaleX = w / layoutW;
+        const float scaleY = h / layoutH;
+        const float scale  = (scaleX < scaleY) ? scaleX : scaleY;
+        if (std::isfinite(scale) && scale > 0.0f) {
+            const float invScale = 1.0f / scale;
+            ctx.xmm3.f32[0] = w * invScale;
+            ctx.xmm2.f32[0] = h * invScale;
+        }
+    }
+    ctx.rip = kAddrUICppScreenSetupResume;
+}
+
+void OnDrawTonemapCaMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    const float rawOffset = ctx.xmm0.f32[0];
+    if (!std::isfinite(rawOffset) || rawOffset == 0.0f) {
+        return;
+    }
+    float invW = 0.0f;
+    if (!ru::seh::SafeReadF32(ctx.rdi + 0x10ULL, invW) ||
+        !std::isfinite(invW) || invW <= 1e-6f || invW >= 0.05f) {
+        return;
+    }
+    // Scale raw pixel offset relative to 1920px baseline so cb0[33].y = offset / 1920.0f
+    // regardless of output resolution or ResolutionScale (150%/200% SSAA Photo Mode parity).
+    const float wInt  = 1.0f / invW;
+    const float scale = (std::clamp)(wInt / 1920.0f, 0.25f, 8.0f);
+    ctx.xmm0.f32[0]   = rawOffset * scale;
 }
 
 void OnRawMouseButtonsMid(SafetyHookContext& ctx) {
@@ -2380,6 +2441,90 @@ void InstallDisplayAndInputHooks() {
                           static_cast<unsigned long long>(kAddrXInputPadRead));
         }
     }
+
+    // Fix UICppScreen::setupViewport (0x14037CAA2) aspect-ratio typo (W / H instead of W / layoutW)
+    // that shrinks UI at 4K and clips 6.25%-10% horizontally on 16:10 displays.
+    if (!g_uiViewportScaleHooked && ru::mem::IsMainExecutableRivalsX64()) {
+        static constexpr uint8_t kSigUICppScreenSetup[13] = {
+            0x0F, 0x2F, 0xDA,             // comiss xmm3, xmm2
+            0x76, 0x2A,                   // jbe    0x14037cad1
+            0x0F, 0x2F, 0xD4,             // comiss xmm2, xmm4
+            0x76, 0x25,                   // jbe    0x14037cad1
+            0x0F, 0x28, 0xC3,             // movaps xmm0, xmm3
+        };
+        static constexpr uint8_t kSigUICppScreenResume[4] = {
+            0x49, 0x8B, 0x46, 0x10,       // mov rax, qword ptr [r14 + 0x10]
+        };
+        const bool pdataOk = ru::hooks::VerifyFunctionPdataContaining(
+            kAddrUICppScreenSetupSite,
+            kAddrUICppScreenSetupChunkStart,
+            kAddrUICppScreenSetupChunkEnd,
+            "UICppScreen::setupViewport",
+            true);
+        const bool resumeOk =
+            ru::mem::IsMemoryReadable(kAddrUICppScreenSetupResume, sizeof(kSigUICppScreenResume)) &&
+            std::memcmp(
+                reinterpret_cast<const void*>(kAddrUICppScreenSetupResume),
+                kSigUICppScreenResume,
+                sizeof(kSigUICppScreenResume)) == 0;
+        if (pdataOk && resumeOk) {
+            ru::hooks::HookTransaction tx;
+            tx.SetDrainCounter(&g_activeDxgiCalls, 200);
+            if (tx.AddMidVerified(
+                    g_uiViewportScaleMidHook,
+                    kAddrUICppScreenSetupSite,
+                    kSigUICppScreenSetup,
+                    sizeof(kSigUICppScreenSetup),
+                    &OnUICppScreenSetupViewportMid,
+                    "UICppScreen::setupViewport scale-up")) {
+                tx.Commit();
+                g_uiViewportScaleHooked = true;
+                ru::log::Info("Display: Installed UICppScreen::setupViewport 4K/16:10 scaling fix at 0x%llX.",
+                              static_cast<unsigned long long>(kAddrUICppScreenSetupSite));
+            } else {
+                tx.Rollback();
+                ru::log::Warn("Display: Failed to install UICppScreen::setupViewport scaling fix.");
+            }
+        } else {
+            ru::log::Warn("Display: .pdata or resume mismatch for UICppScreen::setupViewport; skipping.");
+        }
+    }
+
+    // Make PostProcessSystem::drawTonemap Chromostereopsis CA resolution- and ResolutionScale-invariant
+    // (1920px baseline) so 4K and 150%/200% SSAA Photo Mode captures preserve preview dispersion.
+    if (!g_drawTonemapCaHooked && ru::mem::IsMainExecutableRivalsX64()) {
+        static constexpr uint8_t kSigDrawTonemapCa[13] = {
+            0x0F, 0x28, 0xD0,             // movaps xmm2, xmm0
+            0xF3, 0x0F, 0x59, 0x47, 0x14, // mulss  xmm0, dword ptr [rdi + 0x14]
+            0xF3, 0x0F, 0x59, 0x57, 0x10, // mulss  xmm2, dword ptr [rdi + 0x10]
+        };
+        if (ru::hooks::VerifyFunctionPdataContaining(
+                kAddrDrawTonemapCaSite,
+                kAddrDrawTonemapStart,
+                kAddrDrawTonemapEnd,
+                "PostProcessSystem::drawTonemap",
+                true)) {
+            ru::hooks::HookTransaction tx;
+            tx.SetDrainCounter(&g_activeDxgiCalls, 200);
+            if (tx.AddMidVerified(
+                    g_drawTonemapCaMidHook,
+                    kAddrDrawTonemapCaSite,
+                    kSigDrawTonemapCa,
+                    sizeof(kSigDrawTonemapCa),
+                    &OnDrawTonemapCaMid,
+                    "PostProcessSystem::drawTonemap Chromostereopsis CA")) {
+                tx.Commit();
+                g_drawTonemapCaHooked = true;
+                ru::log::Info("Display: Installed drawTonemap Chromostereopsis CA resolution-scaling fix at 0x%llX.",
+                              static_cast<unsigned long long>(kAddrDrawTonemapCaSite));
+            } else {
+                tx.Rollback();
+                ru::log::Warn("Display: Failed to install drawTonemap CA scaling fix.");
+            }
+        } else {
+            ru::log::Warn("Display: .pdata mismatch for PostProcessSystem::drawTonemap; skipping CA fix.");
+        }
+    }
 }
 
 void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
@@ -2615,6 +2760,8 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
         &g_rawKbKeyUpPauseMidHook,
         &g_rawKbKeyUpMidHook,
         &g_rawMouseButtonsMidHook,
+        &g_uiViewportScaleMidHook,
+        &g_drawTonemapCaMidHook,
     };
     for (auto* hook : kHooks) {
         if (hook && **hook) {
@@ -2648,6 +2795,8 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
         g_postEnterFsHooked = false;
         g_rawInputTapHooksInstalled = false;
         g_xinputPadReadHooked = false;
+        g_uiViewportScaleHooked = false;
+        g_drawTonemapCaHooked = false;
     }
     g_primarySwapChain.store(nullptr, std::memory_order_release);
     g_swapChainFlipModel.store(false, std::memory_order_release);
