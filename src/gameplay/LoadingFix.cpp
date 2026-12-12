@@ -6,6 +6,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 #include "frostbite/Types.h"
 
 #include <windows.h>
@@ -42,27 +43,40 @@ constexpr uintptr_t kFieldInfEnd   = 0x142092228ULL;
 constexpr uintptr_t kMinValidUserAddr = 0x10000ULL;
 constexpr uintptr_t kMaxValidUserAddr = 0x00007FFFFFFEFFFFULL;
 
-// 1. CasBundleReadManager::turboLoop (worker job) & CasBundleReadManager::update (caller)
+// 1. CasBundleReadManager::turboLoop / ::pumpLoop (worker job) & ::update (caller)
 //    - 0x14017E965 checks dword [0x141CBCDBC] (written via lock xadd in sub_140179150 during cold
-//      level loads, but 0 during boot/FrontEnd/Hideout/UiLoadingScreen/StreamingGate transitions),
-//      capping CasBundleReadManager::turboLoop (0x14017E870) to [0x1413D2B8C] = 3.0 ms instead of
-//      [0x1413CF2B4] = 20.0 ms whenever [0x141CBCDBC] == 0.
-constexpr uintptr_t kAddrCasBundleTurboLoop    = 0x14017E870ULL;
-constexpr uintptr_t kAddrCasBundleTurboLoopEnd = 0x14017E91AULL;
-constexpr uintptr_t kAddrCasBundleUpdate       = 0x14017E920ULL;
-constexpr uintptr_t kAddrCasBundleUpdateEnd    = 0x14017E9E7ULL;
+//      level loads, but 0 during boot/FrontEnd/Hideout/UiLoadingScreen/StreamingGate/UI-SubLevel
+//      transitions), capping CasBundleReadManager::turboLoop (0x14017E870) to 3.0 ms instead of
+//      20.0 ms whenever [0x141CBCDBC] == 0.
+//    - CasBundleReadManager::pumpLoop (0x14017E750..0x14017E86F) also iterates Shard 1 (Texture,
+//      Mesh, Terrain chunk reads) BEFORE Shard 0 (bundle mounts: Pause Menu, HUD, world sectors)
+//      using one shared budget timestamp [rdi]. Refreshing [rdi] at 0x14017E83F whenever Shard 0
+//      is non-idle ([r14 + 0x1978] > 0 or [r14 + 0x1EA0] != 0, matching ::isIdle @ 0x1401790B0)
+//      prevents heavy Shard 1 streaming from starving Shard 0.
+constexpr uintptr_t kAddrCasBundlePumpLoop         = 0x14017E750ULL;
+constexpr uintptr_t kAddrCasBundlePumpLoopEnd      = 0x14017E86FULL;
+constexpr uintptr_t kAddrCasBundlePumpShardEndSite = 0x14017E83FULL; // sub rbx, 0x880; sub r15, 4; dec ebp
+constexpr uintptr_t kAddrCasBundleTurboLoop        = 0x14017E870ULL;
+constexpr uintptr_t kAddrCasBundleTurboLoopEnd     = 0x14017E91AULL;
+constexpr uintptr_t kAddrCasBundleUpdate           = 0x14017E920ULL;
+constexpr uintptr_t kAddrCasBundleUpdateEnd        = 0x14017E9E7ULL;
 
-// Verified engine loading / vehicle globals & their code cross-references for turbo-slice gating:
+// Verified engine loading / vehicle / SubLevel globals & their code cross-references for turbo-slice gating:
 // - 0x140353CA0: `mov rax, [0x141D09F10]; ret` -> UISystem* (+0x6A0 = UiLoadingScreen*; +0x10 = state, +0x14 = wantShown)
 // - 0x14033CCF2: `cmp qword ptr [0x141D08BC8], 0` -> StreamingGateUpdater* (non-null while ClientStreamingGateEntity waits)
 // - 0x1407C3723: `mov [0x141D89B58], rdi` -> g_LocalPlayerVehicleEntity (non-null while local player vehicle exists)
-constexpr uintptr_t kAddrGetUiSystemRef           = 0x140353CA0ULL;
-constexpr uintptr_t kAddrStreamingGateCheckRef    = 0x14033CCF2ULL;
-constexpr uintptr_t kAddrSetLocalPlayerVehRef     = 0x1407C3723ULL;
+// - 0x1402BABAF: `mov rax, [0x141D05E80]` -> ClientSubLevelEntityUpdater* (stride-16 active/pending SubLevel stream-ins)
+constexpr uintptr_t kAddrGetUiSystemRef            = 0x140353CA0ULL;
+constexpr uintptr_t kAddrStreamingGateCheckRef     = 0x14033CCF2ULL;
+constexpr uintptr_t kAddrSetLocalPlayerVehRef      = 0x1407C3723ULL;
+constexpr uintptr_t kAddrSubLevelUpdaterRef        = 0x1402BABAFULL;
 
-constexpr uintptr_t kGlobalUiSystemPtr            = 0x141D09F10ULL;
-constexpr uintptr_t kGlobalStreamingGatePtr       = 0x141D08BC8ULL;
-constexpr uintptr_t kGlobalLocalPlayerVehiclePtr  = 0x141D89B58ULL;
+constexpr uintptr_t kGlobalUiSystemPtr             = 0x141D09F10ULL;
+constexpr uintptr_t kGlobalStreamingGatePtr        = 0x141D08BC8ULL;
+constexpr uintptr_t kGlobalLocalPlayerVehiclePtr   = 0x141D89B58ULL;
+constexpr uintptr_t kGlobalClientSubLevelUpdaterPtr = 0x141D05E80ULL;
+constexpr size_t    kOffCasShard0QueueCount        = 0x1978ULL; // read @ 0x1401790CA (::isIdle)
+constexpr size_t    kOffCasShard0State             = 0x1EA0ULL; // read @ 0x1401790D9 (::isIdle, 0 = idle)
 
 constexpr size_t    kOffUiSysLoadingScreen        = 0x6A0ULL; // read @ 0x140927D31
 constexpr size_t    kOffUiLoadingState            = 0x10ULL;  // read @ 0x1407B2336 (2..5 = active load/show)
@@ -143,6 +157,11 @@ constexpr uint32_t kTargetMeshPendingLoads        = 16U;
 constexpr uint32_t kMaxSafeMeshPendingLoads       = 16U;  // Exact capacity of 16-uint16_t fixed_vector!
 
 // Expected unpacked byte signatures
+constexpr uint8_t kSigCasBundlePumpShardEnd[13] = {
+    0x48, 0x81, 0xEB, 0x80, 0x08, 0x00, 0x00,
+    0x49, 0x83, 0xEF, 0x04,
+    0xFF, 0xCD,
+};
 constexpr uint8_t kSigCasBundleTurboLoop[16] = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
     0xEC, 0x30, 0x0F, 0x29, 0x74, 0x24, 0x20, 0x48,
@@ -159,6 +178,9 @@ constexpr uint8_t kSigStreamingGateCheckRef[8] = {
 };
 constexpr uint8_t kSigSetLocalPlayerVehRef[7] = {
     0x48, 0x89, 0x3D, 0x2E, 0x64, 0x5C, 0x01,
+};
+constexpr uint8_t kSigSubLevelUpdaterRef[7] = {
+    0x48, 0x8B, 0x05, 0xCA, 0xB2, 0xA4, 0x01,
 };
 constexpr uint8_t kSigThreadSleep[16] = {
     0x48, 0x83, 0xEC, 0x28, 0x8B, 0xC1, 0x48, 0x8D,
@@ -182,6 +204,8 @@ constexpr uint8_t kSigSettingsGetContainer[5] = {
 using FnSettingsGetCont     = void*(__fastcall*)(void* settingsMgr, const fb::ClassInfo* classInfo);
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
+ru::NoDestruct<SafetyHookMid>    g_casBundlePumpShardEndMidHook{};
 ru::NoDestruct<SafetyHookInline> g_casBundleTurboLoopHook{};
 ru::NoDestruct<SafetyHookInline> g_casBundleUpdateHook{};
 ru::NoDestruct<SafetyHookInline> g_threadSleepHook{};
@@ -192,6 +216,7 @@ std::atomic<bool>     g_fastLoadingEnabled{false};
 std::atomic<bool>     g_hooksInstalled{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
 std::atomic<bool>     g_turboGlobalsVerified{false};
+std::atomic<bool>     g_subLevelUpdaterVerified{false};
 std::atomic<bool>     g_shouldUseTurboSlice{false};
 std::atomic<uint8_t>  g_verifiedPollSiteMask{0};
 
@@ -520,6 +545,93 @@ void SyncLoadingSettingsThrottled() {
 // Turbo-Slice Gating & Runtime Detours
 // ============================================================================
 
+bool ContainsAsciiIgnoreCaseBounded(const char* haystack, const char* needle, size_t maxHaystackLen = 192u) noexcept {
+    if (!haystack || !needle || needle[0] == '\0') {
+        return false;
+    }
+    const auto toLower = [](unsigned char c) noexcept -> unsigned char {
+        return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + ('a' - 'A')) : c;
+    };
+    const size_t needleLen = std::strlen(needle);
+    for (size_t i = 0; i < maxHaystackLen && haystack[i] != '\0'; ++i) {
+        bool match = true;
+        for (size_t j = 0; j < needleLen; ++j) {
+            if (i + j >= maxHaystackLen || haystack[i + j] == '\0' ||
+                toLower(static_cast<unsigned char>(haystack[i + j])) !=
+                    toLower(static_cast<unsigned char>(needle[j]))) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsUiSubLevelEntityMounting(uintptr_t ent) noexcept {
+    if (!IsCanonicalUserPtr(ent)) {
+        return false;
+    }
+    // ClientSubLevelEntity: +0xE8 = streamInRequested (uint8), +0x68 = loadedSubLevelPtr (0 while mounting),
+    // +0x28 = SubWorldReferenceObjectData* -> +0x80 = BundleName (const char*).
+    if (*reinterpret_cast<const uint8_t*>(ent + 0xE8ULL) == 0u ||
+        *reinterpret_cast<const uintptr_t*>(ent + 0x68ULL) != 0ULL) {
+        return false;
+    }
+    const uintptr_t data = *reinterpret_cast<const uintptr_t*>(ent + 0x28ULL);
+    if (!IsCanonicalUserPtr(data)) {
+        return false;
+    }
+    const char* bundleName = *reinterpret_cast<const char* const*>(data + 0x80ULL);
+    if (!IsCanonicalUserPtr(reinterpret_cast<uintptr_t>(bundleName))) {
+        return false;
+    }
+    return ContainsAsciiIgnoreCaseBounded(bundleName, "UINavigating") ||
+           ContainsAsciiIgnoreCaseBounded(bundleName, "UIDrivingAs");
+}
+
+bool HasPendingUiSubLevelMount() noexcept {
+    if (!g_subLevelUpdaterVerified.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const uintptr_t upd = *reinterpret_cast<const uintptr_t*>(kGlobalClientSubLevelUpdaterPtr);
+    if (!IsCanonicalUserPtr(upd)) {
+        return false;
+    }
+
+    // Active stride-16 vector: [upd + 0x18 .. +0x20) -> { ClientSubLevelEntity* ent; uint16 interval; uint16 ctr; u32 }
+    const uintptr_t activeBeg = *reinterpret_cast<const uintptr_t*>(upd + 0x18ULL);
+    const uintptr_t activeEnd = *reinterpret_cast<const uintptr_t*>(upd + 0x20ULL);
+    if (activeEnd > activeBeg && ((activeEnd - activeBeg) & 0xFULL) == 0ULL && IsCanonicalUserPtr(activeBeg)) {
+        const size_t count = std::min<size_t>((activeEnd - activeBeg) / 16u, 256u);
+        for (size_t i = 0; i < count; ++i) {
+            const uintptr_t ent = *reinterpret_cast<const uintptr_t*>(activeBeg + i * 16ULL);
+            if (IsUiSubLevelEntityMounting(ent)) {
+                return true;
+            }
+        }
+    }
+
+    // Pending stride-16 register/unregister vector: [upd + 0x38 .. +0x40) -> { ent; u16 interval; u16; int32 op (1=add) }
+    const uintptr_t pendBeg = *reinterpret_cast<const uintptr_t*>(upd + 0x38ULL);
+    const uintptr_t pendEnd = *reinterpret_cast<const uintptr_t*>(upd + 0x40ULL);
+    if (pendEnd > pendBeg && ((pendEnd - pendBeg) & 0xFULL) == 0ULL && IsCanonicalUserPtr(pendBeg)) {
+        const size_t count = std::min<size_t>((pendEnd - pendBeg) / 16u, 256u);
+        for (size_t i = 0; i < count; ++i) {
+            const uintptr_t slot = pendBeg + i * 16ULL;
+            if (*reinterpret_cast<const int32_t*>(slot + 0x0CULL) == 1) {
+                const uintptr_t ent = *reinterpret_cast<const uintptr_t*>(slot);
+                if (IsUiSubLevelEntityMounting(ent)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 bool EvaluateShouldUseTurboSliceSeh(bool* outShouldTurbo) noexcept {
     __try {
         bool uiLoadingActive = false;
@@ -538,10 +650,10 @@ bool EvaluateShouldUseTurboSliceSeh(bool* outShouldTurbo) noexcept {
         const uintptr_t gatePtr = *reinterpret_cast<const uintptr_t*>(kGlobalStreamingGatePtr);
         const bool streamingGateActive = IsCanonicalUserPtr(gatePtr);
 
-        if (uiLoadingActive || streamingGateActive) {
-            // Keep 20.0 ms turbo slice active across both cold loads and seamless open-world
-            // transitions (Hideout <-> FreeRoam, Fast Travel, Event Restart) even while persistent
-            // Redview County AI vehicles tick onPostPhysicsUpdateSync.
+        if (uiLoadingActive || streamingGateActive || HasPendingUiSubLevelMount()) {
+            // Keep 20.0 ms turbo slice active across cold loads, seamless open-world transitions,
+            // and on-demand Pause Menu / Driving HUD SubLevel mounts so pressing Pause never stalls
+            // behind world/texture/mesh streaming.
             *outShouldTurbo = true;
             return true;
         }
@@ -557,6 +669,33 @@ bool EvaluateShouldUseTurboSliceSeh(bool* outShouldTurbo) noexcept {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         *outShouldTurbo = false;
         return false;
+    }
+}
+
+void OnCasBundlePumpShardEndMid(SafetyHookContext& ctx) {
+    ScopedLoadingHookCall activeGuard;
+    if (!g_fastLoadingEnabled.load(std::memory_order_acquire)) {
+        return;
+    }
+    // Right before ebp decrements from 1 (Shard 1: Texture/Mesh/Terrain chunk reads) to 0
+    // (Shard 0: bundle mounts such as Pause Menu / HUD / world SubLevels), refresh the budget
+    // start timestamp [rdi] = -QPC whenever Shard 0 is non-idle ([r14 + 0x1978] > 0 queued or
+    // [r14 + 0x1EA0] != 0 mid-mount, matching CasBundleReadManager::isIdle @ 0x1401790B0) so
+    // heavy Shard 1 streaming cannot exhaust the shared 3.0 ms slice and starve Shard 0.
+    if (ctx.rbp != 1ULL || !IsCanonicalUserPtr(ctx.rdi) || !IsCanonicalUserPtr(ctx.r14)) {
+        return;
+    }
+    int32_t shard0Queued = 0;
+    int32_t shard0State  = 0;
+    const bool okQueued  = ru::seh::SafeReadI32(ctx.r14 + kOffCasShard0QueueCount, shard0Queued);
+    const bool okState   = ru::seh::SafeReadI32(ctx.r14 + kOffCasShard0State, shard0State);
+    if ((!okQueued || shard0Queued <= 0) && (!okState || shard0State == 0)) {
+        return;
+    }
+    LARGE_INTEGER now{};
+    if (QueryPerformanceCounter(&now)) {
+        const int64_t negNow = -now.QuadPart;
+        ru::seh::WriteFieldSafe<int64_t>(ctx.rdi, negNow);
     }
 }
 
@@ -708,6 +847,22 @@ void InstallLoadingFixes(bool fastLoading) {
         std::memcmp(reinterpret_cast<const void*>(kAddrSetLocalPlayerVehRef), kSigSetLocalPlayerVehRef, sizeof(kSigSetLocalPlayerVehRef)) == 0;
     g_turboGlobalsVerified.store(turboGlobalsOk, std::memory_order_release);
 
+    const bool subLevelUpdaterOk =
+        mem::IsMemoryReadable(kAddrSubLevelUpdaterRef, sizeof(kSigSubLevelUpdaterRef)) &&
+        std::memcmp(
+            reinterpret_cast<const void*>(kAddrSubLevelUpdaterRef),
+            kSigSubLevelUpdaterRef,
+            sizeof(kSigSubLevelUpdaterRef)) == 0;
+    g_subLevelUpdaterVerified.store(subLevelUpdaterOk, std::memory_order_release);
+
+    const bool pumpLoopOk =
+        ru::hooks::VerifyFunctionPdata(kAddrCasBundlePumpLoop, kAddrCasBundlePumpLoopEnd, "LoadingFix(CasBundlePumpLoop)", true) &&
+        mem::IsMemoryReadable(kAddrCasBundlePumpShardEndSite, sizeof(kSigCasBundlePumpShardEnd)) &&
+        std::memcmp(
+            reinterpret_cast<const void*>(kAddrCasBundlePumpShardEndSite),
+            kSigCasBundlePumpShardEnd,
+            sizeof(kSigCasBundlePumpShardEnd)) == 0;
+
     if (turboGlobalsOk &&
         ru::hooks::VerifyFunctionPdata(kAddrCasBundleTurboLoop, kAddrCasBundleTurboLoopEnd, "LoadingFix(CasBundleTurboLoop)", true) &&
         ru::hooks::VerifyFunctionPdata(kAddrCasBundleUpdate, kAddrCasBundleUpdateEnd, "LoadingFix(CasBundleUpdate)", true) &&
@@ -726,7 +881,12 @@ void InstallLoadingFixes(bool fastLoading) {
                 g_casBundleUpdateHook,
                 kAddrCasBundleUpdate,
                 reinterpret_cast<void*>(&Hooked_CasBundleUpdate),
-                "LoadingFix(CasBundleUpdate)")) {
+                "LoadingFix(CasBundleUpdate)") &&
+            (!pumpLoopOk || txA.AddMid(
+                g_casBundlePumpShardEndMidHook,
+                kAddrCasBundlePumpShardEndSite,
+                &OnCasBundlePumpShardEndMid,
+                "LoadingFix(CasBundlePumpShardBudget)"))) {
             txA.Commit();
             ++installedGroupCount;
             SyncLoadingSettingsThrottled();
@@ -814,9 +974,11 @@ void InstallLoadingFixes(bool fastLoading) {
     }
 
     log::Info(
-        "LoadingFix: Installed %d/3 fast-loading hook groups (CasTurbo=0x%llX, SyncSleep=0x%llX [%zu/8 sites], UiHold=0x%llX/0x%llX).",
+        "LoadingFix: Installed %d/3 fast-loading hook groups (CasTurbo=0x%llX, ShardBudget=%d, UiSubLevel=%d, SyncSleep=0x%llX [%zu/8 sites], UiHold=0x%llX/0x%llX).",
         installedGroupCount,
         static_cast<unsigned long long>(kAddrCasBundleTurboLoop),
+        static_cast<bool>(*g_casBundlePumpShardEndMidHook) ? 1 : 0,
+        subLevelUpdaterOk ? 1 : 0,
         static_cast<unsigned long long>(kAddrThreadSleep),
         validPollCount,
         static_cast<unsigned long long>(kAddrUiLoadingShow),
@@ -841,12 +1003,18 @@ void ShutdownLoadingFixes() {
             (*hook)->disable();
         }
     }
+    if (*g_casBundlePumpShardEndMidHook) {
+        g_casBundlePumpShardEndMidHook->disable();
+    }
 
     if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
         for (auto* hook : kHooks) {
             if (*hook && **hook) {
                 (*hook)->reset();
             }
+        }
+        if (*g_casBundlePumpShardEndMidHook) {
+            g_casBundlePumpShardEndMidHook->reset();
         }
     }
 }
