@@ -185,7 +185,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     {
         "WeaponInterpolation",
         [](const Config&) { interp::ApplyWeaponInterpolation(); },
-        nullptr,
+        []() { interp::ShutdownWeaponInterpolation(); },
     },
     {
         "GinsuAudioFix",

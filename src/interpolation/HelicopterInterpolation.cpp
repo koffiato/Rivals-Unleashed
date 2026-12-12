@@ -907,55 +907,48 @@ void StageHeliSpotlightAndWash(
         return;
     }
 
-    auto stPtr = g_projectileStates->FindShared(proj);
-    if (!stPtr) {
-        g_projectileStates->WithOrCreateMut(proj, [](ProjectileInterpState&) {});
-        stPtr = g_projectileStates->FindShared(proj);
-        if (!stPtr) {
-            return;
+    g_projectileStates->WithOrCreateMut(proj, [&](ProjectileInterpState& st) {
+        if (st.linkedHeli != heli) {
+            st.linkedHeli            = heli;
+            st.spotInitialized       = false;
+            st.hasStagedSpot         = false;
+            st.groundWashInitialized = false;
+            st.hasStagedGroundWash   = false;
         }
-    }
-    ProjectileInterpState& st = *stPtr;
-    if (st.linkedHeli != heli) {
-        st.linkedHeli            = heli;
-        st.spotInitialized       = false;
-        st.hasStagedSpot         = false;
-        st.groundWashInitialized = false;
-        st.hasStagedGroundWash   = false;
-    }
 
-    if (hasSpot) {
-        // Row-vector composition: worldSpot == mountRelGimbal * projAuthSimT
-        // => mountRelGimbal == worldSpot * InverseRigid(projAuthSimT).
-        // Preserves PartComponentData[13] ([heli + 0x568]) nose-gimbal mount offset identically
-        // for both player-deployed and AI police pursuit helicopters.
-        const fb::LinearTransform invProj = InverseRigidTransform(projAuthSimT);
-        const fb::LinearTransform mountRelGimbal = worldSpot * invProj;
-        if (fb::IsFiniteLinearTransform(mountRelGimbal)) {
-            const fb::Vec3 relPos = mountRelGimbal.trans;
-            const fb::Quat relRot = fb::normalize(fb::Quat(mountRelGimbal));
-            if (fb::IsFiniteVec3(relPos) && fb::IsFiniteQuat(relRot)) {
-                st.stagedMountRelSpotPos = relPos;
-                st.stagedMountRelSpotRot = relRot;
-                st.spotTransWTag         = spotWTag;
-                st.hasStagedSpot         = true;
+        if (hasSpot) {
+            // Row-vector composition: worldSpot == mountRelGimbal * projAuthSimT
+            // => mountRelGimbal == worldSpot * InverseRigid(projAuthSimT).
+            // Preserves PartComponentData[13] ([heli + 0x568]) nose-gimbal mount offset identically
+            // for both player-deployed and AI police pursuit helicopters.
+            const fb::LinearTransform invProj = InverseRigidTransform(projAuthSimT);
+            const fb::LinearTransform mountRelGimbal = worldSpot * invProj;
+            if (fb::IsFiniteLinearTransform(mountRelGimbal)) {
+                const fb::Vec3 relPos = mountRelGimbal.trans;
+                const fb::Quat relRot = fb::normalize(fb::Quat(mountRelGimbal));
+                if (fb::IsFiniteVec3(relPos) && fb::IsFiniteQuat(relRot)) {
+                    st.stagedMountRelSpotPos = relPos;
+                    st.stagedMountRelSpotRot = relRot;
+                    st.spotTransWTag         = spotWTag;
+                    st.hasStagedSpot         = true;
+                }
             }
         }
-    }
 
-    if (hasGroundWash) {
-        const fb::Vec3 washPos = groundWash.trans;
-        const fb::Quat washRot = fb::normalize(fb::Quat(groundWash));
-        if (fb::IsFiniteVec3(washPos) && fb::IsFiniteQuat(washRot)) {
-            st.stagedGroundWashPos = washPos;
-            st.stagedGroundWashRot = washRot;
-            st.washTransWTag       = washWTag;
-            st.hasStagedGroundWash = true;
+        if (hasGroundWash) {
+            const fb::Vec3 washPos = groundWash.trans;
+            const fb::Quat washRot = fb::normalize(fb::Quat(groundWash));
+            if (fb::IsFiniteVec3(washPos) && fb::IsFiniteQuat(washRot)) {
+                st.stagedGroundWashPos = washPos;
+                st.stagedGroundWashRot = washRot;
+                st.washTransWTag       = washWTag;
+                st.hasStagedGroundWash = true;
+            }
+        } else {
+            st.hasStagedGroundWash   = false;
+            st.groundWashInitialized = false;
         }
-    } else {
-        st.hasStagedGroundWash   = false;
-        st.groundWashInitialized = false;
-    }
+    });
 }
 
 void CommitStagedHeliSamples(
@@ -1142,58 +1135,62 @@ void __fastcall hkProjPostPhysicsUpdate(void* self, const fb::EntityUpdateInfo& 
         return;
     }
 
-    auto stPtr = g_projectileStates->FindShared(self);
-    if (!stPtr) {
-        g_projectileStates->WithOrCreateMut(self, [](ProjectileInterpState&) {});
-        stPtr = g_projectileStates->FindShared(self);
-        if (!stPtr) {
-            return;
+    bool trackNew = false;
+    bool applyEagerHeliInterp = false;
+    ProjectileInterpState snapSt{};
+    g_projectileStates->WithOrCreateMut(self, [&](ProjectileInterpState& st) {
+        if (!st.hasSimTransform) {
+            trackNew = true;
         }
-    }
-    ProjectileInterpState& st = *stPtr;
-    if (!st.hasSimTransform) {
+        st.currSimTransform = simT;
+        st.hasSimTransform  = true;
+        st.visualApplied    = false;
+
+        const bool snapNow = !st.initialized ||
+                             (newPos.distanceSq(st.currPos) > kProjectileTeleportDistSq);
+        const bool newSimTick = (info.currentTick != st.lastTick);
+
+        if (snapNow) {
+            st.prevPos     = newPos;
+            st.currPos     = newPos;
+            st.prevRot     = newRot;
+            st.currRot     = newRot;
+            st.lastTick    = info.currentTick;
+            st.initialized = true;
+        } else if (newSimTick) {
+            st.prevPos  = st.currPos;
+            st.prevRot  = st.currRot;
+            st.currPos  = newPos;
+            st.currRot  = newRot;
+            st.lastTick = info.currentTick;
+        } else {
+            st.currPos = newPos;
+            st.currRot = newRot;
+        }
+
+        // Commit mount-offset-exact spotlight gimbal & ground rotor-wash samples staged by either
+        // hkHeliUpdate (local player heli, [proj+0x80c]==1) or hkHeliRepApplyState (AI pursuit heli,
+        // [proj+0x80c]==0) in lockstep with the chassis tick history.
+        CommitStagedHeliSamples(self, st, snapNow, newSimTick);
+
+        // Client::update (0x140281470 @ 0x140281AE3) skips ClientLevel::vfiUpdate on frames where
+        // simTicks != 0 because ClientLevel::simUpdate ran frameInterpolationUpdate BEFORE postPhysics.
+        // Apply eager post-physics visual interpolation ONLY for helicopter-linked projectiles
+        // (st.linkedHeli != nullptr) so non-helicopter weapon projectiles (EMP, Shockwave, Spike Strip,
+        // Stun Mine, Roadblock, ESF) keep their authoritative [proj+0x38] transform intact for
+        // same-tick PostPhysics/PostFrame consumers like ClientForceFieldEntity::applyToEntity.
+        if (st.linkedHeli != nullptr && IsVisualFrameInterpolationEnabled() &&
+            !ru::engine::IsSimulationPaused() && st.initialized) {
+            st.visualApplied     = true;
+            applyEagerHeliInterp = true;
+            snapSt               = st;
+        }
+    });
+    if (trackNew) {
         TrackActiveProjectile(self);
     }
-    st.currSimTransform = simT;
-    st.hasSimTransform  = true;
-    st.visualApplied    = false;
-
-    const bool snapNow = !st.initialized ||
-                         (newPos.distanceSq(st.currPos) > kProjectileTeleportDistSq);
-    const bool newSimTick = (info.currentTick != st.lastTick);
-
-    if (snapNow) {
-        st.prevPos     = newPos;
-        st.currPos     = newPos;
-        st.prevRot     = newRot;
-        st.currRot     = newRot;
-        st.lastTick    = info.currentTick;
-        st.initialized = true;
-    } else if (newSimTick) {
-        st.prevPos  = st.currPos;
-        st.prevRot  = st.currRot;
-        st.currPos  = newPos;
-        st.currRot  = newRot;
-        st.lastTick = info.currentTick;
-    } else {
-        st.currPos = newPos;
-        st.currRot = newRot;
-    }
-
-    // Commit mount-offset-exact spotlight gimbal & ground rotor-wash samples staged by either
-    // hkHeliUpdate (local player heli, [proj+0x80c]==1) or hkHeliRepApplyState (AI pursuit heli,
-    // [proj+0x80c]==0) in lockstep with the chassis tick history.
-    CommitStagedHeliSamples(self, st, snapNow, newSimTick);
-
-    // Client::visualUpdate (0x140281AE3..0x140281AE8) skips vtable[41] onFrameInterpolationUpdate
-    // on every render frame where simTicks != 0, while 0x140282DC9 already computed the current
-    // render frame's interpolationFactor ([0, 1)) before calling postPhysicsUpdate.
-    // Apply visual interpolation here after Havok/raycasts/replication finished at P(N+1) so
-    // simTicks >= 1 frames render at exact lerp(P(N), P(N+1), alpha) with zero 30 Hz sawtooth.
-    // On multi-tick frames (simTicks > 1), the next tick's hkProjPrePhysicsUpdate / hkHeliUpdate
-    // immediately restores authoritative currSimTransform before physics runs.
-    if (IsVisualFrameInterpolationEnabled() && !ru::engine::IsSimulationPaused() && st.initialized) {
-        ApplyProjectileVisualInterpolation(self, st, info.interpolationFactor);
+    if (applyEagerHeliInterp) {
+        ApplyProjectileVisualInterpolation(self, snapSt, info.interpolationFactor);
     }
 }
 
@@ -1211,8 +1208,17 @@ void __fastcall hkProjOnFrameInterpolationUpdate(void* self, const fb::EntityUpd
         return;
     }
 
-    auto stPtr = g_projectileStates->FindShared(self);
-    if (!stPtr || !stPtr->initialized) {
+    bool haveInit = false;
+    ProjectileInterpState snapSt{};
+    g_projectileStates->WithFoundMut(self, [&](ProjectileInterpState& st) {
+        if (st.initialized) {
+            st.visualApplied = true;
+            snapSt           = st;
+            haveInit         = true;
+        }
+    });
+
+    if (!haveInit) {
         fb::LinearTransform simT(fb::LinearTransform::Identity);
         QuerySpatialTransform(self, simT);
         if (!fb::IsFiniteLinearTransform(simT)) {
@@ -1244,7 +1250,7 @@ void __fastcall hkProjOnFrameInterpolationUpdate(void* self, const fb::EntityUpd
         return;
     }
 
-    ApplyProjectileVisualInterpolation(self, *stPtr, info.interpolationFactor);
+    ApplyProjectileVisualInterpolation(self, snapSt, info.interpolationFactor);
 }
 
 // ============================================================================
@@ -1614,7 +1620,6 @@ void ShutdownHelicopterInterpolation() {
         ru::log::Warn("HelicopterInterpolation: %u hook call(s) active at shutdown.",
                       g_activeHookCalls.load(std::memory_order_acquire));
     }
-    g_heliUpdateHook->reset();
 
     AcquireSRWLockExclusive(&g_heliLinkLock);
     g_activeProjectiles->clear();
@@ -1623,6 +1628,7 @@ void ShutdownHelicopterInterpolation() {
     ReleaseSRWLockExclusive(&g_heliLinkLock);
 
     if (drained) {
+        g_heliUpdateHook->reset();
         g_projectileStates->Clear();
     }
 }
