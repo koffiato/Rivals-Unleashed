@@ -10,6 +10,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 #include "frostbite/Types.h"
 #include "photomode/PhotoMode.h"
 
@@ -135,6 +136,27 @@ constexpr uintptr_t kVtableWin32RawKeyboard   = 0x141453670ULL;
 constexpr uintptr_t kAddrRawKeyboardUpdate    = 0x14034A7B0ULL;
 constexpr uintptr_t kAddrRawKeyboardUpdateEnd = 0x14034A7E3ULL;
 
+// Win32RawKeyboard::wndProc (.pdata 0x14034D4F0..0x14034D8C9):
+// Key-up writes `pending[dik] = 4`, wiping bit 1 (wentDown) on taps shorter than 1 sample interval.
+constexpr uintptr_t kAddrRawKbWndProcStart      = 0x14034D4F0ULL;
+constexpr uintptr_t kAddrRawKbWndProcEnd        = 0x14034D8C9ULL;
+constexpr uintptr_t kAddrRawKbKeyUpPauseSite    = 0x14034D74DULL; // mov byte [rbx+0x26D], 4 (7B)
+constexpr uintptr_t kAddrRawKbKeyUpPauseResume  = 0x14034D754ULL; // jmp 0x14034D796
+constexpr uintptr_t kAddrRawKbKeyUpSite         = 0x14034D78EULL; // mov byte [rdx+rbx+0x1A8], 4 (8B)
+constexpr uintptr_t kAddrRawKbKeyUpResume       = 0x14034D796ULL; // mov r8, [rbp-0x48]
+
+// Win32RawMouse::wndProc (.pdata 0x14034D91E..0x14034E276):
+// Contiguous 5-button up/down block (0x14034DA8D..0x14034DB0A) uses the same `mov [rsi+0x10C+i], 4` bug.
+constexpr uintptr_t kAddrRawMouseWndProcStart   = 0x14034D91EULL;
+constexpr uintptr_t kAddrRawMouseWndProcEnd     = 0x14034E276ULL;
+constexpr uintptr_t kAddrRawMouseButtonsSite    = 0x14034DA8DULL; // movzx eax, byte [rbp-0x15]
+constexpr uintptr_t kAddrRawMouseButtonsResume  = 0x14034DB0AULL; // mov ecx, 0x400 (wheel test; expects ax = usButtonFlags)
+
+// XInputPad::read (chained .pdata entry chunk 0x14034A510..0x14034A571):
+// Divides 1.0f / dt without guarding dt > 0, turning dt == 0 into NaN -> sticks clamped to -32768.
+constexpr uintptr_t kAddrXInputPadRead          = 0x14034A510ULL;
+constexpr uintptr_t kAddrXInputPadReadEnd       = 0x14034A571ULL;
+
 using CreateDXGIFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
 using CreateSwapChainFn = HRESULT(STDMETHODCALLTYPE*)(
     IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
@@ -161,9 +183,15 @@ ru::NoDestruct<SafetyHookInline> g_resizeBuffersHook{};
 ru::NoDestruct<SafetyHookInline> g_resizeTargetHook{};
 ru::NoDestruct<SafetyHookInline> g_applyWindowedMoveHook{};
 ru::NoDestruct<SafetyHookInline> g_rawKeyboardUpdateHook{};
+ru::NoDestruct<SafetyHookInline> g_xinputPadReadHook{};
 ru::NoDestruct<SafetyHookMid>    g_postEnterFsMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_postMonitorSwitchFsMidHook{};
+ru::NoDestruct<SafetyHookMid>    g_rawKbKeyUpPauseMidHook{};
+ru::NoDestruct<SafetyHookMid>    g_rawKbKeyUpMidHook{};
+ru::NoDestruct<SafetyHookMid>    g_rawMouseButtonsMidHook{};
 bool g_postEnterFsHooked = false;
+bool g_rawInputTapHooksInstalled = false;
+bool g_xinputPadReadHooked = false;
 
 bool InstallInlineHookStartDisabled(
     void* target,
@@ -344,6 +372,17 @@ void __fastcall Hooked_RawKeyboardUpdate(void* self, float dt, uint8_t skipFlag)
         return;
     }
 
+    bool promotedFastTap = false;
+    for (size_t i = 0; i < 256u; ++i) {
+        // Key pressed and released inside one sample interval (wentDown | wentUp, held == 0).
+        // Promote bit 0 (isDown) on this single latched snapshot so gameplay concepts (which poll
+        // isDown via InputConcept::getLevel) observe sub-33 ms taps; pending[i] is already 0.
+        if ((frameKeys[i] & 0x07u) == 0x06u) {
+            frameKeys[i] |= 0x01u;
+            promotedFastTap = true;
+        }
+    }
+
     uint8_t rawSnapshot[256]{};
     uint8_t mutableGameKeys[256]{};
     bool anyKeyActivity = false;
@@ -392,7 +431,7 @@ void __fastcall Hooked_RawKeyboardUpdate(void* self, float dt, uint8_t skipFlag)
                 }
             }
             ReleaseSRWLockExclusive(&g_kbStateLock);
-            if (modified) {
+            if (modified || promotedFastTap) {
                 WriteRawKeyboardFrameSeh(self, frameKeys);
             }
         }
@@ -401,6 +440,71 @@ void __fastcall Hooked_RawKeyboardUpdate(void* self, float dt, uint8_t skipFlag)
         AcquireSRWLockExclusive(&g_kbStateLock);
         std::memset(g_maskedRawKeys, 0, sizeof(g_maskedRawKeys));
         ReleaseSRWLockExclusive(&g_kbStateLock);
+        if (promotedFastTap) {
+            WriteRawKeyboardFrameSeh(self, frameKeys);
+        }
+    }
+}
+
+void PreserveWentDownOnRelease(uintptr_t byteAddr) noexcept {
+    uint8_t cur = 0u;
+    if (ru::seh::SafeReadU8(byteAddr, cur)) {
+        (void)ru::seh::SafeWriteU8(byteAddr, static_cast<uint8_t>((cur & 0x02u) | 0x04u));
+    }
+}
+
+void OnRawKbKeyUpPauseMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    PreserveWentDownOnRelease(ctx.rbx + 0x26DULL);
+    ctx.rip = kAddrRawKbKeyUpPauseResume;
+}
+
+void OnRawKbKeyUpMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    if (ctx.rdx < 256ULL) {
+        PreserveWentDownOnRelease(ctx.rbx + ctx.rdx + 0x1A8ULL);
+    }
+    ctx.rip = kAddrRawKbKeyUpResume;
+}
+
+void OnRawMouseButtonsMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    uint8_t lo = 0u;
+    uint8_t hi = 0u;
+    if (!ru::seh::SafeReadU8(ctx.rbp - 0x15ULL, lo) ||
+        !ru::seh::SafeReadU8(ctx.rbp - 0x14ULL, hi)) {
+        return;
+    }
+    const uint16_t flags = static_cast<uint16_t>(lo | (static_cast<uint16_t>(hi) << 8u));
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        const uint16_t downMask = static_cast<uint16_t>(1u << (i * 2u));
+        const uint16_t upMask   = static_cast<uint16_t>(1u << (i * 2u + 1u));
+        if ((flags & (downMask | upMask)) == 0u) {
+            continue;
+        }
+        const uintptr_t btnAddr = ctx.rsi + 0x10CULL + i;
+        uint8_t cur = 0u;
+        if (ru::seh::SafeReadU8(btnAddr, cur)) {
+            if ((flags & downMask) != 0u) {
+                cur = static_cast<uint8_t>(cur | 0x03u);
+            }
+            if ((flags & upMask) != 0u) {
+                cur = static_cast<uint8_t>((cur & 0x02u) | 0x04u);
+            }
+            (void)ru::seh::SafeWriteU8(btnAddr, cur);
+        }
+    }
+    ctx.rax = flags;
+    ctx.rip = kAddrRawMouseButtonsResume;
+}
+
+void __fastcall Hooked_XInputPadRead(void* self, float dt, uint8_t pollOnly) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    if (!std::isfinite(dt) || dt < 1e-4f) {
+        dt = 1.0f / 30.0f;
+    }
+    if (*g_xinputPadReadHook) {
+        g_xinputPadReadHook->call<void>(self, dt, pollOnly);
     }
 }
 
@@ -2125,6 +2229,99 @@ void InstallDisplayAndInputHooks() {
                           static_cast<unsigned long long>(kAddrRawKeyboardUpdate));
         }
     }
+
+    // Preserve bit 1 (wentDown) on key-up and mouse button-up inside Win32RawKeyboard::wndProc
+    // (0x14034D74D, 0x14034D78E) and Win32RawMouse::wndProc (0x14034DA8D..0x14034DB0A) so fast
+    // taps shorter than one 33.3 ms sample window are not dropped.
+    if (!g_rawInputTapHooksInstalled && ru::mem::IsMainExecutableRivalsX64()) {
+        static constexpr uint8_t kSigRawKbKeyUpPause[9] = {
+            0xC6, 0x83, 0x6D, 0x02, 0x00, 0x00, 0x04, 0xEB, 0x40,
+        };
+        static constexpr uint8_t kSigRawKbKeyUp[8] = {
+            0xC6, 0x84, 0x1A, 0xA8, 0x01, 0x00, 0x00, 0x04,
+        };
+        static constexpr uint8_t kSigRawMouseButtons[10] = {
+            0x0F, 0xB6, 0x45, 0xEB, 0xA8, 0x01, 0x74, 0x07, 0x80, 0x8E,
+        };
+        static constexpr uint8_t kSigRawMouseResume[5] = {
+            0xB9, 0x00, 0x04, 0x00, 0x00,
+        };
+
+        const bool kbPdataOk = ru::hooks::VerifyFunctionPdata(
+            kAddrRawKbWndProcStart, kAddrRawKbWndProcEnd, "Win32RawKeyboard::wndProc", true);
+        const bool mousePdataOk = ru::hooks::VerifyFunctionPdata(
+            kAddrRawMouseWndProcStart, kAddrRawMouseWndProcEnd, "Win32RawMouse::wndProc", true);
+        const bool mouseResumeOk =
+            ru::mem::IsMemoryReadable(kAddrRawMouseButtonsResume, sizeof(kSigRawMouseResume)) &&
+            std::memcmp(
+                reinterpret_cast<const void*>(kAddrRawMouseButtonsResume),
+                kSigRawMouseResume,
+                sizeof(kSigRawMouseResume)) == 0;
+
+        if (kbPdataOk && mousePdataOk && mouseResumeOk) {
+            ru::hooks::HookTransaction tx;
+            tx.SetDrainCounter(&g_activeDxgiCalls, 200);
+            if (tx.AddMidVerified(
+                    g_rawKbKeyUpPauseMidHook,
+                    kAddrRawKbKeyUpPauseSite,
+                    kSigRawKbKeyUpPause,
+                    sizeof(kSigRawKbKeyUpPause),
+                    &OnRawKbKeyUpPauseMid,
+                    "Win32RawKeyboard::wndProc Pause key-up") &&
+                tx.AddMidVerified(
+                    g_rawKbKeyUpMidHook,
+                    kAddrRawKbKeyUpSite,
+                    kSigRawKbKeyUp,
+                    sizeof(kSigRawKbKeyUp),
+                    &OnRawKbKeyUpMid,
+                    "Win32RawKeyboard::wndProc DIK key-up") &&
+                tx.AddMidVerified(
+                    g_rawMouseButtonsMidHook,
+                    kAddrRawMouseButtonsSite,
+                    kSigRawMouseButtons,
+                    sizeof(kSigRawMouseButtons),
+                    &OnRawMouseButtonsMid,
+                    "Win32RawMouse::wndProc button-up")) {
+                tx.Commit();
+                g_rawInputTapHooksInstalled = true;
+                ru::log::Info("Input: Installed raw keyboard/mouse fast-tap preservation hooks.");
+            } else {
+                tx.Rollback();
+                ru::log::Warn("Input: Failed to install raw keyboard/mouse fast-tap preservation hooks.");
+            }
+        } else {
+            ru::log::Warn("Input: .pdata or signature mismatch for raw keyboard/mouse tap hooks; skipping.");
+        }
+    }
+
+    // Guard XInputPad::read (0x14034A510) against dt <= 0 before 1.0f / dt so zero-dt calls
+    // never produce NaN and slam stick axes to -32768 / triggers to 0.
+    if (!g_xinputPadReadHooked && ru::mem::IsMainExecutableRivalsX64()) {
+        static constexpr uint8_t kSigXInputPadRead[16] = {
+            0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83,
+            0xEC, 0x60, 0x0F, 0x29, 0x7C, 0x24, 0x40, 0x48,
+        };
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeDxgiCalls, 200);
+        if (tx.AddInlineVerified(
+                g_xinputPadReadHook,
+                kAddrXInputPadRead,
+                kAddrXInputPadReadEnd,
+                kSigXInputPadRead,
+                sizeof(kSigXInputPadRead),
+                reinterpret_cast<void*>(&Hooked_XInputPadRead),
+                "XInputPad::read",
+                true)) {
+            tx.Commit();
+            g_xinputPadReadHooked = true;
+            ru::log::Info("Input: Hooked XInputPad::read at 0x%llX (zero-dt NaN guard).",
+                          static_cast<unsigned long long>(kAddrXInputPadRead));
+        } else {
+            tx.Rollback();
+            ru::log::Warn("Input: Failed to hook XInputPad::read at 0x%llX.",
+                          static_cast<unsigned long long>(kAddrXInputPadRead));
+        }
+    }
 }
 
 void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
@@ -2352,17 +2549,24 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
         &g_resizeTargetHook,
         &g_applyWindowedMoveHook,
         &g_rawKeyboardUpdateHook,
+        &g_xinputPadReadHook,
+    };
+    ru::NoDestruct<SafetyHookMid>* const kMidHooks[] = {
+        &g_postEnterFsMidHook,
+        &g_postMonitorSwitchFsMidHook,
+        &g_rawKbKeyUpPauseMidHook,
+        &g_rawKbKeyUpMidHook,
+        &g_rawMouseButtonsMidHook,
     };
     for (auto* hook : kHooks) {
         if (hook && **hook) {
             (*hook)->disable();
         }
     }
-    if (*g_postEnterFsMidHook) {
-        g_postEnterFsMidHook->disable();
-    }
-    if (*g_postMonitorSwitchFsMidHook) {
-        g_postMonitorSwitchFsMidHook->disable();
+    for (auto* hook : kMidHooks) {
+        if (hook && **hook) {
+            (*hook)->disable();
+        }
     }
 
     if (ru::hooks::DrainActiveCalls(g_activeDxgiCalls, 200)) {
@@ -2371,11 +2575,10 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
                 (*hook)->reset();
             }
         }
-        if (*g_postEnterFsMidHook) {
-            g_postEnterFsMidHook->reset();
-        }
-        if (*g_postMonitorSwitchFsMidHook) {
-            g_postMonitorSwitchFsMidHook->reset();
+        for (auto* hook : kMidHooks) {
+            if (hook && **hook) {
+                (*hook)->reset();
+            }
         }
     }
     {
@@ -2385,6 +2588,8 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
         g_windowedMoveHooked = false;
         g_rawKeyboardUpdateHooked = false;
         g_postEnterFsHooked = false;
+        g_rawInputTapHooksInstalled = false;
+        g_xinputPadReadHooked = false;
     }
     g_primarySwapChain.store(nullptr, std::memory_order_release);
     g_swapChainFlipModel.store(false, std::memory_order_release);
