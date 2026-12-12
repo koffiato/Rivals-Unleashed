@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "photomode/PhotoModeEffects.h"
+
 #include <cstdint>
 
 namespace ru::photomode {
@@ -63,10 +65,10 @@ struct PhotoModeUiViewModel {
     int   activePrimeIndex    = 4;     // 0..10: 14, 18, 24, 28, 35, 50, 55, 85, 105, 135, 200 mm
     float focalLengthMm       = 35.0f;
     float rollDegrees         = 0.0f;
-    bool  dofEnabled          = true;  // Physical camera DoF is always active (f/1.4 .. f/22)
-    float fStop               = 5.6f;  // Active aperture f-number (default f/5.6)
-    bool  autoFocus           = true;
-    float focusDistanceMeters = 4.2f;
+    bool               dofEnabled          = true;  // Physical camera DoF is always active (f/1.4 .. f/22)
+    float              fStop               = 5.6f;  // Active aperture f-number (default f/5.6)
+    PhotoModeFocusMode focusMode           = PhotoModeFocusMode::Auto;
+    float              focusDistanceMeters = 4.2f;
     float exposureEv          = 0.0f;
 
     // Layer 3: 3-Tab Effects Drawer

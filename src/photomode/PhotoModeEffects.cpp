@@ -1193,6 +1193,15 @@ const char* GetFStopLabel(int fStopIndex) noexcept {
     return kLabels[static_cast<size_t>(idx)];
 }
 
+const char* GetFocusModeLabel(PhotoModeFocusMode mode) noexcept {
+    switch (mode) {
+        case PhotoModeFocusMode::Car:    return "Car";
+        case PhotoModeFocusMode::Manual: return "Manual";
+        case PhotoModeFocusMode::Auto:
+        default:                         return "Auto";
+    }
+}
+
 float GetExposureEvFromIndex(int evIndex) noexcept {
     const int idx = (std::clamp)(evIndex, 0, kExposureEvStepCount - 1);
     return static_cast<float>(idx - kDefaultExposureEvIndex) / 3.0f;
@@ -1455,9 +1464,11 @@ void ApplyPhotoModeEffects(
     g_activeLutStrength.store(clampedStrength, std::memory_order_release);
     g_suppressRadialMotionBlur.store(state.hideGameplayFx, std::memory_order_release);
 
-    const float focusDist = state.autoFocus
-        ? fb::SanitizeFinite(autoFocusDistM, 5.0f)
-        : fb::SanitizeFinite(state.manualFocusDist, 5.0f);
+    const bool  isAutoFocus   = (state.focusMode == PhotoModeFocusMode::Auto);
+    const bool  isManualFocus = (state.focusMode == PhotoModeFocusMode::Manual);
+    const float focusDist     = isManualFocus
+        ? fb::SanitizeFinite(state.manualFocusDist, 5.0f)
+        : fb::SanitizeFinite(autoFocusDistM, 5.0f);
 
     // Always-on physical Bokeh DoF (7-blade Near+Far DiaphragmDof when installed,
     // lossless 3-layer SpriteDof fallback).
@@ -1473,6 +1484,7 @@ void ApplyPhotoModeEffects(
     if (useDiaphragmDof) {
         ru::display::DiaphragmDofPhotoParams dofParams{};
         dofParams.active        = true;
+        dofParams.useAutoFocus  = isAutoFocus;
         dofParams.focalLengthMm = fMm;
         dofParams.fStop         = N;
         dofParams.focusDistM    = S;

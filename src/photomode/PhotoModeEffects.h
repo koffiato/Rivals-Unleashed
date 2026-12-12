@@ -11,6 +11,13 @@ inline constexpr int kDefaultFStopIndex = 4; // f/5.6
 inline constexpr int kExposureEvStepCount    = 19; // -3.0 EV .. +3.0 EV in exact 1/3 EV stops (k = -9..+9)
 inline constexpr int kDefaultExposureEvIndex = 9;  // 0.0 EV (scene auto-exposure untouched)
 
+enum class PhotoModeFocusMode : int {
+    Auto   = 0, // Live GPU car-bounded AF (default; tracks camera-facing car surface or center subject)
+    Car    = 1, // Fixed lock onto player car distance
+    Manual = 2, // Manual focus distance slider + L3 crosshair spot-focus
+    Count  = 3,
+};
+
 // Complete 100% native Frostbite 3 Photo Mode post-processing state (Tabs 1, 2, 3).
 // NOTE: Lens Distortion is intentionally omitted (verified zero native fullscreen distortion shader in NFS14.exe).
 struct PhotoModeEffectsState {
@@ -19,9 +26,9 @@ struct PhotoModeEffectsState {
     float lutStrength = 1.0f;  // 0.0f..1.0f native ColorGradingUpdater blend weight
 
     // Tab 2: CAMERA EFFECTS (100% native Frostbite 3 pipelines)
-    int   fStopIndex          = kDefaultFStopIndex; // 0..8 = f/1.4, f/2.0, f/2.8, f/4.0, f/5.6, f/8.0, f/11, f/16, f/22 (always-on Bokeh DoF)
-    bool  autoFocus           = true;               // true = use autoFocusDistM, false = use manualFocusDist
-    float manualFocusDist     = 6.0f;               // 0.5f..500.0f meters
+    int                fStopIndex          = kDefaultFStopIndex;      // 0..8 = f/1.4..f/22 (always-on Bokeh DoF)
+    PhotoModeFocusMode focusMode           = PhotoModeFocusMode::Auto; // 0 = Auto (GPU AF), 1 = Car, 2 = Manual
+    float              manualFocusDist     = 6.0f;                    // 0.5f..500.0f meters
     float vignette            = 0.0f;               // 0.0f..1.0f (ForceVignette* with BlurEnable=0 to kill edge-blur)
     float filmGrain           = 0.0f;               // 0.0f..1.0f (GPPS FilmGrain with VE FilmGrain.Enable=0)
     float chromaticAberration = 0.0f;               // 0.0f..1.0f (native full-res Chromostereopsis radial RGB CA in Combine)
@@ -47,6 +54,9 @@ float GetFStopValue(int fStopIndex) noexcept;
 
 // Clamps fStopIndex to [0, kFStopCount - 1] and returns human-readable aperture label ("f/1.4" .. "f/22").
 const char* GetFStopLabel(int fStopIndex) noexcept;
+
+// Returns human-readable Focus Mode label ("Auto", "Car", "Manual").
+const char* GetFocusModeLabel(PhotoModeFocusMode mode) noexcept;
 
 // Clamps evIndex to [0, kExposureEvStepCount - 1] and returns exact 1/3 EV stop value ((evIndex - 9) / 3.0f).
 float GetExposureEvFromIndex(int evIndex) noexcept;

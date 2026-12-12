@@ -756,6 +756,19 @@ bool IsCaptureCurrentlyBusy() noexcept {
     return IsCaptureBusy();
 }
 
+float ResolveLiveFocusDistanceMeters(const CameraTelemetry& camTel) noexcept {
+    if (g_effectsState.focusMode == PhotoModeFocusMode::Manual) {
+        return g_effectsState.manualFocusDist;
+    }
+    if (g_effectsState.focusMode == PhotoModeFocusMode::Auto) {
+        const float liveAf = ru::display::GetActiveDofFocusMeters();
+        if (std::isfinite(liveAf) && liveAf >= 0.25f && liveAf <= 500.0f) {
+            return liveAf;
+        }
+    }
+    return camTel.autoFocusDistance;
+}
+
 void DispatchCaptureRequest(bool isQuickSnapshot, float gameplayFovDeg = 0.0f) noexcept {
     if (IsCaptureCurrentlyBusy()) {
         return;
@@ -780,9 +793,7 @@ void DispatchCaptureRequest(bool isQuickSnapshot, float gameplayFovDeg = 0.0f) n
         req.exif.focalLengthMm       = camTel.focalLengthMm;
         req.exif.fStop               = GetFStopValue(g_effectsState.fStopIndex);
         req.exif.exposureEvThirds    = evIdx - kDefaultExposureEvIndex;
-        req.exif.focusDistanceMeters = g_effectsState.autoFocus
-                                           ? camTel.autoFocusDistance
-                                           : g_effectsState.manualFocusDist;
+        req.exif.focusDistanceMeters = ResolveLiveFocusDistanceMeters(camTel);
     } else {
         float liveFov = gameplayFovDeg;
         if (!std::isfinite(liveFov) || liveFov < 1.0f || liveFov > 150.0f) {
@@ -1124,15 +1135,19 @@ void HandleDrawerRowInteraction(
                 case 2: // Aperture f-Stop (f/1.4..f/22, always-on physical Bokeh DoF, strictly clamped 0..8)
                     (void)StepClampedIndex(g_effectsState.fStopIndex, 0, kFStopCount - 1, discreteDir);
                     break;
-                case 3: // Focus Mode (0 = Manual, 1 = Auto (Car), strictly clamped)
-                    if (StepClampedBool(g_effectsState.autoFocus, discreteDir)) {
-                        if (!g_effectsState.autoFocus) {
-                            g_effectsState.manualFocusDist = fb::clamp(g_camera->GetAutoFocusDistance(), 0.5f, 500.0f);
+                case 3: { // Focus Mode (0 = Auto, 1 = Car, 2 = Manual, strictly clamped)
+                    const float prevFocusDist = ResolveLiveFocusDistanceMeters(g_camera->GetTelemetry());
+                    int modeIdx = static_cast<int>(g_effectsState.focusMode);
+                    if (StepClampedIndex(modeIdx, 0, static_cast<int>(PhotoModeFocusMode::Count) - 1, discreteDir)) {
+                        g_effectsState.focusMode = static_cast<PhotoModeFocusMode>(modeIdx);
+                        if (g_effectsState.focusMode == PhotoModeFocusMode::Manual) {
+                            g_effectsState.manualFocusDist = fb::clamp(prevFocusDist, 0.5f, 500.0f);
                         }
                     }
                     break;
+                }
                 case 4: // Manual Focus Distance (0.5m..500m, photographic focus ring steps)
-                    if (!g_effectsState.autoFocus && discreteDir != 0) {
+                    if (g_effectsState.focusMode == PhotoModeFocusMode::Manual && discreteDir != 0) {
                         const float nextDist = StepManualFocusDistance(g_effectsState.manualFocusDist, discreteDir);
                         if (std::fabs(nextDist - g_effectsState.manualFocusDist) > 1e-6f) {
                             g_effectsState.manualFocusDist = nextDist;
@@ -1367,8 +1382,8 @@ void BuildPhotoModeUiViewModel(
     vm.rollDegrees         = cam.rollDegrees;
     vm.dofEnabled          = true; // Always-on physical camera DoF (f/1.4..f/22)
     vm.fStop               = GetFStopValue(g_effectsState.fStopIndex);
-    vm.autoFocus           = g_effectsState.autoFocus;
-    vm.focusDistanceMeters = g_effectsState.autoFocus ? cam.autoFocusDistance : g_effectsState.manualFocusDist;
+    vm.focusMode           = g_effectsState.focusMode;
+    vm.focusDistanceMeters = ResolveLiveFocusDistanceMeters(cam);
     vm.exposureEv          = GetExposureEvFromIndex(evIdx);
 
     vm.activeTab = g_activeTab;
@@ -1431,10 +1446,13 @@ void BuildPhotoModeUiViewModel(
             const int fStopIdx = fb::clamp(g_effectsState.fStopIndex, 0, kFStopCount - 1);
             pushSelector("ID_RU_PHOTO_MODE_APERTURE", GetFStopLabel(fStopIdx), true,
                          fStopIdx > 0, fStopIdx < kFStopCount - 1);
-            pushSelector("ID_RU_PHOTO_MODE_FOCUS_MODE", g_effectsState.autoFocus ? "Auto (Car)" : "Manual", true,
-                         g_effectsState.autoFocus, !g_effectsState.autoFocus);
+            const int focusModeIdx = fb::clamp(
+                static_cast<int>(g_effectsState.focusMode), 0, static_cast<int>(PhotoModeFocusMode::Count) - 1);
+            pushSelector("ID_RU_PHOTO_MODE_FOCUS_MODE", GetFocusModeLabel(g_effectsState.focusMode), true,
+                         focusModeIdx > 0, focusModeIdx < static_cast<int>(PhotoModeFocusMode::Count) - 1);
 
-            const float focusDist = g_effectsState.autoFocus ? cam.autoFocusDistance : g_effectsState.manualFocusDist;
+            const bool  isManualFocus = (g_effectsState.focusMode == PhotoModeFocusMode::Manual);
+            const float focusDist     = vm.focusDistanceMeters;
             const float logNorm = (std::log(fb::clamp(focusDist, 0.5f, 500.0f)) - std::log(0.5f)) /
                                   (std::log(500.0f) - std::log(0.5f));
             if (focusDist < 5.0f - 1e-4f) {
@@ -1444,7 +1462,7 @@ void BuildPhotoModeUiViewModel(
             } else {
                 std::snprintf(val, sizeof(val), "%.0fm", focusDist);
             }
-            pushSlider("ID_RU_PHOTO_MODE_FOCUS_DIST", logNorm, val, false, !g_effectsState.autoFocus);
+            pushSlider("ID_RU_PHOTO_MODE_FOCUS_DIST", logNorm, val, false, isManualFocus);
 
             std::snprintf(val, sizeof(val), "%d%%", static_cast<int>(std::lround(g_effectsState.vignette * 100.0f)));
             pushSlider("ID_RU_PHOTO_MODE_VIGNETTE", g_effectsState.vignette, val);
@@ -2386,8 +2404,8 @@ bool OnCameraPostFrameUpdate(
             }
 
             // L3 one-shot Manual Focus crosshair spot-meter: strictly active ONLY when the user manually
-            // switched Focus Mode to Manual (never auto-switches out of Auto Focus!).
-            if (l3FocusPressed && !g_effectsState.autoFocus) {
+            // switched Focus Mode to Manual (never auto-switches out of Auto or Car focus!).
+            if (l3FocusPressed && g_effectsState.focusMode == PhotoModeFocusMode::Manual) {
                 const float spotDepthM = ru::display::GetCenterCrosshairDepthMeters();
                 const float focusTargetM = (std::isfinite(spotDepthM) && spotDepthM > 0.0f)
                                                ? spotDepthM
