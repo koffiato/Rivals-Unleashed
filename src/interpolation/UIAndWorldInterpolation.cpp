@@ -137,6 +137,7 @@ struct alignas(16) ScreenEffectInterpState {
     fb::Vec3 currentVehicleVel{};
     fb::Vec3 prevVehicleAccel{};
     fb::Vec3 currentVehicleAccel{};
+    float smoothedAngVelZ = 0.0f;
     bool simInitialized = false;
     bool rotInitialized = false;
 };
@@ -305,22 +306,29 @@ void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
             m_rotationZ = rotationZ;
             m_prevRotationZ = rotationZ;
             m_prevDeltaTime = (info.deltaTime > 1e-5f) ? info.deltaTime : (1.0f / 30.0f);
+            st->smoothedAngVelZ = 0.0f;
             m_cameraAngularVelocityZ = 0.0f;
             st->rotInitialized = true;
         } else {
-            // Wrap heading delta into [-pi, pi] to prevent +/-180 deg discontinuity spikes,
-            // and guard denominator against zero/negative dt to prevent NaN propagation.
+            // Wrap per-frame heading delta into [-pi, pi] to prevent +/-180 deg discontinuity spikes,
+            // and exponentially smooth over a constant 1/30 s time horizon (~66.7 ms settle, matching
+            // vanilla 30 FPS 2-frame differentiation without amplifying angular jitter at 60-240 FPS).
             constexpr float kTwoPi = 6.283185307179586f;
-            const float deltaRot = std::remainder(rotationZ - m_prevRotationZ, kTwoPi);
-            const float dtSum = info.deltaTime + m_prevDeltaTime;
-            const float cameraAngVelZ = (dtSum > 1e-5f) ? (deltaRot / dtSum) : 0.0f;
-
-            m_cameraAngularVelocityZ = std::isfinite(cameraAngVelZ) ? cameraAngVelZ : 0.0f;
-            m_prevRotationZ = m_rotationZ;
-            m_rotationZ = rotationZ;
-            if (info.deltaTime > 0.0f) {
-                m_prevDeltaTime = info.deltaTime;
+            const float dt = (std::isfinite(info.deltaTime) && info.deltaTime > 1e-5f)
+                                 ? info.deltaTime
+                                 : 0.0f;
+            if (dt > 0.0f) {
+                const float deltaRot   = std::remainder(rotationZ - m_rotationZ, kTwoPi);
+                const float instAngVel = deltaRot / dt;
+                const float alpha      = 1.0f - std::exp(-dt * 30.0f);
+                const float prevSmoothed = std::isfinite(st->smoothedAngVelZ) ? st->smoothedAngVelZ : 0.0f;
+                const float smoothed     = prevSmoothed + (instAngVel - prevSmoothed) * alpha;
+                st->smoothedAngVelZ      = std::isfinite(smoothed) ? smoothed : 0.0f;
+                m_cameraAngularVelocityZ = st->smoothedAngVelZ;
+                m_prevDeltaTime          = dt;
             }
+            m_prevRotationZ = m_rotationZ;
+            m_rotationZ     = rotationZ;
         }
     }
 }
@@ -812,10 +820,10 @@ bool AddVerifiedVtablePatch(
 
 void ApplyUIAndWorldInterpolation() {
     // Procedural world mesh animations (wind/foliage/props) belong to world rendering.
-    // RigidMeshProcAnim::update (0x1406AEC38..0x1406AFF07), CompositeMeshEntity cull
-    // (0x14068AAA0 / .pdata 0x14068AACA..0x14068BDD9), and StaticModelProxy::cullCallback
-    // (0x140299BA0..0x14029BA11) each have two wind-phase accumulation paths (Undulation vs
-    // Simple/Wind/Wiggle), plus the standalone helper sub_14029C3B0.
+    // RigidMeshProxy::cullCallback (0x1406AEBC0 / chunk 0x1406AEC38..0x1406AFF07),
+    // CompositeMeshProxy::cullCallback (0x14068AAA0 / chunk 0x14068AACA..0x14068BDD9), and
+    // StaticModelProxy::cullCallback (0x140299BA0..0x14029BA11) each have two wind-phase
+    // accumulation paths (Undulation vs Simple/Wind/Wiggle), plus WindSway::accumulatePhaseUnscaled (0x14029C3B0).
     static constexpr uint8_t kSigRigidMeshPhaseAccum[12] = {
         0xF3, 0x0F, 0x58, 0x96, 0x8C, 0x00, 0x00, 0x00, // addss xmm2, dword ptr [rsi + 0x8c]
         0xF3, 0x0F, 0x59, 0xC0,                         // mulss xmm0, xmm0
@@ -1180,7 +1188,7 @@ void ApplyUIAndWorldInterpolation() {
     //       for both spawned ClientDynamicModelEntity (*_banger) and ClientDebrisCluster pieces.
     //    b) sub_1401D0240 @ 0x1401D02E2: raise Havok debris activation budget from [2, 6] to [8, 16]/frame.
     //    c) DebrisManager::update (0x1401D1FD0) @ 0x1401D2041: poll Havok VFI transforms (0x1401D2780)
-    //       BEFORE pushing to WorldRenderObjectManager (0x1401CFF90) to remove 1-frame stale render lag,
+    //       BEFORE pushing to MeshStreamingManager::setInstanceTransform (0x1401CFF90 -> 0x1405DB180) to remove 1-frame stale render lag,
     //       and drain [DebrisSystem+0x100]->vt[2] (0x14055C770, hard-capped at 3/call) up to 4x/frame
     //       while head (+0x30) != tail (+0x50) so up to 12 shards enter Havok per frame.
     {
@@ -1297,7 +1305,7 @@ void ApplyUIAndWorldInterpolation() {
                     auto pollVfi  = reinterpret_cast<DebrisStepFn>(0x1401D2780ULL);
                     auto pushPool = reinterpret_cast<DebrisStepFn>(0x1401CFF90ULL);
 
-                    // Poll current-frame Havok VFI transforms before pushing them to WorldRenderObjectManager.
+                    // Poll current-frame Havok VFI transforms before pushing them to MeshStreamingManager::setInstanceTransform.
                     pollVfi(mgr, dt);
                     pushPool(mgr, dt);
 

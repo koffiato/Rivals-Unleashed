@@ -16,6 +16,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 #include "frostbite/Types.h"
 #include "interpolation/VehicleInterpolation.h"
 #include "safetyhook.hpp"
@@ -27,7 +28,6 @@ namespace {
 constexpr uintptr_t kFnReturnFalse                  = 0x14030A0B0ULL;
 constexpr uintptr_t kFnReturnTrue                   = 0x140759840ULL;
 constexpr uintptr_t kFnNoopStub                     = 0x140169F90ULL;
-constexpr uintptr_t kFnFxOnPostPhysicsUpdateSync    = 0x14086D060ULL;
 constexpr uintptr_t kFnWheelComputeContactPosition  = 0x140577330ULL;
 
 constexpr uint8_t   kExpectedContactCall[8]         = {0xE8, 0x3F, 0xDE, 0xFF, 0xFF, 0x0F, 0x28, 0x00};
@@ -51,6 +51,7 @@ constexpr uint8_t   kSigRibbonSimulateNormTime[12]  = {
     0x0F, 0x29, 0x4D, 0x00, 0x0F, 0x29, 0x85, 0x40, 0x01, 0x00, 0x00, 0x41,
 };
 
+// Body chunks of EmitterQuadRenderer::buildVerticesPerPixel (0x1401EA2D0) & buildVerticesPerVertex (0x1401EEE50)
 constexpr uintptr_t kAddrRibbonBuilder1FnBegin      = 0x1401EA399ULL;
 constexpr uintptr_t kAddrRibbonBuilder1FnEnd        = 0x1401EED31ULL;
 constexpr uintptr_t kAddrRibbonBuilder1NormTime     = 0x1401EAF9DULL;
@@ -68,6 +69,7 @@ constexpr uint8_t   kSigRibbonBuilder2NormTime[12]  = {
 constexpr uint32_t  kEmittableTypeRibbon            = 0x12Cu;
 constexpr float     kReferenceTick30Hz              = 1.0f / 30.0f;
 
+// ClientFxComponentProxy::updateTurboAndAccessoryEffects (rcx = ClientFxComponentProxy*, rbx = [rcx+0xB8] ClientFxComponent*)
 constexpr uintptr_t kAddrTurboAccessoryFlagFnBegin  = 0x140872010ULL;
 constexpr uintptr_t kAddrTurboAccessoryFlagFnEnd    = 0x140872630ULL;
 constexpr uintptr_t kAddrTurboAccessoryFlagCheck    = 0x14087236CULL;
@@ -314,7 +316,134 @@ void ApplyRaceLightPatches() {
     g_raceLightVtablePatched.store(true, std::memory_order_release);
 }
 
+// Targeted ClientFxComponent::onFrameInterpolationUpdate replacement:
+// Refreshes m_bodyTransform (+0x5C0), active steady-state ClientFxComponentProxy transforms (0x140870AF0),
+// and wheel-surface emitter anchor transforms (0x140872B20) at render FPS WITHOUT double-stepping
+// ClientFxComponent::updateStates (+0x600 at 2.0x), running per-frame EntityIterator weather queries,
+// or clearing one-shot event trigger flags (+0x617..+0x619) / PrevActive latches (+0x60F..+0x616).
+bool CopyFxBodyTransformAndCheckFarSeh(void* self, void*& outVehicleEntity, bool& outTooFar, bool& outCanUpdateProxies) noexcept {
+    outVehicleEntity    = nullptr;
+    outTooFar           = true;
+    outCanUpdateProxies = false;
+    const auto selfAddr = reinterpret_cast<uintptr_t>(self);
+    if (!ru::seh::IsPlausibleUserPtr(selfAddr)) {
+        return false;
+    }
+    __try {
+        const uintptr_t raceVehComp = *reinterpret_cast<const uintptr_t*>(selfAddr + 0x198ULL);
+        if (!ru::seh::IsPlausibleUserPtr(raceVehComp)) {
+            return false;
+        }
+        const uintptr_t spatialBuf = *reinterpret_cast<const uintptr_t*>(raceVehComp + 0x08ULL);
+        if (!ru::seh::IsPlausibleUserPtr(spatialBuf)) {
+            return false;
+        }
+        const uint8_t compIdx = *reinterpret_cast<const uint8_t*>(raceVehComp + 0x18ULL);
+        const uint8_t c9      = *reinterpret_cast<const uint8_t*>(spatialBuf + 9ULL);
+        const uint8_t c10     = *reinterpret_cast<const uint8_t*>(spatialBuf + 10ULL);
+        const uint32_t packed = *reinterpret_cast<const uint32_t*>(spatialBuf + 0x14ULL + static_cast<size_t>(compIdx) * 0x10ULL) >> 18U;
+        const size_t vecIdx   = (static_cast<int8_t>(packed & 0xFFU) == -1)
+            ? (static_cast<size_t>(c10) * 4U + 1U + static_cast<size_t>(c9))
+            : (static_cast<size_t>(c9) + 5U + (static_cast<size_t>(c10) + static_cast<size_t>(packed & 0xFFU)) * 4U);
+
+        const auto* srcMat = reinterpret_cast<const uint8_t*>(spatialBuf + vecIdx * 0x10ULL);
+        auto* dstMat       = reinterpret_cast<uint8_t*>(selfAddr + 0x5C0ULL);
+        std::memcpy(dstMat, srcMat, 64U);
+
+        if (*reinterpret_cast<const uint8_t*>(raceVehComp + 0x75CULL) != 0U) {
+            return false;
+        }
+
+        using GetOwnerEntityFn = void*(__fastcall*)(void*);
+        void* vehEnt = reinterpret_cast<GetOwnerEntityFn>(0x1403ADC00ULL)(reinterpret_cast<void*>(raceVehComp));
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(vehEnt))) {
+            return false;
+        }
+        outVehicleEntity = vehEnt;
+
+        // Match 0x14086D060's 150 m (22500.0 sq) distance cull against local player vehicle.
+        outTooFar = false;
+        const uintptr_t localVeh = *reinterpret_cast<const uintptr_t*>(0x141D89B58ULL);
+        if (ru::seh::IsPlausibleUserPtr(localVeh)) {
+            const uintptr_t localBuf = *reinterpret_cast<const uintptr_t*>(localVeh + 0x38ULL);
+            if (ru::seh::IsPlausibleUserPtr(localBuf)) {
+                const uint8_t l9  = *reinterpret_cast<const uint8_t*>(localBuf + 9ULL);
+                const uint8_t l10 = *reinterpret_cast<const uint8_t*>(localBuf + 10ULL);
+                const auto* lp    = reinterpret_cast<const float*>(
+                    localBuf + (static_cast<size_t>(l9) + (static_cast<size_t>(l10) + 1U) * 4U) * 0x10ULL);
+                const auto* bp    = reinterpret_cast<const float*>(selfAddr + 0x5F0ULL);
+                const float dx = lp[0] - bp[0];
+                const float dy = lp[1] - bp[1];
+                const float dz = lp[2] - bp[2];
+                if ((dx * dx + dy * dy + dz * dz) > 22500.0f) {
+                    outTooFar = true;
+                }
+            }
+        }
+
+        const uint8_t fxEnabled = *reinterpret_cast<const uint8_t*>(selfAddr + 0x190ULL);
+        const uintptr_t vehState = *reinterpret_cast<const uintptr_t*>(reinterpret_cast<uintptr_t>(vehEnt) + 0x3E8ULL);
+        if (fxEnabled != 0U && ru::seh::IsPlausibleUserPtr(vehState) &&
+            *reinterpret_cast<const int32_t*>(vehState + 0x120ULL) != 5) {
+            // Only refresh proxy transforms when all 8 active flags (+0x607..+0x60E) match their
+            // PrevActive latches (+0x60F..+0x616) so sim-tick transitions are left solely to slot 44.
+            uint64_t activeFlags = 0;
+            uint64_t prevFlags   = 0;
+            std::memcpy(&activeFlags, reinterpret_cast<const void*>(selfAddr + 0x607ULL), sizeof(uint64_t));
+            std::memcpy(&prevFlags,   reinterpret_cast<const void*>(selfAddr + 0x60FULL), sizeof(uint64_t));
+            outCanUpdateProxies = (activeFlags == prevFlags);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outVehicleEntity    = nullptr;
+        outTooFar           = true;
+        outCanUpdateProxies = false;
+        return false;
+    }
+}
+
+void __fastcall hkFxOnFrameInterpolationUpdate(void* self, const fb::EntityUpdateInfo& /*info*/) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleFxCalls);
+    void* vehicleEntity     = nullptr;
+    bool tooFar             = true;
+    bool canUpdateProxies   = false;
+    if (!CopyFxBodyTransformAndCheckFarSeh(self, vehicleEntity, tooFar, canUpdateProxies)) {
+        return;
+    }
+
+    if (canUpdateProxies) {
+        const auto selfAddr = reinterpret_cast<uintptr_t>(self);
+        uintptr_t beginPtr = 0;
+        uintptr_t endPtr   = 0;
+        if (ru::seh::SafeReadPtr(selfAddr + 0x38ULL, beginPtr) &&
+            ru::seh::SafeReadPtr(selfAddr + 0x40ULL, endPtr) &&
+            ru::seh::IsPlausibleUserPtr(beginPtr) &&
+            endPtr >= beginPtr && ((endPtr - beginPtr) & 0xFULL) == 0ULL &&
+            (endPtr - beginPtr) <= 64U * 16U) {
+            using ProxyUpdateFn = void(__fastcall*)(void*);
+            auto proxyUpdate = reinterpret_cast<ProxyUpdateFn>(0x140870AF0ULL);
+            for (uintptr_t it = beginPtr; it != endPtr; it += 16ULL) {
+                uintptr_t proxyPtr = 0;
+                if (ru::seh::SafeReadPtr(it, proxyPtr) && ru::seh::IsPlausibleUserPtr(proxyPtr)) {
+                    proxyUpdate(reinterpret_cast<void*>(proxyPtr));
+                }
+            }
+        }
+    }
+
+    if (!tooFar && vehicleEntity != nullptr) {
+        using UpdateWheelSurfaceFxFn = void(__fastcall*)(void*, void*);
+        reinterpret_cast<UpdateWheelSurfaceFxFn>(0x140872B20ULL)(self, vehicleEntity);
+    }
+}
+
 void ApplyFxComponentPatches() {
+    if (!ru::hooks::VerifyFunctionPdata(0x140870AF0ULL, 0x140871C11ULL, "WheelAndFx::FxProxyUpdate", true) ||
+        !ru::hooks::VerifyFunctionPdata(0x140872B20ULL, 0x140873429ULL, "WheelAndFx::FxWheelSurface", true)) {
+        ru::log::Warn("WheelAndFxInterpolation: ClientFxComponent helper .pdata mismatch; skipping FX VFI.");
+        return;
+    }
+
     const uintptr_t expectedFalse = kFnReturnFalse;
     const uintptr_t patchedTrue   = kFnReturnTrue;
     if (!ru::mem::PatchBytesVerified(
@@ -327,7 +456,7 @@ void ApplyFxComponentPatches() {
     }
 
     const uintptr_t expectedNoop = kFnNoopStub;
-    const uintptr_t patchedFxFn  = kFnFxOnPostPhysicsUpdateSync;
+    const uintptr_t patchedFxFn  = reinterpret_cast<uintptr_t>(&hkFxOnFrameInterpolationUpdate);
     if (!ru::mem::PatchBytesVerified(
             0x14154E9E0,
             &expectedNoop,
@@ -737,7 +866,7 @@ void ShutdownWheelAndFxInterpolation() {
     }
 
     if (g_fxVtablePatched.exchange(false, std::memory_order_acq_rel)) {
-        const uintptr_t patchedFxFn   = kFnFxOnPostPhysicsUpdateSync;
+        const uintptr_t patchedFxFn   = reinterpret_cast<uintptr_t>(&hkFxOnFrameInterpolationUpdate);
         const uintptr_t expectedNoop  = kFnNoopStub;
         const uintptr_t patchedTrue   = kFnReturnTrue;
         const uintptr_t expectedFalse = kFnReturnFalse;

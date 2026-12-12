@@ -34,11 +34,33 @@ void __fastcall hkAnimatedDriverOnFrameInterpolationUpdate(
         return;
     }
 
-    auto* raceVehicle = *reinterpret_cast<fb::IRaceVehicle* const*>(
-        static_cast<const uint8_t*>(self) + 0x248);
+    auto* base = static_cast<uint8_t*>(self);
+
+    // Match ClientAnimatedDriverComponent::postPhysicsSync (0x14086CA90) <= 250.0 (15.8 m) camera
+    // distance cull: postPhysicsSync owns spawning/despawning the driver weak-ref at +0x238.
+    auto* const* driverWeakSlot = *reinterpret_cast<void* const* const*>(base + 0x238);
+    if (driverWeakSlot == nullptr || *driverWeakSlot == nullptr) {
+        return;
+    }
+
+    auto* raceVehicle = *reinterpret_cast<fb::IRaceVehicle* const*>(base + 0x248);
     if (raceVehicle != nullptr) {
+        // AnimatedDriver::updateVehicleRuntimeParameters (0x140872630) updates interpolated driver
+        // and wheel transforms (+0x50..+0x18F) but also clears 1-tick shift/event edge flags (+0x19C),
+        // overwrites prevGear (+0x250), decrements the tick countdown (+0x20C), and clears +0x210.
+        // Preserve those 30 Hz sim-tick state fields so VFI frames never wipe shift animations.
+        const uint8_t savedFlags19C     = *reinterpret_cast<const uint8_t*>(base + 0x19C);
+        const int32_t savedCountdown20C = *reinterpret_cast<const int32_t*>(base + 0x20C);
+        const uint8_t savedEvent210     = *reinterpret_cast<const uint8_t*>(base + 0x210);
+        const int32_t savedPrevGear250  = *reinterpret_cast<const int32_t*>(base + 0x250);
+
         auto updateVehicleRuntimeParameters = reinterpret_cast<void(__fastcall*)(void*)>(0x140872630);
         updateVehicleRuntimeParameters(self);
+
+        *reinterpret_cast<uint8_t*>(base + 0x19C) = savedFlags19C;
+        *reinterpret_cast<int32_t*>(base + 0x20C) = savedCountdown20C;
+        *reinterpret_cast<uint8_t*>(base + 0x210) = savedEvent210;
+        *reinterpret_cast<int32_t*>(base + 0x250) = savedPrevGear250;
     }
 }
 
