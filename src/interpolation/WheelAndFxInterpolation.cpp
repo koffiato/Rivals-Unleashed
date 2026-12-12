@@ -386,12 +386,17 @@ bool CopyFxBodyTransformAndCheckFarSeh(void* self, void*& outVehicleEntity, bool
         if (fxEnabled != 0U && ru::seh::IsPlausibleUserPtr(vehState) &&
             *reinterpret_cast<const int32_t*>(vehState + 0x120ULL) != 5) {
             // Only refresh proxy transforms when all 8 active flags (+0x607..+0x60E) match their
-            // PrevActive latches (+0x60F..+0x616) so sim-tick transitions are left solely to slot 44.
+            // PrevActive latches (+0x60F..+0x616) and no one-shot backfire event flags (+0x617..+0x619)
+            // are pending, so sim-tick transitions and one-shot backfires are left solely to slot 44.
             uint64_t activeFlags = 0;
             uint64_t prevFlags   = 0;
             std::memcpy(&activeFlags, reinterpret_cast<const void*>(selfAddr + 0x607ULL), sizeof(uint64_t));
             std::memcpy(&prevFlags,   reinterpret_cast<const void*>(selfAddr + 0x60FULL), sizeof(uint64_t));
-            outCanUpdateProxies = (activeFlags == prevFlags);
+            const uint8_t oneShot0 = *reinterpret_cast<const uint8_t*>(selfAddr + 0x617ULL);
+            const uint8_t oneShot1 = *reinterpret_cast<const uint8_t*>(selfAddr + 0x618ULL);
+            const uint8_t oneShot2 = *reinterpret_cast<const uint8_t*>(selfAddr + 0x619ULL);
+            outCanUpdateProxies = (activeFlags == prevFlags) &&
+                                  (oneShot0 == 0U) && (oneShot1 == 0U) && (oneShot2 == 0U);
         }
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -420,12 +425,15 @@ void __fastcall hkFxOnFrameInterpolationUpdate(void* self, const fb::EntityUpdat
             ru::seh::IsPlausibleUserPtr(beginPtr) &&
             endPtr >= beginPtr && ((endPtr - beginPtr) & 0xFULL) == 0ULL &&
             (endPtr - beginPtr) <= 64U * 16U) {
-            using ProxyUpdateFn = void(__fastcall*)(void*);
+            // ClientFxComponentProxy::update (0x140870AF0) takes (proxy*, bool tooFar);
+            // passing garbage in DL trips `test r13b, r13b; jne 0x140871bbe` and skips exhaust/NOS/turbo FX.
+            using ProxyUpdateFn = void(__fastcall*)(void*, uint8_t);
             auto proxyUpdate = reinterpret_cast<ProxyUpdateFn>(0x140870AF0ULL);
+            const uint8_t tooFarArg = tooFar ? 1U : 0U;
             for (uintptr_t it = beginPtr; it != endPtr; it += 16ULL) {
                 uintptr_t proxyPtr = 0;
                 if (ru::seh::SafeReadPtr(it, proxyPtr) && ru::seh::IsPlausibleUserPtr(proxyPtr)) {
-                    proxyUpdate(reinterpret_cast<void*>(proxyPtr));
+                    proxyUpdate(reinterpret_cast<void*>(proxyPtr), tooFarArg);
                 }
             }
         }
@@ -898,6 +906,13 @@ bool TryReadEmitterParamsDt(uintptr_t rbpAddr, size_t paramsRbpOff, float& outDt
 
 void OnEmitterLifetimeFrameCountMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
+    uint32_t lifetimeFrames = 0u;
+    uintptr_t maxFrames     = 0u;
+    if (!ru::seh::SafeReadU32(ctx.rdi + 0x48ULL, lifetimeFrames) ||
+        !ru::seh::SafeReadPtr(ctx.rbx + 0xE8ULL, maxFrames) ||
+        (lifetimeFrames == 0u && maxFrames == 0u)) {
+        return;
+    }
     float timeScale = 0.0f;
     if (!ru::seh::SafeReadF32(ctx.rdi + 0x44ULL, timeScale) ||
         !std::isfinite(timeScale) || timeScale <= 0.0f) {
@@ -907,7 +922,8 @@ void OnEmitterLifetimeFrameCountMid(SafetyHookContext& ctx) {
     if (!std::isfinite(mTime) || mTime < 0.0) {
         return;
     }
-    const uint64_t frameEquiv30Hz = static_cast<uint64_t>(std::floor(mTime * 30.0 + 1e-4));
+    const uint64_t frameEquiv30Hz =
+        std::max<uint64_t>(1u, static_cast<uint64_t>(std::floor(mTime * 30.0 + 1e-4)));
     ru::seh::WriteFieldSafe<uint64_t>(ctx.rbx + 0xF0ULL, frameEquiv30Hz);
 }
 
