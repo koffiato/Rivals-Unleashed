@@ -106,6 +106,7 @@ static_assert(offsetof(ClientRaceLightComponentLayout, m_bodyTransform) == 0x2C0
 ru::NoDestruct<SafetyHookMid> g_wheelGetStateMidHook{};
 ru::NoDestruct<SafetyHookMid> g_wheelRotationMidHook{};
 ru::NoDestruct<SafetyHookMid> g_wheelContactPosMidHook{};
+ru::NoDestruct<SafetyHookMid> g_wheelSteerSmoothMidHook{};
 ru::NoDestruct<SafetyHookMid> g_lightBodyTransformMidHook{};
 ru::NoDestruct<SafetyHookMid> g_fxContactNormalMidHook{};
 ru::NoDestruct<SafetyHookMid> g_fxContactPosMidHook{};
@@ -125,6 +126,99 @@ std::atomic<bool>     g_wheelContactNopPatched{false};
 std::atomic<bool>     g_raceLightVtablePatched{false};
 std::atomic<bool>     g_fxVtablePatched{false};
 std::atomic<bool>     g_vehicleFxPatchesApplied{false};
+
+// RaceVehicle::updateWheelVisuals (.pdata 0x14058BD99..0x14058C01B):
+// Both front wheels (r14d == 0 FL, 1 FR) share a single smoothing float [rdi+0x29C] with
+// fixed 0.65/0.35 IIR weights (no dt scaling), giving FR 65% more turn than FL on step inputs.
+constexpr uintptr_t kAddrWheelSteerFnBegin      = 0x14058BD99ULL;
+constexpr uintptr_t kAddrWheelSteerFnEnd        = 0x14058C01BULL;
+constexpr uintptr_t kAddrWheelSteerSmoothSite   = 0x14058BF2AULL;
+constexpr uintptr_t kAddrWheelSteerSmoothResume = 0x14058BF49ULL;
+
+struct WheelSteerState {
+    uintptr_t vehicle{0};
+    uintptr_t wheel[2]{0, 0};
+    float     prevSteer[2]{0.0f, 0.0f};
+    uint32_t  lastEpoch[2]{0, 0};
+};
+
+SRWLOCK         g_wheelSteerLock  = SRWLOCK_INIT;
+WheelSteerState g_wheelSteerTable[16]{};
+uint32_t        g_wheelSteerEpoch = 0u;
+
+void ResetWheelSteerTable() noexcept {
+    AcquireSRWLockExclusive(&g_wheelSteerLock);
+    std::memset(g_wheelSteerTable, 0, sizeof(g_wheelSteerTable));
+    g_wheelSteerEpoch = 0u;
+    ReleaseSRWLockExclusive(&g_wheelSteerLock);
+}
+
+void OnWheelSteerSmoothMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleFxCalls);
+    const uint32_t wheelIdx = static_cast<uint32_t>(ctx.r14 & 0xFFFFFFFFULL);
+    if (wheelIdx >= 2u || ctx.rdi == 0ULL || ctx.rbx == 0ULL) {
+        return;
+    }
+    const float rawSteer = ctx.xmm6.f32[0];
+    if (!std::isfinite(rawSteer)) {
+        return;
+    }
+    const float dt = ctx.xmm11.f32[0];
+    const float decay = (std::isfinite(dt) && dt >= 0.0f)
+        ? std::pow(0.65f, fb::clamp(dt * 30.0f, 0.0f, 4.0f))
+        : 0.65f;
+
+    float smoothed = rawSteer;
+    AcquireSRWLockExclusive(&g_wheelSteerLock);
+    if (wheelIdx == 0u) {
+        ++g_wheelSteerEpoch;
+    }
+    const uint32_t epoch = g_wheelSteerEpoch;
+
+    size_t slotIdx = 16u;
+    size_t emptyIdx = 16u;
+    size_t oldestIdx = 0u;
+    uint32_t oldestAge = 0u;
+    for (size_t i = 0u; i < 16u; ++i) {
+        if (g_wheelSteerTable[i].vehicle == ctx.rdi) {
+            slotIdx = i;
+            break;
+        }
+        if (g_wheelSteerTable[i].vehicle == 0ULL) {
+            if (emptyIdx >= 16u) {
+                emptyIdx = i;
+            }
+        } else {
+            const uint32_t newest = (std::max)(g_wheelSteerTable[i].lastEpoch[0], g_wheelSteerTable[i].lastEpoch[1]);
+            const uint32_t age = epoch - newest;
+            if (age >= oldestAge) {
+                oldestAge = age;
+                oldestIdx = i;
+            }
+        }
+    }
+    if (slotIdx >= 16u) {
+        slotIdx = (emptyIdx < 16u) ? emptyIdx : oldestIdx;
+        g_wheelSteerTable[slotIdx] = WheelSteerState{};
+        g_wheelSteerTable[slotIdx].vehicle = ctx.rdi;
+    }
+
+    auto& entry = g_wheelSteerTable[slotIdx];
+    const uint32_t age = epoch - entry.lastEpoch[wheelIdx];
+    const bool hasValidPrev =
+        (entry.wheel[wheelIdx] == ctx.rbx) &&
+        (age <= 64u) &&
+        std::isfinite(entry.prevSteer[wheelIdx]);
+    const float prev = hasValidPrev ? entry.prevSteer[wheelIdx] : rawSteer;
+    smoothed = prev * decay + rawSteer * (1.0f - decay);
+    entry.wheel[wheelIdx]     = ctx.rbx;
+    entry.prevSteer[wheelIdx] = smoothed;
+    entry.lastEpoch[wheelIdx] = epoch;
+    ReleaseSRWLockExclusive(&g_wheelSteerLock);
+
+    ctx.xmm6.f32[0] = smoothed;
+    ctx.rip = kAddrWheelSteerSmoothResume;
+}
 
 bool TryInstallVerifiedMidHook(
     uintptr_t targetAddr,
@@ -264,6 +358,50 @@ void ApplyWheelNfsPatches() {
             g_wheelContactNopPatched.store(true, std::memory_order_release);
         } else {
             ru::mem::PatchBytes(0x1405794ECULL, kExpectedContactCall, sizeof(kExpectedContactCall));
+        }
+    }
+
+    // 4. Fix RaceVehicle::updateWheelVisuals (0x14058BF2A) shared FL/FR smoothing state and dt scaling.
+    {
+        static constexpr uint8_t kSigWheelSteerSmooth[16] = {
+            0xF3, 0x0F, 0x10, 0x8F, 0x9C, 0x02, 0x00, 0x00, // movss  xmm1, dword ptr [rdi + 0x29c]
+            0x0F, 0x28, 0xC6,                               // movaps xmm0, xmm6
+            0xF3, 0x41, 0x0F, 0x59, 0xC2,                   // mulss  xmm0, xmm10
+        };
+        static constexpr uint8_t kSigWheelSteerResume[4] = {
+            0x80, 0x7F, 0x0D, 0x00,                         // cmp byte ptr [rdi + 0xd], 0
+        };
+        const bool pdataOk = ru::hooks::VerifyFunctionPdataContaining(
+            kAddrWheelSteerSmoothSite,
+            kAddrWheelSteerFnBegin,
+            kAddrWheelSteerFnEnd,
+            "RaceVehicle::updateWheelVisuals",
+            true);
+        const bool resumeOk =
+            ru::mem::IsMemoryReadable(kAddrWheelSteerSmoothResume, sizeof(kSigWheelSteerResume)) &&
+            std::memcmp(
+                reinterpret_cast<const void*>(kAddrWheelSteerSmoothResume),
+                kSigWheelSteerResume,
+                sizeof(kSigWheelSteerResume)) == 0;
+        if (pdataOk && resumeOk) {
+            ru::hooks::HookTransaction tx;
+            tx.SetDrainCounter(&g_activeVehicleFxCalls, 200);
+            if (tx.AddMidVerified(
+                    g_wheelSteerSmoothMidHook,
+                    kAddrWheelSteerSmoothSite,
+                    kSigWheelSteerSmooth,
+                    sizeof(kSigWheelSteerSmooth),
+                    &OnWheelSteerSmoothMid,
+                    "RaceVehicle::updateWheelVisuals(FL/FR steer smoothing)")) {
+                tx.Commit();
+                ru::log::Info("WheelAndFxInterpolation: installed per-wheel FL/FR steer smoothing fix at 0x%llX.",
+                              static_cast<unsigned long long>(kAddrWheelSteerSmoothSite));
+            } else {
+                tx.Rollback();
+                ru::log::Warn("WheelAndFxInterpolation: failed to install FL/FR steer smoothing fix.");
+            }
+        } else {
+            ru::log::Warn("WheelAndFxInterpolation: .pdata or resume mismatch for RaceVehicle::updateWheelVisuals.");
         }
     }
 }
@@ -872,6 +1010,17 @@ constexpr uintptr_t kAddrQuadTurbWhiteResume      = 0x1401E333CULL;
 constexpr uintptr_t kAddrMeshTurbWhiteSite        = 0x1401E92DDULL;
 constexpr uintptr_t kAddrMeshTurbWhiteResume      = 0x1401E945FULL;
 
+// EmitterQuadRenderer::dispatchVisibleWorkers (.pdata 0x1402044E8..0x1402047EA):
+// EmittableAlignment_MotionStretch (case 0x6a in buildVerticesPerPixel/Vertex) reads
+// workerJobData+0x80 (timeScale * realDt) and EmitterView[i]+0x80..+0xBF (prevToCurrCamMatrix)
+// exclusively, causing rain/snow/spark streaks to shrink to 30/FPS length at high FPS.
+constexpr uintptr_t kAddrMotionStretchFnBegin     = 0x1402044E8ULL;
+constexpr uintptr_t kAddrMotionStretchFnEnd       = 0x1402047EAULL;
+constexpr uintptr_t kAddrMotionStretchSite        = 0x140204599ULL;
+constexpr size_t    kEmitterViewStride            = 0x170ULL;
+constexpr size_t    kEmitterViewPrevToCurrOff     = 0x80ULL;
+constexpr size_t    kEmitterViewCountOff          = 0xB80ULL;
+
 ru::NoDestruct<SafetyHookMid> g_emitterLifetimeFramesHook{};
 ru::NoDestruct<SafetyHookMid> g_ribbonBboxEmaHook{};
 ru::NoDestruct<SafetyHookMid> g_quadBboxEmaHook{};
@@ -879,6 +1028,7 @@ ru::NoDestruct<SafetyHookMid> g_meshBboxEmaHook{};
 ru::NoDestruct<SafetyHookMid> g_ribbonTurbWhiteNoiseHook{};
 ru::NoDestruct<SafetyHookMid> g_quadTurbWhiteNoiseHook{};
 ru::NoDestruct<SafetyHookMid> g_meshTurbWhiteNoiseHook{};
+ru::NoDestruct<SafetyHookMid> g_motionStretchDispatchHook{};
 
 bool SafeReadVec4F32(uintptr_t addr, float out[4]) noexcept {
     if (!ru::seh::IsPlausibleUserPtr(addr)) {
@@ -889,6 +1039,164 @@ bool SafeReadVec4F32(uintptr_t addr, float out[4]) noexcept {
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
+    }
+}
+
+bool SafeReadMat4x4F32(uintptr_t addr, float out[16]) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(addr)) {
+        return false;
+    }
+    __try {
+        std::memcpy(out, reinterpret_cast<const void*>(addr), 64u);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool SafeWriteMat4x4F32(uintptr_t addr, const float in[16]) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(addr)) {
+        return false;
+    }
+    __try {
+        std::memcpy(reinterpret_cast<void*>(addr), in, 64u);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void ExtrapolateRigidCamMatrix(uintptr_t matAddr, float factor) noexcept {
+    float m[16]{};
+    if (!SafeReadMat4x4F32(matAddr, m)) {
+        return;
+    }
+    for (int i = 0; i < 16; ++i) {
+        if (!std::isfinite(m[i])) {
+            return;
+        }
+    }
+
+    // Validate 3x3 upper-left rotation rows are orthonormal with positive determinant.
+    const float r0Sq = m[0] * m[0] + m[1] * m[1] + m[2] * m[2];
+    const float r1Sq = m[4] * m[4] + m[5] * m[5] + m[6] * m[6];
+    const float r2Sq = m[8] * m[8] + m[9] * m[9] + m[10] * m[10];
+    if (r0Sq < 0.95f || r0Sq > 1.05f ||
+        r1Sq < 0.95f || r1Sq > 1.05f ||
+        r2Sq < 0.95f || r2Sq > 1.05f) {
+        return;
+    }
+    const float det =
+        m[0] * (m[5] * m[10] - m[6] * m[9]) -
+        m[1] * (m[4] * m[10] - m[6] * m[8]) +
+        m[2] * (m[4] * m[9]  - m[5] * m[8]);
+    if (det < 0.90f || det > 1.10f) {
+        return;
+    }
+
+    // Camera-cut guard on 1-frame translation (row 3: m[12..14]).
+    const float tSq = m[12] * m[12] + m[13] * m[13] + m[14] * m[14];
+    if (tSq > 25.0f) { // > 5 m in one frame -> cut/teleport
+        return;
+    }
+
+    // Extract unit quaternion (qw >= 0) from 3x3 rotation matrix R.
+    // Because trace > 2.8 for all small per-frame rotations (theta <= 0.35 rad),
+    // trace > 0 holds cleanly; reject large single-frame jumps as camera cuts.
+    const float trace = m[0] + m[5] + m[10];
+    if (trace < 2.75f) { // cos(theta) = (trace - 1) / 2 < 0.875 => theta > ~29 deg -> cut
+        return;
+    }
+    const float s = 2.0f * std::sqrt((std::max)(1.0f + trace, 1e-6f));
+    float qw = 0.25f * s;
+    float qx = (m[9] - m[6]) / s;
+    float qy = (m[2] - m[8]) / s;
+    float qz = (m[4] - m[1]) / s;
+    const float qLen = std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+    if (qLen < 1e-6f) {
+        return;
+    }
+    qw /= qLen;
+    qx /= qLen;
+    qy /= qLen;
+    qz /= qLen;
+
+    const float sinHalf = std::sqrt(qx * qx + qy * qy + qz * qz);
+    const float halfAngle = std::atan2(sinHalf, qw);
+    const float theta = 2.0f * halfAngle;
+    if (theta > 0.35f) { // > ~20 deg in one frame -> camera cut
+        return;
+    }
+    if (theta < 1e-5f && tSq < 1e-10f) {
+        return; // static camera / identity
+    }
+
+    if (sinHalf > 1e-6f) {
+        const float scaledTheta = (std::min)(theta * factor, 0.60f);
+        const float newHalf = 0.5f * scaledTheta;
+        const float newCos  = std::cos(newHalf);
+        const float newSin  = std::sin(newHalf) / sinHalf;
+        const float nx = qx * newSin;
+        const float ny = qy * newSin;
+        const float nz = qz * newSin;
+
+        const float xx = nx * nx;
+        const float yy = ny * ny;
+        const float zz = nz * nz;
+        const float xy = nx * ny;
+        const float xz = nx * nz;
+        const float yz = ny * nz;
+        const float wx = newCos * nx;
+        const float wy = newCos * ny;
+        const float wz = newCos * nz;
+
+        // Exact inverse of the Shepperd extraction above (preserves R^k regardless of row/col convention).
+        m[0]  = 1.0f - 2.0f * (yy + zz);
+        m[1]  = 2.0f * (xy - wz);
+        m[2]  = 2.0f * (xz + wy);
+        m[4]  = 2.0f * (xy + wz);
+        m[5]  = 1.0f - 2.0f * (xx + zz);
+        m[6]  = 2.0f * (yz - wx);
+        m[8]  = 2.0f * (xz - wy);
+        m[9]  = 2.0f * (yz + wx);
+        m[10] = 1.0f - 2.0f * (xx + yy);
+    }
+
+    m[12] *= factor;
+    m[13] *= factor;
+    m[14] *= factor;
+
+    (void)SafeWriteMat4x4F32(matAddr, m);
+}
+
+void OnMotionStretchDispatchMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
+    if (ctx.rcx == 0ULL || ctx.r15 == 0ULL || ctx.rdi == 0ULL) {
+        return;
+    }
+    float realDt = 0.0f;
+    float timeScale = 0.0f;
+    if (!ru::seh::SafeReadF32(ctx.rcx + 0x210ULL, realDt) ||
+        !ru::seh::SafeReadF32(ctx.r15 + 0x3A18ULL, timeScale)) {
+        return;
+    }
+    if (!std::isfinite(realDt) || !std::isfinite(timeScale) ||
+        timeScale <= 1e-4f || realDt <= 1e-4f || realDt >= kReferenceTick30Hz) {
+        return;
+    }
+    const float factor = fb::clamp(kReferenceTick30Hz / realDt, 1.0f, 12.0f);
+    if (factor <= 1.001f) {
+        return;
+    }
+    ctx.xmm7.f32[0] = (timeScale * realDt) * factor;
+
+    uint8_t viewCount = 0u;
+    if (ru::seh::SafeReadU8(ctx.rdi + kEmitterViewCountOff, viewCount)) {
+        const uint32_t count = (std::min)(static_cast<uint32_t>(viewCount), 8u);
+        for (uint32_t i = 0u; i < count; ++i) {
+            const uintptr_t matAddr = ctx.rdi + (static_cast<uintptr_t>(i) * kEmitterViewStride) + kEmitterViewPrevToCurrOff;
+            ExtrapolateRigidCamMatrix(matAddr, factor);
+        }
     }
 }
 
@@ -1010,6 +1318,10 @@ void ApplyHighFpsParticleFixes() {
         0x0F, 0x59, 0x65, 0x20,                   // mulps xmm4, xmmword ptr [rbp + 0x20]
         0xE9, 0x4E, 0x01, 0x00, 0x00,             // jmp 0x1401e9434
     };
+    static constexpr uint8_t kSigMotionStretchDispatch[10] = {
+        0x0F, 0x5F, 0xF0,                         // maxps xmm6, xmm0
+        0x44, 0x39, 0xA7, 0xB8, 0x0B, 0x00, 0x00, // cmp dword ptr [rdi + 0xbb8], r12d
+    };
 
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeRibbonCalls, 200);
@@ -1059,12 +1371,20 @@ void ApplyHighFpsParticleFixes() {
         &OnTurbulanceWhiteNoiseMid<0x2A0, 0x20, false, 0xB10, 0x40, 0xB30, kAddrMeshTurbWhiteResume>,
         "EmitterInstance::simulateMesh(PtTurbulanceNoise0)");
 
+    const bool motionStretchOk = TryAddPdataVerifiedRibbonMidHook(
+        tx, g_motionStretchDispatchHook, kAddrMotionStretchSite,
+        kAddrMotionStretchFnBegin, kAddrMotionStretchFnEnd,
+        kSigMotionStretchDispatch, sizeof(kSigMotionStretchDispatch),
+        &OnMotionStretchDispatchMid,
+        "EmitterQuadRenderer::dispatchVisibleWorkers(MotionStretch)");
+
     tx.Commit();
     ru::log::Info(
-        "WheelAndFxInterpolation: high-FPS particle fixes installed (lifetimeFrames=%d, bboxEma=%d/%d/%d, turbNoise0=%d/%d/%d).",
+        "WheelAndFxInterpolation: high-FPS particle fixes installed (lifetimeFrames=%d, bboxEma=%d/%d/%d, turbNoise0=%d/%d/%d, motionStretch=%d).",
         lifetimeOk ? 1 : 0,
         ribbonEmaOk ? 1 : 0, quadEmaOk ? 1 : 0, meshEmaOk ? 1 : 0,
-        ribbonTurbOk ? 1 : 0, quadTurbOk ? 1 : 0, meshTurbOk ? 1 : 0);
+        ribbonTurbOk ? 1 : 0, quadTurbOk ? 1 : 0, meshTurbOk ? 1 : 0,
+        motionStretchOk ? 1 : 0);
 }
 
 } // namespace
@@ -1156,6 +1476,9 @@ void ShutdownWheelAndFxInterpolation() {
     if (*g_meshTurbWhiteNoiseHook) {
         g_meshTurbWhiteNoiseHook->disable();
     }
+    if (*g_motionStretchDispatchHook) {
+        g_motionStretchDispatchHook->disable();
+    }
     if (g_turboAccessoryPatched.exchange(false, std::memory_order_acq_rel)) {
         ru::mem::PatchBytesVerified(
             kAddrTurboAccessoryFlagCheck,
@@ -1175,6 +1498,9 @@ void ShutdownWheelAndFxInterpolation() {
         }
         if (*g_wheelContactPosMidHook) {
             g_wheelContactPosMidHook->disable();
+        }
+        if (*g_wheelSteerSmoothMidHook) {
+            g_wheelSteerSmoothMidHook->disable();
         }
         if (*g_lightBodyTransformMidHook) {
             g_lightBodyTransformMidHook->disable();
@@ -1204,6 +1530,7 @@ void ShutdownWheelAndFxInterpolation() {
         g_ribbonTurbWhiteNoiseHook->reset();
         g_quadTurbWhiteNoiseHook->reset();
         g_meshTurbWhiteNoiseHook->reset();
+        g_motionStretchDispatchHook->reset();
     }
 
     if (hadVehicleFx) {
@@ -1211,8 +1538,10 @@ void ShutdownWheelAndFxInterpolation() {
             g_wheelGetStateMidHook->reset();
             g_wheelRotationMidHook->reset();
             g_wheelContactPosMidHook->reset();
+            g_wheelSteerSmoothMidHook->reset();
             g_fxContactNormalMidHook->reset();
             g_fxContactPosMidHook->reset();
+            ResetWheelSteerTable();
         }
         if (lightDrained) {
             g_lightBodyTransformMidHook->reset();
