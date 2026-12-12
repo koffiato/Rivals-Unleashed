@@ -175,6 +175,32 @@ constexpr uintptr_t kAddrDrawTonemapStart           = 0x1405CE8B0ULL;
 constexpr uintptr_t kAddrDrawTonemapEnd             = 0x1405CF21AULL;
 constexpr uintptr_t kAddrDrawTonemapCaSite          = 0x1405CEC36ULL;
 
+// Scaleform GFxFontCacheManager 4K glyph cache upgrade (NFS-MH-02):
+// UIScaleformRenderer::initLoaderStates (.pdata 0x140660410..0x14066068E) hardcodes a 720p/1080p
+// glyph atlas (1024x2048, MaxNumTextures=1, MaxSlotHeight=92, TexUpd=256x512, MaxRasterScale=1.0f,
+// MaxVectorCacheSize=512). At 4K, large HUD glyphs (speedometer, headlines) exceed the 86px usable
+// slot height and fall back to dynamic per-frame tessellation or thrash the single atlas texture.
+constexpr uintptr_t kAddrScaleformInitLoaderStates    = 0x140660410ULL;
+constexpr uintptr_t kAddrScaleformInitLoaderStatesEnd = 0x14066068EULL;
+constexpr uintptr_t kAddrScaleformMaxRasterMovSite    = 0x140660637ULL; // C7 41 38 00 00 80 3F (1.0f)
+constexpr uintptr_t kAddrScaleformMaxRasterImmSite    = 0x14066063AULL; // 00 00 80 3F -> 00 00 A0 3F (1.25f)
+constexpr uintptr_t kAddrScaleformSetTexConfig        = 0x140BD6850ULL;
+constexpr uintptr_t kAddrScaleformSetTexConfigEnd     = 0x140BD694DULL;
+
+constexpr uint8_t kExpectedScaleformMaxRasterImm[4] = { 0x00, 0x00, 0x80, 0x3F }; // 1.0f
+constexpr uint8_t kPatchedScaleformMaxRasterImm[4]  = { 0x00, 0x00, 0xA0, 0x3F }; // 1.25f
+
+struct ScaleformFontTexConfig {
+    uint32_t textureWidth;
+    uint32_t textureHeight;
+    uint32_t maxNumTextures;
+    uint32_t maxSlotHeight;
+    uint32_t slotPadding;
+    uint32_t texUpdWidth;
+    uint32_t texUpdHeight;
+};
+static_assert(sizeof(ScaleformFontTexConfig) == 28);
+
 using CreateDXGIFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
 using CreateSwapChainFn = HRESULT(STDMETHODCALLTYPE*)(
     IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
@@ -202,6 +228,7 @@ ru::NoDestruct<SafetyHookInline> g_resizeTargetHook{};
 ru::NoDestruct<SafetyHookInline> g_applyWindowedMoveHook{};
 ru::NoDestruct<SafetyHookInline> g_rawKeyboardUpdateHook{};
 ru::NoDestruct<SafetyHookInline> g_xinputPadReadHook{};
+ru::NoDestruct<SafetyHookInline> g_scaleformSetTexConfigHook{};
 ru::NoDestruct<SafetyHookMid>    g_postEnterFsMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_postMonitorSwitchFsMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_rawKbKeyUpPauseMidHook{};
@@ -214,6 +241,8 @@ bool g_rawInputTapHooksInstalled = false;
 bool g_xinputPadReadHooked = false;
 bool g_uiViewportScaleHooked = false;
 bool g_drawTonemapCaHooked = false;
+bool g_scaleformGlyphCacheHooked = false;
+std::atomic<bool> g_scaleformMaxRasterPatchApplied{false};
 
 bool InstallInlineHookStartDisabled(
     void* target,
@@ -570,6 +599,44 @@ void __fastcall Hooked_XInputPadRead(void* self, float dt, uint8_t pollOnly) {
     if (*g_xinputPadReadHook) {
         g_xinputPadReadHook->call<void>(self, dt, pollOnly);
     }
+}
+
+void __fastcall Hooked_ScaleformSetTextureConfig(void* self, const ScaleformFontTexConfig* cfg) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    if (!*g_scaleformSetTexConfigHook) {
+        return;
+    }
+
+    if (self && cfg &&
+        cfg->textureWidth == 1024u &&
+        cfg->textureHeight == 2048u &&
+        cfg->maxNumTextures == 1u &&
+        cfg->maxSlotHeight == 92u) {
+        ScaleformFontTexConfig upgraded = *cfg;
+        upgraded.textureWidth   = 2048u;
+        upgraded.textureHeight  = 2048u;
+        upgraded.maxNumTextures = 3u;
+        upgraded.maxSlotHeight  = 184u;
+        upgraded.texUpdWidth    = 512u;
+        upgraded.texUpdHeight   = 512u;
+
+        // Upgrade GFxFontCacheManager::MaxVectorCacheSize (+0x40, vanilla 512) before SetTextureConfig
+        // mirrors it into impl+0xD68 at 0x140BD68C8.
+        uint32_t curVecCache = 0u;
+        const uintptr_t vecCacheAddr = reinterpret_cast<uintptr_t>(self) + 0x40ULL;
+        if (ru::seh::SafeReadU32(vecCacheAddr, curVecCache) && curVecCache < 1024u) {
+            ru::seh::WriteFieldSafe<uint32_t>(vecCacheAddr, 1024u);
+        }
+
+        ru::log::Info(
+            "Display: Upgraded Scaleform glyph cache 1024x2048x1 (slotH=92, upd=%ux%u) -> 2048x2048x3 (slotH=184, upd=512x512, vecCache=1024).",
+            cfg->texUpdWidth,
+            cfg->texUpdHeight);
+        g_scaleformSetTexConfigHook->call<void>(self, &upgraded);
+        return;
+    }
+
+    g_scaleformSetTexConfigHook->call<void>(self, cfg);
 }
 
 void ClaimInitialBootFocusOnOwnerThread(HWND hwnd) noexcept {
@@ -2525,6 +2592,64 @@ void InstallDisplayAndInputHooks() {
             ru::log::Warn("Display: .pdata mismatch for PostProcessSystem::drawTonemap; skipping CA fix.");
         }
     }
+
+    // Upgrade Scaleform GFxFontCacheManager atlas & raster scale for 4K UI (2048x2048x3,
+    // MaxSlotHeight=184, TexUpd=512x512, MaxVectorCacheSize=1024, MaxRasterScale=1.25f).
+    if (!g_scaleformGlyphCacheHooked && ru::mem::IsMainExecutableRivalsX64()) {
+        static constexpr uint8_t kSigScaleformSetTexConfig[16] = {
+            0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+            0xEC, 0x50, 0x8B, 0x02, 0x48, 0x8B, 0xF9, 0x0F,
+        };
+        static constexpr uint8_t kSigScaleformInitLoaderStates[16] = {
+            0x40, 0x53, 0x55, 0x56, 0x57, 0x48, 0x83, 0xEC,
+            0x68, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF,
+        };
+        static constexpr uint8_t kSigScaleformMaxRasterMov[7] = {
+            0xC7, 0x41, 0x38, 0x00, 0x00, 0x80, 0x3F, // mov dword ptr [rcx + 0x38], 0x3f800000 (1.0f)
+        };
+
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeDxgiCalls, 200);
+        if (tx.AddInlineVerified(
+                g_scaleformSetTexConfigHook,
+                kAddrScaleformSetTexConfig,
+                kAddrScaleformSetTexConfigEnd,
+                kSigScaleformSetTexConfig,
+                sizeof(kSigScaleformSetTexConfig),
+                reinterpret_cast<void*>(&Hooked_ScaleformSetTextureConfig),
+                "Scaleform::GFxFontCacheManager::SetTextureConfig",
+                true)) {
+            bool patchedRasterScale = false;
+            if (ru::hooks::VerifyFunctionPdataAndPrologue(
+                    kAddrScaleformInitLoaderStates,
+                    kAddrScaleformInitLoaderStatesEnd,
+                    kSigScaleformInitLoaderStates,
+                    sizeof(kSigScaleformInitLoaderStates),
+                    "UIScaleformRenderer::initLoaderStates",
+                    true) &&
+                ru::hooks::VerifyPrologueBytes(
+                    kAddrScaleformMaxRasterMovSite,
+                    kSigScaleformMaxRasterMov,
+                    sizeof(kSigScaleformMaxRasterMov),
+                    "UIScaleformRenderer::initLoaderStates MaxRasterScale")) {
+                patchedRasterScale = tx.AddBytePatchVerified(
+                    kAddrScaleformMaxRasterImmSite,
+                    kExpectedScaleformMaxRasterImm,
+                    kPatchedScaleformMaxRasterImm,
+                    sizeof(kPatchedScaleformMaxRasterImm),
+                    "Scaleform MaxRasterScale 1.0f -> 1.25f");
+            }
+            tx.Commit();
+            g_scaleformGlyphCacheHooked = true;
+            g_scaleformMaxRasterPatchApplied.store(patchedRasterScale, std::memory_order_release);
+            ru::log::Info(
+                "Display: Installed Scaleform 4K glyph cache upgrade (SetTextureConfig=1, MaxRasterScale125=%d).",
+                patchedRasterScale ? 1 : 0);
+        } else {
+            tx.Rollback();
+            ru::log::Warn("Display: Failed to hook Scaleform::GFxFontCacheManager::SetTextureConfig.");
+        }
+    }
 }
 
 void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
@@ -2742,6 +2867,13 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
         CloseThreadpoolWork(workToClose);
     }
 
+    if (g_scaleformMaxRasterPatchApplied.exchange(false, std::memory_order_acq_rel)) {
+        (void)ru::mem::PatchBytes(
+            kAddrScaleformMaxRasterImmSite,
+            kExpectedScaleformMaxRasterImm,
+            sizeof(kExpectedScaleformMaxRasterImm));
+    }
+
     ru::NoDestruct<SafetyHookInline>* const kHooks[] = {
         &g_createDXGIFactoryHook,
         &g_createDXGIFactory1Hook,
@@ -2753,6 +2885,7 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
         &g_applyWindowedMoveHook,
         &g_rawKeyboardUpdateHook,
         &g_xinputPadReadHook,
+        &g_scaleformSetTexConfigHook,
     };
     ru::NoDestruct<SafetyHookMid>* const kMidHooks[] = {
         &g_postEnterFsMidHook,
@@ -2797,6 +2930,7 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
         g_xinputPadReadHooked = false;
         g_uiViewportScaleHooked = false;
         g_drawTonemapCaHooked = false;
+        g_scaleformGlyphCacheHooked = false;
     }
     g_primarySwapChain.store(nullptr, std::memory_order_release);
     g_swapChainFlipModel.store(false, std::memory_order_release);
