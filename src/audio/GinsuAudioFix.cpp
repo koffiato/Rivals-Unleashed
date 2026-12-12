@@ -141,6 +141,18 @@ constexpr uint8_t kExpectedVehAudioUpdaterRegBytes[7] = {
     0x48, 0x89, 0x87, 0x88, 0x00, 0x00, 0x00,
 };
 
+// Verified AudioCoreManager::updateVoiceBudget (.pdata 0x1410729B0..0x141072C7D).
+// Called once per render frame by AudioCoreManager::update (0x1410744B4). Pushes the active
+// SoundGraph DSP load into a 10-frame circular median buffer (+0x13C0[10]) with no dt scaling,
+// shrinking the intended 333 ms smoothing window to 60-83 ms at 120-165 FPS and accelerating
+// post-cull cascade checks. Gating invocations to <= 30 Hz restores the vanilla 333 ms window.
+constexpr uintptr_t kAddrAudioCoreUpdateVoiceBudget    = 0x1410729B0ULL;
+constexpr uintptr_t kAddrAudioCoreUpdateVoiceBudgetEnd = 0x141072C7DULL;
+constexpr uint8_t kSigAudioCoreUpdateVoiceBudget[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x18, 0x48, 0x89, 0x6C,
+    0x24, 0x20, 0x56, 0x57, 0x41, 0x56, 0x48, 0x83,
+};
+
 // Verified WallTrackerNode::update and Race AudioGraph dt scaling addresses in NFS14.exe v1.4.0.0 x64.
 // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - sizeof(uintptr_t).
 constexpr size_t    kSafetyHookMidRspShift             = sizeof(uintptr_t);
@@ -1611,6 +1623,84 @@ void OnPreInstantiateUiAudioBlueprint(void* dataBusPtr, const char* rawAssetName
     }
 }
 
+ru::NoDestruct<SafetyHookInline> g_audioCoreVoiceBudgetHook{};
+static_assert(std::is_trivially_destructible_v<decltype(g_audioCoreVoiceBudgetHook)>);
+SRWLOCK g_voiceBudgetLock = SRWLOCK_INIT;
+int64_t g_voiceBudgetQpcFreq = 0;
+int64_t g_voiceBudgetLastQpc = 0;
+double  g_voiceBudgetAccumSec = 0.0;
+void*   g_voiceBudgetLastSelf = nullptr;
+
+void __fastcall Hooked_AudioCoreUpdateVoiceBudget(
+    void* self,
+    void* activeGraphsVec,
+    uint32_t totalCpuLoad,
+    int32_t culledCount) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+
+    bool runNow = true;
+    constexpr double kVanillaIntervalSec = 1.0 / 30.0;
+
+    AcquireSRWLockExclusive(&g_voiceBudgetLock);
+    if (g_voiceBudgetQpcFreq <= 0) {
+        LARGE_INTEGER freq{};
+        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+            g_voiceBudgetQpcFreq = freq.QuadPart;
+        }
+    }
+    if (g_voiceBudgetQpcFreq > 0) {
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        if (g_voiceBudgetLastQpc == 0 || g_voiceBudgetLastSelf != self) {
+            g_voiceBudgetLastQpc  = now.QuadPart;
+            g_voiceBudgetLastSelf = self;
+            g_voiceBudgetAccumSec = 0.0;
+            runNow = true;
+        } else {
+            const int64_t deltaTicks = now.QuadPart - g_voiceBudgetLastQpc;
+            g_voiceBudgetLastQpc = now.QuadPart;
+            if (deltaTicks > 0) {
+                const double dtSec = std::clamp(
+                    static_cast<double>(deltaTicks) / static_cast<double>(g_voiceBudgetQpcFreq),
+                    0.0,
+                    0.25);
+                g_voiceBudgetAccumSec += dtSec;
+            }
+            if (g_voiceBudgetAccumSec >= kVanillaIntervalSec) {
+                g_voiceBudgetAccumSec = std::min(g_voiceBudgetAccumSec - kVanillaIntervalSec, kVanillaIntervalSec);
+                runNow = true;
+            } else {
+                runNow = false;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_voiceBudgetLock);
+
+    if (runNow && *g_audioCoreVoiceBudgetHook) {
+        g_audioCoreVoiceBudgetHook->call<void>(self, activeGraphsVec, totalCpuLoad, culledCount);
+    }
+}
+
+void InstallVoiceBudgetCadenceFix() {
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 200);
+    if (tx.AddInlineVerified(
+            g_audioCoreVoiceBudgetHook,
+            kAddrAudioCoreUpdateVoiceBudget,
+            kAddrAudioCoreUpdateVoiceBudgetEnd,
+            kSigAudioCoreUpdateVoiceBudget,
+            sizeof(kSigAudioCoreUpdateVoiceBudget),
+            reinterpret_cast<void*>(&Hooked_AudioCoreUpdateVoiceBudget),
+            "AudioCoreManager::updateVoiceBudget",
+            true)) {
+        tx.Commit();
+        log::Info("GinsuAudioFix: AudioCoreManager::updateVoiceBudget 30 Hz median window cadence fix installed.");
+    } else {
+        tx.Rollback();
+        log::Warn("GinsuAudioFix: AudioCoreManager::updateVoiceBudget verification failed; skipping voice-budget cadence fix.");
+    }
+}
+
 void InstallUiPlaybackChunkPrePrime() {
     if (!ru::hooks::VerifyFunctionPdataContaining(kAddrSoundDataMgrPrimeChunk, kAddrSoundDataMgrPrimeChunk, kAddrSoundDataMgrPrimeChunkEnd, "GinsuAudioFix", true) ||
         !ru::hooks::VerifyPrologueBytes(
@@ -1700,6 +1790,7 @@ void ApplyGinsuAudioFixes() {
     InstallWallTrackerLerpDtFix();
     InstallRaceAudioGraphDtFixes();
     InstallSamplerNodePositionFix();
+    InstallVoiceBudgetCadenceFix();
     InstallUiPlaybackChunkPrePrime();
 }
 
@@ -1757,6 +1848,9 @@ void ShutdownGinsuAudioFixes() {
         &g_slewRemainingHook,
         &g_slewTimeHook,
     };
+    if (*g_audioCoreVoiceBudgetHook) {
+        g_audioCoreVoiceBudgetHook->disable();
+    }
     for (auto* hook : kMidHooks) {
         if (*hook && **hook) {
             (*hook)->disable();
@@ -1777,6 +1871,9 @@ void ShutdownGinsuAudioFixes() {
     }
 
     if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+        if (*g_audioCoreVoiceBudgetHook) {
+            g_audioCoreVoiceBudgetHook->reset();
+        }
         for (auto* hook : kMidHooks) {
             if (*hook && **hook) {
                 (*hook)->reset();
@@ -1803,6 +1900,12 @@ void ShutdownGinsuAudioFixes() {
     std::memset(g_samplerPosCache, 0, sizeof(g_samplerPosCache));
     g_samplerPosSeq = 0;
     ReleaseSRWLockExclusive(&g_samplerPosLock);
+
+    AcquireSRWLockExclusive(&g_voiceBudgetLock);
+    g_voiceBudgetLastQpc  = 0;
+    g_voiceBudgetAccumSec = 0.0;
+    g_voiceBudgetLastSelf = nullptr;
+    ReleaseSRWLockExclusive(&g_voiceBudgetLock);
 
     AcquireSRWLockExclusive(&g_eventDelayLock);
     std::memset(g_eventDelayCache, 0, sizeof(g_eventDelayCache));
