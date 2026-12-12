@@ -9,6 +9,7 @@ class IRaceVehicle;
 namespace ru::interp {
 
 void ApplyVehicleInterpolation();
+void ShutdownVehicleInterpolation() noexcept;
 
 // Returns true once ClientRaceVehicleComponent size expansion (0x13D0 -> 0x1530) and hooks succeeded.
 bool IsVehicleInterpolationActive();

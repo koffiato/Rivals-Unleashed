@@ -155,7 +155,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     {
         "VehicleInterpolation",
         [](const Config&) { interp::ApplyVehicleInterpolation(); },
-        nullptr,
+        []() { interp::ShutdownVehicleInterpolation(); },
     },
     {
         "WheelAndFxInterpolation",

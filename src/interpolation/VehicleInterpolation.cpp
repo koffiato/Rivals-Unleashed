@@ -6,6 +6,7 @@
 #include <safetyhook.hpp>
 #pragma warning(pop)
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -560,6 +561,249 @@ fb::LinearTransform* __fastcall hkReplicationWorldTransform(
     return orig ? orig(repSelf, outTransform) : outTransform;
 }
 
+// ============================================================================
+// Slow-Mo / High-Substep Physics Fixes (Slices #80, #85, #87)
+// ============================================================================
+// 1. RaceCarChassis::solveSuspensionCore (0x140CB2BA6): gain = 0.3 + 0.008 / subDt exceeds 1.0
+//    whenever subDt < 0.01143 s (TimeScale < 0.69), blowing up suspension under slow-mo.
+// 2. ClientForceFieldEntity::computeForceAndMagnitude (0x1407BA1D0): overwrites dt (xmm3) unused,
+//    applying 20x continuous impulse per game-second at 0.05x slow-mo.
+// 3. RaceVehicleContactListener::decayPostStep (0x140572A60): multiplies shove by linear
+//    dt * 0.9 * 30 instead of powf(0.9, dt * 30), collapsing shove in one tick under slow-mo.
+// 4. WheelNFS::integrateSpinFixed30Hz (0x140581981): hardcodes 1/30 s, spinning AI/traffic/
+//    replicated wheels at full speed (20x too fast) under 0.05x slow-mo.
+
+constexpr uintptr_t kGlobalGameTimeSettingsPtr    = 0x141A4A8C8ULL; // GameTimeSettings* (+0x48 = TimeScale)
+constexpr size_t    kOffGameTimeSettingsTimeScale = 0x48ULL;
+
+constexpr uintptr_t kAddrSuspSolveChunkStart      = 0x140CB29CFULL;
+constexpr uintptr_t kAddrSuspSolveChunkEnd        = 0x140CB2ED3ULL;
+constexpr uintptr_t kAddrSuspSolveSite            = 0x140CB2BA6ULL;
+constexpr uintptr_t kAddrSuspSolveResume          = 0x140CB2BC8ULL;
+
+constexpr uintptr_t kAddrForceFieldCompute        = 0x1407BA1D0ULL;
+constexpr uintptr_t kAddrForceFieldComputeEnd     = 0x1407BA216ULL;
+
+constexpr uintptr_t kAddrContactDecayStart        = 0x140572A20ULL;
+constexpr uintptr_t kAddrContactDecayEnd          = 0x140572B81ULL;
+constexpr uintptr_t kAddrContactDecaySite         = 0x140572A60ULL;
+constexpr uintptr_t kAddrContactDecayResume       = 0x140572A70ULL;
+
+constexpr uintptr_t kAddrWheelSpinFixedStart      = 0x140581970ULL;
+constexpr uintptr_t kAddrWheelSpinFixedEnd        = 0x1405819ADULL;
+constexpr uintptr_t kAddrWheelSpinFixedSite       = 0x140581981ULL;
+constexpr uintptr_t kAddrWheelSpinFixedResume     = 0x140581989ULL;
+
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
+ru::NoDestruct<SafetyHookMid>    g_suspSlowMoHook{};
+ru::NoDestruct<SafetyHookInline> g_forceFieldComputeHook{};
+ru::NoDestruct<SafetyHookMid>    g_contactDecayHook{};
+ru::NoDestruct<SafetyHookMid>    g_wheelSpinSlowMoHook{};
+std::atomic<uint32_t>            g_activePhysicsFixCalls{0u};
+std::atomic<bool>                g_physicsFixesInstalled{false};
+
+void OnSuspensionSolveGainMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePhysicsFixCalls);
+    float subDt = 0.0f;
+    if (!ru::seh::SafeReadF32(ctx.rdi + 0x154ULL, subDt) || !std::isfinite(subDt)) {
+        return;
+    }
+    const float baseGain = std::isfinite(ctx.xmm14.f32[0]) ? ctx.xmm14.f32[0] : 0.3f;
+    const float rawGain  = (subDt > 1e-6f) ? (baseGain + (0.008f / subDt)) : 2.0f;
+    if (rawGain > 1.0f) {
+        // Clamp effective gain <= 1.0f so parked/braked suspension never overshoots or explodes
+        // under Photo Mode or crash slow-motion (TimeScale < 0.69).
+        const float clampedVal = ctx.xmm2.f32[0] + ctx.xmm1.f32[0];
+        ctx.xmm6.f32[0] = clampedVal;
+        ru::seh::WriteFieldSafe<float>(ctx.rbx, clampedVal);
+        ctx.rip = kAddrSuspSolveResume;
+    }
+}
+
+void __fastcall hkForceFieldComputeForceAndMag(
+    const void* data,
+    void* entityBus,
+    float activeAge,
+    float dt,
+    void* arg4,
+    void* arg5,
+    void* arg6,
+    float speed,
+    void* outDir,
+    float* outMag) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePhysicsFixCalls);
+    if (*g_forceFieldComputeHook) {
+        g_forceFieldComputeHook->call<void>(
+            data, entityBus, activeAge, dt, arg4, arg5, arg6, speed, outDir, outMag);
+    }
+    if (!data || !outMag || !std::isfinite(dt) || dt < 0.0f) {
+        return;
+    }
+    int32_t mode = 1;
+    float cooldown = 1.0f;
+    const uintptr_t dataAddr = reinterpret_cast<uintptr_t>(data);
+    if (!ru::seh::SafeReadI32(dataAddr + 0x18ULL, mode) ||
+        !ru::seh::SafeReadF32(dataAddr + 0x1CULL, cooldown)) {
+        return;
+    }
+    // Scale continuous force fields (Mode == 0 or ImpulseCooldown <= 0) by dt * 30.0f
+    // so slow-mo applies true time-scaled impulse (exact 1.0x at 30 Hz TimeScale=1.0).
+    if (mode == 0 || !std::isfinite(cooldown) || cooldown <= 0.0f) {
+        float mag = 0.0f;
+        const uintptr_t magAddr = reinterpret_cast<uintptr_t>(outMag);
+        if (ru::seh::SafeReadF32(magAddr, mag) && std::isfinite(mag)) {
+            const float scale = (std::clamp)(dt * 30.0f, 0.0f, 2.0f);
+            ru::seh::WriteFieldSafe<float>(magAddr, mag * scale);
+        }
+    }
+}
+
+void OnContactDecayMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePhysicsFixCalls);
+    const float dt = ctx.xmm3.f32[0];
+    if (std::isfinite(dt) && dt >= 0.0f) {
+        ctx.xmm3.f32[0] = std::pow(0.9f, (std::clamp)(dt * 30.0f, 0.0f, 4.0f));
+    } else {
+        ctx.xmm3.f32[0] = 0.9f;
+    }
+    ctx.rip = kAddrContactDecayResume;
+}
+
+float ReadActiveTimeScaleSafe() noexcept {
+    uintptr_t gts = 0ULL;
+    float ts = 1.0f;
+    if (ru::seh::SafeReadPtr(kGlobalGameTimeSettingsPtr, gts) &&
+        ru::seh::SafeReadF32(gts + kOffGameTimeSettingsTimeScale, ts) &&
+        std::isfinite(ts)) {
+        return (std::clamp)(ts, 0.0f, 4.0f);
+    }
+    return 1.0f;
+}
+
+void OnWheelSpinFixed30HzMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePhysicsFixCalls);
+    const float timeScale = ReadActiveTimeScaleSafe();
+    ctx.xmm1.f32[0] *= (timeScale / 30.0f);
+    ctx.rip = kAddrWheelSpinFixedResume;
+}
+
+void InstallSlowMoPhysicsFixes() {
+    if (g_physicsFixesInstalled.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    static constexpr uint8_t kSigSuspSolve[11] = {
+        0xF3, 0x0F, 0x59, 0x0D, 0x6E, 0x17, 0x9B, 0x00, // mulss xmm1, [0x14166431c] (0.008f)
+        0x0F, 0x28, 0xC6,                               // movaps xmm0, xmm6
+    };
+    static constexpr uint8_t kSigForceFieldCompute[16] = {
+        0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48,
+        0x89, 0x68, 0x10, 0x48, 0x89, 0x70, 0x18, 0x57,
+    };
+    static constexpr uint8_t kSigContactDecay[16] = {
+        0xF3, 0x0F, 0x59, 0x1D, 0x0C, 0xEA, 0xE5, 0x00, // mulss xmm3, [0x1413d1474] (0.9f)
+        0xF3, 0x0F, 0x59, 0x1D, 0x58, 0xB2, 0xE5, 0x00, // mulss xmm3, [0x1413cdcc8] (30.0f)
+    };
+    static constexpr uint8_t kSigWheelSpinFixed[11] = {
+        0xF3, 0x0F, 0x59, 0x0D, 0x0B, 0xC3, 0xE4, 0x00, // mulss xmm1, [0x1413cdc94] (1/30)
+        0x48, 0x8B, 0xD9,                               // mov rbx, rcx
+    };
+
+    bool suspOk = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrSuspSolveSite, kAddrSuspSolveChunkStart, kAddrSuspSolveChunkEnd, "RaceCarChassis::solveSuspensionCore", true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
+        if (tx.AddMidVerified(g_suspSlowMoHook, kAddrSuspSolveSite, kSigSuspSolve, sizeof(kSigSuspSolve), &OnSuspensionSolveGainMid, "RaceCarChassis::solveSuspensionCore")) {
+            tx.Commit();
+            suspOk = true;
+        }
+    }
+
+    bool forceFieldOk = false;
+    {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
+        if (tx.AddInlineVerified(
+                g_forceFieldComputeHook,
+                kAddrForceFieldCompute,
+                kAddrForceFieldComputeEnd,
+                kSigForceFieldCompute,
+                sizeof(kSigForceFieldCompute),
+                reinterpret_cast<void*>(&hkForceFieldComputeForceAndMag),
+                "ClientForceFieldEntity::computeForceAndMagnitude",
+                true)) {
+            tx.Commit();
+            forceFieldOk = true;
+        }
+    }
+
+    bool contactDecayOk = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrContactDecaySite, kAddrContactDecayStart, kAddrContactDecayEnd, "RaceVehicleContactListener::decayPostStep", true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
+        if (tx.AddMidVerified(g_contactDecayHook, kAddrContactDecaySite, kSigContactDecay, sizeof(kSigContactDecay), &OnContactDecayMid, "RaceVehicleContactListener::decayPostStep")) {
+            tx.Commit();
+            contactDecayOk = true;
+        }
+    }
+
+    bool wheelSpinOk = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrWheelSpinFixedSite, kAddrWheelSpinFixedStart, kAddrWheelSpinFixedEnd, "WheelNFS::integrateSpinFixed30Hz", true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
+        if (tx.AddMidVerified(g_wheelSpinSlowMoHook, kAddrWheelSpinFixedSite, kSigWheelSpinFixed, sizeof(kSigWheelSpinFixed), &OnWheelSpinFixed30HzMid, "WheelNFS::integrateSpinFixed30Hz")) {
+            tx.Commit();
+            wheelSpinOk = true;
+        }
+    }
+
+    if (!suspOk && !forceFieldOk && !contactDecayOk && !wheelSpinOk) {
+        g_physicsFixesInstalled.store(false, std::memory_order_release);
+    }
+
+    ru::log::Info(
+        "VehicleInterpolation: slow-mo physics fixes installed (suspGain=%d, forceField=%d, contactDecay=%d, wheelSpin=%d).",
+        suspOk ? 1 : 0, forceFieldOk ? 1 : 0, contactDecayOk ? 1 : 0, wheelSpinOk ? 1 : 0);
+}
+
+void ShutdownSlowMoPhysicsFixes() noexcept {
+    if (!g_physicsFixesInstalled.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (*g_suspSlowMoHook) {
+        (void)g_suspSlowMoHook->disable();
+    }
+    if (*g_forceFieldComputeHook) {
+        (void)g_forceFieldComputeHook->disable();
+    }
+    if (*g_contactDecayHook) {
+        (void)g_contactDecayHook->disable();
+    }
+    if (*g_wheelSpinSlowMoHook) {
+        (void)g_wheelSpinSlowMoHook->disable();
+    }
+    if (ru::hooks::DrainActiveCalls(g_activePhysicsFixCalls, 200)) {
+        if (*g_suspSlowMoHook) {
+            g_suspSlowMoHook->reset();
+        }
+        if (*g_forceFieldComputeHook) {
+            g_forceFieldComputeHook->reset();
+        }
+        if (*g_contactDecayHook) {
+            g_contactDecayHook->reset();
+        }
+        if (*g_wheelSpinSlowMoHook) {
+            g_wheelSpinSlowMoHook->reset();
+        }
+    } else {
+        ru::log::Warn("VehicleInterpolation: %u physics fix hook call(s) still active at shutdown; leaking trampoline.",
+                      g_activePhysicsFixCalls.load(std::memory_order_acquire));
+    }
+}
+
 } // namespace
 
 bool IsVehicleInterpolationActive() {
@@ -760,6 +1004,14 @@ void ApplyVehicleInterpolation() {
     ru::log::Info(
         "VehicleInterpolation: applied prediction/replication (%s) worldTransform + chassis/body(+0x7D0)/RPM interpolation.",
         repPatched ? "OK" : "SKIPPED");
+
+    // 6. Slow-mo & sub-dt physics fixes (active under Photo Mode slow-mo TimeScale down to 0.05
+    //    and vanilla crash slow-mo; bit-exact at normal 30 Hz TimeScale == 1.0).
+    InstallSlowMoPhysicsFixes();
+}
+
+void ShutdownVehicleInterpolation() noexcept {
+    ShutdownSlowMoPhysicsFixes();
 }
 
 } // namespace ru::interp
