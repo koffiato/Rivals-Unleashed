@@ -3,6 +3,21 @@ cmake_minimum_required(VERSION 3.20)
 
 project(RivalsUnleashed VERSION 1.5.0 LANGUAGES C CXX)
 
+set(RU_VERSION_PRERELEASE "rc2")
+if(RU_VERSION_PRERELEASE STREQUAL "")
+    set(RU_VERSION_STRING "${PROJECT_VERSION}")
+    set(RU_VERSION_IS_PRERELEASE 0)
+else()
+    set(RU_VERSION_STRING "${PROJECT_VERSION}-${RU_VERSION_PRERELEASE}")
+    set(RU_VERSION_IS_PRERELEASE 1)
+endif()
+
+configure_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/loader/Version.h.in
+    ${CMAKE_CURRENT_BINARY_DIR}/generated/loader/Version.h
+    @ONLY
+)
+
 if(NOT WIN32)
     message(FATAL_ERROR "RivalsUnleashed only supports Windows.")
 endif()
@@ -84,6 +99,7 @@ add_library(ru_common STATIC
 )
 target_include_directories(ru_common PUBLIC
     ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_BINARY_DIR}/generated
     ${CMAKE_SOURCE_DIR}/external/safetyhook
 )
 target_compile_definitions(ru_common PUBLIC
