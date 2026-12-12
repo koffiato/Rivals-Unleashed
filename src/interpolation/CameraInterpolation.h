@@ -42,10 +42,14 @@ void NotifyPhotoModeCameraExit() noexcept;
 // Returns the most recent live gameplay camera transform and vertical FoV (degrees).
 bool GetLastGameplayCameraPose(fb::LinearTransform& outTransform, float& outFovDegrees) noexcept;
 
-// Returns the most recent interpolated 3D world focus point (shot.focus, falling back to
-// shot.safeTarget / shot.target) and distance (meters) from the active CinebotCamera.
-// Returns false if no valid Cinebot focus point has been published yet.
-bool GetLastCinebotFocus(fb::Vec3& outFocusWorld, float& outFocusDist) noexcept;
+// Returns the most recent interpolated 3D world look-at target point (shot.target) and distance
+// (meters) from the active CinebotCamera. If outIsExternalDriving is non-null, writes whether the
+// active Cinebot shot came from ExternalDrivingControllerEntity (shot.safeTargetValid == true).
+// Returns false if no valid Cinebot target point has been published yet.
+bool GetLastCinebotFocus(
+    fb::Vec3& outFocusWorld,
+    float& outFocusDist,
+    bool* outIsExternalDriving = nullptr) noexcept;
 
 // Returns the most recent interpolated 3D distance (meters) from the active CinebotCamera
 // position to its composed focus/look-at point, or <= 0.0f if unavailable.

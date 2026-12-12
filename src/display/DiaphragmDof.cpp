@@ -1633,7 +1633,7 @@ ProjectedVehicleBox ProjectVehicleObb(
         const float cvMin = (std::clamp)(vMin, 0.02f, 0.98f);
         const float cuMax = (std::clamp)(uMax, 0.02f, 0.98f);
         const float cvMax = (std::clamp)(vMax, 0.02f, 0.98f);
-        if ((cuMax - cuMin) >= 0.03f && (cvMax - cvMin) >= 0.03f &&
+        if ((cuMax - cuMin) >= 0.012f && (cvMax - cvMin) >= 0.012f &&
             std::isfinite(zMin) && std::isfinite(zMax) && zMax >= zMin) {
             res.hasBox   = true;
             res.uvMin[0] = cuMin;
@@ -1645,6 +1645,71 @@ ProjectedVehicleBox ProjectVehicleObb(
         }
     }
     return res;
+}
+
+bool ProjectWorldPointToUv(
+    const float worldPt[3],
+    const float camXf[16],
+    const float camProj[16],
+    float& outU,
+    float& outV) noexcept {
+    const float px = worldPt[0] - camXf[12];
+    const float py = worldPt[1] - camXf[13];
+    const float pz = worldPt[2] - camXf[14];
+    const float vx = px * camXf[0] + py * camXf[1] + pz * camXf[2];
+    const float vy = px * camXf[4] + py * camXf[5] + pz * camXf[6];
+    const float vz = px * camXf[8] + py * camXf[9] + pz * camXf[10];
+    const float clipX = vx * camProj[0] + vy * camProj[4] + vz * camProj[8]  + camProj[12];
+    const float clipY = vx * camProj[1] + vy * camProj[5] + vz * camProj[9]  + camProj[13];
+    const float clipW = vx * camProj[3] + vy * camProj[7] + vz * camProj[11] + camProj[15];
+    if (!std::isfinite(clipW) || clipW <= 0.25f) {
+        return false;
+    }
+    const float invW = 1.0f / clipW;
+    const float u = 0.5f + 0.5f * (clipX * invW);
+    const float v = 0.5f - 0.5f * (clipY * invW);
+    if (!std::isfinite(u) || !std::isfinite(v)) {
+        return false;
+    }
+    outU = u;
+    outV = v;
+    return true;
+}
+
+float UvDistToBox(float u, float v, const float uvMin[2], const float uvMax[2]) noexcept {
+    const float du = (u < uvMin[0]) ? (uvMin[0] - u) : ((u > uvMax[0]) ? (u - uvMax[0]) : 0.0f);
+    const float dv = (v < uvMin[1]) ? (uvMin[1] - v) : ((v > uvMax[1]) ? (v - uvMax[1]) : 0.0f);
+    return std::sqrt(du * du + dv * dv);
+}
+
+float UvDistToBoxCenter(float u, float v, const float uvMin[2], const float uvMax[2]) noexcept {
+    const float cu = 0.5f * (uvMin[0] + uvMax[0]);
+    const float cv = 0.5f * (uvMin[1] + uvMax[1]);
+    const float du = u - cu;
+    const float dv = v - cv;
+    return std::sqrt(du * du + dv * dv);
+}
+
+void PadAfBoxRect(const float uvMin[2], const float uvMax[2], float outRect[4]) noexcept {
+    constexpr float kMinAfSpan = 0.045f;
+    float u0 = uvMin[0];
+    float v0 = uvMin[1];
+    float u1 = uvMax[0];
+    float v1 = uvMax[1];
+    if ((u1 - u0) < kMinAfSpan) {
+        const float cu = 0.5f * (u0 + u1);
+        u0 = (std::clamp)(cu - 0.5f * kMinAfSpan, 0.02f, 0.98f);
+        u1 = (std::clamp)(cu + 0.5f * kMinAfSpan, 0.02f, 0.98f);
+    }
+    if ((v1 - v0) < kMinAfSpan) {
+        const float cv = 0.5f * (v0 + v1);
+        v0 = (std::clamp)(cv - 0.5f * kMinAfSpan, 0.02f, 0.98f);
+        v1 = (std::clamp)(cv + 0.5f * kMinAfSpan, 0.02f, 0.98f);
+    }
+    outRect[0] = u0;
+    outRect[1] = v0;
+    outRect[2] = u1;
+    outRect[3] = v1;
 }
 
 bool ExtractDrawSpriteDofInputsSeh(
@@ -2166,14 +2231,21 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
         const bool isHideoutVisEnv        = (in.vanillaFocusDist >= 1.0f) && (in.vanillaFarEnd <= 20.0f);
         const bool isGameplayOrTransition = (in.vanillaFocusDist > 0.5f)  && (in.vanillaFarEnd > 20.0f);
 
-        fb::Vec3 cinebotFocusWorld{};
-        float    cinebotDist       = -1.0f;
-        const bool hasCinebotFocus = ru::interp::GetLastCinebotFocus(cinebotFocusWorld, cinebotDist);
-        if (!hasCinebotFocus) {
+        const bool isTimelineCutscene     = ru::interp::IsActiveCameraTimelineCutscene();
+        fb::Vec3   cinebotFocusWorld{};
+        float      cinebotDist            = -1.0f;
+        bool       cinebotIsExternalDrive = false;
+        const bool rawHasCinebotFocus     =
+            !isTimelineCutscene &&
+            ru::interp::GetLastCinebotFocus(cinebotFocusWorld, cinebotDist, &cinebotIsExternalDrive);
+        if (!rawHasCinebotFocus && !isTimelineCutscene) {
             cinebotDist = ru::interp::GetLastCinebotTargetDistance();
         }
         const bool hasCinebotDist =
+            !isTimelineCutscene &&
             std::isfinite(cinebotDist) && (cinebotDist >= 1.0f) && (cinebotDist <= 250.0f);
+        // Never trust a 3D Cinebot target point whose distance is out of range (or stale under a Timeline camera).
+        const bool hasCinebotFocus = rawHasCinebotFocus && hasCinebotDist;
 
         float localCarToFocusDist = 1e6f;
         if (in.hasLiveCarFocus && hasCinebotFocus) {
@@ -2186,105 +2258,115 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
             }
         }
 
+        // ExternalDrivingControllerEntity (Chase / Far Chase / Look Back) is the sole Cinebot controller
+        // that sets shot.safeTargetValid == true, while Hood / Bumper driving sits within 2.5m of the car.
+        // Any other active non-Hideout camera (Event Start / Pursuit Reveal / Takedown / Crash / Garage Exit /
+        // Timeline Cutscene) is treated as cinematic even if Frostbite's VisEnv flips vanillaFocusDist > 0.5m
+        // mid-sweep (as happens during Pursuit / Event start sweeps).
+        const bool isHoodOrBumperDriving =
+            isGameplayOrTransition && in.hasLiveCarFocus && (in.camToCarDist <= 2.5f);
+        const bool isCinematicCamera =
+            !isHideoutVisEnv && !isHoodOrBumperDriving &&
+            (isTimelineCutscene || !isGameplayOrTransition ||
+             (hasCinebotFocus && !cinebotIsExternalDrive));
+
         // Select a non-player targeted vehicle (event-start sweeps, Interceptor/Hot Pursuit reveals,
-        // AI crash/takedown cameras) whenever Cinebot's 3D shot.focus or sightline explicitly points
-        // away from the player car onto another live vehicle in VehicleInterpolation's active table.
-        // During normal driving (Chase / Hood / Bumper), Cinebot stays locked on the player car
-        // (localCarToFocusDist < 5m or camToCarDist <= 2.5m), so traffic/rivals never steal focus.
+        // AI crash/takedown cameras) whenever a cinematic camera targets or frames another live vehicle.
+        // Normal driving (ExternalDrivingControllerEntity / Hood / Bumper) has isCinematicCamera == false,
+        // so traffic, oncoming cops, or Look Back never steal focus.
         bool                hasTargetedOtherVehicle = false;
         ProjectedVehicleBox targetedOtherBox{};
-        if (!isHideoutVisEnv && in.hasCamMatrices) {
-            const bool allowOtherSearch = isGameplayOrTransition
-                ? ((!in.hasLiveCarFocus || in.camToCarDist > 2.5f) &&
-                   ((hasCinebotFocus && (!in.hasLiveCarFocus || localCarToFocusDist > 5.0f)) ||
-                    ((!in.hasLiveCarFocus || !in.hasCarScreenBox) && ru::interp::IsActiveCameraTimelineCutscene())))
-                : (!in.hasLiveCarFocus || !in.hasCarScreenBox ||
-                   (hasCinebotFocus && localCarToFocusDist > 3.5f));
+        if (isCinematicCamera && in.hasCamMatrices) {
+            float aimU = 0.5f;
+            float aimV = 0.5f;
+            if (hasCinebotFocus) {
+                const float focusPt[3] = {cinebotFocusWorld.x, cinebotFocusWorld.y, cinebotFocusWorld.z};
+                float projU = 0.5f, projV = 0.5f;
+                if (ProjectWorldPointToUv(focusPt, in.camXf, in.camProj, projU, projV) &&
+                    projU >= 0.05f && projU <= 0.95f && projV >= 0.05f && projV <= 0.95f) {
+                    aimU = projU;
+                    aimV = projV;
+                }
+            }
 
-            if (allowOtherSearch) {
-                ru::interp::ActiveVehicleSnapshot vehs[32]{};
-                const size_t vehCount =
-                    ru::interp::SnapshotActiveVehicleTransforms(in.camPos, 250.0f, vehs, 32u);
-                if (vehCount > 0u) {
-                    // Build unit camera/focus aim ray (note: Frostbite camera forward is -camXf[8..10]).
-                    float rayDir[3] = {-in.camXf[8], -in.camXf[9], -in.camXf[10]};
+            const bool  localOnScreen   = in.hasLiveCarFocus && in.hasCarScreenBox;
+            const float localEdgeDist   = localOnScreen
+                ? UvDistToBox(aimU, aimV, in.carUvMin, in.carUvMax)
+                : 1.0f;
+            const float localCenterDist = localOnScreen
+                ? UvDistToBoxCenter(aimU, aimV, in.carUvMin, in.carUvMax)
+                : 1.0f;
+
+            ru::interp::ActiveVehicleSnapshot vehs[32]{};
+            const size_t vehCount =
+                ru::interp::SnapshotActiveVehicleTransforms(in.camPos, 250.0f, vehs, 32u);
+            if (vehCount > 0u) {
+                const bool hasRealCinebotDepth =
+                    hasCinebotFocus && (std::fabs(cinebotDist - 5.0f) > 0.25f);
+                float bestScore = 1e9f;
+                for (size_t i = 0; i < vehCount; ++i) {
+                    if (reinterpret_cast<uintptr_t>(vehs[i].component) == in.localCarComp) {
+                        continue;
+                    }
+                    const ProjectedVehicleBox box =
+                        ProjectVehicleObb(vehs[i].transform, in.camXf, in.camProj, true);
+                    if (!box.hasFocus || !box.hasBox || box.dist < 1.2f || box.dist > 250.0f) {
+                        continue;
+                    }
+
+                    float dFocus3d = 1e6f;
                     if (hasCinebotFocus) {
-                        const float fx = cinebotFocusWorld.x - in.camPos[0];
-                        const float fy = cinebotFocusWorld.y - in.camPos[1];
-                        const float fz = cinebotFocusWorld.z - in.camPos[2];
-                        const float fLen = std::sqrt(fx * fx + fy * fy + fz * fz);
-                        if (std::isfinite(fLen) && fLen > 0.25f) {
-                            rayDir[0] = fx / fLen;
-                            rayDir[1] = fy / fLen;
-                            rayDir[2] = fz / fLen;
-                        }
+                        const float fx = box.center[0] - cinebotFocusWorld.x;
+                        const float fy = box.center[1] - cinebotFocusWorld.y;
+                        const float fz = box.center[2] - cinebotFocusWorld.z;
+                        dFocus3d = std::sqrt(fx * fx + fy * fy + fz * fz);
+                    }
+
+                    const float candEdgeDist   = UvDistToBox(aimU, aimV, box.uvMin, box.uvMax);
+                    const float candCenterDist = UvDistToBoxCenter(aimU, aimV, box.uvMin, box.uvMax);
+
+                    float candScore = 1e9f;
+                    if (hasCinebotFocus && std::isfinite(dFocus3d) && dFocus3d <= 6.5f &&
+                        (!in.hasLiveCarFocus || (dFocus3d + 1.5f < localCarToFocusDist))) {
+                        // Tier 0: Cinebot's 3D shot.target sits directly on/adjacent to this vehicle
+                        // and strictly closer to it than to the player car.
+                        candScore = dFocus3d;
                     } else {
-                        const float rLen = std::sqrt(rayDir[0] * rayDir[0] + rayDir[1] * rayDir[1] + rayDir[2] * rayDir[2]);
-                        if (std::isfinite(rLen) && rLen > 1e-4f) {
-                            rayDir[0] /= rLen;
-                            rayDir[1] /= rLen;
-                            rayDir[2] /= rLen;
+                        // Tier 1: Scale-invariant screen-space hero framing (handles 5m-normalized
+                        // TargetingComposer, off-center ScreenSpaceComposer sweeps, and Timeline cameras
+                        // when the player car has left the frame or slid to the edge while this vehicle
+                        // occupies the center of the camera's view).
+                        const bool localOffScreen = !localOnScreen;
+                        const bool localPushedToEdge =
+                            localOnScreen &&
+                            (localEdgeDist > 0.08f || localCenterDist > 0.26f) &&
+                            (!hasCinebotFocus || localCarToFocusDist > 4.0f);
+                        if ((localOffScreen && (candEdgeDist <= 0.16f || candCenterDist <= 0.25f)) ||
+                            (localPushedToEdge && candEdgeDist <= 0.12f && (candCenterDist + 0.08f < localCenterDist))) {
+                            const float depthTie = hasRealCinebotDepth
+                                ? (0.02f * std::fabs(box.dist - cinebotDist))
+                                : 0.0f;
+                            candScore = 10.0f + candEdgeDist * 20.0f + candCenterDist * 10.0f + depthTie;
                         }
                     }
 
-                    float bestScore = 1e9f;
-                    for (size_t i = 0; i < vehCount; ++i) {
-                        if (reinterpret_cast<uintptr_t>(vehs[i].component) == in.localCarComp) {
-                            continue;
-                        }
-                        const ProjectedVehicleBox box =
-                            ProjectVehicleObb(vehs[i].transform, in.camXf, in.camProj, true);
-                        if (!box.hasFocus || !box.hasBox || box.dist < 1.2f || box.dist > 250.0f) {
-                            continue;
-                        }
-
-                        float dFocus3d = 1e6f;
-                        if (hasCinebotFocus) {
-                            const float fx = box.center[0] - cinebotFocusWorld.x;
-                            const float fy = box.center[1] - cinebotFocusWorld.y;
-                            const float fz = box.center[2] - cinebotFocusWorld.z;
-                            dFocus3d = std::sqrt(fx * fx + fy * fy + fz * fz);
-                        }
-
-                        const float rx = box.center[0] - in.camPos[0];
-                        const float ry = box.center[1] - in.camPos[1];
-                        const float rz = box.center[2] - in.camPos[2];
-                        const float along = rx * rayDir[0] + ry * rayDir[1] + rz * rayDir[2];
-                        if (along <= 0.5f) {
-                            continue;
-                        }
-                        const float px = rx - along * rayDir[0];
-                        const float py = ry - along * rayDir[1];
-                        const float pz = rz - along * rayDir[2];
-                        const float rayPerp = std::sqrt(px * px + py * py + pz * pz);
-
-                        float candScore = 1e9f;
-                        if (hasCinebotFocus && std::isfinite(dFocus3d) && dFocus3d <= 6.0f) {
-                            // Tier 0: Cinebot's 3D shot.focus sits directly on/adjacent to this vehicle.
-                            candScore = dFocus3d;
-                        } else if (std::isfinite(rayPerp) && rayPerp <= 2.5f &&
-                                   (!isGameplayOrTransition || !in.hasCarScreenBox)) {
-                            // Tier 1: camera aim ray passes right through this vehicle (handles 5m-normalized
-                            // shot.target modes and Timeline sweep-back shots where local car left frame).
-                            const float depthPenalty = hasCinebotDist ? (0.04f * std::fabs(along - cinebotDist)) : 0.0f;
-                            candScore = 10.0f + rayPerp + depthPenalty;
-                        }
-
-                        if (candScore < bestScore) {
-                            bestScore               = candScore;
-                            targetedOtherBox        = box;
-                            hasTargetedOtherVehicle = true;
-                        }
+                    if (candScore < bestScore) {
+                        bestScore               = candScore;
+                        targetedOtherBox        = box;
+                        hasTargetedOtherVehicle = true;
                     }
                 }
             }
         }
 
+        const bool hasNonNormalizedCinebotDist =
+            hasCinebotFocus && (std::fabs(cinebotDist - 5.0f) > 0.15f);
         const bool isCinebotFallbackTarget =
-            (!isHideoutVisEnv && !isGameplayOrTransition) &&
-            !hasTargetedOtherVehicle && hasCinebotDist && in.hasLiveCarFocus &&
-            ((hasCinebotFocus && localCarToFocusDist > 6.0f) ||
-             (!hasCinebotFocus && std::fabs(in.camToCarDist - cinebotDist) > 6.0f));
+            isCinematicCamera && !hasTargetedOtherVehicle && hasNonNormalizedCinebotDist &&
+            (!in.hasLiveCarFocus || !in.hasCarScreenBox || localCarToFocusDist > 6.0f);
+        const bool isOffScreenCinematicCenterAf =
+            isCinematicCamera && !hasTargetedOtherVehicle && !isCinebotFallbackTarget &&
+            (!in.hasLiveCarFocus || (!in.hasCarScreenBox && in.camToCarDist >= 2.5f));
 
         float targetFStop   = 4.0f;
         float targetAfBlend = 1.0f;
@@ -2295,12 +2377,17 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
             targetAfBlend = 1.0f;
             curMode       = 2;
             modeLabel     = "Garage";
-        } else if (hasTargetedOtherVehicle) {
+        } else if (hasTargetedOtherVehicle || isCinebotFallbackTarget || isOffScreenCinematicCenterAf) {
             targetFStop   = 4.0f;
             targetAfBlend = 1.0f;
             curMode       = 4;
             modeLabel     = "Target/Event";
-        } else if (isGameplayOrTransition) {
+        } else if (isCinematicCamera) {
+            targetFStop   = 4.0f;
+            targetAfBlend = 1.0f;
+            curMode       = 3;
+            modeLabel     = "Exit/Crash";
+        } else {
             targetFStop   = 11.0f;
             targetAfBlend = 0.0f;
             curMode       = 1;
@@ -2338,22 +2425,31 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
             // Event start sweep / Interceptor reveal / AI takedown camera: project the exact 3D OBB
             // of the targeted vehicle so GPU AF locks cleanly onto it as the camera sweeps.
             anchorCarDist   = (std::clamp)(targetedOtherBox.dist, 1.0f, 250.0f);
-            fcb.afUvRect[0] = targetedOtherBox.uvMin[0];
-            fcb.afUvRect[1] = targetedOtherBox.uvMin[1];
-            fcb.afUvRect[2] = targetedOtherBox.uvMax[0];
-            fcb.afUvRect[3] = targetedOtherBox.uvMax[1];
+            PadAfBoxRect(targetedOtherBox.uvMin, targetedOtherBox.uvMax, fcb.afUvRect);
             zBracketMin     = (std::max)(targetedOtherBox.zMin - 0.35f, 0.35f);
             zBracketMax     = targetedOtherBox.zMax + 0.35f;
             usedCarObb      = true;
         } else if (isCinebotFallbackTarget) {
-            // Fallback when VehicleInterpolation is inactive or Cinebot is mid-sweep between vehicles.
+            // Fallback when targeted subject is non-race (heli/traffic/roadblock) or mid-sweep.
             anchorCarDist   = (std::clamp)(cinebotDist, 1.2f, 250.0f);
             fcb.afUvRect[0] = 0.28f;
             fcb.afUvRect[1] = 0.26f;
             fcb.afUvRect[2] = 0.72f;
             fcb.afUvRect[3] = 0.74f;
-            zBracketMin     = (std::max)(anchorCarDist - 2.8f, 0.35f);
-            zBracketMax     = anchorCarDist + 2.8f;
+            zBracketMin     = (std::max)(anchorCarDist - 3.5f, 0.35f);
+            zBracketMax     = anchorCarDist + 3.5f;
+        } else if (isOffScreenCinematicCenterAf) {
+            // Cinematic camera with player car off-screen and no matched race vehicle / 3D Cinebot depth:
+            // sample the centered subject in frame instead of focusing on the off-screen player car behind camera.
+            anchorCarDist   = hasCinebotDist
+                ? (std::clamp)(cinebotDist, 1.2f, 250.0f)
+                : (std::clamp)(in.vanillaFocusDist, 1.5f, 250.0f);
+            fcb.afUvRect[0] = 0.32f;
+            fcb.afUvRect[1] = 0.28f;
+            fcb.afUvRect[2] = 0.68f;
+            fcb.afUvRect[3] = 0.68f;
+            zBracketMin     = 0.35f;
+            zBracketMax     = 250.0f;
         } else if (in.hasLiveCarFocus) {
             // Player car present (Gameplay, Garage Exit, Player Crashes):
             // Hood/Bumper (< 2.2m) focuses 10m down the road ONLY in Gameplay/Transition, never in close crashes.
@@ -2361,10 +2457,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
                 ? 10.0f
                 : (std::clamp)(in.camToCarDist, 1.0f, 500.0f);
             if (in.hasCarScreenBox) {
-                fcb.afUvRect[0] = in.carUvMin[0];
-                fcb.afUvRect[1] = in.carUvMin[1];
-                fcb.afUvRect[2] = in.carUvMax[0];
-                fcb.afUvRect[3] = in.carUvMax[1];
+                PadAfBoxRect(in.carUvMin, in.carUvMax, fcb.afUvRect);
                 zBracketMin     = (std::max)(in.carZMin - 0.35f, 0.35f);
                 zBracketMax     = in.carZMax + 0.35f;
                 usedCarObb      = true;
@@ -2471,9 +2564,10 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
         }
         const double logCadence = inTransition ? 0.35 : ((curMode == 1) ? 999999.0 : 1.0);
         if (!dofDisabledInScene && (modeChanged || sinceLogSec >= logCadence)) {
-            log::Debug("DiaphragmDof: [%s] %.1fmm f/%.1f->f/%.1f on %ux%u (S=%.2fm, afSurf=%.2fm, anchor=%.2fm, afBlend=%.2f, afRaw=%.2fm, cFoc=%.2fm, zBox=[%.2f..%.2f], carBox=%d [%.2f..%.2f,%.2f..%.2f], vFoV=%.1fdeg, cocScale=%.2fpx).",
+            log::Debug("DiaphragmDof: [%s] %.1fmm f/%.1f->f/%.1f on %ux%u (S=%.2fm, afSurf=%.2fm, anchor=%.2fm, afBlend=%.2f, afRaw=%.2fm, cFoc=%.2fm, extDrv=%d, zBox=[%.2f..%.2f], carBox=%d [%.2f..%.2f,%.2f..%.2f], vFoV=%.1fdeg, cocScale=%.2fpx).",
                        modeLabel, fMm, liveN, targetFStop, fullW, fullH, S, carSurfaceAfM, anchorCarDist,
                        g_liveAfBlend, g_afLastRawMeters, hasCinebotDist ? cinebotDist : -1.0f,
+                       cinebotIsExternalDrive ? 1 : 0,
                        zBracketMin, zBracketMax, usedCarObb ? 1 : 0,
                        fcb.afUvRect[0], fcb.afUvRect[2], fcb.afUvRect[1], fcb.afUvRect[3],
                        in.liveVerticalFovDeg, cocScalePx);
