@@ -84,6 +84,7 @@ add_library(ru_common STATIC
     src/display/MotionBlurFix.cpp
     src/display/OcclusionScaleFix.cpp
     src/display/ResampleFix.cpp
+    src/display/SamplerBiasFix.cpp
     src/display/SmaaT2xFix.cpp
     src/photomode/PhotoMode.cpp
     src/photomode/PhotoModeCamera.cpp

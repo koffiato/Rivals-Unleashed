@@ -19,6 +19,7 @@
 #include "display/MotionBlurFix.h"
 #include "display/OcclusionScaleFix.h"
 #include "display/ResampleFix.h"
+#include "display/SamplerBiasFix.h"
 #include "display/SmaaT2xFix.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/PathfindingFix.h"
@@ -222,6 +223,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         "OcclusionScaleFix",
         [](const Config&) { display::InstallOcclusionScaleFix(); },
         []() { display::ShutdownOcclusionScaleFix(); },
+    },
+    {
+        "SamplerBiasFix",
+        [](const Config&) { display::InstallSamplerBiasFix(); },
+        []() { display::ShutdownSamplerBiasFix(); },
     },
     {
         "DiaphragmDof",
