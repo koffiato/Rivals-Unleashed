@@ -181,7 +181,7 @@ void UnwindContextFramesSeh(const CONTEXT* initialCtx, UnwindResult* out) noexce
     }
 }
 
-void FormatAddressSymbol(uintptr_t addr, char* outBuf, size_t outSize) noexcept {
+void FormatAddressSymbol(uintptr_t addr, char* outBuf, size_t outSize, bool allowModuleLookup = false) noexcept {
     if (outSize == 0) {
         return;
     }
@@ -217,6 +217,30 @@ void FormatAddressSymbol(uintptr_t addr, char* outBuf, size_t outSize) noexcept 
     if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) != 0 &&
         mbi.AllocationBase != nullptr) {
         const auto modBase = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+        if (allowModuleLookup && mbi.Type == MEM_IMAGE) {
+            char modPath[MAX_PATH]{};
+            const DWORD len = GetModuleFileNameA(
+                reinterpret_cast<HMODULE>(mbi.AllocationBase),
+                modPath,
+                static_cast<DWORD>(sizeof(modPath)));
+            if (len > 0 && len < sizeof(modPath)) {
+                const char* baseName = modPath;
+                for (const char* p = modPath; *p != '\0'; ++p) {
+                    if (*p == '\\' || *p == '/') {
+                        baseName = p + 1;
+                    }
+                }
+                if (baseName[0] != '\0') {
+                    std::snprintf(
+                        outBuf,
+                        outSize,
+                        "%s+0x%llX",
+                        baseName,
+                        static_cast<unsigned long long>(addr - modBase));
+                    return;
+                }
+            }
+        }
         std::snprintf(
             outBuf,
             outSize,
@@ -378,7 +402,7 @@ void CaptureProcessHangReport(double stallSeconds, uint64_t frameCount) {
         size_t pos = 0;
         for (size_t i = 0; i < unwound.count && pos + 80 < sizeof(stackLine); ++i) {
             char sym[96]{};
-            FormatAddressSymbol(unwound.frames[i], sym, sizeof(sym));
+            FormatAddressSymbol(unwound.frames[i], sym, sizeof(sym), true);
             if (std::strstr(sym, "NFS14.exe") != nullptr ||
                 std::strstr(sym, "dinput8") != nullptr ||
                 std::strstr(sym, "dxgi") != nullptr ||
@@ -524,7 +548,7 @@ LONG WINAPI Hooked_UnhandledExceptionFilter(PEXCEPTION_POINTERS ep) {
                              : 0;
             for (size_t i = 0; i < unwound.count && pos + 96 < sizeof(stackLine); ++i) {
                 char sym[96]{};
-                FormatAddressSymbol(unwound.frames[i], sym, sizeof(sym));
+                FormatAddressSymbol(unwound.frames[i], sym, sizeof(sym), true);
                 const int n = std::snprintf(
                     stackLine + pos,
                     sizeof(stackLine) - pos,
