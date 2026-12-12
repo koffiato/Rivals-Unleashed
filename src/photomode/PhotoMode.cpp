@@ -72,7 +72,11 @@ constexpr size_t    kOffMpSubSMCurrentState     = 0xE0ULL;        // Multiplayer
 constexpr size_t    kOffStateName               = 0x98ULL;        // State::m_name (const char*)
 
 constexpr uintptr_t kGlobalLocalPlayerVehicle   = 0x141D89B58ULL; // ClientRaceVehicleEntity*
-constexpr uintptr_t kAddrWindowFocusFlag        = 0x1419FBB21ULL; // uint8 != 0 when focused
+constexpr uintptr_t kGlobalPopupRootWidgetPtr   = 0x141D9ECE8ULL; // ClientUIMenuPopupRootWidgetEntity*
+constexpr uintptr_t kVtablePopupRootWidget      = 0x1415BD740ULL;
+constexpr size_t    kOffPopupListPopUp          = 0x198ULL;       // eastl::list sentinel (next == &self when empty)
+constexpr size_t    kOffPopupListKeyboard       = 0x1C0ULL;
+constexpr size_t    kOffPopupListQrCode         = 0x1E8ULL;
 
 // AllDrive world-entry intro widget (ClientUIEnterWorldServerListWidgetEntity in win32/levels/hp2/uienterworldserverlist)
 // and flow LetterBoxUpdater (ClientLetterBoxEntity singleton)
@@ -110,7 +114,7 @@ constexpr uint8_t   kSigEnterWorldDeinit[16]     = {
     0x55, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x50, 0x48,
 };
 
-// InputCache::getLevel (0x14028AB50..0x14028AB8A) — 32 gameplay callers
+// InputManager::getLevel on BorderInputNode (0x14028AB50..0x14028AB8A; +0x70 = 213-element InputConcept array)
 constexpr uintptr_t kAddrInputCacheGetLevel     = 0x14028AB50ULL;
 constexpr uintptr_t kAddrInputCacheGetLevelEnd  = 0x14028AB8AULL;
 constexpr uint8_t   kSigInputCacheGetLevel[16]  = {
@@ -408,8 +412,24 @@ ULONGLONG GetMonotonicTimeMs() noexcept {
 }
 
 bool IsWindowFocusedSeh() noexcept {
+    return ru::display::IsGameWindowForeground();
+}
+
+bool IsModalPopupActiveSeh() noexcept {
     __try {
-        return *reinterpret_cast<const uint8_t*>(kAddrWindowFocusFlag) != 0u;
+        const uintptr_t popupRoot = *reinterpret_cast<const uintptr_t*>(kGlobalPopupRootWidgetPtr);
+        if (!ru::seh::IsPlausibleUserPtr(popupRoot) ||
+            *reinterpret_cast<const uintptr_t*>(popupRoot) != kVtablePopupRootWidget) {
+            return false;
+        }
+        const auto isListNonEmpty = [popupRoot](size_t listOff) noexcept -> bool {
+            const uintptr_t sentinel = popupRoot + listOff;
+            const uintptr_t head     = *reinterpret_cast<const uintptr_t*>(sentinel);
+            return head != 0ULL && head != sentinel;
+        };
+        return isListNonEmpty(kOffPopupListPopUp) ||
+               isListNonEmpty(kOffPopupListKeyboard) ||
+               isListNonEmpty(kOffPopupListQrCode);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -688,7 +708,8 @@ bool CanEnterPhotoMode() noexcept {
     if (!snap.inGame || !snap.serverReady || !snap.hasPlayerCar ||
         snap.inGarage || snap.drivingMenuOpen ||
         snap.enterWorldIntroActive || snap.cinematicLetterBoxActive ||
-        !snap.allDriveDrivingOk || !IsPhotoModeUiReady()) {
+        !snap.allDriveDrivingOk || !IsPhotoModeUiReady() ||
+        ru::interp::IsActiveCameraTimelineCutscene() || IsModalPopupActiveSeh()) {
         return false;
     }
     return true;
@@ -702,7 +723,8 @@ bool IsSessionStillSafeWhileActive() noexcept {
     return snap.inGame && snap.serverReady && snap.hasPlayerCar &&
            !snap.inGarage && !snap.drivingMenuOpen &&
            !snap.enterWorldIntroActive && !snap.cinematicLetterBoxActive &&
-           snap.allDriveDrivingOk;
+           snap.allDriveDrivingOk &&
+           !ru::interp::IsActiveCameraTimelineCutscene() && !IsModalPopupActiveSeh();
 }
 
 float ResolveConfiguredCaptureScale() noexcept {

@@ -50,7 +50,7 @@ namespace {
 // 3. Active PC gamepads run through fb::XInputPad (vtable 0x1414535B0):
 //    - XInputPad::updateRumble @ 0x14034D260 (called every connected frame)
 //    - XInputSetState IAT slot @ 0x1413AB148 (thunk @ 0x140D0BFE2)
-//    - Window focus rumble gate @ 0x1419FBB21
+//    - Foreground focus checked via Win32 GetForegroundWindow() (vanilla 0x1419FBB21 is a dead constant-1 byte)
 //    - Local player ClientRaceVehicleEntity* @ [0x141D89B58]
 //    - ClientRaceVehicleEntity::setContinuousRumble @ 0x1407C7D70
 // 4. Trigger haptics port Criterion/Ghost Games' verified Frostbite console
@@ -86,7 +86,6 @@ constexpr uintptr_t kAddrXInputSetStateThunk     = 0x140D0BFE2ULL;
 constexpr uintptr_t kAddrXInputSetStateIatSlot   = 0x1413AB148ULL;
 constexpr uintptr_t kAddrVehicleContinuousRumble = 0x1407C7D70ULL;
 
-constexpr uintptr_t kAddrWindowFocusRumbleFlag   = 0x1419FBB21ULL;
 constexpr uintptr_t kAddrPadRumbleSingletonPtr   = 0x141D037E8ULL;
 constexpr uintptr_t kAddrLocalPlayerVehiclePtr   = 0x141D89B58ULL;
 constexpr uintptr_t kAddrCachedClientSettingsPtr = 0x141A4A8D0ULL; // ClientSettings* (+0x84 = PCGamepadDeadZoneCenter)
@@ -368,12 +367,12 @@ struct RawPadRumbleState {
     bool padRumbleEnabled;
 };
 
-// Reads global focus flag [0x1419FBB21] and fb::PadRumble ([0x141D037E8]) user
-// vibration settings (+0x30 scale, +0x34 enabled; see 0x140340531 & 0x14033F370).
+// Reads Win32 foreground focus (vanilla 0x1419FBB21 has zero writers and is always 1) and
+// fb::PadRumble ([0x141D037E8]) user vibration settings (+0x30 scale, +0x34 enabled).
 RawPadRumbleState ReadGlobalRumbleStateSeh() noexcept {
     RawPadRumbleState state{1.0f, false, true};
+    state.windowFocused = ru::display::IsGameWindowForeground();
     __try {
-        state.windowFocused = (*reinterpret_cast<const uint8_t*>(kAddrWindowFocusRumbleFlag) != 0);
         const auto* padRumble = *reinterpret_cast<const uint8_t* const*>(kAddrPadRumbleSingletonPtr);
         if (padRumble != nullptr) {
             state.padRumbleEnabled = (padRumble[0x34] != 0);
@@ -1049,8 +1048,8 @@ void __fastcall hkVehicleContinuousRumble(
     g_latestTelemetry.frontWheelSlip = 0.5f * (sFL + sFR);
     g_latestTelemetry.rearWheelSlip  = 0.5f * (sRL + sRR);
 
-    // Gearshift edge detection (forward gears 1..8).
-    if (!wasStale && gear >= 1.0f && g_prevGear >= 1.0f && std::fabs(gear - g_prevGear) >= 0.5f) {
+    // Gearshift edge detection (native RaceVehicle::getGear encoding: 0 = R, 1 = N, 2..9 = 1st..8th).
+    if (!wasStale && gear >= 2.0f && g_prevGear >= 2.0f && std::fabs(gear - g_prevGear) >= 0.5f) {
         g_gearShiftPending      = true;
         g_gearShiftDetectedTick = nowMs;
     }
@@ -1095,9 +1094,10 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
         ru::display::NotifyGamepadActivity();
     }
 
+    const bool windowFocused = ru::display::IsGameWindowForeground();
     const bool muteOnKeyboard =
         Config::Get().muteControllerRumbleOnKeyboard && ru::display::IsKeyboardActiveInputDevice();
-    const bool suppressRumble = simPaused || muteOnKeyboard;
+    const bool suppressRumble = simPaused || muteOnKeyboard || !windowFocused;
     if (!suppressRumble && hasPad && pad.connectedSlotPlusOne > 0 &&
         (pad.connectedSlotPlusOne - 1U) < kMaxXInputUsers) {
         g_pauseXInputSilenced[pad.connectedSlotPlusOne - 1U].store(false, std::memory_order_release);
@@ -1212,9 +1212,10 @@ DWORD WINAPI hkXInputSetState(DWORD dwUserIndex, XInputVibration* pVibration) {
     const auto origSetState = g_origXInputSetState.load(std::memory_order_acquire);
 
     const bool simPaused      = ru::engine::IsSimulationPaused();
+    const bool windowFocused  = ru::display::IsGameWindowForeground();
     const bool muteOnKeyboard =
         Config::Get().muteControllerRumbleOnKeyboard && ru::display::IsKeyboardActiveInputDevice();
-    const bool suppressRumble = simPaused || muteOnKeyboard;
+    const bool suppressRumble = simPaused || muteOnKeyboard || !windowFocused;
     if (!g_enabled.load(std::memory_order_acquire)) {
         if (dwUserIndex < kMaxXInputUsers && pVibration != nullptr) {
             if (suppressRumble) {

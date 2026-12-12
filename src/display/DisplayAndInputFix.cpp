@@ -2811,6 +2811,20 @@ bool IsKeyboardActiveInputDevice() noexcept {
     return g_keyboardActiveInputDevice.load(std::memory_order_acquire);
 }
 
+bool IsGameWindowForeground() noexcept {
+    const HWND hwnd = ResolveGameWindowHwnd();
+    if (hwnd) {
+        return IsGameWindowForeground(hwnd);
+    }
+    const HWND fg = GetForegroundWindow();
+    if (!fg || IsIconic(fg)) {
+        return false;
+    }
+    DWORD fgPid = 0u;
+    GetWindowThreadProcessId(fg, &fgPid);
+    return (fgPid == GetCurrentProcessId());
+}
+
 void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
     g_installed.store(false, std::memory_order_release);
     g_shuttingDownWindowWorker.store(true, std::memory_order_release);

@@ -39,4 +39,7 @@ void SetMouseInputSuppressed(bool suppressed) noexcept;
 void NotifyGamepadActivity() noexcept;
 bool IsKeyboardActiveInputDevice() noexcept;
 
+// Returns true when the game window is active, non-minimized, and owns Win32 foreground focus.
+bool IsGameWindowForeground() noexcept;
+
 } // namespace ru::display
