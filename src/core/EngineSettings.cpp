@@ -121,6 +121,22 @@ constexpr uint8_t kSigGameTimeIsWindowVisible[16]      = {
     0xE8, 0x83, 0x48, 0xDB, 0xFF, 0x48, 0x8B, 0xC8,
 };
 
+// Verified NFS14.exe v1.4.0.0 x64 fb::EnginePeer::sendPackets (entry .pdata 0x1404F87B0..0x1404F87E4).
+// Called unconditionally once per render frame by Server::tickFrame (0x1403F6DF0) after EnginePeer::update
+// runs dt-paced Connection::updateSendTimer (0x1404F09E0) for every connection. When m_connectionCount (+0x3A38) > 1
+// (AllDrive host with 2+ peers), `seta bpl` at 0x1404F87CD switches to a tick-count modulo path assuming 30 FPS
+// (`ceil(30/rate)` == 1 at 30 Hz), forcing m_canSendPacket = 1 on every render frame (4-5x packet flood at 120-165 FPS).
+// Zeroing bpl (`xor bpl, bpl; nop`) keeps multi-peer hosts on the dt-paced Connection::updateSendTimer path.
+constexpr uintptr_t kAddrEnginePeerSendPackets         = 0x1404F87B0ULL;
+constexpr uintptr_t kAddrEnginePeerSendPacketsEnd      = 0x1404F87E4ULL;
+constexpr uintptr_t kAddrEnginePeerMultiPeerSeta       = 0x1404F87CDULL;
+constexpr uint8_t kSigEnginePeerSendPackets[16]        = {
+    0x40, 0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x60,
+    0x83, 0xB9, 0x38, 0x3A, 0x00, 0x00, 0x01, 0x48,
+};
+constexpr uint8_t kExpectedEnginePeerMultiPeerSeta[4]  = { 0x40, 0x0F, 0x97, 0xC5 }; // seta bpl
+constexpr uint8_t kPatchedEnginePeerMultiPeerZero[4]   = { 0x40, 0x30, 0xED, 0x90 }; // xor bpl, bpl; nop
+
 // NFS14.exe section bounds for overflow-safe reflection validation:
 constexpr uintptr_t kExeScanStart  = 0x140000000ULL;
 constexpr uintptr_t kExeScanEnd    = 0x1420BD000ULL;
@@ -223,6 +239,7 @@ ru::NoDestruct<SafetyHookInline> g_settingsManagerApplyHook{};
 ru::NoDestruct<SafetyHookInline> g_consoleFlushCommandsHook{};
 ru::NoDestruct<SafetyHookMid>    g_gameTimeMode4ClampHook{};
 ru::NoDestruct<SafetyHookInline> g_gameTimeWindowVisibleHook{};
+std::atomic<bool>                g_enginePeerSendPatchApplied{false};
 std::atomic<uint32_t>            g_activeEngineSettingsCalls{0};
 
 ru::NoDestruct<std::vector<std::string>> g_persistedArgStrings{};
@@ -2351,8 +2368,29 @@ void InstallLuaOptionSetFlushHooks() {
         g_gameTimeWindowVisibleHook,
         "fb::isWindowVisible (GameTime background 100ms cap)");
 
+    bool okNetMultiPeerPace = false;
+    if (ru::hooks::VerifyFunctionPdataAndPrologue(
+            kAddrEnginePeerSendPackets,
+            kAddrEnginePeerSendPacketsEnd,
+            kSigEnginePeerSendPackets,
+            sizeof(kSigEnginePeerSendPackets),
+            "fb::EnginePeer::sendPackets",
+            true)) {
+        ru::hooks::HookTransaction tx;
+        if (tx.AddBytePatchVerified(
+                kAddrEnginePeerMultiPeerSeta,
+                kExpectedEnginePeerMultiPeerSeta,
+                kPatchedEnginePeerMultiPeerZero,
+                sizeof(kPatchedEnginePeerMultiPeerZero),
+                "EnginePeer::sendPackets multi-peer dt pacing")) {
+            tx.Commit();
+            g_enginePeerSendPatchApplied.store(true, std::memory_order_release);
+            okNetMultiPeerPace = true;
+        }
+    }
+
     log::Info(
-        "SettingsSync: armed flush & pacing hooks (LuaFlush=%d @ 0x%llX, SettingsApply=%d @ 0x%llX, ConsoleFlush=%d @ 0x%llX, Mode4ClampBypass=%d @ 0x%llX, BgThrottle=%d @ 0x%llX).",
+        "SettingsSync: armed flush & pacing hooks (LuaFlush=%d @ 0x%llX, SettingsApply=%d @ 0x%llX, ConsoleFlush=%d @ 0x%llX, Mode4ClampBypass=%d @ 0x%llX, BgThrottle=%d @ 0x%llX, NetMultiPeerPace=%d @ 0x%llX).",
         okLuaFlush ? 1 : 0,
         static_cast<unsigned long long>(kAddrLuaOptionSetFlush),
         okSmApply ? 1 : 0,
@@ -2362,7 +2400,9 @@ void InstallLuaOptionSetFlushHooks() {
         okMode4Clamp ? 1 : 0,
         static_cast<unsigned long long>(kAddrGameTimeMode4NonSimCalc),
         okBgThrottle ? 1 : 0,
-        static_cast<unsigned long long>(kAddrGameTimeIsWindowVisible));
+        static_cast<unsigned long long>(kAddrGameTimeIsWindowVisible),
+        okNetMultiPeerPace ? 1 : 0,
+        static_cast<unsigned long long>(kAddrEnginePeerMultiPeerSeta));
 }
 
 } // namespace
@@ -2573,6 +2613,13 @@ void ShutdownEngineSettings(bool inDllMain) {
     if (g_watchdogStopEvent != nullptr && watchdogExited) {
         CloseHandle(g_watchdogStopEvent);
         g_watchdogStopEvent = nullptr;
+    }
+
+    if (g_enginePeerSendPatchApplied.exchange(false, std::memory_order_acq_rel)) {
+        (void)mem::PatchBytes(
+            kAddrEnginePeerMultiPeerSeta,
+            kExpectedEnginePeerMultiPeerSeta,
+            sizeof(kExpectedEnginePeerMultiPeerSeta));
     }
 
     if (*g_executionContextHook) {
