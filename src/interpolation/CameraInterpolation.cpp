@@ -169,6 +169,14 @@ constexpr uintptr_t kAddrGameplayShakeStepStart        = 0x1401078B0ULL;
 constexpr uintptr_t kAddrGameplayShakeStepEnd          = 0x1401079E7ULL;
 constexpr uintptr_t kAddrGameplayShakeSignVelSite      = 0x1401078EEULL;
 
+// fb::TorusTransposerEntity::vfunc_22_shared2 (.pdata 0x1400F79B0..0x1400F79FF):
+// Passes hardcoded 1/30f (0x1413CDC94) to updateBasisTransform (0x1400F4140) instead of Cinebot's
+// active mode dt ([rdi+0x10]), causing crash/wreck/hideout/intro torus orbits to run up to 20x too
+// fast during slow-motion.
+constexpr uintptr_t kAddrTorusTransposerStart          = 0x1400F79B0ULL;
+constexpr uintptr_t kAddrTorusTransposerEnd            = 0x1400F79FFULL;
+constexpr uintptr_t kAddrTorusTransposerDtSite         = 0x1400F79D2ULL;
+
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid> g_bouncePitchClampHook{};
 ru::NoDestruct<SafetyHookMid> g_impactShakeClampHook{};
@@ -176,6 +184,7 @@ ru::NoDestruct<SafetyHookMid> g_highSpeedShakeClampHook{};
 ru::NoDestruct<SafetyHookMid> g_wobbleShakeVelZHook{};
 ru::NoDestruct<SafetyHookMid> g_wobbleShakePosZHook{};
 ru::NoDestruct<SafetyHookMid> g_gameplayShakeSignVelHook{};
+ru::NoDestruct<SafetyHookMid> g_torusTransposerDtHook{};
 
 constexpr uint8_t kPrologStateLogicOnEvent[16] = {
     0x4C, 0x8B, 0xDC, 0x57, 0x48, 0x81, 0xEC, 0xA0,
@@ -1147,6 +1156,18 @@ void OnGameplayShakeSignVelMid(SafetyHookContext& ctx) {
     }
 }
 
+void OnTorusTransposerDtMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    float realDt = 0.0f;
+    if (ctx.rdi != 0ULL &&
+        ru::seh::SafeReadF32(ctx.rdi + 0x10ULL, realDt) &&
+        std::isfinite(realDt)) {
+        // [rdi+0x10] is Cinebot's active mode dt (already honors IsRealTime); cap at 1/30 s
+        // to preserve updateTargetTransform's dt > 1/30 s pre-lerp split.
+        ctx.xmm2.f32[0] = (std::clamp)(realDt, 0.0f, 1.0f / 30.0f);
+    }
+}
+
 void InstallCameraShakeFixes() {
     static constexpr uint8_t kSigBouncePitchAlpha[8] = {
         0x0F, 0x58, 0xD4,                   // addps xmm2, xmm4
@@ -1170,6 +1191,10 @@ void InstallCameraShakeFixes() {
     };
     static constexpr uint8_t kSigGameplayShakeSignVel[8] = {
         0xF2, 0x0F, 0x10, 0x2D, 0x8A, 0xF2, 0x2D, 0x01, // movsd xmm5, [rip + 0x12df28a]
+    };
+    static constexpr uint8_t kSigTorusTransposerDt[8] = {
+        0x48, 0x8D, 0x54, 0x24, 0x20,                   // lea rdx, [rsp + 0x20]
+        0x48, 0x8B, 0xCB,                               // mov rcx, rbx
     };
 
     auto installOne = [](
@@ -1218,10 +1243,13 @@ void InstallCameraShakeFixes() {
     const bool gameplayOk = installOne(
         g_gameplayShakeSignVelHook, kAddrGameplayShakeSignVelSite, kAddrGameplayShakeStepStart, kAddrGameplayShakeStepEnd,
         kSigGameplayShakeSignVel, sizeof(kSigGameplayShakeSignVel), &OnGameplayShakeSignVelMid, "CameraGameplayShake sign_vel");
+    const bool torusOk = installOne(
+        g_torusTransposerDtHook, kAddrTorusTransposerDtSite, kAddrTorusTransposerStart, kAddrTorusTransposerEnd,
+        kSigTorusTransposerDt, sizeof(kSigTorusTransposerDt), &OnTorusTransposerDtMid, "TorusTransposerEntity dt");
 
     ru::log::Info(
-        "CameraInterpolation: shipped Cinebot/shake fixes installed (bounce=%d, impact=%d, highSpeed=%d, wobbleZ=%d, gameplaySign=%d).",
-        bounceOk ? 1 : 0, impactOk ? 1 : 0, hsOk ? 1 : 0, wobbleOk ? 1 : 0, gameplayOk ? 1 : 0);
+        "CameraInterpolation: shipped Cinebot/shake fixes installed (bounce=%d, impact=%d, highSpeed=%d, wobbleZ=%d, gameplaySign=%d, torusDt=%d).",
+        bounceOk ? 1 : 0, impactOk ? 1 : 0, hsOk ? 1 : 0, wobbleOk ? 1 : 0, gameplayOk ? 1 : 0, torusOk ? 1 : 0);
 }
 
 } // namespace
@@ -1373,6 +1401,7 @@ void ShutdownCameraInterpolation() {
         &g_wobbleShakeVelZHook,
         &g_wobbleShakePosZHook,
         &g_gameplayShakeSignVelHook,
+        &g_torusTransposerDtHook,
     };
     for (auto* h : inlineHooks) {
         if (**h) {

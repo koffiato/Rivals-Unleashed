@@ -600,6 +600,26 @@ ru::NoDestruct<SafetyHookMid>    g_suspSlowMoHook{};
 ru::NoDestruct<SafetyHookInline> g_forceFieldComputeHook{};
 ru::NoDestruct<SafetyHookMid>    g_contactDecayHook{};
 ru::NoDestruct<SafetyHookMid>    g_wheelSpinSlowMoHook{};
+
+// Active Pass-0/1/Server gameplay SimpleUpdater_*::tick routines load hardcoded 1/30f (0x1413CDC94)
+// outside their entity loops instead of reading TimeScale-scaled simDt, running up to 20x too fast
+// under Photo Mode 0.05x slow-mo or crash/takedown slow-mo while staying bit-exact at TimeScale=1.0.
+struct SimpleUpdaterSlowMoSpec {
+    const char*           name;
+    uintptr_t             pdataStart;
+    uintptr_t             pdataEnd;
+    uintptr_t             site;
+    uint8_t               sigLen;
+    uint8_t               sig[9];
+    safetyhook::MidHookFn callback;
+};
+
+template <int XmmReg, uintptr_t ResumeAddr>
+void OnSimpleUpdaterDtMid(SafetyHookContext& ctx);
+
+constexpr size_t kSimpleUpdaterSlowMoCount = 12u;
+ru::NoDestruct<SafetyHookMid> g_simpleUpdaterSlowMoHooks[kSimpleUpdaterSlowMoCount]{};
+
 std::atomic<uint32_t>            g_activePhysicsFixCalls{0u};
 std::atomic<bool>                g_physicsFixesInstalled{false};
 
@@ -688,6 +708,55 @@ void OnWheelSpinFixed30HzMid(SafetyHookContext& ctx) {
     ctx.rip = kAddrWheelSpinFixedResume;
 }
 
+template <int XmmReg, uintptr_t ResumeAddr>
+void OnSimpleUpdaterDtMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePhysicsFixCalls);
+    const float step = (1.0f / 30.0f) * ReadActiveTimeScaleSafe();
+    auto writeScalar = [step](safetyhook::Xmm& reg) noexcept {
+        reg.f32[0] = step;
+        reg.f32[1] = 0.0f;
+        reg.f32[2] = 0.0f;
+        reg.f32[3] = 0.0f;
+    };
+    if constexpr (XmmReg == 6) {
+        writeScalar(ctx.xmm6);
+    } else if constexpr (XmmReg == 7) {
+        writeScalar(ctx.xmm7);
+    } else if constexpr (XmmReg == 8) {
+        writeScalar(ctx.xmm8);
+    } else if constexpr (XmmReg == 9) {
+        writeScalar(ctx.xmm9);
+    }
+    ctx.rip = ResumeAddr;
+}
+
+constexpr SimpleUpdaterSlowMoSpec kSimpleUpdaterSlowMoSpecs[kSimpleUpdaterSlowMoCount] = {
+    { "SimpleUpdater_ClientExplosionEntity", 0x14028D360ULL, 0x14028D5CEULL, 0x14028D3B1ULL, 9u,
+      { 0xF3, 0x44, 0x0F, 0x10, 0x0D, 0xDA, 0x08, 0x14, 0x01 }, &OnSimpleUpdaterDtMid<9, 0x14028D3BAULL> },
+    { "SimpleUpdater_ServerExplosionEntity", 0x140463C3EULL, 0x140463CB1ULL, 0x140463C43ULL, 8u,
+      { 0xF3, 0x0F, 0x10, 0x35, 0x49, 0xA0, 0xF6, 0x00, 0x00 }, &OnSimpleUpdaterDtMid<6, 0x140463C4BULL> },
+    { "SimpleUpdater_ClientAnimatedDriverEntity", 0x14030F0FEULL, 0x14030F171ULL, 0x14030F103ULL, 8u,
+      { 0xF3, 0x0F, 0x10, 0x35, 0x89, 0xEB, 0x0B, 0x01, 0x00 }, &OnSimpleUpdaterDtMid<6, 0x14030F10BULL> },
+    { "SimpleUpdater_ClientHomingBehaviorEntity", 0x1407C5915ULL, 0x1407C5988ULL, 0x1407C591AULL, 8u,
+      { 0xF3, 0x0F, 0x10, 0x35, 0x72, 0x83, 0xC0, 0x00, 0x00 }, &OnSimpleUpdaterDtMid<6, 0x1407C5922ULL> },
+    { "SimpleUpdater_ClientTargetingEntity", 0x14090028EULL, 0x140900301ULL, 0x140900293ULL, 8u,
+      { 0xF3, 0x0F, 0x10, 0x35, 0xF9, 0xD9, 0xAC, 0x00, 0x00 }, &OnSimpleUpdaterDtMid<6, 0x14090029BULL> },
+    { "SimpleUpdater_ServerAttackHeliEntity", 0x140AE5998ULL, 0x140AE5A1DULL, 0x140AE59A2ULL, 8u,
+      { 0xF3, 0x0F, 0x10, 0x35, 0xEA, 0x82, 0x8E, 0x00, 0x00 }, &OnSimpleUpdaterDtMid<6, 0x140AE59AAULL> },
+    { "SimpleUpdater_ClientAttackHeliEntity", 0x14088AE1EULL, 0x14088AE91ULL, 0x14088AE23ULL, 8u,
+      { 0xF3, 0x0F, 0x10, 0x35, 0x69, 0x2E, 0xB4, 0x00, 0x00 }, &OnSimpleUpdaterDtMid<6, 0x14088AE2BULL> },
+    { "SimpleUpdater_ServerVehicleHealthComponent", 0x14043F0D4ULL, 0x14043F14EULL, 0x14043F0D9ULL, 8u,
+      { 0xF3, 0x0F, 0x10, 0x3D, 0xB3, 0xEB, 0xF8, 0x00, 0x00 }, &OnSimpleUpdaterDtMid<7, 0x14043F0E1ULL> },
+    { "SimpleUpdater_ClientGameModeDnfHandler", 0x140948D18ULL, 0x140948DFFULL, 0x140948D22ULL, 8u,
+      { 0xF3, 0x0F, 0x10, 0x3D, 0x6A, 0x4F, 0xA8, 0x00, 0x00 }, &OnSimpleUpdaterDtMid<7, 0x140948D2AULL> },
+    { "SimpleUpdater_ServerDamageAreaTriggerEntity", 0x14042C790ULL, 0x14042C8E4ULL, 0x14042C7D8ULL, 9u,
+      { 0xF3, 0x44, 0x0F, 0x10, 0x05, 0xB3, 0x14, 0xFA, 0x00 }, &OnSimpleUpdaterDtMid<8, 0x14042C7E1ULL> },
+    { "SimpleUpdater_ClientGameplayEntity", 0x14076DBB0ULL, 0x14076DF90ULL, 0x14076DC1AULL, 8u,
+      { 0xF3, 0x0F, 0x10, 0x3D, 0x72, 0x00, 0xC6, 0x00, 0x00 }, &OnSimpleUpdaterDtMid<7, 0x14076DC22ULL> },
+    { "SimpleUpdater_ClientJumpEntity", 0x14076DFDEULL, 0x14076E051ULL, 0x14076DFE3ULL, 8u,
+      { 0xF3, 0x0F, 0x10, 0x35, 0xA9, 0xFC, 0xC5, 0x00, 0x00 }, &OnSimpleUpdaterDtMid<6, 0x14076DFEBULL> },
+};
+
 void InstallSlowMoPhysicsFixes() {
     if (g_physicsFixesInstalled.exchange(true, std::memory_order_acq_rel)) {
         return;
@@ -761,13 +830,34 @@ void InstallSlowMoPhysicsFixes() {
         }
     }
 
-    if (!suspOk && !forceFieldOk && !contactDecayOk && !wheelSpinOk) {
+    uint32_t simpleUpdatersOk = 0u;
+    for (size_t i = 0u; i < kSimpleUpdaterSlowMoCount; ++i) {
+        const auto& spec = kSimpleUpdaterSlowMoSpecs[i];
+        if (!ru::hooks::VerifyFunctionPdataContaining(spec.site, spec.pdataStart, spec.pdataEnd, spec.name, true)) {
+            continue;
+        }
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
+        if (tx.AddMidVerified(
+                g_simpleUpdaterSlowMoHooks[i],
+                spec.site,
+                spec.sig,
+                spec.sigLen,
+                spec.callback,
+                spec.name)) {
+            tx.Commit();
+            ++simpleUpdatersOk;
+        }
+    }
+
+    if (!suspOk && !forceFieldOk && !contactDecayOk && !wheelSpinOk && simpleUpdatersOk == 0u) {
         g_physicsFixesInstalled.store(false, std::memory_order_release);
     }
 
     ru::log::Info(
-        "VehicleInterpolation: slow-mo physics fixes installed (suspGain=%d, forceField=%d, contactDecay=%d, wheelSpin=%d).",
-        suspOk ? 1 : 0, forceFieldOk ? 1 : 0, contactDecayOk ? 1 : 0, wheelSpinOk ? 1 : 0);
+        "VehicleInterpolation: slow-mo physics fixes installed (suspGain=%d, forceField=%d, contactDecay=%d, wheelSpin=%d, simpleUpdaters=%u/%zu).",
+        suspOk ? 1 : 0, forceFieldOk ? 1 : 0, contactDecayOk ? 1 : 0, wheelSpinOk ? 1 : 0,
+        simpleUpdatersOk, kSimpleUpdaterSlowMoCount);
 }
 
 void ShutdownSlowMoPhysicsFixes() noexcept {
@@ -786,6 +876,11 @@ void ShutdownSlowMoPhysicsFixes() noexcept {
     if (*g_wheelSpinSlowMoHook) {
         (void)g_wheelSpinSlowMoHook->disable();
     }
+    for (auto& hook : g_simpleUpdaterSlowMoHooks) {
+        if (*hook) {
+            (void)hook->disable();
+        }
+    }
     if (ru::hooks::DrainActiveCalls(g_activePhysicsFixCalls, 200)) {
         if (*g_suspSlowMoHook) {
             g_suspSlowMoHook->reset();
@@ -798,6 +893,11 @@ void ShutdownSlowMoPhysicsFixes() noexcept {
         }
         if (*g_wheelSpinSlowMoHook) {
             g_wheelSpinSlowMoHook->reset();
+        }
+        for (auto& hook : g_simpleUpdaterSlowMoHooks) {
+            if (*hook) {
+                hook->reset();
+            }
         }
     } else {
         ru::log::Warn("VehicleInterpolation: %u physics fix hook call(s) still active at shutdown; leaking trampoline.",
