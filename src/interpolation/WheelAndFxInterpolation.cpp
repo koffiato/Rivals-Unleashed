@@ -832,10 +832,230 @@ void ApplyEmitterRibbonPatches() {
         turboFlagOk ? "OK" : "SKIPPED");
 }
 
+// ============================================================================
+// High-FPS Particle Simulation Fixes (Slice #89 Bugs #2, #3, #4)
+// ============================================================================
+// - Bug #3: EmitterInstance::postStep (0x140209BE1) increments m_frameCount (+0xF0) by +1 per
+//   render frame regardless of dt, cutting off LifetimeFrameCount emitters 2x/4x early.
+// - Bug #4: Ribbon (0x1401DDE34), QuadPoint (0x1401E3DF4), and Mesh (0x1401EA1FE) smooth
+//   bounding center (+0x90) using raw 0.95/0.05 EMA per render frame instead of powf(0.95, dt*30).
+// - Bug #2: PtTurbulance NoiseType==0 (Ribbon 0x1401DD1A1, QuadPoint 0x1401E31C3, Mesh 0x1401E92DD)
+//   integrates per-frame white noise with raw dt, shrinking RMS by sqrt(30/FPS); compensate the
+//   instant-velocity channel by 1/sqrt(dt*30) while leaving the quantizedDt force channel untouched.
+
+constexpr uintptr_t kAddrEmitterPostStepBegin     = 0x140209BB2ULL;
+constexpr uintptr_t kAddrEmitterPostStepEnd       = 0x140209C35ULL;
+constexpr uintptr_t kAddrEmitterLifetimeFrameSite = 0x140209BE1ULL;
+
+constexpr uintptr_t kAddrRibbonSimEnd             = 0x1401DDF02ULL;
+constexpr uintptr_t kAddrQuadSimBegin             = 0x1401DDF10ULL;
+constexpr uintptr_t kAddrQuadSimEnd               = 0x1401E3EC2ULL;
+constexpr uintptr_t kAddrMeshSimBegin             = 0x1401E3ED0ULL;
+constexpr uintptr_t kAddrMeshSimEnd               = 0x1401EA2CFULL;
+
+constexpr uintptr_t kAddrRibbonBboxEmaSite        = 0x1401DDE34ULL;
+constexpr uintptr_t kAddrQuadBboxEmaSite          = 0x1401E3DF4ULL;
+constexpr uintptr_t kAddrMeshBboxEmaSite          = 0x1401EA1FEULL;
+
+constexpr uintptr_t kAddrRibbonTurbWhiteSite      = 0x1401DD1A1ULL;
+constexpr uintptr_t kAddrRibbonTurbWhiteResume    = 0x1401DD320ULL;
+constexpr uintptr_t kAddrQuadTurbWhiteSite        = 0x1401E31C3ULL;
+constexpr uintptr_t kAddrQuadTurbWhiteResume      = 0x1401E333CULL;
+constexpr uintptr_t kAddrMeshTurbWhiteSite        = 0x1401E92DDULL;
+constexpr uintptr_t kAddrMeshTurbWhiteResume      = 0x1401E945FULL;
+
+ru::NoDestruct<SafetyHookMid> g_emitterLifetimeFramesHook{};
+ru::NoDestruct<SafetyHookMid> g_ribbonBboxEmaHook{};
+ru::NoDestruct<SafetyHookMid> g_quadBboxEmaHook{};
+ru::NoDestruct<SafetyHookMid> g_meshBboxEmaHook{};
+ru::NoDestruct<SafetyHookMid> g_ribbonTurbWhiteNoiseHook{};
+ru::NoDestruct<SafetyHookMid> g_quadTurbWhiteNoiseHook{};
+ru::NoDestruct<SafetyHookMid> g_meshTurbWhiteNoiseHook{};
+
+bool SafeReadVec4F32(uintptr_t addr, float out[4]) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(addr)) {
+        return false;
+    }
+    __try {
+        std::memcpy(out, reinterpret_cast<const void*>(addr), 16u);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool TryReadEmitterParamsDt(uintptr_t rbpAddr, size_t paramsRbpOff, float& outDt) noexcept {
+    uintptr_t paramsPtr = 0ULL;
+    float dt = 0.0f;
+    if (!ru::seh::SafeReadPtr(rbpAddr + paramsRbpOff, paramsPtr) ||
+        !ru::seh::SafeReadF32(paramsPtr + 0x04ULL, dt) ||
+        !std::isfinite(dt) || dt < 0.0f) {
+        return false;
+    }
+    outDt = dt;
+    return true;
+}
+
+void OnEmitterLifetimeFrameCountMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
+    float timeScale = 0.0f;
+    if (!ru::seh::SafeReadF32(ctx.rdi + 0x44ULL, timeScale) ||
+        !std::isfinite(timeScale) || timeScale <= 0.0f) {
+        return;
+    }
+    const double mTime = ctx.xmm0.f64[0];
+    if (!std::isfinite(mTime) || mTime < 0.0) {
+        return;
+    }
+    const uint64_t frameEquiv30Hz = static_cast<uint64_t>(std::floor(mTime * 30.0 + 1e-4));
+    ru::seh::WriteFieldSafe<uint64_t>(ctx.rbx + 0xF0ULL, frameEquiv30Hz);
+}
+
+template <size_t ParamsRbpOff>
+void OnEmitterBboxEmaMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
+    float dt = 0.0f;
+    if (!TryReadEmitterParamsDt(ctx.rbp, ParamsRbpOff, dt)) {
+        return;
+    }
+    const float retain = std::pow(0.95f, fb::clamp(dt * 30.0f, 0.0f, 4.0f));
+    ctx.xmm1.f32[0] = retain;
+    ctx.xmm0.f32[0] = 1.0f - retain;
+}
+
+template <size_t ParamsRbpOff, size_t EvalRbpOff, bool UseXmm9Eval, size_t IntRbpOff, size_t QDtRbpOff, size_t InstVelRbpOff, uintptr_t ResumeAddr>
+void OnTurbulanceWhiteNoiseMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
+    float dt = 0.0f;
+    if (!TryReadEmitterParamsDt(ctx.rbp, ParamsRbpOff, dt)) {
+        return;
+    }
+    float evalV[4]{};
+    float intV[4]{};
+    float qDtV[4]{};
+    float instV[4]{};
+    if constexpr (UseXmm9Eval) {
+        for (int i = 0; i < 4; ++i) {
+            evalV[i] = ctx.xmm9.f32[i];
+        }
+    } else {
+        if (!SafeReadVec4F32(ctx.rbp + EvalRbpOff, evalV)) {
+            return;
+        }
+    }
+    if (!SafeReadVec4F32(ctx.rbp + IntRbpOff, intV) ||
+        !SafeReadVec4F32(ctx.rbp + QDtRbpOff, qDtV) ||
+        !SafeReadVec4F32(ctx.rbp + InstVelRbpOff, instV)) {
+        return;
+    }
+
+    // QuadPoint hooks right before `movss xmm4, xmm0` so lane 0 still lives in xmm0.
+    float noiseV[4]{
+        UseXmm9Eval ? ctx.xmm0.f32[0] : ctx.xmm4.f32[0],
+        ctx.xmm4.f32[1],
+        ctx.xmm4.f32[2],
+        ctx.xmm4.f32[3],
+    };
+
+    const float rmsScale = 1.0f / std::sqrt(fb::clamp(dt * 30.0f, 0.05f, 4.0f));
+    for (int i = 0; i < 4; ++i) {
+        const float f = noiseV[i] * evalV[i] * intV[i];
+        ctx.xmm10.f32[i] += f * instV[i] * rmsScale;
+        const float forceScaled = f * qDtV[i];
+        ctx.xmm4.f32[i] = forceScaled;
+        const float forceOut = (ctx.xmm11.f32[i] - instV[i]) * forceScaled;
+        ctx.xmm0.f32[i] = forceOut;
+        ctx.xmm15.f32[i] += forceOut;
+    }
+    ctx.rip = ResumeAddr;
+}
+
+void ApplyHighFpsParticleFixes() {
+    static constexpr uint8_t kSigLifetimeFrame[7] = {
+        0x80, 0xBF, 0x08, 0x01, 0x00, 0x00, 0x00, // cmp byte ptr [rdi + 0x108], 0
+    };
+    static constexpr uint8_t kSigRibbonBboxEma[8] = {
+        0x0F, 0x58, 0x57, 0x40,                   // addps xmm2, xmmword ptr [rdi + 0x40]
+        0x0F, 0xC6, 0xC9, 0x00,                   // shufps xmm1, xmm1, 0
+    };
+    static constexpr uint8_t kSigQuadMeshBboxEma[8] = {
+        0x0F, 0x58, 0x57, 0x50,                   // addps xmm2, xmmword ptr [rdi + 0x50]
+        0x0F, 0xC6, 0xC9, 0x00,                   // shufps xmm1, xmm1, 0
+    };
+    static constexpr uint8_t kSigRibbonTurbWhite[12] = {
+        0x0F, 0x59, 0xA5, 0xD0, 0x00, 0x00, 0x00, // mulps xmm4, xmmword ptr [rbp + 0xd0]
+        0xE9, 0x48, 0x01, 0x00, 0x00,             // jmp 0x1401dd2f5
+    };
+    static constexpr uint8_t kSigQuadTurbWhite[9] = {
+        0xF3, 0x0F, 0x10, 0xE0,                   // movss xmm4, xmm0
+        0xE9, 0x41, 0x01, 0x00, 0x00,             // jmp 0x1401e330d
+    };
+    static constexpr uint8_t kSigMeshTurbWhite[9] = {
+        0x0F, 0x59, 0x65, 0x20,                   // mulps xmm4, xmmword ptr [rbp + 0x20]
+        0xE9, 0x4E, 0x01, 0x00, 0x00,             // jmp 0x1401e9434
+    };
+
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeRibbonCalls, 200);
+
+    const bool lifetimeOk = TryAddPdataVerifiedRibbonMidHook(
+        tx, g_emitterLifetimeFramesHook, kAddrEmitterLifetimeFrameSite,
+        kAddrEmitterPostStepBegin, kAddrEmitterPostStepEnd,
+        kSigLifetimeFrame, sizeof(kSigLifetimeFrame),
+        &OnEmitterLifetimeFrameCountMid, "EmitterInstance::postStep(LifetimeFrameCount)");
+
+    const bool ribbonEmaOk = TryAddPdataVerifiedRibbonMidHook(
+        tx, g_ribbonBboxEmaHook, kAddrRibbonBboxEmaSite,
+        kAddrRibbonSimulateFnBegin, kAddrRibbonSimEnd,
+        kSigRibbonBboxEma, sizeof(kSigRibbonBboxEma),
+        &OnEmitterBboxEmaMid<0x280>, "EmitterInstance::simulateRibbon(bboxEma)");
+
+    const bool quadEmaOk = TryAddPdataVerifiedRibbonMidHook(
+        tx, g_quadBboxEmaHook, kAddrQuadBboxEmaSite,
+        kAddrQuadSimBegin, kAddrQuadSimEnd,
+        kSigQuadMeshBboxEma, sizeof(kSigQuadMeshBboxEma),
+        &OnEmitterBboxEmaMid<0x1E0>, "EmitterInstance::simulateQuad(bboxEma)");
+
+    const bool meshEmaOk = TryAddPdataVerifiedRibbonMidHook(
+        tx, g_meshBboxEmaHook, kAddrMeshBboxEmaSite,
+        kAddrMeshSimBegin, kAddrMeshSimEnd,
+        kSigQuadMeshBboxEma, sizeof(kSigQuadMeshBboxEma),
+        &OnEmitterBboxEmaMid<0x2A0>, "EmitterInstance::simulateMesh(bboxEma)");
+
+    const bool ribbonTurbOk = TryAddPdataVerifiedRibbonMidHook(
+        tx, g_ribbonTurbWhiteNoiseHook, kAddrRibbonTurbWhiteSite,
+        kAddrRibbonSimulateFnBegin, kAddrRibbonSimEnd,
+        kSigRibbonTurbWhite, sizeof(kSigRibbonTurbWhite),
+        &OnTurbulanceWhiteNoiseMid<0x280, 0xD0, false, 0xB90, 0x40, 0xBB0, kAddrRibbonTurbWhiteResume>,
+        "EmitterInstance::simulateRibbon(PtTurbulanceNoise0)");
+
+    const bool quadTurbOk = TryAddPdataVerifiedRibbonMidHook(
+        tx, g_quadTurbWhiteNoiseHook, kAddrQuadTurbWhiteSite,
+        kAddrQuadSimBegin, kAddrQuadSimEnd,
+        kSigQuadTurbWhite, sizeof(kSigQuadTurbWhite),
+        &OnTurbulanceWhiteNoiseMid<0x1E0, 0x0, true, 0xAE0, 0x0, 0xB10, kAddrQuadTurbWhiteResume>,
+        "EmitterInstance::simulateQuad(PtTurbulanceNoise0)");
+
+    const bool meshTurbOk = TryAddPdataVerifiedRibbonMidHook(
+        tx, g_meshTurbWhiteNoiseHook, kAddrMeshTurbWhiteSite,
+        kAddrMeshSimBegin, kAddrMeshSimEnd,
+        kSigMeshTurbWhite, sizeof(kSigMeshTurbWhite),
+        &OnTurbulanceWhiteNoiseMid<0x2A0, 0x20, false, 0xB10, 0x40, 0xB30, kAddrMeshTurbWhiteResume>,
+        "EmitterInstance::simulateMesh(PtTurbulanceNoise0)");
+
+    tx.Commit();
+    ru::log::Info(
+        "WheelAndFxInterpolation: high-FPS particle fixes installed (lifetimeFrames=%d, bboxEma=%d/%d/%d, turbNoise0=%d/%d/%d).",
+        lifetimeOk ? 1 : 0,
+        ribbonEmaOk ? 1 : 0, quadEmaOk ? 1 : 0, meshEmaOk ? 1 : 0,
+        ribbonTurbOk ? 1 : 0, quadTurbOk ? 1 : 0, meshTurbOk ? 1 : 0);
+}
+
 } // namespace
 
 void ApplyWheelAndFxInterpolation() {
     ApplyEmitterRibbonPatches();
+    ApplyHighFpsParticleFixes();
 
     ApplyWheelNfsPatches();
     ApplyRaceLightPatches();
@@ -899,6 +1119,27 @@ void ShutdownWheelAndFxInterpolation() {
     if (*g_ribbonBuild2NormTimeMidHook) {
         g_ribbonBuild2NormTimeMidHook->disable();
     }
+    if (*g_emitterLifetimeFramesHook) {
+        g_emitterLifetimeFramesHook->disable();
+    }
+    if (*g_ribbonBboxEmaHook) {
+        g_ribbonBboxEmaHook->disable();
+    }
+    if (*g_quadBboxEmaHook) {
+        g_quadBboxEmaHook->disable();
+    }
+    if (*g_meshBboxEmaHook) {
+        g_meshBboxEmaHook->disable();
+    }
+    if (*g_ribbonTurbWhiteNoiseHook) {
+        g_ribbonTurbWhiteNoiseHook->disable();
+    }
+    if (*g_quadTurbWhiteNoiseHook) {
+        g_quadTurbWhiteNoiseHook->disable();
+    }
+    if (*g_meshTurbWhiteNoiseHook) {
+        g_meshTurbWhiteNoiseHook->disable();
+    }
     if (g_turboAccessoryPatched.exchange(false, std::memory_order_acq_rel)) {
         ru::mem::PatchBytesVerified(
             kAddrTurboAccessoryFlagCheck,
@@ -940,6 +1181,13 @@ void ShutdownWheelAndFxInterpolation() {
         g_ribbonSimNormTimeMidHook->reset();
         g_ribbonBuild1NormTimeMidHook->reset();
         g_ribbonBuild2NormTimeMidHook->reset();
+        g_emitterLifetimeFramesHook->reset();
+        g_ribbonBboxEmaHook->reset();
+        g_quadBboxEmaHook->reset();
+        g_meshBboxEmaHook->reset();
+        g_ribbonTurbWhiteNoiseHook->reset();
+        g_quadTurbWhiteNoiseHook->reset();
+        g_meshTurbWhiteNoiseHook->reset();
     }
 
     if (hadVehicleFx) {
