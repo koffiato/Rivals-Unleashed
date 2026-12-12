@@ -34,12 +34,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "Rivals Unleashed Contributors"
             VALUE "FileDescription",  RU_RC_FILE_DESCRIPTION
-            VALUE "FileVersion",      "1.5.0-rc1"
+            VALUE "FileVersion",      "1.5.0-rc2"
             VALUE "InternalName",     RU_RC_INTERNAL_NAME
             VALUE "LegalCopyright",   "Copyright (c) 2026 Rivals Unleashed Contributors (MIT License)"
             VALUE "OriginalFilename", RU_RC_ORIGINAL_FILENAME
             VALUE "ProductName",      "Rivals Unleashed"
-            VALUE "ProductVersion",   "1.5.0-rc1"
+            VALUE "ProductVersion",   "1.5.0-rc2"
         END
     END
     BLOCK "VarFileInfo"
