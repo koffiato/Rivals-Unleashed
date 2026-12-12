@@ -196,6 +196,40 @@ constexpr uint8_t kExpectedSpikeFilterWeightBytes[14] = {
     0xF3, 0x44, 0x0F, 0x10, 0x0D, 0x58, 0x8F, 0xC9, 0x00,
 };
 
+// ParameterFilterLpNode::update (0x14109DB20..0x14109DC05) and LfoNode::update (0x1410A44F0..0x1410A4703):
+// Both clamp 1.0f / dt to [10.0f, 100.0f] Hz, causing 1.2x-2.4x faster filter convergence and LFO
+// modulation above 100 FPS. Raise upper ceiling to 1000.0f Hz using unclamped 1/dt still in xmm0.
+constexpr uintptr_t kAddrParamFilterLpBegin         = 0x14109DB20ULL;
+constexpr uintptr_t kAddrParamFilterLpEnd           = 0x14109DC05ULL;
+constexpr uintptr_t kAddrParamFilterLpHook          = 0x14109DBAFULL; // mov rdx, [rdx+0x30]; divss xmm4, xmm1
+constexpr uint8_t kExpectedParamFilterLpBytes[8] = {
+    0x48, 0x8B, 0x52, 0x30,
+    0xF3, 0x0F, 0x5E, 0xE1,
+};
+
+constexpr uintptr_t kAddrLfoNodeBegin               = 0x1410A44F0ULL;
+constexpr uintptr_t kAddrLfoNodeEnd                 = 0x1410A4703ULL;
+constexpr uintptr_t kAddrLfoNodeHook                = 0x1410A4593ULL; // lea rdx, [rsi+0x18]; mov rcx, rdi
+constexpr uint8_t kExpectedLfoNodeBytes[7] = {
+    0x48, 0x8D, 0x56, 0x18,
+    0x48, 0x8B, 0xCF,
+};
+
+// EventDelayNode::update (0x140815A93..0x140815BC7):
+// Shifts its 64-bit delay register right by 1 bit every render frame (no dt usage -> FPS/30x too fast).
+// Accumulate dt * 30.0f per slot so bit shifts execute at true 30 Hz cadence while clearing bit 0 after fire.
+constexpr uintptr_t kAddrEventDelayChunkBegin       = 0x140815A93ULL;
+constexpr uintptr_t kAddrEventDelayChunkEnd         = 0x140815BC7ULL;
+constexpr uintptr_t kAddrEventDelayShiftHook        = 0x140815B45ULL;
+constexpr uintptr_t kAddrEventDelayShiftResume      = 0x140815B58ULL;
+constexpr uint8_t kExpectedEventDelayShiftBytes[15] = {
+    0x48, 0x8B, 0x0E,                   // mov rcx, qword ptr [rsi]
+    0x48, 0x8B, 0x04, 0xD9,             // mov rax, qword ptr [rcx + rbx*8]
+    0x48, 0x85, 0xC0,                   // test rax, rax
+    0x74, 0x07,                         // je 0x140815b58
+    0x48, 0xD1, 0xE8,                   // shr rax, 1
+};
+
 // SamplerNode::update Position chunk (0x141075466..0x1410754A2 inside SamplerNode::update 0x1410749F0):
 // AudioCore::DacMixThread (0x14101B710) advances mix position on a 10 ms (100 Hz) tick. At >100 FPS,
 // consecutive render frames observe Delta(Position) == 0 < 0.0001, causing PassbyPatch to re-enable EventGate.
@@ -267,8 +301,22 @@ ru::NoDestruct<SafetyHookMid> g_autoNormBipolarDecayHook{};
 ru::NoDestruct<SafetyHookMid> g_autoNormMinWeightHook{};
 ru::NoDestruct<SafetyHookMid> g_autoNormMaxWeightHook{};
 ru::NoDestruct<SafetyHookMid> g_spikeFilterWeightHook{};
+ru::NoDestruct<SafetyHookMid> g_paramFilterLpRateHook{};
+ru::NoDestruct<SafetyHookMid> g_lfoNodeRateHook{};
+ru::NoDestruct<SafetyHookMid> g_eventDelayShiftHook{};
 ru::NoDestruct<SafetyHookMid> g_samplerPosHook{};
 ru::NoDestruct<SafetyHookMid> g_soundDataMgrPostUpdateHook{};
+
+struct EventDelaySlotEntry {
+    uintptr_t slotAddr;
+    uint64_t  lastSeq;
+    float     fracTicks;
+};
+constexpr size_t kEventDelayCacheSets = 64;
+constexpr size_t kEventDelayCacheWays = 4;
+SRWLOCK g_eventDelayLock = SRWLOCK_INIT;
+EventDelaySlotEntry g_eventDelayCache[kEventDelayCacheSets * kEventDelayCacheWays]{};
+uint64_t g_eventDelaySeq = 0;
 
 struct SamplerPosCacheEntry {
     uintptr_t instancePtr;
@@ -820,6 +868,104 @@ void OnSpikeFilterWeightAndMaxDelta(SafetyHookContext& ctx) {
     }
 }
 
+void OnParamFilterLpSampleRate(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    const float rawHz = ctx.xmm0.f32[0];
+    if (std::isfinite(rawHz)) {
+        ctx.xmm1.f32[0] = fb::clamp(rawHz, 10.0f, 1000.0f);
+    }
+}
+
+void OnLfoNodeSampleRate(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    const float rawHz = ctx.xmm0.f32[0];
+    if (std::isfinite(rawHz)) {
+        ctx.xmm9.f32[0] = fb::clamp(rawHz, 10.0f, 1000.0f);
+    }
+}
+
+void OnEventDelayShiftRegister(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    uintptr_t regArray = 0ULL;
+    if (!seh::SafeReadPtr(ctx.rsi, regArray) || !IsPlausibleUserAddr(regArray)) {
+        return;
+    }
+    const uint64_t idx = ctx.rbx & 0xFFFFFFFFULL;
+    const uintptr_t slotAddr = regArray + (idx * sizeof(uint64_t));
+    uint64_t reg = 0ULL;
+    if (!seh::SafeReadPtr(slotAddr, reg)) {
+        return;
+    }
+
+    const size_t base = (((slotAddr >> 3) ^ (slotAddr >> 11)) & (kEventDelayCacheSets - 1u)) * kEventDelayCacheWays;
+    if (reg == 0ULL) {
+        AcquireSRWLockExclusive(&g_eventDelayLock);
+        for (size_t w = 0; w < kEventDelayCacheWays; ++w) {
+            if (g_eventDelayCache[base + w].slotAddr == slotAddr) {
+                g_eventDelayCache[base + w].fracTicks = 0.0f;
+                break;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_eventDelayLock);
+        ctx.rip = kAddrEventDelayShiftResume;
+        return;
+    }
+
+    const float dt = ReadAudioGraphContextDt(ctx.rdi);
+    int steps = 1;
+    AcquireSRWLockExclusive(&g_eventDelayLock);
+    EventDelaySlotEntry* found  = nullptr;
+    EventDelaySlotEntry* empty  = nullptr;
+    EventDelaySlotEntry* oldest = &g_eventDelayCache[base];
+    for (size_t w = 0; w < kEventDelayCacheWays; ++w) {
+        EventDelaySlotEntry& e = g_eventDelayCache[base + w];
+        if (e.slotAddr == slotAddr) {
+            found = &e;
+            break;
+        }
+        if (e.slotAddr == 0 && empty == nullptr) {
+            empty = &e;
+        }
+        if (e.lastSeq < oldest->lastSeq) {
+            oldest = &e;
+        }
+    }
+    EventDelaySlotEntry* slot = found ? found : (empty ? empty : oldest);
+    if (!found) {
+        slot->slotAddr  = slotAddr;
+        slot->fracTicks = 0.0f;
+    }
+    slot->lastSeq = ++g_eventDelaySeq;
+    slot->fracTicks += dt * 30.0f;
+    steps = static_cast<int>(std::floor(slot->fracTicks));
+    if (steps > 0) {
+        slot->fracTicks -= static_cast<float>(steps);
+    }
+    if (slot->fracTicks < 0.0f || !std::isfinite(slot->fracTicks)) {
+        slot->fracTicks = 0.0f;
+    }
+    ReleaseSRWLockExclusive(&g_eventDelayLock);
+
+    uint64_t nextReg = reg;
+    if (steps <= 0) {
+        // Bit 0 already fired above at 0x140815AFB..0x140815B27; clear it so it cannot re-fire
+        // while bits 1..63 hold until the next 30 Hz tick boundary.
+        nextReg &= ~1ULL;
+    } else if (steps == 1) {
+        nextReg >>= 1u;
+    } else {
+        const uint64_t skippedMask = (steps >= 64) ? (~1ULL) : (((1ULL << steps) - 1ULL) & ~1ULL);
+        const bool hadSkippedEvent = (reg & skippedMask) != 0ULL;
+        nextReg = (steps >= 64) ? 0ULL : (reg >> static_cast<unsigned>(steps));
+        if (hadSkippedEvent) {
+            nextReg |= 1ULL;
+        }
+    }
+
+    seh::WriteFieldSafe<uint64_t>(slotAddr, nextReg);
+    ctx.rip = kAddrEventDelayShiftResume;
+}
+
 void InstallWallTrackerLerpDtFix() {
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 200);
@@ -917,8 +1063,66 @@ void InstallRaceAudioGraphDtFixes() {
         }
     }
 
-    log::Info("GinsuAudioFix: Race AudioGraph dt scaling (dynamics=%d autoNorm=%d spikeFilter=%d).",
-              dynamicsOk ? 1 : 0, autoNormOk ? 1 : 0, spikeFilterOk ? 1 : 0);
+    bool paramFilterLpOk = false;
+    {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeHookCalls, 200);
+        if (ru::hooks::VerifyFunctionPdataContaining(kAddrParamFilterLpHook, kAddrParamFilterLpBegin, kAddrParamFilterLpEnd, "GinsuAudioFix", true) &&
+            tx.AddMidVerified(g_paramFilterLpRateHook,
+                              kAddrParamFilterLpHook,
+                              kExpectedParamFilterLpBytes,
+                              sizeof(kExpectedParamFilterLpBytes),
+                              &OnParamFilterLpSampleRate,
+                              "ParameterFilterLpNode::SampleRateCap")) {
+            tx.Commit();
+            paramFilterLpOk = true;
+        } else {
+            tx.Rollback();
+            log::Warn("GinsuAudioFix: ParameterFilterLpNode::update verification/hook failed; skipping.");
+        }
+    }
+
+    bool lfoNodeOk = false;
+    {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeHookCalls, 200);
+        if (ru::hooks::VerifyFunctionPdataContaining(kAddrLfoNodeHook, kAddrLfoNodeBegin, kAddrLfoNodeEnd, "GinsuAudioFix", true) &&
+            tx.AddMidVerified(g_lfoNodeRateHook,
+                              kAddrLfoNodeHook,
+                              kExpectedLfoNodeBytes,
+                              sizeof(kExpectedLfoNodeBytes),
+                              &OnLfoNodeSampleRate,
+                              "LfoNode::SampleRateCap")) {
+            tx.Commit();
+            lfoNodeOk = true;
+        } else {
+            tx.Rollback();
+            log::Warn("GinsuAudioFix: LfoNode::update verification/hook failed; skipping.");
+        }
+    }
+
+    bool eventDelayOk = false;
+    {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeHookCalls, 200);
+        if (ru::hooks::VerifyFunctionPdataContaining(kAddrEventDelayShiftHook, kAddrEventDelayChunkBegin, kAddrEventDelayChunkEnd, "GinsuAudioFix", true) &&
+            tx.AddMidVerified(g_eventDelayShiftHook,
+                              kAddrEventDelayShiftHook,
+                              kExpectedEventDelayShiftBytes,
+                              sizeof(kExpectedEventDelayShiftBytes),
+                              &OnEventDelayShiftRegister,
+                              "EventDelayNode::ShiftRegister30Hz")) {
+            tx.Commit();
+            eventDelayOk = true;
+        } else {
+            tx.Rollback();
+            log::Warn("GinsuAudioFix: EventDelayNode::update verification/hook failed; skipping.");
+        }
+    }
+
+    log::Info("GinsuAudioFix: Race AudioGraph dt scaling (dynamics=%d autoNorm=%d spikeFilter=%d paramLp=%d lfo=%d eventDelay=%d).",
+              dynamicsOk ? 1 : 0, autoNormOk ? 1 : 0, spikeFilterOk ? 1 : 0,
+              paramFilterLpOk ? 1 : 0, lfoNodeOk ? 1 : 0, eventDelayOk ? 1 : 0);
 }
 
 void OnSamplerNodeWritePosition(SafetyHookContext& ctx) {
@@ -1534,6 +1738,9 @@ void ShutdownGinsuAudioFixes() {
     ru::NoDestruct<SafetyHookMid>* const kMidHooks[] = {
         &g_soundDataMgrPostUpdateHook,
         &g_samplerPosHook,
+        &g_eventDelayShiftHook,
+        &g_lfoNodeRateHook,
+        &g_paramFilterLpRateHook,
         &g_spikeFilterWeightHook,
         &g_autoNormMaxWeightHook,
         &g_autoNormMinWeightHook,
@@ -1596,6 +1803,11 @@ void ShutdownGinsuAudioFixes() {
     std::memset(g_samplerPosCache, 0, sizeof(g_samplerPosCache));
     g_samplerPosSeq = 0;
     ReleaseSRWLockExclusive(&g_samplerPosLock);
+
+    AcquireSRWLockExclusive(&g_eventDelayLock);
+    std::memset(g_eventDelayCache, 0, sizeof(g_eventDelayCache));
+    g_eventDelaySeq = 0;
+    ReleaseSRWLockExclusive(&g_eventDelayLock);
 }
 
 } // namespace ru::audio
