@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 
 namespace ru::interp {
@@ -604,6 +605,10 @@ void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
 
 ru::NoDestruct<SafetyHookMid> s_uiCursorMidHook{};
 ru::NoDestruct<SafetyHookMid> s_allDriveMapRingMidHook{};
+ru::NoDestruct<SafetyHookMid> s_hudBarRenderMidHook{};
+ru::NoDestruct<SafetyHookMid> s_hudMeterRenderMidHook{};
+ru::NoDestruct<SafetyHookMid> s_hudRotBarRenderMidHook{};
+ru::NoDestruct<SafetyHookMid> s_hudTexBarClipMidHook{};
 ru::NoDestruct<SafetyHookMid> s_rigidMeshProcAnimMidHook{};
 ru::NoDestruct<SafetyHookMid> s_rigidMeshProcAnimSimpleMidHook{};
 ru::NoDestruct<SafetyHookMid> s_compositeMeshProcAnimMidHook{};
@@ -658,6 +663,201 @@ float ComputeMapRingDeltaSec(uintptr_t entityAddr) noexcept {
         }
     }
     return ru::engine::GetSmoothedFrameDelta();
+}
+
+// ============================================================================
+// 3b. 30 Hz HUD Bar & Meter Sub-Tick Smoothing
+// ============================================================================
+// ClientRaceUIElementBarEntity, ClientRaceUIElementMeterEntity,
+// ClientRaceUIElementRotatableBarEntity, and ClientRaceUIElementTexturedBarEntity
+// read simulation-rate (30 Hz) normalized float properties directly during
+// render. Smooth stepped 30 Hz gauges across intermediate render frames while
+// passing render-rate properties, discrete jumps, and paused frames through
+// with zero added latency.
+
+struct HudGaugeSlot {
+    uintptr_t key;
+    float prevVal;
+    float currVal;
+    float lastOut;
+    float periodSec;
+    int64_t lastChangeQpc;
+    int64_t interpStartQpc;
+    int64_t lastCallQpc;
+    uint16_t holdFrames;
+    uint8_t consecImmediateChanges;
+    uint8_t isStepped30Hz;
+};
+
+constexpr size_t kHudGaugeSets = 64;
+constexpr size_t kHudGaugeWays = 4;
+
+SRWLOCK g_hudGaugeLock = SRWLOCK_INIT;
+HudGaugeSlot g_hudGaugeCache[kHudGaugeSets][kHudGaugeWays]{};
+
+float SmoothHudGaugeValue(uintptr_t key, float rawVal) noexcept {
+    if (!key || !std::isfinite(rawVal) || g_mapRingQpcFreq <= 0) {
+        return rawVal;
+    }
+
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    const double freq = static_cast<double>(g_mapRingQpcFreq);
+    const bool paused = ru::engine::IsSimulationPaused();
+
+    const size_t setIdx = ((key >> 4) ^ (key >> 11) ^ (key >> 18)) & (kHudGaugeSets - 1u);
+    float outVal = rawVal;
+
+    AcquireSRWLockExclusive(&g_hudGaugeLock);
+    HudGaugeSlot* ways = g_hudGaugeCache[setIdx];
+    HudGaugeSlot* slot = nullptr;
+    HudGaugeSlot* emptyWay = nullptr;
+    HudGaugeSlot* lruWay = &ways[0];
+
+    for (size_t i = 0; i < kHudGaugeWays; ++i) {
+        if (ways[i].key == key) {
+            slot = &ways[i];
+            break;
+        }
+        if (ways[i].key == 0 && !emptyWay) {
+            emptyWay = &ways[i];
+        }
+        if (ways[i].lastCallQpc < lruWay->lastCallQpc) {
+            lruWay = &ways[i];
+        }
+    }
+
+    if (!slot) {
+        slot = emptyWay ? emptyWay : lruWay;
+        *slot = HudGaugeSlot{
+            key,
+            rawVal,
+            rawVal,
+            rawVal,
+            1.0f / 30.0f,
+            now.QuadPart,
+            now.QuadPart,
+            now.QuadPart,
+            0u,
+            0u,
+            0u,
+        };
+        ReleaseSRWLockExclusive(&g_hudGaugeLock);
+        return rawVal;
+    }
+
+    const double dtCall = (now.QuadPart > slot->lastCallQpc)
+        ? (static_cast<double>(now.QuadPart - slot->lastCallQpc) / freq)
+        : 0.0;
+    const float delta = std::fabs(rawVal - slot->currVal);
+
+    // Same-frame secondary render pass (e.g. glow/layer sharing a property slot).
+    if (dtCall < 0.0005 && delta <= 1e-6f) {
+        outVal = slot->lastOut;
+        ReleaseSRWLockExclusive(&g_hudGaugeLock);
+        return outVal;
+    }
+
+    constexpr double kIdleSnapSec = 0.15;
+    constexpr double kSlowChangeSnapSec = 0.12;
+    constexpr float kLargeJumpThreshold = 0.25f;
+
+    if (paused || dtCall > kIdleSnapSec || delta > kLargeJumpThreshold) {
+        slot->prevVal = rawVal;
+        slot->currVal = rawVal;
+        slot->lastOut = rawVal;
+        slot->lastChangeQpc = now.QuadPart;
+        slot->interpStartQpc = now.QuadPart;
+        slot->lastCallQpc = now.QuadPart;
+        slot->holdFrames = 0u;
+        slot->consecImmediateChanges = 0u;
+        slot->isStepped30Hz = 0u;
+        ReleaseSRWLockExclusive(&g_hudGaugeLock);
+        return rawVal;
+    }
+
+    if (delta > 1e-6f) {
+        const double dtChange = (now.QuadPart > slot->lastChangeQpc)
+            ? (static_cast<double>(now.QuadPart - slot->lastChangeQpc) / freq)
+            : 0.0;
+
+        if (dtChange > kSlowChangeSnapSec) {
+            // First tick after being idle or discrete menu change: snap with 0 ms lag.
+            slot->prevVal = rawVal;
+            slot->currVal = rawVal;
+            slot->lastOut = rawVal;
+            slot->lastChangeQpc = now.QuadPart;
+            slot->interpStartQpc = now.QuadPart;
+            slot->lastCallQpc = now.QuadPart;
+            slot->holdFrames = 0u;
+            slot->consecImmediateChanges = 0u;
+            slot->isStepped30Hz = 0u;
+            ReleaseSRWLockExclusive(&g_hudGaugeLock);
+            return rawVal;
+        }
+
+        if (slot->holdFrames >= 1u && dtChange >= 0.014 && dtChange <= 0.08) {
+            // Confirmed 30 Hz stepped signal: ramp from lastOut to rawVal over the measured tick period.
+            const float updatedPeriod = slot->periodSec * 0.7f + static_cast<float>(dtChange) * 0.3f;
+            slot->periodSec = fb::clamp(updatedPeriod, 0.016f, 0.055f);
+            slot->prevVal = slot->lastOut;
+            slot->currVal = rawVal;
+            slot->interpStartQpc = (dtCall >= 0.0005 && dtCall <= 0.05) ? slot->lastCallQpc : now.QuadPart;
+            slot->lastChangeQpc = now.QuadPart;
+            slot->holdFrames = 0u;
+            slot->consecImmediateChanges = 0u;
+            slot->isStepped30Hz = 1u;
+        } else if (slot->holdFrames == 0u) {
+            // Render-rate animation (e.g. InterpolatedRpm) or 30 FPS lock: pass through with 0 ms lag.
+            if (slot->consecImmediateChanges < 255u) {
+                ++slot->consecImmediateChanges;
+            }
+            if (slot->consecImmediateChanges >= 2u) {
+                slot->isStepped30Hz = 0u;
+            }
+            slot->prevVal = rawVal;
+            slot->currVal = rawVal;
+            slot->lastOut = rawVal;
+            slot->lastChangeQpc = now.QuadPart;
+            slot->interpStartQpc = now.QuadPart;
+            slot->lastCallQpc = now.QuadPart;
+            ReleaseSRWLockExclusive(&g_hudGaugeLock);
+            return rawVal;
+        } else {
+            // Unusual step cadence outside [14 ms, 80 ms]: update target without re-classifying.
+            slot->prevVal = slot->isStepped30Hz ? slot->lastOut : rawVal;
+            slot->currVal = rawVal;
+            slot->interpStartQpc = (slot->isStepped30Hz && dtCall >= 0.0005 && dtCall <= 0.05)
+                ? slot->lastCallQpc
+                : now.QuadPart;
+            slot->lastChangeQpc = now.QuadPart;
+            slot->holdFrames = 0u;
+        }
+    } else if (slot->holdFrames < 65535u) {
+        ++slot->holdFrames;
+    }
+
+    slot->lastCallQpc = now.QuadPart;
+
+    if (slot->isStepped30Hz) {
+        const double elapsed = (now.QuadPart > slot->interpStartQpc)
+            ? (static_cast<double>(now.QuadPart - slot->interpStartQpc) / freq)
+            : 0.0;
+        const float alpha = fb::clamp(static_cast<float>(elapsed) / slot->periodSec, 0.0f, 1.0f);
+        outVal = slot->prevVal + (slot->currVal - slot->prevVal) * alpha;
+        if (alpha >= 1.0f) {
+            slot->prevVal = slot->currVal;
+        }
+    } else {
+        outVal = rawVal;
+    }
+
+    if (!std::isfinite(outVal)) {
+        outVal = rawVal;
+    }
+    slot->lastOut = outVal;
+    ReleaseSRWLockExclusive(&g_hudGaugeLock);
+    return outVal;
 }
 
 bool TryInstallVerifiedMidHook(
@@ -1060,6 +1260,98 @@ void ApplyUIAndWorldInterpolation() {
         }
     }
 
+    // 2c. 30 Hz HUD bar/meter sub-tick smoothing (Bar, Meter, RotatableBar, TexturedBar).
+    {
+        static constexpr uint8_t kSigHudBarRender[11] = {
+            0xE8, 0x4E, 0xD5, 0xFF, 0xFF, // call 0x14090edb0
+            0x8B, 0x93, 0xF4, 0x00, 0x00, 0x00, // mov edx, dword ptr [rbx + 0xf4]
+        };
+        static constexpr uint8_t kSigHudMeterRender[11] = {
+            0xF3, 0x0F, 0x11, 0x44, 0x24, 0x28, // movss dword ptr [rsp + 0x28], xmm0
+            0x4C, 0x89, 0x4C, 0x24, 0x20,       // mov qword ptr [rsp + 0x20], r9
+        };
+        static constexpr uint8_t kSigHudRotBarRender[11] = {
+            0xE8, 0x34, 0xBB, 0xFF, 0xFF, // call 0x14090edb0
+            0x8B, 0x93, 0xF4, 0x00, 0x00, 0x00, // mov edx, dword ptr [rbx + 0xf4]
+        };
+        static constexpr uint8_t kSigHudTexBarClip[11] = {
+            0x48, 0x63, 0x83, 0x00, 0x01, 0x00, 0x00, // movsxd rax, dword ptr [rbx + 0x100]
+            0xF3, 0x0F, 0x5C, 0xF0,                   // subss xmm6, xmm0
+        };
+
+        TryInstallVerifiedMidHook(
+            0x14091185DULL,
+            0x140911810ULL,
+            0x1409118FBULL,
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                if (!ru::seh::IsPlausibleUserPtr(ctx.rax)) {
+                    return;
+                }
+                ctx.xmm3.f32[0] = SmoothHudGaugeValue(ctx.rax, ctx.xmm3.f32[0]);
+            },
+            s_hudBarRenderMidHook,
+            "HudBarRenderSmooth",
+            kSigHudBarRender,
+            sizeof(kSigHudBarRender));
+
+        TryInstallVerifiedMidHook(
+            0x140912BA6ULL,
+            0x140912AF0ULL,
+            0x140912BF3ULL,
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                if (!ru::seh::IsPlausibleUserPtr(ctx.rax)) {
+                    return;
+                }
+                ctx.xmm0.f32[0] = SmoothHudGaugeValue(ctx.rax, ctx.xmm0.f32[0]);
+            },
+            s_hudMeterRenderMidHook,
+            "HudMeterRenderSmooth",
+            kSigHudMeterRender,
+            sizeof(kSigHudMeterRender));
+
+        TryInstallVerifiedMidHook(
+            0x140913277ULL,
+            0x140913220ULL,
+            0x1409132FDULL,
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                if (!ru::seh::IsPlausibleUserPtr(ctx.rax)) {
+                    return;
+                }
+                ctx.xmm3.f32[0] = SmoothHudGaugeValue(ctx.rax, ctx.xmm3.f32[0]);
+            },
+            s_hudRotBarRenderMidHook,
+            "HudRotBarRenderSmooth",
+            kSigHudRotBarRender,
+            sizeof(kSigHudRotBarRender));
+
+        TryInstallVerifiedMidHook(
+            0x140909E95ULL,
+            0x140909E30ULL,
+            0x14090A0A0ULL,
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                float rawVal = 0.0f;
+                if (!ru::seh::IsPlausibleUserPtr(ctx.rax) || !ru::seh::SafeReadF32(ctx.rax, rawVal)) {
+                    return;
+                }
+                const float smoothed = SmoothHudGaugeValue(ctx.rax, rawVal);
+                if (smoothed != rawVal) {
+                    const float span = ctx.xmm6.f32[0] - ctx.xmm3.f32[0] - ctx.xmm7.f32[0];
+                    const float scaled = span * smoothed;
+                    if (std::isfinite(scaled)) {
+                        ctx.xmm0.f32[0] = scaled;
+                    }
+                }
+            },
+            s_hudTexBarClipMidHook,
+            "HudTexBarClipSmooth",
+            kSigHudTexBarClip,
+            sizeof(kSigHudTexBarClip));
+    }
+
     // 3. ClientUIScreenEffectEntity (native 0x78 allocation preserved; SideTable prevents 16B arena overflow)
     {
         ru::hooks::HookTransaction seTx;
@@ -1342,7 +1634,11 @@ void ApplyUIAndWorldInterpolation() {
     }
 
     ru::log::Info(
-        "UIAndWorldInterpolation installed (ScreenEffect, TransformMultiplier, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/budget=%d/debrisOrder=%d).",
+        "UIAndWorldInterpolation installed (ScreenEffect, TransformMultiplier, HudBars=%d/%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/budget=%d/debrisOrder=%d).",
+        static_cast<bool>(*s_hudBarRenderMidHook) ? 1 : 0,
+        static_cast<bool>(*s_hudMeterRenderMidHook) ? 1 : 0,
+        static_cast<bool>(*s_hudRotBarRenderMidHook) ? 1 : 0,
+        static_cast<bool>(*s_hudTexBarClipMidHook) ? 1 : 0,
         static_cast<bool>(*s_rigidMeshProcAnimMidHook) ? 1 : 0,
         static_cast<bool>(*s_rigidMeshProcAnimSimpleMidHook) ? 1 : 0,
         static_cast<bool>(*s_compositeMeshProcAnimMidHook) ? 1 : 0,
@@ -1368,6 +1664,10 @@ void ShutdownUIAndWorldInterpolation() {
         &s_debrisManagerUpdateMidHook,
         &s_debrisActivateBudgetMidHook,
         &s_breakableLaunchClampMidHook,
+        &s_hudTexBarClipMidHook,
+        &s_hudRotBarRenderMidHook,
+        &s_hudMeterRenderMidHook,
+        &s_hudBarRenderMidHook,
         &s_allDriveMapRingMidHook,
         &s_uiCursorMidHook,
         &s_staticMeshProcAnimSimpleMidHook,
@@ -1403,6 +1703,10 @@ void ShutdownUIAndWorldInterpolation() {
     } else {
         ru::log::Warn("UIAndWorldInterpolation: shutdown drain timed out; retaining disabled hook stubs.");
     }
+
+    AcquireSRWLockExclusive(&g_hudGaugeLock);
+    std::memset(g_hudGaugeCache, 0, sizeof(g_hudGaugeCache));
+    ReleaseSRWLockExclusive(&g_hudGaugeLock);
 }
 
 } // namespace ru::interp
