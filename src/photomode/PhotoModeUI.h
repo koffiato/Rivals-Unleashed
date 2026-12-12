@@ -103,4 +103,7 @@ void TriggerPhotoModeFocusLockFeedback() noexcept;
 // Returns true if the most recently instantiated driving HUD blueprint was CopHUD (false = RacerHUD).
 bool IsCurrentHudCopFaction() noexcept;
 
+// Returns true once the persistent Freedrive Photo Mode UI screen entity is initialized and ready to render.
+bool IsPhotoModeUiReady() noexcept;
+
 } // namespace ru::photomode

@@ -48,8 +48,12 @@ void UnlockScreenState() noexcept {
 
 std::atomic<bool>        g_shuttingDown{false};
 std::atomic<bool>        g_currentHudIsCop{false};
-std::atomic<const void*> g_photoModeScreenDataRacer{nullptr};
-std::atomic<const void*> g_photoModeScreenDataCop{nullptr};
+std::atomic<const void*> g_photoModeScreenDataPersistent{nullptr};
+std::atomic<const void*> g_racerHudScreenData{nullptr};
+std::atomic<const void*> g_copHudScreenData{nullptr};
+std::atomic<void*>       g_persistentPhotoEntity{nullptr};
+std::atomic<bool>        g_persistentScreenReady{false};
+std::atomic<bool>        g_hasFullHarvestedResources{false};
 
 bool MatchSuffixIgnoreCase(const char* str, const char* suffix) noexcept {
     if (!str || !suffix) {
@@ -159,8 +163,13 @@ namespace {
 // Hooked Native Frostbite 3 UI Methods (.pdata exact BeginAddress + 16B prologue verified)
 constexpr uintptr_t kAddrScreenRenderEntityRender   = 0x14039AAA0ULL; // .pdata chunk 1 ..0x14039AAC4 (end ..0x14039AB1E)
 constexpr uintptr_t kAddrScreenRenderDestroyScreen  = 0x14038B8F0ULL; // .pdata 0x14038B8F0..0x14038B924 (Release & dtor)
+constexpr uintptr_t kAddrScreenRenderInitMembers    = 0x14038A1B0ULL; // .pdata 0x14038A1B0..0x14038A3F3 (FadePrefab entity capture)
+constexpr uintptr_t kAddrScreenRenderDtor           = 0x1403868B0ULL; // .pdata 0x1403868B0..0x14038692A (Freedrive unload cleanup)
+constexpr uintptr_t kAddrScreenRenderOnEvent        = 0x1403916C0ULL; // .pdata 0x1403916C0..0x140391996 (Enable trigger)
+constexpr uintptr_t kAddrUICppScreenRegMappings     = 0x1403703A0ULL; // .pdata 0x1403703A0..0x1403703D7 (compartmentId override)
 constexpr uintptr_t kAddrWaypointRenderEntityRender = 0x1407B1880ULL; // .pdata 0x1407B1880..0x1407B1906
 constexpr uintptr_t kAddrUIElementEntityInit        = 0x1403790C0ULL; // .pdata chunk 1 ..0x1403790DB
+constexpr int32_t   kUiEventEnable                  = static_cast<int32_t>(0x8BA423E4U);
 
 // Native Frostbite 3 UI Audio Broadcast (permanently resident in HP2/HP2 levels/hp2/hp2/layer5_audio_schematic -> audio/ui/ui_playback)
 // Verified via ClientEventBroadcasterEntity::onEvent (0x140898DB0) -> getInstance (0x14089A030) -> broadcast (0x140897FE0)
@@ -188,6 +197,22 @@ constexpr uint8_t kPrologScreenRenderEntityRender[16] = {
 constexpr uint8_t kPrologScreenRenderDestroyScreen[16] = {
     0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x80, 0x79,
     0x49, 0x00, 0x48, 0x8B, 0xD9, 0x74, 0x0A, 0xC6,
+};
+constexpr uint8_t kPrologScreenRenderInitMembers[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C,
+    0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57,
+};
+constexpr uint8_t kPrologScreenRenderDtor[16] = {
+    0x48, 0x89, 0x4C, 0x24, 0x08, 0x57, 0x48, 0x83,
+    0xEC, 0x30, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE,
+};
+constexpr uint8_t kPrologScreenRenderOnEvent[16] = {
+    0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55,
+    0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC, 0xB0,
+};
+constexpr uint8_t kPrologUICppScreenRegMappings[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+    0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x48, 0x8B, 0x49,
 };
 constexpr uint8_t kPrologWaypointRenderEntityRender[16] = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
@@ -413,6 +438,9 @@ std::atomic<bool>        g_pendingShutterFlash{false};
 std::atomic<bool>        g_pendingFocusLockPulse{false};
 std::atomic<bool>        g_pendingFocusLockAudio{false};
 std::atomic<void*>       g_photoModeScreenEntity{nullptr};
+std::atomic<uint16_t>    g_drivingCompartmentId{0};
+std::atomic<bool>        g_enablingPhotoScreen{false};
+std::atomic<DWORD>       g_enablingPhotoScreenTid{0};
 
 struct UiAudioPrevState {
     bool    initialized        = false;
@@ -458,6 +486,10 @@ void TryBroadcastUiSoundMainThread(uint32_t eventNameHash) noexcept {
 // Persistent inline hooks (NoDestruct skips ExitProcess CRT teardown)
 ru::NoDestruct<SafetyHookInline> g_screenRenderHook{};
 ru::NoDestruct<SafetyHookInline> g_screenDestroyHook{};
+ru::NoDestruct<SafetyHookInline> g_screenInitMembersHook{};
+ru::NoDestruct<SafetyHookInline> g_screenDtorHook{};
+ru::NoDestruct<SafetyHookInline> g_screenOnEventHook{};
+ru::NoDestruct<SafetyHookInline> g_uiCppScreenRegMappingsHook{};
 ru::NoDestruct<SafetyHookInline> g_waypointRenderHook{};
 ru::NoDestruct<SafetyHookInline> g_uiElementInitHook{};
 
@@ -1929,7 +1961,8 @@ bool IsPhotoModeScreenEntitySeh(const void* screenRenderEnt) noexcept {
     if (!screenRenderEnt) {
         return false;
     }
-    if (screenRenderEnt == g_photoModeScreenEntity.load(std::memory_order_acquire)) {
+    if (screenRenderEnt == g_photoModeScreenEntity.load(std::memory_order_acquire) ||
+        screenRenderEnt == g_persistentPhotoEntity.load(std::memory_order_acquire)) {
         return true;
     }
     uintptr_t dataPtr = 0;
@@ -1937,8 +1970,7 @@ bool IsPhotoModeScreenEntitySeh(const void* screenRenderEnt) noexcept {
         return false;
     }
     const void* rawData = reinterpret_cast<const void*>(dataPtr);
-    if (rawData == g_photoModeScreenDataRacer.load(std::memory_order_acquire) ||
-        rawData == g_photoModeScreenDataCop.load(std::memory_order_acquire)) {
+    if (rawData == g_photoModeScreenDataPersistent.load(std::memory_order_acquire)) {
         return true;
     }
     uintptr_t bpPtr    = 0;
@@ -1948,6 +1980,168 @@ bool IsPhotoModeScreenEntitySeh(const void* screenRenderEnt) noexcept {
         return std::strcmp(bpName, kPhotoModeBlueprintName) == 0;
     }
     return false;
+}
+
+bool SafeReadU16(uintptr_t addr, uint16_t& out) noexcept {
+    out = 0;
+    if (!IsPlausibleUserPtr(addr)) {
+        return false;
+    }
+    __try {
+        out = *reinterpret_cast<const uint16_t*>(addr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void __fastcall Hooked_ScreenRenderInitMembers(void* self) {
+    ScopedHookCall activeCall(g_activeHookCalls);
+    g_screenInitMembersHook->call<void>(self);
+
+    if (g_shuttingDown.load(std::memory_order_acquire) || !self) {
+        return;
+    }
+    const void* persistentData = g_photoModeScreenDataPersistent.load(std::memory_order_acquire);
+    if (!persistentData) {
+        return;
+    }
+    uintptr_t dataPtr = 0;
+    if (SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x28, dataPtr) &&
+        reinterpret_cast<const void*>(dataPtr) == persistentData) {
+        LockScreenState();
+        g_persistentPhotoEntity.store(self, std::memory_order_release);
+        g_photoModeScreenEntity.store(nullptr, std::memory_order_release);
+        g_persistentScreenReady.store(false, std::memory_order_release);
+        ClearAllLiveEntities();
+        UnlockScreenState();
+    }
+}
+
+void* __fastcall Hooked_ScreenRenderDtor(void* self, uint32_t flags) {
+    ScopedHookCall activeCall(g_activeHookCalls);
+    if (!g_shuttingDown.load(std::memory_order_acquire) && self) {
+        const bool isPersistent = (self == g_persistentPhotoEntity.load(std::memory_order_acquire));
+        if (isPersistent || IsPhotoModeScreenEntitySeh(self)) {
+            LockScreenState();
+            void* expectedPers = self;
+            (void)g_persistentPhotoEntity.compare_exchange_strong(expectedPers, nullptr, std::memory_order_acq_rel);
+            void* expectedActive = self;
+            if (g_photoModeScreenEntity.compare_exchange_strong(expectedActive, nullptr, std::memory_order_acq_rel) ||
+                isPersistent) {
+                g_persistentScreenReady.store(false, std::memory_order_release);
+                g_hasFullHarvestedResources.store(false, std::memory_order_release);
+                ClearAllLiveEntities();
+            }
+            UnlockScreenState();
+        }
+    }
+    return g_screenDtorHook->call<void*>(self, flags);
+}
+
+void __fastcall Hooked_UICppScreenRegisterMappings(void* self, uint16_t compartmentId) {
+    ScopedHookCall activeCall(g_activeHookCalls);
+    uint16_t effectiveComp = compartmentId;
+    if (!g_shuttingDown.load(std::memory_order_acquire) &&
+        g_enablingPhotoScreen.load(std::memory_order_acquire) &&
+        GetCurrentThreadId() == g_enablingPhotoScreenTid.load(std::memory_order_relaxed)) {
+        // PhotoModeRootWidget lives in Freedrive's FadePrefab, so onEvent(Enable) passes Freedrive's
+        // compartmentId. Substitute UIDrivingAsRacer/Cop's compartmentId once during finalizeInit so
+        // UICppScreen resolves all 38 non-streaming texture mappings and takes DxTexture::addRef()!
+        effectiveComp = g_drivingCompartmentId.load(std::memory_order_acquire);
+    }
+    g_uiCppScreenRegMappingsHook->call<void>(self, effectiveComp);
+}
+
+void __fastcall Hooked_ScreenRenderOnEvent(void* self, const void* evt) {
+    ScopedHookCall activeCall(g_activeHookCalls);
+    g_screenOnEventHook->call<void>(self, evt);
+
+    if (g_shuttingDown.load(std::memory_order_acquire) || !self || !evt) {
+        return;
+    }
+
+    int32_t eventId = 0;
+    if (!SafeReadI32(reinterpret_cast<uintptr_t>(evt) + 0x08, eventId) || eventId != kUiEventEnable) {
+        return;
+    }
+
+    uintptr_t dataPtr = 0;
+    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x28, dataPtr) || !IsPlausibleUserPtr(dataPtr)) {
+        return;
+    }
+    const void* rawData = reinterpret_cast<const void*>(dataPtr);
+    const bool isRacerHud = (rawData == g_racerHudScreenData.load(std::memory_order_acquire));
+    const bool isCopHud   = !isRacerHud && (rawData == g_copHudScreenData.load(std::memory_order_acquire));
+    if (!isRacerHud && !isCopHud) {
+        return;
+    }
+
+    g_currentHudIsCop.store(isCopHud, std::memory_order_release);
+
+    uintptr_t hudScreen = 0;
+    uint16_t compId = 0;
+    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x40, hudScreen) || !IsPlausibleUserPtr(hudScreen) ||
+        !SafeReadU16(hudScreen + 0xB660, compId)) {
+        return;
+    }
+    g_drivingCompartmentId.store(compId, std::memory_order_release);
+
+    if (g_persistentScreenReady.load(std::memory_order_acquire) ||
+        !g_hasFullHarvestedResources.load(std::memory_order_acquire) ||
+        !g_layout.built || !g_layout.rootBlueprint) {
+        return;
+    }
+
+    void* persistentEnt = g_persistentPhotoEntity.load(std::memory_order_acquire);
+    const void* persistentData = g_photoModeScreenDataPersistent.load(std::memory_order_acquire);
+    if (!persistentEnt || !persistentData) {
+        return;
+    }
+
+    uintptr_t curScreen = 0;
+    uint8_t curEnabled  = 0;
+    if (!SafeReadPtr(reinterpret_cast<uintptr_t>(persistentEnt) + 0x40, curScreen) ||
+        !SafeReadU8(reinterpret_cast<uintptr_t>(persistentEnt) + 0x48, curEnabled) ||
+        curScreen != 0 || curEnabled != 0) {
+        if (curScreen != 0) {
+            LockScreenState();
+            g_photoModeScreenEntity.store(persistentEnt, std::memory_order_release);
+            g_persistentScreenReady.store(true, std::memory_order_release);
+            UnlockScreenState();
+        }
+        return;
+    }
+
+    // Ensure photoScreenDataPersistent->Blueprint (+0x18) points to our freshly built PhotoModeRootWidget.
+    WriteFieldSafe<void*>(reinterpret_cast<uintptr_t>(persistentData) + 0x18, g_layout.rootBlueprint);
+
+    struct FbEntityEvent {
+        void*   vtable;
+        int32_t eventId;
+        void*   sender;
+    };
+    FbEntityEvent enableEvt{nullptr, kUiEventEnable, nullptr};
+
+    g_enablingPhotoScreenTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+    g_enablingPhotoScreen.store(true, std::memory_order_release);
+    g_screenOnEventHook->call<void>(persistentEnt, &enableEvt);
+    g_enablingPhotoScreen.store(false, std::memory_order_release);
+
+    uintptr_t createdScreen = 0;
+    if (SafeReadPtr(reinterpret_cast<uintptr_t>(persistentEnt) + 0x40, createdScreen) &&
+        IsPlausibleUserPtr(createdScreen)) {
+        LockScreenState();
+        g_photoModeScreenEntity.store(persistentEnt, std::memory_order_release);
+        g_persistentScreenReady.store(true, std::memory_order_release);
+        UnlockScreenState();
+        log::Info(
+            "PhotoModeUI: enabled persistent Freedrive PhotoModeRootWidget screen (compartment=0x%04X, entity=0x%p).",
+            static_cast<unsigned int>(compId),
+            persistentEnt);
+    } else {
+        log::Warn("PhotoModeUI: Enable event on persistent FadePrefab entity 0x%p did not create mScreen.", persistentEnt);
+    }
 }
 
 void __fastcall Hooked_ScreenRenderEntityRender(void* self) {
@@ -1968,6 +2162,7 @@ void __fastcall Hooked_ScreenRenderEntityRender(void* self) {
             LockScreenState();
             void* expected = self;
             if (g_photoModeScreenEntity.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+                g_persistentScreenReady.store(false, std::memory_order_release);
                 ClearAllLiveEntities();
             }
             UnlockScreenState();
@@ -1999,16 +2194,6 @@ void __fastcall Hooked_ScreenRenderEntityRender(void* self) {
         bool shouldRenderPhotoScreen = true;
         LockScreenState();
         g_photoModeScreenEntity.store(self, std::memory_order_release);
-
-        uintptr_t selfData = 0;
-        if (SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x28, selfData) && IsPlausibleUserPtr(selfData)) {
-            const void* rawData = reinterpret_cast<const void*>(selfData);
-            if (rawData == g_photoModeScreenDataCop.load(std::memory_order_acquire)) {
-                g_currentHudIsCop.store(true, std::memory_order_release);
-            } else if (rawData == g_photoModeScreenDataRacer.load(std::memory_order_acquire)) {
-                g_currentHudIsCop.store(false, std::memory_order_release);
-            }
-        }
 
         const float dt = ComputeFrameDeltaSeconds(nowQpc);
 
@@ -2058,6 +2243,7 @@ void __fastcall Hooked_ScreenRenderDestroyScreen(void* self) {
             LockScreenState();
             void* expected = self;
             if (g_photoModeScreenEntity.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+                g_persistentScreenReady.store(false, std::memory_order_release);
                 ClearAllLiveEntities();
             }
             UnlockScreenState();
@@ -2175,6 +2361,30 @@ void InstallPhotoModeUI() {
         "ClientUIScreenRenderEntity::destroyScreen",
         kPrologScreenRenderDestroyScreen) ? 1 : 0;
     hooked += TryInstallInlineHook(
+        kAddrScreenRenderInitMembers,
+        &Hooked_ScreenRenderInitMembers,
+        g_screenInitMembersHook,
+        "ClientUIScreenRenderEntity::initMembers",
+        kPrologScreenRenderInitMembers) ? 1 : 0;
+    hooked += TryInstallInlineHook(
+        kAddrScreenRenderDtor,
+        &Hooked_ScreenRenderDtor,
+        g_screenDtorHook,
+        "ClientUIScreenRenderEntity::~dtor",
+        kPrologScreenRenderDtor) ? 1 : 0;
+    hooked += TryInstallInlineHook(
+        kAddrScreenRenderOnEvent,
+        &Hooked_ScreenRenderOnEvent,
+        g_screenOnEventHook,
+        "ClientUIScreenRenderEntity::onEvent",
+        kPrologScreenRenderOnEvent) ? 1 : 0;
+    hooked += TryInstallInlineHook(
+        kAddrUICppScreenRegMappings,
+        &Hooked_UICppScreenRegisterMappings,
+        g_uiCppScreenRegMappingsHook,
+        "UICppScreen::registerMappings",
+        kPrologUICppScreenRegMappings) ? 1 : 0;
+    hooked += TryInstallInlineHook(
         kAddrWaypointRenderEntityRender,
         &Hooked_WaypointRenderEntityRender,
         g_waypointRenderHook,
@@ -2201,7 +2411,7 @@ void InstallPhotoModeUI() {
     g_uiAudioReady.store(audioVerified, std::memory_order_release);
 
     log::Info(
-        "PhotoModeUI active (%zu/4 inline Frostbite UI hooks + RacerHUD/CopHUD native screen injector, nativeUiAudio=%s).",
+        "PhotoModeUI active (%zu/8 inline Frostbite UI hooks + persistent FadePrefab screen injector, nativeUiAudio=%s).",
         hooked,
         audioVerified ? "verified" : "unavailable");
 }
@@ -2227,6 +2437,10 @@ void ShutdownPhotoModeUI() {
 
     (void)g_screenRenderHook->disable();
     (void)g_screenDestroyHook->disable();
+    (void)g_screenInitMembersHook->disable();
+    (void)g_screenDtorHook->disable();
+    (void)g_screenOnEventHook->disable();
+    (void)g_uiCppScreenRegMappingsHook->disable();
     (void)g_waypointRenderHook->disable();
     (void)g_uiElementInitHook->disable();
 
@@ -2234,11 +2448,19 @@ void ShutdownPhotoModeUI() {
     if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
         g_screenRenderHook->reset();
         g_screenDestroyHook->reset();
+        g_screenInitMembersHook->reset();
+        g_screenDtorHook->reset();
+        g_screenOnEventHook->reset();
+        g_uiCppScreenRegMappingsHook->reset();
         g_waypointRenderHook->reset();
         g_uiElementInitHook->reset();
     }
 
     LockScreenState();
+    g_enablingPhotoScreen.store(false, std::memory_order_release);
+    g_persistentScreenReady.store(false, std::memory_order_release);
+    g_hasFullHarvestedResources.store(false, std::memory_order_release);
+    g_persistentPhotoEntity.store(nullptr, std::memory_order_release);
     g_photoModeScreenEntity.store(nullptr, std::memory_order_release);
     ClearAllLiveEntities();
     UnlockScreenState();
@@ -2385,6 +2607,11 @@ void TriggerPhotoModeFocusLockFeedback() noexcept {
 
 bool IsCurrentHudCopFaction() noexcept {
     return g_currentHudIsCop.load(std::memory_order_acquire);
+}
+
+bool IsPhotoModeUiReady() noexcept {
+    return g_persistentScreenReady.load(std::memory_order_acquire) &&
+           g_photoModeScreenEntity.load(std::memory_order_acquire) != nullptr;
 }
 
 } // namespace ru::photomode

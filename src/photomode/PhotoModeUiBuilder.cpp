@@ -26,8 +26,8 @@ namespace ru::photomode::ui_detail {
 namespace {
 
 SRWLOCK g_blueprintLock = SRWLOCK_INIT;
-ru::NoDestruct<std::unordered_map<uintptr_t, uintptr_t>> g_patchedHudBlueprints{};
-static_assert(std::is_trivially_destructible_v<decltype(g_patchedHudBlueprints)>);
+ru::NoDestruct<std::unordered_map<uintptr_t, uintptr_t>> g_patchedFadeBlueprints{};
+static_assert(std::is_trivially_destructible_v<decltype(g_patchedFadeBlueprints)>);
 void* g_cachedFrontEndTitleFont    = nullptr; // Harvested from permanently resident UI/StaticBundle if observed
 void* g_cachedFrontEndSubtitleFont = nullptr; // Harvested from permanently resident UI/StaticBundle if observed
 
@@ -222,12 +222,198 @@ void HarvestHudResourcesRecursive(
     }
 }
 
+// Deep-clones a harvested EBX UIElementFontStyle (+ Hd/Sd UIElementFontDefinitions, localized arrays,
+// CStrings, and TextFilter PODs) into our permanent arena so UIElementTextHandle::setColor (0x1403587C0 ->
+// 0x140351C30) never dereferences freed UIDrivingAsRacer/UIDrivingAsCop EBX memory during crashes/wrecks!
+const char* CloneCStringPermanent(const char* src) noexcept {
+    if (!src || !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(src))) {
+        return GetEmptyFbCString();
+    }
+    char stackBuf[256]{};
+    size_t len = 0;
+    for (; len + 1 < sizeof(stackBuf); ++len) {
+        uint8_t ch = 0;
+        if (!SafeReadU8(reinterpret_cast<uintptr_t>(src) + len, ch) || ch == 0) {
+            break;
+        }
+        stackBuf[len] = static_cast<char>(ch);
+    }
+    if (len == 0) {
+        return GetEmptyFbCString();
+    }
+    auto* dst = static_cast<char*>(AllocPermanentAligned(len + 1, 8));
+    if (!dst) {
+        return GetEmptyFbCString();
+    }
+    std::memcpy(dst, stackBuf, len);
+    dst[len] = '\0';
+    return dst;
+}
+
+void* CloneTextFilterPermanent(const void* srcFilter) noexcept {
+    const auto fAddr = reinterpret_cast<uintptr_t>(srcFilter);
+    if (!IsPlausibleUserPtr(fAddr)) {
+        return nullptr;
+    }
+    uintptr_t vft = 0;
+    if (!SafeReadPtr(fAddr, vft) || !IsPlausibleUserPtr(vft)) {
+        return nullptr;
+    }
+
+    const uintptr_t vftGlow   = fb_patch::FindVtableForClass("UIElementTextFilterGlow");
+    const uintptr_t vftShadow = fb_patch::FindVtableForClass("UIElementTextFilterDropShadow");
+    const uintptr_t vftBlur   = fb_patch::FindVtableForClass("UIElementTextFilterBlur");
+    const uintptr_t vftBase   = fb_patch::FindVtableForClass("UIElementTextFilter");
+
+    size_t filterSize = 0;
+    if (vft == (vftGlow ? vftGlow : kVtableUIElementTextFilterGlow) ||
+        vft == (vftShadow ? vftShadow : kVtableUIElementTextFilterShadow)) {
+        filterSize = 0x50; // 80 bytes pure POD (X, Y, Color, Strength, [Angle, Distance], flags)
+    } else if (vft == (vftBlur ? vftBlur : kVtableUIElementTextFilterBlur)) {
+        filterSize = 0x20; // 32 bytes pure POD (X, Y, Strength)
+    } else if (vft == (vftBase ? vftBase : kVtableUIElementTextFilterBase)) {
+        filterSize = 0x10; // 16 bytes base DataContainer
+    } else {
+        return nullptr; // Unknown subclass: safely omit rather than retaining a dangling EBX pointer
+    }
+
+    return CloneDataContainer(srcFilter, filterSize);
+}
+
+struct FontLocEntry {
+    const char* name;
+    int32_t     languageMapping;
+    uint32_t    valueBits; // Float32 (FontSize) or Int32 (RowSpacing)
+};
+static_assert(sizeof(FontLocEntry) == 0x10, "FontLocEntry must match Frostbite 16-byte layout");
+
+void* CloneFontDefinitionPermanent(const void* srcDef) noexcept {
+    const auto dAddr = reinterpret_cast<uintptr_t>(srcDef);
+    if (!IsPlausibleUserPtr(dAddr)) {
+        return nullptr;
+    }
+    // UIElementFontDefinition: sizeof == 0x70 (112 bytes)
+    void* dstDef = CloneDataContainer(srcDef, 0x70);
+    if (!dstDef) {
+        return nullptr;
+    }
+    const auto outAddr = reinterpret_cast<uintptr_t>(dstDef);
+
+    // +0x10: Font.ScaleformFontName (CString)
+    const char* sfFontName = nullptr;
+    (void)SafeReadCStr(dAddr + 0x10, sfFontName);
+    *reinterpret_cast<const char**>(outAddr + 0x10) = CloneCStringPermanent(sfFontName);
+
+    // +0x20: Font.FontSizeLocalization (Array<UIElementFontSizeLocalization>, stride 0x10)
+    // +0x30: RowSpacingLocalization (Array<UIElementRowSpacingLocalization>, stride 0x10)
+    auto cloneLocArray = [&](size_t fieldOff) noexcept {
+        const FontLocEntry* srcArr = nullptr;
+        const size_t count = ReadFbArraySpan<FontLocEntry>(dAddr + fieldOff, srcArr);
+        if (count == 0 || !srcArr || count > 128) {
+            *reinterpret_cast<void**>(outAddr + fieldOff) = GetEmptyFbArray();
+            return;
+        }
+        std::vector<FontLocEntry> cloned;
+        cloned.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            FontLocEntry e = srcArr[i];
+            e.name = CloneCStringPermanent(e.name);
+            cloned.push_back(e);
+        }
+        void* arr = AllocFbArray(cloned.data(), cloned.size());
+        *reinterpret_cast<void**>(outAddr + fieldOff) = arr ? arr : GetEmptyFbArray();
+    };
+    cloneLocArray(0x20);
+    cloneLocArray(0x30);
+
+    // +0x60: Filters (Array<UIElementTextFilter*>)
+    void* const* srcFilters = nullptr;
+    const size_t filterCount = ReadFbArraySpan<void*>(dAddr + 0x60, srcFilters);
+    if (filterCount > 0 && srcFilters && filterCount <= 32) {
+        std::vector<void*> clonedFilters;
+        clonedFilters.reserve(filterCount);
+        for (size_t i = 0; i < filterCount; ++i) {
+            if (void* cf = CloneTextFilterPermanent(srcFilters[i])) {
+                clonedFilters.push_back(cf);
+            }
+        }
+        void* arr = clonedFilters.empty() ? nullptr : AllocFbArray(clonedFilters.data(), clonedFilters.size());
+        *reinterpret_cast<void**>(outAddr + 0x60) = arr ? arr : GetEmptyFbArray();
+    } else {
+        *reinterpret_cast<void**>(outAddr + 0x60) = GetEmptyFbArray();
+    }
+
+    return dstDef;
+}
+
+void* CloneFontStylePermanent(
+    const void* srcStyle,
+    std::unordered_map<const void*, void*>& styleCache) noexcept {
+    if (!srcStyle || !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(srcStyle))) {
+        return nullptr;
+    }
+    if (const auto it = styleCache.find(srcStyle); it != styleCache.end()) {
+        return it->second;
+    }
+
+    // UIElementFontStyle: sizeof == 0x38 (56 bytes)
+    void* dstStyle = CloneDataContainer(srcStyle, 0x38);
+    if (!dstStyle) {
+        return nullptr;
+    }
+    const auto sAddr   = reinterpret_cast<uintptr_t>(srcStyle);
+    const auto outAddr = reinterpret_cast<uintptr_t>(dstStyle);
+
+    // +0x10: Asset::Name (CString)
+    const char* styleName = nullptr;
+    (void)SafeReadCStr(sAddr + 0x10, styleName);
+    *reinterpret_cast<const char**>(outAddr + 0x10) = CloneCStringPermanent(styleName);
+
+    // +0x18 Hd, +0x20 HdColorBlind, +0x28 Sd, +0x30 SdColorBlind (UIElementFontDefinition*)
+    std::unordered_map<uintptr_t, void*> defCache;
+    constexpr size_t kDefOffsets[4] = {0x18, 0x20, 0x28, 0x30};
+    for (size_t off : kDefOffsets) {
+        uintptr_t srcDefPtr = 0;
+        if (SafeReadPtr(sAddr + off, srcDefPtr) && IsPlausibleUserPtr(srcDefPtr)) {
+            void* clonedDef = nullptr;
+            if (const auto dit = defCache.find(srcDefPtr); dit != defCache.end()) {
+                clonedDef = dit->second;
+            } else {
+                clonedDef = CloneFontDefinitionPermanent(reinterpret_cast<const void*>(srcDefPtr));
+                defCache[srcDefPtr] = clonedDef;
+            }
+            *reinterpret_cast<void**>(outAddr + off) = clonedDef;
+        } else {
+            *reinterpret_cast<void**>(outAddr + off) = nullptr;
+        }
+    }
+
+    styleCache[srcStyle] = dstStyle;
+    return dstStyle;
+}
+
 void FinalizeHarvestedResources(HarvestedHudResources& res) noexcept {
     if (!res.fontPrompt)   res.fontPrompt   = res.fontValue ? res.fontValue : (res.fontSubtitle ? res.fontSubtitle : res.fontFallback);
     if (!res.fontValue)    res.fontValue    = res.fontPrompt ? res.fontPrompt : res.fontFallback;
     if (!res.fontSubtitle) res.fontSubtitle = res.fontValue ? res.fontValue : res.fontFallback;
     if (!res.fontTitle)    res.fontTitle    = res.fontSubtitle ? res.fontSubtitle : res.fontFallback;
     if (!res.fontSmall)    res.fontSmall    = res.fontPrompt ? res.fontPrompt : res.fontFallback;
+
+    // Deep-clone all resolved FontStyles into our permanent heap so they remain 100% valid
+    // when UIDrivingAsRacer/UIDrivingAsCop unmounts during crashes, wrecks, busts, or Hideout.
+    std::unordered_map<const void*, void*> styleCache;
+    auto cloneSlot = [&](void*& slot) noexcept {
+        if (void* cloned = CloneFontStylePermanent(slot, styleCache)) {
+            slot = cloned;
+        }
+    };
+    cloneSlot(res.fontTitle);
+    cloneSlot(res.fontSubtitle);
+    cloneSlot(res.fontValue);
+    cloneSlot(res.fontPrompt);
+    cloneSlot(res.fontSmall);
+    cloneSlot(res.fontFallback);
+
     if (!res.textureMappings.empty()) {
         res.textureMappingsArr = AllocFbArray(res.textureMappings.data(), res.textureMappings.size());
     }
@@ -1238,15 +1424,18 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
 // ============================================================================
 // Blueprint Injection into RacerHUD & CopHUD (100% Driving Residency)
 // ============================================================================
+// Persistent Freedrive Blueprint Injection (UI/Flow/Logic/FadePrefab) &
+// Driving HUD Resource Harvesting (RacerHUD / CopHUD)
+// ============================================================================
 
-void PatchDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
+void PatchFadePrefabBlueprint(uintptr_t bpAddr) {
     uintptr_t liveObjectsArr = 0;
     (void)SafeReadPtr(bpAddr + 0x40, liveObjectsArr);
 
     AcquireSRWLockExclusive(&g_blueprintLock);
-    const auto it = g_patchedHudBlueprints->find(bpAddr);
+    const auto it = g_patchedFadeBlueprints->find(bpAddr);
     const bool alreadyPatched =
-        (it != g_patchedHudBlueprints->end() && liveObjectsArr != 0 && it->second == liveObjectsArr);
+        (it != g_patchedFadeBlueprints->end() && liveObjectsArr != 0 && it->second == liveObjectsArr);
     ReleaseSRWLockExclusive(&g_blueprintLock);
 
     void* const* origObjects = nullptr;
@@ -1258,9 +1447,112 @@ void PatchDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
     uintptr_t screenRenderVft = fb_patch::FindVtableForClass("UIScreenRenderEntityData");
     if (screenRenderVft == 0) screenRenderVft = kVtableUIScreenRenderEntityData;
 
+    const void* fadeScreenData = nullptr;
+    const void* existingPhotoScreen = g_photoModeScreenDataPersistent.load(std::memory_order_acquire);
+    bool alreadyHasPhotoScreen = false;
+    for (size_t i = 0; i < objCount; ++i) {
+        if (!origObjects[i]) {
+            continue;
+        }
+        if (origObjects[i] == existingPhotoScreen) {
+            alreadyHasPhotoScreen = true;
+            continue;
+        }
+        const auto objAddr = reinterpret_cast<uintptr_t>(origObjects[i]);
+        uintptr_t vft = 0;
+        uintptr_t childBp = 0;
+        const char* childName = nullptr;
+        if (SafeReadPtr(objAddr, vft) && vft == screenRenderVft &&
+            SafeReadPtr(objAddr + 0x18, childBp) && IsPlausibleUserPtr(childBp) &&
+            SafeReadCStr(childBp + 0x10, childName) && childName) {
+            if (std::strcmp(childName, kPhotoModeBlueprintName) == 0) {
+                alreadyHasPhotoScreen = true;
+                g_photoModeScreenDataPersistent.store(origObjects[i], std::memory_order_release);
+            } else if (!fadeScreenData) {
+                fadeScreenData = origObjects[i];
+            }
+        }
+    }
+
+    if (alreadyPatched || alreadyHasPhotoScreen) {
+        AcquireSRWLockExclusive(&g_blueprintLock);
+        (*g_patchedFadeBlueprints)[bpAddr] = liveObjectsArr;
+        ReleaseSRWLockExclusive(&g_blueprintLock);
+        return;
+    }
+    if (!fadeScreenData) {
+        return;
+    }
+
+    // Clone UIScreenRenderEntityData (0x100) + ScreenData (0x28, LayoutWithSafeZone = 0) with ZERO
+    // EventConnections targeting it: stays dormant (m_enabled=0, mScreen=nullptr) during Freedrive load
+    // and is enabled once RacerHUD/CopHUD finishes harvesting fonts & texture mappings, then persists
+    // untouched across crashes, wrecks, busts, and Hideout visits!
+    void* photoScreenData = CloneDataContainer(fadeScreenData, 0x100);
+    if (!photoScreenData) {
+        return;
+    }
+    const auto psAddr = reinterpret_cast<uintptr_t>(photoScreenData);
+    uintptr_t origCppScreenData = 0;
+    if (SafeReadPtr(psAddr + 0x90, origCppScreenData) && IsPlausibleUserPtr(origCppScreenData)) {
+        if (void* clonedCppScreen = CloneDataContainer(reinterpret_cast<const void*>(origCppScreenData), 0x28)) {
+            *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(clonedCppScreen) + 0x27) = 0; // LayoutWithSafeZone = false
+            *reinterpret_cast<void**>(psAddr + 0x90) = clonedCppScreen;
+        }
+    }
+    // Keep FadeWidget as temporary valid non-null Blueprint until RacerHUD/CopHUD builds PhotoModeRootWidget.
+    AcquireSRWLockShared(&g_blueprintLock);
+    if (g_layout.built && g_layout.rootBlueprint != nullptr) {
+        *reinterpret_cast<void**>(psAddr + 0x18) = g_layout.rootBlueprint;
+    }
+    ReleaseSRWLockShared(&g_blueprintLock);
+
+    *reinterpret_cast<uint8_t*>(psAddr + 0x74) = 0;               // Excluded = false
+    *reinterpret_cast<int32_t*>(psAddr + 0x9C) = kProjDefault;    // ProjectionMode = Default (2D)
+    *reinterpret_cast<int32_t*>(psAddr + 0xA0) = kPassAboveFlash; // RenderPass = AboveFlash
+    *reinterpret_cast<int32_t*>(psAddr + 0xA8) = 0;               // RenderToRootView = 0
+
+    void* const emptyArr = GetEmptyFbArray();
+    *reinterpret_cast<void**>(psAddr + 0xB0) = emptyArr; // InputEvents
+    *reinterpret_cast<void**>(psAddr + 0xB8) = emptyArr; // OutputEvents
+    *reinterpret_cast<void**>(psAddr + 0xC0) = emptyArr; // InputFloatProperties
+    *reinterpret_cast<void**>(psAddr + 0xC8) = emptyArr; // InputIntProperties
+    *reinterpret_cast<void**>(psAddr + 0xD0) = emptyArr; // InputBoolProperties
+    *reinterpret_cast<void**>(psAddr + 0xD8) = emptyArr; // InputStringProperties
+    *reinterpret_cast<void**>(psAddr + 0xE0) = emptyArr; // InputTransformProperties
+    *reinterpret_cast<void**>(psAddr + 0xE8) = emptyArr; // InputVec3Properties
+    *reinterpret_cast<void**>(psAddr + 0xF0) = emptyArr; // InputVec4Properties
+
+    std::vector<void*> newObjects(origObjects, origObjects + objCount);
+    newObjects.push_back(photoScreenData);
+    if (void** newObjArr = AllocFbArray(newObjects.data(), newObjects.size())) {
+        WriteFieldSafe<void**>(bpAddr + 0x40, newObjArr);
+    }
+
+    g_photoModeScreenDataPersistent.store(photoScreenData, std::memory_order_release);
+
+    uintptr_t postObjectsArr = 0;
+    if (SafeReadPtr(bpAddr + 0x40, postObjectsArr) && postObjectsArr != 0) {
+        AcquireSRWLockExclusive(&g_blueprintLock);
+        (*g_patchedFadeBlueprints)[bpAddr] = postObjectsArr;
+        ReleaseSRWLockExclusive(&g_blueprintLock);
+    }
+
+    log::Info("PhotoModeUI: injected persistent Freedrive PhotoModeRootWidget slot into UI/Flow/Logic/FadePrefab.");
+}
+
+void HarvestDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
+    void* const* origObjects = nullptr;
+    const size_t objCount = ReadFbArraySpan<void*>(bpAddr + 0x40, origObjects);
+    if (objCount == 0 || !origObjects) {
+        return;
+    }
+
+    uintptr_t screenRenderVft = fb_patch::FindVtableForClass("UIScreenRenderEntityData");
+    if (screenRenderVft == 0) screenRenderVft = kVtableUIScreenRenderEntityData;
+
     const void* hudScreenData = nullptr;
     uintptr_t hudWidgetBp     = 0;
-    bool alreadyHasPhotoScreen = false;
     for (size_t i = 0; i < objCount; ++i) {
         if (!origObjects[i]) {
             continue;
@@ -1272,17 +1564,11 @@ void PatchDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
         if (SafeReadPtr(objAddr, vft) && vft == screenRenderVft &&
             SafeReadPtr(objAddr + 0x18, childBp) && IsPlausibleUserPtr(childBp) &&
             SafeReadCStr(childBp + 0x10, childName) && childName) {
-            if (std::strcmp(childName, kPhotoModeBlueprintName) == 0) {
-                alreadyHasPhotoScreen = true;
-                if (isCopHud) {
-                    g_photoModeScreenDataCop.store(origObjects[i], std::memory_order_release);
-                } else {
-                    g_photoModeScreenDataRacer.store(origObjects[i], std::memory_order_release);
-                }
-            } else if (MatchSuffixIgnoreCase(childName, "RacerHudRootWidget") ||
-                       MatchSuffixIgnoreCase(childName, "CopHudRootWidget")) {
+            if (MatchSuffixIgnoreCase(childName, "RacerHudRootWidget") ||
+                MatchSuffixIgnoreCase(childName, "CopHudRootWidget")) {
                 hudScreenData = origObjects[i];
                 hudWidgetBp   = childBp;
+                break;
             }
         }
     }
@@ -1290,8 +1576,21 @@ void PatchDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
         return;
     }
 
+    g_currentHudIsCop.store(isCopHud, std::memory_order_release);
+    if (isCopHud) {
+        g_copHudScreenData.store(hudScreenData, std::memory_order_release);
+    } else {
+        g_racerHudScreenData.store(hudScreenData, std::memory_order_release);
+    }
+
+    // If our persistent Freedrive PhotoMode screen is ALREADY created & live in VRAM (with DxTexture::addRef()
+    // on all 38 atlases and permanently deep-cloned UIElementFontStyles), skip re-harvesting on crash recovery
+    // or Cop/Racer re-stream so live UI slots are never mutated concurrently with rendering!
+    if (g_persistentScreenReady.load(std::memory_order_acquire) && g_layout.built) {
+        return;
+    }
+
     // Harvest resident fonts & TextureMappings from RacerHudRootWidget / CopHudRootWidget
-    // (always refresh even when alreadyPatched so cross-faction Racer <-> Cop switches never hold stale pointers)
     HarvestVtables vfts{};
     vfts.widgetRef  = fb_patch::FindVtableForClass("UIElementWidgetReferenceEntityData");
     vfts.textField  = fb_patch::FindVtableForClass("RaceUIElementTextFieldEntityData");
@@ -1359,90 +1658,13 @@ void PatchDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
         return;
     }
 
-    if (alreadyPatched || alreadyHasPhotoScreen) {
-        g_currentHudIsCop.store(isCopHud, std::memory_order_release);
-        AcquireSRWLockExclusive(&g_blueprintLock);
-        (*g_patchedHudBlueprints)[bpAddr] = liveObjectsArr;
-        ReleaseSRWLockExclusive(&g_blueprintLock);
-        return;
+    if (const void* persistentData = g_photoModeScreenDataPersistent.load(std::memory_order_acquire)) {
+        WriteFieldSafe<void*>(reinterpret_cast<uintptr_t>(persistentData) + 0x18, photoModeBp);
     }
-
-    // Clone sibling UIScreenRenderEntityData (size 0x100) AND clone UICppScreenData (size 0x28)
-    // with LayoutWithSafeZone = false (+0x27 = 0, matching UI/Menu/InGameMenuScreenData!)
-    void* photoScreenData = CloneDataContainer(hudScreenData, 0x100);
-    if (!photoScreenData) {
-        return;
-    }
-    const auto psAddr = reinterpret_cast<uintptr_t>(photoScreenData);
-    uintptr_t origCppScreenData = 0;
-    if (SafeReadPtr(psAddr + 0x90, origCppScreenData) && IsPlausibleUserPtr(origCppScreenData)) {
-        if (void* clonedCppScreen = CloneDataContainer(reinterpret_cast<const void*>(origCppScreenData), 0x28)) {
-            *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(clonedCppScreen) + 0x27) = 0; // LayoutWithSafeZone = false
-            *reinterpret_cast<void**>(psAddr + 0x90) = clonedCppScreen;
-        }
-    }
-    *reinterpret_cast<void**>(psAddr + 0x18)    = photoModeBp;     // Blueprint
-    *reinterpret_cast<uint8_t*>(psAddr + 0x74)  = 0;               // Excluded = false
-    *reinterpret_cast<int32_t*>(psAddr + 0x9C)  = kProjDefault;    // ProjectionMode = Default (2D)
-    *reinterpret_cast<int32_t*>(psAddr + 0xA0)  = kPassAboveFlash; // RenderPass = AboveFlash
-    *reinterpret_cast<int32_t*>(psAddr + 0xA8)  = 0;               // RenderToRootView = 0
-
-    // Valid empty fb::Array sentinel for all dynamic property/event lists (NEVER nullptr!)
-    void* const emptyArr = GetEmptyFbArray();
-    *reinterpret_cast<void**>(psAddr + 0xB0) = emptyArr; // InputEvents
-    *reinterpret_cast<void**>(psAddr + 0xB8) = emptyArr; // OutputEvents
-    *reinterpret_cast<void**>(psAddr + 0xC0) = emptyArr; // InputFloatProperties
-    *reinterpret_cast<void**>(psAddr + 0xC8) = emptyArr; // InputIntProperties
-    *reinterpret_cast<void**>(psAddr + 0xD0) = emptyArr; // InputBoolProperties
-    *reinterpret_cast<void**>(psAddr + 0xD8) = emptyArr; // InputStringProperties
-    *reinterpret_cast<void**>(psAddr + 0xE0) = emptyArr; // InputTransformProperties
-    *reinterpret_cast<void**>(psAddr + 0xE8) = emptyArr; // InputVec3Properties
-    *reinterpret_cast<void**>(psAddr + 0xF0) = emptyArr; // InputVec4Properties
-
-    // Append photoScreenData to PrefabBlueprint::Objects (+0x40)
-    std::vector<void*> newObjects(origObjects, origObjects + objCount);
-    newObjects.push_back(photoScreenData);
-    if (void** newObjArr = AllocFbArray(newObjects.data(), newObjects.size())) {
-        WriteFieldSafe<void**>(bpAddr + 0x40, newObjArr);
-    }
-
-    // Duplicate lifecycle EventConnections targeting hudScreenData (Enable / Disable / Release)
-    const EventConnection* origEvents = nullptr;
-    const size_t eventCount = ReadFbArraySpan<EventConnection>(bpAddr + 0x38, origEvents);
-    if (eventCount > 0 && origEvents) {
-        std::vector<EventConnection> newEvents;
-        newEvents.reserve(eventCount + 6);
-        for (size_t i = 0; i < eventCount; ++i) {
-            newEvents.push_back(origEvents[i]);
-            if (origEvents[i].target == hudScreenData) {
-                EventConnection dup = origEvents[i];
-                dup.target          = static_cast<fb::DataContainer*>(photoScreenData);
-                newEvents.push_back(dup);
-            }
-        }
-        if (newEvents.size() > eventCount) {
-            if (EventConnection* newEvArr = AllocFbArray(newEvents.data(), newEvents.size())) {
-                WriteFieldSafe<EventConnection*>(bpAddr + 0x38, newEvArr);
-            }
-        }
-    }
-
-    if (isCopHud) {
-        g_photoModeScreenDataCop.store(photoScreenData, std::memory_order_release);
-    } else {
-        g_photoModeScreenDataRacer.store(photoScreenData, std::memory_order_release);
-    }
-    g_currentHudIsCop.store(isCopHud, std::memory_order_release);
-
-    uintptr_t postObjectsArr = 0;
-    if (SafeReadPtr(bpAddr + 0x40, postObjectsArr) && postObjectsArr != 0) {
-        AcquireSRWLockExclusive(&g_blueprintLock);
-        (*g_patchedHudBlueprints)[bpAddr] = postObjectsArr;
-        ReleaseSRWLockExclusive(&g_blueprintLock);
-    }
+    g_hasFullHarvestedResources.store(true, std::memory_order_release);
 
     log::Info(
-        "PhotoModeUI: injected native PhotoModeRootWidget sibling screen into %s (mappings=%zu, menuTex=%s, 360=%s, pc=%s).",
+        "PhotoModeUI: harvested %s resources into persistent PhotoModeRootWidget (mappings=%zu, menuTex=%s, 360=%s, pc=%s, clonedFonts=yes).",
         isCopHud ? "UI/Hud/Cop/CopHUD" : "UI/Hud/Racer/RacerHUD",
         res.textureMappings.size(),
         res.hasMenuTextures ? "yes" : "no",
@@ -1533,10 +1755,15 @@ void OnPreInstantiateBlueprint(void* dataBusPtr, const char* rawAssetName) {
     if (g_shuttingDown.load(std::memory_order_acquire) || !dataBusPtr || !rawAssetName) {
         return;
     }
+    if (MatchSuffixIgnoreCase(rawAssetName, "UI/Flow/Logic/FadePrefab")) {
+        PatchFadePrefabBlueprint(reinterpret_cast<uintptr_t>(dataBusPtr));
+        return;
+    }
+
     const bool isRacerHud = MatchSuffixIgnoreCase(rawAssetName, "UI/Hud/Racer/RacerHUD");
     const bool isCopHud   = !isRacerHud && MatchSuffixIgnoreCase(rawAssetName, "UI/Hud/Cop/CopHUD");
     if (isRacerHud || isCopHud) {
-        PatchDrivingHudBlueprint(reinterpret_cast<uintptr_t>(dataBusPtr), isCopHud);
+        HarvestDrivingHudBlueprint(reinterpret_cast<uintptr_t>(dataBusPtr), isCopHud);
         return;
     }
 

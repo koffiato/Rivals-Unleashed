@@ -688,7 +688,7 @@ bool CanEnterPhotoMode() noexcept {
     if (!snap.inGame || !snap.serverReady || !snap.hasPlayerCar ||
         snap.inGarage || snap.drivingMenuOpen ||
         snap.enterWorldIntroActive || snap.cinematicLetterBoxActive ||
-        !snap.allDriveDrivingOk) {
+        !snap.allDriveDrivingOk || !IsPhotoModeUiReady()) {
         return false;
     }
     return true;

@@ -30,6 +30,12 @@ constexpr uintptr_t kVtableRaceUISquashTextData     = 0x1415C5030ULL;
 constexpr uintptr_t kVtableRaceUIScrollTextData     = 0x1415C5068ULL;
 constexpr uintptr_t kVtableRaceUIDynTextData        = 0x1415C50A0ULL;
 constexpr uintptr_t kVtableRaceUITruncTextData      = 0x1415C5110ULL;
+constexpr uintptr_t kVtableUIElementFontStyle       = 0x1414AB3C0ULL;
+constexpr uintptr_t kVtableUIElementFontDefinition  = 0x1414AB3B0ULL;
+constexpr uintptr_t kVtableUIElementTextFilterGlow  = 0x1414AB3A0ULL;
+constexpr uintptr_t kVtableUIElementTextFilterShadow= 0x1414AB390ULL;
+constexpr uintptr_t kVtableUIElementTextFilterBlur  = 0x1414AB380ULL;
+constexpr uintptr_t kVtableUIElementTextFilterBase  = 0x1414AB370ULL;
 
 constexpr const char* kPhotoModeBlueprintName = "UI/PhotoMode/PhotoModeRootWidget";
 
@@ -347,8 +353,12 @@ extern PhotoModeUiLayout g_layout;
 
 extern std::atomic<bool>        g_shuttingDown;
 extern std::atomic<bool>        g_currentHudIsCop;
-extern std::atomic<const void*> g_photoModeScreenDataRacer;
-extern std::atomic<const void*> g_photoModeScreenDataCop;
+extern std::atomic<const void*> g_photoModeScreenDataPersistent;
+extern std::atomic<const void*> g_racerHudScreenData;
+extern std::atomic<const void*> g_copHudScreenData;
+extern std::atomic<void*>       g_persistentPhotoEntity;
+extern std::atomic<bool>        g_persistentScreenReady;
+extern std::atomic<bool>        g_hasFullHarvestedResources;
 
 // PhotoModeUiBuilder.cpp
 bool EnsureElementArenaAllocated() noexcept;
