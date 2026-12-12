@@ -170,7 +170,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     {
         "DriverAndAeroInterpolation",
         [](const Config&) { interp::ApplyDriverAndAeroInterpolation(); },
-        nullptr,
+        []() { interp::ShutdownDriverAndAeroInterpolation(); },
     },
     {
         "HelicopterInterpolation",

@@ -6,6 +6,7 @@
 namespace ru::interp {
 
 void ApplyDriverAndAeroInterpolation();
+void ShutdownDriverAndAeroInterpolation() noexcept;
 
 // Returns true when ClientAnimationComponent's active-aero vtable patch (replacing
 // onPostPhysicsUpdateSync @ slot[44]) is active.

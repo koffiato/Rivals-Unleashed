@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "interpolation/DriverAndAero.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "core/Config.h"
 #include "core/HookTransaction.h"
@@ -535,11 +537,127 @@ void ApplyActiveAeroPatches() {
     ru::log::Info("DriverAndAero: applied SideTable-backed ClientAnimationComponent active-aero interpolation (wing math bugs fixed).");
 }
 
+// ============================================================================
+// 3. LoosePartConstraintState::stepHingePendulum (High-FPS Wind Flutter Fix)
+// ============================================================================
+// ClientLoosePartComponent::onPreFrameUpdate (0x140820FB0) steps hinged loose body parts
+// (hoods, doors, bumpers) at full render FPS. stepHingePendulum (0x140826B40) integrates
+// angular velocity with dt, but adds raw `sinf(m_windPhase) * windAmplitude` directly to
+// m_angle without `* dt` on both the unconstrained (0x140826D7C) and bounce-clamped
+// (0x140826E54) branches, slamming loose parts into hinge stops at FPS/30x speed.
+
+constexpr uintptr_t kAddrLoosePartUnconstrainedStart = 0x140826D74ULL;
+constexpr uintptr_t kAddrLoosePartUnconstrainedEnd   = 0x140826D99ULL;
+constexpr uintptr_t kAddrLoosePartUnconstrainedSite  = 0x140826D7CULL;
+
+constexpr uintptr_t kAddrLoosePartConstrainedStart   = 0x140826DC3ULL;
+constexpr uintptr_t kAddrLoosePartConstrainedEnd     = 0x140826EA9ULL;
+constexpr uintptr_t kAddrLoosePartConstrainedSite    = 0x140826E54ULL;
+
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
+ru::NoDestruct<SafetyHookMid> g_loosePartUnconstrainedHook{};
+ru::NoDestruct<SafetyHookMid> g_loosePartConstrainedHook{};
+std::atomic<uint32_t>         g_activeLoosePartCalls{0u};
+std::atomic<bool>             g_loosePartPatched{false};
+
+void OnLoosePartWindFlutterMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeLoosePartCalls);
+    // At both 0x140826D7C and 0x140826E54, xmm6 holds remaining dt (seconds) and xmm0 holds
+    // sinf(m_windPhase) right before `mulss xmm6, [rbx+8]; mulss xmm0, xmm10`.
+    const float dt = ctx.xmm6.f32[0];
+    if (std::isfinite(dt) && dt >= 0.0f) {
+        const float scale = (std::clamp)(dt * 30.0f, 0.0f, 2.0f);
+        ctx.xmm0.f32[0] *= scale;
+    }
+}
+
+void ApplyLoosePartWindFlutterFix() {
+    if (g_loosePartPatched.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    static constexpr uint8_t kSigUnconstrained[14] = {
+        0xF3, 0x0F, 0x59, 0x73, 0x08,       // mulss xmm6, dword ptr [rbx + 8]
+        0xF3, 0x41, 0x0F, 0x59, 0xC2,       // mulss xmm0, xmm10
+        0xF3, 0x0F, 0x58, 0xC6,             // addss xmm0, xmm6
+    };
+    static constexpr uint8_t kSigConstrained[15] = {
+        0xF3, 0x0F, 0x59, 0x73, 0x08,       // mulss xmm6, dword ptr [rbx + 8]
+        0xF3, 0x41, 0x0F, 0x59, 0xC2,       // mulss xmm0, xmm10
+        0xF3, 0x0F, 0x58, 0x73, 0x04,       // addss xmm6, dword ptr [rbx + 4]
+    };
+
+    if (!ru::hooks::VerifyFunctionPdataContaining(
+            kAddrLoosePartUnconstrainedSite,
+            kAddrLoosePartUnconstrainedStart,
+            kAddrLoosePartUnconstrainedEnd,
+            "LoosePartConstraintState::stepHingePendulum (unconstrained)",
+            true) ||
+        !ru::hooks::VerifyFunctionPdataContaining(
+            kAddrLoosePartConstrainedSite,
+            kAddrLoosePartConstrainedStart,
+            kAddrLoosePartConstrainedEnd,
+            "LoosePartConstraintState::stepHingePendulum (constrained)",
+            true)) {
+        ru::log::Warn("DriverAndAero: .pdata mismatch for LoosePartConstraintState::stepHingePendulum; skipping wind flutter fix.");
+        return;
+    }
+
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeLoosePartCalls, 200);
+    if (!tx.AddMidVerified(
+            g_loosePartUnconstrainedHook,
+            kAddrLoosePartUnconstrainedSite,
+            kSigUnconstrained,
+            sizeof(kSigUnconstrained),
+            &OnLoosePartWindFlutterMid,
+            "LoosePartConstraintState::stepHingePendulum (unconstrained wind)") ||
+        !tx.AddMidVerified(
+            g_loosePartConstrainedHook,
+            kAddrLoosePartConstrainedSite,
+            kSigConstrained,
+            sizeof(kSigConstrained),
+            &OnLoosePartWindFlutterMid,
+            "LoosePartConstraintState::stepHingePendulum (constrained wind)")) {
+        tx.Rollback();
+        ru::log::Warn("DriverAndAero: failed to install LoosePartConstraintState wind flutter hooks.");
+        return;
+    }
+
+    tx.Commit();
+    g_loosePartPatched.store(true, std::memory_order_release);
+    ru::log::Info("DriverAndAero: scaled LoosePartConstraintState::stepHingePendulum wind flutter by dt*30Hz.");
+}
+
 } // namespace
 
 void ApplyDriverAndAeroInterpolation() {
     ApplyAnimatedDriverPatches();
     ApplyActiveAeroPatches();
+    ApplyLoosePartWindFlutterFix();
+}
+
+void ShutdownDriverAndAeroInterpolation() noexcept {
+    if (!g_loosePartPatched.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (*g_loosePartUnconstrainedHook) {
+        (void)g_loosePartUnconstrainedHook->disable();
+    }
+    if (*g_loosePartConstrainedHook) {
+        (void)g_loosePartConstrainedHook->disable();
+    }
+    if (ru::hooks::DrainActiveCalls(g_activeLoosePartCalls, 200)) {
+        if (*g_loosePartUnconstrainedHook) {
+            g_loosePartUnconstrainedHook->reset();
+        }
+        if (*g_loosePartConstrainedHook) {
+            g_loosePartConstrainedHook->reset();
+        }
+    } else {
+        ru::log::Warn("DriverAndAero: %u loose-part hook call(s) still active at shutdown; leaking trampoline.",
+                      g_activeLoosePartCalls.load(std::memory_order_acquire));
+    }
 }
 
 bool IsActiveAeroInterpolationPatched() noexcept {
