@@ -50,7 +50,6 @@ constexpr uintptr_t kFieldInfEnd   = 0x142092228ULL;
 // NOTE: Never install heuristic mid-hooks across [0x140230000..0x140247000] — functions like
 // 0x1402448A0 (EntityBus::release) write destructor vtables and run millions of times during
 // level streaming/unloading!
-constexpr uintptr_t kAddrEntityFactoryInternalCreateEntity = 0x14020E080ULL; // prolog=0x2E
 constexpr uintptr_t kAddrEntityFactoryInternalCreate       = 0x14020EA20ULL; // prolog=0x0F (fallback)
 constexpr uintptr_t kAddrFullEntityBusCtor                 = 0x1402335A0ULL; // .pdata 0x1402335A0..0x1402339BB
 constexpr uintptr_t kAddrEntityBusCreate                   = 0x140238630ULL; // .pdata 0x140238630..0x1402387A3
@@ -94,7 +93,7 @@ constexpr uint8_t kExpectedStreamedRefObjCreateProlog[14] = {
     0x48, 0x8D, 0x54, 0x24, 0x20,
 };
 
-// Frostbite 32-bit FNV-1 field hashes for Schematics PropertyConnection rewiring.
+// Frostbite 32-bit DJB2-XOR (seed 5381) field hashes for Schematics PropertyConnection rewiring.
 constexpr fb::s32 kField_RaceVehicleTransform  = static_cast<fb::s32>(0x054E3844u);
 constexpr fb::s32 kField_RPM                   = static_cast<fb::s32>(0x0B8809EAu);
 constexpr fb::s32 kField_Transform             = static_cast<fb::s32>(0x87525469u);
@@ -233,7 +232,6 @@ ThreadEntityBusCacheBank* AcquireThreadEntityBusCacheBank() noexcept {
 ru::NoDestruct<SafetyHookMid> g_entityBusCreateHook{};
 ru::NoDestruct<SafetyHookMid> g_fullEntityBusHelperHook{};
 ru::NoDestruct<SafetyHookMid> g_fullEntityBusCtorHook{};
-ru::NoDestruct<SafetyHookMid> g_entityFactoryCreateEntityHook{};
 ru::NoDestruct<SafetyHookMid> g_baseRefObjCreateHook{};
 ru::NoDestruct<SafetyHookMid> g_logicRefObjCreateHook{};
 ru::NoDestruct<SafetyHookMid> g_worldPartRefObjCreateHook{};
@@ -1295,20 +1293,6 @@ void OnFullEntityBusCtor(SafetyHookContext& ctx) {
     }
 }
 
-void OnEntityFactoryInternalCreateEntity(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintCalls);
-    EnsureCatalogReady();
-    if (!g_catalogValid.load(std::memory_order_acquire)) {
-        return;
-    }
-
-    // EntityFactory::internalCreateEntity @ 0x14020E080 (pre-creator entry: rcx, rdx only):
-    TryInspectEntityFactoryParams(ctx.rcx);
-    TryInspectEntityFactoryParams(ctx.rdx);
-    InspectCandidatePtr(ctx.rcx);
-    InspectCandidatePtr(ctx.rdx);
-}
-
 void OnReferenceObjectCreate(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintCalls);
     EnsureCatalogReady();
@@ -1444,11 +1428,6 @@ void EnsurePreEntityBusHooksInstalled() {
         kExpectedFullEntityBusProlog,
         sizeof(kExpectedFullEntityBusProlog));
     anyHookInstalled |= TryInstallMidHook(
-        kAddrEntityFactoryInternalCreateEntity,
-        &OnEntityFactoryInternalCreateEntity,
-        g_entityFactoryCreateEntityHook,
-        "EntityFactory::internalCreateEntity");
-    anyHookInstalled |= TryInstallMidHook(
         kAddrBaseRefObjectCreate,
         &OnReferenceObjectCreate,
         g_baseRefObjCreateHook,
@@ -1575,7 +1554,6 @@ void ShutdownBlueprintPatcher() {
         &g_entityBusCreateHook,
         &g_fullEntityBusHelperHook,
         &g_fullEntityBusCtorHook,
-        &g_entityFactoryCreateEntityHook,
         &g_baseRefObjCreateHook,
         &g_logicRefObjCreateHook,
         &g_worldPartRefObjCreateHook,
