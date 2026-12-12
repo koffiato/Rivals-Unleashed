@@ -60,6 +60,8 @@ struct alignas(16) CinebotInterpState {
     fb::Vec3 currentPosition{};
     float prevFov = 0.0f;
     float currentFov = 0.0f;
+    float prevTargetDist = 0.0f;
+    float currentTargetDist = 0.0f;
     const void* prevTransition = nullptr;
     uint64_t seenPhotoModeExitGen = 0;
     float savedPhotoModeNearPlaneOverride = 0.0f;
@@ -98,6 +100,7 @@ std::atomic<float>                   g_activePhotoModeNearPlane{0.0f};
 std::atomic<bool>                    g_renderViewSetNearPlaneVerified{false};
 std::atomic<int64_t>                 g_pmLastFrameQpc{0};
 std::atomic<int64_t>                 g_qpcFreq{0};
+std::atomic<float>                   g_lastCinebotTargetDist{-1.0f};
 
 ru::seh::FaultSite                   g_memFault{"CameraInterpolation::MemoryAccess"};
 
@@ -745,10 +748,21 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
             if (std::isfinite(interpFov) && interpFov > 0.1f && interpFov < 179.0f) {
                 self->setFov(interpFov);
             }
+            if (std::isfinite(st.currentTargetDist) && st.currentTargetDist > 0.0f) {
+                const float pubTargetDist = (std::isfinite(st.prevTargetDist) && st.prevTargetDist > 0.0f)
+                    ? fb::lerp(st.prevTargetDist, st.currentTargetDist, t)
+                    : st.currentTargetDist;
+                if (std::isfinite(pubTargetDist) && pubTargetDist > 0.0f) {
+                    g_lastCinebotTargetDist.store(pubTargetDist, std::memory_order_release);
+                }
+            }
         }
     } else {
         if (*g_postFrameUpdateHook) {
             g_postFrameUpdateHook->call<void, CinebotCameraNative*, const fb::CameraUpdateInfo&>(self, info);
+        }
+        if (st.hasValidShot && std::isfinite(st.currentTargetDist) && st.currentTargetDist > 0.0f) {
+            g_lastCinebotTargetDist.store(st.currentTargetDist, std::memory_order_release);
         }
     }
 
@@ -833,6 +847,11 @@ void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const f
         isOrientationSnap ||
         (DistanceSqVec3(newT.trans, st.currentPosition) > kTeleportThresholdSq);
 
+    const float shotTargetDistSq = DistanceSqVec3(shot.target, shot.position);
+    const float shotTargetDist = (std::isfinite(shotTargetDistSq) && shotTargetDistSq > 1e-6f)
+        ? std::sqrt(shotTargetDistSq)
+        : 0.0f;
+
     if (isDiscontinuous) {
         st.prevPosition = newT.trans;
         st.currentPosition = newT.trans;
@@ -840,6 +859,8 @@ void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const f
         st.currentOrientation = newRot;
         st.prevFov = shot.fov;
         st.currentFov = shot.fov;
+        st.prevTargetDist = shotTargetDist;
+        st.currentTargetDist = shotTargetDist;
         st.cameraCut = false;
         st.hasValidShot = true;
     } else {
@@ -849,6 +870,8 @@ void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const f
         st.currentOrientation = newRot;
         st.prevFov = st.currentFov;
         st.currentFov = shot.fov;
+        st.prevTargetDist = st.currentTargetDist;
+        st.currentTargetDist = shotTargetDist;
     }
 
     // Only commit newT & shot.fov immediately onto the native camera when frame interpolation is inactive
@@ -1036,6 +1059,10 @@ bool GetLastGameplayCameraPose(fb::LinearTransform& outTransform, float& outFovD
     }
     ReleaseSRWLockShared(&g_gameplayPoseLock);
     return valid;
+}
+
+float GetLastCinebotTargetDistance() noexcept {
+    return g_lastCinebotTargetDist.load(std::memory_order_acquire);
 }
 
 } // namespace ru::interp

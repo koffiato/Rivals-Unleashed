@@ -35,4 +35,8 @@ void NotifyPhotoModeCameraExit() noexcept;
 // Returns the most recent live gameplay camera transform and vertical FoV (degrees).
 bool GetLastGameplayCameraPose(fb::LinearTransform& outTransform, float& outFovDegrees) noexcept;
 
+// Returns the most recent interpolated 3D distance (meters) from the active CinebotCamera
+// position to its composed look-at target (shot.target), or <= 0.0f if unavailable.
+float GetLastCinebotTargetDistance() noexcept;
+
 } // namespace ru::interp
