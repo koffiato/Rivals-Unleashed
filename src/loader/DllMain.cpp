@@ -28,6 +28,7 @@
 #include "gameplay/EventSpawnerFix.h"
 #include "gameplay/IntroSkipFix.h"
 #include "gameplay/LoadingFix.h"
+#include "gameplay/SaveIntegrityFix.h"
 #include "gameplay/SinglePlayerPauseFix.h"
 #include "input/ImpulseTriggerFix.h"
 #include "interpolation/CameraInterpolation.h"
@@ -148,6 +149,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         "LoadingFix",
         [](const Config&) { gameplay::InstallLoadingFixes(true); },
         []() { gameplay::ShutdownLoadingFixes(); },
+    },
+    {
+        "SaveIntegrityFix",
+        [](const Config&) { gameplay::InstallSaveIntegrityFix(); },
+        []() { gameplay::ShutdownSaveIntegrityFix(true); },
     },
     {
         "ImpulseTriggerFix",

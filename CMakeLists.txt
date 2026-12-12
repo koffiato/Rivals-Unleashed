@@ -64,6 +64,7 @@ add_library(ru_common STATIC
     src/gameplay/EventSpawnerFix.cpp
     src/gameplay/IntroSkipFix.cpp
     src/gameplay/LoadingFix.cpp
+    src/gameplay/SaveIntegrityFix.cpp
     src/gameplay/SinglePlayerPauseFix.cpp
     src/input/ImpulseTriggerFix.cpp
     src/audio/GinsuAudioFix.cpp
