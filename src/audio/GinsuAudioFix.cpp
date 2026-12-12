@@ -1701,6 +1701,165 @@ void InstallVoiceBudgetCadenceFix() {
     }
 }
 
+// ============================================================================
+// Audio Shutdown Hang Fixes (MusicManager::~MusicManager & AudioCore::System::shutdown)
+// ============================================================================
+// - MusicManager::~MusicManager (.pdata 0x14105C750..0x14105C969) spins indefinitely at 0x14105C850
+//   waiting on pending track-load requests ([rbp+0xC0]) even though ResourceManager::update no
+//   longer pumps during shutdown. Cap wait to 3000 ms (polling every 100 ms) and resume cleanly at
+//   0x14105C86A (which frees the remaining list nodes).
+// - EA::Audio::Core::System::shutdown (.pdata 0x140FF39A0..0x140FF3C6A) spins indefinitely at
+//   0x140FF3AE0 waiting for mix-thread m_state == 2 (e.g. if a USB/BT audio endpoint disconnects
+//   at exit). When process shutdown ([0x141A7A134] != 0) exceeds 3000 ms, jump to epilogue
+//   0x140FF3C57 (nulling g_audioCoreSystem and leaking internal mixer buffers to OS teardown
+//   rather than freeing them under a stalled mix thread).
+constexpr uintptr_t kGlobalAudioShutdownFlag        = 0x141A7A134ULL;
+constexpr uintptr_t kAddrMusicManagerDtorStart      = 0x14105C750ULL;
+constexpr uintptr_t kAddrMusicManagerDtorEnd        = 0x14105C969ULL;
+constexpr uintptr_t kAddrMusicManagerWaitSite       = 0x14105C850ULL;
+constexpr uintptr_t kAddrMusicManagerWaitCall       = 0x14105C855ULL;
+constexpr uintptr_t kAddrMusicManagerWaitBreak      = 0x14105C86AULL;
+
+constexpr uintptr_t kAddrAudioCoreShutdownStart     = 0x140FF39A0ULL;
+constexpr uintptr_t kAddrAudioCoreShutdownEnd       = 0x140FF3C6AULL;
+constexpr uintptr_t kAddrAudioCoreShutdownWaitSite  = 0x140FF3AE0ULL;
+constexpr uintptr_t kAddrAudioCoreShutdownEpilogue  = 0x140FF3C57ULL;
+
+constexpr ULONGLONG kAudioShutdownWaitTimeoutMs     = 3000ULL;
+
+ru::NoDestruct<SafetyHookMid> g_musicManagerDtorWaitHook{};
+ru::NoDestruct<SafetyHookMid> g_audioCoreShutdownWaitHook{};
+SRWLOCK   g_audioShutdownWaitLock = SRWLOCK_INIT;
+uintptr_t g_musicDtorWaitSelf     = 0ULL;
+ULONGLONG g_musicDtorWaitStartMs  = 0ULL;
+ULONGLONG g_musicDtorWaitLastMs   = 0ULL;
+uintptr_t g_audioShutWaitSelf     = 0ULL;
+ULONGLONG g_audioShutWaitStartMs  = 0ULL;
+ULONGLONG g_audioShutWaitLastMs   = 0ULL;
+
+void OnMusicManagerDtorWaitMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    const ULONGLONG nowMs = GetTickCount64();
+    bool timedOut = false;
+
+    AcquireSRWLockExclusive(&g_audioShutdownWaitLock);
+    if (g_musicDtorWaitSelf != ctx.rbp ||
+        g_musicDtorWaitStartMs == 0ULL ||
+        (nowMs > g_musicDtorWaitLastMs && (nowMs - g_musicDtorWaitLastMs) > 5000ULL)) {
+        g_musicDtorWaitSelf    = ctx.rbp;
+        g_musicDtorWaitStartMs = nowMs;
+    }
+    g_musicDtorWaitLastMs = nowMs;
+    if (nowMs >= g_musicDtorWaitStartMs &&
+        (nowMs - g_musicDtorWaitStartMs) >= kAudioShutdownWaitTimeoutMs) {
+        timedOut = true;
+        g_musicDtorWaitSelf    = 0ULL;
+        g_musicDtorWaitStartMs = 0ULL;
+        g_musicDtorWaitLastMs  = 0ULL;
+    }
+    ReleaseSRWLockExclusive(&g_audioShutdownWaitLock);
+
+    if (timedOut) {
+        log::Warn("GinsuAudioFix: MusicManager::~MusicManager pending track-load wait exceeded %llu ms; breaking cleanly.",
+                  static_cast<unsigned long long>(kAudioShutdownWaitTimeoutMs));
+        ctx.rip = kAddrMusicManagerWaitBreak;
+        return;
+    }
+    ctx.rcx = 100ULL;
+    ctx.rip = kAddrMusicManagerWaitCall;
+}
+
+void OnAudioCoreShutdownWaitMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    uint8_t shutdownFlag = 0u;
+    if (!ru::seh::SafeReadU8(kGlobalAudioShutdownFlag, shutdownFlag) || shutdownFlag == 0u) {
+        return;
+    }
+    const ULONGLONG nowMs = GetTickCount64();
+    bool timedOut = false;
+
+    AcquireSRWLockExclusive(&g_audioShutdownWaitLock);
+    if (g_audioShutWaitSelf != ctx.rbx ||
+        g_audioShutWaitStartMs == 0ULL ||
+        (nowMs > g_audioShutWaitLastMs && (nowMs - g_audioShutWaitLastMs) > 5000ULL)) {
+        g_audioShutWaitSelf    = ctx.rbx;
+        g_audioShutWaitStartMs = nowMs;
+    }
+    g_audioShutWaitLastMs = nowMs;
+    if (nowMs >= g_audioShutWaitStartMs &&
+        (nowMs - g_audioShutWaitStartMs) >= kAudioShutdownWaitTimeoutMs) {
+        timedOut = true;
+        g_audioShutWaitSelf    = 0ULL;
+        g_audioShutWaitStartMs = 0ULL;
+        g_audioShutWaitLastMs  = 0ULL;
+    }
+    ReleaseSRWLockExclusive(&g_audioShutdownWaitLock);
+
+    if (timedOut) {
+        log::Warn("GinsuAudioFix: AudioCore::System::shutdown stalled waiting for mix thread after %llu ms; exiting cleanly.",
+                  static_cast<unsigned long long>(kAudioShutdownWaitTimeoutMs));
+        ctx.rip = kAddrAudioCoreShutdownEpilogue;
+    }
+}
+
+void InstallAudioShutdownHangFixes() {
+    static constexpr uint8_t kSigMusicWait[10] = {
+        0xB9, 0xE8, 0x03, 0x00, 0x00, // mov ecx, 0x3e8
+        0xE8, 0x96, 0x79, 0x0D, 0xFF, // call Sleep
+    };
+    static constexpr uint8_t kSigMusicBreak[7] = {
+        0x4C, 0x8D, 0xB5, 0x40, 0x01, 0x00, 0x00, // lea r14, [rbp + 0x140]
+    };
+    static constexpr uint8_t kSigAudioShutWait[14] = {
+        0x48, 0x8D, 0x4C, 0x24, 0x58,                   // lea rcx, [rsp + 0x58]
+        0x48, 0xC7, 0x44, 0x24, 0x58, 0x01, 0x00, 0x00, 0x00, // mov qword ptr [rsp + 0x58], 1
+    };
+    static constexpr uint8_t kSigAudioShutEpilogue[11] = {
+        0x48, 0xC7, 0x05, 0x5E, 0xE6, 0xDF, 0x00, 0x00, 0x00, 0x00, 0x00,
+    };
+
+    bool musicOk = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrMusicManagerWaitSite, kAddrMusicManagerDtorStart, kAddrMusicManagerDtorEnd, "MusicManager::~MusicManager", true) &&
+        mem::IsMemoryReadable(kAddrMusicManagerWaitBreak, sizeof(kSigMusicBreak)) &&
+        std::memcmp(reinterpret_cast<const void*>(kAddrMusicManagerWaitBreak), kSigMusicBreak, sizeof(kSigMusicBreak)) == 0) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeHookCalls, 200);
+        if (tx.AddMidVerified(
+                g_musicManagerDtorWaitHook,
+                kAddrMusicManagerWaitSite,
+                kSigMusicWait,
+                sizeof(kSigMusicWait),
+                &OnMusicManagerDtorWaitMid,
+                "MusicManager::~MusicManager bounded wait")) {
+            tx.Commit();
+            musicOk = true;
+        }
+    }
+
+    bool audioCoreOk = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrAudioCoreShutdownWaitSite, kAddrAudioCoreShutdownStart, kAddrAudioCoreShutdownEnd, "AudioCore::System::shutdown", true) &&
+        mem::IsMemoryReadable(kAddrAudioCoreShutdownEpilogue, sizeof(kSigAudioShutEpilogue)) &&
+        std::memcmp(reinterpret_cast<const void*>(kAddrAudioCoreShutdownEpilogue), kSigAudioShutEpilogue, sizeof(kSigAudioShutEpilogue)) == 0) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeHookCalls, 200);
+        if (tx.AddMidVerified(
+                g_audioCoreShutdownWaitHook,
+                kAddrAudioCoreShutdownWaitSite,
+                kSigAudioShutWait,
+                sizeof(kSigAudioShutWait),
+                &OnAudioCoreShutdownWaitMid,
+                "AudioCore::System::shutdown bounded wait")) {
+            tx.Commit();
+            audioCoreOk = true;
+        }
+    }
+
+    log::Info("GinsuAudioFix: shutdown hang guards installed (MusicManagerDtor=%d, AudioCoreShutdown=%d).",
+              musicOk ? 1 : 0, audioCoreOk ? 1 : 0);
+}
+
 void InstallUiPlaybackChunkPrePrime() {
     if (!ru::hooks::VerifyFunctionPdataContaining(kAddrSoundDataMgrPrimeChunk, kAddrSoundDataMgrPrimeChunk, kAddrSoundDataMgrPrimeChunkEnd, "GinsuAudioFix", true) ||
         !ru::hooks::VerifyPrologueBytes(
@@ -1791,6 +1950,7 @@ void ApplyGinsuAudioFixes() {
     InstallRaceAudioGraphDtFixes();
     InstallSamplerNodePositionFix();
     InstallVoiceBudgetCadenceFix();
+    InstallAudioShutdownHangFixes();
     InstallUiPlaybackChunkPrePrime();
 }
 
@@ -1827,6 +1987,8 @@ void ShutdownGinsuAudioFixes() {
     }
 
     ru::NoDestruct<SafetyHookMid>* const kMidHooks[] = {
+        &g_musicManagerDtorWaitHook,
+        &g_audioCoreShutdownWaitHook,
         &g_soundDataMgrPostUpdateHook,
         &g_samplerPosHook,
         &g_eventDelayShiftHook,
@@ -1906,6 +2068,15 @@ void ShutdownGinsuAudioFixes() {
     g_voiceBudgetAccumSec = 0.0;
     g_voiceBudgetLastSelf = nullptr;
     ReleaseSRWLockExclusive(&g_voiceBudgetLock);
+
+    AcquireSRWLockExclusive(&g_audioShutdownWaitLock);
+    g_musicDtorWaitSelf    = 0ULL;
+    g_musicDtorWaitStartMs = 0ULL;
+    g_musicDtorWaitLastMs  = 0ULL;
+    g_audioShutWaitSelf    = 0ULL;
+    g_audioShutWaitStartMs = 0ULL;
+    g_audioShutWaitLastMs  = 0ULL;
+    ReleaseSRWLockExclusive(&g_audioShutdownWaitLock);
 
     AcquireSRWLockExclusive(&g_eventDelayLock);
     std::memset(g_eventDelayCache, 0, sizeof(g_eventDelayCache));
