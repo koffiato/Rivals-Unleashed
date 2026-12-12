@@ -27,8 +27,8 @@ namespace ru::display {
 namespace {
 
 // Verified NFS14.exe v1.4.0.0 x64 Client::update bounds & prologue (.pdata 0x140281470..0x140281D07).
-// Runs once per frame on Thread 1 right after GameTime::tick() and immediately before
-// Client::simulationUpdate -> Client::updateInput polls gamepad/keyboard/mouse.
+// Runs once per frame on Thread 1 right after GameTime::tick(), before Client::simulationUpdate
+// (which calls Client::updateInput on sim ticks, and on no-tick frames when paused/UI-active).
 constexpr uintptr_t kAddrClientUpdate    = 0x140281470ULL;
 constexpr uintptr_t kAddrClientUpdateEnd = 0x140281D07ULL;
 constexpr uint8_t kPrologClientUpdate[16] = {

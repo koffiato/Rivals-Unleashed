@@ -1415,14 +1415,16 @@ void ClampVisualTerrainSettingsLocked(uint8_t* bytes, uint32_t waitFrames, const
     clampMinU32(g_settingsMeta.offVtAtlasSampleXFactor, 2u);
     clampMinU32(g_settingsMeta.offVtAtlasSampleYFactor, 2u);
 
+    // TerrainTextureTree::initAtlases (0x140647930) hard-caps virtual texture atlases at 8192x8192 (0x2000),
+    // so effective sample factor never exceeds 4x even on 2048px base atlases (2x on standard 4096px atlases).
     const uint32_t curX = (g_settingsMeta.offVtAtlasSampleXFactor != 0)
-        ? std::max<uint32_t>(2u, *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtAtlasSampleXFactor))
+        ? std::clamp<uint32_t>(*reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtAtlasSampleXFactor), 2u, 4u)
         : 2u;
     const uint32_t curY = (g_settingsMeta.offVtAtlasSampleYFactor != 0)
-        ? std::max<uint32_t>(2u, *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtAtlasSampleYFactor))
+        ? std::clamp<uint32_t>(*reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offVtAtlasSampleYFactor), 2u, 4u)
         : 2u;
     const uint64_t scaledBuf = static_cast<uint64_t>(curX) * static_cast<uint64_t>(curY) * 262144ULL;
-    const uint32_t minStreamInstBuf = static_cast<uint32_t>(std::clamp<uint64_t>(scaledBuf, 1048576ULL, 8388608ULL));
+    const uint32_t minStreamInstBuf = static_cast<uint32_t>(std::clamp<uint64_t>(scaledBuf, 1048576ULL, 4194304ULL));
     clampMinU32(g_settingsMeta.offVtStreamableTexInstBufSize, minStreamInstBuf);
 
     clampMinU32(g_settingsMeta.offVtTextureRenderJobCount, 8u);
@@ -2405,7 +2407,7 @@ void InstallSettingsManagerSync() {
     g_settingsSyncInstalled.store(true, std::memory_order_release);
 
     // Metadata resolution and SettingsManager container sync run lazily on Present once
-    // Frostbite's SettingsManager is live (zero inline hook on leaf 0x14016FAC0).
+    // Frostbite's SettingsManager is live (no inline hook on SettingsManager::getContainer 0x14016FAC0).
     log::Info("Armed deferred SettingsManager container sync.");
 }
 

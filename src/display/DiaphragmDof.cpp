@@ -89,7 +89,7 @@ constexpr uintptr_t kOffGppsForceSpriteFarEnd   = 0xE0ULL; // float (-1 = defer)
 constexpr uintptr_t kOffGppsForceSpriteBlurMax  = 0xE4ULL; // float (-1 = defer)
 constexpr uintptr_t kOffGppsForceVignetteScale  = 0xE8ULL; // float (-1 = defer)
 constexpr uintptr_t kOffGppsForceVignetteExp    = 0xF0ULL; // float (-1 = defer)
-constexpr uintptr_t kOffGppsVignetteEnable      = 0x1E8ULL; // uint8_t
+constexpr uintptr_t kOffGppsBlurEnable          = 0x1E8ULL; // uint8_t GlobalPostProcessSettings.BlurEnable (VignetteEnable is +0x1F2)
 
 // Verified WorldRendererView / RenderView / Player Vehicle offsets (WorldRenderer::drawView & SmaaT2xFix & PhotoModeCamera):
 constexpr uintptr_t kOffWrViewDofState          = 0x31DE0ULL; // DofComponentState inline inside WorldRendererView
@@ -1592,7 +1592,7 @@ bool ExtractDrawSpriteDofInputsSeh(
                 float    gppsForceBlurAdd  = -1.0f;
                 float    gppsForceVigScale = -1.0f;
                 float    gppsForceVigExp   = -1.0f;
-                uint8_t  gppsVignetteEnable = 1u;
+                uint8_t  gppsBlurEnable = 1u;
 
                 if (ru::seh::IsPlausibleUserPtr(dofStateAddr)) {
                     const auto* ds = reinterpret_cast<const uint8_t*>(dofStateAddr);
@@ -1624,11 +1624,11 @@ bool ExtractDrawSpriteDofInputsSeh(
                     std::memcpy(&gppsForceBlurAdd,  gp + kOffGppsForceDofBlurAdd,    4);
                     std::memcpy(&gppsForceVigScale, gp + kOffGppsForceVignetteScale, 4);
                     std::memcpy(&gppsForceVigExp,   gp + kOffGppsForceVignetteExp,   4);
-                    gppsVignetteEnable = gp[kOffGppsVignetteEnable];
+                    gppsBlurEnable = gp[kOffGppsBlurEnable];
                 }
 
                 bool activeVigOrAdd = false;
-                if (blurIsSprite != 0u && blurFilter != 0u && gppsVignetteEnable != 0u) {
+                if (blurIsSprite != 0u && blurFilter != 0u && gppsBlurEnable != 0u) {
                     float effBlurAdd = dofBlurAdd + vigExtraBlurAdd;
                     if (gppsForceBlurAdd != -1.0f) {
                         effBlurAdd = gppsForceBlurAdd;
@@ -1915,11 +1915,14 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
     fcb.maxRadiusPx = maxRadiusPx;
     fcb.aspectRatio = fcb.fullSize[0] / (std::max)(fcb.fullSize[1], 1.0f);
 
-    // Poll the 3-slot async focus-meter ring buffer (zero GPU stall) BEFORE computing frame focus
+    // Poll the 3-slot async focus-meter ring buffer (zero GPU stall) BEFORE computing frame focus.
+    // D3D11_MAP_READ on STAGING resources is only valid on immediate contexts (E_INVALIDARG on deferred).
+    const bool isImmediateCtx =
+        (in.d3dCtx != nullptr) && (in.d3dCtx->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE);
     bool     hasFreshMeter   = false;
     uint64_t freshMeterFrame = 0;
     float    freshAfRawM     = -1.0f;
-    if (g_depthStagingFrameCount > 0) {
+    if (isImmediateCtx && g_depthStagingFrameCount > 0) {
         const uint64_t maxLookback = (std::min)(g_depthStagingFrameCount, static_cast<uint64_t>(kFocusStagingSlots - 1U));
         for (uint64_t lag = 1; lag <= maxLookback; ++lag) {
             const uint64_t candFrameIdx = g_depthStagingFrameCount - lag;
@@ -2528,8 +2531,8 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
             in.d3dCtx->Draw(3, 0);
         }
 
-        // Pass 6 (Always active, 1x1 pixel): Stall-free center 3x3 median spot-focus (.r) + 5x5 Multi-Zone AF (.g)
-        if (g_psFocusMeter && g_rtFocusMeter.rtv && g_rtFocusMeter.tex &&
+        // Pass 6 (Always active on immediate contexts, 1x1 pixel): Stall-free center 3x3 median spot-focus (.r) + 5x5 Multi-Zone AF (.g)
+        if (isImmediateCtx && g_psFocusMeter && g_rtFocusMeter.rtv && g_rtFocusMeter.tex &&
             g_stagingDepth[0] && g_stagingDepth[1] && g_stagingDepth[2]) {
             in.d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
             in.d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
@@ -2636,11 +2639,12 @@ void ShutdownDiaphragmDof() noexcept {
         g_drawSpriteDofHook->disable();
     }
 
-    if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
-        log::Warn("DiaphragmDof: %u hook call(s) still active at shutdown.",
+    if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+        g_drawSpriteDofHook->reset();
+    } else {
+        log::Warn("DiaphragmDof: %u hook call(s) still active at shutdown; leaking trampoline.",
                   g_activeHookCalls.load(std::memory_order_acquire));
     }
-    g_drawSpriteDofHook->reset();
 
     AcquireSRWLockExclusive(&g_d3dLock);
     ReleaseAllD3DResourcesLocked();

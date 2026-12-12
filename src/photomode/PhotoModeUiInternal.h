@@ -135,6 +135,7 @@ constexpr float kListSliderValX   = kListRightArrowX + 32.0f;
 constexpr float kListSliderValW   = 144.0f;
 constexpr float kNineSliceBleed   = 7.0f;
 
+// Frostbite 32-bit string hash (DJB2-XOR: h = 5381; h = h * 33 ^ byte).
 constexpr uint32_t Fnv1Hash32(const char* s) noexcept {
     uint32_t h = 5381U;
     if (!s) {

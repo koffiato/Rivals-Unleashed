@@ -34,7 +34,7 @@ constexpr size_t   kOffWorldViewParamsScaledHeight = 0x20ULL;
 constexpr uint32_t kMinPlausibleDim                = 64u;
 constexpr uint32_t kMaxPlausibleDim                = 16384u;
 
-// Site 1: LensFlareRenderer::renderOccluders (.pdata 0x1406DB440..0x1406DB9F7)
+// Site 1: LensFlareRenderer::drawOcclusionQueries (.pdata 0x1406DB440..0x1406DB9F7)
 //   0x1406DB55C: movzx eax, word [rdi+0x44]; movd xmm9, eax; cvtdq2ps xmm9, xmm9; movzx eax, word [rdi+0x46]
 //   0x1406DB576: mov eax, [rip+0x1660960]; lea rdi, [rip+0x166090d]; test al, 1  (rdi = WorldViewParams*)
 constexpr uintptr_t kAddrRenderOccludersStart  = 0x1406DB440ULL;
@@ -42,7 +42,7 @@ constexpr uintptr_t kAddrRenderOccludersEnd    = 0x1406DB9F7ULL;
 constexpr uintptr_t kAddrRenderOccludersLoadVp = 0x1406DB55CULL;
 constexpr uintptr_t kAddrRenderOccludersHook   = 0x1406DB576ULL;
 
-// Site 2: SkyVisibility (.pdata 0x1406F11D0..0x1406F1239)
+// Site 2: OcclusionQueryManager::update (.pdata entry chunk 0x1406F11D0..0x1406F1239)
 //   0x1406F11E1: movzx eax, word [r8+0x46]   (H_out -> xmm6)
 //   0x1406F11FB: movzx eax, word [r8+0x44]   (W_out -> xmm0)
 //   0x1406F121F: mulss xmm6, xmm0; sar rdx, 8; mov rax, rdx  (r10 = WorldViewParams*)

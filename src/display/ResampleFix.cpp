@@ -1062,11 +1062,12 @@ void ShutdownResampleFix() noexcept {
         (void)(*g_drawLanczosHook).disable();
     }
 
-    if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
-        log::Warn("ResampleFix: %u hook call(s) still active at shutdown.",
+    if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+        g_drawLanczosHook->reset();
+    } else {
+        log::Warn("ResampleFix: %u hook call(s) still active at shutdown; leaking trampoline.",
                   g_activeHookCalls.load(std::memory_order_acquire));
     }
-    g_drawLanczosHook->reset();
 
     AcquireSRWLockExclusive(&g_d3dLock);
     ReleaseAllD3DResourcesLocked();
@@ -1075,13 +1076,8 @@ void ShutdownResampleFix() noexcept {
     g_lastLoggedSrcH = 0;
     g_lastLoggedDstW = 0;
     g_lastLoggedDstH = 0;
-    HMODULE compilerMod = g_d3dCompiler;
-    g_d3dCompiler       = nullptr;
+    g_d3dCompiler    = nullptr;
     ReleaseSRWLockExclusive(&g_d3dLock);
-
-    if (compilerMod) {
-        FreeLibrary(compilerMod);
-    }
 }
 
 bool IsResampleFixInstalled() noexcept {

@@ -146,7 +146,7 @@ constexpr uintptr_t kAddrVideoSlotUpdate          = 0x14035A740ULL;
 constexpr uintptr_t kAddrVideoSlotUpdateEnd       = 0x14035A7DCULL;
 constexpr uintptr_t kAddrVideoSlotRender          = 0x1403531A0ULL;
 constexpr uintptr_t kAddrVideoSlotRenderEnd       = 0x140353227ULL;
-constexpr uintptr_t kAddrInputCacheGetLevel       = 0x14028AB50ULL;
+constexpr uintptr_t kAddrInputCacheGetLevel       = 0x14028AB50ULL; // InputManager::getLevel on BorderInputNode (+0x70 = concept array, +0x08 = InputCache*)
 constexpr uintptr_t kAddrInputCacheGetLevelEnd    = 0x14028AB8AULL;
 constexpr uintptr_t kGlobalBorderInputNodePtr     = 0x141D037E0ULL; // read @ 0x14028B660
 

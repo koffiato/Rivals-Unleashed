@@ -34,7 +34,7 @@ namespace {
 // ============================================================================
 
 constexpr uintptr_t kGlobalSettingsManagerPtr    = 0x141CACD28ULL; // SettingsManager*
-constexpr uintptr_t kAddrSettingsGetContainer    = 0x14016FAC0ULL; // SettingsManager::getContainer (leaf)
+constexpr uintptr_t kAddrSettingsGetContainer    = 0x14016FAC0ULL; // SettingsManager::getContainer (acquires +0x40 mutex)
 constexpr uintptr_t kClassInfoGlobalPostProc     = 0x141F8D1F0ULL; // GlobalPostProcessSettings TI (size 0x220)
 constexpr uintptr_t kClassInfoGameRenderSettings = 0x141F49760ULL; // GameRenderSettings TI (size 0xD0)
 constexpr uintptr_t kGlobalRenderDevicePtr       = 0x141D37498ULL; // Dx11RenderDevice* (getScreenInfo(0) @ 0x1405EF970)
@@ -1494,8 +1494,9 @@ void ApplyPhotoModeEffects(
     } else {
         ru::display::SetDiaphragmDofPhotoParams(ru::display::DiaphragmDofPhotoParams{});
     }
-    // 100% lossless skip: SpriteDofCombine (0x14918DB) outputs 0.0 blend for cocDia <= 2.0px
-    // (when DiaphragmDof is active, keep drawSpriteDof enabled for Near bokeh & crosshair spot-focus).
+    // 100% lossless skip: PostProcessSystem::drawSpriteDofCombine (0x1405CC630, shaderprogramdb
+    // blob 0x14918DB) outputs 0.0 blend for cocDia <= 2.0px (when DiaphragmDof is active, keep
+    // drawSpriteDof enabled for Near bokeh & crosshair spot-focus).
     const bool    dofEnabledForShot = useDiaphragmDof || (maxSpriteDiaPx > 2.0f);
     const int32_t blurFilter        = 4; // BfGaussian9Pixels default for SpriteDof pre-filter
 

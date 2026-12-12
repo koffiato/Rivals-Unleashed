@@ -574,6 +574,11 @@ float SelectSafeTemporaryScale(
 bool EnqueueReadbackJobOnRenderThread(
     const DrawViewFrameInfo& info,
     const CaptureRequest& req) noexcept {
+    if (!info.d3dCtx || info.d3dCtx->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+        log::Error("PhotoModeCapture: cannot Map(D3D11_MAP_READ) staging texture on a deferred D3D11 context (AsyncCmdListExecutionEnable).");
+        return false;
+    }
+
     ID3D11Texture2D* srcTex = nullptr;
     D3D11_TEXTURE2D_DESC desc{};
     if (!AcquirePostAaSurface(info, srcTex, desc)) {

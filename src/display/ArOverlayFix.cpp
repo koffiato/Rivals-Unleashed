@@ -871,9 +871,9 @@ void __fastcall Hooked_RacingFeaturesDrawArOverlays(
     const bool hasVisibleAr = HasAnyVisibleArOverlaysSeh(self, viewIndex);
     if (!hasVisibleAr) {
         // Even with 0 RacingFeatures road overlays, UISystem::render (slot 3 at 0x1402A6E00)
-        // depth-tests 3D Scaleform AR HUD widgets (enemy health bars, heat tags, CHECKPOINT markers)
-        // against main view's [outputRT+0x68] ([screen+0xC0]). Keep it live every main-view frame
-        // whenever ResolutionScale != 100% without rebuilding currView matrices!
+        // depth-tests 3D native UICppScreen/RaceUIScreen AR HUD widgets (enemy health bars, heat tags,
+        // CHECKPOINT markers) against main view's [outputRT+0x68] ([screen+0xC0]). Keep it live every
+        // main-view frame whenever ResolutionScale != 100% without rebuilding currView matrices.
         if (viewIndex == 0U) {
             SavedArOverlayJitter readOnlyJitter{false, 0.0f, 0.0f};
             ReadArOverlayJitterSeh(renderView, &readOnlyJitter);
