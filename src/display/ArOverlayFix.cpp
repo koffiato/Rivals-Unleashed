@@ -670,40 +670,28 @@ void ResampleArDepthBuffer(
     ID3D11InputLayout* prevIl = nullptr;
     d3dCtx->IAGetInputLayout(&prevIl);
 
-    constexpr UINT kMaxClassInstances = 256U;
     ID3D11VertexShader*   prevVs       = nullptr;
     ID3D11PixelShader*    prevPs       = nullptr;
     ID3D11GeometryShader* prevGs       = nullptr;
     ID3D11HullShader*     prevHs       = nullptr;
     ID3D11DomainShader*   prevDsShader = nullptr;
 
-    ID3D11ClassInstance* prevVsInst[kMaxClassInstances]{};
-    ID3D11ClassInstance* prevPsInst[kMaxClassInstances]{};
-    ID3D11ClassInstance* prevGsInst[kMaxClassInstances]{};
-    ID3D11ClassInstance* prevHsInst[kMaxClassInstances]{};
-    ID3D11ClassInstance* prevDsInst[kMaxClassInstances]{};
+    d3dCtx->VSGetShader(&prevVs, nullptr, nullptr);
+    d3dCtx->PSGetShader(&prevPs, nullptr, nullptr);
+    d3dCtx->GSGetShader(&prevGs, nullptr, nullptr);
+    d3dCtx->HSGetShader(&prevHs, nullptr, nullptr);
+    d3dCtx->DSGetShader(&prevDsShader, nullptr, nullptr);
 
-    UINT prevVsInstCount = kMaxClassInstances;
-    UINT prevPsInstCount = kMaxClassInstances;
-    UINT prevGsInstCount = kMaxClassInstances;
-    UINT prevHsInstCount = kMaxClassInstances;
-    UINT prevDsInstCount = kMaxClassInstances;
-
-    d3dCtx->VSGetShader(&prevVs, prevVsInst, &prevVsInstCount);
-    d3dCtx->PSGetShader(&prevPs, prevPsInst, &prevPsInstCount);
-    d3dCtx->GSGetShader(&prevGs, prevGsInst, &prevGsInstCount);
-    d3dCtx->HSGetShader(&prevHs, prevHsInst, &prevHsInstCount);
-    d3dCtx->DSGetShader(&prevDsShader, prevDsInst, &prevDsInstCount);
-
-    ID3D11ShaderResourceView* prevPsSrv0 = nullptr;
-    d3dCtx->PSGetShaderResources(0, 1, &prevPsSrv0);
+    ID3D11ShaderResourceView* prevPsSrvs[16]{};
+    d3dCtx->PSGetShaderResources(0, 16, prevPsSrvs);
 
     ID3D11Buffer* prevPsCb0 = nullptr;
     d3dCtx->PSGetConstantBuffers(0, 1, &prevPsCb0);
 
-    // Bind outDsv BEFORE binding srcSrv to t0 (and clear t0 first) to avoid any transient SRV/DSV hazard.
-    ID3D11ShaderResourceView* nullSrv = nullptr;
-    d3dCtx->PSSetShaderResources(0, 1, &nullSrv);
+    // Clear all 16 PS SRV slots BEFORE binding outDsv to eliminate any DSV/SRV simultaneous-bind hazard
+    // across slots t0..t15, then bind srcSrv to t0 for the depth resample draw.
+    ID3D11ShaderResourceView* const nullSrvs[16]{};
+    d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
     d3dCtx->OMSetRenderTargets(0, nullptr, targets.outDsv);
     d3dCtx->OMSetDepthStencilState(res.dsState, 0U);
     d3dCtx->RSSetState(res.rsState);
@@ -730,38 +718,28 @@ void ResampleArDepthBuffer(
     d3dCtx->Draw(3, 0);
 
     // Unbind srcSrv from t0 FIRST before restoring OM render targets / DSV, then restore all state bit-for-bit.
-    d3dCtx->PSSetShaderResources(0, 1, &nullSrv);
+    d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
     d3dCtx->PSSetConstantBuffers(0, 1, &prevPsCb0);
-    d3dCtx->VSSetShader(prevVs, prevVsInstCount > 0U ? prevVsInst : nullptr, prevVsInstCount);
-    d3dCtx->PSSetShader(prevPs, prevPsInstCount > 0U ? prevPsInst : nullptr, prevPsInstCount);
-    d3dCtx->GSSetShader(prevGs, prevGsInstCount > 0U ? prevGsInst : nullptr, prevGsInstCount);
-    d3dCtx->HSSetShader(prevHs, prevHsInstCount > 0U ? prevHsInst : nullptr, prevHsInstCount);
-    d3dCtx->DSSetShader(prevDsShader, prevDsInstCount > 0U ? prevDsInst : nullptr, prevDsInstCount);
+    d3dCtx->VSSetShader(prevVs, nullptr, 0);
+    d3dCtx->PSSetShader(prevPs, nullptr, 0);
+    d3dCtx->GSSetShader(prevGs, nullptr, 0);
+    d3dCtx->HSSetShader(prevHs, nullptr, 0);
+    d3dCtx->DSSetShader(prevDsShader, nullptr, 0);
     d3dCtx->IASetInputLayout(prevIl);
     d3dCtx->IASetPrimitiveTopology(prevTopo);
     d3dCtx->RSSetState(prevRs);
     d3dCtx->RSSetViewports(numVps, numVps > 0U ? prevVps : nullptr);
     d3dCtx->OMSetDepthStencilState(prevDs, prevStencilRef);
     d3dCtx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, prevRtvs, prevDsv);
-    d3dCtx->PSSetShaderResources(0, 1, &prevPsSrv0);
+    d3dCtx->PSSetShaderResources(0, 16, prevPsSrvs);
 
-    auto releaseClassInstances = [](ID3D11ClassInstance** arr, UINT count) noexcept {
-        const UINT n = (count < kMaxClassInstances) ? count : kMaxClassInstances;
-        for (UINT i = 0U; i < n; ++i) {
-            if (arr[i]) {
-                arr[i]->Release();
-                arr[i] = nullptr;
-            }
+    for (UINT i = 0U; i < 16U; ++i) {
+        if (prevPsSrvs[i]) {
+            prevPsSrvs[i]->Release();
+            prevPsSrvs[i] = nullptr;
         }
-    };
-
-    if (prevPsSrv0) prevPsSrv0->Release();
+    }
     if (prevPsCb0) prevPsCb0->Release();
-    releaseClassInstances(prevVsInst, prevVsInstCount);
-    releaseClassInstances(prevPsInst, prevPsInstCount);
-    releaseClassInstances(prevGsInst, prevGsInstCount);
-    releaseClassInstances(prevHsInst, prevHsInstCount);
-    releaseClassInstances(prevDsInst, prevDsInstCount);
     if (prevVs) prevVs->Release();
     if (prevPs) prevPs->Release();
     if (prevGs) prevGs->Release();

@@ -39,6 +39,12 @@ bool IsAntiLag2Available() noexcept;
 // owns frame-rate pacing instead of Frostbite's GameTimeSettings.MaxVariableFps.
 bool IsAntiLag2LimiterActive() noexcept;
 
+// Tracks DXGI presentation occlusion and swapchain mode/buffer transitions so Anti-Lag 2's
+// pre-input wait does not race against AMD's DX11 driver during Alt-Tab or ResizeBuffers.
+void SetAntiLag2PresentOccluded(bool occluded) noexcept;
+void BeginAntiLag2SwapChainTransition() noexcept;
+void EndAntiLag2SwapChainTransition() noexcept;
+
 // Disables the Client::update hook, drains active calls, and releases the Anti-Lag 2 driver interface.
 void ShutdownAntiLag2(bool inDllMain = false) noexcept;
 

@@ -1236,6 +1236,29 @@ void __fastcall Hooked_ApplyWindowedMove(int width, int height) {
     }
 }
 
+struct ScopedAntiLag2SwapChainTransition {
+    ScopedAntiLag2SwapChainTransition() noexcept { BeginAntiLag2SwapChainTransition(); }
+    ~ScopedAntiLag2SwapChainTransition() noexcept { EndAntiLag2SwapChainTransition(); }
+    ScopedAntiLag2SwapChainTransition(const ScopedAntiLag2SwapChainTransition&) = delete;
+    ScopedAntiLag2SwapChainTransition& operator=(const ScopedAntiLag2SwapChainTransition&) = delete;
+};
+
+bool IsGameWindowForeground(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
+        return false;
+    }
+    const HWND fg = GetForegroundWindow();
+    if (!fg) {
+        return false;
+    }
+    if (fg == hwnd) {
+        return true;
+    }
+    DWORD fgPid = 0u;
+    GetWindowThreadProcessId(fg, &fgPid);
+    return (fgPid == GetCurrentProcessId());
+}
+
 HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
     IDXGISwapChain* pSwapChain,
     BOOL Fullscreen,
@@ -1248,6 +1271,8 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
                    ? g_setFullscreenStateHook->stdcall<HRESULT>(pSwapChain, Fullscreen, pTarget)
                    : E_FAIL;
     }
+
+    ScopedAntiLag2SwapChainTransition al2Guard;
 
     const Config cfg = ru::Config::Get();
     const WindowMode mode = cfg.windowMode;
@@ -1363,6 +1388,8 @@ HRESULT STDMETHODCALLTYPE Hooked_ResizeBuffers(
                          pSwapChain, BufferCount, Width, Height, NewFormat, SwapChainFlags)
                    : E_FAIL;
     }
+
+    ScopedAntiLag2SwapChainTransition al2Guard;
 
     // Preserve any swapchain flags added at creation (e.g. DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING),
     // because NFS14.exe's ResizeBuffers worker (0x1405F5469) hardcodes SwapChainFlags = 2
@@ -1619,7 +1646,8 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         (Flags & DXGI_PRESENT_TEST) == 0u &&
         (Flags & DXGI_PRESENT_ALLOW_TEARING) == 0u &&
         g_swapChainAllowTearing.load(std::memory_order_acquire) &&
-        !g_isSwapChainExclusive.load(std::memory_order_acquire)) {
+        !g_isSwapChainExclusive.load(std::memory_order_acquire) &&
+        IsGameWindowForeground(cachedHwnd)) {
         Flags |= DXGI_PRESENT_ALLOW_TEARING;
         addedTearingFlag = true;
         if (!g_loggedTearingPresent.exchange(true, std::memory_order_relaxed)) {
@@ -1638,6 +1666,9 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
             ru::log::Debug("Display: Present with DXGI_PRESENT_ALLOW_TEARING returned DXGI_ERROR_INVALID_CALL; retrying without tearing.");
         }
         hr = g_presentHook->stdcall<HRESULT>(pSwapChain, SyncInterval, Flags & ~DXGI_PRESENT_ALLOW_TEARING);
+    }
+    if ((Flags & DXGI_PRESENT_TEST) == 0u) {
+        SetAntiLag2PresentOccluded(hr == DXGI_STATUS_OCCLUDED);
     }
     if (markedReflexPresent) {
         NotifyNvidiaReflexPresentEnd();

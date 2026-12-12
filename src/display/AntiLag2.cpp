@@ -73,6 +73,8 @@ std::atomic<bool> g_hookInstalled{false};
 std::atomic<bool> g_initAttempted{false};
 std::atomic<bool> g_available{false};
 std::atomic<IAmdDxExtAntiLagApi*> g_api{nullptr};
+std::atomic<bool> g_presentOccluded{false};
+std::atomic<uint32_t> g_swapChainTransitionDepth{0u};
 
 // Main-thread-owned applied driver state (avoid sending non-null APIData_v1 every frame).
 bool g_appliedStateValid = false;
@@ -128,9 +130,28 @@ unsigned int ResolveAntiLag2MaxFps(const Config& cfg) noexcept {
     return ResolveDriverTargetFps(cfg);
 }
 
+bool IsProcessWindowActiveForeground() noexcept {
+    const HWND fg = GetForegroundWindow();
+    if (!fg || IsIconic(fg)) {
+        return false;
+    }
+    DWORD fgPid = 0u;
+    GetWindowThreadProcessId(fg, &fgPid);
+    return (fgPid == GetCurrentProcessId());
+}
+
 void StepAntiLag2BeforeInput() noexcept {
     IAmdDxExtAntiLagApi* api = g_api.load(std::memory_order_acquire);
     if (!api) {
+        return;
+    }
+
+    // Do not invoke AMD Anti-Lag 2's DX11 present-queue wait while unfocused, occluded, or
+    // mid-swapchain transition (GameTime::tick handles the 100ms background cap cleanly and
+    // skipping driver waits here avoids Alt-Tab / MPO / ResizeBuffers TDR hangs on RDNA 2).
+    if (g_presentOccluded.load(std::memory_order_acquire) ||
+        g_swapChainTransitionDepth.load(std::memory_order_acquire) != 0u ||
+        !IsProcessWindowActiveForeground()) {
         return;
     }
 
@@ -404,9 +425,26 @@ bool IsAntiLag2LimiterActive() noexcept {
     return g_available.load(std::memory_order_acquire) && Config::Get().antiLag2;
 }
 
+void SetAntiLag2PresentOccluded(bool occluded) noexcept {
+    g_presentOccluded.store(occluded, std::memory_order_release);
+}
+
+void BeginAntiLag2SwapChainTransition() noexcept {
+    g_swapChainTransitionDepth.fetch_add(1u, std::memory_order_acq_rel);
+}
+
+void EndAntiLag2SwapChainTransition() noexcept {
+    uint32_t cur = g_swapChainTransitionDepth.load(std::memory_order_relaxed);
+    while (cur > 0u && !g_swapChainTransitionDepth.compare_exchange_weak(
+                           cur, cur - 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    }
+}
+
 void ShutdownAntiLag2(bool inDllMain) noexcept {
     g_available.store(false, std::memory_order_release);
     g_hookInstalled.store(false, std::memory_order_release);
+    g_presentOccluded.store(false, std::memory_order_release);
+    g_swapChainTransitionDepth.store(0u, std::memory_order_release);
 
     if (*g_clientUpdateHook) {
         g_clientUpdateHook->disable();

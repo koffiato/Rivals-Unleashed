@@ -442,8 +442,8 @@ bool CheckVramBudgetForTarget(
 
     const uint64_t candPx = static_cast<uint64_t>(candW) * static_cast<uint64_t>(candH);
     const uint64_t curPx  = static_cast<uint64_t>(curW) * static_cast<uint64_t>(curH);
-    // ~80 B/px covers ~25 Frostbite full/half-res render targets per view.
-    const uint64_t estBytes = candPx * 80ULL;
+    // ~104 B/px covers ~25 Frostbite full/half-res RTs + DiaphragmDof FP16 pyramid/scratch targets + capture staging.
+    const uint64_t estBytes = candPx * 104ULL;
     outEstMb = estBytes / (1024ULL * 1024ULL);
 
     if (candPx <= curPx) {
@@ -619,10 +619,40 @@ bool EnqueueReadbackJobOnRenderThread(
         return false;
     }
 
+    // Unbind active OM RTVs if srcTex is currently bound so AMD DX11 never executes CopyResource
+    // from an actively bound render target before Map(READ), then restore OM immediately after.
+    ID3D11RenderTargetView* savedRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+    ID3D11DepthStencilView* savedDsv = nullptr;
+    info.d3dCtx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedRtvs, &savedDsv);
+    bool srcWasBoundAsRtv = false;
+    for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+        if (!savedRtvs[i]) continue;
+        ID3D11Resource* rtvRes = nullptr;
+        savedRtvs[i]->GetResource(&rtvRes);
+        if (rtvRes == static_cast<ID3D11Resource*>(srcTex)) {
+            srcWasBoundAsRtv = true;
+        }
+        if (rtvRes) rtvRes->Release();
+        if (srcWasBoundAsRtv) break;
+    }
+    if (srcWasBoundAsRtv) {
+        info.d3dCtx->OMSetRenderTargets(0, nullptr, nullptr);
+    }
+
     if (desc.MipLevels == 1U && desc.ArraySize == 1U) {
         info.d3dCtx->CopyResource(stagingTex, srcTex);
     } else {
         info.d3dCtx->CopySubresourceRegion(stagingTex, 0U, 0U, 0U, 0U, srcTex, 0U, nullptr);
+    }
+    if (srcWasBoundAsRtv) {
+        info.d3dCtx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, savedRtvs, savedDsv);
+    }
+    if (savedDsv) savedDsv->Release();
+    for (UINT i = 0; i < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+        if (savedRtvs[i]) {
+            savedRtvs[i]->Release();
+            savedRtvs[i] = nullptr;
+        }
     }
     srcTex->Release();
 
