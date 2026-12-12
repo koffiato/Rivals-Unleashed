@@ -43,10 +43,10 @@ constexpr uintptr_t kMinValidUserAddr = 0x10000ULL;
 constexpr uintptr_t kMaxValidUserAddr = 0x00007FFFFFFEFFFFULL;
 
 // 1. CasBundleReadManager::turboLoop (worker job) & CasBundleReadManager::update (caller)
-//    - 0x14017E965 checks dword [0x141CBCDBC] (g_turboLoadCounter), which has ZERO writers in retail
-//      NFS14.exe, permanently locking CasBundleReadManager::turboLoop (0x14017E870) to [0x1413D2B8C]
-//      = 3.0 ms instead of [0x1413CF2B4] = 20.0 ms (leaving decompression idle 91% — 30.33 ms — of
-//      every 33.33 ms / 30 FPS vanilla frame, capping work to 90 ms/s instead of 600 ms/s).
+//    - 0x14017E965 checks dword [0x141CBCDBC] (written via lock xadd in sub_140179150 during cold
+//      level loads, but 0 during boot/FrontEnd/Hideout/UiLoadingScreen/StreamingGate transitions),
+//      capping CasBundleReadManager::turboLoop (0x14017E870) to [0x1413D2B8C] = 3.0 ms instead of
+//      [0x1413CF2B4] = 20.0 ms whenever [0x141CBCDBC] == 0.
 constexpr uintptr_t kAddrCasBundleTurboLoop    = 0x14017E870ULL;
 constexpr uintptr_t kAddrCasBundleTurboLoopEnd = 0x14017E91AULL;
 constexpr uintptr_t kAddrCasBundleUpdate       = 0x14017E920ULL;
@@ -89,7 +89,7 @@ constexpr SyncPollCallSite kSyncPollSites[8] = {
     {0x140275C55ULL, 0x140275C5FULL, {0xB9, 0x05, 0x00, 0x00, 0x00, 0xE8, 0x91, 0xE5, 0xEB, 0xFF}},
     // Client level unload flush (0x140280C10..0x140280D7C)
     {0x140280C43ULL, 0x140280C4DULL, {0xB9, 0x05, 0x00, 0x00, 0x00, 0xE8, 0xA3, 0x35, 0xEB, 0xFF}},
-    // UIMovie sync load (0x14037CCB0..0x14037CD68)
+    // UIBundleManager::cancelAndUnmountPendingBundle (0x14037CCB0..0x14037CD68)
     {0x14037CCF0ULL, 0x14037CCFAULL, {0xB9, 0x05, 0x00, 0x00, 0x00, 0xE8, 0xF6, 0x74, 0xDB, 0xFF}},
     // Server::ctor sync level load (0x1403EC260..0x1403ECB14)
     {0x1403EC671ULL, 0x1403EC67BULL, {0xB9, 0x05, 0x00, 0x00, 0x00, 0xE8, 0x75, 0x7B, 0xD4, 0xFF}},

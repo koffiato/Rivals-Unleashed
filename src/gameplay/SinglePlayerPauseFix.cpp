@@ -35,6 +35,8 @@ constexpr uintptr_t kAddrMainUpdate           = 0x14000C380ULL; // bool __fastca
 constexpr uintptr_t kAddrMainUpdateEnd        = 0x14000CAB1ULL;
 constexpr uintptr_t kAddrMainSetPaused        = 0x14000E840ULL; // Main::vt[5] (+0x28)
 constexpr uintptr_t kAddrMainIsPaused         = 0x14000CB30ULL; // Main::vt[6] (+0x30)
+constexpr uintptr_t kAddrMainWaitForServerJob = 0x14000CB70ULL; // Main::vt[7] (+0x38): joins prior frame's Job5 serverJob
+constexpr uintptr_t kAddrMainWaitForServerEnd = 0x14000CBD4ULL;
 constexpr uintptr_t kAddrMainIsServerReady    = 0x14000CB40ULL; // Main::vt[12] (+0x60): returns (m_server == nullptr || m_server->m_isLoadingLevel == 0)
 
 // Root gameplay/event/HUD session clock (drives all Server & Client event, countdown, pursuit, weapon, and HUD timers)
@@ -50,6 +52,7 @@ constexpr int32_t   kClientStateIngame        = 11;             // ClientState_I
 constexpr size_t    kOffServerPeer            = 0x90ULL;        // Server::m_peer (ServerPeer*)
 constexpr size_t    kOffServerPeerConnBegin   = 0x3A90ULL;      // ServerPeer::m_connections.mpBegin (ServerConnection**)
 constexpr size_t    kOffServerPeerConnEnd     = 0x3A98ULL;      // ServerPeer::m_connections.mpEnd
+constexpr size_t    kOffServerPeerConnLock    = 0x3BA8ULL;      // ServerPeer::m_connectionsLock (CRITICAL_SECTION)
 
 // Authoritative AllDrive / Online StateMachine chain (verified via 0x140A1955F & 0x140854900)
 constexpr uintptr_t kGlobalOnlineInitFlag     = 0x141D8D888ULL; // uint32 bit 0 == initialized
@@ -800,6 +803,61 @@ void CopySafeAsciiName(const char* src, char (&dst)[64]) noexcept {
     dst[i] = '\0';
 }
 
+bool CountServerPeerConnectionsLockedSeh(uintptr_t serverPeerAddr, int32_t& outActiveConns, bool& outNoRemoteClients) noexcept {
+    outActiveConns     = -1;
+    outNoRemoteClients = false;
+    if (!ru::seh::IsPlausibleUserPtr(serverPeerAddr)) {
+        return false;
+    }
+    auto* cs = reinterpret_cast<CRITICAL_SECTION*>(serverPeerAddr + kOffServerPeerConnLock);
+    bool locked = false;
+    __try {
+        EnterCriticalSection(cs);
+        locked = true;
+        __try {
+            const uintptr_t connBegin = *reinterpret_cast<const uintptr_t*>(serverPeerAddr + kOffServerPeerConnBegin);
+            const uintptr_t connEnd   = *reinterpret_cast<const uintptr_t*>(serverPeerAddr + kOffServerPeerConnEnd);
+            if (connEnd >= connBegin && ((connEnd - connBegin) & 7ULL) == 0ULL) {
+                const size_t connSlots = (connEnd - connBegin) / sizeof(uintptr_t);
+                if (connSlots == 0u) {
+                    outActiveConns     = 0;
+                    outNoRemoteClients = true;
+                } else if (connSlots <= 64u && ru::seh::IsPlausibleUserPtr(connBegin)) {
+                    const auto* conns = reinterpret_cast<const uintptr_t*>(connBegin);
+                    int32_t activeConnections = 0;
+                    for (size_t i = 0; i < connSlots; ++i) {
+                        if (conns[i] != 0ULL) {
+                            ++activeConnections;
+                        }
+                    }
+                    outActiveConns     = activeConnections;
+                    outNoRemoteClients = (activeConnections <= 1);
+                }
+            }
+        } __finally {
+            if (locked) {
+                LeaveCriticalSection(cs);
+            }
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outActiveConns     = -1;
+        outNoRemoteClients = false;
+        return false;
+    }
+}
+
+void WaitForServerJobSeh(void* mainPtr) noexcept {
+    if (!mainPtr || !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(mainPtr))) {
+        return;
+    }
+    __try {
+        reinterpret_cast<void(__fastcall*)(void*)>(kAddrMainWaitForServerJob)(mainPtr);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// Check 3 helper end -> EvaluatePauseEligibilitySeh below
 GateFailReason EvaluatePauseEligibilitySeh(
     void* mainPtr,
     bool photoModeWantsPause,
@@ -863,29 +921,15 @@ GateFailReason EvaluatePauseEligibilitySeh(
             localServerOk = ready;
         }
 
-        // Check 3: Zero remote human clients (ServerPeer connections non-null count <= 1)
+        // Check 3: Zero remote human clients (ServerPeer connections non-null count <= 1).
+        // Acquires ServerPeer::m_connectionsLock (+0x3BA8) to synchronize against Job5 serverJob.
         bool noRemoteClientsOk = false;
         if (ru::seh::IsPlausibleUserPtr(serverAddr)) {
             const uintptr_t serverPeerAddr = *reinterpret_cast<const uintptr_t*>(serverAddr + kOffServerPeer);
             if (ru::seh::IsPlausibleUserPtr(serverPeerAddr)) {
-                const uintptr_t connBegin = *reinterpret_cast<const uintptr_t*>(serverPeerAddr + kOffServerPeerConnBegin);
-                const uintptr_t connEnd   = *reinterpret_cast<const uintptr_t*>(serverPeerAddr + kOffServerPeerConnEnd);
-                if (connEnd >= connBegin && ((connEnd - connBegin) & 7ULL) == 0ULL) {
-                    const size_t connSlots = (connEnd - connBegin) / sizeof(uintptr_t);
-                    if (connSlots == 0u) {
-                        outSnap.activeConns = 0;
-                        noRemoteClientsOk = true;
-                    } else if (connSlots <= 64u && ru::seh::IsPlausibleUserPtr(connBegin)) {
-                        const auto* conns = reinterpret_cast<const uintptr_t*>(connBegin);
-                        int32_t activeConnections = 0;
-                        for (size_t i = 0; i < connSlots; ++i) {
-                            if (conns[i] != 0ULL) {
-                                ++activeConnections;
-                            }
-                        }
-                        outSnap.activeConns = activeConnections;
-                        noRemoteClientsOk = (activeConnections <= 1);
-                    }
+                int32_t activeConns = -1;
+                if (CountServerPeerConnectionsLockedSeh(serverPeerAddr, activeConns, noRemoteClientsOk)) {
+                    outSnap.activeConns = activeConns;
                 }
             }
         }
@@ -2829,6 +2873,10 @@ void DisengagePause(void* mainPtr, GateFailReason reason) noexcept {
 bool __fastcall Hooked_MainUpdate(void* mainPtr) {
     ScopedHookCallGuard hookGuard;
 
+    // Join prior frame's async Job5 serverJob (Main::vt[7] 0x14000CB70, idempotent) BEFORE inspecting
+    // Server/ServerPeer or mutating GameTimeSettings::TimeScale / Main::setPaused.
+    WaitForServerJobSeh(mainPtr);
+
     const bool photoModeWantsPause = g_photoModePauseRequested.load(std::memory_order_acquire);
     const bool photoModeWantsSlowMo = g_photoModeTimeScaleActive.load(std::memory_order_acquire);
 
@@ -2935,6 +2983,7 @@ void InstallSinglePlayerPauseFix() {
 
     // 1. Verify .pdata RUNTIME_FUNCTION bounds for every non-leaf hooked/invoked function
     if (!ru::hooks::VerifyFunctionPdata(kAddrMainUpdate, kAddrMainUpdateEnd, "SinglePlayerPauseFix", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrMainWaitForServerJob, kAddrMainWaitForServerEnd, "SinglePlayerPauseFix", true) ||
         !ru::hooks::VerifyFunctionPdata(kAddrGetSessionClockTime, kAddrGetSessionClockTimeEnd, "SinglePlayerPauseFix", true) ||
         !ru::hooks::VerifyFunctionPdata(kAddrMixManagerSetPaused, kAddrMixManagerSetPausedEnd, "SinglePlayerPauseFix", true) ||
         !ru::hooks::VerifyFunctionPdata(kAddrUpdateGraphVoices, kAddrUpdateGraphVoicesEnd, "SinglePlayerPauseFix", true) ||

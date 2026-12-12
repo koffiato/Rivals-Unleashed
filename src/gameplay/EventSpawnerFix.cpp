@@ -74,6 +74,7 @@ constexpr uintptr_t kAddrAiRacerCanSpawnPdataEnd             = 0x140B1E330ULL;
 constexpr uintptr_t kAddrAiRacerDoSpawn                      = 0x140B277F0ULL;
 constexpr uintptr_t kAddrAiRacerDoSpawnEnd                   = 0x140B27A6FULL;
 
+// ServerAiHotPursuitRacerGameModeLauncherEntity+0x38 AI-cop spawner listener (distinct from ServerAiHotPursuitGameModeLauncherEntity+0x38 at 0x141627F68)
 constexpr uintptr_t kVtableAiHpCopListener                   = 0x141628210ULL;
 constexpr uintptr_t kVtableSlotAiHpCopCanSpawn               = 0x141628210ULL;
 constexpr uintptr_t kVtableSlotAiHpCopDoSpawn                = 0x141628218ULL;
