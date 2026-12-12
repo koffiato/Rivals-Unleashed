@@ -146,6 +146,29 @@ constexpr uintptr_t kAddrVideoSlotUpdate          = 0x14035A740ULL;
 constexpr uintptr_t kAddrVideoSlotUpdateEnd       = 0x14035A7DCULL;
 constexpr uintptr_t kAddrVideoSlotRender          = 0x1403531A0ULL;
 constexpr uintptr_t kAddrVideoSlotRenderEnd       = 0x140353227ULL;
+
+// Verified NFS14.exe v1.4.0.0 x64 MoviePlayer2::selectCurrentFrame (.pdata 0x140B99910..0x140B99C31).
+// At 0x140B999D4, EA's 30 FPS anti-stutter hack increments targetFrame whenever it matches
+// m_lastTargetFrameIndex (`if (targetFrame == prev) targetFrame++`). Above 30 FPS, consecutive
+// render frames fall in the same 33.3 ms video bucket and repeatedly trigger +1, causing 1-2-1-2
+// frame cadence judder and 16.7-50 ms video lead ahead of audio. Changing `jne +9` (0x75) at
+// 0x140B999D6 to `jmp +9` (0xEB) keeps frame selection strictly locked to the audio/QPC clock.
+constexpr uintptr_t kAddrMovieSelectCurrentFrame    = 0x140B99910ULL;
+constexpr uintptr_t kAddrMovieSelectCurrentFrameEnd = 0x140B99C31ULL;
+constexpr uintptr_t kAddrMovieCadenceBumpSite       = 0x140B999D4ULL;
+constexpr uintptr_t kAddrMovieCadenceBumpJcc        = 0x140B999D6ULL;
+constexpr uint8_t kSigMovieSelectCurrentFrame[16] = {
+    0x48, 0x8B, 0xC4, 0x57, 0x41, 0x54, 0x41, 0x55,
+    0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x40,
+};
+constexpr uint8_t kExpectedMovieCadenceBump[13] = {
+    0x3B, 0xC8,                         // cmp ecx, eax
+    0x75, 0x09,                         // jne 0x140B999E1
+    0x8D, 0x41, 0x01,                   // lea eax, [rcx + 1]
+    0x89, 0x87, 0x20, 0x04, 0x00, 0x00, // mov [rdi + 0x420], eax
+};
+constexpr uint8_t kExpectedMovieCadenceJne[1] = { 0x75 };
+constexpr uint8_t kPatchedMovieCadenceJmp[1]  = { 0xEB };
 constexpr uintptr_t kAddrInputCacheGetLevel       = 0x14028AB50ULL; // InputManager::getLevel on BorderInputNode (+0x70 = concept array, +0x08 = InputCache*)
 constexpr uintptr_t kAddrInputCacheGetLevelEnd    = 0x14028AB8AULL;
 constexpr uintptr_t kGlobalBorderInputNodePtr     = 0x141D037E0ULL; // read @ 0x14028B660
@@ -277,6 +300,7 @@ std::atomic<uint32_t>            g_activeVideoSlotCalls{0};
 ru::NoDestruct<SafetyHookInline> g_videoSlotUpdateHook{};
 ru::NoDestruct<SafetyHookInline> g_videoSlotRenderHook{};
 ru::NoDestruct<SafetyHookInline> g_videoSlotStopDoneHook{};
+std::atomic<bool>                g_movieCadencePatchApplied{false};
 
 struct ScopedCsLock {
     CRITICAL_SECTION* cs;
@@ -2325,8 +2349,34 @@ void InstallIntroSkipFixes(bool skipIntro, bool skippableWithAnyKey) {
         }
     }
 
-    log::Info("IntroSkipFix: Installed startup intro hooks (SkipIntro=%d, SkippableAnyKey=%d, VideoSlotUafFix=%d).",
-              skipIntro ? 1 : 0, skippableWithAnyKey ? 1 : 0, videoSlotRaceFixed ? 1 : 0);
+    bool movieCadenceFixed = false;
+    if (ru::hooks::VerifyFunctionPdataAndPrologue(
+            kAddrMovieSelectCurrentFrame,
+            kAddrMovieSelectCurrentFrameEnd,
+            kSigMovieSelectCurrentFrame,
+            sizeof(kSigMovieSelectCurrentFrame),
+            "MoviePlayer2::selectCurrentFrame",
+            true) &&
+        ru::hooks::VerifyPrologueBytes(
+            kAddrMovieCadenceBumpSite,
+            kExpectedMovieCadenceBump,
+            sizeof(kExpectedMovieCadenceBump),
+            "MoviePlayer2::selectCurrentFrame cadence bump")) {
+        ru::hooks::HookTransaction tx;
+        if (tx.AddBytePatchVerified(
+                kAddrMovieCadenceBumpJcc,
+                kExpectedMovieCadenceJne,
+                kPatchedMovieCadenceJmp,
+                sizeof(kPatchedMovieCadenceJmp),
+                "MoviePlayer2::selectCurrentFrame high-FPS cadence fix")) {
+            tx.Commit();
+            g_movieCadencePatchApplied.store(true, std::memory_order_release);
+            movieCadenceFixed = true;
+        }
+    }
+
+    log::Info("IntroSkipFix: Installed startup intro hooks (SkipIntro=%d, SkippableAnyKey=%d, VideoSlotUafFix=%d, MovieCadenceFix=%d).",
+              skipIntro ? 1 : 0, skippableWithAnyKey ? 1 : 0, videoSlotRaceFixed ? 1 : 0, movieCadenceFixed ? 1 : 0);
 }
 
 void SetSkipIntroEnabled(bool enabled) {
@@ -2491,6 +2541,13 @@ void ShutdownStartupPopupBypassHook() {
             nullptr);
         (void)ru::hooks::DrainActiveCalls(g_activePresenceCalls, 200);
         g_origClientPresenceEvent.store(nullptr, std::memory_order_release);
+    }
+
+    if (g_movieCadencePatchApplied.exchange(false, std::memory_order_acq_rel)) {
+        (void)mem::PatchBytes(
+            kAddrMovieCadenceBumpJcc,
+            kExpectedMovieCadenceJne,
+            sizeof(kExpectedMovieCadenceJne));
     }
 
     if (*g_videoSlotUpdateHook)   g_videoSlotUpdateHook->disable();
