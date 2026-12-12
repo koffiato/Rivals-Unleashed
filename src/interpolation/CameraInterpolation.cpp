@@ -137,6 +137,37 @@ constexpr size_t    kOffRenderViewNearPlane            = 0x6CULL;
 constexpr size_t    kOffCameraDofFocusDistance         = 0xB4ULL;
 constexpr size_t    kOffCinebotNearPlaneOverride       = 0x654ULL;
 
+// Shipped 30 Hz Cinebot & Camera-Shake bug sites (Slice #90):
+constexpr uintptr_t kAddrBouncePitchChunkStart         = 0x14010B014ULL;
+constexpr uintptr_t kAddrBouncePitchChunkEnd           = 0x14010B123ULL;
+constexpr uintptr_t kAddrBouncePitchAlphaSite          = 0x14010B0C2ULL;
+
+constexpr uintptr_t kAddrImpactShakeStart              = 0x140111F70ULL;
+constexpr uintptr_t kAddrImpactShakeEnd                = 0x140112116ULL;
+constexpr uintptr_t kAddrImpactShakeDecaySite          = 0x140111FD1ULL;
+
+constexpr uintptr_t kAddrHighSpeedShakeChunkStart      = 0x140106DAEULL;
+constexpr uintptr_t kAddrHighSpeedShakeChunkEnd        = 0x140106E3FULL;
+constexpr uintptr_t kAddrHighSpeedShakeClampSite       = 0x140106E36ULL;
+constexpr uintptr_t kAddrHighSpeedShakeClampResume     = 0x140106E4AULL;
+
+constexpr uintptr_t kAddrWobbleShakeStart              = 0x1401070F0ULL;
+constexpr uintptr_t kAddrWobbleShakeEnd                = 0x1401074ABULL;
+constexpr uintptr_t kAddrWobbleShakeVelZSite           = 0x1401072FCULL;
+constexpr uintptr_t kAddrWobbleShakePosZSite           = 0x140107315ULL;
+
+constexpr uintptr_t kAddrGameplayShakeStepStart        = 0x1401078B0ULL;
+constexpr uintptr_t kAddrGameplayShakeStepEnd          = 0x1401079E7ULL;
+constexpr uintptr_t kAddrGameplayShakeSignVelSite      = 0x1401078EEULL;
+
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
+ru::NoDestruct<SafetyHookMid> g_bouncePitchClampHook{};
+ru::NoDestruct<SafetyHookMid> g_impactShakeClampHook{};
+ru::NoDestruct<SafetyHookMid> g_highSpeedShakeClampHook{};
+ru::NoDestruct<SafetyHookMid> g_wobbleShakeVelZHook{};
+ru::NoDestruct<SafetyHookMid> g_wobbleShakePosZHook{};
+ru::NoDestruct<SafetyHookMid> g_gameplayShakeSignVelHook{};
+
 constexpr uint8_t kPrologStateLogicOnEvent[16] = {
     0x4C, 0x8B, 0xDC, 0x57, 0x48, 0x81, 0xEC, 0xA0,
     0x00, 0x00, 0x00, 0x49, 0xC7, 0x43, 0x88, 0xFE,
@@ -986,6 +1017,134 @@ bool InstallVerifiedSafetyHook(
     return true;
 }
 
+void OnBouncePitchAlphaMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // Clamp landing-bounce alpha = lerp(0.05, 1.0, t) * (dt * 60.0) <= 1.0f so 30 Hz
+    // PostSimUpdate never produces alpha = 1.98 and negative (1 - alpha) overshoot.
+    const float alpha = ctx.xmm0.f32[0];
+    if (std::isfinite(alpha)) {
+        ctx.xmm0.f32[0] = (std::clamp)(alpha, 0.0f, 1.0f);
+    }
+}
+
+void OnImpactShakeDecayMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // Clamp decay = 1.0 - dt * DropOffFactor * 60.0 >= 0.0f so DropOffFactor > 0.505 never
+    // flips impact shake intensity negative at 30 Hz.
+    const float decay = ctx.xmm7.f32[0];
+    if (std::isfinite(decay)) {
+        ctx.xmm7.f32[0] = (std::clamp)(decay, 0.0f, 1.0f);
+    }
+}
+
+void OnHighSpeedShakeClampMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // Fix vanilla missing negation at 0x140106E3A: clamp(target - walk, +0.07f, +0.07f)
+    // permanently drifted high-speed pitch upward. Clamp symmetrically to [-limit, +limit].
+    const float limit = std::isfinite(ctx.xmm6.f32[0]) ? std::fabs(ctx.xmm6.f32[0]) : 0.07f;
+    const float delta = ctx.xmm1.f32[0] - ctx.xmm2.f32[0];
+    ctx.xmm6.f32[0]   = std::isfinite(delta) ? (std::clamp)(delta, -limit, limit) : 0.0f;
+    ctx.rip           = kAddrHighSpeedShakeClampResume;
+}
+
+void OnWobbleShakeVelZMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // Persist Z wobble velocity (+0x24) alongside X (+0x1C) and Y (+0x20) before shufps clears lane 2.
+    ru::seh::WriteFieldSafe<float>(ctx.rsi + 0x24ULL, ctx.xmm9.f32[2]);
+}
+
+void OnWobbleShakePosZMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // Persist Z wobble position (+0x18) alongside X (+0x10) and Y (+0x14) before white-noise addps.
+    ru::seh::WriteFieldSafe<float>(ctx.rsi + 0x18ULL, ctx.xmm11.f32[2]);
+}
+
+void OnGameplayShakeSignVelMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // Fix vanilla sign_vel = (vel > 0) ? 1.0f : 0.0f at 0x1401078EB so OutwardsDamping (+0x18)
+    // triggers symmetrically when pos < 0 && vel < 0.
+    if (ctx.xmm2.f32[0] == 0.0f) {
+        ctx.xmm2.f32[0] = -1.0f;
+    }
+}
+
+void InstallCameraShakeFixes() {
+    static constexpr uint8_t kSigBouncePitchAlpha[8] = {
+        0x0F, 0x58, 0xD4,                   // addps xmm2, xmm4
+        0xF3, 0x44, 0x0F, 0x5C, 0xC8,       // subss xmm9, xmm0
+    };
+    static constexpr uint8_t kSigImpactShakeDecay[8] = {
+        0xF3, 0x0F, 0x59, 0xB9, 0x58, 0x03, 0x00, 0x00, // mulss xmm7, dword ptr [rcx + 0x358]
+    };
+    static constexpr uint8_t kSigHighSpeedShakeClamp[9] = {
+        0xF3, 0x0F, 0x5C, 0xCA,             // subss xmm1, xmm2
+        0x0F, 0x2F, 0xF1,                   // comiss xmm6, xmm1
+        0x76, 0x03,                         // jbe +3
+    };
+    static constexpr uint8_t kSigWobbleVelZ[10] = {
+        0xF3, 0x44, 0x0F, 0x11, 0x4E, 0x1C, // movss dword ptr [rsi + 0x1c], xmm9
+        0x41, 0x0F, 0x59, 0xC1,             // mulps xmm0, xmm9
+    };
+    static constexpr uint8_t kSigWobblePosZ[10] = {
+        0xF3, 0x44, 0x0F, 0x11, 0x5E, 0x10, // movss dword ptr [rsi + 0x10], xmm11
+        0x41, 0x0F, 0x28, 0xC3,             // movaps xmm0, xmm11
+    };
+    static constexpr uint8_t kSigGameplayShakeSignVel[8] = {
+        0xF2, 0x0F, 0x10, 0x2D, 0x8A, 0xF2, 0x2D, 0x01, // movsd xmm5, [rip + 0x12df28a]
+    };
+
+    auto installOne = [](
+        ru::NoDestruct<SafetyHookMid>& slot,
+        uintptr_t site,
+        uintptr_t pdataStart,
+        uintptr_t pdataEnd,
+        const uint8_t* sig,
+        size_t sigLen,
+        safetyhook::MidHookFn fn,
+        const char* label) -> bool {
+        if (!ru::hooks::VerifyFunctionPdataContaining(site, pdataStart, pdataEnd, label, true)) {
+            return false;
+        }
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeCameraHookCalls, 200);
+        if (!tx.AddMidVerified(slot, site, sig, sigLen, fn, label)) {
+            return false;
+        }
+        tx.Commit();
+        return true;
+    };
+
+    const bool bounceOk = installOne(
+        g_bouncePitchClampHook, kAddrBouncePitchAlphaSite, kAddrBouncePitchChunkStart, kAddrBouncePitchChunkEnd,
+        kSigBouncePitchAlpha, sizeof(kSigBouncePitchAlpha), &OnBouncePitchAlphaMid, "updatePitchAndGradient bounce clamp");
+    const bool impactOk = installOne(
+        g_impactShakeClampHook, kAddrImpactShakeDecaySite, kAddrImpactShakeStart, kAddrImpactShakeEnd,
+        kSigImpactShakeDecay, sizeof(kSigImpactShakeDecay), &OnImpactShakeDecayMid, "applyImpactShake decay clamp");
+    const bool hsOk = installOne(
+        g_highSpeedShakeClampHook, kAddrHighSpeedShakeClampSite, kAddrHighSpeedShakeChunkStart, kAddrHighSpeedShakeChunkEnd,
+        kSigHighSpeedShakeClamp, sizeof(kSigHighSpeedShakeClamp), &OnHighSpeedShakeClampMid, "HighSpeedCameraShake clamp");
+    bool wobbleOk = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrWobbleShakeVelZSite, kAddrWobbleShakeStart, kAddrWobbleShakeEnd, "CameraWobbleShake::update", true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeCameraHookCalls, 200);
+        if (tx.AddMidVerified(g_wobbleShakeVelZHook, kAddrWobbleShakeVelZSite, kSigWobbleVelZ, sizeof(kSigWobbleVelZ), &OnWobbleShakeVelZMid, "CameraWobbleShake velZ") &&
+            tx.AddMidVerified(g_wobbleShakePosZHook, kAddrWobbleShakePosZSite, kSigWobblePosZ, sizeof(kSigWobblePosZ), &OnWobbleShakePosZMid, "CameraWobbleShake posZ")) {
+            tx.Commit();
+            wobbleOk = true;
+        } else {
+            tx.Rollback();
+        }
+    }
+    const bool gameplayOk = installOne(
+        g_gameplayShakeSignVelHook, kAddrGameplayShakeSignVelSite, kAddrGameplayShakeStepStart, kAddrGameplayShakeStepEnd,
+        kSigGameplayShakeSignVel, sizeof(kSigGameplayShakeSignVel), &OnGameplayShakeSignVelMid, "CameraGameplayShake sign_vel");
+
+    ru::log::Info(
+        "CameraInterpolation: shipped Cinebot/shake fixes installed (bounce=%d, impact=%d, highSpeed=%d, wobbleZ=%d, gameplaySign=%d).",
+        bounceOk ? 1 : 0, impactOk ? 1 : 0, hsOk ? 1 : 0, wobbleOk ? 1 : 0, gameplayOk ? 1 : 0);
+}
+
 } // namespace
 
 void ApplyCameraInterpolation() {
@@ -1099,6 +1258,8 @@ void ApplyCameraInterpolation() {
     g_cameraVtablePatched.store(true, std::memory_order_release);
     g_cameraHooksInstalled.store(true, std::memory_order_release);
 
+    InstallCameraShakeFixes();
+
     ru::log::Info("CameraInterpolation installed (Cinebot SideTable + Hideout camera state fix + Photo Mode hook active).");
 }
 
@@ -1126,7 +1287,20 @@ void ShutdownCameraInterpolation() {
         &g_stateLogicOnEventHook,
         &g_clientCameraViewPostFrameHook,
     };
+    ru::NoDestruct<SafetyHookMid>* const midHooks[] = {
+        &g_bouncePitchClampHook,
+        &g_impactShakeClampHook,
+        &g_highSpeedShakeClampHook,
+        &g_wobbleShakeVelZHook,
+        &g_wobbleShakePosZHook,
+        &g_gameplayShakeSignVelHook,
+    };
     for (auto* h : inlineHooks) {
+        if (**h) {
+            (void)(*h)->disable();
+        }
+    }
+    for (auto* h : midHooks) {
         if (**h) {
             (void)(*h)->disable();
         }
@@ -1134,6 +1308,9 @@ void ShutdownCameraInterpolation() {
 
     if (ru::hooks::DrainActiveCalls(g_activeCameraHookCalls, 200)) {
         for (auto* h : inlineHooks) {
+            (*h)->reset();
+        }
+        for (auto* h : midHooks) {
             (*h)->reset();
         }
         s_cameraStates->Clear();
