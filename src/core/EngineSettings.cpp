@@ -137,6 +137,20 @@ constexpr uint8_t kSigEnginePeerSendPackets[16]        = {
 constexpr uint8_t kExpectedEnginePeerMultiPeerSeta[4]  = { 0x40, 0x0F, 0x97, 0xC5 }; // seta bpl
 constexpr uint8_t kPatchedEnginePeerMultiPeerZero[4]   = { 0x40, 0x30, 0xED, 0x90 }; // xor bpl, bpl; nop
 
+// Verified NFS14.exe v1.4.0.0 x64 ClientSessionStatsEntity::getOrCreateUpdater (.pdata 0x1408C4200..0x1408C4280).
+// Registers SimpleUpdater_ClientSessionStatsEntity (divider=1) on Pass 2 (UpdatePass_PostFrame, 60-240 Hz)
+// instead of Pass 1 (UpdatePass_PostSim, 30 Hz), causing 2x-8x redundant PersistentData hash walks and
+// OnlineManager sync checks on the main thread during FreeDrive.
+constexpr uintptr_t kAddrSessionStatsUpdaterReg        = 0x1408C4200ULL;
+constexpr uintptr_t kAddrSessionStatsUpdaterRegEnd     = 0x1408C4280ULL;
+constexpr uintptr_t kAddrSessionStatsPassLea           = 0x1408C4256ULL;
+constexpr uint8_t kSigSessionStatsUpdaterReg[16]       = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7,
+    0x44, 0x24, 0x30, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
+};
+constexpr uint8_t kExpectedSessionStatsPass2[4]        = { 0x44, 0x8D, 0x42, 0x02 }; // lea r8d, [rdx + 2] (PostFrame)
+constexpr uint8_t kPatchedSessionStatsPass1[4]         = { 0x44, 0x8D, 0x42, 0x01 }; // lea r8d, [rdx + 1] (PostSim)
+
 // NFS14.exe section bounds for overflow-safe reflection validation:
 constexpr uintptr_t kExeScanStart  = 0x140000000ULL;
 constexpr uintptr_t kExeScanEnd    = 0x1420BD000ULL;
@@ -240,6 +254,7 @@ ru::NoDestruct<SafetyHookInline> g_consoleFlushCommandsHook{};
 ru::NoDestruct<SafetyHookMid>    g_gameTimeMode4ClampHook{};
 ru::NoDestruct<SafetyHookInline> g_gameTimeWindowVisibleHook{};
 std::atomic<bool>                g_enginePeerSendPatchApplied{false};
+std::atomic<bool>                g_sessionStatsPassPatchApplied{false};
 std::atomic<uint32_t>            g_activeEngineSettingsCalls{0};
 
 ru::NoDestruct<std::vector<std::string>> g_persistedArgStrings{};
@@ -2389,8 +2404,29 @@ void InstallLuaOptionSetFlushHooks() {
         }
     }
 
+    bool okSessionStatsPass = false;
+    if (ru::hooks::VerifyFunctionPdataAndPrologue(
+            kAddrSessionStatsUpdaterReg,
+            kAddrSessionStatsUpdaterRegEnd,
+            kSigSessionStatsUpdaterReg,
+            sizeof(kSigSessionStatsUpdaterReg),
+            "ClientSessionStatsEntity::getOrCreateUpdater",
+            true)) {
+        ru::hooks::HookTransaction tx;
+        if (tx.AddBytePatchVerified(
+                kAddrSessionStatsPassLea,
+                kExpectedSessionStatsPass2,
+                kPatchedSessionStatsPass1,
+                sizeof(kPatchedSessionStatsPass1),
+                "ClientSessionStatsEntity Pass-1 (30 Hz PostSim) registration")) {
+            tx.Commit();
+            g_sessionStatsPassPatchApplied.store(true, std::memory_order_release);
+            okSessionStatsPass = true;
+        }
+    }
+
     log::Info(
-        "SettingsSync: armed flush & pacing hooks (LuaFlush=%d @ 0x%llX, SettingsApply=%d @ 0x%llX, ConsoleFlush=%d @ 0x%llX, Mode4ClampBypass=%d @ 0x%llX, BgThrottle=%d @ 0x%llX, NetMultiPeerPace=%d @ 0x%llX).",
+        "SettingsSync: armed flush & pacing hooks (LuaFlush=%d @ 0x%llX, SettingsApply=%d @ 0x%llX, ConsoleFlush=%d @ 0x%llX, Mode4ClampBypass=%d @ 0x%llX, BgThrottle=%d @ 0x%llX, NetMultiPeerPace=%d @ 0x%llX, SessionStats30Hz=%d @ 0x%llX).",
         okLuaFlush ? 1 : 0,
         static_cast<unsigned long long>(kAddrLuaOptionSetFlush),
         okSmApply ? 1 : 0,
@@ -2402,7 +2438,9 @@ void InstallLuaOptionSetFlushHooks() {
         okBgThrottle ? 1 : 0,
         static_cast<unsigned long long>(kAddrGameTimeIsWindowVisible),
         okNetMultiPeerPace ? 1 : 0,
-        static_cast<unsigned long long>(kAddrEnginePeerMultiPeerSeta));
+        static_cast<unsigned long long>(kAddrEnginePeerMultiPeerSeta),
+        okSessionStatsPass ? 1 : 0,
+        static_cast<unsigned long long>(kAddrSessionStatsPassLea));
 }
 
 } // namespace
@@ -2620,6 +2658,12 @@ void ShutdownEngineSettings(bool inDllMain) {
             kAddrEnginePeerMultiPeerSeta,
             kExpectedEnginePeerMultiPeerSeta,
             sizeof(kExpectedEnginePeerMultiPeerSeta));
+    }
+    if (g_sessionStatsPassPatchApplied.exchange(false, std::memory_order_acq_rel)) {
+        (void)mem::PatchBytes(
+            kAddrSessionStatsPassLea,
+            kExpectedSessionStatsPass2,
+            sizeof(kExpectedSessionStatsPass2));
     }
 
     if (*g_executionContextHook) {
