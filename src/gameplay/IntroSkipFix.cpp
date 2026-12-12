@@ -188,6 +188,27 @@ constexpr uint8_t kExpectedMovieCadenceBump[13] = {
 };
 constexpr uint8_t kExpectedMovieCadenceJne[1] = { 0x75 };
 constexpr uint8_t kPatchedMovieCadenceJmp[1]  = { 0xEB };
+
+// Verified NFS14.exe v1.4.0.0 x64 Blaze::QosManager::qosCallback (.pdata 0x140F42B70..0x140F42F36, NFS-HIGH-15).
+// At 0x140F42BAC, `or eax, 0x10` (83 C8 10) is a bitwise-OR typo for `test al, 0x10` (`if (flags & QOSAPI_STATFL_CONTACTED)`),
+// making ZF always 0 and forcing QosApiStatus('extn') on failed/uncontacted probes, corrupting the cached external IP/port.
+// `eax` is dead on both taken (0x140F42C58 reloads `[rsi+0x10]`) and fallthrough (0x140F42BC2 reloads `[rdx]`) paths.
+constexpr uintptr_t kAddrBlazeQosCallback       = 0x140F42B70ULL;
+constexpr uintptr_t kAddrBlazeQosCallbackEnd    = 0x140F42F36ULL;
+constexpr uintptr_t kAddrBlazeQosCheckContext   = 0x140F42BA6ULL;
+constexpr uintptr_t kAddrBlazeQosOrPatchSite    = 0x140F42BACULL;
+constexpr uint8_t kSigBlazeQosCallback[16] = {
+    0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55,
+    0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x60,
+};
+constexpr uint8_t kExpectedBlazeQosCheckContext[15] = {
+    0x8B, 0x42, 0x10,                         // mov eax, dword ptr [rdx + 0x10]
+    0x45, 0x33, 0xF6,                         // xor r14d, r14d
+    0x83, 0xC8, 0x10,                         // or  eax, 0x10 (buggy bitwise OR)
+    0x0F, 0x84, 0xA3, 0x00, 0x00, 0x00,       // je  0x140F42C58
+};
+constexpr uint8_t kExpectedBlazeQosOrBytes[3]   = { 0x83, 0xC8, 0x10 }; // or eax, 0x10
+constexpr uint8_t kPatchedBlazeQosTestBytes[3]  = { 0xA8, 0x10, 0x90 }; // test al, 0x10; nop
 constexpr uintptr_t kAddrInputCacheGetLevel       = 0x14028AB50ULL; // InputManager::getLevel on BorderInputNode (+0x70 = concept array, +0x08 = InputCache*)
 constexpr uintptr_t kAddrInputCacheGetLevelEnd    = 0x14028AB8AULL;
 constexpr uintptr_t kGlobalBorderInputNodePtr     = 0x141D037E0ULL; // read @ 0x14028B660
@@ -346,6 +367,7 @@ ru::NoDestruct<SafetyHookInline> g_movieAsyncUnloaderFreeHook{};
 ru::NoDestruct<SafetyHookInline> g_movieSubsystemDtorHook{};
 std::atomic<bool>                g_movieCadencePatchApplied{false};
 std::atomic<bool>                g_moviePlayer2StopVerified{false};
+std::atomic<bool>                g_blazeQosPatchApplied{false};
 
 constexpr size_t kMaxTrackedMovieUnloaders = 16u;
 SRWLOCK   g_pendingUnloadersLock = SRWLOCK_INIT;
@@ -2644,6 +2666,35 @@ void InstallStartupPopupBypassHook() {
         return;
     }
 
+    // Fix Blaze::QosManager::qosCallback bitwise OR typo (`or eax, 0x10` -> `test al, 0x10; nop`)
+    // unconditionally so online / custom Blaze redirector sessions never query 'extn' on uncontacted probes.
+    if (!g_blazeQosPatchApplied.load(std::memory_order_acquire) &&
+        ru::hooks::VerifyFunctionPdataAndPrologue(
+            kAddrBlazeQosCallback,
+            kAddrBlazeQosCallbackEnd,
+            kSigBlazeQosCallback,
+            sizeof(kSigBlazeQosCallback),
+            "Blaze::QosManager::qosCallback",
+            true) &&
+        ru::hooks::VerifyPrologueBytes(
+            kAddrBlazeQosCheckContext,
+            kExpectedBlazeQosCheckContext,
+            sizeof(kExpectedBlazeQosCheckContext),
+            "Blaze::QosManager::qosCallback CONTACTED check")) {
+        ru::hooks::HookTransaction tx;
+        if (tx.AddBytePatchVerified(
+                kAddrBlazeQosOrPatchSite,
+                kExpectedBlazeQosOrBytes,
+                kPatchedBlazeQosTestBytes,
+                sizeof(kPatchedBlazeQosTestBytes),
+                "Blaze::QosManager::qosCallback or->test")) {
+            tx.Commit();
+            g_blazeQosPatchApplied.store(true, std::memory_order_release);
+            log::Info("Online: Patched Blaze::QosManager::qosCallback at 0x%llX (or eax, 0x10 -> test al, 0x10; nop).",
+                      static_cast<unsigned long long>(kAddrBlazeQosOrPatchSite));
+        }
+    }
+
     const Config cfg = Config::Get();
     const bool redirectorActive =
         (cfg.blazeRedirector[0] != '\0') && InstallBlazeRedirectorIatHook(cfg.blazeRedirector);
@@ -2783,6 +2834,13 @@ void ShutdownStartupPopupBypassHook() {
             nullptr);
         (void)ru::hooks::DrainActiveCalls(g_activePresenceCalls, 200);
         g_origClientPresenceEvent.store(nullptr, std::memory_order_release);
+    }
+
+    if (g_blazeQosPatchApplied.exchange(false, std::memory_order_acq_rel)) {
+        (void)mem::PatchBytes(
+            kAddrBlazeQosOrPatchSite,
+            kExpectedBlazeQosOrBytes,
+            sizeof(kExpectedBlazeQosOrBytes));
     }
 
     if (g_movieCadencePatchApplied.exchange(false, std::memory_order_acq_rel)) {
