@@ -15,6 +15,7 @@
 #include "photomode/PhotoMode.h"
 
 #include <windows.h>
+#include <d3d11.h>
 #include <dxgi1_5.h>
 
 #include <algorithm>
@@ -245,6 +246,7 @@ std::atomic<bool> g_swapChainAllowTearing{false};
 std::atomic<UINT> g_swapChainAddedFlags{0u};
 std::atomic<bool> g_loggedTearingPresent{false};
 std::atomic<bool> g_loggedTearingRetryFallback{false};
+std::atomic<bool> g_loggedDeviceRemoved{false};
 std::atomic<uint32_t> g_desiredWindowedWidth{0};
 std::atomic<uint32_t> g_desiredWindowedHeight{0};
 std::atomic<bool> g_pendingWindowApplyAfterFsExit{false};
@@ -277,6 +279,7 @@ std::atomic<bool>                   g_keyboardActiveInputDevice{false};
 SRWLOCK               g_wndProcLock = SRWLOCK_INIT;
 HWND                  g_subclassedHwnd = nullptr;
 WNDPROC               g_origGameWndProc = nullptr;
+bool                  g_subclassedUnicode = false;
 std::atomic<uint32_t> g_activeWndProcCalls{0};
 std::atomic<bool>     g_mouseInputSuppressed{false};
 std::atomic<bool>     g_pendingRegisterRawMouse{false};
@@ -658,6 +661,25 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         ~ScopedWndProcCall() noexcept { g_activeWndProcCalls.fetch_sub(1u, std::memory_order_release); }
     } callGuard;
 
+    auto getOrigProc = [&](bool& outUnicode) noexcept -> WNDPROC {
+        AcquireSRWLockShared(&g_wndProcLock);
+        WNDPROC proc = (g_subclassedHwnd == hwnd) ? g_origGameWndProc : nullptr;
+        outUnicode   = (g_subclassedHwnd == hwnd) ? g_subclassedUnicode : (IsWindowUnicode(hwnd) != FALSE);
+        ReleaseSRWLockShared(&g_wndProcLock);
+        return proc;
+    };
+
+    auto callOrigOrDef = [&](UINT m, WPARAM wp, LPARAM lp) -> LRESULT {
+        bool isUnicode = false;
+        WNDPROC origProc = getOrigProc(isUnicode);
+        if (origProc) {
+            return isUnicode ? CallWindowProcW(origProc, hwnd, m, wp, lp)
+                             : CallWindowProcA(origProc, hwnd, m, wp, lp);
+        }
+        return isUnicode ? DefWindowProcW(hwnd, m, wp, lp)
+                         : DefWindowProcA(hwnd, m, wp, lp);
+    };
+
     if (HandleNvidiaReflexWindowMessage(msg)) {
         return 0;
     }
@@ -733,7 +755,10 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                             }
                         }
                         if (suppressed) {
-                            return DefWindowProcW(hwnd, msg, wParam, lParam);
+                            bool isUnicode = false;
+                            (void)getOrigProc(isUnicode);
+                            return isUnicode ? DefWindowProcW(hwnd, msg, wParam, lParam)
+                                             : DefWindowProcA(hwnd, msg, wParam, lParam);
                         }
                     }
                 }
@@ -822,28 +847,33 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             break;
         case WM_NCDESTROY: {
             WNDPROC origProc = nullptr;
+            bool isUnicode = false;
             AcquireSRWLockExclusive(&g_wndProcLock);
             if (g_subclassedHwnd == hwnd) {
-                origProc          = g_origGameWndProc;
-                g_subclassedHwnd  = nullptr;
-                g_origGameWndProc = nullptr;
+                origProc            = g_origGameWndProc;
+                isUnicode           = g_subclassedUnicode;
+                g_subclassedHwnd    = nullptr;
+                g_origGameWndProc   = nullptr;
+                g_subclassedUnicode = false;
             }
             ReleaseSRWLockExclusive(&g_wndProcLock);
             if (origProc) {
-                SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origProc));
-                return CallWindowProcW(origProc, hwnd, msg, wParam, lParam);
+                if (isUnicode) {
+                    SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origProc));
+                    return CallWindowProcW(origProc, hwnd, msg, wParam, lParam);
+                }
+                SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origProc));
+                return CallWindowProcA(origProc, hwnd, msg, wParam, lParam);
             }
-            return DefWindowProcW(hwnd, msg, wParam, lParam);
+            return (IsWindowUnicode(hwnd) != FALSE)
+                       ? DefWindowProcW(hwnd, msg, wParam, lParam)
+                       : DefWindowProcA(hwnd, msg, wParam, lParam);
         }
         default:
             break;
     }
 
-    AcquireSRWLockShared(&g_wndProcLock);
-    WNDPROC origProc = (g_subclassedHwnd == hwnd) ? g_origGameWndProc : nullptr;
-    ReleaseSRWLockShared(&g_wndProcLock);
-    return origProc ? CallWindowProcW(origProc, hwnd, msg, wParam, lParam)
-                    : DefWindowProcW(hwnd, msg, wParam, lParam);
+    return callOrigOrDef(msg, wParam, lParam);
 }
 
 void EnsureGameWindowSubclassed(HWND hwnd) noexcept {
@@ -859,11 +889,18 @@ void EnsureGameWindowSubclassed(HWND hwnd) noexcept {
 
     AcquireSRWLockExclusive(&g_wndProcLock);
     if (g_subclassedHwnd == nullptr && IsWindow(hwnd)) {
-        const LONG_PTR prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&Hooked_GameWndProc));
+        const bool isUnicode = (IsWindowUnicode(hwnd) != FALSE);
+        const LONG_PTR prev = isUnicode
+                                  ? SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&Hooked_GameWndProc))
+                                  : SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&Hooked_GameWndProc));
         if (prev != 0 && prev != reinterpret_cast<LONG_PTR>(&Hooked_GameWndProc)) {
-            g_subclassedHwnd  = hwnd;
-            g_origGameWndProc = reinterpret_cast<WNDPROC>(prev);
-            ru::log::Info("Input: Subclassed game HWND 0x%p WndProc for Photo Mode raw mouse input.", static_cast<void*>(hwnd));
+            g_subclassedHwnd    = hwnd;
+            g_origGameWndProc   = reinterpret_cast<WNDPROC>(prev);
+            g_subclassedUnicode = isUnicode;
+            ru::log::Info(
+                "Input: Subclassed game HWND 0x%p WndProc (%s) for Photo Mode raw mouse input.",
+                static_cast<void*>(hwnd),
+                isUnicode ? "Unicode" : "ANSI");
         }
     }
     ReleaseSRWLockExclusive(&g_wndProcLock);
@@ -1147,17 +1184,18 @@ void ApplyBorderlessWindow(
 
     const LONG_PTR curStyle = GetWindowLongPtrW(hwnd, GWL_STYLE);
     LONG_PTR desiredStyle = curStyle;
-    // Strip only frame/border bits (preserve WS_SYSMENU / WS_MINIMIZEBOX / existing WS_VISIBLE state
-    // so Alt+Tab, taskbar minimize, and native Frostbite -Window.BordersEnable 0 stay no-ops).
+    // Strip frame/border bits while ensuring WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX so Windows 10/11
+    // Alt-Tab and taskbar restore work cleanly (native -Window.BordersEnable 0 omits WS_SYSMENU and
+    // WS_EX_APPWINDOW) with zero non-client border pixels (DirectFlip / Independent Flip preserved).
     desiredStyle &= ~static_cast<LONG_PTR>(WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX);
-    if ((desiredStyle & static_cast<LONG_PTR>(WS_POPUP)) == 0) {
-        desiredStyle |= static_cast<LONG_PTR>(WS_POPUP);
-    }
+    desiredStyle |= static_cast<LONG_PTR>(WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX);
 
     const LONG_PTR curExStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     LONG_PTR desiredExStyle = curExStyle;
     desiredExStyle &= ~static_cast<LONG_PTR>(
-        WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_TOPMOST);
+        WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE |
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
+    desiredExStyle |= static_cast<LONG_PTR>(WS_EX_APPWINDOW);
 
     RECT curRect{};
     const bool haveCurRect = (GetWindowRect(hwnd, &curRect) != FALSE);
@@ -1172,7 +1210,9 @@ void ApplyBorderlessWindow(
         return;
     }
 
+    const bool needClearTopmost = (curExStyle & static_cast<LONG_PTR>(WS_EX_TOPMOST)) != 0;
     const UINT swpFlags = (allowActivate ? 0u : static_cast<UINT>(SWP_NOACTIVATE)) |
+                          ((allowActivate || needClearTopmost) ? 0u : static_cast<UINT>(SWP_NOZORDER)) |
                           SWP_FRAMECHANGED | SWP_SHOWWINDOW;
     DispatchWindowStyleAndPos(
         hwnd,
@@ -1185,8 +1225,12 @@ void ApplyBorderlessWindow(
         targetH,
         swpFlags);
 
-    ru::log::Debug("Display: Applied borderless window rect (%ld,%ld %dx%d) for requested %dx%d.",
-                   monRect.left, monRect.top, targetW, targetH, width, height);
+    ru::log::Debug(
+        "Display: Applied borderless window rect (%ld,%ld %dx%d, style=0x%08lX->0x%08lX, ex=0x%08lX->0x%08lX) for requested %dx%d.",
+        monRect.left, monRect.top, targetW, targetH,
+        static_cast<unsigned long>(curStyle), static_cast<unsigned long>(desiredStyle),
+        static_cast<unsigned long>(curExStyle), static_cast<unsigned long>(desiredExStyle),
+        width, height);
 }
 
 void AdjustWindowRectForTargetMonitor(HWND hwnd, RECT& rect, DWORD style, DWORD exStyle) noexcept {
@@ -1768,7 +1812,21 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         hr = g_presentHook->stdcall<HRESULT>(pSwapChain, SyncInterval, Flags & ~DXGI_PRESENT_ALLOW_TEARING);
     }
     if ((Flags & DXGI_PRESENT_TEST) == 0u) {
-        SetAntiLag2PresentOccluded(hr == DXGI_STATUS_OCCLUDED);
+        const bool deviceLost =
+            (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET || hr == DXGI_ERROR_DEVICE_HUNG);
+        if (deviceLost && !g_loggedDeviceRemoved.exchange(true, std::memory_order_acq_rel)) {
+            HRESULT reason = S_OK;
+            ID3D11Device* dev = nullptr;
+            if (pSwapChain && SUCCEEDED(pSwapChain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&dev))) && dev) {
+                reason = dev->GetDeviceRemovedReason();
+                dev->Release();
+            }
+            ru::log::Error(
+                "Display: IDXGISwapChain::Present failed with 0x%08lX (DeviceRemovedReason=0x%08lX).",
+                static_cast<unsigned long>(hr),
+                static_cast<unsigned long>(reason));
+        }
+        SetAntiLag2PresentOccluded(hr == DXGI_STATUS_OCCLUDED || deviceLost);
     }
     if (markedReflexPresent) {
         NotifyNvidiaReflexPresentEnd();
@@ -2600,15 +2658,22 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
 
     HWND hwnd = nullptr;
     WNDPROC origProc = nullptr;
+    bool isUnicode = false;
     AcquireSRWLockShared(&g_wndProcLock);
-    hwnd     = g_subclassedHwnd;
-    origProc = g_origGameWndProc;
+    hwnd      = g_subclassedHwnd;
+    origProc  = g_origGameWndProc;
+    isUnicode = g_subclassedUnicode;
     ReleaseSRWLockShared(&g_wndProcLock);
 
     if (hwnd && origProc && IsWindow(hwnd)) {
-        const LONG_PTR cur = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+        const LONG_PTR cur = isUnicode ? GetWindowLongPtrW(hwnd, GWLP_WNDPROC)
+                                       : GetWindowLongPtrA(hwnd, GWLP_WNDPROC);
         if (cur == reinterpret_cast<LONG_PTR>(&Hooked_GameWndProc)) {
-            (void)SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origProc));
+            if (isUnicode) {
+                (void)SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origProc));
+            } else {
+                (void)SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origProc));
+            }
         }
     }
 
@@ -2616,11 +2681,13 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
 
     AcquireSRWLockExclusive(&g_wndProcLock);
     if (g_subclassedHwnd == hwnd && g_origGameWndProc == origProc) {
-        g_subclassedHwnd  = nullptr;
-        g_origGameWndProc = nullptr;
+        g_subclassedHwnd    = nullptr;
+        g_origGameWndProc   = nullptr;
+        g_subclassedUnicode = false;
     } else if (!hwnd || !IsWindow(hwnd)) {
-        g_subclassedHwnd  = nullptr;
-        g_origGameWndProc = nullptr;
+        g_subclassedHwnd    = nullptr;
+        g_origGameWndProc   = nullptr;
+        g_subclassedUnicode = false;
     }
     ReleaseSRWLockExclusive(&g_wndProcLock);
 }

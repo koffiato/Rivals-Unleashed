@@ -80,6 +80,9 @@ std::atomic<uint32_t> g_swapChainTransitionDepth{0u};
 bool g_appliedStateValid = false;
 bool g_appliedEnabled    = false;
 unsigned int g_appliedMaxFps = 0u;
+bool g_loggedUserStateValid = false;
+bool g_loggedUserEnabled    = false;
+unsigned int g_loggedUserMaxFps = 0u;
 
 ru::NoDestruct<SafetyHookInline> g_clientUpdateHook{};
 static_assert(std::is_trivially_destructible_v<decltype(g_clientUpdateHook)>);
@@ -146,18 +149,22 @@ void StepAntiLag2BeforeInput() noexcept {
         return;
     }
 
-    // Do not invoke AMD Anti-Lag 2's DX11 present-queue wait while unfocused, occluded, or
-    // mid-swapchain transition (GameTime::tick handles the 100ms background cap cleanly and
-    // skipping driver waits here avoids Alt-Tab / MPO / ResizeBuffers TDR hangs on RDNA 2).
-    if (g_presentOccluded.load(std::memory_order_acquire) ||
-        g_swapChainTransitionDepth.load(std::memory_order_acquire) != 0u ||
-        !IsProcessWindowActiveForeground()) {
+    // Do not call into amdxx64.dll concurrently with ResizeBuffers / SetFullscreenState.
+    if (g_swapChainTransitionDepth.load(std::memory_order_acquire) != 0u) {
         return;
     }
 
     const Config cfg = Config::Get();
-    const bool wantEnabled = cfg.antiLag2;
-    const unsigned int wantMaxFps = ResolveAntiLag2MaxFps(cfg);
+    const bool userWantsEnabled = cfg.antiLag2;
+    const unsigned int userMaxFps = ResolveAntiLag2MaxFps(cfg);
+    const bool occluded = g_presentOccluded.load(std::memory_order_acquire);
+    const bool foregroundActive = !occluded && IsProcessWindowActiveForeground();
+
+    // Explicitly transition amdxx64.dll to eMode = 2 (disabled) whenever unfocused or occluded
+    // instead of silently dropping UpdateAntiLagStateDx11(nullptr) calls while eMode = 1 stays
+    // armed inside amdxx64.dll's Present hook (prevents Alt-Tab / background 10 FPS desync TDRs).
+    const bool wantEnabled        = userWantsEnabled && foregroundActive;
+    const unsigned int wantMaxFps = wantEnabled ? userMaxFps : 0u;
 
     if (!g_appliedStateValid || g_appliedEnabled != wantEnabled || g_appliedMaxFps != wantMaxFps) {
         AntiLag2ApiDataV1 data{};
@@ -170,17 +177,32 @@ void StepAntiLag2BeforeInput() noexcept {
 
         const HRESULT stateHr = CallUpdateAntiLagStateSeh(api, &data);
         if (SUCCEEDED(stateHr)) {
-            g_appliedStateValid = true;
-            g_appliedEnabled    = wantEnabled;
-            g_appliedMaxFps     = wantMaxFps;
-            if (wantEnabled) {
-                if (wantMaxFps == 0u) {
-                    ru::log::Info("AntiLag2: enabled (maxFPS=Unlimited; Frostbite FPS cap bypassed).");
+            const bool prevAppliedEnabled = g_appliedEnabled;
+            const bool userConfigChanged =
+                !g_loggedUserStateValid ||
+                g_loggedUserEnabled != userWantsEnabled ||
+                g_loggedUserMaxFps != userMaxFps;
+            g_appliedStateValid    = true;
+            g_appliedEnabled       = wantEnabled;
+            g_appliedMaxFps        = wantMaxFps;
+            g_loggedUserStateValid = true;
+            g_loggedUserEnabled    = userWantsEnabled;
+            g_loggedUserMaxFps     = userMaxFps;
+
+            if (userConfigChanged) {
+                if (userWantsEnabled) {
+                    if (userMaxFps == 0u) {
+                        ru::log::Info("AntiLag2: enabled (maxFPS=Unlimited; Frostbite FPS cap bypassed).");
+                    } else {
+                        ru::log::Info("AntiLag2: enabled (maxFPS=%u; using Anti-Lag 2 frame limiter).", userMaxFps);
+                    }
                 } else {
-                    ru::log::Info("AntiLag2: enabled (maxFPS=%u; using Anti-Lag 2 frame limiter).", wantMaxFps);
+                    ru::log::Info("AntiLag2: disabled (restored Frostbite frame limiter).");
                 }
-            } else {
-                ru::log::Info("AntiLag2: disabled (restored Frostbite frame limiter).");
+            } else if (prevAppliedEnabled && !wantEnabled) {
+                ru::log::Debug("AntiLag2: disengaged (eMode=2) while window unfocused/occluded.");
+            } else if (!prevAppliedEnabled && wantEnabled) {
+                ru::log::Debug("AntiLag2: resumed (eMode=1, maxFPS=%u) on foreground return.", wantMaxFps);
             }
         } else {
             ru::log::Warn(
@@ -195,8 +217,10 @@ void StepAntiLag2BeforeInput() noexcept {
         }
     }
 
-    // Insert the driver-paced pre-input latency reduction sleep (no-op when eMode == 2).
-    (void)CallUpdateAntiLagStateSeh(api, nullptr);
+    // Insert the driver-paced pre-input latency reduction sleep only while actively enabled in foreground.
+    if (wantEnabled) {
+        (void)CallUpdateAntiLagStateSeh(api, nullptr);
+    }
 }
 
 void __fastcall Hooked_ClientUpdate(void* self, void* updateInfo) {
@@ -401,9 +425,12 @@ bool TryInitAntiLag2(IUnknown* pDevice) noexcept {
         return false;
     }
 
-    g_appliedStateValid = false;
-    g_appliedEnabled    = false;
-    g_appliedMaxFps     = 0u;
+    g_appliedStateValid    = false;
+    g_appliedEnabled       = false;
+    g_appliedMaxFps        = 0u;
+    g_loggedUserStateValid = false;
+    g_loggedUserEnabled    = false;
+    g_loggedUserMaxFps     = 0u;
     g_api.store(api, std::memory_order_release);
     g_available.store(true, std::memory_order_release);
     g_initAttempted.store(true, std::memory_order_release);
@@ -456,9 +483,12 @@ void ShutdownAntiLag2(bool inDllMain) noexcept {
 
     AcquireSRWLockExclusive(&g_initLock);
     IAmdDxExtAntiLagApi* api = g_api.exchange(nullptr, std::memory_order_acq_rel);
-    g_appliedStateValid = false;
-    g_appliedEnabled    = false;
-    g_appliedMaxFps     = 0u;
+    g_appliedStateValid    = false;
+    g_appliedEnabled       = false;
+    g_appliedMaxFps        = 0u;
+    g_loggedUserStateValid = false;
+    g_loggedUserEnabled    = false;
+    g_loggedUserMaxFps     = 0u;
     g_initAttempted.store(false, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_initLock);
 
