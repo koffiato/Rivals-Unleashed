@@ -93,6 +93,20 @@ constexpr uintptr_t kAddrProfileOptionsMgrPtr    = 0x141D043A8ULL; // ProfileOpt
 constexpr uintptr_t kAddrProfileOptionGetFloat   = 0x1402A15B0ULL; // ProfileOptionsCategory::getFloat
 constexpr uintptr_t kAddrProfileOptionGetFloatEnd = 0x1402A166CULL;
 
+// fb::PadRumble::addRumble (.pdata 0x14033A9B0..0x14033A9F4):
+// At 0x14033A9D5 xmm0 is zeroed (`xorps xmm0, xmm0`) and untouched until 0x14033A9EC loads
+// 0.1f (`[0x1413CDC98]`), clamping BOTH low and high motor intensities to [0.1f, 1.0f] even on
+// single-motor (0.0f) rumble events. NOPing 0x14033A9EC lowers the clamp floor to 0.0f.
+constexpr uintptr_t kAddrPadRumbleAddStart        = 0x14033A9B0ULL;
+constexpr uintptr_t kAddrPadRumbleAddEnd          = 0x14033A9F4ULL;
+constexpr uintptr_t kAddrPadRumbleFloorLoad       = 0x14033A9ECULL;
+constexpr uint8_t   kSigPadRumbleFloorLoad[8]     = {
+    0xF3, 0x0F, 0x10, 0x05, 0xA4, 0x32, 0x09, 0x01, // movss xmm0, dword ptr [0x1413CDC98] (0.1f)
+};
+constexpr uint8_t   kNopPadRumbleFloorLoad[8]     = {
+    0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, // 8-byte NOP (preserves xmm0 == 0.0f)
+};
+
 // Expected unpacked prologues for safety verification prior to hooking.
 constexpr uint8_t kSigXInputPadUpdateRumble[7] = {
     0x44, 0x8B, 0x41, 0x0C, // mov r8d, dword ptr [rcx + 0x0C]
@@ -152,6 +166,7 @@ std::atomic<bool> g_enabled{true};
 std::atomic<bool> g_wgiReady{false};
 std::atomic<bool> g_gamepadsDirty{true};
 std::atomic<bool> g_iatPatched{false};
+std::atomic<bool> g_padRumbleFloorPatched{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
 std::atomic<bool> g_slot0Connected{false};
 std::atomic<ULONGLONG> g_slot0LastSeenMs{0};
@@ -1430,6 +1445,20 @@ void InstallImpulseTriggerSupport(bool enableImpulseTriggers) {
     }
     tx.Commit();
 
+    if (VerifyPdataBounds(kAddrPadRumbleAddStart, kAddrPadRumbleAddEnd, false, "PadRumble::addRumble") &&
+        ru::mem::PatchBytesVerified(
+            kAddrPadRumbleFloorLoad,
+            kSigPadRumbleFloorLoad,
+            kNopPadRumbleFloorLoad,
+            sizeof(kSigPadRumbleFloorLoad),
+            "PadRumble::addRumble(floor=0.0f)")) {
+        g_padRumbleFloorPatched.store(true, std::memory_order_release);
+        ru::log::Info("ImpulseTriggers: patched PadRumble::addRumble at 0x%llX to remove 10%% cross-motor floor.",
+                      static_cast<unsigned long long>(kAddrPadRumbleFloorLoad));
+    } else {
+        ru::log::Warn("ImpulseTriggers: skipped PadRumble::addRumble floor patch due to .pdata/signature mismatch.");
+    }
+
     if (!enableImpulseTriggers) {
         ru::log::Info("ImpulseTriggers: hooks armed in standby (EnableImpulseTriggers=false; ready for live toggle).");
         return;
@@ -1488,7 +1517,15 @@ void ShutdownImpulseTriggerSupport(bool inDllMain) {
         return;
     }
 
-    // 1. Restore NFS14.exe's XInputSetState IAT slot (0x1413AB148) and disable SafetyHooks first.
+    // 1. Restore NFS14.exe's XInputSetState IAT slot (0x1413AB148), PadRumble floor, and disable SafetyHooks first.
+    if (g_padRumbleFloorPatched.exchange(false, std::memory_order_acq_rel)) {
+        (void)ru::mem::PatchBytesVerified(
+            kAddrPadRumbleFloorLoad,
+            kNopPadRumbleFloorLoad,
+            kSigPadRumbleFloorLoad,
+            sizeof(kSigPadRumbleFloorLoad),
+            "PadRumble::addRumble(restoreFloor=0.1f)");
+    }
     if (g_iatPatched.exchange(false, std::memory_order_acq_rel)) {
         if (const auto origSetState = g_origXInputSetState.load(std::memory_order_acquire)) {
             (void)ru::mem::PatchVtableSlot(
