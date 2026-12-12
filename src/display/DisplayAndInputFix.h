@@ -17,7 +17,7 @@ struct RawMouseState {
     bool     hasRawInput    = false;
 };
 
-// Callback invoked right after DirectInput8 reads the live 256-byte keyboard array
+// Callback invoked right after Win32RawKeyboard::update latches the 256-byte keyboard array
 // (DIK_* scancodes, bit 0x80 = pressed).
 // Return true to zero the entire 256-byte state and buffered events returned to NFS14.exe;
 // return false after optionally clearing specific keys in mutableGameKeys.
@@ -26,7 +26,6 @@ using KeyboardFilterCallback = bool (*)(const uint8_t rawKeys[256], uint8_t muta
 void ApplyEarlyDpiFix();
 void InstallDisplayAndInputHooks();
 void ShutdownDisplayAndInputHooks(bool inDllMain = false) noexcept;
-void WrapDirectInput8Interface(const IID& riid, void** ppvOut);
 void ApplyWindowAndVSyncConfig(uint32_t targetWidth = 0, uint32_t targetHeight = 0);
 
 // Photo Mode keyboard & mouse input routing API

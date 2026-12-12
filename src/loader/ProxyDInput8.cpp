@@ -5,7 +5,6 @@
 #include "core/EngineSettings.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
-#include "display/DisplayAndInputFix.h"
 
 #include <windows.h>
 #include <unknwn.h>
@@ -77,12 +76,7 @@ HRESULT WINAPI Proxy_DirectInput8Create(
         return E_FAIL;
     }
 
-    const HRESULT hr = g_pDirectInput8Create(hinst, dwVersion, riidltf, ppvOut, punkOuter);
-    if (SUCCEEDED(hr) && punkOuter == nullptr && ppvOut && *ppvOut &&
-        ru::loader::IsRivalsActiveForProcess()) {
-        ru::display::WrapDirectInput8Interface(riidltf, ppvOut);
-    }
-    return hr;
+    return g_pDirectInput8Create(hinst, dwVersion, riidltf, ppvOut, punkOuter);
 }
 
 HRESULT WINAPI Proxy_DllCanUnloadNow() {
