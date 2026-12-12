@@ -111,6 +111,16 @@ constexpr uint8_t kBytesGameTimeMode4NonSimCalc[11]    = {
     0xF2, 0x0F, 0x5E, 0xC8, // divsd    xmm1, xmm0
 };
 
+// Verified NFS14.exe v1.4.0.0 x64 fb::isWindowVisible (.pdata 0x1403B66F0..0x1403B672A).
+// Sole caller is GameTime::tick @ 0x1403B7390. Stock code only checks !IsIconic && IsWindowVisible,
+// which stays true in unfocused Borderless/Windowed windows and prevents MaxInactiveVariableFps (10 FPS / 100ms).
+constexpr uintptr_t kAddrGameTimeIsWindowVisible       = 0x1403B66F0ULL;
+constexpr uintptr_t kAddrGameTimeIsWindowVisibleEnd    = 0x1403B672AULL;
+constexpr uint8_t kSigGameTimeIsWindowVisible[16]      = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x33, 0xC9,
+    0xE8, 0x83, 0x48, 0xDB, 0xFF, 0x48, 0x8B, 0xC8,
+};
+
 // NFS14.exe section bounds for overflow-safe reflection validation:
 constexpr uintptr_t kExeScanStart  = 0x140000000ULL;
 constexpr uintptr_t kExeScanEnd    = 0x1420BD000ULL;
@@ -212,6 +222,7 @@ ru::NoDestruct<SafetyHookInline> g_luaOptionSetFlushHook{};
 ru::NoDestruct<SafetyHookInline> g_settingsManagerApplyHook{};
 ru::NoDestruct<SafetyHookInline> g_consoleFlushCommandsHook{};
 ru::NoDestruct<SafetyHookMid>    g_gameTimeMode4ClampHook{};
+ru::NoDestruct<SafetyHookInline> g_gameTimeWindowVisibleHook{};
 std::atomic<uint32_t>            g_activeEngineSettingsCalls{0};
 
 ru::NoDestruct<std::vector<std::string>> g_persistedArgStrings{};
@@ -2210,6 +2221,31 @@ void MidHook_GameTimeMode4Clamp(SafetyHookContext& ctx) {
     ctx.xmm7.f64[0] = 0.0;
 }
 
+bool __fastcall Hooked_GameTimeIsWindowVisible() {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEngineSettingsCalls);
+    const bool visible = (*g_gameTimeWindowVisibleHook)
+                             ? g_gameTimeWindowVisibleHook->call<bool>()
+                             : true;
+    if (!visible) {
+        return false;
+    }
+
+    const HWND hwnd = ResolveKnownGameHwnd(nullptr);
+    if (!hwnd) {
+        return true;
+    }
+    const HWND fg = GetForegroundWindow();
+    if (!fg) {
+        return false;
+    }
+    if (fg == hwnd) {
+        return true;
+    }
+    DWORD fgPid = 0u;
+    GetWindowThreadProcessId(fg, &fgPid);
+    return (fgPid == GetCurrentProcessId());
+}
+
 void InstallLuaOptionSetFlushHooks() {
     if (!mem::IsMainExecutableRivalsX64()) {
         return;
@@ -2305,8 +2341,16 @@ void InstallLuaOptionSetFlushHooks() {
         }
     }
 
+    const bool okBgThrottle = tryHookChecked(
+        kAddrGameTimeIsWindowVisible,
+        kAddrGameTimeIsWindowVisibleEnd,
+        kSigGameTimeIsWindowVisible,
+        reinterpret_cast<void*>(&Hooked_GameTimeIsWindowVisible),
+        g_gameTimeWindowVisibleHook,
+        "fb::isWindowVisible (GameTime background 100ms cap)");
+
     log::Info(
-        "SettingsSync: armed flush & pacing hooks (LuaFlush=%d @ 0x%llX, SettingsApply=%d @ 0x%llX, ConsoleFlush=%d @ 0x%llX, Mode4ClampBypass=%d @ 0x%llX).",
+        "SettingsSync: armed flush & pacing hooks (LuaFlush=%d @ 0x%llX, SettingsApply=%d @ 0x%llX, ConsoleFlush=%d @ 0x%llX, Mode4ClampBypass=%d @ 0x%llX, BgThrottle=%d @ 0x%llX).",
         okLuaFlush ? 1 : 0,
         static_cast<unsigned long long>(kAddrLuaOptionSetFlush),
         okSmApply ? 1 : 0,
@@ -2314,7 +2358,9 @@ void InstallLuaOptionSetFlushHooks() {
         okConsoleFlush ? 1 : 0,
         static_cast<unsigned long long>(kAddrConsoleFlushCommands),
         okMode4Clamp ? 1 : 0,
-        static_cast<unsigned long long>(kAddrGameTimeMode4NonSimCalc));
+        static_cast<unsigned long long>(kAddrGameTimeMode4NonSimCalc),
+        okBgThrottle ? 1 : 0,
+        static_cast<unsigned long long>(kAddrGameTimeIsWindowVisible));
 }
 
 } // namespace
@@ -2542,6 +2588,9 @@ void ShutdownEngineSettings(bool inDllMain) {
     if (*g_gameTimeMode4ClampHook) {
         g_gameTimeMode4ClampHook->disable();
     }
+    if (*g_gameTimeWindowVisibleHook) {
+        g_gameTimeWindowVisibleHook->disable();
+    }
 
     if (ru::hooks::DrainActiveCalls(g_activeEngineSettingsCalls, 200)) {
         g_executionContextHook->reset();
@@ -2549,6 +2598,7 @@ void ShutdownEngineSettings(bool inDllMain) {
         g_settingsManagerApplyHook->reset();
         g_consoleFlushCommandsHook->reset();
         g_gameTimeMode4ClampHook->reset();
+        g_gameTimeWindowVisibleHook->reset();
     }
 
     g_tempResolutionScaleOverride.store(0.0f, std::memory_order_release);
