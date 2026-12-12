@@ -71,12 +71,17 @@ constexpr uintptr_t kVtableSinglePlayerState  = 0x1415CCF08ULL;
 constexpr size_t    kOffStateName             = 0x98ULL;        // State::m_name (const char*)
 constexpr size_t    kOffSMMode                = 0x418ULL;       // int32 (diagnostic only; remains 0 in offline SP)
 
-// Driving Pause Menu singleton (ClientUIMenuRootWidgetEntity)
+// Driving Pause Menu singleton (ClientUIMenuRootWidgetEntity) & UISystem screen list
 constexpr uintptr_t kGlobalMenuRootWidgetPtr  = 0x141D9ECF0ULL; // set in ctor 0x1409E54B4, cleared in deinit 0x1409EC871
 constexpr uintptr_t kVtableMenuRootWidget     = 0x1415BE8A0ULL; // ClientUIMenuRootWidgetEntity vtable
 constexpr size_t    kOffEntityBus             = 0x20ULL;        // Entity::m_entityBus
 constexpr size_t    kOffEntityData            = 0x28ULL;        // Entity::m_data
 constexpr size_t    kOffMenuRootIsInGarage    = 0xC0ULL;        // UIMenuRootWidgetEntityData::IsInGarage (bool)
+constexpr uintptr_t kGlobalUiSystemPtr        = 0x141D09F10ULL; // UISystem* (verified via 0x140353CA0)
+constexpr size_t    kOffUiSysScreensBegin     = 0x398ULL;       // active ClientUIScreenRenderEntity* vector begin
+constexpr size_t    kOffUiSysScreensEnd       = 0x3A0ULL;       // active ClientUIScreenRenderEntity* vector end
+constexpr size_t    kOffScreenRenderScreenPtr = 0x40ULL;        // ClientUIScreenRenderEntity::m_screen (UICppScreen*)
+constexpr size_t    kOffScreenRenderEnabled   = 0x48ULL;        // ClientUIScreenRenderEntity::m_enabled (uint8)
 
 // MixManager & AudioCore voice pause subsystem
 constexpr uintptr_t kGlobalSoundSystemPtr          = 0x141DF2BA8ULL; // SoundSystem*
@@ -426,6 +431,7 @@ constexpr const char* kAllowedUiBusPrefixes[] = {
     "UI/Bootflow/",
     "UI/SignInFlow/",
     "UI/Common/",
+    "UI/Flow/LetterBox",
 };
 
 // Function pointer typedefs
@@ -626,9 +632,11 @@ size_t    g_audioPausedExcludedCount = 0;
 AudioCoreCallbackNode  g_nonPau0CbNode{};
 std::atomic<uintptr_t> g_registeredAudioCoreSys{0};
 
-// One-shot diagnostic tracking for blocked Driving Pause Menu opens (main thread only)
+// One-shot diagnostic tracking for blocked Driving Pause Menu opens & screen-fade defer (main thread only)
 uintptr_t      g_lastLoggedBlockedMenuRoot = 0;
 GateFailReason g_lastLoggedBlockedReason   = GateFailReason::Eligible;
+ULONGLONG      g_fadePauseDeferStartTick   = 0ULL;
+bool           g_loggedFadePauseDefer      = false;
 
 // Lock-free reentrancy guard (avoids static thread_local / .tls$ emission) & reusable pump scratch buffers
 std::atomic<DWORD>      g_activePumpTid{0};
@@ -2839,6 +2847,57 @@ double __fastcall Hooked_GetSessionClockTime(void* clockPtr) {
     return GetSessionClockTimeLockedSeh(clockPtr, key);
 }
 
+bool IsScreenFadeWidgetActiveSeh() noexcept {
+    __try {
+        const uintptr_t uiSys = *reinterpret_cast<const uintptr_t*>(kGlobalUiSystemPtr);
+        if (!ru::seh::IsPlausibleUserPtr(uiSys)) {
+            return false;
+        }
+        const uintptr_t begin = *reinterpret_cast<const uintptr_t*>(uiSys + kOffUiSysScreensBegin);
+        const uintptr_t end   = *reinterpret_cast<const uintptr_t*>(uiSys + kOffUiSysScreensEnd);
+        if (end <= begin || ((end - begin) & 7ULL) != 0ULL) {
+            return false;
+        }
+        const size_t count = (end - begin) / sizeof(uintptr_t);
+        if (count == 0u || count > 64u || !ru::seh::IsPlausibleUserPtr(begin)) {
+            return false;
+        }
+        const auto* screens = reinterpret_cast<const uintptr_t*>(begin);
+        for (size_t i = 0; i < count; ++i) {
+            const uintptr_t sre = screens[i];
+            if (!ru::seh::IsPlausibleUserPtr(sre)) {
+                continue;
+            }
+            if (*reinterpret_cast<const uint8_t*>(sre + kOffScreenRenderEnabled) == 0u) {
+                continue;
+            }
+            if (*reinterpret_cast<const uintptr_t*>(sre + kOffScreenRenderScreenPtr) == 0ULL) {
+                continue;
+            }
+            const uintptr_t data = *reinterpret_cast<const uintptr_t*>(sre + kOffEntityData);
+            if (!ru::seh::IsPlausibleUserPtr(data)) {
+                continue;
+            }
+            const uintptr_t bp = *reinterpret_cast<const uintptr_t*>(data + kOffRefObjBlueprint);
+            if (!ru::seh::IsPlausibleUserPtr(bp)) {
+                continue;
+            }
+            const uintptr_t bpVt = *reinterpret_cast<const uintptr_t*>(bp);
+            if (bpVt < kBlueprintVtableMin || bpVt >= kBlueprintVtableMax) {
+                continue;
+            }
+            const char* assetName = *reinterpret_cast<const char* const*>(bp + kOffAssetName);
+            if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(assetName)) &&
+                AsciiEqualsIgnoreCase(assetName, "UI/Flow/FadeWidget")) {
+                return true;
+            }
+        }
+        return false;
+    } __except (ru::seh::RecordFaultFilter(g_engineStateFault, GetExceptionCode())) {
+        return false;
+    }
+}
+
 void EngagePause(void* mainPtr, const PauseGateSnapshot& snap) noexcept {
     OnSessionClockPaused();
     size_t audioExcludedCount = 0;
@@ -2894,9 +2953,40 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
         g_lastLoggedBlockedReason   = GateFailReason::Eligible;
     }
 
+    if (!wantPause) {
+        g_fadePauseDeferStartTick = 0ULL;
+        g_loggedFadePauseDefer    = false;
+    }
+
     if (wantPause && !isPausedByUs) {
-        RestoreSavedTimeScaleIfActive();
-        EngagePause(mainPtr, snap);
+        // If UI/Flow/FadeWidget (e.g. crash reset black screen in UI/Flow/Logic/FadePrefab) is
+        // actively enabled on top of the pause menu, defer Main::setPaused(true) briefly so the
+        // reset delay and 200 ms fade-from-black finish cleanly instead of freezing solid black.
+        bool deferForScreenFade = false;
+        if (IsScreenFadeWidgetActiveSeh()) {
+            const ULONGLONG nowTick = GetTickCount64();
+            if (g_fadePauseDeferStartTick == 0ULL) {
+                g_fadePauseDeferStartTick = nowTick;
+            }
+            constexpr ULONGLONG kMaxFadePauseDeferMs = 2000ULL;
+            if ((nowTick - g_fadePauseDeferStartTick) < kMaxFadePauseDeferMs) {
+                deferForScreenFade = true;
+                if (!g_loggedFadePauseDefer) {
+                    g_loggedFadePauseDefer = true;
+                    log::Debug("SinglePlayerPauseFix: Deferring simulation pause while UI/Flow/FadeWidget is active.");
+                }
+            } else {
+                log::Debug("SinglePlayerPauseFix: Screen fade defer cap (%llums) reached; engaging pause.",
+                           static_cast<unsigned long long>(nowTick - g_fadePauseDeferStartTick));
+            }
+        }
+
+        if (!deferForScreenFade) {
+            g_fadePauseDeferStartTick = 0ULL;
+            g_loggedFadePauseDefer    = false;
+            RestoreSavedTimeScaleIfActive();
+            EngagePause(mainPtr, snap);
+        }
     } else if (!wantPause && isPausedByUs) {
         DisengagePause(mainPtr, gate);
         if (snap.drivingMenuOpen) {
@@ -3118,6 +3208,8 @@ void ShutdownSinglePlayerPauseFix() {
     g_photoModeTimeScaleActive.store(false, std::memory_order_release);
     g_photoModeTimeScale.store(1.0f, std::memory_order_release);
     g_soloSpSessionActive.store(false, std::memory_order_release);
+    g_fadePauseDeferStartTick = 0ULL;
+    g_loggedFadePauseDefer    = false;
 
     if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
         return;
@@ -3196,6 +3288,10 @@ void SetPhotoModeTimeScale(float scale) noexcept {
     const float clamped = fb::clamp(scale, 0.05f, 1.0f);
     g_photoModeTimeScale.store(clamped, std::memory_order_release);
     g_photoModeTimeScaleActive.store(true, std::memory_order_release);
+}
+
+bool IsScreenFadeActive() noexcept {
+    return IsScreenFadeWidgetActiveSeh();
 }
 
 } // namespace ru::gameplay

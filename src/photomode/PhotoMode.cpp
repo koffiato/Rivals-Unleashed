@@ -709,7 +709,8 @@ bool CanEnterPhotoMode() noexcept {
         snap.inGarage || snap.drivingMenuOpen ||
         snap.enterWorldIntroActive || snap.cinematicLetterBoxActive ||
         !snap.allDriveDrivingOk || !IsPhotoModeUiReady() ||
-        ru::interp::IsActiveCameraTimelineCutscene() || IsModalPopupActiveSeh()) {
+        ru::interp::IsActiveCameraTimelineCutscene() || IsModalPopupActiveSeh() ||
+        ru::gameplay::IsScreenFadeActive()) {
         return false;
     }
     return true;

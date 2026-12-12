@@ -48,4 +48,8 @@ void SetPhotoModePauseRequested(bool paused) noexcept;
 // Passing <= 0.0f or >= 0.9999f restores normal time scale cleanly.
 void SetPhotoModeTimeScale(float scale) noexcept;
 
+// Returns true while Frostbite's fullscreen UI/Flow/FadeWidget screen (used by crash resets
+// and transitions) is actively enabled in UISystem.
+bool IsScreenFadeActive() noexcept;
+
 } // namespace ru::gameplay
