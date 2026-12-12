@@ -1460,7 +1460,7 @@ struct CameraUpdateInfo
     float interpolationFactor;
     float filteredDeltaTime;
     Realm realm;
-    bool isDebugUpdate;
+    bool isDebugUpdate; // +0x10: true for background/inactive cameras in ClientCameraView+0xE0, false for activeCameraPtr
 };
 
 class IPhysicsManager;

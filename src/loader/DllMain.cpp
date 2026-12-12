@@ -165,7 +165,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     {
         "CameraInterpolation",
         [](const Config&) { interp::ApplyCameraInterpolation(); },
-        nullptr,
+        []() { interp::ShutdownCameraInterpolation(); },
     },
     {
         "DriverAndAeroInterpolation",
