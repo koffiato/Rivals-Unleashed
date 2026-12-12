@@ -11,9 +11,10 @@ namespace ru::display {
 // replaced seamlessly game-wide.
 struct DiaphragmDofPhotoParams {
     bool  active        = false; // True when Photo Mode Bokeh (dofMode == 0) drives optics
+    bool  useAutoFocus  = false; // True in Photo Mode "Auto" (live GPU car-bounded AF; focusDistM = anchor fallback)
     float focalLengthMm = 35.0f; // 35mm full-frame equivalent focal length (14..200 mm)
     float fStop         = 5.6f;  // Physical aperture N (1.4..22.0)
-    float focusDistM    = 6.0f;  // Focus plane distance in meters (0.3..500 m)
+    float focusDistM    = 6.0f;  // Car anchor (in Auto/Car) or manual focus plane distance in meters (0.3..500 m)
     bool  captureBoost  = false; // True on Photo Mode PNG capture frames (6-ring 148-tap gather)
 };
 
@@ -33,5 +34,9 @@ void SetDiaphragmDofPhotoParams(const DiaphragmDofPhotoParams& params) noexcept;
 // Returns the latest stall-free GPU-sampled 3x3 median optical depth (in meters) at the
 // screen-center crosshair while Photo Mode DiaphragmDof is active, or <= 0.0f if unavailable.
 float GetCenterCrosshairDepthMeters() noexcept;
+
+// Returns the latest resolved focus plane distance (in meters) computed by DiaphragmDof
+// (e.g. live Photo Mode Auto AF surface distance), or <= 0.0f if unavailable.
+float GetActiveDofFocusMeters() noexcept;
 
 } // namespace ru::display
