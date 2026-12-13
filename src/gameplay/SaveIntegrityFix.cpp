@@ -403,24 +403,40 @@ bool EnsureParentDirectoryExistsW(const std::wstring& filePath) {
     return true;
 }
 
+constexpr const wchar_t* kBackupExt = L".backup";
+
+bool IsTransientReadError(DWORD err) noexcept {
+    return err == ERROR_SHARING_VIOLATION || err == ERROR_LOCK_VIOLATION;
+}
+
 bool ReadWholeWin32File(const std::wstring& path, std::vector<uint8_t>& outBytes, DWORD* outWin32Err = nullptr) {
     outBytes.clear();
     if (outWin32Err) {
         *outWin32Err = ERROR_SUCCESS;
     }
-    HANDLE hFile = CreateFileW(
-        path.c_str(),
-        GENERIC_READ,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-    if (hFile == INVALID_HANDLE_VALUE) {
-        if (outWin32Err) {
-            *outWin32Err = GetLastError();
+
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    DWORD lastErr = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        hFile = CreateFileW(
+            path.c_str(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+        if (hFile != INVALID_HANDLE_VALUE) {
+            break;
         }
-        return false;
+        lastErr = GetLastError();
+        if (!IsTransientReadError(lastErr) || attempt == 5) {
+            if (outWin32Err) {
+                *outWin32Err = lastErr;
+            }
+            return false;
+        }
+        Sleep(20u);
     }
 
     LARGE_INTEGER fileSize{};
@@ -537,7 +553,7 @@ bool MoveFileAtomicWithRetry(const std::wstring& srcPath, const std::wstring& ds
     return false;
 }
 
-// Atomically updates targetPath.bak from the existing live file only when the existing live file
+// Atomically updates targetPath.backup from the existing live file only when the existing live file
 // is intact (verified CRC32 when expectCrc32 is true, or non-empty when false).
 void BackupExistingValidFile(const std::wstring& targetPath, bool expectCrc32) {
     std::vector<uint8_t> existing;
@@ -549,13 +565,13 @@ void BackupExistingValidFile(const std::wstring& targetPath, bool expectCrc32) {
         return;
     }
     if (expectCrc32 && !VerifyCrc32Blob(existing.data(), existing.size())) {
-        log::Warn("SaveIntegrityFix: skipping .bak overwrite for '%s' because existing live file failed CRC32.",
+        log::Warn("SaveIntegrityFix: skipping .backup overwrite for '%s' because existing live file failed CRC32.",
                   mem::WideToUtf8(targetPath).c_str());
         return;
     }
 
-    const std::wstring bakPath    = targetPath + L".bak";
-    const std::wstring bakTmpPath = targetPath + L".bak.ru_tmp";
+    const std::wstring bakPath    = targetPath + kBackupExt;
+    const std::wstring bakTmpPath = targetPath + L".backup.ru_tmp";
     if (!WriteAndFlushTempFile(bakTmpPath, existing.data(), static_cast<uint32_t>(existing.size()))) {
         return;
     }
@@ -565,6 +581,41 @@ void BackupExistingValidFile(const std::wstring& targetPath, bool expectCrc32) {
                   mem::WideToUtf8(bakPath).c_str(),
                   GetLastError());
     }
+}
+
+bool TryReadVerifiedCrcBackup(const std::wstring& livePath, std::vector<uint8_t>& outBytes, std::wstring& outUsedPath, uint32_t& outCalcCrc) {
+    const std::wstring bakPath = livePath + kBackupExt;
+    std::vector<uint8_t> bakBytes;
+    DWORD bakErr = ERROR_SUCCESS;
+    if (!ReadWholeWin32File(bakPath, bakBytes, &bakErr) || bakBytes.size() < 4u) {
+        return false;
+    }
+    uint32_t bakStored = 0u;
+    uint32_t bakCalc   = 0u;
+    if (VerifyCrc32Blob(bakBytes.data(), bakBytes.size(), &bakStored, &bakCalc)) {
+        outBytes    = std::move(bakBytes);
+        outUsedPath = bakPath;
+        outCalcCrc  = bakCalc;
+        return true;
+    }
+    log::Warn(
+        "SaveIntegrityFix: backup '%s' also failed CRC32 (size=%zu, stored=0x%08X, calc=0x%08X).",
+        mem::WideToUtf8(bakPath).c_str(),
+        bakBytes.size(),
+        bakStored,
+        bakCalc);
+    return false;
+}
+
+bool TryReadNonEmptyBackup(const std::wstring& livePath, std::vector<uint8_t>& outBytes, std::wstring& outUsedPath) {
+    const std::wstring bakPath = livePath + kBackupExt;
+    std::vector<uint8_t> bakBytes;
+    if (ReadWholeWin32File(bakPath, bakBytes) && !bakBytes.empty()) {
+        outBytes    = std::move(bakBytes);
+        outUsedPath = bakPath;
+        return true;
+    }
+    return false;
 }
 
 bool CommitStagedFile(const std::wstring& tmpPath, const std::wstring& targetPath, bool expectCrc32) {
@@ -601,8 +652,11 @@ enum class CrcLoadStatus {
     CorruptOrError,
 };
 
-// Reads a CRC32-protected save file (or recovers from .bak if missing/truncated/CRC-mismatched)
-// into a Frostbite MemoryArena (0x141C833B0) buffer with 16-byte alignment.
+// Reads a CRC32-protected save file (or recovers from .backup ONLY when the live file
+// is genuinely missing or was successfully read and failed truncation/CRC32 validation) into a
+// Frostbite MemoryArena (0x141C833B0) buffer with 16-byte alignment.
+// Transient/OS read errors on an existing live file (sharing violation, access denied, cloud
+// hydration failure, I/O error) are never treated as corruption and never overwrite the live file.
 CrcLoadStatus ReadVerifiedCrcFileToArena(
     const std::wstring& livePath,
     void** outArenaPtr,
@@ -615,6 +669,14 @@ CrcLoadStatus ReadVerifiedCrcFileToArena(
     const bool liveReadOk = ReadWholeWin32File(livePath, bytes, &liveErr);
     const bool liveMissing = (!liveReadOk && (liveErr == ERROR_FILE_NOT_FOUND || liveErr == ERROR_PATH_NOT_FOUND));
 
+    if (!liveReadOk && !liveMissing) {
+        log::Error(
+            "SaveIntegrityFix: failed to read existing live save '%s' (err=%lu); refusing to overwrite with backup.",
+            mem::WideToUtf8(livePath).c_str(),
+            liveErr);
+        return CrcLoadStatus::CorruptOrError;
+    }
+
     bool liveValid = false;
     if (liveReadOk && bytes.size() >= 4u) {
         uint32_t storedCrc = 0u;
@@ -622,7 +684,7 @@ CrcLoadStatus ReadVerifiedCrcFileToArena(
         liveValid = VerifyCrc32Blob(bytes.data(), bytes.size(), &storedCrc, &calcCrc);
         if (!liveValid) {
             log::Warn(
-                "SaveIntegrityFix: CRC32 mismatch in '%s' (size=%zu, stored=0x%08X, calc=0x%08X); checking .bak.",
+                "SaveIntegrityFix: CRC32 mismatch in '%s' (size=%zu, stored=0x%08X, calc=0x%08X); checking backup.",
                 mem::WideToUtf8(livePath).c_str(),
                 bytes.size(),
                 storedCrc,
@@ -630,45 +692,30 @@ CrcLoadStatus ReadVerifiedCrcFileToArena(
         }
     } else if (liveReadOk) {
         log::Warn(
-            "SaveIntegrityFix: truncated save file '%s' (size=%zu < 4 bytes); rejecting to prevent underflow crash and checking .bak.",
+            "SaveIntegrityFix: truncated save file '%s' (size=%zu < 4 bytes); rejecting to prevent underflow crash and checking backup.",
             mem::WideToUtf8(livePath).c_str(),
             bytes.size());
-    } else if (!liveMissing) {
-        log::Warn(
-            "SaveIntegrityFix: failed to read '%s' (err=%lu); checking .bak.",
-            mem::WideToUtf8(livePath).c_str(),
-            liveErr);
     }
 
     if (!liveValid) {
-        const std::wstring bakPath = livePath + L".bak";
         std::vector<uint8_t> bakBytes;
-        DWORD bakErr = ERROR_SUCCESS;
-        if (ReadWholeWin32File(bakPath, bakBytes, &bakErr) && bakBytes.size() >= 4u) {
-            uint32_t bakStored = 0u;
-            uint32_t bakCalc   = 0u;
-            if (VerifyCrc32Blob(bakBytes.data(), bakBytes.size(), &bakStored, &bakCalc)) {
-                log::Warn(
-                    "SaveIntegrityFix: recovered '%s' from verified .bak backup (%zu bytes, crc=0x%08X).",
-                    mem::WideToUtf8(livePath).c_str(),
-                    bakBytes.size(),
-                    bakCalc);
-                bytes = std::move(bakBytes);
-                liveValid = true;
-                // Restore verified backup back to the live path atomically (best-effort).
-                const std::wstring restoreTmp = livePath + L".ru_restore";
-                if (WriteAndFlushTempFile(restoreTmp, bytes.data(), static_cast<uint32_t>(bytes.size()))) {
-                    if (!MoveFileAtomicWithRetry(restoreTmp, livePath)) {
-                        DeleteFileW(restoreTmp.c_str());
-                    }
+        std::wstring usedBakPath;
+        uint32_t bakCalc = 0u;
+        if (TryReadVerifiedCrcBackup(livePath, bakBytes, usedBakPath, bakCalc)) {
+            log::Warn(
+                "SaveIntegrityFix: recovered '%s' from verified backup '%s' (%zu bytes, crc=0x%08X).",
+                mem::WideToUtf8(livePath).c_str(),
+                mem::WideToUtf8(usedBakPath).c_str(),
+                bakBytes.size(),
+                bakCalc);
+            bytes = std::move(bakBytes);
+            liveValid = true;
+            // Restore verified backup back to the live path atomically (best-effort).
+            const std::wstring restoreTmp = livePath + L".ru_restore";
+            if (WriteAndFlushTempFile(restoreTmp, bytes.data(), static_cast<uint32_t>(bytes.size()))) {
+                if (!MoveFileAtomicWithRetry(restoreTmp, livePath)) {
+                    DeleteFileW(restoreTmp.c_str());
                 }
-            } else {
-                log::Warn(
-                    "SaveIntegrityFix: backup '%s' also failed CRC32 (size=%zu, stored=0x%08X, calc=0x%08X).",
-                    mem::WideToUtf8(bakPath).c_str(),
-                    bakBytes.size(),
-                    bakStored,
-                    bakCalc);
             }
         }
     }
@@ -695,11 +742,9 @@ bool HasValidCrcFileOrBackup(const std::wstring& livePath) {
     if (ReadWholeWin32File(livePath, bytes) && bytes.size() >= 4u && VerifyCrc32Blob(bytes.data(), bytes.size())) {
         return true;
     }
-    const std::wstring bakPath = livePath + L".bak";
-    if (ReadWholeWin32File(bakPath, bytes) && bytes.size() >= 4u && VerifyCrc32Blob(bytes.data(), bytes.size())) {
-        return true;
-    }
-    return false;
+    std::wstring usedBakPath;
+    uint32_t bakCalc = 0u;
+    return TryReadVerifiedCrcBackup(livePath, bytes, usedBakPath, bakCalc);
 }
 
 void WaitForActiveSaveThread(void* memCardMgr) noexcept {
@@ -1020,14 +1065,14 @@ bool __fastcall Hooked_ReadHeaderAndBody(
     ScopedIoWriteLock ioLock;
 
     // Header is optional (SAVEDATA_GAME has no _header file), but if present it MUST be >=4 bytes
-    // and pass CRC32 (or recover from .bak).
+    // and pass CRC32 (or recover from .backup).
     const CrcLoadStatus hdrStatus = ReadVerifiedCrcFileToArena(headerPath, outHeaderPtr, outHeaderSize);
     if (hdrStatus == CrcLoadStatus::CorruptOrError) {
         log::Error("SaveIntegrityFix: rejecting load for '%s' due to unrecoverable _header corruption.", slotName);
         return false;
     }
 
-    // Body is required, MUST be >=4 bytes and pass CRC32 (or recover from .bak).
+    // Body is required, MUST be >=4 bytes and pass CRC32 (or recover from .backup).
     const CrcLoadStatus bodyStatus = ReadVerifiedCrcFileToArena(bodyPath, outBodyPtr, outBodySize);
     if (bodyStatus != CrcLoadStatus::Ok) {
         if (*outHeaderPtr) {
@@ -1041,18 +1086,28 @@ bool __fastcall Hooked_ReadHeaderAndBody(
         return false;
     }
 
-    // Best-effort .bak recovery for optional _profile file before Win32MemoryCardManager::onMessage reads it.
+    // Best-effort backup recovery for optional _profile file before Win32MemoryCardManager::onMessage reads it.
+    // Only recover when _profile is genuinely missing or was read as 0 bytes; never overwrite on transient read errors.
     std::wstring profilePath;
     if (ResolveVfsToNativePath(vfsProfile, 5u, profilePath)) {
         std::vector<uint8_t> profLive;
-        if (!ReadWholeWin32File(profilePath, profLive) || profLive.empty()) {
+        DWORD profErr = ERROR_SUCCESS;
+        const bool profReadOk  = ReadWholeWin32File(profilePath, profLive, &profErr);
+        const bool profMissing = (!profReadOk && (profErr == ERROR_FILE_NOT_FOUND || profErr == ERROR_PATH_NOT_FOUND));
+        if (!profReadOk && !profMissing) {
+            log::Warn("SaveIntegrityFix: failed to read existing '%s_profile' (err=%lu); leaving untouched.",
+                      slotName,
+                      profErr);
+        } else if (profMissing || profLive.empty()) {
             std::vector<uint8_t> profBak;
-            if (ReadWholeWin32File(profilePath + L".bak", profBak) && !profBak.empty()) {
+            std::wstring usedBakPath;
+            if (TryReadNonEmptyBackup(profilePath, profBak, usedBakPath)) {
                 const std::wstring restoreTmp = profilePath + L".ru_restore";
                 if (WriteAndFlushTempFile(restoreTmp, profBak.data(), static_cast<uint32_t>(profBak.size()))) {
                     if (MoveFileAtomicWithRetry(restoreTmp, profilePath)) {
-                        log::Warn("SaveIntegrityFix: recovered missing/empty '%s_profile' from .bak (%zu bytes).",
+                        log::Warn("SaveIntegrityFix: recovered missing/empty '%s_profile' from '%s' (%zu bytes).",
                                   slotName,
+                                  mem::WideToUtf8(usedBakPath).c_str(),
                                   profBak.size());
                     } else {
                         DeleteFileW(restoreTmp.c_str());
@@ -1077,7 +1132,7 @@ bool __fastcall Hooked_EntryExists(void* self, const char* slotName) {
         return true;
     }
 
-    // If live save was wiped/missing after a crash, report exists=true when a verified .bak can recover it.
+    // If live save was wiped/missing after a crash, report exists=true when a verified .backup can recover it.
     if (IsValidSlotName(slotName)) {
         char vfsBody[512]{};
         std::snprintf(vfsBody, sizeof(vfsBody), "/user/profile/settings/%s", slotName);
@@ -1282,7 +1337,7 @@ void InstallSaveIntegrityFix() {
     }
 
     tx.Commit();
-    log::Info("SaveIntegrityFix: armed atomic saves (.tmp/.bak), CRC32 load validation, concurrent save queue, and SaveThread sync hooks.");
+    log::Info("SaveIntegrityFix: armed atomic saves (.ru_tmp/.backup), CRC32 load validation, concurrent save queue, and SaveThread sync hooks.");
 }
 
 void ShutdownSaveIntegrityFix(bool /*inDllMain*/) {
