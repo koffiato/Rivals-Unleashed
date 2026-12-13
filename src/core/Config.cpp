@@ -197,6 +197,32 @@ bool TryParseReflexMode(std::string_view raw, ReflexMode& outMode) {
     return false;
 }
 
+bool TryParseTonemapper(std::string_view raw, TonemapperMode& outMode) {
+    const std::string tok = NormalizeToken(raw);
+    if (tok == "default" || tok == "vanilla" || tok == "frostbite" || tok == "filmicneutral" || tok == "off" || tok == "0") {
+        outMode = TonemapperMode::Default;
+        return true;
+    }
+    if (tok == "agx" || tok == "1") {
+        outMode = TonemapperMode::AgX;
+        return true;
+    }
+    if (tok == "gt7" || tok == "granturismo7" || tok == "granturismo" || tok == "2") {
+        outMode = TonemapperMode::GT7;
+        return true;
+    }
+    return false;
+}
+
+const char* FormatTonemapperValue(TonemapperMode mode) {
+    switch (mode) {
+    case TonemapperMode::AgX: return "AgX";
+    case TonemapperMode::GT7: return "GT7";
+    case TonemapperMode::Default:
+    default:                  return "Default";
+    }
+}
+
 int ParseMasterVolume(std::string_view raw, int fallback) {
     std::string v = Unquote(raw);
     if (!v.empty() && v.back() == '%') {
@@ -385,6 +411,11 @@ Config SanitizeConfig(Config cfg) noexcept {
     const int aa = static_cast<int>(cfg.antiAliasing);
     if (aa < static_cast<int>(AntiAliasingMode::None) || aa > static_cast<int>(AntiAliasingMode::SmaaT2x)) {
         cfg.antiAliasing = AntiAliasingMode::SMAA;
+    }
+
+    const int tm = static_cast<int>(cfg.tonemapper);
+    if (tm < static_cast<int>(TonemapperMode::Default) || tm > static_cast<int>(TonemapperMode::GT7)) {
+        cfg.tonemapper = TonemapperMode::Default;
     }
 
     cfg.resolutionScale = std::clamp(cfg.resolutionScale, 50, 150);
@@ -659,6 +690,13 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.hbaoFull = ParseBool(val, loaded.hbaoFull);
                 continue;
             }
+            if (key == "tonemapper") {
+                TonemapperMode parsedTm = loaded.tonemapper;
+                if (TryParseTonemapper(val, parsedTm)) {
+                    loaded.tonemapper = parsedTm;
+                }
+                continue;
+            }
             if (key == "antilag2") {
                 loaded.antiLag2 = ParseBool(val, loaded.antiLag2);
                 continue;
@@ -859,6 +897,7 @@ bool Config::Save() {
     const std::string valAntiAliasing    = FormatAntiAliasingValue(snap.antiAliasing);
     const std::string valResolutionScale = std::to_string(snap.resolutionScale);
     const std::string valHbaoFull        = FormatBoolValue(snap.hbaoFull);
+    const std::string valTonemapper      = FormatTonemapperValue(snap.tonemapper);
     const std::string valMasterVolume    = std::to_string(snap.masterVolume);
     const std::string valSpeakers        = FormatAudioSpeakersValue(snap.speakers);
     const std::string valImpulseTriggers         = FormatBoolValue(snap.enableImpulseTriggers);
@@ -939,6 +978,7 @@ bool Config::Save() {
     bool updatedAntiAliasing    = false;
     bool updatedResolutionScale = false;
     bool updatedHbaoFull        = false;
+    bool updatedTonemapper      = false;
     bool updatedMasterVolume    = false;
     bool updatedSpeakers        = false;
     bool updatedImpulseTriggers          = false;
@@ -994,6 +1034,9 @@ bool Config::Save() {
                 } else if (isDisplayGraphicsOrFramerate && key == "hbaofull") {
                     line = ReplaceKeyLineValue(line, "HbaoFull", valHbaoFull);
                     updatedHbaoFull = true;
+                } else if (isDisplayGraphicsOrFramerate && key == "tonemapper") {
+                    line = ReplaceKeyLineValue(line, "Tonemapper", valTonemapper);
+                    updatedTonemapper = true;
                 } else if ((section == "displayandinput" || section.empty()) && key == "enableimpulsetriggers") {
                     line = ReplaceKeyLineValue(line, "EnableImpulseTriggers", valImpulseTriggers);
                     updatedImpulseTriggers = true;
@@ -1115,6 +1158,13 @@ bool Config::Save() {
             insertUnderSection("Graphics", "graphics", "HbaoFull = " + valHbaoFull);
         } else {
             insertUnderSection("DisplayAndInput", "displayandinput", "HbaoFull = " + valHbaoFull);
+        }
+    }
+    if (!updatedTonemapper) {
+        if (hasGraphicsSection) {
+            insertUnderSection("Graphics", "graphics", "Tonemapper = " + valTonemapper);
+        } else {
+            insertUnderSection("DisplayAndInput", "displayandinput", "Tonemapper = " + valTonemapper);
         }
     }
     if (!updatedMasterVolume) {

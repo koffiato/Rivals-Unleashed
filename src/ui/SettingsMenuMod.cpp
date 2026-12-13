@@ -10,6 +10,7 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "display/DisplayAndInputFix.h"
+#include "display/Tonemapper.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
 #include "gameplay/DiscordRichPresence.h"
@@ -799,6 +800,7 @@ struct StagedDisplayState {
     AntiAliasingMode antiAliasing = AntiAliasingMode::SMAA;
     int aaIndex = 2;
     bool hbaoFull = false;
+    TonemapperMode tonemapper = TonemapperMode::Default;
 };
 
 constexpr size_t kMaxFpsChoices = 8;
@@ -1005,6 +1007,10 @@ bool TryFindCustomSelectorKindSeh(const void* ifaceEntity, CustomSelectorKind& o
     }
     if (std::strcmp(sid, "ID_RU_ANTIALIASING") == 0) {
         outKind = CustomSelectorKind::AntiAliasing;
+        return true;
+    }
+    if (std::strcmp(sid, "ID_RU_TONEMAPPER") == 0) {
+        outKind = CustomSelectorKind::Tonemapper;
         return true;
     }
     if (std::strcmp(sid, "ID_RU_GRAPHICS_PRESET") == 0) {
@@ -1569,6 +1575,7 @@ void RefreshAllDisplayCustomWidgets() noexcept {
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::NvidiaReflex);
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::GraphicsPreset);
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::AntiAliasing);
+    RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::Tonemapper);
 
     std::array<void*, kMaxTrackedWidgetSlots> sliderWidgets{};
     int scale = 100;
@@ -1600,7 +1607,10 @@ void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApp
     cfg.resolutionScale = ClampResolutionScaleStep(state.resolutionScale);
     cfg.antiAliasing = state.antiAliasing;
     cfg.hbaoFull = state.hbaoFull;
+    cfg.tonemapper = state.tonemapper;
     Config::Update(cfg);
+
+    display::SetTonemapperMode(cfg.tonemapper);
 
     SetRenderProfileBoolSeh("FullscreenEnabled", state.windowMode == WindowMode::Fullscreen);
     SetRenderProfileBoolSeh("VSyncEnabled", state.vsyncOn);
@@ -1663,6 +1673,10 @@ int GetCustomSelectorIndexAndCount(CustomSelectorKind kind, int& outCount) noexc
     case CustomSelectorKind::AntiAliasing:
         outCount = static_cast<int>(g_aaChoiceCount);
         curIdx = (outCount > 0) ? std::clamp(g_stagedDisplay.aaIndex, 0, outCount - 1) : 0;
+        break;
+    case CustomSelectorKind::Tonemapper:
+        outCount = 3;
+        curIdx = std::clamp(static_cast<int>(g_stagedDisplay.tonemapper), 0, 2); // 0=Default, 1=AgX, 2=GT7
         break;
     default:
         outCount = 1;
@@ -1772,6 +1786,12 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         }
         break;
     }
+    case CustomSelectorKind::Tonemapper: {
+        const int cur = std::clamp(static_cast<int>(g_stagedDisplay.tonemapper), 0, 2);
+        const int nxt = std::clamp(cur + delta, 0, 2);
+        g_stagedDisplay.tonemapper = static_cast<TonemapperMode>(nxt);
+        break;
+    }
     default:
         break;
     }
@@ -1847,6 +1867,17 @@ const char* FormatCustomSelectorValue(CustomSelectorKind kind) noexcept {
             sid = g_aaChoices[static_cast<size_t>(std::clamp(idx, 0, static_cast<int>(g_aaChoiceCount) - 1))].stringId;
         }
         ReleaseSRWLockShared(&g_uiLock);
+        LocalizeSidToBuffer(sid, outBuf, kBufCap);
+        return outBuf;
+    }
+
+    case CustomSelectorKind::Tonemapper: {
+        const char* sid = "ID_RU_TONEMAPPER_DEFAULT";
+        if (idx == 1) {
+            sid = "ID_RU_TONEMAPPER_AGX";
+        } else if (idx == 2) {
+            sid = "ID_RU_TONEMAPPER_GT7";
+        }
         LocalizeSidToBuffer(sid, outBuf, kBufCap);
         return outBuf;
     }
@@ -2492,6 +2523,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             g_stagedDisplay.nvidiaReflex = shipped.nvidiaReflex;
             g_stagedDisplay.resolutionScale = defaultScale;
             g_stagedDisplay.hbaoFull = shipped.hbaoFull;
+            g_stagedDisplay.tonemapper = shipped.tonemapper;
             RebuildDisplayChoiceTablesLocked(shipped.maxFps, shipped.antiAliasing, refreshHz);
             ReleaseSRWLockExclusive(&g_uiLock);
 
@@ -2888,6 +2920,7 @@ void SyncStagedStateFromLiveConfig() noexcept {
     g_stagedDisplay.nvidiaReflex = cfg.nvidiaReflex;
     g_stagedDisplay.resolutionScale = clampedScale;
     g_stagedDisplay.hbaoFull = cfg.hbaoFull;
+    g_stagedDisplay.tonemapper = cfg.tonemapper;
     RebuildDisplayChoiceTablesLocked(cfg.maxFps, cfg.antiAliasing, refreshHz);
     g_snapshotDisplay = g_stagedDisplay;
     ReleaseSRWLockExclusive(&g_uiLock);

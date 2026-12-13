@@ -33,6 +33,12 @@ enum class ReflexMode : int {
     Boost = 2,
 };
 
+enum class TonemapperMode : int {
+    Default = 0, // Vanilla Frostbite tonemapper (FilmicNeutral)
+    AgX = 1,     // AgX (Troy Sobotka inset/outset + analytic log2 sigmoid)
+    GT7 = 2,     // Gran Turismo 7 (Rec.2020 GTToneMappingCurveV2)
+};
+
 struct Config {
     int maxFps = -1;             // -1 = display refresh rate, 0 = unlimited, >=30 = custom FPS cap
     int vsync = -1;              // -1 = game default, 0 = force off, 1 = force on
@@ -45,6 +51,7 @@ struct Config {
     AntiAliasingMode antiAliasing = AntiAliasingMode::SMAA;
     int resolutionScale = 100;
     bool hbaoFull = false;
+    TonemapperMode tonemapper = TonemapperMode::Default;
     bool enableImpulseTriggers = true;
     bool muteControllerRumbleOnKeyboard = true;
     int stickDeadzone = 22; // 0..30 percent (vanilla default 22%; 0 = no deadzone)

@@ -191,6 +191,13 @@ constexpr LocEntry kCustomStrings[] = {
     {"ID_RU_AA_SMAA", "SMAA"},
     {"ID_RU_AA_SMAA_T2X", "SMAA T2x"},
 
+    {"ID_RU_TONEMAPPER", "Tonemapper"},
+    {"ID_RU_TONEMAPPER_HELP",
+     "Selects the HDR tonemapping operator. Default uses the original Frostbite curve, AgX delivers soft filmic highlight roll-off, and GT7 preserves vivid color with wide highlight headroom."},
+    {"ID_RU_TONEMAPPER_DEFAULT", "Default"},
+    {"ID_RU_TONEMAPPER_AGX", "AgX"},
+    {"ID_RU_TONEMAPPER_GT7", "GT7"},
+
     // PC SETTINGS - Restored & Polished Quality Descriptions
     {"ID_MENU_CONTENT_SETTINGS_HEADLIGHT_SHADOWS_HELPTEXT",
      "Casts dynamic shadows from car headlights onto the road, traffic, and roadside objects at night."},

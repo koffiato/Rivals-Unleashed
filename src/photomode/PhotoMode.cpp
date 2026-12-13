@@ -206,8 +206,6 @@ constexpr float     kNavRepeatIntervalSec  = 0.100f;  // 10 steps/sec (100ms int
 constexpr float     kNavRepeatAccelAfter   = 1.200f;  // Step up repeat rate after > 1.2s continuous hold
 constexpr float     kNavRepeatFastInterval = 0.0625f; // 16 steps/sec (62.5ms interval) for long slider holds
 
-constexpr int kTonemapCycle[4] = {-1, 1, 2, 0}; // Default, Filmic, Filmic Neutral, Linear
-
 using FnXInputGetState    = DWORD(WINAPI*)(DWORD dwUserIndex, RawXInputState* pState);
 using FnMainIsServerReady = bool(__fastcall*)(void* mainPtr);
 using FnEnterWorldCreate  = void*(__fastcall*)(void* creator, void* initInfo);
@@ -1099,6 +1097,7 @@ void  SetPhotoModeUiHidden(bool hidden) noexcept;
 
 void ResetEffectsAndWorldOverrides() noexcept {
     g_effectsState = PhotoModeEffectsState{};
+    g_effectsState.tonemapMethod = fb::clamp(static_cast<int>(ru::Config::Get().tonemapper), 0, 2);
     ClearAfLock();
     g_worldState   = PhotoModeWorldState{};
     g_worldState.todHours = g_initialTodHours;
@@ -1180,15 +1179,6 @@ bool StepClampedBool(bool& value, int dir) noexcept {
     }
     value = (nextIdx != 0);
     return true;
-}
-
-int GetTonemapSlotIndex(int tonemapMethod) noexcept {
-    for (int i = 0; i < 4; ++i) {
-        if (kTonemapCycle[i] == tonemapMethod) {
-            return i;
-        }
-    }
-    return 0;
 }
 
 // Snaps val onto a clean discrete grid (minV + k * step) and steps by dir (-1 / +1).
@@ -1354,12 +1344,12 @@ void HandleDrawerRowInteraction(
                         }
                     }
                     break;
-                case 3: // Tonemapper (Default / Filmic / Filmic Neutral / Linear, strictly clamped 0..3)
+                case 3: // Tonemapper (0 = Default, 1 = AgX, 2 = GT7)
                     if (discreteDir != 0) {
-                        const int curSlot  = GetTonemapSlotIndex(g_effectsState.tonemapMethod);
-                        const int nextSlot = fb::clamp(curSlot + discreteDir, 0, 3);
+                        const int curSlot  = fb::clamp(g_effectsState.tonemapMethod, 0, 2);
+                        const int nextSlot = fb::clamp(curSlot + discreteDir, 0, 2);
                         if (nextSlot != curSlot) {
-                            g_effectsState.tonemapMethod = kTonemapCycle[nextSlot];
+                            g_effectsState.tonemapMethod = nextSlot;
                         }
                     }
                     break;
@@ -1652,9 +1642,9 @@ void BuildPhotoModeUiViewModel(
                                  static_cast<float>(kDefaultExposureEvIndex);
             pushSlider("ID_RU_PHOTO_MODE_EXPOSURE", evNorm, GetExposureEvLabel(evIdx), true);
 
-            const int tonemapSlot = GetTonemapSlotIndex(g_effectsState.tonemapMethod);
-            pushSelector("ID_RU_PHOTO_MODE_TONEMAPPER", GetTonemapMethodLabel(g_effectsState.tonemapMethod), true,
-                         tonemapSlot > 0, tonemapSlot < 3);
+            const int tonemapSlot = fb::clamp(g_effectsState.tonemapMethod, 0, 2);
+            pushSelector("ID_RU_PHOTO_MODE_TONEMAPPER", GetTonemapMethodLabel(tonemapSlot), true,
+                         tonemapSlot > 0, tonemapSlot < 2);
 
             std::snprintf(val, sizeof(val), "%d%%", static_cast<int>(std::lround(g_effectsState.bloom * 100.0f)));
             pushSlider("ID_RU_PHOTO_MODE_BLOOM", g_effectsState.bloom * 0.5f, val);
@@ -1791,6 +1781,7 @@ void EnterPhotoModeLocked(
 
     // 3. Initialize Tab 1-3 states from live scene (ToD, Weather, Cop/Racer faction)
     g_effectsState        = PhotoModeEffectsState{};
+    g_effectsState.tonemapMethod = fb::clamp(static_cast<int>(ru::Config::Get().tonemapper), 0, 2);
     ClearAfLock();
     g_worldState          = PhotoModeWorldState{};
     g_initialTodHours     = 12.0f;

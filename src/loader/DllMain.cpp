@@ -21,6 +21,7 @@
 #include "display/ResampleFix.h"
 #include "display/SamplerBiasFix.h"
 #include "display/SmaaT2xFix.h"
+#include "display/Tonemapper.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/PathfindingFix.h"
 #include "frostbite/TerrainVtFix.h"
@@ -241,6 +242,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         []() { display::ShutdownDiaphragmDof(); },
     },
     {
+        "Tonemapper",
+        [](const Config&) { display::InstallTonemapper(); },
+        []() { display::ShutdownTonemapper(); },
+    },
+    {
         "DisplayAndInputFix",
         [](const Config&) { display::InstallDisplayAndInputHooks(); },
         []() { display::ShutdownDisplayAndInputHooks(true); },
@@ -291,7 +297,7 @@ void InitializeAllSubsystems() {
 
     const Config& cfg = Config::Get();
     log::Info(
-        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, Reflex=%d, WinMode=%d, FlipModel=%d, AA=%d, ResScale=%d, ImpulseTriggers=%d, MuteKbRumble=%d, Deadzone=%d%%, SkipPopups=%d, BlazeRedirector=%s, SkipIntro=%d, SPPause=%d, DiscordRP=%d, Watchdog=%d",
+        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, Reflex=%d, WinMode=%d, FlipModel=%d, AA=%d, ResScale=%d, Tonemapper=%d, ImpulseTriggers=%d, MuteKbRumble=%d, Deadzone=%d%%, SkipPopups=%d, BlazeRedirector=%s, SkipIntro=%d, SPPause=%d, DiscordRP=%d, Watchdog=%d",
         GetBuildTargetName(),
         cfg.maxFps,
         cfg.vsync,
@@ -301,6 +307,7 @@ void InitializeAllSubsystems() {
         cfg.useFlipModel ? 1 : 0,
         static_cast<int>(cfg.antiAliasing),
         cfg.resolutionScale,
+        static_cast<int>(cfg.tonemapper),
         cfg.enableImpulseTriggers ? 1 : 0,
         cfg.muteControllerRumbleOnKeyboard ? 1 : 0,
         cfg.stickDeadzone,

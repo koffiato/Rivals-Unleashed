@@ -34,9 +34,9 @@ struct PhotoModeEffectsState {
     float chromaticAberration = 0.0f;               // 0.0f..1.0f (native full-res Chromostereopsis radial RGB CA in Combine)
     bool  lensFlare           = true;               // WorldRenderSettings::LensFlaresEnable + SunFlareEffectState::Enable
 
-    // Tab 3: COLOR & EXPOSURE (100% native GlobalPostProcessSettings)
+    // Tab 3: COLOR & EXPOSURE (100% native GlobalPostProcessSettings + custom Tonemapper)
     float exposureEv    = 0.0f; // -3.0f..+3.0f EV stops (0.0f = scene auto-exposure untouched)
-    int   tonemapMethod = -1;   // -1 = Default, 1 = Filmic, 2 = FilmicNeutral, 0 = Linear
+    int   tonemapMethod = 0;    // 0 = Default (vanilla), 1 = AgX, 2 = GT7
     float bloom         = 1.0f; // 0.0f..2.0f (1.0f = scene VE bloom untouched, 0.0f = off)
     float saturation    = 1.0f; // 0.0f..2.0f (1.0f = neutral, 0.0f = grayscale)
     float contrast      = 1.0f; // 0.5f..1.5f (1.0f = neutral)
@@ -67,7 +67,7 @@ int GetExposureEvIndex(float exposureEv) noexcept;
 // Clamps evIndex to [0, kExposureEvStepCount - 1] and returns SOTA camera dial label ("-3.0 EV" .. "0.0 EV" .. "+3.0 EV").
 const char* GetExposureEvLabel(int evIndex) noexcept;
 
-// Returns human-readable tonemapper label ("Default", "Linear", "Filmic", "Filmic Neutral").
+// Returns human-readable tonemapper label ("Default", "AgX", "GT7").
 const char* GetTonemapMethodLabel(int tonemapMethod) noexcept;
 
 // Installs native post-FX hooks (ColorGradingUpdater::update, Dx11RenderDevice::lock/unlockTexture,

@@ -1544,8 +1544,13 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     void* aaIface = CreateSelectorListInterfaceData(
         templateListIface, 0x0A000000U, "ID_RU_ANTIALIASING", "ID_RU_ANTIALIASING_HELP");
 
+    void* tonemapRef   = CloneWidgetRef(rowShadowLevel, "ru_tonemapper");
+    void* tonemapIface = CreateSelectorListInterfaceData(
+        templateListIface, 0x0A000000U, "ID_RU_TONEMAPPER", "ID_RU_TONEMAPPER_HELP");
+
     if (!windowModeIface || !vsyncRef || !vsyncIface || !fpsRef || !fpsIface ||
-        !resScaleRef || !resScaleIface || !presetRef || !presetIface || !aaRef || !aaIface) {
+        !resScaleRef || !resScaleIface || !presetRef || !presetIface || !aaRef || !aaIface ||
+        !tonemapRef || !tonemapIface) {
         return;
     }
 
@@ -1557,13 +1562,14 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::NvidiaReflex)]   = nvidiaReflexIface;
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::GraphicsPreset)] = presetIface;
     g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::AntiAliasing)]   = aaIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::Tonemapper)]     = tonemapIface;
     ReleaseSRWLockExclusive(&g_uiLock);
     g_resScaleIfaceData.store(resScaleIface, std::memory_order_release);
 
     SyncStagedStateFromLiveConfig();
 
-    std::vector<void*> addedElemRefs{vsyncRef, fpsRef, resScaleRef, presetRef, aaRef};
-    std::vector<void*> addedComps{windowModeIface, vsyncIface, fpsIface, resScaleIface, presetIface, aaIface};
+    std::vector<void*> addedElemRefs{vsyncRef, fpsRef, resScaleRef, presetRef, aaRef, tonemapRef};
+    std::vector<void*> addedComps{windowModeIface, vsyncIface, fpsIface, resScaleIface, presetIface, aaIface, tonemapIface};
     if (antiLag2Ref && antiLag2Iface) {
         addedElemRefs.push_back(antiLag2Ref);
         addedComps.push_back(antiLag2Iface);
@@ -1658,6 +1664,7 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
              std::pair{nvidiaReflexRef, nvidiaReflexIface},
              std::pair{presetRef, presetIface},
              std::pair{aaRef, aaIface},
+             std::pair{tonemapRef, tonemapIface},
          }) {
         if (!rowRef || !listIface) {
             continue;
@@ -1802,7 +1809,8 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
         rowUndergrowthQuality,                               // 16. Undergrowth Quality
         rowAmbientOcc,                                       // 17. Ambient Occlusion
         rowMotionBlur,                                       // 18. Motion Blur
-        rowReset,                                            // 19. Reset to Default
+        static_cast<fb::DataContainer*>(tonemapRef),         // 19. Tonemapper
+        rowReset,                                            // 20. Reset to Default
     };
 
     std::vector<fb::LinkConnection> finalLinks;

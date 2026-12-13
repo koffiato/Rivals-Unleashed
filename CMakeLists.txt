@@ -87,6 +87,7 @@ add_library(ru_common STATIC
     src/display/ResampleFix.cpp
     src/display/SamplerBiasFix.cpp
     src/display/SmaaT2xFix.cpp
+    src/display/Tonemapper.cpp
     src/photomode/PhotoMode.cpp
     src/photomode/PhotoModeCamera.cpp
     src/photomode/PhotoModeCapture.cpp

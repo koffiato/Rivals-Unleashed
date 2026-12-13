@@ -7,6 +7,7 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "display/DiaphragmDof.h"
+#include "display/Tonemapper.h"
 #include "frostbite/Types.h"
 #include "photomode/PhotoModeCapture.h"
 #include "photomode/PhotoModeLutLoader.h"
@@ -971,8 +972,8 @@ void WriteGppsAndWrsApplySeh(
                 std::memcpy(gpps + kOffGppsForceMiddleGray, &disabledMg, 4);
             }
 
-            // Tonemap method (-1 = Default, 0 = Linear, 1 = Filmic, 2 = FilmicNeutral)
-            const int32_t tm = (s->tonemapMethod >= 0 && s->tonemapMethod <= 2) ? s->tonemapMethod : -1;
+            // Keep Frostbite ForceTonemapMethod at -1 (scene default); Default / AgX / GT7 is handled by display::Tonemapper.
+            const int32_t tm = -1;
             std::memcpy(gpps + kOffGppsForceTonemapMethod, &tm, 4);
 
             // Bloom (1.0f = scene VE default sentinel (-1,-1,-1); 0.0f = off; otherwise scaled)
@@ -1029,6 +1030,24 @@ void WriteGppsAndWrsApplySeh(
 // Detours
 // ============================================================================
 
+// ColorGradingUpdater dirty-hash / double-buffer slot offsets (verified 0x1406F3C10):
+constexpr size_t kOffCguLastStateHash = 0x308ULL; // uint32_t
+constexpr size_t kOffCguActiveIndex   = 0x30CULL; // uint32_t
+
+bool TryReadCguStateSeh(const void* cgu, uint32_t* outHash, uint32_t* outIdx) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(cgu))) {
+        return false;
+    }
+    __try {
+        const auto* base = static_cast<const uint8_t*>(cgu);
+        *outHash = *reinterpret_cast<const uint32_t*>(base + kOffCguLastStateHash);
+        *outIdx  = *reinterpret_cast<const uint32_t*>(base + kOffCguActiveIndex);
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
+        return false;
+    }
+}
+
 void __fastcall Hook_ColorGradingUpdater_Update(
     void* cgu,
     void* lutVecPtr,
@@ -1037,6 +1056,11 @@ void __fastcall Hook_ColorGradingUpdater_Update(
     ActiveHookCallGuard guard(g_activeHookCalls);
     ActiveCguCallGuard cguGuard(g_activeCguCalls);
 
+    uint32_t hashBefore = 0u;
+    uint32_t idxBefore  = 0u;
+    const bool okBefore = TryReadCguStateSeh(cgu, &hashBefore, &idxBefore);
+
+    bool invokedCustom = false;
     if (g_effectsActive.load(std::memory_order_acquire) &&
         g_lutHooksReady.load(std::memory_order_acquire)) {
         const int lutIdx = g_activeLutIndex.load(std::memory_order_acquire);
@@ -1076,12 +1100,21 @@ void __fastcall Hook_ColorGradingUpdater_Update(
                     nullptr
                 };
                 g_hookColorGradingUpdate->fastcall<void>(cgu, &localVec, colorTransformMat4, gpps);
-                return;
+                invokedCustom = true;
             }
         }
     }
 
-    g_hookColorGradingUpdate->fastcall<void>(cgu, lutVecPtr, colorTransformMat4, gpps);
+    if (!invokedCustom) {
+        g_hookColorGradingUpdate->fastcall<void>(cgu, lutVecPtr, colorTransformMat4, gpps);
+    }
+
+    uint32_t hashAfter = 0u;
+    uint32_t idxAfter  = 0u;
+    const bool okAfter = TryReadCguStateSeh(cgu, &hashAfter, &idxAfter);
+    if (!okBefore || !okAfter || hashAfter != hashBefore || idxAfter != idxBefore) {
+        ru::display::NotifyColorGradingLutUpdated();
+    }
 }
 
 void __fastcall Hook_Dx11RenderDevice_LockTexture(
@@ -1231,9 +1264,8 @@ const char* GetExposureEvLabel(int evIndex) noexcept {
 
 const char* GetTonemapMethodLabel(int tonemapMethod) noexcept {
     switch (tonemapMethod) {
-        case 0:  return "Linear";
-        case 1:  return "Filmic";
-        case 2:  return "Filmic Neutral";
+        case 1:  return "AgX";
+        case 2:  return "GT7";
         default: return "Default";
     }
 }
@@ -1293,8 +1325,10 @@ void InstallPhotoModeEffects() noexcept {
     if (okCgu && okLock && okUnlock) {
         lutTx.Commit();
         g_lutHooksReady.store(true, std::memory_order_release);
+        ru::display::SetColorGradingTrackerActive(true);
     } else {
         g_lutHooksReady.store(false, std::memory_order_release);
+        ru::display::SetColorGradingTrackerActive(false);
         lutTx.Rollback();
         ru::log::Error(
             "PhotoModeEffects: partial LUT hook failure (cgu=%d lock=%d unlock=%d); rolled back LUT hooks.",
@@ -1322,11 +1356,13 @@ void InstallPhotoModeEffects() noexcept {
 
 void ShutdownPhotoModeEffects() noexcept {
     ru::display::SetDiaphragmDofPhotoParams(ru::display::DiaphragmDofPhotoParams{});
+    ru::display::SetPhotoModeTonemapperOverride(ru::display::TonemapperOverride::None);
     if (g_effectsActive.load(std::memory_order_acquire)) {
         OnPhotoModeExitEffects();
     }
 
     g_lutHooksReady.store(false, std::memory_order_release);
+    ru::display::SetColorGradingTrackerActive(false);
     if (g_hooksInstalled.exchange(false, std::memory_order_acq_rel)) {
         // Phase 1: disable upstream callers (restoring target bytes while keeping trampolines alive)
         // and wait until every in-flight ColorGradingUpdater::update call (which may hold a
@@ -1411,6 +1447,7 @@ void OnPhotoModeEnterEffects() noexcept {
 
 void OnPhotoModeExitEffects() noexcept {
     ru::display::SetDiaphragmDofPhotoParams(ru::display::DiaphragmDofPhotoParams{});
+    ru::display::SetPhotoModeTonemapperOverride(ru::display::TonemapperOverride::None);
     g_effectsActive.store(false, std::memory_order_release);
     g_activeLutIndex.store(0, std::memory_order_release);
     g_activeLutStrength.store(1.0f, std::memory_order_release);
@@ -1458,12 +1495,20 @@ void ApplyPhotoModeEffects(
         return;
     }
 
-    // Update atomic LUT & RadialMotionBlur state consumed by render-thread hooks.
+    // Update atomic LUT, RadialMotionBlur, and Tonemapper override state consumed by render-thread hooks.
     const int clampedLut = (state.lutIndex >= 0 && state.lutIndex <= kShippedLutCount) ? state.lutIndex : 0;
     const float clampedStrength = (std::clamp)(fb::SanitizeFinite(state.lutStrength, 1.0f), 0.0f, 1.0f);
     g_activeLutIndex.store(clampedLut, std::memory_order_release);
     g_activeLutStrength.store(clampedStrength, std::memory_order_release);
     g_suppressRadialMotionBlur.store(state.hideGameplayFx, std::memory_order_release);
+
+    ru::display::TonemapperOverride tmOverride = ru::display::TonemapperOverride::Default;
+    if (state.tonemapMethod == 1) {
+        tmOverride = ru::display::TonemapperOverride::AgX;
+    } else if (state.tonemapMethod == 2) {
+        tmOverride = ru::display::TonemapperOverride::GT7;
+    }
+    ru::display::SetPhotoModeTonemapperOverride(tmOverride);
 
     const bool  isAutoFocus   = (state.focusMode == PhotoModeFocusMode::Auto) && !afLocked;
     const bool  isManualFocus = (state.focusMode == PhotoModeFocusMode::Manual);
