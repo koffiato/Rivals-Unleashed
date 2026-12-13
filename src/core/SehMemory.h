@@ -50,6 +50,24 @@ bool SafeReadF32(uintptr_t addr, float& out) noexcept;
 bool SafeReadCStr(uintptr_t ptrAddr, const char*& outStr, size_t maxLen = 256u) noexcept;
 bool SafeWriteU8(uintptr_t addr, uint8_t val) noexcept;
 
+// SEH-guarded scalar write for writable runtime objects ONLY (no VirtualProtect fallback).
+// Returns false on access violation so a bad pointer never corrupts read-only data or code.
+template <typename T>
+bool WriteFieldSafeNoProtect(uintptr_t fieldAddr, const T& value) noexcept {
+    static_assert(std::is_trivially_copyable_v<T>, "WriteFieldSafeNoProtect requires trivially copyable types");
+    if (!IsPlausibleUserPtr(fieldAddr) || fieldAddr > (0x00007FFFFFFEFFFFULL - sizeof(T))) {
+        return false;
+    }
+    __try {
+        *reinterpret_cast<T*>(fieldAddr) = value;
+        return true;
+    } __except (1 /* EXCEPTION_EXECUTE_HANDLER */) {
+        return false;
+    }
+}
+
+// SEH-guarded scalar write for EBX / blueprint asset patching, with VirtualProtect fallback
+// when an asset partition page is read-only. Do NOT use on runtime heap/stack objects.
 template <typename T>
 void WriteFieldSafe(uintptr_t fieldAddr, const T& value) noexcept {
     static_assert(std::is_trivially_copyable_v<T>, "WriteFieldSafe requires trivially copyable types");

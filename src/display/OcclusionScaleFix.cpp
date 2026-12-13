@@ -174,7 +174,7 @@ void OnOcclusionIdleRetireMid(SafetyHookContext& ctx) {
         return;
     }
     ++idleFrames;
-    ru::seh::WriteFieldSafe<uint32_t>(ctx.rsi + 0x18ULL, idleFrames);
+    (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(ctx.rsi + 0x18ULL, idleFrames);
     const uint32_t threshold = g_idleRetireThreshold.load(std::memory_order_acquire);
     ctx.rip = (idleFrames <= threshold) ? kAddrOcclusionIdleKeep : kAddrOcclusionIdleRetire;
 }

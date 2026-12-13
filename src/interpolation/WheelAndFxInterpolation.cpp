@@ -1232,7 +1232,7 @@ void OnEmitterLifetimeFrameCountMid(SafetyHookContext& ctx) {
     }
     const uint64_t frameEquiv30Hz =
         std::max<uint64_t>(1u, static_cast<uint64_t>(std::floor(mTime * 30.0 + 1e-4)));
-    ru::seh::WriteFieldSafe<uint64_t>(ctx.rbx + 0xF0ULL, frameEquiv30Hz);
+    (void)ru::seh::WriteFieldSafeNoProtect<uint64_t>(ctx.rbx + 0xF0ULL, frameEquiv30Hz);
 }
 
 template <size_t ParamsRbpOff>

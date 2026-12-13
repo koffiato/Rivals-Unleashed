@@ -636,7 +636,7 @@ void OnSuspensionSolveGainMid(SafetyHookContext& ctx) {
         // under Photo Mode or crash slow-motion (TimeScale < 0.69).
         const float clampedVal = ctx.xmm2.f32[0] + ctx.xmm1.f32[0];
         ctx.xmm6.f32[0] = clampedVal;
-        ru::seh::WriteFieldSafe<float>(ctx.rbx, clampedVal);
+        (void)ru::seh::WriteFieldSafeNoProtect<float>(ctx.rbx, clampedVal);
         ctx.rip = kAddrSuspSolveResume;
     }
 }
@@ -674,7 +674,7 @@ void __fastcall hkForceFieldComputeForceAndMag(
         const uintptr_t magAddr = reinterpret_cast<uintptr_t>(outMag);
         if (ru::seh::SafeReadF32(magAddr, mag) && std::isfinite(mag)) {
             const float scale = (std::clamp)(dt * 30.0f, 0.0f, 2.0f);
-            ru::seh::WriteFieldSafe<float>(magAddr, mag * scale);
+            (void)ru::seh::WriteFieldSafeNoProtect<float>(magAddr, mag * scale);
         }
     }
 }

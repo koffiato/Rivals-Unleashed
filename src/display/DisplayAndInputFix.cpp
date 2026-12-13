@@ -625,7 +625,7 @@ void __fastcall Hooked_ScaleformSetTextureConfig(void* self, const ScaleformFont
         uint32_t curVecCache = 0u;
         const uintptr_t vecCacheAddr = reinterpret_cast<uintptr_t>(self) + 0x40ULL;
         if (ru::seh::SafeReadU32(vecCacheAddr, curVecCache) && curVecCache < 1024u) {
-            ru::seh::WriteFieldSafe<uint32_t>(vecCacheAddr, 1024u);
+            (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(vecCacheAddr, 1024u);
         }
 
         ru::log::Info(

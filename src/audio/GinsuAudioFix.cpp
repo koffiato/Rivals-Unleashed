@@ -974,7 +974,7 @@ void OnEventDelayShiftRegister(SafetyHookContext& ctx) {
         }
     }
 
-    seh::WriteFieldSafe<uint64_t>(slotAddr, nextReg);
+    (void)seh::WriteFieldSafeNoProtect<uint64_t>(slotAddr, nextReg);
     ctx.rip = kAddrEventDelayShiftResume;
 }
 

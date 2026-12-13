@@ -1138,13 +1138,13 @@ void OnHighSpeedShakeClampMid(SafetyHookContext& ctx) {
 void OnWobbleShakeVelZMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     // Persist Z wobble velocity (+0x24) alongside X (+0x1C) and Y (+0x20) before shufps clears lane 2.
-    ru::seh::WriteFieldSafe<float>(ctx.rsi + 0x24ULL, ctx.xmm9.f32[2]);
+    (void)ru::seh::WriteFieldSafeNoProtect<float>(ctx.rsi + 0x24ULL, ctx.xmm9.f32[2]);
 }
 
 void OnWobbleShakePosZMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     // Persist Z wobble position (+0x18) alongside X (+0x10) and Y (+0x14) before white-noise addps.
-    ru::seh::WriteFieldSafe<float>(ctx.rsi + 0x18ULL, ctx.xmm11.f32[2]);
+    (void)ru::seh::WriteFieldSafeNoProtect<float>(ctx.rsi + 0x18ULL, ctx.xmm11.f32[2]);
 }
 
 void OnGameplayShakeSignVelMid(SafetyHookContext& ctx) {

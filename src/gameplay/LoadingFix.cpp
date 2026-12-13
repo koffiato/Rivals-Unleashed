@@ -695,7 +695,7 @@ void OnCasBundlePumpShardEndMid(SafetyHookContext& ctx) {
     LARGE_INTEGER now{};
     if (QueryPerformanceCounter(&now)) {
         const int64_t negNow = -now.QuadPart;
-        ru::seh::WriteFieldSafe<int64_t>(ctx.rdi, negNow);
+        (void)ru::seh::WriteFieldSafeNoProtect<int64_t>(ctx.rdi, negNow);
     }
 }
 
