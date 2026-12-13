@@ -47,10 +47,20 @@ constexpr float kTeleportDistanceSqThreshold = 400.0f;
 constexpr uintptr_t kVtableRaceVehicleReplication    = 0x14153FFC0ULL;
 constexpr uintptr_t kAddrRepSlotWorldTransform       = 0x14153FFD8ULL; // vt[3]
 constexpr uintptr_t kExpectedRepWorldTransform       = 0x14082A110ULL;
+constexpr uintptr_t kAddrRepSlotPostPhysReq          = 0x14153FFE8ULL; // vt[5]
 constexpr uintptr_t kAddrRepSlotFrameInterpReq       = 0x14153FFF0ULL; // vt[6]
 constexpr uintptr_t kExpectedReturnFalse             = 0x14030A0B0ULL;
 constexpr uintptr_t kPatchedReturnTrue               = 0x140759840ULL;
 constexpr uintptr_t kVtableVehicleReplicationAdapter = 0x1415421E0ULL;
+
+// Component::ownerTransformChanged (0x140258270): 17-byte leaf tail-call to owner->vfunc_26().
+constexpr uintptr_t kAddrComponentOwnerTransformChanged = 0x140258270ULL;
+constexpr uint8_t   kSigComponentOwnerTransformChanged[17] = {
+    0x48, 0x8B, 0x41, 0x08,                         // mov rax, [rcx+0x08]
+    0x48, 0x8B, 0x08,                               // mov rcx, [rax]
+    0x48, 0x8B, 0x01,                               // mov rax, [rcx]
+    0x48, 0xFF, 0xA0, 0xD0, 0x00, 0x00, 0x00,       // jmp qword ptr [rax+0xD0]
+};
 
 struct alignas(16) TransformHistory {
     fb::Quat m_prevOrientation{};
@@ -137,6 +147,7 @@ using FrameInterpFn = void(__fastcall*)(
     ClientRaceVehicleComponentLayout*, const fb::EntityUpdateInfo&);
 using ReplicationWorldTransformFn = fb::LinearTransform*(__fastcall*)(
     void* repSelf, fb::LinearTransform* outTransform);
+using OwnerTransformChangedFn = void(__fastcall*)(void* component);
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline>         g_ctorHook{};
@@ -145,6 +156,7 @@ std::atomic<DeletingDtorFn>              g_origDeletingDtor{nullptr};
 ru::NoDestruct<SafetyHookInline>         g_postPhysicsHook{};
 ru::NoDestruct<SafetyHookInline>         g_frameInterpHook{};
 std::atomic<ReplicationWorldTransformFn> g_origRepWorldTransform{nullptr};
+std::atomic<OwnerTransformChangedFn>     g_ownerTransformChangedFn{nullptr};
 
 bool IsReplicationController(const void* controller) noexcept {
     const uintptr_t ctrlAddr = reinterpret_cast<uintptr_t>(controller);
@@ -442,6 +454,17 @@ void __fastcall hkOnPostPhysicsUpdateSync(
     });
 
     ApplyVehicleComponentInterpolation(self, updateInfo.interpolationFactor, snapNow, rawBodyTagW, isRep);
+
+    // On 30 Hz sim-tick frames, Client::update (0x140281470) skips ClientLevel::vfiUpdate (Pass 3).
+    // Native onPostPhysicsUpdateSync called Component::ownerTransformChanged(self) at entry before
+    // history shifted or m_interpolatedBodyTransform updated, leaving replicated vehicles frozen on
+    // the previous frame's transform for every sim-tick frame and lurching on the next VFI frame.
+    // Refresh the owner transform now so replicated vehicles update smoothly on sim-tick frames too.
+    if (isRep && self->m_collection != nullptr) {
+        if (const auto notifyOwner = g_ownerTransformChangedFn.load(std::memory_order_acquire)) {
+            notifyOwner(self);
+        }
+    }
 }
 
 void __fastcall hkOnFrameInterpolationUpdate(
@@ -530,6 +553,28 @@ void __fastcall hkOnFrameInterpolationUpdate(
     if (*g_frameInterpHook) {
         g_frameInterpHook->call<void, ClientRaceVehicleComponentLayout*, const fb::EntityUpdateInfo&>(self, updateInfo);
     }
+}
+
+bool __fastcall hkReplicationPostPhysicsUpdateRequired(void* repSelf) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleHookCalls);
+    if (repSelf != nullptr && g_vehicleInterpActive.load(std::memory_order_acquire)) {
+        uintptr_t adapterAddr = 0;
+        uintptr_t adapterVt   = 0;
+        uintptr_t compAddr    = 0;
+        uintptr_t vehPhysAddr = 0;
+        if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(repSelf) + 0x08ULL, adapterAddr) &&
+            ru::seh::IsPlausibleUserPtr(adapterAddr) &&
+            ru::seh::SafeReadPtr(adapterAddr, adapterVt) &&
+            adapterVt == kVtableVehicleReplicationAdapter &&
+            ru::seh::SafeReadPtr(adapterAddr + 0x08ULL, compAddr) &&
+            ru::seh::IsPlausibleUserPtr(compAddr) &&
+            ru::seh::SafeReadPtr(
+                compAddr + offsetof(ClientRaceVehicleComponentLayout, m_vehiclePhysics), vehPhysAddr) &&
+            ru::seh::IsPlausibleUserPtr(vehPhysAddr)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 fb::LinearTransform* __fastcall hkReplicationWorldTransform(
@@ -1131,11 +1176,27 @@ void ApplyVehicleInterpolation() {
         "ClientRaceVehicleComponentPrediction::worldTransform");
 
     // 5. Patch ClientRaceVehicleComponentReplication (0x14153FFC0) for non-local AI/MP/Traffic chassis
-    //    interpolation: vt[3] (worldTransform) and vt[6] (componentFrameInterpolationUpdateRequired).
+    //    interpolation: vt[3] (worldTransform), vt[5] (postPhysicsUpdateRequired), and vt[6]
+    //    (componentFrameInterpolationUpdateRequired), and verify Component::ownerTransformChanged.
+    if (ru::hooks::VerifyPrologueBytes(
+            kAddrComponentOwnerTransformChanged,
+            kSigComponentOwnerTransformChanged,
+            sizeof(kSigComponentOwnerTransformChanged),
+            "Component::ownerTransformChanged")) {
+        g_ownerTransformChangedFn.store(
+            reinterpret_cast<OwnerTransformChangedFn>(kAddrComponentOwnerTransformChanged),
+            std::memory_order_release);
+    } else {
+        ru::log::Warn("VehicleInterpolation: Component::ownerTransformChanged (0x%llX) byte signature mismatch.",
+                      static_cast<unsigned long long>(kAddrComponentOwnerTransformChanged));
+    }
+
     bool repPatched = false;
     if (ru::mem::IsMemoryReadable(kAddrRepSlotWorldTransform, sizeof(uintptr_t)) &&
+        ru::mem::IsMemoryReadable(kAddrRepSlotPostPhysReq, sizeof(uintptr_t)) &&
         ru::mem::IsMemoryReadable(kAddrRepSlotFrameInterpReq, sizeof(uintptr_t)) &&
         *reinterpret_cast<const uintptr_t*>(kAddrRepSlotWorldTransform) == kExpectedRepWorldTransform &&
+        *reinterpret_cast<const uintptr_t*>(kAddrRepSlotPostPhysReq) == kExpectedReturnFalse &&
         *reinterpret_cast<const uintptr_t*>(kAddrRepSlotFrameInterpReq) == kExpectedReturnFalse) {
         void* origRepWt = reinterpret_cast<void*>(kExpectedRepWorldTransform);
         g_origRepWorldTransform.store(
@@ -1148,6 +1209,11 @@ void ApplyVehicleInterpolation() {
                 reinterpret_cast<void*>(&hkReplicationWorldTransform),
                 &origRepWt,
                 "ClientRaceVehicleComponentReplication::worldTransform") ||
+            !repTx.AddVtablePatch(
+                kAddrRepSlotPostPhysReq,
+                reinterpret_cast<void*>(&hkReplicationPostPhysicsUpdateRequired),
+                nullptr,
+                "ClientRaceVehicleComponentReplication::postPhysicsReq") ||
             !repTx.AddVtablePatch(
                 kAddrRepSlotFrameInterpReq,
                 reinterpret_cast<void*>(kPatchedReturnTrue),
