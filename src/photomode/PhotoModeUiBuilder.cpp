@@ -1428,6 +1428,42 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
 // Driving HUD Resource Harvesting (RacerHUD / CopHUD)
 // ============================================================================
 
+void ReflectObjectTypeInfoSeh(
+    uintptr_t objAddr,
+    uintptr_t vftAddr,
+    size_t& outTotalSize,
+    const char*& outTypeName) noexcept {
+    outTotalSize = 0;
+    outTypeName  = nullptr;
+    uintptr_t getTypeFnAddr = 0;
+    if (!IsPlausibleUserPtr(objAddr) || !SafeReadPtr(vftAddr, getTypeFnAddr) || !IsPlausibleUserPtr(getTypeFnAddr)) {
+        return;
+    }
+    using FnGetType = const void*(__fastcall*)(const void*);
+    const void* typeInfo = nullptr;
+    __try {
+        typeInfo = reinterpret_cast<FnGetType>(getTypeFnAddr)(reinterpret_cast<const void*>(objAddr));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return;
+    }
+    uintptr_t infoDataAddr = 0;
+    if (!IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(typeInfo)) ||
+        !SafeReadPtr(reinterpret_cast<uintptr_t>(typeInfo), infoDataAddr) ||
+        !IsPlausibleUserPtr(infoDataAddr)) {
+        return;
+    }
+    uint16_t totalSize = 0;
+    __try {
+        totalSize = *reinterpret_cast<const uint16_t*>(infoDataAddr + 0x0A);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        totalSize = 0;
+    }
+    if (totalSize >= 0x28U && totalSize <= 0x200U) {
+        outTotalSize = static_cast<size_t>(totalSize);
+    }
+    (void)SafeReadCStr(infoDataAddr + 0x00, outTypeName);
+}
+
 void PatchFadePrefabBlueprint(uintptr_t bpAddr) {
     uintptr_t liveObjectsArr = 0;
     (void)SafeReadPtr(bpAddr + 0x40, liveObjectsArr);
@@ -1494,13 +1530,34 @@ void PatchFadePrefabBlueprint(uintptr_t bpAddr) {
     }
     const auto psAddr = reinterpret_cast<uintptr_t>(photoScreenData);
     uintptr_t origCppScreenData = 0;
+    size_t clonedScreenDataSize = 0;
+    bool clonedIsRaceScreenData = false;
     if (SafeReadPtr(psAddr + 0x90, origCppScreenData) && IsPlausibleUserPtr(origCppScreenData)) {
         uintptr_t screenDataVft = 0;
         (void)SafeReadPtr(origCppScreenData, screenDataVft);
         uintptr_t raceScreenVft = fb_patch::FindVtableForClass("RaceUIScreenData");
         if (raceScreenVft == 0) raceScreenVft = kVtableRaceUIScreenData;
-        const bool isRaceScreenData = (screenDataVft == raceScreenVft);
-        const size_t screenDataSize = isRaceScreenData ? 0x40 : 0x28;
+
+        // Read actual TypeInfo::totalSize directly from origCppScreenData's ITypedObject::getType()
+        // so RaceUIScreenData (0x40) or any larger UICppScreenData subclass is never truncated.
+        size_t reflectedSize = 0;
+        const char* reflectedName = nullptr;
+        ReflectObjectTypeInfoSeh(origCppScreenData, screenDataVft, reflectedSize, reflectedName);
+
+        const bool isRaceScreenData =
+            (screenDataVft == kVtableRaceUIScreenData) ||
+            (screenDataVft == raceScreenVft) ||
+            (reflectedName != nullptr && std::strcmp(reflectedName, "RaceUIScreenData") == 0);
+        size_t screenDataSize = reflectedSize;
+        if (screenDataSize < 0x28U) {
+            screenDataSize = isRaceScreenData ? 0x40U : 0x28U;
+        }
+        if (isRaceScreenData && screenDataSize < 0x40U) {
+            screenDataSize = 0x40U;
+        }
+        clonedScreenDataSize   = screenDataSize;
+        clonedIsRaceScreenData = isRaceScreenData;
+
         if (void* clonedCppScreen = CloneDataContainer(reinterpret_cast<const void*>(origCppScreenData), screenDataSize)) {
             const auto csAddr = reinterpret_cast<uintptr_t>(clonedCppScreen);
             const char* screenName = nullptr;
@@ -1526,9 +1583,13 @@ void PatchFadePrefabBlueprint(uintptr_t bpAddr) {
     ReleaseSRWLockShared(&g_blueprintLock);
 
     *reinterpret_cast<uint8_t*>(psAddr + 0x74) = 0;               // Excluded = false
+    *reinterpret_cast<float*>(psAddr + 0x98)   = 1.0f;            // Scale = 1.0
     *reinterpret_cast<int32_t*>(psAddr + 0x9C) = kProjDefault;    // ProjectionMode = Default (2D)
     *reinterpret_cast<int32_t*>(psAddr + 0xA0) = kPassAboveFlash; // RenderPass = AboveFlash
     *reinterpret_cast<int32_t*>(psAddr + 0xA8) = 0;               // RenderToRootView = 0
+    *reinterpret_cast<uint8_t*>(psAddr + 0xF8) = 0;               // UseGameViewProjection = false
+    *reinterpret_cast<uint8_t*>(psAddr + 0xF9) = 0;               // EnableDepthCulling = false
+    *reinterpret_cast<uint8_t*>(psAddr + 0xFA) = 0;               // CenterScreen = false
 
     void* const emptyArr = GetEmptyFbArray();
     *reinterpret_cast<void**>(psAddr + 0xB0) = emptyArr; // InputEvents
@@ -1556,7 +1617,10 @@ void PatchFadePrefabBlueprint(uintptr_t bpAddr) {
         ReleaseSRWLockExclusive(&g_blueprintLock);
     }
 
-    log::Info("PhotoModeUI: injected persistent Freedrive PhotoModeRootWidget slot into UI/Flow/Logic/FadePrefab.");
+    log::Info(
+        "PhotoModeUI: injected persistent Freedrive PhotoModeRootWidget slot into UI/Flow/Logic/FadePrefab (screenData=0x%zX, raceScreen=%d).",
+        clonedScreenDataSize,
+        clonedIsRaceScreenData ? 1 : 0);
 }
 
 void HarvestDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {

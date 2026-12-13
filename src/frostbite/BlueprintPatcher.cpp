@@ -560,6 +560,10 @@ void BuildReflectionCatalogImpl(const mem::ReadableRangeCache& cache) {
             mem::IsRangeWithin(vt, sizeof(uintptr_t), kRdataStart, kRdataEnd) &&
             cache.IsReadable(vt, sizeof(uintptr_t))) {
             g_vtableToClassInfo->emplace(vt, ci);
+            // Seed g_classNameToVtable from the canonical default-instance vtable BEFORE scanning .rdata,
+            // so auxiliary 1-slot factory/metadata vtables (e.g. RaceUIScreenData 0x14152C1C0 vs 0x1415D2090)
+            // never shadow the real runtime instance vtable due to unordered_map iteration order.
+            g_classNameToVtable->emplace(cname, vt);
         }
     }
 
