@@ -1484,10 +1484,10 @@ void PatchFadePrefabBlueprint(uintptr_t bpAddr) {
         return;
     }
 
-    // Clone UIScreenRenderEntityData (0x100) + ScreenData (0x28, LayoutWithSafeZone = 0) with ZERO
-    // EventConnections targeting it: stays dormant (m_enabled=0, mScreen=nullptr) during Freedrive load
-    // and is enabled once RacerHUD/CopHUD finishes harvesting fonts & texture mappings, then persists
-    // untouched across crashes, wrecks, busts, and Hideout visits!
+    // Clone UIScreenRenderEntityData (0x100) + ScreenData (RaceUIScreenData 0x40 / UICppScreenData 0x28,
+    // LayoutWithSafeZone = 0) with ZERO EventConnections targeting it: stays dormant (m_enabled=0,
+    // mScreen=nullptr) during Freedrive load and is enabled once RacerHUD/CopHUD finishes harvesting
+    // fonts & texture mappings, then persists untouched across crashes, wrecks, busts, and Hideout visits!
     void* photoScreenData = CloneDataContainer(fadeScreenData, 0x100);
     if (!photoScreenData) {
         return;
@@ -1495,8 +1495,26 @@ void PatchFadePrefabBlueprint(uintptr_t bpAddr) {
     const auto psAddr = reinterpret_cast<uintptr_t>(photoScreenData);
     uintptr_t origCppScreenData = 0;
     if (SafeReadPtr(psAddr + 0x90, origCppScreenData) && IsPlausibleUserPtr(origCppScreenData)) {
-        if (void* clonedCppScreen = CloneDataContainer(reinterpret_cast<const void*>(origCppScreenData), 0x28)) {
-            *reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(clonedCppScreen) + 0x27) = 0; // LayoutWithSafeZone = false
+        uintptr_t screenDataVft = 0;
+        (void)SafeReadPtr(origCppScreenData, screenDataVft);
+        uintptr_t raceScreenVft = fb_patch::FindVtableForClass("RaceUIScreenData");
+        if (raceScreenVft == 0) raceScreenVft = kVtableRaceUIScreenData;
+        const bool isRaceScreenData = (screenDataVft == raceScreenVft);
+        const size_t screenDataSize = isRaceScreenData ? 0x40 : 0x28;
+        if (void* clonedCppScreen = CloneDataContainer(reinterpret_cast<const void*>(origCppScreenData), screenDataSize)) {
+            const auto csAddr = reinterpret_cast<uintptr_t>(clonedCppScreen);
+            const char* screenName = nullptr;
+            (void)SafeReadCStr(origCppScreenData + 0x10, screenName);
+            *reinterpret_cast<const char**>(csAddr + 0x10) = CloneCStringPermanent(screenName);
+            *reinterpret_cast<uint8_t*>(csAddr + 0x27) = 0; // LayoutWithSafeZone = false
+            if (isRaceScreenData) {
+                // RaceUIScreen::vt[8] (0x1407AF220) reads Vec3 Pivot at ScreenData+0x30 every frame;
+                // truncating to 0x28 caused an OOB read into the adjacent Windows heap header (NaN matrix!).
+                *reinterpret_cast<float*>(csAddr + 0x30) = 0.5f;
+                *reinterpret_cast<float*>(csAddr + 0x34) = 0.5f;
+                *reinterpret_cast<float*>(csAddr + 0x38) = 0.0f;
+                *reinterpret_cast<float*>(csAddr + 0x3C) = 0.0f;
+            }
             *reinterpret_cast<void**>(psAddr + 0x90) = clonedCppScreen;
         }
     }

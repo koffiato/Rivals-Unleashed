@@ -17,6 +17,7 @@ namespace ru::photomode::ui_detail {
 // Verified Frostbite DataContainer Vtable Fallbacks (also resolved dynamically via BlueprintPatcher)
 constexpr uintptr_t kVtableUIWidgetBlueprint        = 0x1414AB278ULL;
 constexpr uintptr_t kVtableUIScreenRenderEntityData = 0x1414AB838ULL;
+constexpr uintptr_t kVtableRaceUIScreenData         = 0x1415D2090ULL;
 constexpr uintptr_t kVtableUIElementLayerEntityData = 0x1414AB528ULL;
 constexpr uintptr_t kVtableWidgetRefEntityData      = 0x1414AB7D8ULL;
 constexpr uintptr_t kVtableRaceUIWidgetEntityData   = 0x1415C4820ULL;
