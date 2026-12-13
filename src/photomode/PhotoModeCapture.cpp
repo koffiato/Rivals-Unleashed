@@ -141,6 +141,7 @@ uint32_t g_targetW = 0;
 uint32_t g_targetH = 0;
 uint32_t g_phaseFramesElapsed = 0;
 uint32_t g_warmupStartFrameCount = 0;
+uint32_t g_t2xMinAdvanceFrames = 1U;
 bool g_scaleBumpApplied = false;
 
 // Background Win32 PNG encoder worker (strictly zero thread_local / zero .tls):
@@ -1729,10 +1730,13 @@ void MidHook_DrawViewPreResample(SafetyHookContext& ctx) {
                 g_phase = CapturePhase::WaitingScaleBump;
                 g_phaseAtomic.store(static_cast<uint32_t>(g_phase), std::memory_order_release);
             } else if (info.aaMode == 5) {
-                // No resize + SMAA T2x: 1 stationary warmup frame so camera freeze takes effect -> capture Frame N+1.
+                // No resize + SMAA T2x: wait 2 frames so both RGSS halves share snapshot state
+                // (Frame K+1 renders phase A with frozen camera, hidden HUD, and 6-ring captureBoost DoF;
+                // Frame K+2 blends phase B 50/50 with Frame K+1 without pulling pre-freeze Frame K).
                 g_targetW = info.wInt;
                 g_targetH = info.hInt;
                 g_warmupStartFrameCount = info.frameCount;
+                g_t2xMinAdvanceFrames = 2U;
                 g_phaseFramesElapsed = 0U;
                 g_phase = CapturePhase::WaitingT2xConverge;
                 g_phaseAtomic.store(static_cast<uint32_t>(g_phase), std::memory_order_release);
@@ -1775,6 +1779,7 @@ void MidHook_DrawViewPreResample(SafetyHookContext& ctx) {
                     g_targetW = info.wInt;
                     g_targetH = info.hInt;
                     g_warmupStartFrameCount = info.frameCount;
+                    g_t2xMinAdvanceFrames = 1U;
                     g_phaseFramesElapsed = 0U;
                     g_phase = CapturePhase::WaitingT2xConverge;
                     g_phaseAtomic.store(static_cast<uint32_t>(g_phase), std::memory_order_release);
@@ -1807,10 +1812,14 @@ void MidHook_DrawViewPreResample(SafetyHookContext& ctx) {
                 g_targetW = info.wInt;
                 g_targetH = info.hInt;
                 g_warmupStartFrameCount = info.frameCount;
+                g_t2xMinAdvanceFrames = 1U;
             }
 
             const ru::display::SmaaT2xViewStatus t2x = ru::display::GetSmaaT2xLastViewStatus(0U);
-            const bool advancedFrame = (info.frameCount != g_warmupStartFrameCount);
+            const uint32_t framesAdvanced = static_cast<uint32_t>(info.frameCount - g_warmupStartFrameCount);
+            const bool advancedFrame =
+                (framesAdvanced >= g_t2xMinAdvanceFrames) &&
+                (g_phaseFramesElapsed >= g_t2xMinAdvanceFrames);
             const bool t2xConverged =
                 advancedFrame &&
                 t2x.active &&
@@ -1959,6 +1968,7 @@ void ShutdownPhotoModeCapture(bool inDllMain) noexcept {
     AcquireSRWLockExclusive(&g_stateLock);
     restoreScale = g_scaleBumpApplied;
     g_scaleBumpApplied = false;
+    g_t2xMinAdvanceFrames = 1U;
     g_phase = CapturePhase::Idle;
     g_phaseAtomic.store(static_cast<uint32_t>(CapturePhase::Idle), std::memory_order_release);
     g_activeReq = CaptureRequest{};
@@ -2041,6 +2051,7 @@ bool RequestCapture(const CaptureRequest& req) noexcept {
     g_targetH = 0U;
     g_phaseFramesElapsed = 0U;
     g_warmupStartFrameCount = 0U;
+    g_t2xMinAdvanceFrames = 1U;
     g_scaleBumpApplied = false;
     g_phase = CapturePhase::Armed;
     g_phaseAtomic.store(static_cast<uint32_t>(CapturePhase::Armed), std::memory_order_release);
@@ -2062,6 +2073,7 @@ void CancelCapture() noexcept {
         g_targetH = 0U;
         g_phaseFramesElapsed = 0U;
         g_warmupStartFrameCount = 0U;
+        g_t2xMinAdvanceFrames = 1U;
         g_phase = CapturePhase::Idle;
         g_phaseAtomic.store(static_cast<uint32_t>(CapturePhase::Idle), std::memory_order_release);
         g_activeReq = CaptureRequest{};
