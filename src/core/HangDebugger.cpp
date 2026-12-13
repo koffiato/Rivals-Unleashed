@@ -548,7 +548,8 @@ LONG WINAPI Hooked_UnhandledExceptionFilter(PEXCEPTION_POINTERS ep) {
                              : 0;
             for (size_t i = 0; i < unwound.count && pos + 96 < sizeof(stackLine); ++i) {
                 char sym[96]{};
-                FormatAddressSymbol(unwound.frames[i], sym, sizeof(sym), true);
+                // Never take the Windows loader lock (GetModuleFileNameA) inside UnhandledExceptionFilter.
+                FormatAddressSymbol(unwound.frames[i], sym, sizeof(sym), false);
                 const int n = std::snprintf(
                     stackLine + pos,
                     sizeof(stackLine) - pos,
