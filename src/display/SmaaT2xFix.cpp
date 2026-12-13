@@ -67,6 +67,7 @@ constexpr uintptr_t kOffViewInternalHeight        = 0x329B4ULL; // uint32_t scal
 
 constexpr uintptr_t kOffRenderViewTransform       = 0x0000ULL;  // float[4][4] right/up/forward/trans (rows)
 constexpr uintptr_t kOffRenderViewJitterOffset    = 0x0040ULL;  // float2 (jx, jy) in screen fraction
+constexpr uintptr_t kOffRenderViewProjType        = 0x0060ULL;  // uint32_t projectionType (0 = perspective, non-zero = ortho)
 constexpr uintptr_t kOffRenderViewDirtyFlags      = 0x0090ULL;  // uint32_t dirty bitmask (bit 0 = matrices dirty)
 constexpr uintptr_t kOffRenderViewProjMatrix      = 0x02D0ULL;  // float[4][4] row-vector projection matrix
 
@@ -164,23 +165,59 @@ float3 YCoCgToRGB(float3 ycc)
     return saturate(float3(tmp + ycc.y, ycc.x + ycc.z, tmp - ycc.y));
 }
 
+// 5-tap Catmull-Rom bicubic history sampler (drops the 4 corner taps and renormalizes sumW in [63/64, 1.0]):
+// eliminates bilinear softening on moving cameras while preserving exact texel-center identity on static frames.
+float3 SampleHistoryCatmullRom5(float2 uv)
+{
+    float2 samplePos = uv * frameSize;
+    float2 texPos1   = floor(samplePos - 0.5) + 0.5;
+    float2 f         = samplePos - texPos1;
+    float2 f2        = f * f;
+    float2 f3        = f2 * f;
+
+    float2 w0  = f2 - 0.5 * (f3 + f);
+    float2 w1  = 1.5 * f3 - 2.5 * f2 + 1.0;
+    float2 w3  = 0.5 * (f3 - f2);
+    float2 w2  = 1.0 - w0 - w1 - w3;
+    float2 w12 = w1 + w2;
+
+    float2 texPos0  = (texPos1 - 1.0) * rcpFrame;
+    float2 texPos3  = (texPos1 + 2.0) * rcpFrame;
+    float2 texPos12 = (texPos1 + w2 / w12) * rcpFrame;
+
+    float wC   = w12.x * w12.y;
+    float wT   = w12.x * w0.y;
+    float wB   = w12.x * w3.y;
+    float wL   = w0.x  * w12.y;
+    float wR   = w3.x  * w12.y;
+    float sumW = wC + wT + wB + wL + wR;
+
+    float3 c =
+        prevColorTex.SampleLevel(linearClamp, float2(texPos12.x, texPos0.y),  0.0).rgb * wT +
+        prevColorTex.SampleLevel(linearClamp, float2(texPos0.x,  texPos12.y), 0.0).rgb * wL +
+        prevColorTex.SampleLevel(linearClamp, float2(texPos12.x, texPos12.y), 0.0).rgb * wC +
+        prevColorTex.SampleLevel(linearClamp, float2(texPos3.x,  texPos12.y), 0.0).rgb * wR +
+        prevColorTex.SampleLevel(linearClamp, float2(texPos12.x, texPos3.y),  0.0).rgb * wB;
+    return saturate(c / sumW);
+}
+
 // Ray-AABB intersection from prevYcc toward box center (Playdead/Inside TAA clip):
 // preserves hue/chroma on bright brake lights, police lightbars, and speculars without color clipping artifacts.
-// Returns the clamped color and outputs outClipRatio (0 = inside hull, >0 = how far outside hull prevSample was).
-float3 ClipAABB(float3 aabbMin, float3 aabbMax, float3 prevSample, out float outClipRatio)
+// Returns the clamped color and outputs raw outMaUnit (0 = inside hull, >1 = outside hull in half-extent units).
+float3 ClipAABB(float3 aabbMin, float3 aabbMax, float3 prevSample, out float outMaUnit)
 {
-    float3 pClip = 0.5 * (aabbMax + aabbMin);
-    float3 eClip = 0.5 * (aabbMax - aabbMin) + 1e-5;
-    float3 vClip = prevSample - pClip;
-    float3 vUnit = vClip / eClip;
-    float3 aUnit = abs(vUnit);
+    float3 pClip  = 0.5 * (aabbMax + aabbMin);
+    float3 eClip  = 0.5 * (aabbMax - aabbMin) + 1e-5;
+    float3 vClip  = prevSample - pClip;
+    float3 vUnit  = vClip / eClip;
+    float3 aUnit  = abs(vUnit);
     float  maUnit = max(aUnit.x, max(aUnit.y, aUnit.z));
     if (maUnit > 1.0)
     {
-        outClipRatio = saturate((maUnit - 1.0) / 3.0);
+        outMaUnit = maUnit;
         return pClip + vClip / maUnit;
     }
-    outClipRatio = 0.0;
+    outMaUnit = 0.0;
     return prevSample;
 }
 
@@ -235,10 +272,11 @@ float4 main(PSInput input) : SV_Target
         return curr;
     }
 
+    float2 currUV     = (float2(px) + 0.5) * rcpFrame;
     float2 prevNdc    = prevClip.xy / prevClip.w;
     float2 prevBestUV = float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
     float2 velocityUV = prevBestUV - bestUV;
-    float2 reprojUV   = input.uv + velocityUV;
+    float2 reprojUV   = currUV + velocityUV;
 
     // Reject samples reprojecting outside the previous frame viewport (and any NaN depth).
     if (!all(reprojUV >= 0.0 && reprojUV <= 1.0))
@@ -246,7 +284,7 @@ float4 main(PSInput input) : SV_Target
         return curr;
     }
 
-    float3 prevRgb = prevColorTex.SampleLevel(linearClamp, reprojUV, 0.0).rgb;
+    float3 prevRgb = SampleHistoryCatmullRom5(reprojUV);
 
     // 3. Full 3x3 YCoCg min/max neighborhood clamping around current SMAA 1x frame.
     //    SMAA T2x is a 2-frame FIR (no multi-frame IIR feedback loop), so using the true 3x3
@@ -266,17 +304,23 @@ float4 main(PSInput input) : SV_Target
     float3 minYcc = min(c11, min(min(min(c00, c10), min(c20, c01)), min(min(c21, c02), min(c12, c22))));
     float3 maxYcc = max(c11, max(max(max(c00, c10), max(c20, c01)), max(max(c21, c02), max(c12, c22))));
 
-    float  clipRatio  = 0.0;
+    float  maUnit     = 0.0;
     float3 prevYcc    = RGBToYCoCg(prevRgb);
-    float3 clampedYcc = ClipAABB(minYcc, maxYcc, prevYcc, clipRatio);
+    float3 clampedYcc = ClipAABB(minYcc, maxYcc, prevYcc, maUnit);
     float3 clampedRgb = YCoCgToRGB(clampedYcc);
 
-    // 4. True symmetric 2-frame RGSS FIR blend:
-    //    Hold exact 0.50 weight whenever prevYcc lies inside the 3x3 YCoCg hull so the resolved
-    //    pixel centroid stays locked at (0, 0) on both even (+0.25,-0.25) and odd (-0.25,+0.25)
-    //    jitter phases. Taper gently (0.50 -> 0.35) only when ClipAABB rejects a genuine mismatch.
-    float blendW = lerp(maxBlendWeight, 0.35, clipRatio);
-    float3 finalRgb = lerp(curr.rgb, clampedRgb, blendW);
+    // 4. True symmetric 2-frame RGSS FIR blend with dual-gated rejection taper:
+    //    Hold exact 0.50 weight whenever prevYcc lies inside the 3x3 YCoCg hull (keeping the
+    //    resolved pixel centroid locked at (0, 0) on both +/-0.25 px jitter phases) or when the
+    //    clamped RGB delta is within 8-bit flat-gradient noise (~4/255). Taper smoothly to 0.0
+    //    when ClipAABB rejects a genuine mismatch (moving cars, disocclusions) so rejected pixels
+    //    fall back to crisp current-frame SMAA 1x instead of smearing 3x3 hull extrema.
+    float3 excess    = abs(prevRgb - clampedRgb);
+    float  absExcess = max(excess.x, max(excess.y, excess.z));
+    float  relReject = smoothstep(1.0, 2.5, maUnit);
+    float  absReject = smoothstep(0.015, 0.08, absExcess);
+    float  blendW    = maxBlendWeight * (1.0 - relReject * absReject);
+    float3 finalRgb  = lerp(curr.rgb, clampedRgb, blendW);
 
     return float4(finalRgb, curr.a);
 }
@@ -419,6 +463,8 @@ bool ComputeReprojectionMatrixFromViewsSeh(
     float prevProjF[16]{};
     float currJitter[2]{};
     float prevJitter[2]{};
+    uint32_t currProjType = 0;
+    uint32_t prevProjType = 0;
     uint8_t nativeCut = 1;
     uint32_t viewIndex = 0;
     uint32_t width = 0;
@@ -465,6 +511,9 @@ bool ComputeReprojectionMatrixFromViewsSeh(
             }
         }
 
+        currProjType = *reinterpret_cast<const uint32_t*>(currViewAddr + kOffRenderViewProjType);
+        prevProjType = *reinterpret_cast<const uint32_t*>(prevViewAddr + kOffRenderViewProjType);
+
         std::memcpy(currXf,     reinterpret_cast<const void*>(currViewAddr + kOffRenderViewTransform),    sizeof(currXf));
         std::memcpy(prevXf,     reinterpret_cast<const void*>(prevViewAddr + kOffRenderViewTransform),    sizeof(prevXf));
         std::memcpy(currJitter, reinterpret_cast<const void*>(currViewAddr + kOffRenderViewJitterOffset), sizeof(currJitter));
@@ -475,10 +524,13 @@ bool ComputeReprojectionMatrixFromViewsSeh(
         return false;
     }
 
+    const bool isOrtho = (currProjType != 0U) || (prevProjType != 0U);
+
     // Build un-jittered projection matrices in double precision.
-    // Verified from buildProjectionMatrix (0x1405A064D..0x1405A0797):
-    //   m20_jittered = m20_unjittered + 2.0 * jitter.x
-    //   m21_jittered = m21_unjittered + 2.0 * jitter.y
+    // Verified from buildProjectionMatrix (0x1405A0530):
+    //   perspective (projType == 0): m20_jittered = m20_unjittered + 2.0 * jitter.x,
+    //                                m21_jittered = m21_unjittered + 2.0 * jitter.y.
+    //   orthographic (projType != 0): bypass temporal reprojection cleanly (isCut = true).
     double currProj[4][4]{};
     double prevProj[4][4]{};
     for (int r = 0; r < 4; ++r) {
@@ -487,10 +539,12 @@ bool ComputeReprojectionMatrixFromViewsSeh(
             prevProj[r][c] = static_cast<double>(prevProjF[r * 4 + c]);
         }
     }
-    currProj[2][0] -= 2.0 * static_cast<double>(currJitter[0]);
-    currProj[2][1] -= 2.0 * static_cast<double>(currJitter[1]);
-    prevProj[2][0] -= 2.0 * static_cast<double>(prevJitter[0]);
-    prevProj[2][1] -= 2.0 * static_cast<double>(prevJitter[1]);
+    if (!isOrtho) {
+        currProj[2][0] -= 2.0 * static_cast<double>(currJitter[0]);
+        currProj[2][1] -= 2.0 * static_cast<double>(currJitter[1]);
+        prevProj[2][0] -= 2.0 * static_cast<double>(prevJitter[0]);
+        prevProj[2][1] -= 2.0 * static_cast<double>(prevJitter[1]);
+    }
 
     // Camera-relative world transforms (matches WorldRenderer 0x1406E1190..0x1406E14BA):
     //   currWorldRel = [curr.right, curr.up, curr.forward, (0, 0, 0, 1)]
@@ -513,7 +567,7 @@ bool ComputeReprojectionMatrixFromViewsSeh(
 
     double invCurrProj[4][4]{};
     double prevViewRel[4][4]{};
-    bool mathOk = InvertMat4d(currProj, invCurrProj) && InvertMat4d(prevCamRel, prevViewRel);
+    bool mathOk = !isOrtho && InvertMat4d(currProj, invCurrProj) && InvertMat4d(prevCamRel, prevViewRel);
 
     double tmp1[4][4]{};
     double tmp2[4][4]{};
@@ -693,7 +747,7 @@ bool EnsureD3DResourcesLocked(ID3D11Device* device, bool& outDeviceChanged) noex
         return false;
     }
 
-    log::Info("SmaaT2xFix: compiled custom FP32 depth-reprojection + YCoCg 3x3 clamp ps_5_0 shader.");
+    log::Info("SmaaT2xFix: compiled custom FP32 depth-reprojection + Catmull-Rom + YCoCg 3x3 clamp ps_5_0 shader.");
     return true;
 }
 
@@ -769,6 +823,7 @@ bool ExecuteCustomTemporalReprojectionSeh(
     bool ok = false;
     bool boundDepthTex = false;
     bool swappedPsAndCb1 = false;
+    ID3D11Buffer* prevPsCb1 = nullptr;
     FnCtxSetTexture fnSetTexCleanup = nullptr;
     uint32_t paramMainTex4Cleanup = 0;
     FrostbiteSamplerDesc linearClamp{};
@@ -822,7 +877,6 @@ bool ExecuteCustomTemporalReprojectionSeh(
 
             // 3. Swap PS to our custom ps_5_0 and bind cb1 (Frostbite's flushState at 0x1405EE0D0
             //    only touches cb0 and never overwrites PSSetShader or cb1).
-            ID3D11Buffer* prevPsCb1 = nullptr;
             d3dCtx->PSGetConstantBuffers(1, 1, &prevPsCb1);
             d3dCtx->PSSetShader(psLocal, nullptr, 0);
             swappedPsAndCb1 = true;
@@ -841,10 +895,6 @@ bool ExecuteCustomTemporalReprojectionSeh(
             boundDepthTex = false;
 
             d3dCtx->PSSetConstantBuffers(1, 1, &prevPsCb1);
-            if (prevPsCb1) {
-                prevPsCb1->Release();
-                prevPsCb1 = nullptr;
-            }
             d3dCtx->PSSetShader(nullptr, nullptr, 0);
             *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedPS) = nullptr;
             swappedPsAndCb1 = false;
@@ -881,12 +931,15 @@ bool ExecuteCustomTemporalReprojectionSeh(
     }
     if (swappedPsAndCb1) {
         __try {
-            ID3D11Buffer* nullCb = nullptr;
-            d3dCtx->PSSetConstantBuffers(1, 1, &nullCb);
+            d3dCtx->PSSetConstantBuffers(1, 1, &prevPsCb1);
             d3dCtx->PSSetShader(nullptr, nullptr, 0);
             *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedPS) = nullptr;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
+    }
+    if (prevPsCb1) {
+        prevPsCb1->Release();
+        prevPsCb1 = nullptr;
     }
 
     psLocal->Release();
