@@ -77,6 +77,14 @@ namespace {
 //        rotational speed / normalized PWM duty (F_ERM = m * r * omega^2 ~ u_ERM^2). Driving an
 //        Xbox trigger motor at 1.0f full blast for 50 ms sounds harsh; equating normalized physical
 //        force (u_ERM^2 = u_linear = 0.20) yields u_ERM = sqrt(0.20) ~= 0.4472136f over 50 ms.
+//    - Native RaceVehicleTransmissionController FSM (Slice #80, verified NFS14.exe v1.4.0.0 x64):
+//        ClientRaceVehicleEntity (+0x618) -> ClientRaceVehicleComponent (+0x258) -> RaceVehicle*
+//        (primary vtable 0x1414D0790) -> +0x1788 RaceVehicleTransmissionController (0x190 B):
+//          +0x140 int32_t m_targetGear, +0x148 RaceCarTuningData* m_tuningData,
+//          +0x150 int32_t m_shiftState (14-state FSM: 6..8 upshift, 10..12 downshift, 9 clutch-hold)
+//        Triggers Unbound's exact 50 ms RT shift pulse on shift initiation rather than waiting
+//        until the end of state 7 for ClientRaceVehicleComponent +0xAD0 float gear writes, while
+//        filtering Neutral/Reverse/ClutchHold transitions.
 //    - Lateral cornering/drift scrub, collisions, road surface roughness, and engine/NOS
 //      vibration remain strictly on the 2 chassis motors (matching XBSXRumbleHandler
 //      0x141A85D80 & 0x141A832C0 and PS5RumbleConfigAsset).
@@ -85,6 +93,16 @@ constexpr uintptr_t kAddrXInputPadUpdateRumble   = 0x14034D260ULL;
 constexpr uintptr_t kAddrXInputSetStateThunk     = 0x140D0BFE2ULL;
 constexpr uintptr_t kAddrXInputSetStateIatSlot   = 0x1413AB148ULL;
 constexpr uintptr_t kAddrVehicleContinuousRumble = 0x1407C7D70ULL;
+
+constexpr uintptr_t kVtableRaceVehicle           = 0x1414D0790ULL;
+
+constexpr int32_t kShiftStateOff                 = 0;
+constexpr int32_t kShiftStateUpShiftClutchOut    = 6;
+constexpr int32_t kShiftStateUpShiftClutchIn     = 8;
+constexpr int32_t kShiftStateClutchHold          = 9;
+constexpr int32_t kShiftStateDownShiftClutchOut  = 10;
+constexpr int32_t kShiftStateDownShiftClutchIn   = 12;
+constexpr int32_t kShiftStateCoastingInGear      = 13;
 
 constexpr uintptr_t kAddrPadRumbleSingletonPtr   = 0x141D037E8ULL;
 constexpr uintptr_t kAddrLocalPlayerVehiclePtr   = 0x141D89B58ULL;
@@ -248,11 +266,15 @@ struct VehicleTelemetrySnapshot {
 
 SRWLOCK g_telemetryLock = SRWLOCK_INIT;
 VehicleTelemetrySnapshot g_latestTelemetry{};
-ULONGLONG g_latestTelemetryTick   = 0;
-float g_prevGear                  = 0.0f;
-bool g_gearShiftPending           = false;
-ULONGLONG g_gearShiftDetectedTick = 0;
-ULONGLONG g_gearShiftUntilTick    = 0;
+const void* g_lastVehicleEntity      = nullptr;
+ULONGLONG g_latestTelemetryTick      = 0;
+float g_prevGear                     = 0.0f;
+int32_t g_prevShiftState             = -1;
+bool g_prevNativeTransValid          = false;
+bool g_gearShiftPending              = false;
+ULONGLONG g_gearShiftDetectedTick    = 0;
+ULONGLONG g_gearShiftUntilTick       = 0;
+std::atomic<bool> g_loggedNativeTrans{false};
 
 // Official Frostbite console trigger constants ported from NeedForSpeedUnbound.exe:
 //   XBSXRumbleConfigAsset (`audio/vehicles/shared/xbsx_rumble_config_default` @ 0x2B806280)
@@ -316,6 +338,7 @@ __forceinline float Clamp01(float v) noexcept {
 // ============================================================================
 
 struct RawVehicleComponentProps {
+    const void* compPtr;
     float gear;
     float throttle;
     float brake;
@@ -326,9 +349,17 @@ struct RawVehicleComponentProps {
     bool valid;
 };
 
+struct RawNativeTransmissionState {
+    int32_t currentGear;
+    int32_t targetGear;
+    int32_t shiftState;
+    bool valid;
+};
+
 // Verified offsets on ClientRaceVehicleEntity (rcx == [0x141D89B58]) and its
 // ClientRaceVehicleComponent ([entity + 0x618]), where each ProxyPropertyWriter<float>
 // stores its live float m_value at propertyOffset + 0x18 (see 0x140822685..0x140822A80):
+//   +0x258: RaceVehicle* m_vehiclePhysics (primary vtable 0x1414D0790)
 //   +0xAB8 (+0x18 = +0xAD0): Gear
 //   +0xD10 (+0x18 = +0xD28): Throttle
 //   +0xD88 (+0x18 = +0xDA0): Brake
@@ -352,6 +383,7 @@ bool ReadVehicleComponentPropsSeh(const void* vehicleEntity, RawVehicleComponent
             return false;
         }
 
+        out->compPtr  = comp;
         out->gear     = *reinterpret_cast<const float*>(comp + 0xAD0);
         out->throttle = *reinterpret_cast<const float*>(comp + 0xD28);
         out->brake    = *reinterpret_cast<const float*>(comp + 0xDA0);
@@ -364,6 +396,44 @@ bool ReadVehicleComponentPropsSeh(const void* vehicleEntity, RawVehicleComponent
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         out->valid = false;
         return false;
+    }
+}
+
+// Separate SEH reader for RaceVehicle::m_transmissionCtrl ([comp + 0x258] -> RaceVehicle*,
+// verified vtable 0x1414D0790) so any validation miss degrades cleanly to legacy gear fallback
+// without disturbing the 4-wheel longitudinal slip pipeline.
+void ReadNativeTransmissionStateSeh(const void* compPtr, RawNativeTransmissionState* out) noexcept {
+    if (out == nullptr) {
+        return;
+    }
+    *out = {};
+    if (compPtr == nullptr) {
+        return;
+    }
+    __try {
+        const auto* comp = static_cast<const uint8_t*>(compPtr);
+        const auto* raceVehicle = *reinterpret_cast<const uint8_t* const*>(comp + 0x258);
+        if (raceVehicle == nullptr ||
+            *reinterpret_cast<const uintptr_t*>(raceVehicle) != kVtableRaceVehicle) {
+            return;
+        }
+
+        const auto* transCtrl = *reinterpret_cast<const uint8_t* const*>(raceVehicle + 0x1788);
+        if (transCtrl == nullptr) {
+            return;
+        }
+        const void* tuningData   = *reinterpret_cast<const void* const*>(transCtrl + 0x148);
+        const int32_t shiftState = *reinterpret_cast<const int32_t*>(transCtrl + 0x150);
+        if (tuningData != nullptr &&
+            shiftState >= kShiftStateOff &&
+            shiftState <= kShiftStateCoastingInGear) {
+            out->currentGear = *reinterpret_cast<const int32_t*>(raceVehicle + 0x954);
+            out->targetGear  = *reinterpret_cast<const int32_t*>(transCtrl + 0x140);
+            out->shiftState  = shiftState;
+            out->valid       = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *out = {};
     }
 }
 
@@ -1043,6 +1113,12 @@ void __fastcall hkVehicleContinuousRumble(
         return;
     }
 
+    RawNativeTransmissionState trans{};
+    ReadNativeTransmissionStateSeh(props.compPtr, &trans);
+    if (trans.valid && !g_loggedNativeTrans.exchange(true, std::memory_order_acq_rel)) {
+        ru::log::Info("ImpulseTriggers: native RaceVehicleTransmissionController FSM attached.");
+    }
+
     const float sFL       = fb::SanitizeFinite(props.slipFL);
     const float sFR       = fb::SanitizeFinite(props.slipFR);
     const float sRL       = fb::SanitizeFinite(props.slipRL);
@@ -1051,22 +1127,64 @@ void __fastcall hkVehicleContinuousRumble(
     const ULONGLONG nowMs = GetMonotonicTimeMs();
 
     AcquireSRWLockExclusive(&g_telemetryLock);
+    const bool vehicleSwapped = (g_lastVehicleEntity != vehicleEntity);
     const bool wasStale =
+        vehicleSwapped ||
         (g_latestTelemetryTick == 0) ||
         (nowMs > g_latestTelemetryTick && (nowMs - g_latestTelemetryTick) > kTelemetryStaleTimeoutMs);
     if (wasStale) {
-        g_prevGear           = gear;
-        g_gearShiftPending   = false;
-        g_gearShiftUntilTick = 0;
+        g_lastVehicleEntity    = vehicleEntity;
+        g_prevGear             = gear;
+        g_prevShiftState       = trans.valid ? trans.shiftState : -1;
+        g_prevNativeTransValid = trans.valid;
+        g_gearShiftPending     = false;
+        g_gearShiftUntilTick   = 0;
     }
 
     g_latestTelemetry.frontWheelSlip = 0.5f * (sFL + sFR);
     g_latestTelemetry.rearWheelSlip  = 0.5f * (sRL + sRR);
 
-    // Gearshift edge detection (native RaceVehicle::getGear encoding: 0 = R, 1 = N, 2..9 = 1st..8th).
-    if (!wasStale && gear >= 2.0f && g_prevGear >= 2.0f && std::fabs(gear - g_prevGear) >= 0.5f) {
-        g_gearShiftPending      = true;
-        g_gearShiftDetectedTick = nowMs;
+    if (trans.valid) {
+        const int32_t curState = trans.shiftState;
+        if (!wasStale && g_prevNativeTransValid) {
+            const bool wasUpshifting =
+                (g_prevShiftState >= kShiftStateUpShiftClutchOut &&
+                 g_prevShiftState <= kShiftStateUpShiftClutchIn);
+            const bool isUpshifting =
+                (curState >= kShiftStateUpShiftClutchOut &&
+                 curState <= kShiftStateUpShiftClutchIn);
+
+            const bool wasDownshifting =
+                (g_prevShiftState >= kShiftStateDownShiftClutchOut &&
+                 g_prevShiftState <= kShiftStateDownShiftClutchIn);
+            const bool isDownshifting =
+                (curState >= kShiftStateDownShiftClutchOut &&
+                 curState <= kShiftStateDownShiftClutchIn);
+
+            const bool upshiftTriggered =
+                !wasUpshifting && isUpshifting &&
+                (trans.currentGear >= 2 || trans.targetGear >= 2);
+            const bool downshiftTriggered =
+                !wasDownshifting && isDownshifting &&
+                trans.targetGear >= 2 &&
+                ((g_prevShiftState != kShiftStateClutchHold) ||
+                 (trans.currentGear >= 2 && trans.targetGear < trans.currentGear));
+
+            if (upshiftTriggered || downshiftTriggered) {
+                g_gearShiftPending      = true;
+                g_gearShiftDetectedTick = nowMs;
+            }
+        }
+        g_prevShiftState       = curState;
+        g_prevNativeTransValid = true;
+    } else {
+        // Fallback gearshift edge detection (native RaceVehicle::getGear: 0 = R, 1 = N, 2..9 = 1st..8th).
+        if (!wasStale && gear >= 2.0f && g_prevGear >= 2.0f && std::fabs(gear - g_prevGear) >= 0.5f) {
+            g_gearShiftPending      = true;
+            g_gearShiftDetectedTick = nowMs;
+        }
+        g_prevShiftState       = -1;
+        g_prevNativeTransValid = false;
     }
     g_prevGear = gear;
 
@@ -1077,10 +1195,13 @@ void __fastcall hkVehicleContinuousRumble(
 void ClearTelemetryForSimulationPauseOnce() noexcept {
     if (!g_pauseTelemetryCleared.exchange(true, std::memory_order_acq_rel)) {
         AcquireSRWLockExclusive(&g_telemetryLock);
-        g_latestTelemetry     = {};
-        g_latestTelemetryTick = 0;
-        g_gearShiftPending    = false;
-        g_gearShiftUntilTick  = 0;
+        g_latestTelemetry      = {};
+        g_lastVehicleEntity    = nullptr;
+        g_latestTelemetryTick  = 0;
+        g_prevShiftState       = -1;
+        g_prevNativeTransValid = false;
+        g_gearShiftPending     = false;
+        g_gearShiftUntilTick   = 0;
         ReleaseSRWLockExclusive(&g_telemetryLock);
     }
 }
@@ -1612,14 +1733,18 @@ void ShutdownImpulseTriggerSupport(bool inDllMain) {
     g_slot0Connected.store(false, std::memory_order_release);
     g_slot0LastSeenMs.store(0ULL, std::memory_order_release);
     g_pauseTelemetryCleared.store(false, std::memory_order_release);
+    g_loggedNativeTrans.store(false, std::memory_order_release);
     for (auto& flag : g_pauseXInputSilenced) {
         flag.store(false, std::memory_order_release);
     }
 
     AcquireSRWLockExclusive(&g_telemetryLock);
     g_latestTelemetry       = {};
+    g_lastVehicleEntity     = nullptr;
     g_latestTelemetryTick   = 0;
     g_prevGear              = 0.0f;
+    g_prevShiftState        = -1;
+    g_prevNativeTransValid  = false;
     g_gearShiftPending      = false;
     g_gearShiftDetectedTick = 0;
     g_gearShiftUntilTick    = 0;
