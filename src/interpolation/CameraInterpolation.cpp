@@ -1476,4 +1476,34 @@ float GetLastCinebotTargetDistance() noexcept {
     return g_lastCinebotTargetDist.load(std::memory_order_acquire);
 }
 
+bool TryEvaluateInterpolatedCameraTransform(
+    const void* cameraPtr,
+    float interpolationFactor,
+    fb::LinearTransform& outTransform) noexcept {
+    if (!cameraPtr ||
+        g_photoModeCallback.load(std::memory_order_acquire) != nullptr ||
+        ru::engine::IsSimulationPaused()) {
+        return false;
+    }
+    const auto stPtr = s_cameraStates->FindShared(
+        const_cast<CinebotCameraNative*>(reinterpret_cast<const CinebotCameraNative*>(cameraPtr)));
+    if (!stPtr) {
+        return false;
+    }
+    const CinebotInterpState& st = *stPtr;
+    if (!st.useFrameInterpolation || !st.hasValidShot) {
+        return false;
+    }
+    const float rawFactor = std::isfinite(interpolationFactor) ? interpolationFactor : 1.0f;
+    const float t = fb::clamp(rawFactor, 0.0f, 1.0f);
+    const fb::Vec3 interpPos = LerpVec3(st.prevPosition, st.currentPosition, t);
+    const fb::Quat interpRot = fb::slerp(st.prevOrientation, st.currentOrientation, t);
+    const fb::LinearTransform interpTransform(interpRot, interpPos);
+    if (!fb::IsFiniteLinearTransform(interpTransform)) {
+        return false;
+    }
+    outTransform = interpTransform;
+    return true;
+}
+
 } // namespace ru::interp

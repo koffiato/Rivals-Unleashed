@@ -11,6 +11,7 @@
 #include "core/SideTable.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
+#include "interpolation/CameraInterpolation.h"
 #include "interpolation/VehicleInterpolation.h"
 
 #include <windows.h>
@@ -242,7 +243,6 @@ void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
         return;
     }
 
-    const fb::LinearTransform& cameraTransform = activeCamera->getTransform();
     auto st = s_screenEffectStates->GetOrCreateShared(this);
 
     if (info.updatePass == fb::UpdatePass_PostSim) {
@@ -284,9 +284,16 @@ void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
         return;
     }
 
-    if (st->simInitialized) {
-        const float t = fb::clamp(info.interpolationFactor, 0.0f, 1.0f);
+    // ClientLevel::postFrameUpdate (0x140281B85) runs before ClientCameraViewManager::postFrameUpdate
+    // (0x140281C46), so activeCamera->getTransform() is still 1 render frame behind info.interpolationFactor.
+    // Rotating current-t vehicle velocity by a 1-frame-stale camera injects |V| * omega * dt_frame lateral
+    // velocity jitter (~3-6 px horizontal HUD snap on 30 Hz sim-tick frames) and shifts getRotationZ()
+    // onto the previous frame's dt. Evaluate the active CinebotCamera at the exact same t first.
+    const float t = fb::clamp(info.interpolationFactor, 0.0f, 1.0f);
+    fb::LinearTransform cameraTransform = activeCamera->getTransform();
+    (void)TryEvaluateInterpolatedCameraTransform(activeCamera, t, cameraTransform);
 
+    if (st->simInitialized) {
         const fb::Vec3 lerpVel = LerpVec3(st->prevVehicleVel, st->currentVehicleVel, t);
         m_velocity = fb::invRotate(lerpVel, cameraTransform);
 
@@ -604,6 +611,10 @@ void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
 // ============================================================================
 
 ru::NoDestruct<SafetyHookMid> s_uiCursorMidHook{};
+ru::NoDestruct<SafetyHookMid> s_uiCursorAccelMidHook{};
+ru::NoDestruct<SafetyHookMid> s_uiCursorIntegrateMidHook{};
+ru::NoDestruct<SafetyHookMid> s_uiMapZoomMidHook{};
+ru::NoDestruct<SafetyHookMid> s_uiMapPanMidHook{};
 ru::NoDestruct<SafetyHookMid> s_allDriveMapRingMidHook{};
 ru::NoDestruct<SafetyHookMid> s_hudBarRenderMidHook{};
 ru::NoDestruct<SafetyHookMid> s_hudMeterRenderMidHook{};
@@ -1191,28 +1202,157 @@ void ApplyUIAndWorldInterpolation() {
         }
     }
 
-    // 2. Map UI cursor exponential friction: unconditionally stable (0, 1] even across loading/Alt-Tab dt spikes.
-    TryInstallVerifiedMidHook(
-        0x1409AAAD5ULL,
-        0x1409AA8E0ULL,
-        0x1409AAC9EULL,
-        [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
-            if (!ctx.rsi || !ctx.rbx) {
-                return;
-            }
-            const float dT = std::max(0.0f, ctx.xmm10.f32[0]);
-            const float frictionalForce = *reinterpret_cast<const float*>(ctx.rsi + 0x108);
-            const __m128 currentForce = _mm_loadu_ps(reinterpret_cast<const float*>(ctx.rbx + 0x200));
-            constexpr float kDt30 = 1.0f / 30.0f;
-            const float base = fb::clamp(1.0f - frictionalForce, 0.0001f, 1.0f);
-            const float stepRatio = fb::clamp(dT / kDt30, 0.0f, 10.0f);
-            const float speedMul = std::pow(base, stepRatio);
-            const __m128 scaled = _mm_mul_ps(currentForce, _mm_set1_ps(speedMul));
-            _mm_storeu_ps(ctx.xmm0.f32, scaled);
-        },
-        s_uiCursorMidHook,
-        "MapUiCursorFriction");
+    // 2. Map UI cursor, zoom, and pan-follow framerate independence (SubMenuMapWidget::update
+    //    0x1409AA8E0..0x1409AAC9E and SubMenuMapWidget::updateZoomAndPan 0x1409B4AF0..0x1409B4EEE).
+    //    Vanilla integrates pos += dT * vel * dT (quadratic dT^2 -> ~1.8x sim-tick frame-time surge),
+    //    adds unscaled accel/snap impulse to vel every frame, integrates zoom += dT * zoomVel * dT,
+    //    and applies AlignPanSpeed pan-follow unscaled by dT.
+    {
+        constexpr uint8_t kSigMapCursorFriction[7]  = {0x0F, 0x29, 0x83, 0x00, 0x02, 0x00, 0x00};
+        constexpr uint8_t kSigMapCursorAccel[7]     = {0x0F, 0x58, 0x93, 0x00, 0x02, 0x00, 0x00};
+        constexpr uint8_t kSigMapCursorIntegrate[7] = {0x0F, 0x59, 0x8B, 0x00, 0x02, 0x00, 0x00};
+        constexpr uint8_t kSigMapZoomIntegrate[8]   = {0xF3, 0x0F, 0x58, 0x91, 0xE8, 0x04, 0x00, 0x00};
+        constexpr uint8_t kSigMapPanFollow[8]       = {0x0F, 0x5C, 0x4C, 0x24, 0x30, 0x0F, 0x59, 0xC8};
+
+        // 2a. Exponential cursor friction: vel *= (1 - f)^(dT / dt30).
+        TryInstallVerifiedMidHook(
+            0x1409AAAD5ULL,
+            0x1409AA8E0ULL,
+            0x1409AAC9EULL,
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                if (!ctx.rsi || !ctx.rbx) {
+                    return;
+                }
+                const float rawDt = ctx.xmm10.f32[0];
+                const float dT = (std::isfinite(rawDt) && rawDt > 0.0f) ? rawDt : 0.0f;
+                const float frictionalForce = *reinterpret_cast<const float*>(ctx.rsi + 0x108);
+                const __m128 currentForce = _mm_loadu_ps(reinterpret_cast<const float*>(ctx.rbx + 0x200));
+                constexpr float kDt30 = 1.0f / 30.0f;
+                const float base = fb::clamp(1.0f - frictionalForce, 0.0001f, 1.0f);
+                const float stepRatio = fb::clamp(dT / kDt30, 0.0f, 10.0f);
+                const float speedMul = std::pow(base, stepRatio);
+                const __m128 scaled = _mm_mul_ps(currentForce, _mm_set1_ps(speedMul));
+                _mm_storeu_ps(ctx.xmm0.f32, scaled);
+            },
+            s_uiCursorMidHook,
+            "MapUiCursorFriction",
+            kSigMapCursorFriction,
+            sizeof(kSigMapCursorFriction));
+
+        // 2b. Exact continuous-time impulse scaling so steady-state velocity a/f and ramp match 30 FPS:
+        //     vel_next = r * vel + a * (1 - r) / f, where r = (1 - f)^(dT / dt30).
+        TryInstallVerifiedMidHook(
+            0x1409AAB6EULL,
+            0x1409AA8E0ULL,
+            0x1409AAC9EULL,
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                if (!ctx.rsi) {
+                    return;
+                }
+                const float rawDt = ctx.xmm10.f32[0];
+                const float dT = (std::isfinite(rawDt) && rawDt > 0.0f) ? rawDt : 0.0f;
+                const float frictionalForce = *reinterpret_cast<const float*>(ctx.rsi + 0x108);
+                constexpr float kDt30 = 1.0f / 30.0f;
+                const float stepRatio = fb::clamp(dT / kDt30, 0.0f, 10.0f);
+                float impulseScale = stepRatio;
+                if (std::isfinite(frictionalForce) && frictionalForce > 1e-5f) {
+                    const float base = fb::clamp(1.0f - frictionalForce, 0.0001f, 1.0f);
+                    impulseScale = (1.0f - std::pow(base, stepRatio)) / frictionalForce;
+                }
+                if (std::isfinite(impulseScale)) {
+                    const __m128 accel = _mm_loadu_ps(ctx.xmm2.f32);
+                    _mm_storeu_ps(ctx.xmm2.f32, _mm_mul_ps(accel, _mm_set1_ps(impulseScale)));
+                }
+            },
+            s_uiCursorAccelMidHook,
+            "MapUiCursorAccel",
+            kSigMapCursorAccel,
+            sizeof(kSigMapCursorAccel));
+
+        // 2c. Linearize cursor position integration: pos += (dT * vel) * kDt30 instead of dT * vel * dT.
+        TryInstallVerifiedMidHook(
+            0x1409AAB8EULL,
+            0x1409AA8E0ULL,
+            0x1409AAC9EULL,
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                constexpr float kDt30 = 1.0f / 30.0f;
+                const float rawDt = ctx.xmm10.f32[0];
+                const float dT = (std::isfinite(rawDt) && rawDt > 0.0f) ? fb::clamp(rawDt, 0.0f, 0.333f) : 0.0f;
+                _mm_storeu_ps(ctx.xmm1.f32, _mm_set1_ps(dT));
+                _mm_storeu_ps(ctx.xmm0.f32, _mm_set1_ps(kDt30));
+            },
+            s_uiCursorIntegrateMidHook,
+            "MapUiCursorIntegrate",
+            kSigMapCursorIntegrate,
+            sizeof(kSigMapCursorIntegrate));
+
+        // 2d. Linearize map zoom integration: zoom += dT * zoomVel * kDt30 instead of dT * zoomVel * dT.
+        TryInstallVerifiedMidHook(
+            0x1409B4B4AULL,
+            0x1409B4AF0ULL,
+            0x1409B4EEEULL,
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                float zoomVel = 0.0f;
+                if (!ru::seh::IsPlausibleUserPtr(ctx.rcx) ||
+                    !ru::seh::SafeReadF32(ctx.rcx + 0x4F4ULL, zoomVel) ||
+                    !std::isfinite(zoomVel)) {
+                    return;
+                }
+                constexpr float kDt30 = 1.0f / 30.0f;
+                const float rawDt = ctx.xmm1.f32[0];
+                const float dT = (std::isfinite(rawDt) && rawDt > 0.0f) ? fb::clamp(rawDt, 0.0f, 0.333f) : 0.0f;
+                const float deltaZoom = dT * zoomVel * kDt30;
+                if (std::isfinite(deltaZoom)) {
+                    ctx.xmm2.f32[0] = deltaZoom;
+                }
+            },
+            s_uiMapZoomMidHook,
+            "MapUiZoomIntegrate",
+            kSigMapZoomIntegrate,
+            sizeof(kSigMapZoomIntegrate));
+
+        // 2e. Scale AlignPanSpeed exponential map pan-follow to match vanilla 30 FPS convergence rate.
+        TryInstallVerifiedMidHook(
+            0x1409B4CBDULL,
+            0x1409B4AF0ULL,
+            0x1409B4EEEULL,
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                uintptr_t screenPtr = 0;
+                float rawDt = 0.0f;
+                if (!ru::seh::IsPlausibleUserPtr(ctx.rcx) ||
+                    !ru::seh::SafeReadPtr(ctx.rcx + 0xA0ULL, screenPtr) ||
+                    !ru::seh::IsPlausibleUserPtr(screenPtr) ||
+                    !ru::seh::SafeReadF32(screenPtr + 0x68ULL, rawDt) ||
+                    !std::isfinite(rawDt)) {
+                    return;
+                }
+                constexpr float kDt30 = 1.0f / 30.0f;
+                const float dT = (rawDt > 0.0f) ? rawDt : 0.0f;
+                const float stepRatio = fb::clamp(dT / kDt30, 0.0f, 10.0f);
+                const float alignPanSpeed = ctx.xmm0.f32[0];
+                const float mapWidth = ctx.xmm9.f32[0];
+                const float zoom = ctx.xmm6.f32[0];
+                const float denom = mapWidth * zoom;
+                const float k30 = alignPanSpeed * denom;
+                float scaledAlignPan = alignPanSpeed * stepRatio;
+                if (std::isfinite(k30) && std::isfinite(denom) && denom > 1e-6f && k30 > 1e-6f) {
+                    const float base = fb::clamp(1.0f - k30, 0.0001f, 1.0f);
+                    scaledAlignPan = (1.0f - std::pow(base, stepRatio)) / denom;
+                }
+                if (std::isfinite(scaledAlignPan)) {
+                    _mm_storeu_ps(ctx.xmm0.f32, _mm_set1_ps(scaledAlignPan));
+                }
+            },
+            s_uiMapPanMidHook,
+            "MapUiPanFollow",
+            kSigMapPanFollow,
+            sizeof(kSigMapPanFollow));
+    }
 
     // 2b. AllDrive player rotating map ring: scale per-PostFrame step by actual render delta time (vs 30 Hz ref).
     {
@@ -1634,7 +1774,12 @@ void ApplyUIAndWorldInterpolation() {
     }
 
     ru::log::Info(
-        "UIAndWorldInterpolation installed (ScreenEffect, TransformMultiplier, HudBars=%d/%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/budget=%d/debrisOrder=%d).",
+        "UIAndWorldInterpolation installed (ScreenEffect, TransformMultiplier, MapUi=%d/%d/%d/%d/%d, HudBars=%d/%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/budget=%d/debrisOrder=%d).",
+        static_cast<bool>(*s_uiCursorMidHook) ? 1 : 0,
+        static_cast<bool>(*s_uiCursorAccelMidHook) ? 1 : 0,
+        static_cast<bool>(*s_uiCursorIntegrateMidHook) ? 1 : 0,
+        static_cast<bool>(*s_uiMapZoomMidHook) ? 1 : 0,
+        static_cast<bool>(*s_uiMapPanMidHook) ? 1 : 0,
         static_cast<bool>(*s_hudBarRenderMidHook) ? 1 : 0,
         static_cast<bool>(*s_hudMeterRenderMidHook) ? 1 : 0,
         static_cast<bool>(*s_hudRotBarRenderMidHook) ? 1 : 0,
@@ -1669,6 +1814,10 @@ void ShutdownUIAndWorldInterpolation() {
         &s_hudMeterRenderMidHook,
         &s_hudBarRenderMidHook,
         &s_allDriveMapRingMidHook,
+        &s_uiMapPanMidHook,
+        &s_uiMapZoomMidHook,
+        &s_uiCursorIntegrateMidHook,
+        &s_uiCursorAccelMidHook,
         &s_uiCursorMidHook,
         &s_staticMeshProcAnimSimpleMidHook,
         &s_staticMeshProcAnimMidHook,

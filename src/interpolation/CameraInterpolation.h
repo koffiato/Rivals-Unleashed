@@ -55,4 +55,13 @@ bool GetLastCinebotFocus(
 // position to its composed focus/look-at point, or <= 0.0f if unavailable.
 float GetLastCinebotTargetDistance() noexcept;
 
+// Evaluates the interpolated CinebotCamera world transform for cameraPtr at interpolationFactor
+// (matching what CinebotCamera::postFrameUpdate commits later in the frame), so UpdatePass_PostFrame
+// consumers like ClientUIScreenEffectEntity do not rotate current-t velocity by a 1-frame-stale camera.
+// Returns false if cameraPtr is not an actively interpolated CinebotCamera (caller falls back to getTransform()).
+bool TryEvaluateInterpolatedCameraTransform(
+    const void* cameraPtr,
+    float interpolationFactor,
+    fb::LinearTransform& outTransform) noexcept;
+
 } // namespace ru::interp
