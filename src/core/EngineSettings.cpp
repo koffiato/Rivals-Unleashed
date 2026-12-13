@@ -364,26 +364,37 @@ bool g_loggedVisualTerrainClamp     = false;
 bool g_loggedTerrainStreamingClamp  = false;
 bool g_loggedAudioSettingsClamp     = false;
 
-void SyncExistingGstInputDeadzoneOverridesSeh(float wantCenter, float wantAxis) noexcept {
-    __try {
-        using FnCatGetFloat = float(__fastcall*)(void* cat, const char* key, float fallback);
-        using FnCatSetFloat = void(__fastcall*)(void* cat, const char* key, float value);
-        const auto getFloat = reinterpret_cast<FnCatGetFloat>(kAddrProfileCategoryGetFloat);
-        const auto setFloat = reinterpret_cast<FnCatSetFloat>(kAddrProfileCategorySetFloat);
-        uint8_t* const profileMgr = *reinterpret_cast<uint8_t* const*>(kProfileOptionsMgrGlobalPtr);
-        if (profileMgr == nullptr) {
-            return;
-        }
-        void* const gstInput = profileMgr + kOffProfileOptionsGstInput;
-        const float existingCenter = getFloat(gstInput, "DeadzoneCenter", -1.0f);
-        if (existingCenter >= 0.0f && std::fabs(existingCenter - wantCenter) > 0.0005f) {
-            setFloat(gstInput, "DeadzoneCenter", wantCenter);
-        }
-        const float existingAxis = getFloat(gstInput, "DeadzoneAxis", -1.0f);
-        if (existingAxis >= 0.0f && std::fabs(existingAxis - wantAxis) > 0.0005f) {
-            setFloat(gstInput, "DeadzoneAxis", wantAxis);
-        }
-    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
+void SyncExistingGstInputDeadzoneOverrides(float wantCenter, float wantAxis) noexcept {
+    // Validate the ProfileOptionsManager singleton and GstInput hash-table header BEFORE entering
+    // ProfileOptionsCategory::getFloat/setFloat, rather than wrapping lock-taking game calls in SEH
+    // (an exception caught after EnterCriticalSection would skip LeaveCriticalSection and deadlock).
+    uintptr_t profileMgrAddr = 0;
+    if (!ru::seh::SafeReadPtr(kProfileOptionsMgrGlobalPtr, profileMgrAddr) ||
+        !ru::seh::IsPlausibleAlignedPtr(profileMgrAddr, 8u)) {
+        return;
+    }
+    const uintptr_t gstInputAddr = profileMgrAddr + kOffProfileOptionsGstInput;
+    uintptr_t bucketsPtr = 0;
+    uint32_t bucketCount = 0;
+    if (!ru::seh::SafeReadPtr(gstInputAddr + 0x38ULL, bucketsPtr) ||
+        !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
+        !ru::seh::SafeReadU32(gstInputAddr + 0x40ULL, bucketCount) ||
+        bucketCount == 0u || bucketCount > 65536u) {
+        return;
+    }
+
+    using FnCatGetFloat = float(__fastcall*)(void* cat, const char* key, float fallback);
+    using FnCatSetFloat = void(__fastcall*)(void* cat, const char* key, float value);
+    const auto getFloat = reinterpret_cast<FnCatGetFloat>(kAddrProfileCategoryGetFloat);
+    const auto setFloat = reinterpret_cast<FnCatSetFloat>(kAddrProfileCategorySetFloat);
+    void* const gstInput = reinterpret_cast<void*>(gstInputAddr);
+    const float existingCenter = getFloat(gstInput, "DeadzoneCenter", -1.0f);
+    if (existingCenter >= 0.0f && std::fabs(existingCenter - wantCenter) > 0.0005f) {
+        setFloat(gstInput, "DeadzoneCenter", wantCenter);
+    }
+    const float existingAxis = getFloat(gstInput, "DeadzoneAxis", -1.0f);
+    if (existingAxis >= 0.0f && std::fabs(existingAxis - wantAxis) > 0.0005f) {
+        setFloat(gstInput, "DeadzoneAxis", wantAxis);
     }
 }
 
@@ -1740,7 +1751,7 @@ void ApplySettingsToContainer(
             g_profileFloatHelpersReady.store(okGet && okSet, std::memory_order_release);
         });
         if (g_profileFloatHelpersReady.load(std::memory_order_acquire)) {
-            SyncExistingGstInputDeadzoneOverridesSeh(wantDeadzoneCenter, wantDeadzoneAxis);
+            SyncExistingGstInputDeadzoneOverrides(wantDeadzoneCenter, wantDeadzoneAxis);
         }
         return;
     }
