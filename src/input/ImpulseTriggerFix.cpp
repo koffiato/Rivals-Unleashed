@@ -268,9 +268,7 @@ SRWLOCK g_telemetryLock = SRWLOCK_INIT;
 VehicleTelemetrySnapshot g_latestTelemetry{};
 const void* g_lastVehicleEntity      = nullptr;
 ULONGLONG g_latestTelemetryTick      = 0;
-float g_prevGear                     = 0.0f;
 int32_t g_prevShiftState             = -1;
-bool g_prevNativeTransValid          = false;
 bool g_gearShiftPending              = false;
 ULONGLONG g_gearShiftDetectedTick    = 0;
 ULONGLONG g_gearShiftUntilTick       = 0;
@@ -339,9 +337,6 @@ __forceinline float Clamp01(float v) noexcept {
 
 struct RawVehicleComponentProps {
     const void* compPtr;
-    float gear;
-    float throttle;
-    float brake;
     float slipFL;
     float slipFR;
     float slipRL;
@@ -360,9 +355,6 @@ struct RawNativeTransmissionState {
 // ClientRaceVehicleComponent ([entity + 0x618]), where each ProxyPropertyWriter<float>
 // stores its live float m_value at propertyOffset + 0x18 (see 0x140822685..0x140822A80):
 //   +0x258: RaceVehicle* m_vehiclePhysics (primary vtable 0x1414D0790)
-//   +0xAB8 (+0x18 = +0xAD0): Gear
-//   +0xD10 (+0x18 = +0xD28): Throttle
-//   +0xD88 (+0x18 = +0xDA0): Brake
 //   +0xF40 (+0x18 = +0xF58): LongitudinalSlipFL
 //   +0xF68 (+0x18 = +0xF80): LongitudinalSlipFR
 //   +0xF90 (+0x18 = +0xFA8): LongitudinalSlipRL
@@ -384,9 +376,6 @@ bool ReadVehicleComponentPropsSeh(const void* vehicleEntity, RawVehicleComponent
         }
 
         out->compPtr  = comp;
-        out->gear     = *reinterpret_cast<const float*>(comp + 0xAD0);
-        out->throttle = *reinterpret_cast<const float*>(comp + 0xD28);
-        out->brake    = *reinterpret_cast<const float*>(comp + 0xDA0);
         out->slipFL   = *reinterpret_cast<const float*>(comp + 0xF58);
         out->slipFR   = *reinterpret_cast<const float*>(comp + 0xF80);
         out->slipRL   = *reinterpret_cast<const float*>(comp + 0xFA8);
@@ -400,8 +389,8 @@ bool ReadVehicleComponentPropsSeh(const void* vehicleEntity, RawVehicleComponent
 }
 
 // Separate SEH reader for RaceVehicle::m_transmissionCtrl ([comp + 0x258] -> RaceVehicle*,
-// verified vtable 0x1414D0790) so any validation miss degrades cleanly to legacy gear fallback
-// without disturbing the 4-wheel longitudinal slip pipeline.
+// verified vtable 0x1414D0790) so transient teardown/despawn frames skip shift detection
+// cleanly without disturbing the 4-wheel longitudinal slip pipeline.
 void ReadNativeTransmissionStateSeh(const void* compPtr, RawNativeTransmissionState* out) noexcept {
     if (out == nullptr) {
         return;
@@ -1123,7 +1112,6 @@ void __fastcall hkVehicleContinuousRumble(
     const float sFR       = fb::SanitizeFinite(props.slipFR);
     const float sRL       = fb::SanitizeFinite(props.slipRL);
     const float sRR       = fb::SanitizeFinite(props.slipRR);
-    const float gear      = fb::SanitizeFinite(props.gear);
     const ULONGLONG nowMs = GetMonotonicTimeMs();
 
     AcquireSRWLockExclusive(&g_telemetryLock);
@@ -1133,12 +1121,10 @@ void __fastcall hkVehicleContinuousRumble(
         (g_latestTelemetryTick == 0) ||
         (nowMs > g_latestTelemetryTick && (nowMs - g_latestTelemetryTick) > kTelemetryStaleTimeoutMs);
     if (wasStale) {
-        g_lastVehicleEntity    = vehicleEntity;
-        g_prevGear             = gear;
-        g_prevShiftState       = trans.valid ? trans.shiftState : -1;
-        g_prevNativeTransValid = trans.valid;
-        g_gearShiftPending     = false;
-        g_gearShiftUntilTick   = 0;
+        g_lastVehicleEntity  = vehicleEntity;
+        g_prevShiftState     = trans.valid ? trans.shiftState : -1;
+        g_gearShiftPending   = false;
+        g_gearShiftUntilTick = 0;
     }
 
     g_latestTelemetry.frontWheelSlip = 0.5f * (sFL + sFR);
@@ -1146,7 +1132,7 @@ void __fastcall hkVehicleContinuousRumble(
 
     if (trans.valid) {
         const int32_t curState = trans.shiftState;
-        if (!wasStale && g_prevNativeTransValid) {
+        if (!wasStale && g_prevShiftState >= kShiftStateOff) {
             const bool wasUpshifting =
                 (g_prevShiftState >= kShiftStateUpShiftClutchOut &&
                  g_prevShiftState <= kShiftStateUpShiftClutchIn);
@@ -1175,18 +1161,10 @@ void __fastcall hkVehicleContinuousRumble(
                 g_gearShiftDetectedTick = nowMs;
             }
         }
-        g_prevShiftState       = curState;
-        g_prevNativeTransValid = true;
+        g_prevShiftState = curState;
     } else {
-        // Fallback gearshift edge detection (native RaceVehicle::getGear: 0 = R, 1 = N, 2..9 = 1st..8th).
-        if (!wasStale && gear >= 2.0f && g_prevGear >= 2.0f && std::fabs(gear - g_prevGear) >= 0.5f) {
-            g_gearShiftPending      = true;
-            g_gearShiftDetectedTick = nowMs;
-        }
-        g_prevShiftState       = -1;
-        g_prevNativeTransValid = false;
+        g_prevShiftState = -1;
     }
-    g_prevGear = gear;
 
     g_latestTelemetryTick = nowMs;
     ReleaseSRWLockExclusive(&g_telemetryLock);
@@ -1195,13 +1173,12 @@ void __fastcall hkVehicleContinuousRumble(
 void ClearTelemetryForSimulationPauseOnce() noexcept {
     if (!g_pauseTelemetryCleared.exchange(true, std::memory_order_acq_rel)) {
         AcquireSRWLockExclusive(&g_telemetryLock);
-        g_latestTelemetry      = {};
-        g_lastVehicleEntity    = nullptr;
-        g_latestTelemetryTick  = 0;
-        g_prevShiftState       = -1;
-        g_prevNativeTransValid = false;
-        g_gearShiftPending     = false;
-        g_gearShiftUntilTick   = 0;
+        g_latestTelemetry     = {};
+        g_lastVehicleEntity   = nullptr;
+        g_latestTelemetryTick = 0;
+        g_prevShiftState      = -1;
+        g_gearShiftPending    = false;
+        g_gearShiftUntilTick  = 0;
         ReleaseSRWLockExclusive(&g_telemetryLock);
     }
 }
@@ -1742,9 +1719,7 @@ void ShutdownImpulseTriggerSupport(bool inDllMain) {
     g_latestTelemetry       = {};
     g_lastVehicleEntity     = nullptr;
     g_latestTelemetryTick   = 0;
-    g_prevGear              = 0.0f;
     g_prevShiftState        = -1;
-    g_prevNativeTransValid  = false;
     g_gearShiftPending      = false;
     g_gearShiftDetectedTick = 0;
     g_gearShiftUntilTick    = 0;
