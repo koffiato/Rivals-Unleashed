@@ -397,6 +397,18 @@ bool ApplyLocalGroundClearance(
     return false;
 }
 
+inline float ComputePlanarFocusDistance(const fb::LinearTransform& camXf, const fb::Vec3& targetPos) noexcept {
+    const fb::Vec3 toTarget = targetPos - camXf.trans;
+    const float euclid = toTarget.length();
+    // Frostbite RH camera transform has row 2 (forward) = +Back = -LookDir.
+    const fb::Vec3 lookDir = NormalizeVec3(
+        fb::Vec3(-camXf.forward.x, -camXf.forward.y, -camXf.forward.z),
+        fb::Vec3(0.0f, 0.0f, -1.0f));
+    const float planarZ = DotVec3(toTarget, lookDir);
+    const float rawDist = (std::isfinite(planarZ) && planarZ > 0.25f) ? planarZ : euclid;
+    return fb::clamp(std::isfinite(rawDist) ? rawDist : 4.8f, 0.25f, 500.0f);
+}
+
 void ExtractYawPitchRollFromFrostbiteTransform(
     const fb::LinearTransform& t,
     float& outYawRad,
@@ -512,8 +524,9 @@ void PhotoModeCamera::BeginSession(const fb::LinearTransform& initialCameraTrans
     m_freeTargetPitch = initPitch;
 
     m_liveTransform     = initialCameraTransform;
-    m_liveAutoFocusDist = fb::clamp((m_anchorPos - startPos).length(), 0.25f, 500.0f);
-    m_liveNearPlane     = ComputeAdaptiveNearPlane(m_liveAutoFocusDist, kPrimeFocalLengthsMm[m_primeIndex]);
+    const float initDistToCar = fb::clamp((m_anchorPos - startPos).length(), 0.25f, 500.0f);
+    m_liveAutoFocusDist = ComputePlanarFocusDistance(m_liveTransform, m_anchorPos);
+    m_liveNearPlane     = ComputeAdaptiveNearPlane(initDistToCar, kPrimeFocalLengthsMm[m_primeIndex]);
 
     ReleaseSRWLockExclusive(&m_lock);
 }
@@ -914,8 +927,9 @@ void PhotoModeCamera::Update(
     }
 
     m_liveTransform     = BuildFrostbiteCameraTransform(finalPos, finalYaw, finalPitch, m_rollDeg * kDeg2Rad);
-    m_liveAutoFocusDist = fb::clamp((m_anchorPos - finalPos).length(), 0.25f, 500.0f);
-    m_liveNearPlane     = ComputeAdaptiveNearPlane(m_liveAutoFocusDist, kPrimeFocalLengthsMm[m_primeIndex]);
+    const float distToCar = fb::clamp((m_anchorPos - finalPos).length(), 0.25f, 500.0f);
+    m_liveAutoFocusDist = ComputePlanarFocusDistance(m_liveTransform, m_anchorPos);
+    m_liveNearPlane     = ComputeAdaptiveNearPlane(distToCar, kPrimeFocalLengthsMm[m_primeIndex]);
 
     outTransform      = m_liveTransform;
     outVerticalFovDeg = m_liveFovDeg;

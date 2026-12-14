@@ -1196,15 +1196,18 @@ bool StepDiscreteFloat(float& val, float minV, float maxV, float step, int dir) 
 }
 
 // Photographic focus ring steps:
-//   [0.5m, 5.0m]   -> 0.25m | (5.0m, 15.0m] -> 0.5m | (15.0m, 40.0m] -> 1.0m
-//   (40.0m, 100.0m] -> 5.0m | (100.0m, 500.0m] -> 25.0m
+//   [0.30m, 0.50m] -> 0.05m | (0.50m, 5.0m] -> 0.25m | (5.0m, 15.0m] -> 0.5m
+//   (15.0m, 40.0m] -> 1.0m  | (40.0m, 100.0m] -> 5.0m | (100.0m, 500.0m] -> 25.0m
 float StepManualFocusDistance(float dist, int dir) noexcept {
-    const float d = fb::clamp(dist, 0.5f, 500.0f);
+    const float d = fb::clamp(dist, 0.30f, 500.0f);
     if (dir == 0) {
         return d;
     }
     constexpr float kEps = 1e-4f;
     if (dir > 0) {
+        if (d < 0.50f - kEps) {
+            return std::min(0.50f, (std::floor(d / 0.05f + kEps) + 1.0f) * 0.05f);
+        }
         if (d < 5.0f - kEps) {
             return std::min(5.0f, (std::floor(d / 0.25f + kEps) + 1.0f) * 0.25f);
         }
@@ -1219,8 +1222,11 @@ float StepManualFocusDistance(float dist, int dir) noexcept {
         }
         return std::min(500.0f, (std::floor(d / 25.0f + kEps) + 1.0f) * 25.0f);
     }
+    if (d <= 0.50f + kEps) {
+        return std::max(0.30f, (std::ceil(d / 0.05f - kEps) - 1.0f) * 0.05f);
+    }
     if (d <= 5.0f + kEps) {
-        return std::max(0.5f, (std::ceil(d / 0.25f - kEps) - 1.0f) * 0.25f);
+        return std::max(0.50f, (std::ceil(d / 0.25f - kEps) - 1.0f) * 0.25f);
     }
     if (d <= 15.0f + kEps) {
         return std::max(5.0f, (std::ceil(d / 0.5f - kEps) - 1.0f) * 0.5f);
@@ -1292,12 +1298,12 @@ void HandleDrawerRowInteraction(
                             ClearAfLock();
                         }
                         if (g_effectsState.focusMode == PhotoModeFocusMode::Manual) {
-                            g_effectsState.manualFocusDist = fb::clamp(prevFocusDist, 0.5f, 500.0f);
+                            g_effectsState.manualFocusDist = fb::clamp(prevFocusDist, 0.30f, 500.0f);
                         }
                     }
                     break;
                 }
-                case 4: // Manual Focus Distance (0.5m..500m, photographic focus ring steps)
+                case 4: // Manual Focus Distance (0.30m..500m, photographic focus ring steps)
                     if (g_effectsState.focusMode == PhotoModeFocusMode::Manual && discreteDir != 0) {
                         const float nextDist = StepManualFocusDistance(g_effectsState.manualFocusDist, discreteDir);
                         if (std::fabs(nextDist - g_effectsState.manualFocusDist) > 1e-6f) {
@@ -1606,8 +1612,8 @@ void BuildPhotoModeUiViewModel(
 
             const bool  isManualFocus = (g_effectsState.focusMode == PhotoModeFocusMode::Manual);
             const float focusDist     = vm.focusDistanceMeters;
-            const float logNorm = (std::log(fb::clamp(focusDist, 0.5f, 500.0f)) - std::log(0.5f)) /
-                                  (std::log(500.0f) - std::log(0.5f));
+            const float logNorm = (std::log(fb::clamp(focusDist, 0.30f, 500.0f)) - std::log(0.30f)) /
+                                  (std::log(500.0f) - std::log(0.30f));
             if (focusDist < 5.0f - 1e-4f) {
                 std::snprintf(val, sizeof(val), "%.2fm", focusDist);
             } else if (focusDist < 15.0f - 1e-4f) {
@@ -2579,7 +2585,7 @@ bool OnCameraPostFrameUpdate(
                     const float focusTargetM = (std::isfinite(spotDepthM) && spotDepthM > 0.0f)
                                                    ? spotDepthM
                                                    : g_camera->GetTelemetry().autoFocusDistance;
-                    g_effectsState.manualFocusDist = fb::clamp(focusTargetM, 0.5f, 500.0f);
+                    g_effectsState.manualFocusDist = fb::clamp(focusTargetM, 0.30f, 500.0f);
                     TriggerPhotoModeFocusLockFeedback();
                 }
             }
@@ -2698,8 +2704,9 @@ bool OnCameraPostFrameUpdate(
     const float effectFocusDist  = afLocked
                                        ? ComputeAfLockPlanarDistanceMeters(camTel)
                                        : camTel.autoFocusDistance;
+    const float liveFocalMm      = PhotoModeCamera::VerticalFovDegToFocalLengthMm(camTel.liveFovDegrees);
     ApplyPhotoModeWorld(g_worldState);
-    ApplyPhotoModeEffects(g_effectsState, camTel.focalLengthMm, effectFocusDist, afLocked);
+    ApplyPhotoModeEffects(g_effectsState, liveFocalMm, effectFocusDist, afLocked);
 
     // 9. Sync 100% Native Frostbite 3 Photo Mode UI ViewModel
     PhotoModeUiViewModel vm{};
