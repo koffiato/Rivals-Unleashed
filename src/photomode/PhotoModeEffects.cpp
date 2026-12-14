@@ -37,8 +37,6 @@ namespace {
 constexpr uintptr_t kGlobalSettingsManagerPtr    = 0x141CACD28ULL; // SettingsManager*
 constexpr uintptr_t kAddrSettingsGetContainer    = 0x14016FAC0ULL; // SettingsManager::getContainer (acquires +0x40 mutex)
 constexpr uintptr_t kClassInfoGlobalPostProc     = 0x141F8D1F0ULL; // GlobalPostProcessSettings TI (size 0x220)
-constexpr uintptr_t kClassInfoGameRenderSettings = 0x141F49760ULL; // GameRenderSettings TI (size 0xD0)
-constexpr uintptr_t kGlobalRenderDevicePtr       = 0x141D37498ULL; // Dx11RenderDevice* (getScreenInfo(0) @ 0x1405EF970)
 constexpr uintptr_t kGlobalWorldRenderSettings   = 0x141D04600ULL; // WorldRenderSettings*
 constexpr uintptr_t kGlobalVemPtr                = 0x141D3BA10ULL; // VisualEnvironmentManager*
 constexpr uintptr_t kAddrVemSetDirty             = 0x1406D2DA0ULL; // leaf: mov byte [rcx+0x2750], 1; ret
@@ -139,9 +137,6 @@ constexpr size_t kOffGppsSpriteDofDepthFilterEnable   = 0x1FEULL; // u8 (ctor de
 constexpr size_t kOffGppsSpriteDofBuffer32bit         = 0x1FFULL; // u8 (ctor default 0; 0=RGBA16F, 1=RGBA32F)
 constexpr size_t kOffGppsSpriteDofHalfRes             = 0x200ULL; // u8 (ctor default 1; 1=half-res bokeh layers)
 constexpr size_t kOffGppsForceLensScopeActive         = 0x207ULL; // u8
-
-// GameRenderSettings verified offset:
-constexpr size_t kOffGrsResolutionScale = 0x18ULL; // f32 (0.50f..1.50f)
 
 // Verified lossless Frostbite 3 SpriteDof pyramid constants (visual_fx_re.md §7):
 constexpr float kSpriteDofMinRadiusLayer1 = 14.0f;                     // Unlocks dead L1 (W/4 x H/4); ctor had 33==33
@@ -362,42 +357,6 @@ void TryMarkVemDirtySeh(uint8_t* vem) noexcept {
         auto setDirty = reinterpret_cast<FnVemSetDirty>(kAddrVemSetDirty);
         setDirty(vem);
     } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
-    }
-}
-
-float TryGetInternalRenderHeightSeh() noexcept {
-    constexpr float kFallbackHeight = 2160.0f; // Conservative high fallback: never falsely skips visible bokeh
-    __try {
-        const uintptr_t dev = *reinterpret_cast<const uintptr_t*>(kGlobalRenderDevicePtr);
-        if (!ru::seh::IsPlausibleUserPtr(dev)) {
-            return kFallbackHeight;
-        }
-        // Matches Dx11RenderDevice::getScreenInfo(0) @ 0x1405EF970: *(dev + 0x38) + 0x20, height @ +0x04.
-        const uintptr_t screenBase = *reinterpret_cast<const uintptr_t*>(dev + 0x38ULL);
-        if (!ru::seh::IsPlausibleUserPtr(screenBase)) {
-            return kFallbackHeight;
-        }
-        const uint32_t screenH = *reinterpret_cast<const uint32_t*>(screenBase + 0x24ULL);
-        if (screenH < 360u || screenH > 8640u) {
-            return kFallbackHeight;
-        }
-
-        float resScale = 1.0f;
-        const uintptr_t settingsMgr = *reinterpret_cast<const uintptr_t*>(kGlobalSettingsManagerPtr);
-        if (ru::seh::IsPlausibleUserPtr(settingsMgr)) {
-            auto getContainer = reinterpret_cast<FnSettingsGetContainer>(kAddrSettingsGetContainer);
-            void* grs = getContainer(settingsMgr, reinterpret_cast<const fb::TypeInfo*>(kClassInfoGameRenderSettings));
-            if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(grs))) {
-                float rawScale = 1.0f;
-                std::memcpy(&rawScale, static_cast<const uint8_t*>(grs) + kOffGrsResolutionScale, sizeof(float));
-                if (std::isfinite(rawScale) && rawScale >= 0.25f && rawScale <= 4.0f) {
-                    resScale = rawScale;
-                }
-            }
-        }
-        return (std::clamp)(static_cast<float>(screenH) * resScale, 360.0f, 8640.0f);
-    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
-        return kFallbackHeight;
     }
 }
 
@@ -780,10 +739,8 @@ void WriteGppsAndWrsApplySeh(
     const PhotoModeEffectsState* s,
     float focalLengthMm,
     float focusDistM,
-    float internalRenderHeight,
     const TonemapBaseline* baseTonemap,
-    bool snapExposureNow,
-    bool useDiaphragmDof) noexcept {
+    bool snapExposureNow) noexcept {
     __try {
         if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(gpps))) {
             // Ensure native 3D LUT and 4x4 ColorTransform pipelines are enabled.
@@ -808,7 +765,6 @@ void WriteGppsAndWrsApplySeh(
             const float fMm = (std::clamp)(fb::SanitizeFinite(focalLengthMm, 35.0f), 14.0f, 200.0f);
             const float fM  = fMm * 0.001f;
             const float S   = (std::clamp)(fb::SanitizeFinite(focusDistM, 5.0f), 0.3f, 500.0f);
-            const float renderH = (std::clamp)(fb::SanitizeFinite(internalRenderHeight, 1080.0f), 64.0f, 16384.0f);
             constexpr float kCocM          = 0.00003f; // 0.03 mm 35mm full-frame circle of confusion
             constexpr float kSensorHeightM = 0.024f;   // 24 mm vertical full-frame height
 
@@ -837,23 +793,16 @@ void WriteGppsAndWrsApplySeh(
             std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer1, &minR1, 4);
             std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer2, &minR2, 4);
 
-            // Always Bokeh (DofMethod_Sprite = 1; 7-blade Near+Far DiaphragmDof when installed,
-            // lossless 3-layer SpriteDof fallback).
+            // Always Bokeh (DofMethod_Sprite = 1; DiaphragmDof intercepts drawSpriteDof globally and
+            // has its own 1-pass fast copy for deep-focus frames while keeping Near bokeh & spot-focus active).
             const int32_t methodSprite = 1;
             const float farSpan = (std::max)(0.05f, dFar - S);
             const float farStart = (std::clamp)(farSpan, 0.05f, 2000.0f);
             const float farEnd   = (std::clamp)(
                 farStart + (std::max)(0.5f, farSpan * 2.5f + S * 0.35f),
                 farStart + 0.25f, 5000.0f);
-            // maxBlurPx = viewH * clamp(spriteBlurMax * 0.01f, 0, 1).
-            const float rawSpriteBlurMax = (std::clamp)(cocInfFrac * 220.0f, 0.0f, kSpriteDofMaxBlurCap);
-            const float maxDiaPx         = renderH * (std::clamp)(rawSpriteBlurMax * 0.01f, 0.0f, 1.0f);
-            // When custom 7-blade Near+Far DiaphragmDof is active, never skip drawSpriteDof on small
-            // Far CoC: foreground Near bokeh & center-crosshair spot-focus metering still run there,
-            // and DiaphragmDof has its own 1-pass fast copy for deep-focus frames!
-            const bool    skipSub2Px     = (!useDiaphragmDof) && (maxDiaPx <= 2.0f);
-            const int32_t forceDofEnable = skipSub2Px ? 0 : 1;
-            const float   spriteBlurMax  = skipSub2Px ? 0.0f : rawSpriteBlurMax;
+            const int32_t forceDofEnable = 1;
+            const float   spriteBlurMax  = (std::clamp)(cocInfFrac * 220.0f, 0.0f, kSpriteDofMaxBlurCap);
 
             std::memcpy(gpps + kOffGppsForceDofEnable,         &forceDofEnable, 4);
             std::memcpy(gpps + kOffGppsDofMethod,              &methodSprite,   4);
@@ -1516,41 +1465,18 @@ void ApplyPhotoModeEffects(
         ? fb::SanitizeFinite(state.manualFocusDist, 5.0f)
         : fb::SanitizeFinite(autoFocusDistM, 5.0f);
 
-    // Always-on physical Bokeh DoF (7-blade Near+Far DiaphragmDof when installed,
-    // lossless 3-layer SpriteDof fallback).
+    // Always-on physical Bokeh DoF via global 7-blade Near+Far DiaphragmDof.
     const float fMm = (std::clamp)(fb::SanitizeFinite(focalLengthMm, 35.0f), 14.0f, 200.0f);
-    const float fM  = fMm * 0.001f;
     const float S   = (std::clamp)(focusDist, 0.3f, 500.0f);
     const float N   = GetFStopValue(state.fStopIndex);
-    const float cocInfFrac = (fM * fM) / (N * (std::max)(S - fM, 0.1f) * 0.024f);
-    const float internalRenderHeight = (std::clamp)(fb::SanitizeFinite(TryGetInternalRenderHeightSeh(), 1080.0f), 64.0f, 16384.0f);
-    const float spriteBlurMax = (std::clamp)(cocInfFrac * 220.0f, 0.0f, kSpriteDofMaxBlurCap);
-    const float maxSpriteDiaPx = internalRenderHeight * (std::clamp)(spriteBlurMax * 0.01f, 0.0f, 1.0f);
-    const bool  useDiaphragmDof = ru::display::IsDiaphragmDofInstalled();
-    if (useDiaphragmDof) {
-        ru::display::DiaphragmDofPhotoParams dofParams{};
-        dofParams.active        = true;
-        dofParams.useAutoFocus  = isAutoFocus;
-        dofParams.focalLengthMm = fMm;
-        dofParams.fStop         = N;
-        dofParams.focusDistM    = S;
-        dofParams.captureBoost  = IsCaptureBusy();
-        ru::display::SetDiaphragmDofPhotoParams(dofParams);
-    } else {
-        ru::display::SetDiaphragmDofPhotoParams(ru::display::DiaphragmDofPhotoParams{});
-    }
-    // 100% lossless skip: PostProcessSystem::drawSpriteDofCombine (0x1405CC630, shaderprogramdb
-    // blob 0x14918DB) outputs 0.0 blend for cocDia <= 2.0px (when DiaphragmDof is active, keep
-    // drawSpriteDof enabled for Near bokeh & crosshair spot-focus).
-    const bool    dofEnabledForShot = useDiaphragmDof || (maxSpriteDiaPx > 2.0f);
-    const int32_t blurFilter        = 4; // BfGaussian9Pixels default for SpriteDof pre-filter
+    const int32_t blurFilter = 4; // BfGaussian9Pixels default for SpriteDof pre-filter
 
     // Prepare VEM post-hook override block.
     const int evIdx = GetExposureEvIndex(state.exposureEv);
 
     ActiveVemOverrides nextOv{};
     nextOv.forceDofEnable         = true;
-    nextOv.dofEnabled             = dofEnabledForShot;
+    nextOv.dofEnabled             = true;
     nextOv.dofBlurFilter          = blurFilter;
     nextOv.overrideFilmGrain      = true;
     nextOv.suppressLensScope      = true;
@@ -1616,7 +1542,16 @@ void ApplyPhotoModeEffects(
 
     WriteGppsAndWrsApplySeh(
         gpps, wrs, &gppsSnap, &wrsSnap, &state,
-        fMm, focusDist, internalRenderHeight, &baseTm, snapExposureNow, useDiaphragmDof);
+        fMm, focusDist, &baseTm, snapExposureNow);
+
+    ru::display::DiaphragmDofPhotoParams dofParams{};
+    dofParams.active        = true;
+    dofParams.useAutoFocus  = isAutoFocus;
+    dofParams.focalLengthMm = fMm;
+    dofParams.fStop         = N;
+    dofParams.focusDistM    = S;
+    dofParams.captureBoost  = IsCaptureBusy();
+    ru::display::SetDiaphragmDofPhotoParams(dofParams);
 }
 
 } // namespace ru::photomode

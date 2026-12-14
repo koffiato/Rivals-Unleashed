@@ -2803,8 +2803,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
     }
 
     // Verify in.dstRtv does not alias in.srcSrv or in.depthSrv (prevents D3D11 SRV/RTV simultaneous-bind hazard).
-    const bool depthProbeOnly = pm.active && (in.dofIsSprite == 0);
-    if (!depthProbeOnly) {
+    {
         ID3D11Resource* dstRes   = nullptr;
         ID3D11Resource* srcRes   = nullptr;
         ID3D11Resource* depthRes = nullptr;
@@ -2844,9 +2843,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
         in.d3dCtx->PSSetSamplers(0, 2, samplers);
         in.d3dCtx->PSSetConstantBuffers(0, 2, cbs);
 
-        if (depthProbeOnly) {
-            // DoF is non-sprite in Photo Mode (e.g. Gaussian): only run Pass 6 depth probe and fallback to native drawSpriteDof.
-        } else if (skipDofPassthrough) {
+        if (skipDofPassthrough) {
             // Fast 1-pass copy (0 bokeh overhead on deep-focus shots)
             in.d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
             ID3D11RenderTargetView* dst = in.dstRtv;
@@ -2984,10 +2981,6 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
 
     ReleaseSRWLockExclusive(&g_d3dLock);
 
-    if (depthProbeOnly) {
-        return false; // Let native drawSpriteDof handle non-sprite Gaussian/vignette path.
-    }
-
     if (!g_loggedFirstDraw.exchange(true, std::memory_order_acq_rel)) {
         log::Info("DiaphragmDof: active globally on %ux%u (7-blade Cinema Prime Near+Far, %d rings / %d taps).",
                   fullW, fullH, targetRings, g_cachedTapCount);
@@ -3075,10 +3068,6 @@ void ShutdownDiaphragmDof() noexcept {
     g_compileFailed = false;
     g_loggedFirstDraw.store(false, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_d3dLock);
-}
-
-bool IsDiaphragmDofInstalled() noexcept {
-    return g_installed.load(std::memory_order_acquire);
 }
 
 void SetDiaphragmDofPhotoParams(const DiaphragmDofPhotoParams& params) noexcept {

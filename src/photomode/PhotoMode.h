@@ -20,7 +20,6 @@ struct UiInputSnapshot {
     bool  shutter       = false;
     bool  toggleCamMode = false;
     bool  togglePause   = false;
-    float sliderDelta   = 0.0f; // legacy field (always 0.0f; sliders use discrete step/repeat via navLeft/navRight)
     bool  usingGamepad  = false;
 };
 

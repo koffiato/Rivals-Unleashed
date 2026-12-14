@@ -25,9 +25,6 @@ void InstallDiaphragmDof() noexcept;
 // Cleanly disables the hook, drains in-flight calls, and releases all D3D11 resources.
 void ShutdownDiaphragmDof() noexcept;
 
-// Returns true if the global DiaphragmDof hook is installed and active.
-bool IsDiaphragmDofInstalled() noexcept;
-
 // Publishes live Photo Mode physical camera parameters (lock-free / SRW-guarded, called on main thread).
 void SetDiaphragmDofPhotoParams(const DiaphragmDofPhotoParams& params) noexcept;
 

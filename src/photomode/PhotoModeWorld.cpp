@@ -40,7 +40,6 @@ constexpr uintptr_t kGlobalClientSeqUpdaters      = 0x141CF5370ULL; // SequenceE
 constexpr uintptr_t kGlobalClientValTrackUpdater  = 0x141DB1430ULL; // ValueTrackingEntityUpdater* (Realm_Client, Pass 1 PostSim; Pagani Huayra)
 
 // TypeInfos:
-constexpr uintptr_t kTiClientTodGlobalTimeEntity  = 0x141FA19B0ULL;
 constexpr uintptr_t kTiWeatherGlobalEntity        = 0x141FEC380ULL;
 constexpr uintptr_t kTiFloat32                    = 0x141F2F2A8ULL;
 
@@ -52,7 +51,6 @@ constexpr uintptr_t kVtClientAnimatedDriverComp   = 0x14154E3C0ULL;
 constexpr uintptr_t kVtClientRaceLightComp        = 0x141541170ULL;
 constexpr uintptr_t kVtClientAnimationComp        = 0x14154E620ULL;
 constexpr uintptr_t kVtClientFxComp               = 0x14154E860ULL;
-constexpr uintptr_t kVtClientAntAnimatableComp    = 0x1414362E0ULL; // MeshModel** vector at +0x528..+0x530, active flag +0x4F0
 constexpr uintptr_t kVtClientStaticModelEntity    = 0x141429250ULL; // sizeof=0x180, visFlags +0x102 (bit 4 = hidden), MeshModel* +0xE0
 constexpr uintptr_t kVtClientLadderEntity         = 0x1414294A0ULL; // Subclass of ClientStaticModelEntity (+0x102 bit 4)
 constexpr uintptr_t kVtSequenceEntity             = 0x14141C760ULL; // Active aero TransformPartPropertyTrack evaluator (ExternalTime @ +0x58)
@@ -74,7 +72,6 @@ constexpr uintptr_t kAddrWeatherQueryPostUpdate   = 0x140A54840ULL; // (updater,
 constexpr uintptr_t kAddrClientFxUpdateWeather    = 0x140872A50ULL; // void (ClientFxComponent*)
 constexpr uintptr_t kAddrCacheDataCallListeners   = 0x140150CB0ULL; // (cacheData*, bool firstWrite)
 constexpr uintptr_t kAddrSpatialEntitySetRender   = 0x14024DD00ULL; // void (SpatialEntity*, bool renderable) -> SpatialEntity::updateFlags (0x14024CB50)
-constexpr uintptr_t kAddrAntAnimSetActive         = 0x1402CA9D0ULL; // void (ClientAntAnimatableComponent*, bool active)
 constexpr uintptr_t kAddrDriverUpdateRuntimeParam = 0x140872630ULL; // (driverComp*)
 constexpr uintptr_t kAddrProxyWriterFloatAssign   = 0x1407B7270ULL; // (writer*, const float*)
 constexpr uintptr_t kAddrProxyWriterVec4Assign    = 0x1407B7340ULL; // (writer*, const Vec4*)
@@ -152,16 +149,6 @@ constexpr uint8_t   kPrologueLightPostPhysSync[16] = {
     0x80, 0x48, 0x81, 0xEC, 0x80, 0x01, 0x00, 0x00
 };
 
-// ClientAnimationComponent::onPostPhysicsUpdateSync (0x14086CBA0..0x14086D055):
-// Fallback suppression hook when DriverAndAero did not patch ClientAnimationComponent::onPostPhysicsUpdateSync
-// (vtable slot[44] @ 0x14154E780; when patched, DriverAndAero never calls 0x14086CBA0).
-constexpr uintptr_t kAddrAnimPostPhysSync         = 0x14086CBA0ULL;
-constexpr uintptr_t kAddrAnimPostPhysSyncEnd      = 0x14086D055ULL;
-constexpr uint8_t   kPrologueAnimPostPhysSync[16] = {
-    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48,
-    0x89, 0x68, 0x10, 0x48, 0x89, 0x70, 0x18, 0x57
-};
-
 // Entity / component member offsets:
 constexpr size_t kOffCompCollectionPtr         = 0x008ULL; // Component::m_collection ([col + 0x00] = owner Entity*)
 constexpr size_t kOffEntityBus                 = 0x020ULL; // Entity::m_entityBus (SequenceEntity, ValueTrackingEntity)
@@ -219,9 +206,6 @@ constexpr size_t   kOffEntityFlags               = 0x018ULL; // uint32 Entity::m
 constexpr uint32_t kEntityFlagRenderable         = 0x00040000U;
 constexpr size_t   kOffStatModelVisFlags         = 0x102ULL; // uint8 ClientStaticModelEntity visibility flags (bit 4 = 0x10 m_hidden, checked @ 0x14026ECD6)
 constexpr uint8_t  kStatModelFlagHidden          = 0x10U;
-constexpr size_t   kOffAntAnimActiveFlag         = 0x4F0ULL; // uint8 ClientAntAnimatableComponent::m_active
-constexpr size_t   kOffAntAnimMeshVecBegin       = 0x528ULL; // MeshModel** (ClientAntAnimatableComponent)
-constexpr size_t   kOffAntAnimMeshVecEnd         = 0x530ULL; // MeshModel** (ClientAntAnimatableComponent)
 
 // ClientRaceLightComponent offsets (0x141541170, size 0x350):
 constexpr size_t kOffLightSubCompBegin         = 0x038ULL;
@@ -319,10 +303,8 @@ struct AeroApplyStats {
 struct HiddenDriverEntry {
     void*     driverEntity       = nullptr;
     uintptr_t entityVtable       = 0;
-    void*     antAnimComp        = nullptr; // non-null only if ClientAntAnimatableComponent had non-empty MeshDatas
     uint8_t   setStatModelHidden = 0;       // 1 if we set bit 4 (0x10) of [driverEntity + 0x102]
     uint8_t   clearedRenderable  = 0;       // 1 if we called SpatialEntity::setRenderable(driverEntity, false)
-    uint8_t   deactivatedAntAnim = 0;       // 1 if we called ClientAntAnimatableComponent::setActive(antAnimComp, false)
 };
 
 static constexpr int       kMaxHiddenDrivers      = 16;
@@ -348,7 +330,6 @@ ru::NoDestruct<SafetyHookInline> g_hookTodEntityBlendVE{};
 ru::NoDestruct<SafetyHookInline> g_hookWeatherOnPropChanged{};
 ru::NoDestruct<SafetyHookInline> g_hookDriverPostPhysSync{};
 ru::NoDestruct<SafetyHookInline> g_hookLightPostPhysSync{};
-ru::NoDestruct<SafetyHookInline> g_hookAnimPostPhysSync{};
 
 SRWLOCK g_worldLock = SRWLOCK_INIT;
 std::atomic<bool> g_worldHooksInstalled{false};
@@ -357,8 +338,6 @@ std::atomic<int>  g_worldActiveHookCalls{0};
 std::atomic<bool> g_showDriverDesired{true};
 std::atomic<bool> g_anyLightOverrideActive{false};
 std::atomic<uintptr_t> g_stagedLightCompAddr{0};
-std::atomic<bool>      g_aeroOverrideActive{false};
-std::atomic<uintptr_t> g_stagedAeroCompAddrs[kMaxAeroComps]{};
 std::atomic<bool>      g_seqUpdateSingleVerified{false};
 std::atomic<bool>      g_valTrackHelpersVerified{false};
 
@@ -438,7 +417,6 @@ using FnSyncTodGroupsWeather   = uint32_t(__fastcall*)(float todHours, uint32_t 
 using FnClientFxUpdateWeather  = void(__fastcall*)(void* fxComp);
 using FnCacheDataCallListeners = void(__fastcall*)(void* cacheData, bool firstWrite);
 using FnSpatialEntitySetRender = void(__fastcall*)(void* spatialEntity, bool renderable);
-using FnAntAnimSetActive       = void(__fastcall*)(void* antAnimComp, bool active);
 using FnDriverUpdateRuntime    = void(__fastcall*)(void* driverComp);
 using FnProxyWriterFloatAssign = void(__fastcall*)(void* writer, const float* value);
 using FnProxyWriterVec4Assign  = void(__fastcall*)(void* writer, const float* value4);
@@ -478,7 +456,8 @@ void PublishFloatCacheData(void* cacheDataPtr, float val) noexcept {
 
 uint8_t* FindTodGlobalTimeEntitySeh() noexcept {
     __try {
-        // Fast path: iterate ClientTimeOfDayGlobalTimeEntityUpdater->m_instances (+0x18..+0x20).
+        // ClientTimeOfDayGlobalTimeEntity::ctor (0x140773000) / onInit (0x14077A150) unconditionally
+        // register the active instance into ClientTimeOfDayGlobalTimeEntityUpdater->m_instances (+0x18..+0x20).
         const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalTodGlobalTimeUpdater);
         if (ru::seh::IsPlausibleUserPtr(updater)) {
             const auto* u8 = reinterpret_cast<const uint8_t*>(updater);
@@ -492,23 +471,6 @@ uint8_t* FindTodGlobalTimeEntitySeh() noexcept {
                     return static_cast<uint8_t*>(inst);
                 }
             }
-        }
-        // Fallback: EntityIterator::first(TI::ClientTimeOfDayGlobalTimeEntity, clientEntityWorld).
-        const uintptr_t world = *reinterpret_cast<const uintptr_t*>(kGlobalClientEntityWorldPtr);
-        if (!ru::seh::IsPlausibleUserPtr(world)) {
-            return nullptr;
-        }
-        auto iterFirst = reinterpret_cast<FnEntityIteratorFirst>(kAddrEntityIteratorFirst);
-        void* node = iterFirst(
-            reinterpret_cast<const void*>(kTiClientTodGlobalTimeEntity),
-            reinterpret_cast<void*>(world));
-        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(node)) ||
-            reinterpret_cast<uintptr_t>(node) <= 0x48ULL) {
-            return nullptr;
-        }
-        auto* entity = static_cast<uint8_t*>(node) - 0x48;
-        if (*reinterpret_cast<const uintptr_t*>(entity) == kVtClientTodGlobalTimeEntity) {
-            return entity;
         }
         return nullptr;
     } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
@@ -1479,33 +1441,6 @@ bool HideSingleDriverEntitySeh(
             entry.clearedRenderable = 1u;
         }
 
-        // 3. Defensive fallback for any driver blueprint whose ClientAntAnimatableComponent (0x1414362E0)
-        //    directly owns non-empty MeshDatas (+0x528..+0x530). Standard char_driver has empty MeshDatas
-        //    (skinned mesh is on ClientStaticModelEntity+0xE0) so we do NOT deactivate ANT animation there.
-        auto* col = *reinterpret_cast<uint8_t* const*>(driverEnt + kOffEntityComponentCollection);
-        if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(col))) {
-            const uint8_t compCount = col[0x08];
-            for (uint8_t i = 0; i < compCount; ++i) {
-                void* comp = *reinterpret_cast<void* const*>(col + 0x10 + static_cast<size_t>(i) * 0x10 + 0x08);
-                if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(comp)) ||
-                    *reinterpret_cast<const uintptr_t*>(comp) != kVtClientAntAnimatableComp) {
-                    continue;
-                }
-                auto* compBytes = static_cast<uint8_t*>(comp);
-                auto* vecBegin = *reinterpret_cast<void* const* const*>(compBytes + kOffAntAnimMeshVecBegin);
-                auto* vecEnd   = *reinterpret_cast<void* const* const*>(compBytes + kOffAntAnimMeshVecEnd);
-                if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(vecBegin)) &&
-                    vecEnd > vecBegin && (vecEnd - vecBegin) <= 32 &&
-                    compBytes[kOffAntAnimActiveFlag] != 0u) {
-                    auto setActive = reinterpret_cast<FnAntAnimSetActive>(kAddrAntAnimSetActive);
-                    setActive(comp, false);
-                    entry.antAnimComp        = comp;
-                    entry.deactivatedAntAnim = 1u;
-                }
-                break;
-            }
-        }
-
         const uint8_t afterVis = isStaticModel ? driverEnt[kOffStatModelVisFlags] : 0u;
         const uint32_t afterFlags = *reinterpret_cast<const uint32_t*>(driverEnt + kOffEntityFlags);
 
@@ -1518,8 +1453,7 @@ bool HideSingleDriverEntitySeh(
         }
 
         const bool changed = (entry.setStatModelHidden != 0u) ||
-                             (entry.clearedRenderable != 0u) ||
-                             (entry.deactivatedAntAnim != 0u);
+                             (entry.clearedRenderable != 0u);
         if (changed) {
             *outEntry = entry;
             return true;
@@ -1599,23 +1533,6 @@ bool RestoreSingleDriverSeh(
             auto setRenderable = reinterpret_cast<FnSpatialEntitySetRender>(kAddrSpatialEntitySetRender);
             setRenderable(driverEnt, true);
             restoredAny = true;
-        }
-
-        if (e.deactivatedAntAnim != 0u && ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(e.antAnimComp))) {
-            auto* col = *reinterpret_cast<uint8_t* const*>(driverEnt + kOffEntityComponentCollection);
-            if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(col))) {
-                const uint8_t compCount = col[0x08];
-                for (uint8_t i = 0; i < compCount; ++i) {
-                    void* comp = *reinterpret_cast<void* const*>(col + 0x10 + static_cast<size_t>(i) * 0x10 + 0x08);
-                    if (comp == e.antAnimComp &&
-                        *reinterpret_cast<const uintptr_t*>(comp) == kVtClientAntAnimatableComp) {
-                        auto setActive = reinterpret_cast<FnAntAnimSetActive>(kAddrAntAnimSetActive);
-                        setActive(comp, true);
-                        restoredAny = true;
-                        break;
-                    }
-                }
-            }
         }
         return restoredAny;
     } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
@@ -2191,35 +2108,11 @@ void BuildAeroValuesForMode(int aeroMode, float maxWing, float outValues[8]) noe
 
 void SetStagedAeroOverrides(void* const* comps, int count, bool active) noexcept {
     if (!active || comps == nullptr || count <= 0) {
-        g_aeroOverrideActive.store(false, std::memory_order_release);
-        for (auto& slot : g_stagedAeroCompAddrs) {
-            slot.store(0ULL, std::memory_order_release);
-        }
         ru::interp::SetActiveAeroPhotoModeOverrides(nullptr, 0);
         return;
     }
     const int clamped = (count < kMaxAeroComps) ? count : kMaxAeroComps;
-    for (int i = 0; i < kMaxAeroComps; ++i) {
-        const uintptr_t addr = (i < clamped && comps[i] != nullptr)
-                                   ? reinterpret_cast<uintptr_t>(comps[i])
-                                   : 0ULL;
-        g_stagedAeroCompAddrs[i].store(addr, std::memory_order_release);
-    }
-    g_aeroOverrideActive.store(true, std::memory_order_release);
     ru::interp::SetActiveAeroPhotoModeOverrides(comps, static_cast<size_t>(clamped));
-}
-
-bool IsAeroCompStagedForOverride(const void* comp) noexcept {
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(comp);
-    if (addr == 0ULL) {
-        return false;
-    }
-    for (const auto& slot : g_stagedAeroCompAddrs) {
-        if (slot.load(std::memory_order_acquire) == addr) {
-            return true;
-        }
-    }
-    return false;
 }
 
 // Live check for whether a ClientAnimationComponent ProxyPropertyWriter<float> slot has any
@@ -2673,23 +2566,6 @@ void __fastcall Hook_Light_OnPostPhysicsUpdateSync(
     g_hookLightPostPhysSync->fastcall<void>(self, updateInfo, player);
 }
 
-void __fastcall Hook_Anim_OnPostPhysicsUpdateSync(
-    void* self,
-    const fb::UpdateInfo* updateInfo,
-    void* player) {
-    WorldHookCallGuard guard(g_worldActiveHookCalls);
-
-    if (g_worldActive.load(std::memory_order_acquire) &&
-        g_aeroOverrideActive.load(std::memory_order_acquire) &&
-        IsAeroCompStagedForOverride(self)) {
-        // Fallback suppression when EnableVehicleAndCamera == false (DriverAndAero disabled):
-        // skip vanilla physics-driven aero recalculation on our staged player vehicle.
-        return;
-    }
-
-    g_hookAnimPostPhysSync->fastcall<void>(self, updateInfo, player);
-}
-
 } // namespace
 
 // ============================================================================
@@ -2806,13 +2682,6 @@ void InstallPhotoModeWorld() noexcept {
         g_hookLightPostPhysSync, kAddrLightPostPhysSync, kAddrLightPostPhysSyncEnd,
         kPrologueLightPostPhysSync, reinterpret_cast<void*>(&Hook_Light_OnPostPhysicsUpdateSync),
         "ClientRaceLightComponent::onPostPhysicsUpdateSync");
-    const bool animHandledByDriverAndAero = ru::interp::IsActiveAeroInterpolationPatched();
-    const bool okAnim = !animHandledByDriverAndAero
-                            ? installOne(
-                                  g_hookAnimPostPhysSync, kAddrAnimPostPhysSync, kAddrAnimPostPhysSyncEnd,
-                                  kPrologueAnimPostPhysSync, reinterpret_cast<void*>(&Hook_Anim_OnPostPhysicsUpdateSync),
-                                  "ClientAnimationComponent::onPostPhysicsUpdateSync")
-                            : false;
 
     const bool okSeq = VerifyFunctionPdataAndPrologue(
         kAddrSeqUpdateSingle, kAddrSeqUpdateSingleEnd, kPrologueSeqUpdateSingle,
@@ -2832,11 +2701,10 @@ void InstallPhotoModeWorld() noexcept {
     g_valTrackHelpersVerified.store(okValTrack, std::memory_order_release);
 
     g_worldHooksInstalled.store(true, std::memory_order_release);
-    const char* animStatus = animHandledByDriverAndAero ? "skipped" : (okAnim ? "1" : "0");
     ru::log::Info(
-        "PhotoModeWorld: installed hooks (todUpd=%d todBlend=%d weather=%d driver=%d light=%d anim=%s seq=%d valTrack=%d).",
+        "PhotoModeWorld: installed hooks (todUpd=%d todBlend=%d weather=%d driver=%d light=%d seq=%d valTrack=%d).",
         okTodUpd ? 1 : 0, okTodBlend ? 1 : 0, okWeather ? 1 : 0,
-        okDriver ? 1 : 0, okLight ? 1 : 0, animStatus,
+        okDriver ? 1 : 0, okLight ? 1 : 0,
         okSeq ? 1 : 0, okValTrack ? 1 : 0);
 }
 
@@ -2893,9 +2761,6 @@ void ShutdownPhotoModeWorld() noexcept {
         return;
     }
 
-    if (*g_hookAnimPostPhysSync) {
-        (void)g_hookAnimPostPhysSync->disable();
-    }
     if (*g_hookLightPostPhysSync) {
         (void)g_hookLightPostPhysSync->disable();
     }
@@ -2913,9 +2778,6 @@ void ShutdownPhotoModeWorld() noexcept {
     }
 
     if (ru::hooks::DrainActiveCalls(g_worldActiveHookCalls, 200)) {
-        if (*g_hookAnimPostPhysSync) {
-            g_hookAnimPostPhysSync->reset();
-        }
         if (*g_hookLightPostPhysSync) {
             g_hookLightPostPhysSync->reset();
         }
@@ -3346,10 +3208,6 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
                         g_hiddenDrivers[j].entityVtable       = newlyHidden[i].entityVtable;
                         g_hiddenDrivers[j].setStatModelHidden |= newlyHidden[i].setStatModelHidden;
                         g_hiddenDrivers[j].clearedRenderable  |= newlyHidden[i].clearedRenderable;
-                        g_hiddenDrivers[j].deactivatedAntAnim |= newlyHidden[i].deactivatedAntAnim;
-                        if (newlyHidden[i].antAnimComp != nullptr) {
-                            g_hiddenDrivers[j].antAnimComp = newlyHidden[i].antAnimComp;
-                        }
                         merged = true;
                         break;
                     }

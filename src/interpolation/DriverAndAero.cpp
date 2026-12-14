@@ -660,10 +660,6 @@ void ShutdownDriverAndAeroInterpolation() noexcept {
     }
 }
 
-bool IsActiveAeroInterpolationPatched() noexcept {
-    return g_activeAeroPatched.load(std::memory_order_acquire);
-}
-
 void SyncActiveAeroHistory(void* animComponent, const float values[8]) noexcept {
     if (!g_activeAeroPatched.load(std::memory_order_acquire) || animComponent == nullptr || values == nullptr) {
         return;

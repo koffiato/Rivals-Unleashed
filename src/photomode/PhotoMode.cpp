@@ -2497,7 +2497,6 @@ bool OnCameraPostFrameUpdate(
             uiIn.toggleCamMode  = KeyPressedEdge(keys, g_prevKeys, kDikC) ||
                                   KeyPressedEdge(keys, g_prevKeys, kDikF) ||
                                   PadPressedEdge(padBtns, g_prevPadButtons, kXInputRightThumb);
-            uiIn.sliderDelta    = 0.0f;
 
             const bool padAPressed = PadPressedEdge(padBtns, g_prevPadButtons, kXInputA);
             // Check if current focused drawer row is an Action row (Reset Effects) so A activates it
