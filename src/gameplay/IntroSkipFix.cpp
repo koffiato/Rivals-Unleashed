@@ -233,6 +233,94 @@ constexpr uint8_t kSigQosFwNumIfSite[15] = {
     0x49, 0x8B, 0xCE,                         // mov rcx, r14
     0x48, 0x89, 0x74, 0x24, 0x68,             // mov qword ptr [rsp + 0x68], rsi
 };
+
+// Verified NFS14.exe v1.4.0.0 x64 Blaze::HttpProtocolUtil::getContentTypeFromMimeType (.pdata 0x140F9D7D0..0x140F9D890, NFS-MED-16).
+// At 0x140F9D829, `mov r8d, 0x17` compares 23 bytes against 17-byte "application/heat;" (0x141705A70); should be 0x11 (17).
+constexpr uintptr_t kAddrBlazeMimeFnBegin    = 0x140F9D7D0ULL;
+constexpr uintptr_t kAddrBlazeMimeFnEnd      = 0x140F9D890ULL;
+constexpr uintptr_t kAddrBlazeMimeHeatCtx    = 0x140F9D822ULL;
+constexpr uintptr_t kAddrBlazeMimeHeatLen    = 0x140F9D82BULL;
+constexpr uint8_t kSigBlazeMimeFn[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
+    0xD9, 0x48, 0x85, 0xC9, 0x0F, 0x84, 0xA3, 0x00,
+};
+constexpr uint8_t kExpectedBlazeMimeHeatCtx[16] = {
+    0x48, 0x8D, 0x15, 0x47, 0x82, 0x76, 0x00, // lea rdx, [rip + 0x768247] ("application/heat;")
+    0x41, 0xB8, 0x17, 0x00, 0x00, 0x00,       // mov r8d, 0x17 (typo for 0x11)
+    0x48, 0x8B, 0xCB,                         // mov rcx, rbx
+};
+constexpr uint8_t kExpectedBlazeMimeLenByte[1] = { 0x17 };
+constexpr uint8_t kPatchedBlazeMimeLenByte[1]  = { 0x11 };
+
+// Verified NFS14.exe v1.4.0.0 x64 EA::XML::XmlReader hang & crash sites (NFS-HIGH-16, NFS-HIGH-17):
+// - ParseProcessingInstruction (.pdata 0x1410FFE28..0x1411000F6):
+//   - 0x1410FFE70 (115B clear): EOF inside `<?xml ... ?>` loops forever because IsNameStartChar(-1)==0 -> SkipWS -> jmp loop
+//   - 0x1410FFEF8 (49B clear): missing '=' jumps to 0x1411000B9 (SkipWS -> jmp loop without advancing)
+//   - 0x1410FFF15 (20B clear): missing quote jumps to 0x1411000B1 (SkipWS -> jmp loop without advancing)
+// - ParseDoctype internal subset (.pdata 0x1410FF1C9..0x1410FF3A6):
+//   - 0x1410FF1C9 (23B clear): unexpected char != '<' && != ']' loops back to 0x1410FF170 forever
+// - CreateInputStream (.pdata 0x1410FE619..0x1410FE69F) & PushInputBuffer (.pdata 0x141100430..0x1411004D6):
+//   - 0x1410FE640 (20B clear): unchecked Alloc() NULL passed to memcpy
+//   - 0x141100488 (26B clear): unsupported encoding (0x2A7C0004) returns non-NULL stream with uninit mDecoderFn (+0x10)
+constexpr uintptr_t kAddrXmlPiBegin         = 0x1410FFE28ULL;
+constexpr uintptr_t kAddrXmlPiEnd           = 0x1411000F6ULL;
+constexpr uintptr_t kAddrXmlPiLoopEofSite   = 0x1410FFE70ULL;
+constexpr uintptr_t kAddrXmlPiEqSite        = 0x1410FFEF8ULL;
+constexpr uintptr_t kAddrXmlPiQuoteSite     = 0x1410FFF15ULL;
+constexpr uintptr_t kAddrXmlPiFailExit      = 0x1411000D3ULL;
+
+constexpr uintptr_t kAddrXmlDtdChunkBegin   = 0x1410FF1C9ULL;
+constexpr uintptr_t kAddrXmlDtdChunkEnd     = 0x1410FF3A6ULL;
+constexpr uintptr_t kAddrXmlDtdCloseSite    = 0x1410FF1C9ULL;
+constexpr uintptr_t kAddrXmlDtdFailExit     = 0x1410FF1B2ULL;
+
+constexpr uintptr_t kAddrXmlCreateChunkBegin = 0x1410FE619ULL;
+constexpr uintptr_t kAddrXmlCreateChunkEnd   = 0x1410FE69FULL;
+constexpr uintptr_t kAddrXmlCreateAllocSite  = 0x1410FE640ULL;
+constexpr uintptr_t kAddrXmlCreateRetExit    = 0x1410FE6F6ULL;
+
+constexpr uintptr_t kAddrXmlPushBegin        = 0x141100430ULL;
+constexpr uintptr_t kAddrXmlPushEnd          = 0x1411004D6ULL;
+constexpr uintptr_t kAddrXmlPushAfterCreate  = 0x141100488ULL;
+
+constexpr uint8_t kSigXmlPiLoopEof[16] = {
+    0x48, 0x63, 0x8B, 0xE0, 0x00, 0x00, 0x00, // movsxd rcx, [rbx+0xe0]
+    0x83, 0xF9, 0x3F,                         // cmp ecx, 0x3f
+    0x0F, 0x84, 0x85, 0x02, 0x00, 0x00,       // je 0x141100105
+};
+constexpr uint8_t kSigXmlPiEq[16] = {
+    0x83, 0xBB, 0xE0, 0x00, 0x00, 0x00, 0x3D, // cmp dword ptr [rbx+0xe0], '='
+    0x0F, 0x85, 0xB4, 0x01, 0x00, 0x00,       // jne 0x1411000b9
+    0x48, 0x8B, 0xCB,                         // mov rcx, rbx
+};
+constexpr uint8_t kSigXmlPiQuote[14] = {
+    0x8B, 0xBB, 0xE0, 0x00, 0x00, 0x00,       // mov edi, [rbx+0xe0]
+    0x83, 0xFF, 0x22,                         // cmp edi, '"'
+    0x74, 0x09,                               // je 0x1410fff29
+    0x83, 0xFF, 0x27,                         // cmp edi, '\''
+};
+constexpr uint8_t kSigXmlDtdClose[15] = {
+    0x83, 0xF8, 0x5D,                         // cmp eax, ']'
+    0x75, 0xA2,                               // jne 0x1410ff170
+    0x48, 0x8B, 0xCB,                         // mov rcx, rbx
+    0xE8, 0x8A, 0x1B, 0x00, 0x00,             // call 0x141100d60
+    0xC7, 0x83,                               // mov dword ptr [rbx+0xe8], 0xa
+};
+constexpr uint8_t kSigXmlCreateAlloc[14] = {
+    0x4C, 0x8B, 0xC5,                         // mov r8, rbp
+    0x49, 0x8B, 0xD6,                         // mov rdx, r14
+    0x48, 0x8B, 0xC8,                         // mov rcx, rax
+    0x48, 0x89, 0x43, 0x18,                   // mov [rbx+0x18], rax
+    0xE8,                                     // call memcpy
+};
+constexpr uint8_t kSigXmlPushAfterCreate[15] = {
+    0x48, 0x8B, 0xC8,                         // mov rcx, rax
+    0x48, 0x85, 0xC0,                         // test rax, rax
+    0x75, 0x12,                               // jne 0x1411004a2
+    0x39, 0x43, 0x0C,                         // cmp [rbx+0xc], eax
+    0x75, 0x3B,                               // jne 0x1411004d0
+    0xC7, 0x43,                               // mov dword ptr [rbx+0xc], 0x2a7c0003
+};
 constexpr uintptr_t kAddrInputCacheGetLevel       = 0x14028AB50ULL; // InputManager::getLevel on BorderInputNode (+0x70 = concept array, +0x08 = InputCache*)
 constexpr uintptr_t kAddrInputCacheGetLevelEnd    = 0x14028AB8AULL;
 constexpr uintptr_t kGlobalBorderInputNodePtr     = 0x141D037E0ULL; // read @ 0x14028B660
@@ -392,11 +480,18 @@ ru::NoDestruct<SafetyHookInline> g_movieSubsystemDtorHook{};
 std::atomic<bool>                g_movieCadencePatchApplied{false};
 std::atomic<bool>                g_moviePlayer2StopVerified{false};
 std::atomic<bool>                g_blazeQosPatchApplied{false};
+std::atomic<bool>                g_blazeMimePatchApplied{false};
 std::atomic<uint32_t>            g_activeOnlineSecCalls{0u};
 std::atomic<uint32_t>            g_xmlDepthOverflowCount{0u};
 std::atomic<uint32_t>            g_qosNumIfClampCount{0u};
 ru::NoDestruct<SafetyHookInline> g_blazeXmlStartElementHook{};
 ru::NoDestruct<SafetyHookMid>    g_qosFwNumIfHook{};
+ru::NoDestruct<SafetyHookMid>    g_xmlPiLoopEofHook{};
+ru::NoDestruct<SafetyHookMid>    g_xmlPiEqHook{};
+ru::NoDestruct<SafetyHookMid>    g_xmlPiQuoteHook{};
+ru::NoDestruct<SafetyHookMid>    g_xmlDtdCloseHook{};
+ru::NoDestruct<SafetyHookMid>    g_xmlCreateAllocHook{};
+ru::NoDestruct<SafetyHookMid>    g_xmlPushAfterCreateHook{};
 
 void __fastcall Hooked_BlazeXml2StartElement(
     void* xmlCallback,
@@ -446,6 +541,101 @@ void OnQosApiFirewallNumInterfacesMid(SafetyHookContext& ctx) {
                       numIf, clamped, n);
         }
     }
+}
+
+void FreeXmlReaderAlloc(uintptr_t reader, uintptr_t ptr) noexcept {
+    if (!reader || !ptr) {
+        return;
+    }
+    uintptr_t alloc = 0;
+    uintptr_t vtable = 0;
+    uintptr_t freeFn = 0;
+    if (!ru::seh::SafeReadPtr(reader, alloc) || !alloc ||
+        !ru::seh::SafeReadPtr(alloc, vtable) || !vtable ||
+        !ru::seh::SafeReadPtr(vtable + 0x18ULL, freeFn) || !freeFn) {
+        return;
+    }
+    using FnCoreAllocFree = void(__fastcall*)(void* allocObj, void* block, size_t size);
+    reinterpret_cast<FnCoreAllocFree>(freeFn)(reinterpret_cast<void*>(alloc), reinterpret_cast<void*>(ptr), 0u);
+}
+
+void SetXmlReaderErrorIfZero(uintptr_t reader, uint32_t code) noexcept {
+    uint32_t cur = 0u;
+    if (reader && ru::seh::SafeReadU32(reader + 0x0CULL, cur) && cur == 0u) {
+        (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(reader + 0x0CULL, code);
+    }
+}
+
+void OnXmlPiLoopEofMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeOnlineSecCalls);
+    int32_t ch = 0;
+    if (ctx.rbx && ru::seh::SafeReadI32(ctx.rbx + 0xE0ULL, ch) && ch < 0) {
+        SetXmlReaderErrorIfZero(ctx.rbx, 0x2A7C000Au); // kErrorIncompleteToken / EOF
+        ctx.rip = kAddrXmlPiFailExit;
+    }
+}
+
+void OnXmlPiEqMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeOnlineSecCalls);
+    int32_t ch = 0;
+    if (ctx.rbx && ru::seh::SafeReadI32(ctx.rbx + 0xE0ULL, ch) && ch != 0x3D) {
+        SetXmlReaderErrorIfZero(ctx.rbx, (ch < 0) ? 0x2A7C000Au : 0x2A7C0008u);
+        ctx.rip = kAddrXmlPiFailExit;
+    }
+}
+
+void OnXmlPiQuoteMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeOnlineSecCalls);
+    int32_t ch = 0;
+    if (ctx.rbx && ru::seh::SafeReadI32(ctx.rbx + 0xE0ULL, ch) && ch != 0x22 && ch != 0x27) {
+        SetXmlReaderErrorIfZero(ctx.rbx, (ch < 0) ? 0x2A7C000Au : 0x2A7C0008u);
+        ctx.rip = kAddrXmlPiFailExit;
+    }
+}
+
+void OnXmlDtdCloseMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeOnlineSecCalls);
+    if (static_cast<int32_t>(ctx.rax) != 0x5D) {
+        SetXmlReaderErrorIfZero(ctx.rbx, 0x2A7C0008u);
+        ctx.rip = kAddrXmlDtdFailExit;
+    }
+}
+
+void OnXmlCreateAllocMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeOnlineSecCalls);
+    if (ctx.rax != 0ULL) {
+        return;
+    }
+    // Alloc() failed before memcpy: free stream object, restore saved r15 ([rsp+0x40]), return NULL.
+    SetXmlReaderErrorIfZero(ctx.rdi, 0x2A7C0003u); // kErrorOutOfMemory
+    FreeXmlReaderAlloc(ctx.rdi, ctx.rbx);
+    uintptr_t savedR15 = 0;
+    if (ru::seh::SafeReadPtr(ctx.rsp + 0x40ULL, savedR15)) {
+        ctx.r15 = savedR15;
+    }
+    ctx.rax = 0ULL;
+    ctx.rip = kAddrXmlCreateRetExit;
+}
+
+void OnXmlPushAfterCreateMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeOnlineSecCalls);
+    if (ctx.rax == 0ULL || ctx.rbx == 0ULL) {
+        return;
+    }
+    uint32_t errCode = 0u;
+    if (!ru::seh::SafeReadU32(ctx.rbx + 0x0CULL, errCode) || errCode != 0x2A7C0004u) {
+        return;
+    }
+    // CreateInputStream returned a non-NULL stream with uninitialized mDecoderFn (+0x10) on unsupported encoding.
+    const uintptr_t stream = ctx.rax;
+    uint8_t ownsBuf = 0u;
+    uintptr_t bufPtr = 0;
+    if (ru::seh::SafeReadU8(stream + 0x38ULL, ownsBuf) && ownsBuf != 0u &&
+        ru::seh::SafeReadPtr(stream + 0x18ULL, bufPtr) && bufPtr != 0) {
+        FreeXmlReaderAlloc(ctx.rbx, bufPtr);
+    }
+    FreeXmlReaderAlloc(ctx.rbx, stream);
+    ctx.rax = 0ULL;
 }
 
 constexpr size_t kMaxTrackedMovieUnloaders = 16u;
@@ -2809,6 +2999,55 @@ void InstallStartupPopupBypassHook() {
         }
     }
 
+    // Fix Blaze::HttpProtocolUtil::getContentTypeFromMimeType length typo (0x17 -> 0x11 for 17-byte "application/heat;").
+    if (!g_blazeMimePatchApplied.load(std::memory_order_acquire) &&
+        ru::hooks::VerifyFunctionPdataAndPrologue(
+            kAddrBlazeMimeFnBegin,
+            kAddrBlazeMimeFnEnd,
+            kSigBlazeMimeFn,
+            sizeof(kSigBlazeMimeFn),
+            "Blaze::HttpProtocolUtil::getContentTypeFromMimeType",
+            true) &&
+        ru::hooks::VerifyPrologueBytes(
+            kAddrBlazeMimeHeatCtx,
+            kExpectedBlazeMimeHeatCtx,
+            sizeof(kExpectedBlazeMimeHeatCtx),
+            "Blaze::HttpProtocolUtil heat MIME check")) {
+        ru::hooks::HookTransaction tx;
+        if (tx.AddBytePatchVerified(
+                kAddrBlazeMimeHeatLen,
+                kExpectedBlazeMimeLenByte,
+                kPatchedBlazeMimeLenByte,
+                sizeof(kPatchedBlazeMimeLenByte),
+                "Blaze::HttpProtocolUtil 0x17->0x11")) {
+            tx.Commit();
+            g_blazeMimePatchApplied.store(true, std::memory_order_release);
+            log::Info("Online: Patched Blaze::HttpProtocolUtil::getContentTypeFromMimeType (0x17 -> 0x11).");
+        }
+    }
+
+    // Guard EA::XML::XmlReader against PI/DTD infinite loops, OOM memcpy NULL, and uninit mDecoderFn wild calls.
+    if (!*g_xmlPiLoopEofHook &&
+        ru::hooks::VerifyFunctionPdataContaining(kAddrXmlPiLoopEofSite, kAddrXmlPiBegin, kAddrXmlPiEnd, "XmlReader::ParsePI", true) &&
+        ru::hooks::VerifyFunctionPdataContaining(kAddrXmlDtdCloseSite, kAddrXmlDtdChunkBegin, kAddrXmlDtdChunkEnd, "XmlReader::ParseDoctype", true) &&
+        ru::hooks::VerifyFunctionPdataContaining(kAddrXmlCreateAllocSite, kAddrXmlCreateChunkBegin, kAddrXmlCreateChunkEnd, "XmlReader::CreateInputStream", true) &&
+        ru::hooks::VerifyFunctionPdataContaining(kAddrXmlPushAfterCreate, kAddrXmlPushBegin, kAddrXmlPushEnd, "XmlReader::PushInputBuffer", true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeOnlineSecCalls, 200);
+        if (tx.AddMidVerified(g_xmlPiLoopEofHook, kAddrXmlPiLoopEofSite, kSigXmlPiLoopEof, sizeof(kSigXmlPiLoopEof), &OnXmlPiLoopEofMid, "XmlReader::ParsePI EOF") &&
+            tx.AddMidVerified(g_xmlPiEqHook, kAddrXmlPiEqSite, kSigXmlPiEq, sizeof(kSigXmlPiEq), &OnXmlPiEqMid, "XmlReader::ParsePI '='") &&
+            tx.AddMidVerified(g_xmlPiQuoteHook, kAddrXmlPiQuoteSite, kSigXmlPiQuote, sizeof(kSigXmlPiQuote), &OnXmlPiQuoteMid, "XmlReader::ParsePI quote") &&
+            tx.AddMidVerified(g_xmlDtdCloseHook, kAddrXmlDtdCloseSite, kSigXmlDtdClose, sizeof(kSigXmlDtdClose), &OnXmlDtdCloseMid, "XmlReader::ParseDoctype ']'") &&
+            tx.AddMidVerified(g_xmlCreateAllocHook, kAddrXmlCreateAllocSite, kSigXmlCreateAlloc, sizeof(kSigXmlCreateAlloc), &OnXmlCreateAllocMid, "XmlReader::CreateInputStream OOM") &&
+            tx.AddMidVerified(g_xmlPushAfterCreateHook, kAddrXmlPushAfterCreate, kSigXmlPushAfterCreate, sizeof(kSigXmlPushAfterCreate), &OnXmlPushAfterCreateMid, "XmlReader::PushInputBuffer encoding")) {
+            tx.Commit();
+            log::Info("Online: Armed EA::XML::XmlReader PI/DTD hang guards and stream OOM/encoding safety hooks.");
+        } else {
+            tx.Rollback();
+            log::Warn("Online: Failed to arm EA::XML::XmlReader safety hooks; rolled back.");
+        }
+    }
+
     const Config cfg = Config::Get();
     const bool redirectorActive =
         (cfg.blazeRedirector[0] != '\0') && InstallBlazeRedirectorIatHook(cfg.blazeRedirector);
@@ -2957,13 +3196,32 @@ void ShutdownStartupPopupBypassHook() {
             sizeof(kExpectedBlazeQosOrBytes));
     }
 
+    if (g_blazeMimePatchApplied.exchange(false, std::memory_order_acq_rel)) {
+        (void)mem::PatchBytes(
+            kAddrBlazeMimeHeatLen,
+            kExpectedBlazeMimeLenByte,
+            sizeof(kExpectedBlazeMimeLenByte));
+    }
+
     if (*g_blazeXmlStartElementHook) g_blazeXmlStartElementHook->disable();
     if (*g_qosFwNumIfHook)           g_qosFwNumIfHook->disable();
+    if (*g_xmlPiLoopEofHook)         g_xmlPiLoopEofHook->disable();
+    if (*g_xmlPiEqHook)              g_xmlPiEqHook->disable();
+    if (*g_xmlPiQuoteHook)           g_xmlPiQuoteHook->disable();
+    if (*g_xmlDtdCloseHook)          g_xmlDtdCloseHook->disable();
+    if (*g_xmlCreateAllocHook)       g_xmlCreateAllocHook->disable();
+    if (*g_xmlPushAfterCreateHook)   g_xmlPushAfterCreateHook->disable();
     if (ru::hooks::DrainActiveCalls(g_activeOnlineSecCalls, 200)) {
         if (*g_blazeXmlStartElementHook) g_blazeXmlStartElementHook->reset();
         if (*g_qosFwNumIfHook)           g_qosFwNumIfHook->reset();
+        if (*g_xmlPiLoopEofHook)         g_xmlPiLoopEofHook->reset();
+        if (*g_xmlPiEqHook)              g_xmlPiEqHook->reset();
+        if (*g_xmlPiQuoteHook)           g_xmlPiQuoteHook->reset();
+        if (*g_xmlDtdCloseHook)          g_xmlDtdCloseHook->reset();
+        if (*g_xmlCreateAllocHook)       g_xmlCreateAllocHook->reset();
+        if (*g_xmlPushAfterCreateHook)   g_xmlPushAfterCreateHook->reset();
     } else {
-        log::Warn("Online: shutdown drain timed out for Blaze/DirtySDK guards; retaining disabled hooks.");
+        log::Warn("Online: shutdown drain timed out for Blaze/DirtySDK/XmlReader guards; retaining disabled hooks.");
     }
 
     if (g_movieCadencePatchApplied.exchange(false, std::memory_order_acq_rel)) {
