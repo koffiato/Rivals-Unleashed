@@ -60,6 +60,7 @@ add_library(ru_common STATIC
     src/frostbite/CasBundleCacheFix.cpp
     src/frostbite/EnlightenFix.cpp
     src/frostbite/PathfindingFix.cpp
+    src/frostbite/StreamingPoolFix.cpp
     src/frostbite/TerrainVtFix.cpp
     src/gameplay/DiscordIpcClient.cpp
     src/gameplay/DiscordRichPresence.cpp
