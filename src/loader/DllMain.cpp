@@ -27,6 +27,7 @@
 #include "frostbite/CasBundleCacheFix.h"
 #include "frostbite/EnlightenFix.h"
 #include "frostbite/PathfindingFix.h"
+#include "frostbite/RendererParticleFix.h"
 #include "frostbite/StreamingPoolFix.h"
 #include "frostbite/TerrainVtFix.h"
 #include "gameplay/DiscordRichPresence.h"
@@ -129,6 +130,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         "StreamingPoolFix",
         [](const Config&) { frostbite::InstallStreamingPoolFixes(); },
         []() { frostbite::ShutdownStreamingPoolFixes(); },
+    },
+    {
+        "RendererParticleFix",
+        [](const Config&) { frostbite::InstallRendererParticleFixes(); },
+        []() { frostbite::ShutdownRendererParticleFixes(); },
     },
     {
         "EventSpawnerFix",
