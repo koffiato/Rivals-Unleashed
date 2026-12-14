@@ -365,7 +365,6 @@ ru::NoDestruct<SafetyHookInline> g_profileOptionResOnEventHook{};
 ru::NoDestruct<SafetyHookInline> g_profileOptionEnumSyncOutHook{};
 ru::NoDestruct<SafetyHookInline> g_updateMasterPatchHook{};
 ru::NoDestruct<SafetyHookMid>    g_masterPatchSpeakerHook{};
-std::atomic<bool>                g_masterPatchSpeakerHookActive{false};
 ru::NoDestruct<SafetyHookInline> g_raceTextFieldDrawHook{};
 ru::NoDestruct<SafetyHookInline> g_kbGetRowCountHook{};
 ru::NoDestruct<SafetyHookInline> g_kbGetRowLabelSidHook{};
@@ -1976,11 +1975,7 @@ void OnMasterPatchSetSpeakerCount(SafetyHookContext& ctx) {
 void __fastcall Hooked_UpdateMasterPatchParams(float paramXmm0) {
     ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     g_updateMasterPatchHook->call<void>(paramXmm0);
-    if (g_masterPatchSpeakerHookActive.load(std::memory_order_acquire)) {
-        ApplyMasterVolumeLiveSeh(Config::Get().masterVolume);
-    } else {
-        ApplyAudioSettingsLive();
-    }
+    ApplyMasterVolumeLiveSeh(Config::Get().masterVolume);
 }
 
 const char* __fastcall Hooked_SelectorListGetValue(void* self) {
@@ -3054,9 +3049,8 @@ void InstallSettingsMenuMod() {
             }
         }
     }
-    g_masterPatchSpeakerHookActive.store(speakerMidOk, std::memory_order_release);
     if (!speakerMidOk) {
-        log::Warn("SettingsMenuMod: RaceAudio::updateMasterPatchParams(SpeakerCount) mid-hook inactive; keeping post-call fallback.");
+        log::Warn("SettingsMenuMod: failed to install RaceAudio::updateMasterPatchParams(SpeakerCount) mid-hook.");
     }
 
     hooked += TryInstallInlineHook(
@@ -3114,7 +3108,6 @@ void ShutdownSettingsMenuMod() {
         }
     }
 
-    g_masterPatchSpeakerHookActive.store(false, std::memory_order_release);
     if (g_masterPatchSpeakerHook && *g_masterPatchSpeakerHook) {
         g_masterPatchSpeakerHook->disable();
     }
