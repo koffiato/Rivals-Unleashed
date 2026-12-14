@@ -22,7 +22,8 @@ namespace ru::interp {
 
 namespace {
 
-constexpr int32_t kFieldHash_InterpolatedTransform = static_cast<int32_t>(0xDCAE85AAU);
+constexpr int32_t  kFieldHash_InterpolatedTransform = static_cast<int32_t>(0xDCAE85AAU);
+constexpr uint32_t kWorldSpaceTransformTag          = 0xAFAFAFAFu;
 
 static_assert(offsetof(fb::EntityFactoryParams, base) == 0x10, "Unexpected EntityFactoryParams::base offset");
 static_assert(offsetof(fb::EntityFactoryParams, data) == 0xB0, "Unexpected EntityFactoryParams::data offset");
@@ -43,7 +44,7 @@ struct alignas(16) WeaponInterpState {
     fb::Quat currentOrientation{};
     fb::Vec3 prevPosition{};
     fb::Vec3 currentPosition{};
-    uint32_t transTagW = 0;
+    uint32_t transTagW = kWorldSpaceTransformTag;
     bool hasValidHistory = false;
 };
 
@@ -224,6 +225,7 @@ void ApplyWeaponInterpolation() {
             s_weaponStates->WithOrCreateMut(entity, [params](WeaponInterpState& st) {
                 st = WeaponInterpState{};
                 fb::LinearTransform ident(fb::LinearTransform::Identity);
+                ident.trans.simdValue.m128_u32[3] = kWorldSpaceTransformTag;
                 using CreateFieldOverrideFn = fb::PropertyWriterBase*(__fastcall*)(
                     void*, fb::PropertyWriterBase*, const void*, int32_t, uintptr_t, void*);
                 auto createFieldOverride = reinterpret_cast<CreateFieldOverrideFn>(0x14023FC00ULL);

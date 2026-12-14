@@ -944,7 +944,8 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
     //                       RaceSoundEntityData::Transform 0x87525469, including INST[6] TrafficPassbyPatch)
     //                       (CopHUD, RacerHUD, CollectiblesOffCarLogic, SharedRaceVehicleAudio, SirenAudio, InWorldJumpUI)
     //   - Rule A RPM:       UI/Hud/* ONLY (CopHUD, RacerHUD — SharedRaceVehicleAudio keeps raw RPM!)
-    //   - Rule B Weapon:    Weapons/* and UI/* (EMPWeapon, EMPRacerWeapon)
+    //   - Rule B Weapon:    Weapons/* and UI/* (EMPWeapon, EMPRacerWeapon WeaponTransform,
+    //                       plus weapon SoundEntityData Transform for Turbo/ESF/Shockwave/SpikeStrip)
     //   - Rule C Reticule:  UI/AugmentedReality/Shared/Logic/TargetReticule ONLY
     //                       (prevents double-interpolating RacerNameTag, CopNameTag, and SelfTargetDisplay!)
     const bool isLevelAsset =
@@ -1020,12 +1021,20 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
                         }
                     }
                 }
-                // Rule B: VehicleWeaponEntityData -> InterpolatedTransform ONLY when targeting WeaponTransform
+                // Rule B: VehicleWeaponEntityData -> InterpolatedTransform for WeaponTransform
+                // and weapon SoundEntityData.Transform (keeping TargetingEntityData on raw 30 Hz).
                 else if (allowRuleB &&
-                         std::strcmp(srcType, "VehicleWeaponEntityData") == 0 &&
-                         conn.targetFieldId == kField_WeaponTransform) {
-                    if (conn.sourceFieldId == kField_Transform ||
-                        conn.sourceFieldId == kField_InterpolatedTransform) {
+                         std::strcmp(srcType, "VehicleWeaponEntityData") == 0) {
+                    bool allowWeaponTarget = (conn.targetFieldId == kField_WeaponTransform);
+                    if (!allowWeaponTarget && conn.targetFieldId == kField_Transform) {
+                        const char* dstType = TryGetObjectTypeName(conn.target);
+                        allowWeaponTarget = (dstType != nullptr) &&
+                            (std::strcmp(dstType, "SoundEntityData") == 0 ||
+                             std::strcmp(dstType, "RaceSoundEntityData") == 0);
+                    }
+                    if (allowWeaponTarget &&
+                        (conn.sourceFieldId == kField_Transform ||
+                         conn.sourceFieldId == kField_InterpolatedTransform)) {
                         if (conn.sourceFieldId == kField_Transform) {
                             WriteInt32Safe(fieldPtr, kField_InterpolatedTransform);
                             ++patchedCount;

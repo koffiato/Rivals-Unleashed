@@ -242,6 +242,21 @@ constexpr uint8_t kExpectedEventDelayShiftBytes[15] = {
     0x48, 0xD1, 0xE8,                   // shr rax, 1
 };
 
+// Sound::updateDoppler (.pdata chunk 2 0x141086723..0x1410868C9, sole caller
+// SoundPatchRuntime::updateVirtualization 0x14108CB30 @ 0x14108CE36):
+// Smooths Doppler pitch with AudioSettings::SoundDopplerSmoothFactor (+0x60, 0.8f) per render frame
+// without dt scaling: (1 - s) * target + s * prev. Scale s -> pow(s, dt * 30.0f) using caller's
+// saved xmm6 (float dt) spilled at [orig_rsp + 0xC0] (movaps [rax - 0x28], xmm6 @ 0x1410866A5).
+constexpr uintptr_t kAddrSoundDopplerChunkBegin      = 0x141086723ULL;
+constexpr uintptr_t kAddrSoundDopplerChunkEnd        = 0x1410868C9ULL;
+constexpr uintptr_t kAddrSoundDopplerSmoothHook      = 0x14108676FULL; // 17B clear before loop head 0x141086780
+constexpr size_t    kOffSoundDopplerStackDt          = 0xC0ULL;        // saved caller xmm6 (float dt)
+constexpr uint8_t kExpectedSoundDopplerSmoothBytes[17] = {
+    0x45, 0x0F, 0x28, 0xE1,                         // movaps xmm12, xmm9
+    0xF3, 0x45, 0x0F, 0x5C, 0xE5,                   // subss xmm12, xmm13
+    0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, // nop dword ptr [rax + rax]
+};
+
 // SamplerNode::update Position chunk (0x141075466..0x1410754A2 inside SamplerNode::update 0x1410749F0):
 // AudioCore::DacMixThread (0x14101B710) advances mix position on a 10 ms (100 Hz) tick. At >100 FPS,
 // consecutive render frames observe Delta(Position) == 0 < 0.0001, causing PassbyPatch to re-enable EventGate.
@@ -316,6 +331,7 @@ ru::NoDestruct<SafetyHookMid> g_spikeFilterWeightHook{};
 ru::NoDestruct<SafetyHookMid> g_paramFilterLpRateHook{};
 ru::NoDestruct<SafetyHookMid> g_lfoNodeRateHook{};
 ru::NoDestruct<SafetyHookMid> g_eventDelayShiftHook{};
+ru::NoDestruct<SafetyHookMid> g_dopplerSmoothHook{};
 ru::NoDestruct<SafetyHookMid> g_samplerPosHook{};
 ru::NoDestruct<SafetyHookMid> g_soundDataMgrPostUpdateHook{};
 ru::NoDestruct<SafetyHookMid> g_waveCacheLruMinHook{};
@@ -904,6 +920,20 @@ void OnSpikeFilterWeightAndMaxDelta(SafetyHookContext& ctx) {
     }
 }
 
+void OnSoundDopplerSmoothFactor(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    constexpr float kFallback30HzDt = 1.0f / 30.0f;
+    float dt = kFallback30HzDt;
+    if (ctx.rsp != 0ULL) {
+        float readDt = 0.0f;
+        if (seh::SafeReadF32(ctx.rsp + kSafetyHookMidRspShift + kOffSoundDopplerStackDt, readDt) &&
+            std::isfinite(readDt) && readDt > 0.0f) {
+            dt = fb::clamp(readDt, 1.0f / 1000.0f, 1.0f / 15.0f);
+        }
+    }
+    ctx.xmm13.f32[0] = ScalePerFrameDecayForDt(ctx.xmm13.f32[0], dt);
+}
+
 void OnParamFilterLpSampleRate(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     const float rawHz = ctx.xmm0.f32[0];
@@ -1156,9 +1186,29 @@ void InstallRaceAudioGraphDtFixes() {
         }
     }
 
-    log::Info("GinsuAudioFix: Race AudioGraph dt scaling (dynamics=%d autoNorm=%d spikeFilter=%d paramLp=%d lfo=%d eventDelay=%d).",
+    bool dopplerOk = false;
+    {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeHookCalls, 200);
+        if (ru::hooks::VerifyFunctionPdataContaining(kAddrSoundDopplerSmoothHook, kAddrSoundDopplerChunkBegin, kAddrSoundDopplerChunkEnd, "GinsuAudioFix", true) &&
+            tx.AddMidVerified(g_dopplerSmoothHook,
+                              kAddrSoundDopplerSmoothHook,
+                              kExpectedSoundDopplerSmoothBytes,
+                              sizeof(kExpectedSoundDopplerSmoothBytes),
+                              &OnSoundDopplerSmoothFactor,
+                              "Sound::updateDopplerSmooth")) {
+            tx.Commit();
+            dopplerOk = true;
+        } else {
+            tx.Rollback();
+            log::Warn("GinsuAudioFix: Sound::updateDoppler verification/hook failed; skipping.");
+        }
+    }
+
+    log::Info("GinsuAudioFix: Race AudioGraph dt scaling (dynamics=%d autoNorm=%d spikeFilter=%d paramLp=%d lfo=%d eventDelay=%d doppler=%d).",
               dynamicsOk ? 1 : 0, autoNormOk ? 1 : 0, spikeFilterOk ? 1 : 0,
-              paramFilterLpOk ? 1 : 0, lfoNodeOk ? 1 : 0, eventDelayOk ? 1 : 0);
+              paramFilterLpOk ? 1 : 0, lfoNodeOk ? 1 : 0, eventDelayOk ? 1 : 0,
+              dopplerOk ? 1 : 0);
 }
 
 void OnSamplerNodeWritePosition(SafetyHookContext& ctx) {
@@ -2089,6 +2139,7 @@ void ShutdownGinsuAudioFixes() {
         &g_audioCoreShutdownWaitHook,
         &g_soundDataMgrPostUpdateHook,
         &g_samplerPosHook,
+        &g_dopplerSmoothHook,
         &g_eventDelayShiftHook,
         &g_lfoNodeRateHook,
         &g_paramFilterLpRateHook,
