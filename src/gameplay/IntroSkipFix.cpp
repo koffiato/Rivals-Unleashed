@@ -321,6 +321,40 @@ constexpr uint8_t kSigXmlPushAfterCreate[15] = {
     0x75, 0x3B,                               // jne 0x1411004d0
     0xC7, 0x43,                               // mov dword ptr [rbx+0xc], 0x2a7c0003
 };
+
+// Verified NFS14.exe v1.4.0.0 x64 DIME & OriginRichPresenceManager sites (NFS-MED-17, NFS-LOW-03):
+// - DIME::DimeManager::enqueueEvent (.pdata 0x140FBEA20..0x140FBEB44): unchecked alloc NULL + leaks event when DimeEventQueue::push (0x140FBF110) returns -1.
+// - DIME::DimeDisconnectedState::handleEvent (.pdata 0x140FBDDC0..0x140FBDEA4): polls Origin every 101 raw ticks (2x-8x too fast above 30 FPS).
+// - OriginRichPresenceManager::update (.pdata 0x14079C810..0x14079C8DF): stale _time64() timestamp at 0x14079C85A..0x14079C89C collapses 60s throttle & stalls on backward NTP steps.
+constexpr uintptr_t kAddrDimeEnqueueBegin     = 0x140FBEA20ULL;
+constexpr uintptr_t kAddrDimeEnqueueEnd       = 0x140FBEB44ULL;
+constexpr uintptr_t kAddrDimeQueuePushBegin   = 0x140FBF110ULL;
+constexpr uintptr_t kAddrDimeQueuePushEnd     = 0x140FBF1AAULL;
+constexpr uintptr_t kAddrDimeDisconnBegin     = 0x140FBDDC0ULL;
+constexpr uintptr_t kAddrDimeDisconnEnd       = 0x140FBDEA4ULL;
+constexpr uintptr_t kAddrOriginRpUpdateBegin  = 0x14079C810ULL;
+constexpr uintptr_t kAddrOriginRpUpdateEnd    = 0x14079C8DFULL;
+constexpr uintptr_t kAddrOriginRpCooldownSite = 0x14079C85AULL;
+constexpr uintptr_t kAddrOriginRpDirtyCheck   = 0x14079C89CULL;
+
+constexpr uint8_t kSigDimeEnqueue[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08,
+    0x48, 0x89, 0x6C, 0x24, 0x10,
+    0x48, 0x89, 0x74, 0x24, 0x18,
+    0x57,
+};
+constexpr uint8_t kSigDimeDisconn[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08,
+    0x57,
+    0x48, 0x83, 0xEC, 0x20,
+    0x44, 0x8B, 0x42, 0x08,
+    0x48, 0x8B,
+};
+constexpr uint8_t kSigOriginRpCooldown[15] = {
+    0x48, 0x83, 0xBF, 0x10, 0x01, 0x00, 0x00, 0x00, // cmp qword ptr [rdi + 0x110], 0
+    0x7E, 0x38,                                     // jle 0x14079c89c
+    0x48, 0x8D, 0x4C, 0x24, 0x40,                   // lea rcx, [rsp + 0x40]
+};
 constexpr uintptr_t kAddrInputCacheGetLevel       = 0x14028AB50ULL; // InputManager::getLevel on BorderInputNode (+0x70 = concept array, +0x08 = InputCache*)
 constexpr uintptr_t kAddrInputCacheGetLevelEnd    = 0x14028AB8AULL;
 constexpr uintptr_t kGlobalBorderInputNodePtr     = 0x141D037E0ULL; // read @ 0x14028B660
@@ -492,6 +526,14 @@ ru::NoDestruct<SafetyHookMid>    g_xmlPiQuoteHook{};
 ru::NoDestruct<SafetyHookMid>    g_xmlDtdCloseHook{};
 ru::NoDestruct<SafetyHookMid>    g_xmlCreateAllocHook{};
 ru::NoDestruct<SafetyHookMid>    g_xmlPushAfterCreateHook{};
+ru::NoDestruct<SafetyHookInline> g_dimeEnqueueHook{};
+ru::NoDestruct<SafetyHookInline> g_dimeDisconnHook{};
+ru::NoDestruct<SafetyHookMid>    g_originRpCooldownHook{};
+
+std::atomic<uint64_t> g_dimeLastReconnectPollMs{0ULL};
+std::atomic<uint64_t> g_originRpCooldownEndMs{0ULL};
+std::atomic<bool>     g_originRpCooldownActive{false};
+std::atomic<uint32_t> g_dimeQueueOverflowFreeCount{0u};
 
 void __fastcall Hooked_BlazeXml2StartElement(
     void* xmlCallback,
@@ -636,6 +678,156 @@ void OnXmlPushAfterCreateMid(SafetyHookContext& ctx) {
     }
     FreeXmlReaderAlloc(ctx.rbx, stream);
     ctx.rax = 0ULL;
+}
+
+size_t GetDimeEventByteSize(uint32_t eventId) noexcept {
+    if (eventId > 0x1Eu) {
+        return 0u;
+    }
+    switch (eventId) {
+        case 0u:
+            return 0x30u;
+        case 1u:
+        case 9u:
+        case 0xEu:
+        case 0x11u:
+        case 0x18u:
+        case 0x19u:
+        case 0x1Eu:
+            return 0x20u;
+        case 0xBu:
+        case 0x14u:
+            return 0x38u;
+        default:
+            return 0x18u;
+    }
+}
+
+void __fastcall Hooked_DimeEnqueueEvent(void* dimeMgr, const void* evtSrc) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeOnlineSecCalls);
+    if (!dimeMgr || !evtSrc) {
+        return;
+    }
+
+    uint32_t eventId = 0u;
+    uintptr_t adapter = 0;
+    uintptr_t adapterVt = 0;
+    uintptr_t getAllocFn = 0;
+    if (!ru::seh::SafeReadU32(reinterpret_cast<uintptr_t>(evtSrc) + 0x08ULL, eventId) ||
+        !ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(dimeMgr) + 0x08ULL, adapter) || !adapter ||
+        !ru::seh::SafeReadPtr(adapter, adapterVt) || !adapterVt ||
+        !ru::seh::SafeReadPtr(adapterVt, getAllocFn) || !getAllocFn) {
+        return;
+    }
+
+    const size_t evtSize = GetDimeEventByteSize(eventId);
+    using FnGetAlloc = void*(__fastcall*)(void* adapterObj, uint32_t flags);
+    void* const alloc = reinterpret_cast<FnGetAlloc>(getAllocFn)(reinterpret_cast<void*>(adapter), 0u);
+    if (!alloc) {
+        return;
+    }
+
+    uintptr_t allocVt = 0;
+    uintptr_t allocFn = 0;
+    uintptr_t freeFn  = 0;
+    if (!ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(alloc), allocVt) || !allocVt ||
+        !ru::seh::SafeReadPtr(allocVt + 0x10ULL, allocFn) || !allocFn ||
+        !ru::seh::SafeReadPtr(allocVt + 0x18ULL, freeFn) || !freeFn) {
+        return;
+    }
+
+    using FnCoreAlloc = void*(__fastcall*)(void* allocObj, size_t size, const char* name, uint32_t flags);
+    using FnCoreFree  = void(__fastcall*)(void* allocObj, void* block, size_t size);
+    void* const copy = reinterpret_cast<FnCoreAlloc>(allocFn)(alloc, evtSize, nullptr, 0u);
+    if (!copy) {
+        return;
+    }
+
+    if (evtSize > 0u) {
+        std::memcpy(copy, evtSrc, evtSize);
+    }
+
+    using FnDimeQueuePush = int64_t(__fastcall*)(void* queueObj, void* evtPtr);
+    void* const queueObj = reinterpret_cast<uint8_t*>(dimeMgr) + 0x1D8ULL;
+    const int64_t pushRes = reinterpret_cast<FnDimeQueuePush>(kAddrDimeQueuePushBegin)(queueObj, copy);
+    if (pushRes != 0) {
+        reinterpret_cast<FnCoreFree>(freeFn)(alloc, copy, 0u);
+        const uint32_t n = g_dimeQueueOverflowFreeCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (n <= 4u) {
+            log::Warn("Online: DIME::DimeManager::enqueueEvent freed dropped event (id=%u, queue full, #%u).",
+                      eventId, n);
+        }
+    }
+}
+
+uint64_t __fastcall Hooked_DimeDisconnectedHandleEvent(void* state, void* evt) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeOnlineSecCalls);
+    constexpr uint64_t kVanillaReconnectIntervalMs = 3367ULL; // 101 ticks @ 30 Hz
+
+    uint32_t eventId = 0u;
+    if (state && evt && ru::seh::SafeReadU32(reinterpret_cast<uintptr_t>(evt) + 0x08ULL, eventId)) {
+        const uintptr_t stateAddr = reinterpret_cast<uintptr_t>(state);
+        if (eventId == 2u || eventId == 0x19u) {
+            g_dimeLastReconnectPollMs.store(0ULL, std::memory_order_relaxed);
+        } else if (eventId == 5u) {
+            uint8_t paused = 1u;
+            if (ru::seh::SafeReadU8(stateAddr + 0x6CULL, paused) && paused == 0u) {
+                const uint64_t nowMs  = GetTickCount64();
+                const uint64_t lastMs = g_dimeLastReconnectPollMs.load(std::memory_order_relaxed);
+                if (lastMs == 0ULL) {
+                    g_dimeLastReconnectPollMs.store(nowMs, std::memory_order_relaxed);
+                    (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(stateAddr + 0x68ULL, 0u);
+                    return 4ULL;
+                }
+                if (nowMs - lastMs < kVanillaReconnectIntervalMs) {
+                    (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(stateAddr + 0x68ULL, 0u);
+                    return 4ULL;
+                }
+                g_dimeLastReconnectPollMs.store(nowMs, std::memory_order_relaxed);
+                (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(stateAddr + 0x68ULL, 0x65u);
+            }
+        }
+    }
+
+    return g_dimeDisconnHook->call<uint64_t>(state, evt);
+}
+
+void OnOriginRichPresenceCooldownMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeOnlineSecCalls);
+    const uintptr_t self = ctx.rdi;
+    if (!self) {
+        return;
+    }
+
+    uintptr_t rawCooldown = 0;
+    if (!ru::seh::SafeReadPtr(self + 0x110ULL, rawCooldown)) {
+        return;
+    }
+    const int64_t cooldownSec = static_cast<int64_t>(rawCooldown);
+    const uint64_t nowMs      = GetTickCount64();
+
+    if (cooldownSec == 0x3C && !g_originRpCooldownActive.load(std::memory_order_relaxed)) {
+        // Vanilla just fired setPresence() and wrote 60s without refreshing m_lastTimestamp.
+        // Arm a fresh monotonic 60s window and store sentinel 59 (< 0x3C) so we detect the next send.
+        g_originRpCooldownEndMs.store(nowMs + 60000ULL, std::memory_order_relaxed);
+        g_originRpCooldownActive.store(true, std::memory_order_relaxed);
+        (void)ru::seh::WriteFieldSafeNoProtect<int64_t>(self + 0x110ULL, 59);
+    } else if (g_originRpCooldownActive.load(std::memory_order_relaxed)) {
+        const uint64_t endMs = g_originRpCooldownEndMs.load(std::memory_order_relaxed);
+        if (nowMs >= endMs) {
+            g_originRpCooldownActive.store(false, std::memory_order_relaxed);
+            (void)ru::seh::WriteFieldSafeNoProtect<int64_t>(self + 0x110ULL, 0);
+        } else {
+            uint64_t remSec = (endMs - nowMs + 999ULL) / 1000ULL;
+            if (remSec > 59ULL) {
+                remSec = 59ULL;
+            }
+            (void)ru::seh::WriteFieldSafeNoProtect<int64_t>(self + 0x110ULL, static_cast<int64_t>(remSec));
+        }
+    }
+
+    // Skip vanilla's wall-clock _time64() subtraction block completely and proceed to m_dirty check.
+    ctx.rip = kAddrOriginRpDirtyCheck;
 }
 
 constexpr size_t kMaxTrackedMovieUnloaders = 16u;
@@ -3048,6 +3240,60 @@ void InstallStartupPopupBypassHook() {
         }
     }
 
+    // Guard DIME event queue overflow leak + high-FPS reconnect timer, and fix OriginRichPresenceManager monotonic cooldown.
+    if (!*g_dimeEnqueueHook && !*g_dimeDisconnHook && !*g_originRpCooldownHook &&
+        ru::hooks::VerifyFunctionPdataAndPrologue(
+            kAddrDimeQueuePushBegin,
+            kAddrDimeQueuePushEnd,
+            kSigDimeEnqueue,
+            sizeof(kSigDimeEnqueue),
+            "DIME::DimeEventQueue::push",
+            true) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrOriginRpCooldownSite,
+            kAddrOriginRpUpdateBegin,
+            kAddrOriginRpUpdateEnd,
+            "OriginRichPresenceManager::update",
+            true)) {
+        g_dimeLastReconnectPollMs.store(0ULL, std::memory_order_relaxed);
+        g_originRpCooldownEndMs.store(0ULL, std::memory_order_relaxed);
+        g_originRpCooldownActive.store(false, std::memory_order_relaxed);
+
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeOnlineSecCalls, 200);
+        if (tx.AddInlineVerified(
+                g_dimeEnqueueHook,
+                kAddrDimeEnqueueBegin,
+                kAddrDimeEnqueueEnd,
+                kSigDimeEnqueue,
+                sizeof(kSigDimeEnqueue),
+                reinterpret_cast<void*>(&Hooked_DimeEnqueueEvent),
+                "DIME::DimeManager::enqueueEvent",
+                true) &&
+            tx.AddInlineVerified(
+                g_dimeDisconnHook,
+                kAddrDimeDisconnBegin,
+                kAddrDimeDisconnEnd,
+                kSigDimeDisconn,
+                sizeof(kSigDimeDisconn),
+                reinterpret_cast<void*>(&Hooked_DimeDisconnectedHandleEvent),
+                "DIME::DimeDisconnectedState::handleEvent",
+                true) &&
+            tx.AddMidVerified(
+                g_originRpCooldownHook,
+                kAddrOriginRpCooldownSite,
+                kSigOriginRpCooldown,
+                sizeof(kSigOriginRpCooldown),
+                &OnOriginRichPresenceCooldownMid,
+                "OriginRichPresenceManager::update cooldown")) {
+            tx.Commit();
+            log::Info("Online: Armed DIME queue leak/reconnect-timer fixes and OriginRichPresence monotonic 60s throttle.");
+        } else {
+            tx.Rollback();
+            log::Warn("Online: Failed to arm DIME/OriginRichPresence hooks; rolled back.");
+        }
+    }
+
     const Config cfg = Config::Get();
     const bool redirectorActive =
         (cfg.blazeRedirector[0] != '\0') && InstallBlazeRedirectorIatHook(cfg.blazeRedirector);
@@ -3211,6 +3457,9 @@ void ShutdownStartupPopupBypassHook() {
     if (*g_xmlDtdCloseHook)          g_xmlDtdCloseHook->disable();
     if (*g_xmlCreateAllocHook)       g_xmlCreateAllocHook->disable();
     if (*g_xmlPushAfterCreateHook)   g_xmlPushAfterCreateHook->disable();
+    if (*g_dimeEnqueueHook)          g_dimeEnqueueHook->disable();
+    if (*g_dimeDisconnHook)          g_dimeDisconnHook->disable();
+    if (*g_originRpCooldownHook)     g_originRpCooldownHook->disable();
     if (ru::hooks::DrainActiveCalls(g_activeOnlineSecCalls, 200)) {
         if (*g_blazeXmlStartElementHook) g_blazeXmlStartElementHook->reset();
         if (*g_qosFwNumIfHook)           g_qosFwNumIfHook->reset();
@@ -3220,8 +3469,11 @@ void ShutdownStartupPopupBypassHook() {
         if (*g_xmlDtdCloseHook)          g_xmlDtdCloseHook->reset();
         if (*g_xmlCreateAllocHook)       g_xmlCreateAllocHook->reset();
         if (*g_xmlPushAfterCreateHook)   g_xmlPushAfterCreateHook->reset();
+        if (*g_dimeEnqueueHook)          g_dimeEnqueueHook->reset();
+        if (*g_dimeDisconnHook)          g_dimeDisconnHook->reset();
+        if (*g_originRpCooldownHook)     g_originRpCooldownHook->reset();
     } else {
-        log::Warn("Online: shutdown drain timed out for Blaze/DirtySDK/XmlReader guards; retaining disabled hooks.");
+        log::Warn("Online: shutdown drain timed out for Blaze/DirtySDK/XmlReader/DIME guards; retaining disabled hooks.");
     }
 
     if (g_movieCadencePatchApplied.exchange(false, std::memory_order_acq_rel)) {
