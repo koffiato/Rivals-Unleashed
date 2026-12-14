@@ -28,6 +28,7 @@ constexpr uintptr_t kRdataEnd   = 0x1419F0288ULL;
 // Verified VisualTerrain / TerrainTextureTree / TerrainIndirectionTexture addresses in NFS14.exe v1.4.0.0 x64:
 // - 0x14063F829 (6B `2B B3 50 02 00 00` = `sub esi, [rbx+0x250]`), mid-hook @ 0x14063F82F
 // - 0x1406418CD (7B `44 2B AF 50 02 00 00` = `sub r13d, [rdi+0x250]`), mid-hook @ 0x1406418D4
+// - 0x14061D730 (7B `44 2B BB C8 00 00 00` = `sub r15d, [rbx+0xC8]` in TerrainStreamingTree::update chunk 0x14061D654..0x14061D79B, 16B clear before loop target 0x14061D740)
 // - 0x140635F7B (8B `48 8B 56 18 48 8B 4E 10` = `mov rdx, [rsi+0x18]; mov rcx, [rsi+0x10]` in VisualTerrain::applySettings)
 // - 0x140630ECF (8B `4C 8D 9C 24 E0 00 00 00` = `lea r11, [rsp+0xE0]` epilogue of TerrainIndirectionTexture::init 0x140630950..0x140630F09, rsi=this)
 // - 0x1406365F7 (8B `41 0F 2E 65 D0 8B 47 10` = `ucomiss xmm4, [r13-0x30]; mov eax, [rdi+0x10]` in TerrainVtIndir job 0x140636421..0x140636886)
@@ -39,6 +40,9 @@ constexpr uintptr_t kAddrRetire2FuncStart         = 0x140641569ULL;
 constexpr uintptr_t kAddrRetire2FuncEnd           = 0x140641A95ULL;
 constexpr uintptr_t kAddrTerrainVtRetire2Insn     = 0x1406418CDULL;
 constexpr uintptr_t kAddrTerrainVtRetire2Hook     = 0x1406418D4ULL;
+constexpr uintptr_t kAddrStreamingRetireChunkStart = 0x14061D654ULL;
+constexpr uintptr_t kAddrStreamingRetireChunkEnd   = 0x14061D79BULL;
+constexpr uintptr_t kAddrStreamingRetireHook       = 0x14061D730ULL;
 constexpr uintptr_t kAddrApplySettingsStart       = 0x140635EB0ULL;
 constexpr uintptr_t kAddrApplySettingsEnd         = 0x1406363E9ULL;
 constexpr uintptr_t kAddrVisualTerrainApplyCopy   = 0x140635F7BULL;
@@ -54,6 +58,7 @@ constexpr float     kIndirOriginSentinel        = -1.0e9f;
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid> g_terrainVtRetire1Hook{};
 ru::NoDestruct<SafetyHookMid> g_terrainVtRetire2Hook{};
+ru::NoDestruct<SafetyHookMid> g_terrainStreamingRetireHook{};
 ru::NoDestruct<SafetyHookMid> g_visualTerrainApplyHook{};
 ru::NoDestruct<SafetyHookMid> g_terrainIndirInitHook{};
 ru::NoDestruct<SafetyHookMid> g_terrainIndirOriginCmpHook{};
@@ -82,6 +87,25 @@ void OnTerrainVtRetire2(SafetyHookContext& ctx) {
     }
     const uint32_t waitFrames = ru::engine::GetTerrainVtSlotWaitFrames();
     ctx.r13                   = static_cast<uintptr_t>((fc > waitFrames) ? (fc - waitFrames) : 0u);
+}
+
+// TerrainStreamingTree::update (0x14061D730) retires heightfield/mask/color streaming
+// atlas slots using `fc - m_gpuCount` ([rbx+0xC8] = 1 on single-GPU), allowing the CPU
+// to reuse atlas tiles 1 frame later at high FPS while the GPU is still sampling them.
+void OnTerrainStreamingRetire(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
+    uint32_t fc = 0u;
+    uint32_t gpuCount = 0u;
+    if (!ru::seh::SafeReadU32(ctx.rbx + 0xC4ULL, fc) ||
+        !ru::seh::SafeReadU32(ctx.rbx + 0xC8ULL, gpuCount)) {
+        return;
+    }
+    const uint32_t targetWait = ru::engine::GetTerrainVtSlotWaitFrames();
+    const uint32_t waitFrames = (targetWait > gpuCount) ? targetWait : gpuCount;
+    const uint32_t desired    = (fc > waitFrames) ? (fc - waitFrames) : 0u;
+    // Relocated `sub r15d, dword ptr [rbx + 0xC8]` runs immediately after this mid-hook,
+    // leaving r15d == desired (mod 2^32, zero-extended to r15).
+    ctx.r15 = static_cast<uintptr_t>(static_cast<uint32_t>(desired + gpuCount));
 }
 
 uint8_t* ReadVisualTerrainSourceSettingsSeh(uintptr_t visualTerrainAddr) noexcept {
@@ -212,6 +236,11 @@ void InstallVisualTerrainHooks() {
     static constexpr uint8_t kExpectedRetire2Bytes[7] = {
         0x44, 0x2B, 0xAF, 0x50, 0x02, 0x00, 0x00,
     };
+    static constexpr uint8_t kExpectedStreamingRetireBytes[12] = {
+        0x44, 0x2B, 0xBB, 0xC8, 0x00, 0x00, 0x00,
+        0x39, 0x7B, 0x6C,
+        0x76, 0x5D,
+    };
     static constexpr uint8_t kExpectedApplyCopyBytes[8] = {
         0x48, 0x8B, 0x56, 0x18, 0x48, 0x8B, 0x4E, 0x10,
     };
@@ -237,7 +266,18 @@ void InstallVisualTerrainHooks() {
             kAddrTerrainVtRetire2Insn, kExpectedRetire2Bytes, sizeof(kExpectedRetire2Bytes), "TerrainVtFix::Retire2") &&
         tx.AddMid(g_terrainVtRetire2Hook, kAddrTerrainVtRetire2Hook, &OnTerrainVtRetire2, "TerrainVtFix::Retire2");
 
-    const bool okApply = okRetire2 &&
+    const bool okStreamRetire = okRetire2 &&
+        ru::hooks::VerifyFunctionPdata(
+            kAddrStreamingRetireChunkStart, kAddrStreamingRetireChunkEnd, "TerrainStreamingTree::update", true) &&
+        tx.AddMidVerified(
+            g_terrainStreamingRetireHook,
+            kAddrStreamingRetireHook,
+            kExpectedStreamingRetireBytes,
+            sizeof(kExpectedStreamingRetireBytes),
+            &OnTerrainStreamingRetire,
+            "TerrainStreamingTree::update");
+
+    const bool okApply = okStreamRetire &&
         ru::hooks::VerifyFunctionPdata(kAddrApplySettingsStart, kAddrApplySettingsEnd, "VisualTerrain::applySettings", true) &&
         tx.AddMidVerified(
             g_visualTerrainApplyHook,
@@ -275,11 +315,13 @@ void InstallVisualTerrainHooks() {
     }
 
     log::Info(
-        "VisualTerrainFix: hooks armed (Retire1=%d @ 0x%llX, Retire2=%d @ 0x%llX, ApplySettings=%d @ 0x%llX, IndirInit=%d @ 0x%llX, IndirNanGuard=%d @ 0x%llX, initialWaitFrames=%u).",
+        "VisualTerrainFix: hooks armed (Retire1=%d @ 0x%llX, Retire2=%d @ 0x%llX, StreamRetire=%d @ 0x%llX, ApplySettings=%d @ 0x%llX, IndirInit=%d @ 0x%llX, IndirNanGuard=%d @ 0x%llX, initialWaitFrames=%u).",
         static_cast<bool>(*g_terrainVtRetire1Hook) ? 1 : 0,
         static_cast<unsigned long long>(kAddrTerrainVtRetire1Hook),
         static_cast<bool>(*g_terrainVtRetire2Hook) ? 1 : 0,
         static_cast<unsigned long long>(kAddrTerrainVtRetire2Hook),
+        static_cast<bool>(*g_terrainStreamingRetireHook) ? 1 : 0,
+        static_cast<unsigned long long>(kAddrStreamingRetireHook),
         static_cast<bool>(*g_visualTerrainApplyHook) ? 1 : 0,
         static_cast<unsigned long long>(kAddrVisualTerrainApplyCopy),
         static_cast<bool>(*g_terrainIndirInitHook) ? 1 : 0,
@@ -299,6 +341,9 @@ void ShutdownVisualTerrainHooks() {
     if (*g_visualTerrainApplyHook) {
         g_visualTerrainApplyHook->disable();
     }
+    if (*g_terrainStreamingRetireHook) {
+        g_terrainStreamingRetireHook->disable();
+    }
     if (*g_terrainVtRetire2Hook) {
         g_terrainVtRetire2Hook->disable();
     }
@@ -309,6 +354,7 @@ void ShutdownVisualTerrainHooks() {
         g_terrainIndirOriginCmpHook->reset();
         g_terrainIndirInitHook->reset();
         g_visualTerrainApplyHook->reset();
+        g_terrainStreamingRetireHook->reset();
         g_terrainVtRetire2Hook->reset();
         g_terrainVtRetire1Hook->reset();
     } else {
