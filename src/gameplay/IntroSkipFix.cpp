@@ -513,8 +513,24 @@ ru::NoDestruct<SafetyHookInline> g_movieAsyncUnloaderFreeHook{};
 ru::NoDestruct<SafetyHookInline> g_movieSubsystemDtorHook{};
 std::atomic<bool>                g_movieCadencePatchApplied{false};
 std::atomic<bool>                g_moviePlayer2StopVerified{false};
+// EA::Json::JsonDomReader::CreateNode (.pdata 0x141058680..0x141058970):
+// Default / invalid eventType cases (outside 2..12 and indices 6, 8, 9) jump
+// to 0x141058722, allocate a 0x40-byte "EAJSON/JsonDomNode", then immediately
+// return NULL at 0x141058905 without freeing it. Valid case 4 jumps directly
+// to 0x141058729, so redirecting 0x141058722 -> 0x141058905 stops the leak.
+constexpr uintptr_t kAddrJsonCreateNodeBegin = 0x141058680ULL;
+constexpr uintptr_t kAddrJsonCreateNodeEnd   = 0x141058970ULL;
+constexpr uintptr_t kAddrJsonCreateNodeLeak  = 0x141058722ULL;
+constexpr uint8_t   kExpectedJsonCreateNodeLeak[7] = {
+    0x4C, 0x8D, 0x05, 0x5F, 0xDA, 0x70, 0x00, // lea r8, [rip + 0x70DA5F]
+};
+constexpr uint8_t   kPatchedJsonCreateNodeJump[7] = {
+    0xE9, 0xDE, 0x01, 0x00, 0x00, 0x90, 0x90, // jmp 0x141058905; nop; nop
+};
+
 std::atomic<bool>                g_blazeQosPatchApplied{false};
 std::atomic<bool>                g_blazeMimePatchApplied{false};
+std::atomic<bool>                g_jsonCreateNodePatchApplied{false};
 std::atomic<uint32_t>            g_activeOnlineSecCalls{0u};
 std::atomic<uint32_t>            g_xmlDepthOverflowCount{0u};
 std::atomic<uint32_t>            g_qosNumIfClampCount{0u};
@@ -3240,6 +3256,27 @@ void InstallStartupPopupBypassHook() {
         }
     }
 
+    // Fix EA::Json::JsonDomReader::CreateNode leak on non-node eventTypes (0x141058722 -> 0x141058905).
+    if (!g_jsonCreateNodePatchApplied.load(std::memory_order_acquire) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrJsonCreateNodeLeak,
+            kAddrJsonCreateNodeBegin,
+            kAddrJsonCreateNodeEnd,
+            "EA::Json::JsonDomReader::CreateNode",
+            true)) {
+        ru::hooks::HookTransaction tx;
+        if (tx.AddBytePatchVerified(
+                kAddrJsonCreateNodeLeak,
+                kExpectedJsonCreateNodeLeak,
+                kPatchedJsonCreateNodeJump,
+                sizeof(kPatchedJsonCreateNodeJump),
+                "EA::Json::JsonDomReader::CreateNode leak")) {
+            tx.Commit();
+            g_jsonCreateNodePatchApplied.store(true, std::memory_order_release);
+            log::Info("Online: Patched EA::Json::JsonDomReader::CreateNode to return NULL before allocating on non-node events.");
+        }
+    }
+
     // Guard DIME event queue overflow leak + high-FPS reconnect timer, and fix OriginRichPresenceManager monotonic cooldown.
     if (!*g_dimeEnqueueHook && !*g_dimeDisconnHook && !*g_originRpCooldownHook &&
         ru::hooks::VerifyFunctionPdataAndPrologue(
@@ -3447,6 +3484,13 @@ void ShutdownStartupPopupBypassHook() {
             kAddrBlazeMimeHeatLen,
             kExpectedBlazeMimeLenByte,
             sizeof(kExpectedBlazeMimeLenByte));
+    }
+
+    if (g_jsonCreateNodePatchApplied.exchange(false, std::memory_order_acq_rel)) {
+        (void)mem::PatchBytes(
+            kAddrJsonCreateNodeLeak,
+            kExpectedJsonCreateNodeLeak,
+            sizeof(kExpectedJsonCreateNodeLeak));
     }
 
     if (*g_blazeXmlStartElementHook) g_blazeXmlStartElementHook->disable();
