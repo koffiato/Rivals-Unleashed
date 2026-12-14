@@ -8,7 +8,6 @@
 #include "core/NoDestruct.h"
 #include "display/AntiLag2.h"
 #include "display/NvidiaReflex.h"
-#include "frostbite/BlueprintPatcher.h"
 
 #include <windows.h>
 
@@ -124,11 +123,7 @@ void* CreateSelectorListInterfaceData(
     } else {
         data = AllocPermanentAligned(0x38, 16);
         if (data) {
-            uintptr_t vft = fb_patch::FindVtableForClass("UIMenuSelectorListInterfaceEntityData");
-            if (vft == 0) {
-                vft = kVtableSelectorListIfaceData;
-            }
-            *reinterpret_cast<uintptr_t*>(data) = vft;
+            *reinterpret_cast<uintptr_t*>(data) = kVtableSelectorListIfaceData;
             PinDataContainerRefCount(data);
             *reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(data) + 0x10) =
                 (fallbackFlags != 0) ? fallbackFlags : 0x0A000000U;
@@ -177,11 +172,7 @@ void* CreateProfileOptionEnumEntityData(const void* templateEnumEntityData, void
     } else {
         obj = AllocPermanentAligned(0x20, 16);
         if (obj) {
-            uintptr_t vft = fb_patch::FindVtableForClass("UIProfileOptionEntityEnumData");
-            if (vft == 0) {
-                vft = kVtableProfileOptionEnumData;
-            }
-            *reinterpret_cast<uintptr_t*>(obj) = vft;
+            *reinterpret_cast<uintptr_t*>(obj) = kVtableProfileOptionEnumData;
             PinDataContainerRefCount(obj);
             *reinterpret_cast<uint32_t*>(reinterpret_cast<uintptr_t>(obj) + 0x10) = 0x02000000U;
         }
@@ -2247,14 +2238,8 @@ void* FindGettingStartedBlueprintFromManualContainer(uintptr_t manualContainerBp
     if (!SafeReadPtr(manualContainerBpAddr + 0x40, rootObj) || !IsPlausibleUserPtr(rootObj)) {
         return nullptr;
     }
-    uintptr_t widgetRefVft = fb_patch::FindVtableForClass("UIElementWidgetReferenceEntityData");
-    if (widgetRefVft == 0) {
-        widgetRefVft = kVtableWidgetRefEntityData;
-    }
-    uintptr_t widgetBpVft = fb_patch::FindVtableForClass("UIWidgetBlueprint");
-    if (widgetBpVft == 0) {
-        widgetBpVft = kVtableUIWidgetBlueprint;
-    }
+    constexpr uintptr_t widgetRefVft = kVtableWidgetRefEntityData;
+    constexpr uintptr_t widgetBpVft  = kVtableUIWidgetBlueprint;
 
     void* const* layers = nullptr;
     const size_t layerCount = ReadFbArraySpan<void*>(rootObj + 0x20, layers);
@@ -2505,10 +2490,7 @@ void PatchSubMenuExtraContainerWidget(uintptr_t bpAddr) {
     if (!gettingStartedBp) {
         void* cached = g_cachedGettingStartedBp.load(std::memory_order_acquire);
         const auto cachedAddr = reinterpret_cast<uintptr_t>(cached);
-        uintptr_t widgetBpVft = fb_patch::FindVtableForClass("UIWidgetBlueprint");
-        if (widgetBpVft == 0) {
-            widgetBpVft = kVtableUIWidgetBlueprint;
-        }
+        constexpr uintptr_t widgetBpVft = kVtableUIWidgetBlueprint;
         uintptr_t cachedVft = 0;
         const char* cachedName = nullptr;
         if (IsPlausibleUserPtr(cachedAddr) &&
@@ -2641,10 +2623,7 @@ bool EnsureXbox360L3LeaderDots(uintptr_t l3TemplateElem, bool l3Active) noexcept
         return true;
     }
 
-    uintptr_t fillVft = fb_patch::FindVtableForClass("RaceUIElementFillEntityData");
-    if (fillVft == 0) {
-        fillVft = kVtableRaceFillEntityData;
-    }
+    constexpr uintptr_t fillVft = kVtableRaceFillEntityData;
     const char* const emptyCStr = GetEmptyFbCString();
 
     bool allAllocated = true;
@@ -2707,10 +2686,7 @@ void PatchSubMenuSettingsXBOX360Widget(uintptr_t bpAddr) {
         return;
     }
 
-    uintptr_t textFieldVft = fb_patch::FindVtableForClass("RaceUIElementTextFieldEntityData");
-    if (textFieldVft == 0) {
-        textFieldVft = kVtableRaceTextFieldEntityData;
-    }
+    constexpr uintptr_t textFieldVft = kVtableRaceTextFieldEntityData;
 
     void* const* layers = nullptr;
     const size_t layerCount = ReadFbArraySpan<void*>(rootObj + 0x20, layers);
@@ -2862,14 +2838,8 @@ void PatchSubMenuSettingsContainerChildren(uintptr_t containerBpAddr) {
     if (!SafeReadPtr(containerBpAddr + 0x40, rootObj) || !IsPlausibleUserPtr(rootObj)) {
         return;
     }
-    uintptr_t widgetRefVft = fb_patch::FindVtableForClass("UIElementWidgetReferenceEntityData");
-    if (widgetRefVft == 0) {
-        widgetRefVft = kVtableWidgetRefEntityData;
-    }
-    uintptr_t widgetBpVft = fb_patch::FindVtableForClass("UIWidgetBlueprint");
-    if (widgetBpVft == 0) {
-        widgetBpVft = kVtableUIWidgetBlueprint;
-    }
+    constexpr uintptr_t widgetRefVft = kVtableWidgetRefEntityData;
+    constexpr uintptr_t widgetBpVft  = kVtableUIWidgetBlueprint;
 
     void* const* layers = nullptr;
     const size_t layerCount = ReadFbArraySpan<void*>(rootObj + 0x20, layers);

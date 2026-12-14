@@ -50,11 +50,9 @@ constexpr uintptr_t kFieldInfEnd   = 0x142092228ULL;
 // NOTE: Never install heuristic mid-hooks across [0x140230000..0x140247000] — functions like
 // 0x1402448A0 (EntityBus::release) write destructor vtables and run millions of times during
 // level streaming/unloading!
-constexpr uintptr_t kAddrEntityFactoryInternalCreate       = 0x14020EA20ULL; // prolog=0x0F (fallback)
 constexpr uintptr_t kAddrFullEntityBusCtor                 = 0x1402335A0ULL; // .pdata 0x1402335A0..0x1402339BB
 constexpr uintptr_t kAddrEntityBusCreate                   = 0x140238630ULL; // .pdata 0x140238630..0x1402387A3
 constexpr uintptr_t kAddrFullEntityBusCreateHelper         = 0x140239220ULL; // .pdata 0x140239220..0x1402392C3
-constexpr uintptr_t kAddrEntityBusCreateFieldOverride      = 0x14023FC00ULL; // prolog=0x0F (fallback)
 constexpr uintptr_t kAddrBaseRefObjectCreate               = 0x1402B9900ULL; // .pdata 0x1402B9900..0x1402B992B
 constexpr uintptr_t kAddrLogicRefObjectCreate              = 0x1402B99E0ULL; // prolog=0x04
 constexpr uintptr_t kAddrWorldPartRefObjectCreate          = 0x1402B9AF0ULL; // prolog=0x06
@@ -111,14 +109,12 @@ SRWLOCK g_catalogLock = SRWLOCK_INIT;
 int g_catalogAttempts = 0;
 std::atomic<bool> g_catalogValid{false};
 ru::NoDestruct<std::unordered_map<uintptr_t, const fb::ClassInfo*>> g_vtableToClassInfo{};
-ru::NoDestruct<std::unordered_map<std::string_view, uintptr_t>> g_classNameToVtable{};
 ru::NoDestruct<std::unordered_map<uintptr_t, const fb::ClassInfo*>> g_dataBusVtables{};
 ru::NoDestruct<std::unordered_map<uintptr_t, const fb::ClassInfo*>> g_refObjVtables{};
 ru::NoDestruct<std::unordered_map<uintptr_t, const fb::ClassInfo*>> g_prefabBpVtables{};
 ru::NoDestruct<std::unordered_map<uintptr_t, const fb::ClassInfo*>> g_objectBpVtables{};
 ru::NoDestruct<std::unordered_set<uintptr_t>> g_levelBusVtables{};
 static_assert(std::is_trivially_destructible_v<decltype(g_vtableToClassInfo)>);
-static_assert(std::is_trivially_destructible_v<decltype(g_classNameToVtable)>);
 static_assert(std::is_trivially_destructible_v<decltype(g_dataBusVtables)>);
 static_assert(std::is_trivially_destructible_v<decltype(g_refObjVtables)>);
 static_assert(std::is_trivially_destructible_v<decltype(g_prefabBpVtables)>);
@@ -237,8 +233,6 @@ ru::NoDestruct<SafetyHookMid> g_logicRefObjCreateHook{};
 ru::NoDestruct<SafetyHookMid> g_worldPartRefObjCreateHook{};
 ru::NoDestruct<SafetyHookMid> g_streamedLogicRefObjCreateHook{};
 ru::NoDestruct<SafetyHookMid> g_streamedWorldPartRefObjCreateHook{};
-ru::NoDestruct<SafetyHookMid> g_entityFactoryCreateHook{};
-ru::NoDestruct<SafetyHookMid> g_fieldOverrideHook{};
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_hooksInstalled{false};
 std::atomic<uint32_t> g_activeBlueprintCalls{0};
@@ -560,10 +554,6 @@ void BuildReflectionCatalogImpl(const mem::ReadableRangeCache& cache) {
             mem::IsRangeWithin(vt, sizeof(uintptr_t), kRdataStart, kRdataEnd) &&
             cache.IsReadable(vt, sizeof(uintptr_t))) {
             g_vtableToClassInfo->emplace(vt, ci);
-            // Seed g_classNameToVtable from the canonical default-instance vtable BEFORE scanning .rdata,
-            // so auxiliary 1-slot factory/metadata vtables (e.g. RaceUIScreenData 0x14152C1C0 vs 0x1415D2090)
-            // never shadow the real runtime instance vtable due to unordered_map iteration order.
-            g_classNameToVtable->emplace(cname, vt);
         }
     }
 
@@ -595,9 +585,6 @@ void BuildReflectionCatalogImpl(const mem::ReadableRangeCache& cache) {
     }
 
     for (const auto& [vt, ci] : *g_vtableToClassInfo) {
-        if (const char* cname = SafeGetClassNameCached(cache, ci); cname != nullptr) {
-            g_classNameToVtable->emplace(cname, vt);
-        }
         if (IsClassDerivedFrom(cache, ci, "DataBusData")) {
             g_dataBusVtables->emplace(vt, ci);
             if (IsClassDerivedFrom(cache, ci, "PrefabBlueprint")) {
@@ -644,7 +631,6 @@ bool BuildReflectionCatalogSeh(const mem::ReadableRangeCache* cache) {
 
 void ClearCatalogTables() {
     g_vtableToClassInfo->clear();
-    g_classNameToVtable->clear();
     g_dataBusVtables->clear();
     g_refObjVtables->clear();
     g_prefabBpVtables->clear();
@@ -1310,34 +1296,6 @@ void OnReferenceObjectCreate(SafetyHookContext& ctx) {
     TryInspectEntityFactoryParams(ctx.rdx);
 }
 
-void OnEntityFactoryInternalCreate(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintCalls);
-    EnsureCatalogReady();
-    if (!g_catalogValid.load(std::memory_order_acquire)) {
-        return;
-    }
-
-    // Verified in NFS14.exe 0x14020EA20: rcx = EntityFactoryParams*, rdx = GameObjectData* / context.
-    TryInspectEntityFactoryParams(ctx.rcx);
-    if (IsPlausibleInstanceAddr(ctx.rdx)) {
-        InspectCandidatePtr(ctx.rdx);
-    }
-}
-
-void OnEntityBusCreateFieldOverride(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintCalls);
-    EnsureCatalogReady();
-    if (!g_catalogValid.load(std::memory_order_acquire)) {
-        return;
-    }
-
-    // Verified in NFS14.exe 0x14023FC00: rcx = EntityBus*, r8 = DataContainer* data.
-    ScanEntityBusObjectForDataBus(ctx.rcx);
-    if (IsPlausibleInstanceAddr(ctx.r8)) {
-        InspectCandidatePtr(ctx.r8);
-    }
-}
-
 bool VerifyFunctionBeginAddress(uintptr_t targetAddr, const char* label) {
     DWORD64 imageBase = 0;
     RUNTIME_FUNCTION* rtFn = RtlLookupFunctionEntry(
@@ -1463,23 +1421,11 @@ void EnsurePreEntityBusHooksInstalled() {
         kExpectedStreamedRefObjCreateProlog,
         sizeof(kExpectedStreamedRefObjCreateProlog));
 
-    // Belt-and-suspenders fallback hooks:
-    anyHookInstalled |= TryInstallMidHook(
-        kAddrEntityFactoryInternalCreate,
-        &OnEntityFactoryInternalCreate,
-        g_entityFactoryCreateHook,
-        "EntityFactory::internalCreate");
-    anyHookInstalled |= TryInstallMidHook(
-        kAddrEntityBusCreateFieldOverride,
-        &OnEntityBusCreateFieldOverride,
-        g_fieldOverrideHook,
-        "EntityBus::internalCreateFieldOverride");
-
     g_hooksInstalled.store(anyHookInstalled, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_installHooksLock);
 
     if (anyHookInstalled) {
-        log::Info("BlueprintPatcher active (pre-FullEntityBus + ReferenceObject + EntityFactory zero-syscall hooks).");
+        log::Info("BlueprintPatcher active (pre-FullEntityBus + ReferenceObject zero-syscall hooks).");
     } else {
         log::Error("BlueprintPatcher: all pre-EntityBus hooks failed to install; leaving hooksInstalled=false.");
     }
@@ -1518,18 +1464,6 @@ void RegisterPreInstantiateCallback(PreInstantiateBlueprintCallback callback) {
     }
 }
 
-uintptr_t FindVtableForClass(const char* className) {
-    if (!className || className[0] == '\0') {
-        return 0;
-    }
-    EnsureCatalogReady();
-    if (!g_catalogValid.load(std::memory_order_acquire)) {
-        return 0;
-    }
-    const auto it = g_classNameToVtable->find(std::string_view{className});
-    return (it != g_classNameToVtable->end()) ? it->second : 0;
-}
-
 void InstallBlueprintPatcher() {
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;
@@ -1563,8 +1497,6 @@ void ShutdownBlueprintPatcher() {
         &g_worldPartRefObjCreateHook,
         &g_streamedLogicRefObjCreateHook,
         &g_streamedWorldPartRefObjCreateHook,
-        &g_entityFactoryCreateHook,
-        &g_fieldOverrideHook,
     };
     for (auto* h : hooks) {
         if (**h) {

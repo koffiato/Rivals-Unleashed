@@ -5,7 +5,6 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
-#include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
 
 #include <windows.h>
@@ -260,18 +259,13 @@ void* CloneTextFilterPermanent(const void* srcFilter) noexcept {
         return nullptr;
     }
 
-    const uintptr_t vftGlow   = fb_patch::FindVtableForClass("UIElementTextFilterGlow");
-    const uintptr_t vftShadow = fb_patch::FindVtableForClass("UIElementTextFilterDropShadow");
-    const uintptr_t vftBlur   = fb_patch::FindVtableForClass("UIElementTextFilterBlur");
-    const uintptr_t vftBase   = fb_patch::FindVtableForClass("UIElementTextFilter");
-
     size_t filterSize = 0;
-    if (vft == (vftGlow ? vftGlow : kVtableUIElementTextFilterGlow) ||
-        vft == (vftShadow ? vftShadow : kVtableUIElementTextFilterShadow)) {
+    if (vft == kVtableUIElementTextFilterGlow ||
+        vft == kVtableUIElementTextFilterShadow) {
         filterSize = 0x50; // 80 bytes pure POD (X, Y, Color, Strength, [Angle, Distance], flags)
-    } else if (vft == (vftBlur ? vftBlur : kVtableUIElementTextFilterBlur)) {
+    } else if (vft == kVtableUIElementTextFilterBlur) {
         filterSize = 0x20; // 32 bytes pure POD (X, Y, Strength)
-    } else if (vft == (vftBase ? vftBase : kVtableUIElementTextFilterBase)) {
+    } else if (vft == kVtableUIElementTextFilterBase) {
         filterSize = 0x10; // 16 bytes base DataContainer
     } else {
         return nullptr; // Unknown subclass: safely omit rather than retaining a dangling EBX pointer
@@ -542,8 +536,7 @@ int CreateFillElement(
     if (idx < 0 || !ptr) {
         return -1;
     }
-    uintptr_t vft = fb_patch::FindVtableForClass("RaceUIElementFillEntityData");
-    if (vft == 0) vft = kVtableRaceUIFillEntityData;
+    constexpr uintptr_t vft = kVtableRaceUIFillEntityData;
 
     const auto addr = reinterpret_cast<uintptr_t>(ptr);
     UiElementSlot& s = g_slots[static_cast<size_t>(idx)];
@@ -584,8 +577,7 @@ int CreateBitmapElement(
     if (idx < 0 || !ptr) {
         return -1;
     }
-    uintptr_t vft = fb_patch::FindVtableForClass("RaceUIElementBitmapEntityData");
-    if (vft == 0) vft = kVtableRaceUIBitmapEntityData;
+    constexpr uintptr_t vft = kVtableRaceUIBitmapEntityData;
 
     const auto addr = reinterpret_cast<uintptr_t>(ptr);
     UiElementSlot& s = g_slots[static_cast<size_t>(idx)];
@@ -637,8 +629,7 @@ int CreateHorizontalThreeSliceElement(
     if (idx < 0 || !ptr) {
         return -1;
     }
-    uintptr_t vft = fb_patch::FindVtableForClass("RaceUIElementHorizontalThreeSliceEntityData");
-    if (vft == 0) vft = kVtableRaceUIHThreeSliceData;
+    constexpr uintptr_t vft = kVtableRaceUIHThreeSliceData;
 
     const char* const emptyStr = GetEmptyFbCString();
     const auto addr = reinterpret_cast<uintptr_t>(ptr);
@@ -706,8 +697,7 @@ int CreateNineSliceElement(
     if (idx < 0 || !ptr) {
         return -1;
     }
-    uintptr_t vft = fb_patch::FindVtableForClass("RaceUIElementNineSliceEntityData");
-    if (vft == 0) vft = kVtableRaceUINineSliceData;
+    constexpr uintptr_t vft = kVtableRaceUINineSliceData;
 
     const char* const emptyStr = GetEmptyFbCString();
     auto texOrEmpty = [emptyStr](const char* t) noexcept -> const char* {
@@ -857,12 +847,7 @@ int CreateTextElement(
     if (idx < 0 || !ptr) {
         return -1;
     }
-    uintptr_t vft = squashable
-                        ? fb_patch::FindVtableForClass("RaceUIElementSquashableTextFieldEntityData")
-                        : fb_patch::FindVtableForClass("RaceUIElementTextFieldEntityData");
-    if (vft == 0) {
-        vft = squashable ? kVtableRaceUISquashTextData : kVtableRaceUITextFieldData;
-    }
+    const uintptr_t vft = squashable ? kVtableRaceUISquashTextData : kVtableRaceUITextFieldData;
 
     const auto addr = reinterpret_cast<uintptr_t>(ptr);
     UiElementSlot& s = g_slots[static_cast<size_t>(idx)];
@@ -903,8 +888,7 @@ int CreateLetterBoxElement(
     if (idx < 0 || !ptr) {
         return -1;
     }
-    uintptr_t vft = fb_patch::FindVtableForClass("RaceUIElementLetterBoxEntityData");
-    if (vft == 0) vft = kVtableRaceUILetterBoxData;
+    constexpr uintptr_t vft = kVtableRaceUILetterBoxData;
 
     const auto addr = reinterpret_cast<uintptr_t>(ptr);
     UiElementSlot& s = g_slots[static_cast<size_t>(idx)];
@@ -934,8 +918,7 @@ void* CreateLayerData(const char* layerName, const std::vector<void*>& elems) no
     if (!layer) {
         return nullptr;
     }
-    uintptr_t vft = fb_patch::FindVtableForClass("UIElementLayerEntityData");
-    if (vft == 0) vft = kVtableUIElementLayerEntityData;
+    constexpr uintptr_t vft = kVtableUIElementLayerEntityData;
 
     const char* const emptyStr = GetEmptyFbCString();
     const auto addr = reinterpret_cast<uintptr_t>(layer);
@@ -1367,10 +1350,8 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     }
 
     void* allLayers[4]{layer1, layer2, layer3, layer4};
-    uintptr_t widgetVft = fb_patch::FindVtableForClass("RaceUIWidgetEntityData");
-    if (widgetVft == 0) widgetVft = kVtableRaceUIWidgetEntityData;
-    uintptr_t bpVft = fb_patch::FindVtableForClass("UIWidgetBlueprint");
-    if (bpVft == 0) bpVft = kVtableUIWidgetBlueprint;
+    constexpr uintptr_t widgetVft = kVtableRaceUIWidgetEntityData;
+    constexpr uintptr_t bpVft     = kVtableUIWidgetBlueprint;
 
     const char* const emptyStr = GetEmptyFbCString();
     const auto wAddr = reinterpret_cast<uintptr_t>(rootWidget);
@@ -1480,8 +1461,7 @@ void PatchFadePrefabBlueprint(uintptr_t bpAddr) {
         return;
     }
 
-    uintptr_t screenRenderVft = fb_patch::FindVtableForClass("UIScreenRenderEntityData");
-    if (screenRenderVft == 0) screenRenderVft = kVtableUIScreenRenderEntityData;
+    constexpr uintptr_t screenRenderVft = kVtableUIScreenRenderEntityData;
 
     const void* fadeScreenData = nullptr;
     const void* existingPhotoScreen = g_photoModeScreenDataPersistent.load(std::memory_order_acquire);
@@ -1535,8 +1515,6 @@ void PatchFadePrefabBlueprint(uintptr_t bpAddr) {
     if (SafeReadPtr(psAddr + 0x90, origCppScreenData) && IsPlausibleUserPtr(origCppScreenData)) {
         uintptr_t screenDataVft = 0;
         (void)SafeReadPtr(origCppScreenData, screenDataVft);
-        uintptr_t raceScreenVft = fb_patch::FindVtableForClass("RaceUIScreenData");
-        if (raceScreenVft == 0) raceScreenVft = kVtableRaceUIScreenData;
 
         // Read actual TypeInfo::totalSize directly from origCppScreenData's ITypedObject::getType()
         // so RaceUIScreenData (0x40) or any larger UICppScreenData subclass is never truncated.
@@ -1546,7 +1524,6 @@ void PatchFadePrefabBlueprint(uintptr_t bpAddr) {
 
         const bool isRaceScreenData =
             (screenDataVft == kVtableRaceUIScreenData) ||
-            (screenDataVft == raceScreenVft) ||
             (reflectedName != nullptr && std::strcmp(reflectedName, "RaceUIScreenData") == 0);
         size_t screenDataSize = reflectedSize;
         if (screenDataSize < 0x28U) {
@@ -1630,8 +1607,7 @@ void HarvestDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
         return;
     }
 
-    uintptr_t screenRenderVft = fb_patch::FindVtableForClass("UIScreenRenderEntityData");
-    if (screenRenderVft == 0) screenRenderVft = kVtableUIScreenRenderEntityData;
+    constexpr uintptr_t screenRenderVft = kVtableUIScreenRenderEntityData;
 
     const void* hudScreenData = nullptr;
     uintptr_t hudWidgetBp     = 0;
@@ -1674,18 +1650,12 @@ void HarvestDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
 
     // Harvest resident fonts & TextureMappings from RacerHudRootWidget / CopHudRootWidget
     HarvestVtables vfts{};
-    vfts.widgetRef  = fb_patch::FindVtableForClass("UIElementWidgetReferenceEntityData");
-    vfts.textField  = fb_patch::FindVtableForClass("RaceUIElementTextFieldEntityData");
-    vfts.squashText = fb_patch::FindVtableForClass("RaceUIElementSquashableTextFieldEntityData");
-    vfts.scrollText = fb_patch::FindVtableForClass("RaceUIElementScrollableTextFieldEntityData");
-    vfts.dynText    = fb_patch::FindVtableForClass("RaceUIElementDynamicTextFieldEntityData");
-    vfts.truncText  = fb_patch::FindVtableForClass("RaceUIElementTruncatableTextFieldEntityData");
-    if (vfts.widgetRef  == 0) vfts.widgetRef  = kVtableWidgetRefEntityData;
-    if (vfts.textField  == 0) vfts.textField  = kVtableRaceUITextFieldData;
-    if (vfts.squashText == 0) vfts.squashText = kVtableRaceUISquashTextData;
-    if (vfts.scrollText == 0) vfts.scrollText = kVtableRaceUIScrollTextData;
-    if (vfts.dynText    == 0) vfts.dynText    = kVtableRaceUIDynTextData;
-    if (vfts.truncText  == 0) vfts.truncText  = kVtableRaceUITruncTextData;
+    vfts.widgetRef  = kVtableWidgetRefEntityData;
+    vfts.textField  = kVtableRaceUITextFieldData;
+    vfts.squashText = kVtableRaceUISquashTextData;
+    vfts.scrollText = kVtableRaceUIScrollTextData;
+    vfts.dynText    = kVtableRaceUIDynTextData;
+    vfts.truncText  = kVtableRaceUITruncTextData;
 
     HarvestedHudResources res{};
     // Feed permanently resident UI/StaticBundle FrontEndTitle (45pt) & FrontEndSubtitle (32pt) if harvested
@@ -1762,9 +1732,7 @@ void TryHarvestStaticBundleFonts(uintptr_t bpAddr) noexcept {
     if (!SafeReadPtr(bpAddr, bpVft)) {
         return;
     }
-    uintptr_t expectedBpVft = fb_patch::FindVtableForClass("UIWidgetBlueprint");
-    if (expectedBpVft == 0) expectedBpVft = kVtableUIWidgetBlueprint;
-    if (bpVft != expectedBpVft) {
+    if (bpVft != kVtableUIWidgetBlueprint) {
         return;
     }
 
@@ -1774,16 +1742,11 @@ void TryHarvestStaticBundleFonts(uintptr_t bpAddr) noexcept {
     }
 
     HarvestVtables vfts{};
-    vfts.textField  = fb_patch::FindVtableForClass("RaceUIElementTextFieldEntityData");
-    vfts.squashText = fb_patch::FindVtableForClass("RaceUIElementSquashableTextFieldEntityData");
-    vfts.scrollText = fb_patch::FindVtableForClass("RaceUIElementScrollableTextFieldEntityData");
-    vfts.dynText    = fb_patch::FindVtableForClass("RaceUIElementDynamicTextFieldEntityData");
-    vfts.truncText  = fb_patch::FindVtableForClass("RaceUIElementTruncatableTextFieldEntityData");
-    if (vfts.textField  == 0) vfts.textField  = kVtableRaceUITextFieldData;
-    if (vfts.squashText == 0) vfts.squashText = kVtableRaceUISquashTextData;
-    if (vfts.scrollText == 0) vfts.scrollText = kVtableRaceUIScrollTextData;
-    if (vfts.dynText    == 0) vfts.dynText    = kVtableRaceUIDynTextData;
-    if (vfts.truncText  == 0) vfts.truncText  = kVtableRaceUITruncTextData;
+    vfts.textField  = kVtableRaceUITextFieldData;
+    vfts.squashText = kVtableRaceUISquashTextData;
+    vfts.scrollText = kVtableRaceUIScrollTextData;
+    vfts.dynText    = kVtableRaceUIDynTextData;
+    vfts.truncText  = kVtableRaceUITruncTextData;
 
     void* foundTitle    = nullptr;
     void* foundSubtitle = nullptr;

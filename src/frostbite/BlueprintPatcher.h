@@ -8,7 +8,6 @@ namespace ru::fb_patch {
 using PreInstantiateBlueprintCallback = void (*)(void* dataBusPtr, const char* rawAssetName);
 
 void RegisterPreInstantiateCallback(PreInstantiateBlueprintCallback callback);
-uintptr_t FindVtableForClass(const char* className);
 
 void InstallBlueprintPatcher();
 void ShutdownBlueprintPatcher();
