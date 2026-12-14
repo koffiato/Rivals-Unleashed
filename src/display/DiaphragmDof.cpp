@@ -281,8 +281,6 @@ PrefilterOut PS_Prefilter(VSOut inp)
     float  nearWSum = 0.0;
     float  nearRMax = 0.0;
 
-    float3 fallbackRgb = 0.0;
-
     [unroll]
     for (int i = 0; i < 4; ++i)
     {
@@ -290,8 +288,6 @@ PrefilterOut PS_Prefilter(VSOut inp)
         float  z   = gLinearZ.SampleLevel(gPointClamp, uvs[i], 0).r;
         float  rFull = ComputeSignedRadiusPx(z);
         float  rHalf = rFull * 0.5;
-
-        fallbackRgb += rgb * 0.25;
 
         // Far field (> 0): pure energy-conserving average (NO Karis crush so specular headlights/taillights
         // keep 100% of their HDR punch and bloom into vivid 7-blade bokeh discs!)
@@ -311,15 +307,16 @@ PrefilterOut PS_Prefilter(VSOut inp)
 
     PrefilterOut o;
     float3 farCol  = (farWSum  > 1e-5) ? (farSum  / farWSum)  : float3(0.0, 0.0, 0.0);
-    float3 nearCol = (nearWSum > 1e-5) ? (nearSum / nearWSum) : fallbackRgb;
+    float3 nearCol = (nearWSum > 1e-5) ? (nearSum / nearWSum) : float3(0.0, 0.0, 0.0);
 
-    // Store radius-premultiplied Far HDR (farCol * outFarR, outFarR):
-    // Any hardware bilinear/trilinear mix with sharp car pixels (0,0,0,0) cancels sharp pixels out
-    // identically upon s.rgb / s.a, cutting Gather Far fetches in half with zero dark silhouette halos!
-    float outFarR   = (farWSum > 1e-5) ? farRMax : 0.0;
-    o.farColorAndR  = float4(farCol * outFarR, outFarR);
-    o.nearColorAndR = float4(nearCol, nearRMax);
-    o.cocMinMax     = float2(nearRMax, farRMax);
+    // Store radius-premultiplied HDR (col * outR, outR) for BOTH Far and Near:
+    // Any hardware bilinear/trilinear mix with sharp/non-layer pixels (0,0,0,0) cancels them out
+    // identically upon s.rgb / s.a, preventing sharp car / bright sky bleed into either field!
+    float outFarR   = (farWSum  > 1e-5) ? farRMax  : 0.0;
+    float outNearR  = (nearWSum > 1e-5) ? nearRMax : 0.0;
+    o.farColorAndR  = float4(farCol  * outFarR,  outFarR);
+    o.nearColorAndR = float4(nearCol * outNearR, outNearR);
+    o.cocMinMax     = float2(outNearR, outFarR);
     return o;
 }
 
@@ -350,9 +347,9 @@ PyramidDownOut PS_DownsamplePyramid(VSOut inp)
     float  farWSum = 0.0;
 
     float3 nearRgb  = 0.0;
+    float  nearRSum = 0.0;
     float  nearRMax = 0.0;
     float  nearWSum = 0.0;
-    float3 nearFall = 0.0;
 
     [unroll]
     for (int i = 0; i < 4; ++i)
@@ -368,18 +365,21 @@ PyramidDownOut PS_DownsamplePyramid(VSOut inp)
         }
 
         float4 sn = gHalfNear.SampleLevel(gPointClamp, uv, 0);
-        nearFall += sn.rgb * 0.25;
         if (sn.a > 0.08)
         {
             nearRgb  += sn.rgb;
+            nearRSum += sn.a;
             nearWSum += 1.0;
             nearRMax  = max(nearRMax, sn.a);
         }
     }
 
     PyramidDownOut o;
-    o.farMip  = (farWSum  > 0.5) ? float4(farRgb  / farWSum,  farRSum / farWSum) : float4(0.0, 0.0, 0.0, 0.0);
-    o.nearMip = (nearWSum > 0.5) ? float4(nearRgb / nearWSum, nearRMax)          : float4(nearFall, 0.0);
+    o.farMip = (farWSum > 0.5) ? float4(farRgb / farWSum, farRSum / farWSum) : float4(0.0, 0.0, 0.0, 0.0);
+    // Preserve radius-weighted Near color (sn.rgb = col * sn.a) premultiplied by nearRMax so large
+    // foreground edges are never diluted by barely-near road pixels and non-near texels remain (0,0,0,0).
+    float3 nearCol = (nearRSum > 1e-5) ? (nearRgb / nearRSum) : float3(0.0, 0.0, 0.0);
+    o.nearMip = (nearWSum > 0.5) ? float4(nearCol * nearRMax, nearRMax) : float4(0.0, 0.0, 0.0, 0.0);
     return o;
 }
 )HLSL" R"HLSL(
@@ -452,22 +452,28 @@ GatherOut PS_DiaphragmGather(VSOut inp)
     o.farBokeh  = float4(0.0, 0.0, 0.0, 0.0);
     o.nearBokeh = float4(0.0, 0.0, 0.0, 0.0);
 
-    float2 coc        = gHalfCoc.SampleLevel(gPointClamp, inp.uv, 0).rg;
-    float  centerFarR = coc.g;
-    float  dilNearR   = gNearTileMax.SampleLevel(gLinearClamp, inp.uv, 0).r;
+    float2 coc         = gHalfCoc.SampleLevel(gPointClamp, inp.uv, 0).rg;
+    float  centerNearR = coc.r;
+    float  centerFarR  = coc.g;
+    float  dilNearR    = gNearTileMax.SampleLevel(gLinearClamp, inp.uv, 0).r;
 
     int tapCount = (int)(gTapCount + 0.5);
     float maxLod = gDofPerfParams.y;
 
-    // Optical mechanical-barrel cat's-eye shift pointing radially outward from lens center
-    float2 ceShift = float2(0.0, 0.0);
+    // Optical mechanical-barrel cat's-eye half-shift pointing radially outward from lens center.
+    // Intersecting symmetric circles (+/- halfCe) produces the exact tangential vesica piscis shape
+    // with zero radial centroid drift in screen corners!
+    float2 halfCeFar  = float2(0.0, 0.0);
+    float2 halfCeNear = float2(0.0, 0.0);
     bool   doCatsEye = (gCatsEyeStrength > 0.002);
     if (doCatsEye)
     {
         float2 fromCenter = (inp.uv - 0.5) * float2(gAspect, 1.0);
         float  normR = min(length(fromCenter) * 1.45, 1.0);
         float2 dir   = (normR > 1e-4) ? normalize(fromCenter) : float2(0.0, 0.0);
-        ceShift      = dir * (gCatsEyeStrength * normR * 1.32);
+        float2 ceShift = dir * (gCatsEyeStrength * normR * 1.32);
+        halfCeFar  = ceShift * 0.5;
+        halfCeNear = ceShift * 0.275;
     }
 
     // ---- 1. FAR FIELD 7-BLADE CINEMA GATHER (Single-Fetch Premultiplied, Mipmapped) ----
@@ -488,7 +494,7 @@ GatherOut PS_DiaphragmGather(VSOut inp)
             float ceMask = 1.0;
             if (doCatsEye)
             {
-                float rb = length(off - ceShift);
+                float rb = max(length(off - halfCeFar), length(off + halfCeFar));
                 ceMask = 1.0 - smoothstep(0.94, 1.06, rb);
                 if (ceMask <= 0.001)
                 {
@@ -510,7 +516,11 @@ GatherOut PS_DiaphragmGather(VSOut inp)
                 float  hlPop     = gBokehHighlightPop * smoothstep(1.0, 3.0, centerFarR);
                 float  hlBoost   = 1.0 + smoothstep(0.50, 5.0, luma) * hlPop;
                 float  covFrac   = saturate(sR / max(centerFarR, 0.25));
-                float  w         = k.z * ceMask * reach * depthGate * hlBoost * covFrac;
+                // Inverse-area scatter-as-gather weight for samples further than center (sR > centerFarR):
+                // prevents distant bright sky/highlights from bleeding across slightly-blurred midground silhouettes.
+                float  farOverCenter = max(sR / max(centerFarR, 0.25), 1.0);
+                float  areaWeight    = 1.0 / (farOverCenter * farOverCenter);
+                float  w             = k.z * ceMask * reach * depthGate * hlBoost * covFrac * areaWeight;
                 farAcc += float4(sRgb * w, w);
             }
         }
@@ -530,7 +540,7 @@ GatherOut PS_DiaphragmGather(VSOut inp)
         }
     }
 
-    // ---- 2. NEAR FIELD 7-BLADE CREAMY GATHER (180-deg Optical Inversion, Mipmapped) ----
+    // ---- 2. NEAR FIELD 7-BLADE CREAMY GATHER (180-deg Optical Inversion, Premultiplied, Mipmapped) ----
     if (dilNearR > 0.18)
     {
         float4 nearAcc  = float4(0.0, 0.0, 0.0, 0.0);
@@ -549,7 +559,7 @@ GatherOut PS_DiaphragmGather(VSOut inp)
             float ceMask = 1.0;
             if (doCatsEye)
             {
-                float rb = length(off - ceShift * 0.55);
+                float rb = max(length(off - halfCeNear), length(off + halfCeNear));
                 ceMask = 1.0 - smoothstep(0.92, 1.08, rb);
                 if (ceMask <= 0.001)
                 {
@@ -566,28 +576,74 @@ GatherOut PS_DiaphragmGather(VSOut inp)
 
             if (sR > 0.12)
             {
+                float3 sRgb     = s.rgb / sR;
                 float tapDistPx = length(off) * dilNearR;
                 // Sample contributes ONLY if its own near-blur disc physically reaches this pixel!
                 float reach = smoothstep(tapDistPx - 1.5, tapDistPx + 1.0, sR);
-                float w = kw * reach;
-                nearAcc += float4(s.rgb * w, w);
-                covSum  += kw * reach * smoothstep(0.15, 1.25, sR);
+                // Area-ratio importance compensation so a smaller near object (sR < dilNearR) sharing
+                // a dilated tile with a much closer foreground edge retains accurate foreground coverage.
+                float ratio    = dilNearR / max(sR + 1.0, 1.0);
+                float areaComp = min(ratio * ratio, 12.0);
+                float w        = kw * reach;
+                nearAcc += float4(sRgb * w, w);
+                covSum  += w * smoothstep(0.15, 1.25, sR) * areaComp;
             }
         }
 
-        if (nearAcc.a > 1e-5 && wTotal > 1e-5)
+        float haloAlpha = (nearAcc.a > 1e-5 && wTotal > 1e-5) ? saturate((covSum / wTotal) * 1.65) : 0.0;
+        float3 nearCol  = (nearAcc.a > 1e-5) ? (nearAcc.rgb / nearAcc.a) : float3(0.0, 0.0, 0.0);
+        float alpha     = haloAlpha;
+
+        // When this pixel is itself in the near field inside a much larger tile-dilation halo
+        // (e.g. receding foreground road next to a close curb/spark), reconstruct its own local
+        // near blur via a fast 8-tap 7-blade self-ring so it never leaks sharp pixels or drops
+        // to a single coarse mip tap.
+        if (centerNearR > 0.18 && dilNearR > centerNearR * 1.5)
         {
-            float alpha = saturate((covSum / wTotal) * 1.65);
+            float4 selfAcc    = float4(0.0, 0.0, 0.0, 0.0);
+            float  selfLod    = clamp(log2(max(centerNearR * 0.72, 1.0)), 0.0, maxLod);
+            float2 selfScale  = gRcpHalfSize * (centerNearR * 0.72 / max(gRcpRingCount, 0.1));
+
+            float4 sc = gHalfNear.SampleLevel(gLinearClamp, inp.uv, selfLod);
+            if (sc.a > 0.12)
+            {
+                selfAcc += float4(sc.rgb / sc.a, 1.0);
+            }
+            [unroll]
+            for (int j = 1; j <= 7; ++j)
+            {
+                float2 offSelf = -gKernel[j].xy;
+                float4 ss = gHalfNear.SampleLevel(gLinearClamp, inp.uv + offSelf * selfScale, selfLod);
+                if (ss.a > 0.12 && ss.a <= centerNearR * 1.65)
+                {
+                    selfAcc += float4(ss.rgb / ss.a, 1.0);
+                }
+            }
+            if (selfAcc.a > 1e-5)
+            {
+                float3 selfCol   = selfAcc.rgb / selfAcc.a;
+                float  selfAlpha = smoothstep(0.15, 1.25, centerNearR);
+                nearCol = (nearAcc.a > 1e-5) ? lerp(selfCol, nearCol, haloAlpha) : selfCol;
+                alpha   = max(haloAlpha, selfAlpha);
+            }
+        }
+        else if (centerNearR > 0.18 && nearAcc.a > 1e-5)
+        {
+            alpha = max(alpha, smoothstep(0.15, 1.25, centerNearR));
+        }
+
+        if (alpha > 1e-5)
+        {
             // Smooth alpha floor so micro-blur near the focus plane blends seamlessly
             alpha *= smoothstep(0.15, 1.0, dilNearR);
             // Premultiplied output so TentCleanup + hardware bilinear upsample NEVER produce dark edge halos!
-            o.nearBokeh = float4((nearAcc.rgb / nearAcc.a) * alpha, alpha);
+            o.nearBokeh = float4(nearCol * alpha, alpha);
         }
     }
 
     return o;
 }
-
+)HLSL" R"HLSL(
 // ----------------------------------------------------------------------------
 // Pass 4: Creamy 3x3 Tent Cleanup (Near Foreground ONLY, W/2 x H/2)
 // Far bokeh bypasses tent blur completely so 7-blade edges & glowing rims stay RAZOR-SHARP!
