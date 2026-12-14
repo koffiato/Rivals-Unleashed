@@ -1594,6 +1594,8 @@ struct SpriteDofCallInputs {
     bool                      hasLiveCarFocus         = false;
     float                     localCarCenter[3]{};
     float                     camToCarDist            = 0.0f;
+    float                     camToCarPlanarZ         = 0.0f;
+    bool                      carAnyCornerInFront     = false;
     float                     liveVerticalFovDeg      = 53.0f;
     float                     liveFocalLengthMm       = 24.0f;
     float                     liveNearPlane           = 0.25f;
@@ -1605,14 +1607,16 @@ struct SpriteDofCallInputs {
 };
 
 struct ProjectedVehicleBox {
-    bool  hasFocus  = false;
-    bool  hasBox    = false;
+    bool  hasFocus         = false;
+    bool  hasBox           = false;
+    bool  anyCornerInFront = false;
     float center[3]{};
-    float dist      = 0.0f;
+    float dist             = 0.0f;
+    float planarZ          = 0.0f;
     float uvMin[2]{0.0f, 0.0f};
     float uvMax[2]{1.0f, 1.0f};
-    float zMin      = 0.35f;
-    float zMax      = 250.0f;
+    float zMin             = 0.35f;
+    float zMax             = 250.0f;
 };
 
 ProjectedVehicleBox ProjectVehicleObb(
@@ -1639,22 +1643,28 @@ ProjectedVehicleBox ProjectVehicleObb(
         return res;
     }
 
+    // View-space planar Z along camera LookDir (-camXf.row2) matches gLinearZ on off-center framing.
+    const float centerPlanarZ = -(dx * camXf[8] + dy * camXf[9] + dz * camXf[10]);
+
     res.hasFocus  = true;
     res.center[0] = cx;
     res.center[1] = cy;
     res.center[2] = cz;
     res.dist      = dist;
+    res.planarZ   = (std::isfinite(centerPlanarZ) && centerPlanarZ > 0.25f) ? centerPlanarZ : dist;
 
-    if (!camProjValid || !carBasisOk || dist < 1.2f) {
+    if (!camProjValid || !carBasisOk) {
         return res;
     }
 
-    float uMin = 1.0f, vMin = 1.0f, uMax = 0.0f, vMax = 0.0f;
-    float zMin = 1e6f, zMax = 0.0f;
-    int projectedCorners = 0;
+    constexpr float kClipNearW = 0.25f;
     static constexpr float kLx[2] = {-1.05f, 1.05f};
     static constexpr float kLy[2] = { 0.12f, 1.48f};
     static constexpr float kLz[2] = {-2.45f, 2.45f};
+
+    float cX[8]{}, cY[8]{}, cW[8]{};
+    bool  cValid[8]{};
+    int cornerIdx = 0;
     for (int ix = 0; ix < 2; ++ix) {
         for (int iy = 0; iy < 2; ++iy) {
             for (int iz = 0; iz < 2; ++iz) {
@@ -1670,24 +1680,73 @@ ProjectedVehicleBox ProjectVehicleObb(
                 const float clipX = vx * camProj[0] + vy * camProj[4] + vz * camProj[8]  + camProj[12];
                 const float clipY = vx * camProj[1] + vy * camProj[5] + vz * camProj[9]  + camProj[13];
                 const float clipW = vx * camProj[3] + vy * camProj[7] + vz * camProj[11] + camProj[15];
-                if (std::isfinite(clipW) && clipW > 0.25f) {
-                    const float invW = 1.0f / clipW;
-                    const float u = 0.5f + 0.5f * (clipX * invW);
-                    const float v = 0.5f - 0.5f * (clipY * invW);
-                    if (std::isfinite(u) && std::isfinite(v)) {
-                        uMin = (std::min)(uMin, u);
-                        vMin = (std::min)(vMin, v);
-                        uMax = (std::max)(uMax, u);
-                        vMax = (std::max)(vMax, v);
-                        zMin = (std::min)(zMin, clipW);
-                        zMax = (std::max)(zMax, clipW);
-                        ++projectedCorners;
-                    }
+                cX[cornerIdx] = clipX;
+                cY[cornerIdx] = clipY;
+                cW[cornerIdx] = clipW;
+                cValid[cornerIdx] = std::isfinite(clipX) && std::isfinite(clipY) && std::isfinite(clipW);
+                if (cValid[cornerIdx] && clipW > kClipNearW) {
+                    res.anyCornerInFront = true;
                 }
+                ++cornerIdx;
             }
         }
     }
-    if (projectedCorners >= 2) {
+
+    float uMin = 1.0f, vMin = 1.0f, uMax = 0.0f, vMax = 0.0f;
+    float zMin = 1e6f, zMax = 0.0f;
+    int projectedPoints = 0;
+    auto acceptClipPoint = [&](float clipX, float clipY, float clipW) noexcept {
+        if (!std::isfinite(clipW) || clipW < kClipNearW * 0.99f) {
+            return;
+        }
+        const float invW = 1.0f / clipW;
+        const float u = 0.5f + 0.5f * (clipX * invW);
+        const float v = 0.5f - 0.5f * (clipY * invW);
+        if (std::isfinite(u) && std::isfinite(v)) {
+            uMin = (std::min)(uMin, u);
+            vMin = (std::min)(vMin, v);
+            uMax = (std::max)(uMax, u);
+            vMax = (std::max)(vMax, v);
+            zMin = (std::min)(zMin, clipW);
+            zMax = (std::max)(zMax, clipW);
+            ++projectedPoints;
+        }
+    };
+
+    for (int i = 0; i < 8; ++i) {
+        if (cValid[i] && cW[i] > kClipNearW) {
+            acceptClipPoint(cX[i], cY[i], cW[i]);
+        }
+    }
+
+    // Clip all 12 OBB edges against clipW == kClipNearW so close-up shots (where front/rear corners
+    // fall behind the camera) retain the exact near-plane screen footprint and zMin bracket.
+    static constexpr int kObbEdges[12][2] = {
+        {0, 1}, {2, 3}, {4, 5}, {6, 7},
+        {0, 2}, {1, 3}, {4, 6}, {5, 7},
+        {0, 4}, {1, 5}, {2, 6}, {3, 7},
+    };
+    for (const auto& e : kObbEdges) {
+        const int a = e[0];
+        const int b = e[1];
+        if (!cValid[a] || !cValid[b]) {
+            continue;
+        }
+        const bool aIn = (cW[a] > kClipNearW);
+        const bool bIn = (cW[b] > kClipNearW);
+        if (aIn != bIn) {
+            const float denom = cW[b] - cW[a];
+            if (std::fabs(denom) > 1e-6f) {
+                const float t = (kClipNearW - cW[a]) / denom;
+                acceptClipPoint(
+                    cX[a] + t * (cX[b] - cX[a]),
+                    cY[a] + t * (cY[b] - cY[a]),
+                    kClipNearW);
+            }
+        }
+    }
+
+    if (projectedPoints >= 2) {
         const float cuMin = (std::clamp)(uMin, 0.02f, 0.98f);
         const float cvMin = (std::clamp)(vMin, 0.02f, 0.98f);
         const float cuMax = (std::clamp)(uMax, 0.02f, 0.98f);
@@ -1957,11 +2016,13 @@ bool ExtractDrawSpriteDofInputsSeh(
                                         const ProjectedVehicleBox localBox =
                                             ProjectVehicleObb(carXf, camXf, camProj, camProjValid);
                                         if (localBox.hasFocus) {
-                                            out.hasLiveCarFocus   = true;
-                                            out.localCarCenter[0] = localBox.center[0];
-                                            out.localCarCenter[1] = localBox.center[1];
-                                            out.localCarCenter[2] = localBox.center[2];
-                                            out.camToCarDist      = localBox.dist;
+                                            out.hasLiveCarFocus     = true;
+                                            out.localCarCenter[0]   = localBox.center[0];
+                                            out.localCarCenter[1]   = localBox.center[1];
+                                            out.localCarCenter[2]   = localBox.center[2];
+                                            out.camToCarDist        = localBox.dist;
+                                            out.camToCarPlanarZ     = localBox.planarZ;
+                                            out.carAnyCornerInFront = localBox.anyCornerInFront;
                                             if (localBox.hasBox) {
                                                 out.hasCarScreenBox = true;
                                                 out.carUvMin[0]     = localBox.uvMin[0];
@@ -2157,9 +2218,13 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
 
     if (pm.active) {
         // Photo Mode: user-controlled focal length & f-stop on the same cinema sensor gate, with:
+        //   - Live rendered camProj focal length (12 * m11) so CoC tracks smoothed prime zoom transitions
+        //     with zero main-to-render-thread skew (falls back to pm.focalLengthMm if matrices unavailable)
         //   - Auto (pm.useAutoFocus): live GPU car-bounded AF (or macro/center subject AF when close/off-car)
         //   - Car / Manual (!pm.useAutoFocus): exact pm.focusDistM
-        const float rawFocal = std::isfinite(pm.focalLengthMm) ? pm.focalLengthMm : 35.0f;
+        const float rawFocal = in.hasCamMatrices
+            ? in.liveFocalLengthMm
+            : (std::isfinite(pm.focalLengthMm) ? pm.focalLengthMm : 35.0f);
         const float rawFStop = std::isfinite(pm.fStop)         ? pm.fStop         : 5.6f;
         const float rawFocus = std::isfinite(pm.focusDistM)    ? pm.focusDistM    : 6.0f;
         const float fMm      = (std::clamp)(rawFocal, 14.0f, 200.0f);
@@ -2169,12 +2234,12 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
         float S = anchorM;
         if (pm.useAutoFocus) {
             float anchorCarDist = anchorM;
-            float zBracketMin   = 0.35f;
+            float zBracketMin   = 0.30f;
             float zBracketMax   = 500.0f;
             float afPercentile  = 0.25f;
 
             if (in.hasLiveCarFocus && in.hasCarScreenBox) {
-                anchorCarDist = (std::clamp)(in.camToCarDist, 0.35f, 500.0f);
+                anchorCarDist = (std::clamp)(in.camToCarPlanarZ, 0.30f, 500.0f);
                 const float boxW = in.carUvMax[0] - in.carUvMin[0];
                 const float boxH = in.carUvMax[1] - in.carUvMin[1];
                 const bool isMacroFill = (boxW > 0.85f && boxH > 0.80f) || (in.camToCarDist < 1.5f);
@@ -2192,13 +2257,13 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
                     fcb.afUvRect[1] = in.carUvMin[1];
                     fcb.afUvRect[2] = in.carUvMax[0];
                     fcb.afUvRect[3] = in.carUvMax[1];
-                    zBracketMin     = (std::max)(in.carZMin - 0.35f, 0.35f);
+                    zBracketMin     = (std::max)(in.carZMin - 0.35f, 0.30f);
                     zBracketMax     = in.carZMax + 0.35f;
                     afPercentile    = 0.25f;
                 }
-            } else if (in.hasLiveCarFocus && in.camToCarDist < 1.2f) {
-                // Extreme macro close-up inside the OBB skip distance: sample centered detail directly in front of lens.
-                anchorCarDist   = (std::clamp)(in.camToCarDist, 0.35f, 3.0f);
+            } else if (in.hasLiveCarFocus && in.carAnyCornerInFront && in.camToCarDist < 1.2f) {
+                // Extreme macro close-up facing the car with no screen box: sample centered detail in front of lens.
+                anchorCarDist   = (std::clamp)(in.camToCarPlanarZ, 0.30f, 3.0f);
                 fcb.afUvRect[0] = 0.36f;
                 fcb.afUvRect[1] = 0.26f;
                 fcb.afUvRect[2] = 0.64f;
@@ -2212,7 +2277,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
                 fcb.afUvRect[1] = 0.38f;
                 fcb.afUvRect[2] = 0.62f;
                 fcb.afUvRect[3] = 0.62f;
-                zBracketMin     = 0.35f;
+                zBracketMin     = 0.30f;
                 zBracketMax     = 500.0f;
                 afPercentile    = 0.30f;
             }
@@ -2226,14 +2291,14 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
                 g_pmWasAutoFocus  = true;
             }
 
-            const float anchorDiopter = 1.0f / (std::clamp)(anchorCarDist, 0.35f, 500.0f);
+            const float anchorDiopter = 1.0f / (std::clamp)(anchorCarDist, 0.30f, 500.0f);
             if (!pm.captureBoost) {
                 if (hasFreshMeter) {
                     const bool postCutFrame = (!g_afSnapPending) || (freshMeterFrame >= g_afCutFrameIndex);
                     if (postCutFrame) {
                         if (freshAfRawM >= 0.25f && freshAfRawM <= 500.0f) {
                             const float clampedM = (std::clamp)(freshAfRawM, zBracketMin, zBracketMax);
-                            g_afTargetDiopter = 1.0f / (std::clamp)(clampedM, 0.35f, 500.0f);
+                            g_afTargetDiopter = 1.0f / (std::clamp)(clampedM, 0.30f, 500.0f);
                         } else {
                             g_afTargetDiopter = anchorDiopter;
                         }
@@ -2259,7 +2324,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
                 // when unlocking AF-L or switching Manual/Car -> Auto (avoids any transient blur flash);
                 // on fresh Photo Mode entry g_activeFocusMeters is -1.0f so it initializes to anchorCarDist.
                 const float prevPmFocus = g_activeFocusMeters.load(std::memory_order_relaxed);
-                const float holdM = (std::isfinite(prevPmFocus) && prevPmFocus >= 0.35f && prevPmFocus <= 500.0f)
+                const float holdM = (std::isfinite(prevPmFocus) && prevPmFocus >= 0.30f && prevPmFocus <= 500.0f)
                     ? prevPmFocus
                     : anchorCarDist;
                 g_afSmoothedDiopter = 1.0f / holdM;
@@ -2492,7 +2557,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
         } else if (hasTargetedOtherVehicle) {
             // Event start sweep / Interceptor reveal / AI takedown camera: project the exact 3D OBB
             // of the targeted vehicle so GPU AF locks cleanly onto it as the camera sweeps.
-            anchorCarDist   = (std::clamp)(targetedOtherBox.dist, 1.0f, 250.0f);
+            anchorCarDist   = (std::clamp)(targetedOtherBox.planarZ, 1.0f, 250.0f);
             PadAfBoxRect(targetedOtherBox.uvMin, targetedOtherBox.uvMax, fcb.afUvRect);
             zBracketMin     = (std::max)(targetedOtherBox.zMin - 0.35f, 0.35f);
             zBracketMax     = targetedOtherBox.zMax + 0.35f;
@@ -2523,7 +2588,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
             // Hood/Bumper (< 2.2m) focuses 10m down the road ONLY in Gameplay/Transition, never in close crashes.
             anchorCarDist = (isGameplayOrTransition && in.camToCarDist < 2.2f)
                 ? 10.0f
-                : (std::clamp)(in.camToCarDist, 1.0f, 500.0f);
+                : (std::clamp)(in.camToCarPlanarZ, 1.0f, 500.0f);
             if (in.hasCarScreenBox) {
                 PadAfBoxRect(in.carUvMin, in.carUvMax, fcb.afUvRect);
                 zBracketMin     = (std::max)(in.carZMin - 0.35f, 0.35f);
@@ -3019,7 +3084,9 @@ bool IsDiaphragmDofInstalled() noexcept {
 void SetDiaphragmDofPhotoParams(const DiaphragmDofPhotoParams& params) noexcept {
     bool clearPhotoFocus = false;
     AcquireSRWLockExclusive(&g_paramsLock);
-    clearPhotoFocus = (!params.active) || (!g_photoParams.active) || (params.useAutoFocus != g_photoParams.useAutoFocus);
+    // Preserve g_activeFocusMeters across in-session AF-L unlock / Manual|Car -> Auto transitions
+    // so RenderDiaphragmDof holds the previous focus distance during the 1-2 frame staging latency.
+    clearPhotoFocus = (!params.active) || (!g_photoParams.active);
     g_photoParams = params;
     ReleaseSRWLockExclusive(&g_paramsLock);
     if (!params.active) {
