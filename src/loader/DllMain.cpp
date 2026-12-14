@@ -26,6 +26,7 @@
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/CasBundleCacheFix.h"
 #include "frostbite/EnlightenFix.h"
+#include "frostbite/HavokPhysicsFix.h"
 #include "frostbite/PathfindingFix.h"
 #include "frostbite/RendererParticleFix.h"
 #include "frostbite/StreamingPoolFix.h"
@@ -135,6 +136,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         "RendererParticleFix",
         [](const Config&) { frostbite::InstallRendererParticleFixes(); },
         []() { frostbite::ShutdownRendererParticleFixes(); },
+    },
+    {
+        "HavokPhysicsFix",
+        [](const Config&) { frostbite::InstallHavokPhysicsFixes(); },
+        []() { frostbite::ShutdownHavokPhysicsFixes(); },
     },
     {
         "EventSpawnerFix",
