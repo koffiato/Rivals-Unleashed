@@ -38,6 +38,8 @@ constexpr uintptr_t kRdataEnd     = 0x1419F0288ULL;
 constexpr uintptr_t kAddrWorldRendererSmaaT2xCheck = 0x1406E245DULL;
 constexpr uintptr_t kAddrWorldRendererSmaaT2xHook  = 0x1406E246AULL;
 
+// PostProcessSystem::drawSmaaEdgeDetection (0x1405CB380..0x1405CB4CF)
+constexpr uintptr_t kAddrDrawSmaaEdgeDetection        = 0x1405CB380ULL;
 // PostProcessSystem::drawSmaaTemporalReprojection (0x1405CB610..0x1405CB78D)
 constexpr uintptr_t kAddrDrawSmaaTemporalReprojection = 0x1405CB610ULL;
 // PostProcessSystem::drawQuad (0x1405C90F0..0x1405C915C)
@@ -45,9 +47,9 @@ constexpr uintptr_t kAddrPostProcessDrawQuad          = 0x1405C90F0ULL;
 // RenderView::updateMatrices (0x1405B22C0) — refreshes cached projectionMatrix (+0x2D0) when dirty (+0x90 & 1)
 constexpr uintptr_t kAddrRenderViewUpdateMatrices     = 0x1405B22C0ULL;
 
-// Verified Frostbite global shader parameter IDs used by drawSmaaTemporalReprojection (0x1405CB6AE..0x1405CB756):
-constexpr uintptr_t kGlobalParamMainTexture  = 0x141D360BCULL; // t0 (currColor)
-constexpr uintptr_t kGlobalParamMainTexture2 = 0x141D360C0ULL; // t1 (prevColor)
+// Verified Frostbite global shader parameter IDs used by drawSmaaEdgeDetection & drawSmaaTemporalReprojection:
+constexpr uintptr_t kGlobalParamMainTexture  = 0x141D360BCULL; // t0 (srcColor / currColor)
+constexpr uintptr_t kGlobalParamMainTexture2 = 0x141D360C0ULL; // t1 (predication depth / prevColor)
 constexpr uintptr_t kGlobalParamMainTexture4 = 0x141D360C8ULL; // t3 (repurposed for 1x depth texture)
 constexpr uintptr_t kGlobalParamRcpFrame     = 0x141D362ACULL; // cb0[0] (rcpFrame)
 
@@ -76,7 +78,7 @@ constexpr uintptr_t kOffPpDrawCtxRenderContext    = 0x0030ULL;  // Dx11RenderCon
 constexpr uintptr_t kOffDx11CtxD3D11Context       = 0x0018ULL;  // ID3D11DeviceContext*
 constexpr uintptr_t kOffDx11CtxCachedPS           = 0x1D00ULL;  // cached Dx11PixelShader*
 
-// Exact Frostbite 3 Dx11SamplerDesc layout matched at 0x1405CB6B4..0x1405CB6EB
+// Exact Frostbite 3 Dx11SamplerDesc layout matched at 0x1405CB3EF..0x1405CB426 & 0x1405CB6B4..0x1405CB6EB
 struct alignas(4) FrostbiteSamplerDesc {
     uint32_t addressU = 2;       // +0x00 Clamp
     uint32_t addressV = 2;       // +0x04 Clamp
@@ -93,20 +95,29 @@ struct alignas(4) FrostbiteSamplerDesc {
 };
 static_assert(sizeof(FrostbiteSamplerDesc) == 0x2C, "Unexpected FrostbiteSamplerDesc size");
 
+// Exact 12-byte Frostbite DepthStencilDesc for SMAA edge detection stencil-write (0x1405CB435..0x1405CB455):
+// stencilEnable=1, stencilRef=1, readMask=0xFF, writeMask=0xFF, frontFunc=ALWAYS(7), passOp=REPLACE(2)
+constexpr uint8_t kDepthStencilEdgeWriteDesc[12] = {
+    0x01, 0x01, 0xFF, 0xFF, 0x07, 0x00, 0x00, 0x02, 0x07, 0x00, 0x00, 0x00,
+};
+
 // Exact 12-byte Frostbite DepthStencilDesc copied at 0x1405CB682..0x1405CB699 (depth/stencil off)
 constexpr uint8_t kDepthStencilDisabledDesc[12] = {
     0x00, 0x00, 0xFF, 0xFF, 0x07, 0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00,
 };
 
-// Constant buffer bound at PS slot b1 (16-byte aligned, 96 bytes)
+// Constant buffer bound at PS slot b1 (16-byte aligned, 96 bytes).
+// Pre-bakes UV -> NDC -> prevClip -> (prevU*w, prevV*w, prevW) on the CPU so the pixel shader
+// evaluates exact FP32 reprojection in 3 mad + 1 rcp instructions with zero matrix setup.
 struct alignas(16) SmaaT2xConstantBuffer {
-    float currClipToPrevClip[16]{}; // row_major float4x4 (row-vector: clipPrev = mul(clipCurr, M))
-    float rcpFrame[2]{};            // (1/W, 1/H)
-    float frameSize[2]{};           // (W, H)
-    float isCameraCut = 1.0f;       // 1.0 = bypass temporal blend (cut / first frame / resize)
-    float reversedZ = 0.0f;         // 0.0 = standard DX11 Z (0=near, 1=far), 1.0 = reversed-Z
-    float maxBlendWeight = 0.50f;   // 0.50 = true 2-frame RGSS FIR
-    float reserved = 0.0f;
+    float reprojX[4]{};           // d(prevU*w, prevV*w, prevW) / du
+    float reprojY[4]{};           // d(prevU*w, prevV*w, prevW) / dv
+    float reprojZ[4]{};           // d(prevU*w, prevV*w, prevW) / dDepth
+    float reprojW[4]{};           // constant term
+    float rcpFrame[2]{};          // (1/W, 1/H)
+    float frameSize[2]{};         // (W, H)
+    float maxBlendWeight = 0.50f; // 0.50 = true 2-frame RGSS FIR
+    float pad[3]{};
 };
 static_assert(sizeof(SmaaT2xConstantBuffer) == 96, "Unexpected SmaaT2xConstantBuffer size");
 
@@ -115,18 +126,104 @@ static_assert(sizeof(SmaaT2xConstantBuffer) == 96, "Unexpected SmaaT2xConstantBu
 struct PendingT2xFrame {
     bool valid = false;
     bool isCameraCut = true;
+    bool isStaticCamera = false;
     bool reversedZ = false;
     uint32_t viewIndex = 0;
     uint32_t width = 0;
     uint32_t height = 0;
     uint32_t frameCount = 0;
     void* depthTexture = nullptr;
-    float currClipToPrevClip[16]{};
+    float reprojX[4]{};
+    float reprojY[4]{};
+    float reprojZ[4]{};
+    float reprojW[4]{};
 };
 
-// Custom HLSL ps_5_0 replacement for Dx11/SMAATemporalReprojection.
+// Optimized HLSL ps_5_0 replacement for Dx11/SMAAEdgeDetection (Pass 1, used by both SMAA 1x and SMAA T2x).
+// Matches Frostbite's shipped SMAAEdgeDetection_vs output signature (SV_Position + TEXCOORD0..3) and t0/t1/s0
+// bindings. Uses luma already packed in srcColor.a by drawFinalPost/Tonemapper via GatherAlpha, and defers
+// the 33 MB depthTex GatherRed read to the tiny ~1-4% pixel band where 0.12 <= delta < 0.20 (skipping depth
+// bandwidth completely on ~95%+ of pixels while preserving exact depth-predicated edge detection).
+constexpr const char kSmaaEdgeDetectionHlsl[] = R"HLSL(
+Texture2D<float4> mainTexture  : register(t0);
+Texture2D<float>  depthTexture : register(t1);
+SamplerState      mainSampler  : register(s0);
+
+struct PSInput
+{
+    float4 pos  : SV_Position;
+    float2 uv   : TEXCOORD0;
+    float4 off0 : TEXCOORD1; // (uv.x - rcp.x, uv.y, uv.x, uv.y - rcp.y)
+    float4 off1 : TEXCOORD2; // (uv.x + rcp.x, uv.y, uv.x, uv.y + rcp.y)
+    float4 off2 : TEXCOORD3; // (uv.x - 2*rcp.x, uv.y, uv.x, uv.y - 2*rcp.y)
+};
+
+float4 FinishEdgeLocalContrast(PSInput input, float4 lTL, float2 delta, float2 edges)
+{
+    if (dot(edges, float2(1.0, 1.0)) < 0.5)
+    {
+        discard;
+    }
+
+    float2 uvBR = 0.5 * (input.uv + float2(input.off1.x, input.off1.w));
+    float4 lBR  = mainTexture.GatherAlpha(mainSampler, uvBR);
+    float2 dRB  = abs(lTL.yy - lBR.zx);
+    float  maxD = max(max(delta.x, delta.y), max(dRB.x, dRB.y));
+
+    float  lLL  = mainTexture.SampleLevel(mainSampler, input.off2.xy, 0.0).a;
+    float  lTT  = mainTexture.SampleLevel(mainSampler, input.off2.zw, 0.0).a;
+    float2 d2   = abs(lTL.xz - float2(lLL, lTT));
+    maxD = max(maxD, max(d2.x, d2.y));
+
+    return float4(edges * step(0.5 * maxD, delta), 0.0, 0.0);
+}
+
+float4 main_pred(PSInput input) : SV_Target
+{
+    float2 uvTL  = 0.5 * (input.uv + float2(input.off0.x, input.off0.w));
+    float4 lTL   = mainTexture.GatherAlpha(mainSampler, uvTL);
+    float2 delta = abs(lTL.yy - lTL.xz);
+
+    // Neither axis can pass even the depth-predicated 0.12 threshold: skip depth read and discard immediately.
+    if (max(delta.x, delta.y) < 0.12)
+    {
+        discard;
+    }
+
+    float2 thr = float2(0.20, 0.20);
+    [branch]
+    if ((delta.x >= 0.12 && delta.x < 0.20) || (delta.y >= 0.12 && delta.y < 0.20))
+    {
+        float4 zTL = depthTexture.GatherRed(mainSampler, uvTL);
+        float2 dz  = abs(zTL.yy - zTL.xz);
+        thr = (dz >= 0.01) ? float2(0.12, 0.12) : float2(0.20, 0.20);
+    }
+
+    float2 edges = step(thr, delta);
+    return FinishEdgeLocalContrast(input, lTL, delta, edges);
+}
+
+float4 main_nopred(PSInput input) : SV_Target
+{
+    float2 uvTL  = 0.5 * (input.uv + float2(input.off0.x, input.off0.w));
+    float4 lTL   = mainTexture.GatherAlpha(mainSampler, uvTL);
+    float2 delta = abs(lTL.yy - lTL.xz);
+
+    float2 edges = step(float2(0.10, 0.10), delta);
+    return FinishEdgeLocalContrast(input, lTL, delta, edges);
+}
+)HLSL";
+
+// Optimized HLSL ps_5_0 replacement for Dx11/SMAATemporalReprojection (Pass 4).
 // Matches Frostbite's shipped VS (0x4E1A70) output signature (SV_Position + TEXCOORD0 float2)
-// and Frostbite's t0/t1/t3/s0 bindings, adding cb1 (b1) for exact FP32 reprojection.
+// and Frostbite's t0/t1/t3/s0 bindings, adding cb1 (b1) for pre-baked FP32 reprojection.
+// Provides four specialized zero-branch entry points selected per-frame on the CPU:
+//   - main_moving_stdz / main_moving_revz: burst-fetch Load+aoffimmi 5-cross + 2x GatherRed+aoffimmi
+//     7-pixel closest-depth dilation + pre-baked 3-mad UV reprojection + zero-fetch fractional-offset
+//     Laplacian unsharp compensation + branchless dual-gated rejection taper (~70 slots, 8 tex ops).
+//   - main_static: zero depth read, zero reprojection, zero samplers (Load+aoffimmi 5-cross clamp +
+//     dual-gate taper so animated vehicles/rain/foliage stay ghost-free on static cameras; ~39 slots).
+//   - main_cut: single-tap passthrough on camera cuts / first frame / resize (~4 slots).
 constexpr const char kSmaaT2xReprojectionHlsl[] = R"HLSL(
 Texture2D<float4> currColorTex : register(t0);
 Texture2D<float4> prevColorTex : register(t1);
@@ -135,13 +232,14 @@ SamplerState      linearClamp  : register(s0);
 
 cbuffer SmaaT2xParams : register(b1)
 {
-    row_major float4x4 currClipToPrevClip;
+    float4 reprojX;
+    float4 reprojY;
+    float4 reprojZ;
+    float4 reprojW;
     float2 rcpFrame;
     float2 frameSize;
-    float  isCameraCut;
-    float  reversedZ;
     float  maxBlendWeight;
-    float  reserved;
+    float3 pad;
 };
 
 struct PSInput
@@ -150,179 +248,104 @@ struct PSInput
     float2 uv  : TEXCOORD0;
 };
 
-float3 RGBToYCoCg(float3 c)
+float4 ResolveMoving(PSInput input, const bool isRevZ)
 {
-    return float3(
-         0.25 * c.r + 0.50 * c.g + 0.25 * c.b,
-         0.50 * c.r              - 0.50 * c.b,
-        -0.25 * c.r + 0.50 * c.g - 0.25 * c.b
-    );
-}
-
-float3 YCoCgToRGB(float3 ycc)
-{
-    float tmp = ycc.x - ycc.z;
-    return saturate(float3(tmp + ycc.y, ycc.x + ycc.z, tmp - ycc.y));
-}
-
-// 5-tap Catmull-Rom bicubic history sampler (drops the 4 corner taps and renormalizes sumW in [63/64, 1.0]):
-// eliminates bilinear softening on moving cameras while preserving exact texel-center identity on static frames.
-float3 SampleHistoryCatmullRom5(float2 uv)
-{
-    float2 samplePos = uv * frameSize;
-    float2 texPos1   = floor(samplePos - 0.5) + 0.5;
-    float2 f         = samplePos - texPos1;
-    float2 f2        = f * f;
-    float2 f3        = f2 * f;
-
-    float2 w0  = f2 - 0.5 * (f3 + f);
-    float2 w1  = 1.5 * f3 - 2.5 * f2 + 1.0;
-    float2 w3  = 0.5 * (f3 - f2);
-    float2 w2  = 1.0 - w0 - w1 - w3;
-    float2 w12 = w1 + w2;
-
-    float2 texPos0  = (texPos1 - 1.0) * rcpFrame;
-    float2 texPos3  = (texPos1 + 2.0) * rcpFrame;
-    float2 texPos12 = (texPos1 + w2 / w12) * rcpFrame;
-
-    float wC   = w12.x * w12.y;
-    float wT   = w12.x * w0.y;
-    float wB   = w12.x * w3.y;
-    float wL   = w0.x  * w12.y;
-    float wR   = w3.x  * w12.y;
-    float sumW = wC + wT + wB + wL + wR;
-
-    float3 c =
-        prevColorTex.SampleLevel(linearClamp, float2(texPos12.x, texPos0.y),  0.0).rgb * wT +
-        prevColorTex.SampleLevel(linearClamp, float2(texPos0.x,  texPos12.y), 0.0).rgb * wL +
-        prevColorTex.SampleLevel(linearClamp, float2(texPos12.x, texPos12.y), 0.0).rgb * wC +
-        prevColorTex.SampleLevel(linearClamp, float2(texPos3.x,  texPos12.y), 0.0).rgb * wR +
-        prevColorTex.SampleLevel(linearClamp, float2(texPos12.x, texPos3.y),  0.0).rgb * wB;
-    return saturate(c / sumW);
-}
-
-// Ray-AABB intersection from prevYcc toward box center (Playdead/Inside TAA clip):
-// preserves hue/chroma on bright brake lights, police lightbars, and speculars without color clipping artifacts.
-// Returns the clamped color and outputs raw outMaUnit (0 = inside hull, >1 = outside hull in half-extent units).
-float3 ClipAABB(float3 aabbMin, float3 aabbMax, float3 prevSample, out float outMaUnit)
-{
-    float3 pClip  = 0.5 * (aabbMax + aabbMin);
-    float3 eClip  = 0.5 * (aabbMax - aabbMin) + 1e-5;
-    float3 vClip  = prevSample - pClip;
-    float3 vUnit  = vClip / eClip;
-    float3 aUnit  = abs(vUnit);
-    float  maUnit = max(aUnit.x, max(aUnit.y, aUnit.z));
-    if (maUnit > 1.0)
-    {
-        outMaUnit = maUnit;
-        return pClip + vClip / maUnit;
-    }
-    outMaUnit = 0.0;
-    return prevSample;
-}
-
-float4 main(PSInput input) : SV_Target
-{
-    int2 maxPx = max(int2(frameSize) - int2(1, 1), int2(0, 0));
+    int2 maxPx = max(int2(frameSize) - int2(1, 1), int2(1, 1));
     int2 px    = clamp(int2(input.pos.xy), int2(0, 0), maxPx);
+    int2 cpx   = clamp(px, int2(1, 1), max(maxPx - int2(1, 1), int2(1, 1)));
 
+    // Issue all 5 current-frame cross loads + 2x GatherRed (7-pixel symmetric depth dilation)
+    // without divergent branches for full memory latency hiding.
     float4 curr = currColorTex.Load(int3(px, 0));
-    if (isCameraCut > 0.5)
+    float3 cL   = currColorTex.Load(int3(cpx, 0), int2(-1,  0)).rgb;
+    float3 cR   = currColorTex.Load(int3(cpx, 0), int2( 1,  0)).rgb;
+    float3 cT   = currColorTex.Load(int3(cpx, 0), int2( 0, -1)).rgb;
+    float3 cB   = currColorTex.Load(int3(cpx, 0), int2( 0,  1)).rgb;
+
+    float2 uv0 = input.uv - 0.5 * rcpFrame;
+    float  bestD;
+    if (isRevZ)
     {
-        return curr;
-    }
-
-    // 1. 5-tap X-pattern closest-depth dilation (point Load: zero bilinear depth corruption at silhouettes).
-    //    Ensures foreground car edges reproject with foreground car depth rather than background road depth.
-    int2 pxTL = clamp(px + int2(-1, -1), int2(0, 0), maxPx);
-    int2 pxTR = clamp(px + int2( 1, -1), int2(0, 0), maxPx);
-    int2 pxBL = clamp(px + int2(-1,  1), int2(0, 0), maxPx);
-    int2 pxBR = clamp(px + int2( 1,  1), int2(0, 0), maxPx);
-
-    float dC  = depthTex.Load(int3(px,   0));
-    float dTL = depthTex.Load(int3(pxTL, 0));
-    float dTR = depthTex.Load(int3(pxTR, 0));
-    float dBL = depthTex.Load(int3(pxBL, 0));
-    float dBR = depthTex.Load(int3(pxBR, 0));
-
-    float bestDepth = dC;
-    int2  bestPx    = px;
-
-    if (reversedZ > 0.5)
-    {
-        if (dTL > bestDepth) { bestDepth = dTL; bestPx = pxTL; }
-        if (dTR > bestDepth) { bestDepth = dTR; bestPx = pxTR; }
-        if (dBL > bestDepth) { bestDepth = dBL; bestPx = pxBL; }
-        if (dBR > bestDepth) { bestDepth = dBR; bestPx = pxBR; }
+        float4 g0 = depthTex.GatherRed(linearClamp, uv0);
+        bestD     = max(max(g0.x, g0.y), max(g0.z, g0.w));
+        float4 g1 = depthTex.GatherRed(linearClamp, uv0, int2(1, 1));
+        bestD     = max(bestD, max(max(g1.x, g1.y), g1.z));
     }
     else
     {
-        if (dTL < bestDepth) { bestDepth = dTL; bestPx = pxTL; }
-        if (dTR < bestDepth) { bestDepth = dTR; bestPx = pxTR; }
-        if (dBL < bestDepth) { bestDepth = dBL; bestPx = pxBL; }
-        if (dBR < bestDepth) { bestDepth = dBR; bestPx = pxBR; }
+        float4 g0 = depthTex.GatherRed(linearClamp, uv0);
+        bestD     = min(min(g0.x, g0.y), min(g0.z, g0.w));
+        float4 g1 = depthTex.GatherRed(linearClamp, uv0, int2(1, 1));
+        bestD     = min(bestD, min(min(g1.x, g1.y), g1.z));
     }
 
-    // 2. Exact FP32 un-jittered reprojection from dilated foreground depth to previous frame UV.
-    float2 bestUV   = (float2(bestPx) + 0.5) * rcpFrame;
-    float2 ndcCurr  = float2(bestUV.x * 2.0 - 1.0, 1.0 - bestUV.y * 2.0);
-    float4 prevClip = mul(float4(ndcCurr.x, ndcCurr.y, bestDepth, 1.0), currClipToPrevClip);
-    if (!(prevClip.w > 1e-6))
-    {
-        return curr;
-    }
+    // Pre-baked uv -> prevUvW projection (3 mad + 1 rcp).
+    float3 p       = mad(bestD, reprojZ.xyz, mad(input.uv.x, reprojX.xyz, mad(input.uv.y, reprojY.xyz, reprojW.xyz)));
+    float2 rUV     = p.xy / max(p.z, 1e-6);
+    float3 prevRgb = prevColorTex.SampleLevel(linearClamp, rUV, 0.0).rgb;
 
-    float2 currUV     = (float2(px) + 0.5) * rcpFrame;
-    float2 prevNdc    = prevClip.xy / prevClip.w;
-    float2 prevBestUV = float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
-    float2 velocityUV = prevBestUV - bestUV;
-    float2 reprojUV   = currUV + velocityUV;
+    // 5-tap cross color hull + zero-extra-fetch fractional-offset Laplacian unsharp compensation
+    // (0.0 at exact texel centers, peaks at half-texel bilinear offsets to counteract softening).
+    float3 mn  = min(curr.rgb, min(min(cL, cR), min(cT, cB)));
+    float3 mx  = max(curr.rgb, max(max(cL, cR), max(cT, cB)));
+    float3 lap = curr.rgb - 0.25 * (cL + cR + cT + cB);
 
-    // Reject samples reprojecting outside the previous frame viewport (and any NaN depth).
-    if (!all(reprojUV >= 0.0 && reprojUV <= 1.0))
-    {
-        return curr;
-    }
+    float2 f    = frac(rUV * frameSize - 0.5);
+    float  blur = f.x * (1.0 - f.x) + f.y * (1.0 - f.y);
+    prevRgb     = saturate(prevRgb + lap * (0.35 * blur));
 
-    float3 prevRgb = SampleHistoryCatmullRom5(reprojUV);
+    float3 clamped = clamp(prevRgb, mn, mx);
 
-    // 3. Full 3x3 YCoCg min/max neighborhood clamping around current SMAA 1x frame.
-    //    SMAA T2x is a 2-frame FIR (no multi-frame IIR feedback loop), so using the true 3x3
-    //    YCoCg hull prevents moving-car/taillight ghosting without tightening via m1 +/- gamma*sigma
-    //    (which clips 1-px distant foliage/wires asymmetrically across alternating +/-0.25 px RGSS
-    //    jitter phases and causes half-rate brightness strobing).
-    float3 c00 = RGBToYCoCg(currColorTex.Load(int3(pxTL, 0)).rgb);
-    float3 c10 = RGBToYCoCg(currColorTex.Load(int3(clamp(px + int2( 0, -1), int2(0, 0), maxPx), 0)).rgb);
-    float3 c20 = RGBToYCoCg(currColorTex.Load(int3(pxTR, 0)).rgb);
-    float3 c01 = RGBToYCoCg(currColorTex.Load(int3(clamp(px + int2(-1,  0), int2(0, 0), maxPx), 0)).rgb);
-    float3 c11 = RGBToYCoCg(curr.rgb);
-    float3 c21 = RGBToYCoCg(currColorTex.Load(int3(clamp(px + int2( 1,  0), int2(0, 0), maxPx), 0)).rgb);
-    float3 c02 = RGBToYCoCg(currColorTex.Load(int3(pxBL, 0)).rgb);
-    float3 c12 = RGBToYCoCg(currColorTex.Load(int3(clamp(px + int2( 0,  1), int2(0, 0), maxPx), 0)).rgb);
-    float3 c22 = RGBToYCoCg(currColorTex.Load(int3(pxBR, 0)).rgb);
+    // Branchless dual-gated rejection taper: holds exact 0.50 RGSS FIR weight whenever history
+    // lies inside the hull or within 8-bit quantization noise (~4/255), tapering smoothly to crisp
+    // SMAA 1x on moving objects and disocclusions so rejected pixels never smear hull extrema.
+    float3 ex    = abs(prevRgb - clamped);
+    float  ae    = max(ex.x, max(ex.y, ex.z));
+    float  span  = max(mx.x - mn.x, max(mx.y - mn.y, mx.z - mn.z));
+    float  relR  = saturate(ae / (0.75 * span + 1e-4));
+    float  absR  = saturate((ae - 0.015) * (1.0 / 0.065));
+    float  valid = (p.z > 1e-6 && all(rUV >= 0.0 && rUV <= 1.0)) ? maxBlendWeight : 0.0;
+    return float4(lerp(curr.rgb, clamped, valid * (1.0 - relR * absR)), curr.a);
+}
 
-    float3 minYcc = min(c11, min(min(min(c00, c10), min(c20, c01)), min(min(c21, c02), min(c12, c22))));
-    float3 maxYcc = max(c11, max(max(max(c00, c10), max(c20, c01)), max(max(c21, c02), max(c12, c22))));
+float4 main_moving_stdz(PSInput input) : SV_Target
+{
+    return ResolveMoving(input, false);
+}
 
-    float  maUnit     = 0.0;
-    float3 prevYcc    = RGBToYCoCg(prevRgb);
-    float3 clampedYcc = ClipAABB(minYcc, maxYcc, prevYcc, maUnit);
-    float3 clampedRgb = YCoCgToRGB(clampedYcc);
+float4 main_moving_revz(PSInput input) : SV_Target
+{
+    return ResolveMoving(input, true);
+}
 
-    // 4. True symmetric 2-frame RGSS FIR blend with dual-gated rejection taper:
-    //    Hold exact 0.50 weight whenever prevYcc lies inside the 3x3 YCoCg hull (keeping the
-    //    resolved pixel centroid locked at (0, 0) on both +/-0.25 px jitter phases) or when the
-    //    clamped RGB delta is within 8-bit flat-gradient noise (~4/255). Taper smoothly to 0.0
-    //    when ClipAABB rejects a genuine mismatch (moving cars, disocclusions) so rejected pixels
-    //    fall back to crisp current-frame SMAA 1x instead of smearing 3x3 hull extrema.
-    float3 excess    = abs(prevRgb - clampedRgb);
-    float  absExcess = max(excess.x, max(excess.y, excess.z));
-    float  relReject = smoothstep(1.0, 2.5, maUnit);
-    float  absReject = smoothstep(0.015, 0.08, absExcess);
-    float  blendW    = maxBlendWeight * (1.0 - relReject * absReject);
-    float3 finalRgb  = lerp(curr.rgb, clampedRgb, blendW);
+float4 main_static(PSInput input) : SV_Target
+{
+    int2 maxPx = max(int2(frameSize) - int2(1, 1), int2(1, 1));
+    int2 px    = clamp(int2(input.pos.xy), int2(0, 0), maxPx);
+    int2 cpx   = clamp(px, int2(1, 1), max(maxPx - int2(1, 1), int2(1, 1)));
 
-    return float4(finalRgb, curr.a);
+    float4 curr    = currColorTex.Load(int3(px, 0));
+    float3 prevRgb = prevColorTex.Load(int3(px, 0)).rgb;
+    float3 cL      = currColorTex.Load(int3(cpx, 0), int2(-1,  0)).rgb;
+    float3 cR      = currColorTex.Load(int3(cpx, 0), int2( 1,  0)).rgb;
+    float3 cT      = currColorTex.Load(int3(cpx, 0), int2( 0, -1)).rgb;
+    float3 cB      = currColorTex.Load(int3(cpx, 0), int2( 0,  1)).rgb;
+
+    float3 mn      = min(curr.rgb, min(min(cL, cR), min(cT, cB)));
+    float3 mx      = max(curr.rgb, max(max(cL, cR), max(cT, cB)));
+    float3 clamped = clamp(prevRgb, mn, mx);
+
+    float3 ex   = abs(prevRgb - clamped);
+    float  ae   = max(ex.x, max(ex.y, ex.z));
+    float  span = max(mx.x - mn.x, max(mx.y - mn.y, mx.z - mn.z));
+    float  relR = saturate(ae / (0.75 * span + 1e-4));
+    float  absR = saturate((ae - 0.015) * (1.0 / 0.065));
+    return float4(lerp(curr.rgb, clamped, maxBlendWeight * (1.0 - relR * absR)), curr.a);
+}
+
+float4 main_cut(PSInput input) : SV_Target
+{
+    return currColorTex.SampleLevel(linearClamp, input.uv, 0.0);
 }
 )HLSL";
 
@@ -340,10 +363,10 @@ using FnD3DCompile = HRESULT(WINAPI*)(
     ID3DBlob** ppCode,
     ID3DBlob** ppErrorMsgs);
 
-using FnPostProcessDrawQuad          = void(__fastcall*)(void* ppDrawCtx);
-using FnRenderViewUpdateMatrices     = void(__fastcall*)(void* renderView);
+using FnPostProcessDrawQuad      = void(__fastcall*)(void* ppDrawCtx);
+using FnRenderViewUpdateMatrices = void(__fastcall*)(void* renderView);
 
-// Dx11RenderContext vtable function signatures (verified from 0x1405CB610..0x1405CB769)
+// Dx11RenderContext vtable function signatures (verified from 0x1405CB380..0x1405CB769)
 using FnCtxSetShaderProgram = void(__fastcall*)(void* renderCtx, uint32_t programId, const void* permFlags);
 using FnCtxSetBlendState    = void(__fastcall*)(void* renderCtx, uint32_t blendMode);
 using FnCtxSetDepthStencil  = void(__fastcall*)(void* renderCtx, const void* dsDesc);
@@ -366,7 +389,12 @@ ViewContinuityState g_viewContinuity[kMaxViewContinuitySlots]{};
 
 SRWLOCK g_d3dLock = SRWLOCK_INIT;
 ID3D11Device* g_cachedDevice = nullptr;
-ID3D11PixelShader* g_customPS = nullptr;
+ID3D11PixelShader* g_edgePredPS = nullptr;
+ID3D11PixelShader* g_edgeNoPredPS = nullptr;
+ID3D11PixelShader* g_movingStdZPS = nullptr;
+ID3D11PixelShader* g_movingRevZPS = nullptr;
+ID3D11PixelShader* g_staticPS = nullptr;
+ID3D11PixelShader* g_cutPS = nullptr;
 ID3D11Buffer* g_cb1 = nullptr;
 bool g_shaderCompileFailed = false;
 HMODULE g_d3dCompilerModule = nullptr;
@@ -375,10 +403,12 @@ static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
 ru::NoDestruct<SafetyHookMid>    g_midHookCaptureSmaaT2x{};
+ru::NoDestruct<SafetyHookInline> g_drawSmaaEdgeHook{};
 ru::NoDestruct<SafetyHookInline> g_drawSmaaHook{};
 bool g_canCallUpdateMatrices = false;
 std::atomic<bool> g_installed{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
+std::atomic<bool> g_loggedFirstEdgeDraw{false};
 std::atomic<bool> g_loggedFirstCustomDraw{false};
 
 // Double-precision 4x4 row-major matrix multiplication (C = A * B)
@@ -491,7 +521,7 @@ bool ComputeReprojectionMatrixFromViewsSeh(
         frameCount = *reinterpret_cast<const uint32_t*>(wrAddr + kOffWorldRendererFrameCount);
         nativeCut  = *reinterpret_cast<const uint8_t*>(wrViewAddr + kOffViewIsCameraCut);
 
-        if (width == 0 || height == 0 || width > 16384 || height > 16384) {
+        if (width < 4 || height < 4 || width > 16384 || height > 16384) {
             return false;
         }
 
@@ -572,14 +602,21 @@ bool ComputeReprojectionMatrixFromViewsSeh(
     double tmp1[4][4]{};
     double tmp2[4][4]{};
     double currToPrev[4][4]{};
+    double maxIdentityDev = 1.0;
     if (mathOk) {
         MulMat4d(invCurrProj, currWorldRel, tmp1);
         MulMat4d(tmp1, prevViewRel, tmp2);
         MulMat4d(tmp2, prevProj, currToPrev);
+        maxIdentityDev = 0.0;
         for (int r = 0; r < 4; ++r) {
             for (int c = 0; c < 4; ++c) {
                 if (!std::isfinite(currToPrev[r][c])) {
                     mathOk = false;
+                } else {
+                    const double dev = std::fabs(currToPrev[r][c] - ((r == c) ? 1.0 : 0.0));
+                    if (dev > maxIdentityDev) {
+                        maxIdentityDev = dev;
+                    }
                 }
             }
         }
@@ -595,19 +632,42 @@ bool ComputeReprojectionMatrixFromViewsSeh(
     // For RH DX11 reversed Z [1,0]: proj[3][2] = near*far/(far-near) > 0.
     outFrame.reversedZ    = (currProj[3][2] > 0.0);
 
-    bool isCut = (nativeCut != 0) || !mathOk;
+    const bool isCut = (nativeCut != 0) || !mathOk;
+    outFrame.isStaticCamera = (!isCut && maxIdentityDev < 1e-6);
+
     if (!mathOk) {
-        for (int r = 0; r < 4; ++r) {
-            for (int c = 0; c < 4; ++c) {
-                outFrame.currClipToPrevClip[r * 4 + c] = (r == c) ? 1.0f : 0.0f;
-            }
-        }
+        outFrame.reprojX[0] = 1.0f;
+        outFrame.reprojY[1] = 1.0f;
+        outFrame.reprojW[2] = 1.0f;
     } else {
-        for (int r = 0; r < 4; ++r) {
-            for (int c = 0; c < 4; ++c) {
-                outFrame.currClipToPrevClip[r * 4 + c] = static_cast<float>(currToPrev[r][c]);
-            }
+        // Pre-bake M_uv = UvToNdc * currToPrev * ClipToUvW in double precision so the pixel shader
+        // computes [prevU*w, prevV*w, prevW] = u*reprojX + v*reprojY + depth*reprojZ + reprojW.
+        static constexpr double kUvToNdc[4][4] = {
+            { 2.0,  0.0, 0.0, 0.0},
+            { 0.0, -2.0, 0.0, 0.0},
+            { 0.0,  0.0, 1.0, 0.0},
+            {-1.0,  1.0, 0.0, 1.0},
+        };
+        static constexpr double kClipToUvW[4][4] = {
+            {0.5,  0.0, 0.0, 0.0},
+            {0.0, -0.5, 0.0, 0.0},
+            {0.0,  0.0, 0.0, 0.0},
+            {0.5,  0.5, 1.0, 0.0},
+        };
+        double uvTmp[4][4]{};
+        double uvToPrev[4][4]{};
+        MulMat4d(kUvToNdc, currToPrev, uvTmp);
+        MulMat4d(uvTmp, kClipToUvW, uvToPrev);
+        for (int c = 0; c < 3; ++c) {
+            outFrame.reprojX[c] = static_cast<float>(uvToPrev[0][c]);
+            outFrame.reprojY[c] = static_cast<float>(uvToPrev[1][c]);
+            outFrame.reprojZ[c] = static_cast<float>(uvToPrev[2][c]);
+            outFrame.reprojW[c] = static_cast<float>(uvToPrev[3][c]);
         }
+        outFrame.reprojX[3] = 0.0f;
+        outFrame.reprojY[3] = 0.0f;
+        outFrame.reprojZ[3] = 0.0f;
+        outFrame.reprojW[3] = 0.0f;
     }
 
     AcquireSRWLockExclusive(&g_frameLock);
@@ -619,7 +679,10 @@ bool ComputeReprojectionMatrixFromViewsSeh(
         frameCount != (prev.lastFrameCount + 1U);
 
     outFrame.isCameraCut = isCut || discontinuous;
-    g_pendingFrame       = outFrame;
+    if (outFrame.isCameraCut) {
+        outFrame.isStaticCamera = false;
+    }
+    g_pendingFrame = outFrame;
     ReleaseSRWLockExclusive(&g_frameLock);
     return true;
 }
@@ -639,11 +702,88 @@ void ReleaseD3DResourcesLocked() noexcept {
         g_cb1->Release();
         g_cb1 = nullptr;
     }
-    if (g_customPS) {
-        g_customPS->Release();
-        g_customPS = nullptr;
+    if (g_cutPS) {
+        g_cutPS->Release();
+        g_cutPS = nullptr;
+    }
+    if (g_staticPS) {
+        g_staticPS->Release();
+        g_staticPS = nullptr;
+    }
+    if (g_movingRevZPS) {
+        g_movingRevZPS->Release();
+        g_movingRevZPS = nullptr;
+    }
+    if (g_movingStdZPS) {
+        g_movingStdZPS->Release();
+        g_movingStdZPS = nullptr;
+    }
+    if (g_edgeNoPredPS) {
+        g_edgeNoPredPS->Release();
+        g_edgeNoPredPS = nullptr;
+    }
+    if (g_edgePredPS) {
+        g_edgePredPS->Release();
+        g_edgePredPS = nullptr;
     }
     g_cachedDevice = nullptr;
+}
+
+ID3D11PixelShader* CompilePixelShaderLocked(
+    ID3D11Device* device,
+    FnD3DCompile fnCompile,
+    const char* source,
+    size_t sourceLen,
+    const char* sourceName,
+    const char* entryPoint) noexcept {
+    ID3DBlob* bytecode = nullptr;
+    ID3DBlob* errors   = nullptr;
+    // D3DCOMPILE_OPTIMIZATION_LEVEL3 = (1 << 15)
+    const HRESULT hrCompile = fnCompile(
+        source,
+        sourceLen,
+        sourceName,
+        nullptr,
+        nullptr,
+        entryPoint,
+        "ps_5_0",
+        (1u << 15),
+        0,
+        &bytecode,
+        &errors);
+
+    if (FAILED(hrCompile) || !bytecode) {
+        const char* errText = (errors && errors->GetBufferPointer())
+                                  ? static_cast<const char*>(errors->GetBufferPointer())
+                                  : "(no compiler message)";
+        log::Error("SmaaT2xFix: HLSL compile failed for %s:%s (hr=0x%08lX): %s",
+                   sourceName, entryPoint, static_cast<unsigned long>(hrCompile), errText);
+        if (errors) {
+            errors->Release();
+        }
+        if (bytecode) {
+            bytecode->Release();
+        }
+        return nullptr;
+    }
+    if (errors) {
+        errors->Release();
+        errors = nullptr;
+    }
+
+    ID3D11PixelShader* ps = nullptr;
+    const HRESULT hrPS = device->CreatePixelShader(
+        bytecode->GetBufferPointer(),
+        bytecode->GetBufferSize(),
+        nullptr,
+        &ps);
+    bytecode->Release();
+    if (FAILED(hrPS) || !ps) {
+        log::Error("SmaaT2xFix: CreatePixelShader failed for %s:%s (hr=0x%08lX).",
+                   sourceName, entryPoint, static_cast<unsigned long>(hrPS));
+        return nullptr;
+    }
+    return ps;
 }
 
 bool EnsureD3DResourcesLocked(ID3D11Device* device, bool& outDeviceChanged) noexcept {
@@ -651,7 +791,10 @@ bool EnsureD3DResourcesLocked(ID3D11Device* device, bool& outDeviceChanged) noex
     if (!device) {
         return false;
     }
-    if (g_cachedDevice == device && g_customPS && g_cb1) {
+    if (g_cachedDevice == device &&
+        g_edgePredPS && g_edgeNoPredPS &&
+        g_movingStdZPS && g_movingRevZPS && g_staticPS && g_cutPS &&
+        g_cb1) {
         return true;
     }
     if (g_shaderCompileFailed && g_cachedDevice == device) {
@@ -680,51 +823,27 @@ bool EnsureD3DResourcesLocked(ID3D11Device* device, bool& outDeviceChanged) noex
         return false;
     }
 
-    ID3DBlob* bytecode = nullptr;
-    ID3DBlob* errors   = nullptr;
-    // D3DCOMPILE_OPTIMIZATION_LEVEL3 = (1 << 15)
-    const HRESULT hrCompile = fnCompile(
-        kSmaaT2xReprojectionHlsl,
-        sizeof(kSmaaT2xReprojectionHlsl) - 1,
-        "SmaaT2xReprojection.hlsl",
-        nullptr,
-        nullptr,
-        "main",
-        "ps_5_0",
-        (1u << 15),
-        0,
-        &bytecode,
-        &errors);
+    g_edgePredPS = CompilePixelShaderLocked(
+        device, fnCompile, kSmaaEdgeDetectionHlsl, sizeof(kSmaaEdgeDetectionHlsl) - 1,
+        "SmaaEdgeDetection.hlsl", "main_pred");
+    g_edgeNoPredPS = CompilePixelShaderLocked(
+        device, fnCompile, kSmaaEdgeDetectionHlsl, sizeof(kSmaaEdgeDetectionHlsl) - 1,
+        "SmaaEdgeDetection.hlsl", "main_nopred");
+    g_movingStdZPS = CompilePixelShaderLocked(
+        device, fnCompile, kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
+        "SmaaT2xReprojection.hlsl", "main_moving_stdz");
+    g_movingRevZPS = CompilePixelShaderLocked(
+        device, fnCompile, kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
+        "SmaaT2xReprojection.hlsl", "main_moving_revz");
+    g_staticPS = CompilePixelShaderLocked(
+        device, fnCompile, kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
+        "SmaaT2xReprojection.hlsl", "main_static");
+    g_cutPS = CompilePixelShaderLocked(
+        device, fnCompile, kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
+        "SmaaT2xReprojection.hlsl", "main_cut");
 
-    if (FAILED(hrCompile) || !bytecode) {
-        const char* errText = (errors && errors->GetBufferPointer())
-                                  ? static_cast<const char*>(errors->GetBufferPointer())
-                                  : "(no compiler message)";
-        log::Error("SmaaT2xFix: HLSL compile failed (hr=0x%08lX): %s",
-                   static_cast<unsigned long>(hrCompile), errText);
-        if (errors) {
-            errors->Release();
-        }
-        if (bytecode) {
-            bytecode->Release();
-        }
-        g_shaderCompileFailed = true;
-        return false;
-    }
-    if (errors) {
-        errors->Release();
-        errors = nullptr;
-    }
-
-    const HRESULT hrPS = device->CreatePixelShader(
-        bytecode->GetBufferPointer(),
-        bytecode->GetBufferSize(),
-        nullptr,
-        &g_customPS);
-    bytecode->Release();
-    if (FAILED(hrPS) || !g_customPS) {
-        log::Error("SmaaT2xFix: CreatePixelShader failed (hr=0x%08lX).",
-                   static_cast<unsigned long>(hrPS));
+    if (!g_edgePredPS || !g_edgeNoPredPS ||
+        !g_movingStdZPS || !g_movingRevZPS || !g_staticPS || !g_cutPS) {
         ReleaseD3DResourcesLocked();
         g_cachedDevice = device;
         g_shaderCompileFailed = true;
@@ -747,8 +866,154 @@ bool EnsureD3DResourcesLocked(ID3D11Device* device, bool& outDeviceChanged) noex
         return false;
     }
 
-    log::Info("SmaaT2xFix: compiled custom FP32 depth-reprojection + Catmull-Rom + YCoCg 3x3 clamp ps_5_0 shader.");
+    log::Info("SmaaT2xFix: compiled optimized GatherAlpha lazy-pred SMAA edge + branchless T2x resolve shaders.");
     return true;
+}
+
+void ResetContinuityOnDeviceChange() noexcept {
+    AcquireSRWLockExclusive(&g_frameLock);
+    for (auto& slot : g_viewContinuity) {
+        slot = ViewContinuityState{};
+    }
+    ReleaseSRWLockExclusive(&g_frameLock);
+}
+
+bool ExecuteCustomEdgeDetectionSeh(
+    void* ppDrawCtx,
+    void* srcTex,
+    void* depthTex,
+    uint8_t useStencil) noexcept {
+    if (!ppDrawCtx || !srcTex) {
+        return false;
+    }
+
+    uintptr_t renderCtxAddr = 0;
+    uintptr_t renderCtxVft  = 0;
+    ID3D11DeviceContext* d3dCtx = nullptr;
+    float rcpFrameVec[4]{};
+
+    __try {
+        const auto ppAddr = reinterpret_cast<uintptr_t>(ppDrawCtx);
+        std::memcpy(rcpFrameVec, reinterpret_cast<const void*>(ppAddr + kOffPpDrawCtxRcpFrame), sizeof(rcpFrameVec));
+        renderCtxAddr = *reinterpret_cast<const uintptr_t*>(ppAddr + kOffPpDrawCtxRenderContext);
+        if (!ru::seh::IsPlausibleUserPtr(renderCtxAddr)) {
+            return false;
+        }
+        renderCtxVft = *reinterpret_cast<const uintptr_t*>(renderCtxAddr);
+        if (!mem::IsRangeWithin(renderCtxVft, 0x1D0ULL, kRdataStart, kRdataEnd)) {
+            return false;
+        }
+        d3dCtx = *reinterpret_cast<ID3D11DeviceContext* const*>(renderCtxAddr + kOffDx11CtxD3D11Context);
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(d3dCtx))) {
+            return false;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+
+    ID3D11Device* d3dDev = nullptr;
+    d3dCtx->GetDevice(&d3dDev);
+    if (!d3dDev) {
+        return false;
+    }
+
+    ID3D11PixelShader* psLocal = nullptr;
+    bool deviceChanged         = false;
+    AcquireSRWLockExclusive(&g_d3dLock);
+    const bool ready = EnsureD3DResourcesLocked(d3dDev, deviceChanged);
+    if (ready) {
+        psLocal = (depthTex != nullptr) ? g_edgePredPS : g_edgeNoPredPS;
+        if (psLocal) {
+            psLocal->AddRef();
+        }
+    }
+    ReleaseSRWLockExclusive(&g_d3dLock);
+    d3dDev->Release();
+
+    if (deviceChanged) {
+        ResetContinuityOnDeviceChange();
+    }
+
+    if (!ready || !psLocal) {
+        if (psLocal) {
+            psLocal->Release();
+        }
+        return false;
+    }
+
+    bool ok = false;
+    bool swappedPs = false;
+    FrostbiteSamplerDesc linearClamp{};
+
+    __try {
+        auto* renderCtx = reinterpret_cast<void*>(renderCtxAddr);
+        const auto fnSetProg  = *reinterpret_cast<const FnCtxSetShaderProgram*>(renderCtxVft + 0x0F8ULL);
+        const auto fnSetBlend = *reinterpret_cast<const FnCtxSetBlendState*>(renderCtxVft + 0x128ULL);
+        const auto fnSetDs    = *reinterpret_cast<const FnCtxSetDepthStencil*>(renderCtxVft + 0x130ULL);
+        const auto fnSetVsVec = *reinterpret_cast<const FnCtxSetVecParam*>(renderCtxVft + 0x180ULL);
+        const auto fnSetTex   = *reinterpret_cast<const FnCtxSetTexture*>(renderCtxVft + 0x1A0ULL);
+
+        const uint32_t paramMainTex  = *reinterpret_cast<const uint32_t*>(kGlobalParamMainTexture);
+        const uint32_t paramMainTex2 = *reinterpret_cast<const uint32_t*>(kGlobalParamMainTexture2);
+        const uint32_t paramRcpFrame = *reinterpret_cast<const uint32_t*>(kGlobalParamRcpFrame);
+
+        uint32_t permFlags[4] = {(depthTex != nullptr) ? 1u : 0u, 0u, 0u, 0u};
+        fnSetProg(renderCtx, 0x67u, permFlags);
+        fnSetBlend(renderCtx, 0u);
+        if (useStencil != 0) {
+            fnSetDs(renderCtx, kDepthStencilEdgeWriteDesc);
+        }
+
+        fnSetVsVec(renderCtx, paramRcpFrame, rcpFrameVec);
+        fnSetTex(renderCtx, paramMainTex, srcTex, &linearClamp);
+        if (depthTex != nullptr) {
+            fnSetTex(renderCtx, paramMainTex2, depthTex, &linearClamp);
+        }
+
+        d3dCtx->PSSetShader(psLocal, nullptr, 0);
+        swappedPs = true;
+
+        reinterpret_cast<FnPostProcessDrawQuad>(kAddrPostProcessDrawQuad)(ppDrawCtx);
+
+        d3dCtx->PSSetShader(nullptr, nullptr, 0);
+        *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedPS) = nullptr;
+        swappedPs = false;
+
+        ok = true;
+        if (!g_loggedFirstEdgeDraw.exchange(true, std::memory_order_relaxed)) {
+            log::Info("SmaaT2xFix: optimized GatherAlpha lazy-pred SMAA edge detection active (pred=%d).",
+                      depthTex != nullptr ? 1 : 0);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = false;
+    }
+
+    if (swappedPs) {
+        __try {
+            d3dCtx->PSSetShader(nullptr, nullptr, 0);
+            *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedPS) = nullptr;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
+    psLocal->Release();
+    return ok;
+}
+
+void __fastcall Hooked_DrawSmaaEdgeDetection(
+    void* ppDrawCtx,
+    void* srcTex,
+    void* depthTex,
+    uint8_t useStencil) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+
+    if (ExecuteCustomEdgeDetectionSeh(ppDrawCtx, srcTex, depthTex, useStencil)) {
+        return;
+    }
+
+    if (*g_drawSmaaEdgeHook) {
+        g_drawSmaaEdgeHook->call<void>(ppDrawCtx, srcTex, depthTex, useStencil);
+    }
 }
 
 bool ExecuteCustomTemporalReprojectionSeh(
@@ -795,23 +1060,34 @@ bool ExecuteCustomTemporalReprojectionSeh(
     ID3D11PixelShader* psLocal = nullptr;
     ID3D11Buffer* cbLocal      = nullptr;
     bool deviceChanged         = false;
+    bool effectiveCut          = true;
+    bool useStaticFastPath     = false;
+
     AcquireSRWLockExclusive(&g_d3dLock);
     const bool ready = EnsureD3DResourcesLocked(d3dDev, deviceChanged);
     if (ready) {
-        psLocal = g_customPS;
+        effectiveCut = (frame.isCameraCut || deviceChanged);
+        useStaticFastPath = (!effectiveCut && frame.isStaticCamera);
+        if (effectiveCut) {
+            psLocal = g_cutPS;
+        } else if (useStaticFastPath) {
+            psLocal = g_staticPS;
+        } else {
+            psLocal = frame.reversedZ ? g_movingRevZPS : g_movingStdZPS;
+        }
         cbLocal = g_cb1;
-        psLocal->AddRef();
-        cbLocal->AddRef();
+        if (psLocal) {
+            psLocal->AddRef();
+        }
+        if (cbLocal) {
+            cbLocal->AddRef();
+        }
     }
     ReleaseSRWLockExclusive(&g_d3dLock);
     d3dDev->Release();
 
     if (deviceChanged) {
-        AcquireSRWLockExclusive(&g_frameLock);
-        for (auto& slot : g_viewContinuity) {
-            slot = ViewContinuityState{};
-        }
-        ReleaseSRWLockExclusive(&g_frameLock);
+        ResetContinuityOnDeviceChange();
     }
 
     if (!ready || !psLocal || !cbLocal) {
@@ -820,9 +1096,12 @@ bool ExecuteCustomTemporalReprojectionSeh(
         return false;
     }
 
+    outEffectiveCameraCut = effectiveCut;
+
     bool ok = false;
     bool boundDepthTex = false;
-    bool swappedPsAndCb1 = false;
+    bool swappedPs = false;
+    bool swappedCb1 = false;
     ID3D11Buffer* prevPsCb1 = nullptr;
     FnCtxSetTexture fnSetTexCleanup = nullptr;
     uint32_t paramMainTex4Cleanup = 0;
@@ -844,43 +1123,56 @@ bool ExecuteCustomTemporalReprojectionSeh(
         fnSetTexCleanup = fnSetTex;
         paramMainTex4Cleanup = paramMainTex4;
 
-        // 1. Bind Frostbite's ShaderProgram 0x6A (SMAATemporalReprojection, permutation 1 = reprojection)
-        //    so Frostbite sets up VS, input layout, RS/BS/DS, and reflection for t0, t1, t3, s0, cb0.
-        uint32_t permFlags[4] = {1u, 0u, 0u, 0u};
+        const bool needDepth = (!effectiveCut && !useStaticFastPath);
+
+        // 1. Bind Frostbite's ShaderProgram 0x6A (SMAATemporalReprojection) so Frostbite sets up VS,
+        //    input layout, RS/BS/DS, and reflection for t0, t1, t3, s0, cb0.
+        uint32_t permFlags[4] = {needDepth ? 1u : 0u, 0u, 0u, 0u};
         fnSetProg(renderCtx, 0x6Au, permFlags);
         fnSetBlend(renderCtx, 0u);
         fnSetDs(renderCtx, kDepthStencilDisabledDesc);
 
-        fnSetTex(renderCtx, paramMainTex,  currTex,            &linearClamp); // t0 + s0
-        fnSetTex(renderCtx, paramMainTex2, prevTex,            &linearClamp); // t1
-        fnSetTex(renderCtx, paramMainTex4, frame.depthTexture, &linearClamp); // t3 (1x depth texture)
-        boundDepthTex = true;
+        fnSetTex(renderCtx, paramMainTex, currTex, &linearClamp); // t0 + s0
+        if (!effectiveCut) {
+            fnSetTex(renderCtx, paramMainTex2, prevTex, &linearClamp); // t1
+        }
+        if (needDepth) {
+            fnSetTex(renderCtx, paramMainTex4, frame.depthTexture, &linearClamp); // t3 (1x depth texture)
+            boundDepthTex = true;
+        }
         fnSetVsVec(renderCtx, paramRcpFrame, rcpFrameVec);
 
-        // 2. Upload per-frame FP32 reprojection constants into cb1.
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if (SUCCEEDED(d3dCtx->Map(cbLocal, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
-            SmaaT2xConstantBuffer cb{};
-            std::memcpy(cb.currClipToPrevClip, frame.currClipToPrevClip, sizeof(cb.currClipToPrevClip));
-            cb.rcpFrame[0]    = 1.0f / static_cast<float>(frame.width);
-            cb.rcpFrame[1]    = 1.0f / static_cast<float>(frame.height);
-            cb.frameSize[0]   = static_cast<float>(frame.width);
-            cb.frameSize[1]   = static_cast<float>(frame.height);
-            const bool effectiveCut = (frame.isCameraCut || deviceChanged);
-            outEffectiveCameraCut = effectiveCut;
-            cb.isCameraCut    = effectiveCut ? 1.0f : 0.0f;
-            cb.reversedZ      = frame.reversedZ ? 1.0f : 0.0f;
-            cb.maxBlendWeight = 0.50f;
-            cb.reserved       = 0.0f;
-            std::memcpy(mapped.pData, &cb, sizeof(cb));
-            d3dCtx->Unmap(cbLocal, 0);
+        // 2. Upload pre-baked per-frame constants into cb1 (skipped on camera-cut 1-tap passthrough).
+        bool cbReady = true;
+        if (!effectiveCut) {
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (SUCCEEDED(d3dCtx->Map(cbLocal, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) && mapped.pData) {
+                SmaaT2xConstantBuffer cb{};
+                std::memcpy(cb.reprojX, frame.reprojX, sizeof(cb.reprojX));
+                std::memcpy(cb.reprojY, frame.reprojY, sizeof(cb.reprojY));
+                std::memcpy(cb.reprojZ, frame.reprojZ, sizeof(cb.reprojZ));
+                std::memcpy(cb.reprojW, frame.reprojW, sizeof(cb.reprojW));
+                cb.rcpFrame[0]    = 1.0f / static_cast<float>(frame.width);
+                cb.rcpFrame[1]    = 1.0f / static_cast<float>(frame.height);
+                cb.frameSize[0]   = static_cast<float>(frame.width);
+                cb.frameSize[1]   = static_cast<float>(frame.height);
+                cb.maxBlendWeight = 0.50f;
+                std::memcpy(mapped.pData, &cb, sizeof(cb));
+                d3dCtx->Unmap(cbLocal, 0);
 
-            // 3. Swap PS to our custom ps_5_0 and bind cb1 (Frostbite's flushState at 0x1405EE0D0
+                d3dCtx->PSGetConstantBuffers(1, 1, &prevPsCb1);
+                d3dCtx->PSSetConstantBuffers(1, 1, &cbLocal);
+                swappedCb1 = true;
+            } else {
+                cbReady = false;
+            }
+        }
+
+        if (cbReady) {
+            // 3. Swap PS to our specialized ps_5_0 (Frostbite's flushState at 0x1405EE0D0
             //    only touches cb0 and never overwrites PSSetShader or cb1).
-            d3dCtx->PSGetConstantBuffers(1, 1, &prevPsCb1);
             d3dCtx->PSSetShader(psLocal, nullptr, 0);
-            swappedPsAndCb1 = true;
-            d3dCtx->PSSetConstantBuffers(1, 1, &cbLocal);
+            swappedPs = true;
 
             // 4. Submit fullscreen quad via Frostbite's native PostProcessSystem::drawQuad.
             reinterpret_cast<FnPostProcessDrawQuad>(kAddrPostProcessDrawQuad)(ppDrawCtx);
@@ -889,20 +1181,26 @@ bool ExecuteCustomTemporalReprojectionSeh(
             //    still points to ShaderProgram 0x6A's Dx11PixelShader (setTexture dereferences
             //    [rcx + 0x1D00] without a null check), then restore cb1 + clear D3D11 PS and invalidate
             //    Frostbite's cached PS pointer so the next pass re-binds its own shader cleanly.
-            fnSetTex(renderCtx, paramMainTex4, nullptr, &linearClamp);
-            ID3D11ShaderResourceView* nullSrv = nullptr;
-            d3dCtx->PSSetShaderResources(3, 1, &nullSrv);
-            boundDepthTex = false;
+            if (boundDepthTex) {
+                fnSetTex(renderCtx, paramMainTex4, nullptr, &linearClamp);
+                ID3D11ShaderResourceView* nullSrv = nullptr;
+                d3dCtx->PSSetShaderResources(3, 1, &nullSrv);
+                boundDepthTex = false;
+            }
 
-            d3dCtx->PSSetConstantBuffers(1, 1, &prevPsCb1);
+            if (swappedCb1) {
+                d3dCtx->PSSetConstantBuffers(1, 1, &prevPsCb1);
+                swappedCb1 = false;
+            }
             d3dCtx->PSSetShader(nullptr, nullptr, 0);
             *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedPS) = nullptr;
-            swappedPsAndCb1 = false;
+            swappedPs = false;
 
             ok = true;
             if (!g_loggedFirstCustomDraw.exchange(true, std::memory_order_relaxed)) {
-                log::Info("SmaaT2xFix: active on %ux%u (reversedZ=%d, cut=%d).",
-                          frame.width, frame.height, frame.reversedZ ? 1 : 0, (frame.isCameraCut || deviceChanged) ? 1 : 0);
+                log::Info("SmaaT2xFix: active on %ux%u (reversedZ=%d, static=%d, cut=%d).",
+                          frame.width, frame.height, frame.reversedZ ? 1 : 0,
+                          useStaticFastPath ? 1 : 0, effectiveCut ? 1 : 0);
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -929,9 +1227,14 @@ bool ExecuteCustomTemporalReprojectionSeh(
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
-    if (swappedPsAndCb1) {
+    if (swappedCb1) {
         __try {
             d3dCtx->PSSetConstantBuffers(1, 1, &prevPsCb1);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (swappedPs) {
+        __try {
             d3dCtx->PSSetShader(nullptr, nullptr, 0);
             *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedPS) = nullptr;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1006,7 +1309,29 @@ void InstallSmaaT2xFix() {
         return;
     }
 
-    // Verify PostProcessSystem::drawSmaaTemporalReprojection .pdata bounds + 24-byte prologue:
+    // Verify PostProcessSystem::drawSmaaEdgeDetection .pdata bounds + 24-byte prologue (0x1405CB380):
+    static constexpr uint8_t kSigDrawSmaaEdge[24] = {
+        0x48, 0x89, 0x5C, 0x24, 0x08, // mov [rsp+0x08], rbx
+        0x48, 0x89, 0x74, 0x24, 0x10, // mov [rsp+0x10], rsi
+        0x48, 0x89, 0x7C, 0x24, 0x18, // mov [rsp+0x18], rdi
+        0x55,                         // push rbp
+        0x41, 0x56,                   // push r14
+        0x41, 0x57,                   // push r15
+        0x48, 0x8B, 0xEC,             // mov rbp, rsp
+        0x48,                         // sub rsp, 0x80 (prefix)
+    };
+    const bool edgeHookValid =
+        ru::hooks::VerifyFunctionPdata(
+            kAddrDrawSmaaEdgeDetection,
+            kAddrDrawSmaaEdgeDetection + 0x140ULL,
+            "PostProcessSystem::drawSmaaEdgeDetection",
+            false) &&
+        mem::IsMemoryReadable(kAddrDrawSmaaEdgeDetection, sizeof(kSigDrawSmaaEdge)) &&
+        std::memcmp(reinterpret_cast<const void*>(kAddrDrawSmaaEdgeDetection),
+                    kSigDrawSmaaEdge,
+                    sizeof(kSigDrawSmaaEdge)) == 0;
+
+    // Verify PostProcessSystem::drawSmaaTemporalReprojection .pdata bounds + 24-byte prologue (0x1405CB610):
     static constexpr uint8_t kSigDrawSmaaTemporal[24] = {
         0x48, 0x89, 0x5C, 0x24, 0x08, // mov [rsp+0x08], rbx
         0x48, 0x89, 0x74, 0x24, 0x10, // mov [rsp+0x10], rsi
@@ -1034,11 +1359,11 @@ void InstallSmaaT2xFix() {
 
     // Verify RenderView::updateMatrices (0x1405B22C0) prologue before allowing dirty-bit flush calls:
     static constexpr uint8_t kSigRenderViewUpdateMatrices[16] = {
-        0x48, 0x8B, 0xC4,                   // mov rax, rsp
-        0x53,                               // push rbx
+        0x48, 0x8B, 0xC4,                         // mov rax, rsp
+        0x53,                                     // push rbx
         0x48, 0x81, 0xEC, 0x30, 0x01, 0x00, 0x00, // sub rsp, 0x130
-        0x0F, 0x29, 0x70, 0xE8,             // movaps [rax-0x18], xmm6
-        0x0F,                               // movaps [rax-0x28], xmm7 (prefix)
+        0x0F, 0x29, 0x70, 0xE8,                   // movaps [rax-0x18], xmm6
+        0x0F,                                     // movaps [rax-0x28], xmm7 (prefix)
     };
     g_canCallUpdateMatrices =
         ru::hooks::VerifyFunctionPdata(
@@ -1066,10 +1391,24 @@ void InstallSmaaT2xFix() {
         g_installed.store(false, std::memory_order_release);
         return;
     }
+    if (edgeHookValid) {
+        if (!tx.AddInline(
+                g_drawSmaaEdgeHook,
+                kAddrDrawSmaaEdgeDetection,
+                reinterpret_cast<void*>(&Hooked_DrawSmaaEdgeDetection),
+                "SmaaT2xFix::DrawEdgeDetection")) {
+            log::Warn("SmaaT2xFix: drawSmaaEdgeDetection hook failed; continuing with Pass 4 optimization only.");
+        }
+    } else {
+        log::Warn("SmaaT2xFix: drawSmaaEdgeDetection .pdata/prologue mismatch at 0x%llX; skipping Pass 1 hook.",
+                  static_cast<unsigned long long>(kAddrDrawSmaaEdgeDetection));
+    }
     tx.Commit();
 
-    log::Info("SmaaT2xFix: armed view-capture mid-hook @ 0x%llX and temporal reprojection hook @ 0x%llX.",
+    log::Info("SmaaT2xFix: armed view-capture @ 0x%llX, edge @ 0x%llX (active=%d), and temporal reprojection @ 0x%llX.",
               static_cast<unsigned long long>(kAddrWorldRendererSmaaT2xHook),
+              static_cast<unsigned long long>(kAddrDrawSmaaEdgeDetection),
+              (*g_drawSmaaEdgeHook) ? 1 : 0,
               static_cast<unsigned long long>(kAddrDrawSmaaTemporalReprojection));
 }
 
@@ -1098,12 +1437,16 @@ void ShutdownSmaaT2xFix() {
     if (*g_drawSmaaHook) {
         g_drawSmaaHook->disable();
     }
+    if (*g_drawSmaaEdgeHook) {
+        g_drawSmaaEdgeHook->disable();
+    }
     if (*g_midHookCaptureSmaaT2x) {
         g_midHookCaptureSmaaT2x->disable();
     }
 
     if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 100)) {
         g_drawSmaaHook->reset();
+        g_drawSmaaEdgeHook->reset();
         g_midHookCaptureSmaaT2x->reset();
     }
 
@@ -1121,6 +1464,7 @@ void ShutdownSmaaT2xFix() {
     // DllMain(DLL_PROCESS_DETACH) under the OS Loader Lock.
     ReleaseSRWLockExclusive(&g_d3dLock);
 
+    g_loggedFirstEdgeDraw.store(false, std::memory_order_relaxed);
     g_loggedFirstCustomDraw.store(false, std::memory_order_relaxed);
 }
 
