@@ -103,6 +103,7 @@ add_library(ru_common STATIC
     src/photomode/PhotoModeUI.cpp
     src/photomode/PhotoModeUiBuilder.cpp
     src/photomode/PhotoModeWorld.cpp
+    src/ui/ScaleformFix.cpp
     src/ui/SettingsMenuBlueprints.cpp
     src/ui/SettingsMenuLoc.cpp
     src/ui/SettingsMenuMod.cpp

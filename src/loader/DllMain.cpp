@@ -51,6 +51,7 @@
 #include "photomode/PhotoModeEffects.h"
 #include "photomode/PhotoModeUI.h"
 #include "photomode/PhotoModeWorld.h"
+#include "ui/ScaleformFix.h"
 #include "ui/SettingsMenuMod.h"
 
 #pragma warning(push, 0)
@@ -147,6 +148,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         "EaAudioCoreFix",
         [](const Config&) { audio::InstallEaAudioCoreFixes(); },
         []() { audio::ShutdownEaAudioCoreFixes(); },
+    },
+    {
+        "ScaleformFix",
+        [](const Config&) { ui::InstallScaleformFixes(); },
+        []() { ui::ShutdownScaleformFixes(); },
     },
     {
         "EventSpawnerFix",
