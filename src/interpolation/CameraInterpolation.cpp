@@ -177,6 +177,22 @@ constexpr uintptr_t kAddrTorusTransposerStart          = 0x1400F79B0ULL;
 constexpr uintptr_t kAddrTorusTransposerEnd            = 0x1400F79FFULL;
 constexpr uintptr_t kAddrTorusTransposerDtSite         = 0x1400F79D2ULL;
 
+// ExternalDrivingControllerEntity::updateAccelAndVerticalSpring (.pdata 0x14010A2F5..0x14010A3DE)
+// & updateFOV (.pdata 0x14010A8A0..0x14010AB72):
+// - 0x14010A369: unclamped 6*dt Euler blend inverts on hitch frames (dt > 0.167 s).
+// - 0x14010A3C5: clamps longitudinal spring position ([rbx+0x2E8], meters) to [-240*dt, +240*dt],
+//   collapsing under slow-mo and ballooning to +/-48m on a 200ms hitch instead of fixed +/-8m.
+// - 0x14010AB1E: unclamped 3*dt FOV blend inverts on hitch frames (dt > 0.333 s).
+constexpr uintptr_t kAddrExtDriveSpringChunkStart      = 0x14010A2F5ULL;
+constexpr uintptr_t kAddrExtDriveSpringChunkEnd        = 0x14010A3DEULL;
+constexpr uintptr_t kAddrExtDriveLerpSite              = 0x14010A369ULL;
+constexpr uintptr_t kAddrExtDriveSpringClampSite       = 0x14010A3C5ULL;
+constexpr uintptr_t kAddrExtDriveSpringClampResume     = 0x14010A3E9ULL;
+
+constexpr uintptr_t kAddrExtDriveFovStart              = 0x14010A8A0ULL;
+constexpr uintptr_t kAddrExtDriveFovEnd                = 0x14010AB72ULL;
+constexpr uintptr_t kAddrExtDriveFovLerpSite           = 0x14010AB1EULL;
+
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid> g_bouncePitchClampHook{};
 ru::NoDestruct<SafetyHookMid> g_impactShakeClampHook{};
@@ -185,6 +201,9 @@ ru::NoDestruct<SafetyHookMid> g_wobbleShakeVelZHook{};
 ru::NoDestruct<SafetyHookMid> g_wobbleShakePosZHook{};
 ru::NoDestruct<SafetyHookMid> g_gameplayShakeSignVelHook{};
 ru::NoDestruct<SafetyHookMid> g_torusTransposerDtHook{};
+ru::NoDestruct<SafetyHookMid> g_extDriveLerpClampHook{};
+ru::NoDestruct<SafetyHookMid> g_extDriveSpringClampHook{};
+ru::NoDestruct<SafetyHookMid> g_extDriveFovLerpClampHook{};
 
 constexpr uint8_t kPrologStateLogicOnEvent[16] = {
     0x4C, 0x8B, 0xDC, 0x57, 0x48, 0x81, 0xEC, 0xA0,
@@ -1168,6 +1187,22 @@ void OnTorusTransposerDtMid(SafetyHookContext& ctx) {
     }
 }
 
+void OnExtDriveAlphaClampMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    const float alpha = ctx.xmm0.f32[0];
+    ctx.xmm0.f32[0]   = std::isfinite(alpha) ? (std::clamp)(alpha, 0.0f, 1.0f) : 0.0f;
+}
+
+void OnExtDriveSpringClampMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    float pos = 0.0f;
+    if (!ru::seh::SafeReadF32(ctx.rbx + 0x2E8ULL, pos)) {
+        return;
+    }
+    ctx.xmm1.f32[0] = std::isfinite(pos) ? (std::clamp)(pos, -8.0f, 8.0f) : 0.0f;
+    ctx.rip         = kAddrExtDriveSpringClampResume;
+}
+
 void InstallCameraShakeFixes() {
     static constexpr uint8_t kSigBouncePitchAlpha[8] = {
         0x0F, 0x58, 0xD4,                   // addps xmm2, xmm4
@@ -1195,6 +1230,19 @@ void InstallCameraShakeFixes() {
     static constexpr uint8_t kSigTorusTransposerDt[8] = {
         0x48, 0x8D, 0x54, 0x24, 0x20,                   // lea rdx, [rsp + 0x20]
         0x48, 0x8B, 0xCB,                               // mov rcx, rbx
+    };
+    static constexpr uint8_t kSigExtDriveLerp[16] = {
+        0xF3, 0x0F, 0x59, 0xF0, 0xF3, 0x0F, 0x5C, 0xC8,
+        0x41, 0x0F, 0x28, 0xC1, 0xF3, 0x0F, 0x59, 0x8B,
+    };
+    static constexpr uint8_t kSigExtDriveSpringClamp[16] = {
+        0xF3, 0x0F, 0x10, 0x93, 0xE8, 0x02, 0x00, 0x00,
+        0x41, 0x0F, 0x28, 0xC1, 0xF3, 0x0F, 0x59, 0x05,
+    };
+    static constexpr uint8_t kSigExtDriveFovLerp[18] = {
+        0xF3, 0x44, 0x0F, 0x5C, 0xC0, 0xF3, 0x0F, 0x59,
+        0xC4, 0xF3, 0x44, 0x0F, 0x59, 0x83, 0x30, 0x03,
+        0x00, 0x00,
     };
 
     auto installOne = [](
@@ -1246,10 +1294,20 @@ void InstallCameraShakeFixes() {
     const bool torusOk = installOne(
         g_torusTransposerDtHook, kAddrTorusTransposerDtSite, kAddrTorusTransposerStart, kAddrTorusTransposerEnd,
         kSigTorusTransposerDt, sizeof(kSigTorusTransposerDt), &OnTorusTransposerDtMid, "TorusTransposerEntity dt");
+    const bool extLerpOk = installOne(
+        g_extDriveLerpClampHook, kAddrExtDriveLerpSite, kAddrExtDriveSpringChunkStart, kAddrExtDriveSpringChunkEnd,
+        kSigExtDriveLerp, sizeof(kSigExtDriveLerp), &OnExtDriveAlphaClampMid, "ExternalDriving spring lerp clamp");
+    const bool extSpringOk = installOne(
+        g_extDriveSpringClampHook, kAddrExtDriveSpringClampSite, kAddrExtDriveSpringChunkStart, kAddrExtDriveSpringChunkEnd,
+        kSigExtDriveSpringClamp, sizeof(kSigExtDriveSpringClamp), &OnExtDriveSpringClampMid, "ExternalDriving spring +/-8m clamp");
+    const bool extFovOk = installOne(
+        g_extDriveFovLerpClampHook, kAddrExtDriveFovLerpSite, kAddrExtDriveFovStart, kAddrExtDriveFovEnd,
+        kSigExtDriveFovLerp, sizeof(kSigExtDriveFovLerp), &OnExtDriveAlphaClampMid, "ExternalDriving FOV lerp clamp");
 
     ru::log::Info(
-        "CameraInterpolation: shipped Cinebot/shake fixes installed (bounce=%d, impact=%d, highSpeed=%d, wobbleZ=%d, gameplaySign=%d, torusDt=%d).",
-        bounceOk ? 1 : 0, impactOk ? 1 : 0, hsOk ? 1 : 0, wobbleOk ? 1 : 0, gameplayOk ? 1 : 0, torusOk ? 1 : 0);
+        "CameraInterpolation: shipped Cinebot/shake fixes installed (bounce=%d, impact=%d, highSpeed=%d, wobbleZ=%d, gameplaySign=%d, torusDt=%d, extSpring=%d, extLerp=%d, extFov=%d).",
+        bounceOk ? 1 : 0, impactOk ? 1 : 0, hsOk ? 1 : 0, wobbleOk ? 1 : 0, gameplayOk ? 1 : 0, torusOk ? 1 : 0,
+        extSpringOk ? 1 : 0, extLerpOk ? 1 : 0, extFovOk ? 1 : 0);
 }
 
 } // namespace
@@ -1402,6 +1460,9 @@ void ShutdownCameraInterpolation() {
         &g_wobbleShakePosZHook,
         &g_gameplayShakeSignVelHook,
         &g_torusTransposerDtHook,
+        &g_extDriveLerpClampHook,
+        &g_extDriveSpringClampHook,
+        &g_extDriveFovLerpClampHook,
     };
     for (auto* h : inlineHooks) {
         if (**h) {
