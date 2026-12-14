@@ -9,6 +9,7 @@
 #include "core/Memory.h"
 #include "core/SehMemory.h"
 
+#include "audio/EaAudioCoreFix.h"
 #include "audio/GinsuAudioFix.h"
 #include "audio/HeadphoneBinauralFix.h"
 #include "display/AntiLag2.h"
@@ -141,6 +142,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         "HavokPhysicsFix",
         [](const Config&) { frostbite::InstallHavokPhysicsFixes(); },
         []() { frostbite::ShutdownHavokPhysicsFixes(); },
+    },
+    {
+        "EaAudioCoreFix",
+        [](const Config&) { audio::InstallEaAudioCoreFixes(); },
+        []() { audio::ShutdownEaAudioCoreFixes(); },
     },
     {
         "EventSpawnerFix",

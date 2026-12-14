@@ -72,6 +72,7 @@ add_library(ru_common STATIC
     src/gameplay/SaveIntegrityFix.cpp
     src/gameplay/SinglePlayerPauseFix.cpp
     src/input/ImpulseTriggerFix.cpp
+    src/audio/EaAudioCoreFix.cpp
     src/audio/GinsuAudioFix.cpp
     src/audio/HeadphoneBinauralDsp.cpp
     src/audio/HeadphoneBinauralFix.cpp
