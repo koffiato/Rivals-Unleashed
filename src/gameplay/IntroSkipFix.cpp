@@ -209,6 +209,30 @@ constexpr uint8_t kExpectedBlazeQosCheckContext[15] = {
 };
 constexpr uint8_t kExpectedBlazeQosOrBytes[3]   = { 0x83, 0xC8, 0x10 }; // or eax, 0x10
 constexpr uint8_t kPatchedBlazeQosTestBytes[3]  = { 0xA8, 0x10, 0x90 }; // test al, 0x10; nop
+
+// Verified NFS14.exe v1.4.0.0 x64 Blaze::Xml2Decoder::startElement (.pdata 0x140FA14C0..0x140FA1C33, NFS-CRIT-09).
+// Xml2Decoder embeds a 32-entry mStateStack[32] (0x38B each at [xmlCallback+0x4B0]) and int32 mStateDepth at
+// [xmlCallback+0xBB0]. startElement increments mStateDepth and writes mStateStack[mStateDepth] without bounds checks,
+// overflowing past the 0xBE0B Xml2Decoder heap object on >= 32 nested XML tags.
+constexpr uintptr_t kAddrBlazeXmlStartElement    = 0x140FA14C0ULL;
+constexpr uintptr_t kAddrBlazeXmlStartElementEnd = 0x140FA1C33ULL;
+constexpr uint8_t kSigBlazeXmlStartElement[16] = {
+    0x48, 0x8B, 0xC4, 0x4C, 0x89, 0x48, 0x20, 0x4C,
+    0x89, 0x40, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54,
+};
+
+// Verified NFS14.exe v1.4.0.0 x64 DirtySDK::QosApiParseFirewallResponse chunk2 (.pdata 0x140FDB0C0..0x140FDB126, NFS-CRIT-10).
+// Parses <numinterfaces> into [req+0x1138] and loops writing 32-bit IPs (+0x113C) and 16-bit ports (+0x1144) into
+// 2-element arrays inside the 0x1158B QosApiHttpRequest heap allocation without bounding numinterfaces to [0..2].
+// Hook placed at branch target 0x140FDB0E6 (64B clear to 0x140FDB126) immediately after storing numinterfaces.
+constexpr uintptr_t kAddrQosFwChunkBegin      = 0x140FDB0C0ULL;
+constexpr uintptr_t kAddrQosFwChunkEnd        = 0x140FDB126ULL;
+constexpr uintptr_t kAddrQosFwNumIfSite       = 0x140FDB0E6ULL;
+constexpr uint8_t kSigQosFwNumIfSite[15] = {
+    0x48, 0x8D, 0x15, 0x2B, 0x3E, 0x73, 0x00, // lea rdx, [rip + 0x733e2b]
+    0x49, 0x8B, 0xCE,                         // mov rcx, r14
+    0x48, 0x89, 0x74, 0x24, 0x68,             // mov qword ptr [rsp + 0x68], rsi
+};
 constexpr uintptr_t kAddrInputCacheGetLevel       = 0x14028AB50ULL; // InputManager::getLevel on BorderInputNode (+0x70 = concept array, +0x08 = InputCache*)
 constexpr uintptr_t kAddrInputCacheGetLevelEnd    = 0x14028AB8AULL;
 constexpr uintptr_t kGlobalBorderInputNodePtr     = 0x141D037E0ULL; // read @ 0x14028B660
@@ -368,6 +392,61 @@ ru::NoDestruct<SafetyHookInline> g_movieSubsystemDtorHook{};
 std::atomic<bool>                g_movieCadencePatchApplied{false};
 std::atomic<bool>                g_moviePlayer2StopVerified{false};
 std::atomic<bool>                g_blazeQosPatchApplied{false};
+std::atomic<uint32_t>            g_activeOnlineSecCalls{0u};
+std::atomic<uint32_t>            g_xmlDepthOverflowCount{0u};
+std::atomic<uint32_t>            g_qosNumIfClampCount{0u};
+ru::NoDestruct<SafetyHookInline> g_blazeXmlStartElementHook{};
+ru::NoDestruct<SafetyHookMid>    g_qosFwNumIfHook{};
+
+void __fastcall Hooked_BlazeXml2StartElement(
+    void* xmlCallback,
+    const char* name,
+    size_t nameLen,
+    const void* attrs,
+    size_t attrCount) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeOnlineSecCalls);
+    int32_t depth = 0;
+    if (xmlCallback &&
+        ru::seh::SafeReadI32(reinterpret_cast<uintptr_t>(xmlCallback) + 0xBB0ULL, depth) &&
+        (depth < 0 || depth >= 31)) {
+        const uintptr_t cbAddr = reinterpret_cast<uintptr_t>(xmlCallback);
+        int32_t errCount = 0;
+        if (ru::seh::SafeReadI32(cbAddr - 0x10ULL, errCount)) {
+            (void)ru::seh::WriteFieldSafeNoProtect<int32_t>(cbAddr - 0x10ULL, errCount + 1);
+        }
+        int32_t errCode = 0;
+        if (ru::seh::SafeReadI32(cbAddr - 0x08ULL, errCode) && errCode == 0) {
+            (void)ru::seh::WriteFieldSafeNoProtect<int32_t>(cbAddr - 0x08ULL, 0x40010000);
+        }
+        const uint32_t n = g_xmlDepthOverflowCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (n <= 4u) {
+            log::Warn("Online: Blaze::Xml2Decoder::startElement rejected nesting depth %d (max 30, #%u).", depth, n);
+        }
+        return;
+    }
+    g_blazeXmlStartElementHook->call<void>(xmlCallback, name, nameLen, attrs, attrCount);
+}
+
+void OnQosApiFirewallNumInterfacesMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeOnlineSecCalls);
+    const uintptr_t qosApi = ctx.rdi;
+    uintptr_t req = 0;
+    int32_t numIf = 0;
+    if (!qosApi ||
+        !ru::seh::SafeReadPtr(qosApi + 0x128ULL, req) || !req ||
+        !ru::seh::SafeReadI32(req + 0x1138ULL, numIf)) {
+        return;
+    }
+    if (numIf < 0 || numIf > 2) {
+        const uint32_t clamped = (numIf < 0) ? 0u : 2u;
+        (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(req + 0x1138ULL, clamped);
+        const uint32_t n = g_qosNumIfClampCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (n <= 4u) {
+            log::Warn("Online: DirtySDK::QosApiParseFirewallResponse clamped numinterfaces %d -> %u (#%u).",
+                      numIf, clamped, n);
+        }
+    }
+}
 
 constexpr size_t kMaxTrackedMovieUnloaders = 16u;
 SRWLOCK   g_pendingUnloadersLock = SRWLOCK_INIT;
@@ -2695,6 +2774,41 @@ void InstallStartupPopupBypassHook() {
         }
     }
 
+    // Bound Blaze::Xml2Decoder nesting depth (< 31) and DirtySDK::QosApiParseFirewallResponse
+    // numinterfaces ([0..2]) unconditionally to block remote heap overflows on multiplayer servers.
+    if (!*g_blazeXmlStartElementHook && !*g_qosFwNumIfHook &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrQosFwNumIfSite,
+            kAddrQosFwChunkBegin,
+            kAddrQosFwChunkEnd,
+            "DirtySDK::QosApiParseFirewallResponse",
+            true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeOnlineSecCalls, 200);
+        if (tx.AddInlineVerified(
+                g_blazeXmlStartElementHook,
+                kAddrBlazeXmlStartElement,
+                kAddrBlazeXmlStartElementEnd,
+                kSigBlazeXmlStartElement,
+                sizeof(kSigBlazeXmlStartElement),
+                reinterpret_cast<void*>(&Hooked_BlazeXml2StartElement),
+                "Blaze::Xml2Decoder::startElement",
+                true) &&
+            tx.AddMidVerified(
+                g_qosFwNumIfHook,
+                kAddrQosFwNumIfSite,
+                kSigQosFwNumIfSite,
+                sizeof(kSigQosFwNumIfSite),
+                &OnQosApiFirewallNumInterfacesMid,
+                "DirtySDK::QosApiParseFirewallResponse")) {
+            tx.Commit();
+            log::Info("Online: Armed Blaze::Xml2Decoder depth guard (<31) and DirtySDK::QosApi numinterfaces clamp (<=2).");
+        } else {
+            tx.Rollback();
+            log::Warn("Online: Failed to arm Blaze/DirtySDK heap overflow guards; rolled back.");
+        }
+    }
+
     const Config cfg = Config::Get();
     const bool redirectorActive =
         (cfg.blazeRedirector[0] != '\0') && InstallBlazeRedirectorIatHook(cfg.blazeRedirector);
@@ -2841,6 +2955,15 @@ void ShutdownStartupPopupBypassHook() {
             kAddrBlazeQosOrPatchSite,
             kExpectedBlazeQosOrBytes,
             sizeof(kExpectedBlazeQosOrBytes));
+    }
+
+    if (*g_blazeXmlStartElementHook) g_blazeXmlStartElementHook->disable();
+    if (*g_qosFwNumIfHook)           g_qosFwNumIfHook->disable();
+    if (ru::hooks::DrainActiveCalls(g_activeOnlineSecCalls, 200)) {
+        if (*g_blazeXmlStartElementHook) g_blazeXmlStartElementHook->reset();
+        if (*g_qosFwNumIfHook)           g_qosFwNumIfHook->reset();
+    } else {
+        log::Warn("Online: shutdown drain timed out for Blaze/DirtySDK guards; retaining disabled hooks.");
     }
 
     if (g_movieCadencePatchApplied.exchange(false, std::memory_order_acq_rel)) {
