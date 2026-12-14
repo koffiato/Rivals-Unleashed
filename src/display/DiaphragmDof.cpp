@@ -60,6 +60,7 @@ constexpr uintptr_t kOffParamsBlurIsSprite   = 0x39ULL; // uint8_t (BlurMethod =
 
 // Verified PostProcessSystem / PostProcessView / Dx11RenderContext / Dx11Texture / Dx11RenderTarget offsets:
 constexpr uintptr_t kOffPpsGpps              = 0x08ULL; // GlobalPostProcessSettings*
+constexpr uintptr_t kOffPpViewIndex          = 0x10ULL; // uint32_t m_viewIndex (0 = Main)
 constexpr uintptr_t kOffPpViewWidth          = 0x14ULL; // uint32_t full internal width
 constexpr uintptr_t kOffPpViewHeight         = 0x18ULL; // uint32_t full internal height
 constexpr uintptr_t kOffDx11CtxD3dContext    = 0x18ULL; // ID3D11DeviceContext*
@@ -98,6 +99,7 @@ constexpr uintptr_t kOffWrViewLinearDepthTex    = 0x00518ULL; // Dx11Texture* li
 constexpr uintptr_t kOffWrViewCurrRenderView    = 0x005D0ULL; // RenderView inline inside WorldRendererView
 constexpr uintptr_t kOffWrViewIsCameraCut       = 0x01810ULL; // uint8_t isCameraCut (WorldViewParams + 0x12A0)
 constexpr uintptr_t kOffRenderViewTransform     = 0x00000ULL; // float[16], world position at +0x30
+constexpr uintptr_t kOffRenderViewNearPlane     = 0x0006CULL; // float nearPlane (RenderView::setNearPlane @ 0x1405AF460)
 constexpr uintptr_t kOffRenderViewProjMatrix    = 0x002D0ULL; // float[16], m11 at +0x14 (index 5)
 
 constexpr uintptr_t kGlobalLocalPlayerVehiclePtr = 0x141D89B58ULL; // ClientRaceVehicleEntity*
@@ -188,7 +190,7 @@ cbuffer FrameCB : register(b0)
 
     float4 gAfUvRect;        // (uMin, vMin, uMax, vMax) in [0..1]
     float4 gAfZRange;        // (zMinM, zMaxM, percentile, 0) strict linear-Z gate
-    float4 gDofPerfParams;   // (tileDilateRadius [1..10], maxPyramidMip [0..4], 0, 0)
+    float4 gDofPerfParams;   // (tileDilateRadius [1..21], maxPyramidMip [0..4], 0, 0)
 };
 
 cbuffer KernelCB : register(b1)
@@ -386,8 +388,8 @@ PyramidDownOut PS_DownsamplePyramid(VSOut inp)
 // ----------------------------------------------------------------------------
 // Pass 2A/2B/2C: Tile Reduce + Dynamic Separable Near CoC Dilation (W/8 x H/8, R16_FLOAT)
 // Pass 2A reduces each 4x4 half-res block ONCE via 4 GatherRed ops; Passes 2B/2C dilate across
-// dynamic +/- gDofPerfParams.x tiles (1..10) so f/11 driving only dilates +/- 2..4 tiles while
-// wide-open f/1.4 still dilates full +/- 80 full-res px over sharp car silhouettes.
+// dynamic +/- gDofPerfParams.x tiles (1..21) so f/11 driving only dilates +/- 2..4 tiles while
+// wide-open f/1.4 (up to 8K supersampled captures) dilates the full CoC over sharp silhouettes.
 // ----------------------------------------------------------------------------
 float PS_TileReduce(VSOut inp) : SV_Target0
 {
@@ -406,7 +408,7 @@ float PS_TileReduce(VSOut inp) : SV_Target0
 
 float PS_TileMaxH(VSOut inp) : SV_Target0
 {
-    int rad = clamp((int)(gDofPerfParams.x + 0.5), 1, 10);
+    int rad = clamp((int)(gDofPerfParams.x + 0.5), 1, 21);
     float maxNear = 0.0;
     float2 stepX  = float2(gRcpTileSize.x, 0.0);
 
@@ -421,7 +423,7 @@ float PS_TileMaxH(VSOut inp) : SV_Target0
 
 float PS_TileMaxV(VSOut inp) : SV_Target0
 {
-    int rad = clamp((int)(gDofPerfParams.x + 0.5), 1, 10);
+    int rad = clamp((int)(gDofPerfParams.x + 0.5), 1, 21);
     float maxNear = 0.0;
     float2 stepY  = float2(0.0, gRcpTileSize.y);
 
@@ -1594,6 +1596,7 @@ struct SpriteDofCallInputs {
     float                     camToCarDist            = 0.0f;
     float                     liveVerticalFovDeg      = 53.0f;
     float                     liveFocalLengthMm       = 24.0f;
+    float                     liveNearPlane           = 0.25f;
     bool                      hasCarScreenBox         = false;
     float                     carUvMin[2]{0.0f, 0.0f};
     float                     carUvMax[2]{1.0f, 1.0f};
@@ -1794,6 +1797,10 @@ bool ExtractDrawSpriteDofInputsSeh(
 
         if (ru::seh::IsPlausibleUserPtr(depthTexAddr) && ru::seh::IsPlausibleUserPtr(srcTexAddr) &&
             ru::seh::IsPlausibleUserPtr(dstRtAddr) && ru::seh::IsPlausibleUserPtr(ppViewAddr)) {
+            const uint32_t ppViewIndex = *reinterpret_cast<const uint32_t*>(ppViewAddr + kOffPpViewIndex);
+            if (ppViewIndex != 0U) {
+                return false;
+            }
             out.d3dCtx      = *reinterpret_cast<ID3D11DeviceContext* const*>(ctxAddr + kOffDx11CtxD3dContext);
             out.depthSrv    = *reinterpret_cast<ID3D11ShaderResourceView* const*>(depthTexAddr + kOffDx11TextureSrv);
             out.srcSrv      = *reinterpret_cast<ID3D11ShaderResourceView* const*>(srcTexAddr   + kOffDx11TextureSrv);
@@ -1892,8 +1899,13 @@ bool ExtractDrawSpriteDofInputsSeh(
                             const uintptr_t currViewAddr = wrViewAddr + kOffWrViewCurrRenderView;
                             float camXf[16]{};
                             float camProj[16]{};
+                            float nearPlaneVal = 0.25f;
                             std::memcpy(camXf,   reinterpret_cast<const void*>(currViewAddr + kOffRenderViewTransform),  sizeof(camXf));
+                            std::memcpy(&nearPlaneVal, reinterpret_cast<const void*>(currViewAddr + kOffRenderViewNearPlane), sizeof(nearPlaneVal));
                             std::memcpy(camProj, reinterpret_cast<const void*>(currViewAddr + kOffRenderViewProjMatrix), sizeof(camProj));
+                            if (std::isfinite(nearPlaneVal) && nearPlaneVal > 0.005f && nearPlaneVal < 10.0f) {
+                                out.liveNearPlane = (std::clamp)(nearPlaneVal, 0.05f, 2.0f);
+                            }
 
                             const bool camPosValid =
                                 std::isfinite(camXf[12]) && std::isfinite(camXf[13]) && std::isfinite(camXf[14]);
@@ -2086,8 +2098,8 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
     fcb.afZRange[1] = 250.0f;
     fcb.afZRange[2] = 0.30f;
 
-    // Max full-res CoC radius: up to 3.6% of screen height (<= 76 px radius = 152 px diameter @ 4K!)
-    const float maxRadiusPx = (std::min)(fcb.fullSize[1] * 0.036f, 76.0f);
+    // Max full-res CoC radius: up to 3.6% of screen height (scales cleanly up to 8K supersampled captures!)
+    const float maxRadiusPx = (std::min)(fcb.fullSize[1] * 0.036f, 160.0f);
     fcb.maxRadiusPx = maxRadiusPx;
     fcb.aspectRatio = fcb.fullSize[0] / (std::max)(fcb.fullSize[1], 1.0f);
 
@@ -2635,12 +2647,24 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
     fcb.focusDistM      = focusDistM;
     fcb.thinLensScalePx = cocScalePx;
 
-    // Estimate worst-case half-res radius across both infinity and near foreground (z ~ 0.35 * S)
-    const float farEstR  = (std::min)(cocScalePx, maxRadiusPx);
-    const float nearEstR = (std::min)(cocScalePx * 1.5f, maxRadiusPx);
-    const float estHalfRadius = 0.5f * (std::max)(farEstR, nearEstR);
-    // Only passthrough if even a close foreground object produces < 0.35 px radius
-    const bool skipDofPassthrough = (nearEstR < 0.35f);
+    // Estimate worst-case CoC across infinity and actual near-plane foreground so stopped-down wide
+    // Photo Mode shots and close near-plane foreground objects are never clipped or falsely bypassed.
+    const float nearFloorM    = pm.active
+        ? (std::clamp)(in.liveNearPlane, 0.05f, 0.45f)
+        : (std::clamp)(in.liveNearPlane, 0.15f, 0.45f);
+    const float farEstR       = (std::min)(cocScalePx, maxRadiusPx);
+    const float nearEstR      = (std::min)(cocScalePx * 1.5f, maxRadiusPx);
+    const float nearRefFullPx = (std::min)(
+        cocScalePx * (std::max)(focusDistM / 0.45f - 1.0f, 0.0f),
+        maxRadiusPx);
+    const float nearMaxFullPx = (std::min)(
+        cocScalePx * (std::max)(focusDistM / nearFloorM - 1.0f, 0.0f),
+        maxRadiusPx);
+    const float estHalfRadius = pm.active
+        ? (0.5f * (std::max)(farEstR, nearRefFullPx))
+        : (0.5f * (std::max)(farEstR, nearEstR));
+    // Only passthrough if both infinity and actual near-plane foreground stay < 0.35 px radius
+    const bool skipDofPassthrough = ((std::max)(farEstR, nearMaxFullPx) < 0.35f);
 
     // Choose adaptive concentric 7-blade ring count (R=2/22 taps oversamples sub-3px driving f/11;
     // R=3..5 for crisp heptagons; R=6/148 taps on <=4K Photo Mode PNG shutter capture, capped at
@@ -2659,17 +2683,13 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
         targetRings = 5; // 106 taps: lush wide-open f/1.4 ~0.85ms @ 4K
     }
 
-    // Dynamic lossless tile dilation & pyramid mip depth:
-    // Covers foreground near blur all the way down to z=0.45m (sparks/curbs right in front of lens)
-    // without wasting 84 GatherRed ops or unreferenced mip downsamples on stopped-down driving frames.
-    const float nearMaxFullPx = (std::min)(
-        cocScalePx * (std::max)(focusDistM / 0.45f - 1.0f, 0.0f),
-        maxRadiusPx);
+    // Dynamic lossless tile dilation & pyramid mip depth covering all the way to nearFloorM
+    // (0.05..0.45 m) and up to 8K supersampled maxRadiusPx without tile-boundary clipping.
     const float nearMaxHalfPx = 0.5f * nearMaxFullPx;
     const int tileDilateRadius = (std::clamp)(
         static_cast<int>(std::ceil(nearMaxHalfPx / 4.0f)) + 1,
         1,
-        10);
+        21);
     const float maxActiveHalfR = (std::max)(0.5f * farEstR, nearMaxHalfPx);
     const float maxTapSpacing  = maxActiveHalfR * (1.0f / static_cast<float>((std::max)(targetRings, 1))) * 1.18f;
     const uint32_t maxMipNeeded = (maxTapSpacing > 1.02f)
