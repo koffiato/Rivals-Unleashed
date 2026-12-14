@@ -223,6 +223,32 @@ const char* FormatTonemapperValue(TonemapperMode mode) {
     }
 }
 
+bool TryParseAmbientOcclusion(std::string_view raw, AmbientOcclusionMode& outMode) {
+    const std::string tok = NormalizeToken(raw);
+    if (tok == "default" || tok == "stock" || tok == "vanilla" || tok == "off" || tok == "hbao" || tok == "0") {
+        outMode = AmbientOcclusionMode::Default;
+        return true;
+    }
+    if (tok == "hbaofull" || tok == "full" || tok == "fullhbao" || tok == "1") {
+        outMode = AmbientOcclusionMode::HbaoFull;
+        return true;
+    }
+    if (tok == "vbao" || tok == "gtao" || tok == "gtaovb" || tok == "xegtaovb" || tok == "2") {
+        outMode = AmbientOcclusionMode::Vbao;
+        return true;
+    }
+    return false;
+}
+
+const char* FormatAmbientOcclusionValue(AmbientOcclusionMode mode) noexcept {
+    switch (mode) {
+    case AmbientOcclusionMode::HbaoFull: return "HbaoFull";
+    case AmbientOcclusionMode::Vbao:     return "VBAO";
+    case AmbientOcclusionMode::Default:
+    default:                             return "Default";
+    }
+}
+
 int ParseMasterVolume(std::string_view raw, int fallback) {
     std::string v = Unquote(raw);
     if (!v.empty() && v.back() == '%') {
@@ -416,6 +442,11 @@ Config SanitizeConfig(Config cfg) noexcept {
     const int tm = static_cast<int>(cfg.tonemapper);
     if (tm < static_cast<int>(TonemapperMode::Default) || tm > static_cast<int>(TonemapperMode::GT7)) {
         cfg.tonemapper = TonemapperMode::Default;
+    }
+
+    const int ao = static_cast<int>(cfg.ambientOcclusion);
+    if (ao < static_cast<int>(AmbientOcclusionMode::Default) || ao > static_cast<int>(AmbientOcclusionMode::Vbao)) {
+        cfg.ambientOcclusion = AmbientOcclusionMode::Default;
     }
 
     cfg.resolutionScale = std::clamp(cfg.resolutionScale, 50, 150);
@@ -630,6 +661,7 @@ bool Config::Load(const std::filesystem::path& iniPath) {
     std::string section;
     std::string line;
     bool firstLine = true;
+    bool hasAmbientOcclusionKey = false;
 
     while (std::getline(file, line)) {
         if (firstLine) {
@@ -686,8 +718,19 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 loaded.resolutionScale = ParseResolutionScale(val, loaded.resolutionScale);
                 continue;
             }
+            if (key == "ambientocclusion") {
+                AmbientOcclusionMode parsedAo = loaded.ambientOcclusion;
+                if (TryParseAmbientOcclusion(val, parsedAo)) {
+                    loaded.ambientOcclusion = parsedAo;
+                    hasAmbientOcclusionKey = true;
+                }
+                continue;
+            }
             if (key == "hbaofull") {
-                loaded.hbaoFull = ParseBool(val, loaded.hbaoFull);
+                if (!hasAmbientOcclusionKey) {
+                    const bool legacyFull = ParseBool(val, loaded.ambientOcclusion == AmbientOcclusionMode::HbaoFull);
+                    loaded.ambientOcclusion = legacyFull ? AmbientOcclusionMode::HbaoFull : AmbientOcclusionMode::Default;
+                }
                 continue;
             }
             if (key == "tonemapper") {
@@ -895,9 +938,10 @@ bool Config::Save() {
     const std::string valNvidiaReflex    = FormatReflexModeValue(snap.nvidiaReflex);
     const std::string valWindowMode      = FormatWindowModeValue(snap.windowMode);
     const std::string valAntiAliasing    = FormatAntiAliasingValue(snap.antiAliasing);
-    const std::string valResolutionScale = std::to_string(snap.resolutionScale);
-    const std::string valHbaoFull        = FormatBoolValue(snap.hbaoFull);
-    const std::string valTonemapper      = FormatTonemapperValue(snap.tonemapper);
+    const std::string valResolutionScale  = std::to_string(snap.resolutionScale);
+    const std::string valAmbientOcclusion = FormatAmbientOcclusionValue(snap.ambientOcclusion);
+    const std::string valLegacyHbaoFull   = FormatBoolValue(snap.ambientOcclusion == AmbientOcclusionMode::HbaoFull);
+    const std::string valTonemapper       = FormatTonemapperValue(snap.tonemapper);
     const std::string valMasterVolume    = std::to_string(snap.masterVolume);
     const std::string valSpeakers        = FormatAudioSpeakersValue(snap.speakers);
     const std::string valImpulseTriggers         = FormatBoolValue(snap.enableImpulseTriggers);
@@ -976,9 +1020,9 @@ bool Config::Save() {
     bool updatedNvidiaReflex    = false;
     bool updatedWindowMode      = false;
     bool updatedAntiAliasing    = false;
-    bool updatedResolutionScale = false;
-    bool updatedHbaoFull        = false;
-    bool updatedTonemapper      = false;
+    bool updatedResolutionScale  = false;
+    bool updatedAmbientOcclusion = false;
+    bool updatedTonemapper       = false;
     bool updatedMasterVolume    = false;
     bool updatedSpeakers        = false;
     bool updatedImpulseTriggers          = false;
@@ -1031,9 +1075,11 @@ bool Config::Save() {
                 } else if (isDisplayGraphicsOrFramerate && key == "resolutionscale") {
                     line = ReplaceKeyLineValue(line, "ResolutionScale", valResolutionScale);
                     updatedResolutionScale = true;
+                } else if (isDisplayGraphicsOrFramerate && key == "ambientocclusion") {
+                    line = ReplaceKeyLineValue(line, "AmbientOcclusion", valAmbientOcclusion);
+                    updatedAmbientOcclusion = true;
                 } else if (isDisplayGraphicsOrFramerate && key == "hbaofull") {
-                    line = ReplaceKeyLineValue(line, "HbaoFull", valHbaoFull);
-                    updatedHbaoFull = true;
+                    line = ReplaceKeyLineValue(line, "HbaoFull", valLegacyHbaoFull);
                 } else if (isDisplayGraphicsOrFramerate && key == "tonemapper") {
                     line = ReplaceKeyLineValue(line, "Tonemapper", valTonemapper);
                     updatedTonemapper = true;
@@ -1153,11 +1199,11 @@ bool Config::Save() {
             insertUnderSection("DisplayAndInput", "displayandinput", "ResolutionScale = " + valResolutionScale);
         }
     }
-    if (!updatedHbaoFull) {
+    if (!updatedAmbientOcclusion) {
         if (hasGraphicsSection) {
-            insertUnderSection("Graphics", "graphics", "HbaoFull = " + valHbaoFull);
+            insertUnderSection("Graphics", "graphics", "AmbientOcclusion = " + valAmbientOcclusion);
         } else {
-            insertUnderSection("DisplayAndInput", "displayandinput", "HbaoFull = " + valHbaoFull);
+            insertUnderSection("DisplayAndInput", "displayandinput", "AmbientOcclusion = " + valAmbientOcclusion);
         }
     }
     if (!updatedTonemapper) {

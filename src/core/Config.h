@@ -39,6 +39,12 @@ enum class TonemapperMode : int {
     GT7 = 2,     // Gran Turismo 7 (Rec.2020 GTToneMappingCurveV2)
 };
 
+enum class AmbientOcclusionMode : int {
+    Default = 0,  // Use in-game stock Ambient Occlusion tier (Off / SSAO / HBAO)
+    HbaoFull = 1, // Full-resolution Frostbite HBAO (HbaoHalfResEnable = 0)
+    Vbao = 2,     // Cosine-Weighted Visibility Bitmask AO + Jimenez multi-bounce
+};
+
 struct Config {
     int maxFps = -1;             // -1 = display refresh rate, 0 = unlimited, >=30 = custom FPS cap
     int vsync = -1;              // -1 = game default, 0 = force off, 1 = force on
@@ -50,7 +56,7 @@ struct Config {
     bool useFlipModel = true;
     AntiAliasingMode antiAliasing = AntiAliasingMode::SMAA;
     int resolutionScale = 100;
-    bool hbaoFull = false;
+    AmbientOcclusionMode ambientOcclusion = AmbientOcclusionMode::Default;
     TonemapperMode tonemapper = TonemapperMode::Default;
     bool enableImpulseTriggers = true;
     bool muteControllerRumbleOnKeyboard = true;

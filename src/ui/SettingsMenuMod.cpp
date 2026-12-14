@@ -11,6 +11,7 @@
 #include "core/SehMemory.h"
 #include "display/DisplayAndInputFix.h"
 #include "display/Tonemapper.h"
+#include "display/Vbao.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
 #include "gameplay/DiscordRichPresence.h"
@@ -798,7 +799,7 @@ struct StagedDisplayState {
     int resolutionScale = 100;
     AntiAliasingMode antiAliasing = AntiAliasingMode::SMAA;
     int aaIndex = 2;
-    bool hbaoFull = false;
+    AmbientOcclusionMode ambientOcclusion = AmbientOcclusionMode::Default;
     TonemapperMode tonemapper = TonemapperMode::Default;
 };
 
@@ -1477,6 +1478,7 @@ void ApplyGraphicsPreset(int presetIdx) noexcept {
     std::array<void*, kMaxTrackedRenderBoolEntities> boolEntities{};
     AcquireSRWLockExclusive(&g_uiLock);
     g_stagedDisplay.antiAliasing = targetAa;
+    g_stagedDisplay.ambientOcclusion = AmbientOcclusionMode::Default;
     for (size_t i = 0; i < g_aaChoiceCount; ++i) {
         if (g_aaChoices[i].mode == targetAa) {
             g_stagedDisplay.aaIndex = static_cast<int>(i);
@@ -1605,11 +1607,12 @@ void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApp
     cfg.nvidiaReflex = state.nvidiaReflex;
     cfg.resolutionScale = ClampResolutionScaleStep(state.resolutionScale);
     cfg.antiAliasing = state.antiAliasing;
-    cfg.hbaoFull = state.hbaoFull;
+    cfg.ambientOcclusion = state.ambientOcclusion;
     cfg.tonemapper = state.tonemapper;
     Config::Update(cfg);
 
     display::SetTonemapperMode(cfg.tonemapper);
+    display::SetVbaoEnabled(cfg.ambientOcclusion == AmbientOcclusionMode::Vbao);
 
     SetRenderProfileBoolSeh("FullscreenEnabled", state.windowMode == WindowMode::Fullscreen);
     SetRenderProfileBoolSeh("VSyncEnabled", state.vsyncOn);
@@ -1937,29 +1940,33 @@ void __fastcall Hooked_LocMgrGetStringVt17(void* self, const char* sid, char* ou
 bool __fastcall Hooked_ProfileOptionsSaveSettings(void* mgr) {
     ru::hooks::ScopedActiveCall activeCall(g_activeHookCalls);
     const int32_t curAo = GetProfileEnumIndexSeh(1, "AmbientOcclusion", -1);
-    const bool wasHbaoFull = (curAo == 3);
-    if (wasHbaoFull) {
+    const bool isExtendedAo = (curAo == 3 || curAo == 4);
+    if (isExtendedAo) {
+        const AmbientOcclusionMode targetAo =
+            (curAo == 4) ? AmbientOcclusionMode::Vbao : AmbientOcclusionMode::HbaoFull;
         Config cfg = Config::Get();
-        if (!cfg.hbaoFull) {
-            cfg.hbaoFull = true;
+        if (cfg.ambientOcclusion != targetAo) {
+            cfg.ambientOcclusion = targetAo;
             Config::Update(cfg);
         }
+        display::SetVbaoEnabled(targetAo == AmbientOcclusionMode::Vbao);
         // Clamp to stock-valid HBAO (2) while Frostbite synchronously serializes
         // PROFILEOPTIONS_profile so disabling the mod never crashes stock NFS14.exe.
         SetProfileEnumIndexSeh(1, "AmbientOcclusion", 2);
     } else if (curAo == 0 || curAo == 1 ||
                (curAo == 2 && g_aoPromotedToProfile.load(std::memory_order_acquire))) {
         Config cfg = Config::Get();
-        if (cfg.hbaoFull) {
-            cfg.hbaoFull = false;
+        if (cfg.ambientOcclusion != AmbientOcclusionMode::Default) {
+            cfg.ambientOcclusion = AmbientOcclusionMode::Default;
             Config::Update(cfg);
+            display::SetVbaoEnabled(false);
         }
     }
 
     const bool ok = g_saveSettingsHook->call<bool>(mgr);
 
-    if (wasHbaoFull) {
-        SetProfileEnumIndexSeh(1, "AmbientOcclusion", 3);
+    if (isExtendedAo) {
+        SetProfileEnumIndexSeh(1, "AmbientOcclusion", curAo);
     }
     (void)Config::Save();
     return ok;
@@ -2133,7 +2140,7 @@ void __fastcall Hooked_ProfileOptionEnumSyncOutput(void* self) {
             SafeReadI32(optPtr + 0x20, cat) &&
             SafeReadCStr(optPtr + 0x18, uid) && uid) {
             if (cat == 1 && std::strcmp(uid, "AmbientOcclusion") == 0) {
-                PatchAmbientOcclusionFourthTier(reinterpret_cast<void*>(optPtr));
+                PatchAmbientOcclusionTiers(reinterpret_cast<void*>(optPtr));
             }
             const ProfileOptionDataEnumItem* items = nullptr;
             const size_t count = ReadFbArraySpan<ProfileOptionDataEnumItem>(optPtr + 0x28, items);
@@ -2487,10 +2494,13 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             RefreshAllDisplayCustomWidgets();
         } else if (evId == kEvent_Apply) {
             const int32_t curAo = GetProfileEnumIndexSeh(1, "AmbientOcclusion", 2);
-            const bool wantHbaoFull = (curAo == 3);
+            const AmbientOcclusionMode wantAo =
+                (curAo == 4) ? AmbientOcclusionMode::Vbao
+              : (curAo == 3) ? AmbientOcclusionMode::HbaoFull
+                             : AmbientOcclusionMode::Default;
             StagedDisplayState toApply{};
             AcquireSRWLockExclusive(&g_uiLock);
-            g_stagedDisplay.hbaoFull = wantHbaoFull;
+            g_stagedDisplay.ambientOcclusion = wantAo;
             toApply = g_stagedDisplay;
             ReleaseSRWLockExclusive(&g_uiLock);
 
@@ -2517,7 +2527,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             g_stagedDisplay.antiLag2 = shipped.antiLag2;
             g_stagedDisplay.nvidiaReflex = shipped.nvidiaReflex;
             g_stagedDisplay.resolutionScale = defaultScale;
-            g_stagedDisplay.hbaoFull = shipped.hbaoFull;
+            g_stagedDisplay.ambientOcclusion = shipped.ambientOcclusion;
             g_stagedDisplay.tonemapper = shipped.tonemapper;
             RebuildDisplayChoiceTablesLocked(shipped.maxFps, shipped.antiAliasing, refreshHz);
             ReleaseSRWLockExclusive(&g_uiLock);
@@ -2914,7 +2924,7 @@ void SyncStagedStateFromLiveConfig() noexcept {
     g_stagedDisplay.antiLag2 = cfg.antiLag2;
     g_stagedDisplay.nvidiaReflex = cfg.nvidiaReflex;
     g_stagedDisplay.resolutionScale = clampedScale;
-    g_stagedDisplay.hbaoFull = cfg.hbaoFull;
+    g_stagedDisplay.ambientOcclusion = cfg.ambientOcclusion;
     g_stagedDisplay.tonemapper = cfg.tonemapper;
     RebuildDisplayChoiceTablesLocked(cfg.maxFps, cfg.antiAliasing, refreshHz);
     g_snapshotDisplay = g_stagedDisplay;
@@ -2940,19 +2950,26 @@ void SyncAmbientOcclusionProfileFromConfig() noexcept {
         return;
     }
     Config cfg = Config::Get();
-    if (curAo == 3) {
-        // Legacy PROFILEOPTIONS_profile already saved index 3: adopt into INI config.
-        if (!cfg.hbaoFull) {
-            cfg.hbaoFull = true;
+    if (curAo == 3 || curAo == 4) {
+        // Legacy/in-memory PROFILEOPTIONS_profile already holds extended index 3/4: adopt into INI config.
+        const AmbientOcclusionMode adopted =
+            (curAo == 4) ? AmbientOcclusionMode::Vbao : AmbientOcclusionMode::HbaoFull;
+        if (cfg.ambientOcclusion != adopted) {
+            cfg.ambientOcclusion = adopted;
             Config::Update(cfg);
         }
-    } else if (curAo == 2 && cfg.hbaoFull) {
-        // Promote stock-safe saved HBAO (2) back to HBAO Full (3) in memory.
-        SetProfileEnumIndexSeh(1, "AmbientOcclusion", 3);
-    } else if ((curAo == 0 || curAo == 1) && cfg.hbaoFull) {
-        // User lowered AO to Off/SSAO in stock; respect it and clear stale HbaoFull flag.
-        cfg.hbaoFull = false;
+        display::SetVbaoEnabled(adopted == AmbientOcclusionMode::Vbao);
+    } else if (curAo == 2 && cfg.ambientOcclusion != AmbientOcclusionMode::Default) {
+        // Promote stock-safe saved HBAO (2) back to HBAO Full (3) or VBAO (4) in memory.
+        const int32_t targetIdx = (cfg.ambientOcclusion == AmbientOcclusionMode::Vbao) ? 4 : 3;
+        SetProfileEnumIndexSeh(1, "AmbientOcclusion", targetIdx);
+        display::SetVbaoEnabled(cfg.ambientOcclusion == AmbientOcclusionMode::Vbao);
+    } else if ((curAo == 0 || curAo == 1) && cfg.ambientOcclusion != AmbientOcclusionMode::Default) {
+        // User lowered AO to Off/SSAO in stock; respect it and clear stale extended AO override.
+        cfg.ambientOcclusion = AmbientOcclusionMode::Default;
         Config::Update(cfg);
+        display::SetVbaoEnabled(false);
+        engine::RequestImmediateSettingsSync();
     }
 }
 

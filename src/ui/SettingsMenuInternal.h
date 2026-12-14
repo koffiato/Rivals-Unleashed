@@ -229,7 +229,7 @@ bool ResolveCustomStringOrFallbackSeh(const char*& ioSid, char* outBuf, uint32_t
 void LocalizeSidToBuffer(const char* sid, char* outBuf, uint32_t bufSize) noexcept;
 
 // SettingsMenuBlueprints.cpp
-void PatchAmbientOcclusionFourthTier(void* aoOptionEnumAsset) noexcept;
+void PatchAmbientOcclusionTiers(void* aoOptionEnumAsset) noexcept;
 void OnPreInstantiateBlueprint(void* dataBusPtr, const char* rawAssetName);
 
 // SettingsMenuMod.cpp

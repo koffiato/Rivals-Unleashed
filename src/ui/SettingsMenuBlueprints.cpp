@@ -215,27 +215,29 @@ void PatchRenderEnumItemsDefaultUltra(void* profileOptionEnumAsset) noexcept {
 
 } // namespace
 
-void PatchAmbientOcclusionFourthTier(void* aoOptionEnumAsset) noexcept {
+void PatchAmbientOcclusionTiers(void* aoOptionEnumAsset) noexcept {
     if (!aoOptionEnumAsset) {
         return;
     }
     const auto optAddr = reinterpret_cast<uintptr_t>(aoOptionEnumAsset);
     const ProfileOptionDataEnumItem* oldItems = nullptr;
     const size_t count = ReadFbArraySpan<ProfileOptionDataEnumItem>(optAddr + 0x28, oldItems);
-    if (count == 4) {
+    if (count >= 5) {
         SyncAmbientOcclusionProfileFromConfig();
         return;
     }
-    if (count != 3 || !oldItems) {
+    if ((count != 3 && count != 4) || !oldItems) {
         return;
     }
-    ProfileOptionDataEnumItem items[4]{};
+    ProfileOptionDataEnumItem items[5]{};
     items[0] = oldItems[0]; // Off
     items[1] = oldItems[1]; // SSAO
     items[2] = oldItems[2]; // HBAO (Default = true)
     items[3].displayName = "ID_RU_HBAO_FULL";
     items[3].isDefault = false;
-    if (auto* newArr = AllocFbArray(items, 4)) {
+    items[4].displayName = "ID_RU_VBAO";
+    items[4].isDefault = false;
+    if (auto* newArr = AllocFbArray(items, 5)) {
         WriteFieldSafe<ProfileOptionDataEnumItem*>(optAddr + 0x28, newArr);
         SyncAmbientOcclusionProfileFromConfig();
     }
@@ -1449,7 +1451,7 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
         }
     }
 
-    // Resolve & patch hidden Frostbite ProfileOptionDataEnum assets + AmbientOcclusion 4th tier
+    // Resolve & patch hidden Frostbite ProfileOptionDataEnum assets + AmbientOcclusion extended tiers
     void* texQualityOpt   = FindRenderProfileOptionDataSeh("TextureQuality");
     void* meshQualityOpt  = FindRenderProfileOptionDataSeh("MeshQuality");
     void* terrainQualOpt  = FindRenderProfileOptionDataSeh("TerrainQuality");
@@ -1458,7 +1460,7 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
 
     PatchRenderEnumItemsDefaultUltra(meshQualityOpt);
     PatchRenderEnumItemsDefaultUltra(undergrowthOpt);
-    PatchAmbientOcclusionFourthTier(ambientOccOpt);
+    PatchAmbientOcclusionTiers(ambientOccOpt);
 
     // Build custom row widgets & interface DataContainers
     void* windowModeIface = CreateSelectorListInterfaceData(

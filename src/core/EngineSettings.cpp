@@ -5,6 +5,7 @@
 #include "display/AntiLag2.h"
 #include "display/NvidiaReflex.h"
 #include "display/ResampleFix.h"
+#include "display/Vbao.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -356,7 +357,7 @@ std::atomic<bool> g_pendingResampleRestore{false};
 bool g_savedResampleValid   = false;
 uint8_t g_savedResampleEnable = 0u;
 int32_t g_savedResampleMode   = 2;
-bool g_prevHbaoFullApplied    = false;
+bool g_prevAoOverrideApplied  = false;
 SRWLOCK g_refreshRateCacheLock = SRWLOCK_INIT;
 HMONITOR g_cachedRefreshMonitor = nullptr;
 double g_cachedRefreshRateHz    = 0.0;
@@ -1964,31 +1965,50 @@ void ApplySettingsToContainer(
     }
 
     if (typeInfo == g_settingsMeta.ciGlobalPostProcessSettings) {
+        const bool wantVbao     = (cfg.ambientOcclusion == AmbientOcclusionMode::Vbao);
+        const bool wantHbaoFull = (cfg.ambientOcclusion == AmbientOcclusionMode::HbaoFull);
+        bool vbaoActive = false;
+
         AcquireSRWLockExclusive(&g_settingsSyncLock);
         if (g_settingsMeta.offGppsDynamicAoEnable != 0 &&
             g_settingsMeta.offGppsDynamicAoMethod != 0 &&
             g_settingsMeta.offGppsHbaoHalfResEnable != 0) {
-            const uint8_t aoEnable = *reinterpret_cast<const uint8_t*>(bytes + g_settingsMeta.offGppsDynamicAoEnable);
-            const int32_t aoMethod = *reinterpret_cast<const int32_t*>(bytes + g_settingsMeta.offGppsDynamicAoMethod);
-            auto* halfResPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offGppsHbaoHalfResEnable);
-            if (cfg.hbaoFull) {
+            auto* aoEnablePtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offGppsDynamicAoEnable);
+            auto* aoMethodPtr = reinterpret_cast<int32_t*>(bytes + g_settingsMeta.offGppsDynamicAoMethod);
+            auto* halfResPtr  = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offGppsHbaoHalfResEnable);
+            if (wantVbao) {
+                // Graphics.lua only defines AmbientOcclusion tiers 0..3 (Off/SSAO/HBAO/HBAOFull);
+                // tier 4 (VBAO) is unknown to Lua, so force DynamicAOEnable=1, Method=HBAO(1), and
+                // HbaoHalfResEnable=0 (skipping Frostbite's unused half-res depth downsample) so
+                // WorldRenderer::drawView always invokes HbaoSystem::drawHbao for VBAO interception.
+                const bool changed = (*aoEnablePtr != 1u || *aoMethodPtr != 1 || *halfResPtr != 0u);
+                *aoEnablePtr = 1u;
+                *aoMethodPtr = 1;
+                *halfResPtr  = 0u;
+                if (changed) {
+                    log::Info("SettingsManager: configured GlobalPostProcessSettings for VBAO (DynamicAOEnable=1, Method=HBAO, HbaoHalfResEnable=0)");
+                }
+                g_prevAoOverrideApplied = true;
+                vbaoActive = true;
+            } else if (wantHbaoFull) {
                 // Only promote HBAO (DynamicAOEnable != 0 && DynamicAOMethod_HBAO == 1) to full-res HBAO.
-                if (aoEnable != 0u && aoMethod == 1) {
+                if (*aoEnablePtr != 0u && *aoMethodPtr == 1) {
                     if (*halfResPtr != 0u) {
                         *halfResPtr = 0u;
                         log::Info("SettingsManager: set GlobalPostProcessSettings.HbaoHalfResEnable=0 (HBAO Full)");
                     }
-                    g_prevHbaoFullApplied = true;
+                    g_prevAoOverrideApplied = true;
                 }
-            } else if (g_prevHbaoFullApplied) {
-                if (aoEnable != 0u && aoMethod == 1 && *halfResPtr != 1u) {
+            } else if (g_prevAoOverrideApplied) {
+                if (*aoEnablePtr != 0u && *aoMethodPtr == 1 && *halfResPtr != 1u) {
                     *halfResPtr = 1u;
                     log::Info("SettingsManager: restored GlobalPostProcessSettings.HbaoHalfResEnable=1 (HBAO)");
                 }
-                g_prevHbaoFullApplied = false;
+                g_prevAoOverrideApplied = false;
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
+        display::SetVbaoEnabled(vbaoActive);
         return;
     }
 
