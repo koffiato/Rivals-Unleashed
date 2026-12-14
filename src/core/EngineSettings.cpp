@@ -208,6 +208,10 @@ constexpr size_t kFallbackOffVtStreamableTexInstBufSize     = 0x74ULL;
 constexpr size_t kFallbackOffVtTextureCompressJobCount      = 0x78ULL;
 constexpr size_t kFallbackOffVtSlotReuseWaitCount           = 0xB4ULL;
 constexpr size_t kFallbackOffVtPatchSlotCount               = 0xCCULL;
+// TerrainVTexTileCache::evictUnusedTiles (0x14063D6B0) copies pending-evict slot indices
+// into an unchecked stack fixed_vector<uint16_t, 736> ([rbp-0x60..rbp+0x560), 0x5C0 bytes)
+// directly ahead of its eastl::fixed_rbtree header at [rbp+0x560]; >736 overflows the stack.
+constexpr uint32_t kSafeVtPatchSlotCount                    = 736u;       // stock 368
 
 constexpr size_t kFallbackOffTsActiveFreeDataLoadJobCount   = 0x14ULL;
 constexpr size_t kFallbackOffTsHeightfieldAtlasXFactor      = 0x24ULL;
@@ -843,7 +847,7 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
     args.emplace_back("-VisualTerrain.SlotReuseWaitCount");
     args.emplace_back(std::to_string(waitFrames));
     args.emplace_back("-VisualTerrain.PatchSlotCount");
-    args.emplace_back("768");
+    args.emplace_back(std::to_string(kSafeVtPatchSlotCount));
 
     args.emplace_back("-TerrainStreaming.ActiveFreeStreamingDataLoadJobCount");
     args.emplace_back("8");
@@ -1474,7 +1478,17 @@ void ClampVisualTerrainSettingsLocked(uint8_t* bytes, uint32_t waitFrames, const
     clampMinU32(g_settingsMeta.offVtTextureRenderJobsPerFrameMax, 8u);
     clampMinU32(g_settingsMeta.offVtTextureCompressJobCount, 8u);
     clampMinU32(g_settingsMeta.offVtSlotReuseWaitCount, waitFrames);
-    clampMinU32(g_settingsMeta.offVtPatchSlotCount, 768u);
+
+    // Strictly enforce kSafeVtPatchSlotCount (736): TerrainVTexTileCache::evictUnusedTiles
+    // (0x14063D6B0) has an unchecked stack fixed_vector<uint16_t, 736> ([rbp-0x60..rbp+0x560))
+    // immediately followed by its fixed_rbtree header at [rbp+0x560].
+    if (g_settingsMeta.offVtPatchSlotCount != 0) {
+        auto* patchSlotsPtr = reinterpret_cast<uint32_t*>(bytes + g_settingsMeta.offVtPatchSlotCount);
+        if (*patchSlotsPtr != kSafeVtPatchSlotCount) {
+            *patchSlotsPtr = kSafeVtPatchSlotCount;
+            changed = true;
+        }
+    }
 
     // CRITICAL: TextureClodFrameCount is packed into a 4-bit nibble (bits 12..15 of uint16_t [node+2]
     // via `shl cx, 0xC` @ 0x140641A06) — strictly enforce 15u (<= 15) so it never truncates!
