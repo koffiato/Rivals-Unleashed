@@ -44,6 +44,31 @@ constexpr uintptr_t kAddrTsmUnregSkip        = 0x1405B0AC2ULL;
 constexpr uintptr_t kAddrMutexLock           = 0x140162FC0ULL;
 constexpr uintptr_t kAddrMutexUnlock         = 0x140164890ULL;
 
+// Verified NFS14.exe v1.4.0.0 x64 MeshStreamingManager addresses:
+// - MeshStreamingManager::registerCompartmentMeshes : 0x1405D6CD0..0x1405D7081
+//   - m_meshSlots (+0x50/+0x58/+0x60, 2,048 x 0x150B) push     : 0x1405D6DDD (35B clear to 0x1405D6E00)
+//   - Skip-mesh loop tail                                       : 0x1405D7037
+//   - m_pendingStreamIn (+0xC4208/+0xC4210/+0xC4218) push #1    : 0x1405D6E3E (26B clear to 0x1405D6E58)
+// - MeshStreamingManager::sub_1405D6B60 body chunk  : 0x1405D6BB1..0x1405D6CAE
+//   - m_pendingStreamIn (+0xC4208/+0xC4210/+0xC4218) push #2    : 0x1405D6C69 (27B clear to 0x1405D6C84)
+constexpr uintptr_t kAddrMsmRegisterBegin    = 0x1405D6CD0ULL;
+constexpr uintptr_t kAddrMsmRegisterEnd      = 0x1405D7081ULL;
+constexpr uintptr_t kAddrMsmSlotPushSite     = 0x1405D6DDDULL;
+constexpr uintptr_t kAddrMsmSlotPushSkip     = 0x1405D7037ULL;
+constexpr uintptr_t kAddrMsmPendingPush1Site = 0x1405D6E3EULL;
+constexpr uintptr_t kAddrMsmPendingPush1Skip = 0x1405D6E58ULL;
+
+constexpr uintptr_t kAddrMsmSubBodyBegin     = 0x1405D6BB1ULL;
+constexpr uintptr_t kAddrMsmSubBodyEnd       = 0x1405D6CAEULL;
+constexpr uintptr_t kAddrMsmPendingPush2Site = 0x1405D6C69ULL;
+constexpr uintptr_t kAddrMsmPendingPush2Skip = 0x1405D6C84ULL;
+
+constexpr size_t   kOffMsmSlotsEnd           = 0x58ULL;
+constexpr size_t   kOffMsmSlotsCap           = 0x60ULL;
+constexpr size_t   kMsmSlotStride            = 0x150ULL;
+constexpr size_t   kOffMsmPendingEnd         = 0xC4210ULL;
+constexpr size_t   kOffMsmPendingCap         = 0xC4218ULL;
+
 constexpr size_t   kOffTsmMutex              = 0x10ULL;
 constexpr size_t   kOffTsmSlotStride         = 0x40ULL;
 constexpr size_t   kOffTsmHighWater          = 0x80040ULL; // streamed [0, highWater)
@@ -62,11 +87,16 @@ ru::NoDestruct<SafetyHookMid>    g_tsmAllocHook{};
 ru::NoDestruct<SafetyHookMid>    g_tsmPendingPushHook{};
 ru::NoDestruct<SafetyHookMid>    g_tsmUnregHandleHook{};
 ru::NoDestruct<SafetyHookInline> g_tsmUnregisterHook{};
+ru::NoDestruct<SafetyHookMid>    g_msmSlotPushHook{};
+ru::NoDestruct<SafetyHookMid>    g_msmPendingPush1Hook{};
+ru::NoDestruct<SafetyHookMid>    g_msmPendingPush2Hook{};
 
 std::atomic<uint32_t> g_activePoolCalls{0u};
 std::atomic<uint32_t> g_tsmCollisionSkipCount{0u};
 std::atomic<uint32_t> g_tsmPendingSkipCount{0u};
 std::atomic<uint32_t> g_tsmInvalidHandleCount{0u};
+std::atomic<uint32_t> g_msmSlotSkipCount{0u};
+std::atomic<uint32_t> g_msmPendingSkipCount{0u};
 
 // Caller MUST hold [tsm + kOffTsmMutex].
 // Slot index i lives at (tsm + (i + 1) * 0x40); *slot == 0 marks a fully retired free slot.
@@ -213,6 +243,63 @@ void __fastcall hkTsmUnregisterCompartmentTextures(void* self, void* arg2, void*
     reinterpret_cast<FnMutexOp>(kAddrMutexUnlock)(mutex);
 }
 
+void OnMsmSlotPush(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    const uintptr_t msm = ctx.rsi;
+    if (!msm) {
+        return;
+    }
+
+    uintptr_t mpEnd = 0;
+    uintptr_t mpCap = 0;
+    if (!ru::seh::SafeReadPtr(msm + kOffMsmSlotsEnd, mpEnd) ||
+        !ru::seh::SafeReadPtr(msm + kOffMsmSlotsCap, mpCap)) {
+        return;
+    }
+    if (mpEnd + kMsmSlotStride <= mpCap) {
+        return;
+    }
+
+    const uint32_t n = g_msmSlotSkipCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (n <= 4u) {
+        log::Warn("StreamingPoolFix: MeshStreamingManager m_meshSlots (2048) full; skipping mesh registration (#%u).", n);
+    }
+    ctx.rip = kAddrMsmSlotPushSkip;
+}
+
+void GuardMsmPendingStreamInPush(SafetyHookContext& ctx, uintptr_t skipTarget, const char* siteName) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    const uintptr_t msm = ctx.rsi;
+    if (!msm) {
+        return;
+    }
+
+    uintptr_t mpEnd = 0;
+    uintptr_t mpCap = 0;
+    if (!ru::seh::SafeReadPtr(msm + kOffMsmPendingEnd, mpEnd) ||
+        !ru::seh::SafeReadPtr(msm + kOffMsmPendingCap, mpCap)) {
+        return;
+    }
+    if (mpEnd + sizeof(uint16_t) <= mpCap) {
+        return;
+    }
+
+    const uint32_t n = g_msmPendingSkipCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (n <= 4u) {
+        log::Warn("StreamingPoolFix: MeshStreamingManager m_pendingStreamIn (2048) full at %s; skipping enqueue (#%u).",
+                  siteName, n);
+    }
+    ctx.rip = skipTarget;
+}
+
+void OnMsmPendingPush1(SafetyHookContext& ctx) {
+    GuardMsmPendingStreamInPush(ctx, kAddrMsmPendingPush1Skip, "registerCompartmentMeshes");
+}
+
+void OnMsmPendingPush2(SafetyHookContext& ctx) {
+    GuardMsmPendingStreamInPush(ctx, kAddrMsmPendingPush2Skip, "sub_1405D6B60");
+}
+
 } // namespace
 
 void InstallStreamingPoolFixes() {
@@ -237,8 +324,19 @@ void InstallStreamingPoolFixes() {
         0x4C, 0x89, 0x44, 0x24, 0x18, 0x55, 0x56, 0x57,
         0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
     };
+    static constexpr uint8_t kSigMsmSlotPush[12] = {
+        0x48, 0x81, 0x46, 0x58, 0x50, 0x01, 0x00, 0x00,
+        0x48, 0x8B, 0x7E, 0x58,
+    };
+    static constexpr uint8_t kSigMsmPendingPush[18] = {
+        0x48, 0x8B, 0x8E, 0x10, 0x42, 0x0C, 0x00,
+        0x48, 0x8D, 0x41, 0x02,
+        0x48, 0x89, 0x86, 0x10, 0x42, 0x0C, 0x00,
+    };
 
-    if (!ru::hooks::VerifyFunctionPdata(kAddrTsmRegisterBegin, kAddrTsmRegisterEnd, "TSM::registerCompartmentTextures", true)) {
+    if (!ru::hooks::VerifyFunctionPdata(kAddrTsmRegisterBegin, kAddrTsmRegisterEnd, "TSM::registerCompartmentTextures", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrMsmRegisterBegin, kAddrMsmRegisterEnd, "MSM::registerCompartmentMeshes", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrMsmSubBodyBegin, kAddrMsmSubBodyEnd, "MSM::sub_1405D6B60", true)) {
         return;
     }
 
@@ -249,11 +347,14 @@ void InstallStreamingPoolFixes() {
         tx.AddMidVerified(g_tsmAllocHook, kAddrTsmAllocSlotSite, kSigTsmAlloc, sizeof(kSigTsmAlloc), &OnTsmAllocSlot, "TSM::registerSlotBound") &&
         tx.AddMidVerified(g_tsmPendingPushHook, kAddrTsmPendingPushSite, kSigTsmPendingPush, sizeof(kSigTsmPendingPush), &OnTsmPendingPush, "TSM::registerPendingBound") &&
         tx.AddMidVerified(g_tsmUnregHandleHook, kAddrTsmUnregHandleSite, kSigTsmUnregHandle, sizeof(kSigTsmUnregHandle), &OnTsmUnregisterHandle, "TSM::unregisterHandleGuard") &&
-        tx.AddInlineVerified(g_tsmUnregisterHook, kAddrTsmUnregisterBegin, kAddrTsmUnregisterEnd, kSigTsmUnregister, sizeof(kSigTsmUnregister), reinterpret_cast<void*>(&hkTsmUnregisterCompartmentTextures), "TSM::unregisterCompact", true);
+        tx.AddInlineVerified(g_tsmUnregisterHook, kAddrTsmUnregisterBegin, kAddrTsmUnregisterEnd, kSigTsmUnregister, sizeof(kSigTsmUnregister), reinterpret_cast<void*>(&hkTsmUnregisterCompartmentTextures), "TSM::unregisterCompact", true) &&
+        tx.AddMidVerified(g_msmSlotPushHook, kAddrMsmSlotPushSite, kSigMsmSlotPush, sizeof(kSigMsmSlotPush), &OnMsmSlotPush, "MSM::meshSlotsBound") &&
+        tx.AddMidVerified(g_msmPendingPush1Hook, kAddrMsmPendingPush1Site, kSigMsmPendingPush, sizeof(kSigMsmPendingPush), &OnMsmPendingPush1, "MSM::pendingStreamInBound1") &&
+        tx.AddMidVerified(g_msmPendingPush2Hook, kAddrMsmPendingPush2Site, kSigMsmPendingPush, sizeof(kSigMsmPendingPush), &OnMsmPendingPush2, "MSM::pendingStreamInBound2");
 
     if (ok) {
         tx.Commit();
-        log::Info("StreamingPoolFix: armed (TextureStreamingManager 8192-slot guard, 0xFFFF check, watermark compaction).");
+        log::Info("StreamingPoolFix: armed (TSM 8192-slot guard/compaction + MSM 2048-slot/pendingStreamIn guards).");
     } else {
         tx.Rollback();
         log::Warn("StreamingPoolFix: verification or hook install failed; rolled back.");
@@ -261,6 +362,15 @@ void InstallStreamingPoolFixes() {
 }
 
 void ShutdownStreamingPoolFixes() {
+    if (*g_msmPendingPush2Hook) {
+        g_msmPendingPush2Hook->disable();
+    }
+    if (*g_msmPendingPush1Hook) {
+        g_msmPendingPush1Hook->disable();
+    }
+    if (*g_msmSlotPushHook) {
+        g_msmSlotPushHook->disable();
+    }
     if (*g_tsmUnregisterHook) {
         g_tsmUnregisterHook->disable();
     }
@@ -275,6 +385,9 @@ void ShutdownStreamingPoolFixes() {
     }
 
     if (ru::hooks::DrainActiveCalls(g_activePoolCalls, 200)) {
+        g_msmPendingPush2Hook->reset();
+        g_msmPendingPush1Hook->reset();
+        g_msmSlotPushHook->reset();
         g_tsmUnregisterHook->reset();
         g_tsmUnregHandleHook->reset();
         g_tsmPendingPushHook->reset();
