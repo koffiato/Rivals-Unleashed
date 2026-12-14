@@ -233,16 +233,22 @@ float ComputeSignedRadiusPx(float rawZ)
     return clamp(r, -gMaxRadiusPx, gMaxRadiusPx);
 }
 
-// Gentle HDR firefly clamp (keeps bright headlights/taillights/glints blazing while blocking Inf)
+// Gentle HDR firefly & NaN clamp (keeps bright headlights/taillights/glints blazing while blocking Inf/NaN)
 float3 SanitizeHdr(float3 c)
 {
-    c = clamp(c, 0.0, 65504.0);
+    c = isfinite(c) ? clamp(c, 0.0, 65504.0) : float3(0.0, 0.0, 0.0);
     float peak = max(c.r, max(c.g, c.b));
     if (peak > 128.0)
     {
         c *= (128.0 / peak);
     }
     return c;
+}
+
+// Per-pixel Interleaved Gradient Noise [0..1) used only to break discrete ring stepping at large Near radii
+float InterleavedGradientNoise(float2 p)
+{
+    return frac(52.9829189 * frac(dot(p, float2(0.06711056, 0.00583715))));
 }
 
 // ----------------------------------------------------------------------------
@@ -258,9 +264,9 @@ float4 PS_Copy(VSOut inp) : SV_Target0
 // ----------------------------------------------------------------------------
 struct PrefilterOut
 {
-    float4 farColorAndR  : SV_Target0; // rgb = premult-safe Far HDR, a = Far radius (half-res px)
-    float4 nearColorAndR : SV_Target1; // rgb = Near HDR, a = Near radius (half-res px)
-    float2 cocMinMax     : SV_Target2; // r = max Near radius (half px), g = max Far radius (half px)
+    float4 farColorAndR  : SV_Target0; // rgb = radius-premult Far HDR, a = Far radius (half-res px)
+    float4 nearColorAndR : SV_Target1; // rgb = coverage-premult Near HDR, a = Near coverage [0..1]
+    float2 cocMinMax     : SV_Target2; // r = coverage-premult Near radius (half px), g = Far radius (half px)
 };
 
 PrefilterOut PS_Prefilter(VSOut inp)
@@ -281,7 +287,7 @@ PrefilterOut PS_Prefilter(VSOut inp)
 
     float3 nearSum  = 0.0;
     float  nearWSum = 0.0;
-    float  nearRMax = 0.0;
+    float  nearRSum = 0.0;
 
     [unroll]
     for (int i = 0; i < 4; ++i)
@@ -294,43 +300,46 @@ PrefilterOut PS_Prefilter(VSOut inp)
         // Far field (> 0): pure energy-conserving average (NO Karis crush so specular headlights/taillights
         // keep 100% of their HDR punch and bloom into vivid 7-blade bokeh discs!)
         float farR    = max(0.0, rHalf);
-        float farMask = smoothstep(0.08, 0.65, farR);
+        float farMask = smoothstep(0.18, 0.75, farR);
         farSum  += rgb * farMask;
         farWSum += farMask;
         farRMax  = max(farRMax, farR);
 
-        // Near field (< 0): foreground bokeh
+        // Near field (< 0): coverage-premultiplied foreground bokeh (keeps sub-0.36px raindrops crisp!)
         float nearR    = max(0.0, -rHalf);
-        float nearMask = smoothstep(0.08, 0.65, nearR);
+        float nearMask = smoothstep(0.18, 0.75, nearR);
         nearSum  += rgb * nearMask;
         nearWSum += nearMask;
-        nearRMax  = max(nearRMax, nearR);
+        nearRSum += nearR * nearMask;
     }
 
     PrefilterOut o;
-    float3 farCol  = (farWSum  > 1e-5) ? (farSum  / farWSum)  : float3(0.0, 0.0, 0.0);
-    float3 nearCol = (nearWSum > 1e-5) ? (nearSum / nearWSum) : float3(0.0, 0.0, 0.0);
+    float3 farCol  = (farWSum  > 1e-5) ? (farSum  / farWSum) : float3(0.0, 0.0, 0.0);
+    float  outFarR = (farWSum  > 1e-5) ? farRMax : 0.0;
+    o.farColorAndR = float4(farCol * outFarR, outFarR);
 
-    // Store radius-premultiplied HDR (col * outR, outR) for BOTH Far and Near:
-    // Any hardware bilinear/trilinear mix with sharp/non-layer pixels (0,0,0,0) cancels them out
-    // identically upon s.rgb / s.a, preventing sharp car / bright sky bleed into either field!
-    float outFarR   = (farWSum  > 1e-5) ? farRMax  : 0.0;
-    float outNearR  = (nearWSum > 1e-5) ? nearRMax : 0.0;
-    o.farColorAndR  = float4(farCol  * outFarR,  outFarR);
-    o.nearColorAndR = float4(nearCol * outNearR, outNearR);
-    o.cocMinMax     = float2(outNearR, outFarR);
+    // Pure 2x2 linear box averages of (rgb * mask, mask) and (nearR * mask):
+    // Background texels stay (0,0,0,0), so hardware bilinear/trilinear filtering across any mip
+    // recovers exact foreground color (s.rgb / cov) AND exact foreground radius (sRCov / cov)
+    // with zero background color bleed and zero max-dilation mip block inflation!
+    float  nearCov  = nearWSum * 0.25;
+    float3 nearPrem = nearSum  * 0.25;
+    float  nearRCov = nearRSum * 0.25;
+    o.nearColorAndR = (nearCov > 1e-4) ? float4(nearPrem, nearCov) : float4(0.0, 0.0, 0.0, 0.0);
+    o.cocMinMax     = float2((nearCov > 1e-4) ? nearRCov : 0.0, outFarR);
     return o;
 }
 
 // ----------------------------------------------------------------------------
 // Pass 1B: Bleed-Free Energy-Conserving 2x2 Pyramid Downsample (Mips 1..maxMip)
-// Keeps sharp in-focus car pixels (s.a == 0) completely isolated from Far mips
+// Keeps sharp in-focus car pixels (s.a == 0) completely isolated from Far & Near mips
 // while rendering into separate scratch targets (zero same-texture RTV+SRV hazard!).
 // ----------------------------------------------------------------------------
 struct PyramidDownOut
 {
     float4 farMip  : SV_Target0;
     float4 nearMip : SV_Target1;
+    float2 cocMip  : SV_Target2;
 };
 
 PyramidDownOut PS_DownsamplePyramid(VSOut inp)
@@ -348,10 +357,8 @@ PyramidDownOut PS_DownsamplePyramid(VSOut inp)
     float  farRSum = 0.0;
     float  farWSum = 0.0;
 
-    float3 nearRgb  = 0.0;
-    float  nearRSum = 0.0;
-    float  nearRMax = 0.0;
-    float  nearWSum = 0.0;
+    float4 nearSum = 0.0;
+    float  nearRCovSum = 0.0;
 
     [unroll]
     for (int i = 0; i < 4; ++i)
@@ -366,22 +373,16 @@ PyramidDownOut PS_DownsamplePyramid(VSOut inp)
             farWSum += 1.0;
         }
 
-        float4 sn = gHalfNear.SampleLevel(gPointClamp, uv, 0);
-        if (sn.a > 0.08)
-        {
-            nearRgb  += sn.rgb;
-            nearRSum += sn.a;
-            nearWSum += 1.0;
-            nearRMax  = max(nearRMax, sn.a);
-        }
+        // Pure linear 2x2 box average on premultiplied Near (rgb*cov, cov) & (nearR*cov):
+        // preserves exact physical coverage integrals without max-dilating thin foreground edges.
+        nearSum     += gHalfNear.SampleLevel(gPointClamp, uv, 0);
+        nearRCovSum += gHalfCoc.SampleLevel(gPointClamp, uv, 0).r;
     }
 
     PyramidDownOut o;
-    o.farMip = (farWSum > 0.5) ? float4(farRgb / farWSum, farRSum / farWSum) : float4(0.0, 0.0, 0.0, 0.0);
-    // Preserve radius-weighted Near color (sn.rgb = col * sn.a) premultiplied by nearRMax so large
-    // foreground edges are never diluted by barely-near road pixels and non-near texels remain (0,0,0,0).
-    float3 nearCol = (nearRSum > 1e-5) ? (nearRgb / nearRSum) : float3(0.0, 0.0, 0.0);
-    o.nearMip = (nearWSum > 0.5) ? float4(nearCol * nearRMax, nearRMax) : float4(0.0, 0.0, 0.0, 0.0);
+    o.farMip  = (farWSum > 0.5) ? float4(farRgb / farWSum, farRSum / farWSum) : float4(0.0, 0.0, 0.0, 0.0);
+    o.nearMip = nearSum * 0.25;
+    o.cocMip  = float2(nearRCovSum * 0.25, (farWSum > 0.5) ? (farRSum / farWSum) : 0.0);
     return o;
 }
 )HLSL" R"HLSL(
@@ -395,15 +396,22 @@ float PS_TileReduce(VSOut inp) : SV_Target0
 {
     float2 c      = inp.uv;
     float2 subOff = gRcpHalfSize;
-    float4 g0 = gHalfCoc.GatherRed(gPointClamp, c + float2(-subOff.x, -subOff.y));
-    float4 g1 = gHalfCoc.GatherRed(gPointClamp, c + float2( subOff.x, -subOff.y));
-    float4 g2 = gHalfCoc.GatherRed(gPointClamp, c + float2(-subOff.x,  subOff.y));
-    float4 g3 = gHalfCoc.GatherRed(gPointClamp, c + float2( subOff.x,  subOff.y));
-    float  m0 = max(max(g0.x, g0.y), max(g0.z, g0.w));
-    float  m1 = max(max(g1.x, g1.y), max(g1.z, g1.w));
-    float  m2 = max(max(g2.x, g2.y), max(g2.z, g2.w));
-    float  m3 = max(max(g3.x, g3.y), max(g3.z, g3.w));
-    return max(max(m0, m1), max(m2, m3));
+    float  maxR   = 0.0;
+    float  capR   = gMaxRadiusPx * 0.5;
+    float2 qOff[4] = {
+        float2(-subOff.x, -subOff.y), float2( subOff.x, -subOff.y),
+        float2(-subOff.x,  subOff.y), float2( subOff.x,  subOff.y)
+    };
+    [unroll]
+    for (int q = 0; q < 4; ++q)
+    {
+        float2 quv = c + qOff[q];
+        float4 rc  = gHalfCoc.GatherRed(gPointClamp, quv);
+        float4 cv  = gHalfNear.GatherAlpha(gPointClamp, quv);
+        float4 r4  = (cv > 0.05) ? min(rc / max(cv, 0.05), capR) : 0.0;
+        maxR = max(maxR, max(max(r4.x, r4.y), max(r4.z, r4.w)));
+    }
+    return maxR;
 }
 
 float PS_TileMaxH(VSOut inp) : SV_Target0
@@ -454,17 +462,19 @@ GatherOut PS_DiaphragmGather(VSOut inp)
     o.farBokeh  = float4(0.0, 0.0, 0.0, 0.0);
     o.nearBokeh = float4(0.0, 0.0, 0.0, 0.0);
 
-    float2 coc         = gHalfCoc.SampleLevel(gPointClamp, inp.uv, 0).rg;
-    float  centerNearR = coc.r;
+    float2 coc        = gHalfCoc.SampleLevel(gPointClamp, inp.uv, 0).rg;
+    float  cNearCov   = gHalfNear.SampleLevel(gPointClamp, inp.uv, 0).a;
+    float  maxHalfR   = gMaxRadiusPx * 0.5;
+    float  centerNearR = (cNearCov > 0.05) ? min(coc.r / cNearCov, maxHalfR) : 0.0;
     float  centerFarR  = coc.g;
     float  dilNearR    = gNearTileMax.SampleLevel(gLinearClamp, inp.uv, 0).r;
 
     int tapCount = (int)(gTapCount + 0.5);
     float maxLod = gDofPerfParams.y;
 
-    // Optical mechanical-barrel cat's-eye half-shift pointing radially outward from lens center.
+    // Symmetric mechanical-barrel cat's-eye half-shift pointing radially outward from lens center.
     // Intersecting symmetric circles (+/- halfCe) produces the exact tangential vesica piscis shape
-    // with zero radial centroid drift in screen corners!
+    // with zero radial bokeh centroid drift in screen corners!
     float2 halfCeFar  = float2(0.0, 0.0);
     float2 halfCeNear = float2(0.0, 0.0);
     bool   doCatsEye = (gCatsEyeStrength > 0.002);
@@ -518,8 +528,8 @@ GatherOut PS_DiaphragmGather(VSOut inp)
                 float  hlPop     = gBokehHighlightPop * smoothstep(1.0, 3.0, centerFarR);
                 float  hlBoost   = 1.0 + smoothstep(0.50, 5.0, luma) * hlPop;
                 float  covFrac   = saturate(sR / max(centerFarR, 0.25));
-                // Inverse-area scatter-as-gather weight for samples further than center (sR > centerFarR):
-                // prevents distant bright sky/highlights from bleeding across slightly-blurred midground silhouettes.
+                // Inverse-area scatter-as-gather weight prevents distant bright sky from bleeding across
+                // slightly-blurred midground silhouettes without attenuating equal-depth bokeh.
                 float  farOverCenter = max(sR / max(centerFarR, 0.25), 1.0);
                 float  areaWeight    = 1.0 / (farOverCenter * farOverCenter);
                 float  w             = k.z * ceMask * reach * depthGate * hlBoost * covFrac * areaWeight;
@@ -529,7 +539,7 @@ GatherOut PS_DiaphragmGather(VSOut inp)
 
         if (farAcc.a > 1e-5)
         {
-            float farA = saturate(farAcc.a * 2.5);
+            float farA = saturate(farAcc.a * 3.0);
             // Premultiplied output so hardware bilinear upsample NEVER produces dark edge fringes!
             o.farBokeh = float4((farAcc.rgb / farAcc.a) * farA, farA);
         }
@@ -542,21 +552,36 @@ GatherOut PS_DiaphragmGather(VSOut inp)
         }
     }
 
-    // ---- 2. NEAR FIELD 7-BLADE CREAMY GATHER (180-deg Optical Inversion, Premultiplied, Mipmapped) ----
-    if (dilNearR > 0.18)
+    // ---- 2. NEAR FIELD 7-BLADE CREAMY GATHER (180-deg Optical Inversion, Box-Premultiplied Coverage) ----
+    if (dilNearR > 0.22)
     {
         float4 nearAcc  = float4(0.0, 0.0, 0.0, 0.0);
         float  covSum   = 0.0;
         float  wTotal   = 0.0;
-        float2 uvScale  = gRcpHalfSize * dilNearR;
-        float  nearLod  = clamp(log2(max(dilNearR * gRcpRingCount * 1.18, 1.0)), 0.0, maxLod);
+        float  tapSpace = dilNearR * gRcpRingCount;
+        float  nearLod  = clamp(log2(max(tapSpace * 1.15, 1.0)), 0.0, maxLod);
+        float  reachSoft = max(1.5, tapSpace * 0.70);
+
+        // Smooth radial + angular IGN dither active ONLY at large foreground radii (dilNearR > 5px)
+        // eliminates concentric 5-ring stepping on extreme telephoto/macro foreground silhouettes;
+        // PS_NearTentCleanup immediately resolves the 1-px dither into continuous silk.
+        float  jitBlend = smoothstep(5.0, 12.0, dilNearR);
+        float  ignA     = InterleavedGradientNoise(inp.pos.xy);
+        float  ignR     = InterleavedGradientNoise(inp.pos.xy + float2(17.0, 31.0));
+        float  rotAng   = (ignA - 0.5) * (6.2831853 / 7.0) * 0.55 * jitBlend;
+        float  sRot     = sin(rotAng);
+        float  cRot     = cos(rotAng);
+        float  radJit   = 1.0 + (ignR - 0.5) * (gRcpRingCount * 0.90) * jitBlend;
+        float2 uvScale  = gRcpHalfSize * (dilNearR * radJit);
 
         [loop]
         for (int i = 0; i < tapCount; ++i)
         {
             float4 k   = gKernel[i];
             // Physical thin-lens property: foreground bokeh is inverted 180 degrees relative to background!
-            float2 off = -k.xy;
+            float2 baseOff = -k.xy;
+            float2 off     = float2(baseOff.x * cRot - baseOff.y * sRot,
+                                    baseOff.x * sRot + baseOff.y * cRot);
 
             float ceMask = 1.0;
             if (doCatsEye)
@@ -574,70 +599,72 @@ GatherOut PS_DiaphragmGather(VSOut inp)
 
             float2 suv = inp.uv + off * uvScale;
             float4 s   = gHalfNear.SampleLevel(gLinearClamp, suv, nearLod);
-            float  sR  = s.a;
+            float  cov = s.a;
 
-            if (sR > 0.12)
+            if (cov > 0.004)
             {
-                float3 sRgb     = s.rgb / sR;
-                float tapDistPx = length(off) * dilNearR;
-                // Sample contributes ONLY if its own near-blur disc physically reaches this pixel!
-                float reach = smoothstep(tapDistPx - 1.5, tapDistPx + 1.0, sR);
-                // Area-ratio importance compensation so a smaller near object (sR < dilNearR) sharing
-                // a dilated tile with a much closer foreground edge retains accurate foreground coverage.
-                float ratio    = dilNearR / max(sR + 1.0, 1.0);
-                float areaComp = min(ratio * ratio, 12.0);
-                float w        = kw * reach;
+                float  sRCov     = gHalfCoc.SampleLevel(gLinearClamp, suv, nearLod).r;
+                float  sR        = min(sRCov / cov, maxHalfR);
+                float3 sRgb      = s.rgb / cov;
+                float  tapDistPx = length(off) * dilNearR * radJit;
+                // Sample contributes ONLY if its true un-dilated near-blur disc physically reaches this pixel,
+                // weighted by exact linear box-averaged foreground coverage (zero 32x32 block inflation!).
+                float  reach = smoothstep(tapDistPx - reachSoft, tapDistPx + reachSoft * 0.5, sR + 0.75);
+                float  w     = kw * reach * cov;
                 nearAcc += float4(sRgb * w, w);
-                covSum  += w * smoothstep(0.15, 1.25, sR) * areaComp;
+                covSum  += w * smoothstep(0.22, 1.25, sR);
             }
         }
 
-        float haloAlpha = (nearAcc.a > 1e-5 && wTotal > 1e-5) ? saturate((covSum / wTotal) * 1.65) : 0.0;
+        float rawCov    = (nearAcc.a > 1e-5 && wTotal > 1e-5) ? saturate(covSum / wTotal) : 0.0;
+        // 2-layer Near compositing curve (Jimenez 2014): reaches ~1.0 smoothly at the silhouette edge
+        // (rawCov ~ 0.45..0.50) so the underlying sharp foreground silhouette never creates a cutout step,
+        // while keeping the outer halo linearly feathered from 0.0 -> 1.0 with zero concentric rings.
+        float haloAlpha = saturate(rawCov * 2.25);
         float3 nearCol  = (nearAcc.a > 1e-5) ? (nearAcc.rgb / nearAcc.a) : float3(0.0, 0.0, 0.0);
         float alpha     = haloAlpha;
 
-        // When this pixel is itself in the near field inside a much larger tile-dilation halo
-        // (e.g. receding foreground road next to a close curb/spark), reconstruct its own local
-        // near blur via a fast 8-tap 7-blade self-ring so it never leaks sharp pixels or drops
-        // to a single coarse mip tap.
-        if (centerNearR > 0.18 && dilNearR > centerNearR * 1.5)
+        // If this pixel is ITSELF in the near field inside a much larger tile-dilation halo
+        // (e.g. receding foreground road next to a closer curb/mirror), blend in a clean 8-tap
+        // local self-ring using pure premultiplied nearMip so it never leaks sharp pixels.
+        if (centerNearR > 0.30 && dilNearR > centerNearR * 1.65)
         {
-            float4 selfAcc    = float4(0.0, 0.0, 0.0, 0.0);
-            float  selfLod    = clamp(log2(max(centerNearR * 0.72, 1.0)), 0.0, maxLod);
-            float2 selfScale  = gRcpHalfSize * (centerNearR * 0.72 / max(gRcpRingCount, 0.1));
+            float4 selfAcc   = float4(0.0, 0.0, 0.0, 0.0);
+            float  selfLod   = clamp(log2(max(centerNearR * 0.72, 1.0)), 0.0, maxLod);
+            float2 selfScale = gRcpHalfSize * (centerNearR * 0.72 / max(gRcpRingCount, 0.1));
 
             float4 sc = gHalfNear.SampleLevel(gLinearClamp, inp.uv, selfLod);
-            if (sc.a > 0.12)
+            if (sc.a > 0.02)
             {
-                selfAcc += float4(sc.rgb / sc.a, 1.0);
+                selfAcc += float4(sc.rgb, sc.a);
             }
             [unroll]
             for (int j = 1; j <= 7; ++j)
             {
                 float2 offSelf = -gKernel[j].xy;
                 float4 ss = gHalfNear.SampleLevel(gLinearClamp, inp.uv + offSelf * selfScale, selfLod);
-                if (ss.a > 0.12 && ss.a <= centerNearR * 1.65)
+                if (ss.a > 0.02)
                 {
-                    selfAcc += float4(ss.rgb / ss.a, 1.0);
+                    float ssR = min(gHalfCoc.SampleLevel(gLinearClamp, inp.uv + offSelf * selfScale, selfLod).r / ss.a, maxHalfR);
+                    if (ssR <= centerNearR * 1.75)
+                    {
+                        selfAcc += float4(ss.rgb, ss.a);
+                    }
                 }
             }
-            if (selfAcc.a > 1e-5)
+            if (selfAcc.a > 1e-4)
             {
                 float3 selfCol   = selfAcc.rgb / selfAcc.a;
-                float  selfAlpha = smoothstep(0.15, 1.25, centerNearR);
+                float  selfAlpha = smoothstep(0.25, 1.35, centerNearR);
                 nearCol = (nearAcc.a > 1e-5) ? lerp(selfCol, nearCol, haloAlpha) : selfCol;
                 alpha   = max(haloAlpha, selfAlpha);
             }
         }
-        else if (centerNearR > 0.18 && nearAcc.a > 1e-5)
-        {
-            alpha = max(alpha, smoothstep(0.15, 1.25, centerNearR));
-        }
 
         if (alpha > 1e-5)
         {
-            // Smooth alpha floor so micro-blur near the focus plane blends seamlessly
-            alpha *= smoothstep(0.15, 1.0, dilNearR);
+            // Smooth optical ramp keeps sub-0.5px car details razor-crisp in full-res
+            alpha *= smoothstep(0.25, 1.20, dilNearR);
             // Premultiplied output so TentCleanup + hardware bilinear upsample NEVER produce dark edge halos!
             o.nearBokeh = float4(nearCol * alpha, alpha);
         }
@@ -669,6 +696,7 @@ float4 PS_NearTentCleanup(VSOut inp) : SV_Target0
 float4 PS_Composite(VSOut inp) : SV_Target0
 {
     float4 sharp   = gSrcHdr.SampleLevel(gPointClamp, inp.uv, 0);
+    sharp.rgb      = isfinite(sharp.rgb) ? max(sharp.rgb, 0.0) : float3(0.0, 0.0, 0.0);
     float  z       = gLinearZ.SampleLevel(gPointClamp, inp.uv, 0).r;
     float  rFull   = ComputeSignedRadiusPx(z);
 
@@ -677,16 +705,20 @@ float4 PS_Composite(VSOut inp) : SV_Target0
 
     // Un-premultiply cleanly (zero dark fringe around sharp car silhouette!)
     float3 farCol   = (farB.a > 1e-4) ? (farB.rgb / farB.a) : sharp.rgb;
-    // Smooth 0.25..2.25 px optical lens bokeh roll-off
-    float  farBlend  = smoothstep(0.25, 2.25, max(0.0, rFull)) * saturate(farB.a * 2.5);
-    float3 col      = lerp(sharp.rgb, farCol, farBlend);
+    // Smooth 0.45..2.25 px optical lens bokeh roll-off (preserves sub-half-px 4K car details)
+    float  farBlend = smoothstep(0.45, 2.25, max(0.0, rFull)) * saturate(farB.a);
+    // For heavily blurred thin foreground edges (rFull < -1.5 px) where blurred far background exists
+    // at the silhouette boundary, blend base toward farCol so residual (1 - nearAlpha) never stamps
+    // a hard 1-px foreground silhouette cutout line.
+    float  fgEdgeHide = smoothstep(-1.5, -5.0, rFull) * saturate(farB.a);
+    float3 col        = lerp(sharp.rgb, farCol, max(farBlend, fgEdgeHide));
 
     // Creamy Near foreground bokeh composited smoothly OVER sharp car / Far background
     float3 nearCol   = (nearB.a > 1e-4) ? (nearB.rgb / nearB.a) : col;
     float  nearAlpha = saturate(nearB.a);
     col = lerp(col, nearCol, nearAlpha);
 
-    return float4(col, sharp.a);
+    return float4(col, isfinite(sharp.a) ? sharp.a : 1.0);
 }
 
 // ----------------------------------------------------------------------------
@@ -865,8 +897,8 @@ uint32_t                  g_rtTileW       = 0;
 uint32_t                  g_rtTileH       = 0;
 
 PyramidTarget             g_rtFarPyr{};     // Half-res RGBA16F 5-mip pyramid (bleed-free Far color + radius)
-PyramidTarget             g_rtNearPyr{};    // Half-res RGBA16F 5-mip pyramid (Near color + radius)
-RenderTargetPair          g_rtCocHalf{};    // Half-res RG16F   (maxNearR, maxFarR)
+PyramidTarget             g_rtNearPyr{};    // Half-res RGBA16F 5-mip pyramid (coverage-premult Near color + cov)
+PyramidTarget             g_rtCocHalf{};    // Half-res RG16F   5-mip pyramid (coverage-premult NearR, FarR)
 RenderTargetPair          g_rtFarB{};       // Half-res RGBA16F (Direct crisp Far Gather -> Composite!)
 RenderTargetPair          g_rtNearB{};      // Half-res RGBA16F (Near Gather output)
 RenderTargetPair          g_rtNearClean{};  // Half-res RGBA16F (Creamy Near Tent cleanup output)
@@ -1417,7 +1449,7 @@ bool EnsureRenderTargetsLocked(ID3D11Device* device, uint32_t fullW, uint32_t fu
 
     if (!CreatePyramidTarget(device, halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, g_rtFarPyr)     ||
         !CreatePyramidTarget(device, halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, g_rtNearPyr)    ||
-        !CreateRenderTargetPair(device, halfW, halfH, DXGI_FORMAT_R16G16_FLOAT,       g_rtCocHalf) ||
+        !CreatePyramidTarget(device, halfW, halfH, DXGI_FORMAT_R16G16_FLOAT,       g_rtCocHalf)    ||
         !CreateRenderTargetPair(device, halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, g_rtFarB)    ||
         !CreateRenderTargetPair(device, halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, g_rtNearB)   ||
         !CreateRenderTargetPair(device, halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, g_rtNearClean)||
@@ -2720,12 +2752,12 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
     const float farEstR       = (std::min)(cocScalePx, maxRadiusPx);
     const float nearEstR      = (std::min)(cocScalePx * 1.5f, maxRadiusPx);
     const float nearRefFullPx = (std::min)(
-        cocScalePx * (std::max)(focusDistM / 0.45f - 1.0f, 0.0f),
+        cocScalePx * (std::max)(focusDistM / 0.85f - 1.0f, 0.0f),
         maxRadiusPx);
     const float nearMaxFullPx = (std::min)(
         cocScalePx * (std::max)(focusDistM / nearFloorM - 1.0f, 0.0f),
         maxRadiusPx);
-    const float estHalfRadius = pm.active
+    const float estHalfRadius = (pm.active || effectiveFStop < 8.0f)
         ? (0.5f * (std::max)(farEstR, nearRefFullPx))
         : (0.5f * (std::max)(farEstR, nearEstR));
     // Only passthrough if both infinity and actual near-plane foreground stay < 0.35 px radius
@@ -2856,7 +2888,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
         } else {
             // Pass 1A: Signed CoC + Bleed-Free Energy-Conserving Half-Res Near/Far Prefilter (Mip 0: W/2 x H/2)
             in.d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
-            ID3D11RenderTargetView* p1Rtvs[3] = {g_rtFarPyr.rtv0, g_rtNearPyr.rtv0, g_rtCocHalf.rtv};
+            ID3D11RenderTargetView* p1Rtvs[3] = {g_rtFarPyr.rtv0, g_rtNearPyr.rtv0, g_rtCocHalf.rtv0};
             in.d3dCtx->OMSetRenderTargets(3, p1Rtvs, nullptr);
             SetViewport(in.d3dCtx, g_rtHalfW, g_rtHalfH);
             in.d3dCtx->PSSetShader(g_psPrefilter, nullptr, 0);
@@ -2865,24 +2897,26 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
             in.d3dCtx->Draw(3, 0);
 
             // Pass 1B: Bleed-Free Pyramid Downsample (Mips 1..maxMipNeeded) into separate scratch textures,
-            // followed by CopySubresourceRegion into g_rtFarPyr/g_rtNearPyr AFTER unbinding all RTVs/SRVs
+            // followed by CopySubresourceRegion into g_rtFarPyr/g_rtNearPyr/g_rtCocHalf AFTER unbinding all RTVs/SRVs
             // (zero simultaneous RTV+SRV mip-slice binding on the same FP16 resource!).
             if (maxMipNeeded > 0U) {
                 in.d3dCtx->PSSetShader(g_psDownsamplePyr, nullptr, 0);
                 for (uint32_t m = 1; m <= maxMipNeeded; ++m) {
                     in.d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
                     in.d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
-                    ID3D11RenderTargetView* mipRtvs[2] = {
+                    ID3D11RenderTargetView* mipRtvs[3] = {
                         g_rtFarPyr.scratch[m - 1].rtv,
-                        g_rtNearPyr.scratch[m - 1].rtv
+                        g_rtNearPyr.scratch[m - 1].rtv,
+                        g_rtCocHalf.scratch[m - 1].rtv
                     };
-                    in.d3dCtx->OMSetRenderTargets(2, mipRtvs, nullptr);
+                    in.d3dCtx->OMSetRenderTargets(3, mipRtvs, nullptr);
                     SetViewport(in.d3dCtx, g_rtFarPyr.mipW[m], g_rtFarPyr.mipH[m]);
-                    ID3D11ShaderResourceView* mipSrvs[2] = {
+                    ID3D11ShaderResourceView* mipSrvs[3] = {
                         (m == 1) ? g_rtFarPyr.srvMip0  : g_rtFarPyr.scratch[m - 2].srv,
-                        (m == 1) ? g_rtNearPyr.srvMip0 : g_rtNearPyr.scratch[m - 2].srv
+                        (m == 1) ? g_rtNearPyr.srvMip0 : g_rtNearPyr.scratch[m - 2].srv,
+                        (m == 1) ? g_rtCocHalf.srvMip0 : g_rtCocHalf.scratch[m - 2].srv
                     };
-                    in.d3dCtx->PSSetShaderResources(2, 2, mipSrvs);
+                    in.d3dCtx->PSSetShaderResources(2, 3, mipSrvs);
                     in.d3dCtx->Draw(3, 0);
                 }
                 in.d3dCtx->OMSetRenderTargets(3, nullRtvs, nullptr);
@@ -2890,6 +2924,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
                 for (uint32_t m = 1; m <= maxMipNeeded; ++m) {
                     in.d3dCtx->CopySubresourceRegion(g_rtFarPyr.tex,  m, 0, 0, 0, g_rtFarPyr.scratch[m - 1].tex,  0, nullptr);
                     in.d3dCtx->CopySubresourceRegion(g_rtNearPyr.tex, m, 0, 0, 0, g_rtNearPyr.scratch[m - 1].tex, 0, nullptr);
+                    in.d3dCtx->CopySubresourceRegion(g_rtCocHalf.tex, m, 0, 0, 0, g_rtCocHalf.scratch[m - 1].tex, 0, nullptr);
                 }
             }
 
@@ -2899,7 +2934,8 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
             in.d3dCtx->OMSetRenderTargets(1, &g_rtTileMaxV.rtv, nullptr);
             SetViewport(in.d3dCtx, g_rtTileW, g_rtTileH);
             in.d3dCtx->PSSetShader(g_psTileReduce, nullptr, 0);
-            in.d3dCtx->PSSetShaderResources(4, 1, &g_rtCocHalf.srv);
+            ID3D11ShaderResourceView* p2aSrvs[2] = {g_rtNearPyr.srvMip0, g_rtCocHalf.srvMip0};
+            in.d3dCtx->PSSetShaderResources(3, 2, p2aSrvs);
             in.d3dCtx->Draw(3, 0);
 
             // Pass 2B: TileMax Near CoC Horizontal Dilate (W/8 x H/8: g_rtTileMaxV -> g_rtTileMaxH)
@@ -2925,7 +2961,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
             in.d3dCtx->OMSetRenderTargets(2, p3Rtvs, nullptr);
             SetViewport(in.d3dCtx, g_rtHalfW, g_rtHalfH);
             in.d3dCtx->PSSetShader(g_psGather, nullptr, 0);
-            ID3D11ShaderResourceView* p3Srvs[4] = {g_rtFarPyr.srvFull, g_rtNearPyr.srvFull, g_rtCocHalf.srv, g_rtTileMaxV.srv};
+            ID3D11ShaderResourceView* p3Srvs[4] = {g_rtFarPyr.srvFull, g_rtNearPyr.srvFull, g_rtCocHalf.srvFull, g_rtTileMaxV.srv};
             in.d3dCtx->PSSetShaderResources(2, 4, p3Srvs);
             in.d3dCtx->Draw(3, 0);
 
@@ -3065,6 +3101,10 @@ void ShutdownDiaphragmDof() noexcept {
 
     AcquireSRWLockExclusive(&g_d3dLock);
     ReleaseAllD3DResourcesLocked();
+    if (g_d3dCompiler) {
+        FreeLibrary(g_d3dCompiler);
+        g_d3dCompiler = nullptr;
+    }
     g_compileFailed = false;
     g_loggedFirstDraw.store(false, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_d3dLock);
