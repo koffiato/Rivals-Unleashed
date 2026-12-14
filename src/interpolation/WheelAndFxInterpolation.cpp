@@ -12,11 +12,13 @@
 #include <type_traits>
 
 #include "core/Config.h"
+#include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "core/SideTable.h"
 #include "frostbite/Types.h"
 #include "interpolation/VehicleInterpolation.h"
 #include "safetyhook.hpp"
@@ -1387,6 +1389,523 @@ void ApplyHighFpsParticleFixes() {
         motionStretchOk ? 1 : 0);
 }
 
+// ============================================================================
+// Tire Skidmark DecalRibbonEntity Head Interpolation (ContactTrailManagerEntity)
+// ============================================================================
+// ClientRaceEngineComponent::vfunc_44 (0x140821570, 30 Hz PostPhysics) pushes raw tick-N
+// wheel contact transforms from WheelNFS::vt[+0x128] (0x1402DF2D0 -> WheelNFS+0x1A0) straight
+// into ContactTrailManagerEntity::addTrailPoint (0x140750960) -> DecalRibbonEntity::pushPoint
+// (0x1406A7680). Because visual vehicles & wheels interpolate from tick N-1 to N over each
+// 33.3 ms step, newly stamped skidmarks project up to v/30 meters ahead of the tires at high
+// drift speeds (e.g. 2.8 m at 300 km/h).
+//
+// Fix: keep permanent DecalRibbonEntity history committed at 30 Hz up to tick N-1 (preserving
+// the native 480-local / 240-remote point cap and trail lengths), and drive each active trail's
+// single live head point to lerp(P_{N-1}, P_N, interpolationFactor) on UpdatePass_PostFrame
+// inside ContactTrailManagerEntityUpdater::update (0x140751CE0), popping and restoring exact
+// ribbon state (+0xA8 vertsEnd, +0xC8 pointsEnd, +0xE0/+0xF0 AABB, +0x100 UV accumLength)
+// before every update or permanent commit.
+constexpr uintptr_t kAddrContactTrailAddPoint        = 0x140750960ULL;
+constexpr uintptr_t kAddrContactTrailAddPointEnd     = 0x140750999ULL;
+constexpr uintptr_t kAddrDecalRibbonPushPoint        = 0x1406A7680ULL;
+constexpr uintptr_t kAddrDecalRibbonPushPointEnd     = 0x1406A7715ULL;
+
+constexpr uintptr_t kSlotContactTrailDtor            = 0x141517C70ULL; // ContactTrailManagerEntity::vt[8]
+constexpr uintptr_t kExpectedContactTrailDtor        = 0x140750550ULL;
+constexpr uintptr_t kSlotContactTrailOnDeinit        = 0x141517CB0ULL; // ContactTrailManagerEntity::vt[16]
+constexpr uintptr_t kExpectedContactTrailOnDeinit    = 0x140751970ULL;
+constexpr uintptr_t kSlotContactTrailUpdaterUpdate   = 0x141517D30ULL; // ContactTrailManagerEntityUpdater::vt[2]
+constexpr uintptr_t kExpectedContactTrailUpdaterUpd  = 0x140751CE0ULL;
+
+constexpr uint8_t kSigContactTrailAddPoint[16] = {
+    0x83, 0xFA, 0xFF, 0x0F, 0x84, 0x99, 0x00, 0x00,
+    0x00, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0xC2,
+};
+
+constexpr size_t kContactTrailMaxSlots               = 128u;
+constexpr size_t kOffContactTrailMgrFlags            = 0x18ULL;
+constexpr size_t kOffContactTrailMgrSlotsBegin       = 0x48ULL;
+constexpr size_t kOffContactTrailMgrSlotsEnd         = 0x50ULL;
+constexpr size_t kOffContactTrailUpdEntriesBegin     = 0x18ULL;
+constexpr size_t kOffContactTrailUpdEntriesEnd       = 0x20ULL;
+constexpr size_t kContactTrailUpdEntryStride         = 0x10ULL;
+
+constexpr size_t kOffDecalRibbonVertsBegin           = 0xA0ULL;
+constexpr size_t kOffDecalRibbonVertsEnd             = 0xA8ULL;
+constexpr size_t kOffDecalRibbonPointsBegin          = 0xC0ULL;
+constexpr size_t kOffDecalRibbonPointsEnd            = 0xC8ULL;
+constexpr size_t kOffDecalRibbonAabbMin              = 0xE0ULL;
+constexpr size_t kOffDecalRibbonAabbMax              = 0xF0ULL;
+constexpr size_t kOffDecalRibbonAccumLen             = 0x100ULL;
+constexpr size_t kDecalRibbonVertexStride            = 0x20ULL;
+constexpr size_t kDecalRibbonPointStride             = 0x50ULL;
+
+struct alignas(16) ContactTrailPoint {
+    fb::LinearTransform transform; // +0x00..+0x3F (16B aligned for movaps in 0x1406A7680)
+    void* decalData;               // +0x40..+0x47
+    float alpha;                   // +0x48..+0x4B
+    float width;                   // +0x4C..+0x4F
+};
+static_assert(sizeof(ContactTrailPoint) == kDecalRibbonPointStride, "Wrong ContactTrailPoint size");
+static_assert(alignof(ContactTrailPoint) == 16, "ContactTrailPoint must be 16-byte aligned");
+
+struct ContactTrailNativeSlot {
+    float    age;      // +0x00
+    uint32_t pad04;    // +0x04
+    void*    ribbon;   // +0x08 (DecalRibbonEntity*)
+    int32_t  handle;   // +0x10
+    uint8_t  isPlayer; // +0x14
+    uint8_t  pad15[3]; // +0x15
+};
+static_assert(sizeof(ContactTrailNativeSlot) == 0x18, "Wrong ContactTrailNativeSlot size");
+
+struct ContactTrailSlotInterp {
+    ContactTrailPoint prevPt{};        // 0x00..0x4F (80B)
+    ContactTrailPoint currPt{};        // 0x50..0x9F (80B)
+    float    savedAabbMin[4]{};        // 0xA0..0xAF (16B)
+    float    savedAabbMax[4]{};        // 0xB0..0xBF (16B)
+    void*    ribbon                    = nullptr; // 0xC0..0xC7
+    size_t   savedPointCount           = 0;       // 0xC8..0xCF
+    size_t   savedVertCount            = 0;       // 0xD0..0xD7
+    int32_t  handle                    = -1;      // 0xD8..0xDB
+    float    lastInterpT               = 0.0f;    // 0xDC..0xDF
+    float    savedAccumLen             = 0.0f;    // 0xE0..0xE3
+    bool     isLocalPlayer             = false;   // 0xE4
+    bool     hasCommitted              = false;   // 0xE5
+    bool     hasPending                = false;   // 0xE6
+    bool     tempHeadActive            = false;   // 0xE7
+    bool     pushedThisTick            = false;   // 0xE8
+    bool     hasSeenPostFrameAfterPush = false;   // 0xE9
+    uint8_t  pad[6]{};                            // 0xEA..0xEF (exact 16B multiple)
+};
+static_assert(sizeof(ContactTrailSlotInterp) == 0xF0, "Unexpected ContactTrailSlotInterp size");
+
+struct ContactTrailManagerState {
+    ContactTrailSlotInterp slots[kContactTrailMaxSlots]{};
+};
+
+using FnContactTrailAddPoint      = void(__fastcall*)(void* mgr, int32_t handle, const ContactTrailPoint* pt, uint8_t isLocalPlayer);
+using FnDecalRibbonPushPoint      = void(__fastcall*)(void* ribbon, const ContactTrailPoint* pt);
+using FnContactTrailDtor          = void*(__fastcall*)(void* self, uintptr_t flags);
+using FnContactTrailOnDeinit      = void(__fastcall*)(void* self, const void* info);
+using FnContactTrailUpdaterUpdate = void(__fastcall*)(void* self, const fb::UpdateInfo* info);
+
+ru::NoDestruct<SafetyHookInline> g_contactTrailAddPointHook{};
+ru::NoDestruct<ru::SideTable<void, ContactTrailManagerState>> g_contactTrailMgrStates{};
+static_assert(std::is_trivially_destructible_v<decltype(g_contactTrailMgrStates)>);
+
+std::atomic<FnContactTrailDtor>          g_origContactTrailDtor{nullptr};
+std::atomic<FnContactTrailOnDeinit>      g_origContactTrailOnDeinit{nullptr};
+std::atomic<FnContactTrailUpdaterUpdate> g_origContactTrailUpdaterUpdate{nullptr};
+std::atomic<uint32_t>                    g_activeContactTrailCalls{0};
+std::atomic<bool>                        g_contactTrailHooksInstalled{false};
+
+bool TryGetContactTrailSlot(void* mgr, int32_t handle, ContactTrailNativeSlot*& outSlot, size_t& outIdx) noexcept {
+    outSlot = nullptr;
+    outIdx  = 0;
+    if (handle < 0 || !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(mgr))) {
+        return false;
+    }
+    const size_t idx = static_cast<size_t>(handle) & (kContactTrailMaxSlots - 1u);
+    const auto mgrAddr = reinterpret_cast<uintptr_t>(mgr);
+    uintptr_t slotsBegin = 0;
+    uintptr_t slotsEnd   = 0;
+    if (!ru::seh::SafeReadPtr(mgrAddr + kOffContactTrailMgrSlotsBegin, slotsBegin) ||
+        !ru::seh::SafeReadPtr(mgrAddr + kOffContactTrailMgrSlotsEnd, slotsEnd) ||
+        !ru::seh::IsPlausibleUserPtr(slotsBegin) ||
+        slotsEnd < slotsBegin) {
+        return false;
+    }
+    const size_t slotCount = (slotsEnd - slotsBegin) / sizeof(ContactTrailNativeSlot);
+    if (idx >= slotCount || slotCount > kContactTrailMaxSlots) {
+        return false;
+    }
+    auto* const slot = reinterpret_cast<ContactTrailNativeSlot*>(slotsBegin + idx * sizeof(ContactTrailNativeSlot));
+    if (slot->handle != handle || !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(slot->ribbon))) {
+        return false;
+    }
+    outSlot = slot;
+    outIdx  = idx;
+    return true;
+}
+
+bool TryGetRibbonCounts(void* ribbon, uintptr_t& outPtsBegin, size_t& outPtCount, uintptr_t& outVertsBegin, size_t& outVertCount) noexcept {
+    const auto ribAddr = reinterpret_cast<uintptr_t>(ribbon);
+    uintptr_t ptsEnd = 0;
+    uintptr_t vertsEnd = 0;
+    if (!ru::seh::IsPlausibleUserPtr(ribAddr) ||
+        !ru::seh::SafeReadPtr(ribAddr + kOffDecalRibbonPointsBegin, outPtsBegin) ||
+        !ru::seh::SafeReadPtr(ribAddr + kOffDecalRibbonPointsEnd, ptsEnd) ||
+        !ru::seh::SafeReadPtr(ribAddr + kOffDecalRibbonVertsBegin, outVertsBegin) ||
+        !ru::seh::SafeReadPtr(ribAddr + kOffDecalRibbonVertsEnd, vertsEnd) ||
+        ptsEnd < outPtsBegin || vertsEnd < outVertsBegin) {
+        return false;
+    }
+    const size_t ptsBytes   = ptsEnd - outPtsBegin;
+    const size_t vertsBytes = vertsEnd - outVertsBegin;
+    if ((ptsBytes % kDecalRibbonPointStride) != 0u || (vertsBytes % kDecalRibbonVertexStride) != 0u) {
+        return false;
+    }
+    outPtCount   = ptsBytes / kDecalRibbonPointStride;
+    outVertCount = vertsBytes / kDecalRibbonVertexStride;
+    return true;
+}
+
+void PopTempTrailHead(ContactTrailSlotInterp& st, void* ribbon) noexcept {
+    if (!st.tempHeadActive) {
+        return;
+    }
+    st.tempHeadActive = false;
+    if (!ribbon || ribbon != st.ribbon) {
+        return;
+    }
+    uintptr_t ptsBegin = 0, vertsBegin = 0;
+    size_t ptCount = 0, vertCount = 0;
+    if (!TryGetRibbonCounts(ribbon, ptsBegin, ptCount, vertsBegin, vertCount)) {
+        return;
+    }
+    if (ptCount != st.savedPointCount + 1u || vertCount < st.savedVertCount) {
+        return;
+    }
+    const auto ribAddr = reinterpret_cast<uintptr_t>(ribbon);
+    *reinterpret_cast<uintptr_t*>(ribAddr + kOffDecalRibbonPointsEnd) =
+        ptsBegin + st.savedPointCount * kDecalRibbonPointStride;
+    *reinterpret_cast<uintptr_t*>(ribAddr + kOffDecalRibbonVertsEnd) =
+        vertsBegin + st.savedVertCount * kDecalRibbonVertexStride;
+    *reinterpret_cast<float*>(ribAddr + kOffDecalRibbonAccumLen) = st.savedAccumLen;
+    std::memcpy(reinterpret_cast<void*>(ribAddr + kOffDecalRibbonAabbMin), st.savedAabbMin, sizeof(st.savedAabbMin));
+    std::memcpy(reinterpret_cast<void*>(ribAddr + kOffDecalRibbonAabbMax), st.savedAabbMax, sizeof(st.savedAabbMax));
+}
+
+bool PushTempTrailHead(ContactTrailSlotInterp& st, void* ribbon, const ContactTrailPoint& interpPt) noexcept {
+    uintptr_t ptsBegin = 0, vertsBegin = 0;
+    size_t ptCount = 0, vertCount = 0;
+    if (!TryGetRibbonCounts(ribbon, ptsBegin, ptCount, vertsBegin, vertCount)) {
+        return false;
+    }
+    const auto ribAddr = reinterpret_cast<uintptr_t>(ribbon);
+    st.savedPointCount = ptCount;
+    st.savedVertCount  = vertCount;
+    st.savedAccumLen   = *reinterpret_cast<const float*>(ribAddr + kOffDecalRibbonAccumLen);
+    std::memcpy(st.savedAabbMin, reinterpret_cast<const void*>(ribAddr + kOffDecalRibbonAabbMin), sizeof(st.savedAabbMin));
+    std::memcpy(st.savedAabbMax, reinterpret_cast<const void*>(ribAddr + kOffDecalRibbonAabbMax), sizeof(st.savedAabbMax));
+
+    auto pushPoint = reinterpret_cast<FnDecalRibbonPushPoint>(kAddrDecalRibbonPushPoint);
+    pushPoint(ribbon, &interpPt);
+
+    uintptr_t newPtsBegin = 0, newVertsBegin = 0;
+    size_t newPtCount = 0, newVertCount = 0;
+    if (TryGetRibbonCounts(ribbon, newPtsBegin, newPtCount, newVertsBegin, newVertCount) &&
+        newPtCount == st.savedPointCount + 1u) {
+        st.tempHeadActive = true;
+        return true;
+    }
+    return false;
+}
+
+bool IsContactTrailPointFinite(const ContactTrailPoint& pt) noexcept {
+    const auto& t = pt.transform;
+    return std::isfinite(t.trans.x) && std::isfinite(t.trans.y) && std::isfinite(t.trans.z) &&
+           std::isfinite(t.left.x) && std::isfinite(t.left.y) && std::isfinite(t.left.z) &&
+           std::isfinite(t.up.x) && std::isfinite(t.up.y) && std::isfinite(t.up.z) &&
+           std::isfinite(t.forward.x) && std::isfinite(t.forward.y) && std::isfinite(t.forward.z) &&
+           std::isfinite(pt.alpha) && std::isfinite(pt.width);
+}
+
+ContactTrailPoint LerpContactTrailPoint(const ContactTrailPoint& a, const ContactTrailPoint& b, float t) noexcept {
+    ContactTrailPoint out{};
+    const fb::Vec pos = fb::VecLerp(a.transform.trans, b.transform.trans, t);
+    const fb::Quat rotA(a.transform);
+    const fb::Quat rotB(b.transform);
+    const fb::Quat rot = fb::slerp(rotA, rotB, t);
+    out.transform = fb::LinearTransform(rot, fb::Vec3(pos));
+    out.transform.trans.simdValue.m128_u32[3] = b.transform.trans.simdValue.m128_u32[3];
+    out.decalData = b.decalData;
+    out.alpha     = fb::lerp(a.alpha, b.alpha, t);
+    out.width     = fb::lerp(a.width, b.width, t);
+    return out;
+}
+
+void __fastcall Hook_ContactTrailManager_AddTrailPoint(
+    void* mgr,
+    int32_t handle,
+    const ContactTrailPoint* pt,
+    uint8_t isLocalPlayer) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeContactTrailCalls);
+    if (!*g_contactTrailAddPointHook) {
+        return;
+    }
+    auto callOrig = [&](const ContactTrailPoint* p, uint8_t isPlayer) {
+        g_contactTrailAddPointHook->call<void>(mgr, handle, p, isPlayer);
+    };
+
+    ContactTrailNativeSlot* nativeSlot = nullptr;
+    size_t slotIdx = 0;
+    if (!pt || !IsContactTrailPointFinite(*pt) || !TryGetContactTrailSlot(mgr, handle, nativeSlot, slotIdx)) {
+        callOrig(pt, isLocalPlayer);
+        return;
+    }
+
+    auto mgrState = g_contactTrailMgrStates->GetOrCreateShared(mgr);
+    if (!mgrState) {
+        callOrig(pt, isLocalPlayer);
+        return;
+    }
+
+    ContactTrailSlotInterp& st = mgrState->slots[slotIdx];
+    if (st.handle != handle || st.ribbon != nativeSlot->ribbon) {
+        st = ContactTrailSlotInterp{};
+        st.handle = handle;
+        st.ribbon = nativeSlot->ribbon;
+    } else {
+        PopTempTrailHead(st, nativeSlot->ribbon);
+    }
+
+    uintptr_t ptsBegin = 0, vertsBegin = 0;
+    size_t ptCount = 0, vertCount = 0;
+    const bool hasRibbonCounts = TryGetRibbonCounts(nativeSlot->ribbon, ptsBegin, ptCount, vertsBegin, vertCount);
+
+    // First point on a fresh ribbon produces 0 quads (invisible) and anchors the start of the
+    // first interpolated segment (including material-transition bridge pushes).
+    if (!st.hasCommitted || !hasRibbonCounts || ptCount == 0u) {
+        callOrig(pt, isLocalPlayer);
+        st.prevPt                    = *pt;
+        st.isLocalPlayer             = (isLocalPlayer != 0u);
+        st.hasCommitted              = true;
+        st.hasPending                = false;
+        st.pushedThisTick            = false;
+        st.hasSeenPostFrameAfterPush = false;
+        return;
+    }
+
+    // Commit the previous physics tick's target point permanently before staging the new tick-N target.
+    if (st.hasPending) {
+        const ContactTrailPoint commitPt = st.currPt;
+        const uint8_t commitPlayer = st.isLocalPlayer ? 1u : 0u;
+        callOrig(&commitPt, commitPlayer);
+        st.prevPt     = commitPt;
+        st.hasPending = false;
+    }
+
+    // Teleport guard (> 20 m in a single 30 Hz physics tick): commit directly without spanning the gap.
+    constexpr float kSkidTeleportDistSq = 400.0f;
+    if (st.prevPt.transform.trans.distanceSq(pt->transform.trans) > kSkidTeleportDistSq) {
+        callOrig(pt, isLocalPlayer);
+        st.prevPt                    = *pt;
+        st.isLocalPlayer             = (isLocalPlayer != 0u);
+        st.hasPending                = false;
+        st.pushedThisTick            = false;
+        st.hasSeenPostFrameAfterPush = false;
+        return;
+    }
+
+    // Keep the native trail alive (matching 0x140750992 `slot->age = 0.0f`) while holding tick-N
+    // as the interpolation target for UpdatePass_PostFrame.
+    nativeSlot->age              = 0.0f;
+    st.currPt                    = *pt;
+    st.isLocalPlayer             = (isLocalPlayer != 0u);
+    st.hasPending                = true;
+    st.pushedThisTick            = true;
+    st.hasSeenPostFrameAfterPush = false;
+    st.lastInterpT               = 0.0f;
+}
+
+void UpdateContactTrailManagerHeads(void* mgr, float interpFactor, float dt) noexcept {
+    auto mgrState = g_contactTrailMgrStates->FindShared(mgr);
+    if (!mgrState) {
+        return;
+    }
+    const auto mgrAddr = reinterpret_cast<uintptr_t>(mgr);
+    uintptr_t slotsBegin = 0;
+    uintptr_t slotsEnd   = 0;
+    if (!ru::seh::SafeReadPtr(mgrAddr + kOffContactTrailMgrSlotsBegin, slotsBegin) ||
+        !ru::seh::SafeReadPtr(mgrAddr + kOffContactTrailMgrSlotsEnd, slotsEnd) ||
+        !ru::seh::IsPlausibleUserPtr(slotsBegin) ||
+        slotsEnd < slotsBegin) {
+        return;
+    }
+    const size_t slotCount = (std::min)(
+        static_cast<size_t>((slotsEnd - slotsBegin) / sizeof(ContactTrailNativeSlot)),
+        kContactTrailMaxSlots);
+    auto* const nativeSlots = reinterpret_cast<ContactTrailNativeSlot*>(slotsBegin);
+    const float t = fb::clamp(interpFactor, 0.0f, 1.0f);
+
+    for (size_t i = 0; i < slotCount; ++i) {
+        ContactTrailSlotInterp& st = mgrState->slots[i];
+        if (!st.hasPending && !st.tempHeadActive) {
+            continue;
+        }
+        ContactTrailNativeSlot& ns = nativeSlots[i];
+        if (ns.handle != st.handle || ns.ribbon != st.ribbon ||
+            !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(ns.ribbon))) {
+            // Native updater aged out, culled, or recycled this slot; discard stale state safely.
+            st = ContactTrailSlotInterp{};
+            continue;
+        }
+
+        if (!st.hasPending) {
+            PopTempTrailHead(st, ns.ribbon);
+            continue;
+        }
+
+        // Detect when a 30 Hz physics tick elapsed without a new push (drift ended, wheel lifted,
+        // or surface switched) so the final held tick-N point commits cleanly at the wheel's position.
+        const bool wrappedTick = !st.pushedThisTick && st.hasSeenPostFrameAfterPush &&
+            (t < st.lastInterpT - 1e-3f || ns.age >= 0.040f || dt >= 0.030f);
+        if (wrappedTick) {
+            PopTempTrailHead(st, ns.ribbon);
+            if (*g_contactTrailAddPointHook) {
+                const float savedAge = ns.age;
+                const ContactTrailPoint commitPt = st.currPt;
+                const uint8_t commitPlayer = st.isLocalPlayer ? 1u : 0u;
+                g_contactTrailAddPointHook->call<void>(mgr, st.handle, &commitPt, commitPlayer);
+                ns.age = savedAge;
+            }
+            st.prevPt                    = st.currPt;
+            st.hasPending                = false;
+            st.hasSeenPostFrameAfterPush = false;
+            continue;
+        }
+
+        st.pushedThisTick            = false;
+        st.hasSeenPostFrameAfterPush = true;
+        st.lastInterpT               = t;
+
+        PopTempTrailHead(st, ns.ribbon);
+        if (t <= 1e-4f) {
+            continue;
+        }
+
+        const ContactTrailPoint interpPt = LerpContactTrailPoint(st.prevPt, st.currPt, t);
+        if (!IsContactTrailPointFinite(interpPt)) {
+            continue;
+        }
+        // Avoid degenerate zero-length segment (DecalRibbonEntity::pushPoint normalizes delta x up).
+        constexpr float kMinHeadDistSq = 1e-4f;
+        if (st.prevPt.transform.trans.distanceSq(interpPt.transform.trans) <= kMinHeadDistSq) {
+            continue;
+        }
+        PushTempTrailHead(st, ns.ribbon, interpPt);
+    }
+}
+
+void __fastcall Hook_ContactTrailUpdater_Update(void* self, const fb::UpdateInfo* info) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeContactTrailCalls);
+    if (const auto orig = g_origContactTrailUpdaterUpdate.load(std::memory_order_acquire)) {
+        orig(self, info);
+    }
+    if (!info || !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(self)) ||
+        ru::engine::IsSimulationPaused() || info->deltaTime <= 1e-6f) {
+        return;
+    }
+
+    const auto selfAddr = reinterpret_cast<uintptr_t>(self);
+    uintptr_t beginAddr = 0;
+    uintptr_t endAddr   = 0;
+    if (!ru::seh::SafeReadPtr(selfAddr + kOffContactTrailUpdEntriesBegin, beginAddr) ||
+        !ru::seh::SafeReadPtr(selfAddr + kOffContactTrailUpdEntriesEnd, endAddr) ||
+        !ru::seh::IsPlausibleUserPtr(beginAddr) ||
+        !ru::seh::IsPlausibleUserPtr(endAddr) ||
+        endAddr < beginAddr) {
+        return;
+    }
+    const size_t bytes = endAddr - beginAddr;
+    if ((bytes % kContactTrailUpdEntryStride) != 0u || bytes > 4096u) {
+        return;
+    }
+
+    for (uintptr_t cur = beginAddr; cur < endAddr; cur += kContactTrailUpdEntryStride) {
+        uintptr_t mgrAddr = 0;
+        if (!ru::seh::SafeReadPtr(cur, mgrAddr) || !ru::seh::IsPlausibleUserPtr(mgrAddr)) {
+            continue;
+        }
+        uint32_t flags = 0;
+        if (!ru::seh::SafeReadU32(mgrAddr + kOffContactTrailMgrFlags, flags) || (flags & 8u) == 0u) {
+            continue;
+        }
+        UpdateContactTrailManagerHeads(reinterpret_cast<void*>(mgrAddr), info->interpolationFactor, info->deltaTime);
+    }
+}
+
+void __fastcall Hook_ContactTrailManager_OnDeinit(void* self, const void* info) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeContactTrailCalls);
+    g_contactTrailMgrStates->Erase(self);
+    if (const auto orig = g_origContactTrailOnDeinit.load(std::memory_order_acquire)) {
+        orig(self, info);
+    }
+}
+
+void* __fastcall Hook_ContactTrailManager_Dtor(void* self, uintptr_t flags) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeContactTrailCalls);
+    g_contactTrailMgrStates->Erase(self);
+    const auto orig = g_origContactTrailDtor.load(std::memory_order_acquire);
+    return orig ? orig(self, flags) : nullptr;
+}
+
+void ApplyContactTrailSkidMarkInterpolation() {
+    if (!ru::mem::IsMemoryReadable(kSlotContactTrailDtor, sizeof(uintptr_t)) ||
+        *reinterpret_cast<const uintptr_t*>(kSlotContactTrailDtor) != kExpectedContactTrailDtor ||
+        !ru::mem::IsMemoryReadable(kSlotContactTrailOnDeinit, sizeof(uintptr_t)) ||
+        *reinterpret_cast<const uintptr_t*>(kSlotContactTrailOnDeinit) != kExpectedContactTrailOnDeinit ||
+        !ru::mem::IsMemoryReadable(kSlotContactTrailUpdaterUpdate, sizeof(uintptr_t)) ||
+        *reinterpret_cast<const uintptr_t*>(kSlotContactTrailUpdaterUpdate) != kExpectedContactTrailUpdaterUpd ||
+        !ru::hooks::VerifyFunctionPdata(kAddrDecalRibbonPushPoint, kAddrDecalRibbonPushPointEnd, "DecalRibbonEntity::pushPoint", true)) {
+        ru::log::Warn("WheelAndFxInterpolation: ContactTrailManagerEntity vtable/pdata check failed; skipping tire skidmark interpolation.");
+        return;
+    }
+
+    void* origDtor   = reinterpret_cast<void*>(kExpectedContactTrailDtor);
+    void* origDeinit = reinterpret_cast<void*>(kExpectedContactTrailOnDeinit);
+    void* origUpdate = reinterpret_cast<void*>(kExpectedContactTrailUpdaterUpd);
+    g_origContactTrailDtor.store(reinterpret_cast<FnContactTrailDtor>(origDtor), std::memory_order_release);
+    g_origContactTrailOnDeinit.store(reinterpret_cast<FnContactTrailOnDeinit>(origDeinit), std::memory_order_release);
+    g_origContactTrailUpdaterUpdate.store(reinterpret_cast<FnContactTrailUpdaterUpdate>(origUpdate), std::memory_order_release);
+
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeContactTrailCalls, 200);
+    const bool ok =
+        tx.AddInlineVerified(
+            g_contactTrailAddPointHook,
+            kAddrContactTrailAddPoint,
+            kAddrContactTrailAddPointEnd,
+            kSigContactTrailAddPoint,
+            sizeof(kSigContactTrailAddPoint),
+            reinterpret_cast<void*>(&Hook_ContactTrailManager_AddTrailPoint),
+            "ContactTrailManagerEntity::addTrailPoint",
+            true) &&
+        tx.AddVtablePatch(
+            kSlotContactTrailUpdaterUpdate,
+            reinterpret_cast<void*>(&Hook_ContactTrailUpdater_Update),
+            &origUpdate,
+            "ContactTrailManagerEntityUpdater::update") &&
+        tx.AddVtablePatch(
+            kSlotContactTrailOnDeinit,
+            reinterpret_cast<void*>(&Hook_ContactTrailManager_OnDeinit),
+            &origDeinit,
+            "ContactTrailManagerEntity::onDeinit") &&
+        tx.AddVtablePatch(
+            kSlotContactTrailDtor,
+            reinterpret_cast<void*>(&Hook_ContactTrailManager_Dtor),
+            &origDtor,
+            "ContactTrailManagerEntity::dtor");
+
+    if (!ok) {
+        tx.Rollback();
+        g_origContactTrailDtor.store(nullptr, std::memory_order_release);
+        g_origContactTrailOnDeinit.store(nullptr, std::memory_order_release);
+        g_origContactTrailUpdaterUpdate.store(nullptr, std::memory_order_release);
+        ru::log::Warn("WheelAndFxInterpolation: ContactTrailManagerEntity hook installation failed; rolled back.");
+        return;
+    }
+
+    tx.Commit();
+    g_origContactTrailDtor.store(reinterpret_cast<FnContactTrailDtor>(origDtor), std::memory_order_release);
+    g_origContactTrailOnDeinit.store(reinterpret_cast<FnContactTrailOnDeinit>(origDeinit), std::memory_order_release);
+    g_origContactTrailUpdaterUpdate.store(reinterpret_cast<FnContactTrailUpdaterUpdate>(origUpdate), std::memory_order_release);
+    g_contactTrailHooksInstalled.store(true, std::memory_order_release);
+    ru::log::Info("WheelAndFxInterpolation: ContactTrailManagerEntity tire skidmark head interpolation installed.");
+}
+
 } // namespace
 
 void ApplyWheelAndFxInterpolation() {
@@ -1396,6 +1915,7 @@ void ApplyWheelAndFxInterpolation() {
     ApplyWheelNfsPatches();
     ApplyRaceLightPatches();
     ApplyFxComponentPatches();
+    ApplyContactTrailSkidMarkInterpolation();
     g_vehicleFxPatchesApplied.store(true, std::memory_order_release);
 
     ru::log::Info("WheelAndFxInterpolation: applied null-guarded WheelNFS, ClientRaceLightComponent, and ClientFxComponent hooks.");
@@ -1513,9 +2033,36 @@ void ShutdownWheelAndFxInterpolation() {
         }
     }
 
-    const bool ribbonDrained    = ru::hooks::DrainActiveCalls(g_activeRibbonCalls, 200);
-    const bool lightDrained     = ru::hooks::DrainActiveCalls(g_activeLightCalls, 200);
-    const bool vehicleFxDrained = ru::hooks::DrainActiveCalls(g_activeVehicleFxCalls, 200);
+    const bool hadContactTrail = g_contactTrailHooksInstalled.exchange(false, std::memory_order_acq_rel);
+    if (hadContactTrail) {
+        if (*g_contactTrailAddPointHook) {
+            g_contactTrailAddPointHook->disable();
+        }
+        if (const auto orig = g_origContactTrailUpdaterUpdate.load(std::memory_order_acquire)) {
+            ru::mem::PatchVtableSlot(kSlotContactTrailUpdaterUpdate, reinterpret_cast<void*>(orig), nullptr);
+        }
+        if (const auto orig = g_origContactTrailOnDeinit.load(std::memory_order_acquire)) {
+            ru::mem::PatchVtableSlot(kSlotContactTrailOnDeinit, reinterpret_cast<void*>(orig), nullptr);
+        }
+        if (const auto orig = g_origContactTrailDtor.load(std::memory_order_acquire)) {
+            ru::mem::PatchVtableSlot(kSlotContactTrailDtor, reinterpret_cast<void*>(orig), nullptr);
+        }
+    }
+
+    const bool ribbonDrained       = ru::hooks::DrainActiveCalls(g_activeRibbonCalls, 200);
+    const bool lightDrained        = ru::hooks::DrainActiveCalls(g_activeLightCalls, 200);
+    const bool vehicleFxDrained    = ru::hooks::DrainActiveCalls(g_activeVehicleFxCalls, 200);
+    const bool contactTrailDrained = !hadContactTrail || ru::hooks::DrainActiveCalls(g_activeContactTrailCalls, 200);
+
+    if (hadContactTrail && contactTrailDrained) {
+        if (*g_contactTrailAddPointHook) {
+            g_contactTrailAddPointHook->reset();
+        }
+        g_origContactTrailUpdaterUpdate.store(nullptr, std::memory_order_release);
+        g_origContactTrailOnDeinit.store(nullptr, std::memory_order_release);
+        g_origContactTrailDtor.store(nullptr, std::memory_order_release);
+        g_contactTrailMgrStates->Clear();
+    }
 
     if (ribbonDrained) {
         g_spawnRibbonRateDistHook->reset();
