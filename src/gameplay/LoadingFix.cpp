@@ -29,17 +29,6 @@ namespace {
 // Verified NFS14.exe v1.4.0.0 x64 Addresses, Bounds, Offsets & Signatures
 // ============================================================================
 
-constexpr uintptr_t kExeScanStart  = 0x140000000ULL;
-constexpr uintptr_t kExeScanEnd    = 0x1420BD000ULL;
-constexpr uintptr_t kRdataStart    = 0x1413AA000ULL;
-constexpr uintptr_t kRdataEnd      = 0x1419F0288ULL;
-constexpr uintptr_t kDataStart     = 0x1419F1000ULL;
-constexpr uintptr_t kDataEnd       = 0x141DF9CA0ULL;
-constexpr uintptr_t kTypeInfoStart = 0x141F27000ULL;
-constexpr uintptr_t kTypeInfoEnd   = 0x1420279F8ULL;
-constexpr uintptr_t kFieldInfStart = 0x142028000ULL;
-constexpr uintptr_t kFieldInfEnd   = 0x142092228ULL;
-
 constexpr uintptr_t kMinValidUserAddr = 0x10000ULL;
 constexpr uintptr_t kMaxValidUserAddr = 0x00007FFFFFFEFFFFULL;
 
@@ -147,9 +136,9 @@ constexpr uintptr_t kClassInfoMeshStreamSet       = 0x141F8D4F0ULL;
 constexpr uintptr_t kVtableTextureStreamSet       = 0x1414D6270ULL;
 constexpr uintptr_t kVtableMeshStreamSet          = 0x1414E1C20ULL;
 
-constexpr size_t kFallbackOffTexMaxPendingLoad    = 0x44ULL;
-constexpr size_t kFallbackOffTexMaxPendingUnload  = 0x48ULL;
-constexpr size_t kFallbackOffMeshMaxPendingLoad   = 0x3CULL;
+constexpr size_t kOffTexMaxPendingLoad            = 0x44ULL;
+constexpr size_t kOffTexMaxPendingUnload          = 0x48ULL;
+constexpr size_t kOffMeshMaxPendingLoad           = 0x3CULL;
 
 constexpr uint32_t kTargetTexturePendingLoads     = 64U;
 constexpr uint32_t kMaxSafeTexturePendingLoads    = 256U; // <= 3.1% of 8,192-slot fixed_vector
@@ -233,18 +222,8 @@ struct ThreadPollSlot {
 };
 ThreadPollSlot g_pollSlots[8]{};
 
-struct LoadingReflectionOffsets {
-    const fb::ClassInfo* ciTexStream      = nullptr;
-    const fb::ClassInfo* ciMeshStream     = nullptr;
-    size_t               offTexMaxPendingLoad   = kFallbackOffTexMaxPendingLoad;
-    size_t               offTexMaxPendingUnload = kFallbackOffTexMaxPendingUnload;
-    size_t               offMeshMaxPendingLoad  = kFallbackOffMeshMaxPendingLoad;
-    bool                 canCallGetContainer    = false;
-};
-
-LoadingReflectionOffsets g_refl{};
-std::once_flag           g_resolveReflOnce;
-std::atomic<bool>        g_reflReady{false};
+std::once_flag           g_initSyncOnce;
+std::atomic<bool>        g_canCallGetContainer{false};
 SRWLOCK                  g_settingsSyncLock = SRWLOCK_INIT;
 std::atomic<int64_t>     g_nextSettingsSyncQpc{0};
 std::atomic<int64_t>     g_qpcFrequency{0};
@@ -261,183 +240,27 @@ struct SyncApplyResult {
 };
 
 // ============================================================================
-// .pdata, Hook Rollback & Reflection Verification Helpers
+// Low-Level Pointer & Settings Sync Helpers
 // ============================================================================
 
 constexpr bool IsCanonicalUserPtr(uintptr_t addr) noexcept {
     return addr >= kMinValidUserAddr && addr <= kMaxValidUserAddr;
 }
 
-bool IsValidRdataCString(const mem::ReadableRangeCache& cache, const char* str) noexcept {
-    const auto addr = reinterpret_cast<uintptr_t>(str);
-    if (!mem::IsRangeWithin(addr, 2, kRdataStart, kRdataEnd)) {
-        return false;
-    }
-    const size_t maxLen = std::min<size_t>(128, kRdataEnd - addr);
-    if (!cache.IsReadable(addr, maxLen) || str[0] == '\0') {
-        return false;
-    }
-    for (size_t i = 0; i < maxLen; ++i) {
-        const unsigned char c = static_cast<unsigned char>(str[i]);
-        if (c == '\0') {
-            return i >= 2;
-        }
-        if (c < 0x20 || c > 0x7E) {
-            return false;
-        }
-    }
-    return false;
-}
-
-const char* SafeGetTypeInfoName(const mem::ReadableRangeCache& cache, const fb::TypeInfo* ti) noexcept {
-    const auto tiAddr = reinterpret_cast<uintptr_t>(ti);
-    const bool inKnownRange =
-        mem::IsRangeWithin(tiAddr, sizeof(fb::TypeInfo), kTypeInfoStart, kTypeInfoEnd) ||
-        mem::IsRangeWithin(tiAddr, sizeof(fb::TypeInfo), kDataStart, kDataEnd);
-    if (!inKnownRange || !cache.IsReadable(tiAddr, sizeof(fb::TypeInfo))) {
-        return nullptr;
-    }
-
-    const fb::TypeInfo::TypeInfoData* data = ti->getTypeInfoData();
-    const auto dataAddr = reinterpret_cast<uintptr_t>(data);
-    const bool validDataRange =
-        mem::IsRangeWithin(dataAddr, sizeof(fb::TypeInfo::TypeInfoData), kTypeInfoStart, kTypeInfoEnd) ||
-        mem::IsRangeWithin(dataAddr, sizeof(fb::TypeInfo::TypeInfoData), kDataStart, kDataEnd) ||
-        mem::IsRangeWithin(dataAddr, sizeof(fb::TypeInfo::TypeInfoData), kRdataStart, kRdataEnd);
-    if (!validDataRange || !cache.IsReadable(dataAddr, sizeof(fb::TypeInfo::TypeInfoData))) {
-        return nullptr;
-    }
-    return IsValidRdataCString(cache, data->name) ? data->name : nullptr;
-}
-
-const char* SafeGetClassInfoName(const mem::ReadableRangeCache& cache, const fb::ClassInfo* ci) noexcept {
-    const auto ciAddr = reinterpret_cast<uintptr_t>(ci);
-    if (!mem::IsRangeWithin(ciAddr, sizeof(fb::ClassInfo), kTypeInfoStart, kTypeInfoEnd) ||
-        !cache.IsReadable(ciAddr, sizeof(fb::ClassInfo))) {
-        return nullptr;
-    }
-
-    const fb::ClassInfoData* data = ci->getClassInfoData();
-    const auto dataAddr = reinterpret_cast<uintptr_t>(data);
-    if (!mem::IsRangeWithin(dataAddr, sizeof(fb::ClassInfoData), kTypeInfoStart, kTypeInfoEnd) ||
-        !cache.IsReadable(dataAddr, sizeof(fb::ClassInfoData))) {
-        return nullptr;
-    }
-    return IsValidRdataCString(cache, data->basicInfo.name) ? data->basicInfo.name : nullptr;
-}
-
-size_t FindVerifiedFieldOffset(
-    const mem::ReadableRangeCache& cache,
-    const fb::ClassInfo* ci,
-    const char* expectedClassName,
-    const char* fieldName,
-    const char* expectedTypeName) noexcept {
-    const char* cname = SafeGetClassInfoName(cache, ci);
-    if (!cname || std::strcmp(cname, expectedClassName) != 0) {
-        return 0;
-    }
-
-    const fb::ClassInfoData* data = ci->getClassInfoData();
-    const fb::u16 totalSize       = data->basicInfo.totalSize;
-    const fb::u8 count            = data->basicInfo.fieldCount;
-    const fb::FieldInfoData* flds = data->fields;
-    const auto fieldsAddr         = reinterpret_cast<uintptr_t>(flds);
-
-    if (count == 0 || !flds) {
-        return 0;
-    }
-
-    const size_t span = static_cast<size_t>(count) * sizeof(fb::FieldInfoData);
-    if (!mem::IsRangeWithin(fieldsAddr, span, kFieldInfStart, kFieldInfEnd) ||
-        !cache.IsReadable(fieldsAddr, span)) {
-        return 0;
-    }
-
-    for (fb::u8 i = 0; i < count; ++i) {
-        const char* fname = flds[i].name;
-        if (!IsValidRdataCString(cache, fname) || std::strcmp(fname, fieldName) != 0) {
-            continue;
-        }
-        const size_t off = static_cast<size_t>(flds[i].fieldOffset);
-        if (off < sizeof(fb::DataContainer) || (totalSize > 0 && off >= totalSize)) {
-            continue;
-        }
-        if (expectedTypeName != nullptr && flds[i].fieldTypePtr != nullptr) {
-            const char* ftype = SafeGetTypeInfoName(cache, flds[i].fieldTypePtr);
-            if (!ftype || std::strcmp(ftype, expectedTypeName) != 0) {
-                continue;
-            }
-        }
-        return off;
-    }
-    return 0;
-}
-
-void PopulateLoadingReflectionBody(const mem::ReadableRangeCache* cache) noexcept {
-    const auto* ciTex  = reinterpret_cast<const fb::ClassInfo*>(kClassInfoTextureStreamSet);
-    const auto* ciMesh = reinterpret_cast<const fb::ClassInfo*>(kClassInfoMeshStreamSet);
-
-    size_t offTexLoad = FindVerifiedFieldOffset(
-        *cache, ciTex, "TextureStreamingSettings", "MaxPendingLoadCount", "Uint32");
-    if (offTexLoad == 0) {
-        offTexLoad = FindVerifiedFieldOffset(
-            *cache, ciTex, "TextureStreamingSettings", "MaxPendingLoadCount", "Int32");
-    }
-    size_t offTexUnload = FindVerifiedFieldOffset(
-        *cache, ciTex, "TextureStreamingSettings", "MaxPendingUnloadCount", "Uint32");
-    if (offTexUnload == 0) {
-        offTexUnload = FindVerifiedFieldOffset(
-            *cache, ciTex, "TextureStreamingSettings", "MaxPendingUnloadCount", "Int32");
-    }
-    if (offTexLoad != 0 && offTexUnload != 0) {
-        g_refl.ciTexStream            = ciTex;
-        g_refl.offTexMaxPendingLoad   = offTexLoad;
-        g_refl.offTexMaxPendingUnload = offTexUnload;
-    }
-
-    size_t offMeshLoad = FindVerifiedFieldOffset(
-        *cache, ciMesh, "MeshStreamingSettings", "MaxPendingLoadCount", "Uint32");
-    if (offMeshLoad == 0) {
-        offMeshLoad = FindVerifiedFieldOffset(
-            *cache, ciMesh, "MeshStreamingSettings", "MaxPendingLoadCount", "Int32");
-    }
-    if (offMeshLoad != 0) {
-        g_refl.ciMeshStream          = ciMesh;
-        g_refl.offMeshMaxPendingLoad = offMeshLoad;
-    }
-
-    if (cache->IsReadable(kAddrSettingsGetContainer, sizeof(kSigSettingsGetContainer)) &&
-        std::memcmp(
-            reinterpret_cast<const void*>(kAddrSettingsGetContainer),
-            kSigSettingsGetContainer,
-            sizeof(kSigSettingsGetContainer)) == 0) {
-        g_refl.canCallGetContainer = true;
-    }
-}
-
-bool PopulateLoadingReflectionSeh(const mem::ReadableRangeCache* cache) noexcept {
-    __try {
-        PopulateLoadingReflectionBody(cache);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-void EnsureLoadingReflectionResolved() {
-    std::call_once(g_resolveReflOnce, []() {
+void EnsureLoadingSyncInitialized() {
+    std::call_once(g_initSyncOnce, []() {
         LARGE_INTEGER freq{};
         if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
             g_qpcFrequency.store(freq.QuadPart, std::memory_order_release);
         }
 
-        mem::ReadableRangeCache cache;
-        cache.Build(kExeScanStart, kExeScanEnd);
-        if (!PopulateLoadingReflectionSeh(&cache)) {
-            log::Warn("LoadingFix: SEH caught exception during reflection verification; skipping settings sync.");
-            return;
+        if (mem::IsMemoryReadable(kAddrSettingsGetContainer, sizeof(kSigSettingsGetContainer)) &&
+            std::memcmp(
+                reinterpret_cast<const void*>(kAddrSettingsGetContainer),
+                kSigSettingsGetContainer,
+                sizeof(kSigSettingsGetContainer)) == 0) {
+            g_canCallGetContainer.store(true, std::memory_order_release);
         }
-        g_reflReady.store(true, std::memory_order_release);
     });
 }
 
@@ -445,17 +268,19 @@ bool ApplyLoadingStreamingSettingsSeh(SyncApplyResult* outResult) noexcept {
     __try {
         void* settingsMgr = *reinterpret_cast<void* const*>(kSettingsManagerSingleton);
         const bool validMgr = IsCanonicalUserPtr(reinterpret_cast<uintptr_t>(settingsMgr));
+        const bool canGetContainer = g_canCallGetContainer.load(std::memory_order_acquire);
         const auto getContainer = reinterpret_cast<FnSettingsGetCont>(kAddrSettingsGetContainer);
 
         // 1. TextureStreamingSettings::MaxPendingLoadCount / MaxPendingUnloadCount (4 -> 64)
         uintptr_t texAddr = *reinterpret_cast<const uintptr_t*>(kGlobalTextureStreamingSetPtr);
-        if (!IsCanonicalUserPtr(texAddr) && validMgr && g_refl.canCallGetContainer && g_refl.ciTexStream != nullptr) {
-            texAddr = reinterpret_cast<uintptr_t>(getContainer(settingsMgr, g_refl.ciTexStream));
+        if (!IsCanonicalUserPtr(texAddr) && validMgr && canGetContainer) {
+            texAddr = reinterpret_cast<uintptr_t>(
+                getContainer(settingsMgr, reinterpret_cast<const fb::ClassInfo*>(kClassInfoTextureStreamSet)));
         }
         if (IsCanonicalUserPtr(texAddr) &&
             *reinterpret_cast<const uintptr_t*>(texAddr) == kVtableTextureStreamSet) {
-            auto* maxLoad   = reinterpret_cast<uint32_t*>(texAddr + g_refl.offTexMaxPendingLoad);
-            auto* maxUnload = reinterpret_cast<uint32_t*>(texAddr + g_refl.offTexMaxPendingUnload);
+            auto* maxLoad   = reinterpret_cast<uint32_t*>(texAddr + kOffTexMaxPendingLoad);
+            auto* maxUnload = reinterpret_cast<uint32_t*>(texAddr + kOffTexMaxPendingUnload);
             const uint32_t curLoad    = *maxLoad;
             const uint32_t curUnload  = *maxUnload;
             const uint32_t nextLoad   = std::clamp(std::max(curLoad, kTargetTexturePendingLoads), 4U, kMaxSafeTexturePendingLoads);
@@ -473,12 +298,13 @@ bool ApplyLoadingStreamingSettingsSeh(SyncApplyResult* outResult) noexcept {
 
         // 2. MeshStreamingSettings::MaxPendingLoadCount (4 -> 16, strictly clamped <= 16!)
         uintptr_t meshAddr = *reinterpret_cast<const uintptr_t*>(kGlobalMeshStreamingSetPtr);
-        if (!IsCanonicalUserPtr(meshAddr) && validMgr && g_refl.canCallGetContainer && g_refl.ciMeshStream != nullptr) {
-            meshAddr = reinterpret_cast<uintptr_t>(getContainer(settingsMgr, g_refl.ciMeshStream));
+        if (!IsCanonicalUserPtr(meshAddr) && validMgr && canGetContainer) {
+            meshAddr = reinterpret_cast<uintptr_t>(
+                getContainer(settingsMgr, reinterpret_cast<const fb::ClassInfo*>(kClassInfoMeshStreamSet)));
         }
         if (IsCanonicalUserPtr(meshAddr) &&
             *reinterpret_cast<const uintptr_t*>(meshAddr) == kVtableMeshStreamSet) {
-            auto* maxMeshLoad = reinterpret_cast<uint32_t*>(meshAddr + g_refl.offMeshMaxPendingLoad);
+            auto* maxMeshLoad = reinterpret_cast<uint32_t*>(meshAddr + kOffMeshMaxPendingLoad);
             const uint32_t curMesh  = *maxMeshLoad;
             const uint32_t nextMesh = std::clamp(std::max(curMesh, kTargetMeshPendingLoads), 4U, kMaxSafeMeshPendingLoads);
             if (curMesh != nextMesh) {
@@ -500,10 +326,7 @@ void SyncLoadingSettingsThrottled() {
         return;
     }
 
-    EnsureLoadingReflectionResolved();
-    if (!g_reflReady.load(std::memory_order_acquire)) {
-        return;
-    }
+    EnsureLoadingSyncInitialized();
 
     const int64_t freq = g_qpcFrequency.load(std::memory_order_acquire);
     LARGE_INTEGER now{};
