@@ -346,7 +346,6 @@ void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
 // ============================================================================
 
 constexpr int32_t kFieldHash_InterpolatedOut = 0x1DD6C2C8;
-constexpr uint32_t kLegacyFrostyOptInMagic = 0xBADBADAFU;
 constexpr uint32_t kWorldSpaceTransformTag = 0xAFAFAFAFU;
 
 struct alignas(16) TransformMultiplierEntityDataNative {
@@ -451,12 +450,7 @@ void __fastcall Hook_TransformMul_OnCreate(TransformMultiplierNative* self, cons
 
     ru::fb_patch::NotifyEntityBus(info.entityBus, self->m_data);
 
-    // Opt in via standalone runtime BlueprintPatcher OR legacy Frosty magic value for compatibility.
-    const uint32_t transZBits = self->m_data->m_in1.trans.simdValue.m128_u32[2];
-    const bool shouldOptIn =
-        ru::fb_patch::IsInterpolatedMultiplierData(self->m_data) || (transZBits == kLegacyFrostyOptInMagic);
-
-    if (shouldOptIn) {
+    if (ru::fb_patch::IsInterpolatedMultiplierData(self->m_data)) {
         auto st = s_transformMulStates->GetOrCreateShared(self);
         st->ResetForCreate();
         st->optedIn = true;
