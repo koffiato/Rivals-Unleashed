@@ -363,6 +363,7 @@ void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
     float dzD = abs(zD - zC);
     float minDzX = min(dzL, dzR);
     float minDzY = min(dzU, dzD);
+    float geomNdotV = -1.0;
     if (max(minDzX, minDzY) < 0.04 * zC) {
         float sx = (dzR < dzL) ? 1.0 : -1.0;
         float sy = (dzD < dzU) ? 1.0 : -1.0;
@@ -377,6 +378,7 @@ void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
         if (ngLenSq > 1e-12) {
             float3 nGeom = nGeomRaw * rsqrt(ngLenSq);
             if (dot(nGeom, V) < 0.0) nGeom = -nGeom;
+            geomNdotV = dot(nGeom, V);
             float geomTrust = saturate((dot(N, nGeom) - 0.25) * (1.0 / 0.35));
             N = normalize(lerp(nGeom, N, geomTrust));
         }
@@ -385,6 +387,7 @@ void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
     float NdotV = dot(N, V);
     if (NdotV < 0.05) {
         N = normalize(N + V * (0.05 - NdotV));
+        NdotV = 0.05;
     }
 
     // Frostbite GB2.w encodes matId / 255.0; matId >= 5 is backlit foliage/vegetation.
@@ -396,8 +399,22 @@ void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
     float stepJitter  = noise.y;
     float bitDither   = frac(noise.x * 13.37 + noise.y * 7.13);
 
-    float baseThick = min(g_thickness * (1.0 + g_thicknessDistScale * zC), g_maxThickness);
-    if (isFoliage) baseThick *= 0.45;
+    // Drive grazing thickness from smooth geometric NdotV so wet/raindrop normal maps never wobble thickness.
+    // Steep surfaces keep richer thickness for close curved geometry (wheel arches, fender creases);
+    // grazing surfaces stay thin for small floating parts (wing mirrors, spoilers) and expand up to
+    // solidThick only when contiguous depth-coherent occluder span confirms a large solid body.
+    float smoothNdotV = (geomNdotV >= 0.0) ? geomNdotV : NdotV;
+    float grazing     = 1.0 - smoothstep(0.08, 0.50, smoothNdotV);
+
+    float baseThin   = min(g_thickness * (1.0 + g_thicknessDistScale * zC), g_maxThickness);
+    float thinThick  = lerp(min(0.38 * g_effectRadius * (1.0 + g_thicknessDistScale * zC), 0.68), baseThin, grazing);
+    float solidThick = lerp(min(0.45 * g_effectRadius, 0.72), min(1.00 * g_effectRadius, 1.20), grazing);
+    if (isFoliage) {
+        thinThick *= 0.45;
+        solidThick = thinThick;
+    }
+
+    float contDepthThresh = 0.28 * g_effectRadius;
 
     float visSum = 0.0;
     float weightSum = 0.0;
@@ -421,8 +438,8 @@ void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
         float3 projNHat = projN * rcp(projNLen);
         float3 T_n      = cross(projNHat, axis);
 
-        float vnThick = dot(V, projNHat) * baseThick;
-        float vtThick = dot(V, T_n)      * baseThick;
+        float vnUnit = dot(V, projNHat);
+        float vtUnit = dot(V, T_n);
 
         uint bitmask = 0u;
         float sJit = frac(stepJitter + float(slice) * 0.61803398875);
@@ -433,11 +450,17 @@ void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
             float horizonU = (sideIdx == 0) ? 1.0 : 0.0;
             float2 sideUvDir = uvDir * side;
 
+            // March outside-in (step 5 -> 0) so each occluder's upper body span is known by the time
+            // we evaluate its lower contact edge, using only 3 scalar registers (zero extra fetches).
+            float prevZ  = -1e6;
+            float runFn0 = 0.0;
+            float runFt0 = 0.0;
+
             [unroll]
-            for (int step = 0; step < 6; ++step) {
+            for (int step = 5; step >= 0; --step) {
                 float t0 = (float(step) + sJit) * (1.0 / 6.0);
                 float distPx = max(1.25 + float(step) * 0.75, (t0 * t0) * effectiveRadiusPx);
-                if (distPx > effectiveRadiusPx) break;
+                if (distPx > effectiveRadiusPx) continue;
 
                 float2 tapUv = sampleUv + distPx * sideUvDir;
                 float mip = clamp(log2(max(distPx * 0.25, 1.0)) - g_mipBias, 0.0, 4.0);
@@ -448,25 +471,42 @@ void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
                 float  distSq  = dot(D_front, D_front);
 
                 float normD2 = distSq * invR2;
-                if (normD2 >= 1.0) continue;
+                if (normD2 >= 1.0) { prevZ = -1e6; continue; }
 
                 float fnRaw = dot(D_front, projNHat);
-                if (fnRaw <= 0.0) continue;
-                if (dot(D_front, T_slice) * side <= 0.0) continue;
+                if (fnRaw <= 0.0 || dot(D_front, T_slice) * side <= 0.0) { prevZ = -1e6; continue; }
 
                 // Exact cosine-weighted sector mapping: u = 0.5 + 0.5 * sin(gamma)
                 float ftRaw = dot(D_front, T_n);
+
+                float spanSq = 0.0;
+                if (abs(sz - prevZ) < contDepthThresh) {
+                    float dFn = fnRaw - runFn0;
+                    float dFt = ftRaw - runFt0;
+                    spanSq = dFn * dFn + dFt * dFt;
+                } else {
+                    runFn0 = fnRaw;
+                    runFt0 = ftRaw;
+                }
+                prevZ = sz;
+
+                // Contiguous world-space occluder extent: 0.16m^2 (0.0256) -> 0.354m^2 (0.1256).
+                float solidness = saturate((spanSq - 0.0256) * 10.0);
+                float thick     = lerp(thinThick, solidThick, solidness);
+
                 float ft    = ftRaw * rsqrt(fnRaw * fnRaw + ftRaw * ftRaw);
                 float uf    = 0.5 + 0.5 * ft;
 
-                float bnRaw = fnRaw - vnThick;
+                float bnRaw = fnRaw - vnUnit * thick;
                 float ub    = horizonU;
                 if (bnRaw > 0.0) {
-                    float btRaw = ftRaw - vtThick;
+                    float btRaw = ftRaw - vtUnit * thick;
                     ub = 0.5 + 0.5 * (btRaw * rsqrt(bnRaw * bnRaw + btRaw * btRaw));
                 }
 
-                float falloff = 1.0 - normD2;
+                // Hybrid distance falloff: linear (1 - normD2) on grounded solid grazing floors,
+                // tighter ~(1 - normD2)^1.5 curve on steep surfaces and thin floating objects.
+                float falloff = (1.0 - normD2) * (1.0 - 0.5 * normD2 * (1.0 - solidness * grazing));
                 uf = lerp(ub, uf, falloff);
 
                 float u0 = min(uf, ub);
