@@ -318,6 +318,8 @@ ru::NoDestruct<SafetyHookMid> g_lfoNodeRateHook{};
 ru::NoDestruct<SafetyHookMid> g_eventDelayShiftHook{};
 ru::NoDestruct<SafetyHookMid> g_samplerPosHook{};
 ru::NoDestruct<SafetyHookMid> g_soundDataMgrPostUpdateHook{};
+ru::NoDestruct<SafetyHookMid> g_waveCacheLruMinHook{};
+ru::NoDestruct<SafetyHookMid> g_waveCacheBudgetHook{};
 
 struct EventDelaySlotEntry {
     uintptr_t slotAddr;
@@ -376,6 +378,28 @@ constexpr uintptr_t kAddrSoundDataMgrPrimeChunkEnd   = 0x141088585ULL;
 constexpr uintptr_t kAddrSoundDataMgrUpdateBegin     = 0x14108CEB0ULL; // .pdata 0x14108CEB0..0x14108D907
 constexpr uintptr_t kAddrSoundDataMgrUpdateEnd       = 0x14108D907ULL;
 constexpr uintptr_t kAddrSoundDataMgrPostUpdateHook  = 0x14108D8CDULL; // post-unlock `mov rcx,[rbp+0x98]; xor rcx,rsp`
+// Verified SoundDataManager::update WaveCache LRU & budget sites (NFS-MED-05, .pdata 0x14108CEB0..0x14108D907):
+// - 0x14108D35D (27B clear to 0x14108D378): unsigned 8-bit min(r12b, wave->lruGen) inverts LRU into LIFO after 255 epoch wraps.
+// - 0x14108D5E2 (29B clear to 0x14108D5FF): unsigned `budget - used` underflows to 0xFFFFxxxx when used > budget, skipping eviction.
+constexpr uintptr_t kAddrWaveCacheLruMinSite         = 0x14108D35DULL;
+constexpr uintptr_t kAddrWaveCacheLruMinResume       = 0x14108D372ULL;
+constexpr uintptr_t kAddrWaveCacheBudgetSite         = 0x14108D5E2ULL;
+constexpr uintptr_t kAddrWaveCacheBudgetNoEvict      = 0x14108D5F2ULL;
+constexpr uintptr_t kAddrWaveCacheBudgetEvict        = 0x14108D5FFULL;
+constexpr uint8_t kExpectedWaveCacheLruMin[21] = {
+    0x41, 0x0F, 0xB6, 0x55, 0x26, // movzx edx, byte ptr [r13 + 0x26]
+    0x8B, 0xCA,                   // mov ecx, edx
+    0x41, 0x0F, 0xB6, 0xC4,       // movzx eax, r12b
+    0x44, 0x3A, 0xE2,             // cmp r12b, dl
+    0x0F, 0x42, 0xC8,             // cmovb ecx, eax
+    0x44, 0x0F, 0xB6, 0xE1,       // movzx r12d, cl
+};
+constexpr uint8_t kExpectedWaveCacheBudget[16] = {
+    0x8B, 0x8E, 0x50, 0x03, 0x00, 0x00, // mov ecx, dword ptr [rsi + 0x350]
+    0x2B, 0x8E, 0x58, 0x03, 0x00, 0x00, // sub ecx, dword ptr [rsi + 0x358]
+    0x3B, 0xCF,                         // cmp ecx, edi
+    0x72, 0x0D,                         // jb 0x14108d5ff
+};
 constexpr uintptr_t kVtableSoundEntityData           = 0x14176CBD0ULL;
 constexpr uintptr_t kVtableSoundPatchConfigAsset     = 0x141777840ULL;
 constexpr uintptr_t kVtableAudioGraphAssetParamCfg   = 0x141776350ULL;
@@ -1860,6 +1884,77 @@ void InstallAudioShutdownHangFixes() {
               musicOk ? 1 : 0, audioCoreOk ? 1 : 0);
 }
 
+void OnWaveCacheLruMinMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    uint8_t waveGen  = 0u;
+    uint8_t evictGen = 0u;
+    if (!ru::seh::SafeReadU8(ctx.r13 + 0x26ULL, waveGen) ||
+        !ru::seh::SafeReadU8(ctx.rsi + 0x372ULL, evictGen)) {
+        return;
+    }
+
+    // Vanilla initializes r12 = 0x000000FF (bit 16 == 0) before the wave scan and only reads r12b
+    // at 0x14108D624. Bit 16 distinguishes "first candidate seen" from an unvisited initial 0xFF.
+    const bool hasBest     = (ctx.r12 & 0x10000ULL) != 0ULL;
+    const uint8_t bestGen  = static_cast<uint8_t>(ctx.r12 & 0xFFULL);
+    const uint8_t distNew  = static_cast<uint8_t>(waveGen - evictGen);
+    const uint8_t distBest = static_cast<uint8_t>(bestGen - evictGen);
+    if (!hasBest || distNew < distBest) {
+        ctx.r12 = 0x10000ULL | static_cast<uint64_t>(waveGen);
+    }
+
+    ctx.rdx = static_cast<uint64_t>(waveGen);
+    ctx.rip = kAddrWaveCacheLruMinResume;
+}
+
+void OnWaveCacheBudgetMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    uint32_t budget = 0u;
+    uint32_t used   = 0u;
+    if (!ru::seh::SafeReadU32(ctx.rsi + 0x350ULL, budget) ||
+        !ru::seh::SafeReadU32(ctx.rsi + 0x358ULL, used) ||
+        used < budget) {
+        return;
+    }
+
+    // Saturate (budget - used) to 0 instead of letting unsigned subtraction underflow to 0xFFFFxxxx.
+    ctx.rip = (static_cast<uint32_t>(ctx.rdi) > 0u) ? kAddrWaveCacheBudgetEvict : kAddrWaveCacheBudgetNoEvict;
+}
+
+void InstallSoundDataWaveCacheLruFixes() {
+    if (!ru::hooks::VerifyFunctionPdataContaining(
+            kAddrWaveCacheLruMinSite,
+            kAddrSoundDataMgrUpdateBegin,
+            kAddrSoundDataMgrUpdateEnd,
+            "SoundDataManager::update",
+            true)) {
+        return;
+    }
+
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 200);
+    if (tx.AddMidVerified(
+            g_waveCacheLruMinHook,
+            kAddrWaveCacheLruMinSite,
+            kExpectedWaveCacheLruMin,
+            sizeof(kExpectedWaveCacheLruMin),
+            &OnWaveCacheLruMinMid,
+            "SoundDataManager::waveCacheLruMin") &&
+        tx.AddMidVerified(
+            g_waveCacheBudgetHook,
+            kAddrWaveCacheBudgetSite,
+            kExpectedWaveCacheBudget,
+            sizeof(kExpectedWaveCacheBudget),
+            &OnWaveCacheBudgetMid,
+            "SoundDataManager::waveCacheBudget")) {
+        tx.Commit();
+        log::Info("GinsuAudioFix: SoundDataManager WaveCache 8-bit LRU wrap & budget underflow guards installed.");
+    } else {
+        tx.Rollback();
+        log::Warn("GinsuAudioFix: SoundDataManager WaveCache LRU/budget verification failed; rolled back.");
+    }
+}
+
 void InstallUiPlaybackChunkPrePrime() {
     if (!ru::hooks::VerifyFunctionPdataContaining(kAddrSoundDataMgrPrimeChunk, kAddrSoundDataMgrPrimeChunk, kAddrSoundDataMgrPrimeChunkEnd, "GinsuAudioFix", true) ||
         !ru::hooks::VerifyPrologueBytes(
@@ -1951,6 +2046,7 @@ void ApplyGinsuAudioFixes() {
     InstallSamplerNodePositionFix();
     InstallVoiceBudgetCadenceFix();
     InstallAudioShutdownHangFixes();
+    InstallSoundDataWaveCacheLruFixes();
     InstallUiPlaybackChunkPrePrime();
 }
 
@@ -1987,6 +2083,8 @@ void ShutdownGinsuAudioFixes() {
     }
 
     ru::NoDestruct<SafetyHookMid>* const kMidHooks[] = {
+        &g_waveCacheBudgetHook,
+        &g_waveCacheLruMinHook,
         &g_musicManagerDtorWaitHook,
         &g_audioCoreShutdownWaitHook,
         &g_soundDataMgrPostUpdateHook,
