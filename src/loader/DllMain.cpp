@@ -23,6 +23,7 @@
 #include "display/SmaaT2xFix.h"
 #include "display/Tonemapper.h"
 #include "frostbite/BlueprintPatcher.h"
+#include "frostbite/CasBundleCacheFix.h"
 #include "frostbite/EnlightenFix.h"
 #include "frostbite/PathfindingFix.h"
 #include "frostbite/TerrainVtFix.h"
@@ -116,6 +117,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         "EnlightenFix",
         [](const Config&) { frostbite::InstallEnlightenHooks(); },
         []() { frostbite::ShutdownEnlightenHooks(); },
+    },
+    {
+        "CasBundleCacheFix",
+        [](const Config&) { frostbite::InstallCasBundleCacheFix(); },
+        []() { frostbite::ShutdownCasBundleCacheFix(); },
     },
     {
         "EventSpawnerFix",
