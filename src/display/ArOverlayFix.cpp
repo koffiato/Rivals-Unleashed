@@ -37,6 +37,15 @@ constexpr uintptr_t kRdataEnd     = 0x1419F0288ULL;
 constexpr uintptr_t kAddrRacingFeaturesDrawArOverlays    = 0x1406A3980ULL;
 constexpr uintptr_t kAddrRacingFeaturesDrawArOverlaysEnd = 0x1406A39F6ULL;
 
+// Verified ClientUIScreenRenderEntity::update billboard transform chunk (.pdata 0x14039DEE0..0x14039E64C, NFS-MED-08):
+// Two unguarded `1.0f / sqrt(lenSq)` normalizations for UIScreenViewMode == 2 (world-space camera-facing billboards):
+// - 0x14039E12D: dir = normalize(camPos - screenPos) in xmm12 (divides by 0 when camPos == screenPos)
+// - 0x14039E1C0: right = normalize(cross(dir, up)) in xmm3 (divides by 0 when camera is directly above/below screen, e.g. PhotoMode)
+constexpr uintptr_t kAddrUiScreenBillboardBegin     = 0x14039DEE0ULL;
+constexpr uintptr_t kAddrUiScreenBillboardEnd       = 0x14039E64CULL;
+constexpr uintptr_t kAddrUiScreenBillboardDirNorm   = 0x14039E12DULL;
+constexpr uintptr_t kAddrUiScreenBillboardRightNorm = 0x14039E1C0ULL;
+
 // Verified RenderView jitter & matrix refresh routines for post-SMAA-T2x AR overlay de-jitter:
 // - 0x1405AF660: RenderView::setJitterOffset (37-byte leaf: writes float2 [rcx+0x40], sets [rcx+0x90] |= 9)
 // - 0x1405B22C0..0x1405B278E: RenderView::updateMatrices (rebuilds projection/viewProj matrices from [rcx+0x40])
@@ -139,7 +148,10 @@ float main(float4 pos : SV_Position) : SV_Depth {
 )HLSL";
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookInline> g_drawArOverlaysHook{};
+ru::NoDestruct<SafetyHookMid>    g_uiBillboardDirNormHook{};
+ru::NoDestruct<SafetyHookMid>    g_uiBillboardRightNormHook{};
 std::atomic<bool>              g_canCallRenderViewUpdateMatrices{false};
 std::atomic<bool>              g_canCallRenderViewSetJitterOffset{false};
 
@@ -906,6 +918,75 @@ void __fastcall Hooked_RacingFeaturesDrawArOverlays(
 
 } // namespace
 
+void OnUiBillboardDirNormMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeArOverlayHookCalls);
+    const float lenSq = ctx.xmm2.f32[0];
+    if (!(lenSq > 1e-12f)) {
+        ctx.xmm12.f32[0] = 0.0f;
+        ctx.xmm12.f32[1] = 0.0f;
+        ctx.xmm12.f32[2] = 1.0f;
+        ctx.xmm12.f32[3] = 0.0f;
+        ctx.xmm2.f32[0]  = 1.0f;
+    }
+}
+
+void OnUiBillboardRightNormMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeArOverlayHookCalls);
+    const float lenSq = ctx.xmm2.f32[0];
+    if (!(lenSq > 1e-12f)) {
+        ctx.xmm3.f32[0] = 1.0f;
+        ctx.xmm3.f32[1] = 0.0f;
+        ctx.xmm3.f32[2] = 0.0f;
+        ctx.xmm3.f32[3] = 0.0f;
+        ctx.xmm2.f32[0] = 1.0f;
+    }
+}
+
+void InstallUiBillboardNanGuard() {
+    static constexpr uint8_t kSigDirNorm[18] = {
+        0xF3, 0x0F, 0x51, 0xC2,                         // sqrtss xmm0, xmm2
+        0xF3, 0x0F, 0x10, 0x54, 0x24, 0x30,             // movss xmm2, [rsp+0x30]
+        0xC7, 0x44, 0x24, 0x30, 0x00, 0x00, 0x00, 0x00, // mov dword ptr [rsp+0x30], 0
+    };
+    static constexpr uint8_t kSigRightNorm[15] = {
+        0xF3, 0x0F, 0x51, 0xC2,                         // sqrtss xmm0, xmm2
+        0x66, 0x0F, 0x70, 0xD6, 0x51,                   // pshufd xmm2, xmm6, 0x51
+        0x66, 0x44, 0x0F, 0x70, 0xD2, 0x55,             // pshufd xmm10, xmm2, 0x55
+    };
+
+    if (!ru::hooks::VerifyFunctionPdataContaining(
+            kAddrUiScreenBillboardDirNorm,
+            kAddrUiScreenBillboardBegin,
+            kAddrUiScreenBillboardEnd,
+            "ClientUIScreenRenderEntity::update",
+            true)) {
+        return;
+    }
+
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeArOverlayHookCalls, 200);
+    if (tx.AddMidVerified(
+            g_uiBillboardDirNormHook,
+            kAddrUiScreenBillboardDirNorm,
+            kSigDirNorm,
+            sizeof(kSigDirNorm),
+            &OnUiBillboardDirNormMid,
+            "ClientUIScreenRenderEntity::billboardDirNorm") &&
+        tx.AddMidVerified(
+            g_uiBillboardRightNormHook,
+            kAddrUiScreenBillboardRightNorm,
+            kSigRightNorm,
+            sizeof(kSigRightNorm),
+            &OnUiBillboardRightNormMid,
+            "ClientUIScreenRenderEntity::billboardRightNorm")) {
+        tx.Commit();
+        log::Info("ArOverlayFix: ClientUIScreenRenderEntity 3D billboard 1/sqrt(0) NaN guards installed.");
+    } else {
+        tx.Rollback();
+        log::Warn("ArOverlayFix: ClientUIScreenRenderEntity billboard NaN guard verification failed; rolled back.");
+    }
+}
+
 void InstallArOverlayFix() {
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;
@@ -1003,6 +1084,8 @@ void InstallArOverlayFix() {
         static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlaysEnd),
         okUpdateMatrices ? 1 : 0,
         okSetJitterOffset ? 1 : 0);
+
+    InstallUiBillboardNanGuard();
 }
 
 void ShutdownArOverlayFix() {
@@ -1011,10 +1094,18 @@ void ShutdownArOverlayFix() {
         return;
     }
 
+    if (*g_uiBillboardRightNormHook) {
+        g_uiBillboardRightNormHook->disable();
+    }
+    if (*g_uiBillboardDirNormHook) {
+        g_uiBillboardDirNormHook->disable();
+    }
     if (*g_drawArOverlaysHook) {
         g_drawArOverlaysHook->disable();
     }
-    if (ru::hooks::DrainActiveCalls(g_activeArOverlayHookCalls, 100)) {
+    if (ru::hooks::DrainActiveCalls(g_activeArOverlayHookCalls, 200)) {
+        g_uiBillboardRightNormHook->reset();
+        g_uiBillboardDirNormHook->reset();
         g_drawArOverlaysHook->reset();
     }
 
