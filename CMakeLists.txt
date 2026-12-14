@@ -57,6 +57,7 @@ add_library(ru_common STATIC
     src/core/SehMemory.cpp
     src/frostbite/Math.cpp
     src/frostbite/BlueprintPatcher.cpp
+    src/frostbite/EnlightenFix.cpp
     src/frostbite/PathfindingFix.cpp
     src/frostbite/TerrainVtFix.cpp
     src/gameplay/DiscordIpcClient.cpp

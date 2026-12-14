@@ -23,6 +23,7 @@
 #include "display/SmaaT2xFix.h"
 #include "display/Tonemapper.h"
 #include "frostbite/BlueprintPatcher.h"
+#include "frostbite/EnlightenFix.h"
 #include "frostbite/PathfindingFix.h"
 #include "frostbite/TerrainVtFix.h"
 #include "gameplay/DiscordRichPresence.h"
@@ -110,6 +111,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         "TerrainVtFix",
         [](const Config&) { frostbite::InstallVisualTerrainHooks(); },
         []() { frostbite::ShutdownVisualTerrainHooks(); },
+    },
+    {
+        "EnlightenFix",
+        [](const Config&) { frostbite::InstallEnlightenHooks(); },
+        []() { frostbite::ShutdownEnlightenHooks(); },
     },
     {
         "EventSpawnerFix",
