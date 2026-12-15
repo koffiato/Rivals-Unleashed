@@ -239,7 +239,6 @@ constexpr size_t kFallbackOffWrDxSpotShadowmap16BitEnable   = 0x0FEULL; // Boole
 constexpr size_t kFallbackOffWrSpotShadowmapResolution      = 0x1D4ULL; // Uint32
 constexpr size_t kFallbackOffWrSpotShadowmapLevel           = 0x1E0ULL; // QualityLevel (Int32)
 constexpr size_t kFallbackOffWrDynamicEnvmapResolution      = 0x0DCULL; // Uint32 (WorldRenderSettingsBase)
-constexpr size_t kFallbackOffWrDynamicEnvmapShadowRes       = 0x0E8ULL; // Uint32 (WorldRenderSettingsBase)
 constexpr size_t kFallbackOffWrDynamicEnvmapEnable          = 0x153ULL; // Boolean (WorldRenderSettingsBase)
 constexpr size_t kFallbackOffWrDynamicEnvmapShadowEnable    = 0x15AULL; // Boolean (WorldRenderSettingsBase)
 constexpr size_t kFallbackOffWrDynamicEnvmapSkyCloudEnable  = 0x15CULL; // Boolean (WorldRenderSettingsBase)
@@ -261,9 +260,7 @@ constexpr uint32_t kStockMaxSunShadowResolution             = 2048u;
 constexpr float    kStockMaxShadowViewDistance              = 250.0f;
 
 constexpr uint32_t kUnleashedDynamicEnvmapResolution        = 1024u;
-constexpr uint32_t kUnleashedDynamicEnvmapShadowResolution  = 512u;
 constexpr uint32_t kStockMaxDynamicEnvmapResolution         = 512u;
-constexpr uint32_t kStockMaxDynamicEnvmapShadowResolution   = 256u;
 constexpr float    kStockUltraPlanarReflectionViewScale     = 0.4f;
 
 constexpr size_t kFallbackOffGppsDynamicAoMethod            = 0x16CULL; // DynamicAOMethod (0=SSAO, 1=HBAO)
@@ -391,7 +388,6 @@ struct SettingsReflectionCache {
     size_t offWrSpotShadowmapResolution        = kFallbackOffWrSpotShadowmapResolution;
     size_t offWrSpotShadowmapLevel             = kFallbackOffWrSpotShadowmapLevel;
     size_t offWrDynamicEnvmapResolution        = kFallbackOffWrDynamicEnvmapResolution;
-    size_t offWrDynamicEnvmapShadowRes         = kFallbackOffWrDynamicEnvmapShadowRes;
     size_t offWrDynamicEnvmapEnable            = kFallbackOffWrDynamicEnvmapEnable;
     size_t offWrDynamicEnvmapShadowEnable      = kFallbackOffWrDynamicEnvmapShadowEnable;
     size_t offWrDynamicEnvmapSkyCloudEnable    = kFallbackOffWrDynamicEnvmapSkyCloudEnable;
@@ -1413,7 +1409,6 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
         g_settingsMeta.offWrSpotShadowmapResolution = FindVerifiedInt32FieldOffset(*cache, ciWorld, "WorldRenderSettings", "SpotLightShadowmapResolution", kFallbackOffWrSpotShadowmapResolution);
         g_settingsMeta.offWrSpotShadowmapLevel      = FindVerifiedEnumOrInt32FieldOffset(*cache, ciWorld, "WorldRenderSettings", "SpotLightShadowmapLevel", "QualityLevel", kFallbackOffWrSpotShadowmapLevel);
         g_settingsMeta.offWrDynamicEnvmapResolution = FindVerifiedInt32FieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "DynamicEnvmapResolution", kFallbackOffWrDynamicEnvmapResolution);
-        g_settingsMeta.offWrDynamicEnvmapShadowRes  = FindVerifiedInt32FieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "DynamicEnvmapShadowResolution", kFallbackOffWrDynamicEnvmapShadowRes);
         g_settingsMeta.offWrDynamicEnvmapEnable     = FindVerifiedBoolFieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "DynamicEnvmapEnable", kFallbackOffWrDynamicEnvmapEnable);
         g_settingsMeta.offWrDynamicEnvmapShadowEnable = FindVerifiedBoolFieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "DynamicEnvmapShadowEnable", kFallbackOffWrDynamicEnvmapShadowEnable);
         g_settingsMeta.offWrDynamicEnvmapSkyCloudEnable = FindVerifiedBoolFieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "DynamicEnvmapSkyCloudLayerEnable", kFallbackOffWrDynamicEnvmapSkyCloudEnable);
@@ -2211,7 +2206,7 @@ void ApplySettingsToContainer(
             // Graphics.lua only defines ReflectionQuality tiers 0..3 (Low..Ultra, with High == Ultra
             // at 512px envmap / 256px envmap shadow). Tier 4 (Unleashed) upgrades DynamicEnvmap to
             // 1024x1024 (10 mips, live-reallocated by WorldRenderer::validateSettings @ 0x1406F5B9C)
-            // and DynamicEnvmapShadow to 512x512 (0x1406F5DFB), while maintaining Ultra parity on
+            // while leaving DynamicEnvmapShadowResolution at stock and maintaining Ultra parity on
             // the remaining reflection flags if switched directly from Low/Medium.
             setU8(g_settingsMeta.offWrPlanarReflectionEnable, 1u);
             setU8(g_settingsMeta.offWrPlanarReflectionBlur, 1u);
@@ -2221,15 +2216,13 @@ void ApplySettingsToContainer(
             setU8(g_settingsMeta.offWrDynamicEnvmapLightingEnable, 1u);
             setU8(g_settingsMeta.offWrDynamicEnvmapSkyCloudEnable, 1u);
             setU32(g_settingsMeta.offWrDynamicEnvmapResolution, kUnleashedDynamicEnvmapResolution);
-            setU32(g_settingsMeta.offWrDynamicEnvmapShadowRes, kUnleashedDynamicEnvmapShadowResolution);
 
             if (reflChanged) {
                 envmapTargetsChanged = true;
                 log::Info(
                     "SettingsManager: configured WorldRenderSettings for Unleashed reflections "
-                    "(DynamicEnvmap=%u, EnvmapShadow=%u)",
-                    kUnleashedDynamicEnvmapResolution,
-                    kUnleashedDynamicEnvmapShadowResolution);
+                    "(DynamicEnvmap=%u, EnvmapShadow=stock)",
+                    kUnleashedDynamicEnvmapResolution);
             }
             g_prevReflectionOverrideApplied = true;
         } else if (g_prevReflectionOverrideApplied) {
@@ -2241,19 +2234,11 @@ void ApplySettingsToContainer(
                     restoredAny = true;
                 }
             }
-            if (g_settingsMeta.offWrDynamicEnvmapShadowRes != 0) {
-                auto* p = reinterpret_cast<uint32_t*>(bytes + g_settingsMeta.offWrDynamicEnvmapShadowRes);
-                if (*p > kStockMaxDynamicEnvmapShadowResolution) {
-                    *p = kStockMaxDynamicEnvmapShadowResolution;
-                    restoredAny = true;
-                }
-            }
             if (restoredAny) {
                 envmapTargetsChanged = true;
                 log::Info(
-                    "SettingsManager: restored stock WorldRenderSettings reflection targets (DynamicEnvmap<=%u, EnvmapShadow<=%u)",
-                    kStockMaxDynamicEnvmapResolution,
-                    kStockMaxDynamicEnvmapShadowResolution);
+                    "SettingsManager: restored stock WorldRenderSettings reflection targets (DynamicEnvmap<=%u)",
+                    kStockMaxDynamicEnvmapResolution);
             }
             if (outRestoredReflection) {
                 *outRestoredReflection = true;

@@ -52,7 +52,7 @@ enum class LightingQualityMode : int {
 
 enum class ReflectionQualityMode : int {
     Default = 0,   // Use in-game stock Reflection Quality tier (Low / Medium / High / Ultra)
-    Unleashed = 1, // 1024x1024 DynamicEnvmap cubemap + 512x512 DynamicEnvmap shadowmap
+    Unleashed = 1, // 1024x1024 DynamicEnvmap cubemap (stock envmap shadowmap)
 };
 
 struct Config {
