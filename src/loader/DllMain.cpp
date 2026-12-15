@@ -16,6 +16,7 @@
 #include "display/NvidiaReflex.h"
 #include "display/ArOverlayFix.h"
 #include "display/DiaphragmDof.h"
+#include "display/DynamicEnvmapOpt.h"
 #include "display/DisplayAndInputFix.h"
 #include "display/MotionBlurFix.h"
 #include "display/OcclusionScaleFix.h"
@@ -300,6 +301,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         "ShadowCascadeCache",
         [](const Config&) { display::InstallShadowCascadeCache(); },
         []() { display::ShutdownShadowCascadeCache(); },
+    },
+    {
+        "DynamicEnvmapOpt",
+        [](const Config&) { display::InstallDynamicEnvmapOpt(); },
+        []() { display::ShutdownDynamicEnvmapOpt(); },
     },
     {
         "Vbao",

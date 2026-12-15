@@ -88,6 +88,7 @@ add_library(ru_common STATIC
     src/display/ArOverlayFix.cpp
     src/display/DisplayAndInputFix.cpp
     src/display/DiaphragmDof.cpp
+    src/display/DynamicEnvmapOpt.cpp
     src/display/MotionBlurFix.cpp
     src/display/OcclusionScaleFix.cpp
     src/display/ResampleFix.cpp
