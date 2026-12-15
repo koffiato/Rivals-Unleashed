@@ -105,12 +105,16 @@ constexpr uintptr_t kOffWrsTransShadowEnable        = 0x00F1ULL; // bool   Trans
 constexpr uintptr_t kOffWrsSingleShadowmapEnable    = 0x00F7ULL; // bool   ShadowmapAccumEnable / SingleShadowmap
 constexpr uintptr_t kOffWrsDxShadow16BitEnable      = 0x00FDULL; // bool   DxShadowmap16BitEnable
 constexpr uintptr_t kOffWrsGenerateShadowmaps       = 0x0100ULL; // bool   GenerateShadowmapsEnable
+constexpr uintptr_t kOffWrsKeepShadowSlices         = 0x0129ULL; // bool   optional post-render debug copy (default 0)
 
 constexpr uintptr_t kOffViewShadowTex               = 0x0290ULL; // Dx11Texture* shared depth shadowmap
 constexpr uintptr_t kOffViewTransShadowTex          = 0x02C0ULL; // Dx11Texture* shared trans shadowmap
+constexpr uintptr_t kOffViewShadowRts               = 0x0350ULL; // Dx11RenderTarget* shared depth shadow RTS
+constexpr uintptr_t kOffViewTransShadowRts          = 0x0380ULL; // Dx11RenderTarget* shared trans shadow RTS
+constexpr uintptr_t kOffViewIndex                   = 0x0560ULL; // uint32 viewIndex (0 = primary view)
 constexpr uintptr_t kOffViewMainCamPos              = 0x0600ULL; // float3 (view+0x570 WorldView + 0x60 RenderView + 0x30 trans)
 constexpr uintptr_t kOffViewShadowSliceCount        = 0x21370ULL; // uint32
-constexpr uintptr_t kOffViewSunDir                  = 0x31430ULL; // float3 sun direction
+constexpr uintptr_t kOffViewSunDir                  = 0x313F0ULL; // float3 unit sun direction (0x31430 is sun color!)
 
 constexpr uintptr_t kOffLightRendererViewBase       = 0x02D0ULL; // LightViewInfo* at +0x2D0 + viewIdx * 0xD0
 constexpr uintptr_t kOffLightRendererViewStride     = 0x00D0ULL;
@@ -124,9 +128,16 @@ constexpr uintptr_t kOffShadowSliceBoxWidth         = 0x0568ULL; // float ortho 
 
 constexpr uintptr_t kOffDrawListsOutdoorShadow      = 0x0108ULL; // void* drawLists[0x108 + slice*8]
 
-constexpr uintptr_t kOffDx11CtxD3dContext           = 0x01C0ULL; // ID3D11DeviceContext*
-constexpr uintptr_t kOffDx11CtxPsTexCache           = 0x08E0ULL; // Dx11Texture* psTexCache[16]
-constexpr uint32_t  kDx11CtxPsTexCacheSlots         = 16u;
+constexpr uintptr_t kOffDx11CtxD3dContext           = 0x0018ULL; // ID3D11DeviceContext* (verified at 0x1405F64B9)
+constexpr uintptr_t kOffDx11CtxPsTexCache           = 0x08E0ULL; // Dx11Texture* psTexCache[128] (0x400 B at 0x1405ED21B)
+constexpr uint32_t  kDx11CtxPsTexCacheSlots         = 32u;
+
+// Verified Dx11RenderTarget layout in Dx11RenderContext::setRenderTarget (0x1405F6640) and clear (0x1405E71F0):
+// r10 = rts or rts + 0x10 (depending on subtype check), with NumRtvs at r10+0x20, RTV[0] at r10+0x28, DSV at r10+0x68.
+constexpr uintptr_t kOffDx11RtNumRtvs               = 0x0020ULL;
+constexpr uintptr_t kOffDx11RtRtv0                  = 0x0028ULL;
+constexpr uintptr_t kOffDx11RtDsv                   = 0x0068ULL;
+constexpr uintptr_t kDx11RtSubtypeShift             = 0x0010ULL;
 
 constexpr uintptr_t kOffDx11TexD3dResource          = 0x0098ULL; // ID3D11Texture2D*
 constexpr uintptr_t kOffDx11TexSrvLinear            = 0x00A8ULL; // ID3D11ShaderResourceView*
@@ -137,36 +148,49 @@ constexpr uint32_t kMinCachedSlice                  = 2u; // Only cache far casc
 constexpr uint32_t kMinShadowDim                    = 128u;
 constexpr uint32_t kMaxShadowDim                    = 8192u;
 constexpr uint32_t kBuildRingSize                   = 16u;
+// SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
+constexpr uintptr_t kSafetyHookMidRspShift          = sizeof(uintptr_t);
 
 // ============================================================================
 // Persistent Cache & Active-Call State
 // ============================================================================
 
 struct CachedSliceSlot {
-    bool                       valid            = false;
-    uint32_t                   width            = 0u;
-    uint32_t                   height           = 0u;
-    DXGI_FORMAT                texFormat        = DXGI_FORMAT_UNKNOWN;
-    DXGI_FORMAT                srvFormat        = DXGI_FORMAT_UNKNOWN;
-    uint32_t                   sliceCount       = 0u;
-    bool                       transEnable      = false;
-    bool                       is16Bit          = false;
-    float                      viewDistance     = 0.0f;
-    float                      boxWidthM        = 150.0f;
-    float                      lastSunDir[3]    = {0.0f, 0.0f, 0.0f};
-    float                      lastCamPos[3]    = {0.0f, 0.0f, 0.0f};
-    uint64_t                   lastRefreshFrame = 0u;
+    bool                       valid              = false;
+    uint32_t                   width              = 0u;
+    uint32_t                   height             = 0u;
+    DXGI_FORMAT                texFormat          = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT                srvFormat          = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT                dsvFormat          = DXGI_FORMAT_UNKNOWN;
+    UINT                       dsvFlags           = 0u;
+    DXGI_FORMAT                transDsvFormat     = DXGI_FORMAT_UNKNOWN;
+    UINT                       transDsvFlags      = 0u;
+    bool                       canDirectRender    = false;
+    uint32_t                   sliceCount         = 0u;
+    bool                       transEnable        = false;
+    bool                       is16Bit            = false;
+    float                      viewDistance       = 0.0f;
+    float                      boxWidthM          = 150.0f;
+    float                      lastSunDir[3]      = {0.0f, 0.0f, 0.0f};
+    float                      lastCamPos[3]      = {0.0f, 0.0f, 0.0f};
+    uint64_t                   lastRefreshFrame   = 0u;
 
-    ID3D11Texture2D*           depthTex         = nullptr;
-    ID3D11ShaderResourceView*  depthSrv         = nullptr;
+    ID3D11Texture2D*           depthTex           = nullptr;
+    ID3D11ShaderResourceView*  depthSrv           = nullptr;
+    ID3D11DepthStencilView*    depthDsv           = nullptr;
+    ID3D11DepthStencilView*    depthTransDsv      = nullptr; // Separate view only when trans RTS DSV flags differ
 
-    bool                       hasTransSnapshot = false;
-    uint32_t                   transWidth       = 0u;
-    uint32_t                   transHeight      = 0u;
-    DXGI_FORMAT                transTexFormat   = DXGI_FORMAT_UNKNOWN;
-    DXGI_FORMAT                transSrvFormat   = DXGI_FORMAT_UNKNOWN;
-    ID3D11Texture2D*           transTex         = nullptr;
-    ID3D11ShaderResourceView*  transSrv         = nullptr;
+    bool                       hasTransTex        = false;
+    bool                       hasTransSnapshot   = false;
+    bool                       transDirectRender  = false;
+    uint32_t                   transWidth         = 0u;
+    uint32_t                   transHeight        = 0u;
+    DXGI_FORMAT                transTexFormat     = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT                transSrvFormat     = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT                transRtvFormat     = DXGI_FORMAT_UNKNOWN;
+    ID3D11Texture2D*           transTex           = nullptr;
+    ID3D11ShaderResourceView*  transSrv           = nullptr;
+    ID3D11RenderTargetView*    transRtv           = nullptr;
 
     std::array<float, 16>      worldToShadow{};
     std::array<uint8_t, kSizeShadowSliceRenderView> renderViewBytes{};
@@ -179,38 +203,53 @@ struct BuildScheduleEntry {
 };
 
 struct ActiveShadowCallState {
-    bool                       active            = false;
-    uintptr_t                  worldRenderer     = 0u;
-    uintptr_t                  renderCtx         = 0u;
-    uintptr_t                  view              = 0u;
-    uintptr_t                  lightView         = 0u;
-    uint32_t                   sliceCount        = 0u;
-    uint32_t                   skipMask          = 0u;
-    uint32_t                   refreshMask       = 0u;
-    bool                       transEnable       = false;
-    bool                       is16Bit           = false;
-    float                      viewDistance      = 0.0f;
-    float                      sunDir[3]         = {0.0f, 0.0f, 0.0f};
-    float                      camPos[3]         = {0.0f, 0.0f, 0.0f};
+    bool                       active               = false;
+    uintptr_t                  worldRenderer        = 0u;
+    uintptr_t                  renderCtx            = 0u;
+    uintptr_t                  view                 = 0u;
+    uintptr_t                  lightView            = 0u;
+    uint32_t                   sliceCount           = 0u;
+    uint32_t                   skipMask             = 0u;
+    uint32_t                   refreshMask          = 0u;
+    uint32_t                   zeroCopyMask         = 0u;
+    uint32_t                   zeroCopyRenderedMask = 0u;
+    bool                       transEnable          = false;
+    bool                       hasLiveTransTex      = false;
+    bool                       is16Bit              = false;
+    float                      viewDistance         = 0.0f;
+    float                      sunDir[3]            = {0.0f, 0.0f, 0.0f};
+    float                      camPos[3]            = {0.0f, 0.0f, 0.0f};
 
     // Saved live cascade matrices & RenderViews restored on drawOutdoorShadowmaps exit:
-    uint32_t                   swappedGeoMask    = 0u;
+    uint32_t                   swappedGeoMask       = 0u;
     uintptr_t                  sliceObjAddr[kMaxSlices]{};
     std::array<float, 16>      savedMatrix[kMaxSlices]{};
     std::array<uint8_t, kSizeShadowSliceRenderView> savedRenderView[kMaxSlices]{};
 
-    // AddRef'd cached SRVs pinned alive for the duration of this drawOutdoorShadowmaps call:
+    // Verified Dx11RenderTarget DSV/RTV pointer slots for zero-copy direct rendering into cached slices:
+    bool                       rtsSwapped           = false;
+    uintptr_t                  shadowDsvSlotAddr    = 0u;
+    void*                      origShadowDsv        = nullptr;
+    uintptr_t                  transRtvSlotAddr     = 0u;
+    void*                      origTransRtv         = nullptr;
+    uintptr_t                  transDsvSlotAddr     = 0u;
+    void*                      origTransDsv         = nullptr;
+
+    // AddRef'd cached views pinned alive for the duration of this drawOutdoorShadowmaps call:
     ID3D11ShaderResourceView*  pinnedDepthSrv[kMaxSlices]{};
     ID3D11ShaderResourceView*  pinnedTransSrv[kMaxSlices]{};
+    ID3D11DepthStencilView*    pinnedDepthDsv[kMaxSlices]{};
+    ID3D11DepthStencilView*    pinnedTransDepthDsv[kMaxSlices]{};
+    ID3D11RenderTargetView*    pinnedTransRtv[kMaxSlices]{};
 
     // Per-slice SRV swap state across LightRenderer::drawShadowAccumSlice:
-    bool                       srvSwapped        = false;
-    uintptr_t                  swappedDepthTexObj = 0u;
-    void*                      origDepthSrvA8    = nullptr;
-    void*                      origDepthSrvB0    = nullptr;
-    uintptr_t                  swappedTransTexObj = 0u;
-    void*                      origTransSrvA8    = nullptr;
-    void*                      origTransSrvB0    = nullptr;
+    bool                       srvSwapped           = false;
+    uintptr_t                  swappedDepthTexObj   = 0u;
+    void*                      origDepthSrvA8       = nullptr;
+    void*                      origDepthSrvB0       = nullptr;
+    uintptr_t                  swappedTransTexObj   = 0u;
+    void*                      origTransSrvA8       = nullptr;
+    void*                      origTransSrvB0       = nullptr;
 };
 
 template <typename T>
@@ -222,20 +261,31 @@ void SafeRelease(T*& ptr) noexcept {
 }
 
 void ReleaseSlotTexturesLocked(CachedSliceSlot& slot) noexcept {
+    SafeRelease(slot.depthTransDsv);
+    SafeRelease(slot.depthDsv);
     SafeRelease(slot.depthSrv);
     SafeRelease(slot.depthTex);
+    SafeRelease(slot.transRtv);
     SafeRelease(slot.transSrv);
     SafeRelease(slot.transTex);
-    slot.valid            = false;
-    slot.hasTransSnapshot = false;
-    slot.width            = 0u;
-    slot.height           = 0u;
-    slot.texFormat        = DXGI_FORMAT_UNKNOWN;
-    slot.srvFormat        = DXGI_FORMAT_UNKNOWN;
-    slot.transWidth       = 0u;
-    slot.transHeight      = 0u;
-    slot.transTexFormat   = DXGI_FORMAT_UNKNOWN;
-    slot.transSrvFormat   = DXGI_FORMAT_UNKNOWN;
+    slot.valid             = false;
+    slot.canDirectRender   = false;
+    slot.hasTransTex       = false;
+    slot.hasTransSnapshot  = false;
+    slot.transDirectRender = false;
+    slot.width             = 0u;
+    slot.height            = 0u;
+    slot.texFormat         = DXGI_FORMAT_UNKNOWN;
+    slot.srvFormat         = DXGI_FORMAT_UNKNOWN;
+    slot.dsvFormat         = DXGI_FORMAT_UNKNOWN;
+    slot.dsvFlags          = 0u;
+    slot.transDsvFormat    = DXGI_FORMAT_UNKNOWN;
+    slot.transDsvFlags     = 0u;
+    slot.transWidth        = 0u;
+    slot.transHeight       = 0u;
+    slot.transTexFormat    = DXGI_FORMAT_UNKNOWN;
+    slot.transSrvFormat    = DXGI_FORMAT_UNKNOWN;
+    slot.transRtvFormat    = DXGI_FORMAT_UNKNOWN;
 }
 
 SRWLOCK                                          g_cacheLock = SRWLOCK_INIT;
@@ -252,6 +302,7 @@ std::atomic<bool>                                g_installed{false};
 std::atomic<bool>                                g_shuttingDown{false};
 std::atomic<bool>                                g_forceInvalidate{false};
 std::atomic<bool>                                g_loggedActive{false};
+std::atomic<bool>                                g_loggedSnapFail{false};
 std::atomic<uint32_t>                            g_activeCalls{0u};
 
 ru::NoDestruct<SafetyHookMid>                    g_buildDrawPassesCsmHook{};
@@ -272,6 +323,7 @@ ru::seh::FaultSite g_faultSwap{"ShadowCascadeCache::SwapSrv"};
 void InvalidateAllSlotsLocked() noexcept {
     for (uint32_t s = 0u; s < kMaxSlices; ++s) {
         g_slots[s].valid            = false;
+        g_slots[s].hasTransTex      = false;
         g_slots[s].hasTransSnapshot = false;
     }
 }
@@ -306,23 +358,21 @@ bool ExtractBuildCsmContextSeh(const SafetyHookContext& ctx, BuildCsmContext& ou
     __try {
         const uintptr_t wrsAddr  = static_cast<uintptr_t>(ctx.rcx);
         const uintptr_t viewAddr = static_cast<uintptr_t>(ctx.r13);
-        const uintptr_t rspAddr  = static_cast<uintptr_t>(ctx.rsp);
-        const uintptr_t rbpAddr  = static_cast<uintptr_t>(ctx.rbp);
+        const uintptr_t origRsp  = static_cast<uintptr_t>(ctx.rsp) + kSafetyHookMidRspShift;
         if (!ru::seh::IsPlausibleUserPtr(wrsAddr) ||
             !ru::seh::IsPlausibleUserPtr(viewAddr) ||
-            !ru::seh::IsPlausibleUserPtr(rspAddr) ||
-            !ru::seh::IsPlausibleUserPtr(rbpAddr)) {
+            !ru::seh::IsPlausibleUserPtr(origRsp)) {
             return false;
         }
 
-        const uintptr_t drawListsAddr = *reinterpret_cast<const uintptr_t*>(rspAddr + 0x70ULL);
+        const uintptr_t drawListsAddr = *reinterpret_cast<const uintptr_t*>(origRsp + 0x70ULL);
         if (!ru::seh::IsPlausibleUserPtr(drawListsAddr)) {
             return false;
         }
 
         out.slice         = static_cast<uint32_t>(ctx.r15 & 0xFFFFFFFFULL);
         out.sliceCount    = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewShadowSliceCount);
-        out.viewIdx       = *reinterpret_cast<const uint32_t*>(rbpAddr - 0x50ULL);
+        out.viewIdx       = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewIndex);
         out.shadowRes     = *reinterpret_cast<const uint32_t*>(wrsAddr + kOffWrsShadowRes);
         out.singleShadow  = (*reinterpret_cast<const uint8_t*>(wrsAddr + kOffWrsSingleShadowmapEnable) != 0u);
         out.genShadows    = (*reinterpret_cast<const uint8_t*>(wrsAddr + kOffWrsGenerateShadowmaps) != 0u);
@@ -368,7 +418,7 @@ bool ShouldRefreshSliceLocked(
         std::fabs(slot.viewDistance - bc.viewDistance) > 0.5f) {
         return true;
     }
-    if (bc.transEnable && !slot.hasTransSnapshot) {
+    if (bc.transEnable && slot.hasTransTex && !slot.hasTransSnapshot) {
         return true;
     }
 
@@ -435,10 +485,10 @@ void OnBuildDrawPassesCsmMid(SafetyHookContext& ctx) {
         const float fps = (dt > 0.0005f) ? (1.0f / dt) : 60.0f;
 
         // FPS-aware amortization cadence (staggered so C2 and C3 never spike on the same frame):
-        // - C3 (distant 150-350m mountains/skyline): every 4f >= 90 FPS, 3f >= 55 FPS, 2f < 55 FPS
-        // - C2 (mid-distant 45-150m): every 2f >= 50 FPS, every frame < 50 FPS
-        const uint32_t c2Interval = (fps >= 50.0f) ? 2u : 1u;
-        const uint32_t c3Interval = (fps >= 90.0f) ? 4u : ((fps >= 55.0f) ? 3u : 2u);
+        // - C3 (distant 150-350m mountains/skyline): every 6f >= 85 FPS (~15 Hz), 4f >= 55 FPS, 2f < 55 FPS
+        // - C2 (mid-distant 45-150m): every 3f >= 85 FPS (~30 Hz, matches game sim tick), 2f >= 50 FPS, 1f < 50 FPS
+        const uint32_t c2Interval = (fps >= 85.0f) ? 3u : ((fps >= 50.0f) ? 2u : 1u);
+        const uint32_t c3Interval = (fps >= 85.0f) ? 6u : ((fps >= 55.0f) ? 4u : 2u);
 
         bool refreshC2 = ShouldRefreshSliceLocked(2u, bc, frameSeq, c2Interval, photoMode);
         bool refreshC3 = (bc.sliceCount >= 4u)
@@ -499,6 +549,50 @@ void ClearRenderCtxPsTexCacheEntrySeh(uintptr_t renderCtxAddr, uintptr_t fbTexOb
     }
 }
 
+void RestoreSwappedRtsSeh(ActiveShadowCallState& st) noexcept {
+    if (!st.rtsSwapped) {
+        return;
+    }
+    __try {
+        if (st.shadowDsvSlotAddr != 0u) {
+            *reinterpret_cast<void**>(st.shadowDsvSlotAddr) = st.origShadowDsv;
+        }
+        if (st.transRtvSlotAddr != 0u) {
+            *reinterpret_cast<void**>(st.transRtvSlotAddr) = st.origTransRtv;
+        }
+        if (st.transDsvSlotAddr != 0u) {
+            *reinterpret_cast<void**>(st.transDsvSlotAddr) = st.origTransDsv;
+        }
+    } __except (ru::seh::RecordFaultFilter(g_faultSwap, GetExceptionCode())) {
+    }
+    st.rtsSwapped = false;
+}
+
+bool SwapRtsForSliceSeh(ActiveShadowCallState& st, uint32_t slice) noexcept {
+    if (slice >= kMaxSlices || st.shadowDsvSlotAddr == 0u || st.pinnedDepthDsv[slice] == nullptr) {
+        return false;
+    }
+    __try {
+        *reinterpret_cast<void**>(st.shadowDsvSlotAddr) = st.pinnedDepthDsv[slice];
+        if (st.transRtvSlotAddr != 0u && st.pinnedTransRtv[slice] != nullptr) {
+            *reinterpret_cast<void**>(st.transRtvSlotAddr) = st.pinnedTransRtv[slice];
+        }
+        if (st.transDsvSlotAddr != 0u) {
+            ID3D11DepthStencilView* const tdsv =
+                (st.pinnedTransDepthDsv[slice] != nullptr)
+                    ? st.pinnedTransDepthDsv[slice]
+                    : st.pinnedDepthDsv[slice];
+            *reinterpret_cast<void**>(st.transDsvSlotAddr) = tdsv;
+        }
+        st.rtsSwapped = true;
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_faultSwap, GetExceptionCode())) {
+        st.rtsSwapped = true;
+        RestoreSwappedRtsSeh(st);
+        return false;
+    }
+}
+
 void RestoreSwappedSrvsSeh(ActiveShadowCallState& st) noexcept {
     if (!st.srvSwapped) {
         return;
@@ -525,36 +619,60 @@ void RestoreSwappedSrvsSeh(ActiveShadowCallState& st) noexcept {
     st.origTransSrvB0     = nullptr;
 }
 
-bool EnsureCachedTextureLocked(
+bool EnsureCachedDepthTargetLocked(
     ID3D11Device* dev,
+    CachedSliceSlot& slot,
     const D3D11_TEXTURE2D_DESC& srcTexDesc,
     const D3D11_SHADER_RESOURCE_VIEW_DESC& srcSrvDesc,
-    ID3D11Texture2D*& dstTex,
-    ID3D11ShaderResourceView*& dstSrv,
-    uint32_t& cachedW,
-    uint32_t& cachedH,
-    DXGI_FORMAT& cachedTexFmt,
-    DXGI_FORMAT& cachedSrvFmt) noexcept {
+    bool wantDirectRender,
+    const D3D11_DEPTH_STENCIL_VIEW_DESC* shadowDsvDesc,
+    bool needSeparateTransDsv,
+    const D3D11_DEPTH_STENCIL_VIEW_DESC* transDsvDesc) noexcept {
     if (dev != g_d3dDevice) {
         ReleaseAllD3dResourcesLocked();
         dev->AddRef();
         g_d3dDevice = dev;
     }
 
-    if (dstTex != nullptr && dstSrv != nullptr &&
-        cachedW == srcTexDesc.Width &&
-        cachedH == srcTexDesc.Height &&
-        cachedTexFmt == srcTexDesc.Format &&
-        cachedSrvFmt == srcSrvDesc.Format) {
+    const bool baseMatch =
+        slot.depthTex != nullptr && slot.depthSrv != nullptr &&
+        slot.width == srcTexDesc.Width &&
+        slot.height == srcTexDesc.Height &&
+        slot.texFormat == srcTexDesc.Format &&
+        slot.srvFormat == srcSrvDesc.Format;
+
+    if (baseMatch && !wantDirectRender) {
         return true;
     }
 
-    SafeRelease(dstSrv);
-    SafeRelease(dstTex);
-    cachedW      = 0u;
-    cachedH      = 0u;
-    cachedTexFmt = DXGI_FORMAT_UNKNOWN;
-    cachedSrvFmt = DXGI_FORMAT_UNKNOWN;
+    if (baseMatch && wantDirectRender && slot.canDirectRender &&
+        slot.depthDsv != nullptr && shadowDsvDesc != nullptr &&
+        slot.dsvFormat == shadowDsvDesc->Format &&
+        slot.dsvFlags == shadowDsvDesc->Flags) {
+        if (!needSeparateTransDsv) {
+            return true;
+        }
+        if (slot.depthTransDsv != nullptr && transDsvDesc != nullptr &&
+            slot.transDsvFormat == transDsvDesc->Format &&
+            slot.transDsvFlags == transDsvDesc->Flags) {
+            return true;
+        }
+    }
+
+    SafeRelease(slot.depthTransDsv);
+    SafeRelease(slot.depthDsv);
+    SafeRelease(slot.depthSrv);
+    SafeRelease(slot.depthTex);
+    slot.valid           = false;
+    slot.canDirectRender = false;
+    slot.width           = 0u;
+    slot.height          = 0u;
+    slot.texFormat       = DXGI_FORMAT_UNKNOWN;
+    slot.srvFormat       = DXGI_FORMAT_UNKNOWN;
+    slot.dsvFormat       = DXGI_FORMAT_UNKNOWN;
+    slot.dsvFlags        = 0u;
+    slot.transDsvFormat  = DXGI_FORMAT_UNKNOWN;
+    slot.transDsvFlags   = 0u;
 
     if (srcTexDesc.Width < kMinShadowDim || srcTexDesc.Width > kMaxShadowDim ||
         srcTexDesc.Height < kMinShadowDim || srcTexDesc.Height > kMaxShadowDim) {
@@ -570,7 +688,9 @@ bool EnsureCachedTextureLocked(
     td.SampleDesc.Count   = 1u;
     td.SampleDesc.Quality = 0u;
     td.Usage              = D3D11_USAGE_DEFAULT;
-    td.BindFlags          = D3D11_BIND_SHADER_RESOURCE;
+    td.BindFlags          = wantDirectRender
+        ? (D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE)
+        : D3D11_BIND_SHADER_RESOURCE;
     td.CPUAccessFlags     = 0u;
     td.MiscFlags          = 0u;
 
@@ -590,13 +710,240 @@ bool EnsureCachedTextureLocked(
         return false;
     }
 
-    dstTex       = newTex;
-    dstSrv       = newSrv;
-    cachedW      = srcTexDesc.Width;
-    cachedH      = srcTexDesc.Height;
-    cachedTexFmt = srcTexDesc.Format;
-    cachedSrvFmt = srcSrvDesc.Format;
+    ID3D11DepthStencilView* newDsv = nullptr;
+    ID3D11DepthStencilView* newTransDsv = nullptr;
+    if (wantDirectRender) {
+        if (shadowDsvDesc == nullptr) {
+            newSrv->Release();
+            newTex->Release();
+            return false;
+        }
+        D3D11_DEPTH_STENCIL_VIEW_DESC dd = *shadowDsvDesc;
+        dd.ViewDimension      = D3D11_DSV_DIMENSION_TEXTURE2D;
+        dd.Texture2D.MipSlice = 0u;
+        if (FAILED(dev->CreateDepthStencilView(newTex, &dd, &newDsv)) || !newDsv) {
+            newSrv->Release();
+            newTex->Release();
+            return false;
+        }
+        if (needSeparateTransDsv) {
+            if (transDsvDesc == nullptr) {
+                newDsv->Release();
+                newSrv->Release();
+                newTex->Release();
+                return false;
+            }
+            D3D11_DEPTH_STENCIL_VIEW_DESC tdd = *transDsvDesc;
+            tdd.ViewDimension      = D3D11_DSV_DIMENSION_TEXTURE2D;
+            tdd.Texture2D.MipSlice = 0u;
+            if (FAILED(dev->CreateDepthStencilView(newTex, &tdd, &newTransDsv)) || !newTransDsv) {
+                newDsv->Release();
+                newSrv->Release();
+                newTex->Release();
+                return false;
+            }
+            slot.transDsvFormat = tdd.Format;
+            slot.transDsvFlags  = tdd.Flags;
+        }
+        slot.dsvFormat       = dd.Format;
+        slot.dsvFlags        = dd.Flags;
+        slot.canDirectRender = true;
+    }
+
+    slot.depthTex      = newTex;
+    slot.depthSrv      = newSrv;
+    slot.depthDsv      = newDsv;
+    slot.depthTransDsv = newTransDsv;
+    slot.width         = srcTexDesc.Width;
+    slot.height        = srcTexDesc.Height;
+    slot.texFormat     = srcTexDesc.Format;
+    slot.srvFormat     = srcSrvDesc.Format;
     return true;
+}
+
+bool EnsureCachedTransTargetLocked(
+    ID3D11Device* dev,
+    CachedSliceSlot& slot,
+    const D3D11_TEXTURE2D_DESC& srcTexDesc,
+    const D3D11_SHADER_RESOURCE_VIEW_DESC& srcSrvDesc,
+    bool wantDirectRender,
+    const D3D11_RENDER_TARGET_VIEW_DESC* transRtvDesc) noexcept {
+    if (dev != g_d3dDevice) {
+        ReleaseAllD3dResourcesLocked();
+        dev->AddRef();
+        g_d3dDevice = dev;
+    }
+
+    const bool baseMatch =
+        slot.transTex != nullptr && slot.transSrv != nullptr &&
+        slot.transWidth == srcTexDesc.Width &&
+        slot.transHeight == srcTexDesc.Height &&
+        slot.transTexFormat == srcTexDesc.Format &&
+        slot.transSrvFormat == srcSrvDesc.Format;
+
+    if (baseMatch && !wantDirectRender) {
+        return true;
+    }
+
+    if (baseMatch && wantDirectRender && slot.transDirectRender &&
+        slot.transRtv != nullptr && transRtvDesc != nullptr &&
+        slot.transRtvFormat == transRtvDesc->Format) {
+        return true;
+    }
+
+    SafeRelease(slot.transRtv);
+    SafeRelease(slot.transSrv);
+    SafeRelease(slot.transTex);
+    slot.hasTransSnapshot  = false;
+    slot.transDirectRender = false;
+    slot.transWidth        = 0u;
+    slot.transHeight       = 0u;
+    slot.transTexFormat    = DXGI_FORMAT_UNKNOWN;
+    slot.transSrvFormat    = DXGI_FORMAT_UNKNOWN;
+    slot.transRtvFormat    = DXGI_FORMAT_UNKNOWN;
+
+    if (srcTexDesc.Width < kMinShadowDim || srcTexDesc.Width > kMaxShadowDim ||
+        srcTexDesc.Height < kMinShadowDim || srcTexDesc.Height > kMaxShadowDim) {
+        return false;
+    }
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width              = srcTexDesc.Width;
+    td.Height             = srcTexDesc.Height;
+    td.MipLevels          = 1u;
+    td.ArraySize          = 1u;
+    td.Format             = srcTexDesc.Format;
+    td.SampleDesc.Count   = 1u;
+    td.SampleDesc.Quality = 0u;
+    td.Usage              = D3D11_USAGE_DEFAULT;
+    td.BindFlags          = wantDirectRender
+        ? (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE)
+        : D3D11_BIND_SHADER_RESOURCE;
+    td.CPUAccessFlags     = 0u;
+    td.MiscFlags          = 0u;
+
+    ID3D11Texture2D* newTex = nullptr;
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &newTex)) || !newTex) {
+        return false;
+    }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd = srcSrvDesc;
+    sd.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sd.Texture2D.MostDetailedMip = 0u;
+    sd.Texture2D.MipLevels       = 1u;
+
+    ID3D11ShaderResourceView* newSrv = nullptr;
+    if (FAILED(dev->CreateShaderResourceView(newTex, &sd, &newSrv)) || !newSrv) {
+        newTex->Release();
+        return false;
+    }
+
+    ID3D11RenderTargetView* newRtv = nullptr;
+    if (wantDirectRender) {
+        if (transRtvDesc == nullptr) {
+            newSrv->Release();
+            newTex->Release();
+            return false;
+        }
+        D3D11_RENDER_TARGET_VIEW_DESC rd = *transRtvDesc;
+        rd.ViewDimension      = D3D11_RTV_DIMENSION_TEXTURE2D;
+        rd.Texture2D.MipSlice = 0u;
+        if (FAILED(dev->CreateRenderTargetView(newTex, &rd, &newRtv)) || !newRtv) {
+            newSrv->Release();
+            newTex->Release();
+            return false;
+        }
+        slot.transRtvFormat    = rd.Format;
+        slot.transDirectRender = true;
+    }
+
+    slot.transTex       = newTex;
+    slot.transSrv       = newSrv;
+    slot.transRtv       = newRtv;
+    slot.transWidth     = srcTexDesc.Width;
+    slot.transHeight    = srcTexDesc.Height;
+    slot.transTexFormat = srcTexDesc.Format;
+    slot.transSrvFormat = srcSrvDesc.Format;
+    return true;
+}
+
+bool RecordZeroCopyMetadataSeh(uint32_t slice) noexcept {
+    if (slice < kMinCachedSlice || slice >= kMaxSlices || !g_activeDraw.active) {
+        return false;
+    }
+
+    std::array<float, 16>                           snapMat{};
+    std::array<uint8_t, kSizeShadowSliceRenderView> snapRv{};
+    float                                           snapBoxW = 150.0f;
+
+    __try {
+        const uintptr_t lightViewAddr = g_activeDraw.lightView;
+        if (!ru::seh::IsPlausibleUserPtr(lightViewAddr)) {
+            return false;
+        }
+        const uintptr_t sliceSlotAddr = lightViewAddr + kOffLightViewSliceBase +
+                                        static_cast<uintptr_t>(slice) * kOffLightViewSliceStride;
+        const uintptr_t sliceObjAddr = *reinterpret_cast<const uintptr_t*>(sliceSlotAddr);
+        if (!ru::seh::IsPlausibleUserPtr(sliceObjAddr)) {
+            return false;
+        }
+        std::memcpy(snapMat.data(),
+                    reinterpret_cast<const void*>(sliceSlotAddr + kOffLightViewSliceMatrix),
+                    sizeof(snapMat));
+        std::memcpy(snapRv.data(),
+                    reinterpret_cast<const void*>(sliceObjAddr + kOffShadowSliceRenderView),
+                    sizeof(snapRv));
+        snapBoxW = *reinterpret_cast<const float*>(sliceObjAddr + kOffShadowSliceBoxWidth);
+        if (!std::isfinite(snapBoxW) || snapBoxW < 10.0f || snapBoxW > 10000.0f) {
+            snapBoxW = (slice >= 3u) ? 400.0f : 140.0f;
+        }
+    } __except (ru::seh::RecordFaultFilter(g_faultCopy, GetExceptionCode())) {
+        return false;
+    }
+
+    uint32_t logW = 0u;
+    uint32_t logH = 0u;
+    DXGI_FORMAT logFmt = DXGI_FORMAT_UNKNOWN;
+    bool ok = false;
+
+    AcquireSRWLockExclusive(&g_cacheLock);
+    CachedSliceSlot& slot = g_slots[slice];
+    if (slot.depthTex != nullptr && slot.depthSrv != nullptr && slot.canDirectRender) {
+        slot.sliceCount       = g_activeDraw.sliceCount;
+        slot.transEnable      = g_activeDraw.transEnable;
+        slot.is16Bit          = g_activeDraw.is16Bit;
+        slot.viewDistance     = g_activeDraw.viewDistance;
+        slot.boxWidthM        = snapBoxW;
+        slot.lastSunDir[0]    = g_activeDraw.sunDir[0];
+        slot.lastSunDir[1]    = g_activeDraw.sunDir[1];
+        slot.lastSunDir[2]    = g_activeDraw.sunDir[2];
+        slot.lastCamPos[0]    = g_activeDraw.camPos[0];
+        slot.lastCamPos[1]    = g_activeDraw.camPos[1];
+        slot.lastCamPos[2]    = g_activeDraw.camPos[2];
+        slot.lastRefreshFrame = g_buildFrameSeq;
+        slot.worldToShadow    = snapMat;
+        slot.renderViewBytes  = snapRv;
+        slot.hasTransTex      = g_activeDraw.hasLiveTransTex;
+        slot.hasTransSnapshot = g_activeDraw.hasLiveTransTex &&
+            (slot.transTex != nullptr && slot.transSrv != nullptr && slot.transDirectRender);
+        slot.valid            = true;
+        logW                  = slot.width;
+        logH                  = slot.height;
+        logFmt                = slot.texFormat;
+        ok                    = true;
+    }
+    ReleaseSRWLockExclusive(&g_cacheLock);
+
+    if (ok && !g_loggedActive.exchange(true, std::memory_order_acq_rel)) {
+        log::Info(
+            "ShadowCascadeCache: active zero-copy direct-render caching (C2/C3, res=%ux%u, fmt=%u, slices=%u, trans=%d).",
+            logW,
+            logH,
+            static_cast<unsigned>(logFmt),
+            g_activeDraw.sliceCount,
+            g_activeDraw.transEnable ? 1 : 0);
+    }
+    return ok;
 }
 
 bool SnapshotRefreshedSliceSeh(uint32_t slice, uintptr_t viewAddr, uintptr_t renderCtxAddr) noexcept {
@@ -616,6 +963,7 @@ bool SnapshotRefreshedSliceSeh(uint32_t slice, uintptr_t viewAddr, uintptr_t ren
     D3D11_SHADER_RESOURCE_VIEW_DESC transSd{};
     bool haveDepth = false;
     bool haveTrans = false;
+    const char* failTag = nullptr;
 
     std::array<float, 16>                           snapMat{};
     std::array<uint8_t, kSizeShadowSliceRenderView> snapRv{};
@@ -623,15 +971,18 @@ bool SnapshotRefreshedSliceSeh(uint32_t slice, uintptr_t viewAddr, uintptr_t ren
 
     __try {
         if (!ru::seh::IsPlausibleUserPtr(viewAddr) || !ru::seh::IsPlausibleUserPtr(renderCtxAddr)) {
+            failTag = "bad_view_or_rc";
             return false;
         }
         d3dCtx = *reinterpret_cast<ID3D11DeviceContext* const*>(renderCtxAddr + kOffDx11CtxD3dContext);
         if (!d3dCtx || !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(d3dCtx))) {
+            failTag = "null_d3dctx";
             return false;
         }
 
         const uintptr_t fbDepthObj = *reinterpret_cast<const uintptr_t*>(viewAddr + kOffViewShadowTex);
         if (!ru::seh::IsPlausibleUserPtr(fbDepthObj)) {
+            failTag = "null_fbDepthObj";
             return false;
         }
         liveDepthTex = *reinterpret_cast<ID3D11Texture2D* const*>(fbDepthObj + kOffDx11TexD3dResource);
@@ -639,6 +990,7 @@ bool SnapshotRefreshedSliceSeh(uint32_t slice, uintptr_t viewAddr, uintptr_t ren
         if (!liveDepthTex || !liveDepthSrv ||
             !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(liveDepthTex)) ||
             !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(liveDepthSrv))) {
+            failTag = "null_depth_tex_or_srv";
             return false;
         }
         liveDepthTex->GetDesc(&depthTd);
@@ -663,12 +1015,14 @@ bool SnapshotRefreshedSliceSeh(uint32_t slice, uintptr_t viewAddr, uintptr_t ren
         // Snapshot live cascade worldToShadow matrix + WorldShadowSlice::RenderView from LightViewInfo.
         const uintptr_t lightViewAddr = g_activeDraw.lightView;
         if (!ru::seh::IsPlausibleUserPtr(lightViewAddr)) {
+            failTag = "bad_lightView";
             return false;
         }
         const uintptr_t sliceSlotAddr = lightViewAddr + kOffLightViewSliceBase +
                                         static_cast<uintptr_t>(slice) * kOffLightViewSliceStride;
         const uintptr_t sliceObjAddr = *reinterpret_cast<const uintptr_t*>(sliceSlotAddr);
         if (!ru::seh::IsPlausibleUserPtr(sliceObjAddr)) {
+            failTag = "bad_sliceObj";
             return false;
         }
         std::memcpy(snapMat.data(),
@@ -685,11 +1039,18 @@ bool SnapshotRefreshedSliceSeh(uint32_t slice, uintptr_t viewAddr, uintptr_t ren
         d3dCtx->GetDevice(&dev);
     } __except (ru::seh::RecordFaultFilter(g_faultCopy, GetExceptionCode())) {
         SafeRelease(dev);
+        if (!g_loggedSnapFail.exchange(true, std::memory_order_acq_rel)) {
+            log::Warn("ShadowCascadeCache: SnapshotRefreshedSliceSeh SEH exception on slice %u.", slice);
+        }
         return false;
     }
 
     if (!haveDepth || !dev) {
         SafeRelease(dev);
+        if (!g_loggedSnapFail.exchange(true, std::memory_order_acq_rel)) {
+            log::Warn("ShadowCascadeCache: SnapshotRefreshedSliceSeh failed (%s, slice=%u).",
+                      failTag ? failTag : "no_dev", slice);
+        }
         return false;
     }
 
@@ -699,17 +1060,13 @@ bool SnapshotRefreshedSliceSeh(uint32_t slice, uintptr_t viewAddr, uintptr_t ren
 
     AcquireSRWLockExclusive(&g_cacheLock);
     CachedSliceSlot& slot = g_slots[slice];
-    const bool depthReady = EnsureCachedTextureLocked(
-        dev, depthTd, depthSd,
-        slot.depthTex, slot.depthSrv,
-        slot.width, slot.height, slot.texFormat, slot.srvFormat);
+    const bool depthReady = EnsureCachedDepthTargetLocked(
+        dev, slot, depthTd, depthSd, false, nullptr, false, nullptr);
 
     bool transReady = false;
     if (depthReady && haveTrans) {
-        transReady = EnsureCachedTextureLocked(
-            dev, transTd, transSd,
-            slot.transTex, slot.transSrv,
-            slot.transWidth, slot.transHeight, slot.transTexFormat, slot.transSrvFormat);
+        transReady = EnsureCachedTransTargetLocked(
+            dev, slot, transTd, transSd, false, nullptr);
     }
 
     if (depthReady) {
@@ -733,17 +1090,24 @@ bool SnapshotRefreshedSliceSeh(uint32_t slice, uintptr_t viewAddr, uintptr_t ren
         slot.lastRefreshFrame = g_buildFrameSeq;
         slot.worldToShadow    = snapMat;
         slot.renderViewBytes  = snapRv;
+        slot.hasTransTex      = haveTrans;
         slot.hasTransSnapshot = transReady;
         slot.valid            = true;
         ok                    = true;
     }
     ReleaseSRWLockExclusive(&g_cacheLock);
 
+    if (!ok && !g_loggedSnapFail.exchange(true, std::memory_order_acq_rel)) {
+        log::Warn("ShadowCascadeCache: EnsureCachedDepthTargetLocked failed (slice=%u, %ux%u texFmt=%u srvFmt=%u).",
+                  slice, depthTd.Width, depthTd.Height,
+                  static_cast<unsigned>(depthTd.Format), static_cast<unsigned>(depthSd.Format));
+    }
+
     if (ok) {
         __try {
-            d3dCtx->CopyResource(dstDepthTex, liveDepthTex);
+            d3dCtx->CopySubresourceRegion(dstDepthTex, 0u, 0u, 0u, 0u, liveDepthTex, 0u, nullptr);
             if (dstTransTex != nullptr && liveTransTex != nullptr) {
-                d3dCtx->CopyResource(dstTransTex, liveTransTex);
+                d3dCtx->CopySubresourceRegion(dstTransTex, 0u, 0u, 0u, 0u, liveTransTex, 0u, nullptr);
             }
         } __except (ru::seh::RecordFaultFilter(g_faultCopy, GetExceptionCode())) {
             ok = false;
@@ -756,7 +1120,7 @@ bool SnapshotRefreshedSliceSeh(uint32_t slice, uintptr_t viewAddr, uintptr_t ren
 
     if (ok && !g_loggedActive.exchange(true, std::memory_order_acq_rel)) {
         log::Info(
-            "ShadowCascadeCache: active far-cascade caching (C2/C3, res=%ux%u, fmt=%u, slices=%u, trans=%d).",
+            "ShadowCascadeCache: active far-cascade caching (copy fallback, C2/C3, res=%ux%u, fmt=%u, slices=%u, trans=%d).",
             depthTd.Width,
             depthTd.Height,
             static_cast<unsigned>(depthTd.Format),
@@ -771,11 +1135,23 @@ void OnDrawShadowsLoopHeadMid(SafetyHookContext& ctx) {
     if (!g_activeDraw.active) {
         return;
     }
+    if (g_activeDraw.rtsSwapped) {
+        RestoreSwappedRtsSeh(g_activeDraw);
+    }
     const uint32_t slice = static_cast<uint32_t>(ctx.r15 & 0xFFFFFFFFULL);
-    if (slice < kMaxSlices && ((g_activeDraw.skipMask & (1u << slice)) != 0u)) {
+    if (slice >= kMaxSlices) {
+        return;
+    }
+    if ((g_activeDraw.skipMask & (1u << slice)) != 0u) {
         // Skip shadow RTS bind, ClearDepthStencilView, opaque geometry draw, and trans shadow draw;
         // jump straight to binding shadowAccum RTS (view+0x1B0) for drawShadowAccumSlice.
         ctx.rip = kAddrDrawShadowsBindAccum;
+        return;
+    }
+    if ((g_activeDraw.zeroCopyMask & (1u << slice)) != 0u) {
+        // Redirect Frostbite's shared shadow RTS directly to our cached slice DSV (+ optional trans RTV/DSV)
+        // so this refresh renders straight into the cache with zero CopySubresourceRegion overhead.
+        (void)SwapRtsForSliceSeh(g_activeDraw, slice);
     }
 }
 
@@ -785,6 +1161,16 @@ void OnDrawShadowsPostRenderMid(SafetyHookContext& ctx) {
         return;
     }
     const uint32_t slice = static_cast<uint32_t>(ctx.r15 & 0xFFFFFFFFULL);
+    if (g_activeDraw.rtsSwapped) {
+        RestoreSwappedRtsSeh(g_activeDraw);
+        if (slice < kMaxSlices) {
+            // Even if metadata snap fails, GPU already rendered this slice into our cached texture,
+            // so PreAccum must bind the cached SRV rather than Frostbite's unrendered shared texture.
+            g_activeDraw.zeroCopyRenderedMask |= (1u << slice);
+            (void)RecordZeroCopyMetadataSeh(slice);
+        }
+        return;
+    }
     if (slice < kMaxSlices && ((g_activeDraw.refreshMask & (1u << slice)) != 0u)) {
         (void)SnapshotRefreshedSliceSeh(
             slice,
@@ -837,7 +1223,8 @@ void OnDrawShadowsPreAccumMid(SafetyHookContext& ctx) {
         return;
     }
     const uint32_t slice = static_cast<uint32_t>(ctx.r15 & 0xFFFFFFFFULL);
-    if (slice >= kMaxSlices || ((g_activeDraw.skipMask & (1u << slice)) == 0u)) {
+    const uint32_t cachedSrvMask = g_activeDraw.skipMask | g_activeDraw.zeroCopyRenderedMask;
+    if (slice >= kMaxSlices || ((cachedSrvMask & (1u << slice)) == 0u)) {
         return;
     }
     ID3D11ShaderResourceView* const cachedDepth = g_activeDraw.pinnedDepthSrv[slice];
@@ -858,20 +1245,52 @@ void OnDrawShadowsPostAccumMid(SafetyHookContext& /*ctx*/) {
     }
 }
 
+bool DoesViewMatchResource(ID3D11View* view, ID3D11Resource* expected) noexcept {
+    if (!view || !expected) {
+        return false;
+    }
+    ID3D11Resource* res = nullptr;
+    view->GetResource(&res);
+    const bool match = (res != nullptr && res == expected);
+    if (res != nullptr) {
+        res->Release();
+    }
+    return match;
+}
+
 struct DrawHeaderInfo {
-    uintptr_t            worldRenderer = 0u;
-    uintptr_t            renderCtx     = 0u;
-    uintptr_t            view          = 0u;
-    uintptr_t            lightView     = 0u;
-    uint32_t             sliceCount    = 0u;
-    bool                 transEnable   = false;
-    bool                 is16Bit       = false;
-    float                viewDistance  = 0.0f;
-    float                sunDir[3]     = {0.0f, 0.0f, 0.0f};
-    float                camPos[3]     = {0.0f, 0.0f, 0.0f};
-    D3D11_TEXTURE2D_DESC liveDepthTd{};
-    uint32_t             nonNullDlMask = 0u;
-    uint32_t             validSkipMask = 0u;
+    uintptr_t                       worldRenderer       = 0u;
+    uintptr_t                       renderCtx           = 0u;
+    uintptr_t                       view                = 0u;
+    uintptr_t                       lightView           = 0u;
+    uint32_t                        sliceCount          = 0u;
+    bool                            transEnable         = false;
+    bool                            hasLiveTransTex     = false;
+    bool                            is16Bit             = false;
+    bool                            keepShadowSlices    = false;
+    float                           viewDistance        = 0.0f;
+    float                           sunDir[3]           = {0.0f, 0.0f, 0.0f};
+    float                           camPos[3]           = {0.0f, 0.0f, 0.0f};
+    D3D11_TEXTURE2D_DESC            liveDepthTd{};
+    D3D11_SHADER_RESOURCE_VIEW_DESC liveDepthSd{};
+    D3D11_TEXTURE2D_DESC            liveTransTd{};
+    D3D11_SHADER_RESOURCE_VIEW_DESC liveTransSd{};
+    uint32_t                        nonNullDlMask       = 0u;
+    uint32_t                        validSkipMask       = 0u;
+
+    // Self-verified zero-copy direct-render RTS probe results:
+    bool                            zeroCopyReady       = false;
+    uintptr_t                       shadowDsvSlotAddr   = 0u;
+    void*                           origShadowDsv       = nullptr;
+    D3D11_DEPTH_STENCIL_VIEW_DESC   shadowDsvDesc{};
+    uintptr_t                       transRtvSlotAddr    = 0u;
+    void*                           origTransRtv        = nullptr;
+    D3D11_RENDER_TARGET_VIEW_DESC   transRtvDesc{};
+    uintptr_t                       transDsvSlotAddr    = 0u;
+    void*                           origTransDsv        = nullptr;
+    D3D11_DEPTH_STENCIL_VIEW_DESC   transDsvDesc{};
+    bool                            needSeparateTransDsv = false;
+    ID3D11Device*                   dev                 = nullptr;
 };
 
 bool ExtractDrawHeaderSeh(
@@ -929,19 +1348,41 @@ bool ExtractDrawHeaderSeh(
             return false;
         }
         auto* liveDepthTex = *reinterpret_cast<ID3D11Texture2D* const*>(fbDepthObj + kOffDx11TexD3dResource);
-        if (!liveDepthTex || !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(liveDepthTex))) {
+        auto* liveDepthSrv = *reinterpret_cast<ID3D11ShaderResourceView* const*>(fbDepthObj + kOffDx11TexSrvPrimary);
+        if (!liveDepthTex || !liveDepthSrv ||
+            !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(liveDepthTex)) ||
+            !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(liveDepthSrv))) {
             return false;
         }
         liveDepthTex->GetDesc(&out.liveDepthTd);
+        liveDepthSrv->GetDesc(&out.liveDepthSd);
 
-        out.worldRenderer = wrAddr;
-        out.renderCtx     = renderCtxAddr;
-        out.view          = viewAddr;
-        out.lightView     = lightViewAddr;
-        out.sliceCount    = sliceCount;
-        out.transEnable   = (*reinterpret_cast<const uint8_t*>(wrsAddr + kOffWrsTransShadowEnable) != 0u);
-        out.is16Bit       = (*reinterpret_cast<const uint8_t*>(wrsAddr + kOffWrsDxShadow16BitEnable) != 0u);
-        out.viewDistance  = *reinterpret_cast<const float*>(wrsAddr + kOffWrsShadowViewDistance);
+        out.worldRenderer    = wrAddr;
+        out.renderCtx        = renderCtxAddr;
+        out.view             = viewAddr;
+        out.lightView        = lightViewAddr;
+        out.sliceCount       = sliceCount;
+        out.transEnable      = (*reinterpret_cast<const uint8_t*>(wrsAddr + kOffWrsTransShadowEnable) != 0u);
+        out.is16Bit          = (*reinterpret_cast<const uint8_t*>(wrsAddr + kOffWrsDxShadow16BitEnable) != 0u);
+        out.keepShadowSlices = (*reinterpret_cast<const uint8_t*>(wrsAddr + kOffWrsKeepShadowSlices) != 0u);
+        out.viewDistance     = *reinterpret_cast<const float*>(wrsAddr + kOffWrsShadowViewDistance);
+
+        ID3D11Texture2D* liveTransTex = nullptr;
+        if (out.transEnable) {
+            const uintptr_t fbTransObj = *reinterpret_cast<const uintptr_t*>(viewAddr + kOffViewTransShadowTex);
+            if (ru::seh::IsPlausibleUserPtr(fbTransObj)) {
+                auto* tTex = *reinterpret_cast<ID3D11Texture2D* const*>(fbTransObj + kOffDx11TexD3dResource);
+                auto* tSrv = *reinterpret_cast<ID3D11ShaderResourceView* const*>(fbTransObj + kOffDx11TexSrvPrimary);
+                if (tTex && tSrv &&
+                    ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(tTex)) &&
+                    ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(tSrv))) {
+                    tTex->GetDesc(&out.liveTransTd);
+                    tSrv->GetDesc(&out.liveTransSd);
+                    liveTransTex        = tTex;
+                    out.hasLiveTransTex = true;
+                }
+            }
+        }
 
         const auto* sunPtr = reinterpret_cast<const float*>(viewAddr + kOffViewSunDir);
         const auto* camPtr = reinterpret_cast<const float*>(viewAddr + kOffViewMainCamPos);
@@ -961,8 +1402,98 @@ bool ExtractDrawHeaderSeh(
                 out.validSkipMask |= (1u << s);
             }
         }
+
+        // Probe Frostbite's shared shadow RTS (+0x350) and optional trans shadow RTS (+0x380)
+        // when any cached cascade needs refresh (and keepShadowSlices debug copy is off).
+        if (out.nonNullDlMask != 0u && !out.keepShadowSlices) {
+            bool shadowOk = false;
+            const uintptr_t shadowRts = *reinterpret_cast<const uintptr_t*>(viewAddr + kOffViewShadowRts);
+            if (ru::seh::IsPlausibleUserPtr(shadowRts)) {
+                const uintptr_t shifts[2] = {0ULL, kDx11RtSubtypeShift};
+                for (uintptr_t shift : shifts) {
+                    const uint32_t numRtvs = *reinterpret_cast<const uint32_t*>(shadowRts + shift + kOffDx11RtNumRtvs);
+                    const uintptr_t slotAddr = shadowRts + shift + kOffDx11RtDsv;
+                    auto* dsv = *reinterpret_cast<ID3D11DepthStencilView* const*>(slotAddr);
+                    if (numRtvs == 0u && dsv &&
+                        ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(dsv)) &&
+                        DoesViewMatchResource(dsv, liveDepthTex)) {
+                        D3D11_DEPTH_STENCIL_VIEW_DESC dd{};
+                        dsv->GetDesc(&dd);
+                        if (dd.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2D && dd.Texture2D.MipSlice == 0u) {
+                            out.shadowDsvSlotAddr = slotAddr;
+                            out.origShadowDsv     = dsv;
+                            out.shadowDsvDesc     = dd;
+                            shadowOk              = true;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            bool transOk = !out.hasLiveTransTex;
+            if (shadowOk && out.hasLiveTransTex && liveTransTex != nullptr) {
+                const uintptr_t transRts = *reinterpret_cast<const uintptr_t*>(viewAddr + kOffViewTransShadowRts);
+                if (ru::seh::IsPlausibleUserPtr(transRts)) {
+                    const uintptr_t shifts[2] = {0ULL, kDx11RtSubtypeShift};
+                    for (uintptr_t shift : shifts) {
+                        const uint32_t numRtvs = *reinterpret_cast<const uint32_t*>(transRts + shift + kOffDx11RtNumRtvs);
+                        const uintptr_t rtvSlotAddr = transRts + shift + kOffDx11RtRtv0;
+                        auto* rtv = *reinterpret_cast<ID3D11RenderTargetView* const*>(rtvSlotAddr);
+                        if (numRtvs >= 1u && numRtvs <= 8u && rtv &&
+                            ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(rtv)) &&
+                            DoesViewMatchResource(rtv, liveTransTex)) {
+                            D3D11_RENDER_TARGET_VIEW_DESC rd{};
+                            rtv->GetDesc(&rd);
+                            if (rd.ViewDimension != D3D11_RTV_DIMENSION_TEXTURE2D || rd.Texture2D.MipSlice != 0u) {
+                                break;
+                            }
+                            const uintptr_t dsvSlotAddr = transRts + shift + kOffDx11RtDsv;
+                            auto* tdsv = *reinterpret_cast<ID3D11DepthStencilView* const*>(dsvSlotAddr);
+                            bool tdsvOk = true;
+                            if (tdsv != nullptr) {
+                                if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(tdsv)) ||
+                                    !DoesViewMatchResource(tdsv, liveDepthTex)) {
+                                    tdsvOk = false;
+                                } else {
+                                    D3D11_DEPTH_STENCIL_VIEW_DESC tdd{};
+                                    tdsv->GetDesc(&tdd);
+                                    if (tdd.ViewDimension != D3D11_DSV_DIMENSION_TEXTURE2D ||
+                                        tdd.Texture2D.MipSlice != 0u) {
+                                        tdsvOk = false;
+                                    } else {
+                                        out.transDsvSlotAddr = dsvSlotAddr;
+                                        out.origTransDsv     = tdsv;
+                                        out.transDsvDesc     = tdd;
+                                        out.needSeparateTransDsv =
+                                            (tdd.Format != out.shadowDsvDesc.Format) ||
+                                            (tdd.Flags != out.shadowDsvDesc.Flags);
+                                    }
+                                }
+                            }
+                            if (tdsvOk) {
+                                out.transRtvSlotAddr = rtvSlotAddr;
+                                out.origTransRtv     = rtv;
+                                out.transRtvDesc     = rd;
+                                transOk              = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (shadowOk && transOk) {
+                auto* d3dCtx = *reinterpret_cast<ID3D11DeviceContext* const*>(renderCtxAddr + kOffDx11CtxD3dContext);
+                if (d3dCtx && ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(d3dCtx))) {
+                    d3dCtx->GetDevice(&out.dev);
+                    out.zeroCopyReady = (out.dev != nullptr);
+                }
+            }
+        }
         return true;
     } __except (ru::seh::RecordFaultFilter(g_faultDraw, GetExceptionCode())) {
+        SafeRelease(out.dev);
+        out.zeroCopyReady = false;
         return false;
     }
 }
@@ -1014,23 +1545,34 @@ bool PrepareActiveDrawState(
     outValidatedSkipMask = 0u;
     DrawHeaderInfo hdr{};
     if (!ExtractDrawHeaderSeh(wrPtr, renderCtxPtr, viewPtr, lightParamsPtr, drawListsPtr, scheduledSkipMask, hdr)) {
+        SafeRelease(hdr.dev);
         return false;
     }
 
-    g_activeDraw.worldRenderer = hdr.worldRenderer;
-    g_activeDraw.renderCtx     = hdr.renderCtx;
-    g_activeDraw.view          = hdr.view;
-    g_activeDraw.lightView     = hdr.lightView;
-    g_activeDraw.sliceCount    = hdr.sliceCount;
-    g_activeDraw.transEnable   = hdr.transEnable;
-    g_activeDraw.is16Bit       = hdr.is16Bit;
-    g_activeDraw.viewDistance  = hdr.viewDistance;
-    g_activeDraw.sunDir[0]     = hdr.sunDir[0];
-    g_activeDraw.sunDir[1]     = hdr.sunDir[1];
-    g_activeDraw.sunDir[2]     = hdr.sunDir[2];
-    g_activeDraw.camPos[0]     = hdr.camPos[0];
-    g_activeDraw.camPos[1]     = hdr.camPos[1];
-    g_activeDraw.camPos[2]     = hdr.camPos[2];
+    g_activeDraw.worldRenderer     = hdr.worldRenderer;
+    g_activeDraw.renderCtx         = hdr.renderCtx;
+    g_activeDraw.view              = hdr.view;
+    g_activeDraw.lightView         = hdr.lightView;
+    g_activeDraw.sliceCount        = hdr.sliceCount;
+    g_activeDraw.transEnable       = hdr.transEnable;
+    g_activeDraw.hasLiveTransTex   = hdr.hasLiveTransTex;
+    g_activeDraw.is16Bit           = hdr.is16Bit;
+    g_activeDraw.viewDistance      = hdr.viewDistance;
+    g_activeDraw.sunDir[0]         = hdr.sunDir[0];
+    g_activeDraw.sunDir[1]         = hdr.sunDir[1];
+    g_activeDraw.sunDir[2]         = hdr.sunDir[2];
+    g_activeDraw.camPos[0]         = hdr.camPos[0];
+    g_activeDraw.camPos[1]         = hdr.camPos[1];
+    g_activeDraw.camPos[2]         = hdr.camPos[2];
+    g_activeDraw.shadowDsvSlotAddr = hdr.shadowDsvSlotAddr;
+    g_activeDraw.origShadowDsv     = hdr.origShadowDsv;
+    g_activeDraw.transRtvSlotAddr  = hdr.transRtvSlotAddr;
+    g_activeDraw.origTransRtv      = hdr.origTransRtv;
+    g_activeDraw.transDsvSlotAddr  = hdr.transDsvSlotAddr;
+    g_activeDraw.origTransDsv      = hdr.origTransDsv;
+    g_activeDraw.rtsSwapped        = false;
+    g_activeDraw.zeroCopyMask      = 0u;
+    g_activeDraw.zeroCopyRenderedMask = 0u;
 
     // Copy frozen cascade descriptors & pin cached SRVs under lock (zero raw Frostbite dereferences while locked).
     uint32_t candidateSkip = 0u;
@@ -1049,7 +1591,7 @@ bool PrepareActiveDrawState(
             slot.texFormat != hdr.liveDepthTd.Format) {
             continue;
         }
-        if (hdr.transEnable && (!slot.hasTransSnapshot || slot.transSrv == nullptr)) {
+        if (hdr.hasLiveTransTex && (!slot.hasTransSnapshot || slot.transSrv == nullptr)) {
             continue;
         }
 
@@ -1057,7 +1599,7 @@ bool PrepareActiveDrawState(
         frozenRvs[s]  = slot.renderViewBytes;
         g_activeDraw.pinnedDepthSrv[s] = slot.depthSrv;
         g_activeDraw.pinnedDepthSrv[s]->AddRef();
-        if (hdr.transEnable && slot.transSrv != nullptr) {
+        if (hdr.hasLiveTransTex && slot.transSrv != nullptr) {
             g_activeDraw.pinnedTransSrv[s] = slot.transSrv;
             g_activeDraw.pinnedTransSrv[s]->AddRef();
         }
@@ -1089,11 +1631,70 @@ bool PrepareActiveDrawState(
         }
     }
     g_activeDraw.refreshMask = refreshMask;
-    g_activeDraw.active      = true;
+
+    // Prepare zero-copy direct-render targets for refreshed C2/C3 slices before the loop starts
+    // so Frostbite renders directly into our cached DSV (+ optional trans RTV) with 0 MB copied.
+    uint32_t zeroCopyMask = 0u;
+    if (refreshMask != 0u && hdr.zeroCopyReady && hdr.dev != nullptr) {
+        AcquireSRWLockExclusive(&g_cacheLock);
+        for (uint32_t s = kMinCachedSlice; s < hdr.sliceCount; ++s) {
+            if ((refreshMask & (1u << s)) == 0u) {
+                continue;
+            }
+            CachedSliceSlot& slot = g_slots[s];
+            const bool depthOk = EnsureCachedDepthTargetLocked(
+                hdr.dev,
+                slot,
+                hdr.liveDepthTd,
+                hdr.liveDepthSd,
+                true,
+                &hdr.shadowDsvDesc,
+                hdr.needSeparateTransDsv,
+                hdr.needSeparateTransDsv ? &hdr.transDsvDesc : nullptr);
+            if (!depthOk || slot.depthDsv == nullptr || slot.depthSrv == nullptr) {
+                continue;
+            }
+            bool transOk = true;
+            if (hdr.hasLiveTransTex) {
+                transOk = EnsureCachedTransTargetLocked(
+                    hdr.dev,
+                    slot,
+                    hdr.liveTransTd,
+                    hdr.liveTransSd,
+                    true,
+                    &hdr.transRtvDesc) && (slot.transRtv != nullptr) && (slot.transSrv != nullptr);
+            }
+            if (!transOk) {
+                continue;
+            }
+
+            g_activeDraw.pinnedDepthDsv[s] = slot.depthDsv;
+            g_activeDraw.pinnedDepthDsv[s]->AddRef();
+            if (hdr.needSeparateTransDsv && slot.depthTransDsv != nullptr) {
+                g_activeDraw.pinnedTransDepthDsv[s] = slot.depthTransDsv;
+                g_activeDraw.pinnedTransDepthDsv[s]->AddRef();
+            }
+            g_activeDraw.pinnedDepthSrv[s] = slot.depthSrv;
+            g_activeDraw.pinnedDepthSrv[s]->AddRef();
+            if (hdr.hasLiveTransTex) {
+                g_activeDraw.pinnedTransRtv[s] = slot.transRtv;
+                g_activeDraw.pinnedTransRtv[s]->AddRef();
+                g_activeDraw.pinnedTransSrv[s] = slot.transSrv;
+                g_activeDraw.pinnedTransSrv[s]->AddRef();
+            }
+            zeroCopyMask |= (1u << s);
+        }
+        ReleaseSRWLockExclusive(&g_cacheLock);
+    }
+
+    SafeRelease(hdr.dev);
+    g_activeDraw.zeroCopyMask = zeroCopyMask;
+    g_activeDraw.active       = true;
     return true;
 }
 
 void CleanupActiveDrawStateSeh() noexcept {
+    RestoreSwappedRtsSeh(g_activeDraw);
     RestoreSwappedSrvsSeh(g_activeDraw);
 
     if (g_activeDraw.swappedGeoMask != 0u) {
@@ -1120,13 +1721,24 @@ void CleanupActiveDrawStateSeh() noexcept {
     for (uint32_t s = 0u; s < kMaxSlices; ++s) {
         SafeRelease(g_activeDraw.pinnedDepthSrv[s]);
         SafeRelease(g_activeDraw.pinnedTransSrv[s]);
+        SafeRelease(g_activeDraw.pinnedDepthDsv[s]);
+        SafeRelease(g_activeDraw.pinnedTransDepthDsv[s]);
+        SafeRelease(g_activeDraw.pinnedTransRtv[s]);
         g_activeDraw.sliceObjAddr[s] = 0u;
     }
 
-    g_activeDraw.swappedGeoMask = 0u;
-    g_activeDraw.skipMask       = 0u;
-    g_activeDraw.refreshMask    = 0u;
-    g_activeDraw.active         = false;
+    g_activeDraw.swappedGeoMask       = 0u;
+    g_activeDraw.skipMask             = 0u;
+    g_activeDraw.refreshMask          = 0u;
+    g_activeDraw.zeroCopyMask         = 0u;
+    g_activeDraw.zeroCopyRenderedMask = 0u;
+    g_activeDraw.shadowDsvSlotAddr    = 0u;
+    g_activeDraw.origShadowDsv        = nullptr;
+    g_activeDraw.transRtvSlotAddr     = 0u;
+    g_activeDraw.origTransRtv         = nullptr;
+    g_activeDraw.transDsvSlotAddr     = 0u;
+    g_activeDraw.origTransDsv         = nullptr;
+    g_activeDraw.active               = false;
 }
 
 void __fastcall Hooked_DrawOutdoorShadowmaps(
@@ -1156,6 +1768,7 @@ void __fastcall Hooked_DrawOutdoorShadowmaps(
     uint32_t validatedSkip = 0u;
     const bool prepared = PrepareActiveDrawState(
         wr, renderCtx, view, lightParams, drawLists, scheduledSkipMask, validatedSkip);
+    (void)validatedSkip;
 
     g_drawOutdoorShadowsHook->call<void>(wr, renderCtx, view, lightParams, drawLists);
 
