@@ -242,6 +242,20 @@ constexpr uint8_t kExpectedEventDelayShiftBytes[15] = {
     0x48, 0xD1, 0xE8,                   // shr rax, 1
 };
 
+// DeltaNode::update (.pdata chunk 2 0x1410A41F6..0x1410A428E inside 0x1410A41C0):
+// Computes per-render-frame `inVal - prevVal` with no dt awareness. For 30 Hz stepped inputs
+// (ForcedInduction_Patch_Master boost/spool, Overrun, RevLimiter, Drivetrain), (FPS/30 - 1) of
+// every FPS/30 render frames see Delta == 0.0, strobing ConditionGroup(Delta < 0.0) at 30 Hz
+// (breaking hood-view turbo blowoff/spool audio) and shrinking continuous deltas by 30/FPS.
+constexpr uintptr_t kAddrDeltaNodeChunkBegin = 0x1410A41F6ULL;
+constexpr uintptr_t kAddrDeltaNodeChunkEnd   = 0x1410A428EULL;
+constexpr uintptr_t kAddrDeltaNodeWriteHook  = 0x1410A424EULL; // mov rdx, rbp; mov rcx, r15; call 0x1410A09E0
+constexpr uint8_t kExpectedDeltaNodeWriteBytes[11] = {
+    0x48, 0x8B, 0xD5,                   // mov rdx, rbp
+    0x49, 0x8B, 0xCF,                   // mov rcx, r15
+    0xE8, 0x87, 0xC7, 0xFF, 0xFF,       // call 0x1410a09e0
+};
+
 // Sound::updateDoppler (.pdata chunk 2 0x141086723..0x1410868C9, sole caller
 // SoundPatchRuntime::updateVirtualization 0x14108CB30 @ 0x14108CE36):
 // Smooths Doppler pitch with AudioSettings::SoundDopplerSmoothFactor (+0x60, 0.8f) per render frame
@@ -331,6 +345,7 @@ ru::NoDestruct<SafetyHookMid> g_spikeFilterWeightHook{};
 ru::NoDestruct<SafetyHookMid> g_paramFilterLpRateHook{};
 ru::NoDestruct<SafetyHookMid> g_lfoNodeRateHook{};
 ru::NoDestruct<SafetyHookMid> g_eventDelayShiftHook{};
+ru::NoDestruct<SafetyHookMid> g_deltaNodeWriteHook{};
 ru::NoDestruct<SafetyHookMid> g_dopplerSmoothHook{};
 ru::NoDestruct<SafetyHookMid> g_samplerPosHook{};
 ru::NoDestruct<SafetyHookMid> g_soundDataMgrPostUpdateHook{};
@@ -394,6 +409,22 @@ constexpr size_t kEventDelayCacheWays = 4;
 SRWLOCK g_eventDelayLock = SRWLOCK_INIT;
 EventDelaySlotEntry g_eventDelayCache[kEventDelayCacheSets * kEventDelayCacheWays]{};
 uint64_t g_eventDelaySeq = 0;
+
+struct DeltaNodeSlotEntry {
+    uintptr_t slotAddr;
+    uint64_t  lastSeq;
+    float     lastIn;
+    float     windowStartIn;
+    float     publishedDelta;
+    float     accumSec;
+    uint8_t   flatFrames;
+    uint8_t   initialized;
+};
+constexpr size_t kDeltaNodeCacheSets = 64;
+constexpr size_t kDeltaNodeCacheWays = 4;
+SRWLOCK g_deltaNodeLock = SRWLOCK_INIT;
+DeltaNodeSlotEntry g_deltaNodeCache[kDeltaNodeCacheSets * kDeltaNodeCacheWays]{};
+uint64_t g_deltaNodeSeq = 0;
 
 struct SamplerPosCacheEntry {
     uintptr_t instancePtr;
@@ -1079,6 +1110,105 @@ void OnEventDelayShiftRegister(SafetyHookContext& ctx) {
     ctx.rip = kAddrEventDelayShiftResume;
 }
 
+void OnDeltaNodeWriteOutput(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    uintptr_t prevArray = 0ULL;
+    uint8_t isFirst = 0u;
+    if (!seh::SafeReadPtr(ctx.rsi, prevArray) ||
+        !IsPlausibleUserAddr(prevArray) ||
+        !seh::SafeReadU8(ctx.rsi + 8ULL, isFirst)) {
+        return;
+    }
+
+    const float inVal    = ctx.xmm6.f32[0];
+    const float rawDelta = ctx.xmm2.f32[0];
+    if (!std::isfinite(inVal) || !std::isfinite(rawDelta)) {
+        return;
+    }
+
+    const uint64_t idx       = ctx.rbx & 0xFFFFFFFFULL;
+    const uintptr_t slotAddr = prevArray + (idx * sizeof(float));
+    const float dt           = ReadAudioGraphContextDt(ctx.r15);
+
+    constexpr float kSimPeriodSec   = 1.0f / 30.0f;
+    constexpr float kHoldTimeoutSec = kSimPeriodSec * 1.25f;
+    constexpr float kChangeEps      = 1e-7f;
+
+    const size_t base = (((slotAddr >> 2) ^ (slotAddr >> 10)) & (kDeltaNodeCacheSets - 1u)) * kDeltaNodeCacheWays;
+    float outDelta = rawDelta;
+
+    AcquireSRWLockExclusive(&g_deltaNodeLock);
+    DeltaNodeSlotEntry* found  = nullptr;
+    DeltaNodeSlotEntry* empty  = nullptr;
+    DeltaNodeSlotEntry* oldest = &g_deltaNodeCache[base];
+    for (size_t w = 0; w < kDeltaNodeCacheWays; ++w) {
+        DeltaNodeSlotEntry& e = g_deltaNodeCache[base + w];
+        if (e.slotAddr == slotAddr) {
+            found = &e;
+            break;
+        }
+        if (e.slotAddr == 0ULL && empty == nullptr) {
+            empty = &e;
+        }
+        if (e.lastSeq < oldest->lastSeq) {
+            oldest = &e;
+        }
+    }
+    DeltaNodeSlotEntry* slot = found ? found : (empty ? empty : oldest);
+    slot->slotAddr = slotAddr;
+    slot->lastSeq  = ++g_deltaNodeSeq;
+
+    if (isFirst != 0u || !found || slot->initialized == 0u || dt >= kSimPeriodSec) {
+        slot->lastIn         = inVal;
+        slot->windowStartIn  = inVal;
+        slot->publishedDelta = (isFirst != 0u) ? 0.0f : rawDelta;
+        slot->accumSec       = 0.0f;
+        slot->flatFrames     = 0u;
+        slot->initialized    = 1u;
+        outDelta             = slot->publishedDelta;
+    } else {
+        const float frameStep = inVal - slot->lastIn;
+        const bool changed    = std::fabs(frameStep) > kChangeEps;
+        slot->accumSec += dt;
+
+        if (changed && slot->flatFrames >= 1u) {
+            // 30 Hz stepped input just advanced on a sim tick: publish exact 1-tick delta immediately.
+            slot->publishedDelta = inVal - slot->windowStartIn;
+            slot->windowStartIn  = inVal;
+            slot->lastIn         = inVal;
+            slot->accumSec       = 0.0f;
+            slot->flatFrames     = 0u;
+        } else if (!changed) {
+            // Hold previous 30 Hz delta across idle sub-sim frames so ConditionGroup(Delta < 0)
+            // never strobes to 0.0; clear to 0.0 once >1.25 sim ticks elapse with no input change.
+            if (slot->flatFrames < 255u) {
+                ++slot->flatFrames;
+            }
+            if (slot->accumSec >= kHoldTimeoutSec) {
+                slot->publishedDelta = 0.0f;
+                slot->windowStartIn  = inVal;
+                slot->accumSec       = 0.0f;
+            }
+        } else {
+            // Continuous render-rate input: accumulate a full 30 Hz window delta.
+            slot->lastIn = inVal;
+            if (slot->accumSec >= kSimPeriodSec) {
+                slot->publishedDelta = inVal - slot->windowStartIn;
+                slot->windowStartIn  = inVal;
+                slot->accumSec       = (std::min)(slot->accumSec - kSimPeriodSec, kSimPeriodSec);
+            } else if (std::fabs(slot->publishedDelta) <= kChangeEps) {
+                slot->publishedDelta = inVal - slot->windowStartIn;
+            }
+        }
+        outDelta = slot->publishedDelta;
+    }
+    ReleaseSRWLockExclusive(&g_deltaNodeLock);
+
+    if (std::isfinite(outDelta)) {
+        ctx.xmm2.f32[0] = outDelta;
+    }
+}
+
 void InstallWallTrackerLerpDtFix() {
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 200);
@@ -1233,6 +1363,25 @@ void InstallRaceAudioGraphDtFixes() {
         }
     }
 
+    bool deltaNodeOk = false;
+    {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeHookCalls, 200);
+        if (ru::hooks::VerifyFunctionPdataContaining(kAddrDeltaNodeWriteHook, kAddrDeltaNodeChunkBegin, kAddrDeltaNodeChunkEnd, "GinsuAudioFix", true) &&
+            tx.AddMidVerified(g_deltaNodeWriteHook,
+                              kAddrDeltaNodeWriteHook,
+                              kExpectedDeltaNodeWriteBytes,
+                              sizeof(kExpectedDeltaNodeWriteBytes),
+                              &OnDeltaNodeWriteOutput,
+                              "DeltaNode::Hold30Hz")) {
+            tx.Commit();
+            deltaNodeOk = true;
+        } else {
+            tx.Rollback();
+            log::Warn("GinsuAudioFix: DeltaNode::update verification/hook failed; skipping.");
+        }
+    }
+
     bool dopplerOk = false;
     {
         ru::hooks::HookTransaction tx;
@@ -1252,10 +1401,10 @@ void InstallRaceAudioGraphDtFixes() {
         }
     }
 
-    log::Info("GinsuAudioFix: Race AudioGraph dt scaling (dynamics=%d autoNorm=%d spikeFilter=%d paramLp=%d lfo=%d eventDelay=%d doppler=%d).",
+    log::Info("GinsuAudioFix: Race AudioGraph dt scaling (dynamics=%d autoNorm=%d spikeFilter=%d paramLp=%d lfo=%d eventDelay=%d deltaNode=%d doppler=%d).",
               dynamicsOk ? 1 : 0, autoNormOk ? 1 : 0, spikeFilterOk ? 1 : 0,
               paramFilterLpOk ? 1 : 0, lfoNodeOk ? 1 : 0, eventDelayOk ? 1 : 0,
-              dopplerOk ? 1 : 0);
+              deltaNodeOk ? 1 : 0, dopplerOk ? 1 : 0);
 }
 
 void OnSamplerNodeWritePosition(SafetyHookContext& ctx) {
@@ -2314,6 +2463,7 @@ void ShutdownGinsuAudioFixes() {
         &g_soundDataMgrPostUpdateHook,
         &g_samplerPosHook,
         &g_dopplerSmoothHook,
+        &g_deltaNodeWriteHook,
         &g_eventDelayShiftHook,
         &g_lfoNodeRateHook,
         &g_paramFilterLpRateHook,
@@ -2417,6 +2567,11 @@ void ShutdownGinsuAudioFixes() {
     std::memset(g_eventDelayCache, 0, sizeof(g_eventDelayCache));
     g_eventDelaySeq = 0;
     ReleaseSRWLockExclusive(&g_eventDelayLock);
+
+    AcquireSRWLockExclusive(&g_deltaNodeLock);
+    std::memset(g_deltaNodeCache, 0, sizeof(g_deltaNodeCache));
+    g_deltaNodeSeq = 0;
+    ReleaseSRWLockExclusive(&g_deltaNodeLock);
 
     AcquireSRWLockExclusive(&g_vehEffectDedupLock);
     std::memset(g_vehEffectDedupSlots, 0, sizeof(g_vehEffectDedupSlots));
