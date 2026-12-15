@@ -2810,24 +2810,32 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
     const float nearMaxFullPx = (std::min)(
         cocScalePx * (std::max)(focusDistM / effectiveNearZ - 1.0f, 0.0f),
         maxRadiusPx);
+    // For stopped-down f/11 gameplay, keep the whole-screen ring count anchored to far-field + typical
+    // gameplay near radius (nearEstR) so the 0.75x tile-dilation safety margin on chase-cam asphalt
+    // (~2m) doesn't promote normal f/11 driving up to R=3 (43 taps), while still ramping smoothly to
+    // R=2..3 whenever real foreground geometry passes close enough to exceed ~5 full-px CoC.
+    const float nearRingEstPx = useLiveMinZ
+        ? (std::min)(nearMaxFullPx, (std::max)(nearEstR, nearMaxFullPx - 3.0f))
+        : nearEstR;
     const float estHalfRadius = (pm.active || effectiveFStop < 8.0f)
         ? (0.5f * (std::max)(farEstR, nearRefFullPx))
-        : (0.5f * (std::max)(farEstR, useLiveMinZ ? nearMaxFullPx : nearEstR));
+        : (0.5f * (std::max)(farEstR, nearRingEstPx));
     // Match PS_Composite's exact 0.45 px blend floor: below 0.45 px both Far and Near blend 0.0!
     const bool skipDofPassthrough = ((std::max)(farEstR, nearMaxFullPx) < 0.45f);
     // Match PS_DiaphragmGather's exact 0.25 half-px (0.50 full-px) Near zero-point: when no actual
     // near-field geometry exceeds 0.45 full-px, skip TileReduce/MaxH/MaxV, Near gather, and NearTent.
     const bool skipNearField = (!skipDofPassthrough) && useLiveMinZ && (nearMaxFullPx < 0.45f);
 
-    // Choose adaptive concentric 7-blade ring count (R=1/8 taps is >3x oversampled on sub-1.7px f/11
-    // gameplay DoF; R=2/22 taps up to 3px; R=3..5 for crisp heptagons; R=6/148 taps on <=4K Photo Mode
-    // PNG shutter capture, capped at R=5/106 taps on >4K supersampled captures to avoid TDR bursts).
+    // Choose adaptive concentric 7-blade ring count (R=1/8 taps stays sub-texel oversampled up to
+    // 1.05 half-px / 2.1 full-px on f/11 gameplay DoF; R=2/22 taps up to 3px; R=3..5 for crisp
+    // heptagons; R=6/148 taps on <=4K Photo Mode PNG shutter capture, capped at R=5/106 taps on >4K
+    // supersampled captures to avoid TDR bursts).
     int targetRings = 4;
     if (pm.active && pm.captureBoost) {
         const uint64_t totalPx = static_cast<uint64_t>(fullW) * static_cast<uint64_t>(fullH);
         targetRings = (totalPx > (3840ULL * 2160ULL)) ? 5 : 6;
-    } else if (!pm.active && estHalfRadius <= 0.85f) {
-        targetRings = 1; // 8 taps: exact 7-blade symmetry, >3x oversampled on sub-1.7px f/11 gameplay
+    } else if (!pm.active && estHalfRadius <= 1.05f) {
+        targetRings = 1; // 8 taps: exact 7-blade symmetry, sub-texel oversampled on <= 2.1px f/11 gameplay
     } else if (estHalfRadius <= 1.5f) {
         targetRings = 2; // 22 taps: 3x oversampled on sub-3px driving DoF
     } else if (estHalfRadius <= 3.5f) {
