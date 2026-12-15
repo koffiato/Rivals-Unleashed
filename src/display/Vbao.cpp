@@ -108,11 +108,12 @@ constexpr uintptr_t kOffViewGB2Tex          = 0x0160ULL; // Dx11Texture* (skyVis
 constexpr uintptr_t kOffViewIndex           = 0x0560ULL; // uint32_t viewIndex
 constexpr uintptr_t kOffViewVisEnvContainer = 0x0568ULL; // VisualEnvironmentContainer* (+0x18 = VisualEnvironmentState*)
 constexpr uintptr_t kOffViewMode            = 0x0588ULL; // uint32_t WorldViewMode (0x14 = DynamicAO debug view)
+constexpr uintptr_t kOffViewTransform       = 0x05D0ULL; // float[16] currView.transform (world camera basis + pos)
 constexpr uintptr_t kOffViewFovY            = 0x0634ULL; // float currView.fovY (radians)
 constexpr uintptr_t kOffViewNearPlane       = 0x063CULL; // float currView.nearPlane
 constexpr uintptr_t kOffViewFarPlane        = 0x0640ULL; // float currView.farPlane
 constexpr uintptr_t kOffViewDirtyFlags      = 0x0660ULL; // uint32_t currView.dirtyFlags (bit 0 = matrices dirty)
-constexpr uintptr_t kOffViewMatrix          = 0x08E0ULL; // float[16] currView.viewMatrix (row-vector world -> RH view)
+constexpr uintptr_t kOffViewMatrix          = 0x08E0ULL; // float[16] currView.viewMatrixAtOrigin (row-vector world -> RH view)
 constexpr uintptr_t kOffViewDynamicAOEnable = 0x327A6ULL;// uint8_t dynamicAOEnable
 constexpr uintptr_t kOffViewDynamicAOMethod = 0x327B8ULL;// int32_t dynamicAOMethod (1 = HBAO)
 
@@ -133,6 +134,7 @@ constexpr uintptr_t kOffDx11CtxCachedPS     = 0x1D00ULL; // cached Dx11PixelShad
 constexpr uintptr_t kOffDx11CtxCachedCS     = 0x1D18ULL; // cached Dx11ComputeShader*
 constexpr uintptr_t kOffDx11CtxVtblDrawImm  = 0x00E0ULL; // Dx11RenderContext::drawImmediate
 constexpr uintptr_t kOffDx11RtRtv0          = 0x0028ULL; // ID3D11RenderTargetView* m_rtv[0]
+constexpr uintptr_t kOffDx11TextureAltSrv   = 0x0018ULL; // ID3D11ShaderResourceView* alt subtype SRV (setTexture 0x1405F6410)
 constexpr uintptr_t kOffDx11TextureLinSrv   = 0x00A8ULL; // ID3D11ShaderResourceView* linear/non-sRGB SRV
 constexpr uintptr_t kOffDx11TextureSrv      = 0x00B0ULL; // ID3D11ShaderResourceView* primary m_srv
 
@@ -1222,6 +1224,7 @@ std::atomic<bool>     g_vbaoEnabled{false};
 std::atomic<bool>     g_flushStateVerified{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
 std::atomic<int>      g_lastLoggedState{-1}; // -1=unlogged, 0=stock, 1=pass16 vbao, 2=fused pass13 vbao
+std::atomic<bool>     g_loggedFuseReject{false};
 
 ru::seh::FaultSite g_vbaoSehFault{"Vbao::MemoryAccess"};
 
@@ -1239,6 +1242,7 @@ struct CapturedDeferredView {
     int32_t     dynamicAOMethod = 0;
     uint32_t    viewIndex       = 0;
     uint32_t    viewMode        = 0;
+    uint32_t    dirtyFlags      = 0;
     const void* hwDepthTex      = nullptr;
     const void* gb0Tex          = nullptr;
     const void* gb1Tex          = nullptr;
@@ -1812,31 +1816,39 @@ bool MatchesDx11TextureSrvSeh(ID3D11ShaderResourceView* boundSrv, const void* dx
     if (!boundSrv || !dx11Tex) {
         return false;
     }
-    auto* primary = ReadTextureSrvAtOffsetSeh(dx11Tex, kOffDx11TextureSrv);
-    if (boundSrv == primary) {
+    if (boundSrv == ReadTextureSrvAtOffsetSeh(dx11Tex, kOffDx11TextureSrv)) {
         return true;
     }
-    auto* linear = ReadTextureSrvAtOffsetSeh(dx11Tex, kOffDx11TextureLinSrv);
-    return (linear != nullptr && boundSrv == linear);
+    if (boundSrv == ReadTextureSrvAtOffsetSeh(dx11Tex, kOffDx11TextureLinSrv)) {
+        return true;
+    }
+    return boundSrv == ReadTextureSrvAtOffsetSeh(dx11Tex, kOffDx11TextureAltSrv);
 }
 
 bool CaptureDeferredViewSeh(
     uintptr_t viewAddr,
     uintptr_t deferredParamsAddr,
-    CapturedDeferredView& out) noexcept {
+    CapturedDeferredView& out,
+    const char*& outFailStage) noexcept {
     out = {};
+    outFailStage = nullptr;
     if (!IsPlausibleUserPtr(viewAddr) || !IsPlausibleUserPtr(deferredParamsAddr)) {
         return false;
     }
     __try {
-        const uint32_t dirtyFlags = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewDirtyFlags);
-        if ((dirtyFlags & 1U) != 0U) {
+        const bool    dynamicAOEnable = (*reinterpret_cast<const uint8_t*>(viewAddr + kOffViewDynamicAOEnable) != 0U);
+        const int32_t dynamicAOMethod = *reinterpret_cast<const int32_t*>(viewAddr + kOffViewDynamicAOMethod);
+        const uint32_t viewMode       = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewMode);
+        if (!dynamicAOEnable || dynamicAOMethod != 1 || viewMode == kWorldViewModeDynamicAO) {
             return false;
         }
+
+        const uint32_t dirtyFlags = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewDirtyFlags);
 
         const float nearPlane = *reinterpret_cast<const float*>(viewAddr + kOffViewNearPlane);
         const float farPlane  = *reinterpret_cast<const float*>(viewAddr + kOffViewFarPlane);
         if (!std::isfinite(nearPlane) || !std::isfinite(farPlane) || nearPlane <= 0.001f || farPlane <= nearPlane) {
+            outFailStage = "nearFar";
             return false;
         }
 
@@ -1848,18 +1860,47 @@ bool CaptureDeferredViewSeh(
             !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(gb0Tex)) ||
             !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(gb1Tex)) ||
             !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(gb2Tex))) {
+            outFailStage = "defParamsTexPtrs";
             return false;
         }
 
+        // When DynamicAOMethod == 1 (HBAO/VBAO), WorldRenderer::drawView skips drawSsao and defers
+        // RenderView::updateMatrices (0x1405B22C0) until Pass 16. If dirtyFlags bit 0 is still set
+        // here, derive the exact transposed 3x3 inverse view axes directly from currView.transform.
+        if ((dirtyFlags & 1U) == 0U) {
+            std::memcpy(out.viewMat, reinterpret_cast<const void*>(viewAddr + kOffViewMatrix), sizeof(out.viewMat));
+        } else {
+            const auto* xf = reinterpret_cast<const float*>(viewAddr + kOffViewTransform);
+            const float r0[3] = {xf[0], xf[1], xf[2]};
+            const float r1[3] = {xf[4], xf[5], xf[6]};
+            const float r2[3] = {xf[8], xf[9], xf[10]};
+            const float d0 = r0[0] * r0[0] + r0[1] * r0[1] + r0[2] * r0[2];
+            const float d1 = r1[0] * r1[0] + r1[1] * r1[1] + r1[2] * r1[2];
+            const float d2 = r2[0] * r2[0] + r2[1] * r2[1] + r2[2] * r2[2];
+            if (!std::isfinite(d0) || !std::isfinite(d1) || !std::isfinite(d2) ||
+                d0 < 1e-8f || d1 < 1e-8f || d2 < 1e-8f) {
+                outFailStage = "dirtyTransform";
+                return false;
+            }
+            const float inv0 = 1.0f / d0;
+            const float inv1 = 1.0f / d1;
+            const float inv2 = 1.0f / d2;
+            std::memset(out.viewMat, 0, sizeof(out.viewMat));
+            out.viewMat[0]  = r0[0] * inv0; out.viewMat[1]  = r1[0] * inv1; out.viewMat[2]  = r2[0] * inv2;
+            out.viewMat[4]  = r0[1] * inv0; out.viewMat[5]  = r1[1] * inv1; out.viewMat[6]  = r2[1] * inv2;
+            out.viewMat[8]  = r0[2] * inv0; out.viewMat[9]  = r1[2] * inv1; out.viewMat[10] = r2[2] * inv2;
+            out.viewMat[15] = 1.0f;
+        }
+
         out.viewIndex       = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewIndex);
-        out.viewMode        = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewMode);
-        out.dynamicAOEnable = (*reinterpret_cast<const uint8_t*>(viewAddr + kOffViewDynamicAOEnable) != 0U);
-        out.dynamicAOMethod = *reinterpret_cast<const int32_t*>(viewAddr + kOffViewDynamicAOMethod);
+        out.viewMode        = viewMode;
+        out.dirtyFlags      = dirtyFlags;
+        out.dynamicAOEnable = dynamicAOEnable;
+        out.dynamicAOMethod = dynamicAOMethod;
         out.hwDepthTex      = hwDepthTex;
         out.gb0Tex          = gb0Tex;
         out.gb1Tex          = gb1Tex;
         out.gb2Tex          = gb2Tex;
-        std::memcpy(out.viewMat, reinterpret_cast<const void*>(viewAddr + kOffViewMatrix), sizeof(out.viewMat));
         out.fovY            = *reinterpret_cast<const float*>(viewAddr + kOffViewFovY);
         out.depthLinParams[0] = (1.0f / farPlane) - (1.0f / nearPlane);
         out.depthLinParams[1] = (1.0f / nearPlane);
@@ -1881,6 +1922,7 @@ bool CaptureDeferredViewSeh(
         return true;
     } __except (ru::seh::RecordFaultFilter(g_vbaoSehFault, GetExceptionCode())) {
         out = {};
+        outFailStage = "captureSeh";
         return false;
     }
 }
@@ -2252,6 +2294,14 @@ void DispatchVbaoComputePasses(
     d3dCtx->CSSetShader(nullptr, nullptr, 0);
 }
 
+struct FusedRejectInfo {
+    const char* stage       = nullptr;
+    uint32_t    cb0First    = 0U;
+    uint32_t    cb0Num      = 0U;
+    uint32_t    slotMask    = 0U;
+    bool        hasCb0      = false;
+};
+
 bool ExecuteFusedOutdoorDrawSeh(
     const OutdoorDrawContext& oc,
     const CapturedDeferredView& captured,
@@ -2260,10 +2310,13 @@ bool ExecuteFusedOutdoorDrawSeh(
     uint32_t h,
     uint32_t variant,
     uint32_t depthSlot,
+    uint32_t minCb0Consts,
     const PrefilterCB& prefCb,
     const VbaoCB& vbaoCb,
-    bool& outDrawSubmitted) noexcept {
+    bool& outDrawSubmitted,
+    FusedRejectInfo& outReject) noexcept {
     outDrawSubmitted = false;
+    outReject = {};
 
     ID3D11DeviceContext1*     d3dCtx1     = nullptr;
     ID3D11Buffer*             psCb0       = nullptr;
@@ -2293,17 +2346,27 @@ bool ExecuteFusedOutdoorDrawSeh(
             d3dCtx1->PSGetConstantBuffers1(0U, 1U, &psCb0, &cb0FirstConst, &cb0NumConsts);
             oc.d3dCtx->PSGetShaderResources(0U, 10U, psSrvs);
 
-            // Self-verify cb0 layout (16 constants for CB0[15]/CB0[13]) and exact depth+GBuffer SRV slots.
+            // Self-verify cb0 range and exact depth+GBuffer SRV slots. Note: when flushState
+            // (0x1405EE0D0) binds CB0 via PSSetConstantBuffers (*puVar3 == 0), D3D11.1 returns
+            // cb0NumConsts == 4096; ring-buffer slices bound via PSSetConstantBuffers1 return >= 16.
             const bool cb0Ok = (psCb0 != nullptr) &&
-                               (cb0NumConsts == 16U || (cb0FirstConst == 0U && cb0NumConsts == 0U));
-            const bool slotsOk =
-                (depthSlot + 3U < 10U) &&
-                MatchesDx11TextureSrvSeh(psSrvs[depthSlot],      captured.hwDepthTex) &&
-                MatchesDx11TextureSrvSeh(psSrvs[depthSlot + 1U], captured.gb0Tex) &&
-                MatchesDx11TextureSrvSeh(psSrvs[depthSlot + 2U], captured.gb1Tex) &&
-                MatchesDx11TextureSrvSeh(psSrvs[depthSlot + 3U], captured.gb2Tex);
+                               (cb0NumConsts == 0U || cb0NumConsts >= minCb0Consts);
+            uint32_t slotMask = 0U;
+            if (depthSlot + 3U < 10U) {
+                if (MatchesDx11TextureSrvSeh(psSrvs[depthSlot],      captured.hwDepthTex)) slotMask |= 1U;
+                if (MatchesDx11TextureSrvSeh(psSrvs[depthSlot + 1U], captured.gb0Tex))     slotMask |= 2U;
+                if (MatchesDx11TextureSrvSeh(psSrvs[depthSlot + 2U], captured.gb1Tex))     slotMask |= 4U;
+                if (MatchesDx11TextureSrvSeh(psSrvs[depthSlot + 3U], captured.gb2Tex))     slotMask |= 8U;
+            }
+            const bool slotsOk = (slotMask == 0xFU);
 
-            if (cb0Ok && slotsOk) {
+            if (!cb0Ok || !slotsOk) {
+                outReject.stage    = !cb0Ok ? "cb0Range" : "srvSlots";
+                outReject.cb0First = cb0FirstConst;
+                outReject.cb0Num   = cb0NumConsts;
+                outReject.slotMask = slotMask;
+                outReject.hasCb0   = (psCb0 != nullptr);
+            } else {
                 D3D11_MAPPED_SUBRESOURCE mapped{};
                 if (SUCCEEDED(oc.d3dCtx->Map(snap.cbPrefilter, 0U, D3D11_MAP_WRITE_DISCARD, 0U, &mapped)) &&
                     mapped.pData != nullptr) {
@@ -2352,11 +2415,18 @@ bool ExecuteFusedOutdoorDrawSeh(
                         swappedPs = false;
 
                         ok = true;
+                    } else {
+                        outReject.stage = "mapCbVbao";
                     }
+                } else {
+                    outReject.stage = "mapCbPrefilter";
                 }
             }
+        } else {
+            outReject.stage = "qiCtx1";
         }
     } __except (ru::seh::RecordFaultFilter(g_vbaoSehFault, GetExceptionCode())) {
+        outReject.stage = "sehException";
         ok = false;
     }
 
@@ -2428,17 +2498,32 @@ bool RenderFusedOutdoorVbao(
     const uint32_t gbufLayout      = (oc.perm >> 17U) & 0x3U;
 
     if (splitLightRt || !skyVisScale || msaaCount != 1U || gbufLayout == 2U) {
+        if (!g_loggedFuseReject.exchange(true, std::memory_order_acq_rel)) {
+            log::Warn("Vbao: Pass 13 fusion skipped (unsupported perm=0x%08X: split=%d skyVis=%d msaa=%u gbuf=%u).",
+                      oc.perm, splitLightRt ? 1 : 0, skyVisScale ? 1 : 0, msaaCount, gbufLayout);
+        }
         return false;
     }
 
-    auto* hwDepthSrv = ReadTextureSrvSeh(captured.hwDepthTex);
-    if (!hwDepthSrv) {
+    // Query full-res view dimensions from GB0 (always a standard Dx11Texture with primary SRV at +0xB0),
+    // falling back to hwDepthTex if needed.
+    auto* dimSrv = ReadTextureSrvSeh(captured.gb0Tex);
+    if (!dimSrv) {
+        dimSrv = ReadTextureSrvSeh(captured.hwDepthTex);
+    }
+    if (!dimSrv) {
+        if (!g_loggedFuseReject.exchange(true, std::memory_order_acq_rel)) {
+            log::Warn("Vbao: Pass 13 fusion skipped (null GB0/hwDepth primary SRV, perm=0x%08X).", oc.perm);
+        }
         return false;
     }
 
     uint32_t w = 0U;
     uint32_t h = 0U;
-    if (!QuerySrvDimensions(hwDepthSrv, w, h)) {
+    if (!QuerySrvDimensions(dimSrv, w, h)) {
+        if (!g_loggedFuseReject.exchange(true, std::memory_order_acq_rel)) {
+            log::Warn("Vbao: Pass 13 fusion skipped (QuerySrvDimensions failed, perm=0x%08X).", oc.perm);
+        }
         return false;
     }
 
@@ -2452,6 +2537,9 @@ bool RenderFusedOutdoorVbao(
     const bool ready = AcquireVbaoSnapshot(dev, w, h, snap);
     dev->Release();
     if (!ready) {
+        if (!g_loggedFuseReject.exchange(true, std::memory_order_acq_rel)) {
+            log::Warn("Vbao: Pass 13 fusion skipped (AcquireVbaoSnapshot failed for %ux%u).", w, h);
+        }
         return false;
     }
     VbaoSnapshotGuard snapGuard{snap};
@@ -2473,14 +2561,26 @@ bool RenderFusedOutdoorVbao(
             hasTranslucency ? 1U : 0U,
             prefCb,
             vbaoCb)) {
+        if (!g_loggedFuseReject.exchange(true, std::memory_order_acq_rel)) {
+            log::Warn("Vbao: Pass 13 fusion skipped (BuildVbaoConstantBuffers failed, fovY=%.3f).", captured.fovY);
+        }
         return false;
     }
 
-    const uint32_t variant   = (hasKey ? 1U : 0U) | (hasDynEnv ? 2U : 0U);
-    const uint32_t depthSlot = 2U + (hasKey ? 1U : 0U) + (hasDynEnv ? 1U : 0U);
+    const uint32_t variant      = (hasKey ? 1U : 0U) | (hasDynEnv ? 2U : 0U);
+    const uint32_t depthSlot    = 2U + (hasKey ? 1U : 0U) + (hasDynEnv ? 1U : 0U);
+    const uint32_t minCb0Consts = hasKey ? 15U : 13U;
 
+    FusedRejectInfo reject{};
     if (!ExecuteFusedOutdoorDrawSeh(
-            oc, captured, snap, w, h, variant, depthSlot, prefCb, vbaoCb, outDrawSubmitted)) {
+            oc, captured, snap, w, h, variant, depthSlot, minCb0Consts, prefCb, vbaoCb, outDrawSubmitted, reject)) {
+        if (!g_loggedFuseReject.exchange(true, std::memory_order_acq_rel)) {
+            log::Warn("Vbao: Pass 13 fusion rejected at stage=%s (perm=0x%08X var=%u depthSlot=%u dirty=0x%X "
+                      "hasCb0=%d cb0First=%u cb0Num=%u slotMask=0x%X).",
+                      reject.stage ? reject.stage : "unknown",
+                      oc.perm, variant, depthSlot, captured.dirtyFlags,
+                      reject.hasCb0 ? 1 : 0, reject.cb0First, reject.cb0Num, reject.slotMask);
+        }
         return false;
     }
 
@@ -2626,9 +2726,13 @@ void OnDrawViewBeforeDeferredLighting(SafetyHookContext& ctx) {
     }
 
     CapturedDeferredView cap{};
+    const char* failStage = nullptr;
     const auto viewAddr = static_cast<uintptr_t>(ctx.rsi);
     const auto defParamsAddr = static_cast<uintptr_t>(ctx.rbp) + kOffDefParamsFrameOfs;
-    const bool ok = CaptureDeferredViewSeh(viewAddr, defParamsAddr, cap);
+    const bool ok = CaptureDeferredViewSeh(viewAddr, defParamsAddr, cap, failStage);
+    if (!ok && failStage != nullptr && !g_loggedFuseReject.exchange(true, std::memory_order_acq_rel)) {
+        log::Warn("Vbao: Pass 13 pre-deferred capture failed at stage=%s.", failStage);
+    }
 
     AcquireSRWLockExclusive(&g_captureLock);
     g_capturedDeferred = ok ? cap : CapturedDeferredView{};
@@ -2659,6 +2763,9 @@ void OnDrawOutdoorLightTailMid(SafetyHookContext& ctx) {
 
     OutdoorDrawContext oc{};
     if (!ReadOutdoorDrawContextSeh(static_cast<uintptr_t>(ctx.rsi), static_cast<uintptr_t>(ctx.rbp), oc)) {
+        if (!g_loggedFuseReject.exchange(true, std::memory_order_acq_rel)) {
+            log::Warn("Vbao: Pass 13 fusion skipped (ReadOutdoorDrawContextSeh failed).");
+        }
         return;
     }
 
@@ -2881,6 +2988,7 @@ void ShutdownVbao() noexcept {
     ReleaseSRWLockExclusive(&g_d3dLock);
 
     g_lastLoggedState.store(-1, std::memory_order_release);
+    g_loggedFuseReject.store(false, std::memory_order_release);
 }
 
 } // namespace ru::display
