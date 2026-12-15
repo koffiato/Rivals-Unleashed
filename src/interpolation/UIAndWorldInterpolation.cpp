@@ -610,6 +610,7 @@ ru::NoDestruct<SafetyHookMid> s_uiCursorIntegrateMidHook{};
 ru::NoDestruct<SafetyHookMid> s_uiMapZoomMidHook{};
 ru::NoDestruct<SafetyHookMid> s_uiMapPanMidHook{};
 ru::NoDestruct<SafetyHookMid> s_allDriveMapRingMidHook{};
+ru::NoDestruct<SafetyHookMid> s_menuRenderRateInputMidHook{};
 ru::NoDestruct<SafetyHookMid> s_hudBarRenderMidHook{};
 ru::NoDestruct<SafetyHookMid> s_hudMeterRenderMidHook{};
 ru::NoDestruct<SafetyHookMid> s_hudRotBarRenderMidHook{};
@@ -1767,8 +1768,50 @@ void ApplyUIAndWorldInterpolation() {
         }
     }
 
+    // Client::update (0x140281470..0x140281D07) skips Client::updateInput on ticks == 0 render
+    // frames whenever TimeScale > 1e-6 and !Main::isPaused(). In Hideout / Command Post / unpaused
+    // menus, that quantizes UI navigation input to 30 Hz (up to 33.3 ms lag and dropped fast taps).
+    // When ClientUIMenuRootWidgetEntity singleton (0x141D9ECF0) is active, route ticks == 0 frames
+    // into Client::updateInput(self, realDt, 0) (matching SP Pause behavior) while leaving live
+    // driving input cadence 100% untouched.
+    {
+        constexpr uintptr_t kAddrClientUpdateBegin  = 0x140281470ULL;
+        constexpr uintptr_t kAddrClientUpdateEnd    = 0x140281D07ULL;
+        constexpr uintptr_t kAddrMenuInputGateSite  = 0x140281A52ULL;
+        constexpr uintptr_t kAddrMenuInputCallSite  = 0x140281A5FULL;
+        constexpr uintptr_t kGlobalMenuRootPtr      = 0x141D9ECF0ULL;
+        constexpr uintptr_t kVtableMenuRootWidget   = 0x1415BE8A0ULL;
+        constexpr uint8_t   kSigMenuInputGate[13]   = {
+            0x48, 0x8B, 0x43, 0x50,
+            0x80, 0xB8, 0xDB, 0x00, 0x00, 0x00, 0x00,
+            0x74, 0x11,
+        };
+        if (ru::hooks::VerifyPrologueBytes(
+                kAddrMenuInputGateSite, kSigMenuInputGate, sizeof(kSigMenuInputGate),
+                "Client::update(MenuRenderRateInput)")) {
+            TryInstallVerifiedMidHook(
+                kAddrMenuInputGateSite,
+                kAddrClientUpdateBegin,
+                kAddrClientUpdateEnd,
+                [](SafetyHookContext& ctx) {
+                    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                    uintptr_t menuRoot = 0ULL;
+                    uintptr_t menuVft  = 0ULL;
+                    if (ru::seh::SafeReadPtr(kGlobalMenuRootPtr, menuRoot) &&
+                        ru::seh::IsPlausibleUserPtr(menuRoot) &&
+                        ru::seh::SafeReadPtr(menuRoot, menuVft) &&
+                        menuVft == kVtableMenuRootWidget) {
+                        ctx.rip = kAddrMenuInputCallSite;
+                    }
+                },
+                s_menuRenderRateInputMidHook,
+                "Client::update(MenuRenderRateInput)");
+        }
+    }
+
     ru::log::Info(
-        "UIAndWorldInterpolation installed (ScreenEffect, TransformMultiplier, MapUi=%d/%d/%d/%d/%d, HudBars=%d/%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/budget=%d/debrisOrder=%d).",
+        "UIAndWorldInterpolation installed (ScreenEffect, TransformMultiplier, MenuInput=%d, MapUi=%d/%d/%d/%d/%d, HudBars=%d/%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/budget=%d/debrisOrder=%d).",
+        static_cast<bool>(*s_menuRenderRateInputMidHook) ? 1 : 0,
         static_cast<bool>(*s_uiCursorMidHook) ? 1 : 0,
         static_cast<bool>(*s_uiCursorAccelMidHook) ? 1 : 0,
         static_cast<bool>(*s_uiCursorIntegrateMidHook) ? 1 : 0,
@@ -1807,6 +1850,7 @@ void ShutdownUIAndWorldInterpolation() {
         &s_hudRotBarRenderMidHook,
         &s_hudMeterRenderMidHook,
         &s_hudBarRenderMidHook,
+        &s_menuRenderRateInputMidHook,
         &s_allDriveMapRingMidHook,
         &s_uiMapPanMidHook,
         &s_uiMapZoomMidHook,

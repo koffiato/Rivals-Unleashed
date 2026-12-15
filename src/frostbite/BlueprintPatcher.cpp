@@ -1087,6 +1087,55 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
         }
     }
 
+    // Patch UI/EaseOutAnimation StopWatchEntityData from UpdatePass_PreSim (30 Hz) to
+    // UpdatePass_PostFrame (native render FPS) so Hideout / Command Post button lists and carousels
+    // scroll smoothly at high FPS with exact 1:1 vanilla duration (StopWatchEntity integrates dt).
+    if (std::strcmp(normPath, "ui/easeoutanimation") == 0 && g_prefabBpVtables->contains(vft)) {
+        uintptr_t arrAddr = 0;
+        fb::s32 objCount = 0;
+        if (SafeReadPtrSeh(busAddr + g_prefabObjectsOffset, arrAddr) &&
+            IsPlausibleUserAddr(arrAddr) &&
+            SafeReadI32Seh(arrAddr - sizeof(fb::s32), objCount) &&
+            objCount > 0 && objCount <= 256 &&
+            SafeTouchSpanSeh(arrAddr, static_cast<size_t>(objCount) * sizeof(uintptr_t))) {
+            constexpr size_t kOffStopWatchRealm      = 0x18ULL;
+            constexpr size_t kOffStopWatchUpdatePass = 0x1CULL;
+            size_t stopWatchPatched = 0;
+            for (fb::s32 i = 0; i < objCount; ++i) {
+                uintptr_t objPtr = 0;
+                if (!SafeReadPtrSeh(arrAddr + static_cast<size_t>(i) * sizeof(uintptr_t), objPtr) ||
+                    !IsPlausibleInstanceAddr(objPtr)) {
+                    continue;
+                }
+                const char* objType = TryGetObjectTypeName(reinterpret_cast<const void*>(objPtr));
+                if (!objType || std::strcmp(objType, "StopWatchEntityData") != 0) {
+                    continue;
+                }
+                fb::s32 realm = -1;
+                fb::s32 pass  = -1;
+                if (SafeReadI32Seh(objPtr + kOffStopWatchRealm, realm) &&
+                    SafeReadI32Seh(objPtr + kOffStopWatchUpdatePass, pass) &&
+                    realm == static_cast<fb::s32>(fb::Realm_Client) &&
+                    pass == static_cast<fb::s32>(fb::UpdatePass_PreSim)) {
+                    WriteInt32Safe(
+                        reinterpret_cast<fb::s32*>(objPtr + kOffStopWatchUpdatePass),
+                        static_cast<fb::s32>(fb::UpdatePass_PostFrame));
+                    ++stopWatchPatched;
+                }
+            }
+            if (stopWatchPatched > 0) {
+                bool logFirst = false;
+                AcquireSRWLockExclusive(&g_stateLock);
+                logFirst = g_loggedRewiredAssets->emplace("ui/easeoutanimation:stopwatch_postframe").second;
+                ReleaseSRWLockExclusive(&g_stateLock);
+                if (logFirst) {
+                    log::Info("BlueprintPatcher: moved %zu StopWatchEntityData in '%s' to UpdatePass_PostFrame.",
+                              stopWatchPatched, assetName);
+                }
+            }
+        }
+    }
+
     // Record signature AFTER PropertyConnections rewiring finishes so concurrent callers never
     // observe a cached signature before m_propertyConnections is updated in memory.
     const BusSignature finalSig{vft, namePtr, connsAddr, connCount, probeConnIdx, expectedFieldId};
