@@ -270,6 +270,27 @@ const char* FormatLightingQualityValue(LightingQualityMode mode) noexcept {
     }
 }
 
+bool TryParseReflectionQuality(std::string_view raw, ReflectionQualityMode& outMode) {
+    const std::string tok = NormalizeToken(raw);
+    if (tok == "default" || tok == "stock" || tok == "vanilla" || tok == "off" || tok == "ultra" || tok == "0") {
+        outMode = ReflectionQualityMode::Default;
+        return true;
+    }
+    if (tok == "unleashed" || tok == "1024" || tok == "on" || tok == "true" || tok == "1") {
+        outMode = ReflectionQualityMode::Unleashed;
+        return true;
+    }
+    return false;
+}
+
+const char* FormatReflectionQualityValue(ReflectionQualityMode mode) noexcept {
+    switch (mode) {
+    case ReflectionQualityMode::Unleashed: return "Unleashed";
+    case ReflectionQualityMode::Default:
+    default:                               return "Default";
+    }
+}
+
 int ParseMasterVolume(std::string_view raw, int fallback) {
     std::string v = Unquote(raw);
     if (!v.empty() && v.back() == '%') {
@@ -473,6 +494,11 @@ Config SanitizeConfig(Config cfg) noexcept {
     const int lq = static_cast<int>(cfg.lightingQuality);
     if (lq < static_cast<int>(LightingQualityMode::Default) || lq > static_cast<int>(LightingQualityMode::Unleashed)) {
         cfg.lightingQuality = LightingQualityMode::Default;
+    }
+
+    const int rq = static_cast<int>(cfg.reflectionQuality);
+    if (rq < static_cast<int>(ReflectionQualityMode::Default) || rq > static_cast<int>(ReflectionQualityMode::Unleashed)) {
+        cfg.reflectionQuality = ReflectionQualityMode::Default;
     }
 
     cfg.resolutionScale = std::clamp(cfg.resolutionScale, 50, 150);
@@ -793,6 +819,13 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 }
                 continue;
             }
+            if (key == "reflectionquality") {
+                ReflectionQualityMode parsedRq = loaded.reflectionQuality;
+                if (TryParseReflectionQuality(val, parsedRq)) {
+                    loaded.reflectionQuality = parsedRq;
+                }
+                continue;
+            }
             if (key == "antilag2") {
                 loaded.antiLag2 = ParseBool(val, loaded.antiLag2);
                 continue;
@@ -994,7 +1027,8 @@ bool Config::Save() {
     const std::string valResolutionScale  = std::to_string(snap.resolutionScale);
     const std::string valAmbientOcclusion = FormatAmbientOcclusionValue(snap.ambientOcclusion);
     const std::string valLegacyHbaoFull   = FormatBoolValue(snap.ambientOcclusion == AmbientOcclusionMode::HbaoFull);
-    const std::string valLightingQuality  = FormatLightingQualityValue(snap.lightingQuality);
+    const std::string valLightingQuality    = FormatLightingQualityValue(snap.lightingQuality);
+    const std::string valReflectionQuality  = FormatReflectionQualityValue(snap.reflectionQuality);
     const std::string valTonemapper       = FormatTonemapperValue(snap.tonemapper);
     const std::string valMasterVolume    = std::to_string(snap.masterVolume);
     const std::string valSpeakers        = FormatAudioSpeakersValue(snap.speakers);
@@ -1077,7 +1111,8 @@ bool Config::Save() {
     bool updatedAntiAliasing    = false;
     bool updatedResolutionScale  = false;
     bool updatedAmbientOcclusion = false;
-    bool updatedLightingQuality  = false;
+    bool updatedLightingQuality    = false;
+    bool updatedReflectionQuality  = false;
     bool updatedTonemapper       = false;
     bool updatedMasterVolume    = false;
     bool updatedSpeakers        = false;
@@ -1140,6 +1175,9 @@ bool Config::Save() {
                 } else if (isDisplayGraphicsOrFramerate && (key == "lightingquality" || key == "shadowquality")) {
                     line = ReplaceKeyLineValue(line, "LightingQuality", valLightingQuality);
                     updatedLightingQuality = true;
+                } else if (isDisplayGraphicsOrFramerate && key == "reflectionquality") {
+                    line = ReplaceKeyLineValue(line, "ReflectionQuality", valReflectionQuality);
+                    updatedReflectionQuality = true;
                 } else if (isDisplayGraphicsOrFramerate && key == "tonemapper") {
                     line = ReplaceKeyLineValue(line, "Tonemapper", valTonemapper);
                     updatedTonemapper = true;
@@ -1274,6 +1312,13 @@ bool Config::Save() {
             insertUnderSection("Graphics", "graphics", "LightingQuality = " + valLightingQuality);
         } else {
             insertUnderSection("DisplayAndInput", "displayandinput", "LightingQuality = " + valLightingQuality);
+        }
+    }
+    if (!updatedReflectionQuality) {
+        if (hasGraphicsSection) {
+            insertUnderSection("Graphics", "graphics", "ReflectionQuality = " + valReflectionQuality);
+        } else {
+            insertUnderSection("DisplayAndInput", "displayandinput", "ReflectionQuality = " + valReflectionQuality);
         }
     }
     if (!updatedTonemapper) {

@@ -802,6 +802,7 @@ struct StagedDisplayState {
     int aaIndex = 2;
     AmbientOcclusionMode ambientOcclusion = AmbientOcclusionMode::Default;
     LightingQualityMode lightingQuality = LightingQualityMode::Default;
+    ReflectionQualityMode reflectionQuality = ReflectionQualityMode::Default;
     TonemapperMode tonemapper = TonemapperMode::Default;
 };
 
@@ -840,6 +841,7 @@ std::array<void*, kMaxTrackedRenderBoolEntities> g_activeRenderBoolEntities{};
 std::atomic<bool> g_applyingGraphicsPreset{false};
 std::atomic<bool> g_aoPromotedToProfile{false};
 std::atomic<bool> g_shadowPromotedToProfile{false};
+std::atomic<bool> g_reflectionPromotedToProfile{false};
 
 
 int ClampResolutionScaleStep(int rawScale) noexcept {
@@ -1434,8 +1436,8 @@ int DetectCurrentGraphicsPreset() noexcept {
     const bool headlight = GetRenderProfileBoolSeh("HeadlightShadowsEnabled", true);
     const bool mblur     = GetRenderProfileBoolSeh("MotionBlurEnabled", true);
 
-    if (tex == 3 && mesh == 3 && refl == 3 && fx == 3 && terr == 3 && under == 3 &&
-        shadow == 4 && ao == 4 && curAa == AntiAliasingMode::SmaaT2x &&
+    if (tex == 3 && mesh == 3 && fx == 3 && terr == 3 && under == 3 &&
+        shadow == 4 && refl == 4 && ao == 4 && curAa == AntiAliasingMode::SmaaT2x &&
         curTonemap == TonemapperMode::GT7 && headlight && mblur) {
         return 4;
     }
@@ -1483,6 +1485,7 @@ void ApplyGraphicsPreset(int presetIdx) noexcept {
                                : AntiAliasingMode::FXAA;
     const int32_t targetQuality = isUnleashed ? 3 : static_cast<int32_t>(clampedPreset);
     const int32_t targetShadow  = isUnleashed ? 4 : static_cast<int32_t>(clampedPreset);
+    const int32_t targetRefl    = isUnleashed ? 4 : static_cast<int32_t>(clampedPreset);
     const int32_t targetAo      = isUnleashed ? 4 : ((clampedPreset == 0) ? 0 : (clampedPreset == 1 ? 1 : 2));
     const TonemapperMode targetTonemap = isUnleashed ? TonemapperMode::GT7 : TonemapperMode::Default;
     const bool targetHeadlights = (clampedPreset >= 2);
@@ -1493,10 +1496,11 @@ void ApplyGraphicsPreset(int presetIdx) noexcept {
     std::array<void*, kMaxTrackedRenderEntities> enumEntities{};
     std::array<void*, kMaxTrackedRenderBoolEntities> boolEntities{};
     AcquireSRWLockExclusive(&g_uiLock);
-    g_stagedDisplay.antiAliasing     = targetAa;
-    g_stagedDisplay.ambientOcclusion = isUnleashed ? AmbientOcclusionMode::Vbao : AmbientOcclusionMode::Default;
-    g_stagedDisplay.lightingQuality  = isUnleashed ? LightingQualityMode::Unleashed : LightingQualityMode::Default;
-    g_stagedDisplay.tonemapper       = targetTonemap;
+    g_stagedDisplay.antiAliasing      = targetAa;
+    g_stagedDisplay.ambientOcclusion  = isUnleashed ? AmbientOcclusionMode::Vbao : AmbientOcclusionMode::Default;
+    g_stagedDisplay.lightingQuality   = isUnleashed ? LightingQualityMode::Unleashed : LightingQualityMode::Default;
+    g_stagedDisplay.reflectionQuality = isUnleashed ? ReflectionQualityMode::Unleashed : ReflectionQualityMode::Default;
+    g_stagedDisplay.tonemapper        = targetTonemap;
     for (size_t i = 0; i < g_aaChoiceCount; ++i) {
         if (g_aaChoices[i].mode == targetAa) {
             g_stagedDisplay.aaIndex = static_cast<int>(i);
@@ -1510,7 +1514,6 @@ void ApplyGraphicsPreset(int presetIdx) noexcept {
     constexpr const char* kQualityEnumIds[] = {
         "TextureQuality",
         "MeshQuality",
-        "ReflectionQuality",
         "EffectsQuality",
         "TerrainQuality",
         "UndergrowthQuality",
@@ -1519,6 +1522,7 @@ void ApplyGraphicsPreset(int presetIdx) noexcept {
         SetProfileEnumIndexSeh(1, uid, targetQuality);
     }
     SetProfileEnumIndexSeh(1, "ShadowQuality", targetShadow);
+    SetProfileEnumIndexSeh(1, "ReflectionQuality", targetRefl);
     SetProfileEnumIndexSeh(1, "AmbientOcclusion", targetAo);
     SetRenderProfileBoolSeh("HeadlightShadowsEnabled", targetHeadlights);
     SetRenderProfileBoolSeh("MotionBlurEnabled", targetMotionBlur);
@@ -1628,6 +1632,7 @@ void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApp
     cfg.antiAliasing = state.antiAliasing;
     cfg.ambientOcclusion = state.ambientOcclusion;
     cfg.lightingQuality = state.lightingQuality;
+    cfg.reflectionQuality = state.reflectionQuality;
     cfg.tonemapper = state.tonemapper;
     Config::Update(cfg);
 
@@ -2007,6 +2012,26 @@ bool __fastcall Hooked_ProfileOptionsSaveSettings(void* mgr) {
         }
     }
 
+    const int32_t curRefl = GetProfileEnumIndexSeh(1, "ReflectionQuality", -1);
+    const bool isExtendedRefl = (curRefl == 4);
+    if (isExtendedRefl) {
+        Config cfg = Config::Get();
+        if (cfg.reflectionQuality != ReflectionQualityMode::Unleashed) {
+            cfg.reflectionQuality = ReflectionQualityMode::Unleashed;
+            Config::Update(cfg);
+        }
+        // Clamp to stock-valid Ultra (3) while Frostbite synchronously serializes
+        // PROFILEOPTIONS_profile so disabling the mod never crashes stock NFS14.exe.
+        SetProfileEnumIndexSeh(1, "ReflectionQuality", 3);
+    } else if (curRefl == 0 || curRefl == 1 || curRefl == 2 ||
+               (curRefl == 3 && g_reflectionPromotedToProfile.load(std::memory_order_acquire))) {
+        Config cfg = Config::Get();
+        if (cfg.reflectionQuality != ReflectionQualityMode::Default) {
+            cfg.reflectionQuality = ReflectionQualityMode::Default;
+            Config::Update(cfg);
+        }
+    }
+
     const bool ok = g_saveSettingsHook->call<bool>(mgr);
 
     if (isExtendedAo) {
@@ -2014,6 +2039,9 @@ bool __fastcall Hooked_ProfileOptionsSaveSettings(void* mgr) {
     }
     if (isExtendedShadow) {
         SetProfileEnumIndexSeh(1, "ShadowQuality", curShadow);
+    }
+    if (isExtendedRefl) {
+        SetProfileEnumIndexSeh(1, "ReflectionQuality", curRefl);
     }
     (void)Config::Save();
     return ok;
@@ -2190,6 +2218,8 @@ void __fastcall Hooked_ProfileOptionEnumSyncOutput(void* self) {
                 PatchAmbientOcclusionTiers(reinterpret_cast<void*>(optPtr));
             } else if (cat == 1 && std::strcmp(uid, "ShadowQuality") == 0) {
                 PatchShadowQualityTiers(reinterpret_cast<void*>(optPtr));
+            } else if (cat == 1 && std::strcmp(uid, "ReflectionQuality") == 0) {
+                PatchReflectionQualityTiers(reinterpret_cast<void*>(optPtr));
             }
             const ProfileOptionDataEnumItem* items = nullptr;
             const size_t count = ReadFbArraySpan<ProfileOptionDataEnumItem>(optPtr + 0x28, items);
@@ -2550,10 +2580,14 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             const int32_t curShadow = GetProfileEnumIndexSeh(1, "ShadowQuality", 3);
             const LightingQualityMode wantLighting =
                 (curShadow == 4) ? LightingQualityMode::Unleashed : LightingQualityMode::Default;
+            const int32_t curRefl = GetProfileEnumIndexSeh(1, "ReflectionQuality", 3);
+            const ReflectionQualityMode wantReflection =
+                (curRefl == 4) ? ReflectionQualityMode::Unleashed : ReflectionQualityMode::Default;
             StagedDisplayState toApply{};
             AcquireSRWLockExclusive(&g_uiLock);
-            g_stagedDisplay.ambientOcclusion = wantAo;
-            g_stagedDisplay.lightingQuality  = wantLighting;
+            g_stagedDisplay.ambientOcclusion  = wantAo;
+            g_stagedDisplay.lightingQuality   = wantLighting;
+            g_stagedDisplay.reflectionQuality = wantReflection;
             toApply = g_stagedDisplay;
             ReleaseSRWLockExclusive(&g_uiLock);
 
@@ -2582,6 +2616,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             g_stagedDisplay.resolutionScale = defaultScale;
             g_stagedDisplay.ambientOcclusion = shipped.ambientOcclusion;
             g_stagedDisplay.lightingQuality = shipped.lightingQuality;
+            g_stagedDisplay.reflectionQuality = shipped.reflectionQuality;
             g_stagedDisplay.tonemapper = shipped.tonemapper;
             RebuildDisplayChoiceTablesLocked(shipped.maxFps, shipped.antiAliasing, refreshHz);
             ReleaseSRWLockExclusive(&g_uiLock);
@@ -2980,6 +3015,7 @@ void SyncStagedStateFromLiveConfig() noexcept {
     g_stagedDisplay.resolutionScale = clampedScale;
     g_stagedDisplay.ambientOcclusion = cfg.ambientOcclusion;
     g_stagedDisplay.lightingQuality = cfg.lightingQuality;
+    g_stagedDisplay.reflectionQuality = cfg.reflectionQuality;
     g_stagedDisplay.tonemapper = cfg.tonemapper;
     RebuildDisplayChoiceTablesLocked(cfg.maxFps, cfg.antiAliasing, refreshHz);
     g_snapshotDisplay = g_stagedDisplay;
@@ -3057,6 +3093,36 @@ void SyncShadowQualityProfileFromConfig() noexcept {
         cfg.lightingQuality = LightingQualityMode::Default;
         Config::Update(cfg);
         display::SetUnleashedShadowsEnabled(false);
+        engine::RequestImmediateSettingsSync();
+    }
+}
+
+
+void SyncReflectionQualityProfileFromConfig() noexcept {
+    if (g_reflectionPromotedToProfile.load(std::memory_order_acquire)) {
+        return;
+    }
+    const int32_t curRefl = GetProfileEnumIndexSeh(1, "ReflectionQuality", -1);
+    if (curRefl < 0) {
+        return;
+    }
+    if (g_reflectionPromotedToProfile.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    Config cfg = Config::Get();
+    if (curRefl == 4) {
+        if (cfg.reflectionQuality != ReflectionQualityMode::Unleashed) {
+            cfg.reflectionQuality = ReflectionQualityMode::Unleashed;
+            Config::Update(cfg);
+        }
+    } else if (curRefl == 3 && cfg.reflectionQuality == ReflectionQualityMode::Unleashed) {
+        // Promote stock-safe saved Ultra (3) back to Unleashed (4) in memory.
+        SetProfileEnumIndexSeh(1, "ReflectionQuality", 4);
+    } else if ((curRefl == 0 || curRefl == 1 || curRefl == 2) &&
+               cfg.reflectionQuality != ReflectionQualityMode::Default) {
+        // User lowered Reflection Quality in stock; respect it and clear stale Unleashed override.
+        cfg.reflectionQuality = ReflectionQualityMode::Default;
+        Config::Update(cfg);
         engine::RequestImmediateSettingsSync();
     }
 }

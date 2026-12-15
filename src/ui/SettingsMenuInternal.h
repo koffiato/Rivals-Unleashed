@@ -231,6 +231,7 @@ void LocalizeSidToBuffer(const char* sid, char* outBuf, uint32_t bufSize) noexce
 // SettingsMenuBlueprints.cpp
 void PatchAmbientOcclusionTiers(void* aoOptionEnumAsset) noexcept;
 void PatchShadowQualityTiers(void* shadowOptionEnumAsset) noexcept;
+void PatchReflectionQualityTiers(void* reflOptionEnumAsset) noexcept;
 void OnPreInstantiateBlueprint(void* dataBusPtr, const char* rawAssetName);
 
 // SettingsMenuMod.cpp
@@ -245,5 +246,6 @@ void RegisterEnumSelectorBinding(const void* listIfaceData, const void* optionAs
 void SyncStagedStateFromLiveConfig() noexcept;
 void SyncAmbientOcclusionProfileFromConfig() noexcept;
 void SyncShadowQualityProfileFromConfig() noexcept;
+void SyncReflectionQualityProfileFromConfig() noexcept;
 
 } // namespace ru::ui::detail

@@ -50,6 +50,11 @@ enum class LightingQualityMode : int {
     Unleashed = 1, // 3072 D24S8 CSM (350m), 1024 D24S8 spot shadows, real 0.533 deg sun-disc PCSS
 };
 
+enum class ReflectionQualityMode : int {
+    Default = 0,   // Use in-game stock Reflection Quality tier (Low / Medium / High / Ultra)
+    Unleashed = 1, // 1024x1024 DynamicEnvmap cubemap + 512x512 DynamicEnvmap shadowmap
+};
+
 struct Config {
     int maxFps = -1;             // -1 = display refresh rate, 0 = unlimited, >=30 = custom FPS cap
     int vsync = -1;              // -1 = game default, 0 = force off, 1 = force on
@@ -63,6 +68,7 @@ struct Config {
     int resolutionScale = 100;
     AmbientOcclusionMode ambientOcclusion = AmbientOcclusionMode::Default;
     LightingQualityMode lightingQuality = LightingQualityMode::Default;
+    ReflectionQualityMode reflectionQuality = ReflectionQualityMode::Default;
     TonemapperMode tonemapper = TonemapperMode::Default;
     bool enableImpulseTriggers = true;
     bool muteControllerRumbleOnKeyboard = true;
