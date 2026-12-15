@@ -60,6 +60,7 @@ struct alignas(16) CinebotInterpState {
     fb::Vec3 currentPosition{};
     fb::Vec3 prevFocusPos{};
     fb::Vec3 currentFocusPos{};
+    fb::Vec3 currentSafeTarget{};
     float prevFov = 0.0f;
     float currentFov = 0.0f;
     float prevTargetDist = 0.0f;
@@ -74,8 +75,11 @@ struct alignas(16) CinebotInterpState {
     bool hasValidShot = false;
     bool prevHasFocusPos = false;
     bool currentHasFocusPos = false;
+    bool hasSafeTarget = false;
     bool currentIsExternalDriving = false;
 };
+static_assert(offsetof(fb::CinebotCameraShot, safeTarget) == 0x90, "Unexpected CinebotCameraShot::safeTarget offset");
+static_assert(offsetof(fb::CinebotCameraShot, safeTargetValid) == 0xA0, "Unexpected CinebotCameraShot::safeTargetValid offset");
 
 ru::NoDestruct<ru::SideTable<CinebotCameraNative, CinebotInterpState>> s_cameraStates{};
 static_assert(std::is_trivially_destructible_v<decltype(s_cameraStates)>);
@@ -256,6 +260,7 @@ inline float DistanceSqVec3(const fb::Vec3& a, const fb::Vec3& b) noexcept {
 inline void MarkCameraDiscontinuity(CinebotInterpState& st) noexcept {
     st.cameraCut = true;
     st.hasValidShot = false;
+    st.hasSafeTarget = false;
     st.prevTransition = nullptr;
 }
 
@@ -1019,22 +1024,24 @@ void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const f
     // smoothly at <= 9.0 rad/s while Look Back snaps yaw ~180 deg in 1 sim tick without cameraCut).
     constexpr float kTeleportThresholdSq = 400.0f;
     constexpr float kOrientationSnapDotThreshold = 0.5f;
-    const bool isOrientationSnap =
-        st.hasValidShot &&
-        (std::fabs(fb::dot(st.currentOrientation, newRot)) < kOrientationSnapDotThreshold);
-    const bool isDiscontinuous =
+    const bool isHardCut =
         !st.hasValidShot ||
         st.cameraCut ||
         isZeroTickCut ||
-        isOrientationSnap ||
         (DistanceSqVec3(newT.trans, st.currentPosition) > kTeleportThresholdSq);
+    const bool isOrientationSnap =
+        st.hasValidShot &&
+        !isHardCut &&
+        (std::fabs(fb::dot(st.currentOrientation, newRot)) < kOrientationSnapDotThreshold);
+    const bool isDiscontinuous = isHardCut || isOrientationSnap;
 
     // Every Cinebot composer (FixedTarget, ScreenSpace, Locator, WorldSpace, Targeting) and
     // ExternalDrivingControllerEntity writes shot.target (+0x10). CinebotCameraShot::reset
     // (0x1400F8600) initializes shot.focus (+0x20) to (0, 0, 1) and NO composer writes it;
-    // only ExternalDrivingControllerEntity (0x140110000) copies shot.target into shot.focus
-    // and sets shot.safeTargetValid (+0xA0) = 1. Reading shot.target avoids the (0, 0, 1)
-    // reset sentinel while allowing (0, 0, 0) for Hideout Garage's showcase car.
+    // only ExternalDrivingControllerEntity (0x140110000) copies shot.target into shot.focus,
+    // writes vehicle-anchored shot.safeTarget (+0x90, invariant to Look Back yaw), and sets
+    // shot.safeTargetValid (+0xA0) = 1. Reading shot.target avoids the (0, 0, 1) reset sentinel
+    // while allowing (0, 0, 0) for Hideout Garage's showcase car.
     const float shotTargetDistSq = DistanceSqVec3(shot.target, shot.position);
     const bool  shotHasFocusPos =
         fb::IsFiniteVec3(shot.target) && std::isfinite(shotTargetDistSq) && shotTargetDistSq > 0.25f;
@@ -1042,14 +1049,66 @@ void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const f
     const float    shotTargetDist = (std::isfinite(shotTargetDistSq) && shotTargetDistSq > 1e-6f)
         ? std::sqrt(shotTargetDistSq)
         : 0.0f;
+    const bool shotHasSafeTarget = shot.safeTargetValid && fb::IsFiniteVec3(shot.safeTarget);
 
-    if (isDiscontinuous) {
+    // On a pure orientation snap (Look Back press/release) attached to a moving vehicle, freezing
+    // prevPosition = newT.trans parks the camera at CamPos[N] (t = 1.0) for an entire 33.3 ms sim
+    // tick while VehicleInterpolation moves the car from CarPos[N-1] to CarPos[N] (2.8-3.7 m at
+    // 300-400 km/h), making the camera visibly slide backward relative to the car. Shift prevPosition
+    // backward by the vehicle anchor's 1-tick displacement (shot.safeTarget - prevSafeTarget) while
+    // keeping orientation snapped so the flipped camera moves in lockstep with the car.
+    const bool preserveTargetVelocity =
+        isOrientationSnap &&
+        shotHasSafeTarget &&
+        st.hasSafeTarget &&
+        (DistanceSqVec3(shot.safeTarget, st.currentSafeTarget) <= kTeleportThresholdSq);
+
+    fb::LinearTransform immediateTransform = newT;
+    if (preserveTargetVelocity) {
+        const fb::Vec3 targetDelta(
+            shot.safeTarget.x - st.currentSafeTarget.x,
+            shot.safeTarget.y - st.currentSafeTarget.y,
+            shot.safeTarget.z - st.currentSafeTarget.z);
+        const fb::Vec3 shiftedPrevPos(
+            newT.trans.x - targetDelta.x,
+            newT.trans.y - targetDelta.y,
+            newT.trans.z - targetDelta.z);
+        const fb::Vec3 shiftedPrevFocus = shotHasFocusPos
+            ? fb::Vec3(
+                  shotFocusPos.x - targetDelta.x,
+                  shotFocusPos.y - targetDelta.y,
+                  shotFocusPos.z - targetDelta.z)
+            : shotFocusPos;
+
+        st.prevPosition = shiftedPrevPos;
+        st.currentPosition = newT.trans;
+        st.prevFocusPos = shiftedPrevFocus;
+        st.currentFocusPos = shotFocusPos;
+        st.prevHasFocusPos = shotHasFocusPos;
+        st.currentHasFocusPos = shotHasFocusPos;
+        st.currentSafeTarget = shot.safeTarget;
+        st.hasSafeTarget = true;
+        st.currentIsExternalDriving = shot.safeTargetValid;
+        st.prevOrientation = newRot;
+        st.currentOrientation = newRot;
+        st.prevFov = shot.fov;
+        st.currentFov = shot.fov;
+        st.prevTargetDist = shotTargetDist;
+        st.currentTargetDist = shotTargetDist;
+        st.cameraCut = false;
+        st.hasValidShot = true;
+        if (st.useFrameInterpolation) {
+            immediateTransform.trans = shiftedPrevPos;
+        }
+    } else if (isDiscontinuous) {
         st.prevPosition = newT.trans;
         st.currentPosition = newT.trans;
         st.prevFocusPos = shotFocusPos;
         st.currentFocusPos = shotFocusPos;
         st.prevHasFocusPos = shotHasFocusPos;
         st.currentHasFocusPos = shotHasFocusPos;
+        st.currentSafeTarget = shotHasSafeTarget ? shot.safeTarget : fb::Vec3{};
+        st.hasSafeTarget = shotHasSafeTarget;
         st.currentIsExternalDriving = shot.safeTargetValid;
         st.prevOrientation = newRot;
         st.currentOrientation = newRot;
@@ -1066,6 +1125,8 @@ void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const f
         st.currentFocusPos = shotFocusPos;
         st.prevHasFocusPos = st.currentHasFocusPos;
         st.currentHasFocusPos = shotHasFocusPos;
+        st.currentSafeTarget = shotHasSafeTarget ? shot.safeTarget : fb::Vec3{};
+        st.hasSafeTarget = shotHasSafeTarget;
         st.currentIsExternalDriving = shot.safeTargetValid;
         st.prevOrientation = st.currentOrientation;
         st.currentOrientation = newRot;
@@ -1075,15 +1136,16 @@ void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const f
         st.currentTargetDist = shotTargetDist;
     }
 
-    // Only commit newT & shot.fov immediately onto the native camera when frame interpolation is inactive
-    // or on a discontinuous cut / activation / reset (e.g. after CinebotCamera::resetState @ 0x1400F8530
-    // sets m_transform to world origin). During continuous 30 Hz PostSimUpdate (0x14028102B), writing the
-    // un-interpolated t = 1.0 future shot onto m_transform poisons activeCamera->getTransform() before
-    // UpdatePass_PostFrame (0x140281B85: ClientUIScreenEffectEntity::update, ClientUIVehicleDisplayEntity,
-    // and UISystem projection) runs ahead of ClientCameraViewManager::postFrameUpdate (0x140281C46),
-    // causing 30 Hz m_cameraAngularVelocityZ / car-attached HUD sawtooth vibration during drifts.
+    // Only commit immediateTransform & shot.fov immediately onto the native camera when frame
+    // interpolation is inactive or on a discontinuous cut / activation / reset (e.g. after
+    // CinebotCamera::resetState @ 0x1400F8530 sets m_transform to world origin). During continuous
+    // 30 Hz PostSimUpdate (0x14028102B), writing the un-interpolated t = 1.0 future shot onto
+    // m_transform poisons activeCamera->getTransform() before UpdatePass_PostFrame (0x140281B85:
+    // ClientUIScreenEffectEntity::update, ClientUIVehicleDisplayEntity, and UISystem projection)
+    // runs ahead of ClientCameraViewManager::postFrameUpdate (0x140281C46), causing 30 Hz
+    // m_cameraAngularVelocityZ / car-attached HUD sawtooth vibration during drifts.
     if (!st.useFrameInterpolation || isDiscontinuous) {
-        self->setTransform(newT);
+        self->setTransform(immediateTransform);
         self->setFov(shot.fov);
     }
     self->setViewportOffset(shot.viewPortOffset);
