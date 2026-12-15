@@ -336,6 +336,53 @@ ru::NoDestruct<SafetyHookMid> g_samplerPosHook{};
 ru::NoDestruct<SafetyHookMid> g_soundDataMgrPostUpdateHook{};
 ru::NoDestruct<SafetyHookMid> g_waveCacheLruMinHook{};
 ru::NoDestruct<SafetyHookMid> g_waveCacheBudgetHook{};
+ru::NoDestruct<SafetyHookMid> g_vehEffectPush0Hook{};
+ru::NoDestruct<SafetyHookMid> g_vehEffectPush1Hook{};
+ru::NoDestruct<SafetyHookMid> g_vehEffectPush2Hook{};
+ru::NoDestruct<SafetyHookMid> g_vehEffectPush3Hook{};
+ru::NoDestruct<SafetyHookInline> g_vehAutoClearHook{};
+ru::NoDestruct<SafetyHookInline> g_vehAutoDtorHook{};
+
+// Per-entity deduplication for VehicleEffectEntity::onPropertyChanged (0x140814D00) float vectors
+// (+0x180/+0x1A0/+0x1C0/+0x1E0) on ClientRaceVehicleAutomationComponent: PostFrame SequenceEntityData
+// curves (Audio/Prefabs/EngineStart, gearshift boltons) push FPS/30 copies before 30 Hz PostSim
+// evaluation (0x14081E700 -> 0x140A57F10 sum / 0x140A57F80 mul) and vfunc_44 clear (0x1408223C0).
+constexpr uintptr_t kAddrVehEffectChunkBegin = 0x140814D2AULL;
+constexpr uintptr_t kAddrVehEffectChunkEnd   = 0x140814EA6ULL;
+constexpr uintptr_t kAddrVehEffectPush0      = 0x140814DA4ULL;
+constexpr uintptr_t kAddrVehEffectPush1      = 0x140814DD6ULL;
+constexpr uintptr_t kAddrVehEffectPush2      = 0x140814E0BULL;
+constexpr uintptr_t kAddrVehEffectPush3      = 0x140814E3DULL;
+constexpr uintptr_t kAddrVehEffectEpilogue   = 0x140814E9EULL;
+constexpr uintptr_t kAddrVehAutoClear        = 0x1408223C0ULL;
+constexpr uintptr_t kAddrVehAutoClearEnd     = 0x1408223FEULL;
+constexpr uintptr_t kAddrVehAutoDtor         = 0x14081AAC0ULL;
+constexpr uintptr_t kAddrVehAutoDtorEnd      = 0x14081AAEFULL;
+
+constexpr uint8_t kExpectedVehEffectPush0[10] = { 0xE8, 0x97, 0x63, 0x00, 0x00, 0xE9, 0xF0, 0x00, 0x00, 0x00 };
+constexpr uint8_t kExpectedVehEffectPush1[10] = { 0xE8, 0xE5, 0x62, 0x00, 0x00, 0xE9, 0xBE, 0x00, 0x00, 0x00 };
+constexpr uint8_t kExpectedVehEffectPush2[10] = { 0xE8, 0x50, 0x62, 0x00, 0x00, 0xE9, 0x89, 0x00, 0x00, 0x00 };
+constexpr uint8_t kExpectedVehEffectPush3[7]  = { 0xE8, 0xBE, 0x60, 0x00, 0x00, 0xEB, 0x5A };
+constexpr uint8_t kExpectedVehAutoClear[16]   = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
+    0xD9, 0x48, 0x81, 0xC1, 0x80, 0x01, 0x00, 0x00,
+};
+constexpr uint8_t kExpectedVehAutoDtor[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+    0xEC, 0x20, 0x8B, 0xDA, 0x48, 0x8B, 0xF9, 0xE8,
+};
+
+struct VehEffectDedupEntry {
+    uintptr_t comp;
+    uintptr_t entity;
+    uint16_t  vecOff;
+    uint16_t  vecIdx;
+    uint32_t  lastSeq;
+};
+constexpr size_t kVehEffectDedupCapacity = 64u;
+SRWLOCK g_vehEffectDedupLock = SRWLOCK_INIT;
+VehEffectDedupEntry g_vehEffectDedupSlots[kVehEffectDedupCapacity]{};
+uint32_t g_vehEffectDedupSeq = 0u;
 
 struct EventDelaySlotEntry {
     uintptr_t slotAddr;
@@ -1350,21 +1397,139 @@ void InstallSamplerNodePositionFix() {
 
 void OnGinsuComputeSlewSamples(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
-    // Standalone C++ replacement for Frosty's PlayerCar_EnginePatch_NiD FrameRateNodeData:
-    // xmm3 holds mSampleRate on entry and unpatched 0x14103154C multiplies by xmm1 (0.001f),
-    // so scale by slewSec * 1000.0f (milliseconds) to match vanilla's 33.0f constant at 0x1413EFBA4.
+    // SharedRaceVehicleAudio feeds 30 Hz NormalisedRPM (not HUD InterpolatedRpm) into GinsuPlayer.
+    // Shrinking slewSec to render frame delta collapses totalSlewSamples below one 10 ms (480-sample)
+    // DAC mix block above 100 FPS, causing OnGinsuClampSlewRemaining to zero mfSlewSamplesRemaining
+    // and hard-step pitch at 30 Hz during fast rev sweeps such as ignition. Keep slewSec matched to
+    // the 30 Hz RPM update interval (33.33 ms) so pitch slews smoothly across all 3-4 mix blocks.
+    constexpr float kRpmCadenceSlewSec = 1.0f / 30.0f;
     const float sampleRate = ctx.xmm3.f32[0];
-    const float slewSec = fb::clamp(engine::GetSmoothedFrameDelta(), 1.0f / 240.0f, 1.0f / 30.0f);
-    ctx.xmm3.f32[0] = sampleRate * (slewSec * 1000.0f);
+    ctx.xmm3.f32[0] = sampleRate * (kRpmCadenceSlewSec * 1000.0f);
 
-    // Prevent negative t = (xmm3 - remaining) / xmm3 on subsequent blocks if slewSec shrinks mid-slew.
-    const float totalSlewSamples = sampleRate * slewSec;
+    const float totalSlewSamples = sampleRate * kRpmCadenceSlewSec;
     if (std::isfinite(totalSlewSamples) && totalSlewSamples > 0.0f && IsPlausibleUserAddr(ctx.rbx)) {
         auto* ginsuPlayer = reinterpret_cast<GinsuPlayer*>(ctx.rbx);
         if (ginsuPlayer->mfSlewSamplesRemaining > totalSlewSamples) {
             ginsuPlayer->mfSlewSamplesRemaining = totalSlewSamples;
         }
     }
+}
+
+void ClearVehEffectDedupForComp(uintptr_t comp) noexcept {
+    AcquireSRWLockExclusive(&g_vehEffectDedupLock);
+    for (VehEffectDedupEntry& slot : g_vehEffectDedupSlots) {
+        if (slot.comp == comp) {
+            slot = VehEffectDedupEntry{};
+        }
+    }
+    ReleaseSRWLockExclusive(&g_vehEffectDedupLock);
+}
+
+template <uint16_t VecOff>
+void OnVehicleEffectPush(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    const uintptr_t comp   = ctx.rbx;
+    const uintptr_t entity = ctx.rdi;
+    const float     val    = ctx.xmm1.f32[0];
+    if (!IsPlausibleUserAddr(comp) || !IsPlausibleUserAddr(entity) || !std::isfinite(val)) {
+        return;
+    }
+
+    uintptr_t vecBegin = 0ULL;
+    uintptr_t vecEnd   = 0ULL;
+    if (!ru::seh::SafeReadPtr(comp + VecOff, vecBegin) ||
+        !ru::seh::SafeReadPtr(comp + VecOff + 8ULL, vecEnd)) {
+        return;
+    }
+
+    size_t vecCount = 0u;
+    if (vecBegin != 0ULL && vecEnd >= vecBegin) {
+        const size_t byteLen = static_cast<size_t>(vecEnd - vecBegin);
+        if ((byteLen % sizeof(float)) == 0u && (byteLen / sizeof(float)) <= 1024u) {
+            vecCount = byteLen / sizeof(float);
+        }
+    }
+
+    AcquireSRWLockExclusive(&g_vehEffectDedupLock);
+    VehEffectDedupEntry* matchSlot  = nullptr;
+    VehEffectDedupEntry* emptySlot  = nullptr;
+    VehEffectDedupEntry* oldestSlot = &g_vehEffectDedupSlots[0];
+    for (VehEffectDedupEntry& slot : g_vehEffectDedupSlots) {
+        if (slot.comp == comp && slot.entity == entity && slot.vecOff == VecOff) {
+            matchSlot = &slot;
+            break;
+        }
+        if (slot.comp == 0ULL && emptySlot == nullptr) {
+            emptySlot = &slot;
+        }
+        if (slot.lastSeq < oldestSlot->lastSeq) {
+            oldestSlot = &slot;
+        }
+    }
+
+    if (matchSlot != nullptr &&
+        static_cast<size_t>(matchSlot->vecIdx) < vecCount &&
+        IsPlausibleUserAddr(vecBegin)) {
+        const uintptr_t elemAddr = vecBegin + static_cast<uintptr_t>(matchSlot->vecIdx) * sizeof(float);
+        matchSlot->lastSeq = ++g_vehEffectDedupSeq;
+        ReleaseSRWLockExclusive(&g_vehEffectDedupLock);
+        (void)ru::seh::WriteFieldSafeNoProtect<float>(elemAddr, val);
+        ctx.rip = kAddrVehEffectEpilogue;
+        return;
+    }
+
+    if (vecCount <= 0xFFFFu) {
+        VehEffectDedupEntry* dst = (matchSlot != nullptr) ? matchSlot : ((emptySlot != nullptr) ? emptySlot : oldestSlot);
+        dst->comp    = comp;
+        dst->entity  = entity;
+        dst->vecOff  = VecOff;
+        dst->vecIdx  = static_cast<uint16_t>(vecCount);
+        dst->lastSeq = ++g_vehEffectDedupSeq;
+    }
+    ReleaseSRWLockExclusive(&g_vehEffectDedupLock);
+}
+
+void __fastcall Hook_VehAutoClear(void* self) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    if (*g_vehAutoClearHook) {
+        g_vehAutoClearHook->call<void>(self);
+    }
+    if (self != nullptr) {
+        ClearVehEffectDedupForComp(reinterpret_cast<uintptr_t>(self));
+    }
+}
+
+void* __fastcall Hook_VehAutoDtor(void* self, uint32_t flags) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    if (self != nullptr) {
+        ClearVehEffectDedupForComp(reinterpret_cast<uintptr_t>(self));
+    }
+    return *g_vehAutoDtorHook ? g_vehAutoDtorHook->call<void*>(self, flags) : self;
+}
+
+void InstallVehicleEffectDedupFix() {
+    if (!ru::hooks::VerifyFunctionPdataContaining(kAddrVehEffectPush0, kAddrVehEffectChunkBegin, kAddrVehEffectChunkEnd, "GinsuAudioFix::VehEffectPush0", true) ||
+        !ru::hooks::VerifyFunctionPdataContaining(kAddrVehEffectPush1, kAddrVehEffectChunkBegin, kAddrVehEffectChunkEnd, "GinsuAudioFix::VehEffectPush1", true) ||
+        !ru::hooks::VerifyFunctionPdataContaining(kAddrVehEffectPush2, kAddrVehEffectChunkBegin, kAddrVehEffectChunkEnd, "GinsuAudioFix::VehEffectPush2", true) ||
+        !ru::hooks::VerifyFunctionPdataContaining(kAddrVehEffectPush3, kAddrVehEffectChunkBegin, kAddrVehEffectChunkEnd, "GinsuAudioFix::VehEffectPush3", true)) {
+        log::Warn("GinsuAudioFix: VehicleEffectEntity::onPropertyChanged .pdata mismatch; skipping effect dedup.");
+        return;
+    }
+
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 200);
+    if (!tx.AddMidVerified(g_vehEffectPush0Hook, kAddrVehEffectPush0, kExpectedVehEffectPush0, sizeof(kExpectedVehEffectPush0), &OnVehicleEffectPush<0x180u>, "VehicleEffectEntity::push0") ||
+        !tx.AddMidVerified(g_vehEffectPush1Hook, kAddrVehEffectPush1, kExpectedVehEffectPush1, sizeof(kExpectedVehEffectPush1), &OnVehicleEffectPush<0x1A0u>, "VehicleEffectEntity::push1(RPM)") ||
+        !tx.AddMidVerified(g_vehEffectPush2Hook, kAddrVehEffectPush2, kExpectedVehEffectPush2, sizeof(kExpectedVehEffectPush2), &OnVehicleEffectPush<0x1C0u>, "VehicleEffectEntity::push2(Load)") ||
+        !tx.AddMidVerified(g_vehEffectPush3Hook, kAddrVehEffectPush3, kExpectedVehEffectPush3, sizeof(kExpectedVehEffectPush3), &OnVehicleEffectPush<0x1E0u>, "VehicleEffectEntity::push3(ForceLoad)") ||
+        !tx.AddInlineVerified(g_vehAutoClearHook, kAddrVehAutoClear, kAddrVehAutoClearEnd, kExpectedVehAutoClear, sizeof(kExpectedVehAutoClear), reinterpret_cast<void*>(&Hook_VehAutoClear), "ClientRaceVehicleAutomationComponent::vfunc_44", true) ||
+        !tx.AddInlineVerified(g_vehAutoDtorHook, kAddrVehAutoDtor, kAddrVehAutoDtorEnd, kExpectedVehAutoDtor, sizeof(kExpectedVehAutoDtor), reinterpret_cast<void*>(&Hook_VehAutoDtor), "ClientRaceVehicleAutomationComponent::dtor", true)) {
+        tx.Rollback();
+        log::Warn("GinsuAudioFix: VehicleEffectEntity dedup hook verification failed; rolled back.");
+        return;
+    }
+    tx.Commit();
+    log::Info("GinsuAudioFix: VehicleEffectEntity PostFrame->PostSim deduplication installed (fixes high-FPS ignition/shift RPM stacking).");
 }
 
 void OnGinsuClampSlewRemaining(SafetyHookContext& ctx) {
@@ -2098,6 +2263,7 @@ void ApplyGinsuAudioFixes() {
     InstallWallTrackerLerpDtFix();
     InstallRaceAudioGraphDtFixes();
     InstallSamplerNodePositionFix();
+    InstallVehicleEffectDedupFix();
     InstallVoiceBudgetCadenceFix();
     InstallAudioShutdownHangFixes();
     InstallSoundDataWaveCacheLruFixes();
@@ -2137,6 +2303,10 @@ void ShutdownGinsuAudioFixes() {
     }
 
     ru::NoDestruct<SafetyHookMid>* const kMidHooks[] = {
+        &g_vehEffectPush3Hook,
+        &g_vehEffectPush2Hook,
+        &g_vehEffectPush1Hook,
+        &g_vehEffectPush0Hook,
         &g_waveCacheBudgetHook,
         &g_waveCacheLruMinHook,
         &g_musicManagerDtorWaitHook,
@@ -2163,6 +2333,12 @@ void ShutdownGinsuAudioFixes() {
         &g_slewRemainingHook,
         &g_slewTimeHook,
     };
+    if (*g_vehAutoDtorHook) {
+        g_vehAutoDtorHook->disable();
+    }
+    if (*g_vehAutoClearHook) {
+        g_vehAutoClearHook->disable();
+    }
     if (*g_audioCoreVoiceBudgetHook) {
         g_audioCoreVoiceBudgetHook->disable();
     }
@@ -2186,6 +2362,12 @@ void ShutdownGinsuAudioFixes() {
     }
 
     if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+        if (*g_vehAutoDtorHook) {
+            g_vehAutoDtorHook->reset();
+        }
+        if (*g_vehAutoClearHook) {
+            g_vehAutoClearHook->reset();
+        }
         if (*g_audioCoreVoiceBudgetHook) {
             g_audioCoreVoiceBudgetHook->reset();
         }
@@ -2235,6 +2417,11 @@ void ShutdownGinsuAudioFixes() {
     std::memset(g_eventDelayCache, 0, sizeof(g_eventDelayCache));
     g_eventDelaySeq = 0;
     ReleaseSRWLockExclusive(&g_eventDelayLock);
+
+    AcquireSRWLockExclusive(&g_vehEffectDedupLock);
+    std::memset(g_vehEffectDedupSlots, 0, sizeof(g_vehEffectDedupSlots));
+    g_vehEffectDedupSeq = 0u;
+    ReleaseSRWLockExclusive(&g_vehEffectDedupLock);
 }
 
 } // namespace ru::audio
