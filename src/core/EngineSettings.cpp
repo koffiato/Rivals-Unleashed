@@ -209,7 +209,7 @@ constexpr size_t kFallbackOffWrPostProcessAaMode            = 0x244ULL;
 constexpr size_t kFallbackOffWrRenderScaleResampleMode      = 0x24CULL;
 constexpr size_t kFallbackOffWrRenderScaleResampleEnable    = 0x2BCULL;
 
-constexpr uint32_t kUnleashedSunShadowResolution            = 4096u;
+constexpr uint32_t kUnleashedSunShadowResolution            = 3072u;
 constexpr uint32_t kUnleashedSpotShadowResolution           = 1024u;
 constexpr float    kUnleashedShadowFirstSliceScale          = 0.32f;
 constexpr float    kUnleashedShadowViewDistance             = 350.0f;
@@ -2012,7 +2012,7 @@ void ApplySettingsToContainer(
             };
 
             // Graphics.lua only defines ShadowQuality tiers 0..3 (Low..Ultra); tier 4 (Unleashed)
-            // upgrades sun CSM to 4096 D24S8 with 350m reach & wider C0 (0.32x) and spot shadows
+            // upgrades sun CSM to 3072 D24S8 with 350m reach & wider C0 (0.32x) and spot shadows
             // to 1024 D24S8, triggering live target reallocation in WorldRenderer::validateSettings.
             setU32(g_settingsMeta.offWrShadowmapResolution, kUnleashedSunShadowResolution);
             setU32(g_settingsMeta.offWrShadowmapQuality, 1u);

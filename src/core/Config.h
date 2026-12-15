@@ -47,7 +47,7 @@ enum class AmbientOcclusionMode : int {
 
 enum class LightingQualityMode : int {
     Default = 0,   // Use in-game stock Lighting Quality tier (Low / Medium / High / Ultra)
-    Unleashed = 1, // 4096 D24S8 CSM (350m), 1024 D24S8 spot shadows, real 0.533 deg sun-disc PCSS
+    Unleashed = 1, // 3072 D24S8 CSM (350m), 1024 D24S8 spot shadows, real 0.533 deg sun-disc PCSS
 };
 
 struct Config {
