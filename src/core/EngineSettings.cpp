@@ -154,6 +154,38 @@ constexpr uint8_t kSigSessionStatsUpdaterReg[16]       = {
 constexpr uint8_t kExpectedSessionStatsPass2[4]        = { 0x44, 0x8D, 0x42, 0x02 }; // lea r8d, [rdx + 2] (PostFrame)
 constexpr uint8_t kPatchedSessionStatsPass1[4]         = { 0x44, 0x8D, 0x42, 0x01 }; // lea r8d, [rdx + 1] (PostSim)
 
+// Verified NFS14.exe v1.4.0.0 x64 ReadOnlyDepthEnable (+0x115) & DecalVolumeRenderer DSV fix:
+// - WorldRenderer::WorldRenderer (.pdata 0x1406BC3A0..0x1406BCB89) hardcodes ReadOnlyDepthEnable=0
+//   at 0x1406BC5AB right above DecalVolumeEnable=1 (0x1406BC5B9), forcing Frostbite to allocate a
+//   duplicate 4K D24S8 depth texture (view+0x508) and CopyResource the full depth buffer after GBuffer
+//   (~0.54 ms GPU at native 4K).
+// - Root cause: WorldRenderer::prepareView (.pdata 0x1406CA210..0x1406CD418) creates view+0x198
+//   (DecalVolumeRenderer's sole RenderTargetSet, bound at drawView 0x1406DF51A) with readOnlyDepth=0
+//   at 0x1406CBF55 even though DecalVolumeRenderer::render hardcodes DepthWriteMask=0 and binds the
+//   depth buffer as a PS SRV. Every other post-GBuffer RTS (+0x1B0, +0x30, +0x38, +0x70, +0x1C8)
+//   already honors ReadOnlyDepthEnable, and WorldRenderer::validateSettings (0x1406F5850) still
+//   clamps ReadOnlyDepthEnable=0 automatically on <DX11 feature levels.
+constexpr uintptr_t kAddrWorldRendererCtor             = 0x1406BC3A0ULL;
+constexpr uintptr_t kAddrWorldRendererCtorEnd          = 0x1406BCB89ULL;
+constexpr uintptr_t kAddrWorldRendererCtorRoDepth      = 0x1406BC5ABULL;
+constexpr uint8_t kSigWorldRendererCtor[16]            = {
+    0x40, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55,
+    0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24,
+};
+constexpr uint8_t kExpectedWorldRendererRoDepth0[7]    = { 0xC6, 0x80, 0x15, 0x01, 0x00, 0x00, 0x00 };
+constexpr uint8_t kPatchedWorldRendererRoDepth1[7]     = { 0xC6, 0x80, 0x15, 0x01, 0x00, 0x00, 0x01 };
+
+constexpr uintptr_t kAddrWorldRendererPrepareView      = 0x1406CA210ULL;
+constexpr uintptr_t kAddrWorldRendererPrepareViewEnd   = 0x1406CD418ULL;
+constexpr uintptr_t kAddrPrepareViewDecalVolRoDepth    = 0x1406CBF55ULL;
+constexpr uint8_t kBytesPrepareViewDecalVolRoDepth[16] = {
+    0x88, 0x85, 0x70, 0x02, 0x00, 0x00, // mov byte ptr [rbp + 0x270], al (readOnlyDepth)
+    0x0F, 0xB6, 0x45, 0x21,             // movzx eax, byte ptr [rbp + 0x21]
+    0x88, 0x85, 0x71, 0x02, 0x00, 0x00, // mov byte ptr [rbp + 0x271], al (readOnlyStencil)
+};
+constexpr size_t kOffWorldRendererSettings             = 0xC8ULL;
+constexpr size_t kOffWrsReadOnlyDepthEnable            = 0x115ULL;
+
 // NFS14.exe section bounds for overflow-safe reflection validation:
 constexpr uintptr_t kExeScanStart  = 0x140000000ULL;
 constexpr uintptr_t kExeScanEnd    = 0x1420BD000ULL;
@@ -281,8 +313,10 @@ ru::NoDestruct<SafetyHookInline> g_settingsManagerApplyHook{};
 ru::NoDestruct<SafetyHookInline> g_consoleFlushCommandsHook{};
 ru::NoDestruct<SafetyHookMid>    g_gameTimeMode4ClampHook{};
 ru::NoDestruct<SafetyHookInline> g_gameTimeWindowVisibleHook{};
+ru::NoDestruct<SafetyHookMid>    g_prepareViewDecalVolRoDepthHook{};
 std::atomic<bool>                g_enginePeerSendPatchApplied{false};
 std::atomic<bool>                g_sessionStatsPassPatchApplied{false};
+std::atomic<bool>                g_readOnlyDepthPatchApplied{false};
 std::atomic<uint32_t>            g_activeEngineSettingsCalls{0};
 
 ru::NoDestruct<std::vector<std::string>> g_persistedArgStrings{};
@@ -2500,6 +2534,28 @@ void MidHook_GameTimeMode4Clamp(SafetyHookContext& ctx) {
     ctx.xmm7.f64[0] = 0.0;
 }
 
+uint8_t ReadWorldRendererRoDepthFlagSeh(uintptr_t worldRendererAddr) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(worldRendererAddr)) {
+        return 0u;
+    }
+    __try {
+        const uintptr_t wrsAddr = *reinterpret_cast<const uintptr_t*>(worldRendererAddr + kOffWorldRendererSettings);
+        if (!ru::seh::IsPlausibleUserPtr(wrsAddr)) {
+            return 0u;
+        }
+        return *reinterpret_cast<const uint8_t*>(wrsAddr + kOffWrsReadOnlyDepthEnable);
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
+        return 0u;
+    }
+}
+
+void MidHook_PrepareViewDecalVolRoDepth(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEngineSettingsCalls);
+    if (ReadWorldRendererRoDepthFlagSeh(static_cast<uintptr_t>(ctx.rsi)) != 0u) {
+        ctx.rax = (ctx.rax & ~0xFFULL) | 1ULL;
+    }
+}
+
 bool __fastcall Hooked_GameTimeIsWindowVisible() {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEngineSettingsCalls);
     const bool visible = (*g_gameTimeWindowVisibleHook)
@@ -2670,8 +2726,43 @@ void InstallLuaOptionSetFlushHooks() {
         }
     }
 
+    bool okReadOnlyDepth = false;
+    if (ru::hooks::VerifyFunctionPdataAndPrologue(
+            kAddrWorldRendererCtor,
+            kAddrWorldRendererCtorEnd,
+            kSigWorldRendererCtor,
+            sizeof(kSigWorldRendererCtor),
+            "WorldRenderer::WorldRenderer",
+            true) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrPrepareViewDecalVolRoDepth,
+            kAddrWorldRendererPrepareView,
+            kAddrWorldRendererPrepareViewEnd,
+            "WorldRenderer::prepareView (DecalVolume read-only DSV)",
+            true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeEngineSettingsCalls, 200u);
+        if (tx.AddMidVerified(
+                g_prepareViewDecalVolRoDepthHook,
+                kAddrPrepareViewDecalVolRoDepth,
+                kBytesPrepareViewDecalVolRoDepth,
+                sizeof(kBytesPrepareViewDecalVolRoDepth),
+                &MidHook_PrepareViewDecalVolRoDepth,
+                "WorldRenderer::prepareView DecalVolume read-only DSV") &&
+            tx.AddBytePatchVerified(
+                kAddrWorldRendererCtorRoDepth,
+                kExpectedWorldRendererRoDepth0,
+                kPatchedWorldRendererRoDepth1,
+                sizeof(kPatchedWorldRendererRoDepth1),
+                "WorldRenderer::WorldRenderer ReadOnlyDepthEnable=1")) {
+            tx.Commit();
+            g_readOnlyDepthPatchApplied.store(true, std::memory_order_release);
+            okReadOnlyDepth = true;
+        }
+    }
+
     log::Info(
-        "SettingsSync: armed flush & pacing hooks (LuaFlush=%d @ 0x%llX, SettingsApply=%d @ 0x%llX, ConsoleFlush=%d @ 0x%llX, Mode4ClampBypass=%d @ 0x%llX, BgThrottle=%d @ 0x%llX, NetMultiPeerPace=%d @ 0x%llX, SessionStats30Hz=%d @ 0x%llX).",
+        "SettingsSync: armed flush & pacing hooks (LuaFlush=%d @ 0x%llX, SettingsApply=%d @ 0x%llX, ConsoleFlush=%d @ 0x%llX, Mode4ClampBypass=%d @ 0x%llX, BgThrottle=%d @ 0x%llX, NetMultiPeerPace=%d @ 0x%llX, SessionStats30Hz=%d @ 0x%llX, ReadOnlyDepth=%d @ 0x%llX).",
         okLuaFlush ? 1 : 0,
         static_cast<unsigned long long>(kAddrLuaOptionSetFlush),
         okSmApply ? 1 : 0,
@@ -2685,7 +2776,9 @@ void InstallLuaOptionSetFlushHooks() {
         okNetMultiPeerPace ? 1 : 0,
         static_cast<unsigned long long>(kAddrEnginePeerMultiPeerSeta),
         okSessionStatsPass ? 1 : 0,
-        static_cast<unsigned long long>(kAddrSessionStatsPassLea));
+        static_cast<unsigned long long>(kAddrSessionStatsPassLea),
+        okReadOnlyDepth ? 1 : 0,
+        static_cast<unsigned long long>(kAddrWorldRendererCtorRoDepth));
 }
 
 } // namespace
@@ -2910,6 +3003,12 @@ void ShutdownEngineSettings(bool inDllMain) {
             kExpectedSessionStatsPass2,
             sizeof(kExpectedSessionStatsPass2));
     }
+    if (g_readOnlyDepthPatchApplied.exchange(false, std::memory_order_acq_rel)) {
+        (void)mem::PatchBytes(
+            kAddrWorldRendererCtorRoDepth,
+            kExpectedWorldRendererRoDepth0,
+            sizeof(kExpectedWorldRendererRoDepth0));
+    }
 
     if (*g_executionContextHook) {
         g_executionContextHook->disable();
@@ -2929,6 +3028,9 @@ void ShutdownEngineSettings(bool inDllMain) {
     if (*g_gameTimeWindowVisibleHook) {
         g_gameTimeWindowVisibleHook->disable();
     }
+    if (*g_prepareViewDecalVolRoDepthHook) {
+        g_prepareViewDecalVolRoDepthHook->disable();
+    }
 
     if (ru::hooks::DrainActiveCalls(g_activeEngineSettingsCalls, 200)) {
         g_executionContextHook->reset();
@@ -2937,6 +3039,7 @@ void ShutdownEngineSettings(bool inDllMain) {
         g_consoleFlushCommandsHook->reset();
         g_gameTimeMode4ClampHook->reset();
         g_gameTimeWindowVisibleHook->reset();
+        g_prepareViewDecalVolRoDepthHook->reset();
     }
 
     g_tempResolutionScaleOverride.store(0.0f, std::memory_order_release);
