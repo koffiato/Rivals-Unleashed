@@ -92,6 +92,7 @@ add_library(ru_common STATIC
     src/display/OcclusionScaleFix.cpp
     src/display/ResampleFix.cpp
     src/display/SamplerBiasFix.cpp
+    src/display/ShadowCascadeCache.cpp
     src/display/SmaaT2xFix.cpp
     src/display/Tonemapper.cpp
     src/display/UnleashedShadows.cpp

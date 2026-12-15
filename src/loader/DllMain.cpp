@@ -21,6 +21,7 @@
 #include "display/OcclusionScaleFix.h"
 #include "display/ResampleFix.h"
 #include "display/SamplerBiasFix.h"
+#include "display/ShadowCascadeCache.h"
 #include "display/SmaaT2xFix.h"
 #include "display/Tonemapper.h"
 #include "display/UnleashedShadows.h"
@@ -294,6 +295,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         "UnleashedShadows",
         [](const Config&) { display::InstallUnleashedShadows(); },
         []() { display::ShutdownUnleashedShadows(); },
+    },
+    {
+        "ShadowCascadeCache",
+        [](const Config&) { display::InstallShadowCascadeCache(); },
+        []() { display::ShutdownShadowCascadeCache(); },
     },
     {
         "Vbao",
