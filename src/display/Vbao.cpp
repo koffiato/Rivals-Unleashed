@@ -715,7 +715,7 @@ float3 MultiBounceAO(float vis, float3 albedo) {
     float3 a =  2.0404 * albedo - 0.3324;
     float3 b = -4.7951 * albedo + 0.6417;
     float3 c =  2.7552 * albedo + 0.6903;
-    return max(vis, ((vis * a + b) * vis + c) * vis);
+    return saturate(max(vis, ((vis * a + b) * vis + c) * vis));
 }
 
 float4 PS_VbaoUpsample(float4 pos : SV_Position) : SV_Target0 {
@@ -757,15 +757,15 @@ float4 PS_VbaoUpsample(float4 pos : SV_Position) : SV_Target0 {
         wSum  += w;
     }
 
-    float ao = saturate(aoSum * rcp(wSum));
-    ao = pow(saturate(1.0 - (1.0 - ao) * g_contrast), g_powerExponent);
-
+    float rawVis = saturate(aoSum * rcp(wSum));
+    float3 aoRgb = rawVis.xxx;
     if (g_multiBounceStrength > 0.0) {
         float3 gb1 = tGB1.Load(int3(fp, 0)).rgb;
-        float3 mb = MultiBounceAO(ao, gb1 * gb1);
-        return float4(lerp(ao.xxx, mb, g_multiBounceStrength), 1.0);
+        float3 mb = MultiBounceAO(rawVis, gb1 * gb1);
+        aoRgb = lerp(aoRgb, mb, g_multiBounceStrength);
     }
-    return float4(ao, ao, ao, 1.0);
+    aoRgb = pow(max(aoRgb, 1e-5), g_powerExponent);
+    return float4(aoRgb, 1.0);
 }
 )HLSL";
 
@@ -1031,7 +1031,8 @@ bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
         bdMul.RenderTarget[0].SrcBlendAlpha         = D3D11_BLEND_ZERO;
         bdMul.RenderTarget[0].DestBlendAlpha        = D3D11_BLEND_ONE;
         bdMul.RenderTarget[0].BlendOpAlpha          = D3D11_BLEND_OP_ADD;
-        bdMul.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        bdMul.RenderTarget[0].RenderTargetWriteMask =
+            D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
         ok = ok && SUCCEEDED(dev->CreateBlendState(&bdMul, &g_d3d.bsMultiply));
 
         // Opaque blend for WorldViewMode_DynamicAO (0x14) debug view
@@ -1530,8 +1531,12 @@ bool RenderVbao(const VbaoDrawInputs& in) noexcept {
     vbaoCb.thicknessDistScale  = 0.015f;
     vbaoCb.maxThickness        = 0.55f * vbaoCb.effectRadius;
     vbaoCb.normalBias          = 0.0022f;
-    vbaoCb.powerExponent       = std::clamp(rawPower, 0.85f, 1.8f);
-    vbaoCb.contrast            = std::clamp(rawContrast * 0.82f, 0.9f, 1.6f);
+    // Fold Frostbite's HbaoContrast + HbaoPowerExponent into a monotonic power curve (never linear
+    // subtraction 1 - (1 - vis) * contrast, which clips valid cosine-weighted crevices to 0.0).
+    const float normContrast   = std::clamp(rawContrast * 0.82f, 0.9f, 1.6f);
+    const float clampedPower   = std::clamp(rawPower, 0.85f, 1.6f);
+    vbaoCb.powerExponent       = std::clamp(clampedPower * (0.45f + 0.55f * normContrast), 0.85f, 1.65f);
+    vbaoCb.contrast            = normContrast;
     vbaoCb.multiBounceStrength = (in.gb1Srv != nullptr) ? 0.85f : 0.0f;
     vbaoCb.mipBias             = 0.5f;
     vbaoCb.depthSharpness      = 12.0f;
@@ -1648,8 +1653,9 @@ bool RenderVbao(const VbaoDrawInputs& in) noexcept {
 
     const int prevLogged = g_lastLoggedState.exchange(1, std::memory_order_acq_rel);
     if (prevLogged != 1) {
-        log::Info("Vbao: active (%ux%u, half %ux%u 4x6 + LDS5x5 + 4K upsample, multiBounce=%d).",
-                  w, h, snap.aoWidth, snap.aoHeight, (in.gb1Srv != nullptr) ? 1 : 0);
+        log::Info("Vbao: active (%ux%u, half %ux%u 4x6 + LDS5x5 + 4K upsample, multiBounce=%d, R=%.2f, pow=%.2f [rawC=%.2f rawP=%.2f]).",
+                  w, h, snap.aoWidth, snap.aoHeight, (in.gb1Srv != nullptr) ? 1 : 0,
+                  vbaoCb.effectRadius, vbaoCb.powerExponent, rawContrast, rawPower);
     }
     return true;
 }
