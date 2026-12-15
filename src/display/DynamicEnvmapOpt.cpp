@@ -106,15 +106,18 @@ constexpr uintptr_t kOffWrsDynEnvShadowRes          = 0x00E8ULL; // uint32 Dynam
 constexpr uintptr_t kOffViewEnvColorCube            = 0x0238ULL; // Dx11Texture* 6-slice FP16 cubemap
 constexpr uintptr_t kOffViewEnvDepthCube            = 0x0240ULL; // Dx11Texture* 6-slice D24S8_TYPELESS cubemap
 constexpr uintptr_t kOffViewEnvFaceRtsBase          = 0x0250ULL; // Dx11RenderTarget* [6] (+0x250..+0x278)
+constexpr uintptr_t kOffViewIndex                   = 0x0560ULL; // uint32 viewIndex (0 = primary view)
 constexpr uintptr_t kOffViewEnvFaceCount            = 0x28970ULL; // uint32 (6)
 constexpr uintptr_t kOffViewEnvFace0AnchorPos       = 0x28B90ULL; // float3 (view+0x28B60 RenderView[0] + 0x30 trans)
-constexpr uintptr_t kOffViewSunDir                  = 0x31430ULL; // float3 sun direction
+constexpr uintptr_t kOffViewSunDir                  = 0x313F0ULL; // float3 unit sun direction (0x31430 is sun color!)
+constexpr uintptr_t kOffViewEnvShadowEnabled        = 0x327B4ULL; // uint8
 
 constexpr uintptr_t kOffDrawListsEnvFaceBase        = 0x0088ULL; // void* [6]
 constexpr uintptr_t kOffDrawListsEnvShadow          = 0x00B8ULL; // void*
 
-constexpr uintptr_t kOffDx11CtxD3dContext           = 0x01C0ULL; // ID3D11DeviceContext*
+constexpr uintptr_t kOffDx11CtxD3dContext           = 0x0018ULL; // ID3D11DeviceContext* (verified at 0x1405F64B9)
 constexpr uintptr_t kOffDx11TexD3dResource          = 0x0098ULL; // ID3D11Texture2D*
+constexpr uintptr_t kOffDx11TexSrvPrimary           = 0x00B0ULL; // ID3D11ShaderResourceView*
 constexpr uintptr_t kOffDx11RtsRtv0                 = 0x0028ULL; // ID3D11RenderTargetView*
 
 constexpr uint32_t  kCubeFaces                      = 6u;
@@ -122,6 +125,8 @@ constexpr uint32_t  kAllFacesMask                   = 0x3Fu;
 constexpr uint32_t  kMinEnvRes                      = 64u;
 constexpr uint32_t  kMaxEnvRes                      = 2048u;
 constexpr uint32_t  kBuildRingSize                  = 16u;
+// SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
+constexpr uintptr_t kSafetyHookMidRspShift          = sizeof(uintptr_t);
 
 // Verified DynamicEnvmap perspective planes (sub_1406C4930 @ 0x141A03E34 / 0x141A03E38 & Capture 04 cb1):
 //   Near = 0.1f, Far = 100.0f -> Kz = 100.0f / 99.9f, -Kw = 10.0f / 99.9f
@@ -352,9 +357,11 @@ struct EnvD3dResources {
     ID3D11BlendState*         noBlendBs    = nullptr;
     ID3D11DepthStencilState*  noDepthDs    = nullptr;
 
-    uint32_t                  cubeRes      = 0u;
-    DXGI_FORMAT               colorFormat  = DXGI_FORMAT_UNKNOWN;
-    DXGI_FORMAT               depthFormat  = DXGI_FORMAT_UNKNOWN;
+    uint32_t                  cubeRes        = 0u;
+    DXGI_FORMAT               colorFormat    = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT               colorSrvFormat = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT               depthFormat    = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT               depthSrvFormat = DXGI_FORMAT_UNKNOWN;
     ID3D11Texture2D*          rawColorCube = nullptr;
     ID3D11ShaderResourceView* rawColorSrv  = nullptr;
     ID3D11Texture2D*          rawDepthCube = nullptr;
@@ -421,6 +428,8 @@ bool                                              g_allFacesCached  = false;
 uint32_t                                          g_cachedRes       = 0u;
 uint32_t                                          g_faceStepCursor  = 0u;
 float                                             g_faceCapPos[kCubeFaces][3]{};
+float                                             g_facePresentedPos[kCubeFaces][3]{};
+ID3D11Texture2D*                                  g_lastLiveColorTex = nullptr;
 float                                             g_lastSchedulePos[3] = {0.0f, 0.0f, 0.0f};
 bool                                              g_haveLastSchedulePos = false;
 uintptr_t                                         g_currentBuildDrawLists = 0u;
@@ -443,6 +452,8 @@ std::atomic<bool>                                 g_installed{false};
 std::atomic<bool>                                 g_shuttingDown{false};
 std::atomic<bool>                                 g_forceFlush{false};
 std::atomic<int>                                  g_lastLoggedRes{0};
+std::atomic<bool>                                 g_loggedPostFail{false};
+std::atomic<bool>                                 g_loggedInitFail{false};
 std::atomic<uint32_t>                             g_activeCalls{0u};
 
 ru::NoDestruct<SafetyHookMid>                     g_buildEnvFaceHook{};
@@ -459,9 +470,10 @@ ru::seh::FaultSite g_faultDraw{"DynamicEnvmapOpt::DrawDynamicEnvmap"};
 ru::seh::FaultSite g_faultShadow{"DynamicEnvmapOpt::DrawEnvmapShadow"};
 
 void ResetCubeCacheStateLocked() noexcept {
-    g_cachedFaceMask = 0u;
-    g_allFacesCached = false;
-    g_cachedRes      = 0u;
+    g_cachedFaceMask   = 0u;
+    g_allFacesCached   = false;
+    g_cachedRes        = 0u;
+    g_lastLiveColorTex = nullptr;
 }
 
 void ReleaseCubeTexturesLocked() noexcept {
@@ -469,9 +481,11 @@ void ReleaseCubeTexturesLocked() noexcept {
     SafeRelease(g_d3d.rawDepthCube);
     SafeRelease(g_d3d.rawColorSrv);
     SafeRelease(g_d3d.rawColorCube);
-    g_d3d.cubeRes     = 0u;
-    g_d3d.colorFormat = DXGI_FORMAT_UNKNOWN;
-    g_d3d.depthFormat = DXGI_FORMAT_UNKNOWN;
+    g_d3d.cubeRes        = 0u;
+    g_d3d.colorFormat    = DXGI_FORMAT_UNKNOWN;
+    g_d3d.colorSrvFormat = DXGI_FORMAT_UNKNOWN;
+    g_d3d.depthFormat    = DXGI_FORMAT_UNKNOWN;
+    g_d3d.depthSrvFormat = DXGI_FORMAT_UNKNOWN;
     ResetCubeCacheStateLocked();
 }
 
@@ -637,21 +651,28 @@ bool EnsureCubeTexturesLocked(
     ID3D11Device* dev,
     uint32_t res,
     DXGI_FORMAT colorFmt,
-    DXGI_FORMAT depthFmt) noexcept {
+    DXGI_FORMAT colorSrvFmtIn,
+    DXGI_FORMAT depthFmt,
+    DXGI_FORMAT depthSrvFmtIn) noexcept {
     if (res < kMinEnvRes || res > kMaxEnvRes) {
         return false;
     }
+    const DXGI_FORMAT colorSrvFmt = (colorSrvFmtIn != DXGI_FORMAT_UNKNOWN) ? colorSrvFmtIn : colorFmt;
+    const DXGI_FORMAT depthSrvFmt = (depthSrvFmtIn != DXGI_FORMAT_UNKNOWN)
+        ? depthSrvFmtIn
+        : ResolveDepthSrvFormat(depthFmt);
+    if (depthSrvFmt == DXGI_FORMAT_UNKNOWN) {
+        return false;
+    }
+
     if (g_d3d.rawColorCube != nullptr && g_d3d.rawDepthCube != nullptr &&
-        g_d3d.cubeRes == res && g_d3d.colorFormat == colorFmt && g_d3d.depthFormat == depthFmt) {
+        g_d3d.cubeRes == res &&
+        g_d3d.colorFormat == colorFmt && g_d3d.colorSrvFormat == colorSrvFmt &&
+        g_d3d.depthFormat == depthFmt && g_d3d.depthSrvFormat == depthSrvFmt) {
         return true;
     }
 
     ReleaseCubeTexturesLocked();
-
-    const DXGI_FORMAT depthSrvFmt = ResolveDepthSrvFormat(depthFmt);
-    if (depthSrvFmt == DXGI_FORMAT_UNKNOWN) {
-        return false;
-    }
 
     D3D11_TEXTURE2D_DESC ctd{};
     ctd.Width              = res;
@@ -669,7 +690,7 @@ bool EnsureCubeTexturesLocked(
     }
 
     D3D11_SHADER_RESOURCE_VIEW_DESC csd{};
-    csd.Format                      = colorFmt;
+    csd.Format                      = colorSrvFmt;
     csd.ViewDimension               = D3D11_SRV_DIMENSION_TEXTURECUBE;
     csd.TextureCube.MostDetailedMip = 0u;
     csd.TextureCube.MipLevels       = 1u;
@@ -703,9 +724,11 @@ bool EnsureCubeTexturesLocked(
         return false;
     }
 
-    g_d3d.cubeRes     = res;
-    g_d3d.colorFormat = colorFmt;
-    g_d3d.depthFormat = depthFmt;
+    g_d3d.cubeRes        = res;
+    g_d3d.colorFormat    = colorFmt;
+    g_d3d.colorSrvFormat = colorSrvFmt;
+    g_d3d.depthFormat    = depthFmt;
+    g_d3d.depthSrvFormat = depthSrvFmt;
     return true;
 }
 
@@ -713,7 +736,9 @@ bool AcquireEnvD3dSnapshot(
     ID3D11Device* dev,
     uint32_t res,
     DXGI_FORMAT colorFmt,
+    DXGI_FORMAT colorSrvFmt,
     DXGI_FORMAT depthFmt,
+    DXGI_FORMAT depthSrvFmt,
     EnvD3dSnapshot& out) noexcept {
     if (!dev) {
         return false;
@@ -737,7 +762,7 @@ bool AcquireEnvD3dSnapshot(
         }
     }
     if (ready) {
-        ready = EnsureCubeTexturesLocked(dev, res, colorFmt, depthFmt);
+        ready = EnsureCubeTexturesLocked(dev, res, colorFmt, colorSrvFmt, depthFmt, depthSrvFmt);
     }
     if (ready) {
         out.vs           = g_d3d.vs;           out.vs->AddRef();
@@ -773,15 +798,13 @@ struct BuildEnvFaceContext {
 bool ExtractBuildEnvFaceContextSeh(const SafetyHookContext& ctx, BuildEnvFaceContext& out) noexcept {
     __try {
         const uintptr_t viewAddr = static_cast<uintptr_t>(ctx.r15);
-        const uintptr_t rspAddr  = static_cast<uintptr_t>(ctx.rsp);
-        const uintptr_t rbpAddr  = static_cast<uintptr_t>(ctx.rbp);
+        const uintptr_t origRsp  = static_cast<uintptr_t>(ctx.rsp) + kSafetyHookMidRspShift;
         if (!ru::seh::IsPlausibleUserPtr(viewAddr) ||
-            !ru::seh::IsPlausibleUserPtr(rspAddr) ||
-            !ru::seh::IsPlausibleUserPtr(rbpAddr)) {
+            !ru::seh::IsPlausibleUserPtr(origRsp)) {
             return false;
         }
-        const uintptr_t wrAddr        = *reinterpret_cast<const uintptr_t*>(rspAddr + 0x78ULL);
-        const uintptr_t drawListsAddr = *reinterpret_cast<const uintptr_t*>(rspAddr + 0x70ULL);
+        const uintptr_t wrAddr        = *reinterpret_cast<const uintptr_t*>(origRsp + 0x78ULL);
+        const uintptr_t drawListsAddr = *reinterpret_cast<const uintptr_t*>(origRsp + 0x70ULL);
         if (!ru::seh::IsPlausibleUserPtr(wrAddr) || !ru::seh::IsPlausibleUserPtr(drawListsAddr)) {
             return false;
         }
@@ -792,7 +815,7 @@ bool ExtractBuildEnvFaceContextSeh(const SafetyHookContext& ctx, BuildEnvFaceCon
 
         out.face          = static_cast<uint32_t>(ctx.r14 & 0xFFFFFFFFULL);
         out.faceCount     = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewEnvFaceCount);
-        out.viewIdx       = *reinterpret_cast<const uint32_t*>(rbpAddr - 0x50ULL);
+        out.viewIdx       = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewIndex);
         out.envRes        = *reinterpret_cast<const uint32_t*>(wrsAddr + kOffWrsDynEnvRes);
         out.drawListsAddr = drawListsAddr;
 
@@ -847,9 +870,10 @@ void OnBuildEnvFaceLoopMid(SafetyHookContext& ctx) {
             const float dt  = ru::engine::GetSmoothedFrameDelta();
             const float fps = (dt > 0.0005f) ? (1.0f / dt) : 60.0f;
 
-            // At >= 1024px (Unleashed) and >= 80 FPS: 1 face/frame (83% reduction, 20+ Hz full cycle).
+            // At >= 1024px (Unleashed) and >= 55 FPS: 1 face/frame (83% draw reduction; 6-frame cycle
+            // masked every frame by depth-guided parallax reprojection).
             // Otherwise: 2 opposite faces/frame ({+X,-X}, {+Z,-Z}, {+Y,-Y}) (67% reduction, 3-frame cycle).
-            if (bc.envRes >= 1024u && fps >= 80.0f) {
+            if (bc.envRes >= 1024u && fps >= 55.0f) {
                 const uint32_t f = g_faceStepCursor % kCubeFaces;
                 freshMask = (1u << f);
                 ++g_faceStepCursor;
@@ -897,18 +921,18 @@ struct BuildEnvShadowContext {
 
 bool ExtractBuildEnvShadowContextSeh(const SafetyHookContext& ctx, BuildEnvShadowContext& out) noexcept {
     __try {
-        const uintptr_t viewAddr      = static_cast<uintptr_t>(ctx.r15);
-        const uintptr_t drawListsAddr = static_cast<uintptr_t>(ctx.r14);
-        const uintptr_t rspAddr       = static_cast<uintptr_t>(ctx.rsp);
-        const uintptr_t rbpAddr       = static_cast<uintptr_t>(ctx.rbp);
+        const uintptr_t viewAddr = static_cast<uintptr_t>(ctx.r15);
+        const uintptr_t origRsp  = static_cast<uintptr_t>(ctx.rsp) + kSafetyHookMidRspShift;
         if (!ru::seh::IsPlausibleUserPtr(viewAddr) ||
-            !ru::seh::IsPlausibleUserPtr(drawListsAddr) ||
-            !ru::seh::IsPlausibleUserPtr(rspAddr) ||
-            !ru::seh::IsPlausibleUserPtr(rbpAddr)) {
+            !ru::seh::IsPlausibleUserPtr(origRsp)) {
             return false;
         }
-        const uintptr_t wrAddr = *reinterpret_cast<const uintptr_t*>(rspAddr + 0x78ULL);
-        if (!ru::seh::IsPlausibleUserPtr(wrAddr)) {
+        if (*reinterpret_cast<const uint8_t*>(viewAddr + kOffViewEnvShadowEnabled) == 0u) {
+            return false;
+        }
+        const uintptr_t wrAddr        = *reinterpret_cast<const uintptr_t*>(origRsp + 0x78ULL);
+        const uintptr_t drawListsAddr = *reinterpret_cast<const uintptr_t*>(origRsp + 0x70ULL);
+        if (!ru::seh::IsPlausibleUserPtr(wrAddr) || !ru::seh::IsPlausibleUserPtr(drawListsAddr)) {
             return false;
         }
         const uintptr_t wrsAddr = *reinterpret_cast<const uintptr_t*>(wrAddr + kOffWrSettings);
@@ -916,7 +940,7 @@ bool ExtractBuildEnvShadowContextSeh(const SafetyHookContext& ctx, BuildEnvShado
             return false;
         }
 
-        out.viewIdx       = *reinterpret_cast<const uint32_t*>(rbpAddr - 0x50ULL);
+        out.viewIdx       = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewIndex);
         out.shadowRes     = *reinterpret_cast<const uint32_t*>(wrsAddr + kOffWrsDynEnvShadowRes);
         out.drawListsAddr = drawListsAddr;
 
@@ -962,6 +986,9 @@ void OnBuildEnvShadowMid(SafetyHookContext& ctx) {
             cosAng = (sc.sunDir[0] * g_envShadowSunDir[0] +
                       sc.sunDir[1] * g_envShadowSunDir[1] +
                       sc.sunDir[2] * g_envShadowSunDir[2]) / (lenA * lenB);
+        } else if (lenA <= 1e-4f && lenB <= 1e-4f) {
+            // Indoors / Garage where outdoor sun direction is zero on both frames.
+            cosAng = 1.0f;
         }
 
         // Only skip envmapShadow when completely stationary (< 0.15m) & sun fixed so moving
@@ -1121,28 +1148,34 @@ void OnDrawEnvLoopHeadMid(SafetyHookContext& ctx) {
 }
 
 struct PostEnvResources {
-    ID3D11DeviceContext*    d3dCtx       = nullptr;
-    ID3D11Texture2D*        liveColorTex = nullptr;
-    ID3D11Texture2D*        liveDepthTex = nullptr;
+    ID3D11DeviceContext*    d3dCtx         = nullptr;
+    ID3D11Texture2D*        liveColorTex   = nullptr;
+    ID3D11Texture2D*        liveDepthTex   = nullptr;
     ID3D11RenderTargetView* faceRtvs[kCubeFaces]{};
     D3D11_TEXTURE2D_DESC    colorDesc{};
     D3D11_TEXTURE2D_DESC    depthDesc{};
+    DXGI_FORMAT             colorSrvFormat = DXGI_FORMAT_UNKNOWN;
+    DXGI_FORMAT             depthSrvFormat = DXGI_FORMAT_UNKNOWN;
 };
 
-bool ExtractPostEnvResourcesSeh(uintptr_t viewAddr, uintptr_t renderCtxAddr, PostEnvResources& out) noexcept {
+bool ExtractPostEnvResourcesSeh(uintptr_t viewAddr, uintptr_t renderCtxAddr, PostEnvResources& out, const char** outFailTag = nullptr) noexcept {
+    auto fail = [&](const char* tag) noexcept -> bool {
+        if (outFailTag) *outFailTag = tag;
+        return false;
+    };
     __try {
         if (!ru::seh::IsPlausibleUserPtr(viewAddr) || !ru::seh::IsPlausibleUserPtr(renderCtxAddr)) {
-            return false;
+            return fail("bad_view_or_rc");
         }
         auto* d3dCtx = *reinterpret_cast<ID3D11DeviceContext* const*>(renderCtxAddr + kOffDx11CtxD3dContext);
         if (!d3dCtx || !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(d3dCtx))) {
-            return false;
+            return fail("null_d3dctx");
         }
 
         const uintptr_t fbColorObj = *reinterpret_cast<const uintptr_t*>(viewAddr + kOffViewEnvColorCube);
         const uintptr_t fbDepthObj = *reinterpret_cast<const uintptr_t*>(viewAddr + kOffViewEnvDepthCube);
         if (!ru::seh::IsPlausibleUserPtr(fbColorObj) || !ru::seh::IsPlausibleUserPtr(fbDepthObj)) {
-            return false;
+            return fail("null_fb_cube_obj");
         }
 
         auto* colorTex = *reinterpret_cast<ID3D11Texture2D* const*>(fbColorObj + kOffDx11TexD3dResource);
@@ -1150,7 +1183,7 @@ bool ExtractPostEnvResourcesSeh(uintptr_t viewAddr, uintptr_t renderCtxAddr, Pos
         if (!colorTex || !depthTex ||
             !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(colorTex)) ||
             !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(depthTex))) {
-            return false;
+            return fail("null_d3d_cube_tex");
         }
 
         colorTex->GetDesc(&out.colorDesc);
@@ -1160,18 +1193,36 @@ bool ExtractPostEnvResourcesSeh(uintptr_t viewAddr, uintptr_t renderCtxAddr, Pos
             out.depthDesc.Width != out.colorDesc.Width ||
             out.depthDesc.Height != out.colorDesc.Height ||
             out.colorDesc.MipLevels == 0u || out.depthDesc.MipLevels == 0u) {
-            return false;
+            return fail("desc_mismatch");
+        }
+
+        auto* liveColorSrv = *reinterpret_cast<ID3D11ShaderResourceView* const*>(fbColorObj + kOffDx11TexSrvPrimary);
+        if (liveColorSrv && ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(liveColorSrv))) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC csd{};
+            liveColorSrv->GetDesc(&csd);
+            out.colorSrvFormat = csd.Format;
+        } else {
+            out.colorSrvFormat = out.colorDesc.Format;
+        }
+
+        auto* liveDepthSrv = *reinterpret_cast<ID3D11ShaderResourceView* const*>(fbDepthObj + kOffDx11TexSrvPrimary);
+        if (liveDepthSrv && ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(liveDepthSrv))) {
+            D3D11_SHADER_RESOURCE_VIEW_DESC dsd{};
+            liveDepthSrv->GetDesc(&dsd);
+            out.depthSrvFormat = dsd.Format;
+        } else {
+            out.depthSrvFormat = ResolveDepthSrvFormat(out.depthDesc.Format);
         }
 
         for (uint32_t f = 0u; f < kCubeFaces; ++f) {
             const uintptr_t rtsObj = *reinterpret_cast<const uintptr_t*>(
                 viewAddr + kOffViewEnvFaceRtsBase + static_cast<uintptr_t>(f) * 8ULL);
             if (!ru::seh::IsPlausibleUserPtr(rtsObj)) {
-                return false;
+                return fail("null_face_rts");
             }
             auto* rtv = *reinterpret_cast<ID3D11RenderTargetView* const*>(rtsObj + kOffDx11RtsRtv0);
             if (!rtv || !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(rtv))) {
-                return false;
+                return fail("null_face_rtv");
             }
             out.faceRtvs[f] = rtv;
         }
@@ -1181,7 +1232,7 @@ bool ExtractPostEnvResourcesSeh(uintptr_t viewAddr, uintptr_t renderCtxAddr, Pos
         out.liveDepthTex = depthTex;
         return true;
     } __except (ru::seh::RecordFaultFilter(g_faultDraw, GetExceptionCode())) {
-        return false;
+        return fail("seh_exception");
     }
 }
 
@@ -1276,7 +1327,11 @@ void ReprojectStaleFacesDrawSeh(
 
 void OnDrawEnvPostLoopMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
-    if (g_shuttingDown.load(std::memory_order_acquire) || !g_activeEnv.active) {
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    if (!g_activeEnv.active) {
         return;
     }
 
@@ -1284,7 +1339,17 @@ void OnDrawEnvPostLoopMid(SafetyHookContext& ctx) {
     g_activeEnv.active = false;
 
     PostEnvResources res{};
-    if (!ExtractPostEnvResourcesSeh(static_cast<uintptr_t>(ctx.rbx), static_cast<uintptr_t>(ctx.r14), res)) {
+    const char* failTag = nullptr;
+    if (!ExtractPostEnvResourcesSeh(static_cast<uintptr_t>(ctx.rbx), static_cast<uintptr_t>(ctx.r14), res, &failTag)) {
+        if (!g_loggedPostFail.exchange(true, std::memory_order_acq_rel)) {
+            log::Warn(
+                "DynamicEnvmapOpt: ExtractPostEnvResourcesSeh failed (%s, color=%ux%u arr=%u mips=%u fmt=%u, depth=%ux%u arr=%u mips=%u fmt=%u).",
+                failTag ? failTag : "unknown",
+                res.colorDesc.Width, res.colorDesc.Height, res.colorDesc.ArraySize, res.colorDesc.MipLevels,
+                static_cast<unsigned>(res.colorDesc.Format),
+                res.depthDesc.Width, res.depthDesc.Height, res.depthDesc.ArraySize, res.depthDesc.MipLevels,
+                static_cast<unsigned>(res.depthDesc.Format));
+        }
         return;
     }
 
@@ -1296,29 +1361,44 @@ void OnDrawEnvPostLoopMid(SafetyHookContext& ctx) {
 
     EnvD3dSnapshot snap{};
     const bool ready = AcquireEnvD3dSnapshot(
-        dev, res.colorDesc.Width, res.colorDesc.Format, res.depthDesc.Format, snap);
+        dev, res.colorDesc.Width, res.colorDesc.Format, res.colorSrvFormat,
+        res.depthDesc.Format, res.depthSrvFormat, snap);
     dev->Release();
     if (!ready) {
+        if (!g_loggedInitFail.exchange(true, std::memory_order_acq_rel)) {
+            log::Warn(
+                "DynamicEnvmapOpt: AcquireEnvD3dSnapshot failed (res=%u, colorFmt=%u srvFmt=%u, depthFmt=%u srvFmt=%u).",
+                res.colorDesc.Width,
+                static_cast<unsigned>(res.colorDesc.Format),
+                static_cast<unsigned>(res.colorSrvFormat),
+                static_cast<unsigned>(res.depthDesc.Format),
+                static_cast<unsigned>(res.depthSrvFormat));
+        }
         return;
     }
 
     // 1. Snapshot freshly rasterized mip-0 color + depth faces into persistent raw cubes.
     const bool copied = CopyFreshEnvFacesSeh(res, snap, env.freshMask);
 
-    float localFaceCapPos[kCubeFaces][3]{};
-    bool  allCachedNow = false;
+    float    localFaceCapPos[kCubeFaces][3]{};
+    uint32_t reprojMask   = 0u;
+    bool     allCachedNow = false;
     AcquireSRWLockExclusive(&g_lock);
     if (copied) {
-        if (g_cachedRes != res.colorDesc.Width) {
-            g_cachedRes      = res.colorDesc.Width;
-            g_cachedFaceMask = 0u;
-            g_allFacesCached = false;
+        if (g_cachedRes != res.colorDesc.Width || g_lastLiveColorTex != res.liveColorTex) {
+            g_cachedRes        = res.colorDesc.Width;
+            g_lastLiveColorTex = res.liveColorTex;
+            g_cachedFaceMask   = 0u;
+            g_allFacesCached   = false;
         }
         for (uint32_t f = 0u; f < kCubeFaces; ++f) {
             if ((env.freshMask & (1u << f)) != 0u) {
-                g_faceCapPos[f][0] = env.curPos[0];
-                g_faceCapPos[f][1] = env.curPos[1];
-                g_faceCapPos[f][2] = env.curPos[2];
+                g_faceCapPos[f][0]       = env.curPos[0];
+                g_faceCapPos[f][1]       = env.curPos[1];
+                g_faceCapPos[f][2]       = env.curPos[2];
+                g_facePresentedPos[f][0] = env.curPos[0];
+                g_facePresentedPos[f][1] = env.curPos[1];
+                g_facePresentedPos[f][2] = env.curPos[2];
                 g_cachedFaceMask |= (1u << f);
             }
         }
@@ -1328,14 +1408,35 @@ void OnDrawEnvPostLoopMid(SafetyHookContext& ctx) {
     }
     allCachedNow = g_allFacesCached;
     std::memcpy(localFaceCapPos, g_faceCapPos, sizeof(localFaceCapPos));
-    ReleaseSRWLockExclusive(&g_lock);
 
-    // 2. Depth-guided parallax reprojection for stale faces directly into Frostbite's per-face RTVs
-    //    immediately before Frostbite executes sub_140592260 (GenerateMips) at 0x1406D96A3.
+    // Only reproject stale faces whose currently stored mip-0 anchor differs from env.curPos
+    // (> 1 cm). Skipped faces are never cleared in view+0x238, so stationary frames need zero
+    // reprojection draws.
     const uint32_t staleMask = (~env.freshMask) & kAllFacesMask;
     if (staleMask != 0u && allCachedNow) {
+        for (uint32_t f = 0u; f < kCubeFaces; ++f) {
+            if ((staleMask & (1u << f)) == 0u) {
+                continue;
+            }
+            const float dx = env.curPos[0] - g_facePresentedPos[f][0];
+            const float dy = env.curPos[1] - g_facePresentedPos[f][1];
+            const float dz = env.curPos[2] - g_facePresentedPos[f][2];
+            const float distSq = dx * dx + dy * dy + dz * dz;
+            if (!std::isfinite(distSq) || distSq > (0.01f * 0.01f)) {
+                reprojMask |= (1u << f);
+                g_facePresentedPos[f][0] = env.curPos[0];
+                g_facePresentedPos[f][1] = env.curPos[1];
+                g_facePresentedPos[f][2] = env.curPos[2];
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+
+    // 2. Depth-guided parallax reprojection for moved stale faces directly into Frostbite's per-face
+    //    RTVs immediately before Frostbite executes sub_140592260 (GenerateMips) at 0x1406D96A3.
+    if (reprojMask != 0u) {
         ScopedD3D11State stateGuard(res.d3dCtx);
-        ReprojectStaleFacesDrawSeh(res, snap, staleMask, env.curPos, localFaceCapPos);
+        ReprojectStaleFacesDrawSeh(res, snap, reprojMask, env.curPos, localFaceCapPos);
     }
 
     snap.Release();
