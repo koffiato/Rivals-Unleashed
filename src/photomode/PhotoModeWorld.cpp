@@ -37,6 +37,7 @@ constexpr uintptr_t kGlobalTodEntityUpdater       = 0x141D87638ULL; // SimpleUpd
 constexpr uintptr_t kGlobalWeatherQueryUpdater    = 0x141DA9998ULL; // WeatherQueryEntityUpdater* (Pass 0)
 constexpr uintptr_t kGlobalLocalPlayerVehiclePtr  = 0x141D89B58ULL; // ClientRaceVehicleEntity*
 constexpr uintptr_t kGlobalClientSeqUpdaters      = 0x141CF5370ULL; // SequenceEntityUpdater*[9] (UpdatePass 0..8; cars use Pass 2 PostFrame)
+constexpr uintptr_t kGlobalClientTimelineUpdaters = 0x141CF64D0ULL; // TimelineEntityUpdater*[9] (Realm_Client=0, UpdatePass 0..8; ToD sun/moon timeline uses Pass 6)
 constexpr uintptr_t kGlobalClientValTrackUpdater  = 0x141DB1430ULL; // ValueTrackingEntityUpdater* (Realm_Client, Pass 1 PostSim; Pagani Huayra)
 
 // TypeInfos:
@@ -54,6 +55,10 @@ constexpr uintptr_t kVtClientFxComp               = 0x14154E860ULL;
 constexpr uintptr_t kVtClientStaticModelEntity    = 0x141429250ULL; // sizeof=0x180, visFlags +0x102 (bit 4 = hidden), MeshModel* +0xE0
 constexpr uintptr_t kVtClientLadderEntity         = 0x1414294A0ULL; // Subclass of ClientStaticModelEntity (+0x102 bit 4)
 constexpr uintptr_t kVtSequenceEntity             = 0x14141C760ULL; // Active aero TransformPartPropertyTrack evaluator (ExternalTime @ +0x58)
+constexpr uintptr_t kVtTimelineEntity             = 0x1414217C0ULL; // TimelineEntity (m_rootTrack @ +0x48)
+constexpr uintptr_t kVtTimeline                   = 0x141421750ULL; // Root Timeline track (children vector @ +0x20..+0x28)
+constexpr uintptr_t kVtFloatTrack                 = 0x1414239B0ULL; // FloatTrack / IPropertyTrack<float> (data @ +0x48, curveEvaluator @ +0x80)
+constexpr uintptr_t kVtFloatTrackData             = 0x141425350ULL; // FloatTrackData (SourcePinId @ +0x28, CurveData* @ +0x30)
 constexpr uintptr_t kVtValueTrackingEntity        = 0x141602930ULL; // Pagani Huayra aero flap tracker (m_currentValue @ +0x30, outCache @ +0x38)
 
 // Callable native Frostbite helpers (100% verified in world_cam_re.md):
@@ -80,6 +85,8 @@ constexpr uintptr_t kAddrCompFireEventOff         = 0x1402554A0ULL; // (comp*, u
 constexpr uintptr_t kAddrSubCompFireEventOff      = 0x1408E2370ULL; // (subComp*, uint32 eventHash)
 constexpr uintptr_t kAddrSeqUpdateSingle          = 0x140241120ULL; // void (SequenceEntity*, float targetTime, float curTime, bool fireEvents)
 constexpr uintptr_t kAddrSeqUpdateSingleEnd       = 0x140241421ULL;
+constexpr uintptr_t kAddrFloatTrackEvaluate       = 0x14025EED0ULL; // float (CurveEvaluator*, float time) (pure curve math, no entity bus side effects)
+constexpr uintptr_t kAddrFloatTrackEvaluateEnd    = 0x14025F219ULL;
 constexpr uintptr_t kAddrGetBusInfo               = 0x14023B600ULL; // void (EntityBus*, void* outBusInfo24)
 constexpr uintptr_t kAddrGetBusInfoEnd            = 0x14023B64AULL;
 constexpr uintptr_t kAddrValTrackGetTargetProp    = 0x141384620ULL; // void* (ValueTrackingEntityData*, void* outPropRef16, const void* busInfo)
@@ -89,6 +96,10 @@ constexpr uintptr_t kAddrPropGetPtr               = 0x140156620ULL; // const voi
 constexpr uint8_t kPrologueSeqUpdateSingle[16] = {
     0x40, 0x55, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41,
     0x56, 0x41, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x00
+};
+constexpr uint8_t kPrologueFloatTrackEvaluate[16] = {
+    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10, 0x57,
+    0x48, 0x83, 0xEC, 0x70, 0x4C, 0x63, 0x51, 0x08
 };
 constexpr uint8_t kPrologueGetBusInfo[16] = {
     0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x41,
@@ -169,7 +180,20 @@ constexpr size_t kOffTodEntOverrideFlag        = 0x078ULL; // u8
 constexpr size_t kOffTodEntVisibility          = 0x07CULL; // float
 constexpr size_t kOffTodEntPrevIdx             = 0x08CULL; // u32
 constexpr size_t kOffTodEntNextIdx             = 0x090ULL; // u32
+constexpr size_t kOffTodEntSunRotationX        = 0x094ULL; // float (stamped to OutdoorLightState +0x44 in blendVE)
+constexpr size_t kOffTodEntSunRotationY        = 0x098ULL; // float (stamped to OutdoorLightState +0x48 in blendVE)
 constexpr size_t kOffTodEntDirtyIndices        = 0x09DULL; // u8
+
+// Redview County TOD_Streaming_Schematic TimelineEntity offsets & FloatTrack SourcePinIds
+// (verified via TimelineEntity::vfunc_12_12 0x1402575E0, IPropertyTrack::ctor_14025C760, and HP2 EBXs):
+constexpr size_t   kOffTimelineRootTrack       = 0x048ULL; // Timeline*
+constexpr size_t   kOffTrackChildrenBegin      = 0x020ULL; // TimelineTrack**
+constexpr size_t   kOffTrackChildrenEnd        = 0x028ULL; // TimelineTrack**
+constexpr size_t   kOffTrackData               = 0x048ULL; // FloatTrackData*
+constexpr size_t   kOffFloatTrackCurveEval     = 0x080ULL; // CurveEvaluator* (passed to FloatTrack::evaluate)
+constexpr size_t   kOffFloatTrackDataPinId     = 0x028ULL; // uint32_t SourcePinId
+constexpr uint32_t kPinTodSunRotationX         = 0xDDFDF011U; // -> SunRotationX (0x88184D61) on all 8 biome ToD entities
+constexpr uint32_t kPinTodSunRotationY         = 0xF1AB829BU; // -> SunRotationY (0x88184D60) on all 8 biome ToD entities
 constexpr size_t kOffTodEntEntriesBegin        = 0x0B8ULL; // entry* (stride 0x50)
 constexpr size_t kOffTodEntEntriesEnd          = 0x0C0ULL; // entry*
 constexpr size_t kOffTodEntOutputTimeProp      = 0x0D8ULL; // CacheData*
@@ -308,7 +332,7 @@ struct HiddenDriverEntry {
 };
 
 static constexpr int       kMaxHiddenDrivers      = 16;
-static constexpr size_t    kMaxTrackedTodEntities = 4;
+static constexpr size_t    kMaxTrackedTodEntities = 16;
 static constexpr int       kMaxTodRestoreFrames   = 240;
 static constexpr ULONGLONG kTodRestoreTimeoutMs   = 5000ULL;
 
@@ -339,6 +363,7 @@ std::atomic<bool> g_showDriverDesired{true};
 std::atomic<bool> g_anyLightOverrideActive{false};
 std::atomic<uintptr_t> g_stagedLightCompAddr{0};
 std::atomic<bool>      g_seqUpdateSingleVerified{false};
+std::atomic<bool>      g_floatTrackEvalVerified{false};
 std::atomic<bool>      g_valTrackHelpersVerified{false};
 
 // Atomic ToD / Weather hook control flags (lock-free read inside engine hooks):
@@ -361,6 +386,7 @@ std::atomic<bool>  g_loggedDriverHideOnce{false};
 std::atomic<bool>  g_loggedWeatherApplyOnce{false};
 std::atomic<bool>  g_loggedWetVeApplyOnce{false};
 std::atomic<bool>  g_loggedTodApplyOnce{false};
+std::atomic<bool>  g_loggedTodSunApplyOnce{false};
 
 // Protected by g_worldLock:
 TodSnapshot         g_todSnap{};
@@ -422,6 +448,7 @@ using FnProxyWriterFloatAssign = void(__fastcall*)(void* writer, const float* va
 using FnProxyWriterVec4Assign  = void(__fastcall*)(void* writer, const float* value4);
 using FnCompFireEvent          = void(__fastcall*)(void* comp, uint32_t eventHash);
 using FnSeqUpdateSingle        = void(__fastcall*)(void* seqEntity, float targetTime, float curTime, bool fireEvents);
+using FnFloatTrackEvaluate     = float(__fastcall*)(void* curveEvaluator, float time);
 using FnGetBusInfo             = void(__fastcall*)(void* entityBus, void* outBusInfo);
 using FnValTrackGetTargetProp  = void*(__fastcall*)(void* entityData, void* outPropRef, const void* busInfo);
 using FnPropGetPtr             = const void*(__fastcall*)(void* propRef, const void* typeInfo);
@@ -921,6 +948,97 @@ void CleanupStrayLoadingTodBundlesSeh(uint8_t* todEnt) noexcept {
     }
 }
 
+void ScanTimelineTrackForTodSunEvals(
+    const uint8_t* track,
+    int depth,
+    void** outEvalX,
+    void** outEvalY) noexcept {
+    if (depth > 3 || !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(track))) {
+        return;
+    }
+    const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(track);
+    if (vt == kVtFloatTrack) {
+        const auto* trackData = *reinterpret_cast<const uint8_t* const*>(track + kOffTrackData);
+        void* curveEval = *reinterpret_cast<void* const*>(track + kOffFloatTrackCurveEval);
+        if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(trackData)) &&
+            ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(curveEval)) &&
+            *reinterpret_cast<const uintptr_t*>(trackData) == kVtFloatTrackData) {
+            const uint32_t pinId = *reinterpret_cast<const uint32_t*>(trackData + kOffFloatTrackDataPinId);
+            if (pinId == kPinTodSunRotationX) {
+                *outEvalX = curveEval;
+            } else if (pinId == kPinTodSunRotationY) {
+                *outEvalY = curveEval;
+            }
+        }
+        return;
+    }
+    const auto* childBegin = *reinterpret_cast<const uint8_t* const* const*>(track + kOffTrackChildrenBegin);
+    const auto* childEnd   = *reinterpret_cast<const uint8_t* const* const*>(track + kOffTrackChildrenEnd);
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(childBegin)) ||
+        childEnd <= childBegin || (childEnd - childBegin) > 64) {
+        return;
+    }
+    for (auto* it = childBegin; it < childEnd; ++it) {
+        if (*outEvalX != nullptr && *outEvalY != nullptr) {
+            return;
+        }
+        ScanTimelineTrackForTodSunEvals(*it, depth + 1, outEvalX, outEvalY);
+    }
+}
+
+// Evaluates the live Redview County ToD TimelineEntity's SunRotationX (0xDDFDF011) and
+// SunRotationY (0xF1AB829B) FloatTracks directly via FloatTrack::evaluate (0x14025EED0).
+// Works while paused (Pass 6 TimelineEntityUpdater is frozen during Main::m_isPaused) and
+// in Live MP (where ClientTimeOfDayGlobalTimeEntity remains on the host clock) without
+// mutating TimelineEntity state or firing dynamic weather tracks.
+bool EvaluateTodSunAnglesUnchecked(float hours, float* outSunX, float* outSunY) noexcept {
+    if (!g_floatTrackEvalVerified.load(std::memory_order_acquire) ||
+        outSunX == nullptr || outSunY == nullptr) {
+        return false;
+    }
+    static constexpr size_t kPassOrder[7] = { 6, 2, 0, 1, 5, 8, 7 };
+    const auto* updaterTable = reinterpret_cast<const uintptr_t*>(kGlobalClientTimelineUpdaters);
+    for (size_t passIdx : kPassOrder) {
+        const uintptr_t updater = updaterTable[passIdx];
+        if (!ru::seh::IsPlausibleUserPtr(updater)) {
+            continue;
+        }
+        const auto* u8    = reinterpret_cast<const uint8_t*>(updater);
+        const auto* begin = *reinterpret_cast<const uint8_t* const* const*>(u8 + 0x18);
+        const auto* end   = *reinterpret_cast<const uint8_t* const* const*>(u8 + 0x20);
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) ||
+            end <= begin || (end - begin) > 256) {
+            continue;
+        }
+        for (auto* it = begin; it < end; ++it) {
+            const uint8_t* timelineEnt = *it;
+            if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(timelineEnt)) ||
+                *reinterpret_cast<const uintptr_t*>(timelineEnt) != kVtTimelineEntity) {
+                continue;
+            }
+            const auto* rootTrack = *reinterpret_cast<const uint8_t* const*>(timelineEnt + kOffTimelineRootTrack);
+            if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(rootTrack)) ||
+                *reinterpret_cast<const uintptr_t*>(rootTrack) != kVtTimeline) {
+                continue;
+            }
+            void* evalX = nullptr;
+            void* evalY = nullptr;
+            ScanTimelineTrackForTodSunEvals(rootTrack, 0, &evalX, &evalY);
+            if (evalX != nullptr && evalY != nullptr) {
+                auto evalFn = reinterpret_cast<FnFloatTrackEvaluate>(kAddrFloatTrackEvaluate);
+                const float sx = evalFn(evalX, hours);
+                const float sy = evalFn(evalY, hours);
+                if (std::isfinite(sx) && std::isfinite(sy)) {
+                    *outSunX = sx;
+                    *outSunY = sy;
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 // Cleanly scrubs or restores a ClientTimeOfDayEntity without ever invoking Frostbite's
 // broken setOverrideTime (0x14077D530).
 // Returns: -1 = disabled/invalid (ignored), 0 = still streaming target bundles, 1 = target active!
@@ -928,6 +1046,11 @@ int RunCleanTodControllerSeh(uint8_t* todEnt, float targetHours) noexcept {
     if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(todEnt))) {
         return -1;
     }
+    int result = -1;
+    bool evaluatedSun = false;
+    float evalSunX = 0.0f;
+    float evalSunY = 0.0f;
+    const float clampedTarget = WrapTodHours(targetHours);
     __try {
         if (*reinterpret_cast<const uintptr_t*>(todEnt) != kVtClientTodEntity) {
             return -1;
@@ -945,7 +1068,13 @@ int RunCleanTodControllerSeh(uint8_t* todEnt, float targetHours) noexcept {
             return -1;
         }
 
-        const float clampedTarget = WrapTodHours(targetHours);
+        // Evaluate the live ToD Timeline sun/moon angles for clampedTarget and write them onto
+        // ClientTimeOfDayEntity before blendVE stamps them onto both active VE OutdoorLightStates.
+        evaluatedSun = EvaluateTodSunAnglesUnchecked(clampedTarget, &evalSunX, &evalSunY);
+        if (evaluatedSun) {
+            std::memcpy(todEnt + kOffTodEntSunRotationX, &evalSunX, sizeof(float));
+            std::memcpy(todEnt + kOffTodEntSunRotationY, &evalSunY, sizeof(float));
+        }
 
         // 1. Poll any in-flight loading bundles and safely repair resident-but-missing-VE entries once.
         auto checkLoadedEntry = reinterpret_cast<FnTodEntryVoid>(kAddrTodCheckLoadedEntry);
@@ -1026,26 +1155,37 @@ int RunCleanTodControllerSeh(uint8_t* todEnt, float targetHours) noexcept {
             // Call original blendVE + our NaN sanitizer.
             CallOriginalTodBlendVe(todEnt, wantPrev, wantNext);
             SanitizeTodBlendVeSeh(todEnt, wantPrev, wantNext);
-            return 1;
-        }
-
-        // 4c. Target bundles are still streaming asynchronously from disk:
-        // KEEP the currently active loaded pair visible so there is ZERO pitch-black frame!
-        const uint32_t curPrev = *reinterpret_cast<const uint32_t*>(todEnt + kOffTodEntPrevIdx);
-        const uint32_t curNext = *reinterpret_cast<const uint32_t*>(todEnt + kOffTodEntNextIdx);
-        if (curPrev < entryCount && curNext < entryCount) {
-            uint8_t* curPrevEntry = begin + static_cast<size_t>(curPrev) * kTodEntryStride;
-            uint8_t* curNextEntry = begin + static_cast<size_t>(curNext) * kTodEntryStride;
-            if (*reinterpret_cast<void* const*>(curPrevEntry + kOffTodEntryVeHandle) != nullptr &&
-                *reinterpret_cast<void* const*>(curNextEntry + kOffTodEntryVeHandle) != nullptr) {
-                CallOriginalTodBlendVe(todEnt, curPrev, curNext);
-                SanitizeTodBlendVeSeh(todEnt, curPrev, curNext);
+            result = 1;
+        } else {
+            // 4c. Target bundles are still streaming asynchronously from disk:
+            // KEEP the currently active loaded pair visible so there is ZERO pitch-black frame!
+            const uint32_t curPrev = *reinterpret_cast<const uint32_t*>(todEnt + kOffTodEntPrevIdx);
+            const uint32_t curNext = *reinterpret_cast<const uint32_t*>(todEnt + kOffTodEntNextIdx);
+            if (curPrev < entryCount && curNext < entryCount) {
+                uint8_t* curPrevEntry = begin + static_cast<size_t>(curPrev) * kTodEntryStride;
+                uint8_t* curNextEntry = begin + static_cast<size_t>(curNext) * kTodEntryStride;
+                if (*reinterpret_cast<void* const*>(curPrevEntry + kOffTodEntryVeHandle) != nullptr &&
+                    *reinterpret_cast<void* const*>(curNextEntry + kOffTodEntryVeHandle) != nullptr) {
+                    CallOriginalTodBlendVe(todEnt, curPrev, curNext);
+                    SanitizeTodBlendVeSeh(todEnt, curPrev, curNext);
+                }
             }
+            result = 0;
         }
-        return 0;
     } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
         return -1;
     }
+
+    if (result >= 0 && g_todOverrideActive.load(std::memory_order_acquire) &&
+        !g_loggedTodSunApplyOnce.exchange(true, std::memory_order_acq_rel)) {
+        ru::log::Info(
+            "PhotoModeWorld: ToD sun/moon track eval (found=%d, hours=%.2f, sunRotX=%.2f, sunRotY=%.2f).",
+            evaluatedSun ? 1 : 0,
+            static_cast<double>(clampedTarget),
+            static_cast<double>(evalSunX),
+            static_cast<double>(evalSunY));
+    }
+    return result;
 }
 
 // ============================================================================
@@ -2688,6 +2828,11 @@ void InstallPhotoModeWorld() noexcept {
         "SequenceEntity::updateSingle");
     g_seqUpdateSingleVerified.store(okSeq, std::memory_order_release);
 
+    const bool okFloatTrack = VerifyFunctionPdataAndPrologue(
+        kAddrFloatTrackEvaluate, kAddrFloatTrackEvaluateEnd, kPrologueFloatTrackEvaluate,
+        "FloatTrack::evaluate");
+    g_floatTrackEvalVerified.store(okFloatTrack, std::memory_order_release);
+
     const bool okValTrack =
         VerifyFunctionPdataAndPrologue(
             kAddrGetBusInfo, kAddrGetBusInfoEnd, kPrologueGetBusInfo,
@@ -2702,10 +2847,10 @@ void InstallPhotoModeWorld() noexcept {
 
     g_worldHooksInstalled.store(true, std::memory_order_release);
     ru::log::Info(
-        "PhotoModeWorld: installed hooks (todUpd=%d todBlend=%d weather=%d driver=%d light=%d seq=%d valTrack=%d).",
+        "PhotoModeWorld: installed hooks (todUpd=%d todBlend=%d weather=%d driver=%d light=%d seq=%d floatTrack=%d valTrack=%d).",
         okTodUpd ? 1 : 0, okTodBlend ? 1 : 0, okWeather ? 1 : 0,
         okDriver ? 1 : 0, okLight ? 1 : 0,
-        okSeq ? 1 : 0, okValTrack ? 1 : 0);
+        okSeq ? 1 : 0, okFloatTrack ? 1 : 0, okValTrack ? 1 : 0);
 }
 
 void OnVemUpdateStatesPostHook(void* vem) noexcept {
@@ -2885,6 +3030,7 @@ void OnPhotoModeEnterWorld() noexcept {
     g_loggedWeatherApplyOnce.store(false, std::memory_order_release);
     g_loggedWetVeApplyOnce.store(false, std::memory_order_release);
     g_loggedTodApplyOnce.store(false, std::memory_order_release);
+    g_loggedTodSunApplyOnce.store(false, std::memory_order_release);
     g_worldActive.store(true, std::memory_order_release);
 }
 
