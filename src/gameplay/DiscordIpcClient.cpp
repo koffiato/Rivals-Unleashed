@@ -533,8 +533,6 @@ struct DiscordIpcClient::Impl {
         if (hdr.opcode == kOpFrame) {
             if (JsonHasStringField(payload, "evt", "ERROR")) {
                 Log(logWarn, "DiscordIPC: Discord returned ERROR frame: %s", payload.c_str());
-            } else {
-                Log(logDebug, "DiscordIPC: rx frame (%zu bytes)", payload.size());
             }
         }
         return true;

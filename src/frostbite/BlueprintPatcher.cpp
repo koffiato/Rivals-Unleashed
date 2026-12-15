@@ -1105,12 +1105,8 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
     const bool firstTimeLogged = (patchedCount > 0) && g_loggedRewiredAssets->emplace(assetName).second;
     ReleaseSRWLockExclusive(&g_stateLock);
 
-    if (patchedCount > 0) {
-        if (firstTimeLogged) {
-            log::Info("BlueprintPatcher: rewired %zu PropertyConnection(s) in '%s'", patchedCount, assetName);
-        } else {
-            log::Debug("BlueprintPatcher: rewired %zu PropertyConnection(s) in '%s'", patchedCount, assetName);
-        }
+    if (patchedCount > 0 && firstTimeLogged) {
+        log::Info("BlueprintPatcher: rewired %zu PropertyConnection(s) in '%s'", patchedCount, assetName);
     }
 
     if (!shouldTraverseChildren) {

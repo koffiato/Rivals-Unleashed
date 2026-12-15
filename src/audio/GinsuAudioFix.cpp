@@ -1612,15 +1612,17 @@ void OnSoundDataMgrPostUpdate(SafetyHookContext& ctx) {
     }
 
     if (primedChunks > 0u) {
+        static std::atomic<bool> loggedDeferredPrime{false};
+        auto emitPrime = !loggedDeferredPrime.exchange(true, std::memory_order_acq_rel) ? &log::Info : &log::Debug;
         if (skippedChunks > 0u) {
-            log::Info(
+            emitPrime(
                 "GinsuAudioFix: deferred-primed %u UI SoundWave chunk(s) across %u wave(s) at Priority %u (skipped=%u).",
                 primedChunks,
                 primedWaves,
                 kUiWavePrimePriority,
                 skippedChunks);
         } else {
-            log::Info(
+            emitPrime(
                 "GinsuAudioFix: deferred-primed %u UI SoundWave chunk(s) across %u wave(s) at Priority %u.",
                 primedChunks,
                 primedWaves,
@@ -1672,8 +1674,10 @@ void OnPreInstantiateUiAudioBlueprint(void* dataBusPtr, const char* rawAssetName
     }
 
     if (primedChunks > 0u) {
+        static std::atomic<bool> loggedPrePrime{false};
+        auto emitPrime = !loggedPrePrime.exchange(true, std::memory_order_acq_rel) ? &log::Info : &log::Debug;
         if (skippedChunks > 0u) {
-            log::Info(
+            emitPrime(
                 "GinsuAudioFix: pre-primed %u UI SoundWave chunk(s) across %u wave(s) from '%s' at Priority %u (skipped=%u).",
                 primedChunks,
                 primedWaves,
@@ -1681,7 +1685,7 @@ void OnPreInstantiateUiAudioBlueprint(void* dataBusPtr, const char* rawAssetName
                 kUiWavePrimePriority,
                 skippedChunks);
         } else {
-            log::Info(
+            emitPrime(
                 "GinsuAudioFix: pre-primed %u UI SoundWave chunk(s) across %u wave(s) from '%s' at Priority %u.",
                 primedChunks,
                 primedWaves,

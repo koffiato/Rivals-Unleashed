@@ -959,7 +959,6 @@ float                     g_liveAfBlend        = 0.0f;       // 1.0 = car-surfac
 LARGE_INTEGER             g_afQpcFreq{};
 LARGE_INTEGER             g_afLastQpc{};
 int                       g_lastLoggedDofMode  = 0; // 0=none, 1=gameplay, 2=garage, 3=exitOrCrash
-LARGE_INTEGER             g_lastModeLogQpc{};
 
 // Cached CPU kernel parameters so we only rebuild & upload cbKernel when fStop or ringCount changes!
 float                     g_cachedKernelFStop = -1.0f;
@@ -1158,7 +1157,6 @@ void ReleaseAllD3DResourcesLocked() noexcept {
     g_liveAfBlend       = 0.0f;
     g_afLastQpc.QuadPart = 0;
     g_lastLoggedDofMode = 0;
-    g_lastModeLogQpc.QuadPart = 0;
     if (g_cbFrame)      { g_cbFrame->Release();      g_cbFrame      = nullptr; }
     if (g_cbKernel)     { g_cbKernel->Release();     g_cbKernel     = nullptr; }
     if (g_sampLinear)   { g_sampLinear->Release();   g_sampLinear   = nullptr; }
@@ -2759,15 +2757,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
         }
 
         const bool modeChanged = (g_lastLoggedDofMode != curMode);
-        const bool inTransition = (std::fabs(liveN - targetFStop) > 0.25f) ||
-                                  (std::fabs(g_liveAfBlend - targetAfBlend) > 0.05f);
-        double sinceLogSec = 999.0;
-        if (g_lastModeLogQpc.QuadPart != 0 && g_afQpcFreq.QuadPart > 0) {
-            sinceLogSec = static_cast<double>(nowQpc.QuadPart - g_lastModeLogQpc.QuadPart) /
-                          static_cast<double>(g_afQpcFreq.QuadPart);
-        }
-        const double logCadence = inTransition ? 0.35 : ((curMode == 1) ? 999999.0 : 1.0);
-        if (!dofDisabledInScene && (modeChanged || sinceLogSec >= logCadence)) {
+        if (!dofDisabledInScene && modeChanged) {
             log::Debug("DiaphragmDof: [%s] %.1fmm f/%.1f->f/%.1f on %ux%u (S=%.2fm, afSurf=%.2fm, anchor=%.2fm, afBlend=%.2f, afRaw=%.2fm, cFoc=%.2fm, extDrv=%d, zBox=[%.2f..%.2f], carBox=%d [%.2f..%.2f,%.2f..%.2f], vFoV=%.1fdeg, cocScale=%.2fpx).",
                        modeLabel, fMm, liveN, targetFStop, fullW, fullH, S, carSurfaceAfM, anchorCarDist,
                        g_liveAfBlend, g_afLastRawMeters, hasCinebotDist ? cinebotDist : -1.0f,
@@ -2776,7 +2766,6 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
                        fcb.afUvRect[0], fcb.afUvRect[2], fcb.afUvRect[1], fcb.afUvRect[3],
                        in.liveVerticalFovDeg, cocScalePx);
             g_lastLoggedDofMode = curMode;
-            g_lastModeLogQpc    = nowQpc;
         }
     }
 

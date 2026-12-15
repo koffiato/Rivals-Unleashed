@@ -460,6 +460,12 @@ bool g_loggedClientSettingsBaseline = false;
 bool g_loggedVisualTerrainClamp     = false;
 bool g_loggedTerrainStreamingClamp  = false;
 bool g_loggedAudioSettingsClamp     = false;
+float   g_lastLoggedMaxFpsTarget    = -999.0f;
+bool    g_lastLoggedMaxFpsDriverLim = false;
+int32_t g_lastLoggedAaTarget        = -1;
+int     g_lastLoggedShadowMode      = -1; // -1=none, 0=stock, 1=unleashed
+int     g_lastLoggedReflectionMode  = -1; // -1=none, 0=stock, 1=unleashed
+int     g_lastLoggedAoMode          = -1; // -1=none, 0=stock, 1=hbaofull, 2=vbao
 
 void SyncExistingGstInputDeadzoneOverrides(float wantCenter, float wantAxis) noexcept {
     // Validate the ProfileOptionsManager singleton and GstInput hash-table header BEFORE entering
@@ -985,7 +991,8 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
     ctx.rdx = static_cast<uintptr_t>(g_persistedArgStrings->size());
     ctx.r8 = reinterpret_cast<uintptr_t>(g_persistedArgv->data());
 
-    log::Info("Applied ExecutionContext arguments (%zu tokens): %s", g_persistedArgStrings->size(), summary.c_str());
+    log::Info("Applied ExecutionContext arguments (%zu tokens).", g_persistedArgStrings->size());
+    log::Debug("ExecutionContext args: %s", summary.c_str());
 }
 
 void FireEngineReadyInternal(const char* triggerSource) {
@@ -1483,7 +1490,7 @@ void EnsureSettingsMetadataResolved() {
             return;
         }
 
-        log::Info(
+        log::Debug(
             "SettingsManager reflection verified: GameTime=%p(MaxVarFps=+0x%zX,MaxSim=+0x%zX,ForceSim=+0x%zX,DoubleNoTick=+0x%zX), "
             "Client=%p(VFI=+0x%zX,Vsync=+0x%zX), Ant=%p(Interp=+0x%zX,Force=+0x%zX), "
             "Window=%p(Borders=+0x%zX,FsAuto=+0x%zX), DxDisplay=%p(W=+0x%zX,H=+0x%zX,FsMode=+0x%zX,Fs=+0x%zX,VSync=+0x%zX), "
@@ -1753,16 +1760,22 @@ void ApplySettingsToContainer(
             if (std::fabs(*maxVarPtr - desiredMaxFps) > 0.05f) {
                 const float prev = *maxVarPtr;
                 *maxVarPtr = desiredMaxFps;
+                const bool targetChanged =
+                    (std::fabs(desiredMaxFps - g_lastLoggedMaxFpsTarget) > 0.05f) ||
+                    (driverLimiterActive != g_lastLoggedMaxFpsDriverLim);
+                g_lastLoggedMaxFpsTarget    = desiredMaxFps;
+                g_lastLoggedMaxFpsDriverLim = driverLimiterActive;
+                auto emitMaxFps = targetChanged ? &log::Info : &log::Debug;
                 if (driverLimiterActive) {
-                    log::Info(
+                    emitMaxFps(
                         "SettingsManager: set GameTimeSettings.MaxVariableFps: %.2f -> Unlimited (%.0f; %s limiter active)",
                         prev,
                         desiredMaxFps,
                         antiLag2LimiterActive ? "AMD Anti-Lag 2" : "NVIDIA Reflex");
                 } else if (cfg.maxFps == 0) {
-                    log::Info("SettingsManager: set GameTimeSettings.MaxVariableFps: %.2f -> Unlimited (%.0f)", prev, desiredMaxFps);
+                    emitMaxFps("SettingsManager: set GameTimeSettings.MaxVariableFps: %.2f -> Unlimited (%.0f)", prev, desiredMaxFps);
                 } else {
-                    log::Info("SettingsManager: set GameTimeSettings.MaxVariableFps: %.2f -> %.2f", prev, desiredMaxFps);
+                    emitMaxFps("SettingsManager: set GameTimeSettings.MaxVariableFps: %.2f -> %.2f", prev, desiredMaxFps);
                 }
             }
         }
@@ -2036,7 +2049,13 @@ void ApplySettingsToContainer(
             if (*aaPtr != desiredAa) {
                 const int32_t prevAa = *aaPtr;
                 *aaPtr = desiredAa;
-                log::Info("SettingsManager: set WorldRenderSettings.PostProcessAntialiasingMode: %d -> %d", prevAa, desiredAa);
+                const bool targetChanged = (desiredAa != g_lastLoggedAaTarget);
+                g_lastLoggedAaTarget = desiredAa;
+                if (targetChanged) {
+                    log::Info("SettingsManager: set WorldRenderSettings.PostProcessAntialiasingMode: %d -> %d", prevAa, desiredAa);
+                } else {
+                    log::Debug("SettingsManager: re-applied WorldRenderSettings.PostProcessAntialiasingMode: %d -> %d", prevAa, desiredAa);
+                }
             }
         }
         if (wantUnleashedShadows) {
@@ -2095,13 +2114,19 @@ void ApplySettingsToContainer(
             setI32(g_settingsMeta.offWrSpotShadowmapLevel, 3);
 
             if (shadowChanged) {
-                log::Info(
-                    "SettingsManager: configured WorldRenderSettings for Unleashed shadows "
-                    "(Sun=%u D24S8, ViewDist=%.0fm, FirstSlice=%.2f, Spot=%u D24S8)",
-                    kUnleashedSunShadowResolution,
-                    kUnleashedShadowViewDistance,
-                    kUnleashedShadowFirstSliceScale,
-                    kUnleashedSpotShadowResolution);
+                const bool modeChanged = (g_lastLoggedShadowMode != 1);
+                g_lastLoggedShadowMode = 1;
+                if (modeChanged) {
+                    log::Info(
+                        "SettingsManager: configured WorldRenderSettings for Unleashed shadows "
+                        "(Sun=%u D24S8, ViewDist=%.0fm, FirstSlice=%.2f, Spot=%u D24S8)",
+                        kUnleashedSunShadowResolution,
+                        kUnleashedShadowViewDistance,
+                        kUnleashedShadowFirstSliceScale,
+                        kUnleashedSpotShadowResolution);
+                } else {
+                    log::Debug("SettingsManager: re-applied Unleashed shadow targets after Frostbite flush.");
+                }
             }
             g_prevShadowOverrideApplied = true;
         } else if (g_prevShadowOverrideApplied) {
@@ -2149,7 +2174,13 @@ void ApplySettingsToContainer(
                 }
             }
             if (restoredAny) {
-                log::Info("SettingsManager: restored stock WorldRenderSettings shadow targets (D16, FirstSlice=0.25, Spot=512)");
+                const bool modeChanged = (g_lastLoggedShadowMode != 0);
+                g_lastLoggedShadowMode = 0;
+                if (modeChanged) {
+                    log::Info("SettingsManager: restored stock WorldRenderSettings shadow targets (D16, FirstSlice=0.25, Spot=512)");
+                } else {
+                    log::Debug("SettingsManager: re-applied stock shadow targets.");
+                }
             }
             if (outRestoredShadow) {
                 *outRestoredShadow = true;
@@ -2219,10 +2250,16 @@ void ApplySettingsToContainer(
 
             if (reflChanged) {
                 envmapTargetsChanged = true;
-                log::Info(
-                    "SettingsManager: configured WorldRenderSettings for Unleashed reflections "
-                    "(DynamicEnvmap=%u, EnvmapShadow=stock)",
-                    kUnleashedDynamicEnvmapResolution);
+                const bool modeChanged = (g_lastLoggedReflectionMode != 1);
+                g_lastLoggedReflectionMode = 1;
+                if (modeChanged) {
+                    log::Info(
+                        "SettingsManager: configured WorldRenderSettings for Unleashed reflections "
+                        "(DynamicEnvmap=%u, EnvmapShadow=stock)",
+                        kUnleashedDynamicEnvmapResolution);
+                } else {
+                    log::Debug("SettingsManager: re-applied Unleashed reflection targets after Frostbite flush.");
+                }
             }
             g_prevReflectionOverrideApplied = true;
         } else if (g_prevReflectionOverrideApplied) {
@@ -2236,9 +2273,15 @@ void ApplySettingsToContainer(
             }
             if (restoredAny) {
                 envmapTargetsChanged = true;
-                log::Info(
-                    "SettingsManager: restored stock WorldRenderSettings reflection targets (DynamicEnvmap<=%u)",
-                    kStockMaxDynamicEnvmapResolution);
+                const bool modeChanged = (g_lastLoggedReflectionMode != 0);
+                g_lastLoggedReflectionMode = 0;
+                if (modeChanged) {
+                    log::Info(
+                        "SettingsManager: restored stock WorldRenderSettings reflection targets (DynamicEnvmap<=%u)",
+                        kStockMaxDynamicEnvmapResolution);
+                } else {
+                    log::Debug("SettingsManager: re-applied stock reflection targets.");
+                }
             }
             if (outRestoredReflection) {
                 *outRestoredReflection = true;
@@ -2315,7 +2358,13 @@ void ApplySettingsToContainer(
                 *aoMethodPtr = 1;
                 *halfResPtr  = 0u;
                 if (changed) {
-                    log::Info("SettingsManager: configured GlobalPostProcessSettings for VBAO (DynamicAOEnable=1, Method=HBAO, HbaoHalfResEnable=0)");
+                    const bool modeChanged = (g_lastLoggedAoMode != 2);
+                    g_lastLoggedAoMode = 2;
+                    if (modeChanged) {
+                        log::Info("SettingsManager: configured GlobalPostProcessSettings for VBAO (DynamicAOEnable=1, Method=HBAO, HbaoHalfResEnable=0)");
+                    } else {
+                        log::Debug("SettingsManager: re-applied GlobalPostProcessSettings for VBAO.");
+                    }
                 }
                 g_prevAoOverrideApplied = true;
                 vbaoActive = true;
@@ -2324,14 +2373,26 @@ void ApplySettingsToContainer(
                 if (*aoEnablePtr != 0u && *aoMethodPtr == 1) {
                     if (*halfResPtr != 0u) {
                         *halfResPtr = 0u;
-                        log::Info("SettingsManager: set GlobalPostProcessSettings.HbaoHalfResEnable=0 (HBAO Full)");
+                        const bool modeChanged = (g_lastLoggedAoMode != 1);
+                        g_lastLoggedAoMode = 1;
+                        if (modeChanged) {
+                            log::Info("SettingsManager: set GlobalPostProcessSettings.HbaoHalfResEnable=0 (HBAO Full)");
+                        } else {
+                            log::Debug("SettingsManager: re-applied GlobalPostProcessSettings.HbaoHalfResEnable=0 (HBAO Full).");
+                        }
                     }
                     g_prevAoOverrideApplied = true;
                 }
             } else if (g_prevAoOverrideApplied) {
                 if (*aoEnablePtr != 0u && *aoMethodPtr == 1 && *halfResPtr != 1u) {
                     *halfResPtr = 1u;
-                    log::Info("SettingsManager: restored GlobalPostProcessSettings.HbaoHalfResEnable=1 (HBAO)");
+                    const bool modeChanged = (g_lastLoggedAoMode != 0);
+                    g_lastLoggedAoMode = 0;
+                    if (modeChanged) {
+                        log::Info("SettingsManager: restored GlobalPostProcessSettings.HbaoHalfResEnable=1 (HBAO)");
+                    } else {
+                        log::Debug("SettingsManager: re-applied GlobalPostProcessSettings.HbaoHalfResEnable=1 (HBAO).");
+                    }
                 }
                 g_prevAoOverrideApplied = false;
             }

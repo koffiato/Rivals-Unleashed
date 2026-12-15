@@ -2908,7 +2908,7 @@ void EngagePause(void* mainPtr, const PauseGateSnapshot& snap) noexcept {
     SilenceXInputRumbleFallback();
     g_lastLoggedBlockedMenuRoot = 0;
     g_lastLoggedBlockedReason   = GateFailReason::Eligible;
-    log::Info(
+    log::Debug(
         "SinglePlayerPauseFix: Simulation paused (authState=%d, curState=%s, activeConns=%d, smMode=%d, audioPaused=%d, excl=%zu).",
         snap.authState,
         snap.curStateName[0] != '\0' ? snap.curStateName : "<none>",
@@ -2926,7 +2926,7 @@ void DisengagePause(void* mainPtr, GateFailReason reason) noexcept {
     }
     engine::SetSimulationPaused(false);
     g_pausedByUs.store(false, std::memory_order_release);
-    log::Info("SinglePlayerPauseFix: Simulation resumed (%s).", DescribeReason(reason));
+    log::Debug("SinglePlayerPauseFix: Simulation resumed (%s).", DescribeReason(reason));
 }
 
 bool __fastcall Hooked_MainUpdate(void* mainPtr) {
@@ -3005,7 +3005,7 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
         // One-shot diagnostic log when the Driving Pause Menu opens but a safety gate blocks pause
         g_lastLoggedBlockedMenuRoot = snap.menuRoot;
         g_lastLoggedBlockedReason   = gate;
-        log::Info(
+        log::Debug(
             "SinglePlayerPauseFix: Driving Pause Menu open but pause blocked (%s) "
             "[clientState=%d, menuRoot=0x%llX, isInGarage=%d, server=0x%llX, serverReady=%d, "
             "activeConns=%d, authState=%d, allDriveSM=0x%llX, curState=%s(0x%llX), smMode=%d].",

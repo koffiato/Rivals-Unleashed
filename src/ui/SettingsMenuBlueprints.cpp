@@ -517,7 +517,12 @@ void PatchSubMenuSettingsWidget(uintptr_t bpAddr) {
 
     if (auto* newArr = AllocFbArray(finalLinks.data(), finalLinks.size())) {
         WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, newArr);
-        log::Info("SettingsMenuMod: reordered SubMenuSettingsWidget (PC SETTINGS next to GAME).");
+        static std::atomic<bool> loggedOnce{false};
+        if (!loggedOnce.exchange(true, std::memory_order_acq_rel)) {
+            log::Info("SettingsMenuMod: reordered SubMenuSettingsWidget (PC SETTINGS next to GAME).");
+        } else {
+            log::Debug("SettingsMenuMod: reordered SubMenuSettingsWidget (PC SETTINGS next to GAME).");
+        }
     }
 }
 
@@ -1330,7 +1335,12 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         WriteFieldSafe<EventConnection*>(bpAddr + 0x38, AllocFbArray(newEvents.data(), newEvents.size()));
     }
 
-    log::Info("SettingsMenuMod: added RU Gameplay rows to GAME settings (%zu rows).", menuItemLinks.size());
+    static std::atomic<bool> loggedOnce{false};
+    if (!loggedOnce.exchange(true, std::memory_order_acq_rel)) {
+        log::Info("SettingsMenuMod: added RU Gameplay rows to GAME settings (%zu rows).", menuItemLinks.size());
+    } else {
+        log::Debug("SettingsMenuMod: added RU Gameplay rows to GAME settings (%zu rows).", menuItemLinks.size());
+    }
 }
 
 // ============================================================================
@@ -1908,7 +1918,12 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, AllocFbArray(finalLinks.data(), finalLinks.size()));
     WriteFieldSafe<EventConnection*>(bpAddr + 0x38, AllocFbArray(newEvents.data(), newEvents.size()));
 
-    log::Info("SettingsMenuMod: rebuilt PC SETTINGS with %zu ordered rows.", visibleIdx);
+    static std::atomic<bool> loggedOnce{false};
+    if (!loggedOnce.exchange(true, std::memory_order_acq_rel)) {
+        log::Info("SettingsMenuMod: rebuilt PC SETTINGS with %zu ordered rows.", visibleIdx);
+    } else {
+        log::Debug("SettingsMenuMod: rebuilt PC SETTINGS with %zu ordered rows.", visibleIdx);
+    }
 }
 
 // ============================================================================
@@ -2184,7 +2199,12 @@ void PatchSubMenuSettingsAudioWidget(uintptr_t bpAddr) {
     WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, AllocFbArray(newProps.data(), newProps.size()));
     WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, AllocFbArray(finalLinks.data(), finalLinks.size()));
 
-    log::Info("SettingsMenuMod: rebuilt AUDIO settings with Master Volume & Speakers (%zu Win32 rows).", visibleIdx);
+    static std::atomic<bool> loggedOnce{false};
+    if (!loggedOnce.exchange(true, std::memory_order_acq_rel)) {
+        log::Info("SettingsMenuMod: rebuilt AUDIO settings with Master Volume & Speakers (%zu Win32 rows).", visibleIdx);
+    } else {
+        log::Debug("SettingsMenuMod: rebuilt AUDIO settings with Master Volume & Speakers (%zu Win32 rows).", visibleIdx);
+    }
 }
 
 // ============================================================================
@@ -2287,7 +2307,12 @@ void PatchSubMenuExtraWidget(uintptr_t bpAddr) {
     WriteFieldSafe<void**>(subMenuObj + 0x30, AllocFbArray(newComps.data(), newComps.size()));
     WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, AllocFbArray(newLinks.data(), newLinks.size()));
 
-    log::Info("SettingsMenuMod: added RIVALS UNLEASHED button to EXTRAS.");
+    static std::atomic<bool> loggedOnce{false};
+    if (!loggedOnce.exchange(true, std::memory_order_acq_rel)) {
+        log::Info("SettingsMenuMod: added RIVALS UNLEASHED button to EXTRAS.");
+    } else {
+        log::Debug("SettingsMenuMod: added RIVALS UNLEASHED button to EXTRAS.");
+    }
 }
 
 void* FindGettingStartedBlueprintFromManualContainer(uintptr_t manualContainerBpAddr) noexcept {
@@ -2616,7 +2641,12 @@ void PatchSubMenuExtraContainerWidget(uintptr_t bpAddr) {
     WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, AllocFbArray(newProps.data(), newProps.size()));
     WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, AllocFbArray(newLinks.data(), newLinks.size()));
 
-    log::Info("SettingsMenuMod: wired RIVALS UNLEASHED 4-chapter page into SubMenuExtraContainerWidget.");
+    static std::atomic<bool> loggedOnce{false};
+    if (!loggedOnce.exchange(true, std::memory_order_acq_rel)) {
+        log::Info("SettingsMenuMod: wired RIVALS UNLEASHED 4-chapter page into SubMenuExtraContainerWidget.");
+    } else {
+        log::Debug("SettingsMenuMod: wired RIVALS UNLEASHED 4-chapter page into SubMenuExtraContainerWidget.");
+    }
 }
 
 // ============================================================================
@@ -2854,12 +2884,22 @@ void PatchSubMenuSettingsXBOX360Widget(uintptr_t bpAddr) {
     OnXbox360CalloutTextDataPatched(reinterpret_cast<const void*>(l3Elem));
 
     if (mutated) {
-        log::Info(
-            "SettingsMenuMod: patched SubMenuSettingsXBOX360Widget L3 callout "
-            "(L3=0x%llX, L3Alpha=%.1f, dots=%s).",
-            static_cast<unsigned long long>(l3Elem),
-            l3Active ? 1.0f : 0.0f,
-            dotsInjected ? "injected(23)" : "reused");
+        static std::atomic<bool> loggedOnce{false};
+        if (!loggedOnce.exchange(true, std::memory_order_acq_rel)) {
+            log::Info(
+                "SettingsMenuMod: patched SubMenuSettingsXBOX360Widget L3 callout "
+                "(L3=0x%llX, L3Alpha=%.1f, dots=%s).",
+                static_cast<unsigned long long>(l3Elem),
+                l3Active ? 1.0f : 0.0f,
+                dotsInjected ? "injected(23)" : "reused");
+        } else {
+            log::Debug(
+                "SettingsMenuMod: patched SubMenuSettingsXBOX360Widget L3 callout "
+                "(L3=0x%llX, L3Alpha=%.1f, dots=%s).",
+                static_cast<unsigned long long>(l3Elem),
+                l3Active ? 1.0f : 0.0f,
+                dotsInjected ? "injected(23)" : "reused");
+        }
     }
 }
 
