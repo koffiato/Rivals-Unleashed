@@ -3,9 +3,10 @@
 
 namespace ru::display {
 
-// Installs hooks on WorldRenderer::drawView (0x1406E0A47) and HbaoSystem::drawHbao (0x1405C07E0)
-// to provide optional Cosine-Weighted Visibility Bitmask AO (VBAO) using G-buffer normals and
-// Jimenez multi-bounce diffuse albedo.
+// Installs hooks on WorldRenderer::drawView (0x1406E02DE / 0x1406E0A47), LightRenderer::drawOutdoorLight
+// (0x1406DC52C), and HbaoSystem::drawHbao (0x1405C07E0) to provide Cosine-Weighted Visibility Bitmask AO
+// (VBAO) fused directly into DeferredOutdoorLightTile (indirect-only GI + Lagarde specular occlusion,
+// eliminating the Pass 16 4K HDR multiply blend pass) with automatic Pass 16 fallback.
 void InstallVbao() noexcept;
 
 // Cleanly drains active calls, removes hooks, and releases all D3D11 resources.

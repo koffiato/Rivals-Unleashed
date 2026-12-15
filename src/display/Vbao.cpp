@@ -13,6 +13,7 @@
 #pragma warning(pop)
 
 #include <d3d11.h>
+#include <d3d11_1.h>
 #include <windows.h>
 
 #include <algorithm>
@@ -31,6 +32,46 @@ namespace {
 
 constexpr uintptr_t kRdataStart = 0x1413AA000ULL;
 constexpr uintptr_t kRdataEnd   = 0x1419F0288ULL;
+
+// WorldRenderer::drawView right before LightRenderer::drawDeferredLighting (0x1406DAE50):
+//   0x1406E02DE: 4C 8D 85 E0 00 00 00   lea r8, [rbp + 0xe0]            ; DeferredLightingParams*
+//   0x1406E02E5: 49 8B D6               mov rdx, r14                    ; Dx11RenderContext*
+//   0x1406E02E8: 49 8B 8F 60 01 00 00   mov rcx, qword ptr [r15 + 0x160]; LightRenderer*
+//   0x1406E02EF: E8 5C AB FF FF         call 0x1406dae50                ; drawDeferredLighting
+constexpr uintptr_t kAddrDrawViewDeferredMid = 0x1406E02DEULL;
+
+constexpr uint8_t kSigDrawViewDeferredMid[17] = {
+    0x4C, 0x8D, 0x85, 0xE0, 0x00, 0x00, 0x00, // lea r8, [rbp + 0xe0]
+    0x49, 0x8B, 0xD6,                         // mov rdx, r14
+    0x49, 0x8B, 0x8F, 0x60, 0x01, 0x00, 0x00, // mov rcx, qword ptr [r15 + 0x160]
+};
+
+// LightRenderer::drawOutdoorLight (.pdata 0x1406DBA00..0x1406DC59A) tail right before drawImmediate:
+//   0x1406DC52C: 48 8B 06               mov rax, qword ptr [rsi]        ; rsi = Dx11RenderContext*
+//   0x1406DC52F: C7 45 18 06 00 00 00   mov dword ptr [rbp + 0x18], 6   ; drawParams->vertexCount = 6
+//   0x1406DC536: FF 90 E0 00 00 00      call qword ptr [rax + 0xe0]     ; renderCtx->drawImmediate(rsi, rbp)
+//   0x1406DC53C: 48 8B 06               mov rax, qword ptr [rsi]        ; resume VA when fused draw ran
+constexpr uintptr_t kAddrDrawOutdoorLightRoot   = 0x1406DBA00ULL;
+constexpr uintptr_t kAddrDrawOutdoorLightEnd    = 0x1406DC59AULL;
+constexpr uintptr_t kAddrDrawOutdoorLightMid    = 0x1406DC52CULL;
+constexpr uintptr_t kAddrDrawOutdoorLightResume = 0x1406DC53CULL;
+
+constexpr uint8_t kSigDrawOutdoorLightMid[16] = {
+    0x48, 0x8B, 0x06,                         // mov rax, qword ptr [rsi]
+    0xC7, 0x45, 0x18, 0x06, 0x00, 0x00, 0x00, // mov dword ptr [rbp + 0x18], 6
+    0xFF, 0x90, 0xE0, 0x00, 0x00, 0x00,       // call qword ptr [rax + 0xe0]
+};
+
+// Dx11RenderContext::flushState (.pdata 0x1405EE0D0..0x1405EE0DA)
+constexpr uintptr_t kAddrFlushState    = 0x1405EE0D0ULL;
+constexpr uintptr_t kAddrFlushStateEnd = 0x1405EE0DAULL;
+
+constexpr uint8_t kSigFlushState[10] = {
+    0x40, 0x55,             // push rbp
+    0x57,                   // push rdi
+    0x48, 0x8B, 0xEC,       // mov rbp, rsp
+    0x48, 0x83, 0xEC, 0x68, // sub rsp, 0x68
+};
 
 // WorldRenderer::drawView right before HbaoSystem::drawHbaoThunk call (0x1406E0A50):
 //   0x1406E0A40: 4C 8D 85 E0 01 00 00   lea r8, [rbp + 0x1e0]            ; &HbaoDrawParams
@@ -60,15 +101,46 @@ constexpr uint8_t kSigDrawHbao[16] = {
     0x55,                   // push rbp
 };
 
-// Verified Frostbite WorldRendererView / Dx11RenderContext / Dx11RenderTarget / Dx11Texture offsets:
+// Verified Frostbite WorldRendererView / DeferredLightingParams / Dx11RenderContext / Dx11Texture offsets:
 constexpr uintptr_t kOffViewGB0Tex          = 0x0150ULL; // Dx11Texture* (world normal .xyz, smoothness .w)
 constexpr uintptr_t kOffViewGB1Tex          = 0x0158ULL; // Dx11Texture* (sqrt diffuse albedo .xyz, spec .w)
-constexpr uintptr_t kOffViewGB2Tex          = 0x0160ULL; // Dx11Texture* (matId/255 in .w)
+constexpr uintptr_t kOffViewGB2Tex          = 0x0160ULL; // Dx11Texture* (skyVis .x, giFactor/thick .y, cr .z, matId/255 .w)
 constexpr uintptr_t kOffViewIndex           = 0x0560ULL; // uint32_t viewIndex
+constexpr uintptr_t kOffViewVisEnvContainer = 0x0568ULL; // VisualEnvironmentContainer* (+0x18 = VisualEnvironmentState*)
+constexpr uintptr_t kOffViewMode            = 0x0588ULL; // uint32_t WorldViewMode (0x14 = DynamicAO debug view)
+constexpr uintptr_t kOffViewFovY            = 0x0634ULL; // float currView.fovY (radians)
+constexpr uintptr_t kOffViewNearPlane       = 0x063CULL; // float currView.nearPlane
+constexpr uintptr_t kOffViewFarPlane        = 0x0640ULL; // float currView.farPlane
+constexpr uintptr_t kOffViewDirtyFlags      = 0x0660ULL; // uint32_t currView.dirtyFlags (bit 0 = matrices dirty)
+constexpr uintptr_t kOffViewMatrix          = 0x08E0ULL; // float[16] currView.viewMatrix (row-vector world -> RH view)
+constexpr uintptr_t kOffViewDynamicAOEnable = 0x327A6ULL;// uint8_t dynamicAOEnable
+constexpr uintptr_t kOffViewDynamicAOMethod = 0x327B8ULL;// int32_t dynamicAOMethod (1 = HBAO)
+
+constexpr uintptr_t kOffVisEnvContainerState  = 0x0018ULL; // VisualEnvironmentState*
+constexpr uintptr_t kOffVisEnvHbaoRadius      = 0x0724ULL; // float DynamicAOState.hbaoRadius
+constexpr uintptr_t kOffVisEnvHbaoContrast    = 0x0730ULL; // float DynamicAOState.hbaoContrast
+constexpr uintptr_t kOffVisEnvHbaoPowerExp    = 0x0738ULL; // float DynamicAOState.hbaoPowerExponent
+
+constexpr uintptr_t kOffDefParamsFrameOfs   = 0x00E0ULL; // rbp + 0xE0 = DeferredLightingParams* at 0x1406E02DE
+constexpr uintptr_t kOffDefParamsViewIndex  = 0x0000ULL; // uint32_t viewIndex
+constexpr uintptr_t kOffDefParamsHwDepthTex = 0x0048ULL; // Dx11Texture* hardware depth bound by drawOutdoorLight
+constexpr uintptr_t kOffDefParamsGB0Tex     = 0x0058ULL; // Dx11Texture* GB0
+constexpr uintptr_t kOffDefParamsGB1Tex     = 0x0060ULL; // Dx11Texture* GB1
+constexpr uintptr_t kOffDefParamsGB2Tex     = 0x0068ULL; // Dx11Texture* GB2
 
 constexpr uintptr_t kOffDx11CtxD3dContext   = 0x0018ULL; // ID3D11DeviceContext*
+constexpr uintptr_t kOffDx11CtxCachedPS     = 0x1D00ULL; // cached Dx11PixelShader*
+constexpr uintptr_t kOffDx11CtxCachedCS     = 0x1D18ULL; // cached Dx11ComputeShader*
+constexpr uintptr_t kOffDx11CtxVtblDrawImm  = 0x00E0ULL; // Dx11RenderContext::drawImmediate
 constexpr uintptr_t kOffDx11RtRtv0          = 0x0028ULL; // ID3D11RenderTargetView* m_rtv[0]
-constexpr uintptr_t kOffDx11TextureSrv      = 0x00B0ULL; // ID3D11ShaderResourceView* m_srv
+constexpr uintptr_t kOffDx11TextureLinSrv   = 0x00A8ULL; // ID3D11ShaderResourceView* linear/non-sRGB SRV
+constexpr uintptr_t kOffDx11TextureSrv      = 0x00B0ULL; // ID3D11ShaderResourceView* primary m_srv
+
+constexpr uint32_t  kWorldViewModeDynamicAO = 0x14U;
+constexpr uint32_t  kOutdoorVariantCount    = 4U; // bit 0 = hasKey, bit 1 = hasDynEnv
+
+using FnFlushState    = void(__fastcall*)(void* renderCtx);
+using FnDrawImmediate = void(__fastcall*)(void* renderCtx, void* drawParams);
 
 // Verified HbaoDrawParams offsets (0x180 B, populated in WorldRenderer::drawView 0x1406E0456..0x1406E0A40):
 constexpr uintptr_t kOffHbaoTargetRt        = 0x0000ULL; // Dx11RenderTarget* (m_hdrSceneRt)
@@ -101,7 +173,7 @@ using FnD3DCompile = HRESULT(WINAPI*)(
 
 struct alignas(16) PrefilterCB {
     uint32_t fullRes[2]{};
-    uint32_t pad[2]{};
+    float    depthLinParams[2]{}; // (0, 0) = linear depth; (x, y) = 1 / (rawD * x + y)
 };
 static_assert(sizeof(PrefilterCB) == 16, "PrefilterCB size mismatch");
 
@@ -135,9 +207,12 @@ struct alignas(16) VbaoCB {
 
     uint32_t aoResInt[2]{};
     float maxThickness        = 0.55f;
-    uint32_t flags            = 0U;
+    uint32_t flags            = 0U; // bit 0: hasTranslucency (PS_OutdoorLightVbao)
+
+    float depthLinParams[2]{}; // (0, 0) = linear depth; (x, y) = hardware D24 -> 1 / (rawD * x + y)
+    float pad2[2]{};
 };
-static_assert(sizeof(VbaoCB) == 160, "VbaoCB size mismatch");
+static_assert(sizeof(VbaoCB) == 176, "VbaoCB size mismatch");
 
 // ============================================================================
 // Embedded DX11 SM 5.0 HLSL Shaders (Cosine-Weighted Visibility Bitmask AO)
@@ -162,8 +237,8 @@ VSOut VS_VbaoFullscreen(uint vid : SV_VertexID) {
 
 constexpr char kVbaoPrefilterCsHlsl[] = R"HLSL(
 cbuffer PrefilterCB : register(b0) {
-    uint2 g_fullRes;
-    uint2 g_pad;
+    uint2  g_fullRes;
+    float2 g_depthLinParams;
 };
 
 Texture2D<float>   tLinearDepth : register(t0);
@@ -185,7 +260,11 @@ float DepthMipFilter(float d0, float d1, float d2, float d3) {
     return (d0 * w0 + d1 * w1 + d2 * w2 + d3 * w3) * rcp(max(w0 + w1 + w2 + w3, 1e-6));
 }
 
-float ClampDepth(float d) {
+float ClampDepth(float rawD) {
+    float d = rawD;
+    if (g_depthLinParams.y != 0.0) {
+        d = (rawD >= 0.999999) ? 65000.0 : rcp(max(rawD * g_depthLinParams.x + g_depthLinParams.y, 1e-6));
+    }
     return (d > 0.001 && d < 65000.0) ? d : 65000.0;
 }
 
@@ -274,6 +353,8 @@ cbuffer VbaoCB : register(b0) {
     uint2  g_aoResInt;
     float  g_maxThickness;
     uint   g_flags;
+    float2 g_depthLinParams;
+    float2 g_pad2;
 };
 
 Texture2D<float>   tDepthFull : register(t0);
@@ -284,6 +365,14 @@ SamplerState       sPoint     : register(s0);
 RWTexture2D<float> uAoRaw     : register(u0);
 
 static const float kPi = 3.14159265359;
+
+float LoadLinearDepth(int2 c) {
+    float rawD = tDepthFull.Load(int3(c, 0));
+    if (g_depthLinParams.y != 0.0) {
+        return (rawD >= 0.999999) ? 65000.0 : rcp(max(rawD * g_depthLinParams.x + g_depthLinParams.y, 1e-6));
+    }
+    return rawD;
+}
 
 uint HilbertIndex64(uint x, uint y) {
     uint idx = 0u;
@@ -317,7 +406,7 @@ void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
     uint2 fullPix = min(dtid.xy * 2u, g_fullResInt - 1u);
     float2 sampleUv = (float2(fullPix) + 0.5) * g_invResolution;
 
-    float zC = tDepthFull.Load(int3(fullPix, 0));
+    float zC = LoadLinearDepth(int2(fullPix));
     if (zC <= 0.01 || zC > 10000.0) {
         uAoRaw[dtid.xy] = 1.0;
         return;
@@ -353,10 +442,10 @@ void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
     // GB0 normal is perpendicular to or flipped relative to the true surface plane.
     int2 fpI = int2(fullPix);
     int2 maxF = int2(g_fullResInt) - 1;
-    float zL = tDepthFull.Load(int3(max(fpI.x - 1, 0), fpI.y, 0));
-    float zR = tDepthFull.Load(int3(min(fpI.x + 1, maxF.x), fpI.y, 0));
-    float zU = tDepthFull.Load(int3(fpI.x, max(fpI.y - 1, 0), 0));
-    float zD = tDepthFull.Load(int3(fpI.x, min(fpI.y + 1, maxF.y), 0));
+    float zL = LoadLinearDepth(int2(max(fpI.x - 1, 0), fpI.y));
+    float zR = LoadLinearDepth(int2(min(fpI.x + 1, maxF.x), fpI.y));
+    float zU = LoadLinearDepth(int2(fpI.x, max(fpI.y - 1, 0)));
+    float zD = LoadLinearDepth(int2(fpI.x, min(fpI.y + 1, maxF.y)));
     float dzL = abs(zC - zL);
     float dzR = abs(zR - zC);
     float dzU = abs(zC - zU);
@@ -560,12 +649,22 @@ cbuffer VbaoCB : register(b0) {
     uint2  g_aoResInt;
     float  g_maxThickness;
     uint   g_flags;
+    float2 g_depthLinParams;
+    float2 g_pad2;
 };
 
 Texture2D<float>   tAoRaw     : register(t0);
 Texture2D<float>   tDepthFull : register(t1);
 Texture2D<float4>  tGB0       : register(t2);
 RWTexture2D<float> uAoDen     : register(u0);
+
+float LoadLinearDepth(int2 c) {
+    float rawD = tDepthFull.Load(int3(c, 0));
+    if (g_depthLinParams.y != 0.0) {
+        return (rawD >= 0.999999) ? 65000.0 : rcp(max(rawD * g_depthLinParams.x + g_depthLinParams.y, 1e-6));
+    }
+    return rawD;
+}
 
 uint PackNormal(float3 n) {
     uint3 q = uint3(saturate(n * 0.5 + 0.5) * 1023.0 + 0.5);
@@ -600,7 +699,7 @@ void CS_VbaoDenoise(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3
         int2 ac = clamp(tileOrigin + int2(lx, ly), int2(0, 0), maxAoCoord);
         int2 fc = clamp(ac * 2, int2(0, 0), maxFullCoord);
         gs_ao[ly][lx] = tAoRaw.Load(int3(ac, 0));
-        gs_z[ly][lx]  = tDepthFull.Load(int3(fc, 0));
+        gs_z[ly][lx]  = LoadLinearDepth(fc);
         gs_n[ly][lx]  = PackNormal(tGB0.Load(int3(fc, 0)).xyz * 2.0 - 1.0);
     }
     GroupMemoryBarrierWithGroupSync();
@@ -704,12 +803,22 @@ cbuffer VbaoCB : register(b0) {
     uint2  g_aoResInt;
     float  g_maxThickness;
     uint   g_flags;
+    float2 g_depthLinParams;
+    float2 g_pad2;
 };
 
 Texture2D<float>  tAoDen     : register(t0);
 Texture2D<float>  tDepthFull : register(t1);
 Texture2D<float4> tGB0       : register(t2);
 Texture2D<float4> tGB1       : register(t3);
+
+float LoadLinearDepth(int2 c) {
+    float rawD = tDepthFull.Load(int3(c, 0));
+    if (g_depthLinParams.y != 0.0) {
+        return (rawD >= 0.999999) ? 65000.0 : rcp(max(rawD * g_depthLinParams.x + g_depthLinParams.y, 1e-6));
+    }
+    return rawD;
+}
 
 float3 MultiBounceAO(float vis, float3 albedo) {
     float3 a =  2.0404 * albedo - 0.3324;
@@ -720,7 +829,7 @@ float3 MultiBounceAO(float vis, float3 albedo) {
 
 float4 PS_VbaoUpsample(float4 pos : SV_Position) : SV_Target0 {
     int2 fp = int2(pos.xy);
-    float zC = tDepthFull.Load(int3(fp, 0));
+    float zC = LoadLinearDepth(fp);
     if (zC <= 0.01 || zC > 10000.0) {
         return float4(1.0, 1.0, 1.0, 1.0);
     }
@@ -747,7 +856,7 @@ float4 PS_VbaoUpsample(float4 pos : SV_Position) : SV_Target0 {
         int2 hc = clamp(base + kOff[i], int2(0, 0), maxH);
         int2 fc = clamp(hc * 2, int2(0, 0), maxF);
         float sAo = tAoDen.Load(int3(hc, 0));
-        float sZ  = tDepthFull.Load(int3(fc, 0));
+        float sZ  = LoadLinearDepth(fc);
         float3 sN = tGB0.Load(int3(fc, 0)).xyz * 2.0 - 1.0;
         float dz = abs(sZ - zC) * sharp;
         float wN = saturate(dot(nC, sN));
@@ -769,6 +878,332 @@ float4 PS_VbaoUpsample(float4 pos : SV_Position) : SV_Target0 {
 }
 )HLSL";
 
+// Fused DeferredOutdoorLightTile + VBAO Joint-Bilateral Upsample + Physical Indirect-Only AO (HBAO-05 fix)
+// Compiled into 4 macro variants (OUTDOOR_HAS_KEY = 0/1, OUTDOOR_HAS_DYN_ENV = 0/1) matching Frostbite's
+// exact cb0 and SRV/sampler slot layouts for non-MSAA skyVis=1 gbufLayout!=2 splitLightRt=0 draws.
+constexpr char kVbaoOutdoorFusedPsHlsl[] = R"HLSL(
+#if OUTDOOR_HAS_KEY
+cbuffer FrostbiteOutdoorGlobals : register(b0) {
+    float3 g_cameraPos;
+    float  _fbPad0;
+    float2 g_invScreenSize;
+    float2 _fbPad1;
+    float4 g_invVP0;
+    float4 g_invVP1;
+    float4 g_invVP2;
+    float4 g_invVP3;
+    float4 g_cloudOffsetAndScale;
+    float4 g_cloudCoverageExponentAndFade;
+    float3 g_lightDir;
+    float  _fbPad2;
+    float4 g_keyColor;
+    float4 g_keyTranslucencyParams;
+    float4 g_subParams;
+    float4 g_envmapParams;
+    float  g_skyEnvmap8BitTexInvScale;
+    float  g_colorScale;
+    float2 _fbPad3;
+    float4 g_envmapsMipmapCount;
+};
+#else
+cbuffer FrostbiteOutdoorGlobals : register(b0) {
+    float3 g_cameraPos;
+    float  _fbPad0;
+    float2 g_invScreenSize;
+    float2 _fbPad1;
+    float4 g_invVP0;
+    float4 g_invVP1;
+    float4 g_invVP2;
+    float4 g_invVP3;
+    float4 _unusedLightDir;
+    float4 _unusedKeyColor;
+    float4 _unusedTranslucency;
+    float4 _unusedSubParams;
+    float4 g_envmapParams;
+    float  g_skyEnvmap8BitTexInvScale;
+    float  g_colorScale;
+    float2 _fbPad3;
+    float4 g_envmapsMipmapCount;
+};
+#endif
+
+cbuffer VbaoCB : register(b4) {
+    float2 g_focalLen;
+    float2 g_invFocalLen;
+    float2 g_resolution;
+    float2 g_invResolution;
+    float2 g_aoResolution;
+    float2 g_invAoResolution;
+    float4 g_viewAxisX;
+    float4 g_viewAxisY;
+    float4 g_viewAxisZ;
+    float  g_effectRadius;
+    float  g_maxScreenRadiusPx;
+    float  g_thickness;
+    float  g_thicknessDistScale;
+    float  g_normalBias;
+    float  g_powerExponent;
+    float  g_contrast;
+    float  g_multiBounceStrength;
+    float  g_mipBias;
+    float  g_depthSharpness;
+    uint2  g_fullResInt;
+    uint2  g_aoResInt;
+    float  g_maxThickness;
+    uint   g_flags;
+    float2 g_depthLinParams;
+    float2 g_pad2;
+};
+
+#if OUTDOOR_HAS_KEY && OUTDOOR_HAS_DYN_ENV
+SamplerState      g_cloudShadowSampler   : register(s0);
+SamplerState      g_skyEnvmapSampler     : register(s1);
+SamplerState      g_customSampler        : register(s2);
+SamplerState      g_dynamicEnvmapSampler : register(s3);
+Texture2D<float4> g_cloudShadowTexture   : register(t0);
+TextureCube       g_skyEnvmap            : register(t1);
+TextureCube       g_customEnvmap         : register(t2);
+TextureCube       g_dynamicEnvmap        : register(t3);
+Texture2D<float4> g_depthTexture         : register(t4);
+Texture2D<float4> g_gbufferTexture0      : register(t5);
+Texture2D<float4> g_gbufferTexture1      : register(t6);
+Texture2D<float4> g_gbufferTexture2      : register(t7);
+Texture2D<float4> g_gbufferTexture3      : register(t8);
+Texture2D<float4> g_shadowAccumTexture   : register(t9);
+#elif !OUTDOOR_HAS_KEY && OUTDOOR_HAS_DYN_ENV
+SamplerState      g_skyEnvmapSampler     : register(s0);
+SamplerState      g_customSampler        : register(s1);
+SamplerState      g_dynamicEnvmapSampler : register(s2);
+TextureCube       g_skyEnvmap            : register(t0);
+TextureCube       g_customEnvmap         : register(t1);
+TextureCube       g_dynamicEnvmap        : register(t2);
+Texture2D<float4> g_depthTexture         : register(t3);
+Texture2D<float4> g_gbufferTexture0      : register(t4);
+Texture2D<float4> g_gbufferTexture1      : register(t5);
+Texture2D<float4> g_gbufferTexture2      : register(t6);
+Texture2D<float4> g_gbufferTexture3      : register(t7);
+#elif OUTDOOR_HAS_KEY && !OUTDOOR_HAS_DYN_ENV
+SamplerState      g_cloudShadowSampler   : register(s0);
+SamplerState      g_skyEnvmapSampler     : register(s1);
+SamplerState      g_customSampler        : register(s2);
+Texture2D<float4> g_cloudShadowTexture   : register(t0);
+TextureCube       g_skyEnvmap            : register(t1);
+TextureCube       g_customEnvmap         : register(t2);
+Texture2D<float4> g_depthTexture         : register(t3);
+Texture2D<float4> g_gbufferTexture0      : register(t4);
+Texture2D<float4> g_gbufferTexture1      : register(t5);
+Texture2D<float4> g_gbufferTexture2      : register(t6);
+Texture2D<float4> g_gbufferTexture3      : register(t7);
+Texture2D<float4> g_shadowAccumTexture   : register(t8);
+#else
+SamplerState      g_skyEnvmapSampler     : register(s0);
+SamplerState      g_customSampler        : register(s1);
+TextureCube       g_skyEnvmap            : register(t0);
+TextureCube       g_customEnvmap         : register(t1);
+Texture2D<float4> g_depthTexture         : register(t2);
+Texture2D<float4> g_gbufferTexture0      : register(t3);
+Texture2D<float4> g_gbufferTexture1      : register(t4);
+Texture2D<float4> g_gbufferTexture2      : register(t5);
+Texture2D<float4> g_gbufferTexture3      : register(t6);
+#endif
+
+Texture2D<float> tAoDen : register(t10);
+
+float LinearizeHwDepth(float rawD) {
+    return (rawD >= 0.999999) ? 65000.0 : rcp(max(rawD * g_depthLinParams.x + g_depthLinParams.y, 1e-6));
+}
+
+float3 MultiBounceAO(float vis, float3 albedo) {
+    float3 a =  2.0404 * albedo - 0.3324;
+    float3 b = -4.7951 * albedo + 0.6417;
+    float3 c =  2.7552 * albedo + 0.6903;
+    return saturate(max(vis, ((vis * a + b) * vis + c) * vis));
+}
+
+float ComputeUpsampledVbao(int2 fp, float zC, float3 nCRaw) {
+    if (zC <= 0.01 || zC > 10000.0) {
+        return 1.0;
+    }
+
+    float sharp = g_depthSharpness * rcp(max(zC, 0.5));
+    int2 base = fp >> 1;
+    int2 odd  = fp & 1;
+    int2 maxH = int2(g_aoResInt) - 1;
+    int2 maxF = int2(g_fullResInt) - 1;
+
+    static const int2 kOff[4] = { int2(0, 0), int2(1, 0), int2(0, 1), int2(1, 1) };
+    float wx0 = (odd.x == 0) ? 0.85 : 0.50;
+    float wx1 = 1.0 - wx0;
+    float wy0 = (odd.y == 0) ? 0.85 : 0.50;
+    float wy1 = 1.0 - wy0;
+    float bw[4] = { wx0 * wy0, wx1 * wy0, wx0 * wy1, wx1 * wy1 };
+
+    float aoSum = 0.0;
+    float wSum  = 0.0;
+    [unroll]
+    for (int i = 0; i < 4; ++i) {
+        int2 hc = clamp(base + kOff[i], int2(0, 0), maxH);
+        int2 fc = clamp(hc * 2, int2(0, 0), maxF);
+        float sAo = tAoDen.Load(int3(hc, 0));
+        float sZ  = LinearizeHwDepth(g_depthTexture.Load(int3(fc, 0)).x);
+        float3 sN = g_gbufferTexture0.Load(int3(fc, 0)).xyz * 2.0 - 1.0;
+        float dz = abs(sZ - zC) * sharp;
+        float wN = saturate(dot(nCRaw, sN));
+        wN *= wN; wN *= wN;
+        float w = bw[i] * exp2(-dz * dz * 16.0) * wN + 1e-5;
+        aoSum += sAo * w;
+        wSum  += w;
+    }
+    return saturate(aoSum * rcp(wSum));
+}
+
+float4 PS_OutdoorLightVbao(float4 pos : SV_Position) : SV_Target0 {
+    int2 fp = int2(pos.xy);
+    float2 screenUv = pos.xy * g_invScreenSize;
+
+    float4 gb0 = g_gbufferTexture0.Load(int3(fp, 0));
+    float4 gb1 = g_gbufferTexture1.Load(int3(fp, 0));
+    float4 gb2 = g_gbufferTexture2.Load(int3(fp, 0));
+    float3 gb3 = g_gbufferTexture3.Load(int3(fp, 0)).xyz;
+    float rawDepth = g_depthTexture.Load(int3(fp, 0)).x;
+
+    int matId = (int)round(gb2.w * 255.0);
+    float4 gb1Sq = gb1 * gb1;
+
+    float3 specColor = gb1Sq.www;
+#if OUTDOOR_HAS_DYN_ENV
+    if (matId == 3) {
+        float y16 = (gb1.w * 65280.0 + gb2.y * 255.0) * (1.0 / 65535.0);
+        float cb = gb2.x;
+        float cr = gb2.z;
+        float3 ycbcrRgb = saturate(float3(
+            y16 + 1.574806 * cr - 0.787403,
+            y16 - 0.187323 * cb - 0.468126 * cr + 0.327724,
+            y16 + 1.855599 * cb - 0.927799));
+        specColor = ycbcrRgb * ycbcrRgb;
+    }
+#endif
+
+    float smooth = (specColor.x > 0.0) ? gb0.w : 0.0;
+
+    float3 nRaw = gb0.xyz * 2.0 - 1.0;
+    float3 N = normalize(nRaw);
+
+    float2 ndcXY = (screenUv * 2.0 - 1.0) * float2(1.0, -1.0);
+    float4 clipPos = float4(ndcXY, rawDepth, 1.0);
+    float4 worldH = float4(
+        dot(clipPos, g_invVP0),
+        dot(clipPos, g_invVP1),
+        dot(clipPos, g_invVP2),
+        dot(clipPos, g_invVP3));
+    float3 worldRel = worldH.xyz * rcp(worldH.w);
+    float3 V = normalize(-worldRel);
+    float3 R = reflect(-V, N);
+
+    // Inline 4-tap joint-bilateral VBAO upsample + physical indirect-only modulation
+    float zC = LinearizeHwDepth(rawDepth);
+    float rawVis = ComputeUpsampledVbao(fp, zC, nRaw);
+    float aoPow = pow(max(rawVis, 1e-5), g_powerExponent);
+    float3 aoDiff = aoPow.xxx;
+    if (g_multiBounceStrength > 0.0) {
+        float3 mb = MultiBounceAO(rawVis, gb1Sq.rgb);
+        aoDiff = pow(max(lerp(rawVis.xxx, mb, g_multiBounceStrength), 1e-5), g_powerExponent);
+    }
+
+    // Lagarde & de Rousiers (SIGGRAPH 2014 Frostbite PBR) Specular Occlusion
+    float NdotV = saturate(dot(N, V));
+    float roughness = saturate(1.0 - smooth);
+    float specAO = saturate(pow(max(NdotV + aoPow, 1e-4), exp2(-16.0 * roughness - 1.0)) - 1.0 + aoPow);
+
+#if OUTDOOR_HAS_KEY
+    float sunShadow = g_shadowAccumTexture.Load(int3(fp, 0)).x;
+    float worldY = worldRel.y + g_cameraPos.y;
+    float2 cloudUv = (worldY * g_lightDir.xz * g_cloudOffsetAndScale.w + worldRel.xz)
+                     * g_cloudOffsetAndScale.z + g_cloudOffsetAndScale.xy;
+    float cloudBase = saturate(g_cloudShadowTexture.SampleLevel(g_cloudShadowSampler, cloudUv, 0.0).x
+                               + g_cloudCoverageExponentAndFade.x);
+    float cloud = (cloudBase > 0.0) ? exp2(log2(cloudBase) * g_cloudCoverageExponentAndFade.y) : 0.0;
+    float cloudFade = saturate(length(worldRel) * g_cloudCoverageExponentAndFade.z + g_cloudCoverageExponentAndFade.w);
+    cloudFade *= cloudFade;
+    sunShadow *= lerp(cloud, 1.0, cloudFade);
+
+    float NdotL = dot(N, g_lightDir);
+    float3 directDiff = saturate(NdotL) * g_keyColor.rgb * sunShadow;
+
+    float specPower = exp2(smooth * 11.0) * 1.443 + 1.443;
+    float3 H = normalize(V + g_lightDir);
+    float NdotH = saturate(dot(H, N));
+    float specLobe = exp2(NdotH * specPower - specPower) * (specPower * 0.086625 + 0.875);
+    float3 directSpec = specLobe * directDiff * g_keyColor.w;
+#endif
+
+    float3 envTerm = float3(0.0, 0.0, 0.0);
+    float outAlpha = 1.0;
+
+#if OUTDOOR_HAS_DYN_ENV
+    if (matId == 3) {
+        float maxMip = float(int(g_envmapsMipmapCount.z) - 1);
+        float lod = min(maxMip, max(trunc(g_envmapsMipmapCount.z) - smooth * 15.0 + 5.0, 0.0));
+        float3 dynEnv = g_dynamicEnvmap.SampleLevel(g_dynamicEnvmapSampler, R, lod).rgb;
+        envTerm = dynEnv * specAO;
+        outAlpha = 0.0;
+    } else
+#endif
+    {
+        float absSky = abs(gb2.x);
+        float skyVis = (absSky > 1e-6) ? exp2(log2(absSky) * g_envmapParams.z)
+                                       : ((g_envmapParams.z == 0.0) ? 1.0 : 0.0);
+        float skyAtten = skyVis;
+#if OUTDOOR_HAS_KEY
+        skyAtten *= lerp(g_envmapParams.w, 1.0, sunShadow);
+#endif
+        float2 maxMips = float2(int2(g_envmapsMipmapCount.xy) - 1);
+        float2 lods = min(maxMips, max(trunc(g_envmapsMipmapCount.xy) - smooth * 15.0 + 5.0, 0.0));
+        float customEnv = g_customEnvmap.SampleLevel(g_customSampler, R, lods.y).x;
+        float3 skyEnv = g_skyEnvmap.SampleLevel(g_skyEnvmapSampler, R, lods.x).rgb;
+        float3 skyContrib = skyEnv * skyAtten * g_skyEnvmap8BitTexInvScale;
+        float3 customContrib = customEnv * (gb3 + g_envmapParams.y) * (1.0 - skyVis);
+        envTerm = (skyContrib + customContrib) * specAO;
+        outAlpha = 1.0;
+    }
+
+#if OUTDOOR_HAS_KEY
+    if (matId == 2) {
+        float wrap = saturate(((NdotL * 1.149890 - 2.145640) * NdotL + 0.841609) * NdotL + 0.154141);
+        directDiff += wrap * g_subParams.rgb * sunShadow;
+    }
+    if (matId >= 5 && (g_flags & 1u) != 0u) {
+        float2 thick = 1.0 - float2(saturate(gb2.y), saturate(gb2.w - 0.019608));
+        float3 bentL = N * g_keyTranslucencyParams.w + g_lightDir;
+        float backDot = saturate(dot(V, -bentL));
+        float2 atten = exp2(thick * g_keyTranslucencyParams.y * -1.442695);
+        float transTerm = (backDot * g_keyTranslucencyParams.z + g_keyTranslucencyParams.x) * (atten.x + atten.y);
+        directDiff += transTerm * g_keyColor.rgb;
+    }
+#endif
+
+    // Direct sunlight + sun specular are untouched by AO; indirect envmaps use specAO;
+    // indirect GI (GB3) uses Jimenez multi-bounce aoDiff, preserving bright emissives.
+    float3 specTotal = envTerm;
+#if OUTDOOR_HAS_KEY
+    specTotal += directSpec;
+#endif
+    float3 outRgb = specTotal * specColor;
+#if OUTDOOR_HAS_KEY
+    outRgb += gb1Sq.rgb * directDiff;
+#endif
+
+    float giFactor = (matId != 0) ? 1.0 : gb2.y;
+    float3 giAlbedo = lerp(gb1Sq.rgb, float3(1.0, 1.0, 1.0), giFactor);
+    float gb3Luma = dot(gb3, float3(0.2126, 0.7152, 0.0722));
+    float emissiveProtect = (matId == 0 && gb2.y > 0.5) ? smoothstep(1.2, 4.0, gb3Luma) : 0.0;
+    float3 giAo = lerp(aoDiff, float3(1.0, 1.0, 1.0), emissiveProtect);
+    outRgb += gb3 * giAlbedo * giAo;
+
+    return float4(outRgb, outAlpha);
+}
+)HLSL";
+
 // ============================================================================
 // State & Hook Storage (Zero thread_local, Trivially Destructible Statics)
 // ============================================================================
@@ -776,14 +1211,17 @@ float4 PS_VbaoUpsample(float4 pos : SV_Position) : SV_Target0 {
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 
+ru::NoDestruct<SafetyHookMid>    g_drawViewDeferredMidHook{};
+ru::NoDestruct<SafetyHookMid>    g_drawOutdoorLightMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_drawViewHbaoMidHook{};
 ru::NoDestruct<SafetyHookInline> g_drawHbaoHook{};
 
 std::atomic<bool>     g_installed{false};
 std::atomic<bool>     g_shuttingDown{false};
 std::atomic<bool>     g_vbaoEnabled{false};
+std::atomic<bool>     g_flushStateVerified{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
-std::atomic<int>      g_lastLoggedState{-1}; // -1=unlogged, 0=stock, 1=vbao
+std::atomic<int>      g_lastLoggedState{-1}; // -1=unlogged, 0=stock, 1=pass16 vbao, 2=fused pass13 vbao
 
 ru::seh::FaultSite g_vbaoSehFault{"Vbao::MemoryAccess"};
 
@@ -795,8 +1233,33 @@ struct CapturedViewGBuffer {
     const void* gb2Tex = nullptr;
 };
 
+struct CapturedDeferredView {
+    bool        valid           = false;
+    bool        dynamicAOEnable = false;
+    int32_t     dynamicAOMethod = 0;
+    uint32_t    viewIndex       = 0;
+    uint32_t    viewMode        = 0;
+    const void* hwDepthTex      = nullptr;
+    const void* gb0Tex          = nullptr;
+    const void* gb1Tex          = nullptr;
+    const void* gb2Tex          = nullptr;
+    float       viewMat[16]{};
+    float       fovY            = 1.0f;
+    float       depthLinParams[2]{};
+    float       hbaoRadius      = 1.0f;
+    float       hbaoContrast    = 1.4f;
+    float       hbaoPowerExp    = 1.0f;
+};
+
+struct FusedViewState {
+    bool     valid     = false;
+    uint32_t viewIndex = 0;
+};
+
 SRWLOCK g_captureLock = SRWLOCK_INIT;
-CapturedViewGBuffer g_capturedView{};
+CapturedViewGBuffer  g_capturedView{};
+CapturedDeferredView g_capturedDeferred{};
+FusedViewState       g_fusedView{};
 
 struct VbaoD3DResources {
     ID3D11Device*             device       = nullptr;
@@ -805,6 +1268,7 @@ struct VbaoD3DResources {
     ID3D11ComputeShader*      csMain       = nullptr;
     ID3D11ComputeShader*      csDenoise    = nullptr;
     ID3D11PixelShader*        psUpsample   = nullptr;
+    ID3D11PixelShader*        psOutdoorFused[kOutdoorVariantCount]{};
     ID3D11Buffer*             cbPrefilter  = nullptr;
     ID3D11Buffer*             cbVbao       = nullptr;
     ID3D11SamplerState*       pointClamp   = nullptr;
@@ -876,6 +1340,9 @@ void ReleaseAllD3DResourcesLocked() noexcept {
     SafeRelease(g_d3d.pointClamp);
     SafeRelease(g_d3d.cbVbao);
     SafeRelease(g_d3d.cbPrefilter);
+    for (uint32_t v = 0; v < kOutdoorVariantCount; ++v) {
+        SafeRelease(g_d3d.psOutdoorFused[v]);
+    }
     SafeRelease(g_d3d.psUpsample);
     SafeRelease(g_d3d.csDenoise);
     SafeRelease(g_d3d.csMain);
@@ -914,14 +1381,15 @@ bool CompileShaderLocked(
     size_t srcLen,
     const char* entry,
     const char* target,
-    ID3DBlob** outBlob) noexcept {
+    ID3DBlob** outBlob,
+    const D3D_SHADER_MACRO* defines = nullptr) noexcept {
     if (!EnsureD3DCompilerLoadedLocked()) {
         return false;
     }
     ID3DBlob* errBlob = nullptr;
     constexpr UINT kFlags = (1U << 15); // D3DCOMPILE_OPTIMIZATION_LEVEL3
     const HRESULT hr = g_fnD3DCompile(
-        src, srcLen, entry, nullptr, nullptr, entry, target, kFlags, 0, outBlob, &errBlob);
+        src, srcLen, entry, defines, nullptr, entry, target, kFlags, 0, outBlob, &errBlob);
     if (FAILED(hr) || *outBlob == nullptr) {
         const char* msg = (errBlob && errBlob->GetBufferPointer())
                               ? static_cast<const char*>(errBlob->GetBufferPointer())
@@ -937,7 +1405,7 @@ bool CompileShaderLocked(
 }
 
 bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
-    if (g_d3d.device == dev && g_d3d.psUpsample != nullptr) {
+    if (g_d3d.device == dev && g_d3d.psUpsample != nullptr && g_d3d.psOutdoorFused[3] != nullptr) {
         return true;
     }
     if (g_d3d.device != nullptr && g_d3d.device != dev) {
@@ -953,13 +1421,29 @@ bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
     ID3DBlob* mainBlob = nullptr;
     ID3DBlob* denBlob  = nullptr;
     ID3DBlob* upsBlob  = nullptr;
+    ID3DBlob* outBlobs[kOutdoorVariantCount]{};
 
-    const bool compiled =
+    bool compiled =
         CompileShaderLocked(kVbaoVsHlsl, sizeof(kVbaoVsHlsl) - 1, "VS_VbaoFullscreen", "vs_5_0", &vsBlob) &&
         CompileShaderLocked(kVbaoPrefilterCsHlsl, sizeof(kVbaoPrefilterCsHlsl) - 1, "CS_VbaoPrefilterDepth", "cs_5_0", &prefBlob) &&
         CompileShaderLocked(kVbaoMainCsHlsl, sizeof(kVbaoMainCsHlsl) - 1, "CS_VbaoMain", "cs_5_0", &mainBlob) &&
         CompileShaderLocked(kVbaoDenoiseCsHlsl, sizeof(kVbaoDenoiseCsHlsl) - 1, "CS_VbaoDenoise", "cs_5_0", &denBlob) &&
         CompileShaderLocked(kVbaoUpsamplePsHlsl, sizeof(kVbaoUpsamplePsHlsl) - 1, "PS_VbaoUpsample", "ps_5_0", &upsBlob);
+
+    for (uint32_t v = 0; compiled && v < kOutdoorVariantCount; ++v) {
+        const D3D_SHADER_MACRO macros[3] = {
+            {"OUTDOOR_HAS_KEY",     ((v & 1U) != 0U) ? "1" : "0"},
+            {"OUTDOOR_HAS_DYN_ENV", ((v & 2U) != 0U) ? "1" : "0"},
+            {nullptr, nullptr},
+        };
+        compiled = CompileShaderLocked(
+            kVbaoOutdoorFusedPsHlsl,
+            sizeof(kVbaoOutdoorFusedPsHlsl) - 1,
+            "PS_OutdoorLightVbao",
+            "ps_5_0",
+            &outBlobs[v],
+            macros);
+    }
 
     if (!compiled) {
         SafeRelease(vsBlob);
@@ -967,6 +1451,9 @@ bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
         SafeRelease(mainBlob);
         SafeRelease(denBlob);
         SafeRelease(upsBlob);
+        for (auto*& b : outBlobs) {
+            SafeRelease(b);
+        }
         g_compileFailed = true;
         return false;
     }
@@ -977,12 +1464,19 @@ bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
     ok = ok && SUCCEEDED(dev->CreateComputeShader(mainBlob->GetBufferPointer(), mainBlob->GetBufferSize(), nullptr, &g_d3d.csMain));
     ok = ok && SUCCEEDED(dev->CreateComputeShader(denBlob->GetBufferPointer(), denBlob->GetBufferSize(), nullptr, &g_d3d.csDenoise));
     ok = ok && SUCCEEDED(dev->CreatePixelShader(upsBlob->GetBufferPointer(), upsBlob->GetBufferSize(), nullptr, &g_d3d.psUpsample));
+    for (uint32_t v = 0; ok && v < kOutdoorVariantCount; ++v) {
+        ok = ok && SUCCEEDED(dev->CreatePixelShader(
+            outBlobs[v]->GetBufferPointer(), outBlobs[v]->GetBufferSize(), nullptr, &g_d3d.psOutdoorFused[v]));
+    }
 
     SafeRelease(vsBlob);
     SafeRelease(prefBlob);
     SafeRelease(mainBlob);
     SafeRelease(denBlob);
     SafeRelease(upsBlob);
+    for (auto*& b : outBlobs) {
+        SafeRelease(b);
+    }
 
     if (ok) {
         D3D11_BUFFER_DESC cbDesc{};
@@ -1297,16 +1791,150 @@ bool IsPlausibleUserPtr(uintptr_t p) noexcept {
     return (p >= 0x10000ULL && p < 0x00007FFFFFFFFFFFULL);
 }
 
-ID3D11ShaderResourceView* ReadTextureSrvSeh(const void* dx11Tex) noexcept {
+ID3D11ShaderResourceView* ReadTextureSrvAtOffsetSeh(const void* dx11Tex, uintptr_t offset) noexcept {
     const auto addr = reinterpret_cast<uintptr_t>(dx11Tex);
     if (!IsPlausibleUserPtr(addr)) {
         return nullptr;
     }
     __try {
-        auto* srv = *reinterpret_cast<ID3D11ShaderResourceView* const*>(addr + kOffDx11TextureSrv);
+        auto* srv = *reinterpret_cast<ID3D11ShaderResourceView* const*>(addr + offset);
         return IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(srv)) ? srv : nullptr;
     } __except (ru::seh::RecordFaultFilter(g_vbaoSehFault, GetExceptionCode())) {
         return nullptr;
+    }
+}
+
+ID3D11ShaderResourceView* ReadTextureSrvSeh(const void* dx11Tex) noexcept {
+    return ReadTextureSrvAtOffsetSeh(dx11Tex, kOffDx11TextureSrv);
+}
+
+bool MatchesDx11TextureSrvSeh(ID3D11ShaderResourceView* boundSrv, const void* dx11Tex) noexcept {
+    if (!boundSrv || !dx11Tex) {
+        return false;
+    }
+    auto* primary = ReadTextureSrvAtOffsetSeh(dx11Tex, kOffDx11TextureSrv);
+    if (boundSrv == primary) {
+        return true;
+    }
+    auto* linear = ReadTextureSrvAtOffsetSeh(dx11Tex, kOffDx11TextureLinSrv);
+    return (linear != nullptr && boundSrv == linear);
+}
+
+bool CaptureDeferredViewSeh(
+    uintptr_t viewAddr,
+    uintptr_t deferredParamsAddr,
+    CapturedDeferredView& out) noexcept {
+    out = {};
+    if (!IsPlausibleUserPtr(viewAddr) || !IsPlausibleUserPtr(deferredParamsAddr)) {
+        return false;
+    }
+    __try {
+        const uint32_t dirtyFlags = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewDirtyFlags);
+        if ((dirtyFlags & 1U) != 0U) {
+            return false;
+        }
+
+        const float nearPlane = *reinterpret_cast<const float*>(viewAddr + kOffViewNearPlane);
+        const float farPlane  = *reinterpret_cast<const float*>(viewAddr + kOffViewFarPlane);
+        if (!std::isfinite(nearPlane) || !std::isfinite(farPlane) || nearPlane <= 0.001f || farPlane <= nearPlane) {
+            return false;
+        }
+
+        const auto hwDepthTex = *reinterpret_cast<const void* const*>(deferredParamsAddr + kOffDefParamsHwDepthTex);
+        const auto gb0Tex     = *reinterpret_cast<const void* const*>(deferredParamsAddr + kOffDefParamsGB0Tex);
+        const auto gb1Tex     = *reinterpret_cast<const void* const*>(deferredParamsAddr + kOffDefParamsGB1Tex);
+        const auto gb2Tex     = *reinterpret_cast<const void* const*>(deferredParamsAddr + kOffDefParamsGB2Tex);
+        if (!IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(hwDepthTex)) ||
+            !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(gb0Tex)) ||
+            !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(gb1Tex)) ||
+            !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(gb2Tex))) {
+            return false;
+        }
+
+        out.viewIndex       = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewIndex);
+        out.viewMode        = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewMode);
+        out.dynamicAOEnable = (*reinterpret_cast<const uint8_t*>(viewAddr + kOffViewDynamicAOEnable) != 0U);
+        out.dynamicAOMethod = *reinterpret_cast<const int32_t*>(viewAddr + kOffViewDynamicAOMethod);
+        out.hwDepthTex      = hwDepthTex;
+        out.gb0Tex          = gb0Tex;
+        out.gb1Tex          = gb1Tex;
+        out.gb2Tex          = gb2Tex;
+        std::memcpy(out.viewMat, reinterpret_cast<const void*>(viewAddr + kOffViewMatrix), sizeof(out.viewMat));
+        out.fovY            = *reinterpret_cast<const float*>(viewAddr + kOffViewFovY);
+        out.depthLinParams[0] = (1.0f / farPlane) - (1.0f / nearPlane);
+        out.depthLinParams[1] = (1.0f / nearPlane);
+
+        out.hbaoRadius   = 1.0f;
+        out.hbaoContrast = 1.4f;
+        out.hbaoPowerExp = 1.0f;
+        const auto visContainer = *reinterpret_cast<const uintptr_t*>(viewAddr + kOffViewVisEnvContainer);
+        if (IsPlausibleUserPtr(visContainer)) {
+            const auto visState = *reinterpret_cast<const uintptr_t*>(visContainer + kOffVisEnvContainerState);
+            if (IsPlausibleUserPtr(visState)) {
+                out.hbaoRadius   = *reinterpret_cast<const float*>(visState + kOffVisEnvHbaoRadius);
+                out.hbaoContrast = *reinterpret_cast<const float*>(visState + kOffVisEnvHbaoContrast);
+                out.hbaoPowerExp = *reinterpret_cast<const float*>(visState + kOffVisEnvHbaoPowerExp);
+            }
+        }
+
+        out.valid = true;
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_vbaoSehFault, GetExceptionCode())) {
+        out = {};
+        return false;
+    }
+}
+
+bool ReadHbaoMultiplyBlendSeh(const void* hbaoDrawParams, bool& outMultiplyBlend) noexcept {
+    outMultiplyBlend = true;
+    const auto paramsAddr = reinterpret_cast<uintptr_t>(hbaoDrawParams);
+    if (!IsPlausibleUserPtr(paramsAddr)) {
+        return false;
+    }
+    __try {
+        outMultiplyBlend = (*reinterpret_cast<const uint8_t*>(paramsAddr + kOffHbaoMultiplyBlend) != 0U);
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_vbaoSehFault, GetExceptionCode())) {
+        outMultiplyBlend = true;
+        return false;
+    }
+}
+
+struct OutdoorDrawContext {
+    void*                renderCtx       = nullptr;
+    void*                drawParams      = nullptr;
+    ID3D11DeviceContext* d3dCtx          = nullptr;
+    FnDrawImmediate      fnDrawImmediate = nullptr;
+    uint32_t             perm            = 0U;
+};
+
+bool ReadOutdoorDrawContextSeh(
+    uintptr_t renderCtxAddr,
+    uintptr_t drawParamsAddr,
+    OutdoorDrawContext& out) noexcept {
+    out = {};
+    if (!IsPlausibleUserPtr(renderCtxAddr) || !IsPlausibleUserPtr(drawParamsAddr)) {
+        return false;
+    }
+    __try {
+        auto* d3dCtx = *reinterpret_cast<ID3D11DeviceContext* const*>(renderCtxAddr + kOffDx11CtxD3dContext);
+        const auto vtbl = *reinterpret_cast<const uintptr_t*>(renderCtxAddr);
+        if (!IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(d3dCtx)) || !IsPlausibleUserPtr(vtbl)) {
+            return false;
+        }
+        const auto fnDraw = *reinterpret_cast<const FnDrawImmediate*>(vtbl + kOffDx11CtxVtblDrawImm);
+        if (!IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(fnDraw))) {
+            return false;
+        }
+        out.renderCtx       = reinterpret_cast<void*>(renderCtxAddr);
+        out.drawParams      = reinterpret_cast<void*>(drawParamsAddr);
+        out.d3dCtx          = d3dCtx;
+        out.fnDrawImmediate = fnDraw;
+        out.perm            = *reinterpret_cast<const uint32_t*>(drawParamsAddr - 0x80ULL);
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_vbaoSehFault, GetExceptionCode())) {
+        out = {};
+        return false;
     }
 }
 
@@ -1398,37 +2026,36 @@ float SanitizeFinite(float v, float fallback) noexcept {
     return std::isfinite(v) ? v : fallback;
 }
 
-bool RenderVbao(const VbaoDrawInputs& in) noexcept {
-    // Query exact view dimensions from Frostbite's full-res linear depth texture.
-    ID3D11Resource* depthRes = nullptr;
-    in.depthSrv->GetResource(&depthRes);
-    if (!depthRes) {
+bool QuerySrvDimensions(ID3D11ShaderResourceView* srv, uint32_t& outW, uint32_t& outH) noexcept {
+    outW = 0U;
+    outH = 0U;
+    if (!srv) {
         return false;
     }
-    ID3D11Texture2D* depthTex2d = nullptr;
-    const HRESULT qiHr = depthRes->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&depthTex2d));
-    depthRes->Release();
-    if (FAILED(qiHr) || !depthTex2d) {
+    ID3D11Resource* res = nullptr;
+    srv->GetResource(&res);
+    if (!res) {
         return false;
     }
-    D3D11_TEXTURE2D_DESC depthDesc{};
-    depthTex2d->GetDesc(&depthDesc);
-    depthTex2d->Release();
+    ID3D11Texture2D* tex2d = nullptr;
+    const HRESULT hr = res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex2d));
+    res->Release();
+    if (FAILED(hr) || !tex2d) {
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC desc{};
+    tex2d->GetDesc(&desc);
+    tex2d->Release();
+    if (desc.Width < 16U || desc.Height < 16U) {
+        return false;
+    }
+    outW = desc.Width;
+    outH = desc.Height;
+    return true;
+}
 
-    const uint32_t w = depthDesc.Width;
-    const uint32_t h = depthDesc.Height;
-    if (w < 16U || h < 16U) {
-        return false;
-    }
-
-    ID3D11Device* dev = nullptr;
-    in.d3dCtx->GetDevice(&dev);
-    if (!dev) {
-        return false;
-    }
-
-    // Hold D3D lock briefly to ensure/snapshot COM pointers (AddRef'd snapshot avoids holding SRWLOCK across draws).
-    VbaoD3DResources snap{};
+bool AcquireVbaoSnapshot(ID3D11Device* dev, uint32_t w, uint32_t h, VbaoD3DResources& snap) noexcept {
+    snap = {};
     bool ready = false;
     AcquireSRWLockExclusive(&g_d3dLock);
     if (EnsureStaticResourcesLocked(dev) && EnsureResolutionTargetsLocked(dev, w, h)) {
@@ -1438,6 +2065,9 @@ bool RenderVbao(const VbaoDrawInputs& in) noexcept {
         snap.csMain->AddRef();
         snap.csDenoise->AddRef();
         snap.psUpsample->AddRef();
+        for (uint32_t v = 0; v < kOutdoorVariantCount; ++v) {
+            snap.psOutdoorFused[v]->AddRef();
+        }
         snap.cbPrefilter->AddRef();
         snap.cbVbao->AddRef();
         snap.pointClamp->AddRef();
@@ -1457,56 +2087,72 @@ bool RenderVbao(const VbaoDrawInputs& in) noexcept {
         ready = true;
     }
     ReleaseSRWLockExclusive(&g_d3dLock);
-    dev->Release();
+    return ready;
+}
 
-    if (!ready) {
-        return false;
-    }
-
-    struct SnapshotReleaseGuard {
-        VbaoD3DResources& s;
-        ~SnapshotReleaseGuard() noexcept {
-            SafeRelease(s.aoDenUav);
-            SafeRelease(s.aoDenSrv);
-            SafeRelease(s.aoRawUav);
-            SafeRelease(s.aoRawSrv);
-            for (uint32_t m = 0; m < kDepthPyramidMips; ++m) {
-                SafeRelease(s.depthPyrUav[m]);
-            }
-            SafeRelease(s.depthPyrSrv);
-            SafeRelease(s.blackSrv);
-            SafeRelease(s.bsOpaque);
-            SafeRelease(s.bsMultiply);
-            SafeRelease(s.ds);
-            SafeRelease(s.rs);
-            SafeRelease(s.pointClamp);
-            SafeRelease(s.cbVbao);
-            SafeRelease(s.cbPrefilter);
-            SafeRelease(s.psUpsample);
-            SafeRelease(s.csDenoise);
-            SafeRelease(s.csMain);
-            SafeRelease(s.csPrefilter);
-            SafeRelease(s.vs);
+struct VbaoSnapshotGuard {
+    VbaoD3DResources& s;
+    ~VbaoSnapshotGuard() noexcept {
+        SafeRelease(s.aoDenUav);
+        SafeRelease(s.aoDenSrv);
+        SafeRelease(s.aoRawUav);
+        SafeRelease(s.aoRawSrv);
+        for (uint32_t m = 0; m < kDepthPyramidMips; ++m) {
+            SafeRelease(s.depthPyrUav[m]);
         }
-    } snapGuard{snap};
+        SafeRelease(s.depthPyrSrv);
+        SafeRelease(s.blackSrv);
+        SafeRelease(s.bsOpaque);
+        SafeRelease(s.bsMultiply);
+        SafeRelease(s.ds);
+        SafeRelease(s.rs);
+        SafeRelease(s.pointClamp);
+        SafeRelease(s.cbVbao);
+        SafeRelease(s.cbPrefilter);
+        for (uint32_t v = 0; v < kOutdoorVariantCount; ++v) {
+            SafeRelease(s.psOutdoorFused[v]);
+        }
+        SafeRelease(s.psUpsample);
+        SafeRelease(s.csDenoise);
+        SafeRelease(s.csMain);
+        SafeRelease(s.csPrefilter);
+        SafeRelease(s.vs);
+    }
+};
 
-    // Build constant buffers
-    const float fovY = std::clamp(SanitizeFinite(in.fovY, 1.0f), 0.05f, 3.0f);
+bool BuildVbaoConstantBuffers(
+    uint32_t w,
+    uint32_t h,
+    uint32_t aoW,
+    uint32_t aoH,
+    const float viewMat[16],
+    float rawFovY,
+    float rawRadiusIn,
+    float rawContrastIn,
+    float rawPowerIn,
+    bool hasGb1,
+    const float depthLinParams[2],
+    uint32_t flags,
+    PrefilterCB& prefCb,
+    VbaoCB& vbaoCb) noexcept {
+    const float fovY = std::clamp(SanitizeFinite(rawFovY, 1.0f), 0.05f, 3.0f);
     const float focalLenY = 1.0f / std::tan(fovY * 0.5f);
     const float focalLenX = focalLenY * (static_cast<float>(h) / static_cast<float>(w));
     if (!std::isfinite(focalLenX) || !std::isfinite(focalLenY) || focalLenX <= 1e-4f || focalLenY <= 1e-4f) {
         return false;
     }
 
-    const float rawRadius   = SanitizeFinite(in.hbaoRadius, 1.0f);
-    const float rawContrast = SanitizeFinite(in.hbaoContrast, 1.4f);
-    const float rawPower    = SanitizeFinite(in.hbaoPowerExp, 1.0f);
+    const float rawRadius   = SanitizeFinite(rawRadiusIn, 1.0f);
+    const float rawContrast = SanitizeFinite(rawContrastIn, 1.4f);
+    const float rawPower    = SanitizeFinite(rawPowerIn, 1.0f);
 
-    PrefilterCB prefCb{};
-    prefCb.fullRes[0] = w;
-    prefCb.fullRes[1] = h;
+    prefCb = {};
+    prefCb.fullRes[0]        = w;
+    prefCb.fullRes[1]        = h;
+    prefCb.depthLinParams[0] = depthLinParams[0];
+    prefCb.depthLinParams[1] = depthLinParams[1];
 
-    VbaoCB vbaoCb{};
+    vbaoCb = {};
     vbaoCb.focalLen[0]        = focalLenX;
     vbaoCb.focalLen[1]        = focalLenY;
     vbaoCb.invFocalLen[0]     = 1.0f / focalLenX;
@@ -1515,15 +2161,15 @@ bool RenderVbao(const VbaoDrawInputs& in) noexcept {
     vbaoCb.resolution[1]      = static_cast<float>(h);
     vbaoCb.invResolution[0]   = 1.0f / static_cast<float>(w);
     vbaoCb.invResolution[1]   = 1.0f / static_cast<float>(h);
-    vbaoCb.aoResolution[0]    = static_cast<float>(snap.aoWidth);
-    vbaoCb.aoResolution[1]    = static_cast<float>(snap.aoHeight);
-    vbaoCb.invAoResolution[0] = 1.0f / static_cast<float>(snap.aoWidth);
-    vbaoCb.invAoResolution[1] = 1.0f / static_cast<float>(snap.aoHeight);
+    vbaoCb.aoResolution[0]    = static_cast<float>(aoW);
+    vbaoCb.aoResolution[1]    = static_cast<float>(aoH);
+    vbaoCb.invAoResolution[0] = 1.0f / static_cast<float>(aoW);
+    vbaoCb.invAoResolution[1] = 1.0f / static_cast<float>(aoH);
 
-    // Frostbite's HbaoDrawParams::viewMatrix transforms world vectors via col-dot (row-vector mul(N, M)).
-    vbaoCb.viewAxisX[0] = in.viewMat[0]; vbaoCb.viewAxisX[1] = in.viewMat[4]; vbaoCb.viewAxisX[2] = in.viewMat[8];  vbaoCb.viewAxisX[3] = 0.0f;
-    vbaoCb.viewAxisY[0] = in.viewMat[1]; vbaoCb.viewAxisY[1] = in.viewMat[5]; vbaoCb.viewAxisY[2] = in.viewMat[9];  vbaoCb.viewAxisY[3] = 0.0f;
-    vbaoCb.viewAxisZ[0] = in.viewMat[2]; vbaoCb.viewAxisZ[1] = in.viewMat[6]; vbaoCb.viewAxisZ[2] = in.viewMat[10]; vbaoCb.viewAxisZ[3] = 0.0f;
+    // Frostbite's RenderView::viewMatrix / HbaoDrawParams::viewMatrix transforms world vectors via col-dot (row-vector mul(N, M)).
+    vbaoCb.viewAxisX[0] = viewMat[0]; vbaoCb.viewAxisX[1] = viewMat[4]; vbaoCb.viewAxisX[2] = viewMat[8];  vbaoCb.viewAxisX[3] = 0.0f;
+    vbaoCb.viewAxisY[0] = viewMat[1]; vbaoCb.viewAxisY[1] = viewMat[5]; vbaoCb.viewAxisY[2] = viewMat[9];  vbaoCb.viewAxisY[3] = 0.0f;
+    vbaoCb.viewAxisZ[0] = viewMat[2]; vbaoCb.viewAxisZ[1] = viewMat[6]; vbaoCb.viewAxisZ[2] = viewMat[10]; vbaoCb.viewAxisZ[3] = 0.0f;
 
     vbaoCb.effectRadius        = std::clamp(rawRadius, 0.75f, 2.5f);
     vbaoCb.maxScreenRadiusPx   = static_cast<float>(w) * 0.08f;
@@ -1537,14 +2183,360 @@ bool RenderVbao(const VbaoDrawInputs& in) noexcept {
     const float clampedPower   = std::clamp(rawPower, 0.85f, 1.6f);
     vbaoCb.powerExponent       = std::clamp(clampedPower * (0.45f + 0.55f * normContrast), 0.85f, 1.65f);
     vbaoCb.contrast            = normContrast;
-    vbaoCb.multiBounceStrength = (in.gb1Srv != nullptr) ? 0.85f : 0.0f;
+    vbaoCb.multiBounceStrength = hasGb1 ? 0.85f : 0.0f;
     vbaoCb.mipBias             = 0.5f;
     vbaoCb.depthSharpness      = 12.0f;
     vbaoCb.fullResInt[0]       = w;
     vbaoCb.fullResInt[1]       = h;
-    vbaoCb.aoResInt[0]         = snap.aoWidth;
-    vbaoCb.aoResInt[1]         = snap.aoHeight;
-    vbaoCb.flags               = 0U;
+    vbaoCb.aoResInt[0]         = aoW;
+    vbaoCb.aoResInt[1]         = aoH;
+    vbaoCb.flags               = flags;
+    vbaoCb.depthLinParams[0]   = depthLinParams[0];
+    vbaoCb.depthLinParams[1]   = depthLinParams[1];
+    return true;
+}
+
+void DispatchVbaoComputePasses(
+    ID3D11DeviceContext* d3dCtx,
+    const VbaoD3DResources& snap,
+    uint32_t w,
+    uint32_t h,
+    ID3D11ShaderResourceView* depthSrv,
+    ID3D11ShaderResourceView* gb0Srv,
+    ID3D11ShaderResourceView* gb2Srv) noexcept {
+    ID3D11ShaderResourceView*  const nullSrvs[4]{};
+    ID3D11UnorderedAccessView* const nullUavs[kDepthPyramidMips]{};
+    ID3D11Buffer*              const nullCb[1]   = {nullptr};
+    ID3D11SamplerState*        const nullSamp[1] = {nullptr};
+
+    // Pass 1 (CS): 1-Dispatch 5-Mip Depth Pyramid Prefilter
+    d3dCtx->CSSetShader(snap.csPrefilter, nullptr, 0);
+    d3dCtx->CSSetConstantBuffers(0, 1, &snap.cbPrefilter);
+    d3dCtx->CSSetShaderResources(0, 1, &depthSrv);
+    d3dCtx->CSSetUnorderedAccessViews(0, kDepthPyramidMips, snap.depthPyrUav, nullptr);
+    d3dCtx->Dispatch((w + 15U) / 16U, (h + 15U) / 16U, 1U);
+
+    // Pass 2 (CS): Pixel-Aligned Half-Res 4x6 Cosine-Weighted VBAO
+    d3dCtx->CSSetUnorderedAccessViews(0, kDepthPyramidMips, nullUavs, nullptr);
+    d3dCtx->CSSetShader(snap.csMain, nullptr, 0);
+    d3dCtx->CSSetConstantBuffers(0, 1, &snap.cbVbao);
+    d3dCtx->CSSetSamplers(0, 1, &snap.pointClamp);
+    ID3D11ShaderResourceView* mainSrvs[4] = {
+        depthSrv,
+        snap.depthPyrSrv,
+        gb0Srv,
+        gb2Srv ? gb2Srv : snap.blackSrv,
+    };
+    d3dCtx->CSSetShaderResources(0, 4, mainSrvs);
+    d3dCtx->CSSetUnorderedAccessViews(0, 1, &snap.aoRawUav, nullptr);
+    d3dCtx->Dispatch((snap.aoWidth + 7U) / 8U, (snap.aoHeight + 7U) / 8U, 1U);
+
+    // Pass 3 (CS): Single-Dispatch LDS 5x5 Chained Depth+Normal Bilateral Denoise
+    d3dCtx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+    d3dCtx->CSSetShader(snap.csDenoise, nullptr, 0);
+    ID3D11ShaderResourceView* denSrvs[4] = {
+        snap.aoRawSrv,
+        depthSrv,
+        gb0Srv,
+        nullptr,
+    };
+    d3dCtx->CSSetShaderResources(0, 4, denSrvs);
+    d3dCtx->CSSetUnorderedAccessViews(0, 1, &snap.aoDenUav, nullptr);
+    d3dCtx->Dispatch((snap.aoWidth + 15U) / 16U, (snap.aoHeight + 15U) / 16U, 1U);
+
+    // Cleanly unbind all CS state before single CS -> PS transition
+    d3dCtx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+    d3dCtx->CSSetShaderResources(0, 4, nullSrvs);
+    d3dCtx->CSSetConstantBuffers(0, 1, nullCb);
+    d3dCtx->CSSetSamplers(0, 1, nullSamp);
+    d3dCtx->CSSetShader(nullptr, nullptr, 0);
+}
+
+bool ExecuteFusedOutdoorDrawSeh(
+    const OutdoorDrawContext& oc,
+    const CapturedDeferredView& captured,
+    const VbaoD3DResources& snap,
+    uint32_t w,
+    uint32_t h,
+    uint32_t variant,
+    uint32_t depthSlot,
+    const PrefilterCB& prefCb,
+    const VbaoCB& vbaoCb,
+    bool& outDrawSubmitted) noexcept {
+    outDrawSubmitted = false;
+
+    ID3D11DeviceContext1*     d3dCtx1     = nullptr;
+    ID3D11Buffer*             psCb0       = nullptr;
+    ID3D11ShaderResourceView* psSrvs[10]{};
+    ID3D11ShaderResourceView* prevPsSrv10 = nullptr;
+    ID3D11Buffer*             prevPsCb4   = nullptr;
+    bool                      swappedCs   = false;
+    bool                      swappedSrv10 = false;
+    bool                      swappedCb4  = false;
+    bool                      swappedPs   = false;
+    bool                      ok          = false;
+
+    const auto renderCtxAddr  = reinterpret_cast<uintptr_t>(oc.renderCtx);
+    const auto drawParamsAddr = reinterpret_cast<uintptr_t>(oc.drawParams);
+
+    __try {
+        if (SUCCEEDED(oc.d3dCtx->QueryInterface(__uuidof(ID3D11DeviceContext1),
+                                                reinterpret_cast<void**>(&d3dCtx1))) &&
+            d3dCtx1 != nullptr) {
+            // Flush Frostbite's pending DeferredOutdoorLightTile CB0/SRVs/samplers/VS/OM/RS/DS/BS now.
+            // flushState clears dirty bits so drawImmediate below preserves our swapped PS + t10 + b4.
+            auto fnFlush = reinterpret_cast<FnFlushState>(kAddrFlushState);
+            fnFlush(oc.renderCtx);
+
+            UINT cb0FirstConst = 0U;
+            UINT cb0NumConsts  = 0U;
+            d3dCtx1->PSGetConstantBuffers1(0U, 1U, &psCb0, &cb0FirstConst, &cb0NumConsts);
+            oc.d3dCtx->PSGetShaderResources(0U, 10U, psSrvs);
+
+            // Self-verify cb0 layout (16 constants for CB0[15]/CB0[13]) and exact depth+GBuffer SRV slots.
+            const bool cb0Ok = (psCb0 != nullptr) &&
+                               (cb0NumConsts == 16U || (cb0FirstConst == 0U && cb0NumConsts == 0U));
+            const bool slotsOk =
+                (depthSlot + 3U < 10U) &&
+                MatchesDx11TextureSrvSeh(psSrvs[depthSlot],      captured.hwDepthTex) &&
+                MatchesDx11TextureSrvSeh(psSrvs[depthSlot + 1U], captured.gb0Tex) &&
+                MatchesDx11TextureSrvSeh(psSrvs[depthSlot + 2U], captured.gb1Tex) &&
+                MatchesDx11TextureSrvSeh(psSrvs[depthSlot + 3U], captured.gb2Tex);
+
+            if (cb0Ok && slotsOk) {
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                if (SUCCEEDED(oc.d3dCtx->Map(snap.cbPrefilter, 0U, D3D11_MAP_WRITE_DISCARD, 0U, &mapped)) &&
+                    mapped.pData != nullptr) {
+                    std::memcpy(mapped.pData, &prefCb, sizeof(prefCb));
+                    oc.d3dCtx->Unmap(snap.cbPrefilter, 0U);
+
+                    if (SUCCEEDED(oc.d3dCtx->Map(snap.cbVbao, 0U, D3D11_MAP_WRITE_DISCARD, 0U, &mapped)) &&
+                        mapped.pData != nullptr) {
+                        std::memcpy(mapped.pData, &vbaoCb, sizeof(vbaoCb));
+                        oc.d3dCtx->Unmap(snap.cbVbao, 0U);
+
+                        swappedCs = true;
+                        DispatchVbaoComputePasses(
+                            oc.d3dCtx,
+                            snap,
+                            w,
+                            h,
+                            psSrvs[depthSlot],
+                            psSrvs[depthSlot + 1U],
+                            psSrvs[depthSlot + 3U]);
+                        *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedCS) = nullptr;
+                        swappedCs = false;
+
+                        oc.d3dCtx->PSGetShaderResources(10U, 1U, &prevPsSrv10);
+                        oc.d3dCtx->PSSetShaderResources(10U, 1U, &snap.aoDenSrv);
+                        swappedSrv10 = true;
+
+                        oc.d3dCtx->PSGetConstantBuffers(4U, 1U, &prevPsCb4);
+                        oc.d3dCtx->PSSetConstantBuffers(4U, 1U, &snap.cbVbao);
+                        swappedCb4 = true;
+
+                        oc.d3dCtx->PSSetShader(snap.psOutdoorFused[variant], nullptr, 0U);
+                        swappedPs = true;
+
+                        // Execute the replaced mov dword ptr [rbp + 0x18], 6 + call drawImmediate(rsi, rbp)
+                        *reinterpret_cast<uint32_t*>(drawParamsAddr + 0x18ULL) = 6U;
+                        outDrawSubmitted = true;
+                        oc.fnDrawImmediate(oc.renderCtx, oc.drawParams);
+
+                        oc.d3dCtx->PSSetShaderResources(10U, 1U, &prevPsSrv10);
+                        swappedSrv10 = false;
+                        oc.d3dCtx->PSSetConstantBuffers(4U, 1U, &prevPsCb4);
+                        swappedCb4 = false;
+                        oc.d3dCtx->PSSetShader(nullptr, nullptr, 0U);
+                        *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedPS) = nullptr;
+                        swappedPs = false;
+
+                        ok = true;
+                    }
+                }
+            }
+        }
+    } __except (ru::seh::RecordFaultFilter(g_vbaoSehFault, GetExceptionCode())) {
+        ok = false;
+    }
+
+    if (swappedCs) {
+        __try {
+            ID3D11ShaderResourceView*  const nullSrvs[4]{};
+            ID3D11UnorderedAccessView* const nullUavs[kDepthPyramidMips]{};
+            ID3D11Buffer*              const nullCb[1]   = {nullptr};
+            ID3D11SamplerState*        const nullSamp[1] = {nullptr};
+            oc.d3dCtx->CSSetUnorderedAccessViews(0U, kDepthPyramidMips, nullUavs, nullptr);
+            oc.d3dCtx->CSSetShaderResources(0U, 4U, nullSrvs);
+            oc.d3dCtx->CSSetConstantBuffers(0U, 1U, nullCb);
+            oc.d3dCtx->CSSetSamplers(0U, 1U, nullSamp);
+            oc.d3dCtx->CSSetShader(nullptr, nullptr, 0U);
+            *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedCS) = nullptr;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (swappedSrv10) {
+        __try {
+            oc.d3dCtx->PSSetShaderResources(10U, 1U, &prevPsSrv10);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (swappedCb4) {
+        __try {
+            oc.d3dCtx->PSSetConstantBuffers(4U, 1U, &prevPsCb4);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    if (swappedPs) {
+        __try {
+            oc.d3dCtx->PSSetShader(nullptr, nullptr, 0U);
+            *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedPS) = nullptr;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+
+    SafeRelease(prevPsCb4);
+    SafeRelease(prevPsSrv10);
+    for (auto*& srv : psSrvs) {
+        SafeRelease(srv);
+    }
+    SafeRelease(psCb0);
+    SafeRelease(d3dCtx1);
+    return ok;
+}
+
+bool RenderFusedOutdoorVbao(
+    const OutdoorDrawContext& oc,
+    const CapturedDeferredView& captured,
+    bool& outDrawSubmitted) noexcept {
+    outDrawSubmitted = false;
+
+    // Decode verified DeferredOutdoorLightTile (ShaderProgram 0x92) perm bitmask from [rbp - 0x80]:
+    //   bit 0:      hasKeyLight
+    //   bit 1:      hasTranslucency (g_keyTranslucencyParams valid)
+    //   bit 9:      splitLightRt (view + 0x327AA -> 2-MRT o0+o1; must be 0)
+    //   bit 11:     skyVisScale (WorldRenderSettings + 0x2AB -> CB0[15]/CB0[13]; must be 1)
+    //   bit 12:     hasDynEnv (DynamicEnvmapLightingEnable && DynamicEnvmapEnable)
+    //   bits 13-16: msaaCount (WorldRenderSettings + 0xA0; must be 1)
+    //   bits 17-18: gbufferLayout (WorldRenderSettings + 0x188; must be != 2)
+    const bool     hasKey          = (oc.perm & 1U) != 0U;
+    const bool     hasTranslucency = ((oc.perm >> 1U) & 1U) != 0U;
+    const bool     splitLightRt    = ((oc.perm >> 9U) & 1U) != 0U;
+    const bool     skyVisScale     = ((oc.perm >> 11U) & 1U) != 0U;
+    const bool     hasDynEnv       = ((oc.perm >> 12U) & 1U) != 0U;
+    const uint32_t msaaCount       = (oc.perm >> 13U) & 0xFU;
+    const uint32_t gbufLayout      = (oc.perm >> 17U) & 0x3U;
+
+    if (splitLightRt || !skyVisScale || msaaCount != 1U || gbufLayout == 2U) {
+        return false;
+    }
+
+    auto* hwDepthSrv = ReadTextureSrvSeh(captured.hwDepthTex);
+    if (!hwDepthSrv) {
+        return false;
+    }
+
+    uint32_t w = 0U;
+    uint32_t h = 0U;
+    if (!QuerySrvDimensions(hwDepthSrv, w, h)) {
+        return false;
+    }
+
+    ID3D11Device* dev = nullptr;
+    oc.d3dCtx->GetDevice(&dev);
+    if (!dev) {
+        return false;
+    }
+
+    VbaoD3DResources snap{};
+    const bool ready = AcquireVbaoSnapshot(dev, w, h, snap);
+    dev->Release();
+    if (!ready) {
+        return false;
+    }
+    VbaoSnapshotGuard snapGuard{snap};
+
+    PrefilterCB prefCb{};
+    VbaoCB      vbaoCb{};
+    if (!BuildVbaoConstantBuffers(
+            w,
+            h,
+            snap.aoWidth,
+            snap.aoHeight,
+            captured.viewMat,
+            captured.fovY,
+            captured.hbaoRadius,
+            captured.hbaoContrast,
+            captured.hbaoPowerExp,
+            captured.gb1Tex != nullptr,
+            captured.depthLinParams,
+            hasTranslucency ? 1U : 0U,
+            prefCb,
+            vbaoCb)) {
+        return false;
+    }
+
+    const uint32_t variant   = (hasKey ? 1U : 0U) | (hasDynEnv ? 2U : 0U);
+    const uint32_t depthSlot = 2U + (hasKey ? 1U : 0U) + (hasDynEnv ? 1U : 0U);
+
+    if (!ExecuteFusedOutdoorDrawSeh(
+            oc, captured, snap, w, h, variant, depthSlot, prefCb, vbaoCb, outDrawSubmitted)) {
+        return false;
+    }
+
+    const int prevLogged = g_lastLoggedState.exchange(2, std::memory_order_acq_rel);
+    if (prevLogged != 2) {
+        log::Info("Vbao: fused into DeferredOutdoorLightTile (%ux%u, half %ux%u, var=%u [key=%d dyn=%d trans=%d], "
+                  "indirect-only GI + Lagarde specAO, Pass 16 blend eliminated, R=%.2f, pow=%.2f).",
+                  w, h, snap.aoWidth, snap.aoHeight, variant,
+                  hasKey ? 1 : 0, hasDynEnv ? 1 : 0, hasTranslucency ? 1 : 0,
+                  vbaoCb.effectRadius, vbaoCb.powerExponent);
+    }
+    return true;
+}
+
+bool RenderVbao(const VbaoDrawInputs& in) noexcept {
+    // Query exact view dimensions from Frostbite's full-res linear depth texture.
+    uint32_t w = 0U;
+    uint32_t h = 0U;
+    if (!QuerySrvDimensions(in.depthSrv, w, h)) {
+        return false;
+    }
+
+    ID3D11Device* dev = nullptr;
+    in.d3dCtx->GetDevice(&dev);
+    if (!dev) {
+        return false;
+    }
+
+    VbaoD3DResources snap{};
+    const bool ready = AcquireVbaoSnapshot(dev, w, h, snap);
+    dev->Release();
+    if (!ready) {
+        return false;
+    }
+    VbaoSnapshotGuard snapGuard{snap};
+
+    constexpr float kLinearDepthParams[2] = {0.0f, 0.0f};
+    PrefilterCB prefCb{};
+    VbaoCB      vbaoCb{};
+    if (!BuildVbaoConstantBuffers(
+            w,
+            h,
+            snap.aoWidth,
+            snap.aoHeight,
+            in.viewMat,
+            in.fovY,
+            in.hbaoRadius,
+            in.hbaoContrast,
+            in.hbaoPowerExp,
+            in.gb1Srv != nullptr,
+            kLinearDepthParams,
+            0U,
+            prefCb,
+            vbaoCb)) {
+        return false;
+    }
 
     D3D11_MAPPED_SUBRESOURCE mapped{};
     if (FAILED(in.d3dCtx->Map(snap.cbPrefilter, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
@@ -1562,57 +2554,12 @@ bool RenderVbao(const VbaoDrawInputs& in) noexcept {
     ScopedD3D11State savedState(in.d3dCtx);
 
     // Unbind OM targets and PS SRVs so linear depth (just written by linearizeDepth) has zero RTV/SRV hazards.
-    ID3D11RenderTargetView*    nullRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-    ID3D11ShaderResourceView*  nullSrvs[4]{};
-    ID3D11UnorderedAccessView* nullUavs[kDepthPyramidMips]{};
+    ID3D11RenderTargetView*   nullRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+    ID3D11ShaderResourceView* nullSrvs[4]{};
     in.d3dCtx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, nullRtvs, nullptr);
     in.d3dCtx->PSSetShaderResources(0, 4, nullSrvs);
 
-    // ------------------------------------------------------------------------
-    // Pass 1 (CS): 1-Dispatch 5-Mip Depth Pyramid Prefilter
-    // ------------------------------------------------------------------------
-    in.d3dCtx->CSSetShader(snap.csPrefilter, nullptr, 0);
-    in.d3dCtx->CSSetConstantBuffers(0, 1, &snap.cbPrefilter);
-    in.d3dCtx->CSSetShaderResources(0, 1, &in.depthSrv);
-    in.d3dCtx->CSSetUnorderedAccessViews(0, kDepthPyramidMips, snap.depthPyrUav, nullptr);
-    in.d3dCtx->Dispatch((w + 15U) / 16U, (h + 15U) / 16U, 1U);
-
-    // ------------------------------------------------------------------------
-    // Pass 2 (CS): Pixel-Aligned Half-Res 4x6 Cosine-Weighted VBAO
-    // ------------------------------------------------------------------------
-    in.d3dCtx->CSSetUnorderedAccessViews(0, kDepthPyramidMips, nullUavs, nullptr);
-    in.d3dCtx->CSSetShader(snap.csMain, nullptr, 0);
-    in.d3dCtx->CSSetConstantBuffers(0, 1, &snap.cbVbao);
-    in.d3dCtx->CSSetSamplers(0, 1, &snap.pointClamp);
-    ID3D11ShaderResourceView* mainSrvs[4] = {
-        in.depthSrv,
-        snap.depthPyrSrv,
-        in.gb0Srv,
-        in.gb2Srv ? in.gb2Srv : snap.blackSrv,
-    };
-    in.d3dCtx->CSSetShaderResources(0, 4, mainSrvs);
-    in.d3dCtx->CSSetUnorderedAccessViews(0, 1, &snap.aoRawUav, nullptr);
-    in.d3dCtx->Dispatch((snap.aoWidth + 7U) / 8U, (snap.aoHeight + 7U) / 8U, 1U);
-
-    // ------------------------------------------------------------------------
-    // Pass 3 (CS): Single-Dispatch LDS 5x5 Chained Depth+Normal Bilateral Denoise
-    // ------------------------------------------------------------------------
-    in.d3dCtx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
-    in.d3dCtx->CSSetShader(snap.csDenoise, nullptr, 0);
-    ID3D11ShaderResourceView* denSrvs[4] = {
-        snap.aoRawSrv,
-        in.depthSrv,
-        in.gb0Srv,
-        nullptr,
-    };
-    in.d3dCtx->CSSetShaderResources(0, 4, denSrvs);
-    in.d3dCtx->CSSetUnorderedAccessViews(0, 1, &snap.aoDenUav, nullptr);
-    in.d3dCtx->Dispatch((snap.aoWidth + 15U) / 16U, (snap.aoHeight + 15U) / 16U, 1U);
-
-    // Clear CS bindings cleanly before single CS -> PS transition
-    in.d3dCtx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
-    in.d3dCtx->CSSetShaderResources(0, 4, nullSrvs);
-    in.d3dCtx->CSSetShader(nullptr, nullptr, 0);
+    DispatchVbaoComputePasses(in.d3dCtx, snap, w, h, in.depthSrv, in.gb0Srv, in.gb2Srv);
 
     // ------------------------------------------------------------------------
     // Pass 4 (PS): Full-Res Joint-Bilateral Upsample + Jimenez Multi-Bounce Composite
@@ -1653,9 +2600,9 @@ bool RenderVbao(const VbaoDrawInputs& in) noexcept {
 
     const int prevLogged = g_lastLoggedState.exchange(1, std::memory_order_acq_rel);
     if (prevLogged != 1) {
-        log::Info("Vbao: active (%ux%u, half %ux%u 4x6 + LDS5x5 + 4K upsample, multiBounce=%d, R=%.2f, pow=%.2f [rawC=%.2f rawP=%.2f]).",
+        log::Info("Vbao: active via Pass 16 fallback (%ux%u, half %ux%u 4x6 + LDS5x5 + 4K upsample, multiBounce=%d, R=%.2f, pow=%.2f).",
                   w, h, snap.aoWidth, snap.aoHeight, (in.gb1Srv != nullptr) ? 1 : 0,
-                  vbaoCb.effectRadius, vbaoCb.powerExponent, rawContrast, rawPower);
+                  vbaoCb.effectRadius, vbaoCb.powerExponent);
     }
     return true;
 }
@@ -1663,6 +2610,71 @@ bool RenderVbao(const VbaoDrawInputs& in) noexcept {
 // ============================================================================
 // Hooks
 // ============================================================================
+
+void OnDrawViewBeforeDeferredLighting(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    if (!g_vbaoEnabled.load(std::memory_order_acquire)) {
+        AcquireSRWLockExclusive(&g_captureLock);
+        g_capturedDeferred = {};
+        g_fusedView        = {};
+        ReleaseSRWLockExclusive(&g_captureLock);
+        return;
+    }
+
+    CapturedDeferredView cap{};
+    const auto viewAddr = static_cast<uintptr_t>(ctx.rsi);
+    const auto defParamsAddr = static_cast<uintptr_t>(ctx.rbp) + kOffDefParamsFrameOfs;
+    const bool ok = CaptureDeferredViewSeh(viewAddr, defParamsAddr, cap);
+
+    AcquireSRWLockExclusive(&g_captureLock);
+    g_capturedDeferred = ok ? cap : CapturedDeferredView{};
+    g_fusedView        = {};
+    ReleaseSRWLockExclusive(&g_captureLock);
+}
+
+void OnDrawOutdoorLightTailMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    if (g_shuttingDown.load(std::memory_order_acquire) ||
+        !g_vbaoEnabled.load(std::memory_order_acquire) ||
+        !g_flushStateVerified.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    CapturedDeferredView captured{};
+    AcquireSRWLockExclusive(&g_captureLock);
+    captured = g_capturedDeferred;
+    g_capturedDeferred = {};
+    ReleaseSRWLockExclusive(&g_captureLock);
+
+    if (!captured.valid ||
+        !captured.dynamicAOEnable ||
+        captured.dynamicAOMethod != 1 ||
+        captured.viewMode == kWorldViewModeDynamicAO) {
+        return;
+    }
+
+    OutdoorDrawContext oc{};
+    if (!ReadOutdoorDrawContextSeh(static_cast<uintptr_t>(ctx.rsi), static_cast<uintptr_t>(ctx.rbp), oc)) {
+        return;
+    }
+
+    bool drawSubmitted = false;
+    const bool fusedOk = RenderFusedOutdoorVbao(oc, captured, drawSubmitted);
+    if (drawSubmitted) {
+        if (fusedOk) {
+            AcquireSRWLockExclusive(&g_captureLock);
+            g_fusedView.valid     = true;
+            g_fusedView.viewIndex = captured.viewIndex;
+            ReleaseSRWLockExclusive(&g_captureLock);
+        }
+        // Skip stock mov dword ptr [rbp+0x18], 6 + call drawImmediate (already submitted above).
+        ctx.rip = kAddrDrawOutdoorLightResume;
+    }
+}
 
 void OnDrawViewBeforeHbao(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
@@ -1684,12 +2696,25 @@ void __fastcall Hooked_DrawHbao(void* hbaoSystem, void* dx11RenderCtx, uint32_t 
     if (!g_shuttingDown.load(std::memory_order_acquire)) {
         if (g_vbaoEnabled.load(std::memory_order_acquire)) {
             CapturedViewGBuffer captured{};
+            bool fusedHandled = false;
             AcquireSRWLockExclusive(&g_captureLock);
+            if (g_fusedView.valid && g_fusedView.viewIndex == viewIndex) {
+                fusedHandled = true;
+            }
+            g_fusedView = {};
             if (g_capturedView.valid && g_capturedView.viewIndex == viewIndex) {
                 captured = g_capturedView;
             }
             g_capturedView = {};
             ReleaseSRWLockExclusive(&g_captureLock);
+
+            if (fusedHandled) {
+                bool multiplyBlend = true;
+                if (ReadHbaoMultiplyBlendSeh(hbaoDrawParams, multiplyBlend) && multiplyBlend) {
+                    // VBAO was already fused into DeferredOutdoorLightTile (Pass 13): skip Pass 16 completely.
+                    return;
+                }
+            }
 
             VbaoDrawInputs inputs{};
             if (ExtractVbaoInputsSeh(dx11RenderCtx, hbaoDrawParams, captured, inputs) && RenderVbao(inputs)) {
@@ -1697,8 +2722,13 @@ void __fastcall Hooked_DrawHbao(void* hbaoSystem, void* dx11RenderCtx, uint32_t 
             }
         } else {
             const int prevLogged = g_lastLoggedState.exchange(0, std::memory_order_acq_rel);
-            if (prevLogged == 1) {
+            if (prevLogged == 1 || prevLogged == 2) {
                 log::Info("Vbao: switched back to Frostbite HBAO; releasing VBAO scratch targets.");
+                AcquireSRWLockExclusive(&g_captureLock);
+                g_capturedView     = {};
+                g_capturedDeferred = {};
+                g_fusedView        = {};
+                ReleaseSRWLockExclusive(&g_captureLock);
                 AcquireSRWLockExclusive(&g_d3dLock);
                 ReleaseResolutionTargetsLocked();
                 ReleaseSRWLockExclusive(&g_d3dLock);
@@ -1755,21 +2785,48 @@ void InstallVbao() noexcept {
         return;
     }
 
+    const bool flushOk = ru::hooks::VerifyFunctionPdataAndPrologue(
+        kAddrFlushState,
+        kAddrFlushStateEnd,
+        kSigFlushState,
+        sizeof(kSigFlushState),
+        "Dx11RenderContext::flushState",
+        true);
+    g_flushStateVerified.store(flushOk, std::memory_order_release);
+
+    const bool deferredMidOk = flushOk &&
+        ru::hooks::VerifyFunctionPdataContaining(kAddrDrawViewDeferredMid, kAddrDrawViewRoot, kAddrDrawViewEnd, "WorldRenderer::drawView(Deferred)", true) &&
+        ru::hooks::VerifyPrologueBytes(kAddrDrawViewDeferredMid, kSigDrawViewDeferredMid, sizeof(kSigDrawViewDeferredMid), "WorldRenderer::drawView(Deferred)") &&
+        ru::hooks::VerifyFunctionPdataContaining(kAddrDrawOutdoorLightMid, kAddrDrawOutdoorLightRoot, kAddrDrawOutdoorLightEnd, "LightRenderer::drawOutdoorLight(Tail)", true) &&
+        ru::hooks::VerifyPrologueBytes(kAddrDrawOutdoorLightMid, kSigDrawOutdoorLightMid, sizeof(kSigDrawOutdoorLightMid), "LightRenderer::drawOutdoorLight(Tail)");
+
     g_shuttingDown.store(false, std::memory_order_release);
 
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 200);
-    if (!tx.AddMid(g_drawViewHbaoMidHook, kAddrDrawViewHbaoMid, &OnDrawViewBeforeHbao, "WorldRenderer::drawView(HBAO)") ||
-        !tx.AddInline(g_drawHbaoHook, kAddrDrawHbao, reinterpret_cast<void*>(&Hooked_DrawHbao), "HbaoSystem::drawHbao")) {
+    bool hooksOk =
+        tx.AddMid(g_drawViewHbaoMidHook, kAddrDrawViewHbaoMid, &OnDrawViewBeforeHbao, "WorldRenderer::drawView(HBAO)") &&
+        tx.AddInline(g_drawHbaoHook, kAddrDrawHbao, reinterpret_cast<void*>(&Hooked_DrawHbao), "HbaoSystem::drawHbao");
+
+    if (hooksOk && deferredMidOk) {
+        hooksOk =
+            tx.AddMid(g_drawViewDeferredMidHook, kAddrDrawViewDeferredMid, &OnDrawViewBeforeDeferredLighting, "WorldRenderer::drawView(Deferred)") &&
+            tx.AddMid(g_drawOutdoorLightMidHook, kAddrDrawOutdoorLightMid, &OnDrawOutdoorLightTailMid, "LightRenderer::drawOutdoorLight(Tail)");
+    } else if (!deferredMidOk) {
+        log::Warn("Vbao: DeferredOutdoorLightTile fusion sites failed verification; falling back to Pass 16 composite.");
+    }
+
+    if (!hooksOk) {
         log::Error("Vbao: atomic hook installation failed.");
         g_installed.store(false, std::memory_order_release);
         return;
     }
     tx.Commit();
 
-    log::Info("Vbao: hooked WorldRenderer::drawView @ 0x%llX and HbaoSystem::drawHbao @ 0x%llX (enabled=%d).",
+    log::Info("Vbao: hooked drawView(HBAO) @ 0x%llX, drawHbao @ 0x%llX%s (enabled=%d).",
               static_cast<unsigned long long>(kAddrDrawViewHbaoMid),
               static_cast<unsigned long long>(kAddrDrawHbao),
+              deferredMidOk ? ", drawView(Deferred) @ 0x1406E02DE, drawOutdoorLight @ 0x1406DC52C [fused]" : " [pass16-only]",
               enabled ? 1 : 0);
 }
 
@@ -1781,6 +2838,12 @@ void ShutdownVbao() noexcept {
     g_shuttingDown.store(true, std::memory_order_release);
     g_vbaoEnabled.store(false, std::memory_order_release);
 
+    if (*g_drawViewDeferredMidHook) {
+        (void)g_drawViewDeferredMidHook->disable();
+    }
+    if (*g_drawOutdoorLightMidHook) {
+        (void)g_drawOutdoorLightMidHook->disable();
+    }
     if (*g_drawViewHbaoMidHook) {
         (void)g_drawViewHbaoMidHook->disable();
     }
@@ -1790,6 +2853,12 @@ void ShutdownVbao() noexcept {
 
     const bool drained = ru::hooks::DrainActiveCalls(g_activeHookCalls, 1000);
     if (drained) {
+        if (*g_drawViewDeferredMidHook) {
+            g_drawViewDeferredMidHook->reset();
+        }
+        if (*g_drawOutdoorLightMidHook) {
+            g_drawOutdoorLightMidHook->reset();
+        }
         if (*g_drawViewHbaoMidHook) {
             g_drawViewHbaoMidHook->reset();
         }
@@ -1801,7 +2870,9 @@ void ShutdownVbao() noexcept {
     }
 
     AcquireSRWLockExclusive(&g_captureLock);
-    g_capturedView = {};
+    g_capturedView     = {};
+    g_capturedDeferred = {};
+    g_fusedView        = {};
     ReleaseSRWLockExclusive(&g_captureLock);
 
     AcquireSRWLockExclusive(&g_d3dLock);
