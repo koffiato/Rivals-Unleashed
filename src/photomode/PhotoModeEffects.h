@@ -44,9 +44,6 @@ struct PhotoModeEffectsState {
     float greenTint     = 1.0f; // 0.5f..1.5f (Brightness.y)
     float blueTint      = 1.0f; // 0.5f..1.5f (Brightness.z)
     float hue           = 0.0f; // -180.0f..+180.0f degrees (0.0f = neutral)
-
-    // Gameplay Screen-FX Suppression (EMP static, low-health damage vignette/blur, NOS radial blur)
-    bool hideGameplayFx        = false;
 };
 
 // Clamps fStopIndex to [0, kFStopCount - 1] and returns physical aperture N (1.4f..22.0f).
@@ -71,7 +68,7 @@ const char* GetExposureEvLabel(int evIndex) noexcept;
 const char* GetTonemapMethodLabel(int tonemapMethod) noexcept;
 
 // Installs native post-FX hooks (ColorGradingUpdater::update, Dx11RenderDevice::lock/unlockTexture,
-// VisualEnvironmentManager::updateStates, RacingFeatures::drawRadialMotionBlur).
+// VisualEnvironmentManager::updateStates).
 void InstallPhotoModeEffects() noexcept;
 
 // Restores any active Photo Mode state and cleanly tears down hooks.

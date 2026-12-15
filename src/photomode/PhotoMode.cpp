@@ -1109,14 +1109,14 @@ void ResetEffectsAndWorldOverrides() noexcept {
     ShowPhotoModeToast("EFFECTS RESET TO SCENE DEFAULTS", 2.0f);
 }
 
-constexpr int kWorldTabLogicalResetAll = 16;
+constexpr int kWorldTabLogicalResetAll = 15;
 
 int GetTabRowCount(PhotoModeTab tab) noexcept {
     switch (tab) {
         case PhotoModeTab::Camera:      return 9;  // 9 camera/optical rows
         case PhotoModeTab::Color:       return 11; // 2 LUT filter rows + 9 color grading rows
         case PhotoModeTab::WorldAndCar: {
-            int count = 15; // Base rows excluding Sirens (11) and Active Aero (12)
+            int count = 14; // Base rows excluding Sirens (11) and Active Aero (12)
             if (g_isPlayerCop) {
                 ++count; // Sirens shown for Cop only
             }
@@ -1474,10 +1474,7 @@ void HandleDrawerRowInteraction(
                         (void)StepClampedIndex(g_worldState.aeroMode, 0, maxAeroIdx, discreteDir);
                     }
                     break;
-                case 13: // Hide Gameplay FX (0 = Off, 1 = On, strictly clamped)
-                    (void)StepClampedBool(g_effectsState.hideGameplayFx, discreteDir);
-                    break;
-                case 14: // Composition Guide (0..4, strictly clamped)
+                case 13: // Composition Guide (0..4, strictly clamped)
                     if (discreteDir != 0) {
                         const int maxIdx  = static_cast<int>(CompositionGuide::Count) - 1;
                         const int curIdx  = fb::clamp(static_cast<int>(g_compositionGuide), 0, maxIdx);
@@ -1487,7 +1484,7 @@ void HandleDrawerRowInteraction(
                         }
                     }
                     break;
-                case 15: // Capture Resolution (0 = Render Scale, 1 = 150%, 2 = 200%, strictly clamped)
+                case 14: // Capture Resolution (0 = Render Scale, 1 = 150%, 2 = 200%, strictly clamped)
                     if (discreteDir != 0) {
                         Config cfg        = ru::Config::Get();
                         const int curIdx  = fb::clamp(cfg.photoModeCaptureScale, 0, 2);
@@ -1728,9 +1725,6 @@ void BuildPhotoModeUiViewModel(
                 pushSelector("ID_RU_PHOTO_MODE_AERO", GetAeroModeLabel(aeroIdx), true,
                              aeroIdx > 0, aeroIdx < maxAeroIdx);
             }
-
-            pushSelector("Hide Gameplay FX", g_effectsState.hideGameplayFx ? "On" : "Off", true,
-                         g_effectsState.hideGameplayFx, !g_effectsState.hideGameplayFx);
 
             const int maxGuideIdx = static_cast<int>(CompositionGuide::Count) - 1;
             const int guideIdx    = fb::clamp(static_cast<int>(g_compositionGuide), 0, maxGuideIdx);

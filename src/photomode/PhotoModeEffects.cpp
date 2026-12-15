@@ -70,13 +70,6 @@ constexpr uint8_t   kPrologueVemUpdateStates[16] = {
     0x41, 0x56, 0x41, 0x57, 0x48, 0x8D, 0xA8, 0x88
 };
 
-constexpr uintptr_t kAddrDrawRadialMotionBlur    = 0x1406A5110ULL;
-constexpr uintptr_t kAddrDrawRadialMotionBlurEnd = 0x1406A5177ULL;
-constexpr uint8_t   kPrologueDrawRadialMotionBlur[16] = {
-    0x4C, 0x8B, 0xDC, 0x55, 0x53, 0x57, 0x41, 0x54,
-    0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x49, 0x8D
-};
-
 // VisualEnvironmentManager merged state offsets (vem + 0x1150 + subStateOffset):
 constexpr size_t kOffVemTonemapBloomScale  = 0x12A0ULL; // Vec3 (0x1150 + 0x150 + 0x00)
 constexpr size_t kOffVemTonemapMiddleGray  = 0x12B8ULL; // float (0x1150 + 0x150 + 0x18)
@@ -144,10 +137,7 @@ constexpr float kSpriteDofMinRadiusLayer2 = 28.0f;                     // Smooth
 constexpr float kSpriteDofMaxBlurCap      = (64.0f / 1080.0f) * 100.0f; // 5.925926f (matches Frostbite SpriteDofMaxBlurScale)
 
 // WorldRenderSettings verified offsets:
-constexpr size_t kOffWrsMotionBlurEnable   = 0x106ULL; // u8
-constexpr size_t kOffWrsScreenEffectEnable = 0x123ULL; // u8
-constexpr size_t kOffWrsLensFlaresEnable   = 0x267ULL; // u8
-constexpr size_t kOffWrsViewFxEnable       = 0x2BBULL; // u8
+constexpr size_t kOffWrsLensFlaresEnable = 0x267ULL; // u8
 
 // ============================================================================
 // Native Frostbite Interop Structs
@@ -229,10 +219,7 @@ struct GlobalSpriteDofSnapshot {
 
 struct WrsSnapshot {
     bool    valid = false;
-    uint8_t motionBlurEnable = 1;
-    uint8_t screenEffectEnable = 1;
     uint8_t lensFlaresEnable = 1;
-    uint8_t viewFxEnable = 1;
 };
 
 // Render-thread visible override snapshot (trivially copyable, synced under SRWLOCK).
@@ -265,7 +252,6 @@ ru::NoDestruct<SafetyHookInline> g_hookColorGradingUpdate{};
 ru::NoDestruct<SafetyHookInline> g_hookDx11LockTexture{};
 ru::NoDestruct<SafetyHookInline> g_hookDx11UnlockTexture{};
 ru::NoDestruct<SafetyHookInline> g_hookVemUpdateStates{};
-ru::NoDestruct<SafetyHookInline> g_hookDrawRadialMotionBlur{};
 
 SRWLOCK g_effectsLock = SRWLOCK_INIT;
 std::atomic<bool> g_hooksInstalled{false};
@@ -278,7 +264,6 @@ std::atomic<int>  g_activeCguCalls{0};
 // Atomic fast-path fields read by render-thread hooks:
 std::atomic<int>   g_activeLutIndex{0};
 std::atomic<float> g_activeLutStrength{1.0f};
-std::atomic<bool>  g_suppressRadialMotionBlur{false};
 
 // Protected by g_effectsLock:
 GppsSnapshot            g_gppsSnapshot{};
@@ -582,10 +567,7 @@ bool SnapshotWrsSeh(uint8_t* wrs, WrsSnapshot* out) noexcept {
         return false;
     }
     __try {
-        out->motionBlurEnable   = wrs[kOffWrsMotionBlurEnable];
-        out->screenEffectEnable = wrs[kOffWrsScreenEffectEnable];
-        out->lensFlaresEnable   = wrs[kOffWrsLensFlaresEnable];
-        out->viewFxEnable       = wrs[kOffWrsViewFxEnable];
+        out->lensFlaresEnable = wrs[kOffWrsLensFlaresEnable];
         out->valid = true;
         return true;
     } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
@@ -599,10 +581,7 @@ void RestoreWrsSeh(uint8_t* wrs, const WrsSnapshot* snap) noexcept {
         return;
     }
     __try {
-        wrs[kOffWrsMotionBlurEnable]   = snap->motionBlurEnable;
-        wrs[kOffWrsScreenEffectEnable] = snap->screenEffectEnable;
-        wrs[kOffWrsLensFlaresEnable]   = snap->lensFlaresEnable;
-        wrs[kOffWrsViewFxEnable]       = snap->viewFxEnable;
+        wrs[kOffWrsLensFlaresEnable] = snap->lensFlaresEnable;
     } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
     }
 }
@@ -735,7 +714,6 @@ void WriteGppsAndWrsApplySeh(
     uint8_t* gpps,
     uint8_t* wrs,
     const GppsSnapshot* origGpps,
-    const WrsSnapshot* origWrs,
     const PhotoModeEffectsState* s,
     float focalLengthMm,
     float focusDistM,
@@ -958,18 +936,9 @@ void WriteGppsAndWrsApplySeh(
             std::memcpy(gpps + kOffGppsHue,        &hue,       4);
         }
 
-        // --- WorldRenderSettings: Lens Flare & Gameplay Screen-FX Suppression ---
+        // --- WorldRenderSettings: Lens Flare ---
         if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(wrs))) {
             wrs[kOffWrsLensFlaresEnable] = s->lensFlare ? 1u : 0u;
-            if (s->hideGameplayFx) {
-                wrs[kOffWrsScreenEffectEnable] = 0u;
-                wrs[kOffWrsViewFxEnable]       = 0u;
-                wrs[kOffWrsMotionBlurEnable]   = 0u;
-            } else if (origWrs != nullptr && origWrs->valid) {
-                wrs[kOffWrsScreenEffectEnable] = origWrs->screenEffectEnable;
-                wrs[kOffWrsViewFxEnable]       = origWrs->viewFxEnable;
-                wrs[kOffWrsMotionBlurEnable]   = origWrs->motionBlurEnable;
-            }
         }
     } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
     }
@@ -1136,23 +1105,6 @@ void __fastcall Hook_Vem_UpdateStates(void* vem, const void* renderViewState) {
     }
 }
 
-void __fastcall Hook_RacingFeatures_DrawRadialMotionBlur(
-    void* self,
-    void* renderCtx,
-    uint32_t viewIndex,
-    void* renderView,
-    void* param5,
-    void* param6) {
-    ActiveHookCallGuard guard(g_activeHookCalls);
-
-    if (g_effectsActive.load(std::memory_order_acquire) &&
-        g_suppressRadialMotionBlur.load(std::memory_order_acquire)) {
-        return;
-    }
-
-    g_hookDrawRadialMotionBlur->fastcall<void>(self, renderCtx, viewIndex, renderView, param5, param6);
-}
-
 } // namespace
 
 // ============================================================================
@@ -1284,19 +1236,15 @@ void InstallPhotoModeEffects() noexcept {
             okCgu ? 1 : 0, okLock ? 1 : 0, okUnlock ? 1 : 0);
     }
 
-    const bool okVem    = installOne(
+    const bool okVem = installOne(
         g_hookVemUpdateStates, kAddrVemUpdateStates, kAddrVemUpdateStatesEnd,
         kPrologueVemUpdateStates, reinterpret_cast<void*>(&Hook_Vem_UpdateStates),
         "VisualEnvironmentManager::updateStates");
-    const bool okRmb    = installOne(
-        g_hookDrawRadialMotionBlur, kAddrDrawRadialMotionBlur, kAddrDrawRadialMotionBlurEnd,
-        kPrologueDrawRadialMotionBlur, reinterpret_cast<void*>(&Hook_RacingFeatures_DrawRadialMotionBlur),
-        "RacingFeatures::drawRadialMotionBlur");
 
     g_hooksInstalled.store(true, std::memory_order_release);
     ru::log::Info(
-        "PhotoModeEffects: installed hooks (cgu=%d lock=%d unlock=%d vem=%d rmb=%d lutReady=%d).",
-        okCgu ? 1 : 0, okLock ? 1 : 0, okUnlock ? 1 : 0, okVem ? 1 : 0, okRmb ? 1 : 0,
+        "PhotoModeEffects: installed hooks (cgu=%d lock=%d unlock=%d vem=%d lutReady=%d).",
+        okCgu ? 1 : 0, okLock ? 1 : 0, okUnlock ? 1 : 0, okVem ? 1 : 0,
         g_lutHooksReady.load(std::memory_order_acquire) ? 1 : 0);
 
     // Apply global lossless SpriteDof 3-layer pyramid fix immediately if SettingsManager is already live.
@@ -1316,7 +1264,6 @@ void ShutdownPhotoModeEffects() noexcept {
         // Phase 1: disable upstream callers (restoring target bytes while keeping trampolines alive)
         // and wait until every in-flight ColorGradingUpdater::update call (which may hold a
         // SentinelLutKey*) exits before disabling Dx11RenderDevice::lockTexture / unlockTexture.
-        g_hookDrawRadialMotionBlur->disable();
         g_hookVemUpdateStates->disable();
         g_hookColorGradingUpdate->disable();
 
@@ -1331,7 +1278,6 @@ void ShutdownPhotoModeEffects() noexcept {
         const bool allDrained = ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
 
         if (cguDrained && allDrained) {
-            g_hookDrawRadialMotionBlur->reset();
             g_hookVemUpdateStates->reset();
             g_hookColorGradingUpdate->reset();
             g_hookDx11UnlockTexture->reset();
@@ -1390,7 +1336,6 @@ void OnPhotoModeEnterEffects() noexcept {
 
     g_activeLutIndex.store(0, std::memory_order_release);
     g_activeLutStrength.store(1.0f, std::memory_order_release);
-    g_suppressRadialMotionBlur.store(false, std::memory_order_release);
     g_effectsActive.store(true, std::memory_order_release);
 }
 
@@ -1400,7 +1345,6 @@ void OnPhotoModeExitEffects() noexcept {
     g_effectsActive.store(false, std::memory_order_release);
     g_activeLutIndex.store(0, std::memory_order_release);
     g_activeLutStrength.store(1.0f, std::memory_order_release);
-    g_suppressRadialMotionBlur.store(false, std::memory_order_release);
 
     uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh();
     uint8_t* wrs  = TryGetWorldRenderSettingsSeh();
@@ -1444,12 +1388,11 @@ void ApplyPhotoModeEffects(
         return;
     }
 
-    // Update atomic LUT, RadialMotionBlur, and Tonemapper override state consumed by render-thread hooks.
+    // Update atomic LUT and Tonemapper override state consumed by render-thread hooks.
     const int clampedLut = (state.lutIndex >= 0 && state.lutIndex <= kShippedLutCount) ? state.lutIndex : 0;
     const float clampedStrength = (std::clamp)(fb::SanitizeFinite(state.lutStrength, 1.0f), 0.0f, 1.0f);
     g_activeLutIndex.store(clampedLut, std::memory_order_release);
     g_activeLutStrength.store(clampedStrength, std::memory_order_release);
-    g_suppressRadialMotionBlur.store(state.hideGameplayFx, std::memory_order_release);
 
     ru::display::TonemapperOverride tmOverride = ru::display::TonemapperOverride::Default;
     if (state.tonemapMethod == 1) {
@@ -1488,7 +1431,6 @@ void ApplyPhotoModeEffects(
     uint8_t* vem  = TryGetVisualEnvironmentManagerSeh();
 
     GppsSnapshot    gppsSnap{};
-    WrsSnapshot     wrsSnap{};
     TonemapBaseline baseTm{};
     bool            snapExposureNow = false;
 
@@ -1526,7 +1468,6 @@ void ApplyPhotoModeEffects(
     }
     g_vemOverrides = nextOv;
     gppsSnap       = g_gppsSnapshot;
-    wrsSnap        = g_wrsSnapshot;
 
     // Apply merged VEM overrides under g_effectsLock to serialize against Hook_Vem_UpdateStates.
     if (vem != nullptr) {
@@ -1541,7 +1482,7 @@ void ApplyPhotoModeEffects(
     ReleaseSRWLockExclusive(&g_effectsLock);
 
     WriteGppsAndWrsApplySeh(
-        gpps, wrs, &gppsSnap, &wrsSnap, &state,
+        gpps, wrs, &gppsSnap, &state,
         fMm, focusDist, &baseTm, snapExposureNow);
 
     ru::display::DiaphragmDofPhotoParams dofParams{};
