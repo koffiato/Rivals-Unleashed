@@ -174,6 +174,7 @@ constexpr int32_t   kUiEventEnable                  = static_cast<int32_t>(0x8BA
 // Native Frostbite 3 UI Audio Broadcast (permanently resident in HP2/HP2 levels/hp2/hp2/layer5_audio_schematic -> audio/ui/ui_playback)
 // Verified via ClientEventBroadcasterEntity::onEvent (0x140898DB0) -> getInstance (0x14089A030) -> broadcast (0x140897FE0)
 constexpr uintptr_t kGlobalEventBroadcasterMgr      = 0x141D8F948ULL; // EventBroadcasterManager*
+constexpr uintptr_t kDx11RenderDeviceGlobalPtr      = 0x141D37490ULL; // Dx11RenderDevice* (+0x30 count, +0x38 Dx11Screen[stride 0xF0])
 constexpr uintptr_t kAddrEventBroadcasterBroadcast  = 0x140897FE0ULL; // .pdata 0x140897FE0..0x140898052
 constexpr uint32_t  kUiAudioAssetHash               = 0xCF9CDE5CU;    // FNV1("Audio/EventBroadcasters/UiEventBroadcaster")
 constexpr uint32_t  kUiSfxMenuOpen                  = 0x6F309B20U;    // UEB[35] -> audio/ui/fe/fe_menu_popupwindowshow_config
@@ -782,7 +783,86 @@ void SetChromaticPanelColor(
     SetSlotColor(p.lineB, kColorBlueChan, outlineAlpha);
 }
 
-void SetLetterBoxMode(int slotIdx, CompositionGuide guide, bool visible) noexcept {
+void QueryVirtualScreenCanvasSeh(uintptr_t mScreen, float& outVirtW, float& outVirtH) noexcept {
+    outVirtW = 1920.0f;
+    outVirtH = 1080.0f;
+    __try {
+        float layoutW = 1920.0f;
+        float layoutH = 1080.0f;
+        bool  scaleUp = true;
+        if (IsPlausibleUserPtr(mScreen)) {
+            const uintptr_t screenData = *reinterpret_cast<const uintptr_t*>(mScreen + 0x10ULL);
+            if (IsPlausibleUserPtr(screenData)) {
+                const float lw = *reinterpret_cast<const float*>(screenData + 0x1CULL);
+                const float lh = *reinterpret_cast<const float*>(screenData + 0x20ULL);
+                if (std::isfinite(lw) && std::isfinite(lh) && lw >= 320.0f && lh >= 200.0f) {
+                    layoutW = lw;
+                    layoutH = lh;
+                    scaleUp = (*reinterpret_cast<const uint8_t*>(screenData + 0x24ULL) != 0u);
+                }
+            }
+        }
+
+        const uintptr_t dev = *reinterpret_cast<const uintptr_t*>(kDx11RenderDeviceGlobalPtr);
+        if (!IsPlausibleUserPtr(dev)) {
+            return;
+        }
+        const uint32_t screenCount = *reinterpret_cast<const uint32_t*>(dev + 0x30ULL);
+        const uintptr_t screens    = *reinterpret_cast<const uintptr_t*>(dev + 0x38ULL);
+        if (screenCount == 0u || screenCount > 8u || !IsPlausibleUserPtr(screens)) {
+            return;
+        }
+        const auto* scr     = reinterpret_cast<const uint8_t*>(screens);
+        const uint8_t isFs  = *reinterpret_cast<const uint8_t*>(scr + 0x14ULL);
+        const uint32_t bbW  = *reinterpret_cast<const uint32_t*>(scr + 0x20ULL);
+        const uint32_t bbH  = *reinterpret_cast<const uint32_t*>(scr + 0x24ULL);
+        const uint32_t winW = *reinterpret_cast<const uint32_t*>(scr + 0x28ULL);
+        const uint32_t winH = *reinterpret_cast<const uint32_t*>(scr + 0x2CULL);
+        const bool useWin   = (isFs == 0u && winW >= 320u && winH >= 200u && winW <= 16384u && winH <= 16384u);
+        const uint32_t rawW = useWin ? winW : bbW;
+        const uint32_t rawH = useWin ? winH : bbH;
+        if (rawW < 320u || rawH < 200u || rawW > 16384u || rawH > 16384u) {
+            return;
+        }
+
+        // Exact mirror of UICppScreen::setupViewport (0x14037C959) + OnUICppScreenSetupViewportMid:
+        float virtW = static_cast<float>(rawW);
+        float virtH = static_cast<float>(rawH);
+        const bool wSmall = (virtW < layoutW);
+        if (wSmall) {
+            virtH = (layoutW * virtH) / virtW;
+            virtW = layoutW;
+        }
+        const bool hSmall = (virtH < layoutH);
+        if (hSmall) {
+            virtW = (layoutH * virtW) / virtH;
+            virtH = layoutH;
+        }
+        if (scaleUp && !wSmall && !hSmall && virtW > layoutW && virtH > layoutH) {
+            const float scaleX = virtW / layoutW;
+            const float scaleY = virtH / layoutH;
+            const float scale  = (scaleX < scaleY) ? scaleX : scaleY;
+            if (std::isfinite(scale) && scale > 0.0f) {
+                virtW /= scale;
+                virtH /= scale;
+            }
+        }
+        if (std::isfinite(virtW) && std::isfinite(virtH) && virtW >= 320.0f && virtH >= 200.0f) {
+            outVirtW = virtW;
+            outVirtH = virtH;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outVirtW = 1920.0f;
+        outVirtH = 1080.0f;
+    }
+}
+
+void SetLetterBoxMode(
+    int slotIdx,
+    CompositionGuide guide,
+    bool visible,
+    float virtW,
+    float virtH) noexcept {
     if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount.load(std::memory_order_acquire)) {
         return;
     }
@@ -791,27 +871,42 @@ void SetLetterBoxMode(int slotIdx, CompositionGuide guide, bool visible) noexcep
         return;
     }
     const auto dAddr = reinterpret_cast<uintptr_t>(s.dataPtr);
-    if (!visible || (guide != CompositionGuide::Cinemascope239 && guide != CompositionGuide::Portrait45)) {
+    if (!visible || (guide != CompositionGuide::Cinemascope239 && guide != CompositionGuide::Portrait45) ||
+        !std::isfinite(virtW) || !std::isfinite(virtH) || virtW < 1.0f || virtH < 1.0f) {
         *reinterpret_cast<float*>(dAddr + 0xD0)   = 0.0f;
         *reinterpret_cast<uint8_t*>(dAddr + 0xD4) = 0;
         SetSlotVisible(slotIdx, false);
         return;
     }
-    if (guide == CompositionGuide::Cinemascope239) {
-        SetSlotRect(slotIdx, 0.0f, 0.0f, 1920.0f, 804.0f);
-        *reinterpret_cast<float*>(dAddr + 0xD0)   = 1.0f;
-        *reinterpret_cast<uint8_t*>(dAddr + 0xD4) = 0;
-    } else {
-        SetSlotRect(slotIdx, 0.0f, 0.0f, 864.0f, 1080.0f);
+
+    // Match PhotoModeCapture::ComputeCenterCropRect across every aspect ratio (4:3, 16:10, 16:9, 21:9, 32:9).
+    const float screenAspect = virtW / virtH;
+    const float targetAspect = (guide == CompositionGuide::Cinemascope239) ? 2.39f : 0.80f;
+    if (targetAspect < screenAspect - 1e-4f) {
+        // Pillarbox (left & right bars): e.g. 4:5 Portrait on any landscape, or 2.39:1 on 32:9.
+        const float boxW = std::clamp(virtH * targetAspect, 1.0f, virtW);
+        SetSlotRect(slotIdx, 0.0f, 0.0f, boxW, virtH);
         *reinterpret_cast<float*>(dAddr + 0xD0)   = 1.0f;
         *reinterpret_cast<uint8_t*>(dAddr + 0xD4) = 1;
+        SetSlotVisible(slotIdx, true);
+    } else if (targetAspect > screenAspect + 1e-4f) {
+        // Letterbox (top & bottom bars): e.g. 2.39:1 on 16:9, 16:10, 4:3, or 2560x1080.
+        const float boxH = std::clamp(virtW / targetAspect, 1.0f, virtH);
+        SetSlotRect(slotIdx, 0.0f, 0.0f, virtW, boxH);
+        *reinterpret_cast<float*>(dAddr + 0xD0)   = 1.0f;
+        *reinterpret_cast<uint8_t*>(dAddr + 0xD4) = 0;
+        SetSlotVisible(slotIdx, true);
+    } else {
+        // Native viewport already matches target aspect: draw no fake bars.
+        *reinterpret_cast<float*>(dAddr + 0xD0)   = 0.0f;
+        *reinterpret_cast<uint8_t*>(dAddr + 0xD4) = 0;
+        SetSlotVisible(slotIdx, false);
     }
-    SetSlotVisible(slotIdx, true);
 }
 
 void HideAllPhotoModeLayersExceptToastAndFlash() noexcept {
     // Layer 1: Guides & Scrims
-    SetLetterBoxMode(g_layout.letterBox, CompositionGuide::Off, false);
+    SetLetterBoxMode(g_layout.letterBox, CompositionGuide::Off, false, 1920.0f, 1080.0f);
     for (int id : g_layout.gridLines) SetSlotVisible(id, false);
     SetSlotVisible(g_layout.headerFade, false);
     SetSlotVisible(g_layout.footerFade, false);
@@ -1177,6 +1272,8 @@ void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
 void ApplyLiveVisualsToEntities(
     const PhotoModeUiViewModel& vm,
     float dt,
+    float virtW,
+    float virtH,
     bool hasToast,
     const char* toastMsg,
     float toastFadeAlpha,
@@ -1216,17 +1313,21 @@ void ApplyLiveVisualsToEntities(
     // ------------------------------------------------------------------------
     const bool showLetterBox =
         (vm.guide == CompositionGuide::Cinemascope239 || vm.guide == CompositionGuide::Portrait45);
-    SetLetterBoxMode(g_layout.letterBox, vm.guide, showLetterBox);
+    SetLetterBoxMode(g_layout.letterBox, vm.guide, showLetterBox, virtW, virtH);
 
     const bool showGrid =
         (vm.guide == CompositionGuide::RuleOfThirds || vm.guide == CompositionGuide::GoldenRatio);
     if (showGrid) {
         const float ratioA = (vm.guide == CompositionGuide::GoldenRatio) ? 0.382f : (1.0f / 3.0f);
         const float ratioB = 1.0f - ratioA;
-        SetSlotAnchor(g_layout.gridLines[0], ratioA, 0.0f);
-        SetSlotAnchor(g_layout.gridLines[1], ratioB, 0.0f);
+        SetSlotAnchor(g_layout.gridLines[0], ratioA, 0.5f);
+        SetSlotRect(g_layout.gridLines[0], 0.0f, 0.0f, 2.0f, virtH);
+        SetSlotAnchor(g_layout.gridLines[1], ratioB, 0.5f);
+        SetSlotRect(g_layout.gridLines[1], 0.0f, 0.0f, 2.0f, virtH);
         SetSlotAnchor(g_layout.gridLines[2], 0.5f, ratioA);
+        SetSlotRect(g_layout.gridLines[2], 0.0f, 0.0f, virtW, 2.0f);
         SetSlotAnchor(g_layout.gridLines[3], 0.5f, ratioB);
+        SetSlotRect(g_layout.gridLines[3], 0.0f, 0.0f, virtW, 2.0f);
     }
     for (int id : g_layout.gridLines) {
         SetSlotVisible(id, showGrid);
@@ -2213,7 +2314,10 @@ void __fastcall Hooked_ScreenRenderEntityRender(void* self) {
                     AdvanceUiAnimations(snap, dt);
                     shouldRenderPhotoScreen = false;
                 } else {
-                    ApplyLiveVisualsToEntities(snap, dt, hasToast, toastBuf, toastAlpha, toastFlashAlpha, toastSlideProgress);
+                    float virtW = 1920.0f;
+                    float virtH = 1080.0f;
+                    QueryVirtualScreenCanvasSeh(mScreen, virtW, virtH);
+                    ApplyLiveVisualsToEntities(snap, dt, virtW, virtH, hasToast, toastBuf, toastAlpha, toastFlashAlpha, toastSlideProgress);
                 }
             }
         }
