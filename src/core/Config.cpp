@@ -536,6 +536,26 @@ const char* FormatBoolValue(bool v) noexcept {
     return v ? "true" : "false";
 }
 
+std::string FormatFixedFloatValue(float v) {
+    const float clamped = std::isfinite(v) ? v : 1.0f;
+    const int scaled    = static_cast<int>(std::lround(static_cast<double>(clamped) * 100.0));
+    const bool neg      = (scaled < 0);
+    const int absScaled = neg ? -scaled : scaled;
+    const int whole     = absScaled / 100;
+    const int frac      = absScaled % 100;
+    std::string out;
+    if (neg && absScaled > 0) {
+        out.push_back('-');
+    }
+    out += std::to_string(whole);
+    out.push_back('.');
+    out.push_back(static_cast<char>('0' + (frac / 10)));
+    if ((frac % 10) != 0) {
+        out.push_back(static_cast<char>('0' + (frac % 10)));
+    }
+    return out;
+}
+
 const char* FormatReflexModeValue(ReflexMode mode) noexcept {
     switch (mode) {
         case ReflexMode::Off:   return "Off";
@@ -985,10 +1005,11 @@ bool Config::Save() {
     const std::string valSkipIntro               = FormatBoolValue(snap.skipIntro);
     const std::string valSinglePlayerPause       = FormatBoolValue(snap.singlePlayerPause);
     const std::string valEnableDiscordRP         = FormatBoolValue(snap.enableDiscordRichPresence);
-    const std::string valEnablePhotoMode         = FormatBoolValue(snap.enablePhotoMode);
-    const std::string valPhotoModeKeyboardKey    = FormatHexByteValue(snap.photoModeKeyboardKey);
-    const std::string valPhotoModeCaptureScale   = std::to_string(snap.photoModeCaptureScale);
-    const std::string valPhotoModeCropToGuide    = FormatBoolValue(snap.photoModeCropToGuide);
+    const std::string valEnablePhotoMode          = FormatBoolValue(snap.enablePhotoMode);
+    const std::string valPhotoModeKeyboardKey     = FormatHexByteValue(snap.photoModeKeyboardKey);
+    const std::string valPhotoModeCaptureScale    = std::to_string(snap.photoModeCaptureScale);
+    const std::string valPhotoModeCropToGuide     = FormatBoolValue(snap.photoModeCropToGuide);
+    const std::string valPhotoModeMouseSensitivity = FormatFixedFloatValue(snap.photoModeMouseSensitivity);
 
     std::string rawContent;
     {
@@ -1067,10 +1088,11 @@ bool Config::Save() {
     bool updatedSkipIntro                = false;
     bool updatedSinglePlayerPause      = false;
     bool updatedEnableDiscordRP        = false;
-    bool updatedEnablePhotoMode        = false;
-    bool updatedPhotoModeKeyboardKey   = false;
-    bool updatedPhotoModeCaptureScale  = false;
-    bool updatedPhotoModeCropToGuide   = false;
+    bool updatedEnablePhotoMode          = false;
+    bool updatedPhotoModeKeyboardKey     = false;
+    bool updatedPhotoModeCaptureScale    = false;
+    bool updatedPhotoModeCropToGuide     = false;
+    bool updatedPhotoModeMouseSensitivity = false;
     bool hasGraphicsSection            = false;
 
     std::string section;
@@ -1161,6 +1183,9 @@ bool Config::Save() {
                 } else if ((section == "photomode" || section.empty()) && key == "photomodecroptoguide") {
                     line = ReplaceKeyLineValue(line, "PhotoModeCropToGuide", valPhotoModeCropToGuide);
                     updatedPhotoModeCropToGuide = true;
+                } else if ((section == "photomode" || section.empty()) && key == "photomodemousesensitivity") {
+                    line = ReplaceKeyLineValue(line, "PhotoModeMouseSensitivity", valPhotoModeMouseSensitivity);
+                    updatedPhotoModeMouseSensitivity = true;
                 }
             }
         }
@@ -1303,6 +1328,9 @@ bool Config::Save() {
     }
     if (!updatedPhotoModeCropToGuide) {
         insertUnderSection("PhotoMode", "photomode", "PhotoModeCropToGuide = " + valPhotoModeCropToGuide);
+    }
+    if (!updatedPhotoModeMouseSensitivity) {
+        insertUnderSection("PhotoMode", "photomode", "PhotoModeMouseSensitivity = " + valPhotoModeMouseSensitivity);
     }
 
     std::string outBytes;
