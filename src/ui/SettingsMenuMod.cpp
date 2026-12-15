@@ -11,6 +11,7 @@
 #include "core/SehMemory.h"
 #include "display/DisplayAndInputFix.h"
 #include "display/Tonemapper.h"
+#include "display/UnleashedShadows.h"
 #include "display/Vbao.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
@@ -800,6 +801,7 @@ struct StagedDisplayState {
     AntiAliasingMode antiAliasing = AntiAliasingMode::SMAA;
     int aaIndex = 2;
     AmbientOcclusionMode ambientOcclusion = AmbientOcclusionMode::Default;
+    LightingQualityMode lightingQuality = LightingQualityMode::Default;
     TonemapperMode tonemapper = TonemapperMode::Default;
 };
 
@@ -837,6 +839,7 @@ std::array<void*, kMaxTrackedRenderEntities> g_activeRenderEnumEntities{};
 std::array<void*, kMaxTrackedRenderBoolEntities> g_activeRenderBoolEntities{};
 std::atomic<bool> g_applyingGraphicsPreset{false};
 std::atomic<bool> g_aoPromotedToProfile{false};
+std::atomic<bool> g_shadowPromotedToProfile{false};
 
 
 int ClampResolutionScaleStep(int rawScale) noexcept {
@@ -1410,12 +1413,14 @@ void RefreshTrackedSelectorWidgetSeh(CustomSelectorKind kind) noexcept {
     }
 }
 
-// Returns 0 = Low, 1 = Medium, 2 = High, 3 = Ultra, 4 = Custom.
-// Matches Frostbite DefaultValues.lua general quality tiers + Rivals Unleashed AA defaults.
+// Returns 0 = Low, 1 = Medium, 2 = High, 3 = Ultra, 4 = Unleashed, 5 = Custom.
+// Matches Frostbite DefaultValues.lua general quality tiers + Rivals Unleashed defaults & Unleashed preset.
 int DetectCurrentGraphicsPreset() noexcept {
     AntiAliasingMode curAa = AntiAliasingMode::SMAA;
+    TonemapperMode curTonemap = TonemapperMode::Default;
     AcquireSRWLockShared(&g_uiLock);
     curAa = g_stagedDisplay.antiAliasing;
+    curTonemap = g_stagedDisplay.tonemapper;
     ReleaseSRWLockShared(&g_uiLock);
 
     const int32_t tex    = GetProfileEnumIndexSeh(1, "TextureQuality", 3);
@@ -1429,8 +1434,15 @@ int DetectCurrentGraphicsPreset() noexcept {
     const bool headlight = GetRenderProfileBoolSeh("HeadlightShadowsEnabled", true);
     const bool mblur     = GetRenderProfileBoolSeh("MotionBlurEnabled", true);
 
-    if (tex != mesh || tex != shadow || tex != refl || tex != fx || tex != terr || tex != under) {
+    if (tex == 3 && mesh == 3 && refl == 3 && fx == 3 && terr == 3 && under == 3 &&
+        shadow == 4 && ao == 4 && curAa == AntiAliasingMode::SmaaT2x &&
+        curTonemap == TonemapperMode::GT7 && headlight && mblur) {
         return 4;
+    }
+
+    if (tex != mesh || tex != shadow || tex != refl || tex != fx || tex != terr || tex != under ||
+        curTonemap != TonemapperMode::Default) {
+        return 5;
     }
 
     switch (tex) {
@@ -1458,17 +1470,21 @@ int DetectCurrentGraphicsPreset() noexcept {
     default:
         break;
     }
-    return 4;
+    return 5;
 }
 
 void ApplyGraphicsPreset(int presetIdx) noexcept {
-    const int clampedPreset = std::clamp(presetIdx, 0, 3);
+    const int clampedPreset = std::clamp(presetIdx, 0, 4);
+    const bool isUnleashed = (clampedPreset == 4);
     const AntiAliasingMode targetAa =
-        (clampedPreset == 0) ? AntiAliasingMode::None
-      : (clampedPreset == 3) ? AntiAliasingMode::SMAA
-                             : AntiAliasingMode::FXAA;
-    const int32_t targetQuality = static_cast<int32_t>(clampedPreset);
-    const int32_t targetAo      = (clampedPreset == 0) ? 0 : (clampedPreset == 1 ? 1 : 2);
+        isUnleashed            ? AntiAliasingMode::SmaaT2x
+      : (clampedPreset == 0)   ? AntiAliasingMode::None
+      : (clampedPreset == 3)   ? AntiAliasingMode::SMAA
+                               : AntiAliasingMode::FXAA;
+    const int32_t targetQuality = isUnleashed ? 3 : static_cast<int32_t>(clampedPreset);
+    const int32_t targetShadow  = isUnleashed ? 4 : static_cast<int32_t>(clampedPreset);
+    const int32_t targetAo      = isUnleashed ? 4 : ((clampedPreset == 0) ? 0 : (clampedPreset == 1 ? 1 : 2));
+    const TonemapperMode targetTonemap = isUnleashed ? TonemapperMode::GT7 : TonemapperMode::Default;
     const bool targetHeadlights = (clampedPreset >= 2);
     const bool targetMotionBlur = (clampedPreset >= 2);
 
@@ -1477,8 +1493,10 @@ void ApplyGraphicsPreset(int presetIdx) noexcept {
     std::array<void*, kMaxTrackedRenderEntities> enumEntities{};
     std::array<void*, kMaxTrackedRenderBoolEntities> boolEntities{};
     AcquireSRWLockExclusive(&g_uiLock);
-    g_stagedDisplay.antiAliasing = targetAa;
-    g_stagedDisplay.ambientOcclusion = AmbientOcclusionMode::Default;
+    g_stagedDisplay.antiAliasing     = targetAa;
+    g_stagedDisplay.ambientOcclusion = isUnleashed ? AmbientOcclusionMode::Vbao : AmbientOcclusionMode::Default;
+    g_stagedDisplay.lightingQuality  = isUnleashed ? LightingQualityMode::Unleashed : LightingQualityMode::Default;
+    g_stagedDisplay.tonemapper       = targetTonemap;
     for (size_t i = 0; i < g_aaChoiceCount; ++i) {
         if (g_aaChoices[i].mode == targetAa) {
             g_stagedDisplay.aaIndex = static_cast<int>(i);
@@ -1492,7 +1510,6 @@ void ApplyGraphicsPreset(int presetIdx) noexcept {
     constexpr const char* kQualityEnumIds[] = {
         "TextureQuality",
         "MeshQuality",
-        "ShadowQuality",
         "ReflectionQuality",
         "EffectsQuality",
         "TerrainQuality",
@@ -1501,6 +1518,7 @@ void ApplyGraphicsPreset(int presetIdx) noexcept {
     for (const char* uid : kQualityEnumIds) {
         SetProfileEnumIndexSeh(1, uid, targetQuality);
     }
+    SetProfileEnumIndexSeh(1, "ShadowQuality", targetShadow);
     SetProfileEnumIndexSeh(1, "AmbientOcclusion", targetAo);
     SetRenderProfileBoolSeh("HeadlightShadowsEnabled", targetHeadlights);
     SetRenderProfileBoolSeh("MotionBlurEnabled", targetMotionBlur);
@@ -1541,6 +1559,7 @@ void ApplyGraphicsPreset(int presetIdx) noexcept {
     g_applyingGraphicsPreset.store(false, std::memory_order_release);
 
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::AntiAliasing);
+    RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::Tonemapper);
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::GraphicsPreset);
 }
 
@@ -1608,11 +1627,13 @@ void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApp
     cfg.resolutionScale = ClampResolutionScaleStep(state.resolutionScale);
     cfg.antiAliasing = state.antiAliasing;
     cfg.ambientOcclusion = state.ambientOcclusion;
+    cfg.lightingQuality = state.lightingQuality;
     cfg.tonemapper = state.tonemapper;
     Config::Update(cfg);
 
     display::SetTonemapperMode(cfg.tonemapper);
     display::SetVbaoEnabled(cfg.ambientOcclusion == AmbientOcclusionMode::Vbao);
+    display::SetUnleashedShadowsEnabled(cfg.lightingQuality == LightingQualityMode::Unleashed);
 
     SetRenderProfileBoolSeh("FullscreenEnabled", state.windowMode == WindowMode::Fullscreen);
     SetRenderProfileBoolSeh("VSyncEnabled", state.vsyncOn);
@@ -1641,7 +1662,7 @@ int GetCustomSelectorIndexAndCount(CustomSelectorKind kind, int& outCount) noexc
         return Config::Get().enableDiscordRichPresence ? 0 : 1; // 0 = "On" (Left), 1 = "Off" (Right)
     }
     if (kind == CustomSelectorKind::GraphicsPreset) {
-        outCount = 4; // 0..3 = Low..Ultra; 4 = Custom (CanPrev = true, CanNext = false)
+        outCount = 5; // 0..4 = Low..Unleashed; 5 = Custom (CanPrev = true, CanNext = false)
         return DetectCurrentGraphicsPreset();
     }
     if (kind == CustomSelectorKind::AudioSpeakers) {
@@ -1729,7 +1750,7 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
     }
     if (kind == CustomSelectorKind::GraphicsPreset) {
         const int cur = DetectCurrentGraphicsPreset();
-        const int target = (delta < 0) ? std::clamp(cur - 1, 0, 3) : std::clamp(cur + 1, 0, 3);
+        const int target = (delta < 0) ? std::clamp(cur - 1, 0, 4) : std::clamp(cur + 1, 0, 4);
         ApplyGraphicsPreset(target);
         return;
     }
@@ -1799,7 +1820,7 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
     }
     ReleaseSRWLockExclusive(&g_uiLock);
 
-    if (kind == CustomSelectorKind::AntiAliasing) {
+    if (kind == CustomSelectorKind::AntiAliasing || kind == CustomSelectorKind::Tonemapper) {
         RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::GraphicsPreset);
     }
 }
@@ -1891,6 +1912,7 @@ const char* FormatCustomSelectorValue(CustomSelectorKind kind) noexcept {
         case 1: sid = "ID_MENU_CONTENT_SETTINGS_MEDIUM"; break;
         case 2: sid = "ID_MENU_CONTENT_SETTINGS_HIGH";   break;
         case 3: sid = "ID_MENU_CONTENT_SETTINGS_ULTRA";  break;
+        case 4: sid = "ID_RU_UNLEASHED";                 break;
         default: break;
         }
         LocalizeSidToBuffer(sid, outBuf, kBufCap);
@@ -1963,10 +1985,35 @@ bool __fastcall Hooked_ProfileOptionsSaveSettings(void* mgr) {
         }
     }
 
+    const int32_t curShadow = GetProfileEnumIndexSeh(1, "ShadowQuality", -1);
+    const bool isExtendedShadow = (curShadow == 4);
+    if (isExtendedShadow) {
+        Config cfg = Config::Get();
+        if (cfg.lightingQuality != LightingQualityMode::Unleashed) {
+            cfg.lightingQuality = LightingQualityMode::Unleashed;
+            Config::Update(cfg);
+        }
+        display::SetUnleashedShadowsEnabled(true);
+        // Clamp to stock-valid Ultra (3) while Frostbite synchronously serializes
+        // PROFILEOPTIONS_profile so disabling the mod never crashes stock NFS14.exe.
+        SetProfileEnumIndexSeh(1, "ShadowQuality", 3);
+    } else if (curShadow == 0 || curShadow == 1 || curShadow == 2 ||
+               (curShadow == 3 && g_shadowPromotedToProfile.load(std::memory_order_acquire))) {
+        Config cfg = Config::Get();
+        if (cfg.lightingQuality != LightingQualityMode::Default) {
+            cfg.lightingQuality = LightingQualityMode::Default;
+            Config::Update(cfg);
+            display::SetUnleashedShadowsEnabled(false);
+        }
+    }
+
     const bool ok = g_saveSettingsHook->call<bool>(mgr);
 
     if (isExtendedAo) {
         SetProfileEnumIndexSeh(1, "AmbientOcclusion", curAo);
+    }
+    if (isExtendedShadow) {
+        SetProfileEnumIndexSeh(1, "ShadowQuality", curShadow);
     }
     (void)Config::Save();
     return ok;
@@ -2141,6 +2188,8 @@ void __fastcall Hooked_ProfileOptionEnumSyncOutput(void* self) {
             SafeReadCStr(optPtr + 0x18, uid) && uid) {
             if (cat == 1 && std::strcmp(uid, "AmbientOcclusion") == 0) {
                 PatchAmbientOcclusionTiers(reinterpret_cast<void*>(optPtr));
+            } else if (cat == 1 && std::strcmp(uid, "ShadowQuality") == 0) {
+                PatchShadowQualityTiers(reinterpret_cast<void*>(optPtr));
             }
             const ProfileOptionDataEnumItem* items = nullptr;
             const size_t count = ReadFbArraySpan<ProfileOptionDataEnumItem>(optPtr + 0x28, items);
@@ -2498,9 +2547,13 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
                 (curAo == 4) ? AmbientOcclusionMode::Vbao
               : (curAo == 3) ? AmbientOcclusionMode::HbaoFull
                              : AmbientOcclusionMode::Default;
+            const int32_t curShadow = GetProfileEnumIndexSeh(1, "ShadowQuality", 3);
+            const LightingQualityMode wantLighting =
+                (curShadow == 4) ? LightingQualityMode::Unleashed : LightingQualityMode::Default;
             StagedDisplayState toApply{};
             AcquireSRWLockExclusive(&g_uiLock);
             g_stagedDisplay.ambientOcclusion = wantAo;
+            g_stagedDisplay.lightingQuality  = wantLighting;
             toApply = g_stagedDisplay;
             ReleaseSRWLockExclusive(&g_uiLock);
 
@@ -2528,6 +2581,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             g_stagedDisplay.nvidiaReflex = shipped.nvidiaReflex;
             g_stagedDisplay.resolutionScale = defaultScale;
             g_stagedDisplay.ambientOcclusion = shipped.ambientOcclusion;
+            g_stagedDisplay.lightingQuality = shipped.lightingQuality;
             g_stagedDisplay.tonemapper = shipped.tonemapper;
             RebuildDisplayChoiceTablesLocked(shipped.maxFps, shipped.antiAliasing, refreshHz);
             ReleaseSRWLockExclusive(&g_uiLock);
@@ -2925,6 +2979,7 @@ void SyncStagedStateFromLiveConfig() noexcept {
     g_stagedDisplay.nvidiaReflex = cfg.nvidiaReflex;
     g_stagedDisplay.resolutionScale = clampedScale;
     g_stagedDisplay.ambientOcclusion = cfg.ambientOcclusion;
+    g_stagedDisplay.lightingQuality = cfg.lightingQuality;
     g_stagedDisplay.tonemapper = cfg.tonemapper;
     RebuildDisplayChoiceTablesLocked(cfg.maxFps, cfg.antiAliasing, refreshHz);
     g_snapshotDisplay = g_stagedDisplay;
@@ -2969,6 +3024,39 @@ void SyncAmbientOcclusionProfileFromConfig() noexcept {
         cfg.ambientOcclusion = AmbientOcclusionMode::Default;
         Config::Update(cfg);
         display::SetVbaoEnabled(false);
+        engine::RequestImmediateSettingsSync();
+    }
+}
+
+
+void SyncShadowQualityProfileFromConfig() noexcept {
+    if (g_shadowPromotedToProfile.load(std::memory_order_acquire)) {
+        return;
+    }
+    const int32_t curShadow = GetProfileEnumIndexSeh(1, "ShadowQuality", -1);
+    if (curShadow < 0) {
+        return;
+    }
+    if (g_shadowPromotedToProfile.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    Config cfg = Config::Get();
+    if (curShadow == 4) {
+        if (cfg.lightingQuality != LightingQualityMode::Unleashed) {
+            cfg.lightingQuality = LightingQualityMode::Unleashed;
+            Config::Update(cfg);
+        }
+        display::SetUnleashedShadowsEnabled(true);
+    } else if (curShadow == 3 && cfg.lightingQuality == LightingQualityMode::Unleashed) {
+        // Promote stock-safe saved Ultra (3) back to Unleashed (4) in memory.
+        SetProfileEnumIndexSeh(1, "ShadowQuality", 4);
+        display::SetUnleashedShadowsEnabled(true);
+    } else if ((curShadow == 0 || curShadow == 1 || curShadow == 2) &&
+               cfg.lightingQuality != LightingQualityMode::Default) {
+        // User lowered Lighting Quality in stock; respect it and clear stale Unleashed override.
+        cfg.lightingQuality = LightingQualityMode::Default;
+        Config::Update(cfg);
+        display::SetUnleashedShadowsEnabled(false);
         engine::RequestImmediateSettingsSync();
     }
 }

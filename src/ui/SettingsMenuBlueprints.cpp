@@ -243,6 +243,33 @@ void PatchAmbientOcclusionTiers(void* aoOptionEnumAsset) noexcept {
     }
 }
 
+void PatchShadowQualityTiers(void* shadowOptionEnumAsset) noexcept {
+    if (!shadowOptionEnumAsset) {
+        return;
+    }
+    const auto optAddr = reinterpret_cast<uintptr_t>(shadowOptionEnumAsset);
+    const ProfileOptionDataEnumItem* oldItems = nullptr;
+    const size_t count = ReadFbArraySpan<ProfileOptionDataEnumItem>(optAddr + 0x28, oldItems);
+    if (count >= 5) {
+        SyncShadowQualityProfileFromConfig();
+        return;
+    }
+    if (count != 4 || !oldItems) {
+        return;
+    }
+    ProfileOptionDataEnumItem items[5]{};
+    items[0] = oldItems[0]; // Low
+    items[1] = oldItems[1]; // Medium
+    items[2] = oldItems[2]; // High
+    items[3] = oldItems[3]; // Ultra
+    items[4].displayName = "ID_RU_UNLEASHED";
+    items[4].isDefault = false;
+    if (auto* newArr = AllocFbArray(items, 5)) {
+        WriteFieldSafe<ProfileOptionDataEnumItem*>(optAddr + 0x28, newArr);
+        SyncShadowQualityProfileFromConfig();
+    }
+}
+
 namespace {
 
 
@@ -1451,16 +1478,18 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
         }
     }
 
-    // Resolve & patch hidden Frostbite ProfileOptionDataEnum assets + AmbientOcclusion extended tiers
+    // Resolve & patch hidden Frostbite ProfileOptionDataEnum assets + extended AO & Lighting tiers
     void* texQualityOpt   = FindRenderProfileOptionDataSeh("TextureQuality");
     void* meshQualityOpt  = FindRenderProfileOptionDataSeh("MeshQuality");
     void* terrainQualOpt  = FindRenderProfileOptionDataSeh("TerrainQuality");
     void* undergrowthOpt  = FindRenderProfileOptionDataSeh("UndergrowthQuality");
     void* ambientOccOpt   = FindRenderProfileOptionDataSeh("AmbientOcclusion");
+    void* shadowQualOpt   = FindRenderProfileOptionDataSeh("ShadowQuality");
 
     PatchRenderEnumItemsDefaultUltra(meshQualityOpt);
     PatchRenderEnumItemsDefaultUltra(undergrowthOpt);
     PatchAmbientOcclusionTiers(ambientOccOpt);
+    PatchShadowQualityTiers(shadowQualOpt);
 
     // Build custom row widgets & interface DataContainers
     void* windowModeIface = CreateSelectorListInterfaceData(

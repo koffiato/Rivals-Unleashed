@@ -5,6 +5,7 @@
 #include "display/AntiLag2.h"
 #include "display/NvidiaReflex.h"
 #include "display/ResampleFix.h"
+#include "display/UnleashedShadows.h"
 #include "display/Vbao.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -61,6 +62,7 @@ constexpr uintptr_t kClassInfoDxDisplaySettings        = 0x141F8A060ULL;
 constexpr uintptr_t kClassInfoTerrainStreamingSettings = 0x141F90E30ULL;
 constexpr uintptr_t kClassInfoVisualTerrainSettings    = 0x141F92350ULL;
 constexpr uintptr_t kClassInfoWorldRenderSettings       = 0x141F9BBC0ULL;
+constexpr uintptr_t kClassInfoWorldRenderSettingsBase   = 0x141F9BC20ULL;
 constexpr uintptr_t kClassInfoGlobalPostProcessSettings = 0x141F8D1F0ULL;
 constexpr uintptr_t kClassInfoAudioSettings             = 0x142022C60ULL;
 constexpr uintptr_t kGameRenderSettingsGlobalPtr        = 0x141A4A8E0ULL;
@@ -191,9 +193,30 @@ constexpr size_t kFallbackOffRenderResolutionScale          = 0x18ULL;
 constexpr size_t kFallbackOffRenderFullscreen               = 0x94ULL;
 constexpr size_t kFallbackOffRenderForceVsyncEnable         = 0x95ULL;
 
+constexpr size_t kFallbackOffWrShadowmapResolution          = 0x050ULL; // Uint32
+constexpr size_t kFallbackOffWrShadowmapQuality             = 0x054ULL; // Uint32
+constexpr size_t kFallbackOffWrShadowmapSliceCount          = 0x05CULL; // Uint32
+constexpr size_t kFallbackOffWrShadowmapFirstSliceScale     = 0x064ULL; // Float32
+constexpr size_t kFallbackOffWrShadowmapViewDistance        = 0x068ULL; // Float32
+constexpr size_t kFallbackOffWrShadowmapsEnable             = 0x0F0ULL; // Boolean
+constexpr size_t kFallbackOffWrTransShadowmapsEnable        = 0x0F1ULL; // Boolean
+constexpr size_t kFallbackOffWrShadowmapTransBlendEnable    = 0x0F9ULL; // Boolean
+constexpr size_t kFallbackOffWrDxShadowmap16BitEnable       = 0x0FDULL; // Boolean
+constexpr size_t kFallbackOffWrDxSpotShadowmap16BitEnable   = 0x0FEULL; // Boolean
+constexpr size_t kFallbackOffWrSpotShadowmapResolution      = 0x1D4ULL; // Uint32
+constexpr size_t kFallbackOffWrSpotShadowmapLevel           = 0x1E0ULL; // QualityLevel (Int32)
 constexpr size_t kFallbackOffWrPostProcessAaMode            = 0x244ULL;
 constexpr size_t kFallbackOffWrRenderScaleResampleMode      = 0x24CULL;
 constexpr size_t kFallbackOffWrRenderScaleResampleEnable    = 0x2BCULL;
+
+constexpr uint32_t kUnleashedSunShadowResolution            = 4096u;
+constexpr uint32_t kUnleashedSpotShadowResolution           = 1024u;
+constexpr float    kUnleashedShadowFirstSliceScale          = 0.32f;
+constexpr float    kUnleashedShadowViewDistance             = 350.0f;
+constexpr float    kStockShadowFirstSliceScale              = 0.25f;
+constexpr uint32_t kStockSpotShadowResolution               = 512u;
+constexpr uint32_t kStockMaxSunShadowResolution             = 2048u;
+constexpr float    kStockMaxShadowViewDistance              = 250.0f;
 
 constexpr size_t kFallbackOffGppsDynamicAoMethod            = 0x16CULL; // DynamicAOMethod (0=SSAO, 1=HBAO)
 constexpr size_t kFallbackOffGppsDynamicAoEnable            = 0x201ULL; // Boolean
@@ -305,6 +328,18 @@ struct SettingsReflectionCache {
     size_t offForceVsyncEnable                = 0; // +0x95 (Boolean)
 
     const fb::ClassInfo* ciWorldRenderSettings = nullptr;
+    size_t offWrShadowmapResolution            = kFallbackOffWrShadowmapResolution;
+    size_t offWrShadowmapQuality               = kFallbackOffWrShadowmapQuality;
+    size_t offWrShadowmapSliceCount            = kFallbackOffWrShadowmapSliceCount;
+    size_t offWrShadowmapFirstSliceScale       = kFallbackOffWrShadowmapFirstSliceScale;
+    size_t offWrShadowmapViewDistance          = kFallbackOffWrShadowmapViewDistance;
+    size_t offWrShadowmapsEnable               = kFallbackOffWrShadowmapsEnable;
+    size_t offWrTransShadowmapsEnable          = kFallbackOffWrTransShadowmapsEnable;
+    size_t offWrShadowmapTransBlendEnable      = kFallbackOffWrShadowmapTransBlendEnable;
+    size_t offWrDxShadowmap16BitEnable         = kFallbackOffWrDxShadowmap16BitEnable;
+    size_t offWrDxSpotShadowmap16BitEnable     = kFallbackOffWrDxSpotShadowmap16BitEnable;
+    size_t offWrSpotShadowmapResolution        = kFallbackOffWrSpotShadowmapResolution;
+    size_t offWrSpotShadowmapLevel             = kFallbackOffWrSpotShadowmapLevel;
     size_t offPostProcessAaMode                = 0; // +0x244 (PostProcessAAMode / Int32)
     size_t offRenderScaleResampleMode          = 0; // +0x24C (ScaleResampleMode / Int32)
     size_t offRenderScaleResampleEnable        = 0; // +0x2BC (Boolean)
@@ -358,6 +393,7 @@ bool g_savedResampleValid   = false;
 uint8_t g_savedResampleEnable = 0u;
 int32_t g_savedResampleMode   = 2;
 bool g_prevAoOverrideApplied  = false;
+bool g_prevShadowOverrideApplied = false;
 SRWLOCK g_refreshRateCacheLock = SRWLOCK_INIT;
 HMONITOR g_cachedRefreshMonitor = nullptr;
 double g_cachedRefreshRateHz    = 0.0;
@@ -1247,8 +1283,9 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
     const auto* ciWin    = reinterpret_cast<const fb::ClassInfo*>(kClassInfoWindowSettings);
     const auto* ciDx     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoDxDisplaySettings);
     const auto* ciRender = reinterpret_cast<const fb::ClassInfo*>(kClassInfoGameRenderSettings);
-    const auto* ciWorld  = reinterpret_cast<const fb::ClassInfo*>(kClassInfoWorldRenderSettings);
-    const auto* ciGpps   = reinterpret_cast<const fb::ClassInfo*>(kClassInfoGlobalPostProcessSettings);
+    const auto* ciWorld     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoWorldRenderSettings);
+    const auto* ciWorldBase = reinterpret_cast<const fb::ClassInfo*>(kClassInfoWorldRenderSettingsBase);
+    const auto* ciGpps      = reinterpret_cast<const fb::ClassInfo*>(kClassInfoGlobalPostProcessSettings);
     const auto* ciVt     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoVisualTerrainSettings);
     const auto* ciTs     = reinterpret_cast<const fb::ClassInfo*>(kClassInfoTerrainStreamingSettings);
     const auto* ciAudio  = reinterpret_cast<const fb::ClassInfo*>(kClassInfoAudioSettings);
@@ -1302,9 +1339,21 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
 
     const char* wrName = SafeGetClassInfoName(*cache, ciWorld);
     if (wrName && std::strcmp(wrName, "WorldRenderSettings") == 0 && ciWorld->getSize() >= 0x2C0) {
-        g_settingsMeta.ciWorldRenderSettings       = ciWorld;
-        g_settingsMeta.offPostProcessAaMode        = FindVerifiedEnumOrInt32FieldOffset(*cache, ciWorld, "WorldRenderSettings", "PostProcessAntialiasingMode", "PostProcessAAMode", kFallbackOffWrPostProcessAaMode);
-        g_settingsMeta.offRenderScaleResampleMode  = FindVerifiedEnumOrInt32FieldOffset(*cache, ciWorld, "WorldRenderSettings", "RenderScaleResampleMode", "ScaleResampleMode", kFallbackOffWrRenderScaleResampleMode);
+        g_settingsMeta.ciWorldRenderSettings        = ciWorld;
+        g_settingsMeta.offWrShadowmapResolution     = FindVerifiedInt32FieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "ShadowmapResolution", kFallbackOffWrShadowmapResolution);
+        g_settingsMeta.offWrShadowmapQuality        = FindVerifiedInt32FieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "ShadowmapQuality", kFallbackOffWrShadowmapQuality);
+        g_settingsMeta.offWrShadowmapSliceCount     = FindVerifiedInt32FieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "ShadowmapSliceCount", kFallbackOffWrShadowmapSliceCount);
+        g_settingsMeta.offWrShadowmapFirstSliceScale = FindVerifiedFloat32FieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "ShadowmapFirstSliceScale", kFallbackOffWrShadowmapFirstSliceScale);
+        g_settingsMeta.offWrShadowmapViewDistance   = FindVerifiedFloat32FieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "ShadowmapViewDistance", kFallbackOffWrShadowmapViewDistance);
+        g_settingsMeta.offWrShadowmapsEnable        = FindVerifiedBoolFieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "ShadowmapsEnable", kFallbackOffWrShadowmapsEnable);
+        g_settingsMeta.offWrTransShadowmapsEnable   = FindVerifiedBoolFieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "TransparencyShadowmapsEnable", kFallbackOffWrTransShadowmapsEnable);
+        g_settingsMeta.offWrShadowmapTransBlendEnable = FindVerifiedBoolFieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "ShadowmapTransitionBlendEnable", kFallbackOffWrShadowmapTransBlendEnable);
+        g_settingsMeta.offWrDxShadowmap16BitEnable  = FindVerifiedBoolFieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "DxShadowmap16BitEnable", kFallbackOffWrDxShadowmap16BitEnable);
+        g_settingsMeta.offWrDxSpotShadowmap16BitEnable = FindVerifiedBoolFieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "DxSpotLightShadowmap16BitEnable", kFallbackOffWrDxSpotShadowmap16BitEnable);
+        g_settingsMeta.offWrSpotShadowmapResolution = FindVerifiedInt32FieldOffset(*cache, ciWorld, "WorldRenderSettings", "SpotLightShadowmapResolution", kFallbackOffWrSpotShadowmapResolution);
+        g_settingsMeta.offWrSpotShadowmapLevel      = FindVerifiedEnumOrInt32FieldOffset(*cache, ciWorld, "WorldRenderSettings", "SpotLightShadowmapLevel", "QualityLevel", kFallbackOffWrSpotShadowmapLevel);
+        g_settingsMeta.offPostProcessAaMode         = FindVerifiedEnumOrInt32FieldOffset(*cache, ciWorld, "WorldRenderSettings", "PostProcessAntialiasingMode", "PostProcessAAMode", kFallbackOffWrPostProcessAaMode);
+        g_settingsMeta.offRenderScaleResampleMode   = FindVerifiedEnumOrInt32FieldOffset(*cache, ciWorld, "WorldRenderSettings", "RenderScaleResampleMode", "ScaleResampleMode", kFallbackOffWrRenderScaleResampleMode);
         g_settingsMeta.offRenderScaleResampleEnable = FindVerifiedBoolFieldOffset(*cache, ciWorld, "WorldRenderSettings", "RenderScaleResampleEnable", kFallbackOffWrRenderScaleResampleEnable);
     }
 
@@ -1586,7 +1635,8 @@ void ApplySettingsToContainer(
     void* rawContainer,
     bool forceDisplayRequery,
     bool enforceFullscreenFlags,
-    bool* outRestoredResample = nullptr) {
+    bool* outRestoredResample = nullptr,
+    bool* outRestoredShadow = nullptr) {
     if (!typeInfo || !rawContainer) {
         return;
     }
@@ -1904,6 +1954,7 @@ void ApplySettingsToContainer(
 
     if (typeInfo == g_settingsMeta.ciWorldRenderSettings) {
         const int32_t desiredAa = std::clamp(static_cast<int32_t>(cfg.antiAliasing), 0, 5);
+        const bool wantUnleashedShadows = (cfg.lightingQuality == LightingQualityMode::Unleashed);
         const float tempOverride = g_tempResolutionScaleOverride.load(std::memory_order_acquire);
         const bool isTempOverride = std::isfinite(tempOverride) && tempOverride > 0.0f;
         const float desiredScale = isTempOverride
@@ -1919,6 +1970,140 @@ void ApplySettingsToContainer(
                 const int32_t prevAa = *aaPtr;
                 *aaPtr = desiredAa;
                 log::Info("SettingsManager: set WorldRenderSettings.PostProcessAntialiasingMode: %d -> %d", prevAa, desiredAa);
+            }
+        }
+        if (wantUnleashedShadows) {
+            bool shadowChanged = false;
+            auto setU32 = [&](size_t off, uint32_t val) {
+                if (off != 0) {
+                    auto* p = reinterpret_cast<uint32_t*>(bytes + off);
+                    if (*p != val) {
+                        *p = val;
+                        shadowChanged = true;
+                    }
+                }
+            };
+            auto setI32 = [&](size_t off, int32_t val) {
+                if (off != 0) {
+                    auto* p = reinterpret_cast<int32_t*>(bytes + off);
+                    if (*p != val) {
+                        *p = val;
+                        shadowChanged = true;
+                    }
+                }
+            };
+            auto setF32 = [&](size_t off, float val) {
+                if (off != 0) {
+                    auto* p = reinterpret_cast<float*>(bytes + off);
+                    if (!std::isfinite(*p) || std::fabs(*p - val) > 0.0005f) {
+                        *p = val;
+                        shadowChanged = true;
+                    }
+                }
+            };
+            auto setU8 = [&](size_t off, uint8_t val) {
+                if (off != 0) {
+                    auto* p = reinterpret_cast<uint8_t*>(bytes + off);
+                    if (*p != val) {
+                        *p = val;
+                        shadowChanged = true;
+                    }
+                }
+            };
+
+            // Graphics.lua only defines ShadowQuality tiers 0..3 (Low..Ultra); tier 4 (Unleashed)
+            // upgrades sun CSM to 4096 D24S8 with 350m reach & wider C0 (0.32x) and spot shadows
+            // to 1024 D24S8, triggering live target reallocation in WorldRenderer::validateSettings.
+            setU32(g_settingsMeta.offWrShadowmapResolution, kUnleashedSunShadowResolution);
+            setU32(g_settingsMeta.offWrShadowmapQuality, 1u);
+            setU32(g_settingsMeta.offWrShadowmapSliceCount, 4u);
+            setF32(g_settingsMeta.offWrShadowmapFirstSliceScale, kUnleashedShadowFirstSliceScale);
+            setF32(g_settingsMeta.offWrShadowmapViewDistance, kUnleashedShadowViewDistance);
+            setU8(g_settingsMeta.offWrShadowmapsEnable, 1u);
+            setU8(g_settingsMeta.offWrTransShadowmapsEnable, 1u);
+            setU8(g_settingsMeta.offWrShadowmapTransBlendEnable, 1u);
+            setU8(g_settingsMeta.offWrDxShadowmap16BitEnable, 0u);
+            setU8(g_settingsMeta.offWrDxSpotShadowmap16BitEnable, 0u);
+            setU32(g_settingsMeta.offWrSpotShadowmapResolution, kUnleashedSpotShadowResolution);
+            setI32(g_settingsMeta.offWrSpotShadowmapLevel, 3);
+
+            if (shadowChanged) {
+                log::Info(
+                    "SettingsManager: configured WorldRenderSettings for Unleashed shadows "
+                    "(Sun=%u D24S8, ViewDist=%.0fm, FirstSlice=%.2f, Spot=%u D24S8)",
+                    kUnleashedSunShadowResolution,
+                    kUnleashedShadowViewDistance,
+                    kUnleashedShadowFirstSliceScale,
+                    kUnleashedSpotShadowResolution);
+            }
+            g_prevShadowOverrideApplied = true;
+        } else if (g_prevShadowOverrideApplied) {
+            bool restoredAny = false;
+            if (g_settingsMeta.offWrShadowmapFirstSliceScale != 0) {
+                auto* p = reinterpret_cast<float*>(bytes + g_settingsMeta.offWrShadowmapFirstSliceScale);
+                if (!std::isfinite(*p) || std::fabs(*p - kStockShadowFirstSliceScale) > 0.0005f) {
+                    *p = kStockShadowFirstSliceScale;
+                    restoredAny = true;
+                }
+            }
+            if (g_settingsMeta.offWrDxShadowmap16BitEnable != 0) {
+                auto* p = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offWrDxShadowmap16BitEnable);
+                if (*p != 1u) {
+                    *p = 1u;
+                    restoredAny = true;
+                }
+            }
+            if (g_settingsMeta.offWrDxSpotShadowmap16BitEnable != 0) {
+                auto* p = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offWrDxSpotShadowmap16BitEnable);
+                if (*p != 1u) {
+                    *p = 1u;
+                    restoredAny = true;
+                }
+            }
+            if (g_settingsMeta.offWrSpotShadowmapResolution != 0) {
+                auto* p = reinterpret_cast<uint32_t*>(bytes + g_settingsMeta.offWrSpotShadowmapResolution);
+                if (*p != kStockSpotShadowResolution) {
+                    *p = kStockSpotShadowResolution;
+                    restoredAny = true;
+                }
+            }
+            if (g_settingsMeta.offWrShadowmapResolution != 0) {
+                auto* p = reinterpret_cast<uint32_t*>(bytes + g_settingsMeta.offWrShadowmapResolution);
+                if (*p > kStockMaxSunShadowResolution) {
+                    *p = kStockMaxSunShadowResolution;
+                    restoredAny = true;
+                }
+            }
+            if (g_settingsMeta.offWrShadowmapViewDistance != 0) {
+                auto* p = reinterpret_cast<float*>(bytes + g_settingsMeta.offWrShadowmapViewDistance);
+                if (!std::isfinite(*p) || *p > kStockMaxShadowViewDistance) {
+                    *p = kStockMaxShadowViewDistance;
+                    restoredAny = true;
+                }
+            }
+            if (restoredAny) {
+                log::Info("SettingsManager: restored stock WorldRenderSettings shadow targets (D16, FirstSlice=0.25, Spot=512)");
+            }
+            if (outRestoredShadow) {
+                *outRestoredShadow = true;
+            } else {
+                g_prevShadowOverrideApplied = false;
+            }
+        }
+        if (!wantUnleashedShadows &&
+            g_settingsMeta.offWrShadowmapResolution != 0 &&
+            g_settingsMeta.offWrShadowmapQuality != 0) {
+            // Retail bug fix: Graphics.lua sends "WorldRender.ShadowmapQuality QualityLevel_Low..Ultra",
+            // but ShadowmapQuality (+0x54) is reflected as Uint32 (decimal parser 0x1401285B0 rejects
+            // enum strings), leaving Low (608px) stuck on Pcf4x4 (1) instead of Pcf1x1 (0).
+            const uint32_t curRes = *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offWrShadowmapResolution);
+            const uint32_t wantQuality = (curRes <= 608u) ? 0u : 1u;
+            auto* qualPtr = reinterpret_cast<uint32_t*>(bytes + g_settingsMeta.offWrShadowmapQuality);
+            if (*qualPtr != wantQuality) {
+                const uint32_t prevQual = *qualPtr;
+                *qualPtr = wantQuality;
+                log::Info("SettingsManager: fixed WorldRenderSettings.ShadowmapQuality: %u -> %u (res=%u)",
+                          prevQual, wantQuality, curRes);
             }
         }
         if (needResample) {
@@ -1958,6 +2143,7 @@ void ApplySettingsToContainer(
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
+        display::SetUnleashedShadowsEnabled(wantUnleashedShadows);
         if (!needResample) {
             display::ReleaseResampleCache();
         }
@@ -2092,6 +2278,7 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
     uintptr_t syncedWorldRenderAddr = 0;
     uintptr_t syncedAudioAddr       = 0;
     bool restoredResample           = false;
+    bool restoredShadow             = false;
     for (const fb::ClassInfo* ci : targets) {
         if (!ci) {
             continue;
@@ -2101,7 +2288,7 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
         uintptr_t contVft = 0;
         if (ValidateSettingsContainerSeh(contAddr, ci->getSize(), contVft) &&
             mem::IsRangeWithin(contVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
-            ApplySettingsToContainer(ci, container, forceDisplayRequery, enforceFullscreenFlags, &restoredResample);
+            ApplySettingsToContainer(ci, container, forceDisplayRequery, enforceFullscreenFlags, &restoredResample, &restoredShadow);
             if (ci == g_settingsMeta.ciGameRenderSettings) {
                 syncedGameRenderAddr = contAddr;
             } else if (ci == g_settingsMeta.ciWorldRenderSettings) {
@@ -2152,7 +2339,8 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
                     reinterpret_cast<void*>(globalWrs),
                     forceDisplayRequery,
                     enforceFullscreenFlags,
-                    &restoredResample);
+                    &restoredResample,
+                    &restoredShadow);
             }
         }
     }
@@ -2177,12 +2365,17 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
         }
     }
 
-    if (restoredResample) {
+    if (restoredResample || restoredShadow) {
         AcquireSRWLockExclusive(&g_settingsSyncLock);
-        const float activeTemp = g_tempResolutionScaleOverride.load(std::memory_order_acquire);
-        if (!std::isfinite(activeTemp) || activeTemp <= 0.0f) {
-            g_pendingResampleRestore.store(false, std::memory_order_release);
-            g_savedResampleValid = false;
+        if (restoredResample) {
+            const float activeTemp = g_tempResolutionScaleOverride.load(std::memory_order_acquire);
+            if (!std::isfinite(activeTemp) || activeTemp <= 0.0f) {
+                g_pendingResampleRestore.store(false, std::memory_order_release);
+                g_savedResampleValid = false;
+            }
+        }
+        if (restoredShadow) {
+            g_prevShadowOverrideApplied = false;
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
     }
@@ -2202,6 +2395,7 @@ void SyncResolutionScaleContainersOnly() {
     uintptr_t syncedGameRenderAddr  = 0;
     uintptr_t syncedWorldRenderAddr = 0;
     bool restoredResample           = false;
+    bool restoredShadow             = false;
     const fb::ClassInfo* const targets[] = {
         g_settingsMeta.ciGameRenderSettings,
         g_settingsMeta.ciWorldRenderSettings,
@@ -2215,7 +2409,7 @@ void SyncResolutionScaleContainersOnly() {
         uintptr_t contVft = 0;
         if (ValidateSettingsContainerSeh(contAddr, ci->getSize(), contVft) &&
             mem::IsRangeWithin(contVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
-            ApplySettingsToContainer(ci, container, false, false, &restoredResample);
+            ApplySettingsToContainer(ci, container, false, false, &restoredResample, &restoredShadow);
             if (ci == g_settingsMeta.ciGameRenderSettings) {
                 syncedGameRenderAddr = contAddr;
             } else if (ci == g_settingsMeta.ciWorldRenderSettings) {
@@ -2260,17 +2454,23 @@ void SyncResolutionScaleContainersOnly() {
                     reinterpret_cast<void*>(globalWrs),
                     false,
                     false,
-                    &restoredResample);
+                    &restoredResample,
+                    &restoredShadow);
             }
         }
     }
 
-    if (restoredResample) {
+    if (restoredResample || restoredShadow) {
         AcquireSRWLockExclusive(&g_settingsSyncLock);
-        const float activeTemp = g_tempResolutionScaleOverride.load(std::memory_order_acquire);
-        if (!std::isfinite(activeTemp) || activeTemp <= 0.0f) {
-            g_pendingResampleRestore.store(false, std::memory_order_release);
-            g_savedResampleValid = false;
+        if (restoredResample) {
+            const float activeTemp = g_tempResolutionScaleOverride.load(std::memory_order_acquire);
+            if (!std::isfinite(activeTemp) || activeTemp <= 0.0f) {
+                g_pendingResampleRestore.store(false, std::memory_order_release);
+                g_savedResampleValid = false;
+            }
+        }
+        if (restoredShadow) {
+            g_prevShadowOverrideApplied = false;
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
     }

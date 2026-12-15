@@ -94,6 +94,7 @@ add_library(ru_common STATIC
     src/display/SamplerBiasFix.cpp
     src/display/SmaaT2xFix.cpp
     src/display/Tonemapper.cpp
+    src/display/UnleashedShadows.cpp
     src/display/Vbao.cpp
     src/photomode/PhotoMode.cpp
     src/photomode/PhotoModeCamera.cpp

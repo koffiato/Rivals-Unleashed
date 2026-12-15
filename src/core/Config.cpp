@@ -249,6 +249,27 @@ const char* FormatAmbientOcclusionValue(AmbientOcclusionMode mode) noexcept {
     }
 }
 
+bool TryParseLightingQuality(std::string_view raw, LightingQualityMode& outMode) {
+    const std::string tok = NormalizeToken(raw);
+    if (tok == "default" || tok == "stock" || tok == "vanilla" || tok == "off" || tok == "ultra" || tok == "0") {
+        outMode = LightingQualityMode::Default;
+        return true;
+    }
+    if (tok == "unleashed" || tok == "pcss" || tok == "on" || tok == "true" || tok == "1") {
+        outMode = LightingQualityMode::Unleashed;
+        return true;
+    }
+    return false;
+}
+
+const char* FormatLightingQualityValue(LightingQualityMode mode) noexcept {
+    switch (mode) {
+    case LightingQualityMode::Unleashed: return "Unleashed";
+    case LightingQualityMode::Default:
+    default:                             return "Default";
+    }
+}
+
 int ParseMasterVolume(std::string_view raw, int fallback) {
     std::string v = Unquote(raw);
     if (!v.empty() && v.back() == '%') {
@@ -447,6 +468,11 @@ Config SanitizeConfig(Config cfg) noexcept {
     const int ao = static_cast<int>(cfg.ambientOcclusion);
     if (ao < static_cast<int>(AmbientOcclusionMode::Default) || ao > static_cast<int>(AmbientOcclusionMode::Vbao)) {
         cfg.ambientOcclusion = AmbientOcclusionMode::Default;
+    }
+
+    const int lq = static_cast<int>(cfg.lightingQuality);
+    if (lq < static_cast<int>(LightingQualityMode::Default) || lq > static_cast<int>(LightingQualityMode::Unleashed)) {
+        cfg.lightingQuality = LightingQualityMode::Default;
     }
 
     cfg.resolutionScale = std::clamp(cfg.resolutionScale, 50, 150);
@@ -740,6 +766,13 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 }
                 continue;
             }
+            if (key == "lightingquality" || key == "shadowquality") {
+                LightingQualityMode parsedLq = loaded.lightingQuality;
+                if (TryParseLightingQuality(val, parsedLq)) {
+                    loaded.lightingQuality = parsedLq;
+                }
+                continue;
+            }
             if (key == "antilag2") {
                 loaded.antiLag2 = ParseBool(val, loaded.antiLag2);
                 continue;
@@ -941,6 +974,7 @@ bool Config::Save() {
     const std::string valResolutionScale  = std::to_string(snap.resolutionScale);
     const std::string valAmbientOcclusion = FormatAmbientOcclusionValue(snap.ambientOcclusion);
     const std::string valLegacyHbaoFull   = FormatBoolValue(snap.ambientOcclusion == AmbientOcclusionMode::HbaoFull);
+    const std::string valLightingQuality  = FormatLightingQualityValue(snap.lightingQuality);
     const std::string valTonemapper       = FormatTonemapperValue(snap.tonemapper);
     const std::string valMasterVolume    = std::to_string(snap.masterVolume);
     const std::string valSpeakers        = FormatAudioSpeakersValue(snap.speakers);
@@ -1022,6 +1056,7 @@ bool Config::Save() {
     bool updatedAntiAliasing    = false;
     bool updatedResolutionScale  = false;
     bool updatedAmbientOcclusion = false;
+    bool updatedLightingQuality  = false;
     bool updatedTonemapper       = false;
     bool updatedMasterVolume    = false;
     bool updatedSpeakers        = false;
@@ -1080,6 +1115,9 @@ bool Config::Save() {
                     updatedAmbientOcclusion = true;
                 } else if (isDisplayGraphicsOrFramerate && key == "hbaofull") {
                     line = ReplaceKeyLineValue(line, "HbaoFull", valLegacyHbaoFull);
+                } else if (isDisplayGraphicsOrFramerate && (key == "lightingquality" || key == "shadowquality")) {
+                    line = ReplaceKeyLineValue(line, "LightingQuality", valLightingQuality);
+                    updatedLightingQuality = true;
                 } else if (isDisplayGraphicsOrFramerate && key == "tonemapper") {
                     line = ReplaceKeyLineValue(line, "Tonemapper", valTonemapper);
                     updatedTonemapper = true;
@@ -1204,6 +1242,13 @@ bool Config::Save() {
             insertUnderSection("Graphics", "graphics", "AmbientOcclusion = " + valAmbientOcclusion);
         } else {
             insertUnderSection("DisplayAndInput", "displayandinput", "AmbientOcclusion = " + valAmbientOcclusion);
+        }
+    }
+    if (!updatedLightingQuality) {
+        if (hasGraphicsSection) {
+            insertUnderSection("Graphics", "graphics", "LightingQuality = " + valLightingQuality);
+        } else {
+            insertUnderSection("DisplayAndInput", "displayandinput", "LightingQuality = " + valLightingQuality);
         }
     }
     if (!updatedTonemapper) {

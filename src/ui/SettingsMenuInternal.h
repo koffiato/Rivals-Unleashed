@@ -230,6 +230,7 @@ void LocalizeSidToBuffer(const char* sid, char* outBuf, uint32_t bufSize) noexce
 
 // SettingsMenuBlueprints.cpp
 void PatchAmbientOcclusionTiers(void* aoOptionEnumAsset) noexcept;
+void PatchShadowQualityTiers(void* shadowOptionEnumAsset) noexcept;
 void OnPreInstantiateBlueprint(void* dataBusPtr, const char* rawAssetName);
 
 // SettingsMenuMod.cpp
@@ -243,5 +244,6 @@ float StickDeadzoneToSliderNorm(int deadzonePercent) noexcept;
 void RegisterEnumSelectorBinding(const void* listIfaceData, const void* optionAsset) noexcept;
 void SyncStagedStateFromLiveConfig() noexcept;
 void SyncAmbientOcclusionProfileFromConfig() noexcept;
+void SyncShadowQualityProfileFromConfig() noexcept;
 
 } // namespace ru::ui::detail

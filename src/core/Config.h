@@ -45,6 +45,11 @@ enum class AmbientOcclusionMode : int {
     Vbao = 2,     // Cosine-Weighted Visibility Bitmask AO + Jimenez multi-bounce
 };
 
+enum class LightingQualityMode : int {
+    Default = 0,   // Use in-game stock Lighting Quality tier (Low / Medium / High / Ultra)
+    Unleashed = 1, // 4096 D24S8 CSM (350m), 1024 D24S8 spot shadows, real 0.533 deg sun-disc PCSS
+};
+
 struct Config {
     int maxFps = -1;             // -1 = display refresh rate, 0 = unlimited, >=30 = custom FPS cap
     int vsync = -1;              // -1 = game default, 0 = force off, 1 = force on
@@ -57,6 +62,7 @@ struct Config {
     AntiAliasingMode antiAliasing = AntiAliasingMode::SMAA;
     int resolutionScale = 100;
     AmbientOcclusionMode ambientOcclusion = AmbientOcclusionMode::Default;
+    LightingQualityMode lightingQuality = LightingQualityMode::Default;
     TonemapperMode tonemapper = TonemapperMode::Default;
     bool enableImpulseTriggers = true;
     bool muteControllerRumbleOnKeyboard = true;

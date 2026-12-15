@@ -23,6 +23,7 @@
 #include "display/SamplerBiasFix.h"
 #include "display/SmaaT2xFix.h"
 #include "display/Tonemapper.h"
+#include "display/UnleashedShadows.h"
 #include "display/Vbao.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/CasBundleCacheFix.h"
@@ -290,6 +291,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         []() { display::ShutdownTonemapper(); },
     },
     {
+        "UnleashedShadows",
+        [](const Config&) { display::InstallUnleashedShadows(); },
+        []() { display::ShutdownUnleashedShadows(); },
+    },
+    {
         "Vbao",
         [](const Config&) { display::InstallVbao(); },
         []() { display::ShutdownVbao(); },
@@ -345,7 +351,7 @@ void InitializeAllSubsystems() {
 
     const Config& cfg = Config::Get();
     log::Info(
-        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, Reflex=%d, WinMode=%d, FlipModel=%d, AA=%d, ResScale=%d, AO=%d, Tonemapper=%d, ImpulseTriggers=%d, MuteKbRumble=%d, Deadzone=%d%%, SkipPopups=%d, BlazeRedirector=%s, SkipIntro=%d, SPPause=%d, DiscordRP=%d, Watchdog=%d",
+        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, Reflex=%d, WinMode=%d, FlipModel=%d, AA=%d, ResScale=%d, AO=%d, Tonemapper=%d, Lighting=%d, ImpulseTriggers=%d, MuteKbRumble=%d, Deadzone=%d%%, SkipPopups=%d, BlazeRedirector=%s, SkipIntro=%d, SPPause=%d, DiscordRP=%d, Watchdog=%d",
         GetBuildTargetName(),
         cfg.maxFps,
         cfg.vsync,
@@ -357,6 +363,7 @@ void InitializeAllSubsystems() {
         cfg.resolutionScale,
         static_cast<int>(cfg.ambientOcclusion),
         static_cast<int>(cfg.tonemapper),
+        static_cast<int>(cfg.lightingQuality),
         cfg.enableImpulseTriggers ? 1 : 0,
         cfg.muteControllerRumbleOnKeyboard ? 1 : 0,
         cfg.stickDeadzone,
