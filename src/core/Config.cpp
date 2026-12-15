@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "core/Config.h"
+#include "core/Logger.h"
+#include "core/Memory.h"
 #include "core/NoDestruct.h"
 
 #include <windows.h>
@@ -8,6 +10,7 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -18,13 +21,53 @@
 namespace ru {
 namespace {
 
+enum class IniLoadOutcome : int {
+    NotFound   = 0,
+    OpenFailed = 1,
+    Loaded     = 2,
+};
+
+struct IniLoadReport {
+    static constexpr size_t kMaxWarnings = 16u;
+    IniLoadOutcome outcome            = IniLoadOutcome::NotFound;
+    DWORD          openError          = 0u;
+    bool           usedLegacyDebugLog = false;
+    uint32_t       warningCount       = 0u;
+    uint32_t       droppedWarnings    = 0u;
+    char           warnings[kMaxWarnings][256]{};
+};
+
 SRWLOCK g_configLock = SRWLOCK_INIT;
 SRWLOCK g_saveLock = SRWLOCK_INIT;
 Config g_config{};
-char g_invalidBlazeRedirector[256]{};
+IniLoadReport g_loadReport{};
 std::atomic<bool> g_singlePlayerPauseEnabled{true};
 ru::NoDestruct<std::filesystem::path> g_iniPath{};
 static_assert(std::is_trivially_destructible_v<decltype(g_iniPath)>);
+
+void RecordLoadWarning(
+    IniLoadReport& rep,
+    size_t lineNum,
+    const char* keyName,
+    std::string_view rawVal,
+    const char* expectedHint) noexcept {
+    if (rep.warningCount >= IniLoadReport::kMaxWarnings) {
+        ++rep.droppedWarnings;
+        return;
+    }
+    const int valLen = static_cast<int>((std::min)(rawVal.size(), static_cast<size_t>(80u)));
+    std::snprintf(
+        rep.warnings[rep.warningCount],
+        sizeof(rep.warnings[0]),
+        "Config: line %zu ignored invalid %s='%.*s' (%s).",
+        lineNum,
+        keyName,
+        valLen,
+        rawVal.data(),
+        expectedHint);
+    rep.warnings[rep.warningCount][sizeof(rep.warnings[0]) - 1u] = '\0';
+    ++rep.warningCount;
+}
 
 std::string Trim(std::string_view sv) {
     size_t first = 0;
@@ -87,28 +130,56 @@ std::string StripInlineComment(std::string_view line) {
     return Trim(line);
 }
 
-bool ParseBool(std::string_view raw, bool fallback) {
+bool TryParseBool(std::string_view raw, bool& outVal) {
     const std::string v = ToLowerAscii(Unquote(raw));
     if (v == "1" || v == "true" || v == "yes" || v == "on") {
+        outVal = true;
         return true;
     }
     if (v == "0" || v == "false" || v == "no" || v == "off") {
-        return false;
+        outVal = false;
+        return true;
     }
-    return fallback;
+    return false;
 }
 
-int ParseInt(std::string_view raw, int fallback) {
+bool TryParseInt(std::string_view raw, int& outVal) {
     const std::string v = Unquote(raw);
     if (v.empty()) {
-        return fallback;
+        return false;
     }
     char* endPtr = nullptr;
     const long parsed = std::strtol(v.c_str(), &endPtr, 10);
     if (endPtr == v.c_str() || *endPtr != '\0') {
-        return fallback;
+        return false;
     }
-    return static_cast<int>(parsed);
+    outVal = static_cast<int>(parsed);
+    return true;
+}
+
+bool TryParseLogLevel(std::string_view raw, LogLevel& outLevel) {
+    const std::string tok = NormalizeToken(raw);
+    if (tok == "off" || tok == "none" || tok == "disabled" || tok == "false" || tok == "0") {
+        outLevel = LogLevel::Off;
+        return true;
+    }
+    if (tok == "error" || tok == "err" || tok == "fatal" || tok == "1") {
+        outLevel = LogLevel::Error;
+        return true;
+    }
+    if (tok == "warn" || tok == "warning" || tok == "2") {
+        outLevel = LogLevel::Warn;
+        return true;
+    }
+    if (tok == "info" || tok == "normal" || tok == "default" || tok == "3") {
+        outLevel = LogLevel::Info;
+        return true;
+    }
+    if (tok == "debug" || tok == "verbose" || tok == "trace" || tok == "all" || tok == "4") {
+        outLevel = LogLevel::Debug;
+        return true;
+    }
+    return false;
 }
 
 bool TryParseWindowMode(std::string_view raw, WindowMode& outMode) {
@@ -291,37 +362,39 @@ const char* FormatReflectionQualityValue(ReflectionQualityMode mode) noexcept {
     }
 }
 
-int ParseMasterVolume(std::string_view raw, int fallback) {
+bool TryParseMasterVolume(std::string_view raw, int& outVol) {
     std::string v = Unquote(raw);
     if (!v.empty() && v.back() == '%') {
         v = Trim(std::string_view(v).substr(0, v.size() - 1));
     }
     if (v.empty()) {
-        return fallback;
+        return false;
     }
     if (v.find('.') != std::string::npos) {
         char* endPtr = nullptr;
         const double d = std::strtod(v.c_str(), &endPtr);
         if (endPtr != v.c_str() && *endPtr == '\0' && std::isfinite(d)) {
-            return std::clamp(static_cast<int>(std::lround(d)), 0, 100);
+            outVol = std::clamp(static_cast<int>(std::lround(d)), 0, 100);
+            return true;
         }
-        return fallback;
+        return false;
     }
     char* endPtr = nullptr;
     const long parsed = std::strtol(v.c_str(), &endPtr, 10);
     if (endPtr == v.c_str() || *endPtr != '\0') {
-        return fallback;
+        return false;
     }
-    return std::clamp(static_cast<int>(parsed), 0, 100);
+    outVol = std::clamp(static_cast<int>(parsed), 0, 100);
+    return true;
 }
 
-int ParseStickDeadzone(std::string_view raw, int fallback) {
+bool TryParseStickDeadzone(std::string_view raw, int& outDeadzone) {
     std::string v = Unquote(raw);
     if (!v.empty() && v.back() == '%') {
         v = Trim(std::string_view(v).substr(0, v.size() - 1));
     }
     if (v.empty()) {
-        return fallback;
+        return false;
     }
     if (v.find('.') != std::string::npos) {
         char* endPtr = nullptr;
@@ -330,19 +403,21 @@ int ParseStickDeadzone(std::string_view raw, int fallback) {
             const int pct = (d <= 1.0)
                                 ? static_cast<int>(std::lround(d * 100.0))
                                 : static_cast<int>(std::lround(d));
-            return std::clamp(pct, 0, 30);
+            outDeadzone = std::clamp(pct, 0, 30);
+            return true;
         }
-        return fallback;
+        return false;
     }
     char* endPtr = nullptr;
     const long parsed = std::strtol(v.c_str(), &endPtr, 10);
     if (endPtr == v.c_str() || *endPtr != '\0') {
-        return fallback;
+        return false;
     }
-    return std::clamp(static_cast<int>(parsed), 0, 30);
+    outDeadzone = std::clamp(static_cast<int>(parsed), 0, 30);
+    return true;
 }
 
-float ParsePhotoModeMouseSensitivity(std::string_view raw, float fallback) {
+bool TryParsePhotoModeMouseSensitivity(std::string_view raw, float& outSens) {
     std::string v = Unquote(raw);
     bool isPercent = false;
     if (!v.empty() && v.back() == '%') {
@@ -350,24 +425,25 @@ float ParsePhotoModeMouseSensitivity(std::string_view raw, float fallback) {
         v = Trim(std::string_view(v).substr(0, v.size() - 1));
     }
     if (v.empty()) {
-        return fallback;
+        return false;
     }
     char* endPtr = nullptr;
     const double d = std::strtod(v.c_str(), &endPtr);
     if (endPtr == v.c_str() || *endPtr != '\0' || !std::isfinite(d) || d <= 0.0) {
-        return fallback;
+        return false;
     }
     const double val = isPercent ? (d / 100.0) : d;
-    return std::clamp(static_cast<float>(val), 0.1f, 5.0f);
+    outSens = std::clamp(static_cast<float>(val), 0.1f, 5.0f);
+    return true;
 }
 
-int ParseResolutionScale(std::string_view raw, int fallback) {
+bool TryParseResolutionScale(std::string_view raw, int& outScale) {
     std::string v = Unquote(raw);
     if (!v.empty() && v.back() == '%') {
         v = Trim(std::string_view(v).substr(0, v.size() - 1));
     }
     if (v.empty()) {
-        return fallback;
+        return false;
     }
 
     if (v.find('.') != std::string::npos) {
@@ -377,33 +453,36 @@ int ParseResolutionScale(std::string_view raw, int fallback) {
             const int pct = (d <= 5.0)
                                 ? static_cast<int>(std::lround(d * 100.0))
                                 : static_cast<int>(std::lround(d));
-            return std::clamp(pct, 50, 150);
+            outScale = std::clamp(pct, 50, 150);
+            return true;
         }
-        return fallback;
+        return false;
     }
 
     char* endPtr = nullptr;
     const long parsed = std::strtol(v.c_str(), &endPtr, 10);
     if (endPtr == v.c_str() || *endPtr != '\0') {
-        return fallback;
+        return false;
     }
-    return std::clamp(static_cast<int>(parsed), 50, 150);
+    outScale = std::clamp(static_cast<int>(parsed), 50, 150);
+    return true;
 }
 
-int ParsePhotoModeKeyboardKey(std::string_view raw, int fallback) {
+bool TryParsePhotoModeKeyboardKey(std::string_view raw, int& outKey) {
     const std::string v = Unquote(raw);
     if (v.empty()) {
-        return fallback;
+        return false;
     }
     char* endPtr = nullptr;
     const long parsed = std::strtol(v.c_str(), &endPtr, 0);
     if (endPtr == v.c_str() || *endPtr != '\0') {
-        return fallback;
+        return false;
     }
     if (parsed < 2 || parsed > 0xFE) {
-        return fallback;
+        return false;
     }
-    return static_cast<int>(parsed);
+    outKey = static_cast<int>(parsed);
+    return true;
 }
 
 void ParseBlazeRedirector(std::string_view raw, char (&out)[256]) noexcept {
@@ -442,22 +521,29 @@ std::string FormatHexByteValue(int value) {
     return out;
 }
 
-int ParsePhotoModeCaptureScale(std::string_view raw, int fallback) {
+bool TryParsePhotoModeCaptureScale(std::string_view raw, int& outScale) {
     std::string tok = NormalizeToken(raw);
     if (!tok.empty() && tok.back() == '%') {
         tok.pop_back();
     }
     if (tok == "current" || tok == "native" || tok == "default" || tok == "100" || tok == "0") {
-        return 0;
+        outScale = 0;
+        return true;
     }
     if (tok == "150" || tok == "1.5" || tok == "1.5x" || tok == "1") {
-        return 1;
+        outScale = 1;
+        return true;
     }
     if (tok == "200" || tok == "2.0" || tok == "2x" || tok == "2") {
-        return 2;
+        outScale = 2;
+        return true;
     }
-    const int parsed = ParseInt(raw, fallback);
-    return std::clamp(parsed, 0, 2);
+    int parsed = 0;
+    if (TryParseInt(raw, parsed)) {
+        outScale = std::clamp(parsed, 0, 2);
+        return true;
+    }
+    return false;
 }
 
 Config SanitizeConfig(Config cfg) noexcept {
@@ -519,6 +605,11 @@ Config SanitizeConfig(Config cfg) noexcept {
     if (cfg.photoModeKeyboardKey < 2 || cfg.photoModeKeyboardKey > 0xFE) {
         cfg.photoModeKeyboardKey = 0x3C; // DIK_F2
     }
+    const int ll = static_cast<int>(cfg.logLevel);
+    if (ll < static_cast<int>(LogLevel::Off) || ll > static_cast<int>(LogLevel::Debug)) {
+        cfg.logLevel = LogLevel::Info;
+    }
+
     cfg.photoModeCaptureScale = std::clamp(cfg.photoModeCaptureScale, 0, 2);
     cfg.blazeRedirector[sizeof(cfg.blazeRedirector) - 1u] = '\0';
     char sanitizedRedirector[256]{};
@@ -684,23 +775,57 @@ void Config::SetSinglePlayerPauseEnabled(bool enabled) noexcept {
     ReleaseSRWLockExclusive(&g_configLock);
 }
 
-bool Config::ConsumeInvalidBlazeRedirector(char* outBuf, size_t outCap) noexcept {
-    AcquireSRWLockExclusive(&g_configLock);
-    const bool hadInvalid = (g_invalidBlazeRedirector[0] != '\0');
-    if (hadInvalid && outBuf && outCap > 0) {
-        const size_t len = std::strlen(g_invalidBlazeRedirector);
-        const size_t copyLen = (len < outCap - 1u) ? len : (outCap - 1u);
-        std::memcpy(outBuf, g_invalidBlazeRedirector, copyLen);
-        outBuf[copyLen] = '\0';
+void Config::FlushLoadDiagnostics() noexcept {
+    IniLoadReport report{};
+    Config snap{};
+    std::filesystem::path iniPathSnap{};
+    {
+        AcquireSRWLockExclusive(&g_configLock);
+        report      = g_loadReport;
+        snap        = g_config;
+        iniPathSnap = *g_iniPath;
+        g_loadReport.warningCount       = 0u;
+        g_loadReport.droppedWarnings    = 0u;
+        g_loadReport.usedLegacyDebugLog = false;
+        ReleaseSRWLockExclusive(&g_configLock);
     }
-    g_invalidBlazeRedirector[0] = '\0';
-    ReleaseSRWLockExclusive(&g_configLock);
-    return hadInvalid;
+
+    const std::string pathUtf8 = ru::mem::WideToUtf8(iniPathSnap.native());
+    if (report.outcome == IniLoadOutcome::OpenFailed) {
+        log::Error(
+            "Config: failed to open '%s' (err=%lu); using built-in defaults (LogLevel=%s, MaxFps=%d).",
+            pathUtf8.c_str(),
+            static_cast<unsigned long>(report.openError),
+            log::FormatLogLevel(snap.logLevel),
+            snap.maxFps);
+    } else if (report.outcome == IniLoadOutcome::NotFound) {
+        log::Info(
+            "RivalsUnleashed.ini not found; using built-in defaults (LogLevel=%s, MaxFps=%d).",
+            log::FormatLogLevel(snap.logLevel),
+            snap.maxFps);
+    } else {
+        log::Info(
+            "Loaded configuration from %s (LogLevel=%s).",
+            pathUtf8.c_str(),
+            log::FormatLogLevel(snap.logLevel));
+    }
+
+    if (report.usedLegacyDebugLog) {
+        log::Debug(
+            "Config: mapped legacy DebugLog key to LogLevel=%s (prefer LogLevel = Off|Error|Warn|Info|Debug under [Diagnostics]).",
+            log::FormatLogLevel(snap.logLevel));
+    }
+    for (uint32_t i = 0; i < report.warningCount; ++i) {
+        log::Warn("%s", report.warnings[i]);
+    }
+    if (report.droppedWarnings > 0u) {
+        log::Warn("Config: %u additional INI warning(s) omitted.", report.droppedWarnings);
+    }
 }
 
 bool Config::Load(const std::filesystem::path& iniPath) {
     Config loaded{};
-    char rejectedRedirector[256]{};
+    IniLoadReport report{};
 
     std::error_code ec;
     const bool fileExists = std::filesystem::exists(iniPath, ec) && !ec;
@@ -714,8 +839,10 @@ bool Config::Load(const std::filesystem::path& iniPath) {
     }
 
     if (!fileExists) {
+        report.outcome = IniLoadOutcome::NotFound;
         AcquireSRWLockExclusive(&g_configLock);
-        g_config = loaded;
+        g_config     = loaded;
+        g_loadReport = report;
         g_singlePlayerPauseEnabled.store(loaded.singlePlayerPause, std::memory_order_release);
         ReleaseSRWLockExclusive(&g_configLock);
         return false;
@@ -723,19 +850,27 @@ bool Config::Load(const std::filesystem::path& iniPath) {
 
     std::ifstream file(iniPath, std::ios::in | std::ios::binary);
     if (!file.is_open()) {
+        report.outcome   = IniLoadOutcome::OpenFailed;
+        report.openError = GetLastError();
         AcquireSRWLockExclusive(&g_configLock);
-        g_config = loaded;
+        g_config     = loaded;
+        g_loadReport = report;
         g_singlePlayerPauseEnabled.store(loaded.singlePlayerPause, std::memory_order_release);
         ReleaseSRWLockExclusive(&g_configLock);
         return false;
     }
 
+    report.outcome = IniLoadOutcome::Loaded;
+
     std::string section;
     std::string line;
+    size_t lineNum = 0;
     bool firstLine = true;
     bool hasAmbientOcclusionKey = false;
+    bool hasLogLevelKey = false;
 
     while (std::getline(file, line)) {
+        ++lineNum;
         if (firstLine) {
             firstLine = false;
             if (line.size() >= 3 &&
@@ -776,6 +911,8 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 WindowMode parsedMode = loaded.windowMode;
                 if (TryParseWindowMode(val, parsedMode)) {
                     loaded.windowMode = parsedMode;
+                } else {
+                    RecordLoadWarning(report, lineNum, "WindowMode", val, "expected windowed|borderless|fullscreen");
                 }
                 continue;
             }
@@ -783,11 +920,18 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 AntiAliasingMode parsedAa = loaded.antiAliasing;
                 if (TryParseAntiAliasing(val, parsedAa)) {
                     loaded.antiAliasing = parsedAa;
+                } else {
+                    RecordLoadWarning(report, lineNum, "AntiAliasing", val, "expected none|fxaalow|fxaamedium|fxaa|smaa|smaat2x");
                 }
                 continue;
             }
             if (key == "resolutionscale") {
-                loaded.resolutionScale = ParseResolutionScale(val, loaded.resolutionScale);
+                int parsedScale = loaded.resolutionScale;
+                if (TryParseResolutionScale(val, parsedScale)) {
+                    loaded.resolutionScale = parsedScale;
+                } else {
+                    RecordLoadWarning(report, lineNum, "ResolutionScale", val, "expected 50..150");
+                }
                 continue;
             }
             if (key == "ambientocclusion") {
@@ -795,13 +939,19 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 if (TryParseAmbientOcclusion(val, parsedAo)) {
                     loaded.ambientOcclusion = parsedAo;
                     hasAmbientOcclusionKey = true;
+                } else {
+                    RecordLoadWarning(report, lineNum, "AmbientOcclusion", val, "expected Default|HbaoFull|VBAO");
                 }
                 continue;
             }
             if (key == "hbaofull") {
                 if (!hasAmbientOcclusionKey) {
-                    const bool legacyFull = ParseBool(val, loaded.ambientOcclusion == AmbientOcclusionMode::HbaoFull);
-                    loaded.ambientOcclusion = legacyFull ? AmbientOcclusionMode::HbaoFull : AmbientOcclusionMode::Default;
+                    bool legacyFull = false;
+                    if (TryParseBool(val, legacyFull)) {
+                        loaded.ambientOcclusion = legacyFull ? AmbientOcclusionMode::HbaoFull : AmbientOcclusionMode::Default;
+                    } else {
+                        RecordLoadWarning(report, lineNum, "HbaoFull", val, "expected true|false");
+                    }
                 }
                 continue;
             }
@@ -809,6 +959,8 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 TonemapperMode parsedTm = loaded.tonemapper;
                 if (TryParseTonemapper(val, parsedTm)) {
                     loaded.tonemapper = parsedTm;
+                } else {
+                    RecordLoadWarning(report, lineNum, "Tonemapper", val, "expected Default|AgX|GT7");
                 }
                 continue;
             }
@@ -816,6 +968,8 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 LightingQualityMode parsedLq = loaded.lightingQuality;
                 if (TryParseLightingQuality(val, parsedLq)) {
                     loaded.lightingQuality = parsedLq;
+                } else {
+                    RecordLoadWarning(report, lineNum, "LightingQuality", val, "expected Default|Unleashed");
                 }
                 continue;
             }
@@ -823,17 +977,26 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 ReflectionQualityMode parsedRq = loaded.reflectionQuality;
                 if (TryParseReflectionQuality(val, parsedRq)) {
                     loaded.reflectionQuality = parsedRq;
+                } else {
+                    RecordLoadWarning(report, lineNum, "ReflectionQuality", val, "expected Default|Unleashed");
                 }
                 continue;
             }
             if (key == "antilag2") {
-                loaded.antiLag2 = ParseBool(val, loaded.antiLag2);
+                bool b = loaded.antiLag2;
+                if (TryParseBool(val, b)) {
+                    loaded.antiLag2 = b;
+                } else {
+                    RecordLoadWarning(report, lineNum, "AntiLag2", val, "expected true|false");
+                }
                 continue;
             }
             if (key == "reflex") {
                 ReflexMode parsedReflex = loaded.nvidiaReflex;
                 if (TryParseReflexMode(val, parsedReflex)) {
                     loaded.nvidiaReflex = parsedReflex;
+                } else {
+                    RecordLoadWarning(report, lineNum, "Reflex", val, "expected Off|On|Boost");
                 }
                 continue;
             }
@@ -852,17 +1015,21 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                     continue;
                 }
 
-                int fps = ParseInt(val, loaded.maxFps);
-                if (fps < 0) {
-                    fps = -1;
-                } else if (fps == 0) {
-                    fps = 0;
-                } else if (fps < 30) {
-                    fps = 30;
-                } else if (fps > 10000) {
-                    fps = 10000;
+                int fps = 0;
+                if (TryParseInt(val, fps)) {
+                    if (fps < 0) {
+                        fps = -1;
+                    } else if (fps == 0) {
+                        fps = 0;
+                    } else if (fps < 30) {
+                        fps = 30;
+                    } else if (fps > 10000) {
+                        fps = 10000;
+                    }
+                    loaded.maxFps = fps;
+                } else {
+                    RecordLoadWarning(report, lineNum, "MaxFps", val, "expected -1, 0, >=30, auto, or unlimited");
                 }
-                loaded.maxFps = fps;
                 continue;
             }
             if (key == "vsync") {
@@ -872,8 +1039,12 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 } else if (lowVal == "false" || lowVal == "off" || lowVal == "no") {
                     loaded.vsync = 0;
                 } else {
-                    const int vs = ParseInt(val, loaded.vsync);
-                    loaded.vsync = std::clamp(vs, -1, 1);
+                    int vs = 0;
+                    if (TryParseInt(val, vs)) {
+                        loaded.vsync = std::clamp(vs, -1, 1);
+                    } else {
+                        RecordLoadWarning(report, lineNum, "VSync", val, "expected -1|0|1|true|false");
+                    }
                 }
                 continue;
             }
@@ -881,13 +1052,20 @@ bool Config::Load(const std::filesystem::path& iniPath) {
 
         if (section == "audio" || section.empty()) {
             if (key == "mastervolume") {
-                loaded.masterVolume = ParseMasterVolume(val, loaded.masterVolume);
+                int vol = loaded.masterVolume;
+                if (TryParseMasterVolume(val, vol)) {
+                    loaded.masterVolume = vol;
+                } else {
+                    RecordLoadWarning(report, lineNum, "MasterVolume", val, "expected 0..100");
+                }
                 continue;
             }
             if (key == "speakers") {
                 AudioSpeakersMode parsedSpeakers = loaded.speakers;
                 if (TryParseAudioSpeakers(val, parsedSpeakers)) {
                     loaded.speakers = parsedSpeakers;
+                } else {
+                    RecordLoadWarning(report, lineNum, "Speakers", val, "expected Stereo|Headphones|5.1|7.1");
                 }
                 continue;
             }
@@ -895,90 +1073,172 @@ bool Config::Load(const std::filesystem::path& iniPath) {
 
         if (section == "displayandinput" || section.empty()) {
             if (key == "useflipmodel") {
-                loaded.useFlipModel = ParseBool(val, loaded.useFlipModel);
+                bool b = loaded.useFlipModel;
+                if (TryParseBool(val, b)) {
+                    loaded.useFlipModel = b;
+                } else {
+                    RecordLoadWarning(report, lineNum, "UseFlipModel", val, "expected true|false");
+                }
                 continue;
             }
             if (key == "enableimpulsetriggers") {
-                loaded.enableImpulseTriggers = ParseBool(val, loaded.enableImpulseTriggers);
+                bool b = loaded.enableImpulseTriggers;
+                if (TryParseBool(val, b)) {
+                    loaded.enableImpulseTriggers = b;
+                } else {
+                    RecordLoadWarning(report, lineNum, "EnableImpulseTriggers", val, "expected true|false");
+                }
                 continue;
             }
             if (key == "mutecontrollerrumbleonkeyboard") {
-                loaded.muteControllerRumbleOnKeyboard = ParseBool(val, loaded.muteControllerRumbleOnKeyboard);
+                bool b = loaded.muteControllerRumbleOnKeyboard;
+                if (TryParseBool(val, b)) {
+                    loaded.muteControllerRumbleOnKeyboard = b;
+                } else {
+                    RecordLoadWarning(report, lineNum, "MuteControllerRumbleOnKeyboard", val, "expected true|false");
+                }
                 continue;
             }
             if (key == "stickdeadzone") {
-                loaded.stickDeadzone = ParseStickDeadzone(val, loaded.stickDeadzone);
+                int dz = loaded.stickDeadzone;
+                if (TryParseStickDeadzone(val, dz)) {
+                    loaded.stickDeadzone = dz;
+                } else {
+                    RecordLoadWarning(report, lineNum, "StickDeadzone", val, "expected 0..30");
+                }
                 continue;
             }
         }
 
         if (section == "gameplay" || section.empty()) {
             if (key == "skipservershutdownpopups") {
-                loaded.skipServerShutdownPopups = ParseBool(val, loaded.skipServerShutdownPopups);
+                bool b = loaded.skipServerShutdownPopups;
+                if (TryParseBool(val, b)) {
+                    loaded.skipServerShutdownPopups = b;
+                } else {
+                    RecordLoadWarning(report, lineNum, "SkipServerShutdownPopups", val, "expected true|false");
+                }
                 continue;
             }
             if (key == "blazeredirector") {
                 ParseBlazeRedirector(val, loaded.blazeRedirector);
                 const std::string unquoted = Unquote(val);
                 if (!unquoted.empty() && loaded.blazeRedirector[0] == '\0') {
-                    const size_t copyLen = (std::min)(unquoted.size(), sizeof(rejectedRedirector) - 1u);
-                    std::memcpy(rejectedRedirector, unquoted.data(), copyLen);
-                    rejectedRedirector[copyLen] = '\0';
-                } else {
-                    rejectedRedirector[0] = '\0';
+                    RecordLoadWarning(report, lineNum, "BlazeRedirector", unquoted, "expected bare hostname or IPv4 without scheme or port");
                 }
                 continue;
             }
             if (key == "skipintro") {
-                loaded.skipIntro = ParseBool(val, loaded.skipIntro);
+                bool b = loaded.skipIntro;
+                if (TryParseBool(val, b)) {
+                    loaded.skipIntro = b;
+                } else {
+                    RecordLoadWarning(report, lineNum, "SkipIntro", val, "expected true|false");
+                }
                 continue;
             }
             if (key == "singleplayerpause") {
-                loaded.singlePlayerPause = ParseBool(val, loaded.singlePlayerPause);
+                bool b = loaded.singlePlayerPause;
+                if (TryParseBool(val, b)) {
+                    loaded.singlePlayerPause = b;
+                } else {
+                    RecordLoadWarning(report, lineNum, "SinglePlayerPause", val, "expected true|false");
+                }
                 continue;
             }
         }
 
         if (section == "discord" || section.empty()) {
             if (key == "enablediscordrichpresence") {
-                loaded.enableDiscordRichPresence = ParseBool(val, loaded.enableDiscordRichPresence);
+                bool b = loaded.enableDiscordRichPresence;
+                if (TryParseBool(val, b)) {
+                    loaded.enableDiscordRichPresence = b;
+                } else {
+                    RecordLoadWarning(report, lineNum, "EnableDiscordRichPresence", val, "expected true|false");
+                }
                 continue;
             }
         }
 
         if (section == "photomode" || section.empty()) {
             if (key == "enablephotomode") {
-                loaded.enablePhotoMode = ParseBool(val, loaded.enablePhotoMode);
+                bool b = loaded.enablePhotoMode;
+                if (TryParseBool(val, b)) {
+                    loaded.enablePhotoMode = b;
+                } else {
+                    RecordLoadWarning(report, lineNum, "EnablePhotoMode", val, "expected true|false");
+                }
                 continue;
             }
             if (key == "photomodekeyboardkey") {
-                loaded.photoModeKeyboardKey =
-                    ParsePhotoModeKeyboardKey(val, loaded.photoModeKeyboardKey);
+                int k = loaded.photoModeKeyboardKey;
+                if (TryParsePhotoModeKeyboardKey(val, k)) {
+                    loaded.photoModeKeyboardKey = k;
+                } else {
+                    RecordLoadWarning(report, lineNum, "PhotoModeKeyboardKey", val, "expected DIK scancode 0x02..0xFE");
+                }
                 continue;
             }
             if (key == "photomodecapturescale") {
-                loaded.photoModeCaptureScale =
-                    ParsePhotoModeCaptureScale(val, loaded.photoModeCaptureScale);
+                int cs = loaded.photoModeCaptureScale;
+                if (TryParsePhotoModeCaptureScale(val, cs)) {
+                    loaded.photoModeCaptureScale = cs;
+                } else {
+                    RecordLoadWarning(report, lineNum, "PhotoModeCaptureScale", val, "expected 0|1|2 or 100|150|200");
+                }
                 continue;
             }
             if (key == "photomodecroptoguide") {
-                loaded.photoModeCropToGuide = ParseBool(val, loaded.photoModeCropToGuide);
+                bool b = loaded.photoModeCropToGuide;
+                if (TryParseBool(val, b)) {
+                    loaded.photoModeCropToGuide = b;
+                } else {
+                    RecordLoadWarning(report, lineNum, "PhotoModeCropToGuide", val, "expected true|false");
+                }
                 continue;
             }
             if (key == "photomodemousesensitivity") {
-                loaded.photoModeMouseSensitivity =
-                    ParsePhotoModeMouseSensitivity(val, loaded.photoModeMouseSensitivity);
+                float sens = loaded.photoModeMouseSensitivity;
+                if (TryParsePhotoModeMouseSensitivity(val, sens)) {
+                    loaded.photoModeMouseSensitivity = sens;
+                } else {
+                    RecordLoadWarning(report, lineNum, "PhotoModeMouseSensitivity", val, "expected 0.1..5.0");
+                }
                 continue;
             }
         }
 
         if (section == "diagnostics" || section.empty()) {
+            if (key == "loglevel") {
+                LogLevel parsedLevel = loaded.logLevel;
+                if (TryParseLogLevel(val, parsedLevel)) {
+                    loaded.logLevel = parsedLevel;
+                    hasLogLevelKey = true;
+                    report.usedLegacyDebugLog = false;
+                } else {
+                    RecordLoadWarning(report, lineNum, "LogLevel", val, "expected Off|Error|Warn|Info|Debug");
+                }
+                continue;
+            }
             if (key == "debuglog") {
-                loaded.debugLog = ParseBool(val, loaded.debugLog);
+                if (!hasLogLevelKey) {
+                    bool dbg = false;
+                    if (TryParseBool(val, dbg)) {
+                        loaded.logLevel = dbg ? LogLevel::Debug : LogLevel::Info;
+                        report.usedLegacyDebugLog = true;
+                    } else {
+                        RecordLoadWarning(report, lineNum, "DebugLog", val, "expected true|false");
+                    }
+                }
                 continue;
             }
             if (key == "hangwatchdog") {
-                loaded.hangWatchdog = ParseBool(val, loaded.hangWatchdog);
+                bool b = loaded.hangWatchdog;
+                if (TryParseBool(val, b)) {
+                    loaded.hangWatchdog = b;
+                } else {
+                    RecordLoadWarning(report, lineNum, "HangWatchdog", val, "expected true|false");
+                }
                 continue;
             }
         }
@@ -987,8 +1247,8 @@ bool Config::Load(const std::filesystem::path& iniPath) {
     loaded = SanitizeConfig(loaded);
 
     AcquireSRWLockExclusive(&g_configLock);
-    g_config = loaded;
-    std::memcpy(g_invalidBlazeRedirector, rejectedRedirector, sizeof(g_invalidBlazeRedirector));
+    g_config     = loaded;
+    g_loadReport = report;
     g_singlePlayerPauseEnabled.store(loaded.singlePlayerPause, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_configLock);
     return true;
@@ -1051,17 +1311,28 @@ bool Config::Save() {
         if (std::filesystem::exists(targetPath, ec) && !ec) {
             std::ifstream in(targetPath, std::ios::in | std::ios::binary);
             if (!in.is_open()) {
+                log::Error(
+                    "Config: failed to read existing INI '%s' before save (err=%lu).",
+                    ru::mem::WideToUtf8(targetPath.native()).c_str(),
+                    static_cast<unsigned long>(GetLastError()));
                 return false;
             }
             in.seekg(0, std::ios::end);
             const std::streamoff sz = in.tellg();
             if (sz < 0 || sz >= (4 * 1024 * 1024)) {
+                log::Error(
+                    "Config: refusing to overwrite invalid/oversized INI '%s' (%lld bytes).",
+                    ru::mem::WideToUtf8(targetPath.native()).c_str(),
+                    static_cast<long long>(sz));
                 return false;
             }
             if (sz > 0) {
                 rawContent.resize(static_cast<size_t>(sz));
                 in.seekg(0, std::ios::beg);
                 if (!in.read(rawContent.data(), sz) || in.gcount() != sz) {
+                    log::Error(
+                        "Config: short read while loading '%s' before save.",
+                        ru::mem::WideToUtf8(targetPath.native()).c_str());
                     return false;
                 }
             }
@@ -1397,6 +1668,7 @@ bool Config::Save() {
 
     std::filesystem::path tmpPath = targetPath;
     tmpPath += L".tmp";
+    DWORD atomicSaveErr = 0u;
     {
         std::ofstream tmpOut(tmpPath, std::ios::out | std::ios::binary | std::ios::trunc);
         if (tmpOut.is_open()) {
@@ -1408,23 +1680,45 @@ bool Config::Save() {
                         tmpPath.c_str(),
                         targetPath.c_str(),
                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE) {
+                    log::Debug("Config: saved settings to %s.", ru::mem::WideToUtf8(targetPath.native()).c_str());
                     return true;
                 }
+                atomicSaveErr = GetLastError();
             } else {
+                atomicSaveErr = GetLastError();
                 tmpOut.close();
             }
             std::error_code rmEc;
             std::filesystem::remove(tmpPath, rmEc);
+        } else {
+            atomicSaveErr = GetLastError();
         }
     }
 
+    log::Warn(
+        "Config: atomic INI save to '%s' failed (err=%lu); falling back to direct write.",
+        ru::mem::WideToUtf8(targetPath.native()).c_str(),
+        static_cast<unsigned long>(atomicSaveErr));
+
     std::ofstream directOut(targetPath, std::ios::out | std::ios::binary | std::ios::trunc);
     if (!directOut.is_open()) {
+        log::Error(
+            "Config: failed to write '%s' (err=%lu).",
+            ru::mem::WideToUtf8(targetPath.native()).c_str(),
+            static_cast<unsigned long>(GetLastError()));
         return false;
     }
     directOut.write(outBytes.data(), static_cast<std::streamsize>(outBytes.size()));
     directOut.flush();
-    return directOut.good();
+    if (!directOut.good()) {
+        log::Error(
+            "Config: write error while flushing '%s' (err=%lu).",
+            ru::mem::WideToUtf8(targetPath.native()).c_str(),
+            static_cast<unsigned long>(GetLastError()));
+        return false;
+    }
+    log::Debug("Config: saved settings directly to %s.", ru::mem::WideToUtf8(targetPath.native()).c_str());
+    return true;
 }
 
 } // namespace ru

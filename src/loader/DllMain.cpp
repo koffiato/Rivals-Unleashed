@@ -363,7 +363,7 @@ void InitializeAllSubsystems() {
 
     const Config& cfg = Config::Get();
     log::Info(
-        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, Reflex=%d, WinMode=%d, FlipModel=%d, AA=%d, ResScale=%d, AO=%d, Tonemapper=%d, Lighting=%d, Reflections=%d, ImpulseTriggers=%d, MuteKbRumble=%d, Deadzone=%d%%, SkipPopups=%d, BlazeRedirector=%s, SkipIntro=%d, SPPause=%d, DiscordRP=%d, Watchdog=%d",
+        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, Reflex=%d, WinMode=%d, FlipModel=%d, AA=%d, ResScale=%d, AO=%d, Tonemapper=%d, Lighting=%d, Reflections=%d, ImpulseTriggers=%d, MuteKbRumble=%d, Deadzone=%d%%, SkipPopups=%d, BlazeRedirector=%s, SkipIntro=%d, SPPause=%d, DiscordRP=%d, LogLevel=%s, Watchdog=%d",
         GetBuildTargetName(),
         cfg.maxFps,
         cfg.vsync,
@@ -385,6 +385,7 @@ void InitializeAllSubsystems() {
         cfg.skipIntro ? 1 : 0,
         cfg.singlePlayerPause ? 1 : 0,
         cfg.enableDiscordRichPresence ? 1 : 0,
+        log::FormatLogLevel(cfg.logLevel),
         cfg.hangWatchdog ? 1 : 0);
 
     for (size_t i = 0; i < std::size(kSubsystems); ++i) {
@@ -445,19 +446,9 @@ void OnProcessAttach(HINSTANCE hinstDLL) {
     }
 
     const Config& cfg = Config::Get();
-    log::Init(exeDir / L"RivalsUnleashed.log", cfg.debugLog);
+    log::Init(exeDir / L"RivalsUnleashed.log", cfg.logLevel);
     log::Info("Rivals-Unleashed v" RU_VERSION_STRING " attached via %s (PID=%lu)", GetBuildTargetName(), GetCurrentProcessId());
-    if (iniFound) {
-        log::Info("Loaded configuration from %s", ru::mem::WideToUtf8(iniPath.native()).c_str());
-    } else {
-        log::Info("RivalsUnleashed.ini not found; using built-in defaults (MaxFps=%d)", cfg.maxFps);
-    }
-    char invalidRedirector[256]{};
-    if (Config::ConsumeInvalidBlazeRedirector(invalidRedirector, sizeof(invalidRedirector))) {
-        log::Warn(
-            "Config: ignored invalid BlazeRedirector='%s' in RivalsUnleashed.ini (expected bare hostname or IPv4 without scheme or port).",
-            invalidRedirector);
-    }
+    Config::FlushLoadDiagnostics();
 
     g_isRivalsActive.store(true, std::memory_order_release);
 

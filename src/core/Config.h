@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "core/Logger.h"
+
 #include <filesystem>
 
 namespace ru {
+
+using LogLevel = log::LogLevel;
 
 enum class WindowMode : int {
     Windowed = 0,
@@ -83,7 +87,7 @@ struct Config {
     int photoModeCaptureScale = 0;     // 0 = Current Render Scale, 1 = 150%, 2 = 200%
     bool photoModeCropToGuide = true;
     float photoModeMouseSensitivity = 1.0f; // 0.1..5.0 multiplier for Photo Mode mouse look
-    bool debugLog = true; // Default true for RC builds
+    LogLevel logLevel = LogLevel::Info;     // Off / Error / Warn / Info / Debug (default Info)
     bool hangWatchdog = true;
 
     static Config Get();
@@ -92,7 +96,7 @@ struct Config {
     static void Update(const Config& updated);
     static bool IsSinglePlayerPauseEnabled() noexcept;
     static void SetSinglePlayerPauseEnabled(bool enabled) noexcept;
-    static bool ConsumeInvalidBlazeRedirector(char* outBuf, size_t outCap) noexcept;
+    static void FlushLoadDiagnostics() noexcept;
     static bool Load(const std::filesystem::path& iniPath);
     static bool Save();
 };

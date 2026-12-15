@@ -125,7 +125,7 @@ SinglePlayerPause = true
 
 ## Diagnostics
 
-Runtime logs and stall/crash stack traces (`HangWatchdog`) are written to `RivalsUnleashed.log` next to `NFS14.exe` when `DebugLog` is enabled or during an unexpected stall or crash.
+Runtime logs are written to `RivalsUnleashed.log` next to `NFS14.exe` according to `LogLevel` (`Off`, `Error`, `Warn`, `Info`, or `Debug` under `[Diagnostics]`; default `Info`). Stall and crash stack traces (`HangWatchdog`) are always written on an unexpected stall or crash.
 
 ## Building from Source
 

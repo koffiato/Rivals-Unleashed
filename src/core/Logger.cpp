@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <io.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
@@ -17,7 +18,15 @@ SRWLOCK g_logLock = SRWLOCK_INIT;
 std::atomic<DWORD> g_logOwnerTid{0};
 FILE* g_logFile = nullptr;
 wchar_t g_logPathW[MAX_PATH * 4]{};
-std::atomic<bool> g_debugEnabled{false};
+std::atomic<int> g_logLevel{static_cast<int>(LogLevel::Info)};
+
+LogLevel ClampLogLevel(LogLevel level) noexcept {
+    const int v = std::clamp(
+        static_cast<int>(level),
+        static_cast<int>(LogLevel::Off),
+        static_cast<int>(LogLevel::Debug));
+    return static_cast<LogLevel>(v);
+}
 
 class ScopedLogLock {
 public:
@@ -72,8 +81,21 @@ void WriteLogV(const char* level, const char* fmt, va_list args) {
 
 } // namespace
 
-void Init(const std::filesystem::path& logPath, bool debugEnabled) {
-    g_debugEnabled.store(debugEnabled, std::memory_order_relaxed);
+const char* FormatLogLevel(LogLevel level) noexcept {
+    switch (ClampLogLevel(level)) {
+        case LogLevel::Off:   return "Off";
+        case LogLevel::Error: return "Error";
+        case LogLevel::Warn:  return "Warn";
+        case LogLevel::Debug: return "Debug";
+        case LogLevel::Info:
+        default:              return "Info";
+    }
+}
+
+void Init(const std::filesystem::path& logPath, LogLevel level) {
+    const LogLevel clamped = ClampLogLevel(level);
+    g_logLevel.store(static_cast<int>(clamped), std::memory_order_release);
+
     ScopedLogLock lock;
     if (g_logFile) {
         FILE* oldFile = g_logFile;
@@ -85,12 +107,39 @@ void Init(const std::filesystem::path& logPath, bool debugEnabled) {
     if (rawPath) {
         wcsncpy_s(g_logPathW, rawPath, _TRUNCATE);
     }
+    if (clamped == LogLevel::Off) {
+        // Keep g_logPathW populated for fatal WriteCrashLine() fallback without touching disk on normal boot.
+        return;
+    }
     // Truncate once on init, then keep the CRT stream in append mode so concurrent
     // WriteCrashLine() FILE_APPEND_DATA fallback writes can never be overwritten.
     if (FILE* truncFile = _wfopen(logPath.c_str(), L"w")) {
         std::fclose(truncFile);
     }
     g_logFile = _wfopen(logPath.c_str(), L"a");
+}
+
+void SetLevel(LogLevel level) noexcept {
+    const LogLevel clamped = ClampLogLevel(level);
+    g_logLevel.store(static_cast<int>(clamped), std::memory_order_release);
+    if (clamped != LogLevel::Off) {
+        ScopedLogLock lock;
+        if (!g_logFile && g_logPathW[0] != L'\0') {
+            g_logFile = _wfopen(g_logPathW, L"a");
+        }
+    }
+}
+
+LogLevel GetLevel() noexcept {
+    return ClampLogLevel(static_cast<LogLevel>(g_logLevel.load(std::memory_order_relaxed)));
+}
+
+bool IsEnabled(LogLevel level) noexcept {
+    const int req = static_cast<int>(level);
+    if (req <= static_cast<int>(LogLevel::Off)) {
+        return false;
+    }
+    return g_logLevel.load(std::memory_order_relaxed) >= req;
 }
 
 void Shutdown() {
@@ -103,29 +152,38 @@ void Shutdown() {
     }
 }
 
-void Info(const char* fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
-    WriteLogV("INFO ", fmt, args);
-    va_end(args);
-}
-
-void Warn(const char* fmt, ...) {
-    va_list args;
-    va_start(args, fmt);
-    WriteLogV("WARN ", fmt, args);
-    va_end(args);
-}
-
 void Error(const char* fmt, ...) {
+    if (g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(LogLevel::Error)) {
+        return;
+    }
     va_list args;
     va_start(args, fmt);
     WriteLogV("ERROR", fmt, args);
     va_end(args);
 }
 
+void Warn(const char* fmt, ...) {
+    if (g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(LogLevel::Warn)) {
+        return;
+    }
+    va_list args;
+    va_start(args, fmt);
+    WriteLogV("WARN ", fmt, args);
+    va_end(args);
+}
+
+void Info(const char* fmt, ...) {
+    if (g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(LogLevel::Info)) {
+        return;
+    }
+    va_list args;
+    va_start(args, fmt);
+    WriteLogV("INFO ", fmt, args);
+    va_end(args);
+}
+
 void Debug(const char* fmt, ...) {
-    if (!g_debugEnabled.load(std::memory_order_relaxed)) {
+    if (g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(LogLevel::Debug)) {
         return;
     }
     va_list args;
