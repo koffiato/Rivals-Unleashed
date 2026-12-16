@@ -66,6 +66,7 @@ add_library(ru_common STATIC
     src/frostbite/TerrainVtFix.cpp
     src/gameplay/DiscordIpcClient.cpp
     src/gameplay/DiscordRichPresence.cpp
+    src/gameplay/EmpTargetingFix.cpp
     src/gameplay/EventSpawnerFix.cpp
     src/gameplay/IntroSkipFix.cpp
     src/gameplay/LoadingFix.cpp

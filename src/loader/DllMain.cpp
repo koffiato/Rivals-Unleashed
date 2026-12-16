@@ -37,6 +37,7 @@
 #include "frostbite/StreamingPoolFix.h"
 #include "frostbite/TerrainVtFix.h"
 #include "gameplay/DiscordRichPresence.h"
+#include "gameplay/EmpTargetingFix.h"
 #include "gameplay/EventSpawnerFix.h"
 #include "gameplay/IntroSkipFix.h"
 #include "gameplay/LoadingFix.h"
@@ -156,6 +157,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         "ScaleformFix",
         [](const Config&) { ui::InstallScaleformFixes(); },
         []() { ui::ShutdownScaleformFixes(); },
+    },
+    {
+        "EmpTargetingFix",
+        [](const Config&) { gameplay::InstallEmpTargetingFix(); },
+        []() { gameplay::ShutdownEmpTargetingFix(); },
     },
     {
         "EventSpawnerFix",
