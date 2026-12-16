@@ -3,7 +3,7 @@
 
 namespace ru::display {
 
-// Installs DynamicEnvmap face amortization (1-2 faces/frame) + CSP-style depth-guided
+// Installs DynamicEnvmap face amortization (3 faces/frame, 2-frame full cycle) + depth-guided
 // parallax reprojection for stale cubemap faces before Frostbite's mipmap convolution,
 // plus stationary-only DynamicEnvmapShadow skipping.
 void InstallDynamicEnvmapOpt() noexcept;

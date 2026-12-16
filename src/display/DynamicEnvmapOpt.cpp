@@ -2,7 +2,6 @@
 #include "display/DynamicEnvmapOpt.h"
 #include "display/D3d11Helpers.h"
 
-#include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -825,25 +824,16 @@ void OnBuildEnvFaceLoopMid(SafetyHookContext& ctx) {
         if (needFullFlush) {
             freshMask = kAllFacesMask;
         } else {
-            const float dt  = ru::engine::GetSmoothedFrameDelta();
-            const float fps = (dt > 0.0005f) ? (1.0f / dt) : 60.0f;
-
-            // At >= 1024px (Unleashed) and >= 55 FPS: 1 face/frame (83% draw reduction; 6-frame cycle
-            // masked every frame by depth-guided parallax reprojection).
-            // Otherwise: 2 opposite faces/frame ({+X,-X}, {+Z,-Z}, {+Y,-Y}) (67% reduction, 3-frame cycle).
-            if (bc.envRes >= 1024u && fps >= 55.0f) {
-                const uint32_t f = g_faceStepCursor % kCubeFaces;
-                freshMask = (1u << f);
-                ++g_faceStepCursor;
-            } else {
-                static constexpr uint32_t kFacePairs[3] = {
-                    (1u << 0u) | (1u << 1u), // +X, -X
-                    (1u << 4u) | (1u << 5u), // +Z, -Z
-                    (1u << 2u) | (1u << 3u), // +Y, -Y
-                };
-                freshMask = kFacePairs[g_faceStepCursor % 3u];
-                ++g_faceStepCursor;
-            }
+            // Render 3 faces/frame ({+X,-X,+Y} then {+Z,-Z,-Y}) for a 2-frame full cubemap cycle
+            // across all resolutions (50% draw reduction vs stock 6 faces/frame; half-FPS refresh
+            // per face = 30 Hz @ 60 FPS, 60 Hz @ 120 FPS, max 1-frame staleness for parallax
+            // reprojection, and balanced 2-horizontal + 1-vertical cost every frame).
+            static constexpr uint32_t kFaceTriplets[2] = {
+                (1u << 0u) | (1u << 1u) | (1u << 2u), // +X, -X, +Y
+                (1u << 4u) | (1u << 5u) | (1u << 3u), // +Z, -Z, -Y
+            };
+            freshMask = kFaceTriplets[g_faceStepCursor & 1u];
+            ++g_faceStepCursor;
         }
 
         g_lastSchedulePos[0]    = bc.curPos[0];
@@ -1506,7 +1496,7 @@ void InstallDynamicEnvmapOpt() noexcept {
     }
     tx.Commit();
 
-    log::Info("DynamicEnvmapOpt: armed 1-2 sides/frame amortization + CSP depth-guided cubemap parallax reprojection.");
+    log::Info("DynamicEnvmapOpt: armed 3 sides/frame (half-rate) amortization + depth-guided cubemap parallax reprojection.");
 }
 
 void ShutdownDynamicEnvmapOpt() noexcept {
