@@ -746,9 +746,9 @@ bool HasValidCrcFileOrBackup(const std::wstring& livePath) {
     return TryReadVerifiedCrcBackup(livePath, bytes, usedBakPath, bakCalc);
 }
 
-void WaitForActiveSaveThread(void* memCardMgr) noexcept {
+bool WaitForActiveSaveThread(void* memCardMgr) noexcept {
     if (!memCardMgr || !g_threadHelpersVerified.load(std::memory_order_acquire)) {
-        return;
+        return false;
     }
     auto* eaThread = reinterpret_cast<uint8_t*>(memCardMgr) + kOffSaveThread;
     const auto getStatus = reinterpret_cast<FnEaThreadGetStatus>(kAddrEaThreadGetStatus);
@@ -758,12 +758,12 @@ void WaitForActiveSaveThread(void* memCardMgr) noexcept {
         const int st = getStatus(eaThread, nullptr);
         // 0 = no thread handle / idle, 2 = exited cleanly, 1 = still running.
         if (st != 1) {
-            return;
+            return true;
         }
         if (GetTickCount64() >= deadline) {
             log::Warn("SaveIntegrityFix: timed out waiting %lu ms for SaveThread exit.",
                       static_cast<unsigned long>(kSaveThreadJoinTimeoutMs));
-            return;
+            return false;
         }
         Sleep(1u);
     }
@@ -882,8 +882,12 @@ void DrainActiveAndQueuedSaves(void* memCardMgr, bool forDestructor) {
     for (size_t iter = 0; iter < kMaxDrainIterations; ++iter) {
         const bool isSaving = (*(base + kOffIsSaving) != 0);
         if (isSaving) {
-            WaitForActiveSaveThread(memCardMgr);
+            const bool threadIdle = WaitForActiveSaveThread(memCardMgr);
             if (forDestructor) {
+                if (!threadIdle) {
+                    log::Warn("SaveIntegrityFix: SaveThread still active during destructor drain; leaving active buffers intact.");
+                    break;
+                }
                 auto* hdr  = reinterpret_cast<SaveBuf*>(base + kOffHeaderBuf);
                 auto* body = reinterpret_cast<SaveBuf*>(base + kOffBodyBuf);
                 auto* prof = reinterpret_cast<SaveBuf*>(base + kOffProfileBuf);
