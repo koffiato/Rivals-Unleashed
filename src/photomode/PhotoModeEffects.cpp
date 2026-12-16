@@ -722,6 +722,7 @@ void WriteGppsAndWrsApplySeh(
     const PhotoModeEffectsState* s,
     float focalLengthMm,
     float focusDistM,
+    bool dofDisabled,
     const TonemapBaseline* baseTonemap,
     bool snapExposureNow) noexcept {
     __try {
@@ -758,11 +759,11 @@ void WriteGppsAndWrsApplySeh(
 
             const float cocInfFrac = (fM * fM) / (N * (std::max)(S - fM, 0.1f) * kSensorHeightM);
             const float negOne = -1.0f;
-            const float one    = 1.0f;
+            const float blurFactor = dofDisabled ? 0.0f : 1.0f;
 
-            std::memcpy(gpps + kOffGppsForceDofBlurFactor,    &one,    4);
-            std::memcpy(gpps + kOffGppsForceDofBlurAdd,       &negOne, 4);
-            std::memcpy(gpps + kOffGppsForceDofFocusDistance, &S,      4);
+            std::memcpy(gpps + kOffGppsForceDofBlurFactor,    &blurFactor, 4);
+            std::memcpy(gpps + kOffGppsForceDofBlurAdd,       &negOne,     4);
+            std::memcpy(gpps + kOffGppsForceDofFocusDistance, &S,          4);
 
             gpps[kOffGppsSpriteDofEnable]            = 1u;
             gpps[kOffGppsSpriteDofMergeEnable]       = 1u;
@@ -777,15 +778,22 @@ void WriteGppsAndWrsApplySeh(
             std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer2, &minR2, 4);
 
             // Always Bokeh (DofMethod_Sprite = 1; DiaphragmDof intercepts drawSpriteDof globally and
-            // has its own 1-pass fast copy for deep-focus frames while keeping Near bokeh & spot-focus active).
+            // uses a lossless CopyResource passthrough when DoF is disabled at 500m while keeping the
+            // 1x1 FocusMeter active for crosshair spot-focus and avoiding SpriteDof RT reallocation).
             const int32_t methodSprite = 1;
             const float farSpan = (std::max)(0.05f, dFar - S);
-            const float farStart = (std::clamp)(farSpan, 0.05f, 2000.0f);
-            const float farEnd   = (std::clamp)(
-                farStart + (std::max)(0.5f, farSpan * 2.5f + S * 0.35f),
-                farStart + 0.25f, 5000.0f);
+            const float farStart = dofDisabled
+                ? 5000.0f
+                : (std::clamp)(farSpan, 0.05f, 2000.0f);
+            const float farEnd   = dofDisabled
+                ? 5000.0f
+                : (std::clamp)(
+                      farStart + (std::max)(0.5f, farSpan * 2.5f + S * 0.35f),
+                      farStart + 0.25f, 5000.0f);
             const int32_t forceDofEnable = 1;
-            const float   spriteBlurMax  = (std::clamp)(cocInfFrac * 220.0f, 0.0f, kSpriteDofMaxBlurCap);
+            const float   spriteBlurMax  = dofDisabled
+                ? 0.0f
+                : (std::clamp)(cocInfFrac * 220.0f, 0.0f, kSpriteDofMaxBlurCap);
 
             std::memcpy(gpps + kOffGppsForceDofEnable,         &forceDofEnable, 4);
             std::memcpy(gpps + kOffGppsDofMethod,              &methodSprite,   4);
@@ -1412,6 +1420,7 @@ void ApplyPhotoModeEffects(
 
     const bool  isAutoFocus   = (state.focusMode == PhotoModeFocusMode::Auto) && !afLocked;
     const bool  isManualFocus = (state.focusMode == PhotoModeFocusMode::Manual);
+    const bool  dofDisabled   = IsPhotoModeDofDisabled(state);
     const float focusDist     = isManualFocus
         ? fb::SanitizeFinite(state.manualFocusDist, 5.0f)
         : fb::SanitizeFinite(autoFocusDistM, 5.0f);
@@ -1491,10 +1500,11 @@ void ApplyPhotoModeEffects(
 
     WriteGppsAndWrsApplySeh(
         gpps, wrs, &gppsSnap, &state,
-        fMm, focusDist, &baseTm, snapExposureNow);
+        fMm, focusDist, dofDisabled, &baseTm, snapExposureNow);
 
     ru::display::DiaphragmDofPhotoParams dofParams{};
     dofParams.active        = true;
+    dofParams.disableDof    = dofDisabled;
     dofParams.useAutoFocus  = isAutoFocus;
     dofParams.focalLengthMm = fMm;
     dofParams.fStop         = N;

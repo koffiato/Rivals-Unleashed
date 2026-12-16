@@ -1534,7 +1534,7 @@ void BuildPhotoModeUiViewModel(
     vm.activePrimeIndex    = cam.primeIndex;
     vm.focalLengthMm       = cam.focalLengthMm;
     vm.rollDegrees         = cam.rollDegrees;
-    vm.dofEnabled          = true; // Always-on physical camera DoF (f/1.4..f/22)
+    vm.dofEnabled          = !IsPhotoModeDofDisabled(g_effectsState);
     vm.fStop               = GetFStopValue(g_effectsState.fStopIndex);
     vm.focusMode           = g_effectsState.focusMode;
     vm.afLocked            = (g_effectsState.focusMode == PhotoModeFocusMode::Auto) && g_afLockActive;
@@ -1611,7 +1611,9 @@ void BuildPhotoModeUiViewModel(
             const float focusDist     = vm.focusDistanceMeters;
             const float logNorm = (std::log(fb::clamp(focusDist, 0.30f, 500.0f)) - std::log(0.30f)) /
                                   (std::log(500.0f) - std::log(0.30f));
-            if (focusDist < 5.0f - 1e-4f) {
+            if (isManualFocus && !vm.dofEnabled) {
+                std::snprintf(val, sizeof(val), "500m (Off)");
+            } else if (focusDist < 5.0f - 1e-4f) {
                 std::snprintf(val, sizeof(val), "%.2fm", focusDist);
             } else if (focusDist < 15.0f - 1e-4f) {
                 std::snprintf(val, sizeof(val), "%.1fm", focusDist);

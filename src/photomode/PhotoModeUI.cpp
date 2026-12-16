@@ -1564,7 +1564,9 @@ void ApplyLiveVisualsToEntities(
         }
         const float focusDistClamped = std::max(0.1f, vm.focusDistanceMeters);
         char focusBuf[32]{};
-        if (focusDistClamped >= 99.5f) {
+        if (!vm.dofEnabled) {
+            std::snprintf(focusBuf, sizeof(focusBuf), "DOF OFF");
+        } else if (focusDistClamped >= 99.5f) {
             std::snprintf(focusBuf, sizeof(focusBuf), "%s INF", focusModeTag);
         } else {
             std::snprintf(focusBuf, sizeof(focusBuf), "%s %.1fm", focusModeTag, focusDistClamped);

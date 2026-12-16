@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <cmath>
+
 namespace ru::photomode {
 
 inline constexpr int kFStopCount        = 9; // 0..8 = f/1.4, f/2.0, f/2.8, f/4.0, f/5.6, f/8.0, f/11, f/16, f/22 (NO Off state)
 inline constexpr int kDefaultFStopIndex = 4; // f/5.6
+
+inline constexpr float kFocusDistanceDisableDofMeters = 500.0f; // Manual focus at 500m disables DoF entirely
 
 inline constexpr int kExposureEvStepCount    = 19; // -3.0 EV .. +3.0 EV in exact 1/3 EV stops (k = -9..+9)
 inline constexpr int kDefaultExposureEvIndex = 9;  // 0.0 EV (scene auto-exposure untouched)
@@ -43,6 +47,13 @@ struct PhotoModeEffectsState {
     float blueTint      = 1.0f; // 0.5f..1.5f (Brightness.z)
     float hue           = 0.0f; // -180.0f..+180.0f degrees (0.0f = neutral)
 };
+
+// Returns true when Photo Mode DoF is disabled (Manual focus set at 500m).
+inline bool IsPhotoModeDofDisabled(const PhotoModeEffectsState& state) noexcept {
+    return state.focusMode == PhotoModeFocusMode::Manual &&
+           std::isfinite(state.manualFocusDist) &&
+           state.manualFocusDist >= (kFocusDistanceDisableDofMeters - 0.5f);
+}
 
 // Clamps fStopIndex to [0, kFStopCount - 1] and returns physical aperture N (1.4f..22.0f).
 float GetFStopValue(int fStopIndex) noexcept;

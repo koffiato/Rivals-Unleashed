@@ -2255,7 +2255,7 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
         const float anchorM  = (std::clamp)(rawFocus, 0.3f, 500.0f);
 
         float S = anchorM;
-        if (pm.useAutoFocus) {
+        if (!pm.disableDof && pm.useAutoFocus) {
             float anchorCarDist = anchorM;
             float zBracketMin   = 0.30f;
             float zBracketMax   = 500.0f;
@@ -2360,12 +2360,15 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
             g_afCutFrameIndex = g_depthStagingFrameCount;
         }
 
-        cocScalePx     = computeThinLensCocPx(fMm, N, S);
+        // When pm.disableDof is true (Manual Focus at 500m), zero CoC forces lossless CopyResource
+        // passthrough while keeping Pass 6 (1x1 FocusMeter) live for crosshair spot-focus; store -1.0f
+        // in g_activeFocusMeters so switching Manual -> Auto snaps straight to the car without blur flash.
+        cocScalePx     = pm.disableDof ? 0.0f : computeThinLensCocPx(fMm, N, S);
         focusDistM     = S;
         effectiveFStop = N;
         g_opticsPrimed = false;
         g_lastLoggedDofMode = 0;
-        g_activeFocusMeters.store(focusDistM, std::memory_order_release);
+        g_activeFocusMeters.store(pm.disableDof ? -1.0f : focusDistM, std::memory_order_release);
     } else {
         g_pmWasAutoFocus = false;
         g_activeFocusMeters.store(-1.0f, std::memory_order_release);

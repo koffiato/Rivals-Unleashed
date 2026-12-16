@@ -9,6 +9,7 @@ namespace ru::display {
 // replaced seamlessly game-wide.
 struct DiaphragmDofPhotoParams {
     bool  active        = false; // True when Photo Mode Bokeh (dofMode == 0) drives optics
+    bool  disableDof    = false; // True when Photo Mode disables DoF (e.g. Manual Focus at 500m) -> lossless passthrough
     bool  useAutoFocus  = false; // True in Photo Mode "Auto" (live GPU car-bounded AF; focusDistM = anchor fallback)
     float focalLengthMm = 35.0f; // 35mm full-frame equivalent focal length (14..200 mm)
     float fStop         = 5.6f;  // Physical aperture N (1.4..22.0)
