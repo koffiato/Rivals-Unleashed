@@ -1218,7 +1218,8 @@ void DispatchWindowStyleAndPos(
         // Never send synchronous cross-thread WM_STYLECHANGED / WM_NCCALCSIZE / WM_SIZE from a DXGI
         // render thread while WinMain may be waiting on an engine/render lock during level transitions!
         // Use a latest-wins SRWLOCK mailbox so back-to-back style/rect updates are never dropped.
-        PTP_WORK workToSubmit = nullptr;
+        // SubmitThreadpoolWork runs under g_windowPosLock so CloseThreadpoolWork in shutdown can
+        // never race an in-flight submit.
         bool fallbackSync = false;
         AcquireSRWLockExclusive(&g_windowPosLock);
         if (!g_shuttingDownWindowWorker.load(std::memory_order_acquire)) {
@@ -1240,7 +1241,7 @@ void DispatchWindowStyleAndPos(
                 }
                 if (g_windowPosWork) {
                     g_windowWorkerActive = true;
-                    workToSubmit = g_windowPosWork;
+                    SubmitThreadpoolWork(g_windowPosWork);
                 } else {
                     g_hasPendingWindowPos = false;
                     fallbackSync = true;
@@ -1249,9 +1250,7 @@ void DispatchWindowStyleAndPos(
         }
         ReleaseSRWLockExclusive(&g_windowPosLock);
 
-        if (workToSubmit) {
-            SubmitThreadpoolWork(workToSubmit);
-        } else if (fallbackSync) {
+        if (fallbackSync) {
             SetWindowPos(hwnd, insertAfter, x, y, w, h, swpFlags | SWP_ASYNCWINDOWPOS);
         }
     }
@@ -2854,17 +2853,6 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
     g_suppressBufferedKeyboard.store(false, std::memory_order_release);
     g_mouseInputSuppressed.store(false, std::memory_order_release);
 
-    PTP_WORK workToClose = nullptr;
-    AcquireSRWLockExclusive(&g_windowPosLock);
-    g_hasPendingWindowPos = false;
-    workToClose = g_windowPosWork;
-    g_windowPosWork = nullptr;
-    ReleaseSRWLockExclusive(&g_windowPosLock);
-    if (workToClose && !inDllMain) {
-        WaitForThreadpoolWorkCallbacks(workToClose, TRUE);
-        CloseThreadpoolWork(workToClose);
-    }
-
     if (g_scaleformMaxRasterPatchApplied.exchange(false, std::memory_order_acq_rel)) {
         (void)ru::mem::PatchBytes(
             kAddrScaleformMaxRasterImmSite,
@@ -2916,6 +2904,17 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
                 (*hook)->reset();
             }
         }
+    }
+
+    PTP_WORK workToClose = nullptr;
+    AcquireSRWLockExclusive(&g_windowPosLock);
+    g_hasPendingWindowPos = false;
+    workToClose = g_windowPosWork;
+    g_windowPosWork = nullptr;
+    ReleaseSRWLockExclusive(&g_windowPosLock);
+    if (workToClose && !inDllMain) {
+        WaitForThreadpoolWorkCallbacks(workToClose, TRUE);
+        CloseThreadpoolWork(workToClose);
     }
     {
         ScopedDxgiHookLock lock;
