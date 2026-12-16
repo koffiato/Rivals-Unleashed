@@ -3053,7 +3053,7 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
     }
 
     uintptr_t postLinks = 0;
-    if (SafeReadPtr(bpAddr + 0x20, postLinks) && postLinks != 0) {
+    if (SafeReadPtr(bpAddr + 0x20, postLinks) && postLinks != 0 && postLinks != liveLinks) {
         (*g_patchedBlueprints)[bpAddr] = postLinks;
     }
 }
