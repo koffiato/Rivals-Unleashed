@@ -390,12 +390,12 @@ int32_t ReadOrSkipCasBuffer(void* buf, uint32_t& segIdx, uint64_t& segOff, uint8
                     if (!ok && GetLastError() == ERROR_IO_PENDING) {
                         ok = GetOverlappedResult(seg.hFile, &ov, &bytesRead, TRUE);
                     }
-                    if (!ok) {
+                    if (!ok || bytesRead == 0u) {
                         return -1;
                     }
-                    dst += chunk;
-                    filePos += chunk;
-                    toRead -= chunk;
+                    dst += bytesRead;
+                    filePos += bytesRead;
+                    toRead -= bytesRead;
                 }
             }
         }
