@@ -118,19 +118,19 @@ void __fastcall Hook_Weapon_FrameInterpolationUpdate(
         return;
     }
 
-    s_weaponStates->WithFoundMut(self, [&info](WeaponInterpState& st) {
-        if (st.interpolatedTransform.hasOutgoingConnections()) {
-            ApplyWeaponStateInterpolation(st, info.interpolationFactor);
+    if (auto st = s_weaponStates->FindShared(self)) {
+        if (st->interpolatedTransform.hasOutgoingConnections()) {
+            ApplyWeaponStateInterpolation(*st, info.interpolationFactor);
         }
-    });
+    }
 }
 
 void __fastcall Hook_Weapon_OnDeinit(ClientVehicleWeaponEntityNative* self, const EntityDeinitInfo& info) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeWeaponCalls);
-    s_weaponStates->WithFoundMut(self, [](WeaponInterpState& st) {
-        st.hasValidHistory = false;
-        st.interpolatedTransform = {};
-    });
+    if (auto st = s_weaponStates->FindShared(self)) {
+        st->hasValidHistory = false;
+        st->interpolatedTransform = {};
+    }
     if (const WeaponOnDeinitFn orig = o_weaponOnDeinit.load(std::memory_order_acquire)) {
         orig(self, info);
     }
@@ -222,21 +222,20 @@ void ApplyWeaponInterpolation() {
 
             ru::fb_patch::NotifyEntityBus(params->base.entityBus, params->data);
 
-            s_weaponStates->WithOrCreateMut(entity, [params](WeaponInterpState& st) {
-                st = WeaponInterpState{};
-                fb::LinearTransform ident(fb::LinearTransform::Identity);
-                ident.trans.simdValue.m128_u32[3] = kWorldSpaceTransformTag;
-                using CreateFieldOverrideFn = fb::PropertyWriterBase*(__fastcall*)(
-                    void*, fb::PropertyWriterBase*, const void*, int32_t, uintptr_t, void*);
-                auto createFieldOverride = reinterpret_cast<CreateFieldOverrideFn>(0x14023FC00ULL);
-                createFieldOverride(
-                    params->base.entityBus,
-                    &st.interpolatedTransform,
-                    params->data,
-                    kFieldHash_InterpolatedTransform,
-                    0x1419F5640ULL,
-                    &ident);
-            });
+            auto st = s_weaponStates->GetOrCreateShared(entity);
+            *st = WeaponInterpState{};
+            fb::LinearTransform ident(fb::LinearTransform::Identity);
+            ident.trans.simdValue.m128_u32[3] = kWorldSpaceTransformTag;
+            using CreateFieldOverrideFn = fb::PropertyWriterBase*(__fastcall*)(
+                void*, fb::PropertyWriterBase*, const void*, int32_t, uintptr_t, void*);
+            auto createFieldOverride = reinterpret_cast<CreateFieldOverrideFn>(0x14023FC00ULL);
+            createFieldOverride(
+                params->base.entityBus,
+                &st->interpolatedTransform,
+                params->data,
+                kFieldHash_InterpolatedTransform,
+                0x1419F5640ULL,
+                &ident);
         },
         "ClientVehicleWeaponEntity::createMid");
 
@@ -261,28 +260,28 @@ void ApplyWeaponInterpolation() {
                 return;
             }
 
-            s_weaponStates->WithFoundMut(self, [&](WeaponInterpState& st) {
-                if (!st.interpolatedTransform.hasOutgoingConnections()) {
+            if (auto st = s_weaponStates->FindShared(self)) {
+                if (!st->interpolatedTransform.hasOutgoingConnections()) {
                     return;
                 }
-                st.transTagW = currTrans.trans.simdValue.m128_u32[3];
+                st->transTagW = currTrans.trans.simdValue.m128_u32[3];
 
                 constexpr float kTeleportThresholdSq = 400.0f;
-                if (!st.hasValidHistory || DistanceSqVec3(currTrans.trans, st.currentPosition) > kTeleportThresholdSq) {
-                    st.prevPosition = currTrans.trans;
-                    st.currentPosition = currTrans.trans;
-                    st.prevOrientation = currRot;
-                    st.currentOrientation = currRot;
-                    st.hasValidHistory = true;
+                if (!st->hasValidHistory || DistanceSqVec3(currTrans.trans, st->currentPosition) > kTeleportThresholdSq) {
+                    st->prevPosition = currTrans.trans;
+                    st->currentPosition = currTrans.trans;
+                    st->prevOrientation = currRot;
+                    st->currentOrientation = currRot;
+                    st->hasValidHistory = true;
                 } else {
-                    st.prevPosition = st.currentPosition;
-                    st.currentPosition = currTrans.trans;
-                    st.prevOrientation = st.currentOrientation;
-                    st.currentOrientation = currRot;
+                    st->prevPosition = st->currentPosition;
+                    st->currentPosition = currTrans.trans;
+                    st->prevOrientation = st->currentOrientation;
+                    st->currentOrientation = currRot;
                 }
 
-                ApplyWeaponStateInterpolation(st, updateInfo->interpolationFactor);
-            });
+                ApplyWeaponStateInterpolation(*st, updateInfo->interpolationFactor);
+            }
         },
         "ClientVehicleWeaponEntity::postPhysicsMid");
 
