@@ -1819,7 +1819,10 @@ private:
 // m_commandBuffer / m_instances / s_updater lifecycle with an SRWLOCK, snapshots active
 // instance pointers onto the stack before releasing the lock to invoke update() without
 // lock-order inversion, and unregisters m_pass2 + nulls *m_ptrToThis on destruction/level exit.
-template <class InstanceType>
+// Set RunInPreQuery = true when instances must publish property updates during UpdateManager
+// Phase 1 (preQueryUpdate) before Phase 1/2 SequenceEntity jobs (e.g. SequenceEntityUpdater
+// at priority 2) read those properties in the same UpdatePass.
+template <class InstanceType, bool RunInPreQuery = false>
 class DualPassUpdater : public SimpleUpdaterWithAutoDelete<InstanceType>
 {
 public:
@@ -1862,7 +1865,51 @@ public:
         SimpleUpdater<InstanceType>::removeInstance(e);
     }
 
+    void* preQueryUpdate(const UpdateInfo& info, UpdateQueryCollector*)
+    {
+        runUpdate(info);
+        return nullptr;
+    }
+
     void postQueryUpdate(const UpdateInfo& info, void*)
+    {
+        runUpdate(info);
+    }
+
+    void unregisterSecondaryPass()
+    {
+        if (m_pass2Registered)
+        {
+            m_pass2Registered = false;
+            g_updateManagers[this->m_realm].manager[m_pass2].removeUpdater(this);
+        }
+        if (this->m_ptrToThis && *this->m_ptrToThis == static_cast<Updater*>(this))
+        {
+            *this->m_ptrToThis = nullptr;
+        }
+    }
+
+    void* onDtor(uintptr_t flags)
+    {
+        void* result = nullptr;
+        {
+            UpdaterSrwLockGuard guard(lock());
+            unregisterSecondaryPass();
+            result = SimpleUpdaterWithAutoDelete<InstanceType>::dtor(flags);
+        }
+        return result;
+    }
+
+    void onExitLevel()
+    {
+        UpdaterSrwLockGuard guard(lock());
+        unregisterSecondaryPass();
+        auto nativeExitLevel = reinterpret_cast<void(__fastcall*)(Updater*)>(0x140813A80);
+        nativeExitLevel(this);
+    }
+
+private:
+    void runUpdate(const UpdateInfo& info)
     {
         constexpr size_t kStackSnapshotCap = 16;
         InstanceType* stackSnapshot[kStackSnapshotCap]{};
@@ -1910,39 +1957,6 @@ public:
         }
     }
 
-    void unregisterSecondaryPass()
-    {
-        if (m_pass2Registered)
-        {
-            m_pass2Registered = false;
-            g_updateManagers[this->m_realm].manager[m_pass2].removeUpdater(this);
-        }
-        if (this->m_ptrToThis && *this->m_ptrToThis == static_cast<Updater*>(this))
-        {
-            *this->m_ptrToThis = nullptr;
-        }
-    }
-
-    void* onDtor(uintptr_t flags)
-    {
-        void* result = nullptr;
-        {
-            UpdaterSrwLockGuard guard(lock());
-            unregisterSecondaryPass();
-            result = SimpleUpdaterWithAutoDelete<InstanceType>::dtor(flags);
-        }
-        return result;
-    }
-
-    void onExitLevel()
-    {
-        UpdaterSrwLockGuard guard(lock());
-        unregisterSecondaryPass();
-        auto nativeExitLevel = reinterpret_cast<void(__fastcall*)(Updater*)>(0x140813A80);
-        nativeExitLevel(this);
-    }
-
-private:
     inline static UpdaterSrwLock s_lock{};
     inline static void* s_vftable[6]{};
     inline static std::atomic<bool> s_vftableReady{false};
@@ -1954,24 +1968,36 @@ private:
             UpdaterSrwLockGuard guard(lock());
             if (!s_vftableReady.load(std::memory_order_relaxed))
             {
-                auto dtorFn      = &DualPassUpdater<InstanceType>::onDtor;
-                auto postQueryFn = &DualPassUpdater<InstanceType>::postQueryUpdate;
-                auto exitLevelFn = &DualPassUpdater<InstanceType>::onExitLevel;
+                auto dtorFn      = &DualPassUpdater<InstanceType, RunInPreQuery>::onDtor;
+                auto exitLevelFn = &DualPassUpdater<InstanceType, RunInPreQuery>::onExitLevel;
 
                 static_assert(sizeof(dtorFn) == sizeof(void*),
-                              "Member function pointers must be single-inheritance pointer size");
-                static_assert(sizeof(postQueryFn) == sizeof(void*),
                               "Member function pointers must be single-inheritance pointer size");
                 static_assert(sizeof(exitLevelFn) == sizeof(void*),
                               "Member function pointers must be single-inheritance pointer size");
 
                 union { decltype(dtorFn) m; void* p; } uDtor{ dtorFn };
-                union { decltype(postQueryFn) m; void* p; } uPost{ postQueryFn };
                 union { decltype(exitLevelFn) m; void* p; } uExit{ exitLevelFn };
 
                 s_vftable[0] = uDtor.p;
-                s_vftable[1] = reinterpret_cast<void*>(0x1400A8390); // preQueryUpdate (no-op return nullptr)
-                s_vftable[2] = uPost.p;                              // postQueryUpdate
+                if constexpr (RunInPreQuery)
+                {
+                    auto preQueryFn = &DualPassUpdater<InstanceType, RunInPreQuery>::preQueryUpdate;
+                    static_assert(sizeof(preQueryFn) == sizeof(void*),
+                                  "Member function pointers must be single-inheritance pointer size");
+                    union { decltype(preQueryFn) m; void* p; } uPre{ preQueryFn };
+                    s_vftable[1] = uPre.p;                              // preQueryUpdate (Phase 1)
+                    s_vftable[2] = reinterpret_cast<void*>(0x140169F90); // postQueryUpdate (void no-op)
+                }
+                else
+                {
+                    auto postQueryFn = &DualPassUpdater<InstanceType, RunInPreQuery>::postQueryUpdate;
+                    static_assert(sizeof(postQueryFn) == sizeof(void*),
+                                  "Member function pointers must be single-inheritance pointer size");
+                    union { decltype(postQueryFn) m; void* p; } uPost{ postQueryFn };
+                    s_vftable[1] = reinterpret_cast<void*>(0x1400A8390); // preQueryUpdate (no-op return nullptr)
+                    s_vftable[2] = uPost.p;                              // postQueryUpdate (Phase 3)
+                }
                 s_vftable[3] = reinterpret_cast<void*>(0x140169F90); // stub
                 s_vftable[4] = uExit.p;                              // exitLevel
                 s_vftable[5] = reinterpret_cast<void*>(0x140169F90); // resetTicksTilNextUpdate

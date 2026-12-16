@@ -607,10 +607,13 @@ void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
 // ClientRaceVehicleEntity (prio=1, hash 0xB894B44A) and pushes stale VFI transforms (0x7BDE9651),
 // 30 Hz camera distance (0x250A3AA9 -> ReticuleOnTargetScreenRoot.Scale), and 30 Hz lock progress
 // (0x0A4E9271 -> ReticuleScreenRoot.0xE013B79B -> ReticuleWidget.inst[29].ExternalTime) onto
-// ClientTargetEntity. Running a single-pass UpdatePass_PostFrame updater at priority 0 (strictly
-// before ClientTargetReticuleMovementBehaviourEntity at priority 1) reads the target vehicle's live
-// interpolated body transform via UAF-safe SideTable lookup and drives both sub_140901B60 and
-// sub_140901970 at render FPS, staying bit-exact 1:1 with vanilla at 30 FPS (t == 1.0).
+// ClientTargetEntity. Running a single-pass UpdatePass_PostFrame updater in Phase 1 (preQueryUpdate,
+// priority 0) runs strictly before BOTH SequenceEntityUpdater::preQueryUpdate (Phase 1, priority 2,
+// which schedules Phase 2 worker jobs in sub_140244B10 reading ReticuleWidget.inst[29].ExternalTime
+// for left_line / right_line / left_box / right_box) AND ClientTargetReticuleMovementBehaviourEntity
+// (Phase 3, priority 1). Reads the target vehicle's live interpolated body transform via UAF-safe
+// SideTable lookup and drives both sub_140901B60 and sub_140901970 at render FPS, staying bit-exact
+// 1:1 with vanilla at 30 FPS (t == 1.0).
 
 constexpr uintptr_t kAddrTargetSlotUpdate       = 0x1409030E0ULL;
 constexpr uintptr_t kAddrTargetSlotUpdateEnd    = 0x1409032D8ULL;
@@ -643,7 +646,7 @@ struct EmpTargetInterpState {
     bool postSimSeenThisTick = false;
 };
 
-using EmpTargetPostFrameUpdater = fb::DualPassUpdater<EmpTargetEntityNative>;
+using EmpTargetPostFrameUpdater = fb::DualPassUpdater<EmpTargetEntityNative, true>;
 using EmpTargetOnDeinitFn       = void(__fastcall*)(EmpTargetEntityNative*, const EntityDeinitInfo&);
 using EmpTargetDtorFn           = void*(__fastcall*)(EmpTargetEntityNative*, uintptr_t);
 using TargetSetTransformFn      = void(__fastcall*)(void* targetEntity, const fb::LinearTransform* aligned16Transform);
@@ -788,8 +791,12 @@ void __fastcall Hook_TargetSlot_Update(void* slot, const fb::UpdateInfo& info) {
     }
 
     const bool sameTarget = haveBefore && (beforeTargetVeh != 0ULL) && (afterTargetVeh == beforeTargetVeh);
-    const float prevLock = (sameTarget && afterLockElapsed >= beforeLockElapsed) ? beforeLockElapsed : afterLockElapsed;
-    const float prevLose = (sameTarget && afterLoseElapsed >= beforeLoseElapsed) ? beforeLoseElapsed : afterLoseElapsed;
+    const float prevLock = (sameTarget && afterLockElapsed >= beforeLockElapsed)
+        ? beforeLockElapsed
+        : ((!sameTarget && afterLockElapsed > 0.0f && afterLockElapsed < 0.05f) ? 0.0f : afterLockElapsed);
+    const float prevLose = (sameTarget && afterLoseElapsed >= beforeLoseElapsed)
+        ? beforeLoseElapsed
+        : ((!sameTarget && afterLoseElapsed > 0.0f && afterLoseElapsed < 0.05f) ? 0.0f : afterLoseElapsed);
 
     auto st = s_empTargetStates->GetOrCreateShared(targetEntity);
     fb::UpdaterSrwLockGuard guard(EmpTargetPostFrameUpdater::lock());
