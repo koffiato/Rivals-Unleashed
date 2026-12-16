@@ -7,6 +7,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 #include "display/DisplayAndInputFix.h"
 #include "frostbite/Types.h"
 
@@ -526,20 +527,32 @@ bool ReadXInputPadFieldsSeh(const void* xinputPad, RawXInputPadFields* out) noex
 float ReadGameStickDeadzoneCenterSeh() noexcept {
     constexpr float kDefaultDeadzoneCenter = 0.22f; // ClientSettings::ctor (0x1412E23C0)
     float dz = kDefaultDeadzoneCenter;
-    __try {
-        const auto* clientSettings = *reinterpret_cast<const uint8_t* const*>(kAddrCachedClientSettingsPtr);
-        if (clientSettings != nullptr) {
-            const float csDz = *reinterpret_cast<const float*>(clientSettings + 0x84);
-            if (std::isfinite(csDz)) {
-                dz = Clamp01(csDz);
-            }
-        }
-        if (g_profileGetFloatVerified.load(std::memory_order_acquire)) {
-            const auto* profileMgr = *reinterpret_cast<const uint8_t* const*>(kAddrProfileOptionsMgrPtr);
-            if (profileMgr != nullptr) {
+
+    uintptr_t clientSettingsAddr = 0;
+    float csDz = 0.0f;
+    if (ru::seh::SafeReadPtr(kAddrCachedClientSettingsPtr, clientSettingsAddr) &&
+        ru::seh::IsPlausibleAlignedPtr(clientSettingsAddr, 8u) &&
+        ru::seh::SafeReadF32(clientSettingsAddr + 0x84ULL, csDz) &&
+        std::isfinite(csDz)) {
+        dz = Clamp01(csDz);
+    }
+
+    if (g_profileGetFloatVerified.load(std::memory_order_acquire)) {
+        // Validate ProfileOptionsManager and GstInput hash-table header BEFORE calling
+        // ProfileOptionsCategory::getFloat (acquires CS; SEH unwind skips unlock under /EHs).
+        uintptr_t profileMgrAddr = 0;
+        if (ru::seh::SafeReadPtr(kAddrProfileOptionsMgrPtr, profileMgrAddr) &&
+            ru::seh::IsPlausibleAlignedPtr(profileMgrAddr, 8u)) {
+            const uintptr_t gstInputAddr = profileMgrAddr + 0xD0ULL; // Category 2 = GstInput (0x10 + 2*0x60)
+            uintptr_t bucketsPtr = 0;
+            uint32_t bucketCount = 0;
+            if (ru::seh::SafeReadPtr(gstInputAddr + 0x38ULL, bucketsPtr) &&
+                ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) &&
+                ru::seh::SafeReadU32(gstInputAddr + 0x40ULL, bucketCount) &&
+                bucketCount > 0u && bucketCount <= 65536u) {
                 const auto getFloat = reinterpret_cast<PfnProfileOptionGetFloat>(kAddrProfileOptionGetFloat);
                 const float profDz = getFloat(
-                    const_cast<uint8_t*>(profileMgr + 0xD0), // Category 2 = GstInput (0x10 + 2*0x60)
+                    reinterpret_cast<void*>(gstInputAddr),
                     "DeadzoneCenter",
                     dz);
                 if (std::isfinite(profDz)) {
@@ -547,8 +560,6 @@ float ReadGameStickDeadzoneCenterSeh() noexcept {
                 }
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return kDefaultDeadzoneCenter;
     }
     return dz;
 }

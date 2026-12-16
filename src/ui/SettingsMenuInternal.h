@@ -30,9 +30,9 @@ constexpr uintptr_t kAddrProfileOptionsMgrGlobal    = 0x141D043A8ULL; // Profile
 
 constexpr uintptr_t kAddrNotifyPropertyChanged      = 0x140150CB0ULL;
 constexpr uintptr_t kAddrEntityFireEvent            = 0x140240550ULL;
-constexpr uintptr_t kAddrCategoryGetBool            = 0x1402A13E0ULL;
+constexpr uintptr_t kAddrCategoryGetBoolDefault     = 0x1402A1400ULL;
 constexpr uintptr_t kAddrCategoryFindOptionData     = 0x1402A1420ULL;
-constexpr uintptr_t kAddrCategoryGetEnumIndex       = 0x1402A16B0ULL;
+constexpr uintptr_t kAddrCategoryGetEnumIndexDefault = 0x1402A1760ULL;
 constexpr uintptr_t kAddrCategorySetBool            = 0x1402A7CB0ULL;
 constexpr uintptr_t kAddrCategorySetFloat           = 0x1402A7DB0ULL;
 constexpr uintptr_t kAddrCategorySetEnumIndex       = 0x1402A7F20ULL;

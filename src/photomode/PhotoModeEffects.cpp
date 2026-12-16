@@ -294,20 +294,25 @@ using FnSettingsGetContainer = void*(__fastcall*)(uintptr_t settingsMgr, const f
 using FnVemSetDirty          = void(__fastcall*)(void* vem);
 
 uint8_t* TryGetGlobalPostProcessSettingsSeh() noexcept {
-    __try {
-        const uintptr_t settingsMgr = *reinterpret_cast<const uintptr_t*>(kGlobalSettingsManagerPtr);
-        if (!ru::seh::IsPlausibleUserPtr(settingsMgr)) {
-            return nullptr;
-        }
-        auto getContainer = reinterpret_cast<FnSettingsGetContainer>(kAddrSettingsGetContainer);
-        void* obj = getContainer(settingsMgr, reinterpret_cast<const fb::TypeInfo*>(kClassInfoGlobalPostProc));
-        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(obj))) {
-            return nullptr;
-        }
-        return static_cast<uint8_t*>(obj);
-    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
+    // Validate SettingsManager and its hash-table header (+0xA8 buckets, +0xB0 bucketCount)
+    // BEFORE calling SettingsManager::getContainer (acquires +0x40 CS; SEH unwind skips unlock under /EHs).
+    uintptr_t settingsMgr = 0;
+    uintptr_t bucketsPtr = 0;
+    uint32_t bucketCount = 0;
+    if (!ru::seh::SafeReadPtr(kGlobalSettingsManagerPtr, settingsMgr) ||
+        !ru::seh::IsPlausibleAlignedPtr(settingsMgr, 8u) ||
+        !ru::seh::SafeReadPtr(settingsMgr + 0xA8ULL, bucketsPtr) ||
+        !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
+        !ru::seh::SafeReadU32(settingsMgr + 0xB0ULL, bucketCount) ||
+        bucketCount == 0u || bucketCount > 65536u) {
         return nullptr;
     }
+    auto getContainer = reinterpret_cast<FnSettingsGetContainer>(kAddrSettingsGetContainer);
+    void* obj = getContainer(settingsMgr, reinterpret_cast<const fb::TypeInfo*>(kClassInfoGlobalPostProc));
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(obj))) {
+        return nullptr;
+    }
+    return static_cast<uint8_t*>(obj);
 }
 
 uint8_t* TryGetWorldRenderSettingsSeh() noexcept {

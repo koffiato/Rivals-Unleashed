@@ -322,9 +322,9 @@ constexpr uint8_t kPrologInputKeyGetDisplayName[16] = {
 
 using FnNotifyPropChanged      = void(__fastcall*)(void*, uint8_t);
 using FnEntityFireEvent        = void(__fastcall*)(void*, void*, const void*, uint32_t);
-using FnCategoryGetBool        = bool(__fastcall*)(void*, const char*);
-using FnCategoryFindOptionData = void*(__fastcall*)(void*, const char*);
-using FnCategoryGetEnumIndex   = int32_t(__fastcall*)(void*, const char*);
+using FnCategoryGetBoolDefault      = bool(__fastcall*)(void*, const char*, int32_t);
+using FnCategoryFindOptionData      = void*(__fastcall*)(void*, const char*);
+using FnCategoryGetEnumIndexDefault = int32_t(__fastcall*)(void*, const char*, int32_t);
 using FnCategorySetBool        = void(__fastcall*)(void*, const char*, uint8_t);
 using FnCategorySetFloat       = void(__fastcall*)(void*, const char*, float);
 using FnCategorySetEnumIndex   = void(__fastcall*)(void*, const char*, int32_t);
@@ -509,12 +509,29 @@ int64_t ReadKeyboardVanillaRowCountSeh(const void* kbWidget) noexcept {
     return static_cast<int64_t>((mpEnd - mpBegin) / kRowStride);
 }
 
+// Validates ProfileOptionsManager and the target ProfileOptionsCategory hash-table header
+// BEFORE entering lock-taking Frostbite methods (NFS14.exe uses /EHs so SEH unwind skips
+// RtlLeaveCriticalSection and would deadlock the category CS on any fault).
 void* GetProfileOptionsCategoryPtr(int categoryIndex) noexcept {
-    uintptr_t mgr = 0;
-    if (!SafeReadPtr(kAddrProfileOptionsMgrGlobal, mgr) || !IsPlausibleUserPtr(mgr)) {
+    constexpr int kMaxProfileOptionCategories = 9;
+    if (categoryIndex < 0 || categoryIndex >= kMaxProfileOptionCategories) {
         return nullptr;
     }
-    return reinterpret_cast<void*>(mgr + 0x10ULL + static_cast<uintptr_t>(categoryIndex) * 0x60ULL);
+    uintptr_t mgr = 0;
+    if (!SafeReadPtr(kAddrProfileOptionsMgrGlobal, mgr) ||
+        !ru::seh::IsPlausibleAlignedPtr(mgr, 8u)) {
+        return nullptr;
+    }
+    const uintptr_t catAddr = mgr + 0x10ULL + static_cast<uintptr_t>(categoryIndex) * 0x60ULL;
+    uintptr_t bucketsPtr = 0;
+    uint32_t bucketCount = 0;
+    if (!SafeReadPtr(catAddr + 0x38ULL, bucketsPtr) ||
+        !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
+        !SafeReadU32(catAddr + 0x40ULL, bucketCount) ||
+        bucketCount == 0u || bucketCount > 65536u) {
+        return nullptr;
+    }
+    return reinterpret_cast<void*>(catAddr);
 }
 
 void* FindProfileOptionDataSeh(int categoryIndex, const char* uniqueId) noexcept {
@@ -522,12 +539,8 @@ void* FindProfileOptionDataSeh(int categoryIndex, const char* uniqueId) noexcept
     if (!cat || !uniqueId) {
         return nullptr;
     }
-    __try {
-        const auto fn = reinterpret_cast<FnCategoryFindOptionData>(kAddrCategoryFindOptionData);
-        return fn(cat, uniqueId);
-    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
-        return nullptr;
-    }
+    const auto fn = reinterpret_cast<FnCategoryFindOptionData>(kAddrCategoryFindOptionData);
+    return fn(cat, uniqueId);
 }
 
 int32_t GetProfileEnumIndexSeh(int categoryIndex, const char* uniqueId, int32_t fallback = 0) noexcept {
@@ -535,12 +548,8 @@ int32_t GetProfileEnumIndexSeh(int categoryIndex, const char* uniqueId, int32_t 
     if (!cat || !uniqueId) {
         return fallback;
     }
-    __try {
-        const auto fn = reinterpret_cast<FnCategoryGetEnumIndex>(kAddrCategoryGetEnumIndex);
-        return fn(cat, uniqueId);
-    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
-        return fallback;
-    }
+    const auto fn = reinterpret_cast<FnCategoryGetEnumIndexDefault>(kAddrCategoryGetEnumIndexDefault);
+    return fn(cat, uniqueId, fallback);
 }
 
 void SetProfileEnumIndexSeh(int categoryIndex, const char* uniqueId, int32_t index) noexcept {
@@ -548,12 +557,8 @@ void SetProfileEnumIndexSeh(int categoryIndex, const char* uniqueId, int32_t ind
     if (!cat || !uniqueId) {
         return;
     }
-    __try {
-        const auto fn = reinterpret_cast<FnCategorySetEnumIndex>(kAddrCategorySetEnumIndex);
-        fn(cat, uniqueId, index);
-    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
-        return;
-    }
+    const auto fn = reinterpret_cast<FnCategorySetEnumIndex>(kAddrCategorySetEnumIndex);
+    fn(cat, uniqueId, index);
 }
 
 bool GetResolutionModeCountSeh(uint32_t& outCount) noexcept {
@@ -576,12 +581,8 @@ bool GetRenderProfileBoolSeh(const char* uniqueId, bool fallback) noexcept {
     if (!cat || !uniqueId) {
         return fallback;
     }
-    __try {
-        const auto fn = reinterpret_cast<FnCategoryGetBool>(kAddrCategoryGetBool);
-        return fn(cat, uniqueId);
-    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
-        return fallback;
-    }
+    const auto fn = reinterpret_cast<FnCategoryGetBoolDefault>(kAddrCategoryGetBoolDefault);
+    return fn(cat, uniqueId, fallback ? 1 : 0);
 }
 
 void SetProfileFloatSeh(int categoryIndex, const char* uniqueId, float value) noexcept {
@@ -589,12 +590,8 @@ void SetProfileFloatSeh(int categoryIndex, const char* uniqueId, float value) no
     if (!cat || !uniqueId) {
         return;
     }
-    __try {
-        const auto fn = reinterpret_cast<FnCategorySetFloat>(kAddrCategorySetFloat);
-        fn(cat, uniqueId, value);
-    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
-        return;
-    }
+    const auto fn = reinterpret_cast<FnCategorySetFloat>(kAddrCategorySetFloat);
+    fn(cat, uniqueId, value);
 }
 
 bool EnsureHeadphonesDacSlotPatchedSeh() noexcept {
@@ -719,12 +716,8 @@ void SetRenderProfileBoolSeh(const char* uniqueId, bool enabled) noexcept {
     if (!cat || !uniqueId) {
         return;
     }
-    __try {
-        const auto fn = reinterpret_cast<FnCategorySetBool>(kAddrCategorySetBool);
-        fn(cat, uniqueId, enabled ? uint8_t{1} : uint8_t{0});
-    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
-        return;
-    }
+    const auto fn = reinterpret_cast<FnCategorySetBool>(kAddrCategorySetBool);
+    fn(cat, uniqueId, enabled ? uint8_t{1} : uint8_t{0});
 }
 
 
