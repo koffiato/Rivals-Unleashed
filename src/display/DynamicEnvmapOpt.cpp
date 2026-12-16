@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "display/DynamicEnvmapOpt.h"
+#include "display/D3d11Helpers.h"
 
 #include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
@@ -257,17 +258,6 @@ static_assert(sizeof(EnvReprojCB) == 128);
 // D3D11 State Guard & Resource Cache
 // ============================================================================
 
-template <typename T>
-void SafeRelease(T*& ptr) noexcept {
-    if (ptr != nullptr) {
-        ptr->Release();
-        ptr = nullptr;
-    }
-}
-
-using FnD3DCompile = HRESULT(WINAPI*)(
-    LPCVOID, SIZE_T, LPCSTR, const void*, void*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
-
 struct ScopedD3D11State {
     ID3D11DeviceContext*      ctx         = nullptr;
     ID3D11RenderTargetView*   rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
@@ -417,8 +407,6 @@ struct ActiveEnvDrawState {
 };
 
 SRWLOCK                                           g_lock = SRWLOCK_INIT;
-HMODULE                                           g_d3dCompilerMod = nullptr;
-FnD3DCompile                                      g_fnD3DCompile   = nullptr;
 bool                                              g_compileFailed  = false;
 EnvD3dResources                                   g_d3d{};
 
@@ -502,68 +490,25 @@ void ReleaseAllD3dResourcesLocked() noexcept {
     SafeRelease(g_d3d.device);
 }
 
-bool EnsureD3dCompilerLoadedLocked() noexcept {
-    if (g_fnD3DCompile != nullptr) {
-        return true;
-    }
-    static constexpr const wchar_t* kCompilerDlls[] = {
-        L"d3dcompiler_47.dll",
-        L"d3dcompiler_46.dll",
-        L"d3dcompiler_43.dll",
-    };
-    for (const wchar_t* dll : kCompilerDlls) {
-        HMODULE mod = LoadLibraryW(dll);
-        if (mod != nullptr) {
-            auto fn = reinterpret_cast<FnD3DCompile>(GetProcAddress(mod, "D3DCompile"));
-            if (fn != nullptr) {
-                g_d3dCompilerMod = mod;
-                g_fnD3DCompile   = fn;
-                return true;
-            }
-            FreeLibrary(mod);
-        }
-    }
-    log::Error("DynamicEnvmapOpt: unable to locate D3DCompile in d3dcompiler_47/46/43.dll.");
-    return false;
-}
-
-bool CompileShaderLocked(const char* entry, const char* target, ID3DBlob** outBlob) noexcept {
-    if (!EnsureD3dCompilerLoadedLocked()) {
-        return false;
-    }
-    ID3DBlob* errBlob = nullptr;
-    constexpr UINT kFlags = (1u << 15); // D3DCOMPILE_OPTIMIZATION_LEVEL3
-    const HRESULT hr = g_fnD3DCompile(
-        kEnvReprojHlsl,
-        sizeof(kEnvReprojHlsl) - 1u,
-        "DynamicEnvmapReproj.hlsl",
-        nullptr,
-        nullptr,
-        entry,
-        target,
-        kFlags,
-        0u,
-        outBlob,
-        &errBlob);
-    if (FAILED(hr) || *outBlob == nullptr) {
-        const char* msg = (errBlob && errBlob->GetBufferPointer())
-                              ? static_cast<const char*>(errBlob->GetBufferPointer())
-                              : "(no message)";
-        log::Error("DynamicEnvmapOpt: HLSL compile failed [%s (%s)] hr=0x%08X: %s",
-                   entry, target, static_cast<unsigned>(hr), msg);
-        SafeRelease(errBlob);
-        SafeRelease(*outBlob);
-        return false;
-    }
-    SafeRelease(errBlob);
-    return true;
-}
-
 bool InitShadersLocked(ID3D11Device* dev) noexcept {
     ID3DBlob* vsBlob = nullptr;
     ID3DBlob* psBlob = nullptr;
-    if (!CompileShaderLocked("VS_Fullscreen", "vs_5_0", &vsBlob) ||
-        !CompileShaderLocked("PS_ReprojectEnvFace", "ps_5_0", &psBlob)) {
+    if (!CompileHlslShader(
+            "DynamicEnvmapOpt",
+            kEnvReprojHlsl,
+            sizeof(kEnvReprojHlsl) - 1u,
+            "DynamicEnvmapReproj.hlsl",
+            "VS_Fullscreen",
+            "vs_5_0",
+            vsBlob) ||
+        !CompileHlslShader(
+            "DynamicEnvmapOpt",
+            kEnvReprojHlsl,
+            sizeof(kEnvReprojHlsl) - 1u,
+            "DynamicEnvmapReproj.hlsl",
+            "PS_ReprojectEnvFace",
+            "ps_5_0",
+            psBlob)) {
         SafeRelease(psBlob);
         SafeRelease(vsBlob);
         return false;
@@ -1585,11 +1530,6 @@ void ShutdownDynamicEnvmapOpt() noexcept {
     g_currentBuildFreshMask = kAllFacesMask;
     g_envBuildRing.fill({});
     g_envShadowRing.fill({});
-    if (g_d3dCompilerMod != nullptr) {
-        FreeLibrary(g_d3dCompilerMod);
-        g_d3dCompilerMod = nullptr;
-        g_fnD3DCompile   = nullptr;
-    }
     ReleaseSRWLockExclusive(&g_lock);
 
     g_lastLoggedRes.store(0, std::memory_order_release);

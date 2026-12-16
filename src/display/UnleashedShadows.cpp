@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "display/UnleashedShadows.h"
+#include "display/D3d11Helpers.h"
 
 #include "core/Config.h"
 #include "core/HookTransaction.h"
@@ -100,19 +101,6 @@ constexpr uint32_t kMaxTargetDim = 16384u;
 using FnDrawImmediate        = void(__fastcall*)(void* renderCtx, void* drawParams);
 using FnClearShaderResources = void(__fastcall*)(void* renderCtx);
 using FnFlushState           = uint64_t(__fastcall*)(void* renderCtx);
-
-using FnD3DCompile = HRESULT(WINAPI*)(
-    LPCVOID pSrcData,
-    SIZE_T SrcDataSize,
-    LPCSTR pSourceName,
-    const void* pDefines,
-    void* pInclude,
-    LPCSTR pEntrypoint,
-    LPCSTR pTarget,
-    UINT Flags1,
-    UINT Flags2,
-    ID3DBlob** ppCode,
-    ID3DBlob** ppErrorMsgs);
 
 // ============================================================================
 // Constant Buffer (Slot b4 -- outside Frostbite flushState's b0..b3 range)
@@ -1027,8 +1015,6 @@ std::atomic<uint32_t>         g_activeHookCalls{0};
 std::atomic<int>              g_lastLoggedState{-1}; // -1=init, 0=stock, 1=pcss_v4, 2=pcss_fallback
 
 SRWLOCK      g_d3dLock        = SRWLOCK_INIT;
-HMODULE      g_d3dCompilerMod = nullptr;
-FnD3DCompile g_fnD3DCompile   = nullptr;
 bool         g_compileFailed  = false;
 
 struct ShadowD3dState {
@@ -1076,14 +1062,6 @@ struct ShadowD3dState {
 };
 
 ShadowD3dState g_d3d{};
-
-template <typename T>
-void SafeRelease(T*& ptr) noexcept {
-    if (ptr != nullptr) {
-        ptr->Release();
-        ptr = nullptr;
-    }
-}
 
 struct ShadowD3dSnapshot {
     ID3D11PixelShader*         ps           = nullptr;
@@ -1239,79 +1217,18 @@ bool EnsureIntermediateTargetsLocked(ID3D11Device* dev, uint32_t w, uint32_t h) 
     return true;
 }
 
-bool EnsureD3dCompilerLoadedLocked() noexcept {
-    if (g_fnD3DCompile != nullptr) {
-        return true;
-    }
-    static constexpr const wchar_t* kCompilerDlls[] = {
-        L"d3dcompiler_47.dll",
-        L"d3dcompiler_46.dll",
-        L"d3dcompiler_43.dll",
-    };
-    for (const wchar_t* dll : kCompilerDlls) {
-        HMODULE mod = LoadLibraryW(dll);
-        if (mod != nullptr) {
-            auto fn = reinterpret_cast<FnD3DCompile>(GetProcAddress(mod, "D3DCompile"));
-            if (fn != nullptr) {
-                g_d3dCompilerMod = mod;
-                g_fnD3DCompile   = fn;
-                return true;
-            }
-            FreeLibrary(mod);
-        }
-    }
-    log::Error("UnleashedShadows: unable to locate D3DCompile in d3dcompiler_47/46/43.dll.");
-    return false;
-}
-
-bool CompileShaderLocked(
+bool CompileShadowShaderLocked(
     const char* src,
     size_t srcLen,
-    const char* srcName,
     const char* entry,
     const char* target,
     bool hasTransSlot,
-    ID3DBlob** outBlob) noexcept {
-    if (!EnsureD3dCompilerLoadedLocked()) {
-        return false;
-    }
-
-    struct ShaderMacro {
-        LPCSTR Name;
-        LPCSTR Definition;
-    };
-    const ShaderMacro defines[2] = {
+    ID3DBlob*& outBlob) noexcept {
+    const D3D_SHADER_MACRO defines[2] = {
         {"RU_HAS_TRANS_SLOT", hasTransSlot ? "1" : "0"},
         {nullptr, nullptr},
     };
-
-    ID3DBlob* errBlob = nullptr;
-    constexpr UINT kFlags = (1U << 15); // D3DCOMPILE_OPTIMIZATION_LEVEL3
-    const HRESULT hr = g_fnD3DCompile(
-        src,
-        srcLen,
-        srcName,
-        defines,
-        nullptr,
-        entry,
-        target,
-        kFlags,
-        0,
-        outBlob,
-        &errBlob);
-
-    if (FAILED(hr) || *outBlob == nullptr) {
-        const char* msg = (errBlob && errBlob->GetBufferPointer())
-                              ? static_cast<const char*>(errBlob->GetBufferPointer())
-                              : "(no message)";
-        log::Error("UnleashedShadows: HLSL compile failed [%s (%s), trans=%d] hr=0x%08X: %s",
-                   srcName, target, hasTransSlot ? 1 : 0, static_cast<unsigned>(hr), msg);
-        SafeRelease(errBlob);
-        SafeRelease(*outBlob);
-        return false;
-    }
-    SafeRelease(errBlob);
-    return true;
+    return CompileHlslShader("UnleashedShadows", src, srcLen, entry, entry, target, outBlob, defines);
 }
 
 bool CreatePSLocked(
@@ -1321,7 +1238,7 @@ bool CreatePSLocked(
     bool hasTransSlot,
     ID3D11PixelShader*& outPs) noexcept {
     ID3DBlob* blob = nullptr;
-    if (!CompileShaderLocked(src.data(), src.size(), entry, entry, "ps_5_0", hasTransSlot, &blob)) {
+    if (!CompileShadowShaderLocked(src.data(), src.size(), entry, "ps_5_0", hasTransSlot, blob)) {
         return false;
     }
     const HRESULT hr = dev->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outPs);
@@ -1336,7 +1253,7 @@ bool CreateCSLocked(
     bool hasTransSlot,
     ID3D11ComputeShader*& outCs) noexcept {
     ID3DBlob* blob = nullptr;
-    if (!CompileShaderLocked(src.data(), src.size(), entry, entry, "cs_5_0", hasTransSlot, &blob)) {
+    if (!CompileShadowShaderLocked(src.data(), src.size(), entry, "cs_5_0", hasTransSlot, blob)) {
         return false;
     }
     const HRESULT hr = dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outCs);

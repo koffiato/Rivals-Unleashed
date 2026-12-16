@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "display/ArOverlayFix.h"
+#include "display/D3d11Helpers.h"
 
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -111,20 +112,6 @@ using FnRenderContextGetViewport     = const FrostbiteShaderViewport*(__fastcall
 using FnRenderViewSetJitterOffset    = void(__fastcall*)(void* renderView, const float* jitterXY);
 using FnRenderViewUpdateMatrices     = void(__fastcall*)(void* renderView);
 
-// Dynamically resolved D3DCompile signature (zero static d3dcompiler link dependency):
-using FnD3DCompile = HRESULT(WINAPI*)(
-    LPCVOID pSrcData,
-    SIZE_T SrcDataSize,
-    LPCSTR pSourceName,
-    const void* pDefines,
-    void* pInclude,
-    LPCSTR pEntrypoint,
-    LPCSTR pTarget,
-    UINT Flags1,
-    UINT Flags2,
-    ID3DBlob** ppCode,
-    ID3DBlob** ppErrorMsgs);
-
 constexpr const char kArDepthResampleVsHlsl[] = R"HLSL(
 float4 main(uint vid : SV_VertexID) : SV_Position {
     float2 uv = float2((vid << 1) & 2, vid & 2);
@@ -163,7 +150,6 @@ ID3D11Buffer*                  g_arDepthCb          = nullptr;
 ID3D11DepthStencilState*       g_arDepthDsState     = nullptr;
 ID3D11RasterizerState*         g_arDepthRsState     = nullptr;
 bool                           g_arDepthInitFailed  = false;
-HMODULE                        g_arDepthCompilerMod = nullptr;
 std::atomic<uint32_t>          g_activeArOverlayHookCalls{0};
 std::atomic<bool>              g_installed{false};
 std::atomic<bool>              g_shuttingDownArOverlay{false};
@@ -328,51 +314,6 @@ void ReleaseArDepthResourcesLocked() noexcept {
     g_arDepthDevice = nullptr;
 }
 
-ID3DBlob* CompileArDepthShader(
-    FnD3DCompile fnCompile,
-    const char* source,
-    size_t sourceLen,
-    const char* sourceName,
-    const char* target) noexcept {
-    ID3DBlob* bytecode = nullptr;
-    ID3DBlob* errors   = nullptr;
-    // D3DCOMPILE_OPTIMIZATION_LEVEL3 = (1 << 15)
-    const HRESULT hr = fnCompile(
-        source,
-        sourceLen,
-        sourceName,
-        nullptr,
-        nullptr,
-        "main",
-        target,
-        (1U << 15),
-        0,
-        &bytecode,
-        &errors);
-    if (FAILED(hr) || !bytecode) {
-        const char* errText = (errors && errors->GetBufferPointer())
-                                  ? static_cast<const char*>(errors->GetBufferPointer())
-                                  : "(no compiler message)";
-        log::Error(
-            "ResolutionScaleFix: HLSL compile failed for %s (%s, hr=0x%08lX): %s",
-            sourceName,
-            target,
-            static_cast<unsigned long>(hr),
-            errText);
-        if (errors) {
-            errors->Release();
-        }
-        if (bytecode) {
-            bytecode->Release();
-        }
-        return nullptr;
-    }
-    if (errors) {
-        errors->Release();
-    }
-    return bytecode;
-}
-
 bool EnsureArDepthResourcesLocked(ID3D11Device* device) noexcept {
     if (!device || g_shuttingDownArOverlay.load(std::memory_order_acquire)) {
         return false;
@@ -389,33 +330,15 @@ bool EnsureArDepthResourcesLocked(ID3D11Device* device) noexcept {
     g_arDepthDevice     = device;
     g_arDepthInitFailed = false;
 
-    if (!g_arDepthCompilerMod) {
-        g_arDepthCompilerMod = GetModuleHandleW(L"d3dcompiler_47.dll");
-        if (!g_arDepthCompilerMod) {
-            g_arDepthCompilerMod = LoadLibraryW(L"d3dcompiler_47.dll");
-        }
-        if (!g_arDepthCompilerMod) {
-            log::Error("ResolutionScaleFix: failed to load d3dcompiler_47.dll (err=%lu).", GetLastError());
-            g_arDepthInitFailed = true;
-            return false;
-        }
-    }
-
-    const auto fnCompile = reinterpret_cast<FnD3DCompile>(
-        GetProcAddress(g_arDepthCompilerMod, "D3DCompile"));
-    if (!fnCompile) {
-        log::Error("ResolutionScaleFix: D3DCompile export not found in d3dcompiler_47.dll.");
-        g_arDepthInitFailed = true;
-        return false;
-    }
-
-    ID3DBlob* vsBlob = CompileArDepthShader(
-        fnCompile,
-        kArDepthResampleVsHlsl,
-        sizeof(kArDepthResampleVsHlsl) - 1,
-        "ArDepthResampleVS.hlsl",
-        "vs_5_0");
-    if (!vsBlob) {
+    ID3DBlob* vsBlob = nullptr;
+    if (!CompileHlslShader(
+            "ArOverlayFix",
+            kArDepthResampleVsHlsl,
+            sizeof(kArDepthResampleVsHlsl) - 1,
+            "ArDepthResampleVS.hlsl",
+            "main",
+            "vs_5_0",
+            vsBlob)) {
         g_arDepthInitFailed = true;
         return false;
     }
@@ -435,13 +358,15 @@ bool EnsureArDepthResourcesLocked(ID3D11Device* device) noexcept {
         return false;
     }
 
-    ID3DBlob* psBlob = CompileArDepthShader(
-        fnCompile,
-        kArDepthResamplePsHlsl,
-        sizeof(kArDepthResamplePsHlsl) - 1,
-        "ArDepthResamplePS.hlsl",
-        "ps_5_0");
-    if (!psBlob) {
+    ID3DBlob* psBlob = nullptr;
+    if (!CompileHlslShader(
+            "ArOverlayFix",
+            kArDepthResamplePsHlsl,
+            sizeof(kArDepthResamplePsHlsl) - 1,
+            "ArDepthResamplePS.hlsl",
+            "main",
+            "ps_5_0",
+            psBlob)) {
         ReleaseArDepthResourcesLocked();
         g_arDepthDevice     = device;
         g_arDepthInitFailed = true;
@@ -1112,8 +1037,6 @@ void ShutdownArOverlayFix() {
     AcquireSRWLockExclusive(&g_arDepthD3dLock);
     ReleaseArDepthResourcesLocked();
     g_arDepthInitFailed = false;
-    // Never call FreeLibrary(g_arDepthCompilerMod) here: ShutdownArOverlayFix may run
-    // from DllMain(DLL_PROCESS_DETACH) under the OS Loader Lock.
     ReleaseSRWLockExclusive(&g_arDepthD3dLock);
 
     g_loggedFirstArDepthResample.store(false, std::memory_order_relaxed);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "display/ShadowCascadeCache.h"
+#include "display/D3d11Helpers.h"
 
 #include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
@@ -251,14 +252,6 @@ struct ActiveShadowCallState {
     void*                      origTransSrvA8       = nullptr;
     void*                      origTransSrvB0       = nullptr;
 };
-
-template <typename T>
-void SafeRelease(T*& ptr) noexcept {
-    if (ptr != nullptr) {
-        ptr->Release();
-        ptr = nullptr;
-    }
-}
 
 void ReleaseSlotTexturesLocked(CachedSliceSlot& slot) noexcept {
     SafeRelease(slot.depthTransDsv);

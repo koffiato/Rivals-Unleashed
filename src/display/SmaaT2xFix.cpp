@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "display/SmaaT2xFix.h"
+#include "display/D3d11Helpers.h"
 
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -349,20 +350,6 @@ float4 main_cut(PSInput input) : SV_Target
 }
 )HLSL";
 
-// D3DCompile typedef (loaded dynamically from d3dcompiler_47.dll so we add zero static import dependency)
-using FnD3DCompile = HRESULT(WINAPI*)(
-    LPCVOID pSrcData,
-    SIZE_T SrcDataSize,
-    LPCSTR pSourceName,
-    const void* pDefines,
-    void* pInclude,
-    LPCSTR pEntrypoint,
-    LPCSTR pTarget,
-    UINT Flags1,
-    UINT Flags2,
-    ID3DBlob** ppCode,
-    ID3DBlob** ppErrorMsgs);
-
 using FnPostProcessDrawQuad      = void(__fastcall*)(void* ppDrawCtx);
 using FnRenderViewUpdateMatrices = void(__fastcall*)(void* renderView);
 
@@ -397,7 +384,6 @@ ID3D11PixelShader* g_staticPS = nullptr;
 ID3D11PixelShader* g_cutPS = nullptr;
 ID3D11Buffer* g_cb1 = nullptr;
 bool g_shaderCompileFailed = false;
-HMODULE g_d3dCompilerModule = nullptr;
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
@@ -731,44 +717,13 @@ void ReleaseD3DResourcesLocked() noexcept {
 
 ID3D11PixelShader* CompilePixelShaderLocked(
     ID3D11Device* device,
-    FnD3DCompile fnCompile,
     const char* source,
     size_t sourceLen,
     const char* sourceName,
     const char* entryPoint) noexcept {
     ID3DBlob* bytecode = nullptr;
-    ID3DBlob* errors   = nullptr;
-    // D3DCOMPILE_OPTIMIZATION_LEVEL3 = (1 << 15)
-    const HRESULT hrCompile = fnCompile(
-        source,
-        sourceLen,
-        sourceName,
-        nullptr,
-        nullptr,
-        entryPoint,
-        "ps_5_0",
-        (1u << 15),
-        0,
-        &bytecode,
-        &errors);
-
-    if (FAILED(hrCompile) || !bytecode) {
-        const char* errText = (errors && errors->GetBufferPointer())
-                                  ? static_cast<const char*>(errors->GetBufferPointer())
-                                  : "(no compiler message)";
-        log::Error("SmaaT2xFix: HLSL compile failed for %s:%s (hr=0x%08lX): %s",
-                   sourceName, entryPoint, static_cast<unsigned long>(hrCompile), errText);
-        if (errors) {
-            errors->Release();
-        }
-        if (bytecode) {
-            bytecode->Release();
-        }
+    if (!CompileHlslShader("SmaaT2xFix", source, sourceLen, sourceName, entryPoint, "ps_5_0", bytecode)) {
         return nullptr;
-    }
-    if (errors) {
-        errors->Release();
-        errors = nullptr;
     }
 
     ID3D11PixelShader* ps = nullptr;
@@ -777,7 +732,7 @@ ID3D11PixelShader* CompilePixelShaderLocked(
         bytecode->GetBufferSize(),
         nullptr,
         &ps);
-    bytecode->Release();
+    SafeRelease(bytecode);
     if (FAILED(hrPS) || !ps) {
         log::Error("SmaaT2xFix: CreatePixelShader failed for %s:%s (hr=0x%08lX).",
                    sourceName, entryPoint, static_cast<unsigned long>(hrPS));
@@ -806,40 +761,23 @@ bool EnsureD3DResourcesLocked(ID3D11Device* device, bool& outDeviceChanged) noex
     g_cachedDevice = device;
     g_shaderCompileFailed = false;
 
-    if (!g_d3dCompilerModule) {
-        g_d3dCompilerModule = LoadLibraryW(L"d3dcompiler_47.dll");
-        if (!g_d3dCompilerModule) {
-            log::Error("SmaaT2xFix: failed to load d3dcompiler_47.dll (err=%lu).", GetLastError());
-            g_shaderCompileFailed = true;
-            return false;
-        }
-    }
-
-    const auto fnCompile = reinterpret_cast<FnD3DCompile>(
-        GetProcAddress(g_d3dCompilerModule, "D3DCompile"));
-    if (!fnCompile) {
-        log::Error("SmaaT2xFix: D3DCompile export not found in d3dcompiler_47.dll.");
-        g_shaderCompileFailed = true;
-        return false;
-    }
-
     g_edgePredPS = CompilePixelShaderLocked(
-        device, fnCompile, kSmaaEdgeDetectionHlsl, sizeof(kSmaaEdgeDetectionHlsl) - 1,
+        device, kSmaaEdgeDetectionHlsl, sizeof(kSmaaEdgeDetectionHlsl) - 1,
         "SmaaEdgeDetection.hlsl", "main_pred");
     g_edgeNoPredPS = CompilePixelShaderLocked(
-        device, fnCompile, kSmaaEdgeDetectionHlsl, sizeof(kSmaaEdgeDetectionHlsl) - 1,
+        device, kSmaaEdgeDetectionHlsl, sizeof(kSmaaEdgeDetectionHlsl) - 1,
         "SmaaEdgeDetection.hlsl", "main_nopred");
     g_movingStdZPS = CompilePixelShaderLocked(
-        device, fnCompile, kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
+        device, kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
         "SmaaT2xReprojection.hlsl", "main_moving_stdz");
     g_movingRevZPS = CompilePixelShaderLocked(
-        device, fnCompile, kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
+        device, kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
         "SmaaT2xReprojection.hlsl", "main_moving_revz");
     g_staticPS = CompilePixelShaderLocked(
-        device, fnCompile, kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
+        device, kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
         "SmaaT2xReprojection.hlsl", "main_static");
     g_cutPS = CompilePixelShaderLocked(
-        device, fnCompile, kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
+        device, kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
         "SmaaT2xReprojection.hlsl", "main_cut");
 
     if (!g_edgePredPS || !g_edgeNoPredPS ||
@@ -1460,8 +1398,6 @@ void ShutdownSmaaT2xFix() {
     AcquireSRWLockExclusive(&g_d3dLock);
     ReleaseD3DResourcesLocked();
     g_shaderCompileFailed = false;
-    // Never call FreeLibrary(g_d3dCompilerModule) here: ShutdownSmaaT2xFix may run from
-    // DllMain(DLL_PROCESS_DETACH) under the OS Loader Lock.
     ReleaseSRWLockExclusive(&g_d3dLock);
 
     g_loggedFirstEdgeDraw.store(false, std::memory_order_relaxed);

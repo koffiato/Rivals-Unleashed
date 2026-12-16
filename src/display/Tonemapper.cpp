@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "display/Tonemapper.h"
+#include "display/D3d11Helpers.h"
 
 #include "core/Config.h"
 #include "core/HookTransaction.h"
@@ -96,19 +97,6 @@ constexpr uint32_t kFusedLutDim  = 64U;
 constexpr float    kGt7ShaperEps = 0.0025f;
 constexpr float    kAgxShaperEps = 0.0020f;
 constexpr float    kShaperHMax   = 16.0f;
-
-using FnD3DCompile = HRESULT(WINAPI*)(
-    LPCVOID pSrcData,
-    SIZE_T SrcDataSize,
-    LPCSTR pSourceName,
-    const void* pDefines,
-    void* pInclude,
-    LPCSTR pEntrypoint,
-    LPCSTR pTarget,
-    UINT Flags1,
-    UINT Flags2,
-    ID3DBlob** ppCode,
-    ID3DBlob** ppErrorMsgs);
 
 // ============================================================================
 // Constant Buffers & HLSL Shaders (Fused 64^3 3D LUT GT7 / AgX Combine Pass)
@@ -499,7 +487,6 @@ std::atomic<uint64_t> g_colorGradingLutGen{1ULL};
 ru::seh::FaultSite g_sehFaultSite{"Tonemapper::ExtractInputs"};
 
 SRWLOCK                  g_d3dLock         = SRWLOCK_INIT;
-HMODULE                  g_d3dCompiler     = nullptr;
 ID3D11Device*            g_device          = nullptr;
 bool                     g_compileFailed   = false;
 uint64_t                 g_resourceEpoch   = 0ULL;
@@ -531,14 +518,6 @@ uint64_t                  g_cachedColorLutGen = 0ULL;
 
 std::atomic<int> g_lastLoggedActiveMode{-1};
 
-template <typename T>
-void SafeRelease(T*& ptr) noexcept {
-    if (ptr) {
-        ptr->Release();
-        ptr = nullptr;
-    }
-}
-
 void ReleaseAllD3DResourcesLocked() noexcept {
     SafeRelease(g_bsState);
     SafeRelease(g_dsState);
@@ -564,39 +543,6 @@ void ReleaseAllD3DResourcesLocked() noexcept {
     g_cachedColorLutSrv = nullptr;
     g_cachedColorLutGen = 0ULL;
     ++g_resourceEpoch;
-}
-
-bool CompileShader(
-    FnD3DCompile fnCompile,
-    const char* entryPoint,
-    const char* target,
-    ID3DBlob*& outBlob) noexcept {
-    outBlob = nullptr;
-    ID3DBlob* errors = nullptr;
-    const HRESULT hr = fnCompile(
-        kTonemapCombineHlsl,
-        sizeof(kTonemapCombineHlsl) - 1,
-        "TonemapCombine.hlsl",
-        nullptr,
-        nullptr,
-        entryPoint,
-        target,
-        0x8000u, // D3DCOMPILE_OPTIMIZATION_LEVEL3
-        0,
-        &outBlob,
-        &errors);
-    if (FAILED(hr) || !outBlob) {
-        const char* errText = (errors && errors->GetBufferPointer())
-                                  ? static_cast<const char*>(errors->GetBufferPointer())
-                                  : "(no compiler message)";
-        log::Error("Tonemapper: D3DCompile(%s, %s) failed (hr=0x%08lX): %s",
-                   entryPoint, target, static_cast<unsigned long>(hr), errText);
-        SafeRelease(errors);
-        SafeRelease(outBlob);
-        return false;
-    }
-    SafeRelease(errors);
-    return true;
 }
 
 bool TryCreateFusedLut3DLocked(ID3D11Device* device, DXGI_FORMAT fmt) noexcept {
@@ -650,35 +596,21 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
     g_device        = device;
     g_compileFailed = false;
 
-    if (!g_d3dCompiler) {
-        g_d3dCompiler = GetModuleHandleW(L"d3dcompiler_47.dll");
-        if (!g_d3dCompiler) {
-            g_d3dCompiler = LoadLibraryW(L"d3dcompiler_47.dll");
-        }
-        if (!g_d3dCompiler) {
-            log::Error("Tonemapper: failed to load d3dcompiler_47.dll (err=%lu).", GetLastError());
-            g_compileFailed = true;
-            return false;
-        }
-    }
-
-    auto fnCompile = reinterpret_cast<FnD3DCompile>(GetProcAddress(g_d3dCompiler, "D3DCompile"));
-    if (!fnCompile) {
-        log::Error("Tonemapper: D3DCompile export missing in d3dcompiler_47.dll.");
-        g_compileFailed = true;
-        return false;
-    }
-
     ID3DBlob* vsBlob       = nullptr;
     ID3DBlob* csGt7Blob    = nullptr;
     ID3DBlob* csAgxBlob    = nullptr;
     ID3DBlob* psFast07Blob = nullptr;
     ID3DBlob* psUberBlob   = nullptr;
-    if (!CompileShader(fnCompile, "VS_FullscreenTriangle", "vs_5_0", vsBlob) ||
-        !CompileShader(fnCompile, "CS_BakeGt7Lut", "cs_5_0", csGt7Blob) ||
-        !CompileShader(fnCompile, "CS_BakeAgxLut", "cs_5_0", csAgxBlob) ||
-        !CompileShader(fnCompile, "PS_TonemapFusedFast07", "ps_5_0", psFast07Blob) ||
-        !CompileShader(fnCompile, "PS_TonemapFusedUber", "ps_5_0", psUberBlob)) {
+    if (!CompileHlslShader("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
+                           "TonemapCombine.hlsl", "VS_FullscreenTriangle", "vs_5_0", vsBlob) ||
+        !CompileHlslShader("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
+                           "TonemapCombine.hlsl", "CS_BakeGt7Lut", "cs_5_0", csGt7Blob) ||
+        !CompileHlslShader("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
+                           "TonemapCombine.hlsl", "CS_BakeAgxLut", "cs_5_0", csAgxBlob) ||
+        !CompileHlslShader("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
+                           "TonemapCombine.hlsl", "PS_TonemapFusedFast07", "ps_5_0", psFast07Blob) ||
+        !CompileHlslShader("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
+                           "TonemapCombine.hlsl", "PS_TonemapFusedUber", "ps_5_0", psUberBlob)) {
         SafeRelease(psUberBlob);
         SafeRelease(psFast07Blob);
         SafeRelease(csAgxBlob);

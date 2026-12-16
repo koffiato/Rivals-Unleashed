@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "display/ResampleFix.h"
+#include "display/D3d11Helpers.h"
 
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -52,19 +53,6 @@ constexpr uintptr_t kOffDx11TextureSrv         = 0x00B0ULL; // ID3D11ShaderResou
 constexpr uint32_t kMinTextureDim = 16U;
 constexpr uint32_t kMaxTextureDim = 16384U;
 constexpr uint32_t kLutPhases     = 257U; // 0..256 inclusive for exact [0, 1] endpoints
-
-using FnD3DCompile = HRESULT(WINAPI*)(
-    LPCVOID pSrcData,
-    SIZE_T SrcDataSize,
-    LPCSTR pSourceName,
-    const void* pDefines,
-    void* pInclude,
-    LPCSTR pEntrypoint,
-    LPCSTR pTarget,
-    UINT Flags1,
-    UINT Flags2,
-    ID3DBlob** ppCode,
-    ID3DBlob** ppErrorMsgs);
 
 // ============================================================================
 // Constant Buffer & HLSL Shaders (1-Pass Same-Sign Bilinear Scaled Sinc)
@@ -324,7 +312,6 @@ std::atomic<uint32_t>            g_activeHookCalls{0};
 ru::seh::FaultSite g_sehFaultSite{"ResampleFix::ExtractInputs"};
 
 SRWLOCK           g_d3dLock       = SRWLOCK_INIT;
-HMODULE           g_d3dCompiler   = nullptr;
 ID3D11Device*     g_device        = nullptr;
 bool              g_compileFailed = false;
 
@@ -357,14 +344,6 @@ uint32_t g_lastLoggedSrcH = 0;
 uint32_t g_lastLoggedDstW = 0;
 uint32_t g_lastLoggedDstH = 0;
 
-template <typename T>
-void SafeRelease(T*& ptr) noexcept {
-    if (ptr) {
-        ptr->Release();
-        ptr = nullptr;
-    }
-}
-
 void ReleaseLutLocked() noexcept {
     SafeRelease(g_lutSrv);
     SafeRelease(g_lutTex);
@@ -394,40 +373,6 @@ void ReleaseAllD3DResourcesLocked() noexcept {
     g_device = nullptr;
 }
 
-bool CompileShader(
-    FnD3DCompile fnCompile,
-    const char* entryPoint,
-    const char* target,
-    ID3DBlob*& outBlob) noexcept {
-    outBlob = nullptr;
-    ID3DBlob* errors = nullptr;
-    // D3DCOMPILE_OPTIMIZATION_LEVEL3 = (1u << 15) = 0x8000
-    const HRESULT hr = fnCompile(
-        kResampleHlsl,
-        sizeof(kResampleHlsl) - 1,
-        "ResampleFixSignedBilin.hlsl",
-        nullptr,
-        nullptr,
-        entryPoint,
-        target,
-        0x8000u,
-        0,
-        &outBlob,
-        &errors);
-    if (FAILED(hr) || !outBlob) {
-        const char* errText = (errors && errors->GetBufferPointer())
-                                  ? static_cast<const char*>(errors->GetBufferPointer())
-                                  : "(no compiler message)";
-        log::Error("ResampleFix: HLSL compile failed for %s (%s) hr=0x%08lX: %s",
-                   entryPoint, target, static_cast<unsigned long>(hr), errText);
-        SafeRelease(errors);
-        SafeRelease(outBlob);
-        return false;
-    }
-    SafeRelease(errors);
-    return true;
-}
-
 bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
     if (!device) {
         return false;
@@ -444,30 +389,16 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
     g_device        = device;
     g_compileFailed = false;
 
-    if (!g_d3dCompiler) {
-        g_d3dCompiler = LoadLibraryW(L"d3dcompiler_47.dll");
-        if (!g_d3dCompiler) {
-            log::Error("ResampleFix: failed to load d3dcompiler_47.dll (err=%lu).", GetLastError());
-            g_compileFailed = true;
-            return false;
-        }
-    }
-
-    const auto fnCompile = reinterpret_cast<FnD3DCompile>(
-        GetProcAddress(g_d3dCompiler, "D3DCompile"));
-    if (!fnCompile) {
-        log::Error("ResampleFix: D3DCompile export not found in d3dcompiler_47.dll.");
-        g_compileFailed = true;
-        return false;
-    }
-
     ID3DBlob* vsBlob    = nullptr;
     ID3DBlob* ps4x4Blob = nullptr;
     ID3DBlob* ps3x3Blob = nullptr;
     const bool compiled =
-        CompileShader(fnCompile, "VS_FullscreenTriangle", "vs_5_0", vsBlob) &&
-        CompileShader(fnCompile, "PS_Resample4x4", "ps_5_0", ps4x4Blob) &&
-        CompileShader(fnCompile, "PS_Resample3x3", "ps_5_0", ps3x3Blob);
+        CompileHlslShader("ResampleFix", kResampleHlsl, sizeof(kResampleHlsl) - 1,
+                          "ResampleFixSignedBilin.hlsl", "VS_FullscreenTriangle", "vs_5_0", vsBlob) &&
+        CompileHlslShader("ResampleFix", kResampleHlsl, sizeof(kResampleHlsl) - 1,
+                          "ResampleFixSignedBilin.hlsl", "PS_Resample4x4", "ps_5_0", ps4x4Blob) &&
+        CompileHlslShader("ResampleFix", kResampleHlsl, sizeof(kResampleHlsl) - 1,
+                          "ResampleFixSignedBilin.hlsl", "PS_Resample3x3", "ps_5_0", ps3x3Blob);
 
     if (!compiled) {
         SafeRelease(vsBlob);
@@ -1076,7 +1007,6 @@ void ShutdownResampleFix() noexcept {
     g_lastLoggedSrcH = 0;
     g_lastLoggedDstW = 0;
     g_lastLoggedDstH = 0;
-    g_d3dCompiler    = nullptr;
     ReleaseSRWLockExclusive(&g_d3dLock);
 }
 

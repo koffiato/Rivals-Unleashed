@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "display/DiaphragmDof.h"
+#include "display/D3d11Helpers.h"
 
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -110,19 +111,6 @@ constexpr uintptr_t kOffVehicleInterpolatedValue = 0x13F0ULL;      // fb::Linear
 constexpr uint32_t kMaxKernelTaps = 160U; // Max 6 concentric 7-blade rings = 1 + 7 + 14 + 21 + 28 + 35 + 42 = 148 taps
 constexpr uint32_t kPyramidMips   = 5U;   // Mips 0..4 (W/2..W/32) for gap-free solid bokeh discs!
 constexpr float    kPi            = 3.14159265358979323846f;
-
-using FnD3DCompile = HRESULT(WINAPI*)(
-    LPCVOID pSrcData,
-    SIZE_T SrcDataSize,
-    LPCSTR pSourceName,
-    const void* pDefines,
-    void* pInclude,
-    LPCSTR pEntrypoint,
-    LPCSTR pTarget,
-    UINT Flags1,
-    UINT Flags2,
-    ID3DBlob** ppCode,
-    ID3DBlob** ppErrorMsgs);
 
 // ============================================================================
 // Constant Buffers (16-byte aligned, matched identically to HLSL cb0 / cb1)
@@ -893,7 +881,6 @@ DiaphragmDofPhotoParams g_photoParams{};
 
 SRWLOCK g_d3dLock = SRWLOCK_INIT;
 ID3D11Device*             g_device        = nullptr;
-HMODULE                   g_d3dCompiler   = nullptr;
 bool                      g_compileFailed = false;
 
 ID3D11VertexShader*       g_vsFullscreen    = nullptr;
@@ -1273,39 +1260,6 @@ bool CreatePyramidTarget(
     return true;
 }
 
-bool CompileShader(
-    FnD3DCompile fnCompile,
-    const char* entry,
-    const char* profile,
-    ID3DBlob** outBlob) noexcept {
-    ID3DBlob* errors = nullptr;
-    // D3DCOMPILE_OPTIMIZATION_LEVEL3 = (1 << 15)
-    const HRESULT hr = fnCompile(
-        kDiaphragmDofHlsl,
-        sizeof(kDiaphragmDofHlsl) - 1,
-        "DiaphragmDof.hlsl",
-        nullptr,
-        nullptr,
-        entry,
-        profile,
-        (1u << 15),
-        0,
-        outBlob,
-        &errors);
-    if (FAILED(hr) || !outBlob || !*outBlob) {
-        const char* msg = (errors && errors->GetBufferPointer())
-                              ? static_cast<const char*>(errors->GetBufferPointer())
-                              : "(no message)";
-        log::Error("DiaphragmDof: failed to compile %s (%s) hr=0x%08lX: %s",
-                   entry, profile, static_cast<unsigned long>(hr), msg);
-        if (errors) errors->Release();
-        if (outBlob && *outBlob) { (*outBlob)->Release(); *outBlob = nullptr; }
-        return false;
-    }
-    if (errors) errors->Release();
-    return true;
-}
-
 bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
     if (!device) {
         return false;
@@ -1321,33 +1275,36 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
     g_device = device;
     g_compileFailed = false;
 
-    if (!g_d3dCompiler) {
-        g_d3dCompiler = LoadLibraryW(L"d3dcompiler_47.dll");
-        if (!g_d3dCompiler) {
-            log::Error("DiaphragmDof: failed to load d3dcompiler_47.dll (err=%lu).", GetLastError());
-            g_compileFailed = true;
-            return false;
-        }
-    }
-    const auto fnCompile = reinterpret_cast<FnD3DCompile>(GetProcAddress(g_d3dCompiler, "D3DCompile"));
-    if (!fnCompile) {
-        log::Error("DiaphragmDof: D3DCompile export missing.");
-        g_compileFailed = true;
-        return false;
-    }
-
     auto makeVS = [&](const char* entry, ID3D11VertexShader** out) -> bool {
         ID3DBlob* blob = nullptr;
-        if (!CompileShader(fnCompile, entry, "vs_5_0", &blob)) return false;
+        if (!CompileHlslShader(
+                "DiaphragmDof",
+                kDiaphragmDofHlsl,
+                sizeof(kDiaphragmDofHlsl) - 1,
+                "DiaphragmDof.hlsl",
+                entry,
+                "vs_5_0",
+                blob)) {
+            return false;
+        }
         const HRESULT hr = device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, out);
-        blob->Release();
+        SafeRelease(blob);
         return SUCCEEDED(hr) && *out != nullptr;
     };
     auto makePS = [&](const char* entry, ID3D11PixelShader** out) -> bool {
         ID3DBlob* blob = nullptr;
-        if (!CompileShader(fnCompile, entry, "ps_5_0", &blob)) return false;
+        if (!CompileHlslShader(
+                "DiaphragmDof",
+                kDiaphragmDofHlsl,
+                sizeof(kDiaphragmDofHlsl) - 1,
+                "DiaphragmDof.hlsl",
+                entry,
+                "ps_5_0",
+                blob)) {
+            return false;
+        }
         const HRESULT hr = device->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, out);
-        blob->Release();
+        SafeRelease(blob);
         return SUCCEEDED(hr) && *out != nullptr;
     };
 
@@ -3200,10 +3157,6 @@ void ShutdownDiaphragmDof() noexcept {
 
     AcquireSRWLockExclusive(&g_d3dLock);
     ReleaseAllD3DResourcesLocked();
-    if (g_d3dCompiler) {
-        FreeLibrary(g_d3dCompiler);
-        g_d3dCompiler = nullptr;
-    }
     g_compileFailed = false;
     g_loggedFirstDraw.store(false, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_d3dLock);

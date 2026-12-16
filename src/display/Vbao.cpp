@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "display/Vbao.h"
+#include "display/D3d11Helpers.h"
 
 #include "core/Config.h"
 #include "core/HookTransaction.h"
@@ -155,19 +156,6 @@ constexpr uintptr_t kOffHbaoContrast        = 0x0168ULL; // float (DynamicAOStat
 constexpr uintptr_t kOffHbaoPowerExponent   = 0x0170ULL; // float (DynamicAOState.hbaoPowerExponent)
 
 constexpr uint32_t kDepthPyramidMips = 5U;
-
-using FnD3DCompile = HRESULT(WINAPI*)(
-    LPCVOID pSrcData,
-    SIZE_T SrcDataSize,
-    LPCSTR pSourceName,
-    const void* pDefines,
-    void* pInclude,
-    LPCSTR pEntrypoint,
-    LPCSTR pTarget,
-    UINT Flags1,
-    UINT Flags2,
-    ID3DBlob** ppCode,
-    ID3DBlob** ppErrorMsgs);
 
 // ============================================================================
 // Constant Buffers
@@ -1301,16 +1289,6 @@ struct VbaoD3DResources {
 SRWLOCK g_d3dLock = SRWLOCK_INIT;
 VbaoD3DResources g_d3d{};
 bool g_compileFailed = false;
-HMODULE g_d3dCompilerMod = nullptr;
-FnD3DCompile g_fnD3DCompile = nullptr;
-
-template <typename T>
-void SafeRelease(T*& ptr) noexcept {
-    if (ptr != nullptr) {
-        ptr->Release();
-        ptr = nullptr;
-    }
-}
 
 void ReleaseResolutionTargetsLocked() noexcept {
     for (uint32_t i = 0; i < kDepthPyramidMips; ++i) {
@@ -1355,59 +1333,6 @@ void ReleaseAllD3DResourcesLocked() noexcept {
     SafeRelease(g_d3d.device);
 }
 
-bool EnsureD3DCompilerLoadedLocked() noexcept {
-    if (g_fnD3DCompile != nullptr) {
-        return true;
-    }
-    static constexpr const wchar_t* kCompilerDlls[] = {
-        L"d3dcompiler_47.dll",
-        L"d3dcompiler_46.dll",
-        L"d3dcompiler_43.dll",
-    };
-    for (const wchar_t* dll : kCompilerDlls) {
-        HMODULE mod = LoadLibraryW(dll);
-        if (mod != nullptr) {
-            auto fn = reinterpret_cast<FnD3DCompile>(GetProcAddress(mod, "D3DCompile"));
-            if (fn != nullptr) {
-                g_d3dCompilerMod = mod;
-                g_fnD3DCompile   = fn;
-                return true;
-            }
-            FreeLibrary(mod);
-        }
-    }
-    log::Error("Vbao: unable to locate D3DCompile in d3dcompiler_47/46/43.dll.");
-    return false;
-}
-
-bool CompileShaderLocked(
-    const char* src,
-    size_t srcLen,
-    const char* entry,
-    const char* target,
-    ID3DBlob** outBlob,
-    const D3D_SHADER_MACRO* defines = nullptr) noexcept {
-    if (!EnsureD3DCompilerLoadedLocked()) {
-        return false;
-    }
-    ID3DBlob* errBlob = nullptr;
-    constexpr UINT kFlags = (1U << 15); // D3DCOMPILE_OPTIMIZATION_LEVEL3
-    const HRESULT hr = g_fnD3DCompile(
-        src, srcLen, entry, defines, nullptr, entry, target, kFlags, 0, outBlob, &errBlob);
-    if (FAILED(hr) || *outBlob == nullptr) {
-        const char* msg = (errBlob && errBlob->GetBufferPointer())
-                              ? static_cast<const char*>(errBlob->GetBufferPointer())
-                              : "(no message)";
-        log::Error("Vbao: HLSL compile failed [%s / %s] hr=0x%08X: %s",
-                   entry, target, static_cast<unsigned>(hr), msg);
-        SafeRelease(errBlob);
-        SafeRelease(*outBlob);
-        return false;
-    }
-    SafeRelease(errBlob);
-    return true;
-}
-
 bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
     if (g_d3d.device == dev && g_d3d.psUpsample != nullptr && g_d3d.psOutdoorFused[3] != nullptr) {
         return true;
@@ -1428,11 +1353,16 @@ bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
     ID3DBlob* outBlobs[kOutdoorVariantCount]{};
 
     bool compiled =
-        CompileShaderLocked(kVbaoVsHlsl, sizeof(kVbaoVsHlsl) - 1, "VS_VbaoFullscreen", "vs_5_0", &vsBlob) &&
-        CompileShaderLocked(kVbaoPrefilterCsHlsl, sizeof(kVbaoPrefilterCsHlsl) - 1, "CS_VbaoPrefilterDepth", "cs_5_0", &prefBlob) &&
-        CompileShaderLocked(kVbaoMainCsHlsl, sizeof(kVbaoMainCsHlsl) - 1, "CS_VbaoMain", "cs_5_0", &mainBlob) &&
-        CompileShaderLocked(kVbaoDenoiseCsHlsl, sizeof(kVbaoDenoiseCsHlsl) - 1, "CS_VbaoDenoise", "cs_5_0", &denBlob) &&
-        CompileShaderLocked(kVbaoUpsamplePsHlsl, sizeof(kVbaoUpsamplePsHlsl) - 1, "PS_VbaoUpsample", "ps_5_0", &upsBlob);
+        CompileHlslShader("Vbao", kVbaoVsHlsl, sizeof(kVbaoVsHlsl) - 1,
+                          "VS_VbaoFullscreen", "VS_VbaoFullscreen", "vs_5_0", vsBlob) &&
+        CompileHlslShader("Vbao", kVbaoPrefilterCsHlsl, sizeof(kVbaoPrefilterCsHlsl) - 1,
+                          "CS_VbaoPrefilterDepth", "CS_VbaoPrefilterDepth", "cs_5_0", prefBlob) &&
+        CompileHlslShader("Vbao", kVbaoMainCsHlsl, sizeof(kVbaoMainCsHlsl) - 1,
+                          "CS_VbaoMain", "CS_VbaoMain", "cs_5_0", mainBlob) &&
+        CompileHlslShader("Vbao", kVbaoDenoiseCsHlsl, sizeof(kVbaoDenoiseCsHlsl) - 1,
+                          "CS_VbaoDenoise", "CS_VbaoDenoise", "cs_5_0", denBlob) &&
+        CompileHlslShader("Vbao", kVbaoUpsamplePsHlsl, sizeof(kVbaoUpsamplePsHlsl) - 1,
+                          "PS_VbaoUpsample", "PS_VbaoUpsample", "ps_5_0", upsBlob);
 
     for (uint32_t v = 0; compiled && v < kOutdoorVariantCount; ++v) {
         const D3D_SHADER_MACRO macros[3] = {
@@ -1440,12 +1370,14 @@ bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
             {"OUTDOOR_HAS_DYN_ENV", ((v & 2U) != 0U) ? "1" : "0"},
             {nullptr, nullptr},
         };
-        compiled = CompileShaderLocked(
+        compiled = CompileHlslShader(
+            "Vbao",
             kVbaoOutdoorFusedPsHlsl,
             sizeof(kVbaoOutdoorFusedPsHlsl) - 1,
             "PS_OutdoorLightVbao",
+            "PS_OutdoorLightVbao",
             "ps_5_0",
-            &outBlobs[v],
+            outBlobs[v],
             macros);
     }
 
