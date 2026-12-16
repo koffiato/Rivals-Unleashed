@@ -1655,11 +1655,16 @@ void ShutdownImpulseTriggerSupport(bool inDllMain) {
     if (!inDllMain) {
         if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 100)) {
             g_origXInputSetState.store(nullptr, std::memory_order_release);
+            if (*g_xinputPadUpdateRumbleHook) {
+                g_xinputPadUpdateRumbleHook->reset();
+            }
+            if (*g_vehicleContinuousRumbleHook) {
+                g_vehicleContinuousRumbleHook->reset();
+            }
+        } else {
+            log::Warn("ImpulseTriggerFix: shutdown drain timed out; retaining disabled trampolines.");
         }
     }
-
-    g_xinputPadUpdateRumbleHook->reset();
-    g_vehicleContinuousRumbleHook->reset();
 
     // 2. Skip WinRT / COM teardown inside DllMain(DLL_PROCESS_DETACH) to avoid loader-lock deadlocks.
     if (inDllMain) {

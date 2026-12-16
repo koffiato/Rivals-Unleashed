@@ -3226,19 +3226,20 @@ void ShutdownSinglePlayerPauseFix() {
     }
 
     // Drain any in-flight hook calls before destroying trampolines or cleaning up audio state.
-    if (!ru::hooks::DrainActiveCalls(g_activeHookCalls, 50)) {
-        log::Warn("SinglePlayerPauseFix: %u hook call(s) still active at shutdown.",
+    const bool hooksDrained = ru::hooks::DrainActiveCalls(g_activeHookCalls, 50);
+    if (hooksDrained) {
+        if (*g_mainUpdateHook) {
+            g_mainUpdateHook->reset();
+        }
+        if (*g_updateGraphVoicesHook) {
+            g_updateGraphVoicesHook->reset();
+        }
+        if (*g_getSessionClockTimeHook) {
+            g_getSessionClockTimeHook->reset();
+        }
+    } else {
+        log::Warn("SinglePlayerPauseFix: %u hook call(s) still active at shutdown; retaining disabled trampolines.",
                   g_activeHookCalls.load(std::memory_order_acquire));
-    }
-
-    if (*g_mainUpdateHook) {
-        g_mainUpdateHook->reset();
-    }
-    if (*g_updateGraphVoicesHook) {
-        g_updateGraphVoicesHook->reset();
-    }
-    if (*g_getSessionClockTimeHook) {
-        g_getSessionClockTimeHook->reset();
     }
 
     RestoreSavedTimeScaleIfActive();

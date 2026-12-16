@@ -1612,32 +1612,36 @@ void ShutdownHeadphoneBinauralFix() {
     }
 
     // Drain any in-flight audio callbacks on both hooks before resetting trampolines, restoring V26, or unloading.
-    if (!ru::hooks::DrainActiveCalls(g_activeSendCalls, 100)) {
-        log::Warn("HeadphoneBinauralFix: Send::Process callback still active at shutdown.");
+    const bool sendDrained = ru::hooks::DrainActiveCalls(g_activeSendCalls, 100);
+    if (!sendDrained) {
+        log::Warn("HeadphoneBinauralFix: Send::Process callback still active at shutdown; retaining disabled trampoline.");
     }
-    if (!ru::hooks::DrainActiveCalls(g_activeAudioCalls, 100)) {
-        log::Warn("HeadphoneBinauralFix: HrtfEncoder::Process callback still active at shutdown.");
+    const bool audioDrained = ru::hooks::DrainActiveCalls(g_activeAudioCalls, 100);
+    if (!audioDrained) {
+        log::Warn("HeadphoneBinauralFix: HrtfEncoder::Process callback still active at shutdown; retaining disabled trampoline.");
     }
 
-    if (hadSendHook && *g_sendProcessHook) {
+    if (sendDrained && hadSendHook && *g_sendProcessHook) {
         g_sendProcessHook->reset();
     }
-    if (hadHrtfHook && *g_hrtfEncoderHook) {
+    if (audioDrained && hadHrtfHook && *g_hrtfEncoderHook) {
         g_hrtfEncoderHook->reset();
     }
 
     RestoreLfeRouteOnShutdownSeh();
 
     g_tier2.activeSlotMask.store(0U, std::memory_order_release);
-    g_tier2.prevSlotGainInit = false;
-    g_tier2.voDuckEnv        = 0.0f;
-    g_binauralDsp.Reset();
-    g_lastEncoder     = nullptr;
-    g_lastInChannels  = 0;
-    g_sampleRateIs48k = false;
-    g_wasBypassed     = true;
-    g_lastCallQpc     = 0;
-    g_hrtfTickCounter = 0;
+    if (audioDrained) {
+        g_tier2.prevSlotGainInit = false;
+        g_tier2.voDuckEnv        = 0.0f;
+        g_binauralDsp.Reset();
+        g_lastEncoder     = nullptr;
+        g_lastInChannels  = 0;
+        g_sampleRateIs48k = false;
+        g_wasBypassed     = true;
+        g_lastCallQpc     = 0;
+        g_hrtfTickCounter = 0;
+    }
 
     PollHeadphoneBinauralDiagnostics();
     log::Info("HeadphoneBinauralFix: shut down cleanly.");

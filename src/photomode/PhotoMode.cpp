@@ -2897,17 +2897,16 @@ void ShutdownPhotoMode() noexcept {
     }
 
     const bool allDrained = (g_activeHookCalls.load(std::memory_order_acquire) == 0u);
-    if (*g_inputCacheGetLevelHook) {
-        g_inputCacheGetLevelHook->reset();
-    }
-
     if (allDrained) {
+        if (*g_inputCacheGetLevelHook) {
+            g_inputCacheGetLevelHook->reset();
+        }
         g_origXInputGetState.store(nullptr, std::memory_order_release);
         g_origEnterWorldCreate.store(nullptr, std::memory_order_release);
         g_origEnterWorldDeinit.store(nullptr, std::memory_order_release);
         g_origEnterWorldDtor.store(nullptr, std::memory_order_release);
     } else {
-        ru::log::Warn("PhotoMode: %u hook call(s) still active at shutdown; retaining XInput fallback pointer.",
+        ru::log::Warn("PhotoMode: %u hook call(s) still active at shutdown; retaining disabled trampoline and fallback pointers.",
                       g_activeHookCalls.load(std::memory_order_acquire));
     }
 
