@@ -277,6 +277,8 @@ struct ScopedD3D11State {
     ID3D11VertexShader*       vs          = nullptr;
     ID3D11PixelShader*        ps          = nullptr;
     ID3D11GeometryShader*     gs          = nullptr;
+    ID3D11HullShader*         hs          = nullptr;
+    ID3D11DomainShader*       ds          = nullptr;
     ID3D11Buffer*             psCb0       = nullptr;
     ID3D11ShaderResourceView* psSrvs[2]{};
     ID3D11SamplerState*       psSamps[2]{};
@@ -294,6 +296,8 @@ struct ScopedD3D11State {
         ctx->VSGetShader(&vs, nullptr, nullptr);
         ctx->PSGetShader(&ps, nullptr, nullptr);
         ctx->GSGetShader(&gs, nullptr, nullptr);
+        ctx->HSGetShader(&hs, nullptr, nullptr);
+        ctx->DSGetShader(&ds, nullptr, nullptr);
         ctx->PSGetConstantBuffers(0u, 1u, &psCb0);
         ctx->PSGetShaderResources(0u, 2u, psSrvs);
         ctx->PSGetSamplers(0u, 2u, psSamps);
@@ -314,6 +318,8 @@ struct ScopedD3D11State {
         ctx->VSSetShader(vs, nullptr, 0u);
         ctx->PSSetShader(ps, nullptr, 0u);
         ctx->GSSetShader(gs, nullptr, 0u);
+        ctx->HSSetShader(hs, nullptr, 0u);
+        ctx->DSSetShader(ds, nullptr, 0u);
         ctx->PSSetConstantBuffers(0u, 1u, &psCb0);
         ctx->PSSetShaderResources(0u, 2u, psSrvs);
         ctx->PSSetSamplers(0u, 2u, psSamps);
@@ -327,6 +333,8 @@ struct ScopedD3D11State {
         SafeRelease(vs);
         SafeRelease(ps);
         SafeRelease(gs);
+        SafeRelease(hs);
+        SafeRelease(ds);
         SafeRelease(psCb0);
         for (auto& s : psSrvs)  SafeRelease(s);
         for (auto& s : psSamps) SafeRelease(s);
@@ -1228,6 +1236,8 @@ void ReprojectStaleFacesDrawSeh(
         res.d3dCtx->VSSetShader(snap.vs, nullptr, 0u);
         res.d3dCtx->PSSetShader(snap.ps, nullptr, 0u);
         res.d3dCtx->GSSetShader(nullptr, nullptr, 0u);
+        res.d3dCtx->HSSetShader(nullptr, nullptr, 0u);
+        res.d3dCtx->DSSetShader(nullptr, nullptr, 0u);
         res.d3dCtx->PSSetConstantBuffers(0u, 1u, &snap.cb);
 
         ID3D11ShaderResourceView* srvs[2] = {snap.rawColorSrv, snap.rawDepthSrv};
