@@ -1210,14 +1210,12 @@ void InstallPhotoModeEffects() noexcept {
 
     g_lutHooksReady.store(false, std::memory_order_release);
 
+    // Install LockTexture & UnlockTexture (both tracked under g_activeHookCalls) BEFORE
+    // ColorGradingUpdater::update so sentinel LUT keys can never reach unhooked LockTexture,
+    // and any partial rollback only unwinds hooks covered by g_activeHookCalls.
     ru::hooks::HookTransaction lutTx;
-    lutTx.SetDrainCounter(&g_activeCguCalls, 200);
-    const bool okCgu = lutTx.AddInlineVerified(
-        g_hookColorGradingUpdate, kAddrColorGradingUpdate, kAddrColorGradingUpdateEnd,
-        kPrologueColorGradingUpdate, sizeof(kPrologueColorGradingUpdate),
-        reinterpret_cast<void*>(&Hook_ColorGradingUpdater_Update),
-        "ColorGradingUpdater::update");
-    const bool okLock = okCgu && lutTx.AddInlineVerified(
+    lutTx.SetDrainCounter(&g_activeHookCalls, 200);
+    const bool okLock = lutTx.AddInlineVerified(
         g_hookDx11LockTexture, kAddrDx11LockTexture, kAddrDx11LockTextureEnd,
         kPrologueDx11LockTexture, sizeof(kPrologueDx11LockTexture),
         reinterpret_cast<void*>(&Hook_Dx11RenderDevice_LockTexture),
@@ -1227,6 +1225,11 @@ void InstallPhotoModeEffects() noexcept {
         kPrologueDx11UnlockTexture, sizeof(kPrologueDx11UnlockTexture),
         reinterpret_cast<void*>(&Hook_Dx11RenderDevice_UnlockTexture),
         "Dx11RenderDevice::unlockTexture");
+    const bool okCgu = okUnlock && lutTx.AddInlineVerified(
+        g_hookColorGradingUpdate, kAddrColorGradingUpdate, kAddrColorGradingUpdateEnd,
+        kPrologueColorGradingUpdate, sizeof(kPrologueColorGradingUpdate),
+        reinterpret_cast<void*>(&Hook_ColorGradingUpdater_Update),
+        "ColorGradingUpdater::update");
 
     if (okCgu && okLock && okUnlock) {
         lutTx.Commit();
