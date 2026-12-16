@@ -199,6 +199,19 @@ constexpr uint8_t   kSigVehicleExtractMainVis[16] = {
     0x0F, 0x84, 0xA6                                // je 0x1407b97ae (prefix)
 };
 
+// Player-car LOD0 lock hook (active strictly while Photo Mode is active):
+// VehicleRenderHandler::sub_1407C8860 (0x1407C8860..0x1407C8920) is the sole choke point calling
+// MeshRenderer::computeLodAndScreenArea (0x1406B0230) for both composite vehicle meshes
+// (m_renderMode == 0 via sub_1407C8760) and attached ClientMeshComponent sub-parts
+// (m_renderMode == 4/5 via submitVehicleMesh). Clamping to mesh->minResidentLod (+0x34) keeps
+// the local player car at LOD0 whenever resident while remaining crash-safe if streamed out.
+constexpr uintptr_t kAddrVehicleSelectLod         = 0x1407C8860ULL;
+constexpr uintptr_t kAddrVehicleSelectLodEnd      = 0x1407C8920ULL;
+constexpr uint8_t   kPrologueVehicleSelectLod[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
+    0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x49
+};
+
 // Entity / component member offsets:
 constexpr size_t kOffCompCollectionPtr         = 0x008ULL; // Component::m_collection ([col + 0x00] = owner Entity*)
 constexpr size_t kOffEntityBus                 = 0x020ULL; // Entity::m_entityBus (SequenceEntity, ValueTrackingEntity)
@@ -410,6 +423,7 @@ ru::NoDestruct<SafetyHookInline> g_hookDriverPostPhysSync{};
 ru::NoDestruct<SafetyHookInline> g_hookLightPostPhysSync{};
 ru::NoDestruct<SafetyHookInline> g_hookBucketEntitiesByType{};
 ru::NoDestruct<SafetyHookMid>    g_hookVehicleExtractMainVis{};
+ru::NoDestruct<SafetyHookInline> g_hookVehicleSelectLod{};
 
 SRWLOCK g_worldLock = SRWLOCK_INIT;
 std::atomic<bool> g_worldHooksInstalled{false};
@@ -3219,6 +3233,170 @@ void OnVehicleExtractMainVisMid(SafetyHookContext& ctx) {
     }
 }
 
+bool IsLocalPlayerSubPartSnapUnlocked(
+    void* vehicleRenderHandler,
+    uintptr_t snapAddr,
+    uintptr_t targetMesh) noexcept {
+    if (vehicleRenderHandler == nullptr) {
+        return false;
+    }
+    const uintptr_t localCar = *reinterpret_cast<const uintptr_t*>(kGlobalLocalPlayerVehiclePtr);
+    if (!ru::seh::IsPlausibleUserPtr(localCar) ||
+        *reinterpret_cast<const uintptr_t*>(localCar) != kVtClientRaceVehicleEntity) {
+        return false;
+    }
+    const uintptr_t handlerAddr = reinterpret_cast<uintptr_t>(vehicleRenderHandler);
+    const uint16_t minTypeId = *reinterpret_cast<const uint16_t*>(handlerAddr + 0xE8ULL);
+    const uint16_t maxTypeId = *reinterpret_cast<const uint16_t*>(handlerAddr + 0xEAULL);
+    if (minTypeId == 0u || maxTypeId < minTypeId) {
+        return false;
+    }
+
+    const uintptr_t col = *reinterpret_cast<const uintptr_t*>(localCar + kOffEntityComponentCollection);
+    if (!ru::seh::IsPlausibleUserPtr(col)) {
+        return false;
+    }
+    const uint8_t compCount = *reinterpret_cast<const uint8_t*>(col + 0x08ULL);
+    if (compCount == 0u) {
+        return false;
+    }
+
+    const float sx = *reinterpret_cast<const float*>(snapAddr + 0x40ULL);
+    const float sy = *reinterpret_cast<const float*>(snapAddr + 0x44ULL);
+    const float sz = *reinterpret_cast<const float*>(snapAddr + 0x48ULL);
+
+    const uintptr_t entries = col + 0x10ULL;
+    for (uint32_t i = 0u; i < compCount; ++i) {
+        const uintptr_t entry = entries + static_cast<size_t>(i) * 0x10ULL;
+        const uint16_t typeId = *reinterpret_cast<const uint16_t*>(entry);
+        if (typeId < minTypeId || typeId > maxTypeId) {
+            continue;
+        }
+        const uintptr_t comp = *reinterpret_cast<const uintptr_t*>(entry + 0x08ULL);
+        if (!ru::seh::IsPlausibleUserPtr(comp)) {
+            continue;
+        }
+        if ((*reinterpret_cast<const uint8_t*>(comp + 0x108ULL) & 2u) == 0u) {
+            continue;
+        }
+        const uintptr_t meshModel = *reinterpret_cast<const uintptr_t*>(comp + 0x38ULL);
+        if (!ru::seh::IsPlausibleUserPtr(meshModel)) {
+            continue;
+        }
+        if (*reinterpret_cast<const uintptr_t*>(meshModel + 0x08ULL) != targetMesh) {
+            continue;
+        }
+
+        // Verify the component's world translation matches the snapshot (within 4 m to handle
+        // unpaused high-speed driving while separating identical nearby Cop/Racer vehicles).
+        const uintptr_t compCol = *reinterpret_cast<const uintptr_t*>(comp + kOffCompCollectionPtr);
+        if (!ru::seh::IsPlausibleUserPtr(compCol)) {
+            continue;
+        }
+        const uint8_t compIdx = *reinterpret_cast<const uint8_t*>(comp + 0x18ULL);
+        const uint32_t packed =
+            *reinterpret_cast<const uint32_t*>(compCol + 0x14ULL + static_cast<size_t>(compIdx) * 0x10ULL);
+        const uint32_t txIdx = (packed >> 18) & 0xFFu;
+        const size_t baseSlot = static_cast<size_t>(*reinterpret_cast<const uint8_t*>(compCol + 0x0AULL));
+        const size_t xformOff = (txIdx == 0xFFu)
+            ? (baseSlot * 4u + 1u)
+            : ((baseSlot + static_cast<size_t>(txIdx)) * 4u + 5u);
+        const size_t totalVecs = xformOff + static_cast<size_t>(*reinterpret_cast<const uint8_t*>(compCol + 0x09ULL));
+        const auto* mat = reinterpret_cast<const float*>(compCol + totalVecs * 0x10ULL);
+        const float dx = mat[12] - sx;
+        const float dy = mat[13] - sy;
+        const float dz = mat[14] - sz;
+        if (dx * dx + dy * dy + dz * dz <= 16.0f) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ForcePlayerCarLod0Seh(
+    void* vehicleRenderHandler,
+    const void* snap,
+    void* meshDrawArgs,
+    const void* passInfo) noexcept {
+    if (snap == nullptr || meshDrawArgs == nullptr || passInfo == nullptr) {
+        return;
+    }
+    __try {
+        // Restrict LOD0 lock to Main (0), Shadow cascades (1, 2), and Planar Reflection (4);
+        // deliberately exclude Envmap (5) and Secondary (6) views.
+        const uintptr_t renderView =
+            *reinterpret_cast<const uintptr_t*>(reinterpret_cast<uintptr_t>(passInfo) + 0x08ULL);
+        if (!ru::seh::IsPlausibleUserPtr(renderView)) {
+            return;
+        }
+        const int32_t viewType = *reinterpret_cast<const int32_t*>(renderView + 0x10ULL);
+        if (viewType != 0 && viewType != 1 && viewType != 2 && viewType != 4) {
+            return;
+        }
+
+        const uintptr_t drawAddr = reinterpret_cast<uintptr_t>(meshDrawArgs);
+        const uintptr_t mesh = *reinterpret_cast<const uintptr_t*>(drawAddr);
+        if (!ru::seh::IsPlausibleUserPtr(mesh)) {
+            return;
+        }
+        const uintptr_t meshRes = *reinterpret_cast<const uintptr_t*>(mesh + 0x20ULL);
+        if (!ru::seh::IsPlausibleUserPtr(meshRes)) {
+            return;
+        }
+        const uint16_t lodCount = *reinterpret_cast<const uint16_t*>(meshRes + 0x6CULL);
+        if (lodCount == 0u || lodCount > 16u) {
+            return;
+        }
+
+        // Clamp to mesh->minResidentLod (+0x34), matching Mesh::selectLod (0x1405BCAD0),
+        // so we select LOD0 whenever resident without dereferencing evicted streamed LOD buffers.
+        uint8_t targetLod = 0u;
+        if (lodCount > 1u) {
+            const uint8_t minResidentLod = *reinterpret_cast<const uint8_t*>(mesh + 0x34ULL);
+            targetLod = (minResidentLod < lodCount)
+                ? minResidentLod
+                : static_cast<uint8_t>(lodCount - 1u);
+        }
+
+        auto* lodPtr = reinterpret_cast<uint8_t*>(drawAddr + 0x3DULL);
+        if (*lodPtr <= targetLod) {
+            return;
+        }
+
+        const uintptr_t snapAddr = reinterpret_cast<uintptr_t>(snap);
+        const int32_t renderMode = *reinterpret_cast<const int32_t*>(snapAddr + 0x08ULL);
+        bool isLocalCar = false;
+        if (renderMode == 0) {
+            // VehicleRenderHandler::extractRenderState stamps hasLocalPlayer() at snap + 0x1A9.
+            isLocalCar = (*reinterpret_cast<const uint8_t*>(snapAddr + 0x1A9ULL) != 0u);
+        } else if (renderMode == 4 || renderMode == 5) {
+            isLocalCar = IsLocalPlayerSubPartSnapUnlocked(vehicleRenderHandler, snapAddr, mesh);
+        }
+
+        if (isLocalCar) {
+            *lodPtr = targetLod;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void __fastcall Hook_VehicleSubmit_SelectLod(
+    void* vehicleRenderHandler,
+    void* renderBatch,
+    void* snap,
+    void* meshDrawArgs,
+    void* passInfo,
+    uint64_t passDrawFlags) {
+    WorldHookCallGuard guard(g_worldActiveHookCalls);
+    if (*g_hookVehicleSelectLod) {
+        g_hookVehicleSelectLod->fastcall<void>(
+            vehicleRenderHandler, renderBatch, snap, meshDrawArgs, passInfo, passDrawFlags);
+    }
+    if (g_worldActive.load(std::memory_order_acquire)) {
+        ForcePlayerCarLod0Seh(vehicleRenderHandler, snap, meshDrawArgs, passInfo);
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -3339,6 +3517,10 @@ void InstallPhotoModeWorld() noexcept {
         g_hookBucketEntitiesByType, kAddrBucketEntitiesByType, kAddrBucketEntitiesByTypeEnd,
         kPrologueBucketEntitiesByType, reinterpret_cast<void*>(&Hook_BucketEntitiesByType),
         "GenericEntityRenderer::bucketEntitiesByType");
+    const bool okVehLod = installOne(
+        g_hookVehicleSelectLod, kAddrVehicleSelectLod, kAddrVehicleSelectLodEnd,
+        kPrologueVehicleSelectLod, reinterpret_cast<void*>(&Hook_VehicleSubmit_SelectLod),
+        "VehicleRenderHandler::selectVehicleLod");
 
     bool okVehMainVis = false;
     if (ru::hooks::VerifyFunctionPdataContaining(
@@ -3389,10 +3571,10 @@ void InstallPhotoModeWorld() noexcept {
 
     g_worldHooksInstalled.store(true, std::memory_order_release);
     ru::log::Info(
-        "PhotoModeWorld: installed hooks (todUpd=%d todBlend=%d weather=%d driver=%d light=%d carCull=%d/%d seq=%d floatTrack=%d valTrack=%d).",
+        "PhotoModeWorld: installed hooks (todUpd=%d todBlend=%d weather=%d driver=%d light=%d carCull=%d/%d carLod=%d seq=%d floatTrack=%d valTrack=%d).",
         okTodUpd ? 1 : 0, okTodBlend ? 1 : 0, okWeather ? 1 : 0,
         okDriver ? 1 : 0, okLight ? 1 : 0,
-        okBucketCull ? 1 : 0, okVehMainVis ? 1 : 0,
+        okBucketCull ? 1 : 0, okVehMainVis ? 1 : 0, okVehLod ? 1 : 0,
         okSeq ? 1 : 0, okFloatTrack ? 1 : 0, okValTrack ? 1 : 0);
 }
 
@@ -3449,6 +3631,9 @@ void ShutdownPhotoModeWorld() noexcept {
         return;
     }
 
+    if (*g_hookVehicleSelectLod) {
+        (void)g_hookVehicleSelectLod->disable();
+    }
     if (*g_hookVehicleExtractMainVis) {
         (void)g_hookVehicleExtractMainVis->disable();
     }
@@ -3472,6 +3657,9 @@ void ShutdownPhotoModeWorld() noexcept {
     }
 
     if (ru::hooks::DrainActiveCalls(g_worldActiveHookCalls, 200)) {
+        if (*g_hookVehicleSelectLod) {
+            g_hookVehicleSelectLod->reset();
+        }
         if (*g_hookVehicleExtractMainVis) {
             g_hookVehicleExtractMainVis->reset();
         }
