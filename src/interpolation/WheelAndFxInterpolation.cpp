@@ -414,7 +414,7 @@ void ApplyRaceLightPatches() {
         0x14082160DULL,
         0x140821DF7ULL,
         [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleFxCalls);
+            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeLightCalls);
             if (ctx.rbx == 0 || ctx.rbp == 0) {
                 return;
             }
@@ -652,8 +652,11 @@ void ApplyFxComponentPatches() {
         "ClientFxComponent::contactPosition");
 
     if (!normalOk || !posOk) {
-        if (normalOk) {
-            g_fxContactNormalMidHook->reset();
+        if (normalOk && *g_fxContactNormalMidHook) {
+            (void)g_fxContactNormalMidHook->disable();
+            if (ru::hooks::DrainActiveCalls(g_activeVehicleFxCalls, 200)) {
+                g_fxContactNormalMidHook->reset();
+            }
         }
         ru::mem::PatchBytes(0x14154E9E0, &expectedNoop, sizeof(uintptr_t));
         ru::mem::PatchBytes(0x14154E958, &expectedFalse, sizeof(uintptr_t));
