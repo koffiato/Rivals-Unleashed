@@ -20,23 +20,6 @@ public:
     SideTable(const SideTable&) = delete;
     SideTable& operator=(const SideTable&) = delete;
 
-    Value& GetOrCreate(const Key* key) {
-        {
-            SrwSharedGuard guard(m_lock);
-            auto it = m_map.find(key);
-            if (it != m_map.end() && it->second) {
-                return *it->second;
-            }
-        }
-
-        SrwExclusiveGuard guard(m_lock);
-        auto& slot = m_map[key];
-        if (!slot) {
-            slot = std::make_shared<Value>();
-        }
-        return *slot;
-    }
-
     std::shared_ptr<Value> GetOrCreateShared(const Key* key) {
         {
             SrwSharedGuard guard(m_lock);
@@ -52,18 +35,6 @@ public:
             slot = std::make_shared<Value>();
         }
         return slot;
-    }
-
-    Value* Find(const Key* key) {
-        SrwSharedGuard guard(m_lock);
-        auto it = m_map.find(key);
-        return (it != m_map.end()) ? it->second.get() : nullptr;
-    }
-
-    const Value* Find(const Key* key) const {
-        SrwSharedGuard guard(m_lock);
-        auto it = m_map.find(key);
-        return (it != m_map.end()) ? it->second.get() : nullptr;
     }
 
     std::shared_ptr<Value> FindShared(const Key* key) {
