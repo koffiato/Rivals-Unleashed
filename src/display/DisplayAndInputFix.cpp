@@ -165,6 +165,14 @@ constexpr uintptr_t kAddrUICppScreenSetupChunkEnd   = 0x14037CBC6ULL;
 constexpr uintptr_t kAddrUICppScreenSetupSite       = 0x14037CAA2ULL;
 constexpr uintptr_t kAddrUICppScreenSetupResume     = 0x14037CAD1ULL;
 
+// WorldRenderer::prepareView (.pdata 0x1406CA210..0x1406CD418):
+// Allocates m_uiFullResOverlayRts (color-only RGBA8_UNORM, hasDepth=0) using scaled internal
+// dimensions ([rbx+0x329B0]/[rbx+0x329B4]) instead of native display dimensions, causing the
+// Scaleform HUD to scale with ResolutionScale (UI-05).
+constexpr uintptr_t kAddrPrepareViewStart             = 0x1406CA210ULL;
+constexpr uintptr_t kAddrPrepareViewEnd               = 0x1406CD418ULL;
+constexpr uintptr_t kAddrPrepareViewHudOverlayRtSite  = 0x1406CD2A6ULL;
+
 // PostProcessSystem::drawTonemap (.pdata 0x1405CE8B0..0x1405CF21A):
 // Chromostereopsis CA divides raw pixel offset ([rbx+0x98]) by W_int ([rdi+0x10] = 1/W_int) into
 // cb0[33].y (swizzled .yyyy by all 96 Combine shaders), weakening CA by 50% at 4K and halving CA
@@ -233,11 +241,13 @@ ru::NoDestruct<SafetyHookMid>    g_rawKbKeyUpPauseMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_rawKbKeyUpMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_rawMouseButtonsMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_uiViewportScaleMidHook{};
+ru::NoDestruct<SafetyHookMid>    g_prepareViewHudRtMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_drawTonemapCaMidHook{};
 bool g_postEnterFsHooked = false;
 bool g_rawInputTapHooksInstalled = false;
 bool g_xinputPadReadHooked = false;
 bool g_uiViewportScaleHooked = false;
+bool g_prepareViewHudRtHooked = false;
 bool g_drawTonemapCaHooked = false;
 bool g_scaleformGlyphCacheHooked = false;
 std::atomic<bool> g_scaleformMaxRasterPatchApplied{false};
@@ -538,6 +548,44 @@ void OnUICppScreenSetupViewportMid(SafetyHookContext& ctx) {
         }
     }
     ctx.rip = kAddrUICppScreenSetupResume;
+}
+
+void OnPrepareViewHudOverlayRtMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    // At 0x1406CD2A6 in WorldRenderer::prepareView:
+    //   rcx = g_renderDevice (0x141D37498)
+    //   [rbp + 0x300] = RenderTargetSetDesc (+0x04 = width, +0x08 = height)
+    // Dx11RenderDevice::getScreenInfo(0) (0x1405EF970) returns [rcx + 0x38] + 0x20
+    // (+0x00 = native display width, +0x04 = native display height).
+    if (!ru::seh::IsPlausibleAlignedPtr(ctx.rcx, 8u) ||
+        !ru::seh::IsPlausibleUserPtr(ctx.rbp + 0x300ULL)) {
+        return;
+    }
+    uintptr_t screensPtr = 0;
+    uint32_t screenW = 0;
+    uint32_t screenH = 0;
+    if (!ru::seh::SafeReadPtr(ctx.rcx + 0x38ULL, screensPtr) ||
+        !ru::seh::IsPlausibleAlignedPtr(screensPtr, 8u) ||
+        !ru::seh::SafeReadU32(screensPtr + 0x20ULL, screenW) ||
+        !ru::seh::SafeReadU32(screensPtr + 0x24ULL, screenH) ||
+        screenW < 320u || screenH < 200u || screenW > 16384u || screenH > 16384u) {
+        return;
+    }
+
+    uint32_t prevW = 0;
+    uint32_t prevH = 0;
+    (void)ru::seh::SafeReadU32(ctx.rbp + 0x304ULL, prevW);
+    (void)ru::seh::SafeReadU32(ctx.rbp + 0x308ULL, prevH);
+    if (prevW != screenW || prevH != screenH) {
+        (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(ctx.rbp + 0x304ULL, screenW);
+        (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(ctx.rbp + 0x308ULL, screenH);
+        ru::log::Debug(
+            "Display: Overrode m_uiFullResOverlayRts dimensions %ux%u -> %ux%u (native display).",
+            prevW,
+            prevH,
+            screenW,
+            screenH);
+    }
 }
 
 void OnDrawTonemapCaMid(SafetyHookContext& ctx) {
@@ -2568,6 +2616,44 @@ void InstallDisplayAndInputHooks() {
         }
     }
 
+    // Keep WorldRenderer::prepareView's color-only m_uiFullResOverlayRts at native display
+    // resolution instead of scaled internal resolution so the HUD stays crisp regardless of
+    // ResolutionScale (UI-05).
+    if (!g_prepareViewHudRtHooked && ru::mem::IsMainExecutableRivalsX64()) {
+        static constexpr uint8_t kSigPrepareViewHudOverlayRt[17] = {
+            0x4C, 0x8D, 0x85, 0x00, 0x03, 0x00, 0x00, // lea  r8, [rbp + 0x300]
+            0x48, 0x8B, 0x56, 0x10,                   // mov  rdx, qword ptr [rsi + 0x10]
+            0xFF, 0x90, 0x80, 0x00, 0x00, 0x00,       // call qword ptr [rax + 0x80]
+        };
+        if (ru::hooks::VerifyFunctionPdataContaining(
+                kAddrPrepareViewHudOverlayRtSite,
+                kAddrPrepareViewStart,
+                kAddrPrepareViewEnd,
+                "WorldRenderer::prepareView",
+                true)) {
+            ru::hooks::HookTransaction tx;
+            tx.SetDrainCounter(&g_activeDxgiCalls, 200);
+            if (tx.AddMidVerified(
+                    g_prepareViewHudRtMidHook,
+                    kAddrPrepareViewHudOverlayRtSite,
+                    kSigPrepareViewHudOverlayRt,
+                    sizeof(kSigPrepareViewHudOverlayRt),
+                    &OnPrepareViewHudOverlayRtMid,
+                    "WorldRenderer::prepareView HUD overlay RT")) {
+                tx.Commit();
+                g_prepareViewHudRtHooked = true;
+                ru::log::Info(
+                    "Display: Installed WorldRenderer::prepareView native-res HUD RT fix at 0x%llX.",
+                    static_cast<unsigned long long>(kAddrPrepareViewHudOverlayRtSite));
+            } else {
+                tx.Rollback();
+                ru::log::Warn("Display: Failed to install WorldRenderer::prepareView native-res HUD RT fix.");
+            }
+        } else {
+            ru::log::Warn("Display: .pdata mismatch for WorldRenderer::prepareView; skipping HUD RT fix.");
+        }
+    }
+
     // Make PostProcessSystem::drawTonemap Chromostereopsis CA resolution- and ResolutionScale-invariant
     // (1920px baseline) so 4K and 150%/200% SSAA Photo Mode captures preserve preview dispersion.
     if (!g_drawTonemapCaHooked && ru::mem::IsMainExecutableRivalsX64()) {
@@ -2894,6 +2980,7 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
         &g_rawKbKeyUpMidHook,
         &g_rawMouseButtonsMidHook,
         &g_uiViewportScaleMidHook,
+        &g_prepareViewHudRtMidHook,
         &g_drawTonemapCaMidHook,
     };
     for (auto* hook : kHooks) {
@@ -2940,6 +3027,7 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
         g_rawInputTapHooksInstalled = false;
         g_xinputPadReadHooked = false;
         g_uiViewportScaleHooked = false;
+        g_prepareViewHudRtHooked = false;
         g_drawTonemapCaHooked = false;
         g_scaleformGlyphCacheHooked = false;
     }
