@@ -557,6 +557,11 @@ Config SanitizeConfig(Config cfg) noexcept {
 
     cfg.vsync = std::clamp(cfg.vsync, -1, 1);
 
+    const int rx = static_cast<int>(cfg.nvidiaReflex);
+    if (rx < static_cast<int>(ReflexMode::Off) || rx > static_cast<int>(ReflexMode::Boost)) {
+        cfg.nvidiaReflex = ReflexMode::On;
+    }
+
     const int wm = static_cast<int>(cfg.windowMode);
     if (wm < static_cast<int>(WindowMode::Windowed) || wm > static_cast<int>(WindowMode::Fullscreen)) {
         cfg.windowMode = WindowMode::Borderless;
