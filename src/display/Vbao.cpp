@@ -438,7 +438,8 @@ void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
     float dzD = abs(zD - zC);
     float minDzX = min(dzL, dzR);
     float minDzY = min(dzU, dzD);
-    float geomNdotV = -1.0;
+    float3 nGeomSaved = N;
+    bool hasGeom = false;
     if (max(minDzX, minDzY) < 0.04 * zC) {
         float sx = (dzR < dzL) ? 1.0 : -1.0;
         float sy = (dzD < dzU) ? 1.0 : -1.0;
@@ -446,16 +447,31 @@ void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
         float zY = (dzD < dzU) ? zD : zU;
         float2 uvX = sampleUv + float2(sx * g_invResolution.x, 0.0);
         float2 uvY = sampleUv + float2(0.0, sy * g_invResolution.y);
-        float3 dPdx = (float3(uvX * ndcScale + ndcBias, -1.0) * zX - P) * sx;
-        float3 dPdy = (float3(uvY * ndcScale + ndcBias, -1.0) * zY - P) * sy;
+        float invScale = g_resolution.y * rcp(max(zC, 0.05));
+        float3 dPdx = (float3(uvX * ndcScale + ndcBias, -1.0) * zX - P) * (sx * invScale);
+        float3 dPdy = (float3(uvY * ndcScale + ndcBias, -1.0) * zY - P) * (sy * invScale);
         float3 nGeomRaw = cross(dPdy, dPdx);
         float ngLenSq = dot(nGeomRaw, nGeomRaw);
-        if (ngLenSq > 1e-12) {
+        if (ngLenSq > 1e-8) {
             float3 nGeom = nGeomRaw * rsqrt(ngLenSq);
             if (dot(nGeom, V) < 0.0) nGeom = -nGeom;
-            geomNdotV = dot(nGeom, V);
-            float geomTrust = saturate((dot(N, nGeom) - 0.25) * (1.0 / 0.35));
-            N = normalize(lerp(nGeom, N, geomTrust));
+            nGeomSaved = nGeom;
+            hasGeom = true;
+            // Spherical cone-clamp GB0 normal to within ~16 deg of nGeom up close (widening to 30 deg
+            // past 24 m): smooth Phong vertex normals on curved fenders stay 100% intact with zero
+            // polygon faceting, while steep wet raindrop spikes (25-45 deg) and backfaces clamp cleanly.
+            float nDotG = dot(N, nGeom);
+            float backTrust = saturate((nDotG - 0.25) * (1.0 / 0.35));
+            float3 tVec = N - nGeom * nDotG;
+            float tLenSq = dot(tVec, tVec);
+            float maxSin = lerp(0.28, 0.50, saturate((zC - 12.0) * (1.0 / 12.0)));
+            float maxSinSq = maxSin * maxSin;
+            if (tLenSq > maxSinSq) {
+                tVec *= maxSin * rsqrt(tLenSq);
+                tLenSq = maxSinSq;
+            }
+            float3 clampedN = nGeom * sqrt(max(1.0 - tLenSq, 0.01)) + tVec;
+            N = normalize(lerp(nGeom, clampedN, backTrust));
         }
     }
 
@@ -467,19 +483,18 @@ void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
 
     // Frostbite GB2.w encodes matId / 255.0; matId >= 5 is backlit foliage/vegetation.
     bool isFoliage = (tGB2.Load(int3(fullPix, 0)).w > 0.0176);
-    float3 P_biased = P + N * (zC * g_normalBias);
+    // Bias along the geometric surface normal when available so high-frequency raindrop/bump
+    // normal perturbations never shift the ray origin sideways into a flat panel.
+    float3 P_biased = P + (hasGeom ? nGeomSaved : N) * (zC * g_normalBias);
 
     float2 noise = SpatioNoise(dtid.xy);
     float sliceJitter = noise.x;
     float stepJitter  = noise.y;
     float bitDither   = frac(noise.x * 13.37 + noise.y * 7.13);
 
-    // Drive grazing thickness from smooth geometric NdotV so wet/raindrop normal maps never wobble thickness.
-    // Steep surfaces keep richer thickness for close curved geometry (wheel arches, fender creases);
-    // grazing surfaces stay thin for small floating parts (wing mirrors, spoilers) and expand up to
-    // solidThick only when contiguous depth-coherent occluder span confirms a large solid body.
-    float smoothNdotV = (geomNdotV >= 0.0) ? geomNdotV : NdotV;
-    float grazing     = 1.0 - smoothstep(0.08, 0.50, smoothNdotV);
+    // Drive grazing thickness from cone-clamped NdotV (smooth across curved fender triangles while
+    // capped against wild raindrop normal tilts so thickness never wobbles or facets).
+    float grazing     = 1.0 - smoothstep(0.08, 0.50, NdotV);
 
     float baseThin   = min(g_thickness * (1.0 + g_thicknessDistScale * zC), g_maxThickness);
     float thinThick  = lerp(min(0.38 * g_effectRadius * (1.0 + g_thicknessDistScale * zC), 0.68), baseThin, grazing);
@@ -549,7 +564,13 @@ void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
                 if (normD2 >= 1.0) { prevZ = -1e6; continue; }
 
                 float fnRaw = dot(D_front, projNHat);
-                if (fnRaw <= 0.0 || dot(D_front, T_slice) * side <= 0.0) { prevZ = -1e6; continue; }
+                // Reject samples at or behind the geometric tangent plane so wet raindrop normal
+                // maps tilting N sideways never self-occlude against flat/convex car panels.
+                if (fnRaw <= 0.0 || dot(D_front, T_slice) * side <= 0.0 ||
+                    (hasGeom && dot(D_front, nGeomSaved) <= 0.0)) {
+                    prevZ = -1e6;
+                    continue;
+                }
 
                 // Exact cosine-weighted sector mapping: u = 0.5 + 0.5 * sin(gamma)
                 float ftRaw = dot(D_front, T_n);
@@ -686,13 +707,15 @@ void CS_VbaoDenoise(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3
         int2 fc = clamp(ac * 2, int2(0, 0), maxFullCoord);
         gs_ao[ly][lx] = tAoRaw.Load(int3(ac, 0));
         gs_z[ly][lx]  = LoadLinearDepth(fc);
-        gs_n[ly][lx]  = PackNormal(tGB0.Load(int3(fc, 0)).xyz * 2.0 - 1.0);
+        float3 gbN = tGB0.Load(int3(fc, 0)).xyz * 2.0 - 1.0;
+        float gbLenSq = dot(gbN, gbN);
+        gs_n[ly][lx]  = PackNormal((gbLenSq > 1e-6) ? (gbN * rsqrt(gbLenSq)) : float3(0.0, 1.0, 0.0));
     }
     GroupMemoryBarrierWithGroupSync();
 
-    static const float kG[3] = { 1.0, 0.78, 0.35 };
+    static const float kG[3] = { 1.0, 0.90, 0.50 };
 
-    // Stage 1: Horizontal 5-tap chained depth+normal bilateral blur in LDS
+    // Stage 1: Horizontal 5-tap plane-compensated depth-chained + raindrop-safe normal bilateral blur
     [unroll]
     for (uint idx2 = flatId; idx2 < uint(kBufW * kTileW); idx2 += 256u) {
         int ly = int(idx2 / uint(kTileW));
@@ -705,20 +728,24 @@ void CS_VbaoDenoise(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3
         } else {
             float3 nC = UnpackNormal(gs_n[ly][lx]);
             float sharp = g_depthSharpness * rcp(max(zC, 0.5));
+            float dzL = zC - gs_z[ly][lx - 1];
+            float dzR = gs_z[ly][lx + 1] - zC;
+            float slopeX = (abs(dzL) < abs(dzR)) ? dzL : dzR;
+            if (abs(slopeX) > 0.08 * zC) slopeX = 0.0;
             float aoSum = aoC;
             float wSum  = 1.0;
             [unroll]
             for (int side = -1; side <= 1; side += 2) {
-                float chain = 1.0;
+                float chainZ = 1.0;
                 [unroll]
                 for (int r = 1; r <= kHalo; ++r) {
                     int sx = lx + side * r;
-                    float dz = abs(gs_z[ly][sx] - zC) * sharp;
+                    float zExp = zC + slopeX * float(side * r);
+                    float dz = abs(gs_z[ly][sx] - zExp) * sharp;
                     float wZ = exp2(-dz * dz * 16.0);
-                    float wN = saturate(dot(nC, UnpackNormal(gs_n[ly][sx])));
-                    wN *= wN; wN *= wN;
-                    chain = min(chain, wZ * wN);
-                    float w = kG[r] * chain;
+                    float wN = saturate((dot(nC, UnpackNormal(gs_n[ly][sx])) - 0.35) * (1.0 / 0.45));
+                    chainZ = min(chainZ, wZ);
+                    float w = kG[r] * chainZ * wN;
                     aoSum += gs_ao[ly][sx] * w;
                     wSum  += w;
                 }
@@ -730,7 +757,7 @@ void CS_VbaoDenoise(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3
 
     if (dtid.x >= g_aoResInt.x || dtid.y >= g_aoResInt.y) return;
 
-    // Stage 2: Vertical 5-tap chained depth+normal bilateral blur in LDS
+    // Stage 2: Vertical 5-tap plane-compensated depth-chained + raindrop-safe normal bilateral blur
     int ox = int(gtid.x);
     int ly = int(gtid.y) + kHalo;
     int lx = ox + kHalo;
@@ -742,20 +769,24 @@ void CS_VbaoDenoise(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3
 
     float3 nC = UnpackNormal(gs_n[ly][lx]);
     float sharp = g_depthSharpness * rcp(max(zC, 0.5));
+    float dzU = zC - gs_z[ly - 1][lx];
+    float dzD = gs_z[ly + 1][lx] - zC;
+    float slopeY = (abs(dzU) < abs(dzD)) ? dzU : dzD;
+    if (abs(slopeY) > 0.08 * zC) slopeY = 0.0;
     float aoSum = gs_aoH[ly][ox];
     float wSum  = 1.0;
     [unroll]
     for (int side = -1; side <= 1; side += 2) {
-        float chain = 1.0;
+        float chainZ = 1.0;
         [unroll]
         for (int r = 1; r <= kHalo; ++r) {
             int sy = ly + side * r;
-            float dz = abs(gs_z[sy][lx] - zC) * sharp;
+            float zExp = zC + slopeY * float(side * r);
+            float dz = abs(gs_z[sy][lx] - zExp) * sharp;
             float wZ = exp2(-dz * dz * 16.0);
-            float wN = saturate(dot(nC, UnpackNormal(gs_n[sy][lx])));
-            wN *= wN; wN *= wN;
-            chain = min(chain, wZ * wN);
-            float w = kG[r] * chain;
+            float wN = saturate((dot(nC, UnpackNormal(gs_n[sy][lx])) - 0.35) * (1.0 / 0.45));
+            chainZ = min(chainZ, wZ);
+            float w = kG[r] * chainZ * wN;
             aoSum += gs_aoH[sy][ox] * w;
             wSum  += w;
         }
@@ -816,11 +847,16 @@ float3 MultiBounceAO(float vis, float3 albedo) {
 float4 PS_VbaoUpsample(float4 pos : SV_Position) : SV_Target0 {
     int2 fp = int2(pos.xy);
     float zC = LoadLinearDepth(fp);
+    float dzdx = ddx(zC);
+    float dzdy = ddy(zC);
     if (zC <= 0.01 || zC > 10000.0) {
         return float4(1.0, 1.0, 1.0, 1.0);
     }
+    if (abs(dzdx) > 0.04 * zC) dzdx = 0.0;
+    if (abs(dzdy) > 0.04 * zC) dzdy = 0.0;
 
-    float3 nC = tGB0.Load(int3(fp, 0)).xyz * 2.0 - 1.0;
+    float3 nCRaw = tGB0.Load(int3(fp, 0)).xyz * 2.0 - 1.0;
+    float3 nC = (dot(nCRaw, nCRaw) > 1e-6) ? normalize(nCRaw) : float3(0.0, 1.0, 0.0);
     float sharp = g_depthSharpness * rcp(max(zC, 0.5));
 
     int2 base = fp >> 1;
@@ -843,10 +879,11 @@ float4 PS_VbaoUpsample(float4 pos : SV_Position) : SV_Target0 {
         int2 fc = clamp(hc * 2, int2(0, 0), maxF);
         float sAo = tAoDen.Load(int3(hc, 0));
         float sZ  = LoadLinearDepth(fc);
-        float3 sN = tGB0.Load(int3(fc, 0)).xyz * 2.0 - 1.0;
-        float dz = abs(sZ - zC) * sharp;
-        float wN = saturate(dot(nC, sN));
-        wN *= wN; wN *= wN;
+        float3 sNRaw = tGB0.Load(int3(fc, 0)).xyz * 2.0 - 1.0;
+        float3 sN = (dot(sNRaw, sNRaw) > 1e-6) ? normalize(sNRaw) : nC;
+        float zExp = zC + float(fc.x - fp.x) * dzdx + float(fc.y - fp.y) * dzdy;
+        float dz = abs(sZ - zExp) * sharp;
+        float wN = saturate((dot(nC, sN) - 0.35) * (1.0 / 0.45));
         float w = bw[i] * exp2(-dz * dz * 16.0) * wN + 1e-5;
         aoSum += sAo * w;
         wSum  += w;
@@ -1006,10 +1043,14 @@ float3 MultiBounceAO(float vis, float3 albedo) {
     return saturate(max(vis, ((vis * a + b) * vis + c) * vis));
 }
 
-float ComputeUpsampledVbao(int2 fp, float zC, float3 nCRaw) {
+float ComputeUpsampledVbao(int2 fp, float zC, float3 nC) {
+    float dzdx = ddx(zC);
+    float dzdy = ddy(zC);
     if (zC <= 0.01 || zC > 10000.0) {
         return 1.0;
     }
+    if (abs(dzdx) > 0.04 * zC) dzdx = 0.0;
+    if (abs(dzdy) > 0.04 * zC) dzdy = 0.0;
 
     float sharp = g_depthSharpness * rcp(max(zC, 0.5));
     int2 base = fp >> 1;
@@ -1032,10 +1073,11 @@ float ComputeUpsampledVbao(int2 fp, float zC, float3 nCRaw) {
         int2 fc = clamp(hc * 2, int2(0, 0), maxF);
         float sAo = tAoDen.Load(int3(hc, 0));
         float sZ  = LinearizeHwDepth(g_depthTexture.Load(int3(fc, 0)).x);
-        float3 sN = g_gbufferTexture0.Load(int3(fc, 0)).xyz * 2.0 - 1.0;
-        float dz = abs(sZ - zC) * sharp;
-        float wN = saturate(dot(nCRaw, sN));
-        wN *= wN; wN *= wN;
+        float3 sNRaw = g_gbufferTexture0.Load(int3(fc, 0)).xyz * 2.0 - 1.0;
+        float3 sN = (dot(sNRaw, sNRaw) > 1e-6) ? normalize(sNRaw) : nC;
+        float zExp = zC + float(fc.x - fp.x) * dzdx + float(fc.y - fp.y) * dzdy;
+        float dz = abs(sZ - zExp) * sharp;
+        float wN = saturate((dot(nC, sN) - 0.35) * (1.0 / 0.45));
         float w = bw[i] * exp2(-dz * dz * 16.0) * wN + 1e-5;
         aoSum += sAo * w;
         wSum  += w;
@@ -1088,7 +1130,7 @@ float4 PS_OutdoorLightVbao(float4 pos : SV_Position) : SV_Target0 {
 
     // Inline 4-tap joint-bilateral VBAO upsample + physical indirect-only modulation
     float zC = LinearizeHwDepth(rawDepth);
-    float rawVis = ComputeUpsampledVbao(fp, zC, nRaw);
+    float rawVis = ComputeUpsampledVbao(fp, zC, N);
     float aoPow = pow(max(rawVis, 1e-5), g_powerExponent);
     float3 aoDiff = aoPow.xxx;
     if (g_multiBounceStrength > 0.0) {
@@ -2252,16 +2294,21 @@ bool ExecuteFusedOutdoorDrawSeh(
     outDrawSubmitted = false;
     outReject = {};
 
-    ID3D11DeviceContext1*     d3dCtx1     = nullptr;
-    ID3D11Buffer*             psCb0       = nullptr;
-    ID3D11ShaderResourceView* psSrvs[10]{};
-    ID3D11ShaderResourceView* prevPsSrv10 = nullptr;
-    ID3D11Buffer*             prevPsCb4   = nullptr;
-    bool                      swappedCs   = false;
-    bool                      swappedSrv10 = false;
-    bool                      swappedCb4  = false;
-    bool                      swappedPs   = false;
-    bool                      ok          = false;
+    ID3D11DeviceContext1*      d3dCtx1     = nullptr;
+    ID3D11Buffer*              psCb0       = nullptr;
+    ID3D11ShaderResourceView*  psSrvs[10]{};
+    ID3D11ShaderResourceView*  prevPsSrv10 = nullptr;
+    ID3D11Buffer*              prevPsCb4   = nullptr;
+    ID3D11ComputeShader*       prevCs      = nullptr;
+    ID3D11Buffer*              prevCsCb0   = nullptr;
+    ID3D11SamplerState*        prevCsSamp0 = nullptr;
+    ID3D11ShaderResourceView*  prevCsSrvs[4]{};
+    ID3D11UnorderedAccessView* prevCsUavs[kDepthPyramidMips]{};
+    bool                       swappedCs   = false;
+    bool                       swappedSrv10 = false;
+    bool                       swappedCb4  = false;
+    bool                       swappedPs   = false;
+    bool                       ok          = false;
 
     const auto renderCtxAddr  = reinterpret_cast<uintptr_t>(oc.renderCtx);
     const auto drawParamsAddr = reinterpret_cast<uintptr_t>(oc.drawParams);
@@ -2312,6 +2359,13 @@ bool ExecuteFusedOutdoorDrawSeh(
                         std::memcpy(mapped.pData, &vbaoCb, sizeof(vbaoCb));
                         oc.d3dCtx->Unmap(snap.cbVbao, 0U);
 
+                        // Save & restore raw D3D11 CS stage bindings around DispatchVbaoComputePasses
+                        // so Dx11RenderContext's CS shadow caches (SRVs/samplers/CB0/UAVs) never drift.
+                        oc.d3dCtx->CSGetShader(&prevCs, nullptr, nullptr);
+                        oc.d3dCtx->CSGetConstantBuffers(0U, 1U, &prevCsCb0);
+                        oc.d3dCtx->CSGetSamplers(0U, 1U, &prevCsSamp0);
+                        oc.d3dCtx->CSGetShaderResources(0U, 4U, prevCsSrvs);
+                        oc.d3dCtx->CSGetUnorderedAccessViews(0U, kDepthPyramidMips, prevCsUavs);
                         swappedCs = true;
                         DispatchVbaoComputePasses(
                             oc.d3dCtx,
@@ -2321,6 +2375,14 @@ bool ExecuteFusedOutdoorDrawSeh(
                             psSrvs[depthSlot],
                             psSrvs[depthSlot + 1U],
                             psSrvs[depthSlot + 3U]);
+                        const UINT kKeepUavCount[kDepthPyramidMips] = {
+                            ~0U, ~0U, ~0U, ~0U, ~0U,
+                        };
+                        oc.d3dCtx->CSSetShaderResources(0U, 4U, prevCsSrvs);
+                        oc.d3dCtx->CSSetUnorderedAccessViews(0U, kDepthPyramidMips, prevCsUavs, kKeepUavCount);
+                        oc.d3dCtx->CSSetConstantBuffers(0U, 1U, &prevCsCb0);
+                        oc.d3dCtx->CSSetSamplers(0U, 1U, &prevCsSamp0);
+                        oc.d3dCtx->CSSetShader(prevCs, nullptr, 0U);
                         *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedCS) = nullptr;
                         swappedCs = false;
 
@@ -2366,15 +2428,14 @@ bool ExecuteFusedOutdoorDrawSeh(
 
     if (swappedCs) {
         __try {
-            ID3D11ShaderResourceView*  const nullSrvs[4]{};
             ID3D11UnorderedAccessView* const nullUavs[kDepthPyramidMips]{};
-            ID3D11Buffer*              const nullCb[1]   = {nullptr};
-            ID3D11SamplerState*        const nullSamp[1] = {nullptr};
+            const UINT kKeepUavCount[kDepthPyramidMips] = {~0U, ~0U, ~0U, ~0U, ~0U};
             oc.d3dCtx->CSSetUnorderedAccessViews(0U, kDepthPyramidMips, nullUavs, nullptr);
-            oc.d3dCtx->CSSetShaderResources(0U, 4U, nullSrvs);
-            oc.d3dCtx->CSSetConstantBuffers(0U, 1U, nullCb);
-            oc.d3dCtx->CSSetSamplers(0U, 1U, nullSamp);
-            oc.d3dCtx->CSSetShader(nullptr, nullptr, 0U);
+            oc.d3dCtx->CSSetShaderResources(0U, 4U, prevCsSrvs);
+            oc.d3dCtx->CSSetUnorderedAccessViews(0U, kDepthPyramidMips, prevCsUavs, kKeepUavCount);
+            oc.d3dCtx->CSSetConstantBuffers(0U, 1U, &prevCsCb0);
+            oc.d3dCtx->CSSetSamplers(0U, 1U, &prevCsSamp0);
+            oc.d3dCtx->CSSetShader(prevCs, nullptr, 0U);
             *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedCS) = nullptr;
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
@@ -2399,6 +2460,15 @@ bool ExecuteFusedOutdoorDrawSeh(
         }
     }
 
+    for (auto*& uav : prevCsUavs) {
+        SafeRelease(uav);
+    }
+    for (auto*& srv : prevCsSrvs) {
+        SafeRelease(srv);
+    }
+    SafeRelease(prevCsSamp0);
+    SafeRelease(prevCsCb0);
+    SafeRelease(prevCs);
     SafeRelease(prevPsCb4);
     SafeRelease(prevPsSrv10);
     for (auto*& srv : psSrvs) {
