@@ -1085,7 +1085,12 @@ float ComputeUpsampledVbao(int2 fp, float zC, float3 nC) {
     return saturate(aoSum * rcp(wSum));
 }
 
-float4 PS_OutdoorLightVbao(float4 pos : SV_Position) : SV_Target0 {
+struct OutdoorVbaoOut {
+    float4 color   : SV_Target0;
+    float4 localAo : SV_Target1;
+};
+
+OutdoorVbaoOut PS_OutdoorLightVbao(float4 pos : SV_Position) {
     int2 fp = int2(pos.xy);
     float2 screenUv = pos.xy * g_invScreenSize;
 
@@ -1158,7 +1163,11 @@ float4 PS_OutdoorLightVbao(float4 pos : SV_Position) : SV_Target0 {
     sunShadow *= lerp(cloud, 1.0, cloudFade);
 
     float NdotL = dot(N, g_lightDir);
-    float3 directDiff = saturate(NdotL) * g_keyColor.rgb * sunShadow;
+    // Chan (SIGGRAPH 2018) micro-shadowing: restores crisp contact shadows in tight sunlit
+    // crevices (curb seams, wheel arches, vents) beyond CSM resolution/bias while leaving
+    // open sunlit surfaces (NdotL + 2*aoPow >= 1) completely untouched.
+    float microShadow = saturate(saturate(NdotL) + 2.0 * aoPow - 1.0);
+    float3 directDiff = saturate(NdotL) * g_keyColor.rgb * sunShadow * microShadow;
 
     float specPower = exp2(smooth * 11.0) * 1.443 + 1.443;
     float3 hRaw = V + g_lightDir;
@@ -1214,8 +1223,9 @@ float4 PS_OutdoorLightVbao(float4 pos : SV_Position) : SV_Target0 {
     }
 #endif
 
-    // Direct sunlight + sun specular are untouched by AO; indirect envmaps use specAO;
-    // indirect GI (GB3) uses Jimenez multi-bounce aoDiff, preserving bright emissives.
+    // Direct sunlight uses Chan micro-shadowing in tight cavities only; indirect envmaps use
+    // Lagarde specAO; indirect GI (GB3) and pre-drawn deferred local lights (via dual-source
+    // blend Dest * SV_Target1) use Jimenez multi-bounce giAo while protecting bright emissives.
     float3 specTotal = envTerm;
 #if OUTDOOR_HAS_KEY
     specTotal += directSpec;
@@ -1232,7 +1242,10 @@ float4 PS_OutdoorLightVbao(float4 pos : SV_Position) : SV_Target0 {
     float3 giAo = lerp(aoDiff, float3(1.0, 1.0, 1.0), emissiveProtect);
     outRgb += gb3 * giAlbedo * giAo;
 
-    return float4(outRgb, outAlpha);
+    OutdoorVbaoOut o;
+    o.color   = float4(outRgb, outAlpha);
+    o.localAo = float4(giAo, 1.0);
+    return o;
 }
 )HLSL";
 
@@ -1255,6 +1268,7 @@ std::atomic<bool>     g_flushStateVerified{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
 std::atomic<int>      g_lastLoggedState{-1}; // -1=unlogged, 0=stock, 1=pass16 vbao, 2=fused pass13 vbao
 std::atomic<bool>     g_loggedFuseReject{false};
+std::atomic<bool>     g_loggedSkyVisSkip{false};
 
 ru::seh::FaultSite g_vbaoSehFault{"Vbao::MemoryAccess"};
 
@@ -1308,8 +1322,9 @@ struct VbaoD3DResources {
     ID3D11SamplerState*       pointClamp   = nullptr;
     ID3D11RasterizerState*    rs           = nullptr;
     ID3D11DepthStencilState*  ds           = nullptr;
-    ID3D11BlendState*         bsMultiply   = nullptr;
-    ID3D11BlendState*         bsOpaque     = nullptr;
+    ID3D11BlendState*         bsMultiply     = nullptr;
+    ID3D11BlendState*         bsOpaque       = nullptr;
+    ID3D11BlendState*         bsFusedDualSrc = nullptr;
     ID3D11Texture2D*          blackTex     = nullptr;
     ID3D11ShaderResourceView* blackSrv     = nullptr;
 
@@ -1358,6 +1373,7 @@ void ReleaseAllD3DResourcesLocked() noexcept {
     ReleaseResolutionTargetsLocked();
     SafeRelease(g_d3d.blackSrv);
     SafeRelease(g_d3d.blackTex);
+    SafeRelease(g_d3d.bsFusedDualSrc);
     SafeRelease(g_d3d.bsOpaque);
     SafeRelease(g_d3d.bsMultiply);
     SafeRelease(g_d3d.ds);
@@ -1377,7 +1393,8 @@ void ReleaseAllD3DResourcesLocked() noexcept {
 }
 
 bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
-    if (g_d3d.device == dev && g_d3d.psUpsample != nullptr && g_d3d.psOutdoorFused[3] != nullptr) {
+    if (g_d3d.device == dev && g_d3d.psUpsample != nullptr &&
+        g_d3d.psOutdoorFused[3] != nullptr && g_d3d.bsFusedDualSrc != nullptr) {
         return true;
     }
     if ((g_d3d.device != nullptr && g_d3d.device != dev) ||
@@ -1516,6 +1533,20 @@ bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
         bdOpq.RenderTarget[0].BlendEnable           = FALSE;
         bdOpq.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
         ok = ok && SUCCEEDED(dev->CreateBlendState(&bdOpq, &g_d3d.bsOpaque));
+
+        // Dual-source blend for fused Pass 13 DeferredOutdoorLightTile:
+        //   RGB:   o0.rgb * 1 + Dest.rgb * o1.rgb  (modulates pre-drawn local lights by giAo in 1 pass)
+        //   Alpha: o0.a   * 1 + Dest.a   * 0       (preserves exact Frostbite matId==3 ? 0 : 1 alpha)
+        D3D11_BLEND_DESC bdDual{};
+        bdDual.RenderTarget[0].BlendEnable           = TRUE;
+        bdDual.RenderTarget[0].SrcBlend              = D3D11_BLEND_ONE;
+        bdDual.RenderTarget[0].DestBlend             = D3D11_BLEND_SRC1_COLOR;
+        bdDual.RenderTarget[0].BlendOp               = D3D11_BLEND_OP_ADD;
+        bdDual.RenderTarget[0].SrcBlendAlpha         = D3D11_BLEND_ONE;
+        bdDual.RenderTarget[0].DestBlendAlpha        = D3D11_BLEND_ZERO;
+        bdDual.RenderTarget[0].BlendOpAlpha          = D3D11_BLEND_OP_ADD;
+        bdDual.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+        ok = ok && SUCCEEDED(dev->CreateBlendState(&bdDual, &g_d3d.bsFusedDualSrc));
     }
 
     if (ok) {
@@ -2097,6 +2128,7 @@ bool AcquireVbaoSnapshot(ID3D11Device* dev, uint32_t w, uint32_t h, VbaoD3DResou
         snap.ds->AddRef();
         snap.bsMultiply->AddRef();
         snap.bsOpaque->AddRef();
+        snap.bsFusedDualSrc->AddRef();
         snap.blackSrv->AddRef();
         snap.depthPyrSrv->AddRef();
         for (uint32_t m = 0; m < kDepthPyramidMips; ++m) {
@@ -2124,6 +2156,7 @@ struct VbaoSnapshotGuard {
         }
         SafeRelease(s.depthPyrSrv);
         SafeRelease(s.blackSrv);
+        SafeRelease(s.bsFusedDualSrc);
         SafeRelease(s.bsOpaque);
         SafeRelease(s.bsMultiply);
         SafeRelease(s.ds);
@@ -2308,11 +2341,16 @@ bool ExecuteFusedOutdoorDrawSeh(
     ID3D11SamplerState*        prevCsSamp0 = nullptr;
     ID3D11ShaderResourceView*  prevCsSrvs[4]{};
     ID3D11UnorderedAccessView* prevCsUavs[kDepthPyramidMips]{};
-    bool                       swappedCs   = false;
-    bool                       swappedSrv10 = false;
-    bool                       swappedCb4  = false;
-    bool                       swappedPs   = false;
-    bool                       ok          = false;
+    ID3D11RenderTargetView*    omCheckRtvs[2]{};
+    ID3D11BlendState*          prevBlend      = nullptr;
+    float                      prevBlendFactor[4]{1.0f, 1.0f, 1.0f, 1.0f};
+    UINT                       prevSampleMask = 0xFFFFFFFFU;
+    bool                       swappedCs      = false;
+    bool                       swappedSrv10   = false;
+    bool                       swappedCb4     = false;
+    bool                       swappedBlend   = false;
+    bool                       swappedPs      = false;
+    bool                       ok             = false;
 
     const auto renderCtxAddr  = reinterpret_cast<uintptr_t>(oc.renderCtx);
     const auto drawParamsAddr = reinterpret_cast<uintptr_t>(oc.drawParams);
@@ -2398,6 +2436,27 @@ bool ExecuteFusedOutdoorDrawSeh(
                         oc.d3dCtx->PSSetConstantBuffers(4U, 1U, &snap.cbVbao);
                         swappedCb4 = true;
 
+                        // Upgrade Frostbite's additive (ONE, ONE) blend to dual-source (ONE, SRC1_COLOR)
+                        // when single-MRT so pre-drawn deferred local lights (garage spotlights, street
+                        // lights, headlights, tunnel lights) receive giAo in the same single draw call.
+                        oc.d3dCtx->OMGetRenderTargets(2U, omCheckRtvs, nullptr);
+                        const bool singleRtv = (omCheckRtvs[0] != nullptr && omCheckRtvs[1] == nullptr);
+                        if (singleRtv && snap.bsFusedDualSrc != nullptr) {
+                            oc.d3dCtx->OMGetBlendState(&prevBlend, prevBlendFactor, &prevSampleMask);
+                            if (prevBlend != nullptr) {
+                                D3D11_BLEND_DESC prevBd{};
+                                prevBlend->GetDesc(&prevBd);
+                                const auto& rt0 = prevBd.RenderTarget[0];
+                                if (rt0.BlendEnable &&
+                                    rt0.SrcBlend == D3D11_BLEND_ONE &&
+                                    rt0.DestBlend == D3D11_BLEND_ONE &&
+                                    rt0.BlendOp == D3D11_BLEND_OP_ADD) {
+                                    oc.d3dCtx->OMSetBlendState(snap.bsFusedDualSrc, prevBlendFactor, prevSampleMask);
+                                    swappedBlend = true;
+                                }
+                            }
+                        }
+
                         oc.d3dCtx->PSSetShader(snap.psOutdoorFused[variant], nullptr, 0U);
                         swappedPs = true;
 
@@ -2406,6 +2465,10 @@ bool ExecuteFusedOutdoorDrawSeh(
                         outDrawSubmitted = true;
                         oc.fnDrawImmediate(oc.renderCtx, oc.drawParams);
 
+                        if (swappedBlend) {
+                            oc.d3dCtx->OMSetBlendState(prevBlend, prevBlendFactor, prevSampleMask);
+                            swappedBlend = false;
+                        }
                         oc.d3dCtx->PSSetShaderResources(10U, 1U, &prevPsSrv10);
                         swappedSrv10 = false;
                         prevPsCb4.RestorePS(oc.d3dCtx, 4U, d3dCtx1);
@@ -2456,6 +2519,12 @@ bool ExecuteFusedOutdoorDrawSeh(
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
+    if (swappedBlend) {
+        __try {
+            oc.d3dCtx->OMSetBlendState(prevBlend, prevBlendFactor, prevSampleMask);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
     if (swappedPs) {
         __try {
             oc.d3dCtx->PSSetShader(nullptr, nullptr, 0U);
@@ -2464,6 +2533,10 @@ bool ExecuteFusedOutdoorDrawSeh(
         }
     }
 
+    SafeRelease(prevBlend);
+    for (auto*& rtv : omCheckRtvs) {
+        SafeRelease(rtv);
+    }
     for (auto*& uav : prevCsUavs) {
         SafeRelease(uav);
     }
@@ -2506,7 +2579,15 @@ bool RenderFusedOutdoorVbao(
     const uint32_t gbufLayout      = (oc.perm >> 17U) & 0x3U;
 
     if (splitLightRt || !skyVisScale || msaaCount != 1U || gbufLayout == 2U) {
-        if (!g_loggedFuseReject.exchange(true, std::memory_order_acq_rel)) {
+        // skyVisScale == 0 occurs normally during FrontEnd/boot before EnlightenDatabase loads
+        // (LightRenderer::drawOutdoorLight gates bit 11 on sub_14068FA20); log at Debug and keep
+        // g_loggedFuseReject armed for genuine unsupported permutations.
+        if (!skyVisScale && !splitLightRt && msaaCount == 1U && gbufLayout != 2U) {
+            if (!g_loggedSkyVisSkip.exchange(true, std::memory_order_acq_rel)) {
+                log::Debug("Vbao: Pass 13 fusion deferred to Pass 16 while skyVis=0 (pre-Enlighten/FrontEnd, perm=0x%08X).",
+                           oc.perm);
+            }
+        } else if (!g_loggedFuseReject.exchange(true, std::memory_order_acq_rel)) {
             log::Warn("Vbao: Pass 13 fusion skipped (unsupported perm=0x%08X: split=%d skyVis=%d msaa=%u gbuf=%u).",
                       oc.perm, splitLightRt ? 1 : 0, skyVisScale ? 1 : 0, msaaCount, gbufLayout);
         }
@@ -2595,7 +2676,7 @@ bool RenderFusedOutdoorVbao(
     const int prevLogged = g_lastLoggedState.exchange(2, std::memory_order_acq_rel);
     if (prevLogged != 2) {
         log::Info("Vbao: fused into DeferredOutdoorLightTile (%ux%u, half %ux%u, var=%u [key=%d dyn=%d trans=%d], "
-                  "indirect-only GI + Lagarde specAO, Pass 16 blend eliminated, R=%.2f, pow=%.2f).",
+                  "dual-src local-light + GI + Chan micro-shadow + Lagarde specAO, Pass 16 eliminated, R=%.2f, pow=%.2f).",
                   w, h, snap.aoWidth, snap.aoHeight, variant,
                   hasKey ? 1 : 0, hasDynEnv ? 1 : 0, hasTranslucency ? 1 : 0,
                   vbaoCb.effectRadius, vbaoCb.powerExponent);
@@ -2990,6 +3071,7 @@ void ShutdownVbao() noexcept {
 
     g_lastLoggedState.store(-1, std::memory_order_release);
     g_loggedFuseReject.store(false, std::memory_order_release);
+    g_loggedSkyVisSkip.store(false, std::memory_order_release);
 }
 
 } // namespace ru::display
