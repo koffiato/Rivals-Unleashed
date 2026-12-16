@@ -15,6 +15,7 @@
 #include "display/AntiLag2.h"
 #include "display/NvidiaReflex.h"
 #include "display/ArOverlayFix.h"
+#include "display/AutoExposureFix.h"
 #include "display/DiaphragmDof.h"
 #include "display/DynamicEnvmapOpt.h"
 #include "display/DisplayAndInputFix.h"
@@ -285,6 +286,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         "DiaphragmDof",
         [](const Config&) { display::InstallDiaphragmDof(); },
         []() { display::ShutdownDiaphragmDof(); },
+    },
+    {
+        "AutoExposureFix",
+        [](const Config&) { display::InstallAutoExposureFix(); },
+        []() { display::ShutdownAutoExposureFix(); },
     },
     {
         "Tonemapper",

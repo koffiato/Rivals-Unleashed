@@ -86,6 +86,7 @@ add_library(ru_common STATIC
     src/display/AntiLag2.cpp
     src/display/NvidiaReflex.cpp
     src/display/ArOverlayFix.cpp
+    src/display/AutoExposureFix.cpp
     src/display/D3d11Helpers.cpp
     src/display/DisplayAndInputFix.cpp
     src/display/DiaphragmDof.cpp
