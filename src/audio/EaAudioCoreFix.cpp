@@ -260,6 +260,9 @@ std::atomic<uint32_t> g_activeAudioCoreCalls{0u};
 std::atomic<bool>     g_esp0MovzxApplied{false};
 std::atomic<bool>     g_scopeUpdateNopApplied{false};
 
+// SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
+constexpr uintptr_t kSafetyHookMidRspShift = sizeof(uintptr_t);
+
 inline void ClearPcmXasActiveState(uintptr_t decoder) noexcept {
     (void)ru::seh::WriteFieldSafeNoProtect<uintptr_t>(decoder + 0x58ULL, 0ULL);
     (void)ru::seh::WriteFieldSafeNoProtect<uintptr_t>(decoder + 0x60ULL, 0ULL);
@@ -285,12 +288,13 @@ void OnP8U0NullMid(SafetyHookContext& ctx) {
         return;
     }
     ClearPcmXasActiveState(ctx.rbx);
+    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
     uintptr_t savedRbp = 0u;
     uintptr_t savedR13 = 0u;
     uintptr_t savedR15 = 0u;
-    if (ru::seh::SafeReadPtr(ctx.rsp + 0x58ULL, savedRbp) &&
-        ru::seh::SafeReadPtr(ctx.rsp + 0x68ULL, savedR13) &&
-        ru::seh::SafeReadPtr(ctx.rsp + 0x20ULL, savedR15)) {
+    if (ru::seh::SafeReadPtr(origRsp + 0x58ULL, savedRbp) &&
+        ru::seh::SafeReadPtr(origRsp + 0x68ULL, savedR13) &&
+        ru::seh::SafeReadPtr(origRsp + 0x20ULL, savedR15)) {
         ctx.rbp = savedRbp;
         ctx.r13 = savedR13;
         ctx.r15 = savedR15;
@@ -305,12 +309,13 @@ void OnPFN0NullMid(SafetyHookContext& ctx) {
         return;
     }
     ClearPcmXasActiveState(ctx.rbx);
+    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
     uintptr_t savedRbx = 0u;
     uintptr_t savedRbp = 0u;
     uintptr_t savedRsi = 0u;
-    if (ru::seh::SafeReadPtr(ctx.rsp + 0x58ULL, savedRbx) &&
-        ru::seh::SafeReadPtr(ctx.rsp + 0x60ULL, savedRbp) &&
-        ru::seh::SafeReadPtr(ctx.rsp + 0x68ULL, savedRsi)) {
+    if (ru::seh::SafeReadPtr(origRsp + 0x58ULL, savedRbx) &&
+        ru::seh::SafeReadPtr(origRsp + 0x60ULL, savedRbp) &&
+        ru::seh::SafeReadPtr(origRsp + 0x68ULL, savedRsi)) {
         ctx.rbx = savedRbx;
         ctx.rbp = savedRbp;
         ctx.rsi = savedRsi;
@@ -325,14 +330,15 @@ void OnXas1NullMid(SafetyHookContext& ctx) {
         return;
     }
     ClearPcmXasActiveState(ctx.rbx);
+    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
     uintptr_t savedRsi = 0u;
     uintptr_t savedRdi = 0u;
     uintptr_t savedR13 = 0u;
     uintptr_t savedR14 = 0u;
-    if (ru::seh::SafeReadPtr(ctx.rsp + 0x50ULL, savedRsi) &&
-        ru::seh::SafeReadPtr(ctx.rsp + 0x60ULL, savedRdi) &&
-        ru::seh::SafeReadPtr(ctx.rsp + 0x28ULL, savedR13) &&
-        ru::seh::SafeReadPtr(ctx.rsp + 0x20ULL, savedR14)) {
+    if (ru::seh::SafeReadPtr(origRsp + 0x50ULL, savedRsi) &&
+        ru::seh::SafeReadPtr(origRsp + 0x60ULL, savedRdi) &&
+        ru::seh::SafeReadPtr(origRsp + 0x28ULL, savedR13) &&
+        ru::seh::SafeReadPtr(origRsp + 0x20ULL, savedR14)) {
         ctx.rsi = savedRsi;
         ctx.rdi = savedRdi;
         ctx.r13 = savedR13;
@@ -348,12 +354,13 @@ void OnP6L0NullMid(SafetyHookContext& ctx) {
         return;
     }
     ClearPcmXasActiveState(ctx.rbx);
+    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
     uintptr_t savedRbx = 0u;
     uintptr_t savedRbp = 0u;
     uintptr_t savedRsi = 0u;
-    if (ru::seh::SafeReadPtr(ctx.rsp + 0x58ULL, savedRbx) &&
-        ru::seh::SafeReadPtr(ctx.rsp + 0x60ULL, savedRbp) &&
-        ru::seh::SafeReadPtr(ctx.rsp + 0x68ULL, savedRsi)) {
+    if (ru::seh::SafeReadPtr(origRsp + 0x58ULL, savedRbx) &&
+        ru::seh::SafeReadPtr(origRsp + 0x60ULL, savedRbp) &&
+        ru::seh::SafeReadPtr(origRsp + 0x68ULL, savedRsi)) {
         ctx.rbx = savedRbx;
         ctx.rbp = savedRbp;
         ctx.rsi = savedRsi;
@@ -368,8 +375,9 @@ void OnP2B0NullMid(SafetyHookContext& ctx) {
         return;
     }
     ClearPcmXasActiveState(ctx.rbx);
+    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
     uintptr_t savedR14 = 0u;
-    if (ru::seh::SafeReadPtr(ctx.rsp + 0x20ULL, savedR14)) {
+    if (ru::seh::SafeReadPtr(origRsp + 0x20ULL, savedR14)) {
         ctx.r14 = savedR14;
     }
     ctx.rax = 0ULL;
@@ -382,8 +390,9 @@ void OnP2L0NullMid(SafetyHookContext& ctx) {
         return;
     }
     ClearPcmXasActiveState(ctx.rbx);
+    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
     uintptr_t savedR14 = 0u;
-    if (ru::seh::SafeReadPtr(ctx.rsp + 0x20ULL, savedR14)) {
+    if (ru::seh::SafeReadPtr(origRsp + 0x20ULL, savedR14)) {
         ctx.r14 = savedR14;
     }
     ctx.rax = 0ULL;
@@ -396,12 +405,13 @@ void OnP8S0NullMid(SafetyHookContext& ctx) {
         return;
     }
     ClearPcmXasActiveState(ctx.rbx);
+    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
     uintptr_t savedRbp = 0u;
     uintptr_t savedR13 = 0u;
     uintptr_t savedR15 = 0u;
-    if (ru::seh::SafeReadPtr(ctx.rsp + 0x58ULL, savedRbp) &&
-        ru::seh::SafeReadPtr(ctx.rsp + 0x68ULL, savedR13) &&
-        ru::seh::SafeReadPtr(ctx.rsp + 0x20ULL, savedR15)) {
+    if (ru::seh::SafeReadPtr(origRsp + 0x58ULL, savedRbp) &&
+        ru::seh::SafeReadPtr(origRsp + 0x68ULL, savedR13) &&
+        ru::seh::SafeReadPtr(origRsp + 0x20ULL, savedR15)) {
         ctx.rbp = savedRbp;
         ctx.r13 = savedR13;
         ctx.r15 = savedR15;
@@ -416,14 +426,15 @@ void OnP6B0NullMid(SafetyHookContext& ctx) {
         return;
     }
     ClearPcmXasActiveState(ctx.rbx);
+    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
     uintptr_t savedRbx = 0u;
     uintptr_t savedRbp = 0u;
     uintptr_t savedRsi = 0u;
     uintptr_t savedRdi = 0u;
-    if (ru::seh::SafeReadPtr(ctx.rsp + 0x50ULL, savedRbx) &&
-        ru::seh::SafeReadPtr(ctx.rsp + 0x58ULL, savedRbp) &&
-        ru::seh::SafeReadPtr(ctx.rsp + 0x60ULL, savedRsi) &&
-        ru::seh::SafeReadPtr(ctx.rsp + 0x68ULL, savedRdi)) {
+    if (ru::seh::SafeReadPtr(origRsp + 0x50ULL, savedRbx) &&
+        ru::seh::SafeReadPtr(origRsp + 0x58ULL, savedRbp) &&
+        ru::seh::SafeReadPtr(origRsp + 0x60ULL, savedRsi) &&
+        ru::seh::SafeReadPtr(origRsp + 0x68ULL, savedRdi)) {
         ctx.rbx = savedRbx;
         ctx.rbp = savedRbp;
         ctx.rsi = savedRsi;
@@ -440,12 +451,13 @@ void OnDec1NullMid(SafetyHookContext& ctx) {
     }
     ClearPcmXasActiveState(ctx.rbx);
 
+    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
     uintptr_t savedR13 = 0u;
     uintptr_t savedR14 = 0u;
     uintptr_t savedR15 = 0u;
-    if (ru::seh::SafeReadPtr(ctx.rsp + 0x60ULL, savedR13) &&
-        ru::seh::SafeReadPtr(ctx.rsp + 0x68ULL, savedR14) &&
-        ru::seh::SafeReadPtr(ctx.rsp + 0x20ULL, savedR15)) {
+    if (ru::seh::SafeReadPtr(origRsp + 0x60ULL, savedR13) &&
+        ru::seh::SafeReadPtr(origRsp + 0x68ULL, savedR14) &&
+        ru::seh::SafeReadPtr(origRsp + 0x20ULL, savedR15)) {
         ctx.r13 = savedR13;
         ctx.r14 = savedR14;
         ctx.r15 = savedR15;
@@ -464,10 +476,11 @@ void OnDec2NullMid(SafetyHookContext& ctx) {
     (void)ru::seh::WriteFieldSafeNoProtect<uintptr_t>(rbx + 0x998ULL, 0ULL);
     (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(rbx + 0x9A0ULL, 0u);
 
+    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
     uintptr_t savedRbp = 0u;
     uintptr_t savedRsi = 0u;
-    if (ru::seh::SafeReadPtr(ctx.rsp + 0x58ULL, savedRbp) &&
-        ru::seh::SafeReadPtr(ctx.rsp + 0x60ULL, savedRsi)) {
+    if (ru::seh::SafeReadPtr(origRsp + 0x58ULL, savedRbp) &&
+        ru::seh::SafeReadPtr(origRsp + 0x60ULL, savedRsi)) {
         ctx.rbp = savedRbp;
         ctx.rsi = savedRsi;
     }
@@ -501,10 +514,11 @@ void OnDec4NullMid(SafetyHookContext& ctx) {
     }
     ClearPcmXasActiveState(ctx.rbx);
 
+    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
     uintptr_t savedRbp = 0u;
     uintptr_t savedR14 = 0u;
-    if (ru::seh::SafeReadPtr(ctx.rsp + 0x40ULL, savedRbp) &&
-        ru::seh::SafeReadPtr(ctx.rsp + 0x28ULL, savedR14)) {
+    if (ru::seh::SafeReadPtr(origRsp + 0x40ULL, savedRbp) &&
+        ru::seh::SafeReadPtr(origRsp + 0x28ULL, savedR14)) {
         ctx.rbp = savedRbp;
         ctx.r14 = savedR14;
     }
@@ -569,8 +583,9 @@ void OnFftGrowAllocMid(SafetyHookContext& ctx) {
     if (ctx.rax != 0ULL) {
         return;
     }
+    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
     uintptr_t savedR14 = 0u;
-    if (ru::seh::SafeReadPtr(ctx.rsp + 0x40ULL, savedR14)) {
+    if (ru::seh::SafeReadPtr(origRsp + 0x40ULL, savedR14)) {
         ctx.r14 = savedR14;
     }
     ctx.rip = kAddrFftGrowCleanRet;
