@@ -1010,10 +1010,6 @@ void ShutdownResampleFix() noexcept {
     ReleaseSRWLockExclusive(&g_d3dLock);
 }
 
-bool IsResampleFixInstalled() noexcept {
-    return g_installed.load(std::memory_order_acquire);
-}
-
 void ReleaseResampleCache() noexcept {
     if (!g_hasCachedLut.load(std::memory_order_acquire)) {
         return;

@@ -24,9 +24,6 @@ void SetTonemapperMode(TonemapperMode mode) noexcept;
 // Temporary override driven by Photo Mode while active (cleared to None on Photo Mode exit).
 void SetPhotoModeTonemapperOverride(TonemapperOverride overrideMode) noexcept;
 
-// Returns true when the drawTonemap hook is installed and active.
-bool IsTonemapperInstalled() noexcept;
-
 // Marks whether the ColorGradingUpdater::update hook is actively reporting 3D LUT rebuilds.
 void SetColorGradingTrackerActive(bool active) noexcept;
 

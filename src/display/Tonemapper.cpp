@@ -1402,10 +1402,6 @@ void SetPhotoModeTonemapperOverride(TonemapperOverride overrideMode) noexcept {
     g_photoModeOverride.store(static_cast<int>(overrideMode), std::memory_order_release);
 }
 
-bool IsTonemapperInstalled() noexcept {
-    return g_installed.load(std::memory_order_acquire);
-}
-
 void SetColorGradingTrackerActive(bool active) noexcept {
     g_colorGradingTrackerActive.store(active, std::memory_order_release);
     g_colorGradingLutGen.fetch_add(1ULL, std::memory_order_release);

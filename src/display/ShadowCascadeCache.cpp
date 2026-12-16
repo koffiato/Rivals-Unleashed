@@ -1775,10 +1775,6 @@ void InvalidateShadowCascadeCache() noexcept {
     g_forceInvalidate.store(true, std::memory_order_release);
 }
 
-bool IsShadowCascadeCacheInstalled() noexcept {
-    return g_installed.load(std::memory_order_acquire);
-}
-
 void InstallShadowCascadeCache() noexcept {
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;

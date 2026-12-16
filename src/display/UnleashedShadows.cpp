@@ -1950,14 +1950,6 @@ void SetUnleashedShadowsEnabled(bool enabled) noexcept {
     g_enabled.store(enabled, std::memory_order_release);
 }
 
-bool IsUnleashedShadowsInstalled() noexcept {
-    return g_installed.load(std::memory_order_acquire);
-}
-
-bool IsUnleashedShadowsEnabled() noexcept {
-    return g_enabled.load(std::memory_order_acquire);
-}
-
 void InstallUnleashedShadows() noexcept {
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;

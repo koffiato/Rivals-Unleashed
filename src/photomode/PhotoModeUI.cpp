@@ -23,8 +23,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <type_traits>
-#include <vector>
 
 namespace ru::photomode::ui_detail {
 

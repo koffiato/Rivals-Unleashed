@@ -2782,14 +2782,6 @@ void SetVbaoEnabled(bool enabled) noexcept {
     g_vbaoEnabled.store(enabled, std::memory_order_release);
 }
 
-bool IsVbaoInstalled() noexcept {
-    return g_installed.load(std::memory_order_acquire);
-}
-
-bool IsVbaoEnabled() noexcept {
-    return g_vbaoEnabled.load(std::memory_order_acquire);
-}
-
 void InstallVbao() noexcept {
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;

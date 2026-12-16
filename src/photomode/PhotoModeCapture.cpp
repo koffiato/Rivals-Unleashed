@@ -9,6 +9,7 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "display/SmaaT2xFix.h"
+#include "loader/Version.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -1284,7 +1285,7 @@ std::vector<uint8_t> BuildExifTiffPayload(
     ifd0.push_back(MakeAsciiEntry(0x010EU, descBuf));                         // ImageDescription
     ifd0.push_back(MakeAsciiEntry(0x010FU, "Ghost Games"));                   // Make
     ifd0.push_back(MakeAsciiEntry(0x0110U, "Rivals-Unleashed Snapshot Pro")); // Model
-    ifd0.push_back(MakeAsciiEntry(0x0131U, "Rivals-Unleashed v1.4.0"));       // Software
+    ifd0.push_back(MakeAsciiEntry(0x0131U, "Rivals-Unleashed v" RU_VERSION_STRING)); // Software
     ifd0.push_back(MakeAsciiEntry(0x0132U, dateTime));                        // DateTime (20 bytes incl. NUL)
     ifd0.push_back(MakeLongEntry(0x8769U, 0U));                               // ExifIFDPointer (patched below)
 

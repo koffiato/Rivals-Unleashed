@@ -15,10 +15,4 @@ void ShutdownVbao() noexcept;
 // Toggles VBAO on/off live without requiring a restart.
 void SetVbaoEnabled(bool enabled) noexcept;
 
-// Returns true when VBAO hooks are installed and ready.
-bool IsVbaoInstalled() noexcept;
-
-// Returns true when VBAO is currently enabled.
-bool IsVbaoEnabled() noexcept;
-
 } // namespace ru::display

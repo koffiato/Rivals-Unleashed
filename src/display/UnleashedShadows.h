@@ -14,10 +14,4 @@ void ShutdownUnleashedShadows() noexcept;
 // Toggles Unleashed PCSS shadows on/off live without requiring a restart.
 void SetUnleashedShadowsEnabled(bool enabled) noexcept;
 
-// Returns true when the Unleashed Shadows hook is installed and ready.
-bool IsUnleashedShadowsInstalled() noexcept;
-
-// Returns true when Unleashed PCSS shadows are currently enabled.
-bool IsUnleashedShadowsEnabled() noexcept;
-
 } // namespace ru::display

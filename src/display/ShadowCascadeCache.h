@@ -15,6 +15,4 @@ void ShutdownShadowCascadeCache() noexcept;
 // Forces immediate refresh of all cached cascades on the next frame (e.g., on settings change).
 void InvalidateShadowCascadeCache() noexcept;
 
-bool IsShadowCascadeCacheInstalled() noexcept;
-
 } // namespace ru::display

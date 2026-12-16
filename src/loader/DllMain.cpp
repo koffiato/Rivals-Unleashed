@@ -68,7 +68,6 @@
 #include <cwchar>
 #include <filesystem>
 #include <iterator>
-#include <string>
 
 namespace ru::loader {
 namespace {

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#include <cstdint>
-
 namespace ru::display {
 
 // Live physical camera parameters published by Photo Mode for the 7-blade Near+Far Diaphragm Bokeh.

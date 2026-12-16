@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#include <cstdint>
-
 namespace ru::fb_patch {
 
 using PreInstantiateBlueprintCallback = void (*)(void* dataBusPtr, const char* rawAssetName);

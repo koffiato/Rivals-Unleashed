@@ -14,6 +14,4 @@ void ShutdownDynamicEnvmapOpt() noexcept;
 // Forces an immediate full 6-face refresh on the next frame (e.g., on resolution change).
 void InvalidateDynamicEnvmapCache() noexcept;
 
-bool IsDynamicEnvmapOptInstalled() noexcept;
-
 } // namespace ru::display

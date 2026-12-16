@@ -264,19 +264,6 @@ inline void MarkCameraDiscontinuity(CinebotInterpState& st) noexcept {
     st.prevTransition = nullptr;
 }
 
-bool TryReadEntityEventIdSeh(const void* entityEvent, uint32_t& outEventId) noexcept {
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(entityEvent);
-    if (!ru::seh::IsPlausibleUserPtr(addr)) {
-        return false;
-    }
-    __try {
-        outEventId = *reinterpret_cast<const uint32_t*>(addr + 0x08ULL);
-        return true;
-    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
-        return false;
-    }
-}
-
 bool ReadCinebotCutInfoSeh(
     const CinebotCameraNative* self,
     const void*& outTailTrans,

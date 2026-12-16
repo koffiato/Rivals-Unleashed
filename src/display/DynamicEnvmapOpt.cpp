@@ -1403,10 +1403,6 @@ void InvalidateDynamicEnvmapCache() noexcept {
     g_forceFlush.store(true, std::memory_order_release);
 }
 
-bool IsDynamicEnvmapOptInstalled() noexcept {
-    return g_installed.load(std::memory_order_acquire);
-}
-
 void InstallDynamicEnvmapOpt() noexcept {
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;

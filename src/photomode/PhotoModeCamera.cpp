@@ -971,15 +971,6 @@ CameraMode PhotoModeCamera::GetMode() const noexcept {
     return m;
 }
 
-void PhotoModeCamera::StepPrimeZoom(int deltaSteps) noexcept {
-    if (deltaSteps == 0) {
-        return;
-    }
-    AcquireSRWLockExclusive(&m_lock);
-    m_primeIndex = fb::clamp(m_primeIndex + deltaSteps, 0, kPrimeCount - 1);
-    ReleaseSRWLockExclusive(&m_lock);
-}
-
 void PhotoModeCamera::SetPrimeIndex(int index) noexcept {
     AcquireSRWLockExclusive(&m_lock);
     m_primeIndex = fb::clamp(index, 0, kPrimeCount - 1);
@@ -1000,13 +991,6 @@ float PhotoModeCamera::GetFocalLengthMm() const noexcept {
     return mm;
 }
 
-float PhotoModeCamera::GetLiveFovDegrees() const noexcept {
-    AcquireSRWLockShared(&m_lock);
-    const float fov = m_liveFovDeg;
-    ReleaseSRWLockShared(&m_lock);
-    return fov;
-}
-
 void PhotoModeCamera::SetRollDegrees(float degrees) noexcept {
     if (!std::isfinite(degrees)) {
         return;
@@ -1016,25 +1000,11 @@ void PhotoModeCamera::SetRollDegrees(float degrees) noexcept {
     ReleaseSRWLockExclusive(&m_lock);
 }
 
-float PhotoModeCamera::GetRollDegrees() const noexcept {
-    AcquireSRWLockShared(&m_lock);
-    const float r = m_rollDeg;
-    ReleaseSRWLockShared(&m_lock);
-    return r;
-}
-
 float PhotoModeCamera::GetTargetRollDegrees() const noexcept {
     AcquireSRWLockShared(&m_lock);
     const float r = m_targetRollDeg;
     ReleaseSRWLockShared(&m_lock);
     return r;
-}
-
-float PhotoModeCamera::GetAutoFocusDistance() const noexcept {
-    AcquireSRWLockShared(&m_lock);
-    const float d = m_liveAutoFocusDist;
-    ReleaseSRWLockShared(&m_lock);
-    return d;
 }
 
 CameraTelemetry PhotoModeCamera::GetTelemetry() const noexcept {

@@ -85,17 +85,13 @@ public:
     void       ToggleMode() noexcept;
     CameraMode GetMode() const noexcept;
 
-    void  StepPrimeZoom(int deltaSteps) noexcept;
     void  SetPrimeIndex(int index) noexcept;
     int   GetPrimeIndex() const noexcept;
     float GetFocalLengthMm() const noexcept;
-    float GetLiveFovDegrees() const noexcept;
 
     void  SetRollDegrees(float degrees) noexcept;
-    float GetRollDegrees() const noexcept;
     float GetTargetRollDegrees() const noexcept;
 
-    float           GetAutoFocusDistance() const noexcept;
     CameraTelemetry GetTelemetry() const noexcept;
 
 private:

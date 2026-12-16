@@ -31,11 +31,8 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
-#include <string_view>
 #include <type_traits>
-#include <vector>
 
 namespace ru::ui::detail {
 

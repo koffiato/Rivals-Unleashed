@@ -12,7 +12,6 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "frostbite/Types.h"
-#include "photomode/PhotoMode.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -23,7 +22,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <mutex>
 #include <type_traits>
 
 namespace ru::display {

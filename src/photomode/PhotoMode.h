@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#include <cstdint>
-
 namespace ru::photomode {
 
 // Per-frame edge-triggered & continuous input snapshot forwarded to Phase 3 Native UI.

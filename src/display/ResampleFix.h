@@ -12,9 +12,6 @@ void InstallResampleFix() noexcept;
 // Detaches the hook, drains active calls, and releases all cached D3D11 resources.
 void ShutdownResampleFix() noexcept;
 
-// Returns true if the ResampleFix inline hook is currently installed.
-bool IsResampleFixInstalled() noexcept;
-
 // Immediately releases the cached 257x4 bilinear LUT texture when ResolutionScale
 // returns to 100% (safe to call from EngineSettings thread).
 void ReleaseResampleCache() noexcept;

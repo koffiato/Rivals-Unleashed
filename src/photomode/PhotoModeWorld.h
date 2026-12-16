@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#include <cstdint>
-
 namespace ru::photomode {
 
 // Tab 4 native Frostbite 3 World & Vehicle Staging controls.
