@@ -287,8 +287,10 @@ void InstallEnlightenHooks() {
                   static_cast<unsigned long long>(kAddrCreateLumaTexHook));
     } else {
         tx.Rollback();
-        ReleaseAtlasBuffer(g_ffAtlasBuf);
-        ReleaseAtlasBuffer(g_zeroAtlasBuf);
+        if (g_initializedTexCount.load(std::memory_order_acquire) == 0u) {
+            ReleaseAtlasBuffer(g_ffAtlasBuf);
+            ReleaseAtlasBuffer(g_zeroAtlasBuf);
+        }
         log::Warn("EnlightenFix: verification or mid-hook install failed; rolled back.");
     }
 }
@@ -307,8 +309,12 @@ void ShutdownEnlightenHooks() {
         g_createLumaTexHook->reset();
         g_createChromaTexHook->reset();
         g_createEnvTexHook->reset();
-        ReleaseAtlasBuffer(g_ffAtlasBuf);
-        ReleaseAtlasBuffer(g_zeroAtlasBuf);
+        // Retain atlas buffers once any hook has supplied a pointer to CreateTexture2D
+        // (CreateTexture2D runs immediately after the mid-hook returns, outside g_activeEnlightenCalls).
+        if (g_initializedTexCount.load(std::memory_order_acquire) == 0u) {
+            ReleaseAtlasBuffer(g_ffAtlasBuf);
+            ReleaseAtlasBuffer(g_zeroAtlasBuf);
+        }
     } else {
         log::Warn("EnlightenFix: shutdown drain timed out; retaining disabled mid-hook stubs and atlas buffers.");
     }
