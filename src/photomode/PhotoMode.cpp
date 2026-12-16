@@ -209,7 +209,7 @@ constexpr float     kNavRepeatFastInterval = 0.0625f; // 16 steps/sec (62.5ms in
 using FnXInputGetState    = DWORD(WINAPI*)(DWORD dwUserIndex, RawXInputState* pState);
 using FnMainIsServerReady = bool(__fastcall*)(void* mainPtr);
 using FnEnterWorldCreate  = void*(__fastcall*)(void* creator, void* initInfo);
-using FnEnterWorldDeinit  = void(__fastcall*)(void* self);
+using FnEnterWorldDeinit  = void(__fastcall*)(void* self, const void* deinitInfo);
 using FnEnterWorldDtor    = void*(__fastcall*)(void* self, uint32_t flags);
 
 // ============================================================================
@@ -2051,11 +2051,11 @@ void* __fastcall Hooked_EnterWorldCreate(void* creator, void* initInfo) {
     return created;
 }
 
-void __fastcall Hooked_EnterWorldDeinit(void* self) {
+void __fastcall Hooked_EnterWorldDeinit(void* self, const void* deinitInfo) {
     ScopedActiveHookCall callGuard;
     UntrackEnterWorldEntity(reinterpret_cast<uintptr_t>(self));
     if (const FnEnterWorldDeinit orig = g_origEnterWorldDeinit.load(std::memory_order_acquire)) {
-        orig(self);
+        orig(self, deinitInfo);
     }
 }
 
