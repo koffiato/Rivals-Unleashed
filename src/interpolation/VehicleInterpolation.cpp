@@ -630,18 +630,25 @@ constexpr uintptr_t kAddrSuspSolveResume          = 0x140CB2BC8ULL;
 constexpr uintptr_t kAddrForceFieldCompute        = 0x1407BA1D0ULL;
 constexpr uintptr_t kAddrForceFieldComputeEnd     = 0x1407BA216ULL;
 
-// 2b. ClientForceFieldEntity::applyToEntity (0x1407BFDB0..0x1407C0B80) vehicle impulse point:
-//     ClientLevel::simUpdate (0x140280440) runs EntityWorld::frameInterpolationUpdate (t ~= 0.0
-//     under VFI) BEFORE EntityWorld::postPhysicsUpdate (Proj::postPhysicsUpdate -> applyToEntity).
-//     applyToEntity reads victimPos from ComponentCollection worldTransform (rewound to CarPos[N-1],
-//     1.5-3.3 m behind Havok's live t=1.0 centerOfMass1 at 200-360 km/h) and passes it as applyPoint
-//     into hkpBoxMotion::applyPointImpulse (0x140E0F980), injecting ~125 kN*m*s of fake yaw torque
-//     on Shockwave and Shock Ram hits (Mario Kart spinouts on AI and Players).
-//     Replace collisionInfo.position (+0x30 / [rbp+0x80]) with the victim rigid body's live Havok
-//     centerOfMass1 (hkpEntity + 0x1C0) so applyPointImpulse receives zero VFI velocity lever arm.
+// 2b. ClientForceFieldEntity::applyToEntity (0x1407BFDB0..0x1407C0B80) vehicle position & impulse point:
+//     Proj::postPhysicsUpdate (prio=10) runs AFTER ClientRaceVehicleEntity (prio=1), where replicated
+//     AI/MP vehicles already have ComponentCollection->worldTransform overwritten to m_interpolatedBodyTransform
+//     (t_sim ~= 0.05..0.25, 1.5-3.3 m behind Havok's live t=1.0 state at highway speed).
+//     Hooking at 0x1407C046C (BEFORE computeForceAndMagnitude at 0x1407C04B3) and writing the victim's
+//     live Havok centerOfMass1 (hkpEntity + 0x1C0) into [rbp+0x160] fixes BOTH P_t - P_f direction/distance
+//     in computeForceAndMagnitude AND collisionInfo.position ([rbp+0x80], copied from [rbp+0x160] at
+//     0x1407C0553) for zero VFI lever-arm torque.
+// 2c. Proj::syncAttachmentTransform (0x14077EBBE..0x14077EC79 @ 0x14077EC39):
+//     AttachToCreator projectiles (Racer Shockwave) copy creator->ComponentCollection->worldTransform.
+//     For replicated AI/MP shooters, that transform is VFI-rewound to t_sim while local victims sit at
+//     t=1.0. Substitute creator's live t=1.0 IRaceVehicle body transform ([raceVehicle+0x1160]) so P_f
+//     and SphereVolume overlaps match 30 FPS vanilla 1:1 while HelicopterInterpolation handles visual VFI.
 constexpr uintptr_t kAddrForceFieldApplyBegin     = 0x1407BFDB0ULL;
 constexpr uintptr_t kAddrForceFieldApplyEnd       = 0x1407C0B80ULL;
-constexpr uintptr_t kAddrForceFieldApplyVehPosSite = 0x1407C055AULL;
+constexpr uintptr_t kAddrForceFieldApplyVehPosSite = 0x1407C046CULL;
+constexpr uintptr_t kAddrProjAttachSyncChunkBegin = 0x14077EBBEULL;
+constexpr uintptr_t kAddrProjAttachSyncChunkEnd   = 0x14077EC79ULL;
+constexpr uintptr_t kAddrProjAttachSyncSite       = 0x14077EC39ULL;
 constexpr uintptr_t kVtableClientRaceVehicleComp  = 0x1415404A0ULL;
 constexpr uintptr_t kVtableDynamicPhysicsEntity   = 0x1414C8930ULL;
 
@@ -666,6 +673,7 @@ static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid>    g_suspSlowMoHook{};
 ru::NoDestruct<SafetyHookInline> g_forceFieldComputeHook{};
 ru::NoDestruct<SafetyHookMid>    g_forceFieldVehPosHook{};
+ru::NoDestruct<SafetyHookMid>    g_projAttachSyncHook{};
 ru::NoDestruct<SafetyHookMid>    g_contactDecayHook{};
 ru::NoDestruct<SafetyHookMid>    g_wheelSpinSlowMoHook{};
 ru::NoDestruct<SafetyHookMid>    g_consumeNosDtHook{};
@@ -722,9 +730,55 @@ void __fastcall hkForceFieldComputeForceAndMag(
     void* outDir,
     float* outMag) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePhysicsFixCalls);
+    void* targetPosArg = arg6;
+    alignas(16) float safeTargetPos[4]{};
+    // Guard UseMajorAxis == true (Cop Shock Ram, ForceFieldEntityData +0x58) against unguarded
+    // 1.0f / sqrt(distSq) division by zero on exact center overlap (distSq == 0 -> +Inf/NaN impulse).
+    if (data && arg5 && arg6) {
+        uint8_t useMajorAxis = 0u;
+        if (ru::seh::SafeReadU8(reinterpret_cast<uintptr_t>(data) + 0x58ULL, useMajorAxis) &&
+            useMajorAxis != 0u) {
+            const uintptr_t fieldTfAddr = reinterpret_cast<uintptr_t>(arg5);
+            const uintptr_t tgtAddr     = reinterpret_cast<uintptr_t>(arg6);
+            float pf[3]{};
+            float pt[4]{};
+            if (ru::seh::SafeReadF32(fieldTfAddr + 0x30ULL, pf[0]) &&
+                ru::seh::SafeReadF32(fieldTfAddr + 0x34ULL, pf[1]) &&
+                ru::seh::SafeReadF32(fieldTfAddr + 0x38ULL, pf[2]) &&
+                ru::seh::SafeReadF32(tgtAddr + 0x00ULL, pt[0]) &&
+                ru::seh::SafeReadF32(tgtAddr + 0x04ULL, pt[1]) &&
+                ru::seh::SafeReadF32(tgtAddr + 0x08ULL, pt[2]) &&
+                ru::seh::SafeReadF32(tgtAddr + 0x0CULL, pt[3])) {
+                const float dx = pt[0] - pf[0];
+                const float dy = pt[1] - pf[1];
+                const float dz = pt[2] - pf[2];
+                const float distSq = dx * dx + dy * dy + dz * dz;
+                if (std::isfinite(distSq) && distSq <= 1e-12f) {
+                    float fwd[3]{ 0.0f, 0.0f, 1.0f };
+                    float fx = 0.0f, fy = 0.0f, fz = 0.0f;
+                    if (ru::seh::SafeReadF32(fieldTfAddr + 0x20ULL, fx) &&
+                        ru::seh::SafeReadF32(fieldTfAddr + 0x24ULL, fy) &&
+                        ru::seh::SafeReadF32(fieldTfAddr + 0x28ULL, fz)) {
+                        const float fwdSq = fx * fx + fy * fy + fz * fz;
+                        if (std::isfinite(fwdSq) && fwdSq > 1e-6f) {
+                            fwd[0] = fx;
+                            fwd[1] = fy;
+                            fwd[2] = fz;
+                        }
+                    }
+                    safeTargetPos[0] = pf[0] + fwd[0] * 1e-3f;
+                    safeTargetPos[1] = pf[1] + fwd[1] * 1e-3f;
+                    safeTargetPos[2] = pf[2] + fwd[2] * 1e-3f;
+                    safeTargetPos[3] = pt[3];
+                    targetPosArg = safeTargetPos;
+                }
+            }
+        }
+    }
+
     if (*g_forceFieldComputeHook) {
         g_forceFieldComputeHook->call<void>(
-            data, entityBus, activeAge, dt, arg4, arg5, arg6, speed, outDir, outMag);
+            data, entityBus, activeAge, dt, arg4, arg5, targetPosArg, speed, outDir, outMag);
     }
     if (!data || !outMag || !std::isfinite(dt) || dt < 0.0f) {
         return;
@@ -748,14 +802,14 @@ void __fastcall hkForceFieldComputeForceAndMag(
     }
 }
 
-bool TryReadVehiclePhysicsCoMSeh(uintptr_t victimEntityAddr, uintptr_t physCompAddr, float outCom[3]) noexcept {
-    uintptr_t vehCompAddr = 0ULL;
+uintptr_t FindVehicleCompAddrSeh(uintptr_t victimEntityAddr, uintptr_t physCompAddr) noexcept {
     uintptr_t vft = 0ULL;
     if (ru::seh::IsPlausibleUserPtr(physCompAddr) &&
         ru::seh::SafeReadPtr(physCompAddr, vft) &&
         vft == kVtableClientRaceVehicleComp) {
-        vehCompAddr = physCompAddr;
-    } else if (ru::seh::IsPlausibleUserPtr(victimEntityAddr)) {
+        return physCompAddr;
+    }
+    if (ru::seh::IsPlausibleUserPtr(victimEntityAddr)) {
         uintptr_t collAddr = 0ULL;
         uint8_t compCount = 0u;
         if (ru::seh::SafeReadPtr(victimEntityAddr + 0x38ULL, collAddr) &&
@@ -769,12 +823,16 @@ bool TryReadVehiclePhysicsCoMSeh(uintptr_t victimEntityAddr, uintptr_t physCompA
                     ru::seh::IsPlausibleUserPtr(compPtr) &&
                     ru::seh::SafeReadPtr(compPtr, compVft) &&
                     compVft == kVtableClientRaceVehicleComp) {
-                    vehCompAddr = compPtr;
-                    break;
+                    return compPtr;
                 }
             }
         }
     }
+    return 0ULL;
+}
+
+bool TryReadVehiclePhysicsCoMSeh(uintptr_t victimEntityAddr, uintptr_t physCompAddr, float outCom[3]) noexcept {
+    const uintptr_t vehCompAddr = FindVehicleCompAddrSeh(victimEntityAddr, physCompAddr);
     if (vehCompAddr == 0ULL) {
         return false;
     }
@@ -812,23 +870,123 @@ bool TryReadVehiclePhysicsCoMSeh(uintptr_t victimEntityAddr, uintptr_t physCompA
     return true;
 }
 
+bool SafeReadLinearTransformSeh(uintptr_t addr, fb::LinearTransform& out) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(addr) || addr > (0x00007FFFFFFEFFFFULL - sizeof(fb::LinearTransform))) {
+        return false;
+    }
+    __try {
+        std::memcpy(&out, reinterpret_cast<const void*>(addr), sizeof(fb::LinearTransform));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool TryReadVehiclePhysicsBodyTransformSeh(
+    uintptr_t entityAddr,
+    uintptr_t physCompAddr,
+    fb::LinearTransform& outBodyTransform,
+    uintptr_t* outVehCompAddr = nullptr) noexcept {
+    const uintptr_t vehCompAddr = FindVehicleCompAddrSeh(entityAddr, physCompAddr);
+    if (vehCompAddr == 0ULL) {
+        return false;
+    }
+    uintptr_t raceVehicle = 0ULL;
+    if (!ru::seh::SafeReadPtr(vehCompAddr + offsetof(ClientRaceVehicleComponentLayout, m_vehiclePhysics), raceVehicle) ||
+        !ru::seh::IsPlausibleUserPtr(raceVehicle)) {
+        return false;
+    }
+    // IRaceVehicle::getBodyTransform (0x140586E20) copies the authoritative t=1.0 64-byte LinearTransform
+    // directly from [raceVehicle + 0x1160..0x119F].
+    fb::LinearTransform bodyT(fb::LinearTransform::Identity);
+    if (!SafeReadLinearTransformSeh(raceVehicle + 0x1160ULL, bodyT)) {
+        return false;
+    }
+    if (!fb::IsFiniteLinearTransform(bodyT)) {
+        return false;
+    }
+    const float rLenSq = bodyT.left.x * bodyT.left.x + bodyT.left.y * bodyT.left.y + bodyT.left.z * bodyT.left.z;
+    const float uLenSq = bodyT.up.x * bodyT.up.x + bodyT.up.y * bodyT.up.y + bodyT.up.z * bodyT.up.z;
+    const float fLenSq = bodyT.forward.x * bodyT.forward.x + bodyT.forward.y * bodyT.forward.y + bodyT.forward.z * bodyT.forward.z;
+    if (rLenSq < 0.25f || rLenSq > 4.0f || uLenSq < 0.25f || uLenSq > 4.0f || fLenSq < 0.25f || fLenSq > 4.0f) {
+        return false;
+    }
+    outBodyTransform = bodyT;
+    if (outVehCompAddr) {
+        *outVehCompAddr = vehCompAddr;
+    }
+    return true;
+}
+
 void OnForceFieldVehicleImpulsePosMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePhysicsFixCalls);
+    const uintptr_t victimPosAddr = ctx.rbp + 0x160ULL;
+    float curPos[3]{};
+    if (!ru::seh::SafeReadF32(victimPosAddr + 0x00ULL, curPos[0]) ||
+        !ru::seh::SafeReadF32(victimPosAddr + 0x04ULL, curPos[1]) ||
+        !ru::seh::SafeReadF32(victimPosAddr + 0x08ULL, curPos[2])) {
+        return;
+    }
     float com1[3]{};
     if (!TryReadVehiclePhysicsCoMSeh(ctx.rsi, ctx.rbx, com1)) {
         return;
     }
-    const float dx = com1[0] - ctx.xmm0.f32[0];
-    const float dy = com1[1] - ctx.xmm0.f32[1];
-    const float dz = com1[2] - ctx.xmm0.f32[2];
+    const float dx = com1[0] - curPos[0];
+    const float dy = com1[1] - curPos[1];
+    const float dz = com1[2] - curPos[2];
     const float distSq = dx * dx + dy * dy + dz * dz;
     if (!std::isfinite(distSq) || distSq > kTeleportDistanceSqThreshold) {
         return;
     }
-    ctx.xmm0.f32[0] = com1[0];
-    ctx.xmm0.f32[1] = com1[1];
-    ctx.xmm0.f32[2] = com1[2];
-    ctx.xmm0.f32[3] = 0.0f;
+    // Overwrite [rbp + 0x160] BEFORE computeForceAndMagnitude (0x1407C04B3) so BOTH P_t - P_f
+    // direction/distance AND collisionInfo.position ([rbp + 0x80], copied from [rbp + 0x160] at
+    // 0x1407C0553) use live Havok centerOfMass1 with zero VFI phase skew or velocity lever arm.
+    (void)ru::seh::WriteFieldSafeNoProtect<float>(victimPosAddr + 0x00ULL, com1[0]);
+    (void)ru::seh::WriteFieldSafeNoProtect<float>(victimPosAddr + 0x04ULL, com1[1]);
+    (void)ru::seh::WriteFieldSafeNoProtect<float>(victimPosAddr + 0x08ULL, com1[2]);
+    (void)ru::seh::WriteFieldSafeNoProtect<float>(victimPosAddr + 0x0CULL, 0.0f);
+}
+
+void OnProjAttachSyncTransformMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePhysicsFixCalls);
+    // At 0x14077EC39 in Proj::syncAttachmentTransform (AttachToCreator == true):
+    //   rbx = self (ClientVehicleWeaponProjectileEntity*)
+    //   rdx = &creator->ComponentCollection->worldTransform
+    // Resolve creator ClientRaceVehicleEntity via [rbx + 0x7F0] WeakToken -> (realptr - 8) -> [+0xA18].
+    uintptr_t weakTok = 0ULL;
+    uintptr_t realPtr = 0ULL;
+    uintptr_t creatorVeh = 0ULL;
+    if (!ru::seh::SafeReadPtr(ctx.rbx + 0x7F0ULL, weakTok) ||
+        !ru::seh::IsPlausibleUserPtr(weakTok) ||
+        !ru::seh::SafeReadPtr(weakTok, realPtr) ||
+        !ru::seh::IsPlausibleUserPtr(realPtr) ||
+        !ru::seh::SafeReadPtr((realPtr - 8ULL) + 0xA18ULL, creatorVeh) ||
+        !ru::seh::IsPlausibleUserPtr(creatorVeh)) {
+        return;
+    }
+    thread_local alignas(16) fb::LinearTransform s_liveAttachBodyT(fb::LinearTransform::Identity);
+    fb::LinearTransform liveBodyT(fb::LinearTransform::Identity);
+    if (!TryReadVehiclePhysicsBodyTransformSeh(creatorVeh, 0ULL, liveBodyT)) {
+        return;
+    }
+    float curPos[3]{};
+    uint32_t curTagW = 0u;
+    if (!ru::seh::SafeReadF32(ctx.rdx + 0x30ULL, curPos[0]) ||
+        !ru::seh::SafeReadF32(ctx.rdx + 0x34ULL, curPos[1]) ||
+        !ru::seh::SafeReadF32(ctx.rdx + 0x38ULL, curPos[2]) ||
+        !ru::seh::SafeReadU32(ctx.rdx + 0x3CULL, curTagW)) {
+        return;
+    }
+    const float dx = liveBodyT.trans.x - curPos[0];
+    const float dy = liveBodyT.trans.y - curPos[1];
+    const float dz = liveBodyT.trans.z - curPos[2];
+    const float distSq = dx * dx + dy * dy + dz * dz;
+    if (!std::isfinite(distSq) || distSq > kTeleportDistanceSqThreshold) {
+        return;
+    }
+    s_liveAttachBodyT = liveBodyT;
+    s_liveAttachBodyT.trans.simdValue.m128_u32[3] = curTagW;
+    ctx.rdx = reinterpret_cast<uintptr_t>(&s_liveAttachBodyT);
 }
 
 void OnContactDecayMid(SafetyHookContext& ctx) {
@@ -932,10 +1090,15 @@ void InstallSlowMoPhysicsFixes() {
         0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48,
         0x89, 0x68, 0x10, 0x48, 0x89, 0x70, 0x18, 0x57,
     };
-    static constexpr uint8_t kSigForceFieldVehPos[15] = {
-        0x66, 0x0F, 0x7F, 0x85, 0x80, 0x00, 0x00, 0x00, // movdqa [rbp+0x80], xmm0
-        0x0F, 0x28, 0x75, 0xB0,                         // movaps xmm6, [rbp-0x50]
-        0x0F, 0x5C, 0xCE,                               // subps xmm1, xmm6
+    static constexpr uint8_t kSigForceFieldVehPos[16] = {
+        0x48, 0x8D, 0x44, 0x24, 0x58,                   // lea rax, [rsp+0x58]
+        0x48, 0x89, 0x44, 0x24, 0x48,                   // mov [rsp+0x48], rax
+        0x48, 0x8D, 0x45, 0xB0,                         // lea rax, [rbp-0x50]
+        0x48, 0x89,                                     // mov [rsp+0x40], rax (prefix)
+    };
+    static constexpr uint8_t kSigProjAttachSync[12] = {
+        0x41, 0xFF, 0x91, 0xC0, 0x00, 0x00, 0x00,       // call qword ptr [r9+0xC0]
+        0xE9, 0x95, 0x01, 0x00, 0x00,                   // jmp 0x14077EDDA
     };
     static constexpr uint8_t kSigContactDecay[16] = {
         0xF3, 0x0F, 0x59, 0x1D, 0x0C, 0xEA, 0xE5, 0x00, // mulss xmm3, [0x1413d1474] (0.9f)
@@ -992,6 +1155,17 @@ void InstallSlowMoPhysicsFixes() {
         }
     }
 
+    bool projAttachSyncOk = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrProjAttachSyncSite, kAddrProjAttachSyncChunkBegin, kAddrProjAttachSyncChunkEnd, "Proj::syncAttachmentTransform", true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
+        if (tx.AddMidVerified(g_projAttachSyncHook, kAddrProjAttachSyncSite, kSigProjAttachSync, sizeof(kSigProjAttachSync), &OnProjAttachSyncTransformMid, "Proj::syncAttachmentTransform")) {
+            tx.Commit();
+            projAttachSyncOk = true;
+        }
+    }
+
     bool contactDecayOk = false;
     if (ru::hooks::VerifyFunctionPdataContaining(
             kAddrContactDecaySite, kAddrContactDecayStart, kAddrContactDecayEnd, "RaceVehicleContactListener::decayPostStep", true)) {
@@ -1045,13 +1219,13 @@ void InstallSlowMoPhysicsFixes() {
         }
     }
 
-    if (!suspOk && !forceFieldOk && !forceFieldVehPosOk && !contactDecayOk && !wheelSpinOk && !consumeNosOk && simpleUpdatersOk == 0u) {
+    if (!suspOk && !forceFieldOk && !forceFieldVehPosOk && !projAttachSyncOk && !contactDecayOk && !wheelSpinOk && !consumeNosOk && simpleUpdatersOk == 0u) {
         g_physicsFixesInstalled.store(false, std::memory_order_release);
     }
 
     ru::log::Info(
-        "VehicleInterpolation: slow-mo physics fixes installed (suspGain=%d, forceField=%d, forceFieldCoM=%d, contactDecay=%d, wheelSpin=%d, nosDt=%d, simpleUpdaters=%u/%zu).",
-        suspOk ? 1 : 0, forceFieldOk ? 1 : 0, forceFieldVehPosOk ? 1 : 0, contactDecayOk ? 1 : 0, wheelSpinOk ? 1 : 0, consumeNosOk ? 1 : 0,
+        "VehicleInterpolation: slow-mo physics fixes installed (suspGain=%d, forceField=%d, forceFieldCoM=%d, projAttach=%d, contactDecay=%d, wheelSpin=%d, nosDt=%d, simpleUpdaters=%u/%zu).",
+        suspOk ? 1 : 0, forceFieldOk ? 1 : 0, forceFieldVehPosOk ? 1 : 0, projAttachSyncOk ? 1 : 0, contactDecayOk ? 1 : 0, wheelSpinOk ? 1 : 0, consumeNosOk ? 1 : 0,
         simpleUpdatersOk, kSimpleUpdaterSlowMoCount);
 }
 
@@ -1067,6 +1241,9 @@ void ShutdownSlowMoPhysicsFixes() noexcept {
     }
     if (*g_forceFieldVehPosHook) {
         (void)g_forceFieldVehPosHook->disable();
+    }
+    if (*g_projAttachSyncHook) {
+        (void)g_projAttachSyncHook->disable();
     }
     if (*g_contactDecayHook) {
         (void)g_contactDecayHook->disable();
@@ -1091,6 +1268,9 @@ void ShutdownSlowMoPhysicsFixes() noexcept {
         }
         if (*g_forceFieldVehPosHook) {
             g_forceFieldVehPosHook->reset();
+        }
+        if (*g_projAttachSyncHook) {
+            g_projAttachSyncHook->reset();
         }
         if (*g_contactDecayHook) {
             g_contactDecayHook->reset();

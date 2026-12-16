@@ -1173,13 +1173,13 @@ void __fastcall hkProjPostPhysicsUpdate(void* self, const fb::EntityUpdateInfo& 
         // [proj+0x80c]==0) in lockstep with the chassis tick history.
         CommitStagedHeliSamples(self, st, snapNow, newSimTick);
 
-        // Client::update (0x140281470 @ 0x140281AE3) skips ClientLevel::vfiUpdate on frames where
-        // simTicks != 0 because ClientLevel::simUpdate ran frameInterpolationUpdate BEFORE postPhysics.
-        // Apply eager post-physics visual interpolation ONLY for helicopter-linked projectiles
-        // (st.linkedHeli != nullptr) so non-helicopter weapon projectiles (EMP, Shockwave, Spike Strip,
-        // Stun Mine, Roadblock, ESF) keep their authoritative [proj+0x38] transform intact for
-        // same-tick PostPhysics/PostFrame consumers like ClientForceFieldEntity::applyToEntity.
-        if (st.linkedHeli != nullptr && IsVisualFrameInterpolationEnabled() &&
+        // Client::update (0x140281470 @ 0x140281AE3) skips ClientLevel::vfiUpdate (Pass 3) on frames
+        // where simTicks != 0. Apply eager post-physics visual interpolation for ALL projectiles
+        // (helicopters, Shockwave, Shock Ram, etc.) AFTER g_origProjPostPhysics has finished its
+        // authoritative syncAttachmentTransform, Affectors (ForceField), and SphereVolume overlap
+        // passes, preventing 30 Hz forward-back sawtooth oscillation on sim-tick vs VFI frames while
+        // staying 1:1 identical to vanilla at 30 FPS (interpolationFactor == 1.0 -> currPos).
+        if (IsVisualFrameInterpolationEnabled() &&
             !ru::engine::IsSimulationPaused() && st.initialized) {
             st.visualApplied     = true;
             applyEagerHeliInterp = true;
