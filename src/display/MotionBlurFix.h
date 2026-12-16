@@ -3,16 +3,17 @@
 
 namespace ru::display {
 
-// Installs the high-FPS scene motion blur fix in WorldRenderer::drawView (0x1406E0F5C):
-// - Frostbite computes shutter-time compensation (MotionBlurFixedShutterTime / realDeltaTime)
-//   only in the gather pass (0x1406E16B7 -> PostProcessSystem::drawMotionBlur -> cb0[6].x),
-//   where 0/16 non-debug Dx11/MotionBlur pixel shaders read cb0[6].x.
-// - CalcVelocityFromZBufferFastStable_ps (87c3fec48a56d22d) does scale 1-frame NDC displacement
-//   by cb0[6].x before R8G8_UNORM normalization, but WorldRenderer::drawView (0x1406E0F4F) passes
-//   raw MotionBlurScale * vem.MotionBlurScale without any delta-time compensation, shrinking
-//   scene motion blur as 30 / FPS and losing 8-bit velocity precision.
-// - Mid-hooking 0x1406E0F5C scales cb0[6].x by (targetShutter / realDeltaTime) before velocity
-//   buffer quantization, restoring exact 1:1 vanilla 30 FPS blur length at any framerate.
+// Installs the scene motion blur fixes across WorldRenderer::draw (0x1406D60A0) and
+// WorldRenderer::drawView (0x1406E0F5C):
+// - Pre-buildDrawPasses static-frame gate (0x1406D60A0): clears view+0x3279F (motionBlurEnabled)
+//   before WorldRenderer::buildDrawPasses (0x1406ED890) when camera transform and un-jittered
+//   projection match prevRenderView with no radial or wheel blur, keeping buildDrawPasses's baked
+//   worldMainTransparent (+0x50) and worldFgTransparent (+0xF0) render targets aligned on HDR 0.
+// - High-FPS 30 Hz shutter compensation (0x1406E0F5C): Frostbite computes shutter-time compensation
+//   (MotionBlurFixedShutterTime / realDeltaTime) only in the gather pass (0x1406E16B7 -> cb0[6].x),
+//   where 0/16 non-debug Dx11/MotionBlur pixel shaders read cb0[6].x. CalcVelocityFromZBufferFastStable_ps
+//   does scale 1-frame NDC displacement by cb0[6].x before R8G8_UNORM normalization, so mid-hooking
+//   0x1406E0F5C scales cb0[6].x by (targetShutter / realDeltaTime) to restore 1:1 30 FPS blur length.
 void InstallMotionBlurFix();
 
 // Unhooks cleanly on DLL unload (never invoked during process exit).
