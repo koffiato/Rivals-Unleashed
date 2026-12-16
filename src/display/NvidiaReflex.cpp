@@ -431,7 +431,8 @@ void WINAPI PclStatsProviderCallback(
     }
 }
 
-DWORD WINAPI PclStatsPingThreadProc(LPVOID /*param*/) noexcept {
+DWORD WINAPI PclStatsPingThreadProc(LPVOID param) noexcept {
+    const HANDLE quitEvent             = static_cast<HANDLE>(param);
     constexpr DWORD kMinPingIntervalMs = 100u;
     constexpr DWORD kPingRangeMs       = 200u; // 100..299 ms randomized interval matching NVIDIA pclstats.h
     uint32_t rngState                  = static_cast<uint32_t>(GetTickCount64() ^ GetCurrentThreadId());
@@ -445,7 +446,6 @@ DWORD WINAPI PclStatsPingThreadProc(LPVOID /*param*/) noexcept {
         rngState ^= rngState << 5;
         const DWORD waitMs = kMinPingIntervalMs + (rngState % kPingRangeMs);
 
-        HANDLE quitEvent = g_pclQuitEvent;
         if (!quitEvent || WaitForSingleObject(quitEvent, waitMs) != WAIT_TIMEOUT) {
             break;
         }
@@ -495,7 +495,7 @@ void StartPclStatsOnce() noexcept {
             g_pclProviderRegistered = true;
             TraceLoggingWrite(g_pclStatsProvider, "PCLStatsInit");
             if (!g_pclPingThread && msg != 0u) {
-                g_pclPingThread = CreateThread(nullptr, 0, &PclStatsPingThreadProc, nullptr, 0, nullptr);
+                g_pclPingThread = CreateThread(nullptr, 0, &PclStatsPingThreadProc, g_pclQuitEvent, 0, nullptr);
             }
         }
     }
@@ -522,16 +522,21 @@ void ShutdownPclStats(bool inDllMain) noexcept {
     if (inDllMain) {
         return;
     }
+    bool threadExited = true;
     if (threadHandle) {
-        (void)WaitForSingleObject(threadHandle, 1000u);
+        threadExited = (WaitForSingleObject(threadHandle, 1000u) == WAIT_OBJECT_0);
         CloseHandle(threadHandle);
     }
-    if (wasReg) {
-        TraceLoggingWrite(g_pclStatsProvider, "PCLStatsShutdown");
-        TraceLoggingUnregister(g_pclStatsProvider);
-    }
-    if (quitEvent) {
-        CloseHandle(quitEvent);
+    if (threadExited) {
+        if (wasReg) {
+            TraceLoggingWrite(g_pclStatsProvider, "PCLStatsShutdown");
+            TraceLoggingUnregister(g_pclStatsProvider);
+        }
+        if (quitEvent) {
+            CloseHandle(quitEvent);
+        }
+    } else {
+        log::Warn("NvidiaReflex: PCL stats ping thread did not exit in time; retaining ETW provider and quit event.");
     }
 }
 
