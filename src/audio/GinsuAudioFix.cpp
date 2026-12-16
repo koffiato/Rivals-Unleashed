@@ -2531,16 +2531,16 @@ void ShutdownGinsuAudioFixes() {
         g_origVehAudioEntityDtor.store(nullptr, std::memory_order_release);
         g_origVehAudioUpdaterUpdate.store(nullptr, std::memory_order_release);
         g_origVehAudioUpdaterDtor.store(nullptr, std::memory_order_release);
-    } else {
-        log::Warn("GinsuAudioFix: shutdown drain timed out; retaining disabled hooks.");
-    }
 
-    mem::PatchBytes(kAddrGinsuSlewStoreReg, kExpectedModRmXmm3, sizeof(kExpectedModRmXmm3));
-    mem::PatchBytes(kAddrGinsuFreqJump, kExpectedFreqJump, sizeof(kExpectedFreqJump));
-    mem::PatchBytes(kAddrGinsuFreqCopy, kExpectedFreqCopy, sizeof(kExpectedFreqCopy));
-    mem::PatchBytes(kAddrGinsuFreqStepAdd, kExpectedFreqStepAdd, sizeof(kExpectedFreqStepAdd));
-    mem::PatchBytes(kAddrGinsuFreqAddNop, kExpectedFreqAddNop, sizeof(kExpectedFreqAddNop));
-    mem::PatchBytes(kAddrGinsuSlewMul, kExpectedSlewMul, sizeof(kExpectedSlewMul));
+        mem::PatchBytes(kAddrGinsuSlewStoreReg, kExpectedModRmXmm3, sizeof(kExpectedModRmXmm3));
+        mem::PatchBytes(kAddrGinsuFreqJump, kExpectedFreqJump, sizeof(kExpectedFreqJump));
+        mem::PatchBytes(kAddrGinsuFreqCopy, kExpectedFreqCopy, sizeof(kExpectedFreqCopy));
+        mem::PatchBytes(kAddrGinsuFreqStepAdd, kExpectedFreqStepAdd, sizeof(kExpectedFreqStepAdd));
+        mem::PatchBytes(kAddrGinsuFreqAddNop, kExpectedFreqAddNop, sizeof(kExpectedFreqAddNop));
+        mem::PatchBytes(kAddrGinsuSlewMul, kExpectedSlewMul, sizeof(kExpectedSlewMul));
+    } else {
+        log::Warn("GinsuAudioFix: shutdown drain timed out; retaining disabled hooks and GinsuPlayer byte patches.");
+    }
 
     g_wheelAudioStates->Clear();
     AcquireSRWLockExclusive(&g_samplerPosLock);
