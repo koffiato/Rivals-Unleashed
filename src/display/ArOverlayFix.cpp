@@ -592,8 +592,8 @@ void ResampleArDepthBuffer(
     ID3D11ShaderResourceView* prevPsSrvs[16]{};
     d3dCtx->PSGetShaderResources(0, 16, prevPsSrvs);
 
-    ID3D11Buffer* prevPsCb0 = nullptr;
-    d3dCtx->PSGetConstantBuffers(0, 1, &prevPsCb0);
+    SavedConstantBuffers<1> prevPsCb0{};
+    prevPsCb0.SavePS(d3dCtx, 0u);
 
     // Clear all 16 PS SRV slots BEFORE binding outDsv to eliminate any DSV/SRV simultaneous-bind hazard
     // across slots t0..t15, then bind srcSrv to t0 for the depth resample draw.
@@ -626,7 +626,7 @@ void ResampleArDepthBuffer(
 
     // Unbind srcSrv from t0 FIRST before restoring OM render targets / DSV, then restore all state bit-for-bit.
     d3dCtx->PSSetShaderResources(0, 16, nullSrvs);
-    d3dCtx->PSSetConstantBuffers(0, 1, &prevPsCb0);
+    prevPsCb0.RestorePS(d3dCtx, 0u);
     d3dCtx->VSSetShader(prevVs, nullptr, 0);
     d3dCtx->PSSetShader(prevPs, nullptr, 0);
     d3dCtx->GSSetShader(prevGs, nullptr, 0);
@@ -646,7 +646,7 @@ void ResampleArDepthBuffer(
             prevPsSrvs[i] = nullptr;
         }
     }
-    if (prevPsCb0) prevPsCb0->Release();
+    prevPsCb0.Release();
     if (prevVs) prevVs->Release();
     if (prevPs) prevPs->Release();
     if (prevGs) prevGs->Release();

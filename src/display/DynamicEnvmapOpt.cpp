@@ -279,7 +279,7 @@ struct ScopedD3D11State {
     ID3D11GeometryShader*     gs          = nullptr;
     ID3D11HullShader*         hs          = nullptr;
     ID3D11DomainShader*       ds          = nullptr;
-    ID3D11Buffer*             psCb0       = nullptr;
+    SavedConstantBuffers<1>   psCb0{};
     ID3D11ShaderResourceView* psSrvs[2]{};
     ID3D11SamplerState*       psSamps[2]{};
 
@@ -298,7 +298,7 @@ struct ScopedD3D11State {
         ctx->GSGetShader(&gs, nullptr, nullptr);
         ctx->HSGetShader(&hs, nullptr, nullptr);
         ctx->DSGetShader(&ds, nullptr, nullptr);
-        ctx->PSGetConstantBuffers(0u, 1u, &psCb0);
+        psCb0.SavePS(ctx, 0u);
         ctx->PSGetShaderResources(0u, 2u, psSrvs);
         ctx->PSGetSamplers(0u, 2u, psSamps);
     }
@@ -320,7 +320,7 @@ struct ScopedD3D11State {
         ctx->GSSetShader(gs, nullptr, 0u);
         ctx->HSSetShader(hs, nullptr, 0u);
         ctx->DSSetShader(ds, nullptr, 0u);
-        ctx->PSSetConstantBuffers(0u, 1u, &psCb0);
+        psCb0.RestorePS(ctx, 0u);
         ctx->PSSetShaderResources(0u, 2u, psSrvs);
         ctx->PSSetSamplers(0u, 2u, psSamps);
 
@@ -335,7 +335,7 @@ struct ScopedD3D11State {
         SafeRelease(gs);
         SafeRelease(hs);
         SafeRelease(ds);
-        SafeRelease(psCb0);
+        psCb0.Release();
         for (auto& s : psSrvs)  SafeRelease(s);
         for (auto& s : psSamps) SafeRelease(s);
     }

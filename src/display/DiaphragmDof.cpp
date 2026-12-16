@@ -1488,7 +1488,7 @@ struct ScopedD3D11State {
 
     ID3D11ShaderResourceView* psSrvs[16]{};
     ID3D11SamplerState*       psSamplers[2]{};
-    ID3D11Buffer*             psCbs[2]{};
+    SavedConstantBuffers<2>   psCbs{};
 
     explicit ScopedD3D11State(ID3D11DeviceContext* c) noexcept : ctx(c) {
         if (!ctx) return;
@@ -1516,7 +1516,7 @@ struct ScopedD3D11State {
         }
         ctx->PSGetShaderResources(0, 16, psSrvs);
         ctx->PSGetSamplers(0, 2, psSamplers);
-        ctx->PSGetConstantBuffers(0, 2, psCbs);
+        psCbs.SavePS(ctx, 0u);
     }
 
     ~ScopedD3D11State() noexcept {
@@ -1544,7 +1544,7 @@ struct ScopedD3D11State {
         }
         ctx->PSSetShaderResources(0, 16, psSrvs);
         ctx->PSSetSamplers(0, 2, psSamplers);
-        ctx->PSSetConstantBuffers(0, 2, psCbs);
+        psCbs.RestorePS(ctx, 0u);
         ctx->RSSetViewports(numViewports, viewports);
         ctx->RSSetScissorRects(numScissors, scissors);
         ctx->RSSetState(rasterizer);
@@ -1564,7 +1564,7 @@ struct ScopedD3D11State {
         for (auto*& p : uavs)       { if (p) { p->Release(); p = nullptr; } }
         for (auto*& p : psSrvs)     { if (p) { p->Release(); p = nullptr; } }
         for (auto*& p : psSamplers) { if (p) { p->Release(); p = nullptr; } }
-        for (auto*& p : psCbs)      { if (p) { p->Release(); p = nullptr; } }
+        psCbs.Release();
         if (rasterizer)             { rasterizer->Release(); rasterizer = nullptr; }
         if (depthStencil)           { depthStencil->Release(); depthStencil = nullptr; }
         if (blend)                  { blend->Release(); blend = nullptr; }

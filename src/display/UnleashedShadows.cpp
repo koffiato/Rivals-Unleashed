@@ -1546,8 +1546,8 @@ bool ExecuteSinglePassPcssDrawSeh(
     bool& outDrawSubmitted) noexcept {
     outDrawSubmitted = false;
 
-    ID3D11Buffer*       prevCb4    = nullptr;
-    ID3D11SamplerState* prevS2     = nullptr;
+    SavedConstantBuffers<1> prevCb4{};
+    ID3D11SamplerState*     prevS2     = nullptr;
     bool                swappedCb4 = false;
     bool                swappedS2  = false;
     bool                swappedPs  = false;
@@ -1569,7 +1569,7 @@ bool ExecuteSinglePassPcssDrawSeh(
             std::memcpy(mapped.pData, &cb, sizeof(cb));
             sc.d3dCtx->Unmap(cbParams, 0);
 
-            sc.d3dCtx->PSGetConstantBuffers(4, 1, &prevCb4);
+            prevCb4.SavePS(sc.d3dCtx, 4u);
             sc.d3dCtx->PSSetConstantBuffers(4, 1, &cbParams);
             swappedCb4 = true;
 
@@ -1585,7 +1585,7 @@ bool ExecuteSinglePassPcssDrawSeh(
             outDrawSubmitted = true;
             sc.fnDrawImmediate(sc.renderCtx, sc.drawParams);
 
-            sc.d3dCtx->PSSetConstantBuffers(4, 1, &prevCb4);
+            prevCb4.RestorePS(sc.d3dCtx, 4u);
             swappedCb4 = false;
             sc.d3dCtx->PSSetSamplers(2, 1, &prevS2);
             swappedS2 = false;
@@ -1602,7 +1602,7 @@ bool ExecuteSinglePassPcssDrawSeh(
 
     if (swappedCb4) {
         __try {
-            sc.d3dCtx->PSSetConstantBuffers(4, 1, &prevCb4);
+            prevCb4.RestorePS(sc.d3dCtx, 4u);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
@@ -1620,7 +1620,7 @@ bool ExecuteSinglePassPcssDrawSeh(
         }
     }
     SafeRelease(prevS2);
-    SafeRelease(prevCb4);
+    prevCb4.Release();
     return ok;
 }
 
@@ -1635,17 +1635,13 @@ bool ExecuteC0TieredDrawSeh(
     ID3D11ShaderResourceView*  psSrvs[3]{};
     ID3D11SamplerState*        psSamps[2]{};
     ID3D11ComputeShader*       prevCs          = nullptr;
-    ID3D11Buffer*              prevCsCb0       = nullptr;
-    UINT                       prevCsCb0First  = 0u;
-    UINT                       prevCsCb0Num    = 0u;
-    ID3D11Buffer*              prevCsCb4       = nullptr;
-    UINT                       prevCsCb4First  = 0u;
-    UINT                       prevCsCb4Num    = 0u;
+    SavedConstantBuffers<1>    prevCsCb0{};
+    SavedConstantBuffers<1>    prevCsCb4{};
     ID3D11SamplerState*        prevCsSamps[3]{};
     ID3D11ShaderResourceView*  prevCsSrvs[6]{};
     ID3D11UnorderedAccessView* prevCsUavs[2]{};
     ID3D11ShaderResourceView*  prevPsSrvs35[3]{};
-    ID3D11Buffer*              prevCb4         = nullptr;
+    SavedConstantBuffers<1>    prevCb4{};
     ID3D11SamplerState*        prevS2          = nullptr;
     bool                       swappedCs       = false;
     bool                       swappedPsSrvs35 = false;
@@ -1692,8 +1688,8 @@ bool ExecuteC0TieredDrawSeh(
                     // Save raw D3D11 CS stage bindings around Passes 1-4 so Dx11RenderContext's CS
                     // shadow caches (SRVs/samplers/CBs/UAVs/CS) never drift after our compute work.
                     sc.d3dCtx->CSGetShader(&prevCs, nullptr, nullptr);
-                    d3dCtx1->CSGetConstantBuffers1(0u, 1u, &prevCsCb0, &prevCsCb0First, &prevCsCb0Num);
-                    d3dCtx1->CSGetConstantBuffers1(4u, 1u, &prevCsCb4, &prevCsCb4First, &prevCsCb4Num);
+                    prevCsCb0.SaveCS(sc.d3dCtx, 0u, d3dCtx1);
+                    prevCsCb4.SaveCS(sc.d3dCtx, 4u, d3dCtx1);
                     sc.d3dCtx->CSGetSamplers(0u, 3u, prevCsSamps);
                     sc.d3dCtx->CSGetShaderResources(0u, 6u, prevCsSrvs);
                     sc.d3dCtx->CSGetUnorderedAccessViews(0u, 2u, prevCsUavs);
@@ -1748,18 +1744,8 @@ bool ExecuteC0TieredDrawSeh(
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 2u, nullUavs2, nullptr);
                     sc.d3dCtx->CSSetShaderResources(0u, 6u, prevCsSrvs);
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 2u, prevCsUavs, kKeepUavCount);
-                    if (prevCsCb0 != nullptr && prevCsCb0Num > 0u &&
-                        (prevCsCb0First != 0u || prevCsCb0Num < 4096u)) {
-                        d3dCtx1->CSSetConstantBuffers1(0u, 1u, &prevCsCb0, &prevCsCb0First, &prevCsCb0Num);
-                    } else {
-                        sc.d3dCtx->CSSetConstantBuffers(0u, 1u, &prevCsCb0);
-                    }
-                    if (prevCsCb4 != nullptr && prevCsCb4Num > 0u &&
-                        (prevCsCb4First != 0u || prevCsCb4Num < 4096u)) {
-                        d3dCtx1->CSSetConstantBuffers1(4u, 1u, &prevCsCb4, &prevCsCb4First, &prevCsCb4Num);
-                    } else {
-                        sc.d3dCtx->CSSetConstantBuffers(4u, 1u, &prevCsCb4);
-                    }
+                    prevCsCb0.RestoreCS(sc.d3dCtx, 0u, d3dCtx1);
+                    prevCsCb4.RestoreCS(sc.d3dCtx, 4u, d3dCtx1);
                     sc.d3dCtx->CSSetSamplers(0u, 3u, prevCsSamps);
                     sc.d3dCtx->CSSetShader(prevCs, nullptr, 0u);
                     *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedCS) = nullptr;
@@ -1771,7 +1757,7 @@ bool ExecuteC0TieredDrawSeh(
                     sc.d3dCtx->PSSetShaderResources(3u, 3u, c0Srvs);
                     swappedPsSrvs35 = true;
 
-                    sc.d3dCtx->PSGetConstantBuffers(4u, 1u, &prevCb4);
+                    prevCb4.SavePS(sc.d3dCtx, 4u, d3dCtx1);
                     sc.d3dCtx->PSSetConstantBuffers(4u, 1u, &snap.cbParams);
                     swappedCb4 = true;
 
@@ -1787,7 +1773,7 @@ bool ExecuteC0TieredDrawSeh(
 
                     sc.d3dCtx->PSSetShaderResources(3u, 3u, prevPsSrvs35);
                     swappedPsSrvs35 = false;
-                    sc.d3dCtx->PSSetConstantBuffers(4u, 1u, &prevCb4);
+                    prevCb4.RestorePS(sc.d3dCtx, 4u, d3dCtx1);
                     swappedCb4 = false;
                     sc.d3dCtx->PSSetSamplers(2u, 1u, &prevS2);
                     swappedS2 = false;
@@ -1811,18 +1797,8 @@ bool ExecuteC0TieredDrawSeh(
             sc.d3dCtx->CSSetUnorderedAccessViews(0u, 2u, nullUavs2, nullptr);
             sc.d3dCtx->CSSetShaderResources(0u, 6u, prevCsSrvs);
             sc.d3dCtx->CSSetUnorderedAccessViews(0u, 2u, prevCsUavs, kKeepUavCount);
-            if (d3dCtx1 != nullptr && prevCsCb0 != nullptr && prevCsCb0Num > 0u &&
-                (prevCsCb0First != 0u || prevCsCb0Num < 4096u)) {
-                d3dCtx1->CSSetConstantBuffers1(0u, 1u, &prevCsCb0, &prevCsCb0First, &prevCsCb0Num);
-            } else {
-                sc.d3dCtx->CSSetConstantBuffers(0u, 1u, &prevCsCb0);
-            }
-            if (d3dCtx1 != nullptr && prevCsCb4 != nullptr && prevCsCb4Num > 0u &&
-                (prevCsCb4First != 0u || prevCsCb4Num < 4096u)) {
-                d3dCtx1->CSSetConstantBuffers1(4u, 1u, &prevCsCb4, &prevCsCb4First, &prevCsCb4Num);
-            } else {
-                sc.d3dCtx->CSSetConstantBuffers(4u, 1u, &prevCsCb4);
-            }
+            prevCsCb0.RestoreCS(sc.d3dCtx, 0u, d3dCtx1);
+            prevCsCb4.RestoreCS(sc.d3dCtx, 4u, d3dCtx1);
             sc.d3dCtx->CSSetSamplers(0u, 3u, prevCsSamps);
             sc.d3dCtx->CSSetShader(prevCs, nullptr, 0u);
             *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedCS) = nullptr;
@@ -1837,7 +1813,7 @@ bool ExecuteC0TieredDrawSeh(
     }
     if (swappedCb4) {
         __try {
-            sc.d3dCtx->PSSetConstantBuffers(4u, 1u, &prevCb4);
+            prevCb4.RestorePS(sc.d3dCtx, 4u, d3dCtx1);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
@@ -1864,8 +1840,8 @@ bool ExecuteC0TieredDrawSeh(
     for (int i = 0; i < 3; ++i) {
         SafeRelease(prevCsSamps[i]);
     }
-    SafeRelease(prevCsCb4);
-    SafeRelease(prevCsCb0);
+    prevCsCb4.Release();
+    prevCsCb0.Release();
     SafeRelease(prevCs);
     for (int i = 0; i < 3; ++i) {
         SafeRelease(prevPsSrvs35[i]);
@@ -1875,7 +1851,7 @@ bool ExecuteC0TieredDrawSeh(
         SafeRelease(psSamps[i]);
     }
     SafeRelease(prevS2);
-    SafeRelease(prevCb4);
+    prevCb4.Release();
     SafeRelease(psCb0);
     SafeRelease(d3dCtx1);
     return ok;

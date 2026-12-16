@@ -825,7 +825,7 @@ void CommitFusedLutCache(
 struct ScopedD3D11ComputeState {
     ID3D11DeviceContext*       ctx  = nullptr;
     ID3D11ComputeShader*       cs   = nullptr;
-    ID3D11Buffer*              cb1  = nullptr;
+    SavedConstantBuffers<1>    cb1{};
     ID3D11ShaderResourceView*  srv2 = nullptr;
     ID3D11SamplerState*        smp1 = nullptr;
     ID3D11UnorderedAccessView* uav0 = nullptr;
@@ -835,7 +835,7 @@ struct ScopedD3D11ComputeState {
             return;
         }
         ctx->CSGetShader(&cs, nullptr, nullptr);
-        ctx->CSGetConstantBuffers(1, 1, &cb1);
+        cb1.SaveCS(ctx, 1u);
         ctx->CSGetShaderResources(2, 1, &srv2);
         ctx->CSGetSamplers(1, 1, &smp1);
         ctx->CSGetUnorderedAccessViews(0, 1, &uav0);
@@ -852,7 +852,7 @@ struct ScopedD3D11ComputeState {
         ctx->CSSetShaderResources(2, 1, &nullSrv);
 
         ctx->CSSetShader(cs, nullptr, 0);
-        ctx->CSSetConstantBuffers(1, 1, &cb1);
+        cb1.RestoreCS(ctx, 1u);
         ctx->CSSetShaderResources(2, 1, &srv2);
         ctx->CSSetSamplers(1, 1, &smp1);
         ctx->CSSetUnorderedAccessViews(0, 1, &uav0, &kKeepCount);
@@ -860,7 +860,7 @@ struct ScopedD3D11ComputeState {
         SafeRelease(uav0);
         SafeRelease(smp1);
         SafeRelease(srv2);
-        SafeRelease(cb1);
+        cb1.Release();
         SafeRelease(cs);
     }
 
@@ -893,7 +893,7 @@ struct ScopedD3D11State {
 
     ID3D11ShaderResourceView* psSrvs[6]{};
     ID3D11SamplerState*       psSamplers[3]{};
-    ID3D11Buffer*             psCb0 = nullptr;
+    SavedConstantBuffers<1>   psCb0{};
 
     explicit ScopedD3D11State(ID3D11DeviceContext* c) noexcept : ctx(c) {
         if (!ctx) {
@@ -913,7 +913,7 @@ struct ScopedD3D11State {
         ctx->RSGetViewports(&numViewports, &viewport);
         ctx->PSGetShaderResources(0, 6, psSrvs);
         ctx->PSGetSamplers(0, 3, psSamplers);
-        ctx->PSGetConstantBuffers(0, 1, &psCb0);
+        psCb0.SavePS(ctx, 0u);
     }
 
     ~ScopedD3D11State() noexcept {
@@ -928,7 +928,7 @@ struct ScopedD3D11State {
         }
         ctx->PSSetShaderResources(0, 6, psSrvs);
         ctx->PSSetSamplers(0, 3, psSamplers);
-        ctx->PSSetConstantBuffers(0, 1, &psCb0);
+        psCb0.RestorePS(ctx, 0u);
         ctx->RSSetState(rasterizer);
         ctx->OMSetDepthStencilState(depthStencil, stencilRef);
         ctx->OMSetBlendState(blend, blendFactor, sampleMask);
@@ -946,7 +946,7 @@ struct ScopedD3D11State {
         for (auto*& samp : psSamplers) {
             SafeRelease(samp);
         }
-        SafeRelease(psCb0);
+        psCb0.Release();
         SafeRelease(dsv);
         SafeRelease(rtv0);
         SafeRelease(rasterizer);

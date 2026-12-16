@@ -1644,12 +1644,12 @@ struct ScopedD3D11State {
 
     ID3D11ShaderResourceView*  psSrvs[4]{};
     ID3D11SamplerState*        psSamplers[1]{};
-    ID3D11Buffer*              psCbs[1]{};
+    SavedConstantBuffers<1>    psCbs{};
 
     ID3D11ShaderResourceView*  csSrvs[4]{};
     ID3D11UnorderedAccessView* csUavs[kDepthPyramidMips]{};
     ID3D11SamplerState*        csSamplers[1]{};
-    ID3D11Buffer*              csCbs[1]{};
+    SavedConstantBuffers<1>    csCbs{};
 
     explicit ScopedD3D11State(ID3D11DeviceContext* c) noexcept : ctx(c) {
         if (!ctx) return;
@@ -1677,11 +1677,11 @@ struct ScopedD3D11State {
         }
         ctx->PSGetShaderResources(0, 4, psSrvs);
         ctx->PSGetSamplers(0, 1, psSamplers);
-        ctx->PSGetConstantBuffers(0, 1, psCbs);
+        psCbs.SavePS(ctx, 0u);
         ctx->CSGetShaderResources(0, 4, csSrvs);
         ctx->CSGetUnorderedAccessViews(0, kDepthPyramidMips, csUavs);
         ctx->CSGetSamplers(0, 1, csSamplers);
-        ctx->CSGetConstantBuffers(0, 1, csCbs);
+        csCbs.SaveCS(ctx, 0u);
     }
 
     ~ScopedD3D11State() noexcept {
@@ -1717,11 +1717,11 @@ struct ScopedD3D11State {
         ctx->CSSetUnorderedAccessViews(0, kDepthPyramidMips, csUavs, keepCsCounts);
         ctx->CSSetShaderResources(0, 4, csSrvs);
         ctx->CSSetSamplers(0, 1, csSamplers);
-        ctx->CSSetConstantBuffers(0, 1, csCbs);
+        csCbs.RestoreCS(ctx, 0u);
 
         ctx->PSSetShaderResources(0, 4, psSrvs);
         ctx->PSSetSamplers(0, 1, psSamplers);
-        ctx->PSSetConstantBuffers(0, 1, psCbs);
+        psCbs.RestorePS(ctx, 0u);
 
         ctx->RSSetViewports(numViewports, viewports);
         ctx->RSSetScissorRects(numScissors, scissors);
@@ -1742,11 +1742,11 @@ struct ScopedD3D11State {
         for (auto*& p : omUavs)     SafeRelease(p);
         for (auto*& p : psSrvs)     SafeRelease(p);
         for (auto*& p : psSamplers) SafeRelease(p);
-        for (auto*& p : psCbs)      SafeRelease(p);
+        psCbs.Release();
         for (auto*& p : csSrvs)     SafeRelease(p);
         for (auto*& p : csUavs)     SafeRelease(p);
         for (auto*& p : csSamplers) SafeRelease(p);
-        for (auto*& p : csCbs)      SafeRelease(p);
+        csCbs.Release();
         SafeRelease(rasterizer);
         SafeRelease(depthStencil);
         SafeRelease(blend);
@@ -2298,9 +2298,9 @@ bool ExecuteFusedOutdoorDrawSeh(
     ID3D11Buffer*              psCb0       = nullptr;
     ID3D11ShaderResourceView*  psSrvs[10]{};
     ID3D11ShaderResourceView*  prevPsSrv10 = nullptr;
-    ID3D11Buffer*              prevPsCb4   = nullptr;
+    SavedConstantBuffers<1>    prevPsCb4{};
     ID3D11ComputeShader*       prevCs      = nullptr;
-    ID3D11Buffer*              prevCsCb0   = nullptr;
+    SavedConstantBuffers<1>    prevCsCb0{};
     ID3D11SamplerState*        prevCsSamp0 = nullptr;
     ID3D11ShaderResourceView*  prevCsSrvs[4]{};
     ID3D11UnorderedAccessView* prevCsUavs[kDepthPyramidMips]{};
@@ -2362,7 +2362,7 @@ bool ExecuteFusedOutdoorDrawSeh(
                         // Save & restore raw D3D11 CS stage bindings around DispatchVbaoComputePasses
                         // so Dx11RenderContext's CS shadow caches (SRVs/samplers/CB0/UAVs) never drift.
                         oc.d3dCtx->CSGetShader(&prevCs, nullptr, nullptr);
-                        oc.d3dCtx->CSGetConstantBuffers(0U, 1U, &prevCsCb0);
+                        prevCsCb0.SaveCS(oc.d3dCtx, 0U, d3dCtx1);
                         oc.d3dCtx->CSGetSamplers(0U, 1U, &prevCsSamp0);
                         oc.d3dCtx->CSGetShaderResources(0U, 4U, prevCsSrvs);
                         oc.d3dCtx->CSGetUnorderedAccessViews(0U, kDepthPyramidMips, prevCsUavs);
@@ -2380,7 +2380,7 @@ bool ExecuteFusedOutdoorDrawSeh(
                         };
                         oc.d3dCtx->CSSetShaderResources(0U, 4U, prevCsSrvs);
                         oc.d3dCtx->CSSetUnorderedAccessViews(0U, kDepthPyramidMips, prevCsUavs, kKeepUavCount);
-                        oc.d3dCtx->CSSetConstantBuffers(0U, 1U, &prevCsCb0);
+                        prevCsCb0.RestoreCS(oc.d3dCtx, 0U, d3dCtx1);
                         oc.d3dCtx->CSSetSamplers(0U, 1U, &prevCsSamp0);
                         oc.d3dCtx->CSSetShader(prevCs, nullptr, 0U);
                         *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedCS) = nullptr;
@@ -2390,7 +2390,7 @@ bool ExecuteFusedOutdoorDrawSeh(
                         oc.d3dCtx->PSSetShaderResources(10U, 1U, &snap.aoDenSrv);
                         swappedSrv10 = true;
 
-                        oc.d3dCtx->PSGetConstantBuffers(4U, 1U, &prevPsCb4);
+                        prevPsCb4.SavePS(oc.d3dCtx, 4U, d3dCtx1);
                         oc.d3dCtx->PSSetConstantBuffers(4U, 1U, &snap.cbVbao);
                         swappedCb4 = true;
 
@@ -2404,7 +2404,7 @@ bool ExecuteFusedOutdoorDrawSeh(
 
                         oc.d3dCtx->PSSetShaderResources(10U, 1U, &prevPsSrv10);
                         swappedSrv10 = false;
-                        oc.d3dCtx->PSSetConstantBuffers(4U, 1U, &prevPsCb4);
+                        prevPsCb4.RestorePS(oc.d3dCtx, 4U, d3dCtx1);
                         swappedCb4 = false;
                         oc.d3dCtx->PSSetShader(nullptr, nullptr, 0U);
                         *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedPS) = nullptr;
@@ -2433,7 +2433,7 @@ bool ExecuteFusedOutdoorDrawSeh(
             oc.d3dCtx->CSSetUnorderedAccessViews(0U, kDepthPyramidMips, nullUavs, nullptr);
             oc.d3dCtx->CSSetShaderResources(0U, 4U, prevCsSrvs);
             oc.d3dCtx->CSSetUnorderedAccessViews(0U, kDepthPyramidMips, prevCsUavs, kKeepUavCount);
-            oc.d3dCtx->CSSetConstantBuffers(0U, 1U, &prevCsCb0);
+            prevCsCb0.RestoreCS(oc.d3dCtx, 0U, d3dCtx1);
             oc.d3dCtx->CSSetSamplers(0U, 1U, &prevCsSamp0);
             oc.d3dCtx->CSSetShader(prevCs, nullptr, 0U);
             *reinterpret_cast<void**>(renderCtxAddr + kOffDx11CtxCachedCS) = nullptr;
@@ -2448,7 +2448,7 @@ bool ExecuteFusedOutdoorDrawSeh(
     }
     if (swappedCb4) {
         __try {
-            oc.d3dCtx->PSSetConstantBuffers(4U, 1U, &prevPsCb4);
+            prevPsCb4.RestorePS(oc.d3dCtx, 4U, d3dCtx1);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
@@ -2467,9 +2467,9 @@ bool ExecuteFusedOutdoorDrawSeh(
         SafeRelease(srv);
     }
     SafeRelease(prevCsSamp0);
-    SafeRelease(prevCsCb0);
+    prevCsCb0.Release();
     SafeRelease(prevCs);
-    SafeRelease(prevPsCb4);
+    prevPsCb4.Release();
     SafeRelease(prevPsSrv10);
     for (auto*& srv : psSrvs) {
         SafeRelease(srv);

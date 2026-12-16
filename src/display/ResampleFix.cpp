@@ -672,7 +672,7 @@ struct ScopedD3D11State {
 
     ID3D11ShaderResourceView* psSrvs[2]{};
     ID3D11SamplerState*       psSampler0 = nullptr;
-    ID3D11Buffer*             psCb0      = nullptr;
+    SavedConstantBuffers<1>   psCb0{};
 
     explicit ScopedD3D11State(ID3D11DeviceContext* c) noexcept : ctx(c) {
         if (!ctx) {
@@ -690,7 +690,7 @@ struct ScopedD3D11State {
         ctx->RSGetState(&rasterizer);
         ctx->PSGetShaderResources(0, 2, psSrvs);
         ctx->PSGetSamplers(0, 1, &psSampler0);
-        ctx->PSGetConstantBuffers(0, 1, &psCb0);
+        psCb0.SavePS(ctx, 0u);
     }
 
     ~ScopedD3D11State() noexcept {
@@ -699,7 +699,7 @@ struct ScopedD3D11State {
         }
         ctx->PSSetShaderResources(0, 2, psSrvs);
         ctx->PSSetSamplers(0, 1, &psSampler0);
-        ctx->PSSetConstantBuffers(0, 1, &psCb0);
+        psCb0.RestorePS(ctx, 0u);
         ctx->RSSetState(rasterizer);
         ctx->OMSetDepthStencilState(depthStencil, stencilRef);
         ctx->OMSetBlendState(blend, blendFactor, sampleMask);
@@ -714,7 +714,7 @@ struct ScopedD3D11State {
         SafeRelease(psSrvs[0]);
         SafeRelease(psSrvs[1]);
         SafeRelease(psSampler0);
-        SafeRelease(psCb0);
+        psCb0.Release();
         SafeRelease(rasterizer);
         SafeRelease(depthStencil);
         SafeRelease(blend);

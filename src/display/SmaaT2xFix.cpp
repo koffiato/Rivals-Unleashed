@@ -1040,7 +1040,7 @@ bool ExecuteCustomTemporalReprojectionSeh(
     bool boundDepthTex = false;
     bool swappedPs = false;
     bool swappedCb1 = false;
-    ID3D11Buffer* prevPsCb1 = nullptr;
+    SavedConstantBuffers<1> prevPsCb1{};
     FnCtxSetTexture fnSetTexCleanup = nullptr;
     uint32_t paramMainTex4Cleanup = 0;
     FrostbiteSamplerDesc linearClamp{};
@@ -1098,7 +1098,7 @@ bool ExecuteCustomTemporalReprojectionSeh(
                 std::memcpy(mapped.pData, &cb, sizeof(cb));
                 d3dCtx->Unmap(cbLocal, 0);
 
-                d3dCtx->PSGetConstantBuffers(1, 1, &prevPsCb1);
+                prevPsCb1.SavePS(d3dCtx, 1u);
                 d3dCtx->PSSetConstantBuffers(1, 1, &cbLocal);
                 swappedCb1 = true;
             } else {
@@ -1127,7 +1127,7 @@ bool ExecuteCustomTemporalReprojectionSeh(
             }
 
             if (swappedCb1) {
-                d3dCtx->PSSetConstantBuffers(1, 1, &prevPsCb1);
+                prevPsCb1.RestorePS(d3dCtx, 1u);
                 swappedCb1 = false;
             }
             d3dCtx->PSSetShader(nullptr, nullptr, 0);
@@ -1167,7 +1167,7 @@ bool ExecuteCustomTemporalReprojectionSeh(
     }
     if (swappedCb1) {
         __try {
-            d3dCtx->PSSetConstantBuffers(1, 1, &prevPsCb1);
+            prevPsCb1.RestorePS(d3dCtx, 1u);
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
@@ -1178,10 +1178,7 @@ bool ExecuteCustomTemporalReprojectionSeh(
         } __except (EXCEPTION_EXECUTE_HANDLER) {
         }
     }
-    if (prevPsCb1) {
-        prevPsCb1->Release();
-        prevPsCb1 = nullptr;
-    }
+    prevPsCb1.Release();
 
     psLocal->Release();
     cbLocal->Release();
