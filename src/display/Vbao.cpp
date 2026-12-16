@@ -1115,7 +1115,8 @@ float4 PS_OutdoorLightVbao(float4 pos : SV_Position) : SV_Target0 {
     float smooth = (specColor.x > 0.0) ? gb0.w : 0.0;
 
     float3 nRaw = gb0.xyz * 2.0 - 1.0;
-    float3 N = normalize(nRaw);
+    float nRawLenSq = dot(nRaw, nRaw);
+    float3 N = (nRawLenSq > 1e-6) ? (nRaw * rsqrt(max(nRawLenSq, 1e-6))) : float3(0.0, 1.0, 0.0);
 
     float2 ndcXY = (screenUv * 2.0 - 1.0) * float2(1.0, -1.0);
     float4 clipPos = float4(ndcXY, rawDepth, 1.0);
@@ -1125,7 +1126,8 @@ float4 PS_OutdoorLightVbao(float4 pos : SV_Position) : SV_Target0 {
         dot(clipPos, g_invVP2),
         dot(clipPos, g_invVP3));
     float3 worldRel = worldH.xyz * rcp(worldH.w);
-    float3 V = normalize(-worldRel);
+    float vLenSq = dot(worldRel, worldRel);
+    float3 V = (vLenSq > 1e-8) ? (-worldRel * rsqrt(max(vLenSq, 1e-8))) : float3(0.0, 0.0, 1.0);
     float3 R = reflect(-V, N);
 
     // Inline 4-tap joint-bilateral VBAO upsample + physical indirect-only modulation
@@ -1159,7 +1161,9 @@ float4 PS_OutdoorLightVbao(float4 pos : SV_Position) : SV_Target0 {
     float3 directDiff = saturate(NdotL) * g_keyColor.rgb * sunShadow;
 
     float specPower = exp2(smooth * 11.0) * 1.443 + 1.443;
-    float3 H = normalize(V + g_lightDir);
+    float3 hRaw = V + g_lightDir;
+    float hLenSq = dot(hRaw, hRaw);
+    float3 H = (hLenSq > 1e-8) ? (hRaw * rsqrt(max(hLenSq, 1e-8))) : float3(0.0, 0.0, 0.0);
     float NdotH = saturate(dot(H, N));
     float specLobe = exp2(NdotH * specPower - specPower) * (specPower * 0.086625 + 0.875);
     float3 directSpec = specLobe * directDiff * g_keyColor.w;
