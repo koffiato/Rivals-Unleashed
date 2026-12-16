@@ -649,6 +649,21 @@ constexpr uintptr_t kAddrForceFieldApplyVehPosSite = 0x1407C046CULL;
 constexpr uintptr_t kAddrProjAttachSyncChunkBegin = 0x14077EBBEULL;
 constexpr uintptr_t kAddrProjAttachSyncChunkEnd   = 0x14077EC79ULL;
 constexpr uintptr_t kAddrProjAttachSyncSite       = 0x14077EC39ULL;
+// 2d. ClientVehiclePhysicsModifierComponent::applyImpulse (0x1408F8B30..0x1408F9131):
+//     EMP (empimpacteffect) & Stun Mine (stunmineimpacteffect) trigger applyImpulse via
+//     stunmineemp_impacteffect_common's PostFrame SequenceEntityData. At 0x1408F8C55 it reads
+//     victimTransform ([rbp-0x70]) from ComponentCollection->worldTransform (VFI-rewound to t_render,
+//     1.5-3.3 m behind Havok live t=1.0), and for replicated AI/MP victims self->field_0x40..0x7F
+//     was captured during PostSim from the VFI-rewound transform (t_sim). Replace [rbp-0x70] (and
+//     self->field_0x40..0x7F on replicated victims) with live IRaceVehicle body transform (+0x1160)
+//     for zero VFI lever-arm spinout while staying bit-exact at 30 FPS (t=1.0).
+//     Also guard 0x1408F9058 (divss xmm8, xmm0) against 0-length direction when LocalYEffectScalar == 1.0.
+constexpr uintptr_t kAddrPhysModImpulseChunk1Begin = 0x1408F8B95ULL;
+constexpr uintptr_t kAddrPhysModImpulseChunk1End   = 0x1408F8DC1ULL;
+constexpr uintptr_t kAddrPhysModImpulseTfSite      = 0x1408F8C5AULL;
+constexpr uintptr_t kAddrPhysModImpulseChunk4Begin = 0x1408F9026ULL;
+constexpr uintptr_t kAddrPhysModImpulseChunk4End   = 0x1408F911CULL;
+constexpr uintptr_t kAddrPhysModImpulseDivSite     = 0x1408F9058ULL;
 constexpr uintptr_t kVtableClientRaceVehicleComp  = 0x1415404A0ULL;
 constexpr uintptr_t kVtableDynamicPhysicsEntity   = 0x1414C8930ULL;
 
@@ -674,6 +689,8 @@ ru::NoDestruct<SafetyHookMid>    g_suspSlowMoHook{};
 ru::NoDestruct<SafetyHookInline> g_forceFieldComputeHook{};
 ru::NoDestruct<SafetyHookMid>    g_forceFieldVehPosHook{};
 ru::NoDestruct<SafetyHookMid>    g_projAttachSyncHook{};
+ru::NoDestruct<SafetyHookMid>    g_physModImpulseTfHook{};
+ru::NoDestruct<SafetyHookMid>    g_physModImpulseDivHook{};
 ru::NoDestruct<SafetyHookMid>    g_contactDecayHook{};
 ru::NoDestruct<SafetyHookMid>    g_wheelSpinSlowMoHook{};
 ru::NoDestruct<SafetyHookMid>    g_consumeNosDtHook{};
@@ -882,6 +899,18 @@ bool SafeReadLinearTransformSeh(uintptr_t addr, fb::LinearTransform& out) noexce
     }
 }
 
+bool SafeWriteLinearTransformSeh(uintptr_t addr, const fb::LinearTransform& in) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(addr) || addr > (0x00007FFFFFFEFFFFULL - sizeof(fb::LinearTransform))) {
+        return false;
+    }
+    __try {
+        std::memcpy(reinterpret_cast<void*>(addr), &in, sizeof(fb::LinearTransform));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool TryReadVehiclePhysicsBodyTransformSeh(
     uintptr_t entityAddr,
     uintptr_t physCompAddr,
@@ -987,6 +1016,67 @@ void OnProjAttachSyncTransformMid(SafetyHookContext& ctx) {
     s_liveAttachBodyT = liveBodyT;
     s_liveAttachBodyT.trans.simdValue.m128_u32[3] = curTagW;
     ctx.rdx = reinterpret_cast<uintptr_t>(&s_liveAttachBodyT);
+}
+
+void OnPhysModImpulseTransformMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePhysicsFixCalls);
+    // At 0x1408F8C5A in ClientVehiclePhysicsModifierComponent::applyImpulse:
+    //   rbx = self (ClientVehiclePhysicsModifierComponent*)
+    //   rdi = victimEntity (ClientRaceVehicleEntity*)
+    //   r14 = victimVehComp (ClientRaceVehicleComponent*, [rdi + 0x618])
+    //   [rbp - 0x70] = victimTransform just copied from ComponentCollection->worldTransform.
+    const uintptr_t victimTfAddr = ctx.rbp - 0x70ULL;
+    fb::LinearTransform staleVictimT(fb::LinearTransform::Identity);
+    if (!SafeReadLinearTransformSeh(victimTfAddr, staleVictimT)) {
+        return;
+    }
+    fb::LinearTransform liveBodyT(fb::LinearTransform::Identity);
+    uintptr_t vehCompAddr = 0ULL;
+    if (!TryReadVehiclePhysicsBodyTransformSeh(ctx.rdi, ctx.r14, liveBodyT, &vehCompAddr)) {
+        return;
+    }
+    const float dx = liveBodyT.trans.x - staleVictimT.trans.x;
+    const float dy = liveBodyT.trans.y - staleVictimT.trans.y;
+    const float dz = liveBodyT.trans.z - staleVictimT.trans.z;
+    const float distSq = dx * dx + dy * dy + dz * dz;
+    if (!std::isfinite(distSq) || distSq > kTeleportDistanceSqThreshold) {
+        return;
+    }
+    fb::LinearTransform patchedVictimT = liveBodyT;
+    patchedVictimT.trans.simdValue.m128_u32[3] = staleVictimT.trans.simdValue.m128_u32[3];
+    (void)SafeWriteLinearTransformSeh(victimTfAddr, patchedVictimT);
+
+    // On replicated AI/MP victims, ClientVehicleWeaponEffectEntity::vfunc_35 -> vfunc_25_25
+    // captured the victim's VFI-rewound PostSim transform into [rbx + 0x40..+0x7F]. Sync it
+    // to liveBodyT when within VFI displacement range (at 30 FPS distSq == 0, left untouched).
+    uintptr_t ctrlAddr = 0ULL;
+    if (vehCompAddr != 0ULL &&
+        ru::seh::SafeReadPtr(vehCompAddr + offsetof(ClientRaceVehicleComponentLayout, m_controller), ctrlAddr) &&
+        IsReplicationController(reinterpret_cast<const void*>(ctrlAddr))) {
+        fb::LinearTransform curModT(fb::LinearTransform::Identity);
+        if (SafeReadLinearTransformSeh(ctx.rbx + 0x40ULL, curModT)) {
+            const float mdx = liveBodyT.trans.x - curModT.trans.x;
+            const float mdy = liveBodyT.trans.y - curModT.trans.y;
+            const float mdz = liveBodyT.trans.z - curModT.trans.z;
+            const float modDistSq = mdx * mdx + mdy * mdy + mdz * mdz;
+            if (std::isfinite(modDistSq) && modDistSq > 1e-8f && modDistSq <= kTeleportDistanceSqThreshold) {
+                fb::LinearTransform patchedModT = liveBodyT;
+                patchedModT.trans.simdValue.m128_u32[3] = curModT.trans.simdValue.m128_u32[3];
+                (void)SafeWriteLinearTransformSeh(ctx.rbx + 0x40ULL, patchedModT);
+            }
+        }
+    }
+}
+
+void OnPhysModImpulseDivGuardMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePhysicsFixCalls);
+    // Guard 0x1408F9058 (divss xmm8, xmm0) when LocalYEffectScalar == 1.0 collapses the
+    // normalized impulse direction vector length to 0, preventing NaN/+Inf impulses.
+    const float len = ctx.xmm0.f32[0];
+    if (!std::isfinite(len) || len <= 1e-6f) {
+        ctx.xmm0.f32[0] = 1.0f;
+        ctx.xmm8.f32[0] = 0.0f;
+    }
 }
 
 void OnContactDecayMid(SafetyHookContext& ctx) {
@@ -1100,6 +1190,18 @@ void InstallSlowMoPhysicsFixes() {
         0x41, 0xFF, 0x91, 0xC0, 0x00, 0x00, 0x00,       // call qword ptr [r9+0xC0]
         0xE9, 0x95, 0x01, 0x00, 0x00,                   // jmp 0x14077EDDA
     };
+    static constexpr uint8_t kSigPhysModImpulseTf[16] = {
+        0x4C, 0x8D, 0x44, 0x24, 0x50,                   // lea r8, [rsp+0x50]
+        0x48, 0x8D, 0x54, 0x24, 0x30,                   // lea rdx, [rsp+0x30]
+        0x48, 0x8B, 0xCE,                               // mov rcx, rsi
+        0xE8, 0x14, 0x5E,                               // call 0x14137ea80 (prefix)
+    };
+    static constexpr uint8_t kSigPhysModImpulseDiv[16] = {
+        0xF3, 0x44, 0x0F, 0x5E, 0xC0,                   // divss xmm8, xmm0
+        0x41, 0x0F, 0x28, 0xC0,                         // movaps xmm0, xmm8
+        0x0F, 0xC6, 0xC0, 0x00,                         // shufps xmm0, xmm0, 0
+        0x0F, 0x59, 0xF0,                               // mulps xmm6, xmm0
+    };
     static constexpr uint8_t kSigContactDecay[16] = {
         0xF3, 0x0F, 0x59, 0x1D, 0x0C, 0xEA, 0xE5, 0x00, // mulss xmm3, [0x1413d1474] (0.9f)
         0xF3, 0x0F, 0x59, 0x1D, 0x58, 0xB2, 0xE5, 0x00, // mulss xmm3, [0x1413cdcc8] (30.0f)
@@ -1166,6 +1268,28 @@ void InstallSlowMoPhysicsFixes() {
         }
     }
 
+    bool physModImpulseTfOk = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrPhysModImpulseTfSite, kAddrPhysModImpulseChunk1Begin, kAddrPhysModImpulseChunk1End, "ClientVehiclePhysicsModifierComponent::applyImpulse(Tf)", true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
+        if (tx.AddMidVerified(g_physModImpulseTfHook, kAddrPhysModImpulseTfSite, kSigPhysModImpulseTf, sizeof(kSigPhysModImpulseTf), &OnPhysModImpulseTransformMid, "ClientVehiclePhysicsModifierComponent::applyImpulse(Tf)")) {
+            tx.Commit();
+            physModImpulseTfOk = true;
+        }
+    }
+
+    bool physModImpulseDivOk = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrPhysModImpulseDivSite, kAddrPhysModImpulseChunk4Begin, kAddrPhysModImpulseChunk4End, "ClientVehiclePhysicsModifierComponent::applyImpulse(DivGuard)", true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
+        if (tx.AddMidVerified(g_physModImpulseDivHook, kAddrPhysModImpulseDivSite, kSigPhysModImpulseDiv, sizeof(kSigPhysModImpulseDiv), &OnPhysModImpulseDivGuardMid, "ClientVehiclePhysicsModifierComponent::applyImpulse(DivGuard)")) {
+            tx.Commit();
+            physModImpulseDivOk = true;
+        }
+    }
+
     bool contactDecayOk = false;
     if (ru::hooks::VerifyFunctionPdataContaining(
             kAddrContactDecaySite, kAddrContactDecayStart, kAddrContactDecayEnd, "RaceVehicleContactListener::decayPostStep", true)) {
@@ -1219,13 +1343,14 @@ void InstallSlowMoPhysicsFixes() {
         }
     }
 
-    if (!suspOk && !forceFieldOk && !forceFieldVehPosOk && !projAttachSyncOk && !contactDecayOk && !wheelSpinOk && !consumeNosOk && simpleUpdatersOk == 0u) {
+    if (!suspOk && !forceFieldOk && !forceFieldVehPosOk && !projAttachSyncOk && !physModImpulseTfOk && !physModImpulseDivOk && !contactDecayOk && !wheelSpinOk && !consumeNosOk && simpleUpdatersOk == 0u) {
         g_physicsFixesInstalled.store(false, std::memory_order_release);
     }
 
     ru::log::Info(
-        "VehicleInterpolation: slow-mo physics fixes installed (suspGain=%d, forceField=%d, forceFieldCoM=%d, projAttach=%d, contactDecay=%d, wheelSpin=%d, nosDt=%d, simpleUpdaters=%u/%zu).",
-        suspOk ? 1 : 0, forceFieldOk ? 1 : 0, forceFieldVehPosOk ? 1 : 0, projAttachSyncOk ? 1 : 0, contactDecayOk ? 1 : 0, wheelSpinOk ? 1 : 0, consumeNosOk ? 1 : 0,
+        "VehicleInterpolation: slow-mo physics fixes installed (suspGain=%d, forceField=%d, forceFieldCoM=%d, projAttach=%d, physModTf=%d, physModDiv=%d, contactDecay=%d, wheelSpin=%d, nosDt=%d, simpleUpdaters=%u/%zu).",
+        suspOk ? 1 : 0, forceFieldOk ? 1 : 0, forceFieldVehPosOk ? 1 : 0, projAttachSyncOk ? 1 : 0,
+        physModImpulseTfOk ? 1 : 0, physModImpulseDivOk ? 1 : 0, contactDecayOk ? 1 : 0, wheelSpinOk ? 1 : 0, consumeNosOk ? 1 : 0,
         simpleUpdatersOk, kSimpleUpdaterSlowMoCount);
 }
 
@@ -1244,6 +1369,12 @@ void ShutdownSlowMoPhysicsFixes() noexcept {
     }
     if (*g_projAttachSyncHook) {
         (void)g_projAttachSyncHook->disable();
+    }
+    if (*g_physModImpulseTfHook) {
+        (void)g_physModImpulseTfHook->disable();
+    }
+    if (*g_physModImpulseDivHook) {
+        (void)g_physModImpulseDivHook->disable();
     }
     if (*g_contactDecayHook) {
         (void)g_contactDecayHook->disable();
@@ -1271,6 +1402,12 @@ void ShutdownSlowMoPhysicsFixes() noexcept {
         }
         if (*g_projAttachSyncHook) {
             g_projAttachSyncHook->reset();
+        }
+        if (*g_physModImpulseTfHook) {
+            g_physModImpulseTfHook->reset();
+        }
+        if (*g_physModImpulseDivHook) {
+            g_physModImpulseDivHook->reset();
         }
         if (*g_contactDecayHook) {
             g_contactDecayHook->reset();
