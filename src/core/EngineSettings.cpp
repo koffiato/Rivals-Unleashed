@@ -6,6 +6,7 @@
 #include "display/DynamicEnvmapOpt.h"
 #include "display/NvidiaReflex.h"
 #include "display/ResampleFix.h"
+#include "display/ShadowCascadeCache.h"
 #include "display/UnleashedShadows.h"
 #include "display/Vbao.h"
 #include "core/HookTransaction.h"
@@ -2034,6 +2035,7 @@ void ApplySettingsToContainer(
         const int32_t desiredAa = std::clamp(static_cast<int32_t>(cfg.antiAliasing), 0, 5);
         const bool wantUnleashedShadows     = (cfg.lightingQuality == LightingQualityMode::Unleashed);
         const bool wantUnleashedReflections = (cfg.reflectionQuality == ReflectionQualityMode::Unleashed);
+        bool shadowTargetsChanged           = false;
         bool envmapTargetsChanged           = false;
         const float tempOverride = g_tempResolutionScaleOverride.load(std::memory_order_acquire);
         const bool isTempOverride = std::isfinite(tempOverride) && tempOverride > 0.0f;
@@ -2114,6 +2116,7 @@ void ApplySettingsToContainer(
             setI32(g_settingsMeta.offWrSpotShadowmapLevel, 3);
 
             if (shadowChanged) {
+                shadowTargetsChanged = true;
                 const bool modeChanged = (g_lastLoggedShadowMode != 1);
                 g_lastLoggedShadowMode = 1;
                 if (modeChanged) {
@@ -2174,6 +2177,7 @@ void ApplySettingsToContainer(
                 }
             }
             if (restoredAny) {
+                shadowTargetsChanged = true;
                 const bool modeChanged = (g_lastLoggedShadowMode != 0);
                 g_lastLoggedShadowMode = 0;
                 if (modeChanged) {
@@ -2327,6 +2331,9 @@ void ApplySettingsToContainer(
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
         display::SetUnleashedShadowsEnabled(wantUnleashedShadows);
+        if (shadowTargetsChanged) {
+            display::InvalidateShadowCascadeCache();
+        }
         if (envmapTargetsChanged) {
             display::InvalidateDynamicEnvmapCache();
         }

@@ -120,7 +120,7 @@ struct alignas(16) PcssParamsCB {
 static_assert(sizeof(PcssParamsCB) == 32, "PcssParamsCB size mismatch");
 
 // ============================================================================
-// Embedded DX11 SM 5.0 HLSL Shaders (Tiered V4 Sun-Disc PCSS + Stock Fast Path)
+// Embedded DX11 SM 5.0 HLSL Shaders (Tiered Sun-Disc PCSS + Stock Fast Path)
 //   - Split into < 12 KB chunks to stay well under MSVC C2026 literal limits.
 //   - Two SRV layouts controlled by RU_HAS_TRANS_SLOT (0 or 1):
 //       1: t0=shadow, t1=trans, t2=depth, s0=cmp, s1=transSampler
@@ -132,11 +132,11 @@ static_assert(sizeof(PcssParamsCB) == 32, "PcssParamsCB size mismatch");
 //   - Cascade 0 (near, ~16m):  Quarter-res 16x16 Core/Penumbra Tile Classifier + 3x3 Dilation
 //                              -> Half-res TGSM 16x24 PCSS + R16F linear camera distance
 //                              -> Half-res TGSM 5-tap cross tight-depth bilateral denoise
-//                              -> Full-res PS_M3V4_Reconstruct (0-load Core Lit/Umbra bypass,
+//                              -> Full-res PS_C0_Reconstruct (0-load Core Lit/Umbra bypass,
 //                                 0.000-px aligned Gather bilateral upsample, full-res 5-tap contact PCF)
 // ============================================================================
 
-constexpr char kV4CommonHlsl[] = R"HLSL(
+constexpr char kPcssCommonHlsl[] = R"HLSL(
 cbuffer FrostbiteGlobals : register(b0) {
     float3 g_cameraPos;                        // +0
     float  _pad0;
@@ -330,7 +330,7 @@ float ApplyTransShadow(float vis, float2 spUv) {
 }
 )HLSL";
 
-constexpr char kV4PixelShadersHlsl[] = R"HLSL(
+constexpr char kPcssPixelShadersHlsl[] = R"HLSL(
 float4 PS_FastC3_1Tap(PSIn inp) : SV_Target0 {
     int2   px  = int2(inp.svPos.xy);
     float  z   = g_depthTexture.Load(int3(px, 0)).r;
@@ -453,7 +453,7 @@ float4 PS_FastC1_GatePcss(PSIn inp) : SV_Target0 {
     return float4(vis, vis, vis, alpha);
 }
 
-float4 PS_M3V4_Reconstruct(PSIn inp) : SV_Target0 {
+float4 PS_C0_Reconstruct(PSIn inp) : SV_Target0 {
     int2 px = int2(inp.svPos.xy);
     uint st = g_tileTex.Load(int3(px >> 4, 0));
     if (st == 3u) {
@@ -550,7 +550,7 @@ float4 PS_M3V4_Reconstruct(PSIn inp) : SV_Target0 {
 }
 )HLSL";
 
-constexpr char kV4TileCsHlsl[] = R"HLSL(
+constexpr char kPcssTileCsHlsl[] = R"HLSL(
 RWTexture2D<uint> u_tileOut : register(u0);
 
 groupshared uint gs_bits;
@@ -689,7 +689,7 @@ void CS_DilateTile3x3_Core(uint3 dtid : SV_DispatchThreadID) {
 }
 )HLSL";
 
-constexpr char kV4HalfCsHlsl[] = R"HLSL(
+constexpr char kPcssHalfCsHlsl[] = R"HLSL(
 RWTexture2D<unorm float2> u_halfOut  : register(u0);
 RWTexture2D<float>        u_halfDOut : register(u1);
 
@@ -698,7 +698,7 @@ groupshared float2 gs_hv[10][10];
 groupshared float  gs_hd[10][10];
 
 [numthreads(8, 8, 1)]
-void CS_HalfV4_16x24(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+void CS_C0_HalfPcss(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint  st     = g_tileTex.Load(int3(gid.xy, 0));
     uint2 halfPx = gid.xy * 8u + gtid.xy;
     uint  hw, hh;
@@ -826,7 +826,7 @@ void CS_HalfV4_16x24(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 }
 
 [numthreads(8, 8, 1)]
-void CS_HalfBilatV4(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+void CS_C0_HalfBilateral(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint  st = g_tileTex.Load(int3(gid.xy, 0));
     uint2 hp = gid.xy * 8u + gtid.xy;
     uint  hw, hh;
@@ -1012,7 +1012,7 @@ std::atomic<bool>             g_enabled{false};
 std::atomic<bool>             g_shuttingDown{false};
 std::atomic<bool>             g_flushStateVerified{false};
 std::atomic<uint32_t>         g_activeHookCalls{0};
-std::atomic<int>              g_lastLoggedState{-1}; // -1=init, 0=stock, 1=pcss_v4, 2=pcss_fallback
+std::atomic<int>              g_lastLoggedState{-1}; // -1=init, 0=stock, 1=pcss_tiered, 2=pcss_fallback
 
 SRWLOCK      g_d3dLock        = SRWLOCK_INIT;
 bool         g_compileFailed  = false;
@@ -1263,19 +1263,19 @@ bool CreateCSLocked(
 
 bool InitializeShadersLocked(ID3D11Device* dev) noexcept {
     std::string psSrc;
-    psSrc.reserve(sizeof(kV4CommonHlsl) + sizeof(kV4PixelShadersHlsl));
-    psSrc.append(kV4CommonHlsl, sizeof(kV4CommonHlsl) - 1);
-    psSrc.append(kV4PixelShadersHlsl, sizeof(kV4PixelShadersHlsl) - 1);
+    psSrc.reserve(sizeof(kPcssCommonHlsl) + sizeof(kPcssPixelShadersHlsl));
+    psSrc.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1);
+    psSrc.append(kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1);
 
     std::string tileCsSrc;
-    tileCsSrc.reserve(sizeof(kV4CommonHlsl) + sizeof(kV4TileCsHlsl));
-    tileCsSrc.append(kV4CommonHlsl, sizeof(kV4CommonHlsl) - 1);
-    tileCsSrc.append(kV4TileCsHlsl, sizeof(kV4TileCsHlsl) - 1);
+    tileCsSrc.reserve(sizeof(kPcssCommonHlsl) + sizeof(kPcssTileCsHlsl));
+    tileCsSrc.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1);
+    tileCsSrc.append(kPcssTileCsHlsl, sizeof(kPcssTileCsHlsl) - 1);
 
     std::string halfCsSrc;
-    halfCsSrc.reserve(sizeof(kV4CommonHlsl) + sizeof(kV4HalfCsHlsl));
-    halfCsSrc.append(kV4CommonHlsl, sizeof(kV4CommonHlsl) - 1);
-    halfCsSrc.append(kV4HalfCsHlsl, sizeof(kV4HalfCsHlsl) - 1);
+    halfCsSrc.reserve(sizeof(kPcssCommonHlsl) + sizeof(kPcssHalfCsHlsl));
+    halfCsSrc.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1);
+    halfCsSrc.append(kPcssHalfCsHlsl, sizeof(kPcssHalfCsHlsl) - 1);
 
     const std::string stockSrc(kStockTentFastHlsl, sizeof(kStockTentFastHlsl) - 1);
 
@@ -1285,13 +1285,13 @@ bool InitializeShadersLocked(ID3D11Device* dev) noexcept {
         ok = ok && CreatePSLocked(dev, psSrc, "PS_FastC3_1Tap", hasTrans, g_d3d.psFastC3[t]);
         ok = ok && CreatePSLocked(dev, psSrc, "PS_FastC2_4Tap", hasTrans, g_d3d.psFastC2[t]);
         ok = ok && CreatePSLocked(dev, psSrc, "PS_FastC1_GatePcss", hasTrans, g_d3d.psFastC1[t]);
-        ok = ok && CreatePSLocked(dev, psSrc, "PS_M3V4_Reconstruct", hasTrans, g_d3d.psReconstruct[t]);
+        ok = ok && CreatePSLocked(dev, psSrc, "PS_C0_Reconstruct", hasTrans, g_d3d.psReconstruct[t]);
         ok = ok && CreatePSLocked(dev, stockSrc, "PS_StockTentFast", hasTrans, g_d3d.psStockFast[t]);
         ok = ok && CreateCSLocked(dev, tileCsSrc, "CS_ClassifyQtr5_Core", hasTrans, g_d3d.csClassify[t]);
-        ok = ok && CreateCSLocked(dev, halfCsSrc, "CS_HalfV4_16x24", hasTrans, g_d3d.csHalfPcss[t]);
+        ok = ok && CreateCSLocked(dev, halfCsSrc, "CS_C0_HalfPcss", hasTrans, g_d3d.csHalfPcss[t]);
     }
     ok = ok && CreateCSLocked(dev, tileCsSrc, "CS_DilateTile3x3_Core", false, g_d3d.csDilate);
-    ok = ok && CreateCSLocked(dev, halfCsSrc, "CS_HalfBilatV4", false, g_d3d.csHalfBilat);
+    ok = ok && CreateCSLocked(dev, halfCsSrc, "CS_C0_HalfBilateral", false, g_d3d.csHalfBilat);
 
     if (ok) {
         D3D11_BUFFER_DESC cbd{};
@@ -1347,7 +1347,7 @@ bool AcquireD3dSnapshot(
             } else {
                 ReleaseAllD3dResourcesLocked();
                 g_compileFailed = true;
-                log::Error("UnleashedShadows: failed to initialize D3D11 V4 shadow resources.");
+                log::Error("UnleashedShadows: failed to initialize D3D11 shadow resources.");
             }
         }
     }
@@ -1617,7 +1617,7 @@ bool ExecuteSinglePassPcssDrawSeh(
     return ok;
 }
 
-bool ExecuteC0V4DrawSeh(
+bool ExecuteC0TieredDrawSeh(
     const ShadowSliceContext& sc,
     const ShadowD3dSnapshot& snap,
     bool& outDrawSubmitted) noexcept {
@@ -1704,7 +1704,7 @@ bool ExecuteC0V4DrawSeh(
                     sc.d3dCtx->CSSetShader(snap.csDilate, nullptr, 0u);
                     sc.d3dCtx->Dispatch((snap.tileW + 7u) / 8u, (snap.tileH + 7u) / 8u, 1u);
 
-                    // Pass 3: Half-Res TGSM 12x12 PCSS + R16F Linear Camera Distance
+                    // Pass 3: Half-Res TGSM 16x24 PCSS + R16F Linear Camera Distance
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 1u, nullUavs2, nullptr);
                     sc.d3dCtx->CSSetShaderResources(5u, 1u, &snap.tileSrvB);
                     ID3D11UnorderedAccessView* halfUavs[2] = {snap.halfUavA, snap.halfDUav};
@@ -1712,7 +1712,7 @@ bool ExecuteC0V4DrawSeh(
                     sc.d3dCtx->CSSetShader(snap.csHalfPcss, nullptr, 0u);
                     sc.d3dCtx->Dispatch(snap.tileW, snap.tileH, 1u);
 
-                    // Pass 4: Half-Res TGSM 3x3 Physical-Distance Bilateral Denoise
+                    // Pass 4: Half-Res TGSM 5-Tap Cross Physical-Distance Bilateral Denoise
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 2u, nullUavs2, nullptr);
                     ID3D11ShaderResourceView* bilatSrvs[2] = {snap.halfSrvA, snap.halfDSrv};
                     sc.d3dCtx->CSSetShaderResources(3u, 2u, bilatSrvs);
@@ -1732,8 +1732,8 @@ bool ExecuteC0V4DrawSeh(
 
                     // Pass 5: Full-Res Reconstruction + Contact Shadow Draw inside Frostbite's stencil pass
                     sc.d3dCtx->PSGetShaderResources(3u, 3u, prevPsSrvs35);
-                    ID3D11ShaderResourceView* psV4Srvs[3] = {snap.halfSrvB, snap.halfDSrv, snap.tileSrvB};
-                    sc.d3dCtx->PSSetShaderResources(3u, 3u, psV4Srvs);
+                    ID3D11ShaderResourceView* c0Srvs[3] = {snap.halfSrvB, snap.halfDSrv, snap.tileSrvB};
+                    sc.d3dCtx->PSSetShaderResources(3u, 3u, c0Srvs);
                     swappedPsSrvs35 = true;
 
                     sc.d3dCtx->PSGetConstantBuffers(4u, 1u, &prevCb4);
@@ -1900,14 +1900,14 @@ void OnDrawShadowAccumSliceMid(SafetyHookContext& ctx) {
 
     bool drawSubmitted = false;
     bool ok            = false;
-    bool usedC0V4      = false;
+    bool usedC0Tiered  = false;
 
     if (!pcssMode) {
         ok = ExecuteStockFastDrawSeh(sc, snap.ps, drawSubmitted);
     } else if (sc.sliceIndex == 0u) {
         if (snap.hasC0Targets) {
-            ok       = ExecuteC0V4DrawSeh(sc, snap, drawSubmitted);
-            usedC0V4 = ok;
+            ok           = ExecuteC0TieredDrawSeh(sc, snap, drawSubmitted);
+            usedC0Tiered = ok;
         }
         if (!ok && !drawSubmitted && snap.psFallbackC1 != nullptr) {
             ok = ExecuteSinglePassPcssDrawSeh(sc, snap.psFallbackC1, snap.cbParams, snap.pointClamp, drawSubmitted);
@@ -1920,12 +1920,12 @@ void OnDrawShadowAccumSliceMid(SafetyHookContext& ctx) {
 
     if (ok || drawSubmitted) {
         if (ok && (!pcssMode || sc.sliceIndex == 0u)) {
-            const int wantState  = !pcssMode ? 0 : (usedC0V4 ? 1 : 2);
+            const int wantState  = !pcssMode ? 0 : (usedC0Tiered ? 1 : 2);
             const int prevLogged = g_lastLoggedState.exchange(wantState, std::memory_order_acq_rel);
             if (prevLogged != wantState) {
                 if (wantState == 1) {
                     log::Info(
-                        "UnleashedShadows: active V4 tiered PCSS (C0 half-res 12x12 + R16F bilateral @ %ux%u, "
+                        "UnleashedShadows: active tiered PCSS (C0 half-res 16x24 + 5-tap cross R16F bilateral @ %ux%u, "
                         "C1 3x3+4x4 tent-PCSS, C2 4-tap RGSS, C3 1-tap, transSlot=%d, slices=%u).",
                         depthW, depthH, sc.transEnable ? 1 : 0, sc.sliceCount);
                 } else if (wantState == 2) {

@@ -31,9 +31,6 @@ namespace {
 // Verified NFS14.exe v1.4.0.0 x64 (ImageBase = 0x140000000) Addresses & Offsets
 // ============================================================================
 
-constexpr uintptr_t kRdataStart = 0x1413AA000ULL;
-constexpr uintptr_t kRdataEnd   = 0x1419F0288ULL;
-
 // WorldRenderer::drawView right before LightRenderer::drawDeferredLighting (0x1406DAE50):
 //   0x1406E02DE: 4C 8D 85 E0 00 00 00   lea r8, [rbp + 0xe0]            ; DeferredLightingParams*
 //   0x1406E02E5: 49 8B D6               mov rdx, r14                    ; Dx11RenderContext*
@@ -124,7 +121,6 @@ constexpr uintptr_t kOffVisEnvHbaoContrast    = 0x0730ULL; // float DynamicAOSta
 constexpr uintptr_t kOffVisEnvHbaoPowerExp    = 0x0738ULL; // float DynamicAOState.hbaoPowerExponent
 
 constexpr uintptr_t kOffDefParamsFrameOfs   = 0x00E0ULL; // rbp + 0xE0 = DeferredLightingParams* at 0x1406E02DE
-constexpr uintptr_t kOffDefParamsViewIndex  = 0x0000ULL; // uint32_t viewIndex
 constexpr uintptr_t kOffDefParamsHwDepthTex = 0x0048ULL; // Dx11Texture* hardware depth bound by drawOutdoorLight
 constexpr uintptr_t kOffDefParamsGB0Tex     = 0x0058ULL; // Dx11Texture* GB0
 constexpr uintptr_t kOffDefParamsGB1Tex     = 0x0060ULL; // Dx11Texture* GB1

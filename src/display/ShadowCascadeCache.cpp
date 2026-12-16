@@ -100,7 +100,6 @@ constexpr uintptr_t kOffWrSettings                  = 0x00C8ULL; // WorldRenderS
 constexpr uintptr_t kOffWrLightRenderer             = 0x0160ULL; // LightRenderer*
 
 constexpr uintptr_t kOffWrsShadowRes                = 0x0050ULL; // uint32 ShadowmapResolution
-constexpr uintptr_t kOffWrsShadowSliceCount         = 0x005CULL; // uint32 ShadowmapSliceCount
 constexpr uintptr_t kOffWrsShadowViewDistance       = 0x0068ULL; // float  ShadowmapViewDistance
 constexpr uintptr_t kOffWrsTransShadowEnable        = 0x00F1ULL; // bool   TransparencyShadowmapsEnable
 constexpr uintptr_t kOffWrsSingleShadowmapEnable    = 0x00F7ULL; // bool   ShadowmapAccumEnable / SingleShadowmap

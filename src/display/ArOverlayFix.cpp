@@ -291,26 +291,11 @@ bool ExtractArDepthResampleTargetsSeh(
 }
 
 void ReleaseArDepthResourcesLocked() noexcept {
-    if (g_arDepthRsState) {
-        g_arDepthRsState->Release();
-        g_arDepthRsState = nullptr;
-    }
-    if (g_arDepthDsState) {
-        g_arDepthDsState->Release();
-        g_arDepthDsState = nullptr;
-    }
-    if (g_arDepthCb) {
-        g_arDepthCb->Release();
-        g_arDepthCb = nullptr;
-    }
-    if (g_arDepthPs) {
-        g_arDepthPs->Release();
-        g_arDepthPs = nullptr;
-    }
-    if (g_arDepthVs) {
-        g_arDepthVs->Release();
-        g_arDepthVs = nullptr;
-    }
+    SafeRelease(g_arDepthRsState);
+    SafeRelease(g_arDepthDsState);
+    SafeRelease(g_arDepthCb);
+    SafeRelease(g_arDepthPs);
+    SafeRelease(g_arDepthVs);
     g_arDepthDevice = nullptr;
 }
 
@@ -350,7 +335,7 @@ bool EnsureArDepthResourcesLocked(ID3D11Device* device) noexcept {
         &g_arDepthVs);
     vsBlob->Release();
     if (FAILED(hrVs) || !g_arDepthVs) {
-        log::Error("ResolutionScaleFix: CreateVertexShader failed (hr=0x%08lX).",
+        log::Error("ArOverlayFix: CreateVertexShader failed (hr=0x%08lX).",
                    static_cast<unsigned long>(hrVs));
         ReleaseArDepthResourcesLocked();
         g_arDepthDevice     = device;
@@ -380,7 +365,7 @@ bool EnsureArDepthResourcesLocked(ID3D11Device* device) noexcept {
         &g_arDepthPs);
     psBlob->Release();
     if (FAILED(hrPs) || !g_arDepthPs) {
-        log::Error("ResolutionScaleFix: CreatePixelShader failed (hr=0x%08lX).",
+        log::Error("ArOverlayFix: CreatePixelShader failed (hr=0x%08lX).",
                    static_cast<unsigned long>(hrPs));
         ReleaseArDepthResourcesLocked();
         g_arDepthDevice     = device;
@@ -396,7 +381,7 @@ bool EnsureArDepthResourcesLocked(ID3D11Device* device) noexcept {
 
     const HRESULT hrCb = device->CreateBuffer(&cbDesc, nullptr, &g_arDepthCb);
     if (FAILED(hrCb) || !g_arDepthCb) {
-        log::Error("ResolutionScaleFix: CreateBuffer(cb0) failed (hr=0x%08lX).",
+        log::Error("ArOverlayFix: CreateBuffer(cb0) failed (hr=0x%08lX).",
                    static_cast<unsigned long>(hrCb));
         ReleaseArDepthResourcesLocked();
         g_arDepthDevice     = device;
@@ -414,7 +399,7 @@ bool EnsureArDepthResourcesLocked(ID3D11Device* device) noexcept {
 
     const HRESULT hrDs = device->CreateDepthStencilState(&dsDesc, &g_arDepthDsState);
     if (FAILED(hrDs) || !g_arDepthDsState) {
-        log::Error("ResolutionScaleFix: CreateDepthStencilState failed (hr=0x%08lX).",
+        log::Error("ArOverlayFix: CreateDepthStencilState failed (hr=0x%08lX).",
                    static_cast<unsigned long>(hrDs));
         ReleaseArDepthResourcesLocked();
         g_arDepthDevice     = device;
@@ -436,7 +421,7 @@ bool EnsureArDepthResourcesLocked(ID3D11Device* device) noexcept {
 
     const HRESULT hrRs = device->CreateRasterizerState(&rsDesc, &g_arDepthRsState);
     if (FAILED(hrRs) || !g_arDepthRsState) {
-        log::Error("ResolutionScaleFix: CreateRasterizerState failed (hr=0x%08lX).",
+        log::Error("ArOverlayFix: CreateRasterizerState failed (hr=0x%08lX).",
                    static_cast<unsigned long>(hrRs));
         ReleaseArDepthResourcesLocked();
         g_arDepthDevice     = device;
@@ -444,7 +429,7 @@ bool EnsureArDepthResourcesLocked(ID3D11Device* device) noexcept {
         return false;
     }
 
-    log::Info("ResolutionScaleFix: compiled on-demand de-jittered AR SV_Depth resample shaders (vs_5_0 + ps_5_0).");
+    log::Info("ArOverlayFix: compiled on-demand de-jittered AR SV_Depth resample shaders (vs_5_0 + ps_5_0).");
     return true;
 }
 
@@ -469,26 +454,11 @@ bool AcquireArDepthResampleResources(ID3D11Device* device, ArDepthResampleResour
 }
 
 void ReleaseArDepthResampleResources(ArDepthResampleResources* res) noexcept {
-    if (res->rsState) {
-        res->rsState->Release();
-        res->rsState = nullptr;
-    }
-    if (res->dsState) {
-        res->dsState->Release();
-        res->dsState = nullptr;
-    }
-    if (res->cb) {
-        res->cb->Release();
-        res->cb = nullptr;
-    }
-    if (res->ps) {
-        res->ps->Release();
-        res->ps = nullptr;
-    }
-    if (res->vs) {
-        res->vs->Release();
-        res->vs = nullptr;
-    }
+    SafeRelease(res->rsState);
+    SafeRelease(res->dsState);
+    SafeRelease(res->cb);
+    SafeRelease(res->ps);
+    SafeRelease(res->vs);
 }
 
 void ResampleArDepthBuffer(
@@ -697,7 +667,7 @@ void ResampleArDepthBuffer(
 
     if (!g_loggedFirstArDepthResample.exchange(true, std::memory_order_relaxed)) {
         log::Info(
-            "ResolutionScaleFix: AR SV_Depth resample pass active (%ux%u -> %ux%u, jitter=%d).",
+            "ArOverlayFix: AR SV_Depth resample pass active (%ux%u -> %ux%u, jitter=%d).",
             srcW,
             srcH,
             dstW,
@@ -934,7 +904,7 @@ void InstallArOverlayFix() {
         kAddrRenderViewUpdateMatricesEnd,
         kSigRenderViewUpdateMatrices,
         sizeof(kSigRenderViewUpdateMatrices),
-        "ResolutionScaleFix::RenderViewUpdateMatrices",
+        "ArOverlayFix::RenderViewUpdateMatrices",
         true);
     g_canCallRenderViewUpdateMatrices.store(okUpdateMatrices, std::memory_order_release);
 
@@ -955,7 +925,7 @@ void InstallArOverlayFix() {
         kAddrRenderViewSetJitterOffset,
         kSigRenderViewSetJitterOffset,
         sizeof(kSigRenderViewSetJitterOffset),
-        "ResolutionScaleFix::RenderViewSetJitterOffset");
+        "ArOverlayFix::RenderViewSetJitterOffset");
     g_canCallRenderViewSetJitterOffset.store(okSetJitterOffset, std::memory_order_release);
 
     // Verified 20-byte prologue at 0x1406A3980..0x1406A3994:
@@ -975,9 +945,9 @@ void InstallArOverlayFix() {
             kAddrRacingFeaturesDrawArOverlaysEnd,
             kSigRacingFeaturesDrawArOverlays,
             sizeof(kSigRacingFeaturesDrawArOverlays),
-            "ResolutionScaleFix::RacingFeaturesDrawArOverlays",
+            "ArOverlayFix::RacingFeaturesDrawArOverlays",
             true)) {
-        log::Warn("ResolutionScaleFix: .pdata or prologue mismatch on RacingFeatures::drawAROverlays (0x%llX); skipping hook.",
+        log::Warn("ArOverlayFix: .pdata or prologue mismatch on RacingFeatures::drawAROverlays (0x%llX); skipping hook.",
                   static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlays));
         g_installed.store(false, std::memory_order_release);
         return;
@@ -989,14 +959,14 @@ void InstallArOverlayFix() {
         reinterpret_cast<void*>(&Hooked_RacingFeaturesDrawArOverlays),
         SafetyHookInline::StartDisabled);
     if (!res) {
-        log::Warn("ResolutionScaleFix: failed to hook RacingFeatures::drawAROverlays at 0x%llX.",
+        log::Warn("ArOverlayFix: failed to hook RacingFeatures::drawAROverlays at 0x%llX.",
                   static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlays));
         g_installed.store(false, std::memory_order_release);
         return;
     }
     g_drawArOverlaysHook = std::move(*res);
     if (!g_drawArOverlaysHook->enable()) {
-        log::Warn("ResolutionScaleFix: failed to enable RacingFeatures::drawAROverlays hook at 0x%llX.",
+        log::Warn("ArOverlayFix: failed to enable RacingFeatures::drawAROverlays hook at 0x%llX.",
                   static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlays));
         g_drawArOverlaysHook->reset();
         g_installed.store(false, std::memory_order_release);
@@ -1004,7 +974,7 @@ void InstallArOverlayFix() {
     }
 
     log::Info(
-        "ResolutionScaleFix: armed RacingFeatures::drawAROverlays viewport sync, AR de-jitter & SV_Depth resample hook @ 0x%llX..0x%llX (updateMatrices=%d, setJitterOffset=%d).",
+        "ArOverlayFix: armed RacingFeatures::drawAROverlays viewport sync, AR de-jitter & SV_Depth resample hook @ 0x%llX..0x%llX (updateMatrices=%d, setJitterOffset=%d).",
         static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlays),
         static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlaysEnd),
         okUpdateMatrices ? 1 : 0,
