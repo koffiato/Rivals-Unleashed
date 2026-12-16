@@ -68,11 +68,10 @@ See [config/RivalsUnleashed.ini](config/RivalsUnleashed.ini) for the full docume
 ;  >= 30 = Custom framerate cap (e.g., 30, 60, 120, 144, 165, 240)
 MaxFps = -1
 
-; Vertical Sync override:
-;  -1 = Use in-game VSync setting (on)
-;   0 = Force VSync Off in menus and gameplay
-;   1 = Force VSync On
-VSync = -1
+; Vertical Sync (true / false, default true):
+;   true  = VSync On
+;   false = VSync Off in menus and gameplay
+VSync = true
 
 [DisplayAndInput]
 ; Display window mode:

@@ -1127,10 +1127,12 @@ bool SyncDxDisplaySettingsResolutionSeh(uint32_t& ioWidth, uint32_t& ioHeight, b
         return false;
     }
 
-    // Verified DxDisplaySettings offsets (#209): +0x28 FullscreenHeight, +0x2C FullscreenWidth.
+    // Verified DxDisplaySettings offsets (#209): +0x28 FullscreenHeight, +0x2C FullscreenWidth, +0x72 VSyncEnable.
     if (writeTarget && ioWidth >= 320u && ioHeight >= 200u) {
-        return ru::seh::WriteFieldSafeNoProtect<uint32_t>(addr + 0x2CULL, ioWidth) &&
-               ru::seh::WriteFieldSafeNoProtect<uint32_t>(addr + 0x28ULL, ioHeight);
+        const bool okRes = ru::seh::WriteFieldSafeNoProtect<uint32_t>(addr + 0x2CULL, ioWidth) &&
+                           ru::seh::WriteFieldSafeNoProtect<uint32_t>(addr + 0x28ULL, ioHeight);
+        (void)ru::seh::WriteFieldSafeNoProtect<uint8_t>(addr + 0x72ULL, ru::Config::Get().vsync ? 1u : 0u);
+        return okRes;
     }
     uint32_t fsHeight = 0;
     uint32_t fsWidth  = 0;
@@ -1910,19 +1912,16 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         }
     }
 
-    const int vsyncCfg = cfg.vsync;
+    const UINT desiredSyncInterval = cfg.vsync ? 1u : 0u;
     if ((Flags & DXGI_PRESENT_TEST) == 0) {
-        if (vsyncCfg == 1) {
-            if (!g_loggedPresentVsync.exchange(true, std::memory_order_relaxed)) {
-                ru::log::Info("Display: Enforcing VSync=1 (SyncInterval=1, gameRequested=%u) in IDXGISwapChain::Present.", SyncInterval);
-            }
-            SyncInterval = 1u;
-        } else if (vsyncCfg == 0) {
-            if (!g_loggedPresentVsync.exchange(true, std::memory_order_relaxed)) {
-                ru::log::Info("Display: Enforcing VSync=0 (SyncInterval=0, gameRequested=%u) in IDXGISwapChain::Present.", SyncInterval);
-            }
-            SyncInterval = 0u;
+        if (!g_loggedPresentVsync.exchange(true, std::memory_order_relaxed)) {
+            ru::log::Info(
+                "Display: Enforcing VSync=%u (SyncInterval=%u, gameRequested=%u) in IDXGISwapChain::Present.",
+                desiredSyncInterval,
+                desiredSyncInterval,
+                SyncInterval);
         }
+        SyncInterval = desiredSyncInterval;
     }
 
     bool addedTearingFlag = false;

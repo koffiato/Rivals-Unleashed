@@ -555,8 +555,6 @@ Config SanitizeConfig(Config cfg) noexcept {
         cfg.maxFps = std::clamp(cfg.maxFps, 30, 10000);
     }
 
-    cfg.vsync = std::clamp(cfg.vsync, -1, 1);
-
     const int rx = static_cast<int>(cfg.nvidiaReflex);
     if (rx < static_cast<int>(ReflexMode::Off) || rx > static_cast<int>(ReflexMode::Boost)) {
         cfg.nvidiaReflex = ReflexMode::On;
@@ -1038,17 +1036,16 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 continue;
             }
             if (key == "vsync") {
-                const std::string lowVal = ToLowerAscii(Unquote(val));
-                if (lowVal == "true" || lowVal == "on" || lowVal == "yes") {
-                    loaded.vsync = 1;
-                } else if (lowVal == "false" || lowVal == "off" || lowVal == "no") {
-                    loaded.vsync = 0;
+                bool parsedVsync = loaded.vsync;
+                if (TryParseBool(val, parsedVsync)) {
+                    loaded.vsync = parsedVsync;
                 } else {
-                    int vs = 0;
-                    if (TryParseInt(val, vs)) {
-                        loaded.vsync = std::clamp(vs, -1, 1);
+                    int legacyVs = 0;
+                    if (TryParseInt(val, legacyVs) && legacyVs == -1) {
+                        // Legacy -1 ("game default (on)") migrates silently to true.
+                        loaded.vsync = true;
                     } else {
-                        RecordLoadWarning(report, lineNum, "VSync", val, "expected -1|0|1|true|false");
+                        RecordLoadWarning(report, lineNum, "VSync", val, "expected true|false|1|0");
                     }
                 }
                 continue;
@@ -1284,7 +1281,7 @@ bool Config::Save() {
     }
 
     const std::string valMaxFps          = std::to_string(snap.maxFps);
-    const std::string valVsync           = std::to_string(snap.vsync);
+    const std::string valVsync           = FormatBoolValue(snap.vsync);
     const std::string valAntiLag2        = FormatBoolValue(snap.antiLag2);
     const std::string valNvidiaReflex    = FormatReflexModeValue(snap.nvidiaReflex);
     const std::string valWindowMode      = FormatWindowModeValue(snap.windowMode);

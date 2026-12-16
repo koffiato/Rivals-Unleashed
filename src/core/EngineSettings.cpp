@@ -663,19 +663,6 @@ std::string ToLower(std::string_view sv) {
     return out;
 }
 
-bool EqualsIgnoreCase(std::string_view a, std::string_view b) {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (size_t i = 0; i < a.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(a[i])) !=
-            std::tolower(static_cast<unsigned char>(b[i]))) {
-            return false;
-        }
-    }
-    return true;
-}
-
 bool IsManagedTerrainCliArg(std::string_view low) noexcept {
     return low == "-visualterrain.textureskipmipspeed" ||
            low == "-visualterrain.textureatlassamplecountxfactor" ||
@@ -794,10 +781,10 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
             low == "-render.resolutionscale" ||
             low == "-worldrender.postprocessantialiasingmode" ||
             IsManagedTerrainCliArg(low) ||
-            (cfg.vsync != -1 && (EqualsIgnoreCase(tok, "-RenderDevice.VSyncEnable") ||
-                                 EqualsIgnoreCase(tok, "-DxDisplay.VSyncEnable") ||
-                                 EqualsIgnoreCase(tok, "-Client.VsyncEnable") ||
-                                 EqualsIgnoreCase(tok, "-GameRender.ForceVSyncEnable"))) ||
+            low == "-renderdevice.vsyncenable" ||
+            low == "-dxdisplay.vsyncenable" ||
+            low == "-client.vsyncenable" ||
+            low == "-gamerender.forcevsyncenable" ||
             (low == "-window.posx" ||
              low == "-window.posy" ||
              low == "-window.width" ||
@@ -805,6 +792,8 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
              low == "-window.bordersenable" ||
              low == "-window.autosize" ||
              low == "-window.fullscreenautosize" ||
+             low == "-renderdevice.fullscreenmodeenable" ||
+             low == "-renderdevice.fullscreen" ||
              low == "-dxdisplay.fullscreenmodeenable" ||
              low == "-dxdisplay.fullscreen" ||
              low == "-gamerender.fullscreen" ||
@@ -870,9 +859,9 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
         args.emplace_back("0");
         args.emplace_back("-Window.FullscreenAutoSize");
         args.emplace_back("1");
-        args.emplace_back("-DxDisplay.FullscreenModeEnable");
+        args.emplace_back("-RenderDevice.FullscreenModeEnable");
         args.emplace_back("0");
-        args.emplace_back("-DxDisplay.Fullscreen");
+        args.emplace_back("-RenderDevice.Fullscreen");
         args.emplace_back("0");
         args.emplace_back("-GameRender.Fullscreen");
         args.emplace_back("0");
@@ -881,9 +870,9 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
         args.emplace_back("1");
         args.emplace_back("-Window.FullscreenAutoSize");
         args.emplace_back("0");
-        args.emplace_back("-DxDisplay.FullscreenModeEnable");
+        args.emplace_back("-RenderDevice.FullscreenModeEnable");
         args.emplace_back("0");
-        args.emplace_back("-DxDisplay.Fullscreen");
+        args.emplace_back("-RenderDevice.Fullscreen");
         args.emplace_back("0");
         args.emplace_back("-GameRender.Fullscreen");
         args.emplace_back("0");
@@ -892,9 +881,9 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
         args.emplace_back("0");
         args.emplace_back("-Window.FullscreenAutoSize");
         args.emplace_back("0");
-        args.emplace_back("-DxDisplay.FullscreenModeEnable");
+        args.emplace_back("-RenderDevice.FullscreenModeEnable");
         args.emplace_back("1");
-        args.emplace_back("-DxDisplay.Fullscreen");
+        args.emplace_back("-RenderDevice.Fullscreen");
         args.emplace_back("1");
         args.emplace_back("-GameRender.Fullscreen");
         args.emplace_back("1");
@@ -912,16 +901,13 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
         args.emplace_back(scaleBuf);
     }
 
-    if (cfg.vsync == 0) {
-        args.emplace_back("-DxDisplay.VSyncEnable");
+    // GameRenderer::ctor (0x14029420D) registers DxDisplaySettings under "RenderDevice"
+    // (Scripts/Game.cfg:615 sets RenderDevice.VsyncEnable 1; ClientSettings.VsyncEnable +0xC9 is dead).
+    args.emplace_back("-RenderDevice.VSyncEnable");
+    args.emplace_back(cfg.vsync ? "1" : "0");
+    if (!cfg.vsync) {
+        args.emplace_back("-GameRender.ForceVSyncEnable");
         args.emplace_back("0");
-        args.emplace_back("-Client.VsyncEnable");
-        args.emplace_back("0");
-    } else if (cfg.vsync == 1) {
-        args.emplace_back("-DxDisplay.VSyncEnable");
-        args.emplace_back("1");
-        args.emplace_back("-Client.VsyncEnable");
-        args.emplace_back("1");
     }
 
     args.emplace_back("-Ant.InterpolatePoses");
@@ -1856,14 +1842,9 @@ void ApplySettingsToContainer(
                 log::Info("SettingsManager: enabled ClientSettings.VisualFrameInterpolation=1");
             }
         }
-        if (cfg.vsync != -1 && g_settingsMeta.offClientVsyncEnable != 0) {
-            const uint8_t want = (cfg.vsync == 1) ? 1u : 0u;
-            auto* vsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offClientVsyncEnable);
-            if (*vsPtr != want) {
-                *vsPtr = want;
-                log::Info("SettingsManager: set ClientSettings.VsyncEnable=%u", static_cast<unsigned>(want));
-            }
-        }
+        // ClientSettings.VsyncEnable (+0xC9) has zero runtime readers in NFS14.exe;
+        // live VSync is controlled by DxDisplaySettings.VSyncEnable (+0x72) and
+        // GameRenderSettings.ForceVSyncEnable (+0x95).
         bool deadzoneChanged = false;
         if (g_settingsMeta.offPcGamepadDeadZoneCenter != 0) {
             auto* dzCPtr = reinterpret_cast<float*>(bytes + g_settingsMeta.offPcGamepadDeadZoneCenter);
@@ -1988,8 +1969,8 @@ void ApplySettingsToContainer(
                 }
             }
         }
-        if (cfg.vsync != -1 && g_settingsMeta.offDxVsyncEnable != 0) {
-            const uint8_t want = (cfg.vsync == 1) ? 1u : 0u;
+        if (g_settingsMeta.offDxVsyncEnable != 0) {
+            const uint8_t want = cfg.vsync ? 1u : 0u;
             auto* vsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offDxVsyncEnable);
             if (*vsPtr != want) {
                 *vsPtr = want;
@@ -2033,7 +2014,7 @@ void ApplySettingsToContainer(
                 }
             }
         }
-        if (cfg.vsync == 0 && g_settingsMeta.offForceVsyncEnable != 0) {
+        if (!cfg.vsync && g_settingsMeta.offForceVsyncEnable != 0) {
             auto* fvsPtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offForceVsyncEnable);
             if (*fvsPtr != 0) {
                 *fvsPtr = 0;

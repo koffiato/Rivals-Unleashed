@@ -782,7 +782,6 @@ struct AaChoice {
 struct StagedDisplayState {
     WindowMode windowMode = WindowMode::Borderless;
     bool vsyncOn = true;
-    int configVsync = -1;
     int maxFps = -1;
     int fpsIndex = 0;
     bool antiLag2 = true;
@@ -1608,7 +1607,7 @@ void RefreshAllDisplayCustomWidgets() noexcept {
 
 void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApply) noexcept {
     const Config prevCfg = Config::Get();
-    const int targetVsync = state.configVsync;
+    const bool targetVsync = state.vsyncOn;
     const bool windowOrVsyncChanged =
         (prevCfg.windowMode != state.windowMode) || (prevCfg.vsync != targetVsync);
 
@@ -1771,7 +1770,6 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         const int cur = g_stagedDisplay.vsyncOn ? 0 : 1;
         const int nxt = std::clamp(cur + delta, 0, 1);
         g_stagedDisplay.vsyncOn = (nxt == 0);
-        g_stagedDisplay.configVsync = (nxt == 0) ? 1 : 0;
         break;
     }
     case CustomSelectorKind::LimitFps: {
@@ -2579,6 +2577,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             g_stagedDisplay.lightingQuality   = wantLighting;
             g_stagedDisplay.reflectionQuality = wantReflection;
             toApply = g_stagedDisplay;
+            g_snapshotDisplay = toApply;
             ReleaseSRWLockExclusive(&g_uiLock);
 
             CommitDisplayStateLive(toApply, true);
@@ -2594,13 +2593,12 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
         } else if (evId == kEvent_RestoreDefault) {
             const Config shipped = Config::GetShippedDefaults();
             const double refreshHz = engine::GetPrimaryDisplayRefreshHz();
-            const bool defaultVsync = (shipped.vsync != 0); // Shipped default: VSync = On
+            const bool defaultVsync = shipped.vsync; // Shipped default: VSync = On
             const int defaultScale = ClampResolutionScaleStep(shipped.resolutionScale);
 
             AcquireSRWLockExclusive(&g_uiLock);
             g_stagedDisplay.windowMode = shipped.windowMode; // Borderless
             g_stagedDisplay.vsyncOn = defaultVsync;
-            g_stagedDisplay.configVsync = shipped.vsync;
             g_stagedDisplay.antiLag2 = shipped.antiLag2;
             g_stagedDisplay.nvidiaReflex = shipped.nvidiaReflex;
             g_stagedDisplay.resolutionScale = defaultScale;
@@ -2993,13 +2991,11 @@ void RegisterEnumSelectorBinding(const void* listIfaceData, const void* optionAs
 void SyncStagedStateFromLiveConfig() noexcept {
     const Config cfg = Config::Get();
     const double refreshHz = engine::GetPrimaryDisplayRefreshHz();
-    const bool liveVsync = (cfg.vsync >= 0) ? (cfg.vsync != 0) : GetRenderProfileBoolSeh("VSyncEnabled", true);
     const int clampedScale = ClampResolutionScaleStep(cfg.resolutionScale);
 
     AcquireSRWLockExclusive(&g_uiLock);
     g_stagedDisplay.windowMode = cfg.windowMode;
-    g_stagedDisplay.vsyncOn = liveVsync;
-    g_stagedDisplay.configVsync = cfg.vsync;
+    g_stagedDisplay.vsyncOn = cfg.vsync;
     g_stagedDisplay.antiLag2 = cfg.antiLag2;
     g_stagedDisplay.nvidiaReflex = cfg.nvidiaReflex;
     g_stagedDisplay.resolutionScale = clampedScale;

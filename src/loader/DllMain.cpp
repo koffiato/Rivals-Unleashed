@@ -365,7 +365,7 @@ void InitializeAllSubsystems() {
         "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, Reflex=%d, WinMode=%d, FlipModel=%d, AA=%d, ResScale=%d, AO=%d, Tonemapper=%d, Lighting=%d, Reflections=%d, ImpulseTriggers=%d, MuteKbRumble=%d, Deadzone=%d%%, SkipPopups=%d, BlazeRedirector=%s, SkipIntro=%d, SPPause=%d, DiscordRP=%d, LogLevel=%s, Watchdog=%d",
         GetBuildTargetName(),
         cfg.maxFps,
-        cfg.vsync,
+        cfg.vsync ? 1 : 0,
         cfg.antiLag2 ? 1 : 0,
         static_cast<int>(cfg.nvidiaReflex),
         static_cast<int>(cfg.windowMode),
