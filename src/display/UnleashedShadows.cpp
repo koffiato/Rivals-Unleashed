@@ -1016,8 +1016,9 @@ std::atomic<bool>             g_flushStateVerified{false};
 std::atomic<uint32_t>         g_activeHookCalls{0};
 std::atomic<int>              g_lastLoggedState{-1}; // -1=init, 0=stock, 1=pcss_tiered, 2=pcss_fallback
 
-SRWLOCK      g_d3dLock        = SRWLOCK_INIT;
-bool         g_compileFailed  = false;
+SRWLOCK             g_d3dLock        = SRWLOCK_INIT;
+bool                g_compileFailed  = false;
+const ID3D11Device* g_failedDevice   = nullptr;
 
 struct ShadowD3dState {
     ID3D11Device* device = nullptr;
@@ -1337,18 +1338,22 @@ bool AcquireD3dSnapshot(
                   g_d3d.psReconstruct[0] != nullptr && g_d3d.psReconstruct[1] != nullptr);
 
     if (!ready) {
-        if (g_d3d.device != nullptr && g_d3d.device != dev) {
+        if ((g_d3d.device != nullptr && g_d3d.device != dev) ||
+            (g_failedDevice != nullptr && g_failedDevice != dev)) {
             ReleaseAllD3dResourcesLocked();
             g_compileFailed = false;
+            g_failedDevice  = nullptr;
         }
         if (!g_compileFailed) {
             if (InitializeShadersLocked(dev)) {
                 dev->AddRef();
-                g_d3d.device = dev;
+                g_d3d.device   = dev;
+                g_failedDevice = nullptr;
                 ready = true;
             } else {
                 ReleaseAllD3dResourcesLocked();
                 g_compileFailed = true;
+                g_failedDevice  = dev;
                 log::Error("UnleashedShadows: failed to initialize D3D11 shadow resources.");
             }
         }
@@ -2036,6 +2041,7 @@ void ShutdownUnleashedShadows() noexcept {
     AcquireSRWLockExclusive(&g_d3dLock);
     ReleaseAllD3dResourcesLocked();
     g_compileFailed = false;
+    g_failedDevice  = nullptr;
     ReleaseSRWLockExclusive(&g_d3dLock);
 
     g_lastLoggedState.store(-1, std::memory_order_release);

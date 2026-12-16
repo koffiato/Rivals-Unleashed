@@ -416,6 +416,7 @@ struct ActiveEnvDrawState {
 
 SRWLOCK                                           g_lock = SRWLOCK_INIT;
 bool                                              g_compileFailed  = false;
+const ID3D11Device*                               g_failedDevice   = nullptr;
 EnvD3dResources                                   g_d3d{};
 
 // Cubemap temporal cache state (protected by g_lock):
@@ -699,18 +700,22 @@ bool AcquireEnvD3dSnapshot(
     AcquireSRWLockExclusive(&g_lock);
     bool ready = (g_d3d.device == dev && g_d3d.vs != nullptr && g_d3d.ps != nullptr);
     if (!ready) {
-        if (g_d3d.device != nullptr && g_d3d.device != dev) {
+        if ((g_d3d.device != nullptr && g_d3d.device != dev) ||
+            (g_failedDevice != nullptr && g_failedDevice != dev)) {
             ReleaseAllD3dResourcesLocked();
             g_compileFailed = false;
+            g_failedDevice  = nullptr;
         }
         if (!g_compileFailed) {
             if (InitShadersLocked(dev)) {
                 dev->AddRef();
-                g_d3d.device = dev;
+                g_d3d.device   = dev;
+                g_failedDevice = nullptr;
                 ready = true;
             } else {
                 ReleaseAllD3dResourcesLocked();
                 g_compileFailed = true;
+                g_failedDevice  = dev;
             }
         }
     }
@@ -1530,6 +1535,7 @@ void ShutdownDynamicEnvmapOpt() noexcept {
     AcquireSRWLockExclusive(&g_lock);
     ReleaseAllD3dResourcesLocked();
     g_compileFailed         = false;
+    g_failedDevice          = nullptr;
     g_envShadowValid        = false;
     g_haveLastSchedulePos   = false;
     g_currentBuildDrawLists = 0u;

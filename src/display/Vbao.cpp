@@ -1285,6 +1285,7 @@ struct VbaoD3DResources {
 SRWLOCK g_d3dLock = SRWLOCK_INIT;
 VbaoD3DResources g_d3d{};
 bool g_compileFailed = false;
+const ID3D11Device* g_failedDevice = nullptr;
 
 void ReleaseResolutionTargetsLocked() noexcept {
     for (uint32_t i = 0; i < kDepthPyramidMips; ++i) {
@@ -1333,9 +1334,11 @@ bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
     if (g_d3d.device == dev && g_d3d.psUpsample != nullptr && g_d3d.psOutdoorFused[3] != nullptr) {
         return true;
     }
-    if (g_d3d.device != nullptr && g_d3d.device != dev) {
+    if ((g_d3d.device != nullptr && g_d3d.device != dev) ||
+        (g_failedDevice != nullptr && g_failedDevice != dev)) {
         ReleaseAllD3DResourcesLocked();
         g_compileFailed = false;
+        g_failedDevice  = nullptr;
     }
     if (g_compileFailed) {
         return false;
@@ -1387,6 +1390,7 @@ bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
             SafeRelease(b);
         }
         g_compileFailed = true;
+        g_failedDevice  = dev;
         return false;
     }
 
@@ -1488,11 +1492,13 @@ bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
         log::Error("Vbao: failed to create static D3D11 shaders/states.");
         ReleaseAllD3DResourcesLocked();
         g_compileFailed = true;
+        g_failedDevice  = dev;
         return false;
     }
 
     dev->AddRef();
-    g_d3d.device = dev;
+    g_d3d.device   = dev;
+    g_failedDevice = nullptr;
     return true;
 }
 
@@ -2905,6 +2911,7 @@ void ShutdownVbao() noexcept {
     AcquireSRWLockExclusive(&g_d3dLock);
     ReleaseAllD3DResourcesLocked();
     g_compileFailed = false;
+    g_failedDevice  = nullptr;
     ReleaseSRWLockExclusive(&g_d3dLock);
 
     g_lastLoggedState.store(-1, std::memory_order_release);
