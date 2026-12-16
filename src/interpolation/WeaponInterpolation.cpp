@@ -128,8 +128,9 @@ void __fastcall Hook_Weapon_FrameInterpolationUpdate(
 void __fastcall Hook_Weapon_OnDeinit(ClientVehicleWeaponEntityNative* self, const EntityDeinitInfo& info) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeWeaponCalls);
     if (auto st = s_weaponStates->FindShared(self)) {
+        // Keep st->interpolatedTransform's m_cache intact so deinit->reinit without destruction
+        // (createFieldOverride only runs at entity creation) never permanently breaks TargetingAreaScreenRoot.
         st->hasValidHistory = false;
-        st->interpolatedTransform = {};
     }
     if (const WeaponOnDeinitFn orig = o_weaponOnDeinit.load(std::memory_order_acquire)) {
         orig(self, info);

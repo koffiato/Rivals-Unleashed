@@ -37,6 +37,14 @@ bool TryGetVehicleInterpolatedBodyTransform(
     const void* clientRaceVehicleComponent,
     fb::LinearTransform& outTransform);
 
+// Strictly UAF-safe lookup for cached vehicle pointers (e.g. PostFrame EMP reticle tracking):
+// reads m_interpolatedBodyTransform ONLY while holding g_vehicleExtra's SideTable lookup lock
+// and only when the component is still tracked with valid history. Never dereferences the pointer
+// if the vehicle was destroyed or evicted.
+bool TryGetLiveVehicleInterpolatedBodyTransform(
+    const void* clientRaceVehicleComponent,
+    fb::LinearTransform& outTransform) noexcept;
+
 // Safely retrieves the underlying fb::IRaceVehicle physics interface from an
 // fb::ClientRaceVehicleComponent instance (returns nullptr if null).
 fb::IRaceVehicle* TryGetVehiclePhysics(const void* clientRaceVehicleComponent);

@@ -945,8 +945,12 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
     //   - Rule A RPM:       UI/Hud/* ONLY (CopHUD, RacerHUD — SharedRaceVehicleAudio keeps raw RPM!)
     //   - Rule B Weapon:    Weapons/* and UI/* (EMPWeapon, EMPRacerWeapon WeaponTransform,
     //                       plus weapon SoundEntityData Transform for Turbo/ESF/Shockwave/SpikeStrip)
-    //   - Rule C Reticule:  UI/AugmentedReality/Shared/Logic/TargetReticule ONLY
-    //                       (prevents double-interpolating RacerNameTag, CopNameTag, and SelfTargetDisplay!)
+    //   - Rule C Reticule:  DISABLED. ClientTargetingEntity / EmpTargetReticleUpdater in
+    //                       UIAndWorldInterpolation now pushes the target vehicle's live interpolated
+    //                       body transform directly onto TargetEntityData.0x7BDE9651 during PostFrame
+    //                       (priority 0), so TargetReticule.inst[3] propagates smoothly via native Out
+    //                       with zero lag (matching SelfTargetDisplay) instead of double-interpolating
+    //                       phase-jittered PostSim samples 1.2-2.0 ticks behind the target car.
     const bool isLevelAsset =
         !hasName ||
         (normPath[0] == '\0') ||
@@ -965,9 +969,7 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
     const bool allowRuleB =
         g_enableRuleBC && !isLevelAsset &&
         (StartsWithPrefix(normPath, "weapons/") || StartsWithPrefix(normPath, "ui/"));
-    const bool allowRuleC =
-        g_enableRuleBC && !isLevelAsset &&
-        (std::strcmp(normPath, "ui/augmentedreality/shared/logic/targetreticule") == 0);
+    constexpr bool allowRuleC = false;
 
     const bool needRuleCEviction =
         !allowRuleC && (g_interpolatedMultiplierCount.load(std::memory_order_acquire) > 0);

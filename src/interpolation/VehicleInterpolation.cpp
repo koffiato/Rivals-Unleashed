@@ -1520,6 +1520,32 @@ bool TryGetVehicleInterpolatedBodyTransform(
     return true;
 }
 
+bool TryGetLiveVehicleInterpolatedBodyTransform(
+    const void* clientRaceVehicleComponent,
+    fb::LinearTransform& outTransform) noexcept {
+    if (clientRaceVehicleComponent == nullptr || !g_vehicleInterpActive.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    const auto* comp = static_cast<const ClientRaceVehicleComponentLayout*>(clientRaceVehicleComponent);
+    bool copied = false;
+    (void)g_vehicleExtra->WithFoundConst(comp, [&](const VehicleExtraState& extra) {
+        if (!extra.hasValidHistory.load(std::memory_order_acquire)) {
+            return;
+        }
+        fb::LinearTransform bodyT(fb::LinearTransform::Identity);
+        if (SafeReadLinearTransformSeh(
+                reinterpret_cast<uintptr_t>(comp) +
+                    offsetof(ClientRaceVehicleComponentLayout, m_interpolatedBodyTransform),
+                bodyT) &&
+            fb::IsFiniteLinearTransform(bodyT)) {
+            outTransform = bodyT;
+            copied = true;
+        }
+    });
+    return copied;
+}
+
 fb::IRaceVehicle* TryGetVehiclePhysics(const void* clientRaceVehicleComponent) {
     if (clientRaceVehicleComponent == nullptr) {
         return nullptr;

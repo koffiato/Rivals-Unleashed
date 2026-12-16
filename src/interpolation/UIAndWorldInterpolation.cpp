@@ -601,6 +601,305 @@ void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
 }
 
 // ============================================================================
+// 2b. EMP ClientTargetingEntity / ClientTargetEntity Reticle Interpolation
+// ============================================================================
+// Vanilla ClientTargetingEntity::update (UpdatePass_PostSim, prio=1, hash 0x7A1A90F6) runs BEFORE
+// ClientRaceVehicleEntity (prio=1, hash 0xB894B44A) and pushes stale VFI transforms (0x7BDE9651),
+// 30 Hz camera distance (0x250A3AA9 -> ReticuleOnTargetScreenRoot.Scale), and 30 Hz lock progress
+// (0x0A4E9271 -> ReticuleScreenRoot.0xE013B79B -> ReticuleWidget.inst[29].ExternalTime) onto
+// ClientTargetEntity. Running a single-pass UpdatePass_PostFrame updater at priority 0 (strictly
+// before ClientTargetReticuleMovementBehaviourEntity at priority 1) reads the target vehicle's live
+// interpolated body transform via UAF-safe SideTable lookup and drives both sub_140901B60 and
+// sub_140901970 at render FPS, staying bit-exact 1:1 with vanilla at 30 FPS (t == 1.0).
+
+constexpr uintptr_t kAddrTargetSlotUpdate       = 0x1409030E0ULL;
+constexpr uintptr_t kAddrTargetSlotUpdateEnd    = 0x1409032D8ULL;
+constexpr uintptr_t kAddrTargetSetTransform     = 0x140901B60ULL;
+constexpr uintptr_t kAddrTargetSetTransformEnd  = 0x140901C30ULL;
+constexpr uintptr_t kAddrTargetSetTimers        = 0x140901970ULL;
+constexpr uintptr_t kAddrTargetSetTimersEnd     = 0x140901B5BULL;
+constexpr uintptr_t kVtableClientTargetEntity   = 0x141570A90ULL;
+constexpr uintptr_t kSlotClientTargetDtor       = 0x141570AD0ULL; // vt[8]
+constexpr uintptr_t kSlotClientTargetOnDeinit   = 0x141570B10ULL; // vt[16]
+constexpr uintptr_t kExpectedClientTargetDtor   = 0x1408F7930ULL;
+constexpr uintptr_t kExpectedClientTargetDeinit = 0x140221FC0ULL;
+constexpr uintptr_t kVtableClientRaceVehCompEmp = 0x1415404A0ULL;
+
+struct EmpTargetEntityNative {
+    void update(const fb::UpdateInfo& info);
+};
+
+struct EmpTargetInterpState {
+    const void* targetVehComp = nullptr;
+    float prevLockElapsed = 0.0f;
+    float currLockElapsed = 0.0f;
+    float lockTime = 0.0f;
+    float prevLoseElapsed = 0.0f;
+    float currLoseElapsed = 0.0f;
+    float loseTime = 0.0f;
+    fb::Updater* registeredUpdater = nullptr;
+    std::atomic<bool> registeredInUpdater{false};
+    bool hasTarget = false;
+    bool postSimSeenThisTick = false;
+};
+
+using EmpTargetPostFrameUpdater = fb::DualPassUpdater<EmpTargetEntityNative>;
+using EmpTargetOnDeinitFn       = void(__fastcall*)(EmpTargetEntityNative*, const EntityDeinitInfo&);
+using EmpTargetDtorFn           = void*(__fastcall*)(EmpTargetEntityNative*, uintptr_t);
+using TargetSetTransformFn      = void(__fastcall*)(void* targetEntity, const fb::LinearTransform* aligned16Transform);
+using TargetSetTimersFn         = void(__fastcall*)(void* targetEntity, float lockTime, float lockElapsed, float loseTime, float loseElapsed);
+
+ru::NoDestruct<ru::SideTable<EmpTargetEntityNative, EmpTargetInterpState>> s_empTargetStates{};
+static_assert(std::is_trivially_destructible_v<decltype(s_empTargetStates)>);
+EmpTargetPostFrameUpdater* s_empTargetUpdater = nullptr;
+
+ru::NoDestruct<SafetyHookInline> s_targetSlotUpdateHook{};
+std::atomic<EmpTargetOnDeinitFn> o_empTargetOnDeinit{nullptr};
+std::atomic<EmpTargetDtorFn>     o_empTargetDtor{nullptr};
+
+uintptr_t ResolveWeakEntityPtrSeh(uintptr_t weakTokSlotAddr) noexcept {
+    uintptr_t weakTok = 0ULL;
+    uintptr_t realPtr = 0ULL;
+    if (!ru::seh::SafeReadPtr(weakTokSlotAddr, weakTok) ||
+        !ru::seh::IsPlausibleUserPtr(weakTok) ||
+        !ru::seh::SafeReadPtr(weakTok, realPtr) ||
+        !ru::seh::IsPlausibleUserPtr(realPtr) ||
+        realPtr < 8ULL) {
+        return 0ULL;
+    }
+    return realPtr - 8ULL;
+}
+
+bool __fastcall IsEmpTargetInstanceActive(const EmpTargetEntityNative* self) {
+    const auto st = s_empTargetStates->FindShared(self);
+    return st != nullptr && st->registeredInUpdater.load(std::memory_order_acquire);
+}
+
+void UnregisterEmpTargetFromUpdater(EmpTargetEntityNative* self, EmpTargetInterpState& st) {
+    fb::UpdaterSrwLockGuard guard(EmpTargetPostFrameUpdater::lock());
+    if (st.registeredInUpdater.load(std::memory_order_relaxed)) {
+        if (s_empTargetUpdater != nullptr &&
+            st.registeredUpdater == static_cast<fb::Updater*>(s_empTargetUpdater)) {
+            s_empTargetUpdater->removeInstance(self);
+        }
+        st.registeredUpdater = nullptr;
+        st.registeredInUpdater.store(false, std::memory_order_release);
+    }
+    st.hasTarget = false;
+    st.targetVehComp = nullptr;
+    st.postSimSeenThisTick = false;
+}
+
+void __fastcall Hook_EmpTarget_OnDeinit(EmpTargetEntityNative* self, const EntityDeinitInfo& info) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    if (auto st = s_empTargetStates->FindShared(self)) {
+        UnregisterEmpTargetFromUpdater(self, *st);
+    }
+    if (const EmpTargetOnDeinitFn orig = o_empTargetOnDeinit.load(std::memory_order_acquire)) {
+        orig(self, info);
+    }
+}
+
+void* __fastcall Hook_EmpTarget_Dtor(EmpTargetEntityNative* self, uintptr_t flags) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    if (auto st = s_empTargetStates->FindShared(self)) {
+        UnregisterEmpTargetFromUpdater(self, *st);
+    }
+    s_empTargetStates->Erase(self);
+    const EmpTargetDtorFn orig = o_empTargetDtor.load(std::memory_order_acquire);
+    return orig ? orig(self, flags) : nullptr;
+}
+
+void __fastcall Hook_TargetSlot_Update(void* slot, const fb::UpdateInfo& info) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+
+    const uintptr_t slotAddr = reinterpret_cast<uintptr_t>(slot);
+    uintptr_t beforeTargetVeh = 0ULL;
+    float beforeLockElapsed = 0.0f;
+    float beforeLoseElapsed = 0.0f;
+    bool haveBefore = false;
+    if (ru::seh::IsPlausibleUserPtr(slotAddr)) {
+        beforeTargetVeh = ResolveWeakEntityPtrSeh(slotAddr + 0x20ULL);
+        haveBefore =
+            ru::seh::SafeReadF32(slotAddr + 0x00ULL, beforeLockElapsed) &&
+            ru::seh::SafeReadF32(slotAddr + 0x08ULL, beforeLoseElapsed) &&
+            std::isfinite(beforeLockElapsed) &&
+            std::isfinite(beforeLoseElapsed);
+    }
+
+    if (*s_targetSlotUpdateHook) {
+        s_targetSlotUpdateHook->call<void, void*, const fb::UpdateInfo&>(slot, info);
+    }
+
+    if (!ru::seh::IsPlausibleUserPtr(slotAddr) || !IsVehicleInterpolationActive()) {
+        return;
+    }
+
+    uintptr_t targetEntityAddr = 0ULL;
+    uintptr_t targetEntityVft  = 0ULL;
+    if (!ru::seh::SafeReadPtr(slotAddr + 0x18ULL, targetEntityAddr) ||
+        !ru::seh::IsPlausibleUserPtr(targetEntityAddr) ||
+        !ru::seh::SafeReadPtr(targetEntityAddr, targetEntityVft) ||
+        targetEntityVft != kVtableClientTargetEntity) {
+        return;
+    }
+    auto* targetEntity = reinterpret_cast<EmpTargetEntityNative*>(targetEntityAddr);
+
+    int32_t state = 0;
+    const uintptr_t afterTargetVeh = ResolveWeakEntityPtrSeh(slotAddr + 0x20ULL);
+    if (!ru::seh::SafeReadI32(slotAddr + 0x2CULL, state) ||
+        afterTargetVeh == 0ULL ||
+        (state != 3 && state != 4 && state != 5)) {
+        if (auto st = s_empTargetStates->FindShared(targetEntity)) {
+            fb::UpdaterSrwLockGuard guard(EmpTargetPostFrameUpdater::lock());
+            st->hasTarget = false;
+            st->targetVehComp = nullptr;
+            st->postSimSeenThisTick = false;
+        }
+        return;
+    }
+
+    uintptr_t vehCompAddr = 0ULL;
+    uintptr_t vehCompVft  = 0ULL;
+    if (!ru::seh::SafeReadPtr(afterTargetVeh + 0x618ULL, vehCompAddr) ||
+        !ru::seh::IsPlausibleUserPtr(vehCompAddr) ||
+        !ru::seh::SafeReadPtr(vehCompAddr, vehCompVft) ||
+        vehCompVft != kVtableClientRaceVehCompEmp) {
+        if (auto st = s_empTargetStates->FindShared(targetEntity)) {
+            fb::UpdaterSrwLockGuard guard(EmpTargetPostFrameUpdater::lock());
+            st->hasTarget = false;
+            st->targetVehComp = nullptr;
+            st->postSimSeenThisTick = false;
+        }
+        return;
+    }
+
+    float afterLockElapsed = 0.0f;
+    float afterLockTime    = 0.0f;
+    float afterLoseElapsed = 0.0f;
+    float afterLoseTime    = 0.0f;
+    if (!ru::seh::SafeReadF32(slotAddr + 0x00ULL, afterLockElapsed) ||
+        !ru::seh::SafeReadF32(slotAddr + 0x04ULL, afterLockTime) ||
+        !ru::seh::SafeReadF32(slotAddr + 0x08ULL, afterLoseElapsed) ||
+        !ru::seh::SafeReadF32(slotAddr + 0x0CULL, afterLoseTime) ||
+        !std::isfinite(afterLockElapsed) || !std::isfinite(afterLockTime) ||
+        !std::isfinite(afterLoseElapsed) || !std::isfinite(afterLoseTime)) {
+        return;
+    }
+
+    const bool sameTarget = haveBefore && (beforeTargetVeh != 0ULL) && (afterTargetVeh == beforeTargetVeh);
+    const float prevLock = (sameTarget && afterLockElapsed >= beforeLockElapsed) ? beforeLockElapsed : afterLockElapsed;
+    const float prevLose = (sameTarget && afterLoseElapsed >= beforeLoseElapsed) ? beforeLoseElapsed : afterLoseElapsed;
+
+    auto st = s_empTargetStates->GetOrCreateShared(targetEntity);
+    fb::UpdaterSrwLockGuard guard(EmpTargetPostFrameUpdater::lock());
+    st->targetVehComp       = reinterpret_cast<const void*>(vehCompAddr);
+    st->prevLockElapsed     = prevLock;
+    st->currLockElapsed     = afterLockElapsed;
+    st->lockTime            = afterLockTime;
+    st->prevLoseElapsed     = prevLose;
+    st->currLoseElapsed     = afterLoseElapsed;
+    st->loseTime            = afterLoseTime;
+    st->hasTarget           = true;
+    st->postSimSeenThisTick = true;
+
+    if (!s_empTargetUpdater && fb::s_levelArena) {
+        s_empTargetUpdater = new (*fb::s_levelArena) EmpTargetPostFrameUpdater(
+            fb::Realm_Client,
+            fb::UpdatePass_PostFrame,
+            fb::UpdatePass_PostFrame,
+            "EmpTargetReticleUpdater",
+            0,
+            reinterpret_cast<fb::Updater**>(&s_empTargetUpdater),
+            &IsEmpTargetInstanceActive);
+    }
+
+    if (s_empTargetUpdater) {
+        auto* updaterAsBase = static_cast<fb::Updater*>(s_empTargetUpdater);
+        if (!st->registeredInUpdater.load(std::memory_order_relaxed) ||
+            st->registeredUpdater != updaterAsBase) {
+            s_empTargetUpdater->addInstance(targetEntity);
+            st->registeredUpdater = updaterAsBase;
+            st->registeredInUpdater.store(true, std::memory_order_release);
+        }
+    }
+}
+
+void EmpTargetEntityNative::update(const fb::UpdateInfo& info) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    if (info.updatePass != fb::UpdatePass_PostFrame || ru::engine::IsSimulationPaused()) {
+        return;
+    }
+
+    auto st = s_empTargetStates->FindShared(this);
+    if (!st) {
+        return;
+    }
+
+    const void* vehComp = nullptr;
+    float prevLock = 0.0f;
+    float currLock = 0.0f;
+    float lockTime = 0.0f;
+    float prevLose = 0.0f;
+    float currLose = 0.0f;
+    float loseTime = 0.0f;
+    {
+        fb::UpdaterSrwLockGuard guard(EmpTargetPostFrameUpdater::lock());
+        if (!st->hasTarget || st->targetVehComp == nullptr) {
+            return;
+        }
+        // EntityWorld::postFrameUpdate (0x1403AE460) stores simTicks in low 16 bits of info.ticks.
+        // If a sim tick ran on this frame without ClientTargetingEntity updating this slot, the target
+        // was cleared or the targeting entity went inactive; stop pushing updates immediately.
+        if ((info.ticks & 0xFFFFu) != 0u) {
+            if (!st->postSimSeenThisTick) {
+                st->hasTarget = false;
+                st->targetVehComp = nullptr;
+                return;
+            }
+            st->postSimSeenThisTick = false;
+        }
+        vehComp  = st->targetVehComp;
+        prevLock = st->prevLockElapsed;
+        currLock = st->currLockElapsed;
+        lockTime = st->lockTime;
+        prevLose = st->prevLoseElapsed;
+        currLose = st->currLoseElapsed;
+        loseTime = st->loseTime;
+    }
+
+    alignas(16) fb::LinearTransform interpT(fb::LinearTransform::Identity);
+    if (!TryGetLiveVehicleInterpolatedBodyTransform(vehComp, interpT)) {
+        fb::UpdaterSrwLockGuard guard(EmpTargetPostFrameUpdater::lock());
+        st->hasTarget = false;
+        st->targetVehComp = nullptr;
+        st->postSimSeenThisTick = false;
+        return;
+    }
+
+    uintptr_t selfVft = 0ULL;
+    if (!ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(this), selfVft) ||
+        selfVft != kVtableClientTargetEntity) {
+        return;
+    }
+
+    // sub_140901B60 requires 16-byte aligned LinearTransform* (movaps xmm0, [rdi]).
+    // Updates both TargetTransform (0x7BDE9651 -> TargetReticule.inst[3].Out) and live camera
+    // distance (0x250A3AA9 -> ReticuleOnTargetScreenRoot.Scale) synchronously before
+    // ClientTargetReticuleMovementBehaviourEntity (priority 1) runs in the same PostFrame pass.
+    auto setTargetTransform = reinterpret_cast<TargetSetTransformFn>(kAddrTargetSetTransform);
+    setTargetTransform(this, &interpT);
+
+    // Smoothly interpolate lock/lose timers into sub_140901970 (0x0A4E9271 -> ReticuleScreenRoot
+    // lock-on bars) while staying bit-exact 1:1 with vanilla at 30 FPS (t == 1.0).
+    const float t = std::isfinite(info.interpolationFactor) ? fb::clamp(info.interpolationFactor, 0.0f, 1.0f) : 1.0f;
+    const float interpLock = fb::lerp(prevLock, currLock, t);
+    const float interpLose = fb::lerp(prevLose, currLose, t);
+    auto setTargetTimers = reinterpret_cast<TargetSetTimersFn>(kAddrTargetSetTimers);
+    setTargetTimers(this, lockTime, interpLock, loseTime, interpLose);
+}
+
+// ============================================================================
 // 3. Map UI Cursor & World Procedural Mesh Animation Hooks
 // ============================================================================
 
@@ -1610,6 +1909,74 @@ void ApplyUIAndWorldInterpolation() {
         }
     }
 
+    // 4b. EMP ClientTargetingEntity / ClientTargetEntity reticle interpolation (PostFrame prio=0)
+    {
+        static constexpr uint8_t kPrologueTargetSlotUpdate[16] = {
+            0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x81,
+            0xEC, 0x80, 0x00, 0x00, 0x00, 0x48, 0x8B, 0xD9,
+        };
+        static constexpr uint8_t kPrologueTargetSetTransform[16] = {
+            0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+            0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x48, 0x8B, 0x49,
+        };
+        static constexpr uint8_t kPrologueTargetSetTimers[16] = {
+            0x40, 0x53, 0x48, 0x83, 0xEC, 0x60, 0x0F, 0x29,
+            0x74, 0x24, 0x50, 0x0F, 0x29, 0x7C, 0x24, 0x40,
+        };
+
+        const bool helpersVerified =
+            ru::hooks::VerifyFunctionPdata(
+                kAddrTargetSetTransform, kAddrTargetSetTransformEnd, "ClientTargetEntity::setTransform", true) &&
+            ru::hooks::VerifyPrologueBytes(
+                kAddrTargetSetTransform, kPrologueTargetSetTransform, sizeof(kPrologueTargetSetTransform),
+                "ClientTargetEntity::setTransform") &&
+            ru::hooks::VerifyFunctionPdata(
+                kAddrTargetSetTimers, kAddrTargetSetTimersEnd, "ClientTargetEntity::setTimers", true) &&
+            ru::hooks::VerifyPrologueBytes(
+                kAddrTargetSetTimers, kPrologueTargetSetTimers, sizeof(kPrologueTargetSetTimers),
+                "ClientTargetEntity::setTimers");
+
+        if (helpersVerified) {
+            ru::hooks::HookTransaction empTx;
+            empTx.SetDrainCounter(&g_activeUiWorldCalls, 200);
+            void* origEmpDeinit = reinterpret_cast<void*>(kExpectedClientTargetDeinit);
+            void* origEmpDtor   = reinterpret_cast<void*>(kExpectedClientTargetDtor);
+            o_empTargetOnDeinit.store(reinterpret_cast<EmpTargetOnDeinitFn>(origEmpDeinit), std::memory_order_release);
+            o_empTargetDtor.store(reinterpret_cast<EmpTargetDtorFn>(origEmpDtor), std::memory_order_release);
+            if (empTx.AddInlineVerified(
+                    s_targetSlotUpdateHook,
+                    kAddrTargetSlotUpdate,
+                    kAddrTargetSlotUpdateEnd,
+                    kPrologueTargetSlotUpdate,
+                    sizeof(kPrologueTargetSlotUpdate),
+                    reinterpret_cast<void*>(&Hook_TargetSlot_Update),
+                    "ClientTargetingEntity::updateTargetSlot",
+                    true) &&
+                AddVerifiedVtablePatch(
+                    empTx,
+                    kSlotClientTargetOnDeinit,
+                    kExpectedClientTargetDeinit,
+                    reinterpret_cast<void*>(&Hook_EmpTarget_OnDeinit),
+                    &origEmpDeinit,
+                    "ClientTargetEntity::onDeinit") &&
+                AddVerifiedVtablePatch(
+                    empTx,
+                    kSlotClientTargetDtor,
+                    kExpectedClientTargetDtor,
+                    reinterpret_cast<void*>(&Hook_EmpTarget_Dtor),
+                    &origEmpDtor,
+                    "ClientTargetEntity::dtor")) {
+                empTx.Commit();
+                o_empTargetOnDeinit.store(reinterpret_cast<EmpTargetOnDeinitFn>(origEmpDeinit), std::memory_order_release);
+                o_empTargetDtor.store(reinterpret_cast<EmpTargetDtorFn>(origEmpDtor), std::memory_order_release);
+            } else {
+                empTx.Rollback();
+                o_empTargetOnDeinit.store(nullptr, std::memory_order_release);
+                o_empTargetDtor.store(nullptr, std::memory_order_release);
+            }
+        }
+    }
+
     // 5. Breakables & Debris responsiveness fixes (SP & MP safe; all client-local Havok/Debris):
     //    a) sub_14026B680 @ 0x14026B6F5: raise 80 mph (35.7624 m/s) launch clamp to 110 m/s (~246 mph)
     //       for both spawned ClientDynamicModelEntity (*_banger) and ClientDebrisCluster pieces.
@@ -1810,7 +2177,8 @@ void ApplyUIAndWorldInterpolation() {
     }
 
     ru::log::Info(
-        "UIAndWorldInterpolation installed (ScreenEffect, TransformMultiplier, MenuInput=%d, MapUi=%d/%d/%d/%d/%d, HudBars=%d/%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/budget=%d/debrisOrder=%d).",
+        "UIAndWorldInterpolation installed (ScreenEffect, TransformMultiplier, EmpTarget=%d, MenuInput=%d, MapUi=%d/%d/%d/%d/%d, HudBars=%d/%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/budget=%d/debrisOrder=%d).",
+        static_cast<bool>(*s_targetSlotUpdateHook) ? 1 : 0,
         static_cast<bool>(*s_menuRenderRateInputMidHook) ? 1 : 0,
         static_cast<bool>(*s_uiCursorMidHook) ? 1 : 0,
         static_cast<bool>(*s_uiCursorAccelMidHook) ? 1 : 0,
@@ -1836,6 +2204,7 @@ void ApplyUIAndWorldInterpolation() {
 void ShutdownUIAndWorldInterpolation() {
     ru::NoDestruct<SafetyHookInline>* const kInlineHooks[] = {
         &s_procAnimWindHelperHook,
+        &s_targetSlotUpdateHook,
         &s_transformMulWriteOutHook,
         &s_transformMulOnInitHook,
         &s_transformMulOnCreateHook,
@@ -1874,6 +2243,12 @@ void ShutdownUIAndWorldInterpolation() {
         if (hook && **hook) {
             (void)(*hook)->disable();
         }
+    }
+    if (const EmpTargetOnDeinitFn origDeinit = o_empTargetOnDeinit.load(std::memory_order_acquire)) {
+        (void)ru::mem::PatchVtableSlot(kSlotClientTargetOnDeinit, reinterpret_cast<void*>(origDeinit));
+    }
+    if (const EmpTargetDtorFn origDtor = o_empTargetDtor.load(std::memory_order_acquire)) {
+        (void)ru::mem::PatchVtableSlot(kSlotClientTargetDtor, reinterpret_cast<void*>(origDtor));
     }
 
     if (ru::hooks::DrainActiveCalls(g_activeUiWorldCalls, 200)) {

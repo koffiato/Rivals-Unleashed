@@ -1840,11 +1840,14 @@ public:
         IsActiveFn isActiveFn = nullptr)
         : SimpleUpdaterWithAutoDelete<InstanceType>(realm, pass1, debugName, prio, ptrToThis)
         , m_pass2(pass2)
-        , m_pass2Registered(true)
+        , m_pass2Registered(pass2 != pass1)
         , m_isActiveFn(isActiveFn)
     {
         this->__vftable = getVftable();
-        g_updateManagers[this->m_realm].manager[m_pass2].addUpdater(this);
+        if (m_pass2Registered)
+        {
+            g_updateManagers[this->m_realm].manager[m_pass2].addUpdater(this);
+        }
     }
 
     void addInstance(InstanceType* e)
