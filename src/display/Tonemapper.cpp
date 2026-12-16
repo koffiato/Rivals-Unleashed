@@ -596,6 +596,13 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
     g_device        = device;
     g_compileFailed = false;
 
+    auto failLocked = [&]() noexcept -> bool {
+        ReleaseAllD3DResourcesLocked();
+        g_device        = device;
+        g_compileFailed = true;
+        return false;
+    };
+
     ID3DBlob* vsBlob       = nullptr;
     ID3DBlob* csGt7Blob    = nullptr;
     ID3DBlob* csAgxBlob    = nullptr;
@@ -616,8 +623,7 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
         SafeRelease(csAgxBlob);
         SafeRelease(csGt7Blob);
         SafeRelease(vsBlob);
-        g_compileFailed = true;
-        return false;
+        return failLocked();
     }
 
     HRESULT hr = device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &g_vs);
@@ -641,9 +647,7 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
 
     if (FAILED(hr) || !g_vs || !g_csBakeGt7 || !g_csBakeAgx || !g_psFusedFast07 || !g_psFusedUber) {
         log::Error("Tonemapper: failed to create DX11 shader objects (hr=0x%08lX).", static_cast<unsigned long>(hr));
-        ReleaseAllD3DResourcesLocked();
-        g_compileFailed = true;
-        return false;
+        return failLocked();
     }
 
     D3D11_BUFFER_DESC cbDesc{};
@@ -652,25 +656,19 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
     cbDesc.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
     cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
     if (FAILED(device->CreateBuffer(&cbDesc, nullptr, &g_cb0)) || !g_cb0) {
-        ReleaseAllD3DResourcesLocked();
-        g_compileFailed = true;
-        return false;
+        return failLocked();
     }
 
     cbDesc.ByteWidth = sizeof(TonemapBakeCB);
     if (FAILED(device->CreateBuffer(&cbDesc, nullptr, &g_cbBake)) || !g_cbBake) {
-        ReleaseAllD3DResourcesLocked();
-        g_compileFailed = true;
-        return false;
+        return failLocked();
     }
 
     // Prefer 10-bit R10G10B10A2_UNORM for the 64^3 fused LUT; fall back to mandatory RGBA8_UNORM on legacy FL 11.0 GPUs.
     if (!TryCreateFusedLut3DLocked(device, DXGI_FORMAT_R10G10B10A2_UNORM) &&
         !TryCreateFusedLut3DLocked(device, DXGI_FORMAT_R8G8B8A8_UNORM)) {
         log::Error("Tonemapper: failed to create 64^3 fused 3D LUT texture/UAV.");
-        ReleaseAllD3DResourcesLocked();
-        g_compileFailed = true;
-        return false;
+        return failLocked();
     }
 
     auto createSampler = [&](D3D11_FILTER filter, D3D11_TEXTURE_ADDRESS_MODE addr, ID3D11SamplerState*& out) -> bool {
@@ -689,9 +687,7 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
         !createSampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_CLAMP, g_linearClamp) ||
         !createSampler(D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_TEXTURE_ADDRESS_WRAP, g_pointWrap) ||
         !createSampler(D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_TEXTURE_ADDRESS_WRAP, g_linearWrap)) {
-        ReleaseAllD3DResourcesLocked();
-        g_compileFailed = true;
-        return false;
+        return failLocked();
     }
 
     D3D11_RASTERIZER_DESC rsDesc{};
@@ -699,9 +695,7 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
     rsDesc.CullMode        = D3D11_CULL_NONE;
     rsDesc.DepthClipEnable = FALSE;
     if (FAILED(device->CreateRasterizerState(&rsDesc, &g_rsState)) || !g_rsState) {
-        ReleaseAllD3DResourcesLocked();
-        g_compileFailed = true;
-        return false;
+        return failLocked();
     }
 
     D3D11_DEPTH_STENCIL_DESC dsDesc{};
@@ -709,18 +703,14 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
     dsDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
     dsDesc.StencilEnable  = FALSE;
     if (FAILED(device->CreateDepthStencilState(&dsDesc, &g_dsState)) || !g_dsState) {
-        ReleaseAllD3DResourcesLocked();
-        g_compileFailed = true;
-        return false;
+        return failLocked();
     }
 
     D3D11_BLEND_DESC bsDesc{};
     bsDesc.RenderTarget[0].BlendEnable           = FALSE;
     bsDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     if (FAILED(device->CreateBlendState(&bsDesc, &g_bsState)) || !g_bsState) {
-        ReleaseAllD3DResourcesLocked();
-        g_compileFailed = true;
-        return false;
+        return failLocked();
     }
 
     log::Info("Tonemapper: compiled fused 64^3 3D LUT (%s) GT7 / AgX DX11 Combine pipeline.",
