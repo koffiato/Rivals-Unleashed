@@ -43,8 +43,10 @@ constexpr uintptr_t kGlobalClientValTrackUpdater  = 0x141DB1430ULL; // ValueTrac
 // TypeInfos:
 constexpr uintptr_t kTiWeatherGlobalEntity        = 0x141FEC380ULL;
 constexpr uintptr_t kTiFloat32                    = 0x141F2F2A8ULL;
+constexpr uintptr_t kTiClientRaceVehicleEntity    = 0x141FA41F0ULL; // classId @ +0x28 (verified via 0x1407BF7E0)
 
 // Verified component/entity vtables:
+constexpr uintptr_t kVtClientRaceVehicleEntity    = 0x14152E290ULL;
 constexpr uintptr_t kVtClientTodGlobalTimeEntity  = 0x1415232B0ULL;
 constexpr uintptr_t kVtClientTodEntity            = 0x1415231B0ULL;
 constexpr uintptr_t kVtWeatherGlobalEntity        = 0x1415E5B60ULL;
@@ -171,6 +173,30 @@ constexpr uintptr_t kAddrLightPostPhysSyncEnd     = 0x14082160DULL;
 constexpr uint8_t   kPrologueLightPostPhysSync[16] = {
     0x40, 0x55, 0x53, 0x57, 0x48, 0x8D, 0x6C, 0x24,
     0x80, 0x48, 0x81, 0xEC, 0x80, 0x01, 0x00, 0x00
+};
+
+// Player-car culling bypass hooks (active strictly while Photo Mode is active):
+// 1. GenericEntityRenderer::bucketEntitiesByType (0x1406A80B0..0x1406A82D8): runs single-threaded
+//    immediately after all EntityGrid cull workers finish and before VehicleRenderHandler extracts
+//    render state; guarantees localCar + 0x20 survives frustum, max-distance, screen-size, and
+//    Software Hi-Z occlusion culling across eligible main/shadow/reflection views (never envmap).
+// 2. VehicleRenderHandler::extractRenderState (0x1407B96F5 inside .pdata 0x1407B9063..0x1407B99EA):
+//    disables the local-player camera-inside-AABB main-pass visibility cull ([rdi + 0x6C] = al)
+//    so tight close-ups, interior shots, and Bumper/Hood camera entries never hide the car chassis.
+constexpr uintptr_t kAddrBucketEntitiesByType     = 0x1406A80B0ULL;
+constexpr uintptr_t kAddrBucketEntitiesByTypeEnd  = 0x1406A82D8ULL;
+constexpr uint8_t   kPrologueBucketEntitiesByType[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x41, 0x54,
+    0x41, 0x55, 0x41, 0x56, 0x41, 0x57, 0x48, 0x83
+};
+constexpr uintptr_t kAddrVehicleExtractChunkBegin = 0x1407B9063ULL;
+constexpr uintptr_t kAddrVehicleExtractChunkEnd   = 0x1407B99EAULL;
+constexpr uintptr_t kAddrVehicleExtractMainVisSite = 0x1407B96F5ULL;
+constexpr uint8_t   kSigVehicleExtractMainVis[16] = {
+    0x88, 0x47, 0x6C,                               // mov byte ptr [rdi + 0x6c], al
+    0x48, 0x8B, 0x86, 0x28, 0x06, 0x00, 0x00,       // mov rax, qword ptr [rsi + 0x628]
+    0x48, 0x85, 0xC0,                               // test rax, rax
+    0x0F, 0x84, 0xA6                                // je 0x1407b97ae (prefix)
 };
 
 // Entity / component member offsets:
@@ -375,12 +401,15 @@ struct TodRestoreSlot {
 };
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
 ru::NoDestruct<SafetyHookInline> g_hookTodEntityUpdate{};
 ru::NoDestruct<SafetyHookInline> g_hookTodEntityBlendVE{};
 ru::NoDestruct<SafetyHookInline> g_hookWeatherOnPropChanged{};
 ru::NoDestruct<SafetyHookInline> g_hookDriverPostPhysSync{};
 ru::NoDestruct<SafetyHookInline> g_hookLightPostPhysSync{};
+ru::NoDestruct<SafetyHookInline> g_hookBucketEntitiesByType{};
+ru::NoDestruct<SafetyHookMid>    g_hookVehicleExtractMainVis{};
 
 SRWLOCK g_worldLock = SRWLOCK_INIT;
 std::atomic<bool> g_worldHooksInstalled{false};
@@ -3063,6 +3092,133 @@ void __fastcall Hook_Light_OnPostPhysicsUpdateSync(
     g_hookLightPostPhysSync->fastcall<void>(self, updateInfo, player);
 }
 
+struct EntityGridVisibleEntry {
+    uint64_t entityPtr; // SpatialEntity* + 0x20
+    uint32_t viewMask;  // bit i = view i in 0..viewCount-1
+    uint16_t classId;   // *(uint16_t*)(entity->getType() + 0x28)
+    uint16_t pad;
+};
+static_assert(sizeof(EntityGridVisibleEntry) == 0x10, "Unexpected EntityGridVisibleEntry size");
+
+void EnsurePlayerCarUnculledInViewGroupSeh(void* viewGroupSlot) noexcept {
+    if (viewGroupSlot == nullptr) {
+        return;
+    }
+    __try {
+        const uintptr_t localCar = *reinterpret_cast<const uintptr_t*>(kGlobalLocalPlayerVehiclePtr);
+        if (!ru::seh::IsPlausibleUserPtr(localCar)) {
+            return;
+        }
+        if (*reinterpret_cast<const uintptr_t*>(localCar) != kVtClientRaceVehicleEntity) {
+            return;
+        }
+
+        // Verify the player car is live, renderable, registered in EntityGrid, and has a MeshModel.
+        const uint32_t flags18 = *reinterpret_cast<const uint32_t*>(localCar + kOffEntityFlags);
+        if ((flags18 & kEntityFlagRenderable) == 0u) {
+            return;
+        }
+        const uint32_t gridHandle = *reinterpret_cast<const uint32_t*>(localCar + 0x20ULL);
+        if (gridHandle == 0xFFFFFFFFu) {
+            return;
+        }
+        const uint8_t addedToRenderer = *reinterpret_cast<const uint8_t*>(localCar + 0x2345ULL);
+        const uintptr_t baseMeshModel = *reinterpret_cast<const uintptr_t*>(localCar + 0x640ULL);
+        if (addedToRenderer == 0u || !ru::seh::IsPlausibleUserPtr(baseMeshModel)) {
+            return;
+        }
+
+        const uint16_t classId = *reinterpret_cast<const uint16_t*>(kTiClientRaceVehicleEntity + 0x28ULL);
+        if (classId == 0u) {
+            return;
+        }
+
+        const uintptr_t slotAddr = reinterpret_cast<uintptr_t>(viewGroupSlot);
+        const uint32_t viewCount = *reinterpret_cast<const uint32_t*>(slotAddr + 0x20CULL);
+        if (viewCount == 0u || viewCount > 32u) {
+            return;
+        }
+
+        // Compute the eligible view mask matching EntityGrid::buildComponentCommand (0x14067F600)
+        // and EntityGrid::cullCellBatch (0x14067C410), deliberately excluding Envmap (cullViewType 6)
+        // so the player car never renders inside its own paint reflection cubemap.
+        const uint32_t flags24 = *reinterpret_cast<const uint32_t*>(localCar + 0x24ULL);
+        const bool allowShadow = ((flags18 >> 17) & 1u) != 0u;
+        const bool allowPlanar = (((flags18 >> 18) | (flags18 >> 17)) & 1u) != 0u;
+        const bool allowSec    = ((flags24 >> 2) & 1u) != 0u;
+
+        uint32_t desiredViewMask = 0u;
+        const auto* viewTypes = reinterpret_cast<const int32_t*>(slotAddr + 0x1320ULL);
+        for (uint32_t i = 0u; i < viewCount; ++i) {
+            const int32_t vt = viewTypes[i];
+            const uint32_t bit = 1u << i;
+            if (vt == 0) {
+                desiredViewMask |= bit;
+            } else if (vt == 2) {
+                if (allowShadow) {
+                    desiredViewMask |= bit;
+                }
+            } else if (vt == 4) {
+                if (allowPlanar) {
+                    desiredViewMask |= bit;
+                }
+            } else if (vt == 7) {
+                if (allowSec) {
+                    desiredViewMask |= bit;
+                }
+            }
+        }
+        if (desiredViewMask == 0u) {
+            return;
+        }
+
+        auto* outCountPtr = reinterpret_cast<uint32_t*>(slotAddr + 0x1480ULL);
+        const uint32_t outCount = *outCountPtr;
+        const uint32_t maxCount = *reinterpret_cast<const uint32_t*>(slotAddr + 0x1484ULL);
+        const uintptr_t outBufAddr = *reinterpret_cast<const uintptr_t*>(slotAddr + 0x1488ULL);
+        if (!ru::seh::IsPlausibleUserPtr(outBufAddr) || maxCount == 0u || maxCount > 262144u || outCount > maxCount) {
+            return;
+        }
+
+        auto* entries = reinterpret_cast<EntityGridVisibleEntry*>(outBufAddr);
+        const uint64_t targetPtr = static_cast<uint64_t>(localCar + 0x20ULL);
+        for (uint32_t i = 0u; i < outCount; ++i) {
+            if (entries[i].entityPtr == targetPtr) {
+                entries[i].viewMask |= desiredViewMask;
+                return;
+            }
+        }
+
+        if (outCount < maxCount) {
+            entries[outCount].entityPtr = targetPtr;
+            entries[outCount].viewMask  = desiredViewMask;
+            entries[outCount].classId   = classId;
+            entries[outCount].pad       = 0u;
+            *outCountPtr = outCount + 1u;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void __fastcall Hook_BucketEntitiesByType(void* genericEntityRenderer, void* viewGroupSlot) {
+    WorldHookCallGuard guard(g_worldActiveHookCalls);
+    if (g_worldActive.load(std::memory_order_acquire)) {
+        EnsurePlayerCarUnculledInViewGroupSeh(viewGroupSlot);
+    }
+    if (*g_hookBucketEntitiesByType) {
+        g_hookBucketEntitiesByType->fastcall<void>(genericEntityRenderer, viewGroupSlot);
+    }
+}
+
+void OnVehicleExtractMainVisMid(SafetyHookContext& ctx) {
+    WorldHookCallGuard guard(g_worldActiveHookCalls);
+    if (g_worldActive.load(std::memory_order_acquire)) {
+        // Force [rdi + 0x6C] = 1 while Photo Mode is active so flying inside or tight against
+        // the player car's OBB (or entering from Bumper/Hood cam) never hides the car chassis.
+        ctx.rax = (ctx.rax & ~0xFFULL) | 1ULL;
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -3179,6 +3335,35 @@ void InstallPhotoModeWorld() noexcept {
         g_hookLightPostPhysSync, kAddrLightPostPhysSync, kAddrLightPostPhysSyncEnd,
         kPrologueLightPostPhysSync, reinterpret_cast<void*>(&Hook_Light_OnPostPhysicsUpdateSync),
         "ClientRaceLightComponent::onPostPhysicsUpdateSync");
+    const bool okBucketCull = installOne(
+        g_hookBucketEntitiesByType, kAddrBucketEntitiesByType, kAddrBucketEntitiesByTypeEnd,
+        kPrologueBucketEntitiesByType, reinterpret_cast<void*>(&Hook_BucketEntitiesByType),
+        "GenericEntityRenderer::bucketEntitiesByType");
+
+    bool okVehMainVis = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrVehicleExtractMainVisSite,
+            kAddrVehicleExtractChunkBegin,
+            kAddrVehicleExtractChunkEnd,
+            "VehicleRenderHandler::extractRenderState(MainVis)",
+            true) &&
+        ru::hooks::VerifyPrologueBytes(
+            kAddrVehicleExtractMainVisSite,
+            kSigVehicleExtractMainVis,
+            sizeof(kSigVehicleExtractMainVis),
+            "VehicleRenderHandler::extractRenderState(MainVis)")) {
+        auto res = safetyhook::MidHook::create(
+            reinterpret_cast<void*>(kAddrVehicleExtractMainVisSite),
+            &OnVehicleExtractMainVisMid);
+        if (res) {
+            *g_hookVehicleExtractMainVis = std::move(*res);
+            okVehMainVis = true;
+        } else {
+            ru::log::Error(
+                "PhotoModeWorld: SafetyHookMid failed for VehicleRenderHandler::extractRenderState(MainVis) @ 0x%llX.",
+                static_cast<unsigned long long>(kAddrVehicleExtractMainVisSite));
+        }
+    }
 
     const bool okSeq = VerifyFunctionPdataAndPrologue(
         kAddrSeqUpdateSingle, kAddrSeqUpdateSingleEnd, kPrologueSeqUpdateSingle,
@@ -3204,9 +3389,10 @@ void InstallPhotoModeWorld() noexcept {
 
     g_worldHooksInstalled.store(true, std::memory_order_release);
     ru::log::Info(
-        "PhotoModeWorld: installed hooks (todUpd=%d todBlend=%d weather=%d driver=%d light=%d seq=%d floatTrack=%d valTrack=%d).",
+        "PhotoModeWorld: installed hooks (todUpd=%d todBlend=%d weather=%d driver=%d light=%d carCull=%d/%d seq=%d floatTrack=%d valTrack=%d).",
         okTodUpd ? 1 : 0, okTodBlend ? 1 : 0, okWeather ? 1 : 0,
         okDriver ? 1 : 0, okLight ? 1 : 0,
+        okBucketCull ? 1 : 0, okVehMainVis ? 1 : 0,
         okSeq ? 1 : 0, okFloatTrack ? 1 : 0, okValTrack ? 1 : 0);
 }
 
@@ -3263,6 +3449,12 @@ void ShutdownPhotoModeWorld() noexcept {
         return;
     }
 
+    if (*g_hookVehicleExtractMainVis) {
+        (void)g_hookVehicleExtractMainVis->disable();
+    }
+    if (*g_hookBucketEntitiesByType) {
+        (void)g_hookBucketEntitiesByType->disable();
+    }
     if (*g_hookLightPostPhysSync) {
         (void)g_hookLightPostPhysSync->disable();
     }
@@ -3280,6 +3472,12 @@ void ShutdownPhotoModeWorld() noexcept {
     }
 
     if (ru::hooks::DrainActiveCalls(g_worldActiveHookCalls, 200)) {
+        if (*g_hookVehicleExtractMainVis) {
+            g_hookVehicleExtractMainVis->reset();
+        }
+        if (*g_hookBucketEntitiesByType) {
+            g_hookBucketEntitiesByType->reset();
+        }
         if (*g_hookLightPostPhysSync) {
             g_hookLightPostPhysSync->reset();
         }
