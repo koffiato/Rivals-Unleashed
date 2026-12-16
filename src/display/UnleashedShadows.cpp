@@ -74,6 +74,8 @@ constexpr uintptr_t kOffWrsShadowmapQuality       = 0x0054ULL; // uint32_t (1 = 
 constexpr uintptr_t kOffWrsMultisampleCount       = 0x00A0ULL; // uint32_t (1 on Win32)
 constexpr uintptr_t kOffWrsTransShadowmapsEnable  = 0x00F1ULL; // uint8_t
 
+// SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
+constexpr uintptr_t kSafetyHookMidRspShift        = sizeof(uintptr_t);
 constexpr uintptr_t kOffStackUseTransitionBlend   = 0x0030ULL; // [rsp + 0x30] uint8_t
 constexpr uintptr_t kOffFrameTransTex             = 0x0050ULL; // [rbp + 0x50] Dx11Texture*
 constexpr uintptr_t kOffFrameSliceIndex           = 0x1518ULL; // [rbp + 0x1518] uint32_t param_8
@@ -1438,7 +1440,7 @@ bool ExtractSliceContextSeh(const SafetyHookContext& ctx, ShadowSliceContext& ou
         const uintptr_t renderCtxAddr  = static_cast<uintptr_t>(ctx.rdi);
         const uintptr_t drawParamsAddr = static_cast<uintptr_t>(ctx.rdx);
         const uintptr_t lightRendAddr  = static_cast<uintptr_t>(ctx.rsi);
-        const uintptr_t rspAddr        = static_cast<uintptr_t>(ctx.rsp);
+        const uintptr_t rspAddr        = static_cast<uintptr_t>(ctx.rsp) + kSafetyHookMidRspShift;
         const uintptr_t rbpAddr        = static_cast<uintptr_t>(ctx.rbp);
 
         if (!ru::seh::IsPlausibleUserPtr(renderCtxAddr) ||
