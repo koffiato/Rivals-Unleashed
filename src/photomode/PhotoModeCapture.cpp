@@ -1909,18 +1909,23 @@ void InstallPhotoModeCapture() noexcept {
     }
 
     g_workerStop.store(false, std::memory_order_release);
-    g_workerWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!g_workerWakeEvent) {
+    HANDLE wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!wakeEvent) {
         log::Error("PhotoModeCapture: CreateEventW failed (err=%lu).", GetLastError());
         g_installed.store(false, std::memory_order_release);
         return;
     }
+    AcquireSRWLockExclusive(&g_queueLock);
+    g_workerWakeEvent = wakeEvent;
+    ReleaseSRWLockExclusive(&g_queueLock);
 
     g_workerThread = CreateThread(nullptr, 0, &CaptureWorkerThreadProc, nullptr, 0, nullptr);
     if (!g_workerThread) {
         log::Error("PhotoModeCapture: CreateThread failed (err=%lu).", GetLastError());
-        CloseHandle(g_workerWakeEvent);
+        AcquireSRWLockExclusive(&g_queueLock);
         g_workerWakeEvent = nullptr;
+        ReleaseSRWLockExclusive(&g_queueLock);
+        CloseHandle(wakeEvent);
         g_installed.store(false, std::memory_order_release);
         return;
     }
@@ -1932,13 +1937,26 @@ void InstallPhotoModeCapture() noexcept {
             kAddrDrawViewPreResample,
             &MidHook_DrawViewPreResample,
             "WorldRenderer::drawView (PhotoModeCapture)")) {
+        AcquireSRWLockExclusive(&g_queueLock);
         g_workerStop.store(true, std::memory_order_release);
-        SetEvent(g_workerWakeEvent);
-        WaitForSingleObject(g_workerThread, 1000U);
+        HANDLE rollbackWake = g_workerWakeEvent;
+        ReleaseSRWLockExclusive(&g_queueLock);
+        if (rollbackWake) {
+            SetEvent(rollbackWake);
+        }
+        const bool threadExited = (WaitForSingleObject(g_workerThread, 1000U) == WAIT_OBJECT_0);
         CloseHandle(g_workerThread);
         g_workerThread = nullptr;
-        CloseHandle(g_workerWakeEvent);
-        g_workerWakeEvent = nullptr;
+        if (threadExited) {
+            AcquireSRWLockExclusive(&g_queueLock);
+            if (g_workerWakeEvent) {
+                CloseHandle(g_workerWakeEvent);
+                g_workerWakeEvent = nullptr;
+            }
+            ReleaseSRWLockExclusive(&g_queueLock);
+        } else {
+            log::Warn("PhotoModeCapture: worker thread did not exit during install rollback; retaining wake event.");
+        }
         g_installed.store(false, std::memory_order_release);
         return;
     }
