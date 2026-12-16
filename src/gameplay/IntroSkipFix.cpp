@@ -721,10 +721,10 @@ size_t GetDimeEventByteSize(uint32_t eventId) noexcept {
     }
 }
 
-void __fastcall Hooked_DimeEnqueueEvent(void* dimeMgr, const void* evtSrc) {
+int32_t __fastcall Hooked_DimeEnqueueEvent(void* dimeMgr, const void* evtSrc) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeOnlineSecCalls);
     if (!dimeMgr || !evtSrc) {
-        return;
+        return -1;
     }
 
     uint32_t eventId = 0u;
@@ -735,14 +735,14 @@ void __fastcall Hooked_DimeEnqueueEvent(void* dimeMgr, const void* evtSrc) {
         !ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(dimeMgr) + 0x08ULL, adapter) || !adapter ||
         !ru::seh::SafeReadPtr(adapter, adapterVt) || !adapterVt ||
         !ru::seh::SafeReadPtr(adapterVt, getAllocFn) || !getAllocFn) {
-        return;
+        return -1;
     }
 
     const size_t evtSize = GetDimeEventByteSize(eventId);
     using FnGetAlloc = void*(__fastcall*)(void* adapterObj, uint32_t flags);
     void* const alloc = reinterpret_cast<FnGetAlloc>(getAllocFn)(reinterpret_cast<void*>(adapter), 0u);
     if (!alloc) {
-        return;
+        return -1;
     }
 
     uintptr_t allocVt = 0;
@@ -751,23 +751,23 @@ void __fastcall Hooked_DimeEnqueueEvent(void* dimeMgr, const void* evtSrc) {
     if (!ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(alloc), allocVt) || !allocVt ||
         !ru::seh::SafeReadPtr(allocVt + 0x10ULL, allocFn) || !allocFn ||
         !ru::seh::SafeReadPtr(allocVt + 0x18ULL, freeFn) || !freeFn) {
-        return;
+        return -1;
     }
 
     using FnCoreAlloc = void*(__fastcall*)(void* allocObj, size_t size, const char* name, uint32_t flags);
     using FnCoreFree  = void(__fastcall*)(void* allocObj, void* block, size_t size);
     void* const copy = reinterpret_cast<FnCoreAlloc>(allocFn)(alloc, evtSize, nullptr, 0u);
     if (!copy) {
-        return;
+        return -1;
     }
 
     if (evtSize > 0u) {
         std::memcpy(copy, evtSrc, evtSize);
     }
 
-    using FnDimeQueuePush = int64_t(__fastcall*)(void* queueObj, void* evtPtr);
+    using FnDimeQueuePush = int32_t(__fastcall*)(void* queueObj, void* evtPtr);
     void* const queueObj = reinterpret_cast<uint8_t*>(dimeMgr) + 0x1D8ULL;
-    const int64_t pushRes = reinterpret_cast<FnDimeQueuePush>(kAddrDimeQueuePushBegin)(queueObj, copy);
+    const int32_t pushRes = reinterpret_cast<FnDimeQueuePush>(kAddrDimeQueuePushBegin)(queueObj, copy);
     if (pushRes != 0) {
         reinterpret_cast<FnCoreFree>(freeFn)(alloc, copy, 0u);
         const uint32_t n = g_dimeQueueOverflowFreeCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -776,6 +776,7 @@ void __fastcall Hooked_DimeEnqueueEvent(void* dimeMgr, const void* evtSrc) {
                       eventId, n);
         }
     }
+    return pushRes;
 }
 
 uint64_t __fastcall Hooked_DimeDisconnectedHandleEvent(void* state, void* evt) {
