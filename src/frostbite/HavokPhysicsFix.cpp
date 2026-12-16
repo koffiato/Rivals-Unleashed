@@ -193,8 +193,16 @@ void InstallHavokPhysicsFixes() {
 }
 
 void ShutdownHavokPhysicsFixes() {
-    g_getSubtypeHook->reset();
-    (void)hooks::DrainActiveCalls(g_activeHavokCalls, 250);
+    if (*g_getSubtypeHook) {
+        (void)g_getSubtypeHook->disable();
+    }
+    if (hooks::DrainActiveCalls(g_activeHavokCalls, 250)) {
+        if (*g_getSubtypeHook) {
+            g_getSubtypeHook->reset();
+        }
+    } else {
+        log::Warn("HavokPhysicsFix: shutdown drain timed out; retaining disabled trampoline.");
+    }
 
     if (g_toiSizeApplied.exchange(false, std::memory_order_acq_rel)) {
         RevertVerifiedCodePatch(kToiQueueSizePatch);

@@ -686,42 +686,56 @@ void InstallEaAudioCoreFixes() {
 }
 
 void ShutdownEaAudioCoreFixes() {
-    if (g_scopeUpdateNopApplied.exchange(false, std::memory_order_acq_rel)) {
-        (void)mem::PatchBytesVerified(
-            kAddrScopeUpdateNopSite,
-            kPatchedScopeUpdateNop13,
-            kExpectedScopeUpdateUnlocked,
-            sizeof(kExpectedScopeUpdateUnlocked),
-            "SoundScopeManager::update(Restore)");
+    ru::NoDestruct<SafetyHookMid>* const kHooks[] = {
+        &g_fftGrowHook,
+        &g_spsCtorHook,
+        &g_scopeUpdateCsHook,
+        &g_setStrategyHook,
+        &g_dec4NullHook,
+        &g_esp0NullHook,
+        &g_dec2NullHook,
+        &g_dec1NullHook,
+        &g_p6b0NullHook,
+        &g_p8s0NullHook,
+        &g_p2l0NullHook,
+        &g_p2b0NullHook,
+        &g_p6l0NullHook,
+        &g_xas1NullHook,
+        &g_pfn0NullHook,
+        &g_p8u0NullHook,
+        &g_eaLayer3NullHook,
+    };
+
+    for (auto* hook : kHooks) {
+        if (*hook && **hook) {
+            (void)(*hook)->disable();
+        }
     }
 
-    g_fftGrowHook->reset();
-    g_spsCtorHook->reset();
-    g_scopeUpdateCsHook->reset();
-    g_setStrategyHook->reset();
-    g_dec4NullHook->reset();
-    g_esp0NullHook->reset();
-    g_dec2NullHook->reset();
-    g_dec1NullHook->reset();
-    g_p6b0NullHook->reset();
-    g_p8s0NullHook->reset();
-    g_p2l0NullHook->reset();
-    g_p2b0NullHook->reset();
-    g_p6l0NullHook->reset();
-    g_xas1NullHook->reset();
-    g_pfn0NullHook->reset();
-    g_p8u0NullHook->reset();
-    g_eaLayer3NullHook->reset();
-
-    (void)hooks::DrainActiveCalls(g_activeAudioCoreCalls, 250);
-
-    if (g_esp0MovzxApplied.exchange(false, std::memory_order_acq_rel)) {
-        (void)mem::PatchBytesVerified(
-            kAddrEsp0MovsxSite,
-            kPatchedEsp0Movzx,
-            kExpectedEsp0Movsx,
-            sizeof(kExpectedEsp0Movsx),
-            "Esp0Decoder::decodeBlock(Restore)");
+    if (hooks::DrainActiveCalls(g_activeAudioCoreCalls, 250)) {
+        for (auto* hook : kHooks) {
+            if (*hook && **hook) {
+                (*hook)->reset();
+            }
+        }
+        if (g_scopeUpdateNopApplied.exchange(false, std::memory_order_acq_rel)) {
+            (void)mem::PatchBytesVerified(
+                kAddrScopeUpdateNopSite,
+                kPatchedScopeUpdateNop13,
+                kExpectedScopeUpdateUnlocked,
+                sizeof(kExpectedScopeUpdateUnlocked),
+                "SoundScopeManager::update(Restore)");
+        }
+        if (g_esp0MovzxApplied.exchange(false, std::memory_order_acq_rel)) {
+            (void)mem::PatchBytesVerified(
+                kAddrEsp0MovsxSite,
+                kPatchedEsp0Movzx,
+                kExpectedEsp0Movsx,
+                sizeof(kExpectedEsp0Movsx),
+                "Esp0Decoder::decodeBlock(Restore)");
+        }
+    } else {
+        log::Warn("EaAudioCoreFix: shutdown drain timed out; retaining disabled trampolines.");
     }
 }
 

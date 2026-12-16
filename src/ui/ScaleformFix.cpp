@@ -297,12 +297,18 @@ void InstallScaleformFixes() {
 }
 
 void ShutdownScaleformFixes() {
-    g_declDictHook->reset();
-    g_beginGradLoopHook->reset();
-    g_beginGradAllocHook->reset();
+    if (*g_declDictHook)       (void)g_declDictHook->disable();
+    if (*g_beginGradLoopHook)  (void)g_beginGradLoopHook->disable();
+    if (*g_beginGradAllocHook) (void)g_beginGradAllocHook->disable();
 
-    (void)hooks::DrainActiveCalls(g_activeScaleformCalls, 250);
-    g_gasHelpersVerified.store(false, std::memory_order_release);
+    if (hooks::DrainActiveCalls(g_activeScaleformCalls, 250)) {
+        if (*g_declDictHook)       g_declDictHook->reset();
+        if (*g_beginGradLoopHook)  g_beginGradLoopHook->reset();
+        if (*g_beginGradAllocHook) g_beginGradAllocHook->reset();
+        g_gasHelpersVerified.store(false, std::memory_order_release);
+    } else {
+        log::Warn("ScaleformFix: shutdown drain timed out; retaining disabled trampolines.");
+    }
 }
 
 } // namespace ru::ui

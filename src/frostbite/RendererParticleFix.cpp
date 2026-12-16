@@ -121,16 +121,23 @@ struct PerlinNoiseParams {
 static_assert(sizeof(PerlinNoiseParams) == 16u);
 static_assert(std::is_trivially_copyable_v<PerlinNoiseParams>);
 
-// Cache-line isolated per-thread slot avoids cross-core atomic contention on
-// hot per-particle PerlinNoise3D::sample calls while keeping safe drain.
+// Cache-line isolated per-thread turbulence parameter slot.
 struct alignas(64) TurbTlsSlot {
-    PerlinNoiseParams     params{1u, 5u, 0.5f, 0.5079365f};
-    std::atomic<uint32_t> activeCalls{0u};
-    uint8_t               pad[44]{};
+    PerlinNoiseParams params{1u, 5u, 0.5f, 0.5079365f};
+    uint8_t           pad[48]{};
 };
 static_assert(sizeof(TurbTlsSlot) == 64u);
 
-constexpr uint32_t kTurbPoolSlots = 256u;
+// Cache-line striped active-call counters cover the entire hkPerlinNoiseSample body
+// (including g_turbTlsIndex / TlsGetValue) without cross-core atomic contention.
+struct alignas(64) PaddedActiveCounter {
+    std::atomic<uint32_t> count{0u};
+    uint8_t               pad[60]{};
+};
+static_assert(sizeof(PaddedActiveCounter) == 64u);
+
+constexpr uint32_t kTurbPoolSlots       = 256u;
+constexpr uint32_t kPerlinStripeCount   = 16u;
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
@@ -143,7 +150,7 @@ ru::NoDestruct<SafetyHookMid>    g_meshPtTurbHook{};
 
 std::atomic<uint32_t> g_activeCollectCalls{0u};
 std::atomic<uint32_t> g_activeTurbSetupCalls{0u};
-std::atomic<uint32_t> g_activeFallbackNoiseCalls{0u};
+PaddedActiveCounter   g_perlinSampleStripes[kPerlinStripeCount]{};
 std::atomic<uint32_t> g_overflowSavedCount{0u};
 std::atomic<bool>     g_linearAllocVerified{false};
 std::atomic<DWORD>    g_turbTlsIndex{TLS_OUT_OF_INDEXES};
@@ -322,6 +329,9 @@ void OnMeshPtTurbulanceMid(SafetyHookContext& ctx) {
 }
 
 void __fastcall hkPerlinNoiseSample(const void* self, const float* pos, float* outVal) {
+    const uint32_t stripeIdx = (GetCurrentThreadId() >> 2u) & (kPerlinStripeCount - 1u);
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_perlinSampleStripes[stripeIdx].count);
+
     TurbTlsSlot* slot = nullptr;
     if (self == reinterpret_cast<const void*>(kAddrGlobalPerlinNoise)) {
         const DWORD tlsIdx = g_turbTlsIndex.load(std::memory_order_acquire);
@@ -331,12 +341,10 @@ void __fastcall hkPerlinNoiseSample(const void* self, const float* pos, float* o
     }
 
     if (slot) {
-        ru::hooks::ScopedActiveCall<uint32_t> slotGuard(slot->activeCalls);
         g_perlinSampleHook->call<void>(&slot->params, pos, outVal);
         return;
     }
 
-    ru::hooks::ScopedActiveCall<uint32_t> fallbackGuard(g_activeFallbackNoiseCalls);
     g_perlinSampleHook->call<void>(self, pos, outVal);
 }
 
@@ -393,18 +401,11 @@ void InstallRendererParticleFixes() {
 
     bool turbOk = false;
     {
+        // Install the 3 PtTurbulance mid-hooks (tracked by g_activeTurbSetupCalls) BEFORE
+        // PerlinNoise3D::sample so any rollback only unwinds hooks covered by txTurb's drain counter.
         ru::hooks::HookTransaction txTurb;
         txTurb.SetDrainCounter(&g_activeTurbSetupCalls, 200);
         turbOk =
-            txTurb.AddInlineVerified(
-                g_perlinSampleHook,
-                kAddrPerlinNoiseSample,
-                kAddrPerlinNoiseSampleEnd,
-                kSigPerlinNoiseSample,
-                sizeof(kSigPerlinNoiseSample),
-                reinterpret_cast<void*>(&hkPerlinNoiseSample),
-                "PerlinNoise3D::sample",
-                true) &&
             txTurb.AddMidVerified(
                 g_ribbonPtTurbHook,
                 kAddrRibbonPtTurbSite,
@@ -425,7 +426,16 @@ void InstallRendererParticleFixes() {
                 kSigMeshPtTurb,
                 sizeof(kSigMeshPtTurb),
                 &OnMeshPtTurbulanceMid,
-                "EmitterInstance::simulate(Mesh PtTurbulance)");
+                "EmitterInstance::simulate(Mesh PtTurbulance)") &&
+            txTurb.AddInlineVerified(
+                g_perlinSampleHook,
+                kAddrPerlinNoiseSample,
+                kAddrPerlinNoiseSampleEnd,
+                kSigPerlinNoiseSample,
+                sizeof(kSigPerlinNoiseSample),
+                reinterpret_cast<void*>(&hkPerlinNoiseSample),
+                "PerlinNoise3D::sample",
+                true);
 
         if (turbOk) {
             txTurb.Commit();
@@ -435,38 +445,66 @@ void InstallRendererParticleFixes() {
     if (turbOk) {
         log::Info("RendererParticleFix: installed PtTurbulance per-thread noise isolation (Ribbon/QuadPoint/Mesh + PerlinNoise3D::sample).");
     } else {
-        (void)hooks::DrainActiveCalls(g_activeFallbackNoiseCalls, 250);
-        const uint32_t usedSlots = (std::min)(g_turbPoolNext.load(std::memory_order_acquire), kTurbPoolSlots);
-        for (uint32_t i = 0u; i < usedSlots; ++i) {
-            (void)hooks::DrainActiveCalls(g_turbPool[i].activeCalls, 250);
+        const bool setupDrained = hooks::DrainActiveCalls(g_activeTurbSetupCalls, 250);
+        bool perlinDrained = true;
+        for (uint32_t i = 0u; i < kPerlinStripeCount; ++i) {
+            if (!hooks::DrainActiveCalls(g_perlinSampleStripes[i].count, 250)) {
+                perlinDrained = false;
+            }
         }
-        g_turbTlsIndex.store(TLS_OUT_OF_INDEXES, std::memory_order_release);
-        TlsFree(tlsIdx);
+        if (setupDrained && perlinDrained) {
+            const DWORD idxToFree = g_turbTlsIndex.exchange(TLS_OUT_OF_INDEXES, std::memory_order_acq_rel);
+            if (idxToFree != TLS_OUT_OF_INDEXES) {
+                TlsFree(idxToFree);
+            }
+        }
         log::Warn("RendererParticleFix: PtTurbulance hook transaction rolled back.");
     }
 }
 
 void ShutdownRendererParticleFixes() {
-    g_ribbonPtTurbHook->reset();
-    g_quadPtTurbHook->reset();
-    g_meshPtTurbHook->reset();
-    g_perlinSampleHook->reset();
-    g_collectDrawListsHook->reset();
+    if (*g_ribbonPtTurbHook)     (void)g_ribbonPtTurbHook->disable();
+    if (*g_quadPtTurbHook)       (void)g_quadPtTurbHook->disable();
+    if (*g_meshPtTurbHook)       (void)g_meshPtTurbHook->disable();
+    if (*g_perlinSampleHook)     (void)g_perlinSampleHook->disable();
+    if (*g_collectDrawListsHook) (void)g_collectDrawListsHook->disable();
 
-    (void)hooks::DrainActiveCalls(g_activeCollectCalls, 250);
-    (void)hooks::DrainActiveCalls(g_activeTurbSetupCalls, 250);
-    (void)hooks::DrainActiveCalls(g_activeFallbackNoiseCalls, 250);
-
-    const uint32_t usedSlots = (std::min)(g_turbPoolNext.load(std::memory_order_acquire), kTurbPoolSlots);
-    for (uint32_t i = 0u; i < usedSlots; ++i) {
-        (void)hooks::DrainActiveCalls(g_turbPool[i].activeCalls, 250);
+    const bool collectDrained   = hooks::DrainActiveCalls(g_activeCollectCalls, 250);
+    const bool turbSetupDrained = hooks::DrainActiveCalls(g_activeTurbSetupCalls, 250);
+    bool perlinDrained = true;
+    for (uint32_t i = 0u; i < kPerlinStripeCount; ++i) {
+        if (!hooks::DrainActiveCalls(g_perlinSampleStripes[i].count, 250)) {
+            perlinDrained = false;
+        }
     }
 
-    const DWORD tlsIdx = g_turbTlsIndex.exchange(TLS_OUT_OF_INDEXES, std::memory_order_acq_rel);
-    if (tlsIdx != TLS_OUT_OF_INDEXES) {
-        TlsFree(tlsIdx);
+    if (collectDrained) {
+        if (*g_collectDrawListsHook) g_collectDrawListsHook->reset();
+        g_linearAllocVerified.store(false, std::memory_order_release);
+    } else {
+        log::Warn("RendererParticleFix: collectDrawLists drain timed out; retaining disabled trampoline.");
     }
-    g_linearAllocVerified.store(false, std::memory_order_release);
+
+    if (turbSetupDrained) {
+        if (*g_ribbonPtTurbHook) g_ribbonPtTurbHook->reset();
+        if (*g_quadPtTurbHook)   g_quadPtTurbHook->reset();
+        if (*g_meshPtTurbHook)   g_meshPtTurbHook->reset();
+    } else {
+        log::Warn("RendererParticleFix: PtTurbulance setup drain timed out; retaining disabled trampolines.");
+    }
+
+    if (perlinDrained) {
+        if (*g_perlinSampleHook) g_perlinSampleHook->reset();
+    } else {
+        log::Warn("RendererParticleFix: PerlinNoise3D::sample drain timed out; retaining disabled trampoline.");
+    }
+
+    if (turbSetupDrained && perlinDrained) {
+        const DWORD tlsIdx = g_turbTlsIndex.exchange(TLS_OUT_OF_INDEXES, std::memory_order_acq_rel);
+        if (tlsIdx != TLS_OUT_OF_INDEXES) {
+            TlsFree(tlsIdx);
+        }
+    }
 }
 
 } // namespace ru::frostbite
