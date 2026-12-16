@@ -1071,62 +1071,77 @@ bool TryReadGstRenderResolutionSeh(uint32_t& outWidth, uint32_t& outHeight) noex
         return false;
     }
 
-    __try {
-        const uintptr_t mgr = *reinterpret_cast<const uintptr_t*>(kProfileOptionsMgrGlobalPtr);
-        if (mgr < 0x10000ULL || mgr > 0x00007FFFFFFEFFFFULL) {
-            return false;
-        }
-        // Category 1 = GstRender (mgr + 1*0x60 + 0x10 = mgr + 0x70, verified @ 0x1402A984A & 0x140984337).
-        void* gstRenderMap = reinterpret_cast<void*>(mgr + 0x70ULL);
-        auto getFloat = reinterpret_cast<ProfileOptionGetFloatFn>(kAddrProfileOptionGetFloat);
-        const float w = getFloat(gstRenderMap, "ResolutionWidth", 0.0f);
-        const float h = getFloat(gstRenderMap, "ResolutionHeight", 0.0f);
-        if (std::isfinite(w) && std::isfinite(h) && w >= 320.0f && h >= 200.0f && w <= 16384.0f && h <= 16384.0f) {
-            outWidth  = static_cast<uint32_t>(std::lround(w));
-            outHeight = static_cast<uint32_t>(std::lround(h));
-            return true;
-        }
-        return false;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        outWidth  = 0;
-        outHeight = 0;
+    // Validate ProfileOptionsManager and GstRender hash-table header BEFORE calling
+    // ProfileOptionsCategory::getFloat (acquires CS; SEH unwind skips unlock under /EHs).
+    uintptr_t mgr = 0;
+    if (!ru::seh::SafeReadPtr(kProfileOptionsMgrGlobalPtr, mgr) ||
+        !ru::seh::IsPlausibleAlignedPtr(mgr, 8u)) {
         return false;
     }
+    // Category 1 = GstRender (mgr + 1*0x60 + 0x10 = mgr + 0x70, verified @ 0x1402A984A & 0x140984337).
+    const uintptr_t gstRenderAddr = mgr + 0x70ULL;
+    uintptr_t bucketsPtr = 0;
+    uint32_t bucketCount = 0;
+    if (!ru::seh::SafeReadPtr(gstRenderAddr + 0x38ULL, bucketsPtr) ||
+        !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
+        !ru::seh::SafeReadU32(gstRenderAddr + 0x40ULL, bucketCount) ||
+        bucketCount == 0u || bucketCount > 65536u) {
+        return false;
+    }
+
+    auto getFloat = reinterpret_cast<ProfileOptionGetFloatFn>(kAddrProfileOptionGetFloat);
+    void* const gstRenderMap = reinterpret_cast<void*>(gstRenderAddr);
+    const float w = getFloat(gstRenderMap, "ResolutionWidth", 0.0f);
+    const float h = getFloat(gstRenderMap, "ResolutionHeight", 0.0f);
+    if (std::isfinite(w) && std::isfinite(h) && w >= 320.0f && h >= 200.0f && w <= 16384.0f && h <= 16384.0f) {
+        outWidth  = static_cast<uint32_t>(std::lround(w));
+        outHeight = static_cast<uint32_t>(std::lround(h));
+        return true;
+    }
+    return false;
 }
 
 bool SyncDxDisplaySettingsResolutionSeh(uint32_t& ioWidth, uint32_t& ioHeight, bool writeTarget) noexcept {
     if (!ru::mem::IsMainExecutableRivalsX64()) {
         return false;
     }
-    __try {
-        const uintptr_t settingsMgr = *reinterpret_cast<const uintptr_t*>(kSettingsManagerSingleton);
-        if (settingsMgr < 0x10000ULL || settingsMgr > 0x00007FFFFFFEFFFFULL) {
-            return false;
-        }
-        auto getContainer = reinterpret_cast<SettingsGetContainerFn>(kAddrSettingsGetContainer);
-        auto* dxDisp = static_cast<uint8_t*>(
-            getContainer(settingsMgr, reinterpret_cast<const fb::TypeInfo*>(kClassInfoDxDisplaySettings)));
-        const auto addr = reinterpret_cast<uintptr_t>(dxDisp);
-        if (addr < 0x10000ULL || addr > 0x00007FFFFFFEFFFFULL) {
-            return false;
-        }
-        // Verified DxDisplaySettings offsets (#209): +0x28 FullscreenHeight, +0x2C FullscreenWidth.
-        auto* fsHeight = reinterpret_cast<uint32_t*>(dxDisp + 0x28ULL);
-        auto* fsWidth  = reinterpret_cast<uint32_t*>(dxDisp + 0x2CULL);
-        if (writeTarget && ioWidth >= 320u && ioHeight >= 200u) {
-            *fsWidth  = ioWidth;
-            *fsHeight = ioHeight;
-            return true;
-        }
-        if (*fsWidth >= 320u && *fsHeight >= 200u && *fsWidth <= 16384u && *fsHeight <= 16384u) {
-            ioWidth  = *fsWidth;
-            ioHeight = *fsHeight;
-            return true;
-        }
-        return false;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    // Validate SettingsManager and its hash-table header (+0xA8 buckets, +0xB0 bucketCount)
+    // BEFORE calling SettingsManager::getContainer (acquires +0x40 CS; SEH unwind skips unlock under /EHs).
+    uintptr_t settingsMgr = 0;
+    uintptr_t bucketsPtr  = 0;
+    uint32_t bucketCount  = 0;
+    if (!ru::seh::SafeReadPtr(kSettingsManagerSingleton, settingsMgr) ||
+        !ru::seh::IsPlausibleAlignedPtr(settingsMgr, 8u) ||
+        !ru::seh::SafeReadPtr(settingsMgr + 0xA8ULL, bucketsPtr) ||
+        !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
+        !ru::seh::SafeReadU32(settingsMgr + 0xB0ULL, bucketCount) ||
+        bucketCount == 0u || bucketCount > 65536u) {
         return false;
     }
+
+    auto getContainer = reinterpret_cast<SettingsGetContainerFn>(kAddrSettingsGetContainer);
+    auto* dxDisp = static_cast<uint8_t*>(
+        getContainer(settingsMgr, reinterpret_cast<const fb::TypeInfo*>(kClassInfoDxDisplaySettings)));
+    const auto addr = reinterpret_cast<uintptr_t>(dxDisp);
+    if (!ru::seh::IsPlausibleAlignedPtr(addr, 8u)) {
+        return false;
+    }
+
+    // Verified DxDisplaySettings offsets (#209): +0x28 FullscreenHeight, +0x2C FullscreenWidth.
+    if (writeTarget && ioWidth >= 320u && ioHeight >= 200u) {
+        return ru::seh::WriteFieldSafeNoProtect<uint32_t>(addr + 0x2CULL, ioWidth) &&
+               ru::seh::WriteFieldSafeNoProtect<uint32_t>(addr + 0x28ULL, ioHeight);
+    }
+    uint32_t fsHeight = 0;
+    uint32_t fsWidth  = 0;
+    if (ru::seh::SafeReadU32(addr + 0x28ULL, fsHeight) &&
+        ru::seh::SafeReadU32(addr + 0x2CULL, fsWidth) &&
+        fsWidth >= 320u && fsHeight >= 200u && fsWidth <= 16384u && fsHeight <= 16384u) {
+        ioWidth  = fsWidth;
+        ioHeight = fsHeight;
+        return true;
+    }
+    return false;
 }
 
 struct AsyncWindowPosParams {

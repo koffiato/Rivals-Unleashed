@@ -1551,12 +1551,20 @@ void EnsureSettingsMetadataResolved() {
 }
 
 void* QuerySettingsContainerSeh(uintptr_t settingsMgr, const fb::ClassInfo* ci) noexcept {
-    __try {
-        auto getContainer = reinterpret_cast<FnGetContainer>(kAddrSettingsGetContainer);
-        return getContainer(settingsMgr, ci);
-    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
+    // Validate SettingsManager and its hash-table header (+0xA8 buckets, +0xB0 bucketCount)
+    // BEFORE calling SettingsManager::getContainer (acquires +0x40 CS; SEH unwind skips unlock under /EHs).
+    uintptr_t bucketsPtr = 0;
+    uint32_t bucketCount = 0;
+    if (!ci ||
+        !ru::seh::IsPlausibleAlignedPtr(settingsMgr, 8u) ||
+        !ru::seh::SafeReadPtr(settingsMgr + 0xA8ULL, bucketsPtr) ||
+        !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
+        !ru::seh::SafeReadU32(settingsMgr + 0xB0ULL, bucketCount) ||
+        bucketCount == 0u || bucketCount > 65536u) {
         return nullptr;
     }
+    auto getContainer = reinterpret_cast<FnGetContainer>(kAddrSettingsGetContainer);
+    return getContainer(settingsMgr, ci);
 }
 
 void ClampVisualTerrainSettingsLocked(uint8_t* bytes, uint32_t waitFrames, const char* sourceTag) {

@@ -264,30 +264,57 @@ void EnsureLoadingSyncInitialized() {
     });
 }
 
-bool ApplyLoadingStreamingSettingsSeh(SyncApplyResult* outResult) noexcept {
-    __try {
-        void* settingsMgr = *reinterpret_cast<void* const*>(kSettingsManagerSingleton);
-        const bool validMgr = IsCanonicalUserPtr(reinterpret_cast<uintptr_t>(settingsMgr));
-        const bool canGetContainer = g_canCallGetContainer.load(std::memory_order_acquire);
-        const auto getContainer = reinterpret_cast<FnSettingsGetCont>(kAddrSettingsGetContainer);
+uintptr_t QueryValidatedSettingsContainer(const fb::ClassInfo* ci) noexcept {
+    if (!ci || !g_canCallGetContainer.load(std::memory_order_acquire)) {
+        return 0;
+    }
+    // Validate SettingsManager and its hash-table header (+0xA8 buckets, +0xB0 bucketCount)
+    // BEFORE calling SettingsManager::getContainer (acquires +0x40 CS; SEH unwind skips unlock under /EHs).
+    uintptr_t settingsMgr = 0;
+    uintptr_t bucketsPtr  = 0;
+    uint32_t bucketCount  = 0;
+    if (!ru::seh::SafeReadPtr(kSettingsManagerSingleton, settingsMgr) ||
+        !ru::seh::IsPlausibleAlignedPtr(settingsMgr, 8u) ||
+        !ru::seh::SafeReadPtr(settingsMgr + 0xA8ULL, bucketsPtr) ||
+        !ru::seh::IsPlausibleAlignedPtr(bucketsPtr, 8u) ||
+        !ru::seh::SafeReadU32(settingsMgr + 0xB0ULL, bucketCount) ||
+        bucketCount == 0u || bucketCount > 65536u) {
+        return 0;
+    }
+    const auto getContainer = reinterpret_cast<FnSettingsGetCont>(kAddrSettingsGetContainer);
+    return reinterpret_cast<uintptr_t>(getContainer(reinterpret_cast<void*>(settingsMgr), ci));
+}
 
-        // 1. TextureStreamingSettings::MaxPendingLoadCount / MaxPendingUnloadCount (4 -> 64)
-        uintptr_t texAddr = *reinterpret_cast<const uintptr_t*>(kGlobalTextureStreamingSetPtr);
-        if (!IsCanonicalUserPtr(texAddr) && validMgr && canGetContainer) {
-            texAddr = reinterpret_cast<uintptr_t>(
-                getContainer(settingsMgr, reinterpret_cast<const fb::ClassInfo*>(kClassInfoTextureStreamSet)));
-        }
-        if (IsCanonicalUserPtr(texAddr) &&
-            *reinterpret_cast<const uintptr_t*>(texAddr) == kVtableTextureStreamSet) {
-            auto* maxLoad   = reinterpret_cast<uint32_t*>(texAddr + kOffTexMaxPendingLoad);
-            auto* maxUnload = reinterpret_cast<uint32_t*>(texAddr + kOffTexMaxPendingUnload);
-            const uint32_t curLoad    = *maxLoad;
-            const uint32_t curUnload  = *maxUnload;
+bool ApplyLoadingStreamingSettingsSeh(SyncApplyResult* outResult) noexcept {
+    // 1. Resolve TextureStreamingSettings and MeshStreamingSettings pointers outside SEH
+    //    so lock-taking SettingsManager::getContainer never runs inside __try.
+    uintptr_t texAddr = 0;
+    (void)ru::seh::SafeReadPtr(kGlobalTextureStreamingSetPtr, texAddr);
+    if (!IsCanonicalUserPtr(texAddr)) {
+        texAddr = QueryValidatedSettingsContainer(
+            reinterpret_cast<const fb::ClassInfo*>(kClassInfoTextureStreamSet));
+    }
+
+    uintptr_t meshAddr = 0;
+    (void)ru::seh::SafeReadPtr(kGlobalMeshStreamingSetPtr, meshAddr);
+    if (!IsCanonicalUserPtr(meshAddr)) {
+        meshAddr = QueryValidatedSettingsContainer(
+            reinterpret_cast<const fb::ClassInfo*>(kClassInfoMeshStreamSet));
+    }
+
+    uintptr_t texVft = 0;
+    if (IsCanonicalUserPtr(texAddr) &&
+        ru::seh::SafeReadPtr(texAddr, texVft) &&
+        texVft == kVtableTextureStreamSet) {
+        uint32_t curLoad   = 0;
+        uint32_t curUnload = 0;
+        if (ru::seh::SafeReadU32(texAddr + kOffTexMaxPendingLoad, curLoad) &&
+            ru::seh::SafeReadU32(texAddr + kOffTexMaxPendingUnload, curUnload)) {
             const uint32_t nextLoad   = std::clamp(std::max(curLoad, kTargetTexturePendingLoads), 4U, kMaxSafeTexturePendingLoads);
             const uint32_t nextUnload = std::clamp(std::max(curUnload, kTargetTexturePendingLoads), 4U, kMaxSafeTexturePendingLoads);
-            if (curLoad != nextLoad || curUnload != nextUnload) {
-                *maxLoad   = nextLoad;
-                *maxUnload = nextUnload;
+            if ((curLoad != nextLoad || curUnload != nextUnload) &&
+                ru::seh::WriteFieldSafeNoProtect<uint32_t>(texAddr + kOffTexMaxPendingLoad, nextLoad) &&
+                ru::seh::WriteFieldSafeNoProtect<uint32_t>(texAddr + kOffTexMaxPendingUnload, nextUnload)) {
                 outResult->prevTexLoad   = curLoad;
                 outResult->newTexLoad    = nextLoad;
                 outResult->prevTexUnload = curUnload;
@@ -295,30 +322,26 @@ bool ApplyLoadingStreamingSettingsSeh(SyncApplyResult* outResult) noexcept {
                 outResult->updatedAny    = true;
             }
         }
+    }
 
-        // 2. MeshStreamingSettings::MaxPendingLoadCount (4 -> 16, strictly clamped <= 16!)
-        uintptr_t meshAddr = *reinterpret_cast<const uintptr_t*>(kGlobalMeshStreamingSetPtr);
-        if (!IsCanonicalUserPtr(meshAddr) && validMgr && canGetContainer) {
-            meshAddr = reinterpret_cast<uintptr_t>(
-                getContainer(settingsMgr, reinterpret_cast<const fb::ClassInfo*>(kClassInfoMeshStreamSet)));
-        }
-        if (IsCanonicalUserPtr(meshAddr) &&
-            *reinterpret_cast<const uintptr_t*>(meshAddr) == kVtableMeshStreamSet) {
-            auto* maxMeshLoad = reinterpret_cast<uint32_t*>(meshAddr + kOffMeshMaxPendingLoad);
-            const uint32_t curMesh  = *maxMeshLoad;
+    // 2. MeshStreamingSettings::MaxPendingLoadCount (4 -> 16, strictly clamped <= 16!)
+    uintptr_t meshVft = 0;
+    if (IsCanonicalUserPtr(meshAddr) &&
+        ru::seh::SafeReadPtr(meshAddr, meshVft) &&
+        meshVft == kVtableMeshStreamSet) {
+        uint32_t curMesh = 0;
+        if (ru::seh::SafeReadU32(meshAddr + kOffMeshMaxPendingLoad, curMesh)) {
             const uint32_t nextMesh = std::clamp(std::max(curMesh, kTargetMeshPendingLoads), 4U, kMaxSafeMeshPendingLoads);
-            if (curMesh != nextMesh) {
-                *maxMeshLoad = nextMesh;
+            if (curMesh != nextMesh &&
+                ru::seh::WriteFieldSafeNoProtect<uint32_t>(meshAddr + kOffMeshMaxPendingLoad, nextMesh)) {
                 outResult->prevMeshLoad = curMesh;
                 outResult->newMeshLoad  = nextMesh;
                 outResult->updatedAny   = true;
             }
         }
-
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
     }
+
+    return true;
 }
 
 void SyncLoadingSettingsThrottled() {

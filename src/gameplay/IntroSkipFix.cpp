@@ -2030,45 +2030,71 @@ void SetUIInputIgnoreTimerAtLeastSeh(uintptr_t uiSystemAddr, float minSeconds) n
     }
 }
 
-void SampleFrostbiteUIActionsSeh(uintptr_t uiSystemAddr, uint64_t (&outActionBits)[2]) noexcept {
-    outActionBits[0] = 0;
-    outActionBits[1] = 0;
+bool ReadFrostbiteUIActionConceptsSeh(
+    uintptr_t uiSystemAddr,
+    uintptr_t& outBorderInputNode,
+    uint32_t (&outConcepts)[kUIInputActionCount],
+    size_t& outCount) noexcept {
+    outBorderInputNode = 0;
+    outCount           = 0;
     if (!ru::seh::IsPlausibleUserPtr(uiSystemAddr)) {
-        return;
+        return false;
     }
     __try {
         const uintptr_t borderInputNode = *reinterpret_cast<const uintptr_t*>(kGlobalBorderInputNodePtr);
         const uintptr_t inputMgr        = *reinterpret_cast<const uintptr_t*>(uiSystemAddr + kOffUISystemInputMgr);
-        if (!ru::seh::IsPlausibleUserPtr(borderInputNode) || !ru::seh::IsPlausibleUserPtr(inputMgr)) {
-            return;
+        if (!ru::seh::IsPlausibleAlignedPtr(borderInputNode, 8u) ||
+            !ru::seh::IsPlausibleAlignedPtr(inputMgr, 8u)) {
+            return false;
         }
         const uintptr_t inputCache = *reinterpret_cast<const uintptr_t*>(borderInputNode + 0x70ULL);
-        if (!ru::seh::IsPlausibleUserPtr(inputCache)) {
-            return;
+        if (!ru::seh::IsPlausibleAlignedPtr(inputCache, 8u)) {
+            return false;
         }
 
         const auto* begin = *reinterpret_cast<const int32_t* const*>(inputMgr + kOffUIInputActionVecBegin);
         const auto* end   = *reinterpret_cast<const int32_t* const*>(inputMgr + kOffUIInputActionVecEnd);
         if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(begin)) || end <= begin) {
-            return;
+            return false;
         }
 
         const size_t count = fb::min<size_t>(static_cast<size_t>(end - begin), kUIInputActionCount);
-        auto getLevel = reinterpret_cast<FnInputCacheGetLevel>(kAddrInputCacheGetLevel);
-
         for (size_t i = 0; i < count; ++i) {
-            const uint32_t conceptId = static_cast<uint32_t>(begin[i]);
-            if (conceptId >= kInputConceptCount) {
-                continue;
-            }
-            const float level = getLevel(reinterpret_cast<void*>(borderInputNode), conceptId, true);
-            if (std::isfinite(level) && std::fabs(level) > 0.75f) {
-                outActionBits[i >> 6] |= (1ULL << (i & 63u));
-            }
+            outConcepts[i] = static_cast<uint32_t>(begin[i]);
         }
+        outBorderInputNode = borderInputNode;
+        outCount           = count;
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        outActionBits[0] = 0;
-        outActionBits[1] = 0;
+        outBorderInputNode = 0;
+        outCount           = 0;
+        return false;
+    }
+}
+
+void SampleFrostbiteUIActionsSeh(uintptr_t uiSystemAddr, uint64_t (&outActionBits)[2]) noexcept {
+    outActionBits[0] = 0;
+    outActionBits[1] = 0;
+
+    uintptr_t borderInputNode = 0;
+    uint32_t concepts[kUIInputActionCount]{};
+    size_t count = 0;
+    if (!ReadFrostbiteUIActionConceptsSeh(uiSystemAddr, borderInputNode, concepts, count)) {
+        return;
+    }
+
+    // Call InputManager::getLevel (0x14028AB50 -> evaluateConcept 0x14028A320) OUTSIDE SEH
+    // because evaluateConcept acquires a global CS under /EHs.
+    auto getLevel = reinterpret_cast<FnInputCacheGetLevel>(kAddrInputCacheGetLevel);
+    for (size_t i = 0; i < count; ++i) {
+        const uint32_t conceptId = concepts[i];
+        if (conceptId >= kInputConceptCount) {
+            continue;
+        }
+        const float level = getLevel(reinterpret_cast<void*>(borderInputNode), conceptId, true);
+        if (std::isfinite(level) && std::fabs(level) > 0.75f) {
+            outActionBits[i >> 6] |= (1ULL << (i & 63u));
+        }
     }
 }
 
