@@ -141,14 +141,19 @@ void OnBeginGradientLoopMid(SafetyHookContext& ctx) {
         return;
     }
 
+    // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
+    constexpr uintptr_t kSafetyHookMidRspShift = sizeof(uintptr_t);
+    const uintptr_t     origRsp                = ctx.rsp + kSafetyHookMidRspShift;
+
     uintptr_t alphasObj = 0u;
     uintptr_t ratiosObj = 0u;
     uintptr_t envPtr    = 0u;
     uintptr_t records   = 0u;
     uint8_t   recLo     = 0u;
     uint8_t   recHi     = 0u;
-    if (!ru::seh::SafeReadPtr(ctx.rsp + 0x58ULL, alphasObj) ||
-        !ru::seh::SafeReadPtr(ctx.rsp + 0x68ULL, ratiosObj) ||
+    if (!ctx.rsp ||
+        !ru::seh::SafeReadPtr(origRsp + 0x58ULL, alphasObj) ||
+        !ru::seh::SafeReadPtr(origRsp + 0x68ULL, ratiosObj) ||
         !ru::seh::SafeReadPtr(fnCall + 0x30ULL, envPtr) ||
         !ru::seh::SafeReadPtr(gradData + 0x18ULL, records) ||
         !ru::seh::SafeReadU8(gradData + 0x12ULL, recLo) ||
