@@ -240,6 +240,7 @@ constexpr size_t kFallbackOffWrDxSpotShadowmap16BitEnable   = 0x0FEULL; // Boole
 constexpr size_t kFallbackOffWrSpotShadowmapResolution      = 0x1D4ULL; // Uint32
 constexpr size_t kFallbackOffWrSpotShadowmapLevel           = 0x1E0ULL; // QualityLevel (Int32)
 constexpr size_t kFallbackOffWrDynamicEnvmapResolution      = 0x0DCULL; // Uint32 (WorldRenderSettingsBase)
+constexpr size_t kFallbackOffWrDynamicEnvmapShadowRes       = 0x0E8ULL; // Uint32 (WorldRenderSettingsBase)
 constexpr size_t kFallbackOffWrDynamicEnvmapEnable          = 0x153ULL; // Boolean (WorldRenderSettingsBase)
 constexpr size_t kFallbackOffWrDynamicEnvmapShadowEnable    = 0x15AULL; // Boolean (WorldRenderSettingsBase)
 constexpr size_t kFallbackOffWrDynamicEnvmapSkyCloudEnable  = 0x15CULL; // Boolean (WorldRenderSettingsBase)
@@ -262,6 +263,7 @@ constexpr float    kStockMaxShadowViewDistance              = 250.0f;
 
 constexpr uint32_t kUnleashedDynamicEnvmapResolution        = 1024u;
 constexpr uint32_t kStockMaxDynamicEnvmapResolution         = 512u;
+constexpr uint32_t kRestoredDynamicEnvmapShadowResolution   = 512u; // Game.cfg:608 (downgraded to 256 by Graphics.lua)
 constexpr float    kStockUltraPlanarReflectionViewScale     = 0.4f;
 
 constexpr size_t kFallbackOffGppsDynamicAoMethod            = 0x16CULL; // DynamicAOMethod (0=SSAO, 1=HBAO)
@@ -389,6 +391,7 @@ struct SettingsReflectionCache {
     size_t offWrSpotShadowmapResolution        = kFallbackOffWrSpotShadowmapResolution;
     size_t offWrSpotShadowmapLevel             = kFallbackOffWrSpotShadowmapLevel;
     size_t offWrDynamicEnvmapResolution        = kFallbackOffWrDynamicEnvmapResolution;
+    size_t offWrDynamicEnvmapShadowRes         = kFallbackOffWrDynamicEnvmapShadowRes;
     size_t offWrDynamicEnvmapEnable            = kFallbackOffWrDynamicEnvmapEnable;
     size_t offWrDynamicEnvmapShadowEnable      = kFallbackOffWrDynamicEnvmapShadowEnable;
     size_t offWrDynamicEnvmapSkyCloudEnable    = kFallbackOffWrDynamicEnvmapSkyCloudEnable;
@@ -466,6 +469,7 @@ bool    g_lastLoggedMaxFpsDriverLim = false;
 int32_t g_lastLoggedAaTarget        = -1;
 int     g_lastLoggedShadowMode      = -1; // -1=none, 0=stock, 1=unleashed
 int     g_lastLoggedReflectionMode  = -1; // -1=none, 0=stock, 1=unleashed
+bool    g_loggedEnvmapShadowResFix  = false;
 int     g_lastLoggedAoMode          = -1; // -1=none, 0=stock, 1=hbaofull, 2=vbao
 
 void SyncExistingGstInputDeadzoneOverrides(float wantCenter, float wantAxis) noexcept {
@@ -1417,6 +1421,7 @@ void PopulateSettingsMetadataBody(const mem::ReadableRangeCache* cache) noexcept
         g_settingsMeta.offWrSpotShadowmapResolution = FindVerifiedInt32FieldOffset(*cache, ciWorld, "WorldRenderSettings", "SpotLightShadowmapResolution", kFallbackOffWrSpotShadowmapResolution);
         g_settingsMeta.offWrSpotShadowmapLevel      = FindVerifiedEnumOrInt32FieldOffset(*cache, ciWorld, "WorldRenderSettings", "SpotLightShadowmapLevel", "QualityLevel", kFallbackOffWrSpotShadowmapLevel);
         g_settingsMeta.offWrDynamicEnvmapResolution = FindVerifiedInt32FieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "DynamicEnvmapResolution", kFallbackOffWrDynamicEnvmapResolution);
+        g_settingsMeta.offWrDynamicEnvmapShadowRes  = FindVerifiedInt32FieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "DynamicEnvmapShadowResolution", kFallbackOffWrDynamicEnvmapShadowRes);
         g_settingsMeta.offWrDynamicEnvmapEnable     = FindVerifiedBoolFieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "DynamicEnvmapEnable", kFallbackOffWrDynamicEnvmapEnable);
         g_settingsMeta.offWrDynamicEnvmapShadowEnable = FindVerifiedBoolFieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "DynamicEnvmapShadowEnable", kFallbackOffWrDynamicEnvmapShadowEnable);
         g_settingsMeta.offWrDynamicEnvmapSkyCloudEnable = FindVerifiedBoolFieldOffset(*cache, ciWorldBase, "WorldRenderSettingsBase", "DynamicEnvmapSkyCloudLayerEnable", kFallbackOffWrDynamicEnvmapSkyCloudEnable);
@@ -2247,10 +2252,10 @@ void ApplySettingsToContainer(
             };
 
             // Graphics.lua only defines ReflectionQuality tiers 0..3 (Low..Ultra, with High == Ultra
-            // at 512px envmap / 256px envmap shadow). Tier 4 (Unleashed) upgrades DynamicEnvmap to
-            // 1024x1024 (10 mips, live-reallocated by WorldRenderer::validateSettings @ 0x1406F5B9C)
-            // while leaving DynamicEnvmapShadowResolution at stock and maintaining Ultra parity on
-            // the remaining reflection flags if switched directly from Low/Medium.
+            // at 512px envmap / 256px envmap shadow, downgrading Game.cfg:608's 512px shadow).
+            // Tier 4 (Unleashed) upgrades DynamicEnvmap to 1024x1024 (10 mips, live-reallocated by
+            // WorldRenderer::validateSettings @ 0x1406F5B9C) and restores Game.cfg:608's 512px
+            // DynamicEnvmapShadowResolution while maintaining Ultra parity on the remaining flags.
             setU8(g_settingsMeta.offWrPlanarReflectionEnable, 1u);
             setU8(g_settingsMeta.offWrPlanarReflectionBlur, 1u);
             setF32(g_settingsMeta.offWrPlanarReflectionViewScale, kStockUltraPlanarReflectionViewScale);
@@ -2259,6 +2264,7 @@ void ApplySettingsToContainer(
             setU8(g_settingsMeta.offWrDynamicEnvmapLightingEnable, 1u);
             setU8(g_settingsMeta.offWrDynamicEnvmapSkyCloudEnable, 1u);
             setU32(g_settingsMeta.offWrDynamicEnvmapResolution, kUnleashedDynamicEnvmapResolution);
+            setU32(g_settingsMeta.offWrDynamicEnvmapShadowRes, kRestoredDynamicEnvmapShadowResolution);
 
             if (reflChanged) {
                 envmapTargetsChanged = true;
@@ -2267,8 +2273,9 @@ void ApplySettingsToContainer(
                 if (modeChanged) {
                     log::Info(
                         "SettingsManager: configured WorldRenderSettings for Unleashed reflections "
-                        "(DynamicEnvmap=%u, EnvmapShadow=stock)",
-                        kUnleashedDynamicEnvmapResolution);
+                        "(DynamicEnvmap=%u, EnvmapShadow=%u)",
+                        kUnleashedDynamicEnvmapResolution,
+                        kRestoredDynamicEnvmapShadowResolution);
                 } else {
                     log::Debug("SettingsManager: re-applied Unleashed reflection targets after Frostbite flush.");
                 }
@@ -2299,6 +2306,36 @@ void ApplySettingsToContainer(
                 *outRestoredReflection = true;
             } else {
                 g_prevReflectionOverrideApplied = false;
+            }
+        }
+        if (!wantUnleashedReflections &&
+            g_settingsMeta.offWrDynamicEnvmapResolution != 0 &&
+            g_settingsMeta.offWrDynamicEnvmapShadowEnable != 0 &&
+            g_settingsMeta.offWrDynamicEnvmapShadowRes != 0) {
+            // Retail bug fix: Graphics.lua sets DynamicEnvmapShadowResolution = 256 on both High
+            // and Ultra, downgrading Game.cfg:608's 512 (which feeds both DynamicEnvmap and
+            // PlanarReflection). Restore 512 whenever envmap shadows are active at High/Ultra
+            // (>= 512px envmap); Low/Medium keep DynamicEnvmapShadowEnable = 0.
+            const uint32_t curEnvRes = *reinterpret_cast<const uint32_t*>(bytes + g_settingsMeta.offWrDynamicEnvmapResolution);
+            const uint8_t  shadowEn  = *reinterpret_cast<const uint8_t*>(bytes + g_settingsMeta.offWrDynamicEnvmapShadowEnable);
+            if (shadowEn != 0u && curEnvRes >= kStockMaxDynamicEnvmapResolution) {
+                auto* shadowResPtr = reinterpret_cast<uint32_t*>(bytes + g_settingsMeta.offWrDynamicEnvmapShadowRes);
+                if (*shadowResPtr < kRestoredDynamicEnvmapShadowResolution) {
+                    const uint32_t prevRes = *shadowResPtr;
+                    *shadowResPtr = kRestoredDynamicEnvmapShadowResolution;
+                    envmapTargetsChanged = true;
+                    if (!g_loggedEnvmapShadowResFix) {
+                        g_loggedEnvmapShadowResFix = true;
+                        log::Info(
+                            "SettingsManager: restored WorldRenderSettings.DynamicEnvmapShadowResolution: %u -> %u (Game.cfg High/Ultra parity)",
+                            prevRes,
+                            kRestoredDynamicEnvmapShadowResolution);
+                    } else {
+                        log::Debug(
+                            "SettingsManager: re-applied WorldRenderSettings.DynamicEnvmapShadowResolution=%u after Frostbite flush.",
+                            kRestoredDynamicEnvmapShadowResolution);
+                    }
+                }
             }
         }
         if (needResample) {
