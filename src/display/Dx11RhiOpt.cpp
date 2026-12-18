@@ -79,11 +79,46 @@ constexpr uint8_t kSigCbPoolCtor[16] = {
     0x48, 0x83,                   // sub rsp, 0x60
 };
 
+// 3. Dx11RenderContext::clear (.pdata 0x1405E71F0..0x1405E73BD):
+//   0x1405E722E..0x1405E730A constructs a stack fb::StringBuilder at [rsp+0x40], calls
+//   getName()/getColorTargetCount() in a loop to format "clear \"<name>\" C0|...", and
+//   never passes the string anywhere (dead debug marker). Inside that dead block,
+//   0x1405E727D zeroes ebp, which remains live at 0x1405E7310 and 0x1405E735E..0x1405E736A.
+//   We zero ebp, zero [rsp+0x40] (so ~StringBuilder @ 0x14013B500 sees bit 0 == 0 and is a
+//   no-op if C++ EH ever unwinds or during live patch/unpatch transitions), jump to 0x1405E730B,
+//   and NOP the epilogue ~StringBuilder call at 0x1405E738C.
+constexpr uintptr_t kAddrRenderCtxClearBegin     = 0x1405E71F0ULL;
+constexpr uintptr_t kAddrRenderCtxClearEnd       = 0x1405E73BDULL;
+constexpr uintptr_t kAddrRenderCtxClearSbStart   = 0x1405E722EULL;
+constexpr uintptr_t kAddrRenderCtxClearSbDtor    = 0x1405E738CULL;
+
+constexpr uint8_t kExpectedClearSbStart[16] = {
+    0x41, 0xB8, 0x80, 0x00, 0x00, 0x00, // mov r8d, 0x80
+    0x48, 0x8D, 0x54, 0x24, 0x58,       // lea rdx, [rsp+0x58]
+    0x48, 0x8D, 0x4C, 0x24, 0x40,       // lea rcx, [rsp+0x40]
+};
+constexpr uint8_t kPatchedClearSbStart[16] = {
+    0x31, 0xED,                         // xor ebp, ebp
+    0x48, 0x89, 0x6C, 0x24, 0x40,       // mov qword ptr [rsp+0x40], rbp
+    0xE9, 0xD1, 0x00, 0x00, 0x00,       // jmp 0x1405E730B
+    0x0F, 0x1F, 0x40, 0x00,             // nop dword ptr [rax]
+};
+
+constexpr uint8_t kExpectedClearSbDtor[10] = {
+    0x48, 0x8D, 0x4C, 0x24, 0x40,       // lea rcx, [rsp+0x40]
+    0xE8, 0x6A, 0x41, 0xB5, 0xFF,       // call 0x14013B500 (~StringBuilder)
+};
+constexpr uint8_t kPatchedClearSbDtor[10] = {
+    0x0F, 0x1F, 0x44, 0x00, 0x00,       // nop dword ptr [rax+rax]
+    0x0F, 0x1F, 0x44, 0x00, 0x00,       // nop dword ptr [rax+rax]
+};
+
 ru::NoDestruct<SafetyHookMid>    g_gpuFenceSpinHook{};
 ru::NoDestruct<SafetyHookInline> g_cbPoolCtorHook{};
 std::atomic<uint32_t>            g_activeRhiOptCalls{0u};
 std::atomic<bool>                g_installed{false};
 std::atomic<bool>                g_dx11Dot1Restored{false};
+std::atomic<bool>                g_clearSbPatched{false};
 
 void OnGpuFenceSpinGetDataMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
@@ -189,6 +224,38 @@ void InstallDx11RhiOpt() noexcept {
         }
     }
 
+    if (ru::hooks::VerifyFunctionPdata(
+            kAddrRenderCtxClearBegin,
+            kAddrRenderCtxClearEnd,
+            "Dx11RhiOpt::Dx11RenderContext::clear",
+            true)) {
+        ru::hooks::HookTransaction clearTx;
+        // Apply entry skip (which zeroes [rsp+0x40]) first so any concurrent thread reaching
+        // 0x1405E738C before the second patch lands sees bit 0 == 0 in ~StringBuilder.
+        const bool ok =
+            clearTx.AddBytePatchVerified(
+                kAddrRenderCtxClearSbStart,
+                kExpectedClearSbStart,
+                kPatchedClearSbStart,
+                sizeof(kPatchedClearSbStart),
+                "Dx11RhiOpt::clearSkipStringBuilder") &&
+            clearTx.AddBytePatchVerified(
+                kAddrRenderCtxClearSbDtor,
+                kExpectedClearSbDtor,
+                kPatchedClearSbDtor,
+                sizeof(kPatchedClearSbDtor),
+                "Dx11RhiOpt::clearNopStringBuilderDtor");
+        if (ok) {
+            clearTx.Commit();
+            g_clearSbPatched.store(true, std::memory_order_release);
+            anyInstalled = true;
+            ru::log::Info("Dx11RhiOpt: skipped dead StringBuilder formatting in Dx11RenderContext::clear.");
+        } else {
+            clearTx.Rollback();
+            ru::log::Warn("Dx11RhiOpt: Dx11RenderContext::clear patch verification failed; rolled back.");
+        }
+    }
+
     if (!anyInstalled) {
         g_installed.store(false, std::memory_order_release);
     }
@@ -215,6 +282,12 @@ void ShutdownDx11RhiOpt() noexcept {
         // Revert only the createDevice kill-switch; keep the two DxConstantBufferPool::releaseMapping
         // mutex-leak bugfixes active in case a live DX11.1 pool still unwinds on detach.
         (void)ru::mem::PatchBytes(kAddrDx11Dot1KillSwitch, kExpectedDx11Dot1KillSwitch, sizeof(kExpectedDx11Dot1KillSwitch));
+    }
+
+    if (g_clearSbPatched.exchange(false, std::memory_order_acq_rel)) {
+        // Restore ~StringBuilder call first (safe because [rsp+0x40] was zeroed), then entry jump.
+        (void)ru::mem::PatchBytes(kAddrRenderCtxClearSbDtor, kExpectedClearSbDtor, sizeof(kExpectedClearSbDtor));
+        (void)ru::mem::PatchBytes(kAddrRenderCtxClearSbStart, kExpectedClearSbStart, sizeof(kExpectedClearSbStart));
     }
 }
 
