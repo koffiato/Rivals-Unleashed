@@ -1021,6 +1021,35 @@ void OnForceFieldVehicleImpulsePosMid(SafetyHookContext& ctx) {
     (void)ru::seh::WriteFieldSafeNoProtect<float>(victimPosAddr + 0x0CULL, 0.0f);
 }
 
+// Per-TID scratch slots for OnProjAttachSyncTransformMid (zero thread_local / zero PE .tls).
+struct alignas(16) LiveAttachTransformSlot {
+    fb::LinearTransform transform;
+    std::atomic<DWORD> tid{0u};
+};
+static_assert(std::is_trivially_destructible_v<LiveAttachTransformSlot>);
+
+constexpr size_t kLiveAttachSlots = 64u;
+LiveAttachTransformSlot g_liveAttachSlots[kLiveAttachSlots]{};
+std::atomic<uint32_t> g_liveAttachFallbackIdx{0u};
+
+fb::LinearTransform* AcquireLiveAttachSlot() noexcept {
+    const DWORD tid = GetCurrentThreadId();
+    const size_t start = static_cast<size_t>(tid * 2654435761u) & (kLiveAttachSlots - 1u);
+    for (size_t probe = 0u; probe < kLiveAttachSlots; ++probe) {
+        auto& slot = g_liveAttachSlots[(start + probe) & (kLiveAttachSlots - 1u)];
+        DWORD owner = slot.tid.load(std::memory_order_acquire);
+        if (owner == tid) {
+            return &slot.transform;
+        }
+        if (owner == 0u &&
+            slot.tid.compare_exchange_strong(owner, tid, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return &slot.transform;
+        }
+    }
+    const size_t fallback = g_liveAttachFallbackIdx.fetch_add(1u, std::memory_order_relaxed) & (kLiveAttachSlots - 1u);
+    return &g_liveAttachSlots[fallback].transform;
+}
+
 void OnProjAttachSyncTransformMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePhysicsFixCalls);
     // At 0x14077EC39 in Proj::syncAttachmentTransform (AttachToCreator == true):
@@ -1038,7 +1067,6 @@ void OnProjAttachSyncTransformMid(SafetyHookContext& ctx) {
         !ru::seh::IsPlausibleUserPtr(creatorVeh)) {
         return;
     }
-    thread_local alignas(16) fb::LinearTransform s_liveAttachBodyT(fb::LinearTransform::Identity);
     fb::LinearTransform liveBodyT(fb::LinearTransform::Identity);
     if (!TryReadVehiclePhysicsBodyTransformSeh(creatorVeh, 0ULL, liveBodyT)) {
         return;
@@ -1058,9 +1086,10 @@ void OnProjAttachSyncTransformMid(SafetyHookContext& ctx) {
     if (!std::isfinite(distSq) || distSq > kTeleportDistanceSqThreshold) {
         return;
     }
-    s_liveAttachBodyT = liveBodyT;
-    s_liveAttachBodyT.trans.simdValue.m128_u32[3] = curTagW;
-    ctx.rdx = reinterpret_cast<uintptr_t>(&s_liveAttachBodyT);
+    fb::LinearTransform* const outSlot = AcquireLiveAttachSlot();
+    *outSlot = liveBodyT;
+    outSlot->trans.simdValue.m128_u32[3] = curTagW;
+    ctx.rdx = reinterpret_cast<uintptr_t>(outSlot);
 }
 
 void OnPhysModImpulseTransformMid(SafetyHookContext& ctx) {
