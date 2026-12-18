@@ -1016,9 +1016,10 @@ std::atomic<bool>             g_flushStateVerified{false};
 std::atomic<uint32_t>         g_activeHookCalls{0};
 std::atomic<int>              g_lastLoggedState{-1}; // -1=init, 0=stock, 1=pcss_tiered, 2=pcss_fallback
 
-SRWLOCK             g_d3dLock        = SRWLOCK_INIT;
-bool                g_compileFailed  = false;
-const ID3D11Device* g_failedDevice   = nullptr;
+SRWLOCK             g_d3dLock           = SRWLOCK_INIT;
+bool                g_compileFailed     = false;
+bool                g_pcssCompileFailed = false;
+const ID3D11Device* g_failedDevice      = nullptr;
 
 struct ShadowD3dState {
     ID3D11Device* device = nullptr;
@@ -1136,20 +1137,26 @@ void ReleaseIntermediateTargetsLocked() noexcept {
     g_d3d.tileH   = 0u;
 }
 
-void ReleaseAllD3dResourcesLocked() noexcept {
+void ReleasePcssShadersLocked() noexcept {
     ReleaseIntermediateTargetsLocked();
-    SafeRelease(g_d3d.pointClamp);
-    SafeRelease(g_d3d.cbParams);
     SafeRelease(g_d3d.csHalfBilat);
     SafeRelease(g_d3d.csDilate);
     for (int i = 0; i < 2; ++i) {
         SafeRelease(g_d3d.csHalfPcss[i]);
         SafeRelease(g_d3d.csClassify[i]);
-        SafeRelease(g_d3d.psStockFast[i]);
         SafeRelease(g_d3d.psReconstruct[i]);
         SafeRelease(g_d3d.psFastC1[i]);
         SafeRelease(g_d3d.psFastC2[i]);
         SafeRelease(g_d3d.psFastC3[i]);
+    }
+}
+
+void ReleaseAllD3dResourcesLocked() noexcept {
+    ReleasePcssShadersLocked();
+    SafeRelease(g_d3d.pointClamp);
+    SafeRelease(g_d3d.cbParams);
+    for (int i = 0; i < 2; ++i) {
+        SafeRelease(g_d3d.psStockFast[i]);
     }
     SafeRelease(g_d3d.device);
 }
@@ -1264,7 +1271,30 @@ bool CreateCSLocked(
     return SUCCEEDED(hr) && outCs != nullptr;
 }
 
-bool InitializeShadersLocked(ID3D11Device* dev) noexcept {
+void PrecompileShadowShaderAsync(
+    const char* src,
+    size_t srcLen,
+    const char* entry,
+    const char* target,
+    bool hasTransSlot,
+    bool highPriority) noexcept {
+    const D3D_SHADER_MACRO defines[2] = {
+        {"RU_HAS_TRANS_SLOT", hasTransSlot ? "1" : "0"},
+        {nullptr, nullptr},
+    };
+    PrecompileHlslShaderAsync("UnleashedShadows", src, srcLen, entry, entry, target, defines,
+                              kD3dCompileOptLevel3, highPriority);
+}
+
+void PrecompileStockShadowShadersAsync() noexcept {
+    for (int t = 0; t < 2; ++t) {
+        PrecompileShadowShaderAsync(
+            kStockTentFastHlsl, sizeof(kStockTentFastHlsl) - 1,
+            "PS_StockTentFast", "ps_5_0", t != 0, /*highPriority=*/true);
+    }
+}
+
+void PrecompilePcssShadowShadersAsync() noexcept {
     std::string psSrc;
     psSrc.reserve(sizeof(kPcssCommonHlsl) + sizeof(kPcssPixelShadersHlsl));
     psSrc.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1);
@@ -1280,21 +1310,26 @@ bool InitializeShadersLocked(ID3D11Device* dev) noexcept {
     halfCsSrc.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1);
     halfCsSrc.append(kPcssHalfCsHlsl, sizeof(kPcssHalfCsHlsl) - 1);
 
+    for (int t = 0; t < 2; ++t) {
+        const bool hasTrans = (t != 0);
+        PrecompileShadowShaderAsync(psSrc.data(), psSrc.size(), "PS_FastC3_1Tap", "ps_5_0", hasTrans, true);
+        PrecompileShadowShaderAsync(psSrc.data(), psSrc.size(), "PS_FastC2_4Tap", "ps_5_0", hasTrans, true);
+        PrecompileShadowShaderAsync(psSrc.data(), psSrc.size(), "PS_FastC1_GatePcss", "ps_5_0", hasTrans, true);
+        PrecompileShadowShaderAsync(psSrc.data(), psSrc.size(), "PS_C0_Reconstruct", "ps_5_0", hasTrans, true);
+        PrecompileShadowShaderAsync(tileCsSrc.data(), tileCsSrc.size(), "CS_ClassifyQtr5_Core", "cs_5_0", hasTrans, true);
+        PrecompileShadowShaderAsync(halfCsSrc.data(), halfCsSrc.size(), "CS_C0_HalfPcss", "cs_5_0", hasTrans, true);
+    }
+    PrecompileShadowShaderAsync(tileCsSrc.data(), tileCsSrc.size(), "CS_DilateTile3x3_Core", "cs_5_0", false, true);
+    PrecompileShadowShaderAsync(halfCsSrc.data(), halfCsSrc.size(), "CS_C0_HalfBilateral", "cs_5_0", false, true);
+}
+
+bool InitializeCoreShadersLocked(ID3D11Device* dev) noexcept {
     const std::string stockSrc(kStockTentFastHlsl, sizeof(kStockTentFastHlsl) - 1);
 
     bool ok = true;
     for (int t = 0; t < 2 && ok; ++t) {
-        const bool hasTrans = (t != 0);
-        ok = ok && CreatePSLocked(dev, psSrc, "PS_FastC3_1Tap", hasTrans, g_d3d.psFastC3[t]);
-        ok = ok && CreatePSLocked(dev, psSrc, "PS_FastC2_4Tap", hasTrans, g_d3d.psFastC2[t]);
-        ok = ok && CreatePSLocked(dev, psSrc, "PS_FastC1_GatePcss", hasTrans, g_d3d.psFastC1[t]);
-        ok = ok && CreatePSLocked(dev, psSrc, "PS_C0_Reconstruct", hasTrans, g_d3d.psReconstruct[t]);
-        ok = ok && CreatePSLocked(dev, stockSrc, "PS_StockTentFast", hasTrans, g_d3d.psStockFast[t]);
-        ok = ok && CreateCSLocked(dev, tileCsSrc, "CS_ClassifyQtr5_Core", hasTrans, g_d3d.csClassify[t]);
-        ok = ok && CreateCSLocked(dev, halfCsSrc, "CS_C0_HalfPcss", hasTrans, g_d3d.csHalfPcss[t]);
+        ok = ok && CreatePSLocked(dev, stockSrc, "PS_StockTentFast", t != 0, g_d3d.psStockFast[t]);
     }
-    ok = ok && CreateCSLocked(dev, tileCsSrc, "CS_DilateTile3x3_Core", false, g_d3d.csDilate);
-    ok = ok && CreateCSLocked(dev, halfCsSrc, "CS_C0_HalfBilateral", false, g_d3d.csHalfBilat);
 
     if (ok) {
         D3D11_BUFFER_DESC cbd{};
@@ -1320,6 +1355,37 @@ bool InitializeShadersLocked(ID3D11Device* dev) noexcept {
     return ok;
 }
 
+bool InitializePcssShadersLocked(ID3D11Device* dev) noexcept {
+    std::string psSrc;
+    psSrc.reserve(sizeof(kPcssCommonHlsl) + sizeof(kPcssPixelShadersHlsl));
+    psSrc.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1);
+    psSrc.append(kPcssPixelShadersHlsl, sizeof(kPcssPixelShadersHlsl) - 1);
+
+    std::string tileCsSrc;
+    tileCsSrc.reserve(sizeof(kPcssCommonHlsl) + sizeof(kPcssTileCsHlsl));
+    tileCsSrc.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1);
+    tileCsSrc.append(kPcssTileCsHlsl, sizeof(kPcssTileCsHlsl) - 1);
+
+    std::string halfCsSrc;
+    halfCsSrc.reserve(sizeof(kPcssCommonHlsl) + sizeof(kPcssHalfCsHlsl));
+    halfCsSrc.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1);
+    halfCsSrc.append(kPcssHalfCsHlsl, sizeof(kPcssHalfCsHlsl) - 1);
+
+    bool ok = true;
+    for (int t = 0; t < 2 && ok; ++t) {
+        const bool hasTrans = (t != 0);
+        ok = ok && CreatePSLocked(dev, psSrc, "PS_FastC3_1Tap", hasTrans, g_d3d.psFastC3[t]);
+        ok = ok && CreatePSLocked(dev, psSrc, "PS_FastC2_4Tap", hasTrans, g_d3d.psFastC2[t]);
+        ok = ok && CreatePSLocked(dev, psSrc, "PS_FastC1_GatePcss", hasTrans, g_d3d.psFastC1[t]);
+        ok = ok && CreatePSLocked(dev, psSrc, "PS_C0_Reconstruct", hasTrans, g_d3d.psReconstruct[t]);
+        ok = ok && CreateCSLocked(dev, tileCsSrc, "CS_ClassifyQtr5_Core", hasTrans, g_d3d.csClassify[t]);
+        ok = ok && CreateCSLocked(dev, halfCsSrc, "CS_C0_HalfPcss", hasTrans, g_d3d.csHalfPcss[t]);
+    }
+    ok = ok && CreateCSLocked(dev, tileCsSrc, "CS_DilateTile3x3_Core", false, g_d3d.csDilate);
+    ok = ok && CreateCSLocked(dev, halfCsSrc, "CS_C0_HalfBilateral", false, g_d3d.csHalfBilat);
+    return ok;
+}
+
 bool AcquireD3dSnapshot(
     ID3D11Device* dev,
     bool pcssMode,
@@ -1334,27 +1400,51 @@ bool AcquireD3dSnapshot(
     }
 
     AcquireSRWLockExclusive(&g_d3dLock);
-    bool ready = (g_d3d.device == dev && g_d3d.cbParams != nullptr && g_d3d.pointClamp != nullptr &&
-                  g_d3d.psReconstruct[0] != nullptr && g_d3d.psReconstruct[1] != nullptr);
+    if ((g_d3d.device != nullptr && g_d3d.device != dev) ||
+        (g_failedDevice != nullptr && g_failedDevice != dev)) {
+        ReleaseAllD3dResourcesLocked();
+        g_compileFailed     = false;
+        g_pcssCompileFailed = false;
+        g_failedDevice      = nullptr;
+    }
 
-    if (!ready) {
-        if ((g_d3d.device != nullptr && g_d3d.device != dev) ||
-            (g_failedDevice != nullptr && g_failedDevice != dev)) {
+    bool ready = (g_d3d.device == dev && g_d3d.cbParams != nullptr && g_d3d.pointClamp != nullptr &&
+                  g_d3d.psStockFast[0] != nullptr && g_d3d.psStockFast[1] != nullptr);
+
+    if (!ready && !g_compileFailed) {
+        if (InitializeCoreShadersLocked(dev)) {
+            dev->AddRef();
+            g_d3d.device   = dev;
+            g_failedDevice = nullptr;
+            ready = true;
+        } else {
             ReleaseAllD3dResourcesLocked();
-            g_compileFailed = false;
-            g_failedDevice  = nullptr;
+            g_compileFailed = true;
+            g_failedDevice  = dev;
+            log::Error("UnleashedShadows: failed to initialize core D3D11 shadow resources.");
         }
-        if (!g_compileFailed) {
-            if (InitializeShadersLocked(dev)) {
-                dev->AddRef();
-                g_d3d.device   = dev;
-                g_failedDevice = nullptr;
-                ready = true;
+    }
+
+    if (ready && pcssMode) {
+        const bool pcssReady =
+            (g_d3d.psReconstruct[0] != nullptr && g_d3d.psReconstruct[1] != nullptr &&
+             g_d3d.psFastC1[0] != nullptr && g_d3d.psFastC1[1] != nullptr &&
+             g_d3d.psFastC2[0] != nullptr && g_d3d.psFastC2[1] != nullptr &&
+             g_d3d.psFastC3[0] != nullptr && g_d3d.psFastC3[1] != nullptr &&
+             g_d3d.csClassify[0] != nullptr && g_d3d.csClassify[1] != nullptr &&
+             g_d3d.csHalfPcss[0] != nullptr && g_d3d.csHalfPcss[1] != nullptr &&
+             g_d3d.csDilate != nullptr && g_d3d.csHalfBilat != nullptr);
+        if (!pcssReady) {
+            if (!g_pcssCompileFailed) {
+                if (!InitializePcssShadersLocked(dev)) {
+                    ReleasePcssShadersLocked();
+                    g_pcssCompileFailed = true;
+                    g_failedDevice      = dev;
+                    ready               = false;
+                    log::Error("UnleashedShadows: failed to initialize PCSS D3D11 shadow shaders.");
+                }
             } else {
-                ReleaseAllD3dResourcesLocked();
-                g_compileFailed = true;
-                g_failedDevice  = dev;
-                log::Error("UnleashedShadows: failed to initialize D3D11 shadow resources.");
+                ready = false;
             }
         }
     }
@@ -1980,6 +2070,9 @@ void OnDrawShadowAccumSliceMid(SafetyHookContext& ctx) {
 
 void SetUnleashedShadowsEnabled(bool enabled) noexcept {
     g_enabled.store(enabled, std::memory_order_release);
+    if (enabled && g_installed.load(std::memory_order_acquire)) {
+        PrecompilePcssShadowShadersAsync();
+    }
 }
 
 void InstallUnleashedShadows() noexcept {
@@ -2036,6 +2129,11 @@ void InstallUnleashedShadows() noexcept {
     }
     tx.Commit();
 
+    PrecompileStockShadowShadersAsync();
+    if (enabled) {
+        PrecompilePcssShadowShadersAsync();
+    }
+
     log::Info("UnleashedShadows: hooked LightRenderer::drawShadowAccumSlice @ 0x%llX (enabled=%d, c0Compute=%d).",
               static_cast<unsigned long long>(kAddrDrawShadowAccumMid),
               enabled ? 1 : 0,
@@ -2065,8 +2163,9 @@ void ShutdownUnleashedShadows() noexcept {
 
     AcquireSRWLockExclusive(&g_d3dLock);
     ReleaseAllD3dResourcesLocked();
-    g_compileFailed = false;
-    g_failedDevice  = nullptr;
+    g_compileFailed     = false;
+    g_pcssCompileFailed = false;
+    g_failedDevice      = nullptr;
     ReleaseSRWLockExclusive(&g_d3dLock);
 
     g_lastLoggedState.store(-1, std::memory_order_release);
