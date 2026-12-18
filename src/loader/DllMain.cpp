@@ -27,6 +27,7 @@
 #include "display/SamplerBiasFix.h"
 #include "display/ShadowCascadeCache.h"
 #include "display/SmaaT2xFix.h"
+#include "display/TiledLightsFix.h"
 #include "display/Tonemapper.h"
 #include "display/UnleashedShadows.h"
 #include "display/Vbao.h"
@@ -285,6 +286,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         "SmaaT2xFix",
         [](const Config&) { display::InstallSmaaT2xFix(); },
         []() { display::ShutdownSmaaT2xFix(); },
+    },
+    {
+        "TiledLightsFix",
+        [](const Config&) { display::InstallTiledLightsFix(); },
+        []() { display::ShutdownTiledLightsFix(); },
     },
     {
         "ResampleFix",
