@@ -20,6 +20,7 @@
 #include "display/DiaphragmDof.h"
 #include "display/DynamicEnvmapOpt.h"
 #include "display/DisplayAndInputFix.h"
+#include "display/Dx11RhiOpt.h"
 #include "display/MotionBlurFix.h"
 #include "display/OcclusionScaleFix.h"
 #include "display/ResampleFix.h"
@@ -263,6 +264,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         "D3d11ShaderCache",
         nullptr,
         []() { display::ShutdownD3d11ShaderCache(true); },
+    },
+    {
+        "Dx11RhiOpt",
+        [](const Config&) { display::InstallDx11RhiOpt(); },
+        []() { display::ShutdownDx11RhiOpt(); },
     },
     {
         "ArOverlayFix",

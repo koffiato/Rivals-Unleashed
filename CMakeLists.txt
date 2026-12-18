@@ -90,6 +90,7 @@ add_library(ru_common STATIC
     src/display/AutoExposureFix.cpp
     src/display/D3d11Helpers.cpp
     src/display/DisplayAndInputFix.cpp
+    src/display/Dx11RhiOpt.cpp
     src/display/DiaphragmDof.cpp
     src/display/DynamicEnvmapOpt.cpp
     src/display/MotionBlurFix.cpp
