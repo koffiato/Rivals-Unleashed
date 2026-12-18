@@ -1647,6 +1647,10 @@ void InstallCameraShakeFixes() {
 } // namespace
 
 void ApplyCameraInterpolation() {
+    if (g_cameraHooksInstalled.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
     // Always install the Hideout CinebotStateLogicEntity re-entry fix even if frame interpolation is toggled off,
     // as re-firing Start (0x0C9380A2) on an already-top-active mode is a vanilla Hideout camera bug.
     InstallVerifiedSafetyHook(
@@ -1755,7 +1759,6 @@ void ApplyCameraInterpolation() {
     o_onActivate.store(reinterpret_cast<CameraActivateFn>(origOnActivate), std::memory_order_release);
     o_onDeactivate.store(reinterpret_cast<CameraDeactivateFn>(origOnDeact), std::memory_order_release);
     g_cameraVtablePatched.store(true, std::memory_order_release);
-    g_cameraHooksInstalled.store(true, std::memory_order_release);
 
     InstallCameraShakeFixes();
 
