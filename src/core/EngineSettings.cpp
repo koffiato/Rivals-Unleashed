@@ -480,6 +480,15 @@ int     g_lastLoggedReflectionMode  = -1; // -1=none, 0=stock, 1=unleashed
 bool    g_loggedEnvmapShadowResFix  = false;
 int     g_lastLoggedAoMode          = -1; // -1=none, 0=stock, 1=hbaofull, 2=vbao
 
+constexpr size_t kCachedContainerSlotCount = 11u;
+std::atomic<uintptr_t> g_cachedSettingsMgr{0};
+std::atomic<uintptr_t> g_cachedContainerPtrs[kCachedContainerSlotCount]{};
+std::atomic<uintptr_t> g_cachedContainerVfts[kCachedContainerSlotCount]{};
+
+std::atomic<int64_t>  g_nextGstDeadzoneSyncQpc{0};
+std::atomic<uint32_t> g_lastSyncedDeadzoneCenterBits{0xFFFFFFFFu};
+std::atomic<uint32_t> g_lastSyncedDeadzoneAxisBits{0xFFFFFFFFu};
+
 void SyncExistingGstInputDeadzoneOverrides(float wantCenter, float wantAxis) noexcept {
     // Validate the ProfileOptionsManager singleton and GstInput hash-table header BEFORE entering
     // ProfileOptionsCategory::getFloat/setFloat, rather than wrapping lock-taking game calls in SEH
@@ -1726,6 +1735,7 @@ void ClampAudioSettingsLocked(uint8_t* bytes) {
 }
 
 void ApplySettingsToContainer(
+    const Config& cfg,
     const fb::ClassInfo* typeInfo,
     void* rawContainer,
     bool forceDisplayRequery,
@@ -1738,7 +1748,6 @@ void ApplySettingsToContainer(
     }
 
     auto* bytes = static_cast<uint8_t*>(rawContainer);
-    const Config cfg = Config::Get();
 
     if (typeInfo == g_settingsMeta.ciGameTimeSettings) {
         const HWND targetHwnd = reinterpret_cast<HWND>(g_targetWindowHwnd.load(std::memory_order_relaxed));
@@ -1913,7 +1922,34 @@ void ApplySettingsToContainer(
             g_profileFloatHelpersReady.store(okGet && okSet, std::memory_order_release);
         });
         if (g_profileFloatHelpersReady.load(std::memory_order_acquire)) {
-            SyncExistingGstInputDeadzoneOverrides(wantDeadzoneCenter, wantDeadzoneAxis);
+            uint32_t centerBits = 0u;
+            uint32_t axisBits   = 0u;
+            std::memcpy(&centerBits, &wantDeadzoneCenter, sizeof(centerBits));
+            std::memcpy(&axisBits, &wantDeadzoneAxis, sizeof(axisBits));
+            const bool targetChanged =
+                (g_lastSyncedDeadzoneCenterBits.load(std::memory_order_relaxed) != centerBits) ||
+                (g_lastSyncedDeadzoneAxisBits.load(std::memory_order_relaxed) != axisBits);
+            bool shouldSyncGst = deadzoneChanged || forceDisplayRequery || enforceFullscreenFlags || targetChanged;
+            if (!shouldSyncGst) {
+                const int64_t qpcFreq = g_qpcFreq.load(std::memory_order_acquire);
+                LARGE_INTEGER now{};
+                if (qpcFreq > 0 && QueryPerformanceCounter(&now)) {
+                    const int64_t nextQpc = g_nextGstDeadzoneSyncQpc.load(std::memory_order_relaxed);
+                    if (now.QuadPart >= nextQpc) {
+                        shouldSyncGst = true;
+                    }
+                }
+            }
+            if (shouldSyncGst) {
+                SyncExistingGstInputDeadzoneOverrides(wantDeadzoneCenter, wantDeadzoneAxis);
+                g_lastSyncedDeadzoneCenterBits.store(centerBits, std::memory_order_relaxed);
+                g_lastSyncedDeadzoneAxisBits.store(axisBits, std::memory_order_relaxed);
+                const int64_t qpcFreq = g_qpcFreq.load(std::memory_order_acquire);
+                LARGE_INTEGER now{};
+                if (qpcFreq > 0 && QueryPerformanceCounter(&now)) {
+                    g_nextGstDeadzoneSyncQpc.store(now.QuadPart + (qpcFreq * 5LL), std::memory_order_relaxed);
+                }
+            }
         }
         return;
     }
@@ -2509,6 +2545,51 @@ bool ValidateSettingsContainerSeh(uintptr_t contAddr, size_t totalSize, uintptr_
     }
 }
 
+uintptr_t ResolveCachedSettingsContainer(
+    uintptr_t settingsMgr,
+    size_t slotIdx,
+    const fb::ClassInfo* ci,
+    bool forceRequery) noexcept {
+    if (!ci || slotIdx >= kCachedContainerSlotCount) {
+        return 0;
+    }
+
+    const size_t typeSize = ci->getSize();
+    if (!forceRequery && g_cachedSettingsMgr.load(std::memory_order_acquire) == settingsMgr) {
+        const uintptr_t cachedAddr = g_cachedContainerPtrs[slotIdx].load(std::memory_order_acquire);
+        const uintptr_t cachedVft  = g_cachedContainerVfts[slotIdx].load(std::memory_order_relaxed);
+        uintptr_t liveVft = 0;
+        if (cachedAddr != 0 &&
+            cachedVft != 0 &&
+            ValidateSettingsContainerSeh(cachedAddr, typeSize, liveVft) &&
+            liveVft == cachedVft) {
+            return cachedAddr;
+        }
+    }
+
+    if (g_cachedSettingsMgr.load(std::memory_order_acquire) != settingsMgr) {
+        for (size_t i = 0; i < kCachedContainerSlotCount; ++i) {
+            g_cachedContainerPtrs[i].store(0, std::memory_order_relaxed);
+            g_cachedContainerVfts[i].store(0, std::memory_order_relaxed);
+        }
+        g_cachedSettingsMgr.store(settingsMgr, std::memory_order_release);
+    }
+
+    void* container = QuerySettingsContainerSeh(settingsMgr, ci);
+    const auto contAddr = reinterpret_cast<uintptr_t>(container);
+    uintptr_t contVft = 0;
+    if (ValidateSettingsContainerSeh(contAddr, typeSize, contVft) &&
+        mem::IsRangeWithin(contVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
+        g_cachedContainerVfts[slotIdx].store(contVft, std::memory_order_relaxed);
+        g_cachedContainerPtrs[slotIdx].store(contAddr, std::memory_order_release);
+        return contAddr;
+    }
+
+    g_cachedContainerPtrs[slotIdx].store(0, std::memory_order_release);
+    g_cachedContainerVfts[slotIdx].store(0, std::memory_order_relaxed);
+    return 0;
+}
+
 void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscreenFlags = false) {
     // Zero-syscall SEH validation (eliminates VirtualQuery syscalls on Dx11Render Present thread).
     uintptr_t settingsMgr = 0;
@@ -2521,7 +2602,10 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
         return;
     }
 
-    const fb::ClassInfo* const targets[] = {
+    const Config cfg = Config::Get();
+    const bool forceRequery = forceDisplayRequery || enforceFullscreenFlags;
+
+    const fb::ClassInfo* const targets[kCachedContainerSlotCount] = {
         g_settingsMeta.ciGameTimeSettings,
         g_settingsMeta.ciClientSettings,
         g_settingsMeta.ciAntSettings,
@@ -2541,18 +2625,17 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
     bool restoredResample           = false;
     bool restoredShadow             = false;
     bool restoredReflection         = false;
-    for (const fb::ClassInfo* ci : targets) {
+    for (size_t i = 0; i < kCachedContainerSlotCount; ++i) {
+        const fb::ClassInfo* ci = targets[i];
         if (!ci) {
             continue;
         }
-        void* container = QuerySettingsContainerSeh(settingsMgr, ci);
-        const auto contAddr = reinterpret_cast<uintptr_t>(container);
-        uintptr_t contVft = 0;
-        if (ValidateSettingsContainerSeh(contAddr, ci->getSize(), contVft) &&
-            mem::IsRangeWithin(contVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
+        const uintptr_t contAddr = ResolveCachedSettingsContainer(settingsMgr, i, ci, forceRequery);
+        if (contAddr != 0) {
             ApplySettingsToContainer(
+                cfg,
                 ci,
-                container,
+                reinterpret_cast<void*>(contAddr),
                 forceDisplayRequery,
                 enforceFullscreenFlags,
                 &restoredResample,
@@ -2582,6 +2665,7 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
             if (ValidateSettingsContainerSeh(globalGrs, g_settingsMeta.ciGameRenderSettings->getSize(), grsVft) &&
                 mem::IsRangeWithin(grsVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
                 ApplySettingsToContainer(
+                    cfg,
                     g_settingsMeta.ciGameRenderSettings,
                     reinterpret_cast<void*>(globalGrs),
                     forceDisplayRequery,
@@ -2604,6 +2688,7 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
             if (ValidateSettingsContainerSeh(globalWrs, g_settingsMeta.ciWorldRenderSettings->getSize(), wrsVft) &&
                 mem::IsRangeWithin(wrsVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
                 ApplySettingsToContainer(
+                    cfg,
                     g_settingsMeta.ciWorldRenderSettings,
                     reinterpret_cast<void*>(globalWrs),
                     forceDisplayRequery,
@@ -2627,6 +2712,7 @@ void SyncFrostbiteSettings(bool forceDisplayRequery = false, bool enforceFullscr
             if (ValidateSettingsContainerSeh(globalAudio, g_settingsMeta.ciAudioSettings->getSize(), audioVft) &&
                 mem::IsRangeWithin(audioVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
                 ApplySettingsToContainer(
+                    cfg,
                     g_settingsMeta.ciAudioSettings,
                     reinterpret_cast<void*>(globalAudio),
                     forceDisplayRequery,
@@ -2665,35 +2751,39 @@ void SyncResolutionScaleContainersOnly() {
         return;
     }
 
+    const Config cfg = Config::Get();
+
     uintptr_t syncedGameRenderAddr  = 0;
     uintptr_t syncedWorldRenderAddr = 0;
     bool restoredResample           = false;
     bool restoredShadow             = false;
     bool restoredReflection         = false;
-    const fb::ClassInfo* const targets[] = {
-        g_settingsMeta.ciGameRenderSettings,
-        g_settingsMeta.ciWorldRenderSettings,
+    struct ResTarget {
+        size_t               slotIdx;
+        const fb::ClassInfo* ci;
     };
-    for (const fb::ClassInfo* ci : targets) {
-        if (!ci) {
+    const ResTarget targets[] = {
+        {5u, g_settingsMeta.ciGameRenderSettings},
+        {6u, g_settingsMeta.ciWorldRenderSettings},
+    };
+    for (const ResTarget& t : targets) {
+        if (!t.ci) {
             continue;
         }
-        void* container = QuerySettingsContainerSeh(settingsMgr, ci);
-        const auto contAddr = reinterpret_cast<uintptr_t>(container);
-        uintptr_t contVft = 0;
-        if (ValidateSettingsContainerSeh(contAddr, ci->getSize(), contVft) &&
-            mem::IsRangeWithin(contVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
+        const uintptr_t contAddr = ResolveCachedSettingsContainer(settingsMgr, t.slotIdx, t.ci, false);
+        if (contAddr != 0) {
             ApplySettingsToContainer(
-                ci,
-                container,
+                cfg,
+                t.ci,
+                reinterpret_cast<void*>(contAddr),
                 false,
                 false,
                 &restoredResample,
                 &restoredShadow,
                 &restoredReflection);
-            if (ci == g_settingsMeta.ciGameRenderSettings) {
+            if (t.ci == g_settingsMeta.ciGameRenderSettings) {
                 syncedGameRenderAddr = contAddr;
-            } else if (ci == g_settingsMeta.ciWorldRenderSettings) {
+            } else if (t.ci == g_settingsMeta.ciWorldRenderSettings) {
                 syncedWorldRenderAddr = contAddr;
             }
         }
@@ -2711,6 +2801,7 @@ void SyncResolutionScaleContainersOnly() {
             if (ValidateSettingsContainerSeh(globalGrs, g_settingsMeta.ciGameRenderSettings->getSize(), grsVft) &&
                 mem::IsRangeWithin(grsVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
                 ApplySettingsToContainer(
+                    cfg,
                     g_settingsMeta.ciGameRenderSettings,
                     reinterpret_cast<void*>(globalGrs),
                     false,
@@ -2731,6 +2822,7 @@ void SyncResolutionScaleContainersOnly() {
             if (ValidateSettingsContainerSeh(globalWrs, g_settingsMeta.ciWorldRenderSettings->getSize(), wrsVft) &&
                 mem::IsRangeWithin(wrsVft, sizeof(uintptr_t), kRdataStart, kRdataEnd)) {
                 ApplySettingsToContainer(
+                    cfg,
                     g_settingsMeta.ciWorldRenderSettings,
                     reinterpret_cast<void*>(globalWrs),
                     false,
