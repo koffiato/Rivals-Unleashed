@@ -1366,7 +1366,7 @@ void InstallSaveIntegrityFix() {
     log::Info("SaveIntegrityFix: armed atomic saves (.ru_tmp/.backup), CRC32 load validation, concurrent save queue, and SaveThread sync hooks.");
 }
 
-void ShutdownSaveIntegrityFix(bool /*inDllMain*/) {
+void ShutdownSaveIntegrityFix(bool inDllMain) {
     if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
         return;
     }
@@ -1384,6 +1384,11 @@ void ShutdownSaveIntegrityFix(bool /*inDllMain*/) {
         if (hook && **hook) {
             (*hook)->disable();
         }
+    }
+
+    // Never block on active-call drains or call Frostbite's MemoryArena::free under LdrpLoaderLock.
+    if (inDllMain) {
+        return;
     }
 
     if (hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
