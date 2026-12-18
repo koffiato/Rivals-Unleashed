@@ -46,7 +46,15 @@ namespace {
 constexpr uintptr_t kIatMsvcrGetMainArgs     = 0x1413AA670ULL;
 constexpr uintptr_t kIatMsvcrInitTerm        = 0x1413AA6B0ULL;
 constexpr uintptr_t kIatKernelGetCmdLineA    = 0x1413AA1F8ULL;
+constexpr uintptr_t kExecutionContextBegin   = 0x1401685F0ULL;
+constexpr uintptr_t kExecutionContextEnd     = 0x140168756ULL;
 constexpr uintptr_t kExecutionContextMidAddr = 0x14016860DULL;
+constexpr uint8_t kSigExecutionContextMid[14] = {
+    0x48, 0x89, 0x74, 0x24, 0x68, // mov qword ptr [rsp + 0x68], rsi
+    0x4D, 0x8B, 0xF0,             // mov r14, r8
+    0x48, 0x63, 0xF2,             // movsxd rsi, edx
+    0x48, 0x8B, 0xE9,             // mov rbp, rcx
+};
 
 // Frostbite 3 SettingsManager singleton & leaf lookup routine in NFS14.exe v1.4.0.0 x64:
 // NOTE: 0x14016FAC0 is a leaf function (no .pdata entry), so we NEVER inline-hook it;
@@ -992,17 +1000,33 @@ void FireEngineReadyInternal(const char* triggerSource) {
 
         log::Info("Engine unpack barrier passed via %s; installing hooks.", triggerSource ? triggerSource : "unknown");
 
-        if (mem::IsMemoryReadable(kExecutionContextMidAddr, 16)) {
-            g_executionContextHook = safetyhook::create_mid(
-                reinterpret_cast<void*>(kExecutionContextMidAddr),
-                &OnExecutionContextCtor);
-            if (g_executionContextHook) {
+        // Pre-warm SafetyHook's global allocator on this single bootstrap thread before
+        // installing any hook (mitigates /Zc:threadSafeInit- static init races).
+        (void)safetyhook::Allocator::global();
+
+        if (ru::hooks::VerifyFunctionPdataContaining(
+                kExecutionContextMidAddr,
+                kExecutionContextBegin,
+                kExecutionContextEnd,
+                "fb::ExecutionContext::ctor",
+                true)) {
+            ru::hooks::HookTransaction tx;
+            tx.SetDrainCounter(&g_activeEngineSettingsCalls, 200);
+            if (tx.AddMidVerified(
+                    g_executionContextHook,
+                    kExecutionContextMidAddr,
+                    kSigExecutionContextMid,
+                    sizeof(kSigExecutionContextMid),
+                    &OnExecutionContextCtor,
+                    "fb::ExecutionContext::ctor")) {
+                tx.Commit();
                 log::Info("Installed ExecutionContext hook at 0x%llX", static_cast<unsigned long long>(kExecutionContextMidAddr));
             } else {
+                tx.Rollback();
                 log::Error("Failed to install ExecutionContext hook at 0x%llX", static_cast<unsigned long long>(kExecutionContextMidAddr));
             }
         } else {
-            log::Error("ExecutionContext address 0x%llX is not readable", static_cast<unsigned long long>(kExecutionContextMidAddr));
+            log::Error("ExecutionContext .pdata verification failed for 0x%llX", static_cast<unsigned long long>(kExecutionContextMidAddr));
         }
 
         if (g_onEngineReadyCallback) {
