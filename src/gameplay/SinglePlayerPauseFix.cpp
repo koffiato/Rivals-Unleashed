@@ -621,6 +621,14 @@ SessionClockSlot  g_clockSlots[4]{};
 std::atomic<bool> g_clockNeedsReset{false};
 std::atomic<bool> g_soloSpSessionActive{false};
 
+// Throttled unpaused peer-connection probe cache (only used when pause menu & Photo Mode are closed
+// and g_clockNeedsReset is true; pause/PhotoMode eligibility checks always probe live).
+constexpr ULONGLONG      kUnpausedPeerProbeIntervalMs = 250ULL;
+std::atomic<uintptr_t>   g_cachedPeerAddr{0};
+std::atomic<ULONGLONG>   g_cachedPeerProbeMs{0};
+std::atomic<int32_t>     g_cachedPeerActiveConns{-1};
+std::atomic<bool>        g_cachedPeerNoRemote{false};
+
 // Audio ref-count tracking (main thread only, always restored symmetrically)
 bool      g_audioPausedRoot = false;
 uintptr_t g_audioPausedMixMgr = 0;
@@ -910,9 +918,14 @@ GateFailReason EvaluatePauseEligibilitySeh(
         const bool pauseBlockedByMenuOrMode =
             outSnap.inGarage || (!outSnap.drivingMenuOpen && !photoModeWantsPause && !photoModeNeedsSoloEval);
 
-        // Fast early-out outside ClientState_Ingame when neither Driving Pause Menu nor Photo Mode
-        // is active (or while in Hideout): soloSpSession and soloSpEligible are guaranteed false.
-        if (!inGameOk && pauseBlockedByMenuOrMode) {
+        // Fast early-out when neither Driving Pause Menu nor Photo Mode needs pause/solo evaluation
+        // (or while in Hideout): skip Main::isServerReady, ServerPeer::m_connectionsLock CS, and
+        // OnlineManager traversal whenever we are outside Ingame OR have no active/pending pause
+        // session-clock offset to maintain.
+        if (pauseBlockedByMenuOrMode &&
+            (!inGameOk ||
+             (!g_pausedByUs.load(std::memory_order_acquire) &&
+              !g_clockNeedsReset.load(std::memory_order_acquire)))) {
             outSnap.reason = GateFailReason::DrivingMenuClosed;
             return outSnap.reason;
         }
@@ -929,20 +942,8 @@ GateFailReason EvaluatePauseEligibilitySeh(
             localServerOk = ready;
         }
 
-        // Check 3: Zero remote human clients (ServerPeer connections non-null count <= 1).
-        // Acquires ServerPeer::m_connectionsLock (+0x3BA8) to synchronize against Job5 serverJob.
-        bool noRemoteClientsOk = false;
-        if (ru::seh::IsPlausibleUserPtr(serverAddr)) {
-            const uintptr_t serverPeerAddr = *reinterpret_cast<const uintptr_t*>(serverAddr + kOffServerPeer);
-            if (ru::seh::IsPlausibleUserPtr(serverPeerAddr)) {
-                int32_t activeConns = -1;
-                if (CountServerPeerConnectionsLockedSeh(serverPeerAddr, activeConns, noRemoteClientsOk)) {
-                    outSnap.activeConns = activeConns;
-                }
-            }
-        }
-
-        // Check 4: Authoritative Single-Player / Offline session verification
+        // Check 4 (evaluated before Check 3 so lock-free checks can short-circuit ServerPeer CS
+        // when pauseBlockedByMenuOrMode is true): Authoritative Single-Player / Offline verification
         // - OnlineRoot+0xE44 == 5 is Frostbite's authoritative isSignedInToBlaze() flag.
         // - Note: AllDriveSM+0x418 (smMode) is initialized to 0 and NOT written on offline SP start,
         //   so we validate authState + AllDriveSM state pointers instead of smMode.
@@ -1000,6 +1001,38 @@ GateFailReason EvaluatePauseEligibilitySeh(
                         } else {
                             offlineSinglePlayerOk = (allDriveSM != 0ULL) && isSpState;
                         }
+                    }
+                }
+            }
+        }
+
+        // Check 3: Zero remote human clients (ServerPeer connections non-null count <= 1).
+        // Acquires ServerPeer::m_connectionsLock (+0x3BA8) to synchronize against Job5 serverJob.
+        // Always probed live whenever pause/PhotoMode is active or being evaluated; throttled to
+        // 250 ms during unpaused driving when only maintaining session-clock offset validity.
+        bool noRemoteClientsOk = false;
+        if (ru::seh::IsPlausibleUserPtr(serverAddr) &&
+            (!pauseBlockedByMenuOrMode || (inGameOk && localServerOk && offlineSinglePlayerOk))) {
+            const uintptr_t serverPeerAddr = *reinterpret_cast<const uintptr_t*>(serverAddr + kOffServerPeer);
+            if (ru::seh::IsPlausibleUserPtr(serverPeerAddr)) {
+                const ULONGLONG nowTick = GetTickCount64();
+                const bool useCachedPeer =
+                    pauseBlockedByMenuOrMode &&
+                    !g_pausedByUs.load(std::memory_order_acquire) &&
+                    g_cachedPeerAddr.load(std::memory_order_acquire) == serverPeerAddr &&
+                    nowTick >= g_cachedPeerProbeMs.load(std::memory_order_relaxed) &&
+                    (nowTick - g_cachedPeerProbeMs.load(std::memory_order_relaxed)) < kUnpausedPeerProbeIntervalMs;
+                if (useCachedPeer) {
+                    outSnap.activeConns = g_cachedPeerActiveConns.load(std::memory_order_relaxed);
+                    noRemoteClientsOk   = g_cachedPeerNoRemote.load(std::memory_order_relaxed);
+                } else {
+                    int32_t activeConns = -1;
+                    if (CountServerPeerConnectionsLockedSeh(serverPeerAddr, activeConns, noRemoteClientsOk)) {
+                        outSnap.activeConns = activeConns;
+                        g_cachedPeerActiveConns.store(activeConns, std::memory_order_relaxed);
+                        g_cachedPeerNoRemote.store(noRemoteClientsOk, std::memory_order_relaxed);
+                        g_cachedPeerProbeMs.store(nowTick, std::memory_order_relaxed);
+                        g_cachedPeerAddr.store(serverPeerAddr, std::memory_order_release);
                     }
                 }
             }
@@ -2839,7 +2872,8 @@ double __fastcall Hooked_GetSessionClockTime(void* clockPtr) {
         return 0.0;
     }
 
-    if (!g_soloSpSessionActive.load(std::memory_order_acquire) &&
+    if ((!g_soloSpSessionActive.load(std::memory_order_acquire) ||
+         !g_clockNeedsReset.load(std::memory_order_acquire)) &&
         !g_pausedByUs.load(std::memory_order_acquire)) {
         return CallOrigSessionClockTime(clockPtr);
     }
