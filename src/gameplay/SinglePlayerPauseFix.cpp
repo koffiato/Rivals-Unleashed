@@ -626,6 +626,18 @@ std::atomic<bool> g_uiContextUpdated{false};
 std::atomic<bool> g_inGarageOrHideout{false};
 std::atomic<bool> g_drivingMenuOpen{false};
 std::atomic<bool> g_screenFadeActive{false};
+std::atomic<bool> g_weatherValid{false};
+std::atomic<bool> g_weatherWet{false};
+
+// WeatherGlobalEntity singleton (0x140A550E0 writes 0x141DB31B0; vtable 0x1415E5B60;
+// Rain +0x40, Snow +0x44, Wetness +0x48 verified at 0x140A541A0 / 0x140A54B20).
+constexpr uintptr_t kGlobalWeatherEntityPtr   = 0x141DB31B0ULL;
+constexpr uintptr_t kVtableWeatherGlobal      = 0x1415E5B60ULL;
+constexpr uintptr_t kOffWeatherRain           = 0x0040ULL;
+constexpr uintptr_t kOffWeatherSnow           = 0x0044ULL;
+constexpr uintptr_t kOffWeatherWetness        = 0x0048ULL;
+constexpr float     kWeatherRainSnowThreshold = 0.01f;
+constexpr float     kWeatherWetnessThreshold  = 0.02f;
 
 // Throttled unpaused peer-connection probe cache (only used when pause menu & Photo Mode are closed
 // and g_clockNeedsReset is true; pause/PhotoMode eligibility checks always probe live).
@@ -2988,6 +3000,31 @@ bool IsScreenFadeWidgetActiveSeh() noexcept {
     }
 }
 
+void UpdateWeatherSnapshotSeh() noexcept {
+    bool valid = false;
+    bool wet   = false;
+    __try {
+        const uintptr_t weatherAddr = *reinterpret_cast<const uintptr_t*>(kGlobalWeatherEntityPtr);
+        if (ru::seh::IsPlausibleUserPtr(weatherAddr) &&
+            *reinterpret_cast<const uintptr_t*>(weatherAddr) == kVtableWeatherGlobal) {
+            const float rain    = *reinterpret_cast<const float*>(weatherAddr + kOffWeatherRain);
+            const float snow    = *reinterpret_cast<const float*>(weatherAddr + kOffWeatherSnow);
+            const float wetness = *reinterpret_cast<const float*>(weatherAddr + kOffWeatherWetness);
+            if (std::isfinite(rain) && std::isfinite(snow) && std::isfinite(wetness)) {
+                valid = true;
+                wet   = (rain > kWeatherRainSnowThreshold) ||
+                        (snow > kWeatherRainSnowThreshold) ||
+                        (wetness > kWeatherWetnessThreshold);
+            }
+        }
+    } __except (ru::seh::RecordFaultFilter(g_engineStateFault, GetExceptionCode())) {
+        valid = false;
+        wet   = false;
+    }
+    g_weatherWet.store(wet, std::memory_order_release);
+    g_weatherValid.store(valid, std::memory_order_release);
+}
+
 void EngagePause(void* mainPtr, const PauseGateSnapshot& snap) noexcept {
     OnSessionClockPaused();
     size_t audioExcludedCount = 0;
@@ -3041,6 +3078,7 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
     g_inGarageOrHideout.store(snap.inGarage, std::memory_order_release);
     g_drivingMenuOpen.store(snap.drivingMenuOpen, std::memory_order_release);
     g_screenFadeActive.store(screenFadeActive, std::memory_order_release);
+    UpdateWeatherSnapshotSeh();
     g_uiContextUpdated.store(true, std::memory_order_release);
 
     if (!snap.drivingMenuOpen) {
@@ -3315,6 +3353,8 @@ void ShutdownSinglePlayerPauseFix() {
     g_inGarageOrHideout.store(false, std::memory_order_release);
     g_drivingMenuOpen.store(false, std::memory_order_release);
     g_screenFadeActive.store(false, std::memory_order_release);
+    g_weatherValid.store(false, std::memory_order_release);
+    g_weatherWet.store(false, std::memory_order_release);
     g_fadePauseDeferStartTick = 0ULL;
     g_loggedFadePauseDefer    = false;
 
@@ -3417,6 +3457,15 @@ bool IsDrivingMenuOpen() noexcept {
 
 bool IsScreenFadeActiveCached() noexcept {
     return g_screenFadeActive.load(std::memory_order_acquire);
+}
+
+bool IsWeatherStateValid() noexcept {
+    return g_installed.load(std::memory_order_acquire) &&
+           g_weatherValid.load(std::memory_order_acquire);
+}
+
+bool IsWeatherWet() noexcept {
+    return g_weatherWet.load(std::memory_order_acquire);
 }
 
 } // namespace ru::gameplay

@@ -96,6 +96,7 @@ add_library(ru_common STATIC
     src/display/DynamicEnvmapOpt.cpp
     src/display/MotionBlurFix.cpp
     src/display/OcclusionScaleFix.cpp
+    src/display/PlanarReflectionOpt.cpp
     src/display/ResampleFix.cpp
     src/display/SamplerBiasFix.cpp
     src/display/ShadowCascadeCache.cpp

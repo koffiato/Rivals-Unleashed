@@ -23,6 +23,7 @@
 #include "display/Dx11RhiOpt.h"
 #include "display/MotionBlurFix.h"
 #include "display/OcclusionScaleFix.h"
+#include "display/PlanarReflectionOpt.h"
 #include "display/ResampleFix.h"
 #include "display/SamplerBiasFix.h"
 #include "display/ShadowCascadeCache.h"
@@ -291,6 +292,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         "TiledLightsFix",
         [](const Config&) { display::InstallTiledLightsFix(); },
         []() { display::ShutdownTiledLightsFix(); },
+    },
+    {
+        "PlanarReflectionOpt",
+        [](const Config&) { display::InstallPlanarReflectionOpt(); },
+        []() { display::ShutdownPlanarReflectionOpt(); },
     },
     {
         "ResampleFix",

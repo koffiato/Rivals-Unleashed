@@ -58,5 +58,7 @@ bool IsUiContextStateReady() noexcept;
 bool IsInGarageOrHideout() noexcept;
 bool IsDrivingMenuOpen() noexcept;
 bool IsScreenFadeActiveCached() noexcept;
+bool IsWeatherStateValid() noexcept;
+bool IsWeatherWet() noexcept;
 
 } // namespace ru::gameplay
