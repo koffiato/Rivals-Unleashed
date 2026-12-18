@@ -55,10 +55,6 @@ public:
     // Thread-safe, non-blocking status update (coalesced and rate-limited on worker thread).
     void SetStatus(std::string_view detailsUtf8) noexcept;
 
-    bool IsConnected() const noexcept;
-    uint64_t GetSentActivityCount() const noexcept;
-    uint64_t GetReconnectCount() const noexcept;
-
 private:
     struct Impl;
     Impl* m_impl = nullptr;

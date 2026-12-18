@@ -273,9 +273,6 @@ struct DiscordIpcClient::Impl {
     HANDLE            writeEvent = nullptr; // manual-reset
     HANDLE            thread     = nullptr;
     std::atomic<bool> running{false};
-    std::atomic<bool> connected{false};
-    std::atomic<uint64_t> sentActivityCount{0};
-    std::atomic<uint64_t> reconnectCount{0};
 
     // Cached status state (guarded by stateLock).
     std::string pendingDetails;
@@ -297,7 +294,6 @@ struct DiscordIpcClient::Impl {
     ULONGLONG  pingSentMs         = 0ULL;
     uint64_t   nonceCounter       = 0ULL;
     bool       loggedWaitingOnce  = false;
-    bool       everConnected      = false;
 
     void Log(DiscordLogFn fn, const char* fmt, ...) const noexcept {
         if (!fn) {
@@ -335,7 +331,6 @@ struct DiscordIpcClient::Impl {
         hdrFilled      = 0u;
         pingInFlight   = false;
         hasSentInitial = false;
-        connected.store(false, std::memory_order_release);
     }
 
     bool WriteExactTimeout(const void* data, size_t len, uint32_t timeoutMs, bool honorStop) noexcept {
@@ -633,14 +628,9 @@ struct DiscordIpcClient::Impl {
                 break;
             }
             if (op == kOpFrame && JsonHasStringField(rx, "evt", "READY")) {
-                lastRxMs       = GetTickCount64();
-                pingInFlight   = false;
-                hasSentInitial = false;
-                connected.store(true, std::memory_order_release);
-                if (everConnected) {
-                    reconnectCount.fetch_add(1ULL, std::memory_order_acq_rel);
-                }
-                everConnected     = true;
+                lastRxMs          = GetTickCount64();
+                pingInFlight      = false;
+                hasSentInitial    = false;
                 loggedWaitingOnce = false;
                 Log(logInfo, "DiscordIPC: connected on pipe slot %u (client_id=%s).", slot, clientId.c_str());
                 return true;
@@ -684,7 +674,6 @@ struct DiscordIpcClient::Impl {
         if (!WriteFrame(kOpFrame, frame, ioTimeoutMs)) {
             return false;
         }
-        sentActivityCount.fetch_add(1ULL, std::memory_order_acq_rel);
         Log(logDebug, "DiscordIPC: sent SET_ACTIVITY (details=\"%.*s\").",
             static_cast<int>(details.size()), details.data());
         return true;
@@ -1020,30 +1009,6 @@ void DiscordIpcClient::SetStatus(std::string_view detailsUtf8) noexcept {
         ReleaseSRWLockExclusive(&impl->stateLock);
     }
     ReleaseSRWLockShared(AsSrwLock(m_implLock));
-}
-
-bool DiscordIpcClient::IsConnected() const noexcept {
-    AcquireSRWLockShared(AsSrwLock(m_implLock));
-    const Impl* impl = m_impl;
-    const bool ok = (impl != nullptr && impl->connected.load(std::memory_order_acquire));
-    ReleaseSRWLockShared(AsSrwLock(m_implLock));
-    return ok;
-}
-
-uint64_t DiscordIpcClient::GetSentActivityCount() const noexcept {
-    AcquireSRWLockShared(AsSrwLock(m_implLock));
-    const Impl* impl = m_impl;
-    const uint64_t count = impl ? impl->sentActivityCount.load(std::memory_order_acquire) : 0ULL;
-    ReleaseSRWLockShared(AsSrwLock(m_implLock));
-    return count;
-}
-
-uint64_t DiscordIpcClient::GetReconnectCount() const noexcept {
-    AcquireSRWLockShared(AsSrwLock(m_implLock));
-    const Impl* impl = m_impl;
-    const uint64_t count = impl ? impl->reconnectCount.load(std::memory_order_acquire) : 0ULL;
-    ReleaseSRWLockShared(AsSrwLock(m_implLock));
-    return count;
 }
 
 } // namespace ru::gameplay
