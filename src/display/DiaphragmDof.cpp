@@ -3138,6 +3138,25 @@ void InstallDiaphragmDof() noexcept {
     }
     log::Info("DiaphragmDof: installed global 7-blade Cinema Prime Near+Far Bokeh hook @ 0x%llX.",
               static_cast<unsigned long long>(kAddrDrawSpriteDof));
+
+    static constexpr const char* kDofPsEntries[] = {
+        "PS_Copy",
+        "PS_Prefilter",
+        "PS_DownsamplePyramid",
+        "PS_TileReduce",
+        "PS_TileMaxH",
+        "PS_TileMaxV",
+        "PS_DiaphragmGather",
+        "PS_NearTentCleanup",
+        "PS_Composite",
+        "PS_SampleFocusMeter",
+    };
+    PrecompileHlslShaderAsync("DiaphragmDof", kDiaphragmDofHlsl, sizeof(kDiaphragmDofHlsl) - 1,
+                              "DiaphragmDof.hlsl", "VS_Fullscreen", "vs_5_0", nullptr, kD3dCompileOptLevel3, false);
+    for (const char* entry : kDofPsEntries) {
+        PrecompileHlslShaderAsync("DiaphragmDof", kDiaphragmDofHlsl, sizeof(kDiaphragmDofHlsl) - 1,
+                                  "DiaphragmDof.hlsl", entry, "ps_5_0", nullptr, kD3dCompileOptLevel3, false);
+    }
 }
 
 void ShutdownDiaphragmDof() noexcept {

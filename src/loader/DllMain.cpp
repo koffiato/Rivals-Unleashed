@@ -16,6 +16,7 @@
 #include "display/NvidiaReflex.h"
 #include "display/ArOverlayFix.h"
 #include "display/AutoExposureFix.h"
+#include "display/D3d11Helpers.h"
 #include "display/DiaphragmDof.h"
 #include "display/DynamicEnvmapOpt.h"
 #include "display/DisplayAndInputFix.h"
@@ -257,6 +258,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         "HeadphoneBinauralFix",
         [](const Config&) { audio::InstallHeadphoneBinauralFix(); },
         []() { audio::ShutdownHeadphoneBinauralFix(); },
+    },
+    {
+        "D3d11ShaderCache",
+        nullptr,
+        []() { display::ShutdownD3d11ShaderCache(true); },
     },
     {
         "ArOverlayFix",

@@ -2,6 +2,7 @@
 #include "display/ArOverlayFix.h"
 #include "display/D3d11Helpers.h"
 
+#include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -979,6 +980,13 @@ void InstallArOverlayFix() {
         static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlaysEnd),
         okUpdateMatrices ? 1 : 0,
         okSetJitterOffset ? 1 : 0);
+
+    const Config& cfg = Config::Get();
+    const bool arHighPrio = (cfg.resolutionScale != 100 || cfg.antiAliasing == AntiAliasingMode::SmaaT2x);
+    PrecompileHlslShaderAsync("ArOverlayFix", kArDepthResampleVsHlsl, sizeof(kArDepthResampleVsHlsl) - 1,
+                              "ArDepthResampleVS.hlsl", "main", "vs_5_0", nullptr, kD3dCompileOptLevel3, arHighPrio);
+    PrecompileHlslShaderAsync("ArOverlayFix", kArDepthResamplePsHlsl, sizeof(kArDepthResamplePsHlsl) - 1,
+                              "ArDepthResamplePS.hlsl", "main", "ps_5_0", nullptr, kD3dCompileOptLevel3, arHighPrio);
 
     InstallUiBillboardNanGuard();
 }

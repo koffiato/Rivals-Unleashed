@@ -1496,6 +1496,11 @@ void InstallDynamicEnvmapOpt() noexcept {
     }
     tx.Commit();
 
+    PrecompileHlslShaderAsync("DynamicEnvmapOpt", kEnvReprojHlsl, sizeof(kEnvReprojHlsl) - 1u,
+                              "DynamicEnvmapReproj.hlsl", "VS_Fullscreen", "vs_5_0");
+    PrecompileHlslShaderAsync("DynamicEnvmapOpt", kEnvReprojHlsl, sizeof(kEnvReprojHlsl) - 1u,
+                              "DynamicEnvmapReproj.hlsl", "PS_ReprojectEnvFace", "ps_5_0");
+
     log::Info("DynamicEnvmapOpt: armed 3 sides/frame (half-rate) amortization + depth-guided cubemap parallax reprojection.");
 }
 

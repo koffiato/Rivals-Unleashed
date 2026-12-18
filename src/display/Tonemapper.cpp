@@ -1452,6 +1452,18 @@ void InstallTonemapper() noexcept {
     } else if (curMode == TonemapperMode::GT7) {
         modeName = "GT7";
     }
+    const bool tmHighPrio = (curMode != TonemapperMode::Default);
+    PrecompileHlslShaderAsync("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
+                              "TonemapCombine.hlsl", "VS_FullscreenTriangle", "vs_5_0", nullptr, kD3dCompileOptLevel3, tmHighPrio);
+    PrecompileHlslShaderAsync("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
+                              "TonemapCombine.hlsl", "CS_BakeGt7Lut", "cs_5_0", nullptr, kD3dCompileOptLevel3, tmHighPrio);
+    PrecompileHlslShaderAsync("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
+                              "TonemapCombine.hlsl", "CS_BakeAgxLut", "cs_5_0", nullptr, kD3dCompileOptLevel3, tmHighPrio);
+    PrecompileHlslShaderAsync("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
+                              "TonemapCombine.hlsl", "PS_TonemapFusedFast07", "ps_5_0", nullptr, kD3dCompileOptLevel3, tmHighPrio);
+    PrecompileHlslShaderAsync("Tonemapper", kTonemapCombineHlsl, sizeof(kTonemapCombineHlsl) - 1,
+                              "TonemapCombine.hlsl", "PS_TonemapFusedUber", "ps_5_0", nullptr, kD3dCompileOptLevel3, tmHighPrio);
+
     log::Info("Tonemapper: hooked PostProcessSystem::drawTonemap @ 0x%llX (mode=%s).",
               static_cast<unsigned long long>(kAddrDrawTonemap), modeName);
 }

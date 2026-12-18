@@ -2,6 +2,7 @@
 #include "display/SmaaT2xFix.h"
 #include "display/D3d11Helpers.h"
 
+#include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -1339,6 +1340,20 @@ void InstallSmaaT2xFix() {
                   static_cast<unsigned long long>(kAddrDrawSmaaEdgeDetection));
     }
     tx.Commit();
+
+    const bool smaaHighPrio = (Config::Get().antiAliasing == AntiAliasingMode::SmaaT2x);
+    PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaEdgeDetectionHlsl, sizeof(kSmaaEdgeDetectionHlsl) - 1,
+                              "SmaaEdgeDetection.hlsl", "main_pred", "ps_5_0", nullptr, kD3dCompileOptLevel3, smaaHighPrio);
+    PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaEdgeDetectionHlsl, sizeof(kSmaaEdgeDetectionHlsl) - 1,
+                              "SmaaEdgeDetection.hlsl", "main_nopred", "ps_5_0", nullptr, kD3dCompileOptLevel3, smaaHighPrio);
+    PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
+                              "SmaaT2xReprojection.hlsl", "main_moving_stdz", "ps_5_0", nullptr, kD3dCompileOptLevel3, smaaHighPrio);
+    PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
+                              "SmaaT2xReprojection.hlsl", "main_moving_revz", "ps_5_0", nullptr, kD3dCompileOptLevel3, smaaHighPrio);
+    PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
+                              "SmaaT2xReprojection.hlsl", "main_static", "ps_5_0", nullptr, kD3dCompileOptLevel3, smaaHighPrio);
+    PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
+                              "SmaaT2xReprojection.hlsl", "main_cut", "ps_5_0", nullptr, kD3dCompileOptLevel3, smaaHighPrio);
 
     log::Info("SmaaT2xFix: armed view-capture @ 0x%llX, edge @ 0x%llX (active=%d), and temporal reprojection @ 0x%llX.",
               static_cast<unsigned long long>(kAddrWorldRendererSmaaT2xHook),

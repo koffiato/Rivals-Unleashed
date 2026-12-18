@@ -1205,6 +1205,11 @@ void InstallAutoExposureFix() noexcept {
     g_installed.store(true, std::memory_order_release);
     tx.Commit();
 
+    PrecompileHlslShaderAsync("AutoExposureFix", kAutoExposureReduce1Hlsl, std::strlen(kAutoExposureReduce1Hlsl),
+                              "AutoExposureReduce1.hlsl", "CS_LogLumaReduce1", "cs_5_0");
+    PrecompileHlslShaderAsync("AutoExposureFix", kAutoExposureReduce2Hlsl, std::strlen(kAutoExposureReduce2Hlsl),
+                              "AutoExposureReduce2.hlsl", "CS_LogLumaReduce2", "cs_5_0");
+
     ru::log::Info(
         "AutoExposureFix: Installed full-coverage CS metering, exponential adaptation, camera-cut reset, and tryMap guard (tryMap=%d).",
         tryMapOk ? 1 : 0);

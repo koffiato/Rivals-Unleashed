@@ -2,6 +2,7 @@
 #include "display/ResampleFix.h"
 #include "display/D3d11Helpers.h"
 
+#include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -978,6 +979,14 @@ void InstallResampleFix() noexcept {
         g_installed.store(false, std::memory_order_release);
         return;
     }
+
+    const bool resHighPrio = (Config::Get().resolutionScale != 100);
+    PrecompileHlslShaderAsync("ResampleFix", kResampleHlsl, sizeof(kResampleHlsl) - 1,
+                              "ResampleFixSignedBilin.hlsl", "VS_FullscreenTriangle", "vs_5_0", nullptr, kD3dCompileOptLevel3, resHighPrio);
+    PrecompileHlslShaderAsync("ResampleFix", kResampleHlsl, sizeof(kResampleHlsl) - 1,
+                              "ResampleFixSignedBilin.hlsl", "PS_Resample4x4", "ps_5_0", nullptr, kD3dCompileOptLevel3, resHighPrio);
+    PrecompileHlslShaderAsync("ResampleFix", kResampleHlsl, sizeof(kResampleHlsl) - 1,
+                              "ResampleFixSignedBilin.hlsl", "PS_Resample3x3", "ps_5_0", nullptr, kD3dCompileOptLevel3, resHighPrio);
 
     log::Info("ResampleFix: hooked PostProcessSystem::drawRenderScaleResampleLanczos @ 0x%llX.",
               static_cast<unsigned long long>(kAddrDrawRenderScaleResampleLanczos));

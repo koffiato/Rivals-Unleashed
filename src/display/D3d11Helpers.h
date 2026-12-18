@@ -155,6 +155,8 @@ struct SavedConstantBuffers {
 // Compiles an HLSL shader using dynamically resolved D3DCompile from d3dcompiler_47/46/43.dll.
 // Zero static d3dcompiler import dependency; caches the resolved module process-wide and never
 // calls FreeLibrary during DLL_PROCESS_DETACH shutdown.
+// Checks an in-memory DXBC bytecode cache (populated by PrecompileHlslShaderAsync or prior
+// compiles) before invoking D3DCompile, deduplicating in-flight background compilations.
 // On failure, logs an error prefixed with logTag, releases any partial output, and returns false.
 bool CompileHlslShader(
     const char* logTag,
@@ -166,5 +168,23 @@ bool CompileHlslShader(
     ID3DBlob*& outBlob,
     const D3D_SHADER_MACRO* defines = nullptr,
     uint32_t flags = kD3dCompileOptLevel3) noexcept;
+
+// Enqueues an HLSL shader for low-priority background precompilation into the in-memory DXBC
+// cache so the render thread hits compiled bytecode instead of stalling on D3DCompile.
+// Safe to call before D3D11 device creation; copies source/strings into the transient job.
+void PrecompileHlslShaderAsync(
+    const char* logTag,
+    const char* source,
+    size_t sourceLen,
+    const char* sourceName,
+    const char* entryPoint,
+    const char* target,
+    const D3D_SHADER_MACRO* defines = nullptr,
+    uint32_t flags = kD3dCompileOptLevel3,
+    bool highPriority = true) noexcept;
+
+// Stops background precompilation and optionally releases cached DXBC blobs.
+// Pass inDllMain=true under DLL_PROCESS_DETACH to avoid waiting on threads under Loader Lock.
+void ShutdownD3d11ShaderCache(bool inDllMain) noexcept;
 
 } // namespace ru::display

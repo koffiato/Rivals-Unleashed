@@ -1781,6 +1781,17 @@ void InstallVbao() noexcept {
     }
     tx.Commit();
 
+    PrecompileHlslShaderAsync("Vbao", kVbaoVsHlsl, sizeof(kVbaoVsHlsl) - 1,
+                              "VS_VbaoFullscreen", "VS_VbaoFullscreen", "vs_5_0", nullptr, kD3dCompileOptLevel3, enabled);
+    PrecompileHlslShaderAsync("Vbao", kVbaoPrefilterCsHlsl, sizeof(kVbaoPrefilterCsHlsl) - 1,
+                              "CS_VbaoPrefilterDepth", "CS_VbaoPrefilterDepth", "cs_5_0", nullptr, kD3dCompileOptLevel3, enabled);
+    PrecompileHlslShaderAsync("Vbao", kVbaoMainCsHlsl, sizeof(kVbaoMainCsHlsl) - 1,
+                              "CS_VbaoMain", "CS_VbaoMain", "cs_5_0", nullptr, kD3dCompileOptLevel3, enabled);
+    PrecompileHlslShaderAsync("Vbao", kVbaoDenoiseCsHlsl, sizeof(kVbaoDenoiseCsHlsl) - 1,
+                              "CS_VbaoDenoise", "CS_VbaoDenoise", "cs_5_0", nullptr, kD3dCompileOptLevel3, enabled);
+    PrecompileHlslShaderAsync("Vbao", kVbaoUpsamplePsHlsl, sizeof(kVbaoUpsamplePsHlsl) - 1,
+                              "PS_VbaoUpsample", "PS_VbaoUpsample", "ps_5_0", nullptr, kD3dCompileOptLevel3, enabled);
+
     log::Info("Vbao: hooked drawView(HBAO) @ 0x%llX, drawHbao @ 0x%llX (enabled=%d).",
               static_cast<unsigned long long>(kAddrDrawViewHbaoMid),
               static_cast<unsigned long long>(kAddrDrawHbao),
