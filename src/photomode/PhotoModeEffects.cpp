@@ -49,18 +49,38 @@ constexpr uint8_t   kPrologueColorGradingUpdate[16] = {
     0x57, 0x48, 0x8D, 0xAC, 0x24, 0x30, 0xFF, 0xFF
 };
 
-constexpr uintptr_t kAddrDx11LockTexture       = 0x1405F3B80ULL;
-constexpr uintptr_t kAddrDx11LockTextureEnd    = 0x1405F3BBCULL;
-constexpr uint8_t   kPrologueDx11LockTexture[16] = {
-    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B,
-    0x44, 0x24, 0x60, 0xC6, 0x44, 0x24, 0x28, 0x01
+// SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
+constexpr uintptr_t kSafetyHookMidRspShift = sizeof(uintptr_t);
+
+// Targeted LUT lock/unlock mid-hooks scoped strictly to ColorGradingUpdater
+// (.pdata verified against unpacked NFS14.exe v1.4.0.0) so generic Dx11RenderDevice::lock/unlock
+// calls outside color grading incur zero hook overhead.
+//   - ColorGradingUpdater::colorCubeBlend (chunk 3 .pdata 0x1406EBCF8..0x1406EBF6E):
+//       0x1406EBDA9: lea rdx, [rsp+0x58] ... 0x1406EBDC2: call qword ptr [rax+0xB8] (Dx11RenderDevice::lock)
+//       rbx = Dx11Texture* input LUT, [origRsp+0x58] = MappedTexture outMapped; skip to 0x1406EBDC8.
+constexpr uintptr_t kAddrCguLockInputLutChunkBeg = 0x1406EBCF8ULL;
+constexpr uintptr_t kAddrCguLockInputLutChunkEnd = 0x1406EBF6EULL;
+constexpr uintptr_t kAddrCguLockInputLutMid      = 0x1406EBDA9ULL;
+constexpr uintptr_t kAddrCguLockInputLutSkip     = 0x1406EBDC8ULL;
+constexpr uint8_t   kSigCguLockInputLutMid[16]   = {
+    0x48, 0x8D, 0x54, 0x24, 0x58,       // lea rdx, [rsp+0x58]
+    0x41, 0xB9, 0x01, 0x00, 0x00, 0x00, // mov r9d, 1
+    0x48, 0x8B, 0x01,                   // mov rax, [rcx]
+    0x48, 0x89,                         // mov [rsp+0x20], rdx
 };
 
-constexpr uintptr_t kAddrDx11UnlockTexture     = 0x1405F7C80ULL;
-constexpr uintptr_t kAddrDx11UnlockTextureEnd  = 0x1405F7CB0ULL;
-constexpr uint8_t   kPrologueDx11UnlockTexture[16] = {
-    0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C,
-    0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48
+//   - ColorGradingUpdater::waitAndUnlock (chunk 2 .pdata 0x1406C2D5E..0x1406C2DB8):
+//       0x1406C2D87: mov rdx, [rbx+0x18] ... 0x1406C2D91: call qword ptr [rax+0xC0] (Dx11RenderDevice::unlock)
+//       [rbx+0x18] = Dx11Texture*; skip to 0x1406C2D97.
+constexpr uintptr_t kAddrCguUnlockLutChunkBeg    = 0x1406C2D5EULL;
+constexpr uintptr_t kAddrCguUnlockLutChunkEnd    = 0x1406C2DB8ULL;
+constexpr uintptr_t kAddrCguUnlockLutMid         = 0x1406C2D87ULL;
+constexpr uintptr_t kAddrCguUnlockLutSkip        = 0x1406C2D97ULL;
+constexpr uint8_t   kSigCguUnlockLutMid[16]      = {
+    0x48, 0x8B, 0x53, 0x18,             // mov rdx, [rbx+0x18]
+    0x45, 0x33, 0xC0,                   // xor r8d, r8d
+    0x48, 0x8B, 0x01,                   // mov rax, [rcx]
+    0xFF, 0x90, 0xC0, 0x00, 0x00, 0x00, // call qword ptr [rax+0xC0]
 };
 
 constexpr uintptr_t kAddrVemUpdateStates       = 0x1406F3F60ULL;
@@ -247,10 +267,11 @@ struct TonemapBaseline {
 // ============================================================================
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
 ru::NoDestruct<SafetyHookInline> g_hookColorGradingUpdate{};
-ru::NoDestruct<SafetyHookInline> g_hookDx11LockTexture{};
-ru::NoDestruct<SafetyHookInline> g_hookDx11UnlockTexture{};
+ru::NoDestruct<SafetyHookMid>    g_hookCguLockInputLut{};
+ru::NoDestruct<SafetyHookMid>    g_hookCguUnlockLut{};
 ru::NoDestruct<SafetyHookInline> g_hookVemUpdateStates{};
 
 SRWLOCK g_effectsLock = SRWLOCK_INIT;
@@ -1069,37 +1090,43 @@ void __fastcall Hook_ColorGradingUpdater_Update(
     }
 }
 
-void __fastcall Hook_Dx11RenderDevice_LockTexture(
-    void* device,
-    void* tex,
-    uint32_t mipLevel,
-    uint32_t lockFlags,
-    MappedTexture* outMapped) {
-    ActiveHookCallGuard guard(g_activeHookCalls);
-
-    if (const uint8_t* pixels = LookupShippedLutPixels(tex); pixels != nullptr) {
-        if (outMapped != nullptr) {
-            outMapped->pData      = const_cast<uint8_t*>(pixels);
-            outMapped->rowPitch   = kLutRowPitch;   // 128
-            outMapped->slicePitch = kLutSlicePitch; // 4096
-        }
-        return;
+bool WriteMappedLutSeh(uintptr_t outMappedAddr, const uint8_t* pixels) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(outMappedAddr)) {
+        return false;
     }
-
-    g_hookDx11LockTexture->fastcall<void>(device, tex, mipLevel, lockFlags, outMapped);
+    __try {
+        auto* outMapped = reinterpret_cast<MappedTexture*>(outMappedAddr);
+        outMapped->pData      = const_cast<uint8_t*>(pixels);
+        outMapped->rowPitch   = kLutRowPitch;   // 128
+        outMapped->slicePitch = kLutSlicePitch; // 4096
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
+        return false;
+    }
 }
 
-void __fastcall Hook_Dx11RenderDevice_UnlockTexture(
-    void* device,
-    void* tex,
-    uint32_t mipLevel) {
+void OnCguColorCubeBlendLockMid(SafetyHookContext& ctx) noexcept {
     ActiveHookCallGuard guard(g_activeHookCalls);
 
-    if (IsShippedLutSentinelTexture(tex)) {
-        return;
+    void* const tex = reinterpret_cast<void*>(static_cast<uintptr_t>(ctx.rbx));
+    if (const uint8_t* pixels = LookupShippedLutPixels(tex); pixels != nullptr) {
+        const uintptr_t origRsp = static_cast<uintptr_t>(ctx.rsp) + kSafetyHookMidRspShift;
+        if (WriteMappedLutSeh(origRsp + 0x58ULL, pixels)) {
+            ctx.rip = kAddrCguLockInputLutSkip;
+        }
     }
+}
 
-    g_hookDx11UnlockTexture->fastcall<void>(device, tex, mipLevel);
+void OnCguWaitAndUnlockMid(SafetyHookContext& ctx) noexcept {
+    ActiveHookCallGuard guard(g_activeHookCalls);
+
+    uintptr_t texAddr = 0ULL;
+    const uintptr_t nodeAddr = static_cast<uintptr_t>(ctx.rbx);
+    if (ru::seh::IsPlausibleUserPtr(nodeAddr) &&
+        ru::seh::SafeReadPtr(nodeAddr + 0x18ULL, texAddr) &&
+        IsShippedLutSentinelTexture(reinterpret_cast<void*>(texAddr))) {
+        ctx.rip = kAddrCguUnlockLutSkip;
+    }
 }
 
 void __fastcall Hook_Vem_UpdateStates(void* vem, const void* renderViewState) {
@@ -1239,21 +1266,39 @@ void InstallPhotoModeEffects() noexcept {
 
     g_lutHooksReady.store(false, std::memory_order_release);
 
-    // Install LockTexture & UnlockTexture (both tracked under g_activeHookCalls) BEFORE
-    // ColorGradingUpdater::update so sentinel LUT keys can never reach unhooked LockTexture,
+    // Install ColorGradingUpdater lock/unlock mid-hooks (both tracked under g_activeHookCalls) BEFORE
+    // ColorGradingUpdater::update so sentinel LUT keys can never reach unhooked Dx11RenderDevice::lock/unlock,
     // and any partial rollback only unwinds hooks covered by g_activeHookCalls.
+    const bool pdataLutOk =
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrCguLockInputLutMid,
+            kAddrCguLockInputLutChunkBeg,
+            kAddrCguLockInputLutChunkEnd,
+            "ColorGradingUpdater::colorCubeBlend (lock input LUT)",
+            true) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrCguUnlockLutMid,
+            kAddrCguUnlockLutChunkBeg,
+            kAddrCguUnlockLutChunkEnd,
+            "ColorGradingUpdater::waitAndUnlock (unlock LUT)",
+            true);
+
     ru::hooks::HookTransaction lutTx;
     lutTx.SetDrainCounter(&g_activeHookCalls, 200);
-    const bool okLock = lutTx.AddInlineVerified(
-        g_hookDx11LockTexture, kAddrDx11LockTexture, kAddrDx11LockTextureEnd,
-        kPrologueDx11LockTexture, sizeof(kPrologueDx11LockTexture),
-        reinterpret_cast<void*>(&Hook_Dx11RenderDevice_LockTexture),
-        "Dx11RenderDevice::lockTexture");
-    const bool okUnlock = okLock && lutTx.AddInlineVerified(
-        g_hookDx11UnlockTexture, kAddrDx11UnlockTexture, kAddrDx11UnlockTextureEnd,
-        kPrologueDx11UnlockTexture, sizeof(kPrologueDx11UnlockTexture),
-        reinterpret_cast<void*>(&Hook_Dx11RenderDevice_UnlockTexture),
-        "Dx11RenderDevice::unlockTexture");
+    const bool okLock = pdataLutOk && lutTx.AddMidVerified(
+        g_hookCguLockInputLut,
+        kAddrCguLockInputLutMid,
+        kSigCguLockInputLutMid,
+        sizeof(kSigCguLockInputLutMid),
+        &OnCguColorCubeBlendLockMid,
+        "ColorGradingUpdater::colorCubeBlend lock");
+    const bool okUnlock = okLock && lutTx.AddMidVerified(
+        g_hookCguUnlockLut,
+        kAddrCguUnlockLutMid,
+        kSigCguUnlockLutMid,
+        sizeof(kSigCguUnlockLutMid),
+        &OnCguWaitAndUnlockMid,
+        "ColorGradingUpdater::waitAndUnlock unlock");
     const bool okCgu = okUnlock && lutTx.AddInlineVerified(
         g_hookColorGradingUpdate, kAddrColorGradingUpdate, kAddrColorGradingUpdateEnd,
         kPrologueColorGradingUpdate, sizeof(kPrologueColorGradingUpdate),
@@ -1280,7 +1325,7 @@ void InstallPhotoModeEffects() noexcept {
 
     g_hooksInstalled.store(true, std::memory_order_release);
     ru::log::Info(
-        "PhotoModeEffects: installed hooks (cgu=%d lock=%d unlock=%d vem=%d lutReady=%d).",
+        "PhotoModeEffects: installed hooks (cgu=%d cguLock=%d cguUnlock=%d vem=%d lutReady=%d).",
         okCgu ? 1 : 0, okLock ? 1 : 0, okUnlock ? 1 : 0, okVem ? 1 : 0,
         g_lutHooksReady.load(std::memory_order_acquire) ? 1 : 0);
 
@@ -1300,25 +1345,25 @@ void ShutdownPhotoModeEffects() noexcept {
     if (g_hooksInstalled.exchange(false, std::memory_order_acq_rel)) {
         // Phase 1: disable upstream callers (restoring target bytes while keeping trampolines alive)
         // and wait until every in-flight ColorGradingUpdater::update call (which may hold a
-        // SentinelLutKey*) exits before disabling Dx11RenderDevice::lockTexture / unlockTexture.
+        // SentinelLutKey*) exits before disabling the scoped ColorGradingUpdater lock/unlock hooks.
         g_hookVemUpdateStates->disable();
         g_hookColorGradingUpdate->disable();
 
         const bool cguDrained = ru::hooks::DrainActiveCalls(g_activeCguCalls, 200);
 
         // Phase 2: now that no new ColorGradingUpdater::update invocation can pass sentinel LUT keys,
-        // disable lockTexture / unlockTexture and drain all remaining hook invocations before
+        // disable the scoped lock/unlock mid-hooks and drain all remaining hook invocations before
         // freeing trampoline allocations.
-        g_hookDx11UnlockTexture->disable();
-        g_hookDx11LockTexture->disable();
+        g_hookCguUnlockLut->disable();
+        g_hookCguLockInputLut->disable();
 
         const bool allDrained = ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
 
         if (cguDrained && allDrained) {
             g_hookVemUpdateStates->reset();
             g_hookColorGradingUpdate->reset();
-            g_hookDx11UnlockTexture->reset();
-            g_hookDx11LockTexture->reset();
+            g_hookCguUnlockLut->reset();
+            g_hookCguLockInputLut->reset();
         } else {
             log::Warn("PhotoModeEffects: shutdown drain timed out (cguDrained=%d, allDrained=%d); retaining disabled trampolines.",
                       cguDrained ? 1 : 0, allDrained ? 1 : 0);
