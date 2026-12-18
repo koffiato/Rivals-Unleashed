@@ -123,11 +123,13 @@ struct alignas(16) FbTextureCreateDesc {
 };
 static_assert(sizeof(FbTextureCreateDesc) == 0x60u);
 
-// Exact Frostbite 3 RenderTargetViewDesc layout verified at 0x1406CC720..0x1406CC84C.
+// Exact Frostbite 3 RenderTargetViewDesc layout verified at 0x1406CC720..0x1406CC84C and
+// Dx11RenderTargetView::create (0x1405E8451..0x1405E8459 reads readOnlyDepth at +0x60 and
+// readOnlyStencil at +0x61; stock prepareView explicitly zeroes [rbp-0x70] = rtvDesc+0x60).
 struct alignas(16) FbRenderTargetViewDesc {
-    uint8_t  raw[0x60]{};
+    uint8_t  raw[0x70]{};
 };
-static_assert(sizeof(FbRenderTargetViewDesc) == 0x60u);
+static_assert(sizeof(FbRenderTargetViewDesc) == 0x70u);
 
 using FnFbRefOp          = void(__fastcall*)(void* obj);
 using FnFbTexQueryU32    = uint32_t(__fastcall*)(void* tex);
