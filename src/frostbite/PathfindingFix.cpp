@@ -161,9 +161,8 @@ bool SafeValidateBfxImageSeh(const void* rawPtr, size_t& outTotalBytes) noexcept
             return false;
         }
 
-        for (size_t off = 0; off < totalBytes; off += 0x1000ULL) {
-            (void)*reinterpret_cast<const volatile uint8_t*>(addr + off);
-        }
+        // Probe tail byte before allocating the shadow buffer; SafeCopyBytesSeh's SEH-guarded
+        // memcpy validates every intermediate page in a single pass.
         (void)*reinterpret_cast<const volatile uint8_t*>(addr + totalBytes - 1ULL);
 
         outTotalBytes = totalBytes;
@@ -303,7 +302,8 @@ void* __fastcall Hooked_BfxSpaceAddResource(
         AcquireSRWLockExclusive(&g_shadowLock);
         for (size_t idx = g_activeShadows->size(); idx > 0; --idx) {
             if ((*g_activeShadows)[idx - 1].shadowBuf == shadowBuf) {
-                g_activeShadows->erase(g_activeShadows->begin() + static_cast<std::ptrdiff_t>(idx - 1));
+                (*g_activeShadows)[idx - 1] = g_activeShadows->back();
+                g_activeShadows->pop_back();
                 erasedHere = true;
                 break;
             }
@@ -364,7 +364,8 @@ void __fastcall Hooked_BfxSpaceRemoveResourceByPtr(void* spaceHandle, const void
         effectiveImage = entry.shadowBuf;
         shadowToFree   = entry.shadowBuf;
         origForLog     = entry.origImagePtr;
-        g_activeShadows->erase(g_activeShadows->begin() + static_cast<std::ptrdiff_t>(matchIdx));
+        (*g_activeShadows)[matchIdx] = g_activeShadows->back();
+        g_activeShadows->pop_back();
     }
     ReleaseSRWLockExclusive(&g_shadowLock);
 
