@@ -158,7 +158,10 @@ struct BusSignature {
 
 // Runtime maps protected by slim reader/writer lock (held ONLY for O(1) hash insert/lookup,
 // NEVER held across blueprint traversal, SEH probes, or logging).
+constexpr size_t kVisitedBusesInitialReserve = 8192u;
+constexpr size_t kMaxVisitedBuses            = 32768u;
 SRWLOCK g_stateLock = SRWLOCK_INIT;
+CONDITION_VARIABLE g_inFlightCv = CONDITION_VARIABLE_INIT;
 ru::NoDestruct<std::unordered_map<uintptr_t, BusSignature>> g_visitedBuses{};
 ru::NoDestruct<std::unordered_map<uintptr_t, DWORD>> g_inFlightBuses{};
 ru::NoDestruct<std::unordered_map<uintptr_t, uintptr_t>> g_interpolatedMultipliers{};
@@ -681,6 +684,10 @@ void EnsureCatalogReady() {
         g_refObjBlueprintOffset,
         g_prefabObjectsOffset);
 
+    AcquireSRWLockExclusive(&g_stateLock);
+    g_visitedBuses->reserve(kVisitedBusesInitialReserve);
+    ReleaseSRWLockExclusive(&g_stateLock);
+
     g_catalogValid.store(true, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_catalogLock);
 }
@@ -729,7 +736,22 @@ bool StartsWithPrefix(const char* str, const char* prefix) noexcept {
     return true;
 }
 
-void CollectChildRefObjectBlueprint(uintptr_t objAddr, std::vector<uintptr_t>& outChildren) {
+struct SmallChildBlueprintList {
+    static constexpr size_t kInlineCap = 32u;
+    uintptr_t inlineBuf[kInlineCap]{};
+    size_t    inlineCount = 0u;
+    std::vector<uintptr_t> overflow;
+
+    void push_back(uintptr_t addr) {
+        if (inlineCount < kInlineCap) {
+            inlineBuf[inlineCount++] = addr;
+        } else {
+            overflow.push_back(addr);
+        }
+    }
+};
+
+void CollectChildRefObjectBlueprint(uintptr_t objAddr, SmallChildBlueprintList& outChildren) {
     if (!IsPlausibleInstanceAddr(objAddr)) {
         return;
     }
@@ -808,6 +830,7 @@ struct InFlightBusGuard {
         if (active) {
             AcquireSRWLockExclusive(&g_stateLock);
             g_inFlightBuses->erase(busAddr);
+            WakeAllConditionVariable(&g_inFlightCv);
             ReleaseSRWLockExclusive(&g_stateLock);
         }
     }
@@ -887,6 +910,7 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
                 return;
             }
             otherInFlight = true;
+            SleepConditionVariableSRW(&g_inFlightCv, &g_stateLock, 2U, 0);
         } else {
             if (const auto visIt = g_visitedBuses->find(busAddr); visIt != g_visitedBuses->end() &&
                 isCachedMatch(visIt->second, vft, namePtr, connsAddr, connCount)) {
@@ -901,7 +925,6 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
             return;
         }
         if (otherInFlight) {
-            Sleep(0);
             if (!SafeReadPtrSeh(busAddr, vft) ||
                 !mem::IsRangeWithin(vft, sizeof(uintptr_t), kRdataStart, kRdataEnd) ||
                 !g_dataBusVtables->contains(vft)) {
@@ -1145,6 +1168,10 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
     AcquireSRWLockExclusive(&g_stateLock);
     g_inFlightBuses->erase(busAddr);
     inFlightGuard.active = false;
+    WakeAllConditionVariable(&g_inFlightCv);
+    if (g_visitedBuses->size() >= kMaxVisitedBuses && g_visitedBuses->find(busAddr) == g_visitedBuses->end()) {
+        g_visitedBuses->clear();
+    }
     auto [insIt, inserted] = g_visitedBuses->emplace(busAddr, finalSig);
     if (!inserted) {
         if (insIt->second == finalSig) {
@@ -1165,8 +1192,8 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
     }
 
     // Walk nested ReferenceObjectData::Blueprint children (pure user-mode, zero VirtualQuery syscalls,
-    // zero lock held across traversal).
-    std::vector<uintptr_t> childBlueprints;
+    // zero lock held across traversal, zero heap allocations for <= 32 children).
+    SmallChildBlueprintList childBlueprints;
     if (g_prefabBpVtables->contains(vft)) {
         uintptr_t arrAddr = 0;
         fb::s32 objCount = 0;
@@ -1190,7 +1217,10 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
         }
     }
 
-    for (uintptr_t childBp : childBlueprints) {
+    for (size_t i = 0; i < childBlueprints.inlineCount; ++i) {
+        PatchDataBusIfNeeded(childBlueprints.inlineBuf[i], depth + 1);
+    }
+    for (uintptr_t childBp : childBlueprints.overflow) {
         PatchDataBusIfNeeded(childBp, depth + 1);
     }
 }
