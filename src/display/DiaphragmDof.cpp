@@ -1150,7 +1150,7 @@ void ReleaseAllD3DResourcesLocked() noexcept {
     if (g_blendOpaque)  { g_blendOpaque->Release();  g_blendOpaque  = nullptr; }
     if (g_dsDisabled)   { g_dsDisabled->Release();   g_dsDisabled   = nullptr; }
     if (g_rsNoCull)     { g_rsNoCull->Release();     g_rsNoCull     = nullptr; }
-    g_device = nullptr;
+    if (g_device)       { g_device->Release();       g_device       = nullptr; }
     g_cachedKernelFStop = -1.0f;
     g_cachedKernelRings = -1;
     g_cachedTapCount    = 0;
@@ -1271,8 +1271,17 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
     }
 
     ReleaseAllD3DResourcesLocked();
+    device->AddRef();
     g_device = device;
     g_compileFailed = false;
+
+    auto failCompile = [&]() noexcept -> bool {
+        ReleaseAllD3DResourcesLocked();
+        device->AddRef();
+        g_device = device;
+        g_compileFailed = true;
+        return false;
+    };
 
     auto makeVS = [&](const char* entry, ID3D11VertexShader** out) -> bool {
         ID3DBlob* blob = nullptr;
@@ -1318,10 +1327,7 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
         !makePS("PS_NearTentCleanup",  &g_psNearTent)      ||
         !makePS("PS_Composite",        &g_psComposite)     ||
         !makePS("PS_SampleFocusMeter", &g_psFocusMeter)) {
-        ReleaseAllD3DResourcesLocked();
-        g_device = device;
-        g_compileFailed = true;
-        return false;
+        return failCompile();
     }
 
     // 1x1 RGBA32_FLOAT target + 3-slot ring staging buffer for zero-stall spot-focus + AF + minSceneZ
@@ -1347,17 +1353,11 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
 
     cbDesc.ByteWidth = sizeof(DofFrameCB);
     if (FAILED(device->CreateBuffer(&cbDesc, nullptr, &g_cbFrame)) || !g_cbFrame) {
-        ReleaseAllD3DResourcesLocked();
-        g_device = device;
-        g_compileFailed = true;
-        return false;
+        return failCompile();
     }
     cbDesc.ByteWidth = sizeof(DofKernelCB);
     if (FAILED(device->CreateBuffer(&cbDesc, nullptr, &g_cbKernel)) || !g_cbKernel) {
-        ReleaseAllD3DResourcesLocked();
-        g_device = device;
-        g_compileFailed = true;
-        return false;
+        return failCompile();
     }
 
     D3D11_SAMPLER_DESC sd{};
@@ -1369,17 +1369,11 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
 
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     if (FAILED(device->CreateSamplerState(&sd, &g_sampLinear))) {
-        ReleaseAllD3DResourcesLocked();
-        g_device = device;
-        g_compileFailed = true;
-        return false;
+        return failCompile();
     }
     sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
     if (FAILED(device->CreateSamplerState(&sd, &g_sampPoint))) {
-        ReleaseAllD3DResourcesLocked();
-        g_device = device;
-        g_compileFailed = true;
-        return false;
+        return failCompile();
     }
 
     D3D11_BLEND_DESC bd{};
@@ -1387,20 +1381,14 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
     bd.RenderTarget[0].BlendEnable           = FALSE;
     bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
     if (FAILED(device->CreateBlendState(&bd, &g_blendOpaque))) {
-        ReleaseAllD3DResourcesLocked();
-        g_device = device;
-        g_compileFailed = true;
-        return false;
+        return failCompile();
     }
 
     D3D11_DEPTH_STENCIL_DESC dsd{};
     dsd.DepthEnable   = FALSE;
     dsd.StencilEnable = FALSE;
     if (FAILED(device->CreateDepthStencilState(&dsd, &g_dsDisabled))) {
-        ReleaseAllD3DResourcesLocked();
-        g_device = device;
-        g_compileFailed = true;
-        return false;
+        return failCompile();
     }
 
     D3D11_RASTERIZER_DESC rsd{};
@@ -1409,10 +1397,7 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
     rsd.DepthClipEnable       = TRUE;
     rsd.ScissorEnable         = FALSE;
     if (FAILED(device->CreateRasterizerState(&rsd, &g_rsNoCull))) {
-        ReleaseAllD3DResourcesLocked();
-        g_device = device;
-        g_compileFailed = true;
-        return false;
+        return failCompile();
     }
 
     log::Info("DiaphragmDof: compiled 7-blade Cinema Prime Near+Far Mipmapped Bokeh DX11 shaders (vs_5_0 + 10x ps_5_0).");
