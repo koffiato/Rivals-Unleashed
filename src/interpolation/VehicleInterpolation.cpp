@@ -749,7 +749,7 @@ struct SimpleUpdaterSlowMoSpec {
 template <int XmmReg, uintptr_t ResumeAddr>
 void OnSimpleUpdaterDtMid(SafetyHookContext& ctx);
 
-constexpr size_t kSimpleUpdaterSlowMoCount = 12u;
+constexpr size_t kSimpleUpdaterSlowMoCount = 21u;
 ru::NoDestruct<SafetyHookMid> g_simpleUpdaterSlowMoHooks[kSimpleUpdaterSlowMoCount]{};
 
 std::atomic<uint32_t>            g_activePhysicsFixCalls{0u};
@@ -1209,7 +1209,9 @@ void OnSimpleUpdaterDtMid(SafetyHookContext& ctx) {
         reg.f32[2] = 0.0f;
         reg.f32[3] = 0.0f;
     };
-    if constexpr (XmmReg == 6) {
+    if constexpr (XmmReg == 2) {
+        writeScalar(ctx.xmm2);
+    } else if constexpr (XmmReg == 6) {
         writeScalar(ctx.xmm6);
     } else if constexpr (XmmReg == 7) {
         writeScalar(ctx.xmm7);
@@ -1217,6 +1219,10 @@ void OnSimpleUpdaterDtMid(SafetyHookContext& ctx) {
         writeScalar(ctx.xmm8);
     } else if constexpr (XmmReg == 9) {
         writeScalar(ctx.xmm9);
+    } else if constexpr (XmmReg == 10) {
+        writeScalar(ctx.xmm10);
+    } else if constexpr (XmmReg == 15) {
+        writeScalar(ctx.xmm15);
     }
     ctx.rip = ResumeAddr;
 }
@@ -1246,6 +1252,24 @@ constexpr SimpleUpdaterSlowMoSpec kSimpleUpdaterSlowMoSpecs[kSimpleUpdaterSlowMo
       { 0xF3, 0x0F, 0x10, 0x3D, 0x72, 0x00, 0xC6, 0x00, 0x00 }, &OnSimpleUpdaterDtMid<7, 0x14076DC22ULL> },
     { "SimpleUpdater_ClientJumpEntity", 0x14076DFDEULL, 0x14076E051ULL, 0x14076DFE3ULL, 8u,
       { 0xF3, 0x0F, 0x10, 0x35, 0xA9, 0xFC, 0xC5, 0x00, 0x00 }, &OnSimpleUpdaterDtMid<6, 0x14076DFEBULL> },
+    { "SimpleUpdater_ServerOverwatchWeaponJamEntity", 0x140B0F025ULL, 0x140B0F1A0ULL, 0x140B0F034ULL, 8u,
+      { 0xF3, 0x0F, 0x10, 0x3D, 0x58, 0xEC, 0x8B, 0x00, 0x00 }, &OnSimpleUpdaterDtMid<7, 0x140B0F03CULL> },
+    { "SimpleUpdater_ClientAllDriveEntity", 0x14088AB49ULL, 0x14088ADBEULL, 0x14088AB88ULL, 9u,
+      { 0xF3, 0x44, 0x0F, 0x10, 0x15, 0x03, 0x31, 0xB4, 0x00 }, &OnSimpleUpdaterDtMid<10, 0x14088AB91ULL> },
+    { "VehiclePoiUpdater", 0x1409FB940ULL, 0x1409FBA26ULL, 0x1409FB95FULL, 8u,
+      { 0xF3, 0x0F, 0x10, 0x15, 0x2D, 0x23, 0x9D, 0x00, 0x00 }, &OnSimpleUpdaterDtMid<2, 0x1409FB967ULL> },
+    { "ClientUIBillboardHelperEntity", 0x14092BF4EULL, 0x14092C38FULL, 0x14092BF93ULL, 9u,
+      { 0xF3, 0x44, 0x0F, 0x10, 0x3D, 0xF8, 0x1C, 0xAA, 0x00 }, &OnSimpleUpdaterDtMid<15, 0x14092BF9CULL> },
+    { "ServerCombatActionTriggerEntity", 0x140489BBFULL, 0x140489C3AULL, 0x140489BC9ULL, 8u,
+      { 0xF3, 0x0F, 0x10, 0x35, 0xC3, 0x40, 0xF4, 0x00, 0x00 }, &OnSimpleUpdaterDtMid<6, 0x140489BD1ULL> },
+    { "ServerCharacterHealthComponent", 0x140474A63ULL, 0x140474AF0ULL, 0x140474A6DULL, 8u,
+      { 0xF3, 0x0F, 0x10, 0x3D, 0x1F, 0x92, 0xF5, 0x00, 0x00 }, &OnSimpleUpdaterDtMid<7, 0x140474A75ULL> },
+    { "SimpleUpdater_ClientDurangoEventHelper", 0x14078572BULL, 0x140785888ULL, 0x140785730ULL, 8u,
+      { 0xF3, 0x0F, 0x10, 0x3D, 0x5C, 0x85, 0xC4, 0x00, 0x00 }, &OnSimpleUpdaterDtMid<7, 0x140785738ULL> },
+    { "ServerAreaTriggerEntity", 0x140489800ULL, 0x140489B9EULL, 0x140489864ULL, 9u,
+      { 0xF3, 0x44, 0x0F, 0x10, 0x0D, 0x27, 0x44, 0xF4, 0x00 }, &OnSimpleUpdaterDtMid<9, 0x14048986DULL> },
+    { "SimpleUpdater_ServerTriggerEntity", 0x14042C918ULL, 0x14042CA64ULL, 0x14042C930ULL, 9u,
+      { 0xF3, 0x44, 0x0F, 0x10, 0x05, 0x5B, 0x13, 0xFA, 0x00 }, &OnSimpleUpdaterDtMid<8, 0x14042C939ULL> },
 };
 
 void OnConsumeNosForceDtMid(SafetyHookContext& ctx) {
