@@ -217,17 +217,6 @@ struct ScaleformFontTexConfig {
 };
 static_assert(sizeof(ScaleformFontTexConfig) == 28);
 
-using CreateDXGIFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
-using CreateSwapChainFn = HRESULT(STDMETHODCALLTYPE*)(
-    IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
-using PresentFn = HRESULT(STDMETHODCALLTYPE*)(
-    IDXGISwapChain*, UINT, UINT);
-using SetFullscreenStateFn = HRESULT(STDMETHODCALLTYPE*)(
-    IDXGISwapChain*, BOOL, IDXGIOutput*);
-using ResizeBuffersFn = HRESULT(STDMETHODCALLTYPE*)(
-    IDXGISwapChain*, UINT, UINT, UINT, DXGI_FORMAT, UINT);
-using ResizeTargetFn = HRESULT(STDMETHODCALLTYPE*)(
-    IDXGISwapChain*, const DXGI_MODE_DESC*);
 using ProfileOptionGetFloatFn = float(__fastcall*)(void* catMap, const char* key, float fallback);
 using SettingsGetContainerFn = void*(__fastcall*)(uintptr_t settingsMgr, const fb::TypeInfo* typeInfo);
 

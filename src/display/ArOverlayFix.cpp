@@ -812,8 +812,6 @@ void __fastcall Hooked_RacingFeaturesDrawArOverlays(
     }
 }
 
-} // namespace
-
 void OnUiBillboardDirNormMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeArOverlayHookCalls);
     const float lenSq = ctx.xmm2.f32[0];
@@ -882,6 +880,8 @@ void InstallUiBillboardNanGuard() {
         log::Warn("ArOverlayFix: ClientUIScreenRenderEntity billboard NaN guard verification failed; rolled back.");
     }
 }
+
+} // namespace
 
 void InstallArOverlayFix() {
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {
