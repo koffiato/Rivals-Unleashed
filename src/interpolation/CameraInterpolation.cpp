@@ -238,11 +238,11 @@ constexpr uintptr_t kAddrExtDriveSubStart              = 0x140113330ULL;
 constexpr uintptr_t kAddrExtDriveSubEnd                = 0x1401134B6ULL;
 constexpr uintptr_t kAddrExtDriveLerp60Site            = 0x1401133D5ULL;
 
-// - CAM-13: Unguarded zero-dt divss in FPSCamera (0x1402C8A88) & CinebotDamperEntity (0x1400F88A9).
+// - CAM-13: Unguarded zero-dt divss in FPSCamera (0x1402C8A88, sanitize post-div at 8B 0x1402C8A8C)
+//   & CinebotDamperEntity (0x1400F88A9, 5B divss).
 constexpr uintptr_t kAddrFpsCamDivStart                = 0x1402C8A38ULL;
 constexpr uintptr_t kAddrFpsCamDivEnd                  = 0x1402C8ABBULL;
-constexpr uintptr_t kAddrFpsCamDivSite                 = 0x1402C8A88ULL;
-constexpr uintptr_t kAddrFpsCamDivResume               = 0x1402C8A8CULL;
+constexpr uintptr_t kAddrFpsCamDivSite                 = 0x1402C8A8CULL;
 constexpr uintptr_t kAddrCinebotDamperStart            = 0x1400F87EBULL;
 constexpr uintptr_t kAddrCinebotDamperEnd              = 0x1400F8915ULL;
 constexpr uintptr_t kAddrCinebotDamperDivSite          = 0x1400F88A9ULL;
@@ -1400,11 +1400,12 @@ void OnExtDriveLerp60Mid(SafetyHookContext& ctx) {
 
 void OnFpsCamDivGuardMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
-    // CAM-13: guard FPSCamera `divss xmm6, [rdx]` against zero dt when paused.
+    // CAM-13: runs right after `divss xmm6, [rdx]` at 8B 0x1402C8A8C (`movdqa [rbx+0xe0], xmm0`)
+    // with zero ctx.rip skip; zero xmm6 if div-by-zero produced NaN/Inf or |dt| <= 1e-6f.
     float dt = 0.0f;
-    if (!ru::seh::SafeReadF32(ctx.rdx, dt) || !std::isfinite(dt) || std::fabs(dt) <= 1e-6f) {
+    if (!std::isfinite(ctx.xmm6.f32[0]) ||
+        !ru::seh::SafeReadF32(ctx.rdx, dt) || !std::isfinite(dt) || std::fabs(dt) <= 1e-6f) {
         ctx.xmm6.f32[0] = 0.0f;
-        ctx.rip         = kAddrFpsCamDivResume;
     }
 }
 
@@ -1421,10 +1422,13 @@ void OnCinebotDamperDivGuardMid(SafetyHookContext& ctx) {
 void OnCamCloudClampMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     // CAM-14: fix vanilla 33.0f seconds clamp typo to 0.033f seconds (33 ms).
-    const float dt        = ctx.xmm1.f32[0];
-    const float clampedDt = (std::isfinite(dt) && dt < 0.033f) ? dt : 0.033f;
-    (void)ru::seh::WriteFieldSafeNoProtect<float>(ctx.rsp + 0x30ULL, dt);
-    (void)ru::seh::WriteFieldSafeNoProtect<float>(ctx.rsp + 0x34ULL, clampedDt);
+    // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
+    constexpr uintptr_t kSafetyHookMidRspShift = sizeof(uintptr_t);
+    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
+    const float dt          = ctx.xmm1.f32[0];
+    const float clampedDt   = (std::isfinite(dt) && dt < 0.033f) ? dt : 0.033f;
+    (void)ru::seh::WriteFieldSafeNoProtect<float>(origRsp + 0x30ULL, dt);
+    (void)ru::seh::WriteFieldSafeNoProtect<float>(origRsp + 0x34ULL, clampedDt);
     ctx.rip = kAddrCamCloudClampResume;
 }
 
@@ -1513,8 +1517,7 @@ void InstallCameraShakeFixes() {
         0xF3, 0x0F, 0x5C, 0xF7,                         // subss xmm6, xmm7
         0xF3, 0x0F, 0x59, 0x3D, 0xB7, 0xA8, 0x2B, 0x01, // mulss xmm7, [0x1413CDC98]
     };
-    static constexpr uint8_t kSigFpsCamDiv[12] = {
-        0xF3, 0x0F, 0x5E, 0x32,                         // divss xmm6, dword ptr [rdx]
+    static constexpr uint8_t kSigFpsCamDiv[8] = {
         0x66, 0x0F, 0x7F, 0x83, 0xE0, 0x00, 0x00, 0x00, // movdqa [rbx + 0xe0], xmm0
     };
     static constexpr uint8_t kSigCinebotDamperDiv[5] = {
