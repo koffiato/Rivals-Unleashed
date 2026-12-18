@@ -16,8 +16,10 @@ namespace {
 SRWLOCK g_logLock = SRWLOCK_INIT;
 std::atomic<DWORD> g_logOwnerTid{0};
 FILE* g_logFile = nullptr;
+ULONGLONG g_lastFlushTickMs = 0ULL;
 wchar_t g_logPathW[MAX_PATH * 4]{};
 std::atomic<int> g_logLevel{static_cast<int>(LogLevel::Info)};
+constexpr ULONGLONG kBufferedFlushIntervalMs = 250ULL;
 
 LogLevel ClampLogLevel(LogLevel level) noexcept {
     const int v = std::clamp(
@@ -41,7 +43,7 @@ public:
     ScopedLogLock& operator=(const ScopedLogLock&) = delete;
 };
 
-void WriteLogV(const char* level, const char* fmt, va_list args) {
+void WriteLogV(const char* level, bool flushImmediate, const char* fmt, va_list args) {
     if (!fmt) {
         return;
     }
@@ -56,6 +58,7 @@ void WriteLogV(const char* level, const char* fmt, va_list args) {
     SYSTEMTIME st{};
     GetLocalTime(&st);
     const DWORD tid = GetCurrentThreadId();
+    const ULONGLONG nowMs = flushImmediate ? 0ULL : GetTickCount64();
 
     ScopedLogLock lock;
     if (!g_logFile) {
@@ -75,7 +78,12 @@ void WriteLogV(const char* level, const char* fmt, va_list args) {
         static_cast<unsigned long>(tid),
         level,
         messageBuf);
-    std::fflush(g_logFile);
+
+    if (flushImmediate || g_lastFlushTickMs == 0ULL || nowMs < g_lastFlushTickMs ||
+        (nowMs - g_lastFlushTickMs) >= kBufferedFlushIntervalMs) {
+        std::fflush(g_logFile);
+        g_lastFlushTickMs = flushImmediate ? GetTickCount64() : nowMs;
+    }
 }
 
 } // namespace
@@ -116,6 +124,7 @@ void Init(const std::filesystem::path& logPath, LogLevel level) {
         std::fclose(truncFile);
     }
     g_logFile = _wfopen(logPath.c_str(), L"a");
+    g_lastFlushTickMs = 0ULL;
 }
 
 void SetLevel(LogLevel level) noexcept {
@@ -157,7 +166,7 @@ void Error(const char* fmt, ...) {
     }
     va_list args;
     va_start(args, fmt);
-    WriteLogV("ERROR", fmt, args);
+    WriteLogV("ERROR", /*flushImmediate=*/true, fmt, args);
     va_end(args);
 }
 
@@ -167,7 +176,7 @@ void Warn(const char* fmt, ...) {
     }
     va_list args;
     va_start(args, fmt);
-    WriteLogV("WARN ", fmt, args);
+    WriteLogV("WARN ", /*flushImmediate=*/true, fmt, args);
     va_end(args);
 }
 
@@ -177,7 +186,7 @@ void Info(const char* fmt, ...) {
     }
     va_list args;
     va_start(args, fmt);
-    WriteLogV("INFO ", fmt, args);
+    WriteLogV("INFO ", /*flushImmediate=*/false, fmt, args);
     va_end(args);
 }
 
@@ -187,7 +196,7 @@ void Debug(const char* fmt, ...) {
     }
     va_list args;
     va_start(args, fmt);
-    WriteLogV("DEBUG", fmt, args);
+    WriteLogV("DEBUG", /*flushImmediate=*/false, fmt, args);
     va_end(args);
 }
 
