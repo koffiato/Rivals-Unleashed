@@ -293,7 +293,22 @@ bool VerifyFunctionPdataAndPrologue(
 using FnSettingsGetContainer = void*(__fastcall*)(uintptr_t settingsMgr, const fb::TypeInfo* ti);
 using FnVemSetDirty          = void(__fastcall*)(void* vem);
 
+std::atomic<uintptr_t> g_cachedGppsPtr{0};
+std::atomic<uintptr_t> g_cachedGppsVft{0};
+
 uint8_t* TryGetGlobalPostProcessSettingsSeh() noexcept {
+    // Fast path: reuse validated GlobalPostProcessSettings* without taking SettingsManager+0x40 CS.
+    const uintptr_t cachedPtr = g_cachedGppsPtr.load(std::memory_order_acquire);
+    const uintptr_t cachedVft = g_cachedGppsVft.load(std::memory_order_relaxed);
+    if (cachedPtr != 0ULL && cachedVft != 0ULL) {
+        uintptr_t liveVft = 0ULL;
+        if (ru::seh::SafeReadPtr(cachedPtr, liveVft) && liveVft == cachedVft) {
+            return reinterpret_cast<uint8_t*>(cachedPtr);
+        }
+        g_cachedGppsPtr.store(0ULL, std::memory_order_release);
+        g_cachedGppsVft.store(0ULL, std::memory_order_relaxed);
+    }
+
     // Validate SettingsManager and its hash-table header (+0xA8 buckets, +0xB0 bucketCount)
     // BEFORE calling SettingsManager::getContainer (acquires +0x40 CS; SEH unwind skips unlock under /EHs).
     uintptr_t settingsMgr = 0;
@@ -309,8 +324,14 @@ uint8_t* TryGetGlobalPostProcessSettingsSeh() noexcept {
     }
     auto getContainer = reinterpret_cast<FnSettingsGetContainer>(kAddrSettingsGetContainer);
     void* obj = getContainer(settingsMgr, reinterpret_cast<const fb::TypeInfo*>(kClassInfoGlobalPostProc));
-    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(obj))) {
+    const auto objAddr = reinterpret_cast<uintptr_t>(obj);
+    if (!ru::seh::IsPlausibleUserPtr(objAddr)) {
         return nullptr;
+    }
+    uintptr_t vft = 0ULL;
+    if (ru::seh::SafeReadPtr(objAddr, vft) && ru::seh::IsPlausibleUserPtr(vft)) {
+        g_cachedGppsVft.store(vft, std::memory_order_relaxed);
+        g_cachedGppsPtr.store(objAddr, std::memory_order_release);
     }
     return static_cast<uint8_t*>(obj);
 }
@@ -1095,7 +1116,7 @@ void __fastcall Hook_Vem_UpdateStates(void* vem, const void* renderViewState) {
     // stays active even outside Photo Mode (e.g., hideout/garage exit cutscenes & level reloads).
     ApplyGlobalSpriteDofPerfFix();
 
-    if (vem != nullptr) {
+    if (vem != nullptr && g_effectsActive.load(std::memory_order_acquire)) {
         AcquireSRWLockExclusive(&g_effectsLock);
         if (g_effectsActive.load(std::memory_order_acquire)) {
             auto* vemBytes = static_cast<uint8_t*>(vem);
