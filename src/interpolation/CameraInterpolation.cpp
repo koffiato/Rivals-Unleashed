@@ -197,6 +197,73 @@ constexpr uintptr_t kAddrExtDriveFovStart              = 0x14010A8A0ULL;
 constexpr uintptr_t kAddrExtDriveFovEnd                = 0x14010AB72ULL;
 constexpr uintptr_t kAddrExtDriveFovLerpSite           = 0x14010AB1EULL;
 
+// Additional Cinebot / ExternalDriving slow-mo, hitch, and pause-NaN fixes:
+// - CAM-01: ExternalDrivingControllerEntity::onCollisionImpulse (0x140108A17..0x140108BE8)
+//   multiplies by simDt twice (dt^2 collapse in slow-mo, 36x whip on 200ms hitch).
+constexpr uintptr_t kAddrExtDriveCollChunkStart        = 0x140108A17ULL;
+constexpr uintptr_t kAddrExtDriveCollChunkEnd          = 0x140108BE8ULL;
+constexpr uintptr_t kAddrExtDriveCollDtSite            = 0x140108A66ULL;
+
+// - CAM-02: ExternalDrivingControllerEntity::updatePitchAndGradient:
+//   0x14010ADAD braking dive (* dt*60), 0x14010AF0C quadratic 360*dt^2 gradient smoother
+//   (inverts > 52.7ms hitch, 100x slow-mo freeze), 0x14010B05C landing bounce (* dt*60).
+constexpr uintptr_t kAddrExtDriveBrakeChunkStart       = 0x14010ABBBULL;
+constexpr uintptr_t kAddrExtDriveBrakeChunkEnd         = 0x14010ADB4ULL;
+constexpr uintptr_t kAddrExtDriveBrakeSite             = 0x14010ADADULL;
+constexpr uintptr_t kAddrExtDriveBrakeResume           = 0x14010ADB2ULL;
+constexpr uintptr_t kAddrExtDriveGradChunkStart        = 0x14010AEF1ULL;
+constexpr uintptr_t kAddrExtDriveGradChunkEnd          = 0x14010B014ULL;
+constexpr uintptr_t kAddrExtDriveGradSite              = 0x14010AF0CULL;
+constexpr uintptr_t kAddrExtDriveGradResume            = 0x14010AF11ULL;
+constexpr uintptr_t kAddrExtDriveBounceTargetSite      = 0x14010B05CULL;
+constexpr uintptr_t kAddrExtDriveBounceTargetResume    = 0x14010B061ULL;
+
+// - CAM-03: CameraGameplayShake::update (0x14010752B..0x14010755D, 0x14010755D..0x1401075B7):
+//   0x14010754E dt <= 0.001f skip guard freezes camera in slow-mo; 0x140107570 hoisted subDt
+//   overshoots on variable/hitch dt when remDt < 1/60s.
+constexpr uintptr_t kAddrGameplayShakeEpsStart         = 0x14010752BULL;
+constexpr uintptr_t kAddrGameplayShakeEpsEnd           = 0x14010755DULL;
+constexpr uintptr_t kAddrGameplayShakeEpsSite          = 0x14010754EULL;
+constexpr uintptr_t kAddrGameplayShakeEpsResume        = 0x140107557ULL;
+constexpr uintptr_t kAddrGameplayShakeLoopStart        = 0x14010755DULL;
+constexpr uintptr_t kAddrGameplayShakeLoopEnd          = 0x1401075B7ULL;
+constexpr uintptr_t kAddrGameplayShakeLoopSite         = 0x140107570ULL;
+
+// - CAM-11: ExternalDrivingControllerEntity unclamped hitch lerps (dt*7.2 @ 0x14010DED1,
+//   dt*6.0 @ 0x1401133D5) invert on hitches > 139 ms / 167 ms.
+constexpr uintptr_t kAddrExtDriveCamUpdStart           = 0x14010DDA0ULL;
+constexpr uintptr_t kAddrExtDriveCamUpdEnd             = 0x14010E797ULL;
+constexpr uintptr_t kAddrExtDriveLerp72Site            = 0x14010DED1ULL;
+constexpr uintptr_t kAddrExtDriveSubStart              = 0x140113330ULL;
+constexpr uintptr_t kAddrExtDriveSubEnd                = 0x1401134B6ULL;
+constexpr uintptr_t kAddrExtDriveLerp60Site            = 0x1401133D5ULL;
+
+// - CAM-13: Unguarded zero-dt divss in FPSCamera (0x1402C8A88) & CinebotDamperEntity (0x1400F88A9).
+constexpr uintptr_t kAddrFpsCamDivStart                = 0x1402C8A38ULL;
+constexpr uintptr_t kAddrFpsCamDivEnd                  = 0x1402C8ABBULL;
+constexpr uintptr_t kAddrFpsCamDivSite                 = 0x1402C8A88ULL;
+constexpr uintptr_t kAddrFpsCamDivResume               = 0x1402C8A8CULL;
+constexpr uintptr_t kAddrCinebotDamperStart            = 0x1400F87EBULL;
+constexpr uintptr_t kAddrCinebotDamperEnd              = 0x1400F8915ULL;
+constexpr uintptr_t kAddrCinebotDamperDivSite          = 0x1400F88A9ULL;
+constexpr uintptr_t kAddrCinebotDamperDivResume        = 0x1400F88AEULL;
+
+// - CAM-14: CameraCloudControllerEntity::vfunc_23 (0x14010FAF8..0x14010FB49) loads 33.0f seconds
+//   instead of 0.033f seconds, defeating IsRealTime hitch clamping.
+constexpr uintptr_t kAddrCamCloudChunkStart            = 0x14010FAF8ULL;
+constexpr uintptr_t kAddrCamCloudChunkEnd              = 0x14010FB49ULL;
+constexpr uintptr_t kAddrCamCloudClampSite             = 0x14010FB07ULL;
+constexpr uintptr_t kAddrCamCloudClampResume           = 0x14010FB22ULL;
+
+// - CAM-16: TorusTransposerEntity spring solver (0x1400EAB6D..0x1400EAD3E @ 0x1400EABE6 & 0x1400EAC41)
+//   uses linear clamp(w * dt * 30, 0, 1), softening springs 2.44x under slow-mo.
+constexpr uintptr_t kAddrTorusSpringStart              = 0x1400EAB6DULL;
+constexpr uintptr_t kAddrTorusSpringEnd                = 0x1400EAD3EULL;
+constexpr uintptr_t kAddrTorusSpringSite1              = 0x1400EABE6ULL;
+constexpr uintptr_t kAddrTorusSpringResume1            = 0x1400EABF4ULL;
+constexpr uintptr_t kAddrTorusSpringSite2              = 0x1400EAC41ULL;
+constexpr uintptr_t kAddrTorusSpringResume2            = 0x1400EAC4FULL;
+
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid> g_bouncePitchClampHook{};
 ru::NoDestruct<SafetyHookMid> g_impactShakeClampHook{};
@@ -208,6 +275,19 @@ ru::NoDestruct<SafetyHookMid> g_torusTransposerDtHook{};
 ru::NoDestruct<SafetyHookMid> g_extDriveLerpClampHook{};
 ru::NoDestruct<SafetyHookMid> g_extDriveSpringClampHook{};
 ru::NoDestruct<SafetyHookMid> g_extDriveFovLerpClampHook{};
+ru::NoDestruct<SafetyHookMid> g_extDriveCollDtHook{};
+ru::NoDestruct<SafetyHookMid> g_extDriveBrakeDiveHook{};
+ru::NoDestruct<SafetyHookMid> g_extDriveGradSmoothHook{};
+ru::NoDestruct<SafetyHookMid> g_extDriveBounceTargetHook{};
+ru::NoDestruct<SafetyHookMid> g_gameplayShakeEpsHook{};
+ru::NoDestruct<SafetyHookMid> g_gameplayShakeLoopHook{};
+ru::NoDestruct<SafetyHookMid> g_extDriveLerp72Hook{};
+ru::NoDestruct<SafetyHookMid> g_extDriveLerp60Hook{};
+ru::NoDestruct<SafetyHookMid> g_fpsCamDivGuardHook{};
+ru::NoDestruct<SafetyHookMid> g_cinebotDamperDivGuardHook{};
+ru::NoDestruct<SafetyHookMid> g_camCloudClampHook{};
+ru::NoDestruct<SafetyHookMid> g_torusSpring1Hook{};
+ru::NoDestruct<SafetyHookMid> g_torusSpring2Hook{};
 
 constexpr uint8_t kPrologStateLogicOnEvent[16] = {
     0x4C, 0x8B, 0xDC, 0x57, 0x48, 0x81, 0xEC, 0xA0,
@@ -1252,6 +1332,119 @@ void OnExtDriveSpringClampMid(SafetyHookContext& ctx) {
     ctx.rip         = kAddrExtDriveSpringClampResume;
 }
 
+void OnExtDriveCollDtMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // CAM-01: Collision impulse is a discrete event; pin GameTime::getDeltaTime() return to 1/30f
+    // so applyCollisionKick's double-dt factor stays bit-exact at 30 Hz 1.0x without slow-mo
+    // collapse (0.01x) or 200ms hitch whip (36x).
+    ctx.xmm0.f32[0] = 1.0f / 30.0f;
+}
+
+void OnExtDriveBrakeDiveMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // CAM-02 Site A: replace dt * 60.0f with constant 2.0f (exact 30 Hz 1.0x parity).
+    ctx.xmm0.f32[0] *= 2.0f;
+    ctx.rip          = kAddrExtDriveBrakeResume;
+}
+
+void OnExtDriveGradSmoothMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // CAM-02 Site B: replace quadratic 360 * dt^2 (inverts on hitches > 52.7 ms, freezes 100x in
+    // slow-mo) with exact exponential 1 - 0.60^(dt * 30) when active (xmm3 > 0). Exact 0.40 at 30 Hz.
+    const float cur = ctx.xmm3.f32[0];
+    if (std::isfinite(cur) && cur > 0.0f) {
+        const float dt30 = std::isfinite(ctx.xmm13.f32[0]) ? (ctx.xmm13.f32[0] * 0.5f) : 1.0f;
+        ctx.xmm3.f32[0]  = 1.0f - std::pow(0.60f, (std::clamp)(dt30, 0.0f, 4.0f));
+    } else {
+        ctx.xmm3.f32[0] = 0.0f;
+    }
+    ctx.rip = kAddrExtDriveGradResume;
+}
+
+void OnExtDriveBounceTargetMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // CAM-02 Site C: replace dt * 60.0f with constant 2.0f (exact 30 Hz 1.0x parity).
+    ctx.xmm0.f32[0] *= 2.0f;
+    ctx.rip          = kAddrExtDriveBounceTargetResume;
+}
+
+void OnGameplayShakeEpsMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // CAM-03: lower 0.001f skip guard to 1e-6f so deep slow-mo never freezes 6-DOF camera shake.
+    ctx.xmm8.f32[0] = 1e-6f;
+    ctx.rip         = kAddrGameplayShakeEpsResume;
+}
+
+void OnGameplayShakeLoopSubDtMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // CAM-03: re-clamp substep dt = min(remDt, 1/60f) per loop iteration so partial frames never overshoot.
+    const float rem = ctx.xmm7.f32[0];
+    if (std::isfinite(rem) && rem > 0.0f) {
+        ctx.xmm6.f32[0] = (std::min)(rem, 1.0f / 60.0f);
+    }
+}
+
+void OnExtDriveLerp72Mid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // CAM-11: clamp dt * 7.2f to [0, 1] to prevent inversion on hitches > 139 ms.
+    const float a = ctx.xmm4.f32[0];
+    ctx.xmm4.f32[0] = std::isfinite(a) ? (std::clamp)(a, 0.0f, 1.0f) : 0.0f;
+}
+
+void OnExtDriveLerp60Mid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // CAM-11: clamp dt * 6.0f to [0, 1] to prevent inversion on hitches > 167 ms.
+    const float a = ctx.xmm7.f32[0];
+    ctx.xmm7.f32[0] = std::isfinite(a) ? (std::clamp)(a, 0.0f, 1.0f) : 0.0f;
+}
+
+void OnFpsCamDivGuardMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // CAM-13: guard FPSCamera `divss xmm6, [rdx]` against zero dt when paused.
+    float dt = 0.0f;
+    if (!ru::seh::SafeReadF32(ctx.rdx, dt) || !std::isfinite(dt) || std::fabs(dt) <= 1e-6f) {
+        ctx.xmm6.f32[0] = 0.0f;
+        ctx.rip         = kAddrFpsCamDivResume;
+    }
+}
+
+void OnCinebotDamperDivGuardMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // CAM-13: guard CinebotDamperEntity `divss xmm11, xmm8` against zero dt when paused.
+    const float dt = ctx.xmm8.f32[0];
+    if (!std::isfinite(dt) || std::fabs(dt) <= 1e-6f) {
+        ctx.xmm11.f32[0] = 0.0f;
+        ctx.rip          = kAddrCinebotDamperDivResume;
+    }
+}
+
+void OnCamCloudClampMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // CAM-14: fix vanilla 33.0f seconds clamp typo to 0.033f seconds (33 ms).
+    const float dt        = ctx.xmm1.f32[0];
+    const float clampedDt = (std::isfinite(dt) && dt < 0.033f) ? dt : 0.033f;
+    (void)ru::seh::WriteFieldSafeNoProtect<float>(ctx.rsp + 0x30ULL, dt);
+    (void)ru::seh::WriteFieldSafeNoProtect<float>(ctx.rsp + 0x34ULL, clampedDt);
+    ctx.rip = kAddrCamCloudClampResume;
+}
+
+template <uintptr_t ResumeAddr>
+void OnTorusSpringAlphaMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // CAM-16: replace linear `w * dt * 30` with exact exponential `1 - (1 - w)^(dt * 30)`.
+    // Exact w at 30 Hz 1.0x; eliminates 2.44x slow-mo torus spring lag.
+    const float w  = ctx.xmm9.f32[0];
+    const float dt = ctx.xmm6.f32[0];
+    if (!std::isfinite(w) || !std::isfinite(dt) || dt <= 0.0f || w <= 0.0f) {
+        ctx.xmm9.f32[0] = 0.0f;
+    } else if (w >= 1.0f) {
+        ctx.xmm9.f32[0] = 1.0f;
+    } else {
+        ctx.xmm9.f32[0] = 1.0f - std::pow(1.0f - w, (std::clamp)(dt * 30.0f, 0.0f, 4.0f));
+    }
+    ctx.rip = ResumeAddr;
+}
+
 void InstallCameraShakeFixes() {
     static constexpr uint8_t kSigBouncePitchAlpha[8] = {
         0x0F, 0x58, 0xD4,                   // addps xmm2, xmm4
@@ -1292,6 +1485,52 @@ void InstallCameraShakeFixes() {
         0xF3, 0x44, 0x0F, 0x5C, 0xC0, 0xF3, 0x0F, 0x59,
         0xC4, 0xF3, 0x44, 0x0F, 0x59, 0x83, 0x30, 0x03,
         0x00, 0x00,
+    };
+    static constexpr uint8_t kSigExtDriveCollDt[8] = {
+        0x44, 0x0F, 0x28, 0xE8,                         // movaps xmm13, xmm0
+        0x44, 0x0F, 0x28, 0xF0,                         // movaps xmm14, xmm0
+    };
+    static constexpr uint8_t kSigExtDriveBrakeDive[5] = {
+        0xF3, 0x41, 0x0F, 0x59, 0xC5,                   // mulss xmm0, xmm13
+    };
+    static constexpr uint8_t kSigExtDriveGradSmooth[5] = {
+        0xF3, 0x41, 0x0F, 0x59, 0xDD,                   // mulss xmm3, xmm13
+    };
+    static constexpr uint8_t kSigExtDriveBounceTarget[5] = {
+        0xF3, 0x41, 0x0F, 0x59, 0xC5,                   // mulss xmm0, xmm13
+    };
+    static constexpr uint8_t kSigGameplayShakeEps[9] = {
+        0xF3, 0x44, 0x0F, 0x10, 0x05, 0x2D, 0x67, 0x2C, 0x01, // movss xmm8, [0x1413CDC84]
+    };
+    static constexpr uint8_t kSigGameplayShakeLoop[7] = {
+        0x48, 0x8D, 0x9D, 0x80, 0x00, 0x00, 0x00,       // lea rbx, [rbp + 0x80]
+    };
+    static constexpr uint8_t kSigExtDriveLerp72[7] = {
+        0x0F, 0x28, 0xD9,                               // movaps xmm3, xmm1
+        0x41, 0x0F, 0x28, 0xD5,                         // movaps xmm2, xmm13
+    };
+    static constexpr uint8_t kSigExtDriveLerp60[12] = {
+        0xF3, 0x0F, 0x5C, 0xF7,                         // subss xmm6, xmm7
+        0xF3, 0x0F, 0x59, 0x3D, 0xB7, 0xA8, 0x2B, 0x01, // mulss xmm7, [0x1413CDC98]
+    };
+    static constexpr uint8_t kSigFpsCamDiv[12] = {
+        0xF3, 0x0F, 0x5E, 0x32,                         // divss xmm6, dword ptr [rdx]
+        0x66, 0x0F, 0x7F, 0x83, 0xE0, 0x00, 0x00, 0x00, // movdqa [rbx + 0xe0], xmm0
+    };
+    static constexpr uint8_t kSigCinebotDamperDiv[5] = {
+        0xF3, 0x45, 0x0F, 0x5E, 0xD8,                   // divss xmm11, xmm8
+    };
+    static constexpr uint8_t kSigCamCloudClamp[9] = {
+        0x0F, 0x2F, 0xC1,                               // comiss xmm0, xmm1
+        0xF3, 0x0F, 0x11, 0x4C, 0x24, 0x30,             // movss [rsp + 0x30], xmm1
+    };
+    static constexpr uint8_t kSigTorusSpring1[14] = {
+        0xF3, 0x44, 0x0F, 0x59, 0xCE,                   // mulss xmm9, xmm6
+        0xF3, 0x44, 0x0F, 0x59, 0x0D, 0xD4, 0x30, 0x2E, 0x01, // mulss xmm9, [0x1413CDCC8]
+    };
+    static constexpr uint8_t kSigTorusSpring2[14] = {
+        0xF3, 0x44, 0x0F, 0x59, 0xCE,                   // mulss xmm9, xmm6
+        0xF3, 0x44, 0x0F, 0x59, 0x0D, 0x79, 0x30, 0x2E, 0x01, // mulss xmm9, [0x1413CDCC8]
     };
 
     auto installOne = [](
@@ -1352,11 +1591,54 @@ void InstallCameraShakeFixes() {
     const bool extFovOk = installOne(
         g_extDriveFovLerpClampHook, kAddrExtDriveFovLerpSite, kAddrExtDriveFovStart, kAddrExtDriveFovEnd,
         kSigExtDriveFovLerp, sizeof(kSigExtDriveFovLerp), &OnExtDriveAlphaClampMid, "ExternalDriving FOV lerp clamp");
+    const bool collDtOk = installOne(
+        g_extDriveCollDtHook, kAddrExtDriveCollDtSite, kAddrExtDriveCollChunkStart, kAddrExtDriveCollChunkEnd,
+        kSigExtDriveCollDt, sizeof(kSigExtDriveCollDt), &OnExtDriveCollDtMid, "ExternalDriving onCollisionImpulse dt (CAM-01)");
+    const bool brakeOk = installOne(
+        g_extDriveBrakeDiveHook, kAddrExtDriveBrakeSite, kAddrExtDriveBrakeChunkStart, kAddrExtDriveBrakeChunkEnd,
+        kSigExtDriveBrakeDive, sizeof(kSigExtDriveBrakeDive), &OnExtDriveBrakeDiveMid, "ExternalDriving brake dive (CAM-02)");
+    const bool gradOk = installOne(
+        g_extDriveGradSmoothHook, kAddrExtDriveGradSite, kAddrExtDriveGradChunkStart, kAddrExtDriveGradChunkEnd,
+        kSigExtDriveGradSmooth, sizeof(kSigExtDriveGradSmooth), &OnExtDriveGradSmoothMid, "ExternalDriving gradient smoother (CAM-02)");
+    const bool bounceTgtOk = installOne(
+        g_extDriveBounceTargetHook, kAddrExtDriveBounceTargetSite, kAddrBouncePitchChunkStart, kAddrBouncePitchChunkEnd,
+        kSigExtDriveBounceTarget, sizeof(kSigExtDriveBounceTarget), &OnExtDriveBounceTargetMid, "ExternalDriving bounce target (CAM-02)");
+    const bool gsEpsOk = installOne(
+        g_gameplayShakeEpsHook, kAddrGameplayShakeEpsSite, kAddrGameplayShakeEpsStart, kAddrGameplayShakeEpsEnd,
+        kSigGameplayShakeEps, sizeof(kSigGameplayShakeEps), &OnGameplayShakeEpsMid, "CameraGameplayShake eps (CAM-03)");
+    const bool gsLoopOk = installOne(
+        g_gameplayShakeLoopHook, kAddrGameplayShakeLoopSite, kAddrGameplayShakeLoopStart, kAddrGameplayShakeLoopEnd,
+        kSigGameplayShakeLoop, sizeof(kSigGameplayShakeLoop), &OnGameplayShakeLoopSubDtMid, "CameraGameplayShake subDt (CAM-03)");
+    const bool lerp72Ok = installOne(
+        g_extDriveLerp72Hook, kAddrExtDriveLerp72Site, kAddrExtDriveCamUpdStart, kAddrExtDriveCamUpdEnd,
+        kSigExtDriveLerp72, sizeof(kSigExtDriveLerp72), &OnExtDriveLerp72Mid, "ExternalDriving lerp7.2 clamp (CAM-11)");
+    const bool lerp60Ok = installOne(
+        g_extDriveLerp60Hook, kAddrExtDriveLerp60Site, kAddrExtDriveSubStart, kAddrExtDriveSubEnd,
+        kSigExtDriveLerp60, sizeof(kSigExtDriveLerp60), &OnExtDriveLerp60Mid, "ExternalDriving lerp6.0 clamp (CAM-11)");
+    const bool fpsDivOk = installOne(
+        g_fpsCamDivGuardHook, kAddrFpsCamDivSite, kAddrFpsCamDivStart, kAddrFpsCamDivEnd,
+        kSigFpsCamDiv, sizeof(kSigFpsCamDiv), &OnFpsCamDivGuardMid, "FPSCamera zero-dt guard (CAM-13)");
+    const bool damperDivOk = installOne(
+        g_cinebotDamperDivGuardHook, kAddrCinebotDamperDivSite, kAddrCinebotDamperStart, kAddrCinebotDamperEnd,
+        kSigCinebotDamperDiv, sizeof(kSigCinebotDamperDiv), &OnCinebotDamperDivGuardMid, "CinebotDamper zero-dt guard (CAM-13)");
+    const bool camCloudOk = installOne(
+        g_camCloudClampHook, kAddrCamCloudClampSite, kAddrCamCloudChunkStart, kAddrCamCloudChunkEnd,
+        kSigCamCloudClamp, sizeof(kSigCamCloudClamp), &OnCamCloudClampMid, "CameraCloudController 0.033f clamp (CAM-14)");
+    const bool torusSp1Ok = installOne(
+        g_torusSpring1Hook, kAddrTorusSpringSite1, kAddrTorusSpringStart, kAddrTorusSpringEnd,
+        kSigTorusSpring1, sizeof(kSigTorusSpring1), &OnTorusSpringAlphaMid<kAddrTorusSpringResume1>, "TorusTransposer spring 1 (CAM-16)");
+    const bool torusSp2Ok = installOne(
+        g_torusSpring2Hook, kAddrTorusSpringSite2, kAddrTorusSpringStart, kAddrTorusSpringEnd,
+        kSigTorusSpring2, sizeof(kSigTorusSpring2), &OnTorusSpringAlphaMid<kAddrTorusSpringResume2>, "TorusTransposer spring 2 (CAM-16)");
 
     ru::log::Info(
-        "CameraInterpolation: shipped Cinebot/shake fixes installed (bounce=%d, impact=%d, highSpeed=%d, wobbleZ=%d, gameplaySign=%d, torusDt=%d, extSpring=%d, extLerp=%d, extFov=%d).",
+        "CameraInterpolation: shipped Cinebot/shake fixes installed (bounce=%d, impact=%d, highSpeed=%d, wobbleZ=%d, gameplaySign=%d, torusDt=%d, extSpring=%d, extLerp=%d, extFov=%d, collDt=%d, cam02=%d/%d/%d, cam03=%d/%d, cam11=%d/%d, cam13=%d/%d, cam14=%d, cam16=%d/%d).",
         bounceOk ? 1 : 0, impactOk ? 1 : 0, hsOk ? 1 : 0, wobbleOk ? 1 : 0, gameplayOk ? 1 : 0, torusOk ? 1 : 0,
-        extSpringOk ? 1 : 0, extLerpOk ? 1 : 0, extFovOk ? 1 : 0);
+        extSpringOk ? 1 : 0, extLerpOk ? 1 : 0, extFovOk ? 1 : 0,
+        collDtOk ? 1 : 0, brakeOk ? 1 : 0, gradOk ? 1 : 0, bounceTgtOk ? 1 : 0,
+        gsEpsOk ? 1 : 0, gsLoopOk ? 1 : 0, lerp72Ok ? 1 : 0, lerp60Ok ? 1 : 0,
+        fpsDivOk ? 1 : 0, damperDivOk ? 1 : 0, camCloudOk ? 1 : 0,
+        torusSp1Ok ? 1 : 0, torusSp2Ok ? 1 : 0);
 }
 
 } // namespace
@@ -1512,6 +1794,19 @@ void ShutdownCameraInterpolation() {
         &g_extDriveLerpClampHook,
         &g_extDriveSpringClampHook,
         &g_extDriveFovLerpClampHook,
+        &g_extDriveCollDtHook,
+        &g_extDriveBrakeDiveHook,
+        &g_extDriveGradSmoothHook,
+        &g_extDriveBounceTargetHook,
+        &g_gameplayShakeEpsHook,
+        &g_gameplayShakeLoopHook,
+        &g_extDriveLerp72Hook,
+        &g_extDriveLerp60Hook,
+        &g_fpsCamDivGuardHook,
+        &g_cinebotDamperDivGuardHook,
+        &g_camCloudClampHook,
+        &g_torusSpring1Hook,
+        &g_torusSpring2Hook,
     };
     for (auto* h : inlineHooks) {
         if (**h) {
