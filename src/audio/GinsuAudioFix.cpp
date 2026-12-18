@@ -409,6 +409,7 @@ constexpr size_t kEventDelayCacheWays = 4;
 SRWLOCK g_eventDelayLock = SRWLOCK_INIT;
 EventDelaySlotEntry g_eventDelayCache[kEventDelayCacheSets * kEventDelayCacheWays]{};
 uint64_t g_eventDelaySeq = 0;
+std::atomic<uint64_t> g_eventDelayActiveSetMask{0ULL};
 
 struct DeltaNodeSlotEntry {
     uintptr_t slotAddr;
@@ -438,11 +439,12 @@ constexpr size_t kSamplerCacheWays = 4;
 SRWLOCK g_samplerPosLock = SRWLOCK_INIT;
 SamplerPosCacheEntry g_samplerPosCache[kSamplerCacheSets * kSamplerCacheWays]{};
 uint64_t g_samplerPosSeq = 0;
+std::atomic<uint64_t> g_samplerActiveSetMask{0ULL};
 
 alignas(16) StagingSoundManager              g_stagedListenerMgr{};
 std::atomic<FnListenerOffsetUpdaterUpdate> g_origListenerOffsetUpdaterUpdate{nullptr};
 std::atomic<bool>                          g_listenerOffsetStagingArmed{false};
-std::atomic<uint32_t>                      g_activeHookCalls{0};
+ru::hooks::StripedCallCounter              g_activeHookCalls{};
 
 ru::NoDestruct<ru::SideTable<void, WheelAudioInterpState>> g_wheelAudioStates{};
 static_assert(std::is_trivially_destructible_v<decltype(g_wheelAudioStates)>);
@@ -559,13 +561,13 @@ constexpr bool IsPlausibleUserAddr(uintptr_t addr) noexcept {
 }
 
 void OnListenerOffsetUpdaterRegister(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     // Move ClientListenerOffsetEntity from UpdatePass_PreSim (0, 30 Hz) to UpdatePass_PostFrame (2, every render frame).
     ctx.r8 = kUpdatePassPostFrame;
 }
 
 void __fastcall Hook_ListenerOffsetUpdater_Update(void* self, const void* updateInfo) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     for (float& v : g_stagedListenerMgr.listenerOffset) {
         v = 0.0f;
     }
@@ -575,14 +577,14 @@ void __fastcall Hook_ListenerOffsetUpdater_Update(void* self, const void* update
 }
 
 void OnSoundManagerAddListenerOffset(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     if (g_listenerOffsetStagingArmed.load(std::memory_order_acquire)) {
         ctx.rcx = reinterpret_cast<uintptr_t>(&g_stagedListenerMgr);
     }
 }
 
 void OnSoundManagerCommitListenerOffset(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     if (!g_listenerOffsetStagingArmed.load(std::memory_order_acquire)) {
         return;
     }
@@ -742,12 +744,12 @@ void RegisterVehAudioUpdaterPostFrame(void* updater) {
 }
 
 void OnVehAudioUpdaterCreated(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     RegisterVehAudioUpdaterPostFrame(reinterpret_cast<void*>(ctx.rdi));
 }
 
 void* __fastcall Hook_VehAudioUpdater_Dtor(void* self, uintptr_t flags) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     void* expected = self;
     if (g_vehAudioPostFrameUpdater.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel) &&
         fb::g_updateManagers != nullptr) {
@@ -773,14 +775,14 @@ bool ValidateSimpleUpdaterSpan(void** begin, void** end) noexcept {
 }
 
 void* __fastcall Hook_VehAudioEntity_Dtor(void* self, uintptr_t flags) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     g_wheelAudioStates->Erase(self);
     const FnVehAudioEntityDtor orig = g_origVehAudioEntityDtor.load(std::memory_order_acquire);
     return orig ? orig(self, flags) : nullptr;
 }
 
 void __fastcall Hook_VehAudioUpdater_Update(void* self, const fb::UpdateInfo* info) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     if (!info) {
         if (const FnVehAudioUpdaterUpdate orig = g_origVehAudioUpdaterUpdate.load(std::memory_order_acquire)) {
             orig(self, info);
@@ -953,44 +955,44 @@ float ScalePerFrameDecayForDt(float weight30Hz, float dt) noexcept {
 }
 
 void OnWallTrackerOrientLerp(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     const float dt = ReadWallTrackerDt(ctx.rsp);
     ctx.xmm14.f32[0] = ScalePerFrameLerpForDt(ctx.xmm14.f32[0], dt);
 }
 
 void OnWallTrackerLevelDelayLerp(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     const float dt = ReadWallTrackerDt(ctx.rsp);
     ctx.xmm0.f32[0] = ScalePerFrameLerpForDt(ctx.xmm0.f32[0], dt);
     ctx.xmm1.f32[0] = ScalePerFrameLerpForDt(ctx.xmm1.f32[0], dt);
 }
 
 void OnDynamicsGainLerp(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     const float dt = ReadAudioGraphContextDt(ctx.rdi);
     ctx.xmm6.f32[0] = ScalePerFrameLerpForDt(ctx.xmm6.f32[0], dt);
 }
 
 void OnAutoNormBipolarDecay(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     const float dt = ReadAudioGraphContextDt(ctx.rsi);
     ctx.xmm3.f32[0] = ScalePerFrameDecayForDt(ctx.xmm3.f32[0], dt);
 }
 
 void OnAutoNormMinWeight(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     const float dt = ReadAudioGraphContextDt(ctx.rsi);
     ctx.xmm0.f32[0] = ScalePerFrameDecayForDt(ctx.xmm0.f32[0], dt);
 }
 
 void OnAutoNormMaxWeight(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     const float dt = ReadAudioGraphContextDt(ctx.rsi);
     ctx.xmm0.f32[0] = ScalePerFrameDecayForDt(ctx.xmm0.f32[0], dt);
 }
 
 void OnSpikeFilterWeightAndMaxDelta(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     const float dt = ReadAudioGraphContextDt(ctx.rbp);
     ctx.xmm9.f32[0] = ScalePerFrameDecayForDt(ctx.xmm9.f32[0], dt);
     if (std::isfinite(ctx.xmm10.f32[0]) && ctx.xmm10.f32[0] > 0.0f && ctx.xmm10.f32[0] < 1e20f) {
@@ -999,7 +1001,7 @@ void OnSpikeFilterWeightAndMaxDelta(SafetyHookContext& ctx) {
 }
 
 void OnSoundDopplerSmoothFactor(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     constexpr float kFallback30HzDt = 1.0f / 30.0f;
     float dt = kFallback30HzDt;
     if (ctx.rsp != 0ULL) {
@@ -1013,7 +1015,7 @@ void OnSoundDopplerSmoothFactor(SafetyHookContext& ctx) {
 }
 
 void OnParamFilterLpSampleRate(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     const float rawHz = ctx.xmm0.f32[0];
     if (std::isfinite(rawHz)) {
         ctx.xmm1.f32[0] = fb::clamp(rawHz, 10.0f, 1000.0f);
@@ -1021,7 +1023,7 @@ void OnParamFilterLpSampleRate(SafetyHookContext& ctx) {
 }
 
 void OnLfoNodeSampleRate(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     const float rawHz = ctx.xmm0.f32[0];
     if (std::isfinite(rawHz)) {
         ctx.xmm9.f32[0] = fb::clamp(rawHz, 10.0f, 1000.0f);
@@ -1029,7 +1031,7 @@ void OnLfoNodeSampleRate(SafetyHookContext& ctx) {
 }
 
 void OnEventDelayShiftRegister(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     uintptr_t regArray = 0ULL;
     if (!seh::SafeReadPtr(ctx.rsi, regArray) || !IsPlausibleUserAddr(regArray)) {
         return;
@@ -1041,16 +1043,26 @@ void OnEventDelayShiftRegister(SafetyHookContext& ctx) {
         return;
     }
 
-    const size_t base = (((slotAddr >> 3) ^ (slotAddr >> 11)) & (kEventDelayCacheSets - 1u)) * kEventDelayCacheWays;
+    const size_t setIdx = ((slotAddr >> 3) ^ (slotAddr >> 11)) & (kEventDelayCacheSets - 1u);
+    const size_t base   = setIdx * kEventDelayCacheWays;
+    const uint64_t setBit = 1ULL << setIdx;
     if (reg == 0ULL) {
-        AcquireSRWLockExclusive(&g_eventDelayLock);
-        for (size_t w = 0; w < kEventDelayCacheWays; ++w) {
-            if (g_eventDelayCache[base + w].slotAddr == slotAddr) {
-                g_eventDelayCache[base + w].fracTicks = 0.0f;
-                break;
+        if ((g_eventDelayActiveSetMask.load(std::memory_order_acquire) & setBit) != 0ULL) {
+            AcquireSRWLockExclusive(&g_eventDelayLock);
+            bool anyNonZeroInSet = false;
+            for (size_t w = 0; w < kEventDelayCacheWays; ++w) {
+                EventDelaySlotEntry& e = g_eventDelayCache[base + w];
+                if (e.slotAddr == slotAddr) {
+                    e.fracTicks = 0.0f;
+                } else if (e.slotAddr != 0ULL && e.fracTicks > 0.0f) {
+                    anyNonZeroInSet = true;
+                }
             }
+            if (!anyNonZeroInSet) {
+                g_eventDelayActiveSetMask.fetch_and(~setBit, std::memory_order_release);
+            }
+            ReleaseSRWLockExclusive(&g_eventDelayLock);
         }
-        ReleaseSRWLockExclusive(&g_eventDelayLock);
         ctx.rip = kAddrEventDelayShiftResume;
         return;
     }
@@ -1088,6 +1100,9 @@ void OnEventDelayShiftRegister(SafetyHookContext& ctx) {
     if (slot->fracTicks < 0.0f || !std::isfinite(slot->fracTicks)) {
         slot->fracTicks = 0.0f;
     }
+    if (slot->fracTicks > 0.0f) {
+        g_eventDelayActiveSetMask.fetch_or(setBit, std::memory_order_release);
+    }
     ReleaseSRWLockExclusive(&g_eventDelayLock);
 
     uint64_t nextReg = reg;
@@ -1111,7 +1126,7 @@ void OnEventDelayShiftRegister(SafetyHookContext& ctx) {
 }
 
 void OnDeltaNodeWriteOutput(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     uintptr_t prevArray = 0ULL;
     uint8_t isFirst = 0u;
     if (!seh::SafeReadPtr(ctx.rsi, prevArray) ||
@@ -1408,7 +1423,7 @@ void InstallRaceAudioGraphDtFixes() {
 }
 
 void OnSamplerNodeWritePosition(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     if (!IsPlausibleUserAddr(ctx.rdi) || !IsPlausibleUserAddr(ctx.rsi) || !IsPlausibleUserAddr(ctx.rsp)) {
         return;
     }
@@ -1424,9 +1439,16 @@ void OnSamplerNodeWritePosition(SafetyHookContext& ctx) {
     }
 
     const double rawPos = ctx.xmm7.f64[0];
-    const size_t base = (((ctx.rdi >> 6) ^ (ctx.rdi >> 14)) & (kSamplerCacheSets - 1u)) * kSamplerCacheWays;
+    const size_t setIdx = ((ctx.rdi >> 6) ^ (ctx.rdi >> 14)) & (kSamplerCacheSets - 1u);
+    const size_t base   = setIdx * kSamplerCacheWays;
+    const uint64_t setBit = 1ULL << setIdx;
     const bool isPlaying = (isPlayingMain != 0 || isPlayingFade != 0);
     const bool validStep = (dt > 0.0f && dt < 0.25f) && !engine::IsSimulationPaused();
+
+    if ((!isPlaying || !std::isfinite(rawPos)) &&
+        (g_samplerActiveSetMask.load(std::memory_order_acquire) & setBit) == 0ULL) {
+        return;
+    }
 
     AcquireSRWLockExclusive(&g_samplerPosLock);
     SamplerPosCacheEntry* found = nullptr;
@@ -1449,6 +1471,16 @@ void OnSamplerNodeWritePosition(SafetyHookContext& ctx) {
     if (!isPlaying || !std::isfinite(rawPos)) {
         if (found != nullptr) {
             found->instancePtr = 0;
+            bool anyActiveInSet = false;
+            for (size_t w = 0; w < kSamplerCacheWays; ++w) {
+                if (g_samplerPosCache[base + w].instancePtr != 0ULL) {
+                    anyActiveInSet = true;
+                    break;
+                }
+            }
+            if (!anyActiveInSet) {
+                g_samplerActiveSetMask.fetch_and(~setBit, std::memory_order_release);
+            }
         }
         ReleaseSRWLockExclusive(&g_samplerPosLock);
         return;
@@ -1485,6 +1517,7 @@ void OnSamplerNodeWritePosition(SafetyHookContext& ctx) {
         dst->lastRawPos    = rawPos;
         dst->lastPublished = rawPos;
         dst->subTickAccum  = 0.0;
+        g_samplerActiveSetMask.fetch_or(setBit, std::memory_order_release);
         ReleaseSRWLockExclusive(&g_samplerPosLock);
         return;
     }
@@ -1545,7 +1578,7 @@ void InstallSamplerNodePositionFix() {
 }
 
 void OnGinsuComputeSlewSamples(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     // SharedRaceVehicleAudio feeds 30 Hz NormalisedRPM (not HUD InterpolatedRpm) into GinsuPlayer.
     // Shrinking slewSec to render frame delta collapses totalSlewSamples below one 10 ms (480-sample)
     // DAC mix block above 100 FPS, causing OnGinsuClampSlewRemaining to zero mfSlewSamplesRemaining
@@ -1576,7 +1609,7 @@ void ClearVehEffectDedupForComp(uintptr_t comp) noexcept {
 
 template <uint16_t VecOff>
 void OnVehicleEffectPush(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     const uintptr_t comp   = ctx.rbx;
     const uintptr_t entity = ctx.rdi;
     const float     val    = ctx.xmm1.f32[0];
@@ -1639,7 +1672,7 @@ void OnVehicleEffectPush(SafetyHookContext& ctx) {
 }
 
 void __fastcall Hook_VehAutoClear(void* self) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     if (*g_vehAutoClearHook) {
         g_vehAutoClearHook->call<void>(self);
     }
@@ -1649,7 +1682,7 @@ void __fastcall Hook_VehAutoClear(void* self) {
 }
 
 void* __fastcall Hook_VehAutoDtor(void* self, uint32_t flags) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     if (self != nullptr) {
         ClearVehEffectDedupForComp(reinterpret_cast<uintptr_t>(self));
     }
@@ -1682,7 +1715,7 @@ void InstallVehicleEffectDedupFix() {
 }
 
 void OnGinsuClampSlewRemaining(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     if (!IsPlausibleUserAddr(ctx.rbx)) {
         return;
     }
@@ -1696,14 +1729,14 @@ void OnGinsuClampSlewRemaining(SafetyHookContext& ctx) {
 }
 
 void OnGinsuClampSamplesR8(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     const int32_t samples = static_cast<int32_t>(ctx.r8);
     const int32_t clamped = fb::clamp(samples, 0, static_cast<int32_t>(kMaxSafeGinsuSamples));
     ctx.r8 = static_cast<uintptr_t>(clamped);
 }
 
 void OnGinsuClampSamplesRcx(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     const int32_t samples = static_cast<int32_t>(ctx.rcx);
     const int32_t clamped = fb::clamp(samples, 0, static_cast<int32_t>(kMaxSafeGinsuSamples));
     ctx.rcx = static_cast<uintptr_t>(clamped);
@@ -1890,7 +1923,7 @@ void OnSoundDataMgrPostUpdate(SafetyHookContext& ctx) {
     if (!g_pendingUiWavePrime.load(std::memory_order_relaxed)) {
         return;
     }
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     if (!g_audioPatched.load(std::memory_order_acquire) ||
         !g_primeChunkVerified.load(std::memory_order_acquire)) {
         return;
@@ -2028,7 +2061,7 @@ void __fastcall Hooked_AudioCoreUpdateVoiceBudget(
     void* activeGraphsVec,
     uint32_t totalCpuLoad,
     int32_t culledCount) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
 
     bool runNow = true;
     constexpr double kVanillaIntervalSec = 1.0 / 30.0;
@@ -2130,7 +2163,7 @@ ULONGLONG g_audioShutWaitStartMs  = 0ULL;
 ULONGLONG g_audioShutWaitLastMs   = 0ULL;
 
 void OnMusicManagerDtorWaitMid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     const ULONGLONG nowMs = GetTickCount64();
     bool timedOut = false;
 
@@ -2162,7 +2195,7 @@ void OnMusicManagerDtorWaitMid(SafetyHookContext& ctx) {
 }
 
 void OnAudioCoreShutdownWaitMid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     uint8_t shutdownFlag = 0u;
     if (!ru::seh::SafeReadU8(kGlobalAudioShutdownFlag, shutdownFlag) || shutdownFlag == 0u) {
         return;
@@ -2253,7 +2286,7 @@ void InstallAudioShutdownHangFixes() {
 }
 
 void OnWaveCacheLruMinMid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     uint8_t waveGen  = 0u;
     uint8_t evictGen = 0u;
     if (!ru::seh::SafeReadU8(ctx.r13 + 0x26ULL, waveGen) ||
@@ -2276,7 +2309,7 @@ void OnWaveCacheLruMinMid(SafetyHookContext& ctx) {
 }
 
 void OnWaveCacheBudgetMid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     uint32_t budget = 0u;
     uint32_t used   = 0u;
     if (!ru::seh::SafeReadU32(ctx.rsi + 0x350ULL, budget) ||
@@ -2546,6 +2579,7 @@ void ShutdownGinsuAudioFixes() {
     AcquireSRWLockExclusive(&g_samplerPosLock);
     std::memset(g_samplerPosCache, 0, sizeof(g_samplerPosCache));
     g_samplerPosSeq = 0;
+    g_samplerActiveSetMask.store(0ULL, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_samplerPosLock);
 
     AcquireSRWLockExclusive(&g_voiceBudgetLock);
@@ -2566,6 +2600,7 @@ void ShutdownGinsuAudioFixes() {
     AcquireSRWLockExclusive(&g_eventDelayLock);
     std::memset(g_eventDelayCache, 0, sizeof(g_eventDelayCache));
     g_eventDelaySeq = 0;
+    g_eventDelayActiveSetMask.store(0ULL, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_eventDelayLock);
 
     AcquireSRWLockExclusive(&g_deltaNodeLock);
