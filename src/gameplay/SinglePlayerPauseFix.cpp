@@ -622,6 +622,10 @@ uint64_t          g_clockUseSeq = 0;
 SessionClockSlot  g_clockSlots[4]{};
 std::atomic<bool> g_clockNeedsReset{false};
 std::atomic<bool> g_soloSpSessionActive{false};
+std::atomic<bool> g_uiContextUpdated{false};
+std::atomic<bool> g_inGarageOrHideout{false};
+std::atomic<bool> g_drivingMenuOpen{false};
+std::atomic<bool> g_screenFadeActive{false};
 
 // Throttled unpaused peer-connection probe cache (only used when pause menu & Photo Mode are closed
 // and g_clockNeedsReset is true; pause/PhotoMode eligibility checks always probe live).
@@ -3033,6 +3037,11 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
         snap);
     const bool wantPause    = (gate == GateFailReason::Eligible);
     const bool isPausedByUs = g_pausedByUs.load(std::memory_order_acquire);
+    const bool screenFadeActive = IsScreenFadeWidgetActiveSeh();
+    g_inGarageOrHideout.store(snap.inGarage, std::memory_order_release);
+    g_drivingMenuOpen.store(snap.drivingMenuOpen, std::memory_order_release);
+    g_screenFadeActive.store(screenFadeActive, std::memory_order_release);
+    g_uiContextUpdated.store(true, std::memory_order_release);
 
     if (!snap.drivingMenuOpen) {
         g_lastLoggedBlockedMenuRoot = 0;
@@ -3049,7 +3058,7 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
         // actively enabled on top of the pause menu, defer Main::setPaused(true) briefly so the
         // reset delay and 200 ms fade-from-black finish cleanly instead of freezing solid black.
         bool deferForScreenFade = false;
-        if (IsScreenFadeWidgetActiveSeh()) {
+        if (screenFadeActive) {
             const ULONGLONG nowTick = GetTickCount64();
             if (g_fadePauseDeferStartTick == 0ULL) {
                 g_fadePauseDeferStartTick = nowTick;
@@ -3302,6 +3311,10 @@ void ShutdownSinglePlayerPauseFix() {
     g_photoModeTimeScaleActive.store(false, std::memory_order_release);
     g_photoModeTimeScale.store(1.0f, std::memory_order_release);
     g_soloSpSessionActive.store(false, std::memory_order_release);
+    g_uiContextUpdated.store(false, std::memory_order_release);
+    g_inGarageOrHideout.store(false, std::memory_order_release);
+    g_drivingMenuOpen.store(false, std::memory_order_release);
+    g_screenFadeActive.store(false, std::memory_order_release);
     g_fadePauseDeferStartTick = 0ULL;
     g_loggedFadePauseDefer    = false;
 
@@ -3387,6 +3400,23 @@ void SetPhotoModeTimeScale(float scale) noexcept {
 
 bool IsScreenFadeActive() noexcept {
     return IsScreenFadeWidgetActiveSeh();
+}
+
+bool IsUiContextStateReady() noexcept {
+    return g_installed.load(std::memory_order_acquire) &&
+           g_uiContextUpdated.load(std::memory_order_acquire);
+}
+
+bool IsInGarageOrHideout() noexcept {
+    return g_inGarageOrHideout.load(std::memory_order_acquire);
+}
+
+bool IsDrivingMenuOpen() noexcept {
+    return g_drivingMenuOpen.load(std::memory_order_acquire);
+}
+
+bool IsScreenFadeActiveCached() noexcept {
+    return g_screenFadeActive.load(std::memory_order_acquire);
 }
 
 } // namespace ru::gameplay

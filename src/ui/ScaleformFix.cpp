@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 #include "ui/ScaleformFix.h"
 
+#include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "gameplay/LoadingFix.h"
+#include "gameplay/SinglePlayerPauseFix.h"
+#include "photomode/PhotoMode.h"
 
 #include <windows.h>
 
@@ -14,6 +18,7 @@
 #pragma warning(pop)
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -85,14 +90,53 @@ constexpr uint8_t kSigDeclDictLoop[15] = {
     0x8B, 0xC5, 0x48, 0x8D, 0x54, 0x24, 0x38,
 };
 
+// ============================================================================
+// 3. Context-Aware Scaleform GFxMovieRoot::Advance Pacing (CPU-07)
+//    UISystemRender::renderScreens (0x1406691A0..0x14066937F) runs on Render
+//    Thread Job1 inside Dx11RenderDevice::m_ownershipMutex and calls
+//    GFxMovieRoot::Advance(dt, 2) at 0x1406692D1 on every visual frame.
+//    At >65 FPS during active live driving (never in Hideout, Command Post,
+//    Pause/Map/Settings menus, Main Menu, Loading, Fade, or Photo Mode),
+//    accumulate dt per GFxMovieRoot* to 60 Hz while keeping vt+0x1B8 and
+//    GFxMovieRoot::Display() (0x14066931F) running every visual frame.
+// ============================================================================
+
+constexpr uintptr_t kAddrUiRenderScreensBegin   = 0x1406691A0ULL;
+constexpr uintptr_t kAddrUiRenderScreensEnd     = 0x14066937FULL;
+constexpr uintptr_t kAddrUiRenderAdvanceCall    = 0x1406692D1ULL; // call qword ptr [rdx + 0x128]
+constexpr uintptr_t kAddrUiRenderAdvanceSkip    = 0x1406692D7ULL; // mov rcx, qword ptr [rdi]
+
+constexpr uint8_t kSigUiRenderAdvanceCall[9] = {
+    0xFF, 0x92, 0x28, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x0F,
+};
+
+constexpr size_t kMaxTrackedMovies          = 32u;
+constexpr float  kPaceActivateDtMaxSec      = 1.0f / 65.0f;
+constexpr float  kTargetDrivingAdvanceSec   = 1.0f / 60.0f;
+constexpr float  kMaxFlushedAdvanceDtSec    = 0.1f;
+constexpr double kMovieStaleGapSec          = 0.25;
+
+struct MovieAdvanceSlot {
+    uintptr_t movie       = 0u;
+    float     accumDt     = 0.0f;
+    int64_t   lastSeenQpc = 0;
+    uint64_t  lastUseSeq  = 0u;
+};
+
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
 ru::NoDestruct<SafetyHookMid> g_beginGradAllocHook{};
 ru::NoDestruct<SafetyHookMid> g_beginGradLoopHook{};
 ru::NoDestruct<SafetyHookMid> g_declDictHook{};
+ru::NoDestruct<SafetyHookMid> g_uiRenderAdvanceHook{};
 
 std::atomic<uint32_t> g_activeScaleformCalls{0u};
 std::atomic<bool>     g_gasHelpersVerified{false};
+
+// Render-thread-only tracking state (UISystemRender::renderScreens runs inside Dx11RenderDevice::m_ownershipMutex).
+std::array<MovieAdvanceSlot, kMaxTrackedMovies> g_movieAdvanceSlots{};
+uint64_t                                        g_movieUseSeq     = 0u;
+int64_t                                         g_movieStaleTicks = 0;
 
 void OnBeginGradientAllocMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeScaleformCalls);
@@ -259,6 +303,90 @@ void OnProcessDeclDictLoopMid(SafetyHookContext& ctx) {
     }
 }
 
+MovieAdvanceSlot* FindMovieAdvanceSlot(uintptr_t movie, bool& outIsNew) noexcept {
+    outIsNew = false;
+    MovieAdvanceSlot* freeSlot = nullptr;
+    MovieAdvanceSlot* lruSlot  = &g_movieAdvanceSlots[0];
+    for (auto& slot : g_movieAdvanceSlots) {
+        if (slot.movie == movie) {
+            return &slot;
+        }
+        if (slot.movie == 0u && freeSlot == nullptr) {
+            freeSlot = &slot;
+        }
+        if (slot.lastUseSeq < lruSlot->lastUseSeq) {
+            lruSlot = &slot;
+        }
+    }
+    outIsNew = true;
+    MovieAdvanceSlot* target = freeSlot ? freeSlot : lruSlot;
+    *target                  = MovieAdvanceSlot{};
+    target->movie            = movie;
+    return target;
+}
+
+void OnUiRenderAdvanceMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeScaleformCalls);
+
+    const uintptr_t movie = ctx.rcx;
+    const float     dt    = ctx.xmm1.f32[0];
+    if (!ru::seh::IsPlausibleUserPtr(movie) || !std::isfinite(dt) || dt <= 0.0f) {
+        return;
+    }
+
+    LARGE_INTEGER qpcNow{};
+    QueryPerformanceCounter(&qpcNow);
+    const int64_t nowQpc = qpcNow.QuadPart;
+
+    bool              isNew = false;
+    MovieAdvanceSlot* slot  = FindMovieAdvanceSlot(movie, isNew);
+    const bool        isStale =
+        isNew ||
+        (g_movieStaleTicks > 0 &&
+         (nowQpc < slot->lastSeenQpc || (nowQpc - slot->lastSeenQpc) > g_movieStaleTicks));
+
+    const bool pacingAllowed =
+        (dt < kPaceActivateDtMaxSec) &&
+        engine::IsGameplaySimActive() &&
+        !engine::IsSimulationPaused() &&
+        !gameplay::IsLoadingBurstWindowActive() &&
+        gameplay::IsUiContextStateReady() &&
+        !gameplay::IsInGarageOrHideout() &&
+        !gameplay::IsDrivingMenuOpen() &&
+        !gameplay::IsScreenFadeActiveCached() &&
+        !photomode::IsPhotoModeActive();
+
+    slot->lastSeenQpc = nowQpc;
+    slot->lastUseSeq  = ++g_movieUseSeq;
+
+    if (!pacingAllowed) {
+        // Menus, Hideout, Command Post, Pause, Photo Mode, Loading, Fade, or <= 65 FPS:
+        // flush any buffered driving delta and execute Advance at full native frame rate.
+        if (!isStale && slot->accumDt > 0.0f) {
+            ctx.xmm1.f32[0] = (std::min)(slot->accumDt + dt, kMaxFlushedAdvanceDtSec);
+        }
+        slot->accumDt = 0.0f;
+        return;
+    }
+
+    if (isStale) {
+        // Newly spawned or recently reactivated movie: always run its initial Advance
+        // immediately so frame-0 timeline initialization never blanks for a frame.
+        slot->accumDt = 0.0f;
+        return;
+    }
+
+    slot->accumDt += dt;
+    if (slot->accumDt < kTargetDrivingAdvanceSec) {
+        // Skip GFxMovieRoot::Advance; UISystemRender still runs vt+0x1B8 and Display().
+        ctx.rip = kAddrUiRenderAdvanceSkip;
+        return;
+    }
+
+    ctx.xmm1.f32[0] = (std::min)(slot->accumDt, kMaxFlushedAdvanceDtSec);
+    slot->accumDt   = 0.0f;
+}
+
 } // namespace
 
 void InstallScaleformFixes() {
@@ -294,18 +422,48 @@ void InstallScaleformFixes() {
             log::Info("ScaleformFix: installed GASActionBuffer::ProcessDeclDict pre-CreateString NUL/bounds guard.");
         }
     }
+
+    // 3. Context-aware 60 Hz driving HUD GFxMovieRoot::Advance pacing (CPU-07)
+    LARGE_INTEGER qpcFreq{};
+    if (QueryPerformanceFrequency(&qpcFreq) && qpcFreq.QuadPart > 0) {
+        g_movieStaleTicks = static_cast<int64_t>(static_cast<double>(qpcFreq.QuadPart) * kMovieStaleGapSec);
+    } else {
+        g_movieStaleTicks = 0;
+    }
+    g_movieAdvanceSlots.fill(MovieAdvanceSlot{});
+    g_movieUseSeq = 0u;
+
+    if (hooks::VerifyFunctionPdataContaining(
+            kAddrUiRenderAdvanceCall, kAddrUiRenderScreensBegin, kAddrUiRenderScreensEnd, "UISystemRender::renderScreens", true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
+        if (tx.AddMidVerified(
+                g_uiRenderAdvanceHook,
+                kAddrUiRenderAdvanceCall,
+                kSigUiRenderAdvanceCall,
+                sizeof(kSigUiRenderAdvanceCall),
+                &OnUiRenderAdvanceMid,
+                "UISystemRender::renderScreens(AdvancePace)")) {
+            tx.Commit();
+            log::Info("ScaleformFix: installed context-aware 60 Hz driving HUD GFxMovieRoot::Advance pacing (menus stay native FPS).");
+        }
+    }
 }
 
 void ShutdownScaleformFixes() {
-    if (*g_declDictHook)       (void)g_declDictHook->disable();
-    if (*g_beginGradLoopHook)  (void)g_beginGradLoopHook->disable();
-    if (*g_beginGradAllocHook) (void)g_beginGradAllocHook->disable();
+    if (*g_uiRenderAdvanceHook) (void)g_uiRenderAdvanceHook->disable();
+    if (*g_declDictHook)        (void)g_declDictHook->disable();
+    if (*g_beginGradLoopHook)   (void)g_beginGradLoopHook->disable();
+    if (*g_beginGradAllocHook)  (void)g_beginGradAllocHook->disable();
 
     if (hooks::DrainActiveCalls(g_activeScaleformCalls, 250)) {
-        if (*g_declDictHook)       g_declDictHook->reset();
-        if (*g_beginGradLoopHook)  g_beginGradLoopHook->reset();
-        if (*g_beginGradAllocHook) g_beginGradAllocHook->reset();
+        if (*g_uiRenderAdvanceHook) g_uiRenderAdvanceHook->reset();
+        if (*g_declDictHook)        g_declDictHook->reset();
+        if (*g_beginGradLoopHook)   g_beginGradLoopHook->reset();
+        if (*g_beginGradAllocHook)  g_beginGradAllocHook->reset();
         g_gasHelpersVerified.store(false, std::memory_order_release);
+        g_movieAdvanceSlots.fill(MovieAdvanceSlot{});
+        g_movieUseSeq = 0u;
     } else {
         log::Warn("ScaleformFix: shutdown drain timed out; retaining disabled trampolines.");
     }
