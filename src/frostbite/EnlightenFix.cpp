@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 #include "frostbite/EnlightenFix.h"
 
+#include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "display/D3d11Helpers.h"
+#include "gameplay/LoadingFix.h"
+#include "photomode/PhotoMode.h"
 
 #include <d3d11.h>
 #include <windows.h>
@@ -74,6 +77,35 @@ constexpr uintptr_t kAddrVisGetOrUpdateEnd    = 0x140690419ULL;
 constexpr uintptr_t kAddrVisDtorBegin         = 0x140687020ULL;
 constexpr uintptr_t kAddrVisDtorEnd           = 0x140687102ULL;
 
+// Verified EnlightenRuntime::update non-blocking radiosity wait (STUT-05):
+// - EnlightenRuntime::update (.pdata 0x14068E3A0..0x14068EF04):
+//     0x14068E425: Mutex::lock(rbx = this + 0xD70)
+//     0x14068E432: isJobHandleValid(r14 = this + 0x20) -> je 0x14068E44F
+//     0x14068E43E: isJobFinished(r14)                  -> jne 0x14068E44F
+//     0x14068E447: 49 8B CE        mov rcx, r14
+//     0x14068E44A: E8 B1 60 AA FF  call JobManager::waitForJob (0x140134500)
+//     0x14068EECD: 48 85 DB 74 08 48 8B CB E8 B6 59 AD FF  test rbx,rbx; je epilogue; Mutex::unlock(rbx)
+// - EnlightenRuntime::~EnlightenRuntime (.pdata 0x1406871A0..0x1406874AF):
+//     Frees [this+0x3F8..0x470] and [this+0x180] without joining jobHandle (+0x20).
+//     We guard ~dtor with JobManager::waitForJob(this+0x20) so deferring update
+//     can never leave an in-flight radiosity job alive across runtime destruction.
+constexpr uintptr_t kAddrEnlightenUpdateBegin = 0x14068E3A0ULL;
+constexpr uintptr_t kAddrEnlightenUpdateEnd   = 0x14068EF04ULL;
+constexpr uintptr_t kAddrRadiosityWaitSite    = 0x14068E447ULL;
+constexpr uintptr_t kAddrRadiosityUnlockExit  = 0x14068EECDULL;
+
+constexpr uintptr_t kAddrEnlightenDtorBegin   = 0x1406871A0ULL;
+constexpr uintptr_t kAddrEnlightenDtorEnd     = 0x1406874AFULL;
+
+constexpr uintptr_t kAddrJobManagerWaitForJob    = 0x140134500ULL;
+constexpr uintptr_t kAddrJobManagerWaitForJobEnd = 0x140134531ULL;
+
+constexpr uintptr_t kOffEnlightenJobHandle    = 0x0020ULL;
+constexpr uintptr_t kOffEnlightenMutex        = 0x0D70ULL;
+constexpr uint32_t  kMaxDefersPerRadiosityJob = 3u;
+
+using FnJobManagerWaitForJob = void(__fastcall*)(void* jobHandle);
+
 constexpr uintptr_t kGlobalDx11RenderDevice   = 0x141D37498ULL;
 constexpr uintptr_t kOffDx11DeviceImmCtx      = 0x00F8ULL; // ID3D11DeviceContext* (verified @ 0x1405EA232)
 constexpr uintptr_t kOffDx11CtxD3dContext     = 0x0018ULL; // ID3D11DeviceContext* (verified @ 0x1405F64B9)
@@ -113,9 +145,22 @@ ru::NoDestruct<SafetyHookMid>    g_createLumaTexHook{};
 ru::NoDestruct<SafetyHookMid>    g_visCopyMidHook{};
 ru::NoDestruct<SafetyHookInline> g_visGetOrUpdateHook{};
 ru::NoDestruct<SafetyHookInline> g_visDtorHook{};
+ru::NoDestruct<SafetyHookMid>    g_radiosityWaitMidHook{};
+ru::NoDestruct<SafetyHookInline> g_enlightenDtorHook{};
 std::atomic<uint32_t>            g_activeEnlightenCalls{0u};
 std::atomic<uint32_t>            g_initializedTexCount{0u};
 std::atomic<bool>                g_warnedOversized{false};
+std::atomic<bool>                g_waitForJobVerified{false};
+
+// Render-thread-only state (EnlightenRuntime::update runs exclusively on Dx11Render under m_ownershipMutex).
+struct RadiosityDeferState {
+    uintptr_t runtimePtr = 0u;
+    uint64_t  handle0    = 0u;
+    uint64_t  handle1    = 0u;
+    uint64_t  handle2    = 0u;
+    uint32_t  deferCount = 0u;
+};
+RadiosityDeferState g_radiosityDeferState{};
 
 struct VisStagingRingEntry {
     uintptr_t                                       visMgr = 0;
@@ -578,6 +623,70 @@ void __fastcall Hooked_VisManagerDtor(void* visMgrPtr) {
     }
 }
 
+void OnRadiosityWaitMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEnlightenCalls);
+
+    const uintptr_t runtimePtr = ctx.r15;
+    const uintptr_t handlePtr  = ctx.r14;
+    if (!ru::seh::IsPlausibleUserPtr(runtimePtr) ||
+        handlePtr != runtimePtr + kOffEnlightenJobHandle ||
+        ctx.rbx != runtimePtr + kOffEnlightenMutex) {
+        return;
+    }
+
+    // Always join synchronously during loading/level transitions, non-gameplay states, or Photo Mode.
+    if (!engine::IsGameplaySimActive() ||
+        gameplay::IsLoadingBurstWindowActive() ||
+        photomode::IsPhotoModeActive()) {
+        g_radiosityDeferState = RadiosityDeferState{};
+        return;
+    }
+
+    uintptr_t h0 = 0u;
+    uintptr_t h1 = 0u;
+    uintptr_t h2 = 0u;
+    if (!ru::seh::SafeReadPtr(handlePtr + 0x00ULL, h0) ||
+        !ru::seh::SafeReadPtr(handlePtr + 0x08ULL, h1) ||
+        !ru::seh::SafeReadPtr(handlePtr + 0x10ULL, h2)) {
+        return;
+    }
+
+    if (g_radiosityDeferState.runtimePtr != runtimePtr ||
+        g_radiosityDeferState.handle0 != h0 ||
+        g_radiosityDeferState.handle1 != h1 ||
+        g_radiosityDeferState.handle2 != h2) {
+        g_radiosityDeferState.runtimePtr = runtimePtr;
+        g_radiosityDeferState.handle0    = h0;
+        g_radiosityDeferState.handle1    = h1;
+        g_radiosityDeferState.handle2    = h2;
+        g_radiosityDeferState.deferCount = 0u;
+    }
+
+    if (g_radiosityDeferState.deferCount < kMaxDefersPerRadiosityJob) {
+        ++g_radiosityDeferState.deferCount;
+        // Skip blocking waitForJob + atlas upload + re-dispatch for this frame;
+        // jump directly to 0x14068EECD to release EnlightenRuntime::m_mutex (rbx) cleanly.
+        ctx.rip = kAddrRadiosityUnlockExit;
+    } else {
+        g_radiosityDeferState = RadiosityDeferState{};
+    }
+}
+
+void __fastcall Hooked_EnlightenRuntimeDtor(void* runtimePtr) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEnlightenCalls);
+    const uintptr_t runtimeAddr = reinterpret_cast<uintptr_t>(runtimePtr);
+    if (g_waitForJobVerified.load(std::memory_order_acquire) &&
+        ru::seh::IsPlausibleUserPtr(runtimeAddr)) {
+        // Ensure any deferred in-flight radiosity job finishes before ~EnlightenRuntime frees
+        // its input/sky workspace buffers at +0x180 and +0x3F8..+0x470.
+        auto waitForJob = reinterpret_cast<FnJobManagerWaitForJob>(kAddrJobManagerWaitForJob);
+        waitForJob(reinterpret_cast<uint8_t*>(runtimePtr) + kOffEnlightenJobHandle);
+    }
+    if (*g_enlightenDtorHook) {
+        g_enlightenDtorHook->call<void>(runtimePtr);
+    }
+}
+
 } // namespace
 
 void InstallEnlightenHooks() {
@@ -715,9 +824,80 @@ void InstallEnlightenHooks() {
             log::Warn("EnlightenFix: spotlight visibility ring verification failed; rolled back.");
         }
     }
+
+    // Defer blocking EnlightenRuntime::update radiosity waitForJob by up to 3 frames during gameplay (STUT-05).
+    static constexpr uint8_t kSigRadiosityWaitSite[8] = {
+        0x49, 0x8B, 0xCE,                   // mov rcx, r14
+        0xE8, 0xB1, 0x60, 0xAA, 0xFF,       // call JobManager::waitForJob
+    };
+    static constexpr uint8_t kSigRadiosityUnlockExit[13] = {
+        0x48, 0x85, 0xDB,                   // test rbx, rbx
+        0x74, 0x08,                         // je 0x14068eeda
+        0x48, 0x8B, 0xCB,                   // mov rcx, rbx
+        0xE8, 0xB6, 0x59, 0xAD, 0xFF,       // call Mutex::unlock
+    };
+    static constexpr uint8_t kSigEnlightenDtor[16] = {
+        0x48, 0x89, 0x4C, 0x24, 0x08, 0x55, 0x56, 0x57,
+        0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7, 0x44, 0x24,
+    };
+    static constexpr uint8_t kSigWaitForJob[16] = {
+        0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
+        0xD9, 0xE8, 0x22, 0xE3, 0x5D, 0x00, 0x84, 0xC0,
+    };
+
+    const bool waitTargetOk =
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrRadiosityWaitSite, kAddrEnlightenUpdateBegin, kAddrEnlightenUpdateEnd, "EnlightenRuntime::update", true) &&
+        ru::hooks::VerifyFunctionPdata(
+            kAddrJobManagerWaitForJob, kAddrJobManagerWaitForJobEnd, "JobManager::waitForJob", true) &&
+        mem::IsMemoryReadable(kAddrRadiosityUnlockExit, sizeof(kSigRadiosityUnlockExit)) &&
+        std::memcmp(reinterpret_cast<const void*>(kAddrRadiosityUnlockExit), kSigRadiosityUnlockExit, sizeof(kSigRadiosityUnlockExit)) == 0 &&
+        mem::IsMemoryReadable(kAddrJobManagerWaitForJob, sizeof(kSigWaitForJob)) &&
+        std::memcmp(reinterpret_cast<const void*>(kAddrJobManagerWaitForJob), kSigWaitForJob, sizeof(kSigWaitForJob)) == 0;
+
+    if (waitTargetOk) {
+        g_radiosityDeferState = RadiosityDeferState{};
+        g_waitForJobVerified.store(true, std::memory_order_release);
+        ru::hooks::HookTransaction radTx;
+        radTx.SetDrainCounter(&g_activeEnlightenCalls, 200);
+        const bool radOk =
+            radTx.AddInlineVerified(
+                g_enlightenDtorHook,
+                kAddrEnlightenDtorBegin,
+                kAddrEnlightenDtorEnd,
+                kSigEnlightenDtor,
+                sizeof(kSigEnlightenDtor),
+                reinterpret_cast<void*>(&Hooked_EnlightenRuntimeDtor),
+                "EnlightenFix::RuntimeDtorWait",
+                true) &&
+            radTx.AddMidVerified(
+                g_radiosityWaitMidHook,
+                kAddrRadiosityWaitSite,
+                kSigRadiosityWaitSite,
+                sizeof(kSigRadiosityWaitSite),
+                &OnRadiosityWaitMid,
+                "EnlightenFix::RadiosityWaitDefer");
+
+        if (radOk) {
+            radTx.Commit();
+            log::Info("EnlightenFix: non-blocking EnlightenRuntime::update radiosity defer armed (maxDefers=%u, waitSite=0x%llX).",
+                      kMaxDefersPerRadiosityJob,
+                      static_cast<unsigned long long>(kAddrRadiosityWaitSite));
+        } else {
+            radTx.Rollback();
+            g_waitForJobVerified.store(false, std::memory_order_release);
+            log::Warn("EnlightenFix: non-blocking EnlightenRuntime::update verification failed; rolled back.");
+        }
+    }
 }
 
 void ShutdownEnlightenHooks() {
+    if (*g_radiosityWaitMidHook) {
+        g_radiosityWaitMidHook->disable();
+    }
+    if (*g_enlightenDtorHook) {
+        g_enlightenDtorHook->disable();
+    }
     if (*g_visDtorHook) {
         g_visDtorHook->disable();
     }
@@ -737,12 +917,16 @@ void ShutdownEnlightenHooks() {
         g_createEnvTexHook->disable();
     }
     if (ru::hooks::DrainActiveCalls(g_activeEnlightenCalls, 200)) {
+        g_radiosityWaitMidHook->reset();
+        g_enlightenDtorHook->reset();
         g_visDtorHook->reset();
         g_visGetOrUpdateHook->reset();
         g_visCopyMidHook->reset();
         g_createLumaTexHook->reset();
         g_createChromaTexHook->reset();
         g_createEnvTexHook->reset();
+        g_waitForJobVerified.store(false, std::memory_order_release);
+        g_radiosityDeferState = RadiosityDeferState{};
         ReleaseAllVisRingsForManager(0, true);
         // Retain atlas buffers once any hook has supplied a pointer to CreateTexture2D
         // (CreateTexture2D runs immediately after the mid-hook returns, outside g_activeEnlightenCalls).
