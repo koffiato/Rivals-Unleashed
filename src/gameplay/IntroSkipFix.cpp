@@ -3497,8 +3497,11 @@ void ShutdownStartupPopupBypassHook() {
             kVtableSlotClientPresenceEvent,
             reinterpret_cast<void*>(orig),
             nullptr);
-        (void)ru::hooks::DrainActiveCalls(g_activePresenceCalls, 200);
-        g_origClientPresenceEvent.store(nullptr, std::memory_order_release);
+        if (ru::hooks::DrainActiveCalls(g_activePresenceCalls, 200)) {
+            g_origClientPresenceEvent.store(nullptr, std::memory_order_release);
+        } else {
+            log::Warn("StartupFlow: active ClientPresenceEntity::event calls did not drain during shutdown; retaining fallback pointer.");
+        }
     }
 
     if (g_blazeQosPatchApplied.exchange(false, std::memory_order_acq_rel)) {
