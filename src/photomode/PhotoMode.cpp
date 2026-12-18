@@ -2,7 +2,6 @@
 #include "photomode/PhotoMode.h"
 
 #include "core/Config.h"
-#include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"

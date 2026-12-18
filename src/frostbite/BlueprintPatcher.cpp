@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "frostbite/BlueprintPatcher.h"
 
-#include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"

@@ -6,7 +6,6 @@
 #include <windows.h>
 
 #include <atomic>
-#include <cstring>
 #include <deque>
 #include <new>
 #include <string>

@@ -14,7 +14,6 @@
 #include <cstring>
 #include <type_traits>
 
-#include "core/Config.h"
 #include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"

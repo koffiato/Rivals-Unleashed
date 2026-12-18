@@ -2,7 +2,6 @@
 #include "audio/HeadphoneBinauralFix.h"
 #include "audio/HeadphoneBinauralDsp.h"
 
-#include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"

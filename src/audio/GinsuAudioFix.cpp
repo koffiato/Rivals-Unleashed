@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "audio/GinsuAudioFix.h"
 
-#include "core/Config.h"
 #include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
