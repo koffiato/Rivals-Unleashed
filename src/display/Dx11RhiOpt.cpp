@@ -212,9 +212,9 @@ void ShutdownDx11RhiOpt() noexcept {
     }
 
     if (g_dx11Dot1Restored.exchange(false, std::memory_order_acq_rel)) {
+        // Revert only the createDevice kill-switch; keep the two DxConstantBufferPool::releaseMapping
+        // mutex-leak bugfixes active in case a live DX11.1 pool still unwinds on detach.
         (void)ru::mem::PatchBytes(kAddrDx11Dot1KillSwitch, kExpectedDx11Dot1KillSwitch, sizeof(kExpectedDx11Dot1KillSwitch));
-        (void)ru::mem::PatchBytes(kAddrCbPoolLeakNotFoundRet, kExpectedCbPoolLeakReturn, sizeof(kExpectedCbPoolLeakReturn));
-        (void)ru::mem::PatchBytes(kAddrCbPoolLeakEmptyBranch, kExpectedCbPoolLeakEmpty, sizeof(kExpectedCbPoolLeakEmpty));
     }
 }
 

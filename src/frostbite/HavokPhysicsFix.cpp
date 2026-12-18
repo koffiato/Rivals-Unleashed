@@ -263,12 +263,12 @@ void PatchPhysicsSettingsWorkersField(uintptr_t physicsSettingsAddr, uintptr_t f
 }
 
 void OnHavokClientWorkersMid(SafetyHookContext& ctx) noexcept {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHavokCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeContactCalls);
     PatchPhysicsSettingsWorkersField(ctx.rax, 0x30ULL, "Client");
 }
 
 void OnHavokServerWorkersMid(SafetyHookContext& ctx) noexcept {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHavokCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeContactCalls);
     PatchPhysicsSettingsWorkersField(ctx.rax, 0x34ULL, "Server");
 }
 

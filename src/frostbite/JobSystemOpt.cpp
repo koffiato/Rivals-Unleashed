@@ -154,8 +154,12 @@ void ShutdownJobSystemOpt() noexcept {
         return;
     }
 
-    g_addWorkerMidHook->reset();
-    (void)ru::hooks::DrainActiveCalls(g_activeCalls);
+    if (*g_addWorkerMidHook) {
+        (void)g_addWorkerMidHook->disable();
+    }
+    if (ru::hooks::DrainActiveCalls(g_activeCalls, 200)) {
+        g_addWorkerMidHook->reset();
+    }
 
     if (g_coreSettingsPatched.exchange(false, std::memory_order_acq_rel)) {
         (void)ru::mem::PatchBytes(kAddrCoreSettingsBase, &kExpectedCoreSettings, sizeof(CoreSettingsBlock));
