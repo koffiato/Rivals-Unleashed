@@ -639,6 +639,27 @@ constexpr uintptr_t kAddrShoveApplyChunkStart     = 0x14058921DULL;
 constexpr uintptr_t kAddrShoveApplyChunkEnd       = 0x14058966FULL;
 constexpr uintptr_t kAddrShoveApplySite           = 0x14058923BULL;
 
+// AIW-03: ClientVehicleWeaponEntity collision callback (0x1408FD5F0..0x1408FDBB5) loads
+// hardcoded 0.033f ([0x1413E8550]) at 0x1408FDB54 before calling AffectorEntity::applyToEntity,
+// bypassing hkForceFieldComputeForceAndMag Mode-0 slow-mo scaling (20x ESF impulse in slow-mo).
+constexpr uintptr_t kAddrWeaponForceFieldBegin    = 0x1408FD5F0ULL;
+constexpr uintptr_t kAddrWeaponForceFieldEnd      = 0x1408FDBB5ULL;
+constexpr uintptr_t kAddrWeaponForceFieldDtSite   = 0x1408FDB54ULL;
+constexpr uintptr_t kAddrWeaponForceFieldDtResume = 0x1408FDB5CULL;
+
+// AIW-04: sub_1401CBF50 (0x1401CBF50..0x1401CC088, sole caller ClientForceFieldEntity::applyToEntity)
+// passes dt directly into Havok SimplePhysicsEntity::applyForce(dt, F, pos), double-scaling
+// Mode 0 Debris (dt^2 * 30) and weakening Mode 1 Shockwave Debris in slow-mo.
+constexpr uintptr_t kAddrDebrisForceFieldBegin    = 0x1401CBF50ULL;
+constexpr uintptr_t kAddrDebrisForceFieldEnd      = 0x1401CC088ULL;
+constexpr uintptr_t kAddrDebrisForceFieldDtSite   = 0x1401CBF84ULL;
+
+// PHYS-01: hkpKeyFrameUtility::applyHardKeyFrame (0x140E81D70..0x140E81D98 chunk 1):
+// all 16 call sites (including every RaceVehicle's secondary Havok collision shell at 0x14054F83A)
+// pass hardcoded invDeltaTime = 30.0f, causing keyframed collision shells to desync in slow-mo.
+constexpr uintptr_t kAddrApplyHardKeyFrameBegin   = 0x140E81D70ULL;
+constexpr uintptr_t kAddrApplyHardKeyFrameEnd     = 0x140E81D98ULL;
+
 constexpr uintptr_t kAddrForceFieldCompute        = 0x1407BA1D0ULL;
 constexpr uintptr_t kAddrForceFieldComputeEnd     = 0x1407BA216ULL;
 
@@ -706,6 +727,9 @@ ru::NoDestruct<SafetyHookMid>    g_physModImpulseTfHook{};
 ru::NoDestruct<SafetyHookMid>    g_physModImpulseDivHook{};
 ru::NoDestruct<SafetyHookMid>    g_contactDecayHook{};
 ru::NoDestruct<SafetyHookMid>    g_shoveApplyScaleHook{};
+ru::NoDestruct<SafetyHookMid>    g_weaponForceFieldDtHook{};
+ru::NoDestruct<SafetyHookMid>    g_debrisForceFieldDtHook{};
+ru::NoDestruct<SafetyHookMid>    g_applyHardKeyFrameHook{};
 ru::NoDestruct<SafetyHookMid>    g_wheelSpinSlowMoHook{};
 ru::NoDestruct<SafetyHookMid>    g_consumeNosDtHook{};
 
@@ -1146,6 +1170,35 @@ void OnWheelSpinFixed30HzMid(SafetyHookContext& ctx) {
     ctx.rip = kAddrWheelSpinFixedResume;
 }
 
+void OnWeaponForceFieldDtMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePhysicsFixCalls);
+    const float timeScale = ReadActiveTimeScaleSafe();
+    if (std::fabs(timeScale - 1.0f) > 1e-4f) {
+        ctx.xmm6.f32[0] = (1.0f / 30.0f) * timeScale;
+        ctx.rip         = kAddrWeaponForceFieldDtResume;
+    }
+}
+
+void OnDebrisForceFieldDtMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePhysicsFixCalls);
+    // hkForceFieldComputeForceAndMag already scales Mode 0 ForceField magnitude by dt * 30.0f
+    // and leaves Mode 1 one-shot Shockwave impulses unscaled; passing 1/30f into applyForce(dt, F)
+    // yields exact F * dt for Mode 0 (fixing RU's dt^2 * 30 double-scale) and exact 30 Hz impulse
+    // for Mode 1 Debris in slow-mo, while staying bit-exact at 30 Hz TimeScale=1.0.
+    ctx.xmm1.f32[0] = 1.0f / 30.0f;
+}
+
+void OnApplyHardKeyFrameMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePhysicsFixCalls);
+    const float invDt = ctx.xmm2.f32[0];
+    if (std::isfinite(invDt) && std::fabs(invDt - 30.0f) < 1e-4f) {
+        const float timeScale = ReadActiveTimeScaleSafe();
+        if (timeScale > 1e-3f && std::fabs(timeScale - 1.0f) > 1e-4f) {
+            ctx.xmm2.f32[0] = (std::clamp)(30.0f / timeScale, 1.0f, 3000.0f);
+        }
+    }
+}
+
 template <int XmmReg, uintptr_t ResumeAddr>
 void OnSimpleUpdaterDtMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePhysicsFixCalls);
@@ -1223,6 +1276,17 @@ void InstallSlowMoPhysicsFixes() {
     static constexpr uint8_t kSigShoveApplyScale[12] = {
         0x45, 0x0F, 0x29, 0x43, 0xB8,                   // movaps xmmword ptr [r11 - 0x48], xmm8
         0x0F, 0x58, 0xB8, 0x50, 0x03, 0x00, 0x00,       // addps xmm7, xmmword ptr [rax + 0x350]
+    };
+    static constexpr uint8_t kSigWeaponForceFieldDt[8] = {
+        0xF3, 0x0F, 0x10, 0x35, 0xF4, 0xA9, 0xAE, 0x00, // movss xmm6, dword ptr [0x1413E8550] (0.033f)
+    };
+    static constexpr uint8_t kSigDebrisForceFieldDt[6] = {
+        0x0F, 0x28, 0xF1,                               // movaps xmm6, xmm1
+        0x48, 0x8B, 0xD9,                               // mov rbx, rcx
+    };
+    static constexpr uint8_t kSigApplyHardKeyFrame[8] = {
+        0x48, 0x8B, 0xC4,                               // mov rax, rsp
+        0xF3, 0x0F, 0x11, 0x50, 0x18,                   // movss dword ptr [rax + 0x18], xmm2
     };
     static constexpr uint8_t kSigForceFieldCompute[16] = {
         0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48,
@@ -1369,6 +1433,39 @@ void InstallSlowMoPhysicsFixes() {
         }
     }
 
+    bool weaponForceFieldDtOk = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrWeaponForceFieldDtSite, kAddrWeaponForceFieldBegin, kAddrWeaponForceFieldEnd, "ClientVehicleWeaponEntity::onCollision(dt)", true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
+        if (tx.AddMidVerified(g_weaponForceFieldDtHook, kAddrWeaponForceFieldDtSite, kSigWeaponForceFieldDt, sizeof(kSigWeaponForceFieldDt), &OnWeaponForceFieldDtMid, "ClientVehicleWeaponEntity::onCollision(dt)")) {
+            tx.Commit();
+            weaponForceFieldDtOk = true;
+        }
+    }
+
+    bool debrisForceFieldDtOk = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrDebrisForceFieldDtSite, kAddrDebrisForceFieldBegin, kAddrDebrisForceFieldEnd, "DebrisCluster::applyForceField(dt)", true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
+        if (tx.AddMidVerified(g_debrisForceFieldDtHook, kAddrDebrisForceFieldDtSite, kSigDebrisForceFieldDt, sizeof(kSigDebrisForceFieldDt), &OnDebrisForceFieldDtMid, "DebrisCluster::applyForceField(dt)")) {
+            tx.Commit();
+            debrisForceFieldDtOk = true;
+        }
+    }
+
+    bool applyHardKfOk = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrApplyHardKeyFrameBegin, kAddrApplyHardKeyFrameBegin, kAddrApplyHardKeyFrameEnd, "hkpKeyFrameUtility::applyHardKeyFrame", true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
+        if (tx.AddMidVerified(g_applyHardKeyFrameHook, kAddrApplyHardKeyFrameBegin, kSigApplyHardKeyFrame, sizeof(kSigApplyHardKeyFrame), &OnApplyHardKeyFrameMid, "hkpKeyFrameUtility::applyHardKeyFrame")) {
+            tx.Commit();
+            applyHardKfOk = true;
+        }
+    }
+
     bool wheelSpinOk = false;
     if (ru::hooks::VerifyFunctionPdataContaining(
             kAddrWheelSpinFixedSite, kAddrWheelSpinFixedStart, kAddrWheelSpinFixedEnd, "WheelNFS::integrateSpinFixed30Hz", true)) {
@@ -1411,14 +1508,16 @@ void InstallSlowMoPhysicsFixes() {
         }
     }
 
-    if (!suspOk && !suspDamperClampOk && !forceFieldOk && !forceFieldVehPosOk && !projAttachSyncOk && !physModImpulseTfOk && !physModImpulseDivOk && !contactDecayOk && !shoveApplyOk && !wheelSpinOk && !consumeNosOk && simpleUpdatersOk == 0u) {
+    if (!suspOk && !suspDamperClampOk && !forceFieldOk && !forceFieldVehPosOk && !projAttachSyncOk && !physModImpulseTfOk && !physModImpulseDivOk && !contactDecayOk && !shoveApplyOk && !weaponForceFieldDtOk && !debrisForceFieldDtOk && !applyHardKfOk && !wheelSpinOk && !consumeNosOk && simpleUpdatersOk == 0u) {
         g_physicsFixesInstalled.store(false, std::memory_order_release);
     }
 
     ru::log::Info(
-        "VehicleInterpolation: slow-mo physics fixes installed (suspGain=%d, damperClamp=%d, forceField=%d, forceFieldCoM=%d, projAttach=%d, physModTf=%d, physModDiv=%d, contactDecay=%d, shoveScale=%d, wheelSpin=%d, nosDt=%d, simpleUpdaters=%u/%zu).",
+        "VehicleInterpolation: slow-mo physics fixes installed (suspGain=%d, damperClamp=%d, forceField=%d, forceFieldCoM=%d, projAttach=%d, physModTf=%d, physModDiv=%d, contactDecay=%d, shoveScale=%d, wpnFfDt=%d, debrisFfDt=%d, hardKf=%d, wheelSpin=%d, nosDt=%d, simpleUpdaters=%u/%zu).",
         suspOk ? 1 : 0, suspDamperClampOk ? 1 : 0, forceFieldOk ? 1 : 0, forceFieldVehPosOk ? 1 : 0, projAttachSyncOk ? 1 : 0,
-        physModImpulseTfOk ? 1 : 0, physModImpulseDivOk ? 1 : 0, contactDecayOk ? 1 : 0, shoveApplyOk ? 1 : 0, wheelSpinOk ? 1 : 0, consumeNosOk ? 1 : 0,
+        physModImpulseTfOk ? 1 : 0, physModImpulseDivOk ? 1 : 0, contactDecayOk ? 1 : 0, shoveApplyOk ? 1 : 0,
+        weaponForceFieldDtOk ? 1 : 0, debrisForceFieldDtOk ? 1 : 0, applyHardKfOk ? 1 : 0,
+        wheelSpinOk ? 1 : 0, consumeNosOk ? 1 : 0,
         simpleUpdatersOk, kSimpleUpdaterSlowMoCount);
 }
 
@@ -1460,6 +1559,15 @@ void ShutdownSlowMoPhysicsFixes() noexcept {
     if (*g_shoveApplyScaleHook) {
         (void)g_shoveApplyScaleHook->disable();
     }
+    if (*g_weaponForceFieldDtHook) {
+        (void)g_weaponForceFieldDtHook->disable();
+    }
+    if (*g_debrisForceFieldDtHook) {
+        (void)g_debrisForceFieldDtHook->disable();
+    }
+    if (*g_applyHardKeyFrameHook) {
+        (void)g_applyHardKeyFrameHook->disable();
+    }
     if (*g_wheelSpinSlowMoHook) {
         (void)g_wheelSpinSlowMoHook->disable();
     }
@@ -1495,6 +1603,15 @@ void ShutdownSlowMoPhysicsFixes() noexcept {
         }
         if (*g_shoveApplyScaleHook) {
             g_shoveApplyScaleHook->reset();
+        }
+        if (*g_weaponForceFieldDtHook) {
+            g_weaponForceFieldDtHook->reset();
+        }
+        if (*g_debrisForceFieldDtHook) {
+            g_debrisForceFieldDtHook->reset();
+        }
+        if (*g_applyHardKeyFrameHook) {
+            g_applyHardKeyFrameHook->reset();
         }
         if (*g_wheelSpinSlowMoHook) {
             g_wheelSpinSlowMoHook->reset();
