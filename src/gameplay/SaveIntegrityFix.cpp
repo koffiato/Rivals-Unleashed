@@ -9,6 +9,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -197,6 +198,7 @@ static_assert(std::is_trivially_destructible_v<decltype(g_pendingSaves)>);
 std::atomic<bool>     g_installed{false};
 std::atomic<bool>     g_inDrain{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
+std::atomic<size_t>   g_pendingSaveCount{0};
 std::atomic<bool>     g_vfsHelpersVerified{false};
 std::atomic<bool>     g_arenaHelpersVerified{false};
 std::atomic<bool>     g_threadHelpersVerified{false};
@@ -211,16 +213,27 @@ struct ScopedIoWriteLock {
     ~ScopedIoWriteLock() noexcept { ReleaseSRWLockExclusive(&g_ioLock); }
 };
 
+constexpr std::array<uint32_t, 256> BuildCrc32Table() noexcept {
+    std::array<uint32_t, 256> table{};
+    for (uint32_t i = 0; i < 256u; ++i) {
+        uint32_t c = i;
+        for (int bit = 0; bit < 8; ++bit) {
+            const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(c & 1u));
+            c = (c >> 1) ^ (0xEDB88320u & mask);
+        }
+        table[i] = c;
+    }
+    return table;
+}
+
+constexpr std::array<uint32_t, 256> kCrc32Table = BuildCrc32Table();
+
 // Standard IEEE 802.3 CRC32 (matches zlib::crc32(0x12345678, data, len) at 0x140665CB0 bit-for-bit).
 uint32_t ComputeSaveCrc32Local(const void* data, size_t len) noexcept {
     uint32_t crc = kSaveCrc32Seed ^ 0xFFFFFFFFu;
     const auto* bytes = static_cast<const uint8_t*>(data);
     for (size_t i = 0; i < len; ++i) {
-        crc ^= bytes[i];
-        for (int bit = 0; bit < 8; ++bit) {
-            const uint32_t mask = static_cast<uint32_t>(-static_cast<int32_t>(crc & 1u));
-            crc = (crc >> 1) ^ (0xEDB88320u & mask);
-        }
+        crc = kCrc32Table[(crc ^ bytes[i]) & 0xFFu] ^ (crc >> 8);
     }
     return crc ^ 0xFFFFFFFFu;
 }
@@ -471,8 +484,8 @@ bool ReadWholeWin32File(const std::wstring& path, std::vector<uint8_t>& outBytes
     return true;
 }
 
-// Writes payload to a staging file, verifies every byte written, flushes to disk, and closes handle.
-bool WriteAndFlushTempFile(const std::wstring& tmpPath, const void* data, uint32_t size) {
+// Writes payload to a staging file, verifies every byte written, optionally flushes to disk, and closes handle.
+bool WriteAndFlushTempFile(const std::wstring& tmpPath, const void* data, uint32_t size, bool flushToDisk = true) {
     if (!data || size == 0) {
         return false;
     }
@@ -518,7 +531,7 @@ bool WriteAndFlushTempFile(const std::wstring& tmpPath, const void* data, uint32
         remaining -= written;
     }
 
-    if (!FlushFileBuffers(hFile)) {
+    if (flushToDisk && !FlushFileBuffers(hFile)) {
         const DWORD err = GetLastError();
         CloseHandle(hFile);
         DeleteFileW(tmpPath.c_str());
@@ -533,7 +546,9 @@ bool WriteAndFlushTempFile(const std::wstring& tmpPath, const void* data, uint32
 }
 
 bool MoveFileAtomicWithRetry(const std::wstring& srcPath, const std::wstring& dstPath) {
-    constexpr DWORD kFlags = MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH;
+    // srcPath and dstPath are always siblings in the same save directory; FlushFileBuffers on the
+    // staged temp file already ensures payload durability before the atomic NTFS metadata rename.
+    constexpr DWORD kFlags = MOVEFILE_REPLACE_EXISTING;
     for (int attempt = 0; attempt < 6; ++attempt) {
         if (MoveFileExW(srcPath.c_str(), dstPath.c_str(), kFlags)) {
             return true;
@@ -571,7 +586,9 @@ void BackupExistingValidFile(const std::wstring& targetPath, bool expectCrc32) {
 
     const std::wstring bakPath    = targetPath + kBackupExt;
     const std::wstring bakTmpPath = targetPath + L".backup.ru_tmp";
-    if (!WriteAndFlushTempFile(bakTmpPath, existing.data(), static_cast<uint32_t>(existing.size()))) {
+    // Skip synchronous FlushFileBuffers for the secondary .backup copy so autosaves do not stall
+    // on extra disk-cache barriers; the live save temp file is still flushed before atomic rename.
+    if (!WriteAndFlushTempFile(bakTmpPath, existing.data(), static_cast<uint32_t>(existing.size()), /*flushToDisk=*/false)) {
         return;
     }
     if (!MoveFileAtomicWithRetry(bakTmpPath, bakPath)) {
@@ -770,22 +787,24 @@ bool WaitForActiveSaveThread(void* memCardMgr) noexcept {
 }
 
 bool PopPendingSave(QueuedSaveRequest& outReq) {
+    if (g_pendingSaveCount.load(std::memory_order_acquire) == 0u) {
+        return false;
+    }
     AcquireSRWLockExclusive(&g_queueLock);
     if (g_pendingSaves->empty()) {
+        g_pendingSaveCount.store(0u, std::memory_order_release);
         ReleaseSRWLockExclusive(&g_queueLock);
         return false;
     }
     outReq = std::move(g_pendingSaves->front());
     g_pendingSaves->pop_front();
+    g_pendingSaveCount.store(g_pendingSaves->size(), std::memory_order_release);
     ReleaseSRWLockExclusive(&g_queueLock);
     return true;
 }
 
 bool HasPendingSaves() noexcept {
-    AcquireSRWLockShared(&g_queueLock);
-    const bool any = !g_pendingSaves->empty();
-    ReleaseSRWLockShared(&g_queueLock);
-    return any;
+    return g_pendingSaveCount.load(std::memory_order_acquire) != 0u;
 }
 
 // Forward declarations for synchronous fallback during destructor/thread-creation failure.
@@ -872,11 +891,14 @@ void DrainActiveAndQueuedSaves(void* memCardMgr, bool forDestructor) {
     if (!memCardMgr) {
         return;
     }
+    auto* base = reinterpret_cast<uint8_t*>(memCardMgr);
+    if (*(base + kOffIsSaving) == 0 && g_pendingSaveCount.load(std::memory_order_acquire) == 0u) {
+        return;
+    }
     if (g_inDrain.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
 
-    auto* base = reinterpret_cast<uint8_t*>(memCardMgr);
     const auto origUpdate = g_updateHook->original<FnMemCardUpdate>();
 
     for (size_t iter = 0; iter < kMaxDrainIterations; ++iter) {
@@ -1192,6 +1214,7 @@ void __fastcall Hooked_OnMessage(void* listener, const void* msg) {
             AcquireSRWLockExclusive(&g_queueLock);
             g_pendingSaves->push_back(std::move(req));
             depth = g_pendingSaves->size();
+            g_pendingSaveCount.store(depth, std::memory_order_release);
             ReleaseSRWLockExclusive(&g_queueLock);
 
             log::Info(
@@ -1380,6 +1403,7 @@ void ShutdownSaveIntegrityFix(bool /*inDllMain*/) {
         FreeFrostbiteSaveBuffer(req.bodyPtr);
         FreeFrostbiteSaveBuffer(req.profilePtr);
     }
+    g_pendingSaveCount.store(0u, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_queueLock);
 }
 
