@@ -1185,9 +1185,12 @@ void SwapCachedSrvsForSliceSeh(
             return;
         }
 
+        void* const origDepthA8 = *reinterpret_cast<void* const*>(fbDepthObj + kOffDx11TexSrvLinear);
+        void* const origDepthB0 = *reinterpret_cast<void* const*>(fbDepthObj + kOffDx11TexSrvPrimary);
+        g_activeDraw.origDepthSrvA8     = origDepthA8;
+        g_activeDraw.origDepthSrvB0     = origDepthB0;
         g_activeDraw.swappedDepthTexObj = fbDepthObj;
-        g_activeDraw.origDepthSrvA8     = *reinterpret_cast<void* const*>(fbDepthObj + kOffDx11TexSrvLinear);
-        g_activeDraw.origDepthSrvB0     = *reinterpret_cast<void* const*>(fbDepthObj + kOffDx11TexSrvPrimary);
+        g_activeDraw.srvSwapped         = true;
         *reinterpret_cast<void**>(fbDepthObj + kOffDx11TexSrvLinear)  = cachedDepth;
         *reinterpret_cast<void**>(fbDepthObj + kOffDx11TexSrvPrimary) = cachedDepth;
         ClearRenderCtxPsTexCacheEntrySeh(renderCtxAddr, fbDepthObj);
@@ -1195,15 +1198,16 @@ void SwapCachedSrvsForSliceSeh(
         if (g_activeDraw.transEnable && cachedTrans != nullptr) {
             const uintptr_t fbTransObj = *reinterpret_cast<const uintptr_t*>(viewAddr + kOffViewTransShadowTex);
             if (ru::seh::IsPlausibleUserPtr(fbTransObj)) {
+                void* const origTransA8 = *reinterpret_cast<void* const*>(fbTransObj + kOffDx11TexSrvLinear);
+                void* const origTransB0 = *reinterpret_cast<void* const*>(fbTransObj + kOffDx11TexSrvPrimary);
+                g_activeDraw.origTransSrvA8     = origTransA8;
+                g_activeDraw.origTransSrvB0     = origTransB0;
                 g_activeDraw.swappedTransTexObj = fbTransObj;
-                g_activeDraw.origTransSrvA8     = *reinterpret_cast<void* const*>(fbTransObj + kOffDx11TexSrvLinear);
-                g_activeDraw.origTransSrvB0     = *reinterpret_cast<void* const*>(fbTransObj + kOffDx11TexSrvPrimary);
                 *reinterpret_cast<void**>(fbTransObj + kOffDx11TexSrvLinear)  = cachedTrans;
                 *reinterpret_cast<void**>(fbTransObj + kOffDx11TexSrvPrimary) = cachedTrans;
                 ClearRenderCtxPsTexCacheEntrySeh(renderCtxAddr, fbTransObj);
             }
         }
-        g_activeDraw.srvSwapped = true;
     } __except (ru::seh::RecordFaultFilter(g_faultSwap, GetExceptionCode())) {
         RestoreSwappedSrvsSeh(g_activeDraw);
     }
