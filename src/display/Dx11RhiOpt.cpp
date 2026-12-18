@@ -113,12 +113,44 @@ constexpr uint8_t kPatchedClearSbDtor[10] = {
     0x0F, 0x1F, 0x44, 0x00, 0x00,       // nop dword ptr [rax+rax]
 };
 
+// 4. DX11 state cache +1 COM refcount leaks (STUT-15 / BW-15):
+//   On cache miss, each of the 4 DxStateCache::get*State methods and Dx11RenderContext::setSamplerState
+//   creates a fresh ID3D11*State via ID3D11Device::Create*State (refcount = 1), stores it in the cache
+//   slot (which only releases once on eviction/teardown), and then calls IUnknown::AddRef() a second
+//   time (refcount = 2). Cache hits return a raw borrowed pointer without AddRef, so callers never
+//   Release() the returned state object; the extra AddRef permanently leaks every created state object.
+struct StateCacheLeakSite {
+    const char* label;
+    uintptr_t   funcBegin;
+    uintptr_t   funcEnd;
+    uintptr_t   addRefSeqAddr;
+};
+
+constexpr StateCacheLeakSite kStateCacheLeakSites[5] = {
+    {"Dx11RhiOpt::getBlendStateLeak",        0x1405EE680ULL, 0x1405EE767ULL, 0x1405EE72AULL},
+    {"Dx11RhiOpt::getDepthStencilStateLeak", 0x1405EE880ULL, 0x1405EE957ULL, 0x1405EE91DULL},
+    {"Dx11RhiOpt::getRasterizerStateLeak",   0x1405EF780ULL, 0x1405EF85BULL, 0x1405EF821ULL},
+    {"Dx11RhiOpt::getSamplerStateLeak",      0x1405EF890ULL, 0x1405EF96EULL, 0x1405EF934ULL},
+    {"Dx11RhiOpt::setSamplerStateLeak",      0x1405F6A70ULL, 0x1405F6CF8ULL, 0x1405F6BAFULL},
+};
+
+constexpr uint8_t kExpectedExtraAddRef9[9] = {
+    0x48, 0x8B, 0x03, // mov rax, qword ptr [rbx]
+    0x48, 0x8B, 0xCB, // mov rcx, rbx
+    0xFF, 0x50, 0x08, // call qword ptr [rax+8]  ; IUnknown::AddRef
+};
+constexpr uint8_t kNop9[9] = {
+    0x0F, 0x1F, 0x44, 0x00, 0x00, // nop dword ptr [rax+rax]
+    0x0F, 0x1F, 0x40, 0x00,       // nop dword ptr [rax]
+};
+
 ru::NoDestruct<SafetyHookMid>    g_gpuFenceSpinHook{};
 ru::NoDestruct<SafetyHookInline> g_cbPoolCtorHook{};
 std::atomic<uint32_t>            g_activeRhiOptCalls{0u};
 std::atomic<bool>                g_installed{false};
 std::atomic<bool>                g_dx11Dot1Restored{false};
 std::atomic<bool>                g_clearSbPatched{false};
+std::atomic<uint32_t>            g_stateLeakPatchedMask{0u};
 
 void OnGpuFenceSpinGetDataMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
@@ -256,6 +288,33 @@ void InstallDx11RhiOpt() noexcept {
         }
     }
 
+    uint32_t leakMask = 0u;
+    uint32_t leakPatchedCount = 0u;
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        const auto& site = kStateCacheLeakSites[i];
+        if (!ru::hooks::VerifyFunctionPdata(site.funcBegin, site.funcEnd, site.label, true)) {
+            continue;
+        }
+        ru::hooks::HookTransaction leakTx;
+        if (leakTx.AddBytePatchVerified(
+                site.addRefSeqAddr,
+                kExpectedExtraAddRef9,
+                kNop9,
+                sizeof(kNop9),
+                site.label)) {
+            leakTx.Commit();
+            leakMask |= (1u << i);
+            ++leakPatchedCount;
+            anyInstalled = true;
+        } else {
+            leakTx.Rollback();
+        }
+    }
+    if (leakPatchedCount != 0u) {
+        g_stateLeakPatchedMask.store(leakMask, std::memory_order_release);
+        ru::log::Info("Dx11RhiOpt: fixed %u/5 DX11 state cache +1 COM refcount leaks.", leakPatchedCount);
+    }
+
     if (!anyInstalled) {
         g_installed.store(false, std::memory_order_release);
     }
@@ -288,6 +347,16 @@ void ShutdownDx11RhiOpt() noexcept {
         // Restore ~StringBuilder call first (safe because [rsp+0x40] was zeroed), then entry jump.
         (void)ru::mem::PatchBytes(kAddrRenderCtxClearSbDtor, kExpectedClearSbDtor, sizeof(kExpectedClearSbDtor));
         (void)ru::mem::PatchBytes(kAddrRenderCtxClearSbStart, kExpectedClearSbStart, sizeof(kExpectedClearSbStart));
+    }
+
+    const uint32_t leakMask = g_stateLeakPatchedMask.exchange(0u, std::memory_order_acq_rel);
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        if ((leakMask & (1u << i)) != 0u) {
+            (void)ru::mem::PatchBytes(
+                kStateCacheLeakSites[i].addRefSeqAddr,
+                kExpectedExtraAddRef9,
+                sizeof(kExpectedExtraAddRef9));
+        }
     }
 }
 
