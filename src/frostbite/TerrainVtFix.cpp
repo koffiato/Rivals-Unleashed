@@ -57,12 +57,12 @@ constexpr uintptr_t kAddrIndirJobOriginCmp        = 0x1406365F7ULL;
 // VFX-06: VisualTerrain::update (0x140628600..0x140628FA7, runs at client render FPS):
 // - 0x1406288D3/8E0: hardcoded 0.6/0.4 camera velocity EMA shrinks tau 65.3 -> 32.6/16.3/8.2 ms at 60/120/240 FPS.
 // - 0x140628959: `divss xmm0, xmm7` computes LodCenterExtrapolationDistanceMax / renderDt, inflating max
-//   extrapolation velocity 2x/4x/8x at 60/120/240 FPS.
+//   extrapolation velocity 2x/4x/8x at 60/120/240 FPS. Hook post-clamp at 0x140628965 (6B `movss [rsp+0x60], xmm0`)
+//   with zero ctx.rip jump so SafetyHook never overlaps a resumed instruction.
 constexpr uintptr_t kAddrVisualTerrainUpdStart    = 0x140628600ULL;
 constexpr uintptr_t kAddrVisualTerrainUpdEnd      = 0x140628FA7ULL;
 constexpr uintptr_t kAddrVisualTerrainVelEmaSite  = 0x1406288EDULL;
-constexpr uintptr_t kAddrVisualTerrainExtrapSite  = 0x140628959ULL;
-constexpr uintptr_t kAddrVisualTerrainExtrapNext  = 0x14062895DULL;
+constexpr uintptr_t kAddrVisualTerrainExtrapSite  = 0x140628965ULL;
 
 // VFX-07: HbaoSystem::drawHbaoTemporalComposite (0x1405C63E0..0x1405C676A, runs at client render FPS):
 // HbaoTemporalFilterMaxNumFrames (default 8 -> 267 ms @ 30 FPS) shrinks to 133/67/33 ms at 60/120/240 FPS
@@ -265,12 +265,24 @@ void OnVisualTerrainVelEmaMid(SafetyHookContext& ctx) {
 
 void OnVisualTerrainExtrapDivMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
+    // At 0x140628965 (`movss [rsp+0x60], xmm0`), rax = VisualTerrainSettings*, xmm7 = dt,
+    // xmm3 = velMag, and xmm0 = min(velMag, distMax / dt). Leave <= 30 FPS bit-exact vanilla;
+    // above 30 FPS cap extrapolation velocity at distMax / (1/30f) = distMax * 30.0f.
     const float dt = ctx.xmm7.f32[0];
-    const float denom = (std::isfinite(dt) && dt > (1.0f / 30.0f)) ? dt : (1.0f / 30.0f);
-    if (std::isfinite(ctx.xmm0.f32[0])) {
-        ctx.xmm0.f32[0] /= denom;
+    if (!std::isfinite(dt) || dt >= (1.0f / 30.0f)) {
+        return;
     }
-    ctx.rip = kAddrVisualTerrainExtrapNext;
+    float distMax = 0.0f;
+    if (!ru::seh::IsPlausibleUserPtr(ctx.rax) ||
+        !ru::seh::SafeReadF32(ctx.rax + 0x20ULL, distMax) ||
+        !std::isfinite(distMax) || distMax < 0.0f) {
+        return;
+    }
+    const float maxVel = distMax * 30.0f;
+    const float vel    = ctx.xmm3.f32[0];
+    if (std::isfinite(vel)) {
+        ctx.xmm0.f32[0] = (vel < maxVel) ? vel : maxVel;
+    }
 }
 
 void OnHbaoTemporalMaxFramesMid(SafetyHookContext& ctx) {
@@ -339,9 +351,8 @@ void InstallVisualTerrainHooks() {
         0x0F, 0x28, 0xDC,                               // movaps xmm3, xmm4
         0x0F, 0x5C, 0xDD,                               // subps xmm3, xmm5
     };
-    static constexpr uint8_t kExpectedVtExtrapDivBytes[7] = {
-        0xF3, 0x0F, 0x5E, 0xC7,                         // divss xmm0, xmm7
-        0x0F, 0x2F, 0xD8,                               // comiss xmm3, xmm0
+    static constexpr uint8_t kExpectedVtExtrapDivBytes[6] = {
+        0xF3, 0x0F, 0x11, 0x44, 0x24, 0x60,             // movss dword ptr [rsp + 0x60], xmm0
     };
     static constexpr uint8_t kExpectedHbaoTempFramesBytes[8] = {
         0xF3, 0x0F, 0x11, 0x45, 0x84,                   // movss dword ptr [rbp - 0x7c], xmm0
