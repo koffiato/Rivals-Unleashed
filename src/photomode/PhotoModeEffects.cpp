@@ -281,6 +281,7 @@ std::atomic<bool> g_effectsActive{false};
 std::atomic<bool> g_globalSpriteDofLogged{false};
 std::atomic<int>  g_activeHookCalls{0};
 std::atomic<int>  g_activeCguCalls{0};
+std::atomic<int>  g_pendingSentinelUnlocks{0};
 
 // Atomic fast-path fields read by render-thread hooks:
 std::atomic<int>   g_activeLutIndex{0};
@@ -1112,6 +1113,7 @@ void OnCguColorCubeBlendLockMid(SafetyHookContext& ctx) noexcept {
     if (const uint8_t* pixels = LookupShippedLutPixels(tex); pixels != nullptr) {
         const uintptr_t origRsp = static_cast<uintptr_t>(ctx.rsp) + kSafetyHookMidRspShift;
         if (WriteMappedLutSeh(origRsp + 0x58ULL, pixels)) {
+            g_pendingSentinelUnlocks.fetch_add(1, std::memory_order_acq_rel);
             ctx.rip = kAddrCguLockInputLutSkip;
         }
     }
@@ -1125,6 +1127,10 @@ void OnCguWaitAndUnlockMid(SafetyHookContext& ctx) noexcept {
     if (ru::seh::IsPlausibleUserPtr(nodeAddr) &&
         ru::seh::SafeReadPtr(nodeAddr + 0x18ULL, texAddr) &&
         IsShippedLutSentinelTexture(reinterpret_cast<void*>(texAddr))) {
+        int cur = g_pendingSentinelUnlocks.load(std::memory_order_acquire);
+        while (cur > 0 && !g_pendingSentinelUnlocks.compare_exchange_weak(
+                   cur, cur - 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        }
         ctx.rip = kAddrCguUnlockLutSkip;
     }
 }
@@ -1265,6 +1271,7 @@ void InstallPhotoModeEffects() noexcept {
     };
 
     g_lutHooksReady.store(false, std::memory_order_release);
+    g_pendingSentinelUnlocks.store(0, std::memory_order_release);
 
     // Install ColorGradingUpdater lock/unlock mid-hooks (both tracked under g_activeHookCalls) BEFORE
     // ColorGradingUpdater::update so sentinel LUT keys can never reach unhooked Dx11RenderDevice::lock/unlock,
@@ -1311,10 +1318,11 @@ void InstallPhotoModeEffects() noexcept {
         ru::display::SetColorGradingTrackerActive(true);
     } else {
         g_lutHooksReady.store(false, std::memory_order_release);
+    g_pendingSentinelUnlocks.store(0, std::memory_order_release);
         ru::display::SetColorGradingTrackerActive(false);
         lutTx.Rollback();
         ru::log::Error(
-            "PhotoModeEffects: partial LUT hook failure (cgu=%d lock=%d unlock=%d); rolled back LUT hooks.",
+            "PhotoModeEffects: partial LUT hook failure (cgu=%d cguLock=%d cguUnlock=%d); rolled back LUT hooks.",
             okCgu ? 1 : 0, okLock ? 1 : 0, okUnlock ? 1 : 0);
     }
 
@@ -1341,32 +1349,45 @@ void ShutdownPhotoModeEffects() noexcept {
     }
 
     g_lutHooksReady.store(false, std::memory_order_release);
+    g_pendingSentinelUnlocks.store(0, std::memory_order_release);
     ru::display::SetColorGradingTrackerActive(false);
+    bool safeToFreeShippedLuts = true;
     if (g_hooksInstalled.exchange(false, std::memory_order_acq_rel)) {
-        // Phase 1: disable upstream callers (restoring target bytes while keeping trampolines alive)
-        // and wait until every in-flight ColorGradingUpdater::update call (which may hold a
-        // SentinelLutKey*) exits before disabling the scoped ColorGradingUpdater lock/unlock hooks.
-        g_hookVemUpdateStates->disable();
-        g_hookColorGradingUpdate->disable();
+        // Phase 1: disable upstream callers and drain every in-flight ColorGradingUpdater::update
+        // invocation so no new SentinelLutKey* can be inserted into cgu->m_lockedTextureMap.
+        if (*g_hookVemUpdateStates)    (void)g_hookVemUpdateStates->disable();
+        if (*g_hookColorGradingUpdate) (void)g_hookColorGradingUpdate->disable();
 
         const bool cguDrained = ru::hooks::DrainActiveCalls(g_activeCguCalls, 200);
 
-        // Phase 2: now that no new ColorGradingUpdater::update invocation can pass sentinel LUT keys,
-        // disable the scoped lock/unlock mid-hooks and drain all remaining hook invocations before
-        // freeing trampoline allocations.
-        g_hookCguUnlockLut->disable();
-        g_hookCguLockInputLut->disable();
+        // Phase 2: disable the input-lock mid-hook, then wait for any sentinel keys already
+        // queued in cgu->m_lockedTextureMap to pass through waitAndUnlock while g_hookCguUnlockLut
+        // is still armed.
+        if (*g_hookCguLockInputLut) (void)g_hookCguLockInputLut->disable();
+
+        const bool pendingUnlocksDrained =
+            cguDrained && ru::hooks::DrainActiveCalls(g_pendingSentinelUnlocks, 200);
+
+        if (pendingUnlocksDrained) {
+            if (*g_hookCguUnlockLut) (void)g_hookCguUnlockLut->disable();
+        } else {
+            safeToFreeShippedLuts = false;
+        }
 
         const bool allDrained = ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
 
-        if (cguDrained && allDrained) {
-            g_hookVemUpdateStates->reset();
-            g_hookColorGradingUpdate->reset();
-            g_hookCguUnlockLut->reset();
-            g_hookCguLockInputLut->reset();
+        if (cguDrained && pendingUnlocksDrained && allDrained) {
+            if (*g_hookVemUpdateStates)    g_hookVemUpdateStates->reset();
+            if (*g_hookColorGradingUpdate) g_hookColorGradingUpdate->reset();
+            if (*g_hookCguUnlockLut)       g_hookCguUnlockLut->reset();
+            if (*g_hookCguLockInputLut)    g_hookCguLockInputLut->reset();
         } else {
-            log::Warn("PhotoModeEffects: shutdown drain timed out (cguDrained=%d, allDrained=%d); retaining disabled trampolines.",
-                      cguDrained ? 1 : 0, allDrained ? 1 : 0);
+            safeToFreeShippedLuts = false;
+            log::Warn(
+                "PhotoModeEffects: shutdown drain timed out (cguDrained=%d, pendingUnlocksDrained=%d, allDrained=%d); retaining hooks/LUTs.",
+                cguDrained ? 1 : 0,
+                pendingUnlocksDrained ? 1 : 0,
+                allDrained ? 1 : 0);
         }
     }
 
@@ -1384,7 +1405,9 @@ void ShutdownPhotoModeEffects() noexcept {
         }
     }
 
-    ShutdownShippedLuts();
+    if (safeToFreeShippedLuts) {
+        ShutdownShippedLuts();
+    }
 }
 
 void OnPhotoModeEnterEffects() noexcept {
