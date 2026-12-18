@@ -211,11 +211,40 @@ struct PadVibrationCache {
     bool loggedActive    = false;
 };
 
+struct PendingWgiVibration {
+    double leftMotor    = 0.0;
+    double rightMotor   = 0.0;
+    double leftTrigger  = 0.0;
+    double rightTrigger = 0.0;
+    bool   hasPending   = false;
+    bool   urgent       = false;
+};
+
 SRWLOCK g_vibCacheLock = SRWLOCK_INIT;
-PadVibrationCache g_vibCache[kMaxXInputUsers]{};
+PadVibrationCache   g_vibCache[kMaxXInputUsers]{};
+PendingWgiVibration g_pendingVib[kMaxXInputUsers]{};
 std::atomic<bool> g_pauseXInputSilenced[kMaxXInputUsers]{};
 std::atomic<bool> g_pauseTelemetryCleared{false};
 std::atomic<bool> g_profileGetFloatVerified{false};
+
+// Async WGI vibration worker state (keeps WinRT COM / HID / Bluetooth put_Vibration off the main thread).
+SRWLOCK               g_wgiWorkerLock = SRWLOCK_INIT;
+HANDLE                g_wgiWorkerThread = nullptr;
+HANDLE                g_wgiWorkerEvent  = nullptr;
+std::atomic<bool>     g_wgiWorkerRunning{false};
+std::atomic<bool>     g_wgiWorkerStop{false};
+std::atomic<uint32_t> g_cachedGamepadCountAtomic{0};
+std::atomic<uint32_t> g_cachedDeadzoneBits{0x3E6147AEu}; // 0.22f IEEE-754
+std::atomic<ULONGLONG> g_cachedDeadzoneMs{0};
+
+void WakeWgiWorker() noexcept {
+    AcquireSRWLockShared(&g_wgiWorkerLock);
+    HANDLE ev = g_wgiWorkerEvent;
+    if (ev != nullptr) {
+        SetEvent(ev);
+    }
+    ReleaseSRWLockShared(&g_wgiWorkerLock);
+}
 
 // Immortal, heap-free COM/WinRT event handler for GamepadAdded / GamepadRemoved
 // so hot-plugging controllers invalidates g_cachedGamepads without per-frame
@@ -249,6 +278,7 @@ public:
         IInspectable* /*sender*/,
         ABI::Windows::Gaming::Input::IGamepad* /*gamepad*/) override {
         g_gamepadsDirty.store(true, std::memory_order_release);
+        WakeWgiWorker();
         return S_OK;
     }
 };
@@ -301,7 +331,9 @@ constexpr float kTriggerRumbleOnGearShift           = 0.4472136f; // sqrt(0.20f)
 constexpr ULONGLONG kTelemetryStaleTimeoutMs   = 167ULL; // ~5 ticks @ 30 Hz (pause/Hideout/menu cutoff)
 constexpr ULONGLONG kGearShiftPulseDurationMs  = 50ULL;  // XBSX +0x40 = 0.05s (50 ms)
 constexpr ULONGLONG kGearShiftMaxLatchDelayMs  = 50ULL;  // > 1 frame @ 30 FPS (33.33 ms), expires off-throttle shifts
-constexpr ULONGLONG kVibDedupKeepaliveMs       = 30ULL;  // < 33.33 ms so 30 FPS updates every frame cleanly
+constexpr ULONGLONG kVibDedupKeepaliveMs       = 250ULL; // Periodic refresh while steady rumble holds
+constexpr ULONGLONG kWgiMinSendIntervalMs      = 16ULL;  // ~62.5 Hz cap for continuous updates (~2x 30 Hz sim; stops/impulses bypass)
+constexpr ULONGLONG kDeadzoneCacheRefreshMs    = 500ULL; // Avoid per-frame GstInput CS lock during stick steering
 
 std::atomic<int64_t> g_qpcFreqCached{0};
 
@@ -438,15 +470,12 @@ bool IsLocalPlayerVehicleAliveSeh() noexcept {
 
 struct RawPadRumbleState {
     float scale;
-    bool windowFocused;
     bool padRumbleEnabled;
 };
 
-// Reads Win32 foreground focus (vanilla 0x1419FBB21 has zero writers and is always 1) and
-// fb::PadRumble ([0x141D037E8]) user vibration settings (+0x30 scale, +0x34 enabled).
+// Reads fb::PadRumble ([0x141D037E8]) user vibration settings (+0x30 scale, +0x34 enabled).
 RawPadRumbleState ReadGlobalRumbleStateSeh() noexcept {
-    RawPadRumbleState state{1.0f, false, true};
-    state.windowFocused = ru::display::IsGameWindowForeground();
+    RawPadRumbleState state{1.0f, true};
     __try {
         const auto* padRumble = *reinterpret_cast<const uint8_t* const*>(kAddrPadRumbleSingletonPtr);
         if (padRumble != nullptr) {
@@ -455,7 +484,6 @@ RawPadRumbleState ReadGlobalRumbleStateSeh() noexcept {
             state.scale = std::isfinite(sc) ? Clamp01(sc) : 1.0f;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        state.windowFocused    = false;
         state.padRumbleEnabled = false;
         state.scale            = 0.0f;
     }
@@ -570,7 +598,23 @@ float NormalizeXInputAxis(int16_t raw) noexcept {
     return (v >= 0.0f) ? (v * (1.0f / 32767.0f)) : (v * (1.0f / 32768.0f));
 }
 
-bool HasGamepadInputActivity(const RawXInputPadFields& pad) noexcept {
+float ReadCachedGameStickDeadzoneCenter(ULONGLONG nowMs) noexcept {
+    const ULONGLONG lastMs = g_cachedDeadzoneMs.load(std::memory_order_acquire);
+    if (lastMs != 0ULL && nowMs >= lastMs && (nowMs - lastMs) < kDeadzoneCacheRefreshMs) {
+        const uint32_t bits = g_cachedDeadzoneBits.load(std::memory_order_relaxed);
+        float cached = 0.22f;
+        std::memcpy(&cached, &bits, sizeof(cached));
+        return cached;
+    }
+    const float fresh = ReadGameStickDeadzoneCenterSeh();
+    uint32_t bits = 0;
+    std::memcpy(&bits, &fresh, sizeof(bits));
+    g_cachedDeadzoneBits.store(bits, std::memory_order_relaxed);
+    g_cachedDeadzoneMs.store(nowMs, std::memory_order_release);
+    return fresh;
+}
+
+bool HasGamepadInputActivity(const RawXInputPadFields& pad, ULONGLONG nowMs) noexcept {
     constexpr uint8_t kTriggerWakeDeadzone = 30; // XINPUT_GAMEPAD_TRIGGER_THRESHOLD
     if (pad.buttons != 0u ||
         pad.leftTriggerByte >= kTriggerWakeDeadzone ||
@@ -578,9 +622,13 @@ bool HasGamepadInputActivity(const RawXInputPadFields& pad) noexcept {
         return true;
     }
 
+    if (pad.thumbLX == 0 && pad.thumbLY == 0 && pad.thumbRX == 0 && pad.thumbRY == 0) {
+        return false;
+    }
+
     // Match Frostbite's radial center deadzone test (0x14033ABB0 -> 0x14033AD50):
     //   sqrt(x*x + y*y) > deadzoneCenter && deadzoneCenter < 1.0f
-    const float dz = ReadGameStickDeadzoneCenterSeh();
+    const float dz = ReadCachedGameStickDeadzoneCenter(nowMs);
     if (!(dz < 1.0f)) {
         return false;
     }
@@ -840,6 +888,7 @@ ABI::Windows::Gaming::Input::IGamepad* AcquireWgiGamepadForSlot(
         if (g_cachedGamepadCount == 0) {
             g_lastEmptyPollTick = nowMs;
         }
+        g_cachedGamepadCountAtomic.store(g_cachedGamepadCount, std::memory_order_release);
     }
 
     ABI::Windows::Gaming::Input::IGamepad* result = nullptr;
@@ -943,57 +992,26 @@ void ComputeImpulseTriggerVibration(
     *outRightTrigger = Clamp01(rightTrig * globalScale);
 }
 
-// Sends unified 4-motor vibration through WGI for userIndex.
-// Returns true when WGI owns the controller and accepted the state (so redundant
-// 2-motor XInputSetState calls are suppressed and never fight WGI).
-bool TryApplyWgiVibration(
-    uint32_t userIndex,
-    float leftMotor,
-    float rightMotor,
-    float leftTrigger,
-    float rightTrigger,
-    ULONGLONG nowMs) noexcept {
-    if (userIndex >= kMaxXInputUsers) {
-        return false;
-    }
+bool HasCachedWgiGamepadForSlot(uint32_t userIndex, ULONGLONG nowMs) noexcept {
+    const uint32_t count = g_cachedGamepadCountAtomic.load(std::memory_order_acquire);
+    return (userIndex < count) || (userIndex > 0U && count == 1U && !IsSlot0Connected(nowMs));
+}
 
+// Worker-thread execution of a single slot's WGI put_Vibration + one-time XInput zero handoff.
+bool ExecuteWgiVibrationOnWorker(
+    uint32_t userIndex,
+    double lm,
+    double rm,
+    double lt,
+    double rt,
+    bool clearXInputOnce,
+    ULONGLONG nowMs) noexcept {
     ABI::Windows::Gaming::Input::IGamepad* gamepad = AcquireWgiGamepadForSlot(userIndex, nowMs);
     if (gamepad == nullptr) {
-        return false;
-    }
-
-    const double lm = static_cast<double>(Clamp01(leftMotor));
-    const double rm = static_cast<double>(Clamp01(rightMotor));
-    const double lt = static_cast<double>(Clamp01(leftTrigger));
-    const double rt = static_cast<double>(Clamp01(rightTrigger));
-    const bool allZero = (lm == 0.0 && rm == 0.0 && lt == 0.0 && rt == 0.0);
-
-    bool needSend        = true;
-    bool clearXInputOnce = false;
-    bool logFirstActive  = false;
-
-    {
         AcquireSRWLockExclusive(&g_vibCacheLock);
-        PadVibrationCache& cache = g_vibCache[userIndex];
-        const bool wasZero = (cache.leftMotor == 0.0 && cache.rightMotor == 0.0 &&
-                              cache.leftTrigger == 0.0 && cache.rightTrigger == 0.0);
-        if (allZero && wasZero && !cache.xinputDirty) {
-            needSend = false;
-        } else if (!allZero &&
-                   !cache.xinputDirty &&
-                   std::fabs(lm - cache.leftMotor) < 0.0035 &&
-                   std::fabs(rm - cache.rightMotor) < 0.0035 &&
-                   std::fabs(lt - cache.leftTrigger) < 0.0035 &&
-                   std::fabs(rt - cache.rightTrigger) < 0.0035 &&
-                   (nowMs - cache.lastSendMs) < kVibDedupKeepaliveMs) {
-            needSend = false;
-        }
-        clearXInputOnce = cache.xinputDirty;
-        if (!cache.loggedActive && (lt > 0.01 || rt > 0.01)) {
-            cache.loggedActive = true;
-            logFirstActive     = true;
-        }
+        g_vibCache[userIndex].xinputDirty = true;
         ReleaseSRWLockExclusive(&g_vibCacheLock);
+        return false;
     }
 
     // Ensure XInput's legacy 2-motor state is zeroed once on WGI handoff so the
@@ -1004,9 +1022,11 @@ bool TryApplyWgiVibration(
         (void)origSetState(userIndex, &zeroVib);
     }
 
-    if (!needSend) {
-        gamepad->Release();
-        return true;
+    if (!g_enabled.load(std::memory_order_acquire)) {
+        lm = 0.0;
+        rm = 0.0;
+        lt = 0.0;
+        rt = 0.0;
     }
 
     ABI::Windows::Gaming::Input::GamepadVibration vib{};
@@ -1023,6 +1043,7 @@ bool TryApplyWgiVibration(
 
     if (FAILED(hr)) {
         g_gamepadsDirty.store(true, std::memory_order_release);
+        g_cachedGamepadCountAtomic.store(0, std::memory_order_release);
         AcquireSRWLockExclusive(&g_vibCacheLock);
         g_vibCache[userIndex].xinputDirty = true;
         ReleaseSRWLockExclusive(&g_vibCacheLock);
@@ -1038,6 +1059,225 @@ bool TryApplyWgiVibration(
     cache.lastSendMs         = nowMs;
     cache.xinputDirty        = false;
     ReleaseSRWLockExclusive(&g_vibCacheLock);
+    return true;
+}
+
+DWORD WINAPI WgiVibrationWorkerProc(LPVOID /*param*/) {
+    ScopedComInit comGuard;
+    (void)EnsureThreadComInitialized();
+
+    // Perform an initial cache population on the worker thread so slot 0 is ready immediately.
+    if (g_wgiReady.load(std::memory_order_acquire)) {
+        if (ABI::Windows::Gaming::Input::IGamepad* pad = AcquireWgiGamepadForSlot(0, GetMonotonicTimeMs())) {
+            pad->Release();
+        }
+    }
+
+    while (!g_wgiWorkerStop.load(std::memory_order_acquire)) {
+        const ULONGLONG nowMs = GetMonotonicTimeMs();
+
+        if (g_wgiReady.load(std::memory_order_acquire)) {
+            if (g_gamepadsDirty.load(std::memory_order_acquire) ||
+                g_cachedGamepadCountAtomic.load(std::memory_order_acquire) == 0U) {
+                if (ABI::Windows::Gaming::Input::IGamepad* pad = AcquireWgiGamepadForSlot(0, nowMs)) {
+                    pad->Release();
+                }
+            }
+        }
+
+        DWORD waitMs = (g_cachedGamepadCountAtomic.load(std::memory_order_acquire) == 0U)
+                           ? 1500U
+                           : INFINITE;
+
+        for (uint32_t slot = 0; slot < kMaxXInputUsers; ++slot) {
+            if (g_wgiWorkerStop.load(std::memory_order_acquire)) {
+                break;
+            }
+
+            bool doSend          = false;
+            bool clearXInputOnce = false;
+            double lm = 0.0, rm = 0.0, lt = 0.0, rt = 0.0;
+
+            AcquireSRWLockExclusive(&g_vibCacheLock);
+            PendingWgiVibration& pend = g_pendingVib[slot];
+            PadVibrationCache& cache  = g_vibCache[slot];
+            if (pend.hasPending) {
+                lm = pend.leftMotor;
+                rm = pend.rightMotor;
+                lt = pend.leftTrigger;
+                rt = pend.rightTrigger;
+                const bool allZero = (lm == 0.0 && rm == 0.0 && lt == 0.0 && rt == 0.0);
+                const bool wasZero = (cache.leftMotor == 0.0 && cache.rightMotor == 0.0 &&
+                                      cache.leftTrigger == 0.0 && cache.rightTrigger == 0.0);
+                const double maxDiff = std::max(
+                    std::max(std::fabs(lm - cache.leftMotor), std::fabs(rm - cache.rightMotor)),
+                    std::max(std::fabs(lt - cache.leftTrigger), std::fabs(rt - cache.rightTrigger)));
+                const ULONGLONG elapsed =
+                    (nowMs >= cache.lastSendMs) ? (nowMs - cache.lastSendMs) : kVibDedupKeepaliveMs;
+
+                if (allZero && wasZero && !cache.xinputDirty) {
+                    pend.hasPending = false;
+                    pend.urgent     = false;
+                } else if (!allZero && !cache.xinputDirty && maxDiff < 0.0035 &&
+                           elapsed < kVibDedupKeepaliveMs) {
+                    pend.hasPending = false;
+                    pend.urgent     = false;
+                } else if (!allZero && !pend.urgent && !cache.xinputDirty &&
+                           maxDiff < 0.20 && elapsed < kWgiMinSendIntervalMs) {
+                    // Coalesce continuous 60-240 Hz rumble onto a ~62.5 Hz cadence so Bluetooth/HID
+                    // output queues never back up; stops and large impulses still fire immediately.
+                    const DWORD remain = static_cast<DWORD>(kWgiMinSendIntervalMs - elapsed);
+                    if (remain < waitMs) {
+                        waitMs = (remain > 0U) ? remain : 1U;
+                    }
+                } else {
+                    doSend          = true;
+                    clearXInputOnce = cache.xinputDirty;
+                    pend.hasPending = false;
+                    pend.urgent     = false;
+                }
+            }
+            ReleaseSRWLockExclusive(&g_vibCacheLock);
+
+            if (doSend) {
+                (void)ExecuteWgiVibrationOnWorker(slot, lm, rm, lt, rt, clearXInputOnce, nowMs);
+            }
+        }
+
+        if (g_wgiWorkerStop.load(std::memory_order_acquire)) {
+            break;
+        }
+
+        AcquireSRWLockShared(&g_wgiWorkerLock);
+        HANDLE ev = g_wgiWorkerEvent;
+        ReleaseSRWLockShared(&g_wgiWorkerLock);
+        if (ev != nullptr) {
+            (void)WaitForSingleObject(ev, waitMs);
+        } else {
+            break;
+        }
+    }
+
+    g_wgiWorkerRunning.store(false, std::memory_order_release);
+    return 0;
+}
+
+bool EnsureWgiWorkerStarted() noexcept {
+    if (g_wgiWorkerRunning.load(std::memory_order_acquire)) {
+        return true;
+    }
+
+    AcquireSRWLockExclusive(&g_wgiWorkerLock);
+    if (g_wgiWorkerRunning.load(std::memory_order_acquire)) {
+        ReleaseSRWLockExclusive(&g_wgiWorkerLock);
+        return true;
+    }
+    if (g_wgiWorkerEvent == nullptr) {
+        g_wgiWorkerEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (g_wgiWorkerEvent == nullptr) {
+            ReleaseSRWLockExclusive(&g_wgiWorkerLock);
+            return false;
+        }
+    }
+    g_wgiWorkerStop.store(false, std::memory_order_release);
+    if (g_wgiWorkerThread != nullptr) {
+        CloseHandle(g_wgiWorkerThread);
+        g_wgiWorkerThread = nullptr;
+    }
+    HANDLE hThread = CreateThread(nullptr, 0, &WgiVibrationWorkerProc, nullptr, 0, nullptr);
+    if (hThread == nullptr) {
+        ReleaseSRWLockExclusive(&g_wgiWorkerLock);
+        return false;
+    }
+    g_wgiWorkerThread = hThread;
+    g_wgiWorkerRunning.store(true, std::memory_order_release);
+    ReleaseSRWLockExclusive(&g_wgiWorkerLock);
+    return true;
+}
+
+// Enqueues unified 4-motor vibration onto the async WGI worker thread for userIndex.
+// Returns true when WGI owns the controller (so redundant 2-motor XInputSetState calls
+// are suppressed without blocking the main thread on WinRT COM / HID / Bluetooth I/O).
+bool TryApplyWgiVibration(
+    uint32_t userIndex,
+    float leftMotor,
+    float rightMotor,
+    float leftTrigger,
+    float rightTrigger,
+    ULONGLONG nowMs) noexcept {
+    if (userIndex >= kMaxXInputUsers || !g_wgiReady.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    if (!g_wgiWorkerRunning.load(std::memory_order_acquire)) {
+        if (!g_enabled.load(std::memory_order_acquire) || !EnsureWgiWorkerStarted()) {
+            return false;
+        }
+    }
+
+    if (!HasCachedWgiGamepadForSlot(userIndex, nowMs)) {
+        if (g_gamepadsDirty.load(std::memory_order_acquire)) {
+            WakeWgiWorker();
+        }
+        return false;
+    }
+
+    const double lm = static_cast<double>(Clamp01(leftMotor));
+    const double rm = static_cast<double>(Clamp01(rightMotor));
+    const double lt = static_cast<double>(Clamp01(leftTrigger));
+    const double rt = static_cast<double>(Clamp01(rightTrigger));
+    const bool allZero = (lm == 0.0 && rm == 0.0 && lt == 0.0 && rt == 0.0);
+
+    bool shouldWake     = false;
+    bool logFirstActive = false;
+
+    {
+        AcquireSRWLockExclusive(&g_vibCacheLock);
+        PadVibrationCache& cache  = g_vibCache[userIndex];
+        PendingWgiVibration& pend = g_pendingVib[userIndex];
+        const bool wasZero = (cache.leftMotor == 0.0 && cache.rightMotor == 0.0 &&
+                              cache.leftTrigger == 0.0 && cache.rightTrigger == 0.0);
+        const bool pendNonZero = pend.hasPending &&
+                                 (pend.leftMotor != 0.0 || pend.rightMotor != 0.0 ||
+                                  pend.leftTrigger != 0.0 || pend.rightTrigger != 0.0);
+        const double maxDiff = std::max(
+            std::max(std::fabs(lm - cache.leftMotor), std::fabs(rm - cache.rightMotor)),
+            std::max(std::fabs(lt - cache.leftTrigger), std::fabs(rt - cache.rightTrigger)));
+        const ULONGLONG elapsed =
+            (nowMs >= cache.lastSendMs) ? (nowMs - cache.lastSendMs) : kVibDedupKeepaliveMs;
+
+        if (!cache.loggedActive && (lt > 0.01 || rt > 0.01)) {
+            cache.loggedActive = true;
+            logFirstActive     = true;
+        }
+
+        if (allZero && wasZero && !pendNonZero && !cache.xinputDirty) {
+            pend.hasPending = false;
+            pend.urgent     = false;
+        } else {
+            const bool needUpdate =
+                allZero || cache.xinputDirty || maxDiff >= 0.0035 || elapsed >= kVibDedupKeepaliveMs;
+            if (needUpdate) {
+                const bool wasPending = pend.hasPending;
+                pend.leftMotor    = lm;
+                pend.rightMotor   = rm;
+                pend.leftTrigger  = lt;
+                pend.rightTrigger = rt;
+                pend.hasPending   = true;
+                if (allZero || maxDiff >= 0.20) {
+                    pend.urgent = true;
+                }
+                // Wake immediately on first pending sample, stop transition, or sharp impulse;
+                // otherwise the worker is already awake on its 16 ms coalescing timer.
+                shouldWake = !wasPending || pend.urgent || cache.xinputDirty;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_vibCacheLock);
+    }
+
+    if (shouldWake) {
+        WakeWgiWorker();
+    }
 
     if (logFirstActive) {
         ru::log::Info(
@@ -1056,6 +1296,13 @@ void ZeroAllWgiMotorsAndHandBackToXInput() noexcept {
     g_gearShiftPending   = false;
     g_gearShiftUntilTick = 0;
     ReleaseSRWLockExclusive(&g_telemetryLock);
+
+    // Clear any queued non-zero samples so the worker cannot re-apply rumble after disable.
+    AcquireSRWLockExclusive(&g_vibCacheLock);
+    for (uint32_t slot = 0; slot < kMaxXInputUsers; ++slot) {
+        g_pendingVib[slot] = PendingWgiVibration{};
+    }
+    ReleaseSRWLockExclusive(&g_vibCacheLock);
 
     if (g_wgiReady.load(std::memory_order_acquire)) {
         const ULONGLONG nowMs = GetMonotonicTimeMs();
@@ -1078,6 +1325,7 @@ void ZeroAllWgiMotorsAndHandBackToXInput() noexcept {
         cache.rightTrigger = 0.0;
         cache.lastSendMs   = 0;
         cache.xinputDirty  = true;
+        g_pendingVib[slot] = PendingWgiVibration{};
     }
     ReleaseSRWLockExclusive(&g_vibCacheLock);
 }
@@ -1212,15 +1460,17 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
         g_pauseTelemetryCleared.store(false, std::memory_order_release);
     }
 
+    const ULONGLONG nowMs = GetMonotonicTimeMs();
+
     RawXInputPadFields pad{};
     const bool hasPad = ReadXInputPadFieldsSeh(self, &pad) && pad.valid;
-    if (hasPad && pad.connectedSlotPlusOne != 0 && HasGamepadInputActivity(pad)) {
+    if (hasPad && pad.connectedSlotPlusOne != 0 && HasGamepadInputActivity(pad, nowMs)) {
         ru::display::NotifyGamepadActivity();
     }
 
     const bool windowFocused = ru::display::IsGameWindowForeground();
     const bool muteOnKeyboard =
-        Config::Get().muteControllerRumbleOnKeyboard && ru::display::IsKeyboardActiveInputDevice();
+        ru::display::IsKeyboardActiveInputDevice() && Config::Get().muteControllerRumbleOnKeyboard;
     const bool suppressRumble = simPaused || muteOnKeyboard || !windowFocused;
     if (!suppressRumble && hasPad && pad.connectedSlotPlusOne > 0 &&
         (pad.connectedSlotPlusOne - 1U) < kMaxXInputUsers) {
@@ -1234,7 +1484,7 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
             }
             const uint32_t userIndex = pad.connectedSlotPlusOne - 1U;
             if (userIndex == 0U) {
-                g_slot0LastSeenMs.store(GetMonotonicTimeMs(), std::memory_order_release);
+                g_slot0LastSeenMs.store(nowMs, std::memory_order_release);
                 g_slot0Connected.store(true, std::memory_order_release);
             }
             if (userIndex < kMaxXInputUsers) {
@@ -1268,7 +1518,6 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
         return callOrigUpdate(self);
     }
 
-    const ULONGLONG nowMs = GetMonotonicTimeMs();
     if (userIndex == 0U) {
         g_slot0LastSeenMs.store(nowMs, std::memory_order_release);
         g_slot0Connected.store(true, std::memory_order_release);
@@ -1277,7 +1526,6 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
     const RawPadRumbleState globalState = ReadGlobalRumbleStateSeh();
     const bool allowRumble = !suppressRumble &&
                              (pad.deviceRumbleEnabled != 0) &&
-                             globalState.windowFocused &&
                              globalState.padRumbleEnabled;
 
     float leftMotor    = 0.0f;
@@ -1338,7 +1586,7 @@ DWORD WINAPI hkXInputSetState(DWORD dwUserIndex, XInputVibration* pVibration) {
     const bool simPaused      = ru::engine::IsSimulationPaused();
     const bool windowFocused  = ru::display::IsGameWindowForeground();
     const bool muteOnKeyboard =
-        Config::Get().muteControllerRumbleOnKeyboard && ru::display::IsKeyboardActiveInputDevice();
+        ru::display::IsKeyboardActiveInputDevice() && Config::Get().muteControllerRumbleOnKeyboard;
     const bool suppressRumble = simPaused || muteOnKeyboard || !windowFocused;
     if (!g_enabled.load(std::memory_order_acquire)) {
         if (dwUserIndex < kMaxXInputUsers && pVibration != nullptr) {
@@ -1370,7 +1618,7 @@ DWORD WINAPI hkXInputSetState(DWORD dwUserIndex, XInputVibration* pVibration) {
         }
 
         const RawPadRumbleState globalState = ReadGlobalRumbleStateSeh();
-        if (!globalState.windowFocused || !globalState.padRumbleEnabled) {
+        if (!globalState.padRumbleEnabled) {
             (void)TryApplyWgiVibration(dwUserIndex, 0.0f, 0.0f, 0.0f, 0.0f, nowMs);
             XInputVibration zeroVib{0, 0};
             return origSetState ? origSetState(dwUserIndex, &zeroVib)
@@ -1577,6 +1825,8 @@ void InstallImpulseTriggerSupport(bool enableImpulseTriggers) {
         return;
     }
 
+    (void)EnsureWgiWorkerStarted();
+
     // Perform an initial pad query purely for diagnostic startup logging.
     ABI::Windows::Gaming::Input::IGamepad* initialPad =
         AcquireWgiGamepadForSlot(0, GetMonotonicTimeMs());
@@ -1606,7 +1856,9 @@ void SetImpulseTriggersEnabled(bool enabled) {
             InstallImpulseTriggerSupport(true);
             return;
         }
-        (void)EnsureWinRtGamepadStaticsInitialized();
+        if (EnsureWinRtGamepadStaticsInitialized()) {
+            (void)EnsureWgiWorkerStarted();
+        }
         if (!prev) {
             ru::log::Info("ImpulseTriggers: enabled at runtime.");
         }
@@ -1666,14 +1918,41 @@ void ShutdownImpulseTriggerSupport(bool inDllMain) {
         }
     }
 
-    // 2. Skip WinRT / COM teardown inside DllMain(DLL_PROCESS_DETACH) to avoid loader-lock deadlocks.
+    // 2. Skip WinRT / COM teardown and thread joins inside DllMain(DLL_PROCESS_DETACH) to avoid loader-lock deadlocks.
     if (inDllMain) {
+        g_wgiWorkerStop.store(true, std::memory_order_release);
+        WakeWgiWorker();
         g_wgiReady.store(false, std::memory_order_release);
+        g_cachedGamepadCountAtomic.store(0, std::memory_order_release);
         g_slot0Connected.store(false, std::memory_order_release);
         return;
     }
 
-    // 3. Silence active WGI motors, then unregister hotplug handlers and release COM refs.
+    // 3. Stop the async WGI worker thread before zeroing motors and releasing COM refs.
+    g_wgiWorkerStop.store(true, std::memory_order_release);
+    WakeWgiWorker();
+    HANDLE workerThread = nullptr;
+    AcquireSRWLockExclusive(&g_wgiWorkerLock);
+    workerThread      = g_wgiWorkerThread;
+    g_wgiWorkerThread = nullptr;
+    ReleaseSRWLockExclusive(&g_wgiWorkerLock);
+    bool workerExited = true;
+    if (workerThread != nullptr) {
+        workerExited = (WaitForSingleObject(workerThread, 500U) == WAIT_OBJECT_0);
+        CloseHandle(workerThread);
+    }
+    if (workerExited) {
+        AcquireSRWLockExclusive(&g_wgiWorkerLock);
+        if (g_wgiWorkerEvent != nullptr) {
+            CloseHandle(g_wgiWorkerEvent);
+            g_wgiWorkerEvent = nullptr;
+        }
+        ReleaseSRWLockExclusive(&g_wgiWorkerLock);
+    }
+    g_wgiWorkerRunning.store(false, std::memory_order_release);
+    g_cachedGamepadCountAtomic.store(0, std::memory_order_release);
+
+    // 4. Silence active WGI motors, then unregister hotplug handlers and release COM refs.
     ScopedComInit comGuard;
     ZeroAllWgiMotorsAndHandBackToXInput();
 
