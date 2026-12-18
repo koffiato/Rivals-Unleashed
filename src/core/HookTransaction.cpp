@@ -95,16 +95,32 @@ bool DrainActiveCalls(std::atomic<int>& counter, int maxWaitMs) noexcept {
     return counter.load(std::memory_order_acquire) <= 0;
 }
 
+bool DrainActiveCalls(StripedCallCounter& counter, int maxWaitMs) noexcept {
+    for (int i = 0; i < maxWaitMs && !counter.IsZero(); ++i) {
+        Sleep(1);
+    }
+    return counter.IsZero();
+}
+
 void HookTransaction::SetDrainCounter(std::atomic<uint32_t>* counter, int maxWaitMs) noexcept {
-    m_drainU32 = counter;
-    m_drainI32 = nullptr;
-    m_drainMs  = maxWaitMs;
+    m_drainU32     = counter;
+    m_drainI32     = nullptr;
+    m_drainStriped = nullptr;
+    m_drainMs      = maxWaitMs;
 }
 
 void HookTransaction::SetDrainCounter(std::atomic<int>* counter, int maxWaitMs) noexcept {
-    m_drainI32 = counter;
-    m_drainU32 = nullptr;
-    m_drainMs  = maxWaitMs;
+    m_drainI32     = counter;
+    m_drainU32     = nullptr;
+    m_drainStriped = nullptr;
+    m_drainMs      = maxWaitMs;
+}
+
+void HookTransaction::SetDrainCounter(StripedCallCounter* counter, int maxWaitMs) noexcept {
+    m_drainStriped = counter;
+    m_drainU32     = nullptr;
+    m_drainI32     = nullptr;
+    m_drainMs      = maxWaitMs;
 }
 
 bool HookTransaction::AddInline(
@@ -326,6 +342,8 @@ void HookTransaction::Rollback() noexcept {
             drained = DrainActiveCalls(*m_drainU32, m_drainMs);
         } else if (m_drainI32 != nullptr) {
             drained = DrainActiveCalls(*m_drainI32, m_drainMs);
+        } else if (m_drainStriped != nullptr) {
+            drained = DrainActiveCalls(*m_drainStriped, m_drainMs);
         }
         if (!drained) {
             ru::log::Warn(
