@@ -135,24 +135,25 @@ void ApplyAnimatedDriverPatches() {
         return;
     }
 
-    const uintptr_t expectedFalse = kFnReturnFalse;
-    const uintptr_t patchedTrue   = kFnReturnTrue;
-    const uintptr_t expectedNoop  = kFnNoopStub;
-    const uintptr_t patchedDriver = reinterpret_cast<uintptr_t>(&hkAnimatedDriverOnFrameInterpolationUpdate);
+    if (!ru::mem::IsMemoryReadable(kAddrDriverSlotReqFI, sizeof(uintptr_t)) ||
+        !ru::mem::IsMemoryReadable(kAddrDriverSlotOnFI, sizeof(uintptr_t)) ||
+        *reinterpret_cast<const uintptr_t*>(kAddrDriverSlotReqFI) != kFnReturnFalse ||
+        *reinterpret_cast<const uintptr_t*>(kAddrDriverSlotOnFI) != kFnNoopStub) {
+        ru::log::Warn("DriverAndAero: ClientAnimatedDriverComponent vtable slots failed verification; skipping.");
+        return;
+    }
 
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeDriverAeroCalls, 200);
-    if (!tx.AddBytePatchVerified(
+    if (!tx.AddVtablePatch(
             kAddrDriverSlotReqFI,
-            &expectedFalse,
-            &patchedTrue,
-            sizeof(uintptr_t),
+            reinterpret_cast<void*>(kFnReturnTrue),
+            nullptr,
             "ClientAnimatedDriverComponent::componentFrameInterpolationUpdateRequired") ||
-        !tx.AddBytePatchVerified(
+        !tx.AddVtablePatch(
             kAddrDriverSlotOnFI,
-            &expectedNoop,
-            &patchedDriver,
-            sizeof(uintptr_t),
+            reinterpret_cast<void*>(&hkAnimatedDriverOnFrameInterpolationUpdate),
+            nullptr,
             "ClientAnimatedDriverComponent::onFrameInterpolationUpdate") ||
         !tx.AddBytePatchVerified(
             kAddrRegPostSimPass,
@@ -528,18 +529,14 @@ void ApplyActiveAeroPatches() {
     g_origAnimOnDeinit.store(reinterpret_cast<AnimOnDeinitFn>(origOnDeinit), std::memory_order_release);
     g_origAnimDtor.store(reinterpret_cast<AnimDeletingDtorFn>(origDtor), std::memory_order_release);
 
-    const uintptr_t expectedFalse = kFnReturnFalse;
-    const uintptr_t patchedTrue   = kFnReturnTrue;
-
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeDriverAeroCalls, 200);
     if (!tx.AddVtablePatch(kAddrAnimSlotOnDeinit, reinterpret_cast<void*>(&hkAnimOnDeinit), &origOnDeinit, "ClientAnimationComponent::onDeinit") ||
         !tx.AddVtablePatch(kAddrAnimSlotDtor, reinterpret_cast<void*>(&hkAnimDeletingDtor), &origDtor, "ClientAnimationComponent::dtor") ||
-        !tx.AddBytePatchVerified(
+        !tx.AddVtablePatch(
             kAddrAnimSlotReqFI,
-            &expectedFalse,
-            &patchedTrue,
-            sizeof(uintptr_t),
+            reinterpret_cast<void*>(kFnReturnTrue),
+            nullptr,
             "ClientAnimationComponent::componentFrameInterpolationUpdateRequired") ||
         !tx.AddVtablePatch(kAddrAnimSlotPostPhys, reinterpret_cast<void*>(&hkAnimOnPostPhysicsUpdateSync), nullptr, "ClientAnimationComponent::onPostPhysicsUpdateSync") ||
         !tx.AddVtablePatch(kAddrAnimSlotOnFI, reinterpret_cast<void*>(&hkAnimOnFrameInterpolationUpdate), nullptr, "ClientAnimationComponent::onFrameInterpolationUpdate")) {

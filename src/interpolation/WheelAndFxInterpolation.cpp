@@ -430,26 +430,22 @@ void ApplyRaceLightPatches() {
         g_lightBodyTransformMidHook,
         "ClientRaceLightComponent::bodyTransform");
 
-    const uintptr_t expectedFalse = kFnReturnFalse;
-    const uintptr_t patchedTrue   = kFnReturnTrue;
-    if (!ru::mem::PatchBytesVerified(
-            0x141541268,
-            &expectedFalse,
-            &patchedTrue,
-            sizeof(uintptr_t),
+    if (!ru::mem::PatchVtableSlotVerified(
+            0x141541268ULL,
+            kFnReturnFalse,
+            reinterpret_cast<void*>(kFnReturnTrue),
+            nullptr,
             "ClientRaceLightComponent::componentFrameInterpolationUpdateRequired")) {
         return;
     }
 
-    const uintptr_t expectedNoop   = kFnNoopStub;
-    const uintptr_t patchedLightFn = reinterpret_cast<uintptr_t>(&hkRaceLightOnFrameInterpolationUpdate);
-    if (!ru::mem::PatchBytesVerified(
-            0x1415412F0,
-            &expectedNoop,
-            &patchedLightFn,
-            sizeof(uintptr_t),
+    if (!ru::mem::PatchVtableSlotVerified(
+            0x1415412F0ULL,
+            kFnNoopStub,
+            reinterpret_cast<void*>(&hkRaceLightOnFrameInterpolationUpdate),
+            nullptr,
             "ClientRaceLightComponent::onFrameInterpolationUpdate")) {
-        ru::mem::PatchBytes(0x141541268, &expectedFalse, sizeof(uintptr_t));
+        (void)ru::mem::PatchVtableSlot(0x141541268ULL, reinterpret_cast<void*>(kFnReturnFalse));
         return;
     }
 
@@ -592,26 +588,22 @@ void ApplyFxComponentPatches() {
         return;
     }
 
-    const uintptr_t expectedFalse = kFnReturnFalse;
-    const uintptr_t patchedTrue   = kFnReturnTrue;
-    if (!ru::mem::PatchBytesVerified(
-            0x14154E958,
-            &expectedFalse,
-            &patchedTrue,
-            sizeof(uintptr_t),
+    if (!ru::mem::PatchVtableSlotVerified(
+            0x14154E958ULL,
+            kFnReturnFalse,
+            reinterpret_cast<void*>(kFnReturnTrue),
+            nullptr,
             "ClientFxComponent::componentFrameInterpolationUpdateRequired")) {
         return;
     }
 
-    const uintptr_t expectedNoop = kFnNoopStub;
-    const uintptr_t patchedFxFn  = reinterpret_cast<uintptr_t>(&hkFxOnFrameInterpolationUpdate);
-    if (!ru::mem::PatchBytesVerified(
-            0x14154E9E0,
-            &expectedNoop,
-            &patchedFxFn,
-            sizeof(uintptr_t),
+    if (!ru::mem::PatchVtableSlotVerified(
+            0x14154E9E0ULL,
+            kFnNoopStub,
+            reinterpret_cast<void*>(&hkFxOnFrameInterpolationUpdate),
+            nullptr,
             "ClientFxComponent::onFrameInterpolationUpdate")) {
-        ru::mem::PatchBytes(0x14154E958, &expectedFalse, sizeof(uintptr_t));
+        (void)ru::mem::PatchVtableSlot(0x14154E958ULL, reinterpret_cast<void*>(kFnReturnFalse));
         return;
     }
 
@@ -658,8 +650,8 @@ void ApplyFxComponentPatches() {
                 g_fxContactNormalMidHook->reset();
             }
         }
-        ru::mem::PatchBytes(0x14154E9E0, &expectedNoop, sizeof(uintptr_t));
-        ru::mem::PatchBytes(0x14154E958, &expectedFalse, sizeof(uintptr_t));
+        (void)ru::mem::PatchVtableSlot(0x14154E9E0ULL, reinterpret_cast<void*>(kFnNoopStub));
+        (void)ru::mem::PatchVtableSlot(0x14154E958ULL, reinterpret_cast<void*>(kFnReturnFalse));
         return;
     }
 
@@ -1927,39 +1919,33 @@ void ApplyWheelAndFxInterpolation() {
 void ShutdownWheelAndFxInterpolation() {
     if (g_raceLightVtablePatched.exchange(false, std::memory_order_acq_rel)) {
         const uintptr_t patchedLightFn = reinterpret_cast<uintptr_t>(&hkRaceLightOnFrameInterpolationUpdate);
-        const uintptr_t expectedNoop   = kFnNoopStub;
-        const uintptr_t patchedTrue    = kFnReturnTrue;
-        const uintptr_t expectedFalse  = kFnReturnFalse;
-        ru::mem::PatchBytesVerified(
-            0x1415412F0,
-            &patchedLightFn,
-            &expectedNoop,
-            sizeof(uintptr_t),
+        (void)ru::mem::PatchVtableSlotVerified(
+            0x1415412F0ULL,
+            patchedLightFn,
+            reinterpret_cast<void*>(kFnNoopStub),
+            nullptr,
             "ClientRaceLightComponent::onFrameInterpolationUpdate(revert)");
-        ru::mem::PatchBytesVerified(
-            0x141541268,
-            &patchedTrue,
-            &expectedFalse,
-            sizeof(uintptr_t),
+        (void)ru::mem::PatchVtableSlotVerified(
+            0x141541268ULL,
+            kFnReturnTrue,
+            reinterpret_cast<void*>(kFnReturnFalse),
+            nullptr,
             "ClientRaceLightComponent::componentFrameInterpolationUpdateRequired(revert)");
     }
 
     if (g_fxVtablePatched.exchange(false, std::memory_order_acq_rel)) {
-        const uintptr_t patchedFxFn   = reinterpret_cast<uintptr_t>(&hkFxOnFrameInterpolationUpdate);
-        const uintptr_t expectedNoop  = kFnNoopStub;
-        const uintptr_t patchedTrue   = kFnReturnTrue;
-        const uintptr_t expectedFalse = kFnReturnFalse;
-        ru::mem::PatchBytesVerified(
-            0x14154E9E0,
-            &patchedFxFn,
-            &expectedNoop,
-            sizeof(uintptr_t),
+        const uintptr_t patchedFxFn = reinterpret_cast<uintptr_t>(&hkFxOnFrameInterpolationUpdate);
+        (void)ru::mem::PatchVtableSlotVerified(
+            0x14154E9E0ULL,
+            patchedFxFn,
+            reinterpret_cast<void*>(kFnNoopStub),
+            nullptr,
             "ClientFxComponent::onFrameInterpolationUpdate(revert)");
-        ru::mem::PatchBytesVerified(
-            0x14154E958,
-            &patchedTrue,
-            &expectedFalse,
-            sizeof(uintptr_t),
+        (void)ru::mem::PatchVtableSlotVerified(
+            0x14154E958ULL,
+            kFnReturnTrue,
+            reinterpret_cast<void*>(kFnReturnFalse),
+            nullptr,
             "ClientFxComponent::componentFrameInterpolationUpdateRequired(revert)");
     }
 

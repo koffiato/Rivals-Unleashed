@@ -64,6 +64,14 @@ inline void* MemberFuncToPtr(FuncPtr f) {
 // Atomically patches an 8-byte vtable or IAT slot and optionally records the previous pointer.
 bool PatchVtableSlot(uintptr_t slotAddr, void* newFunc, void** outOrigFunc = nullptr);
 
+// Verifies an 8-byte vtable slot matches expectedFunc (or newFunc) and atomically swaps it.
+bool PatchVtableSlotVerified(
+    uintptr_t slotAddr,
+    uintptr_t expectedFunc,
+    void* newFunc,
+    void** outOrigFunc,
+    const char* label);
+
 // Checks whether a virtual memory range is committed and readable.
 bool IsMemoryReadable(uintptr_t address, size_t size);
 

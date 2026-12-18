@@ -293,6 +293,76 @@ bool PatchVtableSlot(uintptr_t slotAddr, void* newFunc, void** outOrigFunc) {
     return true;
 }
 
+bool PatchVtableSlotVerified(
+    uintptr_t slotAddr,
+    uintptr_t expectedFunc,
+    void* newFunc,
+    void** outOrigFunc,
+    const char* label) {
+    const char* tag = label ? label : "unnamed";
+    if ((slotAddr & 0x7ULL) != 0) {
+        log::Error("PatchVtableSlotVerified [%s]: slot 0x%llX is not 8-byte aligned", tag, static_cast<unsigned long long>(slotAddr));
+        return false;
+    }
+    if (!IsMemoryReadable(slotAddr, sizeof(void*))) {
+        log::Error("PatchVtableSlotVerified [%s]: slot 0x%llX is not readable", tag, static_cast<unsigned long long>(slotAddr));
+        return false;
+    }
+
+    ScopedPatchLock lock;
+    void* const expectedPtr = reinterpret_cast<void*>(expectedFunc);
+    void* const curPtr = *reinterpret_cast<void* const*>(slotAddr);
+    if (curPtr == newFunc) {
+        log::Debug("PatchVtableSlotVerified [%s] at 0x%llX already applied", tag, static_cast<unsigned long long>(slotAddr));
+        return true;
+    }
+    if (curPtr != expectedPtr) {
+        log::Warn(
+            "PatchVtableSlotVerified [%s] mismatch at 0x%llX: expected 0x%llX, found 0x%llX",
+            tag,
+            static_cast<unsigned long long>(slotAddr),
+            static_cast<unsigned long long>(expectedFunc),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(curPtr)));
+        return false;
+    }
+
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(slotAddr), sizeof(void*), PAGE_READWRITE, &oldProtect) &&
+        !VirtualProtect(reinterpret_cast<void*>(slotAddr), sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        log::Error(
+            "PatchVtableSlotVerified [%s]: VirtualProtect failed at 0x%llX (err=%lu)",
+            tag,
+            static_cast<unsigned long long>(slotAddr),
+            GetLastError());
+        return false;
+    }
+
+    void* const prev = InterlockedCompareExchangePointer(
+        reinterpret_cast<void* volatile*>(slotAddr),
+        newFunc,
+        expectedPtr);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(slotAddr), sizeof(void*));
+
+    DWORD dummyProtect = 0;
+    VirtualProtect(reinterpret_cast<void*>(slotAddr), sizeof(void*), oldProtect, &dummyProtect);
+
+    if (prev != expectedPtr && prev != newFunc) {
+        log::Warn(
+            "PatchVtableSlotVerified [%s] CAS mismatch at 0x%llX: expected 0x%llX, found 0x%llX",
+            tag,
+            static_cast<unsigned long long>(slotAddr),
+            static_cast<unsigned long long>(expectedFunc),
+            static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(prev)));
+        return false;
+    }
+
+    if (outOrigFunc && *outOrigFunc == nullptr && prev != newFunc) {
+        *outOrigFunc = prev;
+    }
+    log::Debug("Patched vtable [%s] at 0x%llX", tag, static_cast<unsigned long long>(slotAddr));
+    return true;
+}
+
 bool IsMainExecutableRivalsX64() {
     HMODULE exeMod = GetModuleHandleW(nullptr);
     if (!exeMod) {

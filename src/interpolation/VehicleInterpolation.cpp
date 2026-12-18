@@ -1673,11 +1673,11 @@ void ApplyVehicleInterpolation() {
     //    Cop/AllDrive AI vehicles run through our hooked ClientRaceVehicleComponent::ctor/postPhysics/frameInterp.
     const uintptr_t kExpectedPredWorldTransform = 0x14082A0E0ULL;
     const uintptr_t kPatchedPredWorldTransform  = 0x1402EC1B0ULL;
-    ru::mem::PatchBytesVerified(
-        0x141542188,
-        &kExpectedPredWorldTransform,
-        &kPatchedPredWorldTransform,
-        sizeof(uintptr_t),
+    ru::mem::PatchVtableSlotVerified(
+        0x141542188ULL,
+        kExpectedPredWorldTransform,
+        reinterpret_cast<void*>(kPatchedPredWorldTransform),
+        nullptr,
         "ClientRaceVehicleComponentPrediction::worldTransform");
 
     // 5. Patch ClientRaceVehicleComponentReplication (0x14153FFC0) for non-local AI/MP/Traffic chassis
