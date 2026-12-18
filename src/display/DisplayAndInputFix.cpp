@@ -1004,9 +1004,11 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             break;
         case WM_ACTIVATEAPP:
             if (wParam != FALSE) {
+                NotifyAntiLag2WindowActive(true);
                 g_pendingFullscreenMinimize.store(false, std::memory_order_release);
                 g_initialBootFocusDone.store(true, std::memory_order_release);
             } else {
+                NotifyAntiLag2WindowActive(false);
                 ClearCachedInputOnFocusLoss();
                 const Config cfg = ru::Config::Get();
                 if (cfg.windowMode == WindowMode::Fullscreen &&
@@ -1029,6 +1031,7 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 g_subclassedHwnd    = nullptr;
                 g_origGameWndProc   = nullptr;
                 g_subclassedUnicode = false;
+                NotifyAntiLag2WindowActive(true);
             }
             ReleaseSRWLockExclusive(&g_wndProcLock);
             if (origProc) {
@@ -1063,6 +1066,7 @@ void EnsureGameWindowSubclassed(HWND hwnd) noexcept {
 
     AcquireSRWLockExclusive(&g_wndProcLock);
     if (g_subclassedHwnd == nullptr && IsWindow(hwnd)) {
+        NotifyAntiLag2WindowActive(true);
         const bool isUnicode = (IsWindowUnicode(hwnd) != FALSE);
         const LONG_PTR prev = isUnicode
                                   ? SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&Hooked_GameWndProc))
@@ -1986,6 +1990,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         }
     }
 
+    SyncAntiLag2StateBeforePresent(pSwapChain);
     const bool markedReflexPresent =
         ((Flags & DXGI_PRESENT_TEST) == 0u) && NotifyNvidiaReflexPresentStart();
     HRESULT hr = (*g_presentHook)
@@ -2015,6 +2020,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         }
         SetAntiLag2PresentOccluded(hr == DXGI_STATUS_OCCLUDED || deviceLost);
     }
+    SyncAntiLag2StateAfterPresent(pSwapChain);
     if (markedReflexPresent) {
         NotifyNvidiaReflexPresentEnd();
     }

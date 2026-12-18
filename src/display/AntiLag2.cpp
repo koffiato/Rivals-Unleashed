@@ -10,6 +10,7 @@
 #include "core/SehMemory.h"
 
 #include <windows.h>
+#include <d3d11.h>
 #include <dxgi.h>
 
 #pragma warning(push, 0)
@@ -64,29 +65,42 @@ public:
 
 using PfnAmdDxExtCreate11 = HRESULT(__cdecl*)(void* pDevice, IAmdDxExtInterface** ppAntiLagApi);
 
-constexpr uint64_t kAntiLag2ExtMagic = 0xbf380ebc5ab4d0a6ULL;
-constexpr UINT     kPciVendorAmd      = 0x1002u;
-constexpr char     kAntiLag2ControlStr[] = "delag_next_osd_supported_in_dxxp = 1";
+constexpr uint64_t  kAntiLag2ExtMagic      = 0xbf380ebc5ab4d0a6ULL;
+constexpr UINT      kPciVendorAmd          = 0x1002u;
+constexpr char      kAntiLag2ControlStr[]  = "delag_next_osd_supported_in_dxxp = 1";
+constexpr ULONGLONG kResumeStabilityMs     = 250ULL;
+constexpr uint32_t  kTransitionDrainMs     = 50u;
 
-SRWLOCK g_initLock = SRWLOCK_INIT;
+SRWLOCK g_initLock    = SRWLOCK_INIT;
+SRWLOCK g_apiCallLock = SRWLOCK_INIT;
 std::atomic<bool> g_hookInstalled{false};
 std::atomic<bool> g_initAttempted{false};
 std::atomic<bool> g_available{false};
 std::atomic<IAmdDxExtAntiLagApi*> g_api{nullptr};
 std::atomic<bool> g_presentOccluded{false};
+std::atomic<bool> g_windowActive{true};
 std::atomic<uint32_t> g_swapChainTransitionDepth{0u};
+std::atomic<bool> g_stateTransitionPending{false};
 
-// Main-thread-owned applied driver state (avoid sending non-null APIData_v1 every frame).
-bool g_appliedStateValid = false;
-bool g_appliedEnabled    = false;
-unsigned int g_appliedMaxFps = 0u;
-bool g_loggedUserStateValid = false;
-bool g_loggedUserEnabled    = false;
+// Applied driver state: written exclusively on Dx11Render (outside Present) under g_apiCallLock
+// exclusive, read via atomics by Client::update before issuing pre-input waits.
+std::atomic<bool> g_appliedStateValid{false};
+std::atomic<bool> g_appliedEnabled{false};
+std::atomic<unsigned int> g_appliedMaxFps{0u};
+
+// Dx11Render-owned transition tracking (reset under g_initLock during init/shutdown).
+bool g_controlStrSent           = false;
+bool g_disengagedByFocus        = false;
+ULONGLONG g_foregroundStableSinceTick = 0ULL;
+bool g_loggedUserStateValid     = false;
+bool g_loggedUserEnabled        = false;
 unsigned int g_loggedUserMaxFps = 0u;
 
 ru::NoDestruct<SafetyHookInline> g_clientUpdateHook{};
 static_assert(std::is_trivially_destructible_v<decltype(g_clientUpdateHook)>);
 std::atomic<uint32_t> g_activeCalls{0u};
+std::atomic<uint32_t> g_activeWaitCalls{0u};
+std::atomic<uint32_t> g_activePresentSyncCalls{0u};
 ru::seh::FaultSite g_driverApiFault{"AntiLag2::DriverApi"};
 
 HRESULT CallAmdDxExtCreate11Seh(
@@ -143,84 +157,207 @@ bool IsProcessWindowActiveForeground() noexcept {
     return (fgPid == GetCurrentProcessId());
 }
 
-void StepAntiLag2BeforeInput() noexcept {
-    IAmdDxExtAntiLagApi* api = g_api.load(std::memory_order_acquire);
-    if (!api) {
+void FlushD3d11ContextFromSwapChainSeh(IUnknown* pSwapChainUnk) noexcept {
+    if (!pSwapChainUnk) {
         return;
     }
-
-    // Do not call into amdxx64.dll concurrently with ResizeBuffers / SetFullscreenState.
-    if (g_swapChainTransitionDepth.load(std::memory_order_acquire) != 0u) {
-        return;
-    }
-
-    const Config cfg = Config::Get();
-    const bool userWantsEnabled = cfg.antiLag2;
-    const unsigned int userMaxFps = ResolveAntiLag2MaxFps(cfg);
-    const bool occluded = g_presentOccluded.load(std::memory_order_acquire);
-    const bool foregroundActive = !occluded && IsProcessWindowActiveForeground();
-
-    // Explicitly transition amdxx64.dll to eMode = 2 (disabled) whenever unfocused or occluded
-    // instead of silently dropping UpdateAntiLagStateDx11(nullptr) calls while eMode = 1 stays
-    // armed inside amdxx64.dll's Present hook (prevents Alt-Tab / background 10 FPS desync TDRs).
-    const bool wantEnabled        = userWantsEnabled && foregroundActive;
-    const unsigned int wantMaxFps = wantEnabled ? userMaxFps : 0u;
-
-    if (!g_appliedStateValid || g_appliedEnabled != wantEnabled || g_appliedMaxFps != wantMaxFps) {
-        AntiLag2ApiDataV1 data{};
-        data.uiSize             = sizeof(data);
-        data.uiVersion          = 1u;
-        data.eMode              = wantEnabled ? 1u : 2u;
-        data.sControlStr        = kAntiLag2ControlStr;
-        data.uiControlStrLength = static_cast<unsigned int>(sizeof(kAntiLag2ControlStr) - 1u);
-        data.maxFPS             = wantMaxFps;
-
-        const HRESULT stateHr = CallUpdateAntiLagStateSeh(api, &data);
-        if (SUCCEEDED(stateHr)) {
-            const bool prevAppliedEnabled = g_appliedEnabled;
-            const bool userConfigChanged =
-                !g_loggedUserStateValid ||
-                g_loggedUserEnabled != userWantsEnabled ||
-                g_loggedUserMaxFps != userMaxFps;
-            g_appliedStateValid    = true;
-            g_appliedEnabled       = wantEnabled;
-            g_appliedMaxFps        = wantMaxFps;
-            g_loggedUserStateValid = true;
-            g_loggedUserEnabled    = userWantsEnabled;
-            g_loggedUserMaxFps     = userMaxFps;
-
-            if (userConfigChanged) {
-                if (userWantsEnabled) {
-                    if (userMaxFps == 0u) {
-                        ru::log::Info("AntiLag2: enabled (maxFPS=Unlimited; Frostbite FPS cap bypassed).");
-                    } else {
-                        ru::log::Info("AntiLag2: enabled (maxFPS=%u; using Anti-Lag 2 frame limiter).", userMaxFps);
-                    }
-                } else {
-                    ru::log::Info("AntiLag2: disabled (restored Frostbite frame limiter).");
-                }
-            } else if (prevAppliedEnabled && !wantEnabled) {
-                ru::log::Debug("AntiLag2: disengaged (eMode=2) while window unfocused/occluded.");
-            } else if (!prevAppliedEnabled && wantEnabled) {
-                ru::log::Debug("AntiLag2: resumed (eMode=1, maxFPS=%u) on foreground return.", wantMaxFps);
-            }
-        } else {
-            ru::log::Warn(
-                "AntiLag2: UpdateAntiLagStateDx11(state) failed (hr=0x%08lX); disabling Anti-Lag 2.",
-                static_cast<unsigned long>(stateHr));
-            g_available.store(false, std::memory_order_release);
-            if (IAmdDxExtAntiLagApi* failedApi = g_api.exchange(nullptr, std::memory_order_acq_rel)) {
-                (void)CallReleaseAntiLagSeh(failedApi);
-            }
-            ru::engine::RequestImmediateSettingsSync();
+    __try {
+        IDXGISwapChain* swapChain = nullptr;
+        if (FAILED(pSwapChainUnk->QueryInterface(
+                __uuidof(IDXGISwapChain), reinterpret_cast<void**>(&swapChain))) ||
+            !swapChain) {
             return;
         }
+        ID3D11Device* device = nullptr;
+        const HRESULT devHr = swapChain->GetDevice(
+            __uuidof(ID3D11Device), reinterpret_cast<void**>(&device));
+        swapChain->Release();
+        if (FAILED(devHr) || !device) {
+            return;
+        }
+        ID3D11DeviceContext* ctx = nullptr;
+        device->GetImmediateContext(&ctx);
+        device->Release();
+        if (ctx) {
+            ctx->Flush();
+            ctx->Release();
+        }
+    } __except (ru::seh::RecordFaultFilter(g_driverApiFault, GetExceptionCode())) {
+    }
+}
+
+void SyncAntiLag2StateOnRenderThread(IUnknown* pSwapChain) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> syncGuard(g_activePresentSyncCalls);
+    if (!g_available.load(std::memory_order_acquire) ||
+        g_swapChainTransitionDepth.load(std::memory_order_acquire) != 0u ||
+        !g_api.load(std::memory_order_acquire)) {
+        return;
     }
 
-    // Insert the driver-paced pre-input latency reduction sleep only while actively enabled in foreground.
-    if (wantEnabled) {
-        (void)CallUpdateAntiLagStateSeh(api, nullptr);
+    const Config cfg              = Config::Get();
+    const bool userWantsEnabled   = cfg.antiLag2;
+    const unsigned int userMaxFps = ResolveAntiLag2MaxFps(cfg);
+    const bool occluded           = g_presentOccluded.load(std::memory_order_acquire);
+    const bool windowActive       = g_windowActive.load(std::memory_order_acquire);
+    const bool foregroundActive   = !occluded && windowActive && IsProcessWindowActiveForeground();
+
+    const bool userConfigChanged =
+        !g_loggedUserStateValid ||
+        g_loggedUserEnabled != userWantsEnabled ||
+        g_loggedUserMaxFps != userMaxFps;
+    if (userConfigChanged) {
+        g_disengagedByFocus         = false;
+        g_foregroundStableSinceTick = 0ULL;
     }
+
+    // Disengage immediately (eMode = 2) when unfocused/occluded, and require a short uninterrupted
+    // foreground window before re-engaging so transient overlays (e.g. Win+PrtScn dim flash) do not
+    // thrash amdxx64.dll's PAL fence-watcher thread mid-capture.
+    bool wantEnabled = userWantsEnabled && foregroundActive;
+    if (wantEnabled && g_disengagedByFocus) {
+        const ULONGLONG now = GetTickCount64();
+        if (g_foregroundStableSinceTick == 0ULL) {
+            g_foregroundStableSinceTick = now;
+            wantEnabled = false;
+        } else if (now - g_foregroundStableSinceTick < kResumeStabilityMs) {
+            wantEnabled = false;
+        } else {
+            g_disengagedByFocus         = false;
+            g_foregroundStableSinceTick = 0ULL;
+        }
+    } else if (!foregroundActive) {
+        g_foregroundStableSinceTick = 0ULL;
+    }
+
+    const unsigned int wantMaxFps = wantEnabled ? userMaxFps : 0u;
+
+    const bool appliedValid          = g_appliedStateValid.load(std::memory_order_acquire);
+    const bool appliedEnabled        = g_appliedEnabled.load(std::memory_order_acquire);
+    const unsigned int appliedMaxFps = g_appliedMaxFps.load(std::memory_order_acquire);
+
+    if (appliedValid && appliedEnabled == wantEnabled && appliedMaxFps == wantMaxFps && !userConfigChanged) {
+        g_stateTransitionPending.store(false, std::memory_order_release);
+        return;
+    }
+
+    // Stop Client::update (Thread 1) from starting new UpdateAntiLagStateDx11(nullptr) waits while
+    // Dx11Render transitions driver state on this Present boundary.
+    g_stateTransitionPending.store(true, std::memory_order_release);
+
+    // Non-blocking exclusive lock: if Thread 1 is currently mid-sleep inside UpdateAntiLagStateDx11(nullptr),
+    // never stall Present(); defer to SyncAntiLag2StateAfterPresent or the next Present boundary.
+    if (TryAcquireSRWLockExclusive(&g_apiCallLock) == 0) {
+        return;
+    }
+
+    IAmdDxExtAntiLagApi* api = g_api.load(std::memory_order_acquire);
+    if (!api || !g_available.load(std::memory_order_acquire)) {
+        g_stateTransitionPending.store(false, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_apiCallLock);
+        return;
+    }
+
+    const bool prevAppliedEnabled = g_appliedEnabled.load(std::memory_order_relaxed);
+    if (prevAppliedEnabled && !wantEnabled) {
+        // Kick any queued D3D11 immediate-context commands (including Delag DDI timestamp queries
+        // recorded earlier in the frame) before transitioning amdxx64.dll to eMode = 2.
+        FlushD3d11ContextFromSwapChainSeh(pSwapChain);
+    }
+
+    // Send the OSD capability control string once on first enable; keep sControlStr null on
+    // subsequent mode/cap transitions so amdxx64.dll skips mutating its global std::string and
+    // re-parsing control options.
+    const bool sendControlStr = wantEnabled && !g_controlStrSent;
+    AntiLag2ApiDataV1 data{};
+    data.uiSize             = sizeof(data);
+    data.uiVersion          = 1u;
+    data.eMode              = wantEnabled ? 1u : 2u;
+    data.sControlStr        = sendControlStr ? kAntiLag2ControlStr : nullptr;
+    data.uiControlStrLength = sendControlStr ? static_cast<unsigned int>(sizeof(kAntiLag2ControlStr) - 1u) : 0u;
+    data.maxFPS             = wantMaxFps;
+
+    const HRESULT stateHr = CallUpdateAntiLagStateSeh(api, &data);
+    if (SUCCEEDED(stateHr)) {
+        if (sendControlStr) {
+            g_controlStrSent = true;
+        }
+        if (prevAppliedEnabled && !wantEnabled && userWantsEnabled && !foregroundActive) {
+            g_disengagedByFocus         = true;
+            g_foregroundStableSinceTick = 0ULL;
+        }
+        g_appliedStateValid.store(true, std::memory_order_release);
+        g_appliedEnabled.store(wantEnabled, std::memory_order_release);
+        g_appliedMaxFps.store(wantMaxFps, std::memory_order_release);
+        g_loggedUserStateValid = true;
+        g_loggedUserEnabled    = userWantsEnabled;
+        g_loggedUserMaxFps     = userMaxFps;
+        g_stateTransitionPending.store(false, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_apiCallLock);
+
+        if (userConfigChanged) {
+            if (userWantsEnabled) {
+                if (userMaxFps == 0u) {
+                    ru::log::Info("AntiLag2: enabled (maxFPS=Unlimited; Frostbite FPS cap bypassed).");
+                } else {
+                    ru::log::Info("AntiLag2: enabled (maxFPS=%u; using Anti-Lag 2 frame limiter).", userMaxFps);
+                }
+            } else {
+                ru::log::Info("AntiLag2: disabled (restored Frostbite frame limiter).");
+            }
+        } else if (prevAppliedEnabled && !wantEnabled) {
+            ru::log::Debug("AntiLag2: disengaged (eMode=2) while window unfocused/occluded.");
+        } else if (!prevAppliedEnabled && wantEnabled) {
+            ru::log::Debug("AntiLag2: resumed (eMode=1, maxFPS=%u) on foreground return.", wantMaxFps);
+        }
+    } else {
+        g_available.store(false, std::memory_order_release);
+        g_appliedStateValid.store(false, std::memory_order_release);
+        g_appliedEnabled.store(false, std::memory_order_release);
+        g_appliedMaxFps.store(0u, std::memory_order_release);
+        g_stateTransitionPending.store(false, std::memory_order_release);
+        IAmdDxExtAntiLagApi* failedApi = g_api.exchange(nullptr, std::memory_order_acq_rel);
+        ReleaseSRWLockExclusive(&g_apiCallLock);
+
+        ru::log::Warn(
+            "AntiLag2: UpdateAntiLagStateDx11(state) failed (hr=0x%08lX); disabling Anti-Lag 2.",
+            static_cast<unsigned long>(stateHr));
+        if (failedApi) {
+            (void)CallReleaseAntiLagSeh(failedApi);
+        }
+        ru::engine::RequestImmediateSettingsSync();
+    }
+}
+
+void StepAntiLag2BeforeInput() noexcept {
+    if (!g_api.load(std::memory_order_acquire) ||
+        g_swapChainTransitionDepth.load(std::memory_order_acquire) != 0u ||
+        g_stateTransitionPending.load(std::memory_order_acquire) ||
+        !g_appliedEnabled.load(std::memory_order_acquire) ||
+        g_presentOccluded.load(std::memory_order_acquire) ||
+        !g_windowActive.load(std::memory_order_acquire) ||
+        !Config::Get().antiLag2 ||
+        !IsProcessWindowActiveForeground()) {
+        return;
+    }
+
+    // Non-blocking shared lock paired with Dx11Render's exclusive state-transition lock:
+    // if Dx11Render is applying an eMode/maxFPS change, skip this frame's sleep instead of
+    // blocking or racing UpdateAntiLagStateDx11(&data).
+    if (TryAcquireSRWLockShared(&g_apiCallLock) == 0) {
+        return;
+    }
+    ru::hooks::ScopedActiveCall<uint32_t> waitGuard(g_activeWaitCalls);
+    if (g_available.load(std::memory_order_acquire) &&
+        g_swapChainTransitionDepth.load(std::memory_order_acquire) == 0u &&
+        !g_stateTransitionPending.load(std::memory_order_acquire) &&
+        g_appliedEnabled.load(std::memory_order_acquire) &&
+        !g_presentOccluded.load(std::memory_order_acquire) &&
+        g_windowActive.load(std::memory_order_acquire)) {
+        if (IAmdDxExtAntiLagApi* api = g_api.load(std::memory_order_acquire)) {
+            (void)CallUpdateAntiLagStateSeh(api, nullptr);
+        }
+    }
+    ReleaseSRWLockShared(&g_apiCallLock);
 }
 
 void __fastcall Hooked_ClientUpdate(void* self, void* updateInfo) {
@@ -425,12 +562,16 @@ bool TryInitAntiLag2(IUnknown* pDevice) noexcept {
         return false;
     }
 
-    g_appliedStateValid    = false;
-    g_appliedEnabled       = false;
-    g_appliedMaxFps        = 0u;
-    g_loggedUserStateValid = false;
-    g_loggedUserEnabled    = false;
-    g_loggedUserMaxFps     = 0u;
+    g_appliedStateValid.store(false, std::memory_order_release);
+    g_appliedEnabled.store(false, std::memory_order_release);
+    g_appliedMaxFps.store(0u, std::memory_order_release);
+    g_stateTransitionPending.store(false, std::memory_order_release);
+    g_controlStrSent            = false;
+    g_disengagedByFocus         = false;
+    g_foregroundStableSinceTick = 0ULL;
+    g_loggedUserStateValid      = false;
+    g_loggedUserEnabled         = false;
+    g_loggedUserMaxFps          = 0u;
     g_api.store(api, std::memory_order_release);
     g_available.store(true, std::memory_order_release);
     g_initAttempted.store(true, std::memory_order_release);
@@ -456,8 +597,27 @@ void SetAntiLag2PresentOccluded(bool occluded) noexcept {
     g_presentOccluded.store(occluded, std::memory_order_release);
 }
 
+void NotifyAntiLag2WindowActive(bool active) noexcept {
+    g_windowActive.store(active, std::memory_order_release);
+}
+
+void SyncAntiLag2StateBeforePresent(IUnknown* pSwapChain) noexcept {
+    SyncAntiLag2StateOnRenderThread(pSwapChain);
+}
+
+void SyncAntiLag2StateAfterPresent(IUnknown* pSwapChain) noexcept {
+    if (g_stateTransitionPending.load(std::memory_order_acquire) ||
+        (g_presentOccluded.load(std::memory_order_acquire) &&
+         g_appliedEnabled.load(std::memory_order_acquire))) {
+        SyncAntiLag2StateOnRenderThread(pSwapChain);
+    }
+}
+
 void BeginAntiLag2SwapChainTransition() noexcept {
     g_swapChainTransitionDepth.fetch_add(1u, std::memory_order_acq_rel);
+    // Wait briefly for any in-flight Client::update driver wait to exit before DXGI enters
+    // ResizeBuffers or SetFullscreenState (bounded so a stalled main thread cannot deadlock).
+    (void)ru::hooks::DrainActiveCalls(g_activeWaitCalls, kTransitionDrainMs);
 }
 
 void EndAntiLag2SwapChainTransition() noexcept {
@@ -470,25 +630,34 @@ void EndAntiLag2SwapChainTransition() noexcept {
 void ShutdownAntiLag2(bool inDllMain) noexcept {
     g_available.store(false, std::memory_order_release);
     g_hookInstalled.store(false, std::memory_order_release);
+    g_stateTransitionPending.store(true, std::memory_order_release);
     g_presentOccluded.store(false, std::memory_order_release);
+    g_windowActive.store(true, std::memory_order_release);
     g_swapChainTransitionDepth.store(0u, std::memory_order_release);
 
     if (*g_clientUpdateHook) {
         g_clientUpdateHook->disable();
     }
-    const bool drained = ru::hooks::DrainActiveCalls(g_activeCalls, inDllMain ? 0u : 200u);
-    if (drained && *g_clientUpdateHook) {
+    const uint32_t drainTimeoutMs = inDllMain ? 0u : 200u;
+    const bool drainedClient  = ru::hooks::DrainActiveCalls(g_activeCalls, drainTimeoutMs);
+    const bool drainedPresent = ru::hooks::DrainActiveCalls(g_activePresentSyncCalls, drainTimeoutMs);
+    const bool drained        = drainedClient && drainedPresent;
+    if (drainedClient && *g_clientUpdateHook) {
         g_clientUpdateHook->reset();
     }
 
     AcquireSRWLockExclusive(&g_initLock);
     IAmdDxExtAntiLagApi* api = g_api.exchange(nullptr, std::memory_order_acq_rel);
-    g_appliedStateValid    = false;
-    g_appliedEnabled       = false;
-    g_appliedMaxFps        = 0u;
-    g_loggedUserStateValid = false;
-    g_loggedUserEnabled    = false;
-    g_loggedUserMaxFps     = 0u;
+    g_appliedStateValid.store(false, std::memory_order_release);
+    g_appliedEnabled.store(false, std::memory_order_release);
+    g_appliedMaxFps.store(0u, std::memory_order_release);
+    g_stateTransitionPending.store(false, std::memory_order_release);
+    g_controlStrSent            = false;
+    g_disengagedByFocus         = false;
+    g_foregroundStableSinceTick = 0ULL;
+    g_loggedUserStateValid      = false;
+    g_loggedUserEnabled         = false;
+    g_loggedUserMaxFps          = 0u;
     g_initAttempted.store(false, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_initLock);
 
