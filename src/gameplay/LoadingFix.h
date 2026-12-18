@@ -24,4 +24,8 @@ namespace ru::gameplay {
 void InstallLoadingFixes(bool fastLoading);
 void ShutdownLoadingFixes();
 
+// Returns true during loading screens, StreamingGate waits, UI SubLevel mounts, and
+// boot/FrontEnd/Hideout transitions (when full texture-upload burst throughput should stay uncapped).
+bool IsLoadingBurstWindowActive() noexcept;
+
 } // namespace ru::gameplay

@@ -207,7 +207,8 @@ std::atomic<bool>     g_hooksInstalled{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
 std::atomic<bool>     g_turboGlobalsVerified{false};
 std::atomic<bool>     g_subLevelUpdaterVerified{false};
-std::atomic<bool>     g_shouldUseTurboSlice{false};
+std::atomic<bool>     g_turboDecisionInitialized{false};
+std::atomic<bool>     g_shouldUseTurboSlice{true};
 std::atomic<uint8_t>  g_verifiedPollSiteMask{0};
 
 struct ScopedLoadingHookCall {
@@ -600,6 +601,7 @@ bool RefreshTurboSliceDecision() noexcept {
     bool shouldTurbo = false;
     EvaluateShouldUseTurboSliceSeh(&shouldTurbo);
     g_shouldUseTurboSlice.store(shouldTurbo, std::memory_order_release);
+    g_turboDecisionInitialized.store(true, std::memory_order_release);
     return shouldTurbo;
 }
 
@@ -876,6 +878,14 @@ void InstallLoadingFixes(bool fastLoading) {
         validPollCount,
         static_cast<unsigned long long>(kAddrUiLoadingShow),
         static_cast<unsigned long long>(kAddrUiLoadingHide));
+}
+
+bool IsLoadingBurstWindowActive() noexcept {
+    if (!g_turboGlobalsVerified.load(std::memory_order_acquire) ||
+        !g_turboDecisionInitialized.load(std::memory_order_acquire)) {
+        return true;
+    }
+    return g_shouldUseTurboSlice.load(std::memory_order_acquire);
 }
 
 void ShutdownLoadingFixes() {
