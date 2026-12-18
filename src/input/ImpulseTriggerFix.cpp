@@ -663,6 +663,26 @@ void SyncXInputPadInternalStateSeh(
     }
 }
 
+void ClampXInputPadMotorFloatsSeh(void* xinputPad) noexcept {
+    if (xinputPad == nullptr) {
+        return;
+    }
+    __try {
+        auto* bytes = static_cast<uint8_t*>(xinputPad);
+        float* left  = reinterpret_cast<float*>(bytes + 0x34);
+        float* right = reinterpret_cast<float*>(bytes + 0x38);
+        const float lv = *left;
+        const float rv = *right;
+        if (!std::isfinite(lv) || lv < 0.0f || lv > 1.0f) {
+            *left = Clamp01(fb::SanitizeFinite(lv));
+        }
+        if (!std::isfinite(rv) || rv < 0.0f || rv > 1.0f) {
+            *right = Clamp01(fb::SanitizeFinite(rv));
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
 // ============================================================================
 // Dynamic Windows.Gaming.Input Initialization & Gamepad Cache
 // ============================================================================
@@ -1445,6 +1465,9 @@ void ClearTelemetryForSimulationPauseOnce() noexcept {
 DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     auto callOrigUpdate = [&](void* padSelf) noexcept -> DWORD {
+        // UI-01: XInputPad::updateRumble (0x14034D287/0x14034D299) multiplies [rcx+0x34/+0x38]
+        // by 65535.0f into uint16_t without clamping; clamp to [0, 1] to prevent uint16 wrap.
+        ClampXInputPadMotorFloatsSeh(padSelf);
         return *g_xinputPadUpdateRumbleHook
                    ? g_xinputPadUpdateRumbleHook->call<DWORD>(padSelf)
                    : ERROR_SUCCESS;
