@@ -8,45 +8,49 @@
 
 ## Features
 
-- **Framerate Unlock (30 Hz Physics + Variable Render FPS)**: Keeps simulation locked at 30 Hz so physics, pursuit timers, EMP lock-ons, multiplayer session timing, and AI remain 100% authentic, while unlocking render framerate to match your display or preference.
-- **Frosty Mod Manager Not Required**: Applies all blueprint rewiring, UI, visual, and audio fixes in memory at runtime with no modified game files or custom bundles, while remaining compatible if launched alongside Frosty mods.
-- **Full-Scene Render Interpolation**: Smoothly interpolates player and replicated AI/MP vehicles, wheels, lights/sirens, traffic flares, tire VFX, active aero spoilers/airbrakes, driver skeleton poses (`Ant.ForcePoseUpdate`), per-instance `CinebotCamera` shots (including clean Look Back snaps), 3D AR/HUD elements (including Speed Camera tags, the AllDrive map ring, and 30 Hz HUD bars/meters), weapon reticles, map cursor friction, helicopters, projectiles, loose-part hinge flutter, and procedural world animations.
-- **Framerate-Independent Scene Motion Blur**: Fixes vanilla's high-FPS motion blur collapse (where velocity scaled down as `30 / FPS` and lost 8-bit precision before quantization) to restore authentic 30 FPS motion blur length at any framerate while preserving native radial vignette edge blur, skipping static frames, and using velocity-gated adaptive sampling.
-- **7-Blade Bokeh Depth of Field**: Replaces vanilla's depth of field across gameplay, Garage, Hideout transitions, crashes, cutscenes, and Photo Mode with unified thin-lens optics, car-bounded GPU autofocus, gameplay sub-pixel fast paths, and clean near-and-far 7-blade aperture bokeh without foreground edge bleed.
-- **Unleashed Rendering Upgrades & Pipeline Optimizations**:
-  - **VBAO**: Cosine-Weighted Visibility Bitmask Ambient Occlusion replacing Frostbite HBAO in `HbaoSystem::drawHbao` with G-buffer normals, geometric tangent-plane filtering, LDS bilateral denoising, and Jimenez multi-bounce diffuse albedo.
-  - **Unleashed Shadows & Lighting**: 3072 24-bit sun CSM (350 m reach) with tiered real sun-disc PCSS, 1024 24-bit spot shadows, and faster stock 5x5 tent filtering.
-  - **Unleashed Reflections, Auto-Exposure & Tonemapping**: 1024x1024 dynamic car reflection cubemaps, full-coverage FP32 compute auto-exposure metering with framerate-invariant adaptation and cut resets, plus **AgX** and **GT7** Rec.2020 HDR tonemappers fused into the 3D color-grading LUT.
-  - **Lossless Frame-Time Optimizations**: Fixes `ReadOnlyDepthEnable` (eliminating the full-res post-G-buffer depth copy), adds zero-copy far-cascade CSM caching (C2/C3), amortizes dynamic cubemap rendering to 3 faces/frame with depth-guided parallax reprojection, and optimizes SMAA T2x edge detection and resolve.
-- **Photo Mode & Quick Snapshot**: Bespoke photo suite built with native Frostbite UI. Tap `F2` (rebindable in Controls) or `L3` for a Quick Snapshot; hold to enter Photo Mode featuring:
-  - Optical compass, artificial horizon, spot-focus reticle, and HUD/AR/waypoint hiding.
-  - Orbit and Free-Fly cameras with world collision, camera roll, configurable mouse sensitivity, unculled LOD0 player car rendering, 11 prime focal lengths (`14mm` to `200mm`), aperture control (`f/1.4` to `f/22`), and `Auto`, `Car`, and `Manual` focus modes (setting Manual focus to `500m` disables DoF).
-  - 20 built-in color filters (LUTs) with adjustable strength, exposure (`-3.0` to `+3.0 EV`), tonemapper presets, bloom, vignette, film grain, chromatic aberration, lens flare, color/tint controls, and rolling-shot motion blur.
-  - Simulation pause (with automatic live-session fallback in multiplayer), slow-motion, time of day (live curve evaluation), weather, car wetness, driver visibility, headlights/brakes/hazards/cop sirens, live-detected active aero/airbrake controls (probed directly from each vehicle's `ClientAnimationComponent`, gating `Airbrake Full` to cars with wired airbrakes and hiding the row on non-aero cars), and composition guides (`Rule of Thirds`, `Golden Ratio`, `2.39:1`, `4:5`).
-  - Lossless PNG capture at up to `200%` resolution scale, automatic aspect-ratio cropping to active composition guides (`PhotoModeCropToGuide`), full SMAA T2x convergence, and embedded EXIF camera metadata.
-- **Native Frostbite Settings Menu Integration**: Expands the in-game menus with live apply, two-way `RivalsUnleashed.ini` persistence, and `Reset to Default` honoring shipped defaults:
-  - **PC Settings**: VSync, Limit FPS (including an automatic VRR cap), **Resolution Scale** slider (with native-resolution HUD overlays and fixed AR markers, health bars, and checkpoints), native **Anti-Aliasing** (`FXAA`, `SMAA`, `SMAA T2x`), **Graphics Presets** (including **Unleashed**), **Tonemapper** (`Default`, `AgX`, `GT7`), **Ambient Occlusion** (`HBAO Full`, `VBAO`), **Unleashed Lighting** and **Unleashed Reflections**, and unlocked **Texture**, **Mesh**, **Terrain**, and **Undergrowth** quality options.
-  - **Audio Settings**: Restored **Master Volume** slider and **Speakers** mixing modes (`Stereo`, **`Headphones`**, `5.1 Surround`, `7.1 Surround`).
-  - **Game Settings, Controls & Extras**: In-game controls for Rivals Unleashed's gameplay and input options, updated controller and keyboard binding screens, plus a little something to top it all off in Extras.
-- **Faster Boot & Loading**: Makes startup boot logos and opening intro videos skippable by pressing any key (plus optional instant `SkipIntro` that leaves Career/story cutscenes untouched), unlocks a 20 ms CAS bundle decompression slice during loads (vs. vanilla's 3 ms), boosts texture/mesh streaming queues, removes artificial 300 ms fade holds, and yields synchronous poll loops.
-- **Vanilla Stability & Bug Fixes**:
-  - **Open-World Streaming, Save & Crash Fixes**: Initializes terrain virtual texture cascades and streaming Enlighten GPU atlases, caps terrain patch slots, guards `CasBundleCache`, `TextureStreamingManager`, `MeshStreamingManager`, `GenericEntityRenderer`, Havok TOI/velocity, Scaleform, `EAAudioCore`, and `bfx::RemoveResource` against overflows/crashes, adds atomic CRC32 save protection with `.backup` recovery, and upgrades Scaleform glyph caching for 4K UI.
+- **Framerate Unlock**: Unlocks the 30 FPS limit while keeping the simulation locked at 30 Hz, so physics, pursuit timers, EMP lock-ons, multiplayer session timing, and AI remain 100% authentic.
+- **Frosty-Free**: Applies all fixes at runtime without modifying game files, avoiding Frosty Mod Manager altogether while keeping compatibility with Frosty mods.
+- **Native Single-Player Pause**: Finally, the pause menu actually pauses the game while in Single-Player (automatically disabled in AllDrive).
+- **Input & Controller Improvements**: Fixes stale controls after Alt-Tabbing, makes the stick deadzone adjustable (`0%` to `30%`), and restores Xbox **Impulse Triggers** using the rules from *Need for Speed Unbound*.
+- **Faster Boot & Loading**: Makes the intro skippable by pressing any key (plus an optional `Skip Intro` setting that skips it instantly without a key press). Also unlocks bundle decompression during loads and boosts texture/mesh streaming queues; significantly reducing load times.
+- **Rendering Upgrades & Optimizations**: Improves visual presentation in meaningful ways, such as:
+  - **Anti-Aliasing**: Restores the hidden `SMAA` and `SMAA T2x` options. Also significantly optimizes large portions of both methods.
+  - **Resolution Scaling**: Fixes and exposes resolution scaling. Enjoy supersampling (or upscaling!) without breaking the AR HUD.
+  - **Shadows & Lighting**: A new `Unleashed` option with bespoke PCSS at 1.5x sun shadow resolution and doubles the resolution of spot shadows.
+  - **Reflections, Auto-Exposure & Tonemapping**: Adds a new `Unleashed` reflection tier at twice the resolution, bespoke auto-exposure, plus optional **AgX** and **GT7** tonemappers without extra overhead.
+  - **HBAO Full & VBAO**: Unlocks the hidden `HBAO Full` and adds `VBAO` as an optional AO method. VBAO provides significantly higher visual quality while being almost twice as fast as HBAO Full.
+  - **7-Blade Bokeh Depth of Field**: Replaces vanilla DoF across gameplay, garages, crashes, cutscenes, and Photo Mode with a bespoke DoF shader featuring advanced autofocus and 7-blade aperture bokeh, all without foreground edge bleed.
+  - **Reflex & Anti-Lag 2**: Reduces input latency and provides smarter framerate capping with the help of driver-level frame limiter. Only exposed in PC Settings if the hardware supports it.
+  - **Display Modes**: Native `Borderless` and `Windowed` modes fixing Alt-Tab freezes and related crashes, with proper background frame throttling. Also adds High-DPI awareness for 4K displays and DXGI Flip Model for smoother presentation and lower latency.
+  - **Performance Optimizations**: Reduces cubemap rendering frequency to 3 faces/frame with parallax reprojection. Fixes `ReadOnlyDepthEnable` (eliminating the redundant post-G-buffer depth copy) and adds far-cascade CSM caching (C2/C3).
+- **Photo Mode & Quick Snapshot**: Bespoke photo suite built with native Frostbite UI. Tap `F2`/`L3` for a Quick Snapshot; hold to enter Photo Mode, featuring:
+  - **Optical Compass & Crosshair**: Compass on top with quick focal length, aperture, and focus mode reference. Complemented by a crosshair featuring an artificial horizon and a focus reticle right in the middle.
+  - **Orbit & Free-Fly Cameras**: Two camera modes, both featuring roll, 11 prime focal lengths (`14mm` to `200mm`), aperture control (`f/1.4` to `f/22`), as well as `Auto`, `Car`, and `Manual` focus modes.
+  - **20 Built-In Color Filters**: Read from the game itself at startup, all with adjustable strength.
+  - **Picture Tweaks**: Exposure, bloom, vignette, film grain, chromatic aberration, lens flare, and color/tint controls.
+  - **Simulation Control**: Pause time (only in *Single-Player*), use slow-motion, change time of day, and even play weather particle effects.
+  - **Car Control**: Change car wetness, toggle driver visibility, turn headlights/brakes/hazards/cop sirens on or off, and change the active aero/airbrake states to your heart's content.
+  - **Useful Extras**: Line up your shot with composition guides (`Rule of Thirds`, `Golden Ratio`, `2.39:1`, `4:5`) and capture lossless PNGs at up to `200%` resolution scale with optional cropping to active composition guides.
+- **Vanilla Stability & Bug Fixes**: Fixes most of the bugs you've been annoyed by:
   - **Event Launcher Fix**: Fixes Hot Pursuit and Interceptor events failing to start or immediately aborting.
-  - **Hideout & Driving Camera Fixes**: Fixes vanilla camera sweeps or snapping to world origin while browsing settings, plus landing/bounce and camera shake bugs.
+  - **Hideout & Driving Camera Fixes**: Fixes vanilla camera sweeps snapping to world origin while browsing settings, plus a plethora of landing/bounce and camera shake bugs.
   - **Particle, Physics & Slow-Mo Fixes**: Keeps particle lifetimes, turbulence, and bounds accurate above 30 FPS, and fixes slow-motion suspension bounce, weapon impulse scaling, contact shove decay, and AI wheel spin.
+  - **Save Hardening**: Fixes some rare save corruptions and adds `.backup` save recovery.
   - **Settings UI Polish**: Smooth top-to-bottom entrance cascade animations (fixing vanilla Audio's hidden-row freeze and offscreen scrolled-row flash gradients) and cleaner option descriptions.
-- **Audio Fixes and Improvements**:
-  - **Engine, Spatial & AudioGraph Fixes**: Fixes engine and NOS synth audio above 30 FPS, along with 3D camera audio, tire and surface sounds, roadside/tunnel reflections, and traffic passbys. Also corrects high-FPS audio filter, LFO, and delay timing.
-  - **Headphone Binaural Virtual Surround**: Replaces the game's broken `HrtfEncoder` with a custom binaural DSP engine (inspired by *Unbound*), routing stereo audio (Music, UI/HUD, Cinematics, VO) through cleanly without coloring.
-  - **LFE Sub-Bass Fix**: Fixes vanilla's misrouting of subwoofer effects to the rear-left speaker (`ch5`) instead of the LFE channel (`ch7`), restoring proper subwoofer output in 5.1/7.1 Surround modes.
-- **Display & Input**:
-  - **Display & Presentation**: Native borderless and windowed modes (fixing Alt-Tab freezes, background 10 FPS frame limiting, and related crashes), Per-Monitor V2 High-DPI awareness for 1440p/4K displays, and DXGI Flip Model for smoother presentation and lower latency.
-  - **Reflex & Anti-Lag 2**: Reduces input latency and provides smarter framerate capping with a driver-level limiter when `MaxFps` is set. Only exposed in PC Settings if the hardware supports it.
-  - **Input & Controller Improvements**: Stops brief keyboard and mouse taps from getting dropped, fixes stale Alt-Tab input and controller stick snap glitches, mutes vibration and trigger rumble on keyboard or when unfocused, adds an adjustable `0%` to `30%` stick deadzone, and restores Xbox Impulse Triggers using rules from *Need for Speed Unbound*.
-- **Discord Rich Presence**: Shows your live Redview County activity, faction, current car, and nearby player count on Discord, connecting and reconnecting automatically if Discord starts or restarts mid-game.
-- **Native Single-Player Pause**: Freezes gameplay simulation, event/pursuit/cooldown timers, physics, AI, world audio, and controller rumble when opening the pause menu while in Single-Player (automatically disabled in AllDrive multiplayer and Hideouts).
-- **Built-In Diagnostics**: Non-invasive 4-second frame-stall and crash stack unwinder (`HangWatchdog`) logging to `RivalsUnleashed.log`.
-- **Flexible Deployment**: Builds as `dinput8.dll` (recommended), or `RivalsUnleashed.asi` if you want to use it with other mods.
+  - **Open-World Streaming & Crash Fixes**: Initializes terrain virtual texture cascades and streaming Enlighten GPU atlases, caps terrain patch slots, guards `CasBundleCache`, `TextureStreamingManager`, `MeshStreamingManager`, `GenericEntityRenderer`, Havok TOI/velocity, Scaleform, `EAAudioCore`, and `bfx::RemoveResource` against overflows/crashes, and upgrades Scaleform glyph caching for 4K UI.
+- **Audio Fixes & Improvements**: Drive without your ears bleeding via:
+  - **Engine & Spatial Audio Fixes**: Fixes engine and NOS audio effects, tire and surface sounds, tunnel/guardrail echoes, and traffic pass-bys above 30 FPS. Also corrects high-FPS audio filter and delay timing.
+  - **Headphone Binaural Virtual Surround**: Replaces the game's broken `Headphones` option with a custom binaural DSP engine (inspired by *Unbound*), routing music, voiceovers, UI sounds, and cinematics through cleanly without coloration.
+  - **LFE Sub-Bass Fix**: Fixes vanilla's misrouting of subwoofer effects to the rear-left speaker instead of the LFE channel, restoring proper subwoofer output in 5.1/7.1 Surround modes.
+- **Native Frostbite Settings Menu Integration**: Expands the in-game menus with new options and restores hidden settings:
+  - **PC Settings**: Restores all hidden quality settings, complemented by new `Unleashed` tiers for some, along with QoL additions such as the exposed **Borderless** option.
+  - **Audio Settings**: Restores the **Master Volume** slider and mixing modes (`Stereo`, **`Headphones`**, `5.1 Surround`, `7.1 Surround`).
+  - **Game Settings, Controls & Extras**: In-game controls for Rivals Unleashed's gameplay and input options, updated controller and keyboard binding screens, plus a little something to top it all off in *Extras*.
+- **Discord Rich Presence**: Shows your live Redview County activity, faction, current car, and nearby player count on Discord.
+- **Built-In Diagnostics**: Non-invasive 4-second frame-stall and crash stack unwinder logging to `RivalsUnleashed.log`.
+- **Flexible Deployment**: Builds as `dinput8.dll` (recommended) or `RivalsUnleashed.asi` if you want to use it with other mods.
+
+*For an exhaustive technical list of every change and patch in the mod, see [CHANGES.md](CHANGES.md).*
 
 ## Installation
 
@@ -72,6 +76,8 @@ MaxFps = -1
 ;   true  = VSync On
 ;   false = VSync Off in menus and gameplay
 VSync = true
+
+...
 
 [DisplayAndInput]
 ; Display window mode:
@@ -107,7 +113,6 @@ ResolutionScale = 100
 ...
 
 [Gameplay]
-
 ...
 
 ; Automatically skips the startup boot logo and opening intro video before the
@@ -124,7 +129,7 @@ SinglePlayerPause = true
 
 ## Diagnostics
 
-Runtime logs are written to `RivalsUnleashed.log` next to `NFS14.exe` according to `LogLevel` (`Off`, `Error`, `Warn`, `Info`, or `Debug` under `[Diagnostics]`; default `Info`). Stall and crash stack traces (`HangWatchdog`) are always written on an unexpected stall or crash.
+Runtime logs are written to `RivalsUnleashed.log` next to `NFS14.exe` according to `LogLevel` (`Off`, `Error`, `Warn`, `Info`, or `Debug` under `[Diagnostics]`; default `Info`). Stall and crash stack traces are written on an unexpected stall or crash whenever `HangWatchdog` is enabled.
 
 ## Building from Source
 
@@ -136,7 +141,7 @@ Runtime logs are written to `RivalsUnleashed.log` next to `NFS14.exe` according 
 ### Build Steps
 
 ```powershell
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake -B build -A x64
 cmake --build build --config Release
 ```
 
