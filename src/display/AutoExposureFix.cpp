@@ -567,26 +567,27 @@ bool DispatchLuminanceReductionSeh(
 
             ID3D11ShaderResourceView* nullSrv = nullptr;
             ID3D11UnorderedAccessView* nullUav = nullptr;
+            static constexpr UINT kKeepUavCount = ~0u;
 
             // Pass 1: full-coverage strided reduction -> 256 partial (sum, count) pairs.
             d3dCtx->CSSetShader(g_gpu.csReduce1, nullptr, 0u);
             d3dCtx->CSSetConstantBuffers(0u, 1u, &g_gpu.cbParams);
             d3dCtx->CSSetShaderResources(0u, 1u, &hdrSrv);
-            d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &g_gpu.partialUav, nullptr);
+            d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &g_gpu.partialUav, &kKeepUavCount);
             d3dCtx->Dispatch(kGridDimX, kGridDimY, 1u);
 
             // Unbind Pass 1 UAV before binding partialBuf as Pass 2 SRV.
-            d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &nullUav, nullptr);
+            d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &nullUav, &kKeepUavCount);
             d3dCtx->CSSetShaderResources(0u, 1u, &nullSrv);
 
             // Pass 2: 256 -> 1 final FP32 reduction.
             d3dCtx->CSSetShader(g_gpu.csReduce2, nullptr, 0u);
             d3dCtx->CSSetShaderResources(0u, 1u, &g_gpu.partialSrv);
-            d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &g_gpu.finalUav, nullptr);
+            d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &g_gpu.finalUav, &kKeepUavCount);
             d3dCtx->Dispatch(1u, 1u, 1u);
 
             // Unbind Pass 2 resources before staging copy and state restore.
-            d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &nullUav, nullptr);
+            d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &nullUav, &kKeepUavCount);
             d3dCtx->CSSetShaderResources(0u, 1u, &nullSrv);
 
             d3dCtx->CopyResource(destStagingBuf, g_gpu.finalBuf);
@@ -599,12 +600,13 @@ bool DispatchLuminanceReductionSeh(
     if (stateSaved) {
         ID3D11UnorderedAccessView* nullUav = nullptr;
         ID3D11ShaderResourceView* nullSrv = nullptr;
-        d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &nullUav, nullptr);
+        static constexpr UINT kKeepUavCount = ~0u;
+        d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &nullUav, &kKeepUavCount);
         d3dCtx->CSSetShaderResources(0u, 1u, &nullSrv);
         d3dCtx->CSSetShader(prevCs, nullptr, 0u);
         prevCsCb0.RestoreCS(d3dCtx, 0u, d3dCtx1);
         d3dCtx->CSSetShaderResources(0u, 1u, &prevCsSrv0);
-        d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &prevCsUav0, nullptr);
+        d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &prevCsUav0, &kKeepUavCount);
         d3dCtx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, prevRtvs, prevDsv);
     }
 

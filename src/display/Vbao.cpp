@@ -1186,9 +1186,11 @@ struct ScopedD3D11State {
         // Clear SRVs & UAVs first so no resource-binding hazard can occur while restoring OM/CS targets.
         ID3D11ShaderResourceView*  nullSrvs[4]{};
         ID3D11UnorderedAccessView* nullUavs[kDepthPyramidMips]{};
+        UINT keepCsCounts[kDepthPyramidMips];
+        for (UINT& kc : keepCsCounts) kc = static_cast<UINT>(-1);
         ctx->PSSetShaderResources(0, 4, nullSrvs);
         ctx->CSSetShaderResources(0, 4, nullSrvs);
-        ctx->CSSetUnorderedAccessViews(0, kDepthPyramidMips, nullUavs, nullptr);
+        ctx->CSSetUnorderedAccessViews(0, kDepthPyramidMips, nullUavs, keepCsCounts);
 
         if (hasOmUav) {
             UINT firstUav = D3D11_PS_CS_UAV_REGISTER_COUNT;
@@ -1209,8 +1211,6 @@ struct ScopedD3D11State {
             ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
         }
 
-        UINT keepCsCounts[kDepthPyramidMips];
-        for (UINT& kc : keepCsCounts) kc = static_cast<UINT>(-1);
         ctx->CSSetUnorderedAccessViews(0, kDepthPyramidMips, csUavs, keepCsCounts);
         ctx->CSSetShaderResources(0, 4, csSrvs);
         ctx->CSSetSamplers(0, 1, csSamplers);
@@ -1533,16 +1533,18 @@ void DispatchVbaoComputePasses(
     ID3D11UnorderedAccessView* const nullUavs[kDepthPyramidMips]{};
     ID3D11Buffer*              const nullCb[1]   = {nullptr};
     ID3D11SamplerState*        const nullSamp[1] = {nullptr};
+    UINT keepCounts[kDepthPyramidMips];
+    for (UINT& kc : keepCounts) kc = ~0u;
 
     // Pass 1 (CS): 1-Dispatch 5-Mip Depth Pyramid Prefilter
     d3dCtx->CSSetShader(snap.csPrefilter, nullptr, 0);
     d3dCtx->CSSetConstantBuffers(0, 1, &snap.cbPrefilter);
     d3dCtx->CSSetShaderResources(0, 1, &depthSrv);
-    d3dCtx->CSSetUnorderedAccessViews(0, kDepthPyramidMips, snap.depthPyrUav, nullptr);
+    d3dCtx->CSSetUnorderedAccessViews(0, kDepthPyramidMips, snap.depthPyrUav, keepCounts);
     d3dCtx->Dispatch((w + 15U) / 16U, (h + 15U) / 16U, 1U);
 
     // Pass 2 (CS): Pixel-Aligned Half-Res 4x6 Cosine-Weighted VBAO
-    d3dCtx->CSSetUnorderedAccessViews(0, kDepthPyramidMips, nullUavs, nullptr);
+    d3dCtx->CSSetUnorderedAccessViews(0, kDepthPyramidMips, nullUavs, keepCounts);
     d3dCtx->CSSetShader(snap.csMain, nullptr, 0);
     d3dCtx->CSSetConstantBuffers(0, 1, &snap.cbVbao);
     d3dCtx->CSSetSamplers(0, 1, &snap.pointClamp);
@@ -1553,11 +1555,11 @@ void DispatchVbaoComputePasses(
         gb2Srv ? gb2Srv : snap.blackSrv,
     };
     d3dCtx->CSSetShaderResources(0, 4, mainSrvs);
-    d3dCtx->CSSetUnorderedAccessViews(0, 1, &snap.aoRawUav, nullptr);
+    d3dCtx->CSSetUnorderedAccessViews(0, 1, &snap.aoRawUav, keepCounts);
     d3dCtx->Dispatch((snap.aoWidth + 7U) / 8U, (snap.aoHeight + 7U) / 8U, 1U);
 
     // Pass 3 (CS): Single-Dispatch LDS 5x5 Chained Depth+Normal Bilateral Denoise
-    d3dCtx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+    d3dCtx->CSSetUnorderedAccessViews(0, 1, nullUavs, keepCounts);
     d3dCtx->CSSetShader(snap.csDenoise, nullptr, 0);
     ID3D11ShaderResourceView* denSrvs[4] = {
         snap.aoRawSrv,
@@ -1566,11 +1568,11 @@ void DispatchVbaoComputePasses(
         nullptr,
     };
     d3dCtx->CSSetShaderResources(0, 4, denSrvs);
-    d3dCtx->CSSetUnorderedAccessViews(0, 1, &snap.aoDenUav, nullptr);
+    d3dCtx->CSSetUnorderedAccessViews(0, 1, &snap.aoDenUav, keepCounts);
     d3dCtx->Dispatch((snap.aoWidth + 15U) / 16U, (snap.aoHeight + 15U) / 16U, 1U);
 
     // Cleanly unbind all CS state before single CS -> PS transition
-    d3dCtx->CSSetUnorderedAccessViews(0, 1, nullUavs, nullptr);
+    d3dCtx->CSSetUnorderedAccessViews(0, 1, nullUavs, keepCounts);
     d3dCtx->CSSetShaderResources(0, 4, nullSrvs);
     d3dCtx->CSSetConstantBuffers(0, 1, nullCb);
     d3dCtx->CSSetSamplers(0, 1, nullSamp);
