@@ -108,8 +108,8 @@ ru::NoDestruct<SafetyHookInline> g_openFileHook{};
 ru::NoDestruct<SafetyHookInline> g_getFileSizeHook{};
 ru::NoDestruct<SafetyHookInline> g_subStreamDtorHook{};
 
-void* g_origSubStreamRead = nullptr;
-void* g_origSubStreamSkip = nullptr;
+std::atomic<FnSubStreamRead> g_origSubStreamRead{nullptr};
+std::atomic<FnSubStreamSkip> g_origSubStreamSkip{nullptr};
 
 std::atomic<uint32_t> g_activeCasCalls{0u};
 std::atomic<uint32_t> g_deferredEvictCount{0u};
@@ -429,7 +429,10 @@ int32_t __fastcall hkSubStreamRead(void* subSelf, void* dst, uint64_t count) {
     ReleaseSRWLockShared(&g_casLock);
 
     if (!buf) {
-        return reinterpret_cast<FnSubStreamRead>(g_origSubStreamRead)(subSelf, dst, count);
+        if (const FnSubStreamRead orig = g_origSubStreamRead.load(std::memory_order_acquire)) {
+            return orig(subSelf, dst, count);
+        }
+        return -1;
     }
 
     const int32_t res = ReadOrSkipCasBuffer(buf, segIdx, segOff, static_cast<uint8_t*>(dst), count);
@@ -464,7 +467,9 @@ void __fastcall hkSubStreamSkip(void* subSelf, uint64_t count) {
     ReleaseSRWLockShared(&g_casLock);
 
     if (!buf) {
-        reinterpret_cast<FnSubStreamSkip>(g_origSubStreamSkip)(subSelf, count);
+        if (const FnSubStreamSkip orig = g_origSubStreamSkip.load(std::memory_order_acquire)) {
+            orig(subSelf, count);
+        }
         return;
     }
 
@@ -522,12 +527,19 @@ void InstallCasBundleCacheFix() {
     g_subStreams->reserve(64u);
     g_pendingFrames->reserve(16u);
 
+    // Pre-populate original function pointers before publishing vtable detours so concurrent
+    // streaming threads never observe nullptr in the window between InterlockedExchangePointer and store.
+    void* origRead = reinterpret_cast<void*>(kExpectedSubStreamRead);
+    void* origSkip = reinterpret_cast<void*>(kExpectedSubStreamSkip);
+    g_origSubStreamRead.store(reinterpret_cast<FnSubStreamRead>(origRead), std::memory_order_release);
+    g_origSubStreamSkip.store(reinterpret_cast<FnSubStreamSkip>(origSkip), std::memory_order_release);
+
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeCasCalls, 200);
 
     const bool ok =
-        tx.AddVtablePatch(kAddrSubStreamVtReadSlot, reinterpret_cast<void*>(&hkSubStreamRead), &g_origSubStreamRead, "SubStream::read") &&
-        tx.AddVtablePatch(kAddrSubStreamVtSkipSlot, reinterpret_cast<void*>(&hkSubStreamSkip), &g_origSubStreamSkip, "SubStream::skip") &&
+        tx.AddVtablePatch(kAddrSubStreamVtReadSlot, reinterpret_cast<void*>(&hkSubStreamRead), &origRead, "SubStream::read") &&
+        tx.AddVtablePatch(kAddrSubStreamVtSkipSlot, reinterpret_cast<void*>(&hkSubStreamSkip), &origSkip, "SubStream::skip") &&
         tx.AddInlineVerified(g_subStreamDtorHook, kAddrSubStreamDtor, kAddrSubStreamDtorEnd, kSigDtor19, sizeof(kSigDtor19), reinterpret_cast<void*>(&hkSubStreamDtor), "SubStream::dtor", true) &&
         tx.AddInlineVerified(g_casBufDtorHook, kAddrCasBundleBufDtor, kAddrCasBundleBufDtorEnd, kSigDtor19, sizeof(kSigDtor19), reinterpret_cast<void*>(&hkCasBundleBufferDtor), "CasBundleBuffer::dtor", true) &&
         tx.AddInlineVerified(g_getPrimaryHook, kAddrGetPrimaryBuf, kAddrGetPrimaryBufEnd, kSigGetBundleBuf, sizeof(kSigGetBundleBuf), reinterpret_cast<void*>(&hkGetPrimaryBundleBuffer), "CasBundleCache::getPrimary", true) &&
@@ -537,9 +549,19 @@ void InstallCasBundleCacheFix() {
 
     if (ok) {
         tx.Commit();
+        if (origRead != nullptr) {
+            g_origSubStreamRead.store(reinterpret_cast<FnSubStreamRead>(origRead), std::memory_order_release);
+        }
+        if (origSkip != nullptr) {
+            g_origSubStreamSkip.store(reinterpret_cast<FnSubStreamSkip>(origSkip), std::memory_order_release);
+        }
         log::Info("CasBundleCacheFix: armed (refcounted eviction deferral + isolated per-SubStream CAS cursors).");
     } else {
         tx.Rollback();
+        if (g_activeCasCalls.load(std::memory_order_acquire) == 0u) {
+            g_origSubStreamRead.store(nullptr, std::memory_order_release);
+            g_origSubStreamSkip.store(nullptr, std::memory_order_release);
+        }
         log::Warn("CasBundleCacheFix: verification or hook install failed; rolled back.");
     }
 }
@@ -563,11 +585,11 @@ void ShutdownCasBundleCacheFix() {
     if (*g_subStreamDtorHook) {
         g_subStreamDtorHook->disable();
     }
-    if (g_origSubStreamSkip) {
-        (void)mem::PatchBytes(kAddrSubStreamVtSkipSlot, &g_origSubStreamSkip, sizeof(void*));
+    if (const FnSubStreamSkip origSkip = g_origSubStreamSkip.load(std::memory_order_acquire)) {
+        (void)mem::PatchVtableSlot(kAddrSubStreamVtSkipSlot, reinterpret_cast<void*>(origSkip), nullptr);
     }
-    if (g_origSubStreamRead) {
-        (void)mem::PatchBytes(kAddrSubStreamVtReadSlot, &g_origSubStreamRead, sizeof(void*));
+    if (const FnSubStreamRead origRead = g_origSubStreamRead.load(std::memory_order_acquire)) {
+        (void)mem::PatchVtableSlot(kAddrSubStreamVtReadSlot, reinterpret_cast<void*>(origRead), nullptr);
     }
 
     if (ru::hooks::DrainActiveCalls(g_activeCasCalls, 200)) {
@@ -577,6 +599,8 @@ void ShutdownCasBundleCacheFix() {
         g_getPrimaryHook->reset();
         g_casBufDtorHook->reset();
         g_subStreamDtorHook->reset();
+        g_origSubStreamSkip.store(nullptr, std::memory_order_release);
+        g_origSubStreamRead.store(nullptr, std::memory_order_release);
     } else {
         log::Warn("CasBundleCacheFix: shutdown drain timed out; retaining disabled hooks.");
     }
