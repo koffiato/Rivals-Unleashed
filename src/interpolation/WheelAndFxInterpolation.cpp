@@ -120,9 +120,9 @@ ru::NoDestruct<SafetyHookMid> g_ribbonBuild2NormTimeMidHook{};
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
-std::atomic<uint32_t> g_activeRibbonCalls{0};
-std::atomic<uint32_t> g_activeLightCalls{0};
-std::atomic<uint32_t> g_activeVehicleFxCalls{0};
+ru::hooks::StripedCallCounter g_activeRibbonCalls{};
+ru::hooks::StripedCallCounter g_activeLightCalls{};
+ru::hooks::StripedCallCounter g_activeVehicleFxCalls{};
 std::atomic<bool>     g_turboAccessoryPatched{false};
 std::atomic<bool>     g_wheelContactNopPatched{false};
 std::atomic<bool>     g_raceLightVtablePatched{false};
@@ -156,7 +156,7 @@ void ResetWheelSteerTable() noexcept {
 }
 
 void OnWheelSteerSmoothMid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleFxCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeVehicleFxCalls);
     const uint32_t wheelIdx = static_cast<uint32_t>(ctx.r14 & 0xFFFFFFFFULL);
     if (wheelIdx >= 2u || ctx.rdi == 0ULL || ctx.rbx == 0ULL) {
         return;
@@ -246,7 +246,7 @@ bool TryInstallVerifiedMidHook(
 void __fastcall hkRaceLightOnFrameInterpolationUpdate(
     ClientRaceLightComponentLayout* self,
     const fb::EntityUpdateInfo& /*updateInfo*/) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeLightCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeLightCalls);
     if (self == nullptr || self->m_vehicleComponent == nullptr) {
         return;
     }
@@ -268,7 +268,7 @@ void ApplyWheelNfsPatches() {
         0x14057A430ULL,
         0x14057A4D5ULL,
         [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleFxCalls);
+            ru::hooks::ScopedStripedActiveCall activeGuard(g_activeVehicleFxCalls);
             if (ctx.rbx == 0) {
                 return;
             }
@@ -298,7 +298,7 @@ void ApplyWheelNfsPatches() {
             0x1405790F0ULL,
             0x140579562ULL,
             [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleFxCalls);
+                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeVehicleFxCalls);
                 if (ctx.rcx == 0 || ctx.r8 == 0 || ctx.r9 == 0) {
                     return;
                 }
@@ -346,7 +346,7 @@ void ApplyWheelNfsPatches() {
                 0x1405790F0ULL,
                 0x140579562ULL,
                 [](SafetyHookContext& ctx) {
-                    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleFxCalls);
+                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeVehicleFxCalls);
                     if (ctx.rdi == 0 || ctx.rbx == 0) {
                         return;
                     }
@@ -414,7 +414,7 @@ void ApplyRaceLightPatches() {
         0x14082160DULL,
         0x140821DF7ULL,
         [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeLightCalls);
+            ru::hooks::ScopedStripedActiveCall activeGuard(g_activeLightCalls);
             if (ctx.rbx == 0 || ctx.rbp == 0) {
                 return;
             }
@@ -544,7 +544,7 @@ bool CopyFxBodyTransformAndCheckFarSeh(void* self, void*& outVehicleEntity, bool
 }
 
 void __fastcall hkFxOnFrameInterpolationUpdate(void* self, const fb::EntityUpdateInfo& /*info*/) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleFxCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeVehicleFxCalls);
     void* vehicleEntity     = nullptr;
     bool tooFar             = true;
     bool canUpdateProxies   = false;
@@ -612,7 +612,7 @@ void ApplyFxComponentPatches() {
         0x140872B20ULL,
         0x140873429ULL,
         [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleFxCalls);
+            ru::hooks::ScopedStripedActiveCall activeGuard(g_activeVehicleFxCalls);
             if (ctx.r15 == 0 || ctx.rbp == 0) {
                 return;
             }
@@ -631,7 +631,7 @@ void ApplyFxComponentPatches() {
         0x140872B20ULL,
         0x140873429ULL,
         [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleFxCalls);
+            ru::hooks::ScopedStripedActiveCall activeGuard(g_activeVehicleFxCalls);
             if (ctx.r15 == 0) {
                 return;
             }
@@ -754,7 +754,7 @@ bool IsRibbonBuilderTemplateSeh(uintptr_t rbxAddr) noexcept {
 }
 
 uint32_t __fastcall hkSpawnRibbonRateDist(void* emitterPtr, const void* moveDirPtr, void* statePtr) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeRibbonCalls);
 
     auto* emitterBytes = static_cast<uint8_t*>(emitterPtr);
     const auto* moveDirBytes = static_cast<const uint8_t*>(moveDirPtr);
@@ -833,7 +833,7 @@ uint32_t __fastcall hkSpawnRibbonRateDist(void* emitterPtr, const void* moveDirP
 }
 
 void ClampBuilderRibbonNormTime(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeRibbonCalls);
     if (IsRibbonBuilderTemplateSeh(ctx.rbx)) {
         const float v = ctx.xmm0.f32[0];
         ctx.xmm0.f32[0] = std::isfinite(v) ? fb::clamp(v, 0.0f, 1.0f) : 1.0f;
@@ -883,7 +883,7 @@ void ApplyEmitterRibbonPatches() {
         kSigRibbonSimulateNormTime,
         sizeof(kSigRibbonSimulateNormTime),
         [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
+            ru::hooks::ScopedStripedActiveCall activeGuard(g_activeRibbonCalls);
             for (int i = 0; i < 4; ++i) {
                 const float v = ctx.xmm0.f32[i];
                 ctx.xmm0.f32[i] = std::isfinite(v) ? fb::clamp(v, 0.0f, 1.0f) : 1.0f;
@@ -925,7 +925,7 @@ void ApplyEmitterRibbonPatches() {
         kSigRibbonSimulateUpdateAge,
         sizeof(kSigRibbonSimulateUpdateAge),
         [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
+            ru::hooks::ScopedStripedActiveCall activeGuard(g_activeRibbonCalls);
             const float actualLifetime = ctx.xmm6.f32[0];
             float scaledDt = 0.0f;
             float timeScale = 1.0f;
@@ -1167,7 +1167,7 @@ void ExtrapolateRigidCamMatrix(uintptr_t matAddr, float factor) noexcept {
 }
 
 void OnMotionStretchDispatchMid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeRibbonCalls);
     if (ctx.rcx == 0ULL || ctx.r15 == 0ULL || ctx.rdi == 0ULL) {
         return;
     }
@@ -1210,7 +1210,7 @@ bool TryReadEmitterParamsDt(uintptr_t rbpAddr, size_t paramsRbpOff, float& outDt
 }
 
 void OnEmitterLifetimeFrameCountMid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeRibbonCalls);
     uint32_t lifetimeFrames = 0u;
     uintptr_t maxFrames     = 0u;
     if (!ru::seh::SafeReadU32(ctx.rdi + 0x48ULL, lifetimeFrames) ||
@@ -1234,7 +1234,7 @@ void OnEmitterLifetimeFrameCountMid(SafetyHookContext& ctx) {
 
 template <size_t ParamsRbpOff>
 void OnEmitterBboxEmaMid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeRibbonCalls);
     float dt = 0.0f;
     if (!TryReadEmitterParamsDt(ctx.rbp, ParamsRbpOff, dt)) {
         return;
@@ -1246,7 +1246,7 @@ void OnEmitterBboxEmaMid(SafetyHookContext& ctx) {
 
 template <size_t ParamsRbpOff, size_t EvalRbpOff, bool UseXmm9Eval, size_t IntRbpOff, size_t QDtRbpOff, size_t InstVelRbpOff, uintptr_t ResumeAddr>
 void OnTurbulanceWhiteNoiseMid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRibbonCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeRibbonCalls);
     float dt = 0.0f;
     if (!TryReadEmitterParamsDt(ctx.rbp, ParamsRbpOff, dt)) {
         return;
@@ -1492,7 +1492,7 @@ static_assert(std::is_trivially_destructible_v<decltype(g_contactTrailMgrStates)
 std::atomic<FnContactTrailDtor>          g_origContactTrailDtor{nullptr};
 std::atomic<FnContactTrailOnDeinit>      g_origContactTrailOnDeinit{nullptr};
 std::atomic<FnContactTrailUpdaterUpdate> g_origContactTrailUpdaterUpdate{nullptr};
-std::atomic<uint32_t>                    g_activeContactTrailCalls{0};
+ru::hooks::StripedCallCounter            g_activeContactTrailCalls{};
 std::atomic<bool>                        g_contactTrailHooksInstalled{false};
 
 bool TryGetContactTrailSlot(void* mgr, int32_t handle, ContactTrailNativeSlot*& outSlot, size_t& outIdx) noexcept {
@@ -1626,7 +1626,7 @@ void __fastcall Hook_ContactTrailManager_AddTrailPoint(
     int32_t handle,
     const ContactTrailPoint* pt,
     uint8_t isLocalPlayer) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeContactTrailCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeContactTrailCalls);
     if (!*g_contactTrailAddPointHook) {
         return;
     }
@@ -1785,7 +1785,7 @@ void UpdateContactTrailManagerHeads(void* mgr, float interpFactor, float dt) noe
 }
 
 void __fastcall Hook_ContactTrailUpdater_Update(void* self, const fb::UpdateInfo* info) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeContactTrailCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeContactTrailCalls);
     if (const auto orig = g_origContactTrailUpdaterUpdate.load(std::memory_order_acquire)) {
         orig(self, info);
     }
@@ -1823,7 +1823,7 @@ void __fastcall Hook_ContactTrailUpdater_Update(void* self, const fb::UpdateInfo
 }
 
 void __fastcall Hook_ContactTrailManager_OnDeinit(void* self, const void* info) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeContactTrailCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeContactTrailCalls);
     g_contactTrailMgrStates->Erase(self);
     if (const auto orig = g_origContactTrailOnDeinit.load(std::memory_order_acquire)) {
         orig(self, info);
@@ -1831,7 +1831,7 @@ void __fastcall Hook_ContactTrailManager_OnDeinit(void* self, const void* info) 
 }
 
 void* __fastcall Hook_ContactTrailManager_Dtor(void* self, uintptr_t flags) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeContactTrailCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeContactTrailCalls);
     g_contactTrailMgrStates->Erase(self);
     const auto orig = g_origContactTrailDtor.load(std::memory_order_acquire);
     return orig ? orig(self, flags) : nullptr;

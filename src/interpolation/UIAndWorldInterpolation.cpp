@@ -147,12 +147,12 @@ struct alignas(16) ScreenEffectInterpState {
 ru::NoDestruct<ru::SideTable<ScreenEffectEntityNative, ScreenEffectInterpState>> s_screenEffectStates{};
 static_assert(std::is_trivially_destructible_v<decltype(s_screenEffectStates)>);
 
-std::atomic<uint32_t>            g_activeUiWorldCalls{0};
+ru::hooks::StripedCallCounter    g_activeUiWorldCalls{};
 
 class ScreenEffectUpdaterProxy : public fb::SimpleUpdater<ScreenEffectEntityNative> {
 public:
     void* dtorHook(uintptr_t flags) {
-        ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+        ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
         using NativeDtorFn = void*(__fastcall*)(ScreenEffectUpdaterProxy*, uintptr_t);
         auto nativeDtor = reinterpret_cast<NativeDtorFn>(0x1407618E0ULL);
         fb::g_updateManagers[m_realm].manager[fb::UpdatePass_PostSim].removeUpdater(this);
@@ -160,7 +160,7 @@ public:
     }
 
     void postQueryUpdateHook(const fb::UpdateInfo& info, void* ctx) {
-        ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+        ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
         fb::SimpleUpdater<ScreenEffectEntityNative>::postQueryUpdate(info, ctx);
     }
 
@@ -195,7 +195,7 @@ ScreenEffectEntityNative* __fastcall Hook_ScreenEffect_Ctor(
     ScreenEffectEntityNative* self,
     CreationInfo* info,
     const UIScreenEffectEntityData& data) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
     ScreenEffectEntityNative* ret = *s_screenEffectCtorHook
         ? s_screenEffectCtorHook->call<
               ScreenEffectEntityNative*,
@@ -214,7 +214,7 @@ ScreenEffectEntityNative* __fastcall Hook_ScreenEffect_Ctor(
 }
 
 void __fastcall Hook_ScreenEffect_OnInit(ScreenEffectEntityNative* self, const EntityInitInfo& info) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
     const bool isFirstInit = (*g_screenEffectUpdater == nullptr);
     if (*s_screenEffectOnInitHook) {
         s_screenEffectOnInitHook->call<void, ScreenEffectEntityNative*, const EntityInitInfo&>(self, info);
@@ -225,7 +225,7 @@ void __fastcall Hook_ScreenEffect_OnInit(ScreenEffectEntityNative* self, const E
 }
 
 void __fastcall Hook_ScreenEffect_OnDeinit(ScreenEffectEntityNative* self, const EntityDeinitInfo& info) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
     if (auto st = s_screenEffectStates->FindShared(self)) {
         st->simInitialized = false;
         st->rotInitialized = false;
@@ -236,7 +236,7 @@ void __fastcall Hook_ScreenEffect_OnDeinit(ScreenEffectEntityNative* self, const
 }
 
 void* __fastcall Hook_ScreenEffect_Dtor(ScreenEffectEntityNative* self, uintptr_t flags) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
     s_screenEffectStates->Erase(self);
     const ScreenEffectDtorFn orig = o_screenEffectDtor.load(std::memory_order_acquire);
     return orig ? orig(self, flags) : nullptr;
@@ -458,7 +458,7 @@ void UnregisterTransformMulFromUpdater(TransformMultiplierNative* self, Transfor
 }
 
 void __fastcall Hook_TransformMul_OnCreate(TransformMultiplierNative* self, const EntityCreationInfoStub& info) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
     if (*s_transformMulOnCreateHook) {
         s_transformMulOnCreateHook->call<void, TransformMultiplierNative*, const EntityCreationInfoStub&>(self, info);
     }
@@ -493,7 +493,7 @@ void __fastcall Hook_TransformMul_OnCreate(TransformMultiplierNative* self, cons
 }
 
 void __fastcall Hook_TransformMul_OnInit(TransformMultiplierNative* self, const EntityInitInfo& info) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
     if (*s_transformMulOnInitHook) {
         s_transformMulOnInitHook->call<void, TransformMultiplierNative*, const EntityInitInfo&>(self, info);
     }
@@ -529,7 +529,7 @@ void __fastcall Hook_TransformMul_OnInit(TransformMultiplierNative* self, const 
 }
 
 void __fastcall Hook_TransformMul_OnDeinit(TransformMultiplierNative* self, const EntityDeinitInfo& info) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
     if (auto st = s_transformMulStates->FindShared(self)) {
         UnregisterTransformMulFromUpdater(self, *st);
     }
@@ -539,7 +539,7 @@ void __fastcall Hook_TransformMul_OnDeinit(TransformMultiplierNative* self, cons
 }
 
 void* __fastcall Hook_TransformMul_Dtor(TransformMultiplierNative* self, uintptr_t flags) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
     auto st = s_transformMulStates->FindShared(self);
     if (st) {
         UnregisterTransformMulFromUpdater(self, *st);
@@ -550,7 +550,7 @@ void* __fastcall Hook_TransformMul_Dtor(TransformMultiplierNative* self, uintptr
 }
 
 void __fastcall Hook_TransformMul_WriteOut(TransformMultiplierNative* self) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
     auto st = s_transformMulStates->FindShared(self);
     if (!st || !st->optedIn) {
         // Fast path for the 99.9% of TransformMultiplierEntity instances that do not interpolate.
@@ -580,7 +580,7 @@ void __fastcall Hook_TransformMul_WriteOut(TransformMultiplierNative* self) {
 }
 
 void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
     auto st = s_transformMulStates->FindShared(this);
     if (!st ||
         !st->optedIn ||
@@ -719,7 +719,7 @@ void UnregisterEmpTargetFromUpdater(EmpTargetEntityNative* self, EmpTargetInterp
 }
 
 void __fastcall Hook_EmpTarget_OnDeinit(EmpTargetEntityNative* self, const EntityDeinitInfo& info) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
     if (auto st = s_empTargetStates->FindShared(self)) {
         UnregisterEmpTargetFromUpdater(self, *st);
     }
@@ -729,7 +729,7 @@ void __fastcall Hook_EmpTarget_OnDeinit(EmpTargetEntityNative* self, const Entit
 }
 
 void* __fastcall Hook_EmpTarget_Dtor(EmpTargetEntityNative* self, uintptr_t flags) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
     if (auto st = s_empTargetStates->FindShared(self)) {
         UnregisterEmpTargetFromUpdater(self, *st);
     }
@@ -739,7 +739,7 @@ void* __fastcall Hook_EmpTarget_Dtor(EmpTargetEntityNative* self, uintptr_t flag
 }
 
 void __fastcall Hook_TargetSlot_Update(void* slot, const fb::UpdateInfo& info) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
 
     const uintptr_t slotAddr = reinterpret_cast<uintptr_t>(slot);
     uintptr_t beforeTargetVeh = 0ULL;
@@ -858,7 +858,7 @@ void __fastcall Hook_TargetSlot_Update(void* slot, const fb::UpdateInfo& info) {
 }
 
 void EmpTargetEntityNative::update(const fb::UpdateInfo& info) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
     if (info.updatePass != fb::UpdatePass_PostFrame || ru::engine::IsSimulationPaused()) {
         return;
     }
@@ -1269,7 +1269,7 @@ bool SafeWriteF32(uintptr_t addr, float val) noexcept {
 }
 
 void OnRigidMeshProcAnimPhaseScale(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
     float simDeltaTime = 0.0f;
     if (!ReadBuilderSimDeltaTime(ctx.r12, simDeltaTime)) {
         return;
@@ -1284,7 +1284,7 @@ void __fastcall DetourProcAnimWindHelper(
     const void* pos,
     float* phasePtr,
     float* outParams) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
 
     float oldPhase = 0.0f;
     float simDt = 0.0f;
@@ -1413,7 +1413,7 @@ void ApplyUIAndWorldInterpolation() {
         0x14068AACAULL,
         0x14068BDD9ULL,
         [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+            ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
             float simDeltaTime = 0.0f;
             if (!ReadBuilderSimDeltaTime(ctx.r13, simDeltaTime)) {
                 return;
@@ -1431,7 +1431,7 @@ void ApplyUIAndWorldInterpolation() {
         0x14068AACAULL,
         0x14068BDD9ULL,
         [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+            ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
             float simDeltaTime = 0.0f;
             if (!ReadBuilderSimDeltaTime(ctx.r13, simDeltaTime)) {
                 return;
@@ -1449,7 +1449,7 @@ void ApplyUIAndWorldInterpolation() {
         0x140299BA0ULL,
         0x14029BA11ULL,
         [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+            ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
             float simDeltaTime = 0.0f;
             if (!ReadStaticProxySimDeltaTime(ctx, simDeltaTime)) {
                 return;
@@ -1467,7 +1467,7 @@ void ApplyUIAndWorldInterpolation() {
         0x140299BA0ULL,
         0x14029BA11ULL,
         [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+            ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
             float simDeltaTime = 0.0f;
             if (!ReadStaticProxySimDeltaTime(ctx, simDeltaTime)) {
                 return;
@@ -1546,7 +1546,7 @@ void ApplyUIAndWorldInterpolation() {
             0x1409AA8E0ULL,
             0x1409AAC9EULL,
             [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
                 if (!ctx.rsi || !ctx.rbx) {
                     return;
                 }
@@ -1573,7 +1573,7 @@ void ApplyUIAndWorldInterpolation() {
             0x1409AA8E0ULL,
             0x1409AAC9EULL,
             [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
                 if (!ctx.rsi) {
                     return;
                 }
@@ -1603,7 +1603,7 @@ void ApplyUIAndWorldInterpolation() {
             0x1409AA8E0ULL,
             0x1409AAC9EULL,
             [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
                 constexpr float kDt30 = 1.0f / 30.0f;
                 const float rawDt = ctx.xmm10.f32[0];
                 const float dT = (std::isfinite(rawDt) && rawDt > 0.0f) ? fb::clamp(rawDt, 0.0f, 0.333f) : 0.0f;
@@ -1621,7 +1621,7 @@ void ApplyUIAndWorldInterpolation() {
             0x1409B4AF0ULL,
             0x1409B4EEEULL,
             [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
                 float zoomVel = 0.0f;
                 if (!ru::seh::IsPlausibleUserPtr(ctx.rcx) ||
                     !ru::seh::SafeReadF32(ctx.rcx + 0x4F4ULL, zoomVel) ||
@@ -1647,7 +1647,7 @@ void ApplyUIAndWorldInterpolation() {
             0x1409B4AF0ULL,
             0x1409B4EEEULL,
             [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
                 uintptr_t screenPtr = 0;
                 float rawDt = 0.0f;
                 if (!ru::seh::IsPlausibleUserPtr(ctx.rcx) ||
@@ -1700,7 +1700,7 @@ void ApplyUIAndWorldInterpolation() {
                 0x14098FFF0ULL,
                 0x14099033DULL,
                 [](SafetyHookContext& ctx) {
-                    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
                     if (!ru::seh::IsPlausibleUserPtr(ctx.r15) || !ru::seh::IsPlausibleUserPtr(ctx.rdx)) {
                         return;
                     }
@@ -1750,7 +1750,7 @@ void ApplyUIAndWorldInterpolation() {
             0x140911810ULL,
             0x1409118FBULL,
             [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
                 if (!ru::seh::IsPlausibleUserPtr(ctx.rax)) {
                     return;
                 }
@@ -1766,7 +1766,7 @@ void ApplyUIAndWorldInterpolation() {
             0x140912AF0ULL,
             0x140912BF3ULL,
             [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
                 if (!ru::seh::IsPlausibleUserPtr(ctx.rax)) {
                     return;
                 }
@@ -1782,7 +1782,7 @@ void ApplyUIAndWorldInterpolation() {
             0x140913220ULL,
             0x1409132FDULL,
             [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
                 if (!ru::seh::IsPlausibleUserPtr(ctx.rax)) {
                     return;
                 }
@@ -1798,7 +1798,7 @@ void ApplyUIAndWorldInterpolation() {
             0x140909E30ULL,
             0x14090A0A0ULL,
             [](SafetyHookContext& ctx) {
-                ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
                 float rawVal = 0.0f;
                 if (!ru::seh::IsPlausibleUserPtr(ctx.rax) || !ru::seh::SafeReadF32(ctx.rax, rawVal)) {
                     return;
@@ -1878,7 +1878,7 @@ void ApplyUIAndWorldInterpolation() {
             g_screenEffectVtablePatched.store(true, std::memory_order_release);
         } else {
             seTx.Rollback();
-            if (g_activeUiWorldCalls.load(std::memory_order_acquire) == 0u) {
+            if (g_activeUiWorldCalls.IsZero()) {
                 o_screenEffectOnDeinit.store(nullptr, std::memory_order_release);
                 o_screenEffectDtor.store(nullptr, std::memory_order_release);
             }
@@ -1940,7 +1940,7 @@ void ApplyUIAndWorldInterpolation() {
             g_transformMulVtablePatched.store(true, std::memory_order_release);
         } else {
             tmTx.Rollback();
-            if (g_activeUiWorldCalls.load(std::memory_order_acquire) == 0u) {
+            if (g_activeUiWorldCalls.IsZero()) {
                 o_transformMulOnDeinit.store(nullptr, std::memory_order_release);
                 o_transformMulDtor.store(nullptr, std::memory_order_release);
             }
@@ -2010,7 +2010,7 @@ void ApplyUIAndWorldInterpolation() {
                 g_empTargetVtablePatched.store(true, std::memory_order_release);
             } else {
                 empTx.Rollback();
-                if (g_activeUiWorldCalls.load(std::memory_order_acquire) == 0u) {
+                if (g_activeUiWorldCalls.IsZero()) {
                     o_empTargetOnDeinit.store(nullptr, std::memory_order_release);
                     o_empTargetDtor.store(nullptr, std::memory_order_release);
                 }
@@ -2052,7 +2052,7 @@ void ApplyUIAndWorldInterpolation() {
                 0x14026B6E3ULL,
                 0x14026B814ULL,
                 [](SafetyHookContext& ctx) {
-                    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
                     constexpr float kRaisedBreakableLaunchSpeedMps = 110.0f; // ~246 mph
                     if (std::isfinite(ctx.xmm8.f32[0]) && ctx.xmm8.f32[0] < kRaisedBreakableLaunchSpeedMps) {
                         ctx.xmm8.f32[0] = kRaisedBreakableLaunchSpeedMps;
@@ -2079,7 +2079,7 @@ void ApplyUIAndWorldInterpolation() {
                 0x1401D0240ULL,
                 0x1401D07EFULL,
                 [](SafetyHookContext& ctx) {
-                    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
                     const float rawBudget = ctx.xmm1.f32[0];
                     uint32_t raised = 8u;
                     if (std::isfinite(rawBudget) && rawBudget > 8.0f) {
@@ -2129,7 +2129,7 @@ void ApplyUIAndWorldInterpolation() {
                 0x1401D1FD0ULL,
                 0x1401D207EULL,
                 [](SafetyHookContext& ctx) {
-                    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
                     if (!ru::seh::IsPlausibleUserPtr(ctx.rbx)) {
                         return;
                     }
@@ -2202,7 +2202,7 @@ void ApplyUIAndWorldInterpolation() {
                 kAddrClientUpdateBegin,
                 kAddrClientUpdateEnd,
                 [](SafetyHookContext& ctx) {
-                    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
                     uintptr_t menuRoot = 0ULL;
                     uintptr_t menuVft  = 0ULL;
                     if (ru::seh::SafeReadPtr(kGlobalMenuRootPtr, menuRoot) &&

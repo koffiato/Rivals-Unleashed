@@ -477,27 +477,34 @@ void __fastcall hkOnFrameInterpolationUpdate(
     bool isRep = false;
     bool seededNow = false;
     uint32_t rawBodyTagW = 0;
-    (void)g_vehicleExtra->WithFoundMut(self, [&](VehicleExtraState& extra) {
-        hasValid = extra.hasValidHistory.load(std::memory_order_acquire);
-        isRep = extra.isReplicated;
+    (void)g_vehicleExtra->WithFoundConst(self, [&](const VehicleExtraState& extra) {
+        hasValid    = extra.hasValidHistory.load(std::memory_order_acquire);
+        isRep       = extra.isReplicated;
         rawBodyTagW = extra.rawBodyTagW;
-        if (hasValid && extra.isReplicated && std::isfinite(updateInfo.interpolationFactor)) {
-            const float clampedT = fb::clamp(updateInfo.interpolationFactor, 0.0f, 1.0f);
-            if (extra.lastInterpFactor >= 0.0f &&
-                clampedT < extra.lastInterpFactor - 0.05f &&
-                !extra.postPhysicsSeenSinceWrap) {
-                // Replicated vehicle skipped postPhysicsSync across a 30 Hz sim boundary (Havok asleep/parked).
-                // Snap prev = current so stationary replicated vehicles do not oscillate across their last tick.
-                self->m_vehicleTransformHistory.m_prevPosition           = self->m_vehicleTransformHistory.m_currentPosition;
-                self->m_vehicleTransformHistory.m_prevOrientation        = self->m_vehicleTransformHistory.m_currentOrientation;
-                self->m_vehicleBodyTransformHistory.m_prevPosition       = self->m_vehicleBodyTransformHistory.m_currentPosition;
-                self->m_vehicleBodyTransformHistory.m_prevOrientation    = self->m_vehicleBodyTransformHistory.m_currentOrientation;
-                self->m_prevRpm                                          = self->m_currentRpm;
-            }
-            extra.lastInterpFactor = clampedT;
-            extra.postPhysicsSeenSinceWrap = false;
-        }
     });
+    if (hasValid && isRep && std::isfinite(updateInfo.interpolationFactor)) {
+        (void)g_vehicleExtra->WithFoundMut(self, [&](VehicleExtraState& extra) {
+            hasValid    = extra.hasValidHistory.load(std::memory_order_acquire);
+            isRep       = extra.isReplicated;
+            rawBodyTagW = extra.rawBodyTagW;
+            if (hasValid && extra.isReplicated) {
+                const float clampedT = fb::clamp(updateInfo.interpolationFactor, 0.0f, 1.0f);
+                if (extra.lastInterpFactor >= 0.0f &&
+                    clampedT < extra.lastInterpFactor - 0.05f &&
+                    !extra.postPhysicsSeenSinceWrap) {
+                    // Replicated vehicle skipped postPhysicsSync across a 30 Hz sim boundary (Havok asleep/parked).
+                    // Snap prev = current so stationary replicated vehicles do not oscillate across their last tick.
+                    self->m_vehicleTransformHistory.m_prevPosition           = self->m_vehicleTransformHistory.m_currentPosition;
+                    self->m_vehicleTransformHistory.m_prevOrientation        = self->m_vehicleTransformHistory.m_currentOrientation;
+                    self->m_vehicleBodyTransformHistory.m_prevPosition       = self->m_vehicleBodyTransformHistory.m_currentPosition;
+                    self->m_vehicleBodyTransformHistory.m_prevOrientation    = self->m_vehicleBodyTransformHistory.m_currentOrientation;
+                    self->m_prevRpm                                          = self->m_currentRpm;
+                }
+                extra.lastInterpFactor = clampedT;
+                extra.postPhysicsSeenSinceWrap = false;
+            }
+        });
+    }
 
     // If a newly spawned vehicle hits a 0-tick render frame before its first postPhysicsSync,
     // seed history directly from IRaceVehicle so HUD/UI readers of m_interpolatedTransform (+0x13F0)
