@@ -359,6 +359,7 @@ std::atomic<uint32_t> g_mouseButtonsPressed{0};
 std::atomic<bool>      g_initialBootFocusDone{false};
 std::atomic<bool>      g_pendingInitialBootFocus{false};
 std::atomic<bool>      g_pendingFullscreenMinimize{false};
+std::atomic<bool>      g_pendingFullscreenTaskbarStyle{false};
 std::atomic<uint32_t>  g_initialBootFocusAttempts{0};
 std::atomic<ULONGLONG> g_initialBootFocusStartTick{0};
 std::atomic<ULONGLONG> g_nextInitialBootFocusTick{0};
@@ -829,6 +830,86 @@ void EnsureRawMouseRegisteredOnOwnerThread(HWND hwnd) noexcept {
     }
 }
 
+bool IsGameWindowForeground(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
+        return false;
+    }
+    const HWND fg = GetForegroundWindow();
+    if (!fg) {
+        return false;
+    }
+    if (fg == hwnd) {
+        return true;
+    }
+    DWORD fgPid = 0u;
+    GetWindowThreadProcessId(fg, &fgPid);
+    return (fgPid == GetCurrentProcessId());
+}
+
+void ClearPendingAsyncWindowPos() noexcept;
+
+bool ComputeFullscreenTaskbarStyles(
+    LONG_PTR curStyle,
+    LONG_PTR curExStyle,
+    bool forceVisible,
+    LONG_PTR& outStyle,
+    LONG_PTR& outExStyle) noexcept {
+    LONG_PTR desiredStyle = curStyle;
+    // Match ApplyBorderlessWindow's borderless popup flags: native -Window.BordersEnable 0 creates
+    // a bare WS_POPUP (ex=0) without WS_SYSMENU or WS_EX_APPWINDOW, which causes Windows 10/11
+    // taskbar and Alt-Tab restore to refuse focus once the fullscreen window is minimized.
+    desiredStyle &= ~static_cast<LONG_PTR>(WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX);
+    desiredStyle |= static_cast<LONG_PTR>(WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX);
+    if (forceVisible) {
+        desiredStyle |= static_cast<LONG_PTR>(WS_VISIBLE);
+    }
+
+    LONG_PTR desiredExStyle = curExStyle;
+    desiredExStyle &= ~static_cast<LONG_PTR>(
+        WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE |
+        WS_EX_TOOLWINDOW);
+    desiredExStyle |= static_cast<LONG_PTR>(WS_EX_APPWINDOW);
+
+    outStyle   = desiredStyle;
+    outExStyle = desiredExStyle;
+    return (curStyle != desiredStyle) || (curExStyle != desiredExStyle);
+}
+
+void EnsureFullscreenTaskbarStyleOnOwnerThread(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
+        return;
+    }
+    const LONG_PTR curStyle   = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    const LONG_PTR curExStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    LONG_PTR desiredStyle     = 0;
+    LONG_PTR desiredExStyle   = 0;
+    if (!ComputeFullscreenTaskbarStyles(curStyle, curExStyle, false, desiredStyle, desiredExStyle)) {
+        return;
+    }
+    if (curStyle != desiredStyle) {
+        SetWindowLongPtrW(hwnd, GWL_STYLE, desiredStyle);
+    }
+    if (curExStyle != desiredExStyle) {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desiredExStyle);
+    }
+    SetWindowPos(
+        hwnd,
+        nullptr,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+}
+
+void RequestFullscreenTaskbarStyleOnOwnerThread(HWND hwnd) noexcept {
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
+        return;
+    }
+    g_pendingFullscreenTaskbarStyle.store(true, std::memory_order_release);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+}
+
 LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     struct ScopedWndProcCall {
         ScopedWndProcCall() noexcept { g_activeWndProcCalls.fetch_add(1u, std::memory_order_acq_rel); }
@@ -866,6 +947,14 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
         ClaimInitialBootFocusOnOwnerThread(hwnd);
     }
 
+    if (g_pendingFullscreenTaskbarStyle.exchange(false, std::memory_order_acq_rel)) {
+        const Config cfg = ru::Config::Get();
+        if (cfg.windowMode == WindowMode::Fullscreen &&
+            g_installed.load(std::memory_order_acquire)) {
+            EnsureFullscreenTaskbarStyleOnOwnerThread(hwnd);
+        }
+    }
+
     if (g_pendingFullscreenMinimize.load(std::memory_order_acquire) &&
         !g_isSwapChainExclusive.load(std::memory_order_acquire)) {
         if (g_pendingFullscreenMinimize.exchange(false, std::memory_order_acq_rel)) {
@@ -874,7 +963,9 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 g_installed.load(std::memory_order_acquire) &&
                 IsWindow(hwnd) &&
                 !IsIconic(hwnd) &&
-                GetForegroundWindow() != hwnd) {
+                !IsGameWindowForeground(hwnd)) {
+                ClearPendingAsyncWindowPos();
+                EnsureFullscreenTaskbarStyleOnOwnerThread(hwnd);
                 ShowWindow(hwnd, SW_SHOWMINNOACTIVE);
             }
         }
@@ -1208,6 +1299,7 @@ struct AsyncWindowPosParams {
     int w;
     int h;
     UINT swpFlags;
+    bool skipIfExclusive;
 };
 
 SRWLOCK g_windowPosLock = SRWLOCK_INIT;
@@ -1216,6 +1308,12 @@ bool g_hasPendingWindowPos = false;
 bool g_windowWorkerActive = false;
 PTP_WORK g_windowPosWork = nullptr;
 std::atomic<bool> g_shuttingDownWindowWorker{false};
+
+void ClearPendingAsyncWindowPos() noexcept {
+    AcquireSRWLockExclusive(&g_windowPosLock);
+    g_hasPendingWindowPos = false;
+    ReleaseSRWLockExclusive(&g_windowPosLock);
+}
 
 VOID CALLBACK ApplyWindowPosWorkCallback(
     PTP_CALLBACK_INSTANCE /*instance*/,
@@ -1233,6 +1331,10 @@ VOID CALLBACK ApplyWindowPosWorkCallback(
         p = g_pendingWindowPos;
         g_hasPendingWindowPos = false;
         ReleaseSRWLockExclusive(&g_windowPosLock);
+
+        if (p.skipIfExclusive && g_isSwapChainExclusive.load(std::memory_order_acquire)) {
+            continue;
+        }
 
         if (p.hwnd && IsWindow(p.hwnd) && !IsIconic(p.hwnd)) {
             const LONG_PTR curStyle = GetWindowLongPtrW(p.hwnd, GWL_STYLE);
@@ -1266,16 +1368,18 @@ void DispatchWindowStyleAndPos(
     int y,
     int w,
     int h,
-    UINT swpFlags) {
+    UINT swpFlags,
+    bool skipIfExclusive = false) {
     const LONG_PTR curStyle   = GetWindowLongPtrW(hwnd, GWL_STYLE);
     const LONG_PTR curExStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
 
     const DWORD ownerTid = GetWindowThreadProcessId(hwnd, nullptr);
     if (ownerTid == GetCurrentThreadId()) {
-        AcquireSRWLockExclusive(&g_windowPosLock);
-        g_hasPendingWindowPos = false;
-        ReleaseSRWLockExclusive(&g_windowPosLock);
+        ClearPendingAsyncWindowPos();
 
+        if (skipIfExclusive && g_isSwapChainExclusive.load(std::memory_order_acquire)) {
+            return;
+        }
         if (curStyle != desiredStyle) {
             SetWindowLongPtrW(hwnd, GWL_STYLE, desiredStyle);
         }
@@ -1302,6 +1406,7 @@ void DispatchWindowStyleAndPos(
                 w,
                 h,
                 swpFlags,
+                skipIfExclusive,
             };
             g_hasPendingWindowPos = true;
             if (!g_windowWorkerActive) {
@@ -1581,22 +1686,6 @@ struct ScopedAntiLag2SwapChainTransition {
     ScopedAntiLag2SwapChainTransition& operator=(const ScopedAntiLag2SwapChainTransition&) = delete;
 };
 
-bool IsGameWindowForeground(HWND hwnd) noexcept {
-    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
-        return false;
-    }
-    const HWND fg = GetForegroundWindow();
-    if (!fg) {
-        return false;
-    }
-    if (fg == hwnd) {
-        return true;
-    }
-    DWORD fgPid = 0u;
-    GetWindowThreadProcessId(fg, &fgPid);
-    return (fgPid == GetCurrentProcessId());
-}
-
 HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
     IDXGISwapChain* pSwapChain,
     BOOL Fullscreen,
@@ -1626,6 +1715,9 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
                                : E_FAIL;
         if (SUCCEEDED(hr)) {
             g_isSwapChainExclusive.store(Fullscreen != FALSE, std::memory_order_release);
+            if (Fullscreen != FALSE && sd.OutputWindow) {
+                RequestFullscreenTaskbarStyleOnOwnerThread(sd.OutputWindow);
+            }
         }
         return hr;
     }
@@ -1922,7 +2014,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         !g_isSwapChainExclusive.load(std::memory_order_acquire) &&
         g_pendingFullscreenMinimize.load(std::memory_order_acquire) &&
         cachedHwnd && IsWindow(cachedHwnd) && !IsIconic(cachedHwnd) &&
-        GetForegroundWindow() != cachedHwnd) {
+        !IsGameWindowForeground(cachedHwnd)) {
         // Frostbite's presentScreens (0x1405ECCBD) just exited exclusive fullscreen on focus loss
         // without minimizing (MakeWindowAssociation(hwnd, 7) suppresses DXGI auto-minimize).
         // Wake Hooked_GameWndProc on the window owner thread to minimize cleanly to the taskbar.
@@ -2257,6 +2349,9 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
             g_cachedBufferHeight.store(static_cast<int>(pDesc->BufferDesc.Height), std::memory_order_relaxed);
         }
         EnsureGameWindowSubclassed(pDesc->OutputWindow);
+        if (SUCCEEDED(hr) && mode == WindowMode::Fullscreen) {
+            RequestFullscreenTaskbarStyleOnOwnerThread(pDesc->OutputWindow);
+        }
         if (SUCCEEDED(hr) && !g_initialBootFocusDone.load(std::memory_order_acquire)) {
             RequestInitialBootFocusIfNeeded(pDesc->OutputWindow);
         }
@@ -2810,6 +2905,8 @@ void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
     const bool wasExclusive = g_isSwapChainExclusive.load(std::memory_order_acquire);
 
     if (cfg.windowMode == WindowMode::Windowed) {
+        g_pendingFullscreenMinimize.store(false, std::memory_order_release);
+        g_pendingFullscreenTaskbarStyle.store(false, std::memory_order_release);
         if (wasExclusive) {
             // Let Frostbite's Dx11Render thread (0x1405ECCCB) exit exclusive fullscreen cleanly
             // so [Dx11Screen+0x14] stays in sync; Hooked_SetFullscreenState / Hooked_ResizeTarget
@@ -2826,6 +2923,7 @@ void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
 
     if (cfg.windowMode == WindowMode::Borderless) {
         g_pendingFullscreenMinimize.store(false, std::memory_order_release);
+        g_pendingFullscreenTaskbarStyle.store(false, std::memory_order_release);
         if (wasExclusive) {
             // Let Frostbite's Dx11Render thread (0x1405ECCCB) exit exclusive fullscreen cleanly
             // so [Dx11Screen+0x14] stays in sync; Hooked_SetFullscreenState immediately applies
@@ -2840,37 +2938,40 @@ void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
         return;
     }
 
-    // True Exclusive Fullscreen (hardware mode switching): strip window borders on HWND; Frostbite's
-    // Dx11Render thread (0x1405ECC79 / 0x1405ECD47) observes DxDisplaySettings.Fullscreen (+0x71) == 1
-    // and executes FindClosestMatchingMode + ResizeTarget + SetFullscreenState(TRUE) + post-FS ResizeBuffers.
+    // True Exclusive Fullscreen (hardware mode switching): strip window borders on HWND before
+    // entering exclusive fullscreen; Frostbite's Dx11Render thread (0x1405ECC79 / 0x1405ECD47)
+    // observes DxDisplaySettings.Fullscreen (+0x71) == 1 and executes FindClosestMatchingMode +
+    // ResizeTarget + SetFullscreenState(TRUE) + post-FS ResizeBuffers.
     g_pendingWindowApplyAfterFsExit.store(false, std::memory_order_release);
     g_fsExitGuardFrames.store(0u, std::memory_order_release);
-    {
-        RECT monRect{};
-        RECT workRect{};
-        GetMonitorBoundsForWindow(hwnd, nullptr, monRect, workRect);
-        const int monW = std::max<int>(static_cast<int>(resW), monRect.right - monRect.left);
-        const int monH = std::max<int>(static_cast<int>(resH), monRect.bottom - monRect.top);
+    if (!IsIconic(hwnd)) {
+        if (wasExclusive) {
+            RequestFullscreenTaskbarStyleOnOwnerThread(hwnd);
+        } else {
+            RECT monRect{};
+            RECT workRect{};
+            GetMonitorBoundsForWindow(hwnd, nullptr, monRect, workRect);
+            const int monW = std::max<int>(static_cast<int>(resW), monRect.right - monRect.left);
+            const int monH = std::max<int>(static_cast<int>(resH), monRect.bottom - monRect.top);
 
-        const LONG_PTR curStyle = GetWindowLongPtrW(hwnd, GWL_STYLE);
-        const LONG_PTR desiredStyle =
-            (curStyle & ~static_cast<LONG_PTR>(WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX)) |
-            static_cast<LONG_PTR>(WS_POPUP | WS_VISIBLE);
+            const LONG_PTR curStyle   = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            const LONG_PTR curExStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            LONG_PTR desiredStyle     = 0;
+            LONG_PTR desiredExStyle   = 0;
+            (void)ComputeFullscreenTaskbarStyles(curStyle, curExStyle, true, desiredStyle, desiredExStyle);
 
-        const LONG_PTR curExStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        const LONG_PTR desiredExStyle = curExStyle & ~static_cast<LONG_PTR>(
-            WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE);
-
-        DispatchWindowStyleAndPos(
-            hwnd,
-            nullptr,
-            desiredStyle,
-            desiredExStyle,
-            monRect.left,
-            monRect.top,
-            monW,
-            monH,
-            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+            DispatchWindowStyleAndPos(
+                hwnd,
+                nullptr,
+                desiredStyle,
+                desiredExStyle,
+                monRect.left,
+                monRect.top,
+                monW,
+                monH,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                /*skipIfExclusive=*/true);
+        }
     }
     ru::log::Info("Display: Staged Exclusive Fullscreen (%ux%u) for Dx11Render transition.", resW, resH);
 }
@@ -2955,6 +3056,7 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
     g_initialBootFocusDone.store(true, std::memory_order_release);
     g_pendingInitialBootFocus.store(false, std::memory_order_release);
     g_pendingFullscreenMinimize.store(false, std::memory_order_release);
+    g_pendingFullscreenTaskbarStyle.store(false, std::memory_order_release);
     g_keyboardFilterCallback.store(nullptr, std::memory_order_release);
     g_suppressBufferedKeyboard.store(false, std::memory_order_release);
     g_mouseInputSuppressed.store(false, std::memory_order_release);
