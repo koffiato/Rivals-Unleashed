@@ -1,0 +1,21 @@
+* text=auto
+
+# Keep source, build, and documentation files LF in the index and working tree
+*.c text eol=lf
+*.cpp text eol=lf
+*.h text eol=lf
+*.hpp text eol=lf
+*.in text eol=lf
+*.def text eol=lf
+*.rc text eol=lf
+*.md text eol=lf
+CMakeLists.txt text eol=lf
+LICENSE text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+
+# Keep shipped Windows INI config CRLF for Notepad compatibility
+*.ini text eol=crlf
+
+# Binary assets
+*.webp binary
