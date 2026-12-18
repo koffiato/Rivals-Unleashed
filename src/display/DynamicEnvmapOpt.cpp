@@ -98,6 +98,35 @@ constexpr uint8_t kSigDrawEnvShadowEntry[16]        = {
     0x48, 0x8B, 0x8A, 0xE0, 0x29, 0x03, // mov rcx, [rdx + 0x329e0]
 };
 
+// WorldRenderer::createDynamicEnvmapTargets (chunk 2 .pdata 0x1406C89C7..0x1406C8AE7):
+//   Depth cubemap (view+0x240, bindFlags=0x40 DSV-only) was allocated with full mipchain
+//   (log2(res)+1 mips, wasting 2-8 MiB VRAM) solely so Dx11RenderTarget::initFromTextures
+//   could divide the shared subresourceIndex (colorCube->mipCount * face) by depthCube->mipCount.
+//   We force depthCube mipCount = 1 at 0x1406C8A96 and decode the DSV FirstArraySlice from
+//   colorTarget[0]->mipCount inside Dx11RenderTarget::initFromTextures (chunk 3 0x1405E8356..0x1405E84F7).
+constexpr uintptr_t kAddrCreateEnvTargetsChunk2Beg  = 0x1406C89C7ULL;
+constexpr uintptr_t kAddrCreateEnvTargetsChunk2End  = 0x1406C8AE7ULL;
+constexpr uintptr_t kAddrCreateEnvDepthMipPatch     = 0x1406C8A96ULL;
+constexpr uint8_t kExpectedCreateEnvDepthMip[11]    = {
+    0xC7, 0x44, 0x24, 0x44, 0x01, 0x00, 0x00, 0x00, // mov dword ptr [rsp+0x44], 1
+    0x44, 0x2B, 0xE1,                               // sub r12d, ecx
+};
+constexpr uint8_t kPatchedCreateEnvDepthMip[11]     = {
+    0x41, 0xBC, 0x01, 0x00, 0x00, 0x00,             // mov r12d, 1
+    0x44, 0x89, 0x64, 0x24, 0x44,                   // mov dword ptr [rsp+0x44], r12d
+};
+
+constexpr uintptr_t kAddrInitRtChunk3Beg            = 0x1405E8356ULL;
+constexpr uintptr_t kAddrInitRtChunk3End            = 0x1405E84F7ULL;
+constexpr uintptr_t kAddrInitRtDepthArraySliceMid   = 0x1405E84D2ULL;
+constexpr uint8_t kSigInitRtDepthArraySliceMid[16]  = {
+    0x89, 0x7D, 0x4C,                   // mov dword ptr [rbp+0x4c], edi (MipSlice)
+    0x89, 0x75, 0x50,                   // mov dword ptr [rbp+0x50], esi (FirstArraySlice)
+    0x83, 0xF8, 0x01,                   // cmp eax, 1
+    0xB8, 0x06, 0x00, 0x00, 0x00,       // mov eax, 6
+    0x44, 0x0F,                         // cmova r15d, eax
+};
+
 // Verified Frostbite struct offsets:
 constexpr uintptr_t kOffWrSettings                  = 0x00C8ULL; // WorldRenderSettings*
 constexpr uintptr_t kOffWrsDynEnvRes                = 0x00DCULL; // uint32 DynamicEnvmapResolution
@@ -116,9 +145,13 @@ constexpr uintptr_t kOffDrawListsEnvFaceBase        = 0x0088ULL; // void* [6]
 constexpr uintptr_t kOffDrawListsEnvShadow          = 0x00B8ULL; // void*
 
 constexpr uintptr_t kOffDx11CtxD3dContext           = 0x0018ULL; // ID3D11DeviceContext* (verified at 0x1405F64B9)
+constexpr uintptr_t kOffDx11TexMipCount             = 0x0040ULL; // uint32 mipmapCount (verified vt+0x70 @ 0x1405EF6A0)
+constexpr uintptr_t kOffDx11TexType                 = 0x0044ULL; // uint32 textureType (verified vt+0x50 @ 0x14065CFC0)
 constexpr uintptr_t kOffDx11TexD3dResource          = 0x0098ULL; // ID3D11Texture2D*
 constexpr uintptr_t kOffDx11TexSrvPrimary           = 0x00B0ULL; // ID3D11ShaderResourceView*
 constexpr uintptr_t kOffDx11RtsRtv0                 = 0x0028ULL; // ID3D11RenderTargetView*
+constexpr uintptr_t kOffRtDescSubresource           = 0x0008ULL; // uint32 FbRenderTargetViewDesc::subresourceIndex
+constexpr uintptr_t kOffRtDescColorTarget0          = 0x0010ULL; // Dx11Texture* colorTargets[0]
 
 constexpr uint32_t  kCubeFaces                      = 6u;
 constexpr uint32_t  kAllFacesMask                   = 0x3Fu;
@@ -450,6 +483,7 @@ std::atomic<bool>                                 g_forceFlush{false};
 std::atomic<int>                                  g_lastLoggedRes{0};
 std::atomic<bool>                                 g_loggedPostFail{false};
 std::atomic<bool>                                 g_loggedInitFail{false};
+std::atomic<bool>                                 g_depthMipPatched{false};
 std::atomic<uint32_t>                             g_activeCalls{0u};
 
 ru::NoDestruct<SafetyHookMid>                     g_buildEnvFaceHook{};
@@ -457,6 +491,7 @@ ru::NoDestruct<SafetyHookMid>                     g_buildEnvShadowHook{};
 ru::NoDestruct<SafetyHookMid>                     g_drawEnvLoopHook{};
 ru::NoDestruct<SafetyHookMid>                     g_drawEnvPostHook{};
 ru::NoDestruct<SafetyHookInline>                  g_drawEnvShadowHook{};
+ru::NoDestruct<SafetyHookMid>                     g_initRtDepthSliceHook{};
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
@@ -464,6 +499,7 @@ static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>
 ru::seh::FaultSite g_faultBuild{"DynamicEnvmapOpt::BuildDrawPasses"};
 ru::seh::FaultSite g_faultDraw{"DynamicEnvmapOpt::DrawDynamicEnvmap"};
 ru::seh::FaultSite g_faultShadow{"DynamicEnvmapOpt::DrawEnvmapShadow"};
+ru::seh::FaultSite g_faultInitRt{"DynamicEnvmapOpt::InitRtDepthSlice"};
 
 void ResetCubeCacheStateLocked() noexcept {
     g_cachedFaceMask   = 0u;
@@ -1402,6 +1438,54 @@ void OnDrawEnvPostLoopMid(SafetyHookContext& ctx) {
     }
 }
 
+bool ResolveMismatchedDepthArraySliceSeh(
+    uintptr_t depthTexAddr,
+    uintptr_t rtDescAddr,
+    uint32_t& outFirstArraySlice,
+    uint32_t& outMipSlice) noexcept {
+    __try {
+        if (!ru::seh::IsPlausibleUserPtr(depthTexAddr) || !ru::seh::IsPlausibleUserPtr(rtDescAddr)) {
+            return false;
+        }
+        const uint32_t depthMips = *reinterpret_cast<const uint32_t*>(depthTexAddr + kOffDx11TexMipCount);
+        if (depthMips != 1u) {
+            return false;
+        }
+        const uintptr_t colorTex0Addr = *reinterpret_cast<const uintptr_t*>(rtDescAddr + kOffRtDescColorTarget0);
+        if (!ru::seh::IsPlausibleUserPtr(colorTex0Addr)) {
+            return false;
+        }
+        const uint32_t colorType = *reinterpret_cast<const uint32_t*>(colorTex0Addr + kOffDx11TexType);
+        const uint32_t colorMips = *reinterpret_cast<const uint32_t*>(colorTex0Addr + kOffDx11TexMipCount);
+        if ((colorType != 1u && colorType != 3u) || colorMips <= 1u) {
+            return false;
+        }
+        const uint32_t subresource = *reinterpret_cast<const uint32_t*>(rtDescAddr + kOffRtDescSubresource);
+        if ((subresource % colorMips) != 0u) {
+            return false;
+        }
+        outFirstArraySlice = subresource / colorMips;
+        outMipSlice        = 0u;
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_faultInitRt, GetExceptionCode())) {
+        return false;
+    }
+}
+
+void OnInitRtDepthArraySliceMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    uint32_t slice = 0u;
+    uint32_t mip   = 0u;
+    if (ResolveMismatchedDepthArraySliceSeh(
+            static_cast<uintptr_t>(ctx.rbx),
+            static_cast<uintptr_t>(ctx.r13),
+            slice,
+            mip)) {
+        ctx.rsi = slice;
+        ctx.rdi = mip;
+    }
+}
+
 } // namespace
 
 void InvalidateDynamicEnvmapCache() noexcept {
@@ -1496,6 +1580,46 @@ void InstallDynamicEnvmapOpt() noexcept {
     }
     tx.Commit();
 
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrCreateEnvDepthMipPatch,
+            kAddrCreateEnvTargetsChunk2Beg,
+            kAddrCreateEnvTargetsChunk2End,
+            "WorldRenderer::createDynamicEnvmapTargets (depth mipCount=1)",
+            true) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrInitRtDepthArraySliceMid,
+            kAddrInitRtChunk3Beg,
+            kAddrInitRtChunk3End,
+            "Dx11RenderTarget::initFromTextures (depth array slice)",
+            true)) {
+        ru::hooks::HookTransaction depthMipTx;
+        depthMipTx.SetDrainCounter(&g_activeCalls, 200u);
+        // Install DSV slice decoder before forcing depthCube mipCount = 1 so no concurrent
+        // createRenderTarget call can observe mipCount = 1 without the matching array-slice fix.
+        const bool depthMipOk =
+            depthMipTx.AddMidVerified(
+                g_initRtDepthSliceHook,
+                kAddrInitRtDepthArraySliceMid,
+                kSigInitRtDepthArraySliceMid,
+                sizeof(kSigInitRtDepthArraySliceMid),
+                &OnInitRtDepthArraySliceMid,
+                "Dx11RenderTarget::initFromTextures depth array slice") &&
+            depthMipTx.AddBytePatchVerified(
+                kAddrCreateEnvDepthMipPatch,
+                kExpectedCreateEnvDepthMip,
+                kPatchedCreateEnvDepthMip,
+                sizeof(kPatchedCreateEnvDepthMip),
+                "WorldRenderer::createDynamicEnvmapTargets depth mipCount=1");
+        if (depthMipOk) {
+            depthMipTx.Commit();
+            g_depthMipPatched.store(true, std::memory_order_release);
+            log::Info("DynamicEnvmapOpt: set DynamicEnvmap depth cubemap mipCount = 1 (with DSV slice decoder).");
+        } else {
+            depthMipTx.Rollback();
+            log::Warn("DynamicEnvmapOpt: depth cubemap mipCount=1 verification failed; rolled back.");
+        }
+    }
+
     PrecompileHlslShaderAsync("DynamicEnvmapOpt", kEnvReprojHlsl, sizeof(kEnvReprojHlsl) - 1u,
                               "DynamicEnvmapReproj.hlsl", "VS_Fullscreen", "vs_5_0");
     PrecompileHlslShaderAsync("DynamicEnvmapOpt", kEnvReprojHlsl, sizeof(kEnvReprojHlsl) - 1u,
@@ -1511,18 +1635,28 @@ void ShutdownDynamicEnvmapOpt() noexcept {
 
     g_shuttingDown.store(true, std::memory_order_release);
 
-    if (*g_buildEnvFaceHook)   (void)g_buildEnvFaceHook->disable();
-    if (*g_buildEnvShadowHook) (void)g_buildEnvShadowHook->disable();
-    if (*g_drawEnvLoopHook)    (void)g_drawEnvLoopHook->disable();
-    if (*g_drawEnvPostHook)    (void)g_drawEnvPostHook->disable();
-    if (*g_drawEnvShadowHook)  (void)g_drawEnvShadowHook->disable();
+    // Revert depthCube mipCount=1 patch BEFORE disabling the DSV slice decoder mid-hook.
+    if (g_depthMipPatched.exchange(false, std::memory_order_acq_rel)) {
+        (void)ru::mem::PatchBytes(
+            kAddrCreateEnvDepthMipPatch,
+            kExpectedCreateEnvDepthMip,
+            sizeof(kExpectedCreateEnvDepthMip));
+    }
+
+    if (*g_buildEnvFaceHook)      (void)g_buildEnvFaceHook->disable();
+    if (*g_buildEnvShadowHook)    (void)g_buildEnvShadowHook->disable();
+    if (*g_drawEnvLoopHook)       (void)g_drawEnvLoopHook->disable();
+    if (*g_drawEnvPostHook)       (void)g_drawEnvPostHook->disable();
+    if (*g_drawEnvShadowHook)     (void)g_drawEnvShadowHook->disable();
+    if (*g_initRtDepthSliceHook)  (void)g_initRtDepthSliceHook->disable();
 
     if (ru::hooks::DrainActiveCalls(g_activeCalls, 1000u)) {
-        if (*g_buildEnvFaceHook)   g_buildEnvFaceHook->reset();
-        if (*g_buildEnvShadowHook) g_buildEnvShadowHook->reset();
-        if (*g_drawEnvLoopHook)    g_drawEnvLoopHook->reset();
-        if (*g_drawEnvPostHook)    g_drawEnvPostHook->reset();
-        if (*g_drawEnvShadowHook)  g_drawEnvShadowHook->reset();
+        if (*g_buildEnvFaceHook)      g_buildEnvFaceHook->reset();
+        if (*g_buildEnvShadowHook)    g_buildEnvShadowHook->reset();
+        if (*g_drawEnvLoopHook)       g_drawEnvLoopHook->reset();
+        if (*g_drawEnvPostHook)       g_drawEnvPostHook->reset();
+        if (*g_drawEnvShadowHook)     g_drawEnvShadowHook->reset();
+        if (*g_initRtDepthSliceHook)  g_initRtDepthSliceHook->reset();
     } else {
         log::Warn("DynamicEnvmapOpt: shutdown drain timed out; retaining disabled trampolines.");
     }
