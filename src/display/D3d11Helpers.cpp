@@ -529,10 +529,20 @@ void PrecompileHlslShaderAsync(
         HANDLE hThread = CreateThread(nullptr, 0, &ShaderPrecompileWorkerProc, state, CREATE_SUSPENDED, nullptr);
         if (hThread != nullptr) {
             SetThreadPriority(hThread, THREAD_PRIORITY_BELOW_NORMAL);
+            bool stoppedBeforePublish = false;
             AcquireSRWLockExclusive(&state->lock);
-            state->workerThread = hThread;
+            if (g_precompileStop.load(std::memory_order_acquire)) {
+                state->workerActive  = false;
+                stoppedBeforePublish = true;
+            } else {
+                state->workerThread = hThread;
+            }
             ResumeThread(hThread);
             ReleaseSRWLockExclusive(&state->lock);
+            if (stoppedBeforePublish) {
+                (void)WaitForSingleObject(hThread, 2000U);
+                CloseHandle(hThread);
+            }
         } else {
             AcquireSRWLockExclusive(&state->lock);
             state->workerActive = false;
