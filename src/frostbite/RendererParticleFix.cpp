@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "frostbite/RendererParticleFix.h"
 
+#include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -147,6 +148,72 @@ ru::NoDestruct<SafetyHookInline> g_perlinSampleHook{};
 ru::NoDestruct<SafetyHookMid>    g_ribbonPtTurbHook{};
 ru::NoDestruct<SafetyHookMid>    g_quadPtTurbHook{};
 ru::NoDestruct<SafetyHookMid>    g_meshPtTurbHook{};
+
+// ============================================================================
+// 3. VFX-05: fb::LightEffectEntity::update (0x14032A860..0x14032A9B7, Pass 2 PostFrame)
+//    - 0x14032A8E2 (`subss xmm1, xmm4`): looping wrap subtracts BOTH StartDelay and Lifetime,
+//      making (elapsed - StartDelay) negative on the same frame and calling setVisible(0)
+//      (1-frame blink-off / permanent invisible light when StartDelay > 0).
+//    - 0x14032A983..0x14032A98E (`lcgRandomRange`): draws fresh random intensity every render
+//      frame, strobing emergency/fire/spark point lights 2x/4x/8x faster at 60/120/240 FPS.
+// ============================================================================
+constexpr uintptr_t kAddrLightEffectUpdBegin     = 0x14032A860ULL;
+constexpr uintptr_t kAddrLightEffectUpdEnd       = 0x14032A9B7ULL;
+constexpr uintptr_t kAddrLightEffectWrapSubSite  = 0x14032A8E2ULL;
+constexpr uintptr_t kAddrLightEffectRandSite     = 0x14032A983ULL;
+constexpr uintptr_t kAddrLightEffectRandResume   = 0x14032A98FULL;
+constexpr uintptr_t kAddrLightEffectRngState     = 0x141D07F18ULL;
+constexpr uintptr_t kAddrLcgRandomRange          = 0x1401573A0ULL;
+
+constexpr uint8_t kSigLightEffectWrapSub[4] = {
+    0xF3, 0x0F, 0x5C, 0xCC, // subss xmm1, xmm4
+};
+constexpr uint8_t kNopLightEffectWrapSub[4] = {
+    0x0F, 0x1F, 0x40, 0x00, // 4-byte NOP
+};
+constexpr uint8_t kSigLightEffectRand[12] = {
+    0x48, 0x8D, 0x0D, 0x8E, 0xD5, 0x9D, 0x01, // lea rcx, [0x141D07F18]
+    0xE8, 0x11, 0xCA, 0xE2, 0xFF,             // call fb::lcgRandomRange
+};
+
+struct LightFlickerSlot {
+    uintptr_t entity      = 0ULL;
+    float     prevElapsed = 0.0f;
+    float     accumSec    = 0.0f;
+    float     sample      = 1.0f;
+    uint32_t  lastUse     = 0u;
+};
+constexpr size_t kLightFlickerSlots = 256u;
+SRWLOCK          g_lightFlickerLock = SRWLOCK_INIT;
+LightFlickerSlot g_lightFlickerCache[kLightFlickerSlots]{};
+uint32_t         g_lightFlickerSeq = 0u;
+
+ru::NoDestruct<SafetyHookMid> g_lightEffectRandHook{};
+std::atomic<bool>             g_lightEffectWrapPatched{false};
+
+// ============================================================================
+// 4. VFX-08: DeferredMemberCreator (0x140271930) & DeferredMemberDestroyer (0x140271A4C)
+//    Fixed 3.0 ms + 5.0 ms = 8.0 ms main-thread QPC budgets cause frame spikes at 120-240 FPS
+//    (192% of a 4.17 ms frame). Scale budgets proportionally above 60 FPS while preserving
+//    exact 3.0/5.0 ms at <= 60 FPS and guaranteeing >= 1 member processed per frame.
+// ============================================================================
+constexpr uintptr_t kAddrDestrCreatorBegin       = 0x140271930ULL;
+constexpr uintptr_t kAddrDestrCreatorEnd         = 0x140271A27ULL;
+constexpr uintptr_t kAddrDestrCreatorBudgetSite  = 0x140271960ULL;
+constexpr uintptr_t kAddrDestrDestroyerBegin     = 0x140271A4CULL;
+constexpr uintptr_t kAddrDestrDestroyerEnd       = 0x140271B4AULL;
+constexpr uintptr_t kAddrDestrDestroyerBudgetSite = 0x140271A79ULL;
+
+constexpr uint8_t kSigDestrCreatorBudget[8] = {
+    0xF3, 0x0F, 0x10, 0x0D, 0xF0, 0x1E, 0x19, 0x01, // movss xmm1, [0x141403858]
+};
+constexpr uint8_t kSigDestrDestroyerBudget[8] = {
+    0xF3, 0x0F, 0x10, 0x0D, 0xD7, 0x1D, 0x19, 0x01, // movss xmm1, [0x141403858]
+};
+
+ru::NoDestruct<SafetyHookMid> g_destrCreatorBudgetHook{};
+ru::NoDestruct<SafetyHookMid> g_destrDestroyerBudgetHook{};
+std::atomic<uint32_t>         g_activeVfxMiscCalls{0u};
 
 std::atomic<uint32_t> g_activeCollectCalls{0u};
 std::atomic<uint32_t> g_activeTurbSetupCalls{0u};
@@ -348,6 +415,176 @@ void __fastcall hkPerlinNoiseSample(const void* self, const float* pos, float* o
     g_perlinSampleHook->call<void>(self, pos, outVal);
 }
 
+void OnLightEffectRandMid(SafetyHookContext& ctx) {
+    hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVfxMiscCalls);
+    const float minInt = ctx.xmm1.f32[0];
+    const float maxInt = ctx.xmm2.f32[0];
+    if (!std::isfinite(minInt) || !std::isfinite(maxInt)) {
+        return;
+    }
+    if (std::fabs(maxInt - minInt) <= 1e-6f) {
+        ctx.xmm0.f32[0] = minInt;
+        ctx.rip         = kAddrLightEffectRandResume;
+        return;
+    }
+
+    using LcgRangeFn = float(__fastcall*)(void*, float, float);
+    auto lcgRange = reinterpret_cast<LcgRangeFn>(kAddrLcgRandomRange);
+
+    const float frameDt = engine::GetSmoothedFrameDelta();
+    // At <= 30 FPS, draw a fresh sample every frame for exact 1:1 vanilla parity.
+    if (!std::isfinite(frameDt) || frameDt >= (1.0f / 30.0f) - 1e-4f) {
+        ctx.xmm0.f32[0] = lcgRange(reinterpret_cast<void*>(kAddrLightEffectRngState), minInt, maxInt);
+        ctx.rip         = kAddrLightEffectRandResume;
+        return;
+    }
+
+    const uintptr_t entity = ctx.rdi;
+    float elapsed  = 0.0f;
+    float lifetime = 0.0f;
+    (void)seh::SafeReadF32(entity + 0xF0ULL, elapsed);
+    if (seh::IsPlausibleUserPtr(ctx.rbx)) {
+        (void)seh::SafeReadF32(ctx.rbx + 0xD8ULL, lifetime);
+    }
+
+    constexpr float kPeriod30Hz = 1.0f / 30.0f;
+    float outSample = minInt;
+
+    AcquireSRWLockExclusive(&g_lightFlickerLock);
+    LightFlickerSlot* slot  = nullptr;
+    LightFlickerSlot* empty = nullptr;
+    LightFlickerSlot* lru   = &g_lightFlickerCache[0];
+    for (LightFlickerSlot& cand : g_lightFlickerCache) {
+        if (cand.entity == entity) {
+            slot = &cand;
+            break;
+        }
+        if (!empty && cand.entity == 0ULL) {
+            empty = &cand;
+        }
+        if (cand.lastUse < lru->lastUse) {
+            lru = &cand;
+        }
+    }
+    if (!slot) {
+        slot = empty ? empty : lru;
+    }
+    const uint32_t seq = ++g_lightFlickerSeq;
+    if (slot->entity != entity) {
+        slot->entity      = entity;
+        slot->prevElapsed = elapsed;
+        slot->accumSec    = 0.0f;
+        slot->sample      = lcgRange(reinterpret_cast<void*>(kAddrLightEffectRngState), minInt, maxInt);
+        slot->lastUse     = seq;
+        outSample         = slot->sample;
+    } else {
+        float dt = elapsed - slot->prevElapsed;
+        if (dt < 0.0f && std::isfinite(lifetime) && lifetime > 0.0f) {
+            dt += lifetime;
+        }
+        if (!std::isfinite(dt) || dt <= 0.0f || dt > 0.25f) {
+            dt = frameDt;
+        }
+        slot->prevElapsed = elapsed;
+        slot->accumSec   += dt;
+        slot->lastUse     = seq;
+        if (slot->accumSec >= kPeriod30Hz) {
+            slot->accumSec = std::fmod(slot->accumSec, kPeriod30Hz);
+            slot->sample   = lcgRange(reinterpret_cast<void*>(kAddrLightEffectRngState), minInt, maxInt);
+        }
+        outSample = (std::clamp)(slot->sample, (std::min)(minInt, maxInt), (std::max)(minInt, maxInt));
+    }
+    ReleaseSRWLockExclusive(&g_lightFlickerLock);
+
+    ctx.xmm0.f32[0] = outSample;
+    ctx.rip         = kAddrLightEffectRandResume;
+}
+
+void OnDestrCreatorBudgetMid(SafetyHookContext& ctx) {
+    hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVfxMiscCalls);
+    const float frameMs = engine::GetSmoothedFrameDelta() * 1000.0f;
+    if (std::isfinite(frameMs) && frameMs > 0.0f && frameMs < 16.0f) {
+        // xmm0 is in tenths of a millisecond (30.0f == 3.0 ms); scale to ~18% of frame time.
+        ctx.xmm0.f32[0] = (std::clamp)(frameMs * 1.8f, 7.5f, 30.0f);
+    }
+}
+
+void OnDestrDestroyerBudgetMid(SafetyHookContext& ctx) {
+    hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVfxMiscCalls);
+    const float frameMs = engine::GetSmoothedFrameDelta() * 1000.0f;
+    if (std::isfinite(frameMs) && frameMs > 0.0f && frameMs < 16.0f) {
+        // xmm0 is in tenths of a millisecond (50.0f == 5.0 ms); scale to ~25% of frame time.
+        ctx.xmm0.f32[0] = (std::clamp)(frameMs * 2.5f, 10.0f, 50.0f);
+    }
+}
+
+void InstallVfxPacingFixes() {
+    // 3. VFX-05: LightEffectEntity looping StartDelay double-subtract & high-FPS strobe fix
+    bool lightWrapOk = false;
+    bool lightRandOk = false;
+    if (hooks::VerifyFunctionPdata(kAddrLightEffectUpdBegin, kAddrLightEffectUpdEnd, "LightEffectEntity::update", true)) {
+        if (mem::PatchBytesVerified(
+                kAddrLightEffectWrapSubSite,
+                kSigLightEffectWrapSub,
+                kNopLightEffectWrapSub,
+                sizeof(kSigLightEffectWrapSub),
+                "LightEffectEntity::update(loopWrap)")) {
+            g_lightEffectWrapPatched.store(true, std::memory_order_release);
+            lightWrapOk = true;
+        }
+        ru::hooks::HookTransaction txLight;
+        txLight.SetDrainCounter(&g_activeVfxMiscCalls, 200);
+        if (txLight.AddMidVerified(
+                g_lightEffectRandHook,
+                kAddrLightEffectRandSite,
+                kSigLightEffectRand,
+                sizeof(kSigLightEffectRand),
+                &OnLightEffectRandMid,
+                "LightEffectEntity::update(flicker30Hz)")) {
+            txLight.Commit();
+            lightRandOk = true;
+        }
+    }
+
+    // 4. VFX-08: DeferredMemberCreator / DeferredMemberDestroyer high-FPS QPC budget scaling
+    bool destrCreateOk  = false;
+    bool destrDestroyOk = false;
+    if (hooks::VerifyFunctionPdataContaining(
+            kAddrDestrCreatorBudgetSite, kAddrDestrCreatorBegin, kAddrDestrCreatorEnd, "DeferredMemberCreator::update", true)) {
+        ru::hooks::HookTransaction txDc;
+        txDc.SetDrainCounter(&g_activeVfxMiscCalls, 200);
+        if (txDc.AddMidVerified(
+                g_destrCreatorBudgetHook,
+                kAddrDestrCreatorBudgetSite,
+                kSigDestrCreatorBudget,
+                sizeof(kSigDestrCreatorBudget),
+                &OnDestrCreatorBudgetMid,
+                "DeferredMemberCreator::update")) {
+            txDc.Commit();
+            destrCreateOk = true;
+        }
+    }
+    if (hooks::VerifyFunctionPdataContaining(
+            kAddrDestrDestroyerBudgetSite, kAddrDestrDestroyerBegin, kAddrDestrDestroyerEnd, "DeferredMemberDestroyer::update", true)) {
+        ru::hooks::HookTransaction txDd;
+        txDd.SetDrainCounter(&g_activeVfxMiscCalls, 200);
+        if (txDd.AddMidVerified(
+                g_destrDestroyerBudgetHook,
+                kAddrDestrDestroyerBudgetSite,
+                kSigDestrDestroyerBudget,
+                sizeof(kSigDestrDestroyerBudget),
+                &OnDestrDestroyerBudgetMid,
+                "DeferredMemberDestroyer::update")) {
+            txDd.Commit();
+            destrDestroyOk = true;
+        }
+    }
+
+    log::Info(
+        "RendererParticleFix: VFX pacing fixes installed (lightWrap=%d, lightFlicker=%d, destrCreateBudget=%d, destrDestroyBudget=%d).",
+        lightWrapOk ? 1 : 0, lightRandOk ? 1 : 0, destrCreateOk ? 1 : 0, destrDestroyOk ? 1 : 0);
+}
+
 } // namespace
 
 void InstallRendererParticleFixes() {
@@ -378,6 +615,9 @@ void InstallRendererParticleFixes() {
     } else {
         log::Warn("RendererParticleFix: LinearAllocator::alloc signature mismatch; collectDrawLists fix skipped.");
     }
+
+    // 3 & 4. LightEffectEntity (VFX-05) & Destruction QPC budget scaling (VFX-08)
+    InstallVfxPacingFixes();
 
     // 2. PtTurbulance per-thread PerlinNoiseParams isolation (eliminates MT race on 0x1419F93F8..0x1419F9404)
     const DWORD tlsIdx = TlsAlloc();
@@ -463,12 +703,24 @@ void InstallRendererParticleFixes() {
 }
 
 void ShutdownRendererParticleFixes() {
-    if (*g_ribbonPtTurbHook)     (void)g_ribbonPtTurbHook->disable();
-    if (*g_quadPtTurbHook)       (void)g_quadPtTurbHook->disable();
-    if (*g_meshPtTurbHook)       (void)g_meshPtTurbHook->disable();
-    if (*g_perlinSampleHook)     (void)g_perlinSampleHook->disable();
-    if (*g_collectDrawListsHook) (void)g_collectDrawListsHook->disable();
+    if (g_lightEffectWrapPatched.exchange(false, std::memory_order_acq_rel)) {
+        (void)mem::PatchBytesVerified(
+            kAddrLightEffectWrapSubSite,
+            kNopLightEffectWrapSub,
+            kSigLightEffectWrapSub,
+            sizeof(kSigLightEffectWrapSub),
+            "LightEffectEntity::update(restoreLoopWrap)");
+    }
+    if (*g_destrDestroyerBudgetHook) (void)g_destrDestroyerBudgetHook->disable();
+    if (*g_destrCreatorBudgetHook)   (void)g_destrCreatorBudgetHook->disable();
+    if (*g_lightEffectRandHook)      (void)g_lightEffectRandHook->disable();
+    if (*g_ribbonPtTurbHook)         (void)g_ribbonPtTurbHook->disable();
+    if (*g_quadPtTurbHook)           (void)g_quadPtTurbHook->disable();
+    if (*g_meshPtTurbHook)           (void)g_meshPtTurbHook->disable();
+    if (*g_perlinSampleHook)         (void)g_perlinSampleHook->disable();
+    if (*g_collectDrawListsHook)     (void)g_collectDrawListsHook->disable();
 
+    const bool vfxMiscDrained   = hooks::DrainActiveCalls(g_activeVfxMiscCalls, 250);
     const bool collectDrained   = hooks::DrainActiveCalls(g_activeCollectCalls, 250);
     const bool turbSetupDrained = hooks::DrainActiveCalls(g_activeTurbSetupCalls, 250);
     bool perlinDrained = true;
@@ -476,6 +728,14 @@ void ShutdownRendererParticleFixes() {
         if (!hooks::DrainActiveCalls(g_perlinSampleStripes[i].count, 250)) {
             perlinDrained = false;
         }
+    }
+
+    if (vfxMiscDrained) {
+        if (*g_destrDestroyerBudgetHook) g_destrDestroyerBudgetHook->reset();
+        if (*g_destrCreatorBudgetHook)   g_destrCreatorBudgetHook->reset();
+        if (*g_lightEffectRandHook)      g_lightEffectRandHook->reset();
+    } else {
+        log::Warn("RendererParticleFix: VFX pacing drain timed out; retaining disabled trampolines.");
     }
 
     if (collectDrained) {
