@@ -16,9 +16,6 @@ enum class LogLevel : int {
 const char* FormatLogLevel(LogLevel level) noexcept;
 
 void Init(const std::filesystem::path& logPath, LogLevel level);
-void SetLevel(LogLevel level) noexcept;
-LogLevel GetLevel() noexcept;
-bool IsEnabled(LogLevel level) noexcept;
 void Shutdown();
 
 void Info(const char* fmt, ...);

@@ -127,29 +127,6 @@ void Init(const std::filesystem::path& logPath, LogLevel level) {
     g_lastFlushTickMs = 0ULL;
 }
 
-void SetLevel(LogLevel level) noexcept {
-    const LogLevel clamped = ClampLogLevel(level);
-    g_logLevel.store(static_cast<int>(clamped), std::memory_order_release);
-    if (clamped != LogLevel::Off) {
-        ScopedLogLock lock;
-        if (!g_logFile && g_logPathW[0] != L'\0') {
-            g_logFile = _wfopen(g_logPathW, L"a");
-        }
-    }
-}
-
-LogLevel GetLevel() noexcept {
-    return ClampLogLevel(static_cast<LogLevel>(g_logLevel.load(std::memory_order_relaxed)));
-}
-
-bool IsEnabled(LogLevel level) noexcept {
-    const int req = static_cast<int>(level);
-    if (req <= static_cast<int>(LogLevel::Off)) {
-        return false;
-    }
-    return g_logLevel.load(std::memory_order_relaxed) >= req;
-}
-
 void Shutdown() {
     ScopedLogLock lock;
     if (g_logFile) {
