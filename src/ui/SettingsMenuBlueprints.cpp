@@ -2413,7 +2413,7 @@ void* FindGettingStartedBlueprintFromManualContainer(uintptr_t manualContainerBp
     return nullptr;
 }
 
-void* BuildRivalsUnleashedEasterEggBlueprint(const void* gettingStartedBp) noexcept {
+void* BuildRivalsUnleashedEasterEggBlueprint(const void* gettingStartedBp) {
     const auto srcBpAddr = reinterpret_cast<uintptr_t>(gettingStartedBp);
     uintptr_t srcSubMenu = 0;
     if (!IsPlausibleUserPtr(srcBpAddr) || !SafeReadPtr(srcBpAddr + 0x40, srcSubMenu) || !IsPlausibleUserPtr(srcSubMenu)) {

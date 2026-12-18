@@ -784,20 +784,28 @@ void Config::FlushLoadDiagnostics() noexcept {
     std::filesystem::path iniPathSnap{};
     {
         AcquireSRWLockExclusive(&g_configLock);
-        report      = g_loadReport;
-        snap        = g_config;
-        iniPathSnap = *g_iniPath;
+        report = g_loadReport;
+        snap   = g_config;
+        try {
+            iniPathSnap = *g_iniPath;
+        } catch (...) {
+        }
         g_loadReport.warningCount       = 0u;
         g_loadReport.droppedWarnings    = 0u;
         g_loadReport.usedLegacyDebugLog = false;
         ReleaseSRWLockExclusive(&g_configLock);
     }
 
-    const std::string pathUtf8 = ru::mem::WideToUtf8(iniPathSnap.native());
+    std::string pathUtf8;
+    try {
+        pathUtf8 = ru::mem::WideToUtf8(iniPathSnap.native());
+    } catch (...) {
+    }
+    const char* const pathStr = pathUtf8.empty() ? "RivalsUnleashed.ini" : pathUtf8.c_str();
     if (report.outcome == IniLoadOutcome::OpenFailed) {
         log::Error(
             "Config: failed to open '%s' (err=%lu); using built-in defaults (LogLevel=%s, MaxFps=%d).",
-            pathUtf8.c_str(),
+            pathStr,
             static_cast<unsigned long>(report.openError),
             log::FormatLogLevel(snap.logLevel),
             snap.maxFps);
@@ -809,7 +817,7 @@ void Config::FlushLoadDiagnostics() noexcept {
     } else {
         log::Info(
             "Loaded configuration from %s (LogLevel=%s).",
-            pathUtf8.c_str(),
+            pathStr,
             log::FormatLogLevel(snap.logLevel));
     }
 

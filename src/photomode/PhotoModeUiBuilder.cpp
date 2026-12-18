@@ -10,6 +10,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -280,6 +281,38 @@ struct FontLocEntry {
 };
 static_assert(sizeof(FontLocEntry) == 0x10, "FontLocEntry must match Frostbite 16-byte layout");
 
+template <typename Key, size_t MaxEntries>
+struct FixedPtrCache {
+    struct Entry {
+        Key   key{};
+        void* value = nullptr;
+    };
+    std::array<Entry, MaxEntries> entries{};
+    size_t count = 0u;
+
+    bool Find(Key key, void*& outVal) const noexcept {
+        for (size_t i = 0u; i < count; ++i) {
+            if (entries[i].key == key) {
+                outVal = entries[i].value;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void Insert(Key key, void* value) noexcept {
+        for (size_t i = 0u; i < count; ++i) {
+            if (entries[i].key == key) {
+                entries[i].value = value;
+                return;
+            }
+        }
+        if (count < MaxEntries) {
+            entries[count++] = {key, value};
+        }
+    }
+};
+
 void* CloneFontDefinitionPermanent(const void* srcDef) noexcept {
     const auto dAddr = reinterpret_cast<uintptr_t>(srcDef);
     if (!IsPlausibleUserPtr(dAddr)) {
@@ -306,14 +339,13 @@ void* CloneFontDefinitionPermanent(const void* srcDef) noexcept {
             *reinterpret_cast<void**>(outAddr + fieldOff) = GetEmptyFbArray();
             return;
         }
-        std::vector<FontLocEntry> cloned;
-        cloned.reserve(count);
+        std::array<FontLocEntry, 128> cloned{};
         for (size_t i = 0; i < count; ++i) {
             FontLocEntry e = srcArr[i];
             e.name = CloneCStringPermanent(e.name);
-            cloned.push_back(e);
+            cloned[i] = e;
         }
-        void* arr = AllocFbArray(cloned.data(), cloned.size());
+        void* arr = AllocFbArray(cloned.data(), count);
         *reinterpret_cast<void**>(outAddr + fieldOff) = arr ? arr : GetEmptyFbArray();
     };
     cloneLocArray(0x20);
@@ -323,14 +355,14 @@ void* CloneFontDefinitionPermanent(const void* srcDef) noexcept {
     void* const* srcFilters = nullptr;
     const size_t filterCount = ReadFbArraySpan<void*>(dAddr + 0x60, srcFilters);
     if (filterCount > 0 && srcFilters && filterCount <= 32) {
-        std::vector<void*> clonedFilters;
-        clonedFilters.reserve(filterCount);
+        std::array<void*, 32> clonedFilters{};
+        size_t clonedCount = 0u;
         for (size_t i = 0; i < filterCount; ++i) {
             if (void* cf = CloneTextFilterPermanent(srcFilters[i])) {
-                clonedFilters.push_back(cf);
+                clonedFilters[clonedCount++] = cf;
             }
         }
-        void* arr = clonedFilters.empty() ? nullptr : AllocFbArray(clonedFilters.data(), clonedFilters.size());
+        void* arr = (clonedCount == 0u) ? nullptr : AllocFbArray(clonedFilters.data(), clonedCount);
         *reinterpret_cast<void**>(outAddr + 0x60) = arr ? arr : GetEmptyFbArray();
     } else {
         *reinterpret_cast<void**>(outAddr + 0x60) = GetEmptyFbArray();
@@ -341,12 +373,12 @@ void* CloneFontDefinitionPermanent(const void* srcDef) noexcept {
 
 void* CloneFontStylePermanent(
     const void* srcStyle,
-    std::unordered_map<const void*, void*>& styleCache) noexcept {
+    FixedPtrCache<const void*, 8>& styleCache) noexcept {
     if (!srcStyle || !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(srcStyle))) {
         return nullptr;
     }
-    if (const auto it = styleCache.find(srcStyle); it != styleCache.end()) {
-        return it->second;
+    if (void* cachedStyle = nullptr; styleCache.Find(srcStyle, cachedStyle)) {
+        return cachedStyle;
     }
 
     // UIElementFontStyle: sizeof == 0x38 (56 bytes)
@@ -363,17 +395,15 @@ void* CloneFontStylePermanent(
     *reinterpret_cast<const char**>(outAddr + 0x10) = CloneCStringPermanent(styleName);
 
     // +0x18 Hd, +0x20 HdColorBlind, +0x28 Sd, +0x30 SdColorBlind (UIElementFontDefinition*)
-    std::unordered_map<uintptr_t, void*> defCache;
+    FixedPtrCache<uintptr_t, 4> defCache{};
     constexpr size_t kDefOffsets[4] = {0x18, 0x20, 0x28, 0x30};
     for (size_t off : kDefOffsets) {
         uintptr_t srcDefPtr = 0;
         if (SafeReadPtr(sAddr + off, srcDefPtr) && IsPlausibleUserPtr(srcDefPtr)) {
             void* clonedDef = nullptr;
-            if (const auto dit = defCache.find(srcDefPtr); dit != defCache.end()) {
-                clonedDef = dit->second;
-            } else {
+            if (!defCache.Find(srcDefPtr, clonedDef)) {
                 clonedDef = CloneFontDefinitionPermanent(reinterpret_cast<const void*>(srcDefPtr));
-                defCache[srcDefPtr] = clonedDef;
+                defCache.Insert(srcDefPtr, clonedDef);
             }
             *reinterpret_cast<void**>(outAddr + off) = clonedDef;
         } else {
@@ -381,7 +411,7 @@ void* CloneFontStylePermanent(
         }
     }
 
-    styleCache[srcStyle] = dstStyle;
+    styleCache.Insert(srcStyle, dstStyle);
     return dstStyle;
 }
 
@@ -394,7 +424,7 @@ void FinalizeHarvestedResources(HarvestedHudResources& res) noexcept {
 
     // Deep-clone all resolved FontStyles into our permanent heap so they remain 100% valid
     // when UIDrivingAsRacer/UIDrivingAsCop unmounts during crashes, wrecks, busts, or Hideout.
-    std::unordered_map<const void*, void*> styleCache;
+    FixedPtrCache<const void*, 8> styleCache{};
     auto cloneSlot = [&](void*& slot) noexcept {
         if (void* cloned = CloneFontStylePermanent(slot, styleCache)) {
             slot = cloned;
@@ -529,7 +559,7 @@ int CreateFillElement(
     bool visible = true,
     float anchorX = 0.0f,
     float anchorY = 0.0f,
-    int32_t blendMode = kBlendAlpha) noexcept {
+    int32_t blendMode = kBlendAlpha) {
     void* ptr = nullptr;
     const int idx = AllocSlot(ElementKind::Fill, ptr);
     if (idx < 0 || !ptr) {
@@ -570,7 +600,7 @@ int CreateBitmapElement(
     float anchorX = 0.0f,
     float anchorY = 0.0f,
     float rotZDeg = 0.0f,
-    int32_t blendMode = kBlendAlpha) noexcept {
+    int32_t blendMode = kBlendAlpha) {
     void* ptr = nullptr;
     const int idx = AllocSlot(ElementKind::Bitmap, ptr);
     if (idx < 0 || !ptr) {
@@ -622,7 +652,7 @@ int CreateHorizontalThreeSliceElement(
     float alpha,
     bool visible = true,
     float anchorX = 0.5f,
-    float anchorY = 0.0f) noexcept {
+    float anchorY = 0.0f) {
     void* ptr = nullptr;
     const int idx = AllocSlot(ElementKind::HorizThreeSlice, ptr);
     if (idx < 0 || !ptr) {
@@ -690,7 +720,7 @@ int CreateNineSliceElement(
     bool visible = true,
     float anchorX = 0.0f,
     float anchorY = 0.0f,
-    int32_t blendMode = kBlendAlpha) noexcept {
+    int32_t blendMode = kBlendAlpha) {
     void* ptr = nullptr;
     const int idx = AllocSlot(ElementKind::NineSlice, ptr);
     if (idx < 0 || !ptr) {
@@ -793,7 +823,7 @@ RivalsChromaticPanelSlots CreateRivalsChromaticPanel(
     float shadowAlpha,
     bool visible,
     float ax = 0.0f,
-    float ay = 0.0f) noexcept {
+    float ay = 0.0f) {
     RivalsChromaticPanelSlots p{};
     char nm[32]{};
 
@@ -836,7 +866,7 @@ int CreateTextElement(
     bool visible = true,
     float anchorX = 0.0f,
     float anchorY = 0.0f,
-    bool squashable = false) noexcept {
+    bool squashable = false) {
     void* fontStyle = ResolveFontForTier(res, fontTier);
     if (!fontStyle) {
         return -1; // Never instantiate a TextField with a null FontStyle!
@@ -881,7 +911,7 @@ int CreateTextElement(
 
 int CreateLetterBoxElement(
     std::vector<void*>& layerElems,
-    const char* name) noexcept {
+    const char* name) {
     void* ptr = nullptr;
     const int idx = AllocSlot(ElementKind::LetterBox, ptr);
     if (idx < 0 || !ptr) {
