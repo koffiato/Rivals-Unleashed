@@ -18,6 +18,7 @@
 #include <dxgi1_5.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -151,10 +152,19 @@ constexpr uintptr_t kAddrRawMouseWndProcEnd     = 0x14034E276ULL;
 constexpr uintptr_t kAddrRawMouseButtonsSite    = 0x14034DA8DULL; // movzx eax, byte [rbp-0x15]
 constexpr uintptr_t kAddrRawMouseButtonsResume  = 0x14034DB0AULL; // mov ecx, 0x400 (wheel test; expects ax = usButtonFlags)
 
+// XInputPad::isConnected (.pdata 0x140347B90..0x140347BFA):
+// Polls XInputGetCapabilities on every disconnected slot unconditionally and re-polls
+// XInputGetCapabilities on already-connected slots on every call.
+constexpr uintptr_t kAddrXInputPadIsConnected    = 0x140347B90ULL;
+constexpr uintptr_t kAddrXInputPadIsConnectedEnd = 0x140347BFAULL;
+
 // XInputPad::read (chained .pdata entry chunk 0x14034A510..0x14034A571):
 // Divides 1.0f / dt without guarding dt > 0, turning dt == 0 into NaN -> sticks clamped to -32768.
+// Also unconditionally polls XInputGetCapabilities when [this+0x0C] == 0.
 constexpr uintptr_t kAddrXInputPadRead          = 0x14034A510ULL;
 constexpr uintptr_t kAddrXInputPadReadEnd       = 0x14034A571ULL;
+
+constexpr uint64_t kXInputDisconnectedBackoffMs = 2000ULL;
 
 // UICppScreen::setupViewport (chained .pdata chunk 0x14037CA54..0x14037CBC6):
 // ScaleUpAndKeepAspectRatio branch at 0x14037CAA2 checks W > H instead of W > layoutW, clobbers
@@ -233,6 +243,7 @@ ru::NoDestruct<SafetyHookInline> g_resizeBuffersHook{};
 ru::NoDestruct<SafetyHookInline> g_resizeTargetHook{};
 ru::NoDestruct<SafetyHookInline> g_applyWindowedMoveHook{};
 ru::NoDestruct<SafetyHookInline> g_rawKeyboardUpdateHook{};
+ru::NoDestruct<SafetyHookInline> g_xinputPadIsConnectedHook{};
 ru::NoDestruct<SafetyHookInline> g_xinputPadReadHook{};
 ru::NoDestruct<SafetyHookInline> g_scaleformSetTexConfigHook{};
 ru::NoDestruct<SafetyHookMid>    g_postEnterFsMidHook{};
@@ -245,7 +256,16 @@ ru::NoDestruct<SafetyHookMid>    g_prepareViewHudRtMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_drawTonemapCaMidHook{};
 bool g_postEnterFsHooked = false;
 bool g_rawInputTapHooksInstalled = false;
+bool g_xinputPadIsConnectedHooked = false;
 bool g_xinputPadReadHooked = false;
+
+struct XInputSlotPollState {
+    std::atomic<uint64_t> lastProbeTickMs{0u};
+    std::atomic<uint32_t> lastProbeDeviceGen{0xFFFFFFFFu};
+    std::atomic<bool>     verifiedConnected{false};
+};
+std::array<XInputSlotPollState, 4> g_xinputSlotPollState{};
+std::atomic<uint32_t>              g_inputDeviceChangeGen{1u};
 bool g_uiViewportScaleHooked = false;
 bool g_prepareViewHudRtHooked = false;
 bool g_drawTonemapCaHooked = false;
@@ -638,13 +658,105 @@ void OnRawMouseButtonsMid(SafetyHookContext& ctx) {
     ctx.rip = kAddrRawMouseButtonsResume;
 }
 
+bool ShouldProbeDisconnectedXInputSlot(uint32_t slot, uint64_t nowMs, uint32_t devGen) noexcept {
+    if (slot >= g_xinputSlotPollState.size()) {
+        return true;
+    }
+    auto& state = g_xinputSlotPollState[slot];
+    const uint32_t lastGen = state.lastProbeDeviceGen.load(std::memory_order_acquire);
+    const uint64_t lastMs  = state.lastProbeTickMs.load(std::memory_order_acquire);
+    if (lastGen == devGen && nowMs >= lastMs && (nowMs - lastMs) < kXInputDisconnectedBackoffMs) {
+        return false;
+    }
+    state.lastProbeTickMs.store(nowMs, std::memory_order_release);
+    state.lastProbeDeviceGen.store(devGen, std::memory_order_release);
+    return true;
+}
+
+uint8_t __fastcall Hooked_XInputPadIsConnected(void* self) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
+    if (!*g_xinputPadIsConnectedHook) {
+        return 0u;
+    }
+    if (!self) {
+        return g_xinputPadIsConnectedHook->call<uint8_t>(self);
+    }
+
+    const uintptr_t base = reinterpret_cast<uintptr_t>(self);
+    uint32_t slot = 0u;
+    uint32_t handle = 0u;
+    if (ru::seh::SafeReadU32(base + 0x08ULL, slot) &&
+        ru::seh::SafeReadU32(base + 0x0CULL, handle) &&
+        slot < g_xinputSlotPollState.size()) {
+        auto& state = g_xinputSlotPollState[slot];
+        const uint32_t devGen = g_inputDeviceChangeGen.load(std::memory_order_acquire);
+
+        if (handle != 0u) {
+            if (state.verifiedConnected.load(std::memory_order_acquire) &&
+                state.lastProbeDeviceGen.load(std::memory_order_acquire) == devGen) {
+                return 1u;
+            }
+            const uint8_t ok = g_xinputPadIsConnectedHook->call<uint8_t>(self);
+            state.verifiedConnected.store(ok != 0u, std::memory_order_release);
+            state.lastProbeDeviceGen.store(devGen, std::memory_order_release);
+            state.lastProbeTickMs.store(GetTickCount64(), std::memory_order_release);
+            return ok;
+        }
+
+        state.verifiedConnected.store(false, std::memory_order_release);
+        if (!ShouldProbeDisconnectedXInputSlot(slot, GetTickCount64(), devGen)) {
+            return 0u;
+        }
+        const uint8_t ok = g_xinputPadIsConnectedHook->call<uint8_t>(self);
+        state.verifiedConnected.store(ok != 0u, std::memory_order_release);
+        return ok;
+    }
+
+    return g_xinputPadIsConnectedHook->call<uint8_t>(self);
+}
+
 void __fastcall Hooked_XInputPadRead(void* self, float dt, uint8_t pollOnly) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
     if (!std::isfinite(dt) || dt < 1e-4f) {
         dt = 1.0f / 30.0f;
     }
-    if (*g_xinputPadReadHook) {
-        g_xinputPadReadHook->call<void>(self, dt, pollOnly);
+    if (!*g_xinputPadReadHook) {
+        return;
+    }
+
+    uint32_t slot = 0xFFFFFFFFu;
+    uint32_t oldHandle = 0u;
+    bool hasSlotInfo = false;
+    if (self) {
+        const uintptr_t base = reinterpret_cast<uintptr_t>(self);
+        if (ru::seh::SafeReadU32(base + 0x08ULL, slot) &&
+            ru::seh::SafeReadU32(base + 0x0CULL, oldHandle) &&
+            slot < g_xinputSlotPollState.size()) {
+            hasSlotInfo = true;
+            if (oldHandle == 0u) {
+                g_xinputSlotPollState[slot].verifiedConnected.store(false, std::memory_order_release);
+                const uint32_t devGen = g_inputDeviceChangeGen.load(std::memory_order_acquire);
+                if (!ShouldProbeDisconnectedXInputSlot(slot, GetTickCount64(), devGen)) {
+                    return;
+                }
+            }
+        }
+    }
+
+    g_xinputPadReadHook->call<void>(self, dt, pollOnly);
+
+    if (hasSlotInfo) {
+        uint32_t newHandle = 0u;
+        if (ru::seh::SafeReadU32(reinterpret_cast<uintptr_t>(self) + 0x0CULL, newHandle)) {
+            auto& state = g_xinputSlotPollState[slot];
+            state.verifiedConnected.store(newHandle != 0u, std::memory_order_release);
+            if (oldHandle != 0u && newHandle == 0u) {
+                state.lastProbeTickMs.store(GetTickCount64(), std::memory_order_release);
+                state.lastProbeDeviceGen.store(
+                    g_inputDeviceChangeGen.load(std::memory_order_acquire),
+                    std::memory_order_release);
+            }
+        }
     }
 }
 
@@ -1089,6 +1201,9 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             if (g_suppressBufferedKeyboard.load(std::memory_order_acquire) && wParam != VK_F4) {
                 return 0;
             }
+            break;
+        case WM_DEVICECHANGE:
+            g_inputDeviceChangeGen.fetch_add(1u, std::memory_order_acq_rel);
             break;
         case WM_KILLFOCUS:
             ClearCachedInputOnFocusLoss();
@@ -2640,8 +2755,37 @@ void InstallDisplayAndInputHooks() {
         }
     }
 
+    // Gate XInputPad::isConnected (0x140347B90) to skip redundant XInputGetCapabilities probes
+    // on disconnected slots (until WM_DEVICECHANGE or 2s backoff) and already-connected slots.
+    if (!g_xinputPadIsConnectedHooked && ru::mem::IsMainExecutableRivalsX64()) {
+        static constexpr uint8_t kSigXInputPadIsConnected[16] = {
+            0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+            0xEC, 0x20, 0x33, 0xFF, 0x48, 0x8B, 0xD9, 0x39,
+        };
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeDxgiCalls, 200);
+        if (tx.AddInlineVerified(
+                g_xinputPadIsConnectedHook,
+                kAddrXInputPadIsConnected,
+                kAddrXInputPadIsConnectedEnd,
+                kSigXInputPadIsConnected,
+                sizeof(kSigXInputPadIsConnected),
+                reinterpret_cast<void*>(&Hooked_XInputPadIsConnected),
+                "XInputPad::isConnected",
+                true)) {
+            tx.Commit();
+            g_xinputPadIsConnectedHooked = true;
+            ru::log::Info("Input: Hooked XInputPad::isConnected at 0x%llX (WM_DEVICECHANGE + 2s disconnected backoff).",
+                          static_cast<unsigned long long>(kAddrXInputPadIsConnected));
+        } else {
+            tx.Rollback();
+            ru::log::Warn("Input: Failed to hook XInputPad::isConnected at 0x%llX.",
+                          static_cast<unsigned long long>(kAddrXInputPadIsConnected));
+        }
+    }
+
     // Guard XInputPad::read (0x14034A510) against dt <= 0 before 1.0f / dt so zero-dt calls
-    // never produce NaN and slam stick axes to -32768 / triggers to 0.
+    // never produce NaN and slam stick axes to -32768 / triggers to 0, and gate disconnected probes.
     if (!g_xinputPadReadHooked && ru::mem::IsMainExecutableRivalsX64()) {
         static constexpr uint8_t kSigXInputPadRead[16] = {
             0x48, 0x89, 0x5C, 0x24, 0x10, 0x57, 0x48, 0x83,
@@ -3078,6 +3222,7 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
         &g_resizeTargetHook,
         &g_applyWindowedMoveHook,
         &g_rawKeyboardUpdateHook,
+        &g_xinputPadIsConnectedHook,
         &g_xinputPadReadHook,
         &g_scaleformSetTexConfigHook,
     };
@@ -3133,6 +3278,7 @@ void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
         g_rawKeyboardUpdateHooked = false;
         g_postEnterFsHooked = false;
         g_rawInputTapHooksInstalled = false;
+        g_xinputPadIsConnectedHooked = false;
         g_xinputPadReadHooked = false;
         g_uiViewportScaleHooked = false;
         g_prepareViewHudRtHooked = false;
