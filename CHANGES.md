@@ -17,6 +17,7 @@
 | 4.2. | [Shadows, Lighting & Reflections](#42-shadows-lighting--reflections) |
 | 4.3. | [Ambient Occlusion, Auto-Exposure & Tonemapping](#43-ambient-occlusion-auto-exposure--tonemapping) |
 | 4.4. | [Depth of Field, Motion Blur & Depth Optimizations](#44-depth-of-field-motion-blur--depth-optimizations) |
+| 4.5. | [DirectX 11 RHI & Shader Optimizations](#45-directx-11-rhi--shader-optimizations) |
 | **5.** | **[Display, Swapchain & Low Latency](#5-display-swapchain--low-latency)** |
 | 5.1. | [High-DPI, Viewport Scaling & Swapchain](#51-high-dpi-viewport-scaling--swapchain) |
 | 5.2. | [Window Modes & Alt-Tab Stability](#52-window-modes--alt-tab-stability) |
@@ -57,7 +58,7 @@ Handles safe runtime injection, executable validation, DRM unpack detection, and
 - Pins the module in memory on attach so external `FreeLibrary` calls cannot unmap active hooks or threads
 - Defers hook installation past `Activation64.dll` decryption without holding Loader Lock so startup never deadlocks
   - detects unpack completion across 6 encrypted code and typeinfo probes via early IAT hooks, `DirectInput8Create`, and a fallback watchdog
-  - restores early IAT hooks and initializes all 52 subsystems in dependency order once decrypted
+  - restores early IAT hooks and initializes all 57 subsystems in dependency order once decrypted
 - Verifies `.pdata` function bounds and expected instruction bytes before every patch to prevent patching mismatched binaries
   - wraps multi-site installs in `HookTransaction` so partial verification failures roll back cleanly
   - uses cache-line-aligned striped call counters and atomic empty `SideTable` fast paths to prevent cross-core lock contention on parallel worker hooks
@@ -82,6 +83,9 @@ Unlocks the render framerate while keeping simulation locked at 30 Hz and preven
 - Extends `fb::isWindowVisible` to require foreground focus so Borderless and Windowed modes engage Frostbite's 10 FPS background throttle on Alt-Tab
 - Re-syncs 11 Frostbite settings containers via live reflection on Lua, settings, console flushes, and periodic Present checks so the engine cannot revert mod settings
   - caches validated `SettingsManager` container pointers across 500 ms ticks and throttles unchanged `GstInput` deadzone sync to 5 s to cut periodic overhead
+- Unlocks `JobManager`'s processor cap from 6 up to 16 logical cores (`JobSystemOpt`) to scale CPU workloads across modern multi-core CPUs
+  - raises general job worker priority from `BELOW_NORMAL` to `NORMAL` and elevates Render (`Job1`) and SP Server (`Job5`) to `ABOVE_NORMAL` to eliminate 2-level priority inversion
+  - clears sequential logical-core ideal hints on 8+ thread CPUs so Windows spreads workers across physical cores instead of clustering on SMT siblings
 
 ## 3. Full-Scene Frame Interpolation
 Interpolates vehicles, cameras, wheels, FX, drivers, aero, helicopters, projectiles, weapons, HUD, and world animations from 30 Hz simulation to native render FPS.
@@ -151,8 +155,7 @@ Interpolates vehicles, cameras, wheels, FX, drivers, aero, helicopters, projecti
   - normalizes `UIInputManager::updateActions` hold-repeat cadence above 30 FPS against the 30 FPS period so menu and EasyDrive scrolling stops speeding up at high FPS
 
 ## 4. Rendering & Graphics Upgrades
-Upgrades anti-aliasing, resolution scaling, shadows, reflections, ambient occlusion, auto-exposure, tonemapping, depth of field, motion blur, and GPU depth handling.
-- Precompiles mod HLSL shaders on a background worker into a hashed in-memory DXBC bytecode cache so first-frame render passes avoid synchronous `D3DCompile` stutters
+Upgrades anti-aliasing, resolution scaling, shadows, reflections, ambient occlusion, auto-exposure, tonemapping, depth of field, motion blur, and DirectX 11 RHI performance.
 
 ### 4.1. Anti-Aliasing & Resolution Scaling
 - Restores hidden `SMAA` (1x) and `SMAA T2x` options plus power-user `FXAA Low` and `FXAA Medium` tiers for cleaner anti-aliasing choices
@@ -191,12 +194,18 @@ Upgrades anti-aliasing, resolution scaling, shadows, reflections, ambient occlus
   - caches C2 (every 1/2/3 frames) and C3 (every 2/4/6 frames) with cadence staggering so refreshes never spike together
   - freezes cached slice matrices and frustums for clean seams and renders refreshed slices zero-copy directly into cached targets
   - invalidates immediately on Photo Mode, sun rotation, camera displacement, or settings changes to prevent stale shadows
+- Replaces `DeferredPointLightCS` with an optimized tiled-lighting compute shader and removes Frostbite's Intel GPU blacklist (`TiledLightsFix`) to speed up point lighting and enable Intel Arc support
+  - adds true 6-plane tile frustum culling, per-tile non-sky `[minD, maxD]` with a 32-bit 2.5D Z-bitmask, empty-tile early-out, and per-light attenuation/NdotL guards to eliminate light pop-out and silhouette overdraw
+  - fixes `+0.5` pixel-center reconstruction and YCbCr car-paint F0 decoding, removes the 512-light input cap, and guards against MSAA targets
 - Adds the `Unleashed` Reflection Quality tier raising dynamic car cubemaps to `1024x1024` with 512px envmap shadows for crisper car reflections
 - Restores `DynamicEnvmapShadowResolution = 512` on High and Ultra presets to undo `Graphics.lua` downgrading it to `256`
 - Amortizes dynamic reflection cubemaps to 3 faces per frame (`DynamicEnvmapOpt`) to cut cubemap CPU and GPU cost in half
   - alternates `{+X, -X, +Y}` and `{+Z, -Z, -Y}` triplets while flushing all 6 faces on Photo Mode, cold start, resolution change, or > 20 m teleport
   - reprojects stale faces before `GenerateMips` using a 3-step depth-guided parallax shader with disocclusion guarding to prevent reflection lag
+  - forces the dynamic envmap depth cubemap to 1 mip with a matching DSV array-slice decoder to reclaim 2-8 MiB of unused VRAM
   - skips `DynamicEnvmapShadow` CPU builds and GPU draws when the camera is stationary (`< 0.15 m`) and the sun has not moved
+- Scales planar road reflection resolution dynamically to half resolution on dry inland roads (`PlanarReflectionOpt`) to cut GPU cost without degrading wet roads or water
+  - keeps full `0.4x` planar resolution when weather is wet, on coastal water or mirror surfaces, on bridges/overpasses (> 4 m), in Hideout/Garage, or in Photo Mode
 
 ### 4.3. Ambient Occlusion, Auto-Exposure & Tonemapping
 - Unlocks hidden full-resolution `HBAO Full` (`HbaoHalfResEnable = 0`) for sharper vanilla ambient occlusion
@@ -205,6 +214,7 @@ Upgrades anti-aliasing, resolution scaling, shadows, reflections, ambient occlus
   - builds a 5-mip `R16F` depth-aware pyramid in one compute dispatch for edge-preserving horizon marching
   - runs a pixel-aligned half-res 48-tap march with Hilbert noise, geometric normal cone-clamping, contiguous occluder solidness, foliage fade, and 32-bit visibility bitmasks to prevent raindrop spikes and halos
   - denoises in a single LDS 5x5 plane-compensated bilateral pass and upsamples at full resolution with Jimenez multi-bounce colored AO
+  - lazily defers stock `HbaoSystem` render-target allocation while VBAO is active to reclaim 47 MiB at 1080p and 190 MiB at 4K (allocating on demand if switched back)
 - Replaces Frostbite's sparse pixel-skipping auto-exposure with a 2-pass 100%-coverage FP32 compute reduction to eliminate flickering exposure jumps
   - filters non-finite NaN/Inf pixels and fixes cold-start dark snaps and `WAS_STILL_DRAWING` corruption via a generation-tagged 4-slot staging ring
   - makes exposure adaptation framerate-independent (`1 - exp(-dt / adjustTime)`) so light-to-dark transitions match 30 FPS speed
@@ -226,6 +236,15 @@ Upgrades anti-aliasing, resolution scaling, shadows, reflections, ambient occlus
   - bypasses velocity, mask, and motion blur passes before `buildDrawPasses` on stationary frames to save GPU time without affecting burnouts or rolling shots
 - Enables `WorldRenderSettings.ReadOnlyDepthEnable = 1` and marks `DecalVolumeRenderer`'s `RenderTargetSet` read-only to eliminate the redundant full-res depth copy
 
+### 4.5. DirectX 11 RHI & Shader Optimizations
+- Precompiles mod HLSL shaders on a background worker into a hashed in-memory DXBC bytecode cache so first-frame render passes avoid synchronous `D3DCompile` stutters
+- Passes `D3D11_ASYNC_GETDATA_DONOTFLUSH` in `Dx11RenderDevice::beginFrameAndWaitGpuFence`'s spin loop to stop redundant per-iteration GPU command-buffer flushes
+- Restores DX11.1 constant buffer offsetting and `WRITE_NO_OVERWRITE` instancing (`Dx11RhiOpt`) to reduce CPU draw-submission overhead
+  - fixes both `DxConstantBufferPool::releaseMapping` mutex leaks and initializes uninitialized `m_frameIndex` in `DxConstantBufferPool::ctor`
+  - releases DX11 thread ownership across `WorldRenderer::buildDrawPasses` cull-job waits so async `shaderProcessJob` workers run concurrently without worker-exhaustion deadlocks
+- Skips dead debug `StringBuilder` formatting in `Dx11RenderContext::clear` to eliminate wasted per-clear CPU string work
+- Eliminates `+1` COM refcount leaks across all 4 `DxStateCache::get*State` caches and `Dx11RenderContext::setSamplerState` so D3D11 state objects stop leaking permanently
+
 ## 5. Display, Swapchain & Low Latency
 Fixes High-DPI scaling, upgrades DXGI presentation, stabilizes Alt-Tab across all window modes, and integrates AMD Anti-Lag 2 and NVIDIA Reflex.
 
@@ -246,15 +265,15 @@ Fixes High-DPI scaling, upgrades DXGI presentation, stabilizes Alt-Tab across al
   - enforces `WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX` and `WS_EX_APPWINDOW` on Borderless windows so Alt-Tab and taskbar restore work cleanly while preserving DirectFlip
   - periodically re-strips restored borders and blocks vanilla `MoveWindow(0, 0)` so Borderless stays aligned
   - centers Windowed mode with DPI-aware `AdjustWindowRectExForDpi` borders
-  - enforces taskbar-restorable styles in Fullscreen and minimizes automatically on `WM_ACTIVATEAPP` focus loss
+  - applies `WS_SYSMENU`, `WS_MINIMIZEBOX`, and `WS_EX_APPWINDOW` on the window owner thread after fullscreen `CreateSwapChain`, `SetFullscreenState(TRUE)`, and before minimize so Alt-Tab and taskbar restore work reliably without racing DXGI transitions
   - dispatches cross-thread window positioning via a threadpool worker to avoid load-time `WM_SIZE` deadlocks
   - honestly rejects `SetFullscreenState(TRUE)` in Borderless/Windowed to prevent shrunken 75% UI and overlay deadlocks
   - self-heals `Dx11Screen` backbuffer/UI safe-rect drift, recovers initial boot foreground focus within 3.5 s, and preserves ANSI/Unicode `WndProc` semantics
 
 ### 5.3. AMD Anti-Lag 2 & NVIDIA Reflex
 - Integrates zero-SDK AMD Radeon Anti-Lag 2 (DX11) to lower input latency and provide driver-level frame capping on supported AMD GPUs
-  - skips driver calls during swapchain transitions to avoid `ResizeBuffers` races
-  - explicitly disengages (`eMode = 2`) on focus loss, occlusion, or device loss to prevent Alt-Tab TDRs and falls back to Frostbite's limiter on fault
+  - serializes Anti-Lag 2 mode and `maxFPS` state transitions onto `Dx11Render` outside `Present` (with immediate-context flush before disengage and 250 ms focus-return debounce) so driver globals are never mutated concurrently
+  - drains in-flight waits during swapchain transitions, disengages (`eMode = 2`) on focus loss, occlusion, or device loss to prevent Alt-Tab TDRs, and falls back to Frostbite's limiter on fault
 - Integrates zero-dependency NVIDIA Reflex (DX11) (`Off`, `On`, `On + Boost`) to lower input latency and provide driver-level frame capping on supported NVIDIA GPUs
   - wires all 7 Reflex latency markers across simulation, input, render-submit, and present via a cross-thread FrameID FIFO
   - registers the official `PCLStatsTraceLoggingProvider` ETW provider and ping thread so NVIDIA Overlay, FrameView, and PresentMon report live PC Latency
@@ -264,6 +283,7 @@ Fixes dropped fast taps, zero-`dt` gamepad glitches, deadzone rigidity, backgrou
 - Fixes `Win32RawKeyboard::wndProc` and `Win32RawMouse::wndProc` wiping the `wentDown` bit on same-frame release so sub-33 ms fast taps are never dropped
   - promotes `wentDown | wentUp` frames in `Win32RawKeyboard::update` and clears cached keyboard/mouse state on focus loss to prevent stuck inputs
 - Guards `XInputPad::read` against `dt < 1e-4` or non-finite values so `1 / dt` NaNs never slam sticks to `-32768`
+- Gates disconnected `XInputGetCapabilities` polling on `WM_DEVICECHANGE` notifications with a 2 s backoff (and skips redundant checks on connected pads) to eliminate per-frame XInput polling stalls
 - Makes controller thumbstick deadzone adjustable (`0%..30%`), updating `ClientSettings` center and axial deadzones plus existing `GstInput` profile overrides
 - Adds 4-motor Xbox One / Series Impulse Triggers via dynamic WinRT `Windows.Gaming.Input` using *Need for Speed Unbound*'s trigger rules
   - drives LT brake lockup and RT wheelspin from 4-wheel ground-contact-gated longitudinal slip past a 20% trigger pull gate
@@ -336,6 +356,7 @@ Adds a native Frostbite-UI photo suite, instant Quick Snapshot, camera rig with 
 - Adds a 3-tab native Frostbite Effects Drawer covering camera optics, color grading, and world/car controls
   - adds Camera tab controls for focal length, roll, aperture (`f/1.4..f/22`), `Auto`/`Car`/`Manual` focus (`500 m` disables DoF), vignette without edge blur, crisp 35mm film grain, full-res radial chromatic aberration, and lens flare
   - extracts all 20 shipped Redview County 3D LUTs read-only from game archives (`HP2.toc`/`HP2.sb`/`cas.cat`, respecting Frosty `-dataPath`) for native `0..100%` filter blending
+  - scopes sentinel LUT lock/unlock interception strictly to `ColorGradingUpdater` so generic texture lock calls incur zero hook overhead
   - adds Color tab controls for LUT filter/strength, `1/3 EV` exposure (`-3.0..+3.0 EV`), tonemapper (`Default`/`AgX`/`GT7`), bloom, saturation, contrast, RGB tints, and hue shift
   - adds World & Car tab controls for camera mode, pause, slow-motion, time of day, rain, snow, independent GPU car wetness, driver visibility, lights, Cop-only sirens, live-probed active aero/airbrake states, composition guides (`Rule of Thirds`, `Golden Ratio`, `2.39:1`, `4:5`), capture scale, and reset
 - Adds pause-safe world staging, car controls, culling bypass, and LOD0 locking so shots stay consistent while paused
@@ -454,10 +475,12 @@ Fixes shipped physics, camera, particle, breakable debris, open-world streaming,
   - fixes vanilla `ClientNOSComponent::consumeNos` applying `dt` twice so NOS stops losing thrust in slow-mo or spiking on frame hitches
   - scales all 21 hardcoded `1/30f` `SimpleUpdater_*::tick` updaters by `TimeScale` so explosions, homing, targeting, helis, health, triggers, and events step properly in slow-motion
   - clamps Attack Helicopter flight PID `dt * 30` alpha to prevent flight-path divergence on frame hitches
-- Fixes Havok physics engine bugs (`HavokPhysicsFix`) to reduce tunneling and physics corruption
+- Fixes Havok physics engine bugs and multi-threading bottlenecks (`HavokPhysicsFix`) to reduce tunneling, contention, and physics frame time
   - patches 4 `hkMotionUtil` runaway/NaN velocity resets to write zero instead of injecting `(1.0, 0, 0, 0)` drift and spin
   - raises `hkpWorldCinfo::m_sizeOfToiEventQueue` from `250` to `1024` to reduce CCD tunneling during pileups and breakable cascades
   - guards missing closing `']'` NULL pointer crashes in `hkClassMember::getSubtypeFromName`
+  - enables 1-2 multi-threaded worker threads on Client and Server Havok worlds (serializing `RaceVehicleContactListener` and `MassThresholdContactListener` safely) to speed up physics stepping
+  - replaces 6 bus-locking `lock xadd` spin polls in `HavokAsyncStepper` and 2 in the AI Worker with read-only TTAS loads to eliminate cross-core cache-line contention
 
 ### 12.2. Camera, Wheel, Loose-Part & Particle Fixes
 - Fixes Hideout origin snaps and 16 shipped Cinebot and ExternalDriving camera bugs
@@ -486,17 +509,21 @@ Fixes shipped physics, camera, particle, breakable debris, open-world streaming,
   - raises breakable launch-speed cap from `80 mph` to `~246 mph` (`110 m/s`) and Havok debris activation budget from `2..6` to `8..16` pieces/frame
   - reorders `DebrisManager::update` to poll Havok transforms before pushing mesh instances to eliminate 1-frame render lag
   - drains the deferred debris collision-layer queue at most once per frame and scales its 3-retry cap (`3..250`) by render `dt` to keep vanilla's 100 ms separation window without ghosting shards
-  - scales `DeferredMemberCreator` (3 ms) and `DeferredMemberDestroyer` (5 ms) main-thread QPC budgets above 60 FPS (minimum 1 member/frame) to prevent destruction frame spikes at 120-240 FPS
+  - bounds `DeferredMemberCreator` and `DeferredMemberDestroyer` under a shared frame-keyed QPC budget with overshoot amortization above 60 FPS and adds capacity loop guards on `ClientStaticModelGroupEntity` to prevent destruction spikes and infinite loops
 
 ### 12.3. Streaming, Terrain, Renderer & Scaleform Fixes
 - Fixes `CasBundleCache` streaming UAF and cursor races to eliminate open-world streaming crashes
   - locks bundle lookups and refcount-pins `CasBundleBuffer` instances with deferred eviction so concurrent threads cannot free active buffers
   - stops live cursor stomping and isolates per-`SubStream` cursors in an O(1) shared-lock hash map using overlapped explicit-offset `ReadFile` I/O
-- Initializes streaming Enlighten GI GPU atlas textures (`0x00` chroma/luma, `0xFF` direction) in `EnlightenDatabase::ctor` to eliminate cyan/pink distant-mountain VRAM corruption
+- Optimizes and stabilizes Enlighten global illumination (`EnlightenFix`) to eliminate VRAM corruption and render-thread stalls
+  - initializes streaming Enlighten GI atlas textures (`0x00` chroma/luma, `0xFF` direction) in `EnlightenDatabase::ctor` to eliminate cyan/pink distant-mountain VRAM corruption
+  - replaces blocking spotlight visibility `MAP_READ` calls with a 4-slot async staging ring so `Dx11Render` never stalls waiting on the GPU
+  - defers radiosity atlas uploads by up to 3 frames when the solver job is still running and joins in-flight jobs in `EnlightenRuntime::~dtor` and `removeDatabase` to prevent stalls and UAFs
 - Clones validated NavPower `.bfx` resources into 64-byte-aligned persistent shadows on `bfxSpace::AddResource` in a single pass and frees them only after `RemoveResource` unlinks to eliminate high-FPS AI Worker Thread UAF crashes
 - Replaces `GenericEntityRenderer::collectDrawLists`'s unchecked 256-entry stack buffer with a two-pass arena allocation and OOM NULL guard to prevent stack buffer overflows
-- Guards `TextureStreamingManager` and `MeshStreamingManager` fixed pools to stop streaming overflow crashes
+- Guards and paces `TextureStreamingManager` and `MeshStreamingManager` (`StreamingPoolFix`) to stop overflow crashes and driving upload hitches
   - compacts `TextureStreamingManager` dual-ended watermarks on unregister and register overflow, bounds-checks the pending upload queue, and rejects invalid handles on unregister
+  - fixes `TextureStreamingManager::processPendingUploads` bypassing its byte budget on sync creates and paces driving uploads to 2 MiB and 1.5 ms per frame while keeping loading bursts uncapped
   - bounds-checks `MeshStreamingManager` `m_meshSlots` (2,048) and `m_pendingStreamIn` (2,048)
 - Hardens terrain virtual texturing and streaming for high FPS and high-speed driving
   - scales `TerrainTextureTree` and `TerrainStreamingTree` tile-retirement wait counts by render FPS (`6..20` frames) so the CPU never overwrites tiles the GPU is still sampling
@@ -504,9 +531,10 @@ Fixes shipped physics, camera, particle, breakable debris, open-world streaming,
   - caps `PatchSlotCount` at `736` (preventing `evictUnusedTiles` stack overflow) and `TextureClodFrameCount` at `15` (preventing 4-bit wrap)
   - zeroes `TerrainIndirectionTexture::init` CPU mips, initializes finite `-1e9f` cascade origins, and self-heals non-finite origins in `TerrainVtIndir` so clipmap population never stalls
   - `dt`-scales `VisualTerrain::update`'s camera velocity EMA and caps its LOD-center extrapolation divisor at `>= 1/30` s so terrain LOD extrapolation stays accurate above 30 FPS
-- Fixes Scaleform AS2 memory-safety crashes (`ScaleformFix`)
+- Fixes Scaleform AS2 memory-safety crashes and driving HUD CPU overhead (`ScaleformFix`)
   - caps `GASMovieClipProto::BeginGradientFillImpl` stop counts at `0xFFFF` and bounds/null-checks sparse AS2 gradient arrays
   - verifies a NUL terminator in `GASActionBuffer::ProcessDeclDict` before `CreateString` calls `strlen()`
+  - paces driving HUD `GFxMovieRoot::Advance` to 60 Hz above 65 FPS while keeping `Display()` every frame and running menus, Hideout, Pause, Photo Mode, and loading screens at native render FPS
 
 ## 13. Diagnostics & Logging
 Provides crash unwinding, frame-stall detection, deadlock-safe logging, and SEH fault tracking.
