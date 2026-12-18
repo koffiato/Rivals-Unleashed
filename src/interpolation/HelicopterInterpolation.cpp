@@ -273,8 +273,21 @@ std::atomic<DeletingDtorFn>      g_origHeliDtor{nullptr};
 std::atomic<OnInitFn>            g_origHeliOnInit{nullptr};
 std::atomic<OnDeinitFn>          g_origHeliOnDeinit{nullptr};
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookInline> g_heliUpdateHook{};
+ru::NoDestruct<SafetyHookMid>    g_heliPidAlphaClampHook{};
 std::atomic<HeliRepApplyStateFn> g_origHeliRepApplyState{nullptr};
+
+// AIW-01: Attack Helicopter flight PID (sub_140883CB0, .pdata 0x140883CB0..0x140884EE4):
+// 0x1408845D4 multiplies dt by 30.0f and 0x1408845E7 computes 1.0f - (dt * 30.0f) without clamping,
+// flipping the PID smoothing weight negative on any hitch > 33.3 ms.
+constexpr uintptr_t kAddrHeliPidStart         = 0x140883CB0ULL;
+constexpr uintptr_t kAddrHeliPidEnd           = 0x140884EE4ULL;
+constexpr uintptr_t kAddrHeliPidAlphaSite     = 0x1408845DCULL;
+constexpr uint8_t   kSigHeliPidAlpha[8]       = {
+    0x0F, 0x5D, 0xE3,                         // minps xmm4, xmm3
+    0x0F, 0x29, 0x64, 0x24, 0x40,             // movaps [rsp + 0x40], xmm4
+};
 
 std::atomic<uint32_t> g_activeHookCalls{0};
 struct ScopedHeliHookCall {
@@ -1618,13 +1631,31 @@ void ApplyHelicopterInterpolation() {
     if (origHeliOnDeinit)      g_origHeliOnDeinit.store(reinterpret_cast<OnDeinitFn>(origHeliOnDeinit), std::memory_order_release);
     if (origHeliRepApplyState) g_origHeliRepApplyState.store(reinterpret_cast<HeliRepApplyStateFn>(origHeliRepApplyState), std::memory_order_release);
 
+    // 3. AIW-01: Clamp Attack Helicopter flight PID (dt * 30.0f) to [0, 1] to prevent hitch divergence.
+    bool heliPidClampOk = false;
+    if (VerifyPdataFunctionBounds(kAddrHeliPidStart, kAddrHeliPidEnd) &&
+        VerifyBytes(kAddrHeliPidAlphaSite, kSigHeliPidAlpha, sizeof(kSigHeliPidAlpha))) {
+        auto mid = safetyhook::MidHook::create(
+            reinterpret_cast<void*>(kAddrHeliPidAlphaSite),
+            [](SafetyHookContext& ctx) {
+                ScopedHeliHookCall activeGuard;
+                const float alpha = ctx.xmm1.f32[0];
+                ctx.xmm1.f32[0] = std::isfinite(alpha) ? (std::clamp)(alpha, 0.0f, 1.0f) : 1.0f;
+            });
+        if (mid) {
+            *g_heliPidAlphaClampHook = std::move(*mid);
+            heliPidClampOk = true;
+        }
+    }
+
     ru::log::Info(
         "HelicopterInterpolation: enabled physics-isolated frame interpolation on "
         "ClientVehicleWeaponProjectileEntity (0x%llX) + ClientAttackHeliEntity (0x%llX) + "
-        "ClientVehicleHeliProjectileReplicationComponent::vt[42] (0x%llX).",
+        "ClientVehicleHeliProjectileReplicationComponent::vt[42] (0x%llX) [pidHitchClamp=%d].",
         static_cast<unsigned long long>(kVtableProjectileEntity),
         static_cast<unsigned long long>(kVtableAttackHeliEntity),
-        static_cast<unsigned long long>(kVtableHeliRepComp));
+        static_cast<unsigned long long>(kVtableHeliRepComp),
+        heliPidClampOk ? 1 : 0);
 }
 
 void ShutdownHelicopterInterpolation() {
@@ -1642,6 +1673,9 @@ void ShutdownHelicopterInterpolation() {
     }
     g_patchedVtableSlotCount = 0;
 
+    if (*g_heliPidAlphaClampHook) {
+        (void)g_heliPidAlphaClampHook->disable();
+    }
     if (*g_heliUpdateHook) {
         g_heliUpdateHook->disable();
     }
@@ -1658,6 +1692,9 @@ void ShutdownHelicopterInterpolation() {
     ReleaseSRWLockExclusive(&g_heliLinkLock);
 
     if (drained) {
+        if (*g_heliPidAlphaClampHook) {
+            g_heliPidAlphaClampHook->reset();
+        }
         g_heliUpdateHook->reset();
         g_projectileStates->Clear();
         g_origProjDtor.store(nullptr, std::memory_order_release);
