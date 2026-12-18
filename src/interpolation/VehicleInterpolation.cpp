@@ -633,6 +633,11 @@ constexpr uintptr_t kAddrSuspSolveChunkStart      = 0x140CB29CFULL;
 constexpr uintptr_t kAddrSuspSolveChunkEnd        = 0x140CB2ED3ULL;
 constexpr uintptr_t kAddrSuspSolveSite            = 0x140CB2BA6ULL;
 constexpr uintptr_t kAddrSuspSolveResume          = 0x140CB2BC8ULL;
+constexpr uintptr_t kAddrSuspDamperBlowoffSite    = 0x140CB2D32ULL;
+
+constexpr uintptr_t kAddrShoveApplyChunkStart     = 0x14058921DULL;
+constexpr uintptr_t kAddrShoveApplyChunkEnd       = 0x14058966FULL;
+constexpr uintptr_t kAddrShoveApplySite           = 0x14058923BULL;
 
 constexpr uintptr_t kAddrForceFieldCompute        = 0x1407BA1D0ULL;
 constexpr uintptr_t kAddrForceFieldComputeEnd     = 0x1407BA216ULL;
@@ -693,12 +698,14 @@ constexpr uintptr_t kAddrConsumeNosForceSite      = 0x14081DA63ULL;
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid>    g_suspSlowMoHook{};
+std::atomic<bool>                g_suspDamperClampPatched{false};
 ru::NoDestruct<SafetyHookInline> g_forceFieldComputeHook{};
 ru::NoDestruct<SafetyHookMid>    g_forceFieldVehPosHook{};
 ru::NoDestruct<SafetyHookMid>    g_projAttachSyncHook{};
 ru::NoDestruct<SafetyHookMid>    g_physModImpulseTfHook{};
 ru::NoDestruct<SafetyHookMid>    g_physModImpulseDivHook{};
 ru::NoDestruct<SafetyHookMid>    g_contactDecayHook{};
+ru::NoDestruct<SafetyHookMid>    g_shoveApplyScaleHook{};
 ru::NoDestruct<SafetyHookMid>    g_wheelSpinSlowMoHook{};
 ru::NoDestruct<SafetyHookMid>    g_consumeNosDtHook{};
 
@@ -730,16 +737,23 @@ void OnSuspensionSolveGainMid(SafetyHookContext& ctx) {
     if (!ru::seh::SafeReadF32(ctx.rdi + 0x154ULL, subDt) || !std::isfinite(subDt)) {
         return;
     }
-    const float baseGain = std::isfinite(ctx.xmm14.f32[0]) ? ctx.xmm14.f32[0] : 0.3f;
-    const float rawGain  = (subDt > 1e-6f) ? (baseGain + (0.008f / subDt)) : 2.0f;
-    if (rawGain > 1.0f) {
-        // Clamp effective gain <= 1.0f so parked/braked suspension never overshoots or explodes
-        // under Photo Mode or crash slow-motion (TimeScale < 0.69).
-        const float clampedVal = ctx.xmm2.f32[0] + ctx.xmm1.f32[0];
-        ctx.xmm6.f32[0] = clampedVal;
-        (void)ru::seh::WriteFieldSafeNoProtect<float>(ctx.rbx, clampedVal);
-        ctx.rip = kAddrSuspSolveResume;
+    // At nominal 30 Hz (2 substeps/tick => subDt == 1/60 s), vanilla gain = 0.3 + 0.008 / (1/60)
+    // == 0.780f (retention = 0.220f). Leave nominal 30 Hz bit-exact; under slow-mo or hitches,
+    // use exact exponential gain 1 - 0.22^(60 * subDt) instead of clamping gain to 1.0 (which
+    // disabled filtering completely for TimeScale < 0.69 and fed raycast noise into the damper).
+    constexpr float kNominalSubDt = 1.0f / 60.0f;
+    if (std::fabs(subDt - kNominalSubDt) <= 1e-5f) {
+        return;
     }
+    const float baseGain = std::isfinite(ctx.xmm14.f32[0]) ? ctx.xmm14.f32[0] : 0.3f;
+    const float retain30 = (std::clamp)(1.0f - (baseGain + 0.48f), 1e-4f, 0.9999f);
+    const float expGain  = (subDt > 1e-6f)
+        ? (1.0f - std::pow(retain30, (std::clamp)(subDt * 60.0f, 1e-4f, 4.0f)))
+        : 0.0f;
+    const float filteredVal = ctx.xmm2.f32[0] + ctx.xmm1.f32[0] * expGain;
+    ctx.xmm6.f32[0] = filteredVal;
+    (void)ru::seh::WriteFieldSafeNoProtect<float>(ctx.rbx, filteredVal);
+    ctx.rip = kAddrSuspSolveResume;
 }
 
 void __fastcall hkForceFieldComputeForceAndMag(
@@ -1097,6 +1111,23 @@ void OnContactDecayMid(SafetyHookContext& ctx) {
     ctx.rip = kAddrContactDecayResume;
 }
 
+void OnShoveApplyScaleMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePhysicsFixCalls);
+    // PHYS-03: Pair OnContactDecayMid (r = 0.9^(dt*30)) with (1 - r) / 0.1 scaling on persistent
+    // lateralShoveDelta ([rax+0x330], already loaded into xmm7 before one-shot +0x350 is added at
+    // 0x140589240). Preserves exact geometric-series impulse sum == 10.0 * v0 at every dt (bit-exact
+    // 1.0x at 30 Hz TimeScale=1.0) and eliminates the 4x..19x slow-mo shove explosion.
+    const float dt = ctx.xmm6.f32[0];
+    if (std::isfinite(dt) && dt >= 0.0f && std::fabs(dt - (1.0f / 30.0f)) > 1e-5f) {
+        const float r     = std::pow(0.9f, (std::clamp)(dt * 30.0f, 0.0f, 4.0f));
+        const float scale = (1.0f - r) / 0.1f;
+        ctx.xmm7.f32[0] *= scale;
+        ctx.xmm7.f32[1] *= scale;
+        ctx.xmm7.f32[2] *= scale;
+        ctx.xmm7.f32[3] *= scale;
+    }
+}
+
 float ReadActiveTimeScaleSafe() noexcept {
     uintptr_t gts = 0ULL;
     float ts = 1.0f;
@@ -1182,6 +1213,16 @@ void InstallSlowMoPhysicsFixes() {
     static constexpr uint8_t kSigSuspSolve[11] = {
         0xF3, 0x0F, 0x59, 0x0D, 0x6E, 0x17, 0x9B, 0x00, // mulss xmm1, [0x14166431c] (0.008f)
         0x0F, 0x28, 0xC6,                               // movaps xmm0, xmm6
+    };
+    static constexpr uint8_t kSigSuspDamperBlowoff[4] = {
+        0x41, 0x0F, 0x28, 0xF9,                         // movaps xmm7, xmm9 (zeroes damperForce)
+    };
+    static constexpr uint8_t kPatchSuspDamperClamp[4] = {
+        0x0F, 0x28, 0xF8, 0x90,                         // movaps xmm7, xmm0; nop (clamps to maxForce)
+    };
+    static constexpr uint8_t kSigShoveApplyScale[12] = {
+        0x45, 0x0F, 0x29, 0x43, 0xB8,                   // movaps xmmword ptr [r11 - 0x48], xmm8
+        0x0F, 0x58, 0xB8, 0x50, 0x03, 0x00, 0x00,       // addps xmm7, xmmword ptr [rax + 0x350]
     };
     static constexpr uint8_t kSigForceFieldCompute[16] = {
         0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x08, 0x48,
@@ -1297,14 +1338,34 @@ void InstallSlowMoPhysicsFixes() {
         }
     }
 
-    bool contactDecayOk = false;
+    bool suspDamperClampOk = false;
     if (ru::hooks::VerifyFunctionPdataContaining(
-            kAddrContactDecaySite, kAddrContactDecayStart, kAddrContactDecayEnd, "RaceVehicleContactListener::decayPostStep", true)) {
+            kAddrSuspDamperBlowoffSite, kAddrSuspSolveChunkStart, kAddrSuspSolveChunkEnd, "RaceCarChassis::solveSuspensionCore(damperClamp)", true) &&
+        ru::mem::PatchBytesVerified(
+            kAddrSuspDamperBlowoffSite,
+            kSigSuspDamperBlowoff,
+            kPatchSuspDamperClamp,
+            sizeof(kSigSuspDamperBlowoff),
+            "RaceCarChassis::solveSuspensionCore(damperClamp)")) {
+        g_suspDamperClampPatched.store(true, std::memory_order_release);
+        suspDamperClampOk = true;
+    }
+
+    bool contactDecayOk = false;
+    bool shoveApplyOk   = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrContactDecaySite, kAddrContactDecayStart, kAddrContactDecayEnd, "RaceVehicleContactListener::decayPostStep", true) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrShoveApplySite, kAddrShoveApplyChunkStart, kAddrShoveApplyChunkEnd, "RaceVehicle::applyPhysicsOutput(shoveScale)", true)) {
         ru::hooks::HookTransaction tx;
         tx.SetDrainCounter(&g_activePhysicsFixCalls, 200);
-        if (tx.AddMidVerified(g_contactDecayHook, kAddrContactDecaySite, kSigContactDecay, sizeof(kSigContactDecay), &OnContactDecayMid, "RaceVehicleContactListener::decayPostStep")) {
+        if (tx.AddMidVerified(g_contactDecayHook, kAddrContactDecaySite, kSigContactDecay, sizeof(kSigContactDecay), &OnContactDecayMid, "RaceVehicleContactListener::decayPostStep") &&
+            tx.AddMidVerified(g_shoveApplyScaleHook, kAddrShoveApplySite, kSigShoveApplyScale, sizeof(kSigShoveApplyScale), &OnShoveApplyScaleMid, "RaceVehicle::applyPhysicsOutput(shoveScale)")) {
             tx.Commit();
             contactDecayOk = true;
+            shoveApplyOk   = true;
+        } else {
+            tx.Rollback();
         }
     }
 
@@ -1350,20 +1411,30 @@ void InstallSlowMoPhysicsFixes() {
         }
     }
 
-    if (!suspOk && !forceFieldOk && !forceFieldVehPosOk && !projAttachSyncOk && !physModImpulseTfOk && !physModImpulseDivOk && !contactDecayOk && !wheelSpinOk && !consumeNosOk && simpleUpdatersOk == 0u) {
+    if (!suspOk && !suspDamperClampOk && !forceFieldOk && !forceFieldVehPosOk && !projAttachSyncOk && !physModImpulseTfOk && !physModImpulseDivOk && !contactDecayOk && !shoveApplyOk && !wheelSpinOk && !consumeNosOk && simpleUpdatersOk == 0u) {
         g_physicsFixesInstalled.store(false, std::memory_order_release);
     }
 
     ru::log::Info(
-        "VehicleInterpolation: slow-mo physics fixes installed (suspGain=%d, forceField=%d, forceFieldCoM=%d, projAttach=%d, physModTf=%d, physModDiv=%d, contactDecay=%d, wheelSpin=%d, nosDt=%d, simpleUpdaters=%u/%zu).",
-        suspOk ? 1 : 0, forceFieldOk ? 1 : 0, forceFieldVehPosOk ? 1 : 0, projAttachSyncOk ? 1 : 0,
-        physModImpulseTfOk ? 1 : 0, physModImpulseDivOk ? 1 : 0, contactDecayOk ? 1 : 0, wheelSpinOk ? 1 : 0, consumeNosOk ? 1 : 0,
+        "VehicleInterpolation: slow-mo physics fixes installed (suspGain=%d, damperClamp=%d, forceField=%d, forceFieldCoM=%d, projAttach=%d, physModTf=%d, physModDiv=%d, contactDecay=%d, shoveScale=%d, wheelSpin=%d, nosDt=%d, simpleUpdaters=%u/%zu).",
+        suspOk ? 1 : 0, suspDamperClampOk ? 1 : 0, forceFieldOk ? 1 : 0, forceFieldVehPosOk ? 1 : 0, projAttachSyncOk ? 1 : 0,
+        physModImpulseTfOk ? 1 : 0, physModImpulseDivOk ? 1 : 0, contactDecayOk ? 1 : 0, shoveApplyOk ? 1 : 0, wheelSpinOk ? 1 : 0, consumeNosOk ? 1 : 0,
         simpleUpdatersOk, kSimpleUpdaterSlowMoCount);
 }
 
 void ShutdownSlowMoPhysicsFixes() noexcept {
     if (!g_physicsFixesInstalled.exchange(false, std::memory_order_acq_rel)) {
         return;
+    }
+    if (g_suspDamperClampPatched.exchange(false, std::memory_order_acq_rel)) {
+        static constexpr uint8_t kSigSuspDamperBlowoff[4] = { 0x41, 0x0F, 0x28, 0xF9 };
+        static constexpr uint8_t kPatchSuspDamperClamp[4] = { 0x0F, 0x28, 0xF8, 0x90 };
+        (void)ru::mem::PatchBytesVerified(
+            kAddrSuspDamperBlowoffSite,
+            kPatchSuspDamperClamp,
+            kSigSuspDamperBlowoff,
+            sizeof(kSigSuspDamperBlowoff),
+            "RaceCarChassis::solveSuspensionCore(restoreDamper)");
     }
     if (*g_suspSlowMoHook) {
         (void)g_suspSlowMoHook->disable();
@@ -1385,6 +1456,9 @@ void ShutdownSlowMoPhysicsFixes() noexcept {
     }
     if (*g_contactDecayHook) {
         (void)g_contactDecayHook->disable();
+    }
+    if (*g_shoveApplyScaleHook) {
+        (void)g_shoveApplyScaleHook->disable();
     }
     if (*g_wheelSpinSlowMoHook) {
         (void)g_wheelSpinSlowMoHook->disable();
@@ -1418,6 +1492,9 @@ void ShutdownSlowMoPhysicsFixes() noexcept {
         }
         if (*g_contactDecayHook) {
             g_contactDecayHook->reset();
+        }
+        if (*g_shoveApplyScaleHook) {
+            g_shoveApplyScaleHook->reset();
         }
         if (*g_wheelSpinSlowMoHook) {
             g_wheelSpinSlowMoHook->reset();
