@@ -1448,7 +1448,8 @@ bool ResolveMismatchedDepthArraySliceSeh(
             return false;
         }
         const uint32_t depthMips = *reinterpret_cast<const uint32_t*>(depthTexAddr + kOffDx11TexMipCount);
-        if (depthMips != 1u) {
+        const uint32_t depthType = *reinterpret_cast<const uint32_t*>(depthTexAddr + kOffDx11TexType);
+        if (depthMips != 1u || (depthType != 1u && depthType != 3u)) {
             return false;
         }
         const uintptr_t colorTex0Addr = *reinterpret_cast<const uintptr_t*>(rtDescAddr + kOffRtDescColorTarget0);
@@ -1457,14 +1458,18 @@ bool ResolveMismatchedDepthArraySliceSeh(
         }
         const uint32_t colorType = *reinterpret_cast<const uint32_t*>(colorTex0Addr + kOffDx11TexType);
         const uint32_t colorMips = *reinterpret_cast<const uint32_t*>(colorTex0Addr + kOffDx11TexMipCount);
-        if ((colorType != 1u && colorType != 3u) || colorMips <= 1u) {
+        if (colorType != depthType || colorMips <= 1u) {
             return false;
         }
         const uint32_t subresource = *reinterpret_cast<const uint32_t*>(rtDescAddr + kOffRtDescSubresource);
         if ((subresource % colorMips) != 0u) {
             return false;
         }
-        outFirstArraySlice = subresource / colorMips;
+        const uint32_t slice = subresource / colorMips;
+        if (depthType == 1u && slice >= kCubeFaces) {
+            return false;
+        }
+        outFirstArraySlice = slice;
         outMipSlice        = 0u;
         return true;
     } __except (ru::seh::RecordFaultFilter(g_faultInitRt, GetExceptionCode())) {
