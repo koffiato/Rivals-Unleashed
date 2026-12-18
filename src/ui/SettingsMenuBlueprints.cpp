@@ -2994,12 +2994,7 @@ void PatchSubMenuSettingsXBOX360Widget(uintptr_t bpAddr) {
 // Blueprint Dispatch & Container Pre-Walk
 // ============================================================================
 
-bool MatchSuffixIgnoreCase(const char* str, const char* suffix) noexcept {
-    if (!str || !suffix) {
-        return false;
-    }
-    const size_t sLen = std::strlen(str);
-    const size_t xLen = std::strlen(suffix);
+bool MatchSuffixIgnoreCaseWithLen(const char* str, size_t sLen, const char* suffix, size_t xLen) noexcept {
     if (sLen < xLen) {
         return false;
     }
@@ -3018,6 +3013,34 @@ bool MatchSuffixIgnoreCase(const char* str, const char* suffix) noexcept {
         }
     }
     return true;
+}
+
+bool MatchSuffixIgnoreCase(const char* str, const char* suffix) noexcept {
+    if (!str || !suffix) {
+        return false;
+    }
+    return MatchSuffixIgnoreCaseWithLen(str, std::strlen(str), suffix, std::strlen(suffix));
+}
+
+bool IsSettingsMenuTargetName(const char* name) noexcept {
+    if (!name) {
+        return false;
+    }
+    const size_t len = std::strlen(name);
+    // Shortest target is "UI/Menu/Settings/SubMenuExtraWidget" (35 chars) and every target ends with "Widget".
+    if (len < 35u || !MatchSuffixIgnoreCaseWithLen(name, len, "Widget", 6u)) {
+        return false;
+    }
+    return MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/Manual/SubMenuManualGettingStartedWidget", 57u) ||
+           MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/SubMenuSettingsContainerWidget", 47u) ||
+           MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/SubMenuSettingsControlsWidget", 46u) ||
+           MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/SubMenuSettingsXBOX360Widget", 45u) ||
+           MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/SubMenuSettingsWidget", 38u) ||
+           MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/SubMenuSettingsGameplayWidget", 46u) ||
+           MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/SubMenuSettingsDisplayWidget", 45u) ||
+           MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/SubMenuSettingsAudioWidget", 43u) ||
+           MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/SubMenuExtraWidget", 35u) ||
+           MatchSuffixIgnoreCaseWithLen(name, len, "UI/Menu/Settings/SubMenuExtraContainerWidget", 44u);
 }
 
 void PatchSubMenuSettingsContainerChildren(uintptr_t containerBpAddr) {
@@ -3070,9 +3093,8 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
     if (!IsPlausibleUserPtr(bpAddr)) {
         return;
     }
-    ScopedBlueprintCs cs;
     const char* name = nullptr;
-    if (!SafeReadCStr(bpAddr + 0x10, name) || !name) {
+    if (!SafeReadCStr(bpAddr + 0x10, name) || !IsSettingsMenuTargetName(name)) {
         return;
     }
 
@@ -3080,6 +3102,8 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
         g_cachedGettingStartedBp.store(reinterpret_cast<void*>(bpAddr), std::memory_order_release);
         return;
     }
+
+    ScopedBlueprintCs cs;
 
     const bool isContainer    = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsContainerWidget");
     const bool isControls     = MatchSuffixIgnoreCase(name, "UI/Menu/Settings/SubMenuSettingsControlsWidget");
@@ -3147,9 +3171,12 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
 
 } // namespace
 
-void OnPreInstantiateBlueprint(void* dataBusPtr, [[maybe_unused]] const char* rawAssetName) {
+void OnPreInstantiateBlueprint(void* dataBusPtr, const char* rawAssetName) {
     ru::hooks::ScopedActiveCall<uint32_t> activeCall(g_activeHookCalls);
     if (!g_installed.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (rawAssetName != nullptr && !IsSettingsMenuTargetName(rawAssetName)) {
         return;
     }
     EnsureBlueprintPatchedOnce(reinterpret_cast<uintptr_t>(dataBusPtr));
