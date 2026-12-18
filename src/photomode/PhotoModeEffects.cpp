@@ -954,8 +954,9 @@ void WriteGppsAndWrsApplySeh(
                 std::memcpy(gpps + kOffGppsForceMiddleGray, &disabledMg, 4);
             }
 
-            // Keep Frostbite ForceTonemapMethod at -1 (scene default); Default / AgX / GT7 is handled by display::Tonemapper.
-            const int32_t tm = -1;
+            // Tonemap method: Default / AgX / GT7 keep Frostbite ForceTonemapMethod = -1 (scene default)
+            // with AgX / GT7 handled by display::Tonemapper; Linear forces native Frostbite TonemapMethod_Linear (0).
+            const int32_t tm = (s->tonemapMethod == kPhotoModeTonemapLinear) ? 0 : -1;
             std::memcpy(gpps + kOffGppsForceTonemapMethod, &tm, 4);
 
             // Bloom (1.0f = scene VE default sentinel (-1,-1,-1); 0.0f = off; otherwise scaled)
@@ -1231,9 +1232,10 @@ const char* GetExposureEvLabel(int evIndex) noexcept {
 
 const char* GetTonemapMethodLabel(int tonemapMethod) noexcept {
     switch (tonemapMethod) {
-        case 1:  return "AgX";
-        case 2:  return "GT7";
-        default: return "Default";
+        case kPhotoModeTonemapAgX:    return "AgX";
+        case kPhotoModeTonemapGT7:    return "GT7";
+        case kPhotoModeTonemapLinear: return "Linear";
+        default:                      return "Default";
     }
 }
 
@@ -1491,19 +1493,11 @@ void ApplyPhotoModeEffects(
         return;
     }
 
-    // Update atomic LUT and Tonemapper override state consumed by render-thread hooks.
+    // Update atomic LUT state consumed by render-thread hooks.
     const int clampedLut = (state.lutIndex >= 0 && state.lutIndex <= kShippedLutCount) ? state.lutIndex : 0;
     const float clampedStrength = (std::clamp)(fb::SanitizeFinite(state.lutStrength, 1.0f), 0.0f, 1.0f);
     g_activeLutIndex.store(clampedLut, std::memory_order_release);
     g_activeLutStrength.store(clampedStrength, std::memory_order_release);
-
-    ru::display::TonemapperOverride tmOverride = ru::display::TonemapperOverride::Default;
-    if (state.tonemapMethod == 1) {
-        tmOverride = ru::display::TonemapperOverride::AgX;
-    } else if (state.tonemapMethod == 2) {
-        tmOverride = ru::display::TonemapperOverride::GT7;
-    }
-    ru::display::SetPhotoModeTonemapperOverride(tmOverride);
 
     const bool  isAutoFocus   = (state.focusMode == PhotoModeFocusMode::Auto) && !afLocked;
     const bool  isManualFocus = (state.focusMode == PhotoModeFocusMode::Manual);
@@ -1588,6 +1582,16 @@ void ApplyPhotoModeEffects(
     WriteGppsAndWrsApplySeh(
         gpps, wrs, &gppsSnap, &state,
         fMm, focusDist, dofDisabled, &baseTm, snapExposureNow);
+
+    // Publish Tonemapper override after ForceTonemapMethod is updated so switching AgX/GT7 -> Linear
+    // never flashes a single frame of vanilla Filmic.
+    ru::display::TonemapperOverride tmOverride = ru::display::TonemapperOverride::Default;
+    if (state.tonemapMethod == kPhotoModeTonemapAgX) {
+        tmOverride = ru::display::TonemapperOverride::AgX;
+    } else if (state.tonemapMethod == kPhotoModeTonemapGT7) {
+        tmOverride = ru::display::TonemapperOverride::GT7;
+    }
+    ru::display::SetPhotoModeTonemapperOverride(tmOverride);
 
     ru::display::DiaphragmDofPhotoParams dofParams{};
     dofParams.active        = true;

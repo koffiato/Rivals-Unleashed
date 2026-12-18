@@ -1357,10 +1357,10 @@ void HandleDrawerRowInteraction(
                         }
                     }
                     break;
-                case 3: // Tonemapper (0 = Default, 1 = AgX, 2 = GT7)
+                case 3: // Tonemapper (0 = Default, 1 = AgX, 2 = GT7, 3 = Linear)
                     if (discreteDir != 0) {
-                        const int curSlot  = fb::clamp(g_effectsState.tonemapMethod, 0, 2);
-                        const int nextSlot = fb::clamp(curSlot + discreteDir, 0, 2);
+                        const int curSlot  = fb::clamp(g_effectsState.tonemapMethod, 0, kPhotoModeTonemapCount - 1);
+                        const int nextSlot = fb::clamp(curSlot + discreteDir, 0, kPhotoModeTonemapCount - 1);
                         if (nextSlot != curSlot) {
                             g_effectsState.tonemapMethod = nextSlot;
                         }
@@ -1654,9 +1654,9 @@ void BuildPhotoModeUiViewModel(
                                  static_cast<float>(kDefaultExposureEvIndex);
             pushSlider("ID_RU_PHOTO_MODE_EXPOSURE", evNorm, GetExposureEvLabel(evIdx), true);
 
-            const int tonemapSlot = fb::clamp(g_effectsState.tonemapMethod, 0, 2);
+            const int tonemapSlot = fb::clamp(g_effectsState.tonemapMethod, 0, kPhotoModeTonemapCount - 1);
             pushSelector("ID_RU_PHOTO_MODE_TONEMAPPER", GetTonemapMethodLabel(tonemapSlot), true,
-                         tonemapSlot > 0, tonemapSlot < 2);
+                         tonemapSlot > 0, tonemapSlot < (kPhotoModeTonemapCount - 1));
 
             std::snprintf(val, sizeof(val), "%d%%", static_cast<int>(std::lround(g_effectsState.bloom * 100.0f)));
             pushSlider("ID_RU_PHOTO_MODE_BLOOM", g_effectsState.bloom * 0.5f, val);
