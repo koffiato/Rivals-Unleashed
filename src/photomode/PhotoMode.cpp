@@ -253,17 +253,22 @@ std::atomic<bool>             g_latchPadClear{true};
 std::atomic<int64_t>          g_qpcFreq{0};
 
 // Trigger hold state machines (guarded by g_inputLock)
-SRWLOCK          g_inputLock = SRWLOCK_INIT;
-bool             g_kbF2Down      = false;
-bool             g_kbF2FiredHold = false;
-ULONGLONG        g_kbF2PressMs   = 0;
+SRWLOCK              g_inputLock = SRWLOCK_INIT;
+bool                 g_kbF2Down      = false;
+bool                 g_kbF2FiredHold = false;
+ULONGLONG            g_kbF2PressMs   = 0;
+std::atomic<bool>    g_kbF2DownHint{false};
 
-bool             g_padTrigDown      = false;
-bool             g_padTrigFiredHold = false;
-ULONGLONG        g_padTrigPressMs   = 0;
-DWORD            g_activePadSlot    = 0;
-bool             g_hasPadSnapshot   = false;
-RawXInputGamepad g_latestPad{};
+bool                 g_padTrigDown      = false;
+bool                 g_padTrigFiredHold = false;
+ULONGLONG            g_padTrigPressMs   = 0;
+std::atomic<bool>    g_padTrigDownHint{false};
+DWORD                g_activePadSlot    = 0;
+bool                 g_hasPadSnapshot   = false;
+RawXInputGamepad     g_latestPad{};
+std::atomic<bool>    g_hasPadSnapshotAtomic{false};
+std::atomic<DWORD>   g_activePadSlotAtomic{0};
+std::atomic<WORD>    g_lastPadButtonsAtomic{0};
 
 // Per-frame edge detection & interactive 3-tab drawer state (main game thread only while Active)
 uint8_t   g_prevKeys[256]{};
@@ -999,12 +1004,15 @@ void TryDisarmReleaseLatch() noexcept {
     }
 }
 
-uint8_t GetConfiguredKeyboardToggleDik() noexcept {
-    const int key = ru::Config::Get().photoModeKeyboardKey;
+uint8_t ResolveKeyboardToggleDik(int key) noexcept {
     if (key >= 2 && key <= 0xFE) {
         return static_cast<uint8_t>(key);
     }
     return kDikF2;
+}
+
+uint8_t GetConfiguredKeyboardToggleDik() noexcept {
+    return ResolveKeyboardToggleDik(ru::Config::Get().photoModeKeyboardKey);
 }
 
 bool IsInternalPhotoModeHotkey(uint8_t dik) noexcept {
@@ -1821,8 +1829,10 @@ void EnterPhotoModeLocked(
     AcquireSRWLockExclusive(&g_inputLock);
     g_kbF2Down                = false;
     g_kbF2FiredHold           = false;
+    g_kbF2DownHint.store(false, std::memory_order_release);
     g_padTrigDown             = false;
     g_padTrigFiredHold        = false;
+    g_padTrigDownHint.store(false, std::memory_order_release);
     g_prevPadButtons          = g_hasPadSnapshot ? g_latestPad.wButtons : 0u;
     g_entryWaitPadTrigRelease = g_hasPadSnapshot && ((g_latestPad.wButtons & kXInputLeftThumb) != 0u);
     ReleaseSRWLockExclusive(&g_inputLock);
@@ -1876,8 +1886,10 @@ void ExitPhotoModeLocked(const char* reason) noexcept {
     AcquireSRWLockExclusive(&g_inputLock);
     g_kbF2Down         = false;
     g_kbF2FiredHold    = false;
+    g_kbF2DownHint.store(false, std::memory_order_release);
     g_padTrigDown      = false;
     g_padTrigFiredHold = false;
+    g_padTrigDownHint.store(false, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_inputLock);
 
     ArmReleaseLatch();
@@ -1927,6 +1939,10 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
 
     const DWORD res = orig(dwUserIndex, pState);
     if (res != ERROR_SUCCESS || pState == nullptr) {
+        if (!g_hasPadSnapshotAtomic.load(std::memory_order_acquire) ||
+            dwUserIndex != g_activePadSlotAtomic.load(std::memory_order_relaxed)) {
+            return res;
+        }
         bool clearedActivePad = false;
         AcquireSRWLockExclusive(&g_inputLock);
         if (g_hasPadSnapshot && dwUserIndex == g_activePadSlot) {
@@ -1934,6 +1950,9 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
             g_latestPad        = {};
             g_padTrigDown      = false;
             g_padTrigFiredHold = false;
+            g_hasPadSnapshotAtomic.store(false, std::memory_order_release);
+            g_lastPadButtonsAtomic.store(0u, std::memory_order_relaxed);
+            g_padTrigDownHint.store(false, std::memory_order_release);
             clearedActivePad   = true;
         }
         ReleaseSRWLockExclusive(&g_inputLock);
@@ -1947,19 +1966,37 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
     }
 
     const RawXInputGamepad raw = pState->Gamepad;
+    const bool active          = IsPhotoModeActive();
+    const bool releaseLatch    = g_releaseLatchActive.load(std::memory_order_acquire);
 
-    // Prefer slot 0 or first connected slot as active controller
+    // Fast path during inactive driving: avoid acquiring g_inputLock when the active pad slot
+    // is already established and its button bitmask has not changed.
     bool isPrimaryPad = false;
-    AcquireSRWLockExclusive(&g_inputLock);
-    if (!g_hasPadSnapshot || dwUserIndex == g_activePadSlot || dwUserIndex == 0u) {
-        g_activePadSlot  = dwUserIndex;
-        g_hasPadSnapshot = true;
-        g_latestPad      = raw;
-        isPrimaryPad     = true;
-    }
-    ReleaseSRWLockExclusive(&g_inputLock);
+    const bool hasSnap     = g_hasPadSnapshotAtomic.load(std::memory_order_acquire);
+    const DWORD activeSlot = g_activePadSlotAtomic.load(std::memory_order_relaxed);
+    const bool needSnapshotSync =
+        active ||
+        g_pendingEnter.load(std::memory_order_acquire) ||
+        !hasSnap ||
+        (dwUserIndex == 0u && activeSlot != 0u) ||
+        (dwUserIndex == activeSlot && raw.wButtons != g_lastPadButtonsAtomic.load(std::memory_order_relaxed));
 
-    const bool active = IsPhotoModeActive();
+    if (needSnapshotSync) {
+        AcquireSRWLockExclusive(&g_inputLock);
+        if (!g_hasPadSnapshot || dwUserIndex == g_activePadSlot || dwUserIndex == 0u) {
+            g_activePadSlot  = dwUserIndex;
+            g_hasPadSnapshot = true;
+            g_latestPad      = raw;
+            g_activePadSlotAtomic.store(dwUserIndex, std::memory_order_relaxed);
+            g_lastPadButtonsAtomic.store(raw.wButtons, std::memory_order_relaxed);
+            g_hasPadSnapshotAtomic.store(true, std::memory_order_release);
+            isPrimaryPad     = true;
+        }
+        ReleaseSRWLockExclusive(&g_inputLock);
+    } else {
+        isPrimaryPad = (dwUserIndex == activeSlot);
+    }
+
     if (active) {
         if (isPrimaryPad && !IsSessionStillSafeWhileActive()) {
             g_pendingExit.store(true, std::memory_order_release);
@@ -1968,7 +2005,7 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
         return res;
     }
 
-    if (g_releaseLatchActive.load(std::memory_order_acquire)) {
+    if (releaseLatch) {
         if (isPrimaryPad) {
             if (raw.wButtons == 0u && raw.bLeftTrigger < 30u && raw.bRightTrigger < 30u) {
                 g_latchPadClear.store(true, std::memory_order_release);
@@ -1986,14 +2023,25 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
         return res;
     }
 
-    // Inactive gameplay: handle L3 stick-click Tap (<350ms Quick Snapshot) vs Hold (>=350ms Photo Mode)
-    if (!ru::Config::Get().enablePhotoMode) {
+    // Inactive gameplay fast path: skip focus/session checks, QPC, and g_inputLock unless L3 is pressed or held.
+    const bool trigDown = (raw.wButtons & kXInputLeftThumb) != 0u;
+    if (!trigDown && !g_padTrigDownHint.load(std::memory_order_acquire)) {
         return res;
     }
 
-    const bool trigDown = (raw.wButtons & kXInputLeftThumb) != 0u;
-    const bool focused  = IsWindowFocusedSeh();
-    const bool canOpen  = focused && CanEnterPhotoMode();
+    if (!ru::Config::Get().enablePhotoMode) {
+        if (g_padTrigDownHint.load(std::memory_order_acquire)) {
+            AcquireSRWLockExclusive(&g_inputLock);
+            g_padTrigDown      = false;
+            g_padTrigFiredHold = false;
+            g_padTrigDownHint.store(false, std::memory_order_release);
+            ReleaseSRWLockExclusive(&g_inputLock);
+        }
+        return res;
+    }
+
+    const bool focused    = IsWindowFocusedSeh();
+    const bool canOpen    = focused && CanEnterPhotoMode();
     const ULONGLONG nowMs = GetMonotonicTimeMs();
 
     bool fireQuickSnap = false;
@@ -2004,12 +2052,14 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
     if (!focused) {
         g_padTrigDown      = false;
         g_padTrigFiredHold = false;
+        g_padTrigDownHint.store(false, std::memory_order_release);
     } else if (trigDown) {
         if (!g_padTrigDown) {
             if (canOpen) {
                 g_padTrigDown      = true;
                 g_padTrigFiredHold = false;
                 g_padTrigPressMs   = nowMs;
+                g_padTrigDownHint.store(true, std::memory_order_release);
                 maskFromGame       = true;
             }
         } else {
@@ -2025,6 +2075,7 @@ DWORD WINAPI Hooked_XInputGetState(DWORD dwUserIndex, RawXInputState* pState) {
         }
         g_padTrigDown      = false;
         g_padTrigFiredHold = false;
+        g_padTrigDownHint.store(false, std::memory_order_release);
     }
     ReleaseSRWLockExclusive(&g_inputLock);
 
@@ -2179,7 +2230,8 @@ bool PhotoModeKeyboardFilter(const uint8_t rawKeys[256], uint8_t mutableGameKeys
         return true;
     }
 
-    const uint8_t toggleDik = GetConfiguredKeyboardToggleDik();
+    const Config& cfg       = ru::Config::Get();
+    const uint8_t toggleDik = ResolveKeyboardToggleDik(cfg.photoModeKeyboardKey);
 
     if (g_releaseLatchActive.load(std::memory_order_acquire)) {
         const bool exitKeysClear =
@@ -2198,14 +2250,25 @@ bool PhotoModeKeyboardFilter(const uint8_t rawKeys[256], uint8_t mutableGameKeys
         }
     }
 
-    if (!ru::Config::Get().enablePhotoMode) {
+    const bool f2Down = KeyDown(rawKeys, toggleDik);
+    if (!f2Down && !g_kbF2DownHint.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    if (!cfg.enablePhotoMode) {
+        if (g_kbF2DownHint.load(std::memory_order_acquire)) {
+            AcquireSRWLockExclusive(&g_inputLock);
+            g_kbF2Down      = false;
+            g_kbF2FiredHold = false;
+            g_kbF2DownHint.store(false, std::memory_order_release);
+            ReleaseSRWLockExclusive(&g_inputLock);
+        }
         return false;
     }
 
     // Inactive gameplay: handle configured key Tap (<350ms Quick Snapshot) vs Hold (>=350ms Photo Mode)
-    const bool f2Down  = KeyDown(rawKeys, toggleDik);
-    const bool focused = IsWindowFocusedSeh();
-    const bool canOpen = focused && CanEnterPhotoMode();
+    const bool focused    = IsWindowFocusedSeh();
+    const bool canOpen    = focused && CanEnterPhotoMode();
     const ULONGLONG nowMs = GetMonotonicTimeMs();
 
     bool fireQuickSnap = false;
@@ -2216,12 +2279,14 @@ bool PhotoModeKeyboardFilter(const uint8_t rawKeys[256], uint8_t mutableGameKeys
     if (!focused) {
         g_kbF2Down      = false;
         g_kbF2FiredHold = false;
+        g_kbF2DownHint.store(false, std::memory_order_release);
     } else if (f2Down) {
         if (!g_kbF2Down) {
             if (canOpen) {
                 g_kbF2Down      = true;
                 g_kbF2FiredHold = false;
                 g_kbF2PressMs   = nowMs;
+                g_kbF2DownHint.store(true, std::memory_order_release);
                 maskF2          = true;
             }
         } else {
@@ -2237,6 +2302,7 @@ bool PhotoModeKeyboardFilter(const uint8_t rawKeys[256], uint8_t mutableGameKeys
         }
         g_kbF2Down      = false;
         g_kbF2FiredHold = false;
+        g_kbF2DownHint.store(false, std::memory_order_release);
     }
     ReleaseSRWLockExclusive(&g_inputLock);
 
@@ -2265,6 +2331,13 @@ bool OnCameraPostFrameUpdate(
     ru::interp::PhotoModeCameraOverride& outOverride) noexcept {
     ScopedActiveHookCall callGuard;
     if (!g_installed.load(std::memory_order_acquire)) {
+        return false;
+    }
+    if (!IsPhotoModeActive() &&
+        !g_pendingExit.load(std::memory_order_acquire) &&
+        !g_pendingEnter.load(std::memory_order_acquire) &&
+        !g_pendingQuickSnapshot.load(std::memory_order_acquire) &&
+        !g_releaseLatchActive.load(std::memory_order_acquire)) {
         return false;
     }
     ScopedSrwExclusive lifecycle(&g_lifecycleLock);
