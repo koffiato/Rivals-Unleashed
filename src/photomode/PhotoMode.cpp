@@ -2118,36 +2118,33 @@ bool InstallEnterWorldIntroHooks() noexcept {
     void* origCreate = nullptr;
     void* origDeinit = nullptr;
     void* origDtor   = nullptr;
-    if (!ru::mem::PatchVtableSlot(
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 200);
+    if (!tx.AddVtablePatch(
             kVtableSlotEnterWorldCreate,
             reinterpret_cast<void*>(&Hooked_EnterWorldCreate),
-            &origCreate) ||
-        !ru::mem::PatchVtableSlot(
+            &origCreate,
+            "EnterWorld::create") ||
+        !tx.AddVtablePatch(
             kVtableSlotEnterWorldDeinit,
             reinterpret_cast<void*>(&Hooked_EnterWorldDeinit),
-            &origDeinit) ||
-        !ru::mem::PatchVtableSlot(
+            &origDeinit,
+            "EnterWorld::onDeinit") ||
+        !tx.AddVtablePatch(
             kVtableSlotEnterWorldDtor,
             reinterpret_cast<void*>(&Hooked_EnterWorldDtor),
-            &origDtor)) {
-        (void)ru::mem::PatchVtableSlot(
-            kVtableSlotEnterWorldCreate,
-            reinterpret_cast<void*>(kAddrEnterWorldCreate),
-            nullptr);
-        (void)ru::mem::PatchVtableSlot(
-            kVtableSlotEnterWorldDeinit,
-            reinterpret_cast<void*>(kAddrEnterWorldDeinit),
-            nullptr);
-        (void)ru::mem::PatchVtableSlot(
-            kVtableSlotEnterWorldDtor,
-            reinterpret_cast<void*>(kAddrEnterWorldDtor),
-            nullptr);
-        g_origEnterWorldCreate.store(nullptr, std::memory_order_release);
-        g_origEnterWorldDeinit.store(nullptr, std::memory_order_release);
-        g_origEnterWorldDtor.store(nullptr, std::memory_order_release);
+            &origDtor,
+            "EnterWorld::dtor")) {
+        tx.Rollback();
+        if (g_activeHookCalls.load(std::memory_order_acquire) == 0u) {
+            g_origEnterWorldCreate.store(nullptr, std::memory_order_release);
+            g_origEnterWorldDeinit.store(nullptr, std::memory_order_release);
+            g_origEnterWorldDtor.store(nullptr, std::memory_order_release);
+        }
         ru::log::Warn("PhotoMode: failed to patch EnterWorld widget vtable slots; intro Pause guard inactive.");
         return false;
     }
+    tx.Commit();
 
     if (origCreate) g_origEnterWorldCreate.store(reinterpret_cast<FnEnterWorldCreate>(origCreate), std::memory_order_release);
     if (origDeinit) g_origEnterWorldDeinit.store(reinterpret_cast<FnEnterWorldDeinit>(origDeinit), std::memory_order_release);
