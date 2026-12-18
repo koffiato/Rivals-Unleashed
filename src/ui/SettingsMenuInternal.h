@@ -188,15 +188,19 @@ void* CloneDataContainer(const void* src, size_t byteSize) noexcept;
 void* GetEmptyFbArray() noexcept;
 
 // Allocate with a 16-byte prefix so `m_firstElement` is 16-byte aligned and `[-1]` holds count.
+// Returns GetEmptyFbArray() for intentional empty arrays (count == 0) and nullptr on OOM / invalid input.
 template <typename T>
 T* AllocFbArray(const T* items, size_t count) noexcept {
-    if (count == 0 || items == nullptr) {
+    if (count == 0) {
         return static_cast<T*>(GetEmptyFbArray());
     }
-    const size_t totalBytes = 16 + count * sizeof(T);
+    if (items == nullptr || count > (SIZE_MAX - 16u) / sizeof(T)) {
+        return nullptr;
+    }
+    const size_t totalBytes = 16u + count * sizeof(T);
     auto* raw = static_cast<uint8_t*>(AllocPermanentAligned(totalBytes, 16));
     if (!raw) {
-        return static_cast<T*>(GetEmptyFbArray());
+        return nullptr;
     }
     auto* firstElem = reinterpret_cast<T*>(raw + 16);
     reinterpret_cast<int32_t*>(firstElem)[-1] = static_cast<int32_t>(count);

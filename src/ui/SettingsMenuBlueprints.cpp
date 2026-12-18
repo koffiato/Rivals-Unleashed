@@ -365,8 +365,12 @@ void* BuildCustomPercentSliderBlueprint(
     *reinterpret_cast<const char**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x10) = clonedBpName;
     *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x40) = clonedSliderObj;
 
+    int32_t* opsArr = AllocFbArray(&mathOp, 1);
+    if (!opsArr) {
+        return nullptr;
+    }
     *reinterpret_cast<float*>(reinterpret_cast<uintptr_t>(clonedFloat) + 0x1C) = floatOperand;
-    *reinterpret_cast<int32_t**>(reinterpret_cast<uintptr_t>(clonedMathOp) + 0x20) = AllocFbArray(&mathOp, 1);
+    *reinterpret_cast<int32_t**>(reinterpret_cast<uintptr_t>(clonedMathOp) + 0x20) = opsArr;
     *reinterpret_cast<int32_t*>(reinterpret_cast<uintptr_t>(clonedUnitLoc) + 0x20) = 11; // LocalizationUnits_Percent
     *reinterpret_cast<int32_t*>(reinterpret_cast<uintptr_t>(clonedUnitLoc) + 0x24) = 0;  // Precision = 0
 
@@ -380,8 +384,11 @@ void* BuildCustomPercentSliderBlueprint(
             comp = clonedUnitLoc;
         }
     }
-    *reinterpret_cast<void***>(reinterpret_cast<uintptr_t>(clonedSliderObj) + 0x30) =
-        AllocFbArray(newComps.data(), newComps.size());
+    void** compsArr = AllocFbArray(newComps.data(), newComps.size());
+    if (!compsArr) {
+        return nullptr;
+    }
+    *reinterpret_cast<void***>(reinterpret_cast<uintptr_t>(clonedSliderObj) + 0x30) = compsArr;
 
     auto remapObj = [&](fb::DataContainer* p) -> fb::DataContainer* {
         const void* raw = p;
@@ -408,8 +415,11 @@ void* BuildCustomPercentSliderBlueprint(
         copy.target = remapObj(copy.target);
         newProps.push_back(copy);
     }
-    *reinterpret_cast<fb::PropertyConnection**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x18) =
-        AllocFbArray(newProps.data(), newProps.size());
+    fb::PropertyConnection* propsArr = AllocFbArray(newProps.data(), newProps.size());
+    if (!propsArr) {
+        return nullptr;
+    }
+    *reinterpret_cast<fb::PropertyConnection**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x18) = propsArr;
 
     if (eventCount > 0 && origEvents) {
         std::vector<EventConnection> newEvents(origEvents, origEvents + eventCount);
@@ -417,8 +427,11 @@ void* BuildCustomPercentSliderBlueprint(
             ec.source = remapObj(ec.source);
             ec.target = remapObj(ec.target);
         }
-        *reinterpret_cast<EventConnection**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x38) =
-            AllocFbArray(newEvents.data(), newEvents.size());
+        EventConnection* eventsArr = AllocFbArray(newEvents.data(), newEvents.size());
+        if (!eventsArr) {
+            return nullptr;
+        }
+        *reinterpret_cast<EventConnection**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x38) = eventsArr;
     }
 
     return clonedBp;
@@ -818,7 +831,11 @@ void CaptureDisplayScrollTemplate(
         const int32_t* ops = nullptr;
         const size_t opCount = ReadFbArraySpan<int32_t>(reinterpret_cast<uintptr_t>(mathOp) + 0x20, ops);
         if (opCount > 0 && ops) {
-            WriteFieldSafe<int32_t*>(reinterpret_cast<uintptr_t>(clonedMath) + 0x20, AllocFbArray(ops, opCount));
+            int32_t* opsArr = AllocFbArray(ops, opCount);
+            if (!opsArr) {
+                return;
+            }
+            WriteFieldSafe<int32_t*>(reinterpret_cast<uintptr_t>(clonedMath) + 0x20, opsArr);
         } else {
             WriteFieldSafe<void*>(reinterpret_cast<uintptr_t>(clonedMath) + 0x20, GetEmptyFbArray());
         }
@@ -953,7 +970,12 @@ void SynthesizeGameplayScrollSchematic(
         const int32_t* ops = nullptr;
         const size_t opCount = ReadFbArraySpan<int32_t>(reinterpret_cast<uintptr_t>(tmpl.mathOp) + 0x20, ops);
         if (opCount > 0 && ops) {
-            WriteFieldSafe<int32_t*>(reinterpret_cast<uintptr_t>(gpMath) + 0x20, AllocFbArray(ops, opCount));
+            int32_t* opsArr = AllocFbArray(ops, opCount);
+            if (!opsArr) {
+                ReleaseSRWLockShared(&g_scrollTemplateLock);
+                return;
+            }
+            WriteFieldSafe<int32_t*>(reinterpret_cast<uintptr_t>(gpMath) + 0x20, opsArr);
         } else {
             WriteFieldSafe<void*>(reinterpret_cast<uintptr_t>(gpMath) + 0x20, GetEmptyFbArray());
         }
@@ -1006,7 +1028,9 @@ void SynthesizeGameplayScrollSchematic(
             }
         }
         if (!mergedTex.empty()) {
-            WriteFieldSafe<void**>(subMenuObj + 0x28, AllocFbArray(mergedTex.data(), mergedTex.size()));
+            if (void** texArr = AllocFbArray(mergedTex.data(), mergedTex.size())) {
+                WriteFieldSafe<void**>(subMenuObj + 0x28, texArr);
+            }
         }
     }
 
@@ -1327,12 +1351,21 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         newProps,
         newEvents);
 
-    WriteFieldSafe<void**>(buttonsLayerAddr + 0x20, AllocFbArray(newElems.data(), newElems.size()));
-    WriteFieldSafe<void**>(subMenuObj + 0x30, AllocFbArray(newComps.data(), newComps.size()));
-    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, AllocFbArray(newLinks.data(), newLinks.size()));
-    WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, AllocFbArray(newProps.data(), newProps.size()));
-    if (!newEvents.empty()) {
-        WriteFieldSafe<EventConnection*>(bpAddr + 0x38, AllocFbArray(newEvents.data(), newEvents.size()));
+    void** elemsArr = AllocFbArray(newElems.data(), newElems.size());
+    void** compsArr = AllocFbArray(newComps.data(), newComps.size());
+    fb::LinkConnection* linksArr = AllocFbArray(newLinks.data(), newLinks.size());
+    fb::PropertyConnection* propsArr = AllocFbArray(newProps.data(), newProps.size());
+    EventConnection* eventsArr = !newEvents.empty() ? AllocFbArray(newEvents.data(), newEvents.size()) : nullptr;
+    if (!elemsArr || !compsArr || !linksArr || !propsArr || (!newEvents.empty() && !eventsArr)) {
+        return;
+    }
+
+    WriteFieldSafe<void**>(buttonsLayerAddr + 0x20, elemsArr);
+    WriteFieldSafe<void**>(subMenuObj + 0x30, compsArr);
+    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, linksArr);
+    WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, propsArr);
+    if (eventsArr) {
+        WriteFieldSafe<EventConnection*>(bpAddr + 0x38, eventsArr);
     }
 
     static std::atomic<bool> loggedOnce{false};
@@ -1912,11 +1945,20 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     std::vector<void*> newComps(comps, comps + compCount);
     newComps.insert(newComps.end(), addedComps.begin(), addedComps.end());
 
-    WriteFieldSafe<void**>(buttonsLayerAddr + 0x20, AllocFbArray(newElems.data(), newElems.size()));
-    WriteFieldSafe<void**>(subMenuObj + 0x30, AllocFbArray(newComps.data(), newComps.size()));
-    WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, AllocFbArray(newProps.data(), newProps.size()));
-    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, AllocFbArray(finalLinks.data(), finalLinks.size()));
-    WriteFieldSafe<EventConnection*>(bpAddr + 0x38, AllocFbArray(newEvents.data(), newEvents.size()));
+    void** elemsArr = AllocFbArray(newElems.data(), newElems.size());
+    void** compsArr = AllocFbArray(newComps.data(), newComps.size());
+    fb::PropertyConnection* propsArr = AllocFbArray(newProps.data(), newProps.size());
+    fb::LinkConnection* linksArr = AllocFbArray(finalLinks.data(), finalLinks.size());
+    EventConnection* eventsArr = AllocFbArray(newEvents.data(), newEvents.size());
+    if (!elemsArr || !compsArr || !propsArr || !linksArr || !eventsArr) {
+        return;
+    }
+
+    WriteFieldSafe<void**>(buttonsLayerAddr + 0x20, elemsArr);
+    WriteFieldSafe<void**>(subMenuObj + 0x30, compsArr);
+    WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, propsArr);
+    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, linksArr);
+    WriteFieldSafe<EventConnection*>(bpAddr + 0x38, eventsArr);
 
     static std::atomic<bool> loggedOnce{false};
     if (!loggedOnce.exchange(true, std::memory_order_acq_rel)) {
@@ -2194,10 +2236,18 @@ void PatchSubMenuSettingsAudioWidget(uintptr_t bpAddr) {
     newComps.push_back(masterVolIface);
     newComps.push_back(speakersIface);
 
-    WriteFieldSafe<void**>(buttonsLayerAddr + 0x20, AllocFbArray(newElems.data(), newElems.size()));
-    WriteFieldSafe<void**>(subMenuObj + 0x30, AllocFbArray(newComps.data(), newComps.size()));
-    WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, AllocFbArray(newProps.data(), newProps.size()));
-    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, AllocFbArray(finalLinks.data(), finalLinks.size()));
+    void** elemsArr = AllocFbArray(newElems.data(), newElems.size());
+    void** compsArr = AllocFbArray(newComps.data(), newComps.size());
+    fb::PropertyConnection* propsArr = AllocFbArray(newProps.data(), newProps.size());
+    fb::LinkConnection* linksArr = AllocFbArray(finalLinks.data(), finalLinks.size());
+    if (!elemsArr || !compsArr || !propsArr || !linksArr) {
+        return;
+    }
+
+    WriteFieldSafe<void**>(buttonsLayerAddr + 0x20, elemsArr);
+    WriteFieldSafe<void**>(subMenuObj + 0x30, compsArr);
+    WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, propsArr);
+    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, linksArr);
 
     static std::atomic<bool> loggedOnce{false};
     if (!loggedOnce.exchange(true, std::memory_order_acq_rel)) {
@@ -2265,7 +2315,6 @@ void PatchSubMenuExtraWidget(uintptr_t bpAddr) {
         newOutLinks.assign(origOutLinks, origOutLinks + outLinkCount);
     }
     newOutLinks.push_back(DynamicLink{kLink_RivalsUnleashed});
-    WriteFieldSafe<DynamicLink*>(ifaceDesc + 0x30, AllocFbArray(newOutLinks.data(), newOutLinks.size()));
 
     // Insert ButtonInterfaces link right after CREDITS, plus SubMenu -> InterfaceDescriptorData
     std::vector<fb::LinkConnection> newLinks;
@@ -2304,8 +2353,16 @@ void PatchSubMenuExtraWidget(uintptr_t bpAddr) {
     std::vector<void*> newComps(comps, comps + compCount);
     newComps.push_back(unleashedBtn);
 
-    WriteFieldSafe<void**>(subMenuObj + 0x30, AllocFbArray(newComps.data(), newComps.size()));
-    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, AllocFbArray(newLinks.data(), newLinks.size()));
+    DynamicLink* outLinksArr = AllocFbArray(newOutLinks.data(), newOutLinks.size());
+    void** compsArr = AllocFbArray(newComps.data(), newComps.size());
+    fb::LinkConnection* linksArr = AllocFbArray(newLinks.data(), newLinks.size());
+    if (!outLinksArr || !compsArr || !linksArr) {
+        return;
+    }
+
+    WriteFieldSafe<DynamicLink*>(ifaceDesc + 0x30, outLinksArr);
+    WriteFieldSafe<void**>(subMenuObj + 0x30, compsArr);
+    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, linksArr);
 
     static std::atomic<bool> loggedOnce{false};
     if (!loggedOnce.exchange(true, std::memory_order_acq_rel)) {
@@ -2460,14 +2517,23 @@ void* BuildRivalsUnleashedEasterEggBlueprint(const void* gettingStartedBp) noexc
 
     void* singleElem[1]{clonedBtnListRef};
     void* singleLayer[1]{clonedLayer};
-    *reinterpret_cast<void***>(reinterpret_cast<uintptr_t>(clonedLayer) + 0x20) = AllocFbArray(singleElem, 1);
-    *reinterpret_cast<void***>(subAddr + 0x20) = AllocFbArray(singleLayer, 1);
+    void** layerElemsArr = AllocFbArray(singleElem, 1);
+    void** subLayersArr = AllocFbArray(singleLayer, 1);
+    if (!layerElemsArr || !subLayersArr) {
+        return nullptr;
+    }
+    *reinterpret_cast<void***>(reinterpret_cast<uintptr_t>(clonedLayer) + 0x20) = layerElemsArr;
+    *reinterpret_cast<void***>(subAddr + 0x20) = subLayersArr;
 
     std::vector<void*> newComps(origComps, origComps + compCount);
     for (void*& c : newComps) {
         c = remapPtr(static_cast<fb::DataContainer*>(c));
     }
-    *reinterpret_cast<void***>(subAddr + 0x30) = AllocFbArray(newComps.data(), newComps.size());
+    void** compsArr = AllocFbArray(newComps.data(), newComps.size());
+    if (!compsArr) {
+        return nullptr;
+    }
+    *reinterpret_cast<void***>(subAddr + 0x30) = compsArr;
 
     if (propCount > 0 && origProps) {
         std::vector<fb::PropertyConnection> newProps(origProps, origProps + propCount);
@@ -2475,8 +2541,11 @@ void* BuildRivalsUnleashedEasterEggBlueprint(const void* gettingStartedBp) noexc
             pc.source = remapPtr(pc.source);
             pc.target = remapPtr(pc.target);
         }
-        *reinterpret_cast<fb::PropertyConnection**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x18) =
-            AllocFbArray(newProps.data(), newProps.size());
+        fb::PropertyConnection* propsArr = AllocFbArray(newProps.data(), newProps.size());
+        if (!propsArr) {
+            return nullptr;
+        }
+        *reinterpret_cast<fb::PropertyConnection**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x18) = propsArr;
     }
 
     std::vector<fb::LinkConnection> newLinks;
@@ -2500,8 +2569,11 @@ void* BuildRivalsUnleashedEasterEggBlueprint(const void* gettingStartedBp) noexc
         lc.target = remapPtr(lc.target);
         newLinks.push_back(lc);
     }
-    *reinterpret_cast<fb::LinkConnection**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x20) =
-        AllocFbArray(newLinks.data(), newLinks.size());
+    fb::LinkConnection* linksArr = AllocFbArray(newLinks.data(), newLinks.size());
+    if (!linksArr) {
+        return nullptr;
+    }
+    *reinterpret_cast<fb::LinkConnection**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x20) = linksArr;
 
     if (eventCount > 0 && origEvents) {
         std::vector<EventConnection> newEvents(origEvents, origEvents + eventCount);
@@ -2509,8 +2581,11 @@ void* BuildRivalsUnleashedEasterEggBlueprint(const void* gettingStartedBp) noexc
             ec.source = remapPtr(ec.source);
             ec.target = remapPtr(ec.target);
         }
-        *reinterpret_cast<EventConnection**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x38) =
-            AllocFbArray(newEvents.data(), newEvents.size());
+        EventConnection* eventsArr = AllocFbArray(newEvents.data(), newEvents.size());
+        if (!eventsArr) {
+            return nullptr;
+        }
+        *reinterpret_cast<EventConnection**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x38) = eventsArr;
     }
 
     return clonedBp;
@@ -2612,9 +2687,11 @@ void PatchSubMenuExtraContainerWidget(uintptr_t bpAddr) {
     const auto switchAddr = reinterpret_cast<uintptr_t>(switchPropObj);
     const char* const* origStrProps = nullptr;
     const size_t strPropCount = ReadFbArraySpan<const char*>(switchAddr + 0x18, origStrProps);
-    if (strPropCount == 2 && origStrProps) {
+    const char** strPropsArr = nullptr;
+    const bool expandStrProps = (strPropCount == 2 && origStrProps);
+    if (expandStrProps) {
         const char* newStrProps[3]{origStrProps[0], origStrProps[1], "Unleashed"};
-        WriteFieldSafe<const char**>(switchAddr + 0x18, AllocFbArray(newStrProps, 3));
+        strPropsArr = AllocFbArray(newStrProps, 3);
     }
 
     std::vector<void*> newElems(elems, elems + elemCount);
@@ -2637,9 +2714,19 @@ void PatchSubMenuExtraContainerWidget(uintptr_t bpAddr) {
         0,
     });
 
-    WriteFieldSafe<void**>(menusLayerAddr + 0x20, AllocFbArray(newElems.data(), newElems.size()));
-    WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, AllocFbArray(newProps.data(), newProps.size()));
-    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, AllocFbArray(newLinks.data(), newLinks.size()));
+    void** elemsArr = AllocFbArray(newElems.data(), newElems.size());
+    fb::PropertyConnection* propsArr = AllocFbArray(newProps.data(), newProps.size());
+    fb::LinkConnection* linksArr = AllocFbArray(newLinks.data(), newLinks.size());
+    if ((expandStrProps && !strPropsArr) || !elemsArr || !propsArr || !linksArr) {
+        return;
+    }
+
+    if (expandStrProps) {
+        WriteFieldSafe<const char**>(switchAddr + 0x18, strPropsArr);
+    }
+    WriteFieldSafe<void**>(menusLayerAddr + 0x20, elemsArr);
+    WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, propsArr);
+    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, linksArr);
 
     static std::atomic<bool> loggedOnce{false};
     if (!loggedOnce.exchange(true, std::memory_order_acq_rel)) {
