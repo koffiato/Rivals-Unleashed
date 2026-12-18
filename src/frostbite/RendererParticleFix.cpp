@@ -8,6 +8,7 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "gameplay/LoadingFix.h"
+#include "gameplay/SinglePlayerPauseFix.h"
 
 #include <windows.h>
 
@@ -274,6 +275,7 @@ std::atomic<uint32_t>            g_activeVfxMiscCalls{0u};
 // Main-thread-only shared pacing state across DeferredMemberCreator & DeferredMemberDestroyer.
 double   g_deferredQpcToMs            = 0.0;
 double   g_lastDeferredUpdateMs       = 0.0;
+uint64_t g_lastDeferredFrameSeq       = 0ULL;
 float    g_deferredFrameSpentMs       = 0.0f;
 float    g_deferredOvershootDebtMs    = 0.0f;
 uint32_t g_creatorStarveFrames        = 0u;
@@ -639,6 +641,8 @@ void RunPacedDeferredUpdater(
     if (loadingOrVanillaCadence) {
         g_deferredOvershootDebtMs    = 0.0f;
         g_deferredFrameSpentMs       = 0.0f;
+        g_lastDeferredFrameSeq       = gameplay::GetMainFrameSequence();
+        g_lastDeferredUpdateMs       = 0.0;
         g_creatorStarveFrames        = 0u;
         g_destroyerStarveFrames      = 0u;
         g_nextCreatorBudgetTenthMs   = 30.0f;
@@ -649,7 +653,32 @@ void RunPacedDeferredUpdater(
         return;
     }
 
+    const float combinedMs = (std::clamp)(frameMs * 0.20f, 0.8f, 3.0f);
+    const uint64_t curFrameSeq = gameplay::GetMainFrameSequence();
+    const double nowMs = QueryNowMs();
+    if (curFrameSeq != 0ULL) {
+        if (g_lastDeferredFrameSeq == 0ULL || curFrameSeq > g_lastDeferredFrameSeq) {
+            const uint64_t framesElapsed = (g_lastDeferredFrameSeq == 0ULL)
+                ? 4ULL
+                : (std::min<uint64_t>)(curFrameSeq - g_lastDeferredFrameSeq, 4ULL);
+            g_deferredOvershootDebtMs = (std::max)(
+                0.0f,
+                g_deferredOvershootDebtMs - combinedMs * static_cast<float>(framesElapsed));
+            g_deferredFrameSpentMs = 0.0f;
+            g_lastDeferredFrameSeq = curFrameSeq;
+        }
+    } else if (g_lastDeferredUpdateMs <= 0.0 ||
+               nowMs < g_lastDeferredUpdateMs ||
+               (nowMs - g_lastDeferredUpdateMs) > static_cast<double>(frameMs) * 0.55) {
+        const float framesElapsed = (g_lastDeferredUpdateMs <= 0.0 || nowMs < g_lastDeferredUpdateMs)
+            ? 4.0f
+            : (std::clamp)(static_cast<float>((nowMs - g_lastDeferredUpdateMs) / static_cast<double>(frameMs)), 1.0f, 4.0f);
+        g_deferredOvershootDebtMs = (std::max)(0.0f, g_deferredOvershootDebtMs - combinedMs * framesElapsed);
+        g_deferredFrameSpentMs    = 0.0f;
+    }
+
     if (!HasDeferredQueueItems(self)) {
+        g_lastDeferredUpdateMs = nowMs;
         if (hook) {
             hook.call<void>(self, info);
         }
@@ -661,6 +690,7 @@ void RunPacedDeferredUpdater(
         int32_t delayCounter = 0;
         if (ru::seh::SafeReadI32(reinterpret_cast<uintptr_t>(self) + 0x38ULL, delayCounter) &&
             delayCounter < 1) {
+            g_lastDeferredUpdateMs = nowMs;
             if (hook) {
                 hook.call<void>(self, info);
             }
@@ -668,20 +698,11 @@ void RunPacedDeferredUpdater(
         }
     }
 
-    const float  combinedMs = (std::clamp)(frameMs * 0.20f, 0.8f, 3.0f);
-    const double nowMs      = QueryNowMs();
-    if (g_lastDeferredUpdateMs <= 0.0 ||
-        nowMs < g_lastDeferredUpdateMs ||
-        (nowMs - g_lastDeferredUpdateMs) > static_cast<double>(frameMs) * 0.55) {
-        g_deferredOvershootDebtMs = (std::max)(0.0f, g_deferredOvershootDebtMs - combinedMs);
-        g_deferredFrameSpentMs    = 0.0f;
-    }
-    g_lastDeferredUpdateMs = nowMs;
-
     uint32_t& starveFrames = isCreator ? g_creatorStarveFrames : g_destroyerStarveFrames;
     const float remainingMs = combinedMs - g_deferredFrameSpentMs - g_deferredOvershootDebtMs;
     if (remainingMs <= 0.15f && starveFrames < kMaxDeferredStarveFrames) {
         ++starveFrames;
+        g_lastDeferredUpdateMs = nowMs;
         return;
     }
 
@@ -700,6 +721,7 @@ void RunPacedDeferredUpdater(
     }
     const double t1        = QueryNowMs();
     const float  elapsedMs = (t1 > t0) ? static_cast<float>(t1 - t0) : 0.0f;
+    g_lastDeferredUpdateMs = t1;
 
     g_deferredFrameSpentMs += elapsedMs;
     if (elapsedMs > sliceMs) {
@@ -768,6 +790,7 @@ void InstallVfxPacingFixes() {
         g_deferredQpcToMs = 0.0;
     }
     g_lastDeferredUpdateMs       = 0.0;
+    g_lastDeferredFrameSeq       = 0ULL;
     g_deferredFrameSpentMs       = 0.0f;
     g_deferredOvershootDebtMs    = 0.0f;
     g_creatorStarveFrames        = 0u;

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <cstdint>
+
 namespace ru::gameplay {
 
 // Installs native Frostbite 3 Single-Player simulation pause for NFS14.exe v1.4.0.0 x64:
@@ -60,5 +62,6 @@ bool IsDrivingMenuOpen() noexcept;
 bool IsScreenFadeActiveCached() noexcept;
 bool IsWeatherStateValid() noexcept;
 bool IsWeatherWet() noexcept;
+uint64_t GetMainFrameSequence() noexcept;
 
 } // namespace ru::gameplay

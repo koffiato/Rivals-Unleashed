@@ -628,6 +628,7 @@ std::atomic<bool> g_drivingMenuOpen{false};
 std::atomic<bool> g_screenFadeActive{false};
 std::atomic<bool> g_weatherValid{false};
 std::atomic<bool> g_weatherWet{false};
+std::atomic<uint64_t> g_mainFrameSequence{0ULL};
 
 // WeatherGlobalEntity singleton (0x140A550E0 writes 0x141DB31B0; vtable 0x1415E5B60;
 // Rain +0x40, Snow +0x44, Wetness +0x48 verified at 0x140A541A0 / 0x140A54B20).
@@ -3079,6 +3080,7 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
     g_drivingMenuOpen.store(snap.drivingMenuOpen, std::memory_order_release);
     g_screenFadeActive.store(screenFadeActive, std::memory_order_release);
     UpdateWeatherSnapshotSeh();
+    g_mainFrameSequence.fetch_add(1ULL, std::memory_order_release);
     g_uiContextUpdated.store(true, std::memory_order_release);
 
     if (!snap.drivingMenuOpen) {
@@ -3466,6 +3468,10 @@ bool IsWeatherStateValid() noexcept {
 
 bool IsWeatherWet() noexcept {
     return g_weatherWet.load(std::memory_order_acquire);
+}
+
+uint64_t GetMainFrameSequence() noexcept {
+    return g_mainFrameSequence.load(std::memory_order_acquire);
 }
 
 } // namespace ru::gameplay
