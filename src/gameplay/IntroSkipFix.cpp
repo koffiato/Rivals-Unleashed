@@ -1773,17 +1773,17 @@ std::atomic<PostUISystemUpdateCallback> g_postUiUpdateCallback{nullptr};
 
 SRWLOCK g_splashStateLock = SRWLOCK_INIT;
 
-uintptr_t g_bootLogoEntity = 0;
+std::atomic<uintptr_t> g_bootLogoEntity{0};
 uintptr_t g_logoLoopEntity = 0;
 uintptr_t g_gameIntroEntity = 0;
 
-uint32_t g_bootLogoDataId = 0;
-uint32_t g_logoLoopDataId = 0;
-uint32_t g_gameIntroDataId = 0;
+std::atomic<uint32_t> g_bootLogoDataId{0};
+std::atomic<uint32_t> g_logoLoopDataId{0};
+std::atomic<uint32_t> g_gameIntroDataId{0};
 
 bool g_delayedLoopPlayFired       = false;
 bool g_suppressNextDelayedLoopPlay = false;
-bool g_logoLoopStopRequested      = false;
+std::atomic<bool> g_logoLoopStopRequested{false};
 std::atomic<bool>      g_splashFlowBypassedAttract{false};
 std::atomic<bool>      g_bootLogoManuallySkipped{false};
 std::atomic<uintptr_t> g_cachedAttractDelayData{0};
@@ -2682,9 +2682,7 @@ void __fastcall Hooked_PlayVideoOnMessage(void* listener, const void* message) {
     uintptr_t bootLogoBus = 0;
 
     if (entityAddr != 0) {
-        AcquireSRWLockExclusive(&g_splashStateLock);
-        const bool isBootLogo = (entityAddr == g_bootLogoEntity);
-        ReleaseSRWLockExclusive(&g_splashStateLock);
+        const bool isBootLogo = (entityAddr == g_bootLogoEntity.load(std::memory_order_acquire));
 
         if (isBootLogo) {
             uintptr_t dataAddr = 0;
@@ -2709,14 +2707,8 @@ void __fastcall Hooked_PlayVideoOnMessage(void* listener, const void* message) {
 }
 
 void StopRequestedLogoLoopIfPlaying(uintptr_t uiSystemAddr) {
-    uint32_t loopDataId = 0;
-    bool loopStopReq    = false;
-
-    AcquireSRWLockExclusive(&g_splashStateLock);
-    loopDataId  = g_logoLoopDataId;
-    loopStopReq = g_logoLoopStopRequested;
-    ReleaseSRWLockExclusive(&g_splashStateLock);
-
+    const bool loopStopReq    = g_logoLoopStopRequested.load(std::memory_order_acquire);
+    const uint32_t loopDataId = g_logoLoopDataId.load(std::memory_order_acquire);
     if (!loopStopReq || loopDataId == 0) {
         return;
     }
@@ -2756,13 +2748,16 @@ void PreUpdateUISystemVideoSkip(void* uiSystem, float deltaTime) {
     //    it under slot+0x30 CS so UINetworkVideoDoneMessage cleanly unregisters m_messageListener).
     StopRequestedLogoLoopIfPlaying(uiSystemAddr);
 
-    uint32_t bootDataId  = 0;
-    uint32_t introDataId = 0;
+    const uint32_t bootDataId  = g_bootLogoDataId.load(std::memory_order_acquire);
+    const uint32_t introDataId = g_gameIntroDataId.load(std::memory_order_acquire);
 
-    AcquireSRWLockExclusive(&g_splashStateLock);
-    bootDataId  = g_bootLogoDataId;
-    introDataId = g_gameIntroDataId;
-    ReleaseSRWLockExclusive(&g_splashStateLock);
+    // Lock-free fast path during normal gameplay once startup intro entities are unloaded.
+    if (!g_skippableAnyKeyEnabled.load(std::memory_order_relaxed) ||
+        (bootDataId == 0u && introDataId == 0u && !g_swallowHeldSkipInput)) {
+        g_trackedPlayingSlot   = 0;
+        g_trackedPlayingDataId = 0;
+        return;
+    }
 
     const uintptr_t slotAddrs[2] = {
         uiSystemAddr + kOffUISystemVideoSlot0,
@@ -2775,7 +2770,7 @@ void PreUpdateUISystemVideoSkip(void* uiSystem, float deltaTime) {
     const bool slotValid[2] = {okSlot0, okSlot1};
 
     // 2. Make Intro Skippable With Any Key / Mouse Button / Controller Button
-    if (g_skippableAnyKeyEnabled.load(std::memory_order_relaxed)) {
+    {
         uintptr_t activeIntroSlot = 0;
         uint32_t activeIntroId    = 0;
         IntroMovieKind activeKind = IntroMovieKind::Other;
@@ -2798,6 +2793,12 @@ void PreUpdateUISystemVideoSkip(void* uiSystem, float deltaTime) {
                 activeKind      = IntroMovieKind::GameIntro;
                 break;
             }
+        }
+
+        if (activeIntroSlot == 0 && !g_swallowHeldSkipInput) {
+            g_trackedPlayingSlot   = 0;
+            g_trackedPlayingDataId = 0;
+            return;
         }
 
         const bool isForeground = IsCurrentProcessForeground();
