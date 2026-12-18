@@ -1048,25 +1048,26 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
                 }
                 // Rule C: TransformMultiplierEntityData -> InterpolatedOut ONLY in TargetReticule
                 else if (std::strcmp(srcType, "TransformMultiplierEntityData") == 0) {
-                    if (allowRuleC &&
-                        (conn.targetFieldId == kField_TargetTransform ||
-                         conn.targetFieldId == kField_BlueprintTransform)) {
-                        if (conn.sourceFieldId == kField_Out) {
-                            WriteInt32Safe(fieldPtr, kField_InterpolatedOut);
-                            RecordInterpolatedMultiplierData(conn.source);
-                            ++patchedCount;
-                            if (probeConnIdx < 0) {
-                                probeConnIdx = i;
-                                expectedFieldId = kField_InterpolatedOut;
-                            }
-                        } else if (conn.sourceFieldId == kField_InterpolatedOut) {
-                            RecordInterpolatedMultiplierData(conn.source);
-                            if (probeConnIdx < 0) {
-                                probeConnIdx = i;
-                                expectedFieldId = kField_InterpolatedOut;
+                    if constexpr (allowRuleC) {
+                        if (conn.targetFieldId == kField_TargetTransform ||
+                            conn.targetFieldId == kField_BlueprintTransform) {
+                            if (conn.sourceFieldId == kField_Out) {
+                                WriteInt32Safe(fieldPtr, kField_InterpolatedOut);
+                                RecordInterpolatedMultiplierData(conn.source);
+                                ++patchedCount;
+                                if (probeConnIdx < 0) {
+                                    probeConnIdx = i;
+                                    expectedFieldId = kField_InterpolatedOut;
+                                }
+                            } else if (conn.sourceFieldId == kField_InterpolatedOut) {
+                                RecordInterpolatedMultiplierData(conn.source);
+                                if (probeConnIdx < 0) {
+                                    probeConnIdx = i;
+                                    expectedFieldId = kField_InterpolatedOut;
+                                }
                             }
                         }
-                    } else if (!allowRuleC) {
+                    } else {
                         EvictStaleMultiplierDataIfPresent(conn.source);
                     }
                 }
