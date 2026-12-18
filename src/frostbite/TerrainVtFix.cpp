@@ -14,6 +14,7 @@
 #include <safetyhook.hpp>
 #pragma warning(pop)
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -53,6 +54,23 @@ constexpr uintptr_t kAddrIndirJobChunkStart       = 0x140636421ULL;
 constexpr uintptr_t kAddrIndirJobChunkEnd         = 0x140636886ULL;
 constexpr uintptr_t kAddrIndirJobOriginCmp        = 0x1406365F7ULL;
 
+// VFX-06: VisualTerrain::update (0x140628600..0x140628FA7, runs at client render FPS):
+// - 0x1406288D3/8E0: hardcoded 0.6/0.4 camera velocity EMA shrinks tau 65.3 -> 32.6/16.3/8.2 ms at 60/120/240 FPS.
+// - 0x140628959: `divss xmm0, xmm7` computes LodCenterExtrapolationDistanceMax / renderDt, inflating max
+//   extrapolation velocity 2x/4x/8x at 60/120/240 FPS.
+constexpr uintptr_t kAddrVisualTerrainUpdStart    = 0x140628600ULL;
+constexpr uintptr_t kAddrVisualTerrainUpdEnd      = 0x140628FA7ULL;
+constexpr uintptr_t kAddrVisualTerrainVelEmaSite  = 0x1406288EDULL;
+constexpr uintptr_t kAddrVisualTerrainExtrapSite  = 0x140628959ULL;
+constexpr uintptr_t kAddrVisualTerrainExtrapNext  = 0x14062895DULL;
+
+// VFX-07: HbaoSystem::drawHbaoTemporalComposite (0x1405C63E0..0x1405C676A, runs at client render FPS):
+// HbaoTemporalFilterMaxNumFrames (default 8 -> 267 ms @ 30 FPS) shrinks to 133/67/33 ms at 60/120/240 FPS
+// when stock HBAO or HbaoFull is active. CurrentN is L8 (0..255), so scaling up to 64 keeps 267 ms parity.
+constexpr uintptr_t kAddrHbaoTempCompStart        = 0x1405C63E0ULL;
+constexpr uintptr_t kAddrHbaoTempCompEnd          = 0x1405C676AULL;
+constexpr uintptr_t kAddrHbaoTempMaxFramesSite    = 0x1405C66AAULL;
+
 constexpr float     kIndirOriginSentinel        = -1.0e9f;
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
@@ -62,8 +80,14 @@ ru::NoDestruct<SafetyHookMid> g_terrainStreamingRetireHook{};
 ru::NoDestruct<SafetyHookMid> g_visualTerrainApplyHook{};
 ru::NoDestruct<SafetyHookMid> g_terrainIndirInitHook{};
 ru::NoDestruct<SafetyHookMid> g_terrainIndirOriginCmpHook{};
+ru::NoDestruct<SafetyHookMid> g_visualTerrainVelEmaHook{};
+ru::NoDestruct<SafetyHookMid> g_visualTerrainExtrapHook{};
+ru::NoDestruct<SafetyHookMid> g_hbaoTempMaxFramesHook{};
 std::atomic<uint32_t>         g_activeTerrainCalls{0};
 std::atomic<uint32_t>         g_indirNanHealCount{0};
+std::atomic<int64_t>          g_hbaoLastQpc{0};
+std::atomic<uint32_t>         g_hbaoEmaDtBits{0x3D088889u}; // 1/30f
+double                        g_hbaoInvQpcFreq = 0.0;
 
 ru::seh::FaultSite g_vtReadSourceFault{"TerrainVtFix::ReadSourceSettings"};
 ru::seh::FaultSite g_vtIndirInitFault{"TerrainVtFix::SanitizeIndirInit"};
@@ -223,6 +247,67 @@ void OnTerrainIndirJobCompareOrigin(SafetyHookContext& ctx) {
     }
 }
 
+void OnVisualTerrainVelEmaMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
+    const float dt = ctx.xmm7.f32[0];
+    if (!std::isfinite(dt) || dt <= 0.0f || std::fabs(dt - (1.0f / 30.0f)) <= 1e-4f) {
+        return;
+    }
+    const float keep = std::pow(0.6f, (std::clamp)(dt * 30.0f, 0.0f, 4.0f));
+    const float gain = 1.0f - keep;
+    ctx.xmm2.f32[0] = keep;
+    ctx.xmm1.f32[0] = gain;
+    if (ctx.rbp >= 0x60ULL) {
+        (void)ru::seh::WriteFieldSafeNoProtect<float>(ctx.rbp - 0x30ULL, keep);
+        (void)ru::seh::WriteFieldSafeNoProtect<float>(ctx.rbp - 0x60ULL, gain);
+    }
+}
+
+void OnVisualTerrainExtrapDivMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
+    const float dt = ctx.xmm7.f32[0];
+    const float denom = (std::isfinite(dt) && dt > (1.0f / 30.0f)) ? dt : (1.0f / 30.0f);
+    if (std::isfinite(ctx.xmm0.f32[0])) {
+        ctx.xmm0.f32[0] /= denom;
+    }
+    ctx.rip = kAddrVisualTerrainExtrapNext;
+}
+
+void OnHbaoTemporalMaxFramesMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
+    const uint32_t baseFrames = static_cast<uint32_t>(ctx.rax);
+    if (baseFrames == 0u || baseFrames >= 64u || g_hbaoInvQpcFreq <= 0.0) {
+        return;
+    }
+
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    const int64_t prev = g_hbaoLastQpc.exchange(now.QuadPart, std::memory_order_relaxed);
+    uint32_t emaBits = g_hbaoEmaDtBits.load(std::memory_order_relaxed);
+    float emaDt = 1.0f / 30.0f;
+    std::memcpy(&emaDt, &emaBits, sizeof(emaDt));
+    if (!std::isfinite(emaDt) || emaDt <= 0.0f) {
+        emaDt = 1.0f / 30.0f;
+    }
+
+    if (prev > 0 && now.QuadPart > prev) {
+        const float dt = static_cast<float>(static_cast<double>(now.QuadPart - prev) * g_hbaoInvQpcFreq);
+        // Ignore sub-millisecond secondary views and long pause/load stalls.
+        if (dt >= 0.001f && dt <= 0.25f) {
+            emaDt = emaDt * 0.9f + dt * 0.1f;
+            uint32_t nextBits = 0u;
+            std::memcpy(&nextBits, &emaDt, sizeof(nextBits));
+            g_hbaoEmaDtBits.store(nextBits, std::memory_order_relaxed);
+        }
+    }
+
+    if (emaDt < (1.0f / 30.0f) - 0.001f) {
+        const float ratio = (std::clamp)((1.0f / 30.0f) / emaDt, 1.0f, 8.0f);
+        const uint32_t scaled = static_cast<uint32_t>(std::lround(static_cast<float>(baseFrames) * ratio));
+        ctx.rax = static_cast<uintptr_t>((std::clamp)(scaled, baseFrames, 64u));
+    }
+}
+
 } // namespace
 
 void InstallVisualTerrainHooks() {
@@ -250,6 +335,23 @@ void InstallVisualTerrainHooks() {
     static constexpr uint8_t kExpectedIndirOriginCmpBytes[8] = {
         0x41, 0x0F, 0x2E, 0x65, 0xD0, 0x8B, 0x47, 0x10,
     };
+    static constexpr uint8_t kExpectedVtVelEmaBytes[6] = {
+        0x0F, 0x28, 0xDC,                               // movaps xmm3, xmm4
+        0x0F, 0x5C, 0xDD,                               // subps xmm3, xmm5
+    };
+    static constexpr uint8_t kExpectedVtExtrapDivBytes[7] = {
+        0xF3, 0x0F, 0x5E, 0xC7,                         // divss xmm0, xmm7
+        0x0F, 0x2F, 0xD8,                               // comiss xmm3, xmm0
+    };
+    static constexpr uint8_t kExpectedHbaoTempFramesBytes[8] = {
+        0xF3, 0x0F, 0x11, 0x45, 0x84,                   // movss dword ptr [rbp - 0x7c], xmm0
+        0x89, 0x45, 0x88,                               // mov dword ptr [rbp - 0x78], eax
+    };
+
+    LARGE_INTEGER freq{};
+    if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+        g_hbaoInvQpcFreq = 1.0 / static_cast<double>(freq.QuadPart);
+    }
 
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeTerrainCalls, 200);
@@ -314,8 +416,54 @@ void InstallVisualTerrainHooks() {
         log::Warn("VisualTerrainFix: verification or mid-hook install failed; rolled back all terrain hooks.");
     }
 
+    // Install independent high-FPS render pacing fixes (VisualTerrain velocity EMA/extrapolation & HBAO temporal window).
+    bool okVtVel = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrVisualTerrainVelEmaSite, kAddrVisualTerrainUpdStart, kAddrVisualTerrainUpdEnd, "VisualTerrain::update(velEma)", true) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrVisualTerrainExtrapSite, kAddrVisualTerrainUpdStart, kAddrVisualTerrainUpdEnd, "VisualTerrain::update(extrapDiv)", true)) {
+        ru::hooks::HookTransaction txVel;
+        txVel.SetDrainCounter(&g_activeTerrainCalls, 200);
+        if (txVel.AddMidVerified(
+                g_visualTerrainVelEmaHook,
+                kAddrVisualTerrainVelEmaSite,
+                kExpectedVtVelEmaBytes,
+                sizeof(kExpectedVtVelEmaBytes),
+                &OnVisualTerrainVelEmaMid,
+                "VisualTerrain::update(velEma)") &&
+            txVel.AddMidVerified(
+                g_visualTerrainExtrapHook,
+                kAddrVisualTerrainExtrapSite,
+                kExpectedVtExtrapDivBytes,
+                sizeof(kExpectedVtExtrapDivBytes),
+                &OnVisualTerrainExtrapDivMid,
+                "VisualTerrain::update(extrapDiv)")) {
+            txVel.Commit();
+            okVtVel = true;
+        } else {
+            txVel.Rollback();
+        }
+    }
+
+    bool okHbaoTemp = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrHbaoTempMaxFramesSite, kAddrHbaoTempCompStart, kAddrHbaoTempCompEnd, "HbaoSystem::drawHbaoTemporalComposite", true)) {
+        ru::hooks::HookTransaction txHbao;
+        txHbao.SetDrainCounter(&g_activeTerrainCalls, 200);
+        if (txHbao.AddMidVerified(
+                g_hbaoTempMaxFramesHook,
+                kAddrHbaoTempMaxFramesSite,
+                kExpectedHbaoTempFramesBytes,
+                sizeof(kExpectedHbaoTempFramesBytes),
+                &OnHbaoTemporalMaxFramesMid,
+                "HbaoSystem::drawHbaoTemporalComposite")) {
+            txHbao.Commit();
+            okHbaoTemp = true;
+        }
+    }
+
     log::Info(
-        "VisualTerrainFix: hooks armed (Retire1=%d @ 0x%llX, Retire2=%d @ 0x%llX, StreamRetire=%d @ 0x%llX, ApplySettings=%d @ 0x%llX, IndirInit=%d @ 0x%llX, IndirNanGuard=%d @ 0x%llX, initialWaitFrames=%u).",
+        "VisualTerrainFix: hooks armed (Retire1=%d @ 0x%llX, Retire2=%d @ 0x%llX, StreamRetire=%d @ 0x%llX, ApplySettings=%d @ 0x%llX, IndirInit=%d @ 0x%llX, IndirNanGuard=%d @ 0x%llX, VelEma/Extrap=%d, HbaoTemporal=%d, initialWaitFrames=%u).",
         static_cast<bool>(*g_terrainVtRetire1Hook) ? 1 : 0,
         static_cast<unsigned long long>(kAddrTerrainVtRetire1Hook),
         static_cast<bool>(*g_terrainVtRetire2Hook) ? 1 : 0,
@@ -328,10 +476,21 @@ void InstallVisualTerrainHooks() {
         static_cast<unsigned long long>(kAddrIndirInitEpilogue),
         static_cast<bool>(*g_terrainIndirOriginCmpHook) ? 1 : 0,
         static_cast<unsigned long long>(kAddrIndirJobOriginCmp),
+        okVtVel ? 1 : 0,
+        okHbaoTemp ? 1 : 0,
         ru::engine::GetTerrainVtSlotWaitFrames());
 }
 
 void ShutdownVisualTerrainHooks() {
+    if (*g_hbaoTempMaxFramesHook) {
+        g_hbaoTempMaxFramesHook->disable();
+    }
+    if (*g_visualTerrainExtrapHook) {
+        g_visualTerrainExtrapHook->disable();
+    }
+    if (*g_visualTerrainVelEmaHook) {
+        g_visualTerrainVelEmaHook->disable();
+    }
     if (*g_terrainIndirOriginCmpHook) {
         g_terrainIndirOriginCmpHook->disable();
     }
@@ -351,6 +510,9 @@ void ShutdownVisualTerrainHooks() {
         g_terrainVtRetire1Hook->disable();
     }
     if (ru::hooks::DrainActiveCalls(g_activeTerrainCalls, 200)) {
+        g_hbaoTempMaxFramesHook->reset();
+        g_visualTerrainExtrapHook->reset();
+        g_visualTerrainVelEmaHook->reset();
         g_terrainIndirOriginCmpHook->reset();
         g_terrainIndirInitHook->reset();
         g_visualTerrainApplyHook->reset();
