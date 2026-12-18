@@ -97,6 +97,18 @@ constexpr uintptr_t kAddrRadiosityUnlockExit  = 0x14068EECDULL;
 constexpr uintptr_t kAddrEnlightenDtorBegin   = 0x1406871A0ULL;
 constexpr uintptr_t kAddrEnlightenDtorEnd     = 0x1406874AFULL;
 
+// EnlightenRuntime::removeDatabase (0x140690FE0, chunk1 .pdata 0x140690FF8..0x1406910A8):
+//   0x14069100D: call Mutex::lock(rbx = this + 0xD70)
+//   0x140691012: 48 8B 87 08 01 00 00  mov rax, [rdi + 0x108]
+//   0x140691019: 33 ED                 xor ebp, ebp
+// Called from EnlightenDatabase::~dtor (0x1406908B7) on sublevel unload without joining
+// jobHandle (+0x20). Waiting at 0x140691012 (after m_mutex is locked, matching
+// EnlightenRuntime::update's exact lock order) prevents any deferred radiosity job from
+// reading freed EnlightenDatabase arrays.
+constexpr uintptr_t kAddrEnlightenRemoveDbChunkBeg = 0x140690FF8ULL;
+constexpr uintptr_t kAddrEnlightenRemoveDbChunkEnd = 0x1406910A8ULL;
+constexpr uintptr_t kAddrEnlightenRemoveDbWaitMid  = 0x140691012ULL;
+
 constexpr uintptr_t kAddrJobManagerWaitForJob    = 0x140134500ULL;
 constexpr uintptr_t kAddrJobManagerWaitForJobEnd = 0x140134531ULL;
 
@@ -146,6 +158,7 @@ ru::NoDestruct<SafetyHookMid>    g_visCopyMidHook{};
 ru::NoDestruct<SafetyHookInline> g_visGetOrUpdateHook{};
 ru::NoDestruct<SafetyHookInline> g_visDtorHook{};
 ru::NoDestruct<SafetyHookMid>    g_radiosityWaitMidHook{};
+ru::NoDestruct<SafetyHookMid>    g_enlightenRemoveDbMidHook{};
 ru::NoDestruct<SafetyHookInline> g_enlightenDtorHook{};
 std::atomic<uint32_t>            g_activeEnlightenCalls{0u};
 std::atomic<uint32_t>            g_initializedTexCount{0u};
@@ -508,8 +521,11 @@ void* __fastcall Hooked_GetOrUpdateGpuVisibility(void* visMgrPtr, uint16_t light
     }
 
     const size_t slotCount = static_cast<size_t>((slotsEnd - slotsBeg) >> 5u);
-    if (slotCount == 0u || slotCount > 64u || !ru::seh::IsPlausibleUserPtr(slotsBeg)) {
+    if (slotCount == 0u || !ru::seh::IsPlausibleUserPtr(slotsBeg)) {
         return nullptr;
+    }
+    if (slotCount > 64u) {
+        return g_visGetOrUpdateHook->call<void*>(visMgrPtr, lightId);
     }
 
     uintptr_t matchedSlot = 0;
@@ -581,19 +597,23 @@ void* __fastcall Hooked_GetOrUpdateGpuVisibility(void* visMgrPtr, uint16_t light
                         D3D11_MAP_READ,
                         D3D11_MAP_FLAG_DO_NOT_WAIT,
                         &mapped);
-                    if (SUCCEEDED(hr) && mapped.pData != nullptr) {
-                        auto* dst = reinterpret_cast<uint8_t*>(cpuMirrorAddr);
-                        const auto* src = static_cast<const uint8_t*>(mapped.pData);
-                        const UINT rowBytes = entry.width;
-                        const UINT maxRows = std::min<UINT>(entry.height, mirrorBytes / rowBytes);
-                        for (UINT y = 0u; y < maxRows; ++y) {
-                            std::memcpy(dst + static_cast<size_t>(y) * rowBytes,
-                                        src + static_cast<size_t>(y) * mapped.RowPitch,
-                                        rowBytes);
+                    if (SUCCEEDED(hr)) {
+                        if (mapped.pData != nullptr) {
+                            auto* dst = reinterpret_cast<uint8_t*>(cpuMirrorAddr);
+                            const auto* src = static_cast<const uint8_t*>(mapped.pData);
+                            const UINT rowBytes = entry.width;
+                            const UINT maxRows = std::min<UINT>(entry.height, mirrorBytes / rowBytes);
+                            for (UINT y = 0u; y < maxRows; ++y) {
+                                std::memcpy(dst + static_cast<size_t>(y) * rowBytes,
+                                            src + static_cast<size_t>(y) * mapped.RowPitch,
+                                            rowBytes);
+                            }
+                            entry.readSeq = seq + 1u;
                         }
                         d3dCtx->Unmap(tex, 0u);
-                        entry.readSeq = seq + 1u;
-                        break;
+                        if (mapped.pData != nullptr) {
+                            break;
+                        }
                     }
                 }
                 if (seq == oldest) {
@@ -669,6 +689,19 @@ void OnRadiosityWaitMid(SafetyHookContext& ctx) noexcept {
         ctx.rip = kAddrRadiosityUnlockExit;
     } else {
         g_radiosityDeferState = RadiosityDeferState{};
+    }
+}
+
+void OnEnlightenRemoveDbWaitMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEnlightenCalls);
+    const uintptr_t runtimeAddr = ctx.rdi;
+    if (g_waitForJobVerified.load(std::memory_order_acquire) &&
+        ru::seh::IsPlausibleUserPtr(runtimeAddr)) {
+        // m_mutex (+0xD70) is already locked by 0x14069100D, so EnlightenRuntime::update
+        // cannot launch any new job until removeDatabase completes; joining here guarantees
+        // no deferred radiosity worker can read freed EnlightenDatabase buffers.
+        auto waitForJob = reinterpret_cast<FnJobManagerWaitForJob>(kAddrJobManagerWaitForJob);
+        waitForJob(reinterpret_cast<uint8_t*>(runtimeAddr) + kOffEnlightenJobHandle);
     }
 }
 
@@ -844,10 +877,16 @@ void InstallEnlightenHooks() {
         0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
         0xD9, 0xE8, 0x22, 0xE3, 0x5D, 0x00, 0x84, 0xC0,
     };
+    static constexpr uint8_t kSigRemoveDbWaitMid[9] = {
+        0x48, 0x8B, 0x87, 0x08, 0x01, 0x00, 0x00, // mov rax, [rdi + 0x108]
+        0x33, 0xED,                               // xor ebp, ebp
+    };
 
     const bool waitTargetOk =
         ru::hooks::VerifyFunctionPdataContaining(
             kAddrRadiosityWaitSite, kAddrEnlightenUpdateBegin, kAddrEnlightenUpdateEnd, "EnlightenRuntime::update", true) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrEnlightenRemoveDbWaitMid, kAddrEnlightenRemoveDbChunkBeg, kAddrEnlightenRemoveDbChunkEnd, "EnlightenRuntime::removeDatabase", true) &&
         ru::hooks::VerifyFunctionPdata(
             kAddrJobManagerWaitForJob, kAddrJobManagerWaitForJobEnd, "JobManager::waitForJob", true) &&
         mem::IsMemoryReadable(kAddrRadiosityUnlockExit, sizeof(kSigRadiosityUnlockExit)) &&
@@ -870,6 +909,13 @@ void InstallEnlightenHooks() {
                 reinterpret_cast<void*>(&Hooked_EnlightenRuntimeDtor),
                 "EnlightenFix::RuntimeDtorWait",
                 true) &&
+            radTx.AddMidVerified(
+                g_enlightenRemoveDbMidHook,
+                kAddrEnlightenRemoveDbWaitMid,
+                kSigRemoveDbWaitMid,
+                sizeof(kSigRemoveDbWaitMid),
+                &OnEnlightenRemoveDbWaitMid,
+                "EnlightenFix::RemoveDatabaseWait") &&
             radTx.AddMidVerified(
                 g_radiosityWaitMidHook,
                 kAddrRadiosityWaitSite,
@@ -895,6 +941,9 @@ void ShutdownEnlightenHooks() {
     if (*g_radiosityWaitMidHook) {
         g_radiosityWaitMidHook->disable();
     }
+    if (*g_enlightenRemoveDbMidHook) {
+        g_enlightenRemoveDbMidHook->disable();
+    }
     if (*g_enlightenDtorHook) {
         g_enlightenDtorHook->disable();
     }
@@ -918,6 +967,7 @@ void ShutdownEnlightenHooks() {
     }
     if (ru::hooks::DrainActiveCalls(g_activeEnlightenCalls, 200)) {
         g_radiosityWaitMidHook->reset();
+        g_enlightenRemoveDbMidHook->reset();
         g_enlightenDtorHook->reset();
         g_visDtorHook->reset();
         g_visGetOrUpdateHook->reset();
