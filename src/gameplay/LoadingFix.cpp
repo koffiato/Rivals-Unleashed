@@ -140,6 +140,7 @@ constexpr size_t kOffTexMaxPendingLoad            = 0x44ULL;
 constexpr size_t kOffTexMaxPendingUnload          = 0x48ULL;
 constexpr size_t kOffMeshMaxPendingLoad           = 0x3CULL;
 
+constexpr uint32_t kDefaultVanillaPendingLoads    = 4U;
 constexpr uint32_t kTargetTexturePendingLoads     = 64U;
 constexpr uint32_t kMaxSafeTexturePendingLoads    = 256U; // <= 3.1% of 8,192-slot fixed_vector
 constexpr uint32_t kTargetMeshPendingLoads        = 16U;
@@ -228,9 +229,17 @@ SRWLOCK                  g_settingsSyncLock = SRWLOCK_INIT;
 std::atomic<int64_t>     g_nextSettingsSyncQpc{0};
 std::atomic<int64_t>     g_qpcFrequency{0};
 std::atomic<bool>        g_loggedSettingsBoost{false};
+std::atomic<int>         g_appliedBurstMode{-1}; // -1=unapplied, 0=vanilla driving, 1=loading burst
+std::atomic<bool>        g_bothSettingsReady{false};
+bool                     g_vanillaTexCaptured  = false;
+bool                     g_vanillaMeshCaptured = false;
+uint32_t                 g_vanillaTexLoad      = kDefaultVanillaPendingLoads;
+uint32_t                 g_vanillaTexUnload    = kDefaultVanillaPendingLoads;
+uint32_t                 g_vanillaMeshLoad     = kDefaultVanillaPendingLoads;
 
 struct SyncApplyResult {
     bool     updatedAny    = false;
+    bool     bothReady     = false;
     uint32_t prevTexLoad   = 0;
     uint32_t newTexLoad    = 0;
     uint32_t prevTexUnload = 0;
@@ -285,7 +294,7 @@ uintptr_t QueryValidatedSettingsContainer(const fb::ClassInfo* ci) noexcept {
     return reinterpret_cast<uintptr_t>(getContainer(reinterpret_cast<void*>(settingsMgr), ci));
 }
 
-bool ApplyLoadingStreamingSettingsSeh(SyncApplyResult* outResult) noexcept {
+bool ApplyLoadingStreamingSettingsSeh(bool burstMode, SyncApplyResult* outResult) noexcept {
     // 1. Resolve TextureStreamingSettings and MeshStreamingSettings pointers outside SEH
     //    so lock-taking SettingsManager::getContainer never runs inside __try.
     uintptr_t texAddr = 0;
@@ -302,6 +311,9 @@ bool ApplyLoadingStreamingSettingsSeh(SyncApplyResult* outResult) noexcept {
             reinterpret_cast<const fb::ClassInfo*>(kClassInfoMeshStreamSet));
     }
 
+    bool texOk  = false;
+    bool meshOk = false;
+
     uintptr_t texVft = 0;
     if (IsCanonicalUserPtr(texAddr) &&
         ru::seh::SafeReadPtr(texAddr, texVft) &&
@@ -310,8 +322,18 @@ bool ApplyLoadingStreamingSettingsSeh(SyncApplyResult* outResult) noexcept {
         uint32_t curUnload = 0;
         if (ru::seh::SafeReadU32(texAddr + kOffTexMaxPendingLoad, curLoad) &&
             ru::seh::SafeReadU32(texAddr + kOffTexMaxPendingUnload, curUnload)) {
-            const uint32_t nextLoad   = std::clamp(std::max(curLoad, kTargetTexturePendingLoads), 4U, kMaxSafeTexturePendingLoads);
-            const uint32_t nextUnload = std::clamp(std::max(curUnload, kTargetTexturePendingLoads), 4U, kMaxSafeTexturePendingLoads);
+            texOk = true;
+            if (!g_vanillaTexCaptured) {
+                g_vanillaTexLoad     = std::clamp(curLoad, 1U, kMaxSafeTexturePendingLoads);
+                g_vanillaTexUnload   = std::clamp(curUnload, 1U, kMaxSafeTexturePendingLoads);
+                g_vanillaTexCaptured = true;
+            }
+            const uint32_t nextLoad = burstMode
+                                          ? std::clamp(std::max(g_vanillaTexLoad, kTargetTexturePendingLoads), 4U, kMaxSafeTexturePendingLoads)
+                                          : g_vanillaTexLoad;
+            const uint32_t nextUnload = burstMode
+                                            ? std::clamp(std::max(g_vanillaTexUnload, kTargetTexturePendingLoads), 4U, kMaxSafeTexturePendingLoads)
+                                            : g_vanillaTexUnload;
             if ((curLoad != nextLoad || curUnload != nextUnload) &&
                 ru::seh::WriteFieldSafeNoProtect<uint32_t>(texAddr + kOffTexMaxPendingLoad, nextLoad) &&
                 ru::seh::WriteFieldSafeNoProtect<uint32_t>(texAddr + kOffTexMaxPendingUnload, nextUnload)) {
@@ -324,14 +346,21 @@ bool ApplyLoadingStreamingSettingsSeh(SyncApplyResult* outResult) noexcept {
         }
     }
 
-    // 2. MeshStreamingSettings::MaxPendingLoadCount (4 -> 16, strictly clamped <= 16!)
+    // 2. MeshStreamingSettings::MaxPendingLoadCount (4 -> 16 during loads, strictly clamped <= 16!)
     uintptr_t meshVft = 0;
     if (IsCanonicalUserPtr(meshAddr) &&
         ru::seh::SafeReadPtr(meshAddr, meshVft) &&
         meshVft == kVtableMeshStreamSet) {
         uint32_t curMesh = 0;
         if (ru::seh::SafeReadU32(meshAddr + kOffMeshMaxPendingLoad, curMesh)) {
-            const uint32_t nextMesh = std::clamp(std::max(curMesh, kTargetMeshPendingLoads), 4U, kMaxSafeMeshPendingLoads);
+            meshOk = true;
+            if (!g_vanillaMeshCaptured) {
+                g_vanillaMeshLoad     = std::clamp(curMesh, 1U, kMaxSafeMeshPendingLoads);
+                g_vanillaMeshCaptured = true;
+            }
+            const uint32_t nextMesh = burstMode
+                                          ? std::clamp(std::max(g_vanillaMeshLoad, kTargetMeshPendingLoads), 4U, kMaxSafeMeshPendingLoads)
+                                          : g_vanillaMeshLoad;
             if (curMesh != nextMesh &&
                 ru::seh::WriteFieldSafeNoProtect<uint32_t>(meshAddr + kOffMeshMaxPendingLoad, nextMesh)) {
                 outResult->prevMeshLoad = curMesh;
@@ -341,29 +370,40 @@ bool ApplyLoadingStreamingSettingsSeh(SyncApplyResult* outResult) noexcept {
         }
     }
 
+    outResult->bothReady = texOk && meshOk;
     return true;
 }
 
-void SyncLoadingSettingsThrottled() {
+void SyncLoadingSettings(bool burstMode) {
     if (!g_fastLoadingEnabled.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    const int desiredMode = burstMode ? 1 : 0;
+    const int appliedMode = g_appliedBurstMode.load(std::memory_order_acquire);
+    const bool ready      = g_bothSettingsReady.load(std::memory_order_acquire);
+    if (appliedMode == desiredMode && ready) {
         return;
     }
 
     EnsureLoadingSyncInitialized();
 
-    const int64_t freq = g_qpcFrequency.load(std::memory_order_acquire);
-    LARGE_INTEGER now{};
-    if (freq > 0 && QueryPerformanceCounter(&now)) {
-        int64_t nextAllowed = g_nextSettingsSyncQpc.load(std::memory_order_relaxed);
-        if (now.QuadPart < nextAllowed) {
-            return;
-        }
-        if (!g_nextSettingsSyncQpc.compare_exchange_strong(
-                nextAllowed,
-                now.QuadPart + (freq / 2),
-                std::memory_order_acq_rel,
-                std::memory_order_relaxed)) {
-            return;
+    // Throttle retries during early boot before containers exist; apply mode transitions immediately.
+    if (appliedMode == desiredMode && !ready) {
+        const int64_t freq = g_qpcFrequency.load(std::memory_order_acquire);
+        LARGE_INTEGER now{};
+        if (freq > 0 && QueryPerformanceCounter(&now)) {
+            int64_t nextAllowed = g_nextSettingsSyncQpc.load(std::memory_order_relaxed);
+            if (now.QuadPart < nextAllowed) {
+                return;
+            }
+            if (!g_nextSettingsSyncQpc.compare_exchange_strong(
+                    nextAllowed,
+                    now.QuadPart + (freq / 2),
+                    std::memory_order_acq_rel,
+                    std::memory_order_relaxed)) {
+                return;
+            }
         }
     }
 
@@ -371,13 +411,19 @@ void SyncLoadingSettingsThrottled() {
         return;
     }
     SyncApplyResult res{};
-    const bool ok = ApplyLoadingStreamingSettingsSeh(&res);
+    const bool ok = ApplyLoadingStreamingSettingsSeh(burstMode, &res);
+    if (ok) {
+        g_bothSettingsReady.store(res.bothReady, std::memory_order_release);
+        if (res.bothReady) {
+            g_appliedBurstMode.store(desiredMode, std::memory_order_release);
+        }
+    }
     ReleaseSRWLockExclusive(&g_settingsSyncLock);
 
-    if (ok && res.updatedAny && !g_loggedSettingsBoost.exchange(true, std::memory_order_relaxed)) {
+    if (ok && burstMode && res.updatedAny && !g_loggedSettingsBoost.exchange(true, std::memory_order_relaxed)) {
         log::Info(
-            "LoadingFix: Applied streaming settings "
-            "(TexPendingLoad=%u->%u, TexPendingUnload=%u->%u, MeshPendingLoad=%u->%u [cap 16]).",
+            "LoadingFix: Applied load-scoped streaming burst settings "
+            "(TexPendingLoad=%u->%u, TexPendingUnload=%u->%u, MeshPendingLoad=%u->%u [cap 16]; restored during driving).",
             res.prevTexLoad,
             res.newTexLoad,
             res.prevTexUnload,
@@ -545,23 +591,24 @@ void OnCasBundlePumpShardEndMid(SafetyHookContext& ctx) {
     }
 }
 
-void RefreshTurboSliceDecision() noexcept {
+bool RefreshTurboSliceDecision() noexcept {
     if (!g_fastLoadingEnabled.load(std::memory_order_acquire) ||
         !g_turboGlobalsVerified.load(std::memory_order_acquire)) {
         g_shouldUseTurboSlice.store(false, std::memory_order_release);
-        return;
+        return false;
     }
     bool shouldTurbo = false;
     EvaluateShouldUseTurboSliceSeh(&shouldTurbo);
     g_shouldUseTurboSlice.store(shouldTurbo, std::memory_order_release);
+    return shouldTurbo;
 }
 
 void __fastcall Hooked_CasBundleUpdate(void* self) {
     ScopedLoadingHookCall activeGuard;
-    SyncLoadingSettingsThrottled();
     // Compute turbo-slice decision right before CasBundleReadManager::update schedules turboLoop
-    // (0x14017E9A6 -> 0x14070F7D0) so the worker job reads a pure acquire-atomic bool.
-    RefreshTurboSliceDecision();
+    // (0x14017E9A6 -> 0x14070F7D0) so both the worker job and streaming-burst caps stay synced.
+    const bool shouldTurbo = RefreshTurboSliceDecision();
+    SyncLoadingSettings(shouldTurbo);
     if (*g_casBundleUpdateHook) {
         g_casBundleUpdateHook->call<void>(self);
     }
@@ -735,8 +782,8 @@ void InstallLoadingFixes(bool fastLoading) {
                 "LoadingFix(CasBundlePumpShardBudget)"))) {
             txA.Commit();
             ++installedGroupCount;
-            SyncLoadingSettingsThrottled();
-            RefreshTurboSliceDecision();
+            const bool shouldTurbo = RefreshTurboSliceDecision();
+            SyncLoadingSettings(shouldTurbo);
         } else {
             log::Warn("LoadingFix: Failed to hook CasBundleReadManager; rolled back.");
         }
@@ -862,6 +909,14 @@ void ShutdownLoadingFixes() {
         if (*g_casBundlePumpShardEndMidHook) {
             g_casBundlePumpShardEndMidHook->reset();
         }
+    }
+
+    if (TryAcquireSRWLockExclusive(&g_settingsSyncLock)) {
+        SyncApplyResult res{};
+        (void)ApplyLoadingStreamingSettingsSeh(/*burstMode=*/false, &res);
+        g_appliedBurstMode.store(-1, std::memory_order_release);
+        g_bothSettingsReady.store(false, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_settingsSyncLock);
     }
 }
 
