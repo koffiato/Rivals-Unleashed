@@ -1349,7 +1349,6 @@ void ShutdownPhotoModeEffects() noexcept {
     }
 
     g_lutHooksReady.store(false, std::memory_order_release);
-    g_pendingSentinelUnlocks.store(0, std::memory_order_release);
     ru::display::SetColorGradingTrackerActive(false);
     bool safeToFreeShippedLuts = true;
     if (g_hooksInstalled.exchange(false, std::memory_order_acq_rel)) {
