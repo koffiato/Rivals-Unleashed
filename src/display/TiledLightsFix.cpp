@@ -59,6 +59,9 @@ constexpr uintptr_t kOffDx11CtxD3dContext         = 0x0018ULL;
 constexpr uintptr_t kOffDx11CtxCachedCs           = 0x1D18ULL;
 constexpr uintptr_t kOffDx11CtxShaderId           = 0x1F4CULL;
 constexpr uintptr_t kOffPassParamsTwoUav          = 0x00D1ULL;
+constexpr uintptr_t kOffLightRendererWrs          = 0x0218ULL;
+constexpr uintptr_t kOffWrsMultisampleCount       = 0x00A0ULL;
+constexpr uintptr_t kOffWrsTiledPermFlags         = 0x0188ULL;
 
 // Optimized SM 5.0 replacement for DeferredPointLightCS (f9f34547 1-UAV & 2db676e3 2-UAV SSSS):
 //   - True 6-plane tile frustum culling (eliminates < 8 px interior light pop-out).
@@ -161,19 +164,23 @@ void CS_DeferredPointLight(
         float2 ndcMin = tileMinUv * 2.0f - 1.0f;
         float2 ndcMax = tileMaxUv * 2.0f - 1.0f;
 
-        // Unproject the 4 tile corners on a constant mid-NDC plane to construct exact
-        // origin-passing frustum side planes and camera-forward axis.
-        float3 p00 = UnprojectClip(float2(ndcMin.x, -ndcMin.y), 0.5f);
-        float3 p10 = UnprojectClip(float2(ndcMax.x, -ndcMin.y), 0.5f);
-        float3 p01 = UnprojectClip(float2(ndcMin.x, -ndcMax.y), 0.5f);
-        float3 p11 = UnprojectClip(float2(ndcMax.x, -ndcMax.y), 0.5f);
+        // Unproject the 4 tile corners near the far plane (z = 0.99f) to avoid float32
+        // cancellation at 4K + narrow FOV, and derive g_viewFwd from full-screen NDC axes.
+        float3 p00 = UnprojectClip(float2(ndcMin.x, -ndcMin.y), 0.99f);
+        float3 p10 = UnprojectClip(float2(ndcMax.x, -ndcMin.y), 0.99f);
+        float3 p01 = UnprojectClip(float2(ndcMin.x, -ndcMax.y), 0.99f);
+        float3 p11 = UnprojectClip(float2(ndcMax.x, -ndcMax.y), 0.99f);
         float3 center = 0.25f * (p00 + p10 + p01 + p11);
+
+        float3 fullRight = UnprojectClip(float2(1.0f, 0.0f), 0.99f) - UnprojectClip(float2(-1.0f, 0.0f), 0.99f);
+        float3 fullUp    = UnprojectClip(float2(0.0f, 1.0f), 0.99f) - UnprojectClip(float2(0.0f, -1.0f), 0.99f);
+        float3 fullCtr   = UnprojectClip(float2(0.0f, 0.0f), 0.99f);
 
         g_planeN[0] = OrientNormal(cross(p00, p01), center); // Left
         g_planeN[1] = OrientNormal(cross(p11, p10), center); // Right
         g_planeN[2] = OrientNormal(cross(p10, p00), center); // Top
         g_planeN[3] = OrientNormal(cross(p01, p11), center); // Bottom
-        g_viewFwd   = OrientNormal(cross(p10 - p00, p01 - p00), center);
+        g_viewFwd   = OrientNormal(cross(fullRight, fullUp), fullCtr);
     }
 
     GroupMemoryBarrierWithGroupSync();
@@ -217,7 +224,7 @@ void CS_DeferredPointLight(
     GroupMemoryBarrierWithGroupSync();
 
     uint depthMask = g_tileDepthMask;
-    uint count = min(pointLightCount, 512u);
+    uint count = pointLightCount;
     float3 nL = g_planeN[0];
     float3 nR = g_planeN[1];
     float3 nT = g_planeN[2];
@@ -458,7 +465,24 @@ void OnDrawTiledCsDispatchMid(SafetyHookContext& ctx) noexcept {
 
     const uintptr_t renderCtx = ctx.rcx;
     const uintptr_t passParams = ctx.r14;
-    if (!ru::seh::IsPlausibleUserPtr(renderCtx) || !ru::seh::IsPlausibleUserPtr(passParams)) {
+    const uintptr_t lightRenderer = ctx.r15;
+    if (!ru::seh::IsPlausibleUserPtr(renderCtx) ||
+        !ru::seh::IsPlausibleUserPtr(passParams) ||
+        !ru::seh::IsPlausibleUserPtr(lightRenderer)) {
+        return;
+    }
+
+    // Only replace non-MSAA Texture2D permutations (f9f34547 1-UAV / 2db676e3 2-UAV SSSS).
+    // Verified at 0x1406DE11C..0x1406DE14B: perm = (([wrs+0x188] << 4 | [wrs+0xA0]) << 1) | twoUav.
+    uintptr_t wrsAddr = 0u;
+    uint32_t msaaCount = 0u;
+    uint32_t permFlagsWord = 0u;
+    if (!ru::seh::SafeReadPtr(lightRenderer + kOffLightRendererWrs, wrsAddr) ||
+        !ru::seh::IsPlausibleUserPtr(wrsAddr) ||
+        !ru::seh::SafeReadU32(wrsAddr + kOffWrsMultisampleCount, msaaCount) ||
+        !ru::seh::SafeReadU32(wrsAddr + kOffWrsTiledPermFlags, permFlagsWord) ||
+        msaaCount > 1u ||
+        (permFlagsWord & 0xFFFFu) != 0u) {
         return;
     }
 
@@ -474,6 +498,19 @@ void OnDrawTiledCsDispatchMid(SafetyHookContext& ctx) noexcept {
     }
 
     auto* d3dCtx = reinterpret_cast<ID3D11DeviceContext*>(d3dCtxPtr);
+    ID3D11ShaderResourceView* srv0 = nullptr;
+    d3dCtx->CSGetShaderResources(0u, 1u, &srv0);
+    bool isTexture2D = false;
+    if (srv0 != nullptr) {
+        D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+        srv0->GetDesc(&srvDesc);
+        isTexture2D = (srvDesc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D);
+        srv0->Release();
+    }
+    if (!isTexture2D) {
+        return;
+    }
+
     ID3D11ComputeShader* replacementCs = nullptr;
     if (!EnsureShadersReady(d3dCtx, twoUavFlag != 0u, replacementCs)) {
         return;
