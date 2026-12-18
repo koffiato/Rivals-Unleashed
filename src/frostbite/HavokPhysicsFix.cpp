@@ -464,17 +464,17 @@ void ShutdownHavokPhysicsFixes() {
     const bool drainedMain = hooks::DrainActiveCalls(g_activeHavokCalls, 250);
     const bool drainedContacts = hooks::DrainActiveCalls(g_activeContactCalls, 250);
     if (drainedMain) {
+        if (*g_getSubtypeHook) {
+            g_getSubtypeHook->reset();
+        }
+    }
+    if (drainedContacts) {
         if (*g_serverWorkersHook) {
             g_serverWorkersHook->reset();
         }
         if (*g_clientWorkersHook) {
             g_clientWorkersHook->reset();
         }
-        if (*g_getSubtypeHook) {
-            g_getSubtypeHook->reset();
-        }
-    }
-    if (drainedContacts) {
         if (*g_vehicleContactCbHook) {
             g_vehicleContactCbHook->reset();
         }
