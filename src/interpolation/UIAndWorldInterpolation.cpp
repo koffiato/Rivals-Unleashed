@@ -147,13 +147,21 @@ struct alignas(16) ScreenEffectInterpState {
 ru::NoDestruct<ru::SideTable<ScreenEffectEntityNative, ScreenEffectInterpState>> s_screenEffectStates{};
 static_assert(std::is_trivially_destructible_v<decltype(s_screenEffectStates)>);
 
+std::atomic<uint32_t>            g_activeUiWorldCalls{0};
+
 class ScreenEffectUpdaterProxy : public fb::SimpleUpdater<ScreenEffectEntityNative> {
 public:
     void* dtorHook(uintptr_t flags) {
+        ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
         using NativeDtorFn = void*(__fastcall*)(ScreenEffectUpdaterProxy*, uintptr_t);
         auto nativeDtor = reinterpret_cast<NativeDtorFn>(0x1407618E0ULL);
         fb::g_updateManagers[m_realm].manager[fb::UpdatePass_PostSim].removeUpdater(this);
         return nativeDtor(this, flags);
+    }
+
+    void postQueryUpdateHook(const fb::UpdateInfo& info, void* ctx) {
+        ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
+        fb::SimpleUpdater<ScreenEffectEntityNative>::postQueryUpdate(info, ctx);
     }
 
     void addToPass(fb::UpdatePass pass) {
@@ -164,15 +172,24 @@ public:
 auto** const g_screenEffectUpdater = reinterpret_cast<ScreenEffectUpdaterProxy**>(0x141D996D0ULL);
 auto** const g_cameraManagerPtr = reinterpret_cast<CameraManagerNative**>(0x141D0C7D0ULL);
 
+constexpr uintptr_t kSlotScreenEffectOnDeinit           = 0x14159EB30ULL;
+constexpr uintptr_t kSlotScreenEffectDtor               = 0x14159EAF0ULL;
+constexpr uintptr_t kSlotScreenEffectUpdaterDtor        = 0x14159EBA0ULL;
+constexpr uintptr_t kSlotScreenEffectUpdaterPostQuery   = 0x14159EBB0ULL;
+constexpr uintptr_t kExpectedScreenEffectOnDeinit       = 0x14098BAB0ULL;
+constexpr uintptr_t kExpectedScreenEffectDtor           = 0x140985760ULL;
+constexpr uintptr_t kExpectedScreenEffectUpdaterDtor    = 0x1407618E0ULL;
+constexpr uintptr_t kExpectedScreenEffectUpdaterPostQ   = 0x14098D780ULL;
+
 using ScreenEffectOnDeinitFn = void(__fastcall*)(ScreenEffectEntityNative*, const EntityDeinitInfo&);
 using ScreenEffectDtorFn = void*(__fastcall*)(ScreenEffectEntityNative*, uintptr_t);
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-std::atomic<uint32_t>            g_activeUiWorldCalls{0};
 ru::NoDestruct<SafetyHookInline> s_screenEffectCtorHook{};
 ru::NoDestruct<SafetyHookInline> s_screenEffectOnInitHook{};
 std::atomic<ScreenEffectOnDeinitFn> o_screenEffectOnDeinit{nullptr};
 std::atomic<ScreenEffectDtorFn>     o_screenEffectDtor{nullptr};
+std::atomic<bool>                   g_screenEffectVtablePatched{false};
 
 ScreenEffectEntityNative* __fastcall Hook_ScreenEffect_Ctor(
     ScreenEffectEntityNative* self,
@@ -407,6 +424,11 @@ ru::NoDestruct<ru::SideTable<TransformMultiplierNative, TransformMulInterpState>
 static_assert(std::is_trivially_destructible_v<decltype(s_transformMulStates)>);
 TransformMulDualUpdater* s_transformMulUpdater = nullptr;
 
+constexpr uintptr_t kSlotTransformMulOnDeinit     = 0x141412D60ULL;
+constexpr uintptr_t kSlotTransformMulDtor         = 0x141412D20ULL;
+constexpr uintptr_t kExpectedTransformMulOnDeinit = 0x140221FC0ULL;
+constexpr uintptr_t kExpectedTransformMulDtor     = 0x140211660ULL;
+
 using TransformMulOnDeinitFn = void(__fastcall*)(TransformMultiplierNative*, const EntityDeinitInfo&);
 using TransformMulDtorFn = void*(__fastcall*)(TransformMultiplierNative*, uintptr_t);
 
@@ -414,6 +436,7 @@ ru::NoDestruct<SafetyHookInline> s_transformMulOnCreateHook{};
 ru::NoDestruct<SafetyHookInline> s_transformMulOnInitHook{};
 std::atomic<TransformMulOnDeinitFn> o_transformMulOnDeinit{nullptr};
 std::atomic<TransformMulDtorFn>     o_transformMulDtor{nullptr};
+std::atomic<bool>                   g_transformMulVtablePatched{false};
 ru::NoDestruct<SafetyHookInline> s_transformMulWriteOutHook{};
 
 bool __fastcall IsTransformMulInstanceActive(const TransformMultiplierNative* self) {
@@ -557,6 +580,7 @@ void __fastcall Hook_TransformMul_WriteOut(TransformMultiplierNative* self) {
 }
 
 void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeUiWorldCalls);
     auto st = s_transformMulStates->FindShared(this);
     if (!st ||
         !st->optedIn ||
@@ -659,6 +683,7 @@ EmpTargetPostFrameUpdater* s_empTargetUpdater = nullptr;
 ru::NoDestruct<SafetyHookInline> s_targetSlotUpdateHook{};
 std::atomic<EmpTargetOnDeinitFn> o_empTargetOnDeinit{nullptr};
 std::atomic<EmpTargetDtorFn>     o_empTargetDtor{nullptr};
+std::atomic<bool>                g_empTargetVtablePatched{false};
 
 uintptr_t ResolveWeakEntityPtrSeh(uintptr_t weakTokSlotAddr) noexcept {
     uintptr_t weakTok = 0ULL;
@@ -1797,8 +1822,8 @@ void ApplyUIAndWorldInterpolation() {
     {
         ru::hooks::HookTransaction seTx;
         seTx.SetDrainCounter(&g_activeUiWorldCalls, 200);
-        void* origSeDeinit = reinterpret_cast<void*>(0x14098BAB0ULL);
-        void* origSeDtor   = reinterpret_cast<void*>(0x140985760ULL);
+        void* origSeDeinit = reinterpret_cast<void*>(kExpectedScreenEffectOnDeinit);
+        void* origSeDtor   = reinterpret_cast<void*>(kExpectedScreenEffectDtor);
         o_screenEffectOnDeinit.store(reinterpret_cast<ScreenEffectOnDeinitFn>(origSeDeinit), std::memory_order_release);
         o_screenEffectDtor.store(reinterpret_cast<ScreenEffectDtorFn>(origSeDtor), std::memory_order_release);
         if (seTx.AddInlineVerified(
@@ -1821,39 +1846,42 @@ void ApplyUIAndWorldInterpolation() {
                 true) &&
             AddVerifiedVtablePatch(
                 seTx,
-                0x14159EB30ULL,
-                0x14098BAB0ULL,
+                kSlotScreenEffectOnDeinit,
+                kExpectedScreenEffectOnDeinit,
                 reinterpret_cast<void*>(&Hook_ScreenEffect_OnDeinit),
                 &origSeDeinit,
                 "ClientUIScreenEffectEntity::onDeinit") &&
             AddVerifiedVtablePatch(
                 seTx,
-                0x14159EAF0ULL,
-                0x140985760ULL,
+                kSlotScreenEffectDtor,
+                kExpectedScreenEffectDtor,
                 reinterpret_cast<void*>(&Hook_ScreenEffect_Dtor),
                 &origSeDtor,
                 "ClientUIScreenEffectEntity::dtor") &&
             AddVerifiedVtablePatch(
                 seTx,
-                0x14159EBA0ULL,
-                0x1407618E0ULL,
+                kSlotScreenEffectUpdaterDtor,
+                kExpectedScreenEffectUpdaterDtor,
                 ru::mem::MemberFuncToPtr(&ScreenEffectUpdaterProxy::dtorHook),
                 nullptr,
                 "ClientUIScreenEffectEntityUpdater::dtor") &&
             AddVerifiedVtablePatch(
                 seTx,
-                0x14159EBB0ULL,
-                0x14098D780ULL,
-                ru::mem::MemberFuncToPtr(&ScreenEffectUpdaterProxy::postQueryUpdate),
+                kSlotScreenEffectUpdaterPostQuery,
+                kExpectedScreenEffectUpdaterPostQ,
+                ru::mem::MemberFuncToPtr(&ScreenEffectUpdaterProxy::postQueryUpdateHook),
                 nullptr,
                 "ClientUIScreenEffectEntityUpdater::postQueryUpdate")) {
             seTx.Commit();
             o_screenEffectOnDeinit.store(reinterpret_cast<ScreenEffectOnDeinitFn>(origSeDeinit), std::memory_order_release);
             o_screenEffectDtor.store(reinterpret_cast<ScreenEffectDtorFn>(origSeDtor), std::memory_order_release);
+            g_screenEffectVtablePatched.store(true, std::memory_order_release);
         } else {
             seTx.Rollback();
-            o_screenEffectOnDeinit.store(nullptr, std::memory_order_release);
-            o_screenEffectDtor.store(nullptr, std::memory_order_release);
+            if (g_activeUiWorldCalls.load(std::memory_order_acquire) == 0u) {
+                o_screenEffectOnDeinit.store(nullptr, std::memory_order_release);
+                o_screenEffectDtor.store(nullptr, std::memory_order_release);
+            }
         }
     }
 
@@ -1861,8 +1889,8 @@ void ApplyUIAndWorldInterpolation() {
     {
         ru::hooks::HookTransaction tmTx;
         tmTx.SetDrainCounter(&g_activeUiWorldCalls, 200);
-        void* origTmDeinit = reinterpret_cast<void*>(0x140221FC0ULL);
-        void* origTmDtor   = reinterpret_cast<void*>(0x140211660ULL);
+        void* origTmDeinit = reinterpret_cast<void*>(kExpectedTransformMulOnDeinit);
+        void* origTmDtor   = reinterpret_cast<void*>(kExpectedTransformMulDtor);
         o_transformMulOnDeinit.store(reinterpret_cast<TransformMulOnDeinitFn>(origTmDeinit), std::memory_order_release);
         o_transformMulDtor.store(reinterpret_cast<TransformMulDtorFn>(origTmDtor), std::memory_order_release);
         if (tmTx.AddInlineVerified(
@@ -1894,25 +1922,28 @@ void ApplyUIAndWorldInterpolation() {
                 true) &&
             AddVerifiedVtablePatch(
                 tmTx,
-                0x141412D60ULL,
-                0x140221FC0ULL,
+                kSlotTransformMulOnDeinit,
+                kExpectedTransformMulOnDeinit,
                 reinterpret_cast<void*>(&Hook_TransformMul_OnDeinit),
                 &origTmDeinit,
                 "TransformMultiplierEntity::onDeinit") &&
             AddVerifiedVtablePatch(
                 tmTx,
-                0x141412D20ULL,
-                0x140211660ULL,
+                kSlotTransformMulDtor,
+                kExpectedTransformMulDtor,
                 reinterpret_cast<void*>(&Hook_TransformMul_Dtor),
                 &origTmDtor,
                 "TransformMultiplierEntity::dtor")) {
             tmTx.Commit();
             o_transformMulOnDeinit.store(reinterpret_cast<TransformMulOnDeinitFn>(origTmDeinit), std::memory_order_release);
             o_transformMulDtor.store(reinterpret_cast<TransformMulDtorFn>(origTmDtor), std::memory_order_release);
+            g_transformMulVtablePatched.store(true, std::memory_order_release);
         } else {
             tmTx.Rollback();
-            o_transformMulOnDeinit.store(nullptr, std::memory_order_release);
-            o_transformMulDtor.store(nullptr, std::memory_order_release);
+            if (g_activeUiWorldCalls.load(std::memory_order_acquire) == 0u) {
+                o_transformMulOnDeinit.store(nullptr, std::memory_order_release);
+                o_transformMulDtor.store(nullptr, std::memory_order_release);
+            }
         }
     }
 
@@ -1976,10 +2007,13 @@ void ApplyUIAndWorldInterpolation() {
                 empTx.Commit();
                 o_empTargetOnDeinit.store(reinterpret_cast<EmpTargetOnDeinitFn>(origEmpDeinit), std::memory_order_release);
                 o_empTargetDtor.store(reinterpret_cast<EmpTargetDtorFn>(origEmpDtor), std::memory_order_release);
+                g_empTargetVtablePatched.store(true, std::memory_order_release);
             } else {
                 empTx.Rollback();
-                o_empTargetOnDeinit.store(nullptr, std::memory_order_release);
-                o_empTargetDtor.store(nullptr, std::memory_order_release);
+                if (g_activeUiWorldCalls.load(std::memory_order_acquire) == 0u) {
+                    o_empTargetOnDeinit.store(nullptr, std::memory_order_release);
+                    o_empTargetDtor.store(nullptr, std::memory_order_release);
+                }
             }
         }
     }
@@ -2251,11 +2285,41 @@ void ShutdownUIAndWorldInterpolation() {
             (void)(*hook)->disable();
         }
     }
-    if (const EmpTargetOnDeinitFn origDeinit = o_empTargetOnDeinit.load(std::memory_order_acquire)) {
-        (void)ru::mem::PatchVtableSlot(kSlotClientTargetOnDeinit, reinterpret_cast<void*>(origDeinit));
+    if (g_screenEffectVtablePatched.exchange(false, std::memory_order_acq_rel)) {
+        (void)ru::mem::PatchVtableSlot(
+            kSlotScreenEffectUpdaterPostQuery,
+            reinterpret_cast<void*>(kExpectedScreenEffectUpdaterPostQ));
+        (void)ru::mem::PatchVtableSlot(
+            kSlotScreenEffectUpdaterDtor,
+            reinterpret_cast<void*>(kExpectedScreenEffectUpdaterDtor));
+        const ScreenEffectDtorFn origSeDtor = o_screenEffectDtor.load(std::memory_order_acquire);
+        (void)ru::mem::PatchVtableSlot(
+            kSlotScreenEffectDtor,
+            origSeDtor ? reinterpret_cast<void*>(origSeDtor) : reinterpret_cast<void*>(kExpectedScreenEffectDtor));
+        const ScreenEffectOnDeinitFn origSeDeinit = o_screenEffectOnDeinit.load(std::memory_order_acquire);
+        (void)ru::mem::PatchVtableSlot(
+            kSlotScreenEffectOnDeinit,
+            origSeDeinit ? reinterpret_cast<void*>(origSeDeinit) : reinterpret_cast<void*>(kExpectedScreenEffectOnDeinit));
     }
-    if (const EmpTargetDtorFn origDtor = o_empTargetDtor.load(std::memory_order_acquire)) {
-        (void)ru::mem::PatchVtableSlot(kSlotClientTargetDtor, reinterpret_cast<void*>(origDtor));
+    if (g_transformMulVtablePatched.exchange(false, std::memory_order_acq_rel)) {
+        const TransformMulDtorFn origTmDtor = o_transformMulDtor.load(std::memory_order_acquire);
+        (void)ru::mem::PatchVtableSlot(
+            kSlotTransformMulDtor,
+            origTmDtor ? reinterpret_cast<void*>(origTmDtor) : reinterpret_cast<void*>(kExpectedTransformMulDtor));
+        const TransformMulOnDeinitFn origTmDeinit = o_transformMulOnDeinit.load(std::memory_order_acquire);
+        (void)ru::mem::PatchVtableSlot(
+            kSlotTransformMulOnDeinit,
+            origTmDeinit ? reinterpret_cast<void*>(origTmDeinit) : reinterpret_cast<void*>(kExpectedTransformMulOnDeinit));
+    }
+    if (g_empTargetVtablePatched.exchange(false, std::memory_order_acq_rel)) {
+        const EmpTargetOnDeinitFn origDeinit = o_empTargetOnDeinit.load(std::memory_order_acquire);
+        (void)ru::mem::PatchVtableSlot(
+            kSlotClientTargetOnDeinit,
+            origDeinit ? reinterpret_cast<void*>(origDeinit) : reinterpret_cast<void*>(kExpectedClientTargetDeinit));
+        const EmpTargetDtorFn origDtor = o_empTargetDtor.load(std::memory_order_acquire);
+        (void)ru::mem::PatchVtableSlot(
+            kSlotClientTargetDtor,
+            origDtor ? reinterpret_cast<void*>(origDtor) : reinterpret_cast<void*>(kExpectedClientTargetDtor));
     }
 
     if (ru::hooks::DrainActiveCalls(g_activeUiWorldCalls, 200)) {
@@ -2269,6 +2333,12 @@ void ShutdownUIAndWorldInterpolation() {
                 (*hook)->reset();
             }
         }
+        o_screenEffectOnDeinit.store(nullptr, std::memory_order_release);
+        o_screenEffectDtor.store(nullptr, std::memory_order_release);
+        o_transformMulOnDeinit.store(nullptr, std::memory_order_release);
+        o_transformMulDtor.store(nullptr, std::memory_order_release);
+        o_empTargetOnDeinit.store(nullptr, std::memory_order_release);
+        o_empTargetDtor.store(nullptr, std::memory_order_release);
     } else {
         ru::log::Warn("UIAndWorldInterpolation: shutdown drain timed out; retaining disabled hook stubs.");
     }
