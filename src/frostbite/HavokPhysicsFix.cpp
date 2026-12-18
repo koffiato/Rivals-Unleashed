@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "frostbite/HavokPhysicsFix.h"
+#include "frostbite/JobSystemOpt.h"
 
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 
 #include <windows.h>
 
@@ -168,12 +170,60 @@ constexpr HavokVarPatch kHavokSpinTtasPatches[6] = {
     },
 };
 
+// ============================================================================
+// 5. Multi-Threaded Client & Server Havok Worlds (CPU-05) + Contact-Listener Guards
+//    HavokPhysicsWorld::ctor (.pdata 0x14051F580..0x14051F9A3) creates Client, Server,
+//    and Effect worlds with SIMULATION_TYPE_MULTITHREADED (0x14055C5BD), but retail
+//    PhysicsSettings leaves ClientWorldWorkerThreadCount (+0x30) and ServerWorldWorkerThreadCount
+//    (+0x34) at 0. Frostbite's RaceVehicleContactListener (0x140576CB0) and
+//    MassThresholdContactListener (0x14050EEC0) mutate listener state without internal locking,
+//    so we serialize both callbacks with a recursive CRITICAL_SECTION atomically before
+//    enabling 1-2 worker threads on Client and Server Havok worlds.
+// ============================================================================
+
+constexpr uintptr_t kAddrHavokWorldCtorBegin       = 0x14051F580ULL;
+constexpr uintptr_t kAddrHavokWorldCtorEnd         = 0x14051F9A3ULL;
+constexpr uintptr_t kAddrClientWorkersReadMid      = 0x14051F7F4ULL;
+constexpr uintptr_t kAddrServerWorkersReadMid      = 0x14051F85BULL;
+
+constexpr uintptr_t kAddrMassContactCbBegin        = 0x14050EEC0ULL;
+constexpr uintptr_t kAddrMassContactCbEnd          = 0x14050EF1BULL;
+constexpr uintptr_t kAddrVehicleContactCbBegin     = 0x140576CB0ULL;
+constexpr uintptr_t kAddrVehicleContactCbEnd       = 0x140576CF9ULL;
+
+constexpr uint8_t kSigClientWorkersRead[7] = {
+    0x8B, 0x40, 0x30, // mov eax, [rax+0x30]
+    0x8B, 0xCB,       // mov ecx, ebx
+    0x3B, 0xC3,       // cmp eax, ebx
+};
+constexpr uint8_t kSigServerWorkersRead[8] = {
+    0x8B, 0x40, 0x34, // mov eax, [rax+0x34]
+    0x3B, 0xC3,       // cmp eax, ebx
+    0x0F, 0x42, 0xD8, // cmovb ebx, eax
+};
+constexpr uint8_t kSigMassContactCb[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x74,
+    0x24, 0x18, 0x57, 0x48, 0x83, 0xEC, 0x70, 0x48,
+};
+constexpr uint8_t kSigVehicleContactCb[16] = {
+    0x4C, 0x8B, 0xDC, 0x55, 0x56, 0x41, 0x54, 0x41,
+    0x56, 0x49, 0x8D, 0xAB, 0xA8, 0xF5, 0xFF, 0xFF,
+};
+
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
-ru::NoDestruct<SafetyHookMid> g_getSubtypeHook{};
-std::atomic<uint32_t>         g_activeHavokCalls{0u};
-std::atomic<bool>             g_velZeroApplied[4]{};
-std::atomic<bool>             g_toiSizeApplied{false};
-std::atomic<bool>             g_spinTtasApplied[6]{};
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
+ru::NoDestruct<SafetyHookMid>    g_getSubtypeHook{};
+ru::NoDestruct<SafetyHookMid>    g_clientWorkersHook{};
+ru::NoDestruct<SafetyHookMid>    g_serverWorkersHook{};
+ru::NoDestruct<SafetyHookInline> g_massContactCbHook{};
+ru::NoDestruct<SafetyHookInline> g_vehicleContactCbHook{};
+std::atomic<uint32_t>            g_activeHavokCalls{0u};
+ru::hooks::StripedCallCounter    g_activeContactCalls{};
+CRITICAL_SECTION                 g_contactListenerCs{};
+std::atomic<bool>                g_contactCsInit{false};
+std::atomic<bool>                g_velZeroApplied[4]{};
+std::atomic<bool>                g_toiSizeApplied{false};
+std::atomic<bool>                g_spinTtasApplied[6]{};
 
 void OnGetSubtypeCloseBracketMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHavokCalls);
@@ -181,6 +231,65 @@ void OnGetSubtypeCloseBracketMid(SafetyHookContext& ctx) {
         ctx.rax = 0ULL; // SUBTYPE_NONE
         ctx.rip = kAddrGetSubtypeBailRet;
     }
+}
+
+uint32_t ComputeTargetHavokWorkers() noexcept {
+    const uint32_t jobWorkers = GetConfiguredJobWorkerCount();
+    if (jobWorkers >= 7u) {
+        return 2u;
+    }
+    if (jobWorkers >= 5u) {
+        return 1u;
+    }
+    return 0u;
+}
+
+void PatchPhysicsSettingsWorkersField(uintptr_t physicsSettingsAddr, uintptr_t fieldOffset, const char* worldLabel) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(physicsSettingsAddr)) {
+        return;
+    }
+    uint32_t cur = 0u;
+    if (!ru::seh::SafeReadU32(physicsSettingsAddr + fieldOffset, cur) || cur != 0u) {
+        return;
+    }
+    const uint32_t target = ComputeTargetHavokWorkers();
+    if (target == 0u) {
+        return;
+    }
+    if (ru::seh::WriteFieldSafeNoProtect<uint32_t>(physicsSettingsAddr + fieldOffset, target)) {
+        log::Info("HavokPhysicsFix: enabled %s Havok world workers 0 -> %u (jobWorkers=%u).",
+                  worldLabel, target, GetConfiguredJobWorkerCount());
+    }
+}
+
+void OnHavokClientWorkersMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHavokCalls);
+    PatchPhysicsSettingsWorkersField(ctx.rax, 0x30ULL, "Client");
+}
+
+void OnHavokServerWorkersMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHavokCalls);
+    PatchPhysicsSettingsWorkersField(ctx.rax, 0x34ULL, "Server");
+}
+
+void __fastcall Hooked_MassThresholdContactCb(void* self, const void* ev) {
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeContactCalls);
+    if (!*g_massContactCbHook) {
+        return;
+    }
+    EnterCriticalSection(&g_contactListenerCs);
+    g_massContactCbHook->call<void>(self, ev);
+    LeaveCriticalSection(&g_contactListenerCs);
+}
+
+void __fastcall Hooked_RaceVehicleContactCb(void* self, const void* ev) {
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeContactCalls);
+    if (!*g_vehicleContactCbHook) {
+        return;
+    }
+    EnterCriticalSection(&g_contactListenerCs);
+    g_vehicleContactCbHook->call<void>(self, ev);
+    LeaveCriticalSection(&g_contactListenerCs);
 }
 
 bool ApplyVerifiedCodePatch(const HavokCodePatch& patch) {
@@ -278,18 +387,106 @@ void InstallHavokPhysicsFixes() {
             log::Info("HavokPhysicsFix: installed hkClassMember::getSubtypeFromName NULL closing-bracket guard.");
         }
     }
+
+    // Enable multi-threaded Client/Server Havok worlds ONLY if both contact-listener
+    // serialization guards verify and install atomically.
+    const uint32_t targetWorkers = ComputeTargetHavokWorkers();
+    if (targetWorkers > 0u &&
+        hooks::VerifyFunctionPdataContaining(kAddrClientWorkersReadMid, kAddrHavokWorldCtorBegin, kAddrHavokWorldCtorEnd, "HavokPhysicsWorld::ctor(Client)", true) &&
+        hooks::VerifyFunctionPdataContaining(kAddrServerWorkersReadMid, kAddrHavokWorldCtorBegin, kAddrHavokWorldCtorEnd, "HavokPhysicsWorld::ctor(Server)", true)) {
+        if (!g_contactCsInit.exchange(true, std::memory_order_acq_rel)) {
+            InitializeCriticalSectionAndSpinCount(&g_contactListenerCs, 4000u);
+        }
+
+        ru::hooks::HookTransaction mtTx;
+        mtTx.SetDrainCounter(&g_activeContactCalls, 200);
+        const bool mtOk =
+            mtTx.AddInlineVerified(
+                g_massContactCbHook,
+                kAddrMassContactCbBegin,
+                kAddrMassContactCbEnd,
+                kSigMassContactCb,
+                sizeof(kSigMassContactCb),
+                reinterpret_cast<void*>(&Hooked_MassThresholdContactCb),
+                "MassThresholdContactListener::contactPointCallback",
+                true) &&
+            mtTx.AddInlineVerified(
+                g_vehicleContactCbHook,
+                kAddrVehicleContactCbBegin,
+                kAddrVehicleContactCbEnd,
+                kSigVehicleContactCb,
+                sizeof(kSigVehicleContactCb),
+                reinterpret_cast<void*>(&Hooked_RaceVehicleContactCb),
+                "RaceVehicleContactListener::contactPointCallback",
+                true) &&
+            mtTx.AddMidVerified(
+                g_clientWorkersHook,
+                kAddrClientWorkersReadMid,
+                kSigClientWorkersRead,
+                sizeof(kSigClientWorkersRead),
+                &OnHavokClientWorkersMid,
+                "HavokPhysicsWorld::ClientWorkers") &&
+            mtTx.AddMidVerified(
+                g_serverWorkersHook,
+                kAddrServerWorkersReadMid,
+                kSigServerWorkersRead,
+                sizeof(kSigServerWorkersRead),
+                &OnHavokServerWorkersMid,
+                "HavokPhysicsWorld::ServerWorkers");
+
+        if (mtOk) {
+            mtTx.Commit();
+            log::Info("HavokPhysicsFix: armed MT Client/Server Havok world workers (target=%u) with serialized contact listeners.",
+                      targetWorkers);
+        } else {
+            mtTx.Rollback();
+            log::Warn("HavokPhysicsFix: MT Havok worker verification failed; keeping single-threaded Client/Server worlds.");
+        }
+    }
 }
 
 void ShutdownHavokPhysicsFixes() {
+    if (*g_serverWorkersHook) {
+        (void)g_serverWorkersHook->disable();
+    }
+    if (*g_clientWorkersHook) {
+        (void)g_clientWorkersHook->disable();
+    }
+    if (*g_vehicleContactCbHook) {
+        (void)g_vehicleContactCbHook->disable();
+    }
+    if (*g_massContactCbHook) {
+        (void)g_massContactCbHook->disable();
+    }
     if (*g_getSubtypeHook) {
         (void)g_getSubtypeHook->disable();
     }
-    if (hooks::DrainActiveCalls(g_activeHavokCalls, 250)) {
+    const bool drainedMain = hooks::DrainActiveCalls(g_activeHavokCalls, 250);
+    const bool drainedContacts = hooks::DrainActiveCalls(g_activeContactCalls, 250);
+    if (drainedMain) {
+        if (*g_serverWorkersHook) {
+            g_serverWorkersHook->reset();
+        }
+        if (*g_clientWorkersHook) {
+            g_clientWorkersHook->reset();
+        }
         if (*g_getSubtypeHook) {
             g_getSubtypeHook->reset();
         }
-    } else {
-        log::Warn("HavokPhysicsFix: shutdown drain timed out; retaining disabled trampoline.");
+    }
+    if (drainedContacts) {
+        if (*g_vehicleContactCbHook) {
+            g_vehicleContactCbHook->reset();
+        }
+        if (*g_massContactCbHook) {
+            g_massContactCbHook->reset();
+        }
+        if (g_contactCsInit.exchange(false, std::memory_order_acq_rel)) {
+            DeleteCriticalSection(&g_contactListenerCs);
+        }
+    }
+    if (!drainedMain || !drainedContacts) {
+        log::Warn("HavokPhysicsFix: shutdown drain timed out; retaining disabled trampolines.");
     }
 
     for (size_t i = 0u; i < 6u; ++i) {
