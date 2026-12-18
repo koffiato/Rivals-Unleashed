@@ -483,15 +483,16 @@ using FnEntityEvent              = void(__fastcall*)(void* self, const EntityEve
 using FnGetOnlineManager         = void*(__fastcall*)();
 using FnOnlineManagerOnSkipSignIn = void(__fastcall*)(void* onlineMgr);
 
-FnPlayVideoCreate    g_origPlayVideoCreate      = nullptr;
-FnPlayVideoEvent     g_origPlayVideoEvent       = nullptr;
-FnPlayVideoOnDeinit  g_origPlayVideoOnDeinit    = nullptr;
-FnPlayVideoDtor      g_origPlayVideoDtor        = nullptr;
-FnPlayVideoOnMessage g_origPlayVideoOnMessage   = nullptr;
-FnUISystemUpdate     g_origUISystemUpdate       = nullptr;
-FnUISystemUpdate     g_origRaceUISystemUpdate   = nullptr;
-std::atomic<FnEntityEvent> g_origClientPresenceEvent{nullptr};
-std::atomic<uint32_t>      g_activePresenceCalls{0};
+std::atomic<FnPlayVideoCreate>    g_origPlayVideoCreate{nullptr};
+std::atomic<FnPlayVideoEvent>     g_origPlayVideoEvent{nullptr};
+std::atomic<FnPlayVideoOnDeinit>  g_origPlayVideoOnDeinit{nullptr};
+std::atomic<FnPlayVideoDtor>      g_origPlayVideoDtor{nullptr};
+std::atomic<FnPlayVideoOnMessage> g_origPlayVideoOnMessage{nullptr};
+std::atomic<FnUISystemUpdate>     g_origUISystemUpdate{nullptr};
+std::atomic<FnUISystemUpdate>     g_origRaceUISystemUpdate{nullptr};
+std::atomic<uint32_t>             g_activeIntroSkipCalls{0};
+std::atomic<FnEntityEvent>        g_origClientPresenceEvent{nullptr};
+std::atomic<uint32_t>             g_activePresenceCalls{0};
 
 // Vanilla Frostbite VideoSlot::moviePlayer (+0x08) UAF race fix:
 // VideoSlot::render (0x1403531A0, render thread) calls VideoSlot::stopAndFireDone (0x1403597C0),
@@ -2492,7 +2493,12 @@ void OnPreInstantiateBootflowBlueprint(void* dataBusPtr, const char* rawAssetNam
 // ============================================================================
 
 void* __fastcall Hooked_PlayVideoCreate(void* creator, void* initInfo) {
-    void* created = g_origPlayVideoCreate(creator, initInfo);
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeIntroSkipCalls);
+    const FnPlayVideoCreate orig = g_origPlayVideoCreate.load(std::memory_order_acquire);
+    if (!orig) {
+        return nullptr;
+    }
+    void* created = orig(creator, initInfo);
     const auto entityAddr = reinterpret_cast<uintptr_t>(created);
     if (!entityAddr) {
         return created;
@@ -2534,25 +2540,37 @@ void* __fastcall Hooked_PlayVideoCreate(void* creator, void* initInfo) {
 }
 
 void __fastcall Hooked_PlayVideoOnDeinit(void* self) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeIntroSkipCalls);
     UntrackPlayVideoEntity(reinterpret_cast<uintptr_t>(self));
-    g_origPlayVideoOnDeinit(self);
+    if (const FnPlayVideoOnDeinit orig = g_origPlayVideoOnDeinit.load(std::memory_order_acquire)) {
+        orig(self);
+    }
 }
 
 void* __fastcall Hooked_PlayVideoDtor(void* self, uint32_t flags) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeIntroSkipCalls);
     UntrackPlayVideoEntity(reinterpret_cast<uintptr_t>(self));
-    return g_origPlayVideoDtor(self, flags);
+    const FnPlayVideoDtor orig = g_origPlayVideoDtor.load(std::memory_order_acquire);
+    return orig ? orig(self, flags) : nullptr;
 }
 
 void __fastcall Hooked_PlayVideoEvent(void* self, void* entityEvent) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeIntroSkipCalls);
+    auto callOrig = [&]() {
+        if (const FnPlayVideoEvent orig = g_origPlayVideoEvent.load(std::memory_order_acquire)) {
+            orig(self, entityEvent);
+        }
+    };
+
     const auto entityAddr = reinterpret_cast<uintptr_t>(self);
     uint32_t eventId = 0;
     if (!ReadEntityEventIdSeh(entityEvent, eventId)) {
-        g_origPlayVideoEvent(self, entityEvent);
+        callOrig();
         return;
     }
 
     if (eventId != kEventPlay && eventId != kEventSkip) {
-        g_origPlayVideoEvent(self, entityEvent);
+        callOrig();
         return;
     }
 
@@ -2561,14 +2579,14 @@ void __fastcall Hooked_PlayVideoEvent(void* self, void* entityEvent) {
     const char* movieName = nullptr;
     bool isPlaying = false;
     if (!ReadPlayVideoEntityInfoSeh(entityAddr, entityBus, dataAddr, movieName, isPlaying)) {
-        g_origPlayVideoEvent(self, entityEvent);
+        callOrig();
         return;
     }
 
     const IntroMovieKind kind = ClassifyIntroMovie(movieName);
     if (kind == IntroMovieKind::Other) {
         // Career, tutorial, assignment, vehicle-reveal, and story cutscenes: 100% untouched.
-        g_origPlayVideoEvent(self, entityEvent);
+        callOrig();
         return;
     }
 
@@ -2602,7 +2620,7 @@ void __fastcall Hooked_PlayVideoEvent(void* self, void* entityEvent) {
             ReleaseSRWLockExclusive(&g_splashStateLock);
         }
 
-        g_origPlayVideoEvent(self, entityEvent);
+        callOrig();
         return;
     }
 
@@ -2650,10 +2668,11 @@ void __fastcall Hooked_PlayVideoEvent(void* self, void* entityEvent) {
         }
     }
 
-    g_origPlayVideoEvent(self, entityEvent);
+    callOrig();
 }
 
 void __fastcall Hooked_PlayVideoOnMessage(void* listener, const void* message) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeIntroSkipCalls);
     const auto listenerAddr = reinterpret_cast<uintptr_t>(listener);
     const uintptr_t entityAddr = (listenerAddr > kOffEntityMsgListener)
                                      ? (listenerAddr - kOffEntityMsgListener)
@@ -2674,7 +2693,9 @@ void __fastcall Hooked_PlayVideoOnMessage(void* listener, const void* message) {
         }
     }
 
-    g_origPlayVideoOnMessage(listener, message);
+    if (const FnPlayVideoOnMessage orig = g_origPlayVideoOnMessage.load(std::memory_order_acquire)) {
+        orig(listener, message);
+    }
 
     if (wasBootLogoPlaying) {
         uintptr_t postBus = 0;
@@ -2850,8 +2871,11 @@ void PreUpdateUISystemVideoSkip(void* uiSystem, float deltaTime) {
 }
 
 void __fastcall Hooked_UISystemUpdate(void* uiSystem, float deltaTime) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeIntroSkipCalls);
     PreUpdateUISystemVideoSkip(uiSystem, deltaTime);
-    g_origUISystemUpdate(uiSystem, deltaTime);
+    if (const FnUISystemUpdate orig = g_origUISystemUpdate.load(std::memory_order_acquire)) {
+        orig(uiSystem, deltaTime);
+    }
     StopRequestedLogoLoopIfPlaying(reinterpret_cast<uintptr_t>(uiSystem));
     if (PostUISystemUpdateCallback cb = g_postUiUpdateCallback.load(std::memory_order_acquire)) {
         cb(deltaTime);
@@ -2859,11 +2883,14 @@ void __fastcall Hooked_UISystemUpdate(void* uiSystem, float deltaTime) {
 }
 
 void __fastcall Hooked_RaceUISystemUpdate(void* uiSystem, float deltaTime) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeIntroSkipCalls);
     // Note: RaceUISystem::update (0x1407B2540) invokes base UISystem::update (0x140359FD0)
     // via a direct relative `call 0x140359FD0` (@ 0x1407B256D), NOT via vtable 0x141454BF8,
     // so PreUpdateUISystemVideoSkip runs exactly once per frame.
     PreUpdateUISystemVideoSkip(uiSystem, deltaTime);
-    g_origRaceUISystemUpdate(uiSystem, deltaTime);
+    if (const FnUISystemUpdate orig = g_origRaceUISystemUpdate.load(std::memory_order_acquire)) {
+        orig(uiSystem, deltaTime);
+    }
     StopRequestedLogoLoopIfPlaying(reinterpret_cast<uintptr_t>(uiSystem));
     if (PostUISystemUpdateCallback cb = g_postUiUpdateCallback.load(std::memory_order_acquire)) {
         cb(deltaTime);
@@ -2985,13 +3012,13 @@ void InstallIntroSkipFixes(bool skipIntro, bool skippableWithAnyKey) {
     };
 
     // Pre-populate original pointers before publishing vtable entries so concurrent calls never see nullptr
-    g_origPlayVideoCreate    = reinterpret_cast<FnPlayVideoCreate>(kAddrPlayVideoCreate);
-    g_origPlayVideoEvent     = reinterpret_cast<FnPlayVideoEvent>(kAddrPlayVideoEvent);
-    g_origPlayVideoOnDeinit  = reinterpret_cast<FnPlayVideoOnDeinit>(kAddrPlayVideoOnDeinit);
-    g_origPlayVideoDtor      = reinterpret_cast<FnPlayVideoDtor>(kAddrPlayVideoDtor);
-    g_origPlayVideoOnMessage = reinterpret_cast<FnPlayVideoOnMessage>(kAddrPlayVideoOnMessage);
-    g_origUISystemUpdate     = reinterpret_cast<FnUISystemUpdate>(kAddrUISystemUpdate);
-    g_origRaceUISystemUpdate = reinterpret_cast<FnUISystemUpdate>(kAddrRaceUISystemUpdate);
+    g_origPlayVideoCreate.store(reinterpret_cast<FnPlayVideoCreate>(kAddrPlayVideoCreate), std::memory_order_release);
+    g_origPlayVideoEvent.store(reinterpret_cast<FnPlayVideoEvent>(kAddrPlayVideoEvent), std::memory_order_release);
+    g_origPlayVideoOnDeinit.store(reinterpret_cast<FnPlayVideoOnDeinit>(kAddrPlayVideoOnDeinit), std::memory_order_release);
+    g_origPlayVideoDtor.store(reinterpret_cast<FnPlayVideoDtor>(kAddrPlayVideoDtor), std::memory_order_release);
+    g_origPlayVideoOnMessage.store(reinterpret_cast<FnPlayVideoOnMessage>(kAddrPlayVideoOnMessage), std::memory_order_release);
+    g_origUISystemUpdate.store(reinterpret_cast<FnUISystemUpdate>(kAddrUISystemUpdate), std::memory_order_release);
+    g_origRaceUISystemUpdate.store(reinterpret_cast<FnUISystemUpdate>(kAddrRaceUISystemUpdate), std::memory_order_release);
 
     size_t patchedCount = 0;
     for (; patchedCount < 7; ++patchedCount) {
@@ -3002,18 +3029,27 @@ void InstallIntroSkipFixes(bool skipIntro, bool skippableWithAnyKey) {
                 --patchedCount;
                 mem::PatchVtableSlot(specs[patchedCount].slotAddr, *specs[patchedCount].origOut, nullptr);
             }
+            if (ru::hooks::DrainActiveCalls(g_activeIntroSkipCalls, 200)) {
+                g_origPlayVideoCreate.store(nullptr, std::memory_order_release);
+                g_origPlayVideoEvent.store(nullptr, std::memory_order_release);
+                g_origPlayVideoOnDeinit.store(nullptr, std::memory_order_release);
+                g_origPlayVideoDtor.store(nullptr, std::memory_order_release);
+                g_origPlayVideoOnMessage.store(nullptr, std::memory_order_release);
+                g_origUISystemUpdate.store(nullptr, std::memory_order_release);
+                g_origRaceUISystemUpdate.store(nullptr, std::memory_order_release);
+            }
             g_hooksInstalled.store(false, std::memory_order_release);
             return;
         }
     }
 
-    g_origPlayVideoCreate    = reinterpret_cast<FnPlayVideoCreate>(origCreate);
-    g_origPlayVideoEvent     = reinterpret_cast<FnPlayVideoEvent>(origEvent);
-    g_origPlayVideoOnDeinit  = reinterpret_cast<FnPlayVideoOnDeinit>(origOnDeinit);
-    g_origPlayVideoDtor      = reinterpret_cast<FnPlayVideoDtor>(origDtor);
-    g_origPlayVideoOnMessage = reinterpret_cast<FnPlayVideoOnMessage>(origOnMsg);
-    g_origUISystemUpdate     = reinterpret_cast<FnUISystemUpdate>(origUiUpdate);
-    g_origRaceUISystemUpdate = reinterpret_cast<FnUISystemUpdate>(origRaceUiUpdate);
+    if (origCreate)       g_origPlayVideoCreate.store(reinterpret_cast<FnPlayVideoCreate>(origCreate), std::memory_order_release);
+    if (origEvent)        g_origPlayVideoEvent.store(reinterpret_cast<FnPlayVideoEvent>(origEvent), std::memory_order_release);
+    if (origOnDeinit)     g_origPlayVideoOnDeinit.store(reinterpret_cast<FnPlayVideoOnDeinit>(origOnDeinit), std::memory_order_release);
+    if (origDtor)         g_origPlayVideoDtor.store(reinterpret_cast<FnPlayVideoDtor>(origDtor), std::memory_order_release);
+    if (origOnMsg)        g_origPlayVideoOnMessage.store(reinterpret_cast<FnPlayVideoOnMessage>(origOnMsg), std::memory_order_release);
+    if (origUiUpdate)     g_origUISystemUpdate.store(reinterpret_cast<FnUISystemUpdate>(origUiUpdate), std::memory_order_release);
+    if (origRaceUiUpdate) g_origRaceUISystemUpdate.store(reinterpret_cast<FnUISystemUpdate>(origRaceUiUpdate), std::memory_order_release);
 
     fb_patch::RegisterPreInstantiateCallback(&OnPreInstantiateBootflowBlueprint);
     fb_patch::InstallBlueprintPatcher();
@@ -3550,6 +3586,51 @@ void ShutdownStartupPopupBypassHook() {
         if (*g_originRpCooldownHook)     g_originRpCooldownHook->reset();
     } else {
         log::Warn("Online: shutdown drain timed out for Blaze/DirtySDK/XmlReader/DIME guards; retaining disabled hooks.");
+    }
+
+    g_postUiUpdateCallback.store(nullptr, std::memory_order_release);
+
+    if (g_hooksInstalled.exchange(false, std::memory_order_acq_rel)) {
+        const FnUISystemUpdate origRaceUi = g_origRaceUISystemUpdate.load(std::memory_order_acquire);
+        (void)mem::PatchVtableSlot(
+            kVtableSlotRaceUISystemUpdate,
+            origRaceUi ? reinterpret_cast<void*>(origRaceUi) : reinterpret_cast<void*>(kAddrRaceUISystemUpdate));
+        const FnUISystemUpdate origUi = g_origUISystemUpdate.load(std::memory_order_acquire);
+        (void)mem::PatchVtableSlot(
+            kVtableSlotUISystemUpdate,
+            origUi ? reinterpret_cast<void*>(origUi) : reinterpret_cast<void*>(kAddrUISystemUpdate));
+        const FnPlayVideoOnMessage origOnMsg = g_origPlayVideoOnMessage.load(std::memory_order_acquire);
+        (void)mem::PatchVtableSlot(
+            kVtableSlotPlayVideoOnMessage,
+            origOnMsg ? reinterpret_cast<void*>(origOnMsg) : reinterpret_cast<void*>(kAddrPlayVideoOnMessage));
+        const FnPlayVideoDtor origDtor = g_origPlayVideoDtor.load(std::memory_order_acquire);
+        (void)mem::PatchVtableSlot(
+            kVtableSlotPlayVideoDtor,
+            origDtor ? reinterpret_cast<void*>(origDtor) : reinterpret_cast<void*>(kAddrPlayVideoDtor));
+        const FnPlayVideoOnDeinit origOnDeinit = g_origPlayVideoOnDeinit.load(std::memory_order_acquire);
+        (void)mem::PatchVtableSlot(
+            kVtableSlotPlayVideoOnDeinit,
+            origOnDeinit ? reinterpret_cast<void*>(origOnDeinit) : reinterpret_cast<void*>(kAddrPlayVideoOnDeinit));
+        const FnPlayVideoEvent origEvent = g_origPlayVideoEvent.load(std::memory_order_acquire);
+        (void)mem::PatchVtableSlot(
+            kVtableSlotPlayVideoEvent,
+            origEvent ? reinterpret_cast<void*>(origEvent) : reinterpret_cast<void*>(kAddrPlayVideoEvent));
+        const FnPlayVideoCreate origCreate = g_origPlayVideoCreate.load(std::memory_order_acquire);
+        (void)mem::PatchVtableSlot(
+            kVtableSlotPlayVideoCreate,
+            origCreate ? reinterpret_cast<void*>(origCreate) : reinterpret_cast<void*>(kAddrPlayVideoCreate));
+
+        if (ru::hooks::DrainActiveCalls(g_activeIntroSkipCalls, 200)) {
+            g_origPlayVideoCreate.store(nullptr, std::memory_order_release);
+            g_origPlayVideoEvent.store(nullptr, std::memory_order_release);
+            g_origPlayVideoOnDeinit.store(nullptr, std::memory_order_release);
+            g_origPlayVideoDtor.store(nullptr, std::memory_order_release);
+            g_origPlayVideoOnMessage.store(nullptr, std::memory_order_release);
+            g_origUISystemUpdate.store(nullptr, std::memory_order_release);
+            g_origRaceUISystemUpdate.store(nullptr, std::memory_order_release);
+        } else {
+            log::Warn("IntroSkipFix: active vtable hook calls did not drain during shutdown; retaining fallback pointers.");
+        }
     }
 
     if (g_movieCadencePatchApplied.exchange(false, std::memory_order_acq_rel)) {
