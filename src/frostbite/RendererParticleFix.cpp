@@ -7,6 +7,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "gameplay/LoadingFix.h"
 
 #include <windows.h>
 
@@ -192,28 +193,93 @@ ru::NoDestruct<SafetyHookMid> g_lightEffectRandHook{};
 std::atomic<bool>             g_lightEffectWrapPatched{false};
 
 // ============================================================================
-// 4. VFX-08: DeferredMemberCreator (0x140271930) & DeferredMemberDestroyer (0x140271A4C)
-//    Fixed 3.0 ms + 5.0 ms = 8.0 ms main-thread QPC budgets cause frame spikes at 120-240 FPS
-//    (192% of a 4.17 ms frame). Scale budgets proportionally above 60 FPS while preserving
-//    exact 3.0/5.0 ms at <= 60 FPS and guaranteeing >= 1 member processed per frame.
+// 4. VFX-08 / STUT-02: DeferredMemberCreator (0x140271930), DeferredMemberDestroyer
+//    (0x140271A30 / chunk1 0x140271A4C), and ClientStaticModelGroupEntity onEvent
+//    (0x14026CF80) / onPropertyChanged (0x140271C80) capacity guards.
+//    - Audit ruling on DeferredMemberDestroyer::flushEntity (0x14026D6C0):
+//      Only reached via ClientStaticModelGroupEntity::flushDeferredDestroy (0x14026FE50)
+//      when EntityManager::m_isFlushingAll (+0x2C) is set by EntityManager::shutdown
+//      (0x140219040), which loops synchronously until all queued entities clear bit 0x100
+//      and are freed. During live driving m_isFlushingAll == 0, so flushEntity stays
+//      synchronous on level unload to avoid dangling entity teardown.
+//    - Shared cross-updater frame budget & overshoot amortization across Creator +
+//      Destroyer prevents both queues from stacking two multi-ms single-item overshoots
+//      on the same sublevel-crossing frame (capped <= 2 deferred frames for guaranteed
+//      forward progress; uncapped during loading windows and <= 60 FPS vanilla parity).
+//    - Capacity guards on onEvent (0x14026D052) and onPropertyChanged (0x140271D10)
+//      prevent infinite loops when memberIdx >= m_members.capacity().
 // ============================================================================
-constexpr uintptr_t kAddrDestrCreatorBegin       = 0x140271930ULL;
-constexpr uintptr_t kAddrDestrCreatorEnd         = 0x140271A27ULL;
-constexpr uintptr_t kAddrDestrCreatorBudgetSite  = 0x140271960ULL;
-constexpr uintptr_t kAddrDestrDestroyerBegin     = 0x140271A4CULL;
-constexpr uintptr_t kAddrDestrDestroyerEnd       = 0x140271B4AULL;
-constexpr uintptr_t kAddrDestrDestroyerBudgetSite = 0x140271A79ULL;
+constexpr uintptr_t kAddrDestrCreatorBegin          = 0x140271930ULL;
+constexpr uintptr_t kAddrDestrCreatorEnd            = 0x140271A27ULL;
+constexpr uintptr_t kAddrDestrCreatorBudgetSite     = 0x140271960ULL;
+constexpr uintptr_t kAddrDestrDestroyerEntry        = 0x140271A30ULL;
+constexpr uintptr_t kAddrDestrDestroyerEntryEnd     = 0x140271A4CULL;
+constexpr uintptr_t kAddrDestrDestroyerBegin        = 0x140271A4CULL;
+constexpr uintptr_t kAddrDestrDestroyerEnd          = 0x140271B4AULL;
+constexpr uintptr_t kAddrDestrDestroyerBudgetSite   = 0x140271A79ULL;
 
+constexpr uintptr_t kAddrStaticModelOnEventBegin    = 0x14026CF80ULL;
+constexpr uintptr_t kAddrStaticModelOnEventEnd      = 0x14026D4CDULL;
+constexpr uintptr_t kAddrStaticModelOnEventLoop     = 0x14026D052ULL;
+constexpr uintptr_t kAddrStaticModelOnEventExit     = 0x14026D4A6ULL;
+
+constexpr uintptr_t kAddrStaticModelOnPropBegin     = 0x140271C80ULL;
+constexpr uintptr_t kAddrStaticModelOnPropEnd       = 0x140271DB1ULL;
+constexpr uintptr_t kAddrStaticModelOnPropLoop      = 0x140271D10ULL;
+constexpr uintptr_t kAddrStaticModelOnPropExit      = 0x140271D98ULL;
+
+constexpr uintptr_t kOffStaticModelMembersBegin     = 0x0118ULL;
+constexpr uintptr_t kOffStaticModelMembersEnd       = 0x0120ULL;
+constexpr uintptr_t kOffStaticModelMembersCap       = 0x0128ULL;
+constexpr uintptr_t kStrideStaticModelMember        = 0x0128ULL;
+
+constexpr uint8_t kSigDestrCreatorPrologue[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C,
+    0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57,
+};
+constexpr uint8_t kSigDestrDestroyerPrologue[16] = {
+    0x40, 0x55, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x41,
+    0x38, 0x48, 0x8B, 0xE9, 0x83, 0xF8, 0x01, 0x7D,
+};
 constexpr uint8_t kSigDestrCreatorBudget[8] = {
     0xF3, 0x0F, 0x10, 0x0D, 0xF0, 0x1E, 0x19, 0x01, // movss xmm1, [0x141403858]
 };
 constexpr uint8_t kSigDestrDestroyerBudget[8] = {
     0xF3, 0x0F, 0x10, 0x0D, 0xD7, 0x1D, 0x19, 0x01, // movss xmm1, [0x141403858]
 };
+constexpr uint8_t kSigStaticModelOnEventLoop[8] = {
+    0x49, 0x8B, 0xCF, 0xE8, 0x66, 0xF0, 0xFF, 0xFF, // mov rcx, r15; call createNextDeferredMember
+};
+constexpr uint8_t kSigStaticModelOnEventExit[12] = {
+    0x48, 0x8B, 0x4D, 0x00, 0x48, 0x33, 0xCC, 0xE8, 0xEE, 0xE0, 0xA9, 0x00,
+};
+constexpr uint8_t kSigStaticModelOnPropLoop[8] = {
+    0x48, 0x8B, 0xCF, 0xE8, 0xA8, 0xA3, 0xFF, 0xFF, // mov rcx, rdi; call createNextDeferredMember
+};
+constexpr uint8_t kSigStaticModelOnPropExit[15] = {
+    0x48, 0x8B, 0x5C, 0x24, 0x40, 0x48, 0x8B, 0x6C,
+    0x24, 0x48, 0x48, 0x8B, 0x74, 0x24, 0x50,
+};
 
-ru::NoDestruct<SafetyHookMid> g_destrCreatorBudgetHook{};
-ru::NoDestruct<SafetyHookMid> g_destrDestroyerBudgetHook{};
-std::atomic<uint32_t>         g_activeVfxMiscCalls{0u};
+constexpr uint32_t kMaxDeferredStarveFrames = 2u;
+
+ru::NoDestruct<SafetyHookInline> g_destrCreatorUpdateHook{};
+ru::NoDestruct<SafetyHookInline> g_destrDestroyerUpdateHook{};
+ru::NoDestruct<SafetyHookMid>    g_destrCreatorBudgetHook{};
+ru::NoDestruct<SafetyHookMid>    g_destrDestroyerBudgetHook{};
+ru::NoDestruct<SafetyHookMid>    g_staticModelOnEventLoopHook{};
+ru::NoDestruct<SafetyHookMid>    g_staticModelOnPropLoopHook{};
+std::atomic<uint32_t>            g_activeVfxMiscCalls{0u};
+
+// Main-thread-only shared pacing state across DeferredMemberCreator & DeferredMemberDestroyer.
+double   g_deferredQpcToMs            = 0.0;
+double   g_lastDeferredUpdateMs       = 0.0;
+float    g_deferredFrameSpentMs       = 0.0f;
+float    g_deferredOvershootDebtMs    = 0.0f;
+uint32_t g_creatorStarveFrames        = 0u;
+uint32_t g_destroyerStarveFrames      = 0u;
+float    g_nextCreatorBudgetTenthMs   = 30.0f;
+float    g_nextDestroyerBudgetTenthMs = 50.0f;
 
 std::atomic<uint32_t> g_activeCollectCalls{0u};
 std::atomic<uint32_t> g_activeTurbSetupCalls{0u};
@@ -500,21 +566,169 @@ void OnLightEffectRandMid(SafetyHookContext& ctx) {
     ctx.rip         = kAddrLightEffectRandResume;
 }
 
+double QueryNowMs() noexcept {
+    if (g_deferredQpcToMs <= 0.0) {
+        return 0.0;
+    }
+    LARGE_INTEGER qpc{};
+    QueryPerformanceCounter(&qpc);
+    return static_cast<double>(qpc.QuadPart) * g_deferredQpcToMs;
+}
+
+bool CanStaticModelGrowToMember(uintptr_t entityAddr, uint32_t memberIdx) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(entityAddr)) {
+        return false;
+    }
+    uintptr_t vecBeg = 0u;
+    uintptr_t vecEnd = 0u;
+    uintptr_t vecCap = 0u;
+    if (!ru::seh::SafeReadPtr(entityAddr + kOffStaticModelMembersBegin, vecBeg) ||
+        !ru::seh::SafeReadPtr(entityAddr + kOffStaticModelMembersEnd, vecEnd) ||
+        !ru::seh::SafeReadPtr(entityAddr + kOffStaticModelMembersCap, vecCap) ||
+        vecEnd < vecBeg ||
+        vecCap < vecEnd) {
+        return false;
+    }
+    const size_t size = (vecEnd - vecBeg) / kStrideStaticModelMember;
+    const size_t cap  = (vecCap - vecBeg) / kStrideStaticModelMember;
+    return (static_cast<size_t>(memberIdx) < cap) && (size < cap);
+}
+
+void OnStaticModelOnEventLoopMid(SafetyHookContext& ctx) noexcept {
+    hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVfxMiscCalls);
+    const uint32_t memberIdx = static_cast<uint32_t>(ctx.rbx & 0xFFFFFFFFULL);
+    if (!CanStaticModelGrowToMember(ctx.r15, memberIdx)) {
+        ctx.rip = kAddrStaticModelOnEventExit;
+    }
+}
+
+void OnStaticModelOnPropLoopMid(SafetyHookContext& ctx) noexcept {
+    hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVfxMiscCalls);
+    const uint32_t memberIdx = static_cast<uint32_t>(ctx.rbp & 0xFFFFFFFFULL);
+    if (!CanStaticModelGrowToMember(ctx.rdi, memberIdx)) {
+        ctx.rip = kAddrStaticModelOnPropExit;
+    }
+}
+
+bool HasDeferredQueueItems(void* updaterPtr) noexcept {
+    const auto base = reinterpret_cast<uintptr_t>(updaterPtr);
+    if (!ru::seh::IsPlausibleUserPtr(base)) {
+        return false;
+    }
+    uintptr_t headNext = 0u;
+    if (!ru::seh::SafeReadPtr(base + 0x18ULL, headNext)) {
+        return false;
+    }
+    return headNext != (base + 0x18ULL);
+}
+
+void RunPacedDeferredUpdater(
+    void* self,
+    const void* info,
+    SafetyHookInline& hook,
+    bool isCreator) noexcept {
+    const float frameMs = engine::GetSmoothedFrameDelta() * 1000.0f;
+    const bool loadingOrVanillaCadence =
+        !engine::IsGameplaySimActive() ||
+        gameplay::IsLoadingBurstWindowActive() ||
+        !std::isfinite(frameMs) ||
+        frameMs <= 0.0f ||
+        frameMs >= 16.0f ||
+        g_deferredQpcToMs <= 0.0;
+
+    if (loadingOrVanillaCadence) {
+        g_deferredOvershootDebtMs    = 0.0f;
+        g_deferredFrameSpentMs       = 0.0f;
+        g_creatorStarveFrames        = 0u;
+        g_destroyerStarveFrames      = 0u;
+        g_nextCreatorBudgetTenthMs   = 30.0f;
+        g_nextDestroyerBudgetTenthMs = 50.0f;
+        if (hook) {
+            hook.call<void>(self, info);
+        }
+        return;
+    }
+
+    if (!HasDeferredQueueItems(self)) {
+        if (hook) {
+            hook.call<void>(self, info);
+        }
+        return;
+    }
+
+    if (!isCreator) {
+        // Respect vanilla DeferredMemberDestroyer's initial 1-frame delay counter (+0x38 < 1).
+        int32_t delayCounter = 0;
+        if (ru::seh::SafeReadI32(reinterpret_cast<uintptr_t>(self) + 0x38ULL, delayCounter) &&
+            delayCounter < 1) {
+            if (hook) {
+                hook.call<void>(self, info);
+            }
+            return;
+        }
+    }
+
+    const float  combinedMs = (std::clamp)(frameMs * 0.20f, 0.8f, 3.0f);
+    const double nowMs      = QueryNowMs();
+    if (g_lastDeferredUpdateMs <= 0.0 ||
+        nowMs < g_lastDeferredUpdateMs ||
+        (nowMs - g_lastDeferredUpdateMs) > static_cast<double>(frameMs) * 0.55) {
+        g_deferredOvershootDebtMs = (std::max)(0.0f, g_deferredOvershootDebtMs - combinedMs);
+        g_deferredFrameSpentMs    = 0.0f;
+    }
+    g_lastDeferredUpdateMs = nowMs;
+
+    uint32_t& starveFrames = isCreator ? g_creatorStarveFrames : g_destroyerStarveFrames;
+    const float remainingMs = combinedMs - g_deferredFrameSpentMs - g_deferredOvershootDebtMs;
+    if (remainingMs <= 0.15f && starveFrames < kMaxDeferredStarveFrames) {
+        ++starveFrames;
+        return;
+    }
+
+    starveFrames = 0u;
+    const float maxSliceMs = isCreator ? 1.5f : 2.0f;
+    const float sliceMs    = (std::clamp)(remainingMs, 0.4f, maxSliceMs);
+    if (isCreator) {
+        g_nextCreatorBudgetTenthMs = sliceMs * 10.0f;
+    } else {
+        g_nextDestroyerBudgetTenthMs = sliceMs * 10.0f;
+    }
+
+    const double t0 = QueryNowMs();
+    if (hook) {
+        hook.call<void>(self, info);
+    }
+    const double t1        = QueryNowMs();
+    const float  elapsedMs = (t1 > t0) ? static_cast<float>(t1 - t0) : 0.0f;
+
+    g_deferredFrameSpentMs += elapsedMs;
+    if (elapsedMs > sliceMs) {
+        const float overshoot = elapsedMs - sliceMs;
+        g_deferredOvershootDebtMs = (std::min)(g_deferredOvershootDebtMs + overshoot, combinedMs * 2.0f);
+    }
+}
+
+void __fastcall Hooked_DeferredMemberCreatorUpdate(void* self, const void* info) {
+    hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVfxMiscCalls);
+    RunPacedDeferredUpdater(self, info, *g_destrCreatorUpdateHook, true);
+}
+
+void __fastcall Hooked_DeferredMemberDestroyerUpdate(void* self, const void* info) {
+    hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVfxMiscCalls);
+    RunPacedDeferredUpdater(self, info, *g_destrDestroyerUpdateHook, false);
+}
+
 void OnDestrCreatorBudgetMid(SafetyHookContext& ctx) {
     hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVfxMiscCalls);
-    const float frameMs = engine::GetSmoothedFrameDelta() * 1000.0f;
-    if (std::isfinite(frameMs) && frameMs > 0.0f && frameMs < 16.0f) {
-        // xmm0 is in tenths of a millisecond (30.0f == 3.0 ms); scale to ~18% of frame time.
-        ctx.xmm0.f32[0] = (std::clamp)(frameMs * 1.8f, 7.5f, 30.0f);
+    if (std::isfinite(g_nextCreatorBudgetTenthMs) && g_nextCreatorBudgetTenthMs > 0.0f) {
+        ctx.xmm0.f32[0] = (std::clamp)(g_nextCreatorBudgetTenthMs, 4.0f, 30.0f);
     }
 }
 
 void OnDestrDestroyerBudgetMid(SafetyHookContext& ctx) {
     hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVfxMiscCalls);
-    const float frameMs = engine::GetSmoothedFrameDelta() * 1000.0f;
-    if (std::isfinite(frameMs) && frameMs > 0.0f && frameMs < 16.0f) {
-        // xmm0 is in tenths of a millisecond (50.0f == 5.0 ms); scale to ~25% of frame time.
-        ctx.xmm0.f32[0] = (std::clamp)(frameMs * 2.5f, 10.0f, 50.0f);
+    if (std::isfinite(g_nextDestroyerBudgetTenthMs) && g_nextDestroyerBudgetTenthMs > 0.0f) {
+        ctx.xmm0.f32[0] = (std::clamp)(g_nextDestroyerBudgetTenthMs, 4.0f, 50.0f);
     }
 }
 
@@ -546,20 +760,44 @@ void InstallVfxPacingFixes() {
         }
     }
 
-    // 4. VFX-08: DeferredMemberCreator / DeferredMemberDestroyer high-FPS QPC budget scaling
+    // 4. VFX-08 / STUT-02: Shared DeferredMemberCreator/Destroyer pacing + capacity loop guards
+    LARGE_INTEGER qpcFreq{};
+    if (QueryPerformanceFrequency(&qpcFreq) && qpcFreq.QuadPart > 0) {
+        g_deferredQpcToMs = 1000.0 / static_cast<double>(qpcFreq.QuadPart);
+    } else {
+        g_deferredQpcToMs = 0.0;
+    }
+    g_lastDeferredUpdateMs       = 0.0;
+    g_deferredFrameSpentMs       = 0.0f;
+    g_deferredOvershootDebtMs    = 0.0f;
+    g_creatorStarveFrames        = 0u;
+    g_destroyerStarveFrames      = 0u;
+    g_nextCreatorBudgetTenthMs   = 30.0f;
+    g_nextDestroyerBudgetTenthMs = 50.0f;
+
     bool destrCreateOk  = false;
     bool destrDestroyOk = false;
+    bool memberLoopGuardOk = false;
     if (hooks::VerifyFunctionPdataContaining(
             kAddrDestrCreatorBudgetSite, kAddrDestrCreatorBegin, kAddrDestrCreatorEnd, "DeferredMemberCreator::update", true)) {
         ru::hooks::HookTransaction txDc;
         txDc.SetDrainCounter(&g_activeVfxMiscCalls, 200);
-        if (txDc.AddMidVerified(
+        if (txDc.AddInlineVerified(
+                g_destrCreatorUpdateHook,
+                kAddrDestrCreatorBegin,
+                kAddrDestrCreatorEnd,
+                kSigDestrCreatorPrologue,
+                sizeof(kSigDestrCreatorPrologue),
+                reinterpret_cast<void*>(&Hooked_DeferredMemberCreatorUpdate),
+                "DeferredMemberCreator::update(pace)",
+                true) &&
+            txDc.AddMidVerified(
                 g_destrCreatorBudgetHook,
                 kAddrDestrCreatorBudgetSite,
                 kSigDestrCreatorBudget,
                 sizeof(kSigDestrCreatorBudget),
                 &OnDestrCreatorBudgetMid,
-                "DeferredMemberCreator::update")) {
+                "DeferredMemberCreator::update(budget)")) {
             txDc.Commit();
             destrCreateOk = true;
         }
@@ -568,21 +806,62 @@ void InstallVfxPacingFixes() {
             kAddrDestrDestroyerBudgetSite, kAddrDestrDestroyerBegin, kAddrDestrDestroyerEnd, "DeferredMemberDestroyer::update", true)) {
         ru::hooks::HookTransaction txDd;
         txDd.SetDrainCounter(&g_activeVfxMiscCalls, 200);
-        if (txDd.AddMidVerified(
+        if (txDd.AddInlineVerified(
+                g_destrDestroyerUpdateHook,
+                kAddrDestrDestroyerEntry,
+                kAddrDestrDestroyerEntryEnd,
+                kSigDestrDestroyerPrologue,
+                sizeof(kSigDestrDestroyerPrologue),
+                reinterpret_cast<void*>(&Hooked_DeferredMemberDestroyerUpdate),
+                "DeferredMemberDestroyer::update(pace)",
+                true) &&
+            txDd.AddMidVerified(
                 g_destrDestroyerBudgetHook,
                 kAddrDestrDestroyerBudgetSite,
                 kSigDestrDestroyerBudget,
                 sizeof(kSigDestrDestroyerBudget),
                 &OnDestrDestroyerBudgetMid,
-                "DeferredMemberDestroyer::update")) {
+                "DeferredMemberDestroyer::update(budget)")) {
             txDd.Commit();
             destrDestroyOk = true;
         }
     }
 
+    const bool loopGuardTargetsOk =
+        hooks::VerifyFunctionPdataContaining(
+            kAddrStaticModelOnEventLoop, kAddrStaticModelOnEventBegin, kAddrStaticModelOnEventEnd, "ClientStaticModelGroupEntity::onEvent", true) &&
+        hooks::VerifyFunctionPdataContaining(
+            kAddrStaticModelOnPropLoop, kAddrStaticModelOnPropBegin, kAddrStaticModelOnPropEnd, "ClientStaticModelGroupEntity::onPropertyChanged", true) &&
+        mem::IsMemoryReadable(kAddrStaticModelOnEventExit, sizeof(kSigStaticModelOnEventExit)) &&
+        std::memcmp(reinterpret_cast<const void*>(kAddrStaticModelOnEventExit), kSigStaticModelOnEventExit, sizeof(kSigStaticModelOnEventExit)) == 0 &&
+        mem::IsMemoryReadable(kAddrStaticModelOnPropExit, sizeof(kSigStaticModelOnPropExit)) &&
+        std::memcmp(reinterpret_cast<const void*>(kAddrStaticModelOnPropExit), kSigStaticModelOnPropExit, sizeof(kSigStaticModelOnPropExit)) == 0;
+
+    if (loopGuardTargetsOk) {
+        ru::hooks::HookTransaction txLoop;
+        txLoop.SetDrainCounter(&g_activeVfxMiscCalls, 200);
+        if (txLoop.AddMidVerified(
+                g_staticModelOnEventLoopHook,
+                kAddrStaticModelOnEventLoop,
+                kSigStaticModelOnEventLoop,
+                sizeof(kSigStaticModelOnEventLoop),
+                &OnStaticModelOnEventLoopMid,
+                "ClientStaticModelGroupEntity::onEvent(capGuard)") &&
+            txLoop.AddMidVerified(
+                g_staticModelOnPropLoopHook,
+                kAddrStaticModelOnPropLoop,
+                kSigStaticModelOnPropLoop,
+                sizeof(kSigStaticModelOnPropLoop),
+                &OnStaticModelOnPropLoopMid,
+                "ClientStaticModelGroupEntity::onPropertyChanged(capGuard)")) {
+            txLoop.Commit();
+            memberLoopGuardOk = true;
+        }
+    }
+
     log::Info(
-        "RendererParticleFix: VFX pacing fixes installed (lightWrap=%d, lightFlicker=%d, destrCreateBudget=%d, destrDestroyBudget=%d).",
-        lightWrapOk ? 1 : 0, lightRandOk ? 1 : 0, destrCreateOk ? 1 : 0, destrDestroyOk ? 1 : 0);
+        "RendererParticleFix: VFX & DeferredMember pacing fixes installed (lightWrap=%d, lightFlicker=%d, destrCreate=%d, destrDestroy=%d, memberCapGuards=%d).",
+        lightWrapOk ? 1 : 0, lightRandOk ? 1 : 0, destrCreateOk ? 1 : 0, destrDestroyOk ? 1 : 0, memberLoopGuardOk ? 1 : 0);
 }
 
 } // namespace
@@ -711,9 +990,13 @@ void ShutdownRendererParticleFixes() {
             sizeof(kSigLightEffectWrapSub),
             "LightEffectEntity::update(restoreLoopWrap)");
     }
-    if (*g_destrDestroyerBudgetHook) (void)g_destrDestroyerBudgetHook->disable();
-    if (*g_destrCreatorBudgetHook)   (void)g_destrCreatorBudgetHook->disable();
-    if (*g_lightEffectRandHook)      (void)g_lightEffectRandHook->disable();
+    if (*g_staticModelOnPropLoopHook)  (void)g_staticModelOnPropLoopHook->disable();
+    if (*g_staticModelOnEventLoopHook) (void)g_staticModelOnEventLoopHook->disable();
+    if (*g_destrDestroyerBudgetHook)   (void)g_destrDestroyerBudgetHook->disable();
+    if (*g_destrDestroyerUpdateHook)   (void)g_destrDestroyerUpdateHook->disable();
+    if (*g_destrCreatorBudgetHook)     (void)g_destrCreatorBudgetHook->disable();
+    if (*g_destrCreatorUpdateHook)     (void)g_destrCreatorUpdateHook->disable();
+    if (*g_lightEffectRandHook)        (void)g_lightEffectRandHook->disable();
     if (*g_ribbonPtTurbHook)         (void)g_ribbonPtTurbHook->disable();
     if (*g_quadPtTurbHook)           (void)g_quadPtTurbHook->disable();
     if (*g_meshPtTurbHook)           (void)g_meshPtTurbHook->disable();
@@ -731,9 +1014,13 @@ void ShutdownRendererParticleFixes() {
     }
 
     if (vfxMiscDrained) {
-        if (*g_destrDestroyerBudgetHook) g_destrDestroyerBudgetHook->reset();
-        if (*g_destrCreatorBudgetHook)   g_destrCreatorBudgetHook->reset();
-        if (*g_lightEffectRandHook)      g_lightEffectRandHook->reset();
+        if (*g_staticModelOnPropLoopHook)  g_staticModelOnPropLoopHook->reset();
+        if (*g_staticModelOnEventLoopHook) g_staticModelOnEventLoopHook->reset();
+        if (*g_destrDestroyerBudgetHook)   g_destrDestroyerBudgetHook->reset();
+        if (*g_destrDestroyerUpdateHook)   g_destrDestroyerUpdateHook->reset();
+        if (*g_destrCreatorBudgetHook)     g_destrCreatorBudgetHook->reset();
+        if (*g_destrCreatorUpdateHook)     g_destrCreatorUpdateHook->reset();
+        if (*g_lightEffectRandHook)        g_lightEffectRandHook->reset();
     } else {
         log::Warn("RendererParticleFix: VFX pacing drain timed out; retaining disabled trampolines.");
     }
