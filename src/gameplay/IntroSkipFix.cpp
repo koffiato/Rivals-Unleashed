@@ -158,7 +158,7 @@ constexpr uintptr_t kGlobalGameShutdownFlag       = 0x141A7A134ULL;
 constexpr uintptr_t kAddrMoviePlayerStopStart     = 0x1404C9F10ULL;
 constexpr uintptr_t kAddrMoviePlayerStopEnd       = 0x1404CA05CULL;
 constexpr uintptr_t kAddrMoviePlayerStopAsyncSite = 0x1404C9FF2ULL;
-constexpr uintptr_t kAddrMoviePlayerStopAsyncNext = 0x1404C9FF4ULL;
+constexpr uintptr_t kAddrMoviePlayerStopCallSite  = 0x1404C9FF8ULL;
 constexpr uintptr_t kAddrMovieAsyncUnloaderFree   = 0x1404C7730ULL;
 constexpr uintptr_t kAddrMovieAsyncUnloaderFreeEnd = 0x1404C7764ULL;
 constexpr uintptr_t kAddrMovieSubsystemDtor       = 0x1404C7FE0ULL;
@@ -962,8 +962,15 @@ void OnMoviePlayerStopAsyncMid(SafetyHookContext& ctx) {
     if (IsGameShuttingDownFlagSet()) {
         // Force synchronous blocking MoviePlayer2::stop(mp2, false) during shutdown so
         // MoviePlayer2 Decode Thread joins before MovieSubsystem and AudioCore tear down.
-        ctx.rdx = 0ULL;
-        ctx.rip = kAddrMoviePlayerStopAsyncNext;
+        // SafetyHook steals all 6 bytes at 0x1404C9FF2..0x1404C9FF7 (`mov dl, 1` +
+        // `mov rcx, [rcx+0x10]`), so emulate the rcx load here and resume at 0x1404C9FF8
+        // (`call MoviePlayer2::stop`), strictly past the overwritten E9 jump.
+        uintptr_t mp2 = 0ULL;
+        if (ctx.rcx != 0ULL && ru::seh::SafeReadPtr(ctx.rcx + 0x10ULL, mp2)) {
+            ctx.rcx = mp2;
+            ctx.rdx = 0ULL;
+            ctx.rip = kAddrMoviePlayerStopCallSite;
+        }
     }
 }
 
