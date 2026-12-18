@@ -98,7 +98,6 @@ std::atomic<bool>     g_installed{false};
 std::atomic<bool>     g_aiSpinPoll1Patched{false};
 std::atomic<bool>     g_aiSpinPoll2Patched{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
-std::atomic<uint64_t> g_clonedAddCount{0};
 std::atomic<uint64_t> g_skippedAddCount{0};
 std::atomic<uint64_t> g_skippedRemoveCount{0};
 
@@ -331,7 +330,6 @@ void* __fastcall Hooked_BfxSpaceAddResource(
     }
     ReleaseSRWLockExclusive(&g_shadowLock);
 
-    g_clonedAddCount.fetch_add(1, std::memory_order_relaxed);
     return retNode;
 }
 
