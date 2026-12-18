@@ -135,16 +135,10 @@ static_assert(offsetof(ClientRaceVehicleComponentLayout, m_interpolatedTransform
 static_assert(offsetof(ClientRaceVehicleComponentLayout, m_interpolatedBodyTransform) == 0x14F0,
               "Wrong m_interpolatedBodyTransform offset!");
 
-using CtorFn = ClientRaceVehicleComponentLayout*(__fastcall*)(
-    ClientRaceVehicleComponentLayout*, void* creationInfo, const void* componentData);
 using OnDeinitFn = void(__fastcall*)(
     ClientRaceVehicleComponentLayout* self);
 using DeletingDtorFn = void*(__fastcall*)(
     ClientRaceVehicleComponentLayout*, uintptr_t flags);
-using PostPhysicsFn = void(__fastcall*)(
-    ClientRaceVehicleComponentLayout*, const fb::EntityUpdateInfo&);
-using FrameInterpFn = void(__fastcall*)(
-    ClientRaceVehicleComponentLayout*, const fb::EntityUpdateInfo&);
 using ReplicationWorldTransformFn = fb::LinearTransform*(__fastcall*)(
     void* repSelf, fb::LinearTransform* outTransform);
 using OwnerTransformChangedFn = void(__fastcall*)(void* component);

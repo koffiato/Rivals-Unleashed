@@ -1479,7 +1479,6 @@ struct ContactTrailManagerState {
     ContactTrailSlotInterp slots[kContactTrailMaxSlots]{};
 };
 
-using FnContactTrailAddPoint      = void(__fastcall*)(void* mgr, int32_t handle, const ContactTrailPoint* pt, uint8_t isLocalPlayer);
 using FnDecalRibbonPushPoint      = void(__fastcall*)(void* ribbon, const ContactTrailPoint* pt);
 using FnContactTrailDtor          = void*(__fastcall*)(void* self, uintptr_t flags);
 using FnContactTrailOnDeinit      = void(__fastcall*)(void* self, const void* info);
