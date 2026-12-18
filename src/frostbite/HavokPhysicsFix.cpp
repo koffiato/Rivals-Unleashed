@@ -113,11 +113,67 @@ constexpr uint8_t kSigGetSubtypeSite[15] = {
     0x44, 0x8D, 0x40, 0xFF,             // lea r8d, [rax - 1]
 };
 
+// ============================================================================
+// 4. HavokAsyncStepper Bus-Locking `lock xadd ..., eax` (eax==0) Spin Polls (CPU-10)
+//    Replaces 6 read-modify-write MESI storms with read-only atomic TTAS loads
+//    (`mov eax, [reg+off]; nop2`) preserving x86-64 TSO acquire semantics.
+// ============================================================================
+
+struct HavokVarPatch {
+    const char* name;
+    uintptr_t   pdataBegin;
+    uintptr_t   pdataEnd;
+    uintptr_t   address;
+    size_t      size;
+    uint8_t     expected[8];
+    uint8_t     patched[8];
+};
+
+constexpr HavokVarPatch kHavokSpinTtasPatches[6] = {
+    {
+        "HavokAsyncStepper::step(wait1)",
+        0x140530BC0ULL, 0x140530E94ULL, 0x140530DF5ULL, 8u,
+        {0xF0, 0x0F, 0xC1, 0x87, 0xE4, 0x00, 0x00, 0x00}, // lock xadd [rdi+0xE4], eax
+        {0x8B, 0x87, 0xE4, 0x00, 0x00, 0x00, 0x66, 0x90}, // mov eax, [rdi+0xE4]; nop2
+    },
+    {
+        "HavokAsyncStepper::step(wait2)",
+        0x140530BC0ULL, 0x140530E94ULL, 0x140530E45ULL, 8u,
+        {0xF0, 0x0F, 0xC1, 0x87, 0xE4, 0x00, 0x00, 0x00}, // lock xadd [rdi+0xE4], eax
+        {0x8B, 0x87, 0xE4, 0x00, 0x00, 0x00, 0x66, 0x90}, // mov eax, [rdi+0xE4]; nop2
+    },
+    {
+        "HavokAsyncStepper::worker(poll1)",
+        0x140532420ULL, 0x1405324A4ULL, 0x140532452ULL, 5u,
+        {0xF0, 0x0F, 0xC1, 0x43, 0x10, 0x00, 0x00, 0x00}, // lock xadd [rbx+0x10], eax
+        {0x8B, 0x43, 0x10, 0x66, 0x90, 0x00, 0x00, 0x00}, // mov eax, [rbx+0x10]; nop2
+    },
+    {
+        "HavokAsyncStepper::worker(poll2)",
+        0x140532420ULL, 0x1405324A4ULL, 0x14053245BULL, 5u,
+        {0xF0, 0x0F, 0xC1, 0x43, 0x10, 0x00, 0x00, 0x00}, // lock xadd [rbx+0x10], eax
+        {0x8B, 0x43, 0x10, 0x66, 0x90, 0x00, 0x00, 0x00}, // mov eax, [rbx+0x10]; nop2
+    },
+    {
+        "HavokAsyncStepper::worker(poll3)",
+        0x140532420ULL, 0x1405324A4ULL, 0x140532466ULL, 5u,
+        {0xF0, 0x0F, 0xC1, 0x43, 0x08, 0x00, 0x00, 0x00}, // lock xadd [rbx+0x08], eax
+        {0x8B, 0x43, 0x08, 0x66, 0x90, 0x00, 0x00, 0x00}, // mov eax, [rbx+0x08]; nop2
+    },
+    {
+        "HavokAsyncStepper::worker(poll4)",
+        0x140532420ULL, 0x1405324A4ULL, 0x140532471ULL, 5u,
+        {0xF0, 0x0F, 0xC1, 0x43, 0x10, 0x00, 0x00, 0x00}, // lock xadd [rbx+0x10], eax
+        {0x8B, 0x43, 0x10, 0x66, 0x90, 0x00, 0x00, 0x00}, // mov eax, [rbx+0x10]; nop2
+    },
+};
+
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid> g_getSubtypeHook{};
 std::atomic<uint32_t>         g_activeHavokCalls{0u};
 std::atomic<bool>             g_velZeroApplied[4]{};
 std::atomic<bool>             g_toiSizeApplied{false};
+std::atomic<bool>             g_spinTtasApplied[6]{};
 
 void OnGetSubtypeCloseBracketMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHavokCalls);
@@ -148,6 +204,27 @@ void RevertVerifiedCodePatch(const HavokCodePatch& patch) {
         patch.name);
 }
 
+bool ApplyVerifiedVarPatch(const HavokVarPatch& patch) {
+    if (!hooks::VerifyFunctionPdataContaining(patch.address, patch.pdataBegin, patch.pdataEnd, patch.name, true)) {
+        return false;
+    }
+    return mem::PatchBytesVerified(
+        patch.address,
+        patch.expected,
+        patch.patched,
+        patch.size,
+        patch.name);
+}
+
+void RevertVerifiedVarPatch(const HavokVarPatch& patch) {
+    (void)mem::PatchBytesVerified(
+        patch.address,
+        patch.patched,
+        patch.expected,
+        patch.size,
+        patch.name);
+}
+
 } // namespace
 
 void InstallHavokPhysicsFixes() {
@@ -169,6 +246,17 @@ void InstallHavokPhysicsFixes() {
     if (ApplyVerifiedCodePatch(kToiQueueSizePatch)) {
         g_toiSizeApplied.store(true, std::memory_order_release);
         log::Info("HavokPhysicsFix: raised hkpWorldCinfo::m_sizeOfToiEventQueue from 250 to 1024.");
+    }
+
+    uint32_t ttasCount = 0u;
+    for (size_t i = 0u; i < 6u; ++i) {
+        if (ApplyVerifiedVarPatch(kHavokSpinTtasPatches[i])) {
+            g_spinTtasApplied[i].store(true, std::memory_order_release);
+            ++ttasCount;
+        }
+    }
+    if (ttasCount > 0u) {
+        log::Info("HavokPhysicsFix: patched %u/6 HavokAsyncStepper lock-xadd spin polls to TTAS loads.", ttasCount);
     }
 
     if (hooks::VerifyFunctionPdataContaining(
@@ -204,6 +292,11 @@ void ShutdownHavokPhysicsFixes() {
         log::Warn("HavokPhysicsFix: shutdown drain timed out; retaining disabled trampoline.");
     }
 
+    for (size_t i = 0u; i < 6u; ++i) {
+        if (g_spinTtasApplied[i].exchange(false, std::memory_order_acq_rel)) {
+            RevertVerifiedVarPatch(kHavokSpinTtasPatches[i]);
+        }
+    }
     if (g_toiSizeApplied.exchange(false, std::memory_order_acq_rel)) {
         RevertVerifiedCodePatch(kToiQueueSizePatch);
     }

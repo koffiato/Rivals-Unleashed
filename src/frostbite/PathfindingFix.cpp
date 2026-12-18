@@ -46,6 +46,11 @@ constexpr uintptr_t kExeImageEnd                    = 0x1420BD000ULL;
 constexpr uintptr_t kAddrAiWorkerConsumer           = 0x140A67310ULL;
 constexpr uintptr_t kEndAiWorkerConsumer            = 0x140A675A5ULL;
 constexpr uintptr_t kAddrAiWorkerRemoveCall         = 0x140A67498ULL;
+constexpr uintptr_t kAddrAiWorkerSpinPoll1          = 0x140A673A5ULL;
+constexpr uintptr_t kAddrAiWorkerSpinPoll2          = 0x140A673B4ULL;
+
+constexpr uint8_t kExpectedAiWorkerSpinPoll[5] = {0xF0, 0x0F, 0xC1, 0x47, 0x58}; // lock xadd [rdi+0x58], eax
+constexpr uint8_t kPatchedAiWorkerSpinPoll[5]  = {0x8B, 0x47, 0x58, 0x66, 0x90}; // mov eax, [rdi+0x58]; nop2
 
 constexpr uintptr_t kAddrBfxCoreAddResource         = 0x1410AD160ULL;
 constexpr uintptr_t kEndBfxCoreAddResource          = 0x1410AD3C1ULL;
@@ -90,6 +95,8 @@ ru::NoDestruct<SafetyHookInline> g_bfxSpaceRemoveResourceHook{};
 ru::NoDestruct<SafetyHookInline> g_bfxSpaceRemoveByPtrHook{};
 
 std::atomic<bool>     g_installed{false};
+std::atomic<bool>     g_aiSpinPoll1Patched{false};
+std::atomic<bool>     g_aiSpinPoll2Patched{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
 std::atomic<uint64_t> g_clonedAddCount{0};
 std::atomic<uint64_t> g_skippedAddCount{0};
@@ -568,16 +575,35 @@ void InstallPathfindingFix() {
     }
     tx.Commit();
 
+    // Replace bus-locking `lock xadd [rdi+0x58], eax` (eax==0) spin polls in AI Worker with TTAS loads (CPU-10).
+    uint32_t spinPatched = 0u;
+    if (mem::PatchBytesVerified(kAddrAiWorkerSpinPoll1, kExpectedAiWorkerSpinPoll, kPatchedAiWorkerSpinPoll, sizeof(kPatchedAiWorkerSpinPoll), "PathfindingFix::aiSpinPoll1")) {
+        g_aiSpinPoll1Patched.store(true, std::memory_order_release);
+        ++spinPatched;
+    }
+    if (mem::PatchBytesVerified(kAddrAiWorkerSpinPoll2, kExpectedAiWorkerSpinPoll, kPatchedAiWorkerSpinPoll, sizeof(kPatchedAiWorkerSpinPoll), "PathfindingFix::aiSpinPoll2")) {
+        g_aiSpinPoll2Patched.store(true, std::memory_order_release);
+        ++spinPatched;
+    }
+
     log::Info(
-        "PathfindingFix: installed NavPower .bfx shadow-lifetime hooks (Add=0x%llX, RemoveByPtr=0x%llX, RemoveHandle=0x%llX).",
+        "PathfindingFix: installed NavPower .bfx shadow-lifetime hooks (Add=0x%llX, RemoveByPtr=0x%llX, RemoveHandle=0x%llX, aiSpinTTAS=%u/2).",
         static_cast<unsigned long long>(kAddrBfxSpaceAddResource),
         static_cast<unsigned long long>(kAddrBfxSpaceRemoveByPtr),
-        static_cast<unsigned long long>(kAddrBfxSpaceRemoveResource));
+        static_cast<unsigned long long>(kAddrBfxSpaceRemoveResource),
+        spinPatched);
 }
 
 void ShutdownPathfindingFix() {
     if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
         return;
+    }
+
+    if (g_aiSpinPoll2Patched.exchange(false, std::memory_order_acq_rel)) {
+        (void)mem::PatchBytesVerified(kAddrAiWorkerSpinPoll2, kPatchedAiWorkerSpinPoll, kExpectedAiWorkerSpinPoll, sizeof(kExpectedAiWorkerSpinPoll), "PathfindingFix::aiSpinPoll2");
+    }
+    if (g_aiSpinPoll1Patched.exchange(false, std::memory_order_acq_rel)) {
+        (void)mem::PatchBytesVerified(kAddrAiWorkerSpinPoll1, kPatchedAiWorkerSpinPoll, kExpectedAiWorkerSpinPoll, sizeof(kExpectedAiWorkerSpinPoll), "PathfindingFix::aiSpinPoll1");
     }
 
     if (*g_bfxSpaceRemoveResourceHook) {
