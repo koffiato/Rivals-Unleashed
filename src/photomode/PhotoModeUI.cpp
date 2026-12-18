@@ -2532,13 +2532,6 @@ void ShutdownPhotoModeUI() {
 
     fb_patch::RegisterPreInstantiateCallback(nullptr);
 
-    LockScreenState();
-    if (g_layout.built) {
-        HideAllPhotoModeLayersExceptToastAndFlash();
-        ApplyToastAndShutterFlash("", 0.0f, 0.0f, 0.0f, 0.0f);
-    }
-    UnlockScreenState();
-
     (void)g_screenRenderHook->disable();
     (void)g_screenDestroyHook->disable();
     (void)g_screenInitMembersHook->disable();
@@ -2548,8 +2541,9 @@ void ShutdownPhotoModeUI() {
     (void)g_waypointRenderHook->disable();
     (void)g_uiElementInitHook->disable();
 
-    // Drain any in-flight hook calls cleanly (bounded wait)
-    if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
+    // Drain any in-flight hook and OnPreInstantiateBlueprint calls cleanly before touching g_layout.
+    const bool drained = ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
+    if (drained) {
         g_screenRenderHook->reset();
         g_screenDestroyHook->reset();
         g_screenInitMembersHook->reset();
@@ -2561,6 +2555,10 @@ void ShutdownPhotoModeUI() {
     }
 
     LockScreenState();
+    if (drained && g_layout.built) {
+        HideAllPhotoModeLayersExceptToastAndFlash();
+        ApplyToastAndShutterFlash("", 0.0f, 0.0f, 0.0f, 0.0f);
+    }
     g_enablingPhotoScreen.store(false, std::memory_order_release);
     g_persistentScreenReady.store(false, std::memory_order_release);
     g_hasFullHarvestedResources.store(false, std::memory_order_release);

@@ -1703,7 +1703,9 @@ void HarvestDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
     FinalizeHarvestedResources(res);
 
     AcquireSRWLockExclusive(&g_blueprintLock);
+    LockScreenState();
     void* photoModeBp = BuildOrUpdatePhotoModeRootBlueprint(res);
+    UnlockScreenState();
     ReleaseSRWLockExclusive(&g_blueprintLock);
     if (!photoModeBp) {
         return;
