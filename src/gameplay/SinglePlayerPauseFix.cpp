@@ -615,6 +615,8 @@ SRWLOCK           g_clockLock = SRWLOCK_INIT;
 double            g_invQpcFreq = 0.0;
 bool              g_clockPaused = false;
 int64_t           g_pauseStartQpc = 0;
+double            g_clockTimeScale = 1.0;
+int64_t           g_clockScaleStartQpc = 0;
 double            g_totalPausedSec = 0.0;
 uint64_t          g_clockUseSeq = 0;
 SessionClockSlot  g_clockSlots[4]{};
@@ -2721,13 +2723,24 @@ void OnPostUISystemUpdate(float realDeltaTime) {
 // 4. Virtual SessionClock Freeze (0x1404D30B0) & Main::update Sync Hook
 // ============================================================================
 
+void FlushSlowMoOffsetLocked(int64_t nowQpc) noexcept {
+    if (!g_clockPaused && g_clockTimeScale < 0.9999 &&
+        nowQpc > g_clockScaleStartQpc && g_invQpcFreq > 0.0) {
+        g_totalPausedSec += (1.0 - g_clockTimeScale) *
+            static_cast<double>(nowQpc - g_clockScaleStartQpc) * g_invQpcFreq;
+    }
+    g_clockScaleStartQpc = nowQpc;
+}
+
 void OnSessionClockPaused() noexcept {
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
 
     AcquireSRWLockExclusive(&g_clockLock);
-    g_pauseStartQpc = now.QuadPart;
-    g_clockPaused   = true;
+    FlushSlowMoOffsetLocked(now.QuadPart);
+    g_clockTimeScale = 1.0;
+    g_pauseStartQpc  = now.QuadPart;
+    g_clockPaused    = true;
     for (SessionClockSlot& slot : g_clockSlots) {
         slot.frozenValid = false;
     }
@@ -2744,10 +2757,40 @@ void OnSessionClockUnpaused() noexcept {
         if (now.QuadPart > g_pauseStartQpc && g_invQpcFreq > 0.0) {
             g_totalPausedSec += static_cast<double>(now.QuadPart - g_pauseStartQpc) * g_invQpcFreq;
         }
-        g_clockPaused = false;
+        g_clockPaused        = false;
+        g_clockScaleStartQpc = now.QuadPart;
         for (SessionClockSlot& slot : g_clockSlots) {
             slot.frozenValid = false;
         }
+    }
+    ReleaseSRWLockExclusive(&g_clockLock);
+}
+
+void UpdateSessionClockTimeScale(double newScale) noexcept {
+    const double clamped = std::isfinite(newScale)
+        ? (std::clamp)(newScale, 0.05, 1.0)
+        : 1.0;
+    const double normalized = (clamped < 0.9999) ? clamped : 1.0;
+
+    // Lock-free fast out when already at 1.0x and no slow-mo dilation is active.
+    if (normalized >= 0.9999 && !g_clockNeedsReset.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+
+    AcquireSRWLockExclusive(&g_clockLock);
+    if (std::fabs(normalized - g_clockTimeScale) > 1e-6) {
+        FlushSlowMoOffsetLocked(now.QuadPart);
+        g_clockTimeScale = normalized;
+        if (normalized < 0.9999) {
+            g_clockNeedsReset.store(true, std::memory_order_release);
+        }
+    } else if (!g_clockPaused && g_clockTimeScale < 0.9999 &&
+               now.QuadPart > g_clockScaleStartQpc && g_invQpcFreq > 0.0) {
+        // Periodically fold slow-mo offset to keep delta accumulation bounded.
+        FlushSlowMoOffsetLocked(now.QuadPart);
     }
     ReleaseSRWLockExclusive(&g_clockLock);
 }
@@ -2759,8 +2802,10 @@ void ResetSessionClockOffset() noexcept {
 
     AcquireSRWLockExclusive(&g_clockLock);
     if (!g_clockPaused) {
-        g_totalPausedSec = 0.0;
-        g_clockUseSeq    = 0;
+        g_totalPausedSec     = 0.0;
+        g_clockTimeScale     = 1.0;
+        g_clockScaleStartQpc = 0;
+        g_clockUseSeq        = 0;
         for (SessionClockSlot& slot : g_clockSlots) {
             slot = {};
         }
@@ -2788,6 +2833,13 @@ double GetSessionClockTimeLockedSeh(void* clockPtr, uintptr_t key) noexcept {
             QueryPerformanceCounter(&now);
             if (now.QuadPart > g_pauseStartQpc && g_invQpcFreq > 0.0) {
                 curTotalPausedSec += static_cast<double>(now.QuadPart - g_pauseStartQpc) * g_invQpcFreq;
+            }
+        } else if (g_clockTimeScale < 0.9999) {
+            LARGE_INTEGER now{};
+            QueryPerformanceCounter(&now);
+            if (now.QuadPart > g_clockScaleStartQpc && g_invQpcFreq > 0.0) {
+                curTotalPausedSec += (1.0 - g_clockTimeScale) *
+                    static_cast<double>(now.QuadPart - g_clockScaleStartQpc) * g_invQpcFreq;
             }
         }
 
@@ -3057,8 +3109,12 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
             snap.smMode);
     }
 
+    g_soloSpSessionActive.store(snap.soloSpSession, std::memory_order_release);
+
     // Apply or restore Photo Mode Slow-Mo GameTimeSettings::TimeScale (+0x48) right before
-    // orig(mainPtr) so CinebotCamera::commitShot's setTimeScale cannot override it on sim ticks.
+    // orig(mainPtr) so CinebotCamera::commitShot's setTimeScale cannot override it on sim ticks,
+    // and scale solo-SP SessionClock::getTime (CORE-06) to match so railed traffic and weapon/
+    // pursuit/HUD timers slow down proportionally instead of running up to 20x fast.
     if (photoModeWantsSlowMo && !wantPause && !g_pausedByUs.load(std::memory_order_acquire) && snap.soloSpEligible) {
         uintptr_t gtsAddr = 0;
         float curScale = 1.0f;
@@ -3070,12 +3126,16 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
             }
             const float targetScale = fb::clamp(g_photoModeTimeScale.load(std::memory_order_acquire), 0.05f, 1.0f);
             WriteGameTimeSettingsTimeScaleSeh(gtsAddr, targetScale);
+            UpdateSessionClockTimeScale(static_cast<double>(targetScale));
+        } else {
+            UpdateSessionClockTimeScale(1.0);
         }
-    } else if (g_savedTimeScaleValid) {
-        RestoreSavedTimeScaleIfActive();
+    } else {
+        if (g_savedTimeScaleValid) {
+            RestoreSavedTimeScaleIfActive();
+        }
+        UpdateSessionClockTimeScale(1.0);
     }
-
-    g_soloSpSessionActive.store(snap.soloSpSession, std::memory_order_release);
 
     // Reset accumulated pause clock offset cleanly whenever we are unpaused and outside an active
     // solo Single-Player session (leaving ClientState_Ingame or transitioning into Multiplayer).
