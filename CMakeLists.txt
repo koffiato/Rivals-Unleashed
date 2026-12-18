@@ -60,6 +60,7 @@ add_library(ru_common STATIC
     src/frostbite/CasBundleCacheFix.cpp
     src/frostbite/EnlightenFix.cpp
     src/frostbite/HavokPhysicsFix.cpp
+    src/frostbite/JobSystemOpt.cpp
     src/frostbite/PathfindingFix.cpp
     src/frostbite/RendererParticleFix.cpp
     src/frostbite/StreamingPoolFix.cpp
