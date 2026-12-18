@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 namespace ru::frostbite {
@@ -83,10 +84,11 @@ struct BufferRefEntry {
 };
 
 struct SubStreamCursorEntry {
-    void*    subStream = nullptr;
-    void*    buf       = nullptr;
-    uint32_t segIdx    = 0u;
-    uint64_t segOff    = 0u;
+    void*                 buf = nullptr;
+    std::atomic<uint32_t> segIdx{0u};
+    std::atomic<uint64_t> segOff{0ULL};
+
+    explicit SubStreamCursorEntry(void* inBuf) noexcept : buf(inBuf) {}
 };
 
 struct PendingVfsFrame {
@@ -115,11 +117,15 @@ std::atomic<uint32_t> g_activeCasCalls{0u};
 std::atomic<uint32_t> g_deferredEvictCount{0u};
 
 // Lock hierarchy: CasBundleCache::m_mutex ([cache+0x10]) -> g_casLock.
-// Never call CasBundleBuffer::dtor, ReadFile, or Frostbite mutexes while holding g_casLock.
-SRWLOCK                                          g_casLock = SRWLOCK_INIT;
-ru::NoDestruct<std::vector<BufferRefEntry>>      g_bufRefs{};
-ru::NoDestruct<std::vector<SubStreamCursorEntry>> g_subStreams{};
-ru::NoDestruct<std::vector<PendingVfsFrame>>     g_pendingFrames{};
+// g_subStreamLock is completely independent of g_casLock (never nested).
+// Never call CasBundleBuffer::dtor, ReadFile, or Frostbite mutexes while holding either lock.
+SRWLOCK                                                            g_casLock       = SRWLOCK_INIT;
+SRWLOCK                                                            g_subStreamLock = SRWLOCK_INIT;
+std::atomic<size_t>                                                g_bufRefCount{0u};
+std::atomic<size_t>                                                g_subStreamCount{0u};
+ru::NoDestruct<std::vector<BufferRefEntry>>                        g_bufRefs{};
+ru::NoDestruct<std::unordered_map<void*, SubStreamCursorEntry>>    g_subStreams{};
+ru::NoDestruct<std::vector<PendingVfsFrame>>                       g_pendingFrames{};
 
 uint32_t HashBundleNameLowerDjb2(const char* name) noexcept {
     uint32_t h = 0x1505u;
@@ -145,6 +151,7 @@ void AddRefBufferLocked(void* buf) {
         }
     }
     g_bufRefs->push_back(BufferRefEntry{buf, 1u, false});
+    g_bufRefCount.store(g_bufRefs->size(), std::memory_order_release);
 }
 
 void ReleaseCasBundleBuffer(void* buf) {
@@ -163,6 +170,7 @@ void ReleaseCasBundleBuffer(void* buf) {
                 destroyNow = e.evicted;
                 e = g_bufRefs->back();
                 g_bufRefs->pop_back();
+                g_bufRefCount.store(g_bufRefs->size(), std::memory_order_release);
             }
             break;
         }
@@ -262,7 +270,7 @@ void* __fastcall hkGetDeltaBundleBuffer(void* cacheSelf, const char* name, void*
 
 void* __fastcall hkCasBundleBufferDtor(void* buf, uint32_t flags) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCasCalls);
-    if (buf && (flags & 1u) != 0u) {
+    if (buf && (flags & 1u) != 0u && g_bufRefCount.load(std::memory_order_acquire) != 0u) {
         bool deferDelete = false;
         AcquireSRWLockExclusive(&g_casLock);
         for (auto& e : *g_bufRefs) {
@@ -293,16 +301,27 @@ void* __fastcall hkBundleFsOpenFile(void* fsSelf, uint32_t mode, void* pathDesc)
     void* const pinned = PopPendingVfsFrame(tid);
 
     if (pinned) {
-        bool transferred = false;
+        bool transferred    = false;
+        void* prevBufToDrop = nullptr;
         if (stream) {
             uintptr_t inner = 0;
             if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(stream) + kOffSubStreamInner, inner) &&
                 inner == reinterpret_cast<uintptr_t>(pinned)) {
-                AcquireSRWLockExclusive(&g_casLock);
-                g_subStreams->push_back(SubStreamCursorEntry{stream, pinned, 0u, 0ULL});
-                ReleaseSRWLockExclusive(&g_casLock);
+                AcquireSRWLockExclusive(&g_subStreamLock);
+                auto [it, inserted] = g_subStreams->try_emplace(stream, pinned);
+                if (!inserted) {
+                    prevBufToDrop = it->second.buf;
+                    it->second.buf = pinned;
+                    it->second.segIdx.store(0u, std::memory_order_relaxed);
+                    it->second.segOff.store(0ULL, std::memory_order_relaxed);
+                }
+                g_subStreamCount.store(g_subStreams->size(), std::memory_order_release);
+                ReleaseSRWLockExclusive(&g_subStreamLock);
                 transferred = true;
             }
+        }
+        if (prevBufToDrop) {
+            ReleaseCasBundleBuffer(prevBufToDrop);
         }
         if (!transferred) {
             ReleaseCasBundleBuffer(pinned);
@@ -327,17 +346,14 @@ uint8_t __fastcall hkBundleFsGetFileSize(void* fsSelf, void* pathDesc, uint64_t*
 void* __fastcall hkSubStreamDtor(void* subSelf, uint32_t flags) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCasCalls);
     void* bufToRelease = nullptr;
-    if (subSelf) {
-        AcquireSRWLockExclusive(&g_casLock);
-        for (size_t i = 0; i < g_subStreams->size(); ++i) {
-            if ((*g_subStreams)[i].subStream == subSelf) {
-                bufToRelease       = (*g_subStreams)[i].buf;
-                (*g_subStreams)[i] = g_subStreams->back();
-                g_subStreams->pop_back();
-                break;
-            }
+    if (subSelf && g_subStreamCount.load(std::memory_order_acquire) != 0u) {
+        AcquireSRWLockExclusive(&g_subStreamLock);
+        if (const auto it = g_subStreams->find(subSelf); it != g_subStreams->end()) {
+            bufToRelease = it->second.buf;
+            g_subStreams->erase(it);
+            g_subStreamCount.store(g_subStreams->size(), std::memory_order_release);
         }
-        ReleaseSRWLockExclusive(&g_casLock);
+        ReleaseSRWLockExclusive(&g_subStreamLock);
     }
 
     void* const ret = g_subStreamDtorHook->call<void*>(subSelf, flags);
@@ -417,16 +433,15 @@ int32_t __fastcall hkSubStreamRead(void* subSelf, void* dst, uint64_t count) {
     uint32_t segIdx = 0u;
     uint64_t segOff = 0ULL;
 
-    AcquireSRWLockShared(&g_casLock);
-    for (const auto& e : *g_subStreams) {
-        if (e.subStream == subSelf) {
-            buf    = e.buf;
-            segIdx = e.segIdx;
-            segOff = e.segOff;
-            break;
+    if (g_subStreamCount.load(std::memory_order_acquire) != 0u) {
+        AcquireSRWLockShared(&g_subStreamLock);
+        if (const auto it = g_subStreams->find(subSelf); it != g_subStreams->end()) {
+            buf    = it->second.buf;
+            segIdx = it->second.segIdx.load(std::memory_order_relaxed);
+            segOff = it->second.segOff.load(std::memory_order_relaxed);
         }
+        ReleaseSRWLockShared(&g_subStreamLock);
     }
-    ReleaseSRWLockShared(&g_casLock);
 
     if (!buf) {
         if (const FnSubStreamRead orig = g_origSubStreamRead.load(std::memory_order_acquire)) {
@@ -435,55 +450,41 @@ int32_t __fastcall hkSubStreamRead(void* subSelf, void* dst, uint64_t count) {
         return -1;
     }
 
+    const uint32_t origSegIdx = segIdx;
+    const uint64_t origSegOff = segOff;
     const int32_t res = ReadOrSkipCasBuffer(buf, segIdx, segOff, static_cast<uint8_t*>(dst), count);
 
-    AcquireSRWLockExclusive(&g_casLock);
-    for (auto& e : *g_subStreams) {
-        if (e.subStream == subSelf) {
-            e.segIdx = segIdx;
-            e.segOff = segOff;
-            break;
+    if (segIdx != origSegIdx || segOff != origSegOff) {
+        AcquireSRWLockShared(&g_subStreamLock);
+        if (const auto it = g_subStreams->find(subSelf); it != g_subStreams->end()) {
+            it->second.segIdx.store(segIdx, std::memory_order_relaxed);
+            it->second.segOff.store(segOff, std::memory_order_relaxed);
         }
+        ReleaseSRWLockShared(&g_subStreamLock);
     }
-    ReleaseSRWLockExclusive(&g_casLock);
     return res;
 }
 
 void __fastcall hkSubStreamSkip(void* subSelf, uint64_t count) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCasCalls);
-    void* buf       = nullptr;
-    uint32_t segIdx = 0u;
-    uint64_t segOff = 0ULL;
-
-    AcquireSRWLockShared(&g_casLock);
-    for (const auto& e : *g_subStreams) {
-        if (e.subStream == subSelf) {
-            buf    = e.buf;
-            segIdx = e.segIdx;
-            segOff = e.segOff;
-            break;
+    if (g_subStreamCount.load(std::memory_order_acquire) != 0u) {
+        AcquireSRWLockShared(&g_subStreamLock);
+        if (const auto it = g_subStreams->find(subSelf); it != g_subStreams->end()) {
+            uint32_t segIdx = it->second.segIdx.load(std::memory_order_relaxed);
+            uint64_t segOff = it->second.segOff.load(std::memory_order_relaxed);
+            // Skip performs pure in-memory cursor arithmetic (no ReadFile I/O), so complete under one shared lock.
+            (void)ReadOrSkipCasBuffer(it->second.buf, segIdx, segOff, nullptr, count);
+            it->second.segIdx.store(segIdx, std::memory_order_relaxed);
+            it->second.segOff.store(segOff, std::memory_order_relaxed);
+            ReleaseSRWLockShared(&g_subStreamLock);
+            return;
         }
-    }
-    ReleaseSRWLockShared(&g_casLock);
-
-    if (!buf) {
-        if (const FnSubStreamSkip orig = g_origSubStreamSkip.load(std::memory_order_acquire)) {
-            orig(subSelf, count);
-        }
-        return;
+        ReleaseSRWLockShared(&g_subStreamLock);
     }
 
-    (void)ReadOrSkipCasBuffer(buf, segIdx, segOff, nullptr, count);
-
-    AcquireSRWLockExclusive(&g_casLock);
-    for (auto& e : *g_subStreams) {
-        if (e.subStream == subSelf) {
-            e.segIdx = segIdx;
-            e.segOff = segOff;
-            break;
-        }
+    if (const FnSubStreamSkip orig = g_origSubStreamSkip.load(std::memory_order_acquire)) {
+        orig(subSelf, count);
     }
-    ReleaseSRWLockExclusive(&g_casLock);
 }
 
 } // namespace
