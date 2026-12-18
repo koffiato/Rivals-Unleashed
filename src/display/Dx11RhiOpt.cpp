@@ -79,6 +79,30 @@ constexpr uint8_t kSigCbPoolCtor[16] = {
     0x48, 0x83,                   // sub rsp, 0x60
 };
 
+//   - WorldRenderer::buildDrawPasses (.pdata 0x1406ED890..0x1406F11C6):
+//       0x1406F0FEB calls ShaderSystem::dispatch(&JStack_310, ...), which under DX11.1 schedules
+//       (workerCount + 1) async DxShaderSystem::shaderProcessJob (0x140608510) jobs. Each worker
+//       immediately enters DxConstantBufferPool::allocate -> Dx11RenderDevice::acquireThreadOwnership.
+//       0x1406F101C..0x1406F1038 then waits on pending cull jobs (qStack_388) via waitForJob BEFORE
+//       releasing thread ownership at 0x1406F108F, causing an AB-BA worker-exhaustion deadlock if any
+//       cull job still needs a worker thread. Releasing thread ownership across 0x1406F101C..0x1406F1039
+//       eliminates the deadlock and lets shaderProcessJob run concurrently with cull waits.
+constexpr uintptr_t kGlobalDx11RenderDevicePtr       = 0x141D37498ULL;
+constexpr uintptr_t kAddrJobManagerWaitForJob        = 0x140134500ULL;
+constexpr uintptr_t kAddrBuildDrawPassesBegin        = 0x1406ED890ULL;
+constexpr uintptr_t kAddrBuildDrawPassesEnd          = 0x1406F11C6ULL;
+constexpr uintptr_t kAddrBuildDrawPassesWaitJobs     = 0x1406F101CULL;
+constexpr uintptr_t kAddrBuildDrawPassesWaitJobsDone = 0x1406F1039ULL;
+constexpr uintptr_t kJobHandleStrideBytes            = 0x18ULL;
+
+constexpr uint8_t kSigBuildDrawPassesWaitJobs[16] = {
+    0x49, 0x8B, 0xDC,             // mov rbx, r12
+    0x8B, 0xFA,                   // mov edi, edx
+    0x49, 0x8D, 0x0C, 0x18,       // lea rcx, [r8+rbx]
+    0xE8, 0xD6, 0x34, 0xA4, 0xFF, // call 0x140134500 (fb::JobManager::waitForJob)
+    0x48, 0x8D,                   // lea rbx, [rbx+0x18]
+};
+
 // 3. Dx11RenderContext::clear (.pdata 0x1405E71F0..0x1405E73BD):
 //   0x1405E722E..0x1405E730A constructs a stack fb::StringBuilder at [rsp+0x40], calls
 //   getName()/getColorTargetCount() in a loop to format "clear \"<name>\" C0|...", and
@@ -146,6 +170,7 @@ constexpr uint8_t kNop9[9] = {
 
 ru::NoDestruct<SafetyHookMid>    g_gpuFenceSpinHook{};
 ru::NoDestruct<SafetyHookInline> g_cbPoolCtorHook{};
+ru::NoDestruct<SafetyHookMid>    g_buildDrawPassesWaitHook{};
 std::atomic<uint32_t>            g_activeRhiOptCalls{0u};
 std::atomic<bool>                g_installed{false};
 std::atomic<bool>                g_dx11Dot1Restored{false};
@@ -168,6 +193,48 @@ void* __fastcall Hooked_DxConstantBufferPoolCtor(void* self, void* device, void*
         return g_cbPoolCtorHook->call<void*>(self, device, allocator);
     }
     return self;
+}
+
+using FnRenderDeviceOwnership = void(__fastcall*)(void* device);
+using FnJobManagerWaitForJob  = void(__fastcall*)(void* jobHandle);
+
+void OnBuildDrawPassesWaitJobsMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
+
+    const uint32_t  count    = static_cast<uint32_t>(ctx.rdx & 0xFFFFFFFFULL);
+    const uintptr_t jobsBase = static_cast<uintptr_t>(ctx.r8);
+    const uintptr_t startOff = static_cast<uintptr_t>(ctx.r12);
+    if (count == 0u || !ru::seh::IsPlausibleUserPtr(jobsBase)) {
+        return;
+    }
+
+    uintptr_t devAddr     = 0ULL;
+    uintptr_t vtableAddr  = 0ULL;
+    uintptr_t acquireAddr = 0ULL;
+    uintptr_t releaseAddr = 0ULL;
+    if (!ru::seh::SafeReadPtr(kGlobalDx11RenderDevicePtr, devAddr) ||
+        !ru::seh::IsPlausibleUserPtr(devAddr) ||
+        !ru::seh::SafeReadPtr(devAddr, vtableAddr) ||
+        !ru::seh::IsPlausibleUserPtr(vtableAddr) ||
+        !ru::seh::SafeReadPtr(vtableAddr + 0x30ULL, acquireAddr) ||
+        !ru::seh::SafeReadPtr(vtableAddr + 0x38ULL, releaseAddr) ||
+        !ru::seh::IsPlausibleUserPtr(acquireAddr) ||
+        !ru::seh::IsPlausibleUserPtr(releaseAddr)) {
+        return;
+    }
+
+    auto* const dev        = reinterpret_cast<void*>(devAddr);
+    auto* const fnAcquire  = reinterpret_cast<FnRenderDeviceOwnership>(acquireAddr);
+    auto* const fnRelease  = reinterpret_cast<FnRenderDeviceOwnership>(releaseAddr);
+    auto* const fnWaitJob  = reinterpret_cast<FnJobManagerWaitForJob>(kAddrJobManagerWaitForJob);
+
+    fnRelease(dev);
+    for (uint32_t i = 0u; i < count; ++i) {
+        fnWaitJob(reinterpret_cast<void*>(jobsBase + startOff + static_cast<uintptr_t>(i) * kJobHandleStrideBytes));
+    }
+    fnAcquire(dev);
+
+    ctx.rip = kAddrBuildDrawPassesWaitJobsDone;
 }
 
 } // namespace
@@ -202,7 +269,8 @@ void InstallDx11RhiOpt() noexcept {
     }
 
     // Restore DX11.1 CB offsetting & WRITE_NO_OVERWRITE instancing atomically alongside
-    // the 3 retail DxConstantBufferPool bug fixes (both releaseMapping mutex leaks + ctor m_frameIndex).
+    // the 3 retail DxConstantBufferPool bug fixes (both releaseMapping mutex leaks + ctor m_frameIndex)
+    // and the WorldRenderer::buildDrawPasses thread-ownership deadlock fix.
     if (ru::hooks::VerifyFunctionPdataContaining(
             kAddrDx11Dot1KillSwitch,
             kAddrCreateDeviceBegin,
@@ -213,6 +281,12 @@ void InstallDx11RhiOpt() noexcept {
             kAddrCbPoolReleaseMapBegin,
             kAddrCbPoolReleaseMapEnd,
             "Dx11RhiOpt::DxConstantBufferPool::releaseMapping",
+            true) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrBuildDrawPassesWaitJobs,
+            kAddrBuildDrawPassesBegin,
+            kAddrBuildDrawPassesEnd,
+            "Dx11RhiOpt::WorldRenderer::buildDrawPasses",
             true)) {
         ru::hooks::HookTransaction dx111Tx;
         dx111Tx.SetDrainCounter(&g_activeRhiOptCalls);
@@ -238,6 +312,13 @@ void InstallDx11RhiOpt() noexcept {
                 reinterpret_cast<void*>(&Hooked_DxConstantBufferPoolCtor),
                 "Dx11RhiOpt::DxConstantBufferPool::ctor",
                 true) &&
+            dx111Tx.AddMidVerified(
+                g_buildDrawPassesWaitHook,
+                kAddrBuildDrawPassesWaitJobs,
+                kSigBuildDrawPassesWaitJobs,
+                sizeof(kSigBuildDrawPassesWaitJobs),
+                &OnBuildDrawPassesWaitJobsMid,
+                "Dx11RhiOpt::buildDrawPassesWaitReleaseOwnership") &&
             dx111Tx.AddBytePatchVerified(
                 kAddrDx11Dot1KillSwitch,
                 kExpectedDx11Dot1KillSwitch,
@@ -249,7 +330,7 @@ void InstallDx11RhiOpt() noexcept {
             dx111Tx.Commit();
             g_dx11Dot1Restored.store(true, std::memory_order_release);
             anyInstalled = true;
-            ru::log::Info("Dx11RhiOpt: restored DX11.1 CB offsetting & WRITE_NO_OVERWRITE instancing (with DxConstantBufferPool fixes).");
+            ru::log::Info("Dx11RhiOpt: restored DX11.1 CB offsetting & WRITE_NO_OVERWRITE instancing (with DxConstantBufferPool & buildDrawPasses ownership fixes).");
         } else {
             dx111Tx.Rollback();
             ru::log::Warn("Dx11RhiOpt: DX11.1 restoration verification failed; rolled back.");
@@ -328,12 +409,16 @@ void ShutdownDx11RhiOpt() noexcept {
     if (*g_cbPoolCtorHook) {
         g_cbPoolCtorHook->disable();
     }
+    if (*g_buildDrawPassesWaitHook) {
+        g_buildDrawPassesWaitHook->disable();
+    }
     if (*g_gpuFenceSpinHook) {
         g_gpuFenceSpinHook->disable();
     }
 
     if (ru::hooks::DrainActiveCalls(g_activeRhiOptCalls, 200)) {
         g_cbPoolCtorHook->reset();
+        g_buildDrawPassesWaitHook->reset();
         g_gpuFenceSpinHook->reset();
     }
 
