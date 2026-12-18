@@ -17,6 +17,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -57,6 +58,40 @@ constexpr uint8_t kSigDrawHbao[16] = {
     0x48, 0x89, 0x78, 0x20, // mov qword ptr [rax + 0x20], rdi
     0x55,                   // push rbp
 };
+
+// HbaoSystem::init (.pdata 0x1405B9660..0x1405B9726) & HbaoSystem::destroy (.pdata 0x1405B9730..0x1405B9792):
+//   g_hbaoSystem (*0x141D36088) is ONLY referenced by drawHbaoThunk (0x1405B9640), init, and destroy.
+//   Deferring HbaoSystem::init while VBAO is active avoids allocating 24 B/px (47.46 MiB @ 1080p /
+//   189.84 MiB @ 4K) of unused stock HBAO render targets, lazily constructing them on demand if
+//   the user switches back to stock HBAO at runtime.
+constexpr uintptr_t kAddrHbaoInit       = 0x1405B9660ULL;
+constexpr uintptr_t kAddrHbaoInitEnd    = 0x1405B9726ULL;
+constexpr uintptr_t kAddrHbaoDestroy    = 0x1405B9730ULL;
+constexpr uintptr_t kAddrHbaoDestroyEnd = 0x1405B9792ULL;
+constexpr uintptr_t kAddrAssetRelease   = 0x14015CD50ULL;
+constexpr uintptr_t kGlobalHbaoSystem   = 0x141D36088ULL;
+
+constexpr uint8_t kSigHbaoInit[16] = {
+    0x48, 0x89, 0x4C, 0x24, 0x08, 0x56, 0x57, 0x41,
+    0x56, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7, 0x44,
+};
+constexpr uint8_t kSigHbaoDestroy[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7,
+    0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
+};
+constexpr uint8_t kSigAssetRelease[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
+    0xD9, 0x83, 0xC8, 0xFF, 0xF0, 0x0F, 0xC1, 0x41,
+};
+
+struct HbaoViewSize {
+    uint32_t width  = 0u;
+    uint32_t height = 0u;
+};
+static_assert(sizeof(HbaoViewSize) == 8u);
+
+constexpr uint32_t kMaxSavedHbaoViews = 8u;
+using FnAssetRelease = void(__fastcall*)(void*);
 
 // Verified Frostbite WorldRendererView / Dx11RenderContext / Dx11RenderTarget / Dx11Texture offsets:
 constexpr uintptr_t kOffViewGB0Tex          = 0x0150ULL; // Dx11Texture* (world normal .xyz, smoothness .w)
@@ -800,12 +835,26 @@ static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>
 
 ru::NoDestruct<SafetyHookMid>    g_drawViewHbaoMidHook{};
 ru::NoDestruct<SafetyHookInline> g_drawHbaoHook{};
+ru::NoDestruct<SafetyHookInline> g_hbaoInitHook{};
+ru::NoDestruct<SafetyHookInline> g_hbaoDestroyHook{};
 
 std::atomic<bool>     g_installed{false};
 std::atomic<bool>     g_shuttingDown{false};
 std::atomic<bool>     g_vbaoEnabled{false};
+std::atomic<bool>     g_lazyHbaoArmed{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
 std::atomic<int>      g_lastLoggedState{-1}; // -1=unlogged, 0=stock, 1=vbao
+
+struct DeferredHbaoInitState {
+    bool                                    valid     = false;
+    void*                                   arena     = nullptr;
+    void*                                   assetPtr  = nullptr;
+    uint32_t                                viewCount = 0u;
+    std::array<HbaoViewSize, kMaxSavedHbaoViews> sizes{};
+};
+
+SRWLOCK               g_deferredHbaoLock = SRWLOCK_INIT;
+DeferredHbaoInitState g_deferredHbao{};
 
 ru::seh::FaultSite g_vbaoSehFault{"Vbao::MemoryAccess"};
 
@@ -1694,6 +1743,105 @@ void OnDrawViewBeforeHbao(SafetyHookContext& ctx) {
     }
 }
 
+void AddRefHbaoAsset(void* assetPtr) noexcept {
+    if (assetPtr && ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(assetPtr))) {
+        InterlockedIncrement(reinterpret_cast<volatile LONG*>(reinterpret_cast<uintptr_t>(assetPtr) + 0x08ULL));
+    }
+}
+
+void ReleaseHbaoAsset(void* assetPtr) noexcept {
+    if (assetPtr && ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(assetPtr))) {
+        reinterpret_cast<FnAssetRelease>(kAddrAssetRelease)(assetPtr);
+    }
+}
+
+void ClearDeferredHbaoInit() noexcept {
+    void* oldAsset = nullptr;
+    AcquireSRWLockExclusive(&g_deferredHbaoLock);
+    oldAsset = g_deferredHbao.assetPtr;
+    g_deferredHbao = {};
+    ReleaseSRWLockExclusive(&g_deferredHbaoLock);
+    ReleaseHbaoAsset(oldAsset);
+}
+
+void __fastcall Hooked_HbaoSystemInit(void* arena, void* assetPtr, uint32_t viewCount, const HbaoViewSize* sizes) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+
+    const bool canDefer = (viewCount >= 1u && viewCount <= kMaxSavedHbaoViews && sizes != nullptr);
+    void* oldAsset = nullptr;
+    if (canDefer) {
+        AddRefHbaoAsset(assetPtr);
+        AcquireSRWLockExclusive(&g_deferredHbaoLock);
+        oldAsset                 = g_deferredHbao.assetPtr;
+        g_deferredHbao.valid     = true;
+        g_deferredHbao.arena     = arena;
+        g_deferredHbao.assetPtr  = assetPtr;
+        g_deferredHbao.viewCount = viewCount;
+        for (uint32_t i = 0u; i < viewCount; ++i) {
+            g_deferredHbao.sizes[i] = sizes[i];
+        }
+        ReleaseSRWLockExclusive(&g_deferredHbaoLock);
+        ReleaseHbaoAsset(oldAsset);
+    } else {
+        ClearDeferredHbaoInit();
+    }
+
+    if (canDefer &&
+        !g_shuttingDown.load(std::memory_order_acquire) &&
+        g_vbaoEnabled.load(std::memory_order_acquire) &&
+        *g_hbaoDestroyHook) {
+        g_hbaoDestroyHook->call<void>();
+        log::Info("Vbao: deferred stock HbaoSystem render targets (%ux%u, %u view(s)) while VBAO is active.",
+                  sizes[0].width, sizes[0].height, viewCount);
+        return;
+    }
+
+    if (*g_hbaoInitHook) {
+        g_hbaoInitHook->call<void>(arena, assetPtr, viewCount, sizes);
+    }
+}
+
+void __fastcall Hooked_HbaoSystemDestroy() {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    ClearDeferredHbaoInit();
+    if (*g_hbaoDestroyHook) {
+        g_hbaoDestroyHook->call<void>();
+    }
+}
+
+void* EnsureStockHbaoSystemAllocated() noexcept {
+    uintptr_t existing = 0;
+    if (ru::seh::SafeReadPtr(kGlobalHbaoSystem, existing) && existing != 0) {
+        return reinterpret_cast<void*>(existing);
+    }
+    if (!*g_hbaoInitHook) {
+        return nullptr;
+    }
+
+    DeferredHbaoInitState copy{};
+    AcquireSRWLockShared(&g_deferredHbaoLock);
+    copy = g_deferredHbao;
+    if (copy.valid) {
+        AddRefHbaoAsset(copy.assetPtr);
+    }
+    ReleaseSRWLockShared(&g_deferredHbaoLock);
+
+    if (!copy.valid || copy.viewCount == 0u || copy.viewCount > kMaxSavedHbaoViews) {
+        return nullptr;
+    }
+
+    g_hbaoInitHook->call<void>(copy.arena, copy.assetPtr, copy.viewCount, copy.sizes.data());
+    ReleaseHbaoAsset(copy.assetPtr);
+
+    uintptr_t created = 0;
+    if (ru::seh::SafeReadPtr(kGlobalHbaoSystem, created) && created != 0) {
+        log::Info("Vbao: lazily allocated stock HbaoSystem render targets (%ux%u, %u view(s)) for stock HBAO.",
+                  copy.sizes[0].width, copy.sizes[0].height, copy.viewCount);
+        return reinterpret_cast<void*>(created);
+    }
+    return nullptr;
+}
+
 void __fastcall Hooked_DrawHbao(void* hbaoSystem, void* dx11RenderCtx, uint32_t viewIndex, const void* hbaoDrawParams) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
 
@@ -1709,6 +1857,18 @@ void __fastcall Hooked_DrawHbao(void* hbaoSystem, void* dx11RenderCtx, uint32_t 
 
             VbaoDrawInputs inputs{};
             if (ExtractVbaoInputsSeh(dx11RenderCtx, hbaoDrawParams, captured, inputs) && RenderVbao(inputs)) {
+                if (hbaoSystem != nullptr &&
+                    g_lazyHbaoArmed.load(std::memory_order_acquire) &&
+                    *g_hbaoDestroyHook) {
+                    bool hasSavedInit = false;
+                    AcquireSRWLockShared(&g_deferredHbaoLock);
+                    hasSavedInit = g_deferredHbao.valid;
+                    ReleaseSRWLockShared(&g_deferredHbaoLock);
+                    if (hasSavedInit) {
+                        g_hbaoDestroyHook->call<void>();
+                        log::Info("Vbao: released stock HbaoSystem render targets after switching to VBAO.");
+                    }
+                }
                 return;
             }
         } else {
@@ -1725,7 +1885,10 @@ void __fastcall Hooked_DrawHbao(void* hbaoSystem, void* dx11RenderCtx, uint32_t 
         }
     }
 
-    if (*g_drawHbaoHook) {
+    if (hbaoSystem == nullptr && g_lazyHbaoArmed.load(std::memory_order_acquire)) {
+        hbaoSystem = EnsureStockHbaoSystemAllocated();
+    }
+    if (hbaoSystem != nullptr && *g_drawHbaoHook) {
         g_drawHbaoHook->call<void>(hbaoSystem, dx11RenderCtx, viewIndex, hbaoDrawParams);
     }
 }
@@ -1781,6 +1944,42 @@ void InstallVbao() noexcept {
     }
     tx.Commit();
 
+    // Optionally hook HbaoSystem::init / ::destroy to lazily defer 24 B/px stock HBAO targets
+    // when VBAO is active (reclaims 47.46 MiB @ 1080p / 189.84 MiB @ 4K dead VRAM).
+    if (ru::hooks::VerifyPrologueBytes(kAddrAssetRelease, kSigAssetRelease, sizeof(kSigAssetRelease), "Vbao::AssetRelease")) {
+        ru::hooks::HookTransaction lazyTx;
+        lazyTx.SetDrainCounter(&g_activeHookCalls, 200);
+        const bool lazyOk =
+            lazyTx.AddInlineVerified(
+                g_hbaoInitHook,
+                kAddrHbaoInit,
+                kAddrHbaoInitEnd,
+                kSigHbaoInit,
+                sizeof(kSigHbaoInit),
+                reinterpret_cast<void*>(&Hooked_HbaoSystemInit),
+                "HbaoSystem::init",
+                true) &&
+            lazyTx.AddInlineVerified(
+                g_hbaoDestroyHook,
+                kAddrHbaoDestroy,
+                kAddrHbaoDestroyEnd,
+                kSigHbaoDestroy,
+                sizeof(kSigHbaoDestroy),
+                reinterpret_cast<void*>(&Hooked_HbaoSystemDestroy),
+                "HbaoSystem::destroy",
+                true);
+        if (lazyOk) {
+            lazyTx.Commit();
+            g_lazyHbaoArmed.store(true, std::memory_order_release);
+            log::Info("Vbao: lazy HbaoSystem RT deferral armed (init=0x%llX, destroy=0x%llX).",
+                      static_cast<unsigned long long>(kAddrHbaoInit),
+                      static_cast<unsigned long long>(kAddrHbaoDestroy));
+        } else {
+            lazyTx.Rollback();
+            log::Warn("Vbao: lazy HbaoSystem deferral verification failed; stock targets will stay allocated.");
+        }
+    }
+
     PrecompileHlslShaderAsync("Vbao", kVbaoVsHlsl, sizeof(kVbaoVsHlsl) - 1,
                               "VS_VbaoFullscreen", "VS_VbaoFullscreen", "vs_5_0", nullptr, kD3dCompileOptLevel3, enabled);
     PrecompileHlslShaderAsync("Vbao", kVbaoPrefilterCsHlsl, sizeof(kVbaoPrefilterCsHlsl) - 1,
@@ -1805,7 +2004,14 @@ void ShutdownVbao() noexcept {
 
     g_shuttingDown.store(true, std::memory_order_release);
     g_vbaoEnabled.store(false, std::memory_order_release);
+    g_lazyHbaoArmed.store(false, std::memory_order_release);
 
+    if (*g_hbaoDestroyHook) {
+        (void)g_hbaoDestroyHook->disable();
+    }
+    if (*g_hbaoInitHook) {
+        (void)g_hbaoInitHook->disable();
+    }
     if (*g_drawViewHbaoMidHook) {
         (void)g_drawViewHbaoMidHook->disable();
     }
@@ -1815,12 +2021,19 @@ void ShutdownVbao() noexcept {
 
     const bool drained = ru::hooks::DrainActiveCalls(g_activeHookCalls, 1000);
     if (drained) {
+        if (*g_hbaoDestroyHook) {
+            g_hbaoDestroyHook->reset();
+        }
+        if (*g_hbaoInitHook) {
+            g_hbaoInitHook->reset();
+        }
         if (*g_drawViewHbaoMidHook) {
             g_drawViewHbaoMidHook->reset();
         }
         if (*g_drawHbaoHook) {
             g_drawHbaoHook->reset();
         }
+        ClearDeferredHbaoInit();
     } else {
         log::Warn("Vbao: shutdown drain timed out; retaining disabled trampolines.");
     }
