@@ -406,25 +406,31 @@ void ShutdownDx11RhiOpt() noexcept {
         return;
     }
 
+    // ShutdownDx11RhiOpt() assumes process teardown (the DLL is pinned for process lifetime in
+    // DllMain.cpp): once a DX11.1 Dx11RenderDevice has been created, reverting the createDevice
+    // kill-switch only affects future device creations, while disabling g_buildDrawPassesWaitHook
+    // would not be safe under live mid-process unload.
     if (*g_cbPoolCtorHook) {
-        g_cbPoolCtorHook->disable();
+        (void)g_cbPoolCtorHook->disable();
     }
     if (*g_buildDrawPassesWaitHook) {
-        g_buildDrawPassesWaitHook->disable();
+        (void)g_buildDrawPassesWaitHook->disable();
     }
     if (*g_gpuFenceSpinHook) {
-        g_gpuFenceSpinHook->disable();
+        (void)g_gpuFenceSpinHook->disable();
     }
 
-    if (ru::hooks::DrainActiveCalls(g_activeRhiOptCalls, 200)) {
-        g_cbPoolCtorHook->reset();
-        g_buildDrawPassesWaitHook->reset();
-        g_gpuFenceSpinHook->reset();
+    if (ru::hooks::DrainActiveCalls(g_activeRhiOptCalls, 1000)) {
+        if (*g_cbPoolCtorHook)          g_cbPoolCtorHook->reset();
+        if (*g_buildDrawPassesWaitHook) g_buildDrawPassesWaitHook->reset();
+        if (*g_gpuFenceSpinHook)        g_gpuFenceSpinHook->reset();
+    } else {
+        ru::log::Warn("Dx11RhiOpt: shutdown drain timed out; retaining disabled trampolines.");
     }
 
     if (g_dx11Dot1Restored.exchange(false, std::memory_order_acq_rel)) {
         // Revert only the createDevice kill-switch; keep the two DxConstantBufferPool::releaseMapping
-        // mutex-leak bugfixes active in case a live DX11.1 pool still unwinds on detach.
+        // mutex-leak bugfixes active in case a live DX11.1 pool still unwinds during process exit.
         (void)ru::mem::PatchBytes(kAddrDx11Dot1KillSwitch, kExpectedDx11Dot1KillSwitch, sizeof(kExpectedDx11Dot1KillSwitch));
     }
 
