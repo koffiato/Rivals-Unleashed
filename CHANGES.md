@@ -53,6 +53,7 @@ Handles safe runtime injection, executable validation, DRM unpack detection, and
 - Builds as a `dinput8.dll` proxy or `RivalsUnleashed.asi` plugin to support both standalone installs and ASI loaders
   - forwards all 6 standard `dinput8.dll` exports to System32 so stock DirectInput behavior stays intact
   - returns `S_FALSE` from `DllCanUnloadNow` when active so COM cannot unload the proxy early
+  - compiles Release binaries with `/GL`, `/LTCG`, `/Gy`, `/Gw`, and `/OPT:REF,ICF` for whole-program optimization, COMDAT folding, and dead-code stripping
 - Restricts activation to `NFS14.exe` x64 v1.4.0.0 so helper executables like `ActivationUI.exe` are left untouched
 - Guards process attach with a per-process mutex so having both `dinput8.dll` and `RivalsUnleashed.asi` present never double-hooks the game
 - Pins the module in memory on attach so external `FreeLibrary` calls cannot unmap active hooks or threads
@@ -357,7 +358,7 @@ Adds a native Frostbite-UI photo suite, instant Quick Snapshot, camera rig with 
   - adds Camera tab controls for focal length, roll, aperture (`f/1.4..f/22`), `Auto`/`Car`/`Manual` focus (`500 m` disables DoF), vignette without edge blur, crisp 35mm film grain, full-res radial chromatic aberration, and lens flare
   - extracts all 20 shipped Redview County 3D LUTs read-only from game archives (`HP2.toc`/`HP2.sb`/`cas.cat`, respecting Frosty `-dataPath`) for native `0..100%` filter blending
   - scopes sentinel LUT lock/unlock interception strictly to `ColorGradingUpdater` so generic texture lock calls incur zero hook overhead
-  - adds Color tab controls for LUT filter/strength, `1/3 EV` exposure (`-3.0..+3.0 EV`), tonemapper (`Default`/`AgX`/`GT7`), bloom, saturation, contrast, RGB tints, and hue shift
+  - adds Color tab controls for LUT filter/strength, `1/3 EV` exposure (`-3.0..+3.0 EV`), tonemapper (`Default`/`AgX`/`GT7`/`Linear`, with `Linear` forcing native `TonemapMethod_Linear` without filmic transition flashes), bloom, saturation, contrast, RGB tints, and hue shift
   - adds World & Car tab controls for camera mode, pause, slow-motion, time of day, rain, snow, independent GPU car wetness, driver visibility, lights, Cop-only sirens, live-probed active aero/airbrake states, composition guides (`Rule of Thirds`, `Golden Ratio`, `2.39:1`, `4:5`), capture scale, and reset
 - Adds pause-safe world staging, car controls, culling bypass, and LOD0 locking so shots stay consistent while paused
   - streams Time of Day bundles without black flicker, fixes `blendVE` `0/0` NaN and resident-bundle VE bugs, evaluates live sun/moon tracks while paused, and restores SP/MP time cleanly
