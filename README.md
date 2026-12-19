@@ -52,6 +52,39 @@
 
 *For an exhaustive technical list of every change and patch in the mod, see [CHANGES.md](CHANGES.md).*
 
+## Screenshots
+
+<table>
+  <tbody>
+    <tr>
+      <td align="center" width="50%">
+        <img src="assets/screenshots/photo-mode.jxl" alt="Photo Mode" width="100%">
+        <br>
+        <strong>Photo Mode</strong>
+      </td>
+      <td align="center" width="50%">
+        <img src="assets/screenshots/game-settings.jxl" alt="Game Settings" width="100%">
+        <br>
+        <strong>Game Settings</strong>
+      </td>
+    </tr>
+  </tbody>
+  <tbody>
+    <tr>
+      <td align="center" width="50%">
+        <img src="assets/screenshots/audio-settings.jxl" alt="Audio Settings" width="100%">
+        <br>
+        <strong>Audio Settings</strong>
+      </td>
+      <td align="center" width="50%">
+        <img src="assets/screenshots/pc-settings.jxl" alt="PC Settings" width="100%">
+        <br>
+        <strong>PC Settings</strong>
+      </td>
+    </tr>
+  </tbody>
+</table>
+
 ## Installation
 
 1. Build or grab **one** of the x64 release binaries:
