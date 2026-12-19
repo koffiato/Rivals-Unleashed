@@ -31,7 +31,21 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(MSVC)
-    add_compile_options(/W4 /EHsc /MP /Zc:threadSafeInit- $<$<CONFIG:Release>:/O2>)
+    add_compile_options(
+        /W4
+        /EHsc
+        /MP
+        /Zc:threadSafeInit-
+        $<$<CONFIG:Release>:/O2>
+        $<$<CONFIG:Release>:/Gy>
+        $<$<CONFIG:Release>:/Gw>
+        $<$<CONFIG:Release>:/GL>
+    )
+    add_link_options(
+        $<$<CONFIG:Release>:/LTCG>
+        $<$<CONFIG:Release>:/OPT:REF>
+        $<$<CONFIG:Release>:/OPT:ICF>
+    )
 endif()
 
 # Third-party: SafetyHook + Zydis
@@ -44,6 +58,9 @@ target_include_directories(safetyhook PUBLIC
 )
 if(MSVC)
     target_compile_options(safetyhook PRIVATE /w /Zc:threadSafeInit-)
+    set_target_properties(safetyhook PROPERTIES
+        STATIC_LIBRARY_OPTIONS "$<$<CONFIG:Release>:/LTCG>"
+    )
 endif()
 
 # Common library
@@ -139,6 +156,11 @@ target_link_libraries(ru_common PUBLIC
     dxguid
     safetyhook
 )
+if(MSVC)
+    set_target_properties(ru_common PROPERTIES
+        STATIC_LIBRARY_OPTIONS "$<$<CONFIG:Release>:/LTCG>"
+    )
+endif()
 
 # Target 1: dinput8.dll proxy
 add_library(rivals_dinput8 SHARED
