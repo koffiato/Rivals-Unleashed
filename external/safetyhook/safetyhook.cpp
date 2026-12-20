@@ -1043,9 +1043,13 @@ void execute_while_frozen(
         HANDLE handle{};
     };
 
-    std::vector<FrozenThread> frozen_threads{};
+    constexpr size_t kMaxFrozenThreads = 1024;
+    FrozenThread frozen_threads[kMaxFrozenThreads]{};
+    size_t frozen_count = 0;
 
     // Freeze all threads, tracking each suspended thread handle so suspend/resume counts stay balanced.
+    // Never allocate on the process heap while any thread is suspended: a suspended thread may hold
+    // the ntdll ProcessHeap critical section, which would immediately deadlock on heap allocation.
     int num_threads_frozen;
 
     do {
@@ -1077,8 +1081,8 @@ void execute_while_frozen(
             }
 
             bool already_frozen = false;
-            for (const auto& ft : frozen_threads) {
-                if (ft.id == thread_id) {
+            for (size_t i = 0; i < frozen_count; ++i) {
+                if (frozen_threads[i].id == thread_id) {
                     already_frozen = true;
                     break;
                 }
@@ -1087,13 +1091,19 @@ void execute_while_frozen(
                 continue;
             }
 
+            if (frozen_count >= kMaxFrozenThreads) {
+                CloseHandle(thread);
+                thread = nullptr;
+                break;
+            }
+
             const auto suspend_count = SuspendThread(thread);
 
             if (suspend_count == static_cast<DWORD>(-1)) {
                 continue;
             }
 
-            frozen_threads.push_back(FrozenThread{thread_id, thread});
+            frozen_threads[frozen_count++] = FrozenThread{thread_id, thread};
             keep_thread_handle = true;
             ++num_threads_frozen;
 
@@ -1121,7 +1131,7 @@ void execute_while_frozen(
                 }
             }
         }
-    } while (num_threads_frozen != 0);
+    } while (num_threads_frozen != 0 && frozen_count < kMaxFrozenThreads);
 
     // Run the function.
     if (run_fn) {
@@ -1129,9 +1139,9 @@ void execute_while_frozen(
     }
 
     // Resume only the exact threads we suspended.
-    for (const auto& ft : frozen_threads) {
-        ResumeThread(ft.handle);
-        CloseHandle(ft.handle);
+    for (size_t i = 0; i < frozen_count; ++i) {
+        ResumeThread(frozen_threads[i].handle);
+        CloseHandle(frozen_threads[i].handle);
     }
 }
 
