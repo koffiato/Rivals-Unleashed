@@ -273,7 +273,54 @@ ru::NoDestruct<SafetyHookMid>    g_staticModelOnPropLoopHook{};
 ru::NoDestruct<SafetyHookMid>    g_lightUnspawnGuardHook{};
 ru::NoDestruct<SafetyHookMid>    g_lensFlareUnspawnGuardHook{};
 ru::NoDestruct<SafetyHookMid>    g_staticModelGroupMeshGuardHook{};
+ru::NoDestruct<SafetyHookMid>    g_shaderParamsSlotGuardHook{};
+ru::NoDestruct<SafetyHookMid>    g_effectPoolSlotGuardHook{};
+ru::NoDestruct<SafetyHookInline> g_dynModelOnTransformHook{};
+ru::NoDestruct<SafetyHookMid>    g_staticModelScaleFlagHook{};
 std::atomic<uint32_t>            g_activeVfxMiscCalls{0u};
+std::atomic<bool>                g_meshModelSetTransformVerified{false};
+
+// WLD-07: ClientDynamicModelEntity::onTransformChanged omits MeshModel::setTransform,
+// and ClientStaticModelEntity::ctor omits abs() when checking scale != 1.0f.
+constexpr uintptr_t kAddrMeshModelSetTransformBegin = 0x1402A98C0ULL;
+constexpr uintptr_t kAddrMeshModelSetTransformEnd   = 0x1402A98F2ULL;
+constexpr uint8_t   kSigMeshModelSetTransform[12]   = {
+    0x48, 0x83, 0xEC, 0x38, 0x4C, 0x8B, 0xC2, 0x0F, 0xB7, 0x51, 0x30, 0xB8,
+};
+using MeshModelSetTransformFn = void(__fastcall*)(void* meshModel, const void* linearTransform, float scale);
+
+constexpr uintptr_t kAddrDynModelOnTransformBegin   = 0x140274730ULL;
+constexpr uintptr_t kAddrDynModelOnTransformEnd     = 0x140274807ULL;
+constexpr uint8_t   kSigDynModelOnTransform[16]     = {
+    0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x5B, 0x08, 0x49,
+    0x89, 0x73, 0x10, 0x57, 0x48, 0x81, 0xEC, 0xA0,
+};
+
+constexpr uintptr_t kAddrStaticModelCtorBegin       = 0x140266D50ULL;
+constexpr uintptr_t kAddrStaticModelCtorEnd         = 0x1402670BDULL;
+constexpr uintptr_t kAddrStaticModelScaleSite       = 0x140266DAEULL;
+constexpr uint8_t   kSigStaticModelScale[12]        = {
+    0x0F, 0x2F, 0x05, 0xCF, 0x6E, 0x16, 0x01, 0x76, 0x07, 0x81, 0x4B, 0x18,
+};
+
+// WLD-06: ShaderParamsComponentCreator::create 16-slot overflow & NULL guard,
+// and EffectManager::getOrCreatePoolSlot empty-pool NULL guard.
+constexpr uintptr_t kAddrShaderParamsBegin        = 0x14031E1F0ULL;
+constexpr uintptr_t kAddrShaderParamsEnd          = 0x14031E36FULL;
+constexpr uintptr_t kAddrShaderParamsSite         = 0x14031E311ULL;
+constexpr uintptr_t kAddrShaderParamsSkip         = 0x14031E32BULL;
+constexpr uint8_t   kSigShaderParams[14]          = {
+    0x8B, 0x87, 0x00, 0x02, 0x00, 0x00,
+    0x4C, 0x89, 0xBC, 0xC7, 0x60, 0x01, 0x00, 0x00,
+};
+
+constexpr uintptr_t kAddrEffectPoolBegin          = 0x140320380ULL;
+constexpr uintptr_t kAddrEffectPoolEnd            = 0x140320B65ULL;
+constexpr uintptr_t kAddrEffectPoolSite           = 0x140320A8FULL;
+constexpr uintptr_t kAddrEffectPoolSkip           = 0x140320B39ULL;
+constexpr uint8_t   kSigEffectPool[8]             = {
+    0x48, 0x8B, 0x37, 0x48, 0x85, 0xF6, 0x74, 0x26,
+};
 
 // Guard unchecked NULL / expired weak-pointer dereferences during light/flare unspawn and StaticModelGroup teardown.
 constexpr uintptr_t kAddrLightUnspawnBegin        = 0x140336000ULL;
@@ -367,6 +414,7 @@ void __fastcall Hooked_DecalFlushDeferredDestroys(uintptr_t self) {
 
     reinterpret_cast<UnlockFn>(kAddrDecalUnlockExcl)(lockGuard);
 }
+
 void OnLightUnspawnDerefGuardMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVfxMiscCalls);
     if (ctx.rcx == 0u || !seh::IsPlausibleUserPtr(ctx.rcx)) {
@@ -389,6 +437,68 @@ void OnSmGroupMeshDerefGuardMid(SafetyHookContext& ctx) {
         !seh::SafeReadPtr(data + 0x48ULL, mesh) || mesh == 0u) {
         ctx.rip = kAddrSmGroupMeshSkip;
     }
+}
+
+void OnShaderParamsSlotGuardMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVfxMiscCalls);
+    uint32_t count = 0u;
+    if (!seh::IsPlausibleUserPtr(ctx.rdi) ||
+        !seh::SafeReadU32(ctx.rdi + 0x200ULL, count) ||
+        count >= 16u) {
+        ctx.rip = kAddrShaderParamsSkip;
+    }
+}
+
+void OnEffectPoolSlotGuardMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVfxMiscCalls);
+    if (ctx.rdi == 0u || !seh::IsPlausibleUserPtr(ctx.rdi)) {
+        ctx.rip = kAddrEffectPoolSkip;
+    }
+}
+
+uintptr_t ReadEntityCurrentWorldTransformPtr(uintptr_t entityAddr) noexcept {
+    // Match ClientStaticModelEntity::onTransformChanged (0x140274847..0x14027486F) and
+    // ClientDynamicModelEntity::getTransform (0x14044DB10..0x14044DB2D):
+    // world LinearTransform lives in m_transformSpace ([entity+0x38]) at
+    // ((idxA * 4 + 1 + idx9) << 4), whereas rdx passed to onTransformChanged is oldTransform.
+    uintptr_t transformSpace = 0u;
+    uint8_t   idx9           = 0u;
+    uint8_t   idxA           = 0u;
+    if (!seh::SafeReadPtr(entityAddr + 0x38ULL, transformSpace) ||
+        !seh::IsPlausibleUserPtr(transformSpace) ||
+        !seh::SafeReadU8(transformSpace + 0x09ULL, idx9) ||
+        !seh::SafeReadU8(transformSpace + 0x0AULL, idxA)) {
+        return 0u;
+    }
+    const uintptr_t offset =
+        (static_cast<uintptr_t>(idxA) * 4ULL + 1ULL + static_cast<uintptr_t>(idx9)) << 4;
+    const uintptr_t worldXformPtr = transformSpace + offset;
+    return seh::IsPlausibleUserPtr(worldXformPtr) ? worldXformPtr : 0u;
+}
+
+void __fastcall Hooked_DynModelOnTransformChanged(void* self, const void* oldTransform, uint8_t flag) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVfxMiscCalls);
+    if (*g_dynModelOnTransformHook) {
+        g_dynModelOnTransformHook->call<void>(self, oldTransform, flag);
+    }
+    const uintptr_t selfAddr = reinterpret_cast<uintptr_t>(self);
+    if (!g_meshModelSetTransformVerified.load(std::memory_order_acquire) ||
+        !seh::IsPlausibleUserPtr(selfAddr)) {
+        return;
+    }
+    uintptr_t meshModel = 0u;
+    const uintptr_t curWorldXform = ReadEntityCurrentWorldTransformPtr(selfAddr);
+    if (curWorldXform != 0u &&
+        seh::SafeReadPtr(selfAddr + 0xA0ULL, meshModel) &&
+        seh::IsPlausibleUserPtr(meshModel)) {
+        reinterpret_cast<MeshModelSetTransformFn>(kAddrMeshModelSetTransformBegin)(
+            reinterpret_cast<void*>(meshModel), reinterpret_cast<const void*>(curWorldXform), 1.0f);
+    }
+}
+
+void OnStaticModelScaleFlagMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVfxMiscCalls);
+    ctx.xmm0.f32[0] = std::fabs(ctx.xmm0.f32[0]);
 }
 
 // Main-thread-only shared pacing state across DeferredMemberCreator & DeferredMemberDestroyer.
@@ -1155,6 +1265,52 @@ void InstallRendererParticleFixes() {
     log::Info("RendererParticleFix: unspawn NULL guards installed (light=%d, flare=%d, smGroup=%d).",
               okLight ? 1 : 0, okFlare ? 1 : 0, okSmGrp ? 1 : 0);
 
+    // WLD-06: guard ShaderParamsComponentCreator::create 16-slot overflow and EffectManager empty pool.
+    const bool okShaderParams = installWld02(
+        g_shaderParamsSlotGuardHook, kAddrShaderParamsSite, kAddrShaderParamsBegin, kAddrShaderParamsEnd,
+        kSigShaderParams, sizeof(kSigShaderParams), &OnShaderParamsSlotGuardMid, "ShaderParamsComponentCreator::create(SlotGuard)");
+    const bool okEffectPool = installWld02(
+        g_effectPoolSlotGuardHook, kAddrEffectPoolSite, kAddrEffectPoolBegin, kAddrEffectPoolEnd,
+        kSigEffectPool, sizeof(kSigEffectPool), &OnEffectPoolSlotGuardMid, "EffectManager::getOrCreatePoolSlot(EmptyGuard)");
+    log::Info("RendererParticleFix (WLD-06): installed (shaderParams=%d, effectPool=%d).",
+              okShaderParams ? 1 : 0, okEffectPool ? 1 : 0);
+
+    // WLD-07: sync MeshModel transform on ClientDynamicModelEntity::onTransformChanged and
+    // apply fabs() on ClientStaticModelEntity::ctor scale-deviation flag check.
+    const bool setXformOk = hooks::VerifyFunctionPdataAndPrologue(
+        kAddrMeshModelSetTransformBegin, kAddrMeshModelSetTransformEnd,
+        kSigMeshModelSetTransform, sizeof(kSigMeshModelSetTransform),
+        "MeshModel::setTransform");
+    g_meshModelSetTransformVerified.store(setXformOk, std::memory_order_release);
+
+    bool dynModelOk = false;
+    if (setXformOk &&
+        hooks::VerifyFunctionPdataAndPrologue(
+            kAddrDynModelOnTransformBegin, kAddrDynModelOnTransformEnd,
+            kSigDynModelOnTransform, sizeof(kSigDynModelOnTransform),
+            "ClientDynamicModelEntity::onTransformChanged")) {
+        hooks::HookTransaction dynTx;
+        dynTx.SetDrainCounter(&g_activeVfxMiscCalls, 200);
+        if (dynTx.AddInlineVerified(
+                g_dynModelOnTransformHook,
+                kAddrDynModelOnTransformBegin,
+                kAddrDynModelOnTransformEnd,
+                kSigDynModelOnTransform,
+                sizeof(kSigDynModelOnTransform),
+                reinterpret_cast<void*>(&Hooked_DynModelOnTransformChanged),
+                "ClientDynamicModelEntity::onTransformChanged(SyncMesh)",
+                true)) {
+            dynTx.Commit();
+            dynModelOk = true;
+        }
+    }
+
+    const bool staticScaleOk = installWld02(
+        g_staticModelScaleFlagHook, kAddrStaticModelScaleSite, kAddrStaticModelCtorBegin, kAddrStaticModelCtorEnd,
+        kSigStaticModelScale, sizeof(kSigStaticModelScale), &OnStaticModelScaleFlagMid, "ClientStaticModelEntity::ctor(AbsScale)");
+    log::Info("RendererParticleFix (WLD-07): installed (dynModelSync=%d, staticScaleAbs=%d).",
+              dynModelOk ? 1 : 0, staticScaleOk ? 1 : 0);
+
     // STUT-17: replace O(N^2) DecalManager::flushDeferredDestroys erase loop with O(N + D log D) compaction.
     bool decalFlushOk = false;
     if (hooks::VerifyFunctionPdataAndPrologue(
@@ -1189,6 +1345,10 @@ void ShutdownRendererParticleFixes() {
             "LightEffectEntity::update(restoreLoopWrap)");
     }
     if (*g_decalFlushHook)                (void)g_decalFlushHook->disable();
+    if (*g_staticModelScaleFlagHook)      (void)g_staticModelScaleFlagHook->disable();
+    if (*g_dynModelOnTransformHook)       (void)g_dynModelOnTransformHook->disable();
+    if (*g_effectPoolSlotGuardHook)       (void)g_effectPoolSlotGuardHook->disable();
+    if (*g_shaderParamsSlotGuardHook)     (void)g_shaderParamsSlotGuardHook->disable();
     if (*g_staticModelGroupMeshGuardHook) (void)g_staticModelGroupMeshGuardHook->disable();
     if (*g_lensFlareUnspawnGuardHook)     (void)g_lensFlareUnspawnGuardHook->disable();
     if (*g_lightUnspawnGuardHook)         (void)g_lightUnspawnGuardHook->disable();
@@ -1217,6 +1377,11 @@ void ShutdownRendererParticleFixes() {
 
     if (vfxMiscDrained) {
         if (*g_decalFlushHook)                g_decalFlushHook->reset();
+        if (*g_staticModelScaleFlagHook)      g_staticModelScaleFlagHook->reset();
+        if (*g_dynModelOnTransformHook)       g_dynModelOnTransformHook->reset();
+        if (*g_effectPoolSlotGuardHook)       g_effectPoolSlotGuardHook->reset();
+        g_meshModelSetTransformVerified.store(false, std::memory_order_release);
+        if (*g_shaderParamsSlotGuardHook)     g_shaderParamsSlotGuardHook->reset();
         if (*g_staticModelGroupMeshGuardHook) g_staticModelGroupMeshGuardHook->reset();
         if (*g_lensFlareUnspawnGuardHook)     g_lensFlareUnspawnGuardHook->reset();
         if (*g_lightUnspawnGuardHook)         g_lightUnspawnGuardHook->reset();
