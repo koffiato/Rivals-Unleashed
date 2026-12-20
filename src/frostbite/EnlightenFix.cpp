@@ -12,6 +12,7 @@
 #include "photomode/PhotoMode.h"
 
 #include <d3d11.h>
+#include <intrin.h>
 #include <windows.h>
 
 #pragma warning(push, 0)
@@ -118,6 +119,16 @@ constexpr uint32_t  kMaxDefersPerRadiosityJob = 3u;
 
 using FnJobManagerWaitForJob = void(__fastcall*)(void* jobHandle);
 
+// DetectCpuSimdFlags (.pdata 0x140D2DF80..0x140D2E073): runs 3 uncached cpuid instructions
+// per SolveIrradianceDirectionalCompressed call and omits _xgetbv(0) OSXSAVE/AVX validation.
+constexpr uintptr_t kAddrDetectCpuSimdStart    = 0x140D2DF80ULL;
+constexpr uintptr_t kAddrDetectCpuSimdEnd      = 0x140D2E073ULL;
+
+constexpr uint8_t kSigDetectCpuSimdProlog[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B,
+    0x05, 0xF3, 0xB1, 0xCE, 0x00, 0x48, 0x33, 0xC4,
+};
+
 constexpr uintptr_t kGlobalDx11RenderDevice   = 0x141D37498ULL;
 constexpr uintptr_t kOffDx11DeviceImmCtx      = 0x00F8ULL; // ID3D11DeviceContext* (verified @ 0x1405EA232)
 constexpr uintptr_t kOffDx11CtxD3dContext     = 0x0018ULL; // ID3D11DeviceContext* (verified @ 0x1405F64B9)
@@ -160,6 +171,8 @@ ru::NoDestruct<SafetyHookInline> g_visDtorHook{};
 ru::NoDestruct<SafetyHookMid>    g_radiosityWaitMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_enlightenRemoveDbMidHook{};
 ru::NoDestruct<SafetyHookInline> g_enlightenDtorHook{};
+ru::NoDestruct<SafetyHookInline> g_detectCpuSimdHook{};
+std::atomic<uint32_t>            g_cachedCpuSimdFlags{0xFFFFFFFFu};
 std::atomic<uint32_t>            g_activeEnlightenCalls{0u};
 std::atomic<uint32_t>            g_initializedTexCount{0u};
 std::atomic<bool>                g_warnedOversized{false};
@@ -722,6 +735,54 @@ void __fastcall Hooked_EnlightenRuntimeDtor(void* runtimePtr) {
 
 } // namespace
 
+uint32_t ComputeCpuSimdFlagsOnce() noexcept {
+    int info[4]{};
+    __cpuidex(info, 1, 0);
+    const uint32_t ecx = static_cast<uint32_t>(info[2]);
+    const uint32_t edx = static_cast<uint32_t>(info[3]);
+    uint32_t flags = 0u;
+    if ((edx & (1u << 23)) != 0u) flags |= (1u << 0); // MMX
+    if ((edx & (1u << 25)) != 0u) flags |= (1u << 1); // SSE
+    if ((edx & (1u << 26)) != 0u) flags |= (1u << 2); // SSE2
+    if ((ecx & (1u <<  0)) != 0u) flags |= (1u << 3); // SSE3
+    if ((ecx & (1u <<  9)) != 0u) flags |= (1u << 4); // SSSE3
+    if ((ecx & (1u << 19)) != 0u) flags |= (1u << 5); // SSE4.1
+    if ((ecx & (1u << 20)) != 0u) flags |= (1u << 6); // SSE4.2
+
+    const bool osXsave = (ecx & (1u << 27)) != 0u;
+    bool osAvxEnabled = false;
+    if (osXsave) {
+        const unsigned long long xcr0 = _xgetbv(0);
+        osAvxEnabled = (xcr0 & 0x6ULL) == 0x6ULL;
+    }
+    if (osAvxEnabled) {
+        if ((ecx & (1u << 28)) != 0u) flags |= (1u << 8);  // AVX
+        if ((ecx & (1u << 29)) != 0u) flags |= (1u << 9);  // F16C
+        if ((ecx & (1u << 12)) != 0u) flags |= (1u << 10); // FMA3
+    }
+
+    __cpuidex(info, static_cast<int>(0x80000000u), 0);
+    if (static_cast<uint32_t>(info[0]) >= 0x80000001u) {
+        __cpuidex(info, static_cast<int>(0x80000001u), 0);
+        const uint32_t extEcx = static_cast<uint32_t>(info[2]);
+        if (osAvxEnabled && (extEcx & (1u << 16)) != 0u) {
+            flags |= (1u << 7); // FMA4
+        }
+    }
+    return flags;
+}
+
+uint32_t __fastcall Hooked_DetectCpuSimdFlags() {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEnlightenCalls);
+    // BW-16: cache CPUID result once and validate OS AVX support via _xgetbv(0).
+    uint32_t cached = g_cachedCpuSimdFlags.load(std::memory_order_acquire);
+    if (cached == 0xFFFFFFFFu) {
+        cached = ComputeCpuSimdFlagsOnce();
+        g_cachedCpuSimdFlags.store(cached, std::memory_order_release);
+    }
+    return cached;
+}
+
 void InstallEnlightenHooks() {
     if (!mem::IsMainExecutableRivalsX64()) {
         return;
@@ -935,9 +996,37 @@ void InstallEnlightenHooks() {
             log::Warn("EnlightenFix: non-blocking EnlightenRuntime::update verification failed; rolled back.");
         }
     }
+
+    // Cache CPUID SIMD detection once with _xgetbv(0) OS AVX validation.
+    bool cpuidOk = false;
+    if (ru::hooks::VerifyFunctionPdataAndPrologue(
+            kAddrDetectCpuSimdStart,
+            kAddrDetectCpuSimdEnd,
+            kSigDetectCpuSimdProlog,
+            sizeof(kSigDetectCpuSimdProlog),
+            "Enlighten::DetectCpuSimdFlags")) {
+        ru::hooks::HookTransaction cpuidTx;
+        cpuidTx.SetDrainCounter(&g_activeEnlightenCalls, 200);
+        if (cpuidTx.AddInlineVerified(
+                g_detectCpuSimdHook,
+                kAddrDetectCpuSimdStart,
+                kAddrDetectCpuSimdEnd,
+                kSigDetectCpuSimdProlog,
+                sizeof(kSigDetectCpuSimdProlog),
+                reinterpret_cast<void*>(&Hooked_DetectCpuSimdFlags),
+                "Enlighten::DetectCpuSimdFlags(Cached)",
+                true)) {
+            cpuidTx.Commit();
+            cpuidOk = true;
+        }
+    }
+    log::Info("EnlightenFix: DetectCpuSimdFlags cache installed=%d.", cpuidOk ? 1 : 0);
 }
 
 void ShutdownEnlightenHooks() {
+    if (*g_detectCpuSimdHook) {
+        g_detectCpuSimdHook->disable();
+    }
     if (*g_radiosityWaitMidHook) {
         g_radiosityWaitMidHook->disable();
     }
@@ -966,6 +1055,7 @@ void ShutdownEnlightenHooks() {
         g_createEnvTexHook->disable();
     }
     if (ru::hooks::DrainActiveCalls(g_activeEnlightenCalls, 200)) {
+        g_detectCpuSimdHook->reset();
         g_radiosityWaitMidHook->reset();
         g_enlightenRemoveDbMidHook->reset();
         g_enlightenDtorHook->reset();
