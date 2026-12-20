@@ -110,6 +110,76 @@ constexpr uint8_t kSigUiRenderAdvanceCall[9] = {
     0xFF, 0x92, 0x28, 0x01, 0x00, 0x00, 0x48, 0x8B, 0x0F,
 };
 
+// ============================================================================
+// 4. RaceUI::drawFillBox (0x140867C60..0x140867DF1) & ThreatLocatorWidget::render (UI-02)
+//    - Vertical hairline branch packs [y0, y0] via `unpcklps xmm2, xmm2` instead of [y0, y1]
+//      using xmm9, yielding a zero-height quad. Fix lane 3 of xmm3 at 0x140867D0D.
+//    - ThreatLocatorWidget::render_chunk2 overwrites scaled layout rect.y1 ([rsp+0x6C]) with
+//      y0 + raw rear-view mirror RT pixel height (96px) at 0x1407AF6A3.
+// ============================================================================
+
+constexpr uintptr_t kAddrDrawFillBoxBegin       = 0x140867C60ULL;
+constexpr uintptr_t kAddrDrawFillBoxEnd         = 0x140867DF1ULL;
+constexpr uintptr_t kAddrDrawFillBoxVertSite    = 0x140867D0DULL;
+constexpr uint8_t   kSigDrawFillBoxVert[7]      = {
+    0x0F, 0x29, 0x5D, 0xD7, 0xFF, 0x50, 0x30, // movaps [rbp-0x29], xmm3; call qword ptr [rax+0x30]
+};
+
+constexpr uintptr_t kAddrThreatLocChunkBegin    = 0x1407AF618ULL;
+constexpr uintptr_t kAddrThreatLocChunkEnd      = 0x1407AF891ULL;
+constexpr uintptr_t kAddrThreatLocY1Store       = 0x1407AF6A3ULL;
+constexpr uint8_t   kOrigThreatLocY1Store[6]    = { 0xF3, 0x0F, 0x11, 0x44, 0x24, 0x6C }; // movss [rsp+0x6C], xmm0
+constexpr uint8_t   kPatchThreatLocY1Nop[6]     = { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 };
+
+// ============================================================================
+// 5. BitmapSequence OOB crash & TruncatableTextField infinite loop (UI-01)
+//    - ClientRaceUIElementBitmapSequenceEntity::render (0x1409119C0..0x140911AA8) reads
+//      arr = [rsi+0x100], count = [arr-4], decrements count unconditionally (underflowing
+//      to -1 when empty or NULL). Guard at 0x140911A10 and jump to stack-cookie epilogue 0x140911A86.
+//    - ClientRaceUIElementTruncatableTextFieldEntity::syncTruncatedText (0x140915BC0..0x140915EF3)
+//      loops stripping chars with '...' forever if box width < width('...'). Stop at 0x140915E9F
+//      (after all temp string builders are freed!) when iteration count >= 1023 or box width <= 0.
+// ============================================================================
+
+constexpr uintptr_t kAddrBitmapSeqBegin         = 0x1409119C0ULL;
+constexpr uintptr_t kAddrBitmapSeqEnd           = 0x140911AA8ULL;
+constexpr uintptr_t kAddrBitmapSeqReadSite      = 0x140911A10ULL;
+constexpr uintptr_t kAddrBitmapSeqEpilogue      = 0x140911A86ULL;
+constexpr uint8_t   kSigBitmapSeqRead[10]       = {
+    0x48, 0x8B, 0x86, 0x00, 0x01, 0x00, 0x00, // mov rax, [rsi+0x100]
+    0x8B, 0x58, 0xFC,                         // mov ebx, [rax-4]
+};
+
+constexpr uintptr_t kAddrTruncTextBegin         = 0x140915BC0ULL;
+constexpr uintptr_t kAddrTruncTextEnd           = 0x140915EF3ULL;
+constexpr uintptr_t kAddrTruncTextCmpSite       = 0x140915E9FULL;
+constexpr uintptr_t kAddrTruncTextExit          = 0x140915EAFULL;
+constexpr uint8_t   kSigTruncTextCmp[10]        = {
+    0x0F, 0x2F, 0x30,                               // comiss xmm6, [rax]
+    0x48, 0x8D, 0x1D, 0x71, 0x49, 0x14, 0x01,       // lea rbx, [rip+0x1144971]
+};
+
+// ============================================================================
+// 6. UISystem::onViewportResize & UISystem::setSafeArea SmartRef UAF (UI-04)
+//    Both functions release every SmartRef in the temporary fixed_vector<16>
+//    returned by vt[+0x1D0] (getActiveScreenLayers) before invoking vt[0x20] /
+//    vt[0x28] on element 0. Pin an owning ref to layer 0 across the call.
+// ============================================================================
+
+constexpr uintptr_t kAddrUiViewportResizeBegin  = 0x140355760ULL;
+constexpr uintptr_t kAddrUiViewportResizeEnd    = 0x14035578EULL;
+constexpr uint8_t   kSigUiViewportResize[16]    = {
+    0x40, 0x53, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55,
+    0x41, 0x57, 0x48, 0x81, 0xEC, 0xF8, 0x00, 0x00,
+};
+
+constexpr uintptr_t kAddrUiSetSafeAreaBegin     = 0x140359340ULL;
+constexpr uintptr_t kAddrUiSetSafeAreaEnd       = 0x140359435ULL;
+constexpr uint8_t   kSigUiSetSafeArea[16]       = {
+    0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x20, 0x55,
+    0x56, 0x57, 0x48, 0x81, 0xEC, 0xF0, 0x00, 0x00,
+};
+
 constexpr size_t kMaxTrackedMovies          = 32u;
 constexpr float  kPaceActivateDtMaxSec      = 1.0f / 65.0f;
 constexpr float  kTargetDrivingAdvanceSec   = 1.0f / 60.0f;
@@ -129,9 +199,15 @@ ru::NoDestruct<SafetyHookMid> g_beginGradAllocHook{};
 ru::NoDestruct<SafetyHookMid> g_beginGradLoopHook{};
 ru::NoDestruct<SafetyHookMid> g_declDictHook{};
 ru::NoDestruct<SafetyHookMid> g_uiRenderAdvanceHook{};
+ru::NoDestruct<SafetyHookMid> g_drawFillBoxVertHook{};
+ru::NoDestruct<SafetyHookMid>    g_bitmapSeqGuardHook{};
+ru::NoDestruct<SafetyHookMid>    g_truncTextLoopGuardHook{};
+ru::NoDestruct<SafetyHookInline> g_uiViewportResizeHook{};
+ru::NoDestruct<SafetyHookInline> g_uiSetSafeAreaHook{};
 
 std::atomic<uint32_t> g_activeScaleformCalls{0u};
 std::atomic<bool>     g_gasHelpersVerified{false};
+std::atomic<bool>     g_threatLocPatchApplied{false};
 
 // Render-thread-only tracking state (UISystemRender::renderScreens runs inside Dx11RenderDevice::m_ownershipMutex).
 std::array<MovieAdvanceSlot, kMaxTrackedMovies> g_movieAdvanceSlots{};
@@ -387,6 +463,126 @@ void OnUiRenderAdvanceMid(SafetyHookContext& ctx) {
     slot->accumDt   = 0.0f;
 }
 
+void OnDrawFillBoxVertMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeScaleformCalls);
+    // UI-02: xmm3 is [x0-3, y0, x1+4, y0] because 0x140867CF9 packed [y0, y0] instead of [y0, y1].
+    ctx.xmm3.f32[3] = ctx.xmm9.f32[0];
+}
+
+void OnBitmapSeqReadGuardMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeScaleformCalls);
+    // UI-01: guard NULL array or count == 0 underflow before indexing bitmap sequence.
+    uintptr_t arr = 0u;
+    uint32_t count = 0u;
+    if (!ru::seh::SafeReadPtr(ctx.rsi + 0x100ULL, arr) ||
+        arr == 0u ||
+        !ru::seh::SafeReadU32(arr - 4ULL, count) ||
+        count == 0u) {
+        ctx.rip = kAddrBitmapSeqEpilogue;
+    }
+}
+
+void OnTruncTextLoopGuardMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeScaleformCalls);
+    // UI-01: break truncation loop safely after temp strings are destroyed when box cannot fit '...'.
+    const uint32_t stripped = static_cast<uint32_t>(ctx.r14);
+    const float maxWidth = ctx.xmm6.f32[0];
+    if (stripped >= 1023u || !std::isfinite(maxWidth) || maxWidth <= 0.0f) {
+        ctx.rip = kAddrTruncTextExit;
+    }
+}
+
+struct ScopedPinnedUiScreen0 {
+    uintptr_t pinned = 0u;
+
+    explicit ScopedPinnedUiScreen0(void* uiSystem) noexcept {
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(uiSystem))) {
+            return;
+        }
+        alignas(16) uint8_t vecBuf[0xA0]{};
+        using GetLayersFn = void*(__fastcall*)(void*, void*);
+        using ReleaseFn   = void(__fastcall*)(uintptr_t);
+        __try {
+            const uintptr_t vft = *reinterpret_cast<const uintptr_t*>(uiSystem);
+            if (!ru::seh::IsPlausibleUserPtr(vft)) {
+                return;
+            }
+            const auto getLayers = *reinterpret_cast<const GetLayersFn*>(vft + 0x1D0ULL);
+            if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(getLayers))) {
+                return;
+            }
+            getLayers(uiSystem, vecBuf);
+            auto** begin = *reinterpret_cast<uintptr_t***>(vecBuf + 0x00ULL);
+            auto** end   = *reinterpret_cast<uintptr_t***>(vecBuf + 0x08ULL);
+            const uintptr_t inlineBase = reinterpret_cast<uintptr_t>(vecBuf + 0x20ULL);
+            if (reinterpret_cast<uintptr_t>(begin) != inlineBase || end <= begin) {
+                // Only handle inline <=16 layer vector to avoid leaking heap overflow storage.
+                if (begin != nullptr && end > begin) {
+                    const size_t count = static_cast<size_t>(end - begin);
+                    if (count <= 64u) {
+                        for (size_t i = 0u; i < count; ++i) {
+                            const uintptr_t elem = reinterpret_cast<uintptr_t>(begin[i]);
+                            if (ru::seh::IsPlausibleUserPtr(elem)) {
+                                const uintptr_t evft = *reinterpret_cast<const uintptr_t*>(elem);
+                                if (ru::seh::IsPlausibleUserPtr(evft)) {
+                                    (*reinterpret_cast<const ReleaseFn*>(evft + 0x08ULL))(elem);
+                                }
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            const size_t count = static_cast<size_t>(end - begin);
+            if (count > 16u) {
+                return;
+            }
+            pinned = reinterpret_cast<uintptr_t>(begin[0]);
+            for (size_t i = 1u; i < count; ++i) {
+                const uintptr_t elem = reinterpret_cast<uintptr_t>(begin[i]);
+                if (ru::seh::IsPlausibleUserPtr(elem)) {
+                    const uintptr_t evft = *reinterpret_cast<const uintptr_t*>(elem);
+                    if (ru::seh::IsPlausibleUserPtr(evft)) {
+                        (*reinterpret_cast<const ReleaseFn*>(evft + 0x08ULL))(elem);
+                    }
+                }
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            pinned = 0u;
+        }
+    }
+
+    ~ScopedPinnedUiScreen0() noexcept {
+        if (pinned == 0u) {
+            return;
+        }
+        using ReleaseFn = void(__fastcall*)(uintptr_t);
+        __try {
+            const uintptr_t evft = *reinterpret_cast<const uintptr_t*>(pinned);
+            if (ru::seh::IsPlausibleUserPtr(evft)) {
+                (*reinterpret_cast<const ReleaseFn*>(evft + 0x08ULL))(pinned);
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+};
+
+void __fastcall Hooked_UISystemOnViewportResize(void* self, int32_t x, int32_t y, int32_t w, int32_t h) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeScaleformCalls);
+    ScopedPinnedUiScreen0 pin(self);
+    if (*g_uiViewportResizeHook) {
+        g_uiViewportResizeHook->call<void>(self, x, y, w, h);
+    }
+}
+
+void __fastcall Hooked_UISystemSetSafeArea(void* self, float sx, float sy) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeScaleformCalls);
+    ScopedPinnedUiScreen0 pin(self);
+    if (*g_uiSetSafeAreaHook) {
+        g_uiSetSafeAreaHook->call<void>(self, sx, sy);
+    }
+}
+
 } // namespace
 
 void InstallScaleformFixes() {
@@ -448,15 +644,138 @@ void InstallScaleformFixes() {
             log::Info("ScaleformFix: installed context-aware 60 Hz driving HUD GFxMovieRoot::Advance pacing (menus stay native FPS).");
         }
     }
+
+    // 4. RaceUI::drawFillBox vertical hairline & ThreatLocatorWidget mirror height (UI-02)
+    bool fillBoxOk = false;
+    if (hooks::VerifyFunctionPdataContaining(
+            kAddrDrawFillBoxVertSite, kAddrDrawFillBoxBegin, kAddrDrawFillBoxEnd, "RaceUI::drawFillBox", true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
+        if (tx.AddMidVerified(
+                g_drawFillBoxVertHook,
+                kAddrDrawFillBoxVertSite,
+                kSigDrawFillBoxVert,
+                sizeof(kSigDrawFillBoxVert),
+                &OnDrawFillBoxVertMid,
+                "RaceUI::drawFillBox(VertHairline)")) {
+            tx.Commit();
+            fillBoxOk = true;
+        }
+    }
+
+    bool threatLocOk = false;
+    if (hooks::VerifyFunctionPdataContaining(
+            kAddrThreatLocY1Store, kAddrThreatLocChunkBegin, kAddrThreatLocChunkEnd, "ClientUIThreatLocatorWidget::render_chunk2", true)) {
+        if (mem::PatchBytesVerified(
+                kAddrThreatLocY1Store, kOrigThreatLocY1Store, kPatchThreatLocY1Nop, sizeof(kOrigThreatLocY1Store),
+                "ThreatLocatorWidget rect.y1 nop")) {
+            g_threatLocPatchApplied.store(true, std::memory_order_release);
+            threatLocOk = true;
+        }
+    }
+    log::Info("ScaleformFix (UI-02): installed (drawFillBoxVert=%d, threatLocatorHeight=%d).", fillBoxOk ? 1 : 0, threatLocOk ? 1 : 0);
+
+    // 5. BitmapSequence OOB crash & TruncatableTextField infinite loop (UI-01)
+    bool bitmapSeqOk = false;
+    if (hooks::VerifyFunctionPdataContaining(
+            kAddrBitmapSeqReadSite, kAddrBitmapSeqBegin, kAddrBitmapSeqEnd, "ClientRaceUIElementBitmapSequenceEntity::render", true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
+        if (tx.AddMidVerified(
+                g_bitmapSeqGuardHook,
+                kAddrBitmapSeqReadSite,
+                kSigBitmapSeqRead,
+                sizeof(kSigBitmapSeqRead),
+                &OnBitmapSeqReadGuardMid,
+                "BitmapSequence::render(EmptyGuard)")) {
+            tx.Commit();
+            bitmapSeqOk = true;
+        }
+    }
+
+    bool truncTextOk = false;
+    if (hooks::VerifyFunctionPdataContaining(
+            kAddrTruncTextCmpSite, kAddrTruncTextBegin, kAddrTruncTextEnd, "ClientRaceUIElementTruncatableTextFieldEntity::syncTruncatedText", true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
+        if (tx.AddMidVerified(
+                g_truncTextLoopGuardHook,
+                kAddrTruncTextCmpSite,
+                kSigTruncTextCmp,
+                sizeof(kSigTruncTextCmp),
+                &OnTruncTextLoopGuardMid,
+                "TruncatableTextField::syncTruncatedText(LoopCap)")) {
+            tx.Commit();
+            truncTextOk = true;
+        }
+    }
+    log::Info("ScaleformFix (UI-01): installed (bitmapSeq=%d, truncText=%d).", bitmapSeqOk ? 1 : 0, truncTextOk ? 1 : 0);
+
+    // 6. UISystem::onViewportResize & setSafeArea SmartRef UAF (UI-04)
+    bool resizeOk = false;
+    if (hooks::VerifyFunctionPdataAndPrologue(
+            kAddrUiViewportResizeBegin, kAddrUiViewportResizeEnd, kSigUiViewportResize, sizeof(kSigUiViewportResize),
+            "UISystem::onViewportResize")) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
+        if (tx.AddInlineVerified(
+                g_uiViewportResizeHook,
+                kAddrUiViewportResizeBegin,
+                kAddrUiViewportResizeEnd,
+                kSigUiViewportResize,
+                sizeof(kSigUiViewportResize),
+                reinterpret_cast<void*>(&Hooked_UISystemOnViewportResize),
+                "UISystem::onViewportResize(PinLayer0)",
+                true)) {
+            tx.Commit();
+            resizeOk = true;
+        }
+    }
+
+    bool safeAreaOk = false;
+    if (hooks::VerifyFunctionPdataAndPrologue(
+            kAddrUiSetSafeAreaBegin, kAddrUiSetSafeAreaEnd, kSigUiSetSafeArea, sizeof(kSigUiSetSafeArea),
+            "UISystem::setSafeArea")) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
+        if (tx.AddInlineVerified(
+                g_uiSetSafeAreaHook,
+                kAddrUiSetSafeAreaBegin,
+                kAddrUiSetSafeAreaEnd,
+                kSigUiSetSafeArea,
+                sizeof(kSigUiSetSafeArea),
+                reinterpret_cast<void*>(&Hooked_UISystemSetSafeArea),
+                "UISystem::setSafeArea(PinLayer0)",
+                true)) {
+            tx.Commit();
+            safeAreaOk = true;
+        }
+    }
+    log::Info("ScaleformFix (UI-04): installed (onViewportResize=%d, setSafeArea=%d).", resizeOk ? 1 : 0, safeAreaOk ? 1 : 0);
 }
 
 void ShutdownScaleformFixes() {
-    if (*g_uiRenderAdvanceHook) (void)g_uiRenderAdvanceHook->disable();
-    if (*g_declDictHook)        (void)g_declDictHook->disable();
-    if (*g_beginGradLoopHook)   (void)g_beginGradLoopHook->disable();
-    if (*g_beginGradAllocHook)  (void)g_beginGradAllocHook->disable();
+    if (g_threatLocPatchApplied.exchange(false, std::memory_order_acq_rel)) {
+        (void)mem::PatchBytesVerified(
+            kAddrThreatLocY1Store, kPatchThreatLocY1Nop, kOrigThreatLocY1Store, sizeof(kOrigThreatLocY1Store),
+            "ThreatLocatorWidget rect.y1 restore");
+    }
+    if (*g_uiSetSafeAreaHook)      (void)g_uiSetSafeAreaHook->disable();
+    if (*g_uiViewportResizeHook)   (void)g_uiViewportResizeHook->disable();
+    if (*g_truncTextLoopGuardHook) (void)g_truncTextLoopGuardHook->disable();
+    if (*g_bitmapSeqGuardHook)     (void)g_bitmapSeqGuardHook->disable();
+    if (*g_drawFillBoxVertHook)    (void)g_drawFillBoxVertHook->disable();
+    if (*g_uiRenderAdvanceHook)    (void)g_uiRenderAdvanceHook->disable();
+    if (*g_declDictHook)           (void)g_declDictHook->disable();
+    if (*g_beginGradLoopHook)      (void)g_beginGradLoopHook->disable();
+    if (*g_beginGradAllocHook)     (void)g_beginGradAllocHook->disable();
 
     if (hooks::DrainActiveCalls(g_activeScaleformCalls, 250)) {
+        if (*g_uiSetSafeAreaHook)      g_uiSetSafeAreaHook->reset();
+        if (*g_uiViewportResizeHook)   g_uiViewportResizeHook->reset();
+        if (*g_truncTextLoopGuardHook) g_truncTextLoopGuardHook->reset();
+        if (*g_bitmapSeqGuardHook)     g_bitmapSeqGuardHook->reset();
+        if (*g_drawFillBoxVertHook)    g_drawFillBoxVertHook->reset();
         if (*g_uiRenderAdvanceHook) g_uiRenderAdvanceHook->reset();
         if (*g_declDictHook)        g_declDictHook->reset();
         if (*g_beginGradLoopHook)   g_beginGradLoopHook->reset();

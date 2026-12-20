@@ -507,8 +507,17 @@ std::atomic<bool>                g_videoSlotMovieCsInit{false};
 std::atomic<uint32_t>            g_activeVideoSlotCalls{0};
 ru::NoDestruct<SafetyHookInline> g_videoSlotUpdateHook{};
 ru::NoDestruct<SafetyHookInline> g_videoSlotRenderHook{};
+constexpr uintptr_t kAddrVideoSlotApplyAspect    = 0x1403521C0ULL;
+constexpr uintptr_t kAddrVideoSlotApplyAspectEnd = 0x14035231AULL;
+constexpr uintptr_t kGlobalDx11RenderDevicePtr   = 0x141D37498ULL;
+constexpr uint8_t   kSigVideoSlotApplyAspect[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x70, 0x0F, 0x29,
+    0x74, 0x24, 0x60, 0x48, 0x8B, 0xD9, 0x48, 0x8B,
+};
+
 ru::NoDestruct<SafetyHookInline> g_videoSlotStopDoneHook{};
 ru::NoDestruct<SafetyHookInline> g_videoSlotQueuePlayHook{};
+ru::NoDestruct<SafetyHookInline> g_videoSlotApplyAspectHook{};
 ru::NoDestruct<SafetyHookMid>    g_moviePlayerStopAsyncHook{};
 ru::NoDestruct<SafetyHookInline> g_movieAsyncUnloaderFreeHook{};
 ru::NoDestruct<SafetyHookInline> g_movieSubsystemDtorHook{};
@@ -922,6 +931,44 @@ void __fastcall Hooked_VideoSlotRender(void* videoSlot, void* renderCtx) {
     ScopedCsLock lock(g_videoSlotMovieCsInit.load(std::memory_order_acquire) ? &g_videoSlotMovieCs : nullptr);
     if (*g_videoSlotRenderHook) {
         g_videoSlotRenderHook->call<void>(videoSlot, renderCtx);
+    }
+}
+
+bool IsScreenRectValidForAspectViewportSeh() noexcept {
+    using GetScreenInfoFn = uintptr_t(__fastcall*)(uintptr_t, uint32_t);
+    __try {
+        const uintptr_t dev = *reinterpret_cast<const uintptr_t*>(kGlobalDx11RenderDevicePtr);
+        if (!ru::seh::IsPlausibleUserPtr(dev)) {
+            return false;
+        }
+        const uintptr_t vft = *reinterpret_cast<const uintptr_t*>(dev);
+        if (!ru::seh::IsPlausibleUserPtr(vft)) {
+            return false;
+        }
+        const auto getScreenInfo = *reinterpret_cast<const GetScreenInfoFn*>(vft + 0x50ULL);
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(getScreenInfo))) {
+            return false;
+        }
+        const uintptr_t screenInfo = getScreenInfo(dev, 0u);
+        if (!ru::seh::IsPlausibleUserPtr(screenInfo)) {
+            return false;
+        }
+        const uint16_t width  = *reinterpret_cast<const uint16_t*>(screenInfo + 0x24ULL);
+        const uint16_t height = *reinterpret_cast<const uint16_t*>(screenInfo + 0x26ULL);
+        return width != 0u && height != 0u;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void __fastcall Hooked_VideoSlotApplyAspectViewport(void* videoSlot) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVideoSlotCalls);
+    // UI-04: avoid float division by zero when display height is 0 (e.g. minimized window).
+    if (!IsScreenRectValidForAspectViewportSeh()) {
+        return;
+    }
+    if (*g_videoSlotApplyAspectHook) {
+        g_videoSlotApplyAspectHook->call<void>(videoSlot);
     }
 }
 
@@ -3100,6 +3147,15 @@ void InstallIntroSkipFixes(bool skipIntro, bool skippableWithAnyKey) {
                 "VideoSlot::stopAndFireDone",
                 true) &&
             tx.AddInlineVerified(
+                g_videoSlotApplyAspectHook,
+                kAddrVideoSlotApplyAspect,
+                kAddrVideoSlotApplyAspectEnd,
+                kSigVideoSlotApplyAspect,
+                sizeof(kSigVideoSlotApplyAspect),
+                reinterpret_cast<void*>(&Hooked_VideoSlotApplyAspectViewport),
+                "VideoSlot::applyAspectViewport (UI-04)",
+                true) &&
+            tx.AddInlineVerified(
                 g_videoSlotQueuePlayHook,
                 kAddrVideoSlotQueuePlay,
                 kAddrVideoSlotQueuePlayEnd,
@@ -3650,6 +3706,7 @@ void ShutdownStartupPopupBypassHook() {
 
     if (*g_videoSlotUpdateHook)        g_videoSlotUpdateHook->disable();
     if (*g_videoSlotRenderHook)        g_videoSlotRenderHook->disable();
+    if (*g_videoSlotApplyAspectHook)   g_videoSlotApplyAspectHook->disable();
     if (*g_videoSlotStopDoneHook)      g_videoSlotStopDoneHook->disable();
     if (*g_videoSlotQueuePlayHook)     g_videoSlotQueuePlayHook->disable();
     if (*g_moviePlayerStopAsyncHook)   g_moviePlayerStopAsyncHook->disable();
@@ -3658,6 +3715,7 @@ void ShutdownStartupPopupBypassHook() {
     if (ru::hooks::DrainActiveCalls(g_activeVideoSlotCalls, 200)) {
         if (*g_videoSlotUpdateHook)        g_videoSlotUpdateHook->reset();
         if (*g_videoSlotRenderHook)        g_videoSlotRenderHook->reset();
+        if (*g_videoSlotApplyAspectHook)   g_videoSlotApplyAspectHook->reset();
         if (*g_videoSlotStopDoneHook)      g_videoSlotStopDoneHook->reset();
         if (*g_videoSlotQueuePlayHook)     g_videoSlotQueuePlayHook->reset();
         if (*g_moviePlayerStopAsyncHook)   g_moviePlayerStopAsyncHook->reset();
