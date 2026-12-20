@@ -1013,6 +1013,40 @@ void FireEngineReadyInternal(const char* triggerSource) {
         // installing any hook (mitigates /Zc:threadSafeInit- static init races).
         (void)safetyhook::Allocator::global();
 
+        // Detect legacy FramerateUnlocker.asi or any pre-existing JMP hook on ExecutionContext::ctor (+0x0D).
+        {
+            const bool hasLegacyAsi = (GetModuleHandleW(L"FramerateUnlocker.asi") != nullptr);
+            uint8_t hookBytes[5]{};
+            bool hasPreHook = false;
+            uintptr_t jumpTarget = 0u;
+            if (mem::IsMemoryReadable(kExecutionContextMidAddr, sizeof(hookBytes))) {
+                std::memcpy(hookBytes, reinterpret_cast<const void*>(kExecutionContextMidAddr), sizeof(hookBytes));
+                if (hookBytes[0] == 0xE9) {
+                    int32_t rel = 0;
+                    std::memcpy(&rel, hookBytes + 1, sizeof(rel));
+                    jumpTarget = static_cast<uintptr_t>(
+                        static_cast<intptr_t>(kExecutionContextMidAddr + 5u) + static_cast<intptr_t>(rel));
+                    hasPreHook = true;
+                }
+            }
+            if (hasLegacyAsi || hasPreHook) {
+                if (hasPreHook) {
+                    log::Error(
+                        "CONFLICT DETECTED: Legacy FramerateUnlocker.asi=%d, ExecutionContext hook @ 0x%llX already patched (jmp -> 0x%llX). "
+                        "Remove FramerateUnlocker.asi, any standalone ASI loader, commands.txt, and RivalsUnlocked.fbpack.",
+                        hasLegacyAsi ? 1 : 0,
+                        static_cast<unsigned long long>(kExecutionContextMidAddr),
+                        static_cast<unsigned long long>(jumpTarget));
+                } else {
+                    log::Error(
+                        "CONFLICT DETECTED: Legacy FramerateUnlocker.asi is loaded alongside Rivals Unleashed. "
+                        "Remove FramerateUnlocker.asi, any standalone ASI loader, commands.txt, and RivalsUnlocked.fbpack.");
+                }
+                log::WriteCrashLine(
+                    "RivalsUnleashed: CONFLICT DETECTED (legacy FramerateUnlocker.asi or pre-hooked ExecutionContext 0x14016860D).\n");
+            }
+        }
+
         if (ru::hooks::VerifyFunctionPdataContaining(
                 kExecutionContextMidAddr,
                 kExecutionContextBegin,
