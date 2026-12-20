@@ -82,6 +82,7 @@ add_library(ru_common STATIC
     src/frostbite/RendererParticleFix.cpp
     src/frostbite/StreamingPoolFix.cpp
     src/frostbite/TerrainVtFix.cpp
+    src/frostbite/VegetationFix.cpp
     src/gameplay/DiscordIpcClient.cpp
     src/gameplay/DiscordRichPresence.cpp
     src/gameplay/EmpTargetingFix.cpp

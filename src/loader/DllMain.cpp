@@ -41,6 +41,7 @@
 #include "frostbite/RendererParticleFix.h"
 #include "frostbite/StreamingPoolFix.h"
 #include "frostbite/TerrainVtFix.h"
+#include "frostbite/VegetationFix.h"
 #include "gameplay/DiscordRichPresence.h"
 #include "gameplay/EmpTargetingFix.h"
 #include "gameplay/EventSpawnerFix.h"
@@ -132,6 +133,11 @@ constexpr SubsystemDesc kSubsystems[] = {
         "TerrainVtFix",
         [](const Config&) { frostbite::InstallVisualTerrainHooks(); },
         []() { frostbite::ShutdownVisualTerrainHooks(); },
+    },
+    {
+        "VegetationFix",
+        [](const Config&) { frostbite::InstallVegetationFixes(); },
+        []() { frostbite::ShutdownVegetationFixes(); },
     },
     {
         "EnlightenFix",
