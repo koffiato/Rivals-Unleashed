@@ -41,8 +41,22 @@ constexpr uintptr_t kGlobalVemPtr                = 0x141D3BA10ULL; // VisualEnvi
 constexpr uintptr_t kAddrVemSetDirty             = 0x1406D2DA0ULL; // leaf: mov byte [rcx+0x2750], 1; ret
 
 // Inline hook targets (.pdata verified against unpacked NFS14.exe v1.4.0.0):
-constexpr uintptr_t kAddrColorGradingUpdate    = 0x1406F3C10ULL;
-constexpr uintptr_t kAddrColorGradingUpdateEnd = 0x1406F3C91ULL;
+constexpr uintptr_t kAddrColorGradingUpdate        = 0x1406F3C10ULL;
+constexpr uintptr_t kAddrColorGradingUpdateEnd     = 0x1406F3C91ULL;
+constexpr uintptr_t kAddrColorGradingChunk2Beg     = 0x1406F3C91ULL;
+constexpr uintptr_t kAddrColorGradingChunk2End     = 0x1406F3E53ULL;
+constexpr uintptr_t kAddrColorGradingLutCapMid     = 0x1406F3D58ULL;
+constexpr uint8_t   kSigColorGradingLutCap[6]      = {
+    0x41, 0x83, 0xFA, 0x04, 0x7C, 0x6F, // cmp r10d, 4; jl 0x1406f3dcd
+};
+constexpr uintptr_t kAddrColorGradingChunk3Beg     = 0x1406F3E53ULL;
+constexpr uintptr_t kAddrColorGradingChunk3End     = 0x1406F3F39ULL;
+constexpr uintptr_t kAddrColorGradingLutCopyCapMid = 0x1406F3E90ULL;
+constexpr uint8_t   kSigColorGradingLutCopyCap[10] = {
+    0x48, 0x89, 0x45, 0x10,             // mov qword ptr [rbp+0x10], rax
+    0x49, 0x8B, 0xD6,                   // mov rdx, r14
+    0x83, 0xFB, 0x09,                   // cmp ebx, 9
+};
 constexpr uint8_t   kPrologueColorGradingUpdate[16] = {
     0x40, 0x55, 0x57, 0x41, 0x55, 0x41, 0x56, 0x41,
     0x57, 0x48, 0x8D, 0xAC, 0x24, 0x30, 0xFF, 0xFF
@@ -269,6 +283,8 @@ static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
 ru::NoDestruct<SafetyHookInline> g_hookColorGradingUpdate{};
+ru::NoDestruct<SafetyHookMid>    g_hookColorGradingLutCap{};
+ru::NoDestruct<SafetyHookMid>    g_hookColorGradingLutCopyCap{};
 ru::NoDestruct<SafetyHookMid>    g_hookCguLockInputLut{};
 ru::NoDestruct<SafetyHookMid>    g_hookCguUnlockLut{};
 ru::NoDestruct<SafetyHookInline> g_hookVemUpdateStates{};
@@ -1239,6 +1255,24 @@ const char* GetTonemapMethodLabel(int tonemapMethod) noexcept {
     }
 }
 
+void OnColorGradingLutCapMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<int> activeGuard(g_activeCguCalls);
+    // REND-01: ColorGradingState::update_chunk2 copies r10d LUT entries into fixed 8-slot stack arrays.
+    if (static_cast<uint32_t>(ctx.r10) > 8u) {
+        ctx.r10 = 8u;
+    }
+}
+
+void OnColorGradingLutCopyCapMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<int> activeGuard(g_activeCguCalls);
+    // REND-01: ColorGradingState::update_chunk3 reloads the unclamped LUT vector size from r14
+    // and calls memcpy(NULL, r14, rsi) when ebx >= 9. Clamp ebx/rsi to the 8-slot inline buffer.
+    if (static_cast<uint32_t>(ctx.rbx) > 8u) {
+        ctx.rbx = 8u;
+        ctx.rsi = 8u * 16u;
+    }
+}
+
 void InstallPhotoModeEffects() noexcept {
     if (g_hooksInstalled.load(std::memory_order_acquire)) {
         return;
@@ -1289,6 +1323,18 @@ void InstallPhotoModeEffects() noexcept {
             kAddrCguUnlockLutChunkBeg,
             kAddrCguUnlockLutChunkEnd,
             "ColorGradingUpdater::waitAndUnlock (unlock LUT)",
+            true) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrColorGradingLutCapMid,
+            kAddrColorGradingChunk2Beg,
+            kAddrColorGradingChunk2End,
+            "ColorGradingState::update_chunk2 (LutCap8)",
+            true) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrColorGradingLutCopyCapMid,
+            kAddrColorGradingChunk3Beg,
+            kAddrColorGradingChunk3End,
+            "ColorGradingState::update_chunk3 (LutCopyCap8)",
             true);
 
     ru::hooks::HookTransaction lutTx;
@@ -1313,7 +1359,23 @@ void InstallPhotoModeEffects() noexcept {
         reinterpret_cast<void*>(&Hook_ColorGradingUpdater_Update),
         "ColorGradingUpdater::update");
 
-    if (okCgu && okLock && okUnlock) {
+    const bool okLutCap = okCgu &&
+        lutTx.AddMidVerified(
+            g_hookColorGradingLutCap,
+            kAddrColorGradingLutCapMid,
+            kSigColorGradingLutCap,
+            sizeof(kSigColorGradingLutCap),
+            &OnColorGradingLutCapMid,
+            "ColorGradingState::update_chunk2(LutCap8)") &&
+        lutTx.AddMidVerified(
+            g_hookColorGradingLutCopyCap,
+            kAddrColorGradingLutCopyCapMid,
+            kSigColorGradingLutCopyCap,
+            sizeof(kSigColorGradingLutCopyCap),
+            &OnColorGradingLutCopyCapMid,
+            "ColorGradingState::update_chunk3(LutCopyCap8)");
+
+    if (okCgu && okLock && okUnlock && okLutCap) {
         lutTx.Commit();
         g_lutHooksReady.store(true, std::memory_order_release);
         ru::display::SetColorGradingTrackerActive(true);
@@ -1355,8 +1417,10 @@ void ShutdownPhotoModeEffects() noexcept {
     if (g_hooksInstalled.exchange(false, std::memory_order_acq_rel)) {
         // Phase 1: disable upstream callers and drain every in-flight ColorGradingUpdater::update
         // invocation so no new SentinelLutKey* can be inserted into cgu->m_lockedTextureMap.
-        if (*g_hookVemUpdateStates)    (void)g_hookVemUpdateStates->disable();
-        if (*g_hookColorGradingUpdate) (void)g_hookColorGradingUpdate->disable();
+        if (*g_hookVemUpdateStates)        (void)g_hookVemUpdateStates->disable();
+        if (*g_hookColorGradingLutCopyCap) (void)g_hookColorGradingLutCopyCap->disable();
+        if (*g_hookColorGradingLutCap)     (void)g_hookColorGradingLutCap->disable();
+        if (*g_hookColorGradingUpdate)     (void)g_hookColorGradingUpdate->disable();
 
         const bool cguDrained = ru::hooks::DrainActiveCalls(g_activeCguCalls, 200);
 
@@ -1377,8 +1441,10 @@ void ShutdownPhotoModeEffects() noexcept {
         const bool allDrained = ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
 
         if (cguDrained && pendingUnlocksDrained && allDrained) {
-            if (*g_hookVemUpdateStates)    g_hookVemUpdateStates->reset();
-            if (*g_hookColorGradingUpdate) g_hookColorGradingUpdate->reset();
+            if (*g_hookVemUpdateStates)        g_hookVemUpdateStates->reset();
+            if (*g_hookColorGradingLutCopyCap) g_hookColorGradingLutCopyCap->reset();
+            if (*g_hookColorGradingLutCap)     g_hookColorGradingLutCap->reset();
+            if (*g_hookColorGradingUpdate)     g_hookColorGradingUpdate->reset();
             if (*g_hookCguUnlockLut)       g_hookCguUnlockLut->reset();
             if (*g_hookCguLockInputLut)    g_hookCguLockInputLut->reset();
         } else {
