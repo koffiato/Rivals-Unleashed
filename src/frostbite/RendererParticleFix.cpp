@@ -301,6 +301,72 @@ constexpr uint8_t   kSigSmGroupMeshDeref[13]      = {
     0x48, 0x8B, 0x01, 0xFF, 0x10,
 };
 
+// STUT-17: DecalManager::flushDeferredDestroys (0x1405B2C10..0x1405B2D41) performs O(N^2)
+// sorted-vector memmove erases under exclusive SRWLOCK. Replace with O(N + D log D) sort + compaction.
+constexpr uintptr_t kAddrDecalFlushBegin          = 0x1405B2C10ULL;
+constexpr uintptr_t kAddrDecalFlushEnd            = 0x1405B2D41ULL;
+constexpr uintptr_t kAddrDecalLockExcl            = 0x140131200ULL;
+constexpr uintptr_t kAddrDecalUnlockExcl          = 0x140131460ULL;
+constexpr uintptr_t kAddrDecalBucketDtor          = 0x14059A870ULL;
+constexpr uintptr_t kAddrDecalArenaFree           = 0x140146AD0ULL;
+constexpr uint8_t   kSigDecalFlushProlog[16]      = {
+    0x41, 0x56, 0x48, 0x83, 0xEC, 0x40, 0x48, 0xC7,
+    0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
+};
+ru::NoDestruct<SafetyHookInline> g_decalFlushHook{};
+
+void __fastcall Hooked_DecalFlushDeferredDestroys(uintptr_t self) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVfxMiscCalls);
+    if (!self || !seh::IsPlausibleUserPtr(self)) {
+        return;
+    }
+    using LockFn   = void(__fastcall*)(void*, void*);
+    using UnlockFn = void(__fastcall*)(void*);
+    using DtorFn   = void(__fastcall*)(uintptr_t);
+    using FreeFn   = void(__fastcall*)(uintptr_t, uintptr_t);
+
+    alignas(16) uint8_t lockGuard[16]{};
+    reinterpret_cast<LockFn>(kAddrDecalLockExcl)(lockGuard, reinterpret_cast<void*>(self + 0x100ULL));
+
+    auto* deferredBegin = *reinterpret_cast<uintptr_t**>(self + 0xD8ULL);
+    auto* deferredEnd   = *reinterpret_cast<uintptr_t**>(self + 0xE0ULL);
+    if (deferredBegin != nullptr && deferredEnd > deferredBegin) {
+        const size_t deferredCount = static_cast<size_t>(deferredEnd - deferredBegin);
+        std::sort(deferredBegin, deferredEnd);
+
+        auto* activeBegin = *reinterpret_cast<uintptr_t**>(self + 0xB0ULL);
+        auto* activeEnd   = *reinterpret_cast<uintptr_t**>(self + 0xB8ULL);
+        if (activeBegin != nullptr && activeEnd > activeBegin) {
+            auto* writePtr = activeBegin;
+            auto* readPtr  = activeBegin;
+            auto* defPtr   = deferredBegin;
+            while (readPtr < activeEnd) {
+                while (defPtr < deferredEnd && *defPtr < *readPtr) {
+                    ++defPtr;
+                }
+                if (defPtr < deferredEnd && *defPtr == *readPtr) {
+                    ++defPtr;
+                } else {
+                    *writePtr++ = *readPtr;
+                }
+                ++readPtr;
+            }
+            *reinterpret_cast<uintptr_t**>(self + 0xB8ULL) = writePtr;
+        }
+
+        const uintptr_t arena = *reinterpret_cast<const uintptr_t*>(self + 0x58ULL);
+        for (size_t i = 0u; i < deferredCount; ++i) {
+            const uintptr_t obj = deferredBegin[i];
+            if (obj != 0u) {
+                reinterpret_cast<DtorFn>(kAddrDecalBucketDtor)(obj);
+                reinterpret_cast<FreeFn>(kAddrDecalArenaFree)(arena, obj);
+            }
+        }
+        *reinterpret_cast<uintptr_t**>(self + 0xE0ULL) = deferredBegin;
+    }
+
+    reinterpret_cast<UnlockFn>(kAddrDecalUnlockExcl)(lockGuard);
+}
 void OnLightUnspawnDerefGuardMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVfxMiscCalls);
     if (ctx.rcx == 0u || !seh::IsPlausibleUserPtr(ctx.rcx)) {
@@ -1088,6 +1154,29 @@ void InstallRendererParticleFixes() {
         kSigSmGroupMeshDeref, sizeof(kSigSmGroupMeshDeref), &OnSmGroupMeshDerefGuardMid, "ClientStaticModelGroupMember::destroyRenderInstances(NullGuard)");
     log::Info("RendererParticleFix: unspawn NULL guards installed (light=%d, flare=%d, smGroup=%d).",
               okLight ? 1 : 0, okFlare ? 1 : 0, okSmGrp ? 1 : 0);
+
+    // STUT-17: replace O(N^2) DecalManager::flushDeferredDestroys erase loop with O(N + D log D) compaction.
+    bool decalFlushOk = false;
+    if (hooks::VerifyFunctionPdataAndPrologue(
+            kAddrDecalFlushBegin, kAddrDecalFlushEnd, kSigDecalFlushProlog, sizeof(kSigDecalFlushProlog),
+            "DecalManager::flushDeferredDestroys")) {
+        hooks::HookTransaction decalTx;
+        decalTx.SetDrainCounter(&g_activeVfxMiscCalls, 200);
+        if (decalTx.AddInlineVerified(
+                g_decalFlushHook,
+                kAddrDecalFlushBegin,
+                kAddrDecalFlushEnd,
+                kSigDecalFlushProlog,
+                sizeof(kSigDecalFlushProlog),
+                reinterpret_cast<void*>(&Hooked_DecalFlushDeferredDestroys),
+                "DecalManager::flushDeferredDestroys(LinearCompact)",
+                true)) {
+            decalTx.Commit();
+            decalFlushOk = true;
+        }
+    }
+    log::Info("RendererParticleFix (STUT-17): DecalManager::flushDeferredDestroys linear compaction installed=%d.",
+              decalFlushOk ? 1 : 0);
 }
 
 void ShutdownRendererParticleFixes() {
@@ -1099,6 +1188,7 @@ void ShutdownRendererParticleFixes() {
             sizeof(kSigLightEffectWrapSub),
             "LightEffectEntity::update(restoreLoopWrap)");
     }
+    if (*g_decalFlushHook)                (void)g_decalFlushHook->disable();
     if (*g_staticModelGroupMeshGuardHook) (void)g_staticModelGroupMeshGuardHook->disable();
     if (*g_lensFlareUnspawnGuardHook)     (void)g_lensFlareUnspawnGuardHook->disable();
     if (*g_lightUnspawnGuardHook)         (void)g_lightUnspawnGuardHook->disable();
@@ -1126,6 +1216,7 @@ void ShutdownRendererParticleFixes() {
     }
 
     if (vfxMiscDrained) {
+        if (*g_decalFlushHook)                g_decalFlushHook->reset();
         if (*g_staticModelGroupMeshGuardHook) g_staticModelGroupMeshGuardHook->reset();
         if (*g_lensFlareUnspawnGuardHook)     g_lensFlareUnspawnGuardHook->reset();
         if (*g_lightUnspawnGuardHook)         g_lightUnspawnGuardHook->reset();
