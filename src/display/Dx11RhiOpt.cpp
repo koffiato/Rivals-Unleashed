@@ -7,6 +7,8 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 
+#include <windows.h>
+
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
 #pragma warning(pop)
@@ -171,11 +173,114 @@ constexpr uint8_t kNop9[9] = {
 ru::NoDestruct<SafetyHookMid>    g_gpuFenceSpinHook{};
 ru::NoDestruct<SafetyHookInline> g_cbPoolCtorHook{};
 ru::NoDestruct<SafetyHookMid>    g_buildDrawPassesWaitHook{};
+ru::NoDestruct<SafetyHookMid>    g_uavDescResetHook{};
+ru::NoDestruct<SafetyHookMid>    g_uavDescPassHook{};
+ru::NoDestruct<SafetyHookMid>    g_swapChainNullGuardHook{};
+ru::NoDestruct<SafetyHookInline> g_wndMsgNullScreenHook{};
+
+// RHI-04: DxRenderRwBufferView::ctor (0x1405E1570..0x1405E17C0) populates stack
+// D3D11_UNORDERED_ACCESS_VIEW_DESC at [rbp-0x18] for all 5 texture UAV dimensions (2,3,4,5,8),
+// then jumps past `lea r13, [rbp-0x18]` (0x1405E1725) and passes pDesc = NULL.
+constexpr uintptr_t kAddrUavCtorBegin          = 0x1405E1570ULL;
+constexpr uintptr_t kAddrUavCtorEnd            = 0x1405E17C0ULL;
+constexpr uintptr_t kAddrUavDescResetMid       = 0x1405E1625ULL;
+constexpr uintptr_t kAddrUavDescPassMid        = 0x1405E172CULL;
+constexpr uint8_t   kSigUavDescReset[7]        = { 0x48, 0x63, 0x46, 0x44, 0x83, 0xF8, 0x05 };
+constexpr uint8_t   kSigUavDescPass[7]         = { 0x48, 0x8B, 0x05, 0x5D, 0x5D, 0x75, 0x01 };
+
+// RHI-06: Guard NULL swapchain/output in Dx11SwapChain::createSwapChain (fall back to output 0)
+// and NULL screen / prevWndProc in Dx11RenderDevice::handleWindowMessage (fall back to DefWindowProcW).
+constexpr uintptr_t kAddrCreateSwapChainBegin     = 0x1405EB0F0ULL;
+constexpr uintptr_t kAddrCreateSwapChainEnd       = 0x1405EB5D7ULL;
+constexpr uintptr_t kAddrSwapChainNullSite        = 0x1405EB162ULL;
+constexpr uintptr_t kAddrSwapChainFallbackOutput0 = 0x1405EB295ULL;
+constexpr uint8_t   kSigSwapChainNull[13]         = {
+    0x49, 0x8B, 0x04, 0x24, 0x48, 0x8B, 0xD7, 0x49,
+    0x8B, 0xCC, 0xFF, 0x50, 0x78,
+};
+
+constexpr uintptr_t kAddrWndMsgBegin              = 0x1405F1190ULL;
+constexpr uintptr_t kAddrWndMsgEnd                = 0x1405F11A4ULL;
+constexpr uint8_t   kSigWndMsgProlog[15]          = {
+    0x48, 0x83, 0xEC, 0x38, 0x4C, 0x8B, 0xD1, 0x33,
+    0xC9, 0x45, 0x8B, 0x5A, 0x30, 0x8B, 0xC1,
+};
+
 std::atomic<uint32_t>            g_activeRhiOptCalls{0u};
 std::atomic<bool>                g_installed{false};
 std::atomic<bool>                g_dx11Dot1Restored{false};
 std::atomic<bool>                g_clearSbPatched{false};
 std::atomic<uint32_t>            g_stateLeakPatchedMask{0u};
+
+void OnUavDescResetMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
+    // Clear ViewDimension before the switch so fallback paths never trigger pDesc injection.
+    (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(ctx.rbp - 0x14ULL, 0u);
+}
+
+void OnUavDescPassMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
+    if (ctx.r13 != 0u) {
+        return;
+    }
+    uint32_t viewDim = 0u;
+    if (ru::seh::SafeReadU32(ctx.rbp - 0x14ULL, viewDim) &&
+        (viewDim == 2u || viewDim == 3u || viewDim == 4u || viewDim == 5u || viewDim == 8u)) {
+        ctx.r13 = ctx.rbp - 0x18ULL;
+    }
+}
+
+void OnSwapChainNullGuardMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
+    if (ctx.r12 == 0u) {
+        // Fall back to output 0 via the FullscreenOutputIndex >= 0 branch so *rdi (m_dxgiOutput)
+        // is populated instead of left NULL for FindClosestMatchingMode (0x1405EB26B).
+        ctx.rcx = 0u;
+        ctx.rip = kAddrSwapChainFallbackOutput0;
+    }
+}
+
+bool HasValidDx11ScreenForHwnd(uintptr_t deviceAddr, HWND hwnd) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(deviceAddr)) {
+        return false;
+    }
+    uint32_t  screenCount = 0u;
+    uintptr_t screensBase = 0u;
+    if (!ru::seh::SafeReadU32(deviceAddr + 0x30ULL, screenCount) ||
+        screenCount == 0u ||
+        screenCount > 64u ||
+        !ru::seh::SafeReadPtr(deviceAddr + 0x38ULL, screensBase) ||
+        !ru::seh::IsPlausibleUserPtr(screensBase)) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < screenCount; ++i) {
+        const uintptr_t entryAddr = screensBase + static_cast<uintptr_t>(i) * 0xF0ULL;
+        uintptr_t       entryHwnd = 0u;
+        if (ru::seh::SafeReadPtr(entryAddr, entryHwnd) &&
+            entryHwnd == reinterpret_cast<uintptr_t>(hwnd)) {
+            uintptr_t prevWndProc = 0u;
+            return ru::seh::SafeReadPtr(entryAddr + 0x08ULL, prevWndProc) &&
+                   ru::seh::IsPlausibleUserPtr(prevWndProc);
+        }
+    }
+    return false;
+}
+
+LRESULT __fastcall Hooked_Dx11HandleWindowMessage(
+    uintptr_t self,
+    HWND      hwnd,
+    UINT      msg,
+    WPARAM    wparam,
+    LPARAM    lparam) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
+    if (!HasValidDx11ScreenForHwnd(self, hwnd)) {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    if (*g_wndMsgNullScreenHook) {
+        return g_wndMsgNullScreenHook->call<LRESULT>(self, hwnd, msg, wparam, lparam);
+    }
+    return DefWindowProcW(hwnd, msg, wparam, lparam);
+}
 
 void OnGpuFenceSpinGetDataMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
@@ -396,6 +501,62 @@ void InstallDx11RhiOpt() noexcept {
         ru::log::Info("Dx11RhiOpt: fixed %u/5 DX11 state cache +1 COM refcount leaks.", leakPatchedCount);
     }
 
+    // RHI-04: pass populated D3D11_UNORDERED_ACCESS_VIEW_DESC for texture UAVs instead of NULL.
+    bool uavOk = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrUavDescResetMid, kAddrUavCtorBegin, kAddrUavCtorEnd, "DxRenderRwBufferView::ctor", true) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrUavDescPassMid, kAddrUavCtorBegin, kAddrUavCtorEnd, "DxRenderRwBufferView::ctor", true)) {
+        ru::hooks::HookTransaction uavTx;
+        uavTx.SetDrainCounter(&g_activeRhiOptCalls, 200);
+        if (uavTx.AddMidVerified(
+                g_uavDescResetHook, kAddrUavDescResetMid, kSigUavDescReset, sizeof(kSigUavDescReset),
+                &OnUavDescResetMid, "DxRenderRwBufferView::ctor(ResetUavDim)") &&
+            uavTx.AddMidVerified(
+                g_uavDescPassHook, kAddrUavDescPassMid, kSigUavDescPass, sizeof(kSigUavDescPass),
+                &OnUavDescPassMid, "DxRenderRwBufferView::ctor(PassUavDesc)")) {
+            uavTx.Commit();
+            uavOk = true;
+            anyInstalled = true;
+        }
+    }
+
+    // RHI-06: guard NULL output in createSwapChain and NULL screen in handleWindowMessage.
+    bool scNullOk = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrSwapChainNullSite, kAddrCreateSwapChainBegin, kAddrCreateSwapChainEnd, "Dx11SwapChain::createSwapChain", true)) {
+        ru::hooks::HookTransaction scTx;
+        scTx.SetDrainCounter(&g_activeRhiOptCalls, 200);
+        if (scTx.AddMidVerified(
+                g_swapChainNullGuardHook, kAddrSwapChainNullSite, kSigSwapChainNull, sizeof(kSigSwapChainNull),
+                &OnSwapChainNullGuardMid, "Dx11SwapChain::createSwapChain(NullOutput)")) {
+            scTx.Commit();
+            scNullOk = true;
+            anyInstalled = true;
+        }
+    }
+
+    bool wndNullOk = false;
+    {
+        ru::hooks::HookTransaction wndTx;
+        wndTx.SetDrainCounter(&g_activeRhiOptCalls, 200);
+        if (wndTx.AddInlineVerified(
+                g_wndMsgNullScreenHook,
+                kAddrWndMsgBegin,
+                kAddrWndMsgEnd,
+                kSigWndMsgProlog,
+                sizeof(kSigWndMsgProlog),
+                reinterpret_cast<void*>(&Hooked_Dx11HandleWindowMessage),
+                "Dx11RenderDevice::handleWindowMessage(NullScreen)",
+                true)) {
+            wndTx.Commit();
+            wndNullOk = true;
+            anyInstalled = true;
+        }
+    }
+    ru::log::Info("Dx11RhiOpt: UAV desc and swapchain/window guards installed (uavDesc=%d, swapChainNull=%d, wndMsgNull=%d).",
+                  uavOk ? 1 : 0, scNullOk ? 1 : 0, wndNullOk ? 1 : 0);
+
     if (!anyInstalled) {
         g_installed.store(false, std::memory_order_release);
     }
@@ -410,6 +571,18 @@ void ShutdownDx11RhiOpt() noexcept {
     // DllMain.cpp): once a DX11.1 Dx11RenderDevice has been created, reverting the createDevice
     // kill-switch only affects future device creations, while disabling g_buildDrawPassesWaitHook
     // would not be safe under live mid-process unload.
+    if (*g_wndMsgNullScreenHook) {
+        (void)g_wndMsgNullScreenHook->disable();
+    }
+    if (*g_swapChainNullGuardHook) {
+        (void)g_swapChainNullGuardHook->disable();
+    }
+    if (*g_uavDescPassHook) {
+        (void)g_uavDescPassHook->disable();
+    }
+    if (*g_uavDescResetHook) {
+        (void)g_uavDescResetHook->disable();
+    }
     if (*g_cbPoolCtorHook) {
         (void)g_cbPoolCtorHook->disable();
     }
@@ -421,6 +594,10 @@ void ShutdownDx11RhiOpt() noexcept {
     }
 
     if (ru::hooks::DrainActiveCalls(g_activeRhiOptCalls, 1000)) {
+        if (*g_wndMsgNullScreenHook)    g_wndMsgNullScreenHook->reset();
+        if (*g_swapChainNullGuardHook)  g_swapChainNullGuardHook->reset();
+        if (*g_uavDescPassHook)         g_uavDescPassHook->reset();
+        if (*g_uavDescResetHook)        g_uavDescResetHook->reset();
         if (*g_cbPoolCtorHook)          g_cbPoolCtorHook->reset();
         if (*g_buildDrawPassesWaitHook) g_buildDrawPassesWaitHook->reset();
         if (*g_gpuFenceSpinHook)        g_gpuFenceSpinHook->reset();
