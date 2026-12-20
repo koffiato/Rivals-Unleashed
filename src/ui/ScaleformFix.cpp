@@ -180,6 +180,72 @@ constexpr uint8_t   kSigUiSetSafeArea[16]       = {
     0x56, 0x57, 0x48, 0x81, 0xEC, 0xF0, 0x00, 0x00,
 };
 
+// ============================================================================
+// 7. UIRenderBackend state dirty bits, RT batch flush/guards & depth underflow (UI-03)
+//    - applyRenderState_chunk1 (0x14065F79B..0x14065FB1C):
+//      0x14065F960 tests 0x28 instead of 0x60 for m_blendOpColor/m_blendOpAlpha.
+//      0x14065F9BF tests 0x5F000 instead of 0x7F000 (missing m_stencilPassOp bit 17).
+//    - UIRenderer::setRenderTarget / popRenderTarget flush pending batch first and
+//      guard empty RT stack on pop.
+//    - UIRender::endDepthTestedUI skips decrement when depth counter <= 0.
+// ============================================================================
+
+constexpr uintptr_t kAddrUiApplyStateBegin      = 0x14065F79BULL;
+constexpr uintptr_t kAddrUiApplyStateEnd        = 0x14065FB1CULL;
+constexpr uintptr_t kAddrUiBlendDirtySite       = 0x14065F960ULL;
+constexpr uintptr_t kAddrUiStencilDirtySite     = 0x14065F9BFULL;
+constexpr uint8_t   kOrigUiBlendDirty[4]        = {0x40, 0xF6, 0xC6, 0x28};
+constexpr uint8_t   kPatchUiBlendDirty[4]       = {0x40, 0xF6, 0xC6, 0x60};
+constexpr uint8_t   kOrigUiStencilDirty[6]      = {0xF7, 0xC6, 0x00, 0xF0, 0x05, 0x00};
+constexpr uint8_t   kPatchUiStencilDirty[6]     = {0xF7, 0xC6, 0x00, 0xF0, 0x07, 0x00};
+
+constexpr uintptr_t kAddrUiFlushBatchBegin      = 0x140392EC0ULL;
+constexpr uintptr_t kAddrUiFlushBatchEnd        = 0x140392F6CULL;
+constexpr uint8_t   kSigUiFlushBatch[16]        = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x40, 0x44, 0x0F,
+    0xB7, 0x89, 0x34, 0x08, 0x00, 0x00, 0x48, 0x8B,
+};
+
+constexpr uintptr_t kAddrUiSetRtBegin           = 0x140399F20ULL;
+constexpr uintptr_t kAddrUiSetRtEnd             = 0x140399FBBULL;
+constexpr uint8_t   kSigUiSetRt[16]             = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x54,
+    0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20, 0x48,
+};
+
+constexpr uintptr_t kAddrUiPopRtBegin           = 0x140395C80ULL;
+constexpr uintptr_t kAddrUiPopRtEnd             = 0x140395D04ULL;
+constexpr uint8_t   kSigUiPopRt[16]             = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+    0xEC, 0x20, 0x48, 0x83, 0x81, 0x50, 0x08, 0x00,
+};
+
+constexpr uintptr_t kAddrUiEndDepthBegin        = 0x140390D20ULL;
+constexpr uintptr_t kAddrUiEndDepthEnd          = 0x140390D3AULL;
+constexpr uintptr_t kAddrUiEndDepthSite         = 0x140390D24ULL;
+constexpr uintptr_t kAddrUiEndDepthEpilogue     = 0x140390D82ULL;
+constexpr uint8_t   kSigUiEndDepth[12]          = {
+    0xFF, 0x89, 0xC4, 0x08, 0x00, 0x00, 0x75, 0x56,
+    0x48, 0x8B, 0x15, 0x15,
+};
+
+// ============================================================================
+// 8. UIRenderBackend::uploadRingBuffers incremental WRITE_NO_OVERWRITE (BW-11)
+//    Avoids re-uploading already-copied VB/IB prefix bytes when called multiple
+//    times within the same frame.
+// ============================================================================
+
+constexpr uintptr_t kAddrUiUploadRingBegin      = 0x140662AA0ULL;
+constexpr uintptr_t kAddrUiUploadRingEnd        = 0x140662ACFULL;
+constexpr uint8_t   kSigUiUploadRing[16]        = {
+    0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74,
+    0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x80,
+};
+constexpr uintptr_t kGlobalUiSystemRenderPtr    = 0x141D3AD48ULL;
+constexpr uintptr_t kGlobalDx11RenderDevicePtr  = 0x141D37498ULL;
+
+using UiFlushBatchFn = void(__fastcall*)(void* uiRender);
+
 constexpr size_t kMaxTrackedMovies          = 32u;
 constexpr float  kPaceActivateDtMaxSec      = 1.0f / 65.0f;
 constexpr float  kTargetDrivingAdvanceSec   = 1.0f / 60.0f;
@@ -204,15 +270,28 @@ ru::NoDestruct<SafetyHookMid>    g_bitmapSeqGuardHook{};
 ru::NoDestruct<SafetyHookMid>    g_truncTextLoopGuardHook{};
 ru::NoDestruct<SafetyHookInline> g_uiViewportResizeHook{};
 ru::NoDestruct<SafetyHookInline> g_uiSetSafeAreaHook{};
+ru::NoDestruct<SafetyHookInline> g_uiSetRtHook{};
+ru::NoDestruct<SafetyHookInline> g_uiPopRtHook{};
+ru::NoDestruct<SafetyHookMid>    g_uiEndDepthGuardHook{};
+ru::NoDestruct<SafetyHookInline> g_uiUploadRingBuffersHook{};
 
 std::atomic<uint32_t> g_activeScaleformCalls{0u};
 std::atomic<bool>     g_gasHelpersVerified{false};
 std::atomic<bool>     g_threatLocPatchApplied{false};
+std::atomic<bool>     g_uiStateBlendPatchApplied{false};
+std::atomic<bool>     g_uiStateStencilPatchApplied{false};
+std::atomic<bool>     g_uiFlushBatchVerified{false};
 
 // Render-thread-only tracking state (UISystemRender::renderScreens runs inside Dx11RenderDevice::m_ownershipMutex).
 std::array<MovieAdvanceSlot, kMaxTrackedMovies> g_movieAdvanceSlots{};
 uint64_t                                        g_movieUseSeq     = 0u;
 int64_t                                         g_movieStaleTicks = 0;
+
+// Render-thread-only ring-buffer upload tracker for BW-11.
+uintptr_t g_uiRingLastBackend  = 0u;
+uint32_t  g_uiRingLastFrameIdx = 0xFFFFFFFFu;
+uint32_t  g_uiRingUploadedVb   = 0u;
+uint32_t  g_uiRingUploadedIb   = 0u;
 
 void OnBeginGradientAllocMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeScaleformCalls);
@@ -583,6 +662,156 @@ void __fastcall Hooked_UISystemSetSafeArea(void* self, float sx, float sy) {
     }
 }
 
+void __fastcall Hooked_UiSetRenderTarget(void* self, void* rt) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeScaleformCalls);
+    if (self != nullptr && g_uiFlushBatchVerified.load(std::memory_order_acquire)) {
+        reinterpret_cast<UiFlushBatchFn>(kAddrUiFlushBatchBegin)(self);
+    }
+    if (*g_uiSetRtHook) {
+        g_uiSetRtHook->call<void>(self, rt);
+    }
+}
+
+void __fastcall Hooked_UiPopRenderTarget(void* self) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeScaleformCalls);
+    if (self == nullptr) {
+        return;
+    }
+    if (g_uiFlushBatchVerified.load(std::memory_order_acquire)) {
+        reinterpret_cast<UiFlushBatchFn>(kAddrUiFlushBatchBegin)(self);
+    }
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(self);
+    uintptr_t begin = 0u;
+    uintptr_t end   = 0u;
+    if (!ru::seh::SafeReadPtr(addr + 0x848ULL, begin) ||
+        !ru::seh::SafeReadPtr(addr + 0x850ULL, end) ||
+        end <= begin) {
+        return;
+    }
+    if (*g_uiPopRtHook) {
+        g_uiPopRtHook->call<void>(self);
+    }
+}
+
+void OnUiEndDepthTestedGuardMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeScaleformCalls);
+    uint32_t depth = 0u;
+    if (!ru::seh::IsPlausibleUserPtr(ctx.rcx) ||
+        !ru::seh::SafeReadU32(ctx.rcx + 0x8C4ULL, depth) ||
+        static_cast<int32_t>(depth) <= 0) {
+        ctx.rip = kAddrUiEndDepthEpilogue;
+    }
+}
+
+void __fastcall Hooked_UiUploadRingBuffers(uintptr_t backend, uint32_t frameIdx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeScaleformCalls);
+    if (!ru::seh::IsPlausibleUserPtr(backend)) {
+        return;
+    }
+
+    uint8_t overflow = 0u;
+    if (ru::seh::SafeReadU8(backend + 0xC63AULL, overflow) && overflow != 0u) {
+        (void)ru::seh::WriteFieldSafeNoProtect<uint8_t>(backend + 0xC638ULL, 0u);
+        return;
+    }
+
+    uintptr_t uiSys     = 0u;
+    uintptr_t renderDev = 0u;
+    uintptr_t devVtbl   = 0u;
+    uintptr_t mapAddr   = 0u;
+    uintptr_t unmapAddr = 0u;
+    if (!ru::seh::SafeReadPtr(kGlobalUiSystemRenderPtr, uiSys) ||
+        !ru::seh::IsPlausibleUserPtr(uiSys) ||
+        !ru::seh::SafeReadPtr(kGlobalDx11RenderDevicePtr, renderDev) ||
+        !ru::seh::IsPlausibleUserPtr(renderDev) ||
+        !ru::seh::SafeReadPtr(renderDev, devVtbl) ||
+        !ru::seh::IsPlausibleUserPtr(devVtbl) ||
+        !ru::seh::SafeReadPtr(devVtbl + 0xB8ULL, mapAddr) ||
+        !ru::seh::SafeReadPtr(devVtbl + 0xC0ULL, unmapAddr) ||
+        !ru::seh::IsPlausibleUserPtr(mapAddr) ||
+        !ru::seh::IsPlausibleUserPtr(unmapAddr)) {
+        if (*g_uiUploadRingBuffersHook) {
+            g_uiUploadRingBuffersHook->call<void>(backend, frameIdx);
+        }
+        return;
+    }
+
+    struct MappedSubresource {
+        void*    pData;
+        uint32_t rowPitch;
+        uint32_t depthPitch;
+    };
+    using MapResourceFn   = void(__fastcall*)(uintptr_t dev, uintptr_t res, uint32_t subres, uint32_t mapType, MappedSubresource* outMapped);
+    using UnmapResourceFn = void(__fastcall*)(uintptr_t dev, uintptr_t res, uint32_t subres);
+    const auto mapFn      = reinterpret_cast<MapResourceFn>(mapAddr);
+    const auto unmapFn    = reinterpret_cast<UnmapResourceFn>(unmapAddr);
+
+    const bool     sameFrame = (backend == g_uiRingLastBackend && frameIdx == g_uiRingLastFrameIdx);
+    const uint32_t slot      = frameIdx & 3u;
+
+    auto uploadArena = [&](uintptr_t arenaPtr, uintptr_t gpuBuf, uint32_t& uploadedBytes) noexcept {
+        if (!sameFrame) {
+            uploadedBytes = 0u;
+        }
+        if (!ru::seh::IsPlausibleUserPtr(arenaPtr) || !ru::seh::IsPlausibleUserPtr(gpuBuf)) {
+            return;
+        }
+        uintptr_t src      = 0u;
+        uint32_t  capacity = 0u;
+        uint32_t  used     = 0u;
+        if (!ru::seh::SafeReadPtr(arenaPtr + 0x00ULL, src) ||
+            !ru::seh::SafeReadU32(arenaPtr + 0x08ULL, capacity) ||
+            !ru::seh::SafeReadU32(arenaPtr + 0x14ULL, used) ||
+            capacity == 0u ||
+            !ru::seh::IsPlausibleUserPtr(src)) {
+            return;
+        }
+        const uint32_t clampedUsed = (std::min)(used, capacity);
+        if (clampedUsed == 0u) {
+            return;
+        }
+        if (clampedUsed < uploadedBytes) {
+            uploadedBytes = 0u;
+        }
+        if (sameFrame && clampedUsed <= uploadedBytes) {
+            return;
+        }
+        // VB/IB arenas use 1-byte and 2-byte alignment (0x140665E34/0x140665E80), so track
+        // exact byte offsets rather than rounding uploadedBytes up to 16 bytes.
+        const bool     useNoOverwrite = sameFrame && uploadedBytes > 0u && uploadedBytes < clampedUsed;
+        const uint32_t mapType        = useNoOverwrite ? 5u : 4u; // WRITE_NO_OVERWRITE : WRITE_DISCARD
+        const uint32_t offset         = useNoOverwrite ? uploadedBytes : 0u;
+        const uint32_t copyBytes      = clampedUsed - offset;
+
+        MappedSubresource mapped{};
+        mapFn(renderDev, gpuBuf, 0u, mapType, &mapped);
+        if (mapped.pData != nullptr) {
+            std::memcpy(
+                static_cast<uint8_t*>(mapped.pData) + offset,
+                reinterpret_cast<const uint8_t*>(src) + offset,
+                copyBytes);
+            uploadedBytes = clampedUsed;
+        }
+        unmapFn(renderDev, gpuBuf, 0u);
+    };
+
+    uintptr_t vbArena = 0u;
+    uintptr_t vbBuf   = 0u;
+    uintptr_t ibArena = 0u;
+    uintptr_t ibBuf   = 0u;
+    (void)ru::seh::SafeReadPtr(uiSys + 0xB0ULL, vbArena);
+    (void)ru::seh::SafeReadPtr(backend + static_cast<uintptr_t>(slot) * 8ULL + 0xC5F8ULL, vbBuf);
+    uploadArena(vbArena, vbBuf, g_uiRingUploadedVb);
+
+    (void)ru::seh::SafeReadPtr(uiSys + 0xB8ULL, ibArena);
+    (void)ru::seh::SafeReadPtr(backend + static_cast<uintptr_t>(slot) * 8ULL + 0xC618ULL, ibBuf);
+    uploadArena(ibArena, ibBuf, g_uiRingUploadedIb);
+
+    g_uiRingLastBackend  = backend;
+    g_uiRingLastFrameIdx = frameIdx;
+    (void)ru::seh::WriteFieldSafeNoProtect<uint8_t>(backend + 0xC638ULL, 0u);
+}
+
 } // namespace
 
 void InstallScaleformFixes() {
@@ -752,15 +981,118 @@ void InstallScaleformFixes() {
         }
     }
     log::Info("ScaleformFix (UI-04): installed (onViewportResize=%d, setSafeArea=%d).", resizeOk ? 1 : 0, safeAreaOk ? 1 : 0);
+
+    // 7. UIRenderBackend state dirty bits, RT batch flush/guards & depth underflow (UI-03)
+    bool uiBlendOk = false;
+    bool uiStencilOk = false;
+    if (hooks::VerifyFunctionPdataContaining(
+            kAddrUiBlendDirtySite, kAddrUiApplyStateBegin, kAddrUiApplyStateEnd, "UIRenderBackend::applyRenderState_chunk1", true)) {
+        if (mem::PatchBytesVerified(
+                kAddrUiBlendDirtySite, kOrigUiBlendDirty, kPatchUiBlendDirty, sizeof(kOrigUiBlendDirty),
+                "UIRenderBackend blendOp dirty bits")) {
+            g_uiStateBlendPatchApplied.store(true, std::memory_order_release);
+            uiBlendOk = true;
+        }
+    }
+    if (hooks::VerifyFunctionPdataContaining(
+            kAddrUiStencilDirtySite, kAddrUiApplyStateBegin, kAddrUiApplyStateEnd, "UIRenderBackend::applyRenderState_chunk1", true)) {
+        if (mem::PatchBytesVerified(
+                kAddrUiStencilDirtySite, kOrigUiStencilDirty, kPatchUiStencilDirty, sizeof(kOrigUiStencilDirty),
+                "UIRenderBackend stencilPassOp dirty bit")) {
+            g_uiStateStencilPatchApplied.store(true, std::memory_order_release);
+            uiStencilOk = true;
+        }
+    }
+
+    const bool flushVerified = hooks::VerifyFunctionPdataAndPrologue(
+        kAddrUiFlushBatchBegin, kAddrUiFlushBatchEnd, kSigUiFlushBatch, sizeof(kSigUiFlushBatch),
+        "UIRender::flushBatch");
+    g_uiFlushBatchVerified.store(flushVerified, std::memory_order_release);
+
+    bool setRtOk = false;
+    if (flushVerified &&
+        hooks::VerifyFunctionPdataAndPrologue(
+            kAddrUiSetRtBegin, kAddrUiSetRtEnd, kSigUiSetRt, sizeof(kSigUiSetRt),
+            "UIRenderer::setRenderTarget")) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
+        if (tx.AddInlineVerified(
+                g_uiSetRtHook, kAddrUiSetRtBegin, kAddrUiSetRtEnd, kSigUiSetRt, sizeof(kSigUiSetRt),
+                reinterpret_cast<void*>(&Hooked_UiSetRenderTarget), "UIRenderer::setRenderTarget(Flush)", true)) {
+            tx.Commit();
+            setRtOk = true;
+        }
+    }
+
+    bool popRtOk = false;
+    if (hooks::VerifyFunctionPdataAndPrologue(
+            kAddrUiPopRtBegin, kAddrUiPopRtEnd, kSigUiPopRt, sizeof(kSigUiPopRt),
+            "UIRenderer::popRenderTarget")) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
+        if (tx.AddInlineVerified(
+                g_uiPopRtHook, kAddrUiPopRtBegin, kAddrUiPopRtEnd, kSigUiPopRt, sizeof(kSigUiPopRt),
+                reinterpret_cast<void*>(&Hooked_UiPopRenderTarget), "UIRenderer::popRenderTarget(Flush+Guard)", true)) {
+            tx.Commit();
+            popRtOk = true;
+        }
+    }
+
+    bool endDepthOk = false;
+    if (hooks::VerifyFunctionPdataContaining(
+            kAddrUiEndDepthSite, kAddrUiEndDepthBegin, kAddrUiEndDepthEnd, "UIRender::endDepthTestedUI", true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
+        if (tx.AddMidVerified(
+                g_uiEndDepthGuardHook, kAddrUiEndDepthSite, kSigUiEndDepth, sizeof(kSigUiEndDepth),
+                &OnUiEndDepthTestedGuardMid, "UIRender::endDepthTestedUI(UnderflowGuard)")) {
+            tx.Commit();
+            endDepthOk = true;
+        }
+    }
+
+    // 8. UIRenderBackend::uploadRingBuffers incremental WRITE_NO_OVERWRITE (BW-11)
+    bool ringUploadOk = false;
+    if (hooks::VerifyFunctionPdataAndPrologue(
+            kAddrUiUploadRingBegin, kAddrUiUploadRingEnd, kSigUiUploadRing, sizeof(kSigUiUploadRing),
+            "UIRenderBackend::uploadRingBuffers")) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
+        if (tx.AddInlineVerified(
+                g_uiUploadRingBuffersHook, kAddrUiUploadRingBegin, kAddrUiUploadRingEnd,
+                kSigUiUploadRing, sizeof(kSigUiUploadRing),
+                reinterpret_cast<void*>(&Hooked_UiUploadRingBuffers),
+                "UIRenderBackend::uploadRingBuffers(Incremental)", true)) {
+            tx.Commit();
+            ringUploadOk = true;
+        }
+    }
+    log::Info("ScaleformFix: UIRenderBackend fixes installed (blendBits=%d, stencilBit=%d, setRt=%d, popRt=%d, endDepth=%d, ringUpload=%d).",
+              uiBlendOk ? 1 : 0, uiStencilOk ? 1 : 0, setRtOk ? 1 : 0, popRtOk ? 1 : 0,
+              endDepthOk ? 1 : 0, ringUploadOk ? 1 : 0);
 }
 
 void ShutdownScaleformFixes() {
+    if (g_uiStateStencilPatchApplied.exchange(false, std::memory_order_acq_rel)) {
+        (void)mem::PatchBytesVerified(
+            kAddrUiStencilDirtySite, kPatchUiStencilDirty, kOrigUiStencilDirty, sizeof(kOrigUiStencilDirty),
+            "UIRenderBackend stencilPassOp dirty bit restore");
+    }
+    if (g_uiStateBlendPatchApplied.exchange(false, std::memory_order_acq_rel)) {
+        (void)mem::PatchBytesVerified(
+            kAddrUiBlendDirtySite, kPatchUiBlendDirty, kOrigUiBlendDirty, sizeof(kOrigUiBlendDirty),
+            "UIRenderBackend blendOp dirty bits restore");
+    }
     if (g_threatLocPatchApplied.exchange(false, std::memory_order_acq_rel)) {
         (void)mem::PatchBytesVerified(
             kAddrThreatLocY1Store, kPatchThreatLocY1Nop, kOrigThreatLocY1Store, sizeof(kOrigThreatLocY1Store),
             "ThreatLocatorWidget rect.y1 restore");
     }
-    if (*g_uiSetSafeAreaHook)      (void)g_uiSetSafeAreaHook->disable();
+    if (*g_uiUploadRingBuffersHook) (void)g_uiUploadRingBuffersHook->disable();
+    if (*g_uiEndDepthGuardHook)     (void)g_uiEndDepthGuardHook->disable();
+    if (*g_uiPopRtHook)             (void)g_uiPopRtHook->disable();
+    if (*g_uiSetRtHook)             (void)g_uiSetRtHook->disable();
+    if (*g_uiSetSafeAreaHook)       (void)g_uiSetSafeAreaHook->disable();
     if (*g_uiViewportResizeHook)   (void)g_uiViewportResizeHook->disable();
     if (*g_truncTextLoopGuardHook) (void)g_truncTextLoopGuardHook->disable();
     if (*g_bitmapSeqGuardHook)     (void)g_bitmapSeqGuardHook->disable();
@@ -771,7 +1103,11 @@ void ShutdownScaleformFixes() {
     if (*g_beginGradAllocHook)     (void)g_beginGradAllocHook->disable();
 
     if (hooks::DrainActiveCalls(g_activeScaleformCalls, 250)) {
-        if (*g_uiSetSafeAreaHook)      g_uiSetSafeAreaHook->reset();
+        if (*g_uiUploadRingBuffersHook) g_uiUploadRingBuffersHook->reset();
+        if (*g_uiEndDepthGuardHook)     g_uiEndDepthGuardHook->reset();
+        if (*g_uiPopRtHook)             g_uiPopRtHook->reset();
+        if (*g_uiSetRtHook)             g_uiSetRtHook->reset();
+        if (*g_uiSetSafeAreaHook)       g_uiSetSafeAreaHook->reset();
         if (*g_uiViewportResizeHook)   g_uiViewportResizeHook->reset();
         if (*g_truncTextLoopGuardHook) g_truncTextLoopGuardHook->reset();
         if (*g_bitmapSeqGuardHook)     g_bitmapSeqGuardHook->reset();
@@ -781,8 +1117,13 @@ void ShutdownScaleformFixes() {
         if (*g_beginGradLoopHook)   g_beginGradLoopHook->reset();
         if (*g_beginGradAllocHook)  g_beginGradAllocHook->reset();
         g_gasHelpersVerified.store(false, std::memory_order_release);
+        g_uiFlushBatchVerified.store(false, std::memory_order_release);
         g_movieAdvanceSlots.fill(MovieAdvanceSlot{});
-        g_movieUseSeq = 0u;
+        g_movieUseSeq        = 0u;
+        g_uiRingLastBackend  = 0u;
+        g_uiRingLastFrameIdx = 0xFFFFFFFFu;
+        g_uiRingUploadedVb   = 0u;
+        g_uiRingUploadedIb   = 0u;
     } else {
         log::Warn("ScaleformFix: shutdown drain timed out; retaining disabled trampolines.");
     }
