@@ -211,6 +211,13 @@ constexpr uint8_t   kPrologueVehicleSelectLod[16] = {
     0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x49
 };
 
+// WLD-05: VehicleRenderHandler::submitVehicleMesh_chunk1 calls 0x1406094F0 which copies 16 bytes
+// from rdx ([rsp + 0x30..0x3F]), while caller only initializes 12 bytes ([rsp + 0x30..0x3B]).
+constexpr uintptr_t kAddrVehicleStencilChunkBegin = 0x1407BBDD2ULL;
+constexpr uintptr_t kAddrVehicleStencilChunkEnd   = 0x1407BCBE6ULL;
+constexpr uintptr_t kAddrVehicleStencilCallSite   = 0x1407BCB51ULL;
+constexpr uint8_t   kSigVehicleStencilCall[5]     = { 0xE8, 0x9A, 0xC9, 0xE4, 0xFF }; // call 0x1406094f0
+
 // Entity / component member offsets:
 constexpr size_t kOffCompCollectionPtr         = 0x008ULL; // Component::m_collection ([col + 0x00] = owner Entity*)
 constexpr size_t kOffEntityBus                 = 0x020ULL; // Entity::m_entityBus (SequenceEntity, ValueTrackingEntity)
@@ -423,6 +430,47 @@ ru::NoDestruct<SafetyHookInline> g_hookLightPostPhysSync{};
 ru::NoDestruct<SafetyHookInline> g_hookBucketEntitiesByType{};
 ru::NoDestruct<SafetyHookMid>    g_hookVehicleExtractMainVis{};
 ru::NoDestruct<SafetyHookInline> g_hookVehicleSelectLod{};
+ru::NoDestruct<SafetyHookMid>    g_hookVehicleStencilZero{};
+
+// WLD-05: per-frame deduplication for in-place SH probe scaling in VehicleRenderHandler::selectLod.
+struct ShScaleDedupSlot {
+    uint64_t  epoch = 0u;
+    uintptr_t shPtr = 0u;
+};
+constexpr size_t         kShDedupTableSize = 256u;
+SRWLOCK                  g_shDedupLock = SRWLOCK_INIT;
+std::atomic<uint64_t>    g_shDedupFrameEpoch{1u};
+ShScaleDedupSlot         g_shDedupTable[kShDedupTableSize]{};
+
+size_t ShDedupHashSlot(uintptr_t shPtr) noexcept {
+    return ((shPtr >> 4) ^ (shPtr >> 11) ^ (shPtr >> 18)) & (kShDedupTableSize - 1u);
+}
+
+bool ShDedupContainsLocked(uint64_t epoch, uintptr_t shPtr) noexcept {
+    const size_t start = ShDedupHashSlot(shPtr);
+    for (size_t i = 0u; i < kShDedupTableSize; ++i) {
+        const ShScaleDedupSlot& slot = g_shDedupTable[(start + i) & (kShDedupTableSize - 1u)];
+        if (slot.epoch != epoch) {
+            return false;
+        }
+        if (slot.shPtr == shPtr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void ShDedupInsertLocked(uint64_t epoch, uintptr_t shPtr) noexcept {
+    const size_t start = ShDedupHashSlot(shPtr);
+    for (size_t i = 0u; i < kShDedupTableSize; ++i) {
+        ShScaleDedupSlot& slot = g_shDedupTable[(start + i) & (kShDedupTableSize - 1u)];
+        if (slot.epoch != epoch || slot.shPtr == shPtr) {
+            slot.epoch = epoch;
+            slot.shPtr = shPtr;
+            return;
+        }
+    }
+}
 
 SRWLOCK g_worldLock = SRWLOCK_INIT;
 std::atomic<bool> g_worldHooksInstalled{false};
@@ -3379,6 +3427,68 @@ void ForcePlayerCarLod0Seh(
     }
 }
 
+bool ReadVehicleShScaleInfoSeh(
+    void* renderBatch,
+    void* snap,
+    uintptr_t& outShPtr,
+    float& outScale,
+    float (&outSaved)[12]) noexcept {
+    outShPtr = 0u;
+    outScale = 1.0f;
+    const uintptr_t batchAddr = reinterpret_cast<uintptr_t>(renderBatch);
+    const uintptr_t snapAddr  = reinterpret_cast<uintptr_t>(snap);
+    if (!ru::seh::IsPlausibleUserPtr(batchAddr) || !ru::seh::IsPlausibleUserPtr(snapAddr)) {
+        return false;
+    }
+    __try {
+        const uintptr_t shPtr = *reinterpret_cast<const uintptr_t*>(snapAddr + 0x60ULL);
+        if (!ru::seh::IsPlausibleUserPtr(shPtr) || (shPtr & 0xFULL) != 0ULL) {
+            return false;
+        }
+        const uintptr_t ctx10 = *reinterpret_cast<const uintptr_t*>(batchAddr + 0x10ULL);
+        if (!ru::seh::IsPlausibleUserPtr(ctx10)) {
+            return false;
+        }
+        const uintptr_t ctx18 = *reinterpret_cast<const uintptr_t*>(ctx10 + 0x18ULL);
+        if (!ru::seh::IsPlausibleUserPtr(ctx18)) {
+            return false;
+        }
+        const float scale = *reinterpret_cast<const float*>(ctx18 + 0xD44ULL);
+        if (!std::isfinite(scale) || scale == 1.0f) {
+            return false;
+        }
+        std::memcpy(outSaved, reinterpret_cast<const void*>(shPtr), sizeof(outSaved));
+        outShPtr = shPtr;
+        outScale = scale;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outShPtr = 0u;
+        outScale = 1.0f;
+        return false;
+    }
+}
+
+void RestoreVehicleShCoeffsSeh(uintptr_t shPtr, const float (&saved)[12]) noexcept {
+    __try {
+        std::memcpy(reinterpret_cast<void*>(shPtr), saved, sizeof(saved));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+bool VehicleShCoeffsChangedSeh(uintptr_t shPtr, const float (&saved)[12]) noexcept {
+    __try {
+        return std::memcmp(reinterpret_cast<const void*>(shPtr), saved, sizeof(saved)) != 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void OnVehicleStencilZeroMid(SafetyHookContext& ctx) {
+    WorldHookCallGuard guard(g_worldActiveHookCalls);
+    // WLD-05: zero the 4 uninitialized trailing bytes [rdx+0x0C..0x0F] of the 16B stencil descriptor.
+    (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(ctx.rdx + 0x0CULL, 0u);
+}
+
 void __fastcall Hook_VehicleSubmit_SelectLod(
     void* vehicleRenderHandler,
     void* renderBatch,
@@ -3387,10 +3497,39 @@ void __fastcall Hook_VehicleSubmit_SelectLod(
     void* passInfo,
     uint64_t passDrawFlags) {
     WorldHookCallGuard guard(g_worldActiveHookCalls);
+
+    // WLD-05: VehicleRenderHandler::selectLod scales *(float**)(snap+0x60) in place on every pass.
+    // Deduplicate per frame epoch so multi-pass views (envmap/planar/main) do not apply scale^N.
+    uintptr_t shPtr = 0u;
+    float shScale = 1.0f;
+    float savedSh[12]{};
+    bool restoreShAfter = false;
+    bool checkRecordSh  = false;
+    const uint64_t epoch = g_shDedupFrameEpoch.load(std::memory_order_acquire);
+    if (ReadVehicleShScaleInfoSeh(renderBatch, snap, shPtr, shScale, savedSh)) {
+        AcquireSRWLockShared(&g_shDedupLock);
+        const bool alreadyScaled = ShDedupContainsLocked(epoch, shPtr);
+        ReleaseSRWLockShared(&g_shDedupLock);
+        if (alreadyScaled) {
+            restoreShAfter = true;
+        } else {
+            checkRecordSh = true;
+        }
+    }
+
     if (*g_hookVehicleSelectLod) {
         g_hookVehicleSelectLod->fastcall<void>(
             vehicleRenderHandler, renderBatch, snap, meshDrawArgs, passInfo, passDrawFlags);
     }
+
+    if (restoreShAfter) {
+        RestoreVehicleShCoeffsSeh(shPtr, savedSh);
+    } else if (checkRecordSh && VehicleShCoeffsChangedSeh(shPtr, savedSh)) {
+        AcquireSRWLockExclusive(&g_shDedupLock);
+        ShDedupInsertLocked(epoch, shPtr);
+        ReleaseSRWLockExclusive(&g_shDedupLock);
+    }
+
     if (g_worldActive.load(std::memory_order_acquire)) {
         ForcePlayerCarLod0Seh(vehicleRenderHandler, snap, meshDrawArgs, passInfo);
     }
@@ -3521,6 +3660,29 @@ void InstallPhotoModeWorld() noexcept {
         kPrologueVehicleSelectLod, reinterpret_cast<void*>(&Hook_VehicleSubmit_SelectLod),
         "VehicleRenderHandler::selectVehicleLod");
 
+    bool okVehStencil = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrVehicleStencilCallSite,
+            kAddrVehicleStencilChunkBegin,
+            kAddrVehicleStencilChunkEnd,
+            "VehicleRenderHandler::submitVehicleMesh(stencilDesc)",
+            true)) {
+        ru::hooks::HookTransaction stencilTx;
+        stencilTx.SetDrainCounter(&g_worldActiveHookCalls, 200);
+        if (stencilTx.AddMidVerified(
+                g_hookVehicleStencilZero,
+                kAddrVehicleStencilCallSite,
+                kSigVehicleStencilCall,
+                sizeof(kSigVehicleStencilCall),
+                &OnVehicleStencilZeroMid,
+                "VehicleRenderHandler::submitVehicleMesh(stencilDesc)")) {
+            stencilTx.Commit();
+            okVehStencil = true;
+        } else {
+            stencilTx.Rollback();
+        }
+    }
+
     bool okVehMainVis = false;
     if (ru::hooks::VerifyFunctionPdataContaining(
             kAddrVehicleExtractMainVisSite,
@@ -3570,11 +3732,15 @@ void InstallPhotoModeWorld() noexcept {
 
     g_worldHooksInstalled.store(true, std::memory_order_release);
     ru::log::Info(
-        "PhotoModeWorld: installed hooks (todUpd=%d todBlend=%d weather=%d driver=%d light=%d carCull=%d/%d carLod=%d seq=%d floatTrack=%d valTrack=%d).",
+        "PhotoModeWorld: installed hooks (todUpd=%d todBlend=%d weather=%d driver=%d light=%d carCull=%d/%d carLod=%d stencil=%d seq=%d floatTrack=%d valTrack=%d).",
         okTodUpd ? 1 : 0, okTodBlend ? 1 : 0, okWeather ? 1 : 0,
         okDriver ? 1 : 0, okLight ? 1 : 0,
-        okBucketCull ? 1 : 0, okVehMainVis ? 1 : 0, okVehLod ? 1 : 0,
+        okBucketCull ? 1 : 0, okVehMainVis ? 1 : 0, okVehLod ? 1 : 0, okVehStencil ? 1 : 0,
         okSeq ? 1 : 0, okFloatTrack ? 1 : 0, okValTrack ? 1 : 0);
+}
+
+void NotifyVehicleShRenderFrame() noexcept {
+    g_shDedupFrameEpoch.fetch_add(1u, std::memory_order_release);
 }
 
 void OnVemUpdateStatesPostHook(void* vem) noexcept {
@@ -3630,6 +3796,9 @@ void ShutdownPhotoModeWorld() noexcept {
         return;
     }
 
+    if (*g_hookVehicleStencilZero) {
+        (void)g_hookVehicleStencilZero->disable();
+    }
     if (*g_hookVehicleSelectLod) {
         (void)g_hookVehicleSelectLod->disable();
     }
@@ -3656,6 +3825,9 @@ void ShutdownPhotoModeWorld() noexcept {
     }
 
     if (ru::hooks::DrainActiveCalls(g_worldActiveHookCalls, 200)) {
+        if (*g_hookVehicleStencilZero) {
+            g_hookVehicleStencilZero->reset();
+        }
         if (*g_hookVehicleSelectLod) {
             g_hookVehicleSelectLod->reset();
         }

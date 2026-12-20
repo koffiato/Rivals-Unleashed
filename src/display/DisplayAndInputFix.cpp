@@ -12,6 +12,7 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "frostbite/Types.h"
+#include "photomode/PhotoModeWorld.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -2097,6 +2098,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
     }
     if ((Flags & DXGI_PRESENT_TEST) == 0) {
         ru::diag::NotifyPresentFrame(cachedHwnd);
+        ru::photomode::NotifyVehicleShRenderFrame();
         if (!g_isSwapChainExclusive.load(std::memory_order_acquire)) {
             uint32_t guard = g_fsExitGuardFrames.load(std::memory_order_relaxed);
             while (guard > 0u) {
