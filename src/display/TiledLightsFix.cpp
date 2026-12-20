@@ -60,7 +60,7 @@ constexpr uintptr_t kOffDx11CtxShaderId           = 0x1F4CULL;
 constexpr uintptr_t kOffPassParamsTwoUav          = 0x00D1ULL;
 constexpr uintptr_t kOffLightRendererWrs          = 0x0218ULL;
 constexpr uintptr_t kOffWrsMultisampleCount       = 0x00A0ULL;
-constexpr uintptr_t kOffWrsTiledPermFlags         = 0x0188ULL;
+constexpr uintptr_t kOffWrsGBufferLayout          = 0x0188ULL; // 0/1 = 4-MRT retail layout, 2 = split-specular 2-MRT
 
 // Optimized SM 5.0 replacement for DeferredPointLightCS (f9f34547 1-UAV & 2db676e3 2-UAV SSSS):
 //   - True 6-plane tile frustum culling (eliminates < 8 px interior light pop-out).
@@ -471,17 +471,18 @@ void OnDrawTiledCsDispatchMid(SafetyHookContext& ctx) noexcept {
         return;
     }
 
-    // Only replace non-MSAA Texture2D permutations (f9f34547 1-UAV / 2db676e3 2-UAV SSSS).
+    // Only replace non-MSAA Texture2D 4-MRT permutations (f9f34547 1-UAV / 2db676e3 2-UAV SSSS).
     // Verified at 0x1406DE11C..0x1406DE14B: perm = (([wrs+0x188] << 4 | [wrs+0xA0]) << 1) | twoUav.
+    // Retail NFS Rivals uses GBufferLayout (+0x188) = 1 (layout 2 is split-specular 2-MRT).
     uintptr_t wrsAddr = 0u;
     uint32_t msaaCount = 0u;
-    uint32_t permFlagsWord = 0u;
+    uint32_t gbufLayout = 0u;
     if (!ru::seh::SafeReadPtr(lightRenderer + kOffLightRendererWrs, wrsAddr) ||
         !ru::seh::IsPlausibleUserPtr(wrsAddr) ||
         !ru::seh::SafeReadU32(wrsAddr + kOffWrsMultisampleCount, msaaCount) ||
-        !ru::seh::SafeReadU32(wrsAddr + kOffWrsTiledPermFlags, permFlagsWord) ||
+        !ru::seh::SafeReadU32(wrsAddr + kOffWrsGBufferLayout, gbufLayout) ||
         msaaCount > 1u ||
-        (permFlagsWord & 0xFFFFu) != 0u) {
+        (gbufLayout & 0xFFFFu) >= 2u) {
         return;
     }
 
