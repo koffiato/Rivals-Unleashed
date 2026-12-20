@@ -493,7 +493,9 @@ Fixes shipped physics, camera, particle, breakable debris, open-world streaming,
   - lowers `CameraGameplayShake::update`'s `0.001f` skip guard to `1e-6f` and re-clamps substep `dt` per iteration so deep slow-mo never freezes shake and partial frames never overshoot
   - scales `TorusTransposerEntity` by active Cinebot `dt` and replaces its linear spring solver with exponential `1 - (1 - w)^(dt * 30)` to stop 20x slow-mo spin and 2.44x spring lag
   - clamps `ExternalDriving` spring, FOV, and `dt * 7.2`/`dt * 6.0` hitch lerps against inversion and replaces `[-240*dt, +240*dt]` longitudinal spring clamping with fixed `[-8, +8] m`
-  - guards zero-`dt` divisions in `FPSCamera` and `CinebotDamperEntity` against pause NaNs and fixes `CameraCloudControllerEntity`'s `33.0f`-second clamp typo to `0.033f` seconds
+  - guards zero-`dt` divisions in `FPSCamera` and `CinebotDamperEntity` against pause NaNs, guards zero-duration divisions in `CameraFovController::update`, and fixes `CameraCloudControllerEntity`'s `33.0f`-second clamp typo to `0.033f` seconds
+  - syncs live viewport aspect ratio into `ClientCameraView::m_renderView` and `buildFrustum` to eliminate 4:3 VFX culling at 16:9 and ultrawide resolutions (`CAM-01`)
+  - resets `GameViewDesc.m_prevView` on active camera switches to prevent 1-frame motion-blur and temporal reprojection spikes (`CAM-02`)
 - Fixes wheel visual, turbo FX, and loose body-part bugs
   - gives FL and FR wheels independent steer smoothing states in `RaceVehicle::updateWheelVisuals` with exponential `dt` decay to eliminate asymmetric front steering
   - fixes wrong active-flag offsets (`+0x609/+0x611` to `+0x60A/+0x612`) in `ClientFxComponentProxy::updateTurboAndAccessoryEffects`
@@ -509,6 +511,8 @@ Fixes shipped physics, camera, particle, breakable debris, open-world streaming,
 - Improves breakable props, destruction budgets, and flying debris so impacts feel responsive at high FPS
   - raises breakable launch-speed cap from `80 mph` to `~246 mph` (`110 m/s`) and Havok debris activation budget from `2..6` to `8..16` pieces/frame
   - reorders `DebrisManager::update` to poll Havok transforms before pushing mesh instances to eliminate 1-frame render lag
+  - seeds `DebrisManager::pollPhysicsTransforms` stack transform from the entity's existing transform on skipped polls so uninitialized stack data never overwrites debris (`WLD-03`)
+  - replaces `O(N^2)` sorted-vector erases in `DecalManager::flushDeferredDestroys` with `O(N + D log D)` sorting and single-pass compaction under the same exclusive SRWLOCK (`STUT-17`)
   - drains the deferred debris collision-layer queue at most once per frame and scales its 3-retry cap (`3..250`) by render `dt` to keep vanilla's 100 ms separation window without ghosting shards
   - bounds `DeferredMemberCreator` and `DeferredMemberDestroyer` under a shared frame-keyed QPC budget with overshoot amortization above 60 FPS and adds capacity loop guards on `ClientStaticModelGroupEntity` to prevent destruction spikes and infinite loops
 
@@ -520,6 +524,17 @@ Fixes shipped physics, camera, particle, breakable debris, open-world streaming,
   - initializes streaming Enlighten GI atlas textures (`0x00` chroma/luma, `0xFF` direction) in `EnlightenDatabase::ctor` to eliminate cyan/pink distant-mountain VRAM corruption
   - replaces blocking spotlight visibility `MAP_READ` calls with a 4-slot async staging ring so `Dx11Render` never stalls waiting on the GPU
   - defers radiosity atlas uploads by up to 3 frames when the solver job is still running and joins in-flight jobs in `EnlightenRuntime::~dtor` and `removeDatabase` to prevent stalls and UAFs
+  - caches `Enlighten::DetectCpuSimdFlags` once with `_xgetbv(0)` OS AVX validation to avoid redundant `cpuid` execution during radiosity solves
+- Fixes vegetation, vehicle rendering, ColorGrading, world teardown, and DX11 RHI bugs (`VegetationFix`, `PhotoModeWorld`, `PhotoModeEffects`, `RendererParticleFix`, `Dx11RhiOpt`)
+  - fixes missing parentheses in `VegetationRenderer::computeLodDissolveFactor`, bounds and corrects the `VegetationSystem::clientUpdateJobWorker` deactivation loop to stop `m_clientSimState` leaks, and fixes `breakPartAndSpawnPhysics`'s `or cl, 4` typo to `test cl, 4` (`WLD-01`)
+  - deduplicates per-frame in-place vehicle SH probe scaling in `VehicleRenderHandler::selectLod` across multi-pass views and zeroes the 4 uninitialized trailing bytes of the 16-byte stencil descriptor in `submitVehicleMesh` (`WLD-05`)
+  - clamps `ColorGradingState::update_chunk2` and `update_chunk3` LUT copies to 8 entries to prevent stack buffer overflows (`REND-01`)
+  - guards NULL and expired weak-pointer dereferences in `ClientLightComponent::onUnspawn`, `ClientLensFlareComponent::onUnspawn`, and `ClientStaticModelGroupMember::destroyRenderInstances`
+  - passes the populated `D3D11_UNORDERED_ACCESS_VIEW_DESC` for texture UAVs in `DxRenderRwBufferView::ctor` and guards NULL output/screen pointers in `Dx11SwapChain::createSwapChain` and `handleWindowMessage`
+  - guards `ShaderParamsComponentCreator::create`'s 16-slot array overflow and `EffectManager::getOrCreatePoolSlot` empty pools (`WLD-06`)
+  - syncs `MeshModel::setTransform` from `ClientDynamicModelEntity::onTransformChanged` and applies `fabs()` on `ClientStaticModelEntity::ctor`'s scale-deviation flag check (`WLD-07`)
+  - fixes `TiledLightsFix`'s `GBufferLayout` (`+0x188`) gate so `DeferredPointLightCS` runs on retail layout `1` (`BW-09`, `REND-02..05`) and fixes `SafetyHook::execute_while_frozen` to use a stack buffer so boot hook installation never deadlocks on the process heap lock
+- Adds progressive `_mm_pause` -> `SwitchToThread` backoff to `JobManager::waitForJobImpl` when work-stealing finds no job (`CPU-08`) and replaces immediate `Sleep(1)` stalls in timed intra-process `EA::Thread::Mutex::Lock` calls with `_mm_pause` -> `SwitchToThread` -> `Sleep(1)` backoff (`CPU-13`)
 - Clones validated NavPower `.bfx` resources into 64-byte-aligned persistent shadows on `bfxSpace::AddResource` in a single pass and frees them only after `RemoveResource` unlinks to eliminate high-FPS AI Worker Thread UAF crashes
 - Replaces `GenericEntityRenderer::collectDrawLists`'s unchecked 256-entry stack buffer with a two-pass arena allocation and OOM NULL guard to prevent stack buffer overflows
 - Guards and paces `TextureStreamingManager` and `MeshStreamingManager` (`StreamingPoolFix`) to stop overflow crashes and driving upload hitches
@@ -536,9 +551,15 @@ Fixes shipped physics, camera, particle, breakable debris, open-world streaming,
   - caps `GASMovieClipProto::BeginGradientFillImpl` stop counts at `0xFFFF` and bounds/null-checks sparse AS2 gradient arrays
   - verifies a NUL terminator in `GASActionBuffer::ProcessDeclDict` before `CreateString` calls `strlen()`
   - paces driving HUD `GFxMovieRoot::Advance` to 60 Hz above 65 FPS while keeping `Display()` every frame and running menus, Hideout, Pause, Photo Mode, and loading screens at native render FPS
+  - fixes zero-height vertical hairlines in `RaceUI::drawFillBox`, stops `ClientUIThreatLocatorWidget::render_chunk2` from overwriting scaled mirror height with raw RT pixel height, guards empty `BitmapSequence::render` arrays, and caps `TruncatableTextField::syncTruncatedText` truncation loops (`UI-01`, `UI-02`)
+  - pins layer 0's owning `SmartRef` across `UISystem::onViewportResize` and `setSafeArea` and guards zero-height division in `VideoSlot::applyAspectViewport` (`UI-04`)
+  - fixes `UIRenderBackend` blendOp and stencilPassOp dirty-bit masks, flushes batches before `UIRenderer::setRenderTarget`/`popRenderTarget` (with empty-stack guard), and guards `UIRender::endDepthTestedUI` underflow
+  - uploads only newly appended VB/IB tail bytes via `D3D11_MAP_WRITE_NO_OVERWRITE` when `UIRenderBackend::uploadRingBuffers` runs multiple times in the same frame (`BW-11`)
 
 ## 13. Diagnostics & Logging
 Provides crash unwinding, frame-stall detection, deadlock-safe logging, and SEH fault tracking.
+- Detects legacy `FramerateUnlocker.asi` or pre-existing JMP hooks on `ExecutionContext::ctor` (`0x14016860D`) on boot and logs a flushed error listing conflicting files to remove
+- Avoids calling `RtlLookupFunctionEntry` on threads suspended inside `ntdll` (including syscall boundaries), recording the leaf caller return address safely from `[Rsp]` instead (`N4`)
 - Arms an `UnhandledExceptionFilter` crash unwinder regardless of `HangWatchdog` so unexpected crashes always log symbolized stack traces, disassembly, registers, and fault info
   - resolves loaded module basenames safely via pre-cached bounds and `GetModuleFileNameA` and includes a static-buffer fast path for `EXCEPTION_STACK_OVERFLOW`
 - Runs a configurable 4.0-second frame-stall watchdog (`HangWatchdog`) to diagnose rendering hangs with per-thread CPU deltas, disassembly, and ntdll-safe 24-frame stack unwinds
