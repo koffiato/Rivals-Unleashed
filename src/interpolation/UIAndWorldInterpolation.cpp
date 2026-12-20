@@ -957,6 +957,7 @@ ru::NoDestruct<SafetyHookMid> s_breakableLaunchClampMidHook{};
 ru::NoDestruct<SafetyHookMid> s_debrisActivateBudgetMidHook{};
 ru::NoDestruct<SafetyHookMid> s_debrisManagerUpdateMidHook{};
 ru::NoDestruct<SafetyHookMid> s_debrisRetryCapMidHook{};
+ru::NoDestruct<SafetyHookMid> s_debrisPollUninitGuardMidHook{};
 
 struct DebrisQueueTimingSlot {
     std::atomic<uintptr_t> queuePtr{0ULL};
@@ -2232,6 +2233,45 @@ void ApplyUIAndWorldInterpolation() {
                 s_debrisRetryCapMidHook,
                 "DebrisQueueRetryCap");
         }
+
+        // WLD-03: DebrisManager::pollPhysicsTransforms skips writing [rsp+0x20..0x5F] when
+        // (rbp->flags & 0xF) != 7, leaving uninitialized stack garbage copied to [rsi+0x00..0x3F].
+        // Seed [origRsp+0x20..0x5F] from the existing transform at [rsi+0x00..0x3F] in that case.
+        constexpr uintptr_t kAddrDebrisPollChunkBeg  = 0x1401D27A8ULL;
+        constexpr uintptr_t kAddrDebrisPollChunkEnd  = 0x1401D296EULL;
+        constexpr uintptr_t kAddrDebrisPollCheckSite = 0x1401D2818ULL;
+        constexpr uint8_t   kSigDebrisPollCheck[9]   = {
+            0x45, 0x0F, 0xB6, 0xF4, // movzx r14d, r12b
+            0x83, 0xE0, 0x0F,       // and eax, 0xf
+            0x3C, 0x07,             // cmp al, 7
+        };
+        if (ru::hooks::VerifyPrologueBytes(
+                kAddrDebrisPollCheckSite, kSigDebrisPollCheck, sizeof(kSigDebrisPollCheck),
+                "DebrisPollUninitGuard")) {
+            TryInstallVerifiedMidHook(
+                kAddrDebrisPollCheckSite,
+                kAddrDebrisPollChunkBeg,
+                kAddrDebrisPollChunkEnd,
+                [](SafetyHookContext& ctx) {
+                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+                    if ((ctx.rax & 0xFULL) == 7ULL || !ru::seh::IsPlausibleUserPtr(ctx.rsi)) {
+                        return;
+                    }
+                    uintptr_t existingTransform[8]{};
+                    for (size_t i = 0u; i < 8u; ++i) {
+                        if (!ru::seh::SafeReadPtr(ctx.rsi + i * sizeof(uintptr_t), existingTransform[i])) {
+                            return;
+                        }
+                    }
+                    const uintptr_t origRsp = ctx.rsp + sizeof(uintptr_t);
+                    for (size_t i = 0u; i < 8u; ++i) {
+                        (void)ru::seh::WriteFieldSafeNoProtect<uintptr_t>(
+                            origRsp + 0x20ULL + i * sizeof(uintptr_t), existingTransform[i]);
+                    }
+                },
+                s_debrisPollUninitGuardMidHook,
+                "DebrisPollUninitGuard");
+        }
     }
 
     // Client::update (0x140281470..0x140281D07) skips Client::updateInput on ticks == 0 render
@@ -2364,6 +2404,7 @@ void ShutdownUIAndWorldInterpolation() {
         &s_screenEffectCtorHook,
     };
     ru::NoDestruct<SafetyHookMid>* const kMidHooks[] = {
+        &s_debrisPollUninitGuardMidHook,
         &s_debrisRetryCapMidHook,
         &s_debrisManagerUpdateMidHook,
         &s_debrisActivateBudgetMidHook,

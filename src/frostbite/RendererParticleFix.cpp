@@ -270,7 +270,60 @@ ru::NoDestruct<SafetyHookMid>    g_destrCreatorBudgetHook{};
 ru::NoDestruct<SafetyHookMid>    g_destrDestroyerBudgetHook{};
 ru::NoDestruct<SafetyHookMid>    g_staticModelOnEventLoopHook{};
 ru::NoDestruct<SafetyHookMid>    g_staticModelOnPropLoopHook{};
+ru::NoDestruct<SafetyHookMid>    g_lightUnspawnGuardHook{};
+ru::NoDestruct<SafetyHookMid>    g_lensFlareUnspawnGuardHook{};
+ru::NoDestruct<SafetyHookMid>    g_staticModelGroupMeshGuardHook{};
 std::atomic<uint32_t>            g_activeVfxMiscCalls{0u};
+
+// Guard unchecked NULL / expired weak-pointer dereferences during light/flare unspawn and StaticModelGroup teardown.
+constexpr uintptr_t kAddrLightUnspawnBegin        = 0x140336000ULL;
+constexpr uintptr_t kAddrLightUnspawnEnd          = 0x140336049ULL;
+constexpr uintptr_t kAddrLightUnspawnDeref        = 0x140336023ULL;
+constexpr uintptr_t kAddrLightUnspawnSkip         = 0x14033602CULL;
+constexpr uint8_t   kSigLightUnspawnDeref[9]      = {
+    0x48, 0x8B, 0x51, 0x20, 0xE8, 0xE4, 0x63, 0xEE, 0xFF, // mov rdx, [rcx+0x20]; call 0x14021c410
+};
+
+constexpr uintptr_t kAddrLensFlareUnspawnBegin    = 0x140335FB0ULL;
+constexpr uintptr_t kAddrLensFlareUnspawnEnd      = 0x140335FF9ULL;
+constexpr uintptr_t kAddrLensFlareUnspawnDeref    = 0x140335FD3ULL;
+constexpr uintptr_t kAddrLensFlareUnspawnSkip     = 0x140335FDCULL;
+constexpr uint8_t   kSigLensFlareUnspawnDeref[9]  = {
+    0x48, 0x8B, 0x51, 0x20, 0xE8, 0x34, 0x64, 0xEE, 0xFF, // mov rdx, [rcx+0x20]; call 0x14021c410
+};
+
+constexpr uintptr_t kAddrSmGroupDestroyBegin      = 0x14026C2D0ULL;
+constexpr uintptr_t kAddrSmGroupDestroyEnd        = 0x14026C62DULL;
+constexpr uintptr_t kAddrSmGroupMeshDeref         = 0x14026C4DDULL;
+constexpr uintptr_t kAddrSmGroupMeshSkip          = 0x14026C513ULL;
+constexpr uint8_t   kSigSmGroupMeshDeref[13]      = {
+    0x49, 0x8B, 0x47, 0x18, 0x48, 0x8B, 0x48, 0x48,
+    0x48, 0x8B, 0x01, 0xFF, 0x10,
+};
+
+void OnLightUnspawnDerefGuardMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVfxMiscCalls);
+    if (ctx.rcx == 0u || !seh::IsPlausibleUserPtr(ctx.rcx)) {
+        ctx.rip = kAddrLightUnspawnSkip;
+    }
+}
+
+void OnLensFlareUnspawnDerefGuardMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVfxMiscCalls);
+    if (ctx.rcx == 0u || !seh::IsPlausibleUserPtr(ctx.rcx)) {
+        ctx.rip = kAddrLensFlareUnspawnSkip;
+    }
+}
+
+void OnSmGroupMeshDerefGuardMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVfxMiscCalls);
+    uintptr_t data = 0u;
+    uintptr_t mesh = 0u;
+    if (!seh::SafeReadPtr(ctx.r15 + 0x18ULL, data) || data == 0u ||
+        !seh::SafeReadPtr(data + 0x48ULL, mesh) || mesh == 0u) {
+        ctx.rip = kAddrSmGroupMeshSkip;
+    }
+}
 
 // Main-thread-only shared pacing state across DeferredMemberCreator & DeferredMemberDestroyer.
 double   g_deferredQpcToMs            = 0.0;
@@ -1002,6 +1055,39 @@ void InstallRendererParticleFixes() {
         }
         log::Warn("RendererParticleFix: PtTurbulance hook transaction rolled back.");
     }
+
+    // Guard NULL / expired weak-pointer dereferences on light/flare unspawn and StaticModelGroup teardown.
+    auto installWld02 = [](
+        ru::NoDestruct<SafetyHookMid>& slot,
+        uintptr_t site,
+        uintptr_t begin,
+        uintptr_t end,
+        const uint8_t* sig,
+        size_t sigLen,
+        safetyhook::MidHookFn fn,
+        const char* label) -> bool {
+        if (!hooks::VerifyFunctionPdataContaining(site, begin, end, label, true)) {
+            return false;
+        }
+        hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeVfxMiscCalls, 200);
+        if (tx.AddMidVerified(slot, site, sig, sigLen, fn, label)) {
+            tx.Commit();
+            return true;
+        }
+        return false;
+    };
+    const bool okLight = installWld02(
+        g_lightUnspawnGuardHook, kAddrLightUnspawnDeref, kAddrLightUnspawnBegin, kAddrLightUnspawnEnd,
+        kSigLightUnspawnDeref, sizeof(kSigLightUnspawnDeref), &OnLightUnspawnDerefGuardMid, "ClientLightComponent::onUnspawn(NullGuard)");
+    const bool okFlare = installWld02(
+        g_lensFlareUnspawnGuardHook, kAddrLensFlareUnspawnDeref, kAddrLensFlareUnspawnBegin, kAddrLensFlareUnspawnEnd,
+        kSigLensFlareUnspawnDeref, sizeof(kSigLensFlareUnspawnDeref), &OnLensFlareUnspawnDerefGuardMid, "ClientLensFlareComponent::onUnspawn(NullGuard)");
+    const bool okSmGrp = installWld02(
+        g_staticModelGroupMeshGuardHook, kAddrSmGroupMeshDeref, kAddrSmGroupDestroyBegin, kAddrSmGroupDestroyEnd,
+        kSigSmGroupMeshDeref, sizeof(kSigSmGroupMeshDeref), &OnSmGroupMeshDerefGuardMid, "ClientStaticModelGroupMember::destroyRenderInstances(NullGuard)");
+    log::Info("RendererParticleFix: unspawn NULL guards installed (light=%d, flare=%d, smGroup=%d).",
+              okLight ? 1 : 0, okFlare ? 1 : 0, okSmGrp ? 1 : 0);
 }
 
 void ShutdownRendererParticleFixes() {
@@ -1013,7 +1099,10 @@ void ShutdownRendererParticleFixes() {
             sizeof(kSigLightEffectWrapSub),
             "LightEffectEntity::update(restoreLoopWrap)");
     }
-    if (*g_staticModelOnPropLoopHook)  (void)g_staticModelOnPropLoopHook->disable();
+    if (*g_staticModelGroupMeshGuardHook) (void)g_staticModelGroupMeshGuardHook->disable();
+    if (*g_lensFlareUnspawnGuardHook)     (void)g_lensFlareUnspawnGuardHook->disable();
+    if (*g_lightUnspawnGuardHook)         (void)g_lightUnspawnGuardHook->disable();
+    if (*g_staticModelOnPropLoopHook)     (void)g_staticModelOnPropLoopHook->disable();
     if (*g_staticModelOnEventLoopHook) (void)g_staticModelOnEventLoopHook->disable();
     if (*g_destrDestroyerBudgetHook)   (void)g_destrDestroyerBudgetHook->disable();
     if (*g_destrDestroyerUpdateHook)   (void)g_destrDestroyerUpdateHook->disable();
@@ -1037,7 +1126,10 @@ void ShutdownRendererParticleFixes() {
     }
 
     if (vfxMiscDrained) {
-        if (*g_staticModelOnPropLoopHook)  g_staticModelOnPropLoopHook->reset();
+        if (*g_staticModelGroupMeshGuardHook) g_staticModelGroupMeshGuardHook->reset();
+        if (*g_lensFlareUnspawnGuardHook)     g_lensFlareUnspawnGuardHook->reset();
+        if (*g_lightUnspawnGuardHook)         g_lightUnspawnGuardHook->reset();
+        if (*g_staticModelOnPropLoopHook)     g_staticModelOnPropLoopHook->reset();
         if (*g_staticModelOnEventLoopHook) g_staticModelOnEventLoopHook->reset();
         if (*g_destrDestroyerBudgetHook)   g_destrDestroyerBudgetHook->reset();
         if (*g_destrDestroyerUpdateHook)   g_destrDestroyerUpdateHook->reset();
