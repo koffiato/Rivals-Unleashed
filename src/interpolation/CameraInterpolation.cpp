@@ -99,6 +99,8 @@ std::atomic<CameraDeactivateFn> o_onDeactivate{nullptr};
 ru::NoDestruct<SafetyHookInline> g_commitShotHook{};
 ru::NoDestruct<SafetyHookInline> g_stateLogicOnEventHook{};
 ru::NoDestruct<SafetyHookInline> g_clientCameraViewPostFrameHook{};
+ru::NoDestruct<SafetyHookInline> g_updateRenderViewsHook{};
+ru::NoDestruct<SafetyHookMid>    g_buildFrustumAspectHook{};
 std::atomic<bool>                g_cameraHooksInstalled{false};
 std::atomic<bool>                g_cameraVtablePatched{false};
 
@@ -107,6 +109,11 @@ std::atomic<PhotoModeCameraCallback> g_photoModeCallback{nullptr};
 std::atomic<uint64_t>                g_photoModeExitGen{0};
 std::atomic<float>                   g_activePhotoModeNearPlane{0.0f};
 std::atomic<bool>                    g_renderViewSetNearPlaneVerified{false};
+std::atomic<bool>                    g_renderViewSetAspectRatioVerified{false};
+std::atomic<bool>                    g_renderViewCopyAssignVerified{false};
+std::atomic<float>                   g_liveViewportAspect{0.0f};
+std::atomic<uintptr_t>               g_lastPrimaryActiveCamera{0};
+std::atomic<bool>                    g_cameraCutPending{false};
 std::atomic<int64_t>                 g_pmLastFrameQpc{0};
 std::atomic<int64_t>                 g_qpcFreq{0};
 std::atomic<float>                   g_lastCinebotTargetDist{-1.0f};
@@ -142,6 +149,14 @@ constexpr uintptr_t kAddrCinebotStateLogicOnEvent      = 0x140102960ULL;
 constexpr uintptr_t kAddrClientCameraViewPostFrame     = 0x1402C8710ULL;
 constexpr uintptr_t kAddrClientCameraViewPostFrameEnd  = 0x1402C875AULL;
 constexpr uintptr_t kAddrRenderViewSetNearPlane        = 0x1405AF460ULL;
+constexpr uintptr_t kAddrRenderViewSetAspectRatio      = 0x1405AF1D0ULL;
+constexpr uintptr_t kAddrRenderViewCopyAssign          = 0x140296420ULL;
+constexpr uintptr_t kAddrGameRendererUpdateRenderViews = 0x1402A9900ULL;
+constexpr uintptr_t kAddrGameRendererUpdateRenderViewsEnd = 0x1402A9927ULL;
+constexpr uintptr_t kAddrClientCameraViewBuildFrustumStart      = 0x1402C5230ULL;
+constexpr uintptr_t kAddrClientCameraViewBuildFrustumEnd        = 0x1402C5372ULL;
+constexpr uintptr_t kAddrClientCameraViewBuildFrustumAspectSite = 0x1402C5334ULL;
+constexpr uintptr_t kGlobalDx11RenderDevicePtr         = 0x141D37498ULL;
 constexpr uintptr_t kGlobalCameraViewManagerPtr        = 0x141D06058ULL;
 constexpr size_t    kOffClientCameraViewActiveCamera   = 0x130ULL;
 constexpr size_t    kOffClientCameraViewRenderView     = 0xE50ULL;
@@ -247,6 +262,12 @@ constexpr uintptr_t kAddrCinebotDamperEnd              = 0x1400F8915ULL;
 constexpr uintptr_t kAddrCinebotDamperDivSite          = 0x1400F88A9ULL;
 constexpr uintptr_t kAddrCinebotDamperDivResume        = 0x1400F88AEULL;
 
+// - CAM-03: Unguarded zero-duration divss in CameraFovController::update (0x1402B45E8).
+constexpr uintptr_t kAddrCamFovDivStart                = 0x1402B45D8ULL;
+constexpr uintptr_t kAddrCamFovDivEnd                  = 0x1402B4644ULL;
+constexpr uintptr_t kAddrCamFovDivSite                 = 0x1402B45E8ULL;
+constexpr uintptr_t kAddrCamFovDivSkip                 = 0x1402B4607ULL;
+
 // - CAM-14: CameraCloudControllerEntity::vfunc_23 (0x14010FAF8..0x14010FB49) loads 33.0f seconds
 //   instead of 0.033f seconds, defeating IsRealTime hitch clamping.
 constexpr uintptr_t kAddrCamCloudChunkStart            = 0x14010FAF8ULL;
@@ -284,6 +305,7 @@ ru::NoDestruct<SafetyHookMid> g_extDriveLerp72Hook{};
 ru::NoDestruct<SafetyHookMid> g_extDriveLerp60Hook{};
 ru::NoDestruct<SafetyHookMid> g_fpsCamDivGuardHook{};
 ru::NoDestruct<SafetyHookMid> g_cinebotDamperDivGuardHook{};
+ru::NoDestruct<SafetyHookMid> g_camFovDivGuardHook{};
 ru::NoDestruct<SafetyHookMid> g_camCloudClampHook{};
 ru::NoDestruct<SafetyHookMid> g_torusSpring1Hook{};
 ru::NoDestruct<SafetyHookMid> g_torusSpring2Hook{};
@@ -307,6 +329,22 @@ constexpr uint8_t kPrologClientCameraViewPostFrame[16] = {
 constexpr uint8_t kPrologRenderViewSetNearPlane[16] = {
     0x0F, 0x2E, 0x49, 0x6C, 0x74, 0x0C, 0x83, 0x89,
     0x90, 0x00, 0x00, 0x00, 0x09, 0xF3, 0x0F, 0x11,
+};
+constexpr uint8_t kPrologRenderViewSetAspectRatio[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x0F, 0x29,
+    0x74, 0x24, 0x20, 0x0F, 0x28, 0xF1, 0x48, 0x8B,
+};
+constexpr uint8_t kPrologRenderViewCopyAssign[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+    0xEC, 0x20, 0x0F, 0x28, 0x02, 0x48, 0x8B, 0xFA,
+};
+constexpr uint8_t kPrologGameRendererUpdateRenderViews[16] = {
+    0x40, 0x55, 0x56, 0x41, 0x56, 0x41, 0x57, 0x48,
+    0x8D, 0xAC, 0x24, 0xF8, 0xFA, 0xFF, 0xFF, 0x48,
+};
+constexpr uint8_t kSigBuildFrustumAspect[10] = {
+    0x48, 0x8D, 0x44, 0x24, 0x50, // lea rax, [rsp + 0x50]
+    0xC6, 0x44, 0x24, 0x30, 0x01, // mov byte ptr [rsp + 0x30], 1
 };
 
 constexpr uint32_t kEvent_CinebotStateStart   = 0x0C9380A2U; // "Start"
@@ -750,6 +788,97 @@ void ApplyRenderViewNearPlaneSeh(void* viewPtr, float nearPlane, bool saveOrigin
     }
 }
 
+void SyncClientCameraViewAspectSeh(void* viewPtr) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(viewPtr))) {
+        return;
+    }
+    using GetScreenInfoFn = uintptr_t(__fastcall*)(uintptr_t, uint32_t);
+    using SetAspectFn     = float(__fastcall*)(void*, float);
+    __try {
+        const uintptr_t dev = *reinterpret_cast<const uintptr_t*>(kGlobalDx11RenderDevicePtr);
+        if (!ru::seh::IsPlausibleUserPtr(dev)) {
+            return;
+        }
+        const uintptr_t vft = *reinterpret_cast<const uintptr_t*>(dev);
+        if (!ru::seh::IsPlausibleUserPtr(vft)) {
+            return;
+        }
+        const auto getScreenInfo = *reinterpret_cast<const GetScreenInfoFn*>(vft + 0x50ULL);
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(getScreenInfo))) {
+            return;
+        }
+        const uintptr_t screenInfo = getScreenInfo(dev, 0u);
+        if (!ru::seh::IsPlausibleUserPtr(screenInfo)) {
+            return;
+        }
+        const uint32_t width  = *reinterpret_cast<const uint32_t*>(screenInfo + 0x08ULL);
+        const uint32_t height = *reinterpret_cast<const uint32_t*>(screenInfo + 0x0CULL);
+        if (width == 0u || height == 0u) {
+            return;
+        }
+        const float rawAspect = static_cast<float>(width) / static_cast<float>(height);
+        if (!std::isfinite(rawAspect) || rawAspect <= 0.0f) {
+            return;
+        }
+        const float aspect = fb::clamp(rawAspect, 0.5f, 6.0f);
+        g_liveViewportAspect.store(aspect, std::memory_order_release);
+        if (g_renderViewSetAspectRatioVerified.load(std::memory_order_acquire)) {
+            auto* renderView = reinterpret_cast<uint8_t*>(viewPtr) + kOffClientCameraViewRenderView;
+            (void)reinterpret_cast<SetAspectFn>(kAddrRenderViewSetAspectRatio)(renderView, aspect);
+        }
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
+    }
+}
+
+void OnBuildFrustumAspectMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    // CAM-01: ClientCameraView::buildFrustum reads m_renderView.aspect (+0xEC4), which vanilla never updates from 4:3.
+    const float aspect = g_liveViewportAspect.load(std::memory_order_acquire);
+    if (aspect > 0.0f) {
+        ctx.xmm2.f32[0] = aspect;
+    }
+}
+
+void ResetPrimaryPrevViewOnCutSeh(uintptr_t gameRenderer) noexcept {
+    if (!g_renderViewCopyAssignVerified.load(std::memory_order_acquire) ||
+        !ru::seh::IsPlausibleUserPtr(gameRenderer)) {
+        return;
+    }
+    using CopyAssignFn = void(__fastcall*)(uintptr_t dst, uintptr_t src);
+    constexpr uintptr_t kOffGameRendererActiveViews = 0x68ULL;
+    constexpr uintptr_t kOffGameRendererActiveCount = 0x60ULL;
+    constexpr uintptr_t kOffGameViewDescPrevView    = 0x490ULL;
+    __try {
+        const uint32_t count = *reinterpret_cast<const uint32_t*>(gameRenderer + kOffGameRendererActiveCount);
+        if (count == 0u || count > 16u) {
+            return;
+        }
+        const uintptr_t activeViews = *reinterpret_cast<const uintptr_t*>(gameRenderer + kOffGameRendererActiveViews);
+        if (!ru::seh::IsPlausibleUserPtr(activeViews) || (activeViews & 0xFULL) != 0ULL) {
+            return;
+        }
+        reinterpret_cast<CopyAssignFn>(kAddrRenderViewCopyAssign)(
+            activeViews + kOffGameViewDescPrevView,
+            activeViews);
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
+    }
+}
+
+void __fastcall Hook_GameRenderer_UpdateRenderViews(
+    uintptr_t self,
+    uint32_t viewCount,
+    uintptr_t viewsArray) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    if (*g_updateRenderViewsHook) {
+        g_updateRenderViewsHook->call<void>(self, viewCount, viewsArray);
+    }
+    // CAM-02: on active camera switch, reset GameViewDesc.m_prevView (+0x490) to m_view (+0x0)
+    // so motion blur and temporal reprojection do not inherit the previous camera's velocity for 1 frame.
+    if (viewCount > 0u && g_cameraCutPending.exchange(false, std::memory_order_acq_rel)) {
+        ResetPrimaryPrevViewOnCutSeh(self);
+    }
+}
+
 bool ReadCameraFloatFieldSeh(const CinebotCameraNative* self, size_t offset, float& outVal) noexcept {
     outVal = 0.0f;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(self);
@@ -799,6 +928,19 @@ void __fastcall Hook_ClientCameraView_PostFrameUpdate(
 
     if (!IsPrimaryCameraViewSeh(view)) {
         return;
+    }
+
+    // CAM-01: keep ClientCameraView::m_renderView (+0xE50) aspect synced to live viewport.
+    SyncClientCameraViewAspectSeh(view);
+
+    // CAM-02: detect primary activeCamera (+0x130) switch to signal a 1-frame camera cut.
+    uintptr_t activeCam = 0;
+    if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(view) + kOffClientCameraViewActiveCamera, activeCam) &&
+        activeCam != 0) {
+        const uintptr_t prevCam = g_lastPrimaryActiveCamera.exchange(activeCam, std::memory_order_acq_rel);
+        if (prevCam != 0 && prevCam != activeCam) {
+            g_cameraCutPending.store(true, std::memory_order_release);
+        }
     }
 
     const bool cutsceneActive = IsViewActiveCameraTimelineCutsceneSeh(view);
@@ -1418,6 +1560,16 @@ void OnCinebotDamperDivGuardMid(SafetyHookContext& ctx) {
     }
 }
 
+void OnCamFovDivGuardMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
+    float dur = 0.0f;
+    if (!ru::seh::SafeReadF32(ctx.rcx + 0x28ULL, dur) || !std::isfinite(dur) || dur < 1e-6f) {
+        ctx.xmm0.f32[0] = ctx.xmm6.f32[0];
+        (void)ru::seh::WriteFieldSafeNoProtect<uint8_t>(ctx.rcx + 0x80ULL, 1u);
+        ctx.rip = kAddrCamFovDivSkip;
+    }
+}
+
 void OnCamCloudClampMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     // CAM-14: fix vanilla 33.0f seconds clamp typo to 0.033f seconds (33 ms).
@@ -1522,6 +1674,9 @@ void InstallCameraShakeFixes() {
     static constexpr uint8_t kSigCinebotDamperDiv[5] = {
         0xF3, 0x45, 0x0F, 0x5E, 0xD8,                   // divss xmm11, xmm8
     };
+    static constexpr uint8_t kSigCamFovDiv[12] = {
+        0xF3, 0x0F, 0x5E, 0x41, 0x28, 0x0F, 0x2F, 0xC6, 0x76, 0x0C, 0x0F, 0x28,
+    };
     static constexpr uint8_t kSigCamCloudClamp[9] = {
         0x0F, 0x2F, 0xC1,                               // comiss xmm0, xmm1
         0xF3, 0x0F, 0x11, 0x4C, 0x24, 0x30,             // movss [rsp + 0x30], xmm1
@@ -1623,6 +1778,9 @@ void InstallCameraShakeFixes() {
     const bool damperDivOk = installOne(
         g_cinebotDamperDivGuardHook, kAddrCinebotDamperDivSite, kAddrCinebotDamperStart, kAddrCinebotDamperEnd,
         kSigCinebotDamperDiv, sizeof(kSigCinebotDamperDiv), &OnCinebotDamperDivGuardMid, "CinebotDamper zero-dt guard (CAM-13)");
+    const bool fovDivOk = installOne(
+        g_camFovDivGuardHook, kAddrCamFovDivSite, kAddrCamFovDivStart, kAddrCamFovDivEnd,
+        kSigCamFovDiv, sizeof(kSigCamFovDiv), &OnCamFovDivGuardMid, "CameraFovController zero-duration guard (CAM-03)");
     const bool camCloudOk = installOne(
         g_camCloudClampHook, kAddrCamCloudClampSite, kAddrCamCloudChunkStart, kAddrCamCloudChunkEnd,
         kSigCamCloudClamp, sizeof(kSigCamCloudClamp), &OnCamCloudClampMid, "CameraCloudController 0.033f clamp (CAM-14)");
@@ -1634,11 +1792,12 @@ void InstallCameraShakeFixes() {
         kSigTorusSpring2, sizeof(kSigTorusSpring2), &OnTorusSpringAlphaMid<kAddrTorusSpringResume2>, "TorusTransposer spring 2 (CAM-16)");
 
     ru::log::Info(
-        "CameraInterpolation: shipped Cinebot/shake fixes installed (bounce=%d, impact=%d, highSpeed=%d, wobbleZ=%d, gameplaySign=%d, torusDt=%d, extSpring=%d, extLerp=%d, extFov=%d, collDt=%d, cam02=%d/%d/%d, cam03=%d/%d, cam11=%d/%d, cam13=%d/%d, cam14=%d, cam16=%d/%d).",
+        "CameraInterpolation: shipped Cinebot/shake fixes installed (bounce=%d, impact=%d, highSpeed=%d, wobbleZ=%d, gameplaySign=%d, torusDt=%d, extSpring=%d, extLerp=%d, extFov=%d, collDt=%d, cam02=%d/%d/%d, cam03=%d/%d/%d, cam11=%d/%d, cam13=%d/%d, cam14=%d, cam16=%d/%d).",
         bounceOk ? 1 : 0, impactOk ? 1 : 0, hsOk ? 1 : 0, wobbleOk ? 1 : 0, gameplayOk ? 1 : 0, torusOk ? 1 : 0,
         extSpringOk ? 1 : 0, extLerpOk ? 1 : 0, extFovOk ? 1 : 0,
         collDtOk ? 1 : 0, brakeOk ? 1 : 0, gradOk ? 1 : 0, bounceTgtOk ? 1 : 0,
-        gsEpsOk ? 1 : 0, gsLoopOk ? 1 : 0, lerp72Ok ? 1 : 0, lerp60Ok ? 1 : 0,
+        gsEpsOk ? 1 : 0, gsLoopOk ? 1 : 0, fovDivOk ? 1 : 0,
+        lerp72Ok ? 1 : 0, lerp60Ok ? 1 : 0,
         fpsDivOk ? 1 : 0, damperDivOk ? 1 : 0, camCloudOk ? 1 : 0,
         torusSp1Ok ? 1 : 0, torusSp2Ok ? 1 : 0);
 }
@@ -1672,6 +1831,26 @@ void ApplyCameraInterpolation() {
         ru::log::Warn("CameraInterpolation: RenderView::setNearPlane (0x1405AF460) prologue mismatch; near-plane override disabled.");
     }
 
+    if (ru::mem::IsMemoryReadable(kAddrRenderViewSetAspectRatio, sizeof(kPrologRenderViewSetAspectRatio)) &&
+        std::memcmp(
+            reinterpret_cast<const void*>(kAddrRenderViewSetAspectRatio),
+            kPrologRenderViewSetAspectRatio,
+            sizeof(kPrologRenderViewSetAspectRatio)) == 0) {
+        g_renderViewSetAspectRatioVerified.store(true, std::memory_order_release);
+    } else {
+        ru::log::Warn("CameraInterpolation: RenderView::setAspectRatio (0x1405AF1D0) prologue mismatch; aspect sync disabled.");
+    }
+
+    if (ru::mem::IsMemoryReadable(kAddrRenderViewCopyAssign, sizeof(kPrologRenderViewCopyAssign)) &&
+        std::memcmp(
+            reinterpret_cast<const void*>(kAddrRenderViewCopyAssign),
+            kPrologRenderViewCopyAssign,
+            sizeof(kPrologRenderViewCopyAssign)) == 0) {
+        g_renderViewCopyAssignVerified.store(true, std::memory_order_release);
+    } else {
+        ru::log::Warn("CameraInterpolation: RenderView::operator= (0x140296420) prologue mismatch; camera-cut prevView reset disabled.");
+    }
+
     InstallVerifiedSafetyHook(
         kAddrClientCameraViewPostFrame,
         reinterpret_cast<void*>(&Hook_ClientCameraView_PostFrameUpdate),
@@ -1679,6 +1858,35 @@ void ApplyCameraInterpolation() {
         "ClientCameraView::postFrameUpdate",
         kPrologClientCameraViewPostFrame,
         kAddrClientCameraViewPostFrameEnd);
+
+    InstallVerifiedSafetyHook(
+        kAddrGameRendererUpdateRenderViews,
+        reinterpret_cast<void*>(&Hook_GameRenderer_UpdateRenderViews),
+        g_updateRenderViewsHook,
+        "GameRenderer::updateRenderViews",
+        kPrologGameRendererUpdateRenderViews,
+        kAddrGameRendererUpdateRenderViewsEnd);
+
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrClientCameraViewBuildFrustumAspectSite,
+            kAddrClientCameraViewBuildFrustumStart,
+            kAddrClientCameraViewBuildFrustumEnd,
+            "ClientCameraView::buildFrustum",
+            true)) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeCameraHookCalls, 200);
+        if (tx.AddMidVerified(
+                g_buildFrustumAspectHook,
+                kAddrClientCameraViewBuildFrustumAspectSite,
+                kSigBuildFrustumAspect,
+                sizeof(kSigBuildFrustumAspect),
+                &OnBuildFrustumAspectMid,
+                "ClientCameraView::buildFrustum aspect (CAM-01)")) {
+            tx.Commit();
+        } else {
+            tx.Rollback();
+        }
+    }
 
     constexpr uintptr_t kExpectedVtDtor          = 0x1400F0790ULL; // CinebotCamera::scalarDeletingDtor
     constexpr uintptr_t kExpectedVtPostSimUpdate = 0x140169F90ULL;
@@ -1787,8 +1995,10 @@ void ShutdownCameraInterpolation() {
         &g_commitShotHook,
         &g_stateLogicOnEventHook,
         &g_clientCameraViewPostFrameHook,
+        &g_updateRenderViewsHook,
     };
     ru::NoDestruct<SafetyHookMid>* const midHooks[] = {
+        &g_buildFrustumAspectHook,
         &g_bouncePitchClampHook,
         &g_impactShakeClampHook,
         &g_highSpeedShakeClampHook,
@@ -1809,6 +2019,7 @@ void ShutdownCameraInterpolation() {
         &g_extDriveLerp60Hook,
         &g_fpsCamDivGuardHook,
         &g_cinebotDamperDivGuardHook,
+        &g_camFovDivGuardHook,
         &g_camCloudClampHook,
         &g_torusSpring1Hook,
         &g_torusSpring2Hook,
@@ -1833,6 +2044,8 @@ void ShutdownCameraInterpolation() {
         }
         s_cameraStates->Clear();
     }
+    g_lastPrimaryActiveCamera.store(0, std::memory_order_release);
+    g_cameraCutPending.store(false, std::memory_order_release);
     g_cameraHooksInstalled.store(false, std::memory_order_release);
 }
 
