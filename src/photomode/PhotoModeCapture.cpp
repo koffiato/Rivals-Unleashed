@@ -336,7 +336,7 @@ bool QueryOutputViewportDimensions(
     }
 
     // 3. Fallback: derive from currently active resolution scale.
-    const float activeTemp = ru::engine::GetTemporaryResolutionScaleOverride();
+    const float activeTemp = ru::frostbite::GetTemporaryResolutionScaleOverride();
     const float currentScale = (activeTemp > 0.0f)
         ? std::clamp(activeTemp, 0.50f, 2.00f)
         : std::clamp(static_cast<float>(Config::Get().resolutionScale) / 100.0f, 0.50f, 1.50f);
@@ -1860,7 +1860,7 @@ void MidHook_DrawViewPreResample(SafetyHookContext& ctx) {
         const bool stillBumped = !g_shuttingDown.load(std::memory_order_acquire) && g_scaleBumpApplied;
         ReleaseSRWLockShared(&g_stateLock);
         if (stillBumped) {
-            ru::engine::SetTemporaryResolutionScaleOverride(scaleToApply);
+            ru::frostbite::SetTemporaryResolutionScaleOverride(scaleToApply);
         }
         ReleaseSRWLockExclusive(&g_scaleOverrideLock);
     }
@@ -1869,7 +1869,7 @@ void MidHook_DrawViewPreResample(SafetyHookContext& ctx) {
         const bool enqueued = EnqueueReadbackJobOnRenderThread(info, captureReq);
         if (shouldRestoreScale) {
             AcquireSRWLockExclusive(&g_scaleOverrideLock);
-            ru::engine::SetTemporaryResolutionScaleOverride(0.0f);
+            ru::frostbite::SetTemporaryResolutionScaleOverride(0.0f);
             ReleaseSRWLockExclusive(&g_scaleOverrideLock);
         }
         if (!enqueued && captureReq.onComplete) {
@@ -2020,7 +2020,7 @@ void CancelCapture() noexcept {
 
     if (restoreScale) {
         AcquireSRWLockExclusive(&g_scaleOverrideLock);
-        ru::engine::SetTemporaryResolutionScaleOverride(0.0f);
+        ru::frostbite::SetTemporaryResolutionScaleOverride(0.0f);
         ReleaseSRWLockExclusive(&g_scaleOverrideLock);
     }
 }

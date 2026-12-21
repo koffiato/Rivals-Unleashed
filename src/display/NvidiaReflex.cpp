@@ -1011,7 +1011,7 @@ bool StepNvidiaReflexBeforeInput() noexcept {
             if (storedDev) {
                 SafeReleaseDeviceSeh(storedDev);
             }
-            ru::engine::RequestImmediateSettingsSync();
+            ru::frostbite::RequestImmediateSettingsSync();
             return false;
         }
     }
@@ -1030,7 +1030,7 @@ bool StepNvidiaReflexBeforeInput() noexcept {
             if (storedDev) {
                 SafeReleaseDeviceSeh(storedDev);
             }
-            ru::engine::RequestImmediateSettingsSync();
+            ru::frostbite::RequestImmediateSettingsSync();
             return false;
         }
     }

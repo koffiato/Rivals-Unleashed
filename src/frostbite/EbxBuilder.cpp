@@ -7,7 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace ru::fb_ebx {
+namespace ru::frostbite {
 
 bool MatchSuffixIgnoreCase(const char* str, const char* suffix) noexcept {
     if (!str || !suffix) {
@@ -118,4 +118,4 @@ void* GetEmptyFbArray() noexcept {
     return s_emptyArrayBuf + 16;
 }
 
-} // namespace ru::fb_ebx
+} // namespace ru::frostbite

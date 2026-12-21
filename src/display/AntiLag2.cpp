@@ -326,7 +326,7 @@ void SyncAntiLag2StateOnRenderThread(IUnknown* pSwapChain) noexcept {
         if (failedApi) {
             (void)CallReleaseAntiLagSeh(failedApi);
         }
-        ru::engine::RequestImmediateSettingsSync();
+        ru::frostbite::RequestImmediateSettingsSync();
     }
 }
 
@@ -439,7 +439,7 @@ unsigned int ResolveDriverTargetFps(const Config& cfg) noexcept {
         return 0u;
     }
     if (cfg.maxFps < 0) {
-        const double hz    = ru::engine::GetPrimaryDisplayRefreshHz();
+        const double hz    = ru::frostbite::GetPrimaryDisplayRefreshHz();
         const long rounded = std::lround((hz >= 30.0 && hz <= 10000.0) ? hz : 60.0);
         return static_cast<unsigned int>(std::clamp<long>(rounded, 30L, 10000L));
     }

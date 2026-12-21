@@ -1534,8 +1534,8 @@ void InstallIntroSkipFixes(bool skipIntro, bool skippableWithAnyKey) {
     if (origUiUpdate)     g_origUISystemUpdate.store(reinterpret_cast<FnUISystemUpdate>(origUiUpdate), std::memory_order_release);
     if (origRaceUiUpdate) g_origRaceUISystemUpdate.store(reinterpret_cast<FnUISystemUpdate>(origRaceUiUpdate), std::memory_order_release);
 
-    fb_patch::RegisterPreInstantiateCallback(&OnPreInstantiateBootflowBlueprint);
-    fb_patch::InstallBlueprintPatcher();
+    frostbite::RegisterPreInstantiateCallback(&OnPreInstantiateBootflowBlueprint);
+    frostbite::InstallBlueprintPatcher();
 
     log::Info("IntroSkipFix: Installed startup intro hooks (SkipIntro=%d, SkippableAnyKey=%d).",
               skipIntro ? 1 : 0, skippableWithAnyKey ? 1 : 0);

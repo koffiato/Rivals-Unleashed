@@ -158,7 +158,7 @@ bool __fastcall Hooked_GameTimeIsWindowVisible() {
         return false;
     }
 
-    const HWND hwnd = static_cast<HWND>(ru::engine::ResolveKnownGameHwnd(nullptr));
+    const HWND hwnd = static_cast<HWND>(ru::frostbite::ResolveKnownGameHwnd(nullptr));
     if (!hwnd) {
         return true;
     }

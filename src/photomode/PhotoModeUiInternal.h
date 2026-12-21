@@ -13,21 +13,21 @@
 #include <cstdint>
 #include <cstring>
 
-namespace ru::photomode::ui_detail {
+namespace ru::photomode::detail {
 
 // Verified Frostbite DataContainer Vtables (NFS14.exe v1.4.0.0 x64)
-using ru::fb_ebx::kVtableUIWidgetBlueprint;
+using ru::frostbite::kVtableUIWidgetBlueprint;
 constexpr uintptr_t kVtableUIScreenRenderEntityData = 0x1414AB838ULL;
 constexpr uintptr_t kVtableRaceUIScreenData         = 0x1415D2090ULL;
 constexpr uintptr_t kVtableUIElementLayerEntityData = 0x1414AB528ULL;
-using ru::fb_ebx::kVtableWidgetRefEntityData;
+using ru::frostbite::kVtableWidgetRefEntityData;
 constexpr uintptr_t kVtableRaceUIWidgetEntityData   = 0x1415C4820ULL;
-using ru::fb_ebx::kVtableRaceUIFillEntityData;
+using ru::frostbite::kVtableRaceUIFillEntityData;
 constexpr uintptr_t kVtableRaceUILetterBoxData      = 0x1415C4A88ULL;
 constexpr uintptr_t kVtableRaceUIBitmapEntityData   = 0x1415C4B78ULL;
 constexpr uintptr_t kVtableRaceUIHThreeSliceData    = 0x1415C4D88ULL; // sizeof == 0x130 (MenuOverlayBaseWidget Header/Footer)
 constexpr uintptr_t kVtableRaceUINineSliceData      = 0x1415C4DF8ULL; // sizeof == 0x190 (UIMenuButtonBackground / Popup / Dock)
-using ru::fb_ebx::kVtableRaceUITextFieldData;
+using ru::frostbite::kVtableRaceUITextFieldData;
 constexpr uintptr_t kVtableRaceUISquashTextData     = 0x1415C5030ULL;
 constexpr uintptr_t kVtableRaceUIScrollTextData     = 0x1415C5068ULL;
 constexpr uintptr_t kVtableRaceUIDynTextData        = 0x1415C50A0ULL;
@@ -58,8 +58,8 @@ constexpr int32_t kTexOrientFlipBoth       = 3;
 constexpr int32_t kProjDefault    = 0;
 constexpr int32_t kPassAboveFlash = 1;
 
-using ru::fb_ebx::EventSpec;
-using ru::fb_ebx::EventConnection;
+using ru::frostbite::EventSpec;
+using ru::frostbite::EventConnection;
 
 struct RgbColor {
     float r = 1.0f;
@@ -126,7 +126,7 @@ constexpr float kListSliderValW   = 144.0f;
 constexpr float kNineSliceBleed   = 7.0f;
 
 constexpr uint32_t Fnv1Hash32(const char* s) noexcept {
-    return ru::fb_ebx::HashString32(s);
+    return ru::frostbite::HashString32(s);
 }
 
 // ============================================================================
@@ -141,15 +141,15 @@ using ru::seh::SafeWriteU8;
 using ru::seh::WriteFieldSafe;
 using ru::seh::IsPlausibleUserPtr;
 
-using ru::fb_ebx::MatchSuffixIgnoreCase;
-using ru::fb_ebx::ContainsIgnoreCase;
-using ru::fb_ebx::AllocPermanentAligned;
-using ru::fb_ebx::PinDataContainerRefCount;
-using ru::fb_ebx::GetEmptyFbCString;
-using ru::fb_ebx::CloneDataContainer;
-using ru::fb_ebx::GetEmptyFbArray;
-using ru::fb_ebx::AllocFbArray;
-using ru::fb_ebx::ReadFbArraySpan;
+using ru::frostbite::MatchSuffixIgnoreCase;
+using ru::frostbite::ContainsIgnoreCase;
+using ru::frostbite::AllocPermanentAligned;
+using ru::frostbite::PinDataContainerRefCount;
+using ru::frostbite::GetEmptyFbCString;
+using ru::frostbite::CloneDataContainer;
+using ru::frostbite::GetEmptyFbArray;
+using ru::frostbite::AllocFbArray;
+using ru::frostbite::ReadFbArraySpan;
 
 // ============================================================================
 // Persistent Arena & Element Slot Registry
@@ -317,4 +317,4 @@ extern std::atomic<bool>        g_hasFullHarvestedResources;
 bool EnsureElementArenaAllocated() noexcept;
 void OnPreInstantiateBlueprint(void* dataBusPtr, const char* rawAssetName);
 
-} // namespace ru::photomode::ui_detail
+} // namespace ru::photomode::detail

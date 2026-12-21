@@ -999,7 +999,7 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
     // telemetry from a background camera.
     const bool isBackgroundCamera = info.isDebugUpdate;
 
-    // Photo Mode camera override runs every render frame EVEN WHILE engine::IsSimulationPaused() is true.
+    // Photo Mode camera override runs every render frame EVEN WHILE frostbite::IsSimulationPaused() is true.
     if (!isBackgroundCamera) {
         if (const PhotoModeCameraCallback pmCb = g_photoModeCallback.load(std::memory_order_acquire)) {
             fb::LinearTransform lastT = self->getTransform();

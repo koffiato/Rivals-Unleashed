@@ -298,7 +298,7 @@ ClientRaceVehicleComponentLayout* __fastcall hkCtor(
     if (creationInfo != nullptr && componentData != nullptr) {
         void* entityBus = *reinterpret_cast<void**>(creationInfo);
         if (entityBus != nullptr) {
-            ru::fb_patch::NotifyEntityBus(entityBus, componentData);
+            ru::frostbite::NotifyEntityBus(entityBus, componentData);
             createOverrideTransform(
                 self,
                 &self->m_interpolatedTransform,

@@ -187,7 +187,7 @@ void UntrackPendingMovieUnloader(uintptr_t unloader) noexcept {
 
 
 bool IsGameShuttingDownFlagSet() noexcept {
-    return ru::fb_rt::IsGameShuttingDownSeh();
+    return ru::frostbite::IsGameShuttingDownSeh();
 }
 
 struct ScopedCsLock {

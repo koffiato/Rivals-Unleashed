@@ -117,8 +117,8 @@ struct SubsystemDesc {
 constexpr SubsystemDesc kSubsystems[] = {
     { "HangDebugger",              [](const Config&) { diag::InstallHangDebugger(); } },
     { "JobSystemOpt",              [](const Config&) { frostbite::InstallJobSystemOpt(); } },
-    { "PathfindingFix",            [](const Config&) { pathfinding::InstallPathfindingFix(); } },
-    { "EngineSettings",            [](const Config&) { engine::InstallSettingsManagerSync(); } },
+    { "PathfindingFix",            [](const Config&) { frostbite::InstallPathfindingFix(); } },
+    { "EngineSettings",            [](const Config&) { frostbite::InstallSettingsManagerSync(); } },
     { "EnginePatches",             [](const Config&) { frostbite::InstallEnginePatches(); } },
     { "TerrainVtFix",              [](const Config&) { frostbite::InstallVisualTerrainHooks(); } },
     { "VegetationFix",             [](const Config&) { frostbite::InstallVegetationFixes(); } },
@@ -131,7 +131,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     { "ScaleformFix",              [](const Config&) { ui::InstallScaleformFixes(); } },
     { "EmpTargetingFix",           [](const Config&) { gameplay::InstallEmpTargetingFix(); } },
     { "EventSpawnerFix",           [](const Config&) { gameplay::InstallEventSpawnerFix(); } },
-    { "BlueprintPatcher",          [](const Config&) { fb_patch::InstallBlueprintPatcher(); } },
+    { "BlueprintPatcher",          [](const Config&) { frostbite::InstallBlueprintPatcher(); } },
     { "SettingsMenuMod",           [](const Config&) { ui::InstallSettingsMenuMod(); } },
     { "IntroSkipFix",              [](const Config& cfg) { gameplay::InstallIntroSkipFixes(cfg.skipIntro, true); } },
     { "VideoSlotFix",              [](const Config&) { gameplay::InstallVideoSlotFixes(); } },
@@ -281,7 +281,7 @@ void OnProcessAttach(HINSTANCE hinstDLL) {
     display::ApplyEarlyDpiFix();
 
     // Arm Loader-Lock-safe deferred initialization (never suspends threads or installs hooks inside DllMain)
-    engine::InstallEarlyExecutionContextHook(&InitializeAllSubsystems);
+    frostbite::InstallEarlyExecutionContextHook(&InitializeAllSubsystems);
 }
 
 void OnProcessDetach(LPVOID lpvReserved) {

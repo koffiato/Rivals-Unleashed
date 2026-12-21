@@ -20,7 +20,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace ru::photomode::ui_detail {
+namespace ru::photomode::detail {
 namespace {
 
 SRWLOCK g_blueprintLock = SRWLOCK_INIT;
@@ -1857,4 +1857,4 @@ void OnPreInstantiateBlueprint(void* dataBusPtr, const char* rawAssetName) {
 }
 
 
-} // namespace ru::photomode::ui_detail
+} // namespace ru::photomode::detail

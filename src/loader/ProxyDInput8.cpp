@@ -66,7 +66,7 @@ HRESULT WINAPI Proxy_DirectInput8Create(
     LPVOID* ppvOut,
     LPUNKNOWN punkOuter) {
     if (ru::loader::IsRivalsActiveForProcess()) {
-        ru::engine::TriggerEngineReadyIfUnpacked();
+        ru::frostbite::TriggerEngineReadyIfUnpacked();
     }
 
     EnsureRealDInput8Loaded();

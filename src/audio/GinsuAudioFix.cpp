@@ -2386,8 +2386,8 @@ void InstallUiPlaybackChunkPrePrime() {
     }
 
     g_primeChunkVerified.store(true, std::memory_order_release);
-    fb_patch::RegisterPreInstantiateCallback(&OnPreInstantiateUiAudioBlueprint);
-    fb_patch::InstallBlueprintPatcher();
+    frostbite::RegisterPreInstantiateCallback(&OnPreInstantiateUiAudioBlueprint);
+    frostbite::InstallBlueprintPatcher();
 }
 
 } // namespace

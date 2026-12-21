@@ -25,7 +25,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace ru::engine {
+namespace ru::frostbite {
 namespace {
 
 // Verified IAT slots in NFS14.exe v1.4.0.0 x64 (.rdata):
@@ -495,7 +495,7 @@ void __cdecl Hooked_InitTerm(void* pfbegin, void* pfend) {
     // Only fire AFTER C++ static initializers (__xc_a..__xc_z in .rdata) have finished running.
     const auto beginAddr = reinterpret_cast<uintptr_t>(pfbegin);
     if (!g_engineReadyFired.load(std::memory_order_acquire) &&
-        mem::IsRangeWithin(beginAddr, sizeof(void*), ru::fb_rt::kRdataStart, ru::fb_rt::kRdataEnd) &&
+        mem::IsRangeWithin(beginAddr, sizeof(void*), ru::frostbite::kRdataStart, ru::frostbite::kRdataEnd) &&
         mem::IsExecutableUnpacked()) {
         FireEngineReadyInternal("MSVCR110!_initterm");
     }
@@ -672,4 +672,4 @@ void TriggerEngineReadyIfUnpacked() {
     }
 }
 
-} // namespace ru::engine
+} // namespace ru::frostbite

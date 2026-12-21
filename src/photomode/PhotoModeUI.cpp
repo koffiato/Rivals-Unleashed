@@ -23,7 +23,7 @@
 #include <cstdio>
 #include <cstring>
 
-namespace ru::photomode::ui_detail {
+namespace ru::photomode::detail {
 
 // Shared state externs declared in PhotoModeUiInternal.h
 uint8_t*  g_elementArena = nullptr;
@@ -2311,10 +2311,10 @@ bool TryInstallInlineHook(
 
 } // namespace
 
-} // namespace ru::photomode::ui_detail
+} // namespace ru::photomode::detail
 
 namespace ru::photomode {
-using namespace ui_detail;
+using namespace detail;
 
 // ============================================================================
 // Public API
@@ -2383,8 +2383,8 @@ void InstallPhotoModeUI() {
         "UIElementEntity::init",
         kPrologUIElementEntityInit) ? 1 : 0;
 
-    fb_patch::RegisterPreInstantiateCallback(&OnPreInstantiateBlueprint);
-    fb_patch::InstallBlueprintPatcher();
+    frostbite::RegisterPreInstantiateCallback(&OnPreInstantiateBlueprint);
+    frostbite::InstallBlueprintPatcher();
 
     // Verify native Frostbite EventBroadcasterManager::broadcast (0x140897FE0) once for resident UI menu audio
     const bool audioVerified = ru::hooks::VerifyFunctionPdataAndPrologue(

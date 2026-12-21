@@ -5,7 +5,7 @@
 
 #include <cstdint>
 
-namespace ru::fb_rt {
+namespace ru::frostbite {
 
 // Canonical NFS14.exe v1.4.0.0 x64 image bounds and core singleton globals.
 constexpr uintptr_t kExeBase                     = 0x140000000ULL;
@@ -25,4 +25,4 @@ inline bool IsGameShuttingDownSeh() noexcept {
     return ru::seh::SafeReadU8(kGlobalGameShutdownFlag, flag) && (flag != 0u);
 }
 
-} // namespace ru::fb_rt
+} // namespace ru::frostbite

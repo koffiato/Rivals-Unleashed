@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <cstring>
 
-namespace ru::fb_ebx {
+namespace ru::frostbite {
 
 // Shared Frostbite UI DataContainer vtables (NFS14.exe v1.4.0.0 x64).
 constexpr uintptr_t kVtableUIWidgetBlueprint       = 0x1414AB278ULL;
@@ -93,4 +93,4 @@ size_t ReadFbArraySpan(uintptr_t arrayFieldAddr, const T*& outPtr) noexcept {
     return static_cast<size_t>(count);
 }
 
-} // namespace ru::fb_ebx
+} // namespace ru::frostbite

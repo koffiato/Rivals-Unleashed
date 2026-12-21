@@ -220,7 +220,7 @@ void ApplyWeaponInterpolation() {
                 return;
             }
 
-            ru::fb_patch::NotifyEntityBus(params->base.entityBus, params->data);
+            ru::frostbite::NotifyEntityBus(params->base.entityBus, params->data);
 
             auto st = s_weaponStates->GetOrCreateShared(entity);
             *st = WeaponInterpState{};

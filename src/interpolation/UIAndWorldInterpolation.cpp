@@ -203,7 +203,7 @@ ScreenEffectEntityNative* __fastcall Hook_ScreenEffect_Ctor(
               const UIScreenEffectEntityData&>(self, info, data)
         : nullptr;
     if (ret) {
-        ru::fb_patch::NotifyEntityBus(ret->m_entityBus, &data);
+        ru::frostbite::NotifyEntityBus(ret->m_entityBus, &data);
         ret->m_rotationZ = 0.0f;
         ret->m_prevRotationZ = 0.0f;
         ret->m_prevDeltaTime = 1.0f / 30.0f;
@@ -470,9 +470,9 @@ void __fastcall Hook_TransformMul_OnCreate(TransformMultiplierNative* self, cons
         return;
     }
 
-    ru::fb_patch::NotifyEntityBus(info.entityBus, self->m_data);
+    ru::frostbite::NotifyEntityBus(info.entityBus, self->m_data);
 
-    if (ru::fb_patch::IsInterpolatedMultiplierData(self->m_data)) {
+    if (ru::frostbite::IsInterpolatedMultiplierData(self->m_data)) {
         auto st = s_transformMulStates->GetOrCreateShared(self);
         st->ResetForCreate();
         st->optedIn = true;

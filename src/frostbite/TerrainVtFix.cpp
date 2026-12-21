@@ -99,7 +99,7 @@ void OnTerrainVtRetire1(SafetyHookContext& ctx) {
     if (!ru::seh::SafeReadU32(ctx.rbx + 0x178ULL, fc)) {
         return;
     }
-    const uint32_t waitFrames = ru::engine::GetTerrainVtSlotWaitFrames();
+    const uint32_t waitFrames = ru::frostbite::GetTerrainVtSlotWaitFrames();
     ctx.rsi                   = static_cast<uintptr_t>((fc > waitFrames) ? (fc - waitFrames) : 0u);
 }
 
@@ -109,7 +109,7 @@ void OnTerrainVtRetire2(SafetyHookContext& ctx) {
     if (!ru::seh::SafeReadU32(ctx.rdi + 0x178ULL, fc)) {
         return;
     }
-    const uint32_t waitFrames = ru::engine::GetTerrainVtSlotWaitFrames();
+    const uint32_t waitFrames = ru::frostbite::GetTerrainVtSlotWaitFrames();
     ctx.r13                   = static_cast<uintptr_t>((fc > waitFrames) ? (fc - waitFrames) : 0u);
 }
 
@@ -124,7 +124,7 @@ void OnTerrainStreamingRetire(SafetyHookContext& ctx) {
         !ru::seh::SafeReadU32(ctx.rbx + 0xC8ULL, gpuCount)) {
         return;
     }
-    const uint32_t targetWait = ru::engine::GetTerrainVtSlotWaitFrames();
+    const uint32_t targetWait = ru::frostbite::GetTerrainVtSlotWaitFrames();
     const uint32_t waitFrames = (targetWait > gpuCount) ? targetWait : gpuCount;
     const uint32_t desired    = (fc > waitFrames) ? (fc - waitFrames) : 0u;
     // Relocated `sub r15d, dword ptr [rbx + 0xC8]` runs immediately after this mid-hook,
@@ -159,9 +159,9 @@ void OnVisualTerrainApplySettings(SafetyHookContext& ctx) {
     if (!srcBytes) {
         return;
     }
-    ru::engine::ClampVisualTerrainSettings(
+    ru::frostbite::ClampVisualTerrainSettings(
         srcBytes,
-        ru::engine::GetTerrainVtSlotWaitFrames(),
+        ru::frostbite::GetTerrainVtSlotWaitFrames(),
         "VisualTerrain::applySettings");
 }
 
@@ -489,7 +489,7 @@ void InstallVisualTerrainHooks() {
         static_cast<unsigned long long>(kAddrIndirJobOriginCmp),
         okVtVel ? 1 : 0,
         okHbaoTemp ? 1 : 0,
-        ru::engine::GetTerrainVtSlotWaitFrames());
+        ru::frostbite::GetTerrainVtSlotWaitFrames());
 }
 
 } // namespace ru::frostbite

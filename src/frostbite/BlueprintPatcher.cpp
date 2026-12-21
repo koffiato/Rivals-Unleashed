@@ -23,7 +23,7 @@
 #include <unordered_set>
 #include <vector>
 
-namespace ru::fb_patch {
+namespace ru::frostbite {
 namespace {
 
 ru::seh::FaultSite g_memFault{"BlueprintPatcher::MemoryAccess"};
@@ -1611,4 +1611,4 @@ bool IsInterpolatedMultiplierData(const void* dataContainerPtr) {
     return true;
 }
 
-} // namespace ru::fb_patch
+} // namespace ru::frostbite

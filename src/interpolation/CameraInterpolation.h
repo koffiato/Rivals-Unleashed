@@ -13,7 +13,7 @@ struct PhotoModeCameraOverride {
 };
 
 // Callback invoked every render frame inside CinebotCamera::postFrameUpdate (0x1400F7D30),
-// even while engine::IsSimulationPaused() is true.
+// even while frostbite::IsSimulationPaused() is true.
 // Return true to apply outOverride onto the active CinebotCamera and RenderView.
 using PhotoModeCameraCallback = bool (*)(
     const fb::LinearTransform& lastGameplayTransform,

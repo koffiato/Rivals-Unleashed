@@ -1574,7 +1574,7 @@ void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApp
     SetRenderProfileBoolSeh("FullscreenEnabled", state.windowMode == WindowMode::Fullscreen);
     SetRenderProfileBoolSeh("VSyncEnabled", state.vsyncOn);
 
-    engine::RequestImmediateSettingsSync();
+    frostbite::RequestImmediateSettingsSync();
     if (forceWindowApply || windowOrVsyncChanged) {
         display::ApplyWindowAndVSyncConfig();
     }
@@ -2331,7 +2331,7 @@ bool __fastcall Hooked_SliderWidgetOnInput(void* widget, int action) {
         if (newDz != curDz) {
             cfg.stickDeadzone = newDz;
             Config::Update(cfg);
-            engine::RequestImmediateSettingsSync();
+            frostbite::RequestImmediateSettingsSync();
             SyncStickDeadzoneSliderWidgetVisuals(widget, newDz);
         }
         return true;
@@ -2405,7 +2405,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             Config::Update(cfg);
 
             input::SetImpulseTriggersEnabled(shipped.enableImpulseTriggers);
-            engine::RequestImmediateSettingsSync();
+            frostbite::RequestImmediateSettingsSync();
             gameplay::SetSkipIntroEnabled(shipped.skipIntro);
             gameplay::SetDiscordRichPresenceEnabled(shipped.enableDiscordRichPresence);
 
@@ -2534,7 +2534,7 @@ void __fastcall Hooked_ProfileOptionBoolOnEvent(void* self, const void* entityEv
             RefreshAllDisplayCustomWidgets();
         } else if (evId == kEvent_RestoreDefault) {
             const Config shipped = Config::GetShippedDefaults();
-            const double refreshHz = engine::GetPrimaryDisplayRefreshHz();
+            const double refreshHz = frostbite::GetPrimaryDisplayRefreshHz();
             const bool defaultVsync = shipped.vsync; // Shipped default: VSync = On
             const int defaultScale = ClampResolutionScaleStep(shipped.resolutionScale);
 
@@ -2918,7 +2918,7 @@ void RegisterEnumSelectorBinding(const void* listIfaceData, const void* optionAs
 
 void SyncStagedStateFromLiveConfig() noexcept {
     const Config cfg = Config::Get();
-    const double refreshHz = engine::GetPrimaryDisplayRefreshHz();
+    const double refreshHz = frostbite::GetPrimaryDisplayRefreshHz();
     const int clampedScale = ClampResolutionScaleStep(cfg.resolutionScale);
 
     AcquireSRWLockExclusive(&g_uiLock);
@@ -2974,7 +2974,7 @@ void SyncAmbientOcclusionProfileFromConfig() noexcept {
         cfg.ambientOcclusion = AmbientOcclusionMode::Default;
         Config::Update(cfg);
         display::SetVbaoEnabled(false);
-        engine::RequestImmediateSettingsSync();
+        frostbite::RequestImmediateSettingsSync();
     }
 }
 
@@ -3007,7 +3007,7 @@ void SyncShadowQualityProfileFromConfig() noexcept {
         cfg.lightingQuality = LightingQualityMode::Default;
         Config::Update(cfg);
         display::SetUnleashedShadowsEnabled(false);
-        engine::RequestImmediateSettingsSync();
+        frostbite::RequestImmediateSettingsSync();
     }
 }
 
@@ -3037,7 +3037,7 @@ void SyncReflectionQualityProfileFromConfig() noexcept {
         // User lowered Reflection Quality in stock; respect it and clear stale Unleashed override.
         cfg.reflectionQuality = ReflectionQualityMode::Default;
         Config::Update(cfg);
-        engine::RequestImmediateSettingsSync();
+        frostbite::RequestImmediateSettingsSync();
     }
 }
 
@@ -3144,8 +3144,8 @@ void InstallSettingsMenuMod() {
         kAddrRaceTextFieldDrawEnd, true) ? 1 : 0;
     hooked += TryInstallKeyboardVirtualRowHooksAtomic();
 
-    fb_patch::RegisterPreInstantiateCallback(&OnPreInstantiateBlueprint);
-    fb_patch::InstallBlueprintPatcher();
+    frostbite::RegisterPreInstantiateCallback(&OnPreInstantiateBlueprint);
+    frostbite::InstallBlueprintPatcher();
 
     log::Info("SettingsMenuMod active (%zu/25 inline UI/Audio hooks + pre-EntityBus blueprint patcher).", hooked);
 }

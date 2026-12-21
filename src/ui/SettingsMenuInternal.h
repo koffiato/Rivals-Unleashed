@@ -22,13 +22,13 @@ namespace ru::ui::detail {
 // Verified NFS14.exe v1.4.0.0 x64 Addresses, Vtables & Field Hashes
 // ============================================================================
 
-using ru::fb_rt::kRdataStart;
-using ru::fb_rt::kRdataEnd;
+using ru::frostbite::kRdataStart;
+using ru::frostbite::kRdataEnd;
 
 constexpr uintptr_t kAddrGetStringById              = 0x140661C90ULL; // .pdata 0x140661C90..0x140661D1E
 constexpr uintptr_t kAddrLocMgrGetStringVt17        = 0x140666E50ULL; // .pdata 0x140666E50..0x140666ED4
 constexpr uintptr_t kAddrProfileOptionsSaveSettings = 0x1402A7730ULL; // .pdata 0x1402A7730..0x1402A77D7
-constexpr uintptr_t kAddrProfileOptionsMgrGlobal    = ru::fb_rt::kGlobalProfileOptionsManager; // ProfileOptionsManager*
+constexpr uintptr_t kAddrProfileOptionsMgrGlobal    = ru::frostbite::kGlobalProfileOptionsManager; // ProfileOptionsManager*
 
 constexpr uintptr_t kAddrNotifyPropertyChanged      = 0x140150CB0ULL;
 constexpr uintptr_t kAddrEntityFireEvent            = 0x140240550ULL;
@@ -42,10 +42,10 @@ constexpr uintptr_t kAddrResolutionGetModes         = 0x14098A4F0ULL;
 constexpr uintptr_t kAddrSelectorRefreshArrows      = 0x1409F2110ULL;
 constexpr uintptr_t kAddrSelectorSyncValueText      = 0x1409F39D0ULL;
 
-using ru::fb_ebx::kVtableUIWidgetBlueprint;
-using ru::fb_ebx::kVtableWidgetRefEntityData;
-constexpr uintptr_t kVtableRaceFillEntityData       = ru::fb_ebx::kVtableRaceUIFillEntityData;
-constexpr uintptr_t kVtableRaceTextFieldEntityData  = ru::fb_ebx::kVtableRaceUITextFieldData;
+using ru::frostbite::kVtableUIWidgetBlueprint;
+using ru::frostbite::kVtableWidgetRefEntityData;
+constexpr uintptr_t kVtableRaceFillEntityData       = ru::frostbite::kVtableRaceUIFillEntityData;
+constexpr uintptr_t kVtableRaceTextFieldEntityData  = ru::frostbite::kVtableRaceUITextFieldData;
 constexpr uintptr_t kVtableSelectorListIfaceData    = 0x1415E3710ULL;
 constexpr uintptr_t kVtableProfileOptionEnumData    = 0x1415DF628ULL;
 
@@ -85,16 +85,16 @@ constexpr fb::s32 kEvent_RestoreDefault       = static_cast<fb::s32>(0x4B4ED1A6u
 constexpr uint32_t kEventTargetClient         = 2U;
 
 constexpr uint32_t Fnv1Hash32(const char* s) noexcept {
-    return ru::fb_ebx::HashString32(s);
+    return ru::frostbite::HashString32(s);
 }
 
 // ============================================================================
 // Frostbite EBX Struct Views (NFS14.exe v1.4.0.0 x64)
 // ============================================================================
 
-using ru::fb_ebx::DynamicLink;
-using ru::fb_ebx::EventSpec;
-using ru::fb_ebx::EventConnection;
+using ru::frostbite::DynamicLink;
+using ru::frostbite::EventSpec;
+using ru::frostbite::EventConnection;
 
 struct ProfileOptionDataEnumItem {
     const char* displayName;
@@ -159,14 +159,14 @@ using ru::seh::SafeReadCStr;
 using ru::seh::WriteFieldSafe;
 using ru::seh::IsPlausibleUserPtr;
 
-using ru::fb_ebx::MatchSuffixIgnoreCase;
-using ru::fb_ebx::AllocPermanentAligned;
-using ru::fb_ebx::PinDataContainerRefCount;
-using ru::fb_ebx::GetEmptyFbCString;
-using ru::fb_ebx::CloneDataContainer;
-using ru::fb_ebx::GetEmptyFbArray;
-using ru::fb_ebx::AllocFbArray;
-using ru::fb_ebx::ReadFbArraySpan;
+using ru::frostbite::MatchSuffixIgnoreCase;
+using ru::frostbite::AllocPermanentAligned;
+using ru::frostbite::PinDataContainerRefCount;
+using ru::frostbite::GetEmptyFbCString;
+using ru::frostbite::CloneDataContainer;
+using ru::frostbite::GetEmptyFbArray;
+using ru::frostbite::AllocFbArray;
+using ru::frostbite::ReadFbArraySpan;
 
 // ============================================================================
 // Cross-TU Functions (SettingsMenuLoc, SettingsMenuBlueprints, SettingsMenuMod)

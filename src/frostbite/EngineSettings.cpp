@@ -28,7 +28,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace ru::engine {
+namespace ru::frostbite {
 namespace {
 
 // Frostbite 3 SettingsManager singleton & leaf lookup routine in NFS14.exe v1.4.0.0 x64:
@@ -2375,4 +2375,4 @@ void ClampVisualTerrainSettings(uint8_t* bytes, uint32_t waitFrames, const char*
     ReleaseSRWLockExclusive(&g_settingsSyncLock);
 }
 
-} // namespace ru::engine
+} // namespace ru::frostbite

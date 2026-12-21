@@ -19,7 +19,7 @@
 #include <type_traits>
 #include <vector>
 
-namespace ru::pathfinding {
+namespace ru::frostbite {
 namespace {
 
 // Verified BabelFlux NavPower (bfxSystem / bfxSpace) & RacePathfinding addresses in NFS14.exe v1.4.0.0 x64:
@@ -592,4 +592,4 @@ void InstallPathfindingFix() {
         spinPatched);
 }
 
-} // namespace ru::pathfinding
+} // namespace ru::frostbite

@@ -7,7 +7,7 @@ namespace ru {
 struct Config;
 }
 
-namespace ru::engine {
+namespace ru::frostbite {
 
 // Installs direct in-memory fb::SettingsManager container synchronization and
 // LuaOptionSetManager / SettingsManager / Console flush hooks.
@@ -43,4 +43,4 @@ uint32_t GetTerrainVtSlotWaitFrames() noexcept;
 void SetTerrainVtSlotWaitFrames(uint32_t waitFrames) noexcept;
 void ClampVisualTerrainSettings(uint8_t* bytes, uint32_t waitFrames, const char* sourceTag);
 
-} // namespace ru::engine
+} // namespace ru::frostbite

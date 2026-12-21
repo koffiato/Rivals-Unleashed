@@ -1165,7 +1165,7 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
             g_cachedSwapChainHwnd.store(reinterpret_cast<uintptr_t>(sd.OutputWindow), std::memory_order_relaxed);
             g_cachedBufferWidth.store(static_cast<int>(sd.BufferDesc.Width), std::memory_order_relaxed);
             g_cachedBufferHeight.store(static_cast<int>(sd.BufferDesc.Height), std::memory_order_relaxed);
-            ru::engine::ForceRefreshEngineSettings(sd.OutputWindow);
+            ru::frostbite::ForceRefreshEngineSettings(sd.OutputWindow);
             if (mode == WindowMode::Borderless) {
                 ApplyBorderlessWindow(
                     sd.OutputWindow,
@@ -1181,7 +1181,7 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
                 ApplyWindowedMode(sd.OutputWindow, winW, winH, true);
             }
         } else {
-            ru::engine::ForceRefreshEngineSettings(ResolveGameWindowHwnd());
+            ru::frostbite::ForceRefreshEngineSettings(ResolveGameWindowHwnd());
         }
         ru::log::Info(
             "Display: Rejected SetFullscreenState(TRUE) in %s mode (returning DXGI_ERROR_NOT_CURRENTLY_AVAILABLE; exitHr=0x%08lX).",
@@ -1427,7 +1427,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         }
     }
 
-    ru::engine::RefreshEngineSettings(cachedHwnd);
+    ru::frostbite::RefreshEngineSettings(cachedHwnd);
 
     const Config cfg = ru::Config::Get();
     if (cfg.windowMode == WindowMode::Fullscreen &&
@@ -1744,7 +1744,7 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
             ConfigureDxgiMaxFrameLatency(pDevice);
             const bool lowLatencyReady = TryInitAntiLag2(pDevice) || TryInitNvidiaReflex(pDevice);
             if (lowLatencyReady) {
-                ru::engine::ForceRefreshEngineSettings(localDesc.OutputWindow);
+                ru::frostbite::ForceRefreshEngineSettings(localDesc.OutputWindow);
             }
 
             const char* modeLabel = (mode == WindowMode::Borderless)
@@ -2001,7 +2001,7 @@ void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
     uint32_t syncW = resW;
     uint32_t syncH = resH;
     (void)SyncDxDisplaySettingsResolutionSeh(syncW, syncH, true);
-    ru::engine::RequestImmediateSettingsSync();
+    ru::frostbite::RequestImmediateSettingsSync();
 
     if (!hwnd) {
         return;
