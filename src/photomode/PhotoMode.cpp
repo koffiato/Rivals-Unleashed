@@ -1923,10 +1923,6 @@ void ExitPhotoModeLocked(const char* reason) noexcept {
     ru::log::Info("PhotoMode: Exited (%s).", reason ? reason : "user");
 }
 
-void ExitPhotoModeInternal(const char* reason) noexcept {
-    ScopedSrwExclusive lifecycle(&g_lifecycleLock);
-    ExitPhotoModeLocked(reason);
-}
 
 // ============================================================================
 // Low-Level Input Interception Hooks (XInput IAT, InputCache::getLevel, DI8 KB)
@@ -2920,71 +2916,6 @@ void InstallPhotoMode() noexcept {
         static_cast<unsigned int>(GetConfiguredKeyboardToggleDik()),
         cfg.photoModeCaptureScale,
         cfg.photoModeCropToGuide ? 1 : 0);
-}
-
-void ShutdownPhotoMode() noexcept {
-    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    g_releaseLatchActive.store(false, std::memory_order_release);
-    g_pendingEnter.store(false, std::memory_order_release);
-    g_pendingExit.store(false, std::memory_order_release);
-    g_pendingQuickSnapshot.store(false, std::memory_order_release);
-
-    ru::interp::SetPhotoModeCameraCallback(nullptr);
-    ru::display::SetKeyboardFilterCallback(nullptr);
-    ru::display::SetMouseInputSuppressed(false);
-
-    // Restore XInputGetState IAT slot (0x1413AB150)
-    if (g_xinputIatPatched.exchange(false, std::memory_order_acq_rel)) {
-        const FnXInputGetState orig = g_origXInputGetState.load(std::memory_order_acquire);
-        if (orig != nullptr) {
-            (void)ru::mem::PatchVtableSlot(
-                kAddrXInputGetStateIatSlot,
-                reinterpret_cast<void*>(orig),
-                nullptr);
-        }
-    }
-
-    // Restore EnterWorld widget vtable slots (before draining g_activeHookCalls)
-    if (g_enterWorldVtableHooked.exchange(false, std::memory_order_acq_rel)) {
-        if (const FnEnterWorldCreate origCreate = g_origEnterWorldCreate.load(std::memory_order_acquire)) {
-            (void)ru::mem::PatchVtableSlot(kVtableSlotEnterWorldCreate, reinterpret_cast<void*>(origCreate), nullptr);
-        }
-        if (const FnEnterWorldDeinit origDeinit = g_origEnterWorldDeinit.load(std::memory_order_acquire)) {
-            (void)ru::mem::PatchVtableSlot(kVtableSlotEnterWorldDeinit, reinterpret_cast<void*>(origDeinit), nullptr);
-        }
-        if (const FnEnterWorldDtor origDtor = g_origEnterWorldDtor.load(std::memory_order_acquire)) {
-            (void)ru::mem::PatchVtableSlot(kVtableSlotEnterWorldDtor, reinterpret_cast<void*>(origDtor), nullptr);
-        }
-    }
-    ClearEnterWorldEntities();
-
-    // Two-phase disable -> drain -> reset for SafetyHookInline on InputCache::getLevel
-    if (*g_inputCacheGetLevelHook) {
-        (void)g_inputCacheGetLevelHook->disable();
-    }
-
-    for (int i = 0; i < 200 && g_activeHookCalls.load(std::memory_order_acquire) != 0u; ++i) {
-        Sleep(1);
-    }
-
-    const bool allDrained = (g_activeHookCalls.load(std::memory_order_acquire) == 0u);
-    if (allDrained) {
-        if (*g_inputCacheGetLevelHook) {
-            g_inputCacheGetLevelHook->reset();
-        }
-        g_origXInputGetState.store(nullptr, std::memory_order_release);
-        g_origEnterWorldCreate.store(nullptr, std::memory_order_release);
-        g_origEnterWorldDeinit.store(nullptr, std::memory_order_release);
-        g_origEnterWorldDtor.store(nullptr, std::memory_order_release);
-    } else {
-        ru::log::Warn("PhotoMode: %u hook call(s) still active at shutdown; retaining disabled trampoline and fallback pointers.",
-                      g_activeHookCalls.load(std::memory_order_acquire));
-    }
-
-    ExitPhotoModeInternal("DLL shutdown");
 }
 
 bool IsPhotoModeActive() noexcept {

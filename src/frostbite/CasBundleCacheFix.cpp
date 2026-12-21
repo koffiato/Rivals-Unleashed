@@ -567,44 +567,4 @@ void InstallCasBundleCacheFix() {
     }
 }
 
-void ShutdownCasBundleCacheFix() {
-    if (*g_getFileSizeHook) {
-        g_getFileSizeHook->disable();
-    }
-    if (*g_openFileHook) {
-        g_openFileHook->disable();
-    }
-    if (*g_getDeltaHook) {
-        g_getDeltaHook->disable();
-    }
-    if (*g_getPrimaryHook) {
-        g_getPrimaryHook->disable();
-    }
-    if (*g_casBufDtorHook) {
-        g_casBufDtorHook->disable();
-    }
-    if (*g_subStreamDtorHook) {
-        g_subStreamDtorHook->disable();
-    }
-    if (const FnSubStreamSkip origSkip = g_origSubStreamSkip.load(std::memory_order_acquire)) {
-        (void)mem::PatchVtableSlot(kAddrSubStreamVtSkipSlot, reinterpret_cast<void*>(origSkip), nullptr);
-    }
-    if (const FnSubStreamRead origRead = g_origSubStreamRead.load(std::memory_order_acquire)) {
-        (void)mem::PatchVtableSlot(kAddrSubStreamVtReadSlot, reinterpret_cast<void*>(origRead), nullptr);
-    }
-
-    if (ru::hooks::DrainActiveCalls(g_activeCasCalls, 200)) {
-        g_getFileSizeHook->reset();
-        g_openFileHook->reset();
-        g_getDeltaHook->reset();
-        g_getPrimaryHook->reset();
-        g_casBufDtorHook->reset();
-        g_subStreamDtorHook->reset();
-        g_origSubStreamSkip.store(nullptr, std::memory_order_release);
-        g_origSubStreamRead.store(nullptr, std::memory_order_release);
-    } else {
-        log::Warn("CasBundleCacheFix: shutdown drain timed out; retaining disabled hooks.");
-    }
-}
-
 } // namespace ru::frostbite

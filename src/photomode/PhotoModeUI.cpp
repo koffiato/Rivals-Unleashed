@@ -2416,58 +2416,6 @@ void InstallPhotoModeUI() {
         audioVerified ? "verified" : "unavailable");
 }
 
-void ShutdownPhotoModeUI() {
-    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    g_shuttingDown.store(true, std::memory_order_release);
-    g_uiActive.store(false, std::memory_order_release);
-    g_uiAudioReady.store(false, std::memory_order_release);
-    g_mainAudioThreadId.store(0, std::memory_order_release);
-
-    fb_patch::RegisterPreInstantiateCallback(nullptr);
-
-    (void)g_screenRenderHook->disable();
-    (void)g_screenDestroyHook->disable();
-    (void)g_screenInitMembersHook->disable();
-    (void)g_screenDtorHook->disable();
-    (void)g_screenOnEventHook->disable();
-    (void)g_uiCppScreenRegMappingsHook->disable();
-    (void)g_waypointRenderHook->disable();
-    (void)g_uiElementInitHook->disable();
-
-    // Drain any in-flight hook and OnPreInstantiateBlueprint calls cleanly before touching g_layout.
-    const bool drained = ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
-    if (drained) {
-        g_screenRenderHook->reset();
-        g_screenDestroyHook->reset();
-        g_screenInitMembersHook->reset();
-        g_screenDtorHook->reset();
-        g_screenOnEventHook->reset();
-        g_uiCppScreenRegMappingsHook->reset();
-        g_waypointRenderHook->reset();
-        g_uiElementInitHook->reset();
-    }
-
-    LockScreenState();
-    if (drained && g_layout.built) {
-        HideAllPhotoModeLayersExceptToastAndFlash();
-        ApplyToastAndShutterFlash("", 0.0f, 0.0f, 0.0f, 0.0f);
-    }
-    g_enablingPhotoScreen.store(false, std::memory_order_release);
-    g_persistentScreenReady.store(false, std::memory_order_release);
-    g_hasFullHarvestedResources.store(false, std::memory_order_release);
-    g_persistentPhotoEntity.store(nullptr, std::memory_order_release);
-    g_photoModeScreenEntity.store(nullptr, std::memory_order_release);
-    ClearAllLiveEntities();
-    UnlockScreenState();
-
-    AcquireSRWLockExclusive(&g_stateLock);
-    g_audioPrev = UiAudioPrevState{};
-    ReleaseSRWLockExclusive(&g_stateLock);
-}
-
 void SyncPhotoModeUI(const PhotoModeUiViewModel& vm, bool allowAudio) noexcept {
     uint32_t sfxToPlay = 0U;
     const int64_t nowQpc = QueryNowQpc();

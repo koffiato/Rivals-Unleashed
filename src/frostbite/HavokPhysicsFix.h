@@ -4,6 +4,5 @@
 namespace ru::frostbite {
 
 void InstallHavokPhysicsFixes();
-void ShutdownHavokPhysicsFixes();
 
 } // namespace ru::frostbite

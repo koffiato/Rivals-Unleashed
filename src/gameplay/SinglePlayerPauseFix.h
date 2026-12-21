@@ -23,8 +23,8 @@ namespace ru::gameplay {
 //   (256-sample) 'Sen0' fades, and silences controller rumble on pause entry.
 // - Selectively pumps UI/Menu schematic entities (DelayEntity, StopWatchEntity,
 //   IntegerDeltaEntity, DeltaEntity, SequenceEntity with deferred command flush) plus
-//   purely-UI / Map-Route Pass 1/Pass 2 singleton updaters (LetterBoxUpdater,
-//   ClientDestinationManagerEntity, ClientUIDestinationTrackerEntity, Map POI providers,
+//   purely-UI / Map-Route Pass 1/Pass 2 singleton updaters
+//   (ClientDestinationManagerEntity, ClientUIDestinationTrackerEntity, Map POI providers,
 //   RemotePadStatusEntity, ClientUIEntityManagerEntity) on realDeltaTime while paused so
 //   Map opening, GPS Set Route, scrolling Settings lists, Popups, Dimmer, and transitions
 //   feel native.
@@ -34,7 +34,6 @@ void InstallSinglePlayerPauseFix();
 // simulation, restores MixManager ref-counts, destroys the AudioCore slot-0 callback,
 // resumes any paused non-'Pau0' voices under [audioCoreSys + 0x118], drains in-flight
 // mixer cycles ([audioCoreSys + 0x220]), and clears EngineSettings pause state.
-void ShutdownSinglePlayerPauseFix();
 
 // Photo Mode pause / slow-mo integration API (reuses verified 5-factor Solo SP gate):
 // Returns true if the current session is eligible for simulation pause in Photo Mode

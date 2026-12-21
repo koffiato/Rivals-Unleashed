@@ -4,6 +4,5 @@
 namespace ru::frostbite {
 
 void InstallRendererParticleFixes();
-void ShutdownRendererParticleFixes();
 
 } // namespace ru::frostbite

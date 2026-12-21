@@ -304,34 +304,4 @@ void InstallOcclusionScaleFix() {
         static_cast<unsigned long long>(kAddrOcclusionIdleHook));
 }
 
-void ShutdownOcclusionScaleFix() {
-    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    if (*g_occlusionIdleRetireHook) {
-        (void)g_occlusionIdleRetireHook->disable();
-    }
-    if (*g_skyVisHook) {
-        (void)g_skyVisHook->disable();
-    }
-    if (*g_lensFlareOccluderHook) {
-        (void)g_lensFlareOccluderHook->disable();
-    }
-
-    if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
-        if (*g_occlusionIdleRetireHook) {
-            g_occlusionIdleRetireHook->reset();
-        }
-        if (*g_skyVisHook) {
-            g_skyVisHook->reset();
-        }
-        if (*g_lensFlareOccluderHook) {
-            g_lensFlareOccluderHook->reset();
-        }
-    } else {
-        log::Warn("OcclusionScaleFix: shutdown drain timed out; retaining disabled hook stubs.");
-    }
-}
-
 } // namespace ru::display

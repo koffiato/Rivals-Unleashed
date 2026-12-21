@@ -29,6 +29,5 @@ void InstallSmaaT2xFix();
 SmaaT2xViewStatus GetSmaaT2xLastViewStatus(uint32_t viewIndex = 0) noexcept;
 
 // Releases cached D3D11 shader/buffer resources (called only on clean DLL unload, never on process exit).
-void ShutdownSmaaT2xFix();
 
 } // namespace ru::display

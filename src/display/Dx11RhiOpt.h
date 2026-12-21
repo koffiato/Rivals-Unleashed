@@ -7,6 +7,5 @@ namespace ru::display {
 void InstallDx11RhiOpt() noexcept;
 
 // Cleanly disables hooks, restores patched bytes, and drains active calls.
-void ShutdownDx11RhiOpt() noexcept;
 
 } // namespace ru::display

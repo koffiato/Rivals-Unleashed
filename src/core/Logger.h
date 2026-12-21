@@ -17,7 +17,6 @@ const char* FormatLogLevel(LogLevel level) noexcept;
 
 void Init(const std::filesystem::path& logPath, LogLevel level);
 void Flush() noexcept;
-void Shutdown();
 
 void Info(const char* fmt, ...);
 void Warn(const char* fmt, ...);

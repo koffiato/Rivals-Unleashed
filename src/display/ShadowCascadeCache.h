@@ -10,7 +10,6 @@ namespace ru::display {
 void InstallShadowCascadeCache() noexcept;
 
 // Cleanly disables hooks, drains active calls, and releases all cached D3D11 textures/SRVs.
-void ShutdownShadowCascadeCache() noexcept;
 
 // Forces immediate refresh of all cached cascades on the next frame (e.g., on settings change).
 void InvalidateShadowCascadeCache() noexcept;

@@ -485,29 +485,4 @@ void InstallEmpTargetingFix() {
     ru::log::Info("EmpTargetingFix installed (ClientTargeting, ServerTargeting dtor, ServerLockOn::clearLock, ClientLockOn watchdog).");
 }
 
-void ShutdownEmpTargetingFix() {
-    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    if (*s_clientLockOnDtorHook)        { (void)s_clientLockOnDtorHook->disable(); }
-    if (*s_clientLockOnOnDeinitHook)    { (void)s_clientLockOnOnDeinitHook->disable(); }
-    if (*s_clientLockOnPostPhysicsHook) { (void)s_clientLockOnPostPhysicsHook->disable(); }
-    if (*s_serverClearLockHook)         { (void)s_serverClearLockHook->disable(); }
-    if (*s_serverTargetingDtorMid)      { (void)s_serverTargetingDtorMid->disable(); }
-    if (*s_clientTargetingUpdateMid)    { (void)s_clientTargetingUpdateMid->disable(); }
-
-    if (ru::hooks::DrainActiveCalls(g_activeCalls, 200)) {
-        if (*s_clientLockOnDtorHook)        { s_clientLockOnDtorHook->reset(); }
-        if (*s_clientLockOnOnDeinitHook)    { s_clientLockOnOnDeinitHook->reset(); }
-        if (*s_clientLockOnPostPhysicsHook) { s_clientLockOnPostPhysicsHook->reset(); }
-        if (*s_serverClearLockHook)         { s_serverClearLockHook->reset(); }
-        if (*s_serverTargetingDtorMid)      { s_serverTargetingDtorMid->reset(); }
-        if (*s_clientTargetingUpdateMid)    { s_clientTargetingUpdateMid->reset(); }
-        s_clientLockWatchStates->Clear();
-    } else {
-        ru::log::Warn("EmpTargetingFix: shutdown drain timed out; retaining disabled hook stubs.");
-    }
-}
-
 } // namespace ru::gameplay

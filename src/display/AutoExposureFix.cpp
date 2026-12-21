@@ -1214,45 +1214,4 @@ void InstallAutoExposureFix() noexcept {
         tryMapOk ? 1 : 0);
 }
 
-void ShutdownAutoExposureFix() noexcept {
-    g_installed.store(false, std::memory_order_release);
-    g_customHandledView.store(0ULL, std::memory_order_release);
-
-    if (*g_drawViewCutHook) {
-        (void)g_drawViewCutHook->disable();
-    }
-    if (*g_drawFinalPostAeHook) {
-        (void)g_drawFinalPostAeHook->disable();
-    }
-    if (*g_drawFinalPostStagingHook) {
-        (void)g_drawFinalPostStagingHook->disable();
-    }
-    if (*g_tryMapHook) {
-        (void)g_tryMapHook->disable();
-    }
-
-    if (ru::hooks::DrainActiveCalls(g_activeCalls, 200)) {
-        if (*g_drawViewCutHook) {
-            g_drawViewCutHook->reset();
-        }
-        if (*g_drawFinalPostAeHook) {
-            g_drawFinalPostAeHook->reset();
-        }
-        if (*g_drawFinalPostStagingHook) {
-            g_drawFinalPostStagingHook->reset();
-        }
-        if (*g_tryMapHook) {
-            g_tryMapHook->reset();
-        }
-        AcquireSRWLockExclusive(&g_stateLock);
-        ReleaseGpuResourcesLocked();
-        for (auto& v : g_views) {
-            v.ppViewAddr       = 0ULL;
-            v.hasCameraHistory = false;
-            v.pendingCameraCut = false;
-        }
-        ReleaseSRWLockExclusive(&g_stateLock);
-    }
-}
-
 } // namespace ru::display

@@ -1547,115 +1547,6 @@ void InstallSlowMoPhysicsFixes() {
         simpleUpdatersOk, kSimpleUpdaterSlowMoCount);
 }
 
-void ShutdownSlowMoPhysicsFixes() noexcept {
-    if (!g_physicsFixesInstalled.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-    if (g_suspDamperClampPatched.exchange(false, std::memory_order_acq_rel)) {
-        static constexpr uint8_t kSigSuspDamperBlowoff[4] = { 0x41, 0x0F, 0x28, 0xF9 };
-        static constexpr uint8_t kPatchSuspDamperClamp[4] = { 0x0F, 0x28, 0xF8, 0x90 };
-        (void)ru::mem::PatchBytesVerified(
-            kAddrSuspDamperBlowoffSite,
-            kPatchSuspDamperClamp,
-            kSigSuspDamperBlowoff,
-            sizeof(kSigSuspDamperBlowoff),
-            "RaceCarChassis::solveSuspensionCore(restoreDamper)");
-    }
-    if (*g_suspSlowMoHook) {
-        (void)g_suspSlowMoHook->disable();
-    }
-    if (*g_forceFieldComputeHook) {
-        (void)g_forceFieldComputeHook->disable();
-    }
-    if (*g_forceFieldVehPosHook) {
-        (void)g_forceFieldVehPosHook->disable();
-    }
-    if (*g_projAttachSyncHook) {
-        (void)g_projAttachSyncHook->disable();
-    }
-    if (*g_physModImpulseTfHook) {
-        (void)g_physModImpulseTfHook->disable();
-    }
-    if (*g_physModImpulseDivHook) {
-        (void)g_physModImpulseDivHook->disable();
-    }
-    if (*g_contactDecayHook) {
-        (void)g_contactDecayHook->disable();
-    }
-    if (*g_shoveApplyScaleHook) {
-        (void)g_shoveApplyScaleHook->disable();
-    }
-    if (*g_weaponForceFieldDtHook) {
-        (void)g_weaponForceFieldDtHook->disable();
-    }
-    if (*g_debrisForceFieldDtHook) {
-        (void)g_debrisForceFieldDtHook->disable();
-    }
-    if (*g_applyHardKeyFrameHook) {
-        (void)g_applyHardKeyFrameHook->disable();
-    }
-    if (*g_wheelSpinSlowMoHook) {
-        (void)g_wheelSpinSlowMoHook->disable();
-    }
-    if (*g_consumeNosDtHook) {
-        (void)g_consumeNosDtHook->disable();
-    }
-    for (auto& hook : g_simpleUpdaterSlowMoHooks) {
-        if (*hook) {
-            (void)hook->disable();
-        }
-    }
-    if (ru::hooks::DrainActiveCalls(g_activePhysicsFixCalls, 200)) {
-        if (*g_suspSlowMoHook) {
-            g_suspSlowMoHook->reset();
-        }
-        if (*g_forceFieldComputeHook) {
-            g_forceFieldComputeHook->reset();
-        }
-        if (*g_forceFieldVehPosHook) {
-            g_forceFieldVehPosHook->reset();
-        }
-        if (*g_projAttachSyncHook) {
-            g_projAttachSyncHook->reset();
-        }
-        if (*g_physModImpulseTfHook) {
-            g_physModImpulseTfHook->reset();
-        }
-        if (*g_physModImpulseDivHook) {
-            g_physModImpulseDivHook->reset();
-        }
-        if (*g_contactDecayHook) {
-            g_contactDecayHook->reset();
-        }
-        if (*g_shoveApplyScaleHook) {
-            g_shoveApplyScaleHook->reset();
-        }
-        if (*g_weaponForceFieldDtHook) {
-            g_weaponForceFieldDtHook->reset();
-        }
-        if (*g_debrisForceFieldDtHook) {
-            g_debrisForceFieldDtHook->reset();
-        }
-        if (*g_applyHardKeyFrameHook) {
-            g_applyHardKeyFrameHook->reset();
-        }
-        if (*g_wheelSpinSlowMoHook) {
-            g_wheelSpinSlowMoHook->reset();
-        }
-        if (*g_consumeNosDtHook) {
-            g_consumeNosDtHook->reset();
-        }
-        for (auto& hook : g_simpleUpdaterSlowMoHooks) {
-            if (*hook) {
-                hook->reset();
-            }
-        }
-    } else {
-        ru::log::Warn("VehicleInterpolation: %u physics fix hook call(s) still active at shutdown; leaking trampoline.",
-                      g_activePhysicsFixCalls.load(std::memory_order_acquire));
-    }
-}
-
 bool TryReadVehicleWorldTransformSeh(
     const ClientRaceVehicleComponentLayout* comp,
     float outXf[16]) noexcept {
@@ -1972,10 +1863,6 @@ void ApplyVehicleInterpolation() {
     // 6. Slow-mo & sub-dt physics fixes (active under Photo Mode slow-mo TimeScale down to 0.05
     //    and vanilla crash slow-mo; bit-exact at normal 30 Hz TimeScale == 1.0).
     InstallSlowMoPhysicsFixes();
-}
-
-void ShutdownVehicleInterpolation() noexcept {
-    ShutdownSlowMoPhysicsFixes();
 }
 
 } // namespace ru::interp

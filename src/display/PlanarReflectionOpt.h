@@ -16,6 +16,5 @@ void InstallPlanarReflectionOpt() noexcept;
 
 // Disables hooks, drains active calls, restores stock planar RT pointers on every
 // tracked view, and releases all companion 0.2x Frostbite textures and RTVs cleanly.
-void ShutdownPlanarReflectionOpt() noexcept;
 
 } // namespace ru::display

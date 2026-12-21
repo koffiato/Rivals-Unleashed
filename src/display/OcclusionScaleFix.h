@@ -15,6 +15,5 @@ namespace ru::display {
 void InstallOcclusionScaleFix();
 
 // Unhooks cleanly on DLL unload (never invoked during process exit).
-void ShutdownOcclusionScaleFix();
 
 } // namespace ru::display

@@ -890,46 +890,4 @@ bool IsLoadingBurstWindowActive() noexcept {
     return g_shouldUseTurboSlice.load(std::memory_order_acquire);
 }
 
-void ShutdownLoadingFixes() {
-    g_fastLoadingEnabled.store(false, std::memory_order_release);
-    if (!g_hooksInstalled.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    ru::NoDestruct<SafetyHookInline>* const kHooks[5] = {
-        &g_uiLoadingHideHook,
-        &g_uiLoadingShowHook,
-        &g_threadSleepHook,
-        &g_casBundleUpdateHook,
-        &g_casBundleTurboLoopHook,
-    };
-    for (auto* hook : kHooks) {
-        if (*hook && **hook) {
-            (*hook)->disable();
-        }
-    }
-    if (*g_casBundlePumpShardEndMidHook) {
-        g_casBundlePumpShardEndMidHook->disable();
-    }
-
-    if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
-        for (auto* hook : kHooks) {
-            if (*hook && **hook) {
-                (*hook)->reset();
-            }
-        }
-        if (*g_casBundlePumpShardEndMidHook) {
-            g_casBundlePumpShardEndMidHook->reset();
-        }
-    }
-
-    if (TryAcquireSRWLockExclusive(&g_settingsSyncLock)) {
-        SyncApplyResult res{};
-        (void)ApplyLoadingStreamingSettingsSeh(/*burstMode=*/false, &res);
-        g_appliedBurstMode.store(-1, std::memory_order_release);
-        g_bothSettingsReady.store(false, std::memory_order_release);
-        ReleaseSRWLockExclusive(&g_settingsSyncLock);
-    }
-}
-
 } // namespace ru::gameplay

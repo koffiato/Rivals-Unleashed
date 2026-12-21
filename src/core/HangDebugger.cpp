@@ -682,43 +682,6 @@ void InstallHangDebugger() {
     }
 }
 
-void ShutdownHangDebugger(bool inDllMain) {
-    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    if (g_stopEvent) {
-        SetEvent(g_stopEvent);
-    }
-    bool threadExited = true;
-    if (g_watchdogThread) {
-        using FnRtlDllShutdownInProgress = BOOLEAN(NTAPI*)();
-        bool shuttingDown = false;
-        if (HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll")) {
-            if (auto fn = reinterpret_cast<FnRtlDllShutdownInProgress>(
-                    GetProcAddress(hNtdll, "RtlDllShutdownInProgress"))) {
-                shuttingDown = (fn() != FALSE);
-            }
-        }
-        // Avoid stalling under Loader Lock when detaching or during process shutdown
-        // (the watchdog thread cannot complete LdrShutdownThread while Loader Lock is held).
-        const DWORD waitMs = (inDllMain || shuttingDown) ? 0U : 500U;
-        threadExited = (WaitForSingleObject(g_watchdogThread, waitMs) == WAIT_OBJECT_0);
-        CloseHandle(g_watchdogThread);
-        g_watchdogThread = nullptr;
-    }
-    if (g_stopEvent && threadExited) {
-        CloseHandle(g_stopEvent);
-        g_stopEvent = nullptr;
-    }
-    if (*g_uefHook) {
-        g_uefHook->disable();
-        if (ru::hooks::DrainActiveCalls(g_activeExceptionFilterCalls, 200)) {
-            g_uefHook->reset();
-        }
-    }
-}
-
 void NotifyPresentFrame(void* hwnd) noexcept {
     if (hwnd != nullptr) {
         g_gameHwnd.store(reinterpret_cast<uintptr_t>(hwnd), std::memory_order_relaxed);

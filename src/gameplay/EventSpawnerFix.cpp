@@ -658,44 +658,4 @@ void InstallEventSpawnerFix() {
         static_cast<unsigned long long>(kAddrSpawnerCreateCopGameMode));
 }
 
-void ShutdownEventSpawnerFix() {
-    if (!g_hooksInstalled.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    if (*g_hpSpawnerEmptyCopHook) {
-        g_hpSpawnerEmptyCopHook->disable();
-    }
-    if (const auto orig = g_origRaceGameModeInit.load(std::memory_order_acquire)) {
-        mem::PatchVtableSlot(kVtableSlotRaceGameModeInit, reinterpret_cast<void*>(orig), nullptr);
-    }
-    if (const auto orig = g_origAiHpCopCanSpawn.load(std::memory_order_acquire)) {
-        mem::PatchVtableSlot(kVtableSlotAiHpCopCanSpawn, reinterpret_cast<void*>(orig), nullptr);
-    }
-    if (const auto orig = g_origAiWaypointRacerDoSpawn.load(std::memory_order_acquire)) {
-        mem::PatchVtableSlot(kVtableSlotAiRacerDoSpawn, reinterpret_cast<void*>(orig), nullptr);
-    }
-    if (const auto orig = g_origAiWaypointRacerCanSpawn.load(std::memory_order_acquire)) {
-        mem::PatchVtableSlot(kVtableSlotAiRacerCanSpawn, reinterpret_cast<void*>(orig), nullptr);
-    }
-    if (const auto orig = g_origSpawnerOnAiSpawnFailed.load(std::memory_order_acquire)) {
-        mem::PatchVtableSlot(kVtableSlotSpawnerOnAiSpawnFailed, reinterpret_cast<void*>(orig), nullptr);
-    }
-    if (const auto orig = g_origSpawnerOnAiSpawnSucceeded.load(std::memory_order_acquire)) {
-        mem::PatchVtableSlot(kVtableSlotSpawnerOnAiSpawnSucceeded, reinterpret_cast<void*>(orig), nullptr);
-    }
-
-    if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
-        g_hpSpawnerEmptyCopHook->reset();
-        g_origRaceGameModeInit.store(nullptr, std::memory_order_release);
-        g_origAiHpCopCanSpawn.store(nullptr, std::memory_order_release);
-        g_origAiWaypointRacerDoSpawn.store(nullptr, std::memory_order_release);
-        g_origAiWaypointRacerCanSpawn.store(nullptr, std::memory_order_release);
-        g_origSpawnerOnAiSpawnFailed.store(nullptr, std::memory_order_release);
-        g_origSpawnerOnAiSpawnSucceeded.store(nullptr, std::memory_order_release);
-    } else {
-        log::Warn("HotPursuitFix: active calls did not drain during shutdown; retaining hook trampolines.");
-    }
-}
-
 } // namespace ru::gameplay

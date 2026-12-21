@@ -623,29 +623,4 @@ void InstallPlanarReflectionOpt() noexcept {
     }
 }
 
-void ShutdownPlanarReflectionOpt() noexcept {
-    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    if (*g_setupViewPlanarMidHook) {
-        (void)g_setupViewPlanarMidHook->disable();
-    }
-    if (*g_prepareViewHook) {
-        (void)g_prepareViewHook->disable();
-    }
-    if (*g_viewTargetsDtorHook) {
-        (void)g_viewTargetsDtorHook->disable();
-    }
-
-    if (ru::hooks::DrainActiveCalls(g_activePlanarCalls, 250)) {
-        g_setupViewPlanarMidHook->reset();
-        g_prepareViewHook->reset();
-        g_viewTargetsDtorHook->reset();
-        DetachAndReleaseViews(0u, 0u, true);
-    } else {
-        log::Warn("PlanarReflectionOpt: shutdown drain timed out; retaining disabled trampolines and companion RTs.");
-    }
-}
-
 } // namespace ru::display

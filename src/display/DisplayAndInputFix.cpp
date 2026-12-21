@@ -1220,6 +1220,7 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             }
             break;
         case WM_NCDESTROY: {
+            ru::events::DispatchCleanExit();
             WNDPROC origProc = nullptr;
             bool isUnicode = false;
             AcquireSRWLockExclusive(&g_wndProcLock);
@@ -3186,140 +3187,6 @@ bool IsGameWindowForeground() noexcept {
     DWORD fgPid = 0u;
     GetWindowThreadProcessId(fg, &fgPid);
     return (fgPid == GetCurrentProcessId());
-}
-
-void ShutdownDisplayAndInputHooks(bool inDllMain) noexcept {
-    g_installed.store(false, std::memory_order_release);
-    g_shuttingDownWindowWorker.store(true, std::memory_order_release);
-    g_initialBootFocusDone.store(true, std::memory_order_release);
-    g_pendingInitialBootFocus.store(false, std::memory_order_release);
-    g_pendingFullscreenMinimize.store(false, std::memory_order_release);
-    g_pendingFullscreenTaskbarStyle.store(false, std::memory_order_release);
-    g_keyboardFilterCallback.store(nullptr, std::memory_order_release);
-    g_suppressBufferedKeyboard.store(false, std::memory_order_release);
-    g_mouseInputSuppressed.store(false, std::memory_order_release);
-
-    if (g_scaleformMaxRasterPatchApplied.exchange(false, std::memory_order_acq_rel)) {
-        (void)ru::mem::PatchBytes(
-            kAddrScaleformMaxRasterImmSite,
-            kExpectedScaleformMaxRasterImm,
-            sizeof(kExpectedScaleformMaxRasterImm));
-    }
-
-    ru::NoDestruct<SafetyHookInline>* const kHooks[] = {
-        &g_createDXGIFactoryHook,
-        &g_createDXGIFactory1Hook,
-        &g_createSwapChainHook,
-        &g_presentHook,
-        &g_setFullscreenStateHook,
-        &g_resizeBuffersHook,
-        &g_resizeTargetHook,
-        &g_applyWindowedMoveHook,
-        &g_rawKeyboardUpdateHook,
-        &g_xinputPadIsConnectedHook,
-        &g_xinputPadReadHook,
-        &g_scaleformSetTexConfigHook,
-    };
-    ru::NoDestruct<SafetyHookMid>* const kMidHooks[] = {
-        &g_postEnterFsMidHook,
-        &g_postMonitorSwitchFsMidHook,
-        &g_rawKbKeyUpPauseMidHook,
-        &g_rawKbKeyUpMidHook,
-        &g_rawMouseButtonsMidHook,
-        &g_uiViewportScaleMidHook,
-        &g_prepareViewHudRtMidHook,
-        &g_drawTonemapCaMidHook,
-    };
-    for (auto* hook : kHooks) {
-        if (hook && **hook) {
-            (*hook)->disable();
-        }
-    }
-    for (auto* hook : kMidHooks) {
-        if (hook && **hook) {
-            (*hook)->disable();
-        }
-    }
-
-    if (ru::hooks::DrainActiveCalls(g_activeDxgiCalls, 200)) {
-        for (auto* hook : kHooks) {
-            if (hook && **hook) {
-                (*hook)->reset();
-            }
-        }
-        for (auto* hook : kMidHooks) {
-            if (hook && **hook) {
-                (*hook)->reset();
-            }
-        }
-    }
-
-    PTP_WORK workToClose = nullptr;
-    AcquireSRWLockExclusive(&g_windowPosLock);
-    g_hasPendingWindowPos = false;
-    workToClose = g_windowPosWork;
-    g_windowPosWork = nullptr;
-    ReleaseSRWLockExclusive(&g_windowPosLock);
-    if (workToClose && !inDllMain) {
-        WaitForThreadpoolWorkCallbacks(workToClose, TRUE);
-        CloseThreadpoolWork(workToClose);
-    }
-    {
-        ScopedDxgiHookLock lock;
-        g_factoryVtableHooked = false;
-        g_swapChainVtableHooked = false;
-        g_windowedMoveHooked = false;
-        g_rawKeyboardUpdateHooked = false;
-        g_postEnterFsHooked = false;
-        g_rawInputTapHooksInstalled = false;
-        g_xinputPadIsConnectedHooked = false;
-        g_xinputPadReadHooked = false;
-        g_uiViewportScaleHooked = false;
-        g_prepareViewHudRtHooked = false;
-        g_drawTonemapCaHooked = false;
-        g_scaleformGlyphCacheHooked = false;
-    }
-    g_primarySwapChain.store(nullptr, std::memory_order_release);
-    g_swapChainFlipModel.store(false, std::memory_order_release);
-    g_swapChainAllowTearing.store(false, std::memory_order_release);
-    g_swapChainAddedFlags.store(0u, std::memory_order_release);
-    g_loggedTearingPresent.store(false, std::memory_order_relaxed);
-    g_loggedTearingRetryFallback.store(false, std::memory_order_relaxed);
-
-    HWND hwnd = nullptr;
-    WNDPROC origProc = nullptr;
-    bool isUnicode = false;
-    AcquireSRWLockShared(&g_wndProcLock);
-    hwnd      = g_subclassedHwnd;
-    origProc  = g_origGameWndProc;
-    isUnicode = g_subclassedUnicode;
-    ReleaseSRWLockShared(&g_wndProcLock);
-
-    if (hwnd && origProc && IsWindow(hwnd)) {
-        const LONG_PTR cur = isUnicode ? GetWindowLongPtrW(hwnd, GWLP_WNDPROC)
-                                       : GetWindowLongPtrA(hwnd, GWLP_WNDPROC);
-        if (cur == reinterpret_cast<LONG_PTR>(&Hooked_GameWndProc)) {
-            if (isUnicode) {
-                (void)SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origProc));
-            } else {
-                (void)SetWindowLongPtrA(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origProc));
-            }
-        }
-    }
-
-    (void)ru::hooks::DrainActiveCalls(g_activeWndProcCalls, 50);
-
-    AcquireSRWLockExclusive(&g_wndProcLock);
-    if (g_subclassedHwnd == hwnd && g_origGameWndProc == origProc) {
-        g_subclassedHwnd    = nullptr;
-        g_origGameWndProc   = nullptr;
-        g_subclassedUnicode = false;
-    } else if (!hwnd || !IsWindow(hwnd)) {
-        g_subclassedHwnd    = nullptr;
-        g_origGameWndProc   = nullptr;
-        g_subclassedUnicode = false;
-    }
-    ReleaseSRWLockExclusive(&g_wndProcLock);
 }
 
 } // namespace ru::display

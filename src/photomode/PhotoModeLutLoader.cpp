@@ -1183,16 +1183,4 @@ const uint8_t* LookupShippedLutPixels(const void* textureKey) noexcept {
     return g_lutPixels[key->slotIndex].load(std::memory_order_acquire);
 }
 
-void ShutdownShippedLuts() noexcept {
-    AcquireSRWLockExclusive(&g_lutLoaderLock);
-    for (int i = 0; i < kShippedLutCount; ++i) {
-        g_lutPixels[i].store(nullptr, std::memory_order_release);
-    }
-    g_loadedCount.store(0, std::memory_order_release);
-    g_loadAttempted.store(false, std::memory_order_release);
-    // Keep g_lutSlab allocated if ColorGradingUpdater's internal RB-tree [cgu+0x318] could still
-    // hold cached pointers until process exit; releasing only if explicitly safe.
-    ReleaseSRWLockExclusive(&g_lutLoaderLock);
-}
-
 } // namespace ru::photomode

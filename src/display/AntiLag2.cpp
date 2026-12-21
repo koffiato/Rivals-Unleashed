@@ -630,49 +630,4 @@ void EndAntiLag2SwapChainTransition() noexcept {
     }
 }
 
-void ShutdownAntiLag2(bool inDllMain) noexcept {
-    g_available.store(false, std::memory_order_release);
-    g_hookInstalled.store(false, std::memory_order_release);
-    g_stateTransitionPending.store(true, std::memory_order_release);
-    g_presentOccluded.store(false, std::memory_order_release);
-    g_windowActive.store(true, std::memory_order_release);
-    g_swapChainTransitionDepth.store(0u, std::memory_order_release);
-
-    if (*g_clientUpdateHook) {
-        g_clientUpdateHook->disable();
-    }
-    const uint32_t drainTimeoutMs = inDllMain ? 0u : 200u;
-    const bool drainedClient  = ru::hooks::DrainActiveCalls(g_activeCalls, drainTimeoutMs);
-    const bool drainedPresent = ru::hooks::DrainActiveCalls(g_activePresentSyncCalls, drainTimeoutMs);
-    const bool drained        = drainedClient && drainedPresent;
-    if (drainedClient && *g_clientUpdateHook) {
-        g_clientUpdateHook->reset();
-    }
-
-    AcquireSRWLockExclusive(&g_initLock);
-    IAmdDxExtAntiLagApi* api = g_api.exchange(nullptr, std::memory_order_acq_rel);
-    g_appliedStateValid.store(false, std::memory_order_release);
-    g_appliedEnabled.store(false, std::memory_order_release);
-    g_appliedMaxFps.store(0u, std::memory_order_release);
-    g_stateTransitionPending.store(false, std::memory_order_release);
-    g_controlStrSent            = false;
-    g_disengagedByFocus         = false;
-    g_foregroundStableSinceTick = 0ULL;
-    g_loggedUserStateValid      = false;
-    g_loggedUserEnabled         = false;
-    g_loggedUserMaxFps          = 0u;
-    g_initAttempted.store(false, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_initLock);
-
-    if (api && drained && !inDllMain) {
-        AntiLag2ApiDataV1 offData{};
-        offData.uiSize    = sizeof(offData);
-        offData.uiVersion = 1u;
-        offData.eMode     = 2u;
-        offData.maxFPS    = 0u;
-        (void)CallUpdateAntiLagStateSeh(api, &offData);
-        (void)CallReleaseAntiLagSeh(api);
-    }
-}
-
 } // namespace ru::display

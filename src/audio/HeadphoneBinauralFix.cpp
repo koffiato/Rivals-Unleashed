@@ -1394,32 +1394,6 @@ void __fastcall Hooked_HrtfEncoderProcess(
     *outBufSlot = inBuf;
 }
 
-void RestoreLfeRouteOnShutdownSeh() noexcept {
-    if (!g_lfePatchedByUs.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-    uintptr_t liveRunner = 0;
-    if (!TryReadMasterPatchRunnerSeh(liveRunner)) {
-        return;
-    }
-    const uint32_t curIdx = g_tier2.activeTargetIdx.load(std::memory_order_acquire) & 3U;
-    const MasterPatchTargets t = g_tier2.targets[curIdx];
-    if (t.graphRunner != liveRunner || !t.lfeRoutePtr) {
-        return;
-    }
-    __try {
-        const uint8_t  inCh          = *(t.lfeRoutePtr + kOffPlugInInCh);
-        const uint32_t srcCh         = *reinterpret_cast<const uint32_t*>(t.lfeRoutePtr + kOffRouteSourceChannel);
-        const uint32_t numCh         = *reinterpret_cast<const uint32_t*>(t.lfeRoutePtr + kOffRouteNumChannels);
-        const uint8_t  targetChCount = *(t.lfeRoutePtr + kOffRouteTargetChCount);
-        auto* const dstChPtr         = reinterpret_cast<volatile int*>(t.lfeRoutePtr + kOffRouteTargetChannel);
-        const uint32_t curDst        = static_cast<uint32_t>(__iso_volatile_load32(dstChPtr));
-        if (inCh == 1U && srcCh == 0U && numCh == 1U && targetChCount == 8U && curDst == kFixedLfeDstCh) {
-            __iso_volatile_store32(dstChPtr, static_cast<int>(kVanillaLfeBugDstCh));
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-    }
-}
 
 } // namespace
 
@@ -1591,61 +1565,6 @@ void InstallHeadphoneBinauralFix() {
         "HeadphoneBinauralFix: installed (HrtfEncoder::Process=0x%llX, Send::Process=%s).",
         static_cast<unsigned long long>(kAddrHrtfEncoderProcess),
         sendHookActive ? "0x14103C750" : "inactive");
-}
-
-void ShutdownHeadphoneBinauralFix() {
-    g_enabled.store(false, std::memory_order_release);
-    g_tier1FallbackActive.store(false, std::memory_order_release);
-    g_tier2.tier2Armed.store(false, std::memory_order_release);
-
-    const bool hadSendHook = g_sendHookInstalled.exchange(false, std::memory_order_acq_rel);
-    const bool hadHrtfHook = g_hookInstalled.exchange(false, std::memory_order_acq_rel);
-    if (!hadSendHook && !hadHrtfHook) {
-        PollHeadphoneBinauralDiagnostics();
-        return;
-    }
-
-    if (hadSendHook && *g_sendProcessHook) {
-        g_sendProcessHook->disable();
-    }
-    if (hadHrtfHook && *g_hrtfEncoderHook) {
-        g_hrtfEncoderHook->disable();
-    }
-
-    // Drain any in-flight audio callbacks on both hooks before resetting trampolines, restoring V26, or unloading.
-    const bool sendDrained = ru::hooks::DrainActiveCalls(g_activeSendCalls, 100);
-    if (!sendDrained) {
-        log::Warn("HeadphoneBinauralFix: Send::Process callback still active at shutdown; retaining disabled trampoline.");
-    }
-    const bool audioDrained = ru::hooks::DrainActiveCalls(g_activeAudioCalls, 100);
-    if (!audioDrained) {
-        log::Warn("HeadphoneBinauralFix: HrtfEncoder::Process callback still active at shutdown; retaining disabled trampoline.");
-    }
-
-    if (sendDrained && hadSendHook && *g_sendProcessHook) {
-        g_sendProcessHook->reset();
-    }
-    if (audioDrained && hadHrtfHook && *g_hrtfEncoderHook) {
-        g_hrtfEncoderHook->reset();
-    }
-
-    RestoreLfeRouteOnShutdownSeh();
-
-    g_tier2.activeSlotMask.store(0U, std::memory_order_release);
-    if (audioDrained) {
-        g_tier2.prevSlotGainInit = false;
-        g_tier2.voDuckEnv        = 0.0f;
-        g_binauralDsp.Reset();
-        g_lastEncoder     = nullptr;
-        g_lastInChannels  = 0;
-        g_sampleRateIs48k = false;
-        g_wasBypassed     = true;
-        g_lastCallQpc     = 0;
-        g_hrtfTickCounter = 0;
-    }
-
-    PollHeadphoneBinauralDiagnostics();
-    log::Info("HeadphoneBinauralFix: shut down cleanly.");
 }
 
 } // namespace ru::audio

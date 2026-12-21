@@ -1876,39 +1876,4 @@ void InstallShadowCascadeCache() noexcept {
     log::Info("ShadowCascadeCache: armed Sun CSM far-cascade (C2/C3) caching hooks (Default + Unleashed).");
 }
 
-void ShutdownShadowCascadeCache() noexcept {
-    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    g_shuttingDown.store(true, std::memory_order_release);
-
-    if (*g_buildDrawPassesCsmHook)    (void)g_buildDrawPassesCsmHook->disable();
-    if (*g_drawOutdoorShadowsHook)    (void)g_drawOutdoorShadowsHook->disable();
-    if (*g_drawShadowsLoopHeadHook)   (void)g_drawShadowsLoopHeadHook->disable();
-    if (*g_drawShadowsPostRenderHook) (void)g_drawShadowsPostRenderHook->disable();
-    if (*g_drawShadowsPreAccumHook)   (void)g_drawShadowsPreAccumHook->disable();
-    if (*g_drawShadowsPostAccumHook)  (void)g_drawShadowsPostAccumHook->disable();
-
-    if (ru::hooks::DrainActiveCalls(g_activeCalls, 1000u)) {
-        if (*g_buildDrawPassesCsmHook)    g_buildDrawPassesCsmHook->reset();
-        if (*g_drawOutdoorShadowsHook)    g_drawOutdoorShadowsHook->reset();
-        if (*g_drawShadowsLoopHeadHook)   g_drawShadowsLoopHeadHook->reset();
-        if (*g_drawShadowsPostRenderHook) g_drawShadowsPostRenderHook->reset();
-        if (*g_drawShadowsPreAccumHook)   g_drawShadowsPreAccumHook->reset();
-        if (*g_drawShadowsPostAccumHook)  g_drawShadowsPostAccumHook->reset();
-    } else {
-        log::Warn("ShadowCascadeCache: shutdown drain timed out; retaining disabled trampolines.");
-    }
-
-    AcquireSRWLockExclusive(&g_cacheLock);
-    ReleaseAllD3dResourcesLocked();
-    g_currentBuildDrawLists = 0u;
-    g_currentBuildSkipMask  = 0u;
-    g_buildRing.fill({});
-    ReleaseSRWLockExclusive(&g_cacheLock);
-
-    g_loggedActive.store(false, std::memory_order_release);
-}
-
 } // namespace ru::display

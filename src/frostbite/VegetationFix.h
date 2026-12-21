@@ -8,6 +8,5 @@ namespace ru::frostbite {
 void InstallVegetationFixes();
 
 // Restores patches and disarms vegetation hooks on DLL detach.
-void ShutdownVegetationFixes();
 
 } // namespace ru::frostbite

@@ -8,6 +8,5 @@ namespace ru::interp {
 void ApplyWeaponInterpolation();
 
 // Restores patched ClientVehicleWeaponEntity vtable slots, disables/drains mid-hooks, and clears SideTable.
-void ShutdownWeaponInterpolation();
 
 } // namespace ru::interp

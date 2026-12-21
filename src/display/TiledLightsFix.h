@@ -10,6 +10,5 @@ namespace ru::display {
 void InstallTiledLightsFix() noexcept;
 
 // Cleanly disables hooks, restores patched bytes, drains active calls, and releases shaders.
-void ShutdownTiledLightsFix() noexcept;
 
 } // namespace ru::display

@@ -9,6 +9,5 @@ namespace ru::gameplay {
 void InstallEmpTargetingFix();
 
 // Disables and removes all EMP targeting cleanup hooks on DLL detach.
-void ShutdownEmpTargetingFix();
 
 } // namespace ru::gameplay

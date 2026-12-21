@@ -290,31 +290,6 @@ void InstallJobSystemOpt() noexcept {
         eaMutexBackoffOk ? 1 : 0);
 }
 
-void ShutdownJobSystemOpt() noexcept {
-    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    if (*g_eaMutexLockHook) {
-        (void)g_eaMutexLockHook->disable();
-    }
-    if (*g_waitForJobImplHook) {
-        (void)g_waitForJobImplHook->disable();
-    }
-    if (*g_addWorkerMidHook) {
-        (void)g_addWorkerMidHook->disable();
-    }
-    if (ru::hooks::DrainActiveCalls(g_activeCalls, 200)) {
-        g_eaMutexLockHook->reset();
-        g_waitForJobImplHook->reset();
-        g_addWorkerMidHook->reset();
-    }
-
-    if (g_coreSettingsPatched.exchange(false, std::memory_order_acq_rel)) {
-        (void)ru::mem::PatchBytes(kAddrCoreSettingsBase, &kExpectedCoreSettings, sizeof(CoreSettingsBlock));
-    }
-}
-
 uint32_t GetConfiguredJobWorkerCount() noexcept {
     return g_configuredWorkerCount.load(std::memory_order_acquire);
 }

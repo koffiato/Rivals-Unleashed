@@ -8,6 +8,5 @@ namespace ru::frostbite {
 void InstallVisualTerrainHooks();
 
 // Disarms VisualTerrain / TerrainTextureTree SafetyHookMid hooks on DLL detach.
-void ShutdownVisualTerrainHooks();
 
 } // namespace ru::frostbite

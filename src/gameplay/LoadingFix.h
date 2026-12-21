@@ -22,7 +22,6 @@ namespace ru::gameplay {
 //   unmount hitch) while keeping all readiness gates (StreamingGateMgr, TextureStreamingManager,
 //   VisualTerrain, FadeManager) 100% intact.
 void InstallLoadingFixes(bool fastLoading);
-void ShutdownLoadingFixes();
 
 // Returns true during loading screens, StreamingGate waits, UI SubLevel mounts, and
 // boot/FrontEnd/Hideout transitions (when full texture-upload burst throughput should stay uncapped).

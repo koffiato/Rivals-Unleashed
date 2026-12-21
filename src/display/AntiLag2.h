@@ -51,6 +51,5 @@ void BeginAntiLag2SwapChainTransition() noexcept;
 void EndAntiLag2SwapChainTransition() noexcept;
 
 // Disables the Client::update hook, drains active calls, and releases the Anti-Lag 2 driver interface.
-void ShutdownAntiLag2(bool inDllMain = false) noexcept;
 
 } // namespace ru::display

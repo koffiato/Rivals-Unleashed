@@ -1560,42 +1560,6 @@ void InstallBlueprintPatcher() {
     EnsurePreEntityBusHooksInstalled();
 }
 
-void ShutdownBlueprintPatcher() {
-    g_installed.store(false, std::memory_order_release);
-
-    AcquireSRWLockExclusive(&g_callbackRegLock);
-    for (size_t i = 0; i < kMaxPreInstantiateCallbacks; ++i) {
-        g_preInstantiateCallbacks[i].store(nullptr, std::memory_order_release);
-    }
-    g_preInstantiateCallbackCount.store(0, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_callbackRegLock);
-
-    AcquireSRWLockExclusive(&g_installHooksLock);
-    g_hooksInstalled.store(false, std::memory_order_release);
-
-    ru::NoDestruct<SafetyHookMid>* const hooks[] = {
-        &g_entityBusCreateHook,
-        &g_fullEntityBusHelperHook,
-        &g_fullEntityBusCtorHook,
-        &g_baseRefObjCreateHook,
-        &g_logicRefObjCreateHook,
-        &g_worldPartRefObjCreateHook,
-        &g_streamedLogicRefObjCreateHook,
-        &g_streamedWorldPartRefObjCreateHook,
-    };
-    for (auto* h : hooks) {
-        if (**h) {
-            (*h)->disable();
-        }
-    }
-    if (ru::hooks::DrainActiveCalls(g_activeBlueprintCalls, 200)) {
-        for (auto* h : hooks) {
-            (*h)->reset();
-        }
-    }
-    ReleaseSRWLockExclusive(&g_installHooksLock);
-}
-
 void NotifyEntityBus(const void* entityBus, const void* dataContainerPtr) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintCalls);
     if (!g_hooksInstalled.load(std::memory_order_acquire)) {

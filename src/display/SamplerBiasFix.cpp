@@ -239,21 +239,4 @@ void InstallSamplerBiasFix() {
         static_cast<unsigned long long>(kAddrBindSamplersHook));
 }
 
-void ShutdownSamplerBiasFix() {
-    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    if (*g_bindSamplersHook) {
-        (void)g_bindSamplersHook->disable();
-    }
-    if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
-        if (*g_bindSamplersHook) {
-            g_bindSamplersHook->reset();
-        }
-    } else {
-        log::Warn("SamplerBiasFix: shutdown drain timed out; retaining disabled hook stub.");
-    }
-}
-
 } // namespace ru::display

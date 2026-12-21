@@ -9,6 +9,5 @@ namespace ru::frostbite {
 void InstallCasBundleCacheFix();
 
 // Disarms CasBundleCache / SubStream hooks on DLL detach.
-void ShutdownCasBundleCacheFix();
 
 } // namespace ru::frostbite

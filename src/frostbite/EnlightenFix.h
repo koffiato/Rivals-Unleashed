@@ -8,6 +8,5 @@ namespace ru::frostbite {
 void InstallEnlightenHooks();
 
 // Disarms EnlightenDatabase SafetyHookMid hooks on DLL detach.
-void ShutdownEnlightenHooks();
 
 } // namespace ru::frostbite

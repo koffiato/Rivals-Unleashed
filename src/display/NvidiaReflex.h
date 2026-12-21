@@ -39,6 +39,5 @@ bool HandleNvidiaReflexWindowMessage(unsigned int msg) noexcept;
 
 // Disables Reflex sleep mode and releases NVAPI / D3D11 device references cleanly.
 // Must avoid FreeLibrary / COM Release under DllMain loader lock when inDllMain is true.
-void ShutdownNvidiaReflex(bool inDllMain = false) noexcept;
 
 } // namespace ru::display

@@ -361,21 +361,4 @@ void InstallMotionBlurFix() {
               static_cast<unsigned long long>(kAddrCalcVelocityScaleHook));
 }
 
-void ShutdownMotionBlurFix() {
-    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-    g_shuttingDown.store(true, std::memory_order_release);
-
-    if (*g_worldRendererDrawHook) (void)g_worldRendererDrawHook->disable();
-    if (*g_calcVelocityScaleHook) (void)g_calcVelocityScaleHook->disable();
-
-    if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 1000u)) {
-        if (*g_worldRendererDrawHook) g_worldRendererDrawHook->reset();
-        if (*g_calcVelocityScaleHook) g_calcVelocityScaleHook->reset();
-    } else {
-        log::Warn("MotionBlurFix: shutdown drain timed out; retaining disabled trampolines.");
-    }
-}
-
 } // namespace ru::display

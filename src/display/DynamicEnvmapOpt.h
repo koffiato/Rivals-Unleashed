@@ -9,7 +9,6 @@ namespace ru::display {
 void InstallDynamicEnvmapOpt() noexcept;
 
 // Cleanly disables hooks, drains active calls, and releases all D3D11 resources.
-void ShutdownDynamicEnvmapOpt() noexcept;
 
 // Forces an immediate full 6-face refresh on the next frame (e.g., on resolution change).
 void InvalidateDynamicEnvmapCache() noexcept;

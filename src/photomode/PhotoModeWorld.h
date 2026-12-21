@@ -61,7 +61,6 @@ void OnVemUpdateStatesPostHook(void* vem) noexcept;
 void NotifyVehicleShRenderFrame() noexcept;
 
 // Restores any active Photo Mode world/vehicle overrides and tears down hooks cleanly.
-void ShutdownPhotoModeWorld() noexcept;
 
 // Snapshots Time of Day, Weather, Lights/Sirens, and Active Aero state on Photo Mode enter.
 void OnPhotoModeEnterWorld() noexcept;

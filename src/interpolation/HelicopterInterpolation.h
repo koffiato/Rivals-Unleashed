@@ -4,6 +4,5 @@
 namespace ru::interp {
 
 void ApplyHelicopterInterpolation();
-void ShutdownHelicopterInterpolation();
 
 } // namespace ru::interp

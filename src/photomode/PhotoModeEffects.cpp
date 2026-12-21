@@ -462,16 +462,6 @@ bool IsGlobalSpriteDofPerfFixActiveSeh(const uint8_t* gpps) noexcept {
     }
 }
 
-void RestoreGlobalSpriteDofPerfFixSeh(uint8_t* gpps, const GlobalSpriteDofSnapshot* snap) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(gpps)) || snap == nullptr || !snap->captured) {
-        return;
-    }
-    __try {
-        std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer1, &snap->origMinRadiusLayer1, sizeof(float));
-        std::memcpy(gpps + kOffGppsSpriteDofMinRadiusLayer2, &snap->origMinRadiusLayer2, sizeof(float));
-    } __except (ru::seh::RecordFaultFilter(g_postProcessFault, GetExceptionCode())) {
-    }
-}
 
 void ApplyGlobalSpriteDofPerfFix() noexcept {
     uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh();
@@ -1402,78 +1392,6 @@ void InstallPhotoModeEffects() noexcept {
 
     // Apply global lossless SpriteDof 3-layer pyramid fix immediately if SettingsManager is already live.
     ApplyGlobalSpriteDofPerfFix();
-}
-
-void ShutdownPhotoModeEffects() noexcept {
-    ru::display::SetDiaphragmDofPhotoParams(ru::display::DiaphragmDofPhotoParams{});
-    ru::display::SetPhotoModeTonemapperOverride(ru::display::TonemapperOverride::None);
-    if (g_effectsActive.load(std::memory_order_acquire)) {
-        OnPhotoModeExitEffects();
-    }
-
-    g_lutHooksReady.store(false, std::memory_order_release);
-    ru::display::SetColorGradingTrackerActive(false);
-    bool safeToFreeShippedLuts = true;
-    if (g_hooksInstalled.exchange(false, std::memory_order_acq_rel)) {
-        // Phase 1: disable upstream callers and drain every in-flight ColorGradingUpdater::update
-        // invocation so no new SentinelLutKey* can be inserted into cgu->m_lockedTextureMap.
-        if (*g_hookVemUpdateStates)        (void)g_hookVemUpdateStates->disable();
-        if (*g_hookColorGradingLutCopyCap) (void)g_hookColorGradingLutCopyCap->disable();
-        if (*g_hookColorGradingLutCap)     (void)g_hookColorGradingLutCap->disable();
-        if (*g_hookColorGradingUpdate)     (void)g_hookColorGradingUpdate->disable();
-
-        const bool cguDrained = ru::hooks::DrainActiveCalls(g_activeCguCalls, 200);
-
-        // Phase 2: disable the input-lock mid-hook, then wait for any sentinel keys already
-        // queued in cgu->m_lockedTextureMap to pass through waitAndUnlock while g_hookCguUnlockLut
-        // is still armed.
-        if (*g_hookCguLockInputLut) (void)g_hookCguLockInputLut->disable();
-
-        const bool pendingUnlocksDrained =
-            cguDrained && ru::hooks::DrainActiveCalls(g_pendingSentinelUnlocks, 200);
-
-        if (pendingUnlocksDrained) {
-            if (*g_hookCguUnlockLut) (void)g_hookCguUnlockLut->disable();
-        } else {
-            safeToFreeShippedLuts = false;
-        }
-
-        const bool allDrained = ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
-
-        if (cguDrained && pendingUnlocksDrained && allDrained) {
-            if (*g_hookVemUpdateStates)        g_hookVemUpdateStates->reset();
-            if (*g_hookColorGradingLutCopyCap) g_hookColorGradingLutCopyCap->reset();
-            if (*g_hookColorGradingLutCap)     g_hookColorGradingLutCap->reset();
-            if (*g_hookColorGradingUpdate)     g_hookColorGradingUpdate->reset();
-            if (*g_hookCguUnlockLut)       g_hookCguUnlockLut->reset();
-            if (*g_hookCguLockInputLut)    g_hookCguLockInputLut->reset();
-        } else {
-            safeToFreeShippedLuts = false;
-            log::Warn(
-                "PhotoModeEffects: shutdown drain timed out (cguDrained=%d, pendingUnlocksDrained=%d, allDrained=%d); retaining hooks/LUTs.",
-                cguDrained ? 1 : 0,
-                pendingUnlocksDrained ? 1 : 0,
-                allDrained ? 1 : 0);
-        }
-    }
-
-    // Now that all hooks (including VEM::updateStates) are unhooked & drained, restore original
-    // game-wide SpriteDof pyramid thresholds bit-identically.
-    GlobalSpriteDofSnapshot globalDofCopy{};
-    AcquireSRWLockExclusive(&g_effectsLock);
-    globalDofCopy             = g_globalSpriteDofSnapshot;
-    g_globalSpriteDofSnapshot = GlobalSpriteDofSnapshot{};
-    g_globalSpriteDofLogged.store(false, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_effectsLock);
-    if (globalDofCopy.captured) {
-        if (uint8_t* gpps = TryGetGlobalPostProcessSettingsSeh(); gpps != nullptr) {
-            RestoreGlobalSpriteDofPerfFixSeh(gpps, &globalDofCopy);
-        }
-    }
-
-    if (safeToFreeShippedLuts) {
-        ShutdownShippedLuts();
-    }
 }
 
 void OnPhotoModeEnterEffects() noexcept {

@@ -17,6 +17,5 @@ namespace ru::display {
 void InstallMotionBlurFix();
 
 // Unhooks cleanly on DLL unload (never invoked during process exit).
-void ShutdownMotionBlurFix();
 
 } // namespace ru::display

@@ -181,6 +181,5 @@ void PrecompileHlslShaderAsync(
 
 // Stops background precompilation and optionally releases cached DXBC blobs.
 // Pass inDllMain=true under DLL_PROCESS_DETACH to avoid waiting on threads under Loader Lock.
-void ShutdownD3d11ShaderCache(bool inDllMain) noexcept;
 
 } // namespace ru::display

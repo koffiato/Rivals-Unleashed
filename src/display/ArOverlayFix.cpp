@@ -991,33 +991,4 @@ void InstallArOverlayFix() {
     InstallUiBillboardNanGuard();
 }
 
-void ShutdownArOverlayFix() {
-    g_shuttingDownArOverlay.store(true, std::memory_order_release);
-    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    if (*g_uiBillboardRightNormHook) {
-        g_uiBillboardRightNormHook->disable();
-    }
-    if (*g_uiBillboardDirNormHook) {
-        g_uiBillboardDirNormHook->disable();
-    }
-    if (*g_drawArOverlaysHook) {
-        g_drawArOverlaysHook->disable();
-    }
-    if (ru::hooks::DrainActiveCalls(g_activeArOverlayHookCalls, 200)) {
-        g_uiBillboardRightNormHook->reset();
-        g_uiBillboardDirNormHook->reset();
-        g_drawArOverlaysHook->reset();
-    }
-
-    AcquireSRWLockExclusive(&g_arDepthD3dLock);
-    ReleaseArDepthResourcesLocked();
-    g_arDepthInitFailed = false;
-    ReleaseSRWLockExclusive(&g_arDepthD3dLock);
-
-    g_loggedFirstArDepthResample.store(false, std::memory_order_relaxed);
-}
-
 } // namespace ru::display

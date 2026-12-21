@@ -26,7 +26,6 @@ using PhotoModeCameraCallback = bool (*)(
 void ApplyCameraInterpolation();
 
 // Restores CinebotCamera vtable patches, disables/drains inline hooks, and releases state.
-void ShutdownCameraInterpolation();
 
 // Returns true when the primary ClientCameraView active camera is a Timeline cutscene camera
 // (CameraTrackBase::CameraTrackCamera 0x141431D40 or AntCameraTrackCamera 0x141431E90).

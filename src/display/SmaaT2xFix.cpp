@@ -1379,41 +1379,4 @@ SmaaT2xViewStatus GetSmaaT2xLastViewStatus(uint32_t viewIndex) noexcept {
     return out;
 }
 
-void ShutdownSmaaT2xFix() {
-    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    if (*g_drawSmaaHook) {
-        g_drawSmaaHook->disable();
-    }
-    if (*g_drawSmaaEdgeHook) {
-        g_drawSmaaEdgeHook->disable();
-    }
-    if (*g_midHookCaptureSmaaT2x) {
-        g_midHookCaptureSmaaT2x->disable();
-    }
-
-    if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 100)) {
-        g_drawSmaaHook->reset();
-        g_drawSmaaEdgeHook->reset();
-        g_midHookCaptureSmaaT2x->reset();
-    }
-
-    AcquireSRWLockExclusive(&g_frameLock);
-    g_pendingFrame = PendingT2xFrame{};
-    for (auto& slot : g_viewContinuity) {
-        slot = ViewContinuityState{};
-    }
-    ReleaseSRWLockExclusive(&g_frameLock);
-
-    AcquireSRWLockExclusive(&g_d3dLock);
-    ReleaseD3DResourcesLocked();
-    g_shaderCompileFailed = false;
-    ReleaseSRWLockExclusive(&g_d3dLock);
-
-    g_loggedFirstEdgeDraw.store(false, std::memory_order_relaxed);
-    g_loggedFirstCustomDraw.store(false, std::memory_order_relaxed);
-}
-
 } // namespace ru::display

@@ -655,64 +655,6 @@ void ApplyDriverAndAeroInterpolation() {
     ApplyLoosePartWindFlutterFix();
 }
 
-void ShutdownDriverAndAeroInterpolation() noexcept {
-    const bool hadActiveAero = g_activeAeroPatched.exchange(false, std::memory_order_acq_rel);
-    if (hadActiveAero) {
-        (void)ru::mem::PatchVtableSlot(kAddrAnimSlotOnFI, reinterpret_cast<void*>(kFnNoopStub));
-        (void)ru::mem::PatchVtableSlot(kAddrAnimSlotPostPhys, reinterpret_cast<void*>(kExpectedAnimPostPhys));
-        (void)ru::mem::PatchVtableSlot(kAddrAnimSlotReqFI, reinterpret_cast<void*>(kFnReturnFalse));
-        const AnimDeletingDtorFn origDtor = g_origAnimDtor.load(std::memory_order_acquire);
-        (void)ru::mem::PatchVtableSlot(
-            kAddrAnimSlotDtor,
-            origDtor ? reinterpret_cast<void*>(origDtor) : reinterpret_cast<void*>(kExpectedAnimDtor));
-        const AnimOnDeinitFn origDeinit = g_origAnimOnDeinit.load(std::memory_order_acquire);
-        (void)ru::mem::PatchVtableSlot(
-            kAddrAnimSlotOnDeinit,
-            origDeinit ? reinterpret_cast<void*>(origDeinit) : reinterpret_cast<void*>(kExpectedAnimOnDeinit));
-    }
-
-    const bool hadAnimatedDriver = g_animatedDriverPatched.exchange(false, std::memory_order_acq_rel);
-    if (hadAnimatedDriver) {
-        (void)ru::mem::PatchVtableSlot(kAddrDriverSlotOnFI, reinterpret_cast<void*>(kFnNoopStub));
-        (void)ru::mem::PatchVtableSlot(kAddrDriverSlotReqFI, reinterpret_cast<void*>(kFnReturnFalse));
-        (void)ru::mem::PatchBytes(kAddrDriverPostFrameSpawnCall, kExpectedPostFrameSpawnCall, sizeof(kExpectedPostFrameSpawnCall));
-        (void)ru::mem::PatchBytes(kAddrChkPostAnimPass, &kExpectedPostFramePass, 1);
-        (void)ru::mem::PatchBytes(kAddrChkPreAnimPass, &kExpectedPostSimPass, 1);
-        (void)ru::mem::PatchBytes(kAddrRegPostFramePass, &kExpectedPostFramePass, 1);
-        (void)ru::mem::PatchBytes(kAddrRegPostSimPass, &kExpectedPostSimPass, 1);
-    }
-
-    if (hadActiveAero || hadAnimatedDriver) {
-        if (ru::hooks::DrainActiveCalls(g_activeDriverAeroCalls, 200)) {
-            g_origAnimOnDeinit.store(nullptr, std::memory_order_release);
-            g_origAnimDtor.store(nullptr, std::memory_order_release);
-        } else {
-            ru::log::Warn("DriverAndAero: %u driver/aero vtable call(s) still active at shutdown; retaining fallback pointers.",
-                          g_activeDriverAeroCalls.load(std::memory_order_acquire));
-        }
-    }
-
-    if (g_loosePartPatched.exchange(false, std::memory_order_acq_rel)) {
-        if (*g_loosePartUnconstrainedHook) {
-            (void)g_loosePartUnconstrainedHook->disable();
-        }
-        if (*g_loosePartConstrainedHook) {
-            (void)g_loosePartConstrainedHook->disable();
-        }
-        if (ru::hooks::DrainActiveCalls(g_activeLoosePartCalls, 200)) {
-            if (*g_loosePartUnconstrainedHook) {
-                g_loosePartUnconstrainedHook->reset();
-            }
-            if (*g_loosePartConstrainedHook) {
-                g_loosePartConstrainedHook->reset();
-            }
-        } else {
-            ru::log::Warn("DriverAndAero: %u loose-part hook call(s) still active at shutdown; leaking trampoline.",
-                          g_activeLoosePartCalls.load(std::memory_order_acquire));
-        }
-    }
-}
-
 void SyncActiveAeroHistory(void* animComponent, const float values[8]) noexcept {
     if (!g_activeAeroPatched.load(std::memory_order_acquire) || animComponent == nullptr || values == nullptr) {
         return;

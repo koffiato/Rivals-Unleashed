@@ -550,41 +550,4 @@ void PrecompileHlslShaderAsync(
     }
 }
 
-void ShutdownD3d11ShaderCache(bool inDllMain) noexcept {
-    g_precompileStop.store(true, std::memory_order_release);
-    if (inDllMain) {
-        return;
-    }
-
-    ShaderCacheState* state = g_cacheState.load(std::memory_order_acquire);
-    if (state == nullptr) {
-        return;
-    }
-
-    HANDLE hThread = nullptr;
-    AcquireSRWLockExclusive(&state->lock);
-    hThread             = state->workerThread;
-    state->workerThread = nullptr;
-    state->highQueue.clear();
-    state->lowQueue.clear();
-    state->queuedKeys.clear();
-    ReleaseSRWLockExclusive(&state->lock);
-
-    bool workerExited = true;
-    if (hThread != nullptr) {
-        workerExited = (WaitForSingleObject(hThread, 2000U) == WAIT_OBJECT_0);
-        CloseHandle(hThread);
-    }
-
-    if (workerExited) {
-        AcquireSRWLockExclusive(&state->lock);
-        for (auto& kv : state->cache) {
-            SafeRelease(kv.second.blob);
-        }
-        state->cache.clear();
-        state->workerActive = false;
-        ReleaseSRWLockExclusive(&state->lock);
-    }
-}
-
 } // namespace ru::display

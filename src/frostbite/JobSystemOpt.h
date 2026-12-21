@@ -11,7 +11,6 @@ namespace ru::frostbite {
 void InstallJobSystemOpt() noexcept;
 
 // Cleanly disables hooks, restores static CoreSettings bytes, and drains active calls.
-void ShutdownJobSystemOpt() noexcept;
 
 // Returns the expected/observed EA::Jobs worker thread count (for sizing Havok workers).
 uint32_t GetConfiguredJobWorkerCount() noexcept;

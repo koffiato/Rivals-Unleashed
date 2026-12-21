@@ -274,14 +274,6 @@ bool ApplyVerifiedCodePatch(const HavokCodePatch& patch) {
         patch.name);
 }
 
-void RevertVerifiedCodePatch(const HavokCodePatch& patch) {
-    (void)mem::PatchBytesVerified(
-        patch.address,
-        patch.patched,
-        patch.expected,
-        sizeof(patch.expected),
-        patch.name);
-}
 
 bool ApplyVerifiedVarPatch(const HavokVarPatch& patch) {
     if (!hooks::VerifyFunctionPdataContaining(patch.address, patch.pdataBegin, patch.pdataEnd, patch.name, true)) {
@@ -295,14 +287,6 @@ bool ApplyVerifiedVarPatch(const HavokVarPatch& patch) {
         patch.name);
 }
 
-void RevertVerifiedVarPatch(const HavokVarPatch& patch) {
-    (void)mem::PatchBytesVerified(
-        patch.address,
-        patch.patched,
-        patch.expected,
-        patch.size,
-        patch.name);
-}
 
 } // namespace
 
@@ -391,55 +375,6 @@ void InstallHavokPhysicsFixes() {
         } else {
             mtTx.Rollback();
             log::Warn("HavokPhysicsFix: MT Havok worker verification failed; keeping single-threaded Client/Server worlds.");
-        }
-    }
-}
-
-void ShutdownHavokPhysicsFixes() {
-    if (*g_serverWorkersHook) {
-        (void)g_serverWorkersHook->disable();
-    }
-    if (*g_clientWorkersHook) {
-        (void)g_clientWorkersHook->disable();
-    }
-    if (*g_vehicleContactCbHook) {
-        (void)g_vehicleContactCbHook->disable();
-    }
-    if (*g_massContactCbHook) {
-        (void)g_massContactCbHook->disable();
-    }
-    const bool drainedContacts = hooks::DrainActiveCalls(g_activeContactCalls, 250);
-    if (drainedContacts) {
-        if (*g_serverWorkersHook) {
-            g_serverWorkersHook->reset();
-        }
-        if (*g_clientWorkersHook) {
-            g_clientWorkersHook->reset();
-        }
-        if (*g_vehicleContactCbHook) {
-            g_vehicleContactCbHook->reset();
-        }
-        if (*g_massContactCbHook) {
-            g_massContactCbHook->reset();
-        }
-        if (g_contactCsInit.exchange(false, std::memory_order_acq_rel)) {
-            DeleteCriticalSection(&g_contactListenerCs);
-        }
-    } else {
-        log::Warn("HavokPhysicsFix: shutdown drain timed out; retaining disabled trampolines.");
-    }
-
-    for (size_t i = 0u; i < 6u; ++i) {
-        if (g_spinTtasApplied[i].exchange(false, std::memory_order_acq_rel)) {
-            RevertVerifiedVarPatch(kHavokSpinTtasPatches[i]);
-        }
-    }
-    if (g_toiSizeApplied.exchange(false, std::memory_order_acq_rel)) {
-        RevertVerifiedCodePatch(kToiQueueSizePatch);
-    }
-    for (size_t i = 0u; i < 4u; ++i) {
-        if (g_velZeroApplied[i].exchange(false, std::memory_order_acq_rel)) {
-            RevertVerifiedCodePatch(kMotionVelZeroPatches[i]);
         }
     }
 }

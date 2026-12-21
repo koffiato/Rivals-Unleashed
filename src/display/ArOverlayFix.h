@@ -8,6 +8,5 @@ namespace ru::display {
 void InstallArOverlayFix();
 
 // Disables and drains the AR overlay hook and releases cached D3D11 depth-resample resources.
-void ShutdownArOverlayFix();
 
 } // namespace ru::display

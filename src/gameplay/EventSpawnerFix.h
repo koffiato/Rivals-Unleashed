@@ -8,6 +8,5 @@ namespace ru::gameplay {
 void InstallEventSpawnerFix();
 
 // Restores patched vtable slots and removes the mid-hook on DLL detach.
-void ShutdownEventSpawnerFix();
 
 } // namespace ru::gameplay

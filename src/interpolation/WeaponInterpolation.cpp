@@ -354,35 +354,4 @@ void ApplyWeaponInterpolation() {
     ru::log::Info("WeaponInterpolation installed (arena-safe ClientVehicleWeaponEntity SideTable + MI dtor hooks active).");
 }
 
-void ShutdownWeaponInterpolation() {
-    if (!g_weaponHooksInstalled.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    auto restoreSlot = [](uintptr_t slotAddr, uintptr_t origAddr) noexcept {
-        if (ru::mem::IsMemoryReadable(slotAddr, sizeof(void*))) {
-            (void)ru::mem::PatchVtableSlot(slotAddr, reinterpret_cast<void*>(origAddr), nullptr);
-        }
-    };
-    restoreSlot(kSlotWeaponSubC8, kExpectedWeaponSubC8);
-    restoreSlot(kSlotWeaponSubB0, kExpectedWeaponSubB0);
-    restoreSlot(kSlotWeaponSub58, kExpectedWeaponSub58);
-    restoreSlot(kSlotWeaponDtor, kExpectedWeaponDtor);
-    restoreSlot(kSlotWeaponOnDeinit, kExpectedWeaponOnDeinit);
-    restoreSlot(kSlotWeaponOnFI, kExpectedWeaponOnFI);
-    restoreSlot(kSlotWeaponNeedFI, kExpectedWeaponNeedFI);
-
-    if (*s_weaponCreateMidHook) {
-        (void)s_weaponCreateMidHook->disable();
-    }
-    if (*s_weaponPostPhysicsMidHook) {
-        (void)s_weaponPostPhysicsMidHook->disable();
-    }
-    if (ru::hooks::DrainActiveCalls(g_activeWeaponCalls, 200)) {
-        s_weaponCreateMidHook->reset();
-        s_weaponPostPhysicsMidHook->reset();
-        s_weaponStates->Clear();
-    }
-}
-
 } // namespace ru::interp

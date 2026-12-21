@@ -134,16 +134,6 @@ void Flush() noexcept {
     }
 }
 
-void Shutdown() {
-    ScopedLogLock lock;
-    if (g_logFile) {
-        FILE* oldFile = g_logFile;
-        g_logFile = nullptr;
-        std::fflush(oldFile);
-        std::fclose(oldFile);
-    }
-}
-
 void Error(const char* fmt, ...) {
     if (g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(LogLevel::Error)) {
         return;

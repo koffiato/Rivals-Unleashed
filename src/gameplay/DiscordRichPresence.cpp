@@ -702,34 +702,4 @@ void SetDiscordRichPresenceEnabled(bool enabled) noexcept {
     ReleaseSRWLockExclusive(&g_toggleLock);
 }
 
-void ShutdownDiscordRichPresence(bool inDllMain) noexcept {
-    const bool wasInstalled = g_installed.exchange(false, std::memory_order_acq_rel);
-
-    if (wasInstalled) {
-        if (*g_onRichPresenceChangedHook) {
-            g_onRichPresenceChangedHook->disable();
-        }
-        if (*g_setRichPresenceCarMapHook) {
-            g_setRichPresenceCarMapHook->disable();
-        }
-        if (*g_setRichPresenceStateHook) {
-            g_setRichPresenceStateHook->disable();
-        }
-        if (ru::hooks::DrainActiveCalls(g_activeHookCalls)) {
-            g_onRichPresenceChangedHook->reset();
-            g_setRichPresenceCarMapHook->reset();
-            g_setRichPresenceStateHook->reset();
-        }
-    }
-
-    AcquireSRWLockExclusive(&g_toggleLock);
-    g_enabled.store(false, std::memory_order_release);
-    g_ipcClient->Stop(inDllMain);
-    ReleaseSRWLockExclusive(&g_toggleLock);
-
-    if (wasInstalled) {
-        ru::log::Info("DiscordRichPresence: shut down cleanly.");
-    }
-}
-
 } // namespace ru::gameplay

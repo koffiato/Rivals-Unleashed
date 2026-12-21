@@ -1468,32 +1468,4 @@ void InstallTonemapper() noexcept {
               static_cast<unsigned long long>(kAddrDrawTonemap), modeName);
 }
 
-void ShutdownTonemapper() noexcept {
-    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    g_shuttingDown.store(true, std::memory_order_release);
-    g_photoModeOverride.store(static_cast<int>(TonemapperOverride::None), std::memory_order_release);
-
-    if (*g_drawTonemapHook) {
-        (void)g_drawTonemapHook->disable();
-    }
-
-    const bool drained = ru::hooks::DrainActiveCalls(g_activeHookCalls, 1000);
-    if (drained) {
-        if (*g_drawTonemapHook) {
-            g_drawTonemapHook->reset();
-        }
-    } else {
-        log::Warn("Tonemapper: shutdown drain timed out; retaining disabled trampoline.");
-    }
-
-    AcquireSRWLockExclusive(&g_d3dLock);
-    ReleaseAllD3DResourcesLocked();
-    g_compileFailed = false;
-    ReleaseSRWLockExclusive(&g_d3dLock);
-    g_lastLoggedActiveMode.store(-1, std::memory_order_release);
-}
-
 } // namespace ru::display

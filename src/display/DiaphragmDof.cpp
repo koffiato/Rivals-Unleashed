@@ -3144,30 +3144,6 @@ void InstallDiaphragmDof() noexcept {
     }
 }
 
-void ShutdownDiaphragmDof() noexcept {
-    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    g_shuttingDown.store(true, std::memory_order_release);
-    if (*g_drawSpriteDofHook) {
-        g_drawSpriteDofHook->disable();
-    }
-
-    if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
-        g_drawSpriteDofHook->reset();
-    } else {
-        log::Warn("DiaphragmDof: %u hook call(s) still active at shutdown; leaking trampoline.",
-                  g_activeHookCalls.load(std::memory_order_acquire));
-    }
-
-    AcquireSRWLockExclusive(&g_d3dLock);
-    ReleaseAllD3DResourcesLocked();
-    g_compileFailed = false;
-    g_loggedFirstDraw.store(false, std::memory_order_release);
-    ReleaseSRWLockExclusive(&g_d3dLock);
-}
-
 void SetDiaphragmDofPhotoParams(const DiaphragmDofPhotoParams& params) noexcept {
     bool clearPhotoFocus = false;
     AcquireSRWLockExclusive(&g_paramsLock);

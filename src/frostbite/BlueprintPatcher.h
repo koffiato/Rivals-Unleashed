@@ -8,7 +8,6 @@ using PreInstantiateBlueprintCallback = void (*)(void* dataBusPtr, const char* r
 void RegisterPreInstantiateCallback(PreInstantiateBlueprintCallback callback);
 
 void InstallBlueprintPatcher();
-void ShutdownBlueprintPatcher();
 void NotifyEntityBus(const void* entityBus, const void* dataContainerPtr);
 bool IsInterpolatedMultiplierData(const void* dataContainerPtr);
 

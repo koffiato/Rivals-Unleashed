@@ -4,6 +4,5 @@
 namespace ru::audio {
 
 void InstallEaAudioCoreFixes();
-void ShutdownEaAudioCoreFixes();
 
 } // namespace ru::audio

@@ -9,7 +9,6 @@ namespace ru::display {
 void InstallVbao() noexcept;
 
 // Cleanly drains active calls, removes hooks, and releases all D3D11 resources.
-void ShutdownVbao() noexcept;
 
 // Toggles VBAO on/off live without requiring a restart.
 void SetVbaoEnabled(bool enabled) noexcept;

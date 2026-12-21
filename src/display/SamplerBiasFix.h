@@ -16,6 +16,5 @@ namespace ru::display {
 void InstallSamplerBiasFix();
 
 // Unhooks cleanly on DLL unload (never invoked during process exit).
-void ShutdownSamplerBiasFix();
 
 } // namespace ru::display

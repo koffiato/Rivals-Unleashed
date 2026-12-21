@@ -84,7 +84,6 @@ struct PhotoModeUiViewModel {
 void InstallPhotoModeUI();
 
 // Cleanly disables hooks, drains active calls, and clears live entity references on DLL teardown.
-void ShutdownPhotoModeUI();
 
 // Pushes the latest Photo Mode state for live per-frame native Frostbite UI updates
 // (works continuously even while Main::m_isPaused == true).

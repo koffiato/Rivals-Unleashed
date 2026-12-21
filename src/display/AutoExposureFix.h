@@ -14,6 +14,5 @@ namespace ru::display {
 //  - Frame-rate-invariant exponential adaptation 1 - exp(-dt / ExposureAdjustTime)
 //  - Automatic exposure reset on camera cuts, teleports, and hideout transitions
 void InstallAutoExposureFix() noexcept;
-void ShutdownAutoExposureFix() noexcept;
 
 } // namespace ru::display

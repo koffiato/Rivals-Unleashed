@@ -1559,16 +1559,6 @@ VOID CALLBACK DetectCustomRedirectorWorkCallback(
     }
 }
 
-bool IsProcessShuttingDown() noexcept {
-    using FnRtlDllShutdownInProgress = BOOLEAN(NTAPI*)();
-    if (HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll")) {
-        if (auto fn = reinterpret_cast<FnRtlDllShutdownInProgress>(
-                GetProcAddress(hNtdll, "RtlDllShutdownInProgress"))) {
-            return fn() != FALSE;
-        }
-    }
-    return false;
-}
 
 constexpr uintptr_t kIatSlotGethostbyname        = 0x1413AB050ULL; // NFS14.exe IAT slot for WS2_32.dll!gethostbyname
 constexpr uintptr_t kThunkGethostbyname          = 0x140D0DEFCULL; // jmp qword ptr [rip + 0x69D14E] -> 0x1413AB050
@@ -1743,21 +1733,6 @@ bool InstallBlazeRedirectorIatHook(const char* redirectHost) {
         g_configuredBlazeRedirector,
         static_cast<unsigned long long>(kIatSlotGethostbyname));
     return true;
-}
-
-void ShutdownBlazeRedirectorIatHook() {
-    if (const FnGetHostByName orig = g_origGethostbyname.load(std::memory_order_acquire)) {
-        mem::PatchVtableSlot(
-            kIatSlotGethostbyname,
-            reinterpret_cast<void*>(orig),
-            nullptr);
-        if (ru::hooks::DrainActiveCalls(g_activeDnsCalls, 200)) {
-            g_origGethostbyname.store(nullptr, std::memory_order_release);
-            g_configuredBlazeRedirector[0] = '\0';
-        } else {
-            log::Warn("BlazeRedirector: active gethostbyname calls did not drain during shutdown; retaining detour.");
-        }
-    }
 }
 
 void __fastcall Hooked_ClientPresenceEntityEvent(void* self, const EntityEventView* ev) {
@@ -3566,167 +3541,6 @@ void InstallStartupPopupBypassHook() {
         log::Error(
             "StartupFlow: failed to patch ClientPresenceEntity vtable slot 0x%llX.",
             static_cast<unsigned long long>(kVtableSlotClientPresenceEvent));
-    }
-}
-
-void ShutdownStartupPopupBypassHook() {
-    ShutdownBlazeRedirectorIatHook();
-
-    RedirectorProbeContext* ctx = g_redirectorProbeCtx.exchange(nullptr, std::memory_order_acq_rel);
-    if (ctx) {
-        ctx->cancelled.store(true, std::memory_order_release);
-    }
-
-    if (PTP_WORK work = g_redirectorProbeWork.exchange(nullptr, std::memory_order_acq_rel)) {
-        // ShutdownStartupPopupBypassHook() is invoked from DllMain (OnProcessDetach with
-        // lpvReserved == nullptr) under LdrpLoaderLock. Only wait synchronously if the worker
-        // already finished all LoadLibraryW / FreeLibrary / Winsock calls and process shutdown
-        // is not active; otherwise close the TP_WORK asynchronously so DllMain never deadlocks.
-        if (ctx && ctx->finished.load(std::memory_order_acquire) && !IsProcessShuttingDown()) {
-            WaitForThreadpoolWorkCallbacks(work, TRUE);
-        }
-        CloseThreadpoolWork(work);
-    }
-
-    if (ctx && ctx->refCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        delete ctx;
-    }
-
-    if (const FnEntityEvent orig = g_origClientPresenceEvent.load(std::memory_order_acquire)) {
-        mem::PatchVtableSlot(
-            kVtableSlotClientPresenceEvent,
-            reinterpret_cast<void*>(orig),
-            nullptr);
-        if (ru::hooks::DrainActiveCalls(g_activePresenceCalls, 200)) {
-            g_origClientPresenceEvent.store(nullptr, std::memory_order_release);
-        } else {
-            log::Warn("StartupFlow: active ClientPresenceEntity::event calls did not drain during shutdown; retaining fallback pointer.");
-        }
-    }
-
-    if (g_blazeQosPatchApplied.exchange(false, std::memory_order_acq_rel)) {
-        (void)mem::PatchBytes(
-            kAddrBlazeQosOrPatchSite,
-            kExpectedBlazeQosOrBytes,
-            sizeof(kExpectedBlazeQosOrBytes));
-    }
-
-    if (g_blazeMimePatchApplied.exchange(false, std::memory_order_acq_rel)) {
-        (void)mem::PatchBytes(
-            kAddrBlazeMimeHeatLen,
-            kExpectedBlazeMimeLenByte,
-            sizeof(kExpectedBlazeMimeLenByte));
-    }
-
-    if (g_jsonCreateNodePatchApplied.exchange(false, std::memory_order_acq_rel)) {
-        (void)mem::PatchBytes(
-            kAddrJsonCreateNodeLeak,
-            kExpectedJsonCreateNodeLeak,
-            sizeof(kExpectedJsonCreateNodeLeak));
-    }
-
-    if (*g_blazeXmlStartElementHook) g_blazeXmlStartElementHook->disable();
-    if (*g_qosFwNumIfHook)           g_qosFwNumIfHook->disable();
-    if (*g_xmlPiLoopEofHook)         g_xmlPiLoopEofHook->disable();
-    if (*g_xmlPiEqHook)              g_xmlPiEqHook->disable();
-    if (*g_xmlPiQuoteHook)           g_xmlPiQuoteHook->disable();
-    if (*g_xmlDtdCloseHook)          g_xmlDtdCloseHook->disable();
-    if (*g_xmlCreateAllocHook)       g_xmlCreateAllocHook->disable();
-    if (*g_xmlPushAfterCreateHook)   g_xmlPushAfterCreateHook->disable();
-    if (*g_dimeEnqueueHook)          g_dimeEnqueueHook->disable();
-    if (*g_dimeDisconnHook)          g_dimeDisconnHook->disable();
-    if (*g_originRpCooldownHook)     g_originRpCooldownHook->disable();
-    if (ru::hooks::DrainActiveCalls(g_activeOnlineSecCalls, 200)) {
-        if (*g_blazeXmlStartElementHook) g_blazeXmlStartElementHook->reset();
-        if (*g_qosFwNumIfHook)           g_qosFwNumIfHook->reset();
-        if (*g_xmlPiLoopEofHook)         g_xmlPiLoopEofHook->reset();
-        if (*g_xmlPiEqHook)              g_xmlPiEqHook->reset();
-        if (*g_xmlPiQuoteHook)           g_xmlPiQuoteHook->reset();
-        if (*g_xmlDtdCloseHook)          g_xmlDtdCloseHook->reset();
-        if (*g_xmlCreateAllocHook)       g_xmlCreateAllocHook->reset();
-        if (*g_xmlPushAfterCreateHook)   g_xmlPushAfterCreateHook->reset();
-        if (*g_dimeEnqueueHook)          g_dimeEnqueueHook->reset();
-        if (*g_dimeDisconnHook)          g_dimeDisconnHook->reset();
-        if (*g_originRpCooldownHook)     g_originRpCooldownHook->reset();
-    } else {
-        log::Warn("Online: shutdown drain timed out for Blaze/DirtySDK/XmlReader/DIME guards; retaining disabled hooks.");
-    }
-
-    g_postUiUpdateCallback.store(nullptr, std::memory_order_release);
-
-    if (g_hooksInstalled.exchange(false, std::memory_order_acq_rel)) {
-        const FnUISystemUpdate origRaceUi = g_origRaceUISystemUpdate.load(std::memory_order_acquire);
-        (void)mem::PatchVtableSlot(
-            kVtableSlotRaceUISystemUpdate,
-            origRaceUi ? reinterpret_cast<void*>(origRaceUi) : reinterpret_cast<void*>(kAddrRaceUISystemUpdate));
-        const FnUISystemUpdate origUi = g_origUISystemUpdate.load(std::memory_order_acquire);
-        (void)mem::PatchVtableSlot(
-            kVtableSlotUISystemUpdate,
-            origUi ? reinterpret_cast<void*>(origUi) : reinterpret_cast<void*>(kAddrUISystemUpdate));
-        const FnPlayVideoOnMessage origOnMsg = g_origPlayVideoOnMessage.load(std::memory_order_acquire);
-        (void)mem::PatchVtableSlot(
-            kVtableSlotPlayVideoOnMessage,
-            origOnMsg ? reinterpret_cast<void*>(origOnMsg) : reinterpret_cast<void*>(kAddrPlayVideoOnMessage));
-        const FnPlayVideoDtor origDtor = g_origPlayVideoDtor.load(std::memory_order_acquire);
-        (void)mem::PatchVtableSlot(
-            kVtableSlotPlayVideoDtor,
-            origDtor ? reinterpret_cast<void*>(origDtor) : reinterpret_cast<void*>(kAddrPlayVideoDtor));
-        const FnPlayVideoOnDeinit origOnDeinit = g_origPlayVideoOnDeinit.load(std::memory_order_acquire);
-        (void)mem::PatchVtableSlot(
-            kVtableSlotPlayVideoOnDeinit,
-            origOnDeinit ? reinterpret_cast<void*>(origOnDeinit) : reinterpret_cast<void*>(kAddrPlayVideoOnDeinit));
-        const FnPlayVideoEvent origEvent = g_origPlayVideoEvent.load(std::memory_order_acquire);
-        (void)mem::PatchVtableSlot(
-            kVtableSlotPlayVideoEvent,
-            origEvent ? reinterpret_cast<void*>(origEvent) : reinterpret_cast<void*>(kAddrPlayVideoEvent));
-        const FnPlayVideoCreate origCreate = g_origPlayVideoCreate.load(std::memory_order_acquire);
-        (void)mem::PatchVtableSlot(
-            kVtableSlotPlayVideoCreate,
-            origCreate ? reinterpret_cast<void*>(origCreate) : reinterpret_cast<void*>(kAddrPlayVideoCreate));
-
-        if (ru::hooks::DrainActiveCalls(g_activeIntroSkipCalls, 200)) {
-            g_origPlayVideoCreate.store(nullptr, std::memory_order_release);
-            g_origPlayVideoEvent.store(nullptr, std::memory_order_release);
-            g_origPlayVideoOnDeinit.store(nullptr, std::memory_order_release);
-            g_origPlayVideoDtor.store(nullptr, std::memory_order_release);
-            g_origPlayVideoOnMessage.store(nullptr, std::memory_order_release);
-            g_origUISystemUpdate.store(nullptr, std::memory_order_release);
-            g_origRaceUISystemUpdate.store(nullptr, std::memory_order_release);
-        } else {
-            log::Warn("IntroSkipFix: active vtable hook calls did not drain during shutdown; retaining fallback pointers.");
-        }
-    }
-
-    if (g_movieCadencePatchApplied.exchange(false, std::memory_order_acq_rel)) {
-        (void)mem::PatchBytes(
-            kAddrMovieCadenceBumpJcc,
-            kExpectedMovieCadenceJne,
-            sizeof(kExpectedMovieCadenceJne));
-    }
-
-    if (*g_videoSlotUpdateHook)        g_videoSlotUpdateHook->disable();
-    if (*g_videoSlotRenderHook)        g_videoSlotRenderHook->disable();
-    if (*g_videoSlotApplyAspectHook)   g_videoSlotApplyAspectHook->disable();
-    if (*g_videoSlotStopDoneHook)      g_videoSlotStopDoneHook->disable();
-    if (*g_videoSlotQueuePlayHook)     g_videoSlotQueuePlayHook->disable();
-    if (*g_moviePlayerStopAsyncHook)   g_moviePlayerStopAsyncHook->disable();
-    if (*g_movieAsyncUnloaderFreeHook) g_movieAsyncUnloaderFreeHook->disable();
-    if (*g_movieSubsystemDtorHook)     g_movieSubsystemDtorHook->disable();
-    if (ru::hooks::DrainActiveCalls(g_activeVideoSlotCalls, 200)) {
-        if (*g_videoSlotUpdateHook)        g_videoSlotUpdateHook->reset();
-        if (*g_videoSlotRenderHook)        g_videoSlotRenderHook->reset();
-        if (*g_videoSlotApplyAspectHook)   g_videoSlotApplyAspectHook->reset();
-        if (*g_videoSlotStopDoneHook)      g_videoSlotStopDoneHook->reset();
-        if (*g_videoSlotQueuePlayHook)     g_videoSlotQueuePlayHook->reset();
-        if (*g_moviePlayerStopAsyncHook)   g_moviePlayerStopAsyncHook->reset();
-        if (*g_movieAsyncUnloaderFreeHook) g_movieAsyncUnloaderFreeHook->reset();
-        if (*g_movieSubsystemDtorHook)     g_movieSubsystemDtorHook->reset();
-        AcquireSRWLockExclusive(&g_pendingUnloadersLock);
-        std::memset(g_pendingMovieUnloaders, 0, sizeof(g_pendingMovieUnloaders));
-        ReleaseSRWLockExclusive(&g_pendingUnloadersLock);
-        if (g_videoSlotMovieCsInit.exchange(false, std::memory_order_acq_rel)) {
-            DeleteCriticalSection(&g_videoSlotMovieCs);
-        }
     }
 }
 

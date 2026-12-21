@@ -25,7 +25,6 @@ using KeyboardFilterCallback = bool (*)(const uint8_t rawKeys[256], uint8_t muta
 
 void ApplyEarlyDpiFix();
 void InstallDisplayAndInputHooks();
-void ShutdownDisplayAndInputHooks(bool inDllMain = false) noexcept;
 void ApplyWindowAndVSyncConfig(uint32_t targetWidth = 0, uint32_t targetHeight = 0);
 
 // Photo Mode keyboard & mouse input routing API

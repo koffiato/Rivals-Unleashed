@@ -40,6 +40,5 @@ const uint8_t* LookupShippedLutPixels(const void* textureKey) noexcept;
 bool IsShippedLutSentinelTexture(const void* textureKey) noexcept;
 
 // Releases cached LUT pixel buffers on clean shutdown (optional; safe to skip on process exit).
-void ShutdownShippedLuts() noexcept;
 
 } // namespace ru::photomode

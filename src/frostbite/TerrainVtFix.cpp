@@ -492,47 +492,4 @@ void InstallVisualTerrainHooks() {
         ru::engine::GetTerrainVtSlotWaitFrames());
 }
 
-void ShutdownVisualTerrainHooks() {
-    if (*g_hbaoTempMaxFramesHook) {
-        g_hbaoTempMaxFramesHook->disable();
-    }
-    if (*g_visualTerrainExtrapHook) {
-        g_visualTerrainExtrapHook->disable();
-    }
-    if (*g_visualTerrainVelEmaHook) {
-        g_visualTerrainVelEmaHook->disable();
-    }
-    if (*g_terrainIndirOriginCmpHook) {
-        g_terrainIndirOriginCmpHook->disable();
-    }
-    if (*g_terrainIndirInitHook) {
-        g_terrainIndirInitHook->disable();
-    }
-    if (*g_visualTerrainApplyHook) {
-        g_visualTerrainApplyHook->disable();
-    }
-    if (*g_terrainStreamingRetireHook) {
-        g_terrainStreamingRetireHook->disable();
-    }
-    if (*g_terrainVtRetire2Hook) {
-        g_terrainVtRetire2Hook->disable();
-    }
-    if (*g_terrainVtRetire1Hook) {
-        g_terrainVtRetire1Hook->disable();
-    }
-    if (ru::hooks::DrainActiveCalls(g_activeTerrainCalls, 200)) {
-        g_hbaoTempMaxFramesHook->reset();
-        g_visualTerrainExtrapHook->reset();
-        g_visualTerrainVelEmaHook->reset();
-        g_terrainIndirOriginCmpHook->reset();
-        g_terrainIndirInitHook->reset();
-        g_visualTerrainApplyHook->reset();
-        g_terrainStreamingRetireHook->reset();
-        g_terrainVtRetire2Hook->reset();
-        g_terrainVtRetire1Hook->reset();
-    } else {
-        log::Warn("VisualTerrainFix: shutdown drain timed out; retaining disabled mid-hook stubs.");
-    }
-}
-
 } // namespace ru::frostbite

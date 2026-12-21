@@ -10,7 +10,6 @@ namespace ru::display {
 void InstallResampleFix() noexcept;
 
 // Detaches the hook, drains active calls, and releases all cached D3D11 resources.
-void ShutdownResampleFix() noexcept;
 
 // Immediately releases the cached 257x4 bilinear LUT texture when ResolutionScale
 // returns to 100% (safe to call from EngineSettings thread).

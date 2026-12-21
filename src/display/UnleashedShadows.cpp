@@ -2144,35 +2144,4 @@ void InstallUnleashedShadows() noexcept {
               flushOk ? 1 : 0);
 }
 
-void ShutdownUnleashedShadows() noexcept {
-    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    g_shuttingDown.store(true, std::memory_order_release);
-    g_enabled.store(false, std::memory_order_release);
-
-    if (*g_drawShadowAccumMidHook) {
-        (void)g_drawShadowAccumMidHook->disable();
-    }
-
-    const bool drained = ru::hooks::DrainActiveCalls(g_activeHookCalls, 1000);
-    if (drained) {
-        if (*g_drawShadowAccumMidHook) {
-            g_drawShadowAccumMidHook->reset();
-        }
-    } else {
-        log::Warn("UnleashedShadows: shutdown drain timed out; retaining disabled trampoline.");
-    }
-
-    AcquireSRWLockExclusive(&g_d3dLock);
-    ReleaseAllD3dResourcesLocked();
-    g_compileFailed     = false;
-    g_pcssCompileFailed = false;
-    g_failedDevice      = nullptr;
-    ReleaseSRWLockExclusive(&g_d3dLock);
-
-    g_lastLoggedState.store(-1, std::memory_order_release);
-}
-
 } // namespace ru::display

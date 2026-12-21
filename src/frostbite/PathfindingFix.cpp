@@ -592,35 +592,4 @@ void InstallPathfindingFix() {
         spinPatched);
 }
 
-void ShutdownPathfindingFix() {
-    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    if (g_aiSpinPoll2Patched.exchange(false, std::memory_order_acq_rel)) {
-        (void)mem::PatchBytesVerified(kAddrAiWorkerSpinPoll2, kPatchedAiWorkerSpinPoll, kExpectedAiWorkerSpinPoll, sizeof(kExpectedAiWorkerSpinPoll), "PathfindingFix::aiSpinPoll2");
-    }
-    if (g_aiSpinPoll1Patched.exchange(false, std::memory_order_acq_rel)) {
-        (void)mem::PatchBytesVerified(kAddrAiWorkerSpinPoll1, kPatchedAiWorkerSpinPoll, kExpectedAiWorkerSpinPoll, sizeof(kExpectedAiWorkerSpinPoll), "PathfindingFix::aiSpinPoll1");
-    }
-
-    if (*g_bfxSpaceRemoveResourceHook) {
-        g_bfxSpaceRemoveResourceHook->disable();
-    }
-    if (*g_bfxSpaceRemoveByPtrHook) {
-        g_bfxSpaceRemoveByPtrHook->disable();
-    }
-    if (*g_bfxSpaceAddResourceHook) {
-        g_bfxSpaceAddResourceHook->disable();
-    }
-
-    if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 2000)) {
-        g_bfxSpaceRemoveResourceHook->reset();
-        g_bfxSpaceRemoveByPtrHook->reset();
-        g_bfxSpaceAddResourceHook->reset();
-    } else {
-        log::Warn("PathfindingFix: shutdown drain timed out; retaining disabled trampolines.");
-    }
-}
-
 } // namespace ru::pathfinding

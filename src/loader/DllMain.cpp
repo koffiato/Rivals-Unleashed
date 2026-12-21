@@ -2,6 +2,7 @@
 #include "loader/LoaderCommon.h"
 #include "core/Version.h"
 
+#include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/EngineSettings.h"
 #include "core/HangDebugger.h"
@@ -105,303 +106,66 @@ const char* GetBuildTargetName() {
 struct SubsystemDesc {
     const char* name;
     void (*init)(const Config&);
-    void (*shutdown)();
 };
 
 constexpr SubsystemDesc kSubsystems[] = {
-    {
-        "HangDebugger",
-        [](const Config&) { diag::InstallHangDebugger(); },
-        []() { diag::ShutdownHangDebugger(true); },
-    },
-    {
-        "JobSystemOpt",
-        [](const Config&) { frostbite::InstallJobSystemOpt(); },
-        []() { frostbite::ShutdownJobSystemOpt(); },
-    },
-    {
-        "PathfindingFix",
-        [](const Config&) { pathfinding::InstallPathfindingFix(); },
-        []() { pathfinding::ShutdownPathfindingFix(); },
-    },
-    {
-        "EngineSettings",
-        [](const Config&) { engine::InstallSettingsManagerSync(); },
-        []() { engine::ShutdownEngineSettings(true); },
-    },
-    {
-        "TerrainVtFix",
-        [](const Config&) { frostbite::InstallVisualTerrainHooks(); },
-        []() { frostbite::ShutdownVisualTerrainHooks(); },
-    },
-    {
-        "VegetationFix",
-        [](const Config&) { frostbite::InstallVegetationFixes(); },
-        []() { frostbite::ShutdownVegetationFixes(); },
-    },
-    {
-        "EnlightenFix",
-        [](const Config&) { frostbite::InstallEnlightenHooks(); },
-        []() { frostbite::ShutdownEnlightenHooks(); },
-    },
-    {
-        "CasBundleCacheFix",
-        [](const Config&) { frostbite::InstallCasBundleCacheFix(); },
-        []() { frostbite::ShutdownCasBundleCacheFix(); },
-    },
-    {
-        "StreamingPoolFix",
-        [](const Config&) { frostbite::InstallStreamingPoolFixes(); },
-        []() { frostbite::ShutdownStreamingPoolFixes(); },
-    },
-    {
-        "RendererParticleFix",
-        [](const Config&) { frostbite::InstallRendererParticleFixes(); },
-        []() { frostbite::ShutdownRendererParticleFixes(); },
-    },
-    {
-        "HavokPhysicsFix",
-        [](const Config&) { frostbite::InstallHavokPhysicsFixes(); },
-        []() { frostbite::ShutdownHavokPhysicsFixes(); },
-    },
-    {
-        "EaAudioCoreFix",
-        [](const Config&) { audio::InstallEaAudioCoreFixes(); },
-        []() { audio::ShutdownEaAudioCoreFixes(); },
-    },
-    {
-        "ScaleformFix",
-        [](const Config&) { ui::InstallScaleformFixes(); },
-        []() { ui::ShutdownScaleformFixes(); },
-    },
-    {
-        "EmpTargetingFix",
-        [](const Config&) { gameplay::InstallEmpTargetingFix(); },
-        []() { gameplay::ShutdownEmpTargetingFix(); },
-    },
-    {
-        "EventSpawnerFix",
-        [](const Config&) { gameplay::InstallEventSpawnerFix(); },
-        []() { gameplay::ShutdownEventSpawnerFix(); },
-    },
-    {
-        "BlueprintPatcher",
-        [](const Config&) { fb_patch::InstallBlueprintPatcher(); },
-        []() { fb_patch::ShutdownBlueprintPatcher(); },
-    },
-    {
-        "SettingsMenuMod",
-        [](const Config&) { ui::InstallSettingsMenuMod(); },
-        []() { ui::ShutdownSettingsMenuMod(); },
-    },
-    {
-        "IntroSkipFix",
-        [](const Config& cfg) { gameplay::InstallIntroSkipFixes(cfg.skipIntro, true); },
-        nullptr,
-    },
-    {
-        "StartupPopupBypass",
-        [](const Config&) { gameplay::InstallStartupPopupBypassHook(); },
-        []() { gameplay::ShutdownStartupPopupBypassHook(); },
-    },
-    {
-        "SinglePlayerPauseFix",
-        [](const Config&) { gameplay::InstallSinglePlayerPauseFix(); },
-        []() { gameplay::ShutdownSinglePlayerPauseFix(); },
-    },
-    {
-        "DiscordRichPresence",
-        [](const Config& cfg) { gameplay::InstallDiscordRichPresence(cfg.enableDiscordRichPresence, nullptr); },
-        []() { gameplay::ShutdownDiscordRichPresence(true); },
-    },
-    {
-        "LoadingFix",
-        [](const Config&) { gameplay::InstallLoadingFixes(true); },
-        []() { gameplay::ShutdownLoadingFixes(); },
-    },
-    {
-        "SaveIntegrityFix",
-        [](const Config&) { gameplay::InstallSaveIntegrityFix(); },
-        []() { gameplay::ShutdownSaveIntegrityFix(true); },
-    },
-    {
-        "ImpulseTriggerFix",
-        [](const Config& cfg) { input::InstallImpulseTriggerSupport(cfg.enableImpulseTriggers); },
-        []() { input::ShutdownImpulseTriggerSupport(true); },
-    },
-    {
-        "VehicleInterpolation",
-        [](const Config&) { interp::ApplyVehicleInterpolation(); },
-        []() { interp::ShutdownVehicleInterpolation(); },
-    },
-    {
-        "WheelAndFxInterpolation",
-        [](const Config&) { interp::ApplyWheelAndFxInterpolation(); },
-        []() { interp::ShutdownWheelAndFxInterpolation(); },
-    },
-    {
-        "CameraInterpolation",
-        [](const Config&) { interp::ApplyCameraInterpolation(); },
-        []() { interp::ShutdownCameraInterpolation(); },
-    },
-    {
-        "DriverAndAeroInterpolation",
-        [](const Config&) { interp::ApplyDriverAndAeroInterpolation(); },
-        []() { interp::ShutdownDriverAndAeroInterpolation(); },
-    },
-    {
-        "HelicopterInterpolation",
-        [](const Config&) { interp::ApplyHelicopterInterpolation(); },
-        []() { interp::ShutdownHelicopterInterpolation(); },
-    },
-    {
-        "UIAndWorldInterpolation",
-        [](const Config&) { interp::ApplyUIAndWorldInterpolation(); },
-        []() { interp::ShutdownUIAndWorldInterpolation(); },
-    },
-    {
-        "WeaponInterpolation",
-        [](const Config&) { interp::ApplyWeaponInterpolation(); },
-        []() { interp::ShutdownWeaponInterpolation(); },
-    },
-    {
-        "GinsuAudioFix",
-        [](const Config&) { audio::ApplyGinsuAudioFixes(); },
-        []() { audio::ShutdownGinsuAudioFixes(); },
-    },
-    {
-        "HeadphoneBinauralFix",
-        [](const Config&) { audio::InstallHeadphoneBinauralFix(); },
-        []() { audio::ShutdownHeadphoneBinauralFix(); },
-    },
-    {
-        "D3d11ShaderCache",
-        nullptr,
-        []() { display::ShutdownD3d11ShaderCache(true); },
-    },
-    {
-        "Dx11RhiOpt",
-        [](const Config&) { display::InstallDx11RhiOpt(); },
-        []() { display::ShutdownDx11RhiOpt(); },
-    },
-    {
-        "ArOverlayFix",
-        [](const Config&) { display::InstallArOverlayFix(); },
-        []() { display::ShutdownArOverlayFix(); },
-    },
-    {
-        "SmaaT2xFix",
-        [](const Config&) { display::InstallSmaaT2xFix(); },
-        []() { display::ShutdownSmaaT2xFix(); },
-    },
-    {
-        "TiledLightsFix",
-        [](const Config&) { display::InstallTiledLightsFix(); },
-        []() { display::ShutdownTiledLightsFix(); },
-    },
-    {
-        "PlanarReflectionOpt",
-        [](const Config&) { display::InstallPlanarReflectionOpt(); },
-        []() { display::ShutdownPlanarReflectionOpt(); },
-    },
-    {
-        "ResampleFix",
-        [](const Config&) { display::InstallResampleFix(); },
-        []() { display::ShutdownResampleFix(); },
-    },
-    {
-        "MotionBlurFix",
-        [](const Config&) { display::InstallMotionBlurFix(); },
-        []() { display::ShutdownMotionBlurFix(); },
-    },
-    {
-        "OcclusionScaleFix",
-        [](const Config&) { display::InstallOcclusionScaleFix(); },
-        []() { display::ShutdownOcclusionScaleFix(); },
-    },
-    {
-        "SamplerBiasFix",
-        [](const Config&) { display::InstallSamplerBiasFix(); },
-        []() { display::ShutdownSamplerBiasFix(); },
-    },
-    {
-        "DiaphragmDof",
-        [](const Config&) { display::InstallDiaphragmDof(); },
-        []() { display::ShutdownDiaphragmDof(); },
-    },
-    {
-        "AutoExposureFix",
-        [](const Config&) { display::InstallAutoExposureFix(); },
-        []() { display::ShutdownAutoExposureFix(); },
-    },
-    {
-        "Tonemapper",
-        [](const Config&) { display::InstallTonemapper(); },
-        []() { display::ShutdownTonemapper(); },
-    },
-    {
-        "UnleashedShadows",
-        [](const Config&) { display::InstallUnleashedShadows(); },
-        []() { display::ShutdownUnleashedShadows(); },
-    },
-    {
-        "ShadowCascadeCache",
-        [](const Config&) { display::InstallShadowCascadeCache(); },
-        []() { display::ShutdownShadowCascadeCache(); },
-    },
-    {
-        "DynamicEnvmapOpt",
-        [](const Config&) { display::InstallDynamicEnvmapOpt(); },
-        []() { display::ShutdownDynamicEnvmapOpt(); },
-    },
-    {
-        "Vbao",
-        [](const Config&) { display::InstallVbao(); },
-        []() { display::ShutdownVbao(); },
-    },
-    {
-        "DisplayAndInputFix",
-        [](const Config&) { display::InstallDisplayAndInputHooks(); },
-        []() { display::ShutdownDisplayAndInputHooks(true); },
-    },
-    {
-        "NvidiaReflex",
-        nullptr,
-        []() { display::ShutdownNvidiaReflex(true); },
-    },
-    {
-        "AntiLag2",
-        [](const Config&) { display::InstallAntiLag2Hooks(); },
-        []() { display::ShutdownAntiLag2(true); },
-    },
-    {
-        "PhotoModeEffects",
-        [](const Config&) { photomode::InstallPhotoModeEffects(); },
-        []() { photomode::ShutdownPhotoModeEffects(); },
-    },
-    {
-        "PhotoModeWorld",
-        [](const Config&) { photomode::InstallPhotoModeWorld(); },
-        []() { photomode::ShutdownPhotoModeWorld(); },
-    },
-    {
-        "PhotoModeUI",
-        [](const Config&) { photomode::InstallPhotoModeUI(); },
-        []() { photomode::ShutdownPhotoModeUI(); },
-    },
-    {
-        "PhotoMode",
-        [](const Config&) { photomode::InstallPhotoMode(); },
-        []() { photomode::ShutdownPhotoMode(); },
-    },
-    {
-        "PhotoModeCapture",
-        [](const Config&) { photomode::InstallPhotoModeCapture(); },
-        []() { photomode::ShutdownPhotoModeCapture(true); },
-    },
+    { "HangDebugger",              [](const Config&) { diag::InstallHangDebugger(); } },
+    { "JobSystemOpt",              [](const Config&) { frostbite::InstallJobSystemOpt(); } },
+    { "PathfindingFix",            [](const Config&) { pathfinding::InstallPathfindingFix(); } },
+    { "EngineSettings",            [](const Config&) { engine::InstallSettingsManagerSync(); } },
+    { "TerrainVtFix",              [](const Config&) { frostbite::InstallVisualTerrainHooks(); } },
+    { "VegetationFix",             [](const Config&) { frostbite::InstallVegetationFixes(); } },
+    { "EnlightenFix",              [](const Config&) { frostbite::InstallEnlightenHooks(); } },
+    { "CasBundleCacheFix",         [](const Config&) { frostbite::InstallCasBundleCacheFix(); } },
+    { "StreamingPoolFix",          [](const Config&) { frostbite::InstallStreamingPoolFixes(); } },
+    { "RendererParticleFix",       [](const Config&) { frostbite::InstallRendererParticleFixes(); } },
+    { "HavokPhysicsFix",           [](const Config&) { frostbite::InstallHavokPhysicsFixes(); } },
+    { "EaAudioCoreFix",            [](const Config&) { audio::InstallEaAudioCoreFixes(); } },
+    { "ScaleformFix",              [](const Config&) { ui::InstallScaleformFixes(); } },
+    { "EmpTargetingFix",           [](const Config&) { gameplay::InstallEmpTargetingFix(); } },
+    { "EventSpawnerFix",           [](const Config&) { gameplay::InstallEventSpawnerFix(); } },
+    { "BlueprintPatcher",          [](const Config&) { fb_patch::InstallBlueprintPatcher(); } },
+    { "SettingsMenuMod",           [](const Config&) { ui::InstallSettingsMenuMod(); } },
+    { "IntroSkipFix",              [](const Config& cfg) { gameplay::InstallIntroSkipFixes(cfg.skipIntro, true); } },
+    { "StartupPopupBypass",        [](const Config&) { gameplay::InstallStartupPopupBypassHook(); } },
+    { "SinglePlayerPauseFix",      [](const Config&) { gameplay::InstallSinglePlayerPauseFix(); } },
+    { "DiscordRichPresence",       [](const Config& cfg) { gameplay::InstallDiscordRichPresence(cfg.enableDiscordRichPresence, nullptr); } },
+    { "LoadingFix",                [](const Config&) { gameplay::InstallLoadingFixes(true); } },
+    { "SaveIntegrityFix",          [](const Config&) { gameplay::InstallSaveIntegrityFix(); } },
+    { "ImpulseTriggerFix",         [](const Config& cfg) { input::InstallImpulseTriggerSupport(cfg.enableImpulseTriggers); } },
+    { "VehicleInterpolation",      [](const Config&) { interp::ApplyVehicleInterpolation(); } },
+    { "WheelAndFxInterpolation",   [](const Config&) { interp::ApplyWheelAndFxInterpolation(); } },
+    { "CameraInterpolation",       [](const Config&) { interp::ApplyCameraInterpolation(); } },
+    { "DriverAndAeroInterpolation",[](const Config&) { interp::ApplyDriverAndAeroInterpolation(); } },
+    { "HelicopterInterpolation",   [](const Config&) { interp::ApplyHelicopterInterpolation(); } },
+    { "UIAndWorldInterpolation",   [](const Config&) { interp::ApplyUIAndWorldInterpolation(); } },
+    { "WeaponInterpolation",       [](const Config&) { interp::ApplyWeaponInterpolation(); } },
+    { "GinsuAudioFix",             [](const Config&) { audio::ApplyGinsuAudioFixes(); } },
+    { "HeadphoneBinauralFix",      [](const Config&) { audio::InstallHeadphoneBinauralFix(); } },
+    { "Dx11RhiOpt",                [](const Config&) { display::InstallDx11RhiOpt(); } },
+    { "ArOverlayFix",              [](const Config&) { display::InstallArOverlayFix(); } },
+    { "SmaaT2xFix",                [](const Config&) { display::InstallSmaaT2xFix(); } },
+    { "TiledLightsFix",            [](const Config&) { display::InstallTiledLightsFix(); } },
+    { "PlanarReflectionOpt",       [](const Config&) { display::InstallPlanarReflectionOpt(); } },
+    { "ResampleFix",               [](const Config&) { display::InstallResampleFix(); } },
+    { "MotionBlurFix",             [](const Config&) { display::InstallMotionBlurFix(); } },
+    { "OcclusionScaleFix",         [](const Config&) { display::InstallOcclusionScaleFix(); } },
+    { "SamplerBiasFix",            [](const Config&) { display::InstallSamplerBiasFix(); } },
+    { "DiaphragmDof",              [](const Config&) { display::InstallDiaphragmDof(); } },
+    { "AutoExposureFix",           [](const Config&) { display::InstallAutoExposureFix(); } },
+    { "Tonemapper",                [](const Config&) { display::InstallTonemapper(); } },
+    { "UnleashedShadows",          [](const Config&) { display::InstallUnleashedShadows(); } },
+    { "ShadowCascadeCache",        [](const Config&) { display::InstallShadowCascadeCache(); } },
+    { "DynamicEnvmapOpt",          [](const Config&) { display::InstallDynamicEnvmapOpt(); } },
+    { "Vbao",                      [](const Config&) { display::InstallVbao(); } },
+    { "DisplayAndInputFix",        [](const Config&) { display::InstallDisplayAndInputHooks(); } },
+    { "AntiLag2",                  [](const Config&) { display::InstallAntiLag2Hooks(); } },
+    { "PhotoModeEffects",          [](const Config&) { photomode::InstallPhotoModeEffects(); } },
+    { "PhotoModeWorld",            [](const Config&) { photomode::InstallPhotoModeWorld(); } },
+    { "PhotoModeUI",               [](const Config&) { photomode::InstallPhotoModeUI(); } },
+    { "PhotoMode",                 [](const Config&) { photomode::InstallPhotoMode(); } },
+    { "PhotoModeCapture",          [](const Config&) { photomode::InstallPhotoModeCapture(); } },
 };
-
-std::array<std::atomic<bool>, std::size(kSubsystems)> g_subsystemInitialized{};
 
 void InitializeAllSubsystems() {
     // Pre-warm SafetyHook's global allocator on this single bootstrap thread before
@@ -436,10 +200,8 @@ void InitializeAllSubsystems() {
         cfg.hangWatchdog ? 1 : 0);
 
     for (size_t i = 0; i < std::size(kSubsystems); ++i) {
-        const SubsystemDesc& desc = kSubsystems[i];
-        g_subsystemInitialized[i].store(true, std::memory_order_release);
-        if (desc.init != nullptr) {
-            desc.init(cfg);
+        if (kSubsystems[i].init != nullptr) {
+            kSubsystems[i].init(cfg);
         }
     }
 
@@ -497,6 +259,12 @@ void OnProcessAttach(HINSTANCE hinstDLL) {
     log::Info("Rivals-Unleashed v" RU_VERSION_STRING " attached via %s (PID=%lu)", GetBuildTargetName(), GetCurrentProcessId());
     Config::FlushLoadDiagnostics();
 
+    ru::events::RegisterOnCleanExit([]() {
+        ru::seh::DumpFaultSummary();
+        log::Info("Rivals-Unleashed: game window closing; flushing log.");
+        log::Flush();
+    });
+
     g_isRivalsActive.store(true, std::memory_order_release);
 
     // Apply Per-Monitor DPI Awareness V2 immediately before any game window is created
@@ -507,28 +275,12 @@ void OnProcessAttach(HINSTANCE hinstDLL) {
 }
 
 void OnProcessDetach(LPVOID lpvReserved) {
-    // When lpvReserved != nullptr, the process is terminating: do NOT unhook or touch locks
-    // across potentially terminated threads (prevents exit-time crashes).
-    // Note: OnProcessAttach pins this module via GET_MODULE_HANDLE_EX_FLAG_PIN so dynamic
-    // FreeLibrary cannot unmap it (making nullptr shutdowns for pinned interpolation/intro
-    // hooks safe). Any subsystem shutdown invoked here still receives inDllMain=true so it
-    // never blocks on worker threads or threadpool callbacks under LdrpLoaderLock.
+    // Module is pinned via GET_MODULE_HANDLE_EX_FLAG_PIN for the lifetime of the process,
+    // so dynamic FreeLibrary unload cannot occur. Clean-exit diagnostics run from the
+    // WM_NCDESTROY callback before process termination. On exit (lpvReserved != nullptr),
+    // return immediately without touching locks or threads.
     if (lpvReserved != nullptr) {
         return;
-    }
-
-    for (size_t idx = std::size(kSubsystems); idx > 0; --idx) {
-        const size_t i = idx - 1u;
-        if (g_subsystemInitialized[i].exchange(false, std::memory_order_acq_rel) &&
-            kSubsystems[i].shutdown != nullptr) {
-            kSubsystems[i].shutdown();
-        }
-    }
-
-    if (g_isRivalsActive.exchange(false, std::memory_order_acq_rel)) {
-        ru::seh::DumpFaultSummary();
-        log::Info("Rivals-Unleashed detaching cleanly.");
-        log::Shutdown();
     }
 
     if (g_singleInstanceMutex) {

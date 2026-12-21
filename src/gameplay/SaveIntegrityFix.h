@@ -12,6 +12,5 @@ namespace ru::gameplay {
 //   unsigned underflow ~4 GB OOM crashes) with automatic recovery from verified .bak backups.
 // - Synchronizes loads, existence probes, and ~Win32MemoryCardManager teardown against SaveThread.
 void InstallSaveIntegrityFix();
-void ShutdownSaveIntegrityFix(bool inDllMain = false);
 
 } // namespace ru::gameplay

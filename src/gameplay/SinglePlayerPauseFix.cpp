@@ -1845,35 +1845,6 @@ void CleanupAudioCoreLockedSeh(uintptr_t audioCoreSys, uint32_t& outStartCycle, 
     }
 }
 
-void CleanupAndDrainAudioCoreOnShutdown() noexcept {
-    uintptr_t audioCoreSys = 0;
-    if (!ReadLiveAudioCoreSystemSeh(audioCoreSys)) {
-        g_nonPau0CbNode = {};
-        g_registeredAudioCoreSys.store(0, std::memory_order_release);
-        return;
-    }
-
-    uint32_t startCycle = 0;
-    bool     cycleValid = false;
-    CleanupAudioCoreLockedSeh(audioCoreSys, startCycle, cycleValid);
-
-    if (!cycleValid) {
-        return;
-    }
-
-    // Wait for [audioCoreSys + 0x220] to advance by 2 mix cycles (~10.7 ms at 187.5 Hz, bounded ~25 ms)
-    // matching RWMovie (0x140B9A9D8..0x140B9AA1E) so zero ASI .text pointers remain queued in [sys + 0x78].
-    for (int iter = 0; iter < 25; ++iter) {
-        uint32_t curCycle = 0;
-        if (!ReadAudioCoreMixCycleSeh(audioCoreSys, curCycle)) {
-            break;
-        }
-        if (static_cast<uint32_t>(curCycle - startCycle) >= 2u) {
-            break;
-        }
-        Sleep(1);
-    }
-}
 
 void RestoreWorldAudio() noexcept {
     if (!g_audioPausedRoot) {
@@ -3340,73 +3311,6 @@ void InstallSinglePlayerPauseFix() {
 
     log::Info("SinglePlayerPauseFix: Installed native Single-Player simulation pause (Enabled=%d).",
               Config::IsSinglePlayerPauseEnabled() ? 1 : 0);
-}
-
-void ShutdownSinglePlayerPauseFix() {
-    SetPostUISystemUpdateCallback(nullptr);
-    g_photoModePauseRequested.store(false, std::memory_order_release);
-    g_photoModeTimeScaleActive.store(false, std::memory_order_release);
-    g_photoModeTimeScale.store(1.0f, std::memory_order_release);
-    g_soloSpSessionActive.store(false, std::memory_order_release);
-    g_uiContextUpdated.store(false, std::memory_order_release);
-    g_inGarageOrHideout.store(false, std::memory_order_release);
-    g_drivingMenuOpen.store(false, std::memory_order_release);
-    g_screenFadeActive.store(false, std::memory_order_release);
-    g_weatherValid.store(false, std::memory_order_release);
-    g_weatherWet.store(false, std::memory_order_release);
-    g_fadePauseDeferStartTick = 0ULL;
-    g_loggedFadePauseDefer    = false;
-
-    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    if (*g_mainUpdateHook) {
-        g_mainUpdateHook->disable();
-    }
-    if (*g_updateGraphVoicesHook) {
-        g_updateGraphVoicesHook->disable();
-    }
-    if (*g_getSessionClockTimeHook) {
-        g_getSessionClockTimeHook->disable();
-    }
-
-    // Drain any in-flight hook calls before destroying trampolines or cleaning up audio state.
-    const bool hooksDrained = ru::hooks::DrainActiveCalls(g_activeHookCalls, 50);
-    if (hooksDrained) {
-        if (*g_mainUpdateHook) {
-            g_mainUpdateHook->reset();
-        }
-        if (*g_updateGraphVoicesHook) {
-            g_updateGraphVoicesHook->reset();
-        }
-        if (*g_getSessionClockTimeHook) {
-            g_getSessionClockTimeHook->reset();
-        }
-    } else {
-        log::Warn("SinglePlayerPauseFix: %u hook call(s) still active at shutdown; retaining disabled trampolines.",
-                  g_activeHookCalls.load(std::memory_order_acquire));
-    }
-
-    RestoreSavedTimeScaleIfActive();
-
-    if (g_pausedByUs.load(std::memory_order_acquire) || g_audioPausedRoot) {
-        uintptr_t mainAddr = 0;
-        ReadPtrSeh(kGlobalMainPtr, mainAddr);
-        DisengagePause(
-            ru::seh::IsPlausibleUserPtr(mainAddr) ? reinterpret_cast<void*>(mainAddr) : nullptr,
-            GateFailReason::Shutdown);
-    } else {
-        OnSessionClockUnpaused();
-        ru::state::SetSimulationPaused(false);
-    }
-    ResetSessionClockOffset();
-    g_soloSpSessionActive.store(false, std::memory_order_release);
-
-    // Under [audioCoreSys + 0x118]: destroy slot-0 callback node, directly resume any
-    // stranded non-'Pau0' voices, and wait for [audioCoreSys + 0x220] to advance by
-    // 2 mix cycles so zero ASI .text pointers remain in flight before DLL unload.
-    CleanupAndDrainAudioCoreOnShutdown();
 }
 
 bool IsPhotoModePauseEligible() noexcept {

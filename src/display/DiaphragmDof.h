@@ -22,7 +22,6 @@ struct DiaphragmDofPhotoParams {
 void InstallDiaphragmDof() noexcept;
 
 // Cleanly disables the hook, drains in-flight calls, and releases all D3D11 resources.
-void ShutdownDiaphragmDof() noexcept;
 
 // Publishes live Photo Mode physical camera parameters (lock-free / SRW-guarded, called on main thread).
 void SetDiaphragmDofPhotoParams(const DiaphragmDofPhotoParams& params) noexcept;

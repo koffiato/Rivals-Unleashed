@@ -16,7 +16,6 @@ enum class TonemapperOverride : int {
 void InstallTonemapper() noexcept;
 
 // Cleanly drains active calls, removes the hook, and releases all D3D11 resources.
-void ShutdownTonemapper() noexcept;
 
 // Updates the live global tonemapper selection (Default / AgX / GT7) immediately without restart.
 void SetTonemapperMode(TonemapperMode mode) noexcept;

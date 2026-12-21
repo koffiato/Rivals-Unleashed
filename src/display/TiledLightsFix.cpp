@@ -614,27 +614,4 @@ void InstallTiledLightsFix() noexcept {
     }
 }
 
-void ShutdownTiledLightsFix() noexcept {
-    if (!g_installed.exchange(false, std::memory_order_acq_rel)) {
-        return;
-    }
-
-    if (*g_dispatchMidHook) {
-        (void)g_dispatchMidHook->disable();
-    }
-    if (ru::hooks::DrainActiveCalls(g_activeCalls, 200)) {
-        g_dispatchMidHook->reset();
-    }
-
-    if (g_intelPatchApplied.exchange(false, std::memory_order_acq_rel)) {
-        (void)ru::mem::PatchBytes(kAddrIntelBlacklistJne, kExpectedIntelJne, sizeof(kExpectedIntelJne));
-    }
-
-    AcquireSRWLockExclusive(&g_shaderLock);
-    ReleaseShadersLocked();
-    g_compileFailed = false;
-    ReleaseSRWLockExclusive(&g_shaderLock);
-    g_loggedActive.store(false, std::memory_order_release);
-}
-
 } // namespace ru::display
