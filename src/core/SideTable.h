@@ -58,20 +58,6 @@ public:
     }
 
     template <typename Fn>
-    bool WithFound(const Key* key, Fn&& fn) {
-        if (m_size.load(std::memory_order_acquire) == 0u) {
-            return false;
-        }
-        SrwExclusiveGuard guard(m_lock);
-        auto it = m_map.find(key);
-        if (it == m_map.end() || !it->second) {
-            return false;
-        }
-        fn(*it->second);
-        return true;
-    }
-
-    template <typename Fn>
     bool WithFoundConst(const Key* key, Fn&& fn) const {
         if (m_size.load(std::memory_order_acquire) == 0u) {
             return false;
@@ -150,10 +136,6 @@ public:
                 fn(kv.first, static_cast<const Value&>(*kv.second));
             }
         }
-    }
-
-    size_t Size() const noexcept {
-        return m_size.load(std::memory_order_acquire);
     }
 
 private:

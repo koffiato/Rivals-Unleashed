@@ -6,7 +6,6 @@ namespace fb
 
 MemoryArena* s_levelArena      = reinterpret_cast<MemoryArena*>(0x141C929D0);
 UpdateManagers* g_updateManagers = reinterpret_cast<UpdateManagers*>(0x141CF5CB0);
-CameraManager** g_cameraManager  = reinterpret_cast<CameraManager**>(0x141D0C7D0);
 
 template <>
 ProxyPropertyWriter<float>::ProxyPropertyWriter()

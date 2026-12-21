@@ -186,8 +186,6 @@ public:
     void Commit() noexcept { m_committed = true; }
     void Rollback() noexcept;
 
-    size_t AppliedCount() const noexcept { return m_count; }
-
 private:
     enum class Kind : uint8_t {
         Inline = 0,

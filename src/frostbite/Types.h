@@ -25,13 +25,9 @@ namespace fb
 
 using uint = unsigned int;
 using u8   = unsigned char;
-using s8   = signed char;
 using u16  = unsigned short;
-using s16  = short;
 using u32  = unsigned int;
 using s32  = int;
-using u64  = unsigned long long;
-using s64  = long long;
 
 using PropertyId = int;
 
@@ -167,32 +163,13 @@ __forceinline Vec vec(float x_, float y_, float z_, float w_)
     return _mm_unpacklo_ps(_mm_unpacklo_ps(x, z), _mm_unpacklo_ps(y, w));
 }
 
-__forceinline Vec vecZero()     { return _mm_setzero_ps(); }
-__forceinline Vec vecQuarter()  { return _mm_set1_ps(0.25f); }
-__forceinline Vec vecHalf()     { return _mm_set1_ps(0.5f); }
 __forceinline Vec vecOne()      { return _mm_set1_ps(1.0f); }
-__forceinline Vec vecMinusOne() { return _mm_set1_ps(-1.0f); }
-__forceinline Vec vecEpsilon()  { return _mm_set1_ps(1.1920929e-7f); }
-__forceinline Vec vecUnitX()    { return _mm_setr_ps(1.0f, 0.0f, 0.0f, 0.0f); }
-__forceinline Vec vecUnitY()    { return _mm_setr_ps(0.0f, 1.0f, 0.0f, 0.0f); }
-__forceinline Vec vecUnitZ()    { return _mm_setr_ps(0.0f, 0.0f, 1.0f, 0.0f); }
 __forceinline Vec vecUnitW()    { return _mm_setr_ps(0.0f, 0.0f, 0.0f, 1.0f); }
-
-__forceinline bool VecIsTrue(const Vec& v)    { return _mm_movemask_ps(v) == 0xF; }
-__forceinline bool VecIsTrueAny(const Vec& v) { return _mm_movemask_ps(v) != 0; }
-__forceinline bool VecIsTrueXYZ(const Vec& v) { return (_mm_movemask_ps(v) & 0x7) == 0x7; }
 
 __forceinline Vec VecAdd(const Vec& l, const Vec& r)    { return _mm_add_ps(l, r); }
 __forceinline Vec VecSub(const Vec& l, const Vec& r)    { return _mm_sub_ps(l, r); }
 __forceinline Vec VecMul(const Vec& l, const Vec& r)    { return _mm_mul_ps(l, r); }
-__forceinline Vec VecDiv(const Vec& l, const Vec& r)    { return _mm_div_ps(l, r); }
 __forceinline Vec VecAnd(const Vec& l, const Vec& r)    { return _mm_and_ps(l, r); }
-__forceinline Vec VecAndNot(const Vec& l, const Vec& r) { return _mm_andnot_ps(l, r); }
-__forceinline Vec VecOr(const Vec& l, const Vec& r)     { return _mm_or_ps(l, r); }
-__forceinline Vec VecXor(const Vec& l, const Vec& r)    { return _mm_xor_ps(l, r); }
-__forceinline Vec VecMin(const Vec& a, const Vec& b)    { return _mm_min_ps(a, b); }
-__forceinline Vec VecMax(const Vec& a, const Vec& b)    { return _mm_max_ps(a, b); }
-__forceinline Vec VecClamp(const Vec& v, const Vec& lo, const Vec& hi) { return VecMin(VecMax(v, lo), hi); }
 
 template <EVecSwizzle InMask>
 __forceinline Vec VecShuffle(const Vec& v)
@@ -251,7 +228,6 @@ __forceinline Vec VecDot4(const Vec& a, const Vec& b)
 }
 
 __forceinline float VecDot3ToFloat(const Vec& a, const Vec& b) { return VecToFloat(VecDot3(a, b)); }
-__forceinline Vec   VecDistanceBetween(const Vec& a, const Vec& b) { Vec d = VecSub(a, b); return VecDot3(d, d); }
 
 struct Vec2
 {
@@ -429,9 +405,6 @@ __forceinline Quat slerp(QuatRef q0, QuatRef q1, float t)
 struct alignas(16) LinearTransform
 {
     enum IdentityType  { Identity };
-    enum RotationAxisX { RotateX };
-    enum RotationAxisY { RotateY };
-    enum RotationAxisZ { RotateZ };
 
     Vec3 left;
     Vec3 up;
@@ -447,36 +420,6 @@ struct alignas(16) LinearTransform
         up      = VecShuffle<k_yxyy>(one);
         forward = VecShuffle<k_yyxy>(one);
         trans   = VecShuffle<k_yyyx>(one);
-    }
-
-    LinearTransform(RotationAxisX, float radians)
-    {
-        float c = std::cos(radians);
-        float s = std::sin(radians);
-        left    = vec(1.0f, 0.0f, 0.0f);
-        up      = vec(0.0f, c, s);
-        forward = vec(0.0f, -s, c);
-        trans   = vecZero();
-    }
-
-    LinearTransform(RotationAxisY, float radians)
-    {
-        float c = std::cos(radians);
-        float s = std::sin(radians);
-        left    = vec(c, 0.0f, -s);
-        up      = vec(0.0f, 1.0f, 0.0f);
-        forward = vec(s, 0.0f, c);
-        trans   = vecZero();
-    }
-
-    LinearTransform(RotationAxisZ, float radians)
-    {
-        float c = std::cos(radians);
-        float s = std::sin(radians);
-        left    = vec(c, s, 0.0f);
-        up      = vec(-s, c, 0.0f);
-        forward = vec(0.0f, 0.0f, 1.0f);
-        trans   = vecZero();
     }
 
     LinearTransform(const LinearTransform&) = default;
@@ -673,18 +616,11 @@ enum FOVTransitionType
     FOVTransitionType_Count
 };
 
-enum RpcDirection
-{
-    RpcDirectionClientToServer,
-    RpcDirectionServerToClient
-};
-
 // ============================================================================
 // Reflection, Strings, Arrays & WeakPtr
 // ============================================================================
 
 class ModuleInfo;
-struct AttributeSpec {};
 
 struct MemberInfoFlags
 {
@@ -704,29 +640,13 @@ struct MemberInfoFlags
         kLayoutImmutable   = 1 << 14,
         kBlittable         = 1 << 15
     };
-
-    u16 getTypeCategory() const { return (flagBits >> kTypeCategoryShift) & kTypeCategoryMask; }
-    u16 getTypeCode() const     { return (flagBits >> kTypeCodeShift) & kTypeCodeMask; }
 };
 
 class TypeInfo;
 
 class MemberInfo
 {
-public:
-    struct MemberInfoData
-    {
-        const char* name;
-        MemberInfoFlags flags;
-    };
-
-    const char* getName() const { return m_infoData ? getMemberInfoData()->name : nullptr; }
-    MemberInfoFlags getFlags() const { return getMemberInfoData()->flags; }
-
 protected:
-    const void* getInfoData() const { return m_infoData; }
-    const MemberInfoData* getMemberInfoData() const { return reinterpret_cast<const MemberInfoData*>(m_infoData); }
-
     const void* m_infoData;
 };
 
@@ -761,7 +681,6 @@ public:
     static_assert(sizeof(TypeInfoData) == 0x20, "Wrong TypeInfoData size!");
 
     u16 getSize() const       { return getTypeInfoData()->totalSize; }
-    u8  getFieldCount() const { return getTypeInfoData()->fieldCount; }
     const TypeInfoData* getTypeInfoData() const { return reinterpret_cast<const TypeInfoData*>(m_infoData); }
 
     TypeInfo* m_pNext;
@@ -803,13 +722,6 @@ private:
 
 struct ITypedObject
 {
-public:
-    TypeInfo* getType() const
-    {
-        using Fn = TypeInfo*(__fastcall*)(const ITypedObject*);
-        return (__vftable && __vftable[0]) ? reinterpret_cast<Fn>(__vftable[0])(this) : nullptr;
-    }
-
 protected:
     void** __vftable;
 };
@@ -1067,18 +979,12 @@ class GameDataContainer : public DataContainer {};
 
 class DataBusPeer : public GameDataContainer
 {
-public:
-    uint getFlags() const { return m_flags; }
-
 protected:
     uint m_flags;
 };
 
 class Asset : public DataContainer
 {
-public:
-    const char* getAssetName() const { return m_name.c_str(); }
-
 protected:
     String m_name;
 };
@@ -1130,42 +1036,10 @@ protected:
     u16 m_flags;
 };
 
-class GameObjectData : public DataBusPeer
-{
-public:
-    bool getIsGhost() const
-    {
-        using Fn = bool(__fastcall*)(const GameObjectData*);
-        return reinterpret_cast<Fn>(__vftable[2])(this);
-    }
-};
+class GameObjectData : public DataBusPeer {};
 static_assert(sizeof(GameObjectData) == 0x18, "Wrong GameObjectData size!");
 
 class EntityData : public GameObjectData {};
-
-class SpatialEntityData : public EntityData
-{
-protected:
-    LinearTransform m_transform;
-};
-
-class ComponentEntityData : public SpatialEntityData
-{
-protected:
-    GameObjectData** m_components;
-    u8 m_clientRuntimeComponentCount;
-    u8 m_serverRuntimeComponentCount;
-    u8 m_clientRuntimeTransformationCount;
-    u8 m_serverRuntimeTransformationCount;
-};
-
-class GameComponentEntityData : public ComponentEntityData
-{
-protected:
-    bool m_enabled;
-};
-
-class DataContainerPolicyAsset : public Asset {};
 
 class ComponentData : public GameObjectData
 {
@@ -1181,10 +1055,6 @@ static_assert(sizeof(GameComponentData) == 0x70, "Wrong GameComponentData size!"
 
 class TransformMultiplierEntityData : public EntityData
 {
-public:
-    const LinearTransform& getIn1() const { return m_in1; }
-    const LinearTransform& getIn2() const { return m_in2; }
-
 protected:
     Realm m_realm;
     LinearTransform m_in1;
@@ -1291,12 +1161,6 @@ public:
 class ComponentCollection
 {
 public:
-    LinearTransform* localTransforms()
-    {
-        u8* data = reinterpret_cast<u8*>(this + 1);
-        return reinterpret_cast<LinearTransform*>(data + (16 * offsetCount));
-    }
-
     LinearTransform* worldTransforms()
     {
         u8* data = reinterpret_cast<u8*>(this + 1);
@@ -1309,11 +1173,6 @@ public:
         return (idx == 0xFF) ? &worldTransforms()[0] : &worldTransforms()[idx + 1];
     }
 
-    LinearTransform* localTransform(u8 idx)
-    {
-        return &localTransforms()[idx];
-    }
-
 private:
     void* owner;
     u8 totalCount;
@@ -1321,40 +1180,7 @@ private:
     u8 transformCount;
 };
 
-class Component
-{
-public:
-    void ownerTransformChanged()
-    {
-        auto native = reinterpret_cast<void(__fastcall*)(Component*)>(0x140258270);
-        native(this);
-    }
-};
-
-class RpcNetworkable;
-
-class InvokerBase
-{
-protected:
-    RpcNetworkable* m_rpcNetworkable;
-    u8 m_targetConnection;
-    u8 m_flags;
-    bool m_hasTarget;
-};
-
-template <uint methodId, RpcDirection direction>
-class RpcDeclaration
-{
-public:
-    class Invoker : public InvokerBase {};
-};
-
-template <uint methodId, RpcDirection direction, typename Param>
-class RpcDeclaration1
-{
-public:
-    class Invoker : public InvokerBase {};
-};
+class Component {};
 
 // ============================================================================
 // Vehicle & Camera Interfaces
@@ -1395,11 +1221,6 @@ public:
     {
         using Fn = const LinearTransform*(__fastcall*)(IRaceVehicle*, LinearTransform*);
         return reinterpret_cast<Fn>(__vftable[10])(this, &outBuf);
-    }
-
-    LinearTransform& localGroundTransform()
-    {
-        return *reinterpret_cast<LinearTransform*>(reinterpret_cast<char*>(this) + 0x1870);
     }
 
 protected:
@@ -1517,21 +1338,6 @@ protected:
     ViewFxData* m_viewFxData;
 };
 static_assert(sizeof(TargetCamera) == 0xD0, "Wrong TargetCamera size!");
-
-class CameraManager
-{
-public:
-    Camera* getActiveCamera(uint viewIndex)
-    {
-        using Fn = Camera*(__fastcall*)(CameraManager*, uint);
-        return reinterpret_cast<Fn>(__vftable[5])(this, viewIndex);
-    }
-
-protected:
-    void** __vftable;
-};
-
-extern CameraManager** g_cameraManager;
 
 struct CinebotCameraShot
 {
