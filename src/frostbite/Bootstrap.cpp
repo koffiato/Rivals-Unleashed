@@ -163,6 +163,7 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
     const Config& cfg = Config::Get();
     std::vector<std::string> args;
     args.reserve(static_cast<size_t>(argcOld) + 64);
+    std::string detectedDataPath;
 
     // Preserve argv[0] (executable path)
     args.emplace_back(argvOld[0] ? argvOld[0] : "NFS14.exe");
@@ -233,6 +234,11 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
         }
 
         // Keep all other arguments (e.g. Frosty's `-dataPath ModData/Default`, `-Render.ForceFov`, etc.).
+        if (low == "-datapath" && i + 1 < argcOld && argvOld[i + 1] != nullptr) {
+            detectedDataPath.assign(argvOld[i + 1]);
+        } else if (low.size() > 10 && low.compare(0, 10, "-datapath=") == 0) {
+            detectedDataPath.assign(tok.substr(10));
+        }
         args.emplace_back(tok);
     }
 
@@ -408,7 +414,11 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
     ctx.r8 = reinterpret_cast<uintptr_t>(g_persistedArgv->data());
 
     log::Info("Applied ExecutionContext arguments (%zu tokens).", g_persistedArgStrings->size());
+    if (!detectedDataPath.empty()) {
+        log::Info("ExecutionContext: preserving -dataPath '%s'.", detectedDataPath.c_str());
+    }
     log::Debug("ExecutionContext args: %s", summary.c_str());
+    log::Flush();
 }
 
 void FireEngineReadyInternal(const char* triggerSource) {

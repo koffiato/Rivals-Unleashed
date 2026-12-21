@@ -137,10 +137,8 @@ constexpr SubsystemDesc kSubsystems[] = {
     { "VideoSlotFix",              [](const Config&) { gameplay::InstallVideoSlotFix(); } },
     { "OnlineNetworkFix",          [](const Config&) { gameplay::InstallOnlineNetworkFix(); } },
     { "SinglePlayerPauseFix",      [](const Config&) { gameplay::InstallSinglePlayerPauseFix(); } },
-    { "DiscordRichPresence",       [](const Config& cfg) { gameplay::InstallDiscordRichPresence(cfg.enableDiscordRichPresence, nullptr); } },
     { "LoadingFix",                [](const Config&) { gameplay::InstallLoadingFix(true); } },
     { "SaveIntegrityFix",          [](const Config&) { gameplay::InstallSaveIntegrityFix(); } },
-    { "ImpulseTriggerFix",         [](const Config& cfg) { input::InstallImpulseTriggerFix(cfg.enableImpulseTriggers); } },
     { "VehicleInterpolation",      [](const Config&) { interp::InstallVehicleInterpolation(); } },
     { "WheelAndFxInterpolation",   [](const Config&) { interp::InstallWheelAndFxInterpolation(); } },
     { "CameraInterpolation",       [](const Config&) { interp::InstallCameraInterpolation(); } },
@@ -175,6 +173,10 @@ constexpr SubsystemDesc kSubsystems[] = {
     { "PhotoModeUi",               [](const Config&) { photomode::InstallPhotoModeUi(); } },
     { "PhotoMode",                 [](const Config&) { photomode::InstallPhotoMode(); } },
     { "PhotoModeCapture",          [](const Config&) { photomode::InstallPhotoModeCapture(); } },
+    // Initialize thread-spawning subsystems (Discord IPC worker and WinRT/WGI MTA threads) last
+    // so hook installation completes before extra background threads start.
+    { "DiscordRichPresence",       [](const Config& cfg) { gameplay::InstallDiscordRichPresence(cfg.enableDiscordRichPresence, nullptr); } },
+    { "ImpulseTriggerFix",         [](const Config& cfg) { input::InstallImpulseTriggerFix(cfg.enableImpulseTriggers); } },
 };
 
 void InitializeAllSubsystems() {
@@ -216,6 +218,7 @@ void InitializeAllSubsystems() {
     }
 
     log::Info("All enabled Rivals-Unleashed subsystems initialized.");
+    log::Flush();
 }
 
 void OnProcessAttach(HINSTANCE hinstDLL) {
