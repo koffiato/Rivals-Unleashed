@@ -245,6 +245,7 @@ Upgrades anti-aliasing, resolution scaling, shadows, reflections, ambient occlus
   - releases DX11 thread ownership across `WorldRenderer::buildDrawPasses` cull-job waits so async `shaderProcessJob` workers run concurrently without worker-exhaustion deadlocks
 - Skips dead debug `StringBuilder` formatting in `Dx11RenderContext::clear` to eliminate wasted per-clear CPU string work
 - Eliminates `+1` COM refcount leaks across all 4 `DxStateCache::get*State` caches and `Dx11RenderContext::setSamplerState` so D3D11 state objects stop leaking permanently
+- Replaces `DxAsyncResourceManager::waitForRequest`'s `Thread::sleep(1)` spin and request-ID comparison with per-request `m_done` condition-variable waiting (eliminating out-of-order ID and wraparound races) and drains all remaining queued requests in `~DxAsyncResourceManager`
 
 ## 5. Display, Swapchain & Low Latency
 Fixes High-DPI scaling, upgrades DXGI presentation, stabilizes Alt-Tab across all window modes, and integrates AMD Anti-Lag 2 and NVIDIA Reflex.
@@ -411,7 +412,7 @@ Adds native Single-Player pause, intro skipping, faster loading, save integrity 
 - Adds boot intro skipping and fixes video playback bugs (`IntroSkipFix`) without touching Career or story cutscenes
   - makes the boot logo and opening intro skippable by any key, mouse button, or controller input (removing AttractScreen's 4.0 s delay on manual skip and blocking input bleed)
   - adds instant `Skip Intro` auto-skip with native AttractScreen bypass and seamless `LogoLoop` background handoff
-  - serializes `VideoSlot` update, render, stop, and queuePlay calls to fix high-FPS `moviePlayer` UAF crashes and guards null `moviePlayer` on pause toggle
+  - serializes `VideoSlot` `update`, `render`, `renderToRect`, `applyAspectViewport`, `stopAndFireDone`, and `queuePlay` calls to fix high-FPS `moviePlayer` UAF crashes, guards null `moviePlayer` on pause toggle and aspect updates, and removes the redundant DX11 thread-ownership lock in `VideoSlot::stopAndFireDone` to eliminate teardown stalls and AB-BA lock inversion
   - forces synchronous movie stops on shutdown and drains `MovieAsyncUnloader` in `MovieSubsystem::~MovieSubsystem` to eliminate exit UAF crashes
   - removes `MoviePlayer2::selectCurrentFrame`'s 30 FPS `targetFrame++` hack to eliminate high-FPS video cadence judder
   - uses atomic lock-free fast paths in `UISystem::update` once startup intro entities unload to eliminate per-frame UI hook overhead
