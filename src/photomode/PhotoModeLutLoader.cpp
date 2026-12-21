@@ -907,7 +907,7 @@ int LoadShippedLutsInternal() noexcept {
         }
 
         // Priority order:
-        //   Tier 2 (optional): Frosty -dataPath <dir>
+        //   Tier 2 (optional): Frosty -dataPath <dir> (\Update\Patch\Data, \Data, or direct)
         //   Tier 1 (optional): <gameRoot>\Update\Patch\Data
         //   Tier 0 (base):     <gameRoot>\Data
         std::vector<DataTier> tiers;
@@ -925,6 +925,8 @@ int LoadShippedLutsInternal() noexcept {
 
         const std::wstring customDataPath = ResolveCustomDataPathArg(gameRoot);
         if (!customDataPath.empty()) {
+            pushUniqueTier(customDataPath + L"\\Update\\Patch\\Data");
+            pushUniqueTier(customDataPath + L"\\Data");
             pushUniqueTier(customDataPath);
         }
         pushUniqueTier(gameRoot + L"\\Update\\Patch\\Data");
