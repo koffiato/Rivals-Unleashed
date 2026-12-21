@@ -473,7 +473,7 @@ constexpr uintptr_t kAddrSoundDataMgrPrimeChunkEnd   = 0x141088585ULL;
 constexpr uintptr_t kAddrSoundDataMgrUpdateBegin     = 0x14108CEB0ULL; // .pdata 0x14108CEB0..0x14108D907
 constexpr uintptr_t kAddrSoundDataMgrUpdateEnd       = 0x14108D907ULL;
 constexpr uintptr_t kAddrSoundDataMgrPostUpdateHook  = 0x14108D8CDULL; // post-unlock `mov rcx,[rbp+0x98]; xor rcx,rsp`
-// Verified SoundDataManager::update WaveCache LRU & budget sites (NFS-MED-05, .pdata 0x14108CEB0..0x14108D907):
+// Verified SoundDataManager::update WaveCache LRU & budget sites (.pdata 0x14108CEB0..0x14108D907):
 // - 0x14108D35D (27B clear to 0x14108D378): unsigned 8-bit min(r12b, wave->lruGen) inverts LRU into LIFO after 255 epoch wraps.
 // - 0x14108D5E2 (29B clear to 0x14108D5FF): unsigned `budget - used` underflows to 0xFFFFxxxx when used > budget, skipping eviction.
 constexpr uintptr_t kAddrWaveCacheLruMinSite         = 0x14108D35DULL;

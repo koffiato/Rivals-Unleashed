@@ -22,7 +22,7 @@ constexpr size_t    kOffVehicleEntityComponent      = 0x618ULL;       // ClientR
 constexpr size_t    kOffVehicleTransformCache       = 0x1360ULL;      // fb::LinearTransform (always valid)
 constexpr size_t    kOffVehicleInterpolatedValue    = 0x13F0ULL;      // fb::LinearTransform (valid when VehicleInterpolation active)
 
-// Verified Frostbite 3 Havok world raycast chain (world_cam_re.md Section 9):
+// Frostbite 3 Havok world raycast chain:
 //   *0x141CF8F08 (ClientGameWorld*)
 //     +0x30 -> embedded IPhysicsRayCaster subobject (vtable 0x14146BA70, vt[0] = 0x1403ADC10 physicsRayQuery)
 //     +0x48 -> SpatialQueryManager* (read-only SIMD broadphase grids +0x54B48 / +0x5EEB8)
@@ -42,7 +42,7 @@ constexpr uintptr_t kVtGroupPhysicsEntity           = 0x1414C8B40ULL; // type 1,
 constexpr uintptr_t kVtDynamicPhysicsEntity         = 0x1414C8930ULL; // type 7, motionCategory != 2 (vehicles, movable props)
 constexpr size_t    kOffPhysicsEntityMeta           = 0x38ULL;        // bits 0..3 = entityType, bits 4..7 = motionCategory (2=Static)
 
-// Verified RayCastFlags bitmask (world_cam_re.md Section 9.3):
+// RayCastFlags bitmask:
 //   0x02 DontCheckMaterial  (skip vt[8] material table lookup)
 //   0x04 DontCheckWater     (skip WaterPhysicsEntity::rayCast @ 0x140546668)
 //   0x10 DontCheckRagdoll   (skip RagdollEntity::rayCast @ 0x140537301)
@@ -414,7 +414,7 @@ void ExtractYawPitchRollFromFrostbiteTransform(
     float& outYawRad,
     float& outPitchRad,
     float& outRollDeg) noexcept {
-    // Verified Frostbite RH camera basis (world_cam_re.md Section 1.2):
+    // Frostbite RH camera basis:
     //   row 0 (left)    = +Right
     //   row 1 (up)      = +Up
     //   row 2 (forward) = +Back = -LookDir  =>  LookDir = -t.forward

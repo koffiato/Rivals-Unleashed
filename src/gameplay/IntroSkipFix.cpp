@@ -189,7 +189,7 @@ constexpr uint8_t kExpectedMovieCadenceBump[13] = {
 constexpr uint8_t kExpectedMovieCadenceJne[1] = { 0x75 };
 constexpr uint8_t kPatchedMovieCadenceJmp[1]  = { 0xEB };
 
-// Verified NFS14.exe v1.4.0.0 x64 Blaze::QosManager::qosCallback (.pdata 0x140F42B70..0x140F42F36, NFS-HIGH-15).
+// Verified NFS14.exe v1.4.0.0 x64 Blaze::QosManager::qosCallback (.pdata 0x140F42B70..0x140F42F36).
 // At 0x140F42BAC, `or eax, 0x10` (83 C8 10) is a bitwise-OR typo for `test al, 0x10` (`if (flags & QOSAPI_STATFL_CONTACTED)`),
 // making ZF always 0 and forcing QosApiStatus('extn') on failed/uncontacted probes, corrupting the cached external IP/port.
 // `eax` is dead on both taken (0x140F42C58 reloads `[rsi+0x10]`) and fallthrough (0x140F42BC2 reloads `[rdx]`) paths.
@@ -234,7 +234,7 @@ constexpr uint8_t kSigQosFwNumIfSite[15] = {
     0x48, 0x89, 0x74, 0x24, 0x68,             // mov qword ptr [rsp + 0x68], rsi
 };
 
-// Verified NFS14.exe v1.4.0.0 x64 Blaze::HttpProtocolUtil::getContentTypeFromMimeType (.pdata 0x140F9D7D0..0x140F9D890, NFS-MED-16).
+// Verified NFS14.exe v1.4.0.0 x64 Blaze::HttpProtocolUtil::getContentTypeFromMimeType (.pdata 0x140F9D7D0..0x140F9D890).
 // At 0x140F9D829, `mov r8d, 0x17` compares 23 bytes against 17-byte "application/heat;" (0x141705A70); should be 0x11 (17).
 constexpr uintptr_t kAddrBlazeMimeFnBegin    = 0x140F9D7D0ULL;
 constexpr uintptr_t kAddrBlazeMimeFnEnd      = 0x140F9D890ULL;
@@ -252,7 +252,7 @@ constexpr uint8_t kExpectedBlazeMimeHeatCtx[16] = {
 constexpr uint8_t kExpectedBlazeMimeLenByte[1] = { 0x17 };
 constexpr uint8_t kPatchedBlazeMimeLenByte[1]  = { 0x11 };
 
-// Verified NFS14.exe v1.4.0.0 x64 EA::XML::XmlReader hang & crash sites (NFS-HIGH-16, NFS-HIGH-17):
+// Verified NFS14.exe v1.4.0.0 x64 EA::XML::XmlReader hang & crash sites:
 // - ParseProcessingInstruction (.pdata 0x1410FFE28..0x1411000F6):
 //   - 0x1410FFE70 (115B clear): EOF inside `<?xml ... ?>` loops forever because IsNameStartChar(-1)==0 -> SkipWS -> jmp loop
 //   - 0x1410FFEF8 (49B clear): missing '=' jumps to 0x1411000B9 (SkipWS -> jmp loop without advancing)
@@ -322,7 +322,7 @@ constexpr uint8_t kSigXmlPushAfterCreate[15] = {
     0xC7, 0x43,                               // mov dword ptr [rbx+0xc], 0x2a7c0003
 };
 
-// Verified NFS14.exe v1.4.0.0 x64 DIME & OriginRichPresenceManager sites (NFS-MED-17, NFS-LOW-03):
+// Verified NFS14.exe v1.4.0.0 x64 DIME & OriginRichPresenceManager sites:
 // - DIME::DimeManager::enqueueEvent (.pdata 0x140FBEA20..0x140FBEB44): unchecked alloc NULL + leaks event when DimeEventQueue::push (0x140FBF110) returns -1.
 // - DIME::DimeDisconnectedState::handleEvent (.pdata 0x140FBDDC0..0x140FBDEA4): polls Origin every 101 raw ticks (2x-8x too fast above 30 FPS).
 // - OriginRichPresenceManager::update (.pdata 0x14079C810..0x14079C8DF): stale _time64() timestamp at 0x14079C85A..0x14079C89C collapses 60s throttle & stalls on backward NTP steps.
@@ -963,7 +963,7 @@ bool IsScreenRectValidForAspectViewportSeh() noexcept {
 
 void __fastcall Hooked_VideoSlotApplyAspectViewport(void* videoSlot) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVideoSlotCalls);
-    // UI-04: avoid float division by zero when display height is 0 (e.g. minimized window).
+    // Avoid float division by zero when display height is 0 (e.g. minimized window).
     if (!IsScreenRectValidForAspectViewportSeh()) {
         return;
     }
@@ -3153,7 +3153,7 @@ void InstallIntroSkipFixes(bool skipIntro, bool skippableWithAnyKey) {
                 kSigVideoSlotApplyAspect,
                 sizeof(kSigVideoSlotApplyAspect),
                 reinterpret_cast<void*>(&Hooked_VideoSlotApplyAspectViewport),
-                "VideoSlot::applyAspectViewport (UI-04)",
+                "VideoSlot::applyAspectViewport",
                 true) &&
             tx.AddInlineVerified(
                 g_videoSlotQueuePlayHook,

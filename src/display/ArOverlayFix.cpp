@@ -39,7 +39,7 @@ constexpr uintptr_t kRdataEnd     = 0x1419F0288ULL;
 constexpr uintptr_t kAddrRacingFeaturesDrawArOverlays    = 0x1406A3980ULL;
 constexpr uintptr_t kAddrRacingFeaturesDrawArOverlaysEnd = 0x1406A39F6ULL;
 
-// Verified ClientUIScreenRenderEntity::update billboard transform chunk (.pdata 0x14039DEE0..0x14039E64C, NFS-MED-08):
+// Verified ClientUIScreenRenderEntity::update billboard transform chunk (.pdata 0x14039DEE0..0x14039E64C):
 // Two unguarded `1.0f / sqrt(lenSq)` normalizations for UIScreenViewMode == 2 (world-space camera-facing billboards):
 // - 0x14039E12D: dir = normalize(camPos - screenPos) in xmm12 (divides by 0 when camPos == screenPos)
 // - 0x14039E1C0: right = normalize(cross(dir, up)) in xmm3 (divides by 0 when camera is directly above/below screen, e.g. PhotoMode)

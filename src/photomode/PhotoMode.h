@@ -3,7 +3,7 @@
 
 namespace ru::photomode {
 
-// Per-frame edge-triggered & continuous input snapshot forwarded to Phase 3 Native UI.
+// Per-frame edge-triggered & continuous input snapshot forwarded to PhotoModeUI.
 struct UiInputSnapshot {
     bool  navUp         = false;
     bool  navDown       = false;

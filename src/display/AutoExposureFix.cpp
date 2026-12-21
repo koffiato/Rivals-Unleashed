@@ -49,7 +49,7 @@ constexpr uintptr_t kAddrDrawFinalPostAeResume            = 0x1405C402BULL;
 constexpr uintptr_t kAddrDrawFinalPostStagingCopySite     = 0x1405C4A12ULL;
 constexpr uintptr_t kAddrDrawFinalPostStagingCopyResume   = 0x1405C4A3CULL;
 
-// Dx11RenderDevice::tryMap (.pdata 0x1405F7B40..0x1405F7B65) — RHI-10:
+// Dx11RenderDevice::tryMap (.pdata 0x1405F7B40..0x1405F7B65):
 // Vanilla tests `cmp eax, DXGI_ERROR_WAS_STILL_DRAWING; setne al`, returning true with
 // outLock->pData == nullptr on non-WAS_STILL_DRAWING failures (e.g. DEVICE_REMOVED / OOM).
 constexpr uintptr_t kAddrDx11TryMapStart                  = 0x1405F7B40ULL;
@@ -95,7 +95,7 @@ constexpr uint32_t kPartialCount   = kGridDimX * kGridDimY; // 256
 constexpr uint32_t kStagingRingLen = 4u;
 constexpr size_t   kMaxTrackedViews = 8u;
 
-// Camera-cut detection thresholds (CAM-02):
+// Camera-cut detection thresholds:
 // At 500 km/h (139 m/s), a 100 ms stutter moves ~13.9 m, so >25 m unambiguously signals a
 // teleport / respawn / hideout transition, while >12 m combined with >60 deg view flip catches
 // cinematic / crash / bust cuts without false-triggering during normal driving or look-behind.
@@ -545,7 +545,7 @@ bool DispatchLuminanceReductionSeh(
         (void)d3dCtx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&d3dCtx1));
 
         // Save raw D3D11 OM + CS bindings so Frostbite's Dx11RenderContext state caches
-        // and any active RTV/SRV bindings are completely unaffected (RHI-02/RHI-03).
+        // and any active RTV/SRV bindings are completely unaffected.
         d3dCtx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, prevRtvs, &prevDsv);
         d3dCtx->CSGetShader(&prevCs, nullptr, nullptr);
         prevCsCb0.SaveCS(d3dCtx, 0u, d3dCtx1);
@@ -683,7 +683,7 @@ bool QueryHdrTextureDimsSeh(
 
 // Hook 1: WorldRenderer::drawView @ 0x1406E1F68 (immediately before drawFinalPost)
 // Observes WorldRendererView camera transform + native isCameraCut + frameCount to
-// detect teleports, hideout transitions, and cinematic cuts (Bug #6 / CAM-02).
+// detect teleports, hideout transitions, and cinematic cuts.
 void OnDrawViewBeforeFinalPostMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
     if (!g_installed.load(std::memory_order_acquire)) {
@@ -857,7 +857,7 @@ void OnDrawFinalPostAutoExposureMid(SafetyHookContext& ctx) {
         g_customHandledView.store(ppViewAddr, std::memory_order_release);
     };
 
-    // Bug #7: When ForceExposure != -1.0f, skip GPU luminance dispatch AND skip the staging copy
+    // When ForceExposure != -1.0f, skip GPU luminance dispatch AND skip the staging copy
     // so stale values never pollute the 4-frame readback ring.
     if (std::isfinite(forceExposure) && forceExposure != -1.0f) {
         AcquireSRWLockExclusive(&g_stateLock);
@@ -896,7 +896,7 @@ void OnDrawFinalPostAutoExposureMid(SafetyHookContext& ctx) {
         return;
     }
 
-    // Bug #8: Continuous aspect-preserving centered metering box in actual HDR texture pixels,
+    // Continuous aspect-preserving centered metering box in actual HDR texture pixels,
     // honored identically for both log-average and linear-average modes (no 0.999 -> 1.0 jump).
     const float area = std::clamp(std::isfinite(autoExposureArea) ? autoExposureArea : 1.0f, 0.02f, 1.0f);
     const float halfSpan = 0.5f * area;
@@ -1005,7 +1005,7 @@ void OnDrawFinalPostAutoExposureMid(SafetyHookContext& ctx) {
                 newExposure    = clampedTarget;
                 newRawExposure = rawTarget;
             } else {
-                // Bug #4: Frame-rate-invariant exponential adaptation 1 - exp(-dt / ExposureAdjustTime).
+                // Frame-rate-invariant exponential adaptation 1 - exp(-dt / ExposureAdjustTime).
                 const float dt = std::max(0.0f, std::isfinite(accumRealDt) ? accumRealDt : 0.0f);
                 const float alpha = std::clamp(1.0f - std::exp(-dt / adjustTime), 0.0f, 1.0f);
                 newExposure    = newExposure + alpha * (clampedTarget - newExposure);
@@ -1060,7 +1060,7 @@ void OnDrawFinalPostStagingCopyMid(SafetyHookContext& ctx) {
     ctx.rip = kAddrDrawFinalPostStagingCopyResume;
 }
 
-// Hook 4: Dx11RenderDevice::tryMap (0x1405F7B40) — RHI-10 global guard:
+// Hook 4: Dx11RenderDevice::tryMap (0x1405F7B40) global guard:
 // Ensures non-WAS_STILL_DRAWING Map failures (which leave outLock->pData == nullptr) return false
 // instead of true, preventing callers from invoking Unmap on an unmapped resource.
 bool __fastcall Hooked_Dx11TryMap(
@@ -1079,7 +1079,7 @@ bool __fastcall Hooked_Dx11TryMap(
     uintptr_t mappedPtr = 0ULL;
     if (!ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(outLock), mappedPtr) || mappedPtr == 0ULL) {
         if (!g_loggedTryMapNullGuard.exchange(true, std::memory_order_relaxed)) {
-            ru::log::Warn("AutoExposureFix: Guarded Dx11RenderDevice::tryMap returning true with null pData (RHI-10).");
+            ru::log::Warn("AutoExposureFix: Guarded Dx11RenderDevice::tryMap returning true with null pData.");
         }
         return false;
     }

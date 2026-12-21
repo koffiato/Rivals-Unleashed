@@ -277,7 +277,7 @@ ru::NoDestruct<SafetyHookInline> g_heliUpdateHook{};
 ru::NoDestruct<SafetyHookMid>    g_heliPidAlphaClampHook{};
 std::atomic<HeliRepApplyStateFn> g_origHeliRepApplyState{nullptr};
 
-// AIW-01: Attack Helicopter flight PID (sub_140883CB0, .pdata 0x140883CB0..0x140884EE4):
+// Attack Helicopter flight PID (sub_140883CB0, .pdata 0x140883CB0..0x140884EE4):
 // 0x1408845D4 multiplies dt by 30.0f and 0x1408845E7 computes 1.0f - (dt * 30.0f) without clamping,
 // flipping the PID smoothing weight negative on any hitch > 33.3 ms.
 constexpr uintptr_t kAddrHeliPidStart         = 0x140883CB0ULL;
@@ -1630,7 +1630,7 @@ void ApplyHelicopterInterpolation() {
     if (origHeliOnDeinit)      g_origHeliOnDeinit.store(reinterpret_cast<OnDeinitFn>(origHeliOnDeinit), std::memory_order_release);
     if (origHeliRepApplyState) g_origHeliRepApplyState.store(reinterpret_cast<HeliRepApplyStateFn>(origHeliRepApplyState), std::memory_order_release);
 
-    // 3. AIW-01: Clamp Attack Helicopter flight PID (dt * 30.0f) to [0, 1] to prevent hitch divergence.
+    // 3. Clamp Attack Helicopter flight PID (dt * 30.0f) to [0, 1] to prevent hitch divergence.
     bool heliPidClampOk = false;
     if (VerifyPdataFunctionBounds(kAddrHeliPidStart, kAddrHeliPidEnd) &&
         VerifyBytes(kAddrHeliPidAlphaSite, kSigHeliPidAlpha, sizeof(kSigHeliPidAlpha))) {

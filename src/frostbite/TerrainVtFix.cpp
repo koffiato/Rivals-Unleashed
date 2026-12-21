@@ -54,7 +54,7 @@ constexpr uintptr_t kAddrIndirJobChunkStart       = 0x140636421ULL;
 constexpr uintptr_t kAddrIndirJobChunkEnd         = 0x140636886ULL;
 constexpr uintptr_t kAddrIndirJobOriginCmp        = 0x1406365F7ULL;
 
-// VFX-06: VisualTerrain::update (0x140628600..0x140628FA7, runs at client render FPS):
+// VisualTerrain::update (0x140628600..0x140628FA7, runs at client render FPS):
 // - 0x1406288D3/8E0: hardcoded 0.6/0.4 camera velocity EMA shrinks tau 65.3 -> 32.6/16.3/8.2 ms at 60/120/240 FPS.
 // - 0x140628959: `divss xmm0, xmm7` computes LodCenterExtrapolationDistanceMax / renderDt, inflating max
 //   extrapolation velocity 2x/4x/8x at 60/120/240 FPS. Hook post-clamp at 0x140628965 (6B `movss [rsp+0x60], xmm0`)
@@ -64,7 +64,7 @@ constexpr uintptr_t kAddrVisualTerrainUpdEnd      = 0x140628FA7ULL;
 constexpr uintptr_t kAddrVisualTerrainVelEmaSite  = 0x1406288EDULL;
 constexpr uintptr_t kAddrVisualTerrainExtrapSite  = 0x140628965ULL;
 
-// VFX-07: HbaoSystem::drawHbaoTemporalComposite (0x1405C63E0..0x1405C676A, runs at client render FPS):
+// HbaoSystem::drawHbaoTemporalComposite (0x1405C63E0..0x1405C676A, runs at client render FPS):
 // HbaoTemporalFilterMaxNumFrames (default 8 -> 267 ms @ 30 FPS) shrinks to 133/67/33 ms at 60/120/240 FPS
 // when stock HBAO or HbaoFull is active. CurrentN is L8 (0..255), so scaling up to 64 keeps 267 ms parity.
 constexpr uintptr_t kAddrHbaoTempCompStart        = 0x1405C63E0ULL;

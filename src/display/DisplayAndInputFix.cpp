@@ -179,7 +179,7 @@ constexpr uintptr_t kAddrUICppScreenSetupResume     = 0x14037CAD1ULL;
 // WorldRenderer::prepareView (.pdata 0x1406CA210..0x1406CD418):
 // Allocates m_uiFullResOverlayRts (color-only RGBA8_UNORM, hasDepth=0) using scaled internal
 // dimensions ([rbx+0x329B0]/[rbx+0x329B4]) instead of native display dimensions, causing the
-// Scaleform HUD to scale with ResolutionScale (UI-05).
+// Scaleform HUD to scale with ResolutionScale.
 constexpr uintptr_t kAddrPrepareViewStart             = 0x1406CA210ULL;
 constexpr uintptr_t kAddrPrepareViewEnd               = 0x1406CD418ULL;
 constexpr uintptr_t kAddrPrepareViewHudOverlayRtSite  = 0x1406CD2A6ULL;
@@ -2854,7 +2854,7 @@ void InstallDisplayAndInputHooks() {
 
     // Keep WorldRenderer::prepareView's color-only m_uiFullResOverlayRts at native display
     // resolution instead of scaled internal resolution so the HUD stays crisp regardless of
-    // ResolutionScale (UI-05).
+    // ResolutionScale.
     if (!g_prepareViewHudRtHooked && ru::mem::IsMainExecutableRivalsX64()) {
         static constexpr uint8_t kSigPrepareViewHudOverlayRt[17] = {
             0x4C, 0x8D, 0x85, 0x00, 0x03, 0x00, 0x00, // lea  r8, [rbp + 0x300]

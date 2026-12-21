@@ -3,7 +3,7 @@
 
 namespace ru::display {
 
-// Installs weather- and zone-aware PlanarReflection resolution scaling (BW-06):
+// Installs weather- and zone-aware PlanarReflection resolution scaling:
 // - Pre-allocates a companion 0.5x planar RT set (0.2x screen scale vs retail 0.4x)
 //   for each WorldRenderer view during WorldRenderer::prepareView (zero live RT
 //   reallocation stutters).

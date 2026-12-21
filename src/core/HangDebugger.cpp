@@ -368,7 +368,7 @@ void CaptureProcessHangReport(double stallSeconds, uint64_t frameCount) {
             if (GetThreadContext(ht, &ctx)) {
                 gotCtx = true;
                 const auto rip = static_cast<uintptr_t>(ctx.Rip);
-                // N4: never call RtlLookupFunctionEntry while a thread is suspended inside ntdll
+                // Never call RtlLookupFunctionEntry while a thread is suspended inside ntdll
                 // (even at syscall boundaries, unwinding into ntdll frames risks LdrpInvertedFunctionTableSRWLock deadlock).
                 if (g_ntdllBase != 0 && mem::IsRangeWithin(rip, 1, g_ntdllBase, g_ntdllEnd)) {
                     unwound.frames[0] = rip;

@@ -62,7 +62,7 @@ constexpr uintptr_t kVtFloatTrack                 = 0x1414239B0ULL; // FloatTrac
 constexpr uintptr_t kVtFloatTrackData             = 0x141425350ULL; // FloatTrackData (SourcePinId @ +0x28, CurveData* @ +0x30)
 constexpr uintptr_t kVtValueTrackingEntity        = 0x141602930ULL; // Pagani Huayra aero flap tracker (m_currentValue @ +0x30, outCache @ +0x38)
 
-// Callable native Frostbite helpers (100% verified in world_cam_re.md):
+// Callable native Frostbite helpers:
 // CRITICAL ABI: EntityIterator::first takes (TypeInfo* rcx, EntityWorld* rdx)!
 //   0x14021ACD0: movsxd rax, dword [rdx+0x28]; add rax, 6; add rax, rax; mov rax, [rcx+rax*8]; ret
 constexpr uintptr_t kAddrEntityIteratorFirst      = 0x14021ACD0ULL; // void* (typeInfo, entityWorld)
@@ -211,7 +211,7 @@ constexpr uint8_t   kPrologueVehicleSelectLod[16] = {
     0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x49
 };
 
-// WLD-05: VehicleRenderHandler::submitVehicleMesh_chunk1 calls 0x1406094F0 which copies 16 bytes
+// VehicleRenderHandler::submitVehicleMesh_chunk1 calls 0x1406094F0 which copies 16 bytes
 // from rdx ([rsp + 0x30..0x3F]), while caller only initializes 12 bytes ([rsp + 0x30..0x3B]).
 constexpr uintptr_t kAddrVehicleStencilChunkBegin = 0x1407BBDD2ULL;
 constexpr uintptr_t kAddrVehicleStencilChunkEnd   = 0x1407BCBE6ULL;
@@ -273,7 +273,7 @@ constexpr uint32_t kPropWeatherOverideSnow     = 0xCA1C6906U; // djb2("OverideSn
 constexpr uint32_t kPropWeatherOverideWetness  = 0x2F7EA1CEU; // djb2("OverideWetness")
 
 // VisualEnvironmentManager::m_activeState (vem + 0x1150) & GPU Car Wetness ShaderParams offsets
-// (100% verified in VisualEnvironmentManager::updateStates 0x1406F3F60 and
+// (VisualEnvironmentManager::updateStates 0x1406F3F60 and
 //  WorldRenderer::setupViewShaderParams 0x1406F20C0..0x1406F2647):
 constexpr size_t   kOffVemActiveState               = 0x1150ULL; // VisualEnvironmentState inside VEM
 constexpr size_t   kOffVeShaderParams               = 0x09A0ULL; // ShaderParamsEntry[16], stride 0x30 (ends at 0xCA0)
@@ -282,7 +282,7 @@ constexpr size_t   kOffVeShaderParamName            = 0x0018ULL; // const char* 
 constexpr size_t   kOffVeShaderParamCount           = 0x0EF8ULL; // uint32_t count (0..16)
 constexpr uint32_t kMaxVeShaderParams               = 16U;
 
-// Driver / SpatialEntity visibility offsets (verified in world_cam_re.md §8):
+// Driver / SpatialEntity visibility offsets:
 constexpr size_t   kOffDriverWeakEntitySlot      = 0x238ULL; // WeakPtr<Entity> slot ptr (ClientAnimatedDriverComponent)
 constexpr size_t   kOffEntityFlags               = 0x018ULL; // uint32 Entity::m_flags (bit 18 = 0x40000 SpatialEntity::Flag_Renderable)
 constexpr uint32_t kEntityFlagRenderable         = 0x00040000U;
@@ -311,8 +311,8 @@ constexpr size_t kOffLightFlagSirenBarBase  = 0x33FULL; // u8[4] (+0x33F..+0x342
 constexpr size_t kOffLightFlagSirenBlinkerR = 0x343ULL; // u8 (Siren_Blinker_R_Start/Stop)
 constexpr size_t kOffLightFlagSirenBlinkerL = 0x344ULL; // u8 (Siren_Blinker_L_Start/Stop)
 
-// ClientAnimationComponent & active-aero pipeline offsets (verified in world_cam_re.md §11
-// and ClientAnimationComponent ctor 0x140863CC0 / 0x140816180 / ProxyPropertyWriter::assign 0x1407B7270):
+// ClientAnimationComponent & active-aero pipeline offsets
+// (ClientAnimationComponent ctor 0x140863CC0 / 0x140816180 / ProxyPropertyWriter::assign 0x1407B7270):
 constexpr size_t kOffAnimData                  = 0x010ULL; // AnimationComponentData*
 constexpr size_t kOffAnimDataMaxWingMovement   = 0x084ULL; // float AnimationComponentData::MaxWingMovement (0.5 on MP4-12C/Huayra, 1.0 elsewhere)
 constexpr size_t kOffAnimAeroWritersBase       = 0x188ULL; // ProxyPropertyWriter<float>[8], stride 0x28 (0..1 wing, 2..7 airbrake)
@@ -432,7 +432,7 @@ ru::NoDestruct<SafetyHookMid>    g_hookVehicleExtractMainVis{};
 ru::NoDestruct<SafetyHookInline> g_hookVehicleSelectLod{};
 ru::NoDestruct<SafetyHookMid>    g_hookVehicleStencilZero{};
 
-// WLD-05: per-frame deduplication for in-place SH probe scaling in VehicleRenderHandler::selectLod.
+// Per-frame deduplication for in-place SH probe scaling in VehicleRenderHandler::selectLod.
 struct ShScaleDedupSlot {
     uint64_t  epoch = 0u;
     uintptr_t shPtr = 0u;
@@ -3485,7 +3485,7 @@ bool VehicleShCoeffsChangedSeh(uintptr_t shPtr, const float (&saved)[12]) noexce
 
 void OnVehicleStencilZeroMid(SafetyHookContext& ctx) {
     WorldHookCallGuard guard(g_worldActiveHookCalls);
-    // WLD-05: zero the 4 uninitialized trailing bytes [rdx+0x0C..0x0F] of the 16B stencil descriptor.
+    // Zero the 4 uninitialized trailing bytes [rdx+0x0C..0x0F] of the 16B stencil descriptor.
     (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(ctx.rdx + 0x0CULL, 0u);
 }
 
@@ -3498,7 +3498,7 @@ void __fastcall Hook_VehicleSubmit_SelectLod(
     uint64_t passDrawFlags) {
     WorldHookCallGuard guard(g_worldActiveHookCalls);
 
-    // WLD-05: VehicleRenderHandler::selectLod scales *(float**)(snap+0x60) in place on every pass.
+    // VehicleRenderHandler::selectLod scales *(float**)(snap+0x60) in place on every pass.
     // Deduplicate per frame epoch so multi-pass views (envmap/planar/main) do not apply scale^N.
     uintptr_t shPtr = 0u;
     float shScale = 1.0f;

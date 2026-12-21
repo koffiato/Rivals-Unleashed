@@ -164,7 +164,7 @@ constexpr size_t kOffGppsSpriteDofBuffer32bit         = 0x1FFULL; // u8 (ctor de
 constexpr size_t kOffGppsSpriteDofHalfRes             = 0x200ULL; // u8 (ctor default 1; 1=half-res bokeh layers)
 constexpr size_t kOffGppsForceLensScopeActive         = 0x207ULL; // u8
 
-// Verified lossless Frostbite 3 SpriteDof pyramid constants (visual_fx_re.md §7):
+// Frostbite 3 SpriteDof pyramid constants:
 constexpr float kSpriteDofMinRadiusLayer1 = 14.0f;                     // Unlocks dead L1 (W/4 x H/4); ctor had 33==33
 constexpr float kSpriteDofMinRadiusLayer2 = 28.0f;                     // Smooth L1->L2 (W/8 x H/8) handoff
 constexpr float kSpriteDofMaxBlurCap      = (64.0f / 1080.0f) * 100.0f; // 5.925926f (matches Frostbite SpriteDofMaxBlurScale)
@@ -790,7 +790,7 @@ void WriteGppsAndWrsApplySeh(
             gpps[kOffGppsColorTransformEnable] = 1u;
 
             // --- Tab 2: Always-On Native Physical Camera Bokeh DoF (35mm Thin-Lens Math) ---
-            // Verified (visual_fx_re.md §6-§7):
+            // Verified SpriteDof shader constants:
             //   - PostProcessSystem::checkSettingsChanged (0x1405DB7F4) detects SpriteDofEnable (+0x1FC)
             //     immediately on the next rendered frame (even while paused) and triggers
             //     PostProcessView::allocTargets (0x1405D76C0) + WorldRenderer::prepareView (0x1406CA210).
@@ -1257,7 +1257,7 @@ const char* GetTonemapMethodLabel(int tonemapMethod) noexcept {
 
 void OnColorGradingLutCapMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<int> activeGuard(g_activeCguCalls);
-    // REND-01: ColorGradingState::update_chunk2 copies r10d LUT entries into fixed 8-slot stack arrays.
+    // ColorGradingState::update_chunk2 copies r10d LUT entries into fixed 8-slot stack arrays.
     if (static_cast<uint32_t>(ctx.r10) > 8u) {
         ctx.r10 = 8u;
     }
@@ -1265,7 +1265,7 @@ void OnColorGradingLutCapMid(SafetyHookContext& ctx) {
 
 void OnColorGradingLutCopyCapMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<int> activeGuard(g_activeCguCalls);
-    // REND-01: ColorGradingState::update_chunk3 reloads the unclamped LUT vector size from r14
+    // ColorGradingState::update_chunk3 reloads the unclamped LUT vector size from r14
     // and calls memcpy(NULL, r14, rsi) when ebx >= 9. Clamp ebx/rsi to the 8-slot inline buffer.
     if (static_cast<uint32_t>(ctx.rbx) > 8u) {
         ctx.rbx = 8u;

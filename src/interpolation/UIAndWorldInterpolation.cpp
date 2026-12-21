@@ -2155,7 +2155,7 @@ void ApplyUIAndWorldInterpolation() {
                     // Drain deferred Havok collision-layer re-enable queue ([mgr+0x100]->vt[2], 0x14055C770)
                     // AT MOST ONCE per frame: sub_14055C770 re-pushes overlapping shards and permanently drops
                     // them once retryByte reaches the cap (0x14055C83E), so multi-pass draining in a single
-                    // render frame burns all retries in 0 ms and permanently ghosts detached shards (PHYS-08).
+                    // render frame burns all retries in 0 ms and permanently ghosts detached shards.
                     uintptr_t queuePtr = 0;
                     if (ru::seh::SafeReadPtr(ctx.rbx + 0x100ULL, queuePtr) &&
                         ru::seh::IsPlausibleUserPtr(queuePtr)) {
@@ -2190,7 +2190,7 @@ void ApplyUIAndWorldInterpolation() {
                 "DebrisManagerUpdateReorder");
         }
 
-        // PHYS-08: Scale sub_14055C770's 3-retry overlap cap (0x14055C83E: `cmp byte ptr [rax+0xC], 3;
+        // Scale sub_14055C770's 3-retry overlap cap (0x14055C83E: `cmp byte ptr [rax+0xC], 3;
         // jae 0x14055C916`) proportionally with client render / slow-mo dt so overlapping detached shards
         // keep vanilla's 100 ms (3 ticks @ 30 Hz) separation window at 60/120/240 FPS and in slow-mo.
         constexpr uintptr_t kAddrDebrisRetryCmpSite   = 0x14055C83EULL;
@@ -2234,7 +2234,7 @@ void ApplyUIAndWorldInterpolation() {
                 "DebrisQueueRetryCap");
         }
 
-        // WLD-03: DebrisManager::pollPhysicsTransforms skips writing [rsp+0x20..0x5F] when
+        // DebrisManager::pollPhysicsTransforms skips writing [rsp+0x20..0x5F] when
         // (rbp->flags & 0xF) != 7, leaving uninitialized stack garbage copied to [rsi+0x00..0x3F].
         // Seed [origRsp+0x20..0x5F] from the existing transform at [rsi+0x00..0x3F] in that case.
         constexpr uintptr_t kAddrDebrisPollChunkBeg  = 0x1401D27A8ULL;
@@ -2314,7 +2314,7 @@ void ApplyUIAndWorldInterpolation() {
                 "Client::update(MenuRenderRateInput)");
         }
 
-        // UI-02: UIInputManager::updateActions (0x1403570A0..0x14035723F) runs at render FPS via
+        // UIInputManager::updateActions (0x1403570A0..0x14035723F) runs at render FPS via
         // UISystem::update and resets m_repeatTimer ([rax+0x28]) to 0 on fire without carrying
         // fractional overshoot or accounting for the skipped dt on the fire frame. At 30 FPS its
         // period is T_30 = (ceil(interval / (1/30)) + 1) * (1/30), whereas at 120/240 FPS it

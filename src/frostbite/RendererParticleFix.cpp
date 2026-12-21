@@ -152,7 +152,7 @@ ru::NoDestruct<SafetyHookMid>    g_quadPtTurbHook{};
 ru::NoDestruct<SafetyHookMid>    g_meshPtTurbHook{};
 
 // ============================================================================
-// 3. VFX-05: fb::LightEffectEntity::update (0x14032A860..0x14032A9B7, Pass 2 PostFrame)
+// 3. fb::LightEffectEntity::update (0x14032A860..0x14032A9B7, Pass 2 PostFrame)
 //    - 0x14032A8E2 (`subss xmm1, xmm4`): looping wrap subtracts BOTH StartDelay and Lifetime,
 //      making (elapsed - StartDelay) negative on the same frame and calling setVisible(0)
 //      (1-frame blink-off / permanent invisible light when StartDelay > 0).
@@ -194,10 +194,10 @@ ru::NoDestruct<SafetyHookMid> g_lightEffectRandHook{};
 std::atomic<bool>             g_lightEffectWrapPatched{false};
 
 // ============================================================================
-// 4. VFX-08 / STUT-02: DeferredMemberCreator (0x140271930), DeferredMemberDestroyer
+// 4. DeferredMemberCreator (0x140271930), DeferredMemberDestroyer
 //    (0x140271A30 / chunk1 0x140271A4C), and ClientStaticModelGroupEntity onEvent
 //    (0x14026CF80) / onPropertyChanged (0x140271C80) capacity guards.
-//    - Audit ruling on DeferredMemberDestroyer::flushEntity (0x14026D6C0):
+//    - DeferredMemberDestroyer::flushEntity (0x14026D6C0):
 //      Only reached via ClientStaticModelGroupEntity::flushDeferredDestroy (0x14026FE50)
 //      when EntityManager::m_isFlushingAll (+0x2C) is set by EntityManager::shutdown
 //      (0x140219040), which loops synchronously until all queued entities clear bit 0x100
@@ -280,7 +280,7 @@ ru::NoDestruct<SafetyHookMid>    g_staticModelScaleFlagHook{};
 std::atomic<uint32_t>            g_activeVfxMiscCalls{0u};
 std::atomic<bool>                g_meshModelSetTransformVerified{false};
 
-// WLD-07: ClientDynamicModelEntity::onTransformChanged omits MeshModel::setTransform,
+// 5. ClientDynamicModelEntity::onTransformChanged omits MeshModel::setTransform,
 // and ClientStaticModelEntity::ctor omits abs() when checking scale != 1.0f.
 constexpr uintptr_t kAddrMeshModelSetTransformBegin = 0x1402A98C0ULL;
 constexpr uintptr_t kAddrMeshModelSetTransformEnd   = 0x1402A98F2ULL;
@@ -303,7 +303,7 @@ constexpr uint8_t   kSigStaticModelScale[12]        = {
     0x0F, 0x2F, 0x05, 0xCF, 0x6E, 0x16, 0x01, 0x76, 0x07, 0x81, 0x4B, 0x18,
 };
 
-// WLD-06: ShaderParamsComponentCreator::create 16-slot overflow & NULL guard,
+// 6. ShaderParamsComponentCreator::create 16-slot overflow & NULL guard,
 // and EffectManager::getOrCreatePoolSlot empty-pool NULL guard.
 constexpr uintptr_t kAddrShaderParamsBegin        = 0x14031E1F0ULL;
 constexpr uintptr_t kAddrShaderParamsEnd          = 0x14031E36FULL;
@@ -348,7 +348,7 @@ constexpr uint8_t   kSigSmGroupMeshDeref[13]      = {
     0x48, 0x8B, 0x01, 0xFF, 0x10,
 };
 
-// STUT-17: DecalManager::flushDeferredDestroys (0x1405B2C10..0x1405B2D41) performs O(N^2)
+// 7. DecalManager::flushDeferredDestroys (0x1405B2C10..0x1405B2D41) performs O(N^2)
 // sorted-vector memmove erases under exclusive SRWLOCK. Replace with O(N + D log D) sort + compaction.
 constexpr uintptr_t kAddrDecalFlushBegin          = 0x1405B2C10ULL;
 constexpr uintptr_t kAddrDecalFlushEnd            = 0x1405B2D41ULL;
@@ -984,7 +984,7 @@ void OnDestrDestroyerBudgetMid(SafetyHookContext& ctx) {
 }
 
 void InstallVfxPacingFixes() {
-    // 3. VFX-05: LightEffectEntity looping StartDelay double-subtract & high-FPS strobe fix
+    // 3. LightEffectEntity looping StartDelay double-subtract & high-FPS strobe fix
     bool lightWrapOk = false;
     bool lightRandOk = false;
     if (hooks::VerifyFunctionPdata(kAddrLightEffectUpdBegin, kAddrLightEffectUpdEnd, "LightEffectEntity::update", true)) {
@@ -1011,7 +1011,7 @@ void InstallVfxPacingFixes() {
         }
     }
 
-    // 4. VFX-08 / STUT-02: Shared DeferredMemberCreator/Destroyer pacing + capacity loop guards
+    // 4. Shared DeferredMemberCreator/Destroyer pacing + capacity loop guards
     LARGE_INTEGER qpcFreq{};
     if (QueryPerformanceFrequency(&qpcFreq) && qpcFreq.QuadPart > 0) {
         g_deferredQpcToMs = 1000.0 / static_cast<double>(qpcFreq.QuadPart);
@@ -1147,7 +1147,7 @@ void InstallRendererParticleFixes() {
         log::Warn("RendererParticleFix: LinearAllocator::alloc signature mismatch; collectDrawLists fix skipped.");
     }
 
-    // 3 & 4. LightEffectEntity (VFX-05) & Destruction QPC budget scaling (VFX-08)
+    // 3 & 4. LightEffectEntity & Destruction QPC budget scaling
     InstallVfxPacingFixes();
 
     // 2. PtTurbulance per-thread PerlinNoiseParams isolation (eliminates MT race on 0x1419F93F8..0x1419F9404)
@@ -1233,7 +1233,7 @@ void InstallRendererParticleFixes() {
     }
 
     // Guard NULL / expired weak-pointer dereferences on light/flare unspawn and StaticModelGroup teardown.
-    auto installWld02 = [](
+    auto installMidGuard = [](
         ru::NoDestruct<SafetyHookMid>& slot,
         uintptr_t site,
         uintptr_t begin,
@@ -1253,29 +1253,29 @@ void InstallRendererParticleFixes() {
         }
         return false;
     };
-    const bool okLight = installWld02(
+    const bool okLight = installMidGuard(
         g_lightUnspawnGuardHook, kAddrLightUnspawnDeref, kAddrLightUnspawnBegin, kAddrLightUnspawnEnd,
         kSigLightUnspawnDeref, sizeof(kSigLightUnspawnDeref), &OnLightUnspawnDerefGuardMid, "ClientLightComponent::onUnspawn(NullGuard)");
-    const bool okFlare = installWld02(
+    const bool okFlare = installMidGuard(
         g_lensFlareUnspawnGuardHook, kAddrLensFlareUnspawnDeref, kAddrLensFlareUnspawnBegin, kAddrLensFlareUnspawnEnd,
         kSigLensFlareUnspawnDeref, sizeof(kSigLensFlareUnspawnDeref), &OnLensFlareUnspawnDerefGuardMid, "ClientLensFlareComponent::onUnspawn(NullGuard)");
-    const bool okSmGrp = installWld02(
+    const bool okSmGrp = installMidGuard(
         g_staticModelGroupMeshGuardHook, kAddrSmGroupMeshDeref, kAddrSmGroupDestroyBegin, kAddrSmGroupDestroyEnd,
         kSigSmGroupMeshDeref, sizeof(kSigSmGroupMeshDeref), &OnSmGroupMeshDerefGuardMid, "ClientStaticModelGroupMember::destroyRenderInstances(NullGuard)");
     log::Info("RendererParticleFix: unspawn NULL guards installed (light=%d, flare=%d, smGroup=%d).",
               okLight ? 1 : 0, okFlare ? 1 : 0, okSmGrp ? 1 : 0);
 
-    // WLD-06: guard ShaderParamsComponentCreator::create 16-slot overflow and EffectManager empty pool.
-    const bool okShaderParams = installWld02(
+    // Guard ShaderParamsComponentCreator::create 16-slot overflow and EffectManager empty pool.
+    const bool okShaderParams = installMidGuard(
         g_shaderParamsSlotGuardHook, kAddrShaderParamsSite, kAddrShaderParamsBegin, kAddrShaderParamsEnd,
         kSigShaderParams, sizeof(kSigShaderParams), &OnShaderParamsSlotGuardMid, "ShaderParamsComponentCreator::create(SlotGuard)");
-    const bool okEffectPool = installWld02(
+    const bool okEffectPool = installMidGuard(
         g_effectPoolSlotGuardHook, kAddrEffectPoolSite, kAddrEffectPoolBegin, kAddrEffectPoolEnd,
         kSigEffectPool, sizeof(kSigEffectPool), &OnEffectPoolSlotGuardMid, "EffectManager::getOrCreatePoolSlot(EmptyGuard)");
-    log::Info("RendererParticleFix (WLD-06): installed (shaderParams=%d, effectPool=%d).",
+    log::Info("RendererParticleFix: pool guards installed (shaderParams=%d, effectPool=%d).",
               okShaderParams ? 1 : 0, okEffectPool ? 1 : 0);
 
-    // WLD-07: sync MeshModel transform on ClientDynamicModelEntity::onTransformChanged and
+    // Sync MeshModel transform on ClientDynamicModelEntity::onTransformChanged and
     // apply fabs() on ClientStaticModelEntity::ctor scale-deviation flag check.
     const bool setXformOk = hooks::VerifyFunctionPdataAndPrologue(
         kAddrMeshModelSetTransformBegin, kAddrMeshModelSetTransformEnd,
@@ -1305,13 +1305,13 @@ void InstallRendererParticleFixes() {
         }
     }
 
-    const bool staticScaleOk = installWld02(
+    const bool staticScaleOk = installMidGuard(
         g_staticModelScaleFlagHook, kAddrStaticModelScaleSite, kAddrStaticModelCtorBegin, kAddrStaticModelCtorEnd,
         kSigStaticModelScale, sizeof(kSigStaticModelScale), &OnStaticModelScaleFlagMid, "ClientStaticModelEntity::ctor(AbsScale)");
-    log::Info("RendererParticleFix (WLD-07): installed (dynModelSync=%d, staticScaleAbs=%d).",
+    log::Info("RendererParticleFix: model transform/scale fixes installed (dynModelSync=%d, staticScaleAbs=%d).",
               dynModelOk ? 1 : 0, staticScaleOk ? 1 : 0);
 
-    // STUT-17: replace O(N^2) DecalManager::flushDeferredDestroys erase loop with O(N + D log D) compaction.
+    // Replace O(N^2) DecalManager::flushDeferredDestroys erase loop with O(N + D log D) compaction.
     bool decalFlushOk = false;
     if (hooks::VerifyFunctionPdataAndPrologue(
             kAddrDecalFlushBegin, kAddrDecalFlushEnd, kSigDecalFlushProlog, sizeof(kSigDecalFlushProlog),
@@ -1331,7 +1331,7 @@ void InstallRendererParticleFixes() {
             decalFlushOk = true;
         }
     }
-    log::Info("RendererParticleFix (STUT-17): DecalManager::flushDeferredDestroys linear compaction installed=%d.",
+    log::Info("RendererParticleFix: DecalManager::flushDeferredDestroys linear compaction installed=%d.",
               decalFlushOk ? 1 : 0);
 }
 

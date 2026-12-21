@@ -977,11 +977,11 @@ void ApplyEmitterRibbonPatches() {
 // ============================================================================
 // High-FPS Particle Simulation Fixes (Slice #89 Bugs #2, #3, #4)
 // ============================================================================
-// - Bug #3: EmitterInstance::postStep (0x140209BE1) increments m_frameCount (+0xF0) by +1 per
+// - EmitterInstance::postStep (0x140209BE1) increments m_frameCount (+0xF0) by +1 per
 //   render frame regardless of dt, cutting off LifetimeFrameCount emitters 2x/4x early.
-// - Bug #4: Ribbon (0x1401DDE34), QuadPoint (0x1401E3DF4), and Mesh (0x1401EA1FE) smooth
+// - Ribbon (0x1401DDE34), QuadPoint (0x1401E3DF4), and Mesh (0x1401EA1FE) smooth
 //   bounding center (+0x90) using raw 0.95/0.05 EMA per render frame instead of powf(0.95, dt*30).
-// - Bug #2: PtTurbulance NoiseType==0 (Ribbon 0x1401DD1A1, QuadPoint 0x1401E31C3, Mesh 0x1401E92DD)
+// - PtTurbulance NoiseType==0 (Ribbon 0x1401DD1A1, QuadPoint 0x1401E31C3, Mesh 0x1401E92DD)
 //   integrates per-frame white noise with raw dt, shrinking RMS by sqrt(30/FPS); compensate the
 //   instant-velocity channel by 1/sqrt(dt*30) while leaving the quantizedDt force channel untouched.
 

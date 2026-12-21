@@ -9,10 +9,10 @@ namespace ru::display {
 //    pixel skipping and unclamped log2 NaN poisoning, using Rec.709 luminance weights)
 //  - Continuous aspect-preserving metering crop honoring autoExposureArea in all modes
 //  - Generation-tagged 4-slot staging readback (eliminates cold-start expf(0)=1.0 dark snap,
-//    premature m_resetExposure clearing, stale ForceExposure ring pollution, and RHI-10 unmapped unlock)
+//    premature m_resetExposure clearing, stale ForceExposure ring pollution, and unmapped unlock)
 //  - Preserves m_accumDt/m_accumRealDt across WAS_STILL_DRAWING / rejected frames
 //  - Frame-rate-invariant exponential adaptation 1 - exp(-dt / ExposureAdjustTime)
-//  - Automatic exposure reset on camera cuts, teleports, and hideout transitions (CAM-02)
+//  - Automatic exposure reset on camera cuts, teleports, and hideout transitions
 void InstallAutoExposureFix() noexcept;
 void ShutdownAutoExposureFix() noexcept;
 

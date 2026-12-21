@@ -3162,7 +3162,7 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
 
     // Apply or restore Photo Mode Slow-Mo GameTimeSettings::TimeScale (+0x48) right before
     // orig(mainPtr) so CinebotCamera::commitShot's setTimeScale cannot override it on sim ticks,
-    // and scale solo-SP SessionClock::getTime (CORE-06) to match so railed traffic and weapon/
+    // and scale solo-SP SessionClock::getTime to match so railed traffic and weapon/
     // pursuit/HUD timers slow down proportionally instead of running up to 20x fast.
     if (photoModeWantsSlowMo && !wantPause && !g_pausedByUs.load(std::memory_order_acquire) && snap.soloSpEligible) {
         uintptr_t gtsAddr = 0;

@@ -632,7 +632,7 @@ constexpr uintptr_t kAddrShoveApplyChunkStart     = 0x14058921DULL;
 constexpr uintptr_t kAddrShoveApplyChunkEnd       = 0x14058966FULL;
 constexpr uintptr_t kAddrShoveApplySite           = 0x14058923BULL;
 
-// AIW-03: ClientVehicleWeaponEntity collision callback (0x1408FD5F0..0x1408FDBB5) loads
+// ClientVehicleWeaponEntity collision callback (0x1408FD5F0..0x1408FDBB5) loads
 // hardcoded 0.033f ([0x1413E8550]) at 0x1408FDB54 before calling AffectorEntity::applyToEntity,
 // bypassing hkForceFieldComputeForceAndMag Mode-0 slow-mo scaling (20x ESF impulse in slow-mo).
 constexpr uintptr_t kAddrWeaponForceFieldBegin    = 0x1408FD5F0ULL;
@@ -640,14 +640,14 @@ constexpr uintptr_t kAddrWeaponForceFieldEnd      = 0x1408FDBB5ULL;
 constexpr uintptr_t kAddrWeaponForceFieldDtSite   = 0x1408FDB54ULL;
 constexpr uintptr_t kAddrWeaponForceFieldDtResume = 0x1408FDB5CULL;
 
-// AIW-04: sub_1401CBF50 (0x1401CBF50..0x1401CC088, sole caller ClientForceFieldEntity::applyToEntity)
+// sub_1401CBF50 (0x1401CBF50..0x1401CC088, sole caller ClientForceFieldEntity::applyToEntity)
 // passes dt directly into Havok SimplePhysicsEntity::applyForce(dt, F, pos), double-scaling
 // Mode 0 Debris (dt^2 * 30) and weakening Mode 1 Shockwave Debris in slow-mo.
 constexpr uintptr_t kAddrDebrisForceFieldBegin    = 0x1401CBF50ULL;
 constexpr uintptr_t kAddrDebrisForceFieldEnd      = 0x1401CC088ULL;
 constexpr uintptr_t kAddrDebrisForceFieldDtSite   = 0x1401CBF84ULL;
 
-// PHYS-01: hkpKeyFrameUtility::applyHardKeyFrame (0x140E81D70..0x140E81D98 chunk 1):
+// hkpKeyFrameUtility::applyHardKeyFrame (0x140E81D70..0x140E81D98 chunk 1):
 // all 16 call sites (including every RaceVehicle's secondary Havok collision shell at 0x14054F83A)
 // pass hardcoded invDeltaTime = 30.0f, causing keyframed collision shells to desync in slow-mo.
 constexpr uintptr_t kAddrApplyHardKeyFrameBegin   = 0x140E81D70ULL;
@@ -1159,7 +1159,7 @@ void OnContactDecayMid(SafetyHookContext& ctx) {
 
 void OnShoveApplyScaleMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePhysicsFixCalls);
-    // PHYS-03: Pair OnContactDecayMid (r = 0.9^(dt*30)) with (1 - r) / 0.1 scaling on persistent
+    // Pair OnContactDecayMid (r = 0.9^(dt*30)) with (1 - r) / 0.1 scaling on persistent
     // lateralShoveDelta ([rax+0x330], already loaded into xmm7 before one-shot +0x350 is added at
     // 0x140589240). Preserves exact geometric-series impulse sum == 10.0 * v0 at every dt (bit-exact
     // 1.0x at 30 Hz TimeScale=1.0) and eliminates the 4x..19x slow-mo shove explosion.

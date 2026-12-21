@@ -61,7 +61,7 @@ constexpr uint8_t   kSigJobManagerAddWorkerMid[12] = {
 constexpr int32_t kMinMaxProcessorCount = 6;
 constexpr int32_t kMaxMaxProcessorCount = 16; // Bounded by EntityGrid's 16-job cap
 
-// CPU-08: fb::JobManager::waitForJobImpl (.pdata 0x140134540..0x1401345B7) loops
+// fb::JobManager::waitForJobImpl (.pdata 0x140134540..0x1401345B7) loops
 // tryRunOneJob + unconditional SwitchToThread() pounding [sched+0x328] every iteration.
 // Replace with work-stealing + progressive _mm_pause -> SwitchToThread backoff.
 // Avoid Sleep(1) on the hot wait path so Main/Render never stall 1-15.6 ms on timer coalescing.
@@ -77,7 +77,7 @@ constexpr uint8_t   kSigWaitForJobImplProlog[16] = {
     0xEC, 0x20, 0x48, 0x8B, 0xF9, 0x48, 0x8B, 0x0D,
 };
 
-// CPU-13: EA::Thread::Mutex::Lock (.pdata 0x1401B3660..0x1401B3732) immediately calls
+// EA::Thread::Mutex::Lock (.pdata 0x1401B3660..0x1401B3732) immediately calls
 // Sleep(1) after a failed TryEnterCriticalSection for timed intra-process locks, stalling
 // 1-15.6 ms on brief contention. Delegate infinite and kernel-handle locks verbatim; use
 // _mm_pause -> SwitchToThread -> Sleep(1) backoff on finite-timeout intra-process locks.

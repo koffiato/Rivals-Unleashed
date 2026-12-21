@@ -91,7 +91,7 @@ constexpr uint8_t kSigDeclDictLoop[15] = {
 };
 
 // ============================================================================
-// 3. Context-Aware Scaleform GFxMovieRoot::Advance Pacing (CPU-07)
+// 3. Context-Aware Scaleform GFxMovieRoot::Advance Pacing
 //    UISystemRender::renderScreens (0x1406691A0..0x14066937F) runs on Render
 //    Thread Job1 inside Dx11RenderDevice::m_ownershipMutex and calls
 //    GFxMovieRoot::Advance(dt, 2) at 0x1406692D1 on every visual frame.
@@ -111,7 +111,7 @@ constexpr uint8_t kSigUiRenderAdvanceCall[9] = {
 };
 
 // ============================================================================
-// 4. RaceUI::drawFillBox (0x140867C60..0x140867DF1) & ThreatLocatorWidget::render (UI-02)
+// 4. RaceUI::drawFillBox (0x140867C60..0x140867DF1) & ThreatLocatorWidget::render
 //    - Vertical hairline branch packs [y0, y0] via `unpcklps xmm2, xmm2` instead of [y0, y1]
 //      using xmm9, yielding a zero-height quad. Fix lane 3 of xmm3 at 0x140867D0D.
 //    - ThreatLocatorWidget::render_chunk2 overwrites scaled layout rect.y1 ([rsp+0x6C]) with
@@ -132,7 +132,7 @@ constexpr uint8_t   kOrigThreatLocY1Store[6]    = { 0xF3, 0x0F, 0x11, 0x44, 0x24
 constexpr uint8_t   kPatchThreatLocY1Nop[6]     = { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 };
 
 // ============================================================================
-// 5. BitmapSequence OOB crash & TruncatableTextField infinite loop (UI-01)
+// 5. BitmapSequence OOB crash & TruncatableTextField infinite loop
 //    - ClientRaceUIElementBitmapSequenceEntity::render (0x1409119C0..0x140911AA8) reads
 //      arr = [rsi+0x100], count = [arr-4], decrements count unconditionally (underflowing
 //      to -1 when empty or NULL). Guard at 0x140911A10 and jump to stack-cookie epilogue 0x140911A86.
@@ -160,7 +160,7 @@ constexpr uint8_t   kSigTruncTextCmp[10]        = {
 };
 
 // ============================================================================
-// 6. UISystem::onViewportResize & UISystem::setSafeArea SmartRef UAF (UI-04)
+// 6. UISystem::onViewportResize & UISystem::setSafeArea SmartRef UAF
 //    Both functions release every SmartRef in the temporary fixed_vector<16>
 //    returned by vt[+0x1D0] (getActiveScreenLayers) before invoking vt[0x20] /
 //    vt[0x28] on element 0. Pin an owning ref to layer 0 across the call.
@@ -181,7 +181,7 @@ constexpr uint8_t   kSigUiSetSafeArea[16]       = {
 };
 
 // ============================================================================
-// 7. UIRenderBackend state dirty bits, RT batch flush/guards & depth underflow (UI-03)
+// 7. UIRenderBackend state dirty bits, RT batch flush/guards & depth underflow
 //    - applyRenderState_chunk1 (0x14065F79B..0x14065FB1C):
 //      0x14065F960 tests 0x28 instead of 0x60 for m_blendOpColor/m_blendOpAlpha.
 //      0x14065F9BF tests 0x5F000 instead of 0x7F000 (missing m_stencilPassOp bit 17).
@@ -230,7 +230,7 @@ constexpr uint8_t   kSigUiEndDepth[12]          = {
 };
 
 // ============================================================================
-// 8. UIRenderBackend::uploadRingBuffers incremental WRITE_NO_OVERWRITE (BW-11)
+// 8. UIRenderBackend::uploadRingBuffers incremental WRITE_NO_OVERWRITE
 //    Avoids re-uploading already-copied VB/IB prefix bytes when called multiple
 //    times within the same frame.
 // ============================================================================
@@ -287,7 +287,7 @@ std::array<MovieAdvanceSlot, kMaxTrackedMovies> g_movieAdvanceSlots{};
 uint64_t                                        g_movieUseSeq     = 0u;
 int64_t                                         g_movieStaleTicks = 0;
 
-// Render-thread-only ring-buffer upload tracker for BW-11.
+// Render-thread-only ring-buffer upload tracker.
 uintptr_t g_uiRingLastBackend  = 0u;
 uint32_t  g_uiRingLastFrameIdx = 0xFFFFFFFFu;
 uint32_t  g_uiRingUploadedVb   = 0u;
@@ -544,13 +544,13 @@ void OnUiRenderAdvanceMid(SafetyHookContext& ctx) {
 
 void OnDrawFillBoxVertMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeScaleformCalls);
-    // UI-02: xmm3 is [x0-3, y0, x1+4, y0] because 0x140867CF9 packed [y0, y0] instead of [y0, y1].
+    // xmm3 is [x0-3, y0, x1+4, y0] because 0x140867CF9 packed [y0, y0] instead of [y0, y1].
     ctx.xmm3.f32[3] = ctx.xmm9.f32[0];
 }
 
 void OnBitmapSeqReadGuardMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeScaleformCalls);
-    // UI-01: guard NULL array or count == 0 underflow before indexing bitmap sequence.
+    // Guard NULL array or count == 0 underflow before indexing bitmap sequence.
     uintptr_t arr = 0u;
     uint32_t count = 0u;
     if (!ru::seh::SafeReadPtr(ctx.rsi + 0x100ULL, arr) ||
@@ -563,7 +563,7 @@ void OnBitmapSeqReadGuardMid(SafetyHookContext& ctx) {
 
 void OnTruncTextLoopGuardMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeScaleformCalls);
-    // UI-01: break truncation loop safely after temp strings are destroyed when box cannot fit '...'.
+    // Break truncation loop safely after temp strings are destroyed when box cannot fit '...'.
     const uint32_t stripped = static_cast<uint32_t>(ctx.r14);
     const float maxWidth = ctx.xmm6.f32[0];
     if (stripped >= 1023u || !std::isfinite(maxWidth) || maxWidth <= 0.0f) {
@@ -848,7 +848,7 @@ void InstallScaleformFixes() {
         }
     }
 
-    // 3. Context-aware 60 Hz driving HUD GFxMovieRoot::Advance pacing (CPU-07)
+    // 3. Context-aware 60 Hz driving HUD GFxMovieRoot::Advance pacing
     LARGE_INTEGER qpcFreq{};
     if (QueryPerformanceFrequency(&qpcFreq) && qpcFreq.QuadPart > 0) {
         g_movieStaleTicks = static_cast<int64_t>(static_cast<double>(qpcFreq.QuadPart) * kMovieStaleGapSec);
@@ -874,7 +874,7 @@ void InstallScaleformFixes() {
         }
     }
 
-    // 4. RaceUI::drawFillBox vertical hairline & ThreatLocatorWidget mirror height (UI-02)
+    // 4. RaceUI::drawFillBox vertical hairline & ThreatLocatorWidget mirror height
     bool fillBoxOk = false;
     if (hooks::VerifyFunctionPdataContaining(
             kAddrDrawFillBoxVertSite, kAddrDrawFillBoxBegin, kAddrDrawFillBoxEnd, "RaceUI::drawFillBox", true)) {
@@ -902,9 +902,9 @@ void InstallScaleformFixes() {
             threatLocOk = true;
         }
     }
-    log::Info("ScaleformFix (UI-02): installed (drawFillBoxVert=%d, threatLocatorHeight=%d).", fillBoxOk ? 1 : 0, threatLocOk ? 1 : 0);
+    log::Info("ScaleformFix: RaceUI layout fixes installed (drawFillBoxVert=%d, threatLocatorHeight=%d).", fillBoxOk ? 1 : 0, threatLocOk ? 1 : 0);
 
-    // 5. BitmapSequence OOB crash & TruncatableTextField infinite loop (UI-01)
+    // 5. BitmapSequence OOB crash & TruncatableTextField infinite loop
     bool bitmapSeqOk = false;
     if (hooks::VerifyFunctionPdataContaining(
             kAddrBitmapSeqReadSite, kAddrBitmapSeqBegin, kAddrBitmapSeqEnd, "ClientRaceUIElementBitmapSequenceEntity::render", true)) {
@@ -938,9 +938,9 @@ void InstallScaleformFixes() {
             truncTextOk = true;
         }
     }
-    log::Info("ScaleformFix (UI-01): installed (bitmapSeq=%d, truncText=%d).", bitmapSeqOk ? 1 : 0, truncTextOk ? 1 : 0);
+    log::Info("ScaleformFix: BitmapSequence/TruncatableTextField guards installed (bitmapSeq=%d, truncText=%d).", bitmapSeqOk ? 1 : 0, truncTextOk ? 1 : 0);
 
-    // 6. UISystem::onViewportResize & setSafeArea SmartRef UAF (UI-04)
+    // 6. UISystem::onViewportResize & setSafeArea SmartRef UAF
     bool resizeOk = false;
     if (hooks::VerifyFunctionPdataAndPrologue(
             kAddrUiViewportResizeBegin, kAddrUiViewportResizeEnd, kSigUiViewportResize, sizeof(kSigUiViewportResize),
@@ -980,9 +980,9 @@ void InstallScaleformFixes() {
             safeAreaOk = true;
         }
     }
-    log::Info("ScaleformFix (UI-04): installed (onViewportResize=%d, setSafeArea=%d).", resizeOk ? 1 : 0, safeAreaOk ? 1 : 0);
+    log::Info("ScaleformFix: viewport/safe-area SmartRef guards installed (onViewportResize=%d, setSafeArea=%d).", resizeOk ? 1 : 0, safeAreaOk ? 1 : 0);
 
-    // 7. UIRenderBackend state dirty bits, RT batch flush/guards & depth underflow (UI-03)
+    // 7. UIRenderBackend state dirty bits, RT batch flush/guards & depth underflow
     bool uiBlendOk = false;
     bool uiStencilOk = false;
     if (hooks::VerifyFunctionPdataContaining(
@@ -1051,7 +1051,7 @@ void InstallScaleformFixes() {
         }
     }
 
-    // 8. UIRenderBackend::uploadRingBuffers incremental WRITE_NO_OVERWRITE (BW-11)
+    // 8. UIRenderBackend::uploadRingBuffers incremental WRITE_NO_OVERWRITE
     bool ringUploadOk = false;
     if (hooks::VerifyFunctionPdataAndPrologue(
             kAddrUiUploadRingBegin, kAddrUiUploadRingEnd, kSigUiUploadRing, sizeof(kSigUiUploadRing),

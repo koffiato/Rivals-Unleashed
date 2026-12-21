@@ -3,7 +3,7 @@
 
 namespace ru::frostbite {
 
-// Installs VegetationRenderer / VegetationSystem / VegetationTreeInstance bug fixes (WLD-01)
+// Installs VegetationRenderer / VegetationSystem / VegetationTreeInstance bug fixes
 // for NFS14.exe v1.4.0.0 x64.
 void InstallVegetationFixes();
 

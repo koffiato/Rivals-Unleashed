@@ -139,7 +139,7 @@ constexpr uint8_t kPatchedClearSbDtor[10] = {
     0x0F, 0x1F, 0x44, 0x00, 0x00,       // nop dword ptr [rax+rax]
 };
 
-// 4. DX11 state cache +1 COM refcount leaks (STUT-15 / BW-15):
+// 4. DX11 state cache +1 COM refcount leaks:
 //   On cache miss, each of the 4 DxStateCache::get*State methods and Dx11RenderContext::setSamplerState
 //   creates a fresh ID3D11*State via ID3D11Device::Create*State (refcount = 1), stores it in the cache
 //   slot (which only releases once on eviction/teardown), and then calls IUnknown::AddRef() a second
@@ -178,7 +178,7 @@ ru::NoDestruct<SafetyHookMid>    g_uavDescPassHook{};
 ru::NoDestruct<SafetyHookMid>    g_swapChainNullGuardHook{};
 ru::NoDestruct<SafetyHookInline> g_wndMsgNullScreenHook{};
 
-// RHI-04: DxRenderRwBufferView::ctor (0x1405E1570..0x1405E17C0) populates stack
+// 5. DxRenderRwBufferView::ctor (0x1405E1570..0x1405E17C0) populates stack
 // D3D11_UNORDERED_ACCESS_VIEW_DESC at [rbp-0x18] for all 5 texture UAV dimensions (2,3,4,5,8),
 // then jumps past `lea r13, [rbp-0x18]` (0x1405E1725) and passes pDesc = NULL.
 constexpr uintptr_t kAddrUavCtorBegin          = 0x1405E1570ULL;
@@ -188,7 +188,7 @@ constexpr uintptr_t kAddrUavDescPassMid        = 0x1405E172CULL;
 constexpr uint8_t   kSigUavDescReset[7]        = { 0x48, 0x63, 0x46, 0x44, 0x83, 0xF8, 0x05 };
 constexpr uint8_t   kSigUavDescPass[7]         = { 0x48, 0x8B, 0x05, 0x5D, 0x5D, 0x75, 0x01 };
 
-// RHI-06: Guard NULL swapchain/output in Dx11SwapChain::createSwapChain (fall back to output 0)
+// 6. Guard NULL swapchain/output in Dx11SwapChain::createSwapChain (fall back to output 0)
 // and NULL screen / prevWndProc in Dx11RenderDevice::handleWindowMessage (fall back to DefWindowProcW).
 constexpr uintptr_t kAddrCreateSwapChainBegin     = 0x1405EB0F0ULL;
 constexpr uintptr_t kAddrCreateSwapChainEnd       = 0x1405EB5D7ULL;
@@ -501,7 +501,7 @@ void InstallDx11RhiOpt() noexcept {
         ru::log::Info("Dx11RhiOpt: fixed %u/5 DX11 state cache +1 COM refcount leaks.", leakPatchedCount);
     }
 
-    // RHI-04: pass populated D3D11_UNORDERED_ACCESS_VIEW_DESC for texture UAVs instead of NULL.
+    // Pass populated D3D11_UNORDERED_ACCESS_VIEW_DESC for texture UAVs instead of NULL.
     bool uavOk = false;
     if (ru::hooks::VerifyFunctionPdataContaining(
             kAddrUavDescResetMid, kAddrUavCtorBegin, kAddrUavCtorEnd, "DxRenderRwBufferView::ctor", true) &&
@@ -521,7 +521,7 @@ void InstallDx11RhiOpt() noexcept {
         }
     }
 
-    // RHI-06: guard NULL output in createSwapChain and NULL screen in handleWindowMessage.
+    // Guard NULL output in createSwapChain and NULL screen in handleWindowMessage.
     bool scNullOk = false;
     if (ru::hooks::VerifyFunctionPdataContaining(
             kAddrSwapChainNullSite, kAddrCreateSwapChainBegin, kAddrCreateSwapChainEnd, "Dx11SwapChain::createSwapChain", true)) {

@@ -96,7 +96,7 @@ constexpr uint32_t Fnv1Hash32(const char* s) noexcept {
 }
 
 // ============================================================================
-// Frostbite EBX Struct Views (Verified Sizes & Offsets in NFS14_typeinfo.bin)
+// Frostbite EBX Struct Views (NFS14.exe v1.4.0.0 x64)
 // ============================================================================
 
 struct DynamicLink {

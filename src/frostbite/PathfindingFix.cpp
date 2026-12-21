@@ -573,7 +573,7 @@ void InstallPathfindingFix() {
     }
     tx.Commit();
 
-    // Replace bus-locking `lock xadd [rdi+0x58], eax` (eax==0) spin polls in AI Worker with TTAS loads (CPU-10).
+    // Replace bus-locking `lock xadd [rdi+0x58], eax` (eax==0) spin polls in AI Worker with TTAS loads.
     uint32_t spinPatched = 0u;
     if (mem::PatchBytesVerified(kAddrAiWorkerSpinPoll1, kExpectedAiWorkerSpinPoll, kPatchedAiWorkerSpinPoll, sizeof(kPatchedAiWorkerSpinPoll), "PathfindingFix::aiSpinPoll1")) {
         g_aiSpinPoll1Patched.store(true, std::memory_order_release);

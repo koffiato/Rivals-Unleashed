@@ -96,7 +96,7 @@ constexpr HavokCodePatch kToiQueueSizePatch = {
 };
 
 // ============================================================================
-// 3. HavokAsyncStepper Bus-Locking `lock xadd ..., eax` (eax==0) Spin Polls (CPU-10)
+// 3. HavokAsyncStepper Bus-Locking `lock xadd ..., eax` (eax==0) Spin Polls
 //    Replaces 6 read-modify-write MESI storms with read-only atomic TTAS loads
 //    (`mov eax, [reg+off]; nop2`) preserving x86-64 TSO acquire semantics.
 // ============================================================================
@@ -151,7 +151,7 @@ constexpr HavokVarPatch kHavokSpinTtasPatches[6] = {
 };
 
 // ============================================================================
-// 4. Multi-Threaded Client & Server Havok Worlds (CPU-05) + Contact-Listener Guards
+// 4. Multi-Threaded Client & Server Havok Worlds + Contact-Listener Guards
 //    HavokPhysicsWorld::ctor (.pdata 0x14051F580..0x14051F9A3) creates Client, Server,
 //    and Effect worlds with SIMULATION_TYPE_MULTITHREADED (0x14055C5BD), but retail
 //    PhysicsSettings leaves ClientWorldWorkerThreadCount (+0x30) and ServerWorldWorkerThreadCount

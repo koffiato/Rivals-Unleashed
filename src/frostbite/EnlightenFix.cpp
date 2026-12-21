@@ -56,7 +56,7 @@ constexpr uintptr_t kAddrCreateEnvTexHook     = 0x140685493ULL; // fmt 0x0B RGBA
 constexpr uintptr_t kAddrCreateChromaTexHook  = 0x1406854D8ULL; // fmt 0x17 RG8   (2 Bpp, 0x00)
 constexpr uintptr_t kAddrCreateLumaTexHook    = 0x140685520ULL; // fmt 0x0D R16   (2 Bpp, 0x00)
 
-// Verified EnlightenPointLightVisibility addresses (STUT-04):
+// Verified EnlightenPointLightVisibility addresses:
 // - CopyResource callsite (.pdata 0x14068E060..0x14068E396):
 //     0x14068E31B: 4C 8B C0  mov r8, rax       (srcGpuTex: Dx11Texture*)
 //     0x14068E31E: 48 8B D3  mov rdx, rbx      (stockStagingTex: Dx11Texture*)
@@ -78,7 +78,7 @@ constexpr uintptr_t kAddrVisGetOrUpdateEnd    = 0x140690419ULL;
 constexpr uintptr_t kAddrVisDtorBegin         = 0x140687020ULL;
 constexpr uintptr_t kAddrVisDtorEnd           = 0x140687102ULL;
 
-// Verified EnlightenRuntime::update non-blocking radiosity wait (STUT-05):
+// Verified EnlightenRuntime::update non-blocking radiosity wait:
 // - EnlightenRuntime::update (.pdata 0x14068E3A0..0x14068EF04):
 //     0x14068E425: Mutex::lock(rbx = this + 0xD70)
 //     0x14068E432: isJobHandleValid(r14 = this + 0x20) -> je 0x14068E44F
@@ -774,7 +774,7 @@ uint32_t ComputeCpuSimdFlagsOnce() noexcept {
 
 uint32_t __fastcall Hooked_DetectCpuSimdFlags() {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEnlightenCalls);
-    // BW-16: cache CPUID result once and validate OS AVX support via _xgetbv(0).
+    // Cache CPUID result once and validate OS AVX support via _xgetbv(0).
     uint32_t cached = g_cachedCpuSimdFlags.load(std::memory_order_acquire);
     if (cached == 0xFFFFFFFFu) {
         cached = ComputeCpuSimdFlagsOnce();
@@ -857,7 +857,7 @@ void InstallEnlightenHooks() {
         log::Warn("EnlightenFix: verification or mid-hook install failed; rolled back.");
     }
 
-    // Replace blocking EnlightenPointLightVisibility MAP_READ drain with 4-slot async staging ring (STUT-04).
+    // Replace blocking EnlightenPointLightVisibility MAP_READ drain with 4-slot async staging ring.
     static constexpr uint8_t kSigVisCopyMid[12] = {
         0x4C, 0x8B, 0xC0, // mov r8, rax
         0x48, 0x8B, 0xD3, // mov rdx, rbx
@@ -919,7 +919,7 @@ void InstallEnlightenHooks() {
         }
     }
 
-    // Defer blocking EnlightenRuntime::update radiosity waitForJob by up to 3 frames during gameplay (STUT-05).
+    // Defer blocking EnlightenRuntime::update radiosity waitForJob by up to 3 frames during gameplay.
     static constexpr uint8_t kSigRadiosityWaitSite[8] = {
         0x49, 0x8B, 0xCE,                   // mov rcx, r14
         0xE8, 0xB1, 0x60, 0xAA, 0xFF,       // call JobManager::waitForJob

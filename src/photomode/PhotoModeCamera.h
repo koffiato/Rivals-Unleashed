@@ -25,7 +25,7 @@ struct CameraInput {
     bool  precisionSlow = false;// Ctrl/Alt (0.25x speed)
 };
 
-// Read-only camera telemetry for Phase 2 Effects (DoF thin-lens optics) & Phase 3 Native UI.
+// Read-only camera telemetry for PhotoModeEffects (DoF thin-lens optics) and PhotoModeUI.
 struct CameraTelemetry {
     CameraMode          mode              = CameraMode::Orbit;
     fb::LinearTransform transform{};

@@ -24,10 +24,10 @@ namespace {
 // ============================================================================
 // Verified NFS14.exe v1.4.0.0 x64 EAAudioCore ABI (Tier 1 + Tier 2)
 // ============================================================================
-// Tier 1 verified via live read-only disassembly of HrtfEncoder::Create (0x14100D400),
+// Tier 1: HrtfEncoder::Create (0x14100D400),
 // HrtfEncoder::Process (0x14100D5C0..0x14100DCC1), Dac::Init (0x141017D10),
 // and Dac::Process (0x1410179C0..0x141017B60).
-// Tier 2 verified via unpacked NFS14.exe v1.4.0.0 x64 + MasterPatch_HP2 EBX:
+// Tier 2: NFS14.exe v1.4.0.0 x64 + MasterPatch_HP2 EBX:
 // Send::Process (0x14103C750), Route::Process (0x140FFC400), Gain::Process (0x1410311E0),
 // Compressor::Process (0x141018210), SubMix::Process (0x14103FE40).
 

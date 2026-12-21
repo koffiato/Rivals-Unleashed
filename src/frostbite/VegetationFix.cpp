@@ -20,7 +20,7 @@
 namespace ru::frostbite {
 namespace {
 
-// Verified NFS14.exe v1.4.0.0 x64 addresses (WLD-01)
+// Verified NFS14.exe v1.4.0.0 x64 addresses
 constexpr uintptr_t kAddrComputeLodDissolveStart   = 0x14066D7E0ULL;
 constexpr uintptr_t kAddrComputeLodDissolveEnd     = 0x14066D9C4ULL;
 constexpr uintptr_t kGlobalMeshSettingsPtr         = 0x141CE6AB8ULL;
@@ -157,7 +157,7 @@ float __fastcall Hook_ComputeLodDissolveFactor(uintptr_t /*self*/, uintptr_t mes
 
 void OnVegClUpdateLoopCondMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVegCalls);
-    // WLD-01(2): continue deactivation loop while EITHER effect budget (r15d < r9d)
+    // Continue deactivation loop while EITHER effect budget (r15d < r9d)
     // OR sim budget (r12d < simBudget) still has remaining items, bounded by esi < totalTrees.
     const uint32_t esi  = static_cast<uint32_t>(ctx.rsi);
     const uint32_t r15d = static_cast<uint32_t>(ctx.r15);
@@ -219,7 +219,7 @@ void InstallVegetationFixes() {
                 kPrologComputeLodDissolve,
                 sizeof(kPrologComputeLodDissolve),
                 reinterpret_cast<void*>(&Hook_ComputeLodDissolveFactor),
-                "VegetationRenderer::computeLodDissolveFactor (WLD-01)",
+                "VegetationRenderer::computeLodDissolveFactor",
                 true)) {
             tx.Commit();
             dissolveOk = true;
@@ -243,21 +243,21 @@ void InstallVegetationFixes() {
                 kSigVegLoopCond,
                 sizeof(kSigVegLoopCond),
                 &OnVegClUpdateLoopCondMid,
-                "VegetationSystem::clientUpdateJobWorker deactivation loop (WLD-01)") &&
+                "VegetationSystem::clientUpdateJobWorker deactivation loop") &&
             tx.AddMidVerified(
                 g_vegClEffectBudgetHook,
                 kAddrVegClEffectBudgetSite,
                 kSigVegEffectBudget,
                 sizeof(kSigVegEffectBudget),
                 &OnVegClEffectBudgetMid,
-                "VegetationSystem::clientUpdateJobWorker effect budget (WLD-01)") &&
+                "VegetationSystem::clientUpdateJobWorker effect budget") &&
             tx.AddMidVerified(
                 g_vegClSimBudgetHook,
                 kAddrVegClSimBudgetSite,
                 kSigVegSimBudget,
                 sizeof(kSigVegSimBudget),
                 &OnVegClSimBudgetMid,
-                "VegetationSystem::clientUpdateJobWorker sim budget (WLD-01)")) {
+                "VegetationSystem::clientUpdateJobWorker sim budget")) {
             tx.Commit();
             if (ru::mem::PatchBytesVerified(
                     kAddrVegClUpdateEntryJae,
@@ -323,7 +323,7 @@ void InstallVegetationFixes() {
     }
 
     ru::log::Info(
-        "VegetationFix (WLD-01): installed (dissolve=%d, simLeak=%d, breakPart=%d).",
+        "VegetationFix: installed (dissolve=%d, simLeak=%d, breakPart=%d).",
         dissolveOk ? 1 : 0, simLeakOk ? 1 : 0, breakPartOk ? 1 : 0);
 }
 

@@ -1465,7 +1465,7 @@ void ClearTelemetryForSimulationPauseOnce() noexcept {
 DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     auto callOrigUpdate = [&](void* padSelf) noexcept -> DWORD {
-        // UI-01: XInputPad::updateRumble (0x14034D287/0x14034D299) multiplies [rcx+0x34/+0x38]
+        // XInputPad::updateRumble (0x14034D287/0x14034D299) multiplies [rcx+0x34/+0x38]
         // by 65535.0f into uint16_t without clamping; clamp to [0, 1] to prevent uint16 wrap.
         ClampXInputPadMotorFloatsSeh(padSelf);
         return *g_xinputPadUpdateRumbleHook
