@@ -329,7 +329,7 @@ Fixes high-FPS engine, spatial, and node audio, replaces broken Headphone HRTF w
 
 ### 7.3. EAAudioCore Crash & Codec Fixes
 - Adds EAAudioCore decoder and stability guards (`EaAudioCoreFix`) to eliminate audio thread crashes
-  - guards ring-queue NULL dereferences across all 13 compiled block decoders (`EaLayer3`, `P8U0`, `PFN0`, `Xas1`, `P6L0`, `P2B0`, `P2L0`, `P8S0`, `P6B0`, `F3L0`, `MP30`, `Esp0`, `F3B0`)
+  - guards ring-queue NULL dereferences across all 5 registered block decoders (`EaLayer3`/`L32P`, `PFN0`, `Xas1`, `P6B0`, `Esp0`)
   - patches `Esp0Decoder::decodeBlock` from `movsx` to `movzx` so Speex packets >= 128 bytes do not rewind the stream offset
   - guards NULL strategies in `SoundScopeManager::setScopeStrategy` and moves `m_elapsedSec` inside `ScopeCS` in `SoundScopeManager::update`
   - guards NULL `fileName` in `HwStreamSpsReader::ctor` and OOM NULL allocations in `FftConvolutionReverb::growSignalIRBuffer`
@@ -474,12 +474,11 @@ Fixes shipped physics, camera, particle, breakable debris, open-world streaming,
   - converts `RaceVehicleContactListener::decayPostStep` to exponential decay paired with `(1 - r) / 0.1` scaling on persistent `lateralShoveDelta` to stop 4x-19x slow-mo shove explosions
   - scales `WheelNFS::integrateSpinFixed30Hz` by `TimeScale / 30` and scales `hkpKeyFrameUtility::applyHardKeyFrame`'s hardcoded `30.0f` inverse-`dt` so wheels and keyframed vehicle collision shells stay synced in slow-mo
   - fixes vanilla `ClientNOSComponent::consumeNos` applying `dt` twice so NOS stops losing thrust in slow-mo or spiking on frame hitches
-  - scales all 21 hardcoded `1/30f` `SimpleUpdater_*::tick` updaters by `TimeScale` so explosions, homing, targeting, helis, health, triggers, and events step properly in slow-motion
+  - scales all 11 live hardcoded `1/30f` `SimpleUpdater_*::tick` updaters by `TimeScale` so targeting, helis, jumps, DNF handlers, AllDrive, POIs, billboards, and gameplay events step properly in slow-motion
   - clamps Attack Helicopter flight PID `dt * 30` alpha to prevent flight-path divergence on frame hitches
 - Fixes Havok physics engine bugs and multi-threading bottlenecks (`HavokPhysicsFix`) to reduce tunneling, contention, and physics frame time
   - patches 4 `hkMotionUtil` runaway/NaN velocity resets to write zero instead of injecting `(1.0, 0, 0, 0)` drift and spin
   - raises `hkpWorldCinfo::m_sizeOfToiEventQueue` from `250` to `1024` to reduce CCD tunneling during pileups and breakable cascades
-  - guards missing closing `']'` NULL pointer crashes in `hkClassMember::getSubtypeFromName`
   - enables 1-2 multi-threaded worker threads on Client and Server Havok worlds (serializing `RaceVehicleContactListener` and `MassThresholdContactListener` safely) to speed up physics stepping
   - replaces 6 bus-locking `lock xadd` spin polls in `HavokAsyncStepper` and 2 in the AI Worker with read-only TTAS loads to eliminate cross-core cache-line contention
 
@@ -493,7 +492,7 @@ Fixes shipped physics, camera, particle, breakable debris, open-world streaming,
   - lowers `CameraGameplayShake::update`'s `0.001f` skip guard to `1e-6f` and re-clamps substep `dt` per iteration so deep slow-mo never freezes shake and partial frames never overshoot
   - scales `TorusTransposerEntity` by active Cinebot `dt` and replaces its linear spring solver with exponential `1 - (1 - w)^(dt * 30)` to stop 20x slow-mo spin and 2.44x spring lag
   - clamps `ExternalDriving` spring, FOV, and `dt * 7.2`/`dt * 6.0` hitch lerps against inversion and replaces `[-240*dt, +240*dt]` longitudinal spring clamping with fixed `[-8, +8] m`
-  - guards zero-`dt` divisions in `FPSCamera` and `CinebotDamperEntity` against pause NaNs, guards zero-duration divisions in `CameraFovController::update`, and fixes `CameraCloudControllerEntity`'s `33.0f`-second clamp typo to `0.033f` seconds
+  - guards zero-`dt` divisions in `CinebotDamperEntity` against pause NaNs, guards zero-duration divisions in `CameraFovController::update`, and fixes `CameraCloudControllerEntity`'s `33.0f`-second clamp typo to `0.033f` seconds
   - syncs live viewport aspect ratio into `ClientCameraView::m_renderView` and `buildFrustum` to eliminate 4:3 VFX culling at 16:9 and ultrawide resolutions (`CAM-01`)
   - resets `GameViewDesc.m_prevView` on active camera switches to prevent 1-frame motion-blur and temporal reprojection spikes (`CAM-02`)
 - Fixes wheel visual, turbo FX, and loose body-part bugs

@@ -252,11 +252,7 @@ constexpr uintptr_t kAddrExtDriveSubStart              = 0x140113330ULL;
 constexpr uintptr_t kAddrExtDriveSubEnd                = 0x1401134B6ULL;
 constexpr uintptr_t kAddrExtDriveLerp60Site            = 0x1401133D5ULL;
 
-// - CAM-13: Unguarded zero-dt divss in FPSCamera (0x1402C8A88, sanitize post-div at 8B 0x1402C8A8C)
-//   & CinebotDamperEntity (0x1400F88A9, 5B divss).
-constexpr uintptr_t kAddrFpsCamDivStart                = 0x1402C8A38ULL;
-constexpr uintptr_t kAddrFpsCamDivEnd                  = 0x1402C8ABBULL;
-constexpr uintptr_t kAddrFpsCamDivSite                 = 0x1402C8A8CULL;
+// - CAM-13: Unguarded zero-dt divss in CinebotDamperEntity (0x1400F88A9, 5B divss).
 constexpr uintptr_t kAddrCinebotDamperStart            = 0x1400F87EBULL;
 constexpr uintptr_t kAddrCinebotDamperEnd              = 0x1400F8915ULL;
 constexpr uintptr_t kAddrCinebotDamperDivSite          = 0x1400F88A9ULL;
@@ -303,7 +299,6 @@ ru::NoDestruct<SafetyHookMid> g_gameplayShakeEpsHook{};
 ru::NoDestruct<SafetyHookMid> g_gameplayShakeLoopHook{};
 ru::NoDestruct<SafetyHookMid> g_extDriveLerp72Hook{};
 ru::NoDestruct<SafetyHookMid> g_extDriveLerp60Hook{};
-ru::NoDestruct<SafetyHookMid> g_fpsCamDivGuardHook{};
 ru::NoDestruct<SafetyHookMid> g_cinebotDamperDivGuardHook{};
 ru::NoDestruct<SafetyHookMid> g_camFovDivGuardHook{};
 ru::NoDestruct<SafetyHookMid> g_camCloudClampHook{};
@@ -1539,17 +1534,6 @@ void OnExtDriveLerp60Mid(SafetyHookContext& ctx) {
     ctx.xmm7.f32[0] = std::isfinite(a) ? (std::clamp)(a, 0.0f, 1.0f) : 0.0f;
 }
 
-void OnFpsCamDivGuardMid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
-    // CAM-13: runs right after `divss xmm6, [rdx]` at 8B 0x1402C8A8C (`movdqa [rbx+0xe0], xmm0`)
-    // with zero ctx.rip skip; zero xmm6 if div-by-zero produced NaN/Inf or |dt| <= 1e-6f.
-    float dt = 0.0f;
-    if (!std::isfinite(ctx.xmm6.f32[0]) ||
-        !ru::seh::SafeReadF32(ctx.rdx, dt) || !std::isfinite(dt) || std::fabs(dt) <= 1e-6f) {
-        ctx.xmm6.f32[0] = 0.0f;
-    }
-}
-
 void OnCinebotDamperDivGuardMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     // CAM-13: guard CinebotDamperEntity `divss xmm11, xmm8` against zero dt when paused.
@@ -1668,9 +1652,6 @@ void InstallCameraShakeFixes() {
         0xF3, 0x0F, 0x5C, 0xF7,                         // subss xmm6, xmm7
         0xF3, 0x0F, 0x59, 0x3D, 0xB7, 0xA8, 0x2B, 0x01, // mulss xmm7, [0x1413CDC98]
     };
-    static constexpr uint8_t kSigFpsCamDiv[8] = {
-        0x66, 0x0F, 0x7F, 0x83, 0xE0, 0x00, 0x00, 0x00, // movdqa [rbx + 0xe0], xmm0
-    };
     static constexpr uint8_t kSigCinebotDamperDiv[5] = {
         0xF3, 0x45, 0x0F, 0x5E, 0xD8,                   // divss xmm11, xmm8
     };
@@ -1772,9 +1753,6 @@ void InstallCameraShakeFixes() {
     const bool lerp60Ok = installOne(
         g_extDriveLerp60Hook, kAddrExtDriveLerp60Site, kAddrExtDriveSubStart, kAddrExtDriveSubEnd,
         kSigExtDriveLerp60, sizeof(kSigExtDriveLerp60), &OnExtDriveLerp60Mid, "ExternalDriving lerp6.0 clamp (CAM-11)");
-    const bool fpsDivOk = installOne(
-        g_fpsCamDivGuardHook, kAddrFpsCamDivSite, kAddrFpsCamDivStart, kAddrFpsCamDivEnd,
-        kSigFpsCamDiv, sizeof(kSigFpsCamDiv), &OnFpsCamDivGuardMid, "FPSCamera zero-dt guard (CAM-13)");
     const bool damperDivOk = installOne(
         g_cinebotDamperDivGuardHook, kAddrCinebotDamperDivSite, kAddrCinebotDamperStart, kAddrCinebotDamperEnd,
         kSigCinebotDamperDiv, sizeof(kSigCinebotDamperDiv), &OnCinebotDamperDivGuardMid, "CinebotDamper zero-dt guard (CAM-13)");
@@ -1792,13 +1770,13 @@ void InstallCameraShakeFixes() {
         kSigTorusSpring2, sizeof(kSigTorusSpring2), &OnTorusSpringAlphaMid<kAddrTorusSpringResume2>, "TorusTransposer spring 2 (CAM-16)");
 
     ru::log::Info(
-        "CameraInterpolation: shipped Cinebot/shake fixes installed (bounce=%d, impact=%d, highSpeed=%d, wobbleZ=%d, gameplaySign=%d, torusDt=%d, extSpring=%d, extLerp=%d, extFov=%d, collDt=%d, cam02=%d/%d/%d, cam03=%d/%d/%d, cam11=%d/%d, cam13=%d/%d, cam14=%d, cam16=%d/%d).",
+        "CameraInterpolation: shipped Cinebot/shake fixes installed (bounce=%d, impact=%d, highSpeed=%d, wobbleZ=%d, gameplaySign=%d, torusDt=%d, extSpring=%d, extLerp=%d, extFov=%d, collDt=%d, cam02=%d/%d/%d, cam03=%d/%d/%d, cam11=%d/%d, cam13=%d, cam14=%d, cam16=%d/%d).",
         bounceOk ? 1 : 0, impactOk ? 1 : 0, hsOk ? 1 : 0, wobbleOk ? 1 : 0, gameplayOk ? 1 : 0, torusOk ? 1 : 0,
         extSpringOk ? 1 : 0, extLerpOk ? 1 : 0, extFovOk ? 1 : 0,
         collDtOk ? 1 : 0, brakeOk ? 1 : 0, gradOk ? 1 : 0, bounceTgtOk ? 1 : 0,
         gsEpsOk ? 1 : 0, gsLoopOk ? 1 : 0, fovDivOk ? 1 : 0,
         lerp72Ok ? 1 : 0, lerp60Ok ? 1 : 0,
-        fpsDivOk ? 1 : 0, damperDivOk ? 1 : 0, camCloudOk ? 1 : 0,
+        damperDivOk ? 1 : 0, camCloudOk ? 1 : 0,
         torusSp1Ok ? 1 : 0, torusSp2Ok ? 1 : 0);
 }
 
@@ -2017,7 +1995,6 @@ void ShutdownCameraInterpolation() {
         &g_gameplayShakeLoopHook,
         &g_extDriveLerp72Hook,
         &g_extDriveLerp60Hook,
-        &g_fpsCamDivGuardHook,
         &g_cinebotDamperDivGuardHook,
         &g_camFovDivGuardHook,
         &g_camCloudClampHook,

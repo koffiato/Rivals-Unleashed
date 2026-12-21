@@ -96,27 +96,7 @@ constexpr HavokCodePatch kToiQueueSizePatch = {
 };
 
 // ============================================================================
-// 3. hkClassMember::getSubtypeFromName Missing NULL Check on strchr(']')
-//    (.pdata chunk 0x140D3EE13..0x140D3EE99, site 0x140D3EE35)
-//    After finding '[' in rdi, 0x140D3EE30 calls strchr(name, ']') and
-//    immediately computes (eax - edi - 1) without checking rax != NULL or
-//    rax > rdi, passing a wrapped negative length to hkStringBuf::set.
-// ============================================================================
-
-constexpr uintptr_t kAddrGetSubtypeBodyBegin = 0x140D3EE13ULL;
-constexpr uintptr_t kAddrGetSubtypeBodyEnd   = 0x140D3EE99ULL;
-constexpr uintptr_t kAddrGetSubtypeSite      = 0x140D3EE35ULL;
-constexpr uintptr_t kAddrGetSubtypeBailRet   = 0x140D3EE99ULL;
-
-constexpr uint8_t kSigGetSubtypeSite[15] = {
-    0x48, 0x8D, 0x57, 0x01,             // lea rdx, [rdi + 1]
-    0x48, 0x8D, 0x4C, 0x24, 0x20,       // lea rcx, [rsp + 0x20]
-    0x2B, 0xC7,                         // sub eax, edi
-    0x44, 0x8D, 0x40, 0xFF,             // lea r8d, [rax - 1]
-};
-
-// ============================================================================
-// 4. HavokAsyncStepper Bus-Locking `lock xadd ..., eax` (eax==0) Spin Polls (CPU-10)
+// 3. HavokAsyncStepper Bus-Locking `lock xadd ..., eax` (eax==0) Spin Polls (CPU-10)
 //    Replaces 6 read-modify-write MESI storms with read-only atomic TTAS loads
 //    (`mov eax, [reg+off]; nop2`) preserving x86-64 TSO acquire semantics.
 // ============================================================================
@@ -171,7 +151,7 @@ constexpr HavokVarPatch kHavokSpinTtasPatches[6] = {
 };
 
 // ============================================================================
-// 5. Multi-Threaded Client & Server Havok Worlds (CPU-05) + Contact-Listener Guards
+// 4. Multi-Threaded Client & Server Havok Worlds (CPU-05) + Contact-Listener Guards
 //    HavokPhysicsWorld::ctor (.pdata 0x14051F580..0x14051F9A3) creates Client, Server,
 //    and Effect worlds with SIMULATION_TYPE_MULTITHREADED (0x14055C5BD), but retail
 //    PhysicsSettings leaves ClientWorldWorkerThreadCount (+0x30) and ServerWorldWorkerThreadCount
@@ -212,26 +192,16 @@ constexpr uint8_t kSigVehicleContactCb[16] = {
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
-ru::NoDestruct<SafetyHookMid>    g_getSubtypeHook{};
 ru::NoDestruct<SafetyHookMid>    g_clientWorkersHook{};
 ru::NoDestruct<SafetyHookMid>    g_serverWorkersHook{};
 ru::NoDestruct<SafetyHookInline> g_massContactCbHook{};
 ru::NoDestruct<SafetyHookInline> g_vehicleContactCbHook{};
-std::atomic<uint32_t>            g_activeHavokCalls{0u};
 ru::hooks::StripedCallCounter    g_activeContactCalls{};
 CRITICAL_SECTION                 g_contactListenerCs{};
 std::atomic<bool>                g_contactCsInit{false};
 std::atomic<bool>                g_velZeroApplied[4]{};
 std::atomic<bool>                g_toiSizeApplied{false};
 std::atomic<bool>                g_spinTtasApplied[6]{};
-
-void OnGetSubtypeCloseBracketMid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHavokCalls);
-    if (ctx.rax == 0ULL || ctx.rax <= ctx.rdi) {
-        ctx.rax = 0ULL; // SUBTYPE_NONE
-        ctx.rip = kAddrGetSubtypeBailRet;
-    }
-}
 
 uint32_t ComputeTargetHavokWorkers() noexcept {
     const uint32_t jobWorkers = GetConfiguredJobWorkerCount();
@@ -368,26 +338,6 @@ void InstallHavokPhysicsFixes() {
         log::Info("HavokPhysicsFix: patched %u/6 HavokAsyncStepper lock-xadd spin polls to TTAS loads.", ttasCount);
     }
 
-    if (hooks::VerifyFunctionPdataContaining(
-            kAddrGetSubtypeSite,
-            kAddrGetSubtypeBodyBegin,
-            kAddrGetSubtypeBodyEnd,
-            "hkClassMember::getSubtypeFromName",
-            true)) {
-        ru::hooks::HookTransaction tx;
-        tx.SetDrainCounter(&g_activeHavokCalls, 200);
-        if (tx.AddMidVerified(
-                g_getSubtypeHook,
-                kAddrGetSubtypeSite,
-                kSigGetSubtypeSite,
-                sizeof(kSigGetSubtypeSite),
-                &OnGetSubtypeCloseBracketMid,
-                "hkClassMember::getSubtypeFromName")) {
-            tx.Commit();
-            log::Info("HavokPhysicsFix: installed hkClassMember::getSubtypeFromName NULL closing-bracket guard.");
-        }
-    }
-
     // Enable multi-threaded Client/Server Havok worlds ONLY if both contact-listener
     // serialization guards verify and install atomically.
     const uint32_t targetWorkers = ComputeTargetHavokWorkers();
@@ -458,16 +408,7 @@ void ShutdownHavokPhysicsFixes() {
     if (*g_massContactCbHook) {
         (void)g_massContactCbHook->disable();
     }
-    if (*g_getSubtypeHook) {
-        (void)g_getSubtypeHook->disable();
-    }
-    const bool drainedMain = hooks::DrainActiveCalls(g_activeHavokCalls, 250);
     const bool drainedContacts = hooks::DrainActiveCalls(g_activeContactCalls, 250);
-    if (drainedMain) {
-        if (*g_getSubtypeHook) {
-            g_getSubtypeHook->reset();
-        }
-    }
     if (drainedContacts) {
         if (*g_serverWorkersHook) {
             g_serverWorkersHook->reset();
@@ -484,8 +425,7 @@ void ShutdownHavokPhysicsFixes() {
         if (g_contactCsInit.exchange(false, std::memory_order_acq_rel)) {
             DeleteCriticalSection(&g_contactListenerCs);
         }
-    }
-    if (!drainedMain || !drainedContacts) {
+    } else {
         log::Warn("HavokPhysicsFix: shutdown drain timed out; retaining disabled trampolines.");
     }
 
