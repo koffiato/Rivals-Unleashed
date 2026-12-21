@@ -322,7 +322,7 @@ void OnHbaoTemporalMaxFramesMid(SafetyHookContext& ctx) {
 
 } // namespace
 
-void InstallVisualTerrainHooks() {
+void InstallTerrainVtFix() {
     if (!mem::IsMainExecutableRivalsX64()) {
         return;
     }

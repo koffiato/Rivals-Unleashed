@@ -780,7 +780,7 @@ uint32_t __fastcall Hooked_DetectCpuSimdFlags() {
     return cached;
 }
 
-void InstallEnlightenHooks() {
+void InstallEnlightenFix() {
     if (!mem::IsMainExecutableRivalsX64()) {
         return;
     }

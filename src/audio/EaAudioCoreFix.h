@@ -3,6 +3,6 @@
 
 namespace ru::audio {
 
-void InstallEaAudioCoreFixes();
+void InstallEaAudioCoreFix();
 
 } // namespace ru::audio

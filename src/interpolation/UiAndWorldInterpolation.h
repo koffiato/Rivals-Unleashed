@@ -7,6 +7,6 @@ namespace ru::interp {
 // interpolation, vehicle UI display transform patching, frame-rate-independent map
 // cursor friction, rigid/static mesh procedural animation scaling, and breakables/debris
 // launch-speed, activation-budget, and same-frame VFI render-order fixes.
-void ApplyUIAndWorldInterpolation();
+void InstallUiAndWorldInterpolation();
 
 } // namespace ru::interp

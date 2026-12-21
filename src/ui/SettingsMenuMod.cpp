@@ -717,7 +717,7 @@ struct FpsChoice {
 };
 
 struct AaChoice {
-    AntiAliasingMode mode = AntiAliasingMode::SMAA;
+    AntiAliasingMode mode = AntiAliasingMode::Smaa;
     const char* stringId = "ID_RU_AA_SMAA";
 };
 
@@ -729,7 +729,7 @@ struct StagedDisplayState {
     bool antiLag2 = true;
     ReflexMode nvidiaReflex = ReflexMode::On;
     int resolutionScale = 100;
-    AntiAliasingMode antiAliasing = AntiAliasingMode::SMAA;
+    AntiAliasingMode antiAliasing = AntiAliasingMode::Smaa;
     int aaIndex = 2;
     AmbientOcclusionMode ambientOcclusion = AmbientOcclusionMode::Default;
     LightingQualityMode lightingQuality = LightingQualityMode::Default;
@@ -868,8 +868,8 @@ void RebuildDisplayChoiceTablesLocked(int currentMaxFps, AntiAliasingMode curren
     } else if (currentAa == AntiAliasingMode::FxaaMedium) {
         g_aaChoices[g_aaChoiceCount++] = {AntiAliasingMode::FxaaMedium, "ID_RU_AA_FXAA_MED"};
     }
-    g_aaChoices[g_aaChoiceCount++] = {AntiAliasingMode::FXAA, "ID_RU_AA_FXAA"};
-    g_aaChoices[g_aaChoiceCount++] = {AntiAliasingMode::SMAA, "ID_RU_AA_SMAA"};
+    g_aaChoices[g_aaChoiceCount++] = {AntiAliasingMode::Fxaa, "ID_RU_AA_FXAA"};
+    g_aaChoices[g_aaChoiceCount++] = {AntiAliasingMode::Smaa, "ID_RU_AA_SMAA"};
     g_aaChoices[g_aaChoiceCount++] = {AntiAliasingMode::SmaaT2x, "ID_RU_AA_SMAA_T2X"};
 
     int resolvedAaIdx = static_cast<int>(g_aaChoiceCount - 1);
@@ -1349,7 +1349,7 @@ void RefreshTrackedSelectorWidgetSeh(CustomSelectorKind kind) noexcept {
 // Returns 0 = Low, 1 = Medium, 2 = High, 3 = Ultra, 4 = Unleashed, 5 = Custom.
 // Matches Frostbite DefaultValues.lua general quality tiers + Rivals Unleashed defaults & Unleashed preset.
 int DetectCurrentGraphicsPreset() noexcept {
-    AntiAliasingMode curAa = AntiAliasingMode::SMAA;
+    AntiAliasingMode curAa = AntiAliasingMode::Smaa;
     TonemapperMode curTonemap = TonemapperMode::Default;
     AcquireSRWLockShared(&g_uiLock);
     curAa = g_stagedDisplay.antiAliasing;
@@ -1385,18 +1385,18 @@ int DetectCurrentGraphicsPreset() noexcept {
         }
         break;
     case 1: // Medium
-        if ((curAa == AntiAliasingMode::FXAA || curAa == AntiAliasingMode::FxaaMedium) &&
+        if ((curAa == AntiAliasingMode::Fxaa || curAa == AntiAliasingMode::FxaaMedium) &&
             ao == 1 && !headlight && !mblur) {
             return 1;
         }
         break;
     case 2: // High
-        if (curAa == AntiAliasingMode::FXAA && ao == 2 && headlight && mblur) {
+        if (curAa == AntiAliasingMode::Fxaa && ao == 2 && headlight && mblur) {
             return 2;
         }
         break;
     case 3: // Ultra
-        if (curAa == AntiAliasingMode::SMAA && ao == 2 && headlight && mblur) {
+        if (curAa == AntiAliasingMode::Smaa && ao == 2 && headlight && mblur) {
             return 3;
         }
         break;
@@ -1412,8 +1412,8 @@ void ApplyGraphicsPreset(int presetIdx) noexcept {
     const AntiAliasingMode targetAa =
         isUnleashed            ? AntiAliasingMode::SmaaT2x
       : (clampedPreset == 0)   ? AntiAliasingMode::None
-      : (clampedPreset == 3)   ? AntiAliasingMode::SMAA
-                               : AntiAliasingMode::FXAA;
+      : (clampedPreset == 3)   ? AntiAliasingMode::Smaa
+                               : AntiAliasingMode::Fxaa;
     const int32_t targetQuality = isUnleashed ? 3 : static_cast<int32_t>(clampedPreset);
     const int32_t targetShadow  = isUnleashed ? 4 : static_cast<int32_t>(clampedPreset);
     const int32_t targetRefl    = isUnleashed ? 4 : static_cast<int32_t>(clampedPreset);

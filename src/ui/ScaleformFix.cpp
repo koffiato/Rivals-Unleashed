@@ -876,7 +876,7 @@ void __fastcall Hooked_ScaleformSetTextureConfig(void* self, const ScaleformFont
 
 } // namespace
 
-void InstallScaleformFixes() {
+void InstallScaleformFix() {
     if (!mem::IsMainExecutableRivalsX64()) {
         return;
     }

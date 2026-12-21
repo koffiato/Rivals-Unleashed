@@ -389,7 +389,7 @@ void OnTsmUploadsPostUpdateMid(SafetyHookContext& ctx) noexcept {
 
 } // namespace
 
-void InstallStreamingPoolFixes() {
+void InstallStreamingPoolFix() {
     if (!mem::IsMainExecutableRivalsX64()) {
         return;
     }

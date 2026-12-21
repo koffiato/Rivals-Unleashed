@@ -1672,7 +1672,7 @@ fb::IRaceVehicle* TryGetVehiclePhysics(const void* clientRaceVehicleComponent) {
     return comp->m_vehiclePhysics;
 }
 
-void ApplyVehicleInterpolation() {
+void InstallVehicleInterpolation() {
     LARGE_INTEGER freq{};
     if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
         // Deduplicate per-vehicle UpdateFrameDelta calls within ~0.25 ms (supports up to 4000 FPS).

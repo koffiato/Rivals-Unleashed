@@ -1895,7 +1895,7 @@ void ApplyContactTrailSkidMarkInterpolation() {
 
 } // namespace
 
-void ApplyWheelAndFxInterpolation() {
+void InstallWheelAndFxInterpolation() {
     ApplyEmitterRibbonPatches();
     ApplyHighFpsParticleFixes();
 

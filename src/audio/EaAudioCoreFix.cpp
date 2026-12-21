@@ -347,7 +347,7 @@ void OnFftGrowAllocMid(SafetyHookContext& ctx) {
 
 } // namespace
 
-void InstallEaAudioCoreFixes() {
+void InstallEaAudioCoreFix() {
     if (!mem::IsMainExecutableRivalsX64()) {
         return;
     }

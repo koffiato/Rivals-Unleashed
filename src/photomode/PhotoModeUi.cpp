@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include "photomode/PhotoModeUI.h"
+#include "photomode/PhotoModeUi.h"
 #include "photomode/PhotoModeUiInternal.h"
 
 #include "core/HookTransaction.h"
@@ -2320,7 +2320,7 @@ using namespace detail;
 // Public API
 // ============================================================================
 
-void InstallPhotoModeUI() {
+void InstallPhotoModeUi() {
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;
     }

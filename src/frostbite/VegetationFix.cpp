@@ -198,7 +198,7 @@ void OnVegClSimBudgetMid(SafetyHookContext& ctx) {
 
 } // namespace
 
-void InstallVegetationFixes() {
+void InstallVegetationFix() {
     if (g_vegInstalled.exchange(true, std::memory_order_acq_rel)) {
         return;
     }

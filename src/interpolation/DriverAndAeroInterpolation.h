@@ -5,7 +5,7 @@
 
 namespace ru::interp {
 
-void ApplyDriverAndAeroInterpolation();
+void InstallDriverAndAeroInterpolation();
 
 // Synchronizes ClientAnimationComponent's 8 active-aero channels in DriverAndAero's SideTable
 // prev history immediately so hkAnimOnFrameInterpolationUpdate never reverts Photo Mode wing

@@ -290,7 +290,7 @@ bool ApplyVerifiedVarPatch(const HavokVarPatch& patch) {
 
 } // namespace
 
-void InstallHavokPhysicsFixes() {
+void InstallHavokPhysicsFix() {
     if (!mem::IsMainExecutableRivalsX64()) {
         return;
     }

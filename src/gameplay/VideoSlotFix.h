@@ -5,6 +5,6 @@ namespace ru::gameplay {
 
 // Installs VideoSlot lifetime/aspect fixes, shutdown teardown guards,
 // and the high-FPS MoviePlayer2 frame-selection cadence fix.
-void InstallVideoSlotFixes();
+void InstallVideoSlotFix();
 
 } // namespace ru::gameplay

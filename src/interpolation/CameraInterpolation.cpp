@@ -1771,7 +1771,7 @@ void InstallCameraShakeFixes() {
 
 } // namespace
 
-void ApplyCameraInterpolation() {
+void InstallCameraInterpolation() {
     if (g_cameraHooksInstalled.exchange(true, std::memory_order_acq_rel)) {
         return;
     }

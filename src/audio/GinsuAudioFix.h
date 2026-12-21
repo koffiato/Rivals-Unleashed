@@ -3,6 +3,6 @@
 
 namespace ru::audio {
 
-void ApplyGinsuAudioFixes();
+void InstallGinsuAudioFix();
 
 } // namespace ru::audio

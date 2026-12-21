@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include "interpolation/DriverAndAero.h"
+#include "interpolation/DriverAndAeroInterpolation.h"
 
 #include <algorithm>
 #include <atomic>
@@ -649,7 +649,7 @@ void ApplyLoosePartWindFlutterFix() {
 
 } // namespace
 
-void ApplyDriverAndAeroInterpolation() {
+void InstallDriverAndAeroInterpolation() {
     ApplyAnimatedDriverPatches();
     ApplyActiveAeroPatches();
     ApplyLoosePartWindFlutterFix();

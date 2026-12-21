@@ -3,6 +3,6 @@
 
 namespace ru::interp {
 
-void ApplyWheelAndFxInterpolation();
+void InstallWheelAndFxInterpolation();
 
 } // namespace ru::interp

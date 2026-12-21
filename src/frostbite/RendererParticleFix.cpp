@@ -1116,7 +1116,7 @@ void InstallVfxPacingFixes() {
 
 } // namespace
 
-void InstallRendererParticleFixes() {
+void InstallRendererParticleFix() {
     if (!mem::IsMainExecutableRivalsX64()) {
         return;
     }

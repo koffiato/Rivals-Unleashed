@@ -23,7 +23,7 @@ using PhotoModeCameraCallback = bool (*)(
 
 // Installs per-instance CinebotCamera interpolation hooks (eliminating shared static globals
 // and camera-cut origin-lerp artifacts) and the Photo Mode camera/near-plane override hooks.
-void ApplyCameraInterpolation();
+void InstallCameraInterpolation();
 
 // Restores CinebotCamera vtable patches, disables/drains inline hooks, and releases state.
 

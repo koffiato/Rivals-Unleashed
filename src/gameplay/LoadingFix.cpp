@@ -714,7 +714,7 @@ bool __fastcall Hooked_UiLoadingHide(void* self, bool immediate) {
 
 } // namespace
 
-void InstallLoadingFixes(bool fastLoading) {
+void InstallLoadingFix(bool fastLoading) {
     g_fastLoadingEnabled.store(fastLoading, std::memory_order_release);
 
     if (!fastLoading) {

@@ -81,7 +81,7 @@ struct PhotoModeUiViewModel {
 
 // Installs the native Frostbite 3 Photo Mode UI blueprint injector (RacerHUD & CopHUD)
 // and selective 2D HUD / 3D AR / Waypoint suppression hooks.
-void InstallPhotoModeUI();
+void InstallPhotoModeUi();
 
 // Cleanly disables hooks, drains active calls, and clears live entity references on DLL teardown.
 

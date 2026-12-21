@@ -3,6 +3,6 @@
 
 namespace ru::frostbite {
 
-void InstallRendererParticleFixes();
+void InstallRendererParticleFix();
 
 } // namespace ru::frostbite

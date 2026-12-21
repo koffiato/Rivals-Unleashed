@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
-#include "photomode/PhotoModeUI.h"
+#include "photomode/PhotoModeUi.h"
 
 #include "core/SehMemory.h"
 #include "frostbite/EbxBuilder.h"

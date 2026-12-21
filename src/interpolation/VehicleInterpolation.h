@@ -16,7 +16,7 @@ struct ActiveVehicleSnapshot {
     bool        isReplicated = false;
 };
 
-void ApplyVehicleInterpolation();
+void InstallVehicleInterpolation();
 
 // Returns true once ClientRaceVehicleComponent size expansion (0x13D0 -> 0x1530) and hooks succeeded.
 bool IsVehicleInterpolationActive();

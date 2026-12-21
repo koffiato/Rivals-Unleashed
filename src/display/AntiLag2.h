@@ -10,7 +10,7 @@ struct Config;
 namespace ru::display {
 
 // Installs the Client::update pre-input hook used to pace frames via AMD Anti-Lag 2 or NVIDIA Reflex DX11.
-void InstallAntiLag2Hooks();
+void InstallAntiLag2();
 
 // Returns true once the Client::update pre-input latency hook has been armed.
 bool IsLowLatencyHookArmed() noexcept;

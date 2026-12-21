@@ -8,15 +8,15 @@ namespace ru::gameplay {
 //   while preserving the title screen background loop and gameplay cutscenes.
 // - skippableWithAnyKey: allows skipping active boot/intro movies with rising-edge
 //   keyboard, mouse, or controller input.
-void InstallIntroSkipFixes(bool skipIntro, bool skippableWithAnyKey);
+void InstallIntroSkipFix(bool skipIntro, bool skippableWithAnyKey);
 
 // Dynamically updates the automatic startup intro skip flag at runtime.
 void SetSkipIntroEnabled(bool enabled);
 
 // Callback invoked right after UISystem::update / RaceUISystem::update runs on realDeltaTime.
 // Used by SinglePlayerPauseFix to selectively pump UI/Menu schematic entities while paused.
-using PostUISystemUpdateCallback = void (*)(float realDeltaTime);
-void SetPostUISystemUpdateCallback(PostUISystemUpdateCallback callback) noexcept;
+using PostUiSystemUpdateCallback = void (*)(float realDeltaTime);
+void SetPostUISystemUpdateCallback(PostUiSystemUpdateCallback callback) noexcept;
 bool AreUISystemUpdateHooksInstalled() noexcept;
 
 } // namespace ru::gameplay

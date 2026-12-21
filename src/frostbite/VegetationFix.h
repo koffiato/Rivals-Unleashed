@@ -5,7 +5,7 @@ namespace ru::frostbite {
 
 // Installs VegetationRenderer / VegetationSystem / VegetationTreeInstance bug fixes
 // for NFS14.exe v1.4.0.0 x64.
-void InstallVegetationFixes();
+void InstallVegetationFix();
 
 // Restores patches and disarms vegetation hooks on DLL detach.
 

@@ -16,7 +16,7 @@
 #include "photomode/PhotoModeCapture.h"
 #include "photomode/PhotoModeEffects.h"
 #include "photomode/PhotoModeLutLoader.h"
-#include "photomode/PhotoModeUI.h"
+#include "photomode/PhotoModeUi.h"
 #include "photomode/PhotoModeWorld.h"
 
 #include <windows.h>

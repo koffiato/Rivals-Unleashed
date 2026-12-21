@@ -247,7 +247,7 @@ constexpr uintptr_t kGlobalBorderInputNodePtr     = 0x141D037E0ULL; // read @ 0x
 std::atomic<bool> g_hooksInstalled{false};
 std::atomic<bool> g_skipIntroEnabled{false};
 std::atomic<bool> g_skippableAnyKeyEnabled{false};
-std::atomic<PostUISystemUpdateCallback> g_postUiUpdateCallback{nullptr};
+std::atomic<PostUiSystemUpdateCallback> g_postUiUpdateCallback{nullptr};
 
 // ============================================================================
 // Tracked FrontEnd Splash Flow State (Protected by SRWLOCK, never held across calls)
@@ -1360,7 +1360,7 @@ void __fastcall Hooked_UISystemUpdate(void* uiSystem, float deltaTime) {
         orig(uiSystem, deltaTime);
     }
     StopRequestedLogoLoopIfPlaying(reinterpret_cast<uintptr_t>(uiSystem));
-    if (PostUISystemUpdateCallback cb = g_postUiUpdateCallback.load(std::memory_order_acquire)) {
+    if (PostUiSystemUpdateCallback cb = g_postUiUpdateCallback.load(std::memory_order_acquire)) {
         cb(deltaTime);
     }
 }
@@ -1375,14 +1375,14 @@ void __fastcall Hooked_RaceUISystemUpdate(void* uiSystem, float deltaTime) {
         orig(uiSystem, deltaTime);
     }
     StopRequestedLogoLoopIfPlaying(reinterpret_cast<uintptr_t>(uiSystem));
-    if (PostUISystemUpdateCallback cb = g_postUiUpdateCallback.load(std::memory_order_acquire)) {
+    if (PostUiSystemUpdateCallback cb = g_postUiUpdateCallback.load(std::memory_order_acquire)) {
         cb(deltaTime);
     }
 }
 
 } // namespace
 
-void InstallIntroSkipFixes(bool skipIntro, bool skippableWithAnyKey) {
+void InstallIntroSkipFix(bool skipIntro, bool skippableWithAnyKey) {
     g_skipIntroEnabled.store(skipIntro, std::memory_order_release);
     g_skippableAnyKeyEnabled.store(skippableWithAnyKey, std::memory_order_release);
 
@@ -1544,14 +1544,14 @@ void InstallIntroSkipFixes(bool skipIntro, bool skippableWithAnyKey) {
 void SetSkipIntroEnabled(bool enabled) {
     const bool prev = g_skipIntroEnabled.exchange(enabled, std::memory_order_acq_rel);
     if (enabled && !g_hooksInstalled.load(std::memory_order_acquire) && mem::IsExecutableUnpacked()) {
-        InstallIntroSkipFixes(enabled, g_skippableAnyKeyEnabled.load(std::memory_order_acquire));
+        InstallIntroSkipFix(enabled, g_skippableAnyKeyEnabled.load(std::memory_order_acquire));
     }
     if (prev != enabled) {
         log::Info("IntroSkipFix: SkipIntro set to %d at runtime.", enabled ? 1 : 0);
     }
 }
 
-void SetPostUISystemUpdateCallback(PostUISystemUpdateCallback callback) noexcept {
+void SetPostUISystemUpdateCallback(PostUiSystemUpdateCallback callback) noexcept {
     g_postUiUpdateCallback.store(callback, std::memory_order_release);
 }
 

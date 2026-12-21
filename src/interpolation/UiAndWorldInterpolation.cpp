@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-#include "interpolation/UIAndWorldInterpolation.h"
+#include "interpolation/UiAndWorldInterpolation.h"
 
 #include "core/RuntimeState.h"
 #include "core/HookTransaction.h"
@@ -1363,7 +1363,7 @@ bool AddVerifiedVtablePatch(
 
 } // namespace
 
-void ApplyUIAndWorldInterpolation() {
+void InstallUiAndWorldInterpolation() {
     // Procedural world mesh animations (wind/foliage/props) belong to world rendering.
     // RigidMeshProxy::cullCallback (0x1406AEBC0 / chunk 0x1406AEC38..0x1406AFF07),
     // CompositeMeshProxy::cullCallback (0x14068AAA0 / chunk 0x14068AACA..0x14068BDD9), and

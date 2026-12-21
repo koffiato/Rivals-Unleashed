@@ -11,7 +11,7 @@ namespace ru::frostbite {
 
 // Installs direct in-memory fb::SettingsManager container synchronization and
 // LuaOptionSetManager / SettingsManager / Console flush hooks.
-void InstallSettingsManagerSync();
+void InstallEngineSettings();
 
 // Fast QPC-throttled settings re-verification safe to invoke once per Present frame.
 void RefreshEngineSettings(void* hwnd = nullptr);

@@ -1719,7 +1719,7 @@ bool VerifyPdataBounds(
 
 } // namespace
 
-void InstallImpulseTriggerSupport(bool enableImpulseTriggers) {
+void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
     g_enabled.store(enableImpulseTriggers, std::memory_order_release);
 
     bool expectedInstalled = false;
@@ -1875,7 +1875,7 @@ void SetImpulseTriggersEnabled(bool enabled) {
 
     if (enabled) {
         if (!g_installed.load(std::memory_order_acquire) && ru::mem::IsExecutableUnpacked()) {
-            InstallImpulseTriggerSupport(true);
+            InstallImpulseTriggerFix(true);
             return;
         }
         if (EnsureWinRtGamepadStaticsInitialized()) {

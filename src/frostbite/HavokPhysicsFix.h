@@ -3,6 +3,6 @@
 
 namespace ru::frostbite {
 
-void InstallHavokPhysicsFixes();
+void InstallHavokPhysicsFix();
 
 } // namespace ru::frostbite

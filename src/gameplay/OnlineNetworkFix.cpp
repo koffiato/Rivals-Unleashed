@@ -1277,7 +1277,7 @@ void __fastcall Hooked_ClientPresenceEntityEvent(void* self, const EntityEventVi
 
 } // namespace
 
-void InstallOnlineNetworkFixes() {
+void InstallOnlineNetworkFix() {
     if (!mem::IsMainExecutableRivalsX64()) {
         return;
     }

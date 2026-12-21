@@ -373,7 +373,7 @@ void __fastcall Hooked_MovieSubsystemDtor(void* self) {
 
 } // namespace
 
-void InstallVideoSlotFixes() {
+void InstallVideoSlotFix() {
     // 6. Install VideoSlot moviePlayer lifetime serializer (fixes high-FPS UAF crash in VideoSlot::update)
     if (!g_videoSlotMovieCsInit.load(std::memory_order_acquire)) {
         if (InitializeCriticalSectionEx(&g_videoSlotMovieCs, 4000u, 0u)) {

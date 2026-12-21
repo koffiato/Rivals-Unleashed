@@ -13,7 +13,7 @@ else()
 endif()
 
 configure_file(
-    ${CMAKE_CURRENT_SOURCE_DIR}/src/loader/Version.h.in
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/core/Version.h.in
     ${CMAKE_CURRENT_BINARY_DIR}/generated/core/Version.h
     @ONLY
 )
@@ -107,9 +107,9 @@ add_library(ru_common STATIC
     src/interpolation/VehicleInterpolation.cpp
     src/interpolation/HelicopterInterpolation.cpp
     src/interpolation/WheelAndFxInterpolation.cpp
-    src/interpolation/DriverAndAero.cpp
+    src/interpolation/DriverAndAeroInterpolation.cpp
     src/interpolation/CameraInterpolation.cpp
-    src/interpolation/UIAndWorldInterpolation.cpp
+    src/interpolation/UiAndWorldInterpolation.cpp
     src/interpolation/WeaponInterpolation.cpp
     src/display/AntiLag2.cpp
     src/display/NvidiaReflex.cpp
@@ -137,7 +137,7 @@ add_library(ru_common STATIC
     src/photomode/PhotoModeCapture.cpp
     src/photomode/PhotoModeEffects.cpp
     src/photomode/PhotoModeLutLoader.cpp
-    src/photomode/PhotoModeUI.cpp
+    src/photomode/PhotoModeUi.cpp
     src/photomode/PhotoModeUiBuilder.cpp
     src/photomode/PhotoModeWorld.cpp
     src/ui/ScaleformFix.cpp

@@ -1496,7 +1496,7 @@ bool VerifyBinaryTargets() {
 
 } // namespace
 
-void ApplyHelicopterInterpolation() {
+void InstallHelicopterInterpolation() {
     if (!ru::mem::IsMainExecutableRivalsX64()) {
         return;
     }

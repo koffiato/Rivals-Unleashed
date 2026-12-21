@@ -3,6 +3,6 @@
 
 namespace ru::ui {
 
-void InstallScaleformFixes();
+void InstallScaleformFix();
 
 } // namespace ru::ui

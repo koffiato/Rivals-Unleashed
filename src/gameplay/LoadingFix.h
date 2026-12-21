@@ -21,7 +21,7 @@ namespace ru::gameplay {
 //   (9 + 9 = 18 wasted frames at vanilla 30 FPS, plus the delayed 300 ms mid-gameplay %s_UiLoadingSp
 //   unmount hitch) while keeping all readiness gates (StreamingGateMgr, TextureStreamingManager,
 //   VisualTerrain, FadeManager) 100% intact.
-void InstallLoadingFixes(bool fastLoading);
+void InstallLoadingFix(bool fastLoading);
 
 // Returns true during loading screens, StreamingGate waits, UI SubLevel mounts, and
 // boot/FrontEnd/Hideout transitions (when full texture-upload burst throughput should stay uncapped).

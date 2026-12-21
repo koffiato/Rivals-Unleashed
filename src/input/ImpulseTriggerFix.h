@@ -8,7 +8,7 @@ namespace ru::input {
 // PS5RumbleConfigAsset trigger rules from Need for Speed Unbound (20% trigger-pull gate,
 // 4-wheel ground-gated longitudinal tire slip, and ERM-matched gearshift pulse;
 // chassis-only lateral/surface/collision rumble).
-void InstallImpulseTriggerSupport(bool enableImpulseTriggers);
+void InstallImpulseTriggerFix(bool enableImpulseTriggers);
 
 // Dynamically enables or disables WGI 4-motor Impulse Trigger rumble at runtime.
 void SetImpulseTriggersEnabled(bool enabled);

@@ -2259,7 +2259,7 @@ void* ResolveKnownGameHwnd(void* candidate) noexcept {
     return ResolveKnownGameHwndImpl(static_cast<HWND>(candidate));
 }
 
-void InstallSettingsManagerSync() {
+void InstallEngineSettings() {
     if (g_settingsSyncInitStarted.exchange(true, std::memory_order_acq_rel)) {
         return;
     }

@@ -3,6 +3,6 @@
 
 namespace ru::interp {
 
-void ApplyHelicopterInterpolation();
+void InstallHelicopterInterpolation();
 
 } // namespace ru::interp

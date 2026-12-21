@@ -2392,7 +2392,7 @@ void InstallUiPlaybackChunkPrePrime() {
 
 } // namespace
 
-void ApplyGinsuAudioFixes() {
+void InstallGinsuAudioFix() {
     if (g_audioPatched.exchange(true, std::memory_order_acq_rel)) {
         return;
     }

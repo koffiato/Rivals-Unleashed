@@ -158,7 +158,7 @@ void* __fastcall Hook_Weapon_SubDtor(void* subSelf, uintptr_t flags) {
 
 } // namespace
 
-void ApplyWeaponInterpolation() {
+void InstallWeaponInterpolation() {
     constexpr uintptr_t kAddrWeaponCreateMid      = 0x1408F2878ULL;
     constexpr uintptr_t kAddrWeaponPostPhysicsMid = 0x1408FFD95ULL;
     if (!ru::mem::IsMemoryReadable(kAddrWeaponCreateMid, 16) ||

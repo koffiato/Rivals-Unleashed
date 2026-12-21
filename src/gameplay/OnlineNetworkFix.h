@@ -8,6 +8,6 @@ namespace ru::gameplay {
 // - Blaze::Xml2Decoder nesting/EOF guards and QosApi fixes
 // - EA::Json::JsonDomReader leak fix
 // - OriginRichPresenceManager cooldown fix and DIME queue/reconnect fixes
-void InstallOnlineNetworkFixes();
+void InstallOnlineNetworkFix();
 
 } // namespace ru::gameplay

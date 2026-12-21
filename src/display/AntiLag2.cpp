@@ -446,7 +446,7 @@ unsigned int ResolveDriverTargetFps(const Config& cfg) noexcept {
     return static_cast<unsigned int>(std::clamp(cfg.maxFps, 30, 10000));
 }
 
-void InstallAntiLag2Hooks() {
+void InstallAntiLag2() {
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeCalls, 200u);
     if (!tx.AddInlineVerified(
