@@ -93,6 +93,8 @@ add_library(ru_common STATIC
     src/gameplay/EmpTargetingFix.cpp
     src/gameplay/EventSpawnerFix.cpp
     src/gameplay/IntroSkipFix.cpp
+    src/gameplay/OnlineNetworkFix.cpp
+    src/gameplay/VideoSlotFix.cpp
     src/gameplay/LoadingFix.cpp
     src/gameplay/SaveIntegrityFix.cpp
     src/gameplay/SinglePlayerPauseFix.cpp

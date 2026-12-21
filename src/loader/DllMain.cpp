@@ -49,6 +49,8 @@
 #include "gameplay/EmpTargetingFix.h"
 #include "gameplay/EventSpawnerFix.h"
 #include "gameplay/IntroSkipFix.h"
+#include "gameplay/OnlineNetworkFix.h"
+#include "gameplay/VideoSlotFix.h"
 #include "gameplay/LoadingFix.h"
 #include "gameplay/SaveIntegrityFix.h"
 #include "gameplay/SinglePlayerPauseFix.h"
@@ -130,7 +132,8 @@ constexpr SubsystemDesc kSubsystems[] = {
     { "BlueprintPatcher",          [](const Config&) { fb_patch::InstallBlueprintPatcher(); } },
     { "SettingsMenuMod",           [](const Config&) { ui::InstallSettingsMenuMod(); } },
     { "IntroSkipFix",              [](const Config& cfg) { gameplay::InstallIntroSkipFixes(cfg.skipIntro, true); } },
-    { "StartupPopupBypass",        [](const Config&) { gameplay::InstallStartupPopupBypassHook(); } },
+    { "VideoSlotFix",              [](const Config&) { gameplay::InstallVideoSlotFixes(); } },
+    { "OnlineNetworkFix",          [](const Config&) { gameplay::InstallOnlineNetworkFixes(); } },
     { "SinglePlayerPauseFix",      [](const Config&) { gameplay::InstallSinglePlayerPauseFix(); } },
     { "DiscordRichPresence",       [](const Config& cfg) { gameplay::InstallDiscordRichPresence(cfg.enableDiscordRichPresence, nullptr); } },
     { "LoadingFix",                [](const Config&) { gameplay::InstallLoadingFixes(true); } },
