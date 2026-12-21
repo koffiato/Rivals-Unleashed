@@ -18,9 +18,10 @@
 #include "display/AutoExposureFix.h"
 #include "display/D3d11Helpers.h"
 #include "display/DiaphragmDof.h"
+#include "display/DisplayHub.h"
 #include "display/DynamicEnvmapOpt.h"
-#include "display/DisplayAndInputFix.h"
 #include "display/Dx11RhiOpt.h"
+#include "display/HudScalingFix.h"
 #include "display/MotionBlurFix.h"
 #include "display/OcclusionScaleFix.h"
 #include "display/PlanarReflectionOpt.h"
@@ -55,6 +56,7 @@
 #include "gameplay/SaveIntegrityFix.h"
 #include "gameplay/SinglePlayerPauseFix.h"
 #include "input/ImpulseTriggerFix.h"
+#include "input/RawInputFix.h"
 #include "interpolation/CameraInterpolation.h"
 #include "interpolation/DriverAndAero.h"
 #include "interpolation/HelicopterInterpolation.h"
@@ -164,7 +166,9 @@ constexpr SubsystemDesc kSubsystems[] = {
     { "ShadowCascadeCache",        [](const Config&) { display::InstallShadowCascadeCache(); } },
     { "DynamicEnvmapOpt",          [](const Config&) { display::InstallDynamicEnvmapOpt(); } },
     { "Vbao",                      [](const Config&) { display::InstallVbao(); } },
-    { "DisplayAndInputFix",        [](const Config&) { display::InstallDisplayAndInputHooks(); } },
+    { "DisplayHub",                [](const Config&) { display::InstallDisplayHub(); } },
+    { "RawInputFix",               [](const Config&) { input::InstallRawInputFix(); } },
+    { "HudScalingFix",             [](const Config&) { display::InstallHudScalingFix(); } },
     { "AntiLag2",                  [](const Config&) { display::InstallAntiLag2Hooks(); } },
     { "PhotoModeEffects",          [](const Config&) { photomode::InstallPhotoModeEffects(); } },
     { "PhotoModeWorld",            [](const Config&) { photomode::InstallPhotoModeWorld(); } },

@@ -9,8 +9,8 @@
 #include "core/SehMemory.h"
 #include "core/RuntimeState.h"
 #include "display/DiaphragmDof.h"
-#include "display/DisplayAndInputFix.h"
 #include "gameplay/SinglePlayerPauseFix.h"
+#include "input/RawInputFix.h"
 #include "interpolation/CameraInterpolation.h"
 #include "photomode/PhotoModeCamera.h"
 #include "photomode/PhotoModeCapture.h"
@@ -415,7 +415,7 @@ ULONGLONG GetMonotonicTimeMs() noexcept {
 }
 
 bool IsWindowFocusedSeh() noexcept {
-    return ru::display::IsGameWindowForeground();
+    return ru::state::IsGameWindowForeground();
 }
 
 bool IsModalPopupActiveSeh() noexcept {
@@ -1822,7 +1822,7 @@ void EnterPhotoModeLocked(
 
     // Snapshot currently held keys/buttons so holding the toggle key/L3 to enter doesn't immediately re-trigger exit.
     uint8_t curKeys[256]{};
-    (void)ru::display::GetRawKeyboardState(curKeys);
+    (void)ru::input::GetRawKeyboardState(curKeys);
     std::memcpy(g_prevKeys, curKeys, sizeof(g_prevKeys));
     g_entryWaitF2Release = KeyDown(curKeys, GetConfiguredKeyboardToggleDik());
 
@@ -1838,7 +1838,7 @@ void EnterPhotoModeLocked(
     ReleaseSRWLockExclusive(&g_inputLock);
 
     // 5. Enable raw mouse capture & suppression
-    ru::display::SetMouseInputSuppressed(true);
+    ru::input::SetMouseInputSuppressed(true);
 
     // 6. Publish Active state
     g_state.store(static_cast<uint8_t>(State::Active), std::memory_order_release);
@@ -1900,7 +1900,7 @@ void ExitPhotoModeLocked(const char* reason) noexcept {
     CancelCapture();
 
     // 3. Release mouse capture & mark CinebotCamera discontinuity + restore RenderView near plane
-    ru::display::SetMouseInputSuppressed(false);
+    ru::input::SetMouseInputSuppressed(false);
     ru::interp::NotifyPhotoModeCameraExit();
 
     // 4. Release simulation pause & restore Slow-Mo time scale cleanly
@@ -2373,9 +2373,9 @@ bool OnCameraPostFrameUpdate(
 
     // 3. Gather live raw KB + Mouse + XInput snapshots
     uint8_t keys[256]{};
-    (void)ru::display::GetRawKeyboardState(keys);
+    (void)ru::input::GetRawKeyboardState(keys);
 
-    const ru::display::RawMouseState mouse = ru::display::ConsumeRawMouseState();
+    const ru::input::RawMouseState mouse = ru::input::ConsumeRawMouseState();
 
     RawXInputGamepad pad{};
     bool hasPad = false;
@@ -2906,7 +2906,7 @@ void InstallPhotoMode() noexcept {
     (void)InstallEnterWorldIntroHooks();
 
     // 6. Wire keyboard routing and camera override callback
-    ru::display::SetKeyboardFilterCallback(&PhotoModeKeyboardFilter);
+    ru::input::SetKeyboardFilterCallback(&PhotoModeKeyboardFilter);
     ru::interp::SetPhotoModeCameraCallback(&OnCameraPostFrameUpdate);
 
     const Config cfg = ru::Config::Get();

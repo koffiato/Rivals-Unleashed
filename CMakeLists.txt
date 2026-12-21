@@ -99,6 +99,7 @@ add_library(ru_common STATIC
     src/gameplay/SaveIntegrityFix.cpp
     src/gameplay/SinglePlayerPauseFix.cpp
     src/input/ImpulseTriggerFix.cpp
+    src/input/RawInputFix.cpp
     src/audio/EaAudioCoreFix.cpp
     src/audio/GinsuAudioFix.cpp
     src/audio/HeadphoneBinauralDsp.cpp
@@ -115,10 +116,11 @@ add_library(ru_common STATIC
     src/display/ArOverlayFix.cpp
     src/display/AutoExposureFix.cpp
     src/display/D3d11Helpers.cpp
-    src/display/DisplayAndInputFix.cpp
+    src/display/DisplayHub.cpp
     src/display/Dx11RhiOpt.cpp
     src/display/DiaphragmDof.cpp
     src/display/DynamicEnvmapOpt.cpp
+    src/display/HudScalingFix.cpp
     src/display/MotionBlurFix.cpp
     src/display/OcclusionScaleFix.cpp
     src/display/PlanarReflectionOpt.cpp

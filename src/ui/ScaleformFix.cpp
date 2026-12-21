@@ -809,6 +809,71 @@ void __fastcall Hooked_UiUploadRingBuffers(uintptr_t backend, uint32_t frameIdx)
     (void)ru::seh::WriteFieldSafeNoProtect<uint8_t>(backend + 0xC638ULL, 0u);
 }
 
+
+// slot height and fall back to dynamic per-frame tessellation or thrash the single atlas texture.
+constexpr uintptr_t kAddrScaleformInitLoaderStates    = 0x140660410ULL;
+constexpr uintptr_t kAddrScaleformInitLoaderStatesEnd = 0x14066068EULL;
+constexpr uintptr_t kAddrScaleformMaxRasterMovSite    = 0x140660637ULL; // C7 41 38 00 00 80 3F (1.0f)
+constexpr uintptr_t kAddrScaleformMaxRasterImmSite    = 0x14066063AULL; // 00 00 80 3F -> 00 00 A0 3F (1.25f)
+constexpr uintptr_t kAddrScaleformSetTexConfig        = 0x140BD6850ULL;
+constexpr uintptr_t kAddrScaleformSetTexConfigEnd     = 0x140BD694DULL;
+
+constexpr uint8_t kExpectedScaleformMaxRasterImm[4] = { 0x00, 0x00, 0x80, 0x3F }; // 1.0f
+constexpr uint8_t kPatchedScaleformMaxRasterImm[4]  = { 0x00, 0x00, 0xA0, 0x3F }; // 1.25f
+
+struct ScaleformFontTexConfig {
+    uint32_t textureWidth;
+    uint32_t textureHeight;
+    uint32_t maxNumTextures;
+    uint32_t maxSlotHeight;
+    uint32_t slotPadding;
+    uint32_t texUpdWidth;
+    uint32_t texUpdHeight;
+};
+static_assert(sizeof(ScaleformFontTexConfig) == 28);
+
+ru::NoDestruct<SafetyHookInline> g_scaleformSetTexConfigHook{};
+bool g_scaleformGlyphCacheHooked = false;
+std::atomic<bool> g_scaleformMaxRasterPatchApplied{false};
+
+void __fastcall Hooked_ScaleformSetTextureConfig(void* self, const ScaleformFontTexConfig* cfg) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeScaleformCalls);
+    if (!*g_scaleformSetTexConfigHook) {
+        return;
+    }
+
+    if (self && cfg &&
+        cfg->textureWidth == 1024u &&
+        cfg->textureHeight == 2048u &&
+        cfg->maxNumTextures == 1u &&
+        cfg->maxSlotHeight == 92u) {
+        ScaleformFontTexConfig upgraded = *cfg;
+        upgraded.textureWidth   = 2048u;
+        upgraded.textureHeight  = 2048u;
+        upgraded.maxNumTextures = 3u;
+        upgraded.maxSlotHeight  = 184u;
+        upgraded.texUpdWidth    = 512u;
+        upgraded.texUpdHeight   = 512u;
+
+        // Upgrade GFxFontCacheManager::MaxVectorCacheSize (+0x40, vanilla 512) before SetTextureConfig
+        // mirrors it into impl+0xD68 at 0x140BD68C8.
+        uint32_t curVecCache = 0u;
+        const uintptr_t vecCacheAddr = reinterpret_cast<uintptr_t>(self) + 0x40ULL;
+        if (ru::seh::SafeReadU32(vecCacheAddr, curVecCache) && curVecCache < 1024u) {
+            (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(vecCacheAddr, 1024u);
+        }
+
+        ru::log::Info(
+            "Display: Upgraded Scaleform glyph cache 1024x2048x1 (slotH=92, upd=%ux%u) -> 2048x2048x3 (slotH=184, upd=512x512, vecCache=1024).",
+            cfg->texUpdWidth,
+            cfg->texUpdHeight);
+        g_scaleformSetTexConfigHook->call<void>(self, &upgraded);
+        return;
+    }
+
+    g_scaleformSetTexConfigHook->call<void>(self, cfg);
+}
+
 } // namespace
 
 void InstallScaleformFixes() {
@@ -1067,6 +1132,64 @@ void InstallScaleformFixes() {
     log::Info("ScaleformFix: UIRenderBackend fixes installed (blendBits=%d, stencilBit=%d, setRt=%d, popRt=%d, endDepth=%d, ringUpload=%d).",
               uiBlendOk ? 1 : 0, uiStencilOk ? 1 : 0, setRtOk ? 1 : 0, popRtOk ? 1 : 0,
               endDepthOk ? 1 : 0, ringUploadOk ? 1 : 0);
+
+    // Upgrade Scaleform GFxFontCacheManager atlas & raster scale for 4K UI (2048x2048x3,
+    // MaxSlotHeight=184, TexUpd=512x512, MaxVectorCacheSize=1024, MaxRasterScale=1.25f).
+    if (!g_scaleformGlyphCacheHooked && ru::mem::IsMainExecutableRivalsX64()) {
+        static constexpr uint8_t kSigScaleformSetTexConfig[16] = {
+            0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+            0xEC, 0x50, 0x8B, 0x02, 0x48, 0x8B, 0xF9, 0x0F,
+        };
+        static constexpr uint8_t kSigScaleformInitLoaderStates[16] = {
+            0x40, 0x53, 0x55, 0x56, 0x57, 0x48, 0x83, 0xEC,
+            0x68, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE, 0xFF,
+        };
+        static constexpr uint8_t kSigScaleformMaxRasterMov[7] = {
+            0xC7, 0x41, 0x38, 0x00, 0x00, 0x80, 0x3F, // mov dword ptr [rcx + 0x38], 0x3f800000 (1.0f)
+        };
+
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activeScaleformCalls, 200);
+        if (tx.AddInlineVerified(
+                g_scaleformSetTexConfigHook,
+                kAddrScaleformSetTexConfig,
+                kAddrScaleformSetTexConfigEnd,
+                kSigScaleformSetTexConfig,
+                sizeof(kSigScaleformSetTexConfig),
+                reinterpret_cast<void*>(&Hooked_ScaleformSetTextureConfig),
+                "Scaleform::GFxFontCacheManager::SetTextureConfig",
+                true)) {
+            bool patchedRasterScale = false;
+            if (ru::hooks::VerifyFunctionPdataAndPrologue(
+                    kAddrScaleformInitLoaderStates,
+                    kAddrScaleformInitLoaderStatesEnd,
+                    kSigScaleformInitLoaderStates,
+                    sizeof(kSigScaleformInitLoaderStates),
+                    "UIScaleformRenderer::initLoaderStates",
+                    true) &&
+                ru::hooks::VerifyPrologueBytes(
+                    kAddrScaleformMaxRasterMovSite,
+                    kSigScaleformMaxRasterMov,
+                    sizeof(kSigScaleformMaxRasterMov),
+                    "UIScaleformRenderer::initLoaderStates MaxRasterScale")) {
+                patchedRasterScale = tx.AddBytePatchVerified(
+                    kAddrScaleformMaxRasterImmSite,
+                    kExpectedScaleformMaxRasterImm,
+                    kPatchedScaleformMaxRasterImm,
+                    sizeof(kPatchedScaleformMaxRasterImm),
+                    "Scaleform MaxRasterScale 1.0f -> 1.25f");
+            }
+            tx.Commit();
+            g_scaleformGlyphCacheHooked = true;
+            g_scaleformMaxRasterPatchApplied.store(patchedRasterScale, std::memory_order_release);
+            ru::log::Info(
+                "Display: Installed Scaleform 4K glyph cache upgrade (SetTextureConfig=1, MaxRasterScale125=%d).",
+                patchedRasterScale ? 1 : 0);
+        } else {
+            tx.Rollback();
+            ru::log::Warn("Display: Failed to hook Scaleform::GFxFontCacheManager::SetTextureConfig.");
+        }
+    }
 }
 
 } // namespace ru::ui

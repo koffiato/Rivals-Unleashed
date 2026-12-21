@@ -9,7 +9,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
-#include "display/DisplayAndInputFix.h"
+#include "display/DisplayHub.h"
 #include "display/Tonemapper.h"
 #include "display/UnleashedShadows.h"
 #include "display/Vbao.h"
