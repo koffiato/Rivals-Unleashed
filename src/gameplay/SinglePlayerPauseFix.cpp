@@ -158,7 +158,6 @@ constexpr uintptr_t kGlobalClientStopWatchUpds = 0x141CF1750ULL; // void*[9] (St
 constexpr uintptr_t kGlobalClientDelayUpdater = 0x141CF1810ULL; // DelayEntity Client updater*
 constexpr uintptr_t kGlobalClientIntDeltaUpd  = 0x141DAB1C0ULL; // IntegerDeltaEntity Client updater*
 constexpr uintptr_t kGlobalClientDeltaUpd     = 0x141DAB1B0ULL; // DeltaEntity Client updater*
-constexpr uintptr_t kGlobalLetterBoxUpdater   = 0x141D8B898ULL; // LetterBoxUpdater* (Pass 1)
 constexpr uintptr_t kGlobalDestManagerUpd     = 0x141D86860ULL; // ClientDestinationManagerEntity updater* (Pass 1)
 constexpr uintptr_t kGlobalUiDestTrackerUpd   = 0x141D994C0ULL; // ClientUIDestinationTrackerEntity updater* (Pass 1)
 constexpr uintptr_t kGlobalUiPoiProviderUpd   = 0x141D9EB00ULL; // ClientUIPointOfInterestProviderEntity updater* (Pass 2)
@@ -196,8 +195,6 @@ constexpr uintptr_t kAddrFloatDeltaGetPropEnd = 0x1412956F7ULL;
 constexpr uintptr_t kAddrPropGetPtr           = 0x140156620ULL; // void* PropGetPtr(PropRef*, TypeInfo*)
 constexpr uintptr_t kAddrPropNotify           = 0x140150CB0ULL; // void PropNotify(void* outProp, bool notifyFlag)
 constexpr uintptr_t kAddrPropNotifyEnd        = 0x140150E4CULL;
-constexpr uintptr_t kAddrLetterBoxUpdate      = 0x1407E7BC0ULL; // LetterBoxUpdater::update(updater*, UpdateInfo*)
-constexpr uintptr_t kAddrLetterBoxUpdateEnd   = 0x1407E7BE9ULL;
 constexpr uintptr_t kAddrDestManagerUpdate    = 0x14075A060ULL; // ClientDestinationManagerEntity::update (split .pdata chunk 1; chunks 2..3 span 0x14075A088..0x14075A247)
 constexpr uintptr_t kAddrDestManagerUpdateEnd = 0x14075A088ULL;
 constexpr uintptr_t kAddrUiDestTrackerUpdate  = 0x1409822D0ULL; // ClientUIDestinationTrackerEntity::update
@@ -380,10 +377,6 @@ constexpr uint8_t kSigPropGetPtr[16] = {
 constexpr uint8_t kSigPropNotify[16] = {
     0x40, 0x55, 0x56, 0x57, 0x48, 0x8D, 0xAC, 0x24,
     0x80, 0xF0, 0xFF, 0xFF, 0xB8, 0x80, 0x10, 0x00,
-};
-constexpr uint8_t kSigLetterBoxUpdate[16] = {
-    0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x57, 0x41,
-    0x56, 0x48, 0x83, 0xEC, 0x40, 0x4C, 0x8B, 0xF2,
 };
 constexpr uint8_t kSigDestManagerUpdate[16] = {
     0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C,
@@ -2720,13 +2713,12 @@ void OnPostUISystemUpdate(float realDeltaTime) {
     PumpDeltaEntities();
     PumpSequenceEntities(dt);
 
-    // Purely-UI / Map-Route Pass 1 (LetterBox, DestinationManager, UIDestinationTracker) &
+    // Purely-UI / Map-Route Pass 1 (DestinationManager, UIDestinationTracker) &
     // Pass 2 (Map POIs, Gamepad status, dirty UI widget flush).
     // DestinationManager MUST run before UIDestinationTracker (and both before UIEntityManager)
     // so the synchronous A* route spline ([destMgr+0xD0]) & distance ([destMgr+0x88]) are
     // computed and RouteDistance/DestinationName/RouteColor/RouteAlpha are published on the
     // exact same frame before RaceUISystem::render.
-    PumpSingletonUpdater(kGlobalLetterBoxUpdater, kAddrLetterBoxUpdate, fb::UpdatePass_PostSim, dt);
     PumpSingletonUpdater(kGlobalDestManagerUpd, kAddrDestManagerUpdate, fb::UpdatePass_PostSim, dt);
     PumpSingletonUpdater(kGlobalUiDestTrackerUpd, kAddrUiDestTrackerUpdate, fb::UpdatePass_PostSim, dt);
     PumpSingletonUpdater(kGlobalUiPoiProviderUpd, kAddrUiPoiProviderUpdate, fb::UpdatePass_PostFrame, dt);
@@ -3241,7 +3233,6 @@ void InstallSinglePlayerPauseFix() {
         !ru::hooks::VerifyFunctionPdata(kAddrIntDeltaGetProp, kAddrIntDeltaGetPropEnd, "SinglePlayerPauseFix", true) ||
         !ru::hooks::VerifyFunctionPdata(kAddrFloatDeltaGetProp, kAddrFloatDeltaGetPropEnd, "SinglePlayerPauseFix", true) ||
         !ru::hooks::VerifyFunctionPdata(kAddrPropNotify, kAddrPropNotifyEnd, "SinglePlayerPauseFix", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrLetterBoxUpdate, kAddrLetterBoxUpdateEnd, "SinglePlayerPauseFix", true) ||
         !ru::hooks::VerifyFunctionPdata(kAddrDestManagerUpdate, kAddrDestManagerUpdateEnd, "SinglePlayerPauseFix", true) ||
         !ru::hooks::VerifyFunctionPdata(kAddrUiDestTrackerUpdate, kAddrUiDestTrackerUpdateEnd, "SinglePlayerPauseFix", true) ||
         !ru::hooks::VerifyFunctionPdata(kAddrUiPoiProviderUpdate, kAddrUiPoiProviderEnd, "SinglePlayerPauseFix", true) ||
@@ -3293,7 +3284,6 @@ void InstallSinglePlayerPauseFix() {
         !VerifyBytes(kAddrFloatDeltaGetProp, kSigFloatDeltaGetProp, sizeof(kSigFloatDeltaGetProp)) ||
         !VerifyBytes(kAddrPropGetPtr, kSigPropGetPtr, sizeof(kSigPropGetPtr)) ||
         !VerifyBytes(kAddrPropNotify, kSigPropNotify, sizeof(kSigPropNotify)) ||
-        !VerifyBytes(kAddrLetterBoxUpdate, kSigLetterBoxUpdate, sizeof(kSigLetterBoxUpdate)) ||
         !VerifyBytes(kAddrDestManagerUpdate, kSigDestManagerUpdate, sizeof(kSigDestManagerUpdate)) ||
         !VerifyBytes(kAddrUiDestTrackerUpdate, kSigUiDestTrackerUpdate, sizeof(kSigUiDestTrackerUpdate)) ||
         !VerifyBytes(kAddrUiPoiProviderUpdate, kSigUiPoiProviderUpdate, sizeof(kSigUiPoiProviderUpdate)) ||
