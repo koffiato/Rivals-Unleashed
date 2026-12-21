@@ -56,64 +56,6 @@ std::atomic<const void*> g_displayAnchorOptionAsset{nullptr};
 std::atomic<const void*> g_xbox360L3TextData{nullptr};
 std::array<std::atomic<void*>, kXbox360L3DotCount> g_xbox360L3DotDataPtrs{};
 
-// Allocator & shared scale helpers declared in SettingsMenuInternal.h
-void* AllocPermanentAligned(size_t size, size_t alignment) noexcept {
-    const size_t safeSize = std::max<size_t>(size, 16);
-    void* mem = _aligned_malloc(safeSize, alignment);
-    if (mem) {
-        std::memset(mem, 0, safeSize);
-    }
-    return mem;
-}
-
-void PinDataContainerRefCount(void* obj) noexcept {
-    if (!obj) {
-        return;
-    }
-    // Verified via fb::DataContainer::release (0x14015CD50) & DataContainer::create (0x14014BEF0):
-    //   +0x08 (uint16_t): m_refCnt: decremented via `lock xadd dword ptr [rcx+8], -1` & tested via `movzx eax, ax`.
-    //   +0x0A (uint16_t): m_flags:  0x0100=has 16B GUID prefix at [this-0x10], 0x0800=destroyed, 0x2000=in-place.
-    // Pin m_refCnt to 0x7FFF (32767 headroom both ways so 32-bit xadd never hits 0 or carries into m_flags),
-    // clear 0x0100 & 0x0800, and mark 0x2000 (in-place / non-heap-owned).
-    const auto base = reinterpret_cast<uintptr_t>(obj);
-    *reinterpret_cast<uint16_t*>(base + 0x08) = 0x7FFFU;
-    uint16_t& flags = *reinterpret_cast<uint16_t*>(base + 0x0A);
-    flags = static_cast<uint16_t>((flags & ~0x0900U) | 0x2000U);
-}
-
-// Frostbite 3 fb::CString::~CString (0x14011D710) skips freeing ONLY when the pointer equals
-// NFS14.exe's global empty CString sentinel at 0x141A720A0.
-const char* GetEmptyFbCString() noexcept {
-    constexpr uintptr_t kEngineEmptyCStringAddr = 0x141A720A0ULL;
-    uint8_t firstByte = 0xFF;
-    if (SafeReadU8(kEngineEmptyCStringAddr, firstByte) && firstByte == 0) {
-        return reinterpret_cast<const char*>(kEngineEmptyCStringAddr);
-    }
-    return "";
-}
-
-void* CloneDataContainer(const void* src, size_t byteSize) noexcept {
-    if (!src || byteSize < 0x10) {
-        return nullptr;
-    }
-    void* dst = AllocPermanentAligned(byteSize, 16);
-    if (!dst) {
-        return nullptr;
-    }
-    std::memcpy(dst, src, byteSize);
-    PinDataContainerRefCount(dst);
-    return dst;
-}
-
-// Frostbite fb::Array<T> stores `int32_t size` at `((int32_t*)m_firstElement)[-1]`.
-// Frostbite 3 fb::Array<T> / fb::RefArray<T> NEVER allows nullptr: every empty array MUST
-// point to a 16B-aligned buffer whose preceding int32_t ([-1]) == 0 (matching NFS14.exe 0x141CA6E18).
-void* GetEmptyFbArray() noexcept {
-    alignas(16) static uint8_t s_emptyArrayBuf[32]{};
-    return s_emptyArrayBuf + 16;
-}
-
-
 float ScalePercentToNormalized(int scalePercent) noexcept {
     const int clamped = std::clamp(scalePercent, 50, 150);
     return static_cast<float>(clamped - 50) / 100.0f;

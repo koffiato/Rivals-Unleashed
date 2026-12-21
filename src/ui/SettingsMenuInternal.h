@@ -3,6 +3,8 @@
 
 #include "core/Config.h"
 #include "core/SehMemory.h"
+#include "frostbite/EbxBuilder.h"
+#include "frostbite/Singletons.h"
 #include "frostbite/Types.h"
 
 #include <algorithm>
@@ -20,13 +22,13 @@ namespace ru::ui::detail {
 // Verified NFS14.exe v1.4.0.0 x64 Addresses, Vtables & Field Hashes
 // ============================================================================
 
-constexpr uintptr_t kRdataStart = 0x1413AA000ULL;
-constexpr uintptr_t kRdataEnd   = 0x1419F0288ULL;
+using ru::fb_rt::kRdataStart;
+using ru::fb_rt::kRdataEnd;
 
 constexpr uintptr_t kAddrGetStringById              = 0x140661C90ULL; // .pdata 0x140661C90..0x140661D1E
 constexpr uintptr_t kAddrLocMgrGetStringVt17        = 0x140666E50ULL; // .pdata 0x140666E50..0x140666ED4
 constexpr uintptr_t kAddrProfileOptionsSaveSettings = 0x1402A7730ULL; // .pdata 0x1402A7730..0x1402A77D7
-constexpr uintptr_t kAddrProfileOptionsMgrGlobal    = 0x141D043A8ULL; // ProfileOptionsManager*
+constexpr uintptr_t kAddrProfileOptionsMgrGlobal    = ru::fb_rt::kGlobalProfileOptionsManager; // ProfileOptionsManager*
 
 constexpr uintptr_t kAddrNotifyPropertyChanged      = 0x140150CB0ULL;
 constexpr uintptr_t kAddrEntityFireEvent            = 0x140240550ULL;
@@ -40,10 +42,10 @@ constexpr uintptr_t kAddrResolutionGetModes         = 0x14098A4F0ULL;
 constexpr uintptr_t kAddrSelectorRefreshArrows      = 0x1409F2110ULL;
 constexpr uintptr_t kAddrSelectorSyncValueText      = 0x1409F39D0ULL;
 
-constexpr uintptr_t kVtableUIWidgetBlueprint        = 0x1414AB278ULL;
-constexpr uintptr_t kVtableWidgetRefEntityData      = 0x1414AB7D8ULL;
-constexpr uintptr_t kVtableRaceFillEntityData       = 0x1415C4A18ULL;
-constexpr uintptr_t kVtableRaceTextFieldEntityData  = 0x1415C4FF8ULL;
+using ru::fb_ebx::kVtableUIWidgetBlueprint;
+using ru::fb_ebx::kVtableWidgetRefEntityData;
+constexpr uintptr_t kVtableRaceFillEntityData       = ru::fb_ebx::kVtableRaceUIFillEntityData;
+constexpr uintptr_t kVtableRaceTextFieldEntityData  = ru::fb_ebx::kVtableRaceUITextFieldData;
 constexpr uintptr_t kVtableSelectorListIfaceData    = 0x1415E3710ULL;
 constexpr uintptr_t kVtableProfileOptionEnumData    = 0x1415DF628ULL;
 
@@ -82,41 +84,17 @@ constexpr fb::s32 kEvent_RestoreDefault       = static_cast<fb::s32>(0x4B4ED1A6u
 
 constexpr uint32_t kEventTargetClient         = 2U;
 
-// Frostbite 32-bit string hash (DJB2-XOR: h = 5381; h = h * 33 ^ byte).
 constexpr uint32_t Fnv1Hash32(const char* s) noexcept {
-    uint32_t h = 5381U;
-    if (!s) {
-        return h;
-    }
-    while (*s != '\0') {
-        h = ((h * 33U) ^ static_cast<unsigned char>(*s)) & 0xFFFFFFFFU;
-        ++s;
-    }
-    return h;
+    return ru::fb_ebx::HashString32(s);
 }
 
 // ============================================================================
 // Frostbite EBX Struct Views (NFS14.exe v1.4.0.0 x64)
 // ============================================================================
 
-struct DynamicLink {
-    fb::s32 id;
-};
-static_assert(sizeof(DynamicLink) == 0x04);
-
-struct EventSpec {
-    fb::s32 id;
-};
-static_assert(sizeof(EventSpec) == 0x04);
-
-struct EventConnection {
-    fb::DataContainer* source;
-    fb::DataContainer* target;
-    EventSpec sourceEvent;
-    EventSpec targetEvent;
-    uint32_t targetType;
-};
-static_assert(sizeof(EventConnection) == 0x20);
+using ru::fb_ebx::DynamicLink;
+using ru::fb_ebx::EventSpec;
+using ru::fb_ebx::EventConnection;
 
 struct ProfileOptionDataEnumItem {
     const char* displayName;
@@ -181,47 +159,14 @@ using ru::seh::SafeReadCStr;
 using ru::seh::WriteFieldSafe;
 using ru::seh::IsPlausibleUserPtr;
 
-void* AllocPermanentAligned(size_t size, size_t alignment = 16) noexcept;
-void PinDataContainerRefCount(void* obj) noexcept;
-const char* GetEmptyFbCString() noexcept;
-void* CloneDataContainer(const void* src, size_t byteSize) noexcept;
-void* GetEmptyFbArray() noexcept;
-
-// Allocate with a 16-byte prefix so `m_firstElement` is 16-byte aligned and `[-1]` holds count.
-// Returns GetEmptyFbArray() for intentional empty arrays (count == 0) and nullptr on OOM / invalid input.
-template <typename T>
-T* AllocFbArray(const T* items, size_t count) noexcept {
-    if (count == 0) {
-        return static_cast<T*>(GetEmptyFbArray());
-    }
-    if (items == nullptr || count > (SIZE_MAX - 16u) / sizeof(T)) {
-        return nullptr;
-    }
-    const size_t totalBytes = 16u + count * sizeof(T);
-    auto* raw = static_cast<uint8_t*>(AllocPermanentAligned(totalBytes, 16));
-    if (!raw) {
-        return nullptr;
-    }
-    auto* firstElem = reinterpret_cast<T*>(raw + 16);
-    reinterpret_cast<int32_t*>(firstElem)[-1] = static_cast<int32_t>(count);
-    std::memcpy(firstElem, items, count * sizeof(T));
-    return firstElem;
-}
-
-template <typename T>
-size_t ReadFbArraySpan(uintptr_t arrayFieldAddr, const T*& outPtr) noexcept {
-    outPtr = nullptr;
-    uintptr_t dataAddr = 0;
-    if (!SafeReadPtr(arrayFieldAddr, dataAddr) || !IsPlausibleUserPtr(dataAddr)) {
-        return 0;
-    }
-    int32_t count = 0;
-    if (!SafeReadI32(dataAddr - sizeof(int32_t), count) || count <= 0 || count > 8192) {
-        return 0;
-    }
-    outPtr = reinterpret_cast<const T*>(dataAddr);
-    return static_cast<size_t>(count);
-}
+using ru::fb_ebx::MatchSuffixIgnoreCase;
+using ru::fb_ebx::AllocPermanentAligned;
+using ru::fb_ebx::PinDataContainerRefCount;
+using ru::fb_ebx::GetEmptyFbCString;
+using ru::fb_ebx::CloneDataContainer;
+using ru::fb_ebx::GetEmptyFbArray;
+using ru::fb_ebx::AllocFbArray;
+using ru::fb_ebx::ReadFbArraySpan;
 
 // ============================================================================
 // Cross-TU Functions (SettingsMenuLoc, SettingsMenuBlueprints, SettingsMenuMod)

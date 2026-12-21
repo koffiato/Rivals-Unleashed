@@ -2591,7 +2591,6 @@ void* BuildRivalsUnleashedEasterEggBlueprint(const void* gettingStartedBp) {
     return clonedBp;
 }
 
-bool MatchSuffixIgnoreCase(const char* str, const char* suffix) noexcept;
 void EnsureBlueprintPatchedOnce(uintptr_t bpAddr);
 
 void PatchSubMenuExtraContainerWidget(uintptr_t bpAddr) {
@@ -3013,13 +3012,6 @@ bool MatchSuffixIgnoreCaseWithLen(const char* str, size_t sLen, const char* suff
         }
     }
     return true;
-}
-
-bool MatchSuffixIgnoreCase(const char* str, const char* suffix) noexcept {
-    if (!str || !suffix) {
-        return false;
-    }
-    return MatchSuffixIgnoreCaseWithLen(str, std::strlen(str), suffix, std::strlen(suffix));
 }
 
 bool IsSettingsMenuTargetName(const char* name) noexcept {

@@ -4,6 +4,7 @@
 #include "photomode/PhotoModeUI.h"
 
 #include "core/SehMemory.h"
+#include "frostbite/EbxBuilder.h"
 #include "frostbite/Types.h"
 
 #include <array>
@@ -15,18 +16,18 @@
 namespace ru::photomode::ui_detail {
 
 // Verified Frostbite DataContainer Vtables (NFS14.exe v1.4.0.0 x64)
-constexpr uintptr_t kVtableUIWidgetBlueprint        = 0x1414AB278ULL;
+using ru::fb_ebx::kVtableUIWidgetBlueprint;
 constexpr uintptr_t kVtableUIScreenRenderEntityData = 0x1414AB838ULL;
 constexpr uintptr_t kVtableRaceUIScreenData         = 0x1415D2090ULL;
 constexpr uintptr_t kVtableUIElementLayerEntityData = 0x1414AB528ULL;
-constexpr uintptr_t kVtableWidgetRefEntityData      = 0x1414AB7D8ULL;
+using ru::fb_ebx::kVtableWidgetRefEntityData;
 constexpr uintptr_t kVtableRaceUIWidgetEntityData   = 0x1415C4820ULL;
-constexpr uintptr_t kVtableRaceUIFillEntityData     = 0x1415C4A18ULL;
+using ru::fb_ebx::kVtableRaceUIFillEntityData;
 constexpr uintptr_t kVtableRaceUILetterBoxData      = 0x1415C4A88ULL;
 constexpr uintptr_t kVtableRaceUIBitmapEntityData   = 0x1415C4B78ULL;
 constexpr uintptr_t kVtableRaceUIHThreeSliceData    = 0x1415C4D88ULL; // sizeof == 0x130 (MenuOverlayBaseWidget Header/Footer)
 constexpr uintptr_t kVtableRaceUINineSliceData      = 0x1415C4DF8ULL; // sizeof == 0x190 (UIMenuButtonBackground / Popup / Dock)
-constexpr uintptr_t kVtableRaceUITextFieldData      = 0x1415C4FF8ULL;
+using ru::fb_ebx::kVtableRaceUITextFieldData;
 constexpr uintptr_t kVtableRaceUISquashTextData     = 0x1415C5030ULL;
 constexpr uintptr_t kVtableRaceUIScrollTextData     = 0x1415C5068ULL;
 constexpr uintptr_t kVtableRaceUIDynTextData        = 0x1415C50A0ULL;
@@ -57,18 +58,8 @@ constexpr int32_t kTexOrientFlipBoth       = 3;
 constexpr int32_t kProjDefault    = 0;
 constexpr int32_t kPassAboveFlash = 1;
 
-// Frostbite EventConnection (sizeof == 0x20, matches SettingsMenuMod)
-struct EventSpec {
-    fb::s32 id;
-};
-struct EventConnection {
-    fb::DataContainer* source;
-    fb::DataContainer* target;
-    EventSpec sourceEvent;
-    EventSpec targetEvent;
-    uint32_t targetType;
-};
-static_assert(sizeof(EventConnection) == 0x20);
+using ru::fb_ebx::EventSpec;
+using ru::fb_ebx::EventConnection;
 
 struct RgbColor {
     float r = 1.0f;
@@ -134,17 +125,8 @@ constexpr float kListSliderValX   = kListRightArrowX + 32.0f;
 constexpr float kListSliderValW   = 144.0f;
 constexpr float kNineSliceBleed   = 7.0f;
 
-// Frostbite 32-bit string hash (DJB2-XOR: h = 5381; h = h * 33 ^ byte).
 constexpr uint32_t Fnv1Hash32(const char* s) noexcept {
-    uint32_t h = 5381U;
-    if (!s) {
-        return h;
-    }
-    while (*s != '\0') {
-        h = ((h * 33U) ^ static_cast<unsigned char>(*s)) & 0xFFFFFFFFU;
-        ++s;
-    }
-    return h;
+    return ru::fb_ebx::HashString32(s);
 }
 
 // ============================================================================
@@ -159,44 +141,15 @@ using ru::seh::SafeWriteU8;
 using ru::seh::WriteFieldSafe;
 using ru::seh::IsPlausibleUserPtr;
 
-bool MatchSuffixIgnoreCase(const char* str, const char* suffix) noexcept;
-bool ContainsIgnoreCase(const char* haystack, const char* needle) noexcept;
-void* AllocPermanentAligned(size_t size, size_t alignment = 16) noexcept;
-void PinDataContainerRefCount(void* obj) noexcept;
-const char* GetEmptyFbCString() noexcept;
-void* CloneDataContainer(const void* src, size_t byteSize) noexcept;
-void* GetEmptyFbArray() noexcept;
-
-template <typename T>
-T* AllocFbArray(const T* items, size_t count) noexcept {
-    if (count == 0 || items == nullptr) {
-        return static_cast<T*>(GetEmptyFbArray());
-    }
-    const size_t totalBytes = 16 + count * sizeof(T);
-    auto* raw = static_cast<uint8_t*>(AllocPermanentAligned(totalBytes, 16));
-    if (!raw) {
-        return nullptr;
-    }
-    auto* firstElem = reinterpret_cast<T*>(raw + 16);
-    reinterpret_cast<int32_t*>(firstElem)[-1] = static_cast<int32_t>(count);
-    std::memcpy(firstElem, items, count * sizeof(T));
-    return firstElem;
-}
-
-template <typename T>
-size_t ReadFbArraySpan(uintptr_t arrayFieldAddr, const T*& outPtr) noexcept {
-    outPtr = nullptr;
-    uintptr_t dataAddr = 0;
-    if (!SafeReadPtr(arrayFieldAddr, dataAddr) || !IsPlausibleUserPtr(dataAddr)) {
-        return 0;
-    }
-    int32_t count = 0;
-    if (!SafeReadI32(dataAddr - sizeof(int32_t), count) || count <= 0 || count > 8192) {
-        return 0;
-    }
-    outPtr = reinterpret_cast<const T*>(dataAddr);
-    return static_cast<size_t>(count);
-}
+using ru::fb_ebx::MatchSuffixIgnoreCase;
+using ru::fb_ebx::ContainsIgnoreCase;
+using ru::fb_ebx::AllocPermanentAligned;
+using ru::fb_ebx::PinDataContainerRefCount;
+using ru::fb_ebx::GetEmptyFbCString;
+using ru::fb_ebx::CloneDataContainer;
+using ru::fb_ebx::GetEmptyFbArray;
+using ru::fb_ebx::AllocFbArray;
+using ru::fb_ebx::ReadFbArraySpan;
 
 // ============================================================================
 // Persistent Arena & Element Slot Registry
