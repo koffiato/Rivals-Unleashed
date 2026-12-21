@@ -3,6 +3,7 @@
 #include "display/AntiLag2.h"
 #include "display/NvidiaReflex.h"
 
+#include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/EngineSettings.h"
 #include "core/HangDebugger.h"
@@ -10,9 +11,9 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 #include "frostbite/Types.h"
-#include "photomode/PhotoModeWorld.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -470,6 +471,7 @@ void __fastcall Hooked_RawKeyboardUpdate(void* self, float dt, uint8_t skipFlag)
 
     if (anyKeyActivity) {
         g_keyboardActiveInputDevice.store(true, std::memory_order_release);
+        ru::state::NotifyKeyboardActivity();
     }
 
     AcquireSRWLockExclusive(&g_kbStateLock);
@@ -2098,7 +2100,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
     }
     if ((Flags & DXGI_PRESENT_TEST) == 0) {
         ru::diag::NotifyPresentFrame(cachedHwnd);
-        ru::photomode::NotifyVehicleShRenderFrame();
+        ru::events::DispatchPresentFrame();
         if (!g_isSwapChainExclusive.load(std::memory_order_acquire)) {
             uint32_t guard = g_fsExitGuardFrames.load(std::memory_order_relaxed);
             while (guard > 0u) {
@@ -3165,6 +3167,7 @@ void SetMouseInputSuppressed(bool suppressed) noexcept {
 
 void NotifyGamepadActivity() noexcept {
     g_keyboardActiveInputDevice.store(false, std::memory_order_release);
+    ru::state::NotifyGamepadActivity();
 }
 
 bool IsKeyboardActiveInputDevice() noexcept {

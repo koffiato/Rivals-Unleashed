@@ -127,6 +127,13 @@ void Init(const std::filesystem::path& logPath, LogLevel level) {
     g_lastFlushTickMs = 0ULL;
 }
 
+void Flush() noexcept {
+    ScopedLogLock lock;
+    if (g_logFile) {
+        std::fflush(g_logFile);
+    }
+}
+
 void Shutdown() {
     ScopedLogLock lock;
     if (g_logFile) {

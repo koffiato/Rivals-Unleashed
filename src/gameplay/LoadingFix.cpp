@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "gameplay/LoadingFix.h"
 
-#include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 #include "frostbite/Types.h"
 
@@ -557,7 +557,7 @@ bool EvaluateShouldUseTurboSliceSeh(bool* outShouldTurbo) noexcept {
         // During boot, FrontEnd, or Hideout garage (no live local player vehicle and no active 30 Hz
         // sim tick), use 20.0 ms turbo; during live driving, use stock 3.0 ms even if
         // cfg.enableVehicleAndCamera == false.
-        *outShouldTurbo = (!localPlayerVehiclePresent && !engine::IsGameplaySimActive());
+        *outShouldTurbo = (!localPlayerVehiclePresent && !ru::state::IsGameplaySimActive());
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         *outShouldTurbo = false;
@@ -596,12 +596,14 @@ bool RefreshTurboSliceDecision() noexcept {
     if (!g_fastLoadingEnabled.load(std::memory_order_acquire) ||
         !g_turboGlobalsVerified.load(std::memory_order_acquire)) {
         g_shouldUseTurboSlice.store(false, std::memory_order_release);
+        ru::state::SetLoadingBurstWindowActive(false);
         return false;
     }
     bool shouldTurbo = false;
     EvaluateShouldUseTurboSliceSeh(&shouldTurbo);
     g_shouldUseTurboSlice.store(shouldTurbo, std::memory_order_release);
     g_turboDecisionInitialized.store(true, std::memory_order_release);
+    ru::state::SetLoadingBurstWindowActive(shouldTurbo);
     return shouldTurbo;
 }
 

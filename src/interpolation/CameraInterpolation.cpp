@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "interpolation/CameraInterpolation.h"
 
-#include "core/EngineSettings.h"
+#include "core/RuntimeState.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -698,7 +698,7 @@ float ComputePhotoModeRenderDeltaSec() noexcept {
             }
         }
     }
-    const float fallback = ru::engine::GetSmoothedFrameDelta();
+    const float fallback = ru::state::GetSmoothedFrameDelta();
     return (std::isfinite(fallback) && fallback > 0.0001f) ? fb::clamp(fallback, 0.0001f, 0.1f) : (1.0f / 60.0f);
 }
 
@@ -1062,7 +1062,7 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
         // interpolationFactor = 1.0f while Pass 3 (VehicleInterpolation) stays frozen
         // at t_pre_pause. Keep m_transform and m_fov frozen at t_pre_pause so the
         // camera never jumps forward onto the vehicle rear decklid.
-        if (ru::engine::IsSimulationPaused()) {
+        if (ru::state::IsSimulationPaused()) {
             if (!st.hasValidShot && *g_postFrameUpdateHook) {
                 g_postFrameUpdateHook->call<void, CinebotCameraNative*, const fb::CameraUpdateInfo&>(self, info);
             }
@@ -2082,7 +2082,7 @@ bool TryEvaluateInterpolatedCameraTransform(
     fb::LinearTransform& outTransform) noexcept {
     if (!cameraPtr ||
         g_photoModeCallback.load(std::memory_order_acquire) != nullptr ||
-        ru::engine::IsSimulationPaused()) {
+        ru::state::IsSimulationPaused()) {
         return false;
     }
     const auto stPtr = s_cameraStates->FindShared(

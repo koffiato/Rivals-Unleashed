@@ -1,14 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "frostbite/RendererParticleFix.h"
 
-#include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
-#include "gameplay/LoadingFix.h"
-#include "gameplay/SinglePlayerPauseFix.h"
 
 #include <windows.h>
 
@@ -728,7 +726,7 @@ void OnLightEffectRandMid(SafetyHookContext& ctx) {
     using LcgRangeFn = float(__fastcall*)(void*, float, float);
     auto lcgRange = reinterpret_cast<LcgRangeFn>(kAddrLcgRandomRange);
 
-    const float frameDt = engine::GetSmoothedFrameDelta();
+    const float frameDt = ru::state::GetSmoothedFrameDelta();
     // At <= 30 FPS, draw a fresh sample every frame for exact 1:1 vanilla parity.
     if (!std::isfinite(frameDt) || frameDt >= (1.0f / 30.0f) - 1e-4f) {
         ctx.xmm0.f32[0] = lcgRange(reinterpret_cast<void*>(kAddrLightEffectRngState), minInt, maxInt);
@@ -858,10 +856,10 @@ void RunPacedDeferredUpdater(
     const void* info,
     SafetyHookInline& hook,
     bool isCreator) noexcept {
-    const float frameMs = engine::GetSmoothedFrameDelta() * 1000.0f;
+    const float frameMs = ru::state::GetSmoothedFrameDelta() * 1000.0f;
     const bool loadingOrVanillaCadence =
-        !engine::IsGameplaySimActive() ||
-        gameplay::IsLoadingBurstWindowActive() ||
+        !ru::state::IsGameplaySimActive() ||
+        ru::state::IsLoadingBurstWindowActive() ||
         !std::isfinite(frameMs) ||
         frameMs <= 0.0f ||
         frameMs >= 16.0f ||
@@ -870,7 +868,7 @@ void RunPacedDeferredUpdater(
     if (loadingOrVanillaCadence) {
         g_deferredOvershootDebtMs    = 0.0f;
         g_deferredFrameSpentMs       = 0.0f;
-        g_lastDeferredFrameSeq       = gameplay::GetMainFrameSequence();
+        g_lastDeferredFrameSeq       = ru::state::GetMainFrameSequence();
         g_lastDeferredUpdateMs       = 0.0;
         g_creatorStarveFrames        = 0u;
         g_destroyerStarveFrames      = 0u;
@@ -883,7 +881,7 @@ void RunPacedDeferredUpdater(
     }
 
     const float combinedMs = (std::clamp)(frameMs * 0.20f, 0.8f, 3.0f);
-    const uint64_t curFrameSeq = gameplay::GetMainFrameSequence();
+    const uint64_t curFrameSeq = ru::state::GetMainFrameSequence();
     const double nowMs = QueryNowMs();
     if (curFrameSeq != 0ULL) {
         if (g_lastDeferredFrameSeq == 0ULL || curFrameSeq > g_lastDeferredFrameSeq) {

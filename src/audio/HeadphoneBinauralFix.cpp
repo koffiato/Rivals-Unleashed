@@ -2,6 +2,7 @@
 #include "audio/HeadphoneBinauralFix.h"
 #include "audio/HeadphoneBinauralDsp.h"
 
+#include "core/Callbacks.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -1474,6 +1475,7 @@ void InstallHeadphoneBinauralFix() {
     if (g_hookInstalled.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    ru::events::RegisterOnPeriodicTick(&PollHeadphoneBinauralDiagnostics);
 
     if (!VerifyPdataFunctionBounds(kAddrHrtfEncoderProcess, kAddrHrtfEncoderProcessEnd)) {
         g_hookInstalled.store(false, std::memory_order_release);

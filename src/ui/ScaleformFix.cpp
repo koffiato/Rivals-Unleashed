@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "ui/ScaleformFix.h"
 
-#include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
-#include "gameplay/LoadingFix.h"
-#include "gameplay/SinglePlayerPauseFix.h"
-#include "photomode/PhotoMode.h"
 
 #include <windows.h>
 
@@ -502,14 +499,14 @@ void OnUiRenderAdvanceMid(SafetyHookContext& ctx) {
 
     const bool pacingAllowed =
         (dt < kPaceActivateDtMaxSec) &&
-        engine::IsGameplaySimActive() &&
-        !engine::IsSimulationPaused() &&
-        !gameplay::IsLoadingBurstWindowActive() &&
-        gameplay::IsUiContextStateReady() &&
-        !gameplay::IsInGarageOrHideout() &&
-        !gameplay::IsDrivingMenuOpen() &&
-        !gameplay::IsScreenFadeActiveCached() &&
-        !photomode::IsPhotoModeActive();
+        ru::state::IsGameplaySimActive() &&
+        !ru::state::IsSimulationPaused() &&
+        !ru::state::IsLoadingBurstWindowActive() &&
+        ru::state::IsUiContextStateReady() &&
+        !ru::state::IsInGarageOrHideout() &&
+        !ru::state::IsDrivingMenuOpen() &&
+        !ru::state::IsScreenFadeActiveCached() &&
+        !ru::state::IsPhotoModeActive();
 
     slot->lastSeenQpc = nowQpc;
     slot->lastUseSeq  = ++g_movieUseSeq;

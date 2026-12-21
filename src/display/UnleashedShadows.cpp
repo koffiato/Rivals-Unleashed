@@ -5,6 +5,7 @@
 #include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
+#include "core/Callbacks.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
@@ -2079,6 +2080,9 @@ void InstallUnleashedShadows() noexcept {
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    ru::events::RegisterOnWorldRenderSettingsSync([](const ru::events::WorldRenderSyncEvent& evt) {
+        SetUnleashedShadowsEnabled(evt.wantUnleashedShadows);
+    });
     if (!mem::IsMainExecutableRivalsX64()) {
         g_installed.store(false, std::memory_order_release);
         return;

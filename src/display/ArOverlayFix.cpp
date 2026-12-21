@@ -7,8 +7,8 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
-#include "photomode/PhotoMode.h"
 
 #include <d3d11.h>
 #include <windows.h>
@@ -768,7 +768,7 @@ void __fastcall Hooked_RacingFeaturesDrawArOverlays(
     void* depthTexture) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeArOverlayHookCalls);
 
-    if (ru::photomode::IsPhotoModeActive()) {
+    if (ru::state::IsPhotoModeActive()) {
         return;
     }
 

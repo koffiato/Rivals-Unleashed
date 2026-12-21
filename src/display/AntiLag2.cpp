@@ -3,6 +3,7 @@
 #include "display/NvidiaReflex.h"
 
 #include "core/Config.h"
+#include "core/RuntimeState.h"
 #include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -311,6 +312,7 @@ void SyncAntiLag2StateOnRenderThread(IUnknown* pSwapChain) noexcept {
         }
     } else {
         g_available.store(false, std::memory_order_release);
+        ru::state::SetAntiLag2Available(false);
         g_appliedStateValid.store(false, std::memory_order_release);
         g_appliedEnabled.store(false, std::memory_order_release);
         g_appliedMaxFps.store(0u, std::memory_order_release);
@@ -574,6 +576,7 @@ bool TryInitAntiLag2(IUnknown* pDevice) noexcept {
     g_loggedUserMaxFps          = 0u;
     g_api.store(api, std::memory_order_release);
     g_available.store(true, std::memory_order_release);
+    ru::state::SetAntiLag2Available(true);
     g_initAttempted.store(true, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_initLock);
 

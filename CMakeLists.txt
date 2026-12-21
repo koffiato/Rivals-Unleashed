@@ -14,7 +14,7 @@ endif()
 
 configure_file(
     ${CMAKE_CURRENT_SOURCE_DIR}/src/loader/Version.h.in
-    ${CMAKE_CURRENT_BINARY_DIR}/generated/loader/Version.h
+    ${CMAKE_CURRENT_BINARY_DIR}/generated/core/Version.h
     @ONLY
 )
 
@@ -65,9 +65,11 @@ endif()
 
 # Common library
 add_library(ru_common STATIC
+    src/core/Callbacks.cpp
     src/core/Config.cpp
     src/core/Logger.cpp
     src/core/Memory.cpp
+    src/core/RuntimeState.cpp
     src/core/EngineSettings.cpp
     src/core/HangDebugger.cpp
     src/core/HookTransaction.cpp

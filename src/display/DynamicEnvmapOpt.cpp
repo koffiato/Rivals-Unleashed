@@ -2,12 +2,13 @@
 #include "display/DynamicEnvmapOpt.h"
 #include "display/D3d11Helpers.h"
 
+#include "core/Callbacks.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
-#include "photomode/PhotoMode.h"
 
 #include <d3d11.h>
 #include <windows.h>
@@ -844,7 +845,7 @@ void OnBuildEnvFaceLoopMid(SafetyHookContext& ctx) {
     }
 
     if (bc.face == 0u || g_currentBuildDrawLists != bc.drawListsAddr) {
-        const bool photoMode = ru::photomode::IsPhotoModeActive();
+        const bool photoMode = ru::state::IsPhotoModeActive();
         bool needFullFlush = photoMode || !g_allFacesCached || (g_cachedRes != bc.envRes);
 
         if (!needFullFlush && g_haveLastSchedulePos) {
@@ -953,7 +954,7 @@ void OnBuildEnvShadowMid(SafetyHookContext& ctx) {
         return;
     }
 
-    const bool photoMode = ru::photomode::IsPhotoModeActive();
+    const bool photoMode = ru::state::IsPhotoModeActive();
     bool skipShadow = false;
 
     AcquireSRWLockExclusive(&g_lock);
@@ -1501,6 +1502,11 @@ void InstallDynamicEnvmapOpt() noexcept {
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    ru::events::RegisterOnWorldRenderSettingsSync([](const ru::events::WorldRenderSyncEvent& evt) {
+        if (evt.envmapTargetsChanged) {
+            InvalidateDynamicEnvmapCache();
+        }
+    });
     if (!mem::IsMainExecutableRivalsX64()) {
         g_installed.store(false, std::memory_order_release);
         return;

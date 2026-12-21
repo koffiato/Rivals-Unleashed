@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "audio/GinsuAudioFix.h"
 
-#include "core/EngineSettings.h"
+#include "core/RuntimeState.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -1442,7 +1442,7 @@ void OnSamplerNodeWritePosition(SafetyHookContext& ctx) {
     const size_t base   = setIdx * kSamplerCacheWays;
     const uint64_t setBit = 1ULL << setIdx;
     const bool isPlaying = (isPlayingMain != 0 || isPlayingFade != 0);
-    const bool validStep = (dt > 0.0f && dt < 0.25f) && !engine::IsSimulationPaused();
+    const bool validStep = (dt > 0.0f && dt < 0.25f) && !ru::state::IsSimulationPaused();
 
     if ((!isPlaying || !std::isfinite(rawPos)) &&
         (g_samplerActiveSetMask.load(std::memory_order_acquire) & setBit) == 0ULL) {

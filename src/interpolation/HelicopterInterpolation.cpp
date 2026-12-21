@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "interpolation/HelicopterInterpolation.h"
 
-#include "core/EngineSettings.h"
+#include "core/RuntimeState.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -1202,7 +1202,7 @@ void __fastcall hkProjPostPhysicsUpdate(void* self, const fb::EntityUpdateInfo& 
         // passes, preventing 30 Hz forward-back sawtooth oscillation on sim-tick vs VFI frames while
         // staying 1:1 identical to vanilla at 30 FPS (interpolationFactor == 1.0 -> currPos).
         if (IsVisualFrameInterpolationEnabled() &&
-            !ru::engine::IsSimulationPaused() && st.initialized) {
+            !ru::state::IsSimulationPaused() && st.initialized) {
             st.visualApplied     = true;
             applyEagerHeliInterp = true;
             snapSt               = st;
@@ -1228,7 +1228,7 @@ void __fastcall hkProjOnFrameInterpolationUpdate(void* self, const fb::EntityUpd
     }
 
     // Freeze at exact t_pre_pause while Single-Player simulation pause is active.
-    if (ru::engine::IsSimulationPaused()) {
+    if (ru::state::IsSimulationPaused()) {
         return;
     }
 

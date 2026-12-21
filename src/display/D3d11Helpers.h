@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include "core/Memory.h"
+
 #include <d3d11_1.h>
 
 #include <cstddef>
@@ -10,13 +12,7 @@ namespace ru::display {
 
 constexpr uint32_t kD3dCompileOptLevel3 = (1U << 15); // D3DCOMPILE_OPTIMIZATION_LEVEL3
 
-template <typename T>
-inline void SafeRelease(T*& ptr) noexcept {
-    if (ptr != nullptr) {
-        ptr->Release();
-        ptr = nullptr;
-    }
-}
+using ru::mem::SafeRelease;
 
 // Trivially destructible D3D11.1 constant-buffer slot snapshot that preserves dynamic
 // ring-buffer sub-ranges (FirstConstant / NumConstants) bound via *SetConstantBuffers1.

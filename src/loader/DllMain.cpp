@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "loader/LoaderCommon.h"
-#include "loader/Version.h"
+#include "core/Version.h"
 
 #include "core/Config.h"
 #include "core/EngineSettings.h"

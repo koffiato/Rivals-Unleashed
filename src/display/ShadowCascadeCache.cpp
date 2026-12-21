@@ -2,13 +2,13 @@
 #include "display/ShadowCascadeCache.h"
 #include "display/D3d11Helpers.h"
 
-#include "core/EngineSettings.h"
+#include "core/Callbacks.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
-#include "photomode/PhotoMode.h"
 
 #include <d3d11.h>
 #include <windows.h>
@@ -471,9 +471,9 @@ void OnBuildDrawPassesCsmMid(SafetyHookContext& ctx) {
     if (bc.slice == 0u || g_currentBuildDrawLists != bc.drawListsAddr) {
         ++g_buildFrameSeq;
         const uint64_t frameSeq = g_buildFrameSeq;
-        const bool photoMode = ru::photomode::IsPhotoModeActive();
+        const bool photoMode = ru::state::IsPhotoModeActive();
 
-        const float dt = ru::engine::GetSmoothedFrameDelta();
+        const float dt = ru::state::GetSmoothedFrameDelta();
         const float fps = (dt > 0.0005f) ? (1.0f / dt) : 60.0f;
 
         // FPS-aware amortization cadence (staggered so C2 and C3 never spike on the same frame):
@@ -1783,6 +1783,11 @@ void InstallShadowCascadeCache() noexcept {
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    ru::events::RegisterOnWorldRenderSettingsSync([](const ru::events::WorldRenderSyncEvent& evt) {
+        if (evt.shadowTargetsChanged) {
+            InvalidateShadowCascadeCache();
+        }
+    });
     if (!mem::IsMainExecutableRivalsX64()) {
         g_installed.store(false, std::memory_order_release);
         return;

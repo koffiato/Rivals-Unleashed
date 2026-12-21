@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "interpolation/WeaponInterpolation.h"
 
-#include "core/EngineSettings.h"
+#include "core/RuntimeState.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -113,7 +113,7 @@ void __fastcall Hook_Weapon_FrameInterpolationUpdate(
 
     baseFrameInterpUpdate(self, info);
 
-    if (ru::engine::IsSimulationPaused()) {
+    if (ru::state::IsSimulationPaused()) {
         return;
     }
 

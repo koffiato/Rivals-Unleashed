@@ -2,11 +2,11 @@
 #include "gameplay/SinglePlayerPauseFix.h"
 
 #include "core/Config.h"
-#include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 #include "frostbite/Types.h"
 #include "gameplay/IntroSkipFix.h"
@@ -2690,7 +2690,7 @@ void PumpSingletonUpdater(uintptr_t globalPtrAddr, uintptr_t expectedFnAddr, fb:
 
 void OnPostUISystemUpdate(float realDeltaTime) {
     ScopedHookCallGuard hookGuard;
-    if (!g_pausedByUs.load(std::memory_order_acquire) || !engine::IsSimulationPaused()) {
+    if (!g_pausedByUs.load(std::memory_order_acquire) || !ru::state::IsSimulationPaused()) {
         return;
     }
     if (!std::isfinite(realDeltaTime) || realDeltaTime <= 0.0f) {
@@ -3016,6 +3016,8 @@ void UpdateWeatherSnapshotSeh() noexcept {
     }
     g_weatherWet.store(wet, std::memory_order_release);
     g_weatherValid.store(valid, std::memory_order_release);
+    ru::state::SetWeatherWet(wet);
+    ru::state::SetWeatherStateValid(valid);
 }
 
 void EngagePause(void* mainPtr, const PauseGateSnapshot& snap) noexcept {
@@ -3023,7 +3025,7 @@ void EngagePause(void* mainPtr, const PauseGateSnapshot& snap) noexcept {
     size_t audioExcludedCount = 0;
     const bool audioPaused = PauseWorldAudio(audioExcludedCount);
     reinterpret_cast<FnMainSetPaused>(kAddrMainSetPaused)(mainPtr, true);
-    engine::SetSimulationPaused(true);
+    ru::state::SetSimulationPaused(true);
     g_pausedByUs.store(true, std::memory_order_release);
     SilenceXInputRumbleFallback();
     g_lastLoggedBlockedMenuRoot = 0;
@@ -3044,7 +3046,7 @@ void DisengagePause(void* mainPtr, GateFailReason reason) noexcept {
     if (mainPtr != nullptr && ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(mainPtr))) {
         reinterpret_cast<FnMainSetPaused>(kAddrMainSetPaused)(mainPtr, false);
     }
-    engine::SetSimulationPaused(false);
+    ru::state::SetSimulationPaused(false);
     g_pausedByUs.store(false, std::memory_order_release);
     log::Debug("SinglePlayerPauseFix: Simulation resumed (%s).", DescribeReason(reason));
 }
@@ -3071,9 +3073,14 @@ bool __fastcall Hooked_MainUpdate(void* mainPtr) {
     g_inGarageOrHideout.store(snap.inGarage, std::memory_order_release);
     g_drivingMenuOpen.store(snap.drivingMenuOpen, std::memory_order_release);
     g_screenFadeActive.store(screenFadeActive, std::memory_order_release);
+    ru::state::SetInGarageOrHideout(snap.inGarage);
+    ru::state::SetDrivingMenuOpen(snap.drivingMenuOpen);
+    ru::state::SetScreenFadeActiveCached(screenFadeActive);
     UpdateWeatherSnapshotSeh();
     g_mainFrameSequence.fetch_add(1ULL, std::memory_order_release);
     g_uiContextUpdated.store(true, std::memory_order_release);
+    (void)ru::state::IncrementMainFrameSequence();
+    ru::state::SetUiContextStateReady(true);
 
     if (!snap.drivingMenuOpen) {
         g_lastLoggedBlockedMenuRoot = 0;
@@ -3391,7 +3398,7 @@ void ShutdownSinglePlayerPauseFix() {
             GateFailReason::Shutdown);
     } else {
         OnSessionClockUnpaused();
-        engine::SetSimulationPaused(false);
+        ru::state::SetSimulationPaused(false);
     }
     ResetSessionClockOffset();
     g_soloSpSessionActive.store(false, std::memory_order_release);

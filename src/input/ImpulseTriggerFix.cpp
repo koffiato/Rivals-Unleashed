@@ -2,13 +2,12 @@
 #include "input/ImpulseTriggerFix.h"
 
 #include "core/Config.h"
-#include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
-#include "display/DisplayAndInputFix.h"
 #include "frostbite/Types.h"
 
 #include <windows.h>
@@ -949,7 +948,7 @@ void ComputeImpulseTriggerVibration(
     *outLeftTrigger  = 0.0f;
     *outRightTrigger = 0.0f;
 
-    if (ru::engine::IsSimulationPaused()) {
+    if (ru::state::IsSimulationPaused()) {
         return;
     }
 
@@ -1372,7 +1371,7 @@ void __fastcall hkVehicleContinuousRumble(
             lateralSlip);
     }
 
-    if (!g_enabled.load(std::memory_order_acquire) || ru::engine::IsSimulationPaused()) {
+    if (!g_enabled.load(std::memory_order_acquire) || ru::state::IsSimulationPaused()) {
         return;
     }
 
@@ -1474,7 +1473,7 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
     };
     const auto origSetState = g_origXInputSetState.load(std::memory_order_acquire);
 
-    const bool simPaused = ru::engine::IsSimulationPaused();
+    const bool simPaused = ru::state::IsSimulationPaused();
     const bool enabled   = g_enabled.load(std::memory_order_acquire);
 
     if (simPaused) {
@@ -1488,12 +1487,12 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
     RawXInputPadFields pad{};
     const bool hasPad = ReadXInputPadFieldsSeh(self, &pad) && pad.valid;
     if (hasPad && pad.connectedSlotPlusOne != 0 && HasGamepadInputActivity(pad, nowMs)) {
-        ru::display::NotifyGamepadActivity();
+        ru::state::NotifyGamepadActivity();
     }
 
-    const bool windowFocused = ru::display::IsGameWindowForeground();
+    const bool windowFocused = ru::state::IsGameWindowForeground();
     const bool muteOnKeyboard =
-        ru::display::IsKeyboardActiveInputDevice() && Config::Get().muteControllerRumbleOnKeyboard;
+        ru::state::IsKeyboardActiveInputDevice() && Config::Get().muteControllerRumbleOnKeyboard;
     const bool suppressRumble = simPaused || muteOnKeyboard || !windowFocused;
     if (!suppressRumble && hasPad && pad.connectedSlotPlusOne > 0 &&
         (pad.connectedSlotPlusOne - 1U) < kMaxXInputUsers) {
@@ -1606,10 +1605,10 @@ DWORD WINAPI hkXInputSetState(DWORD dwUserIndex, XInputVibration* pVibration) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     const auto origSetState = g_origXInputSetState.load(std::memory_order_acquire);
 
-    const bool simPaused      = ru::engine::IsSimulationPaused();
-    const bool windowFocused  = ru::display::IsGameWindowForeground();
+    const bool simPaused      = ru::state::IsSimulationPaused();
+    const bool windowFocused  = ru::state::IsGameWindowForeground();
     const bool muteOnKeyboard =
-        ru::display::IsKeyboardActiveInputDevice() && Config::Get().muteControllerRumbleOnKeyboard;
+        ru::state::IsKeyboardActiveInputDevice() && Config::Get().muteControllerRumbleOnKeyboard;
     const bool suppressRumble = simPaused || muteOnKeyboard || !windowFocused;
     if (!g_enabled.load(std::memory_order_acquire)) {
         if (dwUserIndex < kMaxXInputUsers && pVibration != nullptr) {

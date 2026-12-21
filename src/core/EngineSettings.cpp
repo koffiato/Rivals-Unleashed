@@ -1,18 +1,12 @@
 // SPDX-License-Identifier: MIT
+#include "core/Callbacks.h"
 #include "core/EngineSettings.h"
-#include "audio/HeadphoneBinauralFix.h"
 #include "core/Config.h"
-#include "display/AntiLag2.h"
-#include "display/DynamicEnvmapOpt.h"
-#include "display/NvidiaReflex.h"
-#include "display/ResampleFix.h"
-#include "display/ShadowCascadeCache.h"
-#include "display/UnleashedShadows.h"
-#include "display/Vbao.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 #include "frostbite/Types.h"
 
@@ -348,7 +342,6 @@ ru::NoDestruct<std::vector<char*>> g_persistedArgv{};
 static_assert(std::is_trivially_destructible_v<decltype(g_persistedArgStrings)>);
 static_assert(std::is_trivially_destructible_v<decltype(g_persistedArgv)>);
 
-std::atomic<float> g_smoothedFrameDelta{1.0f / 30.0f};
 std::atomic<uint32_t> g_vtSlotWaitFrames{12u};
 
 // Verified SettingsManager reflection metadata (resolved lazily once engine is live):
@@ -451,8 +444,6 @@ SRWLOCK g_settingsSyncLock = SRWLOCK_INIT;
 std::atomic<bool> g_settingsSyncInitStarted{false};
 std::atomic<bool> g_settingsSyncInstalled{false};
 std::atomic<int64_t> g_nextRefreshQpc{0};
-std::atomic<int64_t> g_lastGameplaySimQpc{0};
-std::atomic<bool> g_simulationPaused{false};
 std::atomic<uintptr_t> g_targetWindowHwnd{0};
 std::atomic<float> g_tempResolutionScaleOverride{0.0f};
 std::atomic<bool> g_pendingResampleRestore{false};
@@ -1787,8 +1778,8 @@ void ApplySettingsToContainer(
         const HWND targetHwnd = reinterpret_cast<HWND>(g_targetWindowHwnd.load(std::memory_order_relaxed));
         const float userTargetFps = ResolveDesiredMaxVariableFps(cfg, targetHwnd, forceDisplayRequery);
         g_vtSlotWaitFrames.store(ComputeTerrainWaitFrames(cfg, userTargetFps), std::memory_order_relaxed);
-        const bool antiLag2LimiterActive = display::IsAntiLag2LimiterActive();
-        const bool reflexLimiterActive   = display::IsNvidiaReflexLimiterActive();
+        const bool antiLag2LimiterActive = ru::state::IsAntiLag2Available() && cfg.antiLag2;
+        const bool reflexLimiterActive   = ru::state::IsNvidiaReflexAvailable() && (cfg.nvidiaReflex != ReflexMode::Off);
         const bool driverLimiterActive   = antiLag2LimiterActive || reflexLimiterActive;
         const float desiredMaxFps        = driverLimiterActive ? kUnlimitedMaxVariableFps : userTargetFps;
 
@@ -2450,16 +2441,12 @@ void ApplySettingsToContainer(
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
-        display::SetUnleashedShadowsEnabled(wantUnleashedShadows);
-        if (shadowTargetsChanged) {
-            display::InvalidateShadowCascadeCache();
-        }
-        if (envmapTargetsChanged) {
-            display::InvalidateDynamicEnvmapCache();
-        }
-        if (!needResample) {
-            display::ReleaseResampleCache();
-        }
+        ru::events::WorldRenderSyncEvent syncEvt{};
+        syncEvt.wantUnleashedShadows = wantUnleashedShadows;
+        syncEvt.shadowTargetsChanged = shadowTargetsChanged;
+        syncEvt.envmapTargetsChanged = envmapTargetsChanged;
+        syncEvt.needResample         = needResample;
+        ru::events::DispatchWorldRenderSettingsSync(syncEvt);
         return;
     }
 
@@ -2525,7 +2512,7 @@ void ApplySettingsToContainer(
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
-        display::SetVbaoEnabled(vbaoActive);
+        ru::events::DispatchPostProcessAoSync(vbaoActive);
         return;
     }
 
@@ -3207,6 +3194,7 @@ void InstallSettingsManagerSync() {
 void RefreshEngineSettings(void* hwnd) {
     if (hwnd != nullptr) {
         g_targetWindowHwnd.store(reinterpret_cast<uintptr_t>(hwnd), std::memory_order_relaxed);
+        ru::state::SetGameWindowHwnd(hwnd);
     }
     const int64_t qpcFreq = g_qpcFreq.load(std::memory_order_acquire);
     if (!g_settingsSyncInstalled.load(std::memory_order_acquire) || qpcFreq <= 0) {
@@ -3228,13 +3216,14 @@ void RefreshEngineSettings(void* hwnd) {
             std::memory_order_relaxed,
             std::memory_order_relaxed)) {
         SyncFrostbiteSettings(false);
-        ru::audio::PollHeadphoneBinauralDiagnostics();
+        ru::events::DispatchPeriodicTick();
     }
 }
 
 void ForceRefreshEngineSettings(void* hwnd) {
     if (hwnd != nullptr) {
         g_targetWindowHwnd.store(reinterpret_cast<uintptr_t>(hwnd), std::memory_order_relaxed);
+        ru::state::SetGameWindowHwnd(hwnd);
     }
     if (!g_settingsSyncInstalled.load(std::memory_order_acquire)) {
         return;
@@ -3278,53 +3267,27 @@ float GetTemporaryResolutionScaleOverride() noexcept {
 }
 
 void NotifyGameplaySimTick() noexcept {
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    g_lastGameplaySimQpc.store(now.QuadPart, std::memory_order_relaxed);
+    ru::state::NotifyGameplaySimTick();
 }
 
 bool IsGameplaySimActive() noexcept {
-    const int64_t qpcFreq = g_qpcFreq.load(std::memory_order_acquire);
-    if (qpcFreq <= 0) {
-        return false;
-    }
-    const int64_t lastSim = g_lastGameplaySimQpc.load(std::memory_order_relaxed);
-    if (lastSim <= 0) {
-        return false;
-    }
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    // Active if a 30 Hz vehicle simulation tick ran within the last 0.20 seconds (6 physics ticks),
-    // allowing VSync to yield immediately when simulation pauses for sector streaming.
-    return now.QuadPart >= lastSim && (now.QuadPart - lastSim) <= (qpcFreq / 5);
+    return ru::state::IsGameplaySimActive();
 }
 
 bool IsSimulationPaused() noexcept {
-    return g_simulationPaused.load(std::memory_order_acquire);
+    return ru::state::IsSimulationPaused();
 }
 
 void SetSimulationPaused(bool paused) noexcept {
-    g_simulationPaused.store(paused, std::memory_order_release);
+    ru::state::SetSimulationPaused(paused);
 }
 
 void UpdateFrameDelta(float dtSeconds) {
-    if (!std::isfinite(dtSeconds) || dtSeconds <= 0.0001f || dtSeconds >= 0.25f) {
-        return;
-    }
-
-    constexpr float kMinDt = 1.0f / 240.0f;
-    constexpr float kMaxDt = 1.0f / 30.0f;
-    const float clamped = std::clamp(dtSeconds, kMinDt, kMaxDt);
-
-    const float prev = g_smoothedFrameDelta.load(std::memory_order_relaxed);
-    const float smoothed = std::clamp(prev + 0.15f * (clamped - prev), kMinDt, kMaxDt);
-    g_smoothedFrameDelta.store(smoothed, std::memory_order_relaxed);
+    ru::state::UpdateFrameDelta(dtSeconds);
 }
 
 float GetSmoothedFrameDelta() {
-    constexpr float kMinDt = 1.0f / 240.0f;
-    constexpr float kMaxDt = 1.0f / 30.0f;
-    return std::clamp(g_smoothedFrameDelta.load(std::memory_order_relaxed), kMinDt, kMaxDt);
+    return ru::state::GetSmoothedFrameDelta();
 }
 
 uint32_t GetTerrainVtSlotWaitFrames() noexcept {

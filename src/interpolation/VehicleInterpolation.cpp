@@ -14,7 +14,7 @@
 #include <cstring>
 #include <type_traits>
 
-#include "core/EngineSettings.h"
+#include "core/RuntimeState.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -183,7 +183,7 @@ void RecordRenderFrameDeltaOncePerFrame(float deltaTime) {
 
     if (g_lastFrameDeltaQpc.compare_exchange_strong(
             prev, now.QuadPart, std::memory_order_relaxed, std::memory_order_relaxed)) {
-        ru::engine::UpdateFrameDelta(deltaTime);
+        ru::state::UpdateFrameDelta(deltaTime);
     }
 }
 
@@ -377,7 +377,7 @@ void __fastcall hkOnPostPhysicsUpdateSync(
     ClientRaceVehicleComponentLayout* self,
     const fb::EntityUpdateInfo& updateInfo) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVehicleHookCalls);
-    ru::engine::NotifyGameplaySimTick();
+    ru::state::NotifyGameplaySimTick();
     if (*g_postPhysicsHook) {
         g_postPhysicsHook->call<void, ClientRaceVehicleComponentLayout*, const fb::EntityUpdateInfo&>(self, updateInfo);
     }

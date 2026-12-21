@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "photomode/PhotoModeWorld.h"
 
+#include "core/Callbacks.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
@@ -3601,6 +3602,7 @@ void InstallPhotoModeWorld() noexcept {
     if (g_worldHooksInstalled.load(std::memory_order_acquire)) {
         return;
     }
+    ru::events::RegisterOnPresentFrame(&NotifyVehicleShRenderFrame);
 
     auto installOne = [](
         ru::NoDestruct<SafetyHookInline>& slot,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "interpolation/UIAndWorldInterpolation.h"
 
-#include "core/EngineSettings.h"
+#include "core/RuntimeState.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -296,7 +296,7 @@ void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
         return;
     }
 
-    if (ru::engine::IsSimulationPaused()) {
+    if (ru::state::IsSimulationPaused()) {
         return;
     }
 
@@ -607,7 +607,7 @@ void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
 
     if (info.updatePass == fb::UpdatePass_PostFrame &&
         st->hasValidHistory &&
-        !ru::engine::IsSimulationPaused()) {
+        !ru::state::IsSimulationPaused()) {
         const float t = fb::clamp(info.interpolationFactor, 0.0f, 1.0f);
         const fb::Vec3 interpPos = LerpVec3(st->prevPosition, st->currentPosition, t);
         const fb::Quat interpRot = fb::slerp(st->prevOrientation, st->currentOrientation, t);
@@ -858,7 +858,7 @@ void __fastcall Hook_TargetSlot_Update(void* slot, const fb::UpdateInfo& info) {
 
 void EmpTargetEntityNative::update(const fb::UpdateInfo& info) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-    if (info.updatePass != fb::UpdatePass_PostFrame || ru::engine::IsSimulationPaused()) {
+    if (info.updatePass != fb::UpdatePass_PostFrame || ru::state::IsSimulationPaused()) {
         return;
     }
 
@@ -1007,7 +1007,7 @@ float ComputeMapRingDeltaSec(uintptr_t entityAddr) noexcept {
             return static_cast<float>(elapsed);
         }
     }
-    return ru::engine::GetSmoothedFrameDelta();
+    return ru::state::GetSmoothedFrameDelta();
 }
 
 // ============================================================================
@@ -1048,7 +1048,7 @@ float SmoothHudGaugeValue(uintptr_t key, float rawVal) noexcept {
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     const double freq = static_cast<double>(g_mapRingQpcFreq);
-    const bool paused = ru::engine::IsSimulationPaused();
+    const bool paused = ru::state::IsSimulationPaused();
 
     const size_t setIdx = ((key >> 4) ^ (key >> 11) ^ (key >> 18)) & (kHudGaugeSets - 1u);
     float outVal = rawVal;

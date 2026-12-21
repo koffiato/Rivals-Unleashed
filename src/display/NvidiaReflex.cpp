@@ -2,6 +2,7 @@
 #include "display/NvidiaReflex.h"
 
 #include "core/Config.h"
+#include "core/RuntimeState.h"
 #include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -935,6 +936,7 @@ bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
     const int32_t probeStatus          = CallSetSleepModeSeh(g_setSleepMode, candidateDev, &probeParams);
     if (probeStatus != kNvApiOk) {
         g_available.store(false, std::memory_order_release);
+        ru::state::SetNvidiaReflexAvailable(false);
         g_initAttempted.store(true, std::memory_order_release);
         ReleaseSRWLockExclusive(&g_initLock);
         SafeReleaseDeviceSeh(candidateDev);
@@ -966,6 +968,7 @@ bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
     StartPclStatsOnce();
 
     g_available.store(true, std::memory_order_release);
+    ru::state::SetNvidiaReflexAvailable(true);
     g_initAttempted.store(true, std::memory_order_release);
 
     if (prevDev) {
@@ -1038,6 +1041,7 @@ bool StepNvidiaReflexBeforeInput() noexcept {
                 "NvidiaReflex: NvAPI_D3D_SetSleepMode failed (status=%d); disabling NVIDIA Reflex.",
                 status);
             g_available.store(false, std::memory_order_release);
+            ru::state::SetNvidiaReflexAvailable(false);
             g_mainFrameId.store(0u, std::memory_order_release);
             ClearRenderFrameFifo();
             ID3D11Device* storedDev = DetachActiveDevice();

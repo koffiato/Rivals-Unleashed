@@ -11,7 +11,7 @@
 #include <cstring>
 #include <type_traits>
 
-#include "core/EngineSettings.h"
+#include "core/RuntimeState.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -1788,7 +1788,7 @@ void __fastcall Hook_ContactTrailUpdater_Update(void* self, const fb::UpdateInfo
         orig(self, info);
     }
     if (!info || !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(self)) ||
-        ru::engine::IsSimulationPaused() || info->deltaTime <= 1e-6f) {
+        ru::state::IsSimulationPaused() || info->deltaTime <= 1e-6f) {
         return;
     }
 

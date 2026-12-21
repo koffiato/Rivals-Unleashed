@@ -5,8 +5,8 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
-#include "gameplay/LoadingFix.h"
 
 #include <windows.h>
 
@@ -340,7 +340,7 @@ void OnMsmPendingPush2(SafetyHookContext& ctx) {
 
 void OnTsmUploadsBudgetMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
-    if (ru::gameplay::IsLoadingBurstWindowActive()) {
+    if (ru::state::IsLoadingBurstWindowActive()) {
         // Keep full burst throughput during loading screens, StreamingGate waits, and transitions.
         g_uploadDeadlineQpc.store(0, std::memory_order_relaxed);
         return;

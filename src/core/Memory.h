@@ -12,6 +12,14 @@ struct HINSTANCE__;
 
 namespace ru::mem {
 
+template <typename T>
+inline void SafeRelease(T*& ptr) noexcept {
+    if (ptr != nullptr) {
+        ptr->Release();
+        ptr = nullptr;
+    }
+}
+
 // Overflow-safe check that [address, address + size) lies completely within [regionStart, regionEnd).
 // Prevents 64-bit wraparound crashes (e.g. when address == 0xFFFFFFFFFFFFFFFFULL).
 constexpr bool IsRangeWithin(

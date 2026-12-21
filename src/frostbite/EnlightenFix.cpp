@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "frostbite/EnlightenFix.h"
 
-#include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
-#include "display/D3d11Helpers.h"
-#include "gameplay/LoadingFix.h"
-#include "photomode/PhotoMode.h"
 
 #include <d3d11.h>
 #include <intrin.h>
@@ -346,7 +343,7 @@ void OnEnlightenCreateLumaTex(SafetyHookContext& ctx) {
 
 void ReleaseVisRingTextures(std::array<ID3D11Texture2D*, kVisRingDepth>& ring) noexcept {
     for (auto*& tex : ring) {
-        ru::display::SafeRelease(tex);
+        ru::mem::SafeRelease(tex);
     }
 }
 
@@ -668,9 +665,9 @@ void OnRadiosityWaitMid(SafetyHookContext& ctx) noexcept {
     }
 
     // Always join synchronously during loading/level transitions, non-gameplay states, or Photo Mode.
-    if (!engine::IsGameplaySimActive() ||
-        gameplay::IsLoadingBurstWindowActive() ||
-        photomode::IsPhotoModeActive()) {
+    if (!ru::state::IsGameplaySimActive() ||
+        ru::state::IsLoadingBurstWindowActive() ||
+        ru::state::IsPhotoModeActive()) {
         g_radiosityDeferState = RadiosityDeferState{};
         return;
     }

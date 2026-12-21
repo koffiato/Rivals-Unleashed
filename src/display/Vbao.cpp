@@ -2,6 +2,7 @@
 #include "display/Vbao.h"
 #include "display/D3d11Helpers.h"
 
+#include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -1903,6 +1904,7 @@ void InstallVbao() noexcept {
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
+    ru::events::RegisterOnPostProcessAoSync(&SetVbaoEnabled);
     if (!mem::IsMainExecutableRivalsX64()) {
         g_installed.store(false, std::memory_order_release);
         return;

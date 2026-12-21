@@ -9,7 +9,7 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "display/SmaaT2xFix.h"
-#include "loader/Version.h"
+#include "core/Version.h"
 
 #include <windows.h>
 #include <d3d11.h>

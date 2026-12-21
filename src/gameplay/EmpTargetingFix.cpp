@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "gameplay/EmpTargetingFix.h"
 
-#include "core/EngineSettings.h"
+#include "core/RuntimeState.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
@@ -284,7 +284,7 @@ void __fastcall Hook_ClientLockOn_PostPhysicsUpdateSync(void* self) {
     }
 
     const uintptr_t selfAddr = reinterpret_cast<uintptr_t>(self);
-    if (!ru::seh::IsPlausibleUserPtr(selfAddr) || ru::engine::IsSimulationPaused()) {
+    if (!ru::seh::IsPlausibleUserPtr(selfAddr) || ru::state::IsSimulationPaused()) {
         return;
     }
 

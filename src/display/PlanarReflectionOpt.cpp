@@ -6,10 +6,8 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
-#include "gameplay/LoadingFix.h"
-#include "gameplay/SinglePlayerPauseFix.h"
-#include "photomode/PhotoMode.h"
 
 #include <windows.h>
 
@@ -470,13 +468,13 @@ void __fastcall Hooked_ViewTargetsDtor(void* viewPtr) {
 bool ShouldUseLowResPlanar(uintptr_t viewPtr, uintptr_t planarEntityPtr, const float (&planeEq)[4]) noexcept {
     // Keep full 0.4x resolution outside live gameplay, during loading, in Hideout/Garage,
     // in Photo Mode, or whenever weather wetness/rain/snow is active or unknown.
-    if (!engine::IsGameplaySimActive() ||
-        gameplay::IsLoadingBurstWindowActive() ||
-        !gameplay::IsUiContextStateReady() ||
-        gameplay::IsInGarageOrHideout() ||
-        photomode::IsPhotoModeActive() ||
-        !gameplay::IsWeatherStateValid() ||
-        gameplay::IsWeatherWet()) {
+    if (!ru::state::IsGameplaySimActive() ||
+        ru::state::IsLoadingBurstWindowActive() ||
+        !ru::state::IsUiContextStateReady() ||
+        ru::state::IsInGarageOrHideout() ||
+        ru::state::IsPhotoModeActive() ||
+        !ru::state::IsWeatherStateValid() ||
+        ru::state::IsWeatherWet()) {
         return false;
     }
 

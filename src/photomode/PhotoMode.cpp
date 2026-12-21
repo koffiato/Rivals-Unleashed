@@ -7,6 +7,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "core/RuntimeState.h"
 #include "display/DiaphragmDof.h"
 #include "display/DisplayAndInputFix.h"
 #include "gameplay/SinglePlayerPauseFix.h"
@@ -1841,6 +1842,7 @@ void EnterPhotoModeLocked(
 
     // 6. Publish Active state
     g_state.store(static_cast<uint8_t>(State::Active), std::memory_order_release);
+    ru::state::SetPhotoModeActive(true);
 
     // 7. Lazily load all 20 shipped Redview County LUTs and snapshot Effects/World state
     (void)EnsureShippedLutsLoaded();
@@ -1876,6 +1878,7 @@ void ExitPhotoModeLocked(const char* reason) noexcept {
 
     // 1. Transition Inactive & arm ReleaseLatch immediately so exit keys/buttons never bleed into gameplay
     g_state.store(static_cast<uint8_t>(State::Inactive), std::memory_order_release);
+    ru::state::SetPhotoModeActive(false);
     g_uiHiddenByUser.store(false, std::memory_order_release);
     g_padActiveTriggerDown    = false;
     g_padActiveTriggerHandled = false;
