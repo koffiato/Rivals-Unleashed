@@ -59,11 +59,11 @@ Handles safe runtime injection, executable validation, DRM unpack detection, and
 - Pins the module in memory on attach so external `FreeLibrary` calls cannot unmap active hooks or threads
 - Defers hook installation past `Activation64.dll` decryption without holding Loader Lock so startup never deadlocks
   - detects unpack completion across 6 encrypted code and typeinfo probes via early IAT hooks, `DirectInput8Create`, and a fallback watchdog
-  - restores early IAT hooks and initializes all 57 subsystems in dependency order once decrypted
+  - restores early IAT hooks and initializes all 60 subsystems in dependency order once decrypted
 - Verifies `.pdata` function bounds and expected instruction bytes before every patch to prevent patching mismatched binaries
   - wraps multi-site installs in `HookTransaction` so partial verification failures roll back cleanly
   - uses cache-line-aligned striped call counters and atomic empty `SideTable` fast paths to prevent cross-core lock contention on parallel worker hooks
-  - tears down subsystems in reverse order with active-call drains on dynamic detach to prevent unload crashes
+  - flushes boot diagnostics and runs ordered shutdown cleanup while keeping the module pinned in memory
 
 ### 1.2. INI Configuration
 - Loads and saves `RivalsUnleashed.ini` from the game or DLL folder for persistent human-editable configuration
