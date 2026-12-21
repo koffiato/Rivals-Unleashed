@@ -70,10 +70,12 @@ add_library(ru_common STATIC
     src/core/Logger.cpp
     src/core/Memory.cpp
     src/core/RuntimeState.cpp
-    src/core/EngineSettings.cpp
     src/core/HangDebugger.cpp
     src/core/HookTransaction.cpp
     src/core/SehMemory.cpp
+    src/frostbite/Bootstrap.cpp
+    src/frostbite/EnginePatches.cpp
+    src/frostbite/EngineSettings.cpp
     src/frostbite/Math.cpp
     src/frostbite/BlueprintPatcher.cpp
     src/frostbite/EbxBuilder.cpp

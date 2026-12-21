@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "loader/LoaderCommon.h"
 
-#include "core/EngineSettings.h"
+#include "frostbite/Bootstrap.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 

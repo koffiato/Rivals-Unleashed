@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "display/PlanarReflectionOpt.h"
 
-#include "core/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"

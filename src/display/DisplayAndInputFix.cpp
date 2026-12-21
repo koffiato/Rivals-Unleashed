@@ -5,7 +5,7 @@
 
 #include "core/Callbacks.h"
 #include "core/Config.h"
-#include "core/EngineSettings.h"
+#include "frostbite/EngineSettings.h"
 #include "core/HangDebugger.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "frostbite/TerrainVtFix.h"
 
-#include "core/EngineSettings.h"
+#include "frostbite/EngineSettings.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"

@@ -4,7 +4,6 @@
 
 #include "core/Callbacks.h"
 #include "core/Config.h"
-#include "core/EngineSettings.h"
 #include "core/HangDebugger.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -34,7 +33,10 @@
 #include "display/UnleashedShadows.h"
 #include "display/Vbao.h"
 #include "frostbite/BlueprintPatcher.h"
+#include "frostbite/Bootstrap.h"
 #include "frostbite/CasBundleCacheFix.h"
+#include "frostbite/EnginePatches.h"
+#include "frostbite/EngineSettings.h"
 #include "frostbite/EnlightenFix.h"
 #include "frostbite/HavokPhysicsFix.h"
 #include "frostbite/JobSystemOpt.h"
@@ -113,6 +115,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     { "JobSystemOpt",              [](const Config&) { frostbite::InstallJobSystemOpt(); } },
     { "PathfindingFix",            [](const Config&) { pathfinding::InstallPathfindingFix(); } },
     { "EngineSettings",            [](const Config&) { engine::InstallSettingsManagerSync(); } },
+    { "EnginePatches",             [](const Config&) { frostbite::InstallEnginePatches(); } },
     { "TerrainVtFix",              [](const Config&) { frostbite::InstallVisualTerrainHooks(); } },
     { "VegetationFix",             [](const Config&) { frostbite::InstallVegetationFixes(); } },
     { "EnlightenFix",              [](const Config&) { frostbite::InstallEnlightenHooks(); } },
