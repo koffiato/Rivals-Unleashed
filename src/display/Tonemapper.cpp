@@ -1425,22 +1425,11 @@ void InstallTonemapper() noexcept {
     }
 
     g_shuttingDown.store(false, std::memory_order_release);
-    auto hookRes = SafetyHookInline::create(
-        reinterpret_cast<void*>(kAddrDrawTonemap),
-        reinterpret_cast<void*>(&Hooked_DrawTonemap),
-        SafetyHookInline::StartDisabled);
-    if (!hookRes) {
-        log::Error("Tonemapper: failed to create SafetyHookInline for drawTonemap at 0x%llX.",
-                   static_cast<unsigned long long>(kAddrDrawTonemap));
-        g_installed.store(false, std::memory_order_release);
-        return;
-    }
-
-    *g_drawTonemapHook = std::move(*hookRes);
-    if (!(*g_drawTonemapHook).enable()) {
-        log::Error("Tonemapper: failed to enable SafetyHookInline for drawTonemap at 0x%llX.",
-                   static_cast<unsigned long long>(kAddrDrawTonemap));
-        g_drawTonemapHook->reset();
+    if (!ru::hooks::InstallInlineHook(
+            g_drawTonemapHook,
+            kAddrDrawTonemap,
+            reinterpret_cast<void*>(&Hooked_DrawTonemap),
+            "drawTonemap")) {
         g_installed.store(false, std::memory_order_release);
         return;
     }

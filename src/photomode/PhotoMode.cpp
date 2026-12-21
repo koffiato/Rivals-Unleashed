@@ -2862,20 +2862,12 @@ void InstallPhotoMode() noexcept {
         ru::mem::IsMemoryReadable(kAddrXInputGetStateIatSlot, sizeof(uintptr_t));
 
     // 3. Install SafetyHookInline on InputCache::getLevel via ru::NoDestruct<SafetyHookInline>
-    auto hookRes = SafetyHookInline::create(
-        reinterpret_cast<void*>(kAddrInputCacheGetLevel),
-        reinterpret_cast<void*>(&Hooked_InputCacheGetLevel),
-        SafetyHookInline::StartDisabled);
-    if (!hookRes) {
+    if (!ru::hooks::InstallInlineHook(
+            g_inputCacheGetLevelHook,
+            kAddrInputCacheGetLevel,
+            reinterpret_cast<void*>(&Hooked_InputCacheGetLevel),
+            "InputCache::getLevel")) {
         g_installed.store(false, std::memory_order_release);
-        ru::log::Error("PhotoMode: SafetyHookInline::create(InputCache::getLevel) failed.");
-        return;
-    }
-    *g_inputCacheGetLevelHook = std::move(*hookRes);
-    if (auto en = g_inputCacheGetLevelHook->enable(); !en) {
-        g_inputCacheGetLevelHook->reset();
-        g_installed.store(false, std::memory_order_release);
-        ru::log::Error("PhotoMode: SafetyHookInline::enable(InputCache::getLevel) failed.");
         return;
     }
 

@@ -2207,30 +2207,8 @@ void InstallLuaOptionSetFlushHooks() {
                              void* detour,
                              ru::NoDestruct<SafetyHookInline>& outHook,
                              const char* label) -> bool {
-        if (!ru::hooks::VerifyFunctionPdataAndPrologue(
-                beginAddr, endAddr, expectedSig, sizeof(expectedSig), label, true)) {
-            log::Warn("SettingsSync: .pdata or prologue mismatch on %s (0x%llX); skipping hook.",
-                      label,
-                      static_cast<unsigned long long>(beginAddr));
-            return false;
-        }
-        auto res = SafetyHookInline::create(
-            reinterpret_cast<void*>(beginAddr), detour, SafetyHookInline::StartDisabled);
-        if (!res) {
-            log::Warn("SettingsSync: failed to hook %s at 0x%llX.",
-                      label,
-                      static_cast<unsigned long long>(beginAddr));
-            return false;
-        }
-        outHook = std::move(*res);
-        if (!outHook->enable()) {
-            outHook->reset();
-            log::Warn("SettingsSync: failed to enable hook %s at 0x%llX.",
-                      label,
-                      static_cast<unsigned long long>(beginAddr));
-            return false;
-        }
-        return true;
+        return ru::hooks::InstallInlineHookVerified(
+            outHook, beginAddr, endAddr, expectedSig, sizeof(expectedSig), detour, label, true);
     };
 
     const bool okLuaFlush = tryHookChecked(

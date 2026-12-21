@@ -1511,20 +1511,12 @@ void ApplyHelicopterInterpolation() {
     }
 
     // 1. Install SafetyHookInline detour on ClientAttackHeliEntity::update (Pass 0 PreSim @ 0x14088D260)
-    auto hookRes = SafetyHookInline::create(
-        reinterpret_cast<void*>(kAddrHeliUpdate),
-        reinterpret_cast<void*>(&hkHeliUpdate),
-        SafetyHookInline::StartDisabled);
-    if (!hookRes) {
+    if (!ru::hooks::InstallInlineHook(
+            g_heliUpdateHook,
+            kAddrHeliUpdate,
+            reinterpret_cast<void*>(&hkHeliUpdate),
+            "ClientAttackHeliEntity::update")) {
         g_installed.store(false, std::memory_order_release);
-        ru::log::Error("HelicopterInterpolation: SafetyHookInline(ClientAttackHeliEntity::update) failed.");
-        return;
-    }
-    g_heliUpdateHook = std::move(*hookRes);
-    if (!g_heliUpdateHook->enable()) {
-        g_heliUpdateHook->reset();
-        g_installed.store(false, std::memory_order_release);
-        ru::log::Error("HelicopterInterpolation: enable(ClientAttackHeliEntity::update) failed.");
         return;
     }
 
@@ -1634,17 +1626,15 @@ void ApplyHelicopterInterpolation() {
     bool heliPidClampOk = false;
     if (VerifyPdataFunctionBounds(kAddrHeliPidStart, kAddrHeliPidEnd) &&
         VerifyBytes(kAddrHeliPidAlphaSite, kSigHeliPidAlpha, sizeof(kSigHeliPidAlpha))) {
-        auto mid = safetyhook::MidHook::create(
-            reinterpret_cast<void*>(kAddrHeliPidAlphaSite),
+        heliPidClampOk = ru::hooks::InstallMidHook(
+            g_heliPidAlphaClampHook,
+            kAddrHeliPidAlphaSite,
             [](SafetyHookContext& ctx) {
                 ScopedHeliHookCall activeGuard;
                 const float alpha = ctx.xmm1.f32[0];
                 ctx.xmm1.f32[0] = std::isfinite(alpha) ? (std::clamp)(alpha, 0.0f, 1.0f) : 1.0f;
-            });
-        if (mid) {
-            *g_heliPidAlphaClampHook = std::move(*mid);
-            heliPidClampOk = true;
-        }
+            },
+            "ClientAttackHeliEntity::pidAlphaClamp");
     }
 
     ru::log::Info(

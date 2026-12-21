@@ -93,16 +93,7 @@ bool InstallInlineHookStartDisabled(
     if (!target || !detour) {
         return false;
     }
-    auto res = SafetyHookInline::create(target, detour, SafetyHookInline::StartDisabled);
-    if (!res) {
-        return false;
-    }
-    outHook = std::move(*res);
-    if (!outHook->enable()) {
-        outHook->reset();
-        return false;
-    }
-    return true;
+    return ru::hooks::InstallInlineHook(outHook, reinterpret_cast<uintptr_t>(target), detour, "RawInputFix");
 }
 
 SRWLOCK                             g_kbStateLock = SRWLOCK_INIT;

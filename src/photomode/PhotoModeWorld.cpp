@@ -3614,23 +3614,7 @@ void InstallPhotoModeWorld() noexcept {
         if (!VerifyFunctionPdataAndPrologue(addr, minEnd, prologue, label)) {
             return false;
         }
-        auto res = safetyhook::InlineHook::create(
-            reinterpret_cast<void*>(addr),
-            detour,
-            safetyhook::InlineHook::StartDisabled);
-        if (!res) {
-            ru::log::Error("PhotoModeWorld: SafetyHookInline failed for %s @ 0x%llX.",
-                           label, static_cast<unsigned long long>(addr));
-            return false;
-        }
-        *slot = std::move(*res);
-        if (auto en = slot->enable(); !en) {
-            ru::log::Error("PhotoModeWorld: SafetyHookInline enable failed for %s @ 0x%llX.",
-                           label, static_cast<unsigned long long>(addr));
-            slot->reset();
-            return false;
-        }
-        return true;
+        return ru::hooks::InstallInlineHook(slot, addr, detour, label);
     };
 
     const bool okTodUpd = installOne(
@@ -3697,17 +3681,11 @@ void InstallPhotoModeWorld() noexcept {
             kSigVehicleExtractMainVis,
             sizeof(kSigVehicleExtractMainVis),
             "VehicleRenderHandler::extractRenderState(MainVis)")) {
-        auto res = safetyhook::MidHook::create(
-            reinterpret_cast<void*>(kAddrVehicleExtractMainVisSite),
-            &OnVehicleExtractMainVisMid);
-        if (res) {
-            *g_hookVehicleExtractMainVis = std::move(*res);
-            okVehMainVis = true;
-        } else {
-            ru::log::Error(
-                "PhotoModeWorld: SafetyHookMid failed for VehicleRenderHandler::extractRenderState(MainVis) @ 0x%llX.",
-                static_cast<unsigned long long>(kAddrVehicleExtractMainVisSite));
-        }
+        okVehMainVis = ru::hooks::InstallMidHook(
+            g_hookVehicleExtractMainVis,
+            kAddrVehicleExtractMainVisSite,
+            &OnVehicleExtractMainVisMid,
+            "VehicleRenderHandler::extractRenderState(MainVis)");
     }
 
     const bool okSeq = VerifyFunctionPdataAndPrologue(

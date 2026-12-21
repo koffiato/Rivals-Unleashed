@@ -1367,26 +1367,15 @@ bool InstallVerifiedSafetyHook(
     const uint8_t* expectedProlog16 = nullptr,
     uintptr_t expectedEnd = 0) {
     const uintptr_t expectedMinEnd = (expectedEnd != 0) ? expectedEnd : targetAddr;
-    if (!ru::hooks::VerifyFunctionPdataAndPrologue(
-            targetAddr, expectedMinEnd, expectedProlog16, expectedProlog16 ? 16 : 0, label, expectedEnd != 0)) {
-        return false;
-    }
-
-    auto res = SafetyHookInline::create(
-        reinterpret_cast<void*>(targetAddr),
+    return ru::hooks::InstallInlineHookVerified(
+        outHook,
+        targetAddr,
+        expectedMinEnd,
+        expectedProlog16,
+        expectedProlog16 ? 16 : 0,
         detour,
-        SafetyHookInline::StartDisabled);
-    if (!res) {
-        ru::log::Error("CameraInterpolation: SafetyHookInline failed for %s (0x%llX).", label, static_cast<unsigned long long>(targetAddr));
-        return false;
-    }
-    outHook = std::move(*res);
-    if (!outHook->enable()) {
-        outHook->reset();
-        ru::log::Error("CameraInterpolation: enable failed for %s (0x%llX).", label, static_cast<unsigned long long>(targetAddr));
-        return false;
-    }
-    return true;
+        label,
+        expectedEnd != 0);
 }
 
 void OnBouncePitchAlphaMid(SafetyHookContext& ctx) {

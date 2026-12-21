@@ -202,27 +202,15 @@ void InstallEnginePatches() {
         }
     }
 
-    bool okBgThrottle = false;
-    if (ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrGameTimeIsWindowVisible,
-            kAddrGameTimeIsWindowVisibleEnd,
-            kSigGameTimeIsWindowVisible,
-            sizeof(kSigGameTimeIsWindowVisible),
-            "fb::isWindowVisible (GameTime background 100ms cap)",
-            true)) {
-        auto res = SafetyHookInline::create(
-            reinterpret_cast<void*>(kAddrGameTimeIsWindowVisible),
-            reinterpret_cast<void*>(&Hooked_GameTimeIsWindowVisible),
-            SafetyHookInline::StartDisabled);
-        if (res) {
-            g_gameTimeWindowVisibleHook = std::move(*res);
-            if (g_gameTimeWindowVisibleHook->enable()) {
-                okBgThrottle = true;
-            } else {
-                g_gameTimeWindowVisibleHook->reset();
-            }
-        }
-    }
+    const bool okBgThrottle = ru::hooks::InstallInlineHookVerified(
+        g_gameTimeWindowVisibleHook,
+        kAddrGameTimeIsWindowVisible,
+        kAddrGameTimeIsWindowVisibleEnd,
+        kSigGameTimeIsWindowVisible,
+        sizeof(kSigGameTimeIsWindowVisible),
+        reinterpret_cast<void*>(&Hooked_GameTimeIsWindowVisible),
+        "fb::isWindowVisible (GameTime background 100ms cap)",
+        true);
 
     bool okNetMultiPeerPace = false;
     if (ru::hooks::VerifyFunctionPdataAndPrologue(

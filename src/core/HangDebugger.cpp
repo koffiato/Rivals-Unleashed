@@ -588,21 +588,11 @@ bool InstallUnhandledCrashFilterHook() {
         return false;
     }
 
-    auto res = SafetyHookInline::create(
-        reinterpret_cast<void*>(targetProc),
+    return ru::hooks::InstallInlineHook(
+        g_uefHook,
+        reinterpret_cast<uintptr_t>(targetProc),
         reinterpret_cast<void*>(&Hooked_UnhandledExceptionFilter),
-        SafetyHookInline::StartDisabled);
-    if (!res) {
-        log::Warn("HangDebugger: SafetyHookInline(%s!UnhandledExceptionFilter) failed.", moduleUsed);
-        return false;
-    }
-    g_uefHook = std::move(*res);
-    if (!g_uefHook->enable()) {
-        g_uefHook->reset();
-        log::Warn("HangDebugger: failed to enable %s!UnhandledExceptionFilter hook.", moduleUsed);
-        return false;
-    }
-    return true;
+        moduleUsed ? moduleUsed : "UnhandledExceptionFilter");
 }
 
 DWORD WINAPI HangWatchdogThreadProc(LPVOID) {

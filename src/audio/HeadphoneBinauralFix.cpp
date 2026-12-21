@@ -1501,24 +1501,13 @@ void InstallHeadphoneBinauralFix() {
     g_lastPublishedDiag = DiagRecord{};
 
     g_enabled.store(true, std::memory_order_release);
-    auto hrtfRes = SafetyHookInline::create(
-        reinterpret_cast<void*>(kAddrHrtfEncoderProcess),
-        reinterpret_cast<void*>(&Hooked_HrtfEncoderProcess),
-        SafetyHookInline::StartDisabled);
-    if (!hrtfRes) {
+    if (!ru::hooks::InstallInlineHook(
+            g_hrtfEncoderHook,
+            kAddrHrtfEncoderProcess,
+            reinterpret_cast<void*>(&Hooked_HrtfEncoderProcess),
+            "HrtfEncoder::Process")) {
         g_enabled.store(false, std::memory_order_release);
         g_hookInstalled.store(false, std::memory_order_release);
-        log::Error("HeadphoneBinauralFix: SafetyHookInline(HrtfEncoder::Process @ 0x%llX) failed.",
-                   static_cast<unsigned long long>(kAddrHrtfEncoderProcess));
-        return;
-    }
-    g_hrtfEncoderHook = std::move(*hrtfRes);
-    if (!g_hrtfEncoderHook->enable()) {
-        g_hrtfEncoderHook->reset();
-        g_enabled.store(false, std::memory_order_release);
-        g_hookInstalled.store(false, std::memory_order_release);
-        log::Error("HeadphoneBinauralFix: enable(HrtfEncoder::Process @ 0x%llX) failed.",
-                   static_cast<unsigned long long>(kAddrHrtfEncoderProcess));
         return;
     }
 
@@ -1539,24 +1528,14 @@ void InstallHeadphoneBinauralFix() {
                       sendPrologue[0], sendPrologue[1], sendPrologue[2], sendPrologue[3], sendPrologue[4], sendPrologue[5]);
         } else {
             g_sendHookInstalled.store(true, std::memory_order_release);
-            auto sendRes = SafetyHookInline::create(
-                reinterpret_cast<void*>(kAddrSendProcess),
-                reinterpret_cast<void*>(&Hooked_SendProcess),
-                SafetyHookInline::StartDisabled);
-            if (!sendRes) {
-                g_sendHookInstalled.store(false, std::memory_order_release);
-                log::Warn("HeadphoneBinauralFix: SafetyHookInline(Send::Process @ 0x%llX) failed; Tier 2 disabled.",
-                          static_cast<unsigned long long>(kAddrSendProcess));
+            if (ru::hooks::InstallInlineHook(
+                    g_sendProcessHook,
+                    kAddrSendProcess,
+                    reinterpret_cast<void*>(&Hooked_SendProcess),
+                    "Send::Process")) {
+                sendHookActive = true;
             } else {
-                g_sendProcessHook = std::move(*sendRes);
-                if (!g_sendProcessHook->enable()) {
-                    g_sendProcessHook->reset();
-                    g_sendHookInstalled.store(false, std::memory_order_release);
-                    log::Warn("HeadphoneBinauralFix: enable(Send::Process @ 0x%llX) failed; Tier 2 disabled.",
-                              static_cast<unsigned long long>(kAddrSendProcess));
-                } else {
-                    sendHookActive = true;
-                }
+                g_sendHookInstalled.store(false, std::memory_order_release);
             }
         }
     }

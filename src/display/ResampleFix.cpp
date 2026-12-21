@@ -966,22 +966,11 @@ void InstallResampleFix() noexcept {
     }
 
     g_shuttingDown.store(false, std::memory_order_release);
-    auto hookRes = SafetyHookInline::create(
-        reinterpret_cast<void*>(kAddrDrawRenderScaleResampleLanczos),
-        reinterpret_cast<void*>(&Hooked_DrawRenderScaleResampleLanczos),
-        SafetyHookInline::StartDisabled);
-    if (!hookRes) {
-        log::Error("ResampleFix: failed to create SafetyHookInline for drawRenderScaleResampleLanczos at 0x%llX.",
-                   static_cast<unsigned long long>(kAddrDrawRenderScaleResampleLanczos));
-        g_installed.store(false, std::memory_order_release);
-        return;
-    }
-
-    *g_drawLanczosHook = std::move(*hookRes);
-    if (!(*g_drawLanczosHook).enable()) {
-        log::Error("ResampleFix: failed to enable SafetyHookInline for drawRenderScaleResampleLanczos at 0x%llX.",
-                   static_cast<unsigned long long>(kAddrDrawRenderScaleResampleLanczos));
-        g_drawLanczosHook->reset();
+    if (!ru::hooks::InstallInlineHook(
+            g_drawLanczosHook,
+            kAddrDrawRenderScaleResampleLanczos,
+            reinterpret_cast<void*>(&Hooked_DrawRenderScaleResampleLanczos),
+            "drawRenderScaleResampleLanczos")) {
         g_installed.store(false, std::memory_order_release);
         return;
     }

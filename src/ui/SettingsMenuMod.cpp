@@ -2725,21 +2725,7 @@ bool TryInstallInlineHook(
         return false;
     }
 
-    auto res = SafetyHookInline::create(
-        reinterpret_cast<void*>(targetAddr),
-        reinterpret_cast<void*>(detour),
-        SafetyHookInline::StartDisabled);
-    if (!res) {
-        log::Warn("SettingsMenuMod: failed to hook %s (0x%llX).", label, static_cast<unsigned long long>(targetAddr));
-        return false;
-    }
-    outHook = std::move(*res);
-    if (!outHook->enable()) {
-        log::Warn("SettingsMenuMod: failed to enable hook %s (0x%llX).", label, static_cast<unsigned long long>(targetAddr));
-        outHook->reset();
-        return false;
-    }
-    return true;
+    return ru::hooks::InstallInlineHook(outHook, targetAddr, reinterpret_cast<void*>(detour), label);
 }
 
 bool VerifyLeafFunctionAndPrologue(

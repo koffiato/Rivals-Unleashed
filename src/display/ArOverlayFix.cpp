@@ -955,21 +955,11 @@ void InstallArOverlayFix() {
     }
 
     g_shuttingDownArOverlay.store(false, std::memory_order_release);
-    auto res = SafetyHookInline::create(
-        reinterpret_cast<void*>(kAddrRacingFeaturesDrawArOverlays),
-        reinterpret_cast<void*>(&Hooked_RacingFeaturesDrawArOverlays),
-        SafetyHookInline::StartDisabled);
-    if (!res) {
-        log::Warn("ArOverlayFix: failed to hook RacingFeatures::drawAROverlays at 0x%llX.",
-                  static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlays));
-        g_installed.store(false, std::memory_order_release);
-        return;
-    }
-    g_drawArOverlaysHook = std::move(*res);
-    if (!g_drawArOverlaysHook->enable()) {
-        log::Warn("ArOverlayFix: failed to enable RacingFeatures::drawAROverlays hook at 0x%llX.",
-                  static_cast<unsigned long long>(kAddrRacingFeaturesDrawArOverlays));
-        g_drawArOverlaysHook->reset();
+    if (!ru::hooks::InstallInlineHook(
+            g_drawArOverlaysHook,
+            kAddrRacingFeaturesDrawArOverlays,
+            reinterpret_cast<void*>(&Hooked_RacingFeaturesDrawArOverlays),
+            "RacingFeatures::drawAROverlays")) {
         g_installed.store(false, std::memory_order_release);
         return;
     }

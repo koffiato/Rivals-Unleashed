@@ -371,4 +371,81 @@ void HookTransaction::Rollback() noexcept {
     }
 }
 
+bool InstallInlineHook(
+    ru::NoDestruct<SafetyHookInline>& slot,
+    uintptr_t target,
+    void* detour,
+    const char* label) noexcept {
+    if (target == 0 || detour == nullptr) {
+        return false;
+    }
+    auto res = safetyhook::InlineHook::create(
+        reinterpret_cast<void*>(target), detour, safetyhook::InlineHook::StartDisabled);
+    if (!res) {
+        ru::log::Error(
+            "HookInstall: SafetyHookInline failed for %s @ 0x%llX.",
+            label ? label : "<unnamed>",
+            static_cast<unsigned long long>(target));
+        return false;
+    }
+    slot = std::move(*res);
+    if (const auto enableRes = slot->enable(); !enableRes) {
+        slot->reset();
+        ru::log::Error(
+            "HookInstall: SafetyHookInline enable failed for %s @ 0x%llX.",
+            label ? label : "<unnamed>",
+            static_cast<unsigned long long>(target));
+        return false;
+    }
+    return true;
+}
+
+bool InstallInlineHookVerified(
+    ru::NoDestruct<SafetyHookInline>& slot,
+    uintptr_t target,
+    uintptr_t expectedEnd,
+    const uint8_t* prologue,
+    size_t prologueLen,
+    void* detour,
+    const char* label,
+    bool exactEnd) noexcept {
+    if (!VerifyFunctionPdataAndPrologue(target, expectedEnd, prologue, prologueLen, label, exactEnd)) {
+        return false;
+    }
+    return InstallInlineHook(slot, target, detour, label);
+}
+
+bool InstallMidHook(
+    ru::NoDestruct<SafetyHookMid>& slot,
+    uintptr_t target,
+    safetyhook::MidHookFn detour,
+    const char* label) noexcept {
+    if (target == 0 || detour == nullptr) {
+        return false;
+    }
+    auto res = safetyhook::MidHook::create(reinterpret_cast<void*>(target), detour);
+    if (!res) {
+        ru::log::Error(
+            "HookInstall: SafetyHookMid failed for %s @ 0x%llX.",
+            label ? label : "<unnamed>",
+            static_cast<unsigned long long>(target));
+        return false;
+    }
+    slot = std::move(*res);
+    return true;
+}
+
+bool InstallMidHookVerified(
+    ru::NoDestruct<SafetyHookMid>& slot,
+    uintptr_t target,
+    const uint8_t* expectedBytes,
+    size_t expectedLen,
+    safetyhook::MidHookFn detour,
+    const char* label) noexcept {
+    if (!VerifyPrologueBytes(target, expectedBytes, expectedLen, label)) {
+        return false;
+    }
+    return InstallMidHook(slot, target, detour, label);
+}
+
 } // namespace ru::hooks

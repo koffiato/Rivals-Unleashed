@@ -155,16 +155,7 @@ bool InstallInlineHookStartDisabled(
     if (!target || !detour) {
         return false;
     }
-    auto res = SafetyHookInline::create(target, detour, SafetyHookInline::StartDisabled);
-    if (!res) {
-        return false;
-    }
-    outHook = std::move(*res);
-    if (!outHook->enable()) {
-        outHook->reset();
-        return false;
-    }
-    return true;
+    return ru::hooks::InstallInlineHook(outHook, reinterpret_cast<uintptr_t>(target), detour, "DisplayHub");
 }
 
 bool CreateApiHook(
@@ -1934,23 +1925,21 @@ void InstallDisplayHub() {
             ru::mem::IsMemoryReadable(kAddrPostMonitorSwitchFsCheck, sizeof(kSigPostMonitorSwitchFs)) &&
             std::memcmp(reinterpret_cast<const void*>(kAddrPostMonitorSwitchFsCheck), kSigPostMonitorSwitchFs, sizeof(kSigPostMonitorSwitchFs)) == 0;
         if (pdataOk && sig1Ok) {
-            auto h1 = safetyhook::MidHook::create(
-                reinterpret_cast<void*>(kAddrPostEnterFsCheck),
-                &OnPostEnterFullscreenMid);
-            bool ok = static_cast<bool>(h1);
+            const bool ok = ru::hooks::InstallMidHook(
+                g_postEnterFsMidHook,
+                kAddrPostEnterFsCheck,
+                &OnPostEnterFullscreenMid,
+                "Dx11RenderDevice::presentScreens(postEnterFs)");
             if (ok) {
-                g_postEnterFsMidHook = std::move(*h1);
                 g_postEnterFsHooked = true;
             }
             bool ok2 = false;
             if (ok && sig2Ok) {
-                auto h2 = safetyhook::MidHook::create(
-                    reinterpret_cast<void*>(kAddrPostMonitorSwitchFsCheck),
-                    &OnPostEnterFullscreenMid);
-                if (h2) {
-                    g_postMonitorSwitchFsMidHook = std::move(*h2);
-                    ok2 = true;
-                }
+                ok2 = ru::hooks::InstallMidHook(
+                    g_postMonitorSwitchFsMidHook,
+                    kAddrPostMonitorSwitchFsCheck,
+                    &OnPostEnterFullscreenMid,
+                    "Dx11RenderDevice::presentScreens(postMonitorSwitchFs)");
             }
             if (ok) {
                 ru::log::Info("Display: Armed post-SetFullscreenState(TRUE) Flip Model ResizeBuffers hooks (enter=1, monSwitch=%d).",

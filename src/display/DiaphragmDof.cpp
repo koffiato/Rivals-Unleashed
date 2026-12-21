@@ -3103,21 +3103,11 @@ void InstallDiaphragmDof() noexcept {
     }
 
     g_shuttingDown.store(false, std::memory_order_release);
-    auto hookRes = SafetyHookInline::create(
-        reinterpret_cast<void*>(kAddrDrawSpriteDof),
-        reinterpret_cast<void*>(&Hooked_DrawSpriteDof),
-        SafetyHookInline::StartDisabled);
-    if (!hookRes) {
-        log::Error("DiaphragmDof: failed to create SafetyHookInline for PostProcessSystem::drawSpriteDof at 0x%llX.",
-                   static_cast<unsigned long long>(kAddrDrawSpriteDof));
-        g_installed.store(false, std::memory_order_release);
-        return;
-    }
-    g_drawSpriteDofHook = std::move(*hookRes);
-    if (!g_drawSpriteDofHook->enable()) {
-        log::Error("DiaphragmDof: failed to enable SafetyHookInline for PostProcessSystem::drawSpriteDof at 0x%llX.",
-                   static_cast<unsigned long long>(kAddrDrawSpriteDof));
-        g_drawSpriteDofHook->reset();
+    if (!ru::hooks::InstallInlineHook(
+            g_drawSpriteDofHook,
+            kAddrDrawSpriteDof,
+            reinterpret_cast<void*>(&Hooked_DrawSpriteDof),
+            "PostProcessSystem::drawSpriteDof")) {
         g_installed.store(false, std::memory_order_release);
         return;
     }

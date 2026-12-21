@@ -45,6 +45,38 @@ bool VerifyFunctionPdataAndPrologue(
     const char* label,
     bool exactEnd = false) noexcept;
 
+// Standalone inline/mid hook installation helpers (StartDisabled -> enable -> reset on failure)
+// for single-site or lazy hooks outside a multi-site HookTransaction.
+bool InstallInlineHook(
+    ru::NoDestruct<SafetyHookInline>& slot,
+    uintptr_t target,
+    void* detour,
+    const char* label) noexcept;
+
+bool InstallInlineHookVerified(
+    ru::NoDestruct<SafetyHookInline>& slot,
+    uintptr_t target,
+    uintptr_t expectedEnd,
+    const uint8_t* prologue,
+    size_t prologueLen,
+    void* detour,
+    const char* label,
+    bool exactEnd = false) noexcept;
+
+bool InstallMidHook(
+    ru::NoDestruct<SafetyHookMid>& slot,
+    uintptr_t target,
+    safetyhook::MidHookFn detour,
+    const char* label) noexcept;
+
+bool InstallMidHookVerified(
+    ru::NoDestruct<SafetyHookMid>& slot,
+    uintptr_t target,
+    const uint8_t* expectedBytes,
+    size_t expectedLen,
+    safetyhook::MidHookFn detour,
+    const char* label) noexcept;
+
 // Stack-only RAII active-call counter guard paired with DrainActiveCalls().
 template <typename CounterT>
 class ScopedActiveCall {

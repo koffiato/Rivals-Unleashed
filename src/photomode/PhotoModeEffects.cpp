@@ -1278,21 +1278,7 @@ void InstallPhotoModeEffects() noexcept {
         if (!VerifyFunctionPdataAndPrologue(addr, minEnd, prologue, label)) {
             return false;
         }
-        auto res = safetyhook::InlineHook::create(
-            reinterpret_cast<void*>(addr), detour, safetyhook::InlineHook::StartDisabled);
-        if (!res) {
-            ru::log::Error("PhotoModeEffects: SafetyHookInline failed for %s @ 0x%llX.",
-                           label, static_cast<unsigned long long>(addr));
-            return false;
-        }
-        *slot = std::move(*res);
-        if (const auto enableRes = slot->enable(); !enableRes) {
-            slot->reset();
-            ru::log::Error("PhotoModeEffects: SafetyHookInline enable failed for %s @ 0x%llX.",
-                           label, static_cast<unsigned long long>(addr));
-            return false;
-        }
-        return true;
+        return ru::hooks::InstallInlineHook(slot, addr, detour, label);
     };
 
     g_lutHooksReady.store(false, std::memory_order_release);
