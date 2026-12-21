@@ -565,7 +565,7 @@ void OnListenerOffsetUpdaterRegister(SafetyHookContext& ctx) {
     ctx.r8 = kUpdatePassPostFrame;
 }
 
-void __fastcall Hook_ListenerOffsetUpdater_Update(void* self, const void* updateInfo) {
+void __fastcall Hooked_ListenerOffsetUpdater_Update(void* self, const void* updateInfo) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     for (float& v : g_stagedListenerMgr.listenerOffset) {
         v = 0.0f;
@@ -643,7 +643,7 @@ void InstallListenerOffsetPostFrameFix() {
         !tx.AddMid(g_soundMgrCommitOffsetHook, kAddrSoundManagerPostWaitAudio, &OnSoundManagerCommitListenerOffset, "SoundManagerPostWaitAudio") ||
         !tx.AddMid(g_soundMgrAddOffsetHook, kAddrSoundManagerAddListenerOff, &OnSoundManagerAddListenerOffset, "SoundManagerAddListenerOffset") ||
         !tx.AddVtablePatch(kVtableSlotListenerOffsetUpdate,
-                           reinterpret_cast<void*>(&Hook_ListenerOffsetUpdater_Update),
+                           reinterpret_cast<void*>(&Hooked_ListenerOffsetUpdater_Update),
                            &origListenerUpdate,
                            "ClientListenerOffsetEntityUpdater::vt[2]")) {
         tx.Rollback();
@@ -747,7 +747,7 @@ void OnVehAudioUpdaterCreated(SafetyHookContext& ctx) {
     RegisterVehAudioUpdaterPostFrame(reinterpret_cast<void*>(ctx.rdi));
 }
 
-void* __fastcall Hook_VehAudioUpdater_Dtor(void* self, uintptr_t flags) {
+void* __fastcall Hooked_VehAudioUpdater_Dtor(void* self, uintptr_t flags) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     void* expected = self;
     if (g_vehAudioPostFrameUpdater.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel) &&
@@ -773,14 +773,14 @@ bool ValidateSimpleUpdaterSpan(void** begin, void** end) noexcept {
                                reinterpret_cast<const uint8_t*>(begin)) <= 4096U;
 }
 
-void* __fastcall Hook_VehAudioEntity_Dtor(void* self, uintptr_t flags) {
+void* __fastcall Hooked_VehAudioEntity_Dtor(void* self, uintptr_t flags) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     g_wheelAudioStates->Erase(self);
     const FnVehAudioEntityDtor orig = g_origVehAudioEntityDtor.load(std::memory_order_acquire);
     return orig ? orig(self, flags) : nullptr;
 }
 
-void __fastcall Hook_VehAudioUpdater_Update(void* self, const fb::UpdateInfo* info) {
+void __fastcall Hooked_VehAudioUpdater_Update(void* self, const fb::UpdateInfo* info) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     if (!info) {
         if (const FnVehAudioUpdaterUpdate orig = g_origVehAudioUpdaterUpdate.load(std::memory_order_acquire)) {
@@ -887,15 +887,15 @@ void InstallVehicleAudioLogicWheelInterpFix() {
     tx.SetDrainCounter(&g_activeHookCalls, 200);
     if (!tx.AddMid(g_vehAudioUpdaterRegHook, kAddrVehAudioLogicUpdaterRegHook, &OnVehAudioUpdaterCreated, "VehAudioLogicUpdaterReg") ||
         !tx.AddVtablePatch(kVtableSlotVehAudioUpdaterDtor,
-                           reinterpret_cast<void*>(&Hook_VehAudioUpdater_Dtor),
+                           reinterpret_cast<void*>(&Hooked_VehAudioUpdater_Dtor),
                            &origUpdaterDtor,
                            "VehAudioUpdater::dtor") ||
         !tx.AddVtablePatch(kVtableSlotVehAudioUpdaterUpdate,
-                           reinterpret_cast<void*>(&Hook_VehAudioUpdater_Update),
+                           reinterpret_cast<void*>(&Hooked_VehAudioUpdater_Update),
                            &origUpdaterUpdate,
                            "VehAudioUpdater::update") ||
         !tx.AddVtablePatch(kVtableSlotVehAudioEntityDtor,
-                           reinterpret_cast<void*>(&Hook_VehAudioEntity_Dtor),
+                           reinterpret_cast<void*>(&Hooked_VehAudioEntity_Dtor),
                            &origEntityDtor,
                            "VehAudioEntity::dtor")) {
         tx.Rollback();
@@ -1670,7 +1670,7 @@ void OnVehicleEffectPush(SafetyHookContext& ctx) {
     ReleaseSRWLockExclusive(&g_vehEffectDedupLock);
 }
 
-void __fastcall Hook_VehAutoClear(void* self) {
+void __fastcall Hooked_VehAutoClear(void* self) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     if (*g_vehAutoClearHook) {
         g_vehAutoClearHook->call<void>(self);
@@ -1680,7 +1680,7 @@ void __fastcall Hook_VehAutoClear(void* self) {
     }
 }
 
-void* __fastcall Hook_VehAutoDtor(void* self, uint32_t flags) {
+void* __fastcall Hooked_VehAutoDtor(void* self, uint32_t flags) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     if (self != nullptr) {
         ClearVehEffectDedupForComp(reinterpret_cast<uintptr_t>(self));
@@ -1703,8 +1703,8 @@ void InstallVehicleEffectDedupFix() {
         !tx.AddMidVerified(g_vehEffectPush1Hook, kAddrVehEffectPush1, kExpectedVehEffectPush1, sizeof(kExpectedVehEffectPush1), &OnVehicleEffectPush<0x1A0u>, "VehicleEffectEntity::push1(RPM)") ||
         !tx.AddMidVerified(g_vehEffectPush2Hook, kAddrVehEffectPush2, kExpectedVehEffectPush2, sizeof(kExpectedVehEffectPush2), &OnVehicleEffectPush<0x1C0u>, "VehicleEffectEntity::push2(Load)") ||
         !tx.AddMidVerified(g_vehEffectPush3Hook, kAddrVehEffectPush3, kExpectedVehEffectPush3, sizeof(kExpectedVehEffectPush3), &OnVehicleEffectPush<0x1E0u>, "VehicleEffectEntity::push3(ForceLoad)") ||
-        !tx.AddInlineVerified(g_vehAutoClearHook, kAddrVehAutoClear, kAddrVehAutoClearEnd, kExpectedVehAutoClear, sizeof(kExpectedVehAutoClear), reinterpret_cast<void*>(&Hook_VehAutoClear), "ClientRaceVehicleAutomationComponent::vfunc_44", true) ||
-        !tx.AddInlineVerified(g_vehAutoDtorHook, kAddrVehAutoDtor, kAddrVehAutoDtorEnd, kExpectedVehAutoDtor, sizeof(kExpectedVehAutoDtor), reinterpret_cast<void*>(&Hook_VehAutoDtor), "ClientRaceVehicleAutomationComponent::dtor", true)) {
+        !tx.AddInlineVerified(g_vehAutoClearHook, kAddrVehAutoClear, kAddrVehAutoClearEnd, kExpectedVehAutoClear, sizeof(kExpectedVehAutoClear), reinterpret_cast<void*>(&Hooked_VehAutoClear), "ClientRaceVehicleAutomationComponent::vfunc_44", true) ||
+        !tx.AddInlineVerified(g_vehAutoDtorHook, kAddrVehAutoDtor, kAddrVehAutoDtorEnd, kExpectedVehAutoDtor, sizeof(kExpectedVehAutoDtor), reinterpret_cast<void*>(&Hooked_VehAutoDtor), "ClientRaceVehicleAutomationComponent::dtor", true)) {
         tx.Rollback();
         log::Warn("GinsuAudioFix: VehicleEffectEntity dedup hook verification failed; rolled back.");
         return;

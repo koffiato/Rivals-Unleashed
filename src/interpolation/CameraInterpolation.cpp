@@ -80,8 +80,8 @@ struct alignas(16) CinebotInterpState {
 static_assert(offsetof(fb::CinebotCameraShot, safeTarget) == 0x90, "Unexpected CinebotCameraShot::safeTarget offset");
 static_assert(offsetof(fb::CinebotCameraShot, safeTargetValid) == 0xA0, "Unexpected CinebotCameraShot::safeTargetValid offset");
 
-ru::NoDestruct<ru::SideTable<CinebotCameraNative, CinebotInterpState>> s_cameraStates{};
-static_assert(std::is_trivially_destructible_v<decltype(s_cameraStates)>);
+ru::NoDestruct<ru::SideTable<CinebotCameraNative, CinebotInterpState>> g_cameraStates{};
+static_assert(std::is_trivially_destructible_v<decltype(g_cameraStates)>);
 
 using DtorFn = void*(__fastcall*)(CinebotCameraNative*, uintptr_t);
 using CameraActivateFn = void(__fastcall*)(CinebotCameraNative*);
@@ -570,7 +570,7 @@ bool ShouldSuppressRedundantCinebotStateStartSeh(const void* stateEntity, const 
 
 std::atomic<uint32_t> g_activeCameraHookCalls{0};
 
-void __fastcall Hook_CinebotStateLogicEntity_OnEvent(void* self, const void* entityEvent) {
+void __fastcall Hooked_CinebotStateLogicEntity_OnEvent(void* self, const void* entityEvent) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     // Returning from child submenus in Hideout (GAME, PC SETTINGS, AUDIO, CONTROLS, KEYBOARD, EXTRAS,
     // or Profile/Autolog submenus) re-enters the parent hub and re-fires Start (0x0C9380A2) on the
@@ -603,7 +603,7 @@ inline bool IsVisualFrameInterpolationEnabled() {
     return container && *reinterpret_cast<const bool*>(container + 0xCA);
 }
 
-CinebotCameraNative* __fastcall Hook_CinebotCamera_Ctor(
+CinebotCameraNative* __fastcall Hooked_CinebotCamera_Ctor(
     CinebotCameraNative* self,
     fb::Camera::CreationInfo& info,
     const CinebotCameraData& cameraData) {
@@ -613,26 +613,26 @@ CinebotCameraNative* __fastcall Hook_CinebotCamera_Ctor(
               self, info, cameraData)
         : nullptr;
     if (result) {
-        s_cameraStates->WithOrCreateMut(result, [](CinebotInterpState& st) {
+        g_cameraStates->WithOrCreateMut(result, [](CinebotInterpState& st) {
             st = CinebotInterpState{};
         });
     }
     return result;
 }
 
-void* __fastcall Hook_CinebotCamera_Dtor(CinebotCameraNative* self, uintptr_t flags) {
+void* __fastcall Hooked_CinebotCamera_Dtor(CinebotCameraNative* self, uintptr_t flags) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     if (self) {
-        s_cameraStates->Erase(self);
+        g_cameraStates->Erase(self);
     }
     const DtorFn orig = o_dtor.load(std::memory_order_acquire);
     return orig ? orig(self, flags) : nullptr;
 }
 
-void __fastcall Hook_CinebotCamera_OnActivate(CinebotCameraNative* self) {
+void __fastcall Hooked_CinebotCamera_OnActivate(CinebotCameraNative* self) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     if (self) {
-        s_cameraStates->WithOrCreateMut(self, [](CinebotInterpState& st) {
+        g_cameraStates->WithOrCreateMut(self, [](CinebotInterpState& st) {
             MarkCameraDiscontinuity(st);
         });
     }
@@ -641,10 +641,10 @@ void __fastcall Hook_CinebotCamera_OnActivate(CinebotCameraNative* self) {
     }
 }
 
-void __fastcall Hook_CinebotCamera_OnDeactivate(CinebotCameraNative* self) {
+void __fastcall Hooked_CinebotCamera_OnDeactivate(CinebotCameraNative* self) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     if (self) {
-        s_cameraStates->WithOrCreateMut(self, [](CinebotInterpState& st) {
+        g_cameraStates->WithOrCreateMut(self, [](CinebotInterpState& st) {
             MarkCameraDiscontinuity(st);
         });
     }
@@ -653,10 +653,10 @@ void __fastcall Hook_CinebotCamera_OnDeactivate(CinebotCameraNative* self) {
     }
 }
 
-void __fastcall Hook_CinebotCamera_ResetState(CinebotCameraNative* self) {
+void __fastcall Hooked_CinebotCamera_ResetState(CinebotCameraNative* self) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     if (self) {
-        s_cameraStates->WithOrCreateMut(self, [](CinebotInterpState& st) {
+        g_cameraStates->WithOrCreateMut(self, [](CinebotInterpState& st) {
             MarkCameraDiscontinuity(st);
         });
     }
@@ -665,13 +665,13 @@ void __fastcall Hook_CinebotCamera_ResetState(CinebotCameraNative* self) {
     }
 }
 
-void __fastcall Hook_CinebotCamera_PostSimUpdate(CinebotCameraNative* self, const fb::CameraUpdateInfo& info) {
+void __fastcall Hooked_CinebotCamera_PostSimUpdate(CinebotCameraNative* self, const fb::CameraUpdateInfo& info) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     if (!self) {
         return;
     }
     const bool enableInterp = IsVisualFrameInterpolationEnabled();
-    s_cameraStates->WithOrCreateMut(self, [enableInterp](CinebotInterpState& st) {
+    g_cameraStates->WithOrCreateMut(self, [enableInterp](CinebotInterpState& st) {
         st.useFrameInterpolation = enableInterp;
     });
     if (enableInterp && *g_postFrameUpdateHook) {
@@ -859,7 +859,7 @@ void ResetPrimaryPrevViewOnCutSeh(uintptr_t gameRenderer) noexcept {
     }
 }
 
-void __fastcall Hook_GameRenderer_UpdateRenderViews(
+void __fastcall Hooked_GameRenderer_UpdateRenderViews(
     uintptr_t self,
     uint32_t viewCount,
     uintptr_t viewsArray) {
@@ -909,7 +909,7 @@ void RestorePhotoModeCameraProps(CinebotCameraNative* self, CinebotInterpState& 
     st.hasSavedPhotoModeProps = false;
 }
 
-void __fastcall Hook_ClientCameraView_PostFrameUpdate(
+void __fastcall Hooked_ClientCameraView_PostFrameUpdate(
     void* view,
     float simDt,
     float filteredDt,
@@ -974,15 +974,15 @@ void SyncPhotoModeExitDiscontinuity(CinebotCameraNative* self, CinebotInterpStat
     }
 }
 
-void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, const fb::CameraUpdateInfo& info) {
+void __fastcall Hooked_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, const fb::CameraUpdateInfo& info) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     if (!self) {
         return;
     }
-    auto stPtr = s_cameraStates->FindShared(self);
+    auto stPtr = g_cameraStates->FindShared(self);
     if (!stPtr) {
-        s_cameraStates->WithOrCreateMut(self, [](CinebotInterpState&) {});
-        stPtr = s_cameraStates->FindShared(self);
+        g_cameraStates->WithOrCreateMut(self, [](CinebotInterpState&) {});
+        stPtr = g_cameraStates->FindShared(self);
         if (!stPtr) {
             return;
         }
@@ -1169,16 +1169,16 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
     }
 }
 
-void __fastcall Hook_CinebotCamera_CommitShot(CinebotCameraNative* self, const fb::CinebotCameraShot& shot) {
+void __fastcall Hooked_CinebotCamera_CommitShot(CinebotCameraNative* self, const fb::CinebotCameraShot& shot) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCameraHookCalls);
     if (!self || !shot.valid) {
         return;
     }
 
-    auto stPtr = s_cameraStates->FindShared(self);
+    auto stPtr = g_cameraStates->FindShared(self);
     if (!stPtr) {
-        s_cameraStates->WithOrCreateMut(self, [](CinebotInterpState&) {});
-        stPtr = s_cameraStates->FindShared(self);
+        g_cameraStates->WithOrCreateMut(self, [](CinebotInterpState&) {});
+        stPtr = g_cameraStates->FindShared(self);
         if (!stPtr) {
             return;
         }
@@ -1780,7 +1780,7 @@ void InstallCameraInterpolation() {
     // as re-firing Start (0x0C9380A2) on an already-top-active mode is a vanilla Hideout camera bug.
     InstallVerifiedSafetyHook(
         kAddrCinebotStateLogicOnEvent,
-        reinterpret_cast<void*>(&Hook_CinebotStateLogicEntity_OnEvent),
+        reinterpret_cast<void*>(&Hooked_CinebotStateLogicEntity_OnEvent),
         g_stateLogicOnEventHook,
         "CinebotStateLogicEntity::onEvent",
         kPrologStateLogicOnEvent);
@@ -1820,7 +1820,7 @@ void InstallCameraInterpolation() {
 
     InstallVerifiedSafetyHook(
         kAddrClientCameraViewPostFrame,
-        reinterpret_cast<void*>(&Hook_ClientCameraView_PostFrameUpdate),
+        reinterpret_cast<void*>(&Hooked_ClientCameraView_PostFrameUpdate),
         g_clientCameraViewPostFrameHook,
         "ClientCameraView::postFrameUpdate",
         kPrologClientCameraViewPostFrame,
@@ -1828,7 +1828,7 @@ void InstallCameraInterpolation() {
 
     InstallVerifiedSafetyHook(
         kAddrGameRendererUpdateRenderViews,
-        reinterpret_cast<void*>(&Hook_GameRenderer_UpdateRenderViews),
+        reinterpret_cast<void*>(&Hooked_GameRenderer_UpdateRenderViews),
         g_updateRenderViewsHook,
         "GameRenderer::updateRenderViews",
         kPrologGameRendererUpdateRenderViews,
@@ -1887,7 +1887,7 @@ void InstallCameraInterpolation() {
             0x1400EFAEDULL,
             nullptr,
             0,
-            reinterpret_cast<void*>(&Hook_CinebotCamera_Ctor),
+            reinterpret_cast<void*>(&Hooked_CinebotCamera_Ctor),
             "CinebotCamera::ctor",
             true) ||
         !tx.AddInlineVerified(
@@ -1896,7 +1896,7 @@ void InstallCameraInterpolation() {
             kAddrCinebotCameraResetStateEnd,
             kPrologCinebotResetState,
             sizeof(kPrologCinebotResetState),
-            reinterpret_cast<void*>(&Hook_CinebotCamera_ResetState),
+            reinterpret_cast<void*>(&Hooked_CinebotCamera_ResetState),
             "CinebotCamera::resetState",
             true) ||
         !tx.AddInlineVerified(
@@ -1905,7 +1905,7 @@ void InstallCameraInterpolation() {
             0x1400F7DFCULL,
             kPrologCinebotPostFrameUpdate,
             sizeof(kPrologCinebotPostFrameUpdate),
-            reinterpret_cast<void*>(&Hook_CinebotCamera_PostFrameUpdate),
+            reinterpret_cast<void*>(&Hooked_CinebotCamera_PostFrameUpdate),
             "CinebotCamera::postFrameUpdate",
             true) ||
         !tx.AddInlineVerified(
@@ -1914,13 +1914,13 @@ void InstallCameraInterpolation() {
             0x1400F481CULL,
             nullptr,
             0,
-            reinterpret_cast<void*>(&Hook_CinebotCamera_CommitShot),
+            reinterpret_cast<void*>(&Hooked_CinebotCamera_CommitShot),
             "CinebotCamera::commitShot",
             true) ||
-        !tx.AddVtablePatch(kCinebotCameraVtDtor, reinterpret_cast<void*>(&Hook_CinebotCamera_Dtor), &origDtor, "CinebotCamera::vt[3]_dtor") ||
-        !tx.AddVtablePatch(kCinebotCameraVtPostSimUpdate, reinterpret_cast<void*>(&Hook_CinebotCamera_PostSimUpdate), nullptr, "CinebotCamera::vt[15]_postSim") ||
-        !tx.AddVtablePatch(kCinebotCameraVtOnActivate, reinterpret_cast<void*>(&Hook_CinebotCamera_OnActivate), &origOnActivate, "CinebotCamera::vt[21]_onActivate") ||
-        !tx.AddVtablePatch(kCinebotCameraVtOnDeactivate, reinterpret_cast<void*>(&Hook_CinebotCamera_OnDeactivate), &origOnDeact, "CinebotCamera::vt[22]_onDeactivate")) {
+        !tx.AddVtablePatch(kCinebotCameraVtDtor, reinterpret_cast<void*>(&Hooked_CinebotCamera_Dtor), &origDtor, "CinebotCamera::vt[3]_dtor") ||
+        !tx.AddVtablePatch(kCinebotCameraVtPostSimUpdate, reinterpret_cast<void*>(&Hooked_CinebotCamera_PostSimUpdate), nullptr, "CinebotCamera::vt[15]_postSim") ||
+        !tx.AddVtablePatch(kCinebotCameraVtOnActivate, reinterpret_cast<void*>(&Hooked_CinebotCamera_OnActivate), &origOnActivate, "CinebotCamera::vt[21]_onActivate") ||
+        !tx.AddVtablePatch(kCinebotCameraVtOnDeactivate, reinterpret_cast<void*>(&Hooked_CinebotCamera_OnDeactivate), &origOnDeact, "CinebotCamera::vt[22]_onDeactivate")) {
         tx.Rollback();
         o_dtor.store(nullptr, std::memory_order_release);
         o_onActivate.store(nullptr, std::memory_order_release);
@@ -1998,7 +1998,7 @@ bool TryEvaluateInterpolatedCameraTransform(
         ru::state::IsSimulationPaused()) {
         return false;
     }
-    const auto stPtr = s_cameraStates->FindShared(
+    const auto stPtr = g_cameraStates->FindShared(
         const_cast<CinebotCameraNative*>(reinterpret_cast<const CinebotCameraNative*>(cameraPtr)));
     if (!stPtr) {
         return false;

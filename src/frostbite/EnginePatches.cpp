@@ -122,7 +122,7 @@ std::atomic<bool>                g_sessionStatsPassPatchApplied{false};
 std::atomic<bool>                g_readOnlyDepthPatchApplied{false};
 std::atomic<uint32_t>            g_activePatchCalls{0};
 
-void MidHook_GameTimeMode4Clamp(SafetyHookContext& ctx) {
+void OnGameTimeMode4ClampMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePatchCalls);
     ctx.xmm7.f64[0] = 0.0;
 }
@@ -142,7 +142,7 @@ uint8_t ReadWorldRendererRoDepthFlagSeh(uintptr_t worldRendererAddr) noexcept {
     }
 }
 
-void MidHook_PrepareViewDecalVolRoDepth(SafetyHookContext& ctx) {
+void OnPrepareViewDecalVolRoDepthMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePatchCalls);
     if (ReadWorldRendererRoDepthFlagSeh(static_cast<uintptr_t>(ctx.rsi)) != 0u) {
         ctx.rax = (ctx.rax & ~0xFFULL) | 1ULL;
@@ -195,7 +195,7 @@ void InstallEnginePatches() {
                 kAddrGameTimeMode4NonSimCalc,
                 kBytesGameTimeMode4NonSimCalc,
                 sizeof(kBytesGameTimeMode4NonSimCalc),
-                &MidHook_GameTimeMode4Clamp,
+                &OnGameTimeMode4ClampMid,
                 "GameTime::tick Mode 4 avgSimFrameTime clamp bypass")) {
             tx.Commit();
             okMode4Clamp = true;
@@ -275,7 +275,7 @@ void InstallEnginePatches() {
                 kAddrPrepareViewDecalVolRoDepth,
                 kBytesPrepareViewDecalVolRoDepth,
                 sizeof(kBytesPrepareViewDecalVolRoDepth),
-                &MidHook_PrepareViewDecalVolRoDepth,
+                &OnPrepareViewDecalVolRoDepthMid,
                 "WorldRenderer::prepareView DecalVolume read-only DSV") &&
             tx.AddBytePatchVerified(
                 kAddrWorldRendererCtorRoDepth,

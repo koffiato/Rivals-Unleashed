@@ -150,7 +150,7 @@ float ComputeLodDissolveFactorSeh(uintptr_t meshData, float distance) noexcept {
     }
 }
 
-float __fastcall Hook_ComputeLodDissolveFactor(uintptr_t /*self*/, uintptr_t meshData, float distance) {
+float __fastcall Hooked_ComputeLodDissolveFactor(uintptr_t /*self*/, uintptr_t meshData, float distance) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVegCalls);
     return ComputeLodDissolveFactorSeh(meshData, distance);
 }
@@ -218,7 +218,7 @@ void InstallVegetationFix() {
                 kAddrComputeLodDissolveEnd,
                 kPrologComputeLodDissolve,
                 sizeof(kPrologComputeLodDissolve),
-                reinterpret_cast<void*>(&Hook_ComputeLodDissolveFactor),
+                reinterpret_cast<void*>(&Hooked_ComputeLodDissolveFactor),
                 "VegetationRenderer::computeLodDissolveFactor",
                 true)) {
             tx.Commit();

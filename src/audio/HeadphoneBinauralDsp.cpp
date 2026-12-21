@@ -138,20 +138,20 @@ inline float TransparentSoftClip(float x, float threshold, float headroom) noexc
 HeadphoneBinauralDsp::HeadphoneBinauralDsp()
 {
     ClearState();
-    resetRequested_.store(false, std::memory_order_relaxed);
+    m_resetRequested.store(false, std::memory_order_relaxed);
 }
 
 void HeadphoneBinauralDsp::Reset()
 {
     // Lock-free, wait-free thread-safe reset request.
     // Applied synchronously at the start of the next Process() invocation.
-    resetRequested_.store(true, std::memory_order_release);
+    m_resetRequested.store(true, std::memory_order_release);
 }
 
 void HeadphoneBinauralDsp::ClearState()
 {
     for (int s = 0; s < kNumSpatialSpeakers; ++s) {
-        SpeakerState& st = speakers_[s];
+        SpeakerState& st = m_speakers[s];
         st.lr4 = {};
         std::memset(st.itdBuf, 0, sizeof(st.itdBuf));
         st.itdWriteIdx = 0;
@@ -159,19 +159,19 @@ void HeadphoneBinauralDsp::ClearState()
         std::memset(st.firBufContra, 0, sizeof(st.firBufContra));
     }
 
-    centerLr4_ = {};
-    lfeLr4_    = {};
+    m_centerLr4 = {};
+    m_lfeLr4    = {};
 
-    std::memset(erBufL_, 0, sizeof(erBufL_));
-    std::memset(erBufR_, 0, sizeof(erBufR_));
-    erLpfStateL_ = 0.0f;
-    erLpfStateR_ = 0.0f;
-    erWriteIdx_  = 0;
+    std::memset(m_erBufL, 0, sizeof(m_erBufL));
+    std::memset(m_erBufR, 0, sizeof(m_erBufR));
+    m_erLpfStateL = 0.0f;
+    m_erLpfStateR = 0.0f;
+    m_erWriteIdx  = 0;
 
-    limiterEnv_  = 0.0f;
+    m_limiterEnv  = 0.0f;
 
-    std::memset(accL_, 0, sizeof(accL_));
-    std::memset(accR_, 0, sizeof(accR_));
+    std::memset(m_accL, 0, sizeof(m_accL));
+    std::memset(m_accR, 0, sizeof(m_accR));
 }
 
 void HeadphoneBinauralDsp::ProcessSpeaker(SpeakerState& st, const float* in, int chunkFrames,
@@ -242,8 +242,8 @@ void HeadphoneBinauralDsp::ProcessChunk(const float* inFL,  const float* inC,  c
                                         const float* dryAddL, const float* dryAddR,
                                         float* outL, float* outR, int chunkFrames)
 {
-    std::memset(accL_, 0, static_cast<size_t>(chunkFrames) * sizeof(float));
-    std::memset(accR_, 0, static_cast<size_t>(chunkFrames) * sizeof(float));
+    std::memset(m_accL, 0, static_cast<size_t>(chunkFrames) * sizeof(float));
+    std::memset(m_accR, 0, static_cast<size_t>(chunkFrames) * sizeof(float));
 
     // 1. Center (0 deg): 1400 Hz LR4 phase-matched all-pass (-6.02 dB / 0.5000f, 0.000 dB flat,
     //    0 ms ITD), phase-aligned with FL/FR through the crossover so C + FL/FR panning sums
@@ -251,74 +251,74 @@ void HeadphoneBinauralDsp::ProcessChunk(const float* inFL,  const float* inC,  c
     for (int i = 0; i < chunkFrames; ++i) {
         const double x = (inC != nullptr) ? static_cast<double>(SanitizeSample(inC[i])) : 0.0;
         const double lp1 = RunBiquadDf2T(x, kLr4LpB0, kLr4LpB1, kLr4LpB2,
-                                         kLr4A1, kLr4A2, centerLr4_.lp1.z1, centerLr4_.lp1.z2);
+                                         kLr4A1, kLr4A2, m_centerLr4.lp1.z1, m_centerLr4.lp1.z2);
         const double lp  = RunBiquadDf2T(lp1, kLr4LpB0, kLr4LpB1, kLr4LpB2,
-                                         kLr4A1, kLr4A2, centerLr4_.lp2.z1, centerLr4_.lp2.z2);
+                                         kLr4A1, kLr4A2, m_centerLr4.lp2.z1, m_centerLr4.lp2.z2);
         const double hp1 = RunBiquadDf2T(x, kLr4HpB0, kLr4HpB1, kLr4HpB2,
-                                         kLr4A1, kLr4A2, centerLr4_.hp1.z1, centerLr4_.hp1.z2);
+                                         kLr4A1, kLr4A2, m_centerLr4.hp1.z1, m_centerLr4.hp1.z2);
         const double hp  = RunBiquadDf2T(hp1, kLr4HpB0, kLr4HpB1, kLr4HpB2,
-                                         kLr4A1, kLr4A2, centerLr4_.hp2.z1, centerLr4_.hp2.z2);
+                                         kLr4A1, kLr4A2, m_centerLr4.hp2.z1, m_centerLr4.hp2.z2);
         const float c = static_cast<float>(lp + hp) * hrir::kCenterGain;
-        accL_[i] += c;
-        accR_[i] += c;
+        m_accL[i] += c;
+        m_accR[i] += c;
     }
-    centerLr4_.lp1.z1 = FlushDenormalDouble(centerLr4_.lp1.z1);
-    centerLr4_.lp1.z2 = FlushDenormalDouble(centerLr4_.lp1.z2);
-    centerLr4_.lp2.z1 = FlushDenormalDouble(centerLr4_.lp2.z1);
-    centerLr4_.lp2.z2 = FlushDenormalDouble(centerLr4_.lp2.z2);
-    centerLr4_.hp1.z1 = FlushDenormalDouble(centerLr4_.hp1.z1);
-    centerLr4_.hp1.z2 = FlushDenormalDouble(centerLr4_.hp1.z2);
-    centerLr4_.hp2.z1 = FlushDenormalDouble(centerLr4_.hp2.z1);
-    centerLr4_.hp2.z2 = FlushDenormalDouble(centerLr4_.hp2.z2);
+    m_centerLr4.lp1.z1 = FlushDenormalDouble(m_centerLr4.lp1.z1);
+    m_centerLr4.lp1.z2 = FlushDenormalDouble(m_centerLr4.lp1.z2);
+    m_centerLr4.lp2.z1 = FlushDenormalDouble(m_centerLr4.lp2.z1);
+    m_centerLr4.lp2.z2 = FlushDenormalDouble(m_centerLr4.lp2.z2);
+    m_centerLr4.hp1.z1 = FlushDenormalDouble(m_centerLr4.hp1.z1);
+    m_centerLr4.hp1.z2 = FlushDenormalDouble(m_centerLr4.hp1.z2);
+    m_centerLr4.hp2.z1 = FlushDenormalDouble(m_centerLr4.hp2.z1);
+    m_centerLr4.hp2.z2 = FlushDenormalDouble(m_centerLr4.hp2.z2);
 
     // 2. LFE: bypasses HRTF FIR and routes through the same 1400 Hz LR4 phase-matched all-pass
     //    (-9.03 dB / 0.3536f, 0.000 dB flat) into L & R for constructive low-end summing.
     for (int i = 0; i < chunkFrames; ++i) {
         const double x = (inLFE != nullptr) ? static_cast<double>(SanitizeSample(inLFE[i])) : 0.0;
         const double lp1 = RunBiquadDf2T(x, kLr4LpB0, kLr4LpB1, kLr4LpB2,
-                                         kLr4A1, kLr4A2, lfeLr4_.lp1.z1, lfeLr4_.lp1.z2);
+                                         kLr4A1, kLr4A2, m_lfeLr4.lp1.z1, m_lfeLr4.lp1.z2);
         const double lp  = RunBiquadDf2T(lp1, kLr4LpB0, kLr4LpB1, kLr4LpB2,
-                                         kLr4A1, kLr4A2, lfeLr4_.lp2.z1, lfeLr4_.lp2.z2);
+                                         kLr4A1, kLr4A2, m_lfeLr4.lp2.z1, m_lfeLr4.lp2.z2);
         const double hp1 = RunBiquadDf2T(x, kLr4HpB0, kLr4HpB1, kLr4HpB2,
-                                         kLr4A1, kLr4A2, lfeLr4_.hp1.z1, lfeLr4_.hp1.z2);
+                                         kLr4A1, kLr4A2, m_lfeLr4.hp1.z1, m_lfeLr4.hp1.z2);
         const double hp  = RunBiquadDf2T(hp1, kLr4HpB0, kLr4HpB1, kLr4HpB2,
-                                         kLr4A1, kLr4A2, lfeLr4_.hp2.z1, lfeLr4_.hp2.z2);
+                                         kLr4A1, kLr4A2, m_lfeLr4.hp2.z1, m_lfeLr4.hp2.z2);
         const float lfe = static_cast<float>(lp + hp) * hrir::kLfeGain;
-        accL_[i] += lfe;
-        accR_[i] += lfe;
+        m_accL[i] += lfe;
+        m_accR[i] += lfe;
     }
-    lfeLr4_.lp1.z1 = FlushDenormalDouble(lfeLr4_.lp1.z1);
-    lfeLr4_.lp1.z2 = FlushDenormalDouble(lfeLr4_.lp1.z2);
-    lfeLr4_.lp2.z1 = FlushDenormalDouble(lfeLr4_.lp2.z1);
-    lfeLr4_.lp2.z2 = FlushDenormalDouble(lfeLr4_.lp2.z2);
-    lfeLr4_.hp1.z1 = FlushDenormalDouble(lfeLr4_.hp1.z1);
-    lfeLr4_.hp1.z2 = FlushDenormalDouble(lfeLr4_.hp1.z2);
-    lfeLr4_.hp2.z1 = FlushDenormalDouble(lfeLr4_.hp2.z1);
-    lfeLr4_.hp2.z2 = FlushDenormalDouble(lfeLr4_.hp2.z2);
+    m_lfeLr4.lp1.z1 = FlushDenormalDouble(m_lfeLr4.lp1.z1);
+    m_lfeLr4.lp1.z2 = FlushDenormalDouble(m_lfeLr4.lp1.z2);
+    m_lfeLr4.lp2.z1 = FlushDenormalDouble(m_lfeLr4.lp2.z1);
+    m_lfeLr4.lp2.z2 = FlushDenormalDouble(m_lfeLr4.lp2.z2);
+    m_lfeLr4.hp1.z1 = FlushDenormalDouble(m_lfeLr4.hp1.z1);
+    m_lfeLr4.hp1.z2 = FlushDenormalDouble(m_lfeLr4.hp1.z2);
+    m_lfeLr4.hp2.z1 = FlushDenormalDouble(m_lfeLr4.hp2.z1);
+    m_lfeLr4.hp2.z2 = FlushDenormalDouble(m_lfeLr4.hp2.z2);
 
     // 3. Six horizontal planar virtual speakers (+/-45, +/-110, +/-150 deg) with 1400 Hz LR4
     //    split-band ITD/pinna crossover on every speaker (zero HF comb filtering on rear beds).
     //    Left-side speakers (FL, RL, FRL): ipsi -> L, contra -> R.
     //    Right-side speakers (FR, RR, FRR): ipsi -> R, contra -> L.
-    ProcessSpeaker(speakers_[0], inFL,  chunkFrames, hrir::kItdDelay45,
-                   kHrir45IpsiRev.taps,  kHrir45ContraRev.taps,  accL_, accR_);
-    ProcessSpeaker(speakers_[1], inFR,  chunkFrames, hrir::kItdDelay45,
-                   kHrir45IpsiRev.taps,  kHrir45ContraRev.taps,  accR_, accL_);
-    ProcessSpeaker(speakers_[2], inRL,  chunkFrames, hrir::kItdDelay110,
-                   kHrir110IpsiRev.taps, kHrir110ContraRev.taps, accL_, accR_);
-    ProcessSpeaker(speakers_[3], inRR,  chunkFrames, hrir::kItdDelay110,
-                   kHrir110IpsiRev.taps, kHrir110ContraRev.taps, accR_, accL_);
-    ProcessSpeaker(speakers_[4], inFRL, chunkFrames, hrir::kItdDelay150,
-                   kHrir150IpsiRev.taps, kHrir150ContraRev.taps, accL_, accR_);
-    ProcessSpeaker(speakers_[5], inFRR, chunkFrames, hrir::kItdDelay150,
-                   kHrir150IpsiRev.taps, kHrir150ContraRev.taps, accR_, accL_);
+    ProcessSpeaker(m_speakers[0], inFL,  chunkFrames, hrir::kItdDelay45,
+                   kHrir45IpsiRev.taps,  kHrir45ContraRev.taps,  m_accL, m_accR);
+    ProcessSpeaker(m_speakers[1], inFR,  chunkFrames, hrir::kItdDelay45,
+                   kHrir45IpsiRev.taps,  kHrir45ContraRev.taps,  m_accR, m_accL);
+    ProcessSpeaker(m_speakers[2], inRL,  chunkFrames, hrir::kItdDelay110,
+                   kHrir110IpsiRev.taps, kHrir110ContraRev.taps, m_accL, m_accR);
+    ProcessSpeaker(m_speakers[3], inRR,  chunkFrames, hrir::kItdDelay110,
+                   kHrir110IpsiRev.taps, kHrir110ContraRev.taps, m_accR, m_accL);
+    ProcessSpeaker(m_speakers[4], inFRL, chunkFrames, hrir::kItdDelay150,
+                   kHrir150IpsiRev.taps, kHrir150ContraRev.taps, m_accL, m_accR);
+    ProcessSpeaker(m_speakers[5], inFRR, chunkFrames, hrir::kItdDelay150,
+                   kHrir150IpsiRev.taps, kHrir150ContraRev.taps, m_accR, m_accL);
 
     // 4. Subtle decorrelated early-reflection externalizer on surround channels (RL/RR/FRL/FRR).
     //    Pure feedforward (zero feedback / zero metallic ringing), 1-pole LPF @ 4.0 kHz,
     //    4 mutually-prime tap delays (9.60, 10.90, 13.15, 14.98 ms).
-    int erWr = erWriteIdx_;
-    float lpfL = erLpfStateL_;
-    float lpfR = erLpfStateR_;
+    int erWr = m_erWriteIdx;
+    float lpfL = m_erLpfStateL;
+    float lpfR = m_erLpfStateR;
     for (int i = 0; i < chunkFrames; ++i) {
         const float rl  = (inRL  != nullptr) ? SanitizeSample(inRL[i])  : 0.0f;
         const float rr  = (inRR  != nullptr) ? SanitizeSample(inRR[i])  : 0.0f;
@@ -331,41 +331,41 @@ void HeadphoneBinauralDsp::ProcessChunk(const float* inFL,  const float* inC,  c
         lpfL = kErLpfB * surrL + kErLpfA * lpfL;
         lpfR = kErLpfB * surrR + kErLpfA * lpfR;
 
-        erBufL_[erWr] = lpfL;
-        erBufR_[erWr] = lpfR;
+        m_erBufL[erWr] = lpfL;
+        m_erBufR[erWr] = lpfR;
 
-        const float erOutL = kErGainIpsi  * erBufL_[(erWr - kErTapIpsiL)  & kErBufMask]
-                           + kErGainXFeed * erBufR_[(erWr - kErTapXFeedL) & kErBufMask];
-        const float erOutR = kErGainIpsi  * erBufR_[(erWr - kErTapIpsiR)  & kErBufMask]
-                           + kErGainXFeed * erBufL_[(erWr - kErTapXFeedR) & kErBufMask];
+        const float erOutL = kErGainIpsi  * m_erBufL[(erWr - kErTapIpsiL)  & kErBufMask]
+                           + kErGainXFeed * m_erBufR[(erWr - kErTapXFeedL) & kErBufMask];
+        const float erOutR = kErGainIpsi  * m_erBufR[(erWr - kErTapIpsiR)  & kErBufMask]
+                           + kErGainXFeed * m_erBufL[(erWr - kErTapXFeedR) & kErBufMask];
 
-        accL_[i] += erOutL;
-        accR_[i] += erOutR;
+        m_accL[i] += erOutL;
+        m_accR[i] += erOutR;
 
         erWr = (erWr + 1) & kErBufMask;
     }
-    erWriteIdx_  = erWr;
-    erLpfStateL_ = FlushDenormalFloat(lpfL);
-    erLpfStateR_ = FlushDenormalFloat(lpfR);
+    m_erWriteIdx  = erWr;
+    m_erLpfStateL = FlushDenormalFloat(lpfL);
+    m_erLpfStateR = FlushDenormalFloat(lpfR);
 
     // 5. Optional post-binaural / pre-soft-clip dry stereo summing (Tier 2 non-diegetic bypass).
     if (dryAddL != nullptr) {
         for (int i = 0; i < chunkFrames; ++i) {
-            accL_[i] += SanitizeSample(dryAddL[i]);
+            m_accL[i] += SanitizeSample(dryAddL[i]);
         }
     }
     if (dryAddR != nullptr) {
         for (int i = 0; i < chunkFrames; ++i) {
-            accR_[i] += SanitizeSample(dryAddR[i]);
+            m_accR[i] += SanitizeSample(dryAddR[i]);
         }
     }
 
     // 6. Zero-latency stereo-linked peak-envelope limiter (0.92 ceiling, 60 ms smooth release)
     //    + C^2 safety soft-clipper (T = 0.95) keeping wet + dry peaks strictly within [-1.0, +1.0].
-    float limEnv = limiterEnv_;
+    float limEnv = m_limiterEnv;
     for (int i = 0; i < chunkFrames; ++i) {
-        const float rawL = SanitizeSample(accL_[i]);
-        const float rawR = SanitizeSample(accR_[i]);
+        const float rawL = SanitizeSample(m_accL[i]);
+        const float rawR = SanitizeSample(m_accR[i]);
         const float peak = std::max(std::fabs(rawL), std::fabs(rawR));
 
         const float decayed = limEnv * kLimiterReleaseCoeff;
@@ -376,7 +376,7 @@ void HeadphoneBinauralDsp::ProcessChunk(const float* inFL,  const float* inC,  c
         outL[i] = TransparentSoftClip(rawL * gain, kSoftClipThreshold, kSoftClipHeadroom);
         outR[i] = TransparentSoftClip(rawR * gain, kSoftClipThreshold, kSoftClipHeadroom);
     }
-    limiterEnv_ = FlushDenormalFloat(limEnv);
+    m_limiterEnv = FlushDenormalFloat(limEnv);
 }
 
 void HeadphoneBinauralDsp::Process(const float* const* chPtrs, int numChannels,
@@ -389,7 +389,7 @@ void HeadphoneBinauralDsp::Process(const float* const* chPtrs, int numChannels,
 
     const ScopedFtzDaz ftzGuard;
 
-    if (resetRequested_.exchange(false, std::memory_order_acquire)) {
+    if (m_resetRequested.exchange(false, std::memory_order_acquire)) {
         ClearState();
     }
 

@@ -423,15 +423,15 @@ struct TodRestoreSlot {
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
-ru::NoDestruct<SafetyHookInline> g_hookTodEntityUpdate{};
-ru::NoDestruct<SafetyHookInline> g_hookTodEntityBlendVE{};
-ru::NoDestruct<SafetyHookInline> g_hookWeatherOnPropChanged{};
-ru::NoDestruct<SafetyHookInline> g_hookDriverPostPhysSync{};
-ru::NoDestruct<SafetyHookInline> g_hookLightPostPhysSync{};
-ru::NoDestruct<SafetyHookInline> g_hookBucketEntitiesByType{};
-ru::NoDestruct<SafetyHookMid>    g_hookVehicleExtractMainVis{};
-ru::NoDestruct<SafetyHookInline> g_hookVehicleSelectLod{};
-ru::NoDestruct<SafetyHookMid>    g_hookVehicleStencilZero{};
+ru::NoDestruct<SafetyHookInline> g_todEntityUpdateHook{};
+ru::NoDestruct<SafetyHookInline> g_todEntityBlendVeHook{};
+ru::NoDestruct<SafetyHookInline> g_weatherOnPropChangedHook{};
+ru::NoDestruct<SafetyHookInline> g_driverPostPhysSyncHook{};
+ru::NoDestruct<SafetyHookInline> g_lightPostPhysSyncHook{};
+ru::NoDestruct<SafetyHookInline> g_bucketEntitiesByTypeHook{};
+ru::NoDestruct<SafetyHookMid>    g_vehicleExtractMainVisHook{};
+ru::NoDestruct<SafetyHookInline> g_vehicleSelectLodHook{};
+ru::NoDestruct<SafetyHookMid>    g_vehicleStencilZeroHook{};
 
 // Per-frame deduplication for in-place SH probe scaling in VehicleRenderHandler::selectLod.
 struct ShScaleDedupSlot {
@@ -848,8 +848,8 @@ void SanitizeTodBlendVeSeh(uint8_t* todEnt, uint32_t prevIdx, uint32_t nextIdx) 
 }
 
 void CallOriginalTodBlendVe(uint8_t* todEnt, uint32_t prevIdx, uint32_t nextIdx) noexcept {
-    if (static_cast<bool>(*g_hookTodEntityBlendVE)) {
-        g_hookTodEntityBlendVE->fastcall<void>(todEnt, prevIdx, nextIdx);
+    if (static_cast<bool>(*g_todEntityBlendVeHook)) {
+        g_todEntityBlendVeHook->fastcall<void>(todEnt, prevIdx, nextIdx);
         return;
     }
     auto* fn = reinterpret_cast<FnTodBlendVe>(kAddrTodEntityBlendVE);
@@ -1400,7 +1400,7 @@ int WriteAndPumpAllWeatherSeh(float rain, float snow, float wetness, float curre
 }
 
 void ReplayWeatherPropNotificationsSeh(uint32_t dirtyMask, float currentTodHours) noexcept {
-    if (dirtyMask == 0u || !static_cast<bool>(*g_hookWeatherOnPropChanged)) {
+    if (dirtyMask == 0u || !static_cast<bool>(*g_weatherOnPropChangedHook)) {
         return;
     }
     uint8_t* list[16]{};
@@ -1413,15 +1413,15 @@ void ReplayWeatherPropNotificationsSeh(uint32_t dirtyMask, float currentTodHours
             uint8_t* weatherEnt = list[i];
             if ((dirtyMask & 1u) != 0u) {
                 uint32_t propHash = kPropWeatherOverideRain;
-                g_hookWeatherOnPropChanged->fastcall<void>(weatherEnt, &propHash);
+                g_weatherOnPropChangedHook->fastcall<void>(weatherEnt, &propHash);
             }
             if ((dirtyMask & 2u) != 0u) {
                 uint32_t propHash = kPropWeatherOverideSnow;
-                g_hookWeatherOnPropChanged->fastcall<void>(weatherEnt, &propHash);
+                g_weatherOnPropChangedHook->fastcall<void>(weatherEnt, &propHash);
             }
             if ((dirtyMask & 4u) != 0u) {
                 uint32_t propHash = kPropWeatherOverideWetness;
-                g_hookWeatherOnPropChanged->fastcall<void>(weatherEnt, &propHash);
+                g_weatherOnPropChangedHook->fastcall<void>(weatherEnt, &propHash);
             }
         }
     } __except (ru::seh::RecordFaultFilter(g_entityWalkFault, GetExceptionCode())) {
@@ -2277,7 +2277,7 @@ void RunLiveLightPostPhysicsSyncSeh(
             lc[kOffLightInputTailLights] = 1u;
         }
 
-        g_hookLightPostPhysSync->fastcall<void>(self, updateInfo, player);
+        g_lightPostPhysSyncHook->fastcall<void>(self, updateInfo, player);
 
         const uint8_t curIsBraking = lc[kOffLightIsBraking];
 
@@ -2925,7 +2925,7 @@ void CancelTodRestore() noexcept {
 // Detours
 // ============================================================================
 
-void __fastcall Hook_TodEntity_Update(void* self, const fb::UpdateInfo* updateInfo) {
+void __fastcall Hooked_TodEntity_Update(void* self, const fb::UpdateInfo* updateInfo) {
     WorldHookCallGuard guard(g_worldActiveHookCalls);
 
     const bool overrideOn = g_todOverrideActive.load(std::memory_order_acquire);
@@ -2935,7 +2935,7 @@ void __fastcall Hook_TodEntity_Update(void* self, const fb::UpdateInfo* updateIn
         if (res >= 0) {
             return;
         }
-        g_hookTodEntityUpdate->fastcall<void>(self, updateInfo);
+        g_todEntityUpdateHook->fastcall<void>(self, updateInfo);
         return;
     }
 
@@ -2958,7 +2958,7 @@ void __fastcall Hook_TodEntity_Update(void* self, const fb::UpdateInfo* updateIn
                 CleanupStrayLoadingTodBundlesSeh(static_cast<uint8_t*>(self));
             }
             CancelTodRestore();
-            g_hookTodEntityUpdate->fastcall<void>(self, updateInfo);
+            g_todEntityUpdateHook->fastcall<void>(self, updateInfo);
             return;
         }
 
@@ -3012,7 +3012,7 @@ void __fastcall Hook_TodEntity_Update(void* self, const fb::UpdateInfo* updateIn
 
         if (!selfTracked) {
             // Different (e.g. secondary/disabled or newly loaded level) ToD entity: never hijack it.
-            g_hookTodEntityUpdate->fastcall<void>(self, updateInfo);
+            g_todEntityUpdateHook->fastcall<void>(self, updateInfo);
             return;
         }
 
@@ -3049,7 +3049,7 @@ void __fastcall Hook_TodEntity_Update(void* self, const fb::UpdateInfo* updateIn
         if (res < 0) {
             // Disabled, entryCount < 2, or SEH fault: deactivate this slot and fall through cleanly.
             finishSelfSlot(false);
-            g_hookTodEntityUpdate->fastcall<void>(self, updateInfo);
+            g_todEntityUpdateHook->fastcall<void>(self, updateInfo);
             return;
         }
         // res == 0 (still streaming target bundles): enforce per-slot frame cap & cleanup stray loading entries.
@@ -3079,16 +3079,16 @@ void __fastcall Hook_TodEntity_Update(void* self, const fb::UpdateInfo* updateIn
         return;
     }
 
-    g_hookTodEntityUpdate->fastcall<void>(self, updateInfo);
+    g_todEntityUpdateHook->fastcall<void>(self, updateInfo);
 }
 
-void __fastcall Hook_TodEntity_BlendVE(void* self, uint32_t prevIdx, uint32_t nextIdx) {
+void __fastcall Hooked_TodEntity_BlendVE(void* self, uint32_t prevIdx, uint32_t nextIdx) {
     WorldHookCallGuard guard(g_worldActiveHookCalls);
-    g_hookTodEntityBlendVE->fastcall<void>(self, prevIdx, nextIdx);
+    g_todEntityBlendVeHook->fastcall<void>(self, prevIdx, nextIdx);
     SanitizeTodBlendVeSeh(static_cast<uint8_t*>(self), prevIdx, nextIdx);
 }
 
-void __fastcall Hook_Weather_OnPropertyChanged(void* self, const void* propNotification) {
+void __fastcall Hooked_Weather_OnPropertyChanged(void* self, const void* propNotification) {
     WorldHookCallGuard guard(g_worldActiveHookCalls);
     if (g_worldActive.load(std::memory_order_acquire) &&
         g_weatherOverrideActive.load(std::memory_order_acquire)) {
@@ -3104,10 +3104,10 @@ void __fastcall Hook_Weather_OnPropertyChanged(void* self, const void* propNotif
         // Suppress dynamic weather schematic overwrites while Photo Mode weather override is active.
         return;
     }
-    g_hookWeatherOnPropChanged->fastcall<void>(self, propNotification);
+    g_weatherOnPropChangedHook->fastcall<void>(self, propNotification);
 }
 
-void __fastcall Hook_Driver_OnPostPhysicsUpdateSync(
+void __fastcall Hooked_Driver_OnPostPhysicsUpdateSync(
     void* self,
     const fb::UpdateInfo* updateInfo,
     void* player) {
@@ -3121,7 +3121,7 @@ void __fastcall Hook_Driver_OnPostPhysicsUpdateSync(
                 return;
             }
             // Let AI cops/racers and remote human players run normally.
-            g_hookDriverPostPhysSync->fastcall<void>(self, updateInfo, player);
+            g_driverPostPhysSyncHook->fastcall<void>(self, updateInfo, player);
             return;
         }
         // When Drivers == ON in unpaused/live Photo Mode, prevent >15.8m telephoto distance culling
@@ -3131,10 +3131,10 @@ void __fastcall Hook_Driver_OnPostPhysicsUpdateSync(
         }
     }
 
-    g_hookDriverPostPhysSync->fastcall<void>(self, updateInfo, player);
+    g_driverPostPhysSyncHook->fastcall<void>(self, updateInfo, player);
 }
 
-void __fastcall Hook_Light_OnPostPhysicsUpdateSync(
+void __fastcall Hooked_Light_OnPostPhysicsUpdateSync(
     void* self,
     const fb::UpdateInfo* updateInfo,
     void* player) {
@@ -3151,7 +3151,7 @@ void __fastcall Hook_Light_OnPostPhysicsUpdateSync(
         return;
     }
 
-    g_hookLightPostPhysSync->fastcall<void>(self, updateInfo, player);
+    g_lightPostPhysSyncHook->fastcall<void>(self, updateInfo, player);
 }
 
 struct EntityGridVisibleEntry {
@@ -3262,13 +3262,13 @@ void EnsurePlayerCarUnculledInViewGroupSeh(void* viewGroupSlot) noexcept {
     }
 }
 
-void __fastcall Hook_BucketEntitiesByType(void* genericEntityRenderer, void* viewGroupSlot) {
+void __fastcall Hooked_BucketEntitiesByType(void* genericEntityRenderer, void* viewGroupSlot) {
     WorldHookCallGuard guard(g_worldActiveHookCalls);
     if (g_worldActive.load(std::memory_order_acquire)) {
         EnsurePlayerCarUnculledInViewGroupSeh(viewGroupSlot);
     }
-    if (*g_hookBucketEntitiesByType) {
-        g_hookBucketEntitiesByType->fastcall<void>(genericEntityRenderer, viewGroupSlot);
+    if (*g_bucketEntitiesByTypeHook) {
+        g_bucketEntitiesByTypeHook->fastcall<void>(genericEntityRenderer, viewGroupSlot);
     }
 }
 
@@ -3490,7 +3490,7 @@ void OnVehicleStencilZeroMid(SafetyHookContext& ctx) {
     (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(ctx.rdx + 0x0CULL, 0u);
 }
 
-void __fastcall Hook_VehicleSubmit_SelectLod(
+void __fastcall Hooked_VehicleSubmit_SelectLod(
     void* vehicleRenderHandler,
     void* renderBatch,
     void* snap,
@@ -3518,8 +3518,8 @@ void __fastcall Hook_VehicleSubmit_SelectLod(
         }
     }
 
-    if (*g_hookVehicleSelectLod) {
-        g_hookVehicleSelectLod->fastcall<void>(
+    if (*g_vehicleSelectLodHook) {
+        g_vehicleSelectLodHook->fastcall<void>(
             vehicleRenderHandler, renderBatch, snap, meshDrawArgs, passInfo, passDrawFlags);
     }
 
@@ -3618,32 +3618,32 @@ void InstallPhotoModeWorld() noexcept {
     };
 
     const bool okTodUpd = installOne(
-        g_hookTodEntityUpdate, kAddrTodEntityUpdate, kAddrTodEntityUpdateEnd,
-        kPrologueTodEntityUpdate, reinterpret_cast<void*>(&Hook_TodEntity_Update),
+        g_todEntityUpdateHook, kAddrTodEntityUpdate, kAddrTodEntityUpdateEnd,
+        kPrologueTodEntityUpdate, reinterpret_cast<void*>(&Hooked_TodEntity_Update),
         "ClientTimeOfDayEntity::update");
     const bool okTodBlend = installOne(
-        g_hookTodEntityBlendVE, kAddrTodEntityBlendVE, kAddrTodEntityBlendVEEnd,
-        kPrologueTodEntityBlendVE, reinterpret_cast<void*>(&Hook_TodEntity_BlendVE),
+        g_todEntityBlendVeHook, kAddrTodEntityBlendVE, kAddrTodEntityBlendVEEnd,
+        kPrologueTodEntityBlendVE, reinterpret_cast<void*>(&Hooked_TodEntity_BlendVE),
         "ClientTimeOfDayEntity::blendVE");
     const bool okWeather = installOne(
-        g_hookWeatherOnPropChanged, kAddrWeatherOnPropChanged, kAddrWeatherOnPropChangedEnd,
-        kPrologueWeatherOnPropChanged, reinterpret_cast<void*>(&Hook_Weather_OnPropertyChanged),
+        g_weatherOnPropChangedHook, kAddrWeatherOnPropChanged, kAddrWeatherOnPropChangedEnd,
+        kPrologueWeatherOnPropChanged, reinterpret_cast<void*>(&Hooked_Weather_OnPropertyChanged),
         "WeatherGlobalEntity::onPropertyChanged");
     const bool okDriver = installOne(
-        g_hookDriverPostPhysSync, kAddrDriverPostPhysSync, kAddrDriverPostPhysSyncEnd,
-        kPrologueDriverPostPhysSync, reinterpret_cast<void*>(&Hook_Driver_OnPostPhysicsUpdateSync),
+        g_driverPostPhysSyncHook, kAddrDriverPostPhysSync, kAddrDriverPostPhysSyncEnd,
+        kPrologueDriverPostPhysSync, reinterpret_cast<void*>(&Hooked_Driver_OnPostPhysicsUpdateSync),
         "ClientAnimatedDriverComponent::onPostPhysicsUpdateSync");
     const bool okLight = installOne(
-        g_hookLightPostPhysSync, kAddrLightPostPhysSync, kAddrLightPostPhysSyncEnd,
-        kPrologueLightPostPhysSync, reinterpret_cast<void*>(&Hook_Light_OnPostPhysicsUpdateSync),
+        g_lightPostPhysSyncHook, kAddrLightPostPhysSync, kAddrLightPostPhysSyncEnd,
+        kPrologueLightPostPhysSync, reinterpret_cast<void*>(&Hooked_Light_OnPostPhysicsUpdateSync),
         "ClientRaceLightComponent::onPostPhysicsUpdateSync");
     const bool okBucketCull = installOne(
-        g_hookBucketEntitiesByType, kAddrBucketEntitiesByType, kAddrBucketEntitiesByTypeEnd,
-        kPrologueBucketEntitiesByType, reinterpret_cast<void*>(&Hook_BucketEntitiesByType),
+        g_bucketEntitiesByTypeHook, kAddrBucketEntitiesByType, kAddrBucketEntitiesByTypeEnd,
+        kPrologueBucketEntitiesByType, reinterpret_cast<void*>(&Hooked_BucketEntitiesByType),
         "GenericEntityRenderer::bucketEntitiesByType");
     const bool okVehLod = installOne(
-        g_hookVehicleSelectLod, kAddrVehicleSelectLod, kAddrVehicleSelectLodEnd,
-        kPrologueVehicleSelectLod, reinterpret_cast<void*>(&Hook_VehicleSubmit_SelectLod),
+        g_vehicleSelectLodHook, kAddrVehicleSelectLod, kAddrVehicleSelectLodEnd,
+        kPrologueVehicleSelectLod, reinterpret_cast<void*>(&Hooked_VehicleSubmit_SelectLod),
         "VehicleRenderHandler::selectVehicleLod");
 
     bool okVehStencil = false;
@@ -3656,7 +3656,7 @@ void InstallPhotoModeWorld() noexcept {
         ru::hooks::HookTransaction stencilTx;
         stencilTx.SetDrainCounter(&g_worldActiveHookCalls, 200);
         if (stencilTx.AddMidVerified(
-                g_hookVehicleStencilZero,
+                g_vehicleStencilZeroHook,
                 kAddrVehicleStencilCallSite,
                 kSigVehicleStencilCall,
                 sizeof(kSigVehicleStencilCall),
@@ -3682,7 +3682,7 @@ void InstallPhotoModeWorld() noexcept {
             sizeof(kSigVehicleExtractMainVis),
             "VehicleRenderHandler::extractRenderState(MainVis)")) {
         okVehMainVis = ru::hooks::InstallMidHook(
-            g_hookVehicleExtractMainVis,
+            g_vehicleExtractMainVisHook,
             kAddrVehicleExtractMainVisSite,
             &OnVehicleExtractMainVisMid,
             "VehicleRenderHandler::extractRenderState(MainVis)");
@@ -4028,7 +4028,7 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
     bool needVemDirty = false;
 
     // ------------------------------------------------------------------------
-    // 1. Time of Day (0..24h) - Driven cleanly by Hook_TodEntity_Update
+    // 1. Time of Day (0..24h) - Driven cleanly by Hooked_TodEntity_Update
     // ------------------------------------------------------------------------
     const float clampedTod = WrapTodHours(state.todHours);
     if (state.overrideTod) {

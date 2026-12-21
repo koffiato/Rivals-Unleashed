@@ -282,12 +282,12 @@ struct TonemapBaseline {
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
-ru::NoDestruct<SafetyHookInline> g_hookColorGradingUpdate{};
-ru::NoDestruct<SafetyHookMid>    g_hookColorGradingLutCap{};
-ru::NoDestruct<SafetyHookMid>    g_hookColorGradingLutCopyCap{};
-ru::NoDestruct<SafetyHookMid>    g_hookCguLockInputLut{};
-ru::NoDestruct<SafetyHookMid>    g_hookCguUnlockLut{};
-ru::NoDestruct<SafetyHookInline> g_hookVemUpdateStates{};
+ru::NoDestruct<SafetyHookInline> g_colorGradingUpdateHook{};
+ru::NoDestruct<SafetyHookMid>    g_colorGradingLutCapHook{};
+ru::NoDestruct<SafetyHookMid>    g_colorGradingLutCopyCapHook{};
+ru::NoDestruct<SafetyHookMid>    g_cguLockInputLutHook{};
+ru::NoDestruct<SafetyHookMid>    g_cguUnlockLutHook{};
+ru::NoDestruct<SafetyHookInline> g_vemUpdateStatesHook{};
 
 SRWLOCK g_effectsLock = SRWLOCK_INIT;
 std::atomic<bool> g_hooksInstalled{false};
@@ -1028,7 +1028,7 @@ bool TryReadCguStateSeh(const void* cgu, uint32_t* outHash, uint32_t* outIdx) no
     }
 }
 
-void __fastcall Hook_ColorGradingUpdater_Update(
+void __fastcall Hooked_ColorGradingUpdater_Update(
     void* cgu,
     void* lutVecPtr,
     const void* colorTransformMat4,
@@ -1079,14 +1079,14 @@ void __fastcall Hook_ColorGradingUpdater_Update(
                     localEntries + 8,
                     nullptr
                 };
-                g_hookColorGradingUpdate->fastcall<void>(cgu, &localVec, colorTransformMat4, gpps);
+                g_colorGradingUpdateHook->fastcall<void>(cgu, &localVec, colorTransformMat4, gpps);
                 invokedCustom = true;
             }
         }
     }
 
     if (!invokedCustom) {
-        g_hookColorGradingUpdate->fastcall<void>(cgu, lutVecPtr, colorTransformMat4, gpps);
+        g_colorGradingUpdateHook->fastcall<void>(cgu, lutVecPtr, colorTransformMat4, gpps);
     }
 
     uint32_t hashAfter = 0u;
@@ -1141,10 +1141,10 @@ void OnCguWaitAndUnlockMid(SafetyHookContext& ctx) noexcept {
     }
 }
 
-void __fastcall Hook_Vem_UpdateStates(void* vem, const void* renderViewState) {
+void __fastcall Hooked_Vem_UpdateStates(void* vem, const void* renderViewState) {
     ActiveHookCallGuard guard(g_activeHookCalls);
 
-    g_hookVemUpdateStates->fastcall<void>(vem, renderViewState);
+    g_vemUpdateStatesHook->fastcall<void>(vem, renderViewState);
 
     // Apply Photo Mode World live GPU Car Wetness (ShaderParams) via single shared VEM hook.
     if (vem != nullptr) {
@@ -1316,35 +1316,35 @@ void InstallPhotoModeEffects() noexcept {
     ru::hooks::HookTransaction lutTx;
     lutTx.SetDrainCounter(&g_activeHookCalls, 200);
     const bool okLock = pdataLutOk && lutTx.AddMidVerified(
-        g_hookCguLockInputLut,
+        g_cguLockInputLutHook,
         kAddrCguLockInputLutMid,
         kSigCguLockInputLutMid,
         sizeof(kSigCguLockInputLutMid),
         &OnCguColorCubeBlendLockMid,
         "ColorGradingUpdater::colorCubeBlend lock");
     const bool okUnlock = okLock && lutTx.AddMidVerified(
-        g_hookCguUnlockLut,
+        g_cguUnlockLutHook,
         kAddrCguUnlockLutMid,
         kSigCguUnlockLutMid,
         sizeof(kSigCguUnlockLutMid),
         &OnCguWaitAndUnlockMid,
         "ColorGradingUpdater::waitAndUnlock unlock");
     const bool okCgu = okUnlock && lutTx.AddInlineVerified(
-        g_hookColorGradingUpdate, kAddrColorGradingUpdate, kAddrColorGradingUpdateEnd,
+        g_colorGradingUpdateHook, kAddrColorGradingUpdate, kAddrColorGradingUpdateEnd,
         kPrologueColorGradingUpdate, sizeof(kPrologueColorGradingUpdate),
-        reinterpret_cast<void*>(&Hook_ColorGradingUpdater_Update),
+        reinterpret_cast<void*>(&Hooked_ColorGradingUpdater_Update),
         "ColorGradingUpdater::update");
 
     const bool okLutCap = okCgu &&
         lutTx.AddMidVerified(
-            g_hookColorGradingLutCap,
+            g_colorGradingLutCapHook,
             kAddrColorGradingLutCapMid,
             kSigColorGradingLutCap,
             sizeof(kSigColorGradingLutCap),
             &OnColorGradingLutCapMid,
             "ColorGradingState::update_chunk2(LutCap8)") &&
         lutTx.AddMidVerified(
-            g_hookColorGradingLutCopyCap,
+            g_colorGradingLutCopyCapHook,
             kAddrColorGradingLutCopyCapMid,
             kSigColorGradingLutCopyCap,
             sizeof(kSigColorGradingLutCopyCap),
@@ -1366,8 +1366,8 @@ void InstallPhotoModeEffects() noexcept {
     }
 
     const bool okVem = installOne(
-        g_hookVemUpdateStates, kAddrVemUpdateStates, kAddrVemUpdateStatesEnd,
-        kPrologueVemUpdateStates, reinterpret_cast<void*>(&Hook_Vem_UpdateStates),
+        g_vemUpdateStatesHook, kAddrVemUpdateStates, kAddrVemUpdateStatesEnd,
+        kPrologueVemUpdateStates, reinterpret_cast<void*>(&Hooked_Vem_UpdateStates),
         "VisualEnvironmentManager::updateStates");
 
     g_hooksInstalled.store(true, std::memory_order_release);
@@ -1537,7 +1537,7 @@ void ApplyPhotoModeEffects(
     g_vemOverrides = nextOv;
     gppsSnap       = g_gppsSnapshot;
 
-    // Apply merged VEM overrides under g_effectsLock to serialize against Hook_Vem_UpdateStates.
+    // Apply merged VEM overrides under g_effectsLock to serialize against Hooked_Vem_UpdateStates.
     if (vem != nullptr) {
         if (restoreCleanExpLimit) {
             RestoreVemTonemapExposureLimitsSeh(vem, &baseTm);

@@ -128,7 +128,7 @@ struct EncodeJob {
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<std::deque<EncodeJob>>>);
 
-ru::NoDestruct<SafetyHookMid> g_midHookDrawViewPreResample{};
+ru::NoDestruct<SafetyHookMid> g_drawViewPreResampleMidHook{};
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_shuttingDown{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
@@ -1685,7 +1685,7 @@ DWORD WINAPI CaptureWorkerThreadProc(LPVOID /*param*/) {
     return 0;
 }
 
-void MidHook_DrawViewPreResample(SafetyHookContext& ctx) {
+void OnDrawViewPreResampleMid(SafetyHookContext& ctx) {
     ActiveHookCallGuard activeGuard;
     if (g_shuttingDown.load(std::memory_order_acquire)) {
         return;
@@ -1933,9 +1933,9 @@ void InstallPhotoModeCapture() noexcept {
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 200);
     if (!tx.AddMid(
-            g_midHookDrawViewPreResample,
+            g_drawViewPreResampleMidHook,
             kAddrDrawViewPreResample,
-            &MidHook_DrawViewPreResample,
+            &OnDrawViewPreResampleMid,
             "WorldRenderer::drawView (PhotoModeCapture)")) {
         AcquireSRWLockExclusive(&g_queueLock);
         g_workerStop.store(true, std::memory_order_release);

@@ -123,15 +123,15 @@ struct ClientLockWatchState {
     uint32_t invalidTicks = 0u;
 };
 
-ru::NoDestruct<ru::SideTable<void, ClientLockWatchState>> s_clientLockWatchStates{};
-static_assert(std::is_trivially_destructible_v<decltype(s_clientLockWatchStates)>);
+ru::NoDestruct<ru::SideTable<void, ClientLockWatchState>> g_clientLockWatchStates{};
+static_assert(std::is_trivially_destructible_v<decltype(g_clientLockWatchStates)>);
 
-ru::NoDestruct<SafetyHookMid>    s_clientTargetingUpdateMid{};
-ru::NoDestruct<SafetyHookMid>    s_serverTargetingDtorMid{};
-ru::NoDestruct<SafetyHookInline> s_serverClearLockHook{};
-ru::NoDestruct<SafetyHookInline> s_clientLockOnPostPhysicsHook{};
-ru::NoDestruct<SafetyHookInline> s_clientLockOnOnDeinitHook{};
-ru::NoDestruct<SafetyHookInline> s_clientLockOnDtorHook{};
+ru::NoDestruct<SafetyHookMid>    g_clientTargetingUpdateMidHook{};
+ru::NoDestruct<SafetyHookMid>    g_serverTargetingDtorMidHook{};
+ru::NoDestruct<SafetyHookInline> g_serverClearLockHook{};
+ru::NoDestruct<SafetyHookInline> g_clientLockOnPostPhysicsHook{};
+ru::NoDestruct<SafetyHookInline> g_clientLockOnOnDeinitHook{};
+ru::NoDestruct<SafetyHookInline> g_clientLockOnDtorHook{};
 
 std::atomic<uint32_t> g_activeCalls{0};
 std::atomic<bool>     g_installed{false};
@@ -218,10 +218,10 @@ void OnServerTargetingDtorCallMid(SafetyHookContext& ctx) {
     ctx.rdx = 1ULL;
 }
 
-void __fastcall Hook_ServerLockOn_ClearLock(void* comp, void* attackerVeh) {
+void __fastcall Hooked_ServerLockOn_ClearLock(void* comp, void* attackerVeh) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
-    if (*s_serverClearLockHook) {
-        s_serverClearLockHook->call<void, void*, void*>(comp, attackerVeh);
+    if (*g_serverClearLockHook) {
+        g_serverClearLockHook->call<void, void*, void*>(comp, attackerVeh);
     }
 
     const uintptr_t compAddr = reinterpret_cast<uintptr_t>(comp);
@@ -277,10 +277,10 @@ void __fastcall Hook_ServerLockOn_ClearLock(void* comp, void* attackerVeh) {
     setDirty(reinterpret_cast<void*>(compAddr + 0x30ULL), 1);
 }
 
-void __fastcall Hook_ClientLockOn_PostPhysicsUpdateSync(void* self) {
+void __fastcall Hooked_ClientLockOn_PostPhysicsUpdateSync(void* self) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
-    if (*s_clientLockOnPostPhysicsHook) {
-        s_clientLockOnPostPhysicsHook->call<void, void*>(self);
+    if (*g_clientLockOnPostPhysicsHook) {
+        g_clientLockOnPostPhysicsHook->call<void, void*>(self);
     }
 
     const uintptr_t selfAddr = reinterpret_cast<uintptr_t>(self);
@@ -295,7 +295,7 @@ void __fastcall Hook_ClientLockOn_PostPhysicsUpdateSync(void* self) {
 
     // Active pre-fire lock states: 3 = Locking, 4 = Locked, 5 = Losing.
     if (lockState != 3 && lockState != 4 && lockState != 5) {
-        (void)s_clientLockWatchStates->WithFoundMut(self, [](ClientLockWatchState& st) {
+        (void)g_clientLockWatchStates->WithFoundMut(self, [](ClientLockWatchState& st) {
             st.invalidTicks = 0u;
         });
         return;
@@ -325,14 +325,14 @@ void __fastcall Hook_ClientLockOn_PostPhysicsUpdateSync(void* self) {
     }
 
     if (!attackerInvalid) {
-        (void)s_clientLockWatchStates->WithFoundMut(self, [](ClientLockWatchState& st) {
+        (void)g_clientLockWatchStates->WithFoundMut(self, [](ClientLockWatchState& st) {
             st.invalidTicks = 0u;
         });
         return;
     }
 
     bool shouldClear = false;
-    s_clientLockWatchStates->WithOrCreateMut(self, [&](ClientLockWatchState& st) {
+    g_clientLockWatchStates->WithOrCreateMut(self, [&](ClientLockWatchState& st) {
         ++st.invalidTicks;
         if (st.invalidTicks >= kStaleLockDebounceTicks) {
             st.invalidTicks = 0u;
@@ -349,19 +349,19 @@ void __fastcall Hook_ClientLockOn_PostPhysicsUpdateSync(void* self) {
     }
 }
 
-void __fastcall Hook_ClientLockOn_OnDeinit(void* self) {
+void __fastcall Hooked_ClientLockOn_OnDeinit(void* self) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
-    s_clientLockWatchStates->Erase(self);
-    if (*s_clientLockOnOnDeinitHook) {
-        s_clientLockOnOnDeinitHook->call<void, void*>(self);
+    g_clientLockWatchStates->Erase(self);
+    if (*g_clientLockOnOnDeinitHook) {
+        g_clientLockOnOnDeinitHook->call<void, void*>(self);
     }
 }
 
-void __fastcall Hook_ClientLockOn_DtorBody(void* self) {
+void __fastcall Hooked_ClientLockOn_DtorBody(void* self) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
-    s_clientLockWatchStates->Erase(self);
-    if (*s_clientLockOnDtorHook) {
-        s_clientLockOnDtorHook->call<void, void*>(self);
+    g_clientLockWatchStates->Erase(self);
+    if (*g_clientLockOnDtorHook) {
+        g_clientLockOnDtorHook->call<void, void*>(self);
     }
 }
 
@@ -426,51 +426,51 @@ void InstallEmpTargetingFix() {
 
     const bool ok =
         tx.AddMidVerified(
-            s_clientTargetingUpdateMid,
+            g_clientTargetingUpdateMidHook,
             kAddrClientTargetingUpdateMid,
             kSigClientTargetingUpdateMid,
             sizeof(kSigClientTargetingUpdateMid),
             &OnClientTargetingUpdateMid,
             "ClientTargetingEntity::update(attackerOperational)") &&
         tx.AddMid(
-            s_serverTargetingDtorMid,
+            g_serverTargetingDtorMidHook,
             kAddrServerTargetingDtorCallMid,
             &OnServerTargetingDtorCallMid,
             "ServerTargetingEntity::~ServerTargetingEntity(clearLock)") &&
         tx.AddInlineVerified(
-            s_serverClearLockHook,
+            g_serverClearLockHook,
             kAddrServerLockOnClearLock,
             kAddrServerLockOnClearLockEnd,
             kSigServerLockOnClearLock,
             sizeof(kSigServerLockOnClearLock),
-            reinterpret_cast<void*>(&Hook_ServerLockOn_ClearLock),
+            reinterpret_cast<void*>(&Hooked_ServerLockOn_ClearLock),
             "ServerLockOnComponent::clearLock",
             true) &&
         tx.AddInlineVerified(
-            s_clientLockOnPostPhysicsHook,
+            g_clientLockOnPostPhysicsHook,
             kAddrClientLockOnPostPhysics,
             kAddrClientLockOnPostPhysicsEnd,
             kSigClientLockOnPostPhysics,
             sizeof(kSigClientLockOnPostPhysics),
-            reinterpret_cast<void*>(&Hook_ClientLockOn_PostPhysicsUpdateSync),
+            reinterpret_cast<void*>(&Hooked_ClientLockOn_PostPhysicsUpdateSync),
             "ClientLockOnComponent::onPostPhysicsUpdateSync",
             true) &&
         tx.AddInlineVerified(
-            s_clientLockOnOnDeinitHook,
+            g_clientLockOnOnDeinitHook,
             kAddrClientLockOnOnDeinit,
             kAddrClientLockOnOnDeinitEnd,
             kSigClientLockOnOnDeinit,
             sizeof(kSigClientLockOnOnDeinit),
-            reinterpret_cast<void*>(&Hook_ClientLockOn_OnDeinit),
+            reinterpret_cast<void*>(&Hooked_ClientLockOn_OnDeinit),
             "ClientLockOnComponent::onDeinit",
             true) &&
         tx.AddInlineVerified(
-            s_clientLockOnDtorHook,
+            g_clientLockOnDtorHook,
             kAddrClientLockOnDtorBody,
             kAddrClientLockOnDtorBodyEnd,
             kSigClientLockOnDtorBody,
             sizeof(kSigClientLockOnDtorBody),
-            reinterpret_cast<void*>(&Hook_ClientLockOn_DtorBody),
+            reinterpret_cast<void*>(&Hooked_ClientLockOn_DtorBody),
             "ClientLockOnComponent::~ClientLockOnComponent",
             true);
 

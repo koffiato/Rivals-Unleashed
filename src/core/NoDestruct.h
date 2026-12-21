@@ -16,14 +16,14 @@ template <typename T>
 class NoDestruct {
 public:
     NoDestruct() {
-        ::new (static_cast<void*>(storage_)) T();
+        ::new (static_cast<void*>(m_storage)) T();
     }
 
     template <typename Arg, typename... Args>
         requires(!std::is_same_v<std::remove_cvref_t<Arg>, NoDestruct> &&
                  std::is_constructible_v<T, Arg, Args...>)
     explicit NoDestruct(Arg&& arg, Args&&... args) {
-        ::new (static_cast<void*>(storage_)) T(std::forward<Arg>(arg), std::forward<Args>(args)...);
+        ::new (static_cast<void*>(m_storage)) T(std::forward<Arg>(arg), std::forward<Args>(args)...);
     }
 
     ~NoDestruct() = default;
@@ -37,11 +37,11 @@ public:
     }
 
     T* get() noexcept {
-        return std::launder(reinterpret_cast<T*>(storage_));
+        return std::launder(reinterpret_cast<T*>(m_storage));
     }
 
     const T* get() const noexcept {
-        return std::launder(reinterpret_cast<const T*>(storage_));
+        return std::launder(reinterpret_cast<const T*>(m_storage));
     }
 
     T& operator*() noexcept {
@@ -65,7 +65,7 @@ public:
     }
 
 private:
-    alignas(T) unsigned char storage_[sizeof(T)];
+    alignas(T) unsigned char m_storage[sizeof(T)];
 };
 
 } // namespace ru

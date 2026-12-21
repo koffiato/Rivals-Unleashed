@@ -47,11 +47,11 @@ struct alignas(16) WeaponInterpState {
     bool hasValidHistory = false;
 };
 
-ru::NoDestruct<ru::SideTable<ClientVehicleWeaponEntityNative, WeaponInterpState>> s_weaponStates{};
-static_assert(std::is_trivially_destructible_v<decltype(s_weaponStates)>);
+ru::NoDestruct<ru::SideTable<ClientVehicleWeaponEntityNative, WeaponInterpState>> g_weaponStates{};
+static_assert(std::is_trivially_destructible_v<decltype(g_weaponStates)>);
 
-ru::NoDestruct<SafetyHookMid> s_weaponCreateMidHook{};
-ru::NoDestruct<SafetyHookMid> s_weaponPostPhysicsMidHook{};
+ru::NoDestruct<SafetyHookMid> g_weaponCreateMidHook{};
+ru::NoDestruct<SafetyHookMid> g_weaponPostPhysicsMidHook{};
 std::atomic<uint32_t>         g_activeWeaponCalls{0};
 std::atomic<bool>             g_weaponHooksInstalled{false};
 
@@ -104,7 +104,7 @@ void ApplyWeaponStateInterpolation(WeaponInterpState& st, float interpolationFac
     st.interpolatedTransform = interpT;
 }
 
-void __fastcall Hook_Weapon_FrameInterpolationUpdate(
+void __fastcall Hooked_Weapon_FrameInterpolationUpdate(
     ClientVehicleWeaponEntityNative* self,
     const fb::EntityUpdateInfo& info) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeWeaponCalls);
@@ -117,16 +117,16 @@ void __fastcall Hook_Weapon_FrameInterpolationUpdate(
         return;
     }
 
-    if (auto st = s_weaponStates->FindShared(self)) {
+    if (auto st = g_weaponStates->FindShared(self)) {
         if (st->interpolatedTransform.hasOutgoingConnections()) {
             ApplyWeaponStateInterpolation(*st, info.interpolationFactor);
         }
     }
 }
 
-void __fastcall Hook_Weapon_OnDeinit(ClientVehicleWeaponEntityNative* self, const EntityDeinitInfo& info) {
+void __fastcall Hooked_Weapon_OnDeinit(ClientVehicleWeaponEntityNative* self, const EntityDeinitInfo& info) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeWeaponCalls);
-    if (auto st = s_weaponStates->FindShared(self)) {
+    if (auto st = g_weaponStates->FindShared(self)) {
         // Keep st->interpolatedTransform's m_cache intact so deinit->reinit without destruction
         // (createFieldOverride only runs at entity creation) never permanently breaks TargetingAreaScreenRoot.
         st->hasValidHistory = false;
@@ -136,22 +136,22 @@ void __fastcall Hook_Weapon_OnDeinit(ClientVehicleWeaponEntityNative* self, cons
     }
 }
 
-void* __fastcall Hook_Weapon_Dtor(ClientVehicleWeaponEntityNative* self, uintptr_t flags) {
+void* __fastcall Hooked_Weapon_Dtor(ClientVehicleWeaponEntityNative* self, uintptr_t flags) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeWeaponCalls);
-    s_weaponStates->Erase(self);
+    g_weaponStates->Erase(self);
     const WeaponDtorFn orig = o_weaponDtor.load(std::memory_order_acquire);
     return orig ? orig(self, flags) : nullptr;
 }
 
 template <size_t SubOffset>
-void* __fastcall Hook_Weapon_SubDtor(void* subSelf, uintptr_t flags) {
+void* __fastcall Hooked_Weapon_SubDtor(void* subSelf, uintptr_t flags) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeWeaponCalls);
     if (!subSelf) {
         return nullptr;
     }
     auto* primarySelf = reinterpret_cast<ClientVehicleWeaponEntityNative*>(
         reinterpret_cast<uintptr_t>(subSelf) - SubOffset);
-    s_weaponStates->Erase(primarySelf);
+    g_weaponStates->Erase(primarySelf);
     const WeaponDtorFn orig = o_weaponDtor.load(std::memory_order_acquire);
     return orig ? orig(primarySelf, flags) : nullptr;
 }
@@ -210,7 +210,7 @@ void InstallWeaponInterpolation() {
     // Hook inside sub_1408F2830 (ClientVehicleWeaponEntity creator helper) to register InterpolatedTransform
     // into our SideTable without expanding ClientVehicleWeaponEntity's 0x710 arena allocation.
     const bool okCreate = tx.AddMid(
-        s_weaponCreateMidHook,
+        g_weaponCreateMidHook,
         kAddrWeaponCreateMid,
         [](SafetyHookContext& ctx) {
             ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeWeaponCalls);
@@ -222,7 +222,7 @@ void InstallWeaponInterpolation() {
 
             ru::frostbite::NotifyEntityBus(params->base.entityBus, params->data);
 
-            auto st = s_weaponStates->GetOrCreateShared(entity);
+            auto st = g_weaponStates->GetOrCreateShared(entity);
             *st = WeaponInterpState{};
             fb::LinearTransform ident(fb::LinearTransform::Identity);
             ident.trans.simdValue.m128_u32[3] = kWorldSpaceTransformTag;
@@ -241,7 +241,7 @@ void InstallWeaponInterpolation() {
 
     // Hook inside ClientVehicleWeaponEntity::postPhysicsUpdate (0x1408FFD95)
     const bool okPostPhysics = okCreate && tx.AddMid(
-        s_weaponPostPhysicsMidHook,
+        g_weaponPostPhysicsMidHook,
         kAddrWeaponPostPhysicsMid,
         [](SafetyHookContext& ctx) {
             ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeWeaponCalls);
@@ -260,7 +260,7 @@ void InstallWeaponInterpolation() {
                 return;
             }
 
-            if (auto st = s_weaponStates->FindShared(self)) {
+            if (auto st = g_weaponStates->FindShared(self)) {
                 if (!st->interpolatedTransform.hasOutgoingConnections()) {
                     return;
                 }
@@ -299,42 +299,42 @@ void InstallWeaponInterpolation() {
             tx,
             kSlotWeaponOnFI,
             kExpectedWeaponOnFI,
-            reinterpret_cast<void*>(&Hook_Weapon_FrameInterpolationUpdate),
+            reinterpret_cast<void*>(&Hooked_Weapon_FrameInterpolationUpdate),
             nullptr,
             "ClientVehicleWeaponEntity::onFrameInterpolationUpdate") &&
         addVerifiedSlot(
             tx,
             kSlotWeaponOnDeinit,
             kExpectedWeaponOnDeinit,
-            reinterpret_cast<void*>(&Hook_Weapon_OnDeinit),
+            reinterpret_cast<void*>(&Hooked_Weapon_OnDeinit),
             &origOnDeinit,
             "ClientVehicleWeaponEntity::onDeinit") &&
         addVerifiedSlot(
             tx,
             kSlotWeaponDtor,
             kExpectedWeaponDtor,
-            reinterpret_cast<void*>(&Hook_Weapon_Dtor),
+            reinterpret_cast<void*>(&Hooked_Weapon_Dtor),
             &origDtor,
             "ClientVehicleWeaponEntity::dtor") &&
         addVerifiedSlot(
             tx,
             kSlotWeaponSub58,
             kExpectedWeaponSub58,
-            reinterpret_cast<void*>(&Hook_Weapon_SubDtor<0x58>),
+            reinterpret_cast<void*>(&Hooked_Weapon_SubDtor<0x58>),
             nullptr,
             "ClientVehicleWeaponEntity::sub58::dtor") &&
         addVerifiedSlot(
             tx,
             kSlotWeaponSubB0,
             kExpectedWeaponSubB0,
-            reinterpret_cast<void*>(&Hook_Weapon_SubDtor<0xB0>),
+            reinterpret_cast<void*>(&Hooked_Weapon_SubDtor<0xB0>),
             nullptr,
             "ClientVehicleWeaponEntity::subB0::dtor") &&
         addVerifiedSlot(
             tx,
             kSlotWeaponSubC8,
             kExpectedWeaponSubC8,
-            reinterpret_cast<void*>(&Hook_Weapon_SubDtor<0xC8>),
+            reinterpret_cast<void*>(&Hooked_Weapon_SubDtor<0xC8>),
             nullptr,
             "ClientVehicleWeaponEntity::subC8::dtor");
 

@@ -389,7 +389,7 @@ bool g_shaderCompileFailed = false;
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
-ru::NoDestruct<SafetyHookMid>    g_midHookCaptureSmaaT2x{};
+ru::NoDestruct<SafetyHookMid>    g_captureSmaaT2xMidHook{};
 ru::NoDestruct<SafetyHookInline> g_drawSmaaEdgeHook{};
 ru::NoDestruct<SafetyHookInline> g_drawSmaaHook{};
 bool g_canCallUpdateMatrices = false;
@@ -674,7 +674,7 @@ bool ComputeReprojectionMatrixFromViewsSeh(
     return true;
 }
 
-void MidHook_CaptureSmaaT2xView(SafetyHookContext& ctx) {
+void OnCaptureSmaaT2xViewMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     PendingT2xFrame frame{};
     if (!ComputeReprojectionMatrixFromViewsSeh(ctx.rsi, ctx.r15, frame)) {
@@ -1315,9 +1315,9 @@ void InstallSmaaT2xFix() {
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 100);
     if (!tx.AddMid(
-            g_midHookCaptureSmaaT2x,
+            g_captureSmaaT2xMidHook,
             kAddrWorldRendererSmaaT2xHook,
-            &MidHook_CaptureSmaaT2xView,
+            &OnCaptureSmaaT2xViewMid,
             "SmaaT2xFix::CaptureView") ||
         !tx.AddInline(
             g_drawSmaaHook,

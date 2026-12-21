@@ -1613,7 +1613,7 @@ ContactTrailPoint LerpContactTrailPoint(const ContactTrailPoint& a, const Contac
     return out;
 }
 
-void __fastcall Hook_ContactTrailManager_AddTrailPoint(
+void __fastcall Hooked_ContactTrailManager_AddTrailPoint(
     void* mgr,
     int32_t handle,
     const ContactTrailPoint* pt,
@@ -1776,7 +1776,7 @@ void UpdateContactTrailManagerHeads(void* mgr, float interpFactor, float dt) noe
     }
 }
 
-void __fastcall Hook_ContactTrailUpdater_Update(void* self, const fb::UpdateInfo* info) {
+void __fastcall Hooked_ContactTrailUpdater_Update(void* self, const fb::UpdateInfo* info) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeContactTrailCalls);
     if (const auto orig = g_origContactTrailUpdaterUpdate.load(std::memory_order_acquire)) {
         orig(self, info);
@@ -1814,7 +1814,7 @@ void __fastcall Hook_ContactTrailUpdater_Update(void* self, const fb::UpdateInfo
     }
 }
 
-void __fastcall Hook_ContactTrailManager_OnDeinit(void* self, const void* info) {
+void __fastcall Hooked_ContactTrailManager_OnDeinit(void* self, const void* info) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeContactTrailCalls);
     g_contactTrailMgrStates->Erase(self);
     if (const auto orig = g_origContactTrailOnDeinit.load(std::memory_order_acquire)) {
@@ -1822,7 +1822,7 @@ void __fastcall Hook_ContactTrailManager_OnDeinit(void* self, const void* info) 
     }
 }
 
-void* __fastcall Hook_ContactTrailManager_Dtor(void* self, uintptr_t flags) {
+void* __fastcall Hooked_ContactTrailManager_Dtor(void* self, uintptr_t flags) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeContactTrailCalls);
     g_contactTrailMgrStates->Erase(self);
     const auto orig = g_origContactTrailDtor.load(std::memory_order_acquire);
@@ -1857,22 +1857,22 @@ void ApplyContactTrailSkidMarkInterpolation() {
             kAddrContactTrailAddPointEnd,
             kSigContactTrailAddPoint,
             sizeof(kSigContactTrailAddPoint),
-            reinterpret_cast<void*>(&Hook_ContactTrailManager_AddTrailPoint),
+            reinterpret_cast<void*>(&Hooked_ContactTrailManager_AddTrailPoint),
             "ContactTrailManagerEntity::addTrailPoint",
             true) &&
         tx.AddVtablePatch(
             kSlotContactTrailUpdaterUpdate,
-            reinterpret_cast<void*>(&Hook_ContactTrailUpdater_Update),
+            reinterpret_cast<void*>(&Hooked_ContactTrailUpdater_Update),
             &origUpdate,
             "ContactTrailManagerEntityUpdater::update") &&
         tx.AddVtablePatch(
             kSlotContactTrailOnDeinit,
-            reinterpret_cast<void*>(&Hook_ContactTrailManager_OnDeinit),
+            reinterpret_cast<void*>(&Hooked_ContactTrailManager_OnDeinit),
             &origDeinit,
             "ContactTrailManagerEntity::onDeinit") &&
         tx.AddVtablePatch(
             kSlotContactTrailDtor,
-            reinterpret_cast<void*>(&Hook_ContactTrailManager_Dtor),
+            reinterpret_cast<void*>(&Hooked_ContactTrailManager_Dtor),
             &origDtor,
             "ContactTrailManagerEntity::dtor");
 

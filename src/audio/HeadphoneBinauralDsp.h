@@ -21,15 +21,15 @@ class ScopedFtzDaz {
 public:
 #if RU_AUDIO_USE_SSE2
     ScopedFtzDaz() noexcept
-        : savedCsr_(_mm_getcsr())
+        : m_savedCsr(_mm_getcsr())
     {
         // Enable Flush-To-Zero (bit 15 = 0x8000) and Denormals-Are-Zero (bit 6 = 0x0040).
-        _mm_setcsr(savedCsr_ | _MM_FLUSH_ZERO_ON | 0x0040u);
+        _mm_setcsr(m_savedCsr | _MM_FLUSH_ZERO_ON | 0x0040u);
     }
 
     ~ScopedFtzDaz() noexcept
     {
-        _mm_setcsr(savedCsr_);
+        _mm_setcsr(m_savedCsr);
     }
 #else
     ScopedFtzDaz() noexcept = default;
@@ -41,7 +41,7 @@ public:
 
 private:
 #if RU_AUDIO_USE_SSE2
-    unsigned int savedCsr_;
+    unsigned int m_savedCsr;
 #endif
 };
 
@@ -174,25 +174,25 @@ private:
                         const float* hRevIpsi, const float* hRevContra,
                         float* earIpsiAcc, float* earContraAcc);
 
-    std::atomic<bool> resetRequested_{false};
+    std::atomic<bool> m_resetRequested{false};
 
-    SpeakerState    speakers_[kNumSpatialSpeakers];
-    Lr4AllPassState centerLr4_;
-    Lr4AllPassState lfeLr4_;
+    SpeakerState    m_speakers[kNumSpatialSpeakers];
+    Lr4AllPassState m_centerLr4;
+    Lr4AllPassState m_lfeLr4;
 
     // Surround early-reflection externalizer state.
-    alignas(16) float erBufL_[kErBufSize] = {};
-    alignas(16) float erBufR_[kErBufSize] = {};
-    float             erLpfStateL_        = 0.0f;
-    float             erLpfStateR_        = 0.0f;
-    int               erWriteIdx_         = 0;
+    alignas(16) float m_erBufL[kErBufSize] = {};
+    alignas(16) float m_erBufR[kErBufSize] = {};
+    float             m_erLpfStateL        = 0.0f;
+    float             m_erLpfStateR        = 0.0f;
+    int               m_erWriteIdx         = 0;
 
     // Stereo-linked peak-envelope limiter state.
-    float limiterEnv_ = 0.0f;
+    float m_limiterEnv = 0.0f;
 
     // Per-chunk stereo accumulation buffers (ensures in-place aliasing safety).
-    alignas(16) float accL_[kBlockSize] = {};
-    alignas(16) float accR_[kBlockSize] = {};
+    alignas(16) float m_accL[kBlockSize] = {};
+    alignas(16) float m_accR[kBlockSize] = {};
 };
 #ifdef _MSC_VER
 #pragma warning(pop)
