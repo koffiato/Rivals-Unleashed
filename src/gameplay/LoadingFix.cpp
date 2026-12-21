@@ -124,7 +124,7 @@ constexpr uintptr_t kAddrUiLoadingHideTimer = 0x1407AE76FULL;
 //    - MeshStreamingSettings (ClassInfo 0x141F8D4F0, vft 0x1414E1C20, cached @ *0x141D03670):
 //      MaxPendingLoadCount (+0x3C, Uint32, stock 4 = 120 meshes/s @ 30 FPS -> 16 = 480 meshes/s @
 //      30 FPS; MUST NOT exceed 16 due to inline fixed_vector<uint16_t, 16> [0x20 bytes] @
-//      MeshStreamingManager+0xB4168!)
+//      MeshStreamingManager+0xB4168)
 constexpr uintptr_t kSettingsManagerSingleton     = 0x141CACD28ULL;
 constexpr uintptr_t kAddrSettingsGetContainer     = 0x14016FAC0ULL;
 constexpr uintptr_t kGlobalTextureStreamingSetPtr = 0x141D03678ULL;
@@ -144,7 +144,7 @@ constexpr uint32_t kDefaultVanillaPendingLoads    = 4U;
 constexpr uint32_t kTargetTexturePendingLoads     = 64U;
 constexpr uint32_t kMaxSafeTexturePendingLoads    = 256U; // <= 3.1% of 8,192-slot fixed_vector
 constexpr uint32_t kTargetMeshPendingLoads        = 16U;
-constexpr uint32_t kMaxSafeMeshPendingLoads       = 16U;  // Exact capacity of 16-uint16_t fixed_vector!
+constexpr uint32_t kMaxSafeMeshPendingLoads       = 16U;  // Exact capacity of 16-uint16_t fixed_vector.
 
 // Expected unpacked byte signatures
 constexpr uint8_t kSigCasBundlePumpShardEnd[13] = {
@@ -347,7 +347,7 @@ bool ApplyLoadingStreamingSettingsSeh(bool burstMode, SyncApplyResult* outResult
         }
     }
 
-    // 2. MeshStreamingSettings::MaxPendingLoadCount (4 -> 16 during loads, strictly clamped <= 16!)
+    // 2. MeshStreamingSettings::MaxPendingLoadCount (4 -> 16 during loads, strictly clamped <= 16)
     uintptr_t meshVft = 0;
     if (IsCanonicalUserPtr(meshAddr) &&
         ru::seh::SafeReadPtr(meshAddr, meshVft) &&
@@ -544,7 +544,7 @@ bool EvaluateShouldUseTurboSliceSeh(bool* outShouldTurbo) noexcept {
         const bool streamingGateActive = IsCanonicalUserPtr(gatePtr);
 
         if (uiLoadingActive || streamingGateActive || HasPendingUiSubLevelMount()) {
-            // Keep 20.0 ms turbo slice active across cold loads, seamless open-world transitions,
+            // Keep 20.0 ms turbo slice active across cold loads, open-world transitions,
             // and on-demand Pause Menu / Driving HUD SubLevel mounts so pressing Pause never stalls
             // behind world/texture/mesh streaming.
             *outShouldTurbo = true;

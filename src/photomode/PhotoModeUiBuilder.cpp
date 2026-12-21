@@ -79,7 +79,7 @@ void ConsiderHarvestedFont(void* fontPtr, const char* fontName, HarvestedHudReso
         tryRank(out.fontTitle, out.rankTitle, 2, fontPtr);
     }
 
-    // Tier 3: 32pt $FFDIN + DropShadow (NotificationMessage has LetterSpacing=0.0 matching FrontEndSubtitle; beats EasyDrive_Header LetterSpacing=1.0!)
+    // Tier 3: 32pt $FFDIN + DropShadow (NotificationMessage has LetterSpacing=0.0 matching FrontEndSubtitle; beats EasyDrive_Header LetterSpacing=1.0)
     if (ContainsIgnoreCase(fontName, "FrontEndSubtitle")) {
         tryRank(out.fontSubtitle, out.rankSubtitle, 0, fontPtr);
     } else if (ContainsIgnoreCase(fontName, "NotificationMessage")) {
@@ -222,7 +222,7 @@ void HarvestHudResourcesRecursive(
 
 // Deep-clones a harvested EBX UIElementFontStyle (+ Hd/Sd UIElementFontDefinitions, localized arrays,
 // CStrings, and TextFilter PODs) into our permanent arena so UIElementTextHandle::setColor (0x1403587C0 ->
-// 0x140351C30) never dereferences freed UIDrivingAsRacer/UIDrivingAsCop EBX memory during crashes/wrecks!
+// 0x140351C30) never dereferences freed UIDrivingAsRacer/UIDrivingAsCop EBX memory during crashes/wrecks.
 const char* CloneCStringPermanent(const char* src) noexcept {
     if (!src || !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(src))) {
         return GetEmptyFbCString();
@@ -614,7 +614,7 @@ int CreateBitmapElement(
     InitRaceUIElementPart(addr, tint, alpha, blendMode);
 
     std::snprintf(s.textBuf, sizeof(s.textBuf), "%s", textureId ? textureId : "");
-    // RaceUIElementBitmapEntityData::TextureId (+0x100) — read live by ClientRaceUIElementBitmapEntity::draw
+    // RaceUIElementBitmapEntityData::TextureId (+0x100): read live by ClientRaceUIElementBitmapEntity::draw
     *reinterpret_cast<const char**>(addr + 0x100) = (s.textBuf[0] != '\0') ? s.textBuf : GetEmptyFbCString();
 
     s.lastVisible = visible;
@@ -631,7 +631,7 @@ int CreateBitmapElement(
 }
 
 // Native RaceUIElementHorizontalThreeSliceEntityData (vft 0x1415C4D88, sizeof 0x130)
-// Exact vanilla MenuOverlayBaseWidget header & footer divider rule with 45-deg angled corner wings!
+// Exact vanilla MenuOverlayBaseWidget header & footer divider rule with 45-deg angled corner wings.
 int CreateHorizontalThreeSliceElement(
     std::vector<void*>& layerElems,
     const char* name,
@@ -690,7 +690,7 @@ int CreateHorizontalThreeSliceElement(
 
 // Native RaceUIElementNineSliceEntityData (vft 0x1415C4DF8, sizeof 0x190)
 // Supports both closed symmetrical panels (MapFilterBG / PopupWidget / ButtonText)
-// and right-fading vanilla selection highlights (UIMenuButtonBackground with RightWidth = 0.0 on fill!)
+// and right-fading vanilla selection highlights (UIMenuButtonBackground with RightWidth = 0.0 on fill)
 struct NineSliceSpec {
     const char* center   = "";
     const char* left     = "";
@@ -783,8 +783,8 @@ constexpr NineSliceSpec kSpecPillFill = {
     "frontend_fill_corner", "frontend_fill_corner",
     16.0f, 16.0f, 16.0f,
 };
-// Exact UIMenuButtonBackground right-fading frosted selection highlight specs!
-// NOTE: RightWidth = 0.0 on fill_bg (OBJ[6]) so frontend_fill_center_fade stretches smoothly to right edge!
+// Exact UIMenuButtonBackground right-fading frosted selection highlight specs.
+// NOTE: RightWidth = 0.0 on fill_bg (OBJ[6]) so frontend_fill_center_fade stretches smoothly to right edge.
 constexpr NineSliceSpec kSpecFadeFill = {
     "frontend_fill_center_fade", "frontend_fill_left", "",
     "frontend_fill_top_fade", "frontend_fill_top_fade",
@@ -808,7 +808,7 @@ constexpr NineSliceSpec kSpecFadeShadow = {
 };
 
 // Creates an exact vanilla UIMenuButtonBackground 5-layer right-fading chromatic panel:
-// shadow + fill + additive R/G/B outlines!
+// shadow + fill + additive R/G/B outlines.
 RivalsChromaticPanelSlots CreateRivalsChromaticPanel(
     std::vector<void*>& layerElems,
     const char* prefix,
@@ -868,7 +868,7 @@ int CreateTextElement(
     bool squashable = false) {
     void* fontStyle = ResolveFontForTier(res, fontTier);
     if (!fontStyle) {
-        return -1; // Never instantiate a TextField with a null FontStyle!
+        return -1; // Never instantiate a TextField with a null FontStyle.
     }
     void* ptr = nullptr;
     const int idx = AllocSlot(ElementKind::TextField, ptr);
@@ -1008,7 +1008,7 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     // Layer 1: Composition Guides + ALL Background Scrims
     // CRITICAL (MenuDrivingWidget OBJ[29] parity): ALL scrims (headerFade, footerFade,
     // drawerLeftFade) MUST live in Layer 1 BEHIND Header/Paginator/Compass/Drawer/Footer
-    // so pure white {1,1,1} text & paginator are NEVER veiled by a 50% black scrim!
+    // so pure white {1,1,1} text & paginator are NEVER veiled by a 50% black scrim.
     // ------------------------------------------------------------------------
     std::vector<void*> layer1Elems;
     g_layout.letterBox    = CreateLetterBoxElement(layer1Elems, "pm_letterbox");
@@ -1017,7 +1017,7 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     g_layout.gridLines[2] = CreateFillElement(layer1Elems, "pm_grid_h1", 0.0f, 0.0f, 1920.0f, 2.0f, kColorWhite, 0.34f, false, 0.5f, 1.0f / 3.0f);
     g_layout.gridLines[3] = CreateFillElement(layer1Elems, "pm_grid_h2", 0.0f, 0.0f, 1920.0f, 2.0f, kColorWhite, 0.34f, false, 0.5f, 2.0f / 3.0f);
 
-    // Feathered edge dark gradient scrims — strictly behind Layers 2, 3, and 4!
+    // Feathered edge dark gradient scrims behind Layers 2, 3, and 4.
     g_layout.headerFade = CreateBitmapElement(
         layer1Elems, "pm_hdr_fade", "fader",
         0.0f, 0.0f, 3840.0f, 196.0f, kColorBlack, 0.50f, true, 0.5f, 0.0f, 0.0f);
@@ -1046,13 +1046,13 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     g_layout.headerRuleFall = CreateFillElement(
         layer2Elems, "pm_hdr_divf", 0.0f, 158.0f, 1728.0f, 1.0f, kColorWhite, 0.50f, false, 0.5f, 0.0f);
 
-    // Top-Left: Exact MenuOverlayBaseWidget OBJ[3] breadcrumb — pure white {1,1,1} @ 1.0, Y=72, X=192!
-    // Uses RaceUIElementSquashableTextFieldEntityData (0x1415C5030, W=420 -> X=[192..612]) so it clears top-center compass cleanly!
+    // Top-Left: Exact MenuOverlayBaseWidget OBJ[3] breadcrumb, pure white {1,1,1} @ 1.0, Y=72, X=192.
+    // Uses RaceUIElementSquashableTextFieldEntityData (0x1415C5030, W=420 -> X=[192..612]) so it clears top-center compass cleanly.
     g_layout.headerTitle = CreateTextElement(
         layer2Elems, res, 4, "pm_hdr_title", kTabBreadcrumbTitles[0],
         kMarginX, 72.0f, 420.0f, 48.0f, kAlignLeft, kColorWhite, 1.00f, true, 0.0f, 0.0f, /*squashable=*/true);
 
-    // Exact MenuOverlayWidget Tab Paginator (ZERO animation!, Color.Alpha = 1.00):
+    // Exact MenuOverlayWidget Tab Paginator (ZERO animation, Color.Alpha = 1.00):
     // ButtonText uses Tier 1 FrontEndButtons (24pt), 42px NineSlice (Y=114), 32px text (Y=118),
     // matching vanilla MAP widths: "Page Up" = 78px, "Page Down" = 100px;
     // LB/RB use 70x40 -> 40x22.86 proportional fit inside LeftAlignButton 40x40 box centered at Y=134.
@@ -1092,7 +1092,7 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     // ------------------------------------------------------------------------
     // Top-Center: Unified Ghost Games Dual-Axis Visual Optical Compass
     // Centered cleanly between headerTitle (X<=612) & status (X>=1394), above HeaderSection (Y=158).
-    // Soft bilateral-fading reward_line housing (ZERO boxy card, ZERO "28mm | f/5.6" text line!):
+    // Soft bilateral-fading reward_line housing (ZERO boxy card, ZERO "28mm | f/5.6" text line):
     //   Upper Scale (Y=58..99):  11 real 35mm primes (14..200mm) + ticks + downward arrow needle (-90 deg)
     //   Center Spine (Y=100):    reward_line optical horizon + symmetric DoF-aperture iris bar (wide f/1.4 -> narrow f/22)
     //   Lower Scale (Y=103..144): 9 physical f-stops (1.4..22) + ticks + upward arrow needle (+90 deg)
@@ -1113,13 +1113,13 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
         layer2Elems, "pm_cmp_afl", "reward_line",
         0.0f, kCompassSpineY + 2.0f, 560.0f, 41.0f, kColorIceFrost, 0.0f, false, 0.5f, 0.0f, 0.0f, kBlendAdditive);
 
-    // Subtle frosted highlight pills behind active prime & active f-stop numerals (gliding smoothly!)
+    // Subtle frosted highlight pills behind active prime & active f-stop numerals (gliding smoothly)
     g_layout.compassFocalGlow = CreateFillElement(
         layer2Elems, "pm_cmp_fgl", 0.0f, kCompassTopY + 5.0f, 38.0f, 22.0f, kColorIceFrost, 0.24f, true, 0.5f, 0.0f);
     g_layout.compassApertureGlow = CreateFillElement(
         layer2Elems, "pm_cmp_agl", 0.0f, kCompassSpineY + 18.0f, 40.0f, 22.0f, kColorIceFrost, 0.24f, true, 0.5f, 0.0f);
 
-    // Central optical horizon spine (508px -> [-254..+254], cleanly clearing left Focus & right EV flanks!)
+    // Central optical horizon spine (508px -> [-254..+254], cleanly clearing left Focus & right EV flanks)
     g_layout.compassSpine = CreateBitmapElement(
         layer2Elems, "pm_cmp_spn", "reward_line",
         0.0f, kCompassSpineY, 508.0f, 2.0f, kColorWhite, 0.55f, true, 0.5f, 0.0f, 0.0f);
@@ -1138,7 +1138,7 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
         layer2Elems, res, 0, "pm_cmp_au", "f/",
         -278.0f, kCompassSpineY + 18.0f, 36.0f, 22.0f, kAlignRight, kColorSoftWhite, 0.45f, true, 0.5f, 0.0f);
 
-    // Symmetrical compass horizon-spine flanks (Y=89..111, centered at Y=100, ZERO overlap with headerTitle X<=612 or status X>=1394!):
+    // Symmetrical compass horizon-spine flanks (Y=89..111, centered at Y=100, ZERO overlap with headerTitle X<=612 or status X>=1394):
     //   Left flank  (Focus): relX=-302, W=84 -> X=[616..700], right-aligned flush with "mm" & "f/" at X=700
     //   Right flank (EV):    relX=+302, W=84 -> X=[1220..1304], left-aligned symmetrically at X=1220
     g_layout.compassFocusText = CreateTextElement(
@@ -1182,7 +1182,7 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
             relX, kCompassSpineY + 18.0f, 48.0f, 22.0f, kAlignCenter, kColorWhite, 0.40f, true, 0.5f, 0.0f);
     }
 
-    // Crisp dual pointer needles: downward ("arrow" Rot=-90 deg) for Focal Length, upward ("arrow" Rot=+90 deg) for Aperture!
+    // Crisp dual pointer needles: downward ("arrow" Rot=-90 deg) for Focal Length, upward ("arrow" Rot=+90 deg) for Aperture.
     g_layout.compassFocalNeedle = CreateBitmapElement(
         layer2Elems, "pm_cmp_fnd", "arrow",
         0.0f, kCompassSpineY - 14.0f, 12.0f, 12.0f, kColorWhite, 1.00f, true, 0.5f, 0.0f, -90.0f);
@@ -1190,7 +1190,7 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
         layer2Elems, "pm_cmp_and", "arrow",
         0.0f, kCompassSpineY + 4.0f, 12.0f, 12.0f, kColorWhite, 1.00f, true, 0.5f, 0.0f, 90.0f);
 
-    // Top-Right: Clean Borderless PersistentProfileInfoWidget-styled Status (exact MenuOverlayWidget OBJ[9] Offset=(-166, 74)!)
+    // Top-Right: Clean Borderless PersistentProfileInfoWidget-styled Status (exact MenuOverlayWidget OBJ[9] Offset=(-166, 74))
     g_layout.statusModeText = CreateTextElement(
         layer2Elems, res, 3, "pm_st_md", "ORBIT CAMERA",
         -kProfileRightMarginX, 74.0f, 360.0f, 36.0f, kAlignRight, kColorWhite, 1.00f, true, 1.0f, 0.0f);
@@ -1202,7 +1202,7 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     //   1. 4 delicate 1.5px corner L-brackets (zero-overlap corners, 11px outer legs framing clean 72x48px 3:2 box)
     //   2. 1 pinpoint 2x2px center focus dot at exact (960, 540)
     //   3. 2 static horizontal level reference ticks flanking left/right at (-50, 0) & (+50, 0) (12x1.5px)
-    //   4. 2 live rotating collinear horizon wings (20x1.5px, Offset=(0,0), orbit radius ±26px -> open ±16px center gap!)
+    //   4. 2 live rotating collinear horizon wings (20x1.5px, Offset=(0,0), orbit radius +/-26px -> open +/-16px center gap)
     g_layout.reticleCorners[0] = CreateFillElement(layer2Elems, "pm_ret_tl_h", -30.50f, -23.25f, 11.0f, 1.5f, kColorWhite, 0.40f, true, 0.5f, 0.5f);
     g_layout.reticleCorners[1] = CreateFillElement(layer2Elems, "pm_ret_tl_v", -35.25f, -17.75f,  1.5f, 9.5f, kColorWhite, 0.40f, true, 0.5f, 0.5f);
     g_layout.reticleCorners[2] = CreateFillElement(layer2Elems, "pm_ret_tr_h",  30.50f, -23.25f, 11.0f, 1.5f, kColorWhite, 0.40f, true, 0.5f, 0.5f);
@@ -1221,9 +1221,9 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     void* layer2 = CreateLayerData("PM_Layer_Header_Compass", layer2Elems);
 
     // ------------------------------------------------------------------------
-    // Layer 3: Borderless Left Settings List (100% Shipped Vanilla ALL DRIVE / PC SETTINGS Parity!)
-    // Exact UIMenuButtonBackground (6 layers, center-pivoted Scale.y unfold + 0.95 recoil, ZERO sliding!)
-    // + UIMenuSelectorButton / UIMenuSliderButton (32pt Idle @ 0.50 -> 45/40pt Selected @ 1.00!)
+    // Layer 3: Borderless Left Settings List (100% Shipped Vanilla ALL DRIVE / PC SETTINGS Parity)
+    // Exact UIMenuButtonBackground (6 layers, center-pivoted Scale.y unfold + 0.95 recoil, ZERO sliding)
+    // + UIMenuSelectorButton / UIMenuSliderButton (32pt Idle @ 0.50 -> 45/40pt Selected @ 1.00)
     // ------------------------------------------------------------------------
     std::vector<void*> layer3Elems;
 
@@ -1240,7 +1240,7 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
         kListW + 2.0f * kNineSliceBleed, kListRowH + 2.0f * kNineSliceBleed,
         kColorWhite, 0.0f, false, 0.0f, 0.0f, kBlendAlpha);
 
-    // Exact UIMenuSelectorButton/SliderButton Selected label (Tier 4 45pt/40pt, Offset=(24, -2), Alpha=1.00, 0ms snap!)
+    // Exact UIMenuSelectorButton/SliderButton Selected label (Tier 4 45pt/40pt, Offset=(24, -2), Alpha=1.00, 0ms snap)
     g_layout.drawerSelLabel = CreateTextElement(
         layer3Elems, res, 4, "pm_dsel_lbl", "",
         kListLabelX, kListFirstRowY - 2.0f, kListLabelW, kListRowH,
@@ -1255,7 +1255,7 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
         kListRightArrowX, kListFirstRowY + 20.0f, 24.0f, 24.0f, kColorWhite, 1.00f, false, 0.0f, 0.0f, 180.0f);
 
     // Selected-row-only exact vanilla UIMenuSliderButton barBG (224x8 @ 0.25) + bar (224x8 @ 1.00) at ry + 28,
-    // plus subtle bipolar zeroTick (2x12) and crisp live value readout cleanly outside right arrow (X=936, zero overlap!)
+    // plus subtle bipolar zeroTick (2x12) and crisp live value readout cleanly outside right arrow (X=936, zero overlap)
     g_layout.drawerSelSliderTrack = CreateFillElement(
         layer3Elems, "pm_strk", kListValueX, kListFirstRowY + 28.0f, kListValueW, 8.0f, kColorWhite, 0.25f, false, 0.0f, 0.0f);
     g_layout.drawerSelSliderFill = CreateFillElement(
@@ -1313,7 +1313,7 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     g_layout.footerRuleFall = CreateFillElement(
         layer4Elems, "pm_ftr_divf", 0.0f, -158.0f, 1728.0f, 1.0f, kColorWhite, 0.50f, false, 0.5f, 1.0f);
 
-    // 8 dynamically positioned prompt slots (Anchor=(0, 1), centerline exact Y=958 / -122 from bottom, Alpha=0.75!)
+    // 8 dynamically positioned prompt slots (Anchor=(0, 1), centerline exact Y=958 / -122 from bottom, Alpha=0.75)
     for (int i = 0; i < PhotoModeUiLayout::kPromptCount; ++i) {
         char nKBg[32]{}, nKTxt[32]{}, nKIco[32]{}, nLbl[32]{};
         std::snprintf(nKBg,  sizeof(nKBg),  "pm_pkbg_%d", i);
@@ -1322,7 +1322,7 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
         std::snprintf(nLbl,  sizeof(nLbl),  "pm_plb_%d",  i);
 
         // Exact UI/Core/Input/ButtonText (16px NineSlice H=42 @ Y=-100, Tier 1 FrontEndButtons 24pt H=32 @ Y=-106)
-        // and MenuOverlayWidget exit/prompt1..5 Color.Alpha = 0.75 across icon, pill bg, pill text, and label!
+        // and MenuOverlayWidget exit/prompt1..5 Color.Alpha = 0.75 across icon, pill bg, pill text, and label.
         g_layout.promptKeyBg[i] = CreateNineSliceElement(
             layer4Elems, nKBg, kSpecPillFill,
             kMarginX - kNineSliceBleed, -100.0f, 42.0f, 42.0f, kColorWhite, 0.75f, false, 0.0f, 1.0f);
@@ -1332,13 +1332,13 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
         g_layout.promptKeyIcon[i] = CreateBitmapElement(
             layer4Elems, nKIco, "ID_CONTROL_ID_BUTTON_PRIMARY",
             kMarginX, -102.0f, 40.0f, 40.0f, kColorWhite, 0.75f, false, 0.0f, 1.0f);
-        // Tier 1 (24pt FrontEndButtons + DropShadow): exact shipped MenuOverlayWidget prompt font (Alpha=0.75)!
+        // Tier 1 (24pt FrontEndButtons + DropShadow): exact shipped MenuOverlayWidget prompt font (Alpha=0.75).
         g_layout.promptLabelText[i] = CreateTextElement(
             layer4Elems, res, 1, nLbl, "",
             kMarginX + 48.0f, -106.0f, 150.0f, 32.0f, kAlignLeft, kColorWhite, 0.75f, false, 0.0f, 1.0f);
     }
 
-    // Exact SharedTier1NotificationOneLineWidget Toast Banner (top-center below header rule, works while driving too!)
+    // Exact SharedTier1NotificationOneLineWidget Toast Banner (top-center below header rule, works while driving too)
     constexpr float kToastY = 176.0f;
     g_layout.toastBg = CreateBitmapElement(
         layer4Elems, "pm_tst_bg", "reward_line",
@@ -1362,7 +1362,7 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
         layer4Elems, res, 3, "pm_tst_tx", "",
         0.0f, kToastY + 2.0f, 780.0f, 52.0f, kAlignCenter, kColorWhite, 1.00f, false, 0.5f, 0.0f);
 
-    // Full-screen Camera Shutter White Flash Overlay (drawn last, decays smoothly AFTER capture!)
+    // Full-screen Camera Shutter White Flash Overlay (drawn last, decays smoothly AFTER capture)
     g_layout.shutterFlash = CreateFillElement(
         layer4Elems, "pm_shutter", 0.0f, 0.0f, 3840.0f, 2160.0f, kColorWhite, 0.0f, false, 0.5f, 0.5f);
 
@@ -1531,7 +1531,7 @@ void PatchFadePrefabBlueprint(uintptr_t bpAddr) {
     // Clone UIScreenRenderEntityData (0x100) + ScreenData (RaceUIScreenData 0x40 / UICppScreenData 0x28,
     // LayoutWithSafeZone = 0) with ZERO EventConnections targeting it: stays dormant (m_enabled=0,
     // mScreen=nullptr) during Freedrive load and is enabled once RacerHUD/CopHUD finishes harvesting
-    // fonts & texture mappings, then persists untouched across crashes, wrecks, busts, and Hideout visits!
+    // fonts & texture mappings, then persists untouched across crashes, wrecks, busts, and Hideout visits.
     void* photoScreenData = CloneDataContainer(fadeScreenData, 0x100);
     if (!photoScreenData) {
         return;
@@ -1571,7 +1571,7 @@ void PatchFadePrefabBlueprint(uintptr_t bpAddr) {
             *reinterpret_cast<uint8_t*>(csAddr + 0x27) = 0; // LayoutWithSafeZone = false
             if (isRaceScreenData) {
                 // RaceUIScreen::vt[8] (0x1407AF220) reads Vec3 Pivot at ScreenData+0x30 every frame;
-                // truncating to 0x28 caused an OOB read into the adjacent Windows heap header (NaN matrix!).
+                // truncating to 0x28 caused an OOB read into the adjacent Windows heap header (NaN matrix).
                 *reinterpret_cast<float*>(csAddr + 0x30) = 0.5f;
                 *reinterpret_cast<float*>(csAddr + 0x34) = 0.5f;
                 *reinterpret_cast<float*>(csAddr + 0x38) = 0.0f;
@@ -1671,7 +1671,7 @@ void HarvestDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
 
     // If our persistent Freedrive PhotoMode screen is ALREADY created & live in VRAM (with DxTexture::addRef()
     // on all 38 atlases and permanently deep-cloned UIElementFontStyles), skip re-harvesting on crash recovery
-    // or Cop/Racer re-stream so live UI slots are never mutated concurrently with rendering!
+    // or Cop/Racer re-stream so live UI slots are never mutated concurrently with rendering.
     if (g_persistentScreenReady.load(std::memory_order_acquire) && g_layout.built) {
         return;
     }

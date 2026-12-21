@@ -63,7 +63,7 @@ constexpr uintptr_t kVtFloatTrackData             = 0x141425350ULL; // FloatTrac
 constexpr uintptr_t kVtValueTrackingEntity        = 0x141602930ULL; // Pagani Huayra aero flap tracker (m_currentValue @ +0x30, outCache @ +0x38)
 
 // Callable native Frostbite helpers:
-// CRITICAL ABI: EntityIterator::first takes (TypeInfo* rcx, EntityWorld* rdx)!
+// CRITICAL ABI: EntityIterator::first takes (TypeInfo* rcx, EntityWorld* rdx).
 //   0x14021ACD0: movsxd rax, dword [rdx+0x28]; add rax, 6; add rax, rax; mov rax, [rcx+rax*8]; ret
 constexpr uintptr_t kAddrEntityIteratorFirst      = 0x14021ACD0ULL; // void* (typeInfo, entityWorld)
 constexpr uintptr_t kAddrVemSetDirty              = 0x1406D2DA0ULL; // leaf: vem+0x2750 = 1
@@ -225,7 +225,7 @@ constexpr size_t kOffEntityData                = 0x028ULL; // Entity::m_data (Se
 constexpr size_t kOffSpatialEntityBus          = 0x028ULL; // SpatialEntity::m_entityBus (ClientRaceVehicleEntity, verified @ 0x140247B40 & 0x1407C37BB)
 constexpr size_t kOffEntityComponentCollection = 0x038ULL;
 constexpr size_t kOffTodGlobalCurrentTime      = 0x058ULL; // float (0..24)
-constexpr size_t kOffTodGlobalOverrideActive   = 0x05CULL; // u8 (NEVER set to 1 — triggers buggy setOverrideTime!)
+constexpr size_t kOffTodGlobalOverrideActive   = 0x05CULL; // u8 (never set to 1; triggers buggy setOverrideTime)
 
 // ClientTimeOfDayEntity offsets (0x1415231B0, size 0xE0):
 constexpr size_t kOffTodEntPendingLoad         = 0x04CULL; // u8
@@ -256,7 +256,7 @@ constexpr size_t kOffTodEntEntriesBegin        = 0x0B8ULL; // entry* (stride 0x5
 constexpr size_t kOffTodEntEntriesEnd          = 0x0C0ULL; // entry*
 constexpr size_t kOffTodEntOutputTimeProp      = 0x0D8ULL; // CacheData*
 constexpr size_t kTodEntryStride               = 0x050ULL;
-constexpr size_t kOffTodEntryBundlePtr         = 0x008ULL; // BlueprintBundle* (deref'd by onBundleLoaded 0x14077B57A!)
+constexpr size_t kOffTodEntryBundlePtr         = 0x008ULL; // BlueprintBundle* (deref'd by onBundleLoaded 0x14077B57A)
 constexpr size_t kOffTodEntryEntityBus         = 0x010ULL; // non-null when bundle is resident in BBM
 constexpr size_t kOffTodEntryState             = 0x020ULL; // u32: 0=unloaded, 1=loading, 2=loaded
 constexpr size_t kOffTodEntryVeHandle          = 0x028ULL; // VisualEnvironment wrapper* ([+0x08]+0x80 = VE state)
@@ -773,7 +773,7 @@ void WriteTodGlobalTimeOnlySeh(float hours) noexcept {
         }
         std::memcpy(todGlobal + kOffTodGlobalCurrentTime, &hours, sizeof(float));
         // CRITICAL: ALWAYS keep m_overrideActive (+0x5C) == 0 so Frostbite's broken
-        // ClientTimeOfDayEntity::setOverrideTime (0x14077D530) is NEVER invoked!
+        // ClientTimeOfDayEntity::setOverrideTime (0x14077D530) is NEVER invoked.
         todGlobal[kOffTodGlobalOverrideActive] = 0u;
 
         const uintptr_t updater = *reinterpret_cast<const uintptr_t*>(kGlobalTodGlobalTimeUpdater);
@@ -814,7 +814,7 @@ bool FixOneTodVeEntryVisibility(uint8_t* begin, uint32_t idx, float entityVis, b
 }
 
 // Fixes Frostbite's 0.0f / 0.0f = -NaN bug in ClientTimeOfDayEntity::blendVE (0x140775F50)
-// when m_currentTime == nextEntry.ActivateTime and m_visibility == 1.0f!
+// when m_currentTime == nextEntry.ActivateTime and m_visibility == 1.0f.
 void SanitizeTodBlendVeSeh(uint8_t* todEnt, uint32_t prevIdx, uint32_t nextIdx) noexcept {
     if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(todEnt))) {
         return;
@@ -945,7 +945,7 @@ void TryRepairResidentTodEntry(uint8_t* todEnt, uint8_t* entry, size_t entryIdx)
     const uintptr_t bundlePtr = *reinterpret_cast<const uintptr_t*>(entry + kOffTodEntryBundlePtr);
     const uintptr_t busPtr    = *reinterpret_cast<const uintptr_t*>(entry + kOffTodEntryEntityBus);
     void* ve = *reinterpret_cast<void* const*>(entry + kOffTodEntryVeHandle);
-    // CRITICAL: onBundleLoaded (0x14077B570) unconditionally dereferences [entry+0x08]->+0x80!
+    // CRITICAL: onBundleLoaded (0x14077B570) unconditionally dereferences [entry+0x08]->+0x80.
     if (!ru::seh::IsPlausibleUserPtr(bundlePtr) || !ru::seh::IsPlausibleUserPtr(busPtr) || ve != nullptr) {
         return;
     }
@@ -1162,7 +1162,7 @@ bool EvaluateTodSunAnglesUnchecked(float hours, float* outSunX, float* outSunY) 
 
 // Cleanly scrubs or restores a ClientTimeOfDayEntity without ever invoking Frostbite's
 // broken setOverrideTime (0x14077D530).
-// Returns: -1 = disabled/invalid (ignored), 0 = still streaming target bundles, 1 = target active!
+// Returns: -1 = disabled/invalid (ignored), 0 = still streaming target bundles, 1 = target active.
 int RunCleanTodControllerSeh(uint8_t* todEnt, float targetHours) noexcept {
     if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(todEnt))) {
         return -1;
@@ -1229,7 +1229,7 @@ int RunCleanTodControllerSeh(uint8_t* todEnt, float targetHours) noexcept {
             (*reinterpret_cast<void* const*>(wantNextEntry + kOffTodEntryVeHandle) != nullptr);
 
         if (wantReady) {
-            // 4a. Unload any OTHER keyframe bundles once the new pair is 100% ready (zero black frames!).
+            // 4a. Unload any OTHER keyframe bundles once the new pair is 100% ready (zero black frames).
             auto unloadBundle = reinterpret_cast<FnTodEntryVoid>(kAddrTodUnloadBundle);
             for (size_t i = 0; i < entryCount; ++i) {
                 if (i == wantPrev || i == wantNext) {
@@ -1279,7 +1279,7 @@ int RunCleanTodControllerSeh(uint8_t* todEnt, float targetHours) noexcept {
             result = 1;
         } else {
             // 4c. Target bundles are still streaming asynchronously from disk:
-            // KEEP the currently active loaded pair visible so there is ZERO pitch-black frame!
+            // KEEP the currently active loaded pair visible so there is ZERO pitch-black frame.
             const uint32_t curPrev = *reinterpret_cast<const uint32_t*>(todEnt + kOffTodEntPrevIdx);
             const uint32_t curNext = *reinterpret_cast<const uint32_t*>(todEnt + kOffTodEntNextIdx);
             if (curPrev < entryCount && curNext < entryCount) {
@@ -1347,7 +1347,7 @@ void PumpWeatherEffectsSeh(float currentTodHours) noexcept {
         }
 
         // 2. Immediately run Stage 3 of syncTimeOfDayGroupsAndWeather (0x14077E170) to start/stop
-        //    TimeAndWeatherControllable EffectEntity emitters (rain/snow effects) on this very frame!
+        //    TimeAndWeatherControllable EffectEntity emitters (rain/snow effects) on this very frame.
         auto syncWeatherFx = reinterpret_cast<FnSyncTodGroupsWeather>(kAddrSyncTodGroupsAndWeather);
         (void)syncWeatherFx(WrapTodHours(currentTodHours), 3u);
 
@@ -1687,7 +1687,7 @@ bool HideSingleDriverEntitySeh(
         // 1. Primary path for ClientStaticModelEntity (char_driver.ebx / char_driver_harness.ebx / char_cop.ebx):
         //    Set bit 4 (0x10 = m_hidden) of [driverEnt + 0x102]. Checked at 0x14026ECD6 inside
         //    ClientStaticModelEntity::isVisible (0x14026ECD0), called every render pass by
-        //    StaticModelProxy::cullCallback (0x140299BA0 @ 0x140299D0F) for main, shadow, and reflection views!
+        //    StaticModelProxy::cullCallback (0x140299BA0 @ 0x140299D0F) for main, shadow, and reflection views.
         if (isStaticModel && (beforeVis & kStatModelFlagHidden) == 0u) {
             driverEnt[kOffStatModelVisFlags] = static_cast<uint8_t>(beforeVis | kStatModelFlagHidden);
             entry.setStatModelHidden = 1u;
@@ -3010,7 +3010,7 @@ void __fastcall Hook_TodEntity_Update(void* self, const fb::UpdateInfo* updateIn
         }
 
         if (!selfTracked) {
-            // Different (e.g. secondary/disabled or newly loaded level) ToD entity: never hijack it!
+            // Different (e.g. secondary/disabled or newly loaded level) ToD entity: never hijack it.
             g_hookTodEntityUpdate->fastcall<void>(self, updateInfo);
             return;
         }

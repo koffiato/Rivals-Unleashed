@@ -116,7 +116,7 @@ private:
     // Early-reflection externalizer parameters (RL/RR/FRL/FRR only, zero feedback, zero FL/FR ER).
     // 4 mutually-prime tap delays: 461 (9.60 ms), 523 (10.90 ms), 631 (13.15 ms), 719 (14.98 ms).
     // 1-pole air-absorption LPF @ 4.0 kHz; gains (+0.062 ipsi / -0.080 xfeed on 0.5*(RL+FRL) and
-    // 0.5*(RR+FRR)) sit ~-21.6 dB below RL direct sound — subtle externalization with zero boxiness.
+    // 0.5*(RR+FRR)) sit ~-21.6 dB below RL direct sound: subtle externalization with zero boxiness.
     static constexpr int   kErBufSize   = 1024;
     static constexpr int   kErBufMask   = kErBufSize - 1;
     static constexpr int   kErTapIpsiL  = 461;

@@ -377,7 +377,7 @@ struct EntityCreationInfoStub {
     void* entityBus; // 0x00 (EntityBusPeerCreationInfo::entityBus)
 };
 
-// Native 0x58-byte layout: NO size-patching of TransformMultiplierEntity needed!
+// Native 0x58-byte layout: NO size-patching of TransformMultiplierEntity needed.
 struct TransformMultiplierNative {
     void** m_vftable;                                      // 0x00
     char m_gap8[24];                                       // 0x08..0x20

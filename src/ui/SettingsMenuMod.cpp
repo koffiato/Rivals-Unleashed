@@ -71,8 +71,8 @@ void PinDataContainerRefCount(void* obj) noexcept {
         return;
     }
     // Verified via fb::DataContainer::release (0x14015CD50) & DataContainer::create (0x14014BEF0):
-    //   +0x08 (uint16_t): m_refCnt — decremented via `lock xadd dword ptr [rcx+8], -1` & tested via `movzx eax, ax`.
-    //   +0x0A (uint16_t): m_flags  — 0x0100=has 16B GUID prefix at [this-0x10], 0x0800=destroyed, 0x2000=in-place.
+    //   +0x08 (uint16_t): m_refCnt: decremented via `lock xadd dword ptr [rcx+8], -1` & tested via `movzx eax, ax`.
+    //   +0x0A (uint16_t): m_flags:  0x0100=has 16B GUID prefix at [this-0x10], 0x0800=destroyed, 0x2000=in-place.
     // Pin m_refCnt to 0x7FFF (32767 headroom both ways so 32-bit xadd never hits 0 or carries into m_flags),
     // clear 0x0100 & 0x0800, and mark 0x2000 (in-place / non-heap-owned).
     const auto base = reinterpret_cast<uintptr_t>(obj);

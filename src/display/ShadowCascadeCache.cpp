@@ -114,7 +114,7 @@ constexpr uintptr_t kOffViewTransShadowRts          = 0x0380ULL; // Dx11RenderTa
 constexpr uintptr_t kOffViewIndex                   = 0x0560ULL; // uint32 viewIndex (0 = primary view)
 constexpr uintptr_t kOffViewMainCamPos              = 0x0600ULL; // float3 (view+0x570 WorldView + 0x60 RenderView + 0x30 trans)
 constexpr uintptr_t kOffViewShadowSliceCount        = 0x21370ULL; // uint32
-constexpr uintptr_t kOffViewSunDir                  = 0x313F0ULL; // float3 unit sun direction (0x31430 is sun color!)
+constexpr uintptr_t kOffViewSunDir                  = 0x313F0ULL; // float3 unit sun direction (0x31430 is sun color)
 
 constexpr uintptr_t kOffLightRendererViewBase       = 0x02D0ULL; // LightViewInfo* at +0x2D0 + viewIdx * 0xD0
 constexpr uintptr_t kOffLightRendererViewStride     = 0x00D0ULL;
@@ -488,7 +488,7 @@ void OnBuildDrawPassesCsmMid(SafetyHookContext& ctx) {
             : true;
 
         // Stagger C3 by 1 frame if both C2 and C3 would expire purely due to cadence on the same frame
-        // (never delay C3 if it's invalid/cut/sun-moved!).
+        // (never delay C3 if it's invalid/cut/sun-moved).
         if (bc.sliceCount >= 4u && refreshC2 && refreshC3 && !photoMode && g_slots[3].valid) {
             const bool c3Forced = ShouldRefreshSliceLocked(3u, bc, frameSeq, c3Interval + 2u, photoMode);
             if (!c3Forced) {

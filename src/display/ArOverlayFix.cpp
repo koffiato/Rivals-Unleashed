@@ -794,7 +794,7 @@ void __fastcall Hooked_RacingFeaturesDrawArOverlays(
         return;
     }
 
-    // Step 3: Temporarily clear SMAA T2x sub-pixel jitter on currView so 3D AR overlays stay rock-solid.
+    // Step 3: Temporarily clear SMAA T2x sub-pixel jitter on currView so 3D AR overlays do not jitter.
     SavedArOverlayJitter savedJitter{false, 0.0f, 0.0f};
     ClearArOverlayJitterSeh(renderView, &savedJitter);
 

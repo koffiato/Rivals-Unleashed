@@ -1692,7 +1692,7 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     newEvents.reserve(eventCount + 64);
     for (size_t i = 0; i < eventCount; ++i) {
         // Disconnect vanilla full_screen OnOff & FullscreenEnabled ProfileOptionEntityBool so
-        // vanilla Revert / RestoreDefault never forces FullscreenEnabled = 1 over Borderless!
+        // vanilla Revert / RestoreDefault never forces FullscreenEnabled = 1 over Borderless.
         if ((fullScreenOldIface &&
              (origEvents[i].source == fullScreenOldIface || origEvents[i].target == fullScreenOldIface)) ||
             (fullScreenOldBoolEnt &&
@@ -2631,13 +2631,13 @@ void PatchSubMenuExtraContainerWidget(uintptr_t bpAddr) {
         return;
     }
 
-    // Ensure child SubMenuExtraWidget is patched first so its OutputLinks has kLink_RivalsUnleashed!
+    // Ensure child SubMenuExtraWidget is patched first so its OutputLinks has kLink_RivalsUnleashed.
     uintptr_t extrasChildBp = 0;
     if (SafeReadPtr(reinterpret_cast<uintptr_t>(extrasRef) + 0x18, extrasChildBp) && IsPlausibleUserPtr(extrasChildBp)) {
         EnsureBlueprintPatchedOnce(extrasChildBp);
     }
 
-    // Always resolve SubMenuManualGettingStartedWidget fresh from manualRef inside the active compartment first!
+    // Always resolve SubMenuManualGettingStartedWidget fresh from manualRef inside the active compartment first.
     void* gettingStartedBp = nullptr;
     uintptr_t manualContainerBp = 0;
     if (SafeReadPtr(reinterpret_cast<uintptr_t>(manualRef) + 0x18, manualContainerBp) &&
@@ -2824,7 +2824,7 @@ bool EnsureXbox360L3LeaderDots(uintptr_t l3TemplateElem, bool l3Active) noexcept
         *reinterpret_cast<float*>(dAddr + 0x50ULL)       = 1.0f;                   // Color.Rgb.x
         *reinterpret_cast<float*>(dAddr + 0x54ULL)       = 1.0f;                   // Color.Rgb.y
         *reinterpret_cast<float*>(dAddr + 0x58ULL)       = 1.0f;                   // Color.Rgb.z
-        *reinterpret_cast<float*>(dAddr + 0x60ULL)       = dotAlpha;               // Color.Alpha (live-read!)
+        *reinterpret_cast<float*>(dAddr + 0x60ULL)       = dotAlpha;               // Color.Alpha (live-read)
         *reinterpret_cast<const char**>(dAddr + 0x68ULL) = emptyCStr;              // Color.PropertyName
         *reinterpret_cast<uint32_t*>(dAddr + 0x90ULL)    = Fnv1Hash32(spec.name);  // InstanceNameHash
         *reinterpret_cast<float*>(dAddr + 0x94ULL)       = spec.w;                 // Size.X
@@ -3077,7 +3077,7 @@ void PatchSubMenuSettingsContainerChildren(uintptr_t containerBpAddr) {
         }
     }
 
-    // Patch Display first so g_templateListIfaceBytes is populated before Gameplay!
+    // Patch Display first so g_templateListIfaceBytes is populated before Gameplay.
     for (uintptr_t cbp : childBps) {
         const char* nm = nullptr;
         if (SafeReadCStr(cbp + 0x10, nm) && MatchSuffixIgnoreCase(nm, "UI/Menu/Settings/SubMenuSettingsDisplayWidget")) {

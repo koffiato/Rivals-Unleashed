@@ -3,11 +3,11 @@
 
 namespace ru::gameplay {
 
-// Installs 100% safe loading screen & asset-streaming speedups for NFS14.exe v1.4.0.0 x64:
+// Installs safe loading screen & asset-streaming speedups for NFS14.exe v1.4.0.0 x64:
 // - Activates Frostbite's stripped/dead-coded 20.0 ms CasBundleReadManager::turboLoop worker slice
-//   (instead of the 3.0 ms gameplay cap that leaves decompression idle 91% — 30.33 ms — of every
+//   (instead of the 3.0 ms gameplay cap that leaves decompression idle 91% (30.33 ms) of every
 //   33.33 ms / 30 FPS vanilla loading frame) whenever UiLoadingScreen or StreamingGateUpdater is
-//   active (including seamless open-world Hideout <-> FreeRoam / Fast Travel transitions) or before
+//   active (including open-world Hideout <-> FreeRoam / Fast Travel transitions) or before
 //   a local player vehicle is spawned in gameplay, restoring 3.0 ms during live driving regardless
 //   of interpolation settings.
 // - Synchronizes TextureStreamingSettings (MaxPendingLoadCount / MaxPendingUnloadCount: 4 -> 64,

@@ -138,7 +138,7 @@ constexpr uint8_t   kPatchThreatLocY1Nop[6]     = { 0x90, 0x90, 0x90, 0x90, 0x90
 //      to -1 when empty or NULL). Guard at 0x140911A10 and jump to stack-cookie epilogue 0x140911A86.
 //    - ClientRaceUIElementTruncatableTextFieldEntity::syncTruncatedText (0x140915BC0..0x140915EF3)
 //      loops stripping chars with '...' forever if box width < width('...'). Stop at 0x140915E9F
-//      (after all temp string builders are freed!) when iteration count >= 1023 or box width <= 0.
+//      (after all temp string builders are freed) when iteration count >= 1023 or box width <= 0.
 // ============================================================================
 
 constexpr uintptr_t kAddrBitmapSeqBegin         = 0x1409119C0ULL;

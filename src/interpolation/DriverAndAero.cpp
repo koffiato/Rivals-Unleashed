@@ -196,7 +196,7 @@ void ApplyAnimatedDriverPatches() {
 
 // ============================================================================
 // 2. ClientAnimationComponent (Active Aero / Spoilers / Airbrakes)
-//    Native size 0x2E8 preserved — zero binary allocation size patching!
+//    Native size 0x2E8 preserved (no binary allocation size patching).
 // ============================================================================
 
 struct ClientAnimationComponentLayout {
@@ -509,7 +509,7 @@ void ApplyActiveAeroPatches() {
 
     // Verified ClientAnimationComponent primary vtable starts at 0x14154E620 (slot[0] = 0x14086A100):
     //   slot[7]  @ 0x14154E658 = 0x1407DB280 (onDeinit)
-    //   slot[8]  @ 0x14154E660 = 0x1407D4B80 (deleting destructor — shared with ClientRaceLightComponent)
+    //   slot[8]  @ 0x14154E660 = 0x1407D4B80 (deleting destructor, shared with ClientRaceLightComponent)
     //   slot[31] @ 0x14154E718 = 0x14030A0B0 (componentFrameInterpolationUpdateRequired)
     //   slot[44] @ 0x14154E780 = 0x14086CBA0 (onPostPhysicsUpdateSync)
     //   slot[48] @ 0x14154E7A0 = 0x140169F90 (onFrameInterpolationUpdate)

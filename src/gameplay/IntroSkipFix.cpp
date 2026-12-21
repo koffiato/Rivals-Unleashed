@@ -43,7 +43,7 @@ constexpr const char* kMovieGameIntro = "UI/Video/Game_Intro/Game_Intro_1088";
 enum class IntroMovieKind : uint8_t {
     Other = 0,
     BootLogo,  // 8e4f36f8-1712-4d45-8396-8f964adc3858 (Repeat=0, vanilla AllowSkip=0)
-    LogoLoop,  // 87ccd7fc-a061-437c-b12b-5c66f55d5c29 (Title background loop, Repeat=1 — NEVER skip!)
+    LogoLoop,  // 87ccd7fc-a061-437c-b12b-5c66f55d5c29 (Title background loop, Repeat=1; NEVER skip.)
     GameIntro, // e48a0788-a79b-4186-bbbe-b6e94c275f50 (New-save opening intro, Repeat=0)
 };
 
@@ -2285,7 +2285,7 @@ bool HasRisingEdgeInput(const InputSnapshot& prev, const InputSnapshot& cur) noe
 }
 
 // ============================================================================
-// Seamless Title-Screen Background Loop Handoff Helper
+// Title-Screen Background Loop Handoff Helper
 // ============================================================================
 // In levels/frontend/highqualitysplashflow:
 // - 8e4f36f8 (Rivals_Logo_Boot_Flow_G4, ~9.5s) starts at t=0 alongside 1cc1ec0f (Delay=9.0s).

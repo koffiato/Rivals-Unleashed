@@ -1494,7 +1494,7 @@ void DispatchWindowStyleAndPos(
         SetWindowPos(hwnd, insertAfter, x, y, w, h, swpFlags);
     } else {
         // Never send synchronous cross-thread WM_STYLECHANGED / WM_NCCALCSIZE / WM_SIZE from a DXGI
-        // render thread while WinMain may be waiting on an engine/render lock during level transitions!
+        // render thread while WinMain may be waiting on an engine/render lock during level transitions.
         // Use a latest-wins SRWLOCK mailbox so back-to-back style/rect updates are never dropped.
         // SubmitThreadpoolWork runs under g_windowPosLock so CloseThreadpoolWork in shutdown can
         // never race an in-flight submit.
@@ -1829,8 +1829,8 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
 
     if (Fullscreen) {
         // Keep DXGI's real swapchain state honestly windowed in Borderless and Windowed modes
-        // (NEVER spoof IDXGISwapChain::GetFullscreenState, which deadlocks dxgi.dll / overlays!).
-        // Critically, return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE (not S_OK!) so:
+        // (NEVER spoof IDXGISwapChain::GetFullscreenState, which deadlocks dxgi.dll / overlays).
+        // Critically, return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE (not S_OK) so:
         //   1) 0x1405F6020 keeps [Dx11Screen+0x14] (m_isFullscreen) == 0, AND
         //   2) Dx11RenderDevice::presentScreens (0x1405ECCA7 -> 0x1405ECD41) immediately runs its native
         //      negative-HRESULT rollback on the same frame: clearing DxDisplaySettings.Fullscreen = 0 and
@@ -2242,7 +2242,7 @@ void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
 
     // Hook Present (slot 8), SetFullscreenState (slot 10), ResizeBuffers (slot 13), and ResizeTarget (slot 14).
     // NEVER hook GetFullscreenState (slot 11): dxgi.dll, IGO64.dll (EA App overlay), and amdxx64.dll
-    // query GetFullscreenState internally during Present/ResizeBuffers and lock up when lied to!
+    // query GetFullscreenState internally during Present/ResizeBuffers and lock up when lied to.
     void* presentTarget      = vtable[8];
     void* setFsTarget        = vtable[10];
     void* resizeBuffersSlot13 = vtable[13];

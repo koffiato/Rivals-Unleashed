@@ -1735,7 +1735,7 @@ public:
     }
 };
 
-// Memory-safe SimpleUpdaterWithAutoDelete: clears *m_ptrToThis = nullptr on destruction!
+// Memory-safe SimpleUpdaterWithAutoDelete: clears *m_ptrToThis = nullptr on destruction.
 template <class InstanceType>
 class SimpleUpdaterWithAutoDelete : public SimpleUpdater<InstanceType>
 {

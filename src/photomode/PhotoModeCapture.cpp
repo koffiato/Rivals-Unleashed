@@ -348,10 +348,10 @@ bool QueryOutputViewportDimensions(
     return false;
 }
 
-// Bulletproof 12-case post-AA surface acquisition (all 6 AA modes x scaled/unscaled):
+// 12-case post-AA surface acquisition (all 6 AA modes x scaled/unscaled):
 // - Scaled   ([rsi+0x327A5] != 0): read Dx11Texture* at [rsi + (ebx&1)*8 + 0xA0] -> m_srv (+0xB0) -> GetResource.
 // - Unscaled ([rsi+0x327A5] == 0): read active RT via OMGetRenderTargets(1, &rtv0, nullptr) -> GetResource
-//   (NEVER read [rsi+0xA8] at 100% scale, as that is the SMAA edge map!).
+//   (NEVER read [rsi+0xA8] at 100% scale, as that is the SMAA edge map).
 bool AcquirePostAaSurface(
     const DrawViewFrameInfo& info,
     ID3D11Texture2D*& outSrcTex,
@@ -543,7 +543,7 @@ float SelectSafeTemporaryScale(
         uint32_t candH = 0;
         ComputeFrostbiteScaledDimensions(vpW, vpH, candScale, candW, candH);
         if (candW == info.wInt && candH == info.hInt) {
-            // Already at this exact internal resolution — no resize required.
+            // Already at this exact internal resolution; no resize required.
             return 0.0f;
         }
 

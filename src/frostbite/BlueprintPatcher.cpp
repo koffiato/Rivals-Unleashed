@@ -45,9 +45,9 @@ constexpr uintptr_t kFieldInfEnd   = 0x142092228ULL;
 // Verified Frostbite 3 EntityFactory / ReferenceObject / FullEntityBus entry points in NFS14.exe
 // (.pdata / .xdata / .rdata verified). Hooking pre-FullEntityBus entry points guarantees that
 // DataBusData::m_propertyConnections is ALWAYS rewired BEFORE FullEntityBus copies and sorts it.
-// NOTE: Never install heuristic mid-hooks across [0x140230000..0x140247000] — functions like
+// NOTE: Never install heuristic mid-hooks across [0x140230000..0x140247000]; functions like
 // 0x1402448A0 (EntityBus::release) write destructor vtables and run millions of times during
-// level streaming/unloading!
+// level streaming/unloading.
 constexpr uintptr_t kAddrFullEntityBusCtor                 = 0x1402335A0ULL; // .pdata 0x1402335A0..0x1402339BB
 constexpr uintptr_t kAddrEntityBusCreate                   = 0x140238630ULL; // .pdata 0x140238630..0x1402387A3
 constexpr uintptr_t kAddrFullEntityBusCreateHelper         = 0x140239220ULL; // .pdata 0x140239220..0x1402392C3
@@ -246,7 +246,7 @@ std::atomic<size_t> g_preInstantiateCallbackCount{0};
 std::atomic<size_t> g_interpolatedMultiplierCount{0};
 
 // ============================================================================
-// Zero-Syscall User-Mode SEH Memory Readers (Replaces hot-path VirtualQuery!)
+// Zero-Syscall User-Mode SEH Memory Readers (Replaces hot-path VirtualQuery)
 // ============================================================================
 
 __forceinline bool IsPlausibleUserAddr(uintptr_t addr) noexcept {
@@ -957,14 +957,14 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
     NormalizeAssetPath(assetName, normPath);
 
     // Strictly protect level / SubWorldData / WorldPartData schematics (e.g. 'Levels/HP2/Freedrive')
-    // where RaceVehicleComponentProxyData connections run on server/spawn logic before interpolation!
+    // where RaceVehicleComponentProxyData connections run on server/spawn logic before interpolation.
     // Scope client rewiring 1:1 to Frosty's RivalsUnlocked.fbproject asset domains:
     //   - Rule A Transform: UI/*, Audio/*, Gameplay/Collectibles/*, and
     //                       vehicles/traffic/standardtrafficvehiclelogic (all 5 RaceVehicleComponentProxyData
     //                       0x054E3844 connections in StandardTrafficVehicleLogic target SoundEntityData/
     //                       RaceSoundEntityData::Transform 0x87525469, including INST[6] TrafficPassbyPatch)
     //                       (CopHUD, RacerHUD, CollectiblesOffCarLogic, SharedRaceVehicleAudio, SirenAudio, InWorldJumpUI)
-    //   - Rule A RPM:       UI/Hud/* ONLY (CopHUD, RacerHUD — SharedRaceVehicleAudio keeps raw RPM!)
+    //   - Rule A RPM:       UI/Hud/* ONLY (CopHUD, RacerHUD; SharedRaceVehicleAudio keeps raw RPM.)
     //   - Rule B Weapon:    Weapons/* and UI/* (EMPWeapon, EMPRacerWeapon WeaponTransform,
     //                       plus weapon SoundEntityData Transform for Turbo/ESF/Shockwave/SpikeStrip)
     //   - Rule C Reticule:  DISABLED. ClientTargetingEntity / EmpTargetReticleUpdater in

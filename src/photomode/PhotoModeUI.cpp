@@ -116,8 +116,8 @@ void PinDataContainerRefCount(void* obj) noexcept {
         return;
     }
     // Verified via fb::DataContainer::release (0x14015CD50) & DataContainer::create (0x14014BEF0):
-    //   +0x08 (uint16_t): m_refCnt — decremented via `lock xadd dword ptr [rcx+8], -1` & tested via `movzx eax, ax`.
-    //   +0x0A (uint16_t): m_flags  — 0x0100=has 16B GUID prefix at [this-0x10], 0x0800=destroyed, 0x2000=in-place.
+    //   +0x08 (uint16_t): m_refCnt: decremented via `lock xadd dword ptr [rcx+8], -1` & tested via `movzx eax, ax`.
+    //   +0x0A (uint16_t): m_flags:  0x0100=has 16B GUID prefix at [this-0x10], 0x0800=destroyed, 0x2000=in-place.
     const auto base = reinterpret_cast<uintptr_t>(obj);
     *reinterpret_cast<uint16_t*>(base + 0x08) = 0x7FFFU;
     uint16_t& flags = *reinterpret_cast<uint16_t*>(base + 0x0A);
@@ -299,7 +299,7 @@ float EvalVanillaSelectionScaleY(float tSec) noexcept {
     return 1.0f;
 }
 
-// Evaluates exact shipped UI/Menu/UIMenuButtonBackground RGB outline offset tracks (restarted at t = 0 on selection!):
+// Evaluates exact shipped UI/Menu/UIMenuButtonBackground RGB outline offset tracks (restarted at t = 0 on selection):
 //   - red_outline_bg   (OBJ[11]/OBJ[17]): 1000ms Catmull-Rom loop (0,0) -> (-1,-1) -> (0,0)
 //   - blue_outline_bg  (OBJ[12]/OBJ[16]): 1000ms Linear loop      (0,0) -> (+1,+1) -> (0,0)
 //   - green_outline_bg (OBJ[13]/OBJ[15]): 8000ms Linear vertical glitch burst at 3.987..4.634s (-8, +6, -4 px Y)
@@ -343,7 +343,7 @@ void EvalVanillaButtonChromaticOffsets(
 }
 
 // Evaluates exact shipped UI/Menu/UIMenuButtonBackground Flash track (OBJ[2]/OBJ[10]/OBJ[8]):
-// AlphaBlend, Rgb=(1,1,1): holds 0.25 for 0..200ms, linear decay 0.25 -> 0.0 at 500ms, repeats every 3000ms!
+// AlphaBlend, Rgb=(1,1,1): holds 0.25 for 0..200ms, linear decay 0.25 -> 0.0 at 500ms, repeats every 3000ms.
 float EvalVanillaButtonFlashAlpha(float bgClockSec) noexcept {
     const float t3 = std::fmod(std::max(0.0f, bgClockSec), 3.0f);
     if (t3 <= 0.200f) {
@@ -389,7 +389,7 @@ struct UiAnimState {
     bool               lastAfLocked          = false;
     float              lastExposureEv        = 0.0f;
 
-    // Exact shipped UIMenuSelectorButton/SliderButton + UIMenuButtonBackground timers (restarted at t = 0 on row switch!)
+    // Exact shipped UIMenuSelectorButton/SliderButton + UIMenuButtonBackground timers (restarted at t = 0 on row switch)
     float   selAnimTimer          = 1.0f; // 0..0.50s: drives exact Catmull-Rom WidgetAlpha (0..200ms) & WidgetScale.y (unfold + 0.95 recoil)
     float   bgAnimClock           = 0.0f; // Drives exact shipped UIMenuButtonBackground 1s R/B, 3s Flash, 8s G glitch sequences
 
@@ -417,7 +417,7 @@ struct UiAnimState {
 UiAnimState g_anim{};
 
 // ============================================================================
-// Runtime Synchronization & Hook State (Zero thread_local!)
+// Runtime Synchronization & Hook State (Zero thread_local)
 // ============================================================================
 
 SRWLOCK g_stateLock = SRWLOCK_INIT;
@@ -604,7 +604,7 @@ void SetSlotPositionOffset(int slotIdx, float dx, float dy) noexcept {
 // Live per-frame RotationOffset.z mutation (units = DEGREES, verified in 0x1403713D0:
 //   mulss angle, pi * (1/180); positive RotationOffset.z = CLOCKWISE on screen (+X right, +Y down)).
 // UIElementEntity::init (0x1403791B7) copies m_data+0x80 into entity+0x70 once; draw (0x14037080D)
-// reads entity+0x70 every frame, so we update BOTH m_data+0x88 (persistence) and entity+0x70 (live)!
+// reads entity+0x70 every frame, so we update BOTH m_data+0x88 (persistence) and entity+0x70 (live).
 void SetSlotRotationZ(int slotIdx, float deg) noexcept {
     if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount.load(std::memory_order_acquire)) {
         return;
@@ -713,7 +713,7 @@ void SetSlotTextureId(int slotIdx, const char* textureId) noexcept {
 }
 
 // Live per-frame Scale mutation (m_data + 0xE0 = Vec3{sx, sy, sz}), verified read every frame in
-// ClientRaceUIWidgetEntity::vt[27] (0x140999150 -> BuildElementTransform 0x140869D40) around RotationPivot={0.5, 0.5, 0}!
+// ClientRaceUIWidgetEntity::vt[27] (0x140999150 -> BuildElementTransform 0x140869D40) around RotationPivot={0.5, 0.5, 0}.
 void SetSlotScale(int slotIdx, float sx, float sy) noexcept {
     if (slotIdx < 0 || static_cast<size_t>(slotIdx) >= g_slotCount.load(std::memory_order_acquire)) {
         return;
@@ -1023,7 +1023,7 @@ void ApplyToastAndShutterFlash(
         SetSlotText(g_layout.toastText, toastMsg);
     }
 
-    // Camera Shutter White Flash Overlay (fires strictly AFTER capture completes!)
+    // Camera Shutter White Flash Overlay (fires strictly AFTER capture completes)
     const bool showFlash = (shutterFlashAlpha > 0.005f);
     SetSlotVisible(g_layout.shutterFlash, showFlash);
     if (showFlash) {
@@ -1138,8 +1138,8 @@ void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
         g_anim.drawerProgress = std::max(0.0f, g_anim.drawerProgress - dt / 0.14f);
     }
 
-    // Crisp vanilla tab switch & row switch: ZERO sliding, ZERO paginator/page-swap animation!
-    // Every selection change restarts the exact shipped 500ms UIMenuButtonBackground unfold/recoil + 4 looping tracks at t = 0!
+    // Crisp vanilla tab switch & row switch: ZERO sliding, ZERO paginator/page-swap animation.
+    // Every selection change restarts the exact shipped 500ms UIMenuButtonBackground unfold/recoil + 4 looping tracks at t = 0.
     if (curTab != g_anim.lastTab) {
         g_anim.lastTab         = curTab;
         g_anim.lastSelectedRow = selIdx;
@@ -1154,10 +1154,10 @@ void AdvanceUiAnimations(const PhotoModeUiViewModel& vm, float dt) noexcept {
         g_anim.bgAnimClock  = 0.0f;
     } else {
         g_anim.selAnimTimer = std::min(1.0f, g_anim.selAnimTimer + dt);
-        g_anim.bgAnimClock  = std::fmod(g_anim.bgAnimClock + dt, 24.0f); // LCM(1s, 3s, 8s) = 24s seamless loop!
+        g_anim.bgAnimClock  = std::fmod(g_anim.bgAnimClock + dt, 24.0f); // LCM(1s, 3s, 8s) = 24s continuous loop.
     }
 
-    // Combined Visual Optical Compass: detect Focal Length (D-Pad Up/Down or drawer) & Aperture (D-Pad Left/Right or drawer) changes!
+    // Combined Visual Optical Compass: detect Focal Length (D-Pad Up/Down or drawer) & Aperture (D-Pad Left/Right or drawer) changes.
     if (g_anim.lastPrimeIndex >= 0 && primeIdx != g_anim.lastPrimeIndex) {
         g_anim.compassFocalFlashAlpha = 0.90f;
     }
@@ -1306,7 +1306,7 @@ void ApplyLiveVisualsToEntities(
     const float drawerSlideX = (1.0f - drawerEase) * -36.0f;
 
     // ------------------------------------------------------------------------
-    // Layer 1: Composition Guides + ALL Background Scrims (strictly BEHIND Layers 2/3/4!)
+    // Layer 1: Composition Guides + ALL Background Scrims (strictly BEHIND Layers 2/3/4)
     // ------------------------------------------------------------------------
     const bool showLetterBox =
         (vm.guide == CompositionGuide::Cinemascope239 || vm.guide == CompositionGuide::Portrait45);
@@ -1377,7 +1377,7 @@ void ApplyLiveVisualsToEntities(
         }
     }
     if (showPager && useMenuTex) {
-        // Exact MenuOverlayWidget OBJ[6]: INSTANT 0ms snap to activeTab * 30.0 (ZERO gliding!)
+        // Exact MenuOverlayWidget OBJ[6]: INSTANT 0ms snap to activeTab * 30.0 (ZERO gliding)
         SetSlotRect(g_layout.headerTabHi, pipsStartX, 122.0f, 24.0f, 24.0f);
         SetSlotPositionOffset(g_layout.headerTabHi, static_cast<float>(tabIdx) * 30.0f, headerSlideY);
         SetSlotColor(g_layout.headerTabHi, kColorWhite, 1.00f * pagerAlpha);
@@ -1462,13 +1462,13 @@ void ApplyLiveVisualsToEntities(
         SetSlotPositionOffset(g_layout.headerRuleFall, 0.0f, headerSlideY);
         SetSlotColor(g_layout.headerRuleFall, kColorWhite, 0.50f * hudEase);
 
-        // Pure white {1,1,1} @ 1.00 Top-Left Header Breadcrumb (never occluded by dark scrim!)
+        // Pure white {1,1,1} @ 1.00 Top-Left Header Breadcrumb (never occluded by dark scrim)
         SetSlotPositionOffset(g_layout.headerTitle, 0.0f, headerSlideY);
         SetSlotColor(g_layout.headerTitle, kColorWhite, 1.00f * hudEase);
         SetSlotText(g_layout.headerTitle, vm.showEffectsDrawer ? kTabBreadcrumbTitles[tabIdx] : "PHOTO MODE");
 
         if (showPager) {
-            // Static pure white LB/RB at exact vanilla coordinates (ZERO bumper nudge/kick!)
+            // Static pure white LB/RB at exact vanilla coordinates (ZERO bumper nudge/kick)
             SetSlotPositionOffset(g_layout.headerLbIcon, 0.0f, headerSlideY);
             SetSlotPositionOffset(g_layout.headerLbBg,   0.0f, headerSlideY);
             SetSlotPositionOffset(g_layout.headerLbText, 0.0f, headerSlideY);
@@ -1609,7 +1609,7 @@ void ApplyLiveVisualsToEntities(
         SetSlotText(g_layout.statusStateText,  baseState);
 
         // Ultra-Minimal Leica/Sony Center Frame + Working Split Artificial Horizon (13 slots)
-        // Gently attenuates to 0.25x when Effects Drawer is open; 100% hidden when Hide UI or Capture is active!
+        // Gently attenuates to 0.25x when Effects Drawer is open; 100% hidden when Hide UI or Capture is active.
         const float drawerAtten = 1.0f - drawerEase * 0.75f; // 1.00 closed -> 0.25 open
         const float afLock      = g_anim.focusLockPulse;
         const float afPullX     = afLock * 3.0f; // Gentle 3px inward contraction on 72x48px corner brackets
@@ -1632,12 +1632,12 @@ void ApplyLiveVisualsToEntities(
         // Working Split Artificial Horizon (verified against NFS14.exe 0x1403713D0 & BuildFrostbiteCameraTransform):
         //   - Positive vm.rollDegrees (RB pressed) rolls camera CLOCKWISE -> world horizon tilts COUNTER-CLOCKWISE (left down, right up).
         //   - Positive Frostbite RotationOffset.z (DEGREES) rotates CLOCKWISE in screen space (+X right, +Y down).
-        //   - Therefore horizonRotDeg = -vm.rollDegrees keeps both wings 100% parallel & collinear with the real world horizon!
+        //   - Therefore horizonRotDeg = -vm.rollDegrees keeps both wings 100% parallel & collinear with the real world horizon.
         const bool isLevel          = (std::fabs(vm.rollDegrees) <= 0.5f);
         const float horizonRotDeg   = -vm.rollDegrees;
         constexpr float kDegToRad   = 3.14159265358979323846f / 180.0f;
         const float horizonRad      = horizonRotDeg * kDegToRad;
-        constexpr float kWingRadius = 26.0f; // 20px wings at ±26px -> open ±16px gap around 2x2 dot, outer tips flush at ±36px!
+        constexpr float kWingRadius = 26.0f; // 20px wings at +/-26px -> open +/-16px gap around 2x2 dot, outer tips flush at +/-36px.
         const float wingDx          = kWingRadius * std::cos(horizonRad);
         const float wingDy          = kWingRadius * std::sin(horizonRad);
 
@@ -1660,7 +1660,7 @@ void ApplyLiveVisualsToEntities(
     }
 
     // ------------------------------------------------------------------------
-    // Layer 3: Borderless Left Settings List (1:1 Shipped Vanilla Selection Unfold/Recoil!)
+    // Layer 3: Borderless Left Settings List (1:1 Shipped Vanilla Selection Unfold/Recoil)
     // ------------------------------------------------------------------------
     if (showDrawer) {
         const int totalRows     = std::clamp(vm.totalRowCount, 0, PhotoModeUiViewModel::kMaxRowsPerTab);
@@ -1690,9 +1690,9 @@ void ApplyLiveVisualsToEntities(
         }
 
         // Exact shipped UIMenuButtonBackground (6 layers) + UIMenuSelectorButton/SliderButton Selected layer:
-        //   - INSTANT 0ms snap to targetSelDy (ZERO vertical highlight sliding!)
-        //   - Exact 500ms Catmull-Rom WidgetAlpha (0..200ms -> 0..1) + WidgetScale.y (0->1.0->0.95->1.0) via SetSlotScale!
-        //   - Exact 3000ms AlphaBlend Flash + 1s R/B diagonal + 8s G vertical glitch restarted at t = 0!
+        //   - INSTANT 0ms snap to targetSelDy (ZERO vertical highlight sliding)
+        //   - Exact 500ms Catmull-Rom WidgetAlpha (0..200ms -> 0..1) + WidgetScale.y (0->1.0->0.95->1.0) via SetSlotScale.
+        //   - Exact 3000ms AlphaBlend Flash + 1s R/B diagonal + 8s G vertical glitch restarted at t = 0.
         const int selVis         = selIdx - scrollTop;
         const bool hasSelVis     = (totalRows > 0 && selVis >= 0 && selVis < PhotoModeUiViewModel::kMaxVisibleRows);
         const float targetSelDy  = static_cast<float>(std::clamp(selVis, 0, PhotoModeUiViewModel::kMaxVisibleRows - 1)) * kListRowPitch;
@@ -1734,7 +1734,7 @@ void ApplyLiveVisualsToEntities(
                 SetSlotColor(g_layout.drawerSelFlash, kColorWhite, flashAlpha * (selDisabled ? 0.30f : 1.0f) * bgAlpha);
             }
 
-            // Selected Row Label: INSTANT 0ms snap at exact targetSelDy, Offset=(24, -2), pure white @ 1.00 (0.30 disabled)!
+            // Selected Row Label: INSTANT 0ms snap at exact targetSelDy, Offset=(24, -2), pure white @ 1.00 (0.30 disabled).
             SetSlotPositionOffset(g_layout.drawerSelLabel, drawerSlideX, targetSelDy);
             SetSlotColor(g_layout.drawerSelLabel, kColorWhite, (selDisabled ? 0.30f : 1.00f) * drawerAlpha);
             SetSlotText(g_layout.drawerSelLabel, selRow.label);
@@ -1742,7 +1742,7 @@ void ApplyLiveVisualsToEntities(
             const bool selIsSlider  = (selRow.kind == UiRowKind::Slider || selRow.kind == UiRowKind::BipolarSlider);
             const bool selIsBipolar = (selRow.kind == UiRowKind::BipolarSlider);
 
-            // Exact vanilla UIMenuSelectorButton & UIMenuSliderButton flanking 24x24 arrows (ry+20, exact 0.50 endpoint dim, ZERO kick!)
+            // Exact vanilla UIMenuSelectorButton & UIMenuSliderButton flanking 24x24 arrows (ry+20, exact 0.50 endpoint dim, ZERO kick)
             if (!selDisabled && useMenuTex) {
                 if (selRow.kind == UiRowKind::Selector) {
                     showArrows      = true;
@@ -1756,8 +1756,8 @@ void ApplyLiveVisualsToEntities(
                 }
             }
 
-            // Selected-row-only exact vanilla 224x8 slider bar (ry+28, Alpha 0.25 track / 1.00 fill, NO thumb notch!)
-            // + crisp value readout cleanly outside right arrow (X=936, zero overlap!)
+            // Selected-row-only exact vanilla 224x8 slider bar (ry+28, Alpha 0.25 track / 1.00 fill, NO thumb notch)
+            // + crisp value readout cleanly outside right arrow (X=936, zero overlap)
             if (selIsSlider) {
                 showSelSlider  = true;
                 showSelBipolar = selIsBipolar;
@@ -1804,7 +1804,7 @@ void ApplyLiveVisualsToEntities(
             SetSlotColor(g_layout.drawerSelRightArrow, kColorWhite, rightArrowAlpha * drawerAlpha);
         }
 
-        // Bind all 9 visible borderless rows crisply in-place (ZERO horizontal tab slide, ZERO cascade!)
+        // Bind all 9 visible borderless rows crisply in-place (ZERO horizontal tab slide, ZERO cascade)
         for (int vis = 0; vis < PhotoModeUiViewModel::kMaxVisibleRows; ++vis) {
             const auto& slot = g_layout.drawerRows[vis];
             const int rowIdx = scrollTop + vis;
@@ -1820,7 +1820,7 @@ void ApplyLiveVisualsToEntities(
             const bool isDisabled = row.disabled || !row.enabled;
             const bool isSlider   = (row.kind == UiRowKind::Slider || row.kind == UiRowKind::BipolarSlider);
 
-            // Idle 32pt label (hidden on selected row -> drawerSelLabel snaps in at 0ms!)
+            // Idle 32pt label (hidden on selected row -> drawerSelLabel snaps in at 0ms)
             SetSlotVisible(slot.label, !isSel);
             if (!isSel) {
                 const float idleAlpha = (isDisabled ? 0.30f : 0.50f) * drawerAlpha;
@@ -1840,8 +1840,8 @@ void ApplyLiveVisualsToEntities(
             }
 
             // Exact vanilla UIMenuSliderButton & UIMenuSelectorButton value text:
-            //   - Unselected Slider rows show crisp centered 32pt @ 0.50 value text ONLY (NO bar!)
-            //   - Selected Slider rows hide slot.value (224x8 bar + arrows + right-side readout active!)
+            //   - Unselected Slider rows show crisp centered 32pt @ 0.50 value text ONLY (NO bar)
+            //   - Selected Slider rows hide slot.value (224x8 bar + arrows + right-side readout active)
             //   - Selector & Action rows show 32pt squashable centered value (0.50 idle / 1.00 selected / 0.30 disabled)
             const bool showRowValue = !(isSel && isSlider);
             SetSlotVisible(slot.value, showRowValue);
@@ -1928,7 +1928,7 @@ void ApplyLiveVisualsToEntities(
         // 0: Left-aligned Exit (PhotoMode.cpp binds both Backspace & Esc; vanilla menus use btn_PC_Backspace)
         {"ID_CONTROL_ID_BUTTON_SECONDARY",   40.0f, 40.0f, "btn_PC_Backspace", 60.0f, 36.0f, "B",     "Esc",   vm.usingController ? 28.0f : 46.0f, "Exit",           30.0f, true},
         // 1..7: Right-aligned group ending cleanly at X=1728 (8px icon gap, 24px inter-prompt gap)
-        // Verified directly from BC3/DXT5 360ButtonIconTextureMappingAsset: MODIFIER = X (Effects), TERTIARY = Y (Hide UI)!
+        // Verified directly from BC3/DXT5 360ButtonIconTextureMappingAsset: MODIFIER = X (Effects), TERTIARY = Y (Hide UI).
         {"ID_CONTROL_ID_BUTTON_D_ALL",       40.0f, 40.0f, nullptr,             0.0f,  0.0f, "D-PAD", "Wheel", vm.usingController ? 68.0f : 64.0f, vm.usingController ? "Zoom / f-Stop" : "Prime Lens", vm.usingController ? 116.0f : 90.0f, !drawerOpen},
         {"ID_CONTROL_ID_BUTTON_MODIFIER",    40.0f, 40.0f, "btn_PC_Tab",       60.0f, 36.0f, "X",     "Tab",   vm.usingController ? 28.0f : 48.0f, drawerOpen ? "Close Effects" : "Effects", drawerOpen ? 105.0f : 56.0f, true},
         {"ID_CONTROL_ID_BUTTON_LEFT_CLICK",  40.0f, 40.0f, nullptr,             0.0f,  0.0f, "LS",    "MMB",   vm.usingController ? 34.0f : 46.0f, focusCaption,     focusCaptionW, showFocusPrompt},
@@ -1938,10 +1938,10 @@ void ApplyLiveVisualsToEntities(
         {"ID_CONTROL_ID_BUTTON_PRIMARY",     40.0f, 40.0f, "btn_PC_Space",     60.0f, 36.0f, "A",     "Space", vm.usingController ? 28.0f : 68.0f, "Snapshot",       75.0f, true},
     };
 
-    constexpr float kFooterCenterFromBottom = -122.0f; // Exact vanilla MenuOverlayWidget Y=958 centerline!
-    constexpr float kFooterPromptAlpha      = 0.75f;   // Exact MenuOverlayWidget exit/prompt1..5 Color.Alpha (0x140999150)!
-    constexpr float kPromptIconGap          = 8.0f;    // Exact RightAlignMenuButtonPrompt OBJ[6] 8.0px gap!
-    constexpr float kPromptInterGap         = 24.0f;   // Exact MenuOverlayWidget OBJ[22] 24.0px inter-prompt spacing!
+    constexpr float kFooterCenterFromBottom = -122.0f; // Exact vanilla MenuOverlayWidget Y=958 centerline.
+    constexpr float kFooterPromptAlpha      = 0.75f;   // Exact MenuOverlayWidget exit/prompt1..5 Color.Alpha (0x140999150).
+    constexpr float kPromptIconGap          = 8.0f;    // Exact RightAlignMenuButtonPrompt OBJ[6] 8.0px gap.
+    constexpr float kPromptInterGap         = 24.0f;   // Exact MenuOverlayWidget OBJ[22] 24.0px inter-prompt spacing.
     constexpr float kPcIconInsetX           = 4.5f;    // Transparent horizontal padding per side on 60x36 (80x48) PC keycaps -> 51px visible
     constexpr float kPcIconYBias            = 1.0f;    // Drop-shadow vertical balance so PC keycap body aligns Y=945..973 with ButtonText
 
@@ -2023,7 +2023,7 @@ void ApplyLiveVisualsToEntities(
     // Prompt 0: Bottom-Left Exit at exact X = 192
     applyPromptAt(0, kMarginX);
 
-    // Prompts 1..7: Computed right-to-left from exact right margin X = 1728 with exact vanilla 24px spacing!
+    // Prompts 1..7: Computed right-to-left from exact right margin X = 1728 with exact vanilla 24px spacing.
     float cursorRight = 1920.0f - kMarginX;
     for (int i = PhotoModeUiLayout::kPromptCount - 1; i >= 1; --i) {
         const PromptSpec& pr = prompts[i];
@@ -2147,7 +2147,7 @@ void __fastcall Hooked_UICppScreenRegisterMappings(void* self, uint16_t compartm
         GetCurrentThreadId() == g_enablingPhotoScreenTid.load(std::memory_order_relaxed)) {
         // PhotoModeRootWidget lives in Freedrive's FadePrefab, so onEvent(Enable) passes Freedrive's
         // compartmentId. Substitute UIDrivingAsRacer/Cop's compartmentId once during finalizeInit so
-        // UICppScreen resolves all 38 non-streaming texture mappings and takes DxTexture::addRef()!
+        // UICppScreen resolves all 38 non-streaming texture mappings and takes DxTexture::addRef().
         effectiveComp = g_drivingCompartmentId.load(std::memory_order_acquire);
     }
     g_uiCppScreenRegMappingsHook->call<void>(self, effectiveComp);
@@ -2252,7 +2252,7 @@ void __fastcall Hooked_ScreenRenderEntityRender(void* self) {
         return;
     }
 
-    // ALWAYS allow deferred teardowns ([self + 0x4A] != 0) to run cleanly!
+    // ALWAYS allow deferred teardowns ([self + 0x4A] != 0) to run cleanly.
     uint8_t pendingDestroy = 0;
     (void)SafeReadU8(reinterpret_cast<uintptr_t>(self) + 0x4A, pendingDestroy);
 
@@ -2330,7 +2330,7 @@ void __fastcall Hooked_ScreenRenderEntityRender(void* self) {
 
     // Non-PhotoMode screen (RacerHud, CopHud, EasyDrive, Driving Pause Menu, UI/AugmentedReality/*):
     if (g_uiActive.load(std::memory_order_acquire)) {
-        return; // Clean selective suppression without mutating gameplay HUD state!
+        return; // Clean selective suppression without mutating gameplay HUD state.
     }
 
     g_screenRenderHook->call<void>(self);
@@ -2375,7 +2375,7 @@ void __fastcall Hooked_UIElementEntityInit(void* self) {
         return;
     }
 
-    // Ultra-fast O(1) range check: 99.99% of vanilla UI elements exit in 2 instructions with zero locks!
+    // Ultra-fast O(1) range check: 99.99% of vanilla UI elements exit in 2 instructions with zero locks.
     uintptr_t dataPtr = 0;
     if (!SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x28, dataPtr)) {
         return;
@@ -2632,7 +2632,7 @@ void SyncPhotoModeUI(const PhotoModeUiViewModel& vm, bool allowAudio) noexcept {
                         }
                     }
                 } else if (!vm.hideUi) {
-                    // Menu-off D-Pad Up/Down (Focal Length) or Left/Right (Aperture) optical click!
+                    // Menu-off D-Pad Up/Down (Focal Length) or Left/Right (Aperture) optical click.
                     if (vm.activePrimeIndex != g_audioPrev.activePrimeIndex ||
                         (g_audioPrev.fStop > 0.0f && std::fabs(vm.fStop - g_audioPrev.fStop) > 0.02f)) {
                         sfxToPlay = kUiSfxSelectorAdjust;
@@ -2667,7 +2667,7 @@ void SyncPhotoModeUI(const PhotoModeUiViewModel& vm, bool allowAudio) noexcept {
 
     // EventBroadcasterManager::unregister (0x140898D30) is lock-free and frees mgr when the last receiver
     // unregisters on level unload / shutdown. Only broadcast on the verified main client thread while our
-    // Photo Mode screen is live and allowAudio == true (never under Loader Lock or level/session teardown!).
+    // Photo Mode screen is live and allowAudio == true (never under Loader Lock or level/session teardown).
     if (allowAudio && sfxToPlay != 0U) {
         const DWORD mainTid = g_mainAudioThreadId.load(std::memory_order_acquire);
         if (mainTid != 0U && curTid == mainTid &&

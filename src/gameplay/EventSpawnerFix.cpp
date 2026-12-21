@@ -32,11 +32,11 @@ namespace {
 //    vt[+0x120] @ 0x141633BF0 = 0x140B779B0 onAiSpawnSucceeded)
 // - AI spawner listeners registered in [spawner+0x320] across all 16 HP launchers (with [listener+0x10] == spawner):
 //   * ServerAiWaypointRaceGameModeLauncherEntity+0x38 vtable: 0x1416241F0
-//     (vt[+0x00]=0x140B1E2C0 canSpawnAi, vt[+0x08]=0x140B277F0 doSpawnAi — rejects esi==1 && eax==0 when Heat-4 AI budget is full)
+//     (vt[+0x00]=0x140B1E2C0 canSpawnAi, vt[+0x08]=0x140B277F0 doSpawnAi; rejects esi==1 && eax==0 when Heat-4 AI budget is full)
 //   * ServerAiHotPursuitRacerGameModeLauncherEntity+0x38 vtable: 0x141628210
 //     (vt[+0x00]=0x140B3BF90 canSpawnAi, vt[+0x08]=0x140759840)
 // - ServerRaceGameModeEntity vtable: 0x141633580
-//   (slot[0]=0x140B7B3A0, vt[+0x200] @ 0x141633780 = 0x140B84AA0 initFromLaunchInfo — guard +0x640 against 0.0f/0.0f -NaN)
+//   (slot[0]=0x140B7B3A0, vt[+0x200] @ 0x141633780 = 0x140B84AA0 initFromLaunchInfo; guard +0x640 against 0.0f/0.0f -NaN)
 // - Empty participant-vector fallback inside spawner::launchGameMode (0x140B7D080..0x140B7E0F1):
 //   window 0x140B7DE08..0x140B7DE2D (37B), mid-hook @ 0x140B7DE12 -> proceed to 0x140B7DE21 (0x140B6ED20)
 constexpr uintptr_t kVtableHpLauncher                        = 0x14162F9C0ULL;
@@ -104,7 +104,7 @@ using FnStateMachineGetCurrent    = uintptr_t(__fastcall*)(uintptr_t stateMachin
 using FnStateMachineTransition    = void(__fastcall*)(uintptr_t stateMachineAddr, uintptr_t targetStateAddr);
 using FnGetWorldSimTime           = double*(__fastcall*)(uintptr_t worldAddr, double* outSimSeconds);
 // Verified @ 0x140B7A55A (`mov rdx, [rsp+0x58]`) & 0x140B89490 (`mov [rsp+0x10], rdx; ... addsd xmm0, [rsp+0x58]`):
-// fb::Time (8-byte struct wrapping double) is passed by value in RDX, NOT XMM1!
+// fb::Time (8-byte struct wrapping double) is passed by value in RDX, NOT XMM1.
 using FnSpawnerStartCountdown     = void(__fastcall*)(void* spawner, uint64_t simTimeBits);
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
@@ -428,7 +428,7 @@ bool __fastcall Hooked_AiWaypointRacerDoSpawn(void* listener, void* pendingPlaye
         // Mirror Frostbite's multiplayer 0-AI-slot path @ 0x140B27978..0x140B27A03 so 0x140B7CB30
         // creates [spawner+0x3B0] via fb::spawnAiGroupEntity (0x140B58790) and returns true to
         // 0x140B7A735, registering the human Racer in spawner->m_pendingPlayers (+0x2C0, lea @
-        // 0x140B7A794, insert @ 0x140B7A7A9) instead of launching with 0 participants!
+        // 0x140B7A794, insert @ 0x140B7A7A9) instead of launching with 0 participants.
         uintptr_t emptyAiVec[4] = {0, 0, 0, 0};
         Hooked_SpawnerOnAiSpawnSucceeded(reinterpret_cast<void*>(spawnerAddr), emptyAiVec);
         log::Info(

@@ -121,7 +121,7 @@ constexpr uint8_t   kSigInputCacheGetLevel[16]  = {
     0x48, 0x85, 0xC0, 0x74, 0x25, 0x81, 0xFA, 0xD4,
 };
 
-// XInputGetState thunk (0x140D0BFDC) & IAT slot (0x1413AB150) — single caller at 0x14034A59E (XInputPad::read)
+// XInputGetState thunk (0x140D0BFDC) & IAT slot (0x1413AB150): single caller at 0x14034A59E (XInputPad::read)
 constexpr uintptr_t kAddrXInputGetStateThunk    = 0x140D0BFDCULL;
 constexpr uintptr_t kAddrXInputGetStateIatSlot  = 0x1413AB150ULL;
 constexpr uint8_t   kSigXInputGetStateThunk[6]  = {
@@ -1412,7 +1412,7 @@ void HandleDrawerRowInteraction(
                         }
                     }
                     break;
-                case 1: // World Pause (0 = Live, 1 = Paused, strictly clamped) — disabled in online MP
+                case 1: // World Pause (0 = Live, 1 = Paused, strictly clamped); disabled in online MP
                     if (!pauseSupported) {
                         break;
                     }
@@ -1424,7 +1424,7 @@ void HandleDrawerRowInteraction(
                         }
                     }
                     break;
-                case 2: { // Game Speed / Slow-Mo (0.05..1.00, 0.05 steps) — disabled in online MP or while paused
+                case 2: { // Game Speed / Slow-Mo (0.05..1.00, 0.05 steps); disabled in online MP or while paused
                     if (!pauseSupported || isPaused) {
                         break;
                     }
@@ -1772,7 +1772,7 @@ void EnterPhotoModeLocked(
         return;
     }
 
-    // 1. Initialize camera seamlessly from current gameplay pose
+    // 1. Initialize camera from current gameplay pose
     g_camera->BeginSession(initialTransform, initialFovDeg);
 
     // 2. Engage Solo SP simulation pause by default when eligible (Live-Action fallback in Online MP)
@@ -1819,7 +1819,7 @@ void EnterPhotoModeLocked(
     g_padActiveTriggerHandled = false;
     ResetAllRepeatTimers();
 
-    // Snapshot currently held keys/buttons so holding the toggle key/L3 to enter doesn't immediately re-trigger exit!
+    // Snapshot currently held keys/buttons so holding the toggle key/L3 to enter doesn't immediately re-trigger exit.
     uint8_t curKeys[256]{};
     (void)ru::display::GetRawKeyboardState(curKeys);
     std::memcpy(g_prevKeys, curKeys, sizeof(g_prevKeys));
@@ -2762,7 +2762,7 @@ bool OnCameraPostFrameUpdate(
         outOverride.nearPlane,
         outOverride.dofFocusDistance);
 
-    // 8. Apply 100% Native Frostbite 3 Effects & World/Vehicle staging live every render frame
+    // 8. Apply native Frostbite 3 effects & world/vehicle staging live every render frame
     const CameraTelemetry camTel = g_camera->GetTelemetry();
     const bool  afLocked         = (g_effectsState.focusMode == PhotoModeFocusMode::Auto) && g_afLockActive;
     const float effectFocusDist  = afLocked
@@ -2772,7 +2772,7 @@ bool OnCameraPostFrameUpdate(
     ApplyPhotoModeWorld(g_worldState);
     ApplyPhotoModeEffects(g_effectsState, liveFocalMm, effectFocusDist, afLocked);
 
-    // 9. Sync 100% Native Frostbite 3 Photo Mode UI ViewModel
+    // 9. Sync native Frostbite 3 Photo Mode UI ViewModel
     PhotoModeUiViewModel vm{};
     BuildPhotoModeUiViewModel(camTel, effectiveCaptureBusy, vm);
     SyncPhotoModeUI(vm);
@@ -2880,7 +2880,7 @@ void InstallPhotoMode() noexcept {
         return;
     }
 
-    // 4. Patch XInputGetState IAT slot (0x1413AB150) — single caller inside XInputPad::read (0x14034A59E)
+    // 4. Patch XInputGetState IAT slot (0x1413AB150): single caller inside XInputPad::read (0x14034A59E)
     if (xinputSigOk) {
         uintptr_t currentSlotFn = 0;
         std::memcpy(&currentSlotFn, reinterpret_cast<const void*>(kAddrXInputGetStateIatSlot), sizeof(currentSlotFn));

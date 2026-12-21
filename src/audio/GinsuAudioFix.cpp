@@ -2418,7 +2418,7 @@ void ApplyGinsuAudioFixes() {
 
     // Swap `movss [rbx+0x218], xmm3` (0x9B) -> `xmm1` (0x8B) BEFORE installing SafetyHookMid at
     // 0x141031552 so neither instruction relocation into a trampoline nor 14-byte FF 25 fallback
-    // can ever miss the register swap or overwrite a jump address!
+    // can ever miss the register swap or overwrite a jump address.
     if (!tx.AddBytePatchVerified(kAddrGinsuSlewMul, kExpectedSlewMul, kNop8, sizeof(kNop8), "GinsuPlayer::slewMul") ||
         !tx.AddMid(g_slewTimeHook, kAddrGinsuSlewMul, &OnGinsuComputeSlewSamples, "GinsuPlayer::slewTime") ||
         !tx.AddBytePatchVerified(kAddrGinsuFreqAddNop, kExpectedFreqAddNop, kNop4, sizeof(kNop4), "GinsuPlayer::freqAdd") ||

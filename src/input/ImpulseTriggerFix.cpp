@@ -307,7 +307,7 @@ std::atomic<bool> g_loggedNativeTrans{false};
 
 // Official Frostbite console trigger constants ported from NeedForSpeedUnbound.exe:
 //   XBSXRumbleConfigAsset (`audio/vehicles/shared/xbsx_rumble_config_default` @ 0x2B806280)
-//   PS5RumbleConfigAsset  (defaultInstance @ 0x49086808 — kept in comments for future reference:
+//   PS5RumbleConfigAsset  (defaultInstance @ 0x49086808, kept in comments for future reference:
 //     TriggerRumbleFromLongSlipThreshold +0x40 = 0.00f,
 //     TriggerRumbleFromLongSlipScale     +0x44 = 0.085f,
 //     TriggerRumbleOnGearShift           +0x38 = 0.200f)

@@ -85,7 +85,7 @@ static_assert(sizeof(fb::ProxyPropertyWriter<float>) == 0x28,
 
 // ClientRaceVehicleComponent expanded from native 0x13D0 to 0x1530.
 // IMPORTANT: ClientUIVehicleDisplayEntity::update (patched in UIAndWorldInterpolation)
-// reads m_interpolatedTransform.m_value directly at offsets +0x13F0..+0x1420!
+// reads m_interpolatedTransform.m_value directly at offsets +0x13F0..+0x1420.
 // Because ProxyPropertyWriterBase is 0x18 bytes + 8B alignment padding, placing
 // m_interpolatedTransform at +0x13D0 puts m_value at +0x13F0..+0x142F.
 class alignas(16) ClientRaceVehicleComponentLayout : public fb::Component {
@@ -211,9 +211,9 @@ void ApplyVehicleComponentInterpolation(
     interpChassisT.trans.simdValue.m128_u32[3] =
         (rawChassisTagW == kWorldSpaceTransformTag) ? kWorldSpaceTransformTag : 0U;
 
-    // Compare against the already-published m_interpolatedTransform value (NOT m_raceVehicleTransformCache!)
+    // Compare against the already-published m_interpolatedTransform value (NOT m_raceVehicleTransformCache)
     // so stationary/newly-spawned cars and final stopping frames always publish their exact resting transform.
-    // Note: fb::LinearTransform::operator== only checks XYZ (& 0x7), NOT lane 3 (w)!
+    // Note: fb::LinearTransform::operator== only checks XYZ (& 0x7), NOT lane 3 (w).
     if (forceWrite ||
         interpChassisT != self->m_interpolatedTransform.get() ||
         interpChassisT.trans.simdValue.m128_u32[3] !=
@@ -1895,8 +1895,8 @@ void ApplyVehicleInterpolation() {
 
     // 4. Redirect ClientRaceVehicleComponentPrediction::worldTransform (0x141542188: 0x14082A0E0 -> 0x1402EC1B0
     //    ClientChassisComponentPrediction::worldTransform).
-    //    NOTE: Do NOT touch 0x1415421D0 — that slot belongs to ClientRaceVehicleComponentPrediction's secondary
-    //    base-interface sub-vtable at 0x1415421C8 (returning IRaceVehicle*), NOT Replication::worldTransform!
+    //    NOTE: Do NOT touch 0x1415421D0; that slot belongs to ClientRaceVehicleComponentPrediction's secondary
+    //    base-interface sub-vtable at 0x1415421C8 (returning IRaceVehicle*), NOT Replication::worldTransform.
     //    Cop/AllDrive AI vehicles run through our hooked ClientRaceVehicleComponent::ctor/postPhysics/frameInterp.
     const uintptr_t kExpectedPredWorldTransform = 0x14082A0E0ULL;
     const uintptr_t kPatchedPredWorldTransform  = 0x1402EC1B0ULL;

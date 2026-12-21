@@ -723,7 +723,7 @@ void ApplyVemOverridesSeh(uint8_t* vem, const ActiveVemOverrides* ov) noexcept {
 
         // GOTCHA #5: Scale VE Tonemap.MinExposure (+0x12BC) & MaxExposure (+0x12C0) by the exact same
         // 2^EV factor as ForceMiddleGray so clamp(2^EV * MG / L, 2^EV * Min, 2^EV * Max) === 2^EV * E_0
-        // across every daylight, twilight, tunnel, and midnight scene with zero clamp-wall dead zones!
+        // across every daylight, twilight, tunnel, and midnight scene with zero clamp-wall dead zones.
         if (ov->overrideExposureLimits) {
             std::memcpy(vem + kOffVemTonemapMinExposure, &ov->targetMinExposure, sizeof(float));
             std::memcpy(vem + kOffVemTonemapMaxExposure, &ov->targetMaxExposure, sizeof(float));
@@ -878,7 +878,7 @@ void WriteGppsAndWrsApplySeh(
                 std::memcpy(gpps + kOffGppsForceVignetteExponent, &exponent, 4);
                 std::memcpy(gpps + kOffGppsForceVignetteColor,    color,    16);
             } else {
-                // GOTCHA #1: Must reset all 3 ForceVignette* fields to -1.0f sentinel!
+                // GOTCHA #1: Must reset all 3 ForceVignette* fields to -1.0f sentinel.
                 const float resetScale[2] = {-1.0f, -1.0f};
                 const float resetExp      = -1.0f;
                 const float resetColor[4] = {-1.0f, -1.0f, -1.0f, -1.0f};
@@ -914,8 +914,8 @@ void WriteGppsAndWrsApplySeh(
             // --- Tab 2: Native Full-Res Radial Chromatic Aberration (Combine Chromostereopsis) ---
             // Verified in drawFinalPost (0x1405C4B97..0x1405C4BF2), 0x1405CEC0E, and DXBC (11f6e9c7):
             //   uv_plus/minus = uv +/- (uv - 0.5) * (Offset / screenWidth) -> 0px shift at center,
-            //   linearly increasing radial RGB dispersion toward screen edges at 100% native resolution
-            //   with zero downsample, zero blur, and zero HDR blowout!
+            //   linearly increasing radial RGB dispersion toward screen edges at native resolution
+            //   with zero downsample, zero blur, and zero HDR blowout.
             // Keep broken half-res LensScope disabled in Photo Mode.
             gpps[kOffGppsForceLensScopeActive] = 0u;
             gpps[kOffGppsLensScopeEnable]      = 0u;
@@ -1068,7 +1068,7 @@ void __fastcall Hook_ColorGradingUpdater_Update(
                     localEntries[0].texture = sentinelTex;
                     count = 1;
                 } else {
-                    // Blend target LUT over active world LUTs (or identity LUT if empty), strictly <= 8 entries!
+                    // Blend target LUT over active world LUTs (or identity LUT if empty), strictly <= 8 entries.
                     TryCopyLutEntriesSeh(
                         cgu,
                         static_cast<const EastlLutVectorView*>(lutVecPtr),

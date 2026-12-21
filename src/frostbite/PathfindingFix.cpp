@@ -29,7 +29,7 @@ namespace {
 // - 0x1410AD3D0..0x1410AD4EA: bfxSpace::AddResource(spaceHandle /*RCX*/, imagePtr /*RDX*/, offsetParams /*R8*/) -> bfxResourceNode*
 //   - 0x1410AD490: E8 CB FC FF FF -> call 0x1410AD160
 // - 0x1410AD830..0x1410AD871: bfxSystem::RemoveResource(const bfxResourceHandle& /*RCX*/)
-//   - 0x1410AD86C: E9 0F 00 00 00 -> jmp 0x1410AD880 (tail-call!)
+//   - 0x1410AD86C: E9 0F 00 00 00 -> jmp 0x1410AD880 (tail-call)
 // - 0x1410AD880..0x1410AD933: bfxSpace::RemoveResource(spaceHandle /*RCX*/, const bfxResourceHandle& /*RDX*/)
 //   - 0x1410AD8E9: E8 52 00 00 00 -> call 0x1410AD940
 // - 0x1410AD940..0x1410ADA36: bfxSpace::RemoveResourceByPtr(spaceHandle /*RCX*/, imagePtr /*RDX*/)

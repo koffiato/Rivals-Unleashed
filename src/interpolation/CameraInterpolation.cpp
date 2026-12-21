@@ -575,7 +575,7 @@ void __fastcall Hook_CinebotStateLogicEntity_OnEvent(void* self, const void* ent
     // Returning from child submenus in Hideout (GAME, PC SETTINGS, AUDIO, CONTROLS, KEYBOARD, EXTRAS,
     // or Profile/Autolog submenus) re-enters the parent hub and re-fires Start (0x0C9380A2) on the
     // already-top-active CinebotStateLogicEntity, which in vanilla synchronously stops & restarts
-    // the mode — resetting the garage sweep in Racer Hideout or dropping CameraManager control to
+    // the mode (resetting the garage sweep in Racer Hideout or dropping CameraManager control to
     // world origin (0,0,0) in Cop Hideout / post-Progression / mid-transition.
     if (ShouldSuppressRedundantCinebotStateStartSeh(self, entityEvent)) {
         return;
@@ -996,7 +996,7 @@ void __fastcall Hook_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, co
     // ClientCameraView::postFrameUpdate (0x1402C8710) sets info.isDebugUpdate == true for background
     // (inactive) cameras in ClientCameraView+0xE0 (e.g. CinebotCamera while a Timeline CameraTrackBase
     // cutscene holds activeCameraPtr +0x130). Never hijack Photo Mode or overwrite live gameplay pose
-    // telemetry from a background camera!
+    // telemetry from a background camera.
     const bool isBackgroundCamera = info.isDebugUpdate;
 
     // Photo Mode camera override runs every render frame EVEN WHILE engine::IsSimulationPaused() is true.

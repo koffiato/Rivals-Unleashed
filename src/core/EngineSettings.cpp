@@ -40,7 +40,7 @@ namespace {
 
 // Verified IAT slots in NFS14.exe v1.4.0.0 x64 (.rdata):
 // - MSVCR110.dll: __getmainargs (0x1413AA670), _initterm (0x1413AA6B0)
-// - KERNEL32.dll: GetCommandLineA (0x1413AA1F8 — called by Frostbite's Main Engine Thread
+// - KERNEL32.dll: GetCommandLineA (0x1413AA1F8, called by Frostbite's Main Engine Thread
 //   at 0x1401475C4 after CRT _initterm has constructed all TypeInfo/ClassInfo instances and
 //   immediately before fb::ExecutionContext @ 0x14016860D).
 constexpr uintptr_t kIatMsvcrGetMainArgs     = 0x1413AA670ULL;
@@ -1084,7 +1084,7 @@ void __cdecl Hooked_InitTerm(void* pfbegin, void* pfend) {
     if (orig) {
         orig(pfbegin, pfend);
     }
-    // Only fire AFTER C++ static initializers (__xc_a..__xc_z in .rdata) have finished running!
+    // Only fire AFTER C++ static initializers (__xc_a..__xc_z in .rdata) have finished running.
     const auto beginAddr = reinterpret_cast<uintptr_t>(pfbegin);
     if (!g_engineReadyFired.load(std::memory_order_acquire) &&
         mem::IsRangeWithin(beginAddr, sizeof(void*), kRdataStart, kRdataEnd) &&
@@ -1679,7 +1679,7 @@ void ClampVisualTerrainSettingsLocked(uint8_t* bytes, uint32_t waitFrames, const
     }
 
     // CRITICAL: TextureClodFrameCount is packed into a 4-bit nibble (bits 12..15 of uint16_t [node+2]
-    // via `shl cx, 0xC` @ 0x140641A06) — strictly enforce 15u (<= 15) so it never truncates!
+    // via `shl cx, 0xC` @ 0x140641A06): strictly enforce 15u (<= 15) so it never truncates.
     if (g_settingsMeta.offVtTextureClodFrameCount != 0) {
         auto* clodPtr = reinterpret_cast<uint32_t*>(bytes + g_settingsMeta.offVtTextureClodFrameCount);
         if (*clodPtr != 15u) {

@@ -66,7 +66,7 @@ void ShutdownPhotoModeWorld() noexcept;
 // Snapshots Time of Day, Weather, Lights/Sirens, and Active Aero state on Photo Mode enter.
 void OnPhotoModeEnterWorld() noexcept;
 
-// Restores all snapshotted world & vehicle state (always restoring driver visibility!) on Photo Mode exit.
+// Restores all snapshotted world & vehicle state (always restoring driver visibility) on Photo Mode exit.
 void OnPhotoModeExitWorld() noexcept;
 
 // Applies Tab 4 native world & vehicle staging controls (works while Main::m_isPaused == true).

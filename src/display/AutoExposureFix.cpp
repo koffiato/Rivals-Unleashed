@@ -930,7 +930,7 @@ void OnDrawFinalPostAutoExposureMid(SafetyHookContext& ctx) {
     if (!gpuReady || !ringReady) {
         ReleaseSRWLockExclusive(&g_stateLock);
         SafeRelease(dev);
-        return; // Seamless fallback to vanilla drawAutoExposure
+        return; // Direct fallback to vanilla drawAutoExposure
     }
 
     const uint64_t thisFrameGen = ++st->currentGen;

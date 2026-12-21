@@ -31,7 +31,7 @@ namespace {
 constexpr uintptr_t kRdataStart   = 0x1413AA000ULL;
 constexpr uintptr_t kRdataEnd     = 0x1419F0288ULL;
 
-// WorldRenderer::drawView — inside the `PostProcessAntialiasingMode == 5` (SmaaT2x) branch,
+// WorldRenderer::drawView: inside the `PostProcessAntialiasingMode == 5` (SmaaT2x) branch,
 // right before setting up SmaaParams and calling PostProcessSystem::drawSmaa (0x1406E2541).
 //   0x1406E245D: 83 BA 44 02 00 00 05   cmp dword ptr [rdx + 0x244], 5
 //   0x1406E2464: 0F 85 C6 00 00 00      jne 0x1406e2530
@@ -46,7 +46,7 @@ constexpr uintptr_t kAddrDrawSmaaEdgeDetection        = 0x1405CB380ULL;
 constexpr uintptr_t kAddrDrawSmaaTemporalReprojection = 0x1405CB610ULL;
 // PostProcessSystem::drawQuad (0x1405C90F0..0x1405C915C)
 constexpr uintptr_t kAddrPostProcessDrawQuad          = 0x1405C90F0ULL;
-// RenderView::updateMatrices (0x1405B22C0) — refreshes cached projectionMatrix (+0x2D0) when dirty (+0x90 & 1)
+// RenderView::updateMatrices (0x1405B22C0): refreshes cached projectionMatrix (+0x2D0) when dirty (+0x90 & 1)
 constexpr uintptr_t kAddrRenderViewUpdateMatrices     = 0x1405B22C0ULL;
 
 // Verified Frostbite global shader parameter IDs used by drawSmaaEdgeDetection & drawSmaaTemporalReprojection:
@@ -124,7 +124,7 @@ struct alignas(16) SmaaT2xConstantBuffer {
 static_assert(sizeof(SmaaT2xConstantBuffer) == 96, "Unexpected SmaaT2xConstantBuffer size");
 
 // Per-frame data passed from WorldRenderer::drawView (0x1406E246A) to drawSmaaTemporalReprojection (0x1405CB610).
-// Protected by SRWLOCK — zero thread_local usage (keeps PE .tls section count strictly zero).
+// Protected by SRWLOCK; zero thread_local usage (keeps PE .tls section count strictly zero).
 struct PendingT2xFrame {
     bool valid = false;
     bool isCameraCut = true;

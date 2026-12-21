@@ -6,7 +6,7 @@ namespace ru::display {
 // Live physical camera parameters published by Photo Mode for the 7-blade Near+Far Diaphragm Bokeh.
 // When active == false (regular gameplay, Hideout/garage exit, cutscenes), DiaphragmDof reads
 // Frostbite's live DofComponentState / GlobalPostProcessSettings directly so stock SpriteDof is
-// replaced seamlessly game-wide.
+// replaced cleanly game-wide.
 struct DiaphragmDofPhotoParams {
     bool  active        = false; // True when Photo Mode Bokeh (dofMode == 0) drives optics
     bool  disableDof    = false; // True when Photo Mode disables DoF (e.g. Manual Focus at 500m) -> lossless passthrough

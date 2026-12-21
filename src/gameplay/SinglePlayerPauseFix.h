@@ -27,7 +27,7 @@ namespace ru::gameplay {
 //   ClientDestinationManagerEntity, ClientUIDestinationTrackerEntity, Map POI providers,
 //   RemotePadStatusEntity, ClientUIEntityManagerEntity) on realDeltaTime while paused so
 //   Map opening, GPS Set Route, scrolling Settings lists, Popups, Dimmer, and transitions
-//   feel 100% native.
+//   feel native.
 void InstallSinglePlayerPauseFix();
 
 // Fail-safe cleanup invoked on clean DLL_PROCESS_DETACH: unregisters hooks, unpauses

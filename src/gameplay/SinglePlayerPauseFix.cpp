@@ -414,7 +414,7 @@ constexpr uint8_t kSigUiEntityManagerUpdate[16] = {
     0x24, 0x20, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x20,
 };
 
-// Audio MixGroup exclusions (all direct siblings under "[1] All" — zero parent/child overlap):
+// Audio MixGroup exclusions (all direct siblings under "[1] All"; zero parent/child overlap):
 // - "UI/HUD"        ([7]): Pause/Map/Settings clicks & fe_showmap/fe_maphide swooshes
 // - "UI_FullScreen" ([8]): fullscreen UI cues
 // - "Music"         ([6]): native -11.5 dB ducked Pause Menu music

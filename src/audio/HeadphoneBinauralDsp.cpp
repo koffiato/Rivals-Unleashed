@@ -228,7 +228,7 @@ void HeadphoneBinauralDsp::ProcessSpeaker(SpeakerState& st, const float* in, int
     ConvolveAccumulate(st.firBufIpsi,   hRevIpsi,   earIpsiAcc,   chunkFrames);
     ConvolveAccumulate(st.firBufContra, hRevContra, earContraAcc, chunkFrames);
 
-    // Preserve last (kHrirLength - 1) input samples for seamless block continuity.
+    // Preserve last (kHrirLength - 1) input samples for continuous block overlap.
     std::memmove(st.firBufIpsi,   st.firBufIpsi   + chunkFrames,
                  static_cast<size_t>(kHrirHistory) * sizeof(float));
     std::memmove(st.firBufContra, st.firBufContra + chunkFrames,

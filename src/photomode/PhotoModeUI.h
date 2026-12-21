@@ -79,7 +79,7 @@ struct PhotoModeUiViewModel {
     PhotoModeUiRow rows[kMaxRowsPerTab]{};
 };
 
-// Installs the 100% native Frostbite 3 Photo Mode UI blueprint injector (RacerHUD & CopHUD)
+// Installs the native Frostbite 3 Photo Mode UI blueprint injector (RacerHUD & CopHUD)
 // and selective 2D HUD / 3D AR / Waypoint suppression hooks.
 void InstallPhotoModeUI();
 
@@ -92,7 +92,7 @@ void ShutdownPhotoModeUI();
 // so native EventBroadcasterManager UI audio is never fired while audio schematics are tearing down.
 void SyncPhotoModeUI(const PhotoModeUiViewModel& vm, bool allowAudio = true) noexcept;
 
-// Displays a timed native Frostbite toast banner (e.g. "SNAPSHOT SAVED — 3840x2160 PNG").
+// Displays a timed native Frostbite toast banner (e.g. "SNAPSHOT SAVED - 3840x2160 PNG").
 // Also renders cleanly during normal driving for Quick Snapshot feedback.
 void ShowPhotoModeToast(const char* text, float seconds = 2.5f) noexcept;
 

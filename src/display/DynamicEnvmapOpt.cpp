@@ -138,7 +138,7 @@ constexpr uintptr_t kOffViewEnvFaceRtsBase          = 0x0250ULL; // Dx11RenderTa
 constexpr uintptr_t kOffViewIndex                   = 0x0560ULL; // uint32 viewIndex (0 = primary view)
 constexpr uintptr_t kOffViewEnvFaceCount            = 0x28970ULL; // uint32 (6)
 constexpr uintptr_t kOffViewEnvFace0AnchorPos       = 0x28B90ULL; // float3 (view+0x28B60 RenderView[0] + 0x30 trans)
-constexpr uintptr_t kOffViewSunDir                  = 0x313F0ULL; // float3 unit sun direction (0x31430 is sun color!)
+constexpr uintptr_t kOffViewSunDir                  = 0x313F0ULL; // float3 unit sun direction (0x31430 is sun color)
 constexpr uintptr_t kOffViewEnvShadowEnabled        = 0x327B4ULL; // uint8
 
 constexpr uintptr_t kOffDrawListsEnvFaceBase        = 0x0088ULL; // void* [6]
@@ -232,9 +232,9 @@ float4 PS_ReprojectEnvFace(VSOut inp) : SV_Target0 {
         return g_rawColorCube.SampleLevel(g_linearClamp, rayDir, 0.0);
     }
 
-    // 3-step iterative depth-guided parallax search across seamless TextureCube faces.
+    // 3-step iterative depth-guided parallax search across continuous TextureCube faces.
     // Converts face-axis view Z to exact Euclidean ray distance (zView / maxAbs) so cube corners
-    // stay 100% seamless, and queries each landed face's own capture origin g_faceCapPos[k].
+    // stay continuous across seams, and queries each landed face's own capture origin g_faceCapPos[k].
     float3 dir       = rayDir;
     float  tCur      = 100.0;
     bool   hitFinite = false;

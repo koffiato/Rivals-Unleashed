@@ -48,7 +48,7 @@ constexpr size_t    kOffPhysicsEntityMeta           = 0x38ULL;        // bits 0.
 //   0x10 DontCheckRagdoll   (skip RagdollEntity::rayCast @ 0x140537301)
 //   0x20 DontCheckCharacter (skip CharacterPhysicsEntity::rayCast @ 0x14056ADE7)
 //   0x80 DontCheckPhantoms  (skip PhantomPhysicsEntity::rayCast @ 0x140545FB2)
-//   (0x08 DontCheckTerrain & 0x40 DontCheckGroup intentionally CLEAR so terrain/roads/bridges/static props collide!)
+//   (0x08 DontCheckTerrain & 0x40 DontCheckGroup intentionally CLEAR so terrain/roads/bridges/static props collide)
 constexpr uint32_t kRayFlagsStaticWorld = 0x02u | 0x04u | 0x10u | 0x20u | 0x80u; // 0xB6
 
 constexpr float kPi      = 3.14159265358979323846f;
@@ -494,7 +494,7 @@ void PhotoModeCamera::BeginSession(const fb::LinearTransform& initialCameraTrans
         m_anchorPos = m_carPos;
     }
 
-    // Match closest 35mm prime click-stop to the gameplay vertical FoV for a seamless open.
+    // Match closest 35mm prime click-stop to the gameplay vertical FoV for a continuous open.
     const float equivMm = VerticalFovDegToFocalLengthMm(safeInitialFovDeg);
     m_primeIndex        = FindNearestPrimeIndex(equivMm);
     m_liveFovDeg        = safeInitialFovDeg;
@@ -774,7 +774,7 @@ void PhotoModeCamera::Update(
     const float dt = (std::isfinite(dtSeconds) && dtSeconds > 0.0f) ? fb::clamp(dtSeconds, 0.0001f, 0.1f) : (1.0f / 60.0f);
 
     // Track live player car transform every frame so Orbit anchor & Auto-Focus stay locked
-    // during Live-Action Slow-Mo and deterministic +1 Tick frame steps!
+    // during Live-Action Slow-Mo and deterministic +1 Tick frame steps.
     fb::LinearTransform liveCarT(fb::LinearTransform::Identity);
     const bool hasLiveCar = TryReadPlayerCarTransform(liveCarT);
 
@@ -808,7 +808,7 @@ void PhotoModeCamera::Update(
                 kMaxRollDegrees);
         }
 
-        // Scale angular look sensitivity by tan(vFoV/2) / tan(37.85/2) so 200mm telephoto is silky precise!
+        // Scale angular look sensitivity by tan(vFoV/2) / tan(37.85/2) so 200mm telephoto tracks consistently.
         const float refHalfTan = std::tan(FocalLengthMmToVerticalFovDeg(35.0f) * 0.5f * kDeg2Rad);
         const float curHalfTan = std::tan(fb::clamp(m_liveFovDeg, 2.0f, 140.0f) * 0.5f * kDeg2Rad);
         const float fovLookScale = fb::clamp(curHalfTan / std::max(refHalfTan, 1e-4f), 0.15f, 2.0f);

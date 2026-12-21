@@ -26,14 +26,14 @@ enum class PhotoModeFocusMode : int {
     Count  = 3,
 };
 
-// Complete 100% native Frostbite 3 Photo Mode post-processing state (Tabs 1, 2, 3).
+// Native Frostbite 3 Photo Mode post-processing state (Tabs 1, 2, 3).
 // NOTE: Lens Distortion is intentionally omitted (verified zero native fullscreen distortion shader in NFS14.exe).
 struct PhotoModeEffectsState {
     // Tab 1: FILTERS (20 shipped Redview County 3D LUTs via native ColorGradingUpdater)
     int   lutIndex    = 0;     // 0 = None (Scene Default), 1..20 = shipped Redview County LUTs
     float lutStrength = 1.0f;  // 0.0f..1.0f native ColorGradingUpdater blend weight
 
-    // Tab 2: CAMERA EFFECTS (100% native Frostbite 3 pipelines)
+    // Tab 2: CAMERA EFFECTS (native Frostbite 3 pipelines)
     int                fStopIndex          = kDefaultFStopIndex;      // 0..8 = f/1.4..f/22 (always-on Bokeh DoF)
     PhotoModeFocusMode focusMode           = PhotoModeFocusMode::Auto; // 0 = Auto (GPU AF), 1 = Car, 2 = Manual
     float              manualFocusDist     = 6.0f;                    // 0.5f..500.0f meters
@@ -42,7 +42,7 @@ struct PhotoModeEffectsState {
     float chromaticAberration = 0.0f;               // 0.0f..1.0f (native full-res Chromostereopsis radial RGB CA in Combine)
     bool  lensFlare           = true;               // WorldRenderSettings::LensFlaresEnable + SunFlareEffectState::Enable
 
-    // Tab 3: COLOR & EXPOSURE (100% native GlobalPostProcessSettings + custom Tonemapper)
+    // Tab 3: COLOR & EXPOSURE (native GlobalPostProcessSettings + custom Tonemapper)
     float exposureEv    = 0.0f; // -3.0f..+3.0f EV stops (0.0f = scene auto-exposure untouched)
     int   tonemapMethod = kPhotoModeTonemapDefault; // 0 = Default (vanilla), 1 = AgX, 2 = GT7, 3 = Linear (native)
     float bloom         = 1.0f; // 0.0f..2.0f (1.0f = scene VE bloom untouched, 0.0f = off)

@@ -148,7 +148,7 @@ enum class CustomSelectorKind : size_t {
 
 constexpr size_t kSelectorKindCount = static_cast<size_t>(CustomSelectorKind::Count);
 
-extern SRWLOCK g_uiLock; // Leaf lock ONLY - never held across engine or external calls!
+extern SRWLOCK g_uiLock; // Leaf lock ONLY - never held across engine or external calls.
 extern std::atomic<bool> g_installed;
 extern std::atomic<uint32_t> g_activeHookCalls;
 extern std::array<const void*, kSelectorKindCount> g_selectorIfaceDataPtrs;
