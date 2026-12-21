@@ -162,7 +162,7 @@ void OnVisualTerrainApplySettings(SafetyHookContext& ctx) {
     ru::frostbite::ClampVisualTerrainSettings(
         srcBytes,
         ru::frostbite::GetTerrainVtSlotWaitFrames(),
-        "VisualTerrain::applySettings");
+        "TerrainVtFix");
 }
 
 // Vanilla Frostbite 3 bug in TerrainIndirectionTexture::init (0x140630950):
@@ -212,7 +212,7 @@ void OnTerrainIndirInitComplete(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
     const uint32_t count = SanitizeTerrainIndirCascadesSeh(ctx.rsi);
     if (count > 0u) {
-        log::Info("VisualTerrainFix: initialized %u TerrainIndirectionTexture cascades (zeroed CPU mip buffers + finite origin sentinels).",
+        log::Info("TerrainVtFix: initialized %u TerrainIndirectionTexture cascades (zeroed CPU mip buffers + finite origin sentinels).",
                   count);
     }
 }
@@ -242,7 +242,7 @@ void OnTerrainIndirJobCompareOrigin(SafetyHookContext& ctx) {
     if (HealIndirOriginIfNonFiniteSeh(ctx.r13 - 0x30ULL)) {
         const uint32_t n = g_indirNanHealCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
         if (n <= 8u) {
-            log::Warn("VisualTerrainFix: healed non-finite TerrainIndirectionTexture cascade origin before ucomiss (#%u).", n);
+            log::Warn("TerrainVtFix: healed non-finite TerrainIndirectionTexture cascade origin before ucomiss (#%u).", n);
         }
     }
 }
@@ -424,7 +424,7 @@ void InstallTerrainVtFix() {
         tx.Commit();
     } else {
         tx.Rollback();
-        log::Warn("VisualTerrainFix: verification or mid-hook install failed; rolled back all terrain hooks.");
+        log::Warn("TerrainVtFix: verification or mid-hook install failed; rolled back all terrain hooks.");
     }
 
     // Install independent high-FPS render pacing fixes (VisualTerrain velocity EMA/extrapolation & HBAO temporal window).
@@ -474,7 +474,7 @@ void InstallTerrainVtFix() {
     }
 
     log::Info(
-        "VisualTerrainFix: hooks armed (Retire1=%d @ 0x%llX, Retire2=%d @ 0x%llX, StreamRetire=%d @ 0x%llX, ApplySettings=%d @ 0x%llX, IndirInit=%d @ 0x%llX, IndirNanGuard=%d @ 0x%llX, VelEma/Extrap=%d, HbaoTemporal=%d, initialWaitFrames=%u).",
+        "TerrainVtFix: hooks armed (Retire1=%d @ 0x%llX, Retire2=%d @ 0x%llX, StreamRetire=%d @ 0x%llX, ApplySettings=%d @ 0x%llX, IndirInit=%d @ 0x%llX, IndirNanGuard=%d @ 0x%llX, VelEma/Extrap=%d, HbaoTemporal=%d, initialWaitFrames=%u).",
         static_cast<bool>(*g_terrainVtRetire1Hook) ? 1 : 0,
         static_cast<unsigned long long>(kAddrTerrainVtRetire1Hook),
         static_cast<bool>(*g_terrainVtRetire2Hook) ? 1 : 0,

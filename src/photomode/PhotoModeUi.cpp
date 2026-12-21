@@ -2133,11 +2133,11 @@ void __fastcall Hooked_ScreenRenderOnEvent(void* self, const void* evt) {
         g_persistentScreenReady.store(true, std::memory_order_release);
         UnlockScreenState();
         log::Info(
-            "PhotoModeUI: enabled persistent Freedrive PhotoModeRootWidget screen (compartment=0x%04X, entity=0x%p).",
+            "PhotoModeUi: enabled persistent Freedrive PhotoModeRootWidget screen (compartment=0x%04X, entity=0x%p).",
             static_cast<unsigned int>(compId),
             persistentEnt);
     } else {
-        log::Warn("PhotoModeUI: Enable event on persistent FadePrefab entity 0x%p did not create mScreen.", persistentEnt);
+        log::Warn("PhotoModeUi: Enable event on persistent FadePrefab entity 0x%p did not create mScreen.", persistentEnt);
     }
 }
 
@@ -2397,7 +2397,7 @@ void InstallPhotoModeUi() {
     g_uiAudioReady.store(audioVerified, std::memory_order_release);
 
     log::Info(
-        "PhotoModeUI active (%zu/8 inline Frostbite UI hooks + persistent FadePrefab screen injector, nativeUiAudio=%s).",
+        "PhotoModeUi: active (%zu/8 inline Frostbite UI hooks + persistent FadePrefab screen injector, nativeUiAudio=%s).",
         hooked,
         audioVerified ? "verified" : "unavailable");
 }

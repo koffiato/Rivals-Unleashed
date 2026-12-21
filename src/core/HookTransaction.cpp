@@ -383,7 +383,7 @@ bool InstallInlineHook(
         reinterpret_cast<void*>(target), detour, safetyhook::InlineHook::StartDisabled);
     if (!res) {
         ru::log::Error(
-            "HookInstall: SafetyHookInline failed for %s @ 0x%llX.",
+            "HookTransaction: SafetyHookInline failed for %s @ 0x%llX.",
             label ? label : "<unnamed>",
             static_cast<unsigned long long>(target));
         return false;
@@ -392,7 +392,7 @@ bool InstallInlineHook(
     if (const auto enableRes = slot->enable(); !enableRes) {
         slot->reset();
         ru::log::Error(
-            "HookInstall: SafetyHookInline enable failed for %s @ 0x%llX.",
+            "HookTransaction: SafetyHookInline enable failed for %s @ 0x%llX.",
             label ? label : "<unnamed>",
             static_cast<unsigned long long>(target));
         return false;
@@ -426,7 +426,7 @@ bool InstallMidHook(
     auto res = safetyhook::MidHook::create(reinterpret_cast<void*>(target), detour);
     if (!res) {
         ru::log::Error(
-            "HookInstall: SafetyHookMid failed for %s @ 0x%llX.",
+            "HookTransaction: SafetyHookMid failed for %s @ 0x%llX.",
             label ? label : "<unnamed>",
             static_cast<unsigned long long>(target));
         return false;

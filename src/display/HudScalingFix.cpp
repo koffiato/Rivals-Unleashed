@@ -109,7 +109,7 @@ void OnPrepareViewHudOverlayRtMid(SafetyHookContext& ctx) {
         (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(ctx.rbp + 0x304ULL, screenW);
         (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(ctx.rbp + 0x308ULL, screenH);
         ru::log::Debug(
-            "Display: Overrode m_uiFullResOverlayRts dimensions %ux%u -> %ux%u (native display).",
+            "HudScalingFix: Overrode m_uiFullResOverlayRts dimensions %ux%u -> %ux%u (native display).",
             prevW,
             prevH,
             screenW,
@@ -176,14 +176,14 @@ void InstallHudScalingFix() {
                     "UICppScreen::setupViewport scale-up")) {
                 tx.Commit();
                 g_uiViewportScaleHooked = true;
-                ru::log::Info("Display: Installed UICppScreen::setupViewport 4K/16:10 scaling fix at 0x%llX.",
+                ru::log::Info("HudScalingFix: Installed UICppScreen::setupViewport 4K/16:10 scaling fix at 0x%llX.",
                               static_cast<unsigned long long>(kAddrUICppScreenSetupSite));
             } else {
                 tx.Rollback();
-                ru::log::Warn("Display: Failed to install UICppScreen::setupViewport scaling fix.");
+                ru::log::Warn("HudScalingFix: Failed to install UICppScreen::setupViewport scaling fix.");
             }
         } else {
-            ru::log::Warn("Display: .pdata or resume mismatch for UICppScreen::setupViewport; skipping.");
+            ru::log::Warn("HudScalingFix: .pdata or resume mismatch for UICppScreen::setupViewport; skipping.");
         }
     }
 
@@ -214,14 +214,14 @@ void InstallHudScalingFix() {
                 tx.Commit();
                 g_prepareViewHudRtHooked = true;
                 ru::log::Info(
-                    "Display: Installed WorldRenderer::prepareView native-res HUD RT fix at 0x%llX.",
+                    "HudScalingFix: Installed WorldRenderer::prepareView native-res HUD RT fix at 0x%llX.",
                     static_cast<unsigned long long>(kAddrPrepareViewHudOverlayRtSite));
             } else {
                 tx.Rollback();
-                ru::log::Warn("Display: Failed to install WorldRenderer::prepareView native-res HUD RT fix.");
+                ru::log::Warn("HudScalingFix: Failed to install WorldRenderer::prepareView native-res HUD RT fix.");
             }
         } else {
-            ru::log::Warn("Display: .pdata mismatch for WorldRenderer::prepareView; skipping HUD RT fix.");
+            ru::log::Warn("HudScalingFix: .pdata mismatch for WorldRenderer::prepareView; skipping HUD RT fix.");
         }
     }
 
@@ -250,14 +250,14 @@ void InstallHudScalingFix() {
                     "PostProcessSystem::drawTonemap Chromostereopsis CA")) {
                 tx.Commit();
                 g_drawTonemapCaHooked = true;
-                ru::log::Info("Display: Installed drawTonemap Chromostereopsis CA resolution-scaling fix at 0x%llX.",
+                ru::log::Info("HudScalingFix: Installed drawTonemap Chromostereopsis CA resolution-scaling fix at 0x%llX.",
                               static_cast<unsigned long long>(kAddrDrawTonemapCaSite));
             } else {
                 tx.Rollback();
-                ru::log::Warn("Display: Failed to install drawTonemap CA scaling fix.");
+                ru::log::Warn("HudScalingFix: Failed to install drawTonemap CA scaling fix.");
             }
         } else {
-            ru::log::Warn("Display: .pdata mismatch for PostProcessSystem::drawTonemap; skipping CA fix.");
+            ru::log::Warn("HudScalingFix: .pdata mismatch for PostProcessSystem::drawTonemap; skipping CA fix.");
         }
     }
 }

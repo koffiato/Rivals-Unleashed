@@ -864,7 +864,7 @@ void __fastcall Hooked_ScaleformSetTextureConfig(void* self, const ScaleformFont
         }
 
         ru::log::Info(
-            "Display: Upgraded Scaleform glyph cache 1024x2048x1 (slotH=92, upd=%ux%u) -> 2048x2048x3 (slotH=184, upd=512x512, vecCache=1024).",
+            "ScaleformFix: Upgraded Scaleform glyph cache 1024x2048x1 (slotH=92, upd=%ux%u) -> 2048x2048x3 (slotH=184, upd=512x512, vecCache=1024).",
             cfg->texUpdWidth,
             cfg->texUpdHeight);
         g_scaleformSetTexConfigHook->call<void>(self, &upgraded);
@@ -1183,11 +1183,11 @@ void InstallScaleformFix() {
             g_scaleformGlyphCacheHooked = true;
             g_scaleformMaxRasterPatchApplied.store(patchedRasterScale, std::memory_order_release);
             ru::log::Info(
-                "Display: Installed Scaleform 4K glyph cache upgrade (SetTextureConfig=1, MaxRasterScale125=%d).",
+                "ScaleformFix: Installed Scaleform 4K glyph cache upgrade (SetTextureConfig=1, MaxRasterScale125=%d).",
                 patchedRasterScale ? 1 : 0);
         } else {
             tx.Rollback();
-            ru::log::Warn("Display: Failed to hook Scaleform::GFxFontCacheManager::SetTextureConfig.");
+            ru::log::Warn("ScaleformFix: Failed to hook Scaleform::GFxFontCacheManager::SetTextureConfig.");
         }
     }
 }

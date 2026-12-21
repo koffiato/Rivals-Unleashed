@@ -753,7 +753,7 @@ bool InitializeWinRtGamepadStatics() noexcept {
         combase = LoadLibraryW(L"combase.dll");
     }
     if (combase == nullptr) {
-        ru::log::Warn("ImpulseTriggers: combase.dll unavailable; keeping stock XInput rumble.");
+        ru::log::Warn("ImpulseTriggerFix: combase.dll unavailable; keeping stock XInput rumble.");
         return false;
     }
 
@@ -765,13 +765,13 @@ bool InitializeWinRtGamepadStatics() noexcept {
         GetProcAddress(combase, "RoGetActivationFactory"));
 
     if (!g_pfnRoInitialize || !g_pfnWindowsCreateStringReference || !g_pfnRoGetActivationFactory) {
-        ru::log::Warn("ImpulseTriggers: WinRT exports missing in combase.dll; keeping stock XInput rumble.");
+        ru::log::Warn("ImpulseTriggerFix: WinRT exports missing in combase.dll; keeping stock XInput rumble.");
         return false;
     }
 
     const HRESULT hrInit = g_pfnRoInitialize(RO_INIT_MULTITHREADED);
     if (FAILED(hrInit) && hrInit != RPC_E_CHANGED_MODE) {
-        ru::log::Warn("ImpulseTriggers: RoInitialize failed (hr=0x%08lX); keeping stock XInput rumble.",
+        ru::log::Warn("ImpulseTriggerFix: RoInitialize failed (hr=0x%08lX); keeping stock XInput rumble.",
                       static_cast<unsigned long>(hrInit));
         return false;
     }
@@ -784,7 +784,7 @@ bool InitializeWinRtGamepadStatics() noexcept {
     const HRESULT hrStr = g_pfnWindowsCreateStringReference(
         kClassName, kClassNameLen, &hstrHeader, &hstrClassId);
     if (FAILED(hrStr) || hstrClassId == nullptr) {
-        ru::log::Warn("ImpulseTriggers: WindowsCreateStringReference failed (hr=0x%08lX).",
+        ru::log::Warn("ImpulseTriggerFix: WindowsCreateStringReference failed (hr=0x%08lX).",
                       static_cast<unsigned long>(hrStr));
         return false;
     }
@@ -795,7 +795,7 @@ bool InitializeWinRtGamepadStatics() noexcept {
         __uuidof(ABI::Windows::Gaming::Input::IGamepadStatics),
         reinterpret_cast<void**>(&statics));
     if (FAILED(hrFactory) || statics == nullptr) {
-        ru::log::Warn("ImpulseTriggers: Windows.Gaming.Input.Gamepad unavailable (hr=0x%08lX).",
+        ru::log::Warn("ImpulseTriggerFix: Windows.Gaming.Input.Gamepad unavailable (hr=0x%08lX).",
                       static_cast<unsigned long>(hrFactory));
         return false;
     }
@@ -1300,7 +1300,7 @@ bool TryApplyWgiVibration(
 
     if (logFirstActive) {
         ru::log::Info(
-            "ImpulseTriggers: WGI 4-motor vibration active on controller slot %u (LT=%.2f, RT=%.2f).",
+            "ImpulseTriggerFix: WGI 4-motor vibration active on controller slot %u (LT=%.2f, RT=%.2f).",
             userIndex,
             lt,
             rt);
@@ -1383,7 +1383,7 @@ void __fastcall hkVehicleContinuousRumble(
     RawNativeTransmissionState trans{};
     ReadNativeTransmissionStateSeh(props.compPtr, &trans);
     if (trans.valid && !g_loggedNativeTrans.exchange(true, std::memory_order_acq_rel)) {
-        ru::log::Info("ImpulseTriggers: native RaceVehicleTransmissionController FSM attached.");
+        ru::log::Info("ImpulseTriggerFix: native RaceVehicleTransmissionController FSM attached.");
     }
 
     const float sFL       = fb::SanitizeFinite(props.slipFL);
@@ -1664,13 +1664,13 @@ DWORD WINAPI hkXInputSetState(DWORD dwUserIndex, XInputVibration* pVibration) {
 
 bool VerifyBytesMatch(uintptr_t addr, const uint8_t* expected, size_t len, const char* label) {
     if (!ru::mem::IsMemoryReadable(addr, len)) {
-        ru::log::Warn("ImpulseTriggers: %s @ 0x%llX is not readable.",
+        ru::log::Warn("ImpulseTriggerFix: %s @ 0x%llX is not readable.",
                       label,
                       static_cast<unsigned long long>(addr));
         return false;
     }
     if (std::memcmp(reinterpret_cast<const void*>(addr), expected, len) != 0) {
-        ru::log::Warn("ImpulseTriggers: %s @ 0x%llX signature mismatch; skipping hook.",
+        ru::log::Warn("ImpulseTriggerFix: %s @ 0x%llX signature mismatch; skipping hook.",
                       label,
                       static_cast<unsigned long long>(addr));
         return false;
@@ -1690,7 +1690,7 @@ bool VerifyPdataBounds(
         nullptr);
     if (expectLeafNoEntry) {
         if (fn != nullptr) {
-            ru::log::Warn("ImpulseTriggers: %s @ 0x%llX expected x64 leaf (no .pdata), found entry.",
+            ru::log::Warn("ImpulseTriggerFix: %s @ 0x%llX expected x64 leaf (no .pdata), found entry.",
                           label,
                           static_cast<unsigned long long>(expectedBegin));
             return false;
@@ -1698,7 +1698,7 @@ bool VerifyPdataBounds(
         return true;
     }
     if (fn == nullptr) {
-        ru::log::Warn("ImpulseTriggers: %s @ 0x%llX missing .pdata entry.",
+        ru::log::Warn("ImpulseTriggerFix: %s @ 0x%llX missing .pdata entry.",
                       label,
                       static_cast<unsigned long long>(expectedBegin));
         return false;
@@ -1706,7 +1706,7 @@ bool VerifyPdataBounds(
     const uintptr_t actualBegin = static_cast<uintptr_t>(imageBase) + fn->BeginAddress;
     const uintptr_t actualEnd   = static_cast<uintptr_t>(imageBase) + fn->EndAddress;
     if (actualBegin != expectedBegin || actualEnd != expectedEnd) {
-        ru::log::Warn("ImpulseTriggers: %s .pdata mismatch (got 0x%llX..0x%llX, expected 0x%llX..0x%llX).",
+        ru::log::Warn("ImpulseTriggerFix: %s .pdata mismatch (got 0x%llX..0x%llX, expected 0x%llX..0x%llX).",
                       label,
                       static_cast<unsigned long long>(actualBegin),
                       static_cast<unsigned long long>(actualEnd),
@@ -1732,7 +1732,7 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
 
     if (!ru::mem::IsMainExecutableRivalsX64()) {
         g_installed.store(false, std::memory_order_release);
-        ru::log::Warn("ImpulseTriggers: host executable is not NFS14.exe v1.4.0.0 x64; skipping.");
+        ru::log::Warn("ImpulseTriggerFix: host executable is not NFS14.exe v1.4.0.0 x64; skipping.");
         return;
     }
 
@@ -1790,7 +1790,7 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
     }
     g_iatPatched.store(patchedIat, std::memory_order_release);
     if (!patchedIat) {
-        ru::log::Warn("ImpulseTriggers: failed to patch XInputSetState IAT slot @ 0x%llX.",
+        ru::log::Warn("ImpulseTriggerFix: failed to patch XInputSetState IAT slot @ 0x%llX.",
                       static_cast<unsigned long long>(kAddrXInputSetStateIatSlot));
     }
 
@@ -1819,7 +1819,7 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
         (void)ru::hooks::DrainActiveCalls(g_activeHookCalls, 100);
         g_origXInputSetState.store(nullptr, std::memory_order_release);
         g_installed.store(false, std::memory_order_release);
-        ru::log::Error("ImpulseTriggers: aborted hook installation due to inline hook failure.");
+        ru::log::Error("ImpulseTriggerFix: aborted hook installation due to inline hook failure.");
         return;
     }
     tx.Commit();
@@ -1832,14 +1832,14 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
             sizeof(kSigPadRumbleFloorLoad),
             "PadRumble::addRumble(floor=0.0f)")) {
         g_padRumbleFloorPatched.store(true, std::memory_order_release);
-        ru::log::Info("ImpulseTriggers: patched PadRumble::addRumble at 0x%llX to remove 10%% cross-motor floor.",
+        ru::log::Info("ImpulseTriggerFix: patched PadRumble::addRumble at 0x%llX to remove 10%% cross-motor floor.",
                       static_cast<unsigned long long>(kAddrPadRumbleFloorLoad));
     } else {
-        ru::log::Warn("ImpulseTriggers: skipped PadRumble::addRumble floor patch due to .pdata/signature mismatch.");
+        ru::log::Warn("ImpulseTriggerFix: skipped PadRumble::addRumble floor patch due to .pdata/signature mismatch.");
     }
 
     if (!enableImpulseTriggers) {
-        ru::log::Info("ImpulseTriggers: hooks armed in standby (EnableImpulseTriggers=false; ready for live toggle).");
+        ru::log::Info("ImpulseTriggerFix: hooks armed in standby (EnableImpulseTriggers=false; ready for live toggle).");
         return;
     }
 
@@ -1855,14 +1855,14 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
     if (initialPad != nullptr) {
         initialPad->Release();
         ru::log::Info(
-            "ImpulseTriggers: installed Windows.Gaming.Input 4-motor Impulse Trigger support "
+            "ImpulseTriggerFix: installed Windows.Gaming.Input 4-motor Impulse Trigger support "
             "(slipScale=%.3f, shiftAmp=%.3f, shiftMs=%llu, WGI gamepad detected on slot 0).",
             kTriggerRumbleFromLongSlipScale,
             kTriggerRumbleOnGearShift,
             static_cast<unsigned long long>(kGearShiftPulseDurationMs));
     } else {
         ru::log::Info(
-            "ImpulseTriggers: installed Windows.Gaming.Input 4-motor Impulse Trigger support "
+            "ImpulseTriggerFix: installed Windows.Gaming.Input 4-motor Impulse Trigger support "
             "(slipScale=%.3f, shiftAmp=%.3f, shiftMs=%llu, awaiting Xbox controller hot-plug).",
             kTriggerRumbleFromLongSlipScale,
             kTriggerRumbleOnGearShift,
@@ -1882,12 +1882,12 @@ void SetImpulseTriggersEnabled(bool enabled) {
             (void)EnsureWgiWorkerStarted();
         }
         if (!prev) {
-            ru::log::Info("ImpulseTriggers: enabled at runtime.");
+            ru::log::Info("ImpulseTriggerFix: enabled at runtime.");
         }
     } else {
         if (prev) {
             ZeroAllWgiMotorsAndHandBackToXInput();
-            ru::log::Info("ImpulseTriggers: disabled at runtime; zeroed WGI 4-motor vibration and handed back to XInput.");
+            ru::log::Info("ImpulseTriggerFix: disabled at runtime; zeroed WGI 4-motor vibration and handed back to XInput.");
         }
     }
 }

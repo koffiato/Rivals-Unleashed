@@ -121,16 +121,16 @@ void ApplyAnimatedDriverPatches() {
         0xE8, 0x66, 0x20, 0xB4, 0xFF,
     };
 
-    if (!ru::hooks::VerifyFunctionPdata(0x14087BBD0ULL, 0x14087BCE3ULL, "DriverAndAero::DriverCtor", true) ||
-        !ru::hooks::VerifyFunctionPdata(0x14087C3B0ULL, 0x14087C452ULL, "DriverAndAero::DriverUpdater", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrDriverPostFrameStart, kAddrDriverPostFrameEnd, "DriverAndAero::DriverPostFrame", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrDriverPostPhysStart, kAddrDriverPostPhysEnd, "DriverAndAero::DriverPostPhys", true) ||
+    if (!ru::hooks::VerifyFunctionPdata(0x14087BBD0ULL, 0x14087BCE3ULL, "DriverAndAeroInterpolation::DriverCtor", true) ||
+        !ru::hooks::VerifyFunctionPdata(0x14087C3B0ULL, 0x14087C452ULL, "DriverAndAeroInterpolation::DriverUpdater", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrDriverPostFrameStart, kAddrDriverPostFrameEnd, "DriverAndAeroInterpolation::DriverPostFrame", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrDriverPostPhysStart, kAddrDriverPostPhysEnd, "DriverAndAeroInterpolation::DriverPostPhys", true) ||
         !ru::hooks::VerifyPrologueBytes(0x14087BC37ULL, kSigRegPostSim, sizeof(kSigRegPostSim), "DriverCtor::postSim") ||
         !ru::hooks::VerifyPrologueBytes(0x14087BC8EULL, kSigRegPostFrame, sizeof(kSigRegPostFrame), "DriverCtor::postFrame") ||
         !ru::hooks::VerifyPrologueBytes(0x14087C3E6ULL, kSigChkPreAnim, sizeof(kSigChkPreAnim), "DriverUpdater::preAnim") ||
         !ru::hooks::VerifyPrologueBytes(0x14087C427ULL, kSigChkPostAnim, sizeof(kSigChkPostAnim), "DriverUpdater::postAnim") ||
         !ru::hooks::VerifyPrologueBytes(kAddrDriverPostFrameCheck, kSigPostFrameSpawn, sizeof(kSigPostFrameSpawn), "DriverPostFrame::spawnCall")) {
-        ru::log::Warn("DriverAndAero: driver animation .pdata or signature verification failed; skipping.");
+        ru::log::Warn("DriverAndAeroInterpolation: driver animation .pdata or signature verification failed; skipping.");
         return;
     }
 
@@ -138,7 +138,7 @@ void ApplyAnimatedDriverPatches() {
         !ru::mem::IsMemoryReadable(kAddrDriverSlotOnFI, sizeof(uintptr_t)) ||
         *reinterpret_cast<const uintptr_t*>(kAddrDriverSlotReqFI) != kFnReturnFalse ||
         *reinterpret_cast<const uintptr_t*>(kAddrDriverSlotOnFI) != kFnNoopStub) {
-        ru::log::Warn("DriverAndAero: ClientAnimatedDriverComponent vtable slots failed verification; skipping.");
+        ru::log::Warn("DriverAndAeroInterpolation: ClientAnimatedDriverComponent vtable slots failed verification; skipping.");
         return;
     }
 
@@ -184,14 +184,14 @@ void ApplyAnimatedDriverPatches() {
             kNop5,
             sizeof(kNop5),
             "ClientAnimatedDriverComponent::postFrameUpdate(deferSpawnToPostPhysicsSync)")) {
-        ru::log::Warn("DriverAndAero: failed to patch driver animation passes; rolled back.");
+        ru::log::Warn("DriverAndAeroInterpolation: failed to patch driver animation passes; rolled back.");
         return;
     }
     tx.Commit();
     g_animatedDriverPatched.store(true, std::memory_order_release);
 
     ru::log::Info(
-        "DriverAndAero: applied ClientAnimatedDriverComponent PreAnimation/PostAnimation & deferred-spawn fixes.");
+        "DriverAndAeroInterpolation: applied ClientAnimatedDriverComponent PreAnimation/PostAnimation & deferred-spawn fixes.");
 }
 
 // ============================================================================
@@ -519,7 +519,7 @@ void ApplyActiveAeroPatches() {
         *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotReqFI) != kFnReturnFalse ||
         *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotPostPhys) != kExpectedAnimPostPhys ||
         *reinterpret_cast<const uintptr_t*>(kAddrAnimSlotOnFI) != kFnNoopStub) {
-        ru::log::Error("DriverAndAero: ClientAnimationComponent vtable @ 0x14154E620 failed verification; skipping active aero patch.");
+        ru::log::Error("DriverAndAeroInterpolation: ClientAnimationComponent vtable @ 0x14154E620 failed verification; skipping active aero patch.");
         return;
     }
 
@@ -544,7 +544,7 @@ void ApplyActiveAeroPatches() {
             g_origAnimOnDeinit.store(nullptr, std::memory_order_release);
             g_origAnimDtor.store(nullptr, std::memory_order_release);
         }
-        ru::log::Error("DriverAndAero: partial active-aero patch failure; rolled back.");
+        ru::log::Error("DriverAndAeroInterpolation: partial active-aero patch failure; rolled back.");
         return;
     }
     tx.Commit();
@@ -552,7 +552,7 @@ void ApplyActiveAeroPatches() {
     g_origAnimDtor.store(reinterpret_cast<AnimDeletingDtorFn>(origDtor), std::memory_order_release);
 
     g_activeAeroPatched.store(true, std::memory_order_release);
-    ru::log::Info("DriverAndAero: applied SideTable-backed ClientAnimationComponent active-aero interpolation (wing math bugs fixed).");
+    ru::log::Info("DriverAndAeroInterpolation: applied SideTable-backed ClientAnimationComponent active-aero interpolation (wing math bugs fixed).");
 }
 
 // ============================================================================
@@ -617,7 +617,7 @@ void ApplyLoosePartWindFlutterFix() {
             kAddrLoosePartConstrainedEnd,
             "LoosePartConstraintState::stepHingePendulum (constrained)",
             true)) {
-        ru::log::Warn("DriverAndAero: .pdata mismatch for LoosePartConstraintState::stepHingePendulum; skipping wind flutter fix.");
+        ru::log::Warn("DriverAndAeroInterpolation: .pdata mismatch for LoosePartConstraintState::stepHingePendulum; skipping wind flutter fix.");
         return;
     }
 
@@ -638,13 +638,13 @@ void ApplyLoosePartWindFlutterFix() {
             &OnLoosePartWindFlutterMid,
             "LoosePartConstraintState::stepHingePendulum (constrained wind)")) {
         tx.Rollback();
-        ru::log::Warn("DriverAndAero: failed to install LoosePartConstraintState wind flutter hooks.");
+        ru::log::Warn("DriverAndAeroInterpolation: failed to install LoosePartConstraintState wind flutter hooks.");
         return;
     }
 
     tx.Commit();
     g_loosePartPatched.store(true, std::memory_order_release);
-    ru::log::Info("DriverAndAero: scaled LoosePartConstraintState::stepHingePendulum wind flutter by dt*30Hz.");
+    ru::log::Info("DriverAndAeroInterpolation: scaled LoosePartConstraintState::stepHingePendulum wind flutter by dt*30Hz.");
 }
 
 } // namespace

@@ -1216,7 +1216,7 @@ bool TryInstallVerifiedMidHook(
     size_t expectedLen = 0) {
     if (!ru::mem::IsMemoryReadable(targetAddr, 16) ||
         !ru::hooks::VerifyFunctionPdataContaining(targetAddr, expectedBegin, expectedEnd, label, true)) {
-        ru::log::Warn("UIAndWorldInterpolation: %s (0x%llX) failed .pdata verification; skipping.",
+        ru::log::Warn("UiAndWorldInterpolation: %s (0x%llX) failed .pdata verification; skipping.",
                       label, static_cast<unsigned long long>(targetAddr));
         return false;
     }
@@ -1345,13 +1345,13 @@ bool AddVerifiedVtablePatch(
     void** outOrig,
     const char* label) {
     if (!ru::mem::IsMemoryReadable(slotAddr, sizeof(uintptr_t))) {
-        ru::log::Warn("UIAndWorldInterpolation: vtable slot %s (0x%llX) not readable.",
+        ru::log::Warn("UiAndWorldInterpolation: vtable slot %s (0x%llX) not readable.",
                       label, static_cast<unsigned long long>(slotAddr));
         return false;
     }
     const uintptr_t cur = *reinterpret_cast<const uintptr_t*>(slotAddr);
     if (cur != expectedFunc) {
-        ru::log::Warn("UIAndWorldInterpolation: vtable slot %s (0x%llX) mismatch (found 0x%llX, expected 0x%llX).",
+        ru::log::Warn("UiAndWorldInterpolation: vtable slot %s (0x%llX) mismatch (found 0x%llX, expected 0x%llX).",
                       label,
                       static_cast<unsigned long long>(slotAddr),
                       static_cast<unsigned long long>(cur),
@@ -2070,7 +2070,7 @@ void InstallUiAndWorldInterpolation() {
                 "BreakableLaunchClamp");
         } else {
             ru::log::Warn(
-                "UIAndWorldInterpolation: BreakableLaunchClamp signature/const mismatch (const=%.4f); skipping.",
+                "UiAndWorldInterpolation: BreakableLaunchClamp signature/const mismatch (const=%.4f); skipping.",
                 vanillaClampMps);
         }
 
@@ -2367,7 +2367,7 @@ void InstallUiAndWorldInterpolation() {
     }
 
     ru::log::Info(
-        "UIAndWorldInterpolation installed (ScreenEffect, TransformMultiplier, EmpTarget=%d, MenuInput=%d, UiRepeat=%d, MapUi=%d/%d/%d/%d/%d, HudBars=%d/%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/budget=%d/debrisOrder=%d/debrisRetry=%d).",
+        "UiAndWorldInterpolation: installed (ScreenEffect, TransformMultiplier, EmpTarget=%d, MenuInput=%d, UiRepeat=%d, MapUi=%d/%d/%d/%d/%d, HudBars=%d/%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/budget=%d/debrisOrder=%d/debrisRetry=%d).",
         static_cast<bool>(*s_targetSlotUpdateHook) ? 1 : 0,
         static_cast<bool>(*s_menuRenderRateInputMidHook) ? 1 : 0,
         static_cast<bool>(*s_uiInputRepeatMidHook) ? 1 : 0,

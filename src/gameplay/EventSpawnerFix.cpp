@@ -316,7 +316,7 @@ void __fastcall Hooked_SpawnerOnAiSpawnSucceeded(void* spawner, void* spawnedAiV
         bool spawnedEmpty = false;
         if (ApplySpawnerFreeRoamWaitOverrideSeh(spawnerAddr, spawnedEmpty)) {
             log::Info(
-                "HotPursuitFix: armed FreeRoam-independent AI wait on spawner 0x%llX for HP launcher 0x%llX (spawnedAiEmpty=%d).",
+                "EventSpawnerFix: armed FreeRoam-independent AI wait on spawner 0x%llX for HP launcher 0x%llX (spawnedAiEmpty=%d).",
                 static_cast<unsigned long long>(spawnerAddr),
                 static_cast<unsigned long long>(hpAddr),
                 spawnedEmpty ? 1 : 0);
@@ -343,7 +343,7 @@ void __fastcall Hooked_SpawnerOnAiSpawnFailed(void* spawner) {
             bool spawnedEmpty = false;
             ApplySpawnerFreeRoamWaitOverrideSeh(spawnerAddr, spawnedEmpty);
             log::Info(
-                "HotPursuitFix: bypassed AI-budget spawn failure in WaitingForAiSpawnState (HP=0x%llX, spawner=0x%llX).",
+                "EventSpawnerFix: bypassed AI-budget spawn failure in WaitingForAiSpawnState (HP=0x%llX, spawner=0x%llX).",
                 static_cast<unsigned long long>(hpAddr),
                 static_cast<unsigned long long>(spawnerAddr));
             return;
@@ -352,7 +352,7 @@ void __fastcall Hooked_SpawnerOnAiSpawnFailed(void* spawner) {
         // Gate B fallback: WaitingForAiAliveState (+0x588) 15.0s timeout @ 0x140B7A488 -> advance to Countdown (+0x628).
         if (spawnerState == (spawnerAddr + 0x588ULL) && AdvanceSpawnerToCountdownSeh(spawner, spawnerAddr)) {
             log::Info(
-                "HotPursuitFix: advanced spawner 0x%llX past WaitingForAiAlive timeout for HP launcher 0x%llX.",
+                "EventSpawnerFix: advanced spawner 0x%llX past WaitingForAiAlive timeout for HP launcher 0x%llX.",
                 static_cast<unsigned long long>(spawnerAddr),
                 static_cast<unsigned long long>(hpAddr));
             return;
@@ -379,7 +379,7 @@ bool __fastcall Hooked_AiWaypointRacerCanSpawn(void* listener, void* pendingPlay
     const uintptr_t hpAddr = ResolveActiveHotPursuitLauncherFromSpawnerSeh(spawnerAddr, spawnerState);
     if (hpAddr != 0 && spawnerState == (spawnerAddr + 0x4E8ULL)) {
         log::Info(
-            "HotPursuitFix: overrode singleplayer AI-racer pre-check veto under full AI budget (HP=0x%llX, spawner=0x%llX).",
+            "EventSpawnerFix: overrode singleplayer AI-racer pre-check veto under full AI budget (HP=0x%llX, spawner=0x%llX).",
             static_cast<unsigned long long>(hpAddr),
             static_cast<unsigned long long>(spawnerAddr));
         return true;
@@ -402,7 +402,7 @@ bool __fastcall Hooked_AiHpCopCanSpawn(void* listener, void* pendingPlayersSet, 
     const uintptr_t hpAddr = ResolveActiveHotPursuitLauncherFromSpawnerSeh(spawnerAddr, spawnerState);
     if (hpAddr != 0 && spawnerState == (spawnerAddr + 0x4E8ULL)) {
         log::Info(
-            "HotPursuitFix: overrode HP AI-cop pre-check veto under full AI budget (HP=0x%llX, spawner=0x%llX).",
+            "EventSpawnerFix: overrode HP AI-cop pre-check veto under full AI budget (HP=0x%llX, spawner=0x%llX).",
             static_cast<unsigned long long>(hpAddr),
             static_cast<unsigned long long>(spawnerAddr));
         return true;
@@ -432,7 +432,7 @@ bool __fastcall Hooked_AiWaypointRacerDoSpawn(void* listener, void* pendingPlaye
         uintptr_t emptyAiVec[4] = {0, 0, 0, 0};
         Hooked_SpawnerOnAiSpawnSucceeded(reinterpret_cast<void*>(spawnerAddr), emptyAiVec);
         log::Info(
-            "HotPursuitFix: promoted synchronous 0-slot AI-racer spawn to solo HP launch (HP=0x%llX, spawner=0x%llX).",
+            "EventSpawnerFix: promoted synchronous 0-slot AI-racer spawn to solo HP launch (HP=0x%llX, spawner=0x%llX).",
             static_cast<unsigned long long>(hpAddr),
             static_cast<unsigned long long>(spawnerAddr));
         return true;
@@ -447,7 +447,7 @@ void __fastcall Hooked_RaceGameModeInitFromLaunchInfo(void* raceGameMode, void* 
     }
     if (SanitizeRaceGameModeCentroidSeh(reinterpret_cast<uintptr_t>(raceGameMode))) {
         log::Warn(
-            "HotPursuitFix: sanitized non-finite start centroid on ServerRaceGameModeEntity 0x%llX.",
+            "EventSpawnerFix: sanitized non-finite start centroid on ServerRaceGameModeEntity 0x%llX.",
             static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(raceGameMode)));
     }
 }
@@ -466,7 +466,7 @@ void OnHpSpawnerEmptyCopList(SafetyHookContext& ctx) {
     CaptureSpawnerFallbackStartPosSeh(ctx.r13);
     ctx.rip = kAddrSpawnerCreateCopGameMode;
     log::Info(
-        "HotPursuitFix: proceeding with Hot Pursuit launch (HP=0x%llX, spawner=0x%llX) with 0 initial AI participants; ambient pursuit & LateJoin active.",
+        "EventSpawnerFix: proceeding with Hot Pursuit launch (HP=0x%llX, spawner=0x%llX) with 0 initial AI participants; ambient pursuit & LateJoin active.",
         static_cast<unsigned long long>(hpAddr),
         static_cast<unsigned long long>(ctx.r13));
 }
@@ -475,7 +475,7 @@ void OnHpSpawnerEmptyCopList(SafetyHookContext& ctx) {
 
 void InstallEventSpawnerFix() {
     if (!mem::IsMainExecutableRivalsX64()) {
-        log::Warn("HotPursuitFix: host executable is not NFS14.exe v1.4.0.0 x64; skipping hook.");
+        log::Warn("EventSpawnerFix: host executable is not NFS14.exe v1.4.0.0 x64; skipping hook.");
         return;
     }
 
@@ -483,15 +483,15 @@ void InstallEventSpawnerFix() {
         return;
     }
 
-    if (!ru::hooks::VerifyFunctionPdata(kAddrSpawnerOnAiSpawnSucceeded, kAddrSpawnerOnAiSpawnSucceededEnd, "HotPursuitFix::OnAiSpawnSucceeded", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrSpawnerOnAiSpawnFailed, kAddrSpawnerOnAiSpawnFailedEnd, "HotPursuitFix::OnAiSpawnFailed", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrSpawnerWaitingForAiAlive, kAddrSpawnerWaitingForAiAliveEnd, "HotPursuitFix::WaitingForAiAlive", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrSpawnerLaunchGameMode, kAddrSpawnerLaunchGameModeEnd, "HotPursuitFix::LaunchGameMode", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrAiRacerCanSpawn, kAddrAiRacerCanSpawnPdataEnd, "HotPursuitFix::AiRacerCanSpawn", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrAiRacerDoSpawn, kAddrAiRacerDoSpawnEnd, "HotPursuitFix::AiRacerDoSpawn", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrAiHpCopCanSpawn, kAddrAiHpCopCanSpawnPdataEnd, "HotPursuitFix::AiHpCopCanSpawn", true) ||
-        !ru::hooks::VerifyFunctionPdata(kAddrRaceGameModeInit, kAddrRaceGameModeInitEnd, "HotPursuitFix::RaceGameModeInit", true)) {
-        log::Warn("HotPursuitFix: .pdata RUNTIME_FUNCTION bounds mismatch on spawner/listener methods; skipping hook.");
+    if (!ru::hooks::VerifyFunctionPdata(kAddrSpawnerOnAiSpawnSucceeded, kAddrSpawnerOnAiSpawnSucceededEnd, "EventSpawnerFix::OnAiSpawnSucceeded", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrSpawnerOnAiSpawnFailed, kAddrSpawnerOnAiSpawnFailedEnd, "EventSpawnerFix::OnAiSpawnFailed", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrSpawnerWaitingForAiAlive, kAddrSpawnerWaitingForAiAliveEnd, "EventSpawnerFix::WaitingForAiAlive", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrSpawnerLaunchGameMode, kAddrSpawnerLaunchGameModeEnd, "EventSpawnerFix::LaunchGameMode", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrAiRacerCanSpawn, kAddrAiRacerCanSpawnPdataEnd, "EventSpawnerFix::AiRacerCanSpawn", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrAiRacerDoSpawn, kAddrAiRacerDoSpawnEnd, "EventSpawnerFix::AiRacerDoSpawn", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrAiHpCopCanSpawn, kAddrAiHpCopCanSpawnPdataEnd, "EventSpawnerFix::AiHpCopCanSpawn", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrRaceGameModeInit, kAddrRaceGameModeInitEnd, "EventSpawnerFix::RaceGameModeInit", true)) {
+        log::Warn("EventSpawnerFix: .pdata RUNTIME_FUNCTION bounds mismatch on spawner/listener methods; skipping hook.");
         return;
     }
 
@@ -556,7 +556,7 @@ void InstallEventSpawnerFix() {
         !mem::IsMemoryReadable(kAddrAiRacerCanSpawnCheck, sizeof(kExpectedAiRacerCanSpawnCheck)) ||
         !mem::IsMemoryReadable(kAddrAiRacerDoSpawnCheck, sizeof(kExpectedAiRacerDoSpawnCheck)) ||
         !mem::IsMemoryReadable(kAddrRaceCentroidStore, sizeof(kExpectedRaceCentroidStore))) {
-        log::Warn("HotPursuitFix: vtable or code window is not readable; skipping hook.");
+        log::Warn("EventSpawnerFix: vtable or code window is not readable; skipping hook.");
         return;
     }
 
@@ -575,7 +575,7 @@ void InstallEventSpawnerFix() {
         *reinterpret_cast<const uintptr_t*>(kVtableSlotAiHpCopDoSpawn) != kExpectedHpListenerApprove ||
         *reinterpret_cast<const uintptr_t*>(kVtableRaceGameMode) != kExpectedRaceGameModeGetType ||
         *reinterpret_cast<const uintptr_t*>(kVtableSlotRaceGameModeInit) != kAddrRaceGameModeInit) {
-        log::Warn("HotPursuitFix: Hot Pursuit launcher, spawner, listener, or game-mode vtable signature mismatch; skipping hook.");
+        log::Warn("EventSpawnerFix: Hot Pursuit launcher, spawner, listener, or game-mode vtable signature mismatch; skipping hook.");
         return;
     }
 
@@ -598,7 +598,7 @@ void InstallEventSpawnerFix() {
             reinterpret_cast<const void*>(kAddrRaceCentroidStore),
             kExpectedRaceCentroidStore,
             sizeof(kExpectedRaceCentroidStore)) != 0) {
-        log::Warn("HotPursuitFix: target instruction signature mismatch; skipping hook.");
+        log::Warn("EventSpawnerFix: target instruction signature mismatch; skipping hook.");
         return;
     }
 
@@ -619,13 +619,13 @@ void InstallEventSpawnerFix() {
 
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 200);
-    if (!tx.AddMid(g_hpSpawnerEmptyCopHook, kAddrSpawnerEmptyCopMidHook, &OnHpSpawnerEmptyCopList, "HotPursuitFix::EmptyCopList") ||
-        !tx.AddVtablePatch(kVtableSlotSpawnerOnAiSpawnSucceeded, reinterpret_cast<void*>(&Hooked_SpawnerOnAiSpawnSucceeded), &origSpawnOk, "HotPursuitFix::vtSpawnOk") ||
-        !tx.AddVtablePatch(kVtableSlotSpawnerOnAiSpawnFailed, reinterpret_cast<void*>(&Hooked_SpawnerOnAiSpawnFailed), &origSpawnFail, "HotPursuitFix::vtSpawnFail") ||
-        !tx.AddVtablePatch(kVtableSlotAiRacerCanSpawn, reinterpret_cast<void*>(&Hooked_AiWaypointRacerCanSpawn), &origRacerCan, "HotPursuitFix::vtRacerCan") ||
-        !tx.AddVtablePatch(kVtableSlotAiRacerDoSpawn, reinterpret_cast<void*>(&Hooked_AiWaypointRacerDoSpawn), &origRacerDo, "HotPursuitFix::vtRacerDo") ||
-        !tx.AddVtablePatch(kVtableSlotAiHpCopCanSpawn, reinterpret_cast<void*>(&Hooked_AiHpCopCanSpawn), &origHpCopCan, "HotPursuitFix::vtHpCopCan") ||
-        !tx.AddVtablePatch(kVtableSlotRaceGameModeInit, reinterpret_cast<void*>(&Hooked_RaceGameModeInitFromLaunchInfo), &origRaceInit, "HotPursuitFix::vtRaceInit")) {
+    if (!tx.AddMid(g_hpSpawnerEmptyCopHook, kAddrSpawnerEmptyCopMidHook, &OnHpSpawnerEmptyCopList, "EventSpawnerFix::EmptyCopList") ||
+        !tx.AddVtablePatch(kVtableSlotSpawnerOnAiSpawnSucceeded, reinterpret_cast<void*>(&Hooked_SpawnerOnAiSpawnSucceeded), &origSpawnOk, "EventSpawnerFix::vtSpawnOk") ||
+        !tx.AddVtablePatch(kVtableSlotSpawnerOnAiSpawnFailed, reinterpret_cast<void*>(&Hooked_SpawnerOnAiSpawnFailed), &origSpawnFail, "EventSpawnerFix::vtSpawnFail") ||
+        !tx.AddVtablePatch(kVtableSlotAiRacerCanSpawn, reinterpret_cast<void*>(&Hooked_AiWaypointRacerCanSpawn), &origRacerCan, "EventSpawnerFix::vtRacerCan") ||
+        !tx.AddVtablePatch(kVtableSlotAiRacerDoSpawn, reinterpret_cast<void*>(&Hooked_AiWaypointRacerDoSpawn), &origRacerDo, "EventSpawnerFix::vtRacerDo") ||
+        !tx.AddVtablePatch(kVtableSlotAiHpCopCanSpawn, reinterpret_cast<void*>(&Hooked_AiHpCopCanSpawn), &origHpCopCan, "EventSpawnerFix::vtHpCopCan") ||
+        !tx.AddVtablePatch(kVtableSlotRaceGameModeInit, reinterpret_cast<void*>(&Hooked_RaceGameModeInitFromLaunchInfo), &origRaceInit, "EventSpawnerFix::vtRaceInit")) {
         tx.Rollback();
         g_origSpawnerOnAiSpawnSucceeded.store(nullptr, std::memory_order_release);
         g_origSpawnerOnAiSpawnFailed.store(nullptr, std::memory_order_release);
@@ -647,7 +647,7 @@ void InstallEventSpawnerFix() {
     g_hooksInstalled.store(true, std::memory_order_release);
 
     log::Info(
-        "HotPursuitFix: armed Hot Pursuit launcher hooks (vtSpawnOk=0x%llX, vtSpawnFail=0x%llX, vtRacerAi=0x%llX/0x%llX, vtCopAi=0x%llX, vtRaceInit=0x%llX, emptyCopMid=0x%llX -> 0x%llX).",
+        "EventSpawnerFix: armed Hot Pursuit launcher hooks (vtSpawnOk=0x%llX, vtSpawnFail=0x%llX, vtRacerAi=0x%llX/0x%llX, vtCopAi=0x%llX, vtRaceInit=0x%llX, emptyCopMid=0x%llX -> 0x%llX).",
         static_cast<unsigned long long>(kVtableSlotSpawnerOnAiSpawnSucceeded),
         static_cast<unsigned long long>(kVtableSlotSpawnerOnAiSpawnFailed),
         static_cast<unsigned long long>(kVtableSlotAiRacerCanSpawn),

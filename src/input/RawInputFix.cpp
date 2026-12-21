@@ -418,7 +418,7 @@ void EnsureRawMouseRegisteredOnOwnerThread(HWND hwnd) noexcept {
     rid.dwFlags     = 0;
     rid.hwndTarget  = hwnd;
     if (RegisterRawInputDevices(&rid, 1, sizeof(rid))) {
-        ru::log::Debug("Input: Registered mouse Raw Input on game HWND 0x%p for Photo Mode.", static_cast<void*>(hwnd));
+        ru::log::Debug("RawInputFix: Registered mouse Raw Input on game HWND 0x%p for Photo Mode.", static_cast<void*>(hwnd));
     }
 }
 
@@ -609,14 +609,14 @@ void InstallRawInputFix() {
                     reinterpret_cast<void*>(&Hooked_RawKeyboardUpdate),
                     g_rawKeyboardUpdateHook)) {
                 g_rawKeyboardUpdateHooked = true;
-                ru::log::Info("Input: Hooked Win32RawKeyboard::update at 0x%llX.",
+                ru::log::Info("RawInputFix: Hooked Win32RawKeyboard::update at 0x%llX.",
                               static_cast<unsigned long long>(kAddrRawKeyboardUpdate));
             } else {
-                ru::log::Warn("Input: Failed to hook Win32RawKeyboard::update at 0x%llX.",
+                ru::log::Warn("RawInputFix: Failed to hook Win32RawKeyboard::update at 0x%llX.",
                               static_cast<unsigned long long>(kAddrRawKeyboardUpdate));
             }
         } else {
-            ru::log::Warn("Input: Signature/vtable mismatch at Win32RawKeyboard::update (0x%llX); skipping hook.",
+            ru::log::Warn("RawInputFix: Signature/vtable mismatch at Win32RawKeyboard::update (0x%llX); skipping hook.",
                           static_cast<unsigned long long>(kAddrRawKeyboardUpdate));
         }
     }
@@ -675,13 +675,13 @@ void InstallRawInputFix() {
                     "Win32RawMouse::wndProc button-up")) {
                 tx.Commit();
                 g_rawInputTapHooksInstalled = true;
-                ru::log::Info("Input: Installed raw keyboard/mouse fast-tap preservation hooks.");
+                ru::log::Info("RawInputFix: Installed raw keyboard/mouse fast-tap preservation hooks.");
             } else {
                 tx.Rollback();
-                ru::log::Warn("Input: Failed to install raw keyboard/mouse fast-tap preservation hooks.");
+                ru::log::Warn("RawInputFix: Failed to install raw keyboard/mouse fast-tap preservation hooks.");
             }
         } else {
-            ru::log::Warn("Input: .pdata or signature mismatch for raw keyboard/mouse tap hooks; skipping.");
+            ru::log::Warn("RawInputFix: .pdata or signature mismatch for raw keyboard/mouse tap hooks; skipping.");
         }
     }
 
@@ -705,11 +705,11 @@ void InstallRawInputFix() {
                 true)) {
             tx.Commit();
             g_xinputPadIsConnectedHooked = true;
-            ru::log::Info("Input: Hooked XInputPad::isConnected at 0x%llX (WM_DEVICECHANGE + 2s disconnected backoff).",
+            ru::log::Info("RawInputFix: Hooked XInputPad::isConnected at 0x%llX (WM_DEVICECHANGE + 2s disconnected backoff).",
                           static_cast<unsigned long long>(kAddrXInputPadIsConnected));
         } else {
             tx.Rollback();
-            ru::log::Warn("Input: Failed to hook XInputPad::isConnected at 0x%llX.",
+            ru::log::Warn("RawInputFix: Failed to hook XInputPad::isConnected at 0x%llX.",
                           static_cast<unsigned long long>(kAddrXInputPadIsConnected));
         }
     }
@@ -734,11 +734,11 @@ void InstallRawInputFix() {
                 true)) {
             tx.Commit();
             g_xinputPadReadHooked = true;
-            ru::log::Info("Input: Hooked XInputPad::read at 0x%llX (zero-dt NaN guard).",
+            ru::log::Info("RawInputFix: Hooked XInputPad::read at 0x%llX (zero-dt NaN guard).",
                           static_cast<unsigned long long>(kAddrXInputPadRead));
         } else {
             tx.Rollback();
-            ru::log::Warn("Input: Failed to hook XInputPad::read at 0x%llX.",
+            ru::log::Warn("RawInputFix: Failed to hook XInputPad::read at 0x%llX.",
                           static_cast<unsigned long long>(kAddrXInputPadRead));
         }
     }

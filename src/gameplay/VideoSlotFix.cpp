@@ -361,7 +361,7 @@ void __fastcall Hooked_MovieSubsystemDtor(void* self) {
         }
     }
     if (drained > 0u) {
-        log::Info("IntroSkipFix: synchronously drained %u pending MovieAsyncUnloader(s) before MovieSubsystem teardown.",
+        log::Info("VideoSlotFix: synchronously drained %u pending MovieAsyncUnloader(s) before MovieSubsystem teardown.",
                   drained);
     }
 

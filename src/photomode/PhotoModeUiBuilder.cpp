@@ -1419,7 +1419,7 @@ void* BuildOrUpdatePhotoModeRootBlueprint(const HarvestedHudResources& res) {
     g_layout.built          = true;
 
     log::Info(
-        "PhotoModeUI: built 1:1 vanilla Frostbite UIWidgetBlueprint (%zu/%zu slots, menuTex=%s, easyDriveTex=%s, 360icons=%s, pcIcons=%s).",
+        "PhotoModeUi: built 1:1 vanilla Frostbite UIWidgetBlueprint (%zu/%zu slots, menuTex=%s, easyDriveTex=%s, 360icons=%s, pcIcons=%s).",
         g_slotCount.load(std::memory_order_acquire),
         kMaxUiSlots,
         res.hasMenuTextures ? "yes" : "no",
@@ -1623,7 +1623,7 @@ void PatchFadePrefabBlueprint(uintptr_t bpAddr) {
     }
 
     log::Info(
-        "PhotoModeUI: injected persistent Freedrive PhotoModeRootWidget slot into UI/Flow/Logic/FadePrefab (screenData=0x%zX, raceScreen=%d).",
+        "PhotoModeUi: injected persistent Freedrive PhotoModeRootWidget slot into UI/Flow/Logic/FadePrefab (screenData=0x%zX, raceScreen=%d).",
         clonedScreenDataSize,
         clonedIsRaceScreenData ? 1 : 0);
 }
@@ -1746,7 +1746,7 @@ void HarvestDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
     g_hasFullHarvestedResources.store(true, std::memory_order_release);
 
     log::Info(
-        "PhotoModeUI: harvested %s resources into persistent PhotoModeRootWidget (mappings=%zu, menuTex=%s, 360=%s, pc=%s, clonedFonts=yes).",
+        "PhotoModeUi: harvested %s resources into persistent PhotoModeRootWidget (mappings=%zu, menuTex=%s, 360=%s, pc=%s, clonedFonts=yes).",
         isCopHud ? "UI/Hud/Cop/CopHUD" : "UI/Hud/Racer/RacerHUD",
         res.textureMappings.size(),
         res.hasMenuTextures ? "yes" : "no",

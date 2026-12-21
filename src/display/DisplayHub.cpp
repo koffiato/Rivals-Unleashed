@@ -54,13 +54,13 @@ void ApplyDpiFixInternal(bool allowLoadLibrary) {
             constexpr auto kPerMonitorAwareV2 = static_cast<intptr_t>(-4);
             if (setContext(reinterpret_cast<DPI_AWARENESS_CONTEXT>(kPerMonitorAwareV2))) {
                 g_dpiFixApplied.store(true, std::memory_order_release);
-                ru::log::Info("Display: SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2) succeeded.");
+                ru::log::Info("DisplayHub: SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2) succeeded.");
                 return;
             }
             const DWORD err = GetLastError();
             if (err == ERROR_ACCESS_DENIED) {
                 g_dpiFixApplied.store(true, std::memory_order_release);
-                ru::log::Debug("Display: Process DPI awareness already set (ERROR_ACCESS_DENIED).");
+                ru::log::Debug("DisplayHub: Process DPI awareness already set (ERROR_ACCESS_DENIED).");
                 return;
             }
         }
@@ -79,7 +79,7 @@ void ApplyDpiFixInternal(bool allowLoadLibrary) {
             const HRESULT hr = setAwareness(kProcessPerMonitorDpiAware);
             if (SUCCEEDED(hr) || hr == E_ACCESSDENIED) {
                 g_dpiFixApplied.store(true, std::memory_order_release);
-                ru::log::Info("Display: Shcore!SetProcessDpiAwareness(PER_MONITOR) succeeded (hr=0x%08lX).",
+                ru::log::Info("DisplayHub: Shcore!SetProcessDpiAwareness(PER_MONITOR) succeeded (hr=0x%08lX).",
                               static_cast<unsigned long>(hr));
                 return;
             }
@@ -92,7 +92,7 @@ void ApplyDpiFixInternal(bool allowLoadLibrary) {
             GetProcAddress(user32, "SetProcessDPIAware"));
         if (setAware && setAware()) {
             g_dpiFixApplied.store(true, std::memory_order_release);
-            ru::log::Info("Display: user32!SetProcessDPIAware() fallback succeeded.");
+            ru::log::Info("DisplayHub: user32!SetProcessDPIAware() fallback succeeded.");
             return;
         }
     }
@@ -244,7 +244,7 @@ void OnPostEnterFullscreenMid(SafetyHookContext& ctx) noexcept {
     }
     auto rebuildRt = reinterpret_cast<RebuildDefaultRenderTargetFn>(kAddrRebuildDefaultRenderTarget);
     rebuildRt(reinterpret_cast<void*>(ctx.rbx), reinterpret_cast<void*>(ctx.rdi));
-    ru::log::Debug("Display: Executed post-SetFullscreenState(TRUE) ResizeBuffers + RTV rebuild for Flip Model.");
+    ru::log::Debug("DisplayHub: Executed post-SetFullscreenState(TRUE) ResizeBuffers + RTV rebuild for Flip Model.");
 }
 
 
@@ -306,7 +306,7 @@ void ClaimInitialBootFocusOnOwnerThread(HWND hwnd) noexcept {
     if (GetForegroundWindow() == hwnd) {
         g_initialBootFocusDone.store(true, std::memory_order_release);
         ru::log::Info(
-            "Display: Claimed initial foreground focus on boot (HWND=0x%p, attempt=%u, attach=%d).",
+            "DisplayHub: Claimed initial foreground focus on boot (HWND=0x%p, attempt=%u, attach=%d).",
             static_cast<void*>(hwnd),
             attempt,
             usedThreadAttach ? 1 : 0);
@@ -317,7 +317,7 @@ void ClaimInitialBootFocusOnOwnerThread(HWND hwnd) noexcept {
     if (attempt >= kMaxBootFocusAttempts) {
         g_initialBootFocusDone.store(true, std::memory_order_release);
         ru::log::Debug(
-            "Display: Deferred initial focus after %u attempt(s); respecting current foreground window.",
+            "DisplayHub: Deferred initial focus after %u attempt(s); respecting current foreground window.",
             attempt);
     } else {
         g_nextInitialBootFocusTick.store(GetTickCount64() + 450ULL, std::memory_order_release);
@@ -586,7 +586,7 @@ void EnsureGameWindowSubclassed(HWND hwnd) noexcept {
             g_subclassedUnicode = isUnicode;
             ru::state::SetGameWindowHwnd(hwnd);
             ru::log::Info(
-                "Input: Subclassed game HWND 0x%p WndProc (%s) for Photo Mode raw mouse input.",
+                "DisplayHub: Subclassed game HWND 0x%p WndProc (%s) for Photo Mode raw mouse input.",
                 static_cast<void*>(hwnd),
                 isUnicode ? "Unicode" : "ANSI");
         }
@@ -944,7 +944,7 @@ void ApplyBorderlessWindow(
         swpFlags);
 
     ru::log::Debug(
-        "Display: Applied borderless window rect (%ld,%ld %dx%d, style=0x%08lX->0x%08lX, ex=0x%08lX->0x%08lX) for requested %dx%d.",
+        "DisplayHub: Applied borderless window rect (%ld,%ld %dx%d, style=0x%08lX->0x%08lX, ex=0x%08lX->0x%08lX) for requested %dx%d.",
         monRect.left, monRect.top, targetW, targetH,
         static_cast<unsigned long>(curStyle), static_cast<unsigned long>(desiredStyle),
         static_cast<unsigned long>(curExStyle), static_cast<unsigned long>(desiredExStyle),
@@ -1068,7 +1068,7 @@ void ApplyWindowedMode(
         outerH,
         swpFlags);
 
-    ru::log::Info("Display: Applied centered Windowed mode (%dx%d client, outer %dx%d at %d,%d).",
+    ru::log::Info("DisplayHub: Applied centered Windowed mode (%dx%d client, outer %dx%d at %d,%d).",
                   reqW, reqH, outerW, outerH, posX, posY);
 }
 
@@ -1084,7 +1084,7 @@ void __fastcall Hooked_ApplyWindowedMove(int width, int height) {
         if (hwnd) {
             ApplyBorderlessWindow(hwnd, width, height, nullptr, false);
         }
-        ru::log::Debug("Display: Blocked vanilla MoveWindow(%d, %d) in Borderless mode.", width, height);
+        ru::log::Debug("DisplayHub: Blocked vanilla MoveWindow(%d, %d) in Borderless mode.", width, height);
         return;
     }
 
@@ -1184,7 +1184,7 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
             ru::frostbite::ForceRefreshEngineSettings(ResolveGameWindowHwnd());
         }
         ru::log::Info(
-            "Display: Rejected SetFullscreenState(TRUE) in %s mode (returning DXGI_ERROR_NOT_CURRENTLY_AVAILABLE; exitHr=0x%08lX).",
+            "DisplayHub: Rejected SetFullscreenState(TRUE) in %s mode (returning DXGI_ERROR_NOT_CURRENTLY_AVAILABLE; exitHr=0x%08lX).",
             mode == WindowMode::Borderless ? "Borderless" : "Windowed",
             static_cast<unsigned long>(exitHr));
         return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
@@ -1451,7 +1451,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
             pSwapChain, cachedHwnd, triggeredResize, oldW, oldH, newW, newH);
         if (triggeredResize) {
             ru::log::Info(
-                "Display: Armed Dx11Screen resize sync (%ux%u -> %ux%u) to keep backbuffer and UI viewport aligned.",
+                "DisplayHub: Armed Dx11Screen resize sync (%ux%u -> %ux%u) to keep backbuffer and UI viewport aligned.",
                 oldW, oldH, newW, newH);
         }
     }
@@ -1480,7 +1480,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
     if ((Flags & DXGI_PRESENT_TEST) == 0) {
         if (!g_loggedPresentVsync.exchange(true, std::memory_order_relaxed)) {
             ru::log::Info(
-                "Display: Enforcing VSync=%u (SyncInterval=%u, gameRequested=%u) in IDXGISwapChain::Present.",
+                "DisplayHub: Enforcing VSync=%u (SyncInterval=%u, gameRequested=%u) in IDXGISwapChain::Present.",
                 desiredSyncInterval,
                 desiredSyncInterval,
                 SyncInterval);
@@ -1498,7 +1498,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         Flags |= DXGI_PRESENT_ALLOW_TEARING;
         addedTearingFlag = true;
         if (!g_loggedTearingPresent.exchange(true, std::memory_order_relaxed)) {
-            ru::log::Info("Display: Presenting with DXGI_PRESENT_ALLOW_TEARING (VSync=0, Flip Model).");
+            ru::log::Info("DisplayHub: Presenting with DXGI_PRESENT_ALLOW_TEARING (VSync=0, Flip Model).");
         }
     }
 
@@ -1511,7 +1511,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
     if (addedTearingFlag && hr == DXGI_ERROR_INVALID_CALL && (*g_presentHook)) {
         // Defensive fallback if an OS/Alt+Tab/overlay fullscreen transition desynced g_isSwapChainExclusive.
         if (!g_loggedTearingRetryFallback.exchange(true, std::memory_order_relaxed)) {
-            ru::log::Debug("Display: Present with DXGI_PRESENT_ALLOW_TEARING returned DXGI_ERROR_INVALID_CALL; retrying without tearing.");
+            ru::log::Debug("DisplayHub: Present with DXGI_PRESENT_ALLOW_TEARING returned DXGI_ERROR_INVALID_CALL; retrying without tearing.");
         }
         hr = g_presentHook->stdcall<HRESULT>(pSwapChain, SyncInterval, Flags & ~DXGI_PRESENT_ALLOW_TEARING);
     }
@@ -1526,7 +1526,7 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
                 dev->Release();
             }
             ru::log::Error(
-                "Display: IDXGISwapChain::Present failed with 0x%08lX (DeviceRemovedReason=0x%08lX).",
+                "DisplayHub: IDXGISwapChain::Present failed with 0x%08lX (DeviceRemovedReason=0x%08lX).",
                 static_cast<unsigned long>(hr),
                 static_cast<unsigned long>(reason));
         }
@@ -1570,9 +1570,9 @@ void HookSwapChainVtable(IDXGISwapChain* pSwapChain) {
 
     g_swapChainVtableHooked = true;
     if (ok) {
-        ru::log::Info("Display: Hooked IDXGISwapChain (Present/SetFullscreenState/ResizeBuffers/ResizeTarget; honest windowed state).");
+        ru::log::Info("DisplayHub: Hooked IDXGISwapChain (Present/SetFullscreenState/ResizeBuffers/ResizeTarget; honest windowed state).");
     } else {
-        ru::log::Warn("Display: Partial failure hooking IDXGISwapChain vtable slots.");
+        ru::log::Warn("DisplayHub: Partial failure hooking IDXGISwapChain vtable slots.");
     }
 }
 
@@ -1603,9 +1603,9 @@ void ConfigureDxgiMaxFrameLatency(IUnknown* pDevice) noexcept {
     const HRESULT hr = dxgiDevice1->SetMaximumFrameLatency(2u);
     dxgiDevice1->Release();
     if (SUCCEEDED(hr)) {
-        ru::log::Info("Display: Set IDXGIDevice1::SetMaximumFrameLatency(2).");
+        ru::log::Info("DisplayHub: Set IDXGIDevice1::SetMaximumFrameLatency(2).");
     } else {
-        ru::log::Debug("Display: IDXGIDevice1::SetMaximumFrameLatency(2) returned hr=0x%08lX.",
+        ru::log::Debug("DisplayHub: IDXGIDevice1::SetMaximumFrameLatency(2) returned hr=0x%08lX.",
                        static_cast<unsigned long>(hr));
     }
 }
@@ -1636,7 +1636,7 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
     if (isDummyOrSecondary) {
         if (pDesc != nullptr) {
             ru::log::Debug(
-                "Display: Passing through secondary/dummy swapchain creation (%ux%u, hwnd=0x%llX).",
+                "DisplayHub: Passing through secondary/dummy swapchain creation (%ux%u, hwnd=0x%llX).",
                 pDesc->BufferDesc.Width,
                 pDesc->BufferDesc.Height,
                 static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(pDesc->OutputWindow)));
@@ -1710,7 +1710,7 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
                     acceptedAddedFlags = tearingSupported ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
                 } else if (tearingSupported) {
                     ru::log::Debug(
-                        "Display: FLIP_DISCARD+ALLOW_TEARING CreateSwapChain failed (hr=0x%08lX); retrying FLIP_DISCARD without ALLOW_TEARING.",
+                        "DisplayHub: FLIP_DISCARD+ALLOW_TEARING CreateSwapChain failed (hr=0x%08lX); retrying FLIP_DISCARD without ALLOW_TEARING.",
                         static_cast<unsigned long>(hr));
                     flipDesc.Flags = localDesc.Flags;
                     hr = g_createSwapChainHook->stdcall<HRESULT>(pFactory, pDevice, &flipDesc, ppSwapChain);
@@ -1723,7 +1723,7 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
             if (FAILED(hr)) {
                 if (canTryFlip) {
                     ru::log::Warn(
-                        "Display: FLIP_DISCARD CreateSwapChain failed (hr=0x%08lX); falling back to legacy swap effect.",
+                        "DisplayHub: FLIP_DISCARD CreateSwapChain failed (hr=0x%08lX); falling back to legacy swap effect.",
                         static_cast<unsigned long>(hr));
                 }
                 hr = g_createSwapChainHook->stdcall<HRESULT>(pFactory, pDevice, &localDesc, ppSwapChain);
@@ -1751,7 +1751,7 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
                                         ? "borderless windowed"
                                         : (mode == WindowMode::Windowed ? "windowed" : "fullscreen");
             ru::log::Info(
-                "Display: Created %s swapchain (%ux%u, buffers=%u, swapEffect=%s, tearing=%d, gameRequestedWindowed=%d).",
+                "DisplayHub: Created %s swapchain (%ux%u, buffers=%u, swapEffect=%s, tearing=%d, gameRequestedWindowed=%d).",
                 modeLabel,
                 localDesc.BufferDesc.Width,
                 localDesc.BufferDesc.Height,
@@ -1802,9 +1802,9 @@ void HookFactoryVtable(void* pFactory) {
     if (InstallInlineHookStartDisabled(
             createSwapChainTarget, reinterpret_cast<void*>(&Hooked_CreateSwapChain), g_createSwapChainHook)) {
         g_factoryVtableHooked = true;
-        ru::log::Info("Display: Hooked IDXGIFactory::CreateSwapChain.");
+        ru::log::Info("DisplayHub: Hooked IDXGIFactory::CreateSwapChain.");
     } else {
-        ru::log::Warn("Display: Failed to hook IDXGIFactory::CreateSwapChain.");
+        ru::log::Warn("DisplayHub: Failed to hook IDXGIFactory::CreateSwapChain.");
     }
 }
 
@@ -1857,9 +1857,9 @@ void InstallDisplayHub() {
                 reinterpret_cast<void*>(&Hooked_CreateDXGIFactory),
                 g_createDXGIFactoryHook,
                 true)) {
-            ru::log::Info("Display: Hooked dxgi.dll!CreateDXGIFactory.");
+            ru::log::Info("DisplayHub: Hooked dxgi.dll!CreateDXGIFactory.");
         } else {
-            ru::log::Warn("Display: Failed to hook dxgi.dll!CreateDXGIFactory.");
+            ru::log::Warn("DisplayHub: Failed to hook dxgi.dll!CreateDXGIFactory.");
         }
 
         if (CreateApiHook(
@@ -1868,9 +1868,9 @@ void InstallDisplayHub() {
                 reinterpret_cast<void*>(&Hooked_CreateDXGIFactory1),
                 g_createDXGIFactory1Hook,
                 true)) {
-            ru::log::Info("Display: Hooked dxgi.dll!CreateDXGIFactory1.");
+            ru::log::Info("DisplayHub: Hooked dxgi.dll!CreateDXGIFactory1.");
         } else {
-            ru::log::Warn("Display: Failed to hook dxgi.dll!CreateDXGIFactory1.");
+            ru::log::Warn("DisplayHub: Failed to hook dxgi.dll!CreateDXGIFactory1.");
         }
     }
 
@@ -1892,14 +1892,14 @@ void InstallDisplayHub() {
                     reinterpret_cast<void*>(&Hooked_ApplyWindowedMove),
                     g_applyWindowedMoveHook)) {
                 g_windowedMoveHooked = true;
-                ru::log::Info("Display: Hooked vanilla windowed MoveWindow helper at 0x%llX.",
+                ru::log::Info("DisplayHub: Hooked vanilla windowed MoveWindow helper at 0x%llX.",
                               static_cast<unsigned long long>(kAddrApplyWindowedMove));
             } else {
-                ru::log::Warn("Display: Failed to hook MoveWindow helper at 0x%llX.",
+                ru::log::Warn("DisplayHub: Failed to hook MoveWindow helper at 0x%llX.",
                               static_cast<unsigned long long>(kAddrApplyWindowedMove));
             }
         } else {
-            ru::log::Warn("Display: .pdata or prologue mismatch at 0x%llX; skipping MoveWindow guard.",
+            ru::log::Warn("DisplayHub: .pdata or prologue mismatch at 0x%llX; skipping MoveWindow guard.",
                           static_cast<unsigned long long>(kAddrApplyWindowedMove));
         }
     }
@@ -1942,14 +1942,14 @@ void InstallDisplayHub() {
                     "Dx11RenderDevice::presentScreens(postMonitorSwitchFs)");
             }
             if (ok) {
-                ru::log::Info("Display: Armed post-SetFullscreenState(TRUE) Flip Model ResizeBuffers hooks (enter=1, monSwitch=%d).",
+                ru::log::Info("DisplayHub: Armed post-SetFullscreenState(TRUE) Flip Model ResizeBuffers hooks (enter=1, monSwitch=%d).",
                               ok2 ? 1 : 0);
             } else {
-                ru::log::Warn("Display: Failed to arm post-SetFullscreenState(TRUE) mid-hook at 0x%llX.",
+                ru::log::Warn("DisplayHub: Failed to arm post-SetFullscreenState(TRUE) mid-hook at 0x%llX.",
                               static_cast<unsigned long long>(kAddrPostEnterFsCheck));
             }
         } else {
-            ru::log::Warn("Display: .pdata or signature mismatch at 0x%llX; skipping post-SetFullscreenState ResizeBuffers hook.",
+            ru::log::Warn("DisplayHub: .pdata or signature mismatch at 0x%llX; skipping post-SetFullscreenState ResizeBuffers hook.",
                           static_cast<unsigned long long>(kAddrPostEnterFsCheck));
         }
     }
@@ -2078,7 +2078,7 @@ void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
                 /*skipIfExclusive=*/true);
         }
     }
-    ru::log::Info("Display: Staged Exclusive Fullscreen (%ux%u) for Dx11Render transition.", resW, resH);
+    ru::log::Info("DisplayHub: Staged Exclusive Fullscreen (%ux%u) for Dx11Render transition.", resW, resH);
 }
 
 } // namespace ru::display
