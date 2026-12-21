@@ -27,8 +27,31 @@ constexpr uintptr_t kAddrVideoSlotUpdate          = 0x14035A740ULL;
 constexpr uintptr_t kAddrVideoSlotUpdateEnd       = 0x14035A7DCULL;
 constexpr uintptr_t kAddrVideoSlotRender          = 0x1403531A0ULL;
 constexpr uintptr_t kAddrVideoSlotRenderEnd       = 0x140353227ULL;
+constexpr uintptr_t kAddrVideoSlotRenderToRect    = 0x140353230ULL;
+constexpr uintptr_t kAddrVideoSlotRenderToRectEnd = 0x1403533DAULL;
 constexpr uintptr_t kAddrVideoSlotQueuePlay       = 0x140356120ULL;
 constexpr uintptr_t kAddrVideoSlotQueuePlayEnd    = 0x140356351ULL;
+
+// VideoSlot::stopAndFireDone acquires/releases Dx11RenderDevice thread ownership around
+// delete slot->moviePlayer even though MoviePlayer teardown performs no ID3D11DeviceContext
+// calls. Once g_videoSlotMovieCs serializes all VideoSlot entrypoints, skipping both calls
+// removes main-thread stalls against Render Job1 and prevents AB-BA lock inversion.
+constexpr uintptr_t kAddrVideoSlotStopAcquireOwnership = 0x14035980CULL;
+constexpr uintptr_t kAddrVideoSlotStopReleaseOwnership = 0x14035983EULL;
+constexpr uint8_t   kExpectedVideoSlotStopAcquireOwnership[13] = {
+    0x48, 0x8B, 0x0D, 0x85, 0xDC, 0x9D, 0x01, // mov rcx, [g_dx11RenderDevicePtr]
+    0x48, 0x8B, 0x01,                         // mov rax, [rcx]
+    0xFF, 0x50, 0x30,                         // call [rax + 0x30]
+};
+constexpr uint8_t   kExpectedVideoSlotStopReleaseOwnership[13] = {
+    0x48, 0x8B, 0x0D, 0x53, 0xDC, 0x9D, 0x01, // mov rcx, [g_dx11RenderDevicePtr]
+    0x48, 0x8B, 0x01,                         // mov rax, [rcx]
+    0xFF, 0x50, 0x38,                         // call [rax + 0x38]
+};
+constexpr uint8_t   kNop13[13] = {
+    0x0F, 0x1F, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, // nop8
+    0x0F, 0x1F, 0x44, 0x00, 0x00,                   // nop5
+};
 
 // Video teardown shutdown UAF fix (Client::~Client 0x140277489 -> MovieSubsystem::~MovieSubsystem):
 // MoviePlayer::stop (0x1404C9F10) always passes async=true to MoviePlayer2::stop (0x140B99420) and
@@ -90,6 +113,10 @@ constexpr uint8_t kSigVideoSlotRender[16] = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
     0xEC, 0x20, 0x0F, 0xB6, 0x81, 0xF0, 0x00, 0x00,
 };
+constexpr uint8_t kSigVideoSlotRenderToRect[16] = {
+    0x48, 0x8B, 0xC4, 0x57, 0x41, 0x54, 0x41, 0x55,
+    0x41, 0x56, 0x41, 0x57, 0x48, 0x81, 0xEC, 0x80,
+};
 constexpr uint8_t kSigVideoSlotQueuePlay[16] = {
     0x40, 0x55, 0x56, 0x57, 0x41, 0x56, 0x41, 0x57,
     0x48, 0x83, 0xEC, 0x60, 0x48, 0xC7, 0x44, 0x24,
@@ -123,13 +150,17 @@ static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 // Meanwhile VideoSlot::update (0x14035A740, main thread) reads slot->moviePlayer outside slot+0x30
 // and enters moviePlayer->cs (+0x10), crashing at ntdll!RtlEnterCriticalSection (DebugInfo == NULL)
 // at high FPS whenever any video finishes naturally (e.g. Rivals_Logo_Boot_Flow_G4 at t=9.5s).
-// Serializing update / render / stopAndFireDone with a re-entrant CRITICAL_SECTION fixes both
-// render->stop vs main->update AND main->stop vs render->draw races with zero lock-order inversion.
+// Serializing update / render / renderToRect / applyAspectViewport / stopAndFireDone / queuePlay
+// with a re-entrant CRITICAL_SECTION fixes both render->stop vs main->update AND main->stop vs
+// render->draw races. VideoSlot::stopAndFireDone's redundant Dx11RenderDevice ownership lock/unlock
+// is patched out once this serializer is active, removing both main-thread stalls against the
+// render thread and the AB-BA lock-order inversion between m_ownershipMutex and g_videoSlotMovieCs.
 CRITICAL_SECTION                 g_videoSlotMovieCs{};
 std::atomic<bool>                g_videoSlotMovieCsInit{false};
 std::atomic<uint32_t>            g_activeVideoSlotCalls{0};
 ru::NoDestruct<SafetyHookInline> g_videoSlotUpdateHook{};
 ru::NoDestruct<SafetyHookInline> g_videoSlotRenderHook{};
+ru::NoDestruct<SafetyHookInline> g_videoSlotRenderToRectHook{};
 constexpr uintptr_t kAddrVideoSlotApplyAspect    = 0x1403521C0ULL;
 constexpr uintptr_t kAddrVideoSlotApplyAspectEnd = 0x14035231AULL;
 constexpr uintptr_t kGlobalDx11RenderDevicePtr   = 0x141D37498ULL;
@@ -222,6 +253,15 @@ void __fastcall Hooked_VideoSlotRender(void* videoSlot, void* renderCtx) {
     }
 }
 
+void __fastcall Hooked_VideoSlotRenderToRect(
+    void* videoSlot, void* renderCtx, void* uiRenderer, void* rect, const void* color) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVideoSlotCalls);
+    ScopedCsLock lock(g_videoSlotMovieCsInit.load(std::memory_order_acquire) ? &g_videoSlotMovieCs : nullptr);
+    if (*g_videoSlotRenderToRectHook) {
+        g_videoSlotRenderToRectHook->call<void>(videoSlot, renderCtx, uiRenderer, rect, color);
+    }
+}
+
 bool IsScreenRectValidForAspectViewportSeh() noexcept {
     using GetScreenInfoFn = uintptr_t(__fastcall*)(uintptr_t, uint32_t);
     __try {
@@ -251,6 +291,15 @@ bool IsScreenRectValidForAspectViewportSeh() noexcept {
 
 void __fastcall Hooked_VideoSlotApplyAspectViewport(void* videoSlot) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeVideoSlotCalls);
+    ScopedCsLock lock(g_videoSlotMovieCsInit.load(std::memory_order_acquire) ? &g_videoSlotMovieCs : nullptr);
+    if (videoSlot == nullptr) {
+        return;
+    }
+    uintptr_t mpPtr = 0ULL;
+    if (!ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(videoSlot) + kOffSlotMoviePlayer, mpPtr) ||
+        mpPtr == 0ULL) {
+        return;
+    }
     // Avoid float division by zero when display height is 0 (e.g. minimized window).
     if (!IsScreenRectValidForAspectViewportSeh()) {
         return;
@@ -403,6 +452,15 @@ void InstallVideoSlotFix() {
                 "VideoSlot::render",
                 true) &&
             tx.AddInlineVerified(
+                g_videoSlotRenderToRectHook,
+                kAddrVideoSlotRenderToRect,
+                kAddrVideoSlotRenderToRectEnd,
+                kSigVideoSlotRenderToRect,
+                sizeof(kSigVideoSlotRenderToRect),
+                reinterpret_cast<void*>(&Hooked_VideoSlotRenderToRect),
+                "VideoSlot::renderToRect",
+                true) &&
+            tx.AddInlineVerified(
                 g_videoSlotStopDoneHook,
                 kAddrVideoSlotStopAndDone,
                 kAddrVideoSlotStopAndDoneEnd,
@@ -431,6 +489,26 @@ void InstallVideoSlotFix() {
                 true)) {
             tx.Commit();
             videoSlotRaceFixed = true;
+        }
+    }
+
+    bool videoStopLockSkipped = false;
+    if (videoSlotRaceFixed) {
+        ru::hooks::HookTransaction lockTx;
+        if (lockTx.AddBytePatchVerified(
+                kAddrVideoSlotStopAcquireOwnership,
+                kExpectedVideoSlotStopAcquireOwnership,
+                kNop13,
+                sizeof(kNop13),
+                "VideoSlot::stopAndFireDone skip acquireThreadOwnership") &&
+            lockTx.AddBytePatchVerified(
+                kAddrVideoSlotStopReleaseOwnership,
+                kExpectedVideoSlotStopReleaseOwnership,
+                kNop13,
+                sizeof(kNop13),
+                "VideoSlot::stopAndFireDone skip releaseThreadOwnership")) {
+            lockTx.Commit();
+            videoStopLockSkipped = true;
         }
     }
 
@@ -509,8 +587,11 @@ void InstallVideoSlotFix() {
             movieCadenceFixed = true;
         }
     }
-    log::Info("VideoSlotFix: Installed video lifetime and cadence hooks (VideoSlotUafFix=%d, MovieShutdownFix=%d, MovieCadenceFix=%d).",
-              videoSlotRaceFixed ? 1 : 0, movieShutdownFixed ? 1 : 0, movieCadenceFixed ? 1 : 0);
+    log::Info("VideoSlotFix: Installed video lifetime and cadence hooks (VideoSlotUafFix=%d, VideoStopLockFix=%d, MovieShutdownFix=%d, MovieCadenceFix=%d).",
+              videoSlotRaceFixed ? 1 : 0,
+              videoStopLockSkipped ? 1 : 0,
+              movieShutdownFixed ? 1 : 0,
+              movieCadenceFixed ? 1 : 0);
 }
 
 } // namespace ru::gameplay
