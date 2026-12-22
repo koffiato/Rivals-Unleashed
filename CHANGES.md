@@ -482,6 +482,7 @@ Fixes shipped physics, camera, particle, breakable debris, open-world streaming,
   - raises `hkpWorldCinfo::m_sizeOfToiEventQueue` from `250` to `1024` to reduce CCD tunneling during pileups and breakable cascades
   - enables 1-2 multi-threaded worker threads on Client and Server Havok worlds (serializing `RaceVehicleContactListener` and `MassThresholdContactListener` safely) to speed up physics stepping
   - replaces 6 bus-locking `lock xadd` spin polls in `HavokAsyncStepper` and 2 in the AI Worker with read-only TTAS loads to eliminate cross-core cache-line contention
+  - preserves `HK_COLLIDABLE_QUALITY_MOVING` (`4`) for colliding Client Effect-world `ClientDynamicModelEntity` props and `DebrisCluster` shards in `SimplePhysicsEntity::addToWorld` to restore swept TOI car-vs-prop collisions, zeroes vehicle `secondaryBody` friction and restitution to match `primaryBody`, raises colliding prop/shard `m_maxAngularVelocity` from `4.025` to `50.266 rad/s`, and enforces aerodynamic damping floors (`0.5 /s` linear, `1.5 /s` angular)
 
 ### 12.2. Camera, Wheel, Loose-Part & Particle Fixes
 - Fixes Hideout origin snaps and 16 shipped Cinebot and ExternalDriving camera bugs
@@ -509,11 +510,10 @@ Fixes shipped physics, camera, particle, breakable debris, open-world streaming,
   - scales motion-stretched rain, snow, and spark streaks by `(1/30) / realDt` and extrapolates per-view camera motion with cut guards so streaks keep authentic 30 FPS length
   - fixes `LightEffectEntity::update` looping blink-off when `StartDelay > 0` and locks random flicker to 30 Hz so emergency, fire, and spark lights stop strobing at high FPS
 - Improves breakable props, destruction budgets, and flying debris so impacts feel responsive at high FPS
-  - raises breakable launch-speed cap from `80 mph` to `~246 mph` (`110 m/s`) and Havok debris activation budget from `2..6` to `8..16` pieces/frame
+  - raises detached vehicle-part (`ClientPartComponent`) launch-speed cap from `80 mph` to `~246 mph` (`110 m/s`), skips premature `applyClampedDetachedVelocity` velocity/scatter overwrites on colliding roadside breakables and debris clusters so Havok swept TOI resolves impact directly, and raises Havok debris activation budget from `2..6` to `8..16` pieces/frame
   - reorders `DebrisManager::update` to poll Havok transforms before pushing mesh instances to eliminate 1-frame render lag
   - seeds `DebrisManager::pollPhysicsTransforms` stack transform from the entity's existing transform on skipped polls so uninitialized stack data never overwrites debris
   - replaces `O(N^2)` sorted-vector erases in `DecalManager::flushDeferredDestroys` with `O(N + D log D)` sorting and single-pass compaction under the same exclusive SRWLOCK
-  - drains the deferred debris collision-layer queue at most once per frame and scales its 3-retry cap (`3..250`) by render `dt` to keep vanilla's 100 ms separation window without ghosting shards
   - bounds `DeferredMemberCreator` and `DeferredMemberDestroyer` under a shared frame-keyed QPC budget with overshoot amortization above 60 FPS and adds capacity loop guards on `ClientStaticModelGroupEntity` to prevent destruction spikes and infinite loops
 
 ### 12.3. Streaming, Terrain, Renderer & Scaleform Fixes
