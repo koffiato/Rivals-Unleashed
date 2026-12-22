@@ -100,7 +100,13 @@ constexpr uintptr_t kAddrMsmPollCommitChunkBegin = 0x1405DB57DULL;
 constexpr uintptr_t kAddrMsmPollCommitChunkEnd   = 0x1405DB689ULL;
 constexpr uintptr_t kAddrMsmPollCommitMid        = 0x1405DB57DULL;
 constexpr uintptr_t kAddrMsmPollDeferTarget      = 0x1405DB4ACULL;
+constexpr uintptr_t kAddrMsmFlushBegin           = 0x1405BD1B0ULL;
+constexpr uintptr_t kAddrMsmFlushEnd             = 0x1405BD4D3ULL;
+constexpr uintptr_t kAddrMsmFlushDeferTarget     = 0x1405BD2D7ULL;
+constexpr uintptr_t kAddrMsmFlushCommitMid       = 0x1405BD2F3ULL;
+constexpr size_t    kOffMsmSlotLodCount          = 0xBEULL;
 constexpr size_t    kOffMsmSlotLodByteSizeBase   = 0xC8ULL;
+constexpr size_t    kOffMsmSlotPendingLodBase    = 0x108ULL;
 
 constexpr uintptr_t kSafetyHookMidRspShift       = sizeof(uintptr_t);
 constexpr double    kDrivingDmaBytesPerSec       = 192.0 * 1024.0 * 1024.0;
@@ -110,6 +116,7 @@ constexpr int64_t   kDrivingDmaMinFrameBytes     = 256LL * 1024LL;
 constexpr uint32_t  kDrivingMaxAsyncInFlight     = 6u;
 constexpr uint32_t  kDrivingMaxCreatesPerFrame   = 6u;
 constexpr uint32_t  kDrivingMsmMaxBytesPerFrame  = 2u * 1024u * 1024u;
+constexpr uint32_t  kDrivingMsmMaxSlotsPerFrame  = 12u;
 constexpr size_t    kOffTexUploadReqBytes        = 0x248ULL;
 constexpr size_t    kOffTexUploadReqOp           = 0x278ULL;
 
@@ -178,6 +185,8 @@ ru::NoDestruct<SafetyHookMid>    g_tsmMipStepHook{};
 ru::NoDestruct<SafetyHookInline> g_tsmResizePoolHook{};
 ru::NoDestruct<SafetyHookMid>    g_msmPollEntryHook{};
 ru::NoDestruct<SafetyHookMid>    g_msmPollCommitHook{};
+ru::NoDestruct<SafetyHookInline> g_msmFlushHook{};
+ru::NoDestruct<SafetyHookMid>    g_msmFlushCommitHook{};
 
 std::atomic<uint32_t> g_activePoolCalls{0u};
 std::atomic<bool>     g_tsmUploadsPacingArmed{false};
@@ -193,6 +202,10 @@ std::atomic<int64_t>  g_msmPollDeadlineQpc{0};
 std::atomic<uint32_t> g_msmPollCommittedCount{0u};
 std::atomic<uint32_t> g_msmPollCommittedBytes{0u};
 std::atomic<bool>     g_msmPollBudgetExceeded{false};
+std::atomic<int64_t>  g_msmFlushDeadlineQpc{0};
+std::atomic<uint32_t> g_msmFlushCommittedCount{0u};
+std::atomic<uint32_t> g_msmFlushCommittedBytes{0u};
+std::atomic<bool>     g_msmFlushBudgetExceeded{false};
 std::atomic<uint32_t> g_lastLoggedPoolMiB{0u};
 std::atomic<uint32_t> g_lastLoggedHeadroomMiB{0u};
 std::atomic<uint32_t> g_tsmCollisionSkipCount{0u};
@@ -689,6 +702,76 @@ void OnMsmPollCommitGateMid(SafetyHookContext& ctx) noexcept {
     }
 }
 
+uint8_t __fastcall hkMsmFlushPendingMeshReads(void* self) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    g_msmFlushCommittedCount.store(0u, std::memory_order_relaxed);
+    g_msmFlushCommittedBytes.store(0u, std::memory_order_relaxed);
+    g_msmFlushBudgetExceeded.store(false, std::memory_order_relaxed);
+    if (ShouldPaceDrivingStreaming()) {
+        const int64_t budgetTicks = g_msmBudgetTicks.load(std::memory_order_relaxed);
+        const int64_t now = NowQpc();
+        g_msmFlushDeadlineQpc.store((budgetTicks > 0 && now > 0) ? (now + budgetTicks) : 0, std::memory_order_relaxed);
+    } else {
+        g_msmFlushDeadlineQpc.store(0, std::memory_order_relaxed);
+    }
+    return g_msmFlushHook->call<uint8_t>(self);
+}
+
+void OnMsmFlushCommitGateMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    if (!ShouldPaceDrivingStreaming()) {
+        return;
+    }
+
+    if (g_msmFlushBudgetExceeded.load(std::memory_order_relaxed)) {
+        ctx.rip = kAddrMsmFlushDeferTarget;
+        return;
+    }
+
+    const uint32_t committedCount = g_msmFlushCommittedCount.load(std::memory_order_relaxed);
+    if (committedCount >= 1u) {
+        const uint32_t committedBytes = g_msmFlushCommittedBytes.load(std::memory_order_relaxed);
+        const int64_t deadline = g_msmFlushDeadlineQpc.load(std::memory_order_relaxed);
+        if ((deadline > 0 && NowQpc() >= deadline) ||
+            committedBytes >= kDrivingMsmMaxBytesPerFrame ||
+            committedCount >= kDrivingMsmMaxSlotsPerFrame) {
+            g_msmFlushBudgetExceeded.store(true, std::memory_order_relaxed);
+            ctx.rip = kAddrMsmFlushDeferTarget;
+            return;
+        }
+    }
+
+    const uintptr_t slotPtr = ctx.r14;
+    uint8_t lodCount = 0u;
+    uint32_t pendingLods = 0u;
+    uint32_t slotBytes = 0u;
+    if (ru::seh::IsPlausibleUserPtr(slotPtr) &&
+        ru::seh::SafeReadU8(slotPtr + kOffMsmSlotLodCount, lodCount)) {
+        const uint32_t maxLods = (std::min<uint32_t>)(lodCount, 6u);
+        for (uint32_t i = 0u; i < maxLods; ++i) {
+            uintptr_t pendingPtr = 0ULL;
+            if (ru::seh::SafeReadPtr(slotPtr + kOffMsmSlotPendingLodBase + static_cast<size_t>(i) * 8ULL, pendingPtr) &&
+                pendingPtr != 0ULL) {
+                ++pendingLods;
+                uint32_t sizeA = 0u;
+                uint32_t sizeB = 0u;
+                if (ru::seh::SafeReadU32(slotPtr + kOffMsmSlotLodByteSizeBase + static_cast<size_t>(i) * 8ULL, sizeA)) {
+                    slotBytes += sizeA;
+                }
+                if (ru::seh::SafeReadU32(slotPtr + kOffMsmSlotLodByteSizeBase + 4ULL + static_cast<size_t>(i) * 8ULL, sizeB)) {
+                    slotBytes += sizeB;
+                }
+            }
+        }
+    }
+    if (pendingLods > 0u) {
+        g_msmFlushCommittedCount.store(committedCount + 1u, std::memory_order_relaxed);
+        if (slotBytes > 0u) {
+            g_msmFlushCommittedBytes.fetch_add(slotBytes, std::memory_order_relaxed);
+        }
+    }
+}
+
 void OnTsmUploadsPostCreateMid(SafetyHookContext& ctx) noexcept {
     const bool wasCancelledUpdate = g_uploadItemIsCancelledUpdate.exchange(false, std::memory_order_relaxed);
     const bool restoreZero        = g_uploadRestoreZeroR14b.exchange(false, std::memory_order_relaxed);
@@ -990,6 +1073,48 @@ void InstallStreamingPoolFix() {
         } else {
             msmTx.Rollback();
             log::Warn("StreamingPoolFix: pollCompletedReads pacing verification failed; rolled back.");
+        }
+    }
+
+    // Pace burst mesh buffer commits in MeshStreamingManager::flushPendingMeshReads on the render thread.
+    static constexpr uint8_t kSigMsmFlushProlog[16] = {
+        0x40, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56,
+        0x41, 0x57, 0xB8, 0x90, 0x10, 0x00, 0x00, 0xE8,
+    };
+    static constexpr uint8_t kSigMsmFlushCommit[13] = {
+        0x45, 0x0F, 0xB6, 0xA6, 0xBF, 0x00, 0x00, 0x00, // movzx r12d, byte ptr [r14+0xBF]
+        0xC6, 0x44, 0x24, 0x20, 0x01,                   // mov byte ptr [rsp+0x20], 1
+    };
+    static constexpr uint8_t kSigMsmFlushDefer[16] = {
+        0x48, 0x8B, 0x44, 0x24, 0x68, 0x48, 0x83, 0x44,
+        0x24, 0x68, 0x02, 0x48, 0x85, 0xC0, 0x0F, 0x84,
+    };
+    if (ru::hooks::VerifyFunctionPdata(kAddrMsmFlushBegin, kAddrMsmFlushEnd, "MSM::flushPendingMeshReads", true) &&
+        ru::hooks::VerifyPrologueBytes(kAddrMsmFlushDeferTarget, kSigMsmFlushDefer, sizeof(kSigMsmFlushDefer), "MSM::flushDeferTarget")) {
+        ru::hooks::HookTransaction flushTx;
+        flushTx.SetDrainCounter(&g_activePoolCalls, 200);
+        if (flushTx.AddInlineVerified(
+                g_msmFlushHook,
+                kAddrMsmFlushBegin,
+                kAddrMsmFlushEnd,
+                kSigMsmFlushProlog,
+                sizeof(kSigMsmFlushProlog),
+                reinterpret_cast<void*>(&hkMsmFlushPendingMeshReads),
+                "MSM::flushPendingMeshReads",
+                true) &&
+            flushTx.AddMidVerified(
+                g_msmFlushCommitHook,
+                kAddrMsmFlushCommitMid,
+                kSigMsmFlushCommit,
+                sizeof(kSigMsmFlushCommit),
+                &OnMsmFlushCommitGateMid,
+                "MSM::flushCommitGate")) {
+            flushTx.Commit();
+            log::Info("StreamingPoolFix: render-thread mesh flush pacing armed (load=unlimited, driving=0.75 ms / 2 MiB / %u slots, >=1 slot).",
+                      kDrivingMsmMaxSlotsPerFrame);
+        } else {
+            flushTx.Rollback();
+            log::Warn("StreamingPoolFix: flushPendingMeshReads pacing verification failed; rolled back.");
         }
     }
 }
