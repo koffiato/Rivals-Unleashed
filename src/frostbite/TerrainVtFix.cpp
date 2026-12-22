@@ -2,6 +2,7 @@
 #include "frostbite/TerrainVtFix.h"
 
 #include "frostbite/EngineSettings.h"
+#include "core/RuntimeState.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -93,13 +94,20 @@ ru::seh::FaultSite g_vtReadSourceFault{"TerrainVtFix::ReadSourceSettings"};
 ru::seh::FaultSite g_vtIndirInitFault{"TerrainVtFix::SanitizeIndirInit"};
 ru::seh::FaultSite g_vtIndirOriginFault{"TerrainVtFix::SanitizeIndirOrigin"};
 
+uint32_t GetEffectiveTerrainRetireWaitFrames() noexcept {
+    if (ru::state::IsLoadingBurstWindowActive()) {
+        return 2u;
+    }
+    return ru::frostbite::GetTerrainVtSlotWaitFrames();
+}
+
 void OnTerrainVtRetire1(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
     uint32_t fc = 0u;
     if (!ru::seh::SafeReadU32(ctx.rbx + 0x178ULL, fc)) {
         return;
     }
-    const uint32_t waitFrames = ru::frostbite::GetTerrainVtSlotWaitFrames();
+    const uint32_t waitFrames = GetEffectiveTerrainRetireWaitFrames();
     ctx.rsi                   = static_cast<uintptr_t>((fc > waitFrames) ? (fc - waitFrames) : 0u);
 }
 
@@ -109,7 +117,7 @@ void OnTerrainVtRetire2(SafetyHookContext& ctx) {
     if (!ru::seh::SafeReadU32(ctx.rdi + 0x178ULL, fc)) {
         return;
     }
-    const uint32_t waitFrames = ru::frostbite::GetTerrainVtSlotWaitFrames();
+    const uint32_t waitFrames = GetEffectiveTerrainRetireWaitFrames();
     ctx.r13                   = static_cast<uintptr_t>((fc > waitFrames) ? (fc - waitFrames) : 0u);
 }
 
@@ -124,7 +132,7 @@ void OnTerrainStreamingRetire(SafetyHookContext& ctx) {
         !ru::seh::SafeReadU32(ctx.rbx + 0xC8ULL, gpuCount)) {
         return;
     }
-    const uint32_t targetWait = ru::frostbite::GetTerrainVtSlotWaitFrames();
+    const uint32_t targetWait = GetEffectiveTerrainRetireWaitFrames();
     const uint32_t waitFrames = (targetWait > gpuCount) ? targetWait : gpuCount;
     const uint32_t desired    = (fc > waitFrames) ? (fc - waitFrames) : 0u;
     // Relocated `sub r15d, dword ptr [rbx + 0xC8]` runs immediately after this mid-hook,

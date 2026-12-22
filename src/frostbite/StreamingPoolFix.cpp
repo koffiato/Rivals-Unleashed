@@ -80,8 +80,21 @@ constexpr uintptr_t kAddrTsmUploadsBypass2Site   = 0x1405F7EEBULL;
 constexpr uintptr_t kAddrTsmUploadsPostUpdateMid = 0x1405F7F25ULL;
 
 constexpr uintptr_t kSafetyHookMidRspShift       = sizeof(uintptr_t);
-constexpr uint32_t  kDrivingMaxTextureCreates    = 3u;
-constexpr uint32_t  kDrivingMaxTextureBytes      = 2048u * 1024u; // 2 MiB/frame driving budget
+constexpr uint32_t  kDrivingMaxTextureCreates    = 16u;
+constexpr uint32_t  kDrivingMaxTextureBytes      = 16384u * 1024u; // 16 MiB/frame driving budget (QPC deadline guards spikes)
+
+// Verified NFS14.exe v1.4.0.0 x64 TextureStreamingManager::update chunk 6 (.pdata 0x1405AFF54..0x1405B0218):
+// Stock advances textures by only m_currentLoadedMipCount + 1 per request, turning a 4-mip jump
+// into 4 separate chunk reads and uploads. Site 0x1405B0087 (`lea ebx, [r15+r12]; cmp ebx, [rsi+0xAC15C]`)
+// sits right after computing the byte cost of +1 mip and before the budget check / eviction loop.
+constexpr uintptr_t kAddrTsmUpdateChunk6Begin    = 0x1405AFF54ULL;
+constexpr uintptr_t kAddrTsmUpdateChunk6End      = 0x1405B0218ULL;
+constexpr uintptr_t kAddrTsmMipStepMid           = 0x1405B0087ULL;
+constexpr uintptr_t kAddrTsmMipStepSkip          = 0x1405B01C4ULL;
+constexpr uint8_t   kSigTsmMipStepMid[10] = {
+    0x43, 0x8D, 0x1C, 0x27,             // lea ebx, [r15 + r12]
+    0x3B, 0x9E, 0x5C, 0xC1, 0x0A, 0x00, // cmp ebx, dword ptr [rsi + 0xAC15C]
+};
 
 constexpr uint8_t kExpectedUploadsBypass1[10] = {
     0x48, 0x83, 0xBF, 0x70, 0x02, 0x00, 0x00, 0x00, // cmp qword ptr [rdi+0x270], 0
@@ -103,12 +116,17 @@ constexpr size_t   kOffMsmPendingCap         = 0xC4218ULL;
 
 constexpr size_t   kOffTsmMutex              = 0x10ULL;
 constexpr size_t   kOffTsmSlotStride         = 0x40ULL;
+constexpr size_t   kOffTsmSlotTotalMips      = 0x38ULL;
+constexpr size_t   kOffTsmSlotLoadedMips     = 0x3BULL;
+constexpr size_t   kOffTsmSlotWantedMips     = 0x3DULL;
 constexpr size_t   kOffTsmHighWater          = 0x80040ULL; // streamed [0, highWater)
 constexpr size_t   kOffTsmLowWater           = 0x80044ULL; // static   [lowWater, 0x2000)
 constexpr size_t   kOffTsmPendingEnd         = 0xA80C8ULL;
 constexpr size_t   kOffTsmPendingCap         = 0xA80D0ULL;
 constexpr size_t   kOffTsmSettingsPtr        = 0xAC148ULL;
 constexpr size_t   kOffTsmSettingsEnable     = 0x5CULL;
+constexpr size_t   kOffTsmSettingsOnlyWanted = 0x61ULL;
+constexpr size_t   kOffTsmStreamBudgetBytes  = 0xAC15CULL;
 constexpr uint32_t kTsmSlotCap               = 0x2000u;    // 8,192 dual-ended pool slots
 
 using FnMutexOp = void(__fastcall*)(void*);
@@ -125,6 +143,7 @@ ru::NoDestruct<SafetyHookMid>    g_msmPendingPush2Hook{};
 ru::NoDestruct<SafetyHookMid>    g_tsmUploadsBudgetHook{};
 ru::NoDestruct<SafetyHookMid>    g_tsmUploadsPostCreateHook{};
 ru::NoDestruct<SafetyHookMid>    g_tsmUploadsPostUpdateHook{};
+ru::NoDestruct<SafetyHookMid>    g_tsmMipStepHook{};
 
 std::atomic<uint32_t> g_activePoolCalls{0u};
 std::atomic<bool>     g_tsmUploadsPacingArmed{false};
@@ -340,13 +359,17 @@ void OnMsmPendingPush2(SafetyHookContext& ctx) {
 
 void OnTsmUploadsBudgetMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
     if (ru::state::IsLoadingBurstWindowActive()) {
-        // Keep full burst throughput during loading screens, StreamingGate waits, and transitions.
+        // Use the engine's unlimited sentinels (0 bytes, 0 creates) during loading bursts so
+        // NOPping the sync byte-budget bypass never throttles loading screens or Leave Garage.
+        ctx.r13 = 0ULL;
+        (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(origRsp + 0x48ULL, 0u);
+        (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(origRsp + 0x30ULL, 0u);
         g_uploadDeadlineQpc.store(0, std::memory_order_relaxed);
         return;
     }
 
-    const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
     ctx.r13 = kDrivingMaxTextureBytes;
     (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(origRsp + 0x48ULL, kDrivingMaxTextureBytes);
     (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(origRsp + 0x30ULL, kDrivingMaxTextureCreates);
@@ -385,6 +408,117 @@ void OnTsmUploadsPostCreateMid(SafetyHookContext& ctx) noexcept {
 
 void OnTsmUploadsPostUpdateMid(SafetyHookContext& ctx) noexcept {
     CheckTsmUploadsTimeBudget(ctx);
+}
+
+bool SafeReadU16Local(uintptr_t addr, uint16_t& out) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(addr) || addr > (0x00007FFFFFFEFFFFULL - sizeof(uint16_t))) {
+        return false;
+    }
+    __try {
+        out = *reinterpret_cast<const uint16_t*>(addr);
+        return true;
+    } __except (1 /* EXCEPTION_EXECUTE_HANDLER */) {
+        return false;
+    }
+}
+
+void OnTsmMipStepMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    // Skip the over-budget drain path (r13b != 0).
+    if ((ctx.r13 & 0xFFULL) != 0ULL) {
+        return;
+    }
+
+    const uintptr_t tsm     = ctx.rsi;
+    const uintptr_t pairPtr = ctx.r14;
+    const uintptr_t texDesc = ctx.rax;
+    if (!ru::seh::IsPlausibleUserPtr(tsm) ||
+        !ru::seh::IsPlausibleUserPtr(pairPtr) ||
+        !ru::seh::IsPlausibleUserPtr(texDesc)) {
+        return;
+    }
+
+    uint16_t slotIdx = 0u;
+    if (!SafeReadU16Local(pairPtr + 0x04ULL, slotIdx) || slotIdx >= kTsmSlotCap) {
+        return;
+    }
+
+    uint32_t budget = 0u;
+    if (!ru::seh::SafeReadU32(tsm + kOffTsmStreamBudgetBytes, budget)) {
+        return;
+    }
+    const uint32_t used = static_cast<uint32_t>(ctx.r15);
+
+    const uintptr_t slotAddr = tsm + 0x40ULL + static_cast<size_t>(slotIdx) * kOffTsmSlotStride;
+    uint8_t totalMips  = 0u;
+    uint8_t curMips    = 0u;
+    uint8_t wantedMips = 0u;
+    if (!ru::seh::SafeReadU8(slotAddr + kOffTsmSlotTotalMips, totalMips) ||
+        !ru::seh::SafeReadU8(slotAddr + kOffTsmSlotLoadedMips, curMips) ||
+        !ru::seh::SafeReadU8(slotAddr + kOffTsmSlotWantedMips, wantedMips)) {
+        return;
+    }
+
+    uint8_t onlyWanted = 1u;
+    uintptr_t settings = 0ULL;
+    if (ru::seh::SafeReadPtr(tsm + kOffTsmSettingsPtr, settings) &&
+        ru::seh::IsPlausibleUserPtr(settings)) {
+        (void)ru::seh::SafeReadU8(settings + kOffTsmSettingsOnlyWanted, onlyWanted);
+    }
+
+    const uint64_t firstStepBytes = static_cast<uint32_t>(ctx.r12);
+    const bool isOpportunistic = (onlyWanted == 0u && curMips >= wantedMips);
+    if (isOpportunistic && (used >= budget || static_cast<uint64_t>(used) + firstStepBytes > budget)) {
+        // Opportunistic spare-pool prefill must never evict resident textures once budget is full.
+        ctx.rip = kAddrTsmMipStepSkip;
+        return;
+    }
+
+    if (used >= budget) {
+        return;
+    }
+
+    const uint8_t goal = (onlyWanted == 0u)
+        ? totalMips
+        : ((wantedMips < totalMips) ? wantedMips : totalMips);
+    if (totalMips == 0u || totalMips > 16u || goal <= curMips + 1u) {
+        return;
+    }
+
+    uint16_t sliceCount = 0u;
+    if (!SafeReadU16Local(texDesc + 0x16ULL, sliceCount) || sliceCount == 0u) {
+        return;
+    }
+
+    uint64_t accBytes = firstStepBytes;
+    if (static_cast<uint64_t>(used) + accBytes > budget) {
+        return;
+    }
+
+    uint8_t bestTarget = static_cast<uint8_t>(curMips + 1u);
+    for (uint32_t m = static_cast<uint32_t>(curMips) + 2u; m <= static_cast<uint32_t>(goal); ++m) {
+        const uint32_t mipIdx = static_cast<uint32_t>(totalMips) - m;
+        if (mipIdx >= 16u) {
+            break;
+        }
+        uint32_t mipSize = 0u;
+        if (!ru::seh::SafeReadU32(texDesc + 0x2CULL + static_cast<size_t>(mipIdx) * 4u, mipSize)) {
+            break;
+        }
+        const uint64_t addBytes = static_cast<uint64_t>(mipSize) * static_cast<uint64_t>(sliceCount);
+        if (static_cast<uint64_t>(used) + accBytes + addBytes > budget) {
+            break;
+        }
+        accBytes += addBytes;
+        bestTarget = static_cast<uint8_t>(m);
+    }
+
+    if (bestTarget > static_cast<uint8_t>(curMips + 1u) && accBytes <= 0xFFFFFFFFULL) {
+        const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
+        ctx.rdi = (ctx.rdi & ~0xFFULL) | static_cast<uint64_t>(bestTarget);
+        (void)ru::seh::WriteFieldSafeNoProtect<uint8_t>(origRsp + 0x31ULL, bestTarget);
+        ctx.r12 = accBytes;
+    }
 }
 
 } // namespace
@@ -477,11 +611,24 @@ void InstallStreamingPoolFix() {
         if (uploadOk) {
             uploadTx.Commit();
             g_tsmUploadsPacingArmed.store(true, std::memory_order_release);
-            log::Info("StreamingPoolFix: sync texture-upload byte budget restored + driving pacing armed (max=%u/f, 2 MiB/f, 1.5 ms).",
+            log::Info("StreamingPoolFix: sync texture-upload byte budget restored + pacing armed (load=unlimited, driving=%u/f, 16 MiB/f, 1.5 ms).",
                       kDrivingMaxTextureCreates);
         } else {
             uploadTx.Rollback();
             log::Warn("StreamingPoolFix: processPendingUploads pacing verification failed; rolled back.");
+        }
+    }
+
+    if (ru::hooks::VerifyFunctionPdata(kAddrTsmUpdateChunk6Begin, kAddrTsmUpdateChunk6End, "TSM::updateChunk6", true)) {
+        ru::hooks::HookTransaction mipTx;
+        mipTx.SetDrainCounter(&g_activePoolCalls, 200);
+        if (mipTx.AddMidVerified(g_tsmMipStepHook, kAddrTsmMipStepMid, kSigTsmMipStepMid, sizeof(kSigTsmMipStepMid), &OnTsmMipStepMid, "TSM::directMipJump")) {
+            mipTx.Commit();
+            log::Info("StreamingPoolFix: direct-to-wanted mip stepping armed at 0x%llX.",
+                      static_cast<unsigned long long>(kAddrTsmMipStepMid));
+        } else {
+            mipTx.Rollback();
+            log::Warn("StreamingPoolFix: direct-to-wanted mip hook verification failed; rolled back.");
         }
     }
 }
