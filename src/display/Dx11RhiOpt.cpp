@@ -181,9 +181,13 @@ ru::NoDestruct<SafetyHookMid>    g_dxAsyncWorkerNotifyHook{};
 ru::NoDestruct<SafetyHookMid>    g_dxAsyncFlushNotifyHook{};
 ru::NoDestruct<SafetyHookMid>    g_dxAsyncWaitSpinHook{};
 ru::NoDestruct<SafetyHookMid>    g_dxAsyncDtorDrainHook{};
+ru::NoDestruct<SafetyHookMid>    g_dxAsyncCtorPrioHook{};
+ru::NoDestruct<SafetyHookMid>    g_dxAsyncEnqueueHook{};
 
-SRWLOCK            g_dxAsyncDoneLock = SRWLOCK_INIT;
-CONDITION_VARIABLE g_dxAsyncDoneCv   = CONDITION_VARIABLE_INIT;
+SRWLOCK               g_dxAsyncDoneLock = SRWLOCK_INIT;
+CONDITION_VARIABLE    g_dxAsyncDoneCv   = CONDITION_VARIABLE_INIT;
+std::atomic<uint32_t> g_dxAsyncInFlightCount{0u};
+std::atomic<bool>     g_dxAsyncWorkerPrioBoosted{false};
 
 // 7. DxAsyncResourceManager wait ordering, sleep-spin, and destructor drain fixes:
 //   - waitForRequest polls m_completedCount (+0x54) against req->id (+0xF0) using Thread::sleep(1).
@@ -227,6 +231,25 @@ constexpr uint8_t   kSigDxAsyncDtorDrain[10]   = {
     0x48, 0x8D, 0x77, 0x78,       // lea rsi, [rdi+0x78]
     0x48, 0x8B, 0x1E,             // mov rbx, qword ptr [rsi]
     0x48, 0x3B, 0xDE,             // cmp rbx, rsi
+};
+
+constexpr uintptr_t kAddrDxAsyncCtorBegin        = 0x1405E1240ULL;
+constexpr uintptr_t kAddrDxAsyncCtorEnd          = 0x1405E132CULL;
+constexpr uintptr_t kAddrDxAsyncCtorPrio         = 0x1405E1318ULL;
+constexpr uint8_t   kSigDxAsyncCtorPrio[12]      = {
+    0x48, 0x8B, 0xCE,                   // mov rcx, rsi
+    0xE8, 0xC0, 0x2D, 0xB5, 0xFF,       // call 0x1401340E0 (fb::Thread::setPriority)
+    0x90,                               // nop
+    0x48, 0x8B, 0xC7,                   // mov rax, rdi
+};
+
+constexpr uintptr_t kAddrDxAsyncEnqueueBegin     = 0x1405E5100ULL;
+constexpr uintptr_t kAddrDxAsyncEnqueueEnd       = 0x1405E535AULL;
+constexpr uintptr_t kAddrDxAsyncEnqueuePostPush  = 0x1405E5322ULL;
+constexpr uint8_t   kSigDxAsyncEnqueuePostPush[10] = {
+    0x49, 0x8D, 0x4D, 0x10,             // lea rcx, [r13+0x10]
+    0xE8, 0x55, 0x16, 0xB8, 0xFF,       // call 0x140166980
+    0x90,                               // nop
 };
 
 constexpr uintptr_t kOffDxAsyncRequestDone     = 0xF4ULL;
@@ -398,14 +421,49 @@ void OnBuildDrawPassesWaitJobsMid(SafetyHookContext& ctx) noexcept {
     ctx.rip = kAddrBuildDrawPassesWaitJobsDone;
 }
 
-void OnDxAsyncRequestCompletedMid(SafetyHookContext&) noexcept {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
+void DecrementDxAsyncInFlight() noexcept {
+    uint32_t cur = g_dxAsyncInFlightCount.load(std::memory_order_relaxed);
+    while (cur > 0u) {
+        if (g_dxAsyncInFlightCount.compare_exchange_weak(
+                cur, cur - 1u, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            break;
+        }
+    }
+}
+
+void NotifyDxAsyncWaiters() noexcept {
     // Lock order is acyclic: producer holds m_queueMutex -> leaf g_dxAsyncDoneLock;
     // waiter holds g_dxAsyncDoneLock only before acquiring m_queueMutex.
     std::atomic_thread_fence(std::memory_order_release);
     AcquireSRWLockExclusive(&g_dxAsyncDoneLock);
     ReleaseSRWLockExclusive(&g_dxAsyncDoneLock);
     WakeAllConditionVariable(&g_dxAsyncDoneCv);
+}
+
+void OnDxAsyncCtorPrioMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
+    // Raise DxAsyncResourceManager worker from BelowNormal (0) to Normal (1).
+    ctx.rdx = 1ULL;
+}
+
+void OnDxAsyncEnqueueMid(SafetyHookContext&) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
+    g_dxAsyncInFlightCount.fetch_add(1u, std::memory_order_relaxed);
+}
+
+void OnDxAsyncWorkerCompletedMid(SafetyHookContext&) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
+    if (!g_dxAsyncWorkerPrioBoosted.exchange(true, std::memory_order_acq_rel)) {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+    }
+    DecrementDxAsyncInFlight();
+    NotifyDxAsyncWaiters();
+}
+
+void OnDxAsyncFlushCompletedMid(SafetyHookContext&) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
+    DecrementDxAsyncInFlight();
+    NotifyDxAsyncWaiters();
 }
 
 void OnDxAsyncWaitForRequestMid(SafetyHookContext& ctx) noexcept {
@@ -700,23 +758,49 @@ void InstallDx11RhiOpt() noexcept {
             kAddrDxAsyncDtorBegin,
             kAddrDxAsyncDtorEnd,
             "DxAsyncResourceManager::~DxAsyncResourceManager",
+            true) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrDxAsyncCtorPrio,
+            kAddrDxAsyncCtorBegin,
+            kAddrDxAsyncCtorEnd,
+            "DxAsyncResourceManager::ctor(Priority)",
+            true) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrDxAsyncEnqueuePostPush,
+            kAddrDxAsyncEnqueueBegin,
+            kAddrDxAsyncEnqueueEnd,
+            "DxAsyncResourceManager::enqueueCreate",
             true)) {
         ru::hooks::HookTransaction asyncTx;
         asyncTx.SetDrainCounter(&g_activeRhiOptCalls, 200);
         const bool ok =
             asyncTx.AddMidVerified(
+                g_dxAsyncCtorPrioHook,
+                kAddrDxAsyncCtorPrio,
+                kSigDxAsyncCtorPrio,
+                sizeof(kSigDxAsyncCtorPrio),
+                &OnDxAsyncCtorPrioMid,
+                "DxAsyncResourceManager::ctor(Priority)") &&
+            asyncTx.AddMidVerified(
+                g_dxAsyncEnqueueHook,
+                kAddrDxAsyncEnqueuePostPush,
+                kSigDxAsyncEnqueuePostPush,
+                sizeof(kSigDxAsyncEnqueuePostPush),
+                &OnDxAsyncEnqueueMid,
+                "DxAsyncResourceManager::enqueueCreate(InFlight)") &&
+            asyncTx.AddMidVerified(
                 g_dxAsyncWorkerNotifyHook,
                 kAddrDxAsyncWorkerNotify,
                 kSigDxAsyncWorkerNotify,
                 sizeof(kSigDxAsyncWorkerNotify),
-                &OnDxAsyncRequestCompletedMid,
+                &OnDxAsyncWorkerCompletedMid,
                 "DxAsyncResourceManager::workerThreadEntry(Notify)") &&
             asyncTx.AddMidVerified(
                 g_dxAsyncFlushNotifyHook,
                 kAddrDxAsyncFlushNotify,
                 kSigDxAsyncFlushNotify,
                 sizeof(kSigDxAsyncFlushNotify),
-                &OnDxAsyncRequestCompletedMid,
+                &OnDxAsyncFlushCompletedMid,
                 "DxAsyncResourceManager::flushOnePendingRequest(Notify)") &&
             asyncTx.AddMidVerified(
                 g_dxAsyncWaitSpinHook,
@@ -735,7 +819,7 @@ void InstallDx11RhiOpt() noexcept {
         if (ok) {
             asyncTx.Commit();
             anyInstalled = true;
-            ru::log::Info("Dx11RhiOpt: installed DxAsyncResourceManager wait, ordering, and teardown drain fixes.");
+            ru::log::Info("Dx11RhiOpt: installed DxAsyncResourceManager priority boost, in-flight tracking, wait, and drain fixes.");
         } else {
             asyncTx.Rollback();
             ru::log::Warn("Dx11RhiOpt: DxAsyncResourceManager verification failed; rolled back.");
@@ -747,66 +831,8 @@ void InstallDx11RhiOpt() noexcept {
     }
 }
 
-void OnDxAsyncRequestCompletedMid(SafetyHookContext&) noexcept {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
-    // Lock order is acyclic: producer holds m_queueMutex -> leaf g_dxAsyncDoneLock;
-    // waiter holds g_dxAsyncDoneLock only before acquiring m_queueMutex.
-    std::atomic_thread_fence(std::memory_order_release);
-    AcquireSRWLockExclusive(&g_dxAsyncDoneLock);
-    ReleaseSRWLockExclusive(&g_dxAsyncDoneLock);
-    WakeAllConditionVariable(&g_dxAsyncDoneCv);
-}
-
-void OnDxAsyncWaitForRequestMid(SafetyHookContext& ctx) noexcept {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
-    const uintptr_t reqAddr = static_cast<uintptr_t>(ctx.rdi);
-    if (!ru::seh::IsPlausibleUserPtr(reqAddr)) {
-        return;
-    }
-
-    uint8_t done = 0u;
-    if (!ru::seh::SafeReadU8(reqAddr + kOffDxAsyncRequestDone, done)) {
-        return;
-    }
-
-    if (done == 0u) {
-        for (uint32_t i = 0u; i < kDxAsyncWaitSpinIters && done == 0u; ++i) {
-            YieldProcessor();
-            if (!ru::seh::SafeReadU8(reqAddr + kOffDxAsyncRequestDone, done)) {
-                return;
-            }
-        }
-        if (done == 0u) {
-            bool readOk = true;
-            AcquireSRWLockExclusive(&g_dxAsyncDoneLock);
-            while ((readOk = ru::seh::SafeReadU8(reqAddr + kOffDxAsyncRequestDone, done)) &&
-                   done == 0u) {
-                (void)SleepConditionVariableSRW(
-                    &g_dxAsyncDoneCv, &g_dxAsyncDoneLock, kDxAsyncWaitCvTimeoutMs, 0u);
-            }
-            ReleaseSRWLockExclusive(&g_dxAsyncDoneLock);
-            if (!readOk) {
-                return;
-            }
-        }
-    }
-
-    if (done != 0u) {
-        std::atomic_thread_fence(std::memory_order_acquire);
-        ctx.rip = kAddrDxAsyncWaitDone;
-    }
-}
-
-void OnDxAsyncDtorDrainMid(SafetyHookContext& ctx) noexcept {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
-    if ((ctx.rax & 0xFFULL) == 0ULL || !ru::seh::IsPlausibleUserPtr(static_cast<uintptr_t>(ctx.rdi))) {
-        return;
-    }
-    using FnFlushOne = bool(__fastcall*)(void*);
-    auto* const fnFlushOne = reinterpret_cast<FnFlushOne>(kAddrDxAsyncFlushOne);
-    auto* const self       = reinterpret_cast<void*>(ctx.rdi);
-    for (uint32_t i = 0u; i < kDxAsyncDtorMaxDrain && fnFlushOne(self); ++i) {
-    }
+uint32_t GetDxAsyncInFlightCount() noexcept {
+    return g_dxAsyncInFlightCount.load(std::memory_order_relaxed);
 }
 
 } // namespace ru::display

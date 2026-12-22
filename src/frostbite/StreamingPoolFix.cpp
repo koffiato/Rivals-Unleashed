@@ -7,14 +7,18 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "display/Dx11RhiOpt.h"
 
 #include <windows.h>
+#include <dxgi.h>
 
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
 #pragma warning(pop)
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <type_traits>
 
@@ -69,19 +73,45 @@ constexpr uintptr_t kAddrMsmPendingPush2Skip = 0x1405D6C84ULL;
 //   (always true for sync creates), disabling MaxFrameTextureCreateSize (+0x4C) completely:
 //     - Site 1 (op==0 create): 0x1405F7E8C (`cmp qword ptr [rdi+0x270], 0; je +0x0C`, 10B)
 //     - Site 2 (op==1 update): 0x1405F7EEB (`cmp qword ptr [rdi+0x270], 0; je -0x53`, 10B)
-// - Budget entry mid-hook:  0x1405F7DB1 (`xor r15d, r15d; xor r12d, r12d`, 6B; r13d = maxBytes, [rsp+0x30] = maxCount)
-// - Post-upload QPC checks: 0x1405F7EC6 (op==0) & 0x1405F7F25 (op==1) (`mov rbx, [rsp+0x78]`, 5B each; clears r14b on deadline)
+// - Budget entry mid-hook:  0x1405F7DBA (`mov [rbp-0x78], r12; lea rax, [rbp-0x68]; mov [rbp-0x70], rax`, 12B;
+//   runs right after `mov r14b, 1`, so clearing r14b skips new uploads without dropping queued items)
+// - Post-upload checks:     0x1405F7EC6 (op==0) & 0x1405F7F25 (op==1) (`mov rbx, [rsp+0x78]`, 5B each; clears r14b)
 constexpr uintptr_t kAddrTsmUploadsBegin         = 0x1405F7D40ULL;
 constexpr uintptr_t kAddrTsmUploadsEnd           = 0x1405F8124ULL;
-constexpr uintptr_t kAddrTsmUploadsBudgetMid     = 0x1405F7DB1ULL;
+constexpr uintptr_t kAddrTsmUploadsBudgetMid     = 0x1405F7DBAULL;
+constexpr uintptr_t kAddrTsmUploadsGateMid       = 0x1405F7E1CULL;
+constexpr uintptr_t kAddrTsmUploadsEvictBypassDest = 0x1405F7E25ULL;
 constexpr uintptr_t kAddrTsmUploadsBypass1Site   = 0x1405F7E8CULL;
 constexpr uintptr_t kAddrTsmUploadsPostCreateMid = 0x1405F7EC6ULL;
 constexpr uintptr_t kAddrTsmUploadsBypass2Site   = 0x1405F7EEBULL;
 constexpr uintptr_t kAddrTsmUploadsPostUpdateMid = 0x1405F7F25ULL;
 
+constexpr uintptr_t kAddrTsmResizePoolBegin      = 0x1405B05C0ULL;
+constexpr uintptr_t kAddrTsmResizePoolEnd        = 0x1405B06BBULL;
+constexpr uintptr_t kGlobalDx11RenderDevicePtr   = 0x141D37498ULL;
+constexpr size_t    kOffDx11DeviceAdapter        = 0x158ULL;
+constexpr size_t    kOffTsmSettingsPoolSizeKiB   = 0x2CULL;
+constexpr size_t    kOffTsmSettingsHeadroomKiB   = 0x30ULL;
+
+constexpr uintptr_t kAddrMsmPollEntryChunkBegin  = 0x1405DB3DBULL;
+constexpr uintptr_t kAddrMsmPollEntryChunkEnd    = 0x1405DB534ULL;
+constexpr uintptr_t kAddrMsmPollEntryMid         = 0x1405DB3EFULL;
+constexpr uintptr_t kAddrMsmPollCommitChunkBegin = 0x1405DB57DULL;
+constexpr uintptr_t kAddrMsmPollCommitChunkEnd   = 0x1405DB689ULL;
+constexpr uintptr_t kAddrMsmPollCommitMid        = 0x1405DB57DULL;
+constexpr uintptr_t kAddrMsmPollDeferTarget      = 0x1405DB4ACULL;
+constexpr size_t    kOffMsmSlotLodByteSizeBase   = 0xC8ULL;
+
 constexpr uintptr_t kSafetyHookMidRspShift       = sizeof(uintptr_t);
-constexpr uint32_t  kDrivingMaxTextureCreates    = 16u;
-constexpr uint32_t  kDrivingMaxTextureBytes      = 16384u * 1024u; // 16 MiB/frame driving budget (QPC deadline guards spikes)
+constexpr double    kDrivingDmaBytesPerSec       = 192.0 * 1024.0 * 1024.0;
+constexpr int64_t   kDrivingDmaBurstBytes        = 4LL * 1024LL * 1024LL;
+constexpr int64_t   kDrivingDmaDebtFloorBytes    = -4LL * 1024LL * 1024LL;
+constexpr int64_t   kDrivingDmaMinFrameBytes     = 256LL * 1024LL;
+constexpr uint32_t  kDrivingMaxAsyncInFlight     = 6u;
+constexpr uint32_t  kDrivingMaxCreatesPerFrame   = 6u;
+constexpr uint32_t  kDrivingMsmMaxBytesPerFrame  = 2u * 1024u * 1024u;
+constexpr size_t    kOffTexUploadReqBytes        = 0x248ULL;
+constexpr size_t    kOffTexUploadReqOp           = 0x278ULL;
 
 // Verified NFS14.exe v1.4.0.0 x64 TextureStreamingManager::update chunk 6 (.pdata 0x1405AFF54..0x1405B0218):
 // Stock advances textures by only m_currentLoadedMipCount + 1 per request, turning a 4-mip jump
@@ -141,14 +171,30 @@ ru::NoDestruct<SafetyHookMid>    g_msmSlotPushHook{};
 ru::NoDestruct<SafetyHookMid>    g_msmPendingPush1Hook{};
 ru::NoDestruct<SafetyHookMid>    g_msmPendingPush2Hook{};
 ru::NoDestruct<SafetyHookMid>    g_tsmUploadsBudgetHook{};
+ru::NoDestruct<SafetyHookMid>    g_tsmUploadsGateHook{};
 ru::NoDestruct<SafetyHookMid>    g_tsmUploadsPostCreateHook{};
 ru::NoDestruct<SafetyHookMid>    g_tsmUploadsPostUpdateHook{};
 ru::NoDestruct<SafetyHookMid>    g_tsmMipStepHook{};
+ru::NoDestruct<SafetyHookInline> g_tsmResizePoolHook{};
+ru::NoDestruct<SafetyHookMid>    g_msmPollEntryHook{};
+ru::NoDestruct<SafetyHookMid>    g_msmPollCommitHook{};
 
 std::atomic<uint32_t> g_activePoolCalls{0u};
 std::atomic<bool>     g_tsmUploadsPacingArmed{false};
+std::atomic<bool>     g_uploadItemIsCancelledUpdate{false};
+std::atomic<bool>     g_uploadRestoreZeroR14b{false};
+std::atomic<int64_t>  g_qpcFreq{0};
 std::atomic<int64_t>  g_uploadBudgetTicks{0};
 std::atomic<int64_t>  g_uploadDeadlineQpc{0};
+std::atomic<int64_t>  g_uploadLastTickQpc{0};
+std::atomic<int64_t>  g_dmaTokenBytes{kDrivingDmaBurstBytes};
+std::atomic<int64_t>  g_msmBudgetTicks{0};
+std::atomic<int64_t>  g_msmPollDeadlineQpc{0};
+std::atomic<uint32_t> g_msmPollCommittedCount{0u};
+std::atomic<uint32_t> g_msmPollCommittedBytes{0u};
+std::atomic<bool>     g_msmPollBudgetExceeded{false};
+std::atomic<uint32_t> g_lastLoggedPoolMiB{0u};
+std::atomic<uint32_t> g_lastLoggedHeadroomMiB{0u};
 std::atomic<uint32_t> g_tsmCollisionSkipCount{0u};
 std::atomic<uint32_t> g_tsmPendingSkipCount{0u};
 std::atomic<uint32_t> g_tsmInvalidHandleCount{0u};
@@ -357,57 +403,308 @@ void OnMsmPendingPush2(SafetyHookContext& ctx) {
     GuardMsmPendingStreamInPush(ctx, kAddrMsmPendingPush2Skip, "sub_1405D6B60");
 }
 
+int64_t NowQpc() noexcept {
+    LARGE_INTEGER now{};
+    return QueryPerformanceCounter(&now) ? now.QuadPart : 0;
+}
+
+uint64_t QueryDedicatedVramBytesSeh() noexcept {
+    __try {
+        const uintptr_t devAddr = *reinterpret_cast<const uintptr_t*>(kGlobalDx11RenderDevicePtr);
+        if (!ru::seh::IsPlausibleUserPtr(devAddr)) {
+            return 0ULL;
+        }
+        auto* adapter = *reinterpret_cast<IDXGIAdapter* const*>(devAddr + kOffDx11DeviceAdapter);
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(adapter))) {
+            return 0ULL;
+        }
+        DXGI_ADAPTER_DESC desc{};
+        if (FAILED(adapter->GetDesc(&desc))) {
+            return 0ULL;
+        }
+        return static_cast<uint64_t>(desc.DedicatedVideoMemory);
+    } __except (1 /* EXCEPTION_EXECUTE_HANDLER */) {
+        return 0ULL;
+    }
+}
+
+bool __fastcall hkTsmResizeBackendPool(
+    void* self,
+    void* backendDesc,
+    int32_t poolIndex,
+    uint32_t poolSizeBytes,
+    uint32_t headroomKiB) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    if (poolIndex == 0 && self != nullptr) {
+        constexpr uint64_t kOneGiB = 1024ULL * 1024ULL * 1024ULL;
+        const uint64_t vramBytes = QueryDedicatedVramBytesSeh();
+        const uintptr_t tsmAddr  = reinterpret_cast<uintptr_t>(self);
+
+        uintptr_t settings = 0ULL;
+        const bool hasSettings =
+            ru::seh::SafeReadPtr(tsmAddr + kOffTsmSettingsPtr, settings) &&
+            ru::seh::IsPlausibleUserPtr(settings);
+
+        uint32_t newPoolBytes   = poolSizeBytes;
+        uint32_t newHeadroomKiB = headroomKiB;
+
+        // Keep (PoolSize + PoolHeadroomSize) strictly below 2 GiB for signed 32-bit math in TSM::update.
+        if (vramBytes >= 6ULL * kOneGiB) {
+            constexpr uint32_t kPoolKiB     = 1536u * 1024u;
+            constexpr uint32_t kHeadroomKiB = 128u * 1024u;
+            newPoolBytes   = kPoolKiB * 1024u;
+            newHeadroomKiB = kHeadroomKiB;
+            if (hasSettings) {
+                (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(settings + kOffTsmSettingsPoolSizeKiB, kPoolKiB);
+                (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(settings + kOffTsmSettingsHeadroomKiB, kHeadroomKiB);
+            }
+        } else if (vramBytes >= 4ULL * kOneGiB) {
+            constexpr uint32_t kPoolKiB     = 1024u * 1024u;
+            constexpr uint32_t kHeadroomKiB = 64u * 1024u;
+            newPoolBytes   = kPoolKiB * 1024u;
+            newHeadroomKiB = kHeadroomKiB;
+            if (hasSettings) {
+                (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(settings + kOffTsmSettingsPoolSizeKiB, kPoolKiB);
+                (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(settings + kOffTsmSettingsHeadroomKiB, kHeadroomKiB);
+            }
+        } else {
+            uint32_t curPoolKiB = 0u;
+            if (hasSettings &&
+                ru::seh::SafeReadU32(settings + kOffTsmSettingsPoolSizeKiB, curPoolKiB) &&
+                curPoolKiB <= 1900u * 1024u &&
+                newHeadroomKiB < 32u * 1024u) {
+                newHeadroomKiB = 32u * 1024u;
+                (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(settings + kOffTsmSettingsHeadroomKiB, newHeadroomKiB);
+            }
+        }
+
+        uint32_t logPoolKiB = newPoolBytes >> 10u;
+        if (logPoolKiB == 0u && hasSettings) {
+            (void)ru::seh::SafeReadU32(settings + kOffTsmSettingsPoolSizeKiB, logPoolKiB);
+        }
+        const uint32_t logPoolMiB     = logPoolKiB >> 10u;
+        const uint32_t logHeadroomMiB = newHeadroomKiB >> 10u;
+        if (g_lastLoggedPoolMiB.exchange(logPoolMiB, std::memory_order_relaxed) != logPoolMiB ||
+            g_lastLoggedHeadroomMiB.exchange(logHeadroomMiB, std::memory_order_relaxed) != logHeadroomMiB) {
+            log::Info("StreamingPoolFix: resized texture pool 0 (vram=%llu MiB, pool=%u MiB, headroom=%u MiB).",
+                      static_cast<unsigned long long>(vramBytes >> 20u),
+                      logPoolMiB,
+                      logHeadroomMiB);
+        }
+
+        return g_tsmResizePoolHook->call<bool>(self, backendDesc, poolIndex, newPoolBytes, newHeadroomKiB);
+    }
+
+    return g_tsmResizePoolHook->call<bool>(self, backendDesc, poolIndex, poolSizeBytes, headroomKiB);
+}
+
+bool ShouldPaceDrivingStreaming() noexcept {
+    return !ru::state::IsLoadingBurstWindowActive() && ru::state::IsGameplaySimActive();
+}
+
+bool IsCancelledOrFailedUploadRequestSeh(uintptr_t reqAddr) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(reqAddr)) {
+        return false;
+    }
+    __try {
+        const uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(reqAddr);
+        if (!ru::seh::IsPlausibleUserPtr(vtbl)) {
+            return false;
+        }
+        const uintptr_t fnAddr = *reinterpret_cast<const uintptr_t*>(vtbl + 0x10ULL);
+        if (!ru::seh::IsPlausibleUserPtr(fnAddr)) {
+            return false;
+        }
+        using FnIsCancelledOrFailed = uint8_t(__fastcall*)(void*);
+        return reinterpret_cast<FnIsCancelledOrFailed>(fnAddr)(reinterpret_cast<void*>(reqAddr)) != 0u;
+    } __except (1 /* EXCEPTION_EXECUTE_HANDLER */) {
+        return false;
+    }
+}
+
 void OnTsmUploadsBudgetMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    g_uploadItemIsCancelledUpdate.store(false, std::memory_order_relaxed);
+    g_uploadRestoreZeroR14b.store(false, std::memory_order_relaxed);
+
     const uintptr_t origRsp = ctx.rsp + kSafetyHookMidRspShift;
-    if (ru::state::IsLoadingBurstWindowActive()) {
-        // Use the engine's unlimited sentinels (0 bytes, 0 creates) during loading bursts so
-        // NOPping the sync byte-budget bypass never throttles loading screens or Leave Garage.
+    const int64_t now = NowQpc();
+    if (!ShouldPaceDrivingStreaming()) {
+        // Use the engine's unlimited sentinels (0 bytes, 0 creates) outside active driving so
+        // loading screens, Garage, and Menus remain completely unthrottled.
         ctx.r13 = 0ULL;
         (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(origRsp + 0x48ULL, 0u);
         (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(origRsp + 0x30ULL, 0u);
+        g_dmaTokenBytes.store(kDrivingDmaBurstBytes, std::memory_order_relaxed);
+        g_uploadLastTickQpc.store(now, std::memory_order_relaxed);
         g_uploadDeadlineQpc.store(0, std::memory_order_relaxed);
         return;
     }
 
-    ctx.r13 = kDrivingMaxTextureBytes;
-    (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(origRsp + 0x48ULL, kDrivingMaxTextureBytes);
-    (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(origRsp + 0x30ULL, kDrivingMaxTextureCreates);
+    int64_t tokens = g_dmaTokenBytes.load(std::memory_order_relaxed);
+    const int64_t freq = g_qpcFreq.load(std::memory_order_relaxed);
+    const int64_t prev = g_uploadLastTickQpc.exchange(now, std::memory_order_relaxed);
+    if (prev > 0 && now > prev && freq > 0) {
+        const double dt = (std::clamp)(
+            static_cast<double>(now - prev) / static_cast<double>(freq),
+            0.0,
+            0.1);
+        const int64_t refill = static_cast<int64_t>(std::llround(dt * kDrivingDmaBytesPerSec));
+        tokens = (std::min)(kDrivingDmaBurstBytes, tokens + refill);
+        g_dmaTokenBytes.store(tokens, std::memory_order_relaxed);
+    }
+
+    const uint32_t inFlight = ru::display::GetDxAsyncInFlightCount();
+    if (inFlight >= kDrivingMaxAsyncInFlight || tokens <= 0) {
+        // Clearing r14b re-queues all pending requests for next frame without dropping any textures.
+        ctx.r14 &= ~0xFFULL;
+        g_uploadDeadlineQpc.store(0, std::memory_order_relaxed);
+        return;
+    }
+
+    const uint32_t frameByteCap = static_cast<uint32_t>(
+        (std::clamp)(tokens, kDrivingDmaMinFrameBytes, kDrivingDmaBurstBytes));
+    const uint32_t slotsLeft = kDrivingMaxAsyncInFlight - inFlight;
+    const uint32_t frameCreateCap = (slotsLeft < kDrivingMaxCreatesPerFrame)
+        ? slotsLeft
+        : kDrivingMaxCreatesPerFrame;
+
+    ctx.r13 = frameByteCap;
+    (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(origRsp + 0x48ULL, frameByteCap);
+    (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(origRsp + 0x30ULL, frameCreateCap);
 
     const int64_t budgetTicks = g_uploadBudgetTicks.load(std::memory_order_relaxed);
-    if (budgetTicks > 0) {
-        LARGE_INTEGER now{};
-        if (QueryPerformanceCounter(&now)) {
-            g_uploadDeadlineQpc.store(now.QuadPart + budgetTicks, std::memory_order_relaxed);
-            return;
-        }
-    }
-    g_uploadDeadlineQpc.store(0, std::memory_order_relaxed);
+    g_uploadDeadlineQpc.store((budgetTicks > 0 && now > 0) ? (now + budgetTicks) : 0, std::memory_order_relaxed);
 }
 
-void CheckTsmUploadsTimeBudget(SafetyHookContext& ctx) noexcept {
+void OnTsmUploadsGateMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    g_uploadItemIsCancelledUpdate.store(false, std::memory_order_relaxed);
+    g_uploadRestoreZeroR14b.store(false, std::memory_order_relaxed);
+
+    if (!ShouldPaceDrivingStreaming() || !ru::seh::IsPlausibleUserPtr(ctx.rdi)) {
+        return;
+    }
+
+    uint32_t op = 0u;
+    if (!ru::seh::SafeReadU32(ctx.rdi + kOffTexUploadReqOp, op) || op != 1u) {
+        return;
+    }
+
+    if (!IsCancelledOrFailedUploadRequestSeh(ctx.rdi)) {
+        return;
+    }
+
+    g_uploadItemIsCancelledUpdate.store(true, std::memory_order_relaxed);
+    if ((ctx.r14 & 0xFFULL) == 0ULL) {
+        // Let cancelled/eviction op==1 requests release staging buffers immediately
+        // without re-enabling r14b for subsequent texture creates.
+        g_uploadRestoreZeroR14b.store(true, std::memory_order_relaxed);
+        ctx.rip = kAddrTsmUploadsEvictBypassDest;
+    }
+}
+
+void CheckTsmUploadsTimeBudget(SafetyHookContext& ctx, bool debitTokens) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    if (!ShouldPaceDrivingStreaming()) {
+        return;
+    }
+
+    int64_t newTokens = g_dmaTokenBytes.load(std::memory_order_relaxed);
+    if (debitTokens) {
+        uint32_t reqBytes = 0u;
+        if (ru::seh::IsPlausibleUserPtr(ctx.rdi) &&
+            ru::seh::SafeReadU32(ctx.rdi + kOffTexUploadReqBytes, reqBytes) &&
+            reqBytes > 0u) {
+            newTokens = (std::max)(kDrivingDmaDebtFloorBytes, newTokens - static_cast<int64_t>(reqBytes));
+            g_dmaTokenBytes.store(newTokens, std::memory_order_relaxed);
+        }
+    }
+
     if ((ctx.r14 & 0xFFULL) == 0ULL) {
         return;
     }
-    const int64_t deadline = g_uploadDeadlineQpc.load(std::memory_order_relaxed);
-    if (deadline <= 0) {
-        return;
-    }
-    LARGE_INTEGER now{};
-    if (QueryPerformanceCounter(&now) && now.QuadPart >= deadline) {
-        // Clearing r14b lets processPendingUploads keep scanning and re-queueing remaining items
-        // into the next-frame vector without dropping any pending textures.
+    const uint32_t inFlight = ru::display::GetDxAsyncInFlightCount();
+    const int64_t deadline  = g_uploadDeadlineQpc.load(std::memory_order_relaxed);
+    if (inFlight >= kDrivingMaxAsyncInFlight ||
+        newTokens <= 0 ||
+        (deadline > 0 && NowQpc() >= deadline)) {
+        // Clearing r14b keeps scanning and re-queueing remaining items without dropping textures.
         ctx.r14 &= ~0xFFULL;
     }
 }
 
+void OnMsmPollEntryMid(SafetyHookContext&) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    g_msmPollCommittedCount.store(0u, std::memory_order_relaxed);
+    g_msmPollCommittedBytes.store(0u, std::memory_order_relaxed);
+    g_msmPollBudgetExceeded.store(false, std::memory_order_relaxed);
+    if (ShouldPaceDrivingStreaming()) {
+        const int64_t budgetTicks = g_msmBudgetTicks.load(std::memory_order_relaxed);
+        const int64_t now = NowQpc();
+        g_msmPollDeadlineQpc.store((budgetTicks > 0 && now > 0) ? (now + budgetTicks) : 0, std::memory_order_relaxed);
+    } else {
+        g_msmPollDeadlineQpc.store(0, std::memory_order_relaxed);
+    }
+}
+
+void OnMsmPollCommitGateMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    // Skip pacing outside active driving or when cancelling (r14b != 0).
+    if (!ShouldPaceDrivingStreaming() || (ctx.r14 & 0xFFULL) != 0ULL) {
+        return;
+    }
+
+    if (g_msmPollBudgetExceeded.load(std::memory_order_relaxed)) {
+        ctx.rip = kAddrMsmPollDeferTarget;
+        return;
+    }
+
+    const uint32_t committedCount = g_msmPollCommittedCount.load(std::memory_order_relaxed);
+    if (committedCount >= 1u) {
+        const uint32_t committedBytes = g_msmPollCommittedBytes.load(std::memory_order_relaxed);
+        const int64_t deadline = g_msmPollDeadlineQpc.load(std::memory_order_relaxed);
+        if ((deadline > 0 && NowQpc() >= deadline) || committedBytes >= kDrivingMsmMaxBytesPerFrame) {
+            g_msmPollBudgetExceeded.store(true, std::memory_order_relaxed);
+            ctx.rip = kAddrMsmPollDeferTarget;
+            return;
+        }
+    }
+
+    g_msmPollCommittedCount.store(committedCount + 1u, std::memory_order_relaxed);
+    const uint32_t lodIdx = static_cast<uint32_t>(ctx.rbp & 0xFFFFFFFFULL);
+    if (lodIdx < 6u && ru::seh::IsPlausibleUserPtr(ctx.rdi)) {
+        uint32_t sizeA = 0u;
+        uint32_t sizeB = 0u;
+        uint32_t lodBytes = 0u;
+        if (ru::seh::SafeReadU32(ctx.rdi + kOffMsmSlotLodByteSizeBase + static_cast<size_t>(lodIdx) * 8ULL, sizeA)) {
+            lodBytes += sizeA;
+        }
+        if (ru::seh::SafeReadU32(ctx.rdi + kOffMsmSlotLodByteSizeBase + 4ULL + static_cast<size_t>(lodIdx) * 8ULL, sizeB)) {
+            lodBytes += sizeB;
+        }
+        if (lodBytes > 0u) {
+            g_msmPollCommittedBytes.fetch_add(lodBytes, std::memory_order_relaxed);
+        }
+    }
+}
+
 void OnTsmUploadsPostCreateMid(SafetyHookContext& ctx) noexcept {
-    CheckTsmUploadsTimeBudget(ctx);
+    const bool wasCancelledUpdate = g_uploadItemIsCancelledUpdate.exchange(false, std::memory_order_relaxed);
+    const bool restoreZero        = g_uploadRestoreZeroR14b.exchange(false, std::memory_order_relaxed);
+    if (restoreZero) {
+        ctx.r14 &= ~0xFFULL;
+    }
+    CheckTsmUploadsTimeBudget(ctx, !wasCancelledUpdate);
 }
 
 void OnTsmUploadsPostUpdateMid(SafetyHookContext& ctx) noexcept {
-    CheckTsmUploadsTimeBudget(ctx);
+    const bool wasCancelledUpdate = g_uploadItemIsCancelledUpdate.exchange(false, std::memory_order_relaxed);
+    const bool restoreZero        = g_uploadRestoreZeroR14b.exchange(false, std::memory_order_relaxed);
+    if (restoreZero) {
+        ctx.r14 &= ~0xFFULL;
+    }
+    CheckTsmUploadsTimeBudget(ctx, !wasCancelledUpdate);
 }
 
 bool SafeReadU16Local(uintptr_t addr, uint16_t& out) noexcept {
@@ -468,13 +765,17 @@ void OnTsmMipStepMid(SafetyHookContext& ctx) noexcept {
 
     const uint64_t firstStepBytes = static_cast<uint32_t>(ctx.r12);
     const bool isOpportunistic = (onlyWanted == 0u && curMips >= wantedMips);
-    if (isOpportunistic && (used >= budget || static_cast<uint64_t>(used) + firstStepBytes > budget)) {
-        // Opportunistic spare-pool prefill must never evict resident textures once budget is full.
+    // Reserve 25% of pool budget for wanted approach textures while letting opportunistic fills keep foliage sharp.
+    const uint64_t softCap = (static_cast<uint64_t>(budget) * 3ULL) / 4ULL;
+    const uint64_t effectiveLimit = isOpportunistic ? softCap : static_cast<uint64_t>(budget);
+    if (isOpportunistic &&
+        (static_cast<uint64_t>(used) >= effectiveLimit ||
+         static_cast<uint64_t>(used) + firstStepBytes > effectiveLimit)) {
         ctx.rip = kAddrTsmMipStepSkip;
         return;
     }
 
-    if (used >= budget) {
+    if (static_cast<uint64_t>(used) >= effectiveLimit) {
         return;
     }
 
@@ -491,7 +792,7 @@ void OnTsmMipStepMid(SafetyHookContext& ctx) noexcept {
     }
 
     uint64_t accBytes = firstStepBytes;
-    if (static_cast<uint64_t>(used) + accBytes > budget) {
+    if (static_cast<uint64_t>(used) + accBytes > effectiveLimit) {
         return;
     }
 
@@ -505,8 +806,11 @@ void OnTsmMipStepMid(SafetyHookContext& ctx) noexcept {
         if (!ru::seh::SafeReadU32(texDesc + 0x2CULL + static_cast<size_t>(mipIdx) * 4u, mipSize)) {
             break;
         }
+        const uint64_t stepLimit = (onlyWanted == 0u && m > static_cast<uint32_t>(wantedMips))
+            ? softCap
+            : static_cast<uint64_t>(budget);
         const uint64_t addBytes = static_cast<uint64_t>(mipSize) * static_cast<uint64_t>(sliceCount);
-        if (static_cast<uint64_t>(used) + accBytes + addBytes > budget) {
+        if (static_cast<uint64_t>(used) + accBytes + addBytes > stepLimit) {
             break;
         }
         accBytes += addBytes;
@@ -581,11 +885,50 @@ void InstallStreamingPoolFix() {
         log::Warn("StreamingPoolFix: verification or hook install failed; rolled back.");
     }
 
-    // Pace synchronous render-thread texture creates during driving while keeping full burst
-    // throughput during loading screens, and fix the sync byte-budget bypass at 0x1405F7E8C/EEB.
-    static constexpr uint8_t kSigTsmUploadsBudget[6] = {
-        0x45, 0x33, 0xFF, // xor r15d, r15d
-        0x45, 0x33, 0xE4, // xor r12d, r12d
+    LARGE_INTEGER freq{};
+    if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
+        g_qpcFreq.store(freq.QuadPart, std::memory_order_release);
+        // 1.0 ms render-thread fallback deadline during live driving.
+        g_uploadBudgetTicks.store(freq.QuadPart / 1000LL, std::memory_order_release);
+        // 0.75 ms per-frame mesh LOD commit budget during live driving (>= 1 LOD guaranteed).
+        g_msmBudgetTicks.store((freq.QuadPart * 3LL) / 4000LL, std::memory_order_release);
+    }
+
+    // VRAM-aware Pool 0 sizing (only affects streamed pool 0, stays < 2 GiB combined).
+    static constexpr uint8_t kSigTsmResizePool[16] = {
+        0x48, 0x89, 0x54, 0x24, 0x10, 0x55, 0x56, 0x57,
+        0x41, 0x56, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x30,
+    };
+    if (ru::hooks::VerifyFunctionPdata(kAddrTsmResizePoolBegin, kAddrTsmResizePoolEnd, "TSM::resizeBackendPool", true)) {
+        ru::hooks::HookTransaction resizeTx;
+        resizeTx.SetDrainCounter(&g_activePoolCalls, 200);
+        if (resizeTx.AddInlineVerified(
+                g_tsmResizePoolHook,
+                kAddrTsmResizePoolBegin,
+                kAddrTsmResizePoolEnd,
+                kSigTsmResizePool,
+                sizeof(kSigTsmResizePool),
+                reinterpret_cast<void*>(&hkTsmResizeBackendPool),
+                "TSM::resizeBackendPool",
+                true)) {
+            resizeTx.Commit();
+            log::Info("StreamingPoolFix: VRAM-aware texture pool 0 sizing armed.");
+        } else {
+            resizeTx.Rollback();
+            log::Warn("StreamingPoolFix: resizeBackendPool verification failed; rolled back.");
+        }
+    }
+
+    // Pace texture uploads during driving via FPS-independent DMA token bucket + async backlog cap,
+    // while keeping full burst throughput during loading screens.
+    static constexpr uint8_t kSigTsmUploadsBudget[12] = {
+        0x4C, 0x89, 0x65, 0x88,       // mov qword ptr [rbp-0x78], r12
+        0x48, 0x8D, 0x45, 0x98,       // lea rax, [rbp-0x68]
+        0x48, 0x89, 0x45, 0x90,       // mov qword ptr [rbp-0x70], rax
+    };
+    static constexpr uint8_t kSigTsmUploadsGate[9] = {
+        0x45, 0x84, 0xF6,                   // test r14b, r14b
+        0x0F, 0x84, 0x6E, 0x01, 0x00, 0x00, // je 0x1405F7F93
     };
     static constexpr uint8_t kSigTsmUploadsPost[10] = {
         0x48, 0x8B, 0x5C, 0x24, 0x78, // mov rbx, [rsp+0x78]
@@ -593,26 +936,21 @@ void InstallStreamingPoolFix() {
     };
 
     if (ru::hooks::VerifyFunctionPdata(kAddrTsmUploadsBegin, kAddrTsmUploadsEnd, "TSM::processPendingUploads", true)) {
-        LARGE_INTEGER freq{};
-        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
-            // 1.5 ms per-frame render-thread upload cap during live driving (>= 1 upload always runs).
-            g_uploadBudgetTicks.store((freq.QuadPart * 3LL) / 2000LL, std::memory_order_release);
-        }
-
         ru::hooks::HookTransaction uploadTx;
         uploadTx.SetDrainCounter(&g_activePoolCalls, 200);
         const bool uploadOk =
             uploadTx.AddBytePatchVerified(kAddrTsmUploadsBypass1Site, kExpectedUploadsBypass1, kNop10, sizeof(kNop10), "TSM::syncSizeBypassCreate") &&
             uploadTx.AddBytePatchVerified(kAddrTsmUploadsBypass2Site, kExpectedUploadsBypass2, kNop10, sizeof(kNop10), "TSM::syncSizeBypassUpdate") &&
             uploadTx.AddMidVerified(g_tsmUploadsBudgetHook, kAddrTsmUploadsBudgetMid, kSigTsmUploadsBudget, sizeof(kSigTsmUploadsBudget), &OnTsmUploadsBudgetMid, "TSM::uploadBudgetEntry") &&
+            uploadTx.AddMidVerified(g_tsmUploadsGateHook, kAddrTsmUploadsGateMid, kSigTsmUploadsGate, sizeof(kSigTsmUploadsGate), &OnTsmUploadsGateMid, "TSM::uploadEvictGate") &&
             uploadTx.AddMidVerified(g_tsmUploadsPostCreateHook, kAddrTsmUploadsPostCreateMid, kSigTsmUploadsPost, sizeof(kSigTsmUploadsPost), &OnTsmUploadsPostCreateMid, "TSM::uploadBudgetPostCreate") &&
             uploadTx.AddMidVerified(g_tsmUploadsPostUpdateHook, kAddrTsmUploadsPostUpdateMid, kSigTsmUploadsPost, sizeof(kSigTsmUploadsPost), &OnTsmUploadsPostUpdateMid, "TSM::uploadBudgetPostUpdate");
 
         if (uploadOk) {
             uploadTx.Commit();
             g_tsmUploadsPacingArmed.store(true, std::memory_order_release);
-            log::Info("StreamingPoolFix: sync texture-upload byte budget restored + pacing armed (load=unlimited, driving=%u/f, 16 MiB/f, 1.5 ms).",
-                      kDrivingMaxTextureCreates);
+            log::Info("StreamingPoolFix: DMA token-bucket + async backlog backpressure armed (load=unlimited, driving=192 MiB/s, burst=4 MiB, maxInFlight=%u, 1.0 ms).",
+                      kDrivingMaxAsyncInFlight);
         } else {
             uploadTx.Rollback();
             log::Warn("StreamingPoolFix: processPendingUploads pacing verification failed; rolled back.");
@@ -624,11 +962,34 @@ void InstallStreamingPoolFix() {
         mipTx.SetDrainCounter(&g_activePoolCalls, 200);
         if (mipTx.AddMidVerified(g_tsmMipStepHook, kAddrTsmMipStepMid, kSigTsmMipStepMid, sizeof(kSigTsmMipStepMid), &OnTsmMipStepMid, "TSM::directMipJump")) {
             mipTx.Commit();
-            log::Info("StreamingPoolFix: direct-to-wanted mip stepping armed at 0x%llX.",
+            log::Info("StreamingPoolFix: direct-to-wanted mip stepping + 75%% opportunistic soft cap armed at 0x%llX.",
                       static_cast<unsigned long long>(kAddrTsmMipStepMid));
         } else {
             mipTx.Rollback();
             log::Warn("StreamingPoolFix: direct-to-wanted mip hook verification failed; rolled back.");
+        }
+    }
+
+    // Pace burst mesh LOD commits in MeshStreamingManager::pollCompletedReads during driving.
+    static constexpr uint8_t kSigMsmPollEntry[10] = {
+        0x41, 0xB9, 0xFE, 0xFF, 0x00, 0x00, // mov r9d, 0xFFFE
+        0x4D, 0x89, 0x7B, 0xD8,             // mov qword ptr [r11-0x28], r15
+    };
+    static constexpr uint8_t kSigMsmPollCommit[11] = {
+        0x83, 0x7B, 0x08, 0x00,             // cmp dword ptr [rbx+8], 0
+        0x4C, 0x8B, 0xB6, 0x20, 0x56, 0x0C, 0x00, // mov r14, qword ptr [rsi+0xC5620]
+    };
+    if (ru::hooks::VerifyFunctionPdataContaining(kAddrMsmPollEntryMid, kAddrMsmPollEntryChunkBegin, kAddrMsmPollEntryChunkEnd, "MSM::pollCompletedReads(Entry)", true) &&
+        ru::hooks::VerifyFunctionPdataContaining(kAddrMsmPollCommitMid, kAddrMsmPollCommitChunkBegin, kAddrMsmPollCommitChunkEnd, "MSM::pollCompletedReads(Commit)", true)) {
+        ru::hooks::HookTransaction msmTx;
+        msmTx.SetDrainCounter(&g_activePoolCalls, 200);
+        if (msmTx.AddMidVerified(g_msmPollEntryHook, kAddrMsmPollEntryMid, kSigMsmPollEntry, sizeof(kSigMsmPollEntry), &OnMsmPollEntryMid, "MSM::pollEntry") &&
+            msmTx.AddMidVerified(g_msmPollCommitHook, kAddrMsmPollCommitMid, kSigMsmPollCommit, sizeof(kSigMsmPollCommit), &OnMsmPollCommitGateMid, "MSM::pollCommitGate")) {
+            msmTx.Commit();
+            log::Info("StreamingPoolFix: mesh LOD commit pacing armed (load=unlimited, driving=0.75 ms / 2 MiB, >=1 LOD).");
+        } else {
+            msmTx.Rollback();
+            log::Warn("StreamingPoolFix: pollCompletedReads pacing verification failed; rolled back.");
         }
     }
 }
