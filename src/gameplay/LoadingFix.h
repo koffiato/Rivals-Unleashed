@@ -4,9 +4,9 @@
 namespace ru::gameplay {
 
 // Installs loading screen and asset-streaming optimizations for NFS14.exe v1.4.0.0 x64:
-// - Replaces CasBundleReadManager's per-frame pump with a self-chaining JobManager worker using
-//   sync in-place LZ4 decompression and wake hooks (16 ms slice during occluded loading or shard 0
-//   bundle work, 4 ms otherwise).
+// - Replaces CasBundleReadManager's per-frame pump with a dedicated fb::Thread worker
+//   (RuCasWorker) using sync in-place LZ4 decompression, direct shard flushes, wake hooks,
+//   clean shutdown synchronization, and a 64-step per-slice shard cap.
 // - Fixes AsyncIoManager lost wakeups and signals the CAS worker directly on I/O completions.
 // - Pipelines ServerSubLevel loading with 16-deep lookahead and same-tick ready pops.
 // - Accelerates local loopback PacketSocket, TimeSync, handshake pumping, and ServerGameplayEntity

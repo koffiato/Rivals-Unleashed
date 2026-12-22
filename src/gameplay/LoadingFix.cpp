@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <climits>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -42,12 +43,19 @@ constexpr uintptr_t kMaxValidUserAddr = 0x00007FFFFFFEFFFFULL;
 //      sleeps dormant on empty queues or external compartment-listener latches, and wakes on
 //      enqueue / acknowledgeEvent decouples streaming throughput from frame rate.
 constexpr uintptr_t kGlobalCasBundleReadMgr        = 0x141CDD360ULL;
-constexpr uintptr_t kGlobalJobScheduler            = 0x141A7A138ULL;
 constexpr uintptr_t kGlobalCasPumpCounter          = 0x141CACDA0ULL;
 constexpr uintptr_t kAddrCasStateTable             = 0x1413FD410ULL;
 constexpr uintptr_t kAddrCasPumpEpilogue           = 0x140181840ULL;
-constexpr uintptr_t kAddrJobDescInit               = 0x14070E9F0ULL;
-constexpr uintptr_t kAddrJobSchedAddJob            = 0x14070F7D0ULL;
+constexpr uintptr_t kAddrCasReleaseDecompBufs      = 0x140180790ULL;
+constexpr uintptr_t kAddrCasReleaseDecompBufsEnd   = 0x140180825ULL;
+constexpr uintptr_t kAddrCasDrainDeferred          = 0x14017FE90ULL;
+constexpr uintptr_t kAddrCasDrainDeferredEnd       = 0x14017FF9DULL;
+constexpr uintptr_t kAddrFbThreadCtor              = 0x140131030ULL;
+constexpr uintptr_t kAddrFbThreadCtorEnd           = 0x1401310BDULL;
+constexpr uintptr_t kAddrFbThreadDtor              = 0x1401313F0ULL;
+constexpr uintptr_t kAddrFbThreadDtorEnd           = 0x14013145DULL;
+constexpr uintptr_t kAddrShutdownResourceManager   = 0x140178CF0ULL;
+constexpr uintptr_t kAddrShutdownResourceManagerEnd = 0x140178D10ULL;
 constexpr uintptr_t kAddrJobHandleIsValid          = 0x140712830ULL;
 constexpr uintptr_t kAddrJobHandleIsDone           = 0x1407112E0ULL;
 constexpr uintptr_t kAddrJobManagerWaitForJob      = 0x140134500ULL;
@@ -72,8 +80,14 @@ constexpr size_t    kOffCasBaseFlags               = 0x1CULL;
 constexpr size_t    kOffCasMainJobHandle           = 0x20ULL;
 constexpr size_t    kOffCasShard0Base              = 0x1800ULL;
 constexpr size_t    kCasShardStride                = 0x880ULL;
+constexpr size_t    kOffCasShardDeferredBase       = 0x68ULL;
 constexpr size_t    kOffCasShardCompletedCount     = 0x168ULL;
+constexpr size_t    kOffCasShardDeferredSeqA       = 0x16CULL;
+constexpr size_t    kOffCasShardDeferredSeqB       = 0x170ULL;
 constexpr size_t    kOffCasShardQueuedCount        = 0x178ULL;
+constexpr size_t    kOffCasShardIoBatchBase        = 0x200ULL;
+constexpr size_t    kOffCasShardIoBatch0Count      = 0x278ULL;
+constexpr size_t    kOffCasShardIoBatch1Count      = 0x2F8ULL;
 constexpr size_t    kOffCasShardState              = 0x6A0ULL;
 constexpr size_t    kOffCasShardDecompProgress     = 0x7A4ULL;
 constexpr size_t    kOffCasShardDecompFlagPtr      = 0x810ULL;
@@ -330,13 +344,25 @@ constexpr uint8_t kSigCasPumpEpilogue[16] = {
     0x40, 0x55, 0x57, 0x48, 0x8D, 0xAC, 0x24, 0x78,
     0xFF, 0xFF, 0xFF, 0x48, 0x81, 0xEC, 0x88, 0x01,
 };
-constexpr uint8_t kSigJobDescInit[16] = {
-    0xC6, 0x01, 0x00, 0x45, 0x33, 0xC9, 0x4D, 0x8B,
-    0xD8, 0xC7, 0x41, 0x10, 0x80, 0x00, 0x00, 0x00,
+constexpr uint8_t kSigCasReleaseDecompBufs[16] = {
+    0x40, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7,
+    0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
 };
-constexpr uint8_t kSigJobSchedAddJob[16] = {
-    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
-    0xEC, 0x30, 0x48, 0x8B, 0x44, 0x24, 0x70, 0x48,
+constexpr uint8_t kSigCasDrainDeferred[16] = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
+    0x24, 0x10, 0x48, 0x89, 0x7C, 0x24, 0x18, 0x41,
+};
+constexpr uint8_t kSigFbThreadCtor[16] = {
+    0x48, 0x89, 0x4C, 0x24, 0x08, 0x57, 0x48, 0x83,
+    0xEC, 0x30, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE,
+};
+constexpr uint8_t kSigFbThreadDtor[16] = {
+    0x40, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7,
+    0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
+};
+constexpr uint8_t kSigShutdownResourceManager[16] = {
+    0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D, 0x0D, 0xF5,
+    0x40, 0xB4, 0x01, 0xE8, 0x50, 0xE8, 0xFF, 0xFF,
 };
 constexpr uint8_t kSigJobHandleIsValid[12] = {
     0x33, 0xC0, 0x48, 0x39, 0x41, 0x08, 0x0F, 0x95, 0xC0, 0xC3, 0xCC, 0xCC,
@@ -470,11 +496,18 @@ constexpr uint8_t kSigSettingsGetContainer[5] = {
 // ============================================================================
 
 using FnSettingsGetCont     = void*(__fastcall*)(void* settingsMgr, const fb::ClassInfo* classInfo);
-using FnCasStateHandler     = int32_t(__fastcall*)(void* mgr, int32_t shardIdx, uint32_t flags);
-using FnCasPumpEpilogue     = void(__fastcall*)(void* shard);
-using FnJobDescInit         = void(__fastcall*)(void* jobDesc, const char* name, void* entryFn);
-using FnJobSchedAddJob      = void*(__fastcall*)(void* sched, void* outHandle, void* jobDesc, void* arg1, uint64_t arg2, uint64_t arg3, uint64_t arg4);
-using FnJobHandleQuery      = uint8_t(__fastcall*)(void* jobHandle);
+struct FbThreadDelegate {
+    void* ctx;
+    void(__fastcall* fn)(void*);
+};
+
+using FnCasStateHandler      = int32_t(__fastcall*)(void* mgr, int32_t shardIdx, uint32_t flags);
+using FnCasPumpEpilogue      = void(__fastcall*)(void* shard);
+using FnCasReleaseDecompBufs = void(__fastcall*)(void* ioBatchBase, void* ioBatchBase2);
+using FnCasDrainDeferred     = void(__fastcall*)(void* shard, void* deferredQueue);
+using FnFbThreadCtor         = void*(__fastcall*)(void* storage0x98, const char* name, uint32_t stackSize, const FbThreadDelegate* delegate, uint8_t startSuspended);
+using FnFbThreadDtor         = void(__fastcall*)(void* threadObj);
+using FnJobHandleQuery       = uint8_t(__fastcall*)(void* jobHandle);
 using FnJobManagerWait      = void(__fastcall*)(void* jobHandle);
 using FnEaConditionSignal   = uint64_t(__fastcall*)(void* cond, uint64_t broadcast);
 using FnRequestSubLevel     = void*(__fastcall*)(void* subLevelMgr, uintptr_t* outEntry, const void* query);
@@ -509,6 +542,7 @@ ru::NoDestruct<SafetyHookInline> g_enqueueChunkReadOpHook{};
 ru::NoDestruct<SafetyHookInline> g_endChunkReadHook{};
 ru::NoDestruct<SafetyHookInline> g_mountBundlesAsyncHook{};
 ru::NoDestruct<SafetyHookInline> g_acknowledgeEventHook{};
+ru::NoDestruct<SafetyHookInline> g_shutdownResourceMgrHook{};
 ru::NoDestruct<SafetyHookInline> g_packetSocketUpdateHook{};
 ru::NoDestruct<SafetyHookInline> g_startTimeSyncHook{};
 ru::NoDestruct<SafetyHookInline> g_updateClockSkewHook{};
@@ -546,13 +580,18 @@ std::atomic<uint8_t>  g_verifiedPollSiteMask{0};
 
 std::atomic<uintptr_t> g_casMgrPtr{0};
 std::atomic<bool>      g_casAsyncActivated{false};
-std::atomic<bool>      g_casPumpScheduled{false};
-std::atomic<uint32_t>  g_casPumpRunning{0};
+std::atomic<bool>      g_casWorkerStarted{false};
+std::atomic<bool>      g_casWorkerStop{false};
+std::atomic<bool>      g_fbThreadDtorVerified{false};
+std::atomic<bool>      g_casWorkerActive{false};
+std::atomic<bool>      g_casWorkerSleeping{false};
 std::atomic<uint32_t>  g_casDrainWaiters{0};
 std::atomic<bool>      g_wakePending{false};
-HANDLE                 g_casIoDoneEvent = nullptr;
+HANDLE                 g_casWakeEvent = nullptr;
+HANDLE                 g_casDrainedEvent = nullptr;
+HANDLE                 g_casWorkerExitedEvent = nullptr;
 std::atomic<uint64_t>  g_asyncIoDoneSeq{0};
-std::atomic<uint32_t>  g_casIoWaiters{0};
+alignas(16) uint8_t    g_casWorkerThreadStorage[0x98]{};
 
 struct ScopedLoadingHookCall {
     ScopedLoadingHookCall() noexcept { g_activeHookCalls.fetch_add(1U, std::memory_order_acq_rel); }
@@ -994,8 +1033,8 @@ void __fastcall Hooked_AsyncIoServiceChannel(void* self, void* channel, uint64_t
         g_asyncIoServiceChannelHook->call<void>(self, channel, chunkLimit, bankIdx);
     }
     g_asyncIoDoneSeq.fetch_add(1ULL, std::memory_order_release);
-    if (g_casIoDoneEvent != nullptr && g_casIoWaiters.load(std::memory_order_acquire) != 0u) {
-        SetEvent(g_casIoDoneEvent);
+    if (g_casWakeEvent != nullptr && g_casWorkerSleeping.load(std::memory_order_acquire)) {
+        SetEvent(g_casWakeEvent);
     }
 }
 
@@ -1004,34 +1043,34 @@ constexpr bool IsCasLatchWaitState(int32_t state) noexcept {
     return state == 1 || state == 2 || state == 4 || state == 15 || state == 18 || state == 23;
 }
 
-bool SubmitCasPumpJob(uintptr_t mgrAddr) noexcept {
-    if (!IsCanonicalUserPtr(mgrAddr)) {
-        return false;
-    }
-    uintptr_t schedAddr = 0ULL;
-    if (!ru::seh::SafeReadPtr(kGlobalJobScheduler, schedAddr) || !IsCanonicalUserPtr(schedAddr)) {
-        return false;
+void FlushCasShardDirect(uintptr_t shardAddr) noexcept {
+    // Only fall back to pumpEpilogue when an async decompress job is still active.
+    if (*reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardDecompActive) == 1) {
+        reinterpret_cast<FnCasPumpEpilogue>(kAddrCasPumpEpilogue)(reinterpret_cast<void*>(shardAddr));
+        return;
     }
 
-    alignas(16) uint8_t jobDesc[0x40]{};
-    alignas(8) uint8_t outHandle[24]{};
-    reinterpret_cast<FnJobDescInit>(kAddrJobDescInit)(
-        jobDesc, "turboLoop", reinterpret_cast<void*>(kAddrCasBundleTurboLoop));
-    *reinterpret_cast<uint32_t*>(jobDesc + 0x10ULL) = 0u;
-    const uint64_t isTurbo = g_shouldUseTurboSlice.load(std::memory_order_acquire) ? 1ULL : 0ULL;
-    reinterpret_cast<FnJobSchedAddJob>(kAddrJobSchedAddJob)(
-        reinterpret_cast<void*>(schedAddr),
-        outHandle,
-        jobDesc,
-        reinterpret_cast<void*>(mgrAddr),
-        isTurbo,
-        0ULL,
-        0ULL);
-    return true;
+    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(shardAddr + kOffCasShardIoBatch0Count);
+    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(shardAddr + kOffCasShardIoBatch1Count);
+    if ((b0 | b1) != 0u) {
+        reinterpret_cast<FnCasReleaseDecompBufs>(kAddrCasReleaseDecompBufs)(
+            reinterpret_cast<void*>(shardAddr + kOffCasShardIoBatchBase),
+            reinterpret_cast<void*>(shardAddr + kOffCasShardIoBatchBase));
+    }
+
+    const uint32_t defCnt = *reinterpret_cast<const uint32_t*>(shardAddr + kOffCasShardCompletedCount);
+    const uint32_t seqA   = *reinterpret_cast<const uint32_t*>(shardAddr + kOffCasShardDeferredSeqA);
+    const uint32_t seqB   = *reinterpret_cast<const uint32_t*>(shardAddr + kOffCasShardDeferredSeqB);
+    if (defCnt != 0u || seqA != seqB) {
+        reinterpret_cast<FnCasDrainDeferred>(kAddrCasDrainDeferred)(
+            reinterpret_cast<void*>(shardAddr),
+            reinterpret_cast<void*>(shardAddr + kOffCasShardDeferredBase));
+    }
 }
 
 void WakeCasPump(uintptr_t mgrAddr) noexcept {
-    if (!g_fastLoadingEnabled.load(std::memory_order_acquire) ||
+    if (g_casWorkerStop.load(std::memory_order_acquire) ||
+        !g_fastLoadingEnabled.load(std::memory_order_acquire) ||
         !g_casAsyncActivated.load(std::memory_order_acquire) ||
         !IsCanonicalUserPtr(mgrAddr)) {
         return;
@@ -1041,95 +1080,103 @@ void WakeCasPump(uintptr_t mgrAddr) noexcept {
         return;
     }
     g_wakePending.store(true, std::memory_order_seq_cst);
-    if (g_casDrainWaiters.load(std::memory_order_seq_cst) != 0u) {
-        return;
-    }
-    if (!g_casPumpScheduled.exchange(true, std::memory_order_seq_cst)) {
-        if (g_casDrainWaiters.load(std::memory_order_seq_cst) != 0u ||
-            !SubmitCasPumpJob(mgrAddr)) {
-            g_casPumpScheduled.store(false, std::memory_order_seq_cst);
-        }
+    if (g_casWakeEvent != nullptr && g_casDrainWaiters.load(std::memory_order_seq_cst) == 0u) {
+        SetEvent(g_casWakeEvent);
     }
 }
 
-void __fastcall Hooked_CasBundleUpdate(void* self) {
-    ScopedLoadingHookCall activeGuard;
-    const bool shouldTurbo = RefreshTurboSliceDecision();
-    SyncLoadingSettings(shouldTurbo, g_allowSparePoolFill.load(std::memory_order_acquire));
-
-    if (!g_fastLoadingEnabled.load(std::memory_order_acquire) ||
-        !g_casAsyncHelpersVerified.load(std::memory_order_acquire) ||
-        !self) {
-        if (*g_casBundleUpdateHook) {
-            g_casBundleUpdateHook->call<void>(self);
+void __fastcall CasWorkerThreadMain(void*) {
+    struct WorkerExitGuard {
+        ~WorkerExitGuard() noexcept {
+            g_casWorkerActive.store(false, std::memory_order_seq_cst);
+            g_casWorkerSleeping.store(false, std::memory_order_seq_cst);
+            if (g_casDrainedEvent != nullptr) {
+                SetEvent(g_casDrainedEvent);
+            }
+            if (g_casWorkerExitedEvent != nullptr) {
+                SetEvent(g_casWorkerExitedEvent);
+            }
         }
-        return;
-    }
+    } exitGuard;
 
-    const uintptr_t mgrAddr = reinterpret_cast<uintptr_t>(self);
-    int32_t asyncGate = 0;
-    if (!ru::seh::SafeReadI32(mgrAddr + kOffCasAsyncModeGate, asyncGate) || asyncGate == 0) {
-        if (*g_casBundleUpdateHook) {
-            g_casBundleUpdateHook->call<void>(self);
-        }
-        return;
-    }
-
-    if (!g_casAsyncActivated.exchange(true, std::memory_order_acq_rel)) {
-        // Retire any in-flight stock turboLoop handle once before taking ownership.
-        reinterpret_cast<FnJobManagerWait>(kAddrJobManagerWaitForJob)(
-            reinterpret_cast<void*>(mgrAddr + kOffCasMainJobHandle));
-        std::memset(reinterpret_cast<void*>(mgrAddr + kOffCasMainJobHandle), 0, 24u);
-        g_casMgrPtr.store(mgrAddr, std::memory_order_release);
-        log::Info("LoadingFix: activated FPS-independent CasBundleReadManager worker (sync decompress + wake hooks).");
-    } else if (g_casMgrPtr.load(std::memory_order_relaxed) != mgrAddr) {
-        g_casMgrPtr.store(mgrAddr, std::memory_order_release);
-    }
-
-    WakeCasPump(mgrAddr);
-}
-
-void __fastcall Hooked_CasBundleTurboLoop(void* self, uint64_t isTurbo) {
-    ScopedLoadingHookCall activeGuard;
-    if (!g_fastLoadingEnabled.load(std::memory_order_acquire) ||
-        !g_casAsyncActivated.load(std::memory_order_acquire) ||
-        !self) {
-        uint64_t effectiveTurbo = isTurbo;
-        if (g_shouldUseTurboSlice.load(std::memory_order_acquire)) {
-            effectiveTurbo = 1ULL;
-        }
-        if (*g_casBundleTurboLoopHook) {
-            g_casBundleTurboLoopHook->call<void>(self, effectiveTurbo);
-        }
-        return;
-    }
-
-    const uintptr_t mgrAddr = reinterpret_cast<uintptr_t>(self);
     const auto* stateTable = reinterpret_cast<const FnCasStateHandler*>(kAddrCasStateTable);
-    const auto pumpEpilogue = reinterpret_cast<FnCasPumpEpilogue>(kAddrCasPumpEpilogue);
-    const auto jobIsValid = reinterpret_cast<FnJobHandleQuery>(kAddrJobHandleIsValid);
-    const auto jobIsDone  = reinterpret_cast<FnJobHandleQuery>(kAddrJobHandleIsDone);
-    const auto jobWait    = reinterpret_cast<FnJobManagerWait>(kAddrJobManagerWaitForJob);
+    const auto jobIsValid  = reinterpret_cast<FnJobHandleQuery>(kAddrJobHandleIsValid);
+    const auto jobIsDone   = reinterpret_cast<FnJobHandleQuery>(kAddrJobHandleIsDone);
+    const auto jobWait     = reinterpret_cast<FnJobManagerWait>(kAddrJobManagerWaitForJob);
 
-    const int64_t tStart = NowQpc();
-    const int64_t freq = g_casQpcFreq.load(std::memory_order_relaxed);
-    const bool turboNow = g_shouldUseTurboSlice.load(std::memory_order_acquire);
-    const double quantumMs = turboNow ? 16.0 : 4.0;
-    const int64_t quantumTicks = (freq > 0)
-        ? static_cast<int64_t>(static_cast<double>(freq) * quantumMs * 0.001)
-        : 0;
-    const int64_t deadline = (quantumTicks > 0) ? (tStart + quantumTicks) : 0;
+    int curPriority = INT_MIN;
 
-    bool requeue = false;
-    uint32_t ioWaitSpins = 0u;
+    while (!g_casWorkerStop.load(std::memory_order_acquire)) {
+        while (!g_casWorkerStop.load(std::memory_order_acquire) &&
+               g_casDrainWaiters.load(std::memory_order_seq_cst) != 0u) {
+            g_casWorkerActive.store(false, std::memory_order_seq_cst);
+            if (g_casDrainedEvent != nullptr) {
+                SetEvent(g_casDrainedEvent);
+            }
+            g_casWorkerSleeping.store(true, std::memory_order_seq_cst);
+            if (!g_casWorkerStop.load(std::memory_order_acquire) &&
+                g_casDrainWaiters.load(std::memory_order_seq_cst) != 0u &&
+                g_casWakeEvent != nullptr) {
+                WaitForSingleObject(g_casWakeEvent, 5u);
+            }
+            g_casWorkerSleeping.store(false, std::memory_order_seq_cst);
+        }
 
-    {
-        struct RunningGuard {
-            RunningGuard() noexcept { g_casPumpRunning.fetch_add(1u, std::memory_order_seq_cst); }
-            ~RunningGuard() noexcept { g_casPumpRunning.fetch_sub(1u, std::memory_order_seq_cst); }
-        } runningGuard;
+        if (g_casWorkerStop.load(std::memory_order_acquire)) {
+            break;
+        }
 
-        while (g_casDrainWaiters.load(std::memory_order_acquire) == 0u) {
+        const uintptr_t mgrAddr = g_casMgrPtr.load(std::memory_order_acquire);
+        uintptr_t globalMgr = 0ULL;
+        int32_t asyncGate = 0;
+        if (!g_fastLoadingEnabled.load(std::memory_order_acquire) ||
+            !IsCanonicalUserPtr(mgrAddr) ||
+            !ru::seh::SafeReadPtr(kGlobalCasBundleReadMgr, globalMgr) ||
+            globalMgr != mgrAddr ||
+            !ru::seh::SafeReadI32(mgrAddr + kOffCasAsyncModeGate, asyncGate) ||
+            asyncGate == 0) {
+            g_casWorkerSleeping.store(true, std::memory_order_seq_cst);
+            if (!g_casWorkerStop.load(std::memory_order_acquire)) {
+                if (g_casWakeEvent != nullptr) {
+                    WaitForSingleObject(g_casWakeEvent, 5u);
+                } else {
+                    Sleep(5u);
+                }
+            }
+            g_casWorkerSleeping.store(false, std::memory_order_seq_cst);
+            continue;
+        }
+
+        g_casWorkerActive.store(true, std::memory_order_seq_cst);
+        if (g_casWorkerStop.load(std::memory_order_acquire)) {
+            break;
+        }
+        if (g_casDrainWaiters.load(std::memory_order_seq_cst) != 0u) {
+            g_casWorkerActive.store(false, std::memory_order_seq_cst);
+            if (g_casDrainedEvent != nullptr) {
+                SetEvent(g_casDrainedEvent);
+            }
+            continue;
+        }
+
+        uint32_t ioWaitSpins = 0u;
+        while (!g_casWorkerStop.load(std::memory_order_acquire) &&
+               g_casDrainWaiters.load(std::memory_order_acquire) == 0u) {
+            uintptr_t curGlobalMgr = 0ULL;
+            if (!ru::seh::SafeReadPtr(kGlobalCasBundleReadMgr, curGlobalMgr) ||
+                curGlobalMgr != mgrAddr ||
+                g_casMgrPtr.load(std::memory_order_acquire) != mgrAddr) {
+                break;
+            }
+
+            const int desiredPriority = g_screenOccludedLoading.load(std::memory_order_acquire)
+                ? THREAD_PRIORITY_NORMAL
+                : THREAD_PRIORITY_BELOW_NORMAL;
+            if (desiredPriority != curPriority) {
+                SetThreadPriority(GetCurrentThread(), desiredPriority);
+                curPriority = desiredPriority;
+            }
+
             const uint64_t ioSeqBefore = g_asyncIoDoneSeq.load(std::memory_order_acquire);
             g_wakePending.store(false, std::memory_order_seq_cst);
             bool madeProgress = false;
@@ -1139,9 +1186,10 @@ void __fastcall Hooked_CasBundleTurboLoop(void* self, uint64_t isTurbo) {
             const uint32_t baseFlags = *reinterpret_cast<const uint32_t*>(mgrAddr + kOffCasBaseFlags);
             const uint32_t flags     = baseFlags | kCasFlagSyncDecompress;
 
-            // Pump Shard 0 (bundles: level/SubLevel/Pause/HUD) before Shard 1 (textures/meshes/terrain).
+            // Pump Shard 0 (bundles) before Shard 1 (textures/meshes/terrain).
             for (int32_t shardIdx = 0; shardIdx < 2; ++shardIdx) {
-                if (g_casDrainWaiters.load(std::memory_order_acquire) != 0u) {
+                if (g_casWorkerStop.load(std::memory_order_acquire) ||
+                    g_casDrainWaiters.load(std::memory_order_acquire) != 0u) {
                     break;
                 }
 
@@ -1151,6 +1199,7 @@ void __fastcall Hooked_CasBundleTurboLoop(void* self, uint64_t isTurbo) {
                     if (jobIsDone(jobHandle) == 0u) {
                         jobWait(jobHandle);
                     }
+                    std::memset(jobHandle, 0, 24u);
                     *reinterpret_cast<uint64_t*>(shardAddr + kOffCasShardDecompActive) = 0ULL;
                     auto* flagPtr = *reinterpret_cast<volatile LONG**>(shardAddr + kOffCasShardDecompFlagPtr);
                     if (flagPtr) {
@@ -1165,14 +1214,15 @@ void __fastcall Hooked_CasBundleTurboLoop(void* self, uint64_t isTurbo) {
 
                 bool shardActive = false;
                 bool shardProgressed = false;
-                int32_t initialState = *reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardState);
-                int32_t queuedCount  = *reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardQueuedCount);
+                const int32_t initialState = *reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardState);
+                const int32_t queuedCount  = *reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardQueuedCount);
                 if (initialState != 0 || queuedCount > 0) {
                     shardActive = true;
                 }
 
                 for (;;) {
-                    if (g_casDrainWaiters.load(std::memory_order_acquire) != 0u) {
+                    if (g_casWorkerStop.load(std::memory_order_acquire) ||
+                        g_casDrainWaiters.load(std::memory_order_acquire) != 0u) {
                         break;
                     }
                     const int32_t stateBefore = *reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardState);
@@ -1185,7 +1235,7 @@ void __fastcall Hooked_CasBundleTurboLoop(void* self, uint64_t isTurbo) {
                     if (!fn) {
                         break;
                     }
-                    const int32_t ret = fn(self, shardIdx, flags);
+                    const int32_t ret = fn(reinterpret_cast<void*>(mgrAddr), shardIdx, flags);
                     const int32_t stateAfter  = *reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardState);
                     const int32_t decompAfter = *reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardDecompActive);
                     const int32_t progAfter   = *reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardDecompProgress);
@@ -1194,9 +1244,6 @@ void __fastcall Hooked_CasBundleTurboLoop(void* self, uint64_t isTurbo) {
                         madeProgress    = true;
                         shardProgressed = true;
                         shardActive     = true;
-                        if (deadline > 0 && NowQpc() >= deadline) {
-                            break;
-                        }
                         continue;
                     }
 
@@ -1221,13 +1268,8 @@ void __fastcall Hooked_CasBundleTurboLoop(void* self, uint64_t isTurbo) {
                 }
 
                 if (shardActive || shardProgressed) {
-                    pumpEpilogue(reinterpret_cast<void*>(shardAddr));
+                    FlushCasShardDirect(shardAddr);
                 }
-            }
-
-            if (deadline > 0 && NowQpc() >= deadline) {
-                requeue = (madeProgress || anyIoWait);
-                break;
             }
 
             if (madeProgress) {
@@ -1240,66 +1282,175 @@ void __fastcall Hooked_CasBundleTurboLoop(void* self, uint64_t isTurbo) {
                     if (!SwitchToThread()) {
                         YieldProcessor();
                     }
-                } else if (g_casIoDoneEvent != nullptr) {
-                    g_casIoWaiters.fetch_add(1u, std::memory_order_acq_rel);
-                    if (g_asyncIoDoneSeq.load(std::memory_order_acquire) == ioSeqBefore &&
+                } else if (g_casWakeEvent != nullptr) {
+                    g_casWorkerSleeping.store(true, std::memory_order_seq_cst);
+                    if (!g_casWorkerStop.load(std::memory_order_acquire) &&
+                        g_asyncIoDoneSeq.load(std::memory_order_acquire) == ioSeqBefore &&
+                        !g_wakePending.load(std::memory_order_seq_cst) &&
                         g_casDrainWaiters.load(std::memory_order_acquire) == 0u) {
-                        WaitForSingleObject(g_casIoDoneEvent, 1u);
+                        WaitForSingleObject(g_casWakeEvent, 1u);
                     }
-                    g_casIoWaiters.fetch_sub(1u, std::memory_order_acq_rel);
+                    g_casWorkerSleeping.store(false, std::memory_order_seq_cst);
                 } else {
                     Sleep(1u);
                 }
                 continue;
             }
             (void)anyLatchWait;
+            InterlockedIncrement(reinterpret_cast<volatile LONG*>(kGlobalCasPumpCounter));
             break;
         }
 
-        InterlockedIncrement(reinterpret_cast<volatile LONG*>(kGlobalCasPumpCounter));
+        g_casWorkerActive.store(false, std::memory_order_seq_cst);
+        if (g_casWorkerStop.load(std::memory_order_acquire)) {
+            break;
+        }
+        if (g_casDrainWaiters.load(std::memory_order_seq_cst) != 0u) {
+            if (g_casDrainedEvent != nullptr) {
+                SetEvent(g_casDrainedEvent);
+            }
+            continue;
+        }
+
+        g_casWorkerSleeping.store(true, std::memory_order_seq_cst);
+        if (!g_casWorkerStop.load(std::memory_order_acquire) &&
+            !g_wakePending.load(std::memory_order_seq_cst) &&
+            g_casDrainWaiters.load(std::memory_order_seq_cst) == 0u &&
+            g_casWakeEvent != nullptr) {
+            WaitForSingleObject(g_casWakeEvent, 20u);
+        }
+        g_casWorkerSleeping.store(false, std::memory_order_seq_cst);
+    }
+}
+
+void __fastcall Hooked_ShutdownResourceManager() {
+    ScopedLoadingHookCall activeGuard;
+    g_casWorkerStop.store(true, std::memory_order_seq_cst);
+    g_casMgrPtr.store(0ULL, std::memory_order_seq_cst);
+    if (g_casWakeEvent != nullptr) {
+        SetEvent(g_casWakeEvent);
     }
 
-    if (g_casDrainWaiters.load(std::memory_order_seq_cst) != 0u) {
-        g_casPumpScheduled.store(false, std::memory_order_seq_cst);
+    if (g_casWorkerStarted.load(std::memory_order_acquire)) {
+        bool exitedCleanly = false;
+        if (g_casWorkerExitedEvent != nullptr) {
+            exitedCleanly = (WaitForSingleObject(g_casWorkerExitedEvent, 5000u) == WAIT_OBJECT_0);
+        }
+        if (exitedCleanly) {
+            g_casWorkerStarted.store(false, std::memory_order_release);
+            g_casAsyncActivated.store(false, std::memory_order_release);
+            if (g_fbThreadDtorVerified.load(std::memory_order_acquire)) {
+                reinterpret_cast<FnFbThreadDtor>(kAddrFbThreadDtor)(g_casWorkerThreadStorage);
+            }
+        } else {
+            log::Warn("LoadingFix: CasWorker did not exit within shutdown timeout; skipping fb::Thread::dtor.");
+        }
+    }
+
+    if (*g_shutdownResourceMgrHook) {
+        g_shutdownResourceMgrHook->call<void>();
+    }
+}
+
+void __fastcall Hooked_CasBundleUpdate(void* self) {
+    ScopedLoadingHookCall activeGuard;
+    if (g_casWorkerStop.load(std::memory_order_acquire)) {
         return;
     }
 
-    if (requeue) {
-        if (SubmitCasPumpJob(mgrAddr)) {
+    const bool shouldTurbo = RefreshTurboSliceDecision();
+    SyncLoadingSettings(shouldTurbo, g_allowSparePoolFill.load(std::memory_order_acquire));
+
+    if (!g_fastLoadingEnabled.load(std::memory_order_acquire) ||
+        !g_casAsyncHelpersVerified.load(std::memory_order_acquire) ||
+        g_casWakeEvent == nullptr ||
+        g_casDrainedEvent == nullptr ||
+        g_casWorkerExitedEvent == nullptr ||
+        !self) {
+        if (*g_casBundleUpdateHook) {
+            g_casBundleUpdateHook->call<void>(self);
+        }
+        return;
+    }
+
+    const uintptr_t mgrAddr = reinterpret_cast<uintptr_t>(self);
+    int32_t asyncGate = 0;
+    if (!ru::seh::SafeReadI32(mgrAddr + kOffCasAsyncModeGate, asyncGate) || asyncGate == 0) {
+        if (*g_casBundleUpdateHook) {
+            g_casBundleUpdateHook->call<void>(self);
+        }
+        return;
+    }
+
+    if (!g_casAsyncActivated.exchange(true, std::memory_order_acq_rel)) {
+        // Retire any in-flight stock turboLoop handle once before taking ownership.
+        reinterpret_cast<FnJobManagerWait>(kAddrJobManagerWaitForJob)(
+            reinterpret_cast<void*>(mgrAddr + kOffCasMainJobHandle));
+        std::memset(reinterpret_cast<void*>(mgrAddr + kOffCasMainJobHandle), 0, 24u);
+        g_casMgrPtr.store(mgrAddr, std::memory_order_release);
+        ResetEvent(g_casWorkerExitedEvent);
+
+        const FbThreadDelegate delegate{nullptr, &CasWorkerThreadMain};
+        void* const threadObj = reinterpret_cast<FnFbThreadCtor>(kAddrFbThreadCtor)(
+            g_casWorkerThreadStorage, "RuCasWorker", 0u, &delegate, 0u);
+        if (threadObj != nullptr) {
+            g_casWorkerStarted.store(true, std::memory_order_release);
+            log::Info("LoadingFix: activated dedicated CasBundleReadManager fb::Thread worker (direct shard flush).");
+        } else {
+            g_casAsyncActivated.store(false, std::memory_order_release);
+            log::Warn("LoadingFix: failed to start dedicated CasBundleReadManager worker; falling back.");
+            if (*g_casBundleUpdateHook) {
+                g_casBundleUpdateHook->call<void>(self);
+            }
             return;
         }
-        g_casPumpScheduled.store(false, std::memory_order_seq_cst);
-        return;
+    } else if (g_casMgrPtr.load(std::memory_order_relaxed) != mgrAddr) {
+        g_casMgrPtr.store(mgrAddr, std::memory_order_release);
     }
 
-    g_casPumpScheduled.store(false, std::memory_order_seq_cst);
-    if (g_wakePending.load(std::memory_order_seq_cst) &&
-        g_casDrainWaiters.load(std::memory_order_seq_cst) == 0u) {
-        if (!g_casPumpScheduled.exchange(true, std::memory_order_seq_cst)) {
-            if (g_casDrainWaiters.load(std::memory_order_seq_cst) != 0u ||
-                !SubmitCasPumpJob(mgrAddr)) {
-                g_casPumpScheduled.store(false, std::memory_order_seq_cst);
-            }
-        }
+    WakeCasPump(mgrAddr);
+}
+
+void __fastcall Hooked_CasBundleTurboLoop(void* self, uint64_t isTurbo) {
+    ScopedLoadingHookCall activeGuard;
+    if (g_casWorkerStop.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (g_casWorkerStarted.load(std::memory_order_acquire) &&
+        g_fastLoadingEnabled.load(std::memory_order_acquire) &&
+        self) {
+        WakeCasPump(reinterpret_cast<uintptr_t>(self));
+        return;
+    }
+    uint64_t effectiveTurbo = isTurbo;
+    if (g_shouldUseTurboSlice.load(std::memory_order_acquire)) {
+        effectiveTurbo = 1ULL;
+    }
+    if (*g_casBundleTurboLoopHook) {
+        g_casBundleTurboLoopHook->call<void>(self, effectiveTurbo);
     }
 }
 
 bool __fastcall Hooked_AreAllQueuesIdle(bool flushJobs) {
     ScopedLoadingHookCall activeGuard;
-    if (flushJobs && g_casAsyncActivated.load(std::memory_order_acquire)) {
+    if (flushJobs &&
+        !g_casWorkerStop.load(std::memory_order_acquire) &&
+        g_casWorkerStarted.load(std::memory_order_acquire)) {
         g_casDrainWaiters.fetch_add(1u, std::memory_order_seq_cst);
-        if (g_casIoDoneEvent != nullptr) {
-            SetEvent(g_casIoDoneEvent);
+        if (g_casWakeEvent != nullptr) {
+            SetEvent(g_casWakeEvent);
         }
         const ULONGLONG deadlineMs = GetTickCount64() + 2000ULL;
         uint32_t spins = 0u;
-        while ((g_casPumpScheduled.load(std::memory_order_seq_cst) ||
-                g_casPumpRunning.load(std::memory_order_seq_cst) != 0u) &&
+        while (!g_casWorkerStop.load(std::memory_order_acquire) &&
+               g_casWorkerActive.load(std::memory_order_seq_cst) &&
                GetTickCount64() < deadlineMs) {
             if (++spins <= 8u) {
                 if (!SwitchToThread()) {
                     YieldProcessor();
                 }
+            } else if (g_casDrainedEvent != nullptr) {
+                WaitForSingleObject(g_casDrainedEvent, 1u);
             } else {
                 Sleep(1u);
             }
@@ -1308,8 +1459,8 @@ bool __fastcall Hooked_AreAllQueuesIdle(bool flushJobs) {
             ? g_areAllQueuesIdleHook->call<bool>(true)
             : false;
         g_casDrainWaiters.fetch_sub(1u, std::memory_order_seq_cst);
-        if (!idle) {
-            WakeCasPump(g_casMgrPtr.load(std::memory_order_acquire));
+        if (g_casWakeEvent != nullptr) {
+            SetEvent(g_casWakeEvent);
         }
         return idle;
     }
@@ -1857,7 +2008,11 @@ void __fastcall Hooked_PacketSocketUpdate(void* self, float seconds) {
     const LocalPacketSocketKind kind = ClassifyLocalPacketSocket(pktAddr);
     if (g_fastLoadingEnabled.load(std::memory_order_acquire)) {
         if (kind == LocalPacketSocketKind::PureLocal) {
-            (void)ru::seh::WriteFieldSafeNoProtect<float>(pktAddr + kOffPktSockTickInterval, 0.0f);
+            if (!IsClientInGameState()) {
+                OverrideRoutePlannerTickInterval(pktAddr);
+            } else {
+                RestoreRoutePlannerTickInterval(pktAddr);
+            }
         } else if (kind == LocalPacketSocketKind::RoutePlannerLocal) {
             if (!IsClientInGameState() && HasOnlyLocalRoutePlannerPeers(pktAddr)) {
                 OverrideRoutePlannerTickInterval(pktAddr);
@@ -1865,7 +2020,8 @@ void __fastcall Hooked_PacketSocketUpdate(void* self, float seconds) {
                 RestoreRoutePlannerTickInterval(pktAddr);
             }
         }
-    } else if (kind == LocalPacketSocketKind::RoutePlannerLocal) {
+    } else if (kind == LocalPacketSocketKind::PureLocal ||
+               kind == LocalPacketSocketKind::RoutePlannerLocal) {
         RestoreRoutePlannerTickInterval(pktAddr);
     }
     if (*g_packetSocketUpdateHook) {
@@ -2294,8 +2450,25 @@ void InstallLoadingFix(bool fastLoading) {
 
     int installedGroupCount = 0;
 
+    // Create CAS worker events before Group A hooks can activate the worker thread.
+    if (g_casWakeEvent == nullptr) {
+        g_casWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
+    if (g_casDrainedEvent == nullptr) {
+        g_casDrainedEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    }
+    if (g_casWorkerExitedEvent == nullptr) {
+        g_casWorkerExitedEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    }
+
+    const bool fbThreadDtorOk =
+        ru::hooks::VerifyFunctionPdata(kAddrFbThreadDtor, kAddrFbThreadDtorEnd, "LoadingFix(fb::Thread::dtor)", true) &&
+        mem::IsMemoryReadable(kAddrFbThreadDtor, sizeof(kSigFbThreadDtor)) &&
+        std::memcmp(reinterpret_cast<const void*>(kAddrFbThreadDtor), kSigFbThreadDtor, sizeof(kSigFbThreadDtor)) == 0;
+    g_fbThreadDtorVerified.store(fbThreadDtorOk, std::memory_order_release);
+
     // ------------------------------------------------------------------------
-    // Group A: CasBundleReadManager worker turbo-slice + streaming settings sync
+    // Group A: CasBundleReadManager dedicated worker + streaming settings sync
     // ------------------------------------------------------------------------
     const bool turboGlobalsOk =
         mem::IsMemoryReadable(kAddrGetUiSystemRef, sizeof(kSigGetUiSystemRef)) &&
@@ -2307,14 +2480,19 @@ void InstallLoadingFix(bool fastLoading) {
     const bool casAsyncHelpersOk =
         mem::IsMemoryReadable(kAddrCasStateTable, sizeof(uintptr_t) * static_cast<size_t>(kCasStateCount)) &&
         mem::IsMemoryReadable(kAddrCasPumpEpilogue, sizeof(kSigCasPumpEpilogue)) &&
-        mem::IsMemoryReadable(kAddrJobDescInit, sizeof(kSigJobDescInit)) &&
-        mem::IsMemoryReadable(kAddrJobSchedAddJob, sizeof(kSigJobSchedAddJob)) &&
+        mem::IsMemoryReadable(kAddrCasReleaseDecompBufs, sizeof(kSigCasReleaseDecompBufs)) &&
+        mem::IsMemoryReadable(kAddrCasDrainDeferred, sizeof(kSigCasDrainDeferred)) &&
+        mem::IsMemoryReadable(kAddrFbThreadCtor, sizeof(kSigFbThreadCtor)) &&
         mem::IsMemoryReadable(kAddrJobHandleIsValid, sizeof(kSigJobHandleIsValid)) &&
         mem::IsMemoryReadable(kAddrJobHandleIsDone, sizeof(kSigJobHandleIsDone)) &&
         mem::IsMemoryReadable(kAddrJobManagerWaitForJob, sizeof(kSigJobManagerWaitForJob)) &&
+        ru::hooks::VerifyFunctionPdata(kAddrCasReleaseDecompBufs, kAddrCasReleaseDecompBufsEnd, "LoadingFix(releaseDecompressBuffers)", true) &&
+        ru::hooks::VerifyFunctionPdata(kAddrCasDrainDeferred, kAddrCasDrainDeferredEnd, "LoadingFix(drainDeferred)", true) &&
+        ru::hooks::VerifyFunctionPdata(kAddrFbThreadCtor, kAddrFbThreadCtorEnd, "LoadingFix(fb::Thread::ctor)", true) &&
         std::memcmp(reinterpret_cast<const void*>(kAddrCasPumpEpilogue), kSigCasPumpEpilogue, sizeof(kSigCasPumpEpilogue)) == 0 &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrJobDescInit), kSigJobDescInit, sizeof(kSigJobDescInit)) == 0 &&
-        std::memcmp(reinterpret_cast<const void*>(kAddrJobSchedAddJob), kSigJobSchedAddJob, sizeof(kSigJobSchedAddJob)) == 0 &&
+        std::memcmp(reinterpret_cast<const void*>(kAddrCasReleaseDecompBufs), kSigCasReleaseDecompBufs, sizeof(kSigCasReleaseDecompBufs)) == 0 &&
+        std::memcmp(reinterpret_cast<const void*>(kAddrCasDrainDeferred), kSigCasDrainDeferred, sizeof(kSigCasDrainDeferred)) == 0 &&
+        std::memcmp(reinterpret_cast<const void*>(kAddrFbThreadCtor), kSigFbThreadCtor, sizeof(kSigFbThreadCtor)) == 0 &&
         std::memcmp(reinterpret_cast<const void*>(kAddrJobHandleIsValid), kSigJobHandleIsValid, sizeof(kSigJobHandleIsValid)) == 0 &&
         std::memcmp(reinterpret_cast<const void*>(kAddrJobHandleIsDone), kSigJobHandleIsDone, sizeof(kSigJobHandleIsDone)) == 0 &&
         std::memcmp(reinterpret_cast<const void*>(kAddrJobManagerWaitForJob), kSigJobManagerWaitForJob, sizeof(kSigJobManagerWaitForJob)) == 0;
@@ -2386,6 +2564,15 @@ void InstallLoadingFix(bool fastLoading) {
                     sizeof(kSigAcknowledgeEvent),
                     reinterpret_cast<void*>(&Hooked_AcknowledgeEvent),
                     "LoadingFix(ResourceCompartmentListener::acknowledgeEvent)",
+                    true) &&
+                txA.AddInlineVerified(
+                    g_shutdownResourceMgrHook,
+                    kAddrShutdownResourceManager,
+                    kAddrShutdownResourceManagerEnd,
+                    kSigShutdownResourceManager,
+                    sizeof(kSigShutdownResourceManager),
+                    reinterpret_cast<void*>(&Hooked_ShutdownResourceManager),
+                    "LoadingFix(ResourceManager::shutdown)",
                     true);
             if (!wakeOk) {
                 log::Warn("LoadingFix: Async CAS wake hooks failed verification; falling back to per-frame turbo.");
@@ -2475,9 +2662,6 @@ void InstallLoadingFix(bool fastLoading) {
     // ------------------------------------------------------------------------
     // Group A3: AsyncIoManager lost-wakeup + event-driven CAS completion wake
     // ------------------------------------------------------------------------
-    if (g_casIoDoneEvent == nullptr) {
-        g_casIoDoneEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    }
     bool asyncIoInstalled = false;
     if (ru::hooks::VerifyFunctionPdata(kAddrAsyncIoThreadLoopBegin, kAddrAsyncIoThreadLoopEnd, "LoadingFix(AsyncIoManager::ioThreadLoop)", true) &&
         ru::hooks::VerifyFunctionPdata(kAddrAsyncIoCloseChunkBegin, kAddrAsyncIoCloseChunkEnd, "LoadingFix(AsyncIoManager::closeChannelChunk)", true) &&
@@ -2512,8 +2696,8 @@ void InstallLoadingFix(bool fastLoading) {
             txIo.Commit();
             asyncIoInstalled = true;
             ++installedGroupCount;
-            log::Info("LoadingFix: AsyncIoManager lost-wakeup + event-driven CAS wake armed (ioEvent=%d).",
-                      g_casIoDoneEvent != nullptr ? 1 : 0);
+            log::Info("LoadingFix: AsyncIoManager lost-wakeup + event-driven CAS wake armed (wakeEvent=%d).",
+                      g_casWakeEvent != nullptr ? 1 : 0);
         } else {
             txIo.Rollback();
             log::Warn("LoadingFix: AsyncIoManager hook verification failed; rolled back.");
