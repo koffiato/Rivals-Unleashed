@@ -112,11 +112,14 @@ ru::NoDestruct<SafetyHookInline> g_hVisualTerrainJobs{};
 ru::NoDestruct<SafetyHookInline> g_hTexPollUploads{};
 ru::NoDestruct<SafetyHookInline> g_hDxTexUpload{};
 ru::NoDestruct<SafetyHookInline> g_hMeshPollReads{};
+ru::NoDestruct<SafetyHookInline> g_hMeshFlushReads{};
 ru::NoDestruct<SafetyHookInline> g_hMeshCreateBuffers{};
+ru::NoDestruct<SafetyHookInline> g_hShaderUpdateSolutions{};
 ru::NoDestruct<SafetyHookInline> g_hAsyncIoService{};
 ru::NoDestruct<SafetyHookInline> g_hDeferredCreate{};
 ru::NoDestruct<SafetyHookInline> g_hDeferredDestroy{};
 ru::NoDestruct<SafetyHookInline> g_hEnlightenUpdate{};
+ru::NoDestruct<SafetyHookInline> g_hEnlightenSyncRadiosity{};
 ru::NoDestruct<SafetyHookInline> g_hSoundUpdate{};
 ru::NoDestruct<SafetyHookInline> g_hAcquireDxLock{};
 ru::NoDestruct<SafetyHookInline> g_hGeneralAlloc{};
@@ -400,6 +403,26 @@ void Hooked_MeshPollReads(void* self) {
     AddSubsystemTicks(SubsystemId::MeshRead, QueryQpcNow() - t0);
 }
 
+uint8_t Hooked_MeshFlushReads(void* self) {
+    const int64_t t0 = QueryQpcNow();
+    uint8_t r = 0;
+    {
+        PROF_ZONE("MeshStreaming::flushPendingMeshReads");
+        r = g_hMeshFlushReads->call<uint8_t>(self);
+    }
+    AddSubsystemTicks(SubsystemId::MeshRead, QueryQpcNow() - t0);
+    return r;
+}
+
+void Hooked_ShaderUpdateSolutions(void* self, uint64_t a2) {
+    const int64_t t0 = QueryQpcNow();
+    {
+        PROF_ZONE("ShaderSystem::updateSurfaceSolutions");
+        g_hShaderUpdateSolutions->call<void>(self, a2);
+    }
+    AddSubsystemTicks(SubsystemId::Streaming, QueryQpcNow() - t0);
+}
+
 void Hooked_MeshCreateBuffers(void* self, void* alloc, uint64_t a3, uint64_t a4) {
     const int64_t t0 = QueryQpcNow();
     {
@@ -443,6 +466,15 @@ void Hooked_EnlightenUpdate(void* self, void* renderCtx, uint32_t frameIdx) {
     {
         PROF_ZONE("EnlightenRenderer::drawUpdate");
         g_hEnlightenUpdate->call<void>(self, renderCtx, frameIdx);
+    }
+    AddSubsystemTicks(SubsystemId::Enlighten, QueryQpcNow() - t0);
+}
+
+void Hooked_EnlightenSyncRadiosity(void* self, int8_t skyDirty) {
+    const int64_t t0 = QueryQpcNow();
+    {
+        PROF_ZONE("EnlightenRuntime::syncRadiosityModifiers");
+        g_hEnlightenSyncRadiosity->call<void>(self, skyDirty);
     }
     AddSubsystemTicks(SubsystemId::Enlighten, QueryQpcNow() - t0);
 }
@@ -513,12 +545,15 @@ void InstallEngineProbes() noexcept {
     add(g_hVisualTerrainJobs,  0x140628600ULL, 0x140628FA7ULL, reinterpret_cast<void*>(&Hooked_VisualTerrainJobs),  "VisualTerrain::createUpdateJobs");
     add(g_hTexPollUploads,     0x1405B2050ULL, 0x1405B22B3ULL, reinterpret_cast<void*>(&Hooked_TexPollUploads),     "TextureStreaming::pollCompletedUploads");
     add(g_hDxTexUpload,        0x1405F7D40ULL, 0x1405F8124ULL, reinterpret_cast<void*>(&Hooked_DxTexUpload),        "DxTextureUploader::processPendingUploads");
-    add(g_hMeshPollReads,      0x1405DB360ULL, 0x1405DB37CULL, reinterpret_cast<void*>(&Hooked_MeshPollReads),      "MeshStreaming::pollCompletedReads");
-    add(g_hMeshCreateBuffers,  0x1405D5120ULL, 0x1405D528FULL, reinterpret_cast<void*>(&Hooked_MeshCreateBuffers),  "MeshLod::createBuffers");
-    add(g_hAsyncIoService,     0x140124150ULL, 0x140124183ULL, reinterpret_cast<void*>(&Hooked_AsyncIoService),     "AsyncIoManager::serviceChannel");
-    add(g_hDeferredCreate,     0x140271930ULL, 0x140271A27ULL, reinterpret_cast<void*>(&Hooked_DeferredCreate),     "DeferredMemberCreator::update");
-    add(g_hDeferredDestroy,    0x140271A30ULL, 0x140271A4CULL, reinterpret_cast<void*>(&Hooked_DeferredDestroy),    "DeferredMemberDestroyer::update");
-    add(g_hEnlightenUpdate,    0x14068E3A0ULL, 0x14068EF04ULL, reinterpret_cast<void*>(&Hooked_EnlightenUpdate),    "EnlightenRenderer::drawUpdate");
+    add(g_hMeshPollReads,         0x1405DB360ULL, 0x1405DB37CULL, reinterpret_cast<void*>(&Hooked_MeshPollReads),         "MeshStreaming::pollCompletedReads");
+    add(g_hMeshFlushReads,        0x1405BD1B0ULL, 0x1405BD4D3ULL, reinterpret_cast<void*>(&Hooked_MeshFlushReads),        "MeshStreaming::flushPendingMeshReads");
+    add(g_hMeshCreateBuffers,     0x1405D5120ULL, 0x1405D528FULL, reinterpret_cast<void*>(&Hooked_MeshCreateBuffers),     "MeshLod::createBuffers");
+    add(g_hShaderUpdateSolutions, 0x14060B010ULL, 0x14060B0B5ULL, reinterpret_cast<void*>(&Hooked_ShaderUpdateSolutions), "ShaderSystem::updateSurfaceSolutions");
+    add(g_hAsyncIoService,        0x140124150ULL, 0x140124183ULL, reinterpret_cast<void*>(&Hooked_AsyncIoService),        "AsyncIoManager::serviceChannel");
+    add(g_hDeferredCreate,        0x140271930ULL, 0x140271A27ULL, reinterpret_cast<void*>(&Hooked_DeferredCreate),        "DeferredMemberCreator::update");
+    add(g_hDeferredDestroy,       0x140271A30ULL, 0x140271A4CULL, reinterpret_cast<void*>(&Hooked_DeferredDestroy),       "DeferredMemberDestroyer::update");
+    add(g_hEnlightenUpdate,       0x14068E3A0ULL, 0x14068EF04ULL, reinterpret_cast<void*>(&Hooked_EnlightenUpdate),       "EnlightenRenderer::drawUpdate");
+    add(g_hEnlightenSyncRadiosity,0x140696840ULL, 0x14069686BULL, reinterpret_cast<void*>(&Hooked_EnlightenSyncRadiosity),"EnlightenRuntime::syncRadiosityModifiers");
     add(g_hSoundUpdate,        0x14034B630ULL, 0x14034B662ULL, reinterpret_cast<void*>(&Hooked_SoundUpdate),        "SoundManager::update", false);
     add(g_hAcquireDxLock,      0x1405E4A40ULL, 0x1405E4A6DULL, reinterpret_cast<void*>(&Hooked_AcquireDxLock),      "Dx11RenderDevice::acquireThreadOwnership");
     add(g_hGeneralAlloc,       0x14074B4B0ULL, 0x14074B559ULL, reinterpret_cast<void*>(&Hooked_GeneralAlloc),       "GeneralAllocator::alloc");
