@@ -956,14 +956,7 @@ ru::NoDestruct<SafetyHookInline> g_procAnimWindHelperHook{};
 ru::NoDestruct<SafetyHookMid> g_breakableLaunchClampMidHook{};
 ru::NoDestruct<SafetyHookMid> g_debrisActivateBudgetMidHook{};
 ru::NoDestruct<SafetyHookMid> g_debrisManagerUpdateMidHook{};
-ru::NoDestruct<SafetyHookMid> g_debrisRetryCapMidHook{};
 ru::NoDestruct<SafetyHookMid> g_debrisPollUninitGuardMidHook{};
-
-struct DebrisQueueTimingSlot {
-    std::atomic<uintptr_t> queuePtr{0ULL};
-    std::atomic<uint32_t>  dtBits{0u};
-};
-DebrisQueueTimingSlot g_debrisQueueTiming[2]{};
 
 struct MapRingTimestampSlot {
     uintptr_t entity;
@@ -2031,9 +2024,9 @@ void InstallUiAndWorldInterpolation() {
     //       for both spawned ClientDynamicModelEntity (*_banger) and ClientDebrisCluster pieces.
     //    b) sub_1401D0240 @ 0x1401D02E2: raise Havok debris activation budget from [2, 6] to [8, 16]/frame.
     //    c) DebrisManager::update (0x1401D1FD0) @ 0x1401D2041: poll Havok VFI transforms (0x1401D2780)
-    //       BEFORE pushing to MeshStreamingManager::setInstanceTransform (0x1401CFF90 -> 0x1405DB180) to remove 1-frame stale render lag,
-    //       and drain [DebrisSystem+0x100]->vt[2] (0x14055C770, hard-capped at 3/call) up to 4x/frame
-    //       while head (+0x30) != tail (+0x50) so up to 12 shards enter Havok per frame.
+    //       BEFORE pushing to MeshStreamingManager::setInstanceTransform (0x1401CFF90 -> 0x1405DB180)
+    //       to remove 1-frame stale render lag, and preserve the single vanilla [DebrisSystem+0x100]->vt[2]
+    //       drain call when the deque is non-empty.
     {
         constexpr uintptr_t kAddrBreakableLoadClamp   = 0x14026B6ECULL;
         constexpr uintptr_t kAddrBreakableLaunchHook  = 0x14026B6F5ULL;
@@ -2103,7 +2096,6 @@ void InstallUiAndWorldInterpolation() {
         constexpr uintptr_t kAddrDebrisMgrReorderHook = 0x1401D2041ULL;
         constexpr uintptr_t kAddrDebrisMgrPollVfi     = 0x1401D2780ULL;
         constexpr uintptr_t kAddrDebrisMgrPushPool    = 0x1401CFF90ULL;
-        constexpr uintptr_t kAddrDebrisQueueDrain     = 0x14055C770ULL;
         constexpr uint8_t   kSigDebrisMgrReorder[20]  = {
             0x0F, 0x28, 0xCE, 0x48, 0x8B, 0xCB, 0xE8, 0x44, 0xDF, 0xFF,
             0xFF, 0x48, 0x8B, 0x8B, 0x00, 0x01, 0x00, 0x00, 0x48, 0x8B,
@@ -2116,10 +2108,6 @@ void InstallUiAndWorldInterpolation() {
             0x48, 0x8B, 0xC4, 0x53, 0x56, 0x57, 0x41, 0x54,
             0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00, 0x0F,
         };
-        constexpr uint8_t kSigDebrisQueueDrain[16] = {
-            0x48, 0x89, 0x5C, 0x24, 0x18, 0x56, 0x41, 0x56,
-            0x41, 0x57, 0x48, 0x83, 0xEC, 0x40, 0x45, 0x33,
-        };
         if (ru::hooks::VerifyPrologueBytes(
                 kAddrDebrisMgrReorderHook, kSigDebrisMgrReorder, sizeof(kSigDebrisMgrReorder),
                 "DebrisManagerUpdateReorder") &&
@@ -2128,10 +2116,7 @@ void InstallUiAndWorldInterpolation() {
                 "DebrisManagerPollVfi") &&
             ru::hooks::VerifyPrologueBytes(
                 kAddrDebrisMgrPushPool, kSigDebrisMgrPushPool, sizeof(kSigDebrisMgrPushPool),
-                "DebrisManagerPushPool") &&
-            ru::hooks::VerifyPrologueBytes(
-                kAddrDebrisQueueDrain, kSigDebrisQueueDrain, sizeof(kSigDebrisQueueDrain),
-                "DebrisQueueDrain")) {
+                "DebrisManagerPushPool")) {
             TryInstallVerifiedMidHook(
                 kAddrDebrisMgrReorderHook,
                 0x1401D1FD0ULL,
@@ -2152,21 +2137,11 @@ void InstallUiAndWorldInterpolation() {
                     pollVfi(mgr, dt);
                     pushPool(mgr, dt);
 
-                    // Drain deferred Havok collision-layer re-enable queue ([mgr+0x100]->vt[2], 0x14055C770)
-                    // AT MOST ONCE per frame: sub_14055C770 re-pushes overlapping shards and permanently drops
-                    // them once retryByte reaches the cap (0x14055C83E), so multi-pass draining in a single
-                    // render frame burns all retries in 0 ms and permanently ghosts detached shards.
+                    // Vanilla calls [mgr+0x100]->vt[2] once after the pool push. Checking head != tail
+                    // avoids unnecessary indirect calls on the normally empty queue.
                     uintptr_t queuePtr = 0;
                     if (ru::seh::SafeReadPtr(ctx.rbx + 0x100ULL, queuePtr) &&
                         ru::seh::IsPlausibleUserPtr(queuePtr)) {
-                        uint8_t stateFlags = 0u;
-                        (void)ru::seh::SafeReadU8(ctx.rbx + 0xF0ULL, stateFlags);
-                        const size_t slotIdx = ((stateFlags & 4u) != 0u) ? 1u : 0u;
-                        uint32_t dtBits = 0u;
-                        std::memcpy(&dtBits, &dt, sizeof(dtBits));
-                        g_debrisQueueTiming[slotIdx].dtBits.store(dtBits, std::memory_order_relaxed);
-                        g_debrisQueueTiming[slotIdx].queuePtr.store(queuePtr, std::memory_order_release);
-
                         uintptr_t vtablePtr = 0;
                         uintptr_t drainVa   = 0;
                         uintptr_t head      = 0;
@@ -2188,50 +2163,6 @@ void InstallUiAndWorldInterpolation() {
                 },
                 g_debrisManagerUpdateMidHook,
                 "DebrisManagerUpdateReorder");
-        }
-
-        // Scale sub_14055C770's 3-retry overlap cap (0x14055C83E: `cmp byte ptr [rax+0xC], 3;
-        // jae 0x14055C916`) proportionally with client render / slow-mo dt so overlapping detached shards
-        // keep vanilla's 100 ms (3 ticks @ 30 Hz) separation window at 60/120/240 FPS and in slow-mo.
-        constexpr uintptr_t kAddrDebrisRetryCmpSite   = 0x14055C83EULL;
-        constexpr uintptr_t kAddrDebrisRetryKeep      = 0x14055C848ULL;
-        constexpr uintptr_t kAddrDebrisRetryDrop      = 0x14055C916ULL;
-        constexpr uint8_t   kSigDebrisRetryCmp[10]    = {
-            0x80, 0x78, 0x0C, 0x03,                   // cmp byte ptr [rax + 0xC], 3
-            0x0F, 0x83, 0xCE, 0x00, 0x00, 0x00,       // jae 0x14055C916
-        };
-        if (ru::hooks::VerifyPrologueBytes(
-                kAddrDebrisRetryCmpSite, kSigDebrisRetryCmp, sizeof(kSigDebrisRetryCmp),
-                "DebrisQueueRetryCap")) {
-            TryInstallVerifiedMidHook(
-                kAddrDebrisRetryCmpSite,
-                0x14055C770ULL,
-                0x14055C93FULL,
-                [](SafetyHookContext& ctx) {
-                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
-                    uint8_t retryCount = 3u;
-                    if (!ru::seh::IsPlausibleUserPtr(ctx.rax) ||
-                        !ru::seh::SafeReadU8(ctx.rax + 0x0CULL, retryCount)) {
-                        return;
-                    }
-                    uint8_t maxRetries = 3u;
-                    for (const DebrisQueueTimingSlot& slot : g_debrisQueueTiming) {
-                        if (slot.queuePtr.load(std::memory_order_acquire) == ctx.r14) {
-                            const uint32_t bits = slot.dtBits.load(std::memory_order_relaxed);
-                            float dt = 0.0f;
-                            std::memcpy(&dt, &bits, sizeof(dt));
-                            if (std::isfinite(dt) && dt > 1e-5f && dt < (1.0f / 30.0f) - 1e-4f) {
-                                const float scaled = std::ceil(0.10f / dt);
-                                const int clamped  = (std::clamp)(static_cast<int>(scaled), 3, 250);
-                                maxRetries = static_cast<uint8_t>(clamped);
-                            }
-                            break;
-                        }
-                    }
-                    ctx.rip = (retryCount >= maxRetries) ? kAddrDebrisRetryDrop : kAddrDebrisRetryKeep;
-                },
-                g_debrisRetryCapMidHook,
-                "DebrisQueueRetryCap");
         }
 
         // DebrisManager::pollPhysicsTransforms skips writing [rsp+0x20..0x5F] when
@@ -2367,7 +2298,7 @@ void InstallUiAndWorldInterpolation() {
     }
 
     ru::log::Info(
-        "UiAndWorldInterpolation: installed (ScreenEffect, TransformMultiplier, EmpTarget=%d, MenuInput=%d, UiRepeat=%d, MapUi=%d/%d/%d/%d/%d, HudBars=%d/%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/budget=%d/debrisOrder=%d/debrisRetry=%d).",
+        "UiAndWorldInterpolation: installed (ScreenEffect, TransformMultiplier, EmpTarget=%d, MenuInput=%d, UiRepeat=%d, MapUi=%d/%d/%d/%d/%d, HudBars=%d/%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/budget=%d/debrisOrder=%d).",
         static_cast<bool>(*g_targetSlotUpdateHook) ? 1 : 0,
         static_cast<bool>(*g_menuRenderRateInputMidHook) ? 1 : 0,
         static_cast<bool>(*g_uiInputRepeatMidHook) ? 1 : 0,
@@ -2389,8 +2320,7 @@ void InstallUiAndWorldInterpolation() {
         static_cast<bool>(*g_procAnimWindHelperHook) ? 1 : 0,
         static_cast<bool>(*g_breakableLaunchClampMidHook) ? 1 : 0,
         static_cast<bool>(*g_debrisActivateBudgetMidHook) ? 1 : 0,
-        static_cast<bool>(*g_debrisManagerUpdateMidHook) ? 1 : 0,
-        static_cast<bool>(*g_debrisRetryCapMidHook) ? 1 : 0);
+        static_cast<bool>(*g_debrisManagerUpdateMidHook) ? 1 : 0);
 }
 
 } // namespace ru::interp
