@@ -503,10 +503,12 @@ void OnStaticModelScaleFlagMid(SafetyHookContext& ctx) {
 double   g_deferredQpcToMs            = 0.0;
 double   g_lastDeferredUpdateMs       = 0.0;
 uint64_t g_lastDeferredFrameSeq       = 0ULL;
+uint64_t g_lastCreatorFrameSeq        = 0ULL;
 float    g_deferredFrameSpentMs       = 0.0f;
 float    g_deferredOvershootDebtMs    = 0.0f;
 uint32_t g_creatorStarveFrames        = 0u;
 uint32_t g_destroyerStarveFrames      = 0u;
+bool     g_creatorWasEmptyLastFrame   = true;
 float    g_nextCreatorBudgetTenthMs   = 30.0f;
 float    g_nextDestroyerBudgetTenthMs = 50.0f;
 
@@ -869,9 +871,11 @@ void RunPacedDeferredUpdater(
         g_deferredOvershootDebtMs    = 0.0f;
         g_deferredFrameSpentMs       = 0.0f;
         g_lastDeferredFrameSeq       = ru::state::GetMainFrameSequence();
+        g_lastCreatorFrameSeq        = g_lastDeferredFrameSeq;
         g_lastDeferredUpdateMs       = 0.0;
         g_creatorStarveFrames        = 0u;
         g_destroyerStarveFrames      = 0u;
+        g_creatorWasEmptyLastFrame   = true;
         g_nextCreatorBudgetTenthMs   = 30.0f;
         g_nextDestroyerBudgetTenthMs = 50.0f;
         if (hook) {
@@ -882,6 +886,12 @@ void RunPacedDeferredUpdater(
 
     const float combinedMs = (std::clamp)(frameMs * 0.20f, 0.8f, 3.0f);
     const uint64_t curFrameSeq = ru::state::GetMainFrameSequence();
+    if (isCreator && curFrameSeq != 0ULL) {
+        if (g_lastCreatorFrameSeq != 0ULL && curFrameSeq > g_lastCreatorFrameSeq + 1ULL) {
+            g_creatorWasEmptyLastFrame = true;
+        }
+        g_lastCreatorFrameSeq = curFrameSeq;
+    }
     const double nowMs = QueryNowMs();
     if (curFrameSeq != 0ULL) {
         if (g_lastDeferredFrameSeq == 0ULL || curFrameSeq > g_lastDeferredFrameSeq) {
@@ -905,10 +915,21 @@ void RunPacedDeferredUpdater(
     }
 
     if (!HasDeferredQueueItems(self)) {
+        if (isCreator) {
+            g_creatorWasEmptyLastFrame = true;
+        }
         g_lastDeferredUpdateMs = nowMs;
         if (hook) {
             hook.call<void>(self, info);
         }
+        return;
+    }
+
+    if (isCreator && g_creatorWasEmptyLastFrame) {
+        // Mirror vanilla DeferredMemberDestroyer's 1-frame initial delay so a freshly
+        // populated batch does not stack onto the SubLevel mount frame.
+        g_creatorWasEmptyLastFrame = false;
+        g_lastDeferredUpdateMs = nowMs;
         return;
     }
 
@@ -949,6 +970,9 @@ void RunPacedDeferredUpdater(
     const double t1        = QueryNowMs();
     const float  elapsedMs = (t1 > t0) ? static_cast<float>(t1 - t0) : 0.0f;
     g_lastDeferredUpdateMs = t1;
+    if (isCreator && !HasDeferredQueueItems(self)) {
+        g_creatorWasEmptyLastFrame = true;
+    }
 
     g_deferredFrameSpentMs += elapsedMs;
     if (elapsedMs > sliceMs) {
@@ -1018,10 +1042,12 @@ void InstallVfxPacingFixes() {
     }
     g_lastDeferredUpdateMs       = 0.0;
     g_lastDeferredFrameSeq       = 0ULL;
+    g_lastCreatorFrameSeq        = 0ULL;
     g_deferredFrameSpentMs       = 0.0f;
     g_deferredOvershootDebtMs    = 0.0f;
     g_creatorStarveFrames        = 0u;
     g_destroyerStarveFrames      = 0u;
+    g_creatorWasEmptyLastFrame   = true;
     g_nextCreatorBudgetTenthMs   = 30.0f;
     g_nextDestroyerBudgetTenthMs = 50.0f;
 
