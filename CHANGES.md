@@ -238,7 +238,7 @@ Upgrades anti-aliasing, resolution scaling, shadows, reflections, ambient occlus
 - Enables `WorldRenderSettings.ReadOnlyDepthEnable = 1` and marks `DecalVolumeRenderer`'s `RenderTargetSet` read-only to eliminate the redundant full-res depth copy
 
 ### 4.5. DirectX 11 RHI & Shader Optimizations
-- Precompiles mod HLSL shaders on a background worker into a hashed in-memory DXBC bytecode cache so first-frame render passes avoid synchronous `D3DCompile` stutters
+- Precompiles mod HLSL shaders on up to 6 normal-priority background workers (scaled by CPU core count with `busyWorkers`-aware spawning) into a hashed in-memory DXBC bytecode cache so first-frame render passes avoid synchronous `D3DCompile` stutters
 - Passes `D3D11_ASYNC_GETDATA_DONOTFLUSH` in `Dx11RenderDevice::beginFrameAndWaitGpuFence`'s spin loop to stop redundant per-iteration GPU command-buffer flushes
 - Restores DX11.1 constant buffer offsetting and `WRITE_NO_OVERWRITE` instancing (`Dx11RhiOpt`) to reduce CPU draw-submission overhead
   - fixes both `DxConstantBufferPool::releaseMapping` mutex leaks and initializes uninitialized `m_frameIndex` in `DxConstantBufferPool::ctor`
@@ -419,11 +419,13 @@ Adds native Single-Player pause, intro skipping, faster loading, save integrity 
 
 ### 10.3. Faster Loading & Asset Streaming
 - Accelerates loading and asset streaming (`LoadingFix`) to reduce load screens and UI mount hitches
-  - expands `CasBundleReadManager`'s decompression slice from 3 ms to 20 ms during loading screens, Hideout/Fast Travel gates, UI SubLevel mounts, and boot/FrontEnd
-  - refreshes Shard 0's budget timer after Shard 1 finishes so texture and mesh chunks cannot starve bundle mounts
-  - raises `TextureStreamingSettings` pending load/unload limits (`4 -> 64`) and `MeshStreamingSettings` pending load limit (`4 -> 16`) during loading windows and restores `4` in live driving to prevent sector upload hitches
-  - replaces 5-10 ms OS-quantum `fb::Thread::sleep` calls across 8 synchronous bundle-load polling loops with `SleepEx(0, TRUE)` and `SwitchToThread()`
-  - removes `UiLoadingScreen::show` and `::hide` 300 ms + 300 ms artificial holds and eliminates the delayed mid-gameplay loading-screen unmount hitch
+  - replaces `CasBundleReadManager`'s per-frame pump with a self-chaining `JobManager` worker using sync in-place LZ4 decompression and wake hooks (16 ms slice during occluded loading or shard 0 bundle work, 4 ms otherwise)
+  - fixes `AsyncIoManager` lost wakeups (`ioThreadLoop` pending check and `closeChannel` CV signal) and wakes the CAS worker directly on I/O completions
+  - pipelines `ServerSubLevel::step` with 16-deep lookahead pre-requests and same-tick ready pops
+  - accelerates local loopback `PacketSocket`, `TimeSync`, zero-`dt` handshake pumping (`Main::waitForServerJob`), and solo `ServerGameplayEntity` sync countdowns (`5.0 s -> 0.05 s`) while leaving remote AllDrive UDP connections untouched via per-peer route checks
+  - separates occluded loading bursts from live driving/Garage (`TextureStreamingSettings` `4 -> 64 [drive=32]`, `MeshStreamingSettings` `4 -> 16`, `TerrainStreamingSettings` `8 -> 64 [drive=16]`, and `OnlyWantedInPool = 0` spare-pool prefill outside loading bursts)
+  - replaces 5-10 ms OS-quantum `fb::Thread::sleep` calls across 8 synchronous bundle-load polling loops with alertable `SleepEx(0, TRUE)` and `SwitchToThread()`
+  - removes `UiLoadingScreen::show` and `::hide` 300 ms + 300 ms artificial holds and caches `LoadingScreenHost` in Compartment 2 across transitions
 
 ### 10.4. Save Hardening & Recovery
 - Hardens save games and adds automatic `.backup` recovery (`SaveIntegrityFix`) to prevent lost progress and save crashes
@@ -539,10 +541,11 @@ Fixes shipped physics, camera, particle, breakable debris, open-world streaming,
 - Replaces `GenericEntityRenderer::collectDrawLists`'s unchecked 256-entry stack buffer with a two-pass arena allocation and OOM NULL guard to prevent stack buffer overflows
 - Guards and paces `TextureStreamingManager` and `MeshStreamingManager` (`StreamingPoolFix`) to stop overflow crashes and driving upload hitches
   - compacts `TextureStreamingManager` dual-ended watermarks on unregister and register overflow, bounds-checks the pending upload queue, and rejects invalid handles on unregister
-  - fixes `TextureStreamingManager::processPendingUploads` bypassing its byte budget on sync creates and paces driving uploads to 2 MiB and 1.5 ms per frame while keeping loading bursts uncapped
+  - fixes `TextureStreamingManager::processPendingUploads` bypassing its byte budget on sync creates and paces driving uploads to 16 creates, 16 MiB, and 1.5 ms per frame while keeping loading bursts uncapped
+  - adds direct-to-wanted multi-mip stepping in `TextureStreamingManager::update_chunk6` with zero-eviction spare-pool prefill protection
   - bounds-checks `MeshStreamingManager` `m_meshSlots` (2,048) and `m_pendingStreamIn` (2,048)
 - Hardens terrain virtual texturing and streaming for high FPS and high-speed driving
-  - scales `TerrainTextureTree` and `TerrainStreamingTree` tile-retirement wait counts by render FPS (`6..20` frames) so the CPU never overwrites tiles the GPU is still sampling
+  - scales `TerrainTextureTree` and `TerrainStreamingTree` tile-retirement wait counts by render FPS (`6..20` frames) in Garage and driving (dropping to `2` frames during occluded loading bursts) so the CPU never overwrites tiles the GPU is still sampling
   - enforces high-FPS `VisualTerrainSettings` and `TerrainStreamingSettings` job/buffer floors to eliminate streaming stalls
   - caps `PatchSlotCount` at `736` (preventing `evictUnusedTiles` stack overflow) and `TextureClodFrameCount` at `15` (preventing 4-bit wrap)
   - zeroes `TerrainIndirectionTexture::init` CPU mips, initializes finite `-1e9f` cascade origins, and self-heals non-finite origins in `TerrainVtIndir` so clipmap population never stalls
