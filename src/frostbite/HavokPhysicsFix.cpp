@@ -193,17 +193,23 @@ constexpr uint8_t kSigVehicleContactCb[16] = {
 };
 
 // ============================================================================
-// 5. Effect-World Dynamic Model & Debris Shard Swept Collision (SimplePhysicsEntity::addToWorld)
-//    SimplePhysicsEntity::addToWorld (0x1405416D0..0x140541C60) downgrades
+// 5. Effect-World Dynamic Model & Debris Shard Swept Collision
+//    SimplePhysicsEntity::addToWorld (0x1405416D0..0x140541C60) keeps colliding
 //    ClientDynamicModelEntity bodies (flags & 0x200000) and DebrisCluster shards
 //    (flags & 0x10000, including InEffectWorldOnly 0x10000000 on layer 7) with
-//    motion == DYNAMIC (3) from HK_COLLIDABLE_QUALITY_MOVING (4) to
-//    HK_COLLIDABLE_QUALITY_DEBRIS_SIMPLE_TOI (3), which disables continuous
-//    collision against keyframed vehicle shadow hulls (quality 1 vs 3 maps to
-//    discrete-only). Keeping colliding dynamic models and debris shards at
-//    MOVING (4) restores swept TOI car-vs-prop hits while keeping terrain (USER=7)
-//    and prop/shard self-pairs discrete.
-//    In addition, collision-response fixes are applied at the same site:
+//    motion == DYNAMIC (3) at HK_COLLIDABLE_QUALITY_DEBRIS_SIMPLE_TOI (3).
+//    In stock Havok's 10x10 m_collisionQualityTable (dispatcher + 0x27D0),
+//    quality 3 vs 0 (FIXED) uses DEBRIS_SIMPLE_TOI (2) for cheap static world
+//    hits, while quality 3 vs 1 (KEYFRAMED) and 9 (KEYFRAMED_REPORTING) maps
+//    to DISCRETE (1), disabling swept TOI against keyframed vehicle hulls.
+//    Promoting bodies from 3 to 4 (MOVING) fixes vehicle hits but also turns
+//    (prop, FIXED) into CRITICAL (4), causing recursive static-world TOI solves
+//    during highway streaming wakeups.
+//    Instead, patch only the Client EffectWorld's m_collisionQualityTable at
+//    HavokSecondaryWorld::ctor (0x14051F0CC): flip (1,3)/(3,1)/(3,9)/(9,3)
+//    from 1 (DISCRETE) to 3 (MOVING) while keeping (3,0)/(0,3) at 2
+//    (DEBRIS_SIMPLE_TOI) and keeping props/shards at quality 3.
+//    In addition, collision-response fixes are applied at 0x140541B11:
 //    a) Zero vehicle secondaryBody (+0x38) friction (+0xCC) and restitution (+0xD0)
 //       to match primaryBody (RaceVehicle::ctor and RemoteRaceVehicle::ctor zero
 //       primaryBody only, leaving Effect-world shadow hulls bouncy and grippy).
@@ -214,6 +220,16 @@ constexpr uint8_t kSigVehicleContactCb[16] = {
 //       TOI impulses, and apply light aerodynamic damping floors at +0x214
 //       (m_linearDamping >= 0.5 /s) and +0x216 (m_angularDamping >= 1.5 /s).
 // ============================================================================
+
+constexpr uintptr_t kAddrEffectWorldCtorBegin        = 0x14051F000ULL;
+constexpr uintptr_t kAddrEffectWorldCtorEnd          = 0x14051F157ULL;
+constexpr uintptr_t kAddrEffectWorldDispatcherInitMid = 0x14051F0CCULL;
+
+constexpr uint8_t kSigEffectWorldDispatcherInit[15] = {
+    0x48, 0x8B, 0x07,                         // mov rax, qword ptr [rdi]
+    0x48, 0x8B, 0x88, 0xC8, 0x00, 0x00, 0x00, // mov rcx, qword ptr [rax + 0xC8]
+    0xE8, 0x05, 0xDC, 0x03, 0x00,             // call 0x14055CCE0
+};
 
 constexpr uintptr_t kAddrSimplePhysicsAddToWorldBegin = 0x1405416D0ULL;
 constexpr uintptr_t kAddrSimplePhysicsAddToWorldEnd   = 0x140541C60ULL;
@@ -232,6 +248,7 @@ ru::NoDestruct<SafetyHookMid>    g_clientWorkersHook{};
 ru::NoDestruct<SafetyHookMid>    g_serverWorkersHook{};
 ru::NoDestruct<SafetyHookInline> g_massContactCbHook{};
 ru::NoDestruct<SafetyHookInline> g_vehicleContactCbHook{};
+ru::NoDestruct<SafetyHookMid>    g_effectWorldQualityTableMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_dynamicModelQualityMidHook{};
 ru::hooks::StripedCallCounter    g_activeContactCalls{};
 CRITICAL_SECTION                 g_contactListenerCs{};
@@ -278,6 +295,73 @@ void OnHavokClientWorkersMid(SafetyHookContext& ctx) noexcept {
 void OnHavokServerWorkersMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeContactCalls);
     PatchPhysicsSettingsWorkersField(ctx.rax, 0x34ULL, "Server");
+}
+
+void OnEffectWorldQualityTableMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeContactCalls);
+    uintptr_t effectWorld = 0ULL;
+    uintptr_t dispatcher  = 0ULL;
+    if (!ru::seh::IsPlausibleUserPtr(ctx.rdi) ||
+        !ru::seh::SafeReadPtr(ctx.rdi, effectWorld) ||
+        !ru::seh::IsPlausibleUserPtr(effectWorld) ||
+        !ru::seh::SafeReadPtr(effectWorld + 0xC8ULL, dispatcher) ||
+        !ru::seh::IsPlausibleUserPtr(dispatcher)) {
+        return;
+    }
+
+    // hkpCollisionDispatcher::m_collisionQualityTable is a 10x10 row-major byte table
+    // at dispatcher + 0x27D0. Verify static-pair sentinels and target entries before writing.
+    constexpr uintptr_t kOffFixedVsDsToi      = 0x27D3ULL; // (0, 3) expected 2 (DEBRIS_SIMPLE_TOI)
+    constexpr uintptr_t kOffDsToiVsFixed      = 0x27EEULL; // (3, 0) expected 2 (DEBRIS_SIMPLE_TOI)
+    constexpr uintptr_t kOffKeyframedVsDsToi  = 0x27DDULL; // (1, 3) 1 -> 3 (MOVING)
+    constexpr uintptr_t kOffDsToiVsKeyframed  = 0x27EFULL; // (3, 1) 1 -> 3 (MOVING)
+    constexpr uintptr_t kOffDsToiVsKeyRep     = 0x27F7ULL; // (3, 9) 1 -> 3 (MOVING)
+    constexpr uintptr_t kOffKeyRepVsDsToi     = 0x282DULL; // (9, 3) 1 -> 3 (MOVING)
+    constexpr uint8_t   kQualityDiscrete      = 1u;
+    constexpr uint8_t   kQualitySimpleToi     = 2u;
+    constexpr uint8_t   kQualityMoving        = 3u;
+
+    uint8_t fixedDs = 0u;
+    uint8_t dsFixed = 0u;
+    uint8_t keyDs   = 0u;
+    uint8_t dsKey   = 0u;
+    uint8_t dsKrp   = 0u;
+    uint8_t krpDs   = 0u;
+    if (!ru::seh::SafeReadU8(dispatcher + kOffFixedVsDsToi, fixedDs) ||
+        !ru::seh::SafeReadU8(dispatcher + kOffDsToiVsFixed, dsFixed) ||
+        !ru::seh::SafeReadU8(dispatcher + kOffKeyframedVsDsToi, keyDs) ||
+        !ru::seh::SafeReadU8(dispatcher + kOffDsToiVsKeyframed, dsKey) ||
+        !ru::seh::SafeReadU8(dispatcher + kOffDsToiVsKeyRep, dsKrp) ||
+        !ru::seh::SafeReadU8(dispatcher + kOffKeyRepVsDsToi, krpDs)) {
+        log::Warn("HavokPhysicsFix: failed reading Client EffectWorld m_collisionQualityTable; skipping patch.");
+        return;
+    }
+
+    if (fixedDs != kQualitySimpleToi || dsFixed != kQualitySimpleToi ||
+        keyDs != kQualityDiscrete || dsKey != kQualityDiscrete ||
+        dsKrp != kQualityDiscrete || krpDs != kQualityDiscrete) {
+        log::Warn("HavokPhysicsFix: unexpected Client EffectWorld m_collisionQualityTable values "
+                  "(0,3)=%u (3,0)=%u (1,3)=%u (3,1)=%u (3,9)=%u (9,3)=%u; skipping patch.",
+                  static_cast<unsigned>(fixedDs),
+                  static_cast<unsigned>(dsFixed),
+                  static_cast<unsigned>(keyDs),
+                  static_cast<unsigned>(dsKey),
+                  static_cast<unsigned>(dsKrp),
+                  static_cast<unsigned>(krpDs));
+        return;
+    }
+
+    const bool ok =
+        ru::seh::WriteFieldSafeNoProtect<uint8_t>(dispatcher + kOffKeyframedVsDsToi, kQualityMoving) &&
+        ru::seh::WriteFieldSafeNoProtect<uint8_t>(dispatcher + kOffDsToiVsKeyframed, kQualityMoving) &&
+        ru::seh::WriteFieldSafeNoProtect<uint8_t>(dispatcher + kOffDsToiVsKeyRep, kQualityMoving) &&
+        ru::seh::WriteFieldSafeNoProtect<uint8_t>(dispatcher + kOffKeyRepVsDsToi, kQualityMoving);
+    if (ok) {
+        log::Info("HavokPhysicsFix: patched Client EffectWorld m_collisionQualityTable "
+                  "(3,1)/(1,3)/(3,9)/(9,3) 1 -> 3 (MOVING); (3,0)/(0,3) kept at 2 (DEBRIS_SIMPLE_TOI).");
+    } else {
+        log::Warn("HavokPhysicsFix: failed writing Client EffectWorld m_collisionQualityTable.");
+    }
 }
 
 bool IsVehicleShadowChassisAtAddToWorld(uintptr_t entityAddr, uintptr_t primaryBody) noexcept {
@@ -358,15 +442,15 @@ void OnDynamicModelQualityMid(SafetyHookContext& ctx) noexcept {
         return;
     }
 
-    // Only preserve HK_COLLIDABLE_QUALITY_MOVING (4) when SimplePhysicsEntity::addToWorld
-    // downgraded a colliding Effect-world ClientDynamicModelEntity (0x200000) or
-    // DebrisCluster shard (0x10000) with motion == DYNAMIC (3) to
-    // HK_COLLIDABLE_QUALITY_DEBRIS_SIMPLE_TOI (3).
+    // Keep colliding Effect-world ClientDynamicModelEntity (0x200000) and DebrisCluster
+    // shards (0x10000) with motion == DYNAMIC (3) at HK_COLLIDABLE_QUALITY_DEBRIS_SIMPLE_TOI (3)
+    // so static-world hits stay on DEBRIS_SIMPLE_TOI (2) while the EffectWorld quality table
+    // patch restores swept TOI against keyframed vehicles.
     if ((ctx.rsi & 0xFFFFFFFFULL) != 3ULL || (ctx.rcx & 0xFFULL) != 3ULL) {
         return;
     }
 
-    // Restrict prop/shard quality and motion adjustments strictly to the Client Effect World.
+    // Restrict prop/shard motion adjustments strictly to the Client Effect World.
     // On the Server (HavokPhysicsManager::vfunc_3() == 1), r15 remains the primary hkpWorld*.
     uintptr_t physMgr = 0ULL;
     uintptr_t innerMgr = 0ULL;
@@ -387,8 +471,6 @@ void OnDynamicModelQualityMid(SafetyHookContext& ctx) noexcept {
     if ((entityFlags & 0xF0u) == 0x30u &&
         (entityFlags & 0x210000u) != 0u &&
         (entityFlags & 0x400000u) == 0u) {
-        ctx.rcx = (ctx.rcx & ~0xFFULL) | 4ULL;
-
         if (ru::seh::IsPlausibleUserPtr(ctx.r13)) {
             // Raise m_maxAngularVelocity (hkUFloat8 at hkpRigidBody + 0x21B) from 0x44 (4.025 rad/s)
             // to 0x6A (50.266 rad/s) so tall props can absorb impacts into spin instead of stacked TOIs.
@@ -562,7 +644,16 @@ void InstallHavokPhysicsFix() {
         }
     }
 
+    // Install the EffectWorld m_collisionQualityTable patch and SimplePhysicsEntity::addToWorld
+    // response hook atomically so IsDynamicModelSweptCollisionEnabled() only activates when
+    // swept car-vs-prop TOI is actually restored.
     if (hooks::VerifyFunctionPdataContaining(
+            kAddrEffectWorldDispatcherInitMid,
+            kAddrEffectWorldCtorBegin,
+            kAddrEffectWorldCtorEnd,
+            "HavokSecondaryWorld::ctor(QualityTable)",
+            true) &&
+        hooks::VerifyFunctionPdataContaining(
             kAddrSimplePhysicsQualityWriteMid,
             kAddrSimplePhysicsAddToWorldBegin,
             kAddrSimplePhysicsAddToWorldEnd,
@@ -570,19 +661,30 @@ void InstallHavokPhysicsFix() {
             true)) {
         ru::hooks::HookTransaction qualityTx;
         qualityTx.SetDrainCounter(&g_activeContactCalls, 200);
-        if (qualityTx.AddMidVerified(
+        const bool qualityOk =
+            qualityTx.AddMidVerified(
+                g_effectWorldQualityTableMidHook,
+                kAddrEffectWorldDispatcherInitMid,
+                kSigEffectWorldDispatcherInit,
+                sizeof(kSigEffectWorldDispatcherInit),
+                &OnEffectWorldQualityTableMid,
+                "HavokSecondaryWorld::ctor(QualityTable)") &&
+            qualityTx.AddMidVerified(
                 g_dynamicModelQualityMidHook,
                 kAddrSimplePhysicsQualityWriteMid,
                 kSigSimplePhysicsQualityWrite,
                 sizeof(kSigSimplePhysicsQualityWrite),
                 &OnDynamicModelQualityMid,
-                "SimplePhysicsEntity::addToWorld(Quality)")) {
+                "SimplePhysicsEntity::addToWorld(Quality)");
+        if (qualityOk) {
             qualityTx.Commit();
             g_dynamicModelSweptEnabled.store(true, std::memory_order_release);
-            log::Info("HavokPhysicsFix: enabled Client Effect-world MOVING (TOI) quality, 50.3 rad/s spin cap, 0.5/1.5 damping floors for colliding props/shards, and zeroed vehicle secondaryBody friction/restitution.");
+            log::Info("HavokPhysicsFix: armed Client EffectWorld m_collisionQualityTable patch "
+                      "((3,1)/(1,3)/(3,9)/(9,3) -> 3, static pairs kept at 2), 50.3 rad/s spin cap, "
+                      "0.5/1.5 damping floors for colliding props/shards, and zeroed vehicle secondaryBody friction/restitution.");
         } else {
             qualityTx.Rollback();
-            log::Warn("HavokPhysicsFix: failed to install SimplePhysicsEntity::addToWorld(Quality); keeping default quality.");
+            log::Warn("HavokPhysicsFix: failed to install EffectWorld swept TOI hooks; keeping default quality table and response.");
         }
     }
 }
