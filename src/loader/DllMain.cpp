@@ -43,6 +43,7 @@
 #include "frostbite/JobSystemOpt.h"
 #include "frostbite/PathfindingFix.h"
 #include "frostbite/RendererParticleFix.h"
+#include "frostbite/ShaderSystemFix.h"
 #include "frostbite/StreamingPoolFix.h"
 #include "frostbite/TerrainVtFix.h"
 #include "frostbite/VegetationFix.h"
@@ -130,6 +131,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     { "VegetationFix",             [](const Config&) { frostbite::InstallVegetationFix(); } },
     { "EnlightenFix",              [](const Config&) { frostbite::InstallEnlightenFix(); } },
     { "CasBundleCacheFix",         [](const Config&) { frostbite::InstallCasBundleCacheFix(); } },
+    { "ShaderSystemFix",           [](const Config&) { frostbite::InstallShaderSystemFix(); } },
     { "StreamingPoolFix",          [](const Config&) { frostbite::InstallStreamingPoolFix(); } },
     { "RendererParticleFix",       [](const Config&) { frostbite::InstallRendererParticleFix(); } },
     { "HavokPhysicsFix",           [](const Config&) { frostbite::InstallHavokPhysicsFix(); } },

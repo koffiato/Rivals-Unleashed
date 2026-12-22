@@ -85,6 +85,7 @@ add_library(ru_common STATIC
     src/frostbite/JobSystemOpt.cpp
     src/frostbite/PathfindingFix.cpp
     src/frostbite/RendererParticleFix.cpp
+    src/frostbite/ShaderSystemFix.cpp
     src/frostbite/StreamingPoolFix.cpp
     src/frostbite/TerrainVtFix.cpp
     src/frostbite/VegetationFix.cpp
