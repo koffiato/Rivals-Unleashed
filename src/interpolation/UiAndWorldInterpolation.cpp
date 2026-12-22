@@ -9,6 +9,7 @@
 #include "core/SehMemory.h"
 #include "core/SideTable.h"
 #include "frostbite/BlueprintPatcher.h"
+#include "frostbite/HavokPhysicsFix.h"
 #include "frostbite/Types.h"
 #include "interpolation/CameraInterpolation.h"
 #include "interpolation/VehicleInterpolation.h"
@@ -954,6 +955,8 @@ ru::NoDestruct<SafetyHookMid> g_staticMeshProcAnimMidHook{};
 ru::NoDestruct<SafetyHookMid> g_staticMeshProcAnimSimpleMidHook{};
 ru::NoDestruct<SafetyHookInline> g_procAnimWindHelperHook{};
 ru::NoDestruct<SafetyHookMid> g_breakableLaunchClampMidHook{};
+ru::NoDestruct<SafetyHookMid> g_breakableSkipVelMidHook{};
+ru::NoDestruct<SafetyHookMid> g_breakableSkipShardMidHook{};
 ru::NoDestruct<SafetyHookMid> g_debrisActivateBudgetMidHook{};
 ru::NoDestruct<SafetyHookMid> g_debrisManagerUpdateMidHook{};
 ru::NoDestruct<SafetyHookMid> g_debrisPollUninitGuardMidHook{};
@@ -2021,7 +2024,13 @@ void InstallUiAndWorldInterpolation() {
 
     // 5. Breakables & Debris responsiveness fixes (SP & MP safe; all client-local Havok/Debris):
     //    a) sub_14026B680 @ 0x14026B6F5: raise 80 mph (35.7624 m/s) launch clamp to 110 m/s (~246 mph)
-    //       for both spawned ClientDynamicModelEntity (*_banger) and ClientDebrisCluster pieces.
+    //       only for ClientPartComponent (0x14026B633, detached vehicle parts), keeping vanilla 80 mph
+    //       for roadside ClientStaticModelGroupMember (0x14026B545) NoCollision props and splinters.
+    //       At 0x14026B7E0, skip the premature setLinearVelocity overwrite for colliding roadside
+    //       ClientDynamicModelEntity props ((flags & 0x200000) && !(flags & 0x400000)) when Effect-world
+    //       swept collision is active so the car shadow hull strikes the prop in the same tick.
+    //       At 0x14026B766, skip scatterDetachedShards for colliding roadside ClientDebrisCluster
+    //       instances (DebrisClusterData::NoCollision == 0) for the same reason.
     //    b) sub_1401D0240 @ 0x1401D02E2: raise Havok debris activation budget from [2, 6] to [8, 16]/frame.
     //    c) DebrisManager::update (0x1401D1FD0) @ 0x1401D2041: poll Havok VFI transforms (0x1401D2780)
     //       BEFORE pushing to MeshStreamingManager::setInstanceTransform (0x1401CFF90 -> 0x1405DB180)
@@ -2041,6 +2050,10 @@ void InstallUiAndWorldInterpolation() {
         const bool okClampConst =
             ru::seh::SafeReadF32(kAddrBreakableClampConst, vanillaClampMps) &&
             std::fabs(vanillaClampMps - 35.7624f) < 0.01f;
+        constexpr uintptr_t kRetAddrPartComponentVel       = 0x14026B633ULL;
+        constexpr uintptr_t kRetAddrStaticModelGroupVel    = 0x14026B545ULL;
+        // orig_rsp + 0x78 (push r14 + sub rsp, 0x70), shifted +8 by SafetyHookMid trampoline push.
+        constexpr uintptr_t kApplyDetachedVelRetAddrOffset = 0x78ULL + sizeof(uintptr_t);
         if (okClampConst &&
             ru::hooks::VerifyPrologueBytes(
                 kAddrBreakableLoadClamp, kSigBreakableLoadClamp, sizeof(kSigBreakableLoadClamp),
@@ -2054,6 +2067,11 @@ void InstallUiAndWorldInterpolation() {
                 0x14026B814ULL,
                 [](SafetyHookContext& ctx) {
                     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+                    uintptr_t retAddr = 0ULL;
+                    if (!ru::seh::SafeReadPtr(ctx.rsp + kApplyDetachedVelRetAddrOffset, retAddr) ||
+                        retAddr != kRetAddrPartComponentVel) {
+                        return;
+                    }
                     constexpr float kRaisedBreakableLaunchSpeedMps = 110.0f; // ~246 mph
                     if (std::isfinite(ctx.xmm8.f32[0]) && ctx.xmm8.f32[0] < kRaisedBreakableLaunchSpeedMps) {
                         ctx.xmm8.f32[0] = kRaisedBreakableLaunchSpeedMps;
@@ -2065,6 +2083,84 @@ void InstallUiAndWorldInterpolation() {
             ru::log::Warn(
                 "UiAndWorldInterpolation: BreakableLaunchClamp signature/const mismatch (const=%.4f); skipping.",
                 vanillaClampMps);
+        }
+
+        constexpr uintptr_t kAddrBreakableSetVelSite   = 0x14026B7E0ULL;
+        constexpr uintptr_t kAddrBreakableSetVelResume = 0x14026B7EEULL;
+        constexpr uint8_t   kSigBreakableSetVel[14]    = {
+            0x0F, 0x29, 0x4C, 0x24, 0x30,             // movaps xmmword ptr [rsp + 0x30], xmm1
+            0x48, 0x8B, 0x00,                         // mov rax, qword ptr [rax]
+            0xFF, 0x90, 0x70, 0x01, 0x00, 0x00,       // call qword ptr [rax + 0x170]
+        };
+        if (ru::hooks::VerifyPrologueBytes(
+                kAddrBreakableSetVelSite, kSigBreakableSetVel, sizeof(kSigBreakableSetVel),
+                "BreakableSkipVelOverwrite")) {
+            TryInstallVerifiedMidHook(
+                kAddrBreakableSetVelSite,
+                0x14026B6E3ULL,
+                0x14026B814ULL,
+                [](SafetyHookContext& ctx) {
+                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+                    if (!ru::frostbite::IsDynamicModelSweptCollisionEnabled()) {
+                        return;
+                    }
+                    uintptr_t retAddr = 0ULL;
+                    if (!ru::seh::SafeReadPtr(ctx.rsp + kApplyDetachedVelRetAddrOffset, retAddr) ||
+                        retAddr != kRetAddrStaticModelGroupVel) {
+                        return;
+                    }
+                    uint32_t physFlags = 0u;
+                    if (!ru::seh::IsPlausibleUserPtr(ctx.rcx) ||
+                        !ru::seh::SafeReadU32(ctx.rcx + 0x38ULL, physFlags)) {
+                        return;
+                    }
+                    if ((physFlags & 0xF0u) == 0x30u &&
+                        (physFlags & 0x200000u) != 0u &&
+                        (physFlags & 0x400000u) == 0u) {
+                        ctx.rip = kAddrBreakableSetVelResume;
+                    }
+                },
+                g_breakableSkipVelMidHook,
+                "BreakableSkipVelOverwrite");
+        }
+
+        constexpr uintptr_t kAddrBreakableScatterSite   = 0x14026B766ULL;
+        constexpr uintptr_t kAddrBreakableScatterResume = 0x14026B770ULL;
+        constexpr uint8_t   kSigBreakableScatter[10]    = {
+            0x0F, 0x29, 0x4C, 0x24, 0x20,             // movaps xmmword ptr [rsp + 0x20], xmm1
+            0xE8, 0x20, 0x09, 0xF6, 0xFF,             // call 0x1401CC090 (scatterDetachedShards)
+        };
+        if (ru::hooks::VerifyPrologueBytes(
+                kAddrBreakableScatterSite, kSigBreakableScatter, sizeof(kSigBreakableScatter),
+                "BreakableSkipShardScatter")) {
+            TryInstallVerifiedMidHook(
+                kAddrBreakableScatterSite,
+                0x14026B6E3ULL,
+                0x14026B814ULL,
+                [](SafetyHookContext& ctx) {
+                    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+                    if (!ru::frostbite::IsDynamicModelSweptCollisionEnabled()) {
+                        return;
+                    }
+                    uintptr_t retAddr = 0ULL;
+                    if (!ru::seh::SafeReadPtr(ctx.rsp + kApplyDetachedVelRetAddrOffset, retAddr) ||
+                        retAddr != kRetAddrStaticModelGroupVel) {
+                        return;
+                    }
+                    uintptr_t clusterData = 0ULL;
+                    uint8_t noCollision = 1u;
+                    if (!ru::seh::IsPlausibleUserPtr(ctx.rbx) ||
+                        !ru::seh::SafeReadPtr(ctx.rbx + 0x30ULL, clusterData) ||
+                        !ru::seh::IsPlausibleUserPtr(clusterData) ||
+                        !ru::seh::SafeReadU8(clusterData + 0x104ULL, noCollision)) {
+                        return;
+                    }
+                    if (noCollision == 0u) {
+                        ctx.rip = kAddrBreakableScatterResume;
+                    }
+                },
+                g_breakableSkipShardMidHook,
+                "BreakableSkipShardScatter");
         }
 
         constexpr uintptr_t kAddrDebrisBudgetHook   = 0x1401D02E2ULL;
@@ -2298,7 +2394,7 @@ void InstallUiAndWorldInterpolation() {
     }
 
     ru::log::Info(
-        "UiAndWorldInterpolation: installed (ScreenEffect, TransformMultiplier, EmpTarget=%d, MenuInput=%d, UiRepeat=%d, MapUi=%d/%d/%d/%d/%d, HudBars=%d/%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/budget=%d/debrisOrder=%d).",
+        "UiAndWorldInterpolation: installed (ScreenEffect, TransformMultiplier, EmpTarget=%d, MenuInput=%d, UiRepeat=%d, MapUi=%d/%d/%d/%d/%d, HudBars=%d/%d/%d/%d, ProcAnim rigid=%d/%d composite=%d/%d static=%d/%d helper=%d, Breakables launch=%d/skipVel=%d/skipShard=%d/budget=%d/debrisOrder=%d).",
         static_cast<bool>(*g_targetSlotUpdateHook) ? 1 : 0,
         static_cast<bool>(*g_menuRenderRateInputMidHook) ? 1 : 0,
         static_cast<bool>(*g_uiInputRepeatMidHook) ? 1 : 0,
@@ -2319,6 +2415,8 @@ void InstallUiAndWorldInterpolation() {
         static_cast<bool>(*g_staticMeshProcAnimSimpleMidHook) ? 1 : 0,
         static_cast<bool>(*g_procAnimWindHelperHook) ? 1 : 0,
         static_cast<bool>(*g_breakableLaunchClampMidHook) ? 1 : 0,
+        static_cast<bool>(*g_breakableSkipVelMidHook) ? 1 : 0,
+        static_cast<bool>(*g_breakableSkipShardMidHook) ? 1 : 0,
         static_cast<bool>(*g_debrisActivateBudgetMidHook) ? 1 : 0,
         static_cast<bool>(*g_debrisManagerUpdateMidHook) ? 1 : 0);
 }

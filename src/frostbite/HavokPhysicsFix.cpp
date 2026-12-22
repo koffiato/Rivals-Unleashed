@@ -15,7 +15,9 @@
 #pragma warning(pop)
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <type_traits>
 
 namespace ru::frostbite {
@@ -190,15 +192,51 @@ constexpr uint8_t kSigVehicleContactCb[16] = {
     0x56, 0x49, 0x8D, 0xAB, 0xA8, 0xF5, 0xFF, 0xFF,
 };
 
+// ============================================================================
+// 5. Effect-World Dynamic Model & Debris Shard Swept Collision (SimplePhysicsEntity::addToWorld)
+//    SimplePhysicsEntity::addToWorld (0x1405416D0..0x140541C60) downgrades
+//    ClientDynamicModelEntity bodies (flags & 0x200000) and DebrisCluster shards
+//    (flags & 0x10000, including InEffectWorldOnly 0x10000000 on layer 7) with
+//    motion == DYNAMIC (3) from HK_COLLIDABLE_QUALITY_MOVING (4) to
+//    HK_COLLIDABLE_QUALITY_DEBRIS_SIMPLE_TOI (3), which disables continuous
+//    collision against keyframed vehicle shadow hulls (quality 1 vs 3 maps to
+//    discrete-only). Keeping colliding dynamic models and debris shards at
+//    MOVING (4) restores swept TOI car-vs-prop hits while keeping terrain (USER=7)
+//    and prop/shard self-pairs discrete.
+//    In addition, collision-response fixes are applied at the same site:
+//    a) Zero vehicle secondaryBody (+0x38) friction (+0xCC) and restitution (+0xD0)
+//       to match primaryBody (RaceVehicle::ctor and RemoteRaceVehicle::ctor zero
+//       primaryBody only, leaving Effect-world shadow hulls bouncy and grippy).
+//    b) Strictly on the Client Effect World (r15 != primaryHkpWorld), raise
+//       colliding prop/shard m_maxAngularVelocity (+0x21B, hkUFloat8 LUT) from
+//       0x44 (4.025 rad/s) to 0x6A (50.266 rad/s, matching RaceVehicle) so tall
+//       signs and poles can tumble clear of the hood instead of eating stacked
+//       TOI impulses, and apply light aerodynamic damping floors at +0x214
+//       (m_linearDamping >= 0.5 /s) and +0x216 (m_angularDamping >= 1.5 /s).
+// ============================================================================
+
+constexpr uintptr_t kAddrSimplePhysicsAddToWorldBegin = 0x1405416D0ULL;
+constexpr uintptr_t kAddrSimplePhysicsAddToWorldEnd   = 0x140541C60ULL;
+constexpr uintptr_t kAddrSimplePhysicsQualityWriteMid = 0x140541B11ULL;
+
+constexpr uint8_t kSigSimplePhysicsQualityWrite[14] = {
+    0x41, 0x88, 0x4D, 0x4A, // mov byte ptr [r13 + 0x4a], cl
+    0x48, 0x8B, 0x4F, 0x50, // mov rcx, qword ptr [rdi + 0x50]
+    0x44, 0x8B, 0xCD,       // mov r9d, ebp
+    0x4D, 0x8B, 0xC5,       // mov r8, r13
+};
+
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookMid>    g_clientWorkersHook{};
 ru::NoDestruct<SafetyHookMid>    g_serverWorkersHook{};
 ru::NoDestruct<SafetyHookInline> g_massContactCbHook{};
 ru::NoDestruct<SafetyHookInline> g_vehicleContactCbHook{};
+ru::NoDestruct<SafetyHookMid>    g_dynamicModelQualityMidHook{};
 ru::hooks::StripedCallCounter    g_activeContactCalls{};
 CRITICAL_SECTION                 g_contactListenerCs{};
 std::atomic<bool>                g_contactCsInit{false};
+std::atomic<bool>                g_dynamicModelSweptEnabled{false};
 std::atomic<bool>                g_velZeroApplied[4]{};
 std::atomic<bool>                g_toiSizeApplied{false};
 std::atomic<bool>                g_spinTtasApplied[6]{};
@@ -240,6 +278,152 @@ void OnHavokClientWorkersMid(SafetyHookContext& ctx) noexcept {
 void OnHavokServerWorkersMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeContactCalls);
     PatchPhysicsSettingsWorkersField(ctx.rax, 0x34ULL, "Server");
+}
+
+bool IsVehicleShadowChassisAtAddToWorld(uintptr_t entityAddr, uintptr_t primaryBody) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(primaryBody)) {
+        return false;
+    }
+
+    float primaryFriction    = -1.0f;
+    float primaryRestitution = -1.0f;
+    if (!ru::seh::SafeReadF32(primaryBody + 0xCCULL, primaryFriction) ||
+        !ru::seh::SafeReadF32(primaryBody + 0xD0ULL, primaryRestitution) ||
+        primaryFriction != 0.0f ||
+        primaryRestitution != 0.0f) {
+        return false;
+    }
+
+    uint32_t primaryFilter = 0u;
+    if (!ru::seh::SafeReadU32(primaryBody + 0x4CULL, primaryFilter)) {
+        return false;
+    }
+    const uint32_t primaryLayer = primaryFilter & 0x1Fu;
+    if (primaryLayer != 0x10u && primaryLayer != 0x17u) {
+        return false;
+    }
+
+    uintptr_t entityData = 0ULL;
+    uintptr_t rbArray    = 0ULL;
+    uint32_t  rbCount    = 0u;
+    if (!ru::seh::SafeReadPtr(entityAddr + 0xC0ULL, entityData) ||
+        !ru::seh::IsPlausibleUserPtr(entityData) ||
+        !ru::seh::SafeReadPtr(entityData + 0x30ULL, rbArray) ||
+        !ru::seh::IsPlausibleUserPtr(rbArray) ||
+        !ru::seh::SafeReadU32(rbArray - sizeof(uint32_t), rbCount) ||
+        rbCount == 0u ||
+        rbCount > 64u) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < rbCount; ++i) {
+        uintptr_t rbData = 0ULL;
+        if (!ru::seh::SafeReadPtr(rbArray + static_cast<size_t>(i) * sizeof(uintptr_t), rbData) ||
+            !ru::seh::IsPlausibleUserPtr(rbData)) {
+            continue;
+        }
+        int32_t rbType = -1;
+        if (ru::seh::SafeReadI32(rbData + 0x18ULL, rbType) && rbType == 0) {
+            uint32_t collisionLayer = 0u;
+            return ru::seh::SafeReadU32(rbData + 0xD0ULL, collisionLayer) &&
+                   collisionLayer == 0x10u;
+        }
+    }
+    return false;
+}
+
+void OnDynamicModelQualityMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeContactCalls);
+    uint32_t entityFlags = 0u;
+    if (!ru::seh::IsPlausibleUserPtr(ctx.rdi) ||
+        !ru::seh::SafeReadU32(ctx.rdi + 0x38ULL, entityFlags)) {
+        return;
+    }
+
+    // Vehicle chassis (flags & 0xF0 == 0x10, primaryBody layer 0x10/0x17, CollisionLayer 0x10,
+    // and primaryBody friction/restitution already 0.0f): sync Effect-world secondaryBody
+    // friction (+0xCC) and restitution (+0xD0) to 0.0f to match primaryBody. Runs before the
+    // motion/quality check because vehicles do not use quality 3.
+    if ((entityFlags & 0xF0u) == 0x10u) {
+        if (IsVehicleShadowChassisAtAddToWorld(ctx.rdi, ctx.r13)) {
+            uintptr_t wrapperPtr = 0ULL;
+            uintptr_t secondaryBody = 0ULL;
+            if (ru::seh::SafeReadPtr(ctx.rdi + 0xF8ULL, wrapperPtr) &&
+                ru::seh::IsPlausibleUserPtr(wrapperPtr) &&
+                ru::seh::SafeReadPtr(wrapperPtr + 0x38ULL, secondaryBody) &&
+                ru::seh::IsPlausibleUserPtr(secondaryBody)) {
+                (void)ru::seh::WriteFieldSafeNoProtect<float>(secondaryBody + 0xCCULL, 0.0f);
+                (void)ru::seh::WriteFieldSafeNoProtect<float>(secondaryBody + 0xD0ULL, 0.0f);
+            }
+        }
+        return;
+    }
+
+    // Only preserve HK_COLLIDABLE_QUALITY_MOVING (4) when SimplePhysicsEntity::addToWorld
+    // downgraded a colliding Effect-world ClientDynamicModelEntity (0x200000) or
+    // DebrisCluster shard (0x10000) with motion == DYNAMIC (3) to
+    // HK_COLLIDABLE_QUALITY_DEBRIS_SIMPLE_TOI (3).
+    if ((ctx.rsi & 0xFFFFFFFFULL) != 3ULL || (ctx.rcx & 0xFFULL) != 3ULL) {
+        return;
+    }
+
+    // Restrict prop/shard quality and motion adjustments strictly to the Client Effect World.
+    // On the Server (HavokPhysicsManager::vfunc_3() == 1), r15 remains the primary hkpWorld*.
+    uintptr_t physMgr = 0ULL;
+    uintptr_t innerMgr = 0ULL;
+    uintptr_t primaryWorld = 0ULL;
+    if (!ru::seh::SafeReadPtr(ctx.rdi + 0x50ULL, physMgr) ||
+        !ru::seh::IsPlausibleUserPtr(physMgr) ||
+        !ru::seh::SafeReadPtr(physMgr + 0x50ULL, innerMgr) ||
+        !ru::seh::IsPlausibleUserPtr(innerMgr) ||
+        !ru::seh::SafeReadPtr(innerMgr + 0x38ULL, primaryWorld) ||
+        !ru::seh::IsPlausibleUserPtr(primaryWorld) ||
+        ctx.r15 == primaryWorld) {
+        return;
+    }
+
+    // Require Effect-world dynamic (0x30) + ClientDynamicModelEntity (0x200000) or
+    // DebrisCluster shard (0x10000, including InEffectWorldOnly 0x10000000 which still
+    // collides with vehicles and static geometry on layer 7), excluding only NoCollision (0x400000).
+    if ((entityFlags & 0xF0u) == 0x30u &&
+        (entityFlags & 0x210000u) != 0u &&
+        (entityFlags & 0x400000u) == 0u) {
+        ctx.rcx = (ctx.rcx & ~0xFFULL) | 4ULL;
+
+        if (ru::seh::IsPlausibleUserPtr(ctx.r13)) {
+            // Raise m_maxAngularVelocity (hkUFloat8 at hkpRigidBody + 0x21B) from 0x44 (4.025 rad/s)
+            // to 0x6A (50.266 rad/s) so tall props can absorb impacts into spin instead of stacked TOIs.
+            constexpr uint8_t kPropMaxAngVelU8 = 0x6Au;
+            uint8_t maxAngVelU8 = 0u;
+            if (ru::seh::SafeReadU8(ctx.r13 + 0x21BULL, maxAngVelU8) &&
+                maxAngVelU8 < kPropMaxAngVelU8) {
+                (void)ru::seh::WriteFieldSafeNoProtect<uint8_t>(ctx.r13 + 0x21BULL, kPropMaxAngVelU8);
+            }
+
+            // Apply aerodynamic damping floors (hkHalf = upper 16 bits of IEEE-754 float)
+            // at hkpRigidBody + 0x214 (m_linearDamping) and + 0x216 (m_angularDamping).
+            constexpr float    kMinLinearDamping     = 0.5f;
+            constexpr uint16_t kMinLinearDampHalf    = 0x3F00u;
+            constexpr float    kMinAngularDamping    = 1.5f;
+            constexpr uint16_t kMinAngularDampHalf   = 0x3FC0u;
+            uint32_t dampingPacked = 0u;
+            if (ru::seh::SafeReadU32(ctx.r13 + 0x214ULL, dampingPacked)) {
+                const uint16_t linDampHalf = static_cast<uint16_t>(dampingPacked & 0xFFFFu);
+                const uint16_t angDampHalf = static_cast<uint16_t>(dampingPacked >> 16);
+                const uint32_t linBits = static_cast<uint32_t>(linDampHalf) << 16;
+                const uint32_t angBits = static_cast<uint32_t>(angDampHalf) << 16;
+                float linDamp = 0.0f;
+                float angDamp = 0.0f;
+                std::memcpy(&linDamp, &linBits, sizeof(linDamp));
+                std::memcpy(&angDamp, &angBits, sizeof(angDamp));
+                if (std::isfinite(linDamp) && linDamp < kMinLinearDamping) {
+                    (void)ru::seh::WriteFieldSafeNoProtect<uint16_t>(ctx.r13 + 0x214ULL, kMinLinearDampHalf);
+                }
+                if (std::isfinite(angDamp) && angDamp < kMinAngularDamping) {
+                    (void)ru::seh::WriteFieldSafeNoProtect<uint16_t>(ctx.r13 + 0x216ULL, kMinAngularDampHalf);
+                }
+            }
+        }
+    }
 }
 
 void __fastcall Hooked_MassThresholdContactCb(void* self, const void* ev) {
@@ -377,6 +561,34 @@ void InstallHavokPhysicsFix() {
             log::Warn("HavokPhysicsFix: MT Havok worker verification failed; keeping single-threaded Client/Server worlds.");
         }
     }
+
+    if (hooks::VerifyFunctionPdataContaining(
+            kAddrSimplePhysicsQualityWriteMid,
+            kAddrSimplePhysicsAddToWorldBegin,
+            kAddrSimplePhysicsAddToWorldEnd,
+            "SimplePhysicsEntity::addToWorld(Quality)",
+            true)) {
+        ru::hooks::HookTransaction qualityTx;
+        qualityTx.SetDrainCounter(&g_activeContactCalls, 200);
+        if (qualityTx.AddMidVerified(
+                g_dynamicModelQualityMidHook,
+                kAddrSimplePhysicsQualityWriteMid,
+                kSigSimplePhysicsQualityWrite,
+                sizeof(kSigSimplePhysicsQualityWrite),
+                &OnDynamicModelQualityMid,
+                "SimplePhysicsEntity::addToWorld(Quality)")) {
+            qualityTx.Commit();
+            g_dynamicModelSweptEnabled.store(true, std::memory_order_release);
+            log::Info("HavokPhysicsFix: enabled Client Effect-world MOVING (TOI) quality, 50.3 rad/s spin cap, 0.5/1.5 damping floors for colliding props/shards, and zeroed vehicle secondaryBody friction/restitution.");
+        } else {
+            qualityTx.Rollback();
+            log::Warn("HavokPhysicsFix: failed to install SimplePhysicsEntity::addToWorld(Quality); keeping default quality.");
+        }
+    }
+}
+
+bool IsDynamicModelSweptCollisionEnabled() noexcept {
+    return g_dynamicModelSweptEnabled.load(std::memory_order_acquire);
 }
 
 } // namespace ru::frostbite
