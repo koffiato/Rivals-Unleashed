@@ -179,7 +179,4 @@ void PrecompileHlslShaderAsync(
     uint32_t flags = kD3dCompileOptLevel3,
     bool highPriority = true) noexcept;
 
-// Stops background precompilation and optionally releases cached DXBC blobs.
-// Pass inDllMain=true under DLL_PROCESS_DETACH to avoid waiting on threads under Loader Lock.
-
 } // namespace ru::display

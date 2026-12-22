@@ -5,6 +5,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <deque>
 #include <new>
@@ -143,6 +144,8 @@ struct PrecompileJob {
     uint32_t       flags = kD3dCompileOptLevel3;
 };
 
+constexpr uint32_t kMaxPrecompileWorkers = 6u;
+
 struct ShaderCacheState {
     SRWLOCK            lock = SRWLOCK_INIT;
     CONDITION_VARIABLE cv   = CONDITION_VARIABLE_INIT;
@@ -150,13 +153,15 @@ struct ShaderCacheState {
     std::unordered_set<ShaderCacheKey, ShaderCacheKeyHash>             queuedKeys;
     std::deque<PrecompileJob> highQueue;
     std::deque<PrecompileJob> lowQueue;
-    bool                      workerActive = false;
-    HANDLE                    workerThread = nullptr;
+    uint32_t                  activeWorkers      = 0u;
+    uint32_t                  busyWorkers        = 0u;
+    uint32_t                  maxWorkers         = 1u;
+    uint32_t                  batchWorkersPeak   = 0u;
+    uint32_t                  batchCompiledCount = 0u;
 };
 
 SRWLOCK                         g_stateInitLock = SRWLOCK_INIT;
 std::atomic<ShaderCacheState*>  g_cacheState{nullptr};
-std::atomic<bool>               g_precompileStop{false};
 
 ShaderCacheState* GetOrCreateCacheState() noexcept {
     ShaderCacheState* state = g_cacheState.load(std::memory_order_acquire);
@@ -168,6 +173,12 @@ ShaderCacheState* GetOrCreateCacheState() noexcept {
     if (state == nullptr) {
         state = new (std::nothrow) ShaderCacheState();
         if (state != nullptr) {
+            SYSTEM_INFO si{};
+            GetSystemInfo(&si);
+            state->maxWorkers = std::clamp(
+                static_cast<uint32_t>(si.dwNumberOfProcessors) / 2u,
+                1u,
+                kMaxPrecompileWorkers);
             g_cacheState.store(state, std::memory_order_release);
         }
     }
@@ -284,19 +295,11 @@ DWORD WINAPI ShaderPrecompileWorkerProc(LPVOID param) {
         return 0;
     }
 
-    uint32_t compiledCount = 0;
+    uint32_t localCompiled = 0u;
+    uint32_t totalCompiled = 0u;
+    uint32_t peakWorkers   = 0u;
 
     for (;;) {
-        if (g_precompileStop.load(std::memory_order_acquire)) {
-            AcquireSRWLockExclusive(&state->lock);
-            state->highQueue.clear();
-            state->lowQueue.clear();
-            state->queuedKeys.clear();
-            state->workerActive = false;
-            ReleaseSRWLockExclusive(&state->lock);
-            return 0;
-        }
-
         PrecompileJob job{};
         bool haveJob = false;
 
@@ -308,7 +311,16 @@ DWORD WINAPI ShaderPrecompileWorkerProc(LPVOID param) {
             } else if (!state->lowQueue.empty()) {
                 srcQueue = &state->lowQueue;
             } else {
-                state->workerActive = false;
+                state->batchCompiledCount += localCompiled;
+                if (state->activeWorkers > 0u) {
+                    --state->activeWorkers;
+                }
+                if (state->activeWorkers == 0u) {
+                    totalCompiled             = state->batchCompiledCount;
+                    peakWorkers               = state->batchWorkersPeak;
+                    state->batchCompiledCount = 0u;
+                    state->batchWorkersPeak   = 0u;
+                }
                 break;
             }
 
@@ -321,6 +333,7 @@ DWORD WINAPI ShaderPrecompileWorkerProc(LPVOID param) {
                 continue;
             }
             state->cache.emplace(job.key, CacheEntry{CacheEntryState::InProgress, nullptr});
+            ++state->busyWorkers;
             haveJob = true;
         }
         ReleaseSRWLockExclusive(&state->lock);
@@ -354,12 +367,15 @@ DWORD WINAPI ShaderPrecompileWorkerProc(LPVOID param) {
             /*logErrors=*/false);
 
         AcquireSRWLockExclusive(&state->lock);
+        if (state->busyWorkers > 0u) {
+            --state->busyWorkers;
+        }
         if (ok && blob != nullptr) {
             CacheEntry& entry = state->cache[job.key];
             SafeRelease(entry.blob);
             entry.blob  = blob;
             entry.state = CacheEntryState::Ready;
-            ++compiledCount;
+            ++localCompiled;
         } else {
             SafeRelease(blob);
             state->cache.erase(job.key);
@@ -368,8 +384,10 @@ DWORD WINAPI ShaderPrecompileWorkerProc(LPVOID param) {
         ReleaseSRWLockExclusive(&state->lock);
     }
 
-    if (compiledCount > 0u) {
-        log::Info("D3d11Helpers: background precompiled %u HLSL shader(s) into DXBC cache.", compiledCount);
+    if (totalCompiled > 0u) {
+        log::Info("D3d11Helpers: background precompiled %u HLSL shader(s) into DXBC cache (%u worker(s)).",
+                  totalCompiled,
+                  peakWorkers);
     }
     return 0;
 }
@@ -466,8 +484,7 @@ void PrecompileHlslShaderAsync(
     const D3D_SHADER_MACRO* defines,
     uint32_t flags,
     bool highPriority) noexcept {
-    if (g_precompileStop.load(std::memory_order_acquire) ||
-        source == nullptr || sourceLen == 0u || entryPoint == nullptr || target == nullptr) {
+    if (source == nullptr || sourceLen == 0u || entryPoint == nullptr || target == nullptr) {
         return;
     }
 
@@ -494,12 +511,10 @@ void PrecompileHlslShaderAsync(
         return;
     }
 
-    bool   spawnWorker = false;
-    HANDLE oldThread   = nullptr;
+    bool spawnWorker = false;
 
     AcquireSRWLockExclusive(&state->lock);
-    if (!g_precompileStop.load(std::memory_order_acquire) &&
-        state->cache.find(job.key) == state->cache.end() &&
+    if (state->cache.find(job.key) == state->cache.end() &&
         state->queuedKeys.find(job.key) == state->queuedKeys.end()) {
         try {
             state->queuedKeys.insert(job.key);
@@ -508,11 +523,16 @@ void PrecompileHlslShaderAsync(
             } else {
                 state->lowQueue.push_back(std::move(job));
             }
-            if (!state->workerActive) {
-                state->workerActive = true;
-                oldThread           = state->workerThread;
-                state->workerThread = nullptr;
-                spawnWorker         = true;
+            const size_t pendingJobs = state->highQueue.size() + state->lowQueue.size();
+            const size_t startingWorkers = (state->activeWorkers > state->busyWorkers)
+                                               ? static_cast<size_t>(state->activeWorkers - state->busyWorkers)
+                                               : 0u;
+            if (state->activeWorkers < state->maxWorkers && startingWorkers < pendingJobs) {
+                ++state->activeWorkers;
+                if (state->activeWorkers > state->batchWorkersPeak) {
+                    state->batchWorkersPeak = state->activeWorkers;
+                }
+                spawnWorker = true;
             }
         } catch (...) {
             // Non-fatal: foreground CompileHlslShader will still compile on demand.
@@ -520,31 +540,21 @@ void PrecompileHlslShaderAsync(
     }
     ReleaseSRWLockExclusive(&state->lock);
 
-    if (oldThread != nullptr) {
-        CloseHandle(oldThread);
-    }
-
     if (spawnWorker) {
-        HANDLE hThread = CreateThread(nullptr, 0, &ShaderPrecompileWorkerProc, state, CREATE_SUSPENDED, nullptr);
+        // Use normal priority so precompilation finishes during early boot before the
+        // first frame touches these shaders. The module is pinned for process lifetime.
+        HANDLE hThread = CreateThread(nullptr, 0, &ShaderPrecompileWorkerProc, state, 0, nullptr);
         if (hThread != nullptr) {
-            SetThreadPriority(hThread, THREAD_PRIORITY_BELOW_NORMAL);
-            bool stoppedBeforePublish = false;
-            AcquireSRWLockExclusive(&state->lock);
-            if (g_precompileStop.load(std::memory_order_acquire)) {
-                state->workerActive  = false;
-                stoppedBeforePublish = true;
-            } else {
-                state->workerThread = hThread;
-            }
-            ResumeThread(hThread);
-            ReleaseSRWLockExclusive(&state->lock);
-            if (stoppedBeforePublish) {
-                (void)WaitForSingleObject(hThread, 2000U);
-                CloseHandle(hThread);
-            }
+            CloseHandle(hThread);
         } else {
             AcquireSRWLockExclusive(&state->lock);
-            state->workerActive = false;
+            if (state->activeWorkers > 0u) {
+                --state->activeWorkers;
+            }
+            if (state->activeWorkers == 0u) {
+                state->batchCompiledCount = 0u;
+                state->batchWorkersPeak   = 0u;
+            }
             ReleaseSRWLockExclusive(&state->lock);
         }
     }
