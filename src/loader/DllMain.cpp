@@ -84,6 +84,12 @@
 #include <filesystem>
 #include <iterator>
 
+#if defined(RU_PROFILER_TARGET)
+namespace ru::profiler {
+void RegisterEmbeddedProfiler(const std::filesystem::path& exeDir);
+}
+#endif
+
 namespace ru::loader {
 namespace {
 
@@ -211,11 +217,13 @@ void InitializeAllSubsystems() {
         log::FormatLogLevel(cfg.logLevel),
         cfg.hangWatchdog ? 1 : 0);
 
+    ru::events::DispatchSubsystemPreInit();
     for (size_t i = 0; i < std::size(kSubsystems); ++i) {
         if (kSubsystems[i].init != nullptr) {
             kSubsystems[i].init(cfg);
         }
     }
+    ru::events::DispatchSubsystemPostInit();
 
     log::Info("All enabled Rivals-Unleashed subsystems initialized.");
     log::Flush();
@@ -271,6 +279,9 @@ void OnProcessAttach(HINSTANCE hinstDLL) {
     log::Init(exeDir / L"RivalsUnleashed.log", cfg.logLevel);
     log::Info("Rivals-Unleashed v" RU_VERSION_STRING " attached via %s (PID=%lu)", GetBuildTargetName(), GetCurrentProcessId());
     Config::FlushLoadDiagnostics();
+#if defined(RU_PROFILER_TARGET)
+    ru::profiler::RegisterEmbeddedProfiler(exeDir);
+#endif
 
     ru::events::RegisterOnCleanExit([]() {
         ru::seh::DumpFaultSummary();

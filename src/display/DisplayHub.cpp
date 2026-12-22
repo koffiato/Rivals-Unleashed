@@ -1502,6 +1502,9 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         }
     }
 
+    if ((Flags & DXGI_PRESENT_TEST) == 0u) {
+        ru::events::DispatchPresentSwapChain(pSwapChain, true);
+    }
     SyncAntiLag2StateBeforePresent(pSwapChain);
     const bool markedReflexPresent =
         ((Flags & DXGI_PRESENT_TEST) == 0u) && NotifyNvidiaReflexPresentStart();
@@ -1533,6 +1536,9 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         SetAntiLag2PresentOccluded(hr == DXGI_STATUS_OCCLUDED || deviceLost);
     }
     SyncAntiLag2StateAfterPresent(pSwapChain);
+    if ((Flags & DXGI_PRESENT_TEST) == 0u) {
+        ru::events::DispatchPresentSwapChain(pSwapChain, false);
+    }
     if (markedReflexPresent) {
         NotifyNvidiaReflexPresentEnd();
     }

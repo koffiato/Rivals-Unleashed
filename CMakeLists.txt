@@ -199,3 +199,135 @@ set_target_properties(rivals_asi PROPERTIES
     SUFFIX ".asi"
 )
 target_link_libraries(rivals_asi PRIVATE ru_common)
+
+# Optional profiler targets (excluded from default builds; zero impact on shipping binaries).
+add_library(tracy_client STATIC EXCLUDE_FROM_ALL
+    external/tracy/public/TracyClient.cpp
+)
+target_include_directories(tracy_client PUBLIC
+    ${CMAKE_SOURCE_DIR}/external/tracy/public
+)
+target_compile_definitions(tracy_client PUBLIC
+    TRACY_ENABLE
+    TRACY_MANUAL_LIFETIME
+    TRACY_DELAYED_INIT
+    TRACY_ON_DEMAND
+    TRACY_CALLSTACK=16
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+)
+target_link_libraries(tracy_client PUBLIC
+    ws2_32
+    dbghelp
+    advapi32
+    psapi
+)
+if(MSVC)
+    target_compile_options(tracy_client PRIVATE /w /Zc:threadSafeInit)
+    set_target_properties(tracy_client PROPERTIES
+        STATIC_LIBRARY_OPTIONS "$<$<CONFIG:Release>:/LTCG>"
+    )
+endif()
+
+add_library(ru_profiler STATIC EXCLUDE_FROM_ALL
+    src/profiler/HookProfiler.cpp
+    src/profiler/SymbolResolver.cpp
+    src/profiler/ProfilerCore.cpp
+    src/profiler/EngineProbes.cpp
+    src/profiler/GpuProfiler.cpp
+    src/profiler/HudOverlay.cpp
+)
+target_include_directories(ru_profiler PUBLIC
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_BINARY_DIR}/generated
+    ${CMAKE_SOURCE_DIR}/external/safetyhook
+    ${CMAKE_SOURCE_DIR}/external/tracy/public
+)
+target_compile_definitions(ru_profiler PUBLIC
+    RU_PROFILER_TARGET=1
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    _CRT_SECURE_NO_WARNINGS
+    UNICODE
+    _UNICODE
+)
+target_link_libraries(ru_profiler PUBLIC
+    tracy_client
+    safetyhook
+    d3d11
+    dxgi
+    dxguid
+    dbghelp
+    psapi
+    user32
+    gdi32
+    shell32
+    ole32
+)
+if(MSVC)
+    set_target_properties(ru_profiler PROPERTIES
+        STATIC_LIBRARY_OPTIONS "$<$<CONFIG:Release>:/LTCG>"
+    )
+endif()
+
+add_library(rivals_dinput8_profile SHARED EXCLUDE_FROM_ALL
+    src/loader/DllMain.cpp
+    src/loader/ProxyDInput8.cpp
+    src/loader/ProxyDInput8.def
+    src/loader/Version.rc
+    src/profiler/ProfilerEntry.cpp
+)
+target_compile_definitions(rivals_dinput8_profile PRIVATE
+    RU_PROXY_DINPUT8=1
+    RU_PROFILER_TARGET=1
+)
+set_target_properties(rivals_dinput8_profile PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "dinput8"
+    SUFFIX ".dll"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler"
+    PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler"
+)
+target_link_libraries(rivals_dinput8_profile PRIVATE
+    ru_common
+    ru_profiler
+)
+
+add_library(rivals_profiler_vanilla SHARED EXCLUDE_FROM_ALL
+    src/profiler/VanillaEntry.cpp
+    src/loader/ProxyDInput8.cpp
+    src/loader/ProxyDInput8.def
+    src/loader/Version.rc
+    src/core/Callbacks.cpp
+    src/core/Logger.cpp
+    src/core/Memory.cpp
+    src/core/SehMemory.cpp
+    src/core/HookTransaction.cpp
+    src/core/RuntimeState.cpp
+    src/display/D3d11Helpers.cpp
+)
+target_compile_definitions(rivals_profiler_vanilla PRIVATE
+    RU_PROXY_DINPUT8=1
+    RU_PROFILER_TARGET=1
+    RU_PROFILER_VANILLA=1
+)
+set_target_properties(rivals_profiler_vanilla PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "dinput8"
+    SUFFIX ".dll"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler/vanilla"
+    PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler/vanilla"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler/vanilla"
+)
+target_link_libraries(rivals_profiler_vanilla PRIVATE
+    ru_profiler
+    safetyhook
+    d3d11
+    dxgi
+    dxguid
+    user32
+    gdi32
+    shell32
+    ole32
+)

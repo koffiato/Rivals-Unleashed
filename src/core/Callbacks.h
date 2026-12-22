@@ -17,16 +17,35 @@ struct WndProcResult {
     intptr_t lresult = 0;
 };
 
-using VoidCallback           = void (*)();
-using WorldRenderSyncCallback = void (*)(const WorldRenderSyncEvent& evt);
-using PostProcessAoCallback  = void (*)(bool vbaoActive);
-using WndProcObserver        = WndProcResult (*)(void* hwnd, uint32_t msg, uintptr_t wParam, intptr_t lParam);
+using VoidCallback             = void (*)();
+using WorldRenderSyncCallback  = void (*)(const WorldRenderSyncEvent& evt);
+using PostProcessAoCallback    = void (*)(bool vbaoActive);
+using WndProcObserver          = WndProcResult (*)(void* hwnd, uint32_t msg, uintptr_t wParam, intptr_t lParam);
+using PresentSwapChainCallback = void (*)(void* swapChain, bool beforePresent);
+using MidHookWrapCallback      = void* (*)(uintptr_t target, void* origDetour, const char* label);
+using HookRecordCallback       = void (*)(uint8_t kind, uintptr_t target, const char* label);
 
 // Append-only, fixed-capacity, trivially destructible callback registries.
 // Safe to register during single-threaded bootstrap and dispatch concurrently.
 
 void RegisterOnPresentFrame(VoidCallback fn) noexcept;
 void DispatchPresentFrame() noexcept;
+
+void RegisterPresentSwapChainObserver(PresentSwapChainCallback fn) noexcept;
+void DispatchPresentSwapChain(void* swapChain, bool beforePresent) noexcept;
+
+void SetMidHookWrapCallback(MidHookWrapCallback fn) noexcept;
+void* WrapMidHookIfObserved(uintptr_t target, void* origDetour, const char* label) noexcept;
+
+// Hook kinds: 0 = Inline, 1 = Mid, 2 = Vtable.
+void SetHookRecordCallback(HookRecordCallback fn) noexcept;
+void NotifyHookInstalled(uint8_t kind, uintptr_t target, const char* label) noexcept;
+
+void RegisterSubsystemPreInit(VoidCallback fn) noexcept;
+void DispatchSubsystemPreInit() noexcept;
+
+void RegisterSubsystemPostInit(VoidCallback fn) noexcept;
+void DispatchSubsystemPostInit() noexcept;
 
 void RegisterOnPeriodicTick(VoidCallback fn) noexcept;
 void DispatchPeriodicTick() noexcept;

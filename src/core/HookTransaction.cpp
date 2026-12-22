@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "core/HookTransaction.h"
 
+#include "core/Callbacks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 
@@ -161,6 +162,7 @@ bool HookTransaction::AddInline(
     e.kind             = Kind::Inline;
     e.slotPtr          = &slot;
     e.target           = target;
+    e.label            = label;
     e.revertOnRollback = true;
     return true;
 }
@@ -196,7 +198,9 @@ bool HookTransaction::AddMid(
     if (target == 0 || detour == nullptr) {
         return false;
     }
-    auto res = safetyhook::MidHook::create(reinterpret_cast<void*>(target), detour);
+    auto* effectiveDetour = reinterpret_cast<safetyhook::MidHookFn>(
+        ru::events::WrapMidHookIfObserved(target, reinterpret_cast<void*>(detour), label));
+    auto res = safetyhook::MidHook::create(reinterpret_cast<void*>(target), effectiveDetour);
     if (!res) {
         ru::log::Error(
             "HookTransaction: SafetyHookMid failed for %s @ 0x%llX.",
@@ -209,6 +213,7 @@ bool HookTransaction::AddMid(
     e.kind             = Kind::Mid;
     e.slotPtr          = &slot;
     e.target           = target;
+    e.label            = label;
     e.revertOnRollback = true;
     return true;
 }
@@ -257,6 +262,7 @@ bool HookTransaction::AddVtablePatch(
     e.kind             = Kind::Vtable;
     e.target           = slotAddr;
     e.origPtr          = prev;
+    e.label            = label;
     e.revertOnRollback = (prev != nullptr && prev != newFunc);
     return true;
 }
@@ -294,6 +300,29 @@ bool HookTransaction::AddBytePatchVerified(
     e.revertOnRollback = !alreadyPatched;
     std::memcpy(e.origBytes, expected, size);
     return true;
+}
+
+void HookTransaction::Commit() noexcept {
+    if (m_committed) {
+        return;
+    }
+    m_committed = true;
+    for (size_t i = 0; i < m_count; ++i) {
+        const Entry& e = m_entries[i];
+        switch (e.kind) {
+            case Kind::Inline:
+                ru::events::NotifyHookInstalled(0u, e.target, e.label);
+                break;
+            case Kind::Mid:
+                ru::events::NotifyHookInstalled(1u, e.target, e.label);
+                break;
+            case Kind::Vtable:
+                ru::events::NotifyHookInstalled(2u, e.target, e.label);
+                break;
+            case Kind::Bytes:
+                break;
+        }
+    }
 }
 
 void HookTransaction::Rollback() noexcept {
@@ -397,6 +426,7 @@ bool InstallInlineHook(
             static_cast<unsigned long long>(target));
         return false;
     }
+    ru::events::NotifyHookInstalled(0u, target, label);
     return true;
 }
 
@@ -423,7 +453,9 @@ bool InstallMidHook(
     if (target == 0 || detour == nullptr) {
         return false;
     }
-    auto res = safetyhook::MidHook::create(reinterpret_cast<void*>(target), detour);
+    auto* effectiveDetour = reinterpret_cast<safetyhook::MidHookFn>(
+        ru::events::WrapMidHookIfObserved(target, reinterpret_cast<void*>(detour), label));
+    auto res = safetyhook::MidHook::create(reinterpret_cast<void*>(target), effectiveDetour);
     if (!res) {
         ru::log::Error(
             "HookTransaction: SafetyHookMid failed for %s @ 0x%llX.",
@@ -432,6 +464,7 @@ bool InstallMidHook(
         return false;
     }
     slot = std::move(*res);
+    ru::events::NotifyHookInstalled(1u, target, label);
     return true;
 }
 

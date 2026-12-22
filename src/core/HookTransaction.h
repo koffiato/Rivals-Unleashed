@@ -215,7 +215,7 @@ public:
         size_t size,
         const char* label) noexcept;
 
-    void Commit() noexcept { m_committed = true; }
+    void Commit() noexcept;
     void Rollback() noexcept;
 
 private:
@@ -227,13 +227,14 @@ private:
     };
 
     struct Entry {
-        Kind      kind = Kind::Inline;
-        void*     slotPtr = nullptr;
-        uintptr_t target = 0;
-        void*     origPtr = nullptr;
-        uint8_t   origBytes[32]{};
-        size_t    byteLen = 0;
-        bool      revertOnRollback = true;
+        Kind        kind = Kind::Inline;
+        void*       slotPtr = nullptr;
+        uintptr_t   target = 0;
+        void*       origPtr = nullptr;
+        const char* label = nullptr;
+        uint8_t     origBytes[32]{};
+        size_t      byteLen = 0;
+        bool        revertOnRollback = true;
     };
 
     Entry                  m_entries[kMaxEntries]{};

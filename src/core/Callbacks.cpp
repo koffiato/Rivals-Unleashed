@@ -43,20 +43,27 @@ struct CallbackList {
     }
 };
 
-constexpr size_t kMaxPresentCallbacks     = 16u;
-constexpr size_t kMaxPeriodicCallbacks    = 16u;
-constexpr size_t kMaxWorldRenderCallbacks = 16u;
-constexpr size_t kMaxPostProcessCallbacks = 16u;
-constexpr size_t kMaxWndProcObservers     = 8u;
-constexpr size_t kMaxCleanExitCallbacks   = 16u;
+constexpr size_t kMaxPresentCallbacks          = 16u;
+constexpr size_t kMaxPresentSwapChainCallbacks = 8u;
+constexpr size_t kMaxPeriodicCallbacks         = 16u;
+constexpr size_t kMaxWorldRenderCallbacks      = 16u;
+constexpr size_t kMaxPostProcessCallbacks      = 16u;
+constexpr size_t kMaxWndProcObservers          = 8u;
+constexpr size_t kMaxCleanExitCallbacks        = 16u;
+constexpr size_t kMaxLifecycleCallbacks        = 8u;
 
-CallbackList<VoidCallback, kMaxPresentCallbacks>               g_presentCallbacks{};
-CallbackList<VoidCallback, kMaxPeriodicCallbacks>              g_periodicCallbacks{};
-CallbackList<WorldRenderSyncCallback, kMaxWorldRenderCallbacks> g_worldRenderCallbacks{};
-CallbackList<PostProcessAoCallback, kMaxPostProcessCallbacks>  g_postProcessCallbacks{};
-CallbackList<WndProcObserver, kMaxWndProcObservers>            g_wndProcObservers{};
-CallbackList<VoidCallback, kMaxCleanExitCallbacks>             g_cleanExitCallbacks{};
-std::atomic<bool>                                              g_cleanExitDispatched{false};
+CallbackList<VoidCallback, kMaxPresentCallbacks>                           g_presentCallbacks{};
+CallbackList<PresentSwapChainCallback, kMaxPresentSwapChainCallbacks>      g_presentSwapChainCallbacks{};
+CallbackList<VoidCallback, kMaxPeriodicCallbacks>                          g_periodicCallbacks{};
+CallbackList<WorldRenderSyncCallback, kMaxWorldRenderCallbacks>            g_worldRenderCallbacks{};
+CallbackList<PostProcessAoCallback, kMaxPostProcessCallbacks>              g_postProcessCallbacks{};
+CallbackList<WndProcObserver, kMaxWndProcObservers>                        g_wndProcObservers{};
+CallbackList<VoidCallback, kMaxCleanExitCallbacks>                         g_cleanExitCallbacks{};
+CallbackList<VoidCallback, kMaxLifecycleCallbacks>                         g_subsystemPreInitCallbacks{};
+CallbackList<VoidCallback, kMaxLifecycleCallbacks>                         g_subsystemPostInitCallbacks{};
+std::atomic<MidHookWrapCallback>                                           g_midHookWrapCallback{nullptr};
+std::atomic<HookRecordCallback>                                            g_hookRecordCallback{nullptr};
+std::atomic<bool>                                                          g_cleanExitDispatched{false};
 
 } // namespace
 
@@ -66,6 +73,58 @@ void RegisterOnPresentFrame(VoidCallback fn) noexcept {
 
 void DispatchPresentFrame() noexcept {
     g_presentCallbacks.ForEach([](VoidCallback fn) { fn(); });
+}
+
+void RegisterPresentSwapChainObserver(PresentSwapChainCallback fn) noexcept {
+    g_presentSwapChainCallbacks.Register(fn);
+}
+
+void DispatchPresentSwapChain(void* swapChain, bool beforePresent) noexcept {
+    g_presentSwapChainCallbacks.ForEach([swapChain, beforePresent](PresentSwapChainCallback fn) {
+        fn(swapChain, beforePresent);
+    });
+}
+
+void SetMidHookWrapCallback(MidHookWrapCallback fn) noexcept {
+    g_midHookWrapCallback.store(fn, std::memory_order_release);
+}
+
+void* WrapMidHookIfObserved(uintptr_t target, void* origDetour, const char* label) noexcept {
+    const MidHookWrapCallback fn = g_midHookWrapCallback.load(std::memory_order_acquire);
+    if (fn != nullptr) {
+        void* wrapped = fn(target, origDetour, label);
+        if (wrapped != nullptr) {
+            return wrapped;
+        }
+    }
+    return origDetour;
+}
+
+void SetHookRecordCallback(HookRecordCallback fn) noexcept {
+    g_hookRecordCallback.store(fn, std::memory_order_release);
+}
+
+void NotifyHookInstalled(uint8_t kind, uintptr_t target, const char* label) noexcept {
+    const HookRecordCallback fn = g_hookRecordCallback.load(std::memory_order_acquire);
+    if (fn != nullptr) {
+        fn(kind, target, label);
+    }
+}
+
+void RegisterSubsystemPreInit(VoidCallback fn) noexcept {
+    g_subsystemPreInitCallbacks.Register(fn);
+}
+
+void DispatchSubsystemPreInit() noexcept {
+    g_subsystemPreInitCallbacks.ForEach([](VoidCallback fn) { fn(); });
+}
+
+void RegisterSubsystemPostInit(VoidCallback fn) noexcept {
+    g_subsystemPostInitCallbacks.Register(fn);
+}
+
+void DispatchSubsystemPostInit() noexcept {
+    g_subsystemPostInitCallbacks.ForEach([](VoidCallback fn) { fn(); });
 }
 
 void RegisterOnPeriodicTick(VoidCallback fn) noexcept {
