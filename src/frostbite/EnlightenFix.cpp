@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <type_traits>
@@ -126,6 +127,44 @@ constexpr uint8_t kSigDetectCpuSimdProlog[16] = {
     0x05, 0xF3, 0xB1, 0xCE, 0x00, 0x48, 0x33, 0xC4,
 };
 
+// Verified EnlightenRuntime::addDynamicEnlightenEntity / syncRadiosityModifiers sites:
+// - addDynamicEnlightenEntity chunk 0 (.pdata 0x140688BE0..0x140688C22)
+// - addDynamicEnlightenEntity chunk 4 (.pdata 0x140688E21..0x140688E2D):
+//     0x140688E21: C6 40 28 01  mov byte ptr [rax+0x28], 1 (sets global shaderDb dirty)
+// - syncRadiosityModifiers chunk 0 (.pdata 0x140696840..0x14069686B)
+constexpr uintptr_t kAddrAddDynEnlightenBegin        = 0x140688BE0ULL;
+constexpr uintptr_t kAddrAddDynEnlightenEnd          = 0x140688C22ULL;
+constexpr uintptr_t kAddrAddDynEnlightenDirtySite    = 0x140688E21ULL;
+constexpr uintptr_t kAddrAddDynEnlightenDirtyEnd     = 0x140688E2DULL;
+constexpr uintptr_t kAddrSyncRadiosityBegin          = 0x140696840ULL;
+constexpr uintptr_t kAddrSyncRadiosityEnd            = 0x14069686BULL;
+
+constexpr uintptr_t kAddrSetClusterAlbedoConstColour = 0x140D21930ULL;
+constexpr uintptr_t kAddrSetClusterAlbedoConstEnd    = 0x140D219CAULL;
+constexpr uintptr_t kAddrGetAreaLightId              = 0x140D20B40ULL;
+constexpr uintptr_t kAddrGetAreaLightIdEnd           = 0x140D20BC4ULL;
+constexpr uintptr_t kAddrSetAreaLightColour          = 0x140D218B0ULL;
+constexpr uintptr_t kAddrSetAreaLightColourEnd       = 0x140D21923ULL;
+constexpr uintptr_t kAddrEndClusterAlbedoWorkspace   = 0x140D20400ULL;
+constexpr uintptr_t kAddrEndClusterAlbedoWsEnd       = 0x140D2049EULL;
+
+constexpr uintptr_t kOffEnlightenShaderDb            = 0x03C0ULL;
+constexpr uintptr_t kOffEnlightenSettings            = 0x03C8ULL;
+constexpr uintptr_t kOffEnlightenSkyColor            = 0x03E0ULL;
+constexpr uintptr_t kOffEnlightenDynEntitiesBeg      = 0x04A0ULL;
+constexpr uintptr_t kOffEnlightenDynEntitiesEnd      = 0x04A8ULL;
+constexpr uintptr_t kOffEnlightenModifiersBeg        = 0x0540ULL;
+constexpr uintptr_t kOffEnlightenModifiersEnd        = 0x0548ULL;
+constexpr uintptr_t kStrideEnlightenModifier         = 0x0030ULL;
+constexpr uintptr_t kStrideEnlightenSystemInst       = 0x1B90ULL;
+constexpr uint64_t  kEnlightenSkyMaterialId          = 0x3039ULL;
+constexpr size_t    kMaxDirtyEnlightenEntries        = 64u;
+
+using FnSetClusterAlbedoConstColour = void(__fastcall*)(void* inputWs, uint64_t matId, const float* color);
+using FnGetAreaLightId              = uint16_t(__fastcall*)(void* inputWs, uint64_t matId);
+using FnSetAreaLightColour          = void(__fastcall*)(void* inputWs, uint16_t lightId, const float* color);
+using FnEndClusterAlbedoWorkspace   = void(__fastcall*)(void* clusterAlbedoWs, void* inputWs);
+
 constexpr uintptr_t kGlobalDx11RenderDevice   = 0x141D37498ULL;
 constexpr uintptr_t kOffDx11DeviceImmCtx      = 0x00F8ULL; // ID3D11DeviceContext* (verified @ 0x1405EA232)
 constexpr uintptr_t kOffDx11CtxD3dContext     = 0x0018ULL; // ID3D11DeviceContext* (verified @ 0x1405F64B9)
@@ -169,7 +208,18 @@ ru::NoDestruct<SafetyHookMid>    g_radiosityWaitMidHook{};
 ru::NoDestruct<SafetyHookMid>    g_enlightenRemoveDbMidHook{};
 ru::NoDestruct<SafetyHookInline> g_enlightenDtorHook{};
 ru::NoDestruct<SafetyHookInline> g_detectCpuSimdHook{};
+ru::NoDestruct<SafetyHookInline> g_addDynEnlightenHook{};
+ru::NoDestruct<SafetyHookInline> g_syncRadiosityHook{};
 std::atomic<uint32_t>            g_cachedCpuSimdFlags{0xFFFFFFFFu};
+
+struct DirtyEnlightenEntry {
+    uintptr_t runtime = 0ULL;
+    uintptr_t entity  = 0ULL;
+};
+SRWLOCK                                                g_dirtyEnlightenLock = SRWLOCK_INIT;
+std::array<DirtyEnlightenEntry, kMaxDirtyEnlightenEntries> g_dirtyEnlightenEntries{};
+size_t                                                 g_dirtyEnlightenCount = 0u;
+bool                                                   g_dirtyEnlightenOverflow = false;
 std::atomic<uint32_t>            g_activeEnlightenCalls{0u};
 std::atomic<uint32_t>            g_initializedTexCount{0u};
 std::atomic<bool>                g_warnedOversized{false};
@@ -702,9 +752,358 @@ void OnRadiosityWaitMid(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void RecordDirtyEnlightenEntity(uintptr_t runtimeAddr, uintptr_t entityAddr) noexcept {
+    AcquireSRWLockExclusive(&g_dirtyEnlightenLock);
+    bool found = false;
+    for (size_t i = 0u; i < g_dirtyEnlightenCount; ++i) {
+        if (g_dirtyEnlightenEntries[i].runtime == runtimeAddr &&
+            g_dirtyEnlightenEntries[i].entity == entityAddr) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        if (g_dirtyEnlightenCount < kMaxDirtyEnlightenEntries) {
+            g_dirtyEnlightenEntries[g_dirtyEnlightenCount++] = { runtimeAddr, entityAddr };
+        } else {
+            g_dirtyEnlightenOverflow = true;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_dirtyEnlightenLock);
+}
+
+void RemoveDirtyEnlightenEntity(uintptr_t runtimeAddr, uintptr_t entityAddr) noexcept {
+    AcquireSRWLockExclusive(&g_dirtyEnlightenLock);
+    for (size_t i = 0u; i < g_dirtyEnlightenCount;) {
+        if (g_dirtyEnlightenEntries[i].runtime == runtimeAddr &&
+            g_dirtyEnlightenEntries[i].entity == entityAddr) {
+            g_dirtyEnlightenEntries[i] = g_dirtyEnlightenEntries[--g_dirtyEnlightenCount];
+        } else {
+            ++i;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_dirtyEnlightenLock);
+}
+
+void RemoveAllDirtyEnlightenForRuntime(uintptr_t runtimeAddr) noexcept {
+    AcquireSRWLockExclusive(&g_dirtyEnlightenLock);
+    for (size_t i = 0u; i < g_dirtyEnlightenCount;) {
+        if (g_dirtyEnlightenEntries[i].runtime == runtimeAddr) {
+            g_dirtyEnlightenEntries[i] = g_dirtyEnlightenEntries[--g_dirtyEnlightenCount];
+        } else {
+            ++i;
+        }
+    }
+    if (g_dirtyEnlightenCount == 0u) {
+        g_dirtyEnlightenOverflow = false;
+    }
+    ReleaseSRWLockExclusive(&g_dirtyEnlightenLock);
+}
+
+size_t PopDirtyEnlightenForRuntime(
+    uintptr_t runtimeAddr,
+    std::array<uintptr_t, kMaxDirtyEnlightenEntries>& outEntities,
+    bool& outOverflow) noexcept {
+    size_t popped = 0u;
+    AcquireSRWLockExclusive(&g_dirtyEnlightenLock);
+    outOverflow = g_dirtyEnlightenOverflow;
+    for (size_t i = 0u; i < g_dirtyEnlightenCount;) {
+        if (g_dirtyEnlightenEntries[i].runtime == runtimeAddr) {
+            if (popped < outEntities.size()) {
+                outEntities[popped++] = g_dirtyEnlightenEntries[i].entity;
+            } else {
+                outOverflow = true;
+            }
+            g_dirtyEnlightenEntries[i] = g_dirtyEnlightenEntries[--g_dirtyEnlightenCount];
+        } else {
+            ++i;
+        }
+    }
+    if (g_dirtyEnlightenCount == 0u) {
+        g_dirtyEnlightenOverflow = false;
+    }
+    ReleaseSRWLockExclusive(&g_dirtyEnlightenLock);
+    return popped;
+}
+
+void __fastcall Hooked_AddDynamicEnlightenEntity(void* runtimePtr, void* entityPtr) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEnlightenCalls);
+    g_addDynEnlightenHook->call<void>(runtimePtr, entityPtr);
+    const uintptr_t runtimeAddr = reinterpret_cast<uintptr_t>(runtimePtr);
+    const uintptr_t entityAddr  = reinterpret_cast<uintptr_t>(entityPtr);
+    if (ru::seh::IsPlausibleUserPtr(runtimeAddr) && ru::seh::IsPlausibleUserPtr(entityAddr)) {
+        RecordDirtyEnlightenEntity(runtimeAddr, entityAddr);
+    }
+}
+
+void ApplyRadiosityMaterialOverridesFast(
+    uintptr_t dbAddr,
+    uintptr_t shaderDbAddr,
+    const float* defaultColor,
+    const float* skyColor,
+    bool onlySkyMaterial,
+    bool emissiveEnable) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(dbAddr) || !ru::seh::IsPlausibleUserPtr(shaderDbAddr)) {
+        return;
+    }
+
+    uint32_t systemCount = 0u;
+    uintptr_t systemsBase = 0ULL;
+    if (!ru::seh::SafeReadU32(dbAddr + 0x50ULL, systemCount) ||
+        systemCount == 0u ||
+        !ru::seh::SafeReadPtr(dbAddr + 0x58ULL, systemsBase) ||
+        !ru::seh::IsPlausibleUserPtr(systemsBase)) {
+        return;
+    }
+
+    uintptr_t bucketsPtr = 0ULL;
+    uint32_t bucketCount = 0u;
+    if (!ru::seh::SafeReadPtr(shaderDbAddr + 0x38ULL, bucketsPtr) ||
+        !ru::seh::SafeReadU32(shaderDbAddr + 0x40ULL, bucketCount) ||
+        bucketCount == 0u ||
+        !ru::seh::IsPlausibleUserPtr(bucketsPtr)) {
+        return;
+    }
+
+    auto setConstColour = reinterpret_cast<FnSetClusterAlbedoConstColour>(kAddrSetClusterAlbedoConstColour);
+    auto getAreaLightId = reinterpret_cast<FnGetAreaLightId>(kAddrGetAreaLightId);
+    auto setAreaLight   = reinterpret_cast<FnSetAreaLightColour>(kAddrSetAreaLightColour);
+    auto endWorkspace   = reinterpret_cast<FnEndClusterAlbedoWorkspace>(kAddrEndClusterAlbedoWorkspace);
+
+    for (uint32_t sysIdx = 0u; sysIdx < systemCount; ++sysIdx) {
+        const uintptr_t inst = systemsBase + static_cast<size_t>(sysIdx) * kStrideEnlightenSystemInst;
+        uintptr_t sysData = 0ULL;
+        if (!ru::seh::SafeReadPtr(inst + 0x08ULL, sysData) || !ru::seh::IsPlausibleUserPtr(sysData)) {
+            continue;
+        }
+        uintptr_t skipFlag = 0ULL;
+        uint32_t matCount = 0u;
+        if (!ru::seh::SafeReadPtr(sysData + 0x48ULL, skipFlag) || skipFlag != 0ULL ||
+            !ru::seh::SafeReadU32(sysData + 0x2CULL, matCount) || matCount == 0u) {
+            continue;
+        }
+        uintptr_t matIdsPtr = 0ULL;
+        uintptr_t inputWsPtr = 0ULL;
+        if (!ru::seh::SafeReadPtr(sysData + 0x38ULL, matIdsPtr) || !ru::seh::IsPlausibleUserPtr(matIdsPtr) ||
+            !ru::seh::SafeReadPtr(sysData + 0x60ULL, inputWsPtr) || !ru::seh::IsPlausibleUserPtr(inputWsPtr)) {
+            continue;
+        }
+
+        auto* inputWs = reinterpret_cast<void*>(inputWsPtr);
+        bool anyUpdated = false;
+        for (uint32_t m = 0u; m < matCount; ++m) {
+            uint64_t matId = 0ULL;
+            if (!ru::seh::SafeReadPtr(matIdsPtr + static_cast<size_t>(m) * sizeof(uint64_t), matId)) {
+                continue;
+            }
+            if (onlySkyMaterial && matId != kEnlightenSkyMaterialId) {
+                continue;
+            }
+
+            const uint32_t bucket = static_cast<uint32_t>(matId) % bucketCount;
+            uintptr_t node = 0ULL;
+            uintptr_t matDataPtr = 0ULL;
+            if (ru::seh::SafeReadPtr(bucketsPtr + static_cast<size_t>(bucket) * sizeof(uintptr_t), node)) {
+                for (uint32_t step = 0u; step < 4096u && node != 0ULL; ++step) {
+                    if (!ru::seh::IsPlausibleUserPtr(node)) {
+                        break;
+                    }
+                    uint64_t nodeKey = 0ULL;
+                    if (!ru::seh::SafeReadPtr(node, nodeKey)) {
+                        break;
+                    }
+                    if (nodeKey == matId) {
+                        (void)ru::seh::SafeReadPtr(node + 0x08ULL, matDataPtr);
+                        break;
+                    }
+                    uintptr_t nextNode = 0ULL;
+                    if (!ru::seh::SafeReadPtr(node + 0x10ULL, nextNode)) {
+                        break;
+                    }
+                    node = nextNode;
+                }
+            }
+
+            alignas(16) float color[4]{};
+            if (matDataPtr != 0ULL && ru::seh::IsPlausibleUserPtr(matDataPtr)) {
+                const auto* matRgb = reinterpret_cast<const float*>(matDataPtr);
+                color[0] = matRgb[0];
+                color[1] = matRgb[1];
+                color[2] = matRgb[2];
+                color[3] = 1.0f;
+            } else {
+                color[0] = defaultColor[0];
+                color[1] = defaultColor[1];
+                color[2] = defaultColor[2];
+                color[3] = 0.0f;
+            }
+
+            if (matId == kEnlightenSkyMaterialId) {
+                color[0] = skyColor[0];
+                color[1] = skyColor[1];
+                color[2] = skyColor[2];
+            } else {
+                color[0] = (color[0] > 0.0f) ? std::sqrt(color[0]) : 0.0f;
+                color[1] = (color[1] > 0.0f) ? std::sqrt(color[1]) : 0.0f;
+                color[2] = (color[2] > 0.0f) ? std::sqrt(color[2]) : 0.0f;
+            }
+
+            setConstColour(inputWs, matId, color);
+            anyUpdated = true;
+
+            const uint16_t areaLightId = getAreaLightId(inputWs, matId);
+            if (areaLightId != 0xFFFFu) {
+                alignas(16) float emColor[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
+                uint8_t isEmissive = 0u;
+                if (emissiveEnable &&
+                    matDataPtr != 0ULL &&
+                    ru::seh::IsPlausibleUserPtr(matDataPtr) &&
+                    ru::seh::SafeReadU8(matDataPtr + 0x28ULL, isEmissive) &&
+                    isEmissive != 0u) {
+                    emColor[0] = color[0];
+                    emColor[1] = color[1];
+                    emColor[2] = color[2];
+                    emColor[3] = color[3];
+                }
+                setAreaLight(inputWs, areaLightId, emColor);
+            }
+        }
+
+        if (anyUpdated) {
+            uintptr_t clusterWsPtr = 0ULL;
+            if (ru::seh::SafeReadPtr(inst + 0x98ULL, clusterWsPtr)) {
+                endWorkspace(reinterpret_cast<void*>(clusterWsPtr), inputWs);
+            }
+        }
+    }
+}
+
+void __fastcall Hooked_SyncRadiosityModifiers(void* selfPtr, int8_t skyDirtyMode) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEnlightenCalls);
+    const uintptr_t selfAddr = reinterpret_cast<uintptr_t>(selfPtr);
+    if (!ru::seh::IsPlausibleUserPtr(selfAddr)) {
+        return;
+    }
+
+    uintptr_t shaderDbAddr = 0ULL;
+    if (!ru::seh::SafeReadPtr(selfAddr + kOffEnlightenShaderDb, shaderDbAddr) || shaderDbAddr == 0ULL) {
+        return;
+    }
+
+    // Drain pending radiosity modifiers into shaderDb's material table (exact match to 0x14069685D..0x140696963).
+    uintptr_t modBeg = 0ULL;
+    uintptr_t modEnd = 0ULL;
+    if (ru::seh::SafeReadPtr(selfAddr + kOffEnlightenModifiersBeg, modBeg) &&
+        ru::seh::SafeReadPtr(selfAddr + kOffEnlightenModifiersEnd, modEnd) &&
+        modEnd > modBeg &&
+        ru::seh::IsPlausibleUserPtr(modBeg)) {
+        const size_t modCount = (modEnd - modBeg) / kStrideEnlightenModifier;
+        uint32_t matCount = 0u;
+        uintptr_t matBlob = 0ULL;
+        if (ru::seh::SafeReadU32(shaderDbAddr + 0x18ULL, matCount) &&
+            ru::seh::SafeReadPtr(shaderDbAddr + 0x20ULL, matBlob) &&
+            matCount > 0u &&
+            ru::seh::IsPlausibleUserPtr(matBlob)) {
+            for (size_t i = 0u; i < modCount; ++i) {
+                const uintptr_t modAddr = modBeg + i * kStrideEnlightenModifier;
+                uint64_t modKey = 0ULL;
+                if (!ru::seh::SafeReadPtr(modAddr + 0x20ULL, modKey)) {
+                    continue;
+                }
+                for (uint32_t j = 0u; j < matCount; ++j) {
+                    const uintptr_t entryAddr = matBlob + static_cast<size_t>(j) * kStrideEnlightenModifier;
+                    uint64_t entryKey = 0ULL;
+                    if (ru::seh::SafeReadPtr(entryAddr + 0x20ULL, entryKey) && entryKey == modKey) {
+                        std::memcpy(reinterpret_cast<void*>(entryAddr), reinterpret_cast<const void*>(modAddr), 16u);
+                        *reinterpret_cast<uint8_t*>(entryAddr + 0x28ULL) = *reinterpret_cast<const uint8_t*>(modAddr + 0x28ULL);
+                        *reinterpret_cast<uint8_t*>(shaderDbAddr + 0x28ULL) = 1u;
+                        break;
+                    }
+                }
+            }
+        }
+        *reinterpret_cast<uintptr_t*>(selfAddr + kOffEnlightenModifiersEnd) = modBeg;
+    }
+
+    std::array<uintptr_t, kMaxDirtyEnlightenEntries> localDirty{};
+    bool overflowed = false;
+    const size_t localDirtyCount = PopDirtyEnlightenForRuntime(selfAddr, localDirty, overflowed);
+
+    uintptr_t settingsAddr = 0ULL;
+    (void)ru::seh::SafeReadPtr(selfAddr + kOffEnlightenSettings, settingsAddr);
+    uint8_t forceAlbedoByte = 0u;
+    if (settingsAddr != 0ULL && ru::seh::IsPlausibleUserPtr(settingsAddr)) {
+        (void)ru::seh::SafeReadU8(settingsAddr + 0x89ULL, forceAlbedoByte);
+    }
+    uint8_t shaderDbDirtyByte = 0u;
+    (void)ru::seh::SafeReadU8(shaderDbAddr + 0x28ULL, shaderDbDirtyByte);
+
+    const bool fullAll = (forceAlbedoByte != 0u) ||
+                         (shaderDbDirtyByte != 0u) ||
+                         (skyDirtyMode != 0 && skyDirtyMode != 1) ||
+                         overflowed;
+    const bool skyChanged = (skyDirtyMode == 1);
+
+    if ((fullAll || skyChanged || localDirtyCount > 0u) &&
+        settingsAddr != 0ULL &&
+        ru::seh::IsPlausibleUserPtr(settingsAddr)) {
+        const auto* defaultColor = reinterpret_cast<const float*>(settingsAddr + 0x20ULL);
+        const auto* skyColor     = reinterpret_cast<const float*>(selfAddr + kOffEnlightenSkyColor);
+        uint8_t emissiveByte = 0u;
+        (void)ru::seh::SafeReadU8(settingsAddr + 0x8CULL, emissiveByte);
+        const bool emissiveEnable = (emissiveByte != 0u);
+
+        uintptr_t entBeg = 0ULL;
+        uintptr_t entEnd = 0ULL;
+        if (ru::seh::SafeReadPtr(selfAddr + kOffEnlightenDynEntitiesBeg, entBeg) &&
+            ru::seh::SafeReadPtr(selfAddr + kOffEnlightenDynEntitiesEnd, entEnd) &&
+            entEnd > entBeg &&
+            ru::seh::IsPlausibleUserPtr(entBeg)) {
+            const size_t entCount = (entEnd - entBeg) / sizeof(uintptr_t);
+            for (size_t i = 0u; i < entCount; ++i) {
+                uintptr_t entityAddr = 0ULL;
+                if (!ru::seh::SafeReadPtr(entBeg + i * sizeof(uintptr_t), entityAddr) ||
+                    !ru::seh::IsPlausibleUserPtr(entityAddr)) {
+                    continue;
+                }
+                uintptr_t disabledPtr = 0ULL;
+                if (!ru::seh::SafeReadPtr(entityAddr + 0x50ULL, disabledPtr) || disabledPtr != 0ULL) {
+                    continue;
+                }
+                bool isDirty = fullAll;
+                if (!isDirty) {
+                    for (size_t d = 0u; d < localDirtyCount; ++d) {
+                        if (localDirty[d] == entityAddr) {
+                            isDirty = true;
+                            break;
+                        }
+                    }
+                }
+                if (isDirty || skyChanged) {
+                    uintptr_t dbAddr = 0ULL;
+                    if (ru::seh::SafeReadPtr(entityAddr + 0x30ULL, dbAddr) && dbAddr != 0ULL) {
+                        ApplyRadiosityMaterialOverridesFast(
+                            dbAddr,
+                            shaderDbAddr,
+                            defaultColor,
+                            skyColor,
+                            !isDirty,
+                            emissiveEnable);
+                    }
+                }
+            }
+        }
+    }
+
+    *reinterpret_cast<uint8_t*>(shaderDbAddr + 0x28ULL) = 0u;
+}
+
 void OnEnlightenRemoveDbWaitMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEnlightenCalls);
     const uintptr_t runtimeAddr = ctx.rdi;
+    if (ru::seh::IsPlausibleUserPtr(runtimeAddr)) {
+        RemoveDirtyEnlightenEntity(runtimeAddr, ctx.r12);
+    }
     if (g_waitForJobVerified.load(std::memory_order_acquire) &&
         ru::seh::IsPlausibleUserPtr(runtimeAddr)) {
         // m_mutex (+0xD70) is already locked by 0x14069100D, so EnlightenRuntime::update
@@ -718,6 +1117,9 @@ void OnEnlightenRemoveDbWaitMid(SafetyHookContext& ctx) noexcept {
 void __fastcall Hooked_EnlightenRuntimeDtor(void* runtimePtr) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeEnlightenCalls);
     const uintptr_t runtimeAddr = reinterpret_cast<uintptr_t>(runtimePtr);
+    if (ru::seh::IsPlausibleUserPtr(runtimeAddr)) {
+        RemoveAllDirtyEnlightenForRuntime(runtimeAddr);
+    }
     if (g_waitForJobVerified.load(std::memory_order_acquire) &&
         ru::seh::IsPlausibleUserPtr(runtimeAddr)) {
         // Ensure any deferred in-flight radiosity job finishes before ~EnlightenRuntime frees
@@ -1018,6 +1420,84 @@ void InstallEnlightenFix() {
         }
     }
     log::Info("EnlightenFix: DetectCpuSimdFlags cache installed=%d.", cpuidOk ? 1 : 0);
+
+    // Scope radiosity material override updates to newly added entities and replace powf(x, 0.5) with sqrt.
+    static constexpr uint8_t kSigAddDynEnlighten[16] = {
+        0x40, 0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x30,
+        0x48, 0x8B, 0xF1, 0x48, 0x8B, 0xFA, 0x33, 0xED,
+    };
+    static constexpr uint8_t kSigAddDynEnlightenDirtyChunk[12] = {
+        0xC6, 0x40, 0x28, 0x01,             // mov byte ptr [rax+0x28], 1
+        0x48, 0x83, 0xC4, 0x30,             // add rsp, 0x30
+        0x5F, 0x5E, 0x5D, 0xC3,             // pop rdi; pop rsi; pop rbp; ret
+    };
+    static constexpr uint8_t kNop4[4] = { 0x90, 0x90, 0x90, 0x90 };
+    static constexpr uint8_t kSigSyncRadiosity[16] = {
+        0x40, 0x53, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x48,
+        0x48, 0x83, 0xB9, 0xC0, 0x03, 0x00, 0x00, 0x00,
+    };
+    static constexpr uint8_t kSigSetClusterAlbedo[16] = {
+        0x48, 0x83, 0xEC, 0x28, 0x4D, 0x8B, 0xC8, 0x48,
+        0x85, 0xC9, 0x75, 0x09, 0x48, 0x8D, 0x15, 0xED,
+    };
+    static constexpr uint8_t kSigGetAreaLightId[16] = {
+        0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xC9, 0x75,
+        0x09, 0x48, 0x8D, 0x15, 0xE0, 0x9E, 0x95, 0x00,
+    };
+    static constexpr uint8_t kSigSetAreaLightColour[16] = {
+        0x48, 0x83, 0xEC, 0x28, 0x4C, 0x8B, 0xC9, 0x48,
+        0x85, 0xC9, 0x75, 0x09, 0x48, 0x8D, 0x15, 0x6D,
+    };
+    static constexpr uint8_t kSigEndClusterAlbedoWs[16] = {
+        0x48, 0x83, 0xEC, 0x28, 0x4C, 0x8B, 0xC2, 0x48,
+        0x85, 0xD2, 0x75, 0x1F, 0x4C, 0x8D, 0x05, 0x6D,
+    };
+
+    const bool syncCalleesOk =
+        ru::hooks::VerifyFunctionPdataAndPrologue(kAddrSetClusterAlbedoConstColour, kAddrSetClusterAlbedoConstEnd, kSigSetClusterAlbedo, sizeof(kSigSetClusterAlbedo), "Enlighten::SetClusterAlbedoWorkspaceConstantColour", true) &&
+        ru::hooks::VerifyFunctionPdataAndPrologue(kAddrGetAreaLightId, kAddrGetAreaLightIdEnd, kSigGetAreaLightId, sizeof(kSigGetAreaLightId), "Enlighten::GetAreaLightId", true) &&
+        ru::hooks::VerifyFunctionPdataAndPrologue(kAddrSetAreaLightColour, kAddrSetAreaLightColourEnd, kSigSetAreaLightColour, sizeof(kSigSetAreaLightColour), "Enlighten::SetAreaLightColour", true) &&
+        ru::hooks::VerifyFunctionPdataAndPrologue(kAddrEndClusterAlbedoWorkspace, kAddrEndClusterAlbedoWsEnd, kSigEndClusterAlbedoWs, sizeof(kSigEndClusterAlbedoWs), "Enlighten::EndClusterAlbedoWorkspace", true) &&
+        ru::hooks::VerifyFunctionPdata(kAddrAddDynEnlightenDirtySite, kAddrAddDynEnlightenDirtyEnd, "EnlightenRuntime::addDynamicEnlightenEntity(dirtyChunk)", true) &&
+        ru::hooks::VerifyPrologueBytes(kAddrAddDynEnlightenDirtySite, kSigAddDynEnlightenDirtyChunk, sizeof(kSigAddDynEnlightenDirtyChunk), "EnlightenRuntime::addDynamicEnlightenEntity(dirtyBytes)");
+
+    if (syncCalleesOk) {
+        ru::hooks::HookTransaction syncTx;
+        syncTx.SetDrainCounter(&g_activeEnlightenCalls, 200);
+        const bool syncOk =
+            syncTx.AddInlineVerified(
+                g_addDynEnlightenHook,
+                kAddrAddDynEnlightenBegin,
+                kAddrAddDynEnlightenEnd,
+                kSigAddDynEnlighten,
+                sizeof(kSigAddDynEnlighten),
+                reinterpret_cast<void*>(&Hooked_AddDynamicEnlightenEntity),
+                "EnlightenFix::AddDynamicEnlightenEntity",
+                true) &&
+            syncTx.AddInlineVerified(
+                g_syncRadiosityHook,
+                kAddrSyncRadiosityBegin,
+                kAddrSyncRadiosityEnd,
+                kSigSyncRadiosity,
+                sizeof(kSigSyncRadiosity),
+                reinterpret_cast<void*>(&Hooked_SyncRadiosityModifiers),
+                "EnlightenFix::SyncRadiosityModifiers",
+                true) &&
+            syncTx.AddBytePatchVerified(
+                kAddrAddDynEnlightenDirtySite,
+                kSigAddDynEnlightenDirtyChunk,
+                kNop4,
+                sizeof(kNop4),
+                "EnlightenFix::SkipGlobalShaderDbDirty");
+
+        if (syncOk) {
+            syncTx.Commit();
+            log::Info("EnlightenFix: scoped syncRadiosityModifiers and sqrt material override armed.");
+        } else {
+            syncTx.Rollback();
+            log::Warn("EnlightenFix: syncRadiosityModifiers verification failed; rolled back.");
+        }
+    }
 }
 
 } // namespace ru::frostbite
