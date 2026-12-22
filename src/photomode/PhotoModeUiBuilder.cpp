@@ -24,6 +24,21 @@ namespace ru::photomode::detail {
 namespace {
 
 SRWLOCK g_blueprintLock = SRWLOCK_INIT;
+struct ScopedBlueprintWriteLock {
+    ScopedBlueprintWriteLock() noexcept { AcquireSRWLockExclusive(&g_blueprintLock); }
+    ~ScopedBlueprintWriteLock() noexcept {
+        if (locked) {
+            ReleaseSRWLockExclusive(&g_blueprintLock);
+        }
+    }
+    void Unlock() noexcept {
+        if (locked) {
+            ReleaseSRWLockExclusive(&g_blueprintLock);
+            locked = false;
+        }
+    }
+    bool locked = true;
+};
 ru::NoDestruct<std::unordered_map<uintptr_t, uintptr_t>> g_patchedFadeBlueprints{};
 static_assert(std::is_trivially_destructible_v<decltype(g_patchedFadeBlueprints)>);
 void* g_cachedFrontEndTitleFont    = nullptr; // Harvested from permanently resident UI/StaticBundle if observed
@@ -1474,14 +1489,14 @@ void ReflectObjectTypeInfoSeh(
 }
 
 void PatchFadePrefabBlueprint(uintptr_t bpAddr) {
+    ScopedBlueprintWriteLock bpLock;
+
     uintptr_t liveObjectsArr = 0;
     (void)SafeReadPtr(bpAddr + 0x40, liveObjectsArr);
 
-    AcquireSRWLockExclusive(&g_blueprintLock);
     const auto it = g_patchedFadeBlueprints->find(bpAddr);
     const bool alreadyPatched =
         (it != g_patchedFadeBlueprints->end() && liveObjectsArr != 0 && it->second == liveObjectsArr);
-    ReleaseSRWLockExclusive(&g_blueprintLock);
 
     void* const* origObjects = nullptr;
     const size_t objCount = ReadFbArraySpan<void*>(bpAddr + 0x40, origObjects);
@@ -1519,9 +1534,7 @@ void PatchFadePrefabBlueprint(uintptr_t bpAddr) {
     }
 
     if (alreadyPatched || alreadyHasPhotoScreen) {
-        AcquireSRWLockExclusive(&g_blueprintLock);
         (*g_patchedFadeBlueprints)[bpAddr] = liveObjectsArr;
-        ReleaseSRWLockExclusive(&g_blueprintLock);
         return;
     }
     if (!fadeScreenData) {
@@ -1581,11 +1594,9 @@ void PatchFadePrefabBlueprint(uintptr_t bpAddr) {
         }
     }
     // Keep FadeWidget as temporary valid non-null Blueprint until RacerHUD/CopHUD builds PhotoModeRootWidget.
-    AcquireSRWLockShared(&g_blueprintLock);
     if (g_layout.built && g_layout.rootBlueprint != nullptr) {
         *reinterpret_cast<void**>(psAddr + 0x18) = g_layout.rootBlueprint;
     }
-    ReleaseSRWLockShared(&g_blueprintLock);
 
     *reinterpret_cast<uint8_t*>(psAddr + 0x74) = 0;               // Excluded = false
     *reinterpret_cast<float*>(psAddr + 0x98)   = 1.0f;            // Scale = 1.0
@@ -1617,10 +1628,10 @@ void PatchFadePrefabBlueprint(uintptr_t bpAddr) {
 
     uintptr_t postObjectsArr = 0;
     if (SafeReadPtr(bpAddr + 0x40, postObjectsArr) && postObjectsArr != 0) {
-        AcquireSRWLockExclusive(&g_blueprintLock);
         (*g_patchedFadeBlueprints)[bpAddr] = postObjectsArr;
-        ReleaseSRWLockExclusive(&g_blueprintLock);
     }
+
+    bpLock.Unlock();
 
     log::Info(
         "PhotoModeUi: injected persistent Freedrive PhotoModeRootWidget slot into UI/Flow/Logic/FadePrefab (screenData=0x%zX, raceScreen=%d).",
@@ -1672,7 +1683,8 @@ void HarvestDrivingHudBlueprint(uintptr_t bpAddr, bool isCopHud) {
     // If our persistent Freedrive PhotoMode screen is ALREADY created & live in VRAM (with DxTexture::addRef()
     // on all 38 atlases and permanently deep-cloned UIElementFontStyles), skip re-harvesting on crash recovery
     // or Cop/Racer re-stream so live UI slots are never mutated concurrently with rendering.
-    if (g_persistentScreenReady.load(std::memory_order_acquire) && g_layout.built) {
+    if (g_persistentScreenReady.load(std::memory_order_acquire) &&
+        g_hasFullHarvestedResources.load(std::memory_order_acquire)) {
         return;
     }
 

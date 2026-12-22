@@ -65,6 +65,16 @@ constexpr uintptr_t kAddrWaypointRenderEntityRender = 0x1407B1880ULL; // .pdata 
 constexpr uintptr_t kAddrUIElementEntityInit        = 0x1403790C0ULL; // .pdata chunk 1 ..0x1403790DB
 constexpr int32_t   kUiEventEnable                  = static_cast<int32_t>(0x8BA423E4U);
 
+constexpr uintptr_t kAddrEntityFactoryBegin       = 0x1402BA130ULL; // .pdata 0x1402BA130..0x1402BA1EC
+constexpr uintptr_t kAddrEntityFactoryEnd         = 0x1402BA1ECULL;
+constexpr uintptr_t kAddrEntityFactoryActiveCheck = 0x1402BA167ULL; // cmp byte ptr [rip+0x1A4B732], r10b
+constexpr uintptr_t kGlobalEntityFactoryActive    = 0x141D058A0ULL; // 1 while ClientLevel is active
+constexpr uint8_t   kBytesEntityFactoryActiveCheck[7] = {
+    0x44, 0x38, 0x15, 0x32, 0xB7, 0xA4, 0x01,
+};
+constexpr uint32_t  kEntityFlagInitialized    = 0x0008U; // Entity::onInit (0x1402226F0), cleared in onDeinit (0x140221FC0)
+constexpr uint32_t  kEntityFlagPendingDestroy = 0x0400U; // Queued for deferred destroy (0x140227570)
+
 // Native Frostbite 3 UI Audio Broadcast (permanently resident in HP2/HP2 levels/hp2/hp2/layer5_audio_schematic -> audio/ui/ui_playback)
 // Verified via ClientEventBroadcasterEntity::onEvent (0x140898DB0) -> getInstance (0x14089A030) -> broadcast (0x140897FE0)
 constexpr uintptr_t kGlobalEventBroadcasterMgr      = 0x141D8F948ULL; // EventBroadcasterManager*
@@ -336,6 +346,8 @@ std::atomic<void*>       g_photoModeScreenEntity{nullptr};
 std::atomic<uint16_t>    g_drivingCompartmentId{0};
 std::atomic<bool>        g_enablingPhotoScreen{false};
 std::atomic<DWORD>       g_enablingPhotoScreenTid{0};
+std::atomic<bool>        g_entityFactoryFlagVerified{false};
+std::atomic<uint32_t>    g_skippedScreenEnableLogs{0};
 
 struct UiAudioPrevState {
     bool    initialized        = false;
@@ -1992,6 +2004,152 @@ bool SafeReadU16(uintptr_t addr, uint16_t& out) noexcept {
     }
 }
 
+void ClearStalePersistentPhotoEntity(void* staleEnt) noexcept {
+    LockScreenState();
+    void* expectedPers = staleEnt;
+    const bool clearedPers =
+        g_persistentPhotoEntity.compare_exchange_strong(expectedPers, nullptr, std::memory_order_acq_rel);
+    void* expectedActive = staleEnt;
+    const bool clearedActive =
+        g_photoModeScreenEntity.compare_exchange_strong(expectedActive, nullptr, std::memory_order_acq_rel);
+    if (clearedPers || clearedActive) {
+        g_persistentScreenReady.store(false, std::memory_order_release);
+        g_hasFullHarvestedResources.store(false, std::memory_order_release);
+        ClearAllLiveEntities();
+    }
+    UnlockScreenState();
+}
+
+void LogSkippedScreenEnable(const char* scope, const void* ent, const char* reason) noexcept {
+    if (g_skippedScreenEnableLogs.fetch_add(1, std::memory_order_relaxed) < 16U) {
+        log::Warn(
+            "PhotoModeUi: skipped %s Enable on ClientUIScreenRenderEntity 0x%p (%s).",
+            scope,
+            ent,
+            reason ? reason : "unknown");
+    }
+}
+
+bool CanCreateUiScreenOnEnableSeh(
+    const void* screenRenderEnt,
+    const void* expectedData,
+    const void* blueprintOverride,
+    bool requireInitialized,
+    const char*& outReason,
+    bool& outTerminalEntity) noexcept {
+    outReason = nullptr;
+    outTerminalEntity = false;
+
+    const auto entAddr = reinterpret_cast<uintptr_t>(screenRenderEnt);
+    if (!IsPlausibleUserPtr(entAddr)) {
+        outReason = "invalidEntityPtr";
+        outTerminalEntity = true;
+        return false;
+    }
+
+    if (g_entityFactoryFlagVerified.load(std::memory_order_acquire)) {
+        uint8_t factoryActive = 0;
+        if (!SafeReadU8(kGlobalEntityFactoryActive, factoryActive) || factoryActive == 0) {
+            outReason = "entityFactoryInactive";
+            return false;
+        }
+    }
+
+    uintptr_t vft = 0;
+    if (!SafeReadPtr(entAddr, vft) || vft != kVtableClientUIScreenRenderEntity) {
+        outReason = "badVtable";
+        outTerminalEntity = true;
+        return false;
+    }
+
+    uint32_t flags = 0;
+    if (!SafeReadU32(entAddr + 0x18, flags)) {
+        outReason = "unreadableFlags";
+        outTerminalEntity = true;
+        return false;
+    }
+    if ((flags & kEntityFlagPendingDestroy) != 0) {
+        outReason = "entityPendingDestroy";
+        outTerminalEntity = true;
+        return false;
+    }
+
+    // Check owner and sublevel teardown bits before requireInitialized so teardown
+    // of a deinited entity is always classified as terminal.
+    uintptr_t entityBus = 0;
+    if (!SafeReadPtr(entAddr + 0x20, entityBus) || !IsPlausibleUserPtr(entityBus)) {
+        outReason = "nullEntityBus";
+        outTerminalEntity = true;
+        return false;
+    }
+    uintptr_t owner = 0;
+    if (!SafeReadPtr(entityBus + 0x00, owner) || !IsPlausibleUserPtr(owner)) {
+        outReason = "nullOwner";
+        outTerminalEntity = true;
+        return false;
+    }
+    uint8_t ownerSiblingLo = 0;
+    if (!SafeReadU8(owner + 0x30, ownerSiblingLo) || (ownerSiblingLo & 1U) != 0) {
+        outReason = "ownerDestroying";
+        outTerminalEntity = true;
+        return false;
+    }
+    uintptr_t subLevel = 0;
+    if (!SafeReadPtr(owner + 0x38, subLevel) || !IsPlausibleUserPtr(subLevel)) {
+        outReason = "nullSubLevel";
+        outTerminalEntity = true;
+        return false;
+    }
+    uint8_t subLevelSiblingLo = 0;
+    if (!SafeReadU8(subLevel + 0x30, subLevelSiblingLo) || (subLevelSiblingLo & 1U) != 0) {
+        outReason = "subLevelDestroying";
+        outTerminalEntity = true;
+        return false;
+    }
+
+    if (requireInitialized && (flags & kEntityFlagInitialized) == 0) {
+        outReason = "entityNotInitialized";
+        return false;
+    }
+
+    uintptr_t dataPtr = 0;
+    if (!SafeReadPtr(entAddr + 0x28, dataPtr) || !IsPlausibleUserPtr(dataPtr)) {
+        outReason = "nullData";
+        outTerminalEntity = true;
+        return false;
+    }
+    if (expectedData != nullptr && reinterpret_cast<const void*>(dataPtr) != expectedData) {
+        outReason = "dataMismatch";
+        outTerminalEntity = true;
+        return false;
+    }
+    uintptr_t screenDataPtr = 0;
+    if (!SafeReadPtr(dataPtr + 0x90, screenDataPtr) || !IsPlausibleUserPtr(screenDataPtr)) {
+        outReason = "nullScreenData";
+        outTerminalEntity = true;
+        return false;
+    }
+
+    uintptr_t bpPtr = reinterpret_cast<uintptr_t>(blueprintOverride);
+    if (blueprintOverride == nullptr) {
+        if (!SafeReadPtr(dataPtr + 0x18, bpPtr) || !IsPlausibleUserPtr(bpPtr)) {
+            outReason = "nullBlueprint";
+            return false;
+        }
+    } else if (!IsPlausibleUserPtr(bpPtr)) {
+        outReason = "nullBlueprint";
+        return false;
+    }
+
+    uintptr_t rootObjPtr = 0;
+    if (!SafeReadPtr(bpPtr + 0x40, rootObjPtr) || !IsPlausibleUserPtr(rootObjPtr)) {
+        outReason = "nullRootWidgetObject";
+        return false;
+    }
+
+    return true;
+}
+
 void __fastcall Hooked_ScreenRenderInitMembers(void* self) {
     ScopedHookCall activeCall(g_activeHookCalls);
     g_screenInitMembersHook->call<void>(self);
@@ -2050,8 +2208,47 @@ void __fastcall Hooked_UICppScreenRegisterMappings(void* self, uint16_t compartm
     g_uiCppScreenRegMappingsHook->call<void>(self, effectiveComp);
 }
 
+struct ScopedEnablingPhotoScreen {
+    ScopedEnablingPhotoScreen() noexcept {
+        g_enablingPhotoScreenTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+        g_enablingPhotoScreen.store(true, std::memory_order_release);
+    }
+    ~ScopedEnablingPhotoScreen() noexcept {
+        g_enablingPhotoScreen.store(false, std::memory_order_release);
+        g_enablingPhotoScreenTid.store(0U, std::memory_order_release);
+    }
+    ScopedEnablingPhotoScreen(const ScopedEnablingPhotoScreen&) = delete;
+    ScopedEnablingPhotoScreen& operator=(const ScopedEnablingPhotoScreen&) = delete;
+};
+
 void __fastcall Hooked_ScreenRenderOnEvent(void* self, const void* evt) {
     ScopedHookCall activeCall(g_activeHookCalls);
+
+    if (!g_shuttingDown.load(std::memory_order_acquire) && self && evt) {
+        int32_t preEventId = 0;
+        if (SafeReadI32(reinterpret_cast<uintptr_t>(evt) + 0x08, preEventId) &&
+            preEventId == kUiEventEnable &&
+            (self == g_persistentPhotoEntity.load(std::memory_order_acquire) ||
+             IsPhotoModeScreenEntitySeh(self))) {
+            uintptr_t selfScreen = 0;
+            uint8_t selfEnabled = 0;
+            if (SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x40, selfScreen) &&
+                SafeReadU8(reinterpret_cast<uintptr_t>(self) + 0x48, selfEnabled) &&
+                selfScreen == 0 && selfEnabled == 0) {
+                const char* skipReason = nullptr;
+                bool terminalEntity = false;
+                if (!CanCreateUiScreenOnEnableSeh(
+                        self, nullptr, nullptr, /*requireInitialized=*/false, skipReason, terminalEntity)) {
+                    if (terminalEntity && self == g_persistentPhotoEntity.load(std::memory_order_acquire)) {
+                        ClearStalePersistentPhotoEntity(self);
+                    }
+                    LogSkippedScreenEnable("direct", self, skipReason);
+                    return;
+                }
+            }
+        }
+    }
+
     g_screenOnEventHook->call<void>(self, evt);
 
     if (g_shuttingDown.load(std::memory_order_acquire) || !self || !evt) {
@@ -2085,14 +2282,34 @@ void __fastcall Hooked_ScreenRenderOnEvent(void* self, const void* evt) {
     g_drivingCompartmentId.store(compId, std::memory_order_release);
 
     if (g_persistentScreenReady.load(std::memory_order_acquire) ||
-        !g_hasFullHarvestedResources.load(std::memory_order_acquire) ||
-        !g_layout.built || !g_layout.rootBlueprint) {
+        !g_hasFullHarvestedResources.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    void* rootBp = nullptr;
+    LockScreenState();
+    if (g_layout.built) {
+        rootBp = g_layout.rootBlueprint;
+    }
+    UnlockScreenState();
+    if (!rootBp) {
         return;
     }
 
     void* persistentEnt = g_persistentPhotoEntity.load(std::memory_order_acquire);
     const void* persistentData = g_photoModeScreenDataPersistent.load(std::memory_order_acquire);
     if (!persistentEnt || !persistentData) {
+        return;
+    }
+
+    const char* skipReason = nullptr;
+    bool terminalEntity = false;
+    if (!CanCreateUiScreenOnEnableSeh(
+            persistentEnt, persistentData, rootBp, /*requireInitialized=*/true, skipReason, terminalEntity)) {
+        if (terminalEntity) {
+            ClearStalePersistentPhotoEntity(persistentEnt);
+        }
+        LogSkippedScreenEnable("persistent", persistentEnt, skipReason);
         return;
     }
 
@@ -2111,7 +2328,7 @@ void __fastcall Hooked_ScreenRenderOnEvent(void* self, const void* evt) {
     }
 
     // Ensure photoScreenDataPersistent->Blueprint (+0x18) points to our freshly built PhotoModeRootWidget.
-    WriteFieldSafe<void*>(reinterpret_cast<uintptr_t>(persistentData) + 0x18, g_layout.rootBlueprint);
+    WriteFieldSafe<void*>(reinterpret_cast<uintptr_t>(persistentData) + 0x18, rootBp);
 
     struct FbEntityEvent {
         void*   vtable;
@@ -2120,10 +2337,10 @@ void __fastcall Hooked_ScreenRenderOnEvent(void* self, const void* evt) {
     };
     FbEntityEvent enableEvt{nullptr, kUiEventEnable, nullptr};
 
-    g_enablingPhotoScreenTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
-    g_enablingPhotoScreen.store(true, std::memory_order_release);
-    g_screenOnEventHook->call<void>(persistentEnt, &enableEvt);
-    g_enablingPhotoScreen.store(false, std::memory_order_release);
+    {
+        ScopedEnablingPhotoScreen enableGuard;
+        g_screenOnEventHook->call<void>(persistentEnt, &enableEvt);
+    }
 
     uintptr_t createdScreen = 0;
     if (SafeReadPtr(reinterpret_cast<uintptr_t>(persistentEnt) + 0x40, createdScreen) &&
@@ -2156,10 +2373,13 @@ void __fastcall Hooked_ScreenRenderEntityRender(void* self) {
     const bool isPhotoScreen = IsPhotoModeScreenEntitySeh(self);
     if (pendingDestroy != 0) {
         if (isPhotoScreen) {
+            const bool isPersistent = (self == g_persistentPhotoEntity.load(std::memory_order_acquire));
             LockScreenState();
             void* expected = self;
-            if (g_photoModeScreenEntity.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+            if (g_photoModeScreenEntity.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel) ||
+                isPersistent) {
                 g_persistentScreenReady.store(false, std::memory_order_release);
+                g_hasFullHarvestedResources.store(false, std::memory_order_release);
                 ClearAllLiveEntities();
             }
             UnlockScreenState();
@@ -2240,10 +2460,13 @@ void __fastcall Hooked_ScreenRenderDestroyScreen(void* self) {
         uint8_t inRender = 0;
         (void)SafeReadU8(reinterpret_cast<uintptr_t>(self) + 0x49, inRender);
         if (inRender == 0) {
+            const bool isPersistent = (self == g_persistentPhotoEntity.load(std::memory_order_acquire));
             LockScreenState();
             void* expected = self;
-            if (g_photoModeScreenEntity.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel)) {
+            if (g_photoModeScreenEntity.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel) ||
+                isPersistent) {
                 g_persistentScreenReady.store(false, std::memory_order_release);
+                g_hasFullHarvestedResources.store(false, std::memory_order_release);
                 ClearAllLiveEntities();
             }
             UnlockScreenState();
@@ -2396,10 +2619,25 @@ void InstallPhotoModeUi() {
         false);
     g_uiAudioReady.store(audioVerified, std::memory_order_release);
 
+    const bool factoryFlagVerified =
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrEntityFactoryActiveCheck,
+            kAddrEntityFactoryBegin,
+            kAddrEntityFactoryEnd,
+            "EntityFactory::activeFlag",
+            true) &&
+        ru::hooks::VerifyPrologueBytes(
+            kAddrEntityFactoryActiveCheck,
+            kBytesEntityFactoryActiveCheck,
+            sizeof(kBytesEntityFactoryActiveCheck),
+            "EntityFactory::activeFlag");
+    g_entityFactoryFlagVerified.store(factoryFlagVerified, std::memory_order_release);
+
     log::Info(
-        "PhotoModeUi: active (%zu/8 inline Frostbite UI hooks + persistent FadePrefab screen injector, nativeUiAudio=%s).",
+        "PhotoModeUi: active (%zu/8 inline Frostbite UI hooks + persistent FadePrefab screen injector, nativeUiAudio=%s, factoryGuard=%s).",
         hooked,
-        audioVerified ? "verified" : "unavailable");
+        audioVerified ? "verified" : "unavailable",
+        factoryFlagVerified ? "verified" : "unavailable");
 }
 
 void SyncPhotoModeUI(const PhotoModeUiViewModel& vm, bool allowAudio) noexcept {

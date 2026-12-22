@@ -16,6 +16,7 @@
 namespace ru::photomode::detail {
 
 // Verified Frostbite DataContainer Vtables (NFS14.exe v1.4.0.0 x64)
+constexpr uintptr_t kVtableClientUIScreenRenderEntity = 0x14145D430ULL;
 using ru::frostbite::kVtableUIWidgetBlueprint;
 constexpr uintptr_t kVtableUIScreenRenderEntityData = 0x1414AB838ULL;
 constexpr uintptr_t kVtableRaceUIScreenData         = 0x1415D2090ULL;
@@ -135,6 +136,7 @@ constexpr uint32_t Fnv1Hash32(const char* s) noexcept {
 
 using ru::seh::SafeReadPtr;
 using ru::seh::SafeReadI32;
+using ru::seh::SafeReadU32;
 using ru::seh::SafeReadU8;
 using ru::seh::SafeReadCStr;
 using ru::seh::SafeWriteU8;
