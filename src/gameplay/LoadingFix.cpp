@@ -50,6 +50,9 @@ constexpr uintptr_t kAddrCasReleaseDecompBufs      = 0x140180790ULL;
 constexpr uintptr_t kAddrCasReleaseDecompBufsEnd   = 0x140180825ULL;
 constexpr uintptr_t kAddrCasDrainDeferred          = 0x14017FE90ULL;
 constexpr uintptr_t kAddrCasDrainDeferredEnd       = 0x14017FF9DULL;
+constexpr uintptr_t kAddrCasRetireMatchedBegin     = 0x140180149ULL;
+constexpr uintptr_t kAddrCasRetireMatchedEnd       = 0x140180265ULL;
+constexpr uintptr_t kAddrCasRetireDirectWatermarkMid = 0x140180213ULL;
 constexpr uintptr_t kAddrFbThreadCtor              = 0x140131030ULL;
 constexpr uintptr_t kAddrFbThreadCtorEnd           = 0x1401310BDULL;
 constexpr uintptr_t kAddrFbThreadDtor              = 0x1401313F0ULL;
@@ -83,7 +86,6 @@ constexpr size_t    kCasShardStride                = 0x880ULL;
 constexpr size_t    kOffCasShardDeferredBase       = 0x68ULL;
 constexpr size_t    kOffCasShardCompletedCount     = 0x168ULL;
 constexpr size_t    kOffCasShardDeferredSeqA       = 0x16CULL;
-constexpr size_t    kOffCasShardDeferredSeqB       = 0x170ULL;
 constexpr size_t    kOffCasShardQueuedCount        = 0x178ULL;
 constexpr size_t    kOffCasShardIoBatchBase        = 0x200ULL;
 constexpr size_t    kOffCasShardIoBatch0Count      = 0x278ULL;
@@ -97,6 +99,7 @@ constexpr size_t    kOffCasShardDecompActive       = 0x844ULL;
 constexpr size_t    kOffCasShardJobHandle          = 0x858ULL;
 constexpr uint32_t  kCasFlagSyncDecompress         = 0x20U;
 constexpr int32_t   kCasStateCount                 = 24;
+constexpr uint32_t  kMaxCasShardStepsPerSlice      = 64u;
 
 // 1b. LocalSocket-only PacketSocket + TimeSync handshake fast-path (online UDP untouched)
 constexpr uintptr_t kVtableLocalSocket             = 0x1413F7140ULL;
@@ -352,6 +355,10 @@ constexpr uint8_t kSigCasDrainDeferred[16] = {
     0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74,
     0x24, 0x10, 0x48, 0x89, 0x7C, 0x24, 0x18, 0x41,
 };
+constexpr uint8_t kSigCasRetireDirectWatermark[11] = {
+    0x66, 0x89, 0x84, 0x4F, 0x70, 0x01, 0x00, 0x00,
+    0x48, 0x8B, 0xCB,
+};
 constexpr uint8_t kSigFbThreadCtor[16] = {
     0x48, 0x89, 0x4C, 0x24, 0x08, 0x57, 0x48, 0x83,
     0xEC, 0x30, 0x48, 0xC7, 0x44, 0x24, 0x20, 0xFE,
@@ -543,6 +550,7 @@ ru::NoDestruct<SafetyHookInline> g_endChunkReadHook{};
 ru::NoDestruct<SafetyHookInline> g_mountBundlesAsyncHook{};
 ru::NoDestruct<SafetyHookInline> g_acknowledgeEventHook{};
 ru::NoDestruct<SafetyHookInline> g_shutdownResourceMgrHook{};
+ru::NoDestruct<SafetyHookMid>    g_casRetireDirectWatermarkHook{};
 ru::NoDestruct<SafetyHookInline> g_packetSocketUpdateHook{};
 ru::NoDestruct<SafetyHookInline> g_startTimeSyncHook{};
 ru::NoDestruct<SafetyHookInline> g_updateClockSkewHook{};
@@ -585,6 +593,11 @@ std::atomic<bool>      g_casWorkerStop{false};
 std::atomic<bool>      g_fbThreadDtorVerified{false};
 std::atomic<bool>      g_casWorkerActive{false};
 std::atomic<bool>      g_casWorkerSleeping{false};
+std::atomic<uint64_t>  g_casWorkerHeartbeat{0ULL};
+std::atomic<uint64_t>  g_casWorkerActiveSinceMs{0ULL};
+std::atomic<int32_t>   g_casWorkerLastShard{-1};
+std::atomic<int32_t>   g_casWorkerLastState{-1};
+std::atomic<bool>      g_casWorkerStallLogged{false};
 std::atomic<uint32_t>  g_casDrainWaiters{0};
 std::atomic<bool>      g_wakePending{false};
 HANDLE                 g_casWakeEvent = nullptr;
@@ -1043,6 +1056,19 @@ constexpr bool IsCasLatchWaitState(int32_t state) noexcept {
     return state == 1 || state == 2 || state == 4 || state == 15 || state == 18 || state == 23;
 }
 
+void OnCasRetireDirectWatermarkMid(SafetyHookContext& ctx) noexcept {
+    ScopedLoadingHookCall activeGuard;
+    const uintptr_t shardAddr = ctx.rdi;
+    const uint64_t  queueIdx  = ctx.rcx;
+    if (!IsCanonicalUserPtr(shardAddr) || queueIdx >= 2ULL) {
+        return;
+    }
+    // The direct synchronous path updates +0x170[q] without mirroring +0x16C[q];
+    // keep both matched under the caller's shard lock so drainDeferred never rolls +0x170 back.
+    *reinterpret_cast<uint16_t*>(shardAddr + kOffCasShardDeferredSeqA + queueIdx * sizeof(uint16_t)) =
+        static_cast<uint16_t>(ctx.rax & 0xFFFFULL);
+}
+
 void FlushCasShardDirect(uintptr_t shardAddr) noexcept {
     // Only fall back to pumpEpilogue when an async decompress job is still active.
     if (*reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardDecompActive) == 1) {
@@ -1059,9 +1085,7 @@ void FlushCasShardDirect(uintptr_t shardAddr) noexcept {
     }
 
     const uint32_t defCnt = *reinterpret_cast<const uint32_t*>(shardAddr + kOffCasShardCompletedCount);
-    const uint32_t seqA   = *reinterpret_cast<const uint32_t*>(shardAddr + kOffCasShardDeferredSeqA);
-    const uint32_t seqB   = *reinterpret_cast<const uint32_t*>(shardAddr + kOffCasShardDeferredSeqB);
-    if (defCnt != 0u || seqA != seqB) {
+    if (defCnt != 0u) {
         reinterpret_cast<FnCasDrainDeferred>(kAddrCasDrainDeferred)(
             reinterpret_cast<void*>(shardAddr),
             reinterpret_cast<void*>(shardAddr + kOffCasShardDeferredBase));
@@ -1089,6 +1113,7 @@ void __fastcall CasWorkerThreadMain(void*) {
     struct WorkerExitGuard {
         ~WorkerExitGuard() noexcept {
             g_casWorkerActive.store(false, std::memory_order_seq_cst);
+            g_casWorkerActiveSinceMs.store(0ULL, std::memory_order_release);
             g_casWorkerSleeping.store(false, std::memory_order_seq_cst);
             if (g_casDrainedEvent != nullptr) {
                 SetEvent(g_casDrainedEvent);
@@ -1110,6 +1135,7 @@ void __fastcall CasWorkerThreadMain(void*) {
         while (!g_casWorkerStop.load(std::memory_order_acquire) &&
                g_casDrainWaiters.load(std::memory_order_seq_cst) != 0u) {
             g_casWorkerActive.store(false, std::memory_order_seq_cst);
+            g_casWorkerActiveSinceMs.store(0ULL, std::memory_order_release);
             if (g_casDrainedEvent != nullptr) {
                 SetEvent(g_casDrainedEvent);
             }
@@ -1148,11 +1174,14 @@ void __fastcall CasWorkerThreadMain(void*) {
         }
 
         g_casWorkerActive.store(true, std::memory_order_seq_cst);
+        g_casWorkerActiveSinceMs.store(GetTickCount64(), std::memory_order_release);
+        g_casWorkerHeartbeat.fetch_add(1ULL, std::memory_order_release);
         if (g_casWorkerStop.load(std::memory_order_acquire)) {
             break;
         }
         if (g_casDrainWaiters.load(std::memory_order_seq_cst) != 0u) {
             g_casWorkerActive.store(false, std::memory_order_seq_cst);
+            g_casWorkerActiveSinceMs.store(0ULL, std::memory_order_release);
             if (g_casDrainedEvent != nullptr) {
                 SetEvent(g_casDrainedEvent);
             }
@@ -1179,6 +1208,7 @@ void __fastcall CasWorkerThreadMain(void*) {
 
             const uint64_t ioSeqBefore = g_asyncIoDoneSeq.load(std::memory_order_acquire);
             g_wakePending.store(false, std::memory_order_seq_cst);
+            g_casWorkerActiveSinceMs.store(GetTickCount64(), std::memory_order_release);
             bool madeProgress = false;
             bool anyIoWait    = false;
             bool anyLatchWait = false;
@@ -1214,12 +1244,14 @@ void __fastcall CasWorkerThreadMain(void*) {
 
                 bool shardActive = false;
                 bool shardProgressed = false;
+                bool shardFlushed = false;
                 const int32_t initialState = *reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardState);
                 const int32_t queuedCount  = *reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardQueuedCount);
                 if (initialState != 0 || queuedCount > 0) {
                     shardActive = true;
                 }
 
+                uint32_t shardSteps = 0u;
                 for (;;) {
                     if (g_casWorkerStop.load(std::memory_order_acquire) ||
                         g_casDrainWaiters.load(std::memory_order_acquire) != 0u) {
@@ -1235,19 +1267,43 @@ void __fastcall CasWorkerThreadMain(void*) {
                     if (!fn) {
                         break;
                     }
+                    g_casWorkerLastShard.store(shardIdx, std::memory_order_relaxed);
+                    g_casWorkerLastState.store(stateBefore, std::memory_order_relaxed);
+                    const ULONGLONG stepStartMs = GetTickCount64();
                     const int32_t ret = fn(reinterpret_cast<void*>(mgrAddr), shardIdx, flags);
                     const int32_t stateAfter  = *reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardState);
                     const int32_t decompAfter = *reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardDecompActive);
                     const int32_t progAfter   = *reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardDecompProgress);
+                    g_casWorkerHeartbeat.fetch_add(1ULL, std::memory_order_release);
 
-                    if (ret >= 0 || (decompBefore == 1 && decompAfter == 0) || stateAfter != stateBefore || progAfter != progBefore) {
+                    const ULONGLONG stepMs = GetTickCount64() - stepStartMs;
+                    if (stepMs >= 2000ULL && !g_casWorkerStallLogged.exchange(true, std::memory_order_acq_rel)) {
+                        log::Warn("LoadingFix: CasWorker state handler took %llu ms (shard=%d, state=%d->%d, ret=%d).",
+                                  stepMs, shardIdx, stateBefore, stateAfter, ret);
+                    }
+
+                    // Match pumpLoop behavior: break on non-progressing ret==0 waits (for example state 7)
+                    // so FlushCasShardDirect and the sibling shard always run, while letting handlers that
+                    // advance progress (for example state 10) continue up to the per-slice step cap.
+                    const bool stateProgressed =
+                        (decompBefore == 1 && decompAfter == 0) ||
+                        (stateAfter != stateBefore) ||
+                        (progAfter != progBefore);
+                    if (ret > 0 || stateProgressed) {
                         madeProgress    = true;
                         shardProgressed = true;
                         shardActive     = true;
-                        continue;
+                        if (++shardSteps < kMaxCasShardStepsPerSlice) {
+                            continue;
+                        }
+                        break;
                     }
 
                     if (stateAfter == 0) {
+                        if (shardActive || shardProgressed) {
+                            FlushCasShardDirect(shardAddr);
+                            shardFlushed = true;
+                        }
                         const int32_t curQueued = *reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardQueuedCount);
                         if (curQueued > 0) {
                             const uint32_t completed = *reinterpret_cast<const uint32_t*>(shardAddr + kOffCasShardCompletedCount);
@@ -1267,11 +1323,14 @@ void __fastcall CasWorkerThreadMain(void*) {
                     break;
                 }
 
-                if (shardActive || shardProgressed) {
+                if (!shardFlushed && (shardActive || shardProgressed)) {
                     FlushCasShardDirect(shardAddr);
                 }
             }
 
+            if (g_casWorkerStop.load(std::memory_order_acquire)) {
+                break;
+            }
             if (madeProgress) {
                 ioWaitSpins = 0u;
                 continue;
@@ -1302,6 +1361,7 @@ void __fastcall CasWorkerThreadMain(void*) {
         }
 
         g_casWorkerActive.store(false, std::memory_order_seq_cst);
+        g_casWorkerActiveSinceMs.store(0ULL, std::memory_order_release);
         if (g_casWorkerStop.load(std::memory_order_acquire)) {
             break;
         }
@@ -1406,6 +1466,28 @@ void __fastcall Hooked_CasBundleUpdate(void* self) {
         }
     } else if (g_casMgrPtr.load(std::memory_order_relaxed) != mgrAddr) {
         g_casMgrPtr.store(mgrAddr, std::memory_order_release);
+    }
+
+    static uint64_t  s_lastHb   = 0ULL;
+    static ULONGLONG s_lastHbMs = 0ULL;
+    if (g_casWorkerStarted.load(std::memory_order_acquire) &&
+        g_casWorkerActive.load(std::memory_order_acquire) &&
+        g_casDrainWaiters.load(std::memory_order_acquire) == 0u) {
+        const uint64_t  hb    = g_casWorkerHeartbeat.load(std::memory_order_acquire);
+        const ULONGLONG nowMs = GetTickCount64();
+        if (hb != s_lastHb || s_lastHbMs == 0ULL) {
+            s_lastHb   = hb;
+            s_lastHbMs = nowMs;
+        } else if ((nowMs - s_lastHbMs) >= 5000ULL &&
+                   !g_casWorkerStallLogged.exchange(true, std::memory_order_acq_rel)) {
+            log::Warn("LoadingFix: CasWorker heartbeat stalled for %llu ms (shard=%d, state=%d).",
+                      nowMs - s_lastHbMs,
+                      g_casWorkerLastShard.load(std::memory_order_relaxed),
+                      g_casWorkerLastState.load(std::memory_order_relaxed));
+        }
+    } else {
+        s_lastHb   = g_casWorkerHeartbeat.load(std::memory_order_acquire);
+        s_lastHbMs = 0ULL;
     }
 
     WakeCasPump(mgrAddr);
@@ -2488,6 +2570,7 @@ void InstallLoadingFix(bool fastLoading) {
         mem::IsMemoryReadable(kAddrJobManagerWaitForJob, sizeof(kSigJobManagerWaitForJob)) &&
         ru::hooks::VerifyFunctionPdata(kAddrCasReleaseDecompBufs, kAddrCasReleaseDecompBufsEnd, "LoadingFix(releaseDecompressBuffers)", true) &&
         ru::hooks::VerifyFunctionPdata(kAddrCasDrainDeferred, kAddrCasDrainDeferredEnd, "LoadingFix(drainDeferred)", true) &&
+        ru::hooks::VerifyFunctionPdata(kAddrCasRetireMatchedBegin, kAddrCasRetireMatchedEnd, "LoadingFix(ResourceQueueShard::retireMatchedOp)", true) &&
         ru::hooks::VerifyFunctionPdata(kAddrFbThreadCtor, kAddrFbThreadCtorEnd, "LoadingFix(fb::Thread::ctor)", true) &&
         std::memcmp(reinterpret_cast<const void*>(kAddrCasPumpEpilogue), kSigCasPumpEpilogue, sizeof(kSigCasPumpEpilogue)) == 0 &&
         std::memcmp(reinterpret_cast<const void*>(kAddrCasReleaseDecompBufs), kSigCasReleaseDecompBufs, sizeof(kSigCasReleaseDecompBufs)) == 0 &&
@@ -2573,7 +2656,14 @@ void InstallLoadingFix(bool fastLoading) {
                     sizeof(kSigShutdownResourceManager),
                     reinterpret_cast<void*>(&Hooked_ShutdownResourceManager),
                     "LoadingFix(ResourceManager::shutdown)",
-                    true);
+                    true) &&
+                txA.AddMidVerified(
+                    g_casRetireDirectWatermarkHook,
+                    kAddrCasRetireDirectWatermarkMid,
+                    kSigCasRetireDirectWatermark,
+                    sizeof(kSigCasRetireDirectWatermark),
+                    &OnCasRetireDirectWatermarkMid,
+                    "LoadingFix(ResourceQueueShard::retireMatchedOpDirectWatermark)");
             if (!wakeOk) {
                 log::Warn("LoadingFix: Async CAS wake hooks failed verification; falling back to per-frame turbo.");
                 txA.Rollback();
