@@ -139,14 +139,10 @@ constexpr uintptr_t kAddrAddDynEnlightenDirtyEnd     = 0x140688E2DULL;
 constexpr uintptr_t kAddrSyncRadiosityBegin          = 0x140696840ULL;
 constexpr uintptr_t kAddrSyncRadiosityEnd            = 0x14069686BULL;
 
-constexpr uintptr_t kAddrSetClusterAlbedoConstColour = 0x140D21930ULL;
-constexpr uintptr_t kAddrSetClusterAlbedoConstEnd    = 0x140D219CAULL;
-constexpr uintptr_t kAddrGetAreaLightId              = 0x140D20B40ULL;
-constexpr uintptr_t kAddrGetAreaLightIdEnd           = 0x140D20BC4ULL;
-constexpr uintptr_t kAddrSetAreaLightColour          = 0x140D218B0ULL;
-constexpr uintptr_t kAddrSetAreaLightColourEnd       = 0x140D21923ULL;
 constexpr uintptr_t kAddrEndClusterAlbedoWorkspace   = 0x140D20400ULL;
 constexpr uintptr_t kAddrEndClusterAlbedoWsEnd       = 0x140D2049EULL;
+constexpr uintptr_t kAddrGeoGuidInvalidLo            = 0x141A1A2B8ULL;
+constexpr uintptr_t kAddrGeoGuidInvalidHi            = 0x141A1A2C0ULL;
 
 constexpr uintptr_t kOffEnlightenShaderDb            = 0x03C0ULL;
 constexpr uintptr_t kOffEnlightenSettings            = 0x03C8ULL;
@@ -158,12 +154,10 @@ constexpr uintptr_t kOffEnlightenModifiersEnd        = 0x0548ULL;
 constexpr uintptr_t kStrideEnlightenModifier         = 0x0030ULL;
 constexpr uintptr_t kStrideEnlightenSystemInst       = 0x1B90ULL;
 constexpr uint64_t  kEnlightenSkyMaterialId          = 0x3039ULL;
-constexpr size_t    kMaxDirtyEnlightenEntries        = 64u;
+constexpr size_t    kMaxDirtyEnlightenEntries        = 512u;
+constexpr size_t    kMaxChangedEnlightenMatIds       = 32u;
 
-using FnSetClusterAlbedoConstColour = void(__fastcall*)(void* inputWs, uint64_t matId, const float* color);
-using FnGetAreaLightId              = uint16_t(__fastcall*)(void* inputWs, uint64_t matId);
-using FnSetAreaLightColour          = void(__fastcall*)(void* inputWs, uint16_t lightId, const float* color);
-using FnEndClusterAlbedoWorkspace   = void(__fastcall*)(void* clusterAlbedoWs, void* inputWs);
+using FnEndClusterAlbedoWorkspace = void(__fastcall*)(void* clusterAlbedoWs, void* inputWs);
 
 constexpr uintptr_t kGlobalDx11RenderDevice   = 0x141D37498ULL;
 constexpr uintptr_t kOffDx11DeviceImmCtx      = 0x00F8ULL; // ID3D11DeviceContext* (verified @ 0x1405EA232)
@@ -836,92 +830,101 @@ void __fastcall Hooked_AddDynamicEnlightenEntity(void* runtimePtr, void* entityP
     }
 }
 
-void ApplyRadiosityMaterialOverridesFast(
-    uintptr_t dbAddr,
-    uintptr_t shaderDbAddr,
+bool UpdateClusterWorkspaceDirectSeh(
+    uintptr_t inputWsPtr,
+    const uint64_t* sysMatIds,
+    uint32_t sysMatCount,
+    uintptr_t bucketsPtr,
+    uint32_t bucketCount,
     const float* defaultColor,
     const float* skyColor,
-    bool onlySkyMaterial,
-    bool emissiveEnable) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(dbAddr) || !ru::seh::IsPlausibleUserPtr(shaderDbAddr)) {
-        return;
+    bool updateAllMaterials,
+    bool skyChanged,
+    const uint64_t* changedMatIds,
+    size_t changedMatCount,
+    bool emissiveEnable,
+    bool& outAnyByteChanged) noexcept {
+    outAnyByteChanged = false;
+    if (!sysMatIds || sysMatCount == 0u) {
+        return false;
     }
-
-    uint32_t systemCount = 0u;
-    uintptr_t systemsBase = 0ULL;
-    if (!ru::seh::SafeReadU32(dbAddr + 0x50ULL, systemCount) ||
-        systemCount == 0u ||
-        !ru::seh::SafeReadPtr(dbAddr + 0x58ULL, systemsBase) ||
-        !ru::seh::IsPlausibleUserPtr(systemsBase)) {
-        return;
-    }
-
-    uintptr_t bucketsPtr = 0ULL;
-    uint32_t bucketCount = 0u;
-    if (!ru::seh::SafeReadPtr(shaderDbAddr + 0x38ULL, bucketsPtr) ||
-        !ru::seh::SafeReadU32(shaderDbAddr + 0x40ULL, bucketCount) ||
-        bucketCount == 0u ||
-        !ru::seh::IsPlausibleUserPtr(bucketsPtr)) {
-        return;
-    }
-
-    auto setConstColour = reinterpret_cast<FnSetClusterAlbedoConstColour>(kAddrSetClusterAlbedoConstColour);
-    auto getAreaLightId = reinterpret_cast<FnGetAreaLightId>(kAddrGetAreaLightId);
-    auto setAreaLight   = reinterpret_cast<FnSetAreaLightColour>(kAddrSetAreaLightColour);
-    auto endWorkspace   = reinterpret_cast<FnEndClusterAlbedoWorkspace>(kAddrEndClusterAlbedoWorkspace);
-
-    for (uint32_t sysIdx = 0u; sysIdx < systemCount; ++sysIdx) {
-        const uintptr_t inst = systemsBase + static_cast<size_t>(sysIdx) * kStrideEnlightenSystemInst;
-        uintptr_t sysData = 0ULL;
-        if (!ru::seh::SafeReadPtr(inst + 0x08ULL, sysData) || !ru::seh::IsPlausibleUserPtr(sysData)) {
-            continue;
-        }
-        uintptr_t skipFlag = 0ULL;
-        uint32_t matCount = 0u;
-        if (!ru::seh::SafeReadPtr(sysData + 0x48ULL, skipFlag) || skipFlag != 0ULL ||
-            !ru::seh::SafeReadU32(sysData + 0x2CULL, matCount) || matCount == 0u) {
-            continue;
-        }
-        uintptr_t matIdsPtr = 0ULL;
-        uintptr_t inputWsPtr = 0ULL;
-        if (!ru::seh::SafeReadPtr(sysData + 0x38ULL, matIdsPtr) || !ru::seh::IsPlausibleUserPtr(matIdsPtr) ||
-            !ru::seh::SafeReadPtr(sysData + 0x60ULL, inputWsPtr) || !ru::seh::IsPlausibleUserPtr(inputWsPtr)) {
-            continue;
+    __try {
+        const auto* wsBase = reinterpret_cast<const uint8_t*>(inputWsPtr);
+        const uint64_t guidLo = *reinterpret_cast<const uint64_t*>(wsBase + 0x20ULL);
+        const uint64_t guidHi = *reinterpret_cast<const uint64_t*>(wsBase + 0x28ULL);
+        const uint64_t invalidLo = *reinterpret_cast<const uint64_t*>(kAddrGeoGuidInvalidLo);
+        const uint64_t invalidHi = *reinterpret_cast<const uint64_t*>(kAddrGeoGuidInvalidHi);
+        if (guidLo == invalidLo && guidHi == invalidHi) {
+            return false;
         }
 
-        auto* inputWs = reinterpret_cast<void*>(inputWsPtr);
-        bool anyUpdated = false;
-        for (uint32_t m = 0u; m < matCount; ++m) {
-            uint64_t matId = 0ULL;
-            if (!ru::seh::SafeReadPtr(matIdsPtr + static_cast<size_t>(m) * sizeof(uint64_t), matId)) {
-                continue;
-            }
-            if (onlySkyMaterial && matId != kEnlightenSkyMaterialId) {
-                continue;
-            }
+        const uint32_t objSize    = *reinterpret_cast<const uint32_t*>(wsBase + 0x00ULL);
+        const uint32_t wsMatCount = *reinterpret_cast<const uint32_t*>(wsBase + 0x04ULL);
+        if (objSize < 0x30u || wsMatCount == 0u || wsMatCount >= 65535u) {
+            return false;
+        }
 
-            const uint32_t bucket = static_cast<uint32_t>(matId) % bucketCount;
-            uintptr_t node = 0ULL;
-            uintptr_t matDataPtr = 0ULL;
-            if (ru::seh::SafeReadPtr(bucketsPtr + static_cast<size_t>(bucket) * sizeof(uintptr_t), node)) {
-                for (uint32_t step = 0u; step < 4096u && node != 0ULL; ++step) {
-                    if (!ru::seh::IsPlausibleUserPtr(node)) {
-                        break;
-                    }
-                    uint64_t nodeKey = 0ULL;
-                    if (!ru::seh::SafeReadPtr(node, nodeKey)) {
-                        break;
-                    }
-                    if (nodeKey == matId) {
-                        (void)ru::seh::SafeReadPtr(node + 0x08ULL, matDataPtr);
-                        break;
-                    }
-                    uintptr_t nextNode = 0ULL;
-                    if (!ru::seh::SafeReadPtr(node + 0x10ULL, nextNode)) {
-                        break;
-                    }
-                    node = nextNode;
+        const uint32_t idsOff   = *reinterpret_cast<const uint32_t*>(wsBase + 0x0CULL);
+        const uint32_t constOff = *reinterpret_cast<const uint32_t*>(wsBase + 0x10ULL);
+        const uint32_t areaOff  = *reinterpret_cast<const uint32_t*>(wsBase + 0x14ULL);
+        if (idsOff < 0x30u || constOff < 0x30u || areaOff < 0x30u) {
+            return false;
+        }
+
+        const uint64_t matCount64 = static_cast<uint64_t>(wsMatCount);
+        const uint64_t objSize64  = static_cast<uint64_t>(objSize);
+        if (static_cast<uint64_t>(idsOff) + matCount64 * 8ULL > objSize64 ||
+            static_cast<uint64_t>(constOff) + matCount64 * 16ULL > objSize64 ||
+            static_cast<uint64_t>(areaOff) + matCount64 * 16ULL > objSize64) {
+            return false;
+        }
+
+        const auto* wsMatIds    = reinterpret_cast<const uint64_t*>(inputWsPtr + idsOff);
+        auto* wsConstColors     = reinterpret_cast<float*>(inputWsPtr + constOff);
+        auto* wsAreaColors      = reinterpret_cast<float*>(inputWsPtr + areaOff);
+        const auto* buckets     = reinterpret_cast<const uintptr_t*>(bucketsPtr);
+
+        bool anyChanged = false;
+        // wsMatCount < 65535 guarantees idx never hits the 0xFFFF invalid sentinel.
+        for (uint32_t idx = 0u; idx < wsMatCount; ++idx) {
+            const uint64_t matId = wsMatIds[idx];
+            bool inSystem = false;
+            for (uint32_t s = 0u; s < sysMatCount; ++s) {
+                if (sysMatIds[s] == matId) {
+                    inSystem = true;
+                    break;
                 }
+            }
+            if (!inSystem) {
+                continue;
+            }
+            if (!updateAllMaterials) {
+                bool match = skyChanged && (matId == kEnlightenSkyMaterialId);
+                if (!match) {
+                    for (size_t c = 0u; c < changedMatCount; ++c) {
+                        if (changedMatIds[c] == matId) {
+                            match = true;
+                            break;
+                        }
+                    }
+                }
+                if (!match) {
+                    continue;
+                }
+            }
+
+            uintptr_t node = buckets[static_cast<uint32_t>(matId) % bucketCount];
+            uintptr_t matDataPtr = 0ULL;
+            for (uint32_t step = 0u; step < 4096u && node != 0ULL; ++step) {
+                if (!ru::seh::IsPlausibleUserPtr(node)) {
+                    break;
+                }
+                const uint64_t nodeKey = *reinterpret_cast<const uint64_t*>(node);
+                if (nodeKey == matId) {
+                    matDataPtr = *reinterpret_cast<const uintptr_t*>(node + 0x08ULL);
+                    break;
+                }
+                node = *reinterpret_cast<const uintptr_t*>(node + 0x10ULL);
             }
 
             alignas(16) float color[4]{};
@@ -948,31 +951,109 @@ void ApplyRadiosityMaterialOverridesFast(
                 color[2] = (color[2] > 0.0f) ? std::sqrt(color[2]) : 0.0f;
             }
 
-            setConstColour(inputWs, matId, color);
-            anyUpdated = true;
+            float* dstConst = wsConstColors + static_cast<size_t>(idx) * 4u;
+            if (std::memcmp(dstConst, color, sizeof(color)) != 0) {
+                std::memcpy(dstConst, color, sizeof(color));
+                anyChanged = true;
+            }
 
-            const uint16_t areaLightId = getAreaLightId(inputWs, matId);
-            if (areaLightId != 0xFFFFu) {
-                alignas(16) float emColor[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
-                uint8_t isEmissive = 0u;
-                if (emissiveEnable &&
-                    matDataPtr != 0ULL &&
-                    ru::seh::IsPlausibleUserPtr(matDataPtr) &&
-                    ru::seh::SafeReadU8(matDataPtr + 0x28ULL, isEmissive) &&
-                    isEmissive != 0u) {
-                    emColor[0] = color[0];
-                    emColor[1] = color[1];
-                    emColor[2] = color[2];
-                    emColor[3] = color[3];
-                }
-                setAreaLight(inputWs, areaLightId, emColor);
+            alignas(16) float emColor[4]{ 0.0f, 0.0f, 0.0f, 0.0f };
+            if (emissiveEnable &&
+                matDataPtr != 0ULL &&
+                ru::seh::IsPlausibleUserPtr(matDataPtr) &&
+                *reinterpret_cast<const uint8_t*>(matDataPtr + 0x28ULL) != 0u) {
+                emColor[0] = color[0];
+                emColor[1] = color[1];
+                emColor[2] = color[2];
+                emColor[3] = color[3];
+            }
+
+            float* dstArea = wsAreaColors + static_cast<size_t>(idx) * 4u;
+            if (std::memcmp(dstArea, emColor, sizeof(emColor)) != 0) {
+                std::memcpy(dstArea, emColor, sizeof(emColor));
+                anyChanged = true;
             }
         }
 
-        if (anyUpdated) {
+        outAnyByteChanged = anyChanged;
+        return true;
+    } __except (1 /* EXCEPTION_EXECUTE_HANDLER */) {
+        outAnyByteChanged = false;
+        return false;
+    }
+}
+
+void ApplyRadiosityMaterialOverridesFast(
+    uintptr_t dbAddr,
+    uintptr_t shaderDbAddr,
+    const float* defaultColor,
+    const float* skyColor,
+    bool updateAllMaterials,
+    bool skyChanged,
+    const uint64_t* changedMatIds,
+    size_t changedMatCount,
+    bool forceRebuildWorkspace,
+    bool emissiveEnable) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(dbAddr) || !ru::seh::IsPlausibleUserPtr(shaderDbAddr)) {
+        return;
+    }
+
+    uint32_t systemCount = 0u;
+    uintptr_t systemsBase = 0ULL;
+    if (!ru::seh::SafeReadU32(dbAddr + 0x50ULL, systemCount) ||
+        systemCount == 0u ||
+        !ru::seh::SafeReadPtr(dbAddr + 0x58ULL, systemsBase) ||
+        !ru::seh::IsPlausibleUserPtr(systemsBase)) {
+        return;
+    }
+
+    uintptr_t bucketsPtr = 0ULL;
+    uint32_t bucketCount = 0u;
+    if (!ru::seh::SafeReadPtr(shaderDbAddr + 0x38ULL, bucketsPtr) ||
+        !ru::seh::SafeReadU32(shaderDbAddr + 0x40ULL, bucketCount) ||
+        bucketCount == 0u ||
+        !ru::seh::IsPlausibleUserPtr(bucketsPtr)) {
+        return;
+    }
+
+    auto endWorkspace = reinterpret_cast<FnEndClusterAlbedoWorkspace>(kAddrEndClusterAlbedoWorkspace);
+
+    for (uint32_t sysIdx = 0u; sysIdx < systemCount; ++sysIdx) {
+        const uintptr_t inst = systemsBase + static_cast<size_t>(sysIdx) * kStrideEnlightenSystemInst;
+        uintptr_t sysData = 0ULL;
+        if (!ru::seh::SafeReadPtr(inst + 0x08ULL, sysData) || !ru::seh::IsPlausibleUserPtr(sysData)) {
+            continue;
+        }
+        uintptr_t skipFlag = 0ULL;
+        uint32_t matCount = 0u;
+        uintptr_t sysMatIdsPtr = 0ULL;
+        uintptr_t inputWsPtr = 0ULL;
+        if (!ru::seh::SafeReadPtr(sysData + 0x48ULL, skipFlag) || skipFlag != 0ULL ||
+            !ru::seh::SafeReadU32(sysData + 0x2CULL, matCount) || matCount == 0u ||
+            !ru::seh::SafeReadPtr(sysData + 0x38ULL, sysMatIdsPtr) || !ru::seh::IsPlausibleUserPtr(sysMatIdsPtr) ||
+            !ru::seh::SafeReadPtr(sysData + 0x60ULL, inputWsPtr) || !ru::seh::IsPlausibleUserPtr(inputWsPtr)) {
+            continue;
+        }
+
+        bool anyByteChanged = false;
+        const bool ok = UpdateClusterWorkspaceDirectSeh(
+            inputWsPtr,
+            reinterpret_cast<const uint64_t*>(sysMatIdsPtr),
+            matCount,
+            bucketsPtr,
+            bucketCount,
+            defaultColor,
+            skyColor,
+            updateAllMaterials,
+            skyChanged,
+            changedMatIds,
+            changedMatCount,
+            emissiveEnable,
+            anyByteChanged);
+        if (ok && (anyByteChanged || forceRebuildWorkspace)) {
             uintptr_t clusterWsPtr = 0ULL;
-            if (ru::seh::SafeReadPtr(inst + 0x98ULL, clusterWsPtr)) {
-                endWorkspace(reinterpret_cast<void*>(clusterWsPtr), inputWs);
+            if (ru::seh::SafeReadPtr(inst + 0x98ULL, clusterWsPtr) && clusterWsPtr != 0ULL) {
+                endWorkspace(reinterpret_cast<void*>(clusterWsPtr), reinterpret_cast<void*>(inputWsPtr));
             }
         }
     }
@@ -990,7 +1071,15 @@ void __fastcall Hooked_SyncRadiosityModifiers(void* selfPtr, int8_t skyDirtyMode
         return;
     }
 
-    // Drain pending radiosity modifiers into shaderDb's material table (exact match to 0x14069685D..0x140696963).
+    uint8_t preDrainDirtyByte = 0u;
+    (void)ru::seh::SafeReadU8(shaderDbAddr + 0x28ULL, preDrainDirtyByte);
+    const bool externalShaderDbDirty = (preDrainDirtyByte != 0u);
+
+    std::array<uint64_t, kMaxChangedEnlightenMatIds> changedMatIds{};
+    size_t changedMatCount = 0u;
+    bool changedMatOverflow = false;
+
+    // Drain pending radiosity modifiers into shaderDb's material table and record only changed keys.
     uintptr_t modBeg = 0ULL;
     uintptr_t modEnd = 0ULL;
     if (ru::seh::SafeReadPtr(selfAddr + kOffEnlightenModifiersBeg, modBeg) &&
@@ -1014,9 +1103,37 @@ void __fastcall Hooked_SyncRadiosityModifiers(void* selfPtr, int8_t skyDirtyMode
                     const uintptr_t entryAddr = matBlob + static_cast<size_t>(j) * kStrideEnlightenModifier;
                     uint64_t entryKey = 0ULL;
                     if (ru::seh::SafeReadPtr(entryAddr + 0x20ULL, entryKey) && entryKey == modKey) {
-                        std::memcpy(reinterpret_cast<void*>(entryAddr), reinterpret_cast<const void*>(modAddr), 16u);
-                        *reinterpret_cast<uint8_t*>(entryAddr + 0x28ULL) = *reinterpret_cast<const uint8_t*>(modAddr + 0x28ULL);
-                        *reinterpret_cast<uint8_t*>(shaderDbAddr + 0x28ULL) = 1u;
+                        const uint8_t newEm = *reinterpret_cast<const uint8_t*>(modAddr + 0x28ULL);
+                        const uint8_t oldEm = *reinterpret_cast<const uint8_t*>(entryAddr + 0x28ULL);
+                        const bool rgbChanged = std::memcmp(
+                            reinterpret_cast<const void*>(entryAddr),
+                            reinterpret_cast<const void*>(modAddr),
+                            16u) != 0;
+                        if (rgbChanged || newEm != oldEm) {
+                            if (rgbChanged) {
+                                std::memcpy(
+                                    reinterpret_cast<void*>(entryAddr),
+                                    reinterpret_cast<const void*>(modAddr),
+                                    16u);
+                            }
+                            if (newEm != oldEm) {
+                                *reinterpret_cast<uint8_t*>(entryAddr + 0x28ULL) = newEm;
+                            }
+                            bool alreadyListed = false;
+                            for (size_t c = 0u; c < changedMatCount; ++c) {
+                                if (changedMatIds[c] == modKey) {
+                                    alreadyListed = true;
+                                    break;
+                                }
+                            }
+                            if (!alreadyListed) {
+                                if (changedMatCount < kMaxChangedEnlightenMatIds) {
+                                    changedMatIds[changedMatCount++] = modKey;
+                                } else {
+                                    changedMatOverflow = true;
+                                }
+                            }
+                        }
                         break;
                     }
                 }
@@ -1035,16 +1152,16 @@ void __fastcall Hooked_SyncRadiosityModifiers(void* selfPtr, int8_t skyDirtyMode
     if (settingsAddr != 0ULL && ru::seh::IsPlausibleUserPtr(settingsAddr)) {
         (void)ru::seh::SafeReadU8(settingsAddr + 0x89ULL, forceAlbedoByte);
     }
-    uint8_t shaderDbDirtyByte = 0u;
-    (void)ru::seh::SafeReadU8(shaderDbAddr + 0x28ULL, shaderDbDirtyByte);
 
     const bool fullAll = (forceAlbedoByte != 0u) ||
-                         (shaderDbDirtyByte != 0u) ||
+                         externalShaderDbDirty ||
+                         changedMatOverflow ||
                          (skyDirtyMode != 0 && skyDirtyMode != 1) ||
                          overflowed;
     const bool skyChanged = (skyDirtyMode == 1);
+    const bool hasFilteredMats = (!fullAll) && (changedMatCount > 0u || skyChanged);
 
-    if ((fullAll || skyChanged || localDirtyCount > 0u) &&
+    if ((fullAll || hasFilteredMats || localDirtyCount > 0u) &&
         settingsAddr != 0ULL &&
         ru::seh::IsPlausibleUserPtr(settingsAddr)) {
         const auto* defaultColor = reinterpret_cast<const float*>(settingsAddr + 0x20ULL);
@@ -1070,24 +1187,28 @@ void __fastcall Hooked_SyncRadiosityModifiers(void* selfPtr, int8_t skyDirtyMode
                 if (!ru::seh::SafeReadPtr(entityAddr + 0x50ULL, disabledPtr) || disabledPtr != 0ULL) {
                     continue;
                 }
-                bool isDirty = fullAll;
-                if (!isDirty) {
-                    for (size_t d = 0u; d < localDirtyCount; ++d) {
-                        if (localDirty[d] == entityAddr) {
-                            isDirty = true;
-                            break;
-                        }
+                bool isNewlyAddedDirty = false;
+                for (size_t d = 0u; d < localDirtyCount; ++d) {
+                    if (localDirty[d] == entityAddr) {
+                        isNewlyAddedDirty = true;
+                        break;
                     }
                 }
-                if (isDirty || skyChanged) {
+                const bool updateAllForEntity = fullAll || isNewlyAddedDirty;
+                if (updateAllForEntity || hasFilteredMats) {
                     uintptr_t dbAddr = 0ULL;
                     if (ru::seh::SafeReadPtr(entityAddr + 0x30ULL, dbAddr) && dbAddr != 0ULL) {
+                        const bool forceRebuild = fullAll || isNewlyAddedDirty;
                         ApplyRadiosityMaterialOverridesFast(
                             dbAddr,
                             shaderDbAddr,
                             defaultColor,
                             skyColor,
-                            !isDirty,
+                            updateAllForEntity,
+                            skyChanged,
+                            changedMatIds.data(),
+                            changedMatCount,
+                            forceRebuild,
                             emissiveEnable);
                     }
                 }
@@ -1436,28 +1557,14 @@ void InstallEnlightenFix() {
         0x40, 0x53, 0x41, 0x56, 0x48, 0x83, 0xEC, 0x48,
         0x48, 0x83, 0xB9, 0xC0, 0x03, 0x00, 0x00, 0x00,
     };
-    static constexpr uint8_t kSigSetClusterAlbedo[16] = {
-        0x48, 0x83, 0xEC, 0x28, 0x4D, 0x8B, 0xC8, 0x48,
-        0x85, 0xC9, 0x75, 0x09, 0x48, 0x8D, 0x15, 0xED,
-    };
-    static constexpr uint8_t kSigGetAreaLightId[16] = {
-        0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xC9, 0x75,
-        0x09, 0x48, 0x8D, 0x15, 0xE0, 0x9E, 0x95, 0x00,
-    };
-    static constexpr uint8_t kSigSetAreaLightColour[16] = {
-        0x48, 0x83, 0xEC, 0x28, 0x4C, 0x8B, 0xC9, 0x48,
-        0x85, 0xC9, 0x75, 0x09, 0x48, 0x8D, 0x15, 0x6D,
-    };
     static constexpr uint8_t kSigEndClusterAlbedoWs[16] = {
         0x48, 0x83, 0xEC, 0x28, 0x4C, 0x8B, 0xC2, 0x48,
         0x85, 0xD2, 0x75, 0x1F, 0x4C, 0x8D, 0x05, 0x6D,
     };
 
     const bool syncCalleesOk =
-        ru::hooks::VerifyFunctionPdataAndPrologue(kAddrSetClusterAlbedoConstColour, kAddrSetClusterAlbedoConstEnd, kSigSetClusterAlbedo, sizeof(kSigSetClusterAlbedo), "Enlighten::SetClusterAlbedoWorkspaceConstantColour", true) &&
-        ru::hooks::VerifyFunctionPdataAndPrologue(kAddrGetAreaLightId, kAddrGetAreaLightIdEnd, kSigGetAreaLightId, sizeof(kSigGetAreaLightId), "Enlighten::GetAreaLightId", true) &&
-        ru::hooks::VerifyFunctionPdataAndPrologue(kAddrSetAreaLightColour, kAddrSetAreaLightColourEnd, kSigSetAreaLightColour, sizeof(kSigSetAreaLightColour), "Enlighten::SetAreaLightColour", true) &&
         ru::hooks::VerifyFunctionPdataAndPrologue(kAddrEndClusterAlbedoWorkspace, kAddrEndClusterAlbedoWsEnd, kSigEndClusterAlbedoWs, sizeof(kSigEndClusterAlbedoWs), "Enlighten::EndClusterAlbedoWorkspace", true) &&
+        ru::mem::IsMemoryReadable(kAddrGeoGuidInvalidLo, 16u) &&
         ru::hooks::VerifyFunctionPdata(kAddrAddDynEnlightenDirtySite, kAddrAddDynEnlightenDirtyEnd, "EnlightenRuntime::addDynamicEnlightenEntity(dirtyChunk)", true) &&
         ru::hooks::VerifyPrologueBytes(kAddrAddDynEnlightenDirtySite, kSigAddDynEnlightenDirtyChunk, sizeof(kSigAddDynEnlightenDirtyChunk), "EnlightenRuntime::addDynamicEnlightenEntity(dirtyBytes)");
 
