@@ -49,11 +49,12 @@ enum class SubsystemId : uint8_t {
 };
 
 enum FrameFlags : uint32_t {
-    kFrameFlagHitch      = 1u << 0,
-    kFrameFlagGpuValid   = 1u << 1,
-    kFrameFlagInGarage   = 1u << 2,
-    kFrameFlagPhotoMode  = 1u << 3,
-    kFrameFlagSimPaused  = 1u << 4,
+    kFrameFlagHitch       = 1u << 0,
+    kFrameFlagGpuValid    = 1u << 1,
+    kFrameFlagInGarage    = 1u << 2,
+    kFrameFlagPhotoMode   = 1u << 3,
+    kFrameFlagSimPaused   = 1u << 4,
+    kFrameFlagBgThrottled = 1u << 5,
 };
 
 struct FrameSample {

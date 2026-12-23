@@ -480,12 +480,9 @@ void Hooked_EnlightenUpdate(void* self, void* renderCtx, uint32_t frameIdx) {
 }
 
 void Hooked_EnlightenSyncRadiosity(void* self, int8_t skyDirty) {
-    const int64_t t0 = QueryQpcNow();
-    {
-        PROF_ZONE("EnlightenRuntime::syncRadiosityModifiers");
-        g_hEnlightenSyncRadiosity->call<void>(self, skyDirty);
-    }
-    AddSubsystemTicks(SubsystemId::Enlighten, QueryQpcNow() - t0);
+    // Runs inside EnlightenRenderer::drawUpdate, which already records inclusive Enlighten ticks.
+    PROF_ZONE("EnlightenRuntime::syncRadiosityModifiers");
+    g_hEnlightenSyncRadiosity->call<void>(self, skyDirty);
 }
 
 void Hooked_SoundUpdate(void* self, float dt, uint32_t a3, void* a4) {

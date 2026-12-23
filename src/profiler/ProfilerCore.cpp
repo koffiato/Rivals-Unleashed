@@ -68,6 +68,8 @@ bool                  g_initialized = false;
 double                g_qpcToMs     = 0.0;
 int64_t               g_lastPresentEndQpc   = 0;
 int64_t               g_presentStartQpc     = 0;
+bool                  g_wasForeground       = true;
+uint32_t              g_refocusCooldownFrames = 0u;
 std::atomic<bool>     g_overlayEnabled{true};
 std::atomic<bool>     g_dumpRequested{false};
 
@@ -102,19 +104,28 @@ void SetToastLocked(const char* text, double durationSec) noexcept {
     g_toastExpireQpc = QueryQpcNow() + static_cast<int64_t>(durationSec * static_cast<double>(freq.QuadPart));
 }
 
-double ComputeMedianMsLocked(size_t window) noexcept {
+double ComputeMedianMsLocked(size_t window, size_t& outValidCount) noexcept {
+    outValidCount = 0u;
     if (g_ringCount == 0) {
         return 0.0;
     }
-    const size_t n = (g_ringCount < window) ? g_ringCount : window;
     double tmp[kRollingWindow]{};
-    const size_t clamped = (n < kRollingWindow) ? n : kRollingWindow;
-    for (size_t i = 0; i < clamped; ++i) {
+    const size_t target   = (window < kRollingWindow) ? window : kRollingWindow;
+    const size_t maxScan  = (g_ringCount < (kRollingWindow * 4u)) ? g_ringCount : (kRollingWindow * 4u);
+    size_t validN         = 0u;
+    for (size_t i = 0; i < maxScan && validN < target; ++i) {
         const size_t idx = (g_ringWrite + kRingCapacity - 1u - i) % kRingCapacity;
-        tmp[i] = g_ring[idx].frameMs;
+        const FrameSample& rs = g_ring[idx];
+        if ((rs.flags & kFrameFlagBgThrottled) == 0u && rs.frameMs > 0.0) {
+            tmp[validN++] = rs.frameMs;
+        }
     }
-    std::sort(tmp, tmp + clamped);
-    return tmp[clamped / 2u];
+    outValidCount = validN;
+    if (validN == 0u) {
+        return 0.0;
+    }
+    std::sort(tmp, tmp + validN);
+    return tmp[validN / 2u];
 }
 
 void WriteDumpFiles() noexcept {
@@ -210,9 +221,21 @@ void WriteDumpFiles() noexcept {
                 std::vector<double> ft;
                 ft.reserve(samples.size());
                 double sum = 0.0;
+                size_t bgCount = 0u;
                 for (const FrameSample& s : samples) {
+                    if ((s.flags & kFrameFlagBgThrottled) != 0u) {
+                        ++bgCount;
+                        continue;
+                    }
                     ft.push_back(s.frameMs);
                     sum += s.frameMs;
+                }
+                if (ft.empty()) {
+                    bgCount = 0u;
+                    for (const FrameSample& s : samples) {
+                        ft.push_back(s.frameMs);
+                        sum += s.frameMs;
+                    }
                 }
                 std::sort(ft.begin(), ft.end());
                 const double avg = sum / static_cast<double>(ft.size());
@@ -222,7 +245,11 @@ void WriteDumpFiles() noexcept {
                 rep << "Summary: avg=" << avg << " ms (" << (avg > 0.0 ? 1000.0 / avg : 0.0) << " FPS)"
                     << ", p99=" << p99 << " ms (" << (p99 > 0.0 ? 1000.0 / p99 : 0.0) << " FPS)"
                     << ", p99.9=" << p999 << " ms (" << (p999 > 0.0 ? 1000.0 / p999 : 0.0) << " FPS)"
-                    << ", max=" << ft.back() << " ms\n\n";
+                    << ", max=" << ft.back() << " ms";
+                if (bgCount > 0u) {
+                    rep << " (excluded " << bgCount << " bg-throttled frames)";
+                }
+                rep << "\n\n";
             }
 
             rep << "Hitches:\n";
@@ -427,6 +454,22 @@ void EndPresentFrame(void*) noexcept {
         s.flags |= kFrameFlagSimPaused;
     }
 
+    const bool isForeground = ru::state::IsGameWindowForeground();
+    if (!isForeground) {
+        s.flags |= kFrameFlagBgThrottled;
+        g_wasForeground         = false;
+        g_refocusCooldownFrames = 4u;
+    } else if (!g_wasForeground) {
+        g_wasForeground = true;
+        s.flags |= kFrameFlagBgThrottled;
+        if (g_refocusCooldownFrames > 0u) {
+            --g_refocusCooldownFrames;
+        }
+    } else if (g_refocusCooldownFrames > 0u) {
+        s.flags |= kFrameFlagBgThrottled;
+        --g_refocusCooldownFrames;
+    }
+
     bool   isHitch  = false;
     double medianMs = 0.0;
     AcquireSRWLockExclusive(&g_stateLock);
@@ -436,9 +479,10 @@ void EndPresentFrame(void*) noexcept {
         s.flags |= kFrameFlagGpuValid;
     }
 
-    if (g_ringCount >= 16u && s.frameMs > 0.0) {
-        medianMs = ComputeMedianMsLocked(kRollingWindow);
-        if (s.frameMs > 25.0 || (medianMs > 1.0 && s.frameMs > 2.5 * medianMs)) {
+    if ((s.flags & kFrameFlagBgThrottled) == 0u && s.frameMs > 0.0) {
+        size_t validMedianCount = 0u;
+        medianMs = ComputeMedianMsLocked(kRollingWindow, validMedianCount);
+        if (validMedianCount >= 16u && (s.frameMs > 25.0 || (medianMs > 1.0 && s.frameMs > 2.5 * medianMs))) {
             isHitch = true;
             s.flags |= kFrameFlagHitch;
         }
@@ -546,10 +590,20 @@ void GetHudSnapshot(HudSnapshot& out) noexcept {
         size_t validN = 0;
         for (size_t i = 0; i < rollN; ++i) {
             const size_t idx = (g_ringWrite + kRingCapacity - 1u - i) % kRingCapacity;
-            const double dt = g_ring[idx].frameMs;
-            if (dt > 0.001) {
-                sorted[validN++] = dt;
-                sum += dt;
+            const FrameSample& rs = g_ring[idx];
+            if ((rs.flags & kFrameFlagBgThrottled) == 0u && rs.frameMs > 0.001) {
+                sorted[validN++] = rs.frameMs;
+                sum += rs.frameMs;
+            }
+        }
+        if (validN == 0) {
+            for (size_t i = 0; i < rollN; ++i) {
+                const size_t idx = (g_ringWrite + kRingCapacity - 1u - i) % kRingCapacity;
+                const double dt = g_ring[idx].frameMs;
+                if (dt > 0.001) {
+                    sorted[validN++] = dt;
+                    sum += dt;
+                }
             }
         }
         if (validN > 0) {
