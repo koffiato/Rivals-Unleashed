@@ -62,6 +62,28 @@ constexpr uintptr_t kAddrXInputPadRead          = 0x14034A510ULL;
 constexpr uintptr_t kAddrXInputPadReadEnd       = 0x14034A571ULL;
 constexpr uint64_t  kXInputDisconnectedBackoffMs = 2000ULL;
 
+// Verified NFS14.exe v1.4.0.0 x64 .rdata IAT slots for XGamepad.dll.
+// XGamepad.dll wraps legacy 2013 ControllerManager.dll (\\.\XboxGIP client).
+// On Windows 10/11, CreateFileW succeeds against inbox xboxgip.sys (skipping the 666 ms
+// failure sleep), DeviceIoControl(0x40001C10) fails immediately, and the thread loops with
+// zero sleep (~378k syscalls/s, 1 full CPU core) while never finding a controller.
+constexpr uintptr_t kIatXGamepadTerminate  = 0x1413AB118ULL;
+constexpr uintptr_t kIatXGamepadGetList    = 0x1413AB120ULL;
+constexpr uintptr_t kIatXGamepadRelease    = 0x1413AB128ULL;
+constexpr uintptr_t kIatXGamepadInitialize = 0x1413AB130ULL;
+
+struct EmptyXGamepadVector {
+    void* begin = nullptr;
+    void* end   = nullptr;
+    void* cap   = nullptr;
+};
+static_assert(sizeof(EmptyXGamepadVector) == 24u);
+
+using FnXGamepadInit    = uint8_t(__fastcall*)();
+using FnXGamepadTerm    = void(__fastcall*)();
+using FnXGamepadGet     = void*(__fastcall*)();
+using FnXGamepadRelease = void(__fastcall*)(void*);
+
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
@@ -77,6 +99,46 @@ bool g_rawKeyboardUpdateHooked  = false;
 bool g_rawInputTapHooksInstalled = false;
 bool g_xinputPadIsConnectedHooked = false;
 bool g_xinputPadReadHooked       = false;
+bool g_xgamepadBypassed          = false;
+
+EmptyXGamepadVector            g_emptyXGamepadVec{};
+std::atomic<FnXGamepadRelease> g_origXGamepadRelease{nullptr};
+
+bool IsPointerInsideModule(HMODULE mod, uintptr_t addr) noexcept {
+    if (!mod || addr == 0u) {
+        return false;
+    }
+    const auto base = reinterpret_cast<uintptr_t>(mod);
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) {
+        return false;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + static_cast<uintptr_t>(dos->e_lfanew));
+    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+        return false;
+    }
+    return ru::mem::IsRangeWithin(addr, 1u, base, base + static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage));
+}
+
+uint8_t __fastcall Hooked_InitializeXGamepad() noexcept {
+    return 0u;
+}
+
+void __fastcall Hooked_TerminateXGamepad() noexcept {
+}
+
+void* __fastcall Hooked_GetGamepads() noexcept {
+    return &g_emptyXGamepadVec;
+}
+
+void __fastcall Hooked_ReleaseGamepads(void* vec) noexcept {
+    if (vec == nullptr || vec == &g_emptyXGamepadVec) {
+        return;
+    }
+    if (const FnXGamepadRelease orig = g_origXGamepadRelease.load(std::memory_order_acquire)) {
+        orig(vec);
+    }
+}
 
 struct XInputSlotPollState {
     std::atomic<uint64_t> lastProbeTickMs{0u};
@@ -740,6 +802,45 @@ void InstallRawInputFix() {
             tx.Rollback();
             ru::log::Warn("RawInputFix: Failed to hook XInputPad::read at 0x%llX.",
                           static_cast<unsigned long long>(kAddrXInputPadRead));
+        }
+    }
+
+    // Bypass legacy XGamepad.dll / ControllerManager.dll XboxGIP backend via IAT slots.
+    if (!g_xgamepadBypassed && ru::mem::IsMainExecutableRivalsX64()) {
+        HMODULE hXGamepad = GetModuleHandleW(L"XGamepad.dll");
+        uintptr_t pInit = 0;
+        uintptr_t pTerm = 0;
+        uintptr_t pGet  = 0;
+        uintptr_t pRel  = 0;
+        if (hXGamepad != nullptr &&
+            ru::seh::SafeReadPtr(kIatXGamepadInitialize, pInit) && IsPointerInsideModule(hXGamepad, pInit) &&
+            ru::seh::SafeReadPtr(kIatXGamepadTerminate, pTerm) && IsPointerInsideModule(hXGamepad, pTerm) &&
+            ru::seh::SafeReadPtr(kIatXGamepadGetList, pGet) && IsPointerInsideModule(hXGamepad, pGet) &&
+            ru::seh::SafeReadPtr(kIatXGamepadRelease, pRel) && IsPointerInsideModule(hXGamepad, pRel)) {
+            g_origXGamepadRelease.store(reinterpret_cast<FnXGamepadRelease>(pRel), std::memory_order_release);
+            void* origInit = nullptr;
+            void* origTerm = nullptr;
+            void* origGet  = nullptr;
+            void* origRel  = nullptr;
+
+            ru::hooks::HookTransaction tx;
+            const bool ok =
+                tx.AddVtablePatch(kIatXGamepadInitialize, reinterpret_cast<void*>(&Hooked_InitializeXGamepad), &origInit, "XGamepad::InitializeXGamepad") &&
+                tx.AddVtablePatch(kIatXGamepadTerminate, reinterpret_cast<void*>(&Hooked_TerminateXGamepad), &origTerm, "XGamepad::TerminateXGamepad") &&
+                tx.AddVtablePatch(kIatXGamepadGetList, reinterpret_cast<void*>(&Hooked_GetGamepads), &origGet, "XGamepad::GetGamepads") &&
+                tx.AddVtablePatch(kIatXGamepadRelease, reinterpret_cast<void*>(&Hooked_ReleaseGamepads), &origRel, "XGamepad::ReleaseGamepads");
+            if (ok) {
+                tx.Commit();
+                if (origRel != nullptr) {
+                    g_origXGamepadRelease.store(reinterpret_cast<FnXGamepadRelease>(origRel), std::memory_order_release);
+                }
+                g_xgamepadBypassed = true;
+                ru::log::Info("RawInputFix: Bypassed legacy XGamepad/ControllerManager XboxGIP backend (4/4 IAT hooks armed).");
+            } else {
+                tx.Rollback();
+                g_origXGamepadRelease.store(nullptr, std::memory_order_release);
+                ru::log::Warn("RawInputFix: Failed to bypass XGamepad.dll IAT slots; rolled back.");
+            }
         }
     }
 }
