@@ -86,6 +86,37 @@ constexpr uintptr_t kAddrTsmUploadsPostCreateMid = 0x1405F7EC6ULL;
 constexpr uintptr_t kAddrTsmUploadsBypass2Site   = 0x1405F7EEBULL;
 constexpr uintptr_t kAddrTsmUploadsPostUpdateMid = 0x1405F7F25ULL;
 
+constexpr uintptr_t kAddrTsmReqMipBegin              = 0x1405AF770ULL;
+constexpr uintptr_t kAddrTsmReqMipEnd                = 0x1405AF9CDULL;
+constexpr uintptr_t kAddrTsmReqMipEnqueueMid         = 0x1405AF944ULL;
+constexpr size_t    kOffTsmSlotPoolIndex             = 0x3EULL;
+
+// Verified NFS14.exe v1.4.0.0 x64 UI on-demand texture streaming addresses:
+// - UIStreamingTextureManager::isAnyTextureLoading (.pdata 0x140662140..0x1406621DF)
+//   Sole caller: UIScreenTextureCache::requestStreamingTexture (0x1406572EA).
+// - UIScreenTextureCache::update_chunk2 (.pdata 0x1406577D6..0x14065785A)
+//   Hardcoded 10-frame eviction check runs at 0x1406577E3; eviction begins at 0x1406577E9.
+constexpr uintptr_t kAddrUiStreamIsAnyLoadingBegin   = 0x140662140ULL;
+constexpr uintptr_t kAddrUiStreamIsAnyLoadingEnd     = 0x1406621DFULL;
+constexpr size_t    kOffUiStreamActiveBuckets        = 0x38ULL;
+constexpr size_t    kOffUiStreamActiveBucketCount    = 0x40ULL;
+constexpr size_t    kOffUiStreamNodeState            = 0x158ULL;
+constexpr size_t    kOffUiStreamNodeNext             = 0x168ULL;
+constexpr uint32_t  kUiStreamMaxConcurrentLoads      = 16u;
+
+constexpr uintptr_t kAddrUiTexCacheUpdateChunk2Begin = 0x1406577D6ULL;
+constexpr uintptr_t kAddrUiTexCacheUpdateChunk2End   = 0x14065785AULL;
+constexpr uintptr_t kAddrUiTexCacheEvictMid          = 0x1406577E9ULL;
+constexpr uintptr_t kAddrUiTexCacheSkipTarget        = 0x14065783AULL;
+constexpr size_t    kOffUiTexCacheEntryUnusedFrames  = 0x28ULL;
+constexpr size_t    kOffUiTexCacheEntryIsLoading     = 0x2CULL;
+constexpr size_t    kOffUiTexCacheEntryTexture       = 0x30ULL;
+constexpr float     kUiTexCacheGarageTtlSec          = 60.0f;
+constexpr float     kUiTexCacheWorldTtlSec           = 15.0f;
+constexpr float     kUiTexCacheLoadingTtlSec         = 10.0f;
+
+constexpr uint32_t  kOnDemandPoolBytes               = 32u * 1024u * 1024u;
+
 constexpr uintptr_t kAddrTsmResizePoolBegin      = 0x1405B05C0ULL;
 constexpr uintptr_t kAddrTsmResizePoolEnd        = 0x1405B06BBULL;
 constexpr uintptr_t kGlobalDx11RenderDevicePtr   = 0x141D37498ULL;
@@ -195,6 +226,9 @@ ru::NoDestruct<SafetyHookMid>    g_msmPollCommitHook{};
 ru::NoDestruct<SafetyHookInline> g_msmFlushHook{};
 ru::NoDestruct<SafetyHookMid>    g_msmFlushPollHook{};
 ru::NoDestruct<SafetyHookMid>    g_msmFlushCommitHook{};
+ru::NoDestruct<SafetyHookMid>    g_tsmReqMipPrioHook{};
+ru::NoDestruct<SafetyHookInline> g_uiStreamIsAnyLoadingHook{};
+ru::NoDestruct<SafetyHookMid>    g_uiTexCacheEvictHook{};
 
 std::atomic<uint32_t> g_activePoolCalls{0u};
 std::atomic<bool>     g_tsmUploadsPacingArmed{false};
@@ -216,6 +250,7 @@ std::atomic<uint32_t> g_msmFlushCommittedBytes{0u};
 std::atomic<bool>     g_msmFlushBudgetExceeded{false};
 std::atomic<uint32_t> g_lastLoggedPoolMiB{0u};
 std::atomic<uint32_t> g_lastLoggedHeadroomMiB{0u};
+std::atomic<bool>     g_loggedOnDemandPoolResize{false};
 std::atomic<uint32_t> g_tsmCollisionSkipCount{0u};
 std::atomic<uint32_t> g_tsmPendingSkipCount{0u};
 std::atomic<uint32_t> g_tsmInvalidHandleCount{0u};
@@ -514,6 +549,15 @@ bool __fastcall hkTsmResizeBackendPool(
         }
 
         return g_tsmResizePoolHook->call<bool>(self, backendDesc, poolIndex, newPoolBytes, newHeadroomKiB);
+    }
+    if (poolIndex == 2 && self != nullptr &&
+        poolSizeBytes > 0u && poolSizeBytes < kOnDemandPoolBytes) {
+        if (!g_loggedOnDemandPoolResize.exchange(true, std::memory_order_relaxed)) {
+            log::Info("StreamingPoolFix: resized on-demand texture pool 2 (%u KiB -> %u KiB).",
+                      poolSizeBytes >> 10u,
+                      kOnDemandPoolBytes >> 10u);
+        }
+        return g_tsmResizePoolHook->call<bool>(self, backendDesc, poolIndex, kOnDemandPoolBytes, headroomKiB);
     }
 
     return g_tsmResizePoolHook->call<bool>(self, backendDesc, poolIndex, poolSizeBytes, headroomKiB);
@@ -976,6 +1020,112 @@ void OnTsmMipStepMid(SafetyHookContext& ctx) noexcept {
     }
 }
 
+void OnTsmReqMipEnqueueMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    // Only route chunk stream loads (isUnload == 0) for Pool 2 (on-demand UI) to high-priority queue 1.
+    if ((ctx.r15 & 0xFFFFFFFFULL) != 0ULL) {
+        return;
+    }
+    if (!ru::seh::IsPlausibleUserPtr(ctx.rdi)) {
+        return;
+    }
+    uint8_t poolIndex = 0u;
+    if (ru::seh::SafeReadU8(ctx.rdi + kOffTsmSlotPoolIndex, poolIndex) && poolIndex == 2u) {
+        ctx.r9 = 1ULL;
+    }
+}
+
+bool CountUiStreamingLoadsLockedSeh(uintptr_t mgrAddr, uint32_t& outCount) noexcept {
+    outCount = 0u;
+    __try {
+        const uintptr_t bucketsPtr = *reinterpret_cast<const uintptr_t*>(mgrAddr + kOffUiStreamActiveBuckets);
+        const uint32_t bucketCount = *reinterpret_cast<const uint32_t*>(mgrAddr + kOffUiStreamActiveBucketCount);
+        if (!ru::seh::IsPlausibleUserPtr(bucketsPtr) || bucketCount == 0u || bucketCount > 65536u) {
+            return false;
+        }
+        const uintptr_t endSentinel =
+            *reinterpret_cast<const uintptr_t*>(bucketsPtr + static_cast<size_t>(bucketCount) * sizeof(uintptr_t));
+        uint32_t count = 0u;
+        uint32_t steps = 0u;
+        for (uint32_t b = 0u; b < bucketCount; ++b) {
+            uintptr_t node = *reinterpret_cast<const uintptr_t*>(bucketsPtr + static_cast<size_t>(b) * sizeof(uintptr_t));
+            while (node != 0ULL && node != endSentinel) {
+                if (steps >= 4096u || !ru::seh::IsPlausibleUserPtr(node)) {
+                    return false;
+                }
+                if (*reinterpret_cast<const int32_t*>(node + kOffUiStreamNodeState) == 3) {
+                    ++count;
+                    if (count >= kUiStreamMaxConcurrentLoads) {
+                        outCount = count;
+                        return true;
+                    }
+                }
+                node = *reinterpret_cast<const uintptr_t*>(node + kOffUiStreamNodeNext);
+                ++steps;
+            }
+        }
+        outCount = count;
+        return true;
+    } __except (1 /* EXCEPTION_EXECUTE_HANDLER */) {
+        return false;
+    }
+}
+
+uint8_t __fastcall hkUiStreamIsAnyTextureLoading(void* self) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    const uintptr_t mgrAddr = reinterpret_cast<uintptr_t>(self);
+    if (!self || !ru::seh::IsPlausibleUserPtr(mgrAddr)) {
+        return g_uiStreamIsAnyLoadingHook->call<uint8_t>(self);
+    }
+
+    // Lock/unlock outside __try so SEH unwind never skips releasing the critical section.
+    reinterpret_cast<FnMutexOp>(kAddrMutexLock)(self);
+    uint32_t loadingCount = 0u;
+    const bool ok = CountUiStreamingLoadsLockedSeh(mgrAddr, loadingCount);
+    reinterpret_cast<FnMutexOp>(kAddrMutexUnlock)(self);
+
+    if (!ok) {
+        return g_uiStreamIsAnyLoadingHook->call<uint8_t>(self);
+    }
+    return (loadingCount >= kUiStreamMaxConcurrentLoads) ? 1u : 0u;
+}
+
+void OnUiTexCacheEvictMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    const uintptr_t entry = ctx.rbx;
+    if (!ru::seh::IsPlausibleUserPtr(entry)) {
+        return;
+    }
+
+    uintptr_t texPtr = 0ULL;
+    uint8_t isLoading = 0u;
+    uint32_t unusedFrames = 0u;
+    if (!ru::seh::SafeReadPtr(entry + kOffUiTexCacheEntryTexture, texPtr) ||
+        !ru::seh::SafeReadU8(entry + kOffUiTexCacheEntryIsLoading, isLoading) ||
+        !ru::seh::SafeReadU32(entry + kOffUiTexCacheEntryUnusedFrames, unusedFrames)) {
+        return;
+    }
+
+    if (texPtr == 0ULL && isLoading == 0u) {
+        ctx.rip = kAddrUiTexCacheSkipTarget;
+        return;
+    }
+
+    const float dt = ru::state::GetSmoothedFrameDelta();
+    uint32_t ttlFrames = 0u;
+    if (texPtr == 0ULL) {
+        ttlFrames = static_cast<uint32_t>(std::clamp<long>(std::lround(kUiTexCacheLoadingTtlSec / dt), 300L, 2400L));
+    } else if (ru::state::IsInGarageOrHideout()) {
+        ttlFrames = static_cast<uint32_t>(std::clamp<long>(std::lround(kUiTexCacheGarageTtlSec / dt), 1800L, 14400L));
+    } else {
+        ttlFrames = static_cast<uint32_t>(std::clamp<long>(std::lround(kUiTexCacheWorldTtlSec / dt), 450L, 3600L));
+    }
+
+    if (unusedFrames <= ttlFrames) {
+        ctx.rip = kAddrUiTexCacheSkipTarget;
+    }
+}
+
 } // namespace
 
 void InstallStreamingPoolFix() {
@@ -1194,6 +1344,66 @@ void InstallStreamingPoolFix() {
         } else {
             flushTx.Rollback();
             log::Warn("StreamingPoolFix: flushPendingMeshReads pacing verification failed; rolled back.");
+        }
+    }
+
+    // Improve UI on-demand thumbnail streaming: route Pool 2 chunk loads to Shard 1 Queue 1,
+    // allow up to 16 concurrent UI streaming loads, and use FPS-independent cache eviction TTLs.
+    static constexpr uint8_t kSigTsmReqMipEnqueue[11] = {
+        0x45, 0x8B, 0xC4,                         // mov r8d, r12d
+        0x41, 0x8B, 0xD7,                         // mov edx, r15d
+        0x48, 0x89, 0x44, 0x24, 0x20,             // mov qword ptr [rsp+0x20], rax
+    };
+    static constexpr uint8_t kSigUiStreamIsAnyLoading[16] = {
+        0x40, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x48, 0xC7,
+        0x44, 0x24, 0x20, 0xFE, 0xFF, 0xFF, 0xFF, 0x48,
+    };
+    static constexpr uint8_t kSigUiTexCacheEvictMid[7] = {
+        0x48, 0x8B, 0x4B, 0x30,                   // mov rcx, [rbx+0x30]
+        0x48, 0x85, 0xC9,                         // test rcx, rcx
+    };
+    static constexpr uint8_t kSigUiTexCacheSkipTarget[9] = {
+        0x48, 0x8B, 0x5B, 0x40,                   // mov rbx, [rbx+0x40]
+        0x48, 0x85, 0xDB,                         // test rbx, rbx
+        0x75, 0x0D,                               // jne +0x0D
+    };
+    if (ru::hooks::VerifyFunctionPdata(kAddrTsmReqMipBegin, kAddrTsmReqMipEnd, "TSM::requestMipLevelChange", true) &&
+        ru::hooks::VerifyFunctionPdata(kAddrUiStreamIsAnyLoadingBegin, kAddrUiStreamIsAnyLoadingEnd, "UIStreamingTexMgr::isAnyLoading", true) &&
+        ru::hooks::VerifyFunctionPdataContaining(kAddrUiTexCacheEvictMid, kAddrUiTexCacheUpdateChunk2Begin, kAddrUiTexCacheUpdateChunk2End, "UIScreenTexCache::update_chunk2", true) &&
+        ru::hooks::VerifyPrologueBytes(kAddrUiTexCacheSkipTarget, kSigUiTexCacheSkipTarget, sizeof(kSigUiTexCacheSkipTarget), "UIScreenTexCache::evictSkipTarget")) {
+        ru::hooks::HookTransaction uiStreamTx;
+        uiStreamTx.SetDrainCounter(&g_activePoolCalls, 200);
+        const bool uiOk =
+            uiStreamTx.AddMidVerified(
+                g_tsmReqMipPrioHook,
+                kAddrTsmReqMipEnqueueMid,
+                kSigTsmReqMipEnqueue,
+                sizeof(kSigTsmReqMipEnqueue),
+                &OnTsmReqMipEnqueueMid,
+                "TSM::onDemandHighPrioQueue") &&
+            uiStreamTx.AddInlineVerified(
+                g_uiStreamIsAnyLoadingHook,
+                kAddrUiStreamIsAnyLoadingBegin,
+                kAddrUiStreamIsAnyLoadingEnd,
+                kSigUiStreamIsAnyLoading,
+                sizeof(kSigUiStreamIsAnyLoading),
+                reinterpret_cast<void*>(&hkUiStreamIsAnyTextureLoading),
+                "UIStreamingTexMgr::isAnyLoading",
+                true) &&
+            uiStreamTx.AddMidVerified(
+                g_uiTexCacheEvictHook,
+                kAddrUiTexCacheEvictMid,
+                kSigUiTexCacheEvictMid,
+                sizeof(kSigUiTexCacheEvictMid),
+                &OnUiTexCacheEvictMid,
+                "UIScreenTexCache::evictTtl");
+        if (uiOk) {
+            uiStreamTx.Commit();
+            log::Info("StreamingPoolFix: UI on-demand texture streaming fixes armed (pool2->Shard1Q1, maxConcurrent=%u, cacheTtl=60s garage / 15s world, loadGuard=10s).",
+                      kUiStreamMaxConcurrentLoads);
+        } else {
+            uiStreamTx.Rollback();
+            log::Warn("StreamingPoolFix: UI on-demand texture streaming verification failed; rolled back.");
         }
     }
 }
