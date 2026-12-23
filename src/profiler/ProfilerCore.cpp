@@ -490,9 +490,11 @@ void EndPresentFrame(void*) noexcept {
     if (tracy::IsProfilerStarted()) {
         if (isHitch) {
             char msg[160]{};
-            std::snprintf(msg, sizeof(msg), "HITCH f#%llu: %.2f ms (med %.2f ms)",
-                          static_cast<unsigned long long>(s.frameIndex), s.frameMs, medianMs);
-            TracyMessageLC(msg, tracy::Color::Red3);
+            const int n = std::snprintf(
+                msg, sizeof(msg), "HITCH f#%llu: %.2f ms (med %.2f ms)",
+                static_cast<unsigned long long>(s.frameIndex), s.frameMs, medianMs);
+            const size_t len = (n > 0) ? (std::min)(static_cast<size_t>(n), sizeof(msg) - 1u) : 0u;
+            TracyMessageC(msg, len, tracy::Color::Red3);
         }
 
         EmitTracyPlots(s);

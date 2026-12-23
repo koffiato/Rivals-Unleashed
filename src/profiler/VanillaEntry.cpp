@@ -3,12 +3,12 @@
 #include "profiler/GpuProfiler.h"
 #include "profiler/HudOverlay.h"
 #include "profiler/ProfilerCore.h"
-#include "profiler/SymbolResolver.h"
 
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
+#include "core/SehMemory.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -55,7 +55,10 @@ bool                           g_hookedMainArgs = false;
 bool                           g_hookedInitTerm = false;
 bool                           g_hookedCmdLine  = false;
 
+constexpr uintptr_t kGlobalPrimaryHwnd = 0x1419F6108ULL;
+
 ru::NoDestruct<SafetyHookInline> g_presentHook{};
+std::atomic<IDXGISwapChain*>     g_primarySwapChain{nullptr};
 std::atomic<HWND>                g_subclassedHwnd{nullptr};
 std::atomic<WNDPROC>             g_origWndProc{nullptr};
 std::atomic<bool>                g_wndIsUnicode{true};
@@ -149,16 +152,47 @@ void EnsureWndProcHook(IDXGISwapChain* sc) noexcept {
     g_subclassedHwnd.store(hwnd, std::memory_order_release);
 }
 
+bool IsPrimarySwapChain(IDXGISwapChain* sc) noexcept {
+    if (sc == nullptr) {
+        return false;
+    }
+    IDXGISwapChain* primary = g_primarySwapChain.load(std::memory_order_acquire);
+    if (primary != nullptr) {
+        return sc == primary;
+    }
+    DXGI_SWAP_CHAIN_DESC desc{};
+    if (FAILED(sc->GetDesc(&desc)) ||
+        desc.OutputWindow == nullptr ||
+        desc.BufferDesc.Width < 256u ||
+        desc.BufferDesc.Height < 256u) {
+        return false;
+    }
+    uintptr_t rawHwnd = 0ULL;
+    if (ru::seh::SafeReadPtr(kGlobalPrimaryHwnd, rawHwnd) && rawHwnd != 0ULL) {
+        if (desc.OutputWindow != reinterpret_cast<HWND>(rawHwnd)) {
+            return false;
+        }
+    }
+    IDXGISwapChain* expected = nullptr;
+    if (g_primarySwapChain.compare_exchange_strong(expected, sc, std::memory_order_acq_rel)) {
+        return true;
+    }
+    return expected == sc;
+}
+
 HRESULT WINAPI Hooked_VanillaPresent(IDXGISwapChain* sc, UINT syncInterval, UINT flags) {
     const bool realPresent = ((flags & DXGI_PRESENT_TEST) == 0u);
-    if (realPresent && !g_cleanExited.load(std::memory_order_acquire)) {
+    const bool isPrimary   = realPresent &&
+                             !g_cleanExited.load(std::memory_order_acquire) &&
+                             IsPrimarySwapChain(sc);
+    if (isPrimary) {
         EnsureWndProcHook(sc);
         ru::profiler::OnGpuFrameEnd(sc);
         ru::profiler::RenderHudOverlay(sc);
         ru::profiler::BeginPresentFrame(sc);
     }
     const HRESULT hr = g_presentHook->stdcall<HRESULT>(sc, syncInterval, flags);
-    if (realPresent && !g_cleanExited.load(std::memory_order_acquire)) {
+    if (isPrimary) {
         ru::profiler::EndPresentFrame(sc);
         ru::profiler::OnGpuFrameBegin(sc);
     }
@@ -202,10 +236,17 @@ bool InstallDummySwapChainPresentHook() noexcept {
     if (SUCCEEDED(hr) && sc != nullptr) {
         auto** vtbl = *reinterpret_cast<void***>(sc);
         if (vtbl != nullptr && vtbl[8] != nullptr) {
-            auto res = safetyhook::InlineHook::create(vtbl[8], reinterpret_cast<void*>(&Hooked_VanillaPresent));
+            auto res = safetyhook::InlineHook::create(
+                vtbl[8],
+                reinterpret_cast<void*>(&Hooked_VanillaPresent),
+                safetyhook::InlineHook::StartDisabled);
             if (res) {
                 g_presentHook = std::move(*res);
-                ok = true;
+                if (const auto enableRes = g_presentHook->enable(); enableRes) {
+                    ok = true;
+                } else {
+                    g_presentHook->reset();
+                }
             }
         }
     }
@@ -248,7 +289,6 @@ void FireVanillaProfilerInit(const char* src) noexcept {
         (void)safetyhook::Allocator::global();
         ru::log::Info("VanillaProfiler: unpack barrier passed via %s.", src ? src : "unknown");
         tracy::StartupProfiler();
-        ru::profiler::InitializeSymbols(g_exeDir);
         ru::profiler::InitProfilerCore(g_exeDir / L"profiler_captures", true);
         ru::profiler::InstallEngineProbes();
         ru::profiler::InstallGpuPassProbes();

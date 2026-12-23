@@ -58,10 +58,7 @@ struct FrameQuerySlot {
     ID3D11Query* disjoint    = nullptr;
     ID3D11Query* begin       = nullptr;
     ID3D11Query* end         = nullptr;
-    ID3D11Query* passBeg[Pass_Count]{};
-    ID3D11Query* passEnd[Pass_Count]{};
     uint32_t     passBegMask = 0;
-    uint32_t     passMask    = 0;
     bool         issued      = false;
 };
 
@@ -132,9 +129,6 @@ void BeginLocalPass(size_t id, const tracy::SourceLocationData* srcLoc) noexcept
     }
     const uint32_t bit = (1u << static_cast<uint32_t>(id));
     FrameQuerySlot& s = g_slots[g_writeSlot];
-    if (s.passBeg[id] != nullptr && g_gpuCtx != nullptr) {
-        g_gpuCtx->End(s.passBeg[id]);
-    }
     s.passBegMask |= bit;
     if (g_tracyD3d != nullptr && srcLoc != nullptr && !g_midZones[id].active && tracy::IsProfilerStarted()) {
         new (g_midZones[id].storage) tracy::D3D11ZoneScope(g_tracyD3d, srcLoc, true);
@@ -156,10 +150,6 @@ void EndLocalPass(size_t id) noexcept {
         return;
     }
     s.passBegMask &= ~bit;
-    if (s.passBeg[id] != nullptr && s.passEnd[id] != nullptr && g_gpuCtx != nullptr) {
-        g_gpuCtx->End(s.passEnd[id]);
-        s.passMask |= bit;
-    }
     if (g_midZones[id].active) {
         reinterpret_cast<tracy::D3D11ZoneScope*>(g_midZones[id].storage)->~D3D11ZoneScope();
         g_midZones[id].active = false;
@@ -198,10 +188,6 @@ bool EnsureGpuContext(void* swapChainPtr) noexcept {
         dev->CreateQuery(&dd, &g_slots[i].disjoint);
         dev->CreateQuery(&td, &g_slots[i].begin);
         dev->CreateQuery(&td, &g_slots[i].end);
-        for (size_t p = 0; p < Pass_Count; ++p) {
-            dev->CreateQuery(&td, &g_slots[i].passBeg[p]);
-            dev->CreateQuery(&td, &g_slots[i].passEnd[p]);
-        }
     }
 
     if (tracy::IsProfilerStarted()) {
@@ -269,7 +255,6 @@ void ResolveOldestSlot() noexcept {
     if (dj.Disjoint || dj.Frequency == 0) {
         s.issued      = false;
         s.passBegMask = 0;
-        s.passMask    = 0;
         return;
     }
     UINT64 t0 = 0, t1 = 0;
@@ -284,7 +269,6 @@ void ResolveOldestSlot() noexcept {
     SetLastGpuFrame(frameGpuMs, true);
     s.issued      = false;
     s.passBegMask = 0;
-    s.passMask    = 0;
 }
 
 // Inline hook slots for top-level render functions.
@@ -453,7 +437,6 @@ void OnGpuFrameBegin(void* swapChainPtr) noexcept {
 
     FrameQuerySlot& s = g_slots[g_writeSlot];
     s.passBegMask = 0;
-    s.passMask    = 0;
     s.issued      = false;
     if (s.disjoint != nullptr && s.begin != nullptr) {
         g_gpuCtx->Begin(s.disjoint);
@@ -484,7 +467,8 @@ void OnGpuFrameEnd(void* swapChainPtr) noexcept {
 
 void ShutdownGpuProfiler() noexcept {
     g_gpuShuttingDown.store(true, std::memory_order_seq_cst);
-    g_gpuOwnerTid.store(0, std::memory_order_seq_cst);
+    const uint32_t prevOwnerTid = g_gpuOwnerTid.exchange(0, std::memory_order_seq_cst);
+    const bool onOwnerThread = (prevOwnerTid != 0u && GetCurrentThreadId() == prevOwnerTid);
 
     AcquireSRWLockExclusive(&g_gpuLock);
     while (g_gpuActiveCalls.load(std::memory_order_acquire) != 0u) {
@@ -493,8 +477,18 @@ void ShutdownGpuProfiler() noexcept {
         AcquireSRWLockExclusive(&g_gpuLock);
     }
 
-    ResetMidZones();
+    if (onOwnerThread) {
+        ResetMidZones();
+    } else {
+        // Avoid calling ID3D11DeviceContext::End from a non-owner thread during teardown.
+        for (size_t i = 0; i < Pass_Count; ++i) {
+            g_midZones[i].active = false;
+        }
+    }
     if (g_tracyD3d != nullptr) {
+        if (!onOwnerThread) {
+            g_tracyD3d->AbandonContext();
+        }
         TracyD3D11Destroy(g_tracyD3d);
         g_tracyD3d = nullptr;
     }
@@ -502,13 +496,8 @@ void ShutdownGpuProfiler() noexcept {
         SafeRelease(g_slots[i].disjoint);
         SafeRelease(g_slots[i].begin);
         SafeRelease(g_slots[i].end);
-        for (size_t p = 0; p < Pass_Count; ++p) {
-            SafeRelease(g_slots[i].passBeg[p]);
-            SafeRelease(g_slots[i].passEnd[p]);
-        }
         g_slots[i].issued      = false;
         g_slots[i].passBegMask = 0;
-        g_slots[i].passMask    = 0;
     }
     SafeRelease(g_gpuCtx);
     SafeRelease(g_gpuDev);

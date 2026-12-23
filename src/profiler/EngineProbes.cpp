@@ -604,10 +604,7 @@ bool InstallLeafInlineHook(
 
 void Hooked_AcquireDxLock(void* self) {
     const int64_t t0 = QueryQpcNow();
-    {
-        PROF_ZONE("Dx11RenderDevice::acquireThreadOwnership");
-        g_hAcquireDxLock->call<void>(self);
-    }
+    g_hAcquireDxLock->call<void>(self);
     const int64_t dt = QueryQpcNow() - t0;
     if (static_cast<double>(dt) * QueryQpcFrequencyInvMs() > 0.05) {
         AddLockWaitTicks(dt);

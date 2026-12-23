@@ -87,12 +87,6 @@ struct FrameSample {
     uint32_t flags                = 0;
 };
 
-struct GpuPassSnapshot {
-    const char* name  = "";
-    double      ms    = 0.0;
-    bool        valid = false;
-};
-
 struct MidHookStatSnapshot {
     const char* label      = "";
     uintptr_t   target     = 0;

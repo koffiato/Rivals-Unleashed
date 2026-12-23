@@ -231,7 +231,6 @@ endif()
 
 add_library(ru_profiler STATIC EXCLUDE_FROM_ALL
     src/profiler/HookProfiler.cpp
-    src/profiler/SymbolResolver.cpp
     src/profiler/ProfilerCore.cpp
     src/profiler/EngineProbes.cpp
     src/profiler/GpuProfiler.cpp

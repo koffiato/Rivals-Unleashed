@@ -123,6 +123,7 @@ public:
         // ready to roll
         m_contextId = NextGpuContextId();
         m_immediateDevCtx->Begin(m_disjointQuery);
+        m_disjointOpen = true;
         m_previousCheckpoint = m_nextCheckpoint = 0;
 
         auto* item = Profiler::QueueSerial();
@@ -142,22 +143,47 @@ public:
         Profiler::QueueSerialFinish();
     }
 
+    void AbandonContext() noexcept
+    {
+        m_abandoned = true;
+    }
+
     ~D3D11Ctx()
     {
-        // collect all pending timestamps before destroying everything
-        do
+        if (!m_abandoned && m_immediateDevCtx != nullptr && m_disjointQuery != nullptr)
         {
-            Collect(BLOCK);
-        } while (m_previousCheckpoint != m_queryCounter);
+            // collect all pending timestamps before destroying everything
+            do
+            {
+                Collect(BLOCK);
+            } while (m_previousCheckpoint != m_queryCounter);
+
+            if (m_disjointOpen)
+            {
+                m_immediateDevCtx->End(m_disjointQuery);
+                m_disjointOpen = false;
+            }
+        }
 
         for (ID3D11Query* query : m_queries)
         {
-            query->Release();
+            if (query != nullptr)
+            {
+                query->Release();
+            }
         }
-        m_immediateDevCtx->End(m_disjointQuery);
-        m_disjointQuery->Release();
-        m_immediateDevCtx->Release();
-        m_device->Release();
+        if (m_disjointQuery != nullptr)
+        {
+            m_disjointQuery->Release();
+        }
+        if (m_immediateDevCtx != nullptr)
+        {
+            m_immediateDevCtx->Release();
+        }
+        if (m_device != nullptr)
+        {
+            m_device->Release();
+        }
     }
 
     void Name( const char* name, uint16_t len )
@@ -201,7 +227,11 @@ public:
                     m_previousCheckpoint = m_nextCheckpoint = m_queryCounter;
                     return;
                 }
-                m_immediateDevCtx->Begin( m_disjointQuery );
+                if( !m_disjointOpen )
+                {
+                    m_immediateDevCtx->Begin( m_disjointQuery );
+                    m_disjointOpen = true;
+                }
             }
             m_previousCheckpoint = m_nextCheckpoint = m_queryCounter;
             return;
@@ -216,14 +246,27 @@ public:
                 return;
             }
             m_nextCheckpoint = nextCheckpoint;
-            m_immediateDevCtx->End(m_disjointQuery);
+            if (m_disjointOpen)
+            {
+                m_immediateDevCtx->End(m_disjointQuery);
+                m_disjointOpen = false;
+            }
         }
+
+        auto reopenDisjoint = [&]() {
+            if (!m_disjointOpen)
+            {
+                m_immediateDevCtx->Begin(m_disjointQuery);
+                m_disjointOpen = true;
+            }
+        };
 
         if (mode == CollectMode::BLOCK)
         {
             if (!WaitForQuery(m_disjointQuery))
             {
-                m_previousCheckpoint = m_nextCheckpoint;
+                m_previousCheckpoint = m_nextCheckpoint = m_queryCounter;
+                reopenDisjoint();
                 return;
             }
         }
@@ -232,24 +275,32 @@ public:
         const HRESULT djHr = m_immediateDevCtx->GetData(m_disjointQuery, &disjoint, sizeof(disjoint), D3D11_ASYNC_GETDATA_DONOTFLUSH);
         if (djHr == S_FALSE)
         {
+            if (mode == CollectMode::BLOCK)
+            {
+                m_previousCheckpoint = m_nextCheckpoint = m_queryCounter;
+                reopenDisjoint();
+            }
             return;
         }
         if (FAILED(djHr))
         {
-            m_previousCheckpoint = m_nextCheckpoint;
+            m_previousCheckpoint = (mode == CollectMode::BLOCK) ? (m_nextCheckpoint = m_queryCounter) : m_nextCheckpoint;
+            reopenDisjoint();
             return;
         }
 
         if (disjoint.Disjoint == TRUE)
         {
-            m_previousCheckpoint = m_nextCheckpoint;
+            m_previousCheckpoint = (mode == CollectMode::BLOCK) ? (m_nextCheckpoint = m_queryCounter) : m_nextCheckpoint;
+            reopenDisjoint();
             TracyD3D11Panic("disjoint timestamps detected; dropping.");
             return;
         }
 
         if (disjoint.Frequency == 0)
         {
-            m_previousCheckpoint = m_nextCheckpoint;
+            m_previousCheckpoint = (mode == CollectMode::BLOCK) ? (m_nextCheckpoint = m_queryCounter) : m_nextCheckpoint;
+            reopenDisjoint();
             TracyD3D11Panic("zero GPU timestamp frequency; dropping.");
             return;
         }
@@ -270,6 +321,7 @@ public:
             if (FAILED(probeHr))
             {
                 m_previousCheckpoint = m_nextCheckpoint;
+                reopenDisjoint();
                 return;
             }
         }
@@ -288,13 +340,15 @@ public:
                 }
                 if (!WaitForQuery(m_queries[k]))
                 {
-                    m_previousCheckpoint = m_nextCheckpoint;
+                    m_previousCheckpoint = m_nextCheckpoint = m_queryCounter;
+                    reopenDisjoint();
                     return;
                 }
                 const HRESULT hr2 = m_immediateDevCtx->GetData(m_queries[k], &timestamp, sizeof(timestamp), 0);
                 if (FAILED(hr2))
                 {
-                    m_previousCheckpoint = m_nextCheckpoint;
+                    m_previousCheckpoint = m_nextCheckpoint = m_queryCounter;
+                    reopenDisjoint();
                     return;
                 }
                 if (hr2 != S_OK)
@@ -305,7 +359,8 @@ public:
             }
             else if (FAILED(hr))
             {
-                m_previousCheckpoint = m_nextCheckpoint;
+                m_previousCheckpoint = (mode == CollectMode::BLOCK) ? (m_nextCheckpoint = m_queryCounter) : m_nextCheckpoint;
+                reopenDisjoint();
                 return;
             }
             timestamp *= (1000000000ull / disjoint.Frequency);
@@ -319,7 +374,7 @@ public:
 
         // disjoint timestamp queries should only be invoked once per frame or less
         // https://learn.microsoft.com/en-us/windows/win32/api/d3d11/ne-d3d11-d3d11_query
-        m_immediateDevCtx->Begin(m_disjointQuery);
+        reopenDisjoint();
         m_previousCheckpoint = m_nextCheckpoint;
     }
 
@@ -355,7 +410,12 @@ private:
 
     tracy_force_inline bool WaitForQuery(ID3D11Query* query)
     {
+        if (query == nullptr)
+        {
+            return false;
+        }
         m_immediateDevCtx->Flush();
+        const ULONGLONG deadline = GetTickCount64() + 500ULL;
         for (;;)
         {
             const HRESULT hr = m_immediateDevCtx->GetData(query, nullptr, 0, 0);
@@ -363,7 +423,7 @@ private:
             {
                 return true;
             }
-            if (FAILED(hr))
+            if (FAILED(hr) || GetTickCount64() >= deadline)
             {
                 return false;
             }
@@ -379,8 +439,10 @@ private:
     ID3D11Device* m_device = nullptr;
     ID3D11DeviceContext* m_immediateDevCtx = nullptr;
 
-    ID3D11Query* m_queries[MaxQueries];
+    ID3D11Query* m_queries[MaxQueries]{};
     ID3D11Query* m_disjointQuery = nullptr;
+    bool m_disjointOpen = false;
+    bool m_abandoned = false;
 
     int32_t m_contextId = InvalidGpuContextId;
 

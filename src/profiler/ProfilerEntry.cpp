@@ -4,7 +4,6 @@
 #include "profiler/HookProfiler.h"
 #include "profiler/HudOverlay.h"
 #include "profiler/ProfilerCore.h"
-#include "profiler/SymbolResolver.h"
 
 #include "core/Callbacks.h"
 #include "core/Logger.h"
@@ -61,7 +60,6 @@ void OnSubsystemPreInit() noexcept {
 }
 
 void OnSubsystemPostInit() noexcept {
-    InitializeSymbols(g_moduleDir);
     InitProfilerCore(g_moduleDir / L"profiler_captures", false);
     InstallEngineProbes();
     InstallGpuPassProbes();
