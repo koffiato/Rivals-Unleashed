@@ -158,7 +158,7 @@ struct BusSignature {
 // Runtime maps protected by slim reader/writer lock (held ONLY for O(1) hash insert/lookup,
 // NEVER held across blueprint traversal, SEH probes, or logging).
 constexpr size_t kVisitedBusesInitialReserve = 8192u;
-constexpr size_t kMaxVisitedBuses            = 32768u;
+constexpr size_t kMaxVisitedBuses            = 131072u;
 SRWLOCK g_stateLock = SRWLOCK_INIT;
 CONDITION_VARIABLE g_inFlightCv = CONDITION_VARIABLE_INIT;
 ru::NoDestruct<std::unordered_map<uintptr_t, BusSignature>> g_visitedBuses{};
@@ -849,6 +849,27 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
         return;
     }
 
+    // Fast-path gameplay level / SubWorldData / WorldPartData buses before reading
+    // PropertyConnections or acquiring g_stateLock / probing g_visitedBuses. All child
+    // ReferenceObjectData blueprints are still inspected directly on their own hooks.
+    // Keep Levels/FrontEnd/* on the full path for bootflow callbacks.
+    char rawAssetName[192]{};
+    const bool hasName = SafeReadAssetNameSeh(busAddr, rawAssetName);
+    const char* assetName = hasName ? rawAssetName : "<unnamed>";
+    char normPath[192]{};
+    NormalizeAssetPath(assetName, normPath);
+
+    const bool isFrontEndLevel = hasName && StartsWithPrefix(normPath, "levels/frontend/");
+    const bool isGameplayLevel =
+        (!hasName ||
+         (normPath[0] == '\0') ||
+         g_levelBusVtables->contains(vft) ||
+         StartsWithPrefix(normPath, "levels/")) &&
+        !isFrontEndLevel;
+    if (isGameplayLevel) {
+        return;
+    }
+
     auto readBusHeader = [&](uintptr_t& outNamePtr, uintptr_t& outConnsAddr, fb::s32& outConnCount) noexcept {
         outNamePtr = 0;
         outConnsAddr = 0;
@@ -936,11 +957,12 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
     }
     InFlightBusGuard inFlightGuard(busAddr);
 
-    char rawAssetName[192]{};
-    const bool hasName = SafeReadAssetNameSeh(busAddr, rawAssetName);
-    const char* assetName = hasName ? rawAssetName : "<unnamed>";
-
-    if (g_preInstantiateCallbackCount.load(std::memory_order_acquire) > 0) {
+    const bool allowPreInstantiateCallbacks =
+        isFrontEndLevel ||
+        StartsWithPrefix(normPath, "ui/") ||
+        StartsWithPrefix(normPath, "audio/");
+    if (allowPreInstantiateCallbacks &&
+        g_preInstantiateCallbackCount.load(std::memory_order_acquire) > 0) {
         InvokePreInstantiateCallbacks(busAddr, hasName ? rawAssetName : nullptr);
         // Refresh PropertyConnections header in case a pre-instantiation callback replaced it.
         if (SafeReadPtrSeh(busAddr + g_propConnOffset, connsAddr) && IsPlausibleUserAddr(connsAddr)) {
@@ -952,9 +974,6 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
             connCount = 0;
         }
     }
-
-    char normPath[192]{};
-    NormalizeAssetPath(assetName, normPath);
 
     // Strictly protect level / SubWorldData / WorldPartData schematics (e.g. 'Levels/HP2/Freedrive')
     // where RaceVehicleComponentProxyData connections run on server/spawn logic before interpolation.
