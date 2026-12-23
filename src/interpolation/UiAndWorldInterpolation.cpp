@@ -961,6 +961,61 @@ ru::NoDestruct<SafetyHookMid> g_debrisActivateBudgetMidHook{};
 ru::NoDestruct<SafetyHookMid> g_debrisManagerUpdateMidHook{};
 ru::NoDestruct<SafetyHookMid> g_debrisPollUninitGuardMidHook{};
 
+constexpr uint32_t  kMaxDebrisShardsPerTick      = 40u;
+constexpr size_t    kDebrisBudgetSlotCount       = 2u; // [0] = Client, [1] = Server
+constexpr uint64_t  kDebrisStateInitBit          = (1ULL << 63);
+constexpr uintptr_t kDebrisMgrTransitionSentinel = 1ULL;
+
+struct DebrisManagerBudgetSlot {
+    std::atomic<uintptr_t> mgr{0ULL};
+    std::atomic<uint64_t>  packedState{0ULL};
+};
+
+DebrisManagerBudgetSlot g_debrisBudgetSlots[kDebrisBudgetSlotCount]{};
+
+inline uint64_t PackDebrisBudgetState(uint32_t budgetTickId, int32_t rem) noexcept {
+    const uint32_t clampedRem = (rem > 0) ? static_cast<uint32_t>(rem) : 0u;
+    return kDebrisStateInitBit |
+           (static_cast<uint64_t>(clampedRem & 0x7FFFFFFFu) << 32) |
+           static_cast<uint64_t>(budgetTickId);
+}
+
+inline void UnpackDebrisBudgetState(
+    uint64_t packed, bool& outInit, uint32_t& outBudgetTickId, int32_t& outRem) noexcept {
+    outInit         = (packed & kDebrisStateInitBit) != 0ULL;
+    outBudgetTickId = static_cast<uint32_t>(packed & 0xFFFFFFFFULL);
+    outRem          = static_cast<int32_t>((packed >> 32) & 0x7FFFFFFFULL);
+}
+
+DebrisManagerBudgetSlot* GetDebrisBudgetSlot(uintptr_t mgrAddr) noexcept {
+    uint32_t stateFlags = 0u;
+    if (!ru::seh::IsPlausibleUserPtr(mgrAddr) ||
+        !ru::seh::SafeReadU32(mgrAddr + 0xF0ULL, stateFlags)) {
+        return nullptr;
+    }
+    const size_t slotIdx = ((stateFlags & 4u) != 0u) ? 1u : 0u;
+    DebrisManagerBudgetSlot* slot = &g_debrisBudgetSlots[slotIdx];
+
+    uintptr_t cur = slot->mgr.load(std::memory_order_acquire);
+    while (cur != mgrAddr) {
+        if (cur == kDebrisMgrTransitionSentinel) {
+            YieldProcessor();
+            cur = slot->mgr.load(std::memory_order_acquire);
+            continue;
+        }
+        if (slot->mgr.compare_exchange_weak(
+                cur,
+                kDebrisMgrTransitionSentinel,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            slot->packedState.store(0ULL, std::memory_order_release);
+            slot->mgr.store(mgrAddr, std::memory_order_release);
+            break;
+        }
+    }
+    return slot;
+}
+
 struct MapRingTimestampSlot {
     uintptr_t entity;
     int64_t lastQpc;
@@ -2177,13 +2232,107 @@ void InstallUiAndWorldInterpolation() {
                 0x1401D07EFULL,
                 [](SafetyHookContext& ctx) {
                     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeUiWorldCalls);
+
+                    uintptr_t qBeg = 0ULL;
+                    uintptr_t qEnd = 0ULL;
+                    if (!ru::seh::IsPlausibleUserPtr(ctx.r13) ||
+                        !ru::seh::SafeReadPtr(ctx.r13 + 0x210ULL, qBeg) ||
+                        !ru::seh::SafeReadPtr(ctx.r13 + 0x218ULL, qEnd) ||
+                        qEnd <= qBeg) {
+                        return;
+                    }
+                    const uint64_t pending = (qEnd - qBeg) >> 7;
+                    if (pending == 0ULL) {
+                        return;
+                    }
+
+                    uint32_t tickId = 0u;
+                    if (!ru::seh::IsPlausibleUserPtr(ctx.rbx) ||
+                        !ru::seh::SafeReadU32(ctx.rbx + 0xE4ULL, tickId)) {
+                        return;
+                    }
+                    DebrisManagerBudgetSlot* slot = GetDebrisBudgetSlot(ctx.rbx);
+                    if (!slot) {
+                        return;
+                    }
+
+                    // Never defer to 0 on initial cluster break (activated == 0);
+                    // updateActiveShards destroys 0-active-shard clusters and leaks +0xEC.
+                    bool hasActiveShards = false;
+                    uintptr_t partHandleBuf = 0ULL;
+                    int32_t partCap = 0;
+                    int32_t partUnactivated = 0;
+                    if (ru::seh::SafeReadPtr(ctx.r13 + 0xD0ULL, partHandleBuf) &&
+                        ru::seh::IsPlausibleUserPtr(partHandleBuf) &&
+                        ru::seh::SafeReadI32(partHandleBuf + 0x0ULL, partCap) &&
+                        ru::seh::SafeReadI32(partHandleBuf + 0x4ULL, partUnactivated)) {
+                        hasActiveShards = (partCap > partUnactivated);
+                    }
+
                     const float rawBudget = ctx.xmm1.f32[0];
                     uint32_t raised = 8u;
                     if (std::isfinite(rawBudget) && rawBudget > 8.0f) {
                         raised = (rawBudget >= 16.0f) ? 16u : static_cast<uint32_t>(rawBudget);
                     }
                     const uint32_t vanilla = static_cast<uint32_t>(ctx.rax);
-                    ctx.rax = static_cast<uintptr_t>((raised > vanilla) ? raised : vanilla);
+                    uint32_t desired = (raised > vanilla) ? raised : vanilla;
+                    if (pending < static_cast<uint64_t>(desired)) {
+                        desired = static_cast<uint32_t>(pending);
+                    }
+
+                    uint32_t granted = 0u;
+                    uint64_t expected = slot->packedState.load(std::memory_order_acquire);
+                    for (;;) {
+                        bool init = false;
+                        uint32_t budgetTick = 0u;
+                        int32_t rem = 0;
+                        UnpackDebrisBudgetState(expected, init, budgetTick, rem);
+
+                        const int32_t tickDiff = static_cast<int32_t>(tickId - budgetTick);
+                        if (!init || tickDiff > 0 || tickDiff < -1) {
+                            budgetTick = tickId;
+                            rem = static_cast<int32_t>(kMaxDebrisShardsPerTick);
+                        }
+
+                        if (rem <= 0) {
+                            if (hasActiveShards) {
+                                granted = 0u;
+                                break;
+                            }
+                            granted = 1u;
+                            const uint64_t nextState = PackDebrisBudgetState(budgetTick, 0);
+                            if (expected == nextState ||
+                                slot->packedState.compare_exchange_weak(
+                                    expected, nextState, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                                break;
+                            }
+                            continue;
+                        }
+
+                        granted = (desired <= static_cast<uint32_t>(rem))
+                            ? desired
+                            : static_cast<uint32_t>(rem);
+                        const int32_t nextRem = rem - static_cast<int32_t>(granted);
+                        const uint64_t nextState = PackDebrisBudgetState(budgetTick, nextRem);
+                        if (slot->packedState.compare_exchange_weak(
+                                expected, nextState, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                            break;
+                        }
+                    }
+
+                    if (granted == 0u) {
+                        // Compensate the unconditional +8.0f tail add to m_lightProbeUpdateTime (+0x254).
+                        float probeTime = 0.0f;
+                        if (ru::seh::SafeReadF32(ctx.r13 + 0x254ULL, probeTime) &&
+                            std::isfinite(probeTime)) {
+                            (void)ru::seh::WriteFieldSafeNoProtect<float>(
+                                ctx.r13 + 0x254ULL, probeTime - 8.0f);
+                        }
+                        ctx.rax = 0ULL;
+                        return;
+                    }
+
+                    ctx.rax = static_cast<uintptr_t>(granted);
                 },
                 g_debrisActivateBudgetMidHook,
                 "DebrisActivationBudget");
@@ -2232,6 +2381,17 @@ void InstallUiAndWorldInterpolation() {
                     // Poll current-frame Havok VFI transforms before pushing them to MeshStreamingManager::setInstanceTransform.
                     pollVfi(mgr, dt);
                     pushPool(mgr, dt);
+
+                    // Reset this manager's budget for the upcoming frame after pushPool finishes
+                    // so draining to 0 during post-frame update does not starve next-frame breaks.
+                    uint32_t curTick = 0u;
+                    if (ru::seh::SafeReadU32(ctx.rbx + 0xE4ULL, curTick)) {
+                        if (DebrisManagerBudgetSlot* slot = GetDebrisBudgetSlot(ctx.rbx)) {
+                            slot->packedState.store(
+                                PackDebrisBudgetState(curTick + 1u, static_cast<int32_t>(kMaxDebrisShardsPerTick)),
+                                std::memory_order_release);
+                        }
+                    }
 
                     // Vanilla calls [mgr+0x100]->vt[2] once after the pool push. Checking head != tail
                     // avoids unnecessary indirect calls on the normally empty queue.
