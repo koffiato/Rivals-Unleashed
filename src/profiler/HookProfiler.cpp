@@ -23,16 +23,43 @@ namespace {
 constexpr size_t kMaxMidSlots   = 384u;
 constexpr size_t kMaxHookRecs   = 512u;
 
-struct MidSlot {
-    std::atomic<uintptr_t> target{0};
-    std::atomic<void*>     origDetour{nullptr};
-    const char*            label      = nullptr;
-    char                   shortName[64]{};
-    std::atomic<uint64_t>  totalCalls{0};
-    std::atomic<uint64_t>  frameCalls{0};
-    std::atomic<uint64_t>  frameTicks{0};
-    std::atomic<uint64_t>  peakTicks{0};
+#pragma warning(push)
+#pragma warning(disable: 4324)
+struct alignas(64) MidSlot {
+    std::atomic<uintptr_t>     target{0};
+    std::atomic<void*>         origDetour{nullptr};
+    const char*                label         = nullptr;
+    bool                       emitTracyZone = true;
+    char                       shortName[64]{};
+    tracy::SourceLocationData  srcLoc{};
+    std::atomic<uint64_t>      totalCalls{0};
+    std::atomic<uint64_t>      frameCalls{0};
+    std::atomic<uint64_t>      frameTicks{0};
+    std::atomic<uint64_t>      peakTicks{0};
 };
+#pragma warning(pop)
+
+// Per-particle / per-emitter worker loop mid-hooks fire tens of millions of times per capture;
+// keep call counters for HUD/CSV summaries while skipping QPC and Tracy zone emission.
+bool IsUltraHotWorkerMidTarget(uintptr_t target) noexcept {
+    switch (target) {
+        case 0x1401D8E6FULL: // ribbon lifetime update age
+        case 0x1401DC7A0ULL: // ribbon simulate EfNormTime clamp
+        case 0x1401EAF9DULL: // ribbon builder variant 1 EfNormTime clamp
+        case 0x1401EFB33ULL: // ribbon builder variant 2 EfNormTime clamp
+        case 0x140209BE1ULL: // emitter postStep lifetime frame count
+        case 0x1401DDE34ULL: // ribbon bbox EMA
+        case 0x1401E3DF4ULL: // quad bbox EMA
+        case 0x1401EA1FEULL: // mesh bbox EMA
+        case 0x1401DD1A1ULL: // ribbon turbulence white noise
+        case 0x1401E31C3ULL: // quad turbulence white noise
+        case 0x1401E92DDULL: // mesh turbulence white noise
+        case 0x140204599ULL: // emitter quad motion stretch dispatch
+            return true;
+        default:
+            return false;
+    }
+}
 
 MidSlot             g_midSlots[kMaxMidSlots]{};
 std::atomic<size_t> g_midSlotCount{0};
@@ -67,9 +94,15 @@ void MidHookTrampoline(SafetyHookContext& ctx) {
     if (orig == nullptr) {
         return;
     }
+    if (!slot.emitTracyZone) {
+        orig(ctx);
+        slot.totalCalls.fetch_add(1u, std::memory_order_relaxed);
+        slot.frameCalls.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
     const int64_t t0 = QueryQpcNow();
     {
-        ZoneTransientN(__tracy_ru_mid, slot.shortName, tracy::IsProfilerStarted());
+        tracy::ScopedZone ___tracy_ru_mid(&slot.srcLoc, 0, tracy::IsProfilerStarted());
         orig(ctx);
     }
     const int64_t dt = QueryQpcNow() - t0;
@@ -117,7 +150,15 @@ void* WrapMidHook(uintptr_t target, void* origDetour, const char* label) noexcep
     }
     MidSlot& slot = g_midSlots[idx];
     slot.label = (label != nullptr) ? label : "";
+    slot.emitTracyZone = !IsUltraHotWorkerMidTarget(target);
     FormatShortName(slot.shortName, sizeof(slot.shortName), target, slot.label);
+    slot.srcLoc = tracy::SourceLocationData{
+        slot.shortName,
+        "RU_MidHook",
+        __FILE__,
+        static_cast<uint32_t>(__LINE__),
+        0
+    };
     slot.origDetour.store(origDetour, std::memory_order_release);
     slot.target.store(target, std::memory_order_release);
     return reinterpret_cast<void*>(kMidTrampolines[idx]);

@@ -213,7 +213,6 @@ target_compile_definitions(tracy_client PUBLIC
     TRACY_MANUAL_LIFETIME
     TRACY_DELAYED_INIT
     TRACY_ON_DEMAND
-    TRACY_CALLSTACK=16
     WIN32_LEAN_AND_MEAN
     NOMINMAX
 )

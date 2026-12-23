@@ -186,7 +186,21 @@ public:
             if( m_previousCheckpoint != m_nextCheckpoint )
             {
                 D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint = { };
-                if( m_immediateDevCtx->GetData( m_disjointQuery, &disjoint, sizeof( disjoint ), D3D11_ASYNC_GETDATA_DONOTFLUSH ) != S_OK ) return;
+                const HRESULT djHr = m_immediateDevCtx->GetData( m_disjointQuery, &disjoint, sizeof( disjoint ), D3D11_ASYNC_GETDATA_DONOTFLUSH );
+                if( djHr == S_FALSE )
+                {
+                    if( mode == CollectMode::POLL ) return;
+                    if( !WaitForQuery( m_disjointQuery ) )
+                    {
+                        m_previousCheckpoint = m_nextCheckpoint = m_queryCounter;
+                        return;
+                    }
+                }
+                else if( FAILED( djHr ) )
+                {
+                    m_previousCheckpoint = m_nextCheckpoint = m_queryCounter;
+                    return;
+                }
                 m_immediateDevCtx->Begin( m_disjointQuery );
             }
             m_previousCheckpoint = m_nextCheckpoint = m_queryCounter;
@@ -207,12 +221,22 @@ public:
 
         if (mode == CollectMode::BLOCK)
         {
-            WaitForQuery(m_disjointQuery);
+            if (!WaitForQuery(m_disjointQuery))
+            {
+                m_previousCheckpoint = m_nextCheckpoint;
+                return;
+            }
         }
 
         D3D11_QUERY_DATA_TIMESTAMP_DISJOINT disjoint = { };
-        if (m_immediateDevCtx->GetData(m_disjointQuery, &disjoint, sizeof(disjoint), D3D11_ASYNC_GETDATA_DONOTFLUSH) != S_OK)
+        const HRESULT djHr = m_immediateDevCtx->GetData(m_disjointQuery, &disjoint, sizeof(disjoint), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+        if (djHr == S_FALSE)
         {
+            return;
+        }
+        if (FAILED(djHr))
+        {
+            m_previousCheckpoint = m_nextCheckpoint;
             return;
         }
 
@@ -232,14 +256,57 @@ public:
 
         auto begin = m_previousCheckpoint;
         auto end = m_nextCheckpoint;
+        if (mode == CollectMode::POLL && begin != end)
+        {
+            // AMD DX11 drivers can report the enclosing disjoint query ready before trailing
+            // timestamp queries inside the batch finish (issue #947). Wait for the tail query
+            // on a subsequent poll instead of breaking out and dropping the suffix.
+            UINT64 probeTs = 0;
+            const HRESULT probeHr = m_immediateDevCtx->GetData(m_queries[RingIndex(end - 1)], &probeTs, sizeof(probeTs), D3D11_ASYNC_GETDATA_DONOTFLUSH);
+            if (probeHr == S_FALSE)
+            {
+                return;
+            }
+            if (FAILED(probeHr))
+            {
+                m_previousCheckpoint = m_nextCheckpoint;
+                return;
+            }
+        }
         for (auto i = begin; i != end; ++i)
         {
             uint32_t k = RingIndex(i);
             UINT64 timestamp = 0;
-            if (m_immediateDevCtx->GetData(m_queries[k], &timestamp, sizeof(timestamp), 0) != S_OK)
+            const UINT flags = (mode == CollectMode::POLL) ? D3D11_ASYNC_GETDATA_DONOTFLUSH : 0;
+            const HRESULT hr = m_immediateDevCtx->GetData(m_queries[k], &timestamp, sizeof(timestamp), flags);
+            if (hr == S_FALSE)
             {
-                TracyD3D11Panic("timestamp expected to be ready, but it was not!");
-                break;
+                if (mode == CollectMode::POLL)
+                {
+                    m_previousCheckpoint = i;
+                    return;
+                }
+                if (!WaitForQuery(m_queries[k]))
+                {
+                    m_previousCheckpoint = m_nextCheckpoint;
+                    return;
+                }
+                const HRESULT hr2 = m_immediateDevCtx->GetData(m_queries[k], &timestamp, sizeof(timestamp), 0);
+                if (FAILED(hr2))
+                {
+                    m_previousCheckpoint = m_nextCheckpoint;
+                    return;
+                }
+                if (hr2 != S_OK)
+                {
+                    TracyD3D11Panic("timestamp expected to be ready, but it was not!");
+                    break;
+                }
+            }
+            else if (FAILED(hr))
+            {
+                m_previousCheckpoint = m_nextCheckpoint;
+                return;
             }
             timestamp *= (1000000000ull / disjoint.Frequency);
             auto* item = Profiler::QueueSerial();
@@ -286,11 +353,22 @@ private:
         return m_queries[id];
     }
 
-    tracy_force_inline void WaitForQuery(ID3D11Query* query)
+    tracy_force_inline bool WaitForQuery(ID3D11Query* query)
     {
         m_immediateDevCtx->Flush();
-        while (m_immediateDevCtx->GetData(query, nullptr, 0, 0) != S_OK)
+        for (;;)
+        {
+            const HRESULT hr = m_immediateDevCtx->GetData(query, nullptr, 0, 0);
+            if (hr == S_OK)
+            {
+                return true;
+            }
+            if (FAILED(hr))
+            {
+                return false;
+            }
             YieldThread();  // busy-wait :-( attempt to reduce power usage with _mm_pause() & friends...
+        }
     }
 
     tracy_force_inline int32_t GetContextId() const
