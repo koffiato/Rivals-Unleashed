@@ -845,7 +845,7 @@ bool UpdateClusterWorkspaceDirectSeh(
     bool emissiveEnable,
     bool& outAnyByteChanged) noexcept {
     outAnyByteChanged = false;
-    if (!sysMatIds || sysMatCount == 0u) {
+    if (!sysMatIds || sysMatCount == 0u || sysMatCount > 65536u) {
         return false;
     }
     __try {
@@ -860,7 +860,7 @@ bool UpdateClusterWorkspaceDirectSeh(
 
         const uint32_t objSize    = *reinterpret_cast<const uint32_t*>(wsBase + 0x00ULL);
         const uint32_t wsMatCount = *reinterpret_cast<const uint32_t*>(wsBase + 0x04ULL);
-        if (objSize < 0x30u || wsMatCount == 0u || wsMatCount >= 65535u) {
+        if (objSize < 0x30u || wsMatCount == 0u || wsMatCount > 65535u) {
             return false;
         }
 
@@ -885,19 +885,9 @@ bool UpdateClusterWorkspaceDirectSeh(
         const auto* buckets     = reinterpret_cast<const uintptr_t*>(bucketsPtr);
 
         bool anyChanged = false;
-        // wsMatCount < 65535 guarantees idx never hits the 0xFFFF invalid sentinel.
+        // wsMatCount <= 65535 guarantees idx (0..65534) never hits the 0xFFFF invalid sentinel.
         for (uint32_t idx = 0u; idx < wsMatCount; ++idx) {
             const uint64_t matId = wsMatIds[idx];
-            bool inSystem = false;
-            for (uint32_t s = 0u; s < sysMatCount; ++s) {
-                if (sysMatIds[s] == matId) {
-                    inSystem = true;
-                    break;
-                }
-            }
-            if (!inSystem) {
-                continue;
-            }
             if (!updateAllMaterials) {
                 bool match = skyChanged && (matId == kEnlightenSkyMaterialId);
                 if (!match) {
@@ -911,6 +901,16 @@ bool UpdateClusterWorkspaceDirectSeh(
                 if (!match) {
                     continue;
                 }
+            }
+            bool inSystem = false;
+            for (uint32_t s = 0u; s < sysMatCount; ++s) {
+                if (sysMatIds[s] == matId) {
+                    inSystem = true;
+                    break;
+                }
+            }
+            if (!inSystem) {
+                continue;
             }
 
             uintptr_t node = buckets[static_cast<uint32_t>(matId) % bucketCount];
