@@ -121,6 +121,12 @@ constexpr uint32_t  kDrivingMsmMaxSlotsPerFrame  = 12u;
 constexpr size_t    kOffTexUploadReqBytes        = 0x248ULL;
 constexpr size_t    kOffTexUploadReqOp           = 0x278ULL;
 
+constexpr uintptr_t kGlobalUiSystemPtr           = 0x141D09F10ULL;
+constexpr uintptr_t kGlobalStreamingGatePtr      = 0x141D08BC8ULL;
+constexpr size_t    kOffUiSysLoadingScreen       = 0x6A0ULL;
+constexpr size_t    kOffUiLoadingState           = 0x10ULL;
+constexpr size_t    kOffUiLoadingWantShown       = 0x14ULL;
+
 // Verified NFS14.exe v1.4.0.0 x64 TextureStreamingManager::update chunk 6 (.pdata 0x1405AFF54..0x1405B0218):
 // Stock advances textures by only m_currentLoadedMipCount + 1 per request, turning a 4-mip jump
 // into 4 separate chunk reads and uploads. Site 0x1405B0087 (`lea ebx, [r15+r12]; cmp ebx, [rsi+0xAC15C]`)
@@ -513,8 +519,36 @@ bool __fastcall hkTsmResizeBackendPool(
     return g_tsmResizePoolHook->call<bool>(self, backendDesc, poolIndex, poolSizeBytes, headroomKiB);
 }
 
+bool IsEngineLoadingGateActive() noexcept {
+    uintptr_t gatePtr = 0ULL;
+    if (ru::seh::SafeReadPtr(kGlobalStreamingGatePtr, gatePtr) && ru::seh::IsPlausibleUserPtr(gatePtr)) {
+        return true;
+    }
+    uintptr_t uiSys = 0ULL;
+    uintptr_t uiLoad = 0ULL;
+    if (ru::seh::SafeReadPtr(kGlobalUiSystemPtr, uiSys) &&
+        ru::seh::IsPlausibleUserPtr(uiSys) &&
+        ru::seh::SafeReadPtr(uiSys + kOffUiSysLoadingScreen, uiLoad) &&
+        ru::seh::IsPlausibleUserPtr(uiLoad)) {
+        uint32_t state = 0u;
+        uint8_t wantShown = 0u;
+        if (ru::seh::SafeReadU32(uiLoad + kOffUiLoadingState, state) &&
+            ru::seh::SafeReadU8(uiLoad + kOffUiLoadingWantShown, wantShown)) {
+            if (wantShown != 0u || (state >= 2u && state <= 5u)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool ShouldPaceDrivingStreaming() noexcept {
-    return !ru::state::IsLoadingBurstWindowActive() && ru::state::IsGameplaySimActive();
+    return !ru::state::IsLoadingBurstWindowActive() &&
+           !IsEngineLoadingGateActive() &&
+           ru::state::IsGameplaySimActive() &&
+           !ru::state::IsInGarageOrHideout() &&
+           !ru::state::IsDrivingMenuOpen() &&
+           !ru::state::IsSimulationPaused();
 }
 
 bool IsCancelledOrFailedUploadRequestSeh(uintptr_t reqAddr) noexcept {
@@ -602,7 +636,7 @@ void OnTsmUploadsGateMid(SafetyHookContext& ctx) noexcept {
     }
 
     uint32_t op = 0u;
-    if (!ru::seh::SafeReadU32(ctx.rdi + kOffTexUploadReqOp, op) || op != 1u) {
+    if (!ru::seh::SafeReadU32(ctx.rdi + kOffTexUploadReqOp, op) || (op != 0u && op != 1u)) {
         return;
     }
 
@@ -611,7 +645,7 @@ void OnTsmUploadsGateMid(SafetyHookContext& ctx) noexcept {
     }
 
     g_uploadItemIsCancelledUpdate.store(true, std::memory_order_relaxed);
-    if ((ctx.r14 & 0xFFULL) == 0ULL) {
+    if (op == 1u && (ctx.r14 & 0xFFULL) == 0ULL) {
         // Let cancelled/eviction op==1 requests release staging buffers immediately
         // without re-enabling r14b for subsequent texture creates.
         g_uploadRestoreZeroR14b.store(true, std::memory_order_relaxed);
@@ -782,22 +816,46 @@ void OnMsmFlushCommitGateMid(SafetyHookContext& ctx) noexcept {
     }
 }
 
-void OnTsmUploadsPostCreateMid(SafetyHookContext& ctx) noexcept {
-    const bool wasCancelledUpdate = g_uploadItemIsCancelledUpdate.exchange(false, std::memory_order_relaxed);
-    const bool restoreZero        = g_uploadRestoreZeroR14b.exchange(false, std::memory_order_relaxed);
-    if (restoreZero) {
+void OnTsmUploadsPostItem(SafetyHookContext& ctx) noexcept {
+    const bool wasCancelled = g_uploadItemIsCancelledUpdate.exchange(false, std::memory_order_relaxed);
+    const bool restoreZero  = g_uploadRestoreZeroR14b.exchange(false, std::memory_order_relaxed);
+    if (wasCancelled) {
+        const uint32_t curCreates = static_cast<uint32_t>(ctx.r12);
+        if (curCreates > 0u) {
+            ctx.r12 = static_cast<uintptr_t>(curCreates - 1u);
+        }
+        const uint32_t byteCap = static_cast<uint32_t>(ctx.r13);
+        if (byteCap != 0u && ru::seh::IsPlausibleUserPtr(ctx.rdi)) {
+            uint32_t reqBytes = 0u;
+            if (ru::seh::SafeReadU32(ctx.rdi + kOffTexUploadReqBytes, reqBytes) && reqBytes > 0u) {
+                const uint32_t curBytes = static_cast<uint32_t>(ctx.r15);
+                ctx.r15 = static_cast<uintptr_t>((curBytes >= reqBytes) ? (curBytes - reqBytes) : 0u);
+            }
+        }
+        if (restoreZero) {
+            ctx.r14 &= ~0xFFULL;
+        } else {
+            uint32_t createCap = 0u;
+            (void)ru::seh::SafeReadU32(ctx.rsp + kSafetyHookMidRspShift + 0x30ULL, createCap);
+            const uint32_t newCreates = static_cast<uint32_t>(ctx.r12);
+            const uint32_t newBytes   = static_cast<uint32_t>(ctx.r15);
+            const bool canContinue =
+                (createCap == 0u || newCreates < createCap) &&
+                (byteCap == 0u || newBytes < byteCap);
+            ctx.r14 = (ctx.r14 & ~0xFFULL) | (canContinue ? 1ULL : 0ULL);
+        }
+    } else if (restoreZero) {
         ctx.r14 &= ~0xFFULL;
     }
-    CheckTsmUploadsTimeBudget(ctx, !wasCancelledUpdate);
+    CheckTsmUploadsTimeBudget(ctx, !wasCancelled);
+}
+
+void OnTsmUploadsPostCreateMid(SafetyHookContext& ctx) noexcept {
+    OnTsmUploadsPostItem(ctx);
 }
 
 void OnTsmUploadsPostUpdateMid(SafetyHookContext& ctx) noexcept {
-    const bool wasCancelledUpdate = g_uploadItemIsCancelledUpdate.exchange(false, std::memory_order_relaxed);
-    const bool restoreZero        = g_uploadRestoreZeroR14b.exchange(false, std::memory_order_relaxed);
-    if (restoreZero) {
-        ctx.r14 &= ~0xFFULL;
-    }
-    CheckTsmUploadsTimeBudget(ctx, !wasCancelledUpdate);
+    OnTsmUploadsPostItem(ctx);
 }
 
 bool SafeReadU16Local(uintptr_t addr, uint16_t& out) noexcept {

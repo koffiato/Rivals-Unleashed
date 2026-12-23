@@ -92,9 +92,9 @@ ru::NoDestruct<SafetyHookMid> g_terrainCommitGateHook{};
 std::atomic<uint32_t>         g_activeTerrainCalls{0};
 std::atomic<uint32_t>         g_indirNanHealCount{0};
 std::atomic<int64_t>          g_terrainCommitBudgetTicks{0};
-std::atomic<int64_t>          g_terrainCommitDeadlineQpc{0};
-std::atomic<uint32_t>         g_terrainCommitCount{0u};
-std::atomic<bool>             g_terrainCommitExceeded{false};
+thread_local int64_t          tl_terrainCommitDeadlineQpc = 0;
+thread_local uint32_t         tl_terrainCommitCount = 0u;
+thread_local bool             tl_terrainCommitExceeded = false;
 std::atomic<int64_t>          g_hbaoLastQpc{0};
 std::atomic<uint32_t>         g_hbaoEmaDtBits{0x3D088889u}; // 1/30f
 double                        g_hbaoInvQpcFreq = 0.0;
@@ -337,43 +337,47 @@ void OnHbaoTemporalMaxFramesMid(SafetyHookContext& ctx) {
     }
 }
 
+bool ShouldPaceTerrainCommits() noexcept {
+    return ru::state::IsGameplaySimActive() &&
+           !ru::state::IsLoadingBurstWindowActive() &&
+           !ru::state::IsInGarageOrHideout() &&
+           !ru::state::IsDrivingMenuOpen() &&
+           !ru::state::IsSimulationPaused();
+}
+
 void OnTerrainCommitEntryMid(SafetyHookContext&) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
-    g_terrainCommitCount.store(0u, std::memory_order_relaxed);
-    g_terrainCommitExceeded.store(false, std::memory_order_relaxed);
+    tl_terrainCommitCount = 0u;
+    tl_terrainCommitExceeded = false;
     const int64_t budgetTicks = g_terrainCommitBudgetTicks.load(std::memory_order_relaxed);
-    if (!ru::state::IsLoadingBurstWindowActive() && budgetTicks > 0) {
+    if (ShouldPaceTerrainCommits() && budgetTicks > 0) {
         LARGE_INTEGER now{};
         if (QueryPerformanceCounter(&now)) {
-            g_terrainCommitDeadlineQpc.store(now.QuadPart + budgetTicks, std::memory_order_relaxed);
+            tl_terrainCommitDeadlineQpc = now.QuadPart + budgetTicks;
             return;
         }
     }
-    g_terrainCommitDeadlineQpc.store(0, std::memory_order_relaxed);
+    tl_terrainCommitDeadlineQpc = 0;
 }
 
 void OnTerrainCommitGateMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeTerrainCalls);
-    if (ru::state::IsLoadingBurstWindowActive()) {
+    if (!ShouldPaceTerrainCommits()) {
         return;
     }
-    if (g_terrainCommitExceeded.load(std::memory_order_relaxed)) {
+    if (tl_terrainCommitExceeded) {
         ctx.rip = kAddrTerrainCommitDeferTarget;
         return;
     }
-    const uint32_t count = g_terrainCommitCount.load(std::memory_order_relaxed);
-    if (count >= 1u) {
-        const int64_t deadline = g_terrainCommitDeadlineQpc.load(std::memory_order_relaxed);
-        if (deadline > 0) {
-            LARGE_INTEGER now{};
-            if (QueryPerformanceCounter(&now) && now.QuadPart >= deadline) {
-                g_terrainCommitExceeded.store(true, std::memory_order_relaxed);
-                ctx.rip = kAddrTerrainCommitDeferTarget;
-                return;
-            }
+    if (tl_terrainCommitCount >= 1u && tl_terrainCommitDeadlineQpc > 0) {
+        LARGE_INTEGER now{};
+        if (QueryPerformanceCounter(&now) && now.QuadPart >= tl_terrainCommitDeadlineQpc) {
+            tl_terrainCommitExceeded = true;
+            ctx.rip = kAddrTerrainCommitDeferTarget;
+            return;
         }
     }
-    g_terrainCommitCount.store(count + 1u, std::memory_order_relaxed);
+    ++tl_terrainCommitCount;
 }
 
 } // namespace
