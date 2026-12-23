@@ -96,7 +96,9 @@ constexpr size_t    kOffCasShardDecompFlagPtr      = 0x810ULL;
 constexpr size_t    kOffCasShardDecompScratch      = 0x820ULL;
 constexpr size_t    kOffCasShardDecompClear830     = 0x830ULL;
 constexpr size_t    kOffCasShardDecompActive       = 0x844ULL;
+constexpr size_t    kOffCasShardIndex              = 0x850ULL;
 constexpr size_t    kOffCasShardJobHandle          = 0x858ULL;
+constexpr uintptr_t kGlobalRetroBufferState        = 0x141CACDA8ULL;
 constexpr uint32_t  kCasFlagSyncDecompress         = 0x20U;
 constexpr int32_t   kCasStateCount                 = 24;
 constexpr uint32_t  kMaxCasShardStepsPerSlice      = 64u;
@@ -1070,18 +1072,25 @@ void OnCasRetireDirectWatermarkMid(SafetyHookContext& ctx) noexcept {
 }
 
 void FlushCasShardDirect(uintptr_t shardAddr) noexcept {
-    // Only fall back to pumpEpilogue when an async decompress job is still active.
-    if (*reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardDecompActive) == 1) {
-        reinterpret_cast<FnCasPumpEpilogue>(kAddrCasPumpEpilogue)(reinterpret_cast<void*>(shardAddr));
-        return;
-    }
+    // Match ResourceQueueShard::pumpEpilogue (0x140181904): while RetroBuffer owns shard 0
+    // (state == 2), skip both pumpEpilogue and releaseDecompressBuffers and only drain deferred.
+    const bool retroActive =
+        (*reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardIndex) == 0) &&
+        (*reinterpret_cast<const volatile int32_t*>(kGlobalRetroBufferState) == 2);
+    if (!retroActive) {
+        // Only fall back to pumpEpilogue when an async decompress job is still active.
+        if (*reinterpret_cast<const int32_t*>(shardAddr + kOffCasShardDecompActive) == 1) {
+            reinterpret_cast<FnCasPumpEpilogue>(kAddrCasPumpEpilogue)(reinterpret_cast<void*>(shardAddr));
+            return;
+        }
 
-    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(shardAddr + kOffCasShardIoBatch0Count);
-    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(shardAddr + kOffCasShardIoBatch1Count);
-    if ((b0 | b1) != 0u) {
-        reinterpret_cast<FnCasReleaseDecompBufs>(kAddrCasReleaseDecompBufs)(
-            reinterpret_cast<void*>(shardAddr + kOffCasShardIoBatchBase),
-            reinterpret_cast<void*>(shardAddr + kOffCasShardIoBatchBase));
+        const uint32_t b0 = *reinterpret_cast<const uint32_t*>(shardAddr + kOffCasShardIoBatch0Count);
+        const uint32_t b1 = *reinterpret_cast<const uint32_t*>(shardAddr + kOffCasShardIoBatch1Count);
+        if ((b0 | b1) != 0u) {
+            reinterpret_cast<FnCasReleaseDecompBufs>(kAddrCasReleaseDecompBufs)(
+                reinterpret_cast<void*>(shardAddr + kOffCasShardIoBatchBase),
+                reinterpret_cast<void*>(shardAddr + kOffCasShardIoBatchBase));
+        }
     }
 
     const uint32_t defCnt = *reinterpret_cast<const uint32_t*>(shardAddr + kOffCasShardCompletedCount);
@@ -1229,7 +1238,8 @@ void __fastcall CasWorkerThreadMain(void*) {
                     if (jobIsDone(jobHandle) == 0u) {
                         jobWait(jobHandle);
                     }
-                    std::memset(jobHandle, 0, 24u);
+                    // Preserve EA::Jobs::JobHandle's vtable at +0x00; clear only instance/tag bytes.
+                    std::memset(static_cast<uint8_t*>(jobHandle) + 8u, 0, 16u);
                     *reinterpret_cast<uint64_t*>(shardAddr + kOffCasShardDecompActive) = 0ULL;
                     auto* flagPtr = *reinterpret_cast<volatile LONG**>(shardAddr + kOffCasShardDecompFlagPtr);
                     if (flagPtr) {
@@ -1286,9 +1296,10 @@ void __fastcall CasWorkerThreadMain(void*) {
                     // so FlushCasShardDirect and the sibling shard always run, while letting handlers that
                     // advance progress (for example state 10) continue up to the per-slice step cap.
                     const bool stateProgressed =
-                        (decompBefore == 1 && decompAfter == 0) ||
-                        (stateAfter != stateBefore) ||
-                        (progAfter != progBefore);
+                        !(stateBefore == 13 && stateAfter == 13) &&
+                        ((decompBefore == 1 && decompAfter == 0) ||
+                         (stateAfter != stateBefore) ||
+                         (progAfter != progBefore));
                     if (ret > 0 || stateProgressed) {
                         madeProgress    = true;
                         shardProgressed = true;
@@ -1446,17 +1457,23 @@ void __fastcall Hooked_CasBundleUpdate(void* self) {
         // Retire any in-flight stock turboLoop handle once before taking ownership.
         reinterpret_cast<FnJobManagerWait>(kAddrJobManagerWaitForJob)(
             reinterpret_cast<void*>(mgrAddr + kOffCasMainJobHandle));
-        std::memset(reinterpret_cast<void*>(mgrAddr + kOffCasMainJobHandle), 0, 24u);
+        // Preserve EA::Jobs::JobHandle's vtable at +0x00; clear only instance/tag bytes.
+        std::memset(reinterpret_cast<void*>(mgrAddr + kOffCasMainJobHandle + 8ULL), 0, 16u);
         g_casMgrPtr.store(mgrAddr, std::memory_order_release);
         ResetEvent(g_casWorkerExitedEvent);
 
         const FbThreadDelegate delegate{nullptr, &CasWorkerThreadMain};
         void* const threadObj = reinterpret_cast<FnFbThreadCtor>(kAddrFbThreadCtor)(
             g_casWorkerThreadStorage, "RuCasWorker", 0u, &delegate, 0u);
-        if (threadObj != nullptr) {
+        void* const osHandle = *reinterpret_cast<void* const*>(g_casWorkerThreadStorage + 0x08u);
+        if (threadObj != nullptr && osHandle != nullptr) {
             g_casWorkerStarted.store(true, std::memory_order_release);
             log::Info("LoadingFix: activated dedicated CasBundleReadManager fb::Thread worker (direct shard flush).");
         } else {
+            if (threadObj != nullptr && g_fbThreadDtorVerified.load(std::memory_order_acquire)) {
+                reinterpret_cast<FnFbThreadDtor>(kAddrFbThreadDtor)(g_casWorkerThreadStorage);
+            }
+            std::memset(g_casWorkerThreadStorage, 0, sizeof(g_casWorkerThreadStorage));
             g_casAsyncActivated.store(false, std::memory_order_release);
             log::Warn("LoadingFix: failed to start dedicated CasBundleReadManager worker; falling back.");
             if (*g_casBundleUpdateHook) {
@@ -1569,8 +1586,8 @@ uint8_t __fastcall Hooked_EndChunkRead(uint32_t handle) {
     const uint8_t ret = (*g_endChunkReadHook)
         ? g_endChunkReadHook->call<uint8_t>(handle)
         : 0u;
+    const uintptr_t mgrAddr = g_casMgrPtr.load(std::memory_order_acquire);
     if ((handle & 0xFF000000u) != 0x04000000u) {
-        const uintptr_t mgrAddr = g_casMgrPtr.load(std::memory_order_acquire);
         const uint32_t shardIdx = (handle >> 16u) & 0xFu;
         if (IsCanonicalUserPtr(mgrAddr) && shardIdx < 2u) {
             const uintptr_t shardAddr = mgrAddr + kOffCasShard0Base + static_cast<size_t>(shardIdx) * kCasShardStride;
@@ -1578,6 +1595,12 @@ uint8_t __fastcall Hooked_EndChunkRead(uint32_t handle) {
             if (ru::seh::SafeReadI32(shardAddr + kOffCasShardQueuedCount, queued) && queued > 0) {
                 WakeCasPump(mgrAddr);
             }
+        }
+    } else if (IsCanonicalUserPtr(mgrAddr)) {
+        int32_t s0State = 0;
+        if (ru::seh::SafeReadI32(mgrAddr + kOffCasShard0Base + kOffCasShardState, s0State) &&
+            s0State == 23) {
+            WakeCasPump(mgrAddr);
         }
     }
     return ret;
