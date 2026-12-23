@@ -117,7 +117,8 @@ struct alignas(16) AutoExposureCB {
     uint32_t useLogAverage = 1u;
 
     uint32_t partialCount = kPartialCount;
-    uint32_t pad[3]{};
+    uint32_t rowStride    = 1u;
+    uint32_t pad[2]{};
 };
 static_assert(sizeof(AutoExposureCB) == 48, "AutoExposureCB size mismatch");
 
@@ -148,7 +149,8 @@ cbuffer AutoExposureParams : register(b0)
     uint   gUseLogAverage;
 
     uint   gPartialCount;
-    uint3  gPad;
+    uint   gRowStride;
+    uint2  gPad;
 };
 
 groupshared float gsSum[256];
@@ -170,8 +172,9 @@ void CS_LogLumaReduce1(
 
     const uint startX = gRectMinX + gid.x * 16u + gtid.x;
     const uint startY = gRectMinY + gid.y * 16u + gtid.y;
+    const uint stepY  = 256u;
 
-    for (uint y = startY; y < gRectMaxY; y += 256u)
+    for (uint y = startY; y < gRectMaxY; y += stepY)
     {
         for (uint x = startX; x < gRectMaxX; x += 256u)
         {
@@ -922,6 +925,7 @@ void OnDrawFinalPostAutoExposureMid(SafetyHookContext& ctx) {
     cb.lumaWeightsScaled[2] = 0.0722f * hdrScale;
     cb.useLogAverage        = (useLogAvgEnable != 0u) ? 1u : 0u;
     cb.partialCount         = kPartialCount;
+    cb.rowStride            = 1u;
 
     AcquireSRWLockExclusive(&g_stateLock);
     const bool gpuReady = EnsureGpuResourcesLocked(dev);
