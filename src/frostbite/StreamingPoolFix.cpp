@@ -102,6 +102,7 @@ constexpr uintptr_t kAddrMsmPollCommitMid        = 0x1405DB57DULL;
 constexpr uintptr_t kAddrMsmPollDeferTarget      = 0x1405DB4ACULL;
 constexpr uintptr_t kAddrMsmFlushBegin           = 0x1405BD1B0ULL;
 constexpr uintptr_t kAddrMsmFlushEnd             = 0x1405BD4D3ULL;
+constexpr uintptr_t kAddrMsmFlushPollMid         = 0x1405BD29AULL;
 constexpr uintptr_t kAddrMsmFlushDeferTarget     = 0x1405BD2D7ULL;
 constexpr uintptr_t kAddrMsmFlushCommitMid       = 0x1405BD2F3ULL;
 constexpr size_t    kOffMsmSlotLodCount          = 0xBEULL;
@@ -186,6 +187,7 @@ ru::NoDestruct<SafetyHookInline> g_tsmResizePoolHook{};
 ru::NoDestruct<SafetyHookMid>    g_msmPollEntryHook{};
 ru::NoDestruct<SafetyHookMid>    g_msmPollCommitHook{};
 ru::NoDestruct<SafetyHookInline> g_msmFlushHook{};
+ru::NoDestruct<SafetyHookMid>    g_msmFlushPollHook{};
 ru::NoDestruct<SafetyHookMid>    g_msmFlushCommitHook{};
 
 std::atomic<uint32_t> g_activePoolCalls{0u};
@@ -717,6 +719,14 @@ uint8_t __fastcall hkMsmFlushPendingMeshReads(void* self) {
     return g_msmFlushHook->call<uint8_t>(self);
 }
 
+void OnMsmFlushPollShortCircuitMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
+    if (ShouldPaceDrivingStreaming() &&
+        g_msmFlushBudgetExceeded.load(std::memory_order_relaxed)) {
+        ctx.rip = kAddrMsmFlushDeferTarget;
+    }
+}
+
 void OnMsmFlushCommitGateMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
     if (!ShouldPaceDrivingStreaming()) {
@@ -1081,6 +1091,10 @@ void InstallStreamingPoolFix() {
         0x40, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56,
         0x41, 0x57, 0xB8, 0x90, 0x10, 0x00, 0x00, 0xE8,
     };
+    static constexpr uint8_t kSigMsmFlushPoll[16] = {
+        0x41, 0x0F, 0xB6, 0xBE, 0xC0, 0x00, 0x00, 0x00, // movzx edi, byte ptr [r14+0xC0]
+        0x41, 0x0F, 0xB6, 0xB6, 0xBE, 0x00, 0x00, 0x00, // movzx esi, byte ptr [r14+0xBE]
+    };
     static constexpr uint8_t kSigMsmFlushCommit[13] = {
         0x45, 0x0F, 0xB6, 0xA6, 0xBF, 0x00, 0x00, 0x00, // movzx r12d, byte ptr [r14+0xBF]
         0xC6, 0x44, 0x24, 0x20, 0x01,                   // mov byte ptr [rsp+0x20], 1
@@ -1102,6 +1116,13 @@ void InstallStreamingPoolFix() {
                 reinterpret_cast<void*>(&hkMsmFlushPendingMeshReads),
                 "MSM::flushPendingMeshReads",
                 true) &&
+            flushTx.AddMidVerified(
+                g_msmFlushPollHook,
+                kAddrMsmFlushPollMid,
+                kSigMsmFlushPoll,
+                sizeof(kSigMsmFlushPoll),
+                &OnMsmFlushPollShortCircuitMid,
+                "MSM::flushPollShortCircuit") &&
             flushTx.AddMidVerified(
                 g_msmFlushCommitHook,
                 kAddrMsmFlushCommitMid,
