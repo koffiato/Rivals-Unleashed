@@ -429,7 +429,7 @@ bool IsVehicleShadowChassisAtAddToWorld(uintptr_t entityAddr, uintptr_t primaryB
         return false;
     }
     const uint32_t primaryLayer = primaryFilter & 0x1Fu;
-    if (primaryLayer != 0x10u && primaryLayer != 0x17u) {
+    if (primaryLayer != 0x10u && primaryLayer != 5u && primaryLayer != 0x17u) {
         return false;
     }
 
@@ -469,7 +469,7 @@ void OnDynamicModelQualityMid(SafetyHookContext& ctx) noexcept {
         return;
     }
 
-    // Vehicle chassis (flags & 0xF0 == 0x10, primaryBody layer 0x10/0x17, CollisionLayer 0x10,
+    // Vehicle chassis (flags & 0xF0 == 0x10, primaryBody layer 0x10/5/0x17, CollisionLayer 0x10,
     // and primaryBody friction/restitution already 0.0f): sync Effect-world secondaryBody
     // friction (+0xCC) and restitution (+0xD0) to 0.0f to match primaryBody. Runs before the
     // motion/quality check because vehicles do not use quality 3.
