@@ -3,6 +3,7 @@
 #include "profiler/ProfilerCommon.h"
 #include "profiler/ProfilerCore.h"
 
+#include "core/Callbacks.h"
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
 
@@ -121,6 +122,14 @@ ru::NoDestruct<SafetyHookInline> g_hDeferredDestroy{};
 ru::NoDestruct<SafetyHookInline> g_hEnlightenUpdate{};
 ru::NoDestruct<SafetyHookInline> g_hEnlightenSyncRadiosity{};
 ru::NoDestruct<SafetyHookInline> g_hSoundUpdate{};
+ru::NoDestruct<SafetyHookInline> g_hDacMixTick{};
+ru::NoDestruct<SafetyHookInline> g_hSoundStreamPoolUpdate{};
+ru::NoDestruct<SafetyHookInline> g_hAudioCoreLock{};
+ru::NoDestruct<SafetyHookInline> g_hClientInstallPending{};
+ru::NoDestruct<SafetyHookInline> g_hEntityWorldPreFrame{};
+ru::NoDestruct<SafetyHookInline> g_hClientUpdateInput{};
+ru::NoDestruct<SafetyHookInline> g_hClientStepSimTicks{};
+ru::NoDestruct<SafetyHookInline> g_hClientLevelPostFrame{};
 ru::NoDestruct<SafetyHookInline> g_hAcquireDxLock{};
 ru::NoDestruct<SafetyHookInline> g_hGeneralAlloc{};
 
@@ -488,6 +497,111 @@ void Hooked_SoundUpdate(void* self, float dt, uint32_t a3, void* a4) {
     AddSubsystemTicks(SubsystemId::Audio, QueryQpcNow() - t0);
 }
 
+void Hooked_DacMixTick(void* a1) {
+    PROF_ZONE("Dac::mixTick");
+    g_hDacMixTick->call<void>(a1);
+}
+
+uint64_t Hooked_SoundStreamPoolUpdate(void* self) {
+    PROF_ZONE("SoundStreamPoolManager::update");
+    return g_hSoundStreamPoolUpdate->call<uint64_t>(self);
+}
+
+void Hooked_AudioCoreLock(void* self) {
+    const int64_t t0 = QueryQpcNow();
+    {
+        PROF_ZONE("AudioCore::System::lock");
+        g_hAudioCoreLock->call<void>(self);
+    }
+    const int64_t dt = QueryQpcNow() - t0;
+    if (static_cast<double>(dt) * QueryQpcFrequencyInvMs() > 0.05) {
+        AddLockWaitTicks(dt);
+    }
+}
+
+void Hooked_ClientInstallPending(void* self) {
+    PROF_ZONE("Client::installPendingLevel");
+    g_hClientInstallPending->call<void>(self);
+}
+
+void Hooked_EntityWorldPreFrame(void* self, void* arg2) {
+    PROF_ZONE("EntityWorld::preFrameUpdate");
+    g_hEntityWorldPreFrame->call<void>(self, arg2);
+}
+
+uint64_t Hooked_ClientUpdateInput(void* self, float dt, uint64_t lowLatency) {
+    PROF_ZONE("Client::updateInput");
+    return g_hClientUpdateInput->call<uint64_t>(self, dt, lowLatency);
+}
+
+uint64_t Hooked_ClientStepSimTicks(void* self, void* a2, void* a3, uint64_t a4, uint64_t a5) {
+    PROF_ZONE("Client::stepSimulationTicks");
+    return g_hClientStepSimTicks->call<uint64_t>(self, a2, a3, a4, a5);
+}
+
+uint64_t Hooked_ClientLevelPostFrame(void* self, void* updateInfo) {
+    PROF_ZONE("ClientLevel::postFrameUpdate");
+    return g_hClientLevelPostFrame->call<uint64_t>(self, updateInfo);
+}
+
+void WrapAntiLagWait(void (*fn)(void*), void* ctx) noexcept {
+    PROF_ZONE("AntiLag2::wait");
+    if (fn != nullptr) {
+        fn(ctx);
+    }
+}
+
+bool InstallLeafInlineHook(
+    ru::NoDestruct<SafetyHookInline>& slot,
+    uintptr_t target,
+    void* detour,
+    const char* label,
+    const uint8_t* expectedBytes,
+    size_t expectedSize) noexcept {
+    if (target == 0 || detour == nullptr) {
+        return false;
+    }
+    const size_t checkLen = (expectedSize > 16u) ? expectedSize : 16u;
+    if (!ru::mem::IsMemoryReadable(target, checkLen)) {
+        ru::log::Warn("Profiler: leaf target unreadable for %s @ 0x%llX.",
+                      label ? label : "<unnamed>",
+                      static_cast<unsigned long long>(target));
+        return false;
+    }
+    if (expectedBytes != nullptr && expectedSize > 0u) {
+        if (IsJmpStub(target)) {
+            if (!IsRuHookedTarget(target)) {
+                ru::log::Warn("Profiler: unexpected jump stub at leaf %s @ 0x%llX; skipping.",
+                              label ? label : "<unnamed>",
+                              static_cast<unsigned long long>(target));
+                return false;
+            }
+        } else if (std::memcmp(reinterpret_cast<const void*>(target), expectedBytes, expectedSize) != 0) {
+            ru::log::Warn("Profiler: prologue mismatch for leaf %s @ 0x%llX; skipping.",
+                          label ? label : "<unnamed>",
+                          static_cast<unsigned long long>(target));
+            return false;
+        }
+    }
+    auto res = safetyhook::InlineHook::create(
+        reinterpret_cast<void*>(target), detour, safetyhook::InlineHook::StartDisabled);
+    if (!res) {
+        ru::log::Warn("Profiler: leaf InlineHook create failed for %s @ 0x%llX.",
+                      label ? label : "<unnamed>",
+                      static_cast<unsigned long long>(target));
+        return false;
+    }
+    slot = std::move(*res);
+    if (const auto enableRes = slot->enable(); !enableRes) {
+        slot->reset();
+        ru::log::Warn("Profiler: leaf InlineHook enable failed for %s @ 0x%llX.",
+                      label ? label : "<unnamed>",
+                      static_cast<unsigned long long>(target));
+        return false;
+    }
+    return true;
+}
+
 void Hooked_AcquireDxLock(void* self) {
     const int64_t t0 = QueryQpcNow();
     {
@@ -555,8 +669,30 @@ void InstallEngineProbes() noexcept {
     add(g_hEnlightenUpdate,       0x14068E3A0ULL, 0x14068EF04ULL, reinterpret_cast<void*>(&Hooked_EnlightenUpdate),       "EnlightenRenderer::drawUpdate");
     add(g_hEnlightenSyncRadiosity,0x140696840ULL, 0x14069686BULL, reinterpret_cast<void*>(&Hooked_EnlightenSyncRadiosity),"EnlightenRuntime::syncRadiosityModifiers");
     add(g_hSoundUpdate,        0x14034B630ULL, 0x14034B662ULL, reinterpret_cast<void*>(&Hooked_SoundUpdate),        "SoundManager::update", false);
+    add(g_hDacMixTick,         0x14101A450ULL, 0x14101A47FULL, reinterpret_cast<void*>(&Hooked_DacMixTick),         "Dac::mixTick");
+    add(g_hSoundStreamPoolUpdate, 0x14108EA90ULL, 0x14108EAE2ULL, reinterpret_cast<void*>(&Hooked_SoundStreamPoolUpdate), "SoundStreamPoolManager::update");
+    constexpr uint8_t kSigAudioCoreLock[16] = {
+        0x48, 0x8B, 0x81, 0x00, 0x01, 0x00, 0x00, 0x48,
+        0x85, 0xC0, 0x75, 0x0E, 0x48, 0x8B, 0x89, 0x18,
+    };
+    if (InstallLeafInlineHook(
+            g_hAudioCoreLock,
+            0x140FF3380ULL,
+            reinterpret_cast<void*>(&Hooked_AudioCoreLock),
+            "AudioCore::System::lock",
+            kSigAudioCoreLock,
+            sizeof(kSigAudioCoreLock))) {
+        ++ok;
+    }
+    add(g_hClientInstallPending, 0x140282200ULL, 0x140282280ULL, reinterpret_cast<void*>(&Hooked_ClientInstallPending), "Client::installPendingLevel");
+    add(g_hEntityWorldPreFrame,  0x1403AE810ULL, 0x1403AE868ULL, reinterpret_cast<void*>(&Hooked_EntityWorldPreFrame),  "EntityWorld::preFrameUpdate");
+    add(g_hClientUpdateInput,    0x14027C3B0ULL, 0x14027C49CULL, reinterpret_cast<void*>(&Hooked_ClientUpdateInput),    "Client::updateInput");
+    add(g_hClientStepSimTicks,   0x140282C70ULL, 0x140282DA2ULL, reinterpret_cast<void*>(&Hooked_ClientStepSimTicks),   "Client::stepSimulationTicks");
+    add(g_hClientLevelPostFrame, 0x14027EB90ULL, 0x14027EC69ULL, reinterpret_cast<void*>(&Hooked_ClientLevelPostFrame), "ClientLevel::postFrameUpdate");
     add(g_hAcquireDxLock,      0x1405E4A40ULL, 0x1405E4A6DULL, reinterpret_cast<void*>(&Hooked_AcquireDxLock),      "Dx11RenderDevice::acquireThreadOwnership");
     add(g_hGeneralAlloc,       0x14074B4B0ULL, 0x14074B559ULL, reinterpret_cast<void*>(&Hooked_GeneralAlloc),       "GeneralAllocator::alloc");
+
+    ru::events::SetAntiLagWaitWrapCallback(&WrapAntiLagWait);
 
     ru::log::Info("Profiler: installed %d engine probe hook(s).", ok);
 }

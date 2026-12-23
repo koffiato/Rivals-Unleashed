@@ -291,6 +291,7 @@ void ResolveOldestSlot() noexcept {
 ru::NoDestruct<SafetyHookInline> g_hWorldDraw{};
 ru::NoDestruct<SafetyHookInline> g_hBuildDrawPasses{};
 ru::NoDestruct<SafetyHookInline> g_hDrawRootView{};
+ru::NoDestruct<SafetyHookInline> g_hSkyEnvmap{};
 ru::NoDestruct<SafetyHookInline> g_hTiledLights{};
 ru::NoDestruct<SafetyHookInline> g_hHbao{};
 ru::NoDestruct<SafetyHookInline> g_hTonemap{};
@@ -317,6 +318,11 @@ void Hooked_BuildDrawPasses(void* self) {
 void Hooked_DrawRootView(void* self, void* view, void* drawParams) {
     PROF_ZONE("WorldRenderer::drawRootView");
     g_hDrawRootView->call<void>(self, view, drawParams);
+}
+
+void Hooked_SkyEnvmap(void* self, void* renderCtx, uint64_t a3) {
+    PROF_ZONE("SkyEnvmap::draw");
+    g_hSkyEnvmap->call<void>(self, renderCtx, a3);
 }
 
 void Hooked_TiledLights(void* self, void* ctx, uint64_t a3) {
@@ -396,6 +402,7 @@ void InstallGpuPassProbes() noexcept {
     addInl(g_hWorldDraw,       0x1406D60A0ULL, 0x1406D60D9ULL, reinterpret_cast<void*>(&Hooked_WorldDraw),       "WorldRenderer::draw");
     addInl(g_hBuildDrawPasses, 0x1406ED890ULL, 0x1406F11C6ULL, reinterpret_cast<void*>(&Hooked_BuildDrawPasses), "WorldRenderer::buildDrawPasses");
     addInl(g_hDrawRootView,    0x1406DF0C0ULL, 0x1406E2B9CULL, reinterpret_cast<void*>(&Hooked_DrawRootView),    "WorldRenderer::drawRootView");
+    addInl(g_hSkyEnvmap,       0x1406E3F00ULL, 0x1406E3F88ULL, reinterpret_cast<void*>(&Hooked_SkyEnvmap),       "SkyEnvmap::draw");
     addInl(g_hTiledLights,     0x1406DD740ULL, 0x1406DD7B4ULL, reinterpret_cast<void*>(&Hooked_TiledLights),     "LightRenderer::drawTiledLightsCs");
     addInl(g_hHbao,            0x1405C07E0ULL, 0x1405C0995ULL, reinterpret_cast<void*>(&Hooked_Hbao),            "HbaoSystem::drawHbao");
     addInl(g_hTonemap,         0x1405CE8B0ULL, 0x1405CF21AULL, reinterpret_cast<void*>(&Hooked_Tonemap),         "PostProcessSystem::drawTonemap");

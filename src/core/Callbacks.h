@@ -24,6 +24,7 @@ using WndProcObserver          = WndProcResult (*)(void* hwnd, uint32_t msg, uin
 using PresentSwapChainCallback = void (*)(void* swapChain, bool beforePresent);
 using MidHookWrapCallback      = void* (*)(uintptr_t target, void* origDetour, const char* label);
 using HookRecordCallback       = void (*)(uint8_t kind, uintptr_t target, const char* label);
+using ScopedRegionWrapCallback = void (*)(void (*fn)(void*), void* ctx);
 
 // Append-only, fixed-capacity, trivially destructible callback registries.
 // Safe to register during single-threaded bootstrap and dispatch concurrently.
@@ -40,6 +41,9 @@ void* WrapMidHookIfObserved(uintptr_t target, void* origDetour, const char* labe
 // Hook kinds: 0 = Inline, 1 = Mid, 2 = Vtable.
 void SetHookRecordCallback(HookRecordCallback fn) noexcept;
 void NotifyHookInstalled(uint8_t kind, uintptr_t target, const char* label) noexcept;
+
+void SetAntiLagWaitWrapCallback(ScopedRegionWrapCallback fn) noexcept;
+void InvokeAntiLagWait(void (*fn)(void*), void* ctx) noexcept;
 
 void RegisterSubsystemPreInit(VoidCallback fn) noexcept;
 void DispatchSubsystemPreInit() noexcept;

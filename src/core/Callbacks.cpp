@@ -63,6 +63,7 @@ CallbackList<VoidCallback, kMaxLifecycleCallbacks>                         g_sub
 CallbackList<VoidCallback, kMaxLifecycleCallbacks>                         g_subsystemPostInitCallbacks{};
 std::atomic<MidHookWrapCallback>                                           g_midHookWrapCallback{nullptr};
 std::atomic<HookRecordCallback>                                            g_hookRecordCallback{nullptr};
+std::atomic<ScopedRegionWrapCallback>                                      g_antiLagWaitWrapCallback{nullptr};
 std::atomic<bool>                                                          g_cleanExitDispatched{false};
 
 } // namespace
@@ -108,6 +109,22 @@ void NotifyHookInstalled(uint8_t kind, uintptr_t target, const char* label) noex
     const HookRecordCallback fn = g_hookRecordCallback.load(std::memory_order_acquire);
     if (fn != nullptr) {
         fn(kind, target, label);
+    }
+}
+
+void SetAntiLagWaitWrapCallback(ScopedRegionWrapCallback fn) noexcept {
+    g_antiLagWaitWrapCallback.store(fn, std::memory_order_release);
+}
+
+void InvokeAntiLagWait(void (*fn)(void*), void* ctx) noexcept {
+    if (fn == nullptr) {
+        return;
+    }
+    const ScopedRegionWrapCallback wrap = g_antiLagWaitWrapCallback.load(std::memory_order_acquire);
+    if (wrap != nullptr) {
+        wrap(fn, ctx);
+    } else {
+        fn(ctx);
     }
 }
 

@@ -2,6 +2,7 @@
 #include "display/AntiLag2.h"
 #include "display/NvidiaReflex.h"
 
+#include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/RuntimeState.h"
 #include "frostbite/EngineSettings.h"
@@ -356,7 +357,11 @@ void StepAntiLag2BeforeInput() noexcept {
         !g_presentOccluded.load(std::memory_order_acquire) &&
         g_windowActive.load(std::memory_order_acquire)) {
         if (IAmdDxExtAntiLagApi* api = g_api.load(std::memory_order_acquire)) {
-            (void)CallUpdateAntiLagStateSeh(api, nullptr);
+            ru::events::InvokeAntiLagWait(
+                [](void* p) noexcept {
+                    (void)CallUpdateAntiLagStateSeh(static_cast<IAmdDxExtAntiLagApi*>(p), nullptr);
+                },
+                api);
         }
     }
     ReleaseSRWLockShared(&g_apiCallLock);
