@@ -111,9 +111,11 @@ constexpr uintptr_t kAddrEnlightenRemoveDbWaitMid  = 0x140691012ULL;
 constexpr uintptr_t kAddrJobManagerWaitForJob    = 0x140134500ULL;
 constexpr uintptr_t kAddrJobManagerWaitForJobEnd = 0x140134531ULL;
 
-constexpr uintptr_t kOffEnlightenJobHandle    = 0x0020ULL;
-constexpr uintptr_t kOffEnlightenMutex        = 0x0D70ULL;
-constexpr uint32_t  kMaxDefersPerRadiosityJob = 3u;
+constexpr uintptr_t kOffEnlightenJobHandle      = 0x0020ULL;
+constexpr uintptr_t kOffEnlightenMutex          = 0x0D70ULL;
+constexpr uint32_t  kMinDefersPerRadiosityJob   = 3u;
+constexpr uint32_t  kMaxDefersPerRadiosityJobCap = 16u;
+constexpr float     kTargetMaxRadiosityDeferSec = 0.10f;
 
 using FnJobManagerWaitForJob = void(__fastcall*)(void* jobHandle);
 
@@ -736,7 +738,14 @@ void OnRadiosityWaitMid(SafetyHookContext& ctx) noexcept {
         g_radiosityDeferState.deferCount = 0u;
     }
 
-    if (g_radiosityDeferState.deferCount < kMaxDefersPerRadiosityJob) {
+    const float rawDt = ru::state::GetSmoothedFrameDelta();
+    const float dt    = (rawDt > 0.001f) ? rawDt : (1.0f / 30.0f);
+    const uint32_t maxDefers = std::clamp<uint32_t>(
+        static_cast<uint32_t>(std::lround(kTargetMaxRadiosityDeferSec / dt)),
+        kMinDefersPerRadiosityJob,
+        kMaxDefersPerRadiosityJobCap);
+
+    if (g_radiosityDeferState.deferCount < maxDefers) {
         ++g_radiosityDeferState.deferCount;
         // Skip blocking waitForJob + atlas upload + re-dispatch for this frame;
         // jump directly to 0x14068EECD to release EnlightenRuntime::m_mutex (rbx) cleanly.
@@ -830,10 +839,20 @@ void __fastcall Hooked_AddDynamicEnlightenEntity(void* runtimePtr, void* entityP
     }
 }
 
+bool CopySysMatIdsSeh(const uint64_t* src, uint64_t* dst, uint32_t count) noexcept {
+    __try {
+        std::memcpy(dst, src, static_cast<size_t>(count) * sizeof(uint64_t));
+        return true;
+    } __except (1 /* EXCEPTION_EXECUTE_HANDLER */) {
+        return false;
+    }
+}
+
 bool UpdateClusterWorkspaceDirectSeh(
     uintptr_t inputWsPtr,
     const uint64_t* sysMatIds,
     uint32_t sysMatCount,
+    bool sysMatIdsSorted,
     uintptr_t bucketsPtr,
     uint32_t bucketCount,
     const float* defaultColor,
@@ -903,10 +922,14 @@ bool UpdateClusterWorkspaceDirectSeh(
                 }
             }
             bool inSystem = false;
-            for (uint32_t s = 0u; s < sysMatCount; ++s) {
-                if (sysMatIds[s] == matId) {
-                    inSystem = true;
-                    break;
+            if (sysMatIdsSorted) {
+                inSystem = std::binary_search(sysMatIds, sysMatIds + sysMatCount, matId);
+            } else {
+                for (uint32_t s = 0u; s < sysMatCount; ++s) {
+                    if (sysMatIds[s] == matId) {
+                        inSystem = true;
+                        break;
+                    }
                 }
             }
             if (!inSystem) {
@@ -1035,11 +1058,26 @@ void ApplyRadiosityMaterialOverridesFast(
             continue;
         }
 
+        const uint64_t* lookupMatIds = reinterpret_cast<const uint64_t*>(sysMatIdsPtr);
+        bool lookupSorted = false;
+        uint64_t sortedSysMatIds[1024];
+        if (matCount > 16u && matCount <= 1024u) {
+            uint32_t wsMatCount = 0u;
+            if (ru::seh::SafeReadU32(inputWsPtr + 0x04ULL, wsMatCount) && wsMatCount > 16u) {
+                if (CopySysMatIdsSeh(lookupMatIds, sortedSysMatIds, matCount)) {
+                    std::sort(sortedSysMatIds, sortedSysMatIds + matCount);
+                    lookupMatIds = sortedSysMatIds;
+                    lookupSorted = true;
+                }
+            }
+        }
+
         bool anyByteChanged = false;
         const bool ok = UpdateClusterWorkspaceDirectSeh(
             inputWsPtr,
-            reinterpret_cast<const uint64_t*>(sysMatIdsPtr),
+            lookupMatIds,
             matCount,
+            lookupSorted,
             bucketsPtr,
             bucketCount,
             defaultColor,
@@ -1170,6 +1208,23 @@ void __fastcall Hooked_SyncRadiosityModifiers(void* selfPtr, int8_t skyDirtyMode
         (void)ru::seh::SafeReadU8(settingsAddr + 0x8CULL, emissiveByte);
         const bool emissiveEnable = (emissiveByte != 0u);
 
+        const bool paceNewEntities =
+            (!fullAll) &&
+            (localDirtyCount > 1u) &&
+            ru::state::IsGameplaySimActive() &&
+            !ru::state::IsLoadingBurstWindowActive();
+        int64_t paceStartQpc  = 0;
+        int64_t paceBudgetQpc = 0;
+        if (paceNewEntities) {
+            LARGE_INTEGER freq{};
+            LARGE_INTEGER now{};
+            QueryPerformanceFrequency(&freq);
+            QueryPerformanceCounter(&now);
+            paceStartQpc  = now.QuadPart;
+            paceBudgetQpc = freq.QuadPart / 2000; // 0.5 ms budget per frame
+        }
+        size_t processedNewEntities = 0u;
+
         uintptr_t entBeg = 0ULL;
         uintptr_t entEnd = 0ULL;
         if (ru::seh::SafeReadPtr(selfAddr + kOffEnlightenDynEntitiesBeg, entBeg) &&
@@ -1194,6 +1249,14 @@ void __fastcall Hooked_SyncRadiosityModifiers(void* selfPtr, int8_t skyDirtyMode
                         break;
                     }
                 }
+                if (paceNewEntities && isNewlyAddedDirty && processedNewEntities >= 1u) {
+                    LARGE_INTEGER now{};
+                    QueryPerformanceCounter(&now);
+                    if (now.QuadPart - paceStartQpc >= paceBudgetQpc) {
+                        RecordDirtyEnlightenEntity(selfAddr, entityAddr);
+                        continue;
+                    }
+                }
                 const bool updateAllForEntity = fullAll || isNewlyAddedDirty;
                 if (updateAllForEntity || hasFilteredMats) {
                     uintptr_t dbAddr = 0ULL;
@@ -1210,6 +1273,9 @@ void __fastcall Hooked_SyncRadiosityModifiers(void* selfPtr, int8_t skyDirtyMode
                             changedMatCount,
                             forceRebuild,
                             emissiveEnable);
+                    }
+                    if (isNewlyAddedDirty) {
+                        ++processedNewEntities;
                     }
                 }
             }
@@ -1507,8 +1573,9 @@ void InstallEnlightenFix() {
 
         if (radOk) {
             radTx.Commit();
-            log::Info("EnlightenFix: non-blocking EnlightenRuntime::update radiosity defer armed (maxDefers=%u, waitSite=0x%llX).",
-                      kMaxDefersPerRadiosityJob,
+            log::Info("EnlightenFix: non-blocking EnlightenRuntime::update radiosity defer armed (maxDefers=%u..%u (100ms), waitSite=0x%llX).",
+                      kMinDefersPerRadiosityJob,
+                      kMaxDefersPerRadiosityJobCap,
                       static_cast<unsigned long long>(kAddrRadiosityWaitSite));
         } else {
             radTx.Rollback();
