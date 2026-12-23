@@ -114,7 +114,9 @@ constexpr uintptr_t kOffHbaoRadius          = 0x015CULL; // float (DynamicAOStat
 constexpr uintptr_t kOffHbaoContrast        = 0x0168ULL; // float (DynamicAOState.hbaoContrast)
 constexpr uintptr_t kOffHbaoPowerExponent   = 0x0170ULL; // float (DynamicAOState.hbaoPowerExponent)
 
-constexpr uint32_t kDepthPyramidMips = 5U;
+constexpr uint32_t kDepthPyramidMips = 4U; // half-res mips: 1/2, 1/4, 1/8, 1/16
+constexpr uint32_t kPrefilterUavCount = kDepthPyramidMips + 1U; // 4 depth mips + halfGuide
+constexpr uint32_t kUpsampleSrvCount = 5U;
 
 // ============================================================================
 // Constant Buffers
@@ -156,7 +158,7 @@ struct alignas(16) VbaoCB {
 
     uint32_t aoResInt[2]{};
     float maxThickness        = 0.55f;
-    float pad0                = 0.0f;
+    uint32_t discardSky       = 1u;
 };
 static_assert(sizeof(VbaoCB) == 160, "VbaoCB size mismatch");
 
@@ -188,13 +190,19 @@ cbuffer PrefilterCB : register(b0) {
 };
 
 Texture2D<float>   tLinearDepth : register(t0);
-RWTexture2D<float> uMip0 : register(u0);
-RWTexture2D<float> uMip1 : register(u1);
-RWTexture2D<float> uMip2 : register(u2);
-RWTexture2D<float> uMip3 : register(u3);
-RWTexture2D<float> uMip4 : register(u4);
+Texture2D<float4>  tGB0         : register(t1);
+RWTexture2D<float> uMip1        : register(u0);
+RWTexture2D<float> uMip2        : register(u1);
+RWTexture2D<float> uMip3        : register(u2);
+RWTexture2D<float> uMip4        : register(u3);
+RWTexture2D<uint2> uHalfGuide   : register(u4);
 
 groupshared float gs_d[8][8];
+
+uint PackNormal(float3 n) {
+    uint3 q = uint3(saturate(n * 0.5 + 0.5) * 1023.0 + 0.5);
+    return q.x | (q.y << 10u) | (q.z << 20u);
+}
 
 float DepthMipFilter(float d0, float d1, float d2, float d3) {
     float minD = min(min(d0, d1), min(d2, d3));
@@ -214,23 +222,22 @@ float ClampDepth(float d) {
 void CS_VbaoPrefilterDepth(uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_DispatchThreadID) {
     uint2 base = dtid.xy * 2u;
     uint2 maxC = g_fullRes - 1u;
+    uint2 c00  = min(base, maxC);
 
-    float d00 = ClampDepth(tLinearDepth.Load(int3(min(base + uint2(0u, 0u), maxC), 0)));
+    float raw00 = tLinearDepth.Load(int3(c00, 0));
+    float d00 = ClampDepth(raw00);
     float d10 = ClampDepth(tLinearDepth.Load(int3(min(base + uint2(1u, 0u), maxC), 0)));
     float d01 = ClampDepth(tLinearDepth.Load(int3(min(base + uint2(0u, 1u), maxC), 0)));
     float d11 = ClampDepth(tLinearDepth.Load(int3(min(base + uint2(1u, 1u), maxC), 0)));
 
-    if (base.x < g_fullRes.x && base.y < g_fullRes.y) {
-        uMip0[base] = d00;
-        if (base.x + 1u < g_fullRes.x) uMip0[base + uint2(1u, 0u)] = d10;
-        if (base.y + 1u < g_fullRes.y) uMip0[base + uint2(0u, 1u)] = d01;
-        if (base.x + 1u < g_fullRes.x && base.y + 1u < g_fullRes.y) uMip0[base + uint2(1u, 1u)] = d11;
-    }
-
     float dm1 = DepthMipFilter(d00, d10, d01, d11);
-    uint2 dim1 = max(g_fullRes >> 1u, 1u);
+    uint2 dim1 = max((g_fullRes + 1u) >> 1u, 1u);
     if (dtid.x < dim1.x && dtid.y < dim1.y) {
         uMip1[dtid.xy] = dm1;
+        float3 gbN = tGB0.Load(int3(c00, 0)).xyz * 2.0 - 1.0;
+        float gbLenSq = dot(gbN, gbN);
+        float3 n00 = (gbLenSq > 1e-6) ? (gbN * rsqrt(gbLenSq)) : float3(0.0, 1.0, 0.0);
+        uHalfGuide[dtid.xy] = uint2(asuint(raw00), PackNormal(n00));
     }
     gs_d[gtid.y][gtid.x] = dm1;
     GroupMemoryBarrierWithGroupSync();
@@ -242,7 +249,7 @@ void CS_VbaoPrefilterDepth(uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_Dispat
             gs_d[gtid.y + 1u][gtid.x],
             gs_d[gtid.y + 1u][gtid.x + 1u]);
         uint2 c2 = dtid.xy >> 1u;
-        uint2 dim2 = max(g_fullRes >> 2u, 1u);
+        uint2 dim2 = max(dim1 >> 1u, 1u);
         if (c2.x < dim2.x && c2.y < dim2.y) uMip2[c2] = dm2;
         gs_d[gtid.y][gtid.x] = dm2;
     }
@@ -255,7 +262,7 @@ void CS_VbaoPrefilterDepth(uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_Dispat
             gs_d[gtid.y + 2u][gtid.x],
             gs_d[gtid.y + 2u][gtid.x + 2u]);
         uint2 c3 = dtid.xy >> 2u;
-        uint2 dim3 = max(g_fullRes >> 3u, 1u);
+        uint2 dim3 = max(dim1 >> 2u, 1u);
         if (c3.x < dim3.x && c3.y < dim3.y) uMip3[c3] = dm3;
         gs_d[gtid.y][gtid.x] = dm3;
     }
@@ -264,7 +271,7 @@ void CS_VbaoPrefilterDepth(uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_Dispat
     if (gtid.x == 0u && gtid.y == 0u) {
         float dm4 = DepthMipFilter(gs_d[0][0], gs_d[0][4], gs_d[4][0], gs_d[4][4]);
         uint2 c4 = dtid.xy >> 3u;
-        uint2 dim4 = max(g_fullRes >> 4u, 1u);
+        uint2 dim4 = max(dim1 >> 3u, 1u);
         if (c4.x < dim4.x && c4.y < dim4.y) uMip4[c4] = dm4;
     }
 }
@@ -294,7 +301,7 @@ cbuffer VbaoCB : register(b0) {
     uint2  g_fullResInt;
     uint2  g_aoResInt;
     float  g_maxThickness;
-    float  g_pad0;
+    uint   g_discardSky;
 };
 
 Texture2D<float>   tDepthFull : register(t0);
@@ -486,6 +493,31 @@ void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
             float horizonU = (sideIdx == 0) ? 1.0 : 0.0;
             float2 sideUvDir = uvDir * side;
 
+            // Hoist all 6 depth fetches ahead of the dependent bitmask loop so hardware batches
+            // texture loads instead of serializing them behind per-step continue guards.
+            float  sDistPx[6];
+            float2 sTapUv[6];
+            float  sDepth[6];
+            [unroll]
+            for (int s = 0; s < 6; ++s) {
+                float t0 = (float(s) + sJit) * (1.0 / 6.0);
+                float dp = max(1.25 + float(s) * 0.75, (t0 * t0) * effectiveRadiusPx);
+                sDistPx[s] = dp;
+                float2 uv = sampleUv + dp * sideUvDir;
+                sTapUv[s] = uv;
+                if (dp <= effectiveRadiusPx) {
+                    float rawMip = log2(max(dp * 0.25, 1.0)) - g_mipBias;
+                    if (rawMip < 0.5) {
+                        float dFull = tDepthFull.SampleLevel(sPoint, uv, 0);
+                        sDepth[s] = (dFull > 0.001 && dFull < 65000.0) ? dFull : 65000.0;
+                    } else {
+                        sDepth[s] = tDepthMip.SampleLevel(sPoint, uv, clamp(rawMip - 1.0, 0.0, 3.0));
+                    }
+                } else {
+                    sDepth[s] = 65000.0;
+                }
+            }
+
             // March outside-in (step 5 -> 0) so each occluder's upper body span is known by the time
             // we evaluate its lower contact edge, using only 3 scalar registers (zero extra fetches).
             float prevZ  = -1e6;
@@ -494,13 +526,11 @@ void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
 
             [unroll]
             for (int step = 5; step >= 0; --step) {
-                float t0 = (float(step) + sJit) * (1.0 / 6.0);
-                float distPx = max(1.25 + float(step) * 0.75, (t0 * t0) * effectiveRadiusPx);
+                float distPx = sDistPx[step];
                 if (distPx > effectiveRadiusPx) continue;
 
-                float2 tapUv = sampleUv + distPx * sideUvDir;
-                float mip = clamp(log2(max(distPx * 0.25, 1.0)) - g_mipBias, 0.0, 4.0);
-                float sz = tDepthMip.SampleLevel(sPoint, tapUv, mip);
+                float2 tapUv = sTapUv[step];
+                float sz = sDepth[step];
 
                 float3 S_front = float3(tapUv * ndcScale + ndcBias, -1.0) * sz;
                 float3 D_front = S_front - P_biased;
@@ -601,18 +631,12 @@ cbuffer VbaoCB : register(b0) {
     uint2  g_fullResInt;
     uint2  g_aoResInt;
     float  g_maxThickness;
-    float  g_pad0;
+    uint   g_discardSky;
 };
 
 Texture2D<float>   tAoRaw     : register(t0);
-Texture2D<float>   tDepthFull : register(t1);
-Texture2D<float4>  tGB0       : register(t2);
+Texture2D<uint2>   tHalfGuide : register(t1);
 RWTexture2D<float> uAoDen     : register(u0);
-
-uint PackNormal(float3 n) {
-    uint3 q = uint3(saturate(n * 0.5 + 0.5) * 1023.0 + 0.5);
-    return q.x | (q.y << 10u) | (q.z << 20u);
-}
 
 float3 UnpackNormal(uint p) {
     float3 q = float3(p & 1023u, (p >> 10u) & 1023u, (p >> 20u) & 1023u) * (1.0 / 1023.0);
@@ -632,7 +656,6 @@ groupshared float gs_aoH[kBufW][kTileW];
 void CS_VbaoDenoise(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_DispatchThreadID) {
     int2 tileOrigin   = int2(gid.xy) * kTileW - int2(kHalo, kHalo);
     int2 maxAoCoord   = int2(g_aoResInt) - 1;
-    int2 maxFullCoord = int2(g_fullResInt) - 1;
 
     uint flatId = gtid.y * 16u + gtid.x;
     [unroll]
@@ -640,12 +663,10 @@ void CS_VbaoDenoise(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3
         int ly = int(idx / uint(kBufW));
         int lx = int(idx - uint(ly * kBufW));
         int2 ac = clamp(tileOrigin + int2(lx, ly), int2(0, 0), maxAoCoord);
-        int2 fc = clamp(ac * 2, int2(0, 0), maxFullCoord);
         gs_ao[ly][lx] = tAoRaw.Load(int3(ac, 0));
-        gs_z[ly][lx]  = tDepthFull.Load(int3(fc, 0));
-        float3 gbN = tGB0.Load(int3(fc, 0)).xyz * 2.0 - 1.0;
-        float gbLenSq = dot(gbN, gbN);
-        gs_n[ly][lx]  = PackNormal((gbLenSq > 1e-6) ? (gbN * rsqrt(gbLenSq)) : float3(0.0, 1.0, 0.0));
+        uint2 guide   = tHalfGuide.Load(int3(ac, 0));
+        gs_z[ly][lx]  = asfloat(guide.x);
+        gs_n[ly][lx]  = guide.y;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -755,13 +776,19 @@ cbuffer VbaoCB : register(b0) {
     uint2  g_fullResInt;
     uint2  g_aoResInt;
     float  g_maxThickness;
-    float  g_pad0;
+    uint   g_discardSky;
 };
 
 Texture2D<float>  tAoDen     : register(t0);
 Texture2D<float>  tDepthFull : register(t1);
 Texture2D<float4> tGB0       : register(t2);
 Texture2D<float4> tGB1       : register(t3);
+Texture2D<uint2>  tHalfGuide : register(t4);
+
+float3 UnpackNormal(uint p) {
+    float3 q = float3(p & 1023u, (p >> 10u) & 1023u, (p >> 20u) & 1023u) * (1.0 / 1023.0);
+    return q * 2.0 - 1.0;
+}
 
 float3 MultiBounceAO(float vis, float3 albedo) {
     float3 a =  2.0404 * albedo - 0.3324;
@@ -775,7 +802,11 @@ float4 PS_VbaoUpsample(float4 pos : SV_Position) : SV_Target0 {
     float zC = tDepthFull.Load(int3(fp, 0));
     float dzdx = ddx(zC);
     float dzdy = ddy(zC);
-    if (zC <= 0.01 || zC > 10000.0) {
+    bool isSky = (zC <= 0.01 || zC > 10000.0);
+    if (isSky && g_discardSky != 0u) {
+        discard;
+    }
+    if (isSky) {
         return float4(1.0, 1.0, 1.0, 1.0);
     }
     if (abs(dzdx) > 0.04 * zC) dzdx = 0.0;
@@ -788,7 +819,6 @@ float4 PS_VbaoUpsample(float4 pos : SV_Position) : SV_Target0 {
     int2 base = fp >> 1;
     int2 odd  = fp & 1;
     int2 maxH = int2(g_aoResInt) - 1;
-    int2 maxF = int2(g_fullResInt) - 1;
 
     static const int2 kOff[4] = { int2(0, 0), int2(1, 0), int2(0, 1), int2(1, 1) };
     float wx0 = (odd.x == 0) ? 0.85 : 0.50;
@@ -802,11 +832,11 @@ float4 PS_VbaoUpsample(float4 pos : SV_Position) : SV_Target0 {
     [unroll]
     for (int i = 0; i < 4; ++i) {
         int2 hc = clamp(base + kOff[i], int2(0, 0), maxH);
-        int2 fc = clamp(hc * 2, int2(0, 0), maxF);
+        int2 fc = hc * 2;
         float sAo = tAoDen.Load(int3(hc, 0));
-        float sZ  = tDepthFull.Load(int3(fc, 0));
-        float3 sNRaw = tGB0.Load(int3(fc, 0)).xyz * 2.0 - 1.0;
-        float3 sN = (dot(sNRaw, sNRaw) > 1e-6) ? normalize(sNRaw) : nC;
+        uint2 guide = tHalfGuide.Load(int3(hc, 0));
+        float sZ = asfloat(guide.x);
+        float3 sN = UnpackNormal(guide.y);
         float zExp = zC + float(fc.x - fp.x) * dzdx + float(fc.y - fp.y) * dzdy;
         float dz = abs(sZ - zExp) * sharp;
         float wN = saturate((dot(nC, sN) - 0.35) * (1.0 / 0.45));
@@ -894,6 +924,9 @@ struct VbaoD3DResources {
     ID3D11Texture2D*          depthPyrTex  = nullptr;
     ID3D11ShaderResourceView* depthPyrSrv  = nullptr;
     ID3D11UnorderedAccessView* depthPyrUav[kDepthPyramidMips]{};
+    ID3D11Texture2D*          halfGuideTex = nullptr;
+    ID3D11ShaderResourceView* halfGuideSrv = nullptr;
+    ID3D11UnorderedAccessView* halfGuideUav = nullptr;
     ID3D11Texture2D*          aoRawTex     = nullptr;
     ID3D11ShaderResourceView* aoRawSrv     = nullptr;
     ID3D11UnorderedAccessView* aoRawUav    = nullptr;
@@ -913,6 +946,10 @@ void ReleaseResolutionTargetsLocked() noexcept {
     }
     SafeRelease(g_d3d.depthPyrSrv);
     SafeRelease(g_d3d.depthPyrTex);
+
+    SafeRelease(g_d3d.halfGuideUav);
+    SafeRelease(g_d3d.halfGuideSrv);
+    SafeRelease(g_d3d.halfGuideTex);
 
     SafeRelease(g_d3d.aoRawUav);
     SafeRelease(g_d3d.aoRawSrv);
@@ -1106,8 +1143,8 @@ bool EnsureResolutionTargetsLocked(ID3D11Device* dev, uint32_t w, uint32_t h) no
     bool ok = true;
     {
         D3D11_TEXTURE2D_DESC td{};
-        td.Width            = w;
-        td.Height           = h;
+        td.Width            = aoW;
+        td.Height           = aoH;
         td.MipLevels        = kDepthPyramidMips;
         td.ArraySize        = 1;
         td.Format           = DXGI_FORMAT_R16_FLOAT;
@@ -1123,6 +1160,21 @@ bool EnsureResolutionTargetsLocked(ID3D11Device* dev, uint32_t w, uint32_t h) no
             ud.Texture2D.MipSlice = m;
             ok = ok && SUCCEEDED(dev->CreateUnorderedAccessView(g_d3d.depthPyrTex, &ud, &g_d3d.depthPyrUav[m]));
         }
+    }
+
+    if (ok) {
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width            = aoW;
+        td.Height           = aoH;
+        td.MipLevels        = 1;
+        td.ArraySize        = 1;
+        td.Format           = DXGI_FORMAT_R32G32_UINT;
+        td.SampleDesc.Count = 1;
+        td.Usage            = D3D11_USAGE_DEFAULT;
+        td.BindFlags        = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        ok = ok && SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &g_d3d.halfGuideTex));
+        ok = ok && SUCCEEDED(dev->CreateShaderResourceView(g_d3d.halfGuideTex, nullptr, &g_d3d.halfGuideSrv));
+        ok = ok && SUCCEEDED(dev->CreateUnorderedAccessView(g_d3d.halfGuideTex, nullptr, &g_d3d.halfGuideUav));
     }
 
     auto createHalfR8 = [&](ID3D11Texture2D*& tex, ID3D11ShaderResourceView*& srv, ID3D11UnorderedAccessView*& uav) {
@@ -1189,12 +1241,12 @@ struct ScopedD3D11State {
     ID3D11UnorderedAccessView* omUavs[D3D11_PS_CS_UAV_REGISTER_COUNT]{};
     bool                       hasOmUav = false;
 
-    ID3D11ShaderResourceView*  psSrvs[4]{};
+    ID3D11ShaderResourceView*  psSrvs[kUpsampleSrvCount]{};
     ID3D11SamplerState*        psSamplers[1]{};
     SavedConstantBuffers<1>    psCbs{};
 
     ID3D11ShaderResourceView*  csSrvs[4]{};
-    ID3D11UnorderedAccessView* csUavs[kDepthPyramidMips]{};
+    ID3D11UnorderedAccessView* csUavs[kPrefilterUavCount]{};
     ID3D11SamplerState*        csSamplers[1]{};
     SavedConstantBuffers<1>    csCbs{};
 
@@ -1222,11 +1274,11 @@ struct ScopedD3D11State {
                 break;
             }
         }
-        ctx->PSGetShaderResources(0, 4, psSrvs);
+        ctx->PSGetShaderResources(0, kUpsampleSrvCount, psSrvs);
         ctx->PSGetSamplers(0, 1, psSamplers);
         psCbs.SavePS(ctx, 0u);
         ctx->CSGetShaderResources(0, 4, csSrvs);
-        ctx->CSGetUnorderedAccessViews(0, kDepthPyramidMips, csUavs);
+        ctx->CSGetUnorderedAccessViews(0, kPrefilterUavCount, csUavs);
         ctx->CSGetSamplers(0, 1, csSamplers);
         csCbs.SaveCS(ctx, 0u);
     }
@@ -1234,13 +1286,13 @@ struct ScopedD3D11State {
     ~ScopedD3D11State() noexcept {
         if (!ctx) return;
         // Clear SRVs & UAVs first so no resource-binding hazard can occur while restoring OM/CS targets.
-        ID3D11ShaderResourceView*  nullSrvs[4]{};
-        ID3D11UnorderedAccessView* nullUavs[kDepthPyramidMips]{};
-        UINT keepCsCounts[kDepthPyramidMips];
+        ID3D11ShaderResourceView*  nullSrvs[kUpsampleSrvCount]{};
+        ID3D11UnorderedAccessView* nullUavs[kPrefilterUavCount]{};
+        UINT keepCsCounts[kPrefilterUavCount];
         for (UINT& kc : keepCsCounts) kc = static_cast<UINT>(-1);
-        ctx->PSSetShaderResources(0, 4, nullSrvs);
+        ctx->PSSetShaderResources(0, kUpsampleSrvCount, nullSrvs);
         ctx->CSSetShaderResources(0, 4, nullSrvs);
-        ctx->CSSetUnorderedAccessViews(0, kDepthPyramidMips, nullUavs, keepCsCounts);
+        ctx->CSSetUnorderedAccessViews(0, kPrefilterUavCount, nullUavs, keepCsCounts);
 
         if (hasOmUav) {
             UINT firstUav = D3D11_PS_CS_UAV_REGISTER_COUNT;
@@ -1261,12 +1313,12 @@ struct ScopedD3D11State {
             ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
         }
 
-        ctx->CSSetUnorderedAccessViews(0, kDepthPyramidMips, csUavs, keepCsCounts);
+        ctx->CSSetUnorderedAccessViews(0, kPrefilterUavCount, csUavs, keepCsCounts);
         ctx->CSSetShaderResources(0, 4, csSrvs);
         ctx->CSSetSamplers(0, 1, csSamplers);
         csCbs.RestoreCS(ctx, 0u);
 
-        ctx->PSSetShaderResources(0, 4, psSrvs);
+        ctx->PSSetShaderResources(0, kUpsampleSrvCount, psSrvs);
         ctx->PSSetSamplers(0, 1, psSamplers);
         psCbs.RestorePS(ctx, 0u);
 
@@ -1470,6 +1522,8 @@ bool AcquireVbaoSnapshot(ID3D11Device* dev, uint32_t w, uint32_t h, VbaoD3DResou
         for (uint32_t m = 0; m < kDepthPyramidMips; ++m) {
             snap.depthPyrUav[m]->AddRef();
         }
+        snap.halfGuideSrv->AddRef();
+        snap.halfGuideUav->AddRef();
         snap.aoRawSrv->AddRef();
         snap.aoRawUav->AddRef();
         snap.aoDenSrv->AddRef();
@@ -1487,6 +1541,8 @@ struct VbaoSnapshotGuard {
         SafeRelease(s.aoDenSrv);
         SafeRelease(s.aoRawUav);
         SafeRelease(s.aoRawSrv);
+        SafeRelease(s.halfGuideUav);
+        SafeRelease(s.halfGuideSrv);
         for (uint32_t m = 0; m < kDepthPyramidMips; ++m) {
             SafeRelease(s.depthPyrUav[m]);
         }
@@ -1568,6 +1624,7 @@ bool BuildVbaoConstantBuffers(
     vbaoCb.fullResInt[1]       = h;
     vbaoCb.aoResInt[0]         = aoW;
     vbaoCb.aoResInt[1]         = aoH;
+    vbaoCb.discardSky          = in.multiplyBlend ? 1u : 0u;
     return true;
 }
 
@@ -1580,21 +1637,29 @@ void DispatchVbaoComputePasses(
     ID3D11ShaderResourceView* gb0Srv,
     ID3D11ShaderResourceView* gb2Srv) noexcept {
     ID3D11ShaderResourceView*  const nullSrvs[4]{};
-    ID3D11UnorderedAccessView* const nullUavs[kDepthPyramidMips]{};
+    ID3D11UnorderedAccessView* const nullUavs[kPrefilterUavCount]{};
     ID3D11Buffer*              const nullCb[1]   = {nullptr};
     ID3D11SamplerState*        const nullSamp[1] = {nullptr};
-    UINT keepCounts[kDepthPyramidMips];
+    UINT keepCounts[kPrefilterUavCount];
     for (UINT& kc : keepCounts) kc = ~0u;
 
-    // Pass 1 (CS): 1-Dispatch 5-Mip Depth Pyramid Prefilter
+    // Pass 1 (CS): 1-Dispatch 4-Mip Half-Res Depth Pyramid + Packed Half-Res Depth/Normal Guide
+    ID3D11ShaderResourceView* prefSrvs[2] = { depthSrv, gb0Srv };
+    ID3D11UnorderedAccessView* prefUavs[kPrefilterUavCount] = {
+        snap.depthPyrUav[0],
+        snap.depthPyrUav[1],
+        snap.depthPyrUav[2],
+        snap.depthPyrUav[3],
+        snap.halfGuideUav,
+    };
     d3dCtx->CSSetShader(snap.csPrefilter, nullptr, 0);
     d3dCtx->CSSetConstantBuffers(0, 1, &snap.cbPrefilter);
-    d3dCtx->CSSetShaderResources(0, 1, &depthSrv);
-    d3dCtx->CSSetUnorderedAccessViews(0, kDepthPyramidMips, snap.depthPyrUav, keepCounts);
+    d3dCtx->CSSetShaderResources(0, 2, prefSrvs);
+    d3dCtx->CSSetUnorderedAccessViews(0, kPrefilterUavCount, prefUavs, keepCounts);
     d3dCtx->Dispatch((w + 15U) / 16U, (h + 15U) / 16U, 1U);
 
     // Pass 2 (CS): Pixel-Aligned Half-Res 4x6 Cosine-Weighted VBAO
-    d3dCtx->CSSetUnorderedAccessViews(0, kDepthPyramidMips, nullUavs, keepCounts);
+    d3dCtx->CSSetUnorderedAccessViews(0, kPrefilterUavCount, nullUavs, keepCounts);
     d3dCtx->CSSetShader(snap.csMain, nullptr, 0);
     d3dCtx->CSSetConstantBuffers(0, 1, &snap.cbVbao);
     d3dCtx->CSSetSamplers(0, 1, &snap.pointClamp);
@@ -1613,8 +1678,8 @@ void DispatchVbaoComputePasses(
     d3dCtx->CSSetShader(snap.csDenoise, nullptr, 0);
     ID3D11ShaderResourceView* denSrvs[4] = {
         snap.aoRawSrv,
-        depthSrv,
-        gb0Srv,
+        snap.halfGuideSrv,
+        nullptr,
         nullptr,
     };
     d3dCtx->CSSetShaderResources(0, 4, denSrvs);
@@ -1674,9 +1739,9 @@ bool RenderVbao(const VbaoDrawInputs& in) noexcept {
 
     // Unbind OM targets and PS SRVs so linear depth (just written by linearizeDepth) has zero RTV/SRV hazards.
     ID3D11RenderTargetView*   nullRtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-    ID3D11ShaderResourceView* nullSrvs[4]{};
+    ID3D11ShaderResourceView* nullSrvs[kUpsampleSrvCount]{};
     in.d3dCtx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, nullRtvs, nullptr);
-    in.d3dCtx->PSSetShaderResources(0, 4, nullSrvs);
+    in.d3dCtx->PSSetShaderResources(0, kUpsampleSrvCount, nullSrvs);
 
     DispatchVbaoComputePasses(in.d3dCtx, snap, w, h, in.depthSrv, in.gb0Srv, in.gb2Srv);
 
@@ -1708,13 +1773,14 @@ bool RenderVbao(const VbaoDrawInputs& in) noexcept {
     in.d3dCtx->VSSetShader(snap.vs, nullptr, 0);
     in.d3dCtx->PSSetShader(snap.psUpsample, nullptr, 0);
     in.d3dCtx->PSSetConstantBuffers(0, 1, &snap.cbVbao);
-    ID3D11ShaderResourceView* upsSrvs[4] = {
+    ID3D11ShaderResourceView* upsSrvs[kUpsampleSrvCount] = {
         snap.aoDenSrv,
         in.depthSrv,
         in.gb0Srv,
         in.gb1Srv ? in.gb1Srv : snap.blackSrv,
+        snap.halfGuideSrv,
     };
-    in.d3dCtx->PSSetShaderResources(0, 4, upsSrvs);
+    in.d3dCtx->PSSetShaderResources(0, kUpsampleSrvCount, upsSrvs);
     in.d3dCtx->Draw(3, 0);
 
     const int prevLogged = g_lastLoggedState.exchange(1, std::memory_order_acq_rel);
