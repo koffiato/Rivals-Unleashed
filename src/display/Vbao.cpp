@@ -527,10 +527,9 @@ void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
             [unroll]
             for (int step = 5; step >= 0; --step) {
                 float distPx = sDistPx[step];
-                if (distPx > effectiveRadiusPx) continue;
-
                 float2 tapUv = sTapUv[step];
                 float sz = sDepth[step];
+                if (distPx > effectiveRadiusPx) continue;
 
                 float3 S_front = float3(tapUv * ndcScale + ndcBias, -1.0) * sz;
                 float3 D_front = S_front - P_biased;
@@ -800,8 +799,6 @@ float3 MultiBounceAO(float vis, float3 albedo) {
 float4 PS_VbaoUpsample(float4 pos : SV_Position) : SV_Target0 {
     int2 fp = int2(pos.xy);
     float zC = tDepthFull.Load(int3(fp, 0));
-    float dzdx = ddx(zC);
-    float dzdy = ddy(zC);
     bool isSky = (zC <= 0.01 || zC > 10000.0);
     if (isSky && g_discardSky != 0u) {
         discard;
@@ -809,8 +806,15 @@ float4 PS_VbaoUpsample(float4 pos : SV_Position) : SV_Target0 {
     if (isSky) {
         return float4(1.0, 1.0, 1.0, 1.0);
     }
-    if (abs(dzdx) > 0.04 * zC) dzdx = 0.0;
-    if (abs(dzdy) > 0.04 * zC) dzdy = 0.0;
+    int2 maxF = int2(g_fullResInt) - 1;
+    int sx = ((fp.x & 1) != 0) ? -1 : 1;
+    int sy = ((fp.y & 1) != 0) ? -1 : 1;
+    float zX = tDepthFull.Load(int3(clamp(fp + int2(sx, 0), int2(0, 0), maxF), 0));
+    float zY = tDepthFull.Load(int3(clamp(fp + int2(0, sy), int2(0, 0), maxF), 0));
+    float dzdx = (zX > 0.01 && zX <= 10000.0) ? ((zX - zC) * float(sx)) : 0.0;
+    float dzdy = (zY > 0.01 && zY <= 10000.0) ? ((zY - zC) * float(sy)) : 0.0;
+    if (!isfinite(dzdx) || abs(dzdx) > 0.04 * zC) dzdx = 0.0;
+    if (!isfinite(dzdy) || abs(dzdy) > 0.04 * zC) dzdy = 0.0;
 
     float3 nCRaw = tGB0.Load(int3(fp, 0)).xyz * 2.0 - 1.0;
     float3 nC = (dot(nCRaw, nCRaw) > 1e-6) ? normalize(nCRaw) : float3(0.0, 1.0, 0.0);
