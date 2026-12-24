@@ -139,6 +139,33 @@ constexpr size_t kOffViewSsaoTex1                      = 0x1E8ULL;
 
 using FnFbRelease = void(__fastcall*)(void* obj);
 
+// Verified NFS14.exe v1.4.0.0 x64 Screen-Space Subsurface Scattering (SSSS) drop:
+//   WorldRenderSettings.SubSurfaceScatteringEnable (+0x2AE) defaults to false in
+//   WorldRenderSettings::ctor (0x1413272E0) and is only enabled by Graphics.lua wiring
+//   LightScatteringEnabled to it on High/Ultra (it drives no volumetric light scattering).
+//   All four patches apply atomically in one transaction:
+//     1) 0x1406CA464 (prepareView): keep HDR ABGR16F count at 1 or 2 instead of bumping to 3,
+//        dropping view+0x118 (15.82 MiB @ 1080p / 63.28 MiB @ 4K per view).
+//     2) 0x1406CB67E (prepareView): skip per-HDR-target SSSS RTV wrappers (view+0x18/+0x20/+0x28).
+//     3) 0x1406CB942 (prepareView): skip 2-MRT SSSS RTV wrappers (view+0x68/+0x70).
+//     4) 0x1406D0705 (setupView): force view+0x327AA = 0 so LightTileCs stays 1-UAV,
+//        DeferredOutdoorLightTile stays 1-MRT, and drawSubSurfaceScattering is never entered.
+constexpr uintptr_t kAddrPrepareViewSsssHdrCount       = 0x1406CA464ULL;
+constexpr uintptr_t kAddrPrepareViewSsssHdrRtvBranch   = 0x1406CB67EULL;
+constexpr uintptr_t kAddrPrepareViewSsssMrtRtvStart    = 0x1406CB942ULL;
+constexpr uintptr_t kAddrSetupViewChunkBegin           = 0x1406D0529ULL;
+constexpr uintptr_t kAddrSetupViewChunkEnd             = 0x1406D0ECDULL;
+constexpr uintptr_t kAddrSetupViewSsssBranch           = 0x1406D0705ULL;
+
+constexpr uint8_t kExpectedSsssHdrCount[4]             = { 0x44, 0x0F, 0x45, 0xFF };                   // cmovne r15d, edi
+constexpr uint8_t kPatchedSsssHdrCount[4]              = { 0x90, 0x90, 0x90, 0x90 };                   // nop x4
+constexpr uint8_t kExpectedSsssHdrRtvBranch[6]         = { 0x0F, 0x84, 0xCB, 0x00, 0x00, 0x00 };       // je  0x1406cb74f
+constexpr uint8_t kPatchedSsssHdrRtvBranch[6]          = { 0xE9, 0xCC, 0x00, 0x00, 0x00, 0x90 };       // jmp 0x1406cb74f; nop
+constexpr uint8_t kExpectedSsssMrtRtvStart[5]          = { 0x4C, 0x89, 0x6C, 0x24, 0x34 };             // mov [rsp+0x34], r13
+constexpr uint8_t kPatchedSsssMrtRtvSkip[5]            = { 0xE9, 0xFB, 0x00, 0x00, 0x00 };             // jmp 0x1406cba42
+constexpr uint8_t kExpectedSetupViewSsssBranch[2]      = { 0x74, 0x0D };                               // je  0x1406d0714
+constexpr uint8_t kPatchedSetupViewSsssBranch[2]       = { 0xEB, 0x0D };                               // jmp 0x1406d0714
+
 ru::seh::FaultSite g_patchMemFault{"EnginePatches::MemoryAccess"};
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
@@ -153,6 +180,7 @@ std::atomic<bool>                g_sessionStatsPassPatchApplied{false};
 std::atomic<bool>                g_readOnlyDepthPatchApplied{false};
 std::atomic<bool>                g_ssaoPingPongDropApplied{false};
 std::atomic<bool>                g_ssaoPingPongSkipLogged{false};
+std::atomic<bool>                g_ssssDropApplied{false};
 std::atomic<uint32_t>            g_activePatchCalls{0};
 
 void OnGameTimeMode4ClampMid(SafetyHookContext& ctx) {
@@ -428,8 +456,64 @@ void InstallEnginePatches() {
         }
     }
 
+    bool okSsssDrop = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrPrepareViewSsssHdrCount,
+            kAddrWorldRendererPrepareView,
+            kAddrWorldRendererPrepareViewEnd,
+            "WorldRenderer::prepareView (SSSS HDR target count)",
+            true) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrPrepareViewSsssHdrRtvBranch,
+            kAddrWorldRendererPrepareView,
+            kAddrWorldRendererPrepareViewEnd,
+            "WorldRenderer::prepareView (SSSS HDR RTV skip)",
+            true) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrPrepareViewSsssMrtRtvStart,
+            kAddrWorldRendererPrepareView,
+            kAddrWorldRendererPrepareViewEnd,
+            "WorldRenderer::prepareView (SSSS 2-MRT RTV skip)",
+            true) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrSetupViewSsssBranch,
+            kAddrSetupViewChunkBegin,
+            kAddrSetupViewChunkEnd,
+            "WorldRenderer::setupView (SSSS split-light gate)",
+            true)) {
+        ru::hooks::HookTransaction tx;
+        if (tx.AddBytePatchVerified(
+                kAddrPrepareViewSsssHdrCount,
+                kExpectedSsssHdrCount,
+                kPatchedSsssHdrCount,
+                sizeof(kPatchedSsssHdrCount),
+                "WorldRenderer::prepareView SSSS 3rd HDR RT skip") &&
+            tx.AddBytePatchVerified(
+                kAddrPrepareViewSsssHdrRtvBranch,
+                kExpectedSsssHdrRtvBranch,
+                kPatchedSsssHdrRtvBranch,
+                sizeof(kPatchedSsssHdrRtvBranch),
+                "WorldRenderer::prepareView SSSS HDR RTV skip") &&
+            tx.AddBytePatchVerified(
+                kAddrPrepareViewSsssMrtRtvStart,
+                kExpectedSsssMrtRtvStart,
+                kPatchedSsssMrtRtvSkip,
+                sizeof(kPatchedSsssMrtRtvSkip),
+                "WorldRenderer::prepareView SSSS 2-MRT RTV skip") &&
+            tx.AddBytePatchVerified(
+                kAddrSetupViewSsssBranch,
+                kExpectedSetupViewSsssBranch,
+                kPatchedSetupViewSsssBranch,
+                sizeof(kPatchedSetupViewSsssBranch),
+                "WorldRenderer::setupView SSSS split-light disable")) {
+            tx.Commit();
+            g_ssssDropApplied.store(true, std::memory_order_release);
+            okSsssDrop = true;
+        }
+    }
+
     log::Info(
-        "EnginePatches: armed core patches (Mode4ClampBypass=%d @ 0x%llX, BgThrottle=%d @ 0x%llX, NetMultiPeerPace=%d @ 0x%llX, SessionStats30Hz=%d @ 0x%llX, ReadOnlyDepth=%d @ 0x%llX, SsaoPingPongDrop=%d @ 0x%llX).",
+        "EnginePatches: armed core patches (Mode4ClampBypass=%d @ 0x%llX, BgThrottle=%d @ 0x%llX, NetMultiPeerPace=%d @ 0x%llX, SessionStats30Hz=%d @ 0x%llX, ReadOnlyDepth=%d @ 0x%llX, SsaoPingPongDrop=%d @ 0x%llX, SsssDrop=%d @ 0x%llX).",
         okMode4Clamp ? 1 : 0,
         static_cast<unsigned long long>(kAddrGameTimeMode4NonSimCalc),
         okBgThrottle ? 1 : 0,
@@ -441,7 +525,9 @@ void InstallEnginePatches() {
         okReadOnlyDepth ? 1 : 0,
         static_cast<unsigned long long>(kAddrWorldRendererCtorRoDepth),
         okSsaoPingPongDrop ? 1 : 0,
-        static_cast<unsigned long long>(kAddrPrepareViewSsaoStart));
+        static_cast<unsigned long long>(kAddrPrepareViewSsaoStart),
+        okSsssDrop ? 1 : 0,
+        static_cast<unsigned long long>(kAddrPrepareViewSsssHdrCount));
 }
 
 } // namespace ru::frostbite
