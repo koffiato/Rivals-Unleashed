@@ -130,12 +130,46 @@ constexpr uint8_t kBytesPrepareViewSsaoResume[20]      = {
 };
 constexpr size_t kOffWorldRendererPostProcess          = 0xA8ULL;
 constexpr size_t kOffPostProcessLiveGpps               = 0x08ULL;
+constexpr size_t kOffPostProcessPendingGpps            = 0x10ULL;
 constexpr size_t kOffGppsDynamicAoMethod               = 0x16CULL;
 constexpr size_t kOffGppsDynamicAoEnable               = 0x201ULL;
+constexpr size_t kOffGppsHbaoHalfResEnable             = 0x208ULL;
+constexpr size_t kOffGppsHbaoHalfResDepthEnable        = 0x209ULL;
 constexpr size_t kOffViewSsaoRts0                      = 0x1D0ULL;
 constexpr size_t kOffViewSsaoRts1                      = 0x1D8ULL;
 constexpr size_t kOffViewSsaoTex0                      = 0x1E0ULL;
 constexpr size_t kOffViewSsaoTex1                      = 0x1E8ULL;
+constexpr size_t kOffViewHbaoHalfLinZTex               = 0x538ULL;
+constexpr size_t kOffViewHbaoHalfLinZRts               = 0x540ULL;
+
+// Verified NFS14.exe v1.4.0.0 x64 WorldRenderer::prepareView (.pdata 0x1406CA210..0x1406CD418)
+// HBAO half-res linear depth allocation (0x1406CB35C..0x1406CB451) and
+// PostProcessSystem::checkSettingsChanged (.pdata 0x1405DB6D0..0x1405DB827):
+//   WorldRenderer::drawView (0x1406E049F..0x1406E0518) already skips downsampleLinearDepth when
+//   HbaoHalfResEnable (+0x208) == 0 or HbaoHalfResDepthEnable (+0x209) == 0 and falls back to
+//   full-res linear depth (view+0x518), yet prepareView unconditionally allocates view+0x538 and
+//   view+0x540 (1.98 MiB @ 1080p / 7.91 MiB @ 4K per view at R32F).
+//   Because checkSettingsChanged does not watch +0x208/+0x209, hook it alongside the skip so
+//   toggling between half-res HBAO and HBAO Full / VBAO allocates or releases both slots live.
+constexpr uintptr_t kAddrPrepareViewHbaoHalfLinZStart  = 0x1406CB35CULL;
+constexpr uintptr_t kAddrPrepareViewHbaoHalfLinZResume = 0x1406CB452ULL;
+constexpr uint8_t kBytesPrepareViewHbaoHalfLinZStart[11] = {
+    0x8B, 0x83, 0xB0, 0x29, 0x03, 0x00, // mov eax, dword ptr [rbx + 0x329b0]
+    0xD1, 0xE8,                         // shr eax, 1
+    0x89, 0x45, 0x40,                   // mov dword ptr [rbp + 0x40], eax
+};
+constexpr uint8_t kBytesPrepareViewHbaoHalfLinZResume[19] = {
+    0x45, 0x85, 0xFF,                         // test r15d, r15d
+    0x0F, 0x84, 0x82, 0x03, 0x00, 0x00,       // je   0x1406cb7dd
+    0x48, 0x8D, 0x7B, 0x18,                   // lea  rdi, [rbx + 0x18]
+    0x41, 0xBC, 0x0F, 0x00, 0x00, 0x00,       // mov  r12d, 0x0f
+};
+constexpr uintptr_t kAddrCheckPpSettingsChanged        = 0x1405DB6D0ULL;
+constexpr uintptr_t kAddrCheckPpSettingsChangedEnd     = 0x1405DB827ULL;
+constexpr uint8_t kSigCheckPpSettingsChanged[16]       = {
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+    0xEC, 0x20, 0x48, 0x8B, 0x51, 0x10, 0x48, 0x8B,
+};
 
 using FnFbRelease = void(__fastcall*)(void* obj);
 
@@ -175,11 +209,15 @@ ru::NoDestruct<SafetyHookMid>    g_gameTimeMode4ClampHook{};
 ru::NoDestruct<SafetyHookInline> g_gameTimeWindowVisibleHook{};
 ru::NoDestruct<SafetyHookMid>    g_prepareViewDecalVolRoDepthHook{};
 ru::NoDestruct<SafetyHookMid>    g_prepareViewSsaoPingPongHook{};
+ru::NoDestruct<SafetyHookMid>    g_prepareViewHbaoHalfLinZHook{};
+ru::NoDestruct<SafetyHookInline> g_checkPpSettingsChangedHook{};
 std::atomic<bool>                g_enginePeerSendPatchApplied{false};
 std::atomic<bool>                g_sessionStatsPassPatchApplied{false};
 std::atomic<bool>                g_readOnlyDepthPatchApplied{false};
 std::atomic<bool>                g_ssaoPingPongDropApplied{false};
 std::atomic<bool>                g_ssaoPingPongSkipLogged{false};
+std::atomic<bool>                g_hbaoHalfLinZDropApplied{false};
+std::atomic<bool>                g_hbaoHalfLinZSkipLogged{false};
 std::atomic<bool>                g_ssssDropApplied{false};
 std::atomic<uint32_t>            g_activePatchCalls{0};
 
@@ -281,6 +319,78 @@ void OnPrepareViewSsaoPingPongMid(SafetyHookContext& ctx) {
     }
 
     ctx.rip = kAddrPrepareViewSsaoResume;
+}
+
+bool ShouldKeepHbaoHalfLinZTargetsSeh(uintptr_t worldRendererAddr) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(worldRendererAddr)) {
+        return true;
+    }
+    __try {
+        const uintptr_t ppsAddr = *reinterpret_cast<const uintptr_t*>(worldRendererAddr + kOffWorldRendererPostProcess);
+        if (!ru::seh::IsPlausibleUserPtr(ppsAddr)) {
+            return true;
+        }
+        const uintptr_t gppsAddr = *reinterpret_cast<const uintptr_t*>(ppsAddr + kOffPostProcessLiveGpps);
+        if (!ru::seh::IsPlausibleUserPtr(gppsAddr)) {
+            return true;
+        }
+        const uint8_t aoEnable = *reinterpret_cast<const uint8_t*>(gppsAddr + kOffGppsDynamicAoEnable);
+        const int32_t aoMethod = *reinterpret_cast<const int32_t*>(gppsAddr + kOffGppsDynamicAoMethod);
+        const uint8_t halfRes = *reinterpret_cast<const uint8_t*>(gppsAddr + kOffGppsHbaoHalfResEnable);
+        const uint8_t halfResDepth = *reinterpret_cast<const uint8_t*>(gppsAddr + kOffGppsHbaoHalfResDepthEnable);
+        return (aoEnable != 0u && aoMethod == 1 && halfRes != 0u && halfResDepth != 0u);
+    } __except (ru::seh::RecordFaultFilter(g_patchMemFault, GetExceptionCode())) {
+        return true;
+    }
+}
+
+void OnPrepareViewHbaoHalfLinZMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePatchCalls);
+    if (ShouldKeepHbaoHalfLinZTargetsSeh(static_cast<uintptr_t>(ctx.rsi))) {
+        return;
+    }
+
+    const auto viewAddr = static_cast<uintptr_t>(ctx.rbx);
+    // Release RTV wrapper before the underlying linear-depth texture.
+    const bool r = ReleaseViewTargetSlotSeh(viewAddr, kOffViewHbaoHalfLinZRts);
+    const bool t = ReleaseViewTargetSlotSeh(viewAddr, kOffViewHbaoHalfLinZTex);
+    const bool releasedAny = (r || t);
+
+    if (!g_hbaoHalfLinZSkipLogged.exchange(true, std::memory_order_acq_rel)) {
+        log::Info("EnginePatches: skipping unused HBAO half-res linear depth allocation (view+0x538/+0x540).");
+    } else if (releasedAny) {
+        log::Debug("EnginePatches: released HBAO half-res linear depth targets after AO mode change.");
+    }
+
+    ctx.rip = kAddrPrepareViewHbaoHalfLinZResume;
+}
+
+bool DidHbaoHalfResDepthFlagsChangeSeh(uintptr_t ppsAddr) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(ppsAddr)) {
+        return false;
+    }
+    __try {
+        const uintptr_t prevGpps = *reinterpret_cast<const uintptr_t*>(ppsAddr + kOffPostProcessLiveGpps);
+        const uintptr_t nextGpps = *reinterpret_cast<const uintptr_t*>(ppsAddr + kOffPostProcessPendingGpps);
+        if (!ru::seh::IsPlausibleUserPtr(prevGpps) || !ru::seh::IsPlausibleUserPtr(nextGpps)) {
+            return false;
+        }
+        return (*reinterpret_cast<const uint8_t*>(prevGpps + kOffGppsHbaoHalfResEnable) !=
+                *reinterpret_cast<const uint8_t*>(nextGpps + kOffGppsHbaoHalfResEnable)) ||
+               (*reinterpret_cast<const uint8_t*>(prevGpps + kOffGppsHbaoHalfResDepthEnable) !=
+                *reinterpret_cast<const uint8_t*>(nextGpps + kOffGppsHbaoHalfResDepthEnable));
+    } __except (ru::seh::RecordFaultFilter(g_patchMemFault, GetExceptionCode())) {
+        return false;
+    }
+}
+
+bool __fastcall Hooked_CheckPostProcessSettingsChanged(void* pps) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePatchCalls);
+    const bool halfResChanged = DidHbaoHalfResDepthFlagsChangeSeh(reinterpret_cast<uintptr_t>(pps));
+    const bool changed = (*g_checkPpSettingsChangedHook)
+                             ? g_checkPpSettingsChangedHook->call<bool>(pps)
+                             : false;
+    return changed || halfResChanged;
 }
 
 bool __fastcall Hooked_GameTimeIsWindowVisible() {
@@ -456,6 +566,48 @@ void InstallEnginePatches() {
         }
     }
 
+    bool okHbaoHalfLinZDrop = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrPrepareViewHbaoHalfLinZStart,
+            kAddrWorldRendererPrepareView,
+            kAddrWorldRendererPrepareViewEnd,
+            "WorldRenderer::prepareView (HBAO half-res linZ skip)",
+            true) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrPrepareViewHbaoHalfLinZResume,
+            kAddrWorldRendererPrepareView,
+            kAddrWorldRendererPrepareViewEnd,
+            "WorldRenderer::prepareView (HBAO half-res linZ resume)",
+            true) &&
+        ru::hooks::VerifyPrologueBytes(
+            kAddrPrepareViewHbaoHalfLinZResume,
+            kBytesPrepareViewHbaoHalfLinZResume,
+            sizeof(kBytesPrepareViewHbaoHalfLinZResume),
+            "WorldRenderer::prepareView (HBAO half-res linZ resume)")) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activePatchCalls, 200u);
+        if (tx.AddMidVerified(
+                g_prepareViewHbaoHalfLinZHook,
+                kAddrPrepareViewHbaoHalfLinZStart,
+                kBytesPrepareViewHbaoHalfLinZStart,
+                sizeof(kBytesPrepareViewHbaoHalfLinZStart),
+                &OnPrepareViewHbaoHalfLinZMid,
+                "WorldRenderer::prepareView HBAO half-res linZ skip") &&
+            tx.AddInlineVerified(
+                g_checkPpSettingsChangedHook,
+                kAddrCheckPpSettingsChanged,
+                kAddrCheckPpSettingsChangedEnd,
+                kSigCheckPpSettingsChanged,
+                sizeof(kSigCheckPpSettingsChanged),
+                reinterpret_cast<void*>(&Hooked_CheckPostProcessSettingsChanged),
+                "PostProcessSystem::checkSettingsChanged",
+                true)) {
+            tx.Commit();
+            g_hbaoHalfLinZDropApplied.store(true, std::memory_order_release);
+            okHbaoHalfLinZDrop = true;
+        }
+    }
+
     bool okSsssDrop = false;
     if (ru::hooks::VerifyFunctionPdataContaining(
             kAddrPrepareViewSsssHdrCount,
@@ -513,7 +665,7 @@ void InstallEnginePatches() {
     }
 
     log::Info(
-        "EnginePatches: armed core patches (Mode4ClampBypass=%d @ 0x%llX, BgThrottle=%d @ 0x%llX, NetMultiPeerPace=%d @ 0x%llX, SessionStats30Hz=%d @ 0x%llX, ReadOnlyDepth=%d @ 0x%llX, SsaoPingPongDrop=%d @ 0x%llX, SsssDrop=%d @ 0x%llX).",
+        "EnginePatches: armed core patches (Mode4ClampBypass=%d @ 0x%llX, BgThrottle=%d @ 0x%llX, NetMultiPeerPace=%d @ 0x%llX, SessionStats30Hz=%d @ 0x%llX, ReadOnlyDepth=%d @ 0x%llX, SsaoPingPongDrop=%d @ 0x%llX, HbaoHalfLinZDrop=%d @ 0x%llX, SsssDrop=%d @ 0x%llX).",
         okMode4Clamp ? 1 : 0,
         static_cast<unsigned long long>(kAddrGameTimeMode4NonSimCalc),
         okBgThrottle ? 1 : 0,
@@ -526,6 +678,8 @@ void InstallEnginePatches() {
         static_cast<unsigned long long>(kAddrWorldRendererCtorRoDepth),
         okSsaoPingPongDrop ? 1 : 0,
         static_cast<unsigned long long>(kAddrPrepareViewSsaoStart),
+        okHbaoHalfLinZDrop ? 1 : 0,
+        static_cast<unsigned long long>(kAddrPrepareViewHbaoHalfLinZStart),
         okSsssDrop ? 1 : 0,
         static_cast<unsigned long long>(kAddrPrepareViewSsssHdrCount));
 }
