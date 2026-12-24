@@ -109,6 +109,36 @@ constexpr uint8_t kBytesPrepareViewDecalVolRoDepth[16] = {
 constexpr size_t kOffWorldRendererSettings             = 0xC8ULL;
 constexpr size_t kOffWrsReadOnlyDepthEnable            = 0x115ULL;
 
+// Verified NFS14.exe v1.4.0.0 x64 WorldRenderer::prepareView (.pdata 0x1406CA210..0x1406CD418)
+// legacy SSAO half-res ping-pong allocation (0x1406CC055..0x1406CC336):
+//   Unconditionally allocates two (W/2 x H/2) ARGB8888 textures (view+0x1E0, view+0x1E8) and
+//   two matching Dx11RenderTarget views (view+0x1D0, view+0x1D8) on every prepareView even when
+//   DynamicAOMethod != SSAO or DynamicAOEnable == 0 (3.96 MiB @ 1080p / 15.82 MiB @ 4K per view).
+//   WorldRenderer::drawView only consumes these four slots when DynamicAOEnable != 0 and
+//   DynamicAOMethod == 0 (SSAO, reachable via the Medium preset or menu selection), and
+//   PostProcessSystem::checkSettingsChanged (0x1405DB6D0) already triggers prepareView whenever
+//   GlobalPostProcessSettings.DynamicAOEnable (+0x201) or DynamicAOMethod (+0x16C) changes.
+constexpr uintptr_t kAddrPrepareViewSsaoStart          = 0x1406CC055ULL;
+constexpr uintptr_t kAddrPrepareViewSsaoResume         = 0x1406CC337ULL;
+constexpr uint8_t kBytesPrepareViewSsaoStart[11]       = {
+    0x48, 0xC7, 0x85, 0x04, 0x03, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, // mov qword ptr [rbp + 0x304], 1
+};
+constexpr uint8_t kBytesPrepareViewSsaoResume[20]      = {
+    0x48, 0x8B, 0x86, 0xC8, 0x00, 0x00, 0x00, // mov rax, qword ptr [rsi + 0xc8]
+    0x41, 0xBD, 0x17, 0x00, 0x00, 0x00,       // mov r13d, 0x17
+    0x44, 0x38, 0xB0, 0x06, 0x01, 0x00, 0x00, // cmp byte ptr [rax + 0x106], r14b
+};
+constexpr size_t kOffWorldRendererPostProcess          = 0xA8ULL;
+constexpr size_t kOffPostProcessLiveGpps               = 0x08ULL;
+constexpr size_t kOffGppsDynamicAoMethod               = 0x16CULL;
+constexpr size_t kOffGppsDynamicAoEnable               = 0x201ULL;
+constexpr size_t kOffViewSsaoRts0                      = 0x1D0ULL;
+constexpr size_t kOffViewSsaoRts1                      = 0x1D8ULL;
+constexpr size_t kOffViewSsaoTex0                      = 0x1E0ULL;
+constexpr size_t kOffViewSsaoTex1                      = 0x1E8ULL;
+
+using FnFbRelease = void(__fastcall*)(void* obj);
+
 ru::seh::FaultSite g_patchMemFault{"EnginePatches::MemoryAccess"};
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
@@ -117,9 +147,12 @@ static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid>    g_gameTimeMode4ClampHook{};
 ru::NoDestruct<SafetyHookInline> g_gameTimeWindowVisibleHook{};
 ru::NoDestruct<SafetyHookMid>    g_prepareViewDecalVolRoDepthHook{};
+ru::NoDestruct<SafetyHookMid>    g_prepareViewSsaoPingPongHook{};
 std::atomic<bool>                g_enginePeerSendPatchApplied{false};
 std::atomic<bool>                g_sessionStatsPassPatchApplied{false};
 std::atomic<bool>                g_readOnlyDepthPatchApplied{false};
+std::atomic<bool>                g_ssaoPingPongDropApplied{false};
+std::atomic<bool>                g_ssaoPingPongSkipLogged{false};
 std::atomic<uint32_t>            g_activePatchCalls{0};
 
 void OnGameTimeMode4ClampMid(SafetyHookContext& ctx) {
@@ -147,6 +180,79 @@ void OnPrepareViewDecalVolRoDepthMid(SafetyHookContext& ctx) {
     if (ReadWorldRendererRoDepthFlagSeh(static_cast<uintptr_t>(ctx.rsi)) != 0u) {
         ctx.rax = (ctx.rax & ~0xFFULL) | 1ULL;
     }
+}
+
+bool ShouldKeepLegacySsaoTargetsSeh(uintptr_t worldRendererAddr) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(worldRendererAddr)) {
+        return true;
+    }
+    __try {
+        const uintptr_t ppsAddr = *reinterpret_cast<const uintptr_t*>(worldRendererAddr + kOffWorldRendererPostProcess);
+        if (!ru::seh::IsPlausibleUserPtr(ppsAddr)) {
+            return true;
+        }
+        const uintptr_t gppsAddr = *reinterpret_cast<const uintptr_t*>(ppsAddr + kOffPostProcessLiveGpps);
+        if (!ru::seh::IsPlausibleUserPtr(gppsAddr)) {
+            return true;
+        }
+        const uint8_t aoEnable = *reinterpret_cast<const uint8_t*>(gppsAddr + kOffGppsDynamicAoEnable);
+        const int32_t aoMethod = *reinterpret_cast<const int32_t*>(gppsAddr + kOffGppsDynamicAoMethod);
+        return (aoEnable != 0u && aoMethod == 0);
+    } __except (ru::seh::RecordFaultFilter(g_patchMemFault, GetExceptionCode())) {
+        return true;
+    }
+}
+
+bool ReleaseViewTargetSlotSeh(uintptr_t viewAddr, size_t offset) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(viewAddr)) {
+        return false;
+    }
+    __try {
+        auto* slot = reinterpret_cast<uintptr_t*>(viewAddr + offset);
+        const uintptr_t objAddr = *slot;
+        if (objAddr == 0u) {
+            return false;
+        }
+        *slot = 0u;
+        if (!ru::seh::IsPlausibleUserPtr(objAddr)) {
+            return false;
+        }
+        const uintptr_t vtbl = *reinterpret_cast<const uintptr_t*>(objAddr);
+        if (!ru::seh::IsPlausibleUserPtr(vtbl)) {
+            return false;
+        }
+        const uintptr_t releaseFn = *reinterpret_cast<const uintptr_t*>(vtbl + 0x10ULL);
+        if (!ru::seh::IsPlausibleUserPtr(releaseFn)) {
+            return false;
+        }
+        reinterpret_cast<FnFbRelease>(releaseFn)(reinterpret_cast<void*>(objAddr));
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_patchMemFault, GetExceptionCode())) {
+        return false;
+    }
+}
+
+void OnPrepareViewSsaoPingPongMid(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePatchCalls);
+    if (ShouldKeepLegacySsaoTargetsSeh(static_cast<uintptr_t>(ctx.rsi))) {
+        return;
+    }
+
+    const auto viewAddr = static_cast<uintptr_t>(ctx.rbx);
+    // Release RTV wrappers before the textures they reference.
+    const bool r0 = ReleaseViewTargetSlotSeh(viewAddr, kOffViewSsaoRts0);
+    const bool r1 = ReleaseViewTargetSlotSeh(viewAddr, kOffViewSsaoRts1);
+    const bool t0 = ReleaseViewTargetSlotSeh(viewAddr, kOffViewSsaoTex0);
+    const bool t1 = ReleaseViewTargetSlotSeh(viewAddr, kOffViewSsaoTex1);
+    const bool releasedAny = (r0 || r1 || t0 || t1);
+
+    if (!g_ssaoPingPongSkipLogged.exchange(true, std::memory_order_acq_rel)) {
+        log::Info("EnginePatches: skipping unused legacy SSAO half-res ping-pong allocation (view+0x1D0..+0x1E8).");
+    } else if (releasedAny) {
+        log::Debug("EnginePatches: released legacy SSAO half-res ping-pong targets after AO mode change.");
+    }
+
+    ctx.rip = kAddrPrepareViewSsaoResume;
 }
 
 bool __fastcall Hooked_GameTimeIsWindowVisible() {
@@ -289,8 +395,41 @@ void InstallEnginePatches() {
         }
     }
 
+    bool okSsaoPingPongDrop = false;
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrPrepareViewSsaoStart,
+            kAddrWorldRendererPrepareView,
+            kAddrWorldRendererPrepareViewEnd,
+            "WorldRenderer::prepareView (legacy SSAO ping-pong skip)",
+            true) &&
+        ru::hooks::VerifyFunctionPdataContaining(
+            kAddrPrepareViewSsaoResume,
+            kAddrWorldRendererPrepareView,
+            kAddrWorldRendererPrepareViewEnd,
+            "WorldRenderer::prepareView (legacy SSAO ping-pong resume)",
+            true) &&
+        ru::hooks::VerifyPrologueBytes(
+            kAddrPrepareViewSsaoResume,
+            kBytesPrepareViewSsaoResume,
+            sizeof(kBytesPrepareViewSsaoResume),
+            "WorldRenderer::prepareView (legacy SSAO ping-pong resume)")) {
+        ru::hooks::HookTransaction tx;
+        tx.SetDrainCounter(&g_activePatchCalls, 200u);
+        if (tx.AddMidVerified(
+                g_prepareViewSsaoPingPongHook,
+                kAddrPrepareViewSsaoStart,
+                kBytesPrepareViewSsaoStart,
+                sizeof(kBytesPrepareViewSsaoStart),
+                &OnPrepareViewSsaoPingPongMid,
+                "WorldRenderer::prepareView legacy SSAO ping-pong skip")) {
+            tx.Commit();
+            g_ssaoPingPongDropApplied.store(true, std::memory_order_release);
+            okSsaoPingPongDrop = true;
+        }
+    }
+
     log::Info(
-        "EnginePatches: armed core patches (Mode4ClampBypass=%d @ 0x%llX, BgThrottle=%d @ 0x%llX, NetMultiPeerPace=%d @ 0x%llX, SessionStats30Hz=%d @ 0x%llX, ReadOnlyDepth=%d @ 0x%llX).",
+        "EnginePatches: armed core patches (Mode4ClampBypass=%d @ 0x%llX, BgThrottle=%d @ 0x%llX, NetMultiPeerPace=%d @ 0x%llX, SessionStats30Hz=%d @ 0x%llX, ReadOnlyDepth=%d @ 0x%llX, SsaoPingPongDrop=%d @ 0x%llX).",
         okMode4Clamp ? 1 : 0,
         static_cast<unsigned long long>(kAddrGameTimeMode4NonSimCalc),
         okBgThrottle ? 1 : 0,
@@ -300,7 +439,9 @@ void InstallEnginePatches() {
         okSessionStatsPass ? 1 : 0,
         static_cast<unsigned long long>(kAddrSessionStatsPassLea),
         okReadOnlyDepth ? 1 : 0,
-        static_cast<unsigned long long>(kAddrWorldRendererCtorRoDepth));
+        static_cast<unsigned long long>(kAddrWorldRendererCtorRoDepth),
+        okSsaoPingPongDrop ? 1 : 0,
+        static_cast<unsigned long long>(kAddrPrepareViewSsaoStart));
 }
 
 } // namespace ru::frostbite
