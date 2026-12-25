@@ -51,7 +51,12 @@ void SetHavokCounts(uint32_t wakeupQueue, uint32_t primaryIslands, uint32_t effe
 void AddAllocStat(uint64_t bytes) noexcept;
 void AddLockWaitTicks(int64_t ticks) noexcept;
 void SetMemoryStats(double vramUsedMb, double vramBudgetMb, double workingSetMb) noexcept;
-void SetLastGpuFrame(double gpuMs, bool valid) noexcept;
+void SetLastGpuFrame(
+    double gpuMs,
+    bool   valid,
+    double mvCamMs   = 0.0,
+    double mvDynMs   = 0.0,
+    double mvReactMs = 0.0) noexcept;
 
 // Called once per Present on the render thread.
 void BeginPresentFrame(void* swapChain) noexcept;

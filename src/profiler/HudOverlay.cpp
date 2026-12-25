@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "profiler/HudOverlay.h"
+#include "profiler/GpuProfiler.h"
 #include "profiler/ProfilerCore.h"
 
 #include "core/Memory.h"
@@ -187,20 +188,42 @@ void ReleaseHudResourcesLocked() noexcept {
 }
 
 // 500 ms sample-and-hold latch for numeric text (graph stays live every frame).
-HudSnapshot g_latchedSnap{};
-bool        g_latchInit    = false;
-int64_t     g_lastLatchQpc = 0;
+HudSnapshot  g_latchedSnap{};
+MvGpuTimings g_latchedMv{};
+bool         g_latchInit    = false;
+int64_t      g_lastLatchQpc = 0;
 
-void UpdateLatchedSnapshot(const HudSnapshot& live) noexcept {
+SRWLOCK g_extraUiLock = SRWLOCK_INIT;
+char    g_bufferBanner[160]{};
+char    g_customToastText[160]{};
+int64_t g_customToastExpireQpc = 0;
+
+void GetExtraUiSnapshot(char (&outBanner)[160], char (&outToast)[160], bool& outHasToast) noexcept {
+    outBanner[0] = '\0';
+    outToast[0]  = '\0';
+    outHasToast  = false;
+    const int64_t now = QueryQpcNow();
+    AcquireSRWLockShared(&g_extraUiLock);
+    std::snprintf(outBanner, sizeof(outBanner), "%s", g_bufferBanner);
+    if (g_customToastExpireQpc > 0 && now < g_customToastExpireQpc && g_customToastText[0] != '\0') {
+        std::snprintf(outToast, sizeof(outToast), "%s", g_customToastText);
+        outHasToast = true;
+    }
+    ReleaseSRWLockShared(&g_extraUiLock);
+}
+
+void UpdateLatchedSnapshot(const HudSnapshot& live, const MvGpuTimings& liveMv) noexcept {
     const int64_t now = QueryQpcNow();
     const bool uiChanged = !g_latchInit ||
                            live.overlayEnabled != g_latchedSnap.overlayEnabled ||
-                           live.showToast != g_latchedSnap.showToast;
+                           live.showToast != g_latchedSnap.showToast ||
+                           liveMv.valid != g_latchedMv.valid;
     const double elapsedMs = (g_lastLatchQpc > 0 && now >= g_lastLatchQpc)
                                  ? (static_cast<double>(now - g_lastLatchQpc) * QueryQpcFrequencyInvMs())
                                  : 1000.0;
     if (uiChanged || elapsedMs >= 500.0) {
         g_latchedSnap  = live;
+        g_latchedMv    = liveMv;
         g_lastLatchQpc = now;
         g_latchInit    = true;
     }
@@ -624,10 +647,19 @@ void DrawGridCell(float x, float y, float w, const char* lbl, double ms, float s
     DrawTextRight(FontMono, x + w, y, val, (ms >= 8.333) ? kColWarn : kColText, sw, sh);
 }
 
-void BuildOverlayGeometry(const HudSnapshot& live, float s, float sw, float sh) noexcept {
+void BuildOverlayGeometry(
+    const HudSnapshot& live,
+    const MvGpuTimings& liveMv,
+    const char* banner,
+    const char* customToast,
+    bool hasCustomToast,
+    float s,
+    float sw,
+    float sh) noexcept {
     g_verts.clear();
-    UpdateLatchedSnapshot(live);
-    const HudSnapshot& num = g_latchedSnap;
+    UpdateLatchedSnapshot(live, liveMv);
+    const HudSnapshot& num  = g_latchedSnap;
+    const MvGpuTimings& mv  = g_latchedMv;
 
     const float margin = 12.0f * s;
     const float pad    = 10.0f * s;
@@ -637,7 +669,8 @@ void BuildOverlayGeometry(const HudSnapshot& live, float s, float sw, float sh) 
     const float labelH = g_fonts[FontLabel].lineHeight;
     const float monoH  = g_fonts[FontMono].lineHeight;
     const float graphH = 40.0f * s;
-    const float panelH = pad * 2.0f + largeH + 2.0f * s + monoH + 6.0f * s + graphH + 7.0f * s + monoH * 2.0f + 3.0f * s;
+    const float extraRowH = mv.valid ? (monoH + 3.0f * s) : 0.0f;
+    const float panelH = pad * 2.0f + largeH + 2.0f * s + monoH + 6.0f * s + graphH + 7.0f * s + monoH * 2.0f + 3.0f * s + extraRowH;
 
     const float originX = sw - margin - panelW;
     const float originY = margin;
@@ -686,7 +719,7 @@ void BuildOverlayGeometry(const HudSnapshot& live, float s, float sw, float sh) 
         DrawGraph(originX + pad, cy, innerW, graphH, live, s, sw, sh);
         cy += graphH + 7.0f * s;
 
-        // 2x4 fixed grid.
+        // 2x4 (or 3x4 when MV GPU timings are active) fixed grid.
         const float gap = 12.0f * s;
         const float cw  = (innerW - gap * 3.0f) * 0.25f;
         const float gx  = originX + pad;
@@ -699,16 +732,40 @@ void BuildOverlayGeometry(const HudSnapshot& live, float s, float sw, float sh) 
         DrawGridCell(gx + (cw + gap),    cy, cw, "UI",   num.uiMs,        sw, sh);
         DrawGridCell(gx + (cw + gap)*2,  cy, cw, "RU",   num.ruMidHookMs, sw, sh);
         DrawGridCell(gx + (cw + gap)*3,  cy, cw, "WAIT", num.lockWaitMs,  sw, sh);
+        if (mv.valid) {
+            cy += monoH + 3.0f * s;
+            const double mvTot = mv.mvCameraMs + mv.mvDynamicMs + mv.reactiveMaskMs;
+            DrawGridCell(gx,                cy, cw, "MVC", mv.mvCameraMs,     sw, sh);
+            DrawGridCell(gx + (cw + gap),   cy, cw, "MVD", mv.mvDynamicMs,    sw, sh);
+            DrawGridCell(gx + (cw + gap)*2, cy, cw, "RCT", mv.reactiveMaskMs, sw, sh);
+            DrawGridCell(gx + (cw + gap)*3, cy, cw, "MVT", mvTot,             sw, sh);
+        }
     }
 
+    if (banner != nullptr && banner[0] != '\0') {
+        const float bannerH = labelH + 10.0f * s;
+        const float bw = std::min(sw - margin * 2.0f, MeasureText(FontLabel, banner) + 16.0f * s);
+        DrawRect(margin, margin, bw, bannerH, kColBg, sw, sh);
+        DrawBorder(margin, margin, bw, bannerH, kColWarn, sw, sh);
+        DrawText(FontLabel, margin + 8.0f * s, margin + 5.0f * s, banner, kColText, sw, sh);
+    }
+
+    float nextToastY = live.overlayEnabled ? (originY + panelH + 6.0f * s) : margin;
+    const float toastH = labelH + 10.0f * s;
     if (live.showToast) {
-        const float toastH = labelH + 10.0f * s;
         const float tw = std::min(sw - margin * 2.0f, MeasureText(FontLabel, live.toastText) + 16.0f * s);
         const float tx = sw - margin - tw;
-        const float ty = live.overlayEnabled ? (originY + panelH + 6.0f * s) : margin;
-        DrawRect(tx, ty, tw, toastH, kColBg, sw, sh);
-        DrawBorder(tx, ty, tw, toastH, kColGood, sw, sh);
-        DrawText(FontLabel, tx + 8.0f * s, ty + 5.0f * s, live.toastText, kColGood, sw, sh);
+        DrawRect(tx, nextToastY, tw, toastH, kColBg, sw, sh);
+        DrawBorder(tx, nextToastY, tw, toastH, kColGood, sw, sh);
+        DrawText(FontLabel, tx + 8.0f * s, nextToastY + 5.0f * s, live.toastText, kColGood, sw, sh);
+        nextToastY += toastH + 4.0f * s;
+    }
+    if (hasCustomToast && customToast != nullptr && customToast[0] != '\0') {
+        const float tw = std::min(sw - margin * 2.0f, MeasureText(FontLabel, customToast) + 16.0f * s);
+        const float tx = sw - margin - tw;
+        DrawRect(tx, nextToastY, tw, toastH, kColBg, sw, sh);
+        DrawBorder(tx, nextToastY, tw, toastH, kColGood, sw, sh);
+        DrawText(FontLabel, tx + 8.0f * s, nextToastY + 5.0f * s, customToast, kColGood, sw, sh);
     }
 }
 
@@ -790,6 +847,24 @@ struct SavedD3dState {
 
 } // namespace
 
+void SetHudBufferBanner(const char* text) noexcept {
+    AcquireSRWLockExclusive(&g_extraUiLock);
+    std::snprintf(g_bufferBanner, sizeof(g_bufferBanner), "%s", text ? text : "");
+    ReleaseSRWLockExclusive(&g_extraUiLock);
+}
+
+void ShowHudToast(const char* text, double durationSec) noexcept {
+    LARGE_INTEGER freq{};
+    QueryPerformanceFrequency(&freq);
+    const int64_t expire = (durationSec > 0.0)
+        ? (QueryQpcNow() + static_cast<int64_t>(durationSec * static_cast<double>(freq.QuadPart)))
+        : 0;
+    AcquireSRWLockExclusive(&g_extraUiLock);
+    std::snprintf(g_customToastText, sizeof(g_customToastText), "%s", text ? text : "");
+    g_customToastExpireQpc = expire;
+    ReleaseSRWLockExclusive(&g_extraUiLock);
+}
+
 void RenderHudOverlay(void* swapChainPtr) noexcept {
     HudCallGuard guard;
     if (!guard.entered || swapChainPtr == nullptr || ru::state::IsPhotoModeActive()) {
@@ -797,7 +872,11 @@ void RenderHudOverlay(void* swapChainPtr) noexcept {
     }
     HudSnapshot snap{};
     GetHudSnapshot(snap);
-    if (!snap.overlayEnabled && !snap.showToast) {
+    char banner[160]{};
+    char customToast[160]{};
+    bool hasCustomToast = false;
+    GetExtraUiSnapshot(banner, customToast, hasCustomToast);
+    if (!snap.overlayEnabled && !snap.showToast && banner[0] == '\0' && !hasCustomToast) {
         return;
     }
 
@@ -848,7 +927,8 @@ void RenderHudOverlay(void* swapChainPtr) noexcept {
         return;
     }
 
-    BuildOverlayGeometry(snap, uiScale, sw, sh);
+    const MvGpuTimings liveMv = GetMvGpuTimings();
+    BuildOverlayGeometry(snap, liveMv, banner, customToast, hasCustomToast, uiScale, sw, sh);
 
     if (!g_verts.empty()) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -899,6 +979,11 @@ void ShutdownHudOverlay() noexcept {
     }
     ReleaseHudResourcesLocked();
     ReleaseSRWLockExclusive(&g_hudLock);
+    AcquireSRWLockExclusive(&g_extraUiLock);
+    g_bufferBanner[0]      = '\0';
+    g_customToastText[0]   = '\0';
+    g_customToastExpireQpc = 0;
+    ReleaseSRWLockExclusive(&g_extraUiLock);
 }
 
 } // namespace ru::profiler

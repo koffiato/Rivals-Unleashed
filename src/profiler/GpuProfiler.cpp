@@ -30,8 +30,10 @@ namespace {
 
 using ru::mem::SafeRelease;
 
-constexpr size_t kQuerySlots = 4u;
-constexpr size_t kMaxLocalPasses = 16u;
+constexpr size_t kQuerySlots      = 4u;
+constexpr size_t kMaxLocalPasses  = 32u;
+constexpr size_t kMvPassKindCount = 3u;
+constexpr size_t kMaxMvSpans      = 8u;
 
 enum LocalGpuPassId : size_t {
     Pass_DynEnvShadow = 0,
@@ -43,7 +45,9 @@ enum LocalGpuPassId : size_t {
     Pass_TiledLights,
     Pass_SSAO,
     Pass_HBAO,
-    Pass_MotionBlur,
+    Pass_MvCamera,
+    Pass_MvDynamic,
+    Pass_ReactiveMask,
     Pass_DoF,
     Pass_FinalPost,
     Pass_Tonemap,
@@ -54,12 +58,20 @@ enum LocalGpuPassId : size_t {
 };
 static_assert(Pass_Count <= kMaxLocalPasses);
 
+struct MvSpanQueries {
+    ID3D11Query* begin[kMaxMvSpans]{};
+    ID3D11Query* end[kMaxMvSpans]{};
+    uint32_t     spanCount = 0u;
+    bool         inSpan    = false;
+};
+
 struct FrameQuerySlot {
-    ID3D11Query* disjoint    = nullptr;
-    ID3D11Query* begin       = nullptr;
-    ID3D11Query* end         = nullptr;
-    uint32_t     passBegMask = 0;
-    bool         issued      = false;
+    ID3D11Query*  disjoint    = nullptr;
+    ID3D11Query*  begin       = nullptr;
+    ID3D11Query*  end         = nullptr;
+    uint32_t      passBegMask = 0;
+    bool          issued      = false;
+    MvSpanQueries mvSpans[kMvPassKindCount]{};
 };
 
 TracyD3D11Ctx         g_tracyD3d = nullptr;
@@ -73,6 +85,8 @@ SRWLOCK               g_gpuLock = SRWLOCK_INIT;
 FrameQuerySlot g_slots[kQuerySlots]{};
 size_t         g_writeSlot = 0;
 bool           g_inFrame   = false;
+SRWLOCK        g_mvTimingsLock = SRWLOCK_INIT;
+MvGpuTimings   g_mvTimings{};
 
 int64_t g_lastMemPollQpc = 0;
 
@@ -188,6 +202,12 @@ bool EnsureGpuContext(void* swapChainPtr) noexcept {
         dev->CreateQuery(&dd, &g_slots[i].disjoint);
         dev->CreateQuery(&td, &g_slots[i].begin);
         dev->CreateQuery(&td, &g_slots[i].end);
+        for (size_t k = 0; k < kMvPassKindCount; ++k) {
+            for (size_t j = 0; j < kMaxMvSpans; ++j) {
+                dev->CreateQuery(&td, &g_slots[i].mvSpans[k].begin[j]);
+                dev->CreateQuery(&td, &g_slots[i].mvSpans[k].end[j]);
+            }
+        }
     }
 
     if (tracy::IsProfilerStarted()) {
@@ -266,9 +286,46 @@ void ResolveOldestSlot() noexcept {
     const double invFreqMs = 1000.0 / static_cast<double>(dj.Frequency);
     const double frameGpuMs = (t1 >= t0) ? (static_cast<double>(t1 - t0) * invFreqMs) : 0.0;
 
-    SetLastGpuFrame(frameGpuMs, true);
+    double mvMs[kMvPassKindCount]{};
+    bool anyMvSpan = false;
+    for (size_t k = 0; k < kMvPassKindCount; ++k) {
+        const MvSpanQueries& mq = s.mvSpans[k];
+        if (mq.spanCount > 0u) {
+            anyMvSpan = true;
+            for (uint32_t j = 0; j < mq.spanCount; ++j) {
+                if (mq.begin[j] == nullptr || mq.end[j] == nullptr) {
+                    continue;
+                }
+                UINT64 b = 0, e = 0;
+                if (g_gpuCtx->GetData(mq.begin[j], &b, sizeof(b), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+                    g_gpuCtx->GetData(mq.end[j], &e, sizeof(e), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+                    e >= b) {
+                    mvMs[k] += static_cast<double>(e - b) * invFreqMs;
+                }
+            }
+        }
+    }
+
+    AcquireSRWLockExclusive(&g_mvTimingsLock);
+    g_mvTimings.mvCameraMs     = mvMs[0];
+    g_mvTimings.mvDynamicMs    = mvMs[1];
+    g_mvTimings.reactiveMaskMs = mvMs[2];
+    g_mvTimings.valid          = anyMvSpan;
+    ReleaseSRWLockExclusive(&g_mvTimingsLock);
+
+    if (anyMvSpan && tracy::IsProfilerStarted()) {
+        TracyPlot("GPU MV_Camera ms", mvMs[0]);
+        TracyPlot("GPU MV_Dynamic ms", mvMs[1]);
+        TracyPlot("GPU ReactiveMask ms", mvMs[2]);
+    }
+
+    SetLastGpuFrame(frameGpuMs, true, mvMs[0], mvMs[1], mvMs[2]);
     s.issued      = false;
     s.passBegMask = 0;
+    for (size_t k = 0; k < kMvPassKindCount; ++k) {
+        s.mvSpans[k].spanCount = 0u;
+        s.mvSpans[k].inSpan    = false;
+    }
 }
 
 // Inline hook slots for top-level render functions.
@@ -287,7 +344,7 @@ struct PassMidPair {
     ru::NoDestruct<SafetyHookMid> begin{};
     ru::NoDestruct<SafetyHookMid> end{};
 };
-PassMidPair g_midPairs[12]{};
+PassMidPair g_midPairs[11]{};
 
 void Hooked_WorldDraw(void* self, void* ctx) {
     PROF_ZONE("WorldRenderer::draw");
@@ -366,7 +423,6 @@ DEFINE_PASS_MID(Pass_OutdoorShadow, "OutdoorShadow")
 DEFINE_PASS_MID(Pass_SpotShadow,    "SpotShadow")
 DEFINE_PASS_MID(Pass_DeferredLight, "DeferredLight")
 DEFINE_PASS_MID(Pass_SSAO,          "SSAO")
-DEFINE_PASS_MID(Pass_MotionBlur,    "MotionBlur")
 DEFINE_PASS_MID(Pass_DoF,           "DoF")
 DEFINE_PASS_MID(Pass_FinalPost,     "FinalPost")
 DEFINE_PASS_MID(Pass_SMAA,          "SMAA")
@@ -411,11 +467,10 @@ void InstallGpuPassProbes() noexcept {
         {  4, 0x1406DFE46ULL, 0x1406DFE4BULL, &OnBegin_Pass_SpotShadow,    &OnEnd_Pass_SpotShadow,    "GPU:SpotShadow" },
         {  5, 0x1406E02EFULL, 0x1406E02F4ULL, &OnBegin_Pass_DeferredLight, &OnEnd_Pass_DeferredLight, "GPU:DeferredLight" },
         {  6, 0x1406E0180ULL, 0x1406E0185ULL, &OnBegin_Pass_SSAO,          &OnEnd_Pass_SSAO,          "GPU:SSAO" },
-        {  7, 0x1406E1869ULL, 0x1406E186EULL, &OnBegin_Pass_MotionBlur,    &OnEnd_Pass_MotionBlur,    "GPU:MotionBlur" },
-        {  8, 0x1406E1B08ULL, 0x1406E1B0DULL, &OnBegin_Pass_DoF,           &OnEnd_Pass_DoF,           "GPU:DoF" },
-        {  9, 0x1406E1F79ULL, 0x1406E1F7EULL, &OnBegin_Pass_FinalPost,     &OnEnd_Pass_FinalPost,     "GPU:FinalPost" },
-        { 10, 0x1406E2541ULL, 0x1406E2546ULL, &OnBegin_Pass_SMAA,          &OnEnd_Pass_SMAA,          "GPU:SMAA" },
-        { 11, 0x1406E22AAULL, 0x1406E22AFULL, &OnBegin_Pass_FXAA,          &OnEnd_Pass_FXAA,          "GPU:FXAA" },
+        {  7, 0x1406E1B08ULL, 0x1406E1B0DULL, &OnBegin_Pass_DoF,           &OnEnd_Pass_DoF,           "GPU:DoF" },
+        {  8, 0x1406E1F79ULL, 0x1406E1F7EULL, &OnBegin_Pass_FinalPost,     &OnEnd_Pass_FinalPost,     "GPU:FinalPost" },
+        {  9, 0x1406E2541ULL, 0x1406E2546ULL, &OnBegin_Pass_SMAA,          &OnEnd_Pass_SMAA,          "GPU:SMAA" },
+        { 10, 0x1406E22AAULL, 0x1406E22AFULL, &OnBegin_Pass_FXAA,          &OnEnd_Pass_FXAA,          "GPU:FXAA" },
     };
     for (const MidSpec& sp : specs) {
         if (InstallChainedMidHook(g_midPairs[sp.idx].begin, sp.beg, kRootBegin, kRootEnd, sp.fnBeg, sp.name, true) &&
@@ -438,6 +493,10 @@ void OnGpuFrameBegin(void* swapChainPtr) noexcept {
     FrameQuerySlot& s = g_slots[g_writeSlot];
     s.passBegMask = 0;
     s.issued      = false;
+    for (size_t k = 0; k < kMvPassKindCount; ++k) {
+        s.mvSpans[k].spanCount = 0u;
+        s.mvSpans[k].inSpan    = false;
+    }
     if (s.disjoint != nullptr && s.begin != nullptr) {
         g_gpuCtx->Begin(s.disjoint);
         g_gpuCtx->End(s.begin);
@@ -452,6 +511,9 @@ void OnGpuFrameEnd(void* swapChainPtr) noexcept {
     }
     ResetMidZones();
     FrameQuerySlot& s = g_slots[g_writeSlot];
+    for (size_t k = 0; k < kMvPassKindCount; ++k) {
+        s.mvSpans[k].inSpan = false;
+    }
     if (s.disjoint != nullptr && s.end != nullptr) {
         g_gpuCtx->End(s.end);
         g_gpuCtx->End(s.disjoint);
@@ -463,6 +525,69 @@ void OnGpuFrameEnd(void* swapChainPtr) noexcept {
     if (g_tracyD3d != nullptr && tracy::IsProfilerStarted()) {
         TracyD3D11Collect(g_tracyD3d);
     }
+}
+
+void OnMvGpuPass(void* d3dCtx, uint32_t passKind, bool begin) noexcept {
+    if (passKind >= kMvPassKindCount) {
+        return;
+    }
+    static constexpr tracy::SourceLocationData kMvLocs[kMvPassKindCount] = {
+        { "MV_Camera",    __FUNCTION__, __FILE__, __LINE__, 0 },
+        { "MV_Dynamic",   __FUNCTION__, __FILE__, __LINE__, 0 },
+        { "ReactiveMask", __FUNCTION__, __FILE__, __LINE__, 0 },
+    };
+    static constexpr LocalGpuPassId kMvIds[kMvPassKindCount] = {
+        Pass_MvCamera,
+        Pass_MvDynamic,
+        Pass_ReactiveMask,
+    };
+
+    GpuCallGuard guard;
+    if (!guard.entered || !g_inFrame || g_gpuCtx == nullptr ||
+        g_gpuOwnerTid.load(std::memory_order_acquire) != GetCurrentThreadId()) {
+        return;
+    }
+    if (d3dCtx != nullptr && d3dCtx != g_gpuCtx) {
+        return;
+    }
+
+    const size_t localId = static_cast<size_t>(kMvIds[passKind]);
+    FrameQuerySlot& s = g_slots[g_writeSlot];
+    MvSpanQueries& mq = s.mvSpans[passKind];
+
+    if (begin) {
+        if (!mq.inSpan && mq.spanCount < kMaxMvSpans) {
+            ID3D11Query* q = mq.begin[mq.spanCount];
+            if (q != nullptr) {
+                g_gpuCtx->End(q);
+                mq.inSpan = true;
+            }
+        }
+        if (g_tracyD3d != nullptr && !g_midZones[localId].active && tracy::IsProfilerStarted()) {
+            new (g_midZones[localId].storage) tracy::D3D11ZoneScope(g_tracyD3d, &kMvLocs[passKind], true);
+            g_midZones[localId].active = true;
+        }
+    } else {
+        if (g_midZones[localId].active) {
+            reinterpret_cast<tracy::D3D11ZoneScope*>(g_midZones[localId].storage)->~D3D11ZoneScope();
+            g_midZones[localId].active = false;
+        }
+        if (mq.inSpan && mq.spanCount < kMaxMvSpans) {
+            ID3D11Query* q = mq.end[mq.spanCount];
+            if (q != nullptr) {
+                g_gpuCtx->End(q);
+                ++mq.spanCount;
+            }
+            mq.inSpan = false;
+        }
+    }
+}
+
+MvGpuTimings GetMvGpuTimings() noexcept {
+    AcquireSRWLockShared(&g_mvTimingsLock);
+    const MvGpuTimings out = g_mvTimings;
+    ReleaseSRWLockShared(&g_mvTimingsLock);
+    return out;
 }
 
 void ShutdownGpuProfiler() noexcept {
@@ -498,7 +623,18 @@ void ShutdownGpuProfiler() noexcept {
         SafeRelease(g_slots[i].end);
         g_slots[i].issued      = false;
         g_slots[i].passBegMask = 0;
+        for (size_t k = 0; k < kMvPassKindCount; ++k) {
+            for (size_t j = 0; j < kMaxMvSpans; ++j) {
+                SafeRelease(g_slots[i].mvSpans[k].begin[j]);
+                SafeRelease(g_slots[i].mvSpans[k].end[j]);
+            }
+            g_slots[i].mvSpans[k].spanCount = 0u;
+            g_slots[i].mvSpans[k].inSpan    = false;
+        }
     }
+    AcquireSRWLockExclusive(&g_mvTimingsLock);
+    g_mvTimings = MvGpuTimings{};
+    ReleaseSRWLockExclusive(&g_mvTimingsLock);
     SafeRelease(g_gpuCtx);
     SafeRelease(g_gpuDev);
     g_inFrame = false;

@@ -86,6 +86,9 @@ struct FrameSample {
     uint64_t allocBytes           = 0;
     uint32_t lockWaitCount        = 0;
     uint32_t flags                = 0;
+    double   mvCameraMs           = 0.0;
+    double   mvDynamicMs          = 0.0;
+    double   mvReactiveMs         = 0.0;
 };
 
 struct MidHookStatSnapshot {

@@ -57,6 +57,9 @@ uint32_t    g_totalHitches = 0;
 
 double              g_lastGpuMs        = 0.0;
 bool                g_lastGpuValid     = false;
+double              g_lastMvCamMs      = 0.0;
+double              g_lastMvDynMs      = 0.0;
+double              g_lastMvReactMs    = 0.0;
 
 double g_vramUsedMb   = 0.0;
 double g_vramBudgetMb = 0.0;
@@ -175,7 +178,7 @@ void WriteDumpFiles() noexcept {
                    "gpu_ms,present_ms,lock_wait_ms,lock_wait_count,havok_ms,havok_primary_ms,"
                    "havok_effect_ms,havok_toi_ms,streaming_ms,enlighten_ms,audio_ms,ui_ms,"
                    "ru_mid_ms,ru_mid_calls,wakeup_queue,primary_islands,effect_islands,"
-                   "toi_queue,alloc_count,alloc_bytes,flags\n";
+                   "toi_queue,alloc_count,alloc_bytes,flags,mv_cam_ms,mv_dyn_ms,mv_react_ms\n";
             csv << std::fixed << std::setprecision(4);
             for (const FrameSample& s : samples) {
                 csv << s.frameIndex << ','
@@ -205,7 +208,10 @@ void WriteDumpFiles() noexcept {
                     << s.toiQueueCount << ','
                     << s.allocCount << ','
                     << s.allocBytes << ','
-                    << s.flags << '\n';
+                    << s.flags << ','
+                    << s.mvCameraMs << ','
+                    << s.mvDynamicMs << ','
+                    << s.mvReactiveMs << '\n';
             }
         }
     }
@@ -249,7 +255,42 @@ void WriteDumpFiles() noexcept {
                 if (bgCount > 0u) {
                     rep << " (excluded " << bgCount << " bg-throttled frames)";
                 }
-                rep << "\n\n";
+                rep << "\n";
+
+                std::vector<double> mvCam, mvDyn, mvReact, mvTot;
+                double sumCam = 0.0, sumDyn = 0.0, sumReact = 0.0, sumTot = 0.0;
+                for (const FrameSample& s : samples) {
+                    if ((s.flags & kFrameFlagBgThrottled) != 0u) {
+                        continue;
+                    }
+                    const double tot = s.mvCameraMs + s.mvDynamicMs + s.mvReactiveMs;
+                    if (tot > 0.0) {
+                        mvCam.push_back(s.mvCameraMs);
+                        mvDyn.push_back(s.mvDynamicMs);
+                        mvReact.push_back(s.mvReactiveMs);
+                        mvTot.push_back(tot);
+                        sumCam   += s.mvCameraMs;
+                        sumDyn   += s.mvDynamicMs;
+                        sumReact += s.mvReactiveMs;
+                        sumTot   += tot;
+                    }
+                }
+                if (!mvTot.empty()) {
+                    std::sort(mvCam.begin(), mvCam.end());
+                    std::sort(mvDyn.begin(), mvDyn.end());
+                    std::sort(mvReact.begin(), mvReact.end());
+                    std::sort(mvTot.begin(), mvTot.end());
+                    const size_t n   = mvTot.size();
+                    const size_t mid = n / 2u;
+                    const size_t p99i = (std::min)(n - 1u, (n * 99u) / 100u);
+                    const double invN = 1.0 / static_cast<double>(n);
+                    rep << "MV GPU (" << n << " frames): "
+                        << "cam avg=" << (sumCam * invN) << " med=" << mvCam[mid] << " p99=" << mvCam[p99i] << " ms | "
+                        << "dyn avg=" << (sumDyn * invN) << " med=" << mvDyn[mid] << " p99=" << mvDyn[p99i] << " ms | "
+                        << "react avg=" << (sumReact * invN) << " med=" << mvReact[mid] << " p99=" << mvReact[p99i] << " ms | "
+                        << "tot avg=" << (sumTot * invN) << " med=" << mvTot[mid] << " p99=" << mvTot[p99i] << " ms\n";
+                }
+                rep << "\n";
             }
 
             rep << "Hitches:\n";
@@ -370,10 +411,13 @@ void SetMemoryStats(double vramUsedMb, double vramBudgetMb, double workingSetMb)
     ReleaseSRWLockExclusive(&g_stateLock);
 }
 
-void SetLastGpuFrame(double gpuMs, bool valid) noexcept {
+void SetLastGpuFrame(double gpuMs, bool valid, double mvCamMs, double mvDynMs, double mvReactMs) noexcept {
     AcquireSRWLockExclusive(&g_stateLock);
-    g_lastGpuMs    = gpuMs;
-    g_lastGpuValid = valid;
+    g_lastGpuMs     = gpuMs;
+    g_lastGpuValid  = valid;
+    g_lastMvCamMs   = mvCamMs;
+    g_lastMvDynMs   = mvDynMs;
+    g_lastMvReactMs = mvReactMs;
     ReleaseSRWLockExclusive(&g_stateLock);
 }
 
@@ -473,8 +517,11 @@ void EndPresentFrame(void*) noexcept {
     bool   isHitch  = false;
     double medianMs = 0.0;
     AcquireSRWLockExclusive(&g_stateLock);
-    s.frameIndex = ++g_frameSeq;
-    s.gpuMs      = g_lastGpuMs;
+    s.frameIndex   = ++g_frameSeq;
+    s.gpuMs        = g_lastGpuMs;
+    s.mvCameraMs   = g_lastMvCamMs;
+    s.mvDynamicMs  = g_lastMvDynMs;
+    s.mvReactiveMs = g_lastMvReactMs;
     if (g_lastGpuValid) {
         s.flags |= kFrameFlagGpuValid;
     }

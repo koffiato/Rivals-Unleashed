@@ -294,10 +294,30 @@ target_link_libraries(rivals_dinput8_profile PRIVATE
     ru_profiler
 )
 
-add_library(rivals_profiler_vanilla SHARED EXCLUDE_FROM_ALL
+add_library(rivals_asi_profile SHARED EXCLUDE_FROM_ALL
+    src/loader/DllMain.cpp
+    src/loader/Version.rc
+    src/profiler/ProfilerEntry.cpp
+)
+target_compile_definitions(rivals_asi_profile PRIVATE
+    RU_TARGET_ASI=1
+    RU_PROFILER_TARGET=1
+)
+set_target_properties(rivals_asi_profile PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "RivalsUnleashed"
+    SUFFIX ".asi"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler"
+    PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler"
+)
+target_link_libraries(rivals_asi_profile PRIVATE
+    ru_common
+    ru_profiler
+)
+
+set(RU_PROFILER_VANILLA_CORE_SOURCES
     src/profiler/VanillaEntry.cpp
-    src/loader/ProxyDInput8.cpp
-    src/loader/ProxyDInput8.def
     src/loader/Version.rc
     src/core/Callbacks.cpp
     src/core/Logger.cpp
@@ -306,6 +326,12 @@ add_library(rivals_profiler_vanilla SHARED EXCLUDE_FROM_ALL
     src/core/HookTransaction.cpp
     src/core/RuntimeState.cpp
     src/display/D3d11Helpers.cpp
+)
+
+add_library(rivals_profiler_vanilla SHARED EXCLUDE_FROM_ALL
+    ${RU_PROFILER_VANILLA_CORE_SOURCES}
+    src/loader/ProxyDInput8.cpp
+    src/loader/ProxyDInput8.def
 )
 target_compile_definitions(rivals_profiler_vanilla PRIVATE
     RU_PROXY_DINPUT8=1
@@ -321,6 +347,34 @@ set_target_properties(rivals_profiler_vanilla PROPERTIES
     ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler/vanilla"
 )
 target_link_libraries(rivals_profiler_vanilla PRIVATE
+    ru_profiler
+    safetyhook
+    d3d11
+    dxgi
+    dxguid
+    user32
+    gdi32
+    shell32
+    ole32
+)
+
+add_library(rivals_profiler_vanilla_asi SHARED EXCLUDE_FROM_ALL
+    ${RU_PROFILER_VANILLA_CORE_SOURCES}
+)
+target_compile_definitions(rivals_profiler_vanilla_asi PRIVATE
+    RU_TARGET_ASI=1
+    RU_PROFILER_TARGET=1
+    RU_PROFILER_VANILLA=1
+)
+set_target_properties(rivals_profiler_vanilla_asi PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "RivalsUnleashed"
+    SUFFIX ".asi"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler/vanilla"
+    PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler/vanilla"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler/vanilla"
+)
+target_link_libraries(rivals_profiler_vanilla_asi PRIVATE
     ru_profiler
     safetyhook
     d3d11

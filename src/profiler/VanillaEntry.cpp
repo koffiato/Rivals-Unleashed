@@ -64,6 +64,16 @@ std::atomic<WNDPROC>             g_origWndProc{nullptr};
 std::atomic<bool>                g_wndIsUnicode{true};
 std::atomic<bool>                g_cleanExited{false};
 
+const char* GetBuildTargetName() {
+#if defined(RU_PROXY_DINPUT8)
+    return "dinput8.dll proxy";
+#elif defined(RU_TARGET_ASI)
+    return "RivalsUnleashed.asi";
+#else
+    return "VanillaProfiler";
+#endif
+}
+
 std::filesystem::path GetModuleDirectory(HMODULE mod) {
     wchar_t buf[MAX_PATH * 4]{};
     const DWORD len = GetModuleFileNameW(mod, buf, static_cast<DWORD>(std::size(buf)));
@@ -452,7 +462,7 @@ void OnAttach(HINSTANCE hinst) {
 
     g_exeDir = GetModuleDirectory(nullptr);
     ru::log::Init(g_exeDir / L"VanillaProfiler.log", ru::log::LogLevel::Info);
-    ru::log::Info("VanillaProfiler attached (PID=%lu).", GetCurrentProcessId());
+    ru::log::Info("VanillaProfiler attached via %s (PID=%lu).", GetBuildTargetName(), GetCurrentProcessId());
     g_rivalsActive.store(true, std::memory_order_release);
 
     TryArmIatHooks();
