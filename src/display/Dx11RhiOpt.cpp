@@ -353,12 +353,16 @@ LRESULT __fastcall Hooked_Dx11HandleWindowMessage(
     LPARAM    lparam) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
     if (!HasValidDx11ScreenForHwnd(self, hwnd)) {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
+        return (IsWindowUnicode(hwnd) != FALSE)
+                   ? DefWindowProcW(hwnd, msg, wparam, lparam)
+                   : DefWindowProcA(hwnd, msg, wparam, lparam);
     }
     if (*g_wndMsgNullScreenHook) {
         return g_wndMsgNullScreenHook->call<LRESULT>(self, hwnd, msg, wparam, lparam);
     }
-    return DefWindowProcW(hwnd, msg, wparam, lparam);
+    return (IsWindowUnicode(hwnd) != FALSE)
+               ? DefWindowProcW(hwnd, msg, wparam, lparam)
+               : DefWindowProcA(hwnd, msg, wparam, lparam);
 }
 
 void OnGpuFenceSpinGetDataMid(SafetyHookContext& ctx) noexcept {
