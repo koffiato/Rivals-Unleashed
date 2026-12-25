@@ -156,7 +156,7 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
     char** const argvOld = reinterpret_cast<char**>(ctx.r8);
 
     if (argcOld <= 0 || argcOld > 512 || !argvOld) {
-        log::Warn("ExecutionContext hook saw unexpected argc=%d argv=%p; skipping arg injection", argcOld, argvOld);
+        log::Warn("Bootstrap: ExecutionContext hook saw unexpected argc=%d argv=%p; skipping arg injection", argcOld, argvOld);
         return;
     }
 
@@ -188,7 +188,7 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
         // Strip physics-breaking simulation rate overrides that conflict with 30 Hz simulation.
         if (low == "-gametime.maxsimfps" || low == "-gametime.forcesimrate") {
             log::Warn(
-                "Removed conflicting launch argument '%.*s' so Frostbite physics remain locked at 30 Hz.",
+                "Bootstrap: removed conflicting launch argument '%.*s' so Frostbite physics remain locked at 30 Hz.",
                 static_cast<int>(tok.size()),
                 tok.data());
             if (i + 1 < argcOld && isOptionValueToken(argvOld[i + 1])) {
@@ -248,7 +248,7 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
     SetTerrainVtSlotWaitFrames(waitFrames);
 
     if (cfg.maxFps == 0) {
-        log::Info("Framerate: MaxFps=0 -> unlimited framerate active.");
+        log::Info("Bootstrap: Framerate MaxFps=0 -> unlimited framerate active.");
     }
 
     args.emplace_back("-disable-client-correction");
@@ -413,11 +413,11 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
     ctx.rdx = static_cast<uintptr_t>(g_persistedArgStrings->size());
     ctx.r8 = reinterpret_cast<uintptr_t>(g_persistedArgv->data());
 
-    log::Info("Applied ExecutionContext arguments (%zu tokens).", g_persistedArgStrings->size());
+    log::Info("Bootstrap: applied ExecutionContext arguments (%zu tokens).", g_persistedArgStrings->size());
     if (!detectedDataPath.empty()) {
-        log::Info("ExecutionContext: preserving -dataPath '%s'.", detectedDataPath.c_str());
+        log::Info("Bootstrap: ExecutionContext preserving -dataPath '%s'.", detectedDataPath.c_str());
     }
-    log::Debug("ExecutionContext args: %s", summary.c_str());
+    log::Debug("Bootstrap: ExecutionContext args: %s", summary.c_str());
     log::Flush();
 }
 
@@ -425,7 +425,7 @@ void FireEngineReadyInternal(const char* triggerSource) {
     std::call_once(g_engineReadyOnce, [triggerSource]() {
         RestoreEarlyIatHooks();
 
-        log::Info("Engine unpack barrier passed via %s; installing hooks.", triggerSource ? triggerSource : "unknown");
+        log::Info("Bootstrap: engine unpack barrier passed via %s; installing hooks.", triggerSource ? triggerSource : "unknown");
 
         // Pre-warm SafetyHook's global allocator on this single bootstrap thread before
         // installing any hook (mitigates /Zc:threadSafeInit- static init races).
@@ -450,14 +450,14 @@ void FireEngineReadyInternal(const char* triggerSource) {
             if (hasLegacyAsi || hasPreHook) {
                 if (hasPreHook) {
                     log::Error(
-                        "CONFLICT DETECTED: Legacy FramerateUnlocker.asi=%d, ExecutionContext hook @ 0x%llX already patched (jmp -> 0x%llX). "
+                        "Bootstrap: CONFLICT DETECTED: Legacy FramerateUnlocker.asi=%d, ExecutionContext hook @ 0x%llX already patched (jmp -> 0x%llX). "
                         "Remove FramerateUnlocker.asi, any standalone ASI loader, commands.txt, and RivalsUnlocked.fbpack.",
                         hasLegacyAsi ? 1 : 0,
                         static_cast<unsigned long long>(kExecutionContextMidAddr),
                         static_cast<unsigned long long>(jumpTarget));
                 } else {
                     log::Error(
-                        "CONFLICT DETECTED: Legacy FramerateUnlocker.asi is loaded alongside Rivals Unleashed. "
+                        "Bootstrap: CONFLICT DETECTED: Legacy FramerateUnlocker.asi is loaded alongside Rivals Unleashed. "
                         "Remove FramerateUnlocker.asi, any standalone ASI loader, commands.txt, and RivalsUnlocked.fbpack.");
                 }
                 log::WriteCrashLine(
@@ -481,13 +481,13 @@ void FireEngineReadyInternal(const char* triggerSource) {
                     &OnExecutionContextCtor,
                     "fb::ExecutionContext::ctor")) {
                 tx.Commit();
-                log::Info("Installed ExecutionContext hook at 0x%llX", static_cast<unsigned long long>(kExecutionContextMidAddr));
+                log::Info("Bootstrap: installed ExecutionContext hook at 0x%llX", static_cast<unsigned long long>(kExecutionContextMidAddr));
             } else {
                 tx.Rollback();
-                log::Error("Failed to install ExecutionContext hook at 0x%llX", static_cast<unsigned long long>(kExecutionContextMidAddr));
+                log::Error("Bootstrap: failed to install ExecutionContext hook at 0x%llX", static_cast<unsigned long long>(kExecutionContextMidAddr));
             }
         } else {
-            log::Error("ExecutionContext .pdata verification failed for 0x%llX", static_cast<unsigned long long>(kExecutionContextMidAddr));
+            log::Error("Bootstrap: ExecutionContext .pdata verification failed for 0x%llX", static_cast<unsigned long long>(kExecutionContextMidAddr));
         }
 
         if (g_onEngineReadyCallback) {
@@ -654,7 +654,7 @@ DWORD WINAPI DeferredUnpackWatchdogThread(LPVOID) {
     }
 
     if (!g_engineReadyFired.load(std::memory_order_acquire)) {
-        log::Warn("Deferred unpack watchdog timed out waiting for NFS14.exe .text unpack.");
+        log::Warn("Bootstrap: deferred unpack watchdog timed out waiting for NFS14.exe .text unpack.");
     }
     return 0;
 }

@@ -3204,7 +3204,7 @@ void InstallSettingsMenuMod() {
     frostbite::RegisterPreInstantiateCallback(&OnPreInstantiateBlueprint);
     frostbite::InstallBlueprintPatcher();
 
-    log::Info("SettingsMenuMod active (%zu/25 inline UI/Audio hooks + pre-EntityBus blueprint patcher).", hooked);
+    log::Info("SettingsMenuMod: active (%zu/25 inline UI/Audio hooks + pre-EntityBus blueprint patcher).", hooked);
 }
 
 } // namespace ru::ui

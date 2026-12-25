@@ -231,7 +231,7 @@ bool PatchBytesVerified(
     const char* label) {
     const char* tag = label ? label : "unnamed";
     if (!IsMemoryReadable(address, size)) {
-        log::Error("PatchBytesVerified [%s]: memory at 0x%llX is not readable", tag, static_cast<unsigned long long>(address));
+        log::Error("Memory: PatchBytesVerified [%s]: memory at 0x%llX is not readable", tag, static_cast<unsigned long long>(address));
         return false;
     }
 
@@ -239,20 +239,20 @@ bool PatchBytesVerified(
     if (expected && std::memcmp(cur, expected, size) == 0) {
         const bool ok = PatchBytes(address, replacement, size);
         if (ok) {
-            log::Debug("Patched [%s] at 0x%llX (%zu bytes)", tag, static_cast<unsigned long long>(address), size);
+            log::Debug("Memory: patched [%s] at 0x%llX (%zu bytes)", tag, static_cast<unsigned long long>(address), size);
         }
         return ok;
     }
 
     if (replacement && std::memcmp(cur, replacement, size) == 0) {
-        log::Debug("PatchBytesVerified [%s] at 0x%llX already applied", tag, static_cast<unsigned long long>(address));
+        log::Debug("Memory: PatchBytesVerified [%s] at 0x%llX already applied", tag, static_cast<unsigned long long>(address));
         return true;
     }
 
     const std::string actualHex = FormatHex(cur, size);
     const std::string expectedHex = expected ? FormatHex(static_cast<const uint8_t*>(expected), size) : "<any>";
     log::Warn(
-        "PatchBytesVerified [%s] mismatch at 0x%llX: expected [%s], found [%s]",
+        "Memory: PatchBytesVerified [%s] mismatch at 0x%llX: expected [%s], found [%s]",
         tag,
         static_cast<unsigned long long>(address),
         expectedHex.c_str(),
@@ -262,11 +262,11 @@ bool PatchBytesVerified(
 
 bool PatchVtableSlot(uintptr_t slotAddr, void* newFunc, void** outOrigFunc) {
     if ((slotAddr & 0x7ULL) != 0) {
-        log::Error("PatchVtableSlot: slot 0x%llX is not 8-byte aligned", static_cast<unsigned long long>(slotAddr));
+        log::Error("Memory: PatchVtableSlot: slot 0x%llX is not 8-byte aligned", static_cast<unsigned long long>(slotAddr));
         return false;
     }
     if (!IsMemoryReadable(slotAddr, sizeof(void*))) {
-        log::Error("PatchVtableSlot: slot 0x%llX is not readable", static_cast<unsigned long long>(slotAddr));
+        log::Error("Memory: PatchVtableSlot: slot 0x%llX is not readable", static_cast<unsigned long long>(slotAddr));
         return false;
     }
 
@@ -275,7 +275,7 @@ bool PatchVtableSlot(uintptr_t slotAddr, void* newFunc, void** outOrigFunc) {
     if (!VirtualProtect(reinterpret_cast<void*>(slotAddr), sizeof(void*), PAGE_READWRITE, &oldProtect) &&
         !VirtualProtect(reinterpret_cast<void*>(slotAddr), sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect)) {
         log::Error(
-            "PatchVtableSlot: VirtualProtect failed at 0x%llX (err=%lu)",
+            "Memory: PatchVtableSlot: VirtualProtect failed at 0x%llX (err=%lu)",
             static_cast<unsigned long long>(slotAddr),
             GetLastError());
         return false;
@@ -301,11 +301,11 @@ bool PatchVtableSlotVerified(
     const char* label) {
     const char* tag = label ? label : "unnamed";
     if ((slotAddr & 0x7ULL) != 0) {
-        log::Error("PatchVtableSlotVerified [%s]: slot 0x%llX is not 8-byte aligned", tag, static_cast<unsigned long long>(slotAddr));
+        log::Error("Memory: PatchVtableSlotVerified [%s]: slot 0x%llX is not 8-byte aligned", tag, static_cast<unsigned long long>(slotAddr));
         return false;
     }
     if (!IsMemoryReadable(slotAddr, sizeof(void*))) {
-        log::Error("PatchVtableSlotVerified [%s]: slot 0x%llX is not readable", tag, static_cast<unsigned long long>(slotAddr));
+        log::Error("Memory: PatchVtableSlotVerified [%s]: slot 0x%llX is not readable", tag, static_cast<unsigned long long>(slotAddr));
         return false;
     }
 
@@ -313,12 +313,12 @@ bool PatchVtableSlotVerified(
     void* const expectedPtr = reinterpret_cast<void*>(expectedFunc);
     void* const curPtr = *reinterpret_cast<void* const*>(slotAddr);
     if (curPtr == newFunc) {
-        log::Debug("PatchVtableSlotVerified [%s] at 0x%llX already applied", tag, static_cast<unsigned long long>(slotAddr));
+        log::Debug("Memory: PatchVtableSlotVerified [%s] at 0x%llX already applied", tag, static_cast<unsigned long long>(slotAddr));
         return true;
     }
     if (curPtr != expectedPtr) {
         log::Warn(
-            "PatchVtableSlotVerified [%s] mismatch at 0x%llX: expected 0x%llX, found 0x%llX",
+            "Memory: PatchVtableSlotVerified [%s] mismatch at 0x%llX: expected 0x%llX, found 0x%llX",
             tag,
             static_cast<unsigned long long>(slotAddr),
             static_cast<unsigned long long>(expectedFunc),
@@ -330,7 +330,7 @@ bool PatchVtableSlotVerified(
     if (!VirtualProtect(reinterpret_cast<void*>(slotAddr), sizeof(void*), PAGE_READWRITE, &oldProtect) &&
         !VirtualProtect(reinterpret_cast<void*>(slotAddr), sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProtect)) {
         log::Error(
-            "PatchVtableSlotVerified [%s]: VirtualProtect failed at 0x%llX (err=%lu)",
+            "Memory: PatchVtableSlotVerified [%s]: VirtualProtect failed at 0x%llX (err=%lu)",
             tag,
             static_cast<unsigned long long>(slotAddr),
             GetLastError());
@@ -348,7 +348,7 @@ bool PatchVtableSlotVerified(
 
     if (prev != expectedPtr && prev != newFunc) {
         log::Warn(
-            "PatchVtableSlotVerified [%s] CAS mismatch at 0x%llX: expected 0x%llX, found 0x%llX",
+            "Memory: PatchVtableSlotVerified [%s] CAS mismatch at 0x%llX: expected 0x%llX, found 0x%llX",
             tag,
             static_cast<unsigned long long>(slotAddr),
             static_cast<unsigned long long>(expectedFunc),
@@ -359,7 +359,7 @@ bool PatchVtableSlotVerified(
     if (outOrigFunc && *outOrigFunc == nullptr && prev != newFunc) {
         *outOrigFunc = prev;
     }
-    log::Debug("Patched vtable [%s] at 0x%llX", tag, static_cast<unsigned long long>(slotAddr));
+    log::Debug("Memory: patched vtable [%s] at 0x%llX", tag, static_cast<unsigned long long>(slotAddr));
     return true;
 }
 

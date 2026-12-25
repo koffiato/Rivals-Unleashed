@@ -482,7 +482,7 @@ void InstallEmpTargetingFix() {
     }
 
     tx.Commit();
-    ru::log::Info("EmpTargetingFix installed (ClientTargeting, ServerTargeting dtor, ServerLockOn::clearLock, ClientLockOn watchdog).");
+    ru::log::Info("EmpTargetingFix: installed (ClientTargeting, ServerTargeting dtor, ServerLockOn::clearLock, ClientLockOn watchdog).");
 }
 
 } // namespace ru::gameplay

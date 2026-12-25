@@ -1936,7 +1936,7 @@ void InstallCameraInterpolation() {
 
     InstallCameraShakeFixes();
 
-    ru::log::Info("CameraInterpolation installed (Cinebot SideTable + Hideout camera state fix + Photo Mode hook active).");
+    ru::log::Info("CameraInterpolation: installed (Cinebot SideTable + Hideout camera state fix + Photo Mode hook active).");
 }
 
 bool IsActiveCameraTimelineCutscene() noexcept {
