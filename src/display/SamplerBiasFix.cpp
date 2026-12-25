@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "display/SamplerBiasFix.h"
+#include "display/JitterController.h"
 
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -41,7 +42,9 @@ namespace {
 constexpr uintptr_t kAddrBindSamplersLoopStart     = 0x1405FEB73ULL;
 constexpr uintptr_t kAddrBindSamplersLoopEnd       = 0x1405FEDCEULL;
 constexpr uintptr_t kAddrBindSamplersBiasCheck     = 0x1405FEC0AULL;
+constexpr uintptr_t kAddrBindSamplersRebuildStart  = 0x1405FEC15ULL;
 constexpr uintptr_t kAddrBindSamplersHook          = 0x1405FECA9ULL;
+constexpr uintptr_t kAddrBindSamplersSkipRebuild   = 0x1405FECCCULL;
 
 constexpr size_t kOffDxShaderContextSettings       = 0x20ULL;
 constexpr size_t kOffDxShaderContextView           = 0x9F8ULL;
@@ -64,11 +67,14 @@ constexpr float    kMinMipLodBias                  = -16.0f;
 constexpr float    kMaxMipLodBias                  = 15.99f; // 0x417FD70A in 0x1405FED18
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
+ru::NoDestruct<SafetyHookMid> g_biasCheckHook{};
 ru::NoDestruct<SafetyHookMid> g_bindSamplersHook{};
 std::atomic<bool>             g_installed{false};
 std::atomic<uint32_t>         g_activeHookCalls{0};
 std::atomic<bool>             g_loggedFirstFix{false};
+std::atomic<float>            g_lastSyncedJitterMipBias{0.0f};
 
+ru::seh::FaultSite g_biasCheckFault{"SamplerBiasFix::BiasCheck"};
 ru::seh::FaultSite g_fixSamplerDescFault{"SamplerBiasFix::FixSamplerDesc"};
 
 struct SamplerFixResult {
@@ -77,6 +83,61 @@ struct SamplerFixResult {
     float    oldMipBias    = 0.0f;
     float    newMipBias    = 0.0f;
 };
+
+bool ShouldRebuildSamplerSeh(
+    uintptr_t shaderCtxAddr,
+    uintptr_t viewParamsAddr,
+    float appliedMipBias,
+    bool& outRebuild) noexcept {
+    outRebuild = false;
+    if (!ru::seh::IsPlausibleUserPtr(shaderCtxAddr) ||
+        !ru::seh::IsPlausibleUserPtr(viewParamsAddr)) {
+        return false;
+    }
+
+    __try {
+        const float viewMipBias =
+            *reinterpret_cast<const float*>(viewParamsAddr + kOffDispatchViewMipBias);
+
+        float rawSettingsMipBias = 0.0f;
+        const uintptr_t settingsAddr =
+            *reinterpret_cast<const uintptr_t*>(shaderCtxAddr + kOffDxShaderContextSettings);
+        if (ru::seh::IsPlausibleUserPtr(settingsAddr)) {
+            rawSettingsMipBias =
+                *reinterpret_cast<const float*>(settingsAddr + kOffSettingsMipmapBias);
+
+            const float lastSynced = g_lastSyncedJitterMipBias.load(std::memory_order_relaxed);
+            if (std::isfinite(appliedMipBias) &&
+                (appliedMipBias != lastSynced ||
+                 (appliedMipBias != 0.0f && rawSettingsMipBias != appliedMipBias))) {
+                *reinterpret_cast<float*>(settingsAddr + kOffSettingsMipmapBias) = appliedMipBias;
+                rawSettingsMipBias = appliedMipBias;
+                g_lastSyncedJitterMipBias.store(appliedMipBias, std::memory_order_relaxed);
+            }
+        }
+
+        const bool hasViewBias     = std::isfinite(viewMipBias) && viewMipBias != 0.0f;
+        const bool hasSettingsBias = std::isfinite(rawSettingsMipBias) && rawSettingsMipBias != 0.0f;
+        const bool hasAppliedBias  = std::isfinite(appliedMipBias) && appliedMipBias != 0.0f;
+        outRebuild = hasViewBias || hasSettingsBias || hasAppliedBias;
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_biasCheckFault, GetExceptionCode())) {
+        return false;
+    }
+}
+
+void OnBindSamplersBiasCheck(SafetyHookContext& ctx) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+
+    const float appliedMipBias = GetAppliedMipmapBias();
+    bool rebuild = false;
+    if (!ShouldRebuildSamplerSeh(ctx.rbx, ctx.rax, appliedMipBias, rebuild)) {
+        ctx.rip = kAddrBindSamplersSkipRebuild;
+        return;
+    }
+
+    ctx.rip = rebuild ? kAddrBindSamplersRebuildStart : kAddrBindSamplersSkipRebuild;
+}
 
 // Matches sub_140601B30 (0x140601C3C..0x140601C87) and FUN_14060b200 (0x14060B36C..0x14060B3A4).
 bool FixSamplerDescSeh(
@@ -136,8 +197,13 @@ bool FixSamplerDescSeh(
         const float oldBias     = *descMipBias;
         float       newBias     = oldBias;
 
-        const float settingsMipBias =
+        const float rawSettingsMipBias =
             *reinterpret_cast<const float*>(settingsAddr + kOffSettingsMipmapBias);
+        const float appliedMipBias = GetAppliedMipmapBias();
+        const float settingsMipBias =
+            (std::isfinite(appliedMipBias) && appliedMipBias != 0.0f)
+                ? appliedMipBias
+                : rawSettingsMipBias;
         if (std::isfinite(settingsMipBias) && settingsMipBias != 0.0f) {
             float viewBias = oldBias;
             const uintptr_t viewAddr =
@@ -210,12 +276,7 @@ void InstallSamplerBiasFix() {
             kAddrBindSamplersLoopStart,
             kAddrBindSamplersLoopEnd,
             "DxShaderContext::bindSamplersAndStaticTextures",
-            true) ||
-        !ru::hooks::VerifyPrologueBytes(
-            kAddrBindSamplersBiasCheck,
-            kSigBiasCheck,
-            sizeof(kSigBiasCheck),
-            "SamplerBiasFix::BiasCheck")) {
+            true)) {
         g_installed.store(false, std::memory_order_release);
         return;
     }
@@ -223,6 +284,13 @@ void InstallSamplerBiasFix() {
     ru::hooks::HookTransaction tx;
     tx.SetDrainCounter(&g_activeHookCalls, 200);
     if (!tx.AddMidVerified(
+            g_biasCheckHook,
+            kAddrBindSamplersBiasCheck,
+            kSigBiasCheck,
+            sizeof(kSigBiasCheck),
+            &OnBindSamplersBiasCheck,
+            "SamplerBiasFix::BiasCheck") ||
+        !tx.AddMidVerified(
             g_bindSamplersHook,
             kAddrBindSamplersHook,
             kSigHookSite,
@@ -235,7 +303,8 @@ void InstallSamplerBiasFix() {
     tx.Commit();
 
     log::Info(
-        "SamplerBiasFix: armed per-view sampler AF/MipmapBias mid-hook @ 0x%llX.",
+        "SamplerBiasFix: armed per-view sampler AF/MipmapBias mid-hooks @ 0x%llX, 0x%llX.",
+        static_cast<unsigned long long>(kAddrBindSamplersBiasCheck),
         static_cast<unsigned long long>(kAddrBindSamplersHook));
 }
 

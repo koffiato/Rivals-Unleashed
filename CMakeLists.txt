@@ -122,6 +122,7 @@ add_library(ru_common STATIC
     src/display/DiaphragmDof.cpp
     src/display/DynamicEnvmapOpt.cpp
     src/display/HudScalingFix.cpp
+    src/display/JitterController.cpp
     src/display/MotionBlurFix.cpp
     src/display/OcclusionScaleFix.cpp
     src/display/PlanarReflectionOpt.cpp

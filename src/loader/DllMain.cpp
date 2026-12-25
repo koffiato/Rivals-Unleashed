@@ -22,6 +22,7 @@
 #include "display/DynamicEnvmapOpt.h"
 #include "display/Dx11RhiOpt.h"
 #include "display/HudScalingFix.h"
+#include "display/JitterController.h"
 #include "display/MotionBlurFix.h"
 #include "display/OcclusionScaleFix.h"
 #include "display/PlanarReflectionOpt.h"
@@ -158,6 +159,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     { "GinsuAudioFix",             [](const Config&) { audio::InstallGinsuAudioFix(); } },
     { "Dx11RhiOpt",                [](const Config&) { display::InstallDx11RhiOpt(); } },
     { "ArOverlayFix",              [](const Config&) { display::InstallArOverlayFix(); } },
+    { "JitterController",          [](const Config&) { display::InstallJitterController(); } },
     { "SmaaT2xFix",                [](const Config&) { display::InstallSmaaT2xFix(); } },
     { "TiledLightsFix",            [](const Config&) { display::InstallTiledLightsFix(); } },
     { "PlanarReflectionOpt",       [](const Config&) { display::InstallPlanarReflectionOpt(); } },
