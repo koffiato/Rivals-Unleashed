@@ -24,7 +24,6 @@
 #include "display/HudScalingFix.h"
 #include "display/JitterController.h"
 #include "display/MotionVectors.h"
-#include "display/MotionBlurFix.h"
 #include "display/OcclusionScaleFix.h"
 #include "display/PlanarReflectionOpt.h"
 #include "display/ResampleFix.h"
@@ -166,7 +165,6 @@ constexpr SubsystemDesc kSubsystems[] = {
     { "TiledLightsFix",            [](const Config&) { display::InstallTiledLightsFix(); } },
     { "PlanarReflectionOpt",       [](const Config&) { display::InstallPlanarReflectionOpt(); } },
     { "ResampleFix",               [](const Config&) { display::InstallResampleFix(); } },
-    { "MotionBlurFix",             [](const Config&) { display::InstallMotionBlurFix(); } },
     { "OcclusionScaleFix",         [](const Config&) { display::InstallOcclusionScaleFix(); } },
     { "SamplerBiasFix",            [](const Config&) { display::InstallSamplerBiasFix(); } },
     { "DiaphragmDof",              [](const Config&) { display::InstallDiaphragmDof(); } },

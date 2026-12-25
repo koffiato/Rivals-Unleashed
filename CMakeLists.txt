@@ -124,7 +124,6 @@ add_library(ru_common STATIC
     src/display/HudScalingFix.cpp
     src/display/JitterController.cpp
     src/display/MotionVectors.cpp
-    src/display/MotionBlurFix.cpp
     src/display/OcclusionScaleFix.cpp
     src/display/PlanarReflectionOpt.cpp
     src/display/ResampleFix.cpp
