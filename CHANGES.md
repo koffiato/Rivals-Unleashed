@@ -59,7 +59,7 @@ Handles safe runtime injection, executable validation, DRM unpack detection, and
 - Pins the module in memory on attach so external `FreeLibrary` calls cannot unmap active hooks or threads
 - Defers hook installation past `Activation64.dll` decryption without holding Loader Lock so startup never deadlocks
   - detects unpack completion across 6 encrypted code and typeinfo probes via early IAT hooks, `DirectInput8Create`, and a fallback watchdog
-  - restores early IAT hooks and initializes all 61 subsystems in dependency order once decrypted
+  - restores early IAT hooks and initializes all 62 subsystems in dependency order once decrypted
 - Verifies `.pdata` function bounds and expected instruction bytes before every patch to prevent patching mismatched binaries
   - wraps multi-site installs in `HookTransaction` so partial verification failures roll back cleanly
   - uses cache-line-aligned striped call counters and atomic empty `SideTable` fast paths to prevent cross-core lock contention on parallel worker hooks
@@ -163,12 +163,12 @@ Upgrades anti-aliasing, resolution scaling, shadows, reflections, ambient occlus
 - Replaces SMAA Pass 1 (`SMAAEdgeDetection`) for both SMAA 1x and T2x to lower GPU edge-detection cost
   - reads packed luma from `srcColor.a` via `GatherAlpha` instead of recomputing luminance per tap
   - gates depth reads to `[0.12, 0.20)` luma contrast so over 95% of pixels skip sampling the depth buffer
+- Centralizes subpixel viewport jitter in `JitterController` (`WorldRenderer::setupViews`) using the incoming update `frameCounter` for SMAA T2x and upscaling
+- Generates per-pixel `R16G16_FLOAT` screen-space motion vectors and an `R8_UNORM` reactive mask (`MotionVectors`) for camera motion, rigid/composite/skinned meshes, procedural foliage/cloth, and transparents
 - Rewrites SMAA T2x Pass 4 (`SMAATemporalReprojection`) to fix temporal ghosting, blur, and foliage strobing
-  - computes un-jittered camera-relative depth reprojection in CPU FP64 for exact reprojection in 3 `mad` + 1 `rcp` on GPU
-  - flushes dirty projection matrices when Motion Blur is Off so T2x reprojection never breaks without motion blur
-  - selects among 4 zero-branch specialized shaders (`moving_stdz`, `moving_revz`, `static`, `cut`) to reduce GPU cost and handle cuts cleanly
-  - adds 7-pixel closest-depth dilation and 5-tap color-hull clamping to eliminate ghosting behind moving objects
-  - adds fractional-offset Laplacian unsharp compensation and dual-gated rejection tapering to keep edges sharp without 1-pixel foliage shimmer
+  - consumes `MotionVectors` velocity (`main_mv_stdz`/`main_mv_revz`) with 3x3 closest-depth dilation and reactive-mask blend damping, falling back to CPU FP64 camera-relative depth reprojection (`moving_stdz`, `moving_revz`, `static`, `cut`) when unavailable
+  - flushes dirty projection matrices when Motion Blur is Off so camera-relative T2x reprojection never breaks without motion blur
+  - uses a 2-frame FIR (`0.50`), 5-tap color-hull clamping, fractional-offset Laplacian unsharp compensation, and dual-gated rejection tapering to keep edges sharp without 1-pixel foliage shimmer
 - Replaces Frostbite's Lanczos resampler with a 1-pass bilinear-paired scaled windowed-sinc resampler for sharper upscaling and cleaner SSAA downscaling
 - Fixes AR overlays and 3D HUD widgets under `ResolutionScale != 100%` and SMAA T2x so overlays align and occlude properly
   - syncs `RacingFeatures` overlay viewports to unscaled display dimensions so jump arcs, junction signs, and start regions align at any scale
@@ -233,8 +233,9 @@ Upgrades anti-aliasing, resolution scaling, shadows, reflections, ambient occlus
   - adds a zero-stall 1x1 `RGBA32F` GPU focus meter for center-crosshair depth, subject-bounded autofocus, and automatic near-field skipping
   - adapts optics smoothly across Gameplay (`f/11` car-center focus, 10 m Hood/Bumper look-ahead), Hideout (`f/2.8` Cinebot AF), Event/Takedown sweeps (`f/4.0` targeted vehicle OBB tracking), Crash (`f/4.0`), and Photo Mode (`f/1.4..f/22`)
 - Fixes Frostbite's global SpriteDof fallback constructor bug (`SpriteDofMinRadiusLayer1`/`2` patched from `33/33` to `14/28`) so layer 1 is no longer dead
-- Scales `MotionBlurScale` by `(1/30) / dt` (up to 360 FPS) to restore authentic 30 FPS scene motion blur length at high framerates
-  - bypasses velocity, mask, and motion blur passes before `buildDrawPasses` on stationary frames to save GPU time without affecting burnouts or rolling shots
+- Tears down stock scene motion blur targets and passes (`EnginePatches`) while preserving wheel radial motion blur
+  - skips the `MotionBlurEnable` `HDR 1` allocation, velocity target allocation (`view+0x1B8/+0x1C0/+0x1C8`), and `worldVelocity`/`worldMotionBlurMask` draw passes while routing `worldMainTransparent` and `worldFgTransparent` consistently to `HDR 0`
+  - decouples `PostProcess::drawRadialMotionBlur` onto `HDR 0` before transparents so spinning wheel blur keeps working without full-screen motion blur overhead
 - Enables `WorldRenderSettings.ReadOnlyDepthEnable = 1` and marks `DecalVolumeRenderer`'s `RenderTargetSet` read-only to eliminate the redundant full-res depth copy
 
 ### 4.5. DirectX 11 RHI & Shader Optimizations
