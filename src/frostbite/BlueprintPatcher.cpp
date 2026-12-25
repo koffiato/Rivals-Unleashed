@@ -82,6 +82,18 @@ constexpr uint8_t kExpectedBaseRefObjCreateProlog[11] = {
     0x48, 0x8D, 0x4C, 0x24, 0x20,
 };
 
+constexpr uint8_t kExpectedLogicRefObjCreateProlog[14] = {
+    0x48, 0x83, 0xEC, 0x38,
+    0x8B, 0x4A, 0x24,
+    0x48, 0x8B, 0x82, 0xB0, 0x00, 0x00, 0x00,
+};
+
+constexpr uint8_t kExpectedWorldPartRefObjCreateProlog[11] = {
+    0x40, 0x53,
+    0x48, 0x83, 0xEC, 0x30,
+    0x48, 0x8D, 0x4C, 0x24, 0x20,
+};
+
 constexpr uint8_t kExpectedStreamedRefObjCreateProlog[14] = {
     0x40, 0x53,
     0x48, 0x83, 0xEC, 0x30,
@@ -1400,57 +1412,23 @@ void OnReferenceObjectCreate(SafetyHookContext& ctx) {
     TryInspectEntityFactoryParams(ctx.rdx);
 }
 
-bool VerifyFunctionBeginAddress(uintptr_t targetAddr, const char* label) {
-    DWORD64 imageBase = 0;
-    RUNTIME_FUNCTION* rtFn = RtlLookupFunctionEntry(
-        static_cast<DWORD64>(targetAddr),
-        &imageBase,
-        nullptr);
-    if (!rtFn) {
-        log::Warn(
-            "BlueprintPatcher: %s (0x%llX) missing .pdata RUNTIME_FUNCTION; skipping hook.",
-            label,
-            static_cast<unsigned long long>(targetAddr));
-        return false;
-    }
-    const uintptr_t beginAddr =
-        static_cast<uintptr_t>(imageBase) + static_cast<uintptr_t>(rtFn->BeginAddress);
-    if (beginAddr != targetAddr) {
-        log::Warn(
-            "BlueprintPatcher: %s (0x%llX) .pdata BeginAddress mismatch (0x%llX); skipping hook.",
-            label,
-            static_cast<unsigned long long>(targetAddr),
-            static_cast<unsigned long long>(beginAddr));
-        return false;
-    }
-    return true;
-}
-
 bool TryInstallMidHook(
     uintptr_t targetAddr,
     safetyhook::MidHookFn callback,
     ru::NoDestruct<SafetyHookMid>& outHook,
     const char* label,
-    const uint8_t* expectedProlog = nullptr,
-    size_t expectedPrologLen = 0) {
-    const size_t minReadBytes = std::max<size_t>(16, expectedPrologLen);
-    if (!mem::IsMemoryReadable(targetAddr, minReadBytes)) {
-        log::Warn("BlueprintPatcher: %s (0x%llX) not readable.", label, static_cast<unsigned long long>(targetAddr));
+    const uint8_t* expectedProlog,
+    size_t expectedPrologLen) {
+    if (expectedProlog == nullptr || expectedPrologLen == 0) {
+        log::Warn("BlueprintPatcher: %s (0x%llX) missing expected prologue bytes; skipping hook.",
+                  label, static_cast<unsigned long long>(targetAddr));
         return false;
     }
-    if (!VerifyFunctionBeginAddress(targetAddr, label)) {
-        return false;
-    }
-    if (expectedProlog != nullptr && expectedPrologLen > 0 &&
-        std::memcmp(reinterpret_cast<const void*>(targetAddr), expectedProlog, expectedPrologLen) != 0) {
-        log::Warn(
-            "BlueprintPatcher: %s (0x%llX) prologue bytes mismatch; skipping hook.",
-            label,
-            static_cast<unsigned long long>(targetAddr));
+    if (!ru::hooks::VerifyFunctionPdata(targetAddr, targetAddr, label, false)) {
         return false;
     }
     ru::hooks::HookTransaction tx;
-    if (!tx.AddMid(outHook, targetAddr, callback, label)) {
+    if (!tx.AddMidVerified(outHook, targetAddr, expectedProlog, expectedPrologLen, callback, label)) {
         return false;
     }
     tx.Commit();
@@ -1504,12 +1482,16 @@ void EnsurePreEntityBusHooksInstalled() {
         kAddrLogicRefObjectCreate,
         &OnReferenceObjectCreate,
         g_logicRefObjCreateHook,
-        "LogicReferenceObjectData::create");
+        "LogicReferenceObjectData::create",
+        kExpectedLogicRefObjCreateProlog,
+        sizeof(kExpectedLogicRefObjCreateProlog));
     anyHookInstalled |= TryInstallMidHook(
         kAddrWorldPartRefObjectCreate,
         &OnReferenceObjectCreate,
         g_worldPartRefObjCreateHook,
-        "WorldPartReferenceObjectData::create");
+        "WorldPartReferenceObjectData::create",
+        kExpectedWorldPartRefObjCreateProlog,
+        sizeof(kExpectedWorldPartRefObjCreateProlog));
     anyHookInstalled |= TryInstallMidHook(
         kAddrStreamedLogicRefObjectCreate,
         &OnReferenceObjectCreate,
@@ -1529,7 +1511,7 @@ void EnsurePreEntityBusHooksInstalled() {
     ReleaseSRWLockExclusive(&g_installHooksLock);
 
     if (anyHookInstalled) {
-        log::Info("BlueprintPatcher active (pre-FullEntityBus + ReferenceObject zero-syscall hooks).");
+        log::Info("BlueprintPatcher: active (pre-FullEntityBus + ReferenceObject zero-syscall hooks).");
     } else {
         log::Error("BlueprintPatcher: all pre-EntityBus hooks failed to install; leaving hooksInstalled=false.");
     }
