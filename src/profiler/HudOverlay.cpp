@@ -4,6 +4,7 @@
 #include "profiler/ProfilerCore.h"
 
 #include "core/Memory.h"
+#include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "display/D3d11Helpers.h"
 
@@ -18,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
+#include <type_traits>
 #include <vector>
 
 namespace ru::profiler {
@@ -139,7 +141,8 @@ bool                      g_initFailed  = false;
 int                       g_bakedScaleQ = -1;
 FontTier                  g_fonts[FontCount]{};
 
-std::vector<HudVertex> g_verts;
+static_assert(std::is_trivially_destructible_v<ru::NoDestruct<std::vector<HudVertex>>>);
+ru::NoDestruct<std::vector<HudVertex>> g_verts{};
 
 struct HudCallGuard {
     bool entered = false;
@@ -495,7 +498,7 @@ bool EnsureResources(ID3D11Device* dev, float uiScale) noexcept {
         return false;
     }
 
-    g_verts.reserve(8192);
+    g_verts->reserve(8192);
     return true;
 }
 
@@ -503,17 +506,17 @@ inline float ToNdcX(float px, float sw) noexcept { return (px / sw) * 2.0f - 1.0
 inline float ToNdcY(float py, float sh) noexcept { return 1.0f - (py / sh) * 2.0f; }
 
 void PushQuad(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1, Color c, float halfW, float mode, float sw, float sh) noexcept {
-    if (g_verts.size() + 6u > kMaxVerts) {
+    if (g_verts->size() + 6u > kMaxVerts) {
         return;
     }
     const float nx0 = ToNdcX(x0, sw), ny0 = ToNdcY(y0, sh);
     const float nx1 = ToNdcX(x1, sw), ny1 = ToNdcY(y1, sh);
-    g_verts.push_back({ nx0, ny0, u0, v0, c.r, c.g, c.b, c.a, halfW, mode });
-    g_verts.push_back({ nx1, ny0, u1, v0, c.r, c.g, c.b, c.a, halfW, mode });
-    g_verts.push_back({ nx1, ny1, u1, v1, c.r, c.g, c.b, c.a, halfW, mode });
-    g_verts.push_back({ nx0, ny0, u0, v0, c.r, c.g, c.b, c.a, halfW, mode });
-    g_verts.push_back({ nx1, ny1, u1, v1, c.r, c.g, c.b, c.a, halfW, mode });
-    g_verts.push_back({ nx0, ny1, u0, v1, c.r, c.g, c.b, c.a, halfW, mode });
+    g_verts->push_back({ nx0, ny0, u0, v0, c.r, c.g, c.b, c.a, halfW, mode });
+    g_verts->push_back({ nx1, ny0, u1, v0, c.r, c.g, c.b, c.a, halfW, mode });
+    g_verts->push_back({ nx1, ny1, u1, v1, c.r, c.g, c.b, c.a, halfW, mode });
+    g_verts->push_back({ nx0, ny0, u0, v0, c.r, c.g, c.b, c.a, halfW, mode });
+    g_verts->push_back({ nx1, ny1, u1, v1, c.r, c.g, c.b, c.a, halfW, mode });
+    g_verts->push_back({ nx0, ny1, u0, v1, c.r, c.g, c.b, c.a, halfW, mode });
 }
 
 void DrawRect(float x, float y, float w, float h, Color c, float sw, float sh) noexcept {
@@ -530,7 +533,7 @@ void DrawBorder(float x, float y, float w, float h, Color c, float sw, float sh)
 }
 
 void DrawLineAA(float x0, float y0, float x1, float y1, float thickness, Color c, float sw, float sh) noexcept {
-    if (g_verts.size() + 6u > kMaxVerts) {
+    if (g_verts->size() + 6u > kMaxVerts) {
         return;
     }
     const float dx = x1 - x0;
@@ -547,12 +550,12 @@ void DrawLineAA(float x0, float y0, float x1, float y1, float thickness, Color c
     const float bx = x1 + nx * pad, by = y1 + ny * pad;
     const float cx = x1 - nx * pad, cy = y1 - ny * pad;
     const float ex = x0 - nx * pad, ey = y0 - ny * pad;
-    g_verts.push_back({ ToNdcX(ax, sw), ToNdcY(ay, sh), 0.0f,  pad, c.r, c.g, c.b, c.a, halfW, 2.0f });
-    g_verts.push_back({ ToNdcX(bx, sw), ToNdcY(by, sh), len,   pad, c.r, c.g, c.b, c.a, halfW, 2.0f });
-    g_verts.push_back({ ToNdcX(cx, sw), ToNdcY(cy, sh), len,  -pad, c.r, c.g, c.b, c.a, halfW, 2.0f });
-    g_verts.push_back({ ToNdcX(ax, sw), ToNdcY(ay, sh), 0.0f,  pad, c.r, c.g, c.b, c.a, halfW, 2.0f });
-    g_verts.push_back({ ToNdcX(cx, sw), ToNdcY(cy, sh), len,  -pad, c.r, c.g, c.b, c.a, halfW, 2.0f });
-    g_verts.push_back({ ToNdcX(ex, sw), ToNdcY(ey, sh), 0.0f, -pad, c.r, c.g, c.b, c.a, halfW, 2.0f });
+    g_verts->push_back({ ToNdcX(ax, sw), ToNdcY(ay, sh), 0.0f,  pad, c.r, c.g, c.b, c.a, halfW, 2.0f });
+    g_verts->push_back({ ToNdcX(bx, sw), ToNdcY(by, sh), len,   pad, c.r, c.g, c.b, c.a, halfW, 2.0f });
+    g_verts->push_back({ ToNdcX(cx, sw), ToNdcY(cy, sh), len,  -pad, c.r, c.g, c.b, c.a, halfW, 2.0f });
+    g_verts->push_back({ ToNdcX(ax, sw), ToNdcY(ay, sh), 0.0f,  pad, c.r, c.g, c.b, c.a, halfW, 2.0f });
+    g_verts->push_back({ ToNdcX(cx, sw), ToNdcY(cy, sh), len,  -pad, c.r, c.g, c.b, c.a, halfW, 2.0f });
+    g_verts->push_back({ ToNdcX(ex, sw), ToNdcY(ey, sh), 0.0f, -pad, c.r, c.g, c.b, c.a, halfW, 2.0f });
 }
 
 float MeasureText(FontId id, const char* text) noexcept {
@@ -656,7 +659,7 @@ void BuildOverlayGeometry(
     float s,
     float sw,
     float sh) noexcept {
-    g_verts.clear();
+    g_verts->clear();
     UpdateLatchedSnapshot(live, liveMv);
     const HudSnapshot& num  = g_latchedSnap;
     const MvGpuTimings& mv  = g_latchedMv;
@@ -930,10 +933,10 @@ void RenderHudOverlay(void* swapChainPtr) noexcept {
     const MvGpuTimings liveMv = GetMvGpuTimings();
     BuildOverlayGeometry(snap, liveMv, banner, customToast, hasCustomToast, uiScale, sw, sh);
 
-    if (!g_verts.empty()) {
+    if (!g_verts->empty()) {
         D3D11_MAPPED_SUBRESOURCE mapped{};
         if (SUCCEEDED(ctx->Map(g_vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped))) {
-            std::memcpy(mapped.pData, g_verts.data(), g_verts.size() * sizeof(HudVertex));
+            std::memcpy(mapped.pData, g_verts->data(), g_verts->size() * sizeof(HudVertex));
             ctx->Unmap(g_vb, 0);
 
             SavedD3dState saved{};
@@ -958,7 +961,7 @@ void RenderHudOverlay(void* swapChainPtr) noexcept {
             ctx->DSSetShader(nullptr, nullptr, 0);
             ctx->PSSetShaderResources(0, 1, &g_fontSrv);
             ctx->PSSetSamplers(0, 1, &g_sampler);
-            ctx->Draw(static_cast<UINT>(g_verts.size()), 0);
+            ctx->Draw(static_cast<UINT>(g_verts->size()), 0);
 
             saved.Restore(ctx);
         }
