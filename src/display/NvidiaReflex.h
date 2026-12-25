@@ -37,6 +37,12 @@ void NotifyNvidiaReflexPresentEnd() noexcept;
 // Returns true if msg matched the registered PCLStats ping message.
 bool HandleNvidiaReflexWindowMessage(unsigned int msg) noexcept;
 
+// Suppresses NVAPI Reflex sleep and latency markers across swapchain mode/buffer transitions
+// (SetFullscreenState, ResizeBuffers, ResizeTarget) so neither Thread 1 nor WndProc pings
+// re-enter the driver mid-transition.
+void BeginNvidiaReflexSwapChainTransition() noexcept;
+void EndNvidiaReflexSwapChainTransition() noexcept;
+
 // Disables Reflex sleep mode and releases NVAPI / D3D11 device references cleanly.
 // Must avoid FreeLibrary / COM Release under DllMain loader lock when inDllMain is true.
 

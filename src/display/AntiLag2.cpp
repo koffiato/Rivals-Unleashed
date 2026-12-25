@@ -621,11 +621,47 @@ void SyncAntiLag2StateAfterPresent(IUnknown* pSwapChain) noexcept {
     }
 }
 
-void BeginAntiLag2SwapChainTransition() noexcept {
+void BeginAntiLag2SwapChainTransition(IUnknown* pSwapChain) noexcept {
     g_swapChainTransitionDepth.fetch_add(1u, std::memory_order_acq_rel);
     // Wait briefly for any in-flight Client::update driver wait to exit before DXGI enters
     // ResizeBuffers or SetFullscreenState (bounded so a stalled main thread cannot deadlock).
     (void)ru::hooks::DrainActiveCalls(g_activeWaitCalls, kTransitionDrainMs);
+
+    if (!g_available.load(std::memory_order_acquire) ||
+        !g_appliedEnabled.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    // Non-blocking lock acquisition: if Thread 1 is still stalled inside UpdateAntiLagStateDx11
+    // after the bounded drain, never deadlock Dx11Render waiting on g_apiCallLock.
+    if (TryAcquireSRWLockExclusive(&g_apiCallLock) == 0) {
+        return;
+    }
+    IAmdDxExtAntiLagApi* api = g_api.load(std::memory_order_acquire);
+    if (api && g_available.load(std::memory_order_acquire) &&
+        g_appliedEnabled.load(std::memory_order_relaxed)) {
+        FlushD3d11ContextFromSwapChainSeh(pSwapChain);
+
+        AntiLag2ApiDataV1 data{};
+        data.uiSize             = sizeof(data);
+        data.uiVersion          = 1u;
+        data.eMode              = 2u;
+        data.sControlStr        = nullptr;
+        data.uiControlStrLength = 0u;
+        data.maxFPS             = 0u;
+
+        const HRESULT hr = CallUpdateAntiLagStateSeh(api, &data);
+        if (SUCCEEDED(hr)) {
+            g_appliedStateValid.store(true, std::memory_order_release);
+            g_appliedEnabled.store(false, std::memory_order_release);
+            g_appliedMaxFps.store(0u, std::memory_order_release);
+            g_disengagedByFocus         = true;
+            g_foregroundStableSinceTick = 0ULL;
+            g_stateTransitionPending.store(false, std::memory_order_release);
+            ru::log::Debug("AntiLag2: disengaged (eMode=2) for swapchain transition.");
+        }
+    }
+    ReleaseSRWLockExclusive(&g_apiCallLock);
 }
 
 void EndAntiLag2SwapChainTransition() noexcept {

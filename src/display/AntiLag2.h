@@ -47,7 +47,7 @@ void SetAntiLag2PresentOccluded(bool occluded) noexcept;
 void NotifyAntiLag2WindowActive(bool active) noexcept;
 void SyncAntiLag2StateBeforePresent(IUnknown* pSwapChain) noexcept;
 void SyncAntiLag2StateAfterPresent(IUnknown* pSwapChain) noexcept;
-void BeginAntiLag2SwapChainTransition() noexcept;
+void BeginAntiLag2SwapChainTransition(IUnknown* pSwapChain = nullptr) noexcept;
 void EndAntiLag2SwapChainTransition() noexcept;
 
 } // namespace ru::display
