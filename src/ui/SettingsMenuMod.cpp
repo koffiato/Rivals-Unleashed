@@ -536,7 +536,12 @@ void SetProfileFloatSeh(int categoryIndex, const char* uniqueId, float value) no
     fn(cat, uniqueId, value);
 }
 
+std::atomic<bool> g_headphonesSlotPatched{false};
+
 bool EnsureHeadphonesDacSlotPatchedSeh() noexcept {
+    if (g_headphonesSlotPatched.load(std::memory_order_acquire)) {
+        return true;
+    }
     if (!mem::IsMemoryReadable(kAddrSpeakerCountToDacMode, 9 * sizeof(uint32_t))) {
         return false;
     }
@@ -554,8 +559,12 @@ bool EnsureHeadphonesDacSlotPatchedSeh() noexcept {
         return false;
     }
     if (slot3 != 6U) {
-        WriteFieldSafe<uint32_t>(kAddrSpeakerCountToDacMode + 3 * sizeof(uint32_t), 6U);
+        if (!ru::seh::WriteFieldSafeNoProtect<uint32_t>(
+                kAddrSpeakerCountToDacMode + 3 * sizeof(uint32_t), 6U)) {
+            return false;
+        }
     }
+    g_headphonesSlotPatched.store(true, std::memory_order_release);
     return true;
 }
 
@@ -1696,6 +1705,11 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         const int nextIdx = std::clamp(curIdx + delta, 0, 3);
         cfg.speakers = static_cast<AudioSpeakersMode>(nextIdx);
         Config::Update(cfg);
+        static constexpr const char* kSpeakerLabels[4] = {
+            "Stereo", "Headphones", "5.1 Surround", "7.1 Surround",
+        };
+        log::Info("SettingsMenuMod: Audio Speakers changed -> %s.", kSpeakerLabels[nextIdx]);
+        log::Flush();
         ApplyAudioSpeakersLiveSeh(cfg.speakers);
         return;
     }

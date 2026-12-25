@@ -37,6 +37,43 @@ constexpr uintptr_t kAddrHrtfEncoderProcess    = 0x14100D5C0ULL;
 constexpr uintptr_t kAddrHrtfEncoderProcessEnd = 0x14100D61CULL; // .pdata Chunk 1 (chained 0x14100D5C0..0x14100DCC2)
 constexpr uintptr_t kAddrSendProcess           = 0x14103C750ULL;
 constexpr uintptr_t kAddrSendProcessEnd        = 0x14103C798ULL; // .pdata Chunk 1 (chained 0x14103C750..0x14103CA62)
+constexpr uintptr_t kAddrDacSetSpeakerMode     = 0x14101C5A0ULL;
+constexpr uintptr_t kAddrDacSetSpeakerModeEnd  = 0x14101C5DAULL; // .pdata Root Chunk 1 (chained 0x14101C5A0..0x14101C825)
+constexpr uintptr_t kAddrDacReleaseDsBuffers   = 0x14101B260ULL;
+constexpr uintptr_t kAddrDacReleaseDsBuffersEnd = 0x14101B2C6ULL; // .pdata single chunk
+constexpr uintptr_t kAddrDacSetupHrtf          = 0x14101A1E0ULL; // .pdata Root Chunk 1 (0x14101A1E0..0x14101A21A)
+
+constexpr uintptr_t kAddrDacHardwareState      = 0x141DF2314ULL; // uint32_t (0=stopped, 1=DS active, 2=null)
+constexpr uintptr_t kAddrSupportedDacModes     = 0x141DF2330ULL; // uint32_t[6]
+constexpr uintptr_t kAddrSupportedDacModeCount = 0x141DF2348ULL; // uint8_t
+constexpr uintptr_t kAddrAudioOutputChannels   = 0x141DF2349ULL; // uint8_t
+constexpr uintptr_t kAddrDacFadeInFlag         = 0x141DF234AULL; // uint8_t
+constexpr uintptr_t kAddrModeToChannels        = 0x1417226A8ULL; // uint8_t[7]: {1,2,4,6,8,2,2}
+
+constexpr size_t kOffDacChannelCount        = 0x51ULL;  // uint8_t
+constexpr size_t kOffDacHrtfFilter          = 0xB8ULL;  // void*
+constexpr size_t kOffDacResamplerHistOff    = 0xDEULL;  // uint16_t
+constexpr size_t kOffDacSecondaryBuf8       = 0x160ULL; // IDirectSoundBuffer8*
+constexpr size_t kOffDacNullOutputFallback  = 0x19EULL; // uint8_t
+constexpr size_t kOffDsBufVtableStop        = 0x90ULL;  // IDirectSoundBuffer::Stop (slot 18)
+
+constexpr uint8_t kExpectedSetSpeakerModePrologue[24] = {
+    0x40, 0x53,
+    0x55,
+    0x56,
+    0x48, 0x83, 0xEC, 0x40,
+    0x48, 0x8B, 0x05, 0xD1, 0xCB, 0x9F, 0x00,
+    0x48, 0x33, 0xC4,
+    0x48, 0x89, 0x44, 0x24, 0x38,
+    0x48,
+};
+
+constexpr uint8_t kExpectedReleaseDsBuffersPrologue[16] = {
+    0x40, 0x53,
+    0x48, 0x83, 0xEC, 0x20,
+    0x48, 0x8B, 0xD9,
+    0x48, 0x8B, 0x89, 0x60, 0x01, 0x00, 0x00,
+};
 
 // Exact 22-byte prologue at 0x14100D5C0..0x14100D5D5:
 //   0x14100D5C0: mov dword ptr [rsp + 0x18], r8d   (44 89 44 24 18)
@@ -121,12 +158,13 @@ constexpr uint32_t kFourCCCo10 = 0x436F3130U; // 'Co10'
 constexpr size_t kOffSubMixBuf          = 0x78ULL; // float*
 constexpr size_t kOffSubMixChannels     = 0x80ULL; // uint8_t
 
-constexpr size_t kOffSendGain           = 0x58ULL; // float
-constexpr size_t kOffSendTargetMixBuf   = 0x80ULL; // float*
-constexpr size_t kOffSendTargetChannels = 0x88ULL; // uint8_t
-constexpr size_t kOffSendPrevGain       = 0xC0ULL; // float
-constexpr size_t kOffSendFirstBlockFlag = 0xC4ULL; // uint8_t
-constexpr size_t kOffSendWasMuted       = 0xC5ULL; // uint8_t
+constexpr size_t kOffSendGain             = 0x58ULL; // float
+constexpr size_t kOffSendTargetConnection = 0x70ULL; // void* (NULL when disconnected)
+constexpr size_t kOffSendTargetMixBuf     = 0x80ULL; // float*
+constexpr size_t kOffSendTargetChannels   = 0x88ULL; // uint8_t
+constexpr size_t kOffSendPrevGain         = 0xC0ULL; // float
+constexpr size_t kOffSendFirstBlockFlag   = 0xC4ULL; // uint8_t
+constexpr size_t kOffSendWasMuted         = 0xC5ULL; // uint8_t
 
 constexpr size_t kOffRouteSourceChannel = 0x60ULL; // uint32_t
 constexpr size_t kOffRouteTargetChannel = 0x68ULL; // uint32_t (vanilla bug: 5 -> fix: 7)
@@ -261,6 +299,8 @@ alignas(64) Tier2DryState        g_tier2{};
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline> g_hrtfEncoderHook{};
 ru::NoDestruct<SafetyHookInline> g_sendProcessHook{};
+ru::NoDestruct<SafetyHookInline> g_setSpeakerModeHook{};
+ru::NoDestruct<SafetyHookInline> g_releaseDsBufsHook{};
 std::atomic<bool>     g_hookInstalled{false};
 std::atomic<bool>     g_sendHookInstalled{false};
 std::atomic<bool>     g_enabled{false};
@@ -271,6 +311,22 @@ std::atomic<bool>     g_refreshBusy{false};
 std::atomic<uint32_t> g_sendPollDiv{0};
 std::atomic<int64_t>  g_lastRefreshQpc{0};
 std::atomic<bool>     g_lfePatchedByUs{false};
+
+// Seqlock-protected speaker switch and first-active HRTF diagnostics logged off the audio thread.
+struct SpeakerSwitchDiag {
+    uint32_t reqMode     = 0u;
+    uint32_t oldMode     = 0u;
+    uint32_t newMode     = 0u;
+    uint8_t  oldChannels = 0u;
+    uint8_t  newChannels = 0u;
+    uint8_t  fastPath    = 0u;
+    uint8_t  hrtfReady   = 0u;
+};
+SpeakerSwitchDiag     g_speakerDiag{};
+std::atomic<uint32_t> g_speakerDiagSeq{0u};
+std::atomic<uint32_t> g_lastLoggedSpeakerDiagSeq{0u};
+std::atomic<uint32_t> g_hrtfFirstActivePack{0u}; // 0=pending, else packed (1 | inCh<<8 | outCh<<16 | tier2<<24)
+std::atomic<bool>     g_loggedFirstHrtf{false};
 
 // Audio-thread-only state (V00 HrtfEncoder::Process serial mixer thread):
 const EaHrtfEncoderHeader* g_lastEncoder      = nullptr;
@@ -342,14 +398,15 @@ float ReadCompressorGain(const uint8_t* comp) noexcept {
 }
 
 struct SendBypassParams {
-    uint8_t               pauseState = kVoicePauseStateRunning;
-    uint8_t               muteFlag   = 0U;
-    uint8_t               firstBlock = 0U;
-    uint8_t               wasMuted   = 0U;
-    float                 sendGain   = 0.0f;
-    float                 prevGain   = 0.0f;
-    const float*          inData     = nullptr;
-    uint16_t              inStride   = 0U;
+    uint8_t               pauseState         = kVoicePauseStateRunning;
+    uint8_t               muteFlag           = 0U;
+    uint8_t               firstBlock         = 0U;
+    uint8_t               wasMuted           = 0U;
+    uint8_t               targetDisconnected = 0U;
+    float                 sendGain           = 0.0f;
+    float                 prevGain           = 0.0f;
+    const float*          inData             = nullptr;
+    uint16_t              inStride           = 0U;
 };
 
 // SEH-protected read of MasterPatch_HP2 downstream gain/compressor targets.
@@ -409,6 +466,14 @@ bool TryReadSendBypassParamsSeh(
         // Live mode guard: instant click-free passthrough whenever Dac is NOT in MODE_HRTF (6).
         if (!t.dacModePtr || *t.dacModePtr != kDacModeHrtf) {
             return false;
+        }
+
+        // Match stock Send::Process (0x14103C781): when targetConnection (+0x70) is NULL,
+        // set rampReset (+0xC4) = 1 and return without mixing.
+        if (*reinterpret_cast<const void* const*>(self + kOffSendTargetConnection) == nullptr) {
+            *reinterpret_cast<uint8_t*>(const_cast<uint8_t*>(self) + kOffSendFirstBlockFlag) = 1U;
+            out.targetDisconnected = 1U;
+            return true;
         }
 
         const uint8_t* const voice = *reinterpret_cast<const uint8_t* const*>(self + kOffPlugInVoice);
@@ -975,6 +1040,337 @@ struct ScopedSendCallGuard {
     ScopedSendCallGuard& operator=(const ScopedSendCallGuard&) = delete;
 };
 
+struct HrtfCallParams {
+    uint32_t        inChannels = 0u;
+    uint32_t        numTaps    = 0u;
+    EaSampleBuffer** inBufSlot = nullptr;
+    EaSampleBuffer** outBufSlot = nullptr;
+    EaSampleBuffer* inBuf      = nullptr;
+    EaSampleBuffer* outBuf     = nullptr;
+    float*          inData     = nullptr;
+    float*          outData    = nullptr;
+    uint16_t        inStride   = 0u;
+    uint16_t        outStride  = 0u;
+};
+
+bool TryReadHrtfCallParamsSeh(EaHrtfEncoderHeader* self, uint8_t* ctx, HrtfCallParams& out) noexcept {
+    out = HrtfCallParams{};
+    __try {
+        out.inChannels = self->numInputChannels;
+        out.numTaps    = self->numTaps;
+        out.inBufSlot  = reinterpret_cast<EaSampleBuffer**>(ctx + kOffMixContextInBuf);
+        out.outBufSlot = reinterpret_cast<EaSampleBuffer**>(ctx + kOffMixContextOutBuf);
+        out.inBuf      = *out.inBufSlot;
+        out.outBuf     = *out.outBufSlot;
+        if (out.inBuf && IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.inBuf))) {
+            out.inData   = out.inBuf->data;
+            out.inStride = out.inBuf->channelStride;
+        }
+        if (out.outBuf && IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.outBuf))) {
+            out.outData   = out.outBuf->data;
+            out.outStride = out.outBuf->channelStride;
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void TrySwapHrtfBufSlotsSeh(uint8_t* ctx) noexcept {
+    __try {
+        auto** const inBufSlot  = reinterpret_cast<EaSampleBuffer**>(ctx + kOffMixContextInBuf);
+        auto** const outBufSlot = reinterpret_cast<EaSampleBuffer**>(ctx + kOffMixContextOutBuf);
+        EaSampleBuffer* const inBuf  = *inBufSlot;
+        EaSampleBuffer* const outBuf = *outBufSlot;
+        *inBufSlot  = outBuf;
+        *outBufSlot = inBuf;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void StopDirectSoundBufferSeh(void* dsBuf8) noexcept {
+    const auto bufAddr = reinterpret_cast<uintptr_t>(dsBuf8);
+    if (!IsPlausibleUserPtr(bufAddr)) {
+        return;
+    }
+    __try {
+        const uintptr_t vft = *reinterpret_cast<const uintptr_t*>(bufAddr);
+        if (!IsPlausibleUserPtr(vft)) {
+            return;
+        }
+        using FnDsBufStop = HRESULT(__stdcall*)(void*);
+        const auto stopFn = *reinterpret_cast<const FnDsBufStop*>(vft + kOffDsBufVtableStop);
+        if (IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(stopFn))) {
+            (void)stopFn(dsBuf8);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+void PublishSpeakerSwitchDiag(const SpeakerSwitchDiag& rec) noexcept {
+    const uint32_t seq = g_speakerDiagSeq.load(std::memory_order_relaxed);
+    g_speakerDiagSeq.store(seq + 1U, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    g_speakerDiag = rec;
+    g_speakerDiagSeq.store(seq + 2U, std::memory_order_release);
+}
+
+struct DacSpeakerModeSnapshot {
+    uint8_t* dac             = nullptr;
+    uint32_t requestedMode   = 0u;
+    uint32_t oldMode         = 0u;
+    uint32_t dacState        = 0u;
+    uint8_t  modeCount       = 0u;
+    uint8_t  oldChannels     = 0u;
+    uint8_t  nullFallback    = 0u;
+    uint8_t  dacChannelCount = 0u;
+    uint16_t resamplerOff    = 0u;
+    void*    dsBuf8          = nullptr;
+    void*    hrtfEncoder     = nullptr;
+    void*    hrtfFilter      = nullptr;
+    uint32_t supportedModes[6]{};
+};
+
+bool TryReadDacSpeakerModeSnapshotSeh(uint8_t* cmd, DacSpeakerModeSnapshot& out) noexcept {
+    out = DacSpeakerModeSnapshot{};
+    if (!cmd || !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(cmd))) {
+        return false;
+    }
+    __try {
+        uint8_t* const dac = *reinterpret_cast<uint8_t* const*>(cmd + 0x08ULL);
+        if (!dac || !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(dac))) {
+            return false;
+        }
+        out.dac             = dac;
+        out.requestedMode   = *reinterpret_cast<const uint32_t*>(cmd + 0x10ULL);
+        out.oldMode         = *reinterpret_cast<const uint32_t*>(dac + kOffDacOutputMode);
+        out.dacState        = *reinterpret_cast<const uint32_t*>(kAddrDacHardwareState);
+        out.modeCount       = *reinterpret_cast<const uint8_t*>(kAddrSupportedDacModeCount);
+        out.oldChannels     = *reinterpret_cast<const uint8_t*>(kAddrAudioOutputChannels);
+        out.nullFallback    = *(dac + kOffDacNullOutputFallback);
+        out.dacChannelCount = *(dac + kOffDacChannelCount);
+        out.resamplerOff    = *reinterpret_cast<const uint16_t*>(dac + kOffDacResamplerHistOff);
+        out.dsBuf8          = *reinterpret_cast<void* const*>(dac + kOffDacSecondaryBuf8);
+        out.hrtfEncoder     = *reinterpret_cast<void* const*>(dac + kOffDacHrtfEncoder);
+        out.hrtfFilter      = *reinterpret_cast<void* const*>(dac + kOffDacHrtfFilter);
+        const uint8_t cnt = (out.modeCount <= 6U) ? out.modeCount : 0U;
+        for (uint8_t i = 0; i < cnt; ++i) {
+            out.supportedModes[i] =
+                *reinterpret_cast<const uint32_t*>(kAddrSupportedDacModes + static_cast<size_t>(i) * 4U);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool TryApplySameChannelSpeakerModeSeh(
+    const DacSpeakerModeSnapshot& snap,
+    uint32_t resolvedMode,
+    bool runSetupHrtf) noexcept {
+    __try {
+        *reinterpret_cast<uint32_t*>(snap.dac + kOffDacOutputMode) = resolvedMode;
+        *reinterpret_cast<uint8_t*>(kAddrDacFadeInFlag) = 1U;
+        if (runSetupHrtf) {
+            using FnDacSetupHrtf = void(__fastcall*)(void*);
+            reinterpret_cast<FnDacSetupHrtf>(kAddrDacSetupHrtf)(snap.dac);
+        }
+        if (snap.resamplerOff >= 0x200U && snap.resamplerOff <= 0x400U) {
+            std::memset(snap.dac + snap.resamplerOff, 0, 0x100U);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool TryClampCmdSpeakerModeSeh(uint8_t* cmd, uint32_t resolvedMode) noexcept {
+    __try {
+        *reinterpret_cast<uint32_t*>(cmd + 0x10ULL) = resolvedMode;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool TryReadDacSecondaryBufSeh(const uint8_t* dac, void*& outBuf) noexcept {
+    outBuf = nullptr;
+    if (!dac || !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(dac))) {
+        return false;
+    }
+    __try {
+        outBuf = *reinterpret_cast<void* const*>(dac + kOffDacSecondaryBuf8);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outBuf = nullptr;
+        return false;
+    }
+}
+
+bool TryReadModeToChannelsSeh(uint32_t mode, uint8_t& outChannels) noexcept {
+    outChannels = 0U;
+    if (mode > 6U) {
+        return false;
+    }
+    __try {
+        outChannels = *reinterpret_cast<const uint8_t*>(kAddrModeToChannels + mode);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        outChannels = 0U;
+        return false;
+    }
+}
+
+void __fastcall Hooked_DacReleaseDirectSoundBuffers(uint8_t* dac) {
+    ScopedAudioCallGuard callGuard;
+    void* dsBuf8 = nullptr;
+    if (TryReadDacSecondaryBufSeh(dac, dsBuf8) && dsBuf8) {
+        StopDirectSoundBufferSeh(dsBuf8);
+    }
+    if (*g_releaseDsBufsHook) {
+        g_releaseDsBufsHook->call<void>(dac);
+    }
+}
+
+// Intercepts Dac::SetSpeakerMode (0x14101C5A0). Must return command slot stride 0x18.
+// Skips DirectSound teardown/recreation when channel count is unchanged (Stereo 2ch <-> Headphones 2ch),
+// and stops the active IDirectSoundBuffer8 before Release() on real channel-count changes.
+uint32_t __fastcall Hooked_DacSetSpeakerMode(uint8_t* cmd) {
+    ScopedAudioCallGuard callGuard;
+    auto callOrig = [&](uint8_t* c) noexcept -> uint32_t {
+        return (*g_setSpeakerModeHook) ? g_setSpeakerModeHook->call<uint32_t>(c) : 0x18U;
+    };
+
+    DacSpeakerModeSnapshot snap{};
+    if (!TryReadDacSpeakerModeSnapshotSeh(cmd, snap) ||
+        snap.modeCount == 0U || snap.modeCount > 6U) {
+        return callOrig(cmd);
+    }
+
+    static constexpr uint32_t kPriorityOrder[6] = {4U, 3U, 2U, 1U, 6U, 0U};
+    uint32_t startIdx = 0U;
+    for (uint32_t i = 0U; i < 6U; ++i) {
+        if (snap.requestedMode == kPriorityOrder[i]) {
+            startIdx = i;
+            break;
+        }
+    }
+    uint32_t resolvedMode = snap.oldMode;
+    bool matched = false;
+    for (uint32_t i = startIdx; i < 6U && !matched; ++i) {
+        for (uint8_t j = 0U; j < snap.modeCount; ++j) {
+            if (kPriorityOrder[i] == snap.supportedModes[j]) {
+                resolvedMode = kPriorityOrder[i];
+                matched = true;
+                break;
+            }
+        }
+    }
+    if (resolvedMode > 6U) {
+        return callOrig(cmd);
+    }
+
+    uint8_t newChannels = 0U;
+    if (!TryReadModeToChannelsSeh(resolvedMode, newChannels)) {
+        return callOrig(cmd);
+    }
+
+    const bool hrtfStateValid =
+        (snap.hrtfFilter != nullptr) &&
+        (snap.hrtfEncoder != nullptr) &&
+        (snap.dacChannelCount >= 2U);
+
+    // If HRTF was requested but hardware is mono-only or HRTF pointers are invalid,
+    // pick a non-HRTF fallback mode (prefer Stereo=1, then oldMode if != 6, then any supported != 6)
+    // so neither our fast path nor stock Dac::SetSpeakerMode (0x14101C7E0) enters MODE_HRTF.
+    const bool rejectHrtf =
+        (snap.requestedMode == kDacModeHrtf) && (newChannels < 2U || !hrtfStateValid);
+    if (rejectHrtf && resolvedMode == kDacModeHrtf) {
+        uint32_t fallbackMode = (snap.oldMode != kDacModeHrtf && snap.oldMode <= 6U) ? snap.oldMode : 1U;
+        bool foundFallback = false;
+        for (uint8_t j = 0U; j < snap.modeCount; ++j) {
+            if (snap.supportedModes[j] == 1U) {
+                fallbackMode = 1U;
+                foundFallback = true;
+                break;
+            }
+        }
+        if (!foundFallback) {
+            for (uint8_t j = 0U; j < snap.modeCount; ++j) {
+                if (snap.supportedModes[j] != kDacModeHrtf && snap.supportedModes[j] <= 6U) {
+                    fallbackMode = snap.supportedModes[j];
+                    foundFallback = true;
+                    break;
+                }
+            }
+        }
+        resolvedMode = fallbackMode;
+        if (!TryReadModeToChannelsSeh(resolvedMode, newChannels)) {
+            return callOrig(cmd);
+        }
+    }
+
+    // Fast path: keep existing DirectSound device/buffer running when channel count is unchanged.
+    const bool sameChannelFastPath =
+        (snap.dacState == 1U) &&
+        (snap.nullFallback == 0U) &&
+        (snap.dsBuf8 != nullptr) &&
+        (snap.oldChannels == newChannels) &&
+        (newChannels >= 1U);
+
+    if (sameChannelFastPath) {
+        uint32_t finalMode = resolvedMode;
+        bool runSetupHrtf = false;
+        if (!rejectHrtf && snap.requestedMode == kDacModeHrtf && snap.oldMode != kDacModeHrtf &&
+            newChannels >= 2U && hrtfStateValid) {
+            finalMode = kDacModeHrtf;
+            runSetupHrtf = true;
+        }
+        if ((snap.oldMode == kDacModeHrtf) != (finalMode == kDacModeHrtf)) {
+            g_binauralDsp.Reset();
+        }
+        if (TryApplySameChannelSpeakerModeSeh(snap, finalMode, runSetupHrtf)) {
+            SpeakerSwitchDiag diag{};
+            diag.reqMode     = snap.requestedMode;
+            diag.oldMode     = snap.oldMode;
+            diag.newMode     = finalMode;
+            diag.oldChannels = snap.oldChannels;
+            diag.newChannels = newChannels;
+            diag.fastPath    = 1U;
+            diag.hrtfReady   = hrtfStateValid ? 1U : 0U;
+            PublishSpeakerSwitchDiag(diag);
+            return 0x18U;
+        }
+    }
+
+    if ((snap.oldMode == kDacModeHrtf) != (resolvedMode == kDacModeHrtf)) {
+        g_binauralDsp.Reset();
+    }
+
+    // Full path (channel count changed or hardware output not running): stop active buffer before Release().
+    if (snap.dacState == 1U && snap.dsBuf8 != nullptr) {
+        StopDirectSoundBufferSeh(snap.dsBuf8);
+    }
+
+    // Prevent stock Dac::SetSpeakerMode (0x14101C7E0) from forcing outputMode=6 or calling
+    // Dac::SetupHrtf when mono fallback or missing HRTF pointers would crash/OOB.
+    if (rejectHrtf) {
+        (void)TryClampCmdSpeakerModeSeh(cmd, resolvedMode);
+    }
+
+    SpeakerSwitchDiag diag{};
+    diag.reqMode     = snap.requestedMode;
+    diag.oldMode     = snap.oldMode;
+    diag.newMode     = resolvedMode;
+    diag.oldChannels = snap.oldChannels;
+    diag.newChannels = newChannels;
+    diag.fastPath    = 0U;
+    diag.hrtfReady   = hrtfStateValid ? 1U : 0U;
+    PublishSpeakerSwitchDiag(diag);
+
+    return callOrig(cmd);
+}
+
 // ============================================================================
 // Tier 2 Hook: EA::Audio::Core::Send::Process (0x14103C750)
 // ============================================================================
@@ -1028,6 +1424,9 @@ int __fastcall Hooked_SendProcess(uint8_t* self, uint8_t* ctx, uint8_t forceGain
         }
         return callOrigSend(self, ctx, forceGainJump);
     }
+    if (params.targetDisconnected != 0U) {
+        return 1;
+    }
 
     // Match stock Send::Process (0x14103C763..0x14103C86A) 1-block gain/mute/pause ramping
     // and [self + 0xC0 / 0xC4 / 0xC5] state updates for click-free Alt-Tab mute, SinglePlayerPause
@@ -1039,7 +1438,7 @@ int __fastcall Hooked_SendProcess(uint8_t* self, uint8_t* ctx, uint8_t forceGain
     const float safePrev  = std::isfinite(params.prevGain) ? params.prevGain : params.sendGain;
 
     if (params.pauseState == kVoicePauseStatePaused) {
-        *reinterpret_cast<float*>(self + kOffSendPrevGain) = 0.0f;
+        *reinterpret_cast<float*>(self + kOffSendPrevGain) = params.sendGain;
         *(self + kOffSendFirstBlockFlag) = 0U;
         *(self + kOffSendWasMuted)       = isMuted ? 1U : 0U;
         return 1;
@@ -1062,7 +1461,7 @@ int __fastcall Hooked_SendProcess(uint8_t* self, uint8_t* ctx, uint8_t forceGain
     }
 
     if (startGain == 0.0f && endGain == 0.0f) {
-        *reinterpret_cast<float*>(self + kOffSendPrevGain) = 0.0f;
+        *reinterpret_cast<float*>(self + kOffSendPrevGain) = params.sendGain;
         *(self + kOffSendFirstBlockFlag) = 0U;
         *(self + kOffSendWasMuted)       = isMuted ? 1U : 0U;
         return 1;
@@ -1177,14 +1576,40 @@ void __fastcall Hooked_HrtfEncoderProcess(
         g_wasBypassed = true;
         g_tier2.prevSlotGainInit = false;
         g_tier2.voDuckEnv = 0.0f;
-        callOrigHrtf(self, ctx, outChannels);
         return;
     }
 
-    const uint32_t inChannels = self->numInputChannels;
+    HrtfCallParams callParams{};
+    if (!TryReadHrtfCallParamsSeh(self, ctx, callParams)) {
+        g_tier1FallbackActive.store(true, std::memory_order_release);
+        g_wasBypassed = true;
+        g_tier2.prevSlotGainInit = false;
+        g_tier2.voDuckEnv = 0.0f;
+        return;
+    }
+
+    if (!callParams.inBuf || !callParams.outBuf ||
+        !callParams.inData || !callParams.outData) {
+        g_tier1FallbackActive.store(true, std::memory_order_release);
+        g_wasBypassed = true;
+        g_tier2.prevSlotGainInit = false;
+        g_tier2.voDuckEnv = 0.0f;
+        return;
+    }
+
+    if (outChannels < 2U) {
+        g_tier1FallbackActive.store(true, std::memory_order_release);
+        g_wasBypassed = true;
+        g_tier2.prevSlotGainInit = false;
+        g_tier2.voDuckEnv = 0.0f;
+        TrySwapHrtfBufSlotsSeh(ctx);
+        return;
+    }
+
+    const uint32_t inChannels = callParams.inChannels;
     if (!IsSupportedChannelLayout(inChannels) ||
         !IsSupportedChannelLayout(outChannels) ||
-        self->numTaps != kBank0TapCount) {
+        callParams.numTaps != kBank0TapCount) {
         g_tier1FallbackActive.store(true, std::memory_order_release);
         g_wasBypassed = true;
         g_tier2.prevSlotGainInit = false;
@@ -1218,15 +1643,14 @@ void __fastcall Hooked_HrtfEncoderProcess(
         return;
     }
 
-    auto** const inBufSlot  = reinterpret_cast<EaSampleBuffer**>(ctx + kOffMixContextInBuf);
-    auto** const outBufSlot = reinterpret_cast<EaSampleBuffer**>(ctx + kOffMixContextOutBuf);
-    EaSampleBuffer* const inBuf  = *inBufSlot;
-    EaSampleBuffer* const outBuf = *outBufSlot;
+    auto** const inBufSlot       = callParams.inBufSlot;
+    auto** const outBufSlot      = callParams.outBufSlot;
+    EaSampleBuffer* const inBuf  = callParams.inBuf;
+    EaSampleBuffer* const outBuf = callParams.outBuf;
 
-    if (!inBuf || !outBuf || inBuf == outBuf ||
-        !inBuf->data || !outBuf->data ||
-        inBuf->channelStride < static_cast<uint16_t>(kBlockFrames) ||
-        outBuf->channelStride < static_cast<uint16_t>(kBlockFrames)) {
+    if (inBuf == outBuf ||
+        callParams.inStride < static_cast<uint16_t>(kBlockFrames) ||
+        callParams.outStride < static_cast<uint16_t>(kBlockFrames)) {
         g_tier1FallbackActive.store(true, std::memory_order_release);
         g_wasBypassed = true;
         g_tier2.prevSlotGainInit = false;
@@ -1377,6 +1801,17 @@ void __fastcall Hooked_HrtfEncoderProcess(
         dryAddL,
         dryAddR);
 
+    if (g_hrtfFirstActivePack.load(std::memory_order_relaxed) == 0u) {
+        const uint32_t packed =
+            1u |
+            ((inChannels & 0xFFu) << 8u) |
+            ((outChannels & 0xFFu) << 16u) |
+            ((tier2Active ? 1u : 0u) << 24u);
+        uint32_t expected = 0u;
+        (void)g_hrtfFirstActivePack.compare_exchange_strong(
+            expected, packed, std::memory_order_release, std::memory_order_relaxed);
+    }
+
     // Zero any unused output channels identically to 0x14100DB82..0x14100DC8C.
     if (outChannels > 2U) {
         for (uint32_t ch = 0; ch < outChannels; ++ch) {
@@ -1398,6 +1833,46 @@ void __fastcall Hooked_HrtfEncoderProcess(
 } // namespace
 
 void PollHeadphoneBinauralDiagnostics() noexcept {
+    // Log first active binaural DSP block once at INFO level off the audio thread.
+    const uint32_t firstPack = g_hrtfFirstActivePack.load(std::memory_order_acquire);
+    if (firstPack != 0u && !g_loggedFirstHrtf.exchange(true, std::memory_order_acq_rel)) {
+        try {
+            log::Info(
+                "HeadphoneBinauralFix: first active binaural block (inCh=%u, outCh=%u, tier2=%u).",
+                static_cast<unsigned>((firstPack >> 8u) & 0xFFu),
+                static_cast<unsigned>((firstPack >> 16u) & 0xFFu),
+                static_cast<unsigned>((firstPack >> 24u) & 0x1u));
+        } catch (...) {
+        }
+    }
+
+    // Log speaker mode switches off the audio thread at INFO level.
+    const uint32_t sp1 = g_speakerDiagSeq.load(std::memory_order_acquire);
+    if ((sp1 & 1U) == 0U && sp1 != g_lastLoggedSpeakerDiagSeq.load(std::memory_order_relaxed)) {
+        const SpeakerSwitchDiag snap = g_speakerDiag;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t sp2 = g_speakerDiagSeq.load(std::memory_order_acquire);
+        if (sp1 == sp2) {
+            uint32_t expected = g_lastLoggedSpeakerDiagSeq.load(std::memory_order_relaxed);
+            if (expected != sp1 &&
+                g_lastLoggedSpeakerDiagSeq.compare_exchange_strong(
+                    expected, sp1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                try {
+                    log::Info(
+                        "HeadphoneBinauralFix: Dac::SetSpeakerMode req=%u old=%u new=%u ch=%u->%u fastPath=%u hrtfReady=%u.",
+                        static_cast<unsigned>(snap.reqMode),
+                        static_cast<unsigned>(snap.oldMode),
+                        static_cast<unsigned>(snap.newMode),
+                        static_cast<unsigned>(snap.oldChannels),
+                        static_cast<unsigned>(snap.newChannels),
+                        static_cast<unsigned>(snap.fastPath),
+                        static_cast<unsigned>(snap.hrtfReady));
+                } catch (...) {
+                }
+            }
+        }
+    }
+
     const uint32_t s1 = g_diagSeq.load(std::memory_order_acquire);
     if ((s1 & 1U) != 0U || s1 == g_lastLoggedDiagSeq.load(std::memory_order_relaxed)) {
         return;
@@ -1540,10 +2015,49 @@ void InstallHeadphoneBinauralFix() {
         }
     }
 
+    // Guard Dac::SetSpeakerMode (0x14101C5A0) and Dac::releaseDirectSoundBuffers (0x14101B260)
+    // to skip unnecessary DirectSound teardown on same-channel switches (Stereo <-> Headphones)
+    // and stop playing secondary buffers before Release().
+    bool setModeOk = false;
+    if (VerifyPdataFunctionBounds(kAddrDacSetSpeakerMode, kAddrDacSetSpeakerModeEnd) &&
+        mem::IsMemoryReadable(kAddrDacSetSpeakerMode, sizeof(kExpectedSetSpeakerModePrologue)) &&
+        std::memcmp(
+            reinterpret_cast<const void*>(kAddrDacSetSpeakerMode),
+            kExpectedSetSpeakerModePrologue,
+            sizeof(kExpectedSetSpeakerModePrologue)) == 0) {
+        setModeOk = ru::hooks::InstallInlineHook(
+            g_setSpeakerModeHook,
+            kAddrDacSetSpeakerMode,
+            reinterpret_cast<void*>(&Hooked_DacSetSpeakerMode),
+            "Dac::SetSpeakerMode");
+    } else {
+        log::Warn("HeadphoneBinauralFix: .pdata or prologue mismatch for Dac::SetSpeakerMode @ 0x%llX.",
+                  static_cast<unsigned long long>(kAddrDacSetSpeakerMode));
+    }
+
+    bool releaseBufsOk = false;
+    if (VerifyPdataFunctionBounds(kAddrDacReleaseDsBuffers, kAddrDacReleaseDsBuffersEnd) &&
+        mem::IsMemoryReadable(kAddrDacReleaseDsBuffers, sizeof(kExpectedReleaseDsBuffersPrologue)) &&
+        std::memcmp(
+            reinterpret_cast<const void*>(kAddrDacReleaseDsBuffers),
+            kExpectedReleaseDsBuffersPrologue,
+            sizeof(kExpectedReleaseDsBuffersPrologue)) == 0) {
+        releaseBufsOk = ru::hooks::InstallInlineHook(
+            g_releaseDsBufsHook,
+            kAddrDacReleaseDsBuffers,
+            reinterpret_cast<void*>(&Hooked_DacReleaseDirectSoundBuffers),
+            "Dac::releaseDirectSoundBuffers");
+    } else {
+        log::Warn("HeadphoneBinauralFix: .pdata or prologue mismatch for Dac::releaseDirectSoundBuffers @ 0x%llX.",
+                  static_cast<unsigned long long>(kAddrDacReleaseDsBuffers));
+    }
+
     log::Info(
-        "HeadphoneBinauralFix: installed (HrtfEncoder::Process=0x%llX, Send::Process=%s).",
+        "HeadphoneBinauralFix: installed (HrtfEncoder::Process=0x%llX, Send::Process=%s, SetSpeakerMode=%d, ReleaseDsBufs=%d).",
         static_cast<unsigned long long>(kAddrHrtfEncoderProcess),
-        sendHookActive ? "0x14103C750" : "inactive");
+        sendHookActive ? "0x14103C750" : "inactive",
+        setModeOk ? 1 : 0,
+        releaseBufsOk ? 1 : 0);
 }
 
 } // namespace ru::audio
