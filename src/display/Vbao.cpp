@@ -889,6 +889,7 @@ struct DeferredHbaoInitState {
 };
 
 SRWLOCK               g_deferredHbaoLock = SRWLOCK_INIT;
+SRWLOCK               g_hbaoSystemLock   = SRWLOCK_INIT;
 DeferredHbaoInitState g_deferredHbao{};
 
 ru::seh::FaultSite g_vbaoSehFault{"Vbao::MemoryAccess"};
@@ -1838,7 +1839,18 @@ void ClearDeferredHbaoInit() noexcept {
 void __fastcall Hooked_HbaoSystemInit(void* arena, void* assetPtr, uint32_t viewCount, const HbaoViewSize* sizes) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
 
-    const bool canDefer = (viewCount >= 1u && viewCount <= kMaxSavedHbaoViews && sizes != nullptr);
+    bool validDims = (arena != nullptr && assetPtr != nullptr &&
+                      viewCount >= 1u && viewCount <= kMaxSavedHbaoViews && sizes != nullptr);
+    if (validDims) {
+        for (uint32_t i = 0u; i < viewCount; ++i) {
+            if (sizes[i].width < 16u || sizes[i].width > 16384u ||
+                sizes[i].height < 16u || sizes[i].height > 16384u) {
+                validDims = false;
+                break;
+            }
+        }
+    }
+    const bool canDefer = validDims;
     void* oldAsset = nullptr;
     if (canDefer) {
         AddRefHbaoAsset(assetPtr);
@@ -1861,14 +1873,18 @@ void __fastcall Hooked_HbaoSystemInit(void* arena, void* assetPtr, uint32_t view
         !g_shuttingDown.load(std::memory_order_acquire) &&
         g_vbaoEnabled.load(std::memory_order_acquire) &&
         *g_hbaoDestroyHook) {
+        AcquireSRWLockExclusive(&g_hbaoSystemLock);
         g_hbaoDestroyHook->call<void>();
+        ReleaseSRWLockExclusive(&g_hbaoSystemLock);
         log::Info("Vbao: deferred stock HbaoSystem render targets (%ux%u, %u view(s)) while VBAO is active.",
                   sizes[0].width, sizes[0].height, viewCount);
         return;
     }
 
     if (*g_hbaoInitHook) {
+        AcquireSRWLockExclusive(&g_hbaoSystemLock);
         g_hbaoInitHook->call<void>(arena, assetPtr, viewCount, sizes);
+        ReleaseSRWLockExclusive(&g_hbaoSystemLock);
     }
 }
 
@@ -1876,7 +1892,9 @@ void __fastcall Hooked_HbaoSystemDestroy() {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
     ClearDeferredHbaoInit();
     if (*g_hbaoDestroyHook) {
+        AcquireSRWLockExclusive(&g_hbaoSystemLock);
         g_hbaoDestroyHook->call<void>();
+        ReleaseSRWLockExclusive(&g_hbaoSystemLock);
     }
 }
 
@@ -1897,11 +1915,17 @@ void* EnsureStockHbaoSystemAllocated() noexcept {
     }
     ReleaseSRWLockShared(&g_deferredHbaoLock);
 
-    if (!copy.valid || copy.viewCount == 0u || copy.viewCount > kMaxSavedHbaoViews) {
+    if (!copy.valid || copy.arena == nullptr || copy.assetPtr == nullptr ||
+        copy.viewCount == 0u || copy.viewCount > kMaxSavedHbaoViews) {
+        if (copy.valid) {
+            ReleaseHbaoAsset(copy.assetPtr);
+        }
         return nullptr;
     }
 
+    AcquireSRWLockExclusive(&g_hbaoSystemLock);
     g_hbaoInitHook->call<void>(copy.arena, copy.assetPtr, copy.viewCount, copy.sizes.data());
+    ReleaseSRWLockExclusive(&g_hbaoSystemLock);
     ReleaseHbaoAsset(copy.assetPtr);
 
     uintptr_t created = 0;
@@ -1936,7 +1960,9 @@ void __fastcall Hooked_DrawHbao(void* hbaoSystem, void* dx11RenderCtx, uint32_t 
                     hasSavedInit = g_deferredHbao.valid;
                     ReleaseSRWLockShared(&g_deferredHbaoLock);
                     if (hasSavedInit) {
+                        AcquireSRWLockExclusive(&g_hbaoSystemLock);
                         g_hbaoDestroyHook->call<void>();
+                        ReleaseSRWLockExclusive(&g_hbaoSystemLock);
                         log::Info("Vbao: released stock HbaoSystem render targets after switching to VBAO.");
                     }
                 }
@@ -1956,7 +1982,9 @@ void __fastcall Hooked_DrawHbao(void* hbaoSystem, void* dx11RenderCtx, uint32_t 
         }
     }
 
-    if (hbaoSystem == nullptr && g_lazyHbaoArmed.load(std::memory_order_acquire)) {
+    if (hbaoSystem == nullptr &&
+        !g_vbaoEnabled.load(std::memory_order_acquire) &&
+        g_lazyHbaoArmed.load(std::memory_order_acquire)) {
         hbaoSystem = EnsureStockHbaoSystemAllocated();
     }
     if (hbaoSystem != nullptr && *g_drawHbaoHook) {
