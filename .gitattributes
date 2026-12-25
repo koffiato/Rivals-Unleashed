@@ -18,4 +18,5 @@ LICENSE text eol=lf
 *.ini text eol=crlf
 
 # Binary assets
+*.jxl binary
 *.webp binary
