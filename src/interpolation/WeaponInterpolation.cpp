@@ -11,7 +11,10 @@
 #include "frostbite/Types.h"
 
 #include <windows.h>
+
+#pragma warning(push, 0)
 #include <safetyhook.hpp>
+#pragma warning(pop)
 
 #include <atomic>
 #include <cstddef>
@@ -161,6 +164,14 @@ void* __fastcall Hooked_Weapon_SubDtor(void* subSelf, uintptr_t flags) {
 void InstallWeaponInterpolation() {
     constexpr uintptr_t kAddrWeaponCreateMid      = 0x1408F2878ULL;
     constexpr uintptr_t kAddrWeaponPostPhysicsMid = 0x1408FFD95ULL;
+    static constexpr uint8_t kExpectedWeaponCreateMidBytes[16] = {
+        0xE8, 0x53, 0x90, 0x92, 0xFF, 0x4C, 0x8D, 0x46,
+        0x10, 0x48, 0x8D, 0x15, 0xA8, 0x30, 0x6C, 0x01,
+    };
+    static constexpr uint8_t kExpectedWeaponPostPhysicsMidBytes[15] = {
+        0x48, 0x8B, 0x83, 0xA0, 0x03, 0x00, 0x00, 0x48,
+        0x85, 0xC0, 0x74, 0x0C, 0x48, 0x8B, 0x00,
+    };
     if (!ru::mem::IsMemoryReadable(kAddrWeaponCreateMid, 16) ||
         !ru::hooks::VerifyFunctionPdataContaining(
             kAddrWeaponCreateMid, 0x1408F2830ULL, 0x1408F28BBULL, "WeaponInterpolation::createMid", true) ||
@@ -209,9 +220,11 @@ void InstallWeaponInterpolation() {
 
     // Hook inside sub_1408F2830 (ClientVehicleWeaponEntity creator helper) to register InterpolatedTransform
     // into our SideTable without expanding ClientVehicleWeaponEntity's 0x710 arena allocation.
-    const bool okCreate = tx.AddMid(
+    const bool okCreate = tx.AddMidVerified(
         g_weaponCreateMidHook,
         kAddrWeaponCreateMid,
+        kExpectedWeaponCreateMidBytes,
+        sizeof(kExpectedWeaponCreateMidBytes),
         [](SafetyHookContext& ctx) {
             ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeWeaponCalls);
             auto* entity = reinterpret_cast<ClientVehicleWeaponEntityNative*>(ctx.rdi);
@@ -240,9 +253,11 @@ void InstallWeaponInterpolation() {
         "ClientVehicleWeaponEntity::createMid");
 
     // Hook inside ClientVehicleWeaponEntity::postPhysicsUpdate (0x1408FFD95)
-    const bool okPostPhysics = okCreate && tx.AddMid(
+    const bool okPostPhysics = okCreate && tx.AddMidVerified(
         g_weaponPostPhysicsMidHook,
         kAddrWeaponPostPhysicsMid,
+        kExpectedWeaponPostPhysicsMidBytes,
+        sizeof(kExpectedWeaponPostPhysicsMidBytes),
         [](SafetyHookContext& ctx) {
             ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeWeaponCalls);
             auto* self = reinterpret_cast<ClientVehicleWeaponEntityNative*>(ctx.rbx);
@@ -351,7 +366,7 @@ void InstallWeaponInterpolation() {
     o_weaponDtor.store(reinterpret_cast<WeaponDtorFn>(origDtor), std::memory_order_release);
     g_weaponHooksInstalled.store(true, std::memory_order_release);
 
-    ru::log::Info("WeaponInterpolation installed (arena-safe ClientVehicleWeaponEntity SideTable + MI dtor hooks active).");
+    ru::log::Info("WeaponInterpolation: installed (arena-safe ClientVehicleWeaponEntity SideTable + MI dtor hooks active).");
 }
 
 } // namespace ru::interp
