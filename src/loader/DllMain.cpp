@@ -196,12 +196,14 @@ void InitializeAllSubsystems() {
 
     const Config& cfg = Config::Get();
     log::Info(
-        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, Reflex=%d, WinMode=%d, FlipModel=%d, AA=%d, ResScale=%d, AO=%d, Tonemapper=%d, Lighting=%d, Reflections=%d, ImpulseTriggers=%d, MuteKbRumble=%d, Deadzone=%d%%, SkipPopups=%d, BlazeRedirector=%s, SkipIntro=%d, SPPause=%d, DiscordRP=%d, LogLevel=%s, Watchdog=%d",
+        "Initializing Rivals-Unleashed (%s): MaxFps=%d, VSync=%d, AntiLag2=%d, Reflex=%d, MasterVol=%d, Speakers=%d, WinMode=%d, FlipModel=%d, AA=%d, ResScale=%d, AO=%d, Tonemapper=%d, Lighting=%d, Reflections=%d, ImpulseTriggers=%d, MuteKbRumble=%d, Deadzone=%d%%, SkipPopups=%d, BlazeRedirector=%s, SkipIntro=%d, SPPause=%d, DiscordRP=%d, PhotoMode=%d, PhotoKey=0x%02X, PhotoRes=%d, PhotoCrop=%d, PhotoSens=%.2f, LogLevel=%s, Watchdog=%d",
         GetBuildTargetName(),
         cfg.maxFps,
         cfg.vsync ? 1 : 0,
         cfg.antiLag2 ? 1 : 0,
         static_cast<int>(cfg.nvidiaReflex),
+        cfg.masterVolume,
+        static_cast<int>(cfg.speakers),
         static_cast<int>(cfg.windowMode),
         cfg.useFlipModel ? 1 : 0,
         static_cast<int>(cfg.antiAliasing),
@@ -218,6 +220,11 @@ void InitializeAllSubsystems() {
         cfg.skipIntro ? 1 : 0,
         cfg.singlePlayerPause ? 1 : 0,
         cfg.enableDiscordRichPresence ? 1 : 0,
+        cfg.enablePhotoMode ? 1 : 0,
+        cfg.photoModeKeyboardKey,
+        cfg.photoModeCaptureScale,
+        cfg.photoModeCropToGuide ? 1 : 0,
+        static_cast<double>(cfg.photoModeMouseSensitivity),
         log::FormatLogLevel(cfg.logLevel),
         cfg.hangWatchdog ? 1 : 0);
 
