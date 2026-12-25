@@ -23,6 +23,7 @@
 #include "display/Dx11RhiOpt.h"
 #include "display/HudScalingFix.h"
 #include "display/JitterController.h"
+#include "display/MotionVectors.h"
 #include "display/MotionBlurFix.h"
 #include "display/OcclusionScaleFix.h"
 #include "display/PlanarReflectionOpt.h"
@@ -160,6 +161,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     { "Dx11RhiOpt",                [](const Config&) { display::InstallDx11RhiOpt(); } },
     { "ArOverlayFix",              [](const Config&) { display::InstallArOverlayFix(); } },
     { "JitterController",          [](const Config&) { display::InstallJitterController(); } },
+    { "MotionVectors",             [](const Config&) { display::InstallMotionVectors(); } },
     { "SmaaT2xFix",                [](const Config&) { display::InstallSmaaT2xFix(); } },
     { "TiledLightsFix",            [](const Config&) { display::InstallTiledLightsFix(); } },
     { "PlanarReflectionOpt",       [](const Config&) { display::InstallPlanarReflectionOpt(); } },
