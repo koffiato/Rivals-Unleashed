@@ -13,7 +13,9 @@
 
 #include <windows.h>
 
+#pragma warning(push, 0)
 #include <safetyhook.hpp>
+#pragma warning(pop)
 
 #include <algorithm>
 #include <atomic>
@@ -455,6 +457,8 @@ std::atomic<FnVehAudioEntityDtor>          g_origVehAudioEntityDtor{nullptr};
 std::atomic<bool>                 g_audioPatched{false};
 std::atomic<bool>                 g_primeChunkVerified{false};
 std::atomic<bool>                 g_pendingUiWavePrime{false};
+std::atomic<bool>                 g_loggedDeferredPrime{false};
+std::atomic<bool>                 g_loggedPrePrime{false};
 
 // Verified SoundDataManager & SoundWaveAsset ABI for UI_Playback Priority-7 async pre-priming (NFS14.exe v1.4.0.0 x64):
 // - UI waves (audio/ui/fe/ui_wave_*) use SoundDataPolicy '_CompatWave_' (RequestBehavior=Explicit,
@@ -1958,8 +1962,7 @@ void OnSoundDataMgrPostUpdate(SafetyHookContext& ctx) {
     }
 
     if (primedChunks > 0u) {
-        static std::atomic<bool> loggedDeferredPrime{false};
-        auto emitPrime = !loggedDeferredPrime.exchange(true, std::memory_order_acq_rel) ? &log::Info : &log::Debug;
+        auto emitPrime = !g_loggedDeferredPrime.exchange(true, std::memory_order_acq_rel) ? &log::Info : &log::Debug;
         if (skippedChunks > 0u) {
             emitPrime(
                 "GinsuAudioFix: deferred-primed %u UI SoundWave chunk(s) across %u wave(s) at Priority %u (skipped=%u).",
@@ -2020,8 +2023,7 @@ void OnPreInstantiateUiAudioBlueprint(void* dataBusPtr, const char* rawAssetName
     }
 
     if (primedChunks > 0u) {
-        static std::atomic<bool> loggedPrePrime{false};
-        auto emitPrime = !loggedPrePrime.exchange(true, std::memory_order_acq_rel) ? &log::Info : &log::Debug;
+        auto emitPrime = !g_loggedPrePrime.exchange(true, std::memory_order_acq_rel) ? &log::Info : &log::Debug;
         if (skippedChunks > 0u) {
             emitPrime(
                 "GinsuAudioFix: pre-primed %u UI SoundWave chunk(s) across %u wave(s) from '%s' at Priority %u (skipped=%u).",
