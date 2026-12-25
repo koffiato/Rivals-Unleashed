@@ -1998,6 +1998,23 @@ void SetVbaoEnabled(bool enabled) noexcept {
     g_vbaoEnabled.store(enabled, std::memory_order_release);
 }
 
+VbaoDebugSrv GetVbaoDebugSrv() noexcept {
+    VbaoDebugSrv out{};
+    if (g_shuttingDown.load(std::memory_order_acquire) || !g_vbaoEnabled.load(std::memory_order_acquire)) {
+        return out;
+    }
+    AcquireSRWLockShared(&g_d3dLock);
+    if (g_d3d.aoDenSrv != nullptr && g_d3d.aoWidth > 0u && g_d3d.aoHeight > 0u) {
+        g_d3d.aoDenSrv->AddRef();
+        out.aoSrv  = g_d3d.aoDenSrv;
+        out.width  = g_d3d.aoWidth;
+        out.height = g_d3d.aoHeight;
+        out.valid  = true;
+    }
+    ReleaseSRWLockShared(&g_d3dLock);
+    return out;
+}
+
 void InstallVbao() noexcept {
     if (g_installed.exchange(true, std::memory_order_acq_rel)) {
         return;

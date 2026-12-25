@@ -275,6 +275,7 @@ add_library(rivals_dinput8_profile SHARED EXCLUDE_FROM_ALL
     src/loader/ProxyDInput8.cpp
     src/loader/ProxyDInput8.def
     src/loader/Version.rc
+    src/profiler/BufferViewer.cpp
     src/profiler/ProfilerEntry.cpp
 )
 target_compile_definitions(rivals_dinput8_profile PRIVATE
@@ -297,6 +298,7 @@ target_link_libraries(rivals_dinput8_profile PRIVATE
 add_library(rivals_asi_profile SHARED EXCLUDE_FROM_ALL
     src/loader/DllMain.cpp
     src/loader/Version.rc
+    src/profiler/BufferViewer.cpp
     src/profiler/ProfilerEntry.cpp
 )
 target_compile_definitions(rivals_asi_profile PRIVATE
