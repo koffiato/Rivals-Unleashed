@@ -41,7 +41,9 @@ struct SavedConstantBuffers {
         return false;
     }
 
-    void SavePS(ID3D11DeviceContext* ctx, UINT startSlot, ID3D11DeviceContext1* ctx1 = nullptr) noexcept {
+    enum class Stage { VS, PS, CS };
+
+    void SaveStage(Stage stage, ID3D11DeviceContext* ctx, UINT startSlot, ID3D11DeviceContext1* ctx1) noexcept {
         Release();
         if (ctx == nullptr) {
             return;
@@ -54,89 +56,83 @@ struct SavedConstantBuffers {
             activeCtx1 = localCtx1;
         }
         if (activeCtx1 != nullptr) {
-            activeCtx1->PSGetConstantBuffers1(startSlot, N, buffers, first, num);
+            switch (stage) {
+            case Stage::VS: activeCtx1->VSGetConstantBuffers1(startSlot, N, buffers, first, num); break;
+            case Stage::PS: activeCtx1->PSGetConstantBuffers1(startSlot, N, buffers, first, num); break;
+            case Stage::CS: activeCtx1->CSGetConstantBuffers1(startSlot, N, buffers, first, num); break;
+            }
         } else {
-            ctx->PSGetConstantBuffers(startSlot, N, buffers);
+            switch (stage) {
+            case Stage::VS: ctx->VSGetConstantBuffers(startSlot, N, buffers); break;
+            case Stage::PS: ctx->PSGetConstantBuffers(startSlot, N, buffers); break;
+            case Stage::CS: ctx->CSGetConstantBuffers(startSlot, N, buffers); break;
+            }
         }
         SafeRelease(localCtx1);
+    }
+
+    void RestoreStage(Stage stage, ID3D11DeviceContext* ctx, UINT startSlot, ID3D11DeviceContext1* ctx1) const noexcept {
+        if (ctx == nullptr) {
+            return;
+        }
+        auto setPlain = [&](UINT slot, UINT count, ID3D11Buffer* const* bufs) noexcept {
+            switch (stage) {
+            case Stage::VS: ctx->VSSetConstantBuffers(slot, count, bufs); break;
+            case Stage::PS: ctx->PSSetConstantBuffers(slot, count, bufs); break;
+            case Stage::CS: ctx->CSSetConstantBuffers(slot, count, bufs); break;
+            }
+        };
+        if (!HasAnySlice()) {
+            setPlain(startSlot, N, buffers);
+            return;
+        }
+        ID3D11DeviceContext1* localCtx1  = nullptr;
+        ID3D11DeviceContext1* activeCtx1 = ctx1;
+        if (activeCtx1 == nullptr &&
+            SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1),
+                                          reinterpret_cast<void**>(&localCtx1)))) {
+            activeCtx1 = localCtx1;
+        }
+        if (activeCtx1 != nullptr) {
+            for (UINT i = 0u; i < N; ++i) {
+                if (IsSliced(buffers[i], first[i], num[i])) {
+                    switch (stage) {
+                    case Stage::VS: activeCtx1->VSSetConstantBuffers1(startSlot + i, 1u, &buffers[i], &first[i], &num[i]); break;
+                    case Stage::PS: activeCtx1->PSSetConstantBuffers1(startSlot + i, 1u, &buffers[i], &first[i], &num[i]); break;
+                    case Stage::CS: activeCtx1->CSSetConstantBuffers1(startSlot + i, 1u, &buffers[i], &first[i], &num[i]); break;
+                    }
+                } else {
+                    setPlain(startSlot + i, 1u, &buffers[i]);
+                }
+            }
+        } else {
+            setPlain(startSlot, N, buffers);
+        }
+        SafeRelease(localCtx1);
+    }
+
+    void SaveVS(ID3D11DeviceContext* ctx, UINT startSlot, ID3D11DeviceContext1* ctx1 = nullptr) noexcept {
+        SaveStage(Stage::VS, ctx, startSlot, ctx1);
+    }
+
+    void RestoreVS(ID3D11DeviceContext* ctx, UINT startSlot, ID3D11DeviceContext1* ctx1 = nullptr) const noexcept {
+        RestoreStage(Stage::VS, ctx, startSlot, ctx1);
+    }
+
+    void SavePS(ID3D11DeviceContext* ctx, UINT startSlot, ID3D11DeviceContext1* ctx1 = nullptr) noexcept {
+        SaveStage(Stage::PS, ctx, startSlot, ctx1);
     }
 
     void RestorePS(ID3D11DeviceContext* ctx, UINT startSlot, ID3D11DeviceContext1* ctx1 = nullptr) const noexcept {
-        if (ctx == nullptr) {
-            return;
-        }
-        if (!HasAnySlice()) {
-            ctx->PSSetConstantBuffers(startSlot, N, buffers);
-            return;
-        }
-        ID3D11DeviceContext1* localCtx1  = nullptr;
-        ID3D11DeviceContext1* activeCtx1 = ctx1;
-        if (activeCtx1 == nullptr &&
-            SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1),
-                                          reinterpret_cast<void**>(&localCtx1)))) {
-            activeCtx1 = localCtx1;
-        }
-        if (activeCtx1 != nullptr) {
-            for (UINT i = 0u; i < N; ++i) {
-                if (IsSliced(buffers[i], first[i], num[i])) {
-                    activeCtx1->PSSetConstantBuffers1(startSlot + i, 1u, &buffers[i], &first[i], &num[i]);
-                } else {
-                    ctx->PSSetConstantBuffers(startSlot + i, 1u, &buffers[i]);
-                }
-            }
-        } else {
-            ctx->PSSetConstantBuffers(startSlot, N, buffers);
-        }
-        SafeRelease(localCtx1);
+        RestoreStage(Stage::PS, ctx, startSlot, ctx1);
     }
 
     void SaveCS(ID3D11DeviceContext* ctx, UINT startSlot, ID3D11DeviceContext1* ctx1 = nullptr) noexcept {
-        Release();
-        if (ctx == nullptr) {
-            return;
-        }
-        ID3D11DeviceContext1* localCtx1  = nullptr;
-        ID3D11DeviceContext1* activeCtx1 = ctx1;
-        if (activeCtx1 == nullptr &&
-            SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1),
-                                          reinterpret_cast<void**>(&localCtx1)))) {
-            activeCtx1 = localCtx1;
-        }
-        if (activeCtx1 != nullptr) {
-            activeCtx1->CSGetConstantBuffers1(startSlot, N, buffers, first, num);
-        } else {
-            ctx->CSGetConstantBuffers(startSlot, N, buffers);
-        }
-        SafeRelease(localCtx1);
+        SaveStage(Stage::CS, ctx, startSlot, ctx1);
     }
 
     void RestoreCS(ID3D11DeviceContext* ctx, UINT startSlot, ID3D11DeviceContext1* ctx1 = nullptr) const noexcept {
-        if (ctx == nullptr) {
-            return;
-        }
-        if (!HasAnySlice()) {
-            ctx->CSSetConstantBuffers(startSlot, N, buffers);
-            return;
-        }
-        ID3D11DeviceContext1* localCtx1  = nullptr;
-        ID3D11DeviceContext1* activeCtx1 = ctx1;
-        if (activeCtx1 == nullptr &&
-            SUCCEEDED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1),
-                                          reinterpret_cast<void**>(&localCtx1)))) {
-            activeCtx1 = localCtx1;
-        }
-        if (activeCtx1 != nullptr) {
-            for (UINT i = 0u; i < N; ++i) {
-                if (IsSliced(buffers[i], first[i], num[i])) {
-                    activeCtx1->CSSetConstantBuffers1(startSlot + i, 1u, &buffers[i], &first[i], &num[i]);
-                } else {
-                    ctx->CSSetConstantBuffers(startSlot + i, 1u, &buffers[i]);
-                }
-            }
-        } else {
-            ctx->CSSetConstantBuffers(startSlot, N, buffers);
-        }
-        SafeRelease(localCtx1);
+        RestoreStage(Stage::CS, ctx, startSlot, ctx1);
     }
 
     void Release() noexcept {
