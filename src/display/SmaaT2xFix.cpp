@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "display/SmaaT2xFix.h"
 #include "display/D3d11Helpers.h"
+#include "display/MotionVectors.h"
 
 #include "core/Config.h"
 #include "core/HookTransaction.h"
@@ -119,7 +120,8 @@ struct alignas(16) SmaaT2xConstantBuffer {
     float rcpFrame[2]{};          // (1/W, 1/H)
     float frameSize[2]{};         // (W, H)
     float maxBlendWeight = 0.50f; // 0.50 = true 2-frame RGSS FIR
-    float pad[3]{};
+    uint32_t useReactiveMask = 0; // 1 when reactiveTex (t4) is bound
+    float pad[2]{};
 };
 static_assert(sizeof(SmaaT2xConstantBuffer) == 96, "Unexpected SmaaT2xConstantBuffer size");
 
@@ -218,18 +220,21 @@ float4 main_nopred(PSInput input) : SV_Target
 
 // Optimized HLSL ps_5_0 replacement for Dx11/SMAATemporalReprojection (Pass 4).
 // Matches Frostbite's shipped VS (0x4E1A70) output signature (SV_Position + TEXCOORD0 float2)
-// and Frostbite's t0/t1/t3/s0 bindings, adding cb1 (b1) for pre-baked FP32 reprojection.
-// Provides four specialized zero-branch entry points selected per-frame on the CPU:
-//   - main_moving_stdz / main_moving_revz: burst-fetch Load+aoffimmi 5-cross + 2x GatherRed+aoffimmi
-//     7-pixel closest-depth dilation + pre-baked 3-mad UV reprojection + zero-fetch fractional-offset
-//     Laplacian unsharp compensation + branchless dual-gated rejection taper (~70 slots, 8 tex ops).
-//   - main_static: zero depth read, zero reprojection, zero samplers (Load+aoffimmi 5-cross clamp +
-//     dual-gate taper so animated vehicles/rain/foliage stay ghost-free on static cameras; ~39 slots).
-//   - main_cut: single-tap passthrough on camera cuts / first frame / resize (~4 slots).
+// and Frostbite's t0/t1/t3/s0 bindings, adding cb1 (b1) for pre-baked FP32 reprojection and
+// t2/t4 for MotionVectors R16G16_FLOAT + R8_UNORM reactive mask integration.
+// Provides specialized zero-branch entry points selected per-frame on the CPU:
+//   - main_mv_stdz / main_mv_revz: 3x3 closest-depth velocity dilation on depthTex (t3) -> mvTex (t2),
+//     2-frame FIR (0.50), 5-cross hull clamp, fractional-offset Laplacian unsharp, dual-gate taper,
+//     and reactiveTex (t4) blend-weight damping.
+//   - main_moving_stdz / main_moving_revz: inline camera-reprojection fallback when MVs are unavailable.
+//   - main_static: zero depth read, zero reprojection fallback for static cameras without MVs.
+//   - main_cut: single-tap passthrough on camera cuts / historyReset / first frame / resize.
 constexpr const char kSmaaT2xReprojectionHlsl[] = R"HLSL(
 Texture2D<float4> currColorTex : register(t0);
 Texture2D<float4> prevColorTex : register(t1);
+Texture2D<float2> mvTex        : register(t2);
 Texture2D<float>  depthTex     : register(t3);
+Texture2D<float>  reactiveTex  : register(t4);
 SamplerState      linearClamp  : register(s0);
 
 cbuffer SmaaT2xParams : register(b1)
@@ -241,7 +246,8 @@ cbuffer SmaaT2xParams : register(b1)
     float2 rcpFrame;
     float2 frameSize;
     float  maxBlendWeight;
-    float3 pad;
+    uint   useReactiveMask;
+    float2 pad;
 };
 
 struct PSInput
@@ -249,6 +255,75 @@ struct PSInput
     float4 pos : SV_Position;
     float2 uv  : TEXCOORD0;
 };
+
+float4 ResolveMv(PSInput input, const bool isRevZ)
+{
+    int2 maxPx = max(int2(frameSize) - int2(1, 1), int2(1, 1));
+    int2 px    = clamp(int2(input.pos.xy), int2(0, 0), maxPx);
+    int2 cpx   = clamp(px, int2(1, 1), max(maxPx - int2(1, 1), int2(1, 1)));
+
+    float4 curr = currColorTex.Load(int3(px, 0));
+    float3 cL   = currColorTex.Load(int3(cpx, 0), int2(-1,  0)).rgb;
+    float3 cR   = currColorTex.Load(int3(cpx, 0), int2( 1,  0)).rgb;
+    float3 cT   = currColorTex.Load(int3(cpx, 0), int2( 0, -1)).rgb;
+    float3 cB   = currColorTex.Load(int3(cpx, 0), int2( 0,  1)).rgb;
+
+    // 3x3 closest-depth velocity dilation (2x GatherRed + 2x corner Load)
+    // matching Frostbite reverse/forward depth convention.
+    float2 uv0 = input.uv - 0.5 * rcpFrame;
+    float4 g0  = depthTex.GatherRed(linearClamp, uv0);
+    float4 g1  = depthTex.GatherRed(linearClamp, uv0, int2(1, 1));
+    float  dTR = depthTex.Load(int3(min(px.x + 1, maxPx.x), max(px.y - 1, 0), 0));
+    float  dBL = depthTex.Load(int3(max(px.x - 1, 0), min(px.y + 1, maxPx.y), 0));
+
+    float bestD   = g0.y;
+    int2  bestOff = int2(0, 0);
+    if (isRevZ ? (g0.w > bestD) : (g0.w < bestD)) { bestD = g0.w; bestOff = int2(-1, -1); }
+    if (isRevZ ? (g0.z > bestD) : (g0.z < bestD)) { bestD = g0.z; bestOff = int2( 0, -1); }
+    if (isRevZ ? (dTR  > bestD) : (dTR  < bestD)) { bestD = dTR;  bestOff = int2( 1, -1); }
+    if (isRevZ ? (g0.x > bestD) : (g0.x < bestD)) { bestD = g0.x; bestOff = int2(-1,  0); }
+    if (isRevZ ? (g1.z > bestD) : (g1.z < bestD)) { bestD = g1.z; bestOff = int2( 1,  0); }
+    if (isRevZ ? (dBL  > bestD) : (dBL  < bestD)) { bestD = dBL;  bestOff = int2(-1,  1); }
+    if (isRevZ ? (g1.x > bestD) : (g1.x < bestD)) { bestD = g1.x; bestOff = int2( 0,  1); }
+    if (isRevZ ? (g1.y > bestD) : (g1.y < bestD)) { bestD = g1.y; bestOff = int2( 1,  1); }
+
+    int2   bestPx    = clamp(px + bestOff, int2(0, 0), maxPx);
+    float2 dilatedMV = mvTex.Load(int3(bestPx, 0)).xy;
+    float2 rUV       = input.uv + dilatedMV;
+    float3 prevRgb   = prevColorTex.SampleLevel(linearClamp, rUV, 0.0).rgb;
+
+    // 5-tap cross color hull + zero-extra-fetch fractional-offset Laplacian unsharp compensation.
+    float3 mn  = min(curr.rgb, min(min(cL, cR), min(cT, cB)));
+    float3 mx  = max(curr.rgb, max(max(cL, cR), max(cT, cB)));
+    float3 lap = curr.rgb - 0.25 * (cL + cR + cT + cB);
+
+    float2 f    = frac(rUV * frameSize - 0.5);
+    float  blur = f.x * (1.0 - f.x) + f.y * (1.0 - f.y);
+    prevRgb     = saturate(prevRgb + lap * (0.35 * blur));
+
+    float3 clamped = clamp(prevRgb, mn, mx);
+
+    // Dual-gated rejection taper damped by transparent-only reactive mask.
+    float3 ex          = abs(prevRgb - clamped);
+    float  ae          = max(ex.x, max(ex.y, ex.z));
+    float  span        = max(mx.x - mn.x, max(mx.y - mn.y, mx.z - mn.z));
+    float  relR        = saturate(ae / (0.75 * span + 1e-4));
+    float  absR        = saturate((ae - 0.015) * (1.0 / 0.065));
+    float  valid       = all(rUV >= 0.0 && rUV <= 1.0) ? maxBlendWeight : 0.0;
+    float  reactive    = (useReactiveMask != 0u) ? reactiveTex.SampleLevel(linearClamp, input.uv, 0.0).x : 0.0;
+    float  blendWeight = valid * (1.0 - relR * absR) * saturate(1.0 - reactive);
+    return float4(lerp(curr.rgb, clamped, blendWeight), curr.a);
+}
+
+float4 main_mv_stdz(PSInput input) : SV_Target
+{
+    return ResolveMv(input, false);
+}
+
+float4 main_mv_revz(PSInput input) : SV_Target
+{
+    return ResolveMv(input, true);
+}
 
 float4 ResolveMoving(PSInput input, const bool isRevZ)
 {
@@ -369,6 +444,8 @@ struct ViewContinuityState {
     uint32_t lastFrameCount = 0;
     bool lastWasCameraCut = true;
     bool hasPrevFrame = false;
+    bool usedMvTexture = false;
+    bool usedReactiveMask = false;
 };
 
 SRWLOCK g_frameLock = SRWLOCK_INIT;
@@ -379,6 +456,8 @@ SRWLOCK g_d3dLock = SRWLOCK_INIT;
 ID3D11Device* g_cachedDevice = nullptr;
 ID3D11PixelShader* g_edgePredPS = nullptr;
 ID3D11PixelShader* g_edgeNoPredPS = nullptr;
+ID3D11PixelShader* g_mvStdZPS = nullptr;
+ID3D11PixelShader* g_mvRevZPS = nullptr;
 ID3D11PixelShader* g_movingStdZPS = nullptr;
 ID3D11PixelShader* g_movingRevZPS = nullptr;
 ID3D11PixelShader* g_staticPS = nullptr;
@@ -705,6 +784,14 @@ void ReleaseD3DResourcesLocked() noexcept {
         g_movingStdZPS->Release();
         g_movingStdZPS = nullptr;
     }
+    if (g_mvRevZPS) {
+        g_mvRevZPS->Release();
+        g_mvRevZPS = nullptr;
+    }
+    if (g_mvStdZPS) {
+        g_mvStdZPS->Release();
+        g_mvStdZPS = nullptr;
+    }
     if (g_edgeNoPredPS) {
         g_edgeNoPredPS->Release();
         g_edgeNoPredPS = nullptr;
@@ -749,6 +836,7 @@ bool EnsureD3DResourcesLocked(ID3D11Device* device, bool& outDeviceChanged) noex
     }
     if (g_cachedDevice == device &&
         g_edgePredPS && g_edgeNoPredPS &&
+        g_mvStdZPS && g_mvRevZPS &&
         g_movingStdZPS && g_movingRevZPS && g_staticPS && g_cutPS &&
         g_cb1) {
         return true;
@@ -768,6 +856,12 @@ bool EnsureD3DResourcesLocked(ID3D11Device* device, bool& outDeviceChanged) noex
     g_edgeNoPredPS = CompilePixelShaderLocked(
         device, kSmaaEdgeDetectionHlsl, sizeof(kSmaaEdgeDetectionHlsl) - 1,
         "SmaaEdgeDetection.hlsl", "main_nopred");
+    g_mvStdZPS = CompilePixelShaderLocked(
+        device, kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
+        "SmaaT2xReprojection.hlsl", "main_mv_stdz");
+    g_mvRevZPS = CompilePixelShaderLocked(
+        device, kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
+        "SmaaT2xReprojection.hlsl", "main_mv_revz");
     g_movingStdZPS = CompilePixelShaderLocked(
         device, kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
         "SmaaT2xReprojection.hlsl", "main_moving_stdz");
@@ -782,6 +876,7 @@ bool EnsureD3DResourcesLocked(ID3D11Device* device, bool& outDeviceChanged) noex
         "SmaaT2xReprojection.hlsl", "main_cut");
 
     if (!g_edgePredPS || !g_edgeNoPredPS ||
+        !g_mvStdZPS || !g_mvRevZPS ||
         !g_movingStdZPS || !g_movingRevZPS || !g_staticPS || !g_cutPS) {
         ReleaseD3DResourcesLocked();
         g_cachedDevice = device;
@@ -960,8 +1055,12 @@ bool ExecuteCustomTemporalReprojectionSeh(
     void* currTex,
     void* prevTex,
     const PendingT2xFrame& frame,
-    bool& outEffectiveCameraCut) noexcept {
+    bool& outEffectiveCameraCut,
+    bool& outUsedMvTexture,
+    bool& outUsedReactiveMask) noexcept {
     outEffectiveCameraCut = true;
+    outUsedMvTexture      = false;
+    outUsedReactiveMask   = false;
     if (!ppDrawCtx || !currTex || !prevTex || !frame.depthTexture) {
         return false;
     }
@@ -990,9 +1089,37 @@ bool ExecuteCustomTemporalReprojectionSeh(
         return false;
     }
 
+    const MotionVectorViewResources mvRes = GetMotionVectorViewResources(frame.viewIndex);
+    const bool mvAvailable =
+        mvRes.valid &&
+        mvRes.mvSrv != nullptr &&
+        mvRes.width == frame.width &&
+        mvRes.height == frame.height;
+
+    ID3D11ShaderResourceView* mvSrvLocal       = nullptr;
+    ID3D11ShaderResourceView* reactiveSrvLocal = nullptr;
+    if (mvAvailable) {
+        __try {
+            mvSrvLocal = mvRes.mvSrv;
+            if (mvSrvLocal) {
+                mvSrvLocal->AddRef();
+            }
+            if (mvRes.reactiveSrv) {
+                reactiveSrvLocal = mvRes.reactiveSrv;
+                reactiveSrvLocal->AddRef();
+            }
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            SafeRelease(mvSrvLocal);
+            SafeRelease(reactiveSrvLocal);
+        }
+    }
+    const bool useMvPath = (mvSrvLocal != nullptr);
+
     ID3D11Device* d3dDev = nullptr;
     d3dCtx->GetDevice(&d3dDev);
     if (!d3dDev) {
+        SafeRelease(mvSrvLocal);
+        SafeRelease(reactiveSrvLocal);
         return false;
     }
 
@@ -1005,14 +1132,22 @@ bool ExecuteCustomTemporalReprojectionSeh(
     AcquireSRWLockExclusive(&g_d3dLock);
     const bool ready = EnsureD3DResourcesLocked(d3dDev, deviceChanged);
     if (ready) {
-        effectiveCut = (frame.isCameraCut || deviceChanged);
-        useStaticFastPath = (!effectiveCut && frame.isStaticCamera);
-        if (effectiveCut) {
-            psLocal = g_cutPS;
-        } else if (useStaticFastPath) {
-            psLocal = g_staticPS;
+        effectiveCut = (frame.isCameraCut || deviceChanged || (useMvPath && mvRes.historyReset));
+        if (useMvPath) {
+            if (effectiveCut) {
+                psLocal = g_cutPS;
+            } else {
+                psLocal = frame.reversedZ ? g_mvRevZPS : g_mvStdZPS;
+            }
         } else {
-            psLocal = frame.reversedZ ? g_movingRevZPS : g_movingStdZPS;
+            useStaticFastPath = (!effectiveCut && frame.isStaticCamera);
+            if (effectiveCut) {
+                psLocal = g_cutPS;
+            } else if (useStaticFastPath) {
+                psLocal = g_staticPS;
+            } else {
+                psLocal = frame.reversedZ ? g_movingRevZPS : g_movingStdZPS;
+            }
         }
         cbLocal = g_cb1;
         if (psLocal) {
@@ -1030,18 +1165,25 @@ bool ExecuteCustomTemporalReprojectionSeh(
     }
 
     if (!ready || !psLocal || !cbLocal) {
+        SafeRelease(mvSrvLocal);
+        SafeRelease(reactiveSrvLocal);
         if (psLocal) psLocal->Release();
         if (cbLocal) cbLocal->Release();
         return false;
     }
 
     outEffectiveCameraCut = effectiveCut;
+    outUsedMvTexture      = useMvPath;
+    outUsedReactiveMask   = (useMvPath && reactiveSrvLocal != nullptr);
 
     bool ok = false;
     bool boundDepthTex = false;
     bool swappedPs = false;
     bool swappedCb1 = false;
+    bool swappedMvSrvs = false;
     SavedConstantBuffers<1> prevPsCb1{};
+    ID3D11ShaderResourceView* savedSrvT2 = nullptr;
+    ID3D11ShaderResourceView* savedSrvT4 = nullptr;
     FnCtxSetTexture fnSetTexCleanup = nullptr;
     uint32_t paramMainTex4Cleanup = 0;
     FrostbiteSamplerDesc linearClamp{};
@@ -1062,7 +1204,7 @@ bool ExecuteCustomTemporalReprojectionSeh(
         fnSetTexCleanup = fnSetTex;
         paramMainTex4Cleanup = paramMainTex4;
 
-        const bool needDepth = (!effectiveCut && !useStaticFastPath);
+        const bool needDepth = (!effectiveCut && (useMvPath || !useStaticFastPath));
 
         // 1. Bind Frostbite's ShaderProgram 0x6A (SMAATemporalReprojection) so Frostbite sets up VS,
         //    input layout, RS/BS/DS, and reflection for t0, t1, t3, s0, cb0.
@@ -1081,7 +1223,7 @@ bool ExecuteCustomTemporalReprojectionSeh(
         }
         fnSetVsVec(renderCtx, paramRcpFrame, rcpFrameVec);
 
-        // 2. Upload pre-baked per-frame constants into cb1 (skipped on camera-cut 1-tap passthrough).
+        // 2. Upload per-frame constants into cb1 (skipped on camera-cut 1-tap passthrough).
         bool cbReady = true;
         if (!effectiveCut) {
             D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -1091,11 +1233,12 @@ bool ExecuteCustomTemporalReprojectionSeh(
                 std::memcpy(cb.reprojY, frame.reprojY, sizeof(cb.reprojY));
                 std::memcpy(cb.reprojZ, frame.reprojZ, sizeof(cb.reprojZ));
                 std::memcpy(cb.reprojW, frame.reprojW, sizeof(cb.reprojW));
-                cb.rcpFrame[0]    = 1.0f / static_cast<float>(frame.width);
-                cb.rcpFrame[1]    = 1.0f / static_cast<float>(frame.height);
-                cb.frameSize[0]   = static_cast<float>(frame.width);
-                cb.frameSize[1]   = static_cast<float>(frame.height);
-                cb.maxBlendWeight = 0.50f;
+                cb.rcpFrame[0]     = 1.0f / static_cast<float>(frame.width);
+                cb.rcpFrame[1]     = 1.0f / static_cast<float>(frame.height);
+                cb.frameSize[0]    = static_cast<float>(frame.width);
+                cb.frameSize[1]    = static_cast<float>(frame.height);
+                cb.maxBlendWeight  = 0.50f;
+                cb.useReactiveMask = (useMvPath && reactiveSrvLocal != nullptr) ? 1u : 0u;
                 std::memcpy(mapped.pData, &cb, sizeof(cb));
                 d3dCtx->Unmap(cbLocal, 0);
 
@@ -1108,8 +1251,16 @@ bool ExecuteCustomTemporalReprojectionSeh(
         }
 
         if (cbReady) {
+            if (!effectiveCut && useMvPath) {
+                d3dCtx->PSGetShaderResources(2, 1, &savedSrvT2);
+                d3dCtx->PSGetShaderResources(4, 1, &savedSrvT4);
+                swappedMvSrvs = true;
+                d3dCtx->PSSetShaderResources(2, 1, &mvSrvLocal);
+                d3dCtx->PSSetShaderResources(4, 1, &reactiveSrvLocal);
+            }
+
             // 3. Swap PS to our specialized ps_5_0 (Frostbite's flushState at 0x1405EE0D0
-            //    only touches cb0 and never overwrites PSSetShader or cb1).
+            //    only touches cb0 and never overwrites PSSetShader, cb1, t2, or t4).
             d3dCtx->PSSetShader(psLocal, nullptr, 0);
             swappedPs = true;
 
@@ -1118,13 +1269,21 @@ bool ExecuteCustomTemporalReprojectionSeh(
 
             // 5. Cleanly unbind depth SRV (t3) FIRST while [renderCtx + kOffDx11CtxCachedPS]
             //    still points to ShaderProgram 0x6A's Dx11PixelShader (setTexture dereferences
-            //    [rcx + 0x1D00] without a null check), then restore cb1 + clear D3D11 PS and invalidate
-            //    Frostbite's cached PS pointer so the next pass re-binds its own shader cleanly.
+            //    [rcx + 0x1D00] without a null check), then restore t2/t4, cb1, clear D3D11 PS,
+            //    and invalidate Frostbite's cached PS pointer so the next pass re-binds cleanly.
             if (boundDepthTex) {
                 fnSetTex(renderCtx, paramMainTex4, nullptr, &linearClamp);
                 ID3D11ShaderResourceView* nullSrv = nullptr;
                 d3dCtx->PSSetShaderResources(3, 1, &nullSrv);
                 boundDepthTex = false;
+            }
+
+            if (swappedMvSrvs) {
+                d3dCtx->PSSetShaderResources(2, 1, &savedSrvT2);
+                d3dCtx->PSSetShaderResources(4, 1, &savedSrvT4);
+                SafeRelease(savedSrvT2);
+                SafeRelease(savedSrvT4);
+                swappedMvSrvs = false;
             }
 
             if (swappedCb1) {
@@ -1137,18 +1296,32 @@ bool ExecuteCustomTemporalReprojectionSeh(
 
             ok = true;
             if (!g_loggedFirstCustomDraw.exchange(true, std::memory_order_relaxed)) {
-                log::Info("SmaaT2xFix: active on %ux%u (reversedZ=%d, static=%d, cut=%d).",
-                          frame.width, frame.height, frame.reversedZ ? 1 : 0,
-                          useStaticFastPath ? 1 : 0, effectiveCut ? 1 : 0);
+                log::Info("SmaaT2xFix: active on %ux%u (mv=%d, reactive=%d, reversedZ=%d, static=%d, cut=%d).",
+                          frame.width, frame.height,
+                          useMvPath ? 1 : 0,
+                          (useMvPath && reactiveSrvLocal != nullptr) ? 1 : 0,
+                          frame.reversedZ ? 1 : 0,
+                          useStaticFastPath ? 1 : 0,
+                          effectiveCut ? 1 : 0);
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         ok = false;
     }
 
-    // Ensure depth SRV (t3), cb1, D3D11 PS, and Frostbite's cached PS slot are restored even if
-    // Map() failed or drawQuad() faulted inside the SEH block. Always unbind t3 BEFORE zeroing
-    // kOffDx11CtxCachedPS so Dx11RenderContext::setTexture never dereferences a null cached PS.
+    // Ensure t2/t4, depth SRV (t3), cb1, D3D11 PS, and Frostbite's cached PS slot are restored
+    // even if Map() failed or drawQuad() faulted inside the SEH block. Always unbind t3 BEFORE
+    // zeroing kOffDx11CtxCachedPS so Dx11RenderContext::setTexture never dereferences a null PS.
+    if (swappedMvSrvs) {
+        __try {
+            d3dCtx->PSSetShaderResources(2, 1, &savedSrvT2);
+            d3dCtx->PSSetShaderResources(4, 1, &savedSrvT4);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    SafeRelease(savedSrvT2);
+    SafeRelease(savedSrvT4);
+
     if (boundDepthTex) {
         __try {
             if (fnSetTexCleanup &&
@@ -1181,6 +1354,8 @@ bool ExecuteCustomTemporalReprojectionSeh(
     }
     prevPsCb1.Release();
 
+    SafeRelease(mvSrvLocal);
+    SafeRelease(reactiveSrvLocal);
     psLocal->Release();
     cbLocal->Release();
     return ok;
@@ -1200,7 +1375,16 @@ void __fastcall Hooked_DrawSmaaTemporalReprojection(
     ReleaseSRWLockExclusive(&g_frameLock);
 
     bool effectiveCameraCut = true;
-    if (frame.valid && ExecuteCustomTemporalReprojectionSeh(ppDrawCtx, currTex, prevTex, frame, effectiveCameraCut)) {
+    bool usedMvTexture      = false;
+    bool usedReactiveMask   = false;
+    if (frame.valid && ExecuteCustomTemporalReprojectionSeh(
+                           ppDrawCtx,
+                           currTex,
+                           prevTex,
+                           frame,
+                           effectiveCameraCut,
+                           usedMvTexture,
+                           usedReactiveMask)) {
         const uint32_t slot = (frame.viewIndex < kMaxViewContinuitySlots) ? frame.viewIndex : 0U;
         AcquireSRWLockExclusive(&g_frameLock);
         g_viewContinuity[slot].lastWidth        = frame.width;
@@ -1208,6 +1392,8 @@ void __fastcall Hooked_DrawSmaaTemporalReprojection(
         g_viewContinuity[slot].lastFrameCount   = frame.frameCount;
         g_viewContinuity[slot].lastWasCameraCut = effectiveCameraCut;
         g_viewContinuity[slot].hasPrevFrame     = true;
+        g_viewContinuity[slot].usedMvTexture    = usedMvTexture;
+        g_viewContinuity[slot].usedReactiveMask = usedReactiveMask;
         ReleaseSRWLockExclusive(&g_frameLock);
         return;
     }
@@ -1347,6 +1533,10 @@ void InstallSmaaT2xFix() {
     PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaEdgeDetectionHlsl, sizeof(kSmaaEdgeDetectionHlsl) - 1,
                               "SmaaEdgeDetection.hlsl", "main_nopred", "ps_5_0", nullptr, kD3dCompileOptLevel3, smaaHighPrio);
     PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
+                              "SmaaT2xReprojection.hlsl", "main_mv_stdz", "ps_5_0", nullptr, kD3dCompileOptLevel3, smaaHighPrio);
+    PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
+                              "SmaaT2xReprojection.hlsl", "main_mv_revz", "ps_5_0", nullptr, kD3dCompileOptLevel3, smaaHighPrio);
+    PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
                               "SmaaT2xReprojection.hlsl", "main_moving_stdz", "ps_5_0", nullptr, kD3dCompileOptLevel3, smaaHighPrio);
     PrecompileHlslShaderAsync("SmaaT2xFix", kSmaaT2xReprojectionHlsl, sizeof(kSmaaT2xReprojectionHlsl) - 1,
                               "SmaaT2xReprojection.hlsl", "main_moving_revz", "ps_5_0", nullptr, kD3dCompileOptLevel3, smaaHighPrio);
@@ -1370,11 +1560,13 @@ SmaaT2xViewStatus GetSmaaT2xLastViewStatus(uint32_t viewIndex) noexcept {
 
     AcquireSRWLockShared(&g_frameLock);
     const ViewContinuityState& slot = g_viewContinuity[viewIndex];
-    out.width        = slot.lastWidth;
-    out.height       = slot.lastHeight;
-    out.frameCount   = slot.lastFrameCount;
-    out.wasCameraCut = slot.hasPrevFrame ? slot.lastWasCameraCut : true;
-    out.active       = slot.hasPrevFrame;
+    out.width              = slot.lastWidth;
+    out.height             = slot.lastHeight;
+    out.frameCount         = slot.lastFrameCount;
+    out.wasCameraCut       = slot.hasPrevFrame ? slot.lastWasCameraCut : true;
+    out.active             = slot.hasPrevFrame;
+    out.usedMvTexture      = slot.hasPrevFrame ? slot.usedMvTexture : false;
+    out.usedReactiveMask   = slot.hasPrevFrame ? slot.usedReactiveMask : false;
     ReleaseSRWLockShared(&g_frameLock);
     return out;
 }
