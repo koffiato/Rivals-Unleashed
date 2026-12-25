@@ -1556,6 +1556,43 @@ void RefreshAllDisplayCustomWidgets() noexcept {
 }
 
 
+bool TryReadSelectedResolutionDimensionsSeh(uint32_t& outW, uint32_t& outH) noexcept {
+    outW = 0u;
+    outH = 0u;
+    void* resEnt = g_activeResolutionEntity.load(std::memory_order_acquire);
+    const auto resAddr = reinterpret_cast<uintptr_t>(resEnt);
+    uintptr_t resVft = 0;
+    int32_t curIdx = -1;
+    if (!IsPlausibleUserPtr(resAddr) ||
+        !SafeReadPtr(resAddr, resVft) || resVft != kVtableProfileOptionEntityRes ||
+        !SafeReadI32(resAddr + 0x44, curIdx) || curIdx < 0) {
+        return false;
+    }
+    __try {
+        struct ModePair {
+            uint32_t width;
+            uint32_t height;
+        };
+        ModePair* modeList = nullptr;
+        uint32_t count = 0u;
+        const auto fn = reinterpret_cast<FnResolutionGetModes>(kAddrResolutionGetModes);
+        fn(reinterpret_cast<void**>(&modeList), &count);
+        if (!modeList || !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(modeList)) ||
+            static_cast<uint32_t>(curIdx) >= count) {
+            return false;
+        }
+        const ModePair sel = modeList[curIdx];
+        if (sel.width >= 320u && sel.height >= 200u && sel.width <= 16384u && sel.height <= 16384u) {
+            outW = sel.width;
+            outH = sel.height;
+            return true;
+        }
+        return false;
+    } __except (ru::seh::RecordFaultFilter(g_uiMemFault, GetExceptionCode())) {
+        return false;
+    }
+}
+
 void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApply) noexcept {
     const Config prevCfg = Config::Get();
     const bool targetVsync = state.vsyncOn;
@@ -1583,9 +1620,15 @@ void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApp
     SetRenderProfileBoolSeh("FullscreenEnabled", state.windowMode == WindowMode::Fullscreen);
     SetRenderProfileBoolSeh("VSyncEnabled", state.vsyncOn);
 
-    frostbite::RequestImmediateSettingsSync();
     if (forceWindowApply || windowOrVsyncChanged) {
-        display::ApplyWindowAndVSyncConfig();
+        uint32_t targetW = 0u;
+        uint32_t targetH = 0u;
+        if (state.windowMode == WindowMode::Fullscreen) {
+            (void)TryReadSelectedResolutionDimensionsSeh(targetW, targetH);
+        }
+        display::ApplyWindowAndVSyncConfig(targetW, targetH);
+    } else {
+        frostbite::RequestImmediateSettingsSync();
     }
 }
 

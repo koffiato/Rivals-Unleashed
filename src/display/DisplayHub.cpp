@@ -233,7 +233,9 @@ using RebuildDefaultRenderTargetFn = void(__fastcall*)(void* dx11RenderDevice, v
 void OnPostEnterFullscreenMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
     // eax holds HRESULT returned by SetFullscreenState(TRUE); rbx = Dx11RenderDevice*, rdi = Dx11Screen*.
-    if (static_cast<int32_t>(ctx.rax & 0xFFFFFFFFULL) < 0) {
+    // Frostbite sets Dx11Screen+0x14 (m_isFullscreen) strictly on hr == S_OK, not SUCCEEDED(hr);
+    // positive codes like DXGI_STATUS_MODE_CHANGE_IN_PROGRESS or DXGI_STATUS_OCCLUDED mean not exclusive yet.
+    if (static_cast<int32_t>(ctx.rax & 0xFFFFFFFFULL) != S_OK) {
         return;
     }
     if (!g_swapChainFlipModel.load(std::memory_order_acquire)) {
@@ -242,6 +244,11 @@ void OnPostEnterFullscreenMid(SafetyHookContext& ctx) noexcept {
     if (!ctx.rbx || !ctx.rdi) {
         return;
     }
+    uint8_t isFs = 0u;
+    if (!ru::seh::SafeReadU8(ctx.rdi + 0x14ULL, isFs) || isFs == 0u) {
+        return;
+    }
+    ru::log::Flush();
     auto rebuildRt = reinterpret_cast<RebuildDefaultRenderTargetFn>(kAddrRebuildDefaultRenderTarget);
     rebuildRt(reinterpret_cast<void*>(ctx.rbx), reinterpret_cast<void*>(ctx.rdi));
     ru::log::Debug("DisplayHub: Executed post-SetFullscreenState(TRUE) ResizeBuffers + RTV rebuild for Flip Model.");
@@ -252,8 +259,7 @@ void ClaimInitialBootFocusOnOwnerThread(HWND hwnd) noexcept {
     if (g_initialBootFocusDone.load(std::memory_order_acquire) || !hwnd || !IsWindow(hwnd)) {
         return;
     }
-    if (Config::Get().windowMode == WindowMode::Fullscreen ||
-        g_isSwapChainExclusive.load(std::memory_order_acquire)) {
+    if (g_isSwapChainExclusive.load(std::memory_order_acquire)) {
         g_initialBootFocusDone.store(true, std::memory_order_release);
         return;
     }
@@ -328,8 +334,7 @@ void RequestInitialBootFocusIfNeeded(HWND hwnd) noexcept {
     if (g_initialBootFocusDone.load(std::memory_order_acquire) || !hwnd || !IsWindow(hwnd)) {
         return;
     }
-    if (Config::Get().windowMode == WindowMode::Fullscreen ||
-        g_isSwapChainExclusive.load(std::memory_order_acquire)) {
+    if (g_isSwapChainExclusive.load(std::memory_order_acquire)) {
         g_initialBootFocusDone.store(true, std::memory_order_release);
         return;
     }
@@ -411,7 +416,8 @@ bool ComputeFullscreenTaskbarStyles(
 }
 
 void EnsureFullscreenTaskbarStyleOnOwnerThread(HWND hwnd) noexcept {
-    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd)) {
+    if (!hwnd || !IsWindow(hwnd) || IsIconic(hwnd) ||
+        g_isSwapChainExclusive.load(std::memory_order_acquire)) {
         return;
     }
     const LONG_PTR curStyle   = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -489,7 +495,8 @@ LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     if (g_pendingFullscreenTaskbarStyle.exchange(false, std::memory_order_acq_rel)) {
         const Config cfg = ru::Config::Get();
         if (cfg.windowMode == WindowMode::Fullscreen &&
-            g_installed.load(std::memory_order_acquire)) {
+            g_installed.load(std::memory_order_acquire) &&
+            !g_isSwapChainExclusive.load(std::memory_order_acquire)) {
             EnsureFullscreenTaskbarStyleOnOwnerThread(hwnd);
         }
     }
@@ -1098,11 +1105,17 @@ void __fastcall Hooked_ApplyWindowedMove(int width, int height) {
     }
 }
 
-struct ScopedAntiLag2SwapChainTransition {
-    ScopedAntiLag2SwapChainTransition() noexcept { BeginAntiLag2SwapChainTransition(); }
-    ~ScopedAntiLag2SwapChainTransition() noexcept { EndAntiLag2SwapChainTransition(); }
-    ScopedAntiLag2SwapChainTransition(const ScopedAntiLag2SwapChainTransition&) = delete;
-    ScopedAntiLag2SwapChainTransition& operator=(const ScopedAntiLag2SwapChainTransition&) = delete;
+struct ScopedLowLatencySwapChainTransition {
+    explicit ScopedLowLatencySwapChainTransition(IUnknown* pSwapChain) noexcept {
+        BeginAntiLag2SwapChainTransition(pSwapChain);
+        BeginNvidiaReflexSwapChainTransition();
+    }
+    ~ScopedLowLatencySwapChainTransition() noexcept {
+        EndNvidiaReflexSwapChainTransition();
+        EndAntiLag2SwapChainTransition();
+    }
+    ScopedLowLatencySwapChainTransition(const ScopedLowLatencySwapChainTransition&) = delete;
+    ScopedLowLatencySwapChainTransition& operator=(const ScopedLowLatencySwapChainTransition&) = delete;
 };
 
 HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
@@ -1118,7 +1131,7 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
                    : E_FAIL;
     }
 
-    ScopedAntiLag2SwapChainTransition al2Guard;
+    ScopedLowLatencySwapChainTransition lowLatencyGuard(pSwapChain);
 
     const Config cfg = ru::Config::Get();
     const WindowMode mode = cfg.windowMode;
@@ -1129,14 +1142,24 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
             g_cachedBufferWidth.store(static_cast<int>(sd.BufferDesc.Width), std::memory_order_relaxed);
             g_cachedBufferHeight.store(static_cast<int>(sd.BufferDesc.Height), std::memory_order_relaxed);
         }
+        ru::log::Flush();
         const HRESULT hr = (*g_setFullscreenStateHook)
                                ? g_setFullscreenStateHook->stdcall<HRESULT>(pSwapChain, Fullscreen, pTarget)
                                : E_FAIL;
-        if (SUCCEEDED(hr)) {
-            g_isSwapChainExclusive.store(Fullscreen != FALSE, std::memory_order_release);
-            if (Fullscreen != FALSE && sd.OutputWindow) {
-                RequestFullscreenTaskbarStyleOnOwnerThread(sd.OutputWindow);
+        // Match Frostbite's Dx11Screen::setFullscreenStateWorker (0x1405F6073): m_isFullscreen is
+        // true iff hr == S_OK when entering, and false iff hr == S_OK when exiting.
+        if (Fullscreen != FALSE) {
+            if (hr == S_OK) {
+                g_isSwapChainExclusive.store(true, std::memory_order_release);
+            } else {
+                g_isSwapChainExclusive.store(false, std::memory_order_release);
+                ru::log::Warn(
+                    "DisplayHub: SetFullscreenState(TRUE) returned 0x%08lX; keeping windowed state.",
+                    static_cast<unsigned long>(hr));
+                ru::log::Flush();
             }
+        } else if (hr == S_OK) {
+            g_isSwapChainExclusive.store(false, std::memory_order_release);
         }
         return hr;
     }
@@ -1238,7 +1261,7 @@ HRESULT STDMETHODCALLTYPE Hooked_ResizeBuffers(
                    : E_FAIL;
     }
 
-    ScopedAntiLag2SwapChainTransition al2Guard;
+    ScopedLowLatencySwapChainTransition lowLatencyGuard(pSwapChain);
 
     // Preserve any swapchain flags added at creation (e.g. DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING),
     // because NFS14.exe's ResizeBuffers worker (0x1405F5469) hardcodes SwapChainFlags = 2
@@ -1271,6 +1294,7 @@ HRESULT STDMETHODCALLTYPE Hooked_ResizeTarget(
     const Config cfg = ru::Config::Get();
     const WindowMode mode = cfg.windowMode;
     if (mode == WindowMode::Fullscreen) {
+        ScopedLowLatencySwapChainTransition lowLatencyGuard(pSwapChain);
         return (*g_resizeTargetHook)
                    ? g_resizeTargetHook->stdcall<HRESULT>(pSwapChain, pNewTargetParameters)
                    : S_OK;
@@ -1695,7 +1719,7 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
             (localDesc.SwapEffect == DXGI_SWAP_EFFECT_DISCARD ||
              localDesc.SwapEffect == DXGI_SWAP_EFFECT_SEQUENTIAL);
         const bool tearingSupported =
-            canTryFlip && QueryDxgiTearingSupport(pFactory);
+            canTryFlip && (mode != WindowMode::Fullscreen) && QueryDxgiTearingSupport(pFactory);
 
         bool usedFlipModel = false;
         bool usedAllowTearing = false;
@@ -2007,9 +2031,9 @@ void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
     uint32_t syncW = resW;
     uint32_t syncH = resH;
     (void)SyncDxDisplaySettingsResolutionSeh(syncW, syncH, true);
-    ru::frostbite::RequestImmediateSettingsSync();
 
     if (!hwnd) {
+        ru::frostbite::RequestImmediateSettingsSync();
         return;
     }
 
@@ -2018,6 +2042,7 @@ void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
     if (cfg.windowMode == WindowMode::Windowed) {
         g_pendingFullscreenMinimize.store(false, std::memory_order_release);
         g_pendingFullscreenTaskbarStyle.store(false, std::memory_order_release);
+        ru::frostbite::RequestImmediateSettingsSync();
         if (wasExclusive) {
             // Let Frostbite's Dx11Render thread (0x1405ECCCB) exit exclusive fullscreen cleanly
             // so [Dx11Screen+0x14] stays in sync; Hooked_SetFullscreenState / Hooked_ResizeTarget
@@ -2035,6 +2060,7 @@ void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
     if (cfg.windowMode == WindowMode::Borderless) {
         g_pendingFullscreenMinimize.store(false, std::memory_order_release);
         g_pendingFullscreenTaskbarStyle.store(false, std::memory_order_release);
+        ru::frostbite::RequestImmediateSettingsSync();
         if (wasExclusive) {
             // Let Frostbite's Dx11Render thread (0x1405ECCCB) exit exclusive fullscreen cleanly
             // so [Dx11Screen+0x14] stays in sync; Hooked_SetFullscreenState immediately applies
@@ -2049,16 +2075,16 @@ void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
         return;
     }
 
-    // True Exclusive Fullscreen (hardware mode switching): strip window borders on HWND before
-    // entering exclusive fullscreen; Frostbite's Dx11Render thread (0x1405ECC79 / 0x1405ECD47)
-    // observes DxDisplaySettings.Fullscreen (+0x71) == 1 and executes FindClosestMatchingMode +
-    // ResizeTarget + SetFullscreenState(TRUE) + post-FS ResizeBuffers.
+    // True Exclusive Fullscreen (hardware mode switching): stage resolution and strip window
+    // borders synchronously BEFORE signaling DxDisplaySettings.Fullscreen (+0x71) == 1 so
+    // Dx11Render never starts ResizeTarget/SetFullscreenState against stale dimensions or a
+    // racing threadpool SetWindowPos.
+    ClearPendingAsyncWindowPos();
     g_pendingWindowApplyAfterFsExit.store(false, std::memory_order_release);
+    g_pendingFullscreenTaskbarStyle.store(false, std::memory_order_release);
     g_fsExitGuardFrames.store(0u, std::memory_order_release);
-    if (!IsIconic(hwnd)) {
-        if (wasExclusive) {
-            RequestFullscreenTaskbarStyleOnOwnerThread(hwnd);
-        } else {
+    if (!wasExclusive && !IsIconic(hwnd)) {
+        if (GetWindowThreadProcessId(hwnd, nullptr) == GetCurrentThreadId()) {
             RECT monRect{};
             RECT workRect{};
             GetMonitorBoundsForWindow(hwnd, nullptr, monRect, workRect);
@@ -2071,20 +2097,27 @@ void ApplyWindowAndVSyncConfig(uint32_t targetWidth, uint32_t targetHeight) {
             LONG_PTR desiredExStyle   = 0;
             (void)ComputeFullscreenTaskbarStyles(curStyle, curExStyle, true, desiredStyle, desiredExStyle);
 
-            DispatchWindowStyleAndPos(
+            if (curStyle != desiredStyle) {
+                SetWindowLongPtrW(hwnd, GWL_STYLE, desiredStyle);
+            }
+            if (curExStyle != desiredExStyle) {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, desiredExStyle);
+            }
+            SetWindowPos(
                 hwnd,
                 nullptr,
-                desiredStyle,
-                desiredExStyle,
                 monRect.left,
                 monRect.top,
                 monW,
                 monH,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-                /*skipIfExclusive=*/true);
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        } else {
+            RequestFullscreenTaskbarStyleOnOwnerThread(hwnd);
         }
     }
     ru::log::Info("DisplayHub: Staged Exclusive Fullscreen (%ux%u) for Dx11Render transition.", resW, resH);
+    ru::log::Flush();
+    ru::frostbite::RequestImmediateSettingsSync();
 }
 
 } // namespace ru::display
