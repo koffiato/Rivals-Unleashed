@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "display/DiaphragmDof.h"
 #include "display/D3d11Helpers.h"
+#include "display/MotionVectors.h"
 
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -3123,6 +3124,8 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
 
     ReleaseSRWLockExclusive(&g_d3dLock);
 
+    NotifyDofPassthrough(0u, skipDofPassthrough);
+
     if (!g_loggedFirstDraw.exchange(true, std::memory_order_acq_rel)) {
         log::Info("DiaphragmDof: active globally on %ux%u (7-blade Cinema Prime Near+Far, %d rings / %d taps).",
                   fullW, fullH, targetRings, g_cachedTapCount);
@@ -3132,13 +3135,21 @@ bool RenderDiaphragmDof(const SpriteDofCallInputs& in) noexcept {
 
 void __fastcall Hooked_DrawSpriteDof(void* pps, void* renderCtx, const void* params) {
     ru::hooks::ScopedActiveCall<uint32_t> guard(g_activeHookCalls);
+    bool extractedView0 = false;
     if (!g_shuttingDown.load(std::memory_order_acquire)) {
         SpriteDofCallInputs inputs{};
         if (ExtractDrawSpriteDofInputsSeh(pps, renderCtx, params, inputs)) {
+            extractedView0 = true;
             if (RenderDiaphragmDof(inputs)) {
                 return; // Replaced stock SpriteDof directly; avoids allocating stock BokehBuffer0..2.
             }
         }
+    }
+
+    // Inform MotionVectors whenever view 0 falls back to stock drawSpriteDof so Stage 22->24
+    // never keeps a stale passthrough prediction across ESF/EMP vignette or init fallback frames.
+    if (extractedView0) {
+        NotifyDofPassthrough(0u, false);
     }
 
     // Fallback to original Frostbite drawSpriteDof if initialization failed or shutting down
