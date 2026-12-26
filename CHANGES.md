@@ -169,6 +169,7 @@ Upgrades anti-aliasing, resolution scaling, shadows, reflections, ambient occlus
   - gates depth reads to `[0.12, 0.20)` luma contrast so over 95% of pixels skip sampling the depth buffer
 - Centralizes subpixel viewport jitter in `JitterController` (`WorldRenderer::setupViews`) using the incoming update `frameCounter` for SMAA T2x and upscaling
 - Generates per-pixel `R16G16_FLOAT` screen-space motion vectors and an `R8_UNORM` reactive mask (`MotionVectors`, split into modular shaders, GPU, capture, and stage units) for camera motion, rigid/composite/skinned meshes, procedural foliage/cloth, and transparents, feeding `SMAA T2x`, `FSR 3/4`, and post-AA `MotionBlur`
+  - builds the reactive mask in a compute shader (`CS_ReactiveMask`) and shares a zero-copy motion-vector handle with the FSR 3/4 bridge (with Stage 24 reactive prep fused into `CS_FsrPrep`)
 - Rewrites SMAA T2x Pass 4 (`SMAATemporalReprojection`) to fix temporal ghosting, blur, and foliage strobing
   - consumes `MotionVectors` velocity (`main_mv_stdz`/`main_mv_revz`) with 3x3 closest-depth dilation and reactive-mask blend damping, falling back to CPU FP64 camera-relative depth reprojection (`moving_stdz`, `moving_revz`, `static`, `cut`) when unavailable
   - flushes dirty projection matrices when Motion Blur is Off so camera-relative T2x reprojection never breaks without motion blur
@@ -194,7 +195,7 @@ Upgrades anti-aliasing, resolution scaling, shadows, reflections, ambient occlus
 - Adds the `Unleashed` Lighting Quality tier for sharper, longer-range shadows with physically based penumbras
   - raises sun CSM to `3072` 24-bit (`350 m` reach, `0.32x` first slice) and spot shadows to `1024` 24-bit for cleaner shadow detail
   - replaces Cascade 0 with a 5-pass hybrid compute + reconstruction `0.533 deg` sun-disc PCSS pipeline for smooth contact-hardening shadows
-  - adds quarter-res tile classification, 3x3 dilation, bilateral denoising with foliage stipple fixes, and 5-tap quincunx contact shadows to keep Cascade 0 fast and clean
+  - adds a half-res depth prepass, tiered blocker search, quarter-res tile classification, 3x3 dilation, bilateral denoising with foliage stipple fixes, and 5-tap quincunx contact shadows to keep Cascade 0 fast and clean
   - uses cross-gated 3x3 blocker + 4x4 tent PCF on Cascade 1, unrotated 4-tap RGSS PCF on Cascade 2, and 1-tap bilinear PCF on Cascade 3 for balanced quality
   - lazily compiles and allocates `Unleashed` PCSS shaders only when enabled so `Default` lighting avoids unused shader overhead
 - Replaces stock `Default` Quality=1 shadow filtering with an unrolled bit-exact 5x5 tent shader (`PS_StockTentFast`) to eliminate vanilla's 25-iteration loop
@@ -210,7 +211,9 @@ Upgrades anti-aliasing, resolution scaling, shadows, reflections, ambient occlus
 - Restores `DynamicEnvmapShadowResolution = 512` on High and Ultra presets to undo `Graphics.lua` downgrading it to `256`
 - Amortizes dynamic reflection cubemaps to 3 faces per frame (`DynamicEnvmapOpt`) to cut cubemap CPU and GPU cost in half
   - alternates `{+X, -X, +Y}` and `{+Z, -Z, -Y}` triplets while flushing all 6 faces on Photo Mode, cold start, resolution change, or > 20 m teleport
-  - reprojects stale faces before `GenerateMips` using a 3-step depth-guided parallax shader with disocclusion guarding to prevent reflection lag
+  - reads the live depth cubemap directly via cached SRVs (removing the redundant depth copy and saving 24 MiB of VRAM) and defers color-only copies to `rawColorCube` until movement requires reprojection (zero copies while stationary)
+  - reprojects stale faces using an optimized 1-pixel/thread 3-step depth-guided parallax shader with CPU-precomputed camera deltas, sky fast paths, and disocclusion guarding
+  - replaces `GenerateMips` with a dirty-face bilinear-tap SPD compute downsampler (3 faces while stationary, 6 while moving) writing directly into the UAV-enabled color cubemap
   - forces the dynamic envmap depth cubemap to 1 mip with a matching DSV array-slice decoder to reclaim 2-8 MiB of unused VRAM
   - skips `DynamicEnvmapShadow` CPU builds and GPU draws when the camera is stationary (`< 0.15 m`) and the sun has not moved
 - Scales planar road reflection resolution dynamically to half resolution on dry inland roads (`PlanarReflectionOpt`) to cut GPU cost without degrading wet roads or water
@@ -586,4 +589,4 @@ Provides crash unwinding, frame-stall detection, deadlock-safe logging, and SEH 
 - Runs a configurable 4.0-second frame-stall watchdog (`HangWatchdog`) to diagnose rendering hangs with per-thread CPU deltas, disassembly, and ntdll-safe 24-frame stack unwinds
 - Logs timestamped output to `RivalsUnleashed.log` next to `RivalsUnleashed.asi` (falling back to the game folder if unavailable) with 250 ms batched `Info`/`Debug` flushes, immediate `Warn`/`Error` flushes, deadlock-safe direct Win32 crash appends, and per-`FaultSite` SEH fault summaries on clean detach
 - Provides an opt-in standalone `RivalsProfiler.asi` plugin (`profiler` CMake target, excluded from default shipping builds) that attaches to `RivalsUnleashed.asi` via the C-ABI `ProfilerBridge` or runs standalone on vanilla `NFS14.exe`
-  - includes Tracy profiling, a live HUD overlay with upscaler telemetry, engine and GPU pass timing probes, CSV frame dumps, an `F7` live GPU buffer viewer (MVs, dynamic/cam tags, reactive mask, motion blur tiles, GTAO, depth, G-buffer, upscaled output/diff, FSR debug view), and a `Ctrl+F7` Halton(2,3) jitter toggle
+  - includes Tracy profiling, a live HUD overlay with upscaler telemetry, engine and GPU pass timing probes (including dynamic envmap sub-stages `EnvGeom`, `EnvSky`, `EnvCopy`, `EnvReproj`, and `EnvMips`), CSV frame dumps, an `F7` live GPU buffer viewer (MVs, dynamic/cam tags, reactive mask, motion blur tiles, GTAO, depth, G-buffer, upscaled output/diff, FSR debug view), and a `Ctrl+F7` Halton(2,3) jitter toggle
