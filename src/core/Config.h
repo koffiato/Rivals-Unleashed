@@ -3,6 +3,7 @@
 
 #include "core/Logger.h"
 
+#include <algorithm>
 #include <filesystem>
 
 namespace ru {
@@ -21,8 +22,64 @@ enum class AntiAliasingMode : int {
     FxaaMedium = 2, // PostProcessAAMode_FxaaMedium (2) - INI power-user option
     Fxaa = 3,       // PostProcessAAMode_FxaaHigh (3)
     Smaa = 4,       // PostProcessAAMode_Smaa1x (4)
-    SmaaT2x = 5,    // PostProcessAAMode_SmaaT2x (5) with FP32 depth reprojection + YCoCg 3x3 clamp
+    SmaaT2x = 5,    // PostProcessAAMode_SmaaT2x (5) with FP32 depth reprojection + temporal clamp
+    Fsr3 = 6,       // AMD FidelityFX Super Resolution 3.x (DX12 bridge)
+    Fsr4 = 7,       // AMD FidelityFX Super Resolution 4.x (DX12 bridge)
 };
+
+constexpr bool IsFidelityFxTemporalUpscaler(AntiAliasingMode mode) noexcept {
+    return mode == AntiAliasingMode::Fsr3 ||
+           mode == AntiAliasingMode::Fsr4;
+}
+
+constexpr int GetMinManualResolutionScale(AntiAliasingMode /*mode*/) noexcept {
+    return 50;
+}
+
+constexpr bool IsConditionalFsr1Mode(AntiAliasingMode mode) noexcept {
+    return mode == AntiAliasingMode::SmaaT2x;
+}
+
+enum class UpscalerPreset : uint8_t {
+    NativeAA = 0,         // 100% (1.00x)
+    Quality = 1,          //  67% (1.50x)
+    Balanced = 2,         //  59% (1.70x)
+    Performance = 3,      //  50% (2.00x)
+    UltraPerformance = 4, //  33% (3.00x)
+};
+
+constexpr float GetUpscalerPresetRatio(UpscalerPreset preset) noexcept {
+    switch (preset) {
+    case UpscalerPreset::NativeAA:         return 1.0f;
+    case UpscalerPreset::Quality:          return 1.5f;
+    case UpscalerPreset::Balanced:         return 1.7f;
+    case UpscalerPreset::Performance:      return 2.0f;
+    case UpscalerPreset::UltraPerformance: return 3.0f;
+    default:                               return 1.0f;
+    }
+}
+
+constexpr float GetUpscalerPresetScaleFactor(UpscalerPreset preset) noexcept {
+    switch (preset) {
+    case UpscalerPreset::NativeAA:         return 1.0f;
+    case UpscalerPreset::Quality:          return 1.0f / 1.5f;
+    case UpscalerPreset::Balanced:         return 1.0f / 1.7f;
+    case UpscalerPreset::Performance:      return 0.5f;
+    case UpscalerPreset::UltraPerformance: return 1.0f / 3.0f;
+    default:                               return 1.0f;
+    }
+}
+
+constexpr int GetUpscalerPresetScalePercent(UpscalerPreset preset) noexcept {
+    switch (preset) {
+    case UpscalerPreset::NativeAA:         return 100;
+    case UpscalerPreset::Quality:          return 67;
+    case UpscalerPreset::Balanced:         return 59;
+    case UpscalerPreset::Performance:      return 50;
+    case UpscalerPreset::UltraPerformance: return 33;
+    default:                               return 100;
+    }
+}
 
 enum class AudioSpeakersMode : int {
     Stereo = 0,     // EAAudioCore Dac mode 1 (ITU 8ch -> 2ch stereo matrix downmix)
@@ -70,6 +127,8 @@ struct Config {
     bool useFlipModel = true;
     AntiAliasingMode antiAliasing = AntiAliasingMode::Smaa;
     int resolutionScale = 100;
+    UpscalerPreset upscalerPreset = UpscalerPreset::Quality;
+    float upscalerSharpness = 0.50f; // 0.0..1.0 FidelityFX sharpening (FSR 3/4 all presets, FSR 1 on SMAA T2x < 100%)
     AmbientOcclusionMode ambientOcclusion = AmbientOcclusionMode::Default;
     LightingQualityMode lightingQuality = LightingQualityMode::Default;
     ReflectionQualityMode reflectionQuality = ReflectionQualityMode::Default;
@@ -100,5 +159,45 @@ struct Config {
     static bool Load(const std::filesystem::path& iniPath);
     static bool Save();
 };
+
+inline UpscalerPreset NormalizeFidelityFxPreset(UpscalerPreset preset) noexcept {
+    return (static_cast<uint8_t>(preset) <= static_cast<uint8_t>(UpscalerPreset::UltraPerformance))
+               ? preset
+               : UpscalerPreset::Quality;
+}
+
+inline float GetEffectiveRenderScale(const Config& cfg) noexcept {
+    if (IsFidelityFxTemporalUpscaler(cfg.antiAliasing)) {
+        return GetUpscalerPresetScaleFactor(NormalizeFidelityFxPreset(cfg.upscalerPreset));
+    }
+    const int minPct = GetMinManualResolutionScale(cfg.antiAliasing);
+    return std::clamp(
+        static_cast<float>(cfg.resolutionScale) / 100.0f,
+        static_cast<float>(minPct) / 100.0f,
+        1.50f);
+}
+
+inline int GetEffectiveRenderScalePercent(const Config& cfg) noexcept {
+    if (IsFidelityFxTemporalUpscaler(cfg.antiAliasing)) {
+        return GetUpscalerPresetScalePercent(NormalizeFidelityFxPreset(cfg.upscalerPreset));
+    }
+    return std::clamp(cfg.resolutionScale, GetMinManualResolutionScale(cfg.antiAliasing), 150);
+}
+
+inline bool IsSharpnessApplicable(AntiAliasingMode mode, int manualResScale) noexcept {
+    if (IsFidelityFxTemporalUpscaler(mode)) {
+        return true;
+    }
+    return IsConditionalFsr1Mode(mode) && (manualResScale < 100);
+}
+
+inline float GetEffectiveSharpness(const Config& cfg) noexcept {
+    if (IsSharpnessApplicable(cfg.antiAliasing, GetEffectiveRenderScalePercent(cfg))) {
+        return std::clamp(cfg.upscalerSharpness, 0.0f, 1.0f);
+    }
+    return 0.0f;
+}
+
+AntiAliasingMode ResolveEffectiveAntiAliasingMode(const Config& cfg) noexcept;
 
 } // namespace ru

@@ -3,6 +3,9 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
+#include "display/FsrDx12Bridge.h"
+#include "display/Upscaler.h"
 
 #include <windows.h>
 
@@ -225,7 +228,60 @@ bool TryParseAntiAliasing(std::string_view raw, AntiAliasingMode& outMode) {
         outMode = AntiAliasingMode::SmaaT2x;
         return true;
     }
+    if (tok == "fsr3" || tok == "fsr31" || tok == "fsr3n" || tok == "6") {
+        outMode = AntiAliasingMode::Fsr3;
+        return true;
+    }
+    if (tok == "fsr4" || tok == "fsr4n" || tok == "7") {
+        outMode = AntiAliasingMode::Fsr4;
+        return true;
+    }
     return false;
+}
+
+bool TryParseUpscalerPreset(std::string_view raw, UpscalerPreset& outPreset) {
+    const std::string tok = NormalizeToken(raw);
+    if (tok == "nativeaa" || tok == "native" || tok == "0") {
+        outPreset = UpscalerPreset::NativeAA;
+        return true;
+    }
+    if (tok == "quality" || tok == "1") {
+        outPreset = UpscalerPreset::Quality;
+        return true;
+    }
+    if (tok == "balanced" || tok == "2") {
+        outPreset = UpscalerPreset::Balanced;
+        return true;
+    }
+    if (tok == "performance" || tok == "perf" || tok == "3") {
+        outPreset = UpscalerPreset::Performance;
+        return true;
+    }
+    if (tok == "ultraperformance" || tok == "ultraperf" || tok == "ultra" || tok == "4") {
+        outPreset = UpscalerPreset::UltraPerformance;
+        return true;
+    }
+    return false;
+}
+
+bool TryParseUnitSharpness(std::string_view raw, float& outSharpness) {
+    std::string v = Unquote(raw);
+    bool isPercent = false;
+    if (!v.empty() && v.back() == '%') {
+        isPercent = true;
+        v = Trim(std::string_view(v).substr(0, v.size() - 1));
+    }
+    if (v.empty()) {
+        return false;
+    }
+    char* endPtr = nullptr;
+    const double d = std::strtod(v.c_str(), &endPtr);
+    if (endPtr == v.c_str() || *endPtr != '\0' || !std::isfinite(d) || d < 0.0) {
+        return false;
+    }
+    const double val = isPercent ? (d / 100.0) : d;
+    outSharpness = std::clamp(static_cast<float>(val), 0.0f, 1.0f);
+    return true;
 }
 
 bool TryParseAudioSpeakers(std::string_view raw, AudioSpeakersMode& outMode) {
@@ -566,8 +622,19 @@ Config SanitizeConfig(Config cfg) noexcept {
     }
 
     const int aa = static_cast<int>(cfg.antiAliasing);
-    if (aa < static_cast<int>(AntiAliasingMode::None) || aa > static_cast<int>(AntiAliasingMode::SmaaT2x)) {
+    if (aa < static_cast<int>(AntiAliasingMode::None) || aa > static_cast<int>(AntiAliasingMode::Fsr4)) {
         cfg.antiAliasing = AntiAliasingMode::Smaa;
+    }
+
+    const uint8_t up = static_cast<uint8_t>(cfg.upscalerPreset);
+    if (up > static_cast<uint8_t>(UpscalerPreset::UltraPerformance)) {
+        cfg.upscalerPreset = UpscalerPreset::Quality;
+    }
+
+    if (!std::isfinite(cfg.upscalerSharpness)) {
+        cfg.upscalerSharpness = 0.50f;
+    } else {
+        cfg.upscalerSharpness = std::clamp(cfg.upscalerSharpness, 0.0f, 1.0f);
     }
 
     const int tm = static_cast<int>(cfg.tonemapper);
@@ -590,7 +657,7 @@ Config SanitizeConfig(Config cfg) noexcept {
         cfg.reflectionQuality = ReflectionQualityMode::Default;
     }
 
-    cfg.resolutionScale = std::clamp(cfg.resolutionScale, 50, 150);
+    cfg.resolutionScale = std::clamp(cfg.resolutionScale, GetMinManualResolutionScale(cfg.antiAliasing), 150);
     cfg.masterVolume = std::clamp(cfg.masterVolume, 0, 100);
     cfg.stickDeadzone = std::clamp(cfg.stickDeadzone, 0, 30);
     if (!std::isfinite(cfg.photoModeMouseSensitivity)) {
@@ -648,7 +715,20 @@ const char* FormatAntiAliasingValue(AntiAliasingMode mode) noexcept {
         case AntiAliasingMode::Fxaa:       return "fxaa";
         case AntiAliasingMode::Smaa:       return "smaa";
         case AntiAliasingMode::SmaaT2x:    return "smaat2x";
+        case AntiAliasingMode::Fsr3:       return "fsr3";
+        case AntiAliasingMode::Fsr4:       return "fsr4";
         default:                           return "smaa";
+    }
+}
+
+const char* FormatUpscalerPresetValue(UpscalerPreset preset) noexcept {
+    switch (preset) {
+        case UpscalerPreset::NativeAA:         return "NativeAA";
+        case UpscalerPreset::Quality:          return "Quality";
+        case UpscalerPreset::Balanced:         return "Balanced";
+        case UpscalerPreset::Performance:      return "Performance";
+        case UpscalerPreset::UltraPerformance: return "UltraPerformance";
+        default:                               return "Quality";
     }
 }
 
@@ -765,6 +845,7 @@ void Config::Update(const Config& updated) {
     g_config = sanitized;
     g_singlePlayerPauseEnabled.store(sanitized.singlePlayerPause, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_configLock);
+    ru::state::NotifyPausedSceneDirty();
 }
 
 bool Config::IsSinglePlayerPauseEnabled() noexcept {
@@ -914,7 +995,7 @@ bool Config::Load(const std::filesystem::path& iniPath) {
         const std::string val = Trim(std::string_view(cleaned).substr(eqPos + 1));
 
         const bool isDisplayGraphicsOrFramerate =
-            (section == "displayandinput" || section == "graphics" ||
+            (section == "displayandinput" || section == "display" || section == "graphics" ||
              section == "framerate" || section.empty());
 
         if (isDisplayGraphicsOrFramerate) {
@@ -932,7 +1013,7 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 if (TryParseAntiAliasing(val, parsedAa)) {
                     loaded.antiAliasing = parsedAa;
                 } else {
-                    RecordLoadWarning(report, lineNum, "AntiAliasing", val, "expected none|fxaalow|fxaamedium|fxaa|smaa|smaat2x");
+                    RecordLoadWarning(report, lineNum, "AntiAliasing", val, "expected none|fxaalow|fxaamedium|fxaa|smaa|smaat2x|fsr3|fsr4");
                 }
                 continue;
             }
@@ -941,8 +1022,29 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                 if (TryParseResolutionScale(val, parsedScale)) {
                     loaded.resolutionScale = parsedScale;
                 } else {
-                    RecordLoadWarning(report, lineNum, "ResolutionScale", val, "expected 50..150");
+                    RecordLoadWarning(report, lineNum, "ResolutionScale", val, "expected 50..150 or 0.50..1.50");
                 }
+                continue;
+            }
+            if (key == "upscalerpreset") {
+                UpscalerPreset parsedPreset = loaded.upscalerPreset;
+                if (TryParseUpscalerPreset(val, parsedPreset)) {
+                    loaded.upscalerPreset = parsedPreset;
+                } else {
+                    RecordLoadWarning(report, lineNum, "UpscalerPreset", val, "expected NativeAA|Quality|Balanced|Performance|UltraPerformance");
+                }
+                continue;
+            }
+            if (key == "upscalersharpness") {
+                float parsedSharp = loaded.upscalerSharpness;
+                if (TryParseUnitSharpness(val, parsedSharp)) {
+                    loaded.upscalerSharpness = parsedSharp;
+                } else {
+                    RecordLoadWarning(report, lineNum, "UpscalerSharpness", val, "expected 0.0..1.0");
+                }
+                continue;
+            }
+            if (key == "fsr1sharpness" || key == "fsr3sharpness" || key == "fsr4sharpness") {
                 continue;
             }
             if (key == "ambientocclusion") {
@@ -1295,6 +1397,8 @@ bool Config::Save() {
     const std::string valWindowMode      = FormatWindowModeValue(snap.windowMode);
     const std::string valAntiAliasing    = FormatAntiAliasingValue(snap.antiAliasing);
     const std::string valResolutionScale  = std::to_string(snap.resolutionScale);
+    const std::string valUpscalerPreset    = FormatUpscalerPresetValue(snap.upscalerPreset);
+    const std::string valUpscalerSharpness = FormatFixedFloatValue(snap.upscalerSharpness);
     const std::string valAmbientOcclusion = FormatAmbientOcclusionValue(snap.ambientOcclusion);
     const std::string valLegacyHbaoFull   = FormatBoolValue(snap.ambientOcclusion == AmbientOcclusionMode::HbaoFull);
     const std::string valLightingQuality    = FormatLightingQualityValue(snap.lightingQuality);
@@ -1391,6 +1495,8 @@ bool Config::Save() {
     bool updatedWindowMode      = false;
     bool updatedAntiAliasing    = false;
     bool updatedResolutionScale  = false;
+    bool updatedUpscalerPreset    = false;
+    bool updatedUpscalerSharpness = false;
     bool updatedAmbientOcclusion = false;
     bool updatedLightingQuality    = false;
     bool updatedReflectionQuality  = false;
@@ -1412,7 +1518,9 @@ bool Config::Save() {
     bool hasGraphicsSection            = false;
 
     std::string section;
-    for (std::string& line : lines) {
+    std::vector<size_t> legacyLinesToStrip;
+    for (size_t lineIdx = 0; lineIdx < lines.size(); ++lineIdx) {
+        std::string& line = lines[lineIdx];
         const std::string cleaned = StripInlineComment(line);
         if (!cleaned.empty()) {
             if (cleaned.front() == '[' && cleaned.back() == ']') {
@@ -1424,7 +1532,7 @@ bool Config::Save() {
                 const std::string rawKey = Trim(std::string_view(cleaned).substr(0, eqPos));
                 const std::string key    = ToLowerAscii(rawKey);
                 const bool isDisplayGraphicsOrFramerate =
-                    (section == "displayandinput" || section == "graphics" ||
+                    (section == "displayandinput" || section == "display" || section == "graphics" ||
                      section == "framerate" || section.empty());
 
                 if ((section == "framerate" || section.empty()) && key == "maxfps") {
@@ -1448,6 +1556,16 @@ bool Config::Save() {
                 } else if (isDisplayGraphicsOrFramerate && key == "resolutionscale") {
                     line = ReplaceKeyLineValue(line, "ResolutionScale", valResolutionScale);
                     updatedResolutionScale = true;
+                } else if (isDisplayGraphicsOrFramerate &&
+                           (key == "upscalerbackend" || key == "upscaler" || key == "taasharpness" ||
+                            key == "fsr1sharpness" || key == "fsr3sharpness" || key == "fsr4sharpness")) {
+                    legacyLinesToStrip.push_back(lineIdx);
+                } else if (isDisplayGraphicsOrFramerate && key == "upscalerpreset") {
+                    line = ReplaceKeyLineValue(line, "UpscalerPreset", valUpscalerPreset);
+                    updatedUpscalerPreset = true;
+                } else if (isDisplayGraphicsOrFramerate && key == "upscalersharpness") {
+                    line = ReplaceKeyLineValue(line, "UpscalerSharpness", valUpscalerSharpness);
+                    updatedUpscalerSharpness = true;
                 } else if (isDisplayGraphicsOrFramerate && key == "ambientocclusion") {
                     line = ReplaceKeyLineValue(line, "AmbientOcclusion", valAmbientOcclusion);
                     updatedAmbientOcclusion = true;
@@ -1552,6 +1670,10 @@ bool Config::Save() {
         lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(insertPos), kvLine);
     };
 
+    for (auto it = legacyLinesToStrip.rbegin(); it != legacyLinesToStrip.rend(); ++it) {
+        lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(*it));
+    }
+
     if (!updatedMaxFps) {
         insertUnderSection("Framerate", "framerate", "MaxFps = " + valMaxFps);
     }
@@ -1579,6 +1701,20 @@ bool Config::Save() {
             insertUnderSection("Graphics", "graphics", "ResolutionScale = " + valResolutionScale);
         } else {
             insertUnderSection("DisplayAndInput", "displayandinput", "ResolutionScale = " + valResolutionScale);
+        }
+    }
+    if (!updatedUpscalerPreset) {
+        if (hasGraphicsSection) {
+            insertUnderSection("Graphics", "graphics", "UpscalerPreset = " + valUpscalerPreset);
+        } else {
+            insertUnderSection("DisplayAndInput", "displayandinput", "UpscalerPreset = " + valUpscalerPreset);
+        }
+    }
+    if (!updatedUpscalerSharpness) {
+        if (hasGraphicsSection) {
+            insertUnderSection("Graphics", "graphics", "UpscalerSharpness = " + valUpscalerSharpness);
+        } else {
+            insertUnderSection("DisplayAndInput", "displayandinput", "UpscalerSharpness = " + valUpscalerSharpness);
         }
     }
     if (!updatedAmbientOcclusion) {
@@ -1729,6 +1865,15 @@ bool Config::Save() {
     }
     log::Debug("Config: saved settings directly to %s.", ru::mem::WideToUtf8(targetPath.native()).c_str());
     return true;
+}
+
+AntiAliasingMode ResolveEffectiveAntiAliasingMode(const Config& cfg) noexcept {
+    if (IsFidelityFxTemporalUpscaler(cfg.antiAliasing)) {
+        return display::IsFsrFamilySupported(cfg.antiAliasing)
+            ? cfg.antiAliasing
+            : AntiAliasingMode::SmaaT2x;
+    }
+    return cfg.antiAliasing;
 }
 
 } // namespace ru
