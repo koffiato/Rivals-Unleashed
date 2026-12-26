@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "profiler/ProfilerCore.h"
 #include "profiler/HookProfiler.h"
+#include "profiler/ProfilerHostClient.h"
 
 #include "core/Logger.h"
-#include "core/RuntimeState.h"
+#include "core/NoDestruct.h"
 
 #include <windows.h>
 
@@ -18,6 +19,7 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <new>
 #include <vector>
 
 namespace ru::profiler {
@@ -60,14 +62,20 @@ bool                g_lastGpuValid     = false;
 double              g_lastMvCamMs      = 0.0;
 double              g_lastMvDynMs      = 0.0;
 double              g_lastMvReactMs    = 0.0;
+double              g_lastMvBlurMs     = 0.0;
+double              g_lastFsr1EasuMs   = 0.0;
+double              g_lastFsr3Ms       = 0.0;
+double              g_lastFsr4Ms       = 0.0;
+double              g_lastGpuPassMs[GpuPass_Count]{};
+
+std::atomic<UpscalerHudTelemetryProviderFn> g_upscalerTelemetryProvider{nullptr};
 
 double g_vramUsedMb   = 0.0;
 double g_vramBudgetMb = 0.0;
 double g_workingSetMb = 0.0;
 
-std::filesystem::path g_outputDir{};
+ru::NoDestruct<std::filesystem::path> g_outputDir{};
 bool                  g_isVanilla   = false;
-bool                  g_initialized = false;
 double                g_qpcToMs     = 0.0;
 int64_t               g_lastPresentEndQpc   = 0;
 int64_t               g_presentStartQpc     = 0;
@@ -75,6 +83,7 @@ bool                  g_wasForeground       = true;
 uint32_t              g_refocusCooldownFrames = 0u;
 std::atomic<bool>     g_overlayEnabled{true};
 std::atomic<bool>     g_dumpRequested{false};
+std::atomic<bool>     g_dumpInProgress{false};
 
 char     g_toastText[160]{};
 int64_t  g_toastExpireQpc = 0;
@@ -131,26 +140,20 @@ double ComputeMedianMsLocked(size_t window, size_t& outValidCount) noexcept {
     return tmp[validN / 2u];
 }
 
-void WriteDumpFiles() noexcept {
-    std::vector<FrameSample> samples;
-    std::vector<HitchRecord> hitches;
-    std::filesystem::path dir;
-    bool isVanilla = false;
+struct DumpPayload {
+    std::vector<FrameSample>         samples;
+    std::vector<HitchRecord>         hitches;
+    std::vector<InstalledHookRecord> hooks;
+    std::filesystem::path            dir;
+    bool                             isVanilla = false;
+};
 
-    AcquireSRWLockShared(&g_stateLock);
-    dir       = g_outputDir;
-    isVanilla = g_isVanilla;
-    samples.reserve(g_ringCount);
-    for (size_t i = 0; i < g_ringCount; ++i) {
-        const size_t idx = (g_ringWrite + kRingCapacity - g_ringCount + i) % kRingCapacity;
-        samples.push_back(g_ring[idx]);
-    }
-    hitches.reserve(g_hitchCount);
-    for (size_t i = 0; i < g_hitchCount; ++i) {
-        const size_t idx = (g_hitchWrite + kHitchCapacity - g_hitchCount + i) % kHitchCapacity;
-        hitches.push_back(g_hitches[idx]);
-    }
-    ReleaseSRWLockShared(&g_stateLock);
+void ExecuteDumpPayload(const DumpPayload& payload) noexcept {
+    const std::vector<FrameSample>& samples = payload.samples;
+    const std::vector<HitchRecord>& hitches = payload.hitches;
+    const std::vector<InstalledHookRecord>& hooks = payload.hooks;
+    std::filesystem::path dir = payload.dir;
+    const bool isVanilla = payload.isVanilla;
 
     if (dir.empty()) {
         dir = std::filesystem::current_path();
@@ -178,7 +181,12 @@ void WriteDumpFiles() noexcept {
                    "gpu_ms,present_ms,lock_wait_ms,lock_wait_count,havok_ms,havok_primary_ms,"
                    "havok_effect_ms,havok_toi_ms,streaming_ms,enlighten_ms,audio_ms,ui_ms,"
                    "ru_mid_ms,ru_mid_calls,wakeup_queue,primary_islands,effect_islands,"
-                   "toi_queue,alloc_count,alloc_bytes,flags,mv_cam_ms,mv_dyn_ms,mv_react_ms\n";
+                   "toi_queue,alloc_count,alloc_bytes,flags,mv_cam_ms,mv_dyn_ms,mv_react_ms,mv_blur_ms,"
+                   "fsr1_easu_ms,fsr3_ms,fsr4_ms";
+            for (size_t i = 0; i < GpuPass_Count; ++i) {
+                csv << ',' << kGpuPassCsvNames[i];
+            }
+            csv << '\n';
             csv << std::fixed << std::setprecision(4);
             for (const FrameSample& s : samples) {
                 csv << s.frameIndex << ','
@@ -211,7 +219,15 @@ void WriteDumpFiles() noexcept {
                     << s.flags << ','
                     << s.mvCameraMs << ','
                     << s.mvDynamicMs << ','
-                    << s.mvReactiveMs << '\n';
+                    << s.mvReactiveMs << ','
+                    << s.mvMotionBlurMs << ','
+                    << s.fsr1EasuMs << ','
+                    << s.fsr3Ms << ','
+                    << s.fsr4Ms;
+                for (size_t i = 0; i < GpuPass_Count; ++i) {
+                    csv << ',' << s.gpuPassMs[i];
+                }
+                csv << '\n';
             }
         }
     }
@@ -257,21 +273,23 @@ void WriteDumpFiles() noexcept {
                 }
                 rep << "\n";
 
-                std::vector<double> mvCam, mvDyn, mvReact, mvTot;
-                double sumCam = 0.0, sumDyn = 0.0, sumReact = 0.0, sumTot = 0.0;
+                std::vector<double> mvCam, mvDyn, mvReact, mvBlur, mvTot;
+                double sumCam = 0.0, sumDyn = 0.0, sumReact = 0.0, sumBlur = 0.0, sumTot = 0.0;
                 for (const FrameSample& s : samples) {
                     if ((s.flags & kFrameFlagBgThrottled) != 0u) {
                         continue;
                     }
-                    const double tot = s.mvCameraMs + s.mvDynamicMs + s.mvReactiveMs;
+                    const double tot = s.mvCameraMs + s.mvDynamicMs + s.mvReactiveMs + s.mvMotionBlurMs;
                     if (tot > 0.0) {
                         mvCam.push_back(s.mvCameraMs);
                         mvDyn.push_back(s.mvDynamicMs);
                         mvReact.push_back(s.mvReactiveMs);
+                        mvBlur.push_back(s.mvMotionBlurMs);
                         mvTot.push_back(tot);
                         sumCam   += s.mvCameraMs;
                         sumDyn   += s.mvDynamicMs;
                         sumReact += s.mvReactiveMs;
+                        sumBlur  += s.mvMotionBlurMs;
                         sumTot   += tot;
                     }
                 }
@@ -279,6 +297,7 @@ void WriteDumpFiles() noexcept {
                     std::sort(mvCam.begin(), mvCam.end());
                     std::sort(mvDyn.begin(), mvDyn.end());
                     std::sort(mvReact.begin(), mvReact.end());
+                    std::sort(mvBlur.begin(), mvBlur.end());
                     std::sort(mvTot.begin(), mvTot.end());
                     const size_t n   = mvTot.size();
                     const size_t mid = n / 2u;
@@ -288,7 +307,51 @@ void WriteDumpFiles() noexcept {
                         << "cam avg=" << (sumCam * invN) << " med=" << mvCam[mid] << " p99=" << mvCam[p99i] << " ms | "
                         << "dyn avg=" << (sumDyn * invN) << " med=" << mvDyn[mid] << " p99=" << mvDyn[p99i] << " ms | "
                         << "react avg=" << (sumReact * invN) << " med=" << mvReact[mid] << " p99=" << mvReact[p99i] << " ms | "
+                        << "blur avg=" << (sumBlur * invN) << " med=" << mvBlur[mid] << " p99=" << mvBlur[p99i] << " ms | "
                         << "tot avg=" << (sumTot * invN) << " med=" << mvTot[mid] << " p99=" << mvTot[p99i] << " ms\n";
+                }
+                {
+                    constexpr size_t kExtraCount = 3u;
+                    constexpr size_t kTotalCols  = GpuPass_Count + kExtraCount;
+                    static const char* const kExtraNames[kExtraCount] = { "fsr1_easu", "fsr3", "fsr4" };
+                    std::vector<double> cols[kTotalCols];
+                    double colSums[kTotalCols]{};
+                    for (const FrameSample& s : samples) {
+                        if ((s.flags & kFrameFlagBgThrottled) != 0u || (s.flags & kFrameFlagGpuValid) == 0u) {
+                            continue;
+                        }
+                        for (size_t i = 0; i < GpuPass_Count; ++i) {
+                            cols[i].push_back(s.gpuPassMs[i]);
+                            colSums[i] += s.gpuPassMs[i];
+                        }
+                        const double extraVals[kExtraCount] = { s.fsr1EasuMs, s.fsr3Ms, s.fsr4Ms };
+                        for (size_t i = 0; i < kExtraCount; ++i) {
+                            cols[GpuPass_Count + i].push_back(extraVals[i]);
+                            colSums[GpuPass_Count + i] += extraVals[i];
+                        }
+                    }
+                    bool wroteHeader = false;
+                    for (size_t i = 0; i < kTotalCols; ++i) {
+                        if (cols[i].empty()) {
+                            continue;
+                        }
+                        std::sort(cols[i].begin(), cols[i].end());
+                        if (cols[i].back() <= 0.0005) {
+                            continue;
+                        }
+                        if (!wroteHeader) {
+                            rep << "GPU Passes (non-bg frames, avg / med / p99 ms):\n";
+                            wroteHeader = true;
+                        }
+                        const size_t n    = cols[i].size();
+                        const size_t mid  = n / 2u;
+                        const size_t p99i = (std::min)(n - 1u, (n * 99u) / 100u);
+                        const char* name  = (i < GpuPass_Count) ? kGpuPassShortNames[i] : kExtraNames[i - GpuPass_Count];
+                        rep << "  " << name
+                            << ": avg=" << (colSums[i] / static_cast<double>(n))
+                            << " med=" << cols[i][mid]
+                            << " p99=" << cols[i][p99i] << " ms\n";
+                    }
                 }
                 rep << "\n";
             }
@@ -305,8 +368,7 @@ void WriteDumpFiles() noexcept {
                 rep << '\n';
             }
 
-            InstalledHookRecord hooks[kMaxDumpHooks]{};
-            const size_t hookCount = CopyInstalledHooks(hooks, kMaxDumpHooks);
+            const size_t hookCount = hooks.size();
             rep << "\nRegistered RU hooks (" << hookCount << "):\n";
             for (size_t i = 0; i < hookCount; ++i) {
                 const char* k = (hooks[i].kind == 0) ? "inline" : ((hooks[i].kind == 1) ? "mid" : "vtable");
@@ -322,6 +384,56 @@ void WriteDumpFiles() noexcept {
     SetToastLocked(toast, 2.5);
     ReleaseSRWLockExclusive(&g_stateLock);
     ru::log::Info("Profiler: dumped %zu frames to %s", samples.size(), csvPath.string().c_str());
+}
+
+DWORD WINAPI DumpWorkerThreadProc(LPVOID param) {
+    auto* payload = static_cast<DumpPayload*>(param);
+    if (payload != nullptr) {
+        ExecuteDumpPayload(*payload);
+        delete payload;
+    }
+    g_dumpInProgress.store(false, std::memory_order_release);
+    return 0;
+}
+
+void WriteDumpFiles() noexcept {
+    if (g_dumpInProgress.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+
+    auto* payload = new (std::nothrow) DumpPayload();
+    if (payload == nullptr) {
+        g_dumpInProgress.store(false, std::memory_order_release);
+        return;
+    }
+
+    AcquireSRWLockShared(&g_stateLock);
+    payload->dir       = *g_outputDir;
+    payload->isVanilla = g_isVanilla;
+    payload->samples.reserve(g_ringCount);
+    for (size_t i = 0; i < g_ringCount; ++i) {
+        const size_t idx = (g_ringWrite + kRingCapacity - g_ringCount + i) % kRingCapacity;
+        payload->samples.push_back(g_ring[idx]);
+    }
+    payload->hitches.reserve(g_hitchCount);
+    for (size_t i = 0; i < g_hitchCount; ++i) {
+        const size_t idx = (g_hitchWrite + kHitchCapacity - g_hitchCount + i) % kHitchCapacity;
+        payload->hitches.push_back(g_hitches[idx]);
+    }
+    ReleaseSRWLockShared(&g_stateLock);
+
+    payload->hooks.resize(kMaxDumpHooks);
+    const size_t hookCount = CopyInstalledHooks(payload->hooks.data(), kMaxDumpHooks);
+    payload->hooks.resize(hookCount);
+
+    HANDLE thread = CreateThread(nullptr, 0, &DumpWorkerThreadProc, payload, 0, nullptr);
+    if (thread != nullptr) {
+        CloseHandle(thread);
+        return;
+    }
+
+    delete payload;
+    g_dumpInProgress.store(false, std::memory_order_release);
 }
 
 void EmitTracyPlots(const FrameSample& s) noexcept {
@@ -360,16 +472,9 @@ void EmitTracyPlots(const FrameSample& s) noexcept {
 
 void InitProfilerCore(const std::filesystem::path& outputDir, bool isVanillaMode) noexcept {
     AcquireSRWLockExclusive(&g_stateLock);
-    g_outputDir   = outputDir;
+    *g_outputDir  = outputDir;
     g_isVanilla   = isVanillaMode;
     g_qpcToMs     = QueryQpcFrequencyInvMs();
-    g_initialized = true;
-    ReleaseSRWLockExclusive(&g_stateLock);
-}
-
-void ShutdownProfilerCore() noexcept {
-    AcquireSRWLockExclusive(&g_stateLock);
-    g_initialized = false;
     ReleaseSRWLockExclusive(&g_stateLock);
 }
 
@@ -411,14 +516,47 @@ void SetMemoryStats(double vramUsedMb, double vramBudgetMb, double workingSetMb)
     ReleaseSRWLockExclusive(&g_stateLock);
 }
 
-void SetLastGpuFrame(double gpuMs, bool valid, double mvCamMs, double mvDynMs, double mvReactMs) noexcept {
+void SetLastGpuFrame(
+    double        gpuMs,
+    bool          valid,
+    double        mvCamMs,
+    double        mvDynMs,
+    double        mvReactMs,
+    double        mvBlurMs,
+    double        fsr1EasuMs,
+    double        fsr3Ms,
+    double        fsr4Ms,
+    const double* gpuPassMs) noexcept {
     AcquireSRWLockExclusive(&g_stateLock);
-    g_lastGpuMs     = gpuMs;
-    g_lastGpuValid  = valid;
-    g_lastMvCamMs   = mvCamMs;
-    g_lastMvDynMs   = mvDynMs;
-    g_lastMvReactMs = mvReactMs;
+    g_lastGpuMs      = gpuMs;
+    g_lastGpuValid   = valid;
+    g_lastMvCamMs    = mvCamMs;
+    g_lastMvDynMs    = mvDynMs;
+    g_lastMvReactMs  = mvReactMs;
+    g_lastMvBlurMs   = mvBlurMs;
+    g_lastFsr1EasuMs = fsr1EasuMs;
+    g_lastFsr3Ms     = fsr3Ms;
+    g_lastFsr4Ms     = fsr4Ms;
+    if (gpuPassMs != nullptr) {
+        std::memcpy(g_lastGpuPassMs, gpuPassMs, sizeof(g_lastGpuPassMs));
+    } else {
+        std::memset(g_lastGpuPassMs, 0, sizeof(g_lastGpuPassMs));
+    }
     ReleaseSRWLockExclusive(&g_stateLock);
+}
+
+void SetUpscalerHudTelemetryProvider(UpscalerHudTelemetryProviderFn fn) noexcept {
+    g_upscalerTelemetryProvider.store(fn, std::memory_order_release);
+}
+
+bool GetUpscalerHudTelemetry(UpscalerHudTelemetry& out) noexcept {
+    out = UpscalerHudTelemetry{};
+    const UpscalerHudTelemetryProviderFn fn =
+        g_upscalerTelemetryProvider.load(std::memory_order_acquire);
+    if (fn == nullptr) {
+        return false;
+    }
+    return fn(out);
 }
 
 void BeginPresentFrame(void*) noexcept {
@@ -488,17 +626,17 @@ void EndPresentFrame(void*) noexcept {
     s.ruMidHookMs    = totalMidMs;
     s.ruMidHookCalls = static_cast<uint32_t>((totalMidCalls > 0xFFFFFFFFULL) ? 0xFFFFFFFFULL : totalMidCalls);
 
-    if (ru::state::IsInGarageOrHideout()) {
+    if (HostIsInGarageOrHideout()) {
         s.flags |= kFrameFlagInGarage;
     }
-    if (ru::state::IsPhotoModeActive()) {
+    if (HostIsPhotoModeActive()) {
         s.flags |= kFrameFlagPhotoMode;
     }
-    if (ru::state::IsSimulationPaused()) {
+    if (HostIsSimulationPaused()) {
         s.flags |= kFrameFlagSimPaused;
     }
 
-    const bool isForeground = ru::state::IsGameWindowForeground();
+    const bool isForeground = HostIsGameWindowForeground();
     if (!isForeground) {
         s.flags |= kFrameFlagBgThrottled;
         g_wasForeground         = false;
@@ -519,9 +657,14 @@ void EndPresentFrame(void*) noexcept {
     AcquireSRWLockExclusive(&g_stateLock);
     s.frameIndex   = ++g_frameSeq;
     s.gpuMs        = g_lastGpuMs;
-    s.mvCameraMs   = g_lastMvCamMs;
-    s.mvDynamicMs  = g_lastMvDynMs;
-    s.mvReactiveMs = g_lastMvReactMs;
+    s.mvCameraMs     = g_lastMvCamMs;
+    s.mvDynamicMs    = g_lastMvDynMs;
+    s.mvReactiveMs   = g_lastMvReactMs;
+    s.mvMotionBlurMs = g_lastMvBlurMs;
+    s.fsr1EasuMs     = g_lastFsr1EasuMs;
+    s.fsr3Ms         = g_lastFsr3Ms;
+    s.fsr4Ms         = g_lastFsr4Ms;
+    std::memcpy(s.gpuPassMs, g_lastGpuPassMs, sizeof(s.gpuPassMs));
     if (g_lastGpuValid) {
         s.flags |= kFrameFlagGpuValid;
     }
@@ -616,6 +759,9 @@ void GetHudSnapshot(HudSnapshot& out) noexcept {
 
     AcquireSRWLockShared(&g_stateLock);
     out.hitchCount = g_totalHitches;
+    out.fsr1EasuMs = g_lastFsr1EasuMs;
+    out.fsr3Ms     = g_lastFsr3Ms;
+    out.fsr4Ms     = g_lastFsr4Ms;
 
     if (g_ringCount > 0) {
         const size_t latestIdx = (g_ringWrite + kRingCapacity - 1u) % kRingCapacity;

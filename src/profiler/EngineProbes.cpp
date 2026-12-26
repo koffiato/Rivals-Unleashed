@@ -2,10 +2,12 @@
 #include "profiler/EngineProbes.h"
 #include "profiler/ProfilerCommon.h"
 #include "profiler/ProfilerCore.h"
+#include "profiler/ProfilerHostClient.h"
 
 #include "core/Callbacks.h"
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 
 #pragma warning(push, 0)
 #include <tracy/Tracy.hpp>
@@ -29,30 +31,6 @@ std::atomic<uint32_t> g_wakeupCount{0};
 std::atomic<uint32_t> g_primaryIslands{0};
 std::atomic<uint32_t> g_effectIslands{0};
 std::atomic<uint32_t> g_toiQueueCount{0};
-
-bool SafeReadU32(uintptr_t addr, uint32_t& out) noexcept {
-    if (addr < 0x10000ULL) {
-        return false;
-    }
-    __try {
-        out = *reinterpret_cast<const uint32_t*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-bool SafeReadPtr(uintptr_t addr, uintptr_t& out) noexcept {
-    if (addr < 0x10000ULL) {
-        return false;
-    }
-    __try {
-        out = *reinterpret_cast<const uintptr_t*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
 
 bool SafeReadCStr(uintptr_t addr, char* out, size_t cap) noexcept {
     if (addr < 0x10000ULL || out == nullptr || cap == 0) {
@@ -256,9 +234,9 @@ void Hooked_SetThreadName(void* threadObj, const char* name) {
     uintptr_t dataPtr = 0;
     uint32_t tid = 0;
     char buf[64]{};
-    if (SafeReadPtr(reinterpret_cast<uintptr_t>(threadObj), dataPtr) &&
+    if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(threadObj), dataPtr) &&
         dataPtr != 0 &&
-        SafeReadU32(dataPtr + 0x8u, tid) &&
+        ru::seh::SafeReadU32(dataPtr + 0x8u, tid) &&
         SafeReadCStr(reinterpret_cast<uintptr_t>(name), buf, sizeof(buf))) {
         if (tid == GetCurrentThreadId() && tracy::IsProfilerStarted()) {
             tracy::SetThreadName(buf);
@@ -278,8 +256,8 @@ void Hooked_HavokStep(void* self, float* dtPtr, uint64_t a3, uint64_t a4) {
 void Hooked_HavokWakeup(void* self) {
     const auto base = reinterpret_cast<uintptr_t>(self);
     uint32_t q1 = 0, q2 = 0;
-    SafeReadU32(base + 0x1E0u, q1);
-    SafeReadU32(base + 0x200u, q2);
+    ru::seh::SafeReadU32(base + 0x1E0u, q1);
+    ru::seh::SafeReadU32(base + 0x200u, q2);
     g_wakeupCount.store(q1 + q2, std::memory_order_relaxed);
     PublishHavokCounts();
     PROF_ZONE("Havok::processDelayedWakeup");
@@ -289,8 +267,8 @@ void Hooked_HavokWakeup(void* self) {
 uint64_t Hooked_HavokPrimary(void* innerMgr, float dt) {
     uintptr_t world = 0;
     uint32_t islands = 0;
-    if (SafeReadPtr(reinterpret_cast<uintptr_t>(innerMgr) + 0x38u, world) && world != 0) {
-        SafeReadU32(world + 0x48u, islands);
+    if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(innerMgr) + 0x38u, world) && world != 0) {
+        ru::seh::SafeReadU32(world + 0x48u, islands);
         g_primaryIslands.store(islands, std::memory_order_relaxed);
         PublishHavokCounts();
     }
@@ -307,10 +285,10 @@ uint64_t Hooked_HavokPrimary(void* innerMgr, float dt) {
 void Hooked_HavokEffect(void* physMgr, float dt) {
     uintptr_t innerMgr = 0, wrapper = 0, world = 0;
     uint32_t islands = 0;
-    if (SafeReadPtr(reinterpret_cast<uintptr_t>(physMgr) + 0x50u, innerMgr) && innerMgr != 0 &&
-        SafeReadPtr(innerMgr + 0xC8u, wrapper) && wrapper != 0 &&
-        SafeReadPtr(wrapper, world) && world != 0) {
-        SafeReadU32(world + 0x48u, islands);
+    if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(physMgr) + 0x50u, innerMgr) && innerMgr != 0 &&
+        ru::seh::SafeReadPtr(innerMgr + 0xC8u, wrapper) && wrapper != 0 &&
+        ru::seh::SafeReadPtr(wrapper, world) && world != 0) {
+        ru::seh::SafeReadU32(world + 0x48u, islands);
         g_effectIslands.store(islands, std::memory_order_relaxed);
         PublishHavokCounts();
     }
@@ -329,7 +307,7 @@ void Hooked_HavokAsync(void* self, float dt) {
 
 uint32_t Hooked_HavokToi(void* sim, float dt) {
     uint32_t toiCount = 0;
-    SafeReadU32(reinterpret_cast<uintptr_t>(sim) + 0x48u, toiCount);
+    ru::seh::SafeReadU32(reinterpret_cast<uintptr_t>(sim) + 0x48u, toiCount);
     g_toiQueueCount.store(toiCount, std::memory_order_relaxed);
     PublishHavokCounts();
     const int64_t t0 = QueryQpcNow();
@@ -686,13 +664,13 @@ void InstallEngineProbes() noexcept {
     add(g_hAcquireDxLock,      0x1405E4A40ULL, 0x1405E4A6DULL, reinterpret_cast<void*>(&Hooked_AcquireDxLock),      "Dx11RenderDevice::acquireThreadOwnership");
     add(g_hGeneralAlloc,       0x14074B4B0ULL, 0x14074B559ULL, reinterpret_cast<void*>(&Hooked_GeneralAlloc),       "GeneralAllocator::alloc");
 
-    ru::events::SetAntiLagWaitWrapCallback(&WrapAntiLagWait);
+    if (const auto* api = GetActiveProfilerHostApi(); api != nullptr && api->setAntiLagWaitWrapCallback != nullptr) {
+        api->setAntiLagWaitWrapCallback(&WrapAntiLagWait);
+    } else {
+        ru::events::SetAntiLagWaitWrapCallback(&WrapAntiLagWait);
+    }
 
     ru::log::Info("Profiler: installed %d engine probe hook(s).", ok);
 }
-
-uint32_t GetRenderThreadId() noexcept { return g_renderTid.load(std::memory_order_relaxed); }
-uint32_t GetMainThreadId() noexcept { return g_mainTid.load(std::memory_order_relaxed); }
-uint32_t GetServerJobThreadId() noexcept { return g_serverTid.load(std::memory_order_relaxed); }
 
 } // namespace ru::profiler

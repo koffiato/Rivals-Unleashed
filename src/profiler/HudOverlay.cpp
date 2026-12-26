@@ -2,10 +2,10 @@
 #include "profiler/HudOverlay.h"
 #include "profiler/GpuProfiler.h"
 #include "profiler/ProfilerCore.h"
+#include "profiler/ProfilerHostClient.h"
 
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
-#include "core/RuntimeState.h"
 #include "display/D3d11Helpers.h"
 
 #include <windows.h>
@@ -191,10 +191,12 @@ void ReleaseHudResourcesLocked() noexcept {
 }
 
 // 500 ms sample-and-hold latch for numeric text (graph stays live every frame).
-HudSnapshot  g_latchedSnap{};
-MvGpuTimings g_latchedMv{};
-bool         g_latchInit    = false;
-int64_t      g_lastLatchQpc = 0;
+HudSnapshot          g_latchedSnap{};
+MvGpuTimings         g_latchedMv{};
+TemporalGpuTimings   g_latchedTemp{};
+UpscalerHudTelemetry g_latchedUp{};
+bool                 g_latchInit    = false;
+int64_t              g_lastLatchQpc = 0;
 
 SRWLOCK g_extraUiLock = SRWLOCK_INIT;
 char    g_bufferBanner[160]{};
@@ -215,20 +217,118 @@ void GetExtraUiSnapshot(char (&outBanner)[160], char (&outToast)[160], bool& out
     ReleaseSRWLockShared(&g_extraUiLock);
 }
 
-void UpdateLatchedSnapshot(const HudSnapshot& live, const MvGpuTimings& liveMv) noexcept {
+void UpdateLatchedSnapshot(
+    const HudSnapshot& live,
+    const MvGpuTimings& liveMv,
+    const TemporalGpuTimings& liveTemp,
+    const UpscalerHudTelemetry& liveUp) noexcept {
     const int64_t now = QueryQpcNow();
     const bool uiChanged = !g_latchInit ||
                            live.overlayEnabled != g_latchedSnap.overlayEnabled ||
                            live.showToast != g_latchedSnap.showToast ||
-                           liveMv.valid != g_latchedMv.valid;
+                           liveMv.valid != g_latchedMv.valid ||
+                           liveTemp.valid != g_latchedTemp.valid ||
+                           liveUp.valid != g_latchedUp.valid ||
+                           liveUp.requestedAa != g_latchedUp.requestedAa ||
+                           liveUp.effectiveAa != g_latchedUp.effectiveAa ||
+                           liveUp.preset != g_latchedUp.preset ||
+                           liveUp.fsr1ConditionalActive != g_latchedUp.fsr1ConditionalActive ||
+                           liveUp.fsr3Supported != g_latchedUp.fsr3Supported ||
+                           liveUp.fsr4Supported != g_latchedUp.fsr4Supported ||
+                           liveUp.renderWidth != g_latchedUp.renderWidth ||
+                           liveUp.renderHeight != g_latchedUp.renderHeight ||
+                           liveUp.displayWidth != g_latchedUp.displayWidth ||
+                           liveUp.displayHeight != g_latchedUp.displayHeight ||
+                           liveUp.builtInSharpeningActive != g_latchedUp.builtInSharpeningActive ||
+                           std::fabs(liveUp.userSharpness - g_latchedUp.userSharpness) > 0.005f ||
+                           std::fabs(liveUp.mipBiasApplied - g_latchedUp.mipBiasApplied) > 0.005f ||
+                           std::strcmp(liveUp.fsr3DisplayName, g_latchedUp.fsr3DisplayName) != 0 ||
+                           std::strcmp(liveUp.fsr4DisplayName, g_latchedUp.fsr4DisplayName) != 0;
     const double elapsedMs = (g_lastLatchQpc > 0 && now >= g_lastLatchQpc)
                                  ? (static_cast<double>(now - g_lastLatchQpc) * QueryQpcFrequencyInvMs())
                                  : 1000.0;
     if (uiChanged || elapsedMs >= 500.0) {
         g_latchedSnap  = live;
         g_latchedMv    = liveMv;
+        g_latchedTemp  = liveTemp;
+        g_latchedUp    = liveUp;
         g_lastLatchQpc = now;
         g_latchInit    = true;
+    }
+}
+
+const char* AaModeShortName(uint8_t mode, const char* fsr3Name = nullptr, const char* fsr4Name = nullptr) noexcept {
+    switch (mode) {
+        case 0u: return "OFF";
+        case 1u: return "FXAA-L";
+        case 2u: return "FXAA-M";
+        case 3u: return "FXAA";
+        case 4u: return "SMAA";
+        case 5u: return "SMAA T2x";
+        case 6u: return (fsr3Name != nullptr && fsr3Name[0] != '\0') ? fsr3Name : "FSR 3.1";
+        case 7u: return (fsr4Name != nullptr && fsr4Name[0] != '\0') ? fsr4Name : "FSR 4";
+        default: return "Unknown";
+    }
+}
+
+const char* PresetShortName(uint8_t preset) noexcept {
+    switch (preset) {
+        case 0u: return "NativeAA";
+        case 1u: return "Quality";
+        case 2u: return "Balanced";
+        case 3u: return "Perf";
+        case 4u: return "UltraPerf";
+        default: return "Custom";
+    }
+}
+
+void FormatAaStatusLine(const UpscalerHudTelemetry& up, char (&outBuf)[80]) noexcept {
+    char modePart[32]{};
+    if (up.fsr1ConditionalActive) {
+        std::snprintf(modePart, sizeof(modePart), "%s+FSR1",
+                      AaModeShortName(up.effectiveAa, up.fsr3DisplayName, up.fsr4DisplayName));
+    } else {
+        std::snprintf(modePart, sizeof(modePart), "%s",
+                      AaModeShortName(up.effectiveAa, up.fsr3DisplayName, up.fsr4DisplayName));
+    }
+
+    char scalePart[24]{};
+    if (up.effectiveAa == 6u || up.effectiveAa == 7u) {
+        std::snprintf(scalePart, sizeof(scalePart), "%s", PresetShortName(up.preset));
+    } else {
+        const int pct = static_cast<int>(std::lround(up.effectiveScaleFactor * 100.0f));
+        std::snprintf(scalePart, sizeof(scalePart), "%d%%", pct);
+    }
+
+    if (up.renderWidth > 0u && up.displayWidth > 0u) {
+        if (up.renderWidth != up.displayWidth || up.renderHeight != up.displayHeight) {
+            std::snprintf(outBuf, sizeof(outBuf), "%s %s %ux%u->%ux%u",
+                          modePart, scalePart,
+                          up.renderWidth, up.renderHeight,
+                          up.displayWidth, up.displayHeight);
+        } else {
+            std::snprintf(outBuf, sizeof(outBuf), "%s %s %ux%u",
+                          modePart, scalePart,
+                          up.displayWidth, up.displayHeight);
+        }
+    } else {
+        std::snprintf(outBuf, sizeof(outBuf), "%s %s", modePart, scalePart);
+    }
+}
+
+void FormatSharpnessLine(const UpscalerHudTelemetry& up, char (&outBuf)[64], Color& outCol) noexcept {
+    if (up.userSharpness > 0.001f && up.builtInSharpeningActive) {
+        if (up.fsr1ConditionalActive) {
+            std::snprintf(outBuf, sizeof(outBuf), "Sharp: %.2f (FSR1 RCAS)",
+                          static_cast<double>(up.userSharpness));
+        } else {
+            std::snprintf(outBuf, sizeof(outBuf), "Sharp: %.2f (Built-in)",
+                          static_cast<double>(up.userSharpness));
+        }
+        outCol = kColText;
+    } else {
+        std::snprintf(outBuf, sizeof(outBuf), "Sharp: OFF");
+        outCol = kColDim;
     }
 }
 
@@ -653,6 +753,8 @@ void DrawGridCell(float x, float y, float w, const char* lbl, double ms, float s
 void BuildOverlayGeometry(
     const HudSnapshot& live,
     const MvGpuTimings& liveMv,
+    const TemporalGpuTimings& liveTemp,
+    const UpscalerHudTelemetry& liveUp,
     const char* banner,
     const char* customToast,
     bool hasCustomToast,
@@ -660,19 +762,25 @@ void BuildOverlayGeometry(
     float sw,
     float sh) noexcept {
     g_verts->clear();
-    UpdateLatchedSnapshot(live, liveMv);
-    const HudSnapshot& num  = g_latchedSnap;
-    const MvGpuTimings& mv  = g_latchedMv;
+    UpdateLatchedSnapshot(live, liveMv, liveTemp, liveUp);
+    const HudSnapshot& num         = g_latchedSnap;
+    const MvGpuTimings& mv         = g_latchedMv;
+    const TemporalGpuTimings& temp = g_latchedTemp;
+    const UpscalerHudTelemetry& up = g_latchedUp;
+    const bool showAaBlock         = up.valid;
 
     const float margin = 12.0f * s;
     const float pad    = 10.0f * s;
-    const float panelW = 336.0f * s;
+    const float panelW = 368.0f * s;
     const float innerW = panelW - pad * 2.0f;
     const float largeH = g_fonts[FontLarge].lineHeight;
     const float labelH = g_fonts[FontLabel].lineHeight;
     const float monoH  = g_fonts[FontMono].lineHeight;
     const float graphH = 40.0f * s;
-    const float extraRowH = mv.valid ? (monoH + 3.0f * s) : 0.0f;
+    const float mvRowH     = mv.valid ? (monoH * 2.0f + 6.0f * s) : 0.0f;
+    const float aaBlockH   = showAaBlock ? (monoH * 3.0f + 9.0f * s) : 0.0f;
+    const float tempTimeH  = temp.valid ? (monoH + 3.0f * s) : 0.0f;
+    const float extraRowH  = mvRowH + aaBlockH + tempTimeH;
     const float panelH = pad * 2.0f + largeH + 2.0f * s + monoH + 6.0f * s + graphH + 7.0f * s + monoH * 2.0f + 3.0f * s + extraRowH;
 
     const float originX = sw - margin - panelW;
@@ -722,7 +830,7 @@ void BuildOverlayGeometry(
         DrawGraph(originX + pad, cy, innerW, graphH, live, s, sw, sh);
         cy += graphH + 7.0f * s;
 
-        // 2x4 (or 3x4 when MV GPU timings are active) fixed grid.
+        // 2x4 (or 4x4 when MV/MotionBlur GPU timings are active) fixed grid.
         const float gap = 12.0f * s;
         const float cw  = (innerW - gap * 3.0f) * 0.25f;
         const float gx  = originX + pad;
@@ -737,11 +845,55 @@ void BuildOverlayGeometry(
         DrawGridCell(gx + (cw + gap)*3,  cy, cw, "WAIT", num.lockWaitMs,  sw, sh);
         if (mv.valid) {
             cy += monoH + 3.0f * s;
-            const double mvTot = mv.mvCameraMs + mv.mvDynamicMs + mv.reactiveMaskMs;
+            const double mvTot  = mv.mvCameraMs + mv.mvDynamicMs + mv.reactiveMaskMs;
+            const double allTot = mvTot + mv.motionBlurMs;
             DrawGridCell(gx,                cy, cw, "MVC", mv.mvCameraMs,     sw, sh);
             DrawGridCell(gx + (cw + gap),   cy, cw, "MVD", mv.mvDynamicMs,    sw, sh);
             DrawGridCell(gx + (cw + gap)*2, cy, cw, "RCT", mv.reactiveMaskMs, sw, sh);
             DrawGridCell(gx + (cw + gap)*3, cy, cw, "MVT", mvTot,             sw, sh);
+            cy += monoH + 3.0f * s;
+            DrawGridCell(gx,                cy, cw, "MBL", mv.motionBlurMs,   sw, sh);
+            DrawGridCell(gx + (cw + gap),   cy, cw, "TOT", allTot,            sw, sh);
+        }
+        if (showAaBlock) {
+            cy += monoH + 3.0f * s;
+            char aaBuf[80]{};
+            FormatAaStatusLine(up, aaBuf);
+            DrawText(FontLabel, gx, cy, "AA", kColMuted, sw, sh);
+            DrawTextRight(FontMono, gx + innerW, cy, aaBuf, kColText, sw, sh);
+
+            cy += monoH + 3.0f * s;
+            char mipBuf[24]{};
+            std::snprintf(mipBuf, sizeof(mipBuf), "MIP: %.2f", static_cast<double>(up.mipBiasApplied));
+            DrawText(FontMono, gx, cy, mipBuf, (up.mipBiasApplied < -0.005f) ? kColText : kColMuted, sw, sh);
+
+            char sharpBuf[64]{};
+            Color sharpCol = kColText;
+            FormatSharpnessLine(up, sharpBuf, sharpCol);
+            DrawTextRight(FontMono, gx + innerW, cy, sharpBuf, sharpCol, sw, sh);
+
+            cy += monoH + 3.0f * s;
+            DrawText(FontLabel, gx, cy, "CAP", kColMuted, sw, sh);
+            const char* fsr4Tag = up.fsr4Supported ? "OK" : "NO";
+            const char* fsr3Tag = up.fsr3Supported ? "OK" : "NO";
+            float rx = gx + innerW;
+            rx -= MeasureText(FontMono, fsr4Tag);
+            DrawText(FontMono, rx, cy, fsr4Tag, up.fsr4Supported ? kColGood : kColDim, sw, sh);
+            rx -= MeasureText(FontMono, "FSR4:");
+            DrawText(FontMono, rx, cy, "FSR4:", kColMuted, sw, sh);
+            rx -= 10.0f * s;
+            rx -= MeasureText(FontMono, fsr3Tag);
+            DrawText(FontMono, rx, cy, fsr3Tag, up.fsr3Supported ? kColGood : kColDim, sw, sh);
+            rx -= MeasureText(FontMono, "FSR3:");
+            DrawText(FontMono, rx, cy, "FSR3:", kColMuted, sw, sh);
+        }
+        if (temp.valid) {
+            cy += monoH + 3.0f * s;
+            const double tempTot = temp.fsr1EasuMs + temp.fsr3Ms + temp.fsr4Ms;
+            DrawGridCell(gx,                cy, cw, "FSR1", temp.fsr1EasuMs, sw, sh);
+            DrawGridCell(gx + (cw + gap),   cy, cw, "FSR3", temp.fsr3Ms,     sw, sh);
+            DrawGridCell(gx + (cw + gap)*2, cy, cw, "FSR4", temp.fsr4Ms,     sw, sh);
+            DrawGridCell(gx + (cw + gap)*3, cy, cw, "TTOT", tempTot,         sw, sh);
         }
     }
 
@@ -870,7 +1022,7 @@ void ShowHudToast(const char* text, double durationSec) noexcept {
 
 void RenderHudOverlay(void* swapChainPtr) noexcept {
     HudCallGuard guard;
-    if (!guard.entered || swapChainPtr == nullptr || ru::state::IsPhotoModeActive()) {
+    if (!guard.entered || swapChainPtr == nullptr || HostIsPhotoModeActive()) {
         return;
     }
     HudSnapshot snap{};
@@ -930,8 +1082,11 @@ void RenderHudOverlay(void* swapChainPtr) noexcept {
         return;
     }
 
-    const MvGpuTimings liveMv = GetMvGpuTimings();
-    BuildOverlayGeometry(snap, liveMv, banner, customToast, hasCustomToast, uiScale, sw, sh);
+    const MvGpuTimings liveMv         = GetMvGpuTimings();
+    const TemporalGpuTimings liveTemp = GetTemporalGpuTimings();
+    UpscalerHudTelemetry liveUp{};
+    (void)GetUpscalerHudTelemetry(liveUp);
+    BuildOverlayGeometry(snap, liveMv, liveTemp, liveUp, banner, customToast, hasCustomToast, uiScale, sw, sh);
 
     if (!g_verts->empty()) {
         D3D11_MAPPED_SUBRESOURCE mapped{};

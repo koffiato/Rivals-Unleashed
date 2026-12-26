@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "profiler/HookProfiler.h"
+#include "profiler/ProfilerHostClient.h"
 
 #include "core/Callbacks.h"
 #include "core/Logger.h"
@@ -131,6 +132,15 @@ void RecordHookBridge(uint8_t kind, uintptr_t target, const char* label) noexcep
 } // namespace
 
 void RegisterHookProfilerCallbacks() noexcept {
+    if (const auto* api = GetActiveProfilerHostApi()) {
+        if (api->setMidHookWrapCallback != nullptr) {
+            api->setMidHookWrapCallback(&WrapMidHookBridge);
+        }
+        if (api->setHookRecordCallback != nullptr) {
+            api->setHookRecordCallback(&RecordHookBridge);
+        }
+        return;
+    }
     ru::events::SetMidHookWrapCallback(&WrapMidHookBridge);
     ru::events::SetHookRecordCallback(&RecordHookBridge);
 }
@@ -199,13 +209,6 @@ bool IsRuHookedTarget(uintptr_t target) noexcept {
     }
     ReleaseSRWLockShared(&g_hookRecLock);
     return found;
-}
-
-size_t GetRegisteredHookCount() noexcept {
-    AcquireSRWLockShared(&g_hookRecLock);
-    const size_t n = g_hookRecCount;
-    ReleaseSRWLockShared(&g_hookRecLock);
-    return n;
 }
 
 size_t GetMidHookSlotCount() noexcept {

@@ -8,13 +8,17 @@ enum class BufferViewMode : int {
     MvHsvDirMag          = 1, // HSV hue=direction, value=magnitude
     MvDynamicVsCam       = 2, // Dynamic-only vs camera MVs (enables DynamicTagTex)
     ReactiveMask         = 3, // R8_UNORM heat + threshold overlay
-    AmbientOcclusion     = 4, // Screen-space VBAO denoised AO (R8_UNORM)
-    LinearDepth          = 5, // R32F normalized/log linear depth (view+0x518)
-    Gb0NormalsSmoothness = 6, // GB0 normals/smoothness (view+0x150)
-    Gb1Albedo            = 7, // GB1 albedo (view+0x158)
-    Gb2MatIdAo           = 8, // GB2 material ID / baked AO (view+0x160)
-    Gb3GiEmissive        = 9, // GB3 GI / emissive (view+0x168)
-    Count                = 10,
+    MotionBlurTiles      = 4, // Per-tile motion blur tier overlay (T0/T1/T2 + 4/6/8p)
+    AmbientOcclusion     = 5, // Screen-space VBAO denoised AO (R8_UNORM)
+    LinearDepth          = 6, // R32F normalized/log linear depth (view+0x518)
+    Gb0NormalsSmoothness = 7, // GB0 normals/smoothness (view+0x150)
+    Gb1Albedo            = 8, // GB1 albedo (view+0x158)
+    Gb2MatIdAo           = 9, // GB2 material ID / baked AO (view+0x160)
+    Gb3GiEmissive        = 10, // GB3 GI / emissive (view+0x168)
+    UpscaledOutput       = 11, // Display-res upscaled output (FSR 1 / FSR 3 / FSR 4)
+    UpscalerDiff         = 12, // Upscaled output vs input difference heat map
+    FsrDebugView         = 13, // Native FSR 3.x / FSR 4.x internal debug visualization
+    Count                = 14,
 };
 
 void StepBufferViewMode(int delta) noexcept; // +1 on F7, -1 on Shift+F7
