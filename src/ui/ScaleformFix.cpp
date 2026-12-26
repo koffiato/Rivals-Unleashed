@@ -4,6 +4,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
@@ -239,7 +240,7 @@ constexpr uint8_t   kSigUiUploadRing[16]        = {
     0x24, 0x20, 0x57, 0x48, 0x83, 0xEC, 0x50, 0x80,
 };
 constexpr uintptr_t kGlobalUiSystemRenderPtr    = 0x141D3AD48ULL;
-constexpr uintptr_t kGlobalDx11RenderDevicePtr  = 0x141D37498ULL;
+constexpr uintptr_t kGlobalDx11RenderDevicePtr  = ru::frostbite::kGlobalDx11RenderDevice;
 
 using UiFlushBatchFn = void(__fastcall*)(void* uiRender);
 

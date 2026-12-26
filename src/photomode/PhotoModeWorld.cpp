@@ -7,6 +7,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "frostbite/Singletons.h"
 #include "frostbite/Types.h"
 #include "gameplay/SinglePlayerPauseFix.h"
 #include "interpolation/DriverAndAeroInterpolation.h"
@@ -36,7 +37,7 @@ constexpr uintptr_t kGlobalVemPtr                 = 0x141D3BA10ULL; // VisualEnv
 constexpr uintptr_t kGlobalTodGlobalTimeUpdater   = 0x141D87630ULL; // SimpleUpdaterWithAutoDelete* (Pass 0)
 constexpr uintptr_t kGlobalTodEntityUpdater       = 0x141D87638ULL; // SimpleUpdaterWithAutoDelete* (Pass 2)
 constexpr uintptr_t kGlobalWeatherQueryUpdater    = 0x141DA9998ULL; // WeatherQueryEntityUpdater* (Pass 0)
-constexpr uintptr_t kGlobalLocalPlayerVehiclePtr  = 0x141D89B58ULL; // ClientRaceVehicleEntity*
+constexpr uintptr_t kGlobalLocalPlayerVehiclePtr  = ru::frostbite::kGlobalLocalPlayerVehicle;
 constexpr uintptr_t kGlobalClientSeqUpdaters      = 0x141CF5370ULL; // SequenceEntityUpdater*[9] (UpdatePass 0..8; cars use Pass 2 PostFrame)
 constexpr uintptr_t kGlobalClientTimelineUpdaters = 0x141CF64D0ULL; // TimelineEntityUpdater*[9] (Realm_Client=0, UpdatePass 0..8; ToD sun/moon timeline uses Pass 6)
 constexpr uintptr_t kGlobalClientValTrackUpdater  = 0x141DB1430ULL; // ValueTrackingEntityUpdater* (Realm_Client, Pass 1 PostSim; Pagani Huayra)

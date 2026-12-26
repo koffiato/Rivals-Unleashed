@@ -6,6 +6,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
@@ -34,8 +35,8 @@ namespace {
 // Frostbite 3 SettingsManager singleton & leaf lookup routine in NFS14.exe v1.4.0.0 x64:
 // NOTE: 0x14016FAC0 is a leaf function (no .pdata entry), so we NEVER inline-hook it;
 // instead we invoke it directly once Frostbite has initialized SettingsManager (*0x141CACD28 != 0).
-constexpr uintptr_t kSettingsManagerSingleton = 0x141CACD28ULL;
-constexpr uintptr_t kAddrSettingsGetContainer = 0x14016FAC0ULL;
+constexpr uintptr_t kSettingsManagerSingleton = ru::frostbite::kGlobalSettingsManager;
+constexpr uintptr_t kAddrSettingsGetContainer = ru::frostbite::kAddrSettingsGetContainer;
 
 // Exact live-verified ClassInfo addresses in NFS14.exe v1.4.0.0 x64 (ImageBase = 0x140000000):
 constexpr uintptr_t kClassInfoAntSettings              = 0x141F317F0ULL;
@@ -53,8 +54,8 @@ constexpr uintptr_t kClassInfoAudioSettings             = 0x142022C60ULL;
 constexpr uintptr_t kGameRenderSettingsGlobalPtr        = 0x141A4A8E0ULL;
 constexpr uintptr_t kWorldRenderSettingsGlobalPtr       = 0x141D04600ULL;
 constexpr uintptr_t kAudioSettingsGlobalPtr             = 0x141DF2BD0ULL;
-constexpr uintptr_t kPrimaryWindowHwndGlobalPtr        = 0x1419F6108ULL;
-constexpr uintptr_t kProfileOptionsMgrGlobalPtr        = 0x141D043A8ULL;
+constexpr uintptr_t kPrimaryWindowHwndGlobalPtr        = ru::frostbite::kGlobalPrimaryWindowHwnd;
+constexpr uintptr_t kProfileOptionsMgrGlobalPtr        = ru::frostbite::kGlobalProfileOptionsManager;
 
 // Verified ProfileOptionsCategory float lookup/write helpers (Category 2 = GstInput at mgr + 0xD0):
 constexpr uintptr_t kAddrProfileCategoryGetFloat       = 0x1402A15B0ULL;
@@ -86,8 +87,8 @@ constexpr uintptr_t kAddrConsoleFlushCommandsEnd       = 0x140141EE2ULL;
 // NFS14.exe section bounds for overflow-safe reflection validation:
 constexpr uintptr_t kExeScanStart  = 0x140000000ULL;
 constexpr uintptr_t kExeScanEnd    = 0x1420BD000ULL;
-constexpr uintptr_t kRdataStart    = 0x1413AA000ULL;
-constexpr uintptr_t kRdataEnd      = 0x1419F0288ULL;
+constexpr uintptr_t kRdataStart    = ru::frostbite::kRdataStart;
+constexpr uintptr_t kRdataEnd      = ru::frostbite::kRdataEnd;
 constexpr uintptr_t kDataStart     = 0x1419F1000ULL;
 constexpr uintptr_t kDataEnd       = 0x141DF9CA0ULL;
 constexpr uintptr_t kTypeInfoStart = 0x141F27000ULL;

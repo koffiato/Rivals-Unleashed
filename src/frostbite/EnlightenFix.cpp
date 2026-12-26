@@ -4,6 +4,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
@@ -161,7 +162,7 @@ constexpr size_t    kMaxChangedEnlightenMatIds       = 32u;
 
 using FnEndClusterAlbedoWorkspace = void(__fastcall*)(void* clusterAlbedoWs, void* inputWs);
 
-constexpr uintptr_t kGlobalDx11RenderDevice   = 0x141D37498ULL;
+constexpr uintptr_t kGlobalDx11RenderDevice   = ru::frostbite::kGlobalDx11RenderDevice;
 constexpr uintptr_t kOffDx11DeviceImmCtx      = 0x00F8ULL; // ID3D11DeviceContext* (verified @ 0x1405EA232)
 constexpr uintptr_t kOffDx11CtxD3dContext     = 0x0018ULL; // ID3D11DeviceContext* (verified @ 0x1405F64B9)
 constexpr uintptr_t kOffDx11TexD3dResource    = 0x0098ULL; // ID3D11Texture2D*

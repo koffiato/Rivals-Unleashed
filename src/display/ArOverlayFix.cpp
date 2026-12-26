@@ -6,6 +6,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
@@ -26,8 +27,8 @@ namespace ru::display {
 namespace {
 
 constexpr uintptr_t kExeScanStart = 0x140000000ULL;
-constexpr uintptr_t kRdataStart   = 0x1413AA000ULL;
-constexpr uintptr_t kRdataEnd     = 0x1419F0288ULL;
+constexpr uintptr_t kRdataStart   = ru::frostbite::kRdataStart;
+constexpr uintptr_t kRdataEnd     = ru::frostbite::kRdataEnd;
 
 // Verified RacingFeatures post-tonemap AR road overlay pass (.pdata + prologue):
 // - 0x1406A3980..0x1406A39F6: RacingFeatures::drawAROverlays (called from WorldRenderer::drawView @ 0x1406E2714

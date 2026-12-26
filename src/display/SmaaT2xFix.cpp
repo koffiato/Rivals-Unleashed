@@ -7,6 +7,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
@@ -31,8 +32,8 @@ namespace ru::display {
 namespace {
 
 // Verified NFS14.exe v1.4.0.0 x64 (ImageBase = 0x140000000) addresses & signatures:
-constexpr uintptr_t kRdataStart   = 0x1413AA000ULL;
-constexpr uintptr_t kRdataEnd     = 0x1419F0288ULL;
+constexpr uintptr_t kRdataStart   = ru::frostbite::kRdataStart;
+constexpr uintptr_t kRdataEnd     = ru::frostbite::kRdataEnd;
 
 // WorldRenderer::drawView: inside the `PostProcessAntialiasingMode == 5` (SmaaT2x) branch,
 // right before setting up SmaaParams and calling PostProcessSystem::drawSmaa (0x1406E2541).

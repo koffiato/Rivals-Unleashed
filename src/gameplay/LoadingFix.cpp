@@ -4,6 +4,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
@@ -356,8 +357,8 @@ constexpr uint16_t  kUiLoadingCompartmentId         = 2U;
 //      MaxPendingLoadCount (+0x3C, Uint32, stock 4 = 120 meshes/s @ 30 FPS -> 16 = 480 meshes/s @
 //      30 FPS; MUST NOT exceed 16 due to inline fixed_vector<uint16_t, 16> [0x20 bytes] @
 //      MeshStreamingManager+0xB4168)
-constexpr uintptr_t kSettingsManagerSingleton     = 0x141CACD28ULL;
-constexpr uintptr_t kAddrSettingsGetContainer     = 0x14016FAC0ULL;
+constexpr uintptr_t kSettingsManagerSingleton     = ru::frostbite::kGlobalSettingsManager;
+constexpr uintptr_t kAddrSettingsGetContainer     = ru::frostbite::kAddrSettingsGetContainer;
 constexpr uintptr_t kGlobalTextureStreamingSetPtr = 0x141D03678ULL;
 constexpr uintptr_t kGlobalMeshStreamingSetPtr    = 0x141D03670ULL;
 

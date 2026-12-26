@@ -6,6 +6,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
@@ -57,7 +58,7 @@ constexpr uintptr_t kAddrSetupViewChunk11End     = 0x1406D2108ULL;
 constexpr uintptr_t kAddrSetupViewPlanarPlaneMid = 0x1406D1E55ULL;
 constexpr uintptr_t kAddrRenderViewSetViewportOff = 0x1405AF660ULL;
 
-constexpr uintptr_t kGlobalDx11RenderDevice      = 0x141D37498ULL;
+constexpr uintptr_t kGlobalDx11RenderDevice      = ru::frostbite::kGlobalDx11RenderDevice;
 
 constexpr uintptr_t kOffWorldRendererArena       = 0x0010ULL;
 constexpr uintptr_t kOffWorldRendererSettings    = 0x00C8ULL;

@@ -5,6 +5,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
@@ -220,8 +221,8 @@ constexpr size_t    kOffBusDataDefault        = 0x20ULL;        // kind == 0 Ent
 constexpr size_t    kOffBusExposedObj         = 0x40ULL;        // kind == 1 FullEntityBus -> DataBus::m_exposedObject (ReferenceObjectData*)
 constexpr size_t    kOffRefObjBlueprint       = 0x18ULL;        // ReferenceObjectData::Blueprint (Blueprint*)
 constexpr size_t    kOffAssetName             = 0x10ULL;        // Asset::Name (const char*)
-constexpr uintptr_t kBlueprintVtableMin       = 0x1413AA000ULL; // .rdata vtable lower bound
-constexpr uintptr_t kBlueprintVtableMax       = 0x1419F0288ULL; // .rdata vtable upper bound
+constexpr uintptr_t kBlueprintVtableMin       = ru::frostbite::kRdataStart; // .rdata vtable lower bound
+constexpr uintptr_t kBlueprintVtableMax       = ru::frostbite::kRdataEnd;   // .rdata vtable upper bound
 
 // Verified unpacked prologue byte signatures
 constexpr uint8_t kSigMainUpdate[16] = {

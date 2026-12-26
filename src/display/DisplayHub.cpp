@@ -10,6 +10,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
@@ -103,11 +104,11 @@ void ApplyDpiFixInternal(bool allowLoadLibrary) {
 // 2. Live 3-Way Window Mode (Windowed / Borderless / Fullscreen) & DXGI Hooks
 // ---------------------------------------------------------------------------
 
-constexpr uintptr_t kPrimaryWindowHwndGlobalPtr = 0x1419F6108ULL;
-constexpr uintptr_t kProfileOptionsMgrGlobalPtr = 0x141D043A8ULL;
-constexpr uintptr_t kSettingsManagerSingleton   = 0x141CACD28ULL;
-constexpr uintptr_t kDx11RenderDeviceGlobalPtr  = 0x141D37490ULL;
-constexpr uintptr_t kAddrSettingsGetContainer   = 0x14016FAC0ULL;
+constexpr uintptr_t kPrimaryWindowHwndGlobalPtr = ru::frostbite::kGlobalPrimaryWindowHwnd;
+constexpr uintptr_t kProfileOptionsMgrGlobalPtr = ru::frostbite::kGlobalProfileOptionsManager;
+constexpr uintptr_t kSettingsManagerSingleton   = ru::frostbite::kGlobalSettingsManager;
+constexpr uintptr_t kDx11RenderDeviceGlobalPtr  = ru::frostbite::kGlobalDx11DisplayManager;
+constexpr uintptr_t kAddrSettingsGetContainer   = ru::frostbite::kAddrSettingsGetContainer;
 constexpr uintptr_t kClassInfoDxDisplaySettings = 0x141F8A060ULL;
 
 constexpr uintptr_t kAddrProfileOptionGetFloat    = 0x1402A15B0ULL;

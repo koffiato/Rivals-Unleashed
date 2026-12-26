@@ -6,6 +6,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "frostbite/Singletons.h"
 #include "display/DiaphragmDof.h"
 #include "display/MotionBlur.h"
 #include "display/MotionVectors.h"
@@ -36,8 +37,8 @@ namespace {
 // Verified NFS14.exe v1.4.0.0 x64 Addresses, Offsets & Prologues
 // ============================================================================
 
-constexpr uintptr_t kGlobalSettingsManagerPtr    = 0x141CACD28ULL; // SettingsManager*
-constexpr uintptr_t kAddrSettingsGetContainer    = 0x14016FAC0ULL; // SettingsManager::getContainer (acquires +0x40 mutex)
+constexpr uintptr_t kGlobalSettingsManagerPtr    = ru::frostbite::kGlobalSettingsManager;
+constexpr uintptr_t kAddrSettingsGetContainer    = ru::frostbite::kAddrSettingsGetContainer; // acquires +0x40 mutex
 constexpr uintptr_t kClassInfoGlobalPostProc     = 0x141F8D1F0ULL; // GlobalPostProcessSettings TI (size 0x220)
 constexpr uintptr_t kGlobalWorldRenderSettings   = 0x141D04600ULL; // WorldRenderSettings*
 constexpr uintptr_t kGlobalVemPtr                = 0x141D3BA10ULL; // VisualEnvironmentManager*

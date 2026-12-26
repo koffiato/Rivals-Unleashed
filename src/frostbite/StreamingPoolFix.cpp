@@ -4,6 +4,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
@@ -118,7 +119,7 @@ constexpr uint32_t  kOnDemandPoolBytes               = 32u * 1024u * 1024u;
 
 constexpr uintptr_t kAddrTsmResizePoolBegin      = 0x1405B05C0ULL;
 constexpr uintptr_t kAddrTsmResizePoolEnd        = 0x1405B06BBULL;
-constexpr uintptr_t kGlobalDx11RenderDevicePtr   = 0x141D37498ULL;
+constexpr uintptr_t kGlobalDx11RenderDevicePtr   = ru::frostbite::kGlobalDx11RenderDevice;
 constexpr size_t    kOffDx11DeviceAdapter        = 0x158ULL;
 constexpr size_t    kOffTsmSettingsPoolSizeKiB   = 0x2CULL;
 constexpr size_t    kOffTsmSettingsHeadroomKiB   = 0x30ULL;

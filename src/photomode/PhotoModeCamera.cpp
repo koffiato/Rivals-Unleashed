@@ -3,6 +3,7 @@
 
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/Singletons.h"
 #include "core/SehMemory.h"
 #include "interpolation/VehicleInterpolation.h"
 
@@ -17,7 +18,7 @@
 namespace ru::photomode {
 namespace {
 
-constexpr uintptr_t kGlobalLocalPlayerVehiclePtr    = 0x141D89B58ULL; // ClientRaceVehicleEntity*
+constexpr uintptr_t kGlobalLocalPlayerVehiclePtr    = ru::frostbite::kGlobalLocalPlayerVehicle;
 constexpr size_t    kOffVehicleEntityComponent      = 0x618ULL;       // ClientRaceVehicleComponent*
 constexpr size_t    kOffVehicleTransformCache       = 0x1360ULL;      // fb::LinearTransform (always valid)
 constexpr size_t    kOffVehicleInterpolatedValue    = 0x13F0ULL;      // fb::LinearTransform (valid when VehicleInterpolation active)

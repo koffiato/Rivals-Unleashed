@@ -6,6 +6,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
@@ -106,9 +107,9 @@ constexpr int32_t kShiftStateDownShiftClutchIn   = 12;
 constexpr int32_t kShiftStateCoastingInGear      = 13;
 
 constexpr uintptr_t kAddrPadRumbleSingletonPtr   = 0x141D037E8ULL;
-constexpr uintptr_t kAddrLocalPlayerVehiclePtr   = 0x141D89B58ULL;
+constexpr uintptr_t kAddrLocalPlayerVehiclePtr   = ru::frostbite::kGlobalLocalPlayerVehicle;
 constexpr uintptr_t kAddrCachedClientSettingsPtr = 0x141A4A8D0ULL; // ClientSettings* (+0x84 = PCGamepadDeadZoneCenter)
-constexpr uintptr_t kAddrProfileOptionsMgrPtr    = 0x141D043A8ULL; // ProfileOptionsManager* (+0xD0 = GstInput)
+constexpr uintptr_t kAddrProfileOptionsMgrPtr    = ru::frostbite::kGlobalProfileOptionsManager; // ProfileOptionsManager* (+0xD0 = GstInput)
 constexpr uintptr_t kAddrProfileOptionGetFloat   = 0x1402A15B0ULL; // ProfileOptionsCategory::getFloat
 constexpr uintptr_t kAddrProfileOptionGetFloatEnd = 0x1402A166CULL;
 

@@ -11,6 +11,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
@@ -36,8 +37,8 @@ namespace {
 // Verified NFS14.exe v1.4.0.0 x64 (ImageBase = 0x140000000) Addresses & Offsets
 // ============================================================================
 
-constexpr uintptr_t kRdataStart = 0x1413AA000ULL;
-constexpr uintptr_t kRdataEnd   = 0x1419F0288ULL;
+constexpr uintptr_t kRdataStart = ru::frostbite::kRdataStart;
+constexpr uintptr_t kRdataEnd   = ru::frostbite::kRdataEnd;
 
 // PostProcessSystem::drawRenderScaleResampleLanczos (0x1405C9690..0x1405C972F)
 //   void __fastcall drawRenderScaleResampleLanczos(void* ppDrawCtx, void* srcTex, void* lutTex)

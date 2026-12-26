@@ -11,6 +11,7 @@
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/Singletons.h"
 #include "interpolation/CameraInterpolation.h"
 #include "interpolation/VehicleInterpolation.h"
 
@@ -107,7 +108,7 @@ constexpr uintptr_t kOffRenderViewTransform     = 0x00000ULL; // float[16], worl
 constexpr uintptr_t kOffRenderViewNearPlane     = 0x0006CULL; // float nearPlane (RenderView::setNearPlane @ 0x1405AF460)
 constexpr uintptr_t kOffRenderViewProjMatrix    = 0x002D0ULL; // float[16], m11 at +0x14 (index 5)
 
-constexpr uintptr_t kGlobalLocalPlayerVehiclePtr = 0x141D89B58ULL; // ClientRaceVehicleEntity*
+constexpr uintptr_t kGlobalLocalPlayerVehiclePtr = ru::frostbite::kGlobalLocalPlayerVehicle;
 constexpr uintptr_t kOffVehicleEntityComponent   = 0x0618ULL;      // ClientRaceVehicleComponent*
 constexpr uintptr_t kOffVehicleTransformCache    = 0x1360ULL;      // fb::LinearTransform (pos at +0x30)
 constexpr uintptr_t kOffVehicleInterpolatedValue = 0x13F0ULL;      // fb::LinearTransform (pos at +0x30)

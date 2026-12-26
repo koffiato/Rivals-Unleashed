@@ -8,6 +8,7 @@
 #include "core/Logger.h"
 #include "core/Callbacks.h"
 #include "core/Memory.h"
+#include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 
@@ -31,8 +32,8 @@ namespace {
 // Verified NFS14.exe v1.4.0.0 x64 (ImageBase = 0x140000000) Addresses & Offsets
 // ============================================================================
 
-constexpr uintptr_t kRdataStart = 0x1413AA000ULL;
-constexpr uintptr_t kRdataEnd   = 0x1419F0288ULL;
+constexpr uintptr_t kRdataStart = ru::frostbite::kRdataStart;
+constexpr uintptr_t kRdataEnd   = ru::frostbite::kRdataEnd;
 
 // LightRenderer::drawShadowAccumSlice (function entry 0x1406E2BA0; chained .pdata chunk
 // containing the tail draw submission is 0x1406E3B8D..0x1406E3D84).

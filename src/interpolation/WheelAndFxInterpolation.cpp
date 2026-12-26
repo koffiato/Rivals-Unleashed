@@ -15,6 +15,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "core/SideTable.h"
@@ -481,7 +482,7 @@ bool CopyFxBodyTransformAndCheckFarSeh(void* self, void*& outVehicleEntity, bool
 
         // Match 0x14086D060's 150 m (22500.0 sq) distance cull against local player vehicle.
         outTooFar = false;
-        const uintptr_t localVeh = *reinterpret_cast<const uintptr_t*>(0x141D89B58ULL);
+        const uintptr_t localVeh = *reinterpret_cast<const uintptr_t*>(ru::frostbite::kGlobalLocalPlayerVehicle);
         if (ru::seh::IsPlausibleUserPtr(localVeh)) {
             const uintptr_t localBuf = *reinterpret_cast<const uintptr_t*>(localVeh + 0x38ULL);
             if (ru::seh::IsPlausibleUserPtr(localBuf)) {

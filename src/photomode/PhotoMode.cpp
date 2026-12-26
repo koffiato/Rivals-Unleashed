@@ -5,6 +5,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "core/RuntimeState.h"
@@ -72,7 +73,7 @@ constexpr uintptr_t kVtableMultiplayerState     = 0x1415CCE30ULL; // Multiplayer
 constexpr size_t    kOffMpSubSMCurrentState     = 0xE0ULL;        // MultiplayerGameState nested SM currentState
 constexpr size_t    kOffStateName               = 0x98ULL;        // State::m_name (const char*)
 
-constexpr uintptr_t kGlobalLocalPlayerVehicle   = 0x141D89B58ULL; // ClientRaceVehicleEntity*
+constexpr uintptr_t kGlobalLocalPlayerVehicle   = ru::frostbite::kGlobalLocalPlayerVehicle;
 constexpr uintptr_t kGlobalPopupRootWidgetPtr   = 0x141D9ECE8ULL; // ClientUIMenuPopupRootWidgetEntity*
 constexpr uintptr_t kVtablePopupRootWidget      = 0x1415BD740ULL;
 constexpr size_t    kOffPopupListPopUp          = 0x198ULL;       // eastl::list sentinel (next == &self when empty)

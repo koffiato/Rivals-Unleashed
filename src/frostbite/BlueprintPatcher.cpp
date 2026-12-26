@@ -4,6 +4,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "frostbite/Types.h"
@@ -33,8 +34,8 @@ constexpr uintptr_t kExeBase       = 0x140000000ULL;
 constexpr uintptr_t kExeScanEnd    = 0x1420BD000ULL;
 constexpr uintptr_t kCodeStart     = 0x140001000ULL;
 constexpr uintptr_t kCodeEnd       = 0x1413A961CULL; // End of .text + ctr
-constexpr uintptr_t kRdataStart    = 0x1413AA000ULL;
-constexpr uintptr_t kRdataEnd      = 0x1419F0288ULL;
+constexpr uintptr_t kRdataStart    = ru::frostbite::kRdataStart;
+constexpr uintptr_t kRdataEnd      = ru::frostbite::kRdataEnd;
 constexpr uintptr_t kDataStart     = 0x1419F1000ULL;
 constexpr uintptr_t kDataEnd       = 0x141DF9CA0ULL;
 constexpr uintptr_t kTypeInfoStart = 0x141F27000ULL;

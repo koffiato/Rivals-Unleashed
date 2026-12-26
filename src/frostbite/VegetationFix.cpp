@@ -4,6 +4,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 
@@ -24,9 +25,9 @@ namespace {
 constexpr uintptr_t kAddrComputeLodDissolveStart   = 0x14066D7E0ULL;
 constexpr uintptr_t kAddrComputeLodDissolveEnd     = 0x14066D9C4ULL;
 constexpr uintptr_t kGlobalMeshSettingsPtr         = 0x141CE6AB8ULL;
-constexpr uintptr_t kGlobalSettingsManagerPtr      = 0x141CACD28ULL;
+constexpr uintptr_t kGlobalSettingsManagerPtr      = ru::frostbite::kGlobalSettingsManager;
 constexpr uintptr_t kAddrMeshSettingsTypeInfo      = 0x141F8D550ULL;
-constexpr uintptr_t kAddrSettingsGetContainer      = 0x14016FAC0ULL;
+constexpr uintptr_t kAddrSettingsGetContainer      = ru::frostbite::kAddrSettingsGetContainer;
 
 constexpr uintptr_t kAddrVegClUpdateStart          = 0x140674A20ULL;
 constexpr uintptr_t kAddrVegClUpdateEnd            = 0x1406751C2ULL;

@@ -6,6 +6,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "frostbite/Singletons.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 
@@ -24,8 +25,8 @@
 namespace ru::frostbite {
 namespace {
 
-constexpr uintptr_t kRdataStart = 0x1413AA000ULL;
-constexpr uintptr_t kRdataEnd   = 0x1419F0288ULL;
+constexpr uintptr_t kRdataStart = ru::frostbite::kRdataStart;
+constexpr uintptr_t kRdataEnd   = ru::frostbite::kRdataEnd;
 
 // Verified VisualTerrain / TerrainTextureTree / TerrainIndirectionTexture addresses in NFS14.exe v1.4.0.0 x64:
 // - 0x14063F829 (6B `2B B3 50 02 00 00` = `sub esi, [rbx+0x250]`), mid-hook @ 0x14063F82F

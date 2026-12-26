@@ -6,6 +6,7 @@
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/Singletons.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
 
@@ -78,7 +79,7 @@ constexpr uint32_t  kEntityFlagPendingDestroy = 0x0400U; // Queued for deferred 
 // Native Frostbite 3 UI Audio Broadcast (permanently resident in HP2/HP2 levels/hp2/hp2/layer5_audio_schematic -> audio/ui/ui_playback)
 // Verified via ClientEventBroadcasterEntity::onEvent (0x140898DB0) -> getInstance (0x14089A030) -> broadcast (0x140897FE0)
 constexpr uintptr_t kGlobalEventBroadcasterMgr      = 0x141D8F948ULL; // EventBroadcasterManager*
-constexpr uintptr_t kDx11RenderDeviceGlobalPtr      = 0x141D37490ULL; // Dx11RenderDevice* (+0x30 count, +0x38 Dx11Screen[stride 0xF0])
+constexpr uintptr_t kDx11RenderDeviceGlobalPtr      = ru::frostbite::kGlobalDx11DisplayManager;
 constexpr uintptr_t kAddrEventBroadcasterBroadcast  = 0x140897FE0ULL; // .pdata 0x140897FE0..0x140898052
 constexpr uint32_t  kUiAudioAssetHash               = 0xCF9CDE5CU;    // FNV1("Audio/EventBroadcasters/UiEventBroadcaster")
 constexpr uint32_t  kUiSfxMenuOpen                  = 0x6F309B20U;    // UEB[35] -> audio/ui/fe/fe_menu_popupwindowshow_config

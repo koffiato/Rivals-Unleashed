@@ -155,7 +155,7 @@ ru::NoDestruct<SafetyHookInline> g_videoSlotRenderHook{};
 ru::NoDestruct<SafetyHookInline> g_videoSlotRenderToRectHook{};
 constexpr uintptr_t kAddrVideoSlotApplyAspect    = 0x1403521C0ULL;
 constexpr uintptr_t kAddrVideoSlotApplyAspectEnd = 0x14035231AULL;
-constexpr uintptr_t kGlobalDx11RenderDevicePtr   = 0x141D37498ULL;
+constexpr uintptr_t kGlobalDx11RenderDevicePtr   = ru::frostbite::kGlobalDx11RenderDevice;
 constexpr uint8_t   kSigVideoSlotApplyAspect[16] = {
     0x40, 0x53, 0x48, 0x83, 0xEC, 0x70, 0x0F, 0x29,
     0x74, 0x24, 0x60, 0x48, 0x8B, 0xD9, 0x48, 0x8B,
