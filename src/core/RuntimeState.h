@@ -11,8 +11,14 @@ namespace ru::state {
 bool IsPhotoModeActive() noexcept;
 void SetPhotoModeActive(bool active) noexcept;
 
+bool IsPhotoModeCaptureBusy() noexcept;
+void SetPhotoModeCaptureBusy(bool busy) noexcept;
+
 bool IsSimulationPaused() noexcept;
 void SetSimulationPaused(bool paused) noexcept;
+
+void NotifyPausedSceneDirty() noexcept;
+uint64_t GetPausedSceneRevision() noexcept;
 
 void NotifyGameplaySimTick() noexcept;
 bool IsGameplaySimActive() noexcept;
@@ -23,6 +29,12 @@ float GetSmoothedFrameDelta() noexcept;
 // Defaults to true until LoadingFix clears the initial boot burst window.
 bool IsLoadingBurstWindowActive() noexcept;
 void SetLoadingBurstWindowActive(bool active) noexcept;
+
+bool IsMode0LoadingActive() noexcept;
+void SetMode0LoadingActive(bool active) noexcept;
+
+bool IsOpaqueLoadingOverlayActive() noexcept;
+void SetOpaqueLoadingOverlayActive(bool active) noexcept;
 
 bool IsUiContextStateReady() noexcept;
 void SetUiContextStateReady(bool ready) noexcept;

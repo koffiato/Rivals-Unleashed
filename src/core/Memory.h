@@ -50,6 +50,78 @@ std::string WideToUtf8(std::wstring_view wide) noexcept;
 // Safely patches memory, restoring original VirtualProtect permissions and flushing icache.
 bool PatchBytes(uintptr_t address, const void* data, size_t size);
 
+// Checks that [addr, addr + size) is readable and matches expected bytes exactly.
+bool VerifyBytesEqual(uintptr_t addr, const void* expected, size_t size) noexcept;
+
+// Checks whether addr lies inside a loaded PE module's mapped image bounds.
+bool IsPointerInsideModule(HINSTANCE__* mod, uintptr_t addr) noexcept;
+inline bool IsPointerInsideModule(HINSTANCE__* mod, const void* ptr) noexcept {
+    return IsPointerInsideModule(mod, reinterpret_cast<uintptr_t>(ptr));
+}
+
+// Pure-ASCII case folding, bounded comparison, and printable-name sanitization helpers.
+constexpr char AsciiLower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+inline bool AsciiEqualsIgnoreCase(const char* a, const char* b, size_t maxLen = 128u) noexcept {
+    if (!a || !b) {
+        return false;
+    }
+    for (size_t i = 0; i < maxLen; ++i) {
+        const char ca = AsciiLower(a[i]);
+        const char cb = AsciiLower(b[i]);
+        if (ca != cb) {
+            return false;
+        }
+        if (ca == '\0') {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool AsciiEqualsIgnoreCase(const char* a, size_t aLen, const char* b) noexcept {
+    if (!a || !b) {
+        return false;
+    }
+    for (size_t i = 0; i < aLen; ++i) {
+        const char bc = b[i];
+        if (bc == '\0') {
+            return false;
+        }
+        if (AsciiLower(a[i]) != AsciiLower(bc)) {
+            return false;
+        }
+    }
+    return b[aLen] == '\0';
+}
+
+inline void CopySafeAsciiName(const char* src, char* dst, size_t dstSize) noexcept {
+    if (!dst || dstSize == 0u) {
+        return;
+    }
+    dst[0] = '\0';
+    const uintptr_t srcAddr = reinterpret_cast<uintptr_t>(src);
+    if (srcAddr < 0x10000ULL || srcAddr > 0x00007FFFFFFEFFFFULL) {
+        return;
+    }
+    size_t i = 0;
+    for (; i + 1u < dstSize; ++i) {
+        const char c = src[i];
+        if (c == '\0') {
+            break;
+        }
+        dst[i] = (c >= 0x20 && c <= 0x7E) ? c : '?';
+    }
+    dst[i] = '\0';
+}
+
+template <size_t N>
+inline void CopySafeAsciiName(const char* src, char (&dst)[N]) noexcept {
+    CopySafeAsciiName(src, dst, N);
+}
+
 // Verifies current bytes match expected (or already match replacement) before patching.
 bool PatchBytesVerified(
     uintptr_t address,

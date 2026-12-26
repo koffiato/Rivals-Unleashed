@@ -40,7 +40,6 @@ HANDLE                                  g_stopEvent                  = nullptr;
 HANDLE                                  g_watchdogThread             = nullptr;
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 ru::NoDestruct<SafetyHookInline>        g_uefHook{};
-std::atomic<uint32_t>                   g_activeExceptionFilterCalls{0};
 std::atomic<bool>                       g_crashLogged{false};
 
 struct CachedModuleRange {
@@ -98,13 +97,6 @@ void CacheKnownModuleRanges() noexcept {
         }
     }
 }
-
-struct ScopedExceptionFilterGuard {
-    ScopedExceptionFilterGuard() noexcept { g_activeExceptionFilterCalls.fetch_add(1U, std::memory_order_acq_rel); }
-    ~ScopedExceptionFilterGuard() noexcept { g_activeExceptionFilterCalls.fetch_sub(1U, std::memory_order_acq_rel); }
-    ScopedExceptionFilterGuard(const ScopedExceptionFilterGuard&) = delete;
-    ScopedExceptionFilterGuard& operator=(const ScopedExceptionFilterGuard&) = delete;
-};
 
 struct UnwindResult {
     uintptr_t frames[kMaxUnwindFrames];
@@ -444,7 +436,6 @@ void CaptureProcessHangReport(double stallSeconds, uint64_t frameCount) {
 }
 
 LONG WINAPI Hooked_UnhandledExceptionFilter(PEXCEPTION_POINTERS ep) {
-    ScopedExceptionFilterGuard callGuard;
     if (ep && ep->ExceptionRecord && ep->ContextRecord) {
         const EXCEPTION_RECORD* er = ep->ExceptionRecord;
         const CONTEXT* ctx         = ep->ContextRecord;

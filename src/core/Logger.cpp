@@ -18,7 +18,9 @@ std::atomic<DWORD> g_logOwnerTid{0};
 FILE* g_logFile = nullptr;
 ULONGLONG g_lastFlushTickMs = 0ULL;
 wchar_t g_logPathW[MAX_PATH * 4]{};
-std::atomic<int> g_logLevel{static_cast<int>(LogLevel::Info)};
+std::atomic<int>             g_logLevel{static_cast<int>(LogLevel::Info)};
+std::atomic<ExternalLogFn>   g_externalSink{nullptr};
+std::atomic<ExternalFlushFn> g_externalFlush{nullptr};
 constexpr ULONGLONG kBufferedFlushIntervalMs = 250ULL;
 
 LogLevel ClampLogLevel(LogLevel level) noexcept {
@@ -43,17 +45,20 @@ public:
     ScopedLogLock& operator=(const ScopedLogLock&) = delete;
 };
 
-void WriteLogV(const char* level, bool flushImmediate, const char* fmt, va_list args) {
-    if (!fmt) {
-        return;
+const char* LevelTag(LogLevel level) noexcept {
+    switch (ClampLogLevel(level)) {
+        case LogLevel::Error: return "ERROR";
+        case LogLevel::Warn:  return "WARN ";
+        case LogLevel::Debug: return "DEBUG";
+        case LogLevel::Info:
+        default:              return "INFO ";
     }
+}
 
-    char messageBuf[2048];
-    const int written = std::vsnprintf(messageBuf, sizeof(messageBuf), fmt, args);
-    if (written < 0) {
+void WriteFormattedMessage(const char* level, bool flushImmediate, const char* messageBuf) noexcept {
+    if (!messageBuf) {
         return;
     }
-    messageBuf[sizeof(messageBuf) - 1] = '\0';
 
     SYSTEMTIME st{};
     GetLocalTime(&st);
@@ -84,6 +89,30 @@ void WriteLogV(const char* level, bool flushImmediate, const char* fmt, va_list 
         std::fflush(g_logFile);
         g_lastFlushTickMs = flushImmediate ? GetTickCount64() : nowMs;
     }
+}
+
+void WriteLogV(LogLevel levelEnum, bool flushImmediate, const char* fmt, va_list args) {
+    if (!fmt) {
+        return;
+    }
+
+    char messageBuf[2048];
+    const int written = std::vsnprintf(messageBuf, sizeof(messageBuf), fmt, args);
+    if (written < 0) {
+        return;
+    }
+    messageBuf[sizeof(messageBuf) - 1] = '\0';
+
+    if (const ExternalLogFn sink = g_externalSink.load(std::memory_order_acquire); sink != nullptr) {
+        sink(static_cast<uint8_t>(ClampLogLevel(levelEnum)), messageBuf);
+        return;
+    }
+
+    if (g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(ClampLogLevel(levelEnum))) {
+        return;
+    }
+
+    WriteFormattedMessage(LevelTag(levelEnum), flushImmediate, messageBuf);
 }
 
 } // namespace
@@ -127,7 +156,35 @@ void Init(const std::filesystem::path& logPath, LogLevel level) {
     g_lastFlushTickMs = 0ULL;
 }
 
+void SetExternalSink(ExternalLogFn sink, ExternalFlushFn flush) noexcept {
+    g_externalSink.store(sink, std::memory_order_release);
+    g_externalFlush.store(flush, std::memory_order_release);
+}
+
+void WriteMessage(LogLevel level, const char* message) noexcept {
+    if (!message) {
+        return;
+    }
+    const LogLevel clamped = ClampLogLevel(level);
+    if (clamped == LogLevel::Off) {
+        return;
+    }
+    if (const ExternalLogFn sink = g_externalSink.load(std::memory_order_acquire); sink != nullptr) {
+        sink(static_cast<uint8_t>(clamped), message);
+        return;
+    }
+    if (g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(clamped)) {
+        return;
+    }
+    const bool flushImmediate = (clamped == LogLevel::Error || clamped == LogLevel::Warn);
+    WriteFormattedMessage(LevelTag(clamped), flushImmediate, message);
+}
+
 void Flush() noexcept {
+    if (const ExternalFlushFn flushFn = g_externalFlush.load(std::memory_order_acquire); flushFn != nullptr) {
+        flushFn();
+        return;
+    }
     ScopedLogLock lock;
     if (g_logFile) {
         std::fflush(g_logFile);
@@ -135,42 +192,46 @@ void Flush() noexcept {
 }
 
 void Error(const char* fmt, ...) {
-    if (g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(LogLevel::Error)) {
+    if (g_externalSink.load(std::memory_order_acquire) == nullptr &&
+        g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(LogLevel::Error)) {
         return;
     }
     va_list args;
     va_start(args, fmt);
-    WriteLogV("ERROR", /*flushImmediate=*/true, fmt, args);
+    WriteLogV(LogLevel::Error, /*flushImmediate=*/true, fmt, args);
     va_end(args);
 }
 
 void Warn(const char* fmt, ...) {
-    if (g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(LogLevel::Warn)) {
+    if (g_externalSink.load(std::memory_order_acquire) == nullptr &&
+        g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(LogLevel::Warn)) {
         return;
     }
     va_list args;
     va_start(args, fmt);
-    WriteLogV("WARN ", /*flushImmediate=*/true, fmt, args);
+    WriteLogV(LogLevel::Warn, /*flushImmediate=*/true, fmt, args);
     va_end(args);
 }
 
 void Info(const char* fmt, ...) {
-    if (g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(LogLevel::Info)) {
+    if (g_externalSink.load(std::memory_order_acquire) == nullptr &&
+        g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(LogLevel::Info)) {
         return;
     }
     va_list args;
     va_start(args, fmt);
-    WriteLogV("INFO ", /*flushImmediate=*/false, fmt, args);
+    WriteLogV(LogLevel::Info, /*flushImmediate=*/false, fmt, args);
     va_end(args);
 }
 
 void Debug(const char* fmt, ...) {
-    if (g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(LogLevel::Debug)) {
+    if (g_externalSink.load(std::memory_order_acquire) == nullptr &&
+        g_logLevel.load(std::memory_order_relaxed) < static_cast<int>(LogLevel::Debug)) {
         return;
     }
     va_list args;
     va_start(args, fmt);
-    WriteLogV("DEBUG", /*flushImmediate=*/false, fmt, args);
+    WriteLogV(LogLevel::Debug, /*flushImmediate=*/false, fmt, args);
     va_end(args);
 }
 

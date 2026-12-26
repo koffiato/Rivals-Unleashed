@@ -11,11 +11,15 @@ namespace ru::state {
 namespace {
 
 std::atomic<bool>     g_photoModeActive{false};
+std::atomic<bool>     g_photoModeCaptureBusy{false};
 std::atomic<bool>     g_simulationPaused{false};
+std::atomic<uint64_t> g_pausedSceneRevision{1ULL};
 std::atomic<int64_t>  g_qpcFreq{0};
 std::atomic<int64_t>  g_lastGameplaySimQpc{0};
 std::atomic<float>    g_smoothedFrameDelta{1.0f / 30.0f};
 std::atomic<bool>     g_loadingBurstWindowActive{true};
+std::atomic<bool>     g_mode0LoadingActive{false};
+std::atomic<bool>     g_opaqueLoadingOverlayActive{false};
 std::atomic<bool>     g_uiContextStateReady{false};
 std::atomic<bool>     g_inGarageOrHideout{false};
 std::atomic<bool>     g_drivingMenuOpen{false};
@@ -51,12 +55,28 @@ void SetPhotoModeActive(bool active) noexcept {
     g_photoModeActive.store(active, std::memory_order_release);
 }
 
+bool IsPhotoModeCaptureBusy() noexcept {
+    return g_photoModeCaptureBusy.load(std::memory_order_acquire);
+}
+
+void SetPhotoModeCaptureBusy(bool busy) noexcept {
+    g_photoModeCaptureBusy.store(busy, std::memory_order_release);
+}
+
 bool IsSimulationPaused() noexcept {
     return g_simulationPaused.load(std::memory_order_acquire);
 }
 
 void SetSimulationPaused(bool paused) noexcept {
     g_simulationPaused.store(paused, std::memory_order_release);
+}
+
+void NotifyPausedSceneDirty() noexcept {
+    g_pausedSceneRevision.fetch_add(1ULL, std::memory_order_acq_rel);
+}
+
+uint64_t GetPausedSceneRevision() noexcept {
+    return g_pausedSceneRevision.load(std::memory_order_acquire);
 }
 
 void NotifyGameplaySimTick() noexcept {
@@ -105,6 +125,22 @@ bool IsLoadingBurstWindowActive() noexcept {
 
 void SetLoadingBurstWindowActive(bool active) noexcept {
     g_loadingBurstWindowActive.store(active, std::memory_order_release);
+}
+
+bool IsMode0LoadingActive() noexcept {
+    return g_mode0LoadingActive.load(std::memory_order_acquire);
+}
+
+void SetMode0LoadingActive(bool active) noexcept {
+    g_mode0LoadingActive.store(active, std::memory_order_release);
+}
+
+bool IsOpaqueLoadingOverlayActive() noexcept {
+    return g_opaqueLoadingOverlayActive.load(std::memory_order_acquire);
+}
+
+void SetOpaqueLoadingOverlayActive(bool active) noexcept {
+    g_opaqueLoadingOverlayActive.store(active, std::memory_order_release);
 }
 
 bool IsUiContextStateReady() noexcept {

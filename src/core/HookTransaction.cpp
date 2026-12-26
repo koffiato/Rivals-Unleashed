@@ -468,17 +468,4 @@ bool InstallMidHook(
     return true;
 }
 
-bool InstallMidHookVerified(
-    ru::NoDestruct<SafetyHookMid>& slot,
-    uintptr_t target,
-    const uint8_t* expectedBytes,
-    size_t expectedLen,
-    safetyhook::MidHookFn detour,
-    const char* label) noexcept {
-    if (!VerifyPrologueBytes(target, expectedBytes, expectedLen, label)) {
-        return false;
-    }
-    return InstallMidHook(slot, target, detour, label);
-}
-
 } // namespace ru::hooks

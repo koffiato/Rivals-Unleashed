@@ -44,8 +44,10 @@ void DumpFaultSummary() noexcept;
 // Zero-syscall, SEH-guarded scalar & string readers (trivially destructible locals only).
 bool SafeReadPtr(uintptr_t addr, uintptr_t& out) noexcept;
 bool SafeReadU8(uintptr_t addr, uint8_t& out) noexcept;
+bool SafeReadU16(uintptr_t addr, uint16_t& out) noexcept;
 bool SafeReadI32(uintptr_t addr, int32_t& out) noexcept;
 bool SafeReadU32(uintptr_t addr, uint32_t& out) noexcept;
+bool SafeReadU64(uintptr_t addr, uint64_t& out) noexcept;
 bool SafeReadF32(uintptr_t addr, float& out) noexcept;
 bool SafeReadCStr(uintptr_t ptrAddr, const char*& outStr, size_t maxLen = 256u) noexcept;
 bool SafeWriteU8(uintptr_t addr, uint8_t val) noexcept;

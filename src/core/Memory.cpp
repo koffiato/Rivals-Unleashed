@@ -260,6 +260,36 @@ bool PatchBytesVerified(
     return false;
 }
 
+bool VerifyBytesEqual(uintptr_t addr, const void* expected, size_t size) noexcept {
+    if (!expected || size == 0u || !IsMemoryReadable(addr, size)) {
+        return false;
+    }
+    return std::memcmp(reinterpret_cast<const void*>(addr), expected, size) == 0;
+}
+
+bool IsPointerInsideModule(HINSTANCE__* mod, uintptr_t addr) noexcept {
+    if (!mod || addr == 0u) {
+        return false;
+    }
+    const auto base = reinterpret_cast<uintptr_t>(mod);
+    if (!IsMemoryReadable(base, sizeof(IMAGE_DOS_HEADER))) {
+        return false;
+    }
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) {
+        return false;
+    }
+    const uintptr_t ntAddr = base + static_cast<uintptr_t>(dos->e_lfanew);
+    if (!IsMemoryReadable(ntAddr, sizeof(IMAGE_NT_HEADERS64))) {
+        return false;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(ntAddr);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) {
+        return false;
+    }
+    return IsRangeWithin(addr, 1u, base, base + static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage));
+}
+
 bool PatchVtableSlot(uintptr_t slotAddr, void* newFunc, void** outOrigFunc) {
     if ((slotAddr & 0x7ULL) != 0) {
         log::Error("Memory: PatchVtableSlot: slot 0x%llX is not 8-byte aligned", static_cast<unsigned long long>(slotAddr));

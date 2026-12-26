@@ -95,6 +95,18 @@ bool SafeReadU8(uintptr_t addr, uint8_t& out) noexcept {
     }
 }
 
+bool SafeReadU16(uintptr_t addr, uint16_t& out) noexcept {
+    if (!IsPlausibleUserPtr(addr) || addr > (0x00007FFFFFFEFFFFULL - sizeof(uint16_t))) {
+        return false;
+    }
+    __try {
+        out = *reinterpret_cast<const uint16_t*>(addr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 bool SafeReadI32(uintptr_t addr, int32_t& out) noexcept {
     if (!IsPlausibleAlignedPtr(addr, sizeof(int32_t))) {
         return false;
@@ -117,6 +129,15 @@ bool SafeReadU32(uintptr_t addr, uint32_t& out) noexcept {
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+bool SafeReadU64(uintptr_t addr, uint64_t& out) noexcept {
+    uintptr_t val = 0;
+    if (!SafeReadPtr(addr, val)) {
+        return false;
+    }
+    out = static_cast<uint64_t>(val);
+    return true;
 }
 
 bool SafeReadF32(uintptr_t addr, float& out) noexcept {

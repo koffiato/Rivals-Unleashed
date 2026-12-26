@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 
 namespace ru::log {
@@ -13,9 +14,14 @@ enum class LogLevel : int {
     Debug = 4,
 };
 
+using ExternalLogFn   = void (*)(uint8_t level, const char* message) noexcept;
+using ExternalFlushFn = void (*)() noexcept;
+
 const char* FormatLogLevel(LogLevel level) noexcept;
 
 void Init(const std::filesystem::path& logPath, LogLevel level);
+void SetExternalSink(ExternalLogFn sink, ExternalFlushFn flush) noexcept;
+void WriteMessage(LogLevel level, const char* message) noexcept;
 void Flush() noexcept;
 
 void Info(const char* fmt, ...);
