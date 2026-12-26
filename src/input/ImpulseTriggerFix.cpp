@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "input/ImpulseTriggerFix.h"
 
+#include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -184,7 +185,6 @@ std::atomic<bool> g_enabled{true};
 std::atomic<bool> g_wgiReady{false};
 std::atomic<bool> g_gamepadsDirty{true};
 std::atomic<bool> g_iatPatched{false};
-std::atomic<bool> g_padRumbleFloorPatched{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
 std::atomic<bool> g_slot0Connected{false};
 std::atomic<ULONGLONG> g_slot0LastSeenMs{0};
@@ -192,10 +192,6 @@ std::atomic<ULONGLONG> g_slot0LastSeenMs{0};
 SRWLOCK g_wgiInitLock = SRWLOCK_INIT;
 SRWLOCK g_wgiLock = SRWLOCK_INIT;
 ABI::Windows::Gaming::Input::IGamepadStatics* g_gamepadStatics = nullptr;
-EventRegistrationToken g_addedToken{};
-EventRegistrationToken g_removedToken{};
-bool g_addedTokenRegistered = false;
-bool g_removedTokenRegistered = false;
 ABI::Windows::Gaming::Input::IGamepad* g_cachedGamepads[kMaxXInputUsers]{};
 uint32_t g_cachedGamepadCount = 0;
 ULONGLONG g_lastEmptyPollTick = 0;
@@ -802,15 +798,11 @@ bool InitializeWinRtGamepadStatics() noexcept {
 
     EventRegistrationToken addedToken{};
     EventRegistrationToken removedToken{};
-    const HRESULT hrAdded   = statics->add_GamepadAdded(&g_gamepadAddedHandler, &addedToken);
-    const HRESULT hrRemoved = statics->add_GamepadRemoved(&g_gamepadRemovedHandler, &removedToken);
+    (void)statics->add_GamepadAdded(&g_gamepadAddedHandler, &addedToken);
+    (void)statics->add_GamepadRemoved(&g_gamepadRemovedHandler, &removedToken);
 
     AcquireSRWLockExclusive(&g_wgiLock);
-    g_gamepadStatics         = statics;
-    g_addedToken             = addedToken;
-    g_removedToken           = removedToken;
-    g_addedTokenRegistered   = SUCCEEDED(hrAdded);
-    g_removedTokenRegistered = SUCCEEDED(hrRemoved);
+    g_gamepadStatics = statics;
     g_gamepadsDirty.store(true, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_wgiLock);
 
@@ -1083,10 +1075,22 @@ bool ExecuteWgiVibrationOnWorker(
 
 DWORD WINAPI WgiVibrationWorkerProc(LPVOID /*param*/) {
     ScopedComInit comGuard;
-    (void)EnsureThreadComInitialized();
+    bool initialProbeDone = false;
 
-    // Perform an initial cache population on the worker thread so slot 0 is ready immediately.
-    if (g_wgiReady.load(std::memory_order_acquire)) {
+    if (g_enabled.load(std::memory_order_acquire) && !g_wgiReady.load(std::memory_order_acquire)) {
+        if (EnsureWinRtGamepadStaticsInitialized()) {
+            (void)EnsureThreadComInitialized();
+            initialProbeDone = true;
+            if (ABI::Windows::Gaming::Input::IGamepad* pad = AcquireWgiGamepadForSlot(0, GetMonotonicTimeMs())) {
+                pad->Release();
+                ru::log::Info("ImpulseTriggerFix: WGI gamepad detected on slot 0 (async init).");
+            } else {
+                ru::log::Info("ImpulseTriggerFix: async WinRT init ready; awaiting Xbox controller hot-plug.");
+            }
+        }
+    } else if (g_wgiReady.load(std::memory_order_acquire)) {
+        (void)EnsureThreadComInitialized();
+        initialProbeDone = true;
         if (ABI::Windows::Gaming::Input::IGamepad* pad = AcquireWgiGamepadForSlot(0, GetMonotonicTimeMs())) {
             pad->Release();
         }
@@ -1094,6 +1098,21 @@ DWORD WINAPI WgiVibrationWorkerProc(LPVOID /*param*/) {
 
     while (!g_wgiWorkerStop.load(std::memory_order_acquire)) {
         const ULONGLONG nowMs = GetMonotonicTimeMs();
+
+        if (g_enabled.load(std::memory_order_acquire) && !g_wgiReady.load(std::memory_order_acquire)) {
+            if (EnsureWinRtGamepadStaticsInitialized()) {
+                (void)EnsureThreadComInitialized();
+                if (!initialProbeDone) {
+                    initialProbeDone = true;
+                    if (ABI::Windows::Gaming::Input::IGamepad* pad = AcquireWgiGamepadForSlot(0, nowMs)) {
+                        pad->Release();
+                        ru::log::Info("ImpulseTriggerFix: WGI gamepad detected on slot 0 (async init).");
+                    } else {
+                        ru::log::Info("ImpulseTriggerFix: async WinRT init ready; awaiting Xbox controller hot-plug.");
+                    }
+                }
+            }
+        }
 
         if (g_wgiReady.load(std::memory_order_acquire)) {
             if (g_gamepadsDirty.load(std::memory_order_acquire) ||
@@ -1525,7 +1544,8 @@ DWORD __fastcall hkXInputPadUpdateRumble(void* self) {
     }
 
     const bool wgiAvailable =
-        g_wgiReady.load(std::memory_order_acquire) || EnsureWinRtGamepadStaticsInitialized();
+        g_wgiReady.load(std::memory_order_acquire) ||
+        (!g_wgiWorkerRunning.load(std::memory_order_acquire) && EnsureWinRtGamepadStaticsInitialized());
 
     if (!hasPad) {
         return callOrigUpdate(self);
@@ -1662,22 +1682,6 @@ DWORD WINAPI hkXInputSetState(DWORD dwUserIndex, XInputVibration* pVibration) {
                         : ERROR_DEVICE_NOT_CONNECTED;
 }
 
-bool VerifyBytesMatch(uintptr_t addr, const uint8_t* expected, size_t len, const char* label) {
-    if (!ru::mem::IsMemoryReadable(addr, len)) {
-        ru::log::Warn("ImpulseTriggerFix: %s @ 0x%llX is not readable.",
-                      label,
-                      static_cast<unsigned long long>(addr));
-        return false;
-    }
-    if (std::memcmp(reinterpret_cast<const void*>(addr), expected, len) != 0) {
-        ru::log::Warn("ImpulseTriggerFix: %s @ 0x%llX signature mismatch; skipping hook.",
-                      label,
-                      static_cast<unsigned long long>(addr));
-        return false;
-    }
-    return true;
-}
-
 bool VerifyPdataBounds(
     uintptr_t expectedBegin,
     uintptr_t expectedEnd,
@@ -1717,6 +1721,34 @@ bool VerifyPdataBounds(
     return true;
 }
 
+void ShutdownImpulseTriggerFix() noexcept {
+    g_wgiWorkerStop.store(true, std::memory_order_release);
+
+    HANDLE hThread = nullptr;
+    AcquireSRWLockExclusive(&g_wgiWorkerLock);
+    hThread = g_wgiWorkerThread;
+    g_wgiWorkerThread = nullptr;
+    if (g_wgiWorkerEvent != nullptr) {
+        SetEvent(g_wgiWorkerEvent);
+    }
+    ReleaseSRWLockExclusive(&g_wgiWorkerLock);
+
+    bool exited = true;
+    if (hThread != nullptr) {
+        exited = (WaitForSingleObject(hThread, 2000u) == WAIT_OBJECT_0);
+        CloseHandle(hThread);
+    }
+
+    if (exited) {
+        AcquireSRWLockExclusive(&g_wgiWorkerLock);
+        if (g_wgiWorkerEvent != nullptr) {
+            CloseHandle(g_wgiWorkerEvent);
+            g_wgiWorkerEvent = nullptr;
+        }
+        ReleaseSRWLockExclusive(&g_wgiWorkerLock);
+    }
+}
+
 } // namespace
 
 void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
@@ -1742,17 +1774,17 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
             0x1407C7D9DULL,
             false,
             "ClientRaceVehicleEntity::setContinuousRumble") ||
-        !VerifyBytesMatch(
+        !ru::hooks::VerifyPrologueBytes(
             kAddrXInputPadUpdateRumble,
             kSigXInputPadUpdateRumble,
             sizeof(kSigXInputPadUpdateRumble),
             "XInputPad::updateRumble") ||
-        !VerifyBytesMatch(
+        !ru::hooks::VerifyPrologueBytes(
             kAddrVehicleContinuousRumble,
             kSigVehicleContinuousRumble,
             sizeof(kSigVehicleContinuousRumble),
             "ClientRaceVehicleEntity::setContinuousRumble") ||
-        !VerifyBytesMatch(
+        !ru::hooks::VerifyPrologueBytes(
             kAddrXInputSetStateThunk,
             kSigXInputSetStateThunk,
             sizeof(kSigXInputSetStateThunk),
@@ -1767,7 +1799,7 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
             kAddrProfileOptionGetFloatEnd,
             false,
             "ProfileOptionsCategory::getFloat") &&
-        VerifyBytesMatch(
+        ru::hooks::VerifyPrologueBytes(
             kAddrProfileOptionGetFloat,
             kSigProfileOptionGetFloat,
             sizeof(kSigProfileOptionGetFloat),
@@ -1823,6 +1855,7 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
         return;
     }
     tx.Commit();
+    ru::events::RegisterOnCleanExit(&ShutdownImpulseTriggerFix);
 
     if (VerifyPdataBounds(kAddrPadRumbleAddStart, kAddrPadRumbleAddEnd, false, "PadRumble::addRumble") &&
         ru::mem::PatchBytesVerified(
@@ -1831,7 +1864,6 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
             kNopPadRumbleFloorLoad,
             sizeof(kSigPadRumbleFloorLoad),
             "PadRumble::addRumble(floor=0.0f)")) {
-        g_padRumbleFloorPatched.store(true, std::memory_order_release);
         ru::log::Info("ImpulseTriggerFix: patched PadRumble::addRumble at 0x%llX to remove 10%% cross-motor floor.",
                       static_cast<unsigned long long>(kAddrPadRumbleFloorLoad));
     } else {
@@ -1843,31 +1875,14 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
         return;
     }
 
-    if (!EnsureWinRtGamepadStaticsInitialized()) {
-        return;
-    }
-
     (void)EnsureWgiWorkerStarted();
 
-    // Perform an initial pad query purely for diagnostic startup logging.
-    ABI::Windows::Gaming::Input::IGamepad* initialPad =
-        AcquireWgiGamepadForSlot(0, GetMonotonicTimeMs());
-    if (initialPad != nullptr) {
-        initialPad->Release();
-        ru::log::Info(
-            "ImpulseTriggerFix: installed Windows.Gaming.Input 4-motor Impulse Trigger support "
-            "(slipScale=%.3f, shiftAmp=%.3f, shiftMs=%llu, WGI gamepad detected on slot 0).",
-            kTriggerRumbleFromLongSlipScale,
-            kTriggerRumbleOnGearShift,
-            static_cast<unsigned long long>(kGearShiftPulseDurationMs));
-    } else {
-        ru::log::Info(
-            "ImpulseTriggerFix: installed Windows.Gaming.Input 4-motor Impulse Trigger support "
-            "(slipScale=%.3f, shiftAmp=%.3f, shiftMs=%llu, awaiting Xbox controller hot-plug).",
-            kTriggerRumbleFromLongSlipScale,
-            kTriggerRumbleOnGearShift,
-            static_cast<unsigned long long>(kGearShiftPulseDurationMs));
-    }
+    ru::log::Info(
+        "ImpulseTriggerFix: installed Windows.Gaming.Input 4-motor Impulse Trigger support "
+        "(slipScale=%.3f, shiftAmp=%.3f, shiftMs=%llu, async WinRT init queued).",
+        kTriggerRumbleFromLongSlipScale,
+        kTriggerRumbleOnGearShift,
+        static_cast<unsigned long long>(kGearShiftPulseDurationMs));
 }
 
 void SetImpulseTriggersEnabled(bool enabled) {
@@ -1878,9 +1893,8 @@ void SetImpulseTriggersEnabled(bool enabled) {
             InstallImpulseTriggerFix(true);
             return;
         }
-        if (EnsureWinRtGamepadStaticsInitialized()) {
-            (void)EnsureWgiWorkerStarted();
-        }
+        (void)EnsureWgiWorkerStarted();
+        WakeWgiWorker();
         if (!prev) {
             ru::log::Info("ImpulseTriggerFix: enabled at runtime.");
         }

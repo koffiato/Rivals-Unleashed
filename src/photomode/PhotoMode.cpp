@@ -9,6 +9,7 @@
 #include "core/SehMemory.h"
 #include "core/RuntimeState.h"
 #include "display/DiaphragmDof.h"
+#include "display/MotionVectors.h"
 #include "gameplay/SinglePlayerPauseFix.h"
 #include "input/RawInputFix.h"
 #include "interpolation/CameraInterpolation.h"
@@ -220,9 +221,7 @@ ru::NoDestruct<SafetyHookInline> g_inputCacheGetLevelHook;
 ru::NoDestruct<PhotoModeCamera>  g_camera;
 
 std::atomic<bool>             g_installed{false};
-std::atomic<bool>             g_xinputIatPatched{false};
 std::atomic<FnXInputGetState> g_origXInputGetState{nullptr};
-std::atomic<bool>               g_enterWorldVtableHooked{false};
 std::atomic<FnEnterWorldCreate> g_origEnterWorldCreate{nullptr};
 std::atomic<FnEnterWorldDeinit> g_origEnterWorldDeinit{nullptr};
 std::atomic<FnEnterWorldDtor>   g_origEnterWorldDtor{nullptr};
@@ -438,22 +437,6 @@ bool IsModalPopupActiveSeh() noexcept {
     }
 }
 
-void CopySafeAsciiName(const char* src, char (&dst)[64]) noexcept {
-    dst[0] = '\0';
-    if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(src))) {
-        return;
-    }
-    size_t i = 0;
-    for (; i < sizeof(dst) - 1u; ++i) {
-        const char c = src[i];
-        if (c == '\0') {
-            break;
-        }
-        dst[i] = (c >= 0x20 && c <= 0x7E) ? c : '?';
-    }
-    dst[i] = '\0';
-}
-
 struct SessionSafetySnapshot {
     bool inGame                   = false;
     bool serverReady              = false;
@@ -666,7 +649,7 @@ bool ReadSessionSafetySeh(SessionSafetySnapshot& out) noexcept {
                                          *reinterpret_cast<const uintptr_t*>(curState) == kVtableSinglePlayerState);
                                     char stateNameBuf[64]{};
                                     const char* stateNamePtr = *reinterpret_cast<const char* const*>(curState + kOffStateName);
-                                    CopySafeAsciiName(stateNamePtr, stateNameBuf);
+                                    ru::mem::CopySafeAsciiName(stateNamePtr, stateNameBuf);
 
                                     bool isMpState = (std::strcmp(stateNameBuf, "MultiplayerGameState") == 0);
                                     if (isMpState &&
@@ -677,7 +660,7 @@ bool ReadSessionSafetySeh(SessionSafetySnapshot& out) noexcept {
                                             char subNameBuf[64]{};
                                             const char* subNamePtr =
                                                 *reinterpret_cast<const char* const*>(mpSubState + kOffStateName);
-                                            CopySafeAsciiName(subNamePtr, subNameBuf);
+                                            ru::mem::CopySafeAsciiName(subNamePtr, subNameBuf);
                                             if (std::strcmp(subNameBuf, "WaitingForHostMigration") == 0 ||
                                                 std::strcmp(subNameBuf, "HostMigration") == 0) {
                                                 isMpState = false;
@@ -952,6 +935,7 @@ void DispatchCaptureRequest(bool isQuickSnapshot, float gameplayFovDeg = 0.0f) n
         req.exif.fromPhotoMode       = true;
         req.exif.focalLengthMm       = camTel.focalLengthMm;
         req.exif.fStop               = GetFStopValue(g_effectsState.fStopIndex);
+        req.exif.shutterDenominator  = GetShutterSpeedDenominator(g_effectsState.shutterSpeedIndex);
         req.exif.exposureEvThirds    = evIdx - kDefaultExposureEvIndex;
         req.exif.focusDistanceMeters = ResolveLiveFocusDistanceMeters(camTel);
     } else {
@@ -971,6 +955,7 @@ void DispatchCaptureRequest(bool isQuickSnapshot, float gameplayFovDeg = 0.0f) n
                                            ? PhotoModeCamera::VerticalFovDegToFocalLengthMm(liveFov)
                                            : 0.0f;
         req.exif.fStop               = 0.0f;
+        req.exif.shutterDenominator  = 0u;
         req.exif.exposureEvThirds    = 0;
         req.exif.focusDistanceMeters = 0.0f;
     }
@@ -1121,7 +1106,7 @@ constexpr int kWorldTabLogicalResetAll = 15;
 
 int GetTabRowCount(PhotoModeTab tab) noexcept {
     switch (tab) {
-        case PhotoModeTab::Camera:      return 9;  // 9 camera/optical rows
+        case PhotoModeTab::Camera:      return 10; // 10 camera/optical rows
         case PhotoModeTab::Color:       return 11; // 2 LUT filter rows + 9 color grading rows
         case PhotoModeTab::WorldAndCar: {
             int count = 14; // Base rows excluding Sirens (11) and Active Aero (12)
@@ -1297,7 +1282,14 @@ void HandleDrawerRowInteraction(
                 case 2: // Aperture f-Stop (f/1.4..f/22, always-on physical Bokeh DoF, strictly clamped 0..8)
                     (void)StepClampedIndex(g_effectsState.fStopIndex, 0, kFStopCount - 1, discreteDir);
                     break;
-                case 3: { // Focus Mode (0 = Auto, 1 = Car, 2 = Manual, strictly clamped)
+                case 3: // Shutter Speed (Off, 1/1000s..1/15s; Enter/A resets to 1/125s default)
+                    if (acceptPressed) {
+                        g_effectsState.shutterSpeedIndex = kDefaultShutterSpeedIndex;
+                    } else {
+                        (void)StepClampedIndex(g_effectsState.shutterSpeedIndex, 0, kShutterSpeedCount - 1, discreteDir);
+                    }
+                    break;
+                case 4: { // Focus Mode (0 = Auto, 1 = Car, 2 = Manual, strictly clamped)
                     const float prevFocusDist = ResolveLiveFocusDistanceMeters(g_camera->GetTelemetry());
                     int modeIdx = static_cast<int>(g_effectsState.focusMode);
                     if (StepClampedIndex(modeIdx, 0, static_cast<int>(PhotoModeFocusMode::Count) - 1, discreteDir)) {
@@ -1311,7 +1303,7 @@ void HandleDrawerRowInteraction(
                     }
                     break;
                 }
-                case 4: // Manual Focus Distance (0.30m..500m, photographic focus ring steps)
+                case 5: // Manual Focus Distance (0.30m..500m, photographic focus ring steps)
                     if (g_effectsState.focusMode == PhotoModeFocusMode::Manual && discreteDir != 0) {
                         const float nextDist = StepManualFocusDistance(g_effectsState.manualFocusDist, discreteDir);
                         if (std::fabs(nextDist - g_effectsState.manualFocusDist) > 1e-6f) {
@@ -1319,16 +1311,16 @@ void HandleDrawerRowInteraction(
                         }
                     }
                     break;
-                case 5: // Vignette (5% detents, 0..100%)
+                case 6: // Vignette (5% detents, 0..100%)
                     (void)StepDiscreteFloat(g_effectsState.vignette, 0.0f, 1.0f, 0.05f, discreteDir);
                     break;
-                case 6: // Film Grain (5% detents, 0..100%)
+                case 7: // Film Grain (5% detents, 0..100%)
                     (void)StepDiscreteFloat(g_effectsState.filmGrain, 0.0f, 1.0f, 0.05f, discreteDir);
                     break;
-                case 7: // Chromatic Aberration (5% detents, 0..100%)
+                case 8: // Chromatic Aberration (5% detents, 0..100%)
                     (void)StepDiscreteFloat(g_effectsState.chromaticAberration, 0.0f, 1.0f, 0.05f, discreteDir);
                     break;
-                case 8: // Lens Flare (0 = Off, 1 = On, strictly clamped)
+                case 9: // Lens Flare (0 = Off, 1 = On, strictly clamped)
                     (void)StepClampedBool(g_effectsState.lensFlare, discreteDir);
                     break;
                 default:
@@ -1609,6 +1601,9 @@ void BuildPhotoModeUiViewModel(
             const int fStopIdx = fb::clamp(g_effectsState.fStopIndex, 0, kFStopCount - 1);
             pushSelector("ID_RU_PHOTO_MODE_APERTURE", GetFStopLabel(fStopIdx), true,
                          fStopIdx > 0, fStopIdx < kFStopCount - 1);
+            const int shutterIdx = fb::clamp(g_effectsState.shutterSpeedIndex, 0, kShutterSpeedCount - 1);
+            pushSelector("ID_RU_PHOTO_MODE_SHUTTER", GetShutterSpeedLabel(shutterIdx), true,
+                         shutterIdx > 0, shutterIdx < kShutterSpeedCount - 1);
             const int focusModeIdx = fb::clamp(
                 static_cast<int>(g_effectsState.focusMode), 0, static_cast<int>(PhotoModeFocusMode::Count) - 1);
             const char* focusModeVal = vm.afLocked ? "Auto (Lock)" : GetFocusModeLabel(g_effectsState.focusMode);
@@ -2198,7 +2193,6 @@ bool InstallEnterWorldIntroHooks() noexcept {
     if (origCreate) g_origEnterWorldCreate.store(reinterpret_cast<FnEnterWorldCreate>(origCreate), std::memory_order_release);
     if (origDeinit) g_origEnterWorldDeinit.store(reinterpret_cast<FnEnterWorldDeinit>(origDeinit), std::memory_order_release);
     if (origDtor) g_origEnterWorldDtor.store(reinterpret_cast<FnEnterWorldDtor>(origDtor), std::memory_order_release);
-    g_enterWorldVtableHooked.store(true, std::memory_order_release);
     return true;
 }
 
@@ -2771,6 +2765,27 @@ bool OnCameraPostFrameUpdate(
     ApplyPhotoModeWorld(g_worldState);
     ApplyPhotoModeEffects(g_effectsState, liveFocalMm, effectFocusDist, afLocked);
 
+    ru::display::PausedMotionTrackParams trackParams{};
+    if (g_effectsState.focusMode == PhotoModeFocusMode::Car) {
+        trackParams.mode = ru::display::PausedMotionTrackMode::TrackPlayerCar;
+    } else if (g_effectsState.focusMode == PhotoModeFocusMode::Auto && g_afLockActive) {
+        trackParams.mode              = ru::display::PausedMotionTrackMode::TrackLockedPt;
+        trackParams.afLockIsInf       = g_afLockIsInfinity;
+        trackParams.afLockOnPlayer    = g_afLockOnCar;
+        trackParams.lockedWorldPos[0] = g_afLockWorldPos.x;
+        trackParams.lockedWorldPos[1] = g_afLockWorldPos.y;
+        trackParams.lockedWorldPos[2] = g_afLockWorldPos.z;
+    } else if (g_effectsState.focusMode == PhotoModeFocusMode::Auto) {
+        trackParams.mode            = ru::display::PausedMotionTrackMode::TrackFocusPoint;
+        trackParams.manualMode      = false;
+        trackParams.focusDistMeters = ResolveLiveFocusDistanceMeters(camTel);
+    } else {
+        trackParams.mode            = ru::display::PausedMotionTrackMode::TrackFocusPoint;
+        trackParams.manualMode      = true;
+        trackParams.focusDistMeters = g_effectsState.manualFocusDist;
+    }
+    ru::display::SetPausedMotionTrackParams(trackParams);
+
     // 9. Sync native Frostbite 3 Photo Mode UI ViewModel
     PhotoModeUiViewModel vm{};
     BuildPhotoModeUiViewModel(camTel, effectiveCaptureBusy, vm);
@@ -2885,7 +2900,6 @@ void InstallPhotoMode() noexcept {
             if (origXInput != nullptr) {
                 g_origXInputGetState.store(reinterpret_cast<FnXInputGetState>(origXInput), std::memory_order_release);
             }
-            g_xinputIatPatched.store(true, std::memory_order_release);
         } else {
             g_origXInputGetState.store(nullptr, std::memory_order_release);
             ru::log::Warn("PhotoMode: Failed to patch XInputGetState IAT slot (0x1413AB150); controller shortcut unavailable.");

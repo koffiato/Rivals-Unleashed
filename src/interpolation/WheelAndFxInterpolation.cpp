@@ -20,7 +20,9 @@
 #include "core/SideTable.h"
 #include "frostbite/Types.h"
 #include "interpolation/VehicleInterpolation.h"
-#include "safetyhook.hpp"
+#pragma warning(push, 0)
+#include <safetyhook.hpp>
+#pragma warning(pop)
 
 namespace ru::interp {
 
@@ -120,13 +122,7 @@ static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
 ru::hooks::StripedCallCounter g_activeRibbonCalls{};
-ru::hooks::StripedCallCounter g_activeLightCalls{};
 ru::hooks::StripedCallCounter g_activeVehicleFxCalls{};
-std::atomic<bool>     g_turboAccessoryPatched{false};
-std::atomic<bool>     g_wheelContactNopPatched{false};
-std::atomic<bool>     g_raceLightVtablePatched{false};
-std::atomic<bool>     g_fxVtablePatched{false};
-std::atomic<bool>     g_vehicleFxPatchesApplied{false};
 
 // RaceVehicle::updateWheelVisuals (.pdata 0x14058BD99..0x14058C01B):
 // Both front wheels (r14d == 0 FL, 1 FR) share a single smoothing float [rdi+0x29C] with
@@ -239,7 +235,6 @@ bool TryInstallVerifiedMidHook(
 void __fastcall hkRaceLightOnFrameInterpolationUpdate(
     ClientRaceLightComponentLayout* self,
     const fb::EntityUpdateInfo& /*updateInfo*/) {
-    ru::hooks::ScopedStripedActiveCall activeGuard(g_activeLightCalls);
     if (self == nullptr || self->m_vehicleComponent == nullptr) {
         return;
     }
@@ -350,8 +345,6 @@ void ApplyWheelNfsPatches() {
                 },
                 g_wheelContactPosMidHook,
                 "WheelNFS::getFrameInterpolationState(contactPos)")) {
-            g_wheelContactNopPatched.store(true, std::memory_order_release);
-        } else {
             ru::mem::PatchBytes(0x1405794ECULL, kExpectedContactCall, sizeof(kExpectedContactCall));
         }
     }
@@ -407,7 +400,6 @@ void ApplyRaceLightPatches() {
         0x14082160DULL,
         0x140821DF7ULL,
         [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedStripedActiveCall activeGuard(g_activeLightCalls);
             if (ctx.rbx == 0 || ctx.rbp == 0) {
                 return;
             }
@@ -441,8 +433,6 @@ void ApplyRaceLightPatches() {
         (void)ru::mem::PatchVtableSlot(0x141541268ULL, reinterpret_cast<void*>(kFnReturnFalse));
         return;
     }
-
-    g_raceLightVtablePatched.store(true, std::memory_order_release);
 }
 
 // Targeted ClientFxComponent::onFrameInterpolationUpdate replacement:
@@ -647,8 +637,6 @@ void ApplyFxComponentPatches() {
         (void)ru::mem::PatchVtableSlot(0x14154E958ULL, reinterpret_cast<void*>(kFnReturnFalse));
         return;
     }
-
-    g_fxVtablePatched.store(true, std::memory_order_release);
 }
 
 struct RibbonDistInputs {
@@ -956,7 +944,6 @@ void ApplyEmitterRibbonPatches() {
         return;
     }
 
-    g_turboAccessoryPatched.store(turboFlagOk, std::memory_order_release);
     tx.Commit();
     ru::log::Info(
         "WheelAndFxInterpolation: applied ribbonSpawnRate (%s), lifetime30Hz (%s), normTimeClamp (%s/%s/%s), and TurboAccessoryActive (%s) fixes.",
@@ -1485,7 +1472,6 @@ std::atomic<FnContactTrailDtor>          g_origContactTrailDtor{nullptr};
 std::atomic<FnContactTrailOnDeinit>      g_origContactTrailOnDeinit{nullptr};
 std::atomic<FnContactTrailUpdaterUpdate> g_origContactTrailUpdaterUpdate{nullptr};
 ru::hooks::StripedCallCounter            g_activeContactTrailCalls{};
-std::atomic<bool>                        g_contactTrailHooksInstalled{false};
 
 bool TryGetContactTrailSlot(void* mgr, int32_t handle, ContactTrailNativeSlot*& outSlot, size_t& outIdx) noexcept {
     outSlot = nullptr;
@@ -1889,7 +1875,6 @@ void ApplyContactTrailSkidMarkInterpolation() {
     g_origContactTrailDtor.store(reinterpret_cast<FnContactTrailDtor>(origDtor), std::memory_order_release);
     g_origContactTrailOnDeinit.store(reinterpret_cast<FnContactTrailOnDeinit>(origDeinit), std::memory_order_release);
     g_origContactTrailUpdaterUpdate.store(reinterpret_cast<FnContactTrailUpdaterUpdate>(origUpdate), std::memory_order_release);
-    g_contactTrailHooksInstalled.store(true, std::memory_order_release);
     ru::log::Info("WheelAndFxInterpolation: ContactTrailManagerEntity tire skidmark head interpolation installed.");
 }
 
@@ -1903,7 +1888,6 @@ void InstallWheelAndFxInterpolation() {
     ApplyRaceLightPatches();
     ApplyFxComponentPatches();
     ApplyContactTrailSkidMarkInterpolation();
-    g_vehicleFxPatchesApplied.store(true, std::memory_order_release);
 
     ru::log::Info("WheelAndFxInterpolation: applied null-guarded WheelNFS, ClientRaceLightComponent, and ClientFxComponent hooks.");
 }

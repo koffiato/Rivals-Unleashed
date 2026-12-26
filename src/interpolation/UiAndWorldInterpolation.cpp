@@ -31,20 +31,6 @@ namespace ru::interp {
 
 namespace {
 
-inline fb::Vec3 LerpVec3(const fb::Vec3& a, const fb::Vec3& b, float t) {
-    return fb::Vec3(
-        a.x + (b.x - a.x) * t,
-        a.y + (b.y - a.y) * t,
-        a.z + (b.z - a.z) * t);
-}
-
-inline float DistanceSqVec3(const fb::Vec3& a, const fb::Vec3& b) {
-    const float dx = a.x - b.x;
-    const float dy = a.y - b.y;
-    const float dz = a.z - b.z;
-    return dx * dx + dy * dy + dz * dz;
-}
-
 // ============================================================================
 // 1. ClientUIScreenEffectEntity (Fixes 16-byte EntityBus Arena Buffer Overflow)
 // ============================================================================
@@ -189,7 +175,6 @@ ru::NoDestruct<SafetyHookInline> g_screenEffectCtorHook{};
 ru::NoDestruct<SafetyHookInline> g_screenEffectOnInitHook{};
 std::atomic<ScreenEffectOnDeinitFn> o_screenEffectOnDeinit{nullptr};
 std::atomic<ScreenEffectDtorFn>     o_screenEffectDtor{nullptr};
-std::atomic<bool>                   g_screenEffectVtablePatched{false};
 
 ScreenEffectEntityNative* __fastcall Hooked_ScreenEffect_Ctor(
     ScreenEffectEntityNative* self,
@@ -311,10 +296,10 @@ void ScreenEffectEntityNative::update(const fb::UpdateInfo& info) {
     (void)TryEvaluateInterpolatedCameraTransform(activeCamera, t, cameraTransform);
 
     if (st->simInitialized) {
-        const fb::Vec3 lerpVel = LerpVec3(st->prevVehicleVel, st->currentVehicleVel, t);
+        const fb::Vec3 lerpVel = fb::LerpVec3(st->prevVehicleVel, st->currentVehicleVel, t);
         m_velocity = fb::invRotate(lerpVel, cameraTransform);
 
-        const fb::Vec3 lerpAccel = LerpVec3(st->prevVehicleAccel, st->currentVehicleAccel, t);
+        const fb::Vec3 lerpAccel = fb::LerpVec3(st->prevVehicleAccel, st->currentVehicleAccel, t);
         m_acceleration = fb::invRotate(lerpAccel, cameraTransform);
     }
 
@@ -436,7 +421,6 @@ ru::NoDestruct<SafetyHookInline> g_transformMulOnCreateHook{};
 ru::NoDestruct<SafetyHookInline> g_transformMulOnInitHook{};
 std::atomic<TransformMulOnDeinitFn> o_transformMulOnDeinit{nullptr};
 std::atomic<TransformMulDtorFn>     o_transformMulDtor{nullptr};
-std::atomic<bool>                   g_transformMulVtablePatched{false};
 ru::NoDestruct<SafetyHookInline> g_transformMulWriteOutHook{};
 
 bool __fastcall IsTransformMulInstanceActive(const TransformMultiplierNative* self) {
@@ -592,7 +576,7 @@ void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
     if (info.updatePass == fb::UpdatePass_PostSim) {
         const fb::Quat curRot(st->outCache);
         constexpr float kTeleportThresholdSq = 400.0f;
-        if (!st->hasValidHistory || DistanceSqVec3(st->outCache.trans, st->currentPosition) > kTeleportThresholdSq) {
+        if (!st->hasValidHistory || fb::DistanceSqVec3(st->outCache.trans, st->currentPosition) > kTeleportThresholdSq) {
             st->prevPosition = st->outCache.trans;
             st->currentPosition = st->outCache.trans;
             st->prevOrientation = curRot;
@@ -610,7 +594,7 @@ void TransformMultiplierNative::update(const fb::UpdateInfo& info) {
         st->hasValidHistory &&
         !ru::state::IsSimulationPaused()) {
         const float t = fb::clamp(info.interpolationFactor, 0.0f, 1.0f);
-        const fb::Vec3 interpPos = LerpVec3(st->prevPosition, st->currentPosition, t);
+        const fb::Vec3 interpPos = fb::LerpVec3(st->prevPosition, st->currentPosition, t);
         const fb::Quat interpRot = fb::slerp(st->prevOrientation, st->currentOrientation, t);
         fb::LinearTransform interpT(interpRot, interpPos);
         if (st->outCache.trans.simdValue.m128_u32[3] == kWorldSpaceTransformTag) {
@@ -683,7 +667,6 @@ EmpTargetPostFrameUpdater* g_empTargetUpdater = nullptr;
 ru::NoDestruct<SafetyHookInline> g_targetSlotUpdateHook{};
 std::atomic<EmpTargetOnDeinitFn> o_empTargetOnDeinit{nullptr};
 std::atomic<EmpTargetDtorFn>     o_empTargetDtor{nullptr};
-std::atomic<bool>                g_empTargetVtablePatched{false};
 
 uintptr_t ResolveWeakEntityPtrSeh(uintptr_t weakTokSlotAddr) noexcept {
     uintptr_t weakTok = 0ULL;
@@ -1934,7 +1917,6 @@ void InstallUiAndWorldInterpolation() {
             seTx.Commit();
             o_screenEffectOnDeinit.store(reinterpret_cast<ScreenEffectOnDeinitFn>(origSeDeinit), std::memory_order_release);
             o_screenEffectDtor.store(reinterpret_cast<ScreenEffectDtorFn>(origSeDtor), std::memory_order_release);
-            g_screenEffectVtablePatched.store(true, std::memory_order_release);
         } else {
             seTx.Rollback();
             if (g_activeUiWorldCalls.IsZero()) {
@@ -1996,7 +1978,6 @@ void InstallUiAndWorldInterpolation() {
             tmTx.Commit();
             o_transformMulOnDeinit.store(reinterpret_cast<TransformMulOnDeinitFn>(origTmDeinit), std::memory_order_release);
             o_transformMulDtor.store(reinterpret_cast<TransformMulDtorFn>(origTmDtor), std::memory_order_release);
-            g_transformMulVtablePatched.store(true, std::memory_order_release);
         } else {
             tmTx.Rollback();
             if (g_activeUiWorldCalls.IsZero()) {
@@ -2066,7 +2047,6 @@ void InstallUiAndWorldInterpolation() {
                 empTx.Commit();
                 o_empTargetOnDeinit.store(reinterpret_cast<EmpTargetOnDeinitFn>(origEmpDeinit), std::memory_order_release);
                 o_empTargetDtor.store(reinterpret_cast<EmpTargetDtorFn>(origEmpDtor), std::memory_order_release);
-                g_empTargetVtablePatched.store(true, std::memory_order_release);
             } else {
                 empTx.Rollback();
                 if (g_activeUiWorldCalls.IsZero()) {

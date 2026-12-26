@@ -11,8 +11,9 @@ namespace ru::photomode {
 struct CaptureExifMetadata {
     bool  fromPhotoMode       = false;
     float focalLengthMm       = 35.0f; // Photo Mode: active 35mm prime; Quick Snapshot: live FoV eq or 0 = omit focal tags
-    float fStop               = 5.6f;  // Photo Mode: active aperture 1.4..22.0; Quick Snapshot: 0.0f = omit FNumber
-    int   exposureEvThirds    = 0;     // exact integer thirds of a stop (-9..+9) -> SRATIONAL k/3
+    float    fStop               = 5.6f;  // Photo Mode: active aperture 1.4..22.0; Quick Snapshot: 0.0f = omit FNumber
+    uint32_t shutterDenominator  = 0u;    // Photo Mode: denominator for 1/N sec (0 = omit ExposureTime)
+    int      exposureEvThirds    = 0;     // exact integer thirds of a stop (-9..+9) -> SRATIONAL k/3
     float focusDistanceMeters = 0.0f;  // active AF or MF distance in meters (<= 0 = omit SubjectDistance)
 };
 static_assert(std::is_trivially_copyable_v<CaptureExifMetadata>,

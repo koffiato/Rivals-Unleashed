@@ -712,7 +712,6 @@ constexpr uintptr_t kAddrConsumeNosForceSite      = 0x14081DA63ULL;
 
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid>    g_suspSlowMoHook{};
-std::atomic<bool>                g_suspDamperClampPatched{false};
 ru::NoDestruct<SafetyHookInline> g_forceFieldComputeHook{};
 ru::NoDestruct<SafetyHookMid>    g_forceFieldVehPosHook{};
 ru::NoDestruct<SafetyHookMid>    g_projAttachSyncHook{};
@@ -1437,7 +1436,6 @@ void InstallSlowMoPhysicsFixes() {
             kPatchSuspDamperClamp,
             sizeof(kSigSuspDamperBlowoff),
             "RaceCarChassis::solveSuspensionCore(damperClamp)")) {
-        g_suspDamperClampPatched.store(true, std::memory_order_release);
         suspDamperClampOk = true;
     }
 

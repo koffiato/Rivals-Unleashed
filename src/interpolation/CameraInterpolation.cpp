@@ -8,6 +8,7 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "core/SideTable.h"
+#include "frostbite/Singletons.h"
 #include "frostbite/Types.h"
 
 #include <windows.h>
@@ -102,7 +103,6 @@ ru::NoDestruct<SafetyHookInline> g_clientCameraViewPostFrameHook{};
 ru::NoDestruct<SafetyHookInline> g_updateRenderViewsHook{};
 ru::NoDestruct<SafetyHookMid>    g_buildFrustumAspectHook{};
 std::atomic<bool>                g_cameraHooksInstalled{false};
-std::atomic<bool>                g_cameraVtablePatched{false};
 
 // Photo Mode camera override & RenderView near-plane state (zero TLS / SRWLOCK + atomics only)
 std::atomic<PhotoModeCameraCallback> g_photoModeCallback{nullptr};
@@ -355,20 +355,6 @@ constexpr uintptr_t kVtableCinebotCameraEntity      = 0x1413E92E0ULL;
 constexpr uintptr_t kVtableCinebotCameraProxyEntity = 0x1413E93F0ULL;
 constexpr uintptr_t kCinebotActiveModeStride        = 0x38ULL;
 
-inline fb::Vec3 LerpVec3(const fb::Vec3& a, const fb::Vec3& b, float t) noexcept {
-    return fb::Vec3(
-        a.x + (b.x - a.x) * t,
-        a.y + (b.y - a.y) * t,
-        a.z + (b.z - a.z) * t);
-}
-
-inline float DistanceSqVec3(const fb::Vec3& a, const fb::Vec3& b) noexcept {
-    const float dx = a.x - b.x;
-    const float dy = a.y - b.y;
-    const float dz = a.z - b.z;
-    return dx * dx + dy * dy + dz * dz;
-}
-
 inline void MarkCameraDiscontinuity(CinebotInterpState& st) noexcept {
     st.cameraCut = true;
     st.hasValidShot = false;
@@ -585,24 +571,6 @@ void __fastcall Hooked_CinebotStateLogicEntity_OnEvent(void* self, const void* e
     }
 }
 
-inline bool IsVisualFrameInterpolationEnabled() {
-    constexpr uintptr_t kSettingsManagerPtrAddr = 0x141CACD28ULL;
-    auto* cachedClientSettings = reinterpret_cast<uintptr_t*>(0x141A4A8D0ULL);
-    constexpr uintptr_t kClientSettingsTypeInfo = 0x141F717F0ULL;
-    using GetContainerFn = char*(__fastcall*)(uintptr_t, uintptr_t);
-    auto getContainer = reinterpret_cast<GetContainerFn>(0x14016FAC0ULL);
-
-    char* container = reinterpret_cast<char*>(*cachedClientSettings);
-    if (!container) {
-        const uintptr_t settingsMgr = *reinterpret_cast<const uintptr_t*>(kSettingsManagerPtrAddr);
-        if (settingsMgr >= 0x10000ULL && settingsMgr <= 0x00007FFFFFFEFFFFULL) {
-            container = getContainer(settingsMgr, kClientSettingsTypeInfo);
-            *cachedClientSettings = reinterpret_cast<uintptr_t>(container);
-        }
-    }
-    return container && *reinterpret_cast<const bool*>(container + 0xCA);
-}
-
 CinebotCameraNative* __fastcall Hooked_CinebotCamera_Ctor(
     CinebotCameraNative* self,
     fb::Camera::CreationInfo& info,
@@ -670,7 +638,7 @@ void __fastcall Hooked_CinebotCamera_PostSimUpdate(CinebotCameraNative* self, co
     if (!self) {
         return;
     }
-    const bool enableInterp = IsVisualFrameInterpolationEnabled();
+    const bool enableInterp = ru::frostbite::IsVisualFrameInterpolationEnabled();
     g_cameraStates->WithOrCreateMut(self, [enableInterp](CinebotInterpState& st) {
         st.useFrameInterpolation = enableInterp;
     });
@@ -1078,7 +1046,7 @@ void __fastcall Hooked_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, 
         if (st.hasValidShot) {
             const float rawFactor = std::isfinite(info.interpolationFactor) ? info.interpolationFactor : 1.0f;
             const float t = fb::clamp(rawFactor, 0.0f, 1.0f);
-            const fb::Vec3 interpPos = LerpVec3(st.prevPosition, st.currentPosition, t);
+            const fb::Vec3 interpPos = fb::LerpVec3(st.prevPosition, st.currentPosition, t);
             const fb::Quat interpRot = fb::slerp(st.prevOrientation, st.currentOrientation, t);
             const fb::LinearTransform interpTransform(interpRot, interpPos);
             const float interpFov = fb::lerp(st.prevFov, st.currentFov, t);
@@ -1093,9 +1061,9 @@ void __fastcall Hooked_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, 
                 pubIsExternalDriving = st.currentIsExternalDriving;
                 if (st.currentHasFocusPos && fb::IsFiniteVec3(st.currentFocusPos)) {
                     pubFocusWorld = (st.prevHasFocusPos && fb::IsFiniteVec3(st.prevFocusPos))
-                        ? LerpVec3(st.prevFocusPos, st.currentFocusPos, t)
+                        ? fb::LerpVec3(st.prevFocusPos, st.currentFocusPos, t)
                         : st.currentFocusPos;
-                    const float distSq = DistanceSqVec3(pubFocusWorld, interpPos);
+                    const float distSq = fb::DistanceSqVec3(pubFocusWorld, interpPos);
                     if (std::isfinite(distSq) && distSq > 1e-4f) {
                         pubFocusDist = std::sqrt(distSq);
                         hasPubFocus  = true;
@@ -1124,7 +1092,7 @@ void __fastcall Hooked_CinebotCamera_PostFrameUpdate(CinebotCameraNative* self, 
             pubIsExternalDriving = st.currentIsExternalDriving;
             if (st.currentHasFocusPos && fb::IsFiniteVec3(st.currentFocusPos)) {
                 pubFocusWorld = st.currentFocusPos;
-                const float distSq = DistanceSqVec3(pubFocusWorld, st.currentPosition);
+                const float distSq = fb::DistanceSqVec3(pubFocusWorld, st.currentPosition);
                 if (std::isfinite(distSq) && distSq > 1e-4f) {
                     pubFocusDist = std::sqrt(distSq);
                     hasPubFocus  = true;
@@ -1231,7 +1199,7 @@ void __fastcall Hooked_CinebotCamera_CommitShot(CinebotCameraNative* self, const
         !st.hasValidShot ||
         st.cameraCut ||
         isZeroTickCut ||
-        (DistanceSqVec3(newT.trans, st.currentPosition) > kTeleportThresholdSq);
+        (fb::DistanceSqVec3(newT.trans, st.currentPosition) > kTeleportThresholdSq);
     const bool isOrientationSnap =
         st.hasValidShot &&
         !isHardCut &&
@@ -1245,7 +1213,7 @@ void __fastcall Hooked_CinebotCamera_CommitShot(CinebotCameraNative* self, const
     // writes vehicle-anchored shot.safeTarget (+0x90, invariant to Look Back yaw), and sets
     // shot.safeTargetValid (+0xA0) = 1. Reading shot.target avoids the (0, 0, 1) reset sentinel
     // while allowing (0, 0, 0) for Hideout Garage's showcase car.
-    const float shotTargetDistSq = DistanceSqVec3(shot.target, shot.position);
+    const float shotTargetDistSq = fb::DistanceSqVec3(shot.target, shot.position);
     const bool  shotHasFocusPos =
         fb::IsFiniteVec3(shot.target) && std::isfinite(shotTargetDistSq) && shotTargetDistSq > 0.25f;
     const fb::Vec3 shotFocusPos = shotHasFocusPos ? shot.target : fb::Vec3{};
@@ -1264,7 +1232,7 @@ void __fastcall Hooked_CinebotCamera_CommitShot(CinebotCameraNative* self, const
         isOrientationSnap &&
         shotHasSafeTarget &&
         st.hasSafeTarget &&
-        (DistanceSqVec3(shot.safeTarget, st.currentSafeTarget) <= kTeleportThresholdSq);
+        (fb::DistanceSqVec3(shot.safeTarget, st.currentSafeTarget) <= kTeleportThresholdSq);
 
     fb::LinearTransform immediateTransform = newT;
     if (preserveTargetVelocity) {
@@ -1932,7 +1900,6 @@ void InstallCameraInterpolation() {
     o_dtor.store(reinterpret_cast<DtorFn>(origDtor), std::memory_order_release);
     o_onActivate.store(reinterpret_cast<CameraActivateFn>(origOnActivate), std::memory_order_release);
     o_onDeactivate.store(reinterpret_cast<CameraDeactivateFn>(origOnDeact), std::memory_order_release);
-    g_cameraVtablePatched.store(true, std::memory_order_release);
 
     InstallCameraShakeFixes();
 
@@ -2009,7 +1976,7 @@ bool TryEvaluateInterpolatedCameraTransform(
     }
     const float rawFactor = std::isfinite(interpolationFactor) ? interpolationFactor : 1.0f;
     const float t = fb::clamp(rawFactor, 0.0f, 1.0f);
-    const fb::Vec3 interpPos = LerpVec3(st.prevPosition, st.currentPosition, t);
+    const fb::Vec3 interpPos = fb::LerpVec3(st.prevPosition, st.currentPosition, t);
     const fb::Quat interpRot = fb::slerp(st.prevOrientation, st.currentOrientation, t);
     const fb::LinearTransform interpTransform(interpRot, interpPos);
     if (!fb::IsFiniteLinearTransform(interpTransform)) {

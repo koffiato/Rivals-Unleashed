@@ -5,6 +5,7 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 #include "frostbite/Types.h"
 #include "gameplay/SinglePlayerPauseFix.h"
@@ -1442,29 +1443,6 @@ struct CarWetVeDiagStats {
     float    rainIntensity          = 0.0f;
 };
 
-bool AsciiEqualsIgnoreCase(const char* a, const char* b) noexcept {
-    if (a == nullptr || b == nullptr) {
-        return false;
-    }
-    for (size_t i = 0; i < 64; ++i) {
-        char ca = a[i];
-        char cb = b[i];
-        if (ca >= 'A' && ca <= 'Z') {
-            ca = static_cast<char>(ca + ('a' - 'A'));
-        }
-        if (cb >= 'A' && cb <= 'Z') {
-            cb = static_cast<char>(cb + ('a' - 'A'));
-        }
-        if (ca != cb) {
-            return false;
-        }
-        if (ca == '\0') {
-            return true;
-        }
-    }
-    return false;
-}
-
 bool UpsertVeShaderParamUnchecked(uint8_t* veState, const char* paramName, float value) noexcept {
     uint32_t count = *reinterpret_cast<const uint32_t*>(veState + kOffVeShaderParamCount);
     if (count > kMaxVeShaderParams) {
@@ -1476,7 +1454,7 @@ bool UpsertVeShaderParamUnchecked(uint8_t* veState, const char* paramName, float
         uint8_t* entry = base + static_cast<size_t>(i) * kVeShaderParamStride;
         const char* existingName = *reinterpret_cast<const char* const*>(entry + kOffVeShaderParamName);
         if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(existingName)) &&
-            AsciiEqualsIgnoreCase(existingName, paramName)) {
+            ru::mem::AsciiEqualsIgnoreCase(existingName, paramName)) {
             std::memcpy(entry, vec, sizeof(vec));
             return true;
         }
@@ -1505,7 +1483,7 @@ float ReadVanillaVeCarWetnessUnchecked(const uint8_t* veState) noexcept {
         if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(name))) {
             continue;
         }
-        if (AsciiEqualsIgnoreCase(name, "WetCarAmount")) {
+        if (ru::mem::AsciiEqualsIgnoreCase(name, "WetCarAmount")) {
             float v = 0.0f;
             std::memcpy(&v, entry, sizeof(float));
             if (std::isfinite(v) && v > bestWet) {
@@ -4333,6 +4311,7 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
         }
     }
 
+    const bool worldDirty = todChanged || weatherChanged || driverToggleChanged || lightsChanged || aeroChanged;
     AcquireSRWLockExclusive(&g_worldLock);
     g_lastAppliedState            = state;
     g_lastAppliedState.todHours   = clampedTod;
@@ -4341,6 +4320,9 @@ void ApplyPhotoModeWorld(const PhotoModeWorldState& state) noexcept {
     g_lastAppliedState.carWetness = cWet;
     g_hasLastAppliedState         = true;
     ReleaseSRWLockExclusive(&g_worldLock);
+    if (worldDirty) {
+        ru::state::NotifyPausedSceneDirty();
+    }
 }
 
 } // namespace ru::photomode

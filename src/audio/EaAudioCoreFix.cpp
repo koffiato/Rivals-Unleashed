@@ -167,8 +167,6 @@ ru::NoDestruct<SafetyHookMid> g_spsCtorHook{};
 ru::NoDestruct<SafetyHookMid> g_fftGrowHook{};
 
 std::atomic<uint32_t> g_activeAudioCoreCalls{0u};
-std::atomic<bool>     g_esp0MovzxApplied{false};
-std::atomic<bool>     g_scopeUpdateNopApplied{false};
 
 // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
 constexpr uintptr_t kSafetyHookMidRspShift = sizeof(uintptr_t);
@@ -355,7 +353,6 @@ void InstallEaAudioCoreFix() {
     // 1. Esp0Decoder::decodeBlock unsigned packet length fix (movsx -> movzx)
     if (hooks::VerifyFunctionPdataContaining(kAddrEsp0MovsxSite, kAddrEsp0MovsxBegin, kAddrEsp0MovsxEnd, "Esp0Decoder::decodeBlock(movzx)", true) &&
         mem::PatchBytesVerified(kAddrEsp0MovsxSite, kExpectedEsp0Movsx, kPatchedEsp0Movzx, sizeof(kExpectedEsp0Movsx), "Esp0Decoder::decodeBlock(movzx)")) {
-        g_esp0MovzxApplied.store(true, std::memory_order_release);
         log::Info("EaAudioCoreFix: patched Esp0Decoder::decodeBlock Speex packet length movsx -> movzx.");
     }
 
@@ -405,7 +402,6 @@ void InstallEaAudioCoreFix() {
         if (tx.AddMidVerified(g_scopeUpdateCsHook, kAddrScopeUpdateCsSite, kSigScopeUpdateCsSite, sizeof(kSigScopeUpdateCsSite), &OnScopeUpdateInsideCsMid, "SoundScopeManager::update(ScopeCS)")) {
             if (mem::PatchBytesVerified(kAddrScopeUpdateNopSite, kExpectedScopeUpdateUnlocked, kPatchedScopeUpdateNop13, sizeof(kExpectedScopeUpdateUnlocked), "SoundScopeManager::update(UnlockedAdd)")) {
                 tx.Commit();
-                g_scopeUpdateNopApplied.store(true, std::memory_order_release);
                 log::Info("EaAudioCoreFix: moved SoundScopeManager::update m_elapsedSec increment inside ScopeCS.");
             }
         }

@@ -8,6 +8,9 @@ namespace ru::photomode {
 inline constexpr int kFStopCount        = 9; // 0..8 = f/1.4, f/2.0, f/2.8, f/4.0, f/5.6, f/8.0, f/11, f/16, f/22 (NO Off state)
 inline constexpr int kDefaultFStopIndex = 4; // f/5.6
 
+inline constexpr int kShutterSpeedCount        = 8; // 0=Off, 1=1/1000s, 2=1/500s, 3=1/250s, 4=1/125s, 5=1/60s, 6=1/30s, 7=1/15s
+inline constexpr int kDefaultShutterSpeedIndex = 4; // 1/125s (matches live gameplay blur)
+
 inline constexpr float kFocusDistanceDisableDofMeters = 500.0f; // Manual focus at 500m disables DoF entirely
 
 inline constexpr int kExposureEvStepCount    = 19; // -3.0 EV .. +3.0 EV in exact 1/3 EV stops (k = -9..+9)
@@ -35,6 +38,7 @@ struct PhotoModeEffectsState {
 
     // Tab 2: CAMERA EFFECTS (native Frostbite 3 pipelines)
     int                fStopIndex          = kDefaultFStopIndex;      // 0..8 = f/1.4..f/22 (always-on Bokeh DoF)
+    int                shutterSpeedIndex   = kDefaultShutterSpeedIndex; // 0..7 = Off, 1/1000s..1/15s
     PhotoModeFocusMode focusMode           = PhotoModeFocusMode::Auto; // 0 = Auto (GPU AF), 1 = Car, 2 = Manual
     float              manualFocusDist     = 6.0f;                    // 0.5f..500.0f meters
     float vignette            = 0.0f;               // 0.0f..1.0f (ForceVignette* with BlurEnable=0 to kill edge-blur)
@@ -66,6 +70,18 @@ float GetFStopValue(int fStopIndex) noexcept;
 
 // Clamps fStopIndex to [0, kFStopCount - 1] and returns human-readable aperture label ("f/1.4" .. "f/22").
 const char* GetFStopLabel(int fStopIndex) noexcept;
+
+// Clamps shutterSpeedIndex to [0, kShutterSpeedCount - 1] and returns blur velocity scale.
+float GetShutterSpeedBlurScale(int shutterSpeedIndex) noexcept;
+
+// Clamps shutterSpeedIndex to [0, kShutterSpeedCount - 1] and returns max-blur clamp scale.
+float GetShutterSpeedMaxBlurScale(int shutterSpeedIndex) noexcept;
+
+// Clamps shutterSpeedIndex to [0, kShutterSpeedCount - 1] and returns EXIF shutter denominator (0 for Off).
+uint32_t GetShutterSpeedDenominator(int shutterSpeedIndex) noexcept;
+
+// Clamps shutterSpeedIndex to [0, kShutterSpeedCount - 1] and returns label ("Off", "1/1000s" .. "1/15s").
+const char* GetShutterSpeedLabel(int shutterSpeedIndex) noexcept;
 
 // Returns human-readable Focus Mode label ("Auto", "Car", "Manual").
 const char* GetFocusModeLabel(PhotoModeFocusMode mode) noexcept;

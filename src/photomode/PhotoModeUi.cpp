@@ -1991,19 +1991,6 @@ bool IsPhotoModeScreenEntitySeh(const void* screenRenderEnt) noexcept {
     return false;
 }
 
-bool SafeReadU16(uintptr_t addr, uint16_t& out) noexcept {
-    out = 0;
-    if (!IsPlausibleUserPtr(addr)) {
-        return false;
-    }
-    __try {
-        out = *reinterpret_cast<const uint16_t*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 void ClearStalePersistentPhotoEntity(void* staleEnt) noexcept {
     LockScreenState();
     void* expectedPers = staleEnt;
@@ -2276,7 +2263,7 @@ void __fastcall Hooked_ScreenRenderOnEvent(void* self, const void* evt) {
     uintptr_t hudScreen = 0;
     uint16_t compId = 0;
     if (!SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x40, hudScreen) || !IsPlausibleUserPtr(hudScreen) ||
-        !SafeReadU16(hudScreen + 0xB660, compId)) {
+        !ru::seh::SafeReadU16(hudScreen + 0xB660, compId)) {
         return;
     }
     g_drivingCompartmentId.store(compId, std::memory_order_release);

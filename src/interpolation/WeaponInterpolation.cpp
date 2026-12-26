@@ -56,7 +56,6 @@ static_assert(std::is_trivially_destructible_v<decltype(g_weaponStates)>);
 ru::NoDestruct<SafetyHookMid> g_weaponCreateMidHook{};
 ru::NoDestruct<SafetyHookMid> g_weaponPostPhysicsMidHook{};
 std::atomic<uint32_t>         g_activeWeaponCalls{0};
-std::atomic<bool>             g_weaponHooksInstalled{false};
 
 class EntityDeinitInfo;
 using WeaponOnDeinitFn = void(__fastcall*)(ClientVehicleWeaponEntityNative*, const EntityDeinitInfo&);
@@ -81,26 +80,12 @@ constexpr uintptr_t kExpectedWeaponSub58    = 0x1408F779CULL;
 constexpr uintptr_t kExpectedWeaponSubB0    = 0x1408F77A8ULL;
 constexpr uintptr_t kExpectedWeaponSubC8    = 0x1408F77B4ULL;
 
-inline fb::Vec3 LerpVec3(const fb::Vec3& a, const fb::Vec3& b, float t) {
-    return fb::Vec3(
-        a.x + (b.x - a.x) * t,
-        a.y + (b.y - a.y) * t,
-        a.z + (b.z - a.z) * t);
-}
-
-inline float DistanceSqVec3(const fb::Vec3& a, const fb::Vec3& b) {
-    const float dx = a.x - b.x;
-    const float dy = a.y - b.y;
-    const float dz = a.z - b.z;
-    return dx * dx + dy * dy + dz * dz;
-}
-
 void ApplyWeaponStateInterpolation(WeaponInterpState& st, float interpolationFactor) {
     if (!st.hasValidHistory) {
         return;
     }
     const float t = fb::clamp(interpolationFactor, 0.0f, 1.0f);
-    const fb::Vec3 interpPos = LerpVec3(st.prevPosition, st.currentPosition, t);
+    const fb::Vec3 interpPos = fb::LerpVec3(st.prevPosition, st.currentPosition, t);
     const fb::Quat interpRot = fb::slerp(st.prevOrientation, st.currentOrientation, t);
     fb::LinearTransform interpT(interpRot, interpPos);
     interpT.trans.simdValue.m128_u32[3] = st.transTagW;
@@ -282,7 +267,7 @@ void InstallWeaponInterpolation() {
                 st->transTagW = currTrans.trans.simdValue.m128_u32[3];
 
                 constexpr float kTeleportThresholdSq = 400.0f;
-                if (!st->hasValidHistory || DistanceSqVec3(currTrans.trans, st->currentPosition) > kTeleportThresholdSq) {
+                if (!st->hasValidHistory || fb::DistanceSqVec3(currTrans.trans, st->currentPosition) > kTeleportThresholdSq) {
                     st->prevPosition = currTrans.trans;
                     st->currentPosition = currTrans.trans;
                     st->prevOrientation = currRot;
@@ -364,7 +349,6 @@ void InstallWeaponInterpolation() {
     tx.Commit();
     o_weaponOnDeinit.store(reinterpret_cast<WeaponOnDeinitFn>(origOnDeinit), std::memory_order_release);
     o_weaponDtor.store(reinterpret_cast<WeaponDtorFn>(origDtor), std::memory_order_release);
-    g_weaponHooksInstalled.store(true, std::memory_order_release);
 
     ru::log::Info("WeaponInterpolation: installed (arena-safe ClientVehicleWeaponEntity SideTable + MI dtor hooks active).");
 }

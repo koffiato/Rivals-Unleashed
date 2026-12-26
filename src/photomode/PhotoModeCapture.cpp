@@ -7,8 +7,10 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 #include "display/SmaaT2xFix.h"
+#include "display/TemporalAa.h"
 #include "core/Version.h"
 
 #include <windows.h>
@@ -73,11 +75,12 @@ constexpr uintptr_t kOffDx11RtRtv0                 = 0x0028ULL;  // ID3D11Render
 constexpr uintptr_t kOffDx11TextureD3dTex          = 0x0098ULL;  // ID3D11Texture2D* m_texture
 constexpr uintptr_t kOffDx11TextureSrv             = 0x00B0ULL;  // ID3D11ShaderResourceView* m_srv
 
-constexpr uint32_t kMaxD3d11TextureDim    = 16384U;
-constexpr uint32_t kMinCaptureDim         = 64U;
-constexpr uint32_t kMaxScaleBumpWaitFrames = 10U;
-constexpr uint32_t kMaxT2xConvergeFrames   = 6U;
-constexpr size_t   kMaxQueuedEncodeJobs    = 2U;
+constexpr uint32_t kMaxD3d11TextureDim      = 16384U;
+constexpr uint32_t kMinCaptureDim           = 64U;
+constexpr uint32_t kMaxScaleBumpWaitFrames  = 10U;
+constexpr uint32_t kMaxT2xConvergeFrames    = 6U;
+constexpr uint32_t kMaxTemporalConvergeFrames = 24U;
+constexpr size_t   kMaxQueuedEncodeJobs     = 2U;
 
 // Inline verified Windows SDK GUIDs (eliminates any static windowscodecs.lib / uuid.lib link requirement):
 constexpr GUID kClsidWicImagingFactory1 = {
@@ -338,8 +341,8 @@ bool QueryOutputViewportDimensions(
     // 3. Fallback: derive from currently active resolution scale.
     const float activeTemp = ru::frostbite::GetTemporaryResolutionScaleOverride();
     const float currentScale = (activeTemp > 0.0f)
-        ? std::clamp(activeTemp, 0.50f, 2.00f)
-        : std::clamp(static_cast<float>(Config::Get().resolutionScale) / 100.0f, 0.50f, 1.50f);
+        ? std::clamp(activeTemp, 0.33f, 2.00f)
+        : std::clamp(GetEffectiveRenderScale(Config::Get()), 0.33f, 1.50f);
     if (currentScale > 0.01f) {
         outVpW = static_cast<uint32_t>(std::llround(static_cast<double>(info.wInt) / static_cast<double>(currentScale)));
         outVpH = static_cast<uint32_t>(std::llround(static_cast<double>(info.hInt) / static_cast<double>(currentScale)));
@@ -348,7 +351,8 @@ bool QueryOutputViewportDimensions(
     return false;
 }
 
-// 12-case post-AA surface acquisition (all 6 AA modes x scaled/unscaled):
+// 12-case post-AA surface acquisition (all 6 AA modes x scaled/unscaled, plus FinalPost display-res upscaler):
+// - Display-res FinalPost: read [rsi+0x329C0] (outputRenderTarget) -> rtv[0] -> GetResource (W_dsp x H_dsp).
 // - Scaled   ([rsi+0x327A5] != 0): read Dx11Texture* at [rsi + (ebx&1)*8 + 0xA0] -> m_srv (+0xB0) -> GetResource.
 // - Unscaled ([rsi+0x327A5] == 0): read active RT via OMGetRenderTargets(1, &rtv0, nullptr) -> GetResource
 //   (NEVER read [rsi+0xA8] at 100% scale, as that is the SMAA edge map).
@@ -359,7 +363,22 @@ bool AcquirePostAaSurface(
     outSrcTex = nullptr;
     outDesc = D3D11_TEXTURE2D_DESC{};
 
-    if (info.useResample != 0U) {
+    const bool displayResFinalPost = ru::display::HasViewProducedDisplayResInFinalPost(0U);
+    uint32_t expectedW = info.wInt;
+    uint32_t expectedH = info.hInt;
+
+    if (displayResFinalPost) {
+        ID3D11RenderTargetView* outRtv = nullptr;
+        if (ReadDx11RenderTargetRtv0Seh(info.outputRtAddr, outRtv)) {
+            QueryTexture2DFromViewSeh(outRtv, outSrcTex);
+        }
+        uint32_t vpW = info.wInt;
+        uint32_t vpH = info.hInt;
+        if (QueryOutputViewportDimensions(info, vpW, vpH)) {
+            expectedW = vpW;
+            expectedH = vpH;
+        }
+    } else if (info.useResample != 0U) {
         ID3D11ShaderResourceView* srv = nullptr;
         ID3D11Texture2D* rawTex = nullptr;
         if (ReadDx11TexturePointersSeh(info.fbTexAddr, srv, rawTex)) {
@@ -383,16 +402,16 @@ bool AcquirePostAaSurface(
     }
 
     if (!outSrcTex) {
-        log::Warn("PhotoModeCapture: failed to acquire post-AA surface (useResample=%u, aa=%d, W=%u, H=%u).",
-                  static_cast<unsigned>(info.useResample), info.aaMode, info.wInt, info.hInt);
+        log::Warn("PhotoModeCapture: failed to acquire post-AA surface (useResample=%u, dispFinal=%d, aa=%d, W=%u, H=%u).",
+                  static_cast<unsigned>(info.useResample), displayResFinalPost ? 1 : 0, info.aaMode, info.wInt, info.hInt);
         return false;
     }
 
     outSrcTex->GetDesc(&outDesc);
-    if (outDesc.Width != info.wInt || outDesc.Height != info.hInt || outDesc.SampleDesc.Count != 1U) {
-        log::Warn("PhotoModeCapture: surface mismatch (got %ux%u MSAA=%u, expected %ux%u MSAA=1, useResample=%u, aa=%d).",
+    if (outDesc.Width != expectedW || outDesc.Height != expectedH || outDesc.SampleDesc.Count != 1U) {
+        log::Warn("PhotoModeCapture: surface mismatch (got %ux%u MSAA=%u, expected %ux%u MSAA=1, useResample=%u, dispFinal=%d, aa=%d).",
                   outDesc.Width, outDesc.Height, outDesc.SampleDesc.Count,
-                  info.wInt, info.hInt, static_cast<unsigned>(info.useResample), info.aaMode);
+                  expectedW, expectedH, static_cast<unsigned>(info.useResample), displayResFinalPost ? 1 : 0, info.aaMode);
         outSrcTex->Release();
         outSrcTex = nullptr;
         return false;
@@ -529,7 +548,7 @@ float SelectSafeTemporaryScale(
         return 0.0f;
     }
 
-    const float clampedReq = std::clamp(requestedScale, 0.50f, 2.00f);
+    const float clampedReq = std::clamp(requestedScale, 0.33f, 2.00f);
     float candidates[2] = {clampedReq, 0.0f};
     size_t candCount = 1U;
     if (clampedReq > 1.501f) {
@@ -1255,6 +1274,11 @@ std::vector<uint8_t> BuildExifTiffPayload(
             }
         }
 
+        char shutterPart[24]{};
+        if (exif.shutterDenominator > 0u) {
+            std::snprintf(shutterPart, sizeof(shutterPart), "1/%us", exif.shutterDenominator);
+        }
+
         char evPart[24]{};
         if (clampedEvThirds == 0) {
             std::snprintf(evPart, sizeof(evPart), "0.0 EV");
@@ -1263,15 +1287,27 @@ std::vector<uint8_t> BuildExifTiffPayload(
             std::snprintf(evPart, sizeof(evPart), "%+.1f EV", evVal);
         }
 
-        if (focalPart[0] != '\0' && fStopPart[0] != '\0') {
+        if (focalPart[0] != '\0' && fStopPart[0] != '\0' && shutterPart[0] != '\0') {
+            std::snprintf(descBuf, sizeof(descBuf), "Need for Speed Rivals - %s %s %s, %s",
+                          focalPart, fStopPart, shutterPart, evPart);
+        } else if (focalPart[0] != '\0' && fStopPart[0] != '\0') {
             std::snprintf(descBuf, sizeof(descBuf), "Need for Speed Rivals - %s %s, %s",
                           focalPart, fStopPart, evPart);
+        } else if (focalPart[0] != '\0' && shutterPart[0] != '\0') {
+            std::snprintf(descBuf, sizeof(descBuf), "Need for Speed Rivals - %s %s, %s",
+                          focalPart, shutterPart, evPart);
+        } else if (fStopPart[0] != '\0' && shutterPart[0] != '\0') {
+            std::snprintf(descBuf, sizeof(descBuf), "Need for Speed Rivals - %s %s, %s",
+                          fStopPart, shutterPart, evPart);
         } else if (focalPart[0] != '\0') {
             std::snprintf(descBuf, sizeof(descBuf), "Need for Speed Rivals - %s, %s",
                           focalPart, evPart);
         } else if (fStopPart[0] != '\0') {
             std::snprintf(descBuf, sizeof(descBuf), "Need for Speed Rivals - %s, %s",
                           fStopPart, evPart);
+        } else if (shutterPart[0] != '\0') {
+            std::snprintf(descBuf, sizeof(descBuf), "Need for Speed Rivals - %s, %s",
+                          shutterPart, evPart);
         } else {
             std::snprintf(descBuf, sizeof(descBuf), "Need for Speed Rivals - Photo Mode, %s", evPart);
         }
@@ -1289,10 +1325,13 @@ std::vector<uint8_t> BuildExifTiffPayload(
     ifd0.push_back(MakeAsciiEntry(0x0132U, dateTime));                        // DateTime (20 bytes incl. NUL)
     ifd0.push_back(MakeLongEntry(0x8769U, 0U));                               // ExifIFDPointer (patched below)
 
-    // Exif SubIFD entries (strictly ascending: 0x829D..0xA434):
+    // Exif SubIFD entries (strictly ascending: 0x829A..0xA434):
     std::vector<TiffIfdEntry> exifIfd;
-    exifIfd.reserve(13U);
+    exifIfd.reserve(14U);
 
+    if (exif.shutterDenominator > 0u) {
+        exifIfd.push_back(MakeRationalEntry(0x829AU, 1U, exif.shutterDenominator)); // ExposureTime
+    }
     if (hasFStop) {
         const uint32_t fNum = static_cast<uint32_t>(std::clamp<long long>(
             std::llround(static_cast<double>(exif.fStop) * 10.0), 1LL, 10000LL));
@@ -1730,6 +1769,16 @@ void OnDrawViewPreResampleMid(SafetyHookContext& ctx) {
                 g_phaseFramesElapsed = 0U;
                 g_phase = CapturePhase::WaitingScaleBump;
                 g_phaseAtomic.store(static_cast<uint32_t>(g_phase), std::memory_order_release);
+                ru::state::SetPhotoModeCaptureBusy(true);
+            } else if (ru::display::IsMultiFrameTaaActive()) {
+                g_targetW = info.wInt;
+                g_targetH = info.hInt;
+                g_warmupStartFrameCount = info.frameCount;
+                g_t2xMinAdvanceFrames = (std::clamp)(ru::display::GetTemporalPeriod(), 4U, 16U);
+                g_phaseFramesElapsed = 0U;
+                g_phase = CapturePhase::WaitingT2xConverge;
+                g_phaseAtomic.store(static_cast<uint32_t>(g_phase), std::memory_order_release);
+                ru::state::SetPhotoModeCaptureBusy(true);
             } else if (info.aaMode == 5) {
                 // No resize + SMAA T2x: wait 2 frames so both RGSS halves share snapshot state
                 // (Frame K+1 renders phase A with frozen camera, hidden HUD, and 6-ring captureBoost DoF;
@@ -1741,6 +1790,7 @@ void OnDrawViewPreResampleMid(SafetyHookContext& ctx) {
                 g_phaseFramesElapsed = 0U;
                 g_phase = CapturePhase::WaitingT2xConverge;
                 g_phaseAtomic.store(static_cast<uint32_t>(g_phase), std::memory_order_release);
+                ru::state::SetPhotoModeCaptureBusy(true);
             } else {
                 // No resize + non-temporal AA: wait 1 full settled frame so Dx11Render sees
                 // frozen camera, hidden HUD, shutter SFX, and DiaphragmDof 6-ring captureBoost.
@@ -1749,6 +1799,7 @@ void OnDrawViewPreResampleMid(SafetyHookContext& ctx) {
                 g_phaseFramesElapsed = 0U;
                 g_phase = CapturePhase::WaitingSettle;
                 g_phaseAtomic.store(static_cast<uint32_t>(CapturePhase::WaitingSettle), std::memory_order_release);
+                ru::state::SetPhotoModeCaptureBusy(true);
             }
             break;
         }
@@ -1760,6 +1811,7 @@ void OnDrawViewPreResampleMid(SafetyHookContext& ctx) {
             g_scaleBumpApplied = false;
             g_phase = CapturePhase::Idle;
             g_phaseAtomic.store(static_cast<uint32_t>(CapturePhase::Idle), std::memory_order_release);
+            ru::state::SetPhotoModeCaptureBusy(false);
             break;
         }
 
@@ -1775,7 +1827,15 @@ void OnDrawViewPreResampleMid(SafetyHookContext& ctx) {
                     log::Warn("PhotoModeCapture: scale bump wait timed out at %ux%u (expected %ux%u); capturing anyway.",
                               info.wInt, info.hInt, g_targetW, g_targetH);
                 }
-                if (info.aaMode == 5) {
+                if (ru::display::IsMultiFrameTaaActive()) {
+                    g_targetW = info.wInt;
+                    g_targetH = info.hInt;
+                    g_warmupStartFrameCount = info.frameCount;
+                    g_t2xMinAdvanceFrames = (std::clamp)(ru::display::GetTemporalPeriod(), 4U, 16U);
+                    g_phaseFramesElapsed = 0U;
+                    g_phase = CapturePhase::WaitingT2xConverge;
+                    g_phaseAtomic.store(static_cast<uint32_t>(g_phase), std::memory_order_release);
+                } else if (info.aaMode == 5) {
                     // Frame K at bumped scale has isCameraCut=1 in SmaaT2xFix -> wait for Frame K+1 (full 0.50/0.50 RGSS merge).
                     g_targetW = info.wInt;
                     g_targetH = info.hInt;
@@ -1792,6 +1852,7 @@ void OnDrawViewPreResampleMid(SafetyHookContext& ctx) {
                     g_scaleBumpApplied = false;
                     g_phase = CapturePhase::Idle;
                     g_phaseAtomic.store(static_cast<uint32_t>(CapturePhase::Idle), std::memory_order_release);
+                    ru::state::SetPhotoModeCaptureBusy(false);
                 }
             }
             break;
@@ -1799,13 +1860,15 @@ void OnDrawViewPreResampleMid(SafetyHookContext& ctx) {
 
         case CapturePhase::WaitingT2xConverge: {
             ++g_phaseFramesElapsed;
-            if (info.aaMode != 5) {
+            const bool multiFrameTaa = ru::display::IsMultiFrameTaaActive();
+            if (!multiFrameTaa && info.aaMode != 5) {
                 captureReq = g_activeReq;
                 shouldCaptureNow = true;
                 shouldRestoreScale = g_scaleBumpApplied;
                 g_scaleBumpApplied = false;
                 g_phase = CapturePhase::Idle;
                 g_phaseAtomic.store(static_cast<uint32_t>(CapturePhase::Idle), std::memory_order_release);
+                ru::state::SetPhotoModeCaptureBusy(false);
                 break;
             }
 
@@ -1813,14 +1876,38 @@ void OnDrawViewPreResampleMid(SafetyHookContext& ctx) {
                 g_targetW = info.wInt;
                 g_targetH = info.hInt;
                 g_warmupStartFrameCount = info.frameCount;
-                g_t2xMinAdvanceFrames = 1U;
+                g_t2xMinAdvanceFrames = multiFrameTaa
+                    ? (std::clamp)(ru::display::GetTemporalPeriod(), 4U, 16U)
+                    : 1U;
             }
 
-            const ru::display::SmaaT2xViewStatus t2x = ru::display::GetSmaaT2xLastViewStatus(0U);
             const uint32_t framesAdvanced = static_cast<uint32_t>(info.frameCount - g_warmupStartFrameCount);
             const bool advancedFrame =
                 (framesAdvanced >= g_t2xMinAdvanceFrames) &&
                 (g_phaseFramesElapsed >= g_t2xMinAdvanceFrames);
+
+            if (multiFrameTaa) {
+                const bool taaConverged =
+                    advancedFrame &&
+                    ru::display::IsTemporalAaConverged(g_t2xMinAdvanceFrames);
+                const bool fallbackReady = (g_phaseFramesElapsed >= kMaxTemporalConvergeFrames);
+                if (taaConverged || fallbackReady) {
+                    if (!taaConverged) {
+                        log::Debug("PhotoModeCapture: temporal AA convergence fallback after %u frames (period=%u).",
+                                   g_phaseFramesElapsed, g_t2xMinAdvanceFrames);
+                    }
+                    captureReq = g_activeReq;
+                    shouldCaptureNow = true;
+                    shouldRestoreScale = g_scaleBumpApplied;
+                    g_scaleBumpApplied = false;
+                    g_phase = CapturePhase::Idle;
+                    g_phaseAtomic.store(static_cast<uint32_t>(CapturePhase::Idle), std::memory_order_release);
+                    ru::state::SetPhotoModeCaptureBusy(false);
+                }
+                break;
+            }
+
+            const ru::display::SmaaT2xViewStatus t2x = ru::display::GetSmaaT2xLastViewStatus(0U);
             const bool t2xConverged =
                 advancedFrame &&
                 t2x.active &&
@@ -1847,6 +1934,7 @@ void OnDrawViewPreResampleMid(SafetyHookContext& ctx) {
                 g_scaleBumpApplied = false;
                 g_phase = CapturePhase::Idle;
                 g_phaseAtomic.store(static_cast<uint32_t>(CapturePhase::Idle), std::memory_order_release);
+                ru::state::SetPhotoModeCaptureBusy(false);
             }
             break;
         }
@@ -1993,6 +2081,8 @@ bool RequestCapture(const CaptureRequest& req) noexcept {
     g_scaleBumpApplied = false;
     g_phase = CapturePhase::Armed;
     g_phaseAtomic.store(static_cast<uint32_t>(CapturePhase::Armed), std::memory_order_release);
+    ru::state::SetPhotoModeCaptureBusy(true);
+    ru::state::NotifyPausedSceneDirty();
     ReleaseSRWLockExclusive(&g_stateLock);
     return true;
 }
@@ -2014,6 +2104,8 @@ void CancelCapture() noexcept {
         g_t2xMinAdvanceFrames = 1U;
         g_phase = CapturePhase::Idle;
         g_phaseAtomic.store(static_cast<uint32_t>(CapturePhase::Idle), std::memory_order_release);
+        ru::state::SetPhotoModeCaptureBusy(false);
+        ru::state::NotifyPausedSceneDirty();
         g_activeReq = CaptureRequest{};
     }
     ReleaseSRWLockExclusive(&g_stateLock);

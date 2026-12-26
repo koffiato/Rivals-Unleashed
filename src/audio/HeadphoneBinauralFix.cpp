@@ -7,6 +7,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 
 #include <windows.h>
 #include <intrin.h>
@@ -32,7 +33,6 @@ namespace {
 // Send::Process (0x14103C750), Route::Process (0x140FFC400), Gain::Process (0x1410311E0),
 // Compressor::Process (0x141018210), SubMix::Process (0x14103FE40).
 
-constexpr uintptr_t kExeImageBase              = 0x140000000ULL;
 constexpr uintptr_t kAddrHrtfEncoderProcess    = 0x14100D5C0ULL;
 constexpr uintptr_t kAddrHrtfEncoderProcessEnd = 0x14100D61CULL; // .pdata Chunk 1 (chained 0x14100D5C0..0x14100DCC2)
 constexpr uintptr_t kAddrSendProcess           = 0x14103C750ULL;
@@ -305,12 +305,9 @@ std::atomic<bool>     g_hookInstalled{false};
 std::atomic<bool>     g_sendHookInstalled{false};
 std::atomic<bool>     g_enabled{false};
 std::atomic<bool>     g_tier1FallbackActive{false};
-std::atomic<uint32_t> g_activeAudioCalls{0};
-std::atomic<uint32_t> g_activeSendCalls{0};
 std::atomic<bool>     g_refreshBusy{false};
 std::atomic<uint32_t> g_sendPollDiv{0};
 std::atomic<int64_t>  g_lastRefreshQpc{0};
-std::atomic<bool>     g_lfePatchedByUs{false};
 
 // Seqlock-protected speaker switch and first-active HRTF diagnostics logged off the audio thread.
 struct SpeakerSwitchDiag {
@@ -343,23 +340,6 @@ DiagRecord            g_diagRecord{};
 std::atomic<uint32_t> g_diagSeq{0};
 std::atomic<uint32_t> g_lastLoggedDiagSeq{0};
 DiagRecord            g_lastPublishedDiag{}; // written only under g_refreshBusy
-
-bool IsPlausibleUserPtr(uintptr_t p) noexcept {
-    return p >= 0x10000ULL && p <= 0x00007FFFFFFFFFFFULL;
-}
-
-bool VerifyPdataFunctionBounds(uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
-    DWORD64 imageBase = 0;
-    const RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(
-        static_cast<DWORD64>(expectedBegin),
-        &imageBase,
-        nullptr);
-    if (!rf || imageBase != kExeImageBase) {
-        return false;
-    }
-    return (imageBase + static_cast<uintptr_t>(rf->BeginAddress)) == expectedBegin &&
-           (imageBase + static_cast<uintptr_t>(rf->EndAddress)) == expectedEnd;
-}
 
 bool IsSupportedChannelLayout(uint32_t ch) noexcept {
     return ch == 8U || ch == 6U || ch == 4U || ch == 2U;
@@ -419,7 +399,7 @@ bool TryReadMasterPatchGainsSeh(
     outMasterGain = 1.0f;
     __try {
         const uintptr_t soundSysImpl = *reinterpret_cast<const uintptr_t*>(kGlobalSoundSystemImplPtr);
-        if (!IsPlausibleUserPtr(soundSysImpl)) {
+        if (!ru::seh::IsPlausibleUserPtr(soundSysImpl)) {
             return false;
         }
         const uintptr_t liveRunner = *reinterpret_cast<const uintptr_t*>(soundSysImpl + kOffSoundSysImplMasterRunner);
@@ -453,7 +433,7 @@ bool TryReadSendBypassParamsSeh(
     outRunnerStale = false;
     __try {
         const uintptr_t soundSysImpl = *reinterpret_cast<const uintptr_t*>(kGlobalSoundSystemImplPtr);
-        if (!IsPlausibleUserPtr(soundSysImpl)) {
+        if (!ru::seh::IsPlausibleUserPtr(soundSysImpl)) {
             outRunnerStale = true;
             return false;
         }
@@ -478,7 +458,7 @@ bool TryReadSendBypassParamsSeh(
 
         const uint8_t* const voice = *reinterpret_cast<const uint8_t* const*>(self + kOffPlugInVoice);
         if (voice) {
-            if (!IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(voice))) {
+            if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(voice))) {
                 return false;
             }
             out.muteFlag   = *(voice + kOffVoiceMuteFlag);
@@ -496,8 +476,8 @@ bool TryReadSendBypassParamsSeh(
         }
 
         const EaSampleBuffer* const inBuf = *reinterpret_cast<EaSampleBuffer* const*>(ctx + kOffMixContextInBuf);
-        if (!inBuf || !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(inBuf)) ||
-            !inBuf->data || !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(inBuf->data)) ||
+        if (!inBuf || !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(inBuf)) ||
+            !inBuf->data || !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(inBuf->data)) ||
             inBuf->channelStride < static_cast<uint16_t>(kBlockFrames)) {
             return false;
         }
@@ -519,19 +499,19 @@ bool TryQueryDacMixerSampleRateSeh(const void* expectedEncoder, float& outSample
     outSampleRate = 0.0f;
     __try {
         const uintptr_t soundSys = *reinterpret_cast<const uintptr_t*>(kGlobalSoundSystemPtr);
-        if (!IsPlausibleUserPtr(soundSys)) {
+        if (!ru::seh::IsPlausibleUserPtr(soundSys)) {
             return false;
         }
         const uintptr_t child1 = *reinterpret_cast<const uintptr_t*>(soundSys + kOffSoundSysChild1);
-        if (!IsPlausibleUserPtr(child1)) {
+        if (!ru::seh::IsPlausibleUserPtr(child1)) {
             return false;
         }
         const uintptr_t eaSys = *reinterpret_cast<const uintptr_t*>(child1 + kOffSoundSysChild2);
-        if (!IsPlausibleUserPtr(eaSys)) {
+        if (!ru::seh::IsPlausibleUserPtr(eaSys)) {
             return false;
         }
         const uintptr_t dac = *reinterpret_cast<const uintptr_t*>(eaSys + kOffEaSysDac);
-        if (!IsPlausibleUserPtr(dac)) {
+        if (!ru::seh::IsPlausibleUserPtr(dac)) {
             return false;
         }
         if (*reinterpret_cast<const uintptr_t*>(dac) != kVtableEaDac) {
@@ -552,11 +532,11 @@ bool TryReadMasterPatchRunnerSeh(uintptr_t& outRunner) noexcept {
     outRunner = 0;
     __try {
         const uintptr_t soundSysImpl = *reinterpret_cast<const uintptr_t*>(kGlobalSoundSystemImplPtr);
-        if (!IsPlausibleUserPtr(soundSysImpl)) {
+        if (!ru::seh::IsPlausibleUserPtr(soundSysImpl)) {
             return false;
         }
         const uintptr_t runner = *reinterpret_cast<const uintptr_t*>(soundSysImpl + kOffSoundSysImplMasterRunner);
-        if (!IsPlausibleUserPtr(runner)) {
+        if (!ru::seh::IsPlausibleUserPtr(runner)) {
             return false;
         }
         outRunner = runner;
@@ -570,7 +550,7 @@ bool TryReadMasterPatchRunnerSeh(uintptr_t& outRunner) noexcept {
 uintptr_t ReadVoicePluginUnchecked(uintptr_t voicesBase, uint16_t voiceIdx, uint8_t expectedCount, uint8_t pluginIdx, uintptr_t* outVoice) noexcept {
     const uintptr_t entry = voicesBase + static_cast<size_t>(voiceIdx) * kVoiceEntryStride;
     const uintptr_t voice = *reinterpret_cast<const uintptr_t*>(entry + kOffVoiceEntryAudioCoreVoice);
-    if (!IsPlausibleUserPtr(voice)) {
+    if (!ru::seh::IsPlausibleUserPtr(voice)) {
         return 0;
     }
     const uint8_t count = *reinterpret_cast<const uint8_t*>(voice + kOffVoicePluginCount);
@@ -581,7 +561,7 @@ uintptr_t ReadVoicePluginUnchecked(uintptr_t voicesBase, uint16_t voiceIdx, uint
         *outVoice = voice;
     }
     const uintptr_t plugin = *reinterpret_cast<const uintptr_t*>(voice + kOffVoicePluginsArray + static_cast<size_t>(pluginIdx) * sizeof(uintptr_t));
-    if (!IsPlausibleUserPtr(plugin)) {
+    if (!ru::seh::IsPlausibleUserPtr(plugin)) {
         return 0;
     }
     return plugin;
@@ -589,7 +569,7 @@ uintptr_t ReadVoicePluginUnchecked(uintptr_t voicesBase, uint16_t voiceIdx, uint
 
 bool ReadPluginFourCCUnchecked(uintptr_t plugin, uint32_t& outFourCC) noexcept {
     const uintptr_t desc = *reinterpret_cast<const uintptr_t*>(plugin + kOffPlugInDesc);
-    if (!IsPlausibleUserPtr(desc)) {
+    if (!ru::seh::IsPlausibleUserPtr(desc)) {
         return false;
     }
     outFourCC = *reinterpret_cast<const uint32_t*>(desc + kOffPlugInDescFourCC);
@@ -607,7 +587,7 @@ bool CheckSubMixUnchecked(uintptr_t plugin, uint8_t expectedCh, uintptr_t& outMi
         return false;
     }
     const uintptr_t mixBuf = *reinterpret_cast<const uintptr_t*>(plugin + kOffSubMixBuf);
-    if (!IsPlausibleUserPtr(mixBuf)) {
+    if (!ru::seh::IsPlausibleUserPtr(mixBuf)) {
         return false;
     }
     outMixBuf = mixBuf;
@@ -710,7 +690,7 @@ bool TryFingerprintMasterPatchSeh(
         const uint16_t voiceCount = *reinterpret_cast<const uint16_t*>(runner + kOffGraphRunnerVoiceCount);
         outVoiceCount = voiceCount;
         const uintptr_t voicesBase = *reinterpret_cast<const uintptr_t*>(runner + kOffGraphRunnerVoices);
-        if (voiceCount != kExpectedMasterPatchVoices || !IsPlausibleUserPtr(voicesBase)) {
+        if (voiceCount != kExpectedMasterPatchVoices || !ru::seh::IsPlausibleUserPtr(voicesBase)) {
             outFailStage  = 1;
             outFailDetail = voiceCount;
             return false;
@@ -760,7 +740,7 @@ bool TryFingerprintMasterPatchSeh(
             return false;
         }
         const uintptr_t v01SidechainBuf = *reinterpret_cast<const uintptr_t*>(v01P1 + kOffCompSidechainMixBuf);
-        if (!IsPlausibleUserPtr(v01SidechainBuf)) {
+        if (!ru::seh::IsPlausibleUserPtr(v01SidechainBuf)) {
             outFailStage  = 3;
             outFailDetail = 0x30000U;
             return false;
@@ -886,7 +866,6 @@ uint32_t MaintainLfeRoutePatchSeh(uint8_t* lfeRoutePtr) noexcept {
         const uint32_t curDst = static_cast<uint32_t>(__iso_volatile_load32(dstChPtr));
         if (curDst == kVanillaLfeBugDstCh) {
             __iso_volatile_store32(dstChPtr, static_cast<int>(kFixedLfeDstCh));
-            g_lfePatchedByUs.store(true, std::memory_order_release);
             return 1U;
         }
         if (curDst == kFixedLfeDstCh) {
@@ -929,7 +908,6 @@ bool TryRefreshMasterPatch(int64_t nowQpc) noexcept {
         const bool wasArmed = g_tier2.tier2Armed.exchange(false, std::memory_order_acq_rel);
         if (wasArmed) {
             g_tier2.activeSlotMask.store(0U, std::memory_order_release);
-            g_lfePatchedByUs.store(false, std::memory_order_release);
             DiagRecord rec{};
             rec.kind = 3U;
             PublishDiagRecordLocked(rec);
@@ -953,7 +931,6 @@ bool TryRefreshMasterPatch(int64_t nowQpc) noexcept {
     // MasterPatch changed or not yet resolved: disarm first before re-fingerprinting.
     if (g_tier2.tier2Armed.exchange(false, std::memory_order_acq_rel)) {
         g_tier2.activeSlotMask.store(0U, std::memory_order_release);
-        g_lfePatchedByUs.store(false, std::memory_order_release);
     }
     g_tier1FallbackActive.store(false, std::memory_order_release);
 
@@ -1018,28 +995,6 @@ const char* LfeStatusName(uint32_t status) noexcept {
     }
 }
 
-struct ScopedAudioCallGuard {
-    ScopedAudioCallGuard() noexcept {
-        g_activeAudioCalls.fetch_add(1U, std::memory_order_acq_rel);
-    }
-    ~ScopedAudioCallGuard() noexcept {
-        g_activeAudioCalls.fetch_sub(1U, std::memory_order_acq_rel);
-    }
-    ScopedAudioCallGuard(const ScopedAudioCallGuard&) = delete;
-    ScopedAudioCallGuard& operator=(const ScopedAudioCallGuard&) = delete;
-};
-
-struct ScopedSendCallGuard {
-    ScopedSendCallGuard() noexcept {
-        g_activeSendCalls.fetch_add(1U, std::memory_order_acq_rel);
-    }
-    ~ScopedSendCallGuard() noexcept {
-        g_activeSendCalls.fetch_sub(1U, std::memory_order_acq_rel);
-    }
-    ScopedSendCallGuard(const ScopedSendCallGuard&) = delete;
-    ScopedSendCallGuard& operator=(const ScopedSendCallGuard&) = delete;
-};
-
 struct HrtfCallParams {
     uint32_t        inChannels = 0u;
     uint32_t        numTaps    = 0u;
@@ -1062,11 +1017,11 @@ bool TryReadHrtfCallParamsSeh(EaHrtfEncoderHeader* self, uint8_t* ctx, HrtfCallP
         out.outBufSlot = reinterpret_cast<EaSampleBuffer**>(ctx + kOffMixContextOutBuf);
         out.inBuf      = *out.inBufSlot;
         out.outBuf     = *out.outBufSlot;
-        if (out.inBuf && IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.inBuf))) {
+        if (out.inBuf && ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.inBuf))) {
             out.inData   = out.inBuf->data;
             out.inStride = out.inBuf->channelStride;
         }
-        if (out.outBuf && IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.outBuf))) {
+        if (out.outBuf && ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.outBuf))) {
             out.outData   = out.outBuf->data;
             out.outStride = out.outBuf->channelStride;
         }
@@ -1090,17 +1045,17 @@ void TrySwapHrtfBufSlotsSeh(uint8_t* ctx) noexcept {
 
 void StopDirectSoundBufferSeh(void* dsBuf8) noexcept {
     const auto bufAddr = reinterpret_cast<uintptr_t>(dsBuf8);
-    if (!IsPlausibleUserPtr(bufAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(bufAddr)) {
         return;
     }
     __try {
         const uintptr_t vft = *reinterpret_cast<const uintptr_t*>(bufAddr);
-        if (!IsPlausibleUserPtr(vft)) {
+        if (!ru::seh::IsPlausibleUserPtr(vft)) {
             return;
         }
         using FnDsBufStop = HRESULT(__stdcall*)(void*);
         const auto stopFn = *reinterpret_cast<const FnDsBufStop*>(vft + kOffDsBufVtableStop);
-        if (IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(stopFn))) {
+        if (ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(stopFn))) {
             (void)stopFn(dsBuf8);
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -1133,12 +1088,12 @@ struct DacSpeakerModeSnapshot {
 
 bool TryReadDacSpeakerModeSnapshotSeh(uint8_t* cmd, DacSpeakerModeSnapshot& out) noexcept {
     out = DacSpeakerModeSnapshot{};
-    if (!cmd || !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(cmd))) {
+    if (!cmd || !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(cmd))) {
         return false;
     }
     __try {
         uint8_t* const dac = *reinterpret_cast<uint8_t* const*>(cmd + 0x08ULL);
-        if (!dac || !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(dac))) {
+        if (!dac || !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(dac))) {
             return false;
         }
         out.dac             = dac;
@@ -1195,7 +1150,7 @@ bool TryClampCmdSpeakerModeSeh(uint8_t* cmd, uint32_t resolvedMode) noexcept {
 
 bool TryReadDacSecondaryBufSeh(const uint8_t* dac, void*& outBuf) noexcept {
     outBuf = nullptr;
-    if (!dac || !IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(dac))) {
+    if (!dac || !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(dac))) {
         return false;
     }
     __try {
@@ -1222,7 +1177,6 @@ bool TryReadModeToChannelsSeh(uint32_t mode, uint8_t& outChannels) noexcept {
 }
 
 void __fastcall Hooked_DacReleaseDirectSoundBuffers(uint8_t* dac) {
-    ScopedAudioCallGuard callGuard;
     void* dsBuf8 = nullptr;
     if (TryReadDacSecondaryBufSeh(dac, dsBuf8) && dsBuf8) {
         StopDirectSoundBufferSeh(dsBuf8);
@@ -1236,7 +1190,6 @@ void __fastcall Hooked_DacReleaseDirectSoundBuffers(uint8_t* dac) {
 // Skips DirectSound teardown/recreation when channel count is unchanged (Stereo 2ch <-> Headphones 2ch),
 // and stops the active IDirectSoundBuffer8 before Release() on real channel-count changes.
 uint32_t __fastcall Hooked_DacSetSpeakerMode(uint8_t* cmd) {
-    ScopedAudioCallGuard callGuard;
     auto callOrig = [&](uint8_t* c) noexcept -> uint32_t {
         return (*g_setSpeakerModeHook) ? g_setSpeakerModeHook->call<uint32_t>(c) : 0x18U;
     };
@@ -1375,7 +1328,6 @@ uint32_t __fastcall Hooked_DacSetSpeakerMode(uint8_t* cmd) {
 // Tier 2 Hook: EA::Audio::Core::Send::Process (0x14103C750)
 // ============================================================================
 int __fastcall Hooked_SendProcess(uint8_t* self, uint8_t* ctx, uint8_t forceGainJump) {
-    ScopedSendCallGuard callGuard;
     const ScopedFtzDaz  ftzGuard;
 
     auto callOrigSend = [&](uint8_t* s, uint8_t* c, uint8_t fgj) noexcept -> int {
@@ -1550,7 +1502,6 @@ void __fastcall Hooked_HrtfEncoderProcess(
     EaHrtfEncoderHeader* self,
     uint8_t* ctx,
     uint32_t outChannels) {
-    ScopedAudioCallGuard callGuard;
     const ScopedFtzDaz   ftzGuard;
 
     // Unconditionally consume & clear active dry slot mask every tick so stale audio
@@ -1926,7 +1877,7 @@ void InstallHeadphoneBinauralFix() {
     }
     ru::events::RegisterOnPeriodicTick(&PollHeadphoneBinauralDiagnostics);
 
-    if (!VerifyPdataFunctionBounds(kAddrHrtfEncoderProcess, kAddrHrtfEncoderProcessEnd)) {
+    if (!ru::hooks::VerifyFunctionPdata(kAddrHrtfEncoderProcess, kAddrHrtfEncoderProcessEnd, "HeadphoneBinauralFix", true)) {
         g_hookInstalled.store(false, std::memory_order_release);
         log::Warn("HeadphoneBinauralFix: .pdata bounds mismatch for HrtfEncoder::Process (expected 0x%llX..0x%llX); falling back to stock HRTF.",
                   static_cast<unsigned long long>(kAddrHrtfEncoderProcess),
@@ -1972,7 +1923,6 @@ void InstallHeadphoneBinauralFix() {
     g_tier2.prevSlotGainInit = false;
     g_tier2.voDuckEnv        = 0.0f;
     g_lastRefreshQpc.store(0, std::memory_order_release);
-    g_lfePatchedByUs.store(false, std::memory_order_release);
     g_lastPublishedDiag = DiagRecord{};
 
     g_enabled.store(true, std::memory_order_release);
@@ -1988,7 +1938,7 @@ void InstallHeadphoneBinauralFix() {
 
     // Tier 2: hook Send::Process (0x14103C750) for dry stereo bypass & V26 LFE routing fix.
     bool sendHookActive = false;
-    if (!VerifyPdataFunctionBounds(kAddrSendProcess, kAddrSendProcessEnd)) {
+    if (!ru::hooks::VerifyFunctionPdata(kAddrSendProcess, kAddrSendProcessEnd, "HeadphoneBinauralFix", true)) {
         log::Warn("HeadphoneBinauralFix: .pdata bounds mismatch for Send::Process (expected 0x%llX..0x%llX); Tier 2 disabled.",
                   static_cast<unsigned long long>(kAddrSendProcess),
                   static_cast<unsigned long long>(kAddrSendProcessEnd));
@@ -2019,7 +1969,7 @@ void InstallHeadphoneBinauralFix() {
     // to skip unnecessary DirectSound teardown on same-channel switches (Stereo <-> Headphones)
     // and stop playing secondary buffers before Release().
     bool setModeOk = false;
-    if (VerifyPdataFunctionBounds(kAddrDacSetSpeakerMode, kAddrDacSetSpeakerModeEnd) &&
+    if (ru::hooks::VerifyFunctionPdata(kAddrDacSetSpeakerMode, kAddrDacSetSpeakerModeEnd, "HeadphoneBinauralFix", true) &&
         mem::IsMemoryReadable(kAddrDacSetSpeakerMode, sizeof(kExpectedSetSpeakerModePrologue)) &&
         std::memcmp(
             reinterpret_cast<const void*>(kAddrDacSetSpeakerMode),
@@ -2036,7 +1986,7 @@ void InstallHeadphoneBinauralFix() {
     }
 
     bool releaseBufsOk = false;
-    if (VerifyPdataFunctionBounds(kAddrDacReleaseDsBuffers, kAddrDacReleaseDsBuffersEnd) &&
+    if (ru::hooks::VerifyFunctionPdata(kAddrDacReleaseDsBuffers, kAddrDacReleaseDsBuffersEnd, "HeadphoneBinauralFix", true) &&
         mem::IsMemoryReadable(kAddrDacReleaseDsBuffers, sizeof(kExpectedReleaseDsBuffersPrologue)) &&
         std::memcmp(
             reinterpret_cast<const void*>(kAddrDacReleaseDsBuffers),

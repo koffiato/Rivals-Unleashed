@@ -8,6 +8,7 @@
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
 #include "core/SideTable.h"
+#include "frostbite/Singletons.h"
 #include "frostbite/Types.h"
 
 #include <windows.h>
@@ -35,9 +36,6 @@ static_assert(std::is_trivially_destructible_v<fb::LinearTransform>,
 // Verified NFS14.exe v1.4.0.0 x64 Vtables, Addresses, Bounds & Prologues
 // ============================================================================
 
-constexpr uintptr_t kExeBase = 0x140000000ULL;
-
-// Discovered & verified primary vtables
 constexpr uintptr_t kVtableProjectileEntity = 0x141521110ULL; // fb::ClientVehicleWeaponProjectileEntity
 constexpr uintptr_t kVtableAttackHeliEntity = 0x1415553B0ULL; // fb::ClientAttackHeliEntity
 constexpr uintptr_t kVtableHeliRepComp      = 0x141572070ULL; // fb::ClientVehicleHeliProjectileReplicationComponent
@@ -294,14 +292,7 @@ struct ScopedHeliHookCall {
     ~ScopedHeliHookCall() noexcept { g_activeHookCalls.fetch_sub(1U, std::memory_order_acq_rel); }
 };
 
-struct PatchedVtableSlot {
-    uintptr_t slotAddr = 0;
-    void*     origFunc = nullptr;
-};
-
 constexpr size_t  kMaxPatchedVtableSlots = 17;
-PatchedVtableSlot g_patchedVtableSlots[kMaxPatchedVtableSlots]{};
-size_t            g_patchedVtableSlotCount = 0;
 
 std::atomic<bool> g_installed{false};
 
@@ -325,45 +316,6 @@ static_assert(std::is_trivially_destructible_v<decltype(g_heliLinks)>);
 // ============================================================================
 // Verification, Math Safety & SEH Helpers
 // ============================================================================
-
-inline bool IsVisualFrameInterpolationEnabled() {
-    constexpr uintptr_t kSettingsManagerPtrAddr = 0x141CACD28ULL;
-    auto* cachedClientSettings = reinterpret_cast<uintptr_t*>(0x141A4A8D0ULL);
-    constexpr uintptr_t kClientSettingsTypeInfo = 0x141F717F0ULL;
-    using GetContainerFn = char*(__fastcall*)(uintptr_t, uintptr_t);
-    auto getContainer = reinterpret_cast<GetContainerFn>(0x14016FAC0ULL);
-
-    char* container = reinterpret_cast<char*>(*cachedClientSettings);
-    if (!container) {
-        const uintptr_t settingsMgr = *reinterpret_cast<const uintptr_t*>(kSettingsManagerPtrAddr);
-        if (ru::seh::IsPlausibleUserPtr(settingsMgr)) {
-            container = getContainer(settingsMgr, kClientSettingsTypeInfo);
-            *cachedClientSettings = reinterpret_cast<uintptr_t>(container);
-        }
-    }
-    return ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(container)) &&
-           *reinterpret_cast<const bool*>(container + 0xCA);
-}
-
-bool VerifyPdataFunctionBounds(uintptr_t expectedBegin, uintptr_t expectedEnd) noexcept {
-    DWORD64 imageBase = 0;
-    const RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(
-        static_cast<DWORD64>(expectedBegin),
-        &imageBase,
-        nullptr);
-    if (!rf || imageBase != kExeBase) {
-        return false;
-    }
-    return (imageBase + static_cast<uintptr_t>(rf->BeginAddress)) == expectedBegin &&
-           (imageBase + static_cast<uintptr_t>(rf->EndAddress)) == expectedEnd;
-}
-
-bool VerifyBytes(uintptr_t addr, const uint8_t* expected, size_t size) noexcept {
-    if (!ru::mem::IsMemoryReadable(addr, size)) {
-        return false;
-    }
-    return std::memcmp(reinterpret_cast<const void*>(addr), expected, size) == 0;
-}
 
 inline bool IsOrthonormalBasis(const fb::LinearTransform& t) noexcept {
     const float l2 = t.left.lengthSq();
@@ -1201,7 +1153,7 @@ void __fastcall hkProjPostPhysicsUpdate(void* self, const fb::EntityUpdateInfo& 
         // authoritative syncAttachmentTransform, Affectors (ForceField), and SphereVolume overlap
         // passes, preventing 30 Hz forward-back sawtooth oscillation on sim-tick vs VFI frames while
         // staying 1:1 identical to vanilla at 30 FPS (interpolationFactor == 1.0 -> currPos).
-        if (IsVisualFrameInterpolationEnabled() &&
+        if (ru::frostbite::IsVisualFrameInterpolationEnabled() &&
             !ru::state::IsSimulationPaused() && st.initialized) {
             st.visualApplied     = true;
             applyEagerHeliInterp = true;
@@ -1222,7 +1174,7 @@ void __fastcall hkProjOnFrameInterpolationUpdate(void* self, const fb::EntityUpd
         orig(self, info);
     }
 
-    if (!IsVisualFrameInterpolationEnabled()) {
+    if (!ru::frostbite::IsVisualFrameInterpolationEnabled()) {
         RestoreSimTransformIfApplied(self);
         return;
     }
@@ -1451,42 +1403,42 @@ bool VerifyBinaryTargets() {
         return false;
     }
 
-    if (!VerifyPdataFunctionBounds(kFnCompSetTransformImpl, kFnCompSetTransformImplEnd) ||
-        !VerifyPdataFunctionBounds(kFnPropNotify, kFnPropNotifyEnd) ||
-        !VerifyPdataFunctionBounds(kAddrProjDtor, kAddrProjDtorEnd) ||
-        !VerifyPdataFunctionBounds(kAddrProjOnInit, kAddrProjOnInitEnd) ||
-        !VerifyPdataFunctionBounds(kAddrProjOnDeinit, kAddrProjOnDeinitEnd) ||
-        !VerifyPdataFunctionBounds(kAddrProjPostPhysics, kAddrProjPostPhysicsEnd) ||
-        !VerifyPdataFunctionBounds(kAddrProjOnFrameInterp, kAddrProjOnFrameInterpEnd) ||
-        !VerifyPdataFunctionBounds(kAddrHeliDtor, kAddrHeliDtorEnd) ||
-        !VerifyPdataFunctionBounds(kAddrHeliOnInit, kAddrHeliOnInitEnd) ||
-        !VerifyPdataFunctionBounds(kAddrHeliOnDeinit, kAddrHeliOnDeinitEnd) ||
-        !VerifyPdataFunctionBounds(kAddrHeliUpdate, kAddrHeliUpdateEnd) ||
-        !VerifyPdataFunctionBounds(kAddrHeliRepApplyState, kAddrHeliRepApplyStateEnd)) {
+    if (!ru::hooks::VerifyFunctionPdata(kFnCompSetTransformImpl, kFnCompSetTransformImplEnd, "HelicopterInterpolation", true) ||
+        !ru::hooks::VerifyFunctionPdata(kFnPropNotify, kFnPropNotifyEnd, "HelicopterInterpolation", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrProjDtor, kAddrProjDtorEnd, "HelicopterInterpolation", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrProjOnInit, kAddrProjOnInitEnd, "HelicopterInterpolation", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrProjOnDeinit, kAddrProjOnDeinitEnd, "HelicopterInterpolation", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrProjPostPhysics, kAddrProjPostPhysicsEnd, "HelicopterInterpolation", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrProjOnFrameInterp, kAddrProjOnFrameInterpEnd, "HelicopterInterpolation", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrHeliDtor, kAddrHeliDtorEnd, "HelicopterInterpolation", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrHeliOnInit, kAddrHeliOnInitEnd, "HelicopterInterpolation", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrHeliOnDeinit, kAddrHeliOnDeinitEnd, "HelicopterInterpolation", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrHeliUpdate, kAddrHeliUpdateEnd, "HelicopterInterpolation", true) ||
+        !ru::hooks::VerifyFunctionPdata(kAddrHeliRepApplyState, kAddrHeliRepApplyStateEnd, "HelicopterInterpolation", true)) {
         ru::log::Warn("HelicopterInterpolation: .pdata RUNTIME_FUNCTION bounds mismatch; skipping.");
         return false;
     }
 
-    if (!VerifyBytes(kFnSpatialGetTransform, kSigSpatialGetTransform, sizeof(kSigSpatialGetTransform)) ||
-        !VerifyBytes(kFnCompSetTransformImpl, kSigCompSetTransformImpl, sizeof(kSigCompSetTransformImpl)) ||
-        !VerifyBytes(kFnPropNotify, kSigPropNotify, sizeof(kSigPropNotify)) ||
-        !VerifyBytes(kAddrProjDtor, kSigProjDtor, sizeof(kSigProjDtor)) ||
-        !VerifyBytes(kAddrProjSubDtor60, kSigProjSubDtor60, sizeof(kSigProjSubDtor60)) ||
-        !VerifyBytes(kAddrProjSubDtor68, kSigProjSubDtor68, sizeof(kSigProjSubDtor68)) ||
-        !VerifyBytes(kAddrProjSubDtorC0, kSigProjSubDtorC0, sizeof(kSigProjSubDtorC0)) ||
-        !VerifyBytes(kAddrProjSubDtorD8, kSigProjSubDtorD8, sizeof(kSigProjSubDtorD8)) ||
-        !VerifyBytes(kAddrProjOnInit, kSigProjOnInit, sizeof(kSigProjOnInit)) ||
-        !VerifyBytes(kAddrProjOnDeinit, kSigProjOnDeinit, sizeof(kSigProjOnDeinit)) ||
-        !VerifyBytes(kAddrProjPrePhysics, kSigProjPrePhysics, sizeof(kSigProjPrePhysics)) ||
-        !VerifyBytes(kAddrProjPostPhysics, kSigProjPostPhysics, sizeof(kSigProjPostPhysics)) ||
-        !VerifyBytes(kAddrProjOnFrameInterp, kSigProjOnFrameInterp, sizeof(kSigProjOnFrameInterp)) ||
-        !VerifyBytes(kAddrHeliDtor, kSigHeliDtor, sizeof(kSigHeliDtor)) ||
-        !VerifyBytes(kAddrHeliSubDtor30, kSigHeliSubDtor30, sizeof(kSigHeliSubDtor30)) ||
-        !VerifyBytes(kAddrHeliSubDtor48, kSigHeliSubDtor48, sizeof(kSigHeliSubDtor48)) ||
-        !VerifyBytes(kAddrHeliOnInit, kSigHeliOnInit, sizeof(kSigHeliOnInit)) ||
-        !VerifyBytes(kAddrHeliOnDeinit, kSigHeliOnDeinit, sizeof(kSigHeliOnDeinit)) ||
-        !VerifyBytes(kAddrHeliUpdate, kSigHeliUpdate, sizeof(kSigHeliUpdate)) ||
-        !VerifyBytes(kAddrHeliRepApplyState, kSigHeliRepApplyState, sizeof(kSigHeliRepApplyState))) {
+    if (!ru::mem::VerifyBytesEqual(kFnSpatialGetTransform, kSigSpatialGetTransform, sizeof(kSigSpatialGetTransform)) ||
+        !ru::mem::VerifyBytesEqual(kFnCompSetTransformImpl, kSigCompSetTransformImpl, sizeof(kSigCompSetTransformImpl)) ||
+        !ru::mem::VerifyBytesEqual(kFnPropNotify, kSigPropNotify, sizeof(kSigPropNotify)) ||
+        !ru::mem::VerifyBytesEqual(kAddrProjDtor, kSigProjDtor, sizeof(kSigProjDtor)) ||
+        !ru::mem::VerifyBytesEqual(kAddrProjSubDtor60, kSigProjSubDtor60, sizeof(kSigProjSubDtor60)) ||
+        !ru::mem::VerifyBytesEqual(kAddrProjSubDtor68, kSigProjSubDtor68, sizeof(kSigProjSubDtor68)) ||
+        !ru::mem::VerifyBytesEqual(kAddrProjSubDtorC0, kSigProjSubDtorC0, sizeof(kSigProjSubDtorC0)) ||
+        !ru::mem::VerifyBytesEqual(kAddrProjSubDtorD8, kSigProjSubDtorD8, sizeof(kSigProjSubDtorD8)) ||
+        !ru::mem::VerifyBytesEqual(kAddrProjOnInit, kSigProjOnInit, sizeof(kSigProjOnInit)) ||
+        !ru::mem::VerifyBytesEqual(kAddrProjOnDeinit, kSigProjOnDeinit, sizeof(kSigProjOnDeinit)) ||
+        !ru::mem::VerifyBytesEqual(kAddrProjPrePhysics, kSigProjPrePhysics, sizeof(kSigProjPrePhysics)) ||
+        !ru::mem::VerifyBytesEqual(kAddrProjPostPhysics, kSigProjPostPhysics, sizeof(kSigProjPostPhysics)) ||
+        !ru::mem::VerifyBytesEqual(kAddrProjOnFrameInterp, kSigProjOnFrameInterp, sizeof(kSigProjOnFrameInterp)) ||
+        !ru::mem::VerifyBytesEqual(kAddrHeliDtor, kSigHeliDtor, sizeof(kSigHeliDtor)) ||
+        !ru::mem::VerifyBytesEqual(kAddrHeliSubDtor30, kSigHeliSubDtor30, sizeof(kSigHeliSubDtor30)) ||
+        !ru::mem::VerifyBytesEqual(kAddrHeliSubDtor48, kSigHeliSubDtor48, sizeof(kSigHeliSubDtor48)) ||
+        !ru::mem::VerifyBytesEqual(kAddrHeliOnInit, kSigHeliOnInit, sizeof(kSigHeliOnInit)) ||
+        !ru::mem::VerifyBytesEqual(kAddrHeliOnDeinit, kSigHeliOnDeinit, sizeof(kSigHeliOnDeinit)) ||
+        !ru::mem::VerifyBytesEqual(kAddrHeliUpdate, kSigHeliUpdate, sizeof(kSigHeliUpdate)) ||
+        !ru::mem::VerifyBytesEqual(kAddrHeliRepApplyState, kSigHeliRepApplyState, sizeof(kSigHeliRepApplyState))) {
         ru::log::Warn("HelicopterInterpolation: function prologue byte signature mismatch; skipping.");
         return false;
     }
@@ -1578,7 +1530,6 @@ void InstallHelicopterInterpolation() {
         {kVtableHeliRepComp + kSlotHeliRepApplyState * sizeof(uintptr_t),                 reinterpret_cast<void*>(&hkHeliRepApplyState),              &origHeliRepApplyState},
     };
 
-    g_patchedVtableSlotCount = 0;
     for (size_t i = 0; i < kMaxPatchedVtableSlots; ++i) {
         if (!ru::mem::PatchVtableSlot(specs[i].slotAddr, specs[i].detour, specs[i].origOut)) {
             ru::log::Error("HelicopterInterpolation: failed to patch vtable slot 0x%llX; rolling back.",
@@ -1587,7 +1538,6 @@ void InstallHelicopterInterpolation() {
                 --i;
                 ru::mem::PatchVtableSlot(specs[i].slotAddr, *specs[i].origOut, nullptr);
             }
-            g_patchedVtableSlotCount = 0;
             if (*g_heliUpdateHook) {
                 g_heliUpdateHook->disable();
             }
@@ -1607,8 +1557,6 @@ void InstallHelicopterInterpolation() {
             g_installed.store(false, std::memory_order_release);
             return;
         }
-        g_patchedVtableSlots[i] = PatchedVtableSlot{specs[i].slotAddr, *specs[i].origOut};
-        g_patchedVtableSlotCount = i + 1u;
     }
 
     if (origProjDtor)          g_origProjDtor.store(reinterpret_cast<DeletingDtorFn>(origProjDtor), std::memory_order_release);
@@ -1624,8 +1572,8 @@ void InstallHelicopterInterpolation() {
 
     // 3. Clamp Attack Helicopter flight PID (dt * 30.0f) to [0, 1] to prevent hitch divergence.
     bool heliPidClampOk = false;
-    if (VerifyPdataFunctionBounds(kAddrHeliPidStart, kAddrHeliPidEnd) &&
-        VerifyBytes(kAddrHeliPidAlphaSite, kSigHeliPidAlpha, sizeof(kSigHeliPidAlpha))) {
+    if (ru::hooks::VerifyFunctionPdata(kAddrHeliPidStart, kAddrHeliPidEnd, "HelicopterInterpolation", true) &&
+        ru::mem::VerifyBytesEqual(kAddrHeliPidAlphaSite, kSigHeliPidAlpha, sizeof(kSigHeliPidAlpha))) {
         heliPidClampOk = ru::hooks::InstallMidHook(
             g_heliPidAlphaClampHook,
             kAddrHeliPidAlphaSite,

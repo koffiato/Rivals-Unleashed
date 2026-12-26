@@ -79,9 +79,6 @@ struct EmptyXGamepadVector {
 };
 static_assert(sizeof(EmptyXGamepadVector) == 24u);
 
-using FnXGamepadInit    = uint8_t(__fastcall*)();
-using FnXGamepadTerm    = void(__fastcall*)();
-using FnXGamepadGet     = void*(__fastcall*)();
 using FnXGamepadRelease = void(__fastcall*)(void*);
 
 
@@ -103,22 +100,6 @@ bool g_xgamepadBypassed          = false;
 
 EmptyXGamepadVector            g_emptyXGamepadVec{};
 std::atomic<FnXGamepadRelease> g_origXGamepadRelease{nullptr};
-
-bool IsPointerInsideModule(HMODULE mod, uintptr_t addr) noexcept {
-    if (!mod || addr == 0u) {
-        return false;
-    }
-    const auto base = reinterpret_cast<uintptr_t>(mod);
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) {
-        return false;
-    }
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + static_cast<uintptr_t>(dos->e_lfanew));
-    if (nt->Signature != IMAGE_NT_SIGNATURE) {
-        return false;
-    }
-    return ru::mem::IsRangeWithin(addr, 1u, base, base + static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage));
-}
 
 uint8_t __fastcall Hooked_InitializeXGamepad() noexcept {
     return 0u;
@@ -813,10 +794,10 @@ void InstallRawInputFix() {
         uintptr_t pGet  = 0;
         uintptr_t pRel  = 0;
         if (hXGamepad != nullptr &&
-            ru::seh::SafeReadPtr(kIatXGamepadInitialize, pInit) && IsPointerInsideModule(hXGamepad, pInit) &&
-            ru::seh::SafeReadPtr(kIatXGamepadTerminate, pTerm) && IsPointerInsideModule(hXGamepad, pTerm) &&
-            ru::seh::SafeReadPtr(kIatXGamepadGetList, pGet) && IsPointerInsideModule(hXGamepad, pGet) &&
-            ru::seh::SafeReadPtr(kIatXGamepadRelease, pRel) && IsPointerInsideModule(hXGamepad, pRel)) {
+            ru::seh::SafeReadPtr(kIatXGamepadInitialize, pInit) && ru::mem::IsPointerInsideModule(hXGamepad, pInit) &&
+            ru::seh::SafeReadPtr(kIatXGamepadTerminate, pTerm) && ru::mem::IsPointerInsideModule(hXGamepad, pTerm) &&
+            ru::seh::SafeReadPtr(kIatXGamepadGetList, pGet) && ru::mem::IsPointerInsideModule(hXGamepad, pGet) &&
+            ru::seh::SafeReadPtr(kIatXGamepadRelease, pRel) && ru::mem::IsPointerInsideModule(hXGamepad, pRel)) {
             g_origXGamepadRelease.store(reinterpret_cast<FnXGamepadRelease>(pRel), std::memory_order_release);
             void* origInit = nullptr;
             void* origTerm = nullptr;

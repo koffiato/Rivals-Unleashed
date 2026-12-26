@@ -4,8 +4,11 @@
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 #include "display/DiaphragmDof.h"
+#include "display/MotionBlur.h"
+#include "display/MotionVectors.h"
 #include "display/Tonemapper.h"
 #include "frostbite/Types.h"
 #include "photomode/PhotoModeCapture.h"
@@ -295,7 +298,6 @@ std::atomic<bool> g_lutHooksReady{false};
 std::atomic<bool> g_effectsActive{false};
 std::atomic<bool> g_globalSpriteDofLogged{false};
 std::atomic<int>  g_activeHookCalls{0};
-std::atomic<int>  g_activeCguCalls{0};
 std::atomic<int>  g_pendingSentinelUnlocks{0};
 
 // Atomic fast-path fields read by render-thread hooks:
@@ -310,9 +312,14 @@ ActiveVemOverrides      g_vemOverrides{};
 TonemapBaseline         g_tonemapBaseline{};
 int                     g_lastAppliedEvIndex = kDefaultExposureEvIndex;
 int                     g_exposureSnapFrames = 0;
+bool                    g_hasLastFx = false;
+PhotoModeEffectsState   g_lastFx{};
+float                   g_lastFocalMm = -1.0f;
+float                   g_lastFocusDist = -1.0f;
+bool                    g_lastAfLocked = false;
+bool                    g_lastCapBusy = false;
 
 using ActiveHookCallGuard = ru::hooks::ScopedActiveCall<int>;
-using ActiveCguCallGuard  = ru::hooks::ScopedActiveCall<int>;
 ru::seh::FaultSite g_postProcessFault{"PhotoModeEffects::PostProcess"};
 
 bool VerifyFunctionPdataAndPrologue(
@@ -1034,7 +1041,6 @@ void __fastcall Hooked_ColorGradingUpdater_Update(
     const void* colorTransformMat4,
     void* gpps) {
     ActiveHookCallGuard guard(g_activeHookCalls);
-    ActiveCguCallGuard cguGuard(g_activeCguCalls);
 
     uint32_t hashBefore = 0u;
     uint32_t idxBefore  = 0u;
@@ -1200,6 +1206,38 @@ const char* GetFStopLabel(int fStopIndex) noexcept {
     return kLabels[static_cast<size_t>(idx)];
 }
 
+float GetShutterSpeedBlurScale(int shutterSpeedIndex) noexcept {
+    static constexpr std::array<float, kShutterSpeedCount> kScales = {
+        0.0f, 0.125f, 0.25f, 0.50f, 1.0f, 1.75f, 2.50f, 3.50f
+    };
+    const int idx = (std::clamp)(shutterSpeedIndex, 0, kShutterSpeedCount - 1);
+    return kScales[static_cast<size_t>(idx)];
+}
+
+float GetShutterSpeedMaxBlurScale(int shutterSpeedIndex) noexcept {
+    static constexpr std::array<float, kShutterSpeedCount> kMaxScales = {
+        0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.50f, 2.00f, 2.50f
+    };
+    const int idx = (std::clamp)(shutterSpeedIndex, 0, kShutterSpeedCount - 1);
+    return kMaxScales[static_cast<size_t>(idx)];
+}
+
+uint32_t GetShutterSpeedDenominator(int shutterSpeedIndex) noexcept {
+    static constexpr std::array<uint32_t, kShutterSpeedCount> kDenoms = {
+        0u, 1000u, 500u, 250u, 125u, 60u, 30u, 15u
+    };
+    const int idx = (std::clamp)(shutterSpeedIndex, 0, kShutterSpeedCount - 1);
+    return kDenoms[static_cast<size_t>(idx)];
+}
+
+const char* GetShutterSpeedLabel(int shutterSpeedIndex) noexcept {
+    static constexpr std::array<const char*, kShutterSpeedCount> kLabels = {
+        "Off", "1/1000s", "1/500s", "1/250s", "1/125s", "1/60s", "1/30s", "1/15s"
+    };
+    const int idx = (std::clamp)(shutterSpeedIndex, 0, kShutterSpeedCount - 1);
+    return kLabels[static_cast<size_t>(idx)];
+}
+
 const char* GetFocusModeLabel(PhotoModeFocusMode mode) noexcept {
     switch (mode) {
         case PhotoModeFocusMode::Car:    return "Car";
@@ -1246,7 +1284,6 @@ const char* GetTonemapMethodLabel(int tonemapMethod) noexcept {
 }
 
 void OnColorGradingLutCapMid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<int> activeGuard(g_activeCguCalls);
     // ColorGradingState::update_chunk2 copies r10d LUT entries into fixed 8-slot stack arrays.
     if (static_cast<uint32_t>(ctx.r10) > 8u) {
         ctx.r10 = 8u;
@@ -1254,7 +1291,6 @@ void OnColorGradingLutCapMid(SafetyHookContext& ctx) {
 }
 
 void OnColorGradingLutCopyCapMid(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<int> activeGuard(g_activeCguCalls);
     // ColorGradingState::update_chunk3 reloads the unclamped LUT vector size from r14
     // and calls memcpy(NULL, r14, rsi) when ebx >= 9. Clamp ebx/rsi to the 8-slot inline buffer.
     if (static_cast<uint32_t>(ctx.rbx) > 8u) {
@@ -1407,17 +1443,22 @@ void OnPhotoModeEnterEffects() noexcept {
     g_vemOverrides       = ActiveVemOverrides{};
     g_lastAppliedEvIndex = kDefaultExposureEvIndex;
     g_exposureSnapFrames = 0;
+    g_hasLastFx          = false;
     ReleaseSRWLockExclusive(&g_effectsLock);
 
     g_activeLutIndex.store(0, std::memory_order_release);
     g_activeLutStrength.store(1.0f, std::memory_order_release);
     g_effectsActive.store(true, std::memory_order_release);
+    ru::state::NotifyPausedSceneDirty();
 }
 
 void OnPhotoModeExitEffects() noexcept {
     ru::display::SetDiaphragmDofPhotoParams(ru::display::DiaphragmDofPhotoParams{});
+    ru::display::SetPhotoModeMotionBlurParams(ru::display::PhotoModeMotionBlurParams{});
+    ru::display::SetPausedMotionTrackParams(ru::display::PausedMotionTrackParams{});
     ru::display::SetPhotoModeTonemapperOverride(ru::display::TonemapperOverride::None);
     g_effectsActive.store(false, std::memory_order_release);
+    ru::state::NotifyPausedSceneDirty();
     g_activeLutIndex.store(0, std::memory_order_release);
     g_activeLutStrength.store(1.0f, std::memory_order_release);
 
@@ -1437,6 +1478,7 @@ void OnPhotoModeExitEffects() noexcept {
     g_vemOverrides       = ActiveVemOverrides{};
     g_lastAppliedEvIndex = kDefaultExposureEvIndex;
     g_exposureSnapFrames = 0;
+    g_hasLastFx          = false;
     // Force VisualEnvironmentManager to immediately rebuild clean vanilla merged states under g_effectsLock.
     if (vem != nullptr) {
         if (wasOverridingExpLimits) {
@@ -1501,6 +1543,8 @@ void ApplyPhotoModeEffects(
     GppsSnapshot    gppsSnap{};
     TonemapBaseline baseTm{};
     bool            snapExposureNow = false;
+    const bool      capBusy = IsCaptureBusy();
+    bool            fxDirty = false;
 
     AcquireSRWLockExclusive(&g_effectsLock);
     // Lazily capture baseline snapshots if settings managers became live after Photo Mode entry.
@@ -1537,6 +1581,22 @@ void ApplyPhotoModeEffects(
     g_vemOverrides = nextOv;
     gppsSnap       = g_gppsSnapshot;
 
+    fxDirty =
+        !g_hasLastFx ||
+        (std::memcmp(&g_lastFx, &state, sizeof(state)) != 0) ||
+        (std::fabs(g_lastFocalMm - fMm) > 1e-3f) ||
+        (std::fabs(g_lastFocusDist - S) > 1e-3f) ||
+        (g_lastAfLocked != afLocked) ||
+        (g_lastCapBusy != capBusy);
+    if (fxDirty) {
+        g_hasLastFx     = true;
+        g_lastFx        = state;
+        g_lastFocalMm   = fMm;
+        g_lastFocusDist = S;
+        g_lastAfLocked  = afLocked;
+        g_lastCapBusy   = capBusy;
+    }
+
     // Apply merged VEM overrides under g_effectsLock to serialize against Hooked_Vem_UpdateStates.
     if (vem != nullptr) {
         if (restoreCleanExpLimit) {
@@ -1570,8 +1630,18 @@ void ApplyPhotoModeEffects(
     dofParams.focalLengthMm = fMm;
     dofParams.fStop         = N;
     dofParams.focusDistM    = S;
-    dofParams.captureBoost  = IsCaptureBusy();
+    dofParams.captureBoost  = capBusy;
     ru::display::SetDiaphragmDofPhotoParams(dofParams);
+
+    ru::display::PhotoModeMotionBlurParams mbParams{};
+    mbParams.active       = true;
+    mbParams.blurScale    = GetShutterSpeedBlurScale(state.shutterSpeedIndex);
+    mbParams.maxBlurScale = GetShutterSpeedMaxBlurScale(state.shutterSpeedIndex);
+    ru::display::SetPhotoModeMotionBlurParams(mbParams);
+
+    if (fxDirty) {
+        ru::state::NotifyPausedSceneDirty();
+    }
 }
 
 } // namespace ru::photomode
