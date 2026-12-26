@@ -415,24 +415,23 @@ void ApplyRaceLightPatches() {
         g_lightBodyTransformMidHook,
         "ClientRaceLightComponent::bodyTransform");
 
-    if (!ru::mem::PatchVtableSlotVerified(
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeVehicleFxCalls, 200);
+    if (!tx.AddVtablePatchVerified(
             0x141541268ULL,
             kFnReturnFalse,
             reinterpret_cast<void*>(kFnReturnTrue),
             nullptr,
-            "ClientRaceLightComponent::componentFrameInterpolationUpdateRequired")) {
-        return;
-    }
-
-    if (!ru::mem::PatchVtableSlotVerified(
+            "ClientRaceLightComponent::componentFrameInterpolationUpdateRequired") ||
+        !tx.AddVtablePatchVerified(
             0x1415412F0ULL,
             kFnNoopStub,
             reinterpret_cast<void*>(&hkRaceLightOnFrameInterpolationUpdate),
             nullptr,
             "ClientRaceLightComponent::onFrameInterpolationUpdate")) {
-        (void)ru::mem::PatchVtableSlot(0x141541268ULL, reinterpret_cast<void*>(kFnReturnFalse));
         return;
     }
+    tx.Commit();
 }
 
 // Targeted ClientFxComponent::onFrameInterpolationUpdate replacement:
@@ -571,72 +570,63 @@ void ApplyFxComponentPatches() {
         return;
     }
 
-    if (!ru::mem::PatchVtableSlotVerified(
+    if (!ru::mem::IsMemoryReadable(0x140872D05ULL, 16) ||
+        !ru::hooks::VerifyFunctionPdataContaining(
+            0x140872D05ULL, 0x140872B20ULL, 0x140873429ULL, "ClientFxComponent::contactNormal", true) ||
+        !ru::mem::IsMemoryReadable(0x140872DDCULL, 16) ||
+        !ru::hooks::VerifyFunctionPdataContaining(
+            0x140872DDCULL, 0x140872B20ULL, 0x140873429ULL, "ClientFxComponent::contactPosition", true)) {
+        ru::log::Warn("WheelAndFxInterpolation: ClientFxComponent mid-hook .pdata verification failed; skipping FX VFI.");
+        return;
+    }
+
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeVehicleFxCalls, 200);
+    if (!tx.AddVtablePatchVerified(
             0x14154E958ULL,
             kFnReturnFalse,
             reinterpret_cast<void*>(kFnReturnTrue),
             nullptr,
-            "ClientFxComponent::componentFrameInterpolationUpdateRequired")) {
-        return;
-    }
-
-    if (!ru::mem::PatchVtableSlotVerified(
+            "ClientFxComponent::componentFrameInterpolationUpdateRequired") ||
+        !tx.AddVtablePatchVerified(
             0x14154E9E0ULL,
             kFnNoopStub,
             reinterpret_cast<void*>(&hkFxOnFrameInterpolationUpdate),
             nullptr,
-            "ClientFxComponent::onFrameInterpolationUpdate")) {
-        (void)ru::mem::PatchVtableSlot(0x14154E958ULL, reinterpret_cast<void*>(kFnReturnFalse));
+            "ClientFxComponent::onFrameInterpolationUpdate") ||
+        !tx.AddMid(
+            g_fxContactNormalMidHook,
+            0x140872D05ULL,
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeVehicleFxCalls);
+                if (ctx.r15 == 0 || ctx.rbp == 0) {
+                    return;
+                }
+                auto* wheelSim = *reinterpret_cast<fb::ClientRaceWheelComponentSimulation**>(ctx.r15 + 0x338);
+                if (wheelSim != nullptr && *reinterpret_cast<void* const*>(wheelSim) != nullptr) {
+                    const fb::Vec normal = wheelSim->contactNormal();
+                    *reinterpret_cast<fb::Vec*>(ctx.rbp - 0x40) = normal;
+                    _mm_storeu_ps(ctx.xmm5.f32, normal);
+                }
+            },
+            "ClientFxComponent::contactNormal") ||
+        !tx.AddMid(
+            g_fxContactPosMidHook,
+            0x140872DDCULL,
+            [](SafetyHookContext& ctx) {
+                ru::hooks::ScopedStripedActiveCall activeGuard(g_activeVehicleFxCalls);
+                if (ctx.r15 == 0) {
+                    return;
+                }
+                auto* wheelSim = *reinterpret_cast<fb::ClientRaceWheelComponentSimulation**>(ctx.r15 + 0x338);
+                if (wheelSim != nullptr && *reinterpret_cast<void* const*>(wheelSim) != nullptr) {
+                    _mm_storeu_ps(ctx.xmm0.f32, wheelSim->contactPosition().simdValue);
+                }
+            },
+            "ClientFxComponent::contactPosition")) {
         return;
     }
-
-    const bool normalOk = TryInstallVerifiedMidHook(
-        0x140872D05ULL,
-        0x140872B20ULL,
-        0x140873429ULL,
-        [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedStripedActiveCall activeGuard(g_activeVehicleFxCalls);
-            if (ctx.r15 == 0 || ctx.rbp == 0) {
-                return;
-            }
-            auto* wheelSim = *reinterpret_cast<fb::ClientRaceWheelComponentSimulation**>(ctx.r15 + 0x338);
-            if (wheelSim != nullptr && *reinterpret_cast<void* const*>(wheelSim) != nullptr) {
-                const fb::Vec normal = wheelSim->contactNormal();
-                *reinterpret_cast<fb::Vec*>(ctx.rbp - 0x40) = normal;
-                _mm_storeu_ps(ctx.xmm5.f32, normal);
-            }
-        },
-        g_fxContactNormalMidHook,
-        "ClientFxComponent::contactNormal");
-
-    const bool posOk = normalOk && TryInstallVerifiedMidHook(
-        0x140872DDCULL,
-        0x140872B20ULL,
-        0x140873429ULL,
-        [](SafetyHookContext& ctx) {
-            ru::hooks::ScopedStripedActiveCall activeGuard(g_activeVehicleFxCalls);
-            if (ctx.r15 == 0) {
-                return;
-            }
-            auto* wheelSim = *reinterpret_cast<fb::ClientRaceWheelComponentSimulation**>(ctx.r15 + 0x338);
-            if (wheelSim != nullptr && *reinterpret_cast<void* const*>(wheelSim) != nullptr) {
-                _mm_storeu_ps(ctx.xmm0.f32, wheelSim->contactPosition().simdValue);
-            }
-        },
-        g_fxContactPosMidHook,
-        "ClientFxComponent::contactPosition");
-
-    if (!normalOk || !posOk) {
-        if (normalOk && *g_fxContactNormalMidHook) {
-            (void)g_fxContactNormalMidHook->disable();
-            if (ru::hooks::DrainActiveCalls(g_activeVehicleFxCalls, 200)) {
-                g_fxContactNormalMidHook->reset();
-            }
-        }
-        (void)ru::mem::PatchVtableSlot(0x14154E9E0ULL, reinterpret_cast<void*>(kFnNoopStub));
-        (void)ru::mem::PatchVtableSlot(0x14154E958ULL, reinterpret_cast<void*>(kFnReturnFalse));
-        return;
-    }
+    tx.Commit();
 }
 
 struct RibbonDistInputs {

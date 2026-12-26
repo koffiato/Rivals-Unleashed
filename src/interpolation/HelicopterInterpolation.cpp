@@ -1462,8 +1462,11 @@ void InstallHelicopterInterpolation() {
         return;
     }
 
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 200);
+
     // 1. Install SafetyHookInline detour on ClientAttackHeliEntity::update (Pass 0 PreSim @ 0x14088D260)
-    if (!ru::hooks::InstallInlineHook(
+    if (!tx.AddInline(
             g_heliUpdateHook,
             kAddrHeliUpdate,
             reinterpret_cast<void*>(&hkHeliUpdate),
@@ -1475,9 +1478,10 @@ void InstallHelicopterInterpolation() {
     // 2. Atomically patch primary & secondary MI vtable slots on ClientVehicleWeaponProjectileEntity
     //    and ClientAttackHeliEntity with rollback on any failure.
     struct VtablePatchSpec {
-        uintptr_t slotAddr;
-        void*     detour;
-        void**    origOut;
+        uintptr_t   slotAddr;
+        void*       detour;
+        void**      origOut;
+        const char* label;
     };
 
     void* origProjDtor          = nullptr;
@@ -1511,53 +1515,45 @@ void InstallHelicopterInterpolation() {
     g_origHeliRepApplyState.store(reinterpret_cast<HeliRepApplyStateFn>(kAddrHeliRepApplyState), std::memory_order_release);
 
     const VtablePatchSpec specs[kMaxPatchedVtableSlots] = {
-        {kVtableProjectileEntity + kSlotDeletingDtor * sizeof(uintptr_t),                 reinterpret_cast<void*>(&hkProjDeletingDtor),               &origProjDtor},
-        {kVtableProjSub60,                                                                reinterpret_cast<void*>(&hkProjSubDeletingDtor<0x60>),      &origProjSubDtor60},
-        {kVtableProjSub68,                                                                reinterpret_cast<void*>(&hkProjSubDeletingDtor<0x68>),      &origProjSubDtor68},
-        {kVtableProjSubC0,                                                                reinterpret_cast<void*>(&hkProjSubDeletingDtor<0xC0>),      &origProjSubDtorC0},
-        {kVtableProjSubD8,                                                                reinterpret_cast<void*>(&hkProjSubDeletingDtor<0xD8>),      &origProjSubDtorD8},
-        {kVtableProjectileEntity + kSlotOnInit * sizeof(uintptr_t),                       reinterpret_cast<void*>(&hkProjOnInit),                     &origProjOnInit},
-        {kVtableProjectileEntity + kSlotOnDeinit * sizeof(uintptr_t),                     reinterpret_cast<void*>(&hkProjOnDeinit),                   &origProjOnDeinit},
-        {kVtableProjectileEntity + kSlotPrePhysicsUpdate * sizeof(uintptr_t),             reinterpret_cast<void*>(&hkProjPrePhysicsUpdate),           &origProjPrePhysics},
-        {kVtableProjectileEntity + kSlotPostPhysicsUpdate * sizeof(uintptr_t),            reinterpret_cast<void*>(&hkProjPostPhysicsUpdate),          &origProjPostPhysics},
-        {kVtableProjectileEntity + kSlotNeedFrameInterpolationUpdate * sizeof(uintptr_t), reinterpret_cast<void*>(kFnReturnTrue),                     &origProjNeedFI},
-        {kVtableProjectileEntity + kSlotOnFrameInterpolationUpdate * sizeof(uintptr_t),   reinterpret_cast<void*>(&hkProjOnFrameInterpolationUpdate), &origProjFrameInterp},
-        {kVtableAttackHeliEntity + kSlotDeletingDtor * sizeof(uintptr_t),                 reinterpret_cast<void*>(&hkHeliDeletingDtor),               &origHeliDtor},
-        {kVtableHeliSub30,                                                                reinterpret_cast<void*>(&hkHeliSubDeletingDtor<0x30>),      &origHeliSubDtor30},
-        {kVtableHeliSub48,                                                                reinterpret_cast<void*>(&hkHeliSubDeletingDtor<0x48>),      &origHeliSubDtor48},
-        {kVtableAttackHeliEntity + kSlotOnInit * sizeof(uintptr_t),                       reinterpret_cast<void*>(&hkHeliOnInit),                     &origHeliOnInit},
-        {kVtableAttackHeliEntity + kSlotOnDeinit * sizeof(uintptr_t),                     reinterpret_cast<void*>(&hkHeliOnDeinit),                   &origHeliOnDeinit},
-        {kVtableHeliRepComp + kSlotHeliRepApplyState * sizeof(uintptr_t),                 reinterpret_cast<void*>(&hkHeliRepApplyState),              &origHeliRepApplyState},
+        {kVtableProjectileEntity + kSlotDeletingDtor * sizeof(uintptr_t),                 reinterpret_cast<void*>(&hkProjDeletingDtor),               &origProjDtor,          "ProjectileEntity::dtor"},
+        {kVtableProjSub60,                                                                reinterpret_cast<void*>(&hkProjSubDeletingDtor<0x60>),      &origProjSubDtor60,     "ProjectileEntity::sub60_dtor"},
+        {kVtableProjSub68,                                                                reinterpret_cast<void*>(&hkProjSubDeletingDtor<0x68>),      &origProjSubDtor68,     "ProjectileEntity::sub68_dtor"},
+        {kVtableProjSubC0,                                                                reinterpret_cast<void*>(&hkProjSubDeletingDtor<0xC0>),      &origProjSubDtorC0,     "ProjectileEntity::subC0_dtor"},
+        {kVtableProjSubD8,                                                                reinterpret_cast<void*>(&hkProjSubDeletingDtor<0xD8>),      &origProjSubDtorD8,     "ProjectileEntity::subD8_dtor"},
+        {kVtableProjectileEntity + kSlotOnInit * sizeof(uintptr_t),                       reinterpret_cast<void*>(&hkProjOnInit),                     &origProjOnInit,        "ProjectileEntity::onInit"},
+        {kVtableProjectileEntity + kSlotOnDeinit * sizeof(uintptr_t),                     reinterpret_cast<void*>(&hkProjOnDeinit),                   &origProjOnDeinit,      "ProjectileEntity::onDeinit"},
+        {kVtableProjectileEntity + kSlotPrePhysicsUpdate * sizeof(uintptr_t),             reinterpret_cast<void*>(&hkProjPrePhysicsUpdate),           &origProjPrePhysics,    "ProjectileEntity::prePhysics"},
+        {kVtableProjectileEntity + kSlotPostPhysicsUpdate * sizeof(uintptr_t),            reinterpret_cast<void*>(&hkProjPostPhysicsUpdate),          &origProjPostPhysics,   "ProjectileEntity::postPhysics"},
+        {kVtableProjectileEntity + kSlotNeedFrameInterpolationUpdate * sizeof(uintptr_t), reinterpret_cast<void*>(kFnReturnTrue),                     &origProjNeedFI,        "ProjectileEntity::needFI"},
+        {kVtableProjectileEntity + kSlotOnFrameInterpolationUpdate * sizeof(uintptr_t),   reinterpret_cast<void*>(&hkProjOnFrameInterpolationUpdate), &origProjFrameInterp,   "ProjectileEntity::onFI"},
+        {kVtableAttackHeliEntity + kSlotDeletingDtor * sizeof(uintptr_t),                 reinterpret_cast<void*>(&hkHeliDeletingDtor),               &origHeliDtor,          "AttackHeliEntity::dtor"},
+        {kVtableHeliSub30,                                                                reinterpret_cast<void*>(&hkHeliSubDeletingDtor<0x30>),      &origHeliSubDtor30,     "AttackHeliEntity::sub30_dtor"},
+        {kVtableHeliSub48,                                                                reinterpret_cast<void*>(&hkHeliSubDeletingDtor<0x48>),      &origHeliSubDtor48,     "AttackHeliEntity::sub48_dtor"},
+        {kVtableAttackHeliEntity + kSlotOnInit * sizeof(uintptr_t),                       reinterpret_cast<void*>(&hkHeliOnInit),                     &origHeliOnInit,        "AttackHeliEntity::onInit"},
+        {kVtableAttackHeliEntity + kSlotOnDeinit * sizeof(uintptr_t),                     reinterpret_cast<void*>(&hkHeliOnDeinit),                   &origHeliOnDeinit,      "AttackHeliEntity::onDeinit"},
+        {kVtableHeliRepComp + kSlotHeliRepApplyState * sizeof(uintptr_t),                 reinterpret_cast<void*>(&hkHeliRepApplyState),              &origHeliRepApplyState, "HeliRepComp::applyState"},
     };
 
     for (size_t i = 0; i < kMaxPatchedVtableSlots; ++i) {
-        if (!ru::mem::PatchVtableSlot(specs[i].slotAddr, specs[i].detour, specs[i].origOut)) {
+        if (!tx.AddVtablePatch(specs[i].slotAddr, specs[i].detour, specs[i].origOut, specs[i].label)) {
             ru::log::Error("HelicopterInterpolation: failed to patch vtable slot 0x%llX; rolling back.",
                            static_cast<unsigned long long>(specs[i].slotAddr));
-            while (i > 0u) {
-                --i;
-                ru::mem::PatchVtableSlot(specs[i].slotAddr, *specs[i].origOut, nullptr);
-            }
-            if (*g_heliUpdateHook) {
-                g_heliUpdateHook->disable();
-            }
-            if (ru::hooks::DrainActiveCalls(g_activeHookCalls, 200)) {
-                g_heliUpdateHook->reset();
-                g_origProjDtor.store(nullptr, std::memory_order_release);
-                g_origProjOnInit.store(nullptr, std::memory_order_release);
-                g_origProjOnDeinit.store(nullptr, std::memory_order_release);
-                g_origProjPrePhysics.store(nullptr, std::memory_order_release);
-                g_origProjPostPhysics.store(nullptr, std::memory_order_release);
-                g_origProjFrameInterp.store(nullptr, std::memory_order_release);
-                g_origHeliDtor.store(nullptr, std::memory_order_release);
-                g_origHeliOnInit.store(nullptr, std::memory_order_release);
-                g_origHeliOnDeinit.store(nullptr, std::memory_order_release);
-                g_origHeliRepApplyState.store(nullptr, std::memory_order_release);
-            }
+            tx.Rollback();
+            g_origProjDtor.store(nullptr, std::memory_order_release);
+            g_origProjOnInit.store(nullptr, std::memory_order_release);
+            g_origProjOnDeinit.store(nullptr, std::memory_order_release);
+            g_origProjPrePhysics.store(nullptr, std::memory_order_release);
+            g_origProjPostPhysics.store(nullptr, std::memory_order_release);
+            g_origProjFrameInterp.store(nullptr, std::memory_order_release);
+            g_origHeliDtor.store(nullptr, std::memory_order_release);
+            g_origHeliOnInit.store(nullptr, std::memory_order_release);
+            g_origHeliOnDeinit.store(nullptr, std::memory_order_release);
+            g_origHeliRepApplyState.store(nullptr, std::memory_order_release);
             g_installed.store(false, std::memory_order_release);
             return;
         }
     }
+    tx.Commit();
 
     if (origProjDtor)          g_origProjDtor.store(reinterpret_cast<DeletingDtorFn>(origProjDtor), std::memory_order_release);
     if (origProjOnInit)        g_origProjOnInit.store(reinterpret_cast<OnInitFn>(origProjOnInit), std::memory_order_release);

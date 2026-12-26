@@ -200,6 +200,13 @@ public:
         void** outOrig,
         const char* label) noexcept;
 
+    bool AddVtablePatchVerified(
+        uintptr_t slotAddr,
+        uintptr_t expectedFunc,
+        void* newFunc,
+        void** outOrig,
+        const char* label) noexcept;
+
     bool AddBytePatchVerified(
         uintptr_t addr,
         const void* expected,

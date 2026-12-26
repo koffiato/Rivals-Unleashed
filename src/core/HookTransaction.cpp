@@ -267,6 +267,39 @@ bool HookTransaction::AddVtablePatch(
     return true;
 }
 
+bool HookTransaction::AddVtablePatchVerified(
+    uintptr_t slotAddr,
+    uintptr_t expectedFunc,
+    void* newFunc,
+    void** outOrig,
+    const char* label) noexcept {
+    if (m_count >= kMaxEntries) {
+        ru::log::Error(
+            "HookTransaction: capacity exceeded (%zu/%zu) while adding %s.",
+            m_count,
+            kMaxEntries,
+            label ? label : "<unnamed>");
+        return false;
+    }
+    if (slotAddr == 0 || newFunc == nullptr) {
+        return false;
+    }
+    void* prev = nullptr;
+    if (!ru::mem::PatchVtableSlotVerified(slotAddr, expectedFunc, newFunc, &prev, label)) {
+        return false;
+    }
+    if (outOrig != nullptr && prev != nullptr && prev != newFunc) {
+        *outOrig = prev;
+    }
+    Entry& e = m_entries[m_count++];
+    e.kind             = Kind::Vtable;
+    e.target           = slotAddr;
+    e.origPtr          = prev;
+    e.label            = label;
+    e.revertOnRollback = (prev != nullptr && prev != newFunc);
+    return true;
+}
+
 bool HookTransaction::AddBytePatchVerified(
     uintptr_t addr,
     const void* expected,
