@@ -373,7 +373,6 @@ static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 ru::NoDestruct<SafetyHookMid> g_dispatchMidHook{};
 std::atomic<uint32_t>         g_activeCalls{0u};
 std::atomic<bool>             g_installed{false};
-std::atomic<bool>             g_intelPatchApplied{false};
 std::atomic<bool>             g_loggedActive{false};
 
 SRWLOCK              g_shaderLock = SRWLOCK_INIT;
@@ -560,7 +559,6 @@ void InstallTiledLightsFix() noexcept {
                 kPatchedIntelJmp,
                 sizeof(kPatchedIntelJmp),
                 "TiledLightsFix::unblacklistIntel")) {
-            g_intelPatchApplied.store(true, std::memory_order_release);
             anyInstalled = true;
             ru::log::Info("TiledLightsFix: un-blacklisted Intel GPUs (0x8086) for tiled compute point lights @ 0x%llX.",
                           static_cast<unsigned long long>(kAddrIntelBlacklistJne));

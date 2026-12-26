@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "display/PlanarReflectionOpt.h"
+#include "display/JitterController.h"
+#include "display/TemporalAa.h"
 
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -53,6 +55,7 @@ constexpr uintptr_t kAddrViewTargetsDtorEnd      = 0x1406BDFC9ULL;
 constexpr uintptr_t kAddrSetupViewChunk11Begin   = 0x1406D1CE5ULL;
 constexpr uintptr_t kAddrSetupViewChunk11End     = 0x1406D2108ULL;
 constexpr uintptr_t kAddrSetupViewPlanarPlaneMid = 0x1406D1E55ULL;
+constexpr uintptr_t kAddrRenderViewSetViewportOff = 0x1405AF660ULL;
 
 constexpr uintptr_t kGlobalDx11RenderDevice      = 0x141D37498ULL;
 
@@ -67,6 +70,8 @@ constexpr uintptr_t kOffWrsPlanarEnable          = 0x02B1ULL;
 constexpr uintptr_t kOffViewPlanarBase           = 0x04B0ULL; // 7 pointers: 4 textures + 3 RTVs
 constexpr size_t    kPlanarSlotCount             = 7u;
 constexpr uintptr_t kOffViewCurrCameraY          = 0x05D0ULL + 0x0034ULL; // currView.m_transform.trans.y
+constexpr uintptr_t kOffViewPlanarCurrRenderView = 0x1930ULL; // m_planarReflectionView.currRenderView
+constexpr uintptr_t kOffViewPlanarCullRenderView = 0x1DC0ULL; // m_planarReflectionView.cullRenderView
 constexpr uintptr_t kOffViewPlanarVertBlur       = 0x32370ULL;
 constexpr uintptr_t kOffViewPlanarHorizBlur      = 0x32378ULL;
 
@@ -92,6 +97,19 @@ constexpr uint8_t kSigViewTargetsDtor[16] = {
 constexpr uint8_t kSigSetupViewPlanarPlaneMid[14] = {
     0x66, 0x41, 0x0F, 0x7F, 0x86, 0x00, 0x2C, 0x00, 0x00, // movdqa [r14+0x2C00], xmm0
     0xE8, 0xBD, 0x7C, 0xA6, 0xFF,                         // call 0x140139B20
+};
+
+constexpr uint8_t kSigSetViewportOffset[37] = {
+    0xF3, 0x0F, 0x10, 0x02,                   // movss   xmm0, dword ptr [rdx]
+    0x0F, 0x2E, 0x41, 0x40,                   // ucomiss xmm0, dword ptr [rcx + 0x40]
+    0x75, 0x0B,                               // jne     +0x0B
+    0xF3, 0x0F, 0x10, 0x42, 0x04,             // movss   xmm0, dword ptr [rdx + 0x4]
+    0x0F, 0x2E, 0x41, 0x44,                   // ucomiss xmm0, dword ptr [rcx + 0x44]
+    0x74, 0x0E,                               // je      +0x0E
+    0x48, 0x8B, 0x02,                         // mov     rax, qword ptr [rdx]
+    0x83, 0x89, 0x90, 0x00, 0x00, 0x00, 0x09, // or      dword ptr [rcx + 0x90], 9
+    0x48, 0x89, 0x41, 0x40,                   // mov     qword ptr [rcx + 0x40], rax
+    0xF3, 0xC3,                               // repz ret
 };
 
 // Exact Frostbite 3 TextureCreateDesc layout verified at 0x1406CC51C..0x1406CC6E4.
@@ -132,6 +150,7 @@ using FnFbRefOp          = void(__fastcall*)(void* obj);
 using FnFbTexQueryU32    = uint32_t(__fastcall*)(void* tex);
 using FnFbCreateTexture  = void*(__fastcall*)(void* dev, void* arena, const void* desc);
 using FnFbCreateRtv      = void*(__fastcall*)(void* dev, void* arena, const void* desc);
+using FnSetViewportOffset = void(__fastcall*)(void* renderView, const float* offset2);
 
 using PlanarPtrArray = std::array<uintptr_t, kPlanarSlotCount>;
 
@@ -159,7 +178,11 @@ ru::NoDestruct<SafetyHookMid>    g_setupViewPlanarMidHook{};
 
 std::atomic<uint32_t> g_activePlanarCalls{0u};
 std::atomic<bool>     g_installed{false};
+std::atomic<bool>     g_canCallSetViewportOffset{false};
 std::atomic<bool>     g_loggedFirstLowRes{false};
+std::atomic<bool>     g_loggedFirstUnjitter{false};
+
+ru::seh::FaultSite    g_faultUnjitter{"PlanarReflectionOpt::Unjitter"};
 
 SRWLOCK                                                g_planarLock = SRWLOCK_INIT;
 std::array<PlanarViewSlot, kMaxTrackedPlanarViews>     g_planarSlots{};
@@ -519,6 +542,25 @@ bool ShouldUseLowResPlanar(uintptr_t viewPtr, uintptr_t planarEntityPtr, const f
     return true;
 }
 
+bool ClearPlanarReflectionViewportOffsetSeh(uintptr_t viewPtr) noexcept {
+    __try {
+        const uintptr_t planarCurr = viewPtr + kOffViewPlanarCurrRenderView;
+        const uintptr_t planarCull = viewPtr + kOffViewPlanarCullRenderView;
+        if (!ru::seh::IsPlausibleUserPtr(planarCurr) ||
+            !ru::seh::IsPlausibleUserPtr(planarCull)) {
+            return false;
+        }
+        static constexpr float kZeroOffset[2] = {0.0f, 0.0f};
+        const auto setViewportOffset =
+            reinterpret_cast<FnSetViewportOffset>(kAddrRenderViewSetViewportOff);
+        setViewportOffset(reinterpret_cast<void*>(planarCurr), kZeroOffset);
+        setViewportOffset(reinterpret_cast<void*>(planarCull), kZeroOffset);
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_faultUnjitter, GetExceptionCode())) {
+        return false;
+    }
+}
+
 void OnSetupViewPlanarPlaneMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePlanarCalls);
 
@@ -527,19 +569,31 @@ void OnSetupViewPlanarPlaneMid(SafetyHookContext& ctx) noexcept {
         return;
     }
 
+    if (g_canCallSetViewportOffset.load(std::memory_order_acquire) &&
+        (ru::display::IsTemporalAccumulationActive() ||
+         ru::display::GetJitterViewState(0u).mode != JitterMode::Off)) {
+        if (ClearPlanarReflectionViewportOffsetSeh(viewPtr) &&
+            !g_loggedFirstUnjitter.exchange(true, std::memory_order_relaxed)) {
+            log::Info("PlanarReflectionOpt: cleared subpixel jitter viewportOffset on planar reflection views.");
+        }
+    }
+
     const float planeEq[4] = {
         ctx.xmm0.f32[0],
         ctx.xmm0.f32[1],
         ctx.xmm0.f32[2],
         ctx.xmm0.f32[3],
     };
-    const bool wantLow = ShouldUseLowResPlanar(viewPtr, ctx.rdi, planeEq);
+    const bool wantLowBase = ShouldUseLowResPlanar(viewPtr, ctx.rdi, planeEq);
+    const bool isFsr = (ru::display::GetActiveTemporalAaKind() == TemporalAaKind::Fsr);
 
     AcquireSRWLockExclusive(&g_planarLock);
     for (auto& slot : g_planarSlots) {
         if (!slot.inUse || slot.viewPtr != viewPtr) {
             continue;
         }
+        // Under Fsr, also preserve 0.4x if 0.2x would drop below 128x72.
+        const bool wantLow = wantLowBase && (!isFsr || (slot.lowW >= 128u && slot.lowH >= 72u));
         if (slot.usingLow != wantLow) {
             PlanarPtrArray cur{};
             const PlanarPtrArray& expected = slot.usingLow ? slot.low : slot.stock;
@@ -581,6 +635,16 @@ void InstallPlanarReflectionOpt() noexcept {
         g_installed.store(false, std::memory_order_release);
         log::Warn("PlanarReflectionOpt: setupView_chunk11 .pdata mismatch; skipped.");
         return;
+    }
+
+    const bool setViewportOk = ru::hooks::VerifyPrologueBytes(
+        kAddrRenderViewSetViewportOff,
+        kSigSetViewportOffset,
+        sizeof(kSigSetViewportOffset),
+        "PlanarReflectionOpt::SetViewportOffset");
+    g_canCallSetViewportOffset.store(setViewportOk, std::memory_order_release);
+    if (!setViewportOk) {
+        log::Warn("PlanarReflectionOpt: RenderView::setViewportOffset verification failed; planar unjitter disabled.");
     }
 
     ru::hooks::HookTransaction tx;

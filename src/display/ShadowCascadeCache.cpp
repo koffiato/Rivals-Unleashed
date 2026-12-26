@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: MIT
 #include "display/ShadowCascadeCache.h"
 #include "display/D3d11Helpers.h"
+#include "display/JitterController.h"
+#include "display/MotionVectors.h"
+#include "display/TemporalAa.h"
 
 #include "core/Callbacks.h"
+#include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -95,6 +99,36 @@ constexpr uint8_t kSigDrawShadowsPostAccum[16]      = {
     0x74, 0x2E,                               // je 0x1406d6fdc
 };
 
+// WorldRenderer::setupSunShadowSlices (.pdata 0x1406C3550..0x1406C4047):
+//   0x1406C363B: call 0x1405996A0 ; RenderView::RenderView(&RStack_598, *param_14 [cullRenderView])
+//   0x1406C3640: movss xmm1, dword ptr [rbp + 0xBA0]
+// At 0x1406C3640, [rbp + 0xB30] is the local RenderView copy used for cascade frustum/ortho snap.
+// Clearing viewportOffset via RenderView::setViewportOffset (0x1405AF660) keeps cascade bounds unjittered.
+constexpr uintptr_t kAddrSetupSunShadowSlicesBeg    = 0x1406C3550ULL;
+constexpr uintptr_t kAddrSetupSunShadowSlicesEnd    = 0x1406C4047ULL;
+constexpr uintptr_t kAddrSetupSunShadowSlicesMid    = 0x1406C3640ULL;
+constexpr uintptr_t kAddrRenderViewSetViewportOff   = 0x1405AF660ULL;
+constexpr uintptr_t kOffStackShadowSrcRenderView    = 0x0B30ULL;
+
+constexpr uint8_t kSigSetupSunShadowSlicesMid[15] = {
+    0xF3, 0x0F, 0x10, 0x8D, 0xA0, 0x0B, 0x00, 0x00, // movss xmm1, dword ptr [rbp + 0xBA0]
+    0x0F, 0x2F, 0xF1,                               // comiss xmm6, xmm1
+    0x73, 0x03,                                     // jae +3
+    0x0F, 0x28,                                     // movaps xmm1, xmm6
+};
+constexpr uint8_t kSigSetViewportOffset[37] = {
+    0xF3, 0x0F, 0x10, 0x02,                   // movss   xmm0, dword ptr [rdx]
+    0x0F, 0x2E, 0x41, 0x40,                   // ucomiss xmm0, dword ptr [rcx + 0x40]
+    0x75, 0x0B,                               // jne     +0x0B
+    0xF3, 0x0F, 0x10, 0x42, 0x04,             // movss   xmm0, dword ptr [rdx + 0x4]
+    0x0F, 0x2E, 0x41, 0x44,                   // ucomiss xmm0, dword ptr [rcx + 0x44]
+    0x74, 0x0E,                               // je      +0x0E
+    0x48, 0x8B, 0x02,                         // mov     rax, qword ptr [rdx]
+    0x83, 0x89, 0x90, 0x00, 0x00, 0x00, 0x09, // or      dword ptr [rcx + 0x90], 9
+    0x48, 0x89, 0x41, 0x40,                   // mov     qword ptr [rcx + 0x40], rax
+    0xF3, 0xC3,                               // repz ret
+};
+
 // Verified Frostbite struct offsets:
 constexpr uintptr_t kOffWrSettings                  = 0x00C8ULL; // WorldRenderSettings*
 constexpr uintptr_t kOffWrLightRenderer             = 0x0160ULL; // LightRenderer*
@@ -113,8 +147,11 @@ constexpr uintptr_t kOffViewShadowRts               = 0x0350ULL; // Dx11RenderTa
 constexpr uintptr_t kOffViewTransShadowRts          = 0x0380ULL; // Dx11RenderTarget* shared trans shadow RTS
 constexpr uintptr_t kOffViewIndex                   = 0x0560ULL; // uint32 viewIndex (0 = primary view)
 constexpr uintptr_t kOffViewMainCamPos              = 0x0600ULL; // float3 (view+0x570 WorldView + 0x60 RenderView + 0x30 trans)
+constexpr uintptr_t kOffViewIsCameraCut             = 0x1810ULL; // uint8  isCameraCut
 constexpr uintptr_t kOffViewShadowSliceCount        = 0x21370ULL; // uint32
 constexpr uintptr_t kOffViewSunDir                  = 0x313F0ULL; // float3 unit sun direction (0x31430 is sun color)
+constexpr uintptr_t kOffViewInternalWidth           = 0x329B0ULL; // uint32 internalWidth
+constexpr uintptr_t kOffViewInternalHeight          = 0x329B4ULL; // uint32 internalHeight
 
 constexpr uintptr_t kOffLightRendererViewBase       = 0x02D0ULL; // LightViewInfo* at +0x2D0 + viewIdx * 0xD0
 constexpr uintptr_t kOffLightRendererViewStride     = 0x00D0ULL;
@@ -288,15 +325,21 @@ uint32_t                                         g_buildRingCursor = 0u;
 uint64_t                                         g_buildFrameSeq   = 0u;
 uint32_t                                         g_currentBuildSkipMask = 0u;
 uintptr_t                                        g_currentBuildDrawLists = 0u;
+uint32_t                                         g_lastInternalW = 0u;
+uint32_t                                         g_lastInternalH = 0u;
+int                                              g_lastResScale = -1;
+TemporalAaKind                                   g_lastTemporalAaKind = TemporalAaKind::Off;
 ActiveShadowCallState                            g_activeDraw{};
 
 std::atomic<bool>                                g_installed{false};
 std::atomic<bool>                                g_shuttingDown{false};
 std::atomic<bool>                                g_forceInvalidate{false};
+std::atomic<bool>                                g_canCallSetViewportOffset{false};
 std::atomic<bool>                                g_loggedActive{false};
 std::atomic<bool>                                g_loggedSnapFail{false};
 std::atomic<uint32_t>                            g_activeCalls{0u};
 
+ru::NoDestruct<SafetyHookMid>                    g_setupSunShadowSlicesHook{};
 ru::NoDestruct<SafetyHookMid>                    g_buildDrawPassesCsmHook{};
 ru::NoDestruct<SafetyHookInline>                 g_drawOutdoorShadowsHook{};
 ru::NoDestruct<SafetyHookMid>                    g_drawShadowsLoopHeadHook{};
@@ -308,9 +351,37 @@ static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 
 ru::seh::FaultSite g_faultBuild{"ShadowCascadeCache::BuildDrawPasses"};
+ru::seh::FaultSite g_faultUnjitter{"ShadowCascadeCache::UnjitterSunSlices"};
 ru::seh::FaultSite g_faultDraw{"ShadowCascadeCache::DrawOutdoorShadowmaps"};
 ru::seh::FaultSite g_faultCopy{"ShadowCascadeCache::SnapshotSlice"};
 ru::seh::FaultSite g_faultSwap{"ShadowCascadeCache::SwapSrv"};
+
+using FnSetViewportOffset = void(__fastcall*)(void* renderView, const float* offset2);
+
+void ClearSunSliceSourceViewportOffsetSeh(uintptr_t rbpAddr) noexcept {
+    __try {
+        const uintptr_t localRenderView = rbpAddr + kOffStackShadowSrcRenderView;
+        if (!ru::seh::IsPlausibleUserPtr(localRenderView)) {
+            return;
+        }
+        static constexpr float kZeroOffset[2] = {0.0f, 0.0f};
+        reinterpret_cast<FnSetViewportOffset>(kAddrRenderViewSetViewportOff)(
+            reinterpret_cast<void*>(localRenderView), kZeroOffset);
+    } __except (ru::seh::RecordFaultFilter(g_faultUnjitter, GetExceptionCode())) {
+    }
+}
+
+void OnSetupSunShadowSlicesMid(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    if (g_shuttingDown.load(std::memory_order_acquire) ||
+        !g_canCallSetViewportOffset.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (ru::display::IsTemporalAccumulationActive() ||
+        ru::display::GetJitterViewState(0u).mode != JitterMode::Off) {
+        ClearSunSliceSourceViewportOffsetSeh(static_cast<uintptr_t>(ctx.rbp));
+    }
+}
 
 void InvalidateAllSlotsLocked() noexcept {
     for (uint32_t s = 0u; s < kMaxSlices; ++s) {
@@ -336,10 +407,13 @@ struct BuildCsmContext {
     uint32_t  sliceCount     = 0u;
     uint32_t  viewIdx        = 0u;
     uint32_t  shadowRes      = 0u;
+    uint32_t  internalW      = 0u;
+    uint32_t  internalH      = 0u;
     bool      singleShadow   = false;
     bool      genShadows     = false;
     bool      transEnable    = false;
     bool      is16Bit        = false;
+    bool      isCameraCut    = false;
     float     viewDistance   = 0.0f;
     float     sunDir[3]      = {0.0f, 0.0f, 0.0f};
     float     camPos[3]      = {0.0f, 0.0f, 0.0f};
@@ -366,10 +440,13 @@ bool ExtractBuildCsmContextSeh(const SafetyHookContext& ctx, BuildCsmContext& ou
         out.sliceCount    = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewShadowSliceCount);
         out.viewIdx       = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewIndex);
         out.shadowRes     = *reinterpret_cast<const uint32_t*>(wrsAddr + kOffWrsShadowRes);
+        out.internalW     = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewInternalWidth);
+        out.internalH     = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewInternalHeight);
         out.singleShadow  = (*reinterpret_cast<const uint8_t*>(wrsAddr + kOffWrsSingleShadowmapEnable) != 0u);
         out.genShadows    = (*reinterpret_cast<const uint8_t*>(wrsAddr + kOffWrsGenerateShadowmaps) != 0u);
         out.transEnable   = (*reinterpret_cast<const uint8_t*>(wrsAddr + kOffWrsTransShadowEnable) != 0u);
         out.is16Bit       = (*reinterpret_cast<const uint8_t*>(wrsAddr + kOffWrsDxShadow16BitEnable) != 0u);
+        out.isCameraCut   = (*reinterpret_cast<const uint8_t*>(viewAddr + kOffViewIsCameraCut) != 0u);
         out.viewDistance  = *reinterpret_cast<const float*>(wrsAddr + kOffWrsShadowViewDistance);
         out.drawListsAddr = drawListsAddr;
 
@@ -463,10 +540,24 @@ void OnBuildDrawPassesCsmMid(SafetyHookContext& ctx) {
 
     // Decide skipMask once per buildDrawPasses invocation (when slice == 0 or drawLists changed).
     uint32_t skipMask = 0u;
+    const TemporalAaKind taaKind = ru::display::GetActiveTemporalAaKind();
+    const bool temporalAccum = ru::display::IsTemporalAccumulationActive();
+    const int resScaleCfg = Config::Get().resolutionScale;
+    const MotionVectorViewResources mvRes = ru::display::GetMotionVectorViewResources(0u);
+
     AcquireSRWLockExclusive(&g_cacheLock);
-    if (g_forceInvalidate.exchange(false, std::memory_order_acq_rel)) {
+    if (g_forceInvalidate.exchange(false, std::memory_order_acq_rel) ||
+        bc.isCameraCut ||
+        (mvRes.valid && mvRes.historyReset) ||
+        (g_lastResScale >= 0 && g_lastResScale != resScaleCfg) ||
+        (g_lastInternalW != 0u && (g_lastInternalW != bc.internalW || g_lastInternalH != bc.internalH)) ||
+        (g_lastTemporalAaKind != taaKind)) {
         InvalidateAllSlotsLocked();
     }
+    g_lastResScale       = resScaleCfg;
+    g_lastInternalW      = bc.internalW;
+    g_lastInternalH      = bc.internalH;
+    g_lastTemporalAaKind = taaKind;
 
     if (bc.slice == 0u || g_currentBuildDrawLists != bc.drawListsAddr) {
         ++g_buildFrameSeq;
@@ -479,8 +570,13 @@ void OnBuildDrawPassesCsmMid(SafetyHookContext& ctx) {
         // FPS-aware amortization cadence (staggered so C2 and C3 never spike on the same frame):
         // - C3 (distant 150-350m mountains/skyline): every 6f >= 85 FPS (~15 Hz), 4f >= 55 FPS, 2f < 55 FPS
         // - C2 (mid-distant 45-150m): every 3f >= 85 FPS (~30 Hz, matches game sim tick), 2f >= 50 FPS, 1f < 50 FPS
-        const uint32_t c2Interval = (fps >= 85.0f) ? 3u : ((fps >= 50.0f) ? 2u : 1u);
-        const uint32_t c3Interval = (fps >= 85.0f) ? 6u : ((fps >= 55.0f) ? 4u : 2u);
+        // Under FSR, cap C2/C3 cadence at <= 2 frames so stale shadow edges never pulse temporal clipping.
+        uint32_t c2Interval = (fps >= 85.0f) ? 3u : ((fps >= 50.0f) ? 2u : 1u);
+        uint32_t c3Interval = (fps >= 85.0f) ? 6u : ((fps >= 55.0f) ? 4u : 2u);
+        if (temporalAccum && taaKind == TemporalAaKind::Fsr) {
+            c2Interval = (std::min)(c2Interval, 2u);
+            c3Interval = (std::min)(c3Interval, 2u);
+        }
 
         bool refreshC2 = ShouldRefreshSliceLocked(2u, bc, frameSeq, c2Interval, photoMode);
         bool refreshC3 = (bc.sliceCount >= 4u)
@@ -1788,6 +1884,12 @@ void InstallShadowCascadeCache() noexcept {
             InvalidateShadowCascadeCache();
         }
     });
+    ru::events::RegisterOnCleanExit([]() {
+        g_shuttingDown.store(true, std::memory_order_release);
+        AcquireSRWLockExclusive(&g_cacheLock);
+        ReleaseAllD3dResourcesLocked();
+        ReleaseSRWLockExclusive(&g_cacheLock);
+    });
     if (!mem::IsMainExecutableRivalsX64()) {
         g_installed.store(false, std::memory_order_release);
         return;
@@ -1872,6 +1974,37 @@ void InstallShadowCascadeCache() noexcept {
         return;
     }
     tx.Commit();
+
+    if (ru::hooks::VerifyFunctionPdataContaining(
+            kAddrSetupSunShadowSlicesMid,
+            kAddrSetupSunShadowSlicesBeg,
+            kAddrSetupSunShadowSlicesEnd,
+            "WorldRenderer::setupSunShadowSlices (unjitter)",
+            true) &&
+        ru::hooks::VerifyPrologueBytes(
+            kAddrRenderViewSetViewportOff,
+            kSigSetViewportOffset,
+            sizeof(kSigSetViewportOffset),
+            "ShadowCascadeCache::SetViewportOffset")) {
+        g_canCallSetViewportOffset.store(true, std::memory_order_release);
+        ru::hooks::HookTransaction unjitTx;
+        unjitTx.SetDrainCounter(&g_activeCalls, 200u);
+        if (unjitTx.AddMidVerified(
+                g_setupSunShadowSlicesHook,
+                kAddrSetupSunShadowSlicesMid,
+                kSigSetupSunShadowSlicesMid,
+                sizeof(kSigSetupSunShadowSlicesMid),
+                &OnSetupSunShadowSlicesMid,
+                "WorldRenderer::setupSunShadowSlices unjitter")) {
+            unjitTx.Commit();
+            log::Info("ShadowCascadeCache: armed unjittered sun-cascade frustum hook @ 0x%llX.",
+                      static_cast<unsigned long long>(kAddrSetupSunShadowSlicesMid));
+        } else {
+            unjitTx.Rollback();
+            g_canCallSetViewportOffset.store(false, std::memory_order_release);
+            log::Warn("ShadowCascadeCache: setupSunShadowSlices mid-hook verification failed; rolled back.");
+        }
+    }
 
     log::Info("ShadowCascadeCache: armed Sun CSM far-cascade (C2/C3) caching hooks (Default + Unleashed).");
 }

@@ -287,9 +287,6 @@ constexpr uint8_t   kSigWndMsgProlog[15]          = {
 
 std::atomic<uint32_t>            g_activeRhiOptCalls{0u};
 std::atomic<bool>                g_installed{false};
-std::atomic<bool>                g_dx11Dot1Restored{false};
-std::atomic<bool>                g_clearSbPatched{false};
-std::atomic<uint32_t>            g_stateLeakPatchedMask{0u};
 
 void OnUavDescResetMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
@@ -613,7 +610,6 @@ void InstallDx11RhiOpt() noexcept {
 
         if (ok) {
             dx111Tx.Commit();
-            g_dx11Dot1Restored.store(true, std::memory_order_release);
             anyInstalled = true;
             ru::log::Info("Dx11RhiOpt: restored DX11.1 CB offsetting & WRITE_NO_OVERWRITE instancing (with DxConstantBufferPool & buildDrawPasses ownership fixes).");
         } else {
@@ -645,7 +641,6 @@ void InstallDx11RhiOpt() noexcept {
                 "Dx11RhiOpt::clearNopStringBuilderDtor");
         if (ok) {
             clearTx.Commit();
-            g_clearSbPatched.store(true, std::memory_order_release);
             anyInstalled = true;
             ru::log::Info("Dx11RhiOpt: skipped dead StringBuilder formatting in Dx11RenderContext::clear.");
         } else {
@@ -654,7 +649,6 @@ void InstallDx11RhiOpt() noexcept {
         }
     }
 
-    uint32_t leakMask = 0u;
     uint32_t leakPatchedCount = 0u;
     for (uint32_t i = 0u; i < 5u; ++i) {
         const auto& site = kStateCacheLeakSites[i];
@@ -669,7 +663,6 @@ void InstallDx11RhiOpt() noexcept {
                 sizeof(kNop9),
                 site.label)) {
             leakTx.Commit();
-            leakMask |= (1u << i);
             ++leakPatchedCount;
             anyInstalled = true;
         } else {
@@ -677,7 +670,6 @@ void InstallDx11RhiOpt() noexcept {
         }
     }
     if (leakPatchedCount != 0u) {
-        g_stateLeakPatchedMask.store(leakMask, std::memory_order_release);
         ru::log::Info("Dx11RhiOpt: fixed %u/5 DX11 state cache +1 COM refcount leaks.", leakPatchedCount);
     }
 

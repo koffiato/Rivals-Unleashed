@@ -35,10 +35,6 @@ bool TryInitAntiLag2(IUnknown* pDevice = nullptr) noexcept;
 // Returns true once AMD Radeon Anti-Lag 2 DX11 has been detected and initialized.
 bool IsAntiLag2Available() noexcept;
 
-// Returns true when Anti-Lag 2 is both detected and enabled in Config, meaning Anti-Lag 2
-// owns frame-rate pacing instead of Frostbite's GameTimeSettings.MaxVariableFps.
-bool IsAntiLag2LimiterActive() noexcept;
-
 // Tracks DXGI presentation occlusion, window activation, and swapchain mode/buffer transitions,
 // and serializes AMD Anti-Lag 2 eMode/maxFPS updates onto Dx11Render outside Present() so
 // Client::update never mutates amdxx64.dll's lockless Delag globals concurrently with

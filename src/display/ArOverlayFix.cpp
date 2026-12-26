@@ -113,13 +113,6 @@ using FnRenderContextGetViewport     = const FrostbiteShaderViewport*(__fastcall
 using FnRenderViewSetJitterOffset    = void(__fastcall*)(void* renderView, const float* jitterXY);
 using FnRenderViewUpdateMatrices     = void(__fastcall*)(void* renderView);
 
-constexpr const char kArDepthResampleVsHlsl[] = R"HLSL(
-float4 main(uint vid : SV_VertexID) : SV_Position {
-    float2 uv = float2((vid << 1) & 2, vid & 2);
-    return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
-}
-)HLSL";
-
 constexpr const char kArDepthResamplePsHlsl[] = R"HLSL(
 cbuffer ArDepthResampleCb : register(b0) {
     float2 invOutSize;
@@ -319,10 +312,10 @@ bool EnsureArDepthResourcesLocked(ID3D11Device* device) noexcept {
     ID3DBlob* vsBlob = nullptr;
     if (!CompileHlslShader(
             "ArOverlayFix",
-            kArDepthResampleVsHlsl,
-            sizeof(kArDepthResampleVsHlsl) - 1,
-            "ArDepthResampleVS.hlsl",
-            "main",
+            kHlslFullscreenTriangleVs,
+            sizeof(kHlslFullscreenTriangleVs) - 1u,
+            "FullscreenTriangle.hlsl",
+            "VS_FullscreenTriangle",
             "vs_5_0",
             vsBlob)) {
         g_arDepthInitFailed = true;
@@ -973,8 +966,8 @@ void InstallArOverlayFix() {
 
     const Config& cfg = Config::Get();
     const bool arHighPrio = (cfg.resolutionScale != 100 || cfg.antiAliasing == AntiAliasingMode::SmaaT2x);
-    PrecompileHlslShaderAsync("ArOverlayFix", kArDepthResampleVsHlsl, sizeof(kArDepthResampleVsHlsl) - 1,
-                              "ArDepthResampleVS.hlsl", "main", "vs_5_0", nullptr, kD3dCompileOptLevel3, arHighPrio);
+    PrecompileHlslShaderAsync("ArOverlayFix", kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1u,
+                              "FullscreenTriangle.hlsl", "VS_FullscreenTriangle", "vs_5_0", nullptr, kD3dCompileOptLevel3, arHighPrio);
     PrecompileHlslShaderAsync("ArOverlayFix", kArDepthResamplePsHlsl, sizeof(kArDepthResamplePsHlsl) - 1,
                               "ArDepthResamplePS.hlsl", "main", "ps_5_0", nullptr, kD3dCompileOptLevel3, arHighPrio);
 

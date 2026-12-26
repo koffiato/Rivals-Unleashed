@@ -36,7 +36,6 @@ namespace {
 constexpr unsigned int kPciVendorNvidia = 0x10DEu;
 
 constexpr uint32_t kNvApiIdInitialize          = 0x0150E828u;
-constexpr uint32_t kNvApiIdUnload              = 0xD22BDD7Eu;
 constexpr uint32_t kNvApiIdD3dSetSleepMode     = 0xAC1CA9E0u;
 constexpr uint32_t kNvApiIdD3dSleep            = 0x852CD1D2u;
 constexpr uint32_t kNvApiIdD3dSetLatencyMarker = 0xD9984C05u;
@@ -139,7 +138,6 @@ constexpr uint32_t kNvLatencyMarkerParamsVer1 = static_cast<uint32_t>(sizeof(NvL
 
 using PfnNvApiQueryInterface      = void*(__cdecl*)(uint32_t id);
 using PfnNvApiInitialize          = int32_t(__cdecl*)();
-using PfnNvApiUnload              = int32_t(__cdecl*)();
 using PfnNvApiD3dSetSleepMode     = int32_t(__cdecl*)(IUnknown* pDev, NvSetSleepModeParamsV1* pParams);
 using PfnNvApiD3dSleep            = int32_t(__cdecl*)(IUnknown* pDev);
 using PfnNvApiD3dSetLatencyMarker = int32_t(__cdecl*)(IUnknown* pDev, NvLatencyMarkerParamsV1* pParams);
@@ -174,9 +172,7 @@ HANDLE                g_pclQuitEvent          = nullptr;
 HANDLE                g_pclPingThread         = nullptr;
 
 HMODULE                     g_nvapiModule      = nullptr;
-bool                        g_nvapiLoadedByUs  = false;
 bool                        g_nvapiInitialized = false;
-PfnNvApiUnload              g_nvUnload         = nullptr;
 PfnNvApiD3dSetSleepMode     g_setSleepMode     = nullptr;
 PfnNvApiD3dSleep            g_d3dSleep         = nullptr;
 PfnNvApiD3dSetLatencyMarker g_setLatencyMarker = nullptr;
@@ -186,8 +182,6 @@ ID3D11Device*               g_device           = nullptr;
 ru::NoDestruct<SafetyHookInline> g_updateInputHook{};
 ru::NoDestruct<SafetyHookMid>    g_beginFrameDispatchHook{};
 ru::NoDestruct<SafetyHookInline> g_gameRendererRenderHook{};
-std::atomic<bool>                g_fenceVtableHooked{false};
-std::atomic<bool>                g_presentScreensVtableHooked{false};
 std::atomic<FnDx11FenceWait>     g_origDx11FenceWait{nullptr};
 std::atomic<FnDx11PresentScreens> g_origDx11PresentScreens{nullptr};
 
@@ -858,8 +852,6 @@ void InstallReflexMarkerHooksOnce() noexcept {
             reinterpret_cast<FnDx11PresentScreens>(origPresentScreens),
             std::memory_order_release);
     }
-    g_fenceVtableHooked.store(true, std::memory_order_release);
-    g_presentScreensVtableHooked.store(true, std::memory_order_release);
     ClearRenderFrameFifo();
     g_markerPipelineReady.store(true, std::memory_order_release);
 }
@@ -921,8 +913,7 @@ bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
     if (!g_nvapiModule) {
         HMODULE mod = GetModuleHandleW(L"nvapi64.dll");
         if (mod) {
-            g_nvapiModule     = mod;
-            g_nvapiLoadedByUs = false;
+            g_nvapiModule = mod;
         } else {
             mod = LoadLibraryW(L"nvapi64.dll");
             if (!mod) {
@@ -932,8 +923,7 @@ bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
                 ru::log::Debug("NvidiaReflex: nvapi64.dll not present; NVIDIA Reflex unavailable.");
                 return false;
             }
-            g_nvapiModule     = mod;
-            g_nvapiLoadedByUs = true;
+            g_nvapiModule = mod;
         }
     }
 
@@ -949,7 +939,6 @@ bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
         }
 
         const auto nvInit = reinterpret_cast<PfnNvApiInitialize>(QueryNvApiFnSeh(qi, kNvApiIdInitialize));
-        const auto nvUnload = reinterpret_cast<PfnNvApiUnload>(QueryNvApiFnSeh(qi, kNvApiIdUnload));
         const auto setSleep = reinterpret_cast<PfnNvApiD3dSetSleepMode>(
             QueryNvApiFnSeh(qi, kNvApiIdD3dSetSleepMode));
         const auto d3dSleep = reinterpret_cast<PfnNvApiD3dSleep>(QueryNvApiFnSeh(qi, kNvApiIdD3dSleep));
@@ -978,7 +967,6 @@ bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
             g_nvapiInitialized = true;
         }
 
-        g_nvUnload         = nvUnload;
         g_setSleepMode     = setSleep;
         g_d3dSleep         = d3dSleep;
         g_setLatencyMarker = setMarker;
@@ -1039,11 +1027,6 @@ bool TryInitNvidiaReflex(IUnknown* pDevice) noexcept {
 
 bool IsNvidiaReflexAvailable() noexcept {
     return g_available.load(std::memory_order_acquire);
-}
-
-bool IsNvidiaReflexLimiterActive() noexcept {
-    return g_available.load(std::memory_order_acquire) &&
-           Config::Get().nvidiaReflex != ReflexMode::Off;
 }
 
 bool StepNvidiaReflexBeforeInput() noexcept {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "display/UnleashedShadows.h"
 #include "display/D3d11Helpers.h"
+#include "display/TemporalAa.h"
 
 #include "core/Config.h"
 #include "core/HookTransaction.h"
@@ -89,6 +90,7 @@ constexpr uintptr_t kOffDx11CtxVtblClearSrvs      = 0x0048ULL; // Dx11RenderCont
 constexpr uintptr_t kOffDx11CtxVtblDrawImmediate  = 0x00E0ULL; // Dx11RenderContext::drawImmediate
 
 constexpr uint32_t kFlagSampleTrans = 1U << 0;
+constexpr uint32_t kFlagTemporalTaa = 1U << 1;
 
 // Real astronomical solar angular diameter = 0.533 deg -> tan(0.2665 deg) = 0.0046513
 // (matches nighttime lunar disc ~0.52 deg as well).
@@ -115,10 +117,10 @@ struct alignas(16) PcssParamsCB {
     uint32_t flags           = 0U;
     float    tanHalfSunAngle = kTanHalfSunAngle;
 
-    float maxBlockerDistM = kMaxBlockerDistM;
-    float maxFilterPx     = kMaxFilterPx;
-    float minFilterPx     = kMinFilterPx;
-    float pad0            = 0.0f;
+    float    maxBlockerDistM = kMaxBlockerDistM;
+    float    maxFilterPx     = kMaxFilterPx;
+    float    minFilterPx     = kMinFilterPx;
+    uint32_t temporalPhase   = 0U;
 };
 static_assert(sizeof(PcssParamsCB) == 32, "PcssParamsCB size mismatch");
 
@@ -165,12 +167,12 @@ cbuffer FrostbiteGlobals : register(b0) {
 cbuffer PcssParams : register(b4) {
     uint  g_sliceIndex;
     uint  g_sliceCount;
-    uint  g_flags;             // bit0 = sample transparency shadowmap
+    uint  g_flags;             // bit0 = sample transparency shadowmap, bit1 = multi-frame TAA active
     float g_tanHalfSunAngle;   // tan(0.533 deg / 2) = 0.0046513
     float g_maxBlockerDistM;
     float g_maxFilterPx;       // calibrated at 4096 (24.0 -> 18.0 at 3072)
     float g_minFilterPx;
-    float g_pad0;
+    uint  g_temporalPhase;
 };
 
 Texture2D<float> g_shadowmapTexture : register(t0);
@@ -207,9 +209,43 @@ float InterleavedGradientNoise(float2 px) {
     return frac(52.9829189 * frac(dot(px, float2(0.06711056, 0.00583715))));
 }
 
+float TemporalIgnPhase(float2 px) {
+#if RU_TEMPORAL_TAA
+    return frac(InterleavedGradientNoise(px) + float(g_temporalPhase & 15u) * 0.61803399);
+#else
+    return InterleavedGradientNoise(px);
+#endif
+}
+
 float2 Rot2(float2 v, float s, float c) {
     return float2(v.x * c - v.y * s, v.x * s + v.y * c);
 }
+
+static const float2 kBlocker10[10] = {
+    float2( 0.0000000,  0.0000000), float2(-0.2855817,  0.2616163),
+    float2( 0.0437129, -0.4980855), float2( 0.3599573,  0.4695005),
+    float2(-0.6605659, -0.1168448), float2( 0.6257457, -0.3980482),
+    float2(-0.2092997,  0.7785844), float2(-0.3991572, -0.7685529),
+    float2( 0.8660114,  0.3162660), float2(-0.9009406,  0.3718952)
+};
+
+static const float2 kVogel14[14] = {
+    float2( 0.1889822,  0.0000000), float2(-0.2413606,  0.2211061),
+    float2( 0.0369441, -0.4209591), float2( 0.3042194,  0.3968004),
+    float2(-0.5582801, -0.0987519), float2( 0.5288516, -0.3364121),
+    float2(-0.1768905,  0.6580239), float2(-0.3373494, -0.6495457),
+    float2( 0.7319133,  0.2672935), float2(-0.7614338,  0.3143088),
+    float2( 0.3670614, -0.7843889), float2( 0.2712490,  0.8647847),
+    float2(-0.8175477, -0.4737856), float2( 0.9590766, -0.2108503)
+};
+
+static const float2 kVogel9[9] = {
+    float2( 0.2357023,  0.0000000), float2(-0.3010296,  0.2757678),
+    float2( 0.0460774, -0.5250282), float2( 0.3794283,  0.4948970),
+    float2(-0.6962976, -0.1231652), float2( 0.6595939, -0.4195796),
+    float2(-0.2206212,  0.8207000), float2(-0.4207486, -0.8101259),
+    float2( 0.9128562,  0.3333736)
+};
 
 static const float2 kBlocker16[16] = {
     float2( 0.0000000,  0.0000000), float2(-0.0643462,  0.0589464),
@@ -365,13 +401,23 @@ float4 PS_FastC2_4Tap(PSIn inp) : SV_Target0 {
     }
     float invRes = rcp(max((float)g_shadowmapDimensions.x, 1.0));
     float biasZ  = (0.45 * g_shadowBoxSize.x * invRes) * rcp(max(g_shadowBoxSize.z, 1.0));
-    // Unrotated 4-tap RGSS hardware-bilinear PCF: zero screen-space flicker under motion/SMAA T2x.
     float rad = 1.15 * invRes;
     float acc = 0.0;
+#if RU_TEMPORAL_TAA
+    float phi = TemporalIgnPhase(inp.svPos.xy) * 6.28318530718;
+    float sPhi, cPhi;
+    sincos(phi, sPhi, cPhi);
+    [unroll] for (int i = 0; i < 4; ++i) {
+        float2 off = Rot2(kRgss4[i], sPhi, cPhi) * rad;
+        acc += g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + off, sp.z - biasZ);
+    }
+#else
+    // Unrotated 4-tap RGSS hardware-bilinear PCF: zero screen-space flicker under motion/SMAA T2x.
     [unroll] for (int i = 0; i < 4; ++i) {
         float2 off = kRgss4[i] * rad;
         acc += g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + off, sp.z - biasZ);
     }
+#endif
     float vis = ApplyTransShadow(acc * 0.25, sp.xy);
     return float4(vis, vis, vis, alpha);
 }
@@ -415,13 +461,27 @@ float4 PS_FastC1_GatePcss(PSIn inp) : SV_Target0 {
         return float4(0.0, 0.0, 0.0, alpha);
     }
 
-    // Unrotated cache-coherent 3x3 blocker search (zero screen-space IGN jitter).
     // Do NOT early-return 1.0 when blockerCnt == 0: s5 < 4.999 already proved an edge is present,
     // and close contact shadows (< blockerEps) must fall through to minC1Px PCF rather than clipping white.
     float  blockerEps = (1.15 * texelWorld) * invBoxZ;
     float  blockerSum = 0.0;
     int    blockerCnt = 0;
     float2 bStep      = searchUv * 0.62;
+#if RU_TEMPORAL_TAA
+    float  phi = TemporalIgnPhase(inp.svPos.xy) * 6.28318530718;
+    float  sPhi, cPhi;
+    sincos(phi, sPhi, cPhi);
+    [unroll] for (int by = -1; by <= 1; ++by) {
+        [unroll] for (int bx = -1; bx <= 1; ++bx) {
+            float2 off = Rot2(float2((float)bx, (float)by) * bStep, sPhi, cPhi);
+            float  zS  = g_shadowmapTexture.SampleLevel(g_pointClampSampler, sp.xy + off, 0.0);
+            if (zS < sp.z - blockerEps) {
+                blockerSum += zS;
+                blockerCnt += 1;
+            }
+        }
+    }
+#else
     [unroll] for (int by = -1; by <= 1; ++by) {
         [unroll] for (int bx = -1; bx <= 1; ++bx) {
             float2 off = float2((float)bx, (float)by) * bStep;
@@ -432,6 +492,7 @@ float4 PS_FastC1_GatePcss(PSIn inp) : SV_Target0 {
             }
         }
     }
+#endif
 
     float minC1Px  = (g_sliceIndex == 0u) ? g_minFilterPx : max(g_minFilterPx, 2.25);
     float filterPx = minC1Px;
@@ -440,6 +501,15 @@ float4 PS_FastC1_GatePcss(PSIn inp) : SV_Target0 {
         filterPx   = clamp(max(0.0, (sp.z - avgB) * g_shadowBoxSize.z) * g_tanHalfSunAngle * (shadowRes * rcp(max(g_shadowBoxSize.x, 1.0))), minC1Px, maxFPx);
     }
 
+#if RU_TEMPORAL_TAA
+    float2 filterUv = filterPx * invRes;
+    float  acc      = 0.0;
+    [unroll] for (int p = 0; p < 9; ++p) {
+        float2 off = Rot2(kVogel9[p], sPhi, cPhi) * filterUv;
+        acc += g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + off, sp.z);
+    }
+    float vis = ApplyTransShadow(acc * (1.0 / 9.0), sp.xy);
+#else
     // Unrotated 4x4 smooth tent-weighted hardware-bilinear PCF: 0% IGN shimmer, coherent L1 cache,
     // softens C1 shadowmap rasterization staircases better than Stock 5x5 tent while keeping real PCSS.
     float2 stepUv = (filterPx * 0.58) * invRes;
@@ -453,6 +523,7 @@ float4 PS_FastC1_GatePcss(PSIn inp) : SV_Target0 {
         }
     }
     float vis = ApplyTransShadow(acc * (1.0 / 36.0), sp.xy);
+#endif
     return float4(vis, vis, vis, alpha);
 }
 
@@ -538,13 +609,27 @@ float4 PS_C0_Reconstruct(PSIn inp) : SV_Target0 {
         ComputePlane1Sided(px, zNdc, relW4, relWorld, geoN, dz_duv, sinTheta);
         float3 sp         = mul(g_shadowmapTransform, float4(relWorld + geoN * ((0.55 * texelWorld) * sinTheta), 1.0)).xyz;
         float  slopeBiasZ = (0.30 * texelWorld * sinTheta + 0.15 * texelWorld) * invBoxZ;
-        // Unrotated 5-tap quincunx hardware-bilinear contact PCF: zero IGN flicker under SMAA T2x.
         float2 qOff = (max(maxF, g_minFilterPx) * 0.58) * invRes;
-        float  cC   = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy,                            sp.z - slopeBiasZ);
-        float  c00  = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + float2(-qOff.x, -qOff.y), sp.z + min(dot(float2(-qOff.x, -qOff.y), dz_duv), 0.0) - slopeBiasZ);
-        float  c10  = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + float2( qOff.x, -qOff.y), sp.z + min(dot(float2( qOff.x, -qOff.y), dz_duv), 0.0) - slopeBiasZ);
-        float  c01  = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + float2(-qOff.x,  qOff.y), sp.z + min(dot(float2(-qOff.x,  qOff.y), dz_duv), 0.0) - slopeBiasZ);
-        float  c11  = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + float2( qOff.x,  qOff.y), sp.z + min(dot(float2( qOff.x,  qOff.y), dz_duv), 0.0) - slopeBiasZ);
+#if RU_TEMPORAL_TAA
+        float  phiQ = TemporalIgnPhase(inp.svPos.xy) * 6.28318530718;
+        float  sQ, cQ;
+        sincos(phiQ, sQ, cQ);
+        float2 o00 = Rot2(float2(-qOff.x, -qOff.y), sQ, cQ);
+        float2 o10 = Rot2(float2( qOff.x, -qOff.y), sQ, cQ);
+        float2 o01 = Rot2(float2(-qOff.x,  qOff.y), sQ, cQ);
+        float2 o11 = Rot2(float2( qOff.x,  qOff.y), sQ, cQ);
+#else
+        // Unrotated 5-tap quincunx hardware-bilinear contact PCF: zero IGN flicker under SMAA T2x.
+        float2 o00 = float2(-qOff.x, -qOff.y);
+        float2 o10 = float2( qOff.x, -qOff.y);
+        float2 o01 = float2(-qOff.x,  qOff.y);
+        float2 o11 = float2( qOff.x,  qOff.y);
+#endif
+        float  cC   = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy,       sp.z - slopeBiasZ);
+        float  c00  = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + o00, sp.z + min(dot(o00, dz_duv), 0.0) - slopeBiasZ);
+        float  c10  = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + o10, sp.z + min(dot(o10, dz_duv), 0.0) - slopeBiasZ);
+        float  c01  = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + o01, sp.z + min(dot(o01, dz_duv), 0.0) - slopeBiasZ);
+        float  c11  = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + o11, sp.z + min(dot(o11, dz_duv), 0.0) - slopeBiasZ);
         vis = cC * 0.24 + (c00 + c10 + c01 + c11) * 0.19;
     }
 
@@ -787,7 +872,7 @@ void CS_C0_HalfPcss(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     float  maxFPx          = GetEffectiveMaxFilterPx(shadowRes);
     float3 sp              = mul(g_shadowmapTransform, float4(relWorld + geoN * ((0.55 * texelWorld) * sinTheta), 1.0)).xyz;
     float  slopeBiasZ      = (0.30 * texelWorld * sinTheta + 0.15 * texelWorld) * invBoxZ;
-    float  phi             = InterleavedGradientNoise(float2(halfPx)) * 6.28318530718;
+    float  phi             = TemporalIgnPhase(float2(halfPx)) * 6.28318530718;
     float  sPhi, cPhi;
     sincos(phi, sPhi, cPhi);
 
@@ -798,6 +883,36 @@ void CS_C0_HalfPcss(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
     float blockerSum = 0.0;
     int   blockerCnt = 0;
+#if RU_TEMPORAL_TAA
+    [unroll] for (int b = 0; b < 10; ++b) {
+        float2 off = Rot2(kBlocker10[b], sPhi, cPhi) * searchUv;
+        float  zS  = g_shadowmapTexture.SampleLevel(g_pointClampSampler, sp.xy + off, 0.0);
+        if (zS < sp.z + min(dot(off, dz_duv), 0.0) - blockerEps) {
+            blockerSum += zS;
+            blockerCnt += 1;
+        }
+    }
+    if (blockerCnt == 0) {
+        u_halfOut[halfPx] = float2(1.0, 0.0);
+        return;
+    }
+
+    float avgB     = blockerSum * rcp((float)blockerCnt);
+    float filterPx = clamp(max(0.0, (sp.z - avgB) * g_shadowBoxSize.z) * g_tanHalfSunAngle * (shadowRes * rcp(max(g_shadowBoxSize.x, 1.0))), g_minFilterPx, maxFPx);
+    float normF    = saturate(filterPx * rcp(maxFPx));
+    if (blockerCnt == 10 && filterPx <= clampedSearchPx * 0.72) {
+        u_halfOut[halfPx] = float2(0.0, normF);
+        return;
+    }
+
+    float2 filterUv = filterPx * invRes;
+    float  acc      = 0.0;
+    [unroll] for (int p = 0; p < 14; ++p) {
+        float2 off = Rot2(kVogel14[p], sPhi, cPhi) * filterUv;
+        acc += g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + off, sp.z + min(dot(off, dz_duv), 0.0) - slopeBiasZ);
+    }
+    u_halfOut[halfPx] = float2(acc * (1.0 / 14.0), normF);
+#else
     [unroll] for (int b = 0; b < 16; ++b) {
         float2 off = Rot2(kBlocker16[b], sPhi, cPhi) * searchUv;
         float  zS  = g_shadowmapTexture.SampleLevel(g_pointClampSampler, sp.xy + off, 0.0);
@@ -826,6 +941,7 @@ void CS_C0_HalfPcss(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
         acc += g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + off, sp.z + min(dot(off, dz_duv), 0.0) - slopeBiasZ);
     }
     u_halfOut[halfPx] = float2(acc * (1.0 / 24.0), normF);
+#endif
 }
 
 [numthreads(8, 8, 1)]
@@ -862,12 +978,20 @@ void CS_C0_HalfBilateral(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) 
     float  maxFPx    = GetEffectiveMaxFilterPx(max((float)g_shadowmapDimensions.x, 1.0));
     float  filterPx  = cVal.y * maxFPx;
     float  dC        = gs_hd[ly][lx];
+#if RU_TEMPORAL_TAA
+    float  invDRange = rcp(max(dC * 0.012, 0.020));
+    float  minSoftPx = 1.75;
+    float  crossWeight = 0.18;
+#else
     float  invDRange = rcp(max(dC * 0.015, 0.025));
+    float  minSoftPx = 1.35;
+    float  crossWeight = 0.30;
+#endif
 
     // Prevent isolated blockerCnt==0 misses (vis=1, filterPx=0) inside soft foliage from skipping denoise
     // and leaving bright white 2x2 stipple dots on curved fenders/roofs.
     float effFilterPx = filterPx;
-    if (filterPx <= 1.35 && cVal.x > 0.99) {
+    if (filterPx <= minSoftPx && cVal.x > 0.99) {
         float nF = 0.0;
         if (abs(gs_hd[ly][lx - 1u] - dC) * invDRange < 1.0) nF = max(nF, gs_hv[ly][lx - 1u].y);
         if (abs(gs_hd[ly][lx + 1u] - dC) * invDRange < 1.0) nF = max(nF, gs_hv[ly][lx + 1u].y);
@@ -876,14 +1000,14 @@ void CS_C0_HalfBilateral(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) 
         effFilterPx = max(effFilterPx, nF * maxFPx);
     }
 
-    if (effFilterPx <= 1.35) {
+    if (effFilterPx <= minSoftPx) {
         u_halfOut[hp] = cVal;
         return;
     }
 
-    // Crisp 5-tap axial cross bilateral with tight squared depth rejection (1.5% / 2.5 cm):
+    // Crisp 5-tap axial cross bilateral with tight squared depth rejection:
     // eliminates 6x6 diagonal box blotchiness while preserving taillight, exhaust, and fine leaf detail.
-    float softBlend = saturate((effFilterPx - 1.35) * 0.5);
+    float softBlend = saturate((effFilterPx - minSoftPx) * 0.5);
     float wSum      = 1.0;
     float vSum      = cVal.x;
     float fSum      = cVal.y;
@@ -893,7 +1017,7 @@ void CS_C0_HalfBilateral(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) 
         float  dn = gs_hd[ly + kCross4[i].y][lx + kCross4[i].x];
         float2 nv = gs_hv[ly + kCross4[i].y][lx + kCross4[i].x];
         float  dW = saturate(1.0 - abs(dn - dC) * invDRange);
-        float  w  = 0.30 * (dW * dW) * softBlend;
+        float  w  = crossWeight * (dW * dW) * softBlend;
         vSum += nv.x * w;
         fSum += nv.y * w;
         wSum += w;
@@ -1025,18 +1149,18 @@ const ID3D11Device* g_failedDevice      = nullptr;
 struct ShadowD3dState {
     ID3D11Device* device = nullptr;
 
-    // Indexed by transEnable ? 1 : 0
+    // Indexed by [transEnable ? 1 : 0] (and [temporalTaa ? 1 : 0] where temporal-coupled)
     ID3D11PixelShader*   psFastC3[2]{};
-    ID3D11PixelShader*   psFastC2[2]{};
-    ID3D11PixelShader*   psFastC1[2]{};
-    ID3D11PixelShader*   psReconstruct[2]{};
+    ID3D11PixelShader*   psFastC2[2][2]{};
+    ID3D11PixelShader*   psFastC1[2][2]{};
+    ID3D11PixelShader*   psReconstruct[2][2]{};
     ID3D11PixelShader*   psStockFast[2]{};
     ID3D11ComputeShader* csClassify[2]{};
-    ID3D11ComputeShader* csHalfPcss[2]{};
+    ID3D11ComputeShader* csHalfPcss[2][2]{};
 
     // Trans-independent compute shaders
-    ID3D11ComputeShader* csDilate    = nullptr;
-    ID3D11ComputeShader* csHalfBilat = nullptr;
+    ID3D11ComputeShader* csDilate       = nullptr;
+    ID3D11ComputeShader* csHalfBilat[2]{};
 
     ID3D11Buffer*       cbParams   = nullptr;
     ID3D11SamplerState* pointClamp = nullptr;
@@ -1140,14 +1264,17 @@ void ReleaseIntermediateTargetsLocked() noexcept {
 
 void ReleasePcssShadersLocked() noexcept {
     ReleaseIntermediateTargetsLocked();
-    SafeRelease(g_d3d.csHalfBilat);
+    SafeRelease(g_d3d.csHalfBilat[0]);
+    SafeRelease(g_d3d.csHalfBilat[1]);
     SafeRelease(g_d3d.csDilate);
     for (int i = 0; i < 2; ++i) {
-        SafeRelease(g_d3d.csHalfPcss[i]);
+        for (int j = 0; j < 2; ++j) {
+            SafeRelease(g_d3d.csHalfPcss[i][j]);
+            SafeRelease(g_d3d.psReconstruct[i][j]);
+            SafeRelease(g_d3d.psFastC1[i][j]);
+            SafeRelease(g_d3d.psFastC2[i][j]);
+        }
         SafeRelease(g_d3d.csClassify[i]);
-        SafeRelease(g_d3d.psReconstruct[i]);
-        SafeRelease(g_d3d.psFastC1[i]);
-        SafeRelease(g_d3d.psFastC2[i]);
         SafeRelease(g_d3d.psFastC3[i]);
     }
 }
@@ -1234,9 +1361,11 @@ bool CompileShadowShaderLocked(
     const char* entry,
     const char* target,
     bool hasTransSlot,
+    bool temporalTaa,
     ID3DBlob*& outBlob) noexcept {
-    const D3D_SHADER_MACRO defines[2] = {
+    const D3D_SHADER_MACRO defines[3] = {
         {"RU_HAS_TRANS_SLOT", hasTransSlot ? "1" : "0"},
+        {"RU_TEMPORAL_TAA", temporalTaa ? "1" : "0"},
         {nullptr, nullptr},
     };
     return CompileHlslShader("UnleashedShadows", src, srcLen, entry, entry, target, outBlob, defines);
@@ -1247,9 +1376,10 @@ bool CreatePSLocked(
     const std::string& src,
     const char* entry,
     bool hasTransSlot,
+    bool temporalTaa,
     ID3D11PixelShader*& outPs) noexcept {
     ID3DBlob* blob = nullptr;
-    if (!CompileShadowShaderLocked(src.data(), src.size(), entry, "ps_5_0", hasTransSlot, blob)) {
+    if (!CompileShadowShaderLocked(src.data(), src.size(), entry, "ps_5_0", hasTransSlot, temporalTaa, blob)) {
         return false;
     }
     const HRESULT hr = dev->CreatePixelShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outPs);
@@ -1262,9 +1392,10 @@ bool CreateCSLocked(
     const std::string& src,
     const char* entry,
     bool hasTransSlot,
+    bool temporalTaa,
     ID3D11ComputeShader*& outCs) noexcept {
     ID3DBlob* blob = nullptr;
-    if (!CompileShadowShaderLocked(src.data(), src.size(), entry, "cs_5_0", hasTransSlot, blob)) {
+    if (!CompileShadowShaderLocked(src.data(), src.size(), entry, "cs_5_0", hasTransSlot, temporalTaa, blob)) {
         return false;
     }
     const HRESULT hr = dev->CreateComputeShader(blob->GetBufferPointer(), blob->GetBufferSize(), nullptr, &outCs);
@@ -1278,9 +1409,11 @@ void PrecompileShadowShaderAsync(
     const char* entry,
     const char* target,
     bool hasTransSlot,
+    bool temporalTaa,
     bool highPriority) noexcept {
-    const D3D_SHADER_MACRO defines[2] = {
+    const D3D_SHADER_MACRO defines[3] = {
         {"RU_HAS_TRANS_SLOT", hasTransSlot ? "1" : "0"},
+        {"RU_TEMPORAL_TAA", temporalTaa ? "1" : "0"},
         {nullptr, nullptr},
     };
     PrecompileHlslShaderAsync("UnleashedShadows", src, srcLen, entry, entry, target, defines,
@@ -1291,7 +1424,7 @@ void PrecompileStockShadowShadersAsync() noexcept {
     for (int t = 0; t < 2; ++t) {
         PrecompileShadowShaderAsync(
             kStockTentFastHlsl, sizeof(kStockTentFastHlsl) - 1,
-            "PS_StockTentFast", "ps_5_0", t != 0, /*highPriority=*/true);
+            "PS_StockTentFast", "ps_5_0", t != 0, false, /*highPriority=*/true);
     }
 }
 
@@ -1313,15 +1446,19 @@ void PrecompilePcssShadowShadersAsync() noexcept {
 
     for (int t = 0; t < 2; ++t) {
         const bool hasTrans = (t != 0);
-        PrecompileShadowShaderAsync(psSrc.data(), psSrc.size(), "PS_FastC3_1Tap", "ps_5_0", hasTrans, true);
-        PrecompileShadowShaderAsync(psSrc.data(), psSrc.size(), "PS_FastC2_4Tap", "ps_5_0", hasTrans, true);
-        PrecompileShadowShaderAsync(psSrc.data(), psSrc.size(), "PS_FastC1_GatePcss", "ps_5_0", hasTrans, true);
-        PrecompileShadowShaderAsync(psSrc.data(), psSrc.size(), "PS_C0_Reconstruct", "ps_5_0", hasTrans, true);
-        PrecompileShadowShaderAsync(tileCsSrc.data(), tileCsSrc.size(), "CS_ClassifyQtr5_Core", "cs_5_0", hasTrans, true);
-        PrecompileShadowShaderAsync(halfCsSrc.data(), halfCsSrc.size(), "CS_C0_HalfPcss", "cs_5_0", hasTrans, true);
+        PrecompileShadowShaderAsync(psSrc.data(), psSrc.size(), "PS_FastC3_1Tap", "ps_5_0", hasTrans, false, true);
+        PrecompileShadowShaderAsync(tileCsSrc.data(), tileCsSrc.size(), "CS_ClassifyQtr5_Core", "cs_5_0", hasTrans, false, true);
+        for (int tm = 0; tm < 2; ++tm) {
+            const bool temporalTaa = (tm != 0);
+            PrecompileShadowShaderAsync(psSrc.data(), psSrc.size(), "PS_FastC2_4Tap", "ps_5_0", hasTrans, temporalTaa, true);
+            PrecompileShadowShaderAsync(psSrc.data(), psSrc.size(), "PS_FastC1_GatePcss", "ps_5_0", hasTrans, temporalTaa, true);
+            PrecompileShadowShaderAsync(psSrc.data(), psSrc.size(), "PS_C0_Reconstruct", "ps_5_0", hasTrans, temporalTaa, true);
+            PrecompileShadowShaderAsync(halfCsSrc.data(), halfCsSrc.size(), "CS_C0_HalfPcss", "cs_5_0", hasTrans, temporalTaa, true);
+        }
     }
-    PrecompileShadowShaderAsync(tileCsSrc.data(), tileCsSrc.size(), "CS_DilateTile3x3_Core", "cs_5_0", false, true);
-    PrecompileShadowShaderAsync(halfCsSrc.data(), halfCsSrc.size(), "CS_C0_HalfBilateral", "cs_5_0", false, true);
+    PrecompileShadowShaderAsync(tileCsSrc.data(), tileCsSrc.size(), "CS_DilateTile3x3_Core", "cs_5_0", false, false, true);
+    PrecompileShadowShaderAsync(halfCsSrc.data(), halfCsSrc.size(), "CS_C0_HalfBilateral", "cs_5_0", false, false, true);
+    PrecompileShadowShaderAsync(halfCsSrc.data(), halfCsSrc.size(), "CS_C0_HalfBilateral", "cs_5_0", false, true, true);
 }
 
 bool InitializeCoreShadersLocked(ID3D11Device* dev) noexcept {
@@ -1329,7 +1466,7 @@ bool InitializeCoreShadersLocked(ID3D11Device* dev) noexcept {
 
     bool ok = true;
     for (int t = 0; t < 2 && ok; ++t) {
-        ok = ok && CreatePSLocked(dev, stockSrc, "PS_StockTentFast", t != 0, g_d3d.psStockFast[t]);
+        ok = ok && CreatePSLocked(dev, stockSrc, "PS_StockTentFast", t != 0, false, g_d3d.psStockFast[t]);
     }
 
     if (ok) {
@@ -1375,15 +1512,19 @@ bool InitializePcssShadersLocked(ID3D11Device* dev) noexcept {
     bool ok = true;
     for (int t = 0; t < 2 && ok; ++t) {
         const bool hasTrans = (t != 0);
-        ok = ok && CreatePSLocked(dev, psSrc, "PS_FastC3_1Tap", hasTrans, g_d3d.psFastC3[t]);
-        ok = ok && CreatePSLocked(dev, psSrc, "PS_FastC2_4Tap", hasTrans, g_d3d.psFastC2[t]);
-        ok = ok && CreatePSLocked(dev, psSrc, "PS_FastC1_GatePcss", hasTrans, g_d3d.psFastC1[t]);
-        ok = ok && CreatePSLocked(dev, psSrc, "PS_C0_Reconstruct", hasTrans, g_d3d.psReconstruct[t]);
-        ok = ok && CreateCSLocked(dev, tileCsSrc, "CS_ClassifyQtr5_Core", hasTrans, g_d3d.csClassify[t]);
-        ok = ok && CreateCSLocked(dev, halfCsSrc, "CS_C0_HalfPcss", hasTrans, g_d3d.csHalfPcss[t]);
+        ok = ok && CreatePSLocked(dev, psSrc, "PS_FastC3_1Tap", hasTrans, false, g_d3d.psFastC3[t]);
+        ok = ok && CreateCSLocked(dev, tileCsSrc, "CS_ClassifyQtr5_Core", hasTrans, false, g_d3d.csClassify[t]);
+        for (int tm = 0; tm < 2 && ok; ++tm) {
+            const bool temporalTaa = (tm != 0);
+            ok = ok && CreatePSLocked(dev, psSrc, "PS_FastC2_4Tap", hasTrans, temporalTaa, g_d3d.psFastC2[t][tm]);
+            ok = ok && CreatePSLocked(dev, psSrc, "PS_FastC1_GatePcss", hasTrans, temporalTaa, g_d3d.psFastC1[t][tm]);
+            ok = ok && CreatePSLocked(dev, psSrc, "PS_C0_Reconstruct", hasTrans, temporalTaa, g_d3d.psReconstruct[t][tm]);
+            ok = ok && CreateCSLocked(dev, halfCsSrc, "CS_C0_HalfPcss", hasTrans, temporalTaa, g_d3d.csHalfPcss[t][tm]);
+        }
     }
-    ok = ok && CreateCSLocked(dev, tileCsSrc, "CS_DilateTile3x3_Core", false, g_d3d.csDilate);
-    ok = ok && CreateCSLocked(dev, halfCsSrc, "CS_C0_HalfBilateral", false, g_d3d.csHalfBilat);
+    ok = ok && CreateCSLocked(dev, tileCsSrc, "CS_DilateTile3x3_Core", false, false, g_d3d.csDilate);
+    ok = ok && CreateCSLocked(dev, halfCsSrc, "CS_C0_HalfBilateral", false, false, g_d3d.csHalfBilat[0]);
+    ok = ok && CreateCSLocked(dev, halfCsSrc, "CS_C0_HalfBilateral", false, true, g_d3d.csHalfBilat[1]);
     return ok;
 }
 
@@ -1391,6 +1532,7 @@ bool AcquireD3dSnapshot(
     ID3D11Device* dev,
     bool pcssMode,
     bool transEnable,
+    bool temporalTaa,
     uint32_t sliceIndex,
     bool wantC0Compute,
     uint32_t depthW,
@@ -1428,13 +1570,13 @@ bool AcquireD3dSnapshot(
 
     if (ready && pcssMode) {
         const bool pcssReady =
-            (g_d3d.psReconstruct[0] != nullptr && g_d3d.psReconstruct[1] != nullptr &&
-             g_d3d.psFastC1[0] != nullptr && g_d3d.psFastC1[1] != nullptr &&
-             g_d3d.psFastC2[0] != nullptr && g_d3d.psFastC2[1] != nullptr &&
+            (g_d3d.psReconstruct[0][0] != nullptr && g_d3d.psReconstruct[1][1] != nullptr &&
+             g_d3d.psFastC1[0][0] != nullptr && g_d3d.psFastC1[1][1] != nullptr &&
+             g_d3d.psFastC2[0][0] != nullptr && g_d3d.psFastC2[1][1] != nullptr &&
              g_d3d.psFastC3[0] != nullptr && g_d3d.psFastC3[1] != nullptr &&
              g_d3d.csClassify[0] != nullptr && g_d3d.csClassify[1] != nullptr &&
-             g_d3d.csHalfPcss[0] != nullptr && g_d3d.csHalfPcss[1] != nullptr &&
-             g_d3d.csDilate != nullptr && g_d3d.csHalfBilat != nullptr);
+             g_d3d.csHalfPcss[0][0] != nullptr && g_d3d.csHalfPcss[1][1] != nullptr &&
+             g_d3d.csDilate != nullptr && g_d3d.csHalfBilat[0] != nullptr && g_d3d.csHalfBilat[1] != nullptr);
         if (!pcssReady) {
             if (!g_pcssCompileFailed) {
                 if (!InitializePcssShadersLocked(dev)) {
@@ -1451,25 +1593,26 @@ bool AcquireD3dSnapshot(
     }
 
     if (ready) {
-        const int t = transEnable ? 1 : 0;
+        const int t  = transEnable ? 1 : 0;
+        const int tm = temporalTaa ? 1 : 0;
         if (!pcssMode) {
             out.ps = g_d3d.psStockFast[t];
         } else if (sliceIndex >= 3u) {
             out.ps = g_d3d.psFastC3[t];
         } else if (sliceIndex == 2u) {
-            out.ps = g_d3d.psFastC2[t];
+            out.ps = g_d3d.psFastC2[t][tm];
         } else if (sliceIndex == 1u) {
-            out.ps = g_d3d.psFastC1[t];
+            out.ps = g_d3d.psFastC1[t][tm];
         } else {
-            out.ps           = g_d3d.psReconstruct[t];
-            out.psFallbackC1 = g_d3d.psFastC1[t];
+            out.ps           = g_d3d.psReconstruct[t][tm];
+            out.psFallbackC1 = g_d3d.psFastC1[t][tm];
             out.psFallbackC1->AddRef();
 
             if (wantC0Compute && EnsureIntermediateTargetsLocked(dev, depthW, depthH)) {
                 out.csClassify   = g_d3d.csClassify[t];
                 out.csDilate     = g_d3d.csDilate;
-                out.csHalfPcss   = g_d3d.csHalfPcss[t];
-                out.csHalfBilat  = g_d3d.csHalfBilat;
+                out.csHalfPcss   = g_d3d.csHalfPcss[t][tm];
+                out.csHalfBilat  = g_d3d.csHalfBilat[tm];
                 out.tileSrvA     = g_d3d.tileSrvA;
                 out.tileUavA     = g_d3d.tileUavA;
                 out.tileSrvB     = g_d3d.tileSrvB;
@@ -1634,6 +1777,8 @@ bool ExecuteSinglePassPcssDrawSeh(
     ID3D11PixelShader* ps,
     ID3D11Buffer* cbParams,
     ID3D11SamplerState* pointClamp,
+    bool temporalTaa,
+    uint32_t temporalPhase,
     bool& outDrawSubmitted) noexcept {
     outDrawSubmitted = false;
 
@@ -1652,11 +1797,12 @@ bool ExecuteSinglePassPcssDrawSeh(
             PcssParamsCB cb{};
             cb.sliceIndex      = sc.sliceIndex;
             cb.sliceCount      = sc.sliceCount;
-            cb.flags           = sc.hasTransTex ? kFlagSampleTrans : 0U;
+            cb.flags           = (sc.hasTransTex ? kFlagSampleTrans : 0U) | (temporalTaa ? kFlagTemporalTaa : 0U);
             cb.tanHalfSunAngle = kTanHalfSunAngle;
             cb.maxBlockerDistM = kMaxBlockerDistM;
             cb.maxFilterPx     = kMaxFilterPx;
             cb.minFilterPx     = kMinFilterPx;
+            cb.temporalPhase   = temporalTaa ? (temporalPhase % 16u) : 0U;
             std::memcpy(mapped.pData, &cb, sizeof(cb));
             sc.d3dCtx->Unmap(cbParams, 0);
 
@@ -1718,6 +1864,8 @@ bool ExecuteSinglePassPcssDrawSeh(
 bool ExecuteC0TieredDrawSeh(
     const ShadowSliceContext& sc,
     const ShadowD3dSnapshot& snap,
+    bool temporalTaa,
+    uint32_t temporalPhase,
     bool& outDrawSubmitted) noexcept {
     outDrawSubmitted = false;
 
@@ -1766,11 +1914,12 @@ bool ExecuteC0TieredDrawSeh(
                     PcssParamsCB cb{};
                     cb.sliceIndex      = sc.sliceIndex;
                     cb.sliceCount      = sc.sliceCount;
-                    cb.flags           = sc.hasTransTex ? kFlagSampleTrans : 0U;
+                    cb.flags           = (sc.hasTransTex ? kFlagSampleTrans : 0U) | (temporalTaa ? kFlagTemporalTaa : 0U);
                     cb.tanHalfSunAngle = kTanHalfSunAngle;
                     cb.maxBlockerDistM = kMaxBlockerDistM;
                     cb.maxFilterPx     = kMaxFilterPx;
                     cb.minFilterPx     = kMinFilterPx;
+                    cb.temporalPhase   = temporalTaa ? (temporalPhase % 16u) : 0U;
                     std::memcpy(mapped.pData, &cb, sizeof(cb));
                     sc.d3dCtx->Unmap(snap.cbParams, 0u);
 
@@ -1991,6 +2140,8 @@ void OnDrawShadowAccumSliceMid(SafetyHookContext& ctx) {
     }
 
     const bool pcssMode = g_enabled.load(std::memory_order_acquire);
+    const bool temporalTaa = pcssMode && ru::display::IsMultiFrameTaaActive();
+    const uint32_t temporalPhase = temporalTaa ? (ru::display::GetTemporalFrameIndex() % 16u) : 0u;
 
     ShadowSliceContext sc{};
     if (!ExtractSliceContextSeh(ctx, sc)) {
@@ -2015,7 +2166,7 @@ void OnDrawShadowAccumSliceMid(SafetyHookContext& ctx) {
 
     ShadowD3dSnapshot snap{};
     const bool ready = AcquireD3dSnapshot(
-        dev, pcssMode, sc.transEnable, sc.sliceIndex, haveDepthDims, depthW, depthH, snap);
+        dev, pcssMode, sc.transEnable, temporalTaa, sc.sliceIndex, haveDepthDims, depthW, depthH, snap);
     dev->Release();
     if (!ready) {
         return;
@@ -2029,14 +2180,16 @@ void OnDrawShadowAccumSliceMid(SafetyHookContext& ctx) {
         ok = ExecuteStockFastDrawSeh(sc, snap.ps, drawSubmitted);
     } else if (sc.sliceIndex == 0u) {
         if (snap.hasC0Targets) {
-            ok           = ExecuteC0TieredDrawSeh(sc, snap, drawSubmitted);
+            ok           = ExecuteC0TieredDrawSeh(sc, snap, temporalTaa, temporalPhase, drawSubmitted);
             usedC0Tiered = ok;
         }
         if (!ok && !drawSubmitted && snap.psFallbackC1 != nullptr) {
-            ok = ExecuteSinglePassPcssDrawSeh(sc, snap.psFallbackC1, snap.cbParams, snap.pointClamp, drawSubmitted);
+            ok = ExecuteSinglePassPcssDrawSeh(
+                sc, snap.psFallbackC1, snap.cbParams, snap.pointClamp, temporalTaa, temporalPhase, drawSubmitted);
         }
     } else {
-        ok = ExecuteSinglePassPcssDrawSeh(sc, snap.ps, snap.cbParams, snap.pointClamp, drawSubmitted);
+        ok = ExecuteSinglePassPcssDrawSeh(
+            sc, snap.ps, snap.cbParams, snap.pointClamp, temporalTaa, temporalPhase, drawSubmitted);
     }
 
     snap.Release();
@@ -2048,9 +2201,13 @@ void OnDrawShadowAccumSliceMid(SafetyHookContext& ctx) {
             if (prevLogged != wantState) {
                 if (wantState == 1) {
                     log::Info(
-                        "UnleashedShadows: active tiered PCSS (C0 half-res 16x24 + 5-tap cross R16F bilateral @ %ux%u, "
-                        "C1 3x3+4x4 tent-PCSS, C2 4-tap RGSS, C3 1-tap, transSlot=%d, slices=%u).",
-                        depthW, depthH, sc.transEnable ? 1 : 0, sc.sliceCount);
+                        "UnleashedShadows: active tiered PCSS (C0 half-res %s + 5-tap cross R16F bilateral @ %ux%u, "
+                        "C1 %s, C2 4-tap %s, C3 1-tap, transSlot=%d, slices=%u).",
+                        temporalTaa ? "10x14 TAA" : "16x24",
+                        depthW, depthH,
+                        temporalTaa ? "3x3+9-Vogel TAA" : "3x3+4x4 tent-PCSS",
+                        temporalTaa ? "rotated-RGSS" : "RGSS",
+                        sc.transEnable ? 1 : 0, sc.sliceCount);
                 } else if (wantState == 2) {
                     log::Info(
                         "UnleashedShadows: active single-pass PCSS fallback (transSlot=%d, slices=%u).",
@@ -2082,6 +2239,12 @@ void InstallUnleashedShadows() noexcept {
     }
     ru::events::RegisterOnWorldRenderSettingsSync([](const ru::events::WorldRenderSyncEvent& evt) {
         SetUnleashedShadowsEnabled(evt.wantUnleashedShadows);
+    });
+    ru::events::RegisterOnCleanExit([]() {
+        g_shuttingDown.store(true, std::memory_order_release);
+        AcquireSRWLockExclusive(&g_d3dLock);
+        ReleaseAllD3dResourcesLocked();
+        ReleaseSRWLockExclusive(&g_d3dLock);
     });
     if (!mem::IsMainExecutableRivalsX64()) {
         g_installed.store(false, std::memory_order_release);

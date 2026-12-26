@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "display/DisplayHub.h"
 #include "display/AntiLag2.h"
+#include "display/FsrDx12Bridge.h"
 #include "display/NvidiaReflex.h"
 
 #include "core/Callbacks.h"
@@ -192,6 +193,7 @@ std::atomic<UINT> g_swapChainAddedFlags{0u};
 std::atomic<bool> g_loggedTearingPresent{false};
 std::atomic<bool> g_loggedTearingRetryFallback{false};
 std::atomic<bool> g_loggedDeviceRemoved{false};
+std::atomic<bool> g_probedFsrCapabilities{false};
 std::atomic<uint32_t> g_desiredWindowedWidth{0};
 std::atomic<uint32_t> g_desiredWindowedHeight{0};
 std::atomic<bool> g_pendingWindowApplyAfterFsExit{false};
@@ -212,7 +214,6 @@ SRWLOCK               g_wndProcLock = SRWLOCK_INIT;
 HWND                  g_subclassedHwnd = nullptr;
 WNDPROC               g_origGameWndProc = nullptr;
 bool                  g_subclassedUnicode = false;
-std::atomic<uint32_t> g_activeWndProcCalls{0};
 
 // One-shot first-boot foreground focus recovery:
 // Vanilla NFS14.exe only calls SetForegroundWindow inside its exclusive-fullscreen path (0x140343F42),
@@ -231,7 +232,6 @@ std::atomic<ULONGLONG> g_nextInitialBootFocusTick{0};
 using RebuildDefaultRenderTargetFn = void(__fastcall*)(void* dx11RenderDevice, void* dx11Screen);
 
 void OnPostEnterFullscreenMid(SafetyHookContext& ctx) noexcept {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
     // eax holds HRESULT returned by SetFullscreenState(TRUE); rbx = Dx11RenderDevice*, rdi = Dx11Screen*.
     // Frostbite sets Dx11Screen+0x14 (m_isFullscreen) strictly on hr == S_OK, not SUCCEEDED(hr);
     // positive codes like DXGI_STATUS_MODE_CHANGE_IN_PROGRESS or DXGI_STATUS_OCCLUDED mean not exclusive yet.
@@ -452,11 +452,6 @@ void RequestFullscreenTaskbarStyleOnOwnerThread(HWND hwnd) noexcept {
 }
 
 LRESULT CALLBACK Hooked_GameWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-    struct ScopedWndProcCall {
-        ScopedWndProcCall() noexcept { g_activeWndProcCalls.fetch_add(1u, std::memory_order_acq_rel); }
-        ~ScopedWndProcCall() noexcept { g_activeWndProcCalls.fetch_sub(1u, std::memory_order_release); }
-    } callGuard;
-
     auto getOrigProc = [&](bool& outUnicode) noexcept -> WNDPROC {
         AcquireSRWLockShared(&g_wndProcLock);
         WNDPROC proc = (g_subclassedHwnd == hwnd) ? g_origGameWndProc : nullptr;
@@ -1080,7 +1075,6 @@ void ApplyWindowedMode(
 }
 
 void __fastcall Hooked_ApplyWindowedMove(int width, int height) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
     const Config cfg = ru::Config::Get();
     const WindowMode mode = cfg.windowMode;
     const HWND hwnd = ResolveGameWindowHwnd();
@@ -1122,7 +1116,6 @@ HRESULT STDMETHODCALLTYPE Hooked_SetFullscreenState(
     IDXGISwapChain* pSwapChain,
     BOOL Fullscreen,
     IDXGIOutput* pTarget) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
     const IDXGISwapChain* primary = g_primarySwapChain.load(std::memory_order_acquire);
     const bool isPrimary = (primary == nullptr || pSwapChain == primary);
     if (!isPrimary) {
@@ -1251,7 +1244,6 @@ HRESULT STDMETHODCALLTYPE Hooked_ResizeBuffers(
     UINT Height,
     DXGI_FORMAT NewFormat,
     UINT SwapChainFlags) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
     const IDXGISwapChain* primary = g_primarySwapChain.load(std::memory_order_acquire);
     const bool isPrimary = (primary == nullptr || pSwapChain == primary);
     if (!isPrimary) {
@@ -1282,7 +1274,6 @@ HRESULT STDMETHODCALLTYPE Hooked_ResizeBuffers(
 HRESULT STDMETHODCALLTYPE Hooked_ResizeTarget(
     IDXGISwapChain* pSwapChain,
     const DXGI_MODE_DESC* pNewTargetParameters) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
     const IDXGISwapChain* primary = g_primarySwapChain.load(std::memory_order_acquire);
     const bool isPrimary = (primary == nullptr || pSwapChain == primary);
     if (!isPrimary) {
@@ -1418,13 +1409,22 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
     IDXGISwapChain* pSwapChain,
     UINT SyncInterval,
     UINT Flags) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
     const IDXGISwapChain* primary = g_primarySwapChain.load(std::memory_order_acquire);
     const bool isPrimary = (primary == nullptr || pSwapChain == primary);
     if (!isPrimary) {
         return (*g_presentHook)
                    ? g_presentHook->stdcall<HRESULT>(pSwapChain, SyncInterval, Flags)
                    : E_FAIL;
+    }
+
+    if (!g_probedFsrCapabilities.load(std::memory_order_acquire) && pSwapChain != nullptr) {
+        ID3D11Device* d3d11Dev = nullptr;
+        if (SUCCEEDED(pSwapChain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&d3d11Dev))) &&
+            d3d11Dev != nullptr) {
+            StartAsyncProbeFsrDx12Support(d3d11Dev);
+            d3d11Dev->Release();
+            g_probedFsrCapabilities.store(true, std::memory_order_release);
+        }
     }
 
     const HWND cachedHwnd = reinterpret_cast<HWND>(g_cachedSwapChainHwnd.load(std::memory_order_relaxed));
@@ -1451,6 +1451,9 @@ HRESULT STDMETHODCALLTYPE Hooked_Present(
         }
     }
 
+    if (ConsumeFsrProbeCompletionDirty()) {
+        ru::frostbite::ForceRefreshEngineSettings(cachedHwnd);
+    }
     ru::frostbite::RefreshEngineSettings(cachedHwnd);
 
     const Config cfg = ru::Config::Get();
@@ -1645,7 +1648,6 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
     IUnknown* pDevice,
     DXGI_SWAP_CHAIN_DESC* pDesc,
     IDXGISwapChain** ppSwapChain) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
     const HWND gamePrimaryHwnd = ReadPrimaryGameHwndSeh();
     const bool matchesGamePrimaryHwnd =
         (pDesc != nullptr && pDesc->OutputWindow != nullptr &&
@@ -1772,6 +1774,15 @@ HRESULT STDMETHODCALLTYPE Hooked_CreateSwapChain(
                 std::memory_order_release);
 
             ConfigureDxgiMaxFrameLatency(pDevice);
+            if (pDevice != nullptr) {
+                ID3D11Device* d3d11Dev = nullptr;
+                if (SUCCEEDED(pDevice->QueryInterface(__uuidof(ID3D11Device), reinterpret_cast<void**>(&d3d11Dev))) &&
+                    d3d11Dev != nullptr) {
+                    StartAsyncProbeFsrDx12Support(d3d11Dev);
+                    d3d11Dev->Release();
+                    g_probedFsrCapabilities.store(true, std::memory_order_release);
+                }
+            }
             const bool lowLatencyReady = TryInitAntiLag2(pDevice) || TryInitNvidiaReflex(pDevice);
             if (lowLatencyReady) {
                 ru::frostbite::ForceRefreshEngineSettings(localDesc.OutputWindow);
@@ -1839,7 +1850,6 @@ void HookFactoryVtable(void* pFactory) {
 }
 
 HRESULT WINAPI Hooked_CreateDXGIFactory(REFIID riid, void** ppFactory) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
     const HRESULT hr = (*g_createDXGIFactoryHook)
                            ? g_createDXGIFactoryHook->stdcall<HRESULT>(riid, ppFactory)
                            : E_FAIL;
@@ -1850,7 +1860,6 @@ HRESULT WINAPI Hooked_CreateDXGIFactory(REFIID riid, void** ppFactory) {
 }
 
 HRESULT WINAPI Hooked_CreateDXGIFactory1(REFIID riid, void** ppFactory) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDxgiCalls);
     const HRESULT hr = (*g_createDXGIFactory1Hook)
                            ? g_createDXGIFactory1Hook->stdcall<HRESULT>(riid, ppFactory)
                            : E_FAIL;

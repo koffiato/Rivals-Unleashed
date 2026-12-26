@@ -102,7 +102,6 @@ ru::NoDestruct<SafetyHookInline> g_clientUpdateHook{};
 static_assert(std::is_trivially_destructible_v<decltype(g_clientUpdateHook)>);
 std::atomic<uint32_t> g_activeCalls{0u};
 std::atomic<uint32_t> g_activeWaitCalls{0u};
-std::atomic<uint32_t> g_activePresentSyncCalls{0u};
 ru::seh::FaultSite g_driverApiFault{"AntiLag2::DriverApi"};
 
 HRESULT CallAmdDxExtCreate11Seh(
@@ -189,7 +188,6 @@ void FlushD3d11ContextFromSwapChainSeh(IUnknown* pSwapChainUnk) noexcept {
 }
 
 void SyncAntiLag2StateOnRenderThread(IUnknown* pSwapChain) noexcept {
-    ru::hooks::ScopedActiveCall<uint32_t> syncGuard(g_activePresentSyncCalls);
     if (!g_available.load(std::memory_order_acquire) ||
         g_swapChainTransitionDepth.load(std::memory_order_acquire) != 0u ||
         !g_api.load(std::memory_order_acquire)) {
@@ -369,11 +367,19 @@ void StepAntiLag2BeforeInput() noexcept {
 
 void __fastcall Hooked_ClientUpdate(void* self, void* updateInfo) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCalls);
+    uintptr_t clientLevel = 0;
+    if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(self) + 0x78ULL, clientLevel) &&
+        clientLevel != 0) {
+        ru::state::SetMode0LoadingActive(false);
+    }
+    const bool mode0Loading = ru::state::IsMode0LoadingActive();
     bool reflexMarked = false;
-    if (g_available.load(std::memory_order_acquire)) {
-        StepAntiLag2BeforeInput();
-    } else if (IsNvidiaReflexAvailable()) {
-        reflexMarked = StepNvidiaReflexBeforeInput();
+    if (!mode0Loading) {
+        if (g_available.load(std::memory_order_acquire)) {
+            StepAntiLag2BeforeInput();
+        } else if (IsNvidiaReflexAvailable()) {
+            reflexMarked = StepNvidiaReflexBeforeInput();
+        }
     }
     if (*g_clientUpdateHook) {
         g_clientUpdateHook->call<void>(self, updateInfo);
@@ -595,10 +601,6 @@ bool TryInitAntiLag2(IUnknown* pDevice) noexcept {
 
 bool IsAntiLag2Available() noexcept {
     return g_available.load(std::memory_order_acquire);
-}
-
-bool IsAntiLag2LimiterActive() noexcept {
-    return g_available.load(std::memory_order_acquire) && Config::Get().antiLag2;
 }
 
 void SetAntiLag2PresentOccluded(bool occluded) noexcept {

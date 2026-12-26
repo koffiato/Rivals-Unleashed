@@ -291,91 +291,8 @@ static_assert(sizeof(EnvReprojCB) == 128);
 // D3D11 State Guard & Resource Cache
 // ============================================================================
 
-struct ScopedD3D11State {
-    ID3D11DeviceContext*      ctx         = nullptr;
-    ID3D11RenderTargetView*   rtvs[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-    ID3D11DepthStencilView*   dsv         = nullptr;
-    D3D11_VIEWPORT            vps[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
-    UINT                      numVps      = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-    D3D11_RECT                scissors[D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE]{};
-    UINT                      numScissors = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
-    ID3D11RasterizerState*    rs          = nullptr;
-    ID3D11BlendState*         bs          = nullptr;
-    FLOAT                     blendFactor[4]{};
-    UINT                      sampleMask  = 0xFFFFFFFFu;
-    ID3D11DepthStencilState*  dss         = nullptr;
-    UINT                      stencilRef  = 0u;
-    ID3D11InputLayout*        il          = nullptr;
-    D3D11_PRIMITIVE_TOPOLOGY  topo        = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    ID3D11VertexShader*       vs          = nullptr;
-    ID3D11PixelShader*        ps          = nullptr;
-    ID3D11GeometryShader*     gs          = nullptr;
-    ID3D11HullShader*         hs          = nullptr;
-    ID3D11DomainShader*       ds          = nullptr;
-    SavedConstantBuffers<1>   psCb0{};
-    ID3D11ShaderResourceView* psSrvs[2]{};
-    ID3D11SamplerState*       psSamps[2]{};
-
-    explicit ScopedD3D11State(ID3D11DeviceContext* c) noexcept : ctx(c) {
-        if (!ctx) return;
-        ctx->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, &dsv);
-        ctx->RSGetViewports(&numVps, vps);
-        ctx->RSGetScissorRects(&numScissors, scissors);
-        ctx->RSGetState(&rs);
-        ctx->OMGetBlendState(&bs, blendFactor, &sampleMask);
-        ctx->OMGetDepthStencilState(&dss, &stencilRef);
-        ctx->IAGetInputLayout(&il);
-        ctx->IAGetPrimitiveTopology(&topo);
-        ctx->VSGetShader(&vs, nullptr, nullptr);
-        ctx->PSGetShader(&ps, nullptr, nullptr);
-        ctx->GSGetShader(&gs, nullptr, nullptr);
-        ctx->HSGetShader(&hs, nullptr, nullptr);
-        ctx->DSGetShader(&ds, nullptr, nullptr);
-        psCb0.SavePS(ctx, 0u);
-        ctx->PSGetShaderResources(0u, 2u, psSrvs);
-        ctx->PSGetSamplers(0u, 2u, psSamps);
-    }
-
-    ~ScopedD3D11State() noexcept {
-        if (!ctx) return;
-        ID3D11ShaderResourceView* const nullSrvs[2] = {nullptr, nullptr};
-        ctx->PSSetShaderResources(0u, 2u, nullSrvs);
-        ctx->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, rtvs, dsv);
-        ctx->RSSetViewports(numVps, vps);
-        ctx->RSSetScissorRects(numScissors, scissors);
-        ctx->RSSetState(rs);
-        ctx->OMSetBlendState(bs, blendFactor, sampleMask);
-        ctx->OMSetDepthStencilState(dss, stencilRef);
-        ctx->IASetInputLayout(il);
-        ctx->IASetPrimitiveTopology(topo);
-        ctx->VSSetShader(vs, nullptr, 0u);
-        ctx->PSSetShader(ps, nullptr, 0u);
-        ctx->GSSetShader(gs, nullptr, 0u);
-        ctx->HSSetShader(hs, nullptr, 0u);
-        ctx->DSSetShader(ds, nullptr, 0u);
-        psCb0.RestorePS(ctx, 0u);
-        ctx->PSSetShaderResources(0u, 2u, psSrvs);
-        ctx->PSSetSamplers(0u, 2u, psSamps);
-
-        for (auto& r : rtvs) SafeRelease(r);
-        SafeRelease(dsv);
-        SafeRelease(rs);
-        SafeRelease(bs);
-        SafeRelease(dss);
-        SafeRelease(il);
-        SafeRelease(vs);
-        SafeRelease(ps);
-        SafeRelease(gs);
-        SafeRelease(hs);
-        SafeRelease(ds);
-        psCb0.Release();
-        for (auto& s : psSrvs)  SafeRelease(s);
-        for (auto& s : psSamps) SafeRelease(s);
-    }
-
-    ScopedD3D11State(const ScopedD3D11State&)            = delete;
-    ScopedD3D11State& operator=(const ScopedD3D11State&) = delete;
-};
+using ScopedD3D11State = ScopedD3dState<SavedGraphicsState<
+    D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, 2u, 2u, 1u, 0u, 0u, 0u, false, true, true, true>>;
 
 struct EnvD3dResources {
     ID3D11Device*             device       = nullptr;
@@ -484,7 +401,6 @@ std::atomic<bool>                                 g_forceFlush{false};
 std::atomic<int>                                  g_lastLoggedRes{0};
 std::atomic<bool>                                 g_loggedPostFail{false};
 std::atomic<bool>                                 g_loggedInitFail{false};
-std::atomic<bool>                                 g_depthMipPatched{false};
 std::atomic<uint32_t>                             g_activeCalls{0u};
 
 ru::NoDestruct<SafetyHookMid>                     g_buildEnvFaceHook{};
@@ -1623,7 +1539,6 @@ void InstallDynamicEnvmapOpt() noexcept {
                 "WorldRenderer::createDynamicEnvmapTargets depth mipCount=1");
         if (depthMipOk) {
             depthMipTx.Commit();
-            g_depthMipPatched.store(true, std::memory_order_release);
             log::Info("DynamicEnvmapOpt: set DynamicEnvmap depth cubemap mipCount = 1 (with DSV slice decoder).");
         } else {
             depthMipTx.Rollback();

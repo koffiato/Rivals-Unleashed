@@ -14,10 +14,6 @@ bool TryInitNvidiaReflex(IUnknown* pDevice = nullptr) noexcept;
 // Returns true once NVIDIA Reflex DX11 has been detected and initialized on the active device.
 bool IsNvidiaReflexAvailable() noexcept;
 
-// Returns true when NVIDIA Reflex is both detected and enabled in Config (On or Boost), meaning
-// Reflex owns frame-rate pacing instead of Frostbite's GameTimeSettings.MaxVariableFps.
-bool IsNvidiaReflexLimiterActive() noexcept;
-
 // Applies any changed Reflex mode / FPS interval, executes NvAPI_D3D_Sleep on the main thread
 // before input polling, and emits SIMULATION_START when markers are available.
 // Returns true if SIMULATION_START was emitted and EndNvidiaReflexSimulation() should run after update.

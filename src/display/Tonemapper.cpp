@@ -8,6 +8,7 @@
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "frostbite/Types.h"
 
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
@@ -868,101 +869,7 @@ struct ScopedD3D11ComputeState {
     ScopedD3D11ComputeState& operator=(const ScopedD3D11ComputeState&) = delete;
 };
 
-struct ScopedD3D11State {
-    ID3D11DeviceContext* ctx = nullptr;
-
-    ID3D11VertexShader*       vs   = nullptr;
-    ID3D11PixelShader*        ps   = nullptr;
-    ID3D11GeometryShader*     gs   = nullptr;
-    ID3D11HullShader*         hs   = nullptr;
-    ID3D11DomainShader*       ds   = nullptr;
-    ID3D11InputLayout*        il   = nullptr;
-    D3D11_PRIMITIVE_TOPOLOGY  topo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
-
-    ID3D11BlendState*         blend = nullptr;
-    float                     blendFactor[4]{};
-    UINT                      sampleMask = 0xFFFFFFFFU;
-    ID3D11DepthStencilState*  depthStencil = nullptr;
-    UINT                      stencilRef = 0;
-    ID3D11RasterizerState*    rasterizer = nullptr;
-
-    ID3D11RenderTargetView*   rtv0 = nullptr;
-    ID3D11DepthStencilView*   dsv  = nullptr;
-    UINT                      numViewports = 1;
-    D3D11_VIEWPORT            viewport{};
-
-    ID3D11ShaderResourceView* psSrvs[6]{};
-    ID3D11SamplerState*       psSamplers[3]{};
-    SavedConstantBuffers<1>   psCb0{};
-
-    explicit ScopedD3D11State(ID3D11DeviceContext* c) noexcept : ctx(c) {
-        if (!ctx) {
-            return;
-        }
-        ctx->VSGetShader(&vs, nullptr, nullptr);
-        ctx->PSGetShader(&ps, nullptr, nullptr);
-        ctx->GSGetShader(&gs, nullptr, nullptr);
-        ctx->HSGetShader(&hs, nullptr, nullptr);
-        ctx->DSGetShader(&ds, nullptr, nullptr);
-        ctx->IAGetInputLayout(&il);
-        ctx->IAGetPrimitiveTopology(&topo);
-        ctx->OMGetBlendState(&blend, blendFactor, &sampleMask);
-        ctx->OMGetDepthStencilState(&depthStencil, &stencilRef);
-        ctx->RSGetState(&rasterizer);
-        ctx->OMGetRenderTargets(1, &rtv0, &dsv);
-        ctx->RSGetViewports(&numViewports, &viewport);
-        ctx->PSGetShaderResources(0, 6, psSrvs);
-        ctx->PSGetSamplers(0, 3, psSamplers);
-        psCb0.SavePS(ctx, 0u);
-    }
-
-    ~ScopedD3D11State() noexcept {
-        if (!ctx) {
-            return;
-        }
-        ID3D11ShaderResourceView* const nullSrvs[6]{};
-        ctx->PSSetShaderResources(0, 6, nullSrvs);
-        ctx->OMSetRenderTargets(1, &rtv0, dsv);
-        if (numViewports > 0) {
-            ctx->RSSetViewports(1, &viewport);
-        }
-        ctx->PSSetShaderResources(0, 6, psSrvs);
-        ctx->PSSetSamplers(0, 3, psSamplers);
-        psCb0.RestorePS(ctx, 0u);
-        ctx->RSSetState(rasterizer);
-        ctx->OMSetDepthStencilState(depthStencil, stencilRef);
-        ctx->OMSetBlendState(blend, blendFactor, sampleMask);
-        ctx->IASetPrimitiveTopology(topo);
-        ctx->IASetInputLayout(il);
-        ctx->VSSetShader(vs, nullptr, 0);
-        ctx->PSSetShader(ps, nullptr, 0);
-        ctx->GSSetShader(gs, nullptr, 0);
-        ctx->HSSetShader(hs, nullptr, 0);
-        ctx->DSSetShader(ds, nullptr, 0);
-
-        for (auto*& srv : psSrvs) {
-            SafeRelease(srv);
-        }
-        for (auto*& samp : psSamplers) {
-            SafeRelease(samp);
-        }
-        psCb0.Release();
-        SafeRelease(dsv);
-        SafeRelease(rtv0);
-        SafeRelease(rasterizer);
-        SafeRelease(depthStencil);
-        SafeRelease(blend);
-        SafeRelease(il);
-        SafeRelease(ds);
-        SafeRelease(hs);
-        SafeRelease(gs);
-        SafeRelease(ps);
-        SafeRelease(vs);
-    }
-
-    ScopedD3D11State(const ScopedD3D11State&) = delete;
-    ScopedD3D11State& operator=(const ScopedD3D11State&) = delete;
-};
+using ScopedD3D11State = ScopedD3dState<SavedGraphicsState<1u, 6u, 3u, 1u>>;
 
 // POD struct extracted under SEH (zero non-trivial destructors inside __try).
 struct TonemapInputs {
@@ -1095,10 +1002,6 @@ bool HasRtvAlias(ID3D11RenderTargetView* dstRtv, ID3D11ShaderResourceView* const
     return aliased;
 }
 
-float SanitizeFinite(float v, float fallback) noexcept {
-    return std::isfinite(v) ? v : fallback;
-}
-
 bool RenderTonemapCombine(const TonemapInputs& in, TonemapperMode mode) noexcept {
     if (!in.d3dCtx || !in.dstRtv || !in.mainSrv || mode == TonemapperMode::Default) {
         return false;
@@ -1158,9 +1061,9 @@ bool RenderTonemapCombine(const TonemapInputs& in, TonemapperMode mode) noexcept
     TonemapCombineCB cb{};
     uint32_t flags = 0U;
 
-    const float b0 = SanitizeFinite(in.bloomScale[0], 0.0f);
-    const float b1 = SanitizeFinite(in.bloomScale[1], 0.0f);
-    const float b2 = SanitizeFinite(in.bloomScale[2], 0.0f);
+    const float b0 = fb::SanitizeFinite(in.bloomScale[0], 0.0f);
+    const float b1 = fb::SanitizeFinite(in.bloomScale[1], 0.0f);
+    const float b2 = fb::SanitizeFinite(in.bloomScale[2], 0.0f);
     if (in.bloomSrv != nullptr && (std::fabs(b0) > 1e-6f || std::fabs(b1) > 1e-6f || std::fabs(b2) > 1e-6f)) {
         flags |= kFlagBloom;
         cb.bloomScale[0] = b0;
@@ -1168,13 +1071,13 @@ bool RenderTonemapCombine(const TonemapInputs& in, TonemapperMode mode) noexcept
         cb.bloomScale[2] = b2;
     }
 
-    cb.colorScale = SanitizeFinite(in.colorScale, 1.0f);
+    cb.colorScale = fb::SanitizeFinite(in.colorScale, 1.0f);
 
-    const float vigOp  = (std::max)(SanitizeFinite(in.vignetteOpacity, 0.0f), 0.0f);
+    const float vigOp  = (std::max)(fb::SanitizeFinite(in.vignetteOpacity, 0.0f), 0.0f);
     const float sqrtOp = std::sqrt(vigOp);
-    const float vigSx  = SanitizeFinite(in.vignetteScale[0], 2.0f);
-    const float vigSy  = SanitizeFinite(in.vignetteScale[1], 2.0f);
-    const float vigExp = SanitizeFinite(in.vignetteExponent, 1.0f);
+    const float vigSx  = fb::SanitizeFinite(in.vignetteScale[0], 2.0f);
+    const float vigSy  = fb::SanitizeFinite(in.vignetteScale[1], 2.0f);
+    const float vigExp = fb::SanitizeFinite(in.vignetteExponent, 1.0f);
     cb.vignetteScaleOffset[0] = vigSx * sqrtOp;
     cb.vignetteScaleOffset[1] = vigSy * sqrtOp;
     cb.vignetteScaleOffset[2] = -0.5f * vigSx * sqrtOp;
@@ -1186,10 +1089,10 @@ bool RenderTonemapCombine(const TonemapInputs& in, TonemapperMode mode) noexcept
     cb.shaperParams[2] = lutScale / logSpan;
     cb.shaperParams[3] = (-logLo / logSpan) * lutScale + lutBias;
 
-    const float chromoScale = SanitizeFinite(in.chromoScale, 0.0f);
+    const float chromoScale = fb::SanitizeFinite(in.chromoScale, 0.0f);
     if (chromoScale > 0.0f) {
-        float rawOff = SanitizeFinite(in.chromoOffset, 0.0f);
-        const float invW = SanitizeFinite(in.invWidth, 0.0f);
+        float rawOff = fb::SanitizeFinite(in.chromoOffset, 0.0f);
+        const float invW = fb::SanitizeFinite(in.invWidth, 0.0f);
         if (rawOff != 0.0f && invW > 1e-6f && invW < 0.05f) {
             // Preserve DisplayAndInputFix's 1920px-baseline resolution-invariant CA scaling.
             const float wInt  = 1.0f / invW;
@@ -1204,14 +1107,14 @@ bool RenderTonemapCombine(const TonemapInputs& in, TonemapperMode mode) noexcept
     if (in.distortionSrv != nullptr) {
         flags |= kFlagDistortion;
         for (int i = 0; i < 4; ++i) {
-            cb.distortionScaleOffset[i] = SanitizeFinite(in.distortionScaleOffset[i], 0.0f);
+            cb.distortionScaleOffset[i] = fb::SanitizeFinite(in.distortionScaleOffset[i], 0.0f);
         }
     }
 
     if (in.ironsightsEnable != 0u && in.ironsightsSrv != nullptr) {
         flags |= kFlagIronsightsDof;
-        const float hdrComp = SanitizeFinite(in.ironsightsHdrComp, 1.0f);
-        cb.ironsightsFade       = SanitizeFinite(in.ironsightsFade, 0.0f);
+        const float hdrComp = fb::SanitizeFinite(in.ironsightsHdrComp, 1.0f);
+        cb.ironsightsFade       = fb::SanitizeFinite(in.ironsightsFade, 0.0f);
         cb.ironsightsInvHdrComp = (std::fabs(hdrComp) > 1e-6f) ? (1.0f / hdrComp) : 1.0f;
     }
 
@@ -1222,10 +1125,10 @@ bool RenderTonemapCombine(const TonemapInputs& in, TonemapperMode mode) noexcept
     if (in.filmGrainSrv != nullptr) {
         flags |= kFlagFilmGrain;
         for (int i = 0; i < 3; ++i) {
-            cb.filmGrainColorScale[i] = SanitizeFinite(in.filmGrainColorScale[i], 0.0f);
+            cb.filmGrainColorScale[i] = fb::SanitizeFinite(in.filmGrainColorScale[i], 0.0f);
         }
         for (int i = 0; i < 4; ++i) {
-            cb.filmGrainScaleOffset[i] = SanitizeFinite(in.filmGrainScaleOffset[i], 0.0f);
+            cb.filmGrainScaleOffset[i] = fb::SanitizeFinite(in.filmGrainScaleOffset[i], 0.0f);
         }
     }
 
