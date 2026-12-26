@@ -1171,9 +1171,9 @@ void RenderBufferViewer(void* swapChainPtr) noexcept {
             return;
         }
     } else if (mode == BufferViewMode::AmbientOcclusion) {
-        ru::RuProfilerVbaoDebug aoDbg{};
-        if (api->getVbaoDebugSrv != nullptr) {
-            api->getVbaoDebugSrv(&aoDbg);
+        ru::RuProfilerGtaoDebug aoDbg{};
+        if (api->getGtaoDebugSrv != nullptr) {
+            api->getGtaoDebugSrv(&aoDbg);
         }
         if (!aoDbg.valid || aoDbg.aoSrv == nullptr) {
             UpdateHudBannerForMode(mode, true);

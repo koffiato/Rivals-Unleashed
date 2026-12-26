@@ -52,7 +52,7 @@ struct RuProfilerDebugBuffers {
     bool     valid          = false;
 };
 
-struct RuProfilerVbaoDebug {
+struct RuProfilerGtaoDebug {
     void*    aoSrv  = nullptr;
     uint32_t width  = 0u;
     uint32_t height = 0u;
@@ -146,7 +146,7 @@ struct RuProfilerHostApi {
     void (*getLastRenderedJitterPx)(float* outJx, float* outJy) noexcept;
     void (*getMotionVectorViewResources)(uint32_t viewIndex, RuProfilerMvResources* out) noexcept;
     void (*getViewDebugSrvs)(uint32_t viewIndex, RuProfilerDebugBuffers* out) noexcept;
-    void (*getVbaoDebugSrv)(RuProfilerVbaoDebug* out) noexcept;
+    void (*getGtaoDebugSrv)(RuProfilerGtaoDebug* out) noexcept;
     void (*getMotionBlurTileSnapshot)(uint32_t viewIndex, RuProfilerMbTileSnapshot* out) noexcept;
     bool (*getUpscaledDisplayLdrInfo)(uint32_t viewIndex, void** outSrv, void** outTex, uint32_t* outWidth, uint32_t* outHeight) noexcept;
     bool (*getUpscalerDebugSrvs)(RuProfilerUpscalerDebugSrvs* out) noexcept;

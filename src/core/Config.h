@@ -103,7 +103,7 @@ enum class TonemapperMode : int {
 enum class AmbientOcclusionMode : int {
     Default = 0,  // Use in-game stock Ambient Occlusion tier (Off / SSAO / HBAO)
     HbaoFull = 1, // Full-resolution Frostbite HBAO (HbaoHalfResEnable = 0)
-    Vbao = 2,     // Cosine-Weighted Visibility Bitmask AO + Jimenez multi-bounce
+    Gtao = 2,     // Full-resolution analytical XeGTAO + Jimenez multi-bounce
 };
 
 enum class LightingQualityMode : int {

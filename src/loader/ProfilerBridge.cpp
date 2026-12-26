@@ -11,7 +11,7 @@
 #include "display/MotionVectors.h"
 #include "display/TemporalAa.h"
 #include "display/Upscaler.h"
-#include "display/Vbao.h"
+#include "display/Gtao.h"
 
 #include <d3d11.h>
 #include <windows.h>
@@ -203,11 +203,11 @@ void HostGetViewDebugSrvs(uint32_t viewIndex, RuProfilerDebugBuffers* out) noexc
     out->valid  = src.valid;
 }
 
-void HostGetVbaoDebugSrv(RuProfilerVbaoDebug* out) noexcept {
+void HostGetGtaoDebugSrv(RuProfilerGtaoDebug* out) noexcept {
     if (!out) {
         return;
     }
-    const display::VbaoDebugSrv src = display::GetVbaoDebugSrv();
+    const display::GtaoDebugSrv src = display::GetGtaoDebugSrv();
     out->aoSrv  = src.aoSrv;
     out->width  = src.width;
     out->height = src.height;
@@ -367,7 +367,7 @@ constexpr RuProfilerHostApi kHostApi = {
     &HostGetLastRenderedJitterPx,
     &HostGetMotionVectorViewResources,
     &HostGetViewDebugSrvs,
-    &HostGetVbaoDebugSrv,
+    &HostGetGtaoDebugSrv,
     &HostGetMotionBlurTileSnapshot,
     &HostGetUpscaledDisplayLdrInfo,
     &HostGetUpscalerDebugSrvs,

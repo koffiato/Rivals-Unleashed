@@ -329,7 +329,7 @@ int32_t g_lastLoggedAaTarget        = -1;
 int     g_lastLoggedShadowMode      = -1; // -1=none, 0=stock, 1=unleashed
 int     g_lastLoggedReflectionMode  = -1; // -1=none, 0=stock, 1=unleashed
 bool    g_loggedEnvmapShadowResFix  = false;
-int     g_lastLoggedAoMode          = -1; // -1=none, 0=stock, 1=hbaofull, 2=vbao
+int     g_lastLoggedAoMode          = -1; // -1=none, 0=stock, 1=hbaofull, 2=gtao
 float g_lastPushedJitterRatio    = 1.0f;
 bool  g_lastPushedFidelityFxBias = false;
 bool  g_hasPushedBiasMode        = false;
@@ -1766,9 +1766,9 @@ void ApplySettingsToContainer(
     }
 
     if (typeInfo == g_settingsMeta.ciGlobalPostProcessSettings) {
-        const bool wantVbao     = (cfg.ambientOcclusion == AmbientOcclusionMode::Vbao);
+        const bool wantGtao     = (cfg.ambientOcclusion == AmbientOcclusionMode::Gtao);
         const bool wantHbaoFull = (cfg.ambientOcclusion == AmbientOcclusionMode::HbaoFull);
-        bool vbaoActive = false;
+        bool gtaoActive = false;
 
         AcquireSRWLockExclusive(&g_settingsSyncLock);
         if (g_settingsMeta.offGppsDynamicAoEnable != 0 &&
@@ -1777,11 +1777,11 @@ void ApplySettingsToContainer(
             auto* aoEnablePtr = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offGppsDynamicAoEnable);
             auto* aoMethodPtr = reinterpret_cast<int32_t*>(bytes + g_settingsMeta.offGppsDynamicAoMethod);
             auto* halfResPtr  = reinterpret_cast<uint8_t*>(bytes + g_settingsMeta.offGppsHbaoHalfResEnable);
-            if (wantVbao) {
+            if (wantGtao) {
                 // Graphics.lua only defines AmbientOcclusion tiers 0..3 (Off/SSAO/HBAO/HBAOFull);
-                // tier 4 (VBAO) is unknown to Lua, so force DynamicAOEnable=1, Method=HBAO(1), and
+                // tier 4 (GTAO) is unknown to Lua, so force DynamicAOEnable=1, Method=HBAO(1), and
                 // HbaoHalfResEnable=0 (skipping Frostbite's unused half-res depth downsample) so
-                // WorldRenderer::drawView always invokes HbaoSystem::drawHbao for VBAO interception.
+                // WorldRenderer::drawView always invokes HbaoSystem::drawHbao for GTAO interception.
                 const bool changed = (*aoEnablePtr != 1u || *aoMethodPtr != 1 || *halfResPtr != 0u);
                 *aoEnablePtr = 1u;
                 *aoMethodPtr = 1;
@@ -1790,13 +1790,13 @@ void ApplySettingsToContainer(
                     const bool modeChanged = (g_lastLoggedAoMode != 2);
                     g_lastLoggedAoMode = 2;
                     if (modeChanged) {
-                        log::Info("EngineSettings: configured GlobalPostProcessSettings for VBAO (DynamicAOEnable=1, Method=HBAO, HbaoHalfResEnable=0)");
+                        log::Info("EngineSettings: configured GlobalPostProcessSettings for GTAO (DynamicAOEnable=1, Method=HBAO, HbaoHalfResEnable=0)");
                     } else {
-                        log::Debug("EngineSettings: re-applied GlobalPostProcessSettings for VBAO.");
+                        log::Debug("EngineSettings: re-applied GlobalPostProcessSettings for GTAO.");
                     }
                 }
                 g_prevAoOverrideApplied = true;
-                vbaoActive = true;
+                gtaoActive = true;
             } else if (wantHbaoFull) {
                 // Only promote HBAO (DynamicAOEnable != 0 && DynamicAOMethod_HBAO == 1) to full-res HBAO.
                 if (*aoEnablePtr != 0u && *aoMethodPtr == 1) {
@@ -1827,7 +1827,7 @@ void ApplySettingsToContainer(
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
-        ru::events::DispatchPostProcessAoSync(vbaoActive);
+        ru::events::DispatchPostProcessAoSync(gtaoActive);
         return;
     }
 

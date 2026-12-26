@@ -359,8 +359,8 @@ bool TryParseAmbientOcclusion(std::string_view raw, AmbientOcclusionMode& outMod
         outMode = AmbientOcclusionMode::HbaoFull;
         return true;
     }
-    if (tok == "vbao" || tok == "gtao" || tok == "gtaovb" || tok == "xegtaovb" || tok == "2") {
-        outMode = AmbientOcclusionMode::Vbao;
+    if (tok == "gtao" || tok == "2") {
+        outMode = AmbientOcclusionMode::Gtao;
         return true;
     }
     return false;
@@ -369,7 +369,7 @@ bool TryParseAmbientOcclusion(std::string_view raw, AmbientOcclusionMode& outMod
 const char* FormatAmbientOcclusionValue(AmbientOcclusionMode mode) noexcept {
     switch (mode) {
     case AmbientOcclusionMode::HbaoFull: return "HbaoFull";
-    case AmbientOcclusionMode::Vbao:     return "VBAO";
+    case AmbientOcclusionMode::Gtao:     return "GTAO";
     case AmbientOcclusionMode::Default:
     default:                             return "Default";
     }
@@ -642,7 +642,7 @@ Config SanitizeConfig(Config cfg) noexcept {
     }
 
     const int ao = static_cast<int>(cfg.ambientOcclusion);
-    if (ao < static_cast<int>(AmbientOcclusionMode::Default) || ao > static_cast<int>(AmbientOcclusionMode::Vbao)) {
+    if (ao < static_cast<int>(AmbientOcclusionMode::Default) || ao > static_cast<int>(AmbientOcclusionMode::Gtao)) {
         cfg.ambientOcclusion = AmbientOcclusionMode::Default;
     }
 
@@ -1053,7 +1053,7 @@ bool Config::Load(const std::filesystem::path& iniPath) {
                     loaded.ambientOcclusion = parsedAo;
                     hasAmbientOcclusionKey = true;
                 } else {
-                    RecordLoadWarning(report, lineNum, "AmbientOcclusion", val, "expected Default|HbaoFull|VBAO");
+                    RecordLoadWarning(report, lineNum, "AmbientOcclusion", val, "expected Default|HbaoFull|GTAO");
                 }
                 continue;
             }

@@ -351,7 +351,7 @@ void* CloneWidgetRef(const void* templateWidgetRef, const char* instanceName, vo
 }
 
 void PatchAmbientOcclusionTiers(void* aoOptionEnumAsset) noexcept {
-    static constexpr const char* kExtraSids[2] = {"ID_RU_HBAO_FULL", "ID_RU_VBAO"};
+    static constexpr const char* kExtraSids[2] = {"ID_RU_HBAO_FULL", "ID_RU_GTAO"};
     AppendProfileEnumTiers(aoOptionEnumAsset, 3, 3, kExtraSids, 2, &SyncAmbientOcclusionProfileFromConfig);
 }
 

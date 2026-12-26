@@ -9,7 +9,7 @@ enum class BufferViewMode : int {
     MvDynamicVsCam       = 2, // Dynamic-only vs camera MVs (enables DynamicTagTex)
     ReactiveMask         = 3, // R8_UNORM heat + threshold overlay
     MotionBlurTiles      = 4, // Per-tile motion blur tier overlay (T0/T1/T2 + 4/6/8p)
-    AmbientOcclusion     = 5, // Screen-space VBAO denoised AO (R8_UNORM)
+    AmbientOcclusion     = 5, // Screen-space GTAO denoised AO (R8_UNORM)
     LinearDepth          = 6, // R32F normalized/log linear depth (view+0x518)
     Gb0NormalsSmoothness = 7, // GB0 normals/smoothness (view+0x150)
     Gb1Albedo            = 8, // GB1 albedo (view+0x158)

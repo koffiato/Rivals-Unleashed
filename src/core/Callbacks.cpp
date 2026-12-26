@@ -176,8 +176,8 @@ void RegisterOnPostProcessAoSync(PostProcessAoCallback fn) noexcept {
     g_postProcessCallbacks.Register(fn);
 }
 
-void DispatchPostProcessAoSync(bool vbaoActive) noexcept {
-    g_postProcessCallbacks.ForEach([vbaoActive](PostProcessAoCallback fn) { fn(vbaoActive); });
+void DispatchPostProcessAoSync(bool gtaoActive) noexcept {
+    g_postProcessCallbacks.ForEach([gtaoActive](PostProcessAoCallback fn) { fn(gtaoActive); });
 }
 
 void RegisterOnConfigChanged(ConfigChangedCallback fn) noexcept {

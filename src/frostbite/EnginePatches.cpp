@@ -154,7 +154,7 @@ constexpr size_t kOffViewHbaoHalfLinZRts               = 0x540ULL;
 //   full-res linear depth (view+0x518), yet prepareView unconditionally allocates view+0x538 and
 //   view+0x540 (1.98 MiB @ 1080p / 7.91 MiB @ 4K per view at R32F).
 //   Because checkSettingsChanged does not watch +0x208/+0x209, hook it alongside the skip so
-//   toggling between half-res HBAO and HBAO Full / VBAO allocates or releases both slots live.
+//   toggling between half-res HBAO and HBAO Full / GTAO allocates or releases both slots live.
 constexpr uintptr_t kAddrPrepareViewHbaoHalfLinZStart  = 0x1406CB35CULL;
 constexpr uintptr_t kAddrPrepareViewHbaoHalfLinZResume = 0x1406CB452ULL;
 constexpr uint8_t kBytesPrepareViewHbaoHalfLinZStart[11] = {

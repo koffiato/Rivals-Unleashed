@@ -7,7 +7,7 @@ struct ID3D11ShaderResourceView;
 
 namespace ru::display {
 
-struct VbaoDebugSrv {
+struct GtaoDebugSrv {
     ID3D11ShaderResourceView* aoSrv  = nullptr; // Caller must Release() when non-null.
     uint32_t                  width  = 0u;
     uint32_t                  height = 0u;
@@ -15,14 +15,14 @@ struct VbaoDebugSrv {
 };
 
 // Installs hooks on WorldRenderer::drawView (0x1406E0A47) and HbaoSystem::drawHbao (0x1405C07E0)
-// to provide Cosine-Weighted Visibility Bitmask AO (VBAO) with G-buffer normals and Jimenez
-// multi-bounce diffuse albedo.
-void InstallVbao() noexcept;
+// to provide full-resolution analytical Ground-Truth Ambient Occlusion (GTAO / XeGTAO) with
+// Jimenez multi-bounce diffuse albedo.
+void InstallGtao() noexcept;
 
-// Toggles VBAO on/off live without requiring a restart.
-void SetVbaoEnabled(bool enabled) noexcept;
+// Toggles GTAO on/off live without requiring a restart.
+void SetGtaoEnabled(bool enabled) noexcept;
 
 // Returns an AddRef'd handle to the denoised screen-space AO SRV for profiler inspection.
-VbaoDebugSrv GetVbaoDebugSrv() noexcept;
+GtaoDebugSrv GetGtaoDebugSrv() noexcept;
 
 } // namespace ru::display

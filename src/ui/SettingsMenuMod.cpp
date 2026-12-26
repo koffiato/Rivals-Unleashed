@@ -1188,7 +1188,7 @@ void ApplyGraphicsPreset(int presetIdx) noexcept {
             break;
         }
     }
-    g_stagedDisplay.ambientOcclusion  = isUnleashed ? AmbientOcclusionMode::Vbao : AmbientOcclusionMode::Default;
+    g_stagedDisplay.ambientOcclusion  = isUnleashed ? AmbientOcclusionMode::Gtao : AmbientOcclusionMode::Default;
     g_stagedDisplay.lightingQuality   = isUnleashed ? LightingQualityMode::Unleashed : LightingQualityMode::Default;
     g_stagedDisplay.reflectionQuality = isUnleashed ? ReflectionQualityMode::Unleashed : ReflectionQualityMode::Default;
     g_stagedDisplay.tonemapper        = targetTonemap;
@@ -1744,7 +1744,7 @@ bool __fastcall Hooked_ProfileOptionsSaveSettings(void* mgr) {
     const bool isExtendedAo = (curAo == 3 || curAo == 4);
     if (isExtendedAo) {
         const AmbientOcclusionMode targetAo =
-            (curAo == 4) ? AmbientOcclusionMode::Vbao : AmbientOcclusionMode::HbaoFull;
+            (curAo == 4) ? AmbientOcclusionMode::Gtao : AmbientOcclusionMode::HbaoFull;
         Config cfg = Config::Get();
         if (cfg.ambientOcclusion != targetAo) {
             cfg.ambientOcclusion = targetAo;
@@ -2419,7 +2419,7 @@ void HandleDisplayAnchorEvent(fb::s32 evId) noexcept {
     } else if (evId == kEvent_Apply) {
         const int32_t curAo = GetProfileEnumIndexSeh(1, "AmbientOcclusion", 2);
         const AmbientOcclusionMode wantAo =
-            (curAo == 4) ? AmbientOcclusionMode::Vbao
+            (curAo == 4) ? AmbientOcclusionMode::Gtao
           : (curAo == 3) ? AmbientOcclusionMode::HbaoFull
                          : AmbientOcclusionMode::Default;
         const int32_t curShadow = GetProfileEnumIndexSeh(1, "ShadowQuality", 3);
@@ -2704,14 +2704,14 @@ void SyncAmbientOcclusionProfileFromConfig() noexcept {
     if (curAo == 3 || curAo == 4) {
         // Legacy/in-memory PROFILEOPTIONS_profile already holds extended index 3/4: adopt into INI config.
         const AmbientOcclusionMode adopted =
-            (curAo == 4) ? AmbientOcclusionMode::Vbao : AmbientOcclusionMode::HbaoFull;
+            (curAo == 4) ? AmbientOcclusionMode::Gtao : AmbientOcclusionMode::HbaoFull;
         if (cfg.ambientOcclusion != adopted) {
             cfg.ambientOcclusion = adopted;
             Config::Update(cfg);
         }
     } else if (curAo == 2 && cfg.ambientOcclusion != AmbientOcclusionMode::Default) {
-        // Promote stock-safe saved HBAO (2) back to HBAO Full (3) or VBAO (4) in memory.
-        const int32_t targetIdx = (cfg.ambientOcclusion == AmbientOcclusionMode::Vbao) ? 4 : 3;
+        // Promote stock-safe saved HBAO (2) back to HBAO Full (3) or GTAO (4) in memory.
+        const int32_t targetIdx = (cfg.ambientOcclusion == AmbientOcclusionMode::Gtao) ? 4 : 3;
         SetProfileEnumIndexSeh(1, "AmbientOcclusion", targetIdx);
     } else if ((curAo == 0 || curAo == 1) && cfg.ambientOcclusion != AmbientOcclusionMode::Default) {
         // User lowered AO to Off/SSAO in stock; respect it and clear stale extended AO override.

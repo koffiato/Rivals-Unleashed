@@ -24,7 +24,7 @@ Contributions outside the project's technical restoration, performance, and qual
 
 1. **Preserve 30 FPS vanilla behavior 1:1.** Simulation stays locked at 30 Hz (`GameTimeSettings.MaxSimFps = 30`). Any framerate unlock, interpolation, slow-motion, audio, camera, or physics change must reproduce stock 30 FPS behavior at 30 FPS (`TimeScale == 1.0`).
 2. **Stay runtime-only and Frosty-free.** Apply all hooks, blueprint rewires, and shader replacements in memory at runtime without modifying shipped game files. Preserve compatibility with Frosty Mod Manager (including custom `-dataPath` arguments and unrelated command-line flags).
-3. **Keep save files vanilla-compatible.** Extended options and quality tiers that do not exist in stock `NFS14.exe` (such as `HbaoFull`, `VBAO`, `Unleashed` lighting/reflections, and custom tonemappers) must be persisted in `RivalsUnleashed.ini` rather than Frostbite's profile save data so removing the mod leaves saves compatible with stock `NFS14.exe`.
+3. **Keep save files vanilla-compatible.** Extended options and quality tiers that do not exist in stock `NFS14.exe` (such as `HbaoFull`, `GTAO`, `Unleashed` lighting/reflections, and custom tonemappers) must be persisted in `RivalsUnleashed.ini` rather than Frostbite's profile save data so removing the mod leaves saves compatible with stock `NFS14.exe`.
 4. **Keep AllDrive and multiplayer fair.** Do not alter simulation tick rate, physics authority, or gameplay balance. Features that pause simulation or manipulate world state (such as Single-Player Pause and Photo Mode time/world controls) must stay disabled in online AllDrive sessions.
 5. **Do not commit proprietary or game-shipped material.** Never commit extracted game files, Frostbite EBX/CAS assets, copyrighted third-party binaries, or private keys.
 6. **Keep the repository self-contained.** Code comments, hook labels, runtime logs, `CHANGES.md`, and commit messages must stand on their own. Do not reference private local paths, external reverse-engineering dumps, or private tracking IDs.
@@ -146,7 +146,7 @@ Copy the contents of `build/Release/` into your Need for Speed: Rivals directory
 - **License headers**: Include an SPDX header at line 1 of every source and build file: `// SPDX-License-Identifier: MIT` for `.h`, `.cpp`, `.in`, and `.rc` (followed by `#pragma once` in headers), `; SPDX-License-Identifier: MIT` for `.def`, and `# SPDX-License-Identifier: MIT` for `CMakeLists.txt`.
 - **Standard and warnings**: Use C++23 (`CMAKE_CXX_STANDARD 23`). Do not introduce `/W4` warnings. Wrap third-party includes (`<safetyhook.hpp>`, `<Zydis.h>`, `<tracy/Tracy.hpp>`) in `#pragma warning(push, 0)` / `#pragma warning(pop)`.
 - **Naming**:
-  - Files, types, functions, and namespaces: `PascalCase` for files, types, and functions (lowercase for namespaces), using consistent acronym casing (`Ui`, `Fx`, `Dx11`, `Vt`, `Vbao`, `Dof`, `SmaaT2x`, `EaAudioCore`, `ArOverlay`).
+  - Files, types, functions, and namespaces: `PascalCase` for files, types, and functions (lowercase for namespaces), using consistent acronym casing (`Ui`, `Fx`, `Dx11`, `Vt`, `Gtao`, `Dof`, `SmaaT2x`, `EaAudioCore`, `ArOverlay`).
   - Constants: `kPascalCase` (`kAddr...`, `kSig...`, `kOff...`).
   - Globals and members: `g_camelCase` for file-scope globals, `m_camelCase` for class members, `camelCase` for locals and parameters.
   - Hook detours: `Hooked_<Name>` for inline/vtable detours; `On<Event>` for mid-hooks and callbacks.

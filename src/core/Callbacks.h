@@ -27,7 +27,7 @@ struct WndProcResult {
 using VoidCallback                = void (*)();
 using ConfigChangedCallback       = void (*)(const ru::Config& cfg);
 using WorldRenderSyncCallback     = void (*)(const WorldRenderSyncEvent& evt);
-using PostProcessAoCallback       = void (*)(bool vbaoActive);
+using PostProcessAoCallback       = void (*)(bool gtaoActive);
 using PreTransparentStageCallback = void (*)(
     void* worldRenderer,
     void* view,
@@ -71,7 +71,7 @@ void RegisterOnWorldRenderSettingsSync(WorldRenderSyncCallback fn) noexcept;
 void DispatchWorldRenderSettingsSync(const WorldRenderSyncEvent& evt) noexcept;
 
 void RegisterOnPostProcessAoSync(PostProcessAoCallback fn) noexcept;
-void DispatchPostProcessAoSync(bool vbaoActive) noexcept;
+void DispatchPostProcessAoSync(bool gtaoActive) noexcept;
 
 // Dispatched synchronously on the Config::Update caller thread after g_configLock is released.
 // Listeners must be idempotent, non-recursive (never call Config::Update), and safe on UI/main threads.

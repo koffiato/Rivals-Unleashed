@@ -256,7 +256,7 @@ add_library(ru_render STATIC
     src/display/UnleashedShadows.cpp
     src/display/Upscaler.cpp
     src/display/Upscaler.h
-    src/display/Vbao.cpp
+    src/display/Gtao.cpp
 )
 ru_configure_static_lib(ru_render)
 target_link_libraries(ru_render PUBLIC

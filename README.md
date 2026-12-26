@@ -18,7 +18,7 @@
   - **Resolution Scaling**: Fixes and exposes resolution scaling. Enjoy supersampling (or upscaling!) without breaking the AR HUD.
   - **Shadows & Lighting**: A new `Unleashed` option with bespoke PCSS at 1.5x sun shadow resolution and doubles the resolution of spot shadows.
   - **Reflections, Auto-Exposure & Tonemapping**: Adds a new `Unleashed` reflection tier at twice the resolution, bespoke auto-exposure, plus optional **AgX** and **GT7** tonemappers without extra overhead.
-  - **HBAO Full & VBAO**: Unlocks the hidden `HBAO Full` and adds `VBAO` as an optional AO method. VBAO provides significantly higher visual quality while being almost twice as fast as HBAO Full.
+  - **HBAO Full & GTAO**: Unlocks the hidden `HBAO Full` and adds full-resolution `GTAO` (XeGTAO) as an optional AO method, delivering cleaner contact occlusion than HBAO Full at lower GPU cost.
   - **7-Blade Bokeh Depth of Field**: Replaces vanilla DoF across gameplay, garages, crashes, cutscenes, and Photo Mode with a bespoke DoF shader featuring advanced autofocus and 7-blade aperture bokeh, all without foreground edge bleed.
   - **Reflex & Anti-Lag 2**: Reduces input latency and provides smarter framerate capping with the help of driver-level frame limiter. Only exposed in PC Settings if the hardware supports it.
   - **Display Modes**: Native `Borderless` and `Windowed` modes fixing Alt-Tab freezes and related crashes, with proper background frame throttling. Also adds High-DPI awareness for 4K displays and DXGI Flip Model for smoother presentation and lower latency.

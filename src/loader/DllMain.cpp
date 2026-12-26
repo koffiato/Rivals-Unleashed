@@ -37,7 +37,7 @@
 #include "display/Tonemapper.h"
 #include "display/UnleashedShadows.h"
 #include "display/Upscaler.h"
-#include "display/Vbao.h"
+#include "display/Gtao.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Bootstrap.h"
 #include "frostbite/CasBundleCacheFix.h"
@@ -188,7 +188,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     { InitPhase::RenderPipeline,    "UnleashedShadows",           [](const Config&) { display::InstallUnleashedShadows(); } },
     { InitPhase::RenderPipeline,    "ShadowCascadeCache",         [](const Config&) { display::InstallShadowCascadeCache(); } },
     { InitPhase::RenderPipeline,    "DynamicEnvmapOpt",           [](const Config&) { display::InstallDynamicEnvmapOpt(); } },
-    { InitPhase::RenderPipeline,    "Vbao",                       [](const Config&) { display::InstallVbao(); } },
+    { InitPhase::RenderPipeline,    "Gtao",                       [](const Config&) { display::InstallGtao(); } },
     // Phase 5: Windowing, swapchain hub (also initializes Reflex/Anti-Lag 2 on device creation), input, HUD
     { InitPhase::WindowAndLatency,  "DisplayHub",                 [](const Config&) { display::InstallDisplayHub(); } },
     { InitPhase::WindowAndLatency,  "RawInputFix",                [](const Config&) { input::InstallRawInputFix(); } },

@@ -233,7 +233,7 @@ constexpr LocEntry kCustomStrings[] = {
     {"ID_RU_UNDERGROWTH_QUALITY_HELP",
      "Adjusts the density and draw distance of grass, shrubs, and roadside foliage."},
     {"ID_RU_HBAO_FULL", "HBAO Full"},
-    {"ID_RU_VBAO", "VBAO"},
+    {"ID_RU_GTAO", "GTAO"},
     {"ID_RU_UNLEASHED", "Unleashed"},
 
     // EXTRAS - Rivals Unleashed Easter Egg Page

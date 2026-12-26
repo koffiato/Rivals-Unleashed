@@ -19,7 +19,7 @@ namespace ru::display {
 // WorldRenderer::drawRootView (0x1406DF0C0..0x1406E2B9C) hook map in execution order:
 //   0x1406DF0C0  display/TemporalAa.cpp         inline entry (FinalPost/AA root view hook)
 //   0x1406E03EB  display/MotionVectors.cpp      mid (Stage 15.5 camera MV + depth/gbuffer capture)
-//   0x1406E0A47  display/Vbao.cpp               mid (HBAO / VBAO intercept)
+//   0x1406E0A47  display/Gtao.cpp               mid (HBAO / GTAO intercept)
 //   0x1406E18FC  frostbite/EnginePatches.cpp    mid (Stage 21 pre-transparent -> RenderPipeline)
 //   0x1406E1A2A  display/MotionVectors.cpp      mid (Stage 22->23 transition)
 //   0x1406E1B32  display/MotionVectors.cpp      mid (Stage 24 pre)
