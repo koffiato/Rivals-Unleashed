@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 #include "display/ResampleFix.h"
 #include "display/D3d11Helpers.h"
+#include "display/JitterController.h"
+#include "display/TemporalAa.h"
+#include "display/Upscaler.h"
 
 #include "core/Callbacks.h"
 #include "core/Config.h"
@@ -8,7 +11,9 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "frostbite/EngineSettings.h"
 
 #pragma warning(push, 0)
 #include <safetyhook.hpp>
@@ -45,12 +50,40 @@ constexpr uint8_t kSigDrawRenderScaleLanczos[15] = {
     0x48, 0x83, 0xEC, 0x50,       // sub rsp, 0x50
 };
 
+// WorldRenderer::drawRootView (0x1406DF0C0..0x1406E2B9C) Stage 28.5 / Stage 29 sites:
+constexpr uintptr_t kAddrDrawRootViewStart     = 0x1406DF0C0ULL;
+constexpr uintptr_t kAddrDrawRootViewEnd       = 0x1406E2B9CULL;
+constexpr uintptr_t kAddrStage28_5Smaa         = 0x1406E254FULL;
+constexpr uintptr_t kAddrStage28_5NoSmaa       = 0x1406E255FULL;
+constexpr uintptr_t kAddrStage29ResampleEntry  = 0x1406E258EULL;
+constexpr uintptr_t kAddrStage29ResampleDone   = 0x1406E264AULL;
+
+constexpr uint8_t kSigStage28_5Smaa[7] = {
+    0x48, 0x8D, 0xBE, 0xD0, 0x29, 0x03, 0x00, // lea rdi, [rsi + 0x329D0]
+};
+constexpr uint8_t kSigStage28_5NoSmaa[6] = {
+    0x41, 0xBD, 0x01, 0x00, 0x00, 0x00, // mov r13d, 1
+};
+constexpr uint8_t kSigStage29ResampleEntry[9] = {
+    0xBA, 0x0F, 0x00, 0x00, 0x00,       // mov edx, 0xF
+    0x48, 0x8D, 0x4D, 0xF0,             // lea rcx, [rbp - 0x10]
+};
+
 // Verified Frostbite struct offsets (matched in SmaaT2xFix, DiaphragmDof, and ArOverlayFix):
-constexpr uintptr_t kOffPpDrawCtxRenderContext = 0x0030ULL; // Dx11RenderContext*
-constexpr uintptr_t kOffDx11CtxD3dContext      = 0x0018ULL; // ID3D11DeviceContext*
-constexpr uintptr_t kOffDx11CtxCurrentRt       = 0x0028ULL; // Dx11RenderTarget*
-constexpr uintptr_t kOffDx11RtRtv0             = 0x0028ULL; // ID3D11RenderTargetView* rtv[0]
-constexpr uintptr_t kOffDx11TextureSrv         = 0x00B0ULL; // ID3D11ShaderResourceView* m_srv
+constexpr uintptr_t kOffPpDrawCtxRenderContext     = 0x0030ULL; // Dx11RenderContext*
+constexpr uintptr_t kOffDx11CtxD3dContext          = 0x0018ULL; // ID3D11DeviceContext*
+constexpr uintptr_t kOffDx11CtxCurrentRt           = 0x0028ULL; // Dx11RenderTarget*
+constexpr uintptr_t kOffDx11RtRtv0                 = 0x0028ULL; // ID3D11RenderTargetView* rtv[0]
+constexpr uintptr_t kOffDx11TextureD3dTex          = 0x0098ULL; // ID3D11Texture2D* m_texture
+constexpr uintptr_t kOffDx11TextureSrv             = 0x00B0ULL; // ID3D11ShaderResourceView* m_srv
+constexpr uintptr_t kOffViewLdrTextureArray        = 0x00A0ULL; // Dx11Texture* ldrTex[3] (+0xA0, +0xA8, +0xB0)
+constexpr uintptr_t kOffViewIndex                  = 0x0560ULL; // uint32_t viewIndex
+constexpr uintptr_t kOffViewWorldViewMode          = 0x0588ULL; // uint32_t worldViewMode
+constexpr uintptr_t kOffViewUseRenderScaleResample = 0x327A5ULL; // uint8_t useRenderScaleResample
+constexpr uintptr_t kOffViewInternalWidth          = 0x329B0ULL; // uint32_t W_int
+constexpr uintptr_t kOffViewInternalHeight         = 0x329B4ULL; // uint32_t H_int
+constexpr uintptr_t kOffViewOutputRenderTarget     = 0x329C0ULL; // Dx11RenderTarget*
+constexpr uintptr_t kOffViewOutputViewport         = 0x329D0ULL; // uint16_t[4] viewport
 
 constexpr uint32_t kMinTextureDim = 16U;
 constexpr uint32_t kMaxTextureDim = 16384U;
@@ -81,23 +114,10 @@ cbuffer ResampleParams : register(b0)
     float srcPerDstY;
 };
 
-struct VSOut
+float4 PS_Resample4x4(float4 pos : SV_Position) : SV_Target
 {
-    float4 pos : SV_Position;
-};
-
-VSOut VS_FullscreenTriangle(uint vertexId : SV_VertexID)
-{
-    VSOut o;
-    float2 uv = float2((vertexId << 1) & 2, vertexId & 2);
-    o.pos = float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
-    return o;
-}
-
-float4 PS_Resample4x4(VSOut input) : SV_Target
-{
-    float cx = input.pos.x * srcPerDstX - 0.5;
-    float cy = input.pos.y * srcPerDstY - 0.5;
+    float cx = pos.x * srcPerDstX - 0.5;
+    float cy = pos.y * srcPerDstY - 0.5;
     float bx = floor(cx);
     float by = floor(cy);
 
@@ -140,10 +160,10 @@ float4 PS_Resample4x4(VSOut input) : SV_Target
     return float4(saturate(acc), 1.0);
 }
 
-float4 PS_Resample3x3(VSOut input) : SV_Target
+float4 PS_Resample3x3(float4 pos : SV_Position) : SV_Target
 {
-    float cx = input.pos.x * srcPerDstX - 0.5;
-    float cy = input.pos.y * srcPerDstY - 0.5;
+    float cx = pos.x * srcPerDstX - 0.5;
+    float cy = pos.y * srcPerDstY - 0.5;
     float bx = floor(cx);
     float by = floor(cy);
 
@@ -307,24 +327,26 @@ bool BuildAxisBilinearLut(
 // ============================================================================
 
 ru::NoDestruct<SafetyHookInline> g_drawLanczosHook;
+ru::NoDestruct<SafetyHookMid>    g_stage28_5SmaaHook;
+ru::NoDestruct<SafetyHookMid>    g_stage28_5NoSmaaHook;
+ru::NoDestruct<SafetyHookMid>    g_stage29BypassHook;
 std::atomic<bool>                g_installed{false};
 std::atomic<bool>                g_shuttingDown{false};
+std::atomic<bool>                g_lanczosResampleObserved{false};
 std::atomic<uint32_t>            g_activeHookCalls{0};
 
 ru::seh::FaultSite g_sehFaultSite{"ResampleFix::ExtractInputs"};
 
-SRWLOCK           g_d3dLock       = SRWLOCK_INIT;
-ID3D11Device*     g_device        = nullptr;
-bool              g_compileFailed = false;
+SRWLOCK                   g_d3dLock       = SRWLOCK_INIT;
+ID3D11Device*             g_device        = nullptr;
+bool                      g_compileFailed = false;
 
 ID3D11VertexShader*      g_vs          = nullptr;
 ID3D11PixelShader*       g_ps4x4       = nullptr;
 ID3D11PixelShader*       g_ps3x3       = nullptr;
 ID3D11Buffer*            g_cb0         = nullptr;
 ID3D11SamplerState*      g_linearClamp = nullptr;
-ID3D11RasterizerState*   g_rsState     = nullptr;
-ID3D11DepthStencilState* g_dsState     = nullptr;
-ID3D11BlendState*        g_bsState     = nullptr;
+FullscreenPassStates     g_passStates{};
 
 ID3D11Texture2D*          g_lutTex      = nullptr;
 ID3D11ShaderResourceView* g_lutSrv      = nullptr;
@@ -364,9 +386,7 @@ void ReleaseLutLocked() noexcept {
 
 void ReleaseAllD3DResourcesLocked() noexcept {
     ReleaseLutLocked();
-    SafeRelease(g_bsState);
-    SafeRelease(g_dsState);
-    SafeRelease(g_rsState);
+    g_passStates.Release();
     SafeRelease(g_linearClamp);
     SafeRelease(g_cb0);
     SafeRelease(g_ps3x3);
@@ -380,7 +400,7 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
         return false;
     }
     if (g_device == device && g_vs && g_ps4x4 && g_ps3x3 && g_cb0 &&
-        g_linearClamp && g_rsState && g_dsState && g_bsState) {
+        g_linearClamp && g_passStates.rs && g_passStates.dss && g_passStates.bs) {
         return true;
     }
     if (g_compileFailed && g_device == device) {
@@ -391,102 +411,18 @@ bool EnsureShadersAndStatesLocked(ID3D11Device* device) noexcept {
     g_device        = device;
     g_compileFailed = false;
 
-    ID3DBlob* vsBlob    = nullptr;
-    ID3DBlob* ps4x4Blob = nullptr;
-    ID3DBlob* ps3x3Blob = nullptr;
-    const bool compiled =
-        CompileHlslShader("ResampleFix", kResampleHlsl, sizeof(kResampleHlsl) - 1,
-                          "ResampleFixSignedBilin.hlsl", "VS_FullscreenTriangle", "vs_5_0", vsBlob) &&
-        CompileHlslShader("ResampleFix", kResampleHlsl, sizeof(kResampleHlsl) - 1,
-                          "ResampleFixSignedBilin.hlsl", "PS_Resample4x4", "ps_5_0", ps4x4Blob) &&
-        CompileHlslShader("ResampleFix", kResampleHlsl, sizeof(kResampleHlsl) - 1,
-                          "ResampleFixSignedBilin.hlsl", "PS_Resample3x3", "ps_5_0", ps3x3Blob);
-
-    if (!compiled) {
-        SafeRelease(vsBlob);
-        SafeRelease(ps4x4Blob);
-        SafeRelease(ps3x3Blob);
-        ReleaseAllD3DResourcesLocked();
-        g_device        = device;
-        g_compileFailed = true;
-        return false;
-    }
-
-    const HRESULT hrVs    = device->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &g_vs);
-    const HRESULT hrPs4x4 = device->CreatePixelShader(ps4x4Blob->GetBufferPointer(), ps4x4Blob->GetBufferSize(), nullptr, &g_ps4x4);
-    const HRESULT hrPs3x3 = device->CreatePixelShader(ps3x3Blob->GetBufferPointer(), ps3x3Blob->GetBufferSize(), nullptr, &g_ps3x3);
-    SafeRelease(vsBlob);
-    SafeRelease(ps4x4Blob);
-    SafeRelease(ps3x3Blob);
-
-    if (FAILED(hrVs) || FAILED(hrPs4x4) || FAILED(hrPs3x3) || !g_vs || !g_ps4x4 || !g_ps3x3) {
-        log::Error("ResampleFix: shader creation failed (hrVs=0x%08lX, hrPs4=0x%08lX, hrPs3=0x%08lX).",
-                   static_cast<unsigned long>(hrVs),
-                   static_cast<unsigned long>(hrPs4x4),
-                   static_cast<unsigned long>(hrPs3x3));
-        ReleaseAllD3DResourcesLocked();
-        g_device        = device;
-        g_compileFailed = true;
-        return false;
-    }
-
-    D3D11_BUFFER_DESC cbDesc{};
-    cbDesc.ByteWidth      = sizeof(ResampleCB);
-    cbDesc.Usage          = D3D11_USAGE_DYNAMIC;
-    cbDesc.BindFlags      = D3D11_BIND_CONSTANT_BUFFER;
-    cbDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    if (FAILED(device->CreateBuffer(&cbDesc, nullptr, &g_cb0)) || !g_cb0) {
-        log::Error("ResampleFix: failed to create constant buffer cb0.");
-        ReleaseAllD3DResourcesLocked();
-        g_device        = device;
-        g_compileFailed = true;
-        return false;
-    }
-
-    D3D11_SAMPLER_DESC sampDesc{};
-    sampDesc.Filter         = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-    sampDesc.AddressU       = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sampDesc.AddressV       = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sampDesc.AddressW       = D3D11_TEXTURE_ADDRESS_CLAMP;
-    sampDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
-    sampDesc.MaxLOD         = D3D11_FLOAT32_MAX;
-    if (FAILED(device->CreateSamplerState(&sampDesc, &g_linearClamp)) || !g_linearClamp) {
-        log::Error("ResampleFix: failed to create linear clamp sampler.");
-        ReleaseAllD3DResourcesLocked();
-        g_device        = device;
-        g_compileFailed = true;
-        return false;
-    }
-
-    D3D11_RASTERIZER_DESC rsDesc{};
-    rsDesc.FillMode        = D3D11_FILL_SOLID;
-    rsDesc.CullMode        = D3D11_CULL_NONE;
-    rsDesc.ScissorEnable   = FALSE;
-    rsDesc.DepthClipEnable = FALSE;
-    if (FAILED(device->CreateRasterizerState(&rsDesc, &g_rsState)) || !g_rsState) {
-        log::Error("ResampleFix: failed to create rasterizer state.");
-        ReleaseAllD3DResourcesLocked();
-        g_device        = device;
-        g_compileFailed = true;
-        return false;
-    }
-
-    D3D11_DEPTH_STENCIL_DESC dsDesc{};
-    dsDesc.DepthEnable   = FALSE;
-    dsDesc.StencilEnable = FALSE;
-    if (FAILED(device->CreateDepthStencilState(&dsDesc, &g_dsState)) || !g_dsState) {
-        log::Error("ResampleFix: failed to create depth-stencil state.");
-        ReleaseAllD3DResourcesLocked();
-        g_device        = device;
-        g_compileFailed = true;
-        return false;
-    }
-
-    D3D11_BLEND_DESC bsDesc{};
-    bsDesc.RenderTarget[0].BlendEnable           = FALSE;
-    bsDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-    if (FAILED(device->CreateBlendState(&bsDesc, &g_bsState)) || !g_bsState) {
-        log::Error("ResampleFix: failed to create blend state.");
+    if (!CompileAndCreateVertexShader(
+            device, "ResampleFix", kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1,
+            "FullscreenTriangle.hlsl", "VS_FullscreenTriangle", g_vs) ||
+        !CompileAndCreatePixelShader(
+            device, "ResampleFix", kResampleHlsl, sizeof(kResampleHlsl) - 1,
+            "ResampleFixSignedBilin.hlsl", "PS_Resample4x4", g_ps4x4) ||
+        !CompileAndCreatePixelShader(
+            device, "ResampleFix", kResampleHlsl, sizeof(kResampleHlsl) - 1,
+            "ResampleFixSignedBilin.hlsl", "PS_Resample3x3", g_ps3x3) ||
+        !CreateDynamicConstantBuffer(device, sizeof(ResampleCB), g_cb0) ||
+        !CreateClampSampler(device, true, g_linearClamp) ||
+        !g_passStates.Create(device, false)) {
         ReleaseAllD3DResourcesLocked();
         g_device        = device;
         g_compileFailed = true;
@@ -641,9 +577,9 @@ bool AcquirePipelineSnapshot(
         out.cb0         = g_cb0;                              out.cb0->AddRef();
         out.linearClamp = g_linearClamp;                      out.linearClamp->AddRef();
         out.lutSrv      = g_lutSrv;                           out.lutSrv->AddRef();
-        out.rs          = g_rsState;                          out.rs->AddRef();
-        out.ds          = g_dsState;                          out.ds->AddRef();
-        out.bs          = g_bsState;                          out.bs->AddRef();
+        out.rs          = g_passStates.rs;                    out.rs->AddRef();
+        out.ds          = g_passStates.dss;                   out.ds->AddRef();
+        out.bs          = g_passStates.bs;                    out.bs->AddRef();
         out.scaleX      = g_lutScaleX;
         out.scaleY      = g_lutScaleY;
         out.powX        = g_lutPowX;
@@ -653,84 +589,6 @@ bool AcquirePipelineSnapshot(
     ReleaseSRWLockExclusive(&g_d3dLock);
     return ok;
 }
-
-struct ScopedD3D11State {
-    ID3D11DeviceContext* ctx = nullptr;
-
-    ID3D11VertexShader*      vs = nullptr;
-    ID3D11PixelShader*       ps = nullptr;
-    ID3D11GeometryShader*    gs = nullptr;
-    ID3D11HullShader*        hs = nullptr;
-    ID3D11DomainShader*      ds = nullptr;
-    ID3D11InputLayout*       il = nullptr;
-    D3D11_PRIMITIVE_TOPOLOGY topo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
-
-    ID3D11BlendState*        blend = nullptr;
-    float                    blendFactor[4]{};
-    UINT                     sampleMask = 0xFFFFFFFFU;
-    ID3D11DepthStencilState* depthStencil = nullptr;
-    UINT                     stencilRef = 0;
-    ID3D11RasterizerState*   rasterizer = nullptr;
-
-    ID3D11ShaderResourceView* psSrvs[2]{};
-    ID3D11SamplerState*       psSampler0 = nullptr;
-    SavedConstantBuffers<1>   psCb0{};
-
-    explicit ScopedD3D11State(ID3D11DeviceContext* c) noexcept : ctx(c) {
-        if (!ctx) {
-            return;
-        }
-        ctx->VSGetShader(&vs, nullptr, nullptr);
-        ctx->PSGetShader(&ps, nullptr, nullptr);
-        ctx->GSGetShader(&gs, nullptr, nullptr);
-        ctx->HSGetShader(&hs, nullptr, nullptr);
-        ctx->DSGetShader(&ds, nullptr, nullptr);
-        ctx->IAGetInputLayout(&il);
-        ctx->IAGetPrimitiveTopology(&topo);
-        ctx->OMGetBlendState(&blend, blendFactor, &sampleMask);
-        ctx->OMGetDepthStencilState(&depthStencil, &stencilRef);
-        ctx->RSGetState(&rasterizer);
-        ctx->PSGetShaderResources(0, 2, psSrvs);
-        ctx->PSGetSamplers(0, 1, &psSampler0);
-        psCb0.SavePS(ctx, 0u);
-    }
-
-    ~ScopedD3D11State() noexcept {
-        if (!ctx) {
-            return;
-        }
-        ctx->PSSetShaderResources(0, 2, psSrvs);
-        ctx->PSSetSamplers(0, 1, &psSampler0);
-        psCb0.RestorePS(ctx, 0u);
-        ctx->RSSetState(rasterizer);
-        ctx->OMSetDepthStencilState(depthStencil, stencilRef);
-        ctx->OMSetBlendState(blend, blendFactor, sampleMask);
-        ctx->IASetPrimitiveTopology(topo);
-        ctx->IASetInputLayout(il);
-        ctx->VSSetShader(vs, nullptr, 0);
-        ctx->PSSetShader(ps, nullptr, 0);
-        ctx->GSSetShader(gs, nullptr, 0);
-        ctx->HSSetShader(hs, nullptr, 0);
-        ctx->DSSetShader(ds, nullptr, 0);
-
-        SafeRelease(psSrvs[0]);
-        SafeRelease(psSrvs[1]);
-        SafeRelease(psSampler0);
-        psCb0.Release();
-        SafeRelease(rasterizer);
-        SafeRelease(depthStencil);
-        SafeRelease(blend);
-        SafeRelease(il);
-        SafeRelease(ds);
-        SafeRelease(hs);
-        SafeRelease(gs);
-        SafeRelease(ps);
-        SafeRelease(vs);
-    }
-
-    ScopedD3D11State(const ScopedD3D11State&) = delete;
-    ScopedD3D11State& operator=(const ScopedD3D11State&) = delete;
-};
 
 // POD input struct for SEH extraction (no destructors inside __try).
 struct LanczosInputs {
@@ -775,40 +633,13 @@ bool ExtractLanczosInputsSeh(void* ppDrawCtx, void* srcTex, LanczosInputs& out) 
     return ok;
 }
 
-bool QueryTexture2DDimensions(
-    ID3D11Resource* resource,
-    uint32_t& outW,
-    uint32_t& outH,
-    uint32_t& outSampleCount) noexcept {
-    outW           = 0;
-    outH           = 0;
-    outSampleCount = 0;
-    if (!resource) {
-        return false;
-    }
-
-    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
-    resource->GetType(&dim);
-    if (dim != D3D11_RESOURCE_DIMENSION_TEXTURE2D) {
-        return false;
-    }
-
-    ID3D11Texture2D* tex2d = nullptr;
-    if (FAILED(resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex2d))) || !tex2d) {
-        return false;
-    }
-
-    D3D11_TEXTURE2D_DESC desc{};
-    tex2d->GetDesc(&desc);
-    tex2d->Release();
-
-    outW           = desc.Width;
-    outH           = desc.Height;
-    outSampleCount = desc.SampleDesc.Count;
-    return true;
-}
-
-bool RenderSignedBilinearSinc(const LanczosInputs& in) noexcept {
+bool ValidateResampleTargets(
+    const LanczosInputs& in,
+    uint32_t&            outSrcW,
+    uint32_t&            outSrcH,
+    uint32_t&            outDstW,
+    uint32_t&            outDstH) noexcept {
+    outSrcW = outSrcH = outDstW = outDstH = 0u;
     if (!in.d3dCtx || !in.srcSrv || !in.dstRtv) {
         return false;
     }
@@ -818,28 +649,17 @@ bool RenderSignedBilinearSinc(const LanczosInputs& in) noexcept {
     in.srcSrv->GetResource(&srcRes);
     in.dstRtv->GetResource(&dstRes);
 
-    uint32_t srcW = 0, srcH = 0, srcSamples = 0;
-    uint32_t dstW = 0, dstH = 0, dstSamples = 0;
-    const bool sameResource = (!srcRes || !dstRes || srcRes == dstRes);
-    const bool gotSrc = !sameResource && QueryTexture2DDimensions(srcRes, srcW, srcH, srcSamples);
-    const bool gotDst = !sameResource && QueryTexture2DDimensions(dstRes, dstW, dstH, dstSamples);
+    D3D11_TEXTURE2D_DESC srcDesc{};
+    D3D11_TEXTURE2D_DESC dstDesc{};
+    const bool ok = srcRes && dstRes && srcRes != dstRes &&
+                    QueryTexture2DDesc(srcRes, srcDesc) &&
+                    QueryTexture2DDesc(dstRes, dstDesc);
     SafeRelease(srcRes);
     SafeRelease(dstRes);
-
-    if (!gotSrc || !gotDst || srcSamples != 1U || dstSamples != 1U) {
-        return false;
-    }
-    if (srcW < kMinTextureDim || srcW > kMaxTextureDim ||
-        srcH < kMinTextureDim || srcH > kMaxTextureDim ||
-        dstW < kMinTextureDim || dstW > kMaxTextureDim ||
-        dstH < kMinTextureDim || dstH > kMaxTextureDim) {
-        return false;
-    }
-    if (srcW == dstW && srcH == dstH) {
+    if (!ok || srcDesc.SampleDesc.Count != 1U || dstDesc.SampleDesc.Count != 1U) {
         return false;
     }
 
-    // Cross-check Frostbite's active RTV & viewport before modifying shader state.
     ID3D11RenderTargetView* boundRtv0 = nullptr;
     in.d3dCtx->OMGetRenderTargets(1, &boundRtv0, nullptr);
     const bool rtvMatch = (boundRtv0 == in.dstRtv);
@@ -854,8 +674,31 @@ bool RenderSignedBilinearSinc(const LanczosInputs& in) noexcept {
     if (numViewports < 1U ||
         dstVp.TopLeftX != 0.0f ||
         dstVp.TopLeftY != 0.0f ||
-        dstVp.Width != static_cast<float>(dstW) ||
-        dstVp.Height != static_cast<float>(dstH)) {
+        dstVp.Width != static_cast<float>(dstDesc.Width) ||
+        dstVp.Height != static_cast<float>(dstDesc.Height)) {
+        return false;
+    }
+
+    outSrcW = srcDesc.Width;
+    outSrcH = srcDesc.Height;
+    outDstW = dstDesc.Width;
+    outDstH = dstDesc.Height;
+    return true;
+}
+
+bool RenderSignedBilinearSinc(
+    const LanczosInputs& in,
+    uint32_t             srcW,
+    uint32_t             srcH,
+    uint32_t             dstW,
+    uint32_t             dstH) noexcept {
+    if (srcW < kMinTextureDim || srcW > kMaxTextureDim ||
+        srcH < kMinTextureDim || srcH > kMaxTextureDim ||
+        dstW < kMinTextureDim || dstW > kMaxTextureDim ||
+        dstH < kMinTextureDim || dstH > kMaxTextureDim) {
+        return false;
+    }
+    if (srcW == dstW && srcH == dstH) {
         return false;
     }
 
@@ -872,19 +715,17 @@ bool RenderSignedBilinearSinc(const LanczosInputs& in) noexcept {
         return false;
     }
 
-    D3D11_MAPPED_SUBRESOURCE mapped{};
-    if (FAILED(in.d3dCtx->Map(snap.cb0, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
-        return false;
-    }
     ResampleCB cb{};
     cb.rcpSrcWidth  = 1.0f / static_cast<float>(srcW);
     cb.rcpSrcHeight = 1.0f / static_cast<float>(srcH);
     cb.srcPerDstX   = static_cast<float>(srcW) / static_cast<float>(dstW);
     cb.srcPerDstY   = static_cast<float>(srcH) / static_cast<float>(dstH);
-    std::memcpy(mapped.pData, &cb, sizeof(cb));
-    in.d3dCtx->Unmap(snap.cb0, 0);
+    if (!UpdateDynamicConstantBuffer(in.d3dCtx, snap.cb0, cb)) {
+        return false;
+    }
 
-    ScopedD3D11State savedState(in.d3dCtx);
+    SavedGraphicsState<0u, 2u, 1u, 1u, 0u, 0u, 0u, false, false, false> savedState{};
+    savedState.Save(in.d3dCtx);
 
     in.d3dCtx->GSSetShader(nullptr, nullptr, 0);
     in.d3dCtx->HSSetShader(nullptr, nullptr, 0);
@@ -903,6 +744,8 @@ bool RenderSignedBilinearSinc(const LanczosInputs& in) noexcept {
     ID3D11ShaderResourceView* srvs[2] = {in.srcSrv, snap.lutSrv};
     in.d3dCtx->PSSetShaderResources(0, 2, srvs);
     in.d3dCtx->Draw(3, 0);
+
+    savedState.Restore(in.d3dCtx);
 
     if (srcW != g_lastLoggedSrcW || srcH != g_lastLoggedSrcH ||
         dstW != g_lastLoggedDstW || dstH != g_lastLoggedDstH) {
@@ -926,16 +769,212 @@ void __fastcall Hooked_DrawRenderScaleResampleLanczos(
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
 
     if (!g_shuttingDown.load(std::memory_order_acquire)) {
+        g_lanczosResampleObserved.store(true, std::memory_order_release);
         LanczosInputs inputs{};
+        uint32_t srcW = 0u, srcH = 0u, dstW = 0u, dstH = 0u;
         if (ExtractLanczosInputsSeh(ppDrawCtx, srcTex, inputs) &&
-            RenderSignedBilinearSinc(inputs)) {
-            return;
+            ValidateResampleTargets(inputs, srcW, srcH, dstW, dstH)) {
+            ID3D11ShaderResourceView* postAaSrv = ConsumePostAaResampleSrcSrv(srcW, srcH);
+            if (postAaSrv != nullptr) {
+                inputs.srcSrv = postAaSrv;
+            }
+
+            const EffectiveAaScaleState aa = ResolveEffectiveAaScaleState();
+            const bool fsr1ConditionalActive =
+                IsConditionalFsr1Mode(aa.effectiveAa) && (aa.effectiveScale < (1.0f - 1e-4f));
+
+            if (fsr1ConditionalActive &&
+                srcW >= 320u && srcH >= 180u &&
+                srcW < dstW && srcH < dstH &&
+                DispatchFsr1Spatial(
+                    inputs.d3dCtx, inputs.srcSrv, inputs.dstRtv,
+                    srcW, srcH, dstW, dstH,
+                    GetEffectiveSharpness(Config::Get()))) {
+                SafeRelease(postAaSrv);
+                return;
+            }
+
+            if (RenderSignedBilinearSinc(inputs, srcW, srcH, dstW, dstH)) {
+                SafeRelease(postAaSrv);
+                return;
+            }
+            SafeRelease(postAaSrv);
         }
     }
 
     if (*g_drawLanczosHook) {
         g_drawLanczosHook->call<void>(ppDrawCtx, srcTex, lutTex);
     }
+}
+
+struct Stage28_5Context {
+    uint32_t                  viewIndex    = 0xFFFFFFFFu;
+    uint32_t                  worldViewMode = 0xFFFFFFFFu;
+    uint8_t                   useResample  = 0u;
+    uint32_t                  wInt         = 0u;
+    uint32_t                  hInt         = 0u;
+    uintptr_t                 outputRtAddr = 0ULL;
+    uintptr_t                 viewportAddr = 0ULL;
+    ID3D11DeviceContext*      d3dCtx       = nullptr;
+    ID3D11RenderTargetView*   outputRtv    = nullptr;
+    ID3D11Texture2D*          ldrD3dTex    = nullptr;
+    ID3D11ShaderResourceView* ldrSrv       = nullptr;
+};
+
+bool ReadStage28_5ContextSeh(uintptr_t viewAddr, uintptr_t renderCtxAddr, uintptr_t rbx, Stage28_5Context& out) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(viewAddr) || !ru::seh::IsPlausibleUserPtr(renderCtxAddr)) {
+        return false;
+    }
+    __try {
+        out.viewIndex     = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewIndex);
+        out.worldViewMode = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewWorldViewMode);
+        out.useResample   = *reinterpret_cast<const uint8_t*>(viewAddr + kOffViewUseRenderScaleResample);
+        out.wInt          = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewInternalWidth);
+        out.hInt          = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewInternalHeight);
+        out.outputRtAddr  = *reinterpret_cast<const uintptr_t*>(viewAddr + kOffViewOutputRenderTarget);
+        out.viewportAddr  = viewAddr + kOffViewOutputViewport;
+        out.d3dCtx        = *reinterpret_cast<ID3D11DeviceContext* const*>(renderCtxAddr + kOffDx11CtxD3dContext);
+        if (!ru::seh::IsPlausibleUserPtr(out.outputRtAddr) ||
+            !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.d3dCtx))) {
+            return false;
+        }
+        out.outputRtv = *reinterpret_cast<ID3D11RenderTargetView* const*>(out.outputRtAddr + kOffDx11RtRtv0);
+        if (!ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.outputRtv))) {
+            return false;
+        }
+        if (out.useResample != 0u) {
+            const uintptr_t ldrIdx    = static_cast<uintptr_t>(rbx & 1ULL);
+            const uintptr_t ldrTexObj = *reinterpret_cast<const uintptr_t*>(viewAddr + kOffViewLdrTextureArray + ldrIdx * sizeof(uintptr_t));
+            if (ru::seh::IsPlausibleUserPtr(ldrTexObj)) {
+                out.ldrD3dTex = *reinterpret_cast<ID3D11Texture2D* const*>(ldrTexObj + kOffDx11TextureD3dTex);
+                out.ldrSrv    = *reinterpret_cast<ID3D11ShaderResourceView* const*>(ldrTexObj + kOffDx11TextureSrv);
+            }
+        }
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_sehFaultSite, GetExceptionCode())) {
+        return false;
+    }
+}
+
+void BindOutputRtAndViewportSeh(uintptr_t renderCtxAddr, uintptr_t outputRtAddr, uintptr_t viewportAddr) noexcept {
+    __try {
+        auto** vtbl = *reinterpret_cast<void***>(renderCtxAddr);
+        if (vtbl != nullptr) {
+            using FnSetRt = void(__fastcall*)(void* ctx, void* rt);
+            using FnSetVp = void(__fastcall*)(void* ctx, void* vp);
+            reinterpret_cast<FnSetRt>(vtbl[2])(
+                reinterpret_cast<void*>(renderCtxAddr),
+                reinterpret_cast<void*>(outputRtAddr));
+            reinterpret_cast<FnSetVp>(vtbl[6])(
+                reinterpret_cast<void*>(renderCtxAddr),
+                reinterpret_cast<void*>(viewportAddr));
+        }
+    } __except (ru::seh::RecordFaultFilter(g_sehFaultSite, GetExceptionCode())) {
+    }
+}
+
+void OnStage28_5PrePhotoMode(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    Stage28_5Context s{};
+    if (!ReadStage28_5ContextSeh(ctx.rsi, ctx.r14, ctx.rbx, s) ||
+        s.viewIndex != 0u || s.worldViewMode != 0u) {
+        return;
+    }
+
+    if (HasViewProducedDisplayResInFinalPost(0u)) {
+        ID3D11ShaderResourceView* dispSrv = nullptr;
+        ID3D11Texture2D*          dispTex = nullptr;
+        uint32_t                  dspW    = 0u;
+        uint32_t                  dspH    = 0u;
+        if (GetUpscaledDisplayLdrInfo(0u, &dispSrv, &dispTex, dspW, dspH) && dispSrv != nullptr) {
+            (void)BlitDisplayTexture(s.d3dCtx, dispSrv, s.outputRtv, dspW, dspH);
+            BindOutputRtAndViewportSeh(ctx.r14, s.outputRtAddr, s.viewportAddr);
+        }
+        SafeRelease(dispTex);
+        SafeRelease(dispSrv);
+        return;
+    }
+
+    if (s.useResample != 0u) {
+        if (s.ldrD3dTex != nullptr && s.ldrSrv != nullptr) {
+            const bool allowHandoff =
+                g_lanczosResampleObserved.load(std::memory_order_acquire) &&
+                !ru::state::IsPhotoModeCaptureBusy();
+            ExecuteDeferredPostAaOnLdr(s.d3dCtx, s.ldrD3dTex, s.ldrSrv, nullptr, allowHandoff);
+        }
+    } else if (s.outputRtv != nullptr) {
+        ID3D11Resource* outRes = nullptr;
+        ID3D11Texture2D* outTex = nullptr;
+        s.outputRtv->GetResource(&outRes);
+        if (outRes != nullptr) {
+            (void)outRes->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&outTex));
+            outRes->Release();
+        }
+        if (outTex != nullptr) {
+            ExecuteDeferredPostAaOnLdr(s.d3dCtx, outTex, nullptr, s.outputRtv);
+            outTex->Release();
+        }
+    }
+}
+
+bool ReadViewIndexSeh(uintptr_t viewAddr, uint32_t& outViewIndex) noexcept {
+    if (!ru::seh::IsPlausibleUserPtr(viewAddr)) {
+        return false;
+    }
+    __try {
+        outViewIndex = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewIndex);
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_sehFaultSite, GetExceptionCode())) {
+        return false;
+    }
+}
+
+void OnStage29ResampleEntry(SafetyHookContext& ctx) noexcept {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeHookCalls);
+    if (g_shuttingDown.load(std::memory_order_acquire)) {
+        return;
+    }
+    uint32_t viewIndex = 0xFFFFFFFFu;
+    if (ReadViewIndexSeh(ctx.rsi, viewIndex) &&
+        viewIndex == 0u &&
+        HasViewProducedDisplayResInFinalPost(0u)) {
+        ctx.rip = kAddrStage29ResampleDone;
+    }
+}
+
+void ReleaseResampleCache() noexcept {
+    if (!g_hasCachedLut.load(std::memory_order_acquire)) {
+        return;
+    }
+    AcquireSRWLockExclusive(&g_d3dLock);
+    const uint32_t releasedW = g_lutSrcW;
+    const uint32_t releasedH = g_lutSrcH;
+    const bool releasedAny = (g_lutTex != nullptr || g_lutSrv != nullptr);
+    ReleaseLutLocked();
+    ReleaseSRWLockExclusive(&g_d3dLock);
+    if (releasedAny) {
+        log::Info("ResampleFix: released cached bilinear LUT (%ux%u).", releasedW, releasedH);
+    }
+}
+
+void ShutdownResampleFix() noexcept {
+    if (g_shuttingDown.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    if (g_installed.exchange(false, std::memory_order_acq_rel)) {
+        g_stage29BypassHook->reset();
+        g_stage28_5NoSmaaHook->reset();
+        g_stage28_5SmaaHook->reset();
+        g_drawLanczosHook->reset();
+        ru::hooks::DrainActiveCalls(g_activeHookCalls, 200);
+    }
+    AcquireSRWLockExclusive(&g_d3dLock);
+    ReleaseAllD3DResourcesLocked();
+    ReleaseSRWLockExclusive(&g_d3dLock);
 }
 
 } // namespace
@@ -954,30 +993,74 @@ void InstallResampleFix() noexcept {
         return;
     }
 
-    if (!ru::hooks::VerifyFunctionPdataAndPrologue(
-            kAddrDrawRenderScaleResampleLanczos,
-            kAddrDrawRenderScaleResampleLanczosEnd,
-            kSigDrawRenderScaleLanczos,
-            sizeof(kSigDrawRenderScaleLanczos),
-            "PostProcessSystem::drawRenderScaleResampleLanczos",
-            true)) {
+    if (!ru::hooks::VerifyFunctionPdataContaining(
+            kAddrStage28_5Smaa, kAddrDrawRootViewStart, kAddrDrawRootViewEnd,
+            "WorldRenderer::drawRootView(Stage28_5Smaa)", true) ||
+        !ru::hooks::VerifyPrologueBytes(
+            kAddrStage28_5Smaa, kSigStage28_5Smaa, sizeof(kSigStage28_5Smaa),
+            "WorldRenderer::drawRootView(Stage28_5Smaa)") ||
+        !ru::hooks::VerifyFunctionPdataContaining(
+            kAddrStage28_5NoSmaa, kAddrDrawRootViewStart, kAddrDrawRootViewEnd,
+            "WorldRenderer::drawRootView(Stage28_5NoSmaa)", true) ||
+        !ru::hooks::VerifyPrologueBytes(
+            kAddrStage28_5NoSmaa, kSigStage28_5NoSmaa, sizeof(kSigStage28_5NoSmaa),
+            "WorldRenderer::drawRootView(Stage28_5NoSmaa)") ||
+        !ru::hooks::VerifyFunctionPdataContaining(
+            kAddrStage29ResampleEntry, kAddrDrawRootViewStart, kAddrDrawRootViewEnd,
+            "WorldRenderer::drawRootView(Stage29Bypass)", true) ||
+        !ru::hooks::VerifyPrologueBytes(
+            kAddrStage29ResampleEntry, kSigStage29ResampleEntry, sizeof(kSigStage29ResampleEntry),
+            "WorldRenderer::drawRootView(Stage29Bypass)")) {
         g_installed.store(false, std::memory_order_release);
         return;
     }
 
     g_shuttingDown.store(false, std::memory_order_release);
-    if (!ru::hooks::InstallInlineHook(
-            g_drawLanczosHook,
-            kAddrDrawRenderScaleResampleLanczos,
-            reinterpret_cast<void*>(&Hooked_DrawRenderScaleResampleLanczos),
-            "drawRenderScaleResampleLanczos")) {
+
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeHookCalls, 200);
+    const bool okLanczos = tx.AddInlineVerified(
+        g_drawLanczosHook,
+        kAddrDrawRenderScaleResampleLanczos,
+        kAddrDrawRenderScaleResampleLanczosEnd,
+        kSigDrawRenderScaleLanczos,
+        sizeof(kSigDrawRenderScaleLanczos),
+        reinterpret_cast<void*>(&Hooked_DrawRenderScaleResampleLanczos),
+        "drawRenderScaleResampleLanczos",
+        true);
+    const bool ok285Smaa = tx.AddMidVerified(
+        g_stage28_5SmaaHook,
+        kAddrStage28_5Smaa,
+        kSigStage28_5Smaa,
+        sizeof(kSigStage28_5Smaa),
+        &OnStage28_5PrePhotoMode,
+        "WorldRenderer::drawRootView(Stage28_5Smaa)");
+    const bool ok285NoSmaa = tx.AddMidVerified(
+        g_stage28_5NoSmaaHook,
+        kAddrStage28_5NoSmaa,
+        kSigStage28_5NoSmaa,
+        sizeof(kSigStage28_5NoSmaa),
+        &OnStage28_5PrePhotoMode,
+        "WorldRenderer::drawRootView(Stage28_5NoSmaa)");
+    const bool ok29Bypass = tx.AddMidVerified(
+        g_stage29BypassHook,
+        kAddrStage29ResampleEntry,
+        kSigStage29ResampleEntry,
+        sizeof(kSigStage29ResampleEntry),
+        &OnStage29ResampleEntry,
+        "WorldRenderer::drawRootView(Stage29Bypass)");
+
+    if (!okLanczos || !ok285Smaa || !ok285NoSmaa || !ok29Bypass) {
         g_installed.store(false, std::memory_order_release);
         return;
     }
+    tx.Commit();
 
-    const bool resHighPrio = (Config::Get().resolutionScale != 100);
-    PrecompileHlslShaderAsync("ResampleFix", kResampleHlsl, sizeof(kResampleHlsl) - 1,
-                              "ResampleFixSignedBilin.hlsl", "VS_FullscreenTriangle", "vs_5_0", nullptr, kD3dCompileOptLevel3, resHighPrio);
+    ru::events::RegisterOnCleanExit(&ShutdownResampleFix);
+
+    const bool resHighPrio = (std::fabs(GetEffectiveRenderScale(Config::Get()) - 1.0f) > 0.001f);
+    PrecompileHlslShaderAsync("ResampleFix", kHlslFullscreenTriangleVs, sizeof(kHlslFullscreenTriangleVs) - 1,
+                              "FullscreenTriangle.hlsl", "VS_FullscreenTriangle", "vs_5_0", nullptr, kD3dCompileOptLevel3, resHighPrio);
     PrecompileHlslShaderAsync("ResampleFix", kResampleHlsl, sizeof(kResampleHlsl) - 1,
                               "ResampleFixSignedBilin.hlsl", "PS_Resample4x4", "ps_5_0", nullptr, kD3dCompileOptLevel3, resHighPrio);
     PrecompileHlslShaderAsync("ResampleFix", kResampleHlsl, sizeof(kResampleHlsl) - 1,
@@ -985,47 +1068,6 @@ void InstallResampleFix() noexcept {
 
     log::Info("ResampleFix: hooked PostProcessSystem::drawRenderScaleResampleLanczos @ 0x%llX.",
               static_cast<unsigned long long>(kAddrDrawRenderScaleResampleLanczos));
-}
-
-void ReleaseResampleCache() noexcept {
-    if (!g_hasCachedLut.load(std::memory_order_acquire)) {
-        return;
-    }
-
-    ID3D11Texture2D*          texToRelease = nullptr;
-    ID3D11ShaderResourceView* srvToRelease = nullptr;
-    uint32_t                  releasedW    = 0;
-    uint32_t                  releasedH    = 0;
-
-    AcquireSRWLockExclusive(&g_d3dLock);
-    if (g_lutTex || g_lutSrv) {
-        texToRelease  = g_lutTex;
-        srvToRelease  = g_lutSrv;
-        releasedW     = g_lutSrcW;
-        releasedH     = g_lutSrcH;
-        g_lutTex      = nullptr;
-        g_lutSrv      = nullptr;
-        g_lutSrcW     = 0;
-        g_lutSrcH     = 0;
-        g_lutDstW     = 0;
-        g_lutDstH     = 0;
-        g_lutMaxTapsX = 4;
-        g_lutMaxTapsY = 4;
-        g_lutScaleX   = 1.0f;
-        g_lutScaleY   = 1.0f;
-        g_lutPowX     = 1.0f;
-        g_lutPowY     = 1.0f;
-        g_hasCachedLut.store(false, std::memory_order_release);
-    }
-    ReleaseSRWLockExclusive(&g_d3dLock);
-
-    const bool releasedAny = (texToRelease || srvToRelease);
-    SafeRelease(srvToRelease);
-    SafeRelease(texToRelease);
-
-    if (releasedAny) {
-        log::Info("ResampleFix: released cached bilinear LUT (%ux%u).", releasedW, releasedH);
-    }
 }
 
 } // namespace ru::display

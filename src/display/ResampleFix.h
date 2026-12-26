@@ -9,10 +9,4 @@ namespace ru::display {
 // (upscale <= 100%) or 4x4 (downscale up to 200%) hardware bilinear gather.
 void InstallResampleFix() noexcept;
 
-// Detaches the hook, drains active calls, and releases all cached D3D11 resources.
-
-// Immediately releases the cached 257x4 bilinear LUT texture when ResolutionScale
-// returns to 100% (safe to call from EngineSettings thread).
-void ReleaseResampleCache() noexcept;
-
 } // namespace ru::display

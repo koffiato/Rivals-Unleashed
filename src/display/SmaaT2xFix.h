@@ -11,8 +11,6 @@ struct SmaaT2xViewStatus {
     uint32_t frameCount = 0;
     bool wasCameraCut = true;
     bool active = false;
-    bool usedMvTexture = false;
-    bool usedReactiveMask = false;
 };
 
 // Installs the SMAA & SMAA T2x performance and temporal reprojection fixes:
@@ -29,7 +27,5 @@ void InstallSmaaT2xFix();
 
 // Returns the last completed custom SMAA T2x temporal reprojection status for the requested view.
 SmaaT2xViewStatus GetSmaaT2xLastViewStatus(uint32_t viewIndex = 0) noexcept;
-
-// Releases cached D3D11 shader/buffer resources (called only on clean DLL unload, never on process exit).
 
 } // namespace ru::display

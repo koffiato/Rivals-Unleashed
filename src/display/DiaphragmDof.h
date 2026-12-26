@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: MIT
 #pragma once
 
+#include <cstdint>
+
+struct ID3D11DeviceContext;
+struct ID3D11RenderTargetView;
+struct ID3D11ShaderResourceView;
+
 namespace ru::display {
 
 // Live physical camera parameters published by Photo Mode for the 7-blade Near+Far Diaphragm Bokeh.
@@ -33,5 +39,24 @@ float GetCenterCrosshairDepthMeters() noexcept;
 // Returns the latest resolved focus plane distance (in meters) computed by DiaphragmDof
 // (e.g. live Photo Mode Auto AF surface distance), or <= 0.0f if unavailable.
 float GetActiveDofFocusMeters() noexcept;
+
+// Clears any captured Stage 22/23 deferred DoF state for the given view.
+void ResetDeferredDof(uint32_t viewIndex = 0u) noexcept;
+
+// Evaluates pending DoF optics and runs the 1x1 FocusMeter pass on linearDepthSrv.
+// Returns true if a full color bokeh pass is needed (i.e. not hyperfocal passthrough).
+bool PrepareDeferredDof(
+    ID3D11DeviceContext* d3dCtx,
+    uint32_t             colorWidth,
+    uint32_t             colorHeight) noexcept;
+
+// Executes the prepared 7-blade bokeh passes from srcSrv -> dstRtv (must not alias).
+// Consumes the prepared state.
+bool ExecuteDeferredDof(
+    ID3D11DeviceContext*      d3dCtx,
+    ID3D11ShaderResourceView* srcSrv,
+    ID3D11RenderTargetView*   dstRtv,
+    bool                      decodeSrgbInput,
+    bool                      encodeSrgbOutput) noexcept;
 
 } // namespace ru::display

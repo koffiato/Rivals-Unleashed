@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "display/JitterController.h"
 
+#include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/SehMemory.h"
+#include "display/TemporalAa.h"
+#include "frostbite/EngineSettings.h"
 
 #include <windows.h>
 
@@ -57,7 +60,7 @@ constexpr size_t kOffSettingsMipmapBias            = 0x34ULL;
 
 constexpr uint32_t kAaModeSmaaT2x                  = 5u;
 constexpr uint32_t kMinHaltonPeriod                = 8u;
-constexpr uint32_t kMaxHaltonPeriod                = 32u;
+constexpr uint32_t kMaxHaltonPeriod                = 256u;
 constexpr uint32_t kMaxViews                       = 2u;
 
 using FnSetViewportOffset = void(__fastcall*)(void* renderView, const float* offset2);
@@ -110,7 +113,7 @@ void ComputeFrameJitter(
         break;
     }
     case JitterMode::Halton23: {
-        const uint32_t period = (std::clamp)(haltonPeriod, kMinHaltonPeriod, kMaxHaltonPeriod);
+        const uint32_t period = (std::clamp)(haltonPeriod, 1u, kMaxHaltonPeriod);
         const uint32_t phase  = (frameCounter % period) + 1u;
         outPxX        = ComputeHalton(phase, 2u) - 0.5f;
         outPxY        = ComputeHalton(phase, 3u) - 0.5f;
@@ -176,7 +179,14 @@ bool ApplySetupViewsJitterSeh(
         float jyPx = 0.0f;
         uint32_t phaseIndex = 0u;
         uint32_t period = 1u;
-        ComputeFrameJitter(mode, frameCounter, haltonPeriod, jxPx, jyPx, phaseIndex, period);
+        if (outViewIndex == 0u && ru::display::IsPausedTemporalFrozen()) {
+            jxPx = 0.0f;
+            jyPx = 0.0f;
+            phaseIndex = 0u;
+            period = (mode == JitterMode::SmaaT2x2Point) ? 2u : (std::clamp)(haltonPeriod, 1u, kMaxHaltonPeriod);
+        } else {
+            ComputeFrameJitter(mode, frameCounter, haltonPeriod, jxPx, jyPx, phaseIndex, period);
+        }
 
         const float jxUv = (width > 0u) ? (jxPx / static_cast<float>(width)) : 0.0f;
         const float jyUv = (height > 0u) ? (jyPx / static_cast<float>(height)) : 0.0f;
@@ -199,15 +209,13 @@ bool ApplySetupViewsJitterSeh(
             setViewportOffset(reinterpret_cast<void*>(cullViewAddr), cullOffset);
         }
 
-        outState.jitterPxX  = jxPx;
-        outState.jitterPxY  = jyPx;
-        outState.jitterUvX  = jxUv;
-        outState.jitterUvY  = jyUv;
-        outState.width      = width;
-        outState.height     = height;
-        outState.phaseIndex = phaseIndex;
-        outState.period     = period;
-        outState.mode       = mode;
+        outState.jitterPxX    = jxPx;
+        outState.jitterPxY    = jyPx;
+        outState.width        = width;
+        outState.height       = height;
+        outState.phaseIndex   = phaseIndex;
+        outState.period       = period;
+        outState.mode         = mode;
         return true;
     } __except (ru::seh::RecordFaultFilter(g_setupViewsJitterFault, GetExceptionCode())) {
         return false;
@@ -334,6 +342,17 @@ void InstallJitterController() {
         static_cast<unsigned long long>(kAddrSetupViewsJitterHook));
 }
 
+EffectiveAaScaleState ResolveEffectiveAaScaleState() noexcept {
+    EffectiveAaScaleState out{};
+    const Config cfg = Config::Get();
+    const float tempOverride = ru::frostbite::GetTemporaryResolutionScaleOverride();
+    out.isTempOverride = std::isfinite(tempOverride) && (tempOverride > 0.0f);
+    out.photoModeSsaa  = out.isTempOverride && (tempOverride > 1.001f);
+    out.effectiveScale = out.isTempOverride ? tempOverride : GetEffectiveRenderScale(cfg);
+    out.effectiveAa    = ResolveEffectiveAntiAliasingMode(cfg);
+    return out;
+}
+
 void SetJitterModeOverride(JitterMode mode) noexcept {
     g_overrideMode.store(static_cast<uint8_t>(mode), std::memory_order_release);
     g_overrideActive.store(true, std::memory_order_release);
@@ -347,16 +366,44 @@ JitterMode GetEffectiveJitterMode(uint32_t worldRendererAaMode) noexcept {
     if (g_overrideActive.load(std::memory_order_acquire)) {
         return static_cast<JitterMode>(g_overrideMode.load(std::memory_order_acquire));
     }
+
+    const EffectiveAaScaleState aa = ResolveEffectiveAaScaleState();
+    if (IsFidelityFxTemporalUpscaler(aa.effectiveAa) && !aa.photoModeSsaa) {
+        return JitterMode::Halton23;
+    }
     return (worldRendererAaMode == kAaModeSmaaT2x) ? JitterMode::SmaaT2x2Point : JitterMode::Off;
 }
 
-void SetUpscaleRatioForJitter(float ratio) noexcept {
+void SetUpscaleRatioForJitter(float ratio, MipBiasMode biasMode, uint32_t explicitPeriod) noexcept {
     const double ratioD = (std::isfinite(ratio) && ratio > 1.0f) ? static_cast<double>(ratio) : 1.0;
-    const double rawPeriod = std::ceil(8.0 * ratioD * ratioD);
-    const uint32_t period = (rawPeriod >= static_cast<double>(kMaxHaltonPeriod))
-        ? kMaxHaltonPeriod
-        : (std::clamp)(static_cast<uint32_t>(rawPeriod), kMinHaltonPeriod, kMaxHaltonPeriod);
-    const float mipBias = (ratioD > 1.0) ? -static_cast<float>(std::log2(ratioD)) : 0.0f;
+    uint32_t period = kMinHaltonPeriod;
+    if (explicitPeriod > 0u) {
+        period = (std::clamp)(explicitPeriod, 1u, kMaxHaltonPeriod);
+    } else if (biasMode == MipBiasMode::FidelityFx) {
+        const double rawPeriod = std::floor(8.0 * ratioD * ratioD + 1e-6);
+        period = (rawPeriod >= static_cast<double>(kMaxHaltonPeriod))
+            ? kMaxHaltonPeriod
+            : (std::clamp)(static_cast<uint32_t>(rawPeriod), kMinHaltonPeriod, kMaxHaltonPeriod);
+    } else {
+        const double rawPeriod = std::ceil(8.0 * ratioD * ratioD);
+        period = (rawPeriod >= static_cast<double>(kMaxHaltonPeriod))
+            ? kMaxHaltonPeriod
+            : (std::clamp)(static_cast<uint32_t>(rawPeriod), kMinHaltonPeriod, kMaxHaltonPeriod);
+    }
+    double biasD = 0.0;
+    switch (biasMode) {
+    case MipBiasMode::FidelityFx:
+        // FidelityFX FSR 3/4 formula: log2(renderWidth / displayWidth) - 1.0
+        biasD = std::log2(1.0 / (std::max)(ratioD, 1.0)) - 1.0;
+        break;
+    case MipBiasMode::NonTemporal:
+    default:
+        if (ratioD > 1.0001) {
+            biasD = -std::log2(ratioD);
+        }
+        break;
+    }
+    const float mipBias = static_cast<float>(biasD);
 
     g_haltonPeriod.store(period, std::memory_order_release);
     g_appliedMipmapBias.store(mipBias, std::memory_order_release);
@@ -364,6 +411,10 @@ void SetUpscaleRatioForJitter(float ratio) noexcept {
     if (mem::IsMainExecutableRivalsX64()) {
         WriteLiveShaderSystemMipmapBiasSeh(mipBias);
     }
+}
+
+uint32_t GetConfiguredHaltonPeriod() noexcept {
+    return g_haltonPeriod.load(std::memory_order_acquire);
 }
 
 float GetAppliedMipmapBias() noexcept {

@@ -15,6 +15,4 @@ namespace ru::display {
 //   sub_1405EF890) applies the exact ShaderSystemSettings tier translation and MipmapBias sum.
 void InstallSamplerBiasFix();
 
-// Unhooks cleanly on DLL unload (never invoked during process exit).
-
 } // namespace ru::display
