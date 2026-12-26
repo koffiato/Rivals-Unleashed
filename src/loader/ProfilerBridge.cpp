@@ -5,6 +5,7 @@
 #include "core/Config.h"
 #include "core/Logger.h"
 #include "core/RuntimeState.h"
+#include "display/DynamicEnvmapOpt.h"
 #include "display/FsrDx12Bridge.h"
 #include "display/JitterController.h"
 #include "display/MotionBlur.h"
@@ -102,6 +103,10 @@ void HostSetMvGpuPassHook(RuProfilerGpuPassHook hook) noexcept {
 
 void HostSetTemporalGpuPassHook(RuProfilerGpuPassHook hook) noexcept {
     display::SetTemporalGpuPassHook(hook);
+}
+
+void HostSetEnvmapGpuPassHook(RuProfilerGpuPassHook hook) noexcept {
+    display::SetEnvmapGpuPassHook(hook);
 }
 
 display::StageBTagDebugTargets StageBTagBridgeThunk(
@@ -374,6 +379,7 @@ constexpr RuProfilerHostApi kHostApi = {
     &HostReleaseUpscalerDebugSrvs,
     &HostGetUpscalerTelemetry,
     &HostGetFsrDisplayName,
+    &HostSetEnvmapGpuPassHook,
 };
 
 } // namespace

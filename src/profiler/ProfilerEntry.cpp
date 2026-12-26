@@ -161,6 +161,12 @@ ru::RuProfilerWndProcResult ProfilerWndProcObserver(void*, uint32_t msg, uintptr
                     "Profiler: Temporal/Upscaler GPU pass timings (ms): FSR1_EASU=%.4f, FSR3=%.4f, FSR4=%.4f.",
                     temp.fsr1EasuMs, temp.fsr3Ms, temp.fsr4Ms);
             }
+            const EnvmapGpuTimings env = GetEnvmapGpuTimings();
+            if (env.valid) {
+                ru::log::Info(
+                    "Profiler: Envmap GPU pass timings (ms): EnvCopy=%.4f, EnvReproj=%.4f.",
+                    env.envCopyMs, env.envReprojMs);
+            }
             const GpuPassTimings passes = GetGpuPassTimings();
             if (passes.valid) {
                 char line[1024]{};
@@ -226,6 +232,9 @@ void OnSubsystemPostInit() noexcept {
         if (api->setTemporalGpuPassHook != nullptr) {
             api->setTemporalGpuPassHook(&OnTemporalGpuPass);
         }
+        if (api->setEnvmapGpuPassHook != nullptr) {
+            api->setEnvmapGpuPassHook(&OnEnvmapGpuPass);
+        }
         SetUpscalerHudTelemetryProvider(&ProvideUpscalerHudTelemetry);
         if (api->registerPresentSwapChainObserver != nullptr) {
             api->registerPresentSwapChainObserver(&OnPresentSwapChain);
@@ -244,6 +253,9 @@ void OnModdedCleanExit() noexcept {
     }
     SetUpscalerHudTelemetryProvider(nullptr);
     if (const auto* api = GetActiveProfilerHostApi()) {
+        if (api->setEnvmapGpuPassHook != nullptr) {
+            api->setEnvmapGpuPassHook(nullptr);
+        }
         if (api->setTemporalGpuPassHook != nullptr) {
             api->setTemporalGpuPassHook(nullptr);
         }

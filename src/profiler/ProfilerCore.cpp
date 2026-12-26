@@ -66,6 +66,8 @@ double              g_lastMvBlurMs     = 0.0;
 double              g_lastFsr1EasuMs   = 0.0;
 double              g_lastFsr3Ms       = 0.0;
 double              g_lastFsr4Ms       = 0.0;
+double              g_lastEnvCopyMs    = 0.0;
+double              g_lastEnvReprojMs  = 0.0;
 double              g_lastGpuPassMs[GpuPass_Count]{};
 
 std::atomic<UpscalerHudTelemetryProviderFn> g_upscalerTelemetryProvider{nullptr};
@@ -182,7 +184,7 @@ void ExecuteDumpPayload(const DumpPayload& payload) noexcept {
                    "havok_effect_ms,havok_toi_ms,streaming_ms,enlighten_ms,audio_ms,ui_ms,"
                    "ru_mid_ms,ru_mid_calls,wakeup_queue,primary_islands,effect_islands,"
                    "toi_queue,alloc_count,alloc_bytes,flags,mv_cam_ms,mv_dyn_ms,mv_react_ms,mv_blur_ms,"
-                   "fsr1_easu_ms,fsr3_ms,fsr4_ms";
+                   "fsr1_easu_ms,fsr3_ms,fsr4_ms,env_copy_ms,env_reproj_ms";
             for (size_t i = 0; i < GpuPass_Count; ++i) {
                 csv << ',' << kGpuPassCsvNames[i];
             }
@@ -223,7 +225,9 @@ void ExecuteDumpPayload(const DumpPayload& payload) noexcept {
                     << s.mvMotionBlurMs << ','
                     << s.fsr1EasuMs << ','
                     << s.fsr3Ms << ','
-                    << s.fsr4Ms;
+                    << s.fsr4Ms << ','
+                    << s.envCopyMs << ','
+                    << s.envReprojMs;
                 for (size_t i = 0; i < GpuPass_Count; ++i) {
                     csv << ',' << s.gpuPassMs[i];
                 }
@@ -311,9 +315,9 @@ void ExecuteDumpPayload(const DumpPayload& payload) noexcept {
                         << "tot avg=" << (sumTot * invN) << " med=" << mvTot[mid] << " p99=" << mvTot[p99i] << " ms\n";
                 }
                 {
-                    constexpr size_t kExtraCount = 3u;
+                    constexpr size_t kExtraCount = 5u;
                     constexpr size_t kTotalCols  = GpuPass_Count + kExtraCount;
-                    static const char* const kExtraNames[kExtraCount] = { "fsr1_easu", "fsr3", "fsr4" };
+                    static const char* const kExtraNames[kExtraCount] = { "fsr1_easu", "fsr3", "fsr4", "env_copy", "env_reproj" };
                     std::vector<double> cols[kTotalCols];
                     double colSums[kTotalCols]{};
                     for (const FrameSample& s : samples) {
@@ -324,7 +328,7 @@ void ExecuteDumpPayload(const DumpPayload& payload) noexcept {
                             cols[i].push_back(s.gpuPassMs[i]);
                             colSums[i] += s.gpuPassMs[i];
                         }
-                        const double extraVals[kExtraCount] = { s.fsr1EasuMs, s.fsr3Ms, s.fsr4Ms };
+                        const double extraVals[kExtraCount] = { s.fsr1EasuMs, s.fsr3Ms, s.fsr4Ms, s.envCopyMs, s.envReprojMs };
                         for (size_t i = 0; i < kExtraCount; ++i) {
                             cols[GpuPass_Count + i].push_back(extraVals[i]);
                             colSums[GpuPass_Count + i] += extraVals[i];
@@ -526,6 +530,8 @@ void SetLastGpuFrame(
     double        fsr1EasuMs,
     double        fsr3Ms,
     double        fsr4Ms,
+    double        envCopyMs,
+    double        envReprojMs,
     const double* gpuPassMs) noexcept {
     AcquireSRWLockExclusive(&g_stateLock);
     g_lastGpuMs      = gpuMs;
@@ -537,6 +543,8 @@ void SetLastGpuFrame(
     g_lastFsr1EasuMs = fsr1EasuMs;
     g_lastFsr3Ms     = fsr3Ms;
     g_lastFsr4Ms     = fsr4Ms;
+    g_lastEnvCopyMs  = envCopyMs;
+    g_lastEnvReprojMs = envReprojMs;
     if (gpuPassMs != nullptr) {
         std::memcpy(g_lastGpuPassMs, gpuPassMs, sizeof(g_lastGpuPassMs));
     } else {
@@ -664,6 +672,8 @@ void EndPresentFrame(void*) noexcept {
     s.fsr1EasuMs     = g_lastFsr1EasuMs;
     s.fsr3Ms         = g_lastFsr3Ms;
     s.fsr4Ms         = g_lastFsr4Ms;
+    s.envCopyMs      = g_lastEnvCopyMs;
+    s.envReprojMs    = g_lastEnvReprojMs;
     std::memcpy(s.gpuPassMs, g_lastGpuPassMs, sizeof(s.gpuPassMs));
     if (g_lastGpuValid) {
         s.flags |= kFrameFlagGpuValid;

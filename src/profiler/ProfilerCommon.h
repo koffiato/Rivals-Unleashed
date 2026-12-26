@@ -59,6 +59,9 @@ enum GpuPassId : size_t {
     GpuPass_DynEnvShadow,
     GpuPass_PlanarRefl,
     GpuPass_DynEnvmap,
+    GpuPass_DynEnvGeom,
+    GpuPass_DynEnvSky,
+    GpuPass_DynEnvMips,
     GpuPass_GBuffer,
     GpuPass_OutdoorShadow,
     GpuPass_SpotShadow,
@@ -85,6 +88,9 @@ inline constexpr const char* kGpuPassCsvNames[GpuPass_Count] = {
     "gpu_dyn_env_shadow_ms",
     "gpu_planar_refl_ms",
     "gpu_dyn_envmap_ms",
+    "gpu_dyn_env_geom_ms",
+    "gpu_dyn_env_sky_ms",
+    "gpu_dyn_env_mips_ms",
     "gpu_gbuffer_ms",
     "gpu_outdoor_shadow_ms",
     "gpu_spot_shadow_ms",
@@ -110,6 +116,9 @@ inline constexpr const char* kGpuPassShortNames[GpuPass_Count] = {
     "DynEnvSh",
     "Planar",
     "DynEnv",
+    "EnvGeom",
+    "EnvSky",
+    "EnvMips",
     "GBuf",
     "SunSh",
     "SpotSh",
@@ -166,6 +175,8 @@ struct FrameSample {
     double   fsr1EasuMs           = 0.0;
     double   fsr3Ms               = 0.0;
     double   fsr4Ms               = 0.0;
+    double   envCopyMs            = 0.0;
+    double   envReprojMs          = 0.0;
     double   gpuPassMs[GpuPass_Count]{};
 };
 

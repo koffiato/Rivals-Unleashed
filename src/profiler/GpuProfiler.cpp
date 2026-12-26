@@ -31,17 +31,21 @@ namespace {
 using ru::mem::SafeRelease;
 
 constexpr size_t kQuerySlots            = 4u;
-constexpr size_t kMaxLocalPasses        = 32u;
+constexpr size_t kMaxLocalPasses        = 64u;
 constexpr size_t kMvPassKindCount       = 4u;
 constexpr size_t kTemporalPassKindCount = 3u;
+constexpr size_t kEnvmapPassKindCount   = 2u;
 constexpr size_t kMaxMvSpans            = 8u;
-constexpr size_t kMaxLocalSpans         = 4u;
+constexpr size_t kMaxLocalSpans         = 8u;
 
 enum LocalGpuPassId : size_t {
     Pass_SkyEnvmap = GpuPass_SkyEnvmap,
     Pass_DynEnvShadow = GpuPass_DynEnvShadow,
     Pass_PlanarRefl = GpuPass_PlanarRefl,
     Pass_DynEnvmap = GpuPass_DynEnvmap,
+    Pass_DynEnvGeom = GpuPass_DynEnvGeom,
+    Pass_DynEnvSky = GpuPass_DynEnvSky,
+    Pass_DynEnvMips = GpuPass_DynEnvMips,
     Pass_GBuffer = GpuPass_GBuffer,
     Pass_OutdoorShadow = GpuPass_OutdoorShadow,
     Pass_SpotShadow = GpuPass_SpotShadow,
@@ -68,6 +72,8 @@ enum LocalGpuPassId : size_t {
     Pass_Fsr1Easu,
     Pass_Fsr3,
     Pass_Fsr4,
+    Pass_EnvCopy,
+    Pass_EnvReproj,
     Pass_Count
 };
 static_assert(static_cast<size_t>(Pass_LocalTimedCount) == static_cast<size_t>(GpuPass_Count));
@@ -91,11 +97,12 @@ struct FrameQuerySlot {
     ID3D11Query*     disjoint    = nullptr;
     ID3D11Query*     begin       = nullptr;
     ID3D11Query*     end         = nullptr;
-    uint32_t         passBegMask = 0;
+    uint64_t         passBegMask = 0;
     bool             issued      = false;
     LocalSpanQueries localSpans[GpuPass_Count]{};
     MvSpanQueries    mvSpans[kMvPassKindCount]{};
     MvSpanQueries    temporalSpans[kTemporalPassKindCount]{};
+    MvSpanQueries    envmapSpans[kEnvmapPassKindCount]{};
 };
 
 TracyD3D11Ctx         g_tracyD3d = nullptr;
@@ -115,6 +122,8 @@ SRWLOCK            g_mvTimingsLock = SRWLOCK_INIT;
 MvGpuTimings       g_mvTimings{};
 SRWLOCK            g_temporalTimingsLock = SRWLOCK_INIT;
 TemporalGpuTimings g_temporalTimings{};
+SRWLOCK            g_envmapTimingsLock = SRWLOCK_INIT;
+EnvmapGpuTimings   g_envmapTimings{};
 
 int64_t g_lastMemPollQpc = 0;
 
@@ -169,7 +178,7 @@ void BeginLocalPass(size_t id, const tracy::SourceLocationData* srcLoc) noexcept
     if (!guard.entered || !g_inFrame || g_gpuOwnerTid.load(std::memory_order_acquire) != GetCurrentThreadId()) {
         return;
     }
-    const uint32_t bit = (1u << static_cast<uint32_t>(id));
+    const uint64_t bit = (1ULL << static_cast<uint32_t>(id));
     FrameQuerySlot& s = g_slots[g_writeSlot];
     s.passBegMask |= bit;
     if (id < GpuPass_Count && g_gpuCtx != nullptr) {
@@ -193,7 +202,7 @@ void EndLocalPass(size_t id) noexcept {
     if (!guard.entered || !g_inFrame || g_gpuOwnerTid.load(std::memory_order_acquire) != GetCurrentThreadId()) {
         return;
     }
-    const uint32_t bit = (1u << static_cast<uint32_t>(id));
+    const uint64_t bit = (1ULL << static_cast<uint32_t>(id));
     FrameQuerySlot& s = g_slots[g_writeSlot];
     if ((s.passBegMask & bit) == 0u) {
         return;
@@ -263,6 +272,12 @@ bool EnsureGpuContext(void* swapChainPtr) noexcept {
             for (size_t j = 0; j < kMaxMvSpans; ++j) {
                 dev->CreateQuery(&td, &g_slots[i].temporalSpans[k].begin[j]);
                 dev->CreateQuery(&td, &g_slots[i].temporalSpans[k].end[j]);
+            }
+        }
+        for (size_t k = 0; k < kEnvmapPassKindCount; ++k) {
+            for (size_t j = 0; j < kMaxMvSpans; ++j) {
+                dev->CreateQuery(&td, &g_slots[i].envmapSpans[k].begin[j]);
+                dev->CreateQuery(&td, &g_slots[i].envmapSpans[k].end[j]);
             }
         }
     }
@@ -343,6 +358,10 @@ void ResolveOldestSlot() noexcept {
         for (size_t k = 0; k < kTemporalPassKindCount; ++k) {
             s.temporalSpans[k].spanCount = 0u;
             s.temporalSpans[k].inSpan    = false;
+        }
+        for (size_t k = 0; k < kEnvmapPassKindCount; ++k) {
+            s.envmapSpans[k].spanCount = 0u;
+            s.envmapSpans[k].inSpan    = false;
         }
         return;
     }
@@ -435,6 +454,32 @@ void ResolveOldestSlot() noexcept {
     g_temporalTimings.valid      = anyTempSpan;
     ReleaseSRWLockExclusive(&g_temporalTimingsLock);
 
+    double envMs[kEnvmapPassKindCount]{};
+    bool anyEnvSpan = false;
+    for (size_t k = 0; k < kEnvmapPassKindCount; ++k) {
+        const MvSpanQueries& eq = s.envmapSpans[k];
+        if (eq.spanCount > 0u) {
+            anyEnvSpan = true;
+            for (uint32_t j = 0; j < eq.spanCount; ++j) {
+                if (eq.begin[j] == nullptr || eq.end[j] == nullptr) {
+                    continue;
+                }
+                UINT64 b = 0, e = 0;
+                if (g_gpuCtx->GetData(eq.begin[j], &b, sizeof(b), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+                    g_gpuCtx->GetData(eq.end[j], &e, sizeof(e), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+                    e >= b) {
+                    envMs[k] += static_cast<double>(e - b) * invFreqMs;
+                }
+            }
+        }
+    }
+
+    AcquireSRWLockExclusive(&g_envmapTimingsLock);
+    g_envmapTimings.envCopyMs   = envMs[0];
+    g_envmapTimings.envReprojMs = envMs[1];
+    g_envmapTimings.valid       = anyEnvSpan;
+    ReleaseSRWLockExclusive(&g_envmapTimingsLock);
+
     if (anyMvSpan && tracy::IsProfilerStarted()) {
         TracyPlot("GPU MV_Camera ms", mvMs[0]);
         TracyPlot("GPU MV_Dynamic ms", mvMs[1]);
@@ -446,11 +491,16 @@ void ResolveOldestSlot() noexcept {
         TracyPlot("GPU FSR3 ms", tempMs[1]);
         TracyPlot("GPU FSR4 ms", tempMs[2]);
     }
+    if (anyEnvSpan && tracy::IsProfilerStarted()) {
+        TracyPlot("GPU EnvCopy ms", envMs[0]);
+        TracyPlot("GPU EnvReproj ms", envMs[1]);
+    }
 
     SetLastGpuFrame(
         frameGpuMs, true,
         mvMs[0], mvMs[1], mvMs[2], mvMs[3],
         tempMs[0], tempMs[1], tempMs[2],
+        envMs[0], envMs[1],
         passMs);
     s.issued      = false;
     s.passBegMask = 0;
@@ -465,6 +515,10 @@ void ResolveOldestSlot() noexcept {
     for (size_t k = 0; k < kTemporalPassKindCount; ++k) {
         s.temporalSpans[k].spanCount = 0u;
         s.temporalSpans[k].inSpan    = false;
+    }
+    for (size_t k = 0; k < kEnvmapPassKindCount; ++k) {
+        s.envmapSpans[k].spanCount = 0u;
+        s.envmapSpans[k].inSpan    = false;
     }
 }
 
@@ -484,7 +538,7 @@ struct PassMidPair {
     ru::NoDestruct<SafetyHookMid> begin{};
     ru::NoDestruct<SafetyHookMid> end{};
 };
-PassMidPair g_midPairs[16]{};
+PassMidPair g_midPairs[19]{};
 
 void Hooked_WorldDraw(void* self, void* ctx) {
     PROF_ZONE("WorldRenderer::draw");
@@ -565,6 +619,9 @@ void Hooked_UiRender(void* self, uint64_t a2) {
 DEFINE_PASS_MID(Pass_DynEnvShadow,  "DynEnvShadow")
 DEFINE_PASS_MID(Pass_PlanarRefl,    "PlanarRefl")
 DEFINE_PASS_MID(Pass_DynEnvmap,     "DynEnvmap")
+DEFINE_PASS_MID(Pass_DynEnvGeom,    "DynEnvGeom")
+DEFINE_PASS_MID(Pass_DynEnvSky,     "DynEnvSky")
+DEFINE_PASS_MID(Pass_DynEnvMips,    "DynEnvMips")
 DEFINE_PASS_MID(Pass_GBuffer,       "GBuffer")
 DEFINE_PASS_MID(Pass_OutdoorShadow, "OutdoorShadow")
 DEFINE_PASS_MID(Pass_SpotShadow,    "SpotShadow")
@@ -606,6 +663,10 @@ void InstallGpuPassProbes() noexcept {
     constexpr uintptr_t kLightEnd   = 0x1406DB1A6ULL;
     constexpr uintptr_t kPostBegin  = 0x1405C38C0ULL;
     constexpr uintptr_t kPostEnd    = 0x1405C5513ULL;
+    constexpr uintptr_t kEnvLoopBegin = 0x1406D94D6ULL;
+    constexpr uintptr_t kEnvLoopEnd   = 0x1406D9622ULL;
+    constexpr uintptr_t kEnvMipsBegin = 0x1406D963AULL;
+    constexpr uintptr_t kEnvMipsEnd   = 0x1406D96B8ULL;
     struct MidSpec {
         size_t                idx;
         uintptr_t             beg;
@@ -632,7 +693,10 @@ void InstallGpuPassProbes() noexcept {
         { 12, 0x1406DB0C0ULL, 0x1406DB0C5ULL, kLightBegin, kLightEnd, &OnBegin_Pass_SpotLights,    &OnEnd_Pass_SpotLights,    "GPU:SpotLights" },
         { 13, 0x1406DB17FULL, 0x1406DB184ULL, kLightBegin, kLightEnd, &OnBegin_Pass_OutdoorLight,  &OnEnd_Pass_OutdoorLight,  "GPU:OutdoorLight" },
         { 14, 0x1406E0E33ULL, 0x1406E0E38ULL, kRootBegin,  kRootEnd,  &OnBegin_Pass_Sky,           &OnEnd_Pass_Sky,           "GPU:Sky" },
-        { 15, 0x1405C4041ULL, 0x1405C4776ULL, kPostBegin,  kPostEnd,  &OnBegin_Pass_Bloom,         &OnEnd_Pass_Bloom,         "GPU:Bloom" },
+        { 15, 0x1405C4041ULL, 0x1405C4776ULL, kPostBegin,    kPostEnd,    &OnBegin_Pass_Bloom,      &OnEnd_Pass_Bloom,      "GPU:Bloom" },
+        { 16, 0x1406D9503ULL, 0x1406D953CULL, kEnvLoopBegin, kEnvLoopEnd, &OnBegin_Pass_DynEnvGeom, &OnEnd_Pass_DynEnvGeom, "GPU:DynEnvGeom" },
+        { 17, 0x1406D95F7ULL, 0x1406D95FCULL, kEnvLoopBegin, kEnvLoopEnd, &OnBegin_Pass_DynEnvSky,  &OnEnd_Pass_DynEnvSky,  "GPU:DynEnvSky" },
+        { 18, 0x1406D96A3ULL, 0x1406D96A8ULL, kEnvMipsBegin, kEnvMipsEnd, &OnBegin_Pass_DynEnvMips, &OnEnd_Pass_DynEnvMips, "GPU:DynEnvMips" },
     };
     for (const MidSpec& sp : specs) {
         if (InstallChainedMidHook(g_midPairs[sp.idx].begin, sp.beg, sp.funcBegin, sp.funcEnd, sp.fnBeg, sp.name, true) &&
@@ -667,6 +731,10 @@ void OnGpuFrameBegin(void* swapChainPtr) noexcept {
         s.temporalSpans[k].spanCount = 0u;
         s.temporalSpans[k].inSpan    = false;
     }
+    for (size_t k = 0; k < kEnvmapPassKindCount; ++k) {
+        s.envmapSpans[k].spanCount = 0u;
+        s.envmapSpans[k].inSpan    = false;
+    }
     if (s.disjoint != nullptr && s.begin != nullptr) {
         g_gpuCtx->Begin(s.disjoint);
         g_gpuCtx->End(s.begin);
@@ -689,6 +757,9 @@ void OnGpuFrameEnd(void* swapChainPtr) noexcept {
     }
     for (size_t k = 0; k < kTemporalPassKindCount; ++k) {
         s.temporalSpans[k].inSpan = false;
+    }
+    for (size_t k = 0; k < kEnvmapPassKindCount; ++k) {
+        s.envmapSpans[k].inSpan = false;
     }
     if (s.disjoint != nullptr && s.end != nullptr) {
         g_gpuCtx->End(s.end);
@@ -831,6 +902,82 @@ TemporalGpuTimings GetTemporalGpuTimings() noexcept {
     return out;
 }
 
+void OnEnvmapGpuPass(void* d3dCtx, uint32_t passKind, bool begin) noexcept {
+    if (passKind == 2u) {
+        static constexpr tracy::SourceLocationData s_spdMipsLoc{ "DynEnvMips", __FUNCTION__, __FILE__, __LINE__, 0 };
+        if (d3dCtx != nullptr) {
+            GpuCallGuard guard;
+            if (!guard.entered || g_gpuCtx == nullptr || d3dCtx != g_gpuCtx) {
+                return;
+            }
+        }
+        if (begin) {
+            BeginLocalPass(Pass_DynEnvMips, &s_spdMipsLoc);
+        } else {
+            EndLocalPass(Pass_DynEnvMips);
+        }
+        return;
+    }
+    if (passKind >= kEnvmapPassKindCount) {
+        return;
+    }
+    static constexpr tracy::SourceLocationData kEnvmapLocs[kEnvmapPassKindCount] = {
+        { "EnvCopy",   __FUNCTION__, __FILE__, __LINE__, 0 },
+        { "EnvReproj", __FUNCTION__, __FILE__, __LINE__, 0 },
+    };
+    static constexpr LocalGpuPassId kEnvmapIds[kEnvmapPassKindCount] = {
+        Pass_EnvCopy,
+        Pass_EnvReproj,
+    };
+
+    GpuCallGuard guard;
+    if (!guard.entered || !g_inFrame || g_gpuCtx == nullptr ||
+        g_gpuOwnerTid.load(std::memory_order_acquire) != GetCurrentThreadId()) {
+        return;
+    }
+    if (d3dCtx != nullptr && d3dCtx != g_gpuCtx) {
+        return;
+    }
+
+    const size_t localId = static_cast<size_t>(kEnvmapIds[passKind]);
+    FrameQuerySlot& s = g_slots[g_writeSlot];
+    MvSpanQueries& eq = s.envmapSpans[passKind];
+
+    if (begin) {
+        if (!eq.inSpan && eq.spanCount < kMaxMvSpans) {
+            ID3D11Query* q = eq.begin[eq.spanCount];
+            if (q != nullptr) {
+                g_gpuCtx->End(q);
+                eq.inSpan = true;
+            }
+        }
+        if (g_tracyD3d != nullptr && !g_midZones[localId].active && tracy::IsProfilerStarted()) {
+            new (g_midZones[localId].storage) tracy::D3D11ZoneScope(g_tracyD3d, &kEnvmapLocs[passKind], true);
+            g_midZones[localId].active = true;
+        }
+    } else {
+        if (g_midZones[localId].active) {
+            reinterpret_cast<tracy::D3D11ZoneScope*>(g_midZones[localId].storage)->~D3D11ZoneScope();
+            g_midZones[localId].active = false;
+        }
+        if (eq.inSpan && eq.spanCount < kMaxMvSpans) {
+            ID3D11Query* q = eq.end[eq.spanCount];
+            if (q != nullptr) {
+                g_gpuCtx->End(q);
+                ++eq.spanCount;
+            }
+            eq.inSpan = false;
+        }
+    }
+}
+
+EnvmapGpuTimings GetEnvmapGpuTimings() noexcept {
+    AcquireSRWLockShared(&g_envmapTimingsLock);
+    const EnvmapGpuTimings out = g_envmapTimings;
+    ReleaseSRWLockShared(&g_envmapTimingsLock);
+    return out;
+}
+
 GpuPassTimings GetGpuPassTimings() noexcept {
     AcquireSRWLockShared(&g_passTimingsLock);
     const GpuPassTimings out = g_passTimings;
@@ -895,6 +1042,14 @@ void ShutdownGpuProfiler() noexcept {
             g_slots[i].temporalSpans[k].spanCount = 0u;
             g_slots[i].temporalSpans[k].inSpan    = false;
         }
+        for (size_t k = 0; k < kEnvmapPassKindCount; ++k) {
+            for (size_t j = 0; j < kMaxMvSpans; ++j) {
+                SafeRelease(g_slots[i].envmapSpans[k].begin[j]);
+                SafeRelease(g_slots[i].envmapSpans[k].end[j]);
+            }
+            g_slots[i].envmapSpans[k].spanCount = 0u;
+            g_slots[i].envmapSpans[k].inSpan    = false;
+        }
     }
     AcquireSRWLockExclusive(&g_passTimingsLock);
     g_passTimings = GpuPassTimings{};
@@ -905,6 +1060,9 @@ void ShutdownGpuProfiler() noexcept {
     AcquireSRWLockExclusive(&g_temporalTimingsLock);
     g_temporalTimings = TemporalGpuTimings{};
     ReleaseSRWLockExclusive(&g_temporalTimingsLock);
+    AcquireSRWLockExclusive(&g_envmapTimingsLock);
+    g_envmapTimings = EnvmapGpuTimings{};
+    ReleaseSRWLockExclusive(&g_envmapTimingsLock);
     SafeRelease(g_gpuCtx);
     SafeRelease(g_gpuDev);
     g_inFrame = false;

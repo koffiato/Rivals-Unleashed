@@ -56,14 +56,16 @@ void SetMemoryStats(double vramUsedMb, double vramBudgetMb, double workingSetMb)
 void SetLastGpuFrame(
     double        gpuMs,
     bool          valid,
-    double        mvCamMs    = 0.0,
-    double        mvDynMs    = 0.0,
-    double        mvReactMs  = 0.0,
-    double        mvBlurMs   = 0.0,
-    double        fsr1EasuMs = 0.0,
-    double        fsr3Ms     = 0.0,
-    double        fsr4Ms     = 0.0,
-    const double* gpuPassMs  = nullptr) noexcept;
+    double        mvCamMs     = 0.0,
+    double        mvDynMs     = 0.0,
+    double        mvReactMs   = 0.0,
+    double        mvBlurMs    = 0.0,
+    double        fsr1EasuMs  = 0.0,
+    double        fsr3Ms      = 0.0,
+    double        fsr4Ms      = 0.0,
+    double        envCopyMs   = 0.0,
+    double        envReprojMs = 0.0,
+    const double* gpuPassMs   = nullptr) noexcept;
 
 using UpscalerHudTelemetryProviderFn = bool(*)(UpscalerHudTelemetry& out) noexcept;
 void SetUpscalerHudTelemetryProvider(UpscalerHudTelemetryProviderFn fn) noexcept;
