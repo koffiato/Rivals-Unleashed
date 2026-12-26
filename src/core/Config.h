@@ -152,6 +152,8 @@ struct Config {
     static Config Get();
     static Config GetShippedDefaults();
     static void SetIniPath(const std::filesystem::path& iniPath);
+    // Updates Config under internal lock, then synchronously dispatches OnConfigChanged after unlocking.
+    // Callers must not hold subsystem locks that an OnConfigChanged listener might acquire.
     static void Update(const Config& updated);
     static bool IsSinglePlayerPauseEnabled() noexcept;
     static void SetSinglePlayerPauseEnabled(bool enabled) noexcept;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "core/Callbacks.h"
+#include "core/Logger.h"
 
 #include <atomic>
 #include <cstddef>
@@ -9,6 +10,7 @@ namespace {
 
 template <typename Fn, size_t Capacity>
 struct CallbackList {
+    const char*         name = "unnamed";
     std::atomic<Fn>     slots[Capacity]{};
     std::atomic<size_t> count{0u};
 
@@ -25,6 +27,11 @@ struct CallbackList {
         const size_t idx = count.fetch_add(1u, std::memory_order_acq_rel);
         if (idx < Capacity) {
             slots[idx].store(fn, std::memory_order_release);
+        } else {
+            ru::log::Error(
+                "Callbacks: %s registry capacity (%zu) exceeded; callback dropped.",
+                name,
+                Capacity);
         }
     }
 
@@ -48,24 +55,24 @@ constexpr size_t kMaxPresentSwapChainCallbacks = 8u;
 constexpr size_t kMaxPeriodicCallbacks         = 16u;
 constexpr size_t kMaxWorldRenderCallbacks      = 16u;
 constexpr size_t kMaxPostProcessCallbacks      = 16u;
-constexpr size_t kMaxConfigChangedCallbacks    = 16u;
+constexpr size_t kMaxConfigChangedCallbacks    = 24u;
 constexpr size_t kMaxPreTransparentCallbacks   = 8u;
 constexpr size_t kMaxWndProcObservers          = 8u;
-constexpr size_t kMaxCleanExitCallbacks        = 16u;
+constexpr size_t kMaxCleanExitCallbacks        = 32u;
 constexpr size_t kMaxLifecycleCallbacks        = 8u;
 
-CallbackList<VoidCallback, kMaxPresentCallbacks>                           g_presentCallbacks{};
-CallbackList<PresentSwapChainCallback, kMaxPresentSwapChainCallbacks>      g_presentSwapChainCallbacks{};
-CallbackList<VoidCallback, kMaxPeriodicCallbacks>                          g_periodicCallbacks{};
-CallbackList<WorldRenderSyncCallback, kMaxWorldRenderCallbacks>            g_worldRenderCallbacks{};
-CallbackList<PostProcessAoCallback, kMaxPostProcessCallbacks>              g_postProcessCallbacks{};
-CallbackList<ConfigChangedCallback, kMaxConfigChangedCallbacks>            g_configChangedCallbacks{};
-CallbackList<PreTransparentStageCallback, kMaxPreTransparentCallbacks>     g_preTransparentBeforeRadialCallbacks{};
-CallbackList<PreTransparentStageCallback, kMaxPreTransparentCallbacks>     g_preTransparentAfterRadialCallbacks{};
-CallbackList<WndProcObserver, kMaxWndProcObservers>                        g_wndProcObservers{};
-CallbackList<VoidCallback, kMaxCleanExitCallbacks>                         g_cleanExitCallbacks{};
-CallbackList<VoidCallback, kMaxLifecycleCallbacks>                         g_subsystemPreInitCallbacks{};
-CallbackList<VoidCallback, kMaxLifecycleCallbacks>                         g_subsystemPostInitCallbacks{};
+CallbackList<VoidCallback, kMaxPresentCallbacks>                           g_presentCallbacks{"PresentFrame"};
+CallbackList<PresentSwapChainCallback, kMaxPresentSwapChainCallbacks>      g_presentSwapChainCallbacks{"PresentSwapChain"};
+CallbackList<VoidCallback, kMaxPeriodicCallbacks>                          g_periodicCallbacks{"PeriodicTick"};
+CallbackList<WorldRenderSyncCallback, kMaxWorldRenderCallbacks>            g_worldRenderCallbacks{"WorldRenderSettingsSync"};
+CallbackList<PostProcessAoCallback, kMaxPostProcessCallbacks>              g_postProcessCallbacks{"PostProcessAoSync"};
+CallbackList<ConfigChangedCallback, kMaxConfigChangedCallbacks>            g_configChangedCallbacks{"ConfigChanged"};
+CallbackList<PreTransparentStageCallback, kMaxPreTransparentCallbacks>     g_preTransparentBeforeRadialCallbacks{"PreTransparentBeforeRadial"};
+CallbackList<PreTransparentStageCallback, kMaxPreTransparentCallbacks>     g_preTransparentAfterRadialCallbacks{"PreTransparentAfterRadial"};
+CallbackList<WndProcObserver, kMaxWndProcObservers>                        g_wndProcObservers{"WndProcObservers"};
+CallbackList<VoidCallback, kMaxCleanExitCallbacks>                         g_cleanExitCallbacks{"CleanExit"};
+CallbackList<VoidCallback, kMaxLifecycleCallbacks>                         g_subsystemPreInitCallbacks{"SubsystemPreInit"};
+CallbackList<VoidCallback, kMaxLifecycleCallbacks>                         g_subsystemPostInitCallbacks{"SubsystemPostInit"};
 std::atomic<MidHookWrapCallback>                                           g_midHookWrapCallback{nullptr};
 std::atomic<HookRecordCallback>                                            g_hookRecordCallback{nullptr};
 std::atomic<ScopedRegionWrapCallback>                                      g_antiLagWaitWrapCallback{nullptr};

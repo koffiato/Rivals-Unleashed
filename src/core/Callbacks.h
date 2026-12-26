@@ -73,6 +73,8 @@ void DispatchWorldRenderSettingsSync(const WorldRenderSyncEvent& evt) noexcept;
 void RegisterOnPostProcessAoSync(PostProcessAoCallback fn) noexcept;
 void DispatchPostProcessAoSync(bool vbaoActive) noexcept;
 
+// Dispatched synchronously on the Config::Update caller thread after g_configLock is released.
+// Listeners must be idempotent, non-recursive (never call Config::Update), and safe on UI/main threads.
 void RegisterOnConfigChanged(ConfigChangedCallback fn) noexcept;
 void DispatchConfigChanged(const ru::Config& cfg) noexcept;
 
