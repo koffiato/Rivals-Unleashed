@@ -25,10 +25,14 @@
 namespace ru::diag {
 namespace {
 
-constexpr uintptr_t kNfsExeBase          = 0x140000000ULL;
-constexpr uintptr_t kNfsExeEnd           = 0x1420BD000ULL;
-constexpr size_t    kMaxUnwindFrames     = 24;
+constexpr uintptr_t kNfsExeBase            = 0x140000000ULL;
+constexpr uintptr_t kNfsExeEnd             = 0x1420BD000ULL;
+constexpr size_t    kMaxUnwindFrames       = 24;
+constexpr size_t    kRawStackScanWords     = 1024;
 constexpr double    kStallSecondsThreshold = 4.0;
+constexpr double    kHotThreadRetryCpuMs   = 50.0;
+constexpr size_t    kHotThreadMaxRetries   = 3;
+constexpr DWORD     kHotThreadRetryDelayMs = 3;
 
 std::atomic<bool>     g_installed{false};
 std::atomic<uint64_t> g_presentCount{0};
@@ -101,6 +105,7 @@ void CacheKnownModuleRanges() noexcept {
 struct UnwindResult {
     uintptr_t frames[kMaxUnwindFrames];
     size_t count;
+    size_t exactCount;
 };
 
 struct ThreadCpuSample {
@@ -121,8 +126,30 @@ bool SafeReadBytesSeh(uintptr_t addr, void* outBuf, size_t len) noexcept {
     }
 }
 
+size_t SafeCopyStackWordsSeh(uintptr_t rsp, uintptr_t* outWords, size_t maxWords) noexcept {
+    if (rsp < 0x10000ULL || rsp > 0x00007FFFFFFEFFFFULL || outWords == nullptr || maxWords == 0) {
+        return 0;
+    }
+    const uintptr_t alignedRsp = (rsp + 7ULL) & ~7ULL;
+    if (alignedRsp < 0x10000ULL || alignedRsp > 0x00007FFFFFFEFFFFULL) {
+        return 0;
+    }
+    volatile size_t copied = 0;
+    __try {
+        const auto* src = reinterpret_cast<const uintptr_t*>(alignedRsp);
+        for (size_t i = 0; i < maxWords; ++i) {
+            outWords[i] = src[i];
+            copied = i + 1;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // Stop cleanly at the top of the committed stack.
+    }
+    return copied;
+}
+
 void UnwindContextFramesSeh(const CONTEXT* initialCtx, UnwindResult* out) noexcept {
     out->count = 0;
+    out->exactCount = 0;
     if (!initialCtx) {
         return;
     }
@@ -169,6 +196,160 @@ void UnwindContextFramesSeh(const CONTEXT* initialCtx, UnwindResult* out) noexce
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         // Stop unwinding cleanly if the target stack was mid-mutation.
+    }
+    out->exactCount = out->count;
+}
+
+// Used only after ResumeThread so VirtualQuery and RtlLookupFunctionEntry never run against a suspended thread.
+struct VirtualRegionCache {
+    struct Entry {
+        uintptr_t base        = 0;
+        uintptr_t end         = 0;
+        bool      isExec      = false;
+        bool      isExecImage = false;
+    };
+
+    static constexpr size_t kCapacity = 64;
+    Entry  entries[kCapacity]{};
+    size_t count     = 0;
+    size_t nextEvict = 0;
+
+    bool Query(uintptr_t addr, bool& outIsExec, bool& outIsExecImage, uintptr_t& outRegionBase) noexcept {
+        outIsExec      = false;
+        outIsExecImage = false;
+        outRegionBase  = 0;
+        if (addr < 0x10000ULL || addr > 0x00007FFFFFFEFFFFULL) {
+            return false;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            const Entry& e = entries[i];
+            if (addr >= e.base && addr < e.end) {
+                outIsExec      = e.isExec;
+                outIsExecImage = e.isExecImage;
+                outRegionBase  = e.base;
+                return true;
+            }
+        }
+
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0 || mbi.RegionSize == 0) {
+            return false;
+        }
+        const auto base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t end = base + mbi.RegionSize;
+        if (end <= base) {
+            return false;
+        }
+
+        constexpr DWORD kExecProtect =
+            PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        const bool isExec =
+            (mbi.State == MEM_COMMIT) &&
+            ((mbi.Protect & kExecProtect) != 0) &&
+            ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0);
+        const bool isExecImage = isExec && (mbi.Type == MEM_IMAGE);
+
+        Entry& slot = (count < kCapacity) ? entries[count++] : entries[nextEvict];
+        if (count == kCapacity) {
+            nextEvict = (nextEvict + 1) % kCapacity;
+        }
+        slot.base        = base;
+        slot.end         = end;
+        slot.isExec      = isExec;
+        slot.isExecImage = isExecImage;
+
+        outIsExec      = isExec;
+        outIsExecImage = isExecImage;
+        outRegionBase  = base;
+        return true;
+    }
+};
+
+bool IsPrecededByCallSeh(
+    const ZydisDecoder& decoder,
+    uintptr_t retAddr,
+    uintptr_t regionBase,
+    VirtualRegionCache& cache) noexcept {
+    if (retAddr <= regionBase) {
+        return false;
+    }
+    const uintptr_t avail = std::min<uintptr_t>(retAddr - regionBase, 15ULL);
+    if (avail < 2) {
+        return false;
+    }
+    uint8_t buf[15]{};
+    if (!SafeReadBytesSeh(retAddr - avail, buf, static_cast<size_t>(avail))) {
+        return false;
+    }
+
+    const size_t maxLen = std::min<size_t>(static_cast<size_t>(avail), 8u);
+    for (size_t len = 2; len <= maxLen; ++len) {
+        const uint8_t b0 = buf[avail - len];
+        if (b0 == 0xE8) {
+            if (len != 5) {
+                continue;
+            }
+        } else if (b0 != 0xFF && (b0 < 0x40 || b0 > 0x4F) && b0 != 0x64 && b0 != 0x65) {
+            continue;
+        }
+
+        ZydisDecodedInstruction ix{};
+        ZydisDecodedOperand ops[ZYDIS_MAX_OPERAND_COUNT]{};
+        if (!ZYAN_SUCCESS(ZydisDecoderDecodeFull(&decoder, &buf[avail - len], len, &ix, ops)) ||
+            ix.mnemonic != ZYDIS_MNEMONIC_CALL ||
+            ix.length != len) {
+            continue;
+        }
+
+        if (b0 == 0xE8) {
+            int32_t rel32 = 0;
+            std::memcpy(&rel32, &buf[avail - 4], sizeof(rel32));
+            const auto target = static_cast<uintptr_t>(
+                static_cast<intptr_t>(retAddr) + static_cast<intptr_t>(rel32));
+            bool targetExec      = false;
+            bool targetExecImage = false;
+            uintptr_t targetBase = 0;
+            if (!cache.Query(target, targetExec, targetExecImage, targetBase) || !targetExec) {
+                continue;
+            }
+        }
+
+        // Reject function entry points stored on the stack as callbacks.
+        DWORD64 imgBase = 0;
+        if (RUNTIME_FUNCTION* rf = RtlLookupFunctionEntry(retAddr, &imgBase, nullptr);
+            rf != nullptr && (imgBase + rf->BeginAddress) == retAddr) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+void AppendScannedStackCallers(
+    const uintptr_t* stackWords,
+    size_t wordCount,
+    VirtualRegionCache& regionCache,
+    const ZydisDecoder& decoder,
+    UnwindResult& unwound) noexcept {
+    size_t i = (unwound.count >= 2 && wordCount > 0 && stackWords[0] == unwound.frames[1]) ? 1u : 0u;
+    for (; i < wordCount && unwound.count < kMaxUnwindFrames; ++i) {
+        const uintptr_t word = stackWords[i];
+        if (g_ntdllBase != 0 && mem::IsRangeWithin(word, 1, g_ntdllBase, g_ntdllEnd)) {
+            continue;
+        }
+        if (unwound.count > 0 && unwound.frames[unwound.count - 1] == word) {
+            continue;
+        }
+        bool isExec          = false;
+        bool isExecImage     = false;
+        uintptr_t regionBase = 0;
+        if (!regionCache.Query(word, isExec, isExecImage, regionBase) || !isExecImage) {
+            continue;
+        }
+        if (!IsPrecededByCallSeh(decoder, word, regionBase, regionCache)) {
+            continue;
+        }
+        unwound.frames[unwound.count++] = word;
     }
 }
 
@@ -330,6 +511,12 @@ void CaptureProcessHangReport(double stallSeconds, uint64_t frameCount) {
         return;
     }
 
+    VirtualRegionCache regionCache{};
+    ZydisDecoder scanDecoder{};
+    const bool scanDecoderOk = ZYAN_SUCCESS(
+        ZydisDecoderInit(&scanDecoder, ZYDIS_MACHINE_MODE_LONG_64, ZYDIS_STACK_WIDTH_64));
+    std::vector<uintptr_t> rawStackWords(kRawStackScanWords);
+
     for (DWORD tid : tids) {
         HANDLE ht = OpenThread(
             THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION,
@@ -354,8 +541,10 @@ void CaptureProcessHangReport(double stallSeconds, uint64_t frameCount) {
 
         UnwindResult unwound{};
         CONTEXT ctx{};
-        ctx.ContextFlags = CONTEXT_FULL;
-        bool gotCtx = false;
+        ctx.ContextFlags   = CONTEXT_FULL;
+        bool gotCtx        = false;
+        bool landedInNtdll = false;
+        size_t copiedWords = 0;
         if (SuspendThread(ht) != static_cast<DWORD>(-1)) {
             if (GetThreadContext(ht, &ctx)) {
                 gotCtx = true;
@@ -363,6 +552,7 @@ void CaptureProcessHangReport(double stallSeconds, uint64_t frameCount) {
                 // Never call RtlLookupFunctionEntry while a thread is suspended inside ntdll
                 // (even at syscall boundaries, unwinding into ntdll frames risks LdrpInvertedFunctionTableSRWLock deadlock).
                 if (g_ntdllBase != 0 && mem::IsRangeWithin(rip, 1, g_ntdllBase, g_ntdllEnd)) {
+                    landedInNtdll     = true;
                     unwound.frames[0] = rip;
                     unwound.count     = 1;
                     uint8_t prev2[2]{};
@@ -378,20 +568,71 @@ void CaptureProcessHangReport(double stallSeconds, uint64_t frameCount) {
                             unwound.count     = 2;
                         }
                     }
+                    unwound.exactCount = unwound.count;
+                    copiedWords = SafeCopyStackWordsSeh(
+                        static_cast<uintptr_t>(ctx.Rsp),
+                        rawStackWords.data(),
+                        rawStackWords.size());
                 } else {
                     UnwindContextFramesSeh(&ctx, &unwound);
                 }
             }
             ResumeThread(ht);
         }
-        CloseHandle(ht);
+
+        if (gotCtx && landedInNtdll) {
+            // Give busy spinning threads a few brief chances to be sampled outside ntdll for an exact unwind.
+            if (dkMs + duMs >= kHotThreadRetryCpuMs) {
+                for (size_t retry = 0; retry < kHotThreadMaxRetries; ++retry) {
+                    if (g_stopEvent) {
+                        if (WaitForSingleObject(g_stopEvent, kHotThreadRetryDelayMs) == WAIT_OBJECT_0) {
+                            CloseHandle(ht);
+                            return;
+                        }
+                    } else {
+                        Sleep(kHotThreadRetryDelayMs);
+                    }
+                    CONTEXT retryCtx{};
+                    retryCtx.ContextFlags = CONTEXT_FULL;
+                    bool escaped = false;
+                    UnwindResult retryUnwound{};
+                    if (SuspendThread(ht) != static_cast<DWORD>(-1)) {
+                        if (GetThreadContext(ht, &retryCtx)) {
+                            const auto retryRip = static_cast<uintptr_t>(retryCtx.Rip);
+                            if (g_ntdllBase == 0 || !mem::IsRangeWithin(retryRip, 1, g_ntdllBase, g_ntdllEnd)) {
+                                UnwindContextFramesSeh(&retryCtx, &retryUnwound);
+                                escaped = (retryUnwound.count > 0);
+                            }
+                        }
+                        ResumeThread(ht);
+                    }
+                    if (escaped) {
+                        ctx           = retryCtx;
+                        unwound       = retryUnwound;
+                        landedInNtdll = false;
+                        break;
+                    }
+                }
+            }
+            CloseHandle(ht);
+            if (landedInNtdll && copiedWords > 0 && scanDecoderOk) {
+                AppendScannedStackCallers(
+                    rawStackWords.data(),
+                    copiedWords,
+                    regionCache,
+                    scanDecoder,
+                    unwound);
+            }
+        } else {
+            CloseHandle(ht);
+        }
 
         if (!gotCtx || unwound.count == 0) {
             continue;
         }
 
         bool relevant = (dkMs + duMs >= 1.0);
-        char stackLine[1600]{};
+        char stackLine[2048]{};
         size_t pos = 0;
         for (size_t i = 0; i < unwound.count && pos + 80 < sizeof(stackLine); ++i) {
             char sym[96]{};
@@ -399,14 +640,20 @@ void CaptureProcessHangReport(double stallSeconds, uint64_t frameCount) {
             if (std::strstr(sym, "NFS14.exe") != nullptr ||
                 std::strstr(sym, "dinput8") != nullptr ||
                 std::strstr(sym, "dxgi") != nullptr ||
-                std::strstr(sym, "RivalsUnleashed") != nullptr) {
+                std::strstr(sym, "d3d11") != nullptr ||
+                std::strstr(sym, "RivalsUnleashed") != nullptr ||
+                std::strstr(sym, "RivalsProfiler") != nullptr) {
                 relevant = true;
+            }
+            const char* sep = "";
+            if (i > 0) {
+                sep = (i == unwound.exactCount && unwound.exactCount < unwound.count) ? " | scan: " : " -> ";
             }
             const int n = std::snprintf(
                 stackLine + pos,
                 sizeof(stackLine) - pos,
                 "%s%s",
-                (i == 0 ? "" : " -> "),
+                sep,
                 sym);
             if (n <= 0 || static_cast<size_t>(n) >= sizeof(stackLine) - pos) {
                 break;
