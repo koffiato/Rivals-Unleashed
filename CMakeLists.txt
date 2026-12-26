@@ -237,6 +237,10 @@ add_library(ru_render STATIC
     src/display/JitterController.cpp
     src/display/MotionBlur.cpp
     src/display/MotionVectors.cpp
+    src/display/MotionVectorsCapture.cpp
+    src/display/MotionVectorsGpu.cpp
+    src/display/MotionVectorsInternal.h
+    src/display/MotionVectorsShaders.h
     src/display/OcclusionScaleFix.cpp
     src/display/PlanarReflectionOpt.cpp
     src/display/RenderPipeline.cpp
