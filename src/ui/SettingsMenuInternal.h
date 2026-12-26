@@ -121,16 +121,19 @@ enum class CustomSelectorKind : size_t {
     AntiLag2              = 10,
     NvidiaReflex          = 11,
     Tonemapper            = 12,
-    Count                 = 13,
+    UpscalerPreset        = 13,
+    Count                 = 14,
 };
 
 constexpr size_t kSelectorKindCount = static_cast<size_t>(CustomSelectorKind::Count);
 
 extern SRWLOCK g_uiLock; // Leaf lock ONLY - never held across engine or external calls.
+extern ru::seh::FaultSite g_uiMemFault;
 extern std::atomic<bool> g_installed;
 extern std::atomic<uint32_t> g_activeHookCalls;
 extern std::array<const void*, kSelectorKindCount> g_selectorIfaceDataPtrs;
 extern std::atomic<void*> g_resScaleIfaceData;
+extern std::atomic<void*> g_sharpnessIfaceData;
 extern std::atomic<void*> g_masterVolIfaceData;
 extern std::atomic<void*> g_stickDeadzoneIfaceData;
 extern std::atomic<const void*> g_screenResIfaceData;
@@ -143,9 +146,19 @@ extern std::atomic<const void*> g_displayAnchorBoolData;
 extern std::atomic<const void*> g_displayAnchorOptionAsset;
 
 constexpr size_t kXbox360L3DotCount = 23;
+constexpr size_t kMaxDisplayMenuRows = 32;
 
 extern std::atomic<const void*> g_xbox360L3TextData;
 extern std::array<std::atomic<void*>, kXbox360L3DotCount> g_xbox360L3DotDataPtrs;
+
+extern std::atomic<const void*> g_displaySubMenuData;
+extern std::atomic<void*> g_upscalerPresetRowRef;
+extern std::atomic<void*> g_resScaleRowRef;
+extern std::atomic<void*> g_sharpnessRowRef;
+extern std::array<void*, kMaxDisplayMenuRows> g_displayOrderedRowRefs;
+extern std::array<void*, kMaxDisplayMenuRows> g_displayCascadeFlashTracks;
+extern std::array<void*, kMaxDisplayMenuRows> g_displayCascadeAlphaTracks;
+extern size_t g_displayOrderedRowCount;
 
 // ============================================================================
 // Permanent Aligned EBX Allocator & Shared Low-Level SEH Helpers
@@ -169,7 +182,7 @@ using ru::frostbite::AllocFbArray;
 using ru::frostbite::ReadFbArraySpan;
 
 // ============================================================================
-// Cross-TU Functions (SettingsMenuLoc, SettingsMenuBlueprints, SettingsMenuMod)
+// Cross-TU Functions (Loc, Blueprints, Extras, Audio, Controls, Mod)
 // ============================================================================
 
 // SettingsMenuLoc.cpp
@@ -178,17 +191,53 @@ bool ResolveCustomStringOrFallbackSeh(const char*& ioSid, char* outBuf, uint32_t
 void LocalizeSidToBuffer(const char* sid, char* outBuf, uint32_t bufSize) noexcept;
 
 // SettingsMenuBlueprints.cpp
+void EnterBlueprintCs() noexcept;
+void LeaveBlueprintCs() noexcept;
+
+class ScopedBlueprintCs {
+public:
+    ScopedBlueprintCs() noexcept { EnterBlueprintCs(); }
+    ~ScopedBlueprintCs() noexcept { LeaveBlueprintCs(); }
+    ScopedBlueprintCs(const ScopedBlueprintCs&) = delete;
+    ScopedBlueprintCs& operator=(const ScopedBlueprintCs&) = delete;
+};
+
+void LogOnceOrDebug(std::atomic<bool>& flag, const char* fmt, ...) noexcept;
+void* CloneWidgetRef(const void* templateWidgetRef, const char* instanceName, void* overrideBp = nullptr) noexcept;
+void EnsureBlueprintPatchedOnce(uintptr_t bpAddr);
 void PatchAmbientOcclusionTiers(void* aoOptionEnumAsset) noexcept;
 void PatchShadowQualityTiers(void* shadowOptionEnumAsset) noexcept;
 void PatchReflectionQualityTiers(void* reflOptionEnumAsset) noexcept;
 void OnPreInstantiateBlueprint(void* dataBusPtr, const char* rawAssetName);
+void ApplyDisplayRowCascadeSlotSeh(
+    void* flashTrack,
+    void* alphaTrack,
+    bool isHiddenRow,
+    size_t visibleIndex) noexcept;
 
-// SettingsMenuMod.cpp
+// SettingsMenuExtras.cpp
+void CacheGettingStartedBlueprint(void* bp) noexcept;
+void PatchSubMenuExtraWidget(uintptr_t bpAddr);
+void PatchSubMenuExtraContainerWidget(uintptr_t bpAddr);
+void PatchSubMenuSettingsXBOX360Widget(uintptr_t bpAddr);
+
+// SettingsMenuAudio.cpp
+bool EnsureHeadphonesDacSlotPatchedSeh() noexcept;
+void ApplyMasterVolumeLiveSeh(int volPercent) noexcept;
+void ApplyAudioSpeakersLiveSeh(AudioSpeakersMode mode) noexcept;
+void ApplyAudioSettingsLive() noexcept;
+size_t InstallAudioSettingsHooks();
+
+// SettingsMenuControls.cpp
 void OnXbox360CalloutTextDataPatched(const void* l3TextData) noexcept;
 void SyncXbox360L3VisualAlpha() noexcept;
+size_t InstallControlsSettingsHooks();
+
+// SettingsMenuMod.cpp
+void SetProfileFloatSeh(int categoryIndex, const char* uniqueId, float value) noexcept;
 void* FindRenderProfileOptionDataSeh(const char* uniqueId) noexcept;
-void ApplyAudioSettingsLive() noexcept;
 float ScalePercentToNormalized(int scalePercent) noexcept;
+float SharpnessToSliderNorm(float sharpness) noexcept;
 float MasterVolumeToSliderNorm(int volPercent) noexcept;
 float StickDeadzoneToSliderNorm(int deadzonePercent) noexcept;
 void RegisterEnumSelectorBinding(const void* listIfaceData, const void* optionAsset) noexcept;
@@ -196,5 +245,6 @@ void SyncStagedStateFromLiveConfig() noexcept;
 void SyncAmbientOcclusionProfileFromConfig() noexcept;
 void SyncShadowQualityProfileFromConfig() noexcept;
 void SyncReflectionQualityProfileFromConfig() noexcept;
+void SyncDisplayConditionalRowsVisibilitySeh() noexcept;
 
 } // namespace ru::ui::detail

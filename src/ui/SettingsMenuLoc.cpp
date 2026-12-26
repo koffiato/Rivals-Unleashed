@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "ui/SettingsMenuInternal.h"
 
+#include "display/FsrDx12Bridge.h"
+
 #include <windows.h>
 
 #include <algorithm>
@@ -66,6 +68,7 @@ constexpr LocEntry kCustomStrings[] = {
     {"ID_RU_PHOTO_MODE_DOF_BOKEH", "Bokeh"},
     {"ID_RU_PHOTO_MODE_DOF_GAUSSIAN", "Gaussian Near+Far"},
     {"ID_RU_PHOTO_MODE_APERTURE", "Aperture"},
+    {"ID_RU_PHOTO_MODE_SHUTTER", "Shutter Speed"},
     {"ID_RU_PHOTO_MODE_FOCUS_MODE", "Focus Mode"},
     {"ID_RU_PHOTO_MODE_FOCUS_AF", "Auto Focus"},
     {"ID_RU_PHOTO_MODE_FOCUS_MF", "Manual Focus"},
@@ -174,7 +177,21 @@ constexpr LocEntry kCustomStrings[] = {
 
     {"ID_RU_RESOLUTION_SCALE", "Resolution Scale"},
     {"ID_RU_RESOLUTION_SCALE_HELP",
-     "Scales internal 3D rendering resolution from 50% to 150% while keeping menus and HUD elements sharp."},
+     "Scales internal 3D rendering resolution while keeping menus and HUD elements sharp."},
+
+    {"ID_RU_UPSCALER_PRESET", "Upscaler Quality"},
+    {"ID_RU_UPSCALER_PRESET_HELP",
+     "Selects the internal rendering resolution for FSR. Lower presets improve performance, while Native AA renders at full resolution."},
+    {"ID_RU_UPSCALER_PRESET_NA", "N/A"},
+    {"ID_RU_UPSCALER_PRESET_NATIVE_AA", "Native AA"},
+    {"ID_RU_UPSCALER_PRESET_QUALITY", "Quality"},
+    {"ID_RU_UPSCALER_PRESET_BALANCED", "Balanced"},
+    {"ID_RU_UPSCALER_PRESET_PERF", "Performance"},
+    {"ID_RU_UPSCALER_PRESET_ULTRA_PERF", "Ultra Performance"},
+
+    {"ID_RU_SHARPNESS", "Sharpness"},
+    {"ID_RU_SHARPNESS_HELP",
+     "Adjusts FidelityFX sharpening strength for FSR and for SMAA T2x below 100% resolution scale."},
 
     {"ID_RU_GRAPHICS_PRESET", "Graphics Preset"},
     {"ID_RU_GRAPHICS_PRESET_HELP",
@@ -183,13 +200,15 @@ constexpr LocEntry kCustomStrings[] = {
 
     {"ID_RU_ANTIALIASING", "Anti-Aliasing"},
     {"ID_RU_ANTIALIASING_HELP",
-     "Smooths jagged edges and shimmering. FXAA is fast, SMAA stays crisp, and SMAA T2x adds 2x temporal anti-aliasing."},
-    {"ID_RU_AA_NONE", "None"},
+     "Smooths jagged edges and shimmering. FXAA is fast, SMAA stays crisp, SMAA T2x adds 2x temporal AA with FSR 1 upscaling below 100%, and FSR provides DX12 temporal reconstruction."},
+    {"ID_RU_AA_NONE", "Off"},
     {"ID_RU_AA_FXAA_LOW", "FXAA Low"},
     {"ID_RU_AA_FXAA_MED", "FXAA Medium"},
     {"ID_RU_AA_FXAA", "FXAA"},
     {"ID_RU_AA_SMAA", "SMAA"},
     {"ID_RU_AA_SMAA_T2X", "SMAA T2x"},
+    {"ID_RU_AA_FSR3", "FSR 3.1"},
+    {"ID_RU_AA_FSR4", "FSR 4"},
 
     {"ID_RU_TONEMAPPER", "Tonemapper"},
     {"ID_RU_TONEMAPPER_HELP",
@@ -276,8 +295,8 @@ const char* LookupCustomString(const char* sid) noexcept {
 }
 
 
-bool IsDynamicPadL3SidSeh(const char* sid) noexcept {
-    if (!sid) {
+bool IsDynamicSidMatchSeh(const char* sid, const char* expected) noexcept {
+    if (!sid || !expected) {
         return false;
     }
     __try {
@@ -285,7 +304,7 @@ bool IsDynamicPadL3SidSeh(const char* sid) noexcept {
             sid[3] != 'R' || sid[4] != 'U' || sid[5] != '_') {
             return false;
         }
-        return std::strcmp(sid, "ID_RU_CTRL_PAD_L3") == 0;
+        return std::strcmp(sid, expected) == 0;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
@@ -314,30 +333,28 @@ bool SafeCopyCustomStringSeh(const char* sid, char* outBuf, uint32_t bufSize) no
     if (!sid || !outBuf || bufSize == 0) {
         return false;
     }
+    const char* resolved = nullptr;
     __try {
-        const char* resolved = LookupCustomString(sid);
-        if (!resolved) {
-            return false;
-        }
-        const size_t len = std::strlen(resolved);
-        const size_t copyLen = std::min<size_t>(len, static_cast<size_t>(bufSize - 1U));
-        if (copyLen > 0) {
-            std::memcpy(outBuf, resolved, copyLen);
-        }
-        outBuf[copyLen] = '\0';
-        return true;
+        resolved = LookupCustomString(sid);
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+    return CopyLiteralToOutBufSeh(resolved, outBuf, bufSize);
 }
 
 bool ResolveCustomStringOrFallbackSeh(const char*& ioSid, char* outBuf, uint32_t bufSize) noexcept {
     if (!ioSid || !outBuf || bufSize == 0) {
         return false;
     }
-    if (IsDynamicPadL3SidSeh(ioSid)) {
+    if (IsDynamicSidMatchSeh(ioSid, "ID_RU_CTRL_PAD_L3")) {
         const Config cfg = Config::Get();
         return CopyLiteralToOutBufSeh(cfg.enablePhotoMode ? "Photo Mode" : "", outBuf, bufSize);
+    }
+    if (IsDynamicSidMatchSeh(ioSid, "ID_RU_AA_FSR3")) {
+        return CopyLiteralToOutBufSeh(ru::display::GetFsrDisplayName(AntiAliasingMode::Fsr3), outBuf, bufSize);
+    }
+    if (IsDynamicSidMatchSeh(ioSid, "ID_RU_AA_FSR4")) {
+        return CopyLiteralToOutBufSeh(ru::display::GetFsrDisplayName(AntiAliasingMode::Fsr4), outBuf, bufSize);
     }
     return SafeCopyCustomStringSeh(ioSid, outBuf, bufSize);
 }

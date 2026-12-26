@@ -13,7 +13,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <type_traits>
 #include <unordered_map>
@@ -29,31 +31,14 @@ std::atomic<bool> g_loggedReorderSettings{false};
 std::atomic<bool> g_loggedAddGameRows{false};
 std::atomic<bool> g_loggedRebuildPc{false};
 std::atomic<bool> g_loggedRebuildAudio{false};
-std::atomic<bool> g_loggedAddExtrasBtn{false};
-std::atomic<bool> g_loggedWireExtrasPage{false};
-std::atomic<bool> g_loggedPatchXboxL3{false};
 
 BOOL CALLBACK InitBlueprintCsCallback(PINIT_ONCE, PVOID, PVOID*) noexcept {
     InitializeCriticalSectionAndSpinCount(&g_blueprintCs, 4000u);
     return TRUE;
 }
 
-class ScopedBlueprintCs {
-public:
-    ScopedBlueprintCs() noexcept {
-        (void)InitOnceExecuteOnce(&g_blueprintCsOnce, &InitBlueprintCsCallback, nullptr, nullptr);
-        EnterCriticalSection(&g_blueprintCs);
-    }
-    ~ScopedBlueprintCs() noexcept {
-        LeaveCriticalSection(&g_blueprintCs);
-    }
-    ScopedBlueprintCs(const ScopedBlueprintCs&) = delete;
-    ScopedBlueprintCs& operator=(const ScopedBlueprintCs&) = delete;
-};
-
 ru::NoDestruct<std::unordered_map<uintptr_t, uintptr_t>> g_patchedBlueprints{};
 static_assert(std::is_trivially_destructible_v<decltype(g_patchedBlueprints)>);
-std::atomic<void*> g_cachedGettingStartedBp{nullptr};
 alignas(16) uint8_t g_templateListIfaceBytes[0x38]{};
 std::atomic<bool> g_hasTemplateListIfaceSnapshot{false};
 alignas(16) uint8_t g_templateSliderIfaceBytes[0x38]{};
@@ -149,25 +134,118 @@ void* CreateSelectorListInterfaceData(
     return data;
 }
 
-void* CloneWidgetRef(const void* templateWidgetRef, const char* instanceName, void* overrideBp = nullptr) noexcept {
-    void* refObj = CloneDataContainer(templateWidgetRef, 0x170);
-    if (!refObj) {
+struct SubMenuBlueprintView {
+    uintptr_t subMenuObj = 0;
+    uintptr_t buttonsLayerAddr = 0;
+    void* const* layerElems = nullptr;
+    size_t elemCount = 0;
+    void* const* comps = nullptr;
+    size_t compCount = 0;
+    const fb::PropertyConnection* origProps = nullptr;
+    size_t propCount = 0;
+    const fb::LinkConnection* origLinks = nullptr;
+    size_t linkCount = 0;
+    const EventConnection* origEvents = nullptr;
+    size_t eventCount = 0;
+};
+
+bool ReadSubMenuBlueprintView(
+    uintptr_t bpAddr,
+    SubMenuBlueprintView& out,
+    size_t minElemCount,
+    bool requireProps,
+    bool requireEvents) noexcept {
+    out = {};
+    if (!SafeReadPtr(bpAddr + 0x40, out.subMenuObj) || !IsPlausibleUserPtr(out.subMenuObj)) {
+        return false;
+    }
+    void* const* layers = nullptr;
+    const size_t layerCount = ReadFbArraySpan<void*>(out.subMenuObj + 0x20, layers);
+    out.compCount = ReadFbArraySpan<void*>(out.subMenuObj + 0x30, out.comps);
+    out.propCount = ReadFbArraySpan<fb::PropertyConnection>(bpAddr + 0x18, out.origProps);
+    out.linkCount = ReadFbArraySpan<fb::LinkConnection>(bpAddr + 0x20, out.origLinks);
+    out.eventCount = ReadFbArraySpan<EventConnection>(bpAddr + 0x38, out.origEvents);
+    if (layerCount == 0 || !layers || !layers[0] ||
+        out.compCount == 0 || !out.comps ||
+        out.linkCount == 0 || !out.origLinks ||
+        (requireProps && (out.propCount == 0 || !out.origProps)) ||
+        (requireEvents && (out.eventCount == 0 || !out.origEvents))) {
+        return false;
+    }
+    out.buttonsLayerAddr = reinterpret_cast<uintptr_t>(layers[0]);
+    out.elemCount = ReadFbArraySpan<void*>(out.buttonsLayerAddr + 0x20, out.layerElems);
+    return out.elemCount >= minElemCount && out.layerElems != nullptr;
+}
+
+void* CreateSliderInterfaceData(
+    const void* templateSliderIface,
+    const char* labelSid,
+    const char* helpSid,
+    float initialNorm) noexcept {
+    void* iface = CloneDataContainer(templateSliderIface, 0x38);
+    if (!iface) {
         return nullptr;
     }
-    const auto addr = reinterpret_cast<uintptr_t>(refObj);
-    if (overrideBp) {
-        *reinterpret_cast<void**>(addr + 0x18) = overrideBp;
+    const auto addr = reinterpret_cast<uintptr_t>(iface);
+    *reinterpret_cast<const char**>(addr + 0x18) = labelSid;
+    *reinterpret_cast<const char**>(addr + 0x20) = helpSid;
+    *reinterpret_cast<float*>(addr + 0x28) = 0.0f; // Min (must be 0.0..1.0)
+    *reinterpret_cast<float*>(addr + 0x2C) = 1.0f; // Max
+    *reinterpret_cast<float*>(addr + 0x30) = initialNorm;
+    return iface;
+}
+
+bool DeepCopyMathOpOperators(const void* srcMathOp, void* dstMathOp) noexcept {
+    if (!srcMathOp || !dstMathOp) {
+        return false;
     }
-    *reinterpret_cast<uint8_t*>(addr + 0x74) = 0; // Excluded = false
-    *reinterpret_cast<const char**>(addr + 0x100) = instanceName;
-    *reinterpret_cast<uint32_t*>(addr + 0x108) = Fnv1Hash32(instanceName);
-    *reinterpret_cast<void**>(addr + 0x110) = GetEmptyFbArray(); // CustomInclusionCritera = empty fb::Array (NEVER nullptr)
-    *reinterpret_cast<uint8_t*>(addr + 0x118) = 1; // IsSingleplayerLayer = true
-    *reinterpret_cast<uint8_t*>(addr + 0x119) = 1; // IsMultiplayerLayer = true
-    *reinterpret_cast<uint8_t*>(addr + 0x11A) = 1; // IsWin32Layer = true
-    *reinterpret_cast<uint8_t*>(addr + 0x11F) = 1; // IsSDLayer = true
-    *reinterpret_cast<uint8_t*>(addr + 0x120) = 1; // IsHDLayer = true
-    return refObj;
+    const int32_t* ops = nullptr;
+    const size_t opCount = ReadFbArraySpan<int32_t>(reinterpret_cast<uintptr_t>(srcMathOp) + 0x20, ops);
+    if (opCount > 0 && ops) {
+        int32_t* opsArr = AllocFbArray(ops, opCount);
+        if (!opsArr) {
+            return false;
+        }
+        WriteFieldSafe<int32_t*>(reinterpret_cast<uintptr_t>(dstMathOp) + 0x20, opsArr);
+    } else {
+        WriteFieldSafe<void*>(reinterpret_cast<uintptr_t>(dstMathOp) + 0x20, GetEmptyFbArray());
+    }
+    return true;
+}
+
+void AppendProfileEnumTiers(
+    void* optionAsset,
+    size_t minOrigCount,
+    size_t maxOrigCount,
+    const char* const* extraSids,
+    size_t extraCount,
+    void (*syncFn)()) noexcept {
+    if (!optionAsset || !extraSids || extraCount == 0 || !syncFn) {
+        return;
+    }
+    const auto optAddr = reinterpret_cast<uintptr_t>(optionAsset);
+    const ProfileOptionDataEnumItem* oldItems = nullptr;
+    const size_t count = ReadFbArraySpan<ProfileOptionDataEnumItem>(optAddr + 0x28, oldItems);
+    const size_t targetCount = maxOrigCount + extraCount;
+    if (count >= targetCount) {
+        syncFn();
+        return;
+    }
+    if (count < minOrigCount || count > maxOrigCount || !oldItems) {
+        return;
+    }
+    std::vector<ProfileOptionDataEnumItem> items;
+    items.reserve(count + extraCount);
+    for (size_t i = 0; i < count; ++i) {
+        items.push_back(oldItems[i]);
+    }
+    for (size_t i = 0; i < extraCount; ++i) {
+        items.push_back(ProfileOptionDataEnumItem{extraSids[i], false, {}});
+    }
+    if (auto* newArr = AllocFbArray(items.data(), items.size())) {
+        WriteFieldSafe<ProfileOptionDataEnumItem*>(optAddr + 0x28, newArr);
+        syncFn();
+    }
 }
 
 void* CreateProfileOptionEnumEntityData(const void* templateEnumEntityData, void* profileOptionAsset) noexcept {
@@ -223,94 +301,77 @@ void PatchRenderEnumItemsDefaultUltra(void* profileOptionEnumAsset) noexcept {
 
 } // namespace
 
+void EnterBlueprintCs() noexcept {
+    (void)InitOnceExecuteOnce(&g_blueprintCsOnce, &InitBlueprintCsCallback, nullptr, nullptr);
+    EnterCriticalSection(&g_blueprintCs);
+}
+
+void LeaveBlueprintCs() noexcept {
+    LeaveCriticalSection(&g_blueprintCs);
+}
+
+void LogOnceOrDebug(std::atomic<bool>& flag, const char* fmt, ...) noexcept {
+    if (!fmt) {
+        return;
+    }
+    char buf[512]{};
+    va_list args;
+    va_start(args, fmt);
+    const int n = std::vsnprintf(buf, sizeof(buf), fmt, args);
+    va_end(args);
+    if (n <= 0) {
+        return;
+    }
+    buf[sizeof(buf) - 1] = '\0';
+    if (!flag.exchange(true, std::memory_order_acq_rel)) {
+        log::Info("%s", buf);
+    } else {
+        log::Debug("%s", buf);
+    }
+}
+
+void* CloneWidgetRef(const void* templateWidgetRef, const char* instanceName, void* overrideBp) noexcept {
+    void* refObj = CloneDataContainer(templateWidgetRef, 0x170);
+    if (!refObj) {
+        return nullptr;
+    }
+    const auto addr = reinterpret_cast<uintptr_t>(refObj);
+    if (overrideBp) {
+        *reinterpret_cast<void**>(addr + 0x18) = overrideBp;
+    }
+    *reinterpret_cast<uint8_t*>(addr + 0x74) = 0; // Excluded = false
+    *reinterpret_cast<const char**>(addr + 0x100) = instanceName;
+    *reinterpret_cast<uint32_t*>(addr + 0x108) = Fnv1Hash32(instanceName);
+    *reinterpret_cast<void**>(addr + 0x110) = GetEmptyFbArray(); // CustomInclusionCritera = empty fb::Array (NEVER nullptr)
+    *reinterpret_cast<uint8_t*>(addr + 0x118) = 1; // IsSingleplayerLayer = true
+    *reinterpret_cast<uint8_t*>(addr + 0x119) = 1; // IsMultiplayerLayer = true
+    *reinterpret_cast<uint8_t*>(addr + 0x11A) = 1; // IsWin32Layer = true
+    *reinterpret_cast<uint8_t*>(addr + 0x11F) = 1; // IsSDLayer = true
+    *reinterpret_cast<uint8_t*>(addr + 0x120) = 1; // IsHDLayer = true
+    return refObj;
+}
+
 void PatchAmbientOcclusionTiers(void* aoOptionEnumAsset) noexcept {
-    if (!aoOptionEnumAsset) {
-        return;
-    }
-    const auto optAddr = reinterpret_cast<uintptr_t>(aoOptionEnumAsset);
-    const ProfileOptionDataEnumItem* oldItems = nullptr;
-    const size_t count = ReadFbArraySpan<ProfileOptionDataEnumItem>(optAddr + 0x28, oldItems);
-    if (count >= 5) {
-        SyncAmbientOcclusionProfileFromConfig();
-        return;
-    }
-    if ((count != 3 && count != 4) || !oldItems) {
-        return;
-    }
-    ProfileOptionDataEnumItem items[5]{};
-    items[0] = oldItems[0]; // Off
-    items[1] = oldItems[1]; // SSAO
-    items[2] = oldItems[2]; // HBAO (Default = true)
-    items[3].displayName = "ID_RU_HBAO_FULL";
-    items[3].isDefault = false;
-    items[4].displayName = "ID_RU_VBAO";
-    items[4].isDefault = false;
-    if (auto* newArr = AllocFbArray(items, 5)) {
-        WriteFieldSafe<ProfileOptionDataEnumItem*>(optAddr + 0x28, newArr);
-        SyncAmbientOcclusionProfileFromConfig();
-    }
+    static constexpr const char* kExtraSids[2] = {"ID_RU_HBAO_FULL", "ID_RU_VBAO"};
+    AppendProfileEnumTiers(aoOptionEnumAsset, 3, 3, kExtraSids, 2, &SyncAmbientOcclusionProfileFromConfig);
 }
 
 void PatchShadowQualityTiers(void* shadowOptionEnumAsset) noexcept {
-    if (!shadowOptionEnumAsset) {
-        return;
-    }
-    const auto optAddr = reinterpret_cast<uintptr_t>(shadowOptionEnumAsset);
-    const ProfileOptionDataEnumItem* oldItems = nullptr;
-    const size_t count = ReadFbArraySpan<ProfileOptionDataEnumItem>(optAddr + 0x28, oldItems);
-    if (count >= 5) {
-        SyncShadowQualityProfileFromConfig();
-        return;
-    }
-    if (count != 4 || !oldItems) {
-        return;
-    }
-    ProfileOptionDataEnumItem items[5]{};
-    items[0] = oldItems[0]; // Low
-    items[1] = oldItems[1]; // Medium
-    items[2] = oldItems[2]; // High
-    items[3] = oldItems[3]; // Ultra
-    items[4].displayName = "ID_RU_UNLEASHED";
-    items[4].isDefault = false;
-    if (auto* newArr = AllocFbArray(items, 5)) {
-        WriteFieldSafe<ProfileOptionDataEnumItem*>(optAddr + 0x28, newArr);
-        SyncShadowQualityProfileFromConfig();
-    }
+    static constexpr const char* kExtraSids[1] = {"ID_RU_UNLEASHED"};
+    AppendProfileEnumTiers(shadowOptionEnumAsset, 4, 4, kExtraSids, 1, &SyncShadowQualityProfileFromConfig);
 }
 
 void PatchReflectionQualityTiers(void* reflOptionEnumAsset) noexcept {
-    if (!reflOptionEnumAsset) {
-        return;
-    }
-    const auto optAddr = reinterpret_cast<uintptr_t>(reflOptionEnumAsset);
-    const ProfileOptionDataEnumItem* oldItems = nullptr;
-    const size_t count = ReadFbArraySpan<ProfileOptionDataEnumItem>(optAddr + 0x28, oldItems);
-    if (count >= 5) {
-        SyncReflectionQualityProfileFromConfig();
-        return;
-    }
-    if (count != 4 || !oldItems) {
-        return;
-    }
-    ProfileOptionDataEnumItem items[5]{};
-    items[0] = oldItems[0]; // Low
-    items[1] = oldItems[1]; // Medium
-    items[2] = oldItems[2]; // High
-    items[3] = oldItems[3]; // Ultra
-    items[4].displayName = "ID_RU_UNLEASHED";
-    items[4].isDefault = false;
-    if (auto* newArr = AllocFbArray(items, 5)) {
-        WriteFieldSafe<ProfileOptionDataEnumItem*>(optAddr + 0x28, newArr);
-        SyncReflectionQualityProfileFromConfig();
-    }
+    static constexpr const char* kExtraSids[1] = {"ID_RU_UNLEASHED"};
+    AppendProfileEnumTiers(reflOptionEnumAsset, 4, 4, kExtraSids, 1, &SyncReflectionQualityProfileFromConfig);
 }
 
 namespace {
 
 
-// Clones UI/Menu/UIMenuSliderButton with a custom MathOp (0=Add, 2=Multiply) and float constant
+// Clones UI/Menu/UIMenuSliderButton with a custom 1-op MathOp and float constant
 // feeding LocalizationUnits_Percent (11, Precision=0) so unfocused Obj[9] displays custom percent ranges
-// (e.g. "50%".."150%" for Resolution Scale, "0%".."50%" for Stick Deadzone).
+// (e.g. "50%".."150%" for Resolution Scale, "0%".."100%" for Sharpness, "0%".."30%" for Stick Deadzone).
 void* BuildCustomPercentSliderBlueprint(
     const void* origSliderBp,
     const char* clonedBpName,
@@ -445,15 +506,24 @@ void* BuildCustomPercentSliderBlueprint(
     return clonedBp;
 }
 
-// Clones UI/Menu/UIMenuSliderButton so unfocused Obj[9] displays "50%".."150%" (BarValue + 0.5 -> Percent)
-// while both unfocused Obj[8] and focused Obj[10] natively display localized "Resolution Scale".
+// Clones UI/Menu/UIMenuSliderButton so unfocused Obj[9] displays "50%".."150%"
+// via Add(BarValue, 0.5005f) -> Percent (0.0 = 50% empty bar, 0.5 = 100%, 1.0 = 150%).
 void* BuildResolutionScaleSliderBlueprint(const void* origSliderBp) noexcept {
-    // (+0.0005f = +0.05% bias prevents cvttsd2si truncation at 0.55f + 0.5f = 104.999992% -> "105%")
     return BuildCustomPercentSliderBlueprint(
         origSliderBp,
         "UI/Menu/UIMenuResolutionScaleSliderButton",
         0 /* MathOp_Add */,
         0.5005f);
+}
+
+// Clones UI/Menu/UIMenuSliderButton so unfocused Obj[9] displays "0%".."100%"
+// via Multiply(BarValue, 1.0005f) -> Percent (avoids float32 truncation at 5% steps).
+void* BuildSharpnessSliderBlueprint(const void* origSliderBp) noexcept {
+    return BuildCustomPercentSliderBlueprint(
+        origSliderBp,
+        "UI/Menu/UIMenuSharpnessSliderButton",
+        2 /* MathOp_Multiply */,
+        1.0005f);
 }
 
 // Clones UI/Menu/UIMenuSliderButton so Obj[9] displays "0%".."30%" (BarValue * 0.3005 -> Percent).
@@ -538,11 +608,9 @@ void PatchSubMenuSettingsWidget(uintptr_t bpAddr) {
 
     if (auto* newArr = AllocFbArray(finalLinks.data(), finalLinks.size())) {
         WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, newArr);
-        if (!g_loggedReorderSettings.exchange(true, std::memory_order_acq_rel)) {
-            log::Info("SettingsMenuMod: reordered SubMenuSettingsWidget (PC SETTINGS next to GAME).");
-        } else {
-            log::Debug("SettingsMenuMod: reordered SubMenuSettingsWidget (PC SETTINGS next to GAME).");
-        }
+        LogOnceOrDebug(
+            g_loggedReorderSettings,
+            "SettingsMenuMod: reordered SubMenuSettingsWidget (PC SETTINGS next to GAME).");
     }
 }
 
@@ -575,6 +643,90 @@ constexpr CascadeSlotSpec kCascadeSlots[9] = {
 // Drives InterfaceDescriptorData.Flash (0x0C579195) -> NineSlice("Flash").Alpha = 0.0f
 // without entering FE_TextFlashSmall_Prefab CompareFloatRange [0.8, 0.99] (zero audio ticks).
 constexpr fb::s32 kTrack_OffscreenFlashZero = static_cast<fb::s32>(Fnv1Hash32("RuFlashZero"));
+constexpr uint32_t kTrack_OffscreenAlphaBase = Fnv1Hash32("RuAlphaRow00");
+constexpr uint32_t kTrack_DisplayFlashBase = Fnv1Hash32("RuDispFlash00");
+constexpr uint32_t kTrack_DisplayAlphaBase = Fnv1Hash32("RuDispAlpha00");
+
+struct FloatTrackCurve {
+    int32_t* times = nullptr;
+    float*   values = nullptr;
+    int32_t  interpType = 0;
+};
+
+struct DisplayCascadeCurves {
+    FloatTrackCurve flashSlots[9]{};
+    FloatTrackCurve alphaSlots[9]{};
+    FloatTrackCurve flashInactive{};
+    FloatTrackCurve alphaInactive{};
+};
+
+INIT_ONCE g_displayCascadeCurvesOnce = INIT_ONCE_STATIC_INIT;
+DisplayCascadeCurves g_displayCascadeCurves{};
+
+BOOL CALLBACK InitDisplayCascadeCurvesOnce(PINIT_ONCE, PVOID, PVOID*) noexcept {
+    auto initCurve = [](FloatTrackCurve& out,
+                        int32_t interpType,
+                        int32_t t0, int32_t t1, int32_t t2,
+                        float v0, float v1, float v2) noexcept {
+        const int32_t times[3]{t0, t1, t2};
+        const float values[3]{v0, v1, v2};
+        out.times = AllocFbArray(times, 3);
+        out.values = AllocFbArray(values, 3);
+        out.interpType = interpType;
+    };
+
+    for (size_t s = 0; s < std::size(kCascadeSlots); ++s) {
+        const auto& spec = kCascadeSlots[s];
+        initCurve(g_displayCascadeCurves.flashSlots[s], 1,
+                  spec.startMs, spec.flashEndMs, 1000,
+                  1.0f, 0.0f, 0.0f);
+        if (spec.startMs <= 0) {
+            initCurve(g_displayCascadeCurves.alphaSlots[s], 0,
+                      0, 500, 1000,
+                      1.0f, 1.0f, 1.0f);
+        } else {
+            initCurve(g_displayCascadeCurves.alphaSlots[s], 0,
+                      0, spec.startMs, 1000,
+                      0.0f, 1.0f, 1.0f);
+        }
+    }
+    initCurve(g_displayCascadeCurves.flashInactive, 0,
+              0, 500, 1000,
+              0.0f, 0.0f, 0.0f);
+    initCurve(g_displayCascadeCurves.alphaInactive, 0,
+              0, 500, 1000,
+              1.0f, 1.0f, 1.0f);
+    return TRUE;
+}
+
+void ApplyDisplayRowCascadeSlotInternal(
+    void* flashTrack,
+    void* alphaTrack,
+    bool isHiddenRow,
+    size_t visibleIndex) noexcept {
+    InitOnceExecuteOnce(&g_displayCascadeCurvesOnce, &InitDisplayCascadeCurvesOnce, nullptr, nullptr);
+
+    const bool active = !isHiddenRow && visibleIndex < std::size(kCascadeSlots);
+    const FloatTrackCurve& fCurve =
+        active ? g_displayCascadeCurves.flashSlots[visibleIndex] : g_displayCascadeCurves.flashInactive;
+    const FloatTrackCurve& aCurve =
+        active ? g_displayCascadeCurves.alphaSlots[visibleIndex] : g_displayCascadeCurves.alphaInactive;
+
+    if (flashTrack && IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(flashTrack)) &&
+        fCurve.times && fCurve.values) {
+        const auto trAddr = reinterpret_cast<uintptr_t>(flashTrack);
+        WriteFieldSafe<int32_t*>(trAddr + 0x18, fCurve.times);
+        WriteFieldSafe<int32_t>(trAddr + 0x20, fCurve.interpType);
+        WriteFieldSafe<float*>(trAddr + 0x28, fCurve.values);
+    }
+    if (alphaTrack && IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(alphaTrack)) &&
+        aCurve.times && aCurve.values) {
+        const auto trAddr = reinterpret_cast<uintptr_t>(alphaTrack);
+        WriteFieldSafe<int32_t*>(trAddr + 0x18, aCurve.times);
+        WriteFieldSafe<int32_t>(trAddr + 0x20, aCurve.interpType);
+        WriteFieldSafe<float*>(trAddr + 0x28, aCurve.values);
+    }
+}
 
 bool IsSliderWidgetRowRef(const fb::DataContainer* rowRef) noexcept {
     if (!rowRef) {
@@ -661,10 +813,20 @@ void EnsureCascadeTracksOnSequence(fb::DataContainer* seqEntityData, size_t tota
         }
     }
 
-    if (totalRows > std::size(kCascadeSlots) && !hasTrackId(kTrack_OffscreenFlashZero)) {
-        const int32_t times[1]{0};
-        const float vals[1]{0.0f};
-        appendFloatTrack(kTrack_OffscreenFlashZero, 0, times, vals, 1);
+    if (totalRows > std::size(kCascadeSlots)) {
+        if (!hasTrackId(kTrack_OffscreenFlashZero)) {
+            const int32_t times[1]{0};
+            const float vals[1]{0.0f};
+            appendFloatTrack(kTrack_OffscreenFlashZero, 0, times, vals, 1);
+        }
+        for (size_t i = std::size(kCascadeSlots); i < totalRows; ++i) {
+            const auto alphaId = static_cast<fb::s32>(kTrack_OffscreenAlphaBase + static_cast<uint32_t>(i));
+            if (!hasTrackId(alphaId)) {
+                const int32_t times[1]{0};
+                const float vals[1]{1.0f};
+                appendFloatTrack(alphaId, 0, times, vals, 1);
+            }
+        }
     }
 
     if (tracks.size() != initialCount) {
@@ -707,7 +869,8 @@ void AppendCascadeSequenceConnections(
         } else {
             // Rows >= 9 sit below the 648px 9-row viewport clip during initial menu open:
             // bind Flash = 0.0f (hides the default Alpha=1.0 white NineSlice Flash gradient with zero sound)
-            // and Alpha = 1.0f (slot 0) so rows are cleanly readable when scrolled into view.
+            // and a dedicated Alpha = 1.0f track so rows remain independent and readable when scrolled.
+            const auto alphaId = static_cast<fb::s32>(kTrack_OffscreenAlphaBase + static_cast<uint32_t>(i));
             outProps.push_back(fb::PropertyConnection{
                 seqEntityData,
                 row,
@@ -718,10 +881,81 @@ void AppendCascadeSequenceConnections(
             outProps.push_back(fb::PropertyConnection{
                 seqEntityData,
                 row,
-                kCascadeSlots[0].alphaFieldId,
+                alphaId,
                 alphaTargetField,
                 false,
             });
+        }
+    }
+}
+
+void AppendDynamicDisplayCascadeConnections(
+    fb::DataContainer* seqEntityData,
+    const std::vector<fb::DataContainer*>& orderedRows,
+    const std::vector<bool>& rowHidden,
+    const std::vector<size_t>& rowVisibleIdx,
+    std::vector<fb::PropertyConnection>& outProps,
+    std::vector<void*>& outFlashTracks,
+    std::vector<void*>& outAlphaTracks) {
+    outFlashTracks.assign(orderedRows.size(), nullptr);
+    outAlphaTracks.assign(orderedRows.size(), nullptr);
+    if (!seqEntityData || orderedRows.empty() ||
+        rowHidden.size() != orderedRows.size() || rowVisibleIdx.size() != orderedRows.size()) {
+        return;
+    }
+
+    const auto seqAddr = reinterpret_cast<uintptr_t>(seqEntityData);
+    void* const* origTracks = nullptr;
+    const size_t trackCount = ReadFbArraySpan<void*>(seqAddr + 0x30, origTracks);
+    if (trackCount == 0 || !origTracks || !origTracks[0]) {
+        return;
+    }
+
+    const void* templateFloatTrack = origTracks[0];
+    std::vector<void*> tracks(origTracks, origTracks + trackCount);
+    const size_t initialCount = tracks.size();
+
+    for (size_t i = 0; i < orderedRows.size(); ++i) {
+        fb::DataContainer* row = orderedRows[i];
+        if (!row) {
+            continue;
+        }
+        void* flashTrack = CloneDataContainer(templateFloatTrack, 0x30);
+        void* alphaTrack = CloneDataContainer(templateFloatTrack, 0x30);
+        if (!flashTrack || !alphaTrack) {
+            continue;
+        }
+        const auto flashId = static_cast<fb::s32>(kTrack_DisplayFlashBase + static_cast<uint32_t>(i));
+        const auto alphaId = static_cast<fb::s32>(kTrack_DisplayAlphaBase + static_cast<uint32_t>(i));
+        *reinterpret_cast<int32_t*>(reinterpret_cast<uintptr_t>(flashTrack) + 0x10) = static_cast<int32_t>(flashId);
+        *reinterpret_cast<int32_t*>(reinterpret_cast<uintptr_t>(alphaTrack) + 0x10) = static_cast<int32_t>(alphaId);
+        ApplyDisplayRowCascadeSlotInternal(flashTrack, alphaTrack, rowHidden[i], rowVisibleIdx[i]);
+
+        tracks.push_back(flashTrack);
+        tracks.push_back(alphaTrack);
+        outFlashTracks[i] = flashTrack;
+        outAlphaTracks[i] = alphaTrack;
+
+        const fb::s32 alphaTargetField = IsSliderWidgetRowRef(row) ? kProp_WidgetAlpha : kProp_Alpha;
+        outProps.push_back(fb::PropertyConnection{
+            seqEntityData,
+            row,
+            flashId,
+            kProp_Flash,
+            false,
+        });
+        outProps.push_back(fb::PropertyConnection{
+            seqEntityData,
+            row,
+            alphaId,
+            alphaTargetField,
+            false,
+        });
+    }
+
+    if (tracks.size() != initialCount) {
+        if (void** newArr = AllocFbArray(tracks.data(), tracks.size())) {
+            WriteFieldSafe<void**>(seqAddr + 0x30, newArr);
         }
     }
 }
@@ -834,18 +1068,8 @@ void CaptureDisplayScrollTemplate(
 
     // Deep-copy MathOpEntityData::Operators (+0x20) into permanent memory so clonedMath never
     // aliases DisplayWidget's EBX array across compartment unloads.
-    {
-        const int32_t* ops = nullptr;
-        const size_t opCount = ReadFbArraySpan<int32_t>(reinterpret_cast<uintptr_t>(mathOp) + 0x20, ops);
-        if (opCount > 0 && ops) {
-            int32_t* opsArr = AllocFbArray(ops, opCount);
-            if (!opsArr) {
-                return;
-            }
-            WriteFieldSafe<int32_t*>(reinterpret_cast<uintptr_t>(clonedMath) + 0x20, opsArr);
-        } else {
-            WriteFieldSafe<void*>(reinterpret_cast<uintptr_t>(clonedMath) + 0x20, GetEmptyFbArray());
-        }
+    if (!DeepCopyMathOpOperators(mathOp, clonedMath)) {
+        return;
     }
 
     auto remapCapturedPtr = [&](fb::DataContainer* p) noexcept -> fb::DataContainer* {
@@ -973,19 +1197,9 @@ void SynthesizeGameplayScrollSchematic(
     }
 
     // Deep-copy MathOpEntityData::Operators (+0x20) so it never points into DisplayWidget's EBX array.
-    if (tmpl.mathOp) {
-        const int32_t* ops = nullptr;
-        const size_t opCount = ReadFbArraySpan<int32_t>(reinterpret_cast<uintptr_t>(tmpl.mathOp) + 0x20, ops);
-        if (opCount > 0 && ops) {
-            int32_t* opsArr = AllocFbArray(ops, opCount);
-            if (!opsArr) {
-                ReleaseSRWLockShared(&g_scrollTemplateLock);
-                return;
-            }
-            WriteFieldSafe<int32_t*>(reinterpret_cast<uintptr_t>(gpMath) + 0x20, opsArr);
-        } else {
-            WriteFieldSafe<void*>(reinterpret_cast<uintptr_t>(gpMath) + 0x20, GetEmptyFbArray());
-        }
+    if (tmpl.mathOp && !DeepCopyMathOpOperators(tmpl.mathOp, gpMath)) {
+        ReleaseSRWLockShared(&g_scrollTemplateLock);
+        return;
     }
 
     auto* const gpSubMenu = reinterpret_cast<fb::DataContainer*>(subMenuObj);
@@ -1081,32 +1295,22 @@ void SynthesizeGameplayScrollSchematic(
 }
 
 void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
-    uintptr_t subMenuObj = 0;
-    if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleUserPtr(subMenuObj)) {
+    SubMenuBlueprintView view{};
+    if (!ReadSubMenuBlueprintView(bpAddr, view, 1, false, false)) {
         return;
     }
-
-    void* const* layers = nullptr;
-    const size_t layerCount = ReadFbArraySpan<void*>(subMenuObj + 0x20, layers);
-    void* const* comps = nullptr;
-    const size_t compCount = ReadFbArraySpan<void*>(subMenuObj + 0x30, comps);
-    const fb::PropertyConnection* origProps = nullptr;
-    const size_t propCount = ReadFbArraySpan<fb::PropertyConnection>(bpAddr + 0x18, origProps);
-    const fb::LinkConnection* origLinks = nullptr;
-    const size_t linkCount = ReadFbArraySpan<fb::LinkConnection>(bpAddr + 0x20, origLinks);
-    const EventConnection* origEvents = nullptr;
-    const size_t eventCount = ReadFbArraySpan<EventConnection>(bpAddr + 0x38, origEvents);
-
-    if (layerCount == 0 || !layers || !layers[0] || compCount == 0 || !comps || linkCount == 0 || !origLinks) {
-        return;
-    }
-
-    const auto buttonsLayerAddr = reinterpret_cast<uintptr_t>(layers[0]);
-    void* const* layerElems = nullptr;
-    const size_t elemCount = ReadFbArraySpan<void*>(buttonsLayerAddr + 0x20, layerElems);
-    if (elemCount == 0 || !layerElems) {
-        return;
-    }
+    const uintptr_t subMenuObj = view.subMenuObj;
+    const uintptr_t buttonsLayerAddr = view.buttonsLayerAddr;
+    void* const* layerElems = view.layerElems;
+    const size_t elemCount = view.elemCount;
+    void* const* comps = view.comps;
+    const size_t compCount = view.compCount;
+    const fb::PropertyConnection* origProps = view.origProps;
+    const size_t propCount = view.propCount;
+    const fb::LinkConnection* origLinks = view.origLinks;
+    const size_t linkCount = view.linkCount;
+    const EventConnection* origEvents = view.origEvents;
+    const size_t eventCount = view.eventCount;
 
     // Find selector row template ("units"), reset_to_default row, SequenceEntityData, and RestoreDefault anchor bool
     const void* templateSelectorRef = nullptr;
@@ -1171,12 +1375,31 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
                                     ? static_cast<const void*>(g_templateListIfaceBytes)
                                     : nullptr;
 
-    void* impulseRef = CloneWidgetRef(templateSelectorRef, "ru_impulse_triggers");
-    void* impulseIface = CreateSelectorListInterfaceData(
-        tmplListIface,
-        fallbackIfaceFlags,
-        "ID_RU_IMPULSE_TRIGGERS",
-        "ID_RU_IMPULSE_TRIGGERS_HELP");
+    struct GameplaySelectorSpec {
+        CustomSelectorKind kind;
+        const char* instName;
+        const char* labelSid;
+        const char* helpSid;
+    };
+    static constexpr GameplaySelectorSpec kGameplaySelectors[4] = {
+        {CustomSelectorKind::ImpulseTriggers,     "ru_impulse_triggers",      "ID_RU_IMPULSE_TRIGGERS", "ID_RU_IMPULSE_TRIGGERS_HELP"},
+        {CustomSelectorKind::SkipIntro,           "ru_skip_intro",            "ID_RU_SKIP_INTRO",       "ID_RU_SKIP_INTRO_HELP"},
+        {CustomSelectorKind::SinglePlayerPause,   "ru_single_player_pause",   "ID_RU_SP_PAUSE",         "ID_RU_SP_PAUSE_HELP"},
+        {CustomSelectorKind::DiscordRichPresence, "ru_discord_rich_presence", "ID_RU_DISCORD_RP",       "ID_RU_DISCORD_RP_HELP"},
+    };
+    void* selectorRefs[4]{};
+    void* selectorIfaces[4]{};
+    for (size_t i = 0; i < 4; ++i) {
+        selectorRefs[i] = CloneWidgetRef(templateSelectorRef, kGameplaySelectors[i].instName);
+        selectorIfaces[i] = CreateSelectorListInterfaceData(
+            tmplListIface,
+            fallbackIfaceFlags,
+            kGameplaySelectors[i].labelSid,
+            kGameplaySelectors[i].helpSid);
+        if (!selectorRefs[i] || !selectorIfaces[i]) {
+            return;
+        }
+    }
 
     void* stickDzRef   = nullptr;
     void* stickDzIface = nullptr;
@@ -1184,8 +1407,12 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
     if (stickDzBp != nullptr &&
         g_hasTemplateSliderIfaceSnapshot.load(std::memory_order_acquire) &&
         g_hasTemplateSliderWidgetRefSnapshot.load(std::memory_order_acquire)) {
-        stickDzRef   = CloneWidgetRef(g_templateSliderWidgetRefBytes, "ru_stick_deadzone", stickDzBp);
-        stickDzIface = CloneDataContainer(g_templateSliderIfaceBytes, 0x38);
+        stickDzRef = CloneWidgetRef(g_templateSliderWidgetRefBytes, "ru_stick_deadzone", stickDzBp);
+        stickDzIface = CreateSliderInterfaceData(
+            g_templateSliderIfaceBytes,
+            "ID_RU_STICK_DEADZONE",
+            "ID_RU_STICK_DEADZONE_HELP",
+            StickDeadzoneToSliderNorm(Config::Get().stickDeadzone));
         if (stickDzRef && stickDzIface) {
             // Match Gameplay row horizontal alignment cleanly.
             float templateOffsetX = 0.0f;
@@ -1193,53 +1420,29 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
                 std::memcpy(&templateOffsetX, reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(templateSelectorRef) + 0x134), sizeof(float));
                 WriteFieldSafe<float>(reinterpret_cast<uintptr_t>(stickDzRef) + 0x134, templateOffsetX);
             }
-            const auto sdiAddr = reinterpret_cast<uintptr_t>(stickDzIface);
-            *reinterpret_cast<const char**>(sdiAddr + 0x18) = "ID_RU_STICK_DEADZONE";
-            *reinterpret_cast<const char**>(sdiAddr + 0x20) = "ID_RU_STICK_DEADZONE_HELP";
-            *reinterpret_cast<float*>(sdiAddr + 0x28) = 0.0f; // Min (must be 0.0..1.0)
-            *reinterpret_cast<float*>(sdiAddr + 0x2C) = 1.0f; // Max
-            *reinterpret_cast<float*>(sdiAddr + 0x30) = StickDeadzoneToSliderNorm(Config::Get().stickDeadzone);
         } else {
             stickDzRef   = nullptr;
             stickDzIface = nullptr;
         }
     }
 
-    void* skipIntroRef = CloneWidgetRef(templateSelectorRef, "ru_skip_intro");
-    void* skipIntroIface = CreateSelectorListInterfaceData(
-        tmplListIface,
-        fallbackIfaceFlags,
-        "ID_RU_SKIP_INTRO",
-        "ID_RU_SKIP_INTRO_HELP");
-
-    void* spPauseRef = CloneWidgetRef(templateSelectorRef, "ru_single_player_pause");
-    void* spPauseIface = CreateSelectorListInterfaceData(
-        tmplListIface,
-        fallbackIfaceFlags,
-        "ID_RU_SP_PAUSE",
-        "ID_RU_SP_PAUSE_HELP");
-
-    void* discordRpRef = CloneWidgetRef(templateSelectorRef, "ru_discord_rich_presence");
-    void* discordRpIface = CreateSelectorListInterfaceData(
-        tmplListIface,
-        fallbackIfaceFlags,
-        "ID_RU_DISCORD_RP",
-        "ID_RU_DISCORD_RP_HELP");
-
-    if (!impulseRef || !impulseIface || !skipIntroRef || !skipIntroIface || !spPauseRef || !spPauseIface ||
-        !discordRpRef || !discordRpIface) {
-        return;
-    }
-
     AcquireSRWLockExclusive(&g_uiLock);
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::ImpulseTriggers)]     = impulseIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::SkipIntro)]           = skipIntroIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::SinglePlayerPause)]   = spPauseIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::DiscordRichPresence)] = discordRpIface;
+    for (size_t i = 0; i < 4; ++i) {
+        g_selectorIfaceDataPtrs[static_cast<size_t>(kGameplaySelectors[i].kind)] = selectorIfaces[i];
+    }
     ReleaseSRWLockExclusive(&g_uiLock);
     if (stickDzIface) {
         g_stickDeadzoneIfaceData.store(stickDzIface, std::memory_order_release);
     }
+
+    void* impulseRef   = selectorRefs[0];
+    void* impulseIface = selectorIfaces[0];
+    void* skipIntroRef = selectorRefs[1];
+    void* skipIntroIface = selectorIfaces[1];
+    void* spPauseRef   = selectorRefs[2];
+    void* spPauseIface = selectorIfaces[2];
+    void* discordRpRef = selectorRefs[3];
+    void* discordRpIface = selectorIfaces[3];
 
     // Insert custom rows immediately before reset_to_default
     auto insertPos = menuItemLinks.end();
@@ -1375,11 +1578,10 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
         WriteFieldSafe<EventConnection*>(bpAddr + 0x38, eventsArr);
     }
 
-    if (!g_loggedAddGameRows.exchange(true, std::memory_order_acq_rel)) {
-        log::Info("SettingsMenuMod: added RU Gameplay rows to GAME settings (%zu rows).", menuItemLinks.size());
-    } else {
-        log::Debug("SettingsMenuMod: added RU Gameplay rows to GAME settings (%zu rows).", menuItemLinks.size());
-    }
+    LogOnceOrDebug(
+        g_loggedAddGameRows,
+        "SettingsMenuMod: added RU Gameplay rows to GAME settings (%zu rows).",
+        menuItemLinks.size());
 }
 
 // ============================================================================
@@ -1387,33 +1589,22 @@ void PatchSubMenuSettingsGameplayWidget(uintptr_t bpAddr) {
 // ============================================================================
 
 void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
-    uintptr_t subMenuObj = 0;
-    if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleUserPtr(subMenuObj)) {
+    SubMenuBlueprintView view{};
+    if (!ReadSubMenuBlueprintView(bpAddr, view, 2, true, true)) {
         return;
     }
-
-    void* const* layers = nullptr;
-    const size_t layerCount = ReadFbArraySpan<void*>(subMenuObj + 0x20, layers);
-    void* const* comps = nullptr;
-    const size_t compCount = ReadFbArraySpan<void*>(subMenuObj + 0x30, comps);
-    const fb::PropertyConnection* origProps = nullptr;
-    const size_t propCount = ReadFbArraySpan<fb::PropertyConnection>(bpAddr + 0x18, origProps);
-    const fb::LinkConnection* origLinks = nullptr;
-    const size_t linkCount = ReadFbArraySpan<fb::LinkConnection>(bpAddr + 0x20, origLinks);
-    const EventConnection* origEvents = nullptr;
-    const size_t eventCount = ReadFbArraySpan<EventConnection>(bpAddr + 0x38, origEvents);
-
-    if (layerCount == 0 || !layers || !layers[0] || compCount == 0 || !comps ||
-        propCount == 0 || !origProps || linkCount == 0 || !origLinks || eventCount == 0 || !origEvents) {
-        return;
-    }
-
-    const auto buttonsLayerAddr = reinterpret_cast<uintptr_t>(layers[0]);
-    void* const* layerElems = nullptr;
-    const size_t elemCount = ReadFbArraySpan<void*>(buttonsLayerAddr + 0x20, layerElems);
-    if (elemCount < 2 || !layerElems) {
-        return;
-    }
+    const uintptr_t subMenuObj = view.subMenuObj;
+    const uintptr_t buttonsLayerAddr = view.buttonsLayerAddr;
+    void* const* layerElems = view.layerElems;
+    const size_t elemCount = view.elemCount;
+    void* const* comps = view.comps;
+    const size_t compCount = view.compCount;
+    const fb::PropertyConnection* origProps = view.origProps;
+    const size_t propCount = view.propCount;
+    const fb::LinkConnection* origLinks = view.origLinks;
+    const size_t linkCount = view.linkCount;
+    const EventConnection* origEvents = view.origEvents;
+    const size_t eventCount = view.eventCount;
 
     // Locate vanilla row references by InstanceName
     auto findVanillaRow = [&](const char* name) -> fb::DataContainer* {
@@ -1489,6 +1680,7 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     fb::DataContainer* menuModBool    = nullptr;
     const void* templateEnumEntity    = nullptr;
     const void* fullScreenOldBoolEnt  = nullptr;
+    const void* gammaOldFloatEnt      = nullptr;
 
     for (size_t i = 0; i < propCount; ++i) {
         const auto& pc = origProps[i];
@@ -1509,6 +1701,8 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
             }
         } else if (fullScreenOldIface && pc.target == fullScreenOldIface && pc.sourceFieldId == kProp_Value) {
             fullScreenOldBoolEnt = pc.source;
+        } else if (templateSliderIface && pc.target == templateSliderIface && pc.sourceFieldId == kProp_Value) {
+            gammaOldFloatEnt = pc.source;
         } else if (motionBlurIface && pc.target == motionBlurIface && pc.sourceFieldId == kProp_Value && pc.source != nullptr) {
             g_displayAnchorBoolData.store(pc.source, std::memory_order_release);
             uintptr_t mbOptPtr = 0;
@@ -1626,15 +1820,23 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     }
     void* clonedSliderBp = BuildResolutionScaleSliderBlueprint(reinterpret_cast<const void*>(origSliderBp));
     void* resScaleRef = CloneWidgetRef(rowGamma, "ru_resolution_scale", clonedSliderBp);
-    void* resScaleIface = CloneDataContainer(templateSliderIface, 0x38);
-    if (resScaleIface) {
-        const auto rsiAddr = reinterpret_cast<uintptr_t>(resScaleIface);
-        *reinterpret_cast<const char**>(rsiAddr + 0x18) = "ID_RU_RESOLUTION_SCALE";
-        *reinterpret_cast<const char**>(rsiAddr + 0x20) = "ID_RU_RESOLUTION_SCALE_HELP";
-        *reinterpret_cast<float*>(rsiAddr + 0x28) = 0.0f; // Min (Quirk #1: must be 0.0..1.0)
-        *reinterpret_cast<float*>(rsiAddr + 0x2C) = 1.0f; // Max
-        *reinterpret_cast<float*>(rsiAddr + 0x30) = ScalePercentToNormalized(Config::Get().resolutionScale);
-    }
+    void* resScaleIface = CreateSliderInterfaceData(
+        templateSliderIface,
+        "ID_RU_RESOLUTION_SCALE",
+        "ID_RU_RESOLUTION_SCALE_HELP",
+        ScalePercentToNormalized(GetEffectiveRenderScalePercent(Config::Get())));
+
+    void* clonedSharpnessBp = BuildSharpnessSliderBlueprint(reinterpret_cast<const void*>(origSliderBp));
+    void* sharpnessRef = CloneWidgetRef(rowGamma, "ru_sharpness", clonedSharpnessBp);
+    void* sharpnessIface = CreateSliderInterfaceData(
+        templateSliderIface,
+        "ID_RU_SHARPNESS",
+        "ID_RU_SHARPNESS_HELP",
+        SharpnessToSliderNorm(Config::Get().upscalerSharpness));
+
+    void* upscalerPresetRef = CloneWidgetRef(rowShadowLevel, "ru_upscaler_preset");
+    void* upscalerPresetIface = CreateSelectorListInterfaceData(
+        templateListIface, 0x0A000000U, "ID_RU_UPSCALER_PRESET", "ID_RU_UPSCALER_PRESET_HELP");
 
     void* presetRef   = CloneWidgetRef(rowShadowLevel, "ru_graphics_preset");
     void* presetIface = CreateSelectorListInterfaceData(
@@ -1649,27 +1851,33 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
         templateListIface, 0x0A000000U, "ID_RU_TONEMAPPER", "ID_RU_TONEMAPPER_HELP");
 
     if (!windowModeIface || !vsyncRef || !vsyncIface || !fpsRef || !fpsIface ||
+        !upscalerPresetRef || !upscalerPresetIface ||
         !resScaleRef || !resScaleIface || !presetRef || !presetIface || !aaRef || !aaIface ||
-        !tonemapRef || !tonemapIface) {
+        !sharpnessRef || !sharpnessIface || !tonemapRef || !tonemapIface) {
         return;
     }
 
     AcquireSRWLockExclusive(&g_uiLock);
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::WindowMode)]     = windowModeIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::VSync)]          = vsyncIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::LimitFps)]       = fpsIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::AntiLag2)]       = antiLag2Iface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::NvidiaReflex)]   = nvidiaReflexIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::GraphicsPreset)] = presetIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::AntiAliasing)]   = aaIface;
-    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::Tonemapper)]     = tonemapIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::WindowMode)]      = windowModeIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::VSync)]           = vsyncIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::LimitFps)]        = fpsIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::AntiLag2)]        = antiLag2Iface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::NvidiaReflex)]    = nvidiaReflexIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::UpscalerPreset)]  = upscalerPresetIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::GraphicsPreset)]  = presetIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::AntiAliasing)]    = aaIface;
+    g_selectorIfaceDataPtrs[static_cast<size_t>(CustomSelectorKind::Tonemapper)]      = tonemapIface;
     ReleaseSRWLockExclusive(&g_uiLock);
     g_resScaleIfaceData.store(resScaleIface, std::memory_order_release);
+    g_sharpnessIfaceData.store(sharpnessIface, std::memory_order_release);
 
     SyncStagedStateFromLiveConfig();
 
-    std::vector<void*> addedElemRefs{vsyncRef, fpsRef, resScaleRef, presetRef, aaRef, tonemapRef};
-    std::vector<void*> addedComps{windowModeIface, vsyncIface, fpsIface, resScaleIface, presetIface, aaIface, tonemapIface};
+    std::vector<void*> addedElemRefs{
+        vsyncRef, fpsRef, upscalerPresetRef, resScaleRef, presetRef, aaRef, sharpnessRef, tonemapRef};
+    std::vector<void*> addedComps{
+        windowModeIface, vsyncIface, fpsIface, upscalerPresetIface,
+        resScaleIface, presetIface, aaIface, sharpnessIface, tonemapIface};
     if (antiLag2Ref && antiLag2Iface) {
         addedElemRefs.push_back(antiLag2Ref);
         addedComps.push_back(antiLag2Iface);
@@ -1687,6 +1895,11 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
             (pc.source == fullScreenOldIface || pc.target == fullScreenOldIface)) {
             continue;
         }
+        if (pc.source == rowGamma || pc.target == rowGamma ||
+            pc.source == templateSliderIface || pc.target == templateSliderIface ||
+            (gammaOldFloatEnt && (pc.source == gammaOldFloatEnt || pc.target == gammaOldFloatEnt))) {
+            continue;
+        }
         if (seqEntityData && pc.source == seqEntityData &&
             (pc.targetFieldId == kProp_Flash || pc.targetFieldId == kProp_Alpha || pc.targetFieldId == kProp_WidgetAlpha)) {
             continue;
@@ -1697,12 +1910,16 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     std::vector<EventConnection> newEvents;
     newEvents.reserve(eventCount + 64);
     for (size_t i = 0; i < eventCount; ++i) {
-        // Disconnect vanilla full_screen OnOff & FullscreenEnabled ProfileOptionEntityBool so
-        // vanilla Revert / RestoreDefault never forces FullscreenEnabled = 1 over Borderless.
+        // Disconnect vanilla full_screen OnOff/FullscreenEnabled and gamma_correction
+        // slider/profile option entities so unused vanilla plumbing does not react to
+        // Revert / RestoreDefault (e.g. forcing FullscreenEnabled = 1 over Borderless).
         if ((fullScreenOldIface &&
              (origEvents[i].source == fullScreenOldIface || origEvents[i].target == fullScreenOldIface)) ||
             (fullScreenOldBoolEnt &&
-             (origEvents[i].source == fullScreenOldBoolEnt || origEvents[i].target == fullScreenOldBoolEnt))) {
+             (origEvents[i].source == fullScreenOldBoolEnt || origEvents[i].target == fullScreenOldBoolEnt)) ||
+            origEvents[i].source == templateSliderIface || origEvents[i].target == templateSliderIface ||
+            (gammaOldFloatEnt &&
+             (origEvents[i].source == gammaOldFloatEnt || origEvents[i].target == gammaOldFloatEnt))) {
             continue;
         }
         newEvents.push_back(origEvents[i]);
@@ -1713,6 +1930,9 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     for (size_t i = 0; i < linkCount; ++i) {
         if (origLinks[i].source == reinterpret_cast<const void*>(subMenuObj) &&
             origLinks[i].sourceFieldId == kLink_MenuItems) {
+            continue;
+        }
+        if (origLinks[i].source == rowGamma || origLinks[i].target == rowGamma) {
             continue;
         }
         if (origLinks[i].source == rowFullScreen && origLinks[i].sourceFieldId == kLink_Interface) {
@@ -1762,6 +1982,7 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
              std::pair{fpsRef, fpsIface},
              std::pair{antiLag2Ref, antiLag2Iface},
              std::pair{nvidiaReflexRef, nvidiaReflexIface},
+             std::pair{upscalerPresetRef, upscalerPresetIface},
              std::pair{presetRef, presetIface},
              std::pair{aaRef, aaIface},
              std::pair{tonemapRef, tonemapIface},
@@ -1779,28 +2000,31 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
         });
     }
 
-    // Wire Resolution Scale slider
-    wireNewRowScrollOffset(resScaleRef);
-    nonMenuLinks.push_back(fb::LinkConnection{
-        static_cast<fb::DataContainer*>(resScaleRef),
-        static_cast<fb::DataContainer*>(resScaleIface),
-        kLink_Interface,
-        0,
-    });
-    newEvents.push_back(EventConnection{
-        static_cast<fb::DataContainer*>(resScaleIface),
-        menuModBool,
-        EventSpec{kEvent_SliderIncrease},
-        EventSpec{kEvent_SetTrue},
-        kEventTargetClient,
-    });
-    newEvents.push_back(EventConnection{
-        static_cast<fb::DataContainer*>(resScaleIface),
-        menuModBool,
-        EventSpec{kEvent_SliderDecrease},
-        EventSpec{kEvent_SetTrue},
-        kEventTargetClient,
-    });
+    auto wireSliderRow = [&](void* rowRef, void* sliderIface) {
+        wireNewRowScrollOffset(rowRef);
+        nonMenuLinks.push_back(fb::LinkConnection{
+            static_cast<fb::DataContainer*>(rowRef),
+            static_cast<fb::DataContainer*>(sliderIface),
+            kLink_Interface,
+            0,
+        });
+        newEvents.push_back(EventConnection{
+            static_cast<fb::DataContainer*>(sliderIface),
+            menuModBool,
+            EventSpec{kEvent_SliderIncrease},
+            EventSpec{kEvent_SetTrue},
+            kEventTargetClient,
+        });
+        newEvents.push_back(EventConnection{
+            static_cast<fb::DataContainer*>(sliderIface),
+            menuModBool,
+            EventSpec{kEvent_SliderDecrease},
+            EventSpec{kEvent_SetTrue},
+            kEventTargetClient,
+        });
+    };
+    wireSliderRow(resScaleRef, resScaleIface);
+    wireSliderRow(sharpnessRef, sharpnessIface);
 
     // Helper to build & wire unlocked Frostbite ProfileOptionDataEnum rows
     auto buildUnlockedQualityRow = [&](const char* instName,
@@ -1895,36 +2119,53 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
         static_cast<fb::DataContainer*>(fpsRef),             // 4. Limit FPS
         static_cast<fb::DataContainer*>(antiLag2Ref),        // 5a. AMD Anti-Lag 2 (optional, detected-only)
         static_cast<fb::DataContainer*>(nvidiaReflexRef),    // 5b. NVIDIA Reflex (optional, detected-only)
-        static_cast<fb::DataContainer*>(resScaleRef),        // 6. Resolution Scale
-        rowGamma,                                            // 6. Gamma Correction
-        static_cast<fb::DataContainer*>(presetRef),          // 7. Graphics Preset
-        static_cast<fb::DataContainer*>(aaRef),              // 8. Anti-Aliasing
-        rowTexQuality,                                       // 9. Texture Quality
-        rowMeshQuality,                                      // 10. Mesh Quality
-        rowShadowLevel,                                      // 11. Lighting Quality
-        rowHeadlights,                                       // 12. Headlight Shadows
-        rowReflection,                                       // 13. Reflection Quality
-        rowEffects,                                          // 14. Effects Quality
-        rowTerrainQuality,                                   // 15. Terrain Quality
-        rowUndergrowthQuality,                               // 16. Undergrowth Quality
-        rowAmbientOcc,                                       // 17. Ambient Occlusion
-        rowMotionBlur,                                       // 18. Motion Blur
-        static_cast<fb::DataContainer*>(tonemapRef),         // 19. Tonemapper
-        rowReset,                                            // 20. Reset to Default
+        static_cast<fb::DataContainer*>(presetRef),          // 6. Graphics Preset
+        static_cast<fb::DataContainer*>(aaRef),              // 7. Anti-Aliasing
+        static_cast<fb::DataContainer*>(upscalerPresetRef),  // 8. Upscaler Quality
+        static_cast<fb::DataContainer*>(resScaleRef),        // 9. Resolution Scale
+        static_cast<fb::DataContainer*>(sharpnessRef),       // 10. Sharpness
+        rowTexQuality,                                       // 11. Texture Quality
+        rowMeshQuality,                                      // 12. Mesh Quality
+        rowShadowLevel,                                      // 13. Lighting Quality
+        rowHeadlights,                                       // 14. Headlight Shadows
+        rowReflection,                                       // 15. Reflection Quality
+        rowEffects,                                          // 16. Effects Quality
+        rowTerrainQuality,                                   // 17. Terrain Quality
+        rowUndergrowthQuality,                               // 18. Undergrowth Quality
+        rowAmbientOcc,                                       // 19. Ambient Occlusion
+        rowMotionBlur,                                       // 20. Motion Blur
+        static_cast<fb::DataContainer*>(tonemapRef),         // 21. Tonemapper
+        rowReset,                                            // 22. Reset to Default
     };
 
     std::vector<fb::LinkConnection> finalLinks;
     finalLinks.reserve(std::size(desiredRows) + nonMenuLinks.size());
     std::vector<fb::DataContainer*> orderedDisplayRows;
+    std::vector<bool> displayRowHidden;
+    std::vector<size_t> displayRowVisibleIdx;
     orderedDisplayRows.reserve(std::size(desiredRows));
+    displayRowHidden.reserve(std::size(desiredRows));
+    displayRowVisibleIdx.reserve(std::size(desiredRows));
+    const Config initCfg = Config::Get();
+    const bool showUpscalerPreset = IsFidelityFxTemporalUpscaler(initCfg.antiAliasing);
+    const bool showResScale = !showUpscalerPreset;
+    const bool showSharpness =
+        IsSharpnessApplicable(initCfg.antiAliasing, initCfg.resolutionScale);
     size_t visibleIdx = 0;
     for (fb::DataContainer* row : desiredRows) {
         if (!row) {
             continue;
         }
-        const float offsetY = 4.0f + 72.0f * static_cast<float>(visibleIdx++);
+        const bool isHiddenRow =
+            (!showUpscalerPreset && row == static_cast<fb::DataContainer*>(upscalerPresetRef)) ||
+            (!showResScale && row == static_cast<fb::DataContainer*>(resScaleRef)) ||
+            (!showSharpness && row == static_cast<fb::DataContainer*>(sharpnessRef));
+        const size_t rowVisIdx = isHiddenRow ? visibleIdx : visibleIdx++;
+        const float offsetY = 4.0f + 72.0f * static_cast<float>(rowVisIdx);
         WriteFieldSafe<float>(reinterpret_cast<uintptr_t>(row) + 0x138, offsetY);
         orderedDisplayRows.push_back(row);
+        displayRowHidden.push_back(isHiddenRow);
+        displayRowVisibleIdx.push_back(rowVisIdx);
         finalLinks.push_back(fb::LinkConnection{
             reinterpret_cast<fb::DataContainer*>(subMenuObj),
             row,
@@ -1934,13 +2175,42 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     }
     finalLinks.insert(finalLinks.end(), nonMenuLinks.begin(), nonMenuLinks.end());
 
-    AppendCascadeSequenceConnections(seqEntityData, orderedDisplayRows, newProps);
+    std::vector<void*> cascadeFlashTracks;
+    std::vector<void*> cascadeAlphaTracks;
+    AppendDynamicDisplayCascadeConnections(
+        seqEntityData,
+        orderedDisplayRows,
+        displayRowHidden,
+        displayRowVisibleIdx,
+        newProps,
+        cascadeFlashTracks,
+        cascadeAlphaTracks);
+
+    g_displaySubMenuData.store(reinterpret_cast<const void*>(subMenuObj), std::memory_order_release);
+    g_upscalerPresetRowRef.store(upscalerPresetRef, std::memory_order_release);
+    g_resScaleRowRef.store(resScaleRef, std::memory_order_release);
+    g_sharpnessRowRef.store(sharpnessRef, std::memory_order_release);
+    AcquireSRWLockExclusive(&g_uiLock);
+    g_displayOrderedRowRefs.fill(nullptr);
+    g_displayCascadeFlashTracks.fill(nullptr);
+    g_displayCascadeAlphaTracks.fill(nullptr);
+    const size_t copyRowCount = std::min(orderedDisplayRows.size(), kMaxDisplayMenuRows);
+    for (size_t i = 0; i < copyRowCount; ++i) {
+        g_displayOrderedRowRefs[i] = orderedDisplayRows[i];
+        g_displayCascadeFlashTracks[i] = cascadeFlashTracks[i];
+        g_displayCascadeAlphaTracks[i] = cascadeAlphaTracks[i];
+    }
+    g_displayOrderedRowCount = copyRowCount;
+    ReleaseSRWLockExclusive(&g_uiLock);
 
     // Keep TopArrow & BottomArrow (the last 2 bitmap elements in Buttons.Elements) on top at the end
     std::vector<void*> newElems;
     newElems.reserve(elemCount + addedElemRefs.size());
     const size_t insertBeforeArrows = (elemCount >= 2) ? (elemCount - 2) : elemCount;
     for (size_t i = 0; i < insertBeforeArrows; ++i) {
+        if (layerElems[i] == rowGamma) {
+            continue;
+        }
         newElems.push_back(layerElems[i]);
     }
     newElems.insert(newElems.end(), addedElemRefs.begin(), addedElemRefs.end());
@@ -1948,7 +2218,15 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
         newElems.push_back(layerElems[i]);
     }
 
-    std::vector<void*> newComps(comps, comps + compCount);
+    std::vector<void*> newComps;
+    newComps.reserve(compCount + addedComps.size());
+    for (size_t i = 0; i < compCount; ++i) {
+        if (comps[i] == templateSliderIface ||
+            (gammaOldFloatEnt && comps[i] == gammaOldFloatEnt)) {
+            continue;
+        }
+        newComps.push_back(comps[i]);
+    }
     newComps.insert(newComps.end(), addedComps.begin(), addedComps.end());
 
     void** elemsArr = AllocFbArray(newElems.data(), newElems.size());
@@ -1966,11 +2244,10 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, linksArr);
     WriteFieldSafe<EventConnection*>(bpAddr + 0x38, eventsArr);
 
-    if (!g_loggedRebuildPc.exchange(true, std::memory_order_acq_rel)) {
-        log::Info("SettingsMenuMod: rebuilt PC SETTINGS with %zu ordered rows.", visibleIdx);
-    } else {
-        log::Debug("SettingsMenuMod: rebuilt PC SETTINGS with %zu ordered rows.", visibleIdx);
-    }
+    LogOnceOrDebug(
+        g_loggedRebuildPc,
+        "SettingsMenuMod: rebuilt PC SETTINGS with %zu ordered rows.",
+        visibleIdx);
 }
 
 // ============================================================================
@@ -1978,32 +2255,22 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
 // ============================================================================
 
 void PatchSubMenuSettingsAudioWidget(uintptr_t bpAddr) {
-    uintptr_t subMenuObj = 0;
-    if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleUserPtr(subMenuObj)) {
+    SubMenuBlueprintView view{};
+    if (!ReadSubMenuBlueprintView(bpAddr, view, 1, false, false)) {
         return;
     }
-
-    void* const* layers = nullptr;
-    const size_t layerCount = ReadFbArraySpan<void*>(subMenuObj + 0x20, layers);
-    void* const* comps = nullptr;
-    const size_t compCount = ReadFbArraySpan<void*>(subMenuObj + 0x30, comps);
-    const fb::PropertyConnection* origProps = nullptr;
-    const size_t propCount = ReadFbArraySpan<fb::PropertyConnection>(bpAddr + 0x18, origProps);
-    const fb::LinkConnection* origLinks = nullptr;
-    const size_t linkCount = ReadFbArraySpan<fb::LinkConnection>(bpAddr + 0x20, origLinks);
-    const EventConnection* origEvents = nullptr;
-    const size_t eventCount = ReadFbArraySpan<EventConnection>(bpAddr + 0x38, origEvents);
-
-    if (layerCount == 0 || !layers || !layers[0] || compCount == 0 || !comps || linkCount == 0 || !origLinks) {
-        return;
-    }
-
-    const auto buttonsLayerAddr = reinterpret_cast<uintptr_t>(layers[0]);
-    void* const* layerElems = nullptr;
-    const size_t elemCount = ReadFbArraySpan<void*>(buttonsLayerAddr + 0x20, layerElems);
-    if (elemCount == 0 || !layerElems) {
-        return;
-    }
+    const uintptr_t subMenuObj = view.subMenuObj;
+    const uintptr_t buttonsLayerAddr = view.buttonsLayerAddr;
+    void* const* layerElems = view.layerElems;
+    const size_t elemCount = view.elemCount;
+    void* const* comps = view.comps;
+    const size_t compCount = view.compCount;
+    const fb::PropertyConnection* origProps = view.origProps;
+    const size_t propCount = view.propCount;
+    const fb::LinkConnection* origLinks = view.origLinks;
+    const size_t linkCount = view.linkCount;
+    const EventConnection* origEvents = view.origEvents;
+    const size_t eventCount = view.eventCount;
 
     fb::DataContainer* rowMusicVol    = nullptr;
     fb::DataContainer* rowFxVol       = nullptr;
@@ -2107,15 +2374,11 @@ void PatchSubMenuSettingsAudioWidget(uintptr_t bpAddr) {
     const Config liveCfg = Config::Get();
 
     void* masterVolRef = CloneWidgetRef(rowMusicVol, "ru_master_volume");
-    void* masterVolIface = CloneDataContainer(musicSliderIface, 0x38);
-    if (masterVolIface) {
-        const auto mviAddr = reinterpret_cast<uintptr_t>(masterVolIface);
-        *reinterpret_cast<const char**>(mviAddr + 0x18) = "ID_MENU_CONTENT_AUDIO_MASTERVOL";
-        *reinterpret_cast<const char**>(mviAddr + 0x20) = "ID_MENU_CONTENT_AUDIO_MASTERVOL_HELPTEXT";
-        *reinterpret_cast<float*>(mviAddr + 0x28) = 0.0f;
-        *reinterpret_cast<float*>(mviAddr + 0x2C) = 1.0f;
-        *reinterpret_cast<float*>(mviAddr + 0x30) = MasterVolumeToSliderNorm(liveCfg.masterVolume);
-    }
+    void* masterVolIface = CreateSliderInterfaceData(
+        musicSliderIface,
+        "ID_MENU_CONTENT_AUDIO_MASTERVOL",
+        "ID_MENU_CONTENT_AUDIO_MASTERVOL_HELPTEXT",
+        MasterVolumeToSliderNorm(liveCfg.masterVolume));
 
     void* speakersRef = CloneWidgetRef(selectorTemplateRef, "ru_speakers");
     void* speakersIface = CreateSelectorListInterfaceData(
@@ -2254,740 +2517,10 @@ void PatchSubMenuSettingsAudioWidget(uintptr_t bpAddr) {
     WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, propsArr);
     WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, linksArr);
 
-    if (!g_loggedRebuildAudio.exchange(true, std::memory_order_acq_rel)) {
-        log::Info("SettingsMenuMod: rebuilt AUDIO settings with Master Volume & Speakers (%zu Win32 rows).", visibleIdx);
-    } else {
-        log::Debug("SettingsMenuMod: rebuilt AUDIO settings with Master Volume & Speakers (%zu Win32 rows).", visibleIdx);
-    }
-}
-
-// ============================================================================
-// 4. Patch EXTRAS Easter Egg (SubMenuExtraWidget + SubMenuExtraContainerWidget)
-// ============================================================================
-
-void PatchSubMenuExtraWidget(uintptr_t bpAddr) {
-    uintptr_t subMenuObj = 0;
-    uintptr_t ifaceDesc  = 0;
-    if (!SafeReadPtr(bpAddr + 0x40, subMenuObj) || !IsPlausibleUserPtr(subMenuObj) ||
-        !SafeReadPtr(bpAddr + 0x28, ifaceDesc) || !IsPlausibleUserPtr(ifaceDesc)) {
-        return;
-    }
-
-    void* const* comps = nullptr;
-    const size_t compCount = ReadFbArraySpan<void*>(subMenuObj + 0x30, comps);
-    const fb::LinkConnection* origLinks = nullptr;
-    const size_t linkCount = ReadFbArraySpan<fb::LinkConnection>(bpAddr + 0x20, origLinks);
-    if (compCount == 0 || !comps || linkCount == 0 || !origLinks) {
-        return;
-    }
-
-    // Find CREDITS button (Obj[4], UIMenuButtonInterfaceWithInfoEntityData)
-    const void* creditsBtn = nullptr;
-    for (size_t i = 0; i < linkCount; ++i) {
-        if (origLinks[i].source == reinterpret_cast<const void*>(subMenuObj) &&
-            origLinks[i].sourceFieldId == kLink_ButtonInterfaces && origLinks[i].target) {
-            const char* labelSid = nullptr;
-            if (SafeReadCStr(reinterpret_cast<uintptr_t>(origLinks[i].target) + 0x18, labelSid) &&
-                labelSid && std::strcmp(labelSid, "ID_MENU_BUTTON_CREDITS") == 0) {
-                creditsBtn = origLinks[i].target;
-                break;
-            }
-        }
-    }
-    if (!creditsBtn) {
-        return;
-    }
-
-    void* unleashedBtn = CloneDataContainer(creditsBtn, 0x50);
-    if (!unleashedBtn) {
-        return;
-    }
-    const auto btnAddr = reinterpret_cast<uintptr_t>(unleashedBtn);
-    *reinterpret_cast<const char**>(btnAddr + 0x18) = "ID_RU_EXTRAS_BTN";
-    *reinterpret_cast<uint8_t*>(btnAddr + 0x38) = 1; // Included
-    *reinterpret_cast<uint8_t*>(btnAddr + 0x39) = 1; // Visible (always visible offline & online)
-    *reinterpret_cast<uint8_t*>(btnAddr + 0x3A) = 1; // Selectable
-    *reinterpret_cast<uint8_t*>(btnAddr + 0x3B) = 0; // Locked
-    *reinterpret_cast<uint8_t*>(btnAddr + 0x3C) = 0; // New
-    *reinterpret_cast<const char**>(btnAddr + 0x40) = "ID_RU_EXTRAS_BTN_HELP";
-
-    // Add kLink_RivalsUnleashed to InterfaceDescriptorData::OutputLinks (+0x30)
-    const DynamicLink* origOutLinks = nullptr;
-    const size_t outLinkCount = ReadFbArraySpan<DynamicLink>(ifaceDesc + 0x30, origOutLinks);
-    std::vector<DynamicLink> newOutLinks;
-    if (outLinkCount > 0 && origOutLinks) {
-        newOutLinks.assign(origOutLinks, origOutLinks + outLinkCount);
-    }
-    newOutLinks.push_back(DynamicLink{kLink_RivalsUnleashed});
-
-    // Insert ButtonInterfaces link right after CREDITS, plus SubMenu -> InterfaceDescriptorData
-    std::vector<fb::LinkConnection> newLinks;
-    newLinks.reserve(linkCount + 2);
-    bool insertedAfterCredits = false;
-    for (size_t i = 0; i < linkCount; ++i) {
-        newLinks.push_back(origLinks[i]);
-        if (!insertedAfterCredits &&
-            origLinks[i].source == reinterpret_cast<const void*>(subMenuObj) &&
-            origLinks[i].sourceFieldId == kLink_ButtonInterfaces &&
-            origLinks[i].target == creditsBtn) {
-            newLinks.push_back(fb::LinkConnection{
-                reinterpret_cast<fb::DataContainer*>(subMenuObj),
-                static_cast<fb::DataContainer*>(unleashedBtn),
-                kLink_ButtonInterfaces,
-                0,
-            });
-            insertedAfterCredits = true;
-        }
-    }
-    if (!insertedAfterCredits) {
-        newLinks.push_back(fb::LinkConnection{
-            reinterpret_cast<fb::DataContainer*>(subMenuObj),
-            static_cast<fb::DataContainer*>(unleashedBtn),
-            kLink_ButtonInterfaces,
-            0,
-        });
-    }
-    newLinks.push_back(fb::LinkConnection{
-        static_cast<fb::DataContainer*>(unleashedBtn),
-        reinterpret_cast<fb::DataContainer*>(ifaceDesc),
-        kLink_SubMenu,
-        kLink_RivalsUnleashed,
-    });
-
-    std::vector<void*> newComps(comps, comps + compCount);
-    newComps.push_back(unleashedBtn);
-
-    DynamicLink* outLinksArr = AllocFbArray(newOutLinks.data(), newOutLinks.size());
-    void** compsArr = AllocFbArray(newComps.data(), newComps.size());
-    fb::LinkConnection* linksArr = AllocFbArray(newLinks.data(), newLinks.size());
-    if (!outLinksArr || !compsArr || !linksArr) {
-        return;
-    }
-
-    WriteFieldSafe<DynamicLink*>(ifaceDesc + 0x30, outLinksArr);
-    WriteFieldSafe<void**>(subMenuObj + 0x30, compsArr);
-    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, linksArr);
-
-    if (!g_loggedAddExtrasBtn.exchange(true, std::memory_order_acq_rel)) {
-        log::Info("SettingsMenuMod: added RIVALS UNLEASHED button to EXTRAS.");
-    } else {
-        log::Debug("SettingsMenuMod: added RIVALS UNLEASHED button to EXTRAS.");
-    }
-}
-
-void* FindGettingStartedBlueprintFromManualContainer(uintptr_t manualContainerBpAddr) noexcept {
-    if (!IsPlausibleUserPtr(manualContainerBpAddr)) {
-        return nullptr;
-    }
-    uintptr_t rootObj = 0;
-    if (!SafeReadPtr(manualContainerBpAddr + 0x40, rootObj) || !IsPlausibleUserPtr(rootObj)) {
-        return nullptr;
-    }
-    constexpr uintptr_t widgetRefVft = kVtableWidgetRefEntityData;
-    constexpr uintptr_t widgetBpVft  = kVtableUIWidgetBlueprint;
-
-    void* const* layers = nullptr;
-    const size_t layerCount = ReadFbArraySpan<void*>(rootObj + 0x20, layers);
-    for (size_t li = 0; li < layerCount; ++li) {
-        if (!layers[li]) {
-            continue;
-        }
-        void* const* elems = nullptr;
-        const size_t elemCount = ReadFbArraySpan<void*>(reinterpret_cast<uintptr_t>(layers[li]) + 0x20, elems);
-        for (size_t ei = 0; ei < elemCount; ++ei) {
-            if (!elems[ei]) {
-                continue;
-            }
-            const auto elemAddr = reinterpret_cast<uintptr_t>(elems[ei]);
-            uintptr_t elemVft = 0;
-            uintptr_t childBp = 0;
-            uintptr_t childBpVft = 0;
-            const char* bpName = nullptr;
-            if (SafeReadPtr(elemAddr, elemVft) && elemVft == widgetRefVft &&
-                SafeReadPtr(elemAddr + 0x18, childBp) && IsPlausibleUserPtr(childBp) &&
-                SafeReadPtr(childBp, childBpVft) && childBpVft == widgetBpVft &&
-                SafeReadCStr(childBp + 0x10, bpName) && bpName) {
-                if (std::strstr(bpName, "SubMenuManualGettingStartedWidget") != nullptr) {
-                    return reinterpret_cast<void*>(childBp);
-                }
-            }
-        }
-    }
-    return nullptr;
-}
-
-void* BuildRivalsUnleashedEasterEggBlueprint(const void* gettingStartedBp) {
-    const auto srcBpAddr = reinterpret_cast<uintptr_t>(gettingStartedBp);
-    uintptr_t srcSubMenu = 0;
-    if (!IsPlausibleUserPtr(srcBpAddr) || !SafeReadPtr(srcBpAddr + 0x40, srcSubMenu) || !IsPlausibleUserPtr(srcSubMenu)) {
-        return nullptr;
-    }
-
-    void* const* origLayers = nullptr;
-    const size_t layerCount = ReadFbArraySpan<void*>(srcSubMenu + 0x20, origLayers);
-    void* const* origComps = nullptr;
-    const size_t compCount = ReadFbArraySpan<void*>(srcSubMenu + 0x30, origComps);
-    const fb::PropertyConnection* origProps = nullptr;
-    const size_t propCount = ReadFbArraySpan<fb::PropertyConnection>(srcBpAddr + 0x18, origProps);
-    const fb::LinkConnection* origLinks = nullptr;
-    const size_t linkCount = ReadFbArraySpan<fb::LinkConnection>(srcBpAddr + 0x20, origLinks);
-    const EventConnection* origEvents = nullptr;
-    const size_t eventCount = ReadFbArraySpan<EventConnection>(srcBpAddr + 0x38, origEvents);
-
-    if (layerCount == 0 || !origLayers || !origLayers[0] || compCount == 0 || !origComps ||
-        linkCount == 0 || !origLinks) {
-        return nullptr;
-    }
-
-    void* const* origElems = nullptr;
-    const size_t elemCount = ReadFbArraySpan<void*>(reinterpret_cast<uintptr_t>(origLayers[0]) + 0x20, origElems);
-    if (elemCount == 0 || !origElems || !origElems[0]) {
-        return nullptr;
-    }
-
-    // Collect the 4 chapter button interfaces in link order
-    std::vector<const void*> origBtns;
-    for (size_t i = 0; i < linkCount; ++i) {
-        if (origLinks[i].source == reinterpret_cast<const void*>(srcSubMenu) &&
-            origLinks[i].sourceFieldId == kLink_ButtonInterfaces && origLinks[i].target) {
-            origBtns.push_back(origLinks[i].target);
-        }
-    }
-    if (origBtns.size() < 4) {
-        return nullptr;
-    }
-
-    void* clonedBp = CloneDataContainer(gettingStartedBp, 0x48);
-    void* clonedSubMenu = CloneDataContainer(reinterpret_cast<const void*>(srcSubMenu), 0xE0);
-    void* clonedLayer = CloneDataContainer(origLayers[0], 0x68);
-    void* clonedBtnListRef = CloneDataContainer(origElems[0], 0x170);
-    if (!clonedBp || !clonedSubMenu || !clonedLayer || !clonedBtnListRef) {
-        return nullptr;
-    }
-
-    *reinterpret_cast<const char**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x10) =
-        "UI/Menu/Settings/Manual/SubMenuRivalsUnleashedWidget";
-    *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x40) = clonedSubMenu;
-
-    const auto subAddr = reinterpret_cast<uintptr_t>(clonedSubMenu);
-    *reinterpret_cast<const char**>(subAddr + 0xB8) = "ID_RU_EXTRAS_TITLE"; // HeadingStringId
-    *reinterpret_cast<uint8_t*>(subAddr + 0xD0) = 1; // UseInstantReturnToParent = true
-
-    constexpr struct ChapterDef {
-        const char* titleSid;
-        const char* bodySid;
-    } kChapters[4] = {
-        {"ID_RU_CH1_TITLE", "ID_RU_CH1_BODY"},
-        {"ID_RU_CH2_TITLE", "ID_RU_CH2_BODY"},
-        {"ID_RU_CH3_TITLE", "ID_RU_CH3_BODY"},
-        {"ID_RU_CH4_TITLE", "ID_RU_CH4_BODY"},
-    };
-
-    void* clonedBtns[4]{};
-    for (size_t i = 0; i < 4; ++i) {
-        clonedBtns[i] = CloneDataContainer(origBtns[i], 0x50);
-        if (!clonedBtns[i]) {
-            return nullptr;
-        }
-        const auto bAddr = reinterpret_cast<uintptr_t>(clonedBtns[i]);
-        *reinterpret_cast<const char**>(bAddr + 0x18) = kChapters[i].titleSid;
-        *reinterpret_cast<uint8_t*>(bAddr + 0x38) = 1; // Included
-        *reinterpret_cast<uint8_t*>(bAddr + 0x39) = 1; // Visible
-        *reinterpret_cast<uint8_t*>(bAddr + 0x3A) = 1; // Selectable
-        *reinterpret_cast<uint8_t*>(bAddr + 0x3B) = 0; // Locked
-        *reinterpret_cast<uint8_t*>(bAddr + 0x3C) = 0; // New
-        *reinterpret_cast<const char**>(bAddr + 0x40) = kChapters[i].bodySid;
-    }
-
-    auto remapPtr = [&](fb::DataContainer* p) -> fb::DataContainer* {
-        const void* raw = p;
-        if (raw == reinterpret_cast<const void*>(srcSubMenu)) {
-            return static_cast<fb::DataContainer*>(clonedSubMenu);
-        }
-        if (raw == origLayers[0]) {
-            return static_cast<fb::DataContainer*>(clonedLayer);
-        }
-        if (raw == origElems[0]) {
-            return static_cast<fb::DataContainer*>(clonedBtnListRef);
-        }
-        for (size_t i = 0; i < 4; ++i) {
-            if (raw == origBtns[i]) {
-                return static_cast<fb::DataContainer*>(clonedBtns[i]);
-            }
-        }
-        return p;
-    };
-
-    void* singleElem[1]{clonedBtnListRef};
-    void* singleLayer[1]{clonedLayer};
-    void** layerElemsArr = AllocFbArray(singleElem, 1);
-    void** subLayersArr = AllocFbArray(singleLayer, 1);
-    if (!layerElemsArr || !subLayersArr) {
-        return nullptr;
-    }
-    *reinterpret_cast<void***>(reinterpret_cast<uintptr_t>(clonedLayer) + 0x20) = layerElemsArr;
-    *reinterpret_cast<void***>(subAddr + 0x20) = subLayersArr;
-
-    std::vector<void*> newComps(origComps, origComps + compCount);
-    for (void*& c : newComps) {
-        c = remapPtr(static_cast<fb::DataContainer*>(c));
-    }
-    void** compsArr = AllocFbArray(newComps.data(), newComps.size());
-    if (!compsArr) {
-        return nullptr;
-    }
-    *reinterpret_cast<void***>(subAddr + 0x30) = compsArr;
-
-    if (propCount > 0 && origProps) {
-        std::vector<fb::PropertyConnection> newProps(origProps, origProps + propCount);
-        for (auto& pc : newProps) {
-            pc.source = remapPtr(pc.source);
-            pc.target = remapPtr(pc.target);
-        }
-        fb::PropertyConnection* propsArr = AllocFbArray(newProps.data(), newProps.size());
-        if (!propsArr) {
-            return nullptr;
-        }
-        *reinterpret_cast<fb::PropertyConnection**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x18) = propsArr;
-    }
-
-    std::vector<fb::LinkConnection> newLinks;
-    newLinks.reserve(linkCount);
-    for (size_t i = 0; i < linkCount; ++i) {
-        fb::LinkConnection lc = origLinks[i];
-        // Skip any extra ButtonInterfaces beyond our 4 chapters
-        if (lc.source == reinterpret_cast<const void*>(srcSubMenu) && lc.sourceFieldId == kLink_ButtonInterfaces) {
-            bool isOneOfFour = false;
-            for (size_t k = 0; k < 4; ++k) {
-                if (lc.target == origBtns[k]) {
-                    isOneOfFour = true;
-                    break;
-                }
-            }
-            if (!isOneOfFour) {
-                continue;
-            }
-        }
-        lc.source = remapPtr(lc.source);
-        lc.target = remapPtr(lc.target);
-        newLinks.push_back(lc);
-    }
-    fb::LinkConnection* linksArr = AllocFbArray(newLinks.data(), newLinks.size());
-    if (!linksArr) {
-        return nullptr;
-    }
-    *reinterpret_cast<fb::LinkConnection**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x20) = linksArr;
-
-    if (eventCount > 0 && origEvents) {
-        std::vector<EventConnection> newEvents(origEvents, origEvents + eventCount);
-        for (auto& ec : newEvents) {
-            ec.source = remapPtr(ec.source);
-            ec.target = remapPtr(ec.target);
-        }
-        EventConnection* eventsArr = AllocFbArray(newEvents.data(), newEvents.size());
-        if (!eventsArr) {
-            return nullptr;
-        }
-        *reinterpret_cast<EventConnection**>(reinterpret_cast<uintptr_t>(clonedBp) + 0x38) = eventsArr;
-    }
-
-    return clonedBp;
-}
-
-void EnsureBlueprintPatchedOnce(uintptr_t bpAddr);
-
-void PatchSubMenuExtraContainerWidget(uintptr_t bpAddr) {
-    uintptr_t rootObj = 0;
-    if (!SafeReadPtr(bpAddr + 0x40, rootObj) || !IsPlausibleUserPtr(rootObj)) {
-        return;
-    }
-
-    void* const* layers = nullptr;
-    const size_t layerCount = ReadFbArraySpan<void*>(rootObj + 0x20, layers);
-    const fb::PropertyConnection* origProps = nullptr;
-    const size_t propCount = ReadFbArraySpan<fb::PropertyConnection>(bpAddr + 0x18, origProps);
-    const fb::LinkConnection* origLinks = nullptr;
-    const size_t linkCount = ReadFbArraySpan<fb::LinkConnection>(bpAddr + 0x20, origLinks);
-
-    if (layerCount == 0 || !layers || !layers[0] || propCount == 0 || !origProps || linkCount == 0 || !origLinks) {
-        return;
-    }
-
-    const auto menusLayerAddr = reinterpret_cast<uintptr_t>(layers[0]);
-    void* const* elems = nullptr;
-    const size_t elemCount = ReadFbArraySpan<void*>(menusLayerAddr + 0x20, elems);
-    if (elemCount == 0 || !elems) {
-        return;
-    }
-
-    fb::DataContainer* extrasRef = nullptr;
-    fb::DataContainer* manualRef = nullptr;
-    for (size_t i = 0; i < linkCount; ++i) {
-        if (origLinks[i].sourceFieldId == kLink_Manual && origLinks[i].source && origLinks[i].target) {
-            extrasRef = origLinks[i].source;
-            manualRef = origLinks[i].target;
-            break;
-        }
-    }
-    if (!extrasRef || !manualRef) {
-        return;
-    }
-
-    // Ensure child SubMenuExtraWidget is patched first so its OutputLinks has kLink_RivalsUnleashed.
-    uintptr_t extrasChildBp = 0;
-    if (SafeReadPtr(reinterpret_cast<uintptr_t>(extrasRef) + 0x18, extrasChildBp) && IsPlausibleUserPtr(extrasChildBp)) {
-        EnsureBlueprintPatchedOnce(extrasChildBp);
-    }
-
-    // Always resolve SubMenuManualGettingStartedWidget fresh from manualRef inside the active compartment first.
-    void* gettingStartedBp = nullptr;
-    uintptr_t manualContainerBp = 0;
-    if (SafeReadPtr(reinterpret_cast<uintptr_t>(manualRef) + 0x18, manualContainerBp) &&
-        IsPlausibleUserPtr(manualContainerBp)) {
-        gettingStartedBp = FindGettingStartedBlueprintFromManualContainer(manualContainerBp);
-        if (gettingStartedBp) {
-            g_cachedGettingStartedBp.store(gettingStartedBp, std::memory_order_release);
-        }
-    }
-    if (!gettingStartedBp) {
-        void* cached = g_cachedGettingStartedBp.load(std::memory_order_acquire);
-        const auto cachedAddr = reinterpret_cast<uintptr_t>(cached);
-        constexpr uintptr_t widgetBpVft = kVtableUIWidgetBlueprint;
-        uintptr_t cachedVft = 0;
-        const char* cachedName = nullptr;
-        if (IsPlausibleUserPtr(cachedAddr) &&
-            SafeReadPtr(cachedAddr, cachedVft) && cachedVft == widgetBpVft &&
-            SafeReadCStr(cachedAddr + 0x10, cachedName) &&
-            MatchSuffixIgnoreCase(cachedName, "UI/Menu/Settings/Manual/SubMenuManualGettingStartedWidget")) {
-            gettingStartedBp = cached;
-        }
-    }
-    if (!gettingStartedBp) {
-        log::Warn("SettingsMenuMod: SubMenuManualGettingStartedWidget not found for EXTRAS page.");
-        return;
-    }
-
-    // Locate Obj[13:SwitchPropertyStringEntityData]
-    fb::DataContainer* switchPropObj = nullptr;
-    for (size_t i = 0; i < propCount; ++i) {
-        if (origProps[i].source == manualRef && origProps[i].sourceFieldId == kProp_InfoText) {
-            switchPropObj = origProps[i].target;
-            break;
-        }
-    }
-    if (!switchPropObj) {
-        return;
-    }
-
-    void* unleashedPageBp = BuildRivalsUnleashedEasterEggBlueprint(gettingStartedBp);
-    void* unleashedRef = CloneWidgetRef(manualRef, "unleashed", unleashedPageBp);
-    if (!unleashedPageBp || !unleashedRef) {
-        return;
-    }
-
-    // Expand SwitchPropertyStringEntityData::StringProperties (+0x18) from 2 ("Extras", "Manual") to 3 (+"Unleashed")
-    const auto switchAddr = reinterpret_cast<uintptr_t>(switchPropObj);
-    const char* const* origStrProps = nullptr;
-    const size_t strPropCount = ReadFbArraySpan<const char*>(switchAddr + 0x18, origStrProps);
-    const char** strPropsArr = nullptr;
-    const bool expandStrProps = (strPropCount == 2 && origStrProps);
-    if (expandStrProps) {
-        const char* newStrProps[3]{origStrProps[0], origStrProps[1], "Unleashed"};
-        strPropsArr = AllocFbArray(newStrProps, 3);
-    }
-
-    std::vector<void*> newElems(elems, elems + elemCount);
-    newElems.push_back(unleashedRef);
-
-    std::vector<fb::PropertyConnection> newProps(origProps, origProps + propCount);
-    newProps.push_back(fb::PropertyConnection{
-        static_cast<fb::DataContainer*>(unleashedRef),
-        switchPropObj,
-        kProp_InfoText,
-        kProp_SwitchIn2, // "In2" (0x2B534105)
-        false,
-    });
-
-    std::vector<fb::LinkConnection> newLinks(origLinks, origLinks + linkCount);
-    newLinks.push_back(fb::LinkConnection{
-        extrasRef,
-        static_cast<fb::DataContainer*>(unleashedRef),
-        kLink_RivalsUnleashed,
-        0,
-    });
-
-    void** elemsArr = AllocFbArray(newElems.data(), newElems.size());
-    fb::PropertyConnection* propsArr = AllocFbArray(newProps.data(), newProps.size());
-    fb::LinkConnection* linksArr = AllocFbArray(newLinks.data(), newLinks.size());
-    if ((expandStrProps && !strPropsArr) || !elemsArr || !propsArr || !linksArr) {
-        return;
-    }
-
-    if (expandStrProps) {
-        WriteFieldSafe<const char**>(switchAddr + 0x18, strPropsArr);
-    }
-    WriteFieldSafe<void**>(menusLayerAddr + 0x20, elemsArr);
-    WriteFieldSafe<fb::PropertyConnection*>(bpAddr + 0x18, propsArr);
-    WriteFieldSafe<fb::LinkConnection*>(bpAddr + 0x20, linksArr);
-
-    if (!g_loggedWireExtrasPage.exchange(true, std::memory_order_acq_rel)) {
-        log::Info("SettingsMenuMod: wired RIVALS UNLEASHED 4-chapter page into SubMenuExtraContainerWidget.");
-    } else {
-        log::Debug("SettingsMenuMod: wired RIVALS UNLEASHED 4-chapter page into SubMenuExtraContainerWidget.");
-    }
-}
-
-// ============================================================================
-// Gamepad Configuration Diagram (UI/Menu/Settings/SubMenuSettingsXBOX360Widget)
-// ============================================================================
-// Shipped XBOX360Widget authors OBJ[12] ("L3") with UIElementEntityData::Color.Alpha
-// (+0x60) = 0.0f so vanilla "None" is invisible, and XBOX360Controller.dds has no
-// baked dotted leader line for L3. We:
-//   1. Un-hide L3 by setting Color.Alpha (+0x60) = 1.0f when L3 Photo Mode is active
-//      (0.0f when R3 or Off is selected), copy R3's FrontEndControllers 30pt FontStyle
-//      (+0x100) onto L3, and rewrite L3/R3 String (+0x120) -> ID_RU_CTRL_PAD_{L3,R3}.
-//   2. Synthesize 23 permanent RaceUIElementFillEntityData dots (1 center stick marker
-//      5x5 + 15 diagonal 45-deg dots + 7 horizontal dots, matching R3's exact 3x3 / 9px
-//      pitch in 800x500 widget coords) into OBJ[18] UIElementLayerEntityData::Elements.
-//      UIElementColor::evaluate (0x140390A80) reads m_data + 0x60 live every frame, so
-//      toggling Color.Alpha live shows/hides the entire L3 leader with zero extra hooks.
-struct Xbox360DotSpec {
-    float x;
-    float y;
-    float w;
-    float h;
-    const char* name;
-};
-
-// Measured in 800x500 widget space from ui/textures/generic/settings/xbox360 (512x256 DXT5):
-// Left Stick cap center = (188.7, 316.7), 45-deg bend = (94.4, 411.0), leftmost dot = (28.0, 411.0),
-// matching LS ("Steering", Offset.Y=293, line Y=317 = Offset.Y+24) and L3 (Offset.Y=387, line Y=411).
-constexpr Xbox360DotSpec kXbox360L3DotSpecs[kXbox360L3DotCount] = {
-    {186.20f, 314.20f, 5.0f, 5.0f, "RuL3Dot00"}, // Left Stick center marker (matches R3 center dot)
-    {180.91f, 321.49f, 3.0f, 3.0f, "RuL3Dot01"},
-    {174.63f, 327.77f, 3.0f, 3.0f, "RuL3Dot02"},
-    {168.34f, 334.06f, 3.0f, 3.0f, "RuL3Dot03"},
-    {162.05f, 340.35f, 3.0f, 3.0f, "RuL3Dot04"},
-    {155.77f, 346.63f, 3.0f, 3.0f, "RuL3Dot05"},
-    {149.48f, 352.92f, 3.0f, 3.0f, "RuL3Dot06"},
-    {143.19f, 359.21f, 3.0f, 3.0f, "RuL3Dot07"},
-    {136.91f, 365.49f, 3.0f, 3.0f, "RuL3Dot08"},
-    {130.62f, 371.78f, 3.0f, 3.0f, "RuL3Dot09"},
-    {124.33f, 378.07f, 3.0f, 3.0f, "RuL3Dot10"},
-    {118.05f, 384.35f, 3.0f, 3.0f, "RuL3Dot11"},
-    {111.76f, 390.64f, 3.0f, 3.0f, "RuL3Dot12"},
-    {105.47f, 396.93f, 3.0f, 3.0f, "RuL3Dot13"},
-    { 99.19f, 403.21f, 3.0f, 3.0f, "RuL3Dot14"},
-    { 92.90f, 409.50f, 3.0f, 3.0f, "RuL3Dot15"}, // 45-deg corner
-    { 83.41f, 409.50f, 3.0f, 3.0f, "RuL3Dot16"},
-    { 73.93f, 409.50f, 3.0f, 3.0f, "RuL3Dot17"},
-    { 64.44f, 409.50f, 3.0f, 3.0f, "RuL3Dot18"},
-    { 54.96f, 409.50f, 3.0f, 3.0f, "RuL3Dot19"},
-    { 45.47f, 409.50f, 3.0f, 3.0f, "RuL3Dot20"},
-    { 35.99f, 409.50f, 3.0f, 3.0f, "RuL3Dot21"},
-    { 26.50f, 409.50f, 3.0f, 3.0f, "RuL3Dot22"}, // Leftmost dot (X=28.0 center, matching LS/DUp)
-};
-
-bool EnsureXbox360L3LeaderDots(uintptr_t l3TemplateElem, bool l3Active) noexcept {
-    if (l3TemplateElem == 0) {
-        return false;
-    }
-    if (g_xbox360L3DotDataPtrs[0].load(std::memory_order_acquire) != nullptr) {
-        return true;
-    }
-
-    ScopedBlueprintCs cs;
-    if (g_xbox360L3DotDataPtrs[0].load(std::memory_order_acquire) != nullptr) {
-        return true;
-    }
-
-    constexpr uintptr_t fillVft = kVtableRaceFillEntityData;
-    const char* const emptyCStr = GetEmptyFbCString();
-
-    bool allAllocated = true;
-    std::array<void*, kXbox360L3DotCount> built{};
-    for (size_t i = 0; i < kXbox360L3DotCount; ++i) {
-        // RaceUIElementFillEntityData (size 0x100) has zero extra fields beyond RaceUIElementEntityData;
-        // cloning the first 0x100 bytes from OBJ[12] copies exact transform/color/tint/scale defaults.
-        void* dot = CloneDataContainer(reinterpret_cast<const void*>(l3TemplateElem), 0x100);
-        if (!dot) {
-            allAllocated = false;
-            break;
-        }
-        const auto dAddr = reinterpret_cast<uintptr_t>(dot);
-        const auto& spec = kXbox360L3DotSpecs[i];
-        const float dotAlpha = l3Active ? (i == 0 ? 1.0f : 0.92f) : 0.0f;
-
-        *reinterpret_cast<uintptr_t*>(dAddr + 0x00ULL)   = fillVft;
-        *reinterpret_cast<uint32_t*>(dAddr + 0x10ULL)    = 0U;                     // Flags
-        *reinterpret_cast<const char**>(dAddr + 0x18ULL) = spec.name;              // InstanceName
-        *reinterpret_cast<const char**>(dAddr + 0x48ULL) = emptyCStr;              // Transform.PropertyName
-        *reinterpret_cast<float*>(dAddr + 0x50ULL)       = 1.0f;                   // Color.Rgb.x
-        *reinterpret_cast<float*>(dAddr + 0x54ULL)       = 1.0f;                   // Color.Rgb.y
-        *reinterpret_cast<float*>(dAddr + 0x58ULL)       = 1.0f;                   // Color.Rgb.z
-        *reinterpret_cast<float*>(dAddr + 0x60ULL)       = dotAlpha;               // Color.Alpha (live-read)
-        *reinterpret_cast<const char**>(dAddr + 0x68ULL) = emptyCStr;              // Color.PropertyName
-        *reinterpret_cast<uint32_t*>(dAddr + 0x90ULL)    = Fnv1Hash32(spec.name);  // InstanceNameHash
-        *reinterpret_cast<float*>(dAddr + 0x94ULL)       = spec.w;                 // Size.X
-        *reinterpret_cast<float*>(dAddr + 0x98ULL)       = spec.h;                 // Size.Y
-        *reinterpret_cast<int32_t*>(dAddr + 0x9CULL)     = 0;                      // UILayoutMode_AnchorOffset
-        *reinterpret_cast<float*>(dAddr + 0xA0ULL)       = spec.x;                 // Offset.X
-        *reinterpret_cast<float*>(dAddr + 0xA4ULL)       = spec.y;                 // Offset.Y
-        *reinterpret_cast<float*>(dAddr + 0xA8ULL)       = 0.0f;                   // Anchor.X
-        *reinterpret_cast<float*>(dAddr + 0xACULL)       = 0.0f;                   // Anchor.Y
-        *reinterpret_cast<uint8_t*>(dAddr + 0xC8ULL)     = 1U;                     // Visible = true
-        *reinterpret_cast<float*>(dAddr + 0xD0ULL)       = 1.0f;                   // Tint.x
-        *reinterpret_cast<float*>(dAddr + 0xD4ULL)       = 1.0f;                   // Tint.y
-        *reinterpret_cast<float*>(dAddr + 0xD8ULL)       = 1.0f;                   // Tint.z
-        *reinterpret_cast<float*>(dAddr + 0xE0ULL)       = 1.0f;                   // Scale.x
-        *reinterpret_cast<float*>(dAddr + 0xE4ULL)       = 1.0f;                   // Scale.y
-        *reinterpret_cast<float*>(dAddr + 0xE8ULL)       = 1.0f;                   // Scale.z
-        *reinterpret_cast<float*>(dAddr + 0xF0ULL)       = 1.0f;                   // RaceUIElementEntityData::Alpha
-        *reinterpret_cast<int32_t*>(dAddr + 0xF4ULL)     = 1;                      // UIElementBlendType_AlphaBlend
-        built[i] = dot;
-    }
-
-    if (allAllocated) {
-        // Store index 1..N-1 first, then index 0 with release semantics as the published sentinel.
-        for (size_t i = 1; i < kXbox360L3DotCount; ++i) {
-            g_xbox360L3DotDataPtrs[i].store(built[i], std::memory_order_relaxed);
-        }
-        g_xbox360L3DotDataPtrs[0].store(built[0], std::memory_order_release);
-    }
-
-    return allAllocated;
-}
-
-void PatchSubMenuSettingsXBOX360Widget(uintptr_t bpAddr) {
-    uintptr_t rootObj = 0;
-    if (!SafeReadPtr(bpAddr + 0x40, rootObj) || !IsPlausibleUserPtr(rootObj)) {
-        return;
-    }
-
-    constexpr uintptr_t textFieldVft = kVtableRaceTextFieldEntityData;
-
-    void* const* layers = nullptr;
-    const size_t layerCount = ReadFbArraySpan<void*>(rootObj + 0x20, layers);
-    if (layerCount == 0 || !layers) {
-        return;
-    }
-
-    uintptr_t l3Elem = 0;
-    uintptr_t r3Elem = 0;
-    uintptr_t l3LayerAddr = 0;
-    for (size_t li = 0; li < layerCount; ++li) {
-        if (!layers[li]) {
-            continue;
-        }
-        const auto curLayerAddr = reinterpret_cast<uintptr_t>(layers[li]);
-        void* const* elems = nullptr;
-        const size_t elemCount = ReadFbArraySpan<void*>(curLayerAddr + 0x20, elems);
-        for (size_t ei = 0; ei < elemCount; ++ei) {
-            if (!elems[ei]) {
-                continue;
-            }
-            const auto elemAddr = reinterpret_cast<uintptr_t>(elems[ei]);
-            uintptr_t elemVft = 0;
-            if (!SafeReadPtr(elemAddr, elemVft) || elemVft != textFieldVft) {
-                continue;
-            }
-            const char* instName = nullptr;
-            if (!SafeReadCStr(elemAddr + 0x18, instName) || !instName) {
-                continue;
-            }
-            if (std::strcmp(instName, "L3") == 0) {
-                l3Elem = elemAddr;
-                l3LayerAddr = curLayerAddr;
-            } else if (std::strcmp(instName, "R3") == 0) {
-                r3Elem = elemAddr;
-            }
-        }
-    }
-
-    if (l3Elem == 0) {
-        return;
-    }
-
-    const Config cfg = Config::Get();
-    const bool l3Active = cfg.enablePhotoMode;
-    bool mutated = false;
-    bool dotsInjected = false;
-
-    // Pin refcount before mutating CString (+0x120) / FontStyle (+0x100) / Color.Alpha (+0x60)
-    // so compartment unload never runs ~RaceUIElementTextFieldEntityData.
-    PinDataContainerRefCount(reinterpret_cast<void*>(l3Elem));
-    const char* curStr = nullptr;
-    if (!SafeReadCStr(l3Elem + 0x120, curStr) || !curStr ||
-        std::strcmp(curStr, "ID_RU_CTRL_PAD_L3") != 0) {
-        WriteFieldSafe<const char*>(l3Elem + 0x120, "ID_RU_CTRL_PAD_L3");
-        mutated = true;
-    }
-    uintptr_t r3Font = 0;
-    uintptr_t l3Font = 0;
-    if (r3Elem != 0 &&
-        SafeReadPtr(r3Elem + 0x100, r3Font) && IsPlausibleUserPtr(r3Font) &&
-        (!SafeReadPtr(l3Elem + 0x100, l3Font) || l3Font != r3Font)) {
-        WriteFieldSafe<uintptr_t>(l3Elem + 0x100, r3Font);
-        mutated = true;
-    }
-    // Shipped OBJ[12] ("L3") has UIElementEntityData::Color.Alpha (+0x60) = 0.0f; un-hide
-    // when Photo Mode is enabled and ensure Visible (+0xC8) / Color.Rgb / RaceAlpha are valid.
-    WriteFieldSafe<float>(l3Elem + 0x50ULL, 1.0f);
-    WriteFieldSafe<float>(l3Elem + 0x54ULL, 1.0f);
-    WriteFieldSafe<float>(l3Elem + 0x58ULL, 1.0f);
-    WriteFieldSafe<float>(l3Elem + 0x60ULL, l3Active ? 1.0f : 0.0f);
-    WriteFieldSafe<uint8_t>(l3Elem + 0xC8ULL, uint8_t{1});
-    WriteFieldSafe<float>(l3Elem + 0xF0ULL, 1.0f);
-
-    // Append synthesized native RaceUIElementFillEntityData dotted leader line to OBJ[18]->Elements.
-    if (l3LayerAddr != 0 && EnsureXbox360L3LeaderDots(l3Elem, l3Active)) {
-        void* const firstDot = g_xbox360L3DotDataPtrs[0].load(std::memory_order_acquire);
-        void* const* layerElems = nullptr;
-        const size_t layerElemCount = ReadFbArraySpan<void*>(l3LayerAddr + 0x20, layerElems);
-        bool alreadyHasDots = false;
-        for (size_t ei = 0; ei < layerElemCount; ++ei) {
-            if (layerElems[ei] == firstDot) {
-                alreadyHasDots = true;
-                break;
-            }
-        }
-        if (!alreadyHasDots && layerElems != nullptr && layerElemCount > 0) {
-            PinDataContainerRefCount(reinterpret_cast<void*>(l3LayerAddr));
-            std::vector<void*> newElems;
-            newElems.reserve(layerElemCount + kXbox360L3DotCount);
-            newElems.insert(newElems.end(), layerElems, layerElems + layerElemCount);
-            for (size_t di = 0; di < kXbox360L3DotCount; ++di) {
-                if (void* d = g_xbox360L3DotDataPtrs[di].load(std::memory_order_acquire); d != nullptr) {
-                    newElems.push_back(d);
-                }
-            }
-            if (void** newArr = AllocFbArray(newElems.data(), newElems.size())) {
-                WriteFieldSafe<void**>(l3LayerAddr + 0x20ULL, newArr);
-                dotsInjected = true;
-                mutated = true;
-            }
-        }
-    }
-
-    OnXbox360CalloutTextDataPatched(reinterpret_cast<const void*>(l3Elem));
-
-    if (mutated) {
-        if (!g_loggedPatchXboxL3.exchange(true, std::memory_order_acq_rel)) {
-            log::Info(
-                "SettingsMenuMod: patched SubMenuSettingsXBOX360Widget L3 callout "
-                "(L3=0x%llX, L3Alpha=%.1f, dots=%s).",
-                static_cast<unsigned long long>(l3Elem),
-                l3Active ? 1.0f : 0.0f,
-                dotsInjected ? "injected(23)" : "reused");
-        } else {
-            log::Debug(
-                "SettingsMenuMod: patched SubMenuSettingsXBOX360Widget L3 callout "
-                "(L3=0x%llX, L3Alpha=%.1f, dots=%s).",
-                static_cast<unsigned long long>(l3Elem),
-                l3Active ? 1.0f : 0.0f,
-                dotsInjected ? "injected(23)" : "reused");
-        }
-    }
+    LogOnceOrDebug(
+        g_loggedRebuildAudio,
+        "SettingsMenuMod: rebuilt AUDIO settings with Master Volume & Speakers (%zu Win32 rows).",
+        visibleIdx);
 }
 
 // ============================================================================
@@ -3082,6 +2615,8 @@ void PatchSubMenuSettingsContainerChildren(uintptr_t containerBpAddr) {
     }
 }
 
+} // namespace
+
 void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
     if (!IsPlausibleUserPtr(bpAddr)) {
         return;
@@ -3092,7 +2627,7 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
     }
 
     if (MatchSuffixIgnoreCase(name, "UI/Menu/Settings/Manual/SubMenuManualGettingStartedWidget")) {
-        g_cachedGettingStartedBp.store(reinterpret_cast<void*>(bpAddr), std::memory_order_release);
+        CacheGettingStartedBlueprint(reinterpret_cast<void*>(bpAddr));
         return;
     }
 
@@ -3162,8 +2697,6 @@ void EnsureBlueprintPatchedOnce(uintptr_t bpAddr) {
     }
 }
 
-} // namespace
-
 void OnPreInstantiateBlueprint(void* dataBusPtr, const char* rawAssetName) {
     ru::hooks::ScopedActiveCall<uint32_t> activeCall(g_activeHookCalls);
     if (!g_installed.load(std::memory_order_acquire)) {
@@ -3173,6 +2706,14 @@ void OnPreInstantiateBlueprint(void* dataBusPtr, const char* rawAssetName) {
         return;
     }
     EnsureBlueprintPatchedOnce(reinterpret_cast<uintptr_t>(dataBusPtr));
+}
+
+void ApplyDisplayRowCascadeSlotSeh(
+    void* flashTrack,
+    void* alphaTrack,
+    bool isHiddenRow,
+    size_t visibleIndex) noexcept {
+    ApplyDisplayRowCascadeSlotInternal(flashTrack, alphaTrack, isHiddenRow, visibleIndex);
 }
 
 

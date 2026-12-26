@@ -274,9 +274,6 @@ ru::NoDestruct<SafetyHookInline> g_uiUploadRingBuffersHook{};
 
 std::atomic<uint32_t> g_activeScaleformCalls{0u};
 std::atomic<bool>     g_gasHelpersVerified{false};
-std::atomic<bool>     g_threatLocPatchApplied{false};
-std::atomic<bool>     g_uiStateBlendPatchApplied{false};
-std::atomic<bool>     g_uiStateStencilPatchApplied{false};
 std::atomic<bool>     g_uiFlushBatchVerified{false};
 
 // Render-thread-only tracking state (UISystemRender::renderScreens runs inside Dx11RenderDevice::m_ownershipMutex).
@@ -834,7 +831,6 @@ static_assert(sizeof(ScaleformFontTexConfig) == 28);
 
 ru::NoDestruct<SafetyHookInline> g_scaleformSetTexConfigHook{};
 bool g_scaleformGlyphCacheHooked = false;
-std::atomic<bool> g_scaleformMaxRasterPatchApplied{false};
 
 void __fastcall Hooked_ScaleformSetTextureConfig(void* self, const ScaleformFontTexConfig* cfg) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeScaleformCalls);
@@ -960,7 +956,6 @@ void InstallScaleformFix() {
         if (mem::PatchBytesVerified(
                 kAddrThreatLocY1Store, kOrigThreatLocY1Store, kPatchThreatLocY1Nop, sizeof(kOrigThreatLocY1Store),
                 "ThreatLocatorWidget rect.y1 nop")) {
-            g_threatLocPatchApplied.store(true, std::memory_order_release);
             threatLocOk = true;
         }
     }
@@ -1052,7 +1047,6 @@ void InstallScaleformFix() {
         if (mem::PatchBytesVerified(
                 kAddrUiBlendDirtySite, kOrigUiBlendDirty, kPatchUiBlendDirty, sizeof(kOrigUiBlendDirty),
                 "UIRenderBackend blendOp dirty bits")) {
-            g_uiStateBlendPatchApplied.store(true, std::memory_order_release);
             uiBlendOk = true;
         }
     }
@@ -1061,7 +1055,6 @@ void InstallScaleformFix() {
         if (mem::PatchBytesVerified(
                 kAddrUiStencilDirtySite, kOrigUiStencilDirty, kPatchUiStencilDirty, sizeof(kOrigUiStencilDirty),
                 "UIRenderBackend stencilPassOp dirty bit")) {
-            g_uiStateStencilPatchApplied.store(true, std::memory_order_release);
             uiStencilOk = true;
         }
     }
@@ -1181,7 +1174,6 @@ void InstallScaleformFix() {
             }
             tx.Commit();
             g_scaleformGlyphCacheHooked = true;
-            g_scaleformMaxRasterPatchApplied.store(patchedRasterScale, std::memory_order_release);
             ru::log::Info(
                 "ScaleformFix: Installed Scaleform 4K glyph cache upgrade (SetTextureConfig=1, MaxRasterScale125=%d).",
                 patchedRasterScale ? 1 : 0);
