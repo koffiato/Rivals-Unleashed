@@ -8,8 +8,6 @@ namespace ru::display {
 // PCSS when Lighting Quality is set to Unleashed.
 void InstallUnleashedShadows() noexcept;
 
-// Cleanly drains active calls, removes the hook, and releases all D3D11 resources.
-
 // Toggles Unleashed PCSS shadows on/off live without requiring a restart.
 void SetUnleashedShadowsEnabled(bool enabled) noexcept;
 

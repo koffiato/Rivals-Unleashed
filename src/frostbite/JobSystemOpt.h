@@ -10,8 +10,6 @@ namespace ru::frostbite {
 // SMT-clustering ideal-processor hints on 8+ thread CPUs.
 void InstallJobSystemOpt() noexcept;
 
-// Cleanly disables hooks, restores static CoreSettings bytes, and drains active calls.
-
 // Returns the expected/observed EA::Jobs worker thread count (for sizing Havok workers).
 uint32_t GetConfiguredJobWorkerCount() noexcept;
 

@@ -15,8 +15,6 @@ enum class TonemapperOverride : int {
 // Installs the PostProcessSystem::drawTonemap hook (0x1405CE8B0) for optional AgX / GT7 tonemapping.
 void InstallTonemapper() noexcept;
 
-// Cleanly drains active calls, removes the hook, and releases all D3D11 resources.
-
 // Updates the live global tonemapper selection (Default / AgX / GT7) immediately without restart.
 void SetTonemapperMode(TonemapperMode mode) noexcept;
 

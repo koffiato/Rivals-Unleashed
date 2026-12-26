@@ -7,6 +7,4 @@ namespace ru::frostbite {
 // for NFS14.exe v1.4.0.0 x64.
 void InstallVegetationFix();
 
-// Restores patches and disarms vegetation hooks on DLL detach.
-
 } // namespace ru::frostbite

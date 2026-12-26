@@ -7,6 +7,4 @@ namespace ru::frostbite {
 // streamed radiosity textures start with clean initial data instead of raw VRAM.
 void InstallEnlightenFix();
 
-// Disarms EnlightenDatabase SafetyHookMid hooks on DLL detach.
-
 } // namespace ru::frostbite

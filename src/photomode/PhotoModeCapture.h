@@ -42,9 +42,6 @@ struct CaptureRequest {
 // background Windows WIC lossless PNG worker thread.
 void InstallPhotoModeCapture() noexcept;
 
-// Tears down the drawView mid-hook, drains active hook calls, restores any temporary resolution
-// scale override, flushes and joins the PNG worker thread cleanly (never calls FreeLibrary).
-
 // Arms a single internal-resolution lossless PNG capture.
 // Returns false if capture is not installed, already busy settling a capture, or the encode queue is full.
 bool RequestCapture(const CaptureRequest& req) noexcept;

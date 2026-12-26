@@ -7,6 +7,4 @@ namespace ru::gameplay {
 // for NFS14.exe v1.4.0.0 x64.
 void InstallEventSpawnerFix();
 
-// Restores patched vtable slots and removes the mid-hook on DLL detach.
-
 } // namespace ru::gameplay

@@ -7,6 +7,4 @@ namespace ru::interp {
 // using SideTable storage (no arena allocation size patching).
 void InstallWeaponInterpolation();
 
-// Restores patched ClientVehicleWeaponEntity vtable slots, disables/drains mid-hooks, and clears SideTable.
-
 } // namespace ru::interp

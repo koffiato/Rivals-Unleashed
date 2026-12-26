@@ -12,6 +12,4 @@ void InstallDiscordRichPresence(bool enabled, const char* clientIdOverride = nul
 // clears Discord activity and stops the IPC worker when disabled).
 void SetDiscordRichPresenceEnabled(bool enabled) noexcept;
 
-// Drains active hook calls, unhooks, and stops the Discord IPC client cleanly.
-
 } // namespace ru::gameplay

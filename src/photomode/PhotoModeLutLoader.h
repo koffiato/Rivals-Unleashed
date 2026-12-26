@@ -39,6 +39,4 @@ const uint8_t* LookupShippedLutPixels(const void* textureKey) noexcept;
 // Returns true if textureKey is one of our 20 sentinel ITexture* keys (even if unloaded).
 bool IsShippedLutSentinelTexture(const void* textureKey) noexcept;
 
-// Releases cached LUT pixel buffers on clean shutdown (optional; safe to skip on process exit).
-
 } // namespace ru::photomode

@@ -30,11 +30,6 @@ namespace ru::gameplay {
 //   feel native.
 void InstallSinglePlayerPauseFix();
 
-// Fail-safe cleanup invoked on clean DLL_PROCESS_DETACH: unregisters hooks, unpauses
-// simulation, restores MixManager ref-counts, destroys the AudioCore slot-0 callback,
-// resumes any paused non-'Pau0' voices under [audioCoreSys + 0x118], drains in-flight
-// mixer cycles ([audioCoreSys + 0x220]), and clears EngineSettings pause state.
-
 // Photo Mode pause / slow-mo integration API (reuses verified 5-factor Solo SP gate):
 // Returns true if the current session is eligible for simulation pause in Photo Mode
 // (ClientState_Ingame, not in Hideout/Garage, local non-loading Server, <= 1 ServerPeer

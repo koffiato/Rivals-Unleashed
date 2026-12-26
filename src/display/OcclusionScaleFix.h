@@ -14,6 +14,4 @@ namespace ru::display {
 //   across all ResolutionScale steps (e.g. eliminating 2.25x flare bleed-through at 150%).
 void InstallOcclusionScaleFix();
 
-// Unhooks cleanly on DLL unload (never invoked during process exit).
-
 } // namespace ru::display

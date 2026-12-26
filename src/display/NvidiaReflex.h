@@ -39,7 +39,4 @@ bool HandleNvidiaReflexWindowMessage(unsigned int msg) noexcept;
 void BeginNvidiaReflexSwapChainTransition() noexcept;
 void EndNvidiaReflexSwapChainTransition() noexcept;
 
-// Disables Reflex sleep mode and releases NVAPI / D3D11 device references cleanly.
-// Must avoid FreeLibrary / COM Release under DllMain loader lock when inDllMain is true.
-
 } // namespace ru::display

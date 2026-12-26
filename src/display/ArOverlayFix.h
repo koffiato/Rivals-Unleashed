@@ -7,6 +7,4 @@ namespace ru::display {
 // de-jitter, and on-demand SV_Depth resample pass for NFS14.exe v1.4.0.0 x64.
 void InstallArOverlayFix();
 
-// Disables and drains the AR overlay hook and releases cached D3D11 depth-resample resources.
-
 } // namespace ru::display

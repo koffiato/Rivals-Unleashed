@@ -83,8 +83,6 @@ struct PhotoModeUiViewModel {
 // and selective 2D HUD / 3D AR / Waypoint suppression hooks.
 void InstallPhotoModeUi();
 
-// Cleanly disables hooks, drains active calls, and clears live entity references on DLL teardown.
-
 // Pushes the latest Photo Mode state for live per-frame native Frostbite UI updates
 // (works continuously even while Main::m_isPaused == true).
 // Set allowAudio = false on teardown/shutdown or non-user exits (e.g. DLL unload, session/level change)

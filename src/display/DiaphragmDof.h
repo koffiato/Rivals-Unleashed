@@ -27,8 +27,6 @@ struct DiaphragmDofPhotoParams {
 // globally with a fast, 7-blade Cinema Prime Near+Far Diaphragm Bokeh DX11 pipeline.
 void InstallDiaphragmDof() noexcept;
 
-// Cleanly disables the hook, drains in-flight calls, and releases all D3D11 resources.
-
 // Publishes live Photo Mode physical camera parameters (lock-free / SRW-guarded, called on main thread).
 void SetDiaphragmDofPhotoParams(const DiaphragmDofPhotoParams& params) noexcept;
 

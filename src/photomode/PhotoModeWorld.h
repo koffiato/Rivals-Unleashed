@@ -60,8 +60,6 @@ void OnVemUpdateStatesPostHook(void* vem) noexcept;
 // Advances the per-frame vehicle SH scaling deduplication epoch once per rendered Present frame.
 void NotifyVehicleShRenderFrame() noexcept;
 
-// Restores any active Photo Mode world/vehicle overrides and tears down hooks cleanly.
-
 // Snapshots Time of Day, Weather, Lights/Sirens, and Active Aero state on Photo Mode enter.
 void OnPhotoModeEnterWorld() noexcept;
 

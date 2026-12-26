@@ -405,7 +405,6 @@ target_include_directories(rivals_profiler_asi PRIVATE
 )
 target_compile_definitions(rivals_profiler_asi PRIVATE
     RU_TARGET_PROFILER=1
-    RU_PROFILER_TARGET=1
     WIN32_LEAN_AND_MEAN
     NOMINMAX
     _CRT_SECURE_NO_WARNINGS

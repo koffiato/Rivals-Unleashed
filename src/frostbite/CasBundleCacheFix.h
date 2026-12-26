@@ -8,6 +8,4 @@ namespace ru::frostbite {
 // per-SubStream read/skip cursors across concurrent AsyncIoManager threads.
 void InstallCasBundleCacheFix();
 
-// Disarms CasBundleCache / SubStream hooks on DLL detach.
-
 } // namespace ru::frostbite

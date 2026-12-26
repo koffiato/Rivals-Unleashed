@@ -102,8 +102,6 @@ const char* GetTonemapMethodLabel(int tonemapMethod) noexcept;
 // VisualEnvironmentManager::updateStates).
 void InstallPhotoModeEffects() noexcept;
 
-// Restores any active Photo Mode state and cleanly tears down hooks.
-
 // Snapshots all mutated GlobalPostProcessSettings & WorldRenderSettings fields and lazily loads
 // all 20 shipped Redview County 3D LUTs on first Photo Mode open.
 void OnPhotoModeEnterEffects() noexcept;

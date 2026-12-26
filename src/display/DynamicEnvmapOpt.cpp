@@ -103,7 +103,7 @@ constexpr uint8_t kSigDrawEnvShadowEntry[16]        = {
 //   - Color cubemap (root 0x1406C88C0..0x1406C89C7): add D3D11_BIND_UNORDERED_ACCESS (0x80) at
 //     0x1406C8993 so compute mipgen writes mips 1..N directly into liveColorTex without copying.
 //   - Depth cubemap (chunk 2 0x1406C89C7..0x1406C8AE7): add D3D11_BIND_SHADER_RESOURCE (0x08) at
-//     0x1406C8A8D for zero-copy depth reads (eliminates rawDepthCube), and force mipCount = 1 at
+//     0x1406C8A8D for zero-copy depth reads directly from the live depth cubemap, and force mipCount = 1 at
 //     0x1406C8A96 with the matching DSV slice decoder inside Dx11RenderTarget::initFromTextures.
 constexpr uintptr_t kAddrCreateEnvTargetsRootBeg    = 0x1406C88C0ULL;
 constexpr uintptr_t kAddrCreateEnvTargetsRootEnd    = 0x1406C89C7ULL;
@@ -182,7 +182,7 @@ constexpr uint32_t  kBuildRingSize                  = 16u;
 // SafetyHookMid pushes the trampoline address before `push rsp`, so ctx.rsp == orig_rsp - 8.
 constexpr uintptr_t kSafetyHookMidRspShift          = sizeof(uintptr_t);
 
-// Verified DynamicEnvmap perspective planes (sub_1406C4930 @ 0x141A03E34 / 0x141A03E38 & Capture 04 cb1):
+// Verified DynamicEnvmap perspective planes (0x141A03E34 / 0x141A03E38):
 //   Near = 0.1f, Far = 100.0f -> Kz = 100.0f / 99.9f, -Kw = 10.0f / 99.9f
 constexpr float kEnvNearPlane                       = 0.1f;
 constexpr float kEnvFarPlane                        = 100.0f;

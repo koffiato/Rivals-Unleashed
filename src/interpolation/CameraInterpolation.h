@@ -25,8 +25,6 @@ using PhotoModeCameraCallback = bool (*)(
 // and camera-cut origin-lerp artifacts) and the Photo Mode camera/near-plane override hooks.
 void InstallCameraInterpolation();
 
-// Restores CinebotCamera vtable patches, disables/drains inline hooks, and releases state.
-
 // Returns true when the primary ClientCameraView active camera is a Timeline cutscene camera
 // (CameraTrackBase::CameraTrackCamera 0x141431D40 or AntCameraTrackCamera 0x141431E90).
 bool IsActiveCameraTimelineCutscene() noexcept;

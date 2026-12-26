@@ -9,6 +9,4 @@ namespace ru::display {
 // UAV writes) and un-blacklists Intel Arc GPUs (0x8086) in WorldRenderer::validateSettings.
 void InstallTiledLightsFix() noexcept;
 
-// Cleanly disables hooks, restores patched bytes, drains active calls, and releases shaders.
-
 } // namespace ru::display

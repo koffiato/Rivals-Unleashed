@@ -8,6 +8,4 @@ namespace ru::gameplay {
 // deactivated, or despawned, and recovers stale client lock-on state from unmodified peers.
 void InstallEmpTargetingFix();
 
-// Disables and removes all EMP targeting cleanup hooks on DLL detach.
-
 } // namespace ru::gameplay
