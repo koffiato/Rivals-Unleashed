@@ -1453,6 +1453,9 @@ void __fastcall Hooked_DrawFinalPost(void* ppSystem, void* dx11RenderCtx, void* 
         upIn.linearDepthSrv         = (mvRes.linearDepthSrv != nullptr) ? mvRes.linearDepthSrv : fpIn.fallbackDepthSrv;
         upIn.rawDepthSrv            = mvRes.rawDepthSrv;
         upIn.reactiveSrv            = mvRes.reactiveSrv;
+        upIn.stage24PreTmSrv        = mvRes.stage24PreTmSrv;
+        upIn.stage24ExpectedHdrSrv  = mvRes.stage24ExpectedHdrSrv;
+        upIn.stage24HalfRes         = mvRes.stage24HalfRes;
         upIn.jitterPxX              = frameJxPx;
         upIn.jitterPxY              = frameJyPx;
         upIn.nearPlane              = rootCtx.nearPlane;

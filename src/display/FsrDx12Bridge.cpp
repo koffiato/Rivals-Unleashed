@@ -201,6 +201,15 @@ struct SharedTexPair {
     ID3D12Resource*            d3d12Res = nullptr;
 };
 
+struct ExternalSharedTexEntry {
+    ID3D11Texture2D* d3d11Tex = nullptr;
+    ID3D12Resource*  d3d12Res = nullptr;
+    uint32_t         w        = 0u;
+    uint32_t         h        = 0u;
+    DXGI_FORMAT      fmt      = DXGI_FORMAT_UNKNOWN;
+    bool             failed   = false;
+};
+
 struct FsrBridgeState {
     SRWLOCK lock = SRWLOCK_INIT;
 
@@ -244,11 +253,16 @@ struct FsrBridgeState {
     HANDLE              fenceEvent       = nullptr;
     uint64_t            fenceValue       = 0ULL;
 
-    SharedTexPair       inColor{};
-    SharedTexPair       inDepth{};
-    SharedTexPair       inMv{};
-    SharedTexPair       inReactive{};
-    SharedTexPair       outColor{};
+    SharedTexPair          inColor{};
+    SharedTexPair          inDepth{};
+    SharedTexPair          inMv{};
+    SharedTexPair          inReactive{};
+    SharedTexPair          outColor{};
+    ExternalSharedTexEntry extCache[4]{};
+    uint32_t               extCacheCursor      = 0u;
+    bool                   loggedZeroCopyMv    = false;
+    bool                   loggedZeroCopyReact = false;
+    bool                   loggedFusedStage24  = false;
 
     uint32_t            intW             = 0u;
     uint32_t            intH             = 0u;
@@ -1059,9 +1073,19 @@ void DestroyFfxContextLocked(FsrBridgeState& b) noexcept {
     b.contextHasDebugCheck = false;
 }
 
+void ReleaseExternalSharedCacheLocked(FsrBridgeState& b) noexcept {
+    for (auto& e : b.extCache) {
+        SafeRelease(e.d3d12Res);
+        SafeRelease(e.d3d11Tex);
+        e = ExternalSharedTexEntry{};
+    }
+    b.extCacheCursor = 0u;
+}
+
 void ReleaseContextAndTexturesLocked(FsrBridgeState& b) noexcept {
     (void)WaitForD3d12FenceCpu(b, b.fenceValue);
     DestroyFfxContextLocked(b);
+    ReleaseExternalSharedCacheLocked(b);
     ReleaseSharedPair(b.outColor);
     ReleaseSharedPair(b.inReactive);
     ReleaseSharedPair(b.inMv);
@@ -1098,10 +1122,13 @@ void ReleaseAllDeviceObjectsLocked(FsrBridgeState& b) noexcept {
     b.cachedProbeD3d11Dev = nullptr;
     SafeRelease(b.d3d11Dev5);
     SafeRelease(b.d3d11Dev);
-    b.useR11G11B10    = true;
-    b.colorFmtChecked = false;
-    b.r11TestedForCtx = false;
-    b.hasLastQpc      = false;
+    b.useR11G11B10       = true;
+    b.colorFmtChecked    = false;
+    b.r11TestedForCtx    = false;
+    b.hasLastQpc         = false;
+    b.loggedZeroCopyMv   = false;
+    b.loggedZeroCopyReact = false;
+    b.loggedFusedStage24 = false;
 }
 
 void PublishFsrSupportStateLocked() noexcept {
@@ -1284,18 +1311,6 @@ bool InitializeBridgeDeviceLocked(FsrBridgeState& b, ID3D11Device* d3d11Dev) noe
         }
     }
 
-    if (b.useR11G11B10) {
-        if (!EnsureFsrPrepObjects(d3d11Dev, "FsrDx12Bridge", b.prep, true)) {
-            b.useR11G11B10 = false;
-        }
-    }
-    if (!b.useR11G11B10) {
-        if (!EnsureFsrPrepObjects(d3d11Dev, "FsrDx12Bridge", b.prep, false)) {
-            LatchBridgeFailureLocked(b, "D3D11 prep shader compilation failed");
-            return false;
-        }
-    }
-
     d3d11Dev->AddRef();
     b.d3d11Dev   = d3d11Dev;
     b.fenceValue = 0ULL;
@@ -1373,6 +1388,101 @@ bool CreateSharedTexPair(
     return true;
 }
 
+ID3D12Resource* TryOpenExternalSharedD3d12Locked(
+    FsrBridgeState&           b,
+    ID3D11ShaderResourceView* srv,
+    uint32_t                  expectedW,
+    uint32_t                  expectedH,
+    DXGI_FORMAT               expectedFmt) noexcept {
+    if (srv == nullptr || b.d3d12Dev == nullptr) {
+        return nullptr;
+    }
+
+    ID3D11Resource* res = nullptr;
+    srv->GetResource(&res);
+    if (res == nullptr) {
+        return nullptr;
+    }
+
+    ID3D11Texture2D* tex = nullptr;
+    const HRESULT hrQi = res->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex));
+    res->Release();
+    if (FAILED(hrQi) || tex == nullptr) {
+        return nullptr;
+    }
+
+    for (const auto& e : b.extCache) {
+        if (e.d3d11Tex == tex && e.w == expectedW && e.h == expectedH && e.fmt == expectedFmt) {
+            tex->Release();
+            return e.failed ? nullptr : e.d3d12Res;
+        }
+    }
+
+    D3D11_TEXTURE2D_DESC td{};
+    tex->GetDesc(&td);
+    const bool shareable =
+        (td.Width == expectedW) &&
+        (td.Height == expectedH) &&
+        (td.Format == expectedFmt) &&
+        ((td.MiscFlags & D3D11_RESOURCE_MISC_SHARED_NTHANDLE) != 0u);
+
+    uint32_t slot = 0u;
+    bool foundEmpty = false;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        if (b.extCache[i].d3d11Tex == nullptr) {
+            slot = i;
+            foundEmpty = true;
+            break;
+        }
+    }
+    if (!foundEmpty) {
+        slot = b.extCacheCursor & 3u;
+        b.extCacheCursor = (slot + 1u) & 3u;
+        if (b.extCache[slot].d3d12Res != nullptr) {
+            (void)WaitForD3d12FenceCpu(b, b.fenceValue);
+        }
+        SafeRelease(b.extCache[slot].d3d12Res);
+        SafeRelease(b.extCache[slot].d3d11Tex);
+    }
+
+    ExternalSharedTexEntry& entry = b.extCache[slot];
+    entry = ExternalSharedTexEntry{};
+    entry.d3d11Tex = tex;
+    entry.w        = expectedW;
+    entry.h        = expectedH;
+    entry.fmt      = expectedFmt;
+    entry.failed   = true;
+
+    if (!shareable) {
+        return nullptr;
+    }
+
+    IDXGIResource1* dxgiRes = nullptr;
+    if (FAILED(tex->QueryInterface(__uuidof(IDXGIResource1), reinterpret_cast<void**>(&dxgiRes))) ||
+        dxgiRes == nullptr) {
+        return nullptr;
+    }
+
+    HANDLE sharedHandle = nullptr;
+    const HRESULT hrHandle = dxgiRes->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &sharedHandle);
+    dxgiRes->Release();
+    if (FAILED(hrHandle) || sharedHandle == nullptr) {
+        return nullptr;
+    }
+
+    ID3D12Resource* d3d12Res = nullptr;
+    const HRESULT hrOpen = b.d3d12Dev->OpenSharedHandle(
+        sharedHandle, __uuidof(ID3D12Resource), reinterpret_cast<void**>(&d3d12Res));
+    CloseHandle(sharedHandle);
+    if (FAILED(hrOpen) || d3d12Res == nullptr) {
+        return nullptr;
+    }
+
+    entry.d3d12Res = d3d12Res;
+    entry.failed   = false;
+    return d3d12Res;
+}
+
 bool EnsureContextAndResourcesLocked(
     FsrBridgeState& b,
     AntiAliasingMode mode,
@@ -1412,26 +1522,11 @@ bool EnsureContextAndResourcesLocked(
          colorFmtMatches &&
          b.inColor.d3d12Res != nullptr &&
          b.inDepth.d3d12Res != nullptr &&
-         b.inMv.d3d12Res != nullptr &&
-         b.inReactive.d3d12Res != nullptr &&
          b.outColor.d3d11Srv != nullptr &&
          b.outColor.d3d12Res != nullptr);
 
     if (!dimsMatch) {
         ReleaseContextAndTexturesLocked(b);
-
-        if (!EnsureFsrPrepObjects(b.d3d11Dev, "FsrDx12Bridge", b.prep, b.useR11G11B10)) {
-            if (b.useR11G11B10) {
-                b.useR11G11B10 = false;
-                if (!EnsureFsrPrepObjects(b.d3d11Dev, "FsrDx12Bridge", b.prep, false)) {
-                    LatchBridgeFailureLocked(b, "D3D11 prep shader compilation failed");
-                    return false;
-                }
-            } else {
-                LatchBridgeFailureLocked(b, "D3D11 prep shader compilation failed");
-                return false;
-            }
-        }
 
         const DXGI_FORMAT allocColorFmt = b.useR11G11B10
             ? DXGI_FORMAT_R11G11B10_FLOAT
@@ -1446,19 +1541,13 @@ bool EnsureContextAndResourcesLocked(
             ReleaseSharedPair(b.inColor);
             b.useR11G11B10 = false;
             log::Warn("FsrDx12Bridge: R11G11B10_FLOAT shared texture creation failed; falling back to RGBA16F.");
-            if (!EnsureFsrPrepObjects(b.d3d11Dev, "FsrDx12Bridge", b.prep, false)) {
-                LatchBridgeFailureLocked(b, "D3D11 RGBA16F prep shader compilation failed");
-                return false;
-            }
             colorOk =
                 CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, intW, intH, DXGI_FORMAT_R16G16B16A16_FLOAT, inBind, true, false, b.inColor) &&
                 CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, dspW, dspH, DXGI_FORMAT_R16G16B16A16_FLOAT, inBind, false, true, b.outColor);
         }
 
         if (!colorOk ||
-            !CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, intW, intH, DXGI_FORMAT_R32_FLOAT,    inBind, true, false, b.inDepth) ||
-            !CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, intW, intH, DXGI_FORMAT_R16G16_FLOAT, inBind, true, false, b.inMv) ||
-            !CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, intW, intH, DXGI_FORMAT_R8_UNORM,     inBind, true, false, b.inReactive)) {
+            !CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, intW, intH, DXGI_FORMAT_R32_FLOAT, inBind, true, false, b.inDepth)) {
             LatchBridgeFailureLocked(b, "shared D3D11/D3D12 texture allocation failed");
             return false;
         }
@@ -1558,13 +1647,11 @@ D3D12_RESOURCE_BARRIER MakeTransitionBarrier(
     return barrier;
 }
 
-void TransitionSharedInputs(FsrBridgeState& b, bool toShaderUse) noexcept {
-    ID3D12Resource* const inRes[4] = {
-        b.inColor.d3d12Res,
-        b.inDepth.d3d12Res,
-        b.inMv.d3d12Res,
-        b.inReactive.d3d12Res,
-    };
+void TransitionSharedInputs(
+    FsrBridgeState& b,
+    ID3D12Resource* mvRes,
+    ID3D12Resource* reactRes,
+    bool            toShaderUse) noexcept {
     const D3D12_RESOURCE_STATES inBefore = toShaderUse
         ? D3D12_RESOURCE_STATE_COMMON
         : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -1579,11 +1666,17 @@ void TransitionSharedInputs(FsrBridgeState& b, bool toShaderUse) noexcept {
         : D3D12_RESOURCE_STATE_COMMON;
 
     D3D12_RESOURCE_BARRIER barriers[5]{};
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        barriers[i] = MakeTransitionBarrier(inRes[i], inBefore, inAfter);
+    UINT count = 0u;
+    barriers[count++] = MakeTransitionBarrier(b.inColor.d3d12Res, inBefore, inAfter);
+    barriers[count++] = MakeTransitionBarrier(b.inDepth.d3d12Res, inBefore, inAfter);
+    if (mvRes != nullptr) {
+        barriers[count++] = MakeTransitionBarrier(mvRes, inBefore, inAfter);
     }
-    barriers[4] = MakeTransitionBarrier(b.outColor.d3d12Res, outBefore, outAfter);
-    b.d3d12CmdList->ResourceBarrier(5u, barriers);
+    if (reactRes != nullptr) {
+        barriers[count++] = MakeTransitionBarrier(reactRes, inBefore, inAfter);
+    }
+    barriers[count++] = MakeTransitionBarrier(b.outColor.d3d12Res, outBefore, outAfter);
+    b.d3d12CmdList->ResourceBarrier(count, barriers);
 }
 
 uint64_t GetVersionIdForModeLocked(AntiAliasingMode mode) noexcept {
@@ -2061,9 +2154,58 @@ bool TryDispatchFsrDx12(
         : kDefaultFovY;
 
     bool dispatchEnableSharpening = enableSharpening && (clampedSharpness > 0.0f);
+    const bool fuseStage24 =
+        (input.stage24PreTmSrv != nullptr) &&
+        (input.stage24ExpectedHdrSrv == input.srcHdrSrv);
+    ID3D12Resource* activeMvD3d12    = nullptr;
+    ID3D12Resource* activeReactD3d12 = nullptr;
     uint32_t slot = 0u;
     for (int attempt = 0; attempt < 2; ++attempt) {
-        if (!EnsureFsrPrepObjects(b.d3d11Dev, "FsrDx12Bridge", b.prep, b.useR11G11B10)) {
+        ID3D12Resource* extMvD3d12 = TryOpenExternalSharedD3d12Locked(
+            b, input.mvSrv, input.internalWidth, input.internalHeight, DXGI_FORMAT_R16G16_FLOAT);
+        const bool sharedMv = (extMvD3d12 != nullptr);
+
+        ID3D12Resource* extReactD3d12 = (!fuseStage24 && input.reactiveSrv != nullptr)
+            ? TryOpenExternalSharedD3d12Locked(
+                b, input.reactiveSrv, input.internalWidth, input.internalHeight, DXGI_FORMAT_R8_UNORM)
+            : nullptr;
+        const bool sharedReact = (extReactD3d12 != nullptr);
+
+        const UINT inBind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+        if (!sharedMv && b.inMv.d3d12Res == nullptr) {
+            if (!CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, input.internalWidth, input.internalHeight,
+                                     DXGI_FORMAT_R16G16_FLOAT, inBind, true, false, b.inMv)) {
+                return failBridgeLocked("shared MV fallback texture allocation failed");
+            }
+        }
+        if (!sharedReact && b.inReactive.d3d12Res == nullptr) {
+            if (!CreateSharedTexPair(b.d3d11Dev, b.d3d12Dev, input.internalWidth, input.internalHeight,
+                                     DXGI_FORMAT_R8_UNORM, inBind, true, false, b.inReactive)) {
+                return failBridgeLocked("shared reactive fallback texture allocation failed");
+            }
+        }
+
+        activeMvD3d12    = sharedMv ? extMvD3d12 : b.inMv.d3d12Res;
+        activeReactD3d12 = sharedReact ? extReactD3d12 : b.inReactive.d3d12Res;
+
+        if (sharedMv && !b.loggedZeroCopyMv) {
+            b.loggedZeroCopyMv = true;
+            log::Info("FsrDx12Bridge: zero-copy shared MV active (%ux%u R16G16_FLOAT).",
+                      input.internalWidth, input.internalHeight);
+        }
+        if (sharedReact && !b.loggedZeroCopyReact) {
+            b.loggedZeroCopyReact = true;
+            log::Info("FsrDx12Bridge: zero-copy shared reactive mask active (%ux%u R8_UNORM).",
+                      input.internalWidth, input.internalHeight);
+        }
+        if (fuseStage24 && !b.loggedFusedStage24) {
+            b.loggedFusedStage24 = true;
+            log::Info("FsrDx12Bridge: fused Stage 24 reactive accum into CS_FsrPrep (halfRes=%d).",
+                      input.stage24HalfRes ? 1 : 0);
+        }
+
+        if (!EnsureFsrPrepObjects(b.d3d11Dev, "FsrDx12Bridge", b.prep,
+                                  b.useR11G11B10, sharedMv, sharedReact, depthIsRawNdc, fuseStage24)) {
             if (b.useR11G11B10 && attempt == 0) {
                 b.useR11G11B10 = false;
                 if (!EnsureContextAndResourcesLocked(
@@ -2082,14 +2224,15 @@ bool TryDispatchFsrDx12(
         ID3D11UnorderedAccessView* const prepUavs[4] = {
             b.inColor.d3d11Uav,
             b.inDepth.d3d11Uav,
-            b.inMv.d3d11Uav,
-            b.inReactive.d3d11Uav,
+            sharedMv ? nullptr : b.inMv.d3d11Uav,
+            sharedReact ? nullptr : b.inReactive.d3d11Uav,
         };
         DispatchFsrPrepPass(
             input.d3dCtx, b.prep,
             input.srcHdrSrv, depthSrv, depthIsRawNdc, input.mvSrv, input.reactiveSrv,
+            fuseStage24 ? input.stage24PreTmSrv : nullptr, input.stage24HalfRes,
             input.internalWidth, input.internalHeight, input.nearPlane, input.farPlane,
-            prepUavs, b.useR11G11B10);
+            prepUavs, b.useR11G11B10, sharedMv, sharedReact);
 
         const uint64_t signalD3d11 = ++b.fenceValue;
         HRESULT hr = ctx4->Signal(b.d3d11Fence, signalD3d11);
@@ -2121,7 +2264,7 @@ bool TryDispatchFsrDx12(
             return failBridgeLocked("D3D12 command list Reset failed", hr);
         }
 
-        TransitionSharedInputs(b, true);
+        TransitionSharedInputs(b, activeMvD3d12, activeReactD3d12, true);
 
         const uint32_t colorFfxFmt = b.useR11G11B10
             ? kFfxSurfaceFormatR11G11B10Float
@@ -2138,10 +2281,10 @@ bool TryDispatchFsrDx12(
             b.inDepth.d3d12Res, kFfxSurfaceFormatR32Float,
             input.internalWidth, input.internalHeight, kFfxResourceStateComputeRead);
         dd.motionVectors = MakeFfxResource(
-            b.inMv.d3d12Res, kFfxSurfaceFormatR16G16Float,
+            activeMvD3d12, kFfxSurfaceFormatR16G16Float,
             input.internalWidth, input.internalHeight, kFfxResourceStateComputeRead);
         dd.reactive = MakeFfxResource(
-            b.inReactive.d3d12Res, kFfxSurfaceFormatR8Unorm,
+            activeReactD3d12, kFfxSurfaceFormatR8Unorm,
             input.internalWidth, input.internalHeight, kFfxResourceStateComputeRead);
         dd.output = MakeFfxResource(
             b.outColor.d3d12Res, colorFfxFmt,
@@ -2190,7 +2333,7 @@ bool TryDispatchFsrDx12(
         break;
     }
 
-    TransitionSharedInputs(b, false);
+    TransitionSharedInputs(b, activeMvD3d12, activeReactD3d12, false);
 
     HRESULT hr = b.d3d12CmdList->Close();
     if (FAILED(hr)) {

@@ -285,12 +285,13 @@ struct alignas(16) CamMvCB {
 
 struct alignas(16) ReactiveCB {
     float    rcpFullFrame[2]{};
-    float    diffGain      = 4.0f;
-    float    diffThreshold = 0.02f;
-    float    maxClamp      = 1.0f;
-    uint32_t isHalfRes     = 0u;
-    float    pad[2]{};
+    float    diffGain        = 4.0f;
+    float    diffThreshold   = 0.02f;
+    float    maxClamp        = 1.0f;
+    uint32_t isHalfRes       = 0u;
+    uint32_t reactiveDims[2]{};
 };
+static_assert(sizeof(ReactiveCB) == 32, "ReactiveCB size mismatch");
 
 struct alignas(16) EmitterWorldCB {
     float currCrWorld[4][4]{};
@@ -991,33 +992,40 @@ struct PerViewResources {
     bool                      lastPausedStaticSuppressReactive = false;
     bool                      pausedReactiveCleared            = false;
 
-    ID3D11Texture2D*          reactiveTex     = nullptr;
-    ID3D11RenderTargetView*   reactiveRtv     = nullptr;
-    ID3D11ShaderResourceView* reactiveSrv     = nullptr;
-    uint32_t                  reactiveWidth   = 0u;
-    uint32_t                  reactiveHeight  = 0u;
-    bool                      reactiveHalfRes = false;
+    ID3D11Texture2D*           reactiveTex     = nullptr;
+    ID3D11RenderTargetView*    reactiveRtv     = nullptr;
+    ID3D11ShaderResourceView*  reactiveSrv     = nullptr;
+    ID3D11UnorderedAccessView* reactiveUav     = nullptr;
+    uint32_t                   reactiveWidth   = 0u;
+    uint32_t                   reactiveHeight  = 0u;
+    bool                       reactiveHalfRes = false;
 
-    ID3D11Texture2D*          preTmTex        = nullptr;
-    ID3D11RenderTargetView*   preTmRtv        = nullptr;
-    ID3D11ShaderResourceView* preTmSrv        = nullptr;
+    ID3D11Texture2D*           preTmTex        = nullptr;
+    ID3D11RenderTargetView*    preTmRtv        = nullptr;
+    ID3D11ShaderResourceView*  preTmSrv        = nullptr;
+    ID3D11UnorderedAccessView* preTmUav        = nullptr;
 
-    ID3D11Texture2D*          preTm2Tex       = nullptr;
-    ID3D11RenderTargetView*   preTm2Rtv       = nullptr;
-    ID3D11ShaderResourceView* preTm2Srv       = nullptr;
+    ID3D11Texture2D*           preTm2Tex       = nullptr;
+    ID3D11RenderTargetView*    preTm2Rtv       = nullptr;
+    ID3D11ShaderResourceView*  preTm2Srv       = nullptr;
+    ID3D11UnorderedAccessView* preTm2Uav       = nullptr;
 
-    ID3D11DepthStencilView*   roDepthDsv      = nullptr;
-    ID3D11Resource*           roDepthSrcRes   = nullptr;
-    DXGI_FORMAT               roDepthFmt      = DXGI_FORMAT_UNKNOWN;
-    D3D11_DSV_DIMENSION       roDepthDim      = D3D11_DSV_DIMENSION_UNKNOWN;
+    ID3D11DepthStencilView*    roDepthDsv      = nullptr;
+    ID3D11Resource*            roDepthSrcRes   = nullptr;
+    DXGI_FORMAT                roDepthFmt      = DXGI_FORMAT_UNKNOWN;
+    D3D11_DSV_DIMENSION        roDepthDim      = D3D11_DSV_DIMENSION_UNKNOWN;
 
-    bool                      stage21Taken            = false;
-    bool                      stage21SkippedEmpty     = false;
-    bool                      stage22PostTmValid      = false;
-    bool                      currFrameDofPassthrough = false;
-    bool                      lastDofPassthrough      = false;
-    bool                      stage24Taken            = false;
-    ID3D11ShaderResourceView* stage24PreSrv           = nullptr;
+    bool                       stage21Taken            = false;
+    bool                       stage21SkippedEmpty     = false;
+    bool                       stage22PostTmValid      = false;
+    bool                       currFrameDofPassthrough = false;
+    bool                       lastDofPassthrough      = false;
+    bool                       stage24Taken            = false;
+    ID3D11ShaderResourceView*  stage24PreSrv           = nullptr;
+    bool                       stage24DeferredValid    = false;
+    bool                       stage24DeferredHalfRes  = false;
+    ID3D11ShaderResourceView*  stage24DeferredPreSrv   = nullptr;
+    ID3D11ShaderResourceView*  stage24DeferredHdrSrv   = nullptr;
 
     ID3D11ShaderResourceView* lastDepthSrv          = nullptr;
     ID3D11ShaderResourceView* lastLinearDepthSrv    = nullptr;
@@ -1043,8 +1051,9 @@ constexpr size_t kNumSkinnedVsVariants      = 32u;
 constexpr size_t kNumEmitterStampVsVariants = 3u;
 
 struct ShaderAssets {
-    bool                      compiled              = false;
-    ID3D11Device*             dev                   = nullptr;
+    bool                      compiled                = false;
+    bool                      typedR8UavLoadSupported = false;
+    ID3D11Device*             dev                     = nullptr;
 
     ID3D11VertexShader*       vsFullscreen              = nullptr;
     ID3D11VertexShader*       vsCamMv                   = nullptr;
@@ -1053,6 +1062,10 @@ struct ShaderAssets {
     ID3D11PixelShader*        psReactiveDiff[2]{};
     ID3D11PixelShader*        psReactiveDiffAndSnap[2]{};
     ID3D11PixelShader*        psReactiveAccum[2]{};
+    ID3D11ComputeShader*      csReactiveSnap[2]{};
+    ID3D11ComputeShader*      csReactiveDiff[2]{};
+    ID3D11ComputeShader*      csReactiveDiffAndSnap[2]{};
+    ID3D11ComputeShader*      csReactiveAccum[2]{};
     ID3D11PixelShader*        psVel[2]{};
     ID3D11PixelShader*        psEmitterStampHalfRes = nullptr;
     ID3D11PixelShader*        psEmitterStampRtv     = nullptr;

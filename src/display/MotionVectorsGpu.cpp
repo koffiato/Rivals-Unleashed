@@ -110,12 +110,15 @@ void ReleaseViewGpuResources(PerViewResources& v, bool clearFrozenSnapshot = tru
     v.hasLastPausedTrackDelta = false;
     v.lastPausedStaticSuppressReactive = false;
     v.pausedReactiveCleared = false;
+    SafeRelease(v.reactiveUav);
     SafeRelease(v.reactiveSrv);
     SafeRelease(v.reactiveRtv);
     SafeRelease(v.reactiveTex);
+    SafeRelease(v.preTmUav);
     SafeRelease(v.preTmSrv);
     SafeRelease(v.preTmRtv);
     SafeRelease(v.preTmTex);
+    SafeRelease(v.preTm2Uav);
     SafeRelease(v.preTm2Srv);
     SafeRelease(v.preTm2Rtv);
     SafeRelease(v.preTm2Tex);
@@ -138,6 +141,10 @@ void ReleaseViewGpuResources(PerViewResources& v, bool clearFrozenSnapshot = tru
     v.lastDofPassthrough      = false;
     v.stage24Taken            = false;
     v.stage24PreSrv           = nullptr;
+    v.stage24DeferredValid    = false;
+    v.stage24DeferredHalfRes  = false;
+    v.stage24DeferredPreSrv   = nullptr;
+    v.stage24DeferredHdrSrv   = nullptr;
     v.width                   = 0u;
     v.height                  = 0u;
     v.valid                   = false;
@@ -161,6 +168,10 @@ void ReleaseAllShaderAssets() noexcept {
         SafeRelease(g_shaders->psReactiveDiff[i]);
         SafeRelease(g_shaders->psReactiveDiffAndSnap[i]);
         SafeRelease(g_shaders->psReactiveAccum[i]);
+        SafeRelease(g_shaders->csReactiveSnap[i]);
+        SafeRelease(g_shaders->csReactiveDiff[i]);
+        SafeRelease(g_shaders->csReactiveDiffAndSnap[i]);
+        SafeRelease(g_shaders->csReactiveAccum[i]);
     }
     for (auto*& ps : g_shaders->psVel) {
         SafeRelease(ps);
@@ -208,6 +219,7 @@ void ReleaseAllShaderAssets() noexcept {
     g_shaders->inputLayouts.clear();
     SafeRelease(g_shaders->dev);
     g_shaders->compiled = false;
+    g_shaders->typedR8UavLoadSupported = false;
 }
 
 void ReleaseInactiveResources() noexcept {
@@ -440,6 +452,19 @@ bool EnsureShadersReady(ID3D11Device* dev) noexcept {
     ok = ok && ps(kHlslReactive, sizeof(kHlslReactive) - 1u, "ReactivePs.hlsl", "PS_ReactiveDiffAndSnap", g_shaders->psReactiveDiffAndSnap[1], mHalf1);
     ok = ok && ps(kHlslReactive, sizeof(kHlslReactive) - 1u, "ReactivePs.hlsl", "PS_ReactiveAccum", g_shaders->psReactiveAccum[0], mHalf0);
     ok = ok && ps(kHlslReactive, sizeof(kHlslReactive) - 1u, "ReactivePs.hlsl", "PS_ReactiveAccum", g_shaders->psReactiveAccum[1], mHalf1);
+    // Compute shader variants for reactive mask (optional fallback to PS on failure).
+    auto cs = [&](const char* src, size_t len, const char* name, const char* ep,
+                  ID3D11ComputeShader*& out, const D3D_SHADER_MACRO* defs) noexcept {
+        return CompileAndCreateComputeShader(dev, "MotionVectors", src, len, name, ep, out, defs);
+    };
+    (void)cs(kHlslReactiveSnapCs, sizeof(kHlslReactiveSnapCs) - 1u, "ReactiveSnapCs.hlsl", "CS_ReactiveSnapshot", g_shaders->csReactiveSnap[0], mHalf0);
+    (void)cs(kHlslReactiveSnapCs, sizeof(kHlslReactiveSnapCs) - 1u, "ReactiveSnapCs.hlsl", "CS_ReactiveSnapshot", g_shaders->csReactiveSnap[1], mHalf1);
+    (void)cs(kHlslReactiveCs, sizeof(kHlslReactiveCs) - 1u, "ReactiveCs.hlsl", "CS_ReactiveDiff", g_shaders->csReactiveDiff[0], mHalf0);
+    (void)cs(kHlslReactiveCs, sizeof(kHlslReactiveCs) - 1u, "ReactiveCs.hlsl", "CS_ReactiveDiff", g_shaders->csReactiveDiff[1], mHalf1);
+    (void)cs(kHlslReactiveCs, sizeof(kHlslReactiveCs) - 1u, "ReactiveCs.hlsl", "CS_ReactiveDiffAndSnap", g_shaders->csReactiveDiffAndSnap[0], mHalf0);
+    (void)cs(kHlslReactiveCs, sizeof(kHlslReactiveCs) - 1u, "ReactiveCs.hlsl", "CS_ReactiveDiffAndSnap", g_shaders->csReactiveDiffAndSnap[1], mHalf1);
+    (void)cs(kHlslReactiveCs, sizeof(kHlslReactiveCs) - 1u, "ReactiveCs.hlsl", "CS_ReactiveAccum", g_shaders->csReactiveAccum[0], mHalf0);
+    (void)cs(kHlslReactiveCs, sizeof(kHlslReactiveCs) - 1u, "ReactiveCs.hlsl", "CS_ReactiveAccum", g_shaders->csReactiveAccum[1], mHalf1);
     ok = ok && ps(kHlslEmitterStampPs, sizeof(kHlslEmitterStampPs) - 1u, "EmitterStampPs.hlsl", "PS_EmitterReactiveStamp", g_shaders->psEmitterStampHalfRes, mHalf1);
     ok = ok && ps(kHlslEmitterStampPs, sizeof(kHlslEmitterStampPs) - 1u, "EmitterStampPs.hlsl", "PS_EmitterReactiveStamp", g_shaders->psEmitterStampRtv, mHalf0);
     ok = ok && ps(kHlslVelocityPs, sizeof(kHlslVelocityPs) - 1u, "VelocityPs.hlsl", "PS_VelocityOut", g_shaders->psVel[0], mShell0);
@@ -491,10 +516,97 @@ bool EnsureShadersReady(ID3D11Device* dev) noexcept {
         return false;
     }
 
+    g_shaders->typedR8UavLoadSupported = false;
+    D3D11_FEATURE_DATA_D3D11_OPTIONS2 opts2{};
+    if (SUCCEEDED(dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &opts2, sizeof(opts2))) &&
+        opts2.TypedUAVLoadAdditionalFormats != FALSE) {
+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 fmtSup2{};
+        fmtSup2.InFormat = DXGI_FORMAT_R8_UNORM;
+        if (SUCCEEDED(dev->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &fmtSup2, sizeof(fmtSup2))) &&
+            (fmtSup2.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD) != 0u) {
+            g_shaders->typedR8UavLoadSupported = true;
+        }
+    }
+
     dev->AddRef();
     g_shaders->dev      = dev;
     g_shaders->compiled = true;
     return true;
+}
+
+bool CreateSharedAwareTex2d(
+    ID3D11Device*               dev,
+    uint32_t                    width,
+    uint32_t                    height,
+    DXGI_FORMAT                 fmt,
+    UINT                        bindFlags,
+    bool                        tryShared,
+    ID3D11Texture2D*&           outTex,
+    ID3D11RenderTargetView**    outRtv,
+    ID3D11ShaderResourceView**  outSrv,
+    ID3D11UnorderedAccessView** outUav) noexcept {
+    outTex = nullptr;
+    if (outRtv != nullptr) *outRtv = nullptr;
+    if (outSrv != nullptr) *outSrv = nullptr;
+    if (outUav != nullptr) *outUav = nullptr;
+
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width            = width;
+    td.Height           = height;
+    td.MipLevels        = 1u;
+    td.ArraySize        = 1u;
+    td.Format           = fmt;
+    td.SampleDesc.Count = 1u;
+    td.Usage            = D3D11_USAGE_DEFAULT;
+    td.BindFlags        = bindFlags;
+    td.MiscFlags        = tryShared ? (D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED) : 0u;
+
+    if (FAILED(dev->CreateTexture2D(&td, nullptr, &outTex)) || outTex == nullptr) {
+        if (tryShared) {
+            td.MiscFlags = 0u;
+            if (FAILED(dev->CreateTexture2D(&td, nullptr, &outTex)) || outTex == nullptr) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+
+    bool ok = true;
+    if (ok && outRtv != nullptr && (bindFlags & D3D11_BIND_RENDER_TARGET) != 0u) {
+        ok = SUCCEEDED(dev->CreateRenderTargetView(outTex, nullptr, outRtv)) && (*outRtv != nullptr);
+    }
+    if (ok && outSrv != nullptr && (bindFlags & D3D11_BIND_SHADER_RESOURCE) != 0u) {
+        ok = SUCCEEDED(dev->CreateShaderResourceView(outTex, nullptr, outSrv)) && (*outSrv != nullptr);
+    }
+    if (ok && outUav != nullptr && (bindFlags & D3D11_BIND_UNORDERED_ACCESS) != 0u) {
+        ok = SUCCEEDED(dev->CreateUnorderedAccessView(outTex, nullptr, outUav)) && (*outUav != nullptr);
+    }
+    if (!ok) {
+        if (outUav != nullptr) SafeRelease(*outUav);
+        if (outSrv != nullptr) SafeRelease(*outSrv);
+        if (outRtv != nullptr) SafeRelease(*outRtv);
+        SafeRelease(outTex);
+        return false;
+    }
+    return true;
+}
+
+bool CreatePreTmTarget(
+    ID3D11Device*               dev,
+    uint32_t                    width,
+    uint32_t                    height,
+    ID3D11Texture2D*&           outTex,
+    ID3D11RenderTargetView*&    outRtv,
+    ID3D11ShaderResourceView*&  outSrv,
+    ID3D11UnorderedAccessView*& outUav) noexcept {
+    if (CreateSharedAwareTex2d(
+            dev, width, height, DXGI_FORMAT_R10G10B10A2_UNORM,
+            D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET,
+            false, outTex, &outRtv, &outSrv, &outUav)) {
+        return true;
+    }
+    return CreateTex2dRtSrv(dev, width, height, DXGI_FORMAT_R10G10B10A2_UNORM, outTex, outRtv, outSrv);
 }
 
 bool EnsurePerViewTargets(
@@ -522,7 +634,10 @@ bool EnsurePerViewTargets(
     const size_t slotCount = allowPingPong ? 2u : 1u;
     for (size_t i = 0u; i < slotCount; ++i) {
         if (v.mvTex[i] == nullptr &&
-            !CreateTex2dRtSrv(dev, width, height, DXGI_FORMAT_R16G16_FLOAT, v.mvTex[i], v.mvRtv[i], v.mvSrv[i])) {
+            !CreateSharedAwareTex2d(
+                dev, width, height, DXGI_FORMAT_R16G16_FLOAT,
+                D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE,
+                true, v.mvTex[i], &v.mvRtv[i], &v.mvSrv[i], nullptr)) {
             ReleaseViewGpuResources(v, true);
             return false;
         }
@@ -533,7 +648,13 @@ bool EnsurePerViewTargets(
             const bool useHalfRes = (width > 1920u) || (height > 1080u);
             const uint32_t rW = useHalfRes ? ((width + 1u) / 2u) : width;
             const uint32_t rH = useHalfRes ? ((height + 1u) / 2u) : height;
-            if (!CreateTex2dRtSrv(dev, rW, rH, DXGI_FORMAT_R8_UNORM, v.reactiveTex, v.reactiveRtv, v.reactiveSrv)) {
+            const bool reactOk =
+                CreateSharedAwareTex2d(
+                    dev, rW, rH, DXGI_FORMAT_R8_UNORM,
+                    D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS,
+                    true, v.reactiveTex, &v.reactiveRtv, &v.reactiveSrv, &v.reactiveUav) ||
+                CreateTex2dRtSrv(dev, rW, rH, DXGI_FORMAT_R8_UNORM, v.reactiveTex, v.reactiveRtv, v.reactiveSrv);
+            if (!reactOk) {
                 ReleaseViewGpuResources(v);
                 return false;
             }
@@ -543,18 +664,20 @@ bool EnsurePerViewTargets(
         }
 
         if (v.preTmTex == nullptr &&
-            !CreateTex2dRtSrv(dev, v.reactiveWidth, v.reactiveHeight, DXGI_FORMAT_R10G10B10A2_UNORM,
-                              v.preTmTex, v.preTmRtv, v.preTmSrv)) {
+            !CreatePreTmTarget(dev, v.reactiveWidth, v.reactiveHeight, v.preTmTex, v.preTmRtv, v.preTmSrv, v.preTmUav)) {
             ReleaseViewGpuResources(v);
             return false;
         }
     } else if (v.reactiveTex != nullptr || v.preTmTex != nullptr || v.preTm2Tex != nullptr) {
+        SafeRelease(v.reactiveUav);
         SafeRelease(v.reactiveSrv);
         SafeRelease(v.reactiveRtv);
         SafeRelease(v.reactiveTex);
+        SafeRelease(v.preTmUav);
         SafeRelease(v.preTmSrv);
         SafeRelease(v.preTmRtv);
         SafeRelease(v.preTmTex);
+        SafeRelease(v.preTm2Uav);
         SafeRelease(v.preTm2Srv);
         SafeRelease(v.preTm2Rtv);
         SafeRelease(v.preTm2Tex);
@@ -566,6 +689,10 @@ bool EnsurePerViewTargets(
         v.stage22PostTmValid  = false;
         v.stage24Taken        = false;
         v.stage24PreSrv       = nullptr;
+        v.stage24DeferredValid   = false;
+        v.stage24DeferredHalfRes = false;
+        v.stage24DeferredPreSrv  = nullptr;
+        v.stage24DeferredHdrSrv  = nullptr;
     }
 
     return true;
@@ -586,17 +713,17 @@ bool EnsurePausedMbTarget(
 }
 
 bool EnsurePreTm2Target(PerViewResources& v) noexcept {
-    if (v.preTm2Tex != nullptr && v.preTm2Rtv != nullptr && v.preTm2Srv != nullptr) {
+    if (v.preTm2Tex != nullptr && v.preTm2Srv != nullptr && (v.preTm2Uav != nullptr || v.preTm2Rtv != nullptr)) {
         return true;
     }
     if (v.dev == nullptr || v.reactiveWidth == 0u || v.reactiveHeight == 0u) {
         return false;
     }
+    SafeRelease(v.preTm2Uav);
     SafeRelease(v.preTm2Srv);
     SafeRelease(v.preTm2Rtv);
     SafeRelease(v.preTm2Tex);
-    return CreateTex2dRtSrv(v.dev, v.reactiveWidth, v.reactiveHeight, DXGI_FORMAT_R10G10B10A2_UNORM,
-                            v.preTm2Tex, v.preTm2Rtv, v.preTm2Srv);
+    return CreatePreTmTarget(v.dev, v.reactiveWidth, v.reactiveHeight, v.preTm2Tex, v.preTm2Rtv, v.preTm2Srv, v.preTm2Uav);
 }
 
 ID3D11DepthStencilView* EnsureReadOnlyDsv(
@@ -2395,35 +2522,98 @@ bool ReadReactiveHdrSrvSeh(
     }
 }
 
+// Minimal CS state guard for reactive passes: saves OM RTV/DSV because binding
+// Frostbite's HDR texture as CS SRV can auto-unbind it from OM.
+struct SavedReactiveCsState {
+    ID3D11RenderTargetView*    omRtv = nullptr;
+    ID3D11DepthStencilView*    omDsv = nullptr;
+    ID3D11ComputeShader*       cs    = nullptr;
+    SavedConstantBuffers<1u>   csCb0{};
+    ID3D11ShaderResourceView*  csSrvs[2]{};
+    ID3D11UnorderedAccessView* csUavs[2]{};
+    ID3D11SamplerState*        csSamp0 = nullptr;
+
+    void Save(ID3D11DeviceContext* ctx) noexcept {
+        ctx->OMGetRenderTargets(1u, &omRtv, &omDsv);
+        ctx->CSGetShader(&cs, nullptr, nullptr);
+        csCb0.SaveCS(ctx, 0u);
+        ctx->CSGetShaderResources(0u, 2u, csSrvs);
+        ctx->CSGetUnorderedAccessViews(0u, 2u, csUavs);
+        ctx->CSGetSamplers(0u, 1u, &csSamp0);
+    }
+
+    void Restore(ID3D11DeviceContext* ctx) noexcept {
+        ID3D11UnorderedAccessView* const nullUavs[2] = {nullptr, nullptr};
+        ID3D11ShaderResourceView* const  nullSrvs[2] = {nullptr, nullptr};
+        const UINT keepCounts[2] = {~0u, ~0u};
+        ctx->CSSetUnorderedAccessViews(0u, 2u, nullUavs, nullptr);
+        ctx->CSSetShaderResources(0u, 2u, nullSrvs);
+        ctx->OMSetRenderTargets(1u, &omRtv, omDsv);
+        ctx->CSSetShaderResources(0u, 2u, csSrvs);
+        ctx->CSSetUnorderedAccessViews(0u, 2u, csUavs, keepCounts);
+        csCb0.RestoreCS(ctx, 0u);
+        ctx->CSSetSamplers(0u, 1u, &csSamp0);
+        ctx->CSSetShader(cs, nullptr, 0u);
+
+        SafeRelease(csSamp0);
+        SafeRelease(csUavs[0]);
+        SafeRelease(csUavs[1]);
+        SafeRelease(csSrvs[0]);
+        SafeRelease(csSrvs[1]);
+        csCb0.Release();
+        SafeRelease(cs);
+        SafeRelease(omDsv);
+        SafeRelease(omRtv);
+    }
+};
+
 bool DispatchReactiveSnapshot(
     ID3D11DeviceContext*      d3dCtx,
     PerViewResources&         v,
     ID3D11ShaderResourceView* hdrSrv) noexcept {
     const size_t halfIdx = v.reactiveHalfRes ? 1u : 0u;
-    if (hdrSrv == nullptr || v.preTmRtv == nullptr ||
-        g_shaders->vsFullscreen == nullptr || g_shaders->psReactiveSnap[halfIdx] == nullptr) {
+    if (hdrSrv == nullptr) {
+        return false;
+    }
+
+    const bool useCs = (v.preTmUav != nullptr) && (g_shaders->csReactiveSnap[halfIdx] != nullptr);
+    if (!useCs && (v.preTmRtv == nullptr || g_shaders->vsFullscreen == nullptr || g_shaders->psReactiveSnap[halfIdx] == nullptr)) {
         return false;
     }
 
     NotifyMvGpuPass(d3dCtx, 2u, true);
 
-    SavedFullscreenPsState saved{};
-    saved.Save(d3dCtx);
-
     ReactiveCB rcb{};
     rcb.rcpFullFrame[0] = (v.width > 0u) ? (1.0f / static_cast<float>(v.width)) : 0.0f;
     rcb.rcpFullFrame[1] = (v.height > 0u) ? (1.0f / static_cast<float>(v.height)) : 0.0f;
     rcb.isHalfRes       = v.reactiveHalfRes ? 1u : 0u;
+    rcb.reactiveDims[0] = v.reactiveWidth;
+    rcb.reactiveDims[1] = v.reactiveHeight;
     UpdateDynamicConstantBuffer(d3dCtx, g_shaders->cbReactive, rcb);
-    DrawFullscreenPsPass(
-        d3dCtx, &v.preTmRtv, 1u, v.reactiveWidth, v.reactiveHeight,
-        g_shaders->psReactiveSnap[halfIdx], g_shaders->cbReactive, &hdrSrv, 1u,
-        g_shaders->sampLinearClamp, g_shaders->bsOpaque);
 
-    ID3D11ShaderResourceView* nullSrv = nullptr;
-    d3dCtx->PSSetShaderResources(0u, 1u, &nullSrv);
-
-    saved.Restore(d3dCtx);
+    if (useCs) {
+        SavedReactiveCsState saved{};
+        saved.Save(d3dCtx);
+        ID3D11RenderTargetView* nullRtv = nullptr;
+        d3dCtx->OMSetRenderTargets(1u, &nullRtv, nullptr);
+        d3dCtx->CSSetShader(g_shaders->csReactiveSnap[halfIdx], nullptr, 0u);
+        d3dCtx->CSSetConstantBuffers(0u, 1u, &g_shaders->cbReactive);
+        d3dCtx->CSSetSamplers(0u, 1u, &g_shaders->sampLinearClamp);
+        d3dCtx->CSSetShaderResources(0u, 1u, &hdrSrv);
+        d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &v.preTmUav, nullptr);
+        d3dCtx->Dispatch((v.reactiveWidth + 7u) / 8u, (v.reactiveHeight + 7u) / 8u, 1u);
+        saved.Restore(d3dCtx);
+    } else {
+        SavedFullscreenPsState saved{};
+        saved.Save(d3dCtx);
+        DrawFullscreenPsPass(
+            d3dCtx, &v.preTmRtv, 1u, v.reactiveWidth, v.reactiveHeight,
+            g_shaders->psReactiveSnap[halfIdx], g_shaders->cbReactive, &hdrSrv, 1u,
+            g_shaders->sampLinearClamp, g_shaders->bsOpaque);
+        ID3D11ShaderResourceView* nullSrv = nullptr;
+        d3dCtx->PSSetShaderResources(0u, 1u, &nullSrv);
+        saved.Restore(d3dCtx);
+    }
 
     NotifyMvGpuPass(d3dCtx, 2u, false);
     return true;
@@ -2457,6 +2647,8 @@ void DrawReactiveFullscreenPs(
     rcb.diffThreshold   = v.reactiveHalfRes ? 0.015f : 0.02f;
     rcb.maxClamp        = 1.0f;
     rcb.isHalfRes       = v.reactiveHalfRes ? 1u : 0u;
+    rcb.reactiveDims[0] = v.reactiveWidth;
+    rcb.reactiveDims[1] = v.reactiveHeight;
     UpdateDynamicConstantBuffer(d3dCtx, g_shaders->cbReactive, rcb);
 
     ID3D11RenderTargetView* rtvs[2] = { v.reactiveRtv, useMrtSnap ? v.preTm2Rtv : nullptr };
@@ -2477,18 +2669,55 @@ void DispatchReactivePass(
     ID3D11ShaderResourceView* postSrv,
     bool                      isAccum,
     bool                      writePostTmSnap) noexcept {
-    if (preTmSrv == nullptr || postSrv == nullptr || v.reactiveRtv == nullptr) {
+    if (preTmSrv == nullptr || postSrv == nullptr || v.reactiveTex == nullptr) {
         return;
     }
 
+    const size_t halfIdx = v.reactiveHalfRes ? 1u : 0u;
+    const bool useMrtSnap = !isAccum && writePostTmSnap && (v.preTm2Uav != nullptr) &&
+        (g_shaders->csReactiveDiffAndSnap[halfIdx] != nullptr);
+    ID3D11ComputeShader* cs = isAccum
+        ? (g_shaders->typedR8UavLoadSupported ? g_shaders->csReactiveAccum[halfIdx] : nullptr)
+        : (useMrtSnap ? g_shaders->csReactiveDiffAndSnap[halfIdx] : g_shaders->csReactiveDiff[halfIdx]);
+    const bool useCs = (v.reactiveUav != nullptr) && (cs != nullptr);
+
     NotifyMvGpuPass(d3dCtx, 2u, true);
 
-    SavedFullscreenPsState saved{};
-    saved.Save(d3dCtx);
+    if (useCs) {
+        SavedReactiveCsState saved{};
+        saved.Save(d3dCtx);
 
-    DrawReactiveFullscreenPs(d3dCtx, v, preTmSrv, postSrv, isAccum, writePostTmSnap);
+        ReactiveCB rcb{};
+        rcb.rcpFullFrame[0] = (v.width > 0u) ? (1.0f / static_cast<float>(v.width)) : 0.0f;
+        rcb.rcpFullFrame[1] = (v.height > 0u) ? (1.0f / static_cast<float>(v.height)) : 0.0f;
+        rcb.diffGain        = v.reactiveHalfRes ? 5.0f : 4.0f;
+        rcb.diffThreshold   = v.reactiveHalfRes ? 0.015f : 0.02f;
+        rcb.maxClamp        = 1.0f;
+        rcb.isHalfRes       = v.reactiveHalfRes ? 1u : 0u;
+        rcb.reactiveDims[0] = v.reactiveWidth;
+        rcb.reactiveDims[1] = v.reactiveHeight;
+        UpdateDynamicConstantBuffer(d3dCtx, g_shaders->cbReactive, rcb);
 
-    saved.Restore(d3dCtx);
+        ID3D11RenderTargetView* nullRtv = nullptr;
+        d3dCtx->OMSetRenderTargets(1u, &nullRtv, nullptr);
+        ID3D11ShaderResourceView* srvs[2] = { preTmSrv, postSrv };
+        ID3D11UnorderedAccessView* uavs[2] = { v.reactiveUav, useMrtSnap ? v.preTm2Uav : nullptr };
+        d3dCtx->CSSetShader(cs, nullptr, 0u);
+        d3dCtx->CSSetConstantBuffers(0u, 1u, &g_shaders->cbReactive);
+        d3dCtx->CSSetSamplers(0u, 1u, &g_shaders->sampLinearClamp);
+        d3dCtx->CSSetShaderResources(0u, 2u, srvs);
+        d3dCtx->CSSetUnorderedAccessViews(0u, useMrtSnap ? 2u : 1u, uavs, nullptr);
+        d3dCtx->Dispatch((v.reactiveWidth + 7u) / 8u, (v.reactiveHeight + 7u) / 8u, 1u);
+
+        saved.Restore(d3dCtx);
+    } else {
+        SavedFullscreenPsState saved{};
+        saved.Save(d3dCtx);
+
+        DrawReactiveFullscreenPs(d3dCtx, v, preTmSrv, postSrv, isAccum, writePostTmSnap);
+
+        saved.Restore(d3dCtx);
+    }
 
     NotifyMvGpuPass(d3dCtx, 2u, false);
 }

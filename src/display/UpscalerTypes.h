@@ -24,6 +24,9 @@ struct UpscalerFinalPostInput {
     ID3D11ShaderResourceView* linearDepthSrv         = nullptr;
     ID3D11ShaderResourceView* rawDepthSrv            = nullptr;
     ID3D11ShaderResourceView* reactiveSrv            = nullptr;
+    ID3D11ShaderResourceView* stage24PreTmSrv        = nullptr;
+    ID3D11ShaderResourceView* stage24ExpectedHdrSrv  = nullptr;
+    bool                      stage24HalfRes         = false;
     float                     jitterPxX              = 0.0f;
     float                     jitterPxY              = 0.0f;
     float                     nearPlane              = 0.1f;

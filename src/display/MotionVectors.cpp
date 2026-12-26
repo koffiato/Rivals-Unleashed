@@ -820,6 +820,10 @@ void OnStage15_5DrawRootViewMid(SafetyHookContext& ctx) {
     v.currFrameDofPassthrough = false;
     v.stage24Taken            = false;
     v.stage24PreSrv           = nullptr;
+    v.stage24DeferredValid    = false;
+    v.stage24DeferredHalfRes  = false;
+    v.stage24DeferredPreSrv   = nullptr;
+    v.stage24DeferredHdrSrv   = nullptr;
     v.lastDrawViewOut       = drawViewOut;
     v.lastCurrCamPos[0]     = currCamPos[0];
     v.lastCurrCamPos[1]     = currCamPos[1];
@@ -1158,6 +1162,17 @@ uint32_t CountDispatchListBlocksSeh(uintptr_t drawViewOut, size_t fieldOff) noex
     }
 }
 
+bool ShouldDeferStage24ToFsr() noexcept {
+    const uint32_t mask = g_consumerMask.load(std::memory_order_acquire);
+    constexpr uint32_t kUpscalerBit = static_cast<uint32_t>(MvConsumer::Upscaler);
+    constexpr uint32_t kStandaloneMask =
+        static_cast<uint32_t>(MvConsumer::SmaaT2x) |
+        static_cast<uint32_t>(MvConsumer::ProfilerViewer);
+    return ((mask & kUpscalerBit) != 0u) &&
+           ((mask & kStandaloneMask) == 0u) &&
+           !g_debugSrvsCaptureActive.load(std::memory_order_acquire);
+}
+
 void OnStage22_23Mid(SafetyHookContext& ctx) {
     ru::hooks::ScopedStripedActiveCall activeGuard(g_activeHookCalls);
     if (!IsReactiveMaskNeeded()) {
@@ -1178,6 +1193,10 @@ void OnStage22_23Mid(SafetyHookContext& ctx) {
 
     AcquireSRWLockExclusive(&g_gpuLock);
     PerViewResources& v = g_viewPool->views[viewIdx];
+    v.stage24DeferredValid   = false;
+    v.stage24DeferredHalfRes = false;
+    v.stage24DeferredPreSrv  = nullptr;
+    v.stage24DeferredHdrSrv  = nullptr;
     if (v.valid) {
         if (v.lastPausedStaticSuppressReactive) {
             if (!v.pausedReactiveCleared && v.reactiveRtv != nullptr) {
@@ -1203,7 +1222,8 @@ void OnStage22_23Mid(SafetyHookContext& ctx) {
             // Stage 24 Pre skips a redundant full-frame HDR snapshot read.
             const bool wantPostTmSnap = doDiff && (s24Blocks != 0u) &&
                 (!spriteDof || v.lastDofPassthrough) && EnsurePreTm2Target(v) &&
-                (g_shaders->psReactiveDiffAndSnap[v.reactiveHalfRes ? 1u : 0u] != nullptr);
+                ((v.preTm2Uav != nullptr && g_shaders->csReactiveDiffAndSnap[v.reactiveHalfRes ? 1u : 0u] != nullptr) ||
+                 (v.preTm2Rtv != nullptr && g_shaders->psReactiveDiffAndSnap[v.reactiveHalfRes ? 1u : 0u] != nullptr));
             std::vector<std::shared_ptr<FinishedDrawListData>> emitterLists;
             CollectEmitterDrawLists(v, emitterLists);
 
@@ -1224,24 +1244,44 @@ void OnStage22_23Mid(SafetyHookContext& ctx) {
                 }
             } else {
                 const MvGpuPassHook passHook = g_gpuPassHook.load(std::memory_order_acquire);
-                if (passHook != nullptr) {
-                    passHook(d3dCtx, 2u, true);
-                }
-                SavedD3dState saved{};
-                saved.Save(d3dCtx);
-
-                if (doClear) {
-                    const FLOAT zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-                    d3dCtx->ClearRenderTargetView(v.reactiveRtv, zero);
-                } else {
-                    DrawReactiveFullscreenPs(d3dCtx, v, v.preTmSrv, postHdrSrv, false, wantPostTmSnap);
+                const size_t halfIdx = v.reactiveHalfRes ? 1u : 0u;
+                const bool useCsBeforeEmitters = doDiff &&
+                    (v.reactiveUav != nullptr) &&
+                    (!wantPostTmSnap || v.preTm2Uav != nullptr) &&
+                    (wantPostTmSnap ? g_shaders->csReactiveDiffAndSnap[halfIdx] : g_shaders->csReactiveDiff[halfIdx]) != nullptr;
+                if (useCsBeforeEmitters) {
+                    DispatchReactivePass(d3dCtx, v, v.preTmSrv, postHdrSrv, false, wantPostTmSnap);
                     v.stage22PostTmValid = wantPostTmSnap;
-                }
-                StampOpaqueEmittersIntoReactiveBody(d3dCtx, v, emitterLists);
+                    if (passHook != nullptr) {
+                        passHook(d3dCtx, 2u, true);
+                    }
+                    SavedD3dState saved{};
+                    saved.Save(d3dCtx);
+                    StampOpaqueEmittersIntoReactiveBody(d3dCtx, v, emitterLists);
+                    saved.Restore(d3dCtx);
+                    if (passHook != nullptr) {
+                        passHook(d3dCtx, 2u, false);
+                    }
+                } else {
+                    if (passHook != nullptr) {
+                        passHook(d3dCtx, 2u, true);
+                    }
+                    SavedD3dState saved{};
+                    saved.Save(d3dCtx);
 
-                saved.Restore(d3dCtx);
-                if (passHook != nullptr) {
-                    passHook(d3dCtx, 2u, false);
+                    if (doClear) {
+                        const FLOAT zero[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+                        d3dCtx->ClearRenderTargetView(v.reactiveRtv, zero);
+                    } else {
+                        DrawReactiveFullscreenPs(d3dCtx, v, v.preTmSrv, postHdrSrv, false, wantPostTmSnap);
+                        v.stage22PostTmValid = wantPostTmSnap;
+                    }
+                    StampOpaqueEmittersIntoReactiveBody(d3dCtx, v, emitterLists);
+
+                    saved.Restore(d3dCtx);
+                    if (passHook != nullptr) {
+                        passHook(d3dCtx, 2u, false);
+                    }
                 }
             }
         }
@@ -1302,6 +1342,10 @@ void OnStage24PreMid(SafetyHookContext& ctx) {
 
     AcquireSRWLockExclusive(&g_gpuLock);
     PerViewResources& v = g_viewPool->views[viewIdx];
+    v.stage24DeferredValid   = false;
+    v.stage24DeferredHalfRes = false;
+    v.stage24DeferredPreSrv  = nullptr;
+    v.stage24DeferredHdrSrv  = nullptr;
     if (v.valid) {
         if (v.lastPausedStaticSuppressReactive) {
             v.stage22PostTmValid = false;
@@ -1373,8 +1417,19 @@ void OnStage24PostMid(SafetyHookContext& ctx) {
 
     AcquireSRWLockExclusive(&g_gpuLock);
     PerViewResources& v = g_viewPool->views[viewIdx];
+    v.stage24DeferredValid   = false;
+    v.stage24DeferredHalfRes = false;
+    v.stage24DeferredPreSrv  = nullptr;
+    v.stage24DeferredHdrSrv  = nullptr;
     if (v.valid && !v.lastPausedStaticSuppressReactive && v.stage24Taken && v.stage24PreSrv != nullptr) {
-        DispatchReactivePass(d3dCtx, v, v.stage24PreSrv, postHdrSrv, true, false);
+        if (ShouldDeferStage24ToFsr()) {
+            v.stage24DeferredValid   = true;
+            v.stage24DeferredHalfRes = v.reactiveHalfRes;
+            v.stage24DeferredPreSrv  = v.stage24PreSrv;
+            v.stage24DeferredHdrSrv  = postHdrSrv;
+        } else {
+            DispatchReactivePass(d3dCtx, v, v.stage24PreSrv, postHdrSrv, true, false);
+        }
     }
     v.stage24Taken  = false;
     v.stage24PreSrv = nullptr;
@@ -1431,6 +1486,10 @@ void OnPreMainTransparent(void* worldRenderer, void* view, void* renderCtx, void
 
     AcquireSRWLockExclusive(&g_gpuLock);
     PerViewResources& v = g_viewPool->views[viewIdx];
+    v.stage24DeferredValid   = false;
+    v.stage24DeferredHalfRes = false;
+    v.stage24DeferredPreSrv  = nullptr;
+    v.stage24DeferredHdrSrv  = nullptr;
     if (v.valid) {
         if (v.lastPausedStaticSuppressReactive) {
             if (!v.pausedReactiveCleared && v.reactiveRtv != nullptr) {
@@ -1502,7 +1561,12 @@ MotionVectorViewResources GetMotionVectorViewResources(uint32_t viewIndex) noexc
         out.motionBlurMvSrv     = v.activeMotionBlurMvSrv;
         out.linearDepthSrv      = v.lastLinearDepthSrv;
         out.rawDepthSrv         = v.lastDepthSrv;
-        out.reactiveSrv         = v.reactiveSrv;
+        out.reactiveSrv           = v.reactiveSrv;
+        if (v.stage24DeferredValid) {
+            out.stage24PreTmSrv       = v.stage24DeferredPreSrv;
+            out.stage24ExpectedHdrSrv = v.stage24DeferredHdrSrv;
+            out.stage24HalfRes        = v.stage24DeferredHalfRes;
+        }
         out.width               = v.width;
         out.height              = v.height;
         out.historyReset        = v.historyReset;

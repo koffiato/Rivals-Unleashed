@@ -50,7 +50,7 @@ float2 PS_CameraMotionVectors(CamMvVsOut input) : SV_Target0 {
         return float2(0.0f, 0.0f);
     }
     float2 prevUv = p.xy * rcp(p.z);
-    return prevUv - input.uv;
+    return clamp(prevUv - input.uv, -65000.0f, 65000.0f);
 }
 )";
 
@@ -65,7 +65,7 @@ cbuffer ReactiveCB : register(b0) {
     float  g_diffThreshold;
     float  g_maxClamp;
     uint   g_isHalfRes;
-    float2 g_rPad;
+    uint2  g_reactiveDims;
 };
 
 struct ReactiveDiffSnapOut {
@@ -127,6 +127,110 @@ float PS_ReactiveAccum(float4 svPos : SV_Position) : SV_Target0 {
         discard;
     }
     return curR;
+}
+)";
+
+inline constexpr char kHlslReactiveSnapCs[] = R"(
+Texture2D<float4>         g_srcHdr   : register(t0);
+SamplerState              g_linClamp : register(s0);
+RWTexture2D<unorm float4> u_preTmOut : register(u0);
+
+cbuffer ReactiveCB : register(b0) {
+    float2 g_rcpFullFrame;
+    float  g_diffGain;
+    float  g_diffThreshold;
+    float  g_maxClamp;
+    uint   g_isHalfRes;
+    uint2  g_reactiveDims;
+};
+
+float3 SanitizeHdrColor(float3 c) {
+    return min(max(c, float3(0.0f, 0.0f, 0.0f)), float3(65504.0f, 65504.0f, 65504.0f));
+}
+
+[numthreads(8, 8, 1)]
+void CS_ReactiveSnapshot(uint3 dtid : SV_DispatchThreadID) {
+    if (dtid.x >= g_reactiveDims.x || dtid.y >= g_reactiveDims.y) {
+        return;
+    }
+#if HALF_RES
+    float2 uv = (float2(dtid.xy) + 0.5f) * (2.0f * g_rcpFullFrame);
+    float3 hdr = SanitizeHdrColor(g_srcHdr.SampleLevel(g_linClamp, uv, 0.0f).rgb);
+#else
+    float3 hdr = SanitizeHdrColor(g_srcHdr.Load(int3(int2(dtid.xy), 0)).rgb);
+#endif
+    float peak = max(hdr.r, max(hdr.g, hdr.b));
+    u_preTmOut[dtid.xy] = float4(hdr * rcp(1.0f + peak), 0.0f);
+}
+)";
+
+inline constexpr char kHlslReactiveCs[] = R"(
+Texture2D<float4>         g_preTmIn  : register(t0);
+Texture2D<float4>         g_postHdr  : register(t1);
+SamplerState              g_linClamp : register(s0);
+RWTexture2D<unorm float>  u_reactive : register(u0);
+RWTexture2D<unorm float4> u_preTm2   : register(u1);
+
+cbuffer ReactiveCB : register(b0) {
+    float2 g_rcpFullFrame;
+    float  g_diffGain;
+    float  g_diffThreshold;
+    float  g_maxClamp;
+    uint   g_isHalfRes;
+    uint2  g_reactiveDims;
+};
+
+float3 SanitizeHdrColor(float3 c) {
+    return min(max(c, float3(0.0f, 0.0f, 0.0f)), float3(65504.0f, 65504.0f, 65504.0f));
+}
+
+float ComputeReactiveCs(uint2 xy, out float3 outPostTm) {
+    float3 preTm = g_preTmIn.Load(int3(int2(xy), 0)).rgb;
+#if HALF_RES
+    float2 uv = (float2(xy) + 0.5f) * (2.0f * g_rcpFullFrame);
+    float3 post = SanitizeHdrColor(g_postHdr.SampleLevel(g_linClamp, uv, 0.0f).rgb);
+#else
+    float3 post = SanitizeHdrColor(g_postHdr.Load(int3(int2(xy), 0)).rgb);
+#endif
+    float peak = max(post.r, max(post.g, post.b));
+    float3 postTm = post * rcp(1.0f + peak);
+    outPostTm = postTm;
+    float3 diff = abs(postTm - preTm);
+    float mag = max(diff.r, max(diff.g, diff.b)) + dot(diff, float3(0.299f, 0.587f, 0.114f)) * 0.5f;
+    float r = saturate((mag - g_diffThreshold) * g_diffGain);
+    return min(r, g_maxClamp);
+}
+
+[numthreads(8, 8, 1)]
+void CS_ReactiveDiff(uint3 dtid : SV_DispatchThreadID) {
+    if (dtid.x >= g_reactiveDims.x || dtid.y >= g_reactiveDims.y) {
+        return;
+    }
+    float3 postTm;
+    u_reactive[dtid.xy] = ComputeReactiveCs(dtid.xy, postTm);
+}
+
+[numthreads(8, 8, 1)]
+void CS_ReactiveDiffAndSnap(uint3 dtid : SV_DispatchThreadID) {
+    if (dtid.x >= g_reactiveDims.x || dtid.y >= g_reactiveDims.y) {
+        return;
+    }
+    float3 postTm;
+    u_reactive[dtid.xy] = ComputeReactiveCs(dtid.xy, postTm);
+    u_preTm2[dtid.xy]   = float4(postTm, 0.0f);
+}
+
+[numthreads(8, 8, 1)]
+void CS_ReactiveAccum(uint3 dtid : SV_DispatchThreadID) {
+    if (dtid.x >= g_reactiveDims.x || dtid.y >= g_reactiveDims.y) {
+        return;
+    }
+    float3 postTm;
+    float curR = ComputeReactiveCs(dtid.xy, postTm);
+    if (curR <= 0.0f) {
+        return;
+    }
+    u_reactive[dtid.xy] = max(u_reactive[dtid.xy], curR);
 }
 )";
 
@@ -268,7 +372,7 @@ float2 PS_VelocityOut(PSIn input) : SV_Target0 {
     }
     float2 currUv = input.currUvW.xy * rcp(input.currUvW.z);
     float2 prevUv = input.prevUvW.xy * rcp(input.prevUvW.z);
-    return prevUv - currUv;
+    return clamp(prevUv - currUv, -65000.0f, 65000.0f);
 }
 )";
 

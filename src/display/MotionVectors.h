@@ -22,7 +22,10 @@ struct MotionVectorViewResources {
     ID3D11ShaderResourceView* motionBlurMvSrv     = nullptr; // Equals mvSrv when live; preserved/reprojected MV SRV when paused
     ID3D11ShaderResourceView* linearDepthSrv      = nullptr; // R32_FLOAT, view-space linear Z (view+0x518)
     ID3D11ShaderResourceView* rawDepthSrv         = nullptr; // Hardware D24S8 non-inverted [0, 1] NDC depth (view+0xE8 / +0x508)
-    ID3D11ShaderResourceView* reactiveSrv         = nullptr; // R8_UNORM, [0, 1]
+    ID3D11ShaderResourceView* reactiveSrv           = nullptr; // R8_UNORM, [0, 1]
+    ID3D11ShaderResourceView* stage24PreTmSrv       = nullptr; // Non-null when Stage 24 Post diff is deferred to FSR prep
+    ID3D11ShaderResourceView* stage24ExpectedHdrSrv = nullptr; // Must match FSR srcHdrSrv to apply fused Stage 24 diff
+    bool                      stage24HalfRes        = false;
     uint32_t                  width               = 0u;
     uint32_t                  height              = 0u;
     bool                      historyReset        = false;
