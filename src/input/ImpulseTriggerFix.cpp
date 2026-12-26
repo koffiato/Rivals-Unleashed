@@ -1856,6 +1856,16 @@ void InstallImpulseTriggerFix(bool enableImpulseTriggers) {
     }
     tx.Commit();
     ru::events::RegisterOnCleanExit(&ShutdownImpulseTriggerFix);
+    {
+        static std::atomic<bool> s_configObserverRegistered{false};
+        if (!s_configObserverRegistered.exchange(true, std::memory_order_acq_rel)) {
+            ru::events::RegisterOnConfigChanged([](const ru::Config& cfg) {
+                if (cfg.enableImpulseTriggers != g_enabled.load(std::memory_order_acquire)) {
+                    SetImpulseTriggersEnabled(cfg.enableImpulseTriggers);
+                }
+            });
+        }
+    }
 
     if (VerifyPdataBounds(kAddrPadRumbleAddStart, kAddrPadRumbleAddEnd, false, "PadRumble::addRumble") &&
         ru::mem::PatchBytesVerified(

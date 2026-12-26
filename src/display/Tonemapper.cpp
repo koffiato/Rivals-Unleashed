@@ -2,6 +2,7 @@
 #include "display/Tonemapper.h"
 #include "display/D3d11Helpers.h"
 
+#include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -1315,6 +1316,9 @@ void InstallTonemapper() noexcept {
 
     g_globalMode.store(static_cast<int>(Config::Get().tonemapper), std::memory_order_release);
     g_photoModeOverride.store(static_cast<int>(TonemapperOverride::None), std::memory_order_release);
+    ru::events::RegisterOnConfigChanged([](const Config& cfg) {
+        SetTonemapperMode(cfg.tonemapper);
+    });
 
     if (!ru::hooks::VerifyFunctionPdataAndPrologue(
             kAddrDrawTonemap,

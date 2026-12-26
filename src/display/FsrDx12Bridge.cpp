@@ -1104,10 +1104,19 @@ void ReleaseAllDeviceObjectsLocked(FsrBridgeState& b) noexcept {
     b.hasLastQpc      = false;
 }
 
+void PublishFsrSupportStateLocked() noexcept {
+    const bool bridgeDead = g_bridgeFailed.load(std::memory_order_acquire);
+    ru::state::SetFsr3Supported(
+        !bridgeDead && g_cachedCap->fsr3.supported && !g_fsr3Failed.load(std::memory_order_acquire));
+    ru::state::SetFsr4Supported(
+        !bridgeDead && g_cachedCap->fsr4.supported && !g_fsr4Failed.load(std::memory_order_acquire));
+}
+
 void LatchBridgeFailureLocked(FsrBridgeState& b, const char* reason, HRESULT hr = S_OK) noexcept {
     ReleaseAllDeviceObjectsLocked(b);
     b.bridgeDead = true;
     g_bridgeFailed.store(true, std::memory_order_release);
+    PublishFsrSupportStateLocked();
     if (!b.loggedDeviceFail) {
         b.loggedDeviceFail = true;
         if (hr != S_OK) {
@@ -1126,6 +1135,7 @@ void LatchFamilyFailureLocked(FsrBridgeState& b, AntiAliasingMode mode, const ch
     } else if (mode == AntiAliasingMode::Fsr3) {
         g_fsr3Failed.store(true, std::memory_order_release);
     }
+    PublishFsrSupportStateLocked();
     if (hr != S_OK) {
         log::Error("FsrDx12Bridge: %s for %s (hr=0x%08lX); disabling this version.",
                    reason, GetFsrDisplayName(mode), static_cast<unsigned long>(hr));
@@ -1781,6 +1791,7 @@ const FsrDx12CapabilityReport& ProbeFsrDx12SupportImpl(ID3D11Device* dx11Device)
     SafeRelease(dxgiAdapter);
 
     *g_cachedCap = report;
+    PublishFsrSupportStateLocked();
     g_probedDevice.store(dx11Device, std::memory_order_release);
     g_capProbed.store(true, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_bridge->lock);
@@ -2269,6 +2280,7 @@ void ShutdownFsrDx12Bridge() noexcept {
     g_bridgeFailed.store(false, std::memory_order_release);
     g_fsr3Failed.store(false, std::memory_order_release);
     g_fsr4Failed.store(false, std::memory_order_release);
+    PublishFsrSupportStateLocked();
     ResetAmdxcVerifyBypassLocked();
     ReleaseSRWLockExclusive(&g_bridge->lock);
 }

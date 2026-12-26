@@ -6,8 +6,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
-#include "display/AntiLag2.h"
-#include "display/NvidiaReflex.h"
+#include "core/RuntimeState.h"
 
 #include <windows.h>
 
@@ -1799,14 +1798,14 @@ void PatchSubMenuSettingsDisplayWidget(uintptr_t bpAddr) {
     void* nvidiaReflexRef = nullptr;
     void* nvidiaReflexIface = nullptr;
     createOptionalDriverRow(
-        ru::display::IsAntiLag2Available(),
+        ru::state::IsAntiLag2Available(),
         "ru_antilag2",
         "ID_RU_ANTILAG2",
         "ID_RU_ANTILAG2_HELP",
         antiLag2Ref,
         antiLag2Iface);
     createOptionalDriverRow(
-        ru::display::IsNvidiaReflexAvailable(),
+        ru::state::IsNvidiaReflexAvailable(),
         "ru_nvidia_reflex",
         "ID_RU_NVIDIA_REFLEX",
         "ID_RU_NVIDIA_REFLEX_HELP",

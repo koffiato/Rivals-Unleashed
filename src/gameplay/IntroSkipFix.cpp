@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "gameplay/IntroSkipFix.h"
 
+#include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -1368,8 +1369,16 @@ void __fastcall Hooked_RaceUISystemUpdate(void* uiSystem, float deltaTime) {
 } // namespace
 
 void InstallIntroSkipFix(bool skipIntro, bool skippableWithAnyKey) {
+    static std::atomic<bool> s_configObserverRegistered{false};
     g_skipIntroEnabled.store(skipIntro, std::memory_order_release);
     g_skippableAnyKeyEnabled.store(skippableWithAnyKey, std::memory_order_release);
+    if (!s_configObserverRegistered.exchange(true, std::memory_order_acq_rel)) {
+        ru::events::RegisterOnConfigChanged([](const Config& cfg) {
+            if (cfg.skipIntro != g_skipIntroEnabled.load(std::memory_order_acquire)) {
+                SetSkipIntroEnabled(cfg.skipIntro);
+            }
+        });
+    }
 
     if (!mem::IsMainExecutableRivalsX64()) {
         return;
@@ -1488,28 +1497,34 @@ void InstallIntroSkipFix(bool skipIntro, bool skippableWithAnyKey) {
     g_origUISystemUpdate.store(reinterpret_cast<FnUISystemUpdate>(kAddrUISystemUpdate), std::memory_order_release);
     g_origRaceUISystemUpdate.store(reinterpret_cast<FnUISystemUpdate>(kAddrRaceUISystemUpdate), std::memory_order_release);
 
-    size_t patchedCount = 0;
-    for (; patchedCount < 7; ++patchedCount) {
-        if (!mem::PatchVtableSlot(specs[patchedCount].slotAddr, specs[patchedCount].detour, specs[patchedCount].origOut)) {
+    ru::hooks::HookTransaction tx;
+    tx.SetDrainCounter(&g_activeIntroSkipCalls, 200);
+    const char* const specLabels[7] = {
+        "ClientPlayVideoEntity::create",
+        "ClientPlayVideoEntity::event",
+        "ClientPlayVideoEntity::onDeinit",
+        "ClientPlayVideoEntity::dtor",
+        "ClientPlayVideoEntity::onMessage",
+        "UISystem::update",
+        "RaceUISystem::update",
+    };
+    for (size_t i = 0; i < 7; ++i) {
+        if (!tx.AddVtablePatch(specs[i].slotAddr, specs[i].detour, specs[i].origOut, specLabels[i])) {
             log::Error("IntroSkipFix: Failed to patch vtable slot 0x%llX; rolling back.",
-                       static_cast<unsigned long long>(specs[patchedCount].slotAddr));
-            while (patchedCount > 0) {
-                --patchedCount;
-                mem::PatchVtableSlot(specs[patchedCount].slotAddr, *specs[patchedCount].origOut, nullptr);
-            }
-            if (ru::hooks::DrainActiveCalls(g_activeIntroSkipCalls, 200)) {
-                g_origPlayVideoCreate.store(nullptr, std::memory_order_release);
-                g_origPlayVideoEvent.store(nullptr, std::memory_order_release);
-                g_origPlayVideoOnDeinit.store(nullptr, std::memory_order_release);
-                g_origPlayVideoDtor.store(nullptr, std::memory_order_release);
-                g_origPlayVideoOnMessage.store(nullptr, std::memory_order_release);
-                g_origUISystemUpdate.store(nullptr, std::memory_order_release);
-                g_origRaceUISystemUpdate.store(nullptr, std::memory_order_release);
-            }
+                       static_cast<unsigned long long>(specs[i].slotAddr));
+            tx.Rollback();
+            g_origPlayVideoCreate.store(nullptr, std::memory_order_release);
+            g_origPlayVideoEvent.store(nullptr, std::memory_order_release);
+            g_origPlayVideoOnDeinit.store(nullptr, std::memory_order_release);
+            g_origPlayVideoDtor.store(nullptr, std::memory_order_release);
+            g_origPlayVideoOnMessage.store(nullptr, std::memory_order_release);
+            g_origUISystemUpdate.store(nullptr, std::memory_order_release);
+            g_origRaceUISystemUpdate.store(nullptr, std::memory_order_release);
             g_hooksInstalled.store(false, std::memory_order_release);
             return;
         }
     }
+    tx.Commit();
 
     if (origCreate)       g_origPlayVideoCreate.store(reinterpret_cast<FnPlayVideoCreate>(origCreate), std::memory_order_release);
     if (origEvent)        g_origPlayVideoEvent.store(reinterpret_cast<FnPlayVideoEvent>(origEvent), std::memory_order_release);

@@ -63,6 +63,16 @@ void SetAntiLag2Available(bool available) noexcept;
 bool IsNvidiaReflexAvailable() noexcept;
 void SetNvidiaReflexAvailable(bool available) noexcept;
 
+bool IsFsr3Supported() noexcept;
+void SetFsr3Supported(bool supported) noexcept;
+
+bool IsFsr4Supported() noexcept;
+void SetFsr4Supported(bool supported) noexcept;
+
+uint32_t GetDxAsyncInFlightCount() noexcept;
+void IncrementDxAsyncInFlightCount() noexcept;
+void DecrementDxAsyncInFlightCount() noexcept;
+
 void NotifyKeyboardActivity() noexcept;
 void NotifyGamepadActivity() noexcept;
 bool IsKeyboardActiveInputDevice() noexcept;

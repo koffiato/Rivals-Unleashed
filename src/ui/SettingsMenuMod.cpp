@@ -11,15 +11,8 @@
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 #include "display/DisplayHub.h"
-#include "display/FsrDx12Bridge.h"
-#include "display/Tonemapper.h"
-#include "display/UnleashedShadows.h"
-#include "display/Vbao.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Types.h"
-#include "gameplay/DiscordRichPresence.h"
-#include "gameplay/IntroSkipFix.h"
-#include "input/ImpulseTriggerFix.h"
 
 #include <windows.h>
 #pragma warning(push, 0)
@@ -525,9 +518,8 @@ bool IsSelectorKindLockedLocked(CustomSelectorKind kind) noexcept {
 }
 
 void RebuildAaChoicesLocked(AntiAliasingMode currentAa) noexcept {
-    const auto& fsrCap = display::GetCachedFsrDx12Capability();
-    const bool fsr3Supported = fsrCap.fsr3.supported;
-    const bool fsr4Supported = fsrCap.fsr4.supported;
+    const bool fsr3Supported = state::IsFsr3Supported();
+    const bool fsr4Supported = state::IsFsr4Supported();
 
     // Anti-Aliasing choices: < Off | FXAA | SMAA | SMAA T2x | [FSR 3.x] | [FSR 4.x] >
     // Preserve FxaaLow / FxaaMedium if configured in INI.
@@ -1364,10 +1356,6 @@ void CommitDisplayStateLive(const StagedDisplayState& state, bool forceWindowApp
     cfg.tonemapper = state.tonemapper;
     Config::Update(cfg);
 
-    display::SetTonemapperMode(cfg.tonemapper);
-    display::SetVbaoEnabled(cfg.ambientOcclusion == AmbientOcclusionMode::Vbao);
-    display::SetUnleashedShadowsEnabled(cfg.lightingQuality == LightingQualityMode::Unleashed);
-
     SetRenderProfileBoolSeh("FullscreenEnabled", state.windowMode == WindowMode::Fullscreen);
     SetRenderProfileBoolSeh("VSyncEnabled", state.vsyncOn);
 
@@ -1464,7 +1452,6 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         const bool enabled = (StepOnOffBool(cfg.enableImpulseTriggers, delta) == 0);
         cfg.enableImpulseTriggers = enabled;
         Config::Update(cfg);
-        input::SetImpulseTriggersEnabled(enabled);
         return;
     }
     if (kind == CustomSelectorKind::SkipIntro) {
@@ -1472,7 +1459,6 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         const bool enabled = (StepOnOffBool(cfg.skipIntro, delta) == 0);
         cfg.skipIntro = enabled;
         Config::Update(cfg);
-        gameplay::SetSkipIntroEnabled(enabled);
         return;
     }
     if (kind == CustomSelectorKind::SinglePlayerPause) {
@@ -1484,7 +1470,6 @@ void StepCustomSelectorOption(CustomSelectorKind kind, int delta) noexcept {
         const bool enabled = (StepOnOffBool(cfg.enableDiscordRichPresence, delta) == 0);
         cfg.enableDiscordRichPresence = enabled;
         Config::Update(cfg);
-        gameplay::SetDiscordRichPresenceEnabled(enabled);
         return;
     }
     if (kind == CustomSelectorKind::GraphicsPreset) {
@@ -1732,7 +1717,6 @@ void SyncTierBeforeSave(
     EnumT Config::* cfgField,
     EnumT extendedValue,
     EnumT defaultValue,
-    void (*setDisplayFn)(bool),
     bool& outClamped) noexcept {
     outClamped = (curIdx == extendedIdx);
     if (outClamped) {
@@ -1740,9 +1724,6 @@ void SyncTierBeforeSave(
         if (cfg.*cfgField != extendedValue) {
             cfg.*cfgField = extendedValue;
             Config::Update(cfg);
-        }
-        if (setDisplayFn) {
-            setDisplayFn(true);
         }
         // Clamp to stock-valid value while Frostbite synchronously serializes
         // PROFILEOPTIONS_profile so disabling the mod never crashes stock NFS14.exe.
@@ -1753,9 +1734,6 @@ void SyncTierBeforeSave(
         if (cfg.*cfgField != defaultValue) {
             cfg.*cfgField = defaultValue;
             Config::Update(cfg);
-            if (setDisplayFn) {
-                setDisplayFn(false);
-            }
         }
     }
 }
@@ -1772,7 +1750,6 @@ bool __fastcall Hooked_ProfileOptionsSaveSettings(void* mgr) {
             cfg.ambientOcclusion = targetAo;
             Config::Update(cfg);
         }
-        display::SetVbaoEnabled(targetAo == AmbientOcclusionMode::Vbao);
         // Clamp to stock-valid HBAO (2) while Frostbite synchronously serializes
         // PROFILEOPTIONS_profile so disabling the mod never crashes stock NFS14.exe.
         SetProfileEnumIndexSeh(1, "AmbientOcclusion", 2);
@@ -1782,7 +1759,6 @@ bool __fastcall Hooked_ProfileOptionsSaveSettings(void* mgr) {
         if (cfg.ambientOcclusion != AmbientOcclusionMode::Default) {
             cfg.ambientOcclusion = AmbientOcclusionMode::Default;
             Config::Update(cfg);
-            display::SetVbaoEnabled(false);
         }
     }
 
@@ -1791,14 +1767,14 @@ bool __fastcall Hooked_ProfileOptionsSaveSettings(void* mgr) {
     SyncTierBeforeSave<LightingQualityMode>(
         "ShadowQuality", curShadow, 4, 3, g_shadowPromotedToProfile,
         &Config::lightingQuality, LightingQualityMode::Unleashed, LightingQualityMode::Default,
-        &display::SetUnleashedShadowsEnabled, isExtendedShadow);
+        isExtendedShadow);
 
     const int32_t curRefl = GetProfileEnumIndexSeh(1, "ReflectionQuality", -1);
     bool isExtendedRefl = false;
     SyncTierBeforeSave<ReflectionQualityMode>(
         "ReflectionQuality", curRefl, 4, 3, g_reflectionPromotedToProfile,
         &Config::reflectionQuality, ReflectionQualityMode::Unleashed, ReflectionQualityMode::Default,
-        nullptr, isExtendedRefl);
+        isExtendedRefl);
 
     const bool ok = g_saveSettingsHook->call<bool>(mgr);
 
@@ -2041,9 +2017,8 @@ void __fastcall Hooked_SelectorWidgetOnInit(void* widget) {
     bool upscalerVisible = true;
     AcquireSRWLockExclusive(&g_uiLock);
     if (kind == CustomSelectorKind::AntiAliasing) {
-        const auto& fsrCap = display::GetCachedFsrDx12Capability();
-        const bool fsr3Supported = fsrCap.fsr3.supported;
-        const bool fsr4Supported = fsrCap.fsr4.supported;
+        const bool fsr3Supported = state::IsFsr3Supported();
+        const bool fsr4Supported = state::IsFsr4Supported();
         if (g_aaBuiltFsr3 != fsr3Supported || g_aaBuiltFsr4 != fsr4Supported) {
             RebuildAaChoicesLocked(g_stagedDisplay.antiAliasing);
         }
@@ -2412,10 +2387,7 @@ void HandleGameplayRestoreDefault() noexcept {
     cfg.enableDiscordRichPresence = shipped.enableDiscordRichPresence;
     Config::Update(cfg);
 
-    input::SetImpulseTriggersEnabled(shipped.enableImpulseTriggers);
     frostbite::RequestImmediateSettingsSync();
-    gameplay::SetSkipIntroEnabled(shipped.skipIntro);
-    gameplay::SetDiscordRichPresenceEnabled(shipped.enableDiscordRichPresence);
 
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::ImpulseTriggers);
     RefreshTrackedSelectorWidgetSeh(CustomSelectorKind::SkipIntro);
@@ -2620,8 +2592,7 @@ void SyncUnleashedTierProfile(
     const char* uniqueId,
     EnumT Config::* cfgField,
     EnumT unleashedVal,
-    EnumT defaultVal,
-    void (*setDisplayFn)(bool)) noexcept {
+    EnumT defaultVal) noexcept {
     if (promotedFlag.load(std::memory_order_acquire)) {
         return;
     }
@@ -2638,22 +2609,13 @@ void SyncUnleashedTierProfile(
             cfg.*cfgField = unleashedVal;
             Config::Update(cfg);
         }
-        if (setDisplayFn) {
-            setDisplayFn(true);
-        }
     } else if (cur == 3 && cfg.*cfgField == unleashedVal) {
         // Promote stock-safe saved Ultra (3) back to Unleashed (4) in memory.
         SetProfileEnumIndexSeh(1, uniqueId, 4);
-        if (setDisplayFn) {
-            setDisplayFn(true);
-        }
     } else if ((cur == 0 || cur == 1 || cur == 2) && cfg.*cfgField != defaultVal) {
         // User lowered quality in stock; respect it and clear stale Unleashed override.
         cfg.*cfgField = defaultVal;
         Config::Update(cfg);
-        if (setDisplayFn) {
-            setDisplayFn(false);
-        }
         frostbite::RequestImmediateSettingsSync();
     }
 }
@@ -2747,17 +2709,14 @@ void SyncAmbientOcclusionProfileFromConfig() noexcept {
             cfg.ambientOcclusion = adopted;
             Config::Update(cfg);
         }
-        display::SetVbaoEnabled(adopted == AmbientOcclusionMode::Vbao);
     } else if (curAo == 2 && cfg.ambientOcclusion != AmbientOcclusionMode::Default) {
         // Promote stock-safe saved HBAO (2) back to HBAO Full (3) or VBAO (4) in memory.
         const int32_t targetIdx = (cfg.ambientOcclusion == AmbientOcclusionMode::Vbao) ? 4 : 3;
         SetProfileEnumIndexSeh(1, "AmbientOcclusion", targetIdx);
-        display::SetVbaoEnabled(cfg.ambientOcclusion == AmbientOcclusionMode::Vbao);
     } else if ((curAo == 0 || curAo == 1) && cfg.ambientOcclusion != AmbientOcclusionMode::Default) {
         // User lowered AO to Off/SSAO in stock; respect it and clear stale extended AO override.
         cfg.ambientOcclusion = AmbientOcclusionMode::Default;
         Config::Update(cfg);
-        display::SetVbaoEnabled(false);
         frostbite::RequestImmediateSettingsSync();
     }
 }
@@ -2766,15 +2725,13 @@ void SyncAmbientOcclusionProfileFromConfig() noexcept {
 void SyncShadowQualityProfileFromConfig() noexcept {
     SyncUnleashedTierProfile<LightingQualityMode>(
         g_shadowPromotedToProfile, "ShadowQuality",
-        &Config::lightingQuality, LightingQualityMode::Unleashed, LightingQualityMode::Default,
-        &display::SetUnleashedShadowsEnabled);
+        &Config::lightingQuality, LightingQualityMode::Unleashed, LightingQualityMode::Default);
 }
 
 void SyncReflectionQualityProfileFromConfig() noexcept {
     SyncUnleashedTierProfile<ReflectionQualityMode>(
         g_reflectionPromotedToProfile, "ReflectionQuality",
-        &Config::reflectionQuality, ReflectionQualityMode::Unleashed, ReflectionQualityMode::Default,
-        nullptr);
+        &Config::reflectionQuality, ReflectionQualityMode::Unleashed, ReflectionQualityMode::Default);
 }
 
 

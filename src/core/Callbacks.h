@@ -3,13 +3,20 @@
 
 #include <cstdint>
 
+namespace ru {
+struct Config;
+}
+
 namespace ru::events {
 
 struct WorldRenderSyncEvent {
-    bool wantUnleashedShadows = false;
-    bool shadowTargetsChanged = false;
-    bool envmapTargetsChanged = false;
-    bool needResample         = false;
+    bool  wantUnleashedShadows = false;
+    bool  shadowTargetsChanged = false;
+    bool  envmapTargetsChanged = false;
+    bool  needResample         = false;
+    bool  jitterRatioChanged   = false;
+    float jitterRatio          = 1.0f;
+    bool  fidelityFxMipBias    = false;
 };
 
 struct WndProcResult {
@@ -17,9 +24,15 @@ struct WndProcResult {
     intptr_t lresult = 0;
 };
 
-using VoidCallback             = void (*)();
-using WorldRenderSyncCallback  = void (*)(const WorldRenderSyncEvent& evt);
-using PostProcessAoCallback    = void (*)(bool vbaoActive);
+using VoidCallback                = void (*)();
+using ConfigChangedCallback       = void (*)(const ru::Config& cfg);
+using WorldRenderSyncCallback     = void (*)(const WorldRenderSyncEvent& evt);
+using PostProcessAoCallback       = void (*)(bool vbaoActive);
+using PreTransparentStageCallback = void (*)(
+    void* worldRenderer,
+    void* view,
+    void* renderCtx,
+    void* drawViewOutput);
 using WndProcObserver          = WndProcResult (*)(void* hwnd, uint32_t msg, uintptr_t wParam, intptr_t lParam);
 using PresentSwapChainCallback = void (*)(void* swapChain, bool beforePresent);
 using MidHookWrapCallback      = void* (*)(uintptr_t target, void* origDetour, const char* label);
@@ -59,6 +72,23 @@ void DispatchWorldRenderSettingsSync(const WorldRenderSyncEvent& evt) noexcept;
 
 void RegisterOnPostProcessAoSync(PostProcessAoCallback fn) noexcept;
 void DispatchPostProcessAoSync(bool vbaoActive) noexcept;
+
+void RegisterOnConfigChanged(ConfigChangedCallback fn) noexcept;
+void DispatchConfigChanged(const ru::Config& cfg) noexcept;
+
+void RegisterOnPreTransparentBeforeRadial(PreTransparentStageCallback fn) noexcept;
+void DispatchPreTransparentBeforeRadial(
+    void* worldRenderer,
+    void* view,
+    void* renderCtx,
+    void* drawViewOutput) noexcept;
+
+void RegisterOnPreTransparentAfterRadial(PreTransparentStageCallback fn) noexcept;
+void DispatchPreTransparentAfterRadial(
+    void* worldRenderer,
+    void* view,
+    void* renderCtx,
+    void* drawViewOutput) noexcept;
 
 void RegisterWndProcObserver(WndProcObserver fn) noexcept;
 WndProcResult DispatchWndProcObservers(void* hwnd, uint32_t msg, uintptr_t wParam, intptr_t lParam) noexcept;

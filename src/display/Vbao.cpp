@@ -2257,6 +2257,12 @@ void InstallVbao() noexcept {
         return;
     }
     ru::events::RegisterOnPostProcessAoSync(&SetVbaoEnabled);
+    ru::events::RegisterOnConfigChanged([](const Config& cfg) {
+        const bool want = (cfg.ambientOcclusion == AmbientOcclusionMode::Vbao);
+        if (want != g_vbaoEnabled.load(std::memory_order_acquire)) {
+            SetVbaoEnabled(want);
+        }
+    });
     ru::events::RegisterOnCleanExit(&ShutdownVbao);
     if (!mem::IsMainExecutableRivalsX64()) {
         g_installed.store(false, std::memory_order_release);

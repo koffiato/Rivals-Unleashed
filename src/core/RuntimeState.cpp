@@ -29,6 +29,9 @@ std::atomic<bool>     g_weatherWet{false};
 std::atomic<uint64_t> g_mainFrameSequence{0ULL};
 std::atomic<bool>     g_antiLag2Available{false};
 std::atomic<bool>     g_nvidiaReflexAvailable{false};
+std::atomic<bool>     g_fsr3Supported{false};
+std::atomic<bool>     g_fsr4Supported{false};
+std::atomic<uint32_t> g_dxAsyncInFlightCount{0u};
 std::atomic<bool>     g_keyboardActiveInputDevice{false};
 std::atomic<uintptr_t> g_gameWindowHwnd{0};
 
@@ -213,6 +216,40 @@ bool IsNvidiaReflexAvailable() noexcept {
 
 void SetNvidiaReflexAvailable(bool available) noexcept {
     g_nvidiaReflexAvailable.store(available, std::memory_order_release);
+}
+
+bool IsFsr3Supported() noexcept {
+    return g_fsr3Supported.load(std::memory_order_acquire);
+}
+
+void SetFsr3Supported(bool supported) noexcept {
+    g_fsr3Supported.store(supported, std::memory_order_release);
+}
+
+bool IsFsr4Supported() noexcept {
+    return g_fsr4Supported.load(std::memory_order_acquire);
+}
+
+void SetFsr4Supported(bool supported) noexcept {
+    g_fsr4Supported.store(supported, std::memory_order_release);
+}
+
+uint32_t GetDxAsyncInFlightCount() noexcept {
+    return g_dxAsyncInFlightCount.load(std::memory_order_relaxed);
+}
+
+void IncrementDxAsyncInFlightCount() noexcept {
+    g_dxAsyncInFlightCount.fetch_add(1u, std::memory_order_relaxed);
+}
+
+void DecrementDxAsyncInFlightCount() noexcept {
+    uint32_t cur = g_dxAsyncInFlightCount.load(std::memory_order_relaxed);
+    while (cur > 0u) {
+        if (g_dxAsyncInFlightCount.compare_exchange_weak(
+                cur, cur - 1u, std::memory_order_relaxed, std::memory_order_relaxed)) {
+            break;
+        }
+    }
 }
 
 void NotifyKeyboardActivity() noexcept {

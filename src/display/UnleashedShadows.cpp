@@ -2240,6 +2240,12 @@ void InstallUnleashedShadows() noexcept {
     ru::events::RegisterOnWorldRenderSettingsSync([](const ru::events::WorldRenderSyncEvent& evt) {
         SetUnleashedShadowsEnabled(evt.wantUnleashedShadows);
     });
+    ru::events::RegisterOnConfigChanged([](const Config& cfg) {
+        const bool want = (cfg.lightingQuality == LightingQualityMode::Unleashed);
+        if (want != g_enabled.load(std::memory_order_acquire)) {
+            SetUnleashedShadowsEnabled(want);
+        }
+    });
     ru::events::RegisterOnCleanExit([]() {
         g_shuttingDown.store(true, std::memory_order_release);
         AcquireSRWLockExclusive(&g_d3dLock);

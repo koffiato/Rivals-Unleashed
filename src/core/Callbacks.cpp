@@ -48,6 +48,8 @@ constexpr size_t kMaxPresentSwapChainCallbacks = 8u;
 constexpr size_t kMaxPeriodicCallbacks         = 16u;
 constexpr size_t kMaxWorldRenderCallbacks      = 16u;
 constexpr size_t kMaxPostProcessCallbacks      = 16u;
+constexpr size_t kMaxConfigChangedCallbacks    = 16u;
+constexpr size_t kMaxPreTransparentCallbacks   = 8u;
 constexpr size_t kMaxWndProcObservers          = 8u;
 constexpr size_t kMaxCleanExitCallbacks        = 16u;
 constexpr size_t kMaxLifecycleCallbacks        = 8u;
@@ -57,6 +59,9 @@ CallbackList<PresentSwapChainCallback, kMaxPresentSwapChainCallbacks>      g_pre
 CallbackList<VoidCallback, kMaxPeriodicCallbacks>                          g_periodicCallbacks{};
 CallbackList<WorldRenderSyncCallback, kMaxWorldRenderCallbacks>            g_worldRenderCallbacks{};
 CallbackList<PostProcessAoCallback, kMaxPostProcessCallbacks>              g_postProcessCallbacks{};
+CallbackList<ConfigChangedCallback, kMaxConfigChangedCallbacks>            g_configChangedCallbacks{};
+CallbackList<PreTransparentStageCallback, kMaxPreTransparentCallbacks>     g_preTransparentBeforeRadialCallbacks{};
+CallbackList<PreTransparentStageCallback, kMaxPreTransparentCallbacks>     g_preTransparentAfterRadialCallbacks{};
 CallbackList<WndProcObserver, kMaxWndProcObservers>                        g_wndProcObservers{};
 CallbackList<VoidCallback, kMaxCleanExitCallbacks>                         g_cleanExitCallbacks{};
 CallbackList<VoidCallback, kMaxLifecycleCallbacks>                         g_subsystemPreInitCallbacks{};
@@ -166,6 +171,44 @@ void RegisterOnPostProcessAoSync(PostProcessAoCallback fn) noexcept {
 
 void DispatchPostProcessAoSync(bool vbaoActive) noexcept {
     g_postProcessCallbacks.ForEach([vbaoActive](PostProcessAoCallback fn) { fn(vbaoActive); });
+}
+
+void RegisterOnConfigChanged(ConfigChangedCallback fn) noexcept {
+    g_configChangedCallbacks.Register(fn);
+}
+
+void DispatchConfigChanged(const ru::Config& cfg) noexcept {
+    g_configChangedCallbacks.ForEach([&cfg](ConfigChangedCallback fn) { fn(cfg); });
+}
+
+void RegisterOnPreTransparentBeforeRadial(PreTransparentStageCallback fn) noexcept {
+    g_preTransparentBeforeRadialCallbacks.Register(fn);
+}
+
+void DispatchPreTransparentBeforeRadial(
+    void* worldRenderer,
+    void* view,
+    void* renderCtx,
+    void* drawViewOutput) noexcept {
+    g_preTransparentBeforeRadialCallbacks.ForEach(
+        [worldRenderer, view, renderCtx, drawViewOutput](PreTransparentStageCallback fn) {
+            fn(worldRenderer, view, renderCtx, drawViewOutput);
+        });
+}
+
+void RegisterOnPreTransparentAfterRadial(PreTransparentStageCallback fn) noexcept {
+    g_preTransparentAfterRadialCallbacks.Register(fn);
+}
+
+void DispatchPreTransparentAfterRadial(
+    void* worldRenderer,
+    void* view,
+    void* renderCtx,
+    void* drawViewOutput) noexcept {
+    g_preTransparentAfterRadialCallbacks.ForEach(
+        [worldRenderer, view, renderCtx, drawViewOutput](PreTransparentStageCallback fn) {
+            fn(worldRenderer, view, renderCtx, drawViewOutput);
+        });
 }
 
 void RegisterWndProcObserver(WndProcObserver fn) noexcept {

@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT
 #include "core/Config.h"
+#include "core/Callbacks.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
-#include "display/FsrDx12Bridge.h"
-#include "display/Upscaler.h"
 
 #include <windows.h>
 
@@ -846,6 +845,7 @@ void Config::Update(const Config& updated) {
     g_singlePlayerPauseEnabled.store(sanitized.singlePlayerPause, std::memory_order_release);
     ReleaseSRWLockExclusive(&g_configLock);
     ru::state::NotifyPausedSceneDirty();
+    events::DispatchConfigChanged(sanitized);
 }
 
 bool Config::IsSinglePlayerPauseEnabled() noexcept {
@@ -1868,10 +1868,11 @@ bool Config::Save() {
 }
 
 AntiAliasingMode ResolveEffectiveAntiAliasingMode(const Config& cfg) noexcept {
-    if (IsFidelityFxTemporalUpscaler(cfg.antiAliasing)) {
-        return display::IsFsrFamilySupported(cfg.antiAliasing)
-            ? cfg.antiAliasing
-            : AntiAliasingMode::SmaaT2x;
+    if (cfg.antiAliasing == AntiAliasingMode::Fsr3) {
+        return state::IsFsr3Supported() ? AntiAliasingMode::Fsr3 : AntiAliasingMode::SmaaT2x;
+    }
+    if (cfg.antiAliasing == AntiAliasingMode::Fsr4) {
+        return state::IsFsr4Supported() ? AntiAliasingMode::Fsr4 : AntiAliasingMode::SmaaT2x;
     }
     return cfg.antiAliasing;
 }

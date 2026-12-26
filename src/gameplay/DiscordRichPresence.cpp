@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "gameplay/DiscordRichPresence.h"
 
+#include "core/Callbacks.h"
+#include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
@@ -647,6 +649,11 @@ void InstallDiscordRichPresence(bool enabled, const char* clientIdOverride) noex
 
     tx.Commit();
     g_installed.store(true, std::memory_order_release);
+    ru::events::RegisterOnConfigChanged([](const ru::Config& cfg) {
+        if (cfg.enableDiscordRichPresence != g_enabled.load(std::memory_order_acquire)) {
+            SetDiscordRichPresenceEnabled(cfg.enableDiscordRichPresence);
+        }
+    });
 
     if (enabled) {
         AcquireSRWLockExclusive(&g_toggleLock);
