@@ -58,7 +58,6 @@ constexpr uint8_t   kNop13[13] = {
 // queues a MovieAsyncUnloader (freed via 0x1404C7730 after 3 pumped frames). During exit
 // ([0x141A7A134] != 0), Main::update has already stopped pumping messages, so MovieSubsystem::dtor
 // (0x1404C7FE0) and SoundManager teardown free MovieFbmFileSystem/AudioCore under the live decode thread.
-constexpr uintptr_t kGlobalGameShutdownFlag       = 0x141A7A134ULL;
 constexpr uintptr_t kAddrMoviePlayerStopStart     = 0x1404C9F10ULL;
 constexpr uintptr_t kAddrMoviePlayerStopEnd       = 0x1404CA05CULL;
 constexpr uintptr_t kAddrMoviePlayerStopAsyncSite = 0x1404C9FF2ULL;
@@ -93,13 +92,8 @@ constexpr uint8_t kExpectedMovieCadenceBump[13] = {
 constexpr uint8_t kExpectedMovieCadenceJne[1] = { 0x75 };
 constexpr uint8_t kPatchedMovieCadenceJmp[1]  = { 0xEB };
 
-constexpr size_t kOffSlotStopGuard          = 0x00; // volatile long (atomic once-guard @ 0x1403597F2)
 constexpr size_t kOffSlotMoviePlayer        = 0x08; // MoviePlayer* (@ 0x140359801)
 constexpr size_t kOffSlotIsPlaying          = 0x10; // bool (@ 0x140359819)
-constexpr size_t kOffSlotAllowSkip          = 0x13; // bool (@ 0x140355F1A)
-constexpr size_t kOffSlotVideoIdCstr        = 0x20; // EastlString::mpBegin (@ 0x140353EF0 / 0x140359857)
-constexpr size_t kOffSlotHasQueuedStart     = 0x98; // bool (@ 0x14035A769)
-constexpr size_t kOffSlotHasStartedPlayback = 0xF0; // bool (@ 0x140356B23 / 0x140353201)
 
 constexpr uint8_t kSigVideoSlotStopAndDone[16] = {
     0x48, 0x8B, 0xC4, 0x48, 0x89, 0x48, 0x08, 0x57,
@@ -139,8 +133,6 @@ constexpr uint8_t kSigMoviePlayer2Stop[16] = {
     0xEC, 0x20, 0x8B, 0x81, 0x58, 0x04, 0x00, 0x00,
 };
 
-constexpr uintptr_t kSafetyHookMidRspShift = sizeof(uintptr_t);
-using FnVideoSlotStopDone = void(__fastcall*)(void* videoSlot, bool clearQueued);
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookInline>>);
 static_assert(std::is_trivially_destructible_v<ru::NoDestruct<SafetyHookMid>>);
 
@@ -175,7 +167,6 @@ ru::NoDestruct<SafetyHookInline> g_videoSlotApplyAspectHook{};
 ru::NoDestruct<SafetyHookMid>    g_moviePlayerStopAsyncHook{};
 ru::NoDestruct<SafetyHookInline> g_movieAsyncUnloaderFreeHook{};
 ru::NoDestruct<SafetyHookInline> g_movieSubsystemDtorHook{};
-std::atomic<bool>                g_movieCadencePatchApplied{false};
 std::atomic<bool>                g_moviePlayer2StopVerified{false};
 
 constexpr size_t kMaxTrackedMovieUnloaders = 16u;
@@ -583,7 +574,6 @@ void InstallVideoSlotFix() {
                 sizeof(kPatchedMovieCadenceJmp),
                 "MoviePlayer2::selectCurrentFrame high-FPS cadence fix")) {
             tx.Commit();
-            g_movieCadencePatchApplied.store(true, std::memory_order_release);
             movieCadenceFixed = true;
         }
     }

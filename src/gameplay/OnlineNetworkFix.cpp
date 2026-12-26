@@ -213,9 +213,6 @@ constexpr uint8_t kSigOriginRpCooldown[15] = {
     0x7E, 0x38,                                     // jle 0x14079c89c
     0x48, 0x8D, 0x4C, 0x24, 0x40,                   // lea rcx, [rsp + 0x40]
 };
-constexpr uintptr_t kAddrInputCacheGetLevel       = 0x14028AB50ULL; // InputManager::getLevel on BorderInputNode (+0x70 = concept array, +0x08 = InputCache*)
-
-constexpr size_t kOffEventId = 0x08;
 
 struct EntityEventView {
     void*    vtable;  // +0x00
@@ -227,7 +224,6 @@ using FnEntityEvent              = void(__fastcall*)(void* self, const EntityEve
 using FnGetOnlineManager         = void*(__fastcall*)();
 using FnOnlineManagerOnSkipSignIn = void(__fastcall*)(void* onlineMgr);
 std::atomic<FnEntityEvent>        g_origClientPresenceEvent{nullptr};
-std::atomic<uint32_t>             g_activePresenceCalls{0};
 
 // EA::Json::JsonDomReader::CreateNode (.pdata 0x141058680..0x141058970):
 // Default / invalid eventType cases (outside 2..12 and indices 6, 8, 9) jump
@@ -590,8 +586,6 @@ std::atomic<bool>                    g_customRedirectorActive{false};
 std::atomic<bool>                    g_staleLoopbackDetected{false};
 std::atomic<bool>                    g_redirectorProbeStarted{false};
 std::atomic<bool>                    g_redirectorProbeCompleted{false};
-std::atomic<PTP_WORK>                g_redirectorProbeWork{nullptr};
-std::atomic<RedirectorProbeContext*> g_redirectorProbeCtx{nullptr};
 
 struct ScopedModuleHandle {
     HMODULE mod = nullptr;
@@ -1049,31 +1043,8 @@ constexpr uintptr_t kThunkGethostbyname          = 0x140D0DEFCULL; // jmp qword 
 using FnGetHostByName = hostent*(WSAAPI*)(const char* name);
 
 std::atomic<FnGetHostByName> g_origGethostbyname{nullptr};
-std::atomic<uint32_t>        g_activeDnsCalls{0};
 std::atomic<bool>            g_loggedDnsRedirectOnce{false};
 char                         g_configuredBlazeRedirector[256]{};
-
-bool AsciiEqualsIgnoreCase(const char* a, size_t aLen, const char* b) noexcept {
-    size_t i = 0;
-    for (; i < aLen; ++i) {
-        const char bc = b[i];
-        if (bc == '\0') {
-            return false;
-        }
-        unsigned char ac = static_cast<unsigned char>(a[i]);
-        unsigned char uc = static_cast<unsigned char>(bc);
-        if (ac >= 'A' && ac <= 'Z') {
-            ac = static_cast<unsigned char>(ac + ('a' - 'A'));
-        }
-        if (uc >= 'A' && uc <= 'Z') {
-            uc = static_cast<unsigned char>(uc + ('a' - 'A'));
-        }
-        if (ac != uc) {
-            return false;
-        }
-    }
-    return b[i] == '\0';
-}
 
 bool ShouldForwardBlazeHost(const char* name) noexcept {
     if (!name || name[0] == '\0') {
@@ -1104,7 +1075,7 @@ bool ShouldForwardBlazeHost(const char* name) noexcept {
         "peach.online.ea.com",
     };
     for (const char* host : kBlazeHosts) {
-        if (AsciiEqualsIgnoreCase(name, len, host)) {
+        if (ru::mem::AsciiEqualsIgnoreCase(name, len, host)) {
             return true;
         }
     }
@@ -1125,7 +1096,6 @@ void FormatFirstHostentIpv4(const hostent* he, char* outBuf, size_t outCap) noex
 }
 
 hostent* WSAAPI Hooked_Gethostbyname(const char* name) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeDnsCalls);
     const FnGetHostByName orig = g_origGethostbyname.load(std::memory_order_acquire);
     if (!orig) {
         return nullptr;
@@ -1220,7 +1190,6 @@ bool InstallBlazeRedirectorIatHook(const char* redirectHost) {
 }
 
 void __fastcall Hooked_ClientPresenceEntityEvent(void* self, const EntityEventView* ev) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePresenceCalls);
     if (self != nullptr && ev != nullptr && ev->eventId == kEventIdBootSignIn && Config::Get().skipServerShutdownPopups) {
         if (g_redirectorProbeStarted.load(std::memory_order_acquire) &&
             !g_redirectorProbeCompleted.load(std::memory_order_acquire)) {
@@ -1558,8 +1527,6 @@ void InstallOnlineNetworkFix() {
         // LdrpLoaderLock) so custom Blaze redirectors (local or remote) keep boot sign-in active.
         if (auto* ctx = new (std::nothrow) RedirectorProbeContext{}) {
             if (PTP_WORK work = CreateThreadpoolWork(&DetectCustomRedirectorWorkCallback, ctx, nullptr)) {
-                g_redirectorProbeCtx.store(ctx, std::memory_order_release);
-                g_redirectorProbeWork.store(work, std::memory_order_release);
                 g_redirectorProbeStarted.store(true, std::memory_order_release);
                 SubmitThreadpoolWork(work);
             } else {

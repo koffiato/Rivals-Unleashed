@@ -1279,22 +1279,6 @@ void __fastcall Hooked_Dtor(void* self) {
     }
 }
 
-bool VerifyBytesAt(uintptr_t addr, const uint8_t* expected, size_t size, const char* label) {
-    if (!mem::IsMemoryReadable(addr, size)) {
-        log::Warn("SaveIntegrityFix: %s @ 0x%llX is not readable.",
-                  label,
-                  static_cast<unsigned long long>(addr));
-        return false;
-    }
-    if (std::memcmp(reinterpret_cast<const void*>(addr), expected, size) != 0) {
-        log::Warn("SaveIntegrityFix: %s @ 0x%llX signature mismatch.",
-                  label,
-                  static_cast<unsigned long long>(addr));
-        return false;
-    }
-    return true;
-}
-
 } // namespace
 
 void InstallSaveIntegrityFix() {
@@ -1303,7 +1287,7 @@ void InstallSaveIntegrityFix() {
     }
 
     // Verify helper signatures and cross-check local CRC32 against retail computeSaveCrc32 (0x140665CB0).
-    const bool okCrc = VerifyBytesAt(kAddrComputeSaveCrc32, kSigComputeSaveCrc32, sizeof(kSigComputeSaveCrc32), "computeSaveCrc32");
+    const bool okCrc = ru::hooks::VerifyPrologueBytes(kAddrComputeSaveCrc32, kSigComputeSaveCrc32, sizeof(kSigComputeSaveCrc32), "computeSaveCrc32");
     if (okCrc) {
         constexpr char kTestVec[] = "RIVALS_UNLEASHED_CRC_CHECK";
         const auto gameCrc = reinterpret_cast<FnComputeSaveCrc32>(kAddrComputeSaveCrc32)(
@@ -1320,16 +1304,16 @@ void InstallSaveIntegrityFix() {
     }
 
     const bool okArena =
-        VerifyBytesAt(kAddrMemoryArenaAlloc, kSigMemoryArenaAlloc, sizeof(kSigMemoryArenaAlloc), "MemoryArena::alloc") &&
-        VerifyBytesAt(kAddrMemoryArenaFree, kSigMemoryArenaFree, sizeof(kSigMemoryArenaFree), "MemoryArena::free");
+        ru::hooks::VerifyPrologueBytes(kAddrMemoryArenaAlloc, kSigMemoryArenaAlloc, sizeof(kSigMemoryArenaAlloc), "MemoryArena::alloc") &&
+        ru::hooks::VerifyPrologueBytes(kAddrMemoryArenaFree, kSigMemoryArenaFree, sizeof(kSigMemoryArenaFree), "MemoryArena::free");
     g_arenaHelpersVerified.store(okArena, std::memory_order_release);
 
     const bool okVfs =
-        VerifyBytesAt(kAddrGetVfs, kSigGetVfs, sizeof(kSigGetVfs), "getVfs") &&
-        VerifyBytesAt(kAddrVfsResolve, kSigVfsResolve, sizeof(kSigVfsResolve), "VfsResolvedPath::resolve");
+        ru::hooks::VerifyPrologueBytes(kAddrGetVfs, kSigGetVfs, sizeof(kSigGetVfs), "getVfs") &&
+        ru::hooks::VerifyPrologueBytes(kAddrVfsResolve, kSigVfsResolve, sizeof(kSigVfsResolve), "VfsResolvedPath::resolve");
     g_vfsHelpersVerified.store(okVfs, std::memory_order_release);
 
-    const bool okThread = VerifyBytesAt(
+    const bool okThread = ru::hooks::VerifyPrologueBytes(
         kAddrEaThreadGetStatus,
         kSigEaThreadGetStatus,
         sizeof(kSigEaThreadGetStatus),

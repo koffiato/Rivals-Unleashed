@@ -126,21 +126,6 @@ constexpr uintptr_t kAddrEntityFireEventEnd       = 0x140240603ULL;
 constexpr uintptr_t kAddrPlayVideoPlay            = 0x140357F90ULL;
 constexpr uintptr_t kAddrPlayVideoPlayEnd         = 0x14035835BULL;
 
-// Verified ClientPresenceEntity startup Blaze sign-in bypass addresses in NFS14.exe v1.4.0.0 x64:
-// - ClientPresenceEntity vtable: 0x14154C910 (slot[0] = 0x14085E470 getType -> ClassInfo 0x141FAB080, slot[5] @ 0x14154C938 = 0x14085CA70 event)
-// - Native SkipSignIn (0x018A8B10) handler inside ClientPresenceEntity::event: 0x14085CC2A..0x14085CC5A (48 bytes)
-// - OnlineManager::getInstance = 0x140842B30, OnlineManager::onSkipSignIn = 0x1408546B0
-constexpr uintptr_t kVtableClientPresence          = 0x14154C910ULL;
-constexpr uintptr_t kVtableSlotClientPresenceEvent = 0x14154C938ULL;
-constexpr uintptr_t kExpectedClientPresenceGetType = 0x14085E470ULL;
-constexpr uintptr_t kExpectedClientPresenceEvent   = 0x14085CA70ULL;
-constexpr uintptr_t kAddrClientPresenceSkipBlock   = 0x14085CC2AULL;
-constexpr uintptr_t kAddrGetOnlineManager          = 0x140842B30ULL;
-constexpr uintptr_t kAddrOnlineManagerOnSkipSignIn = 0x1408546B0ULL;
-
-constexpr uint32_t kEventIdBootSignIn      = 0xC7C3EA71U; // "SignIn" (FrontEnd auto-boot only; Hideout menu uses 0x83CE4262 "SignInMenu")
-constexpr uint32_t kEventIdSignInSucceeded = 0xB7EAD0D2U; // "SignInSucceeded" (destroys AttractScreen immediately & pulses layer7_dlccheck once)
-
 constexpr uintptr_t kAddrInputCacheGetLevelEnd    = 0x14028AB8AULL;
 constexpr uintptr_t kAddrInputCacheGetLevel    = 0x14028AB50ULL;
 constexpr uintptr_t kAddrVideoSlotStopAndDone    = 0x1403597C0ULL;

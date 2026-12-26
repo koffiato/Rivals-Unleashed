@@ -31,7 +31,6 @@ namespace {
 // Verified NFS14.exe v1.4.0.0 x64 Addresses, Bounds, Offsets & Signatures
 // ============================================================================
 
-constexpr uintptr_t kMinValidUserAddr = 0x10000ULL;
 constexpr uintptr_t kMaxValidUserAddr = 0x00007FFFFFFEFFFFULL;
 
 // 1. CasBundleReadManager async self-chaining worker & wake hooks
@@ -110,7 +109,6 @@ constexpr uintptr_t kVtableTransportPeer           = 0x1414B6718ULL;
 constexpr uintptr_t kAddrPacketSocketUpdate        = 0x1404F5110ULL;
 constexpr uintptr_t kAddrPacketSocketUpdateEnd     = 0x1404F517CULL;
 constexpr uintptr_t kAddrStartTimeSync             = 0x1404D2440ULL;
-constexpr uintptr_t kAddrStartTimeSyncEnd          = 0x1404D2475ULL;
 constexpr uintptr_t kAddrUpdateClockSkewMedian     = 0x1404D4630ULL;
 constexpr uintptr_t kAddrUpdateClockSkewMedianEnd  = 0x1404D46ABULL;
 
@@ -227,6 +225,9 @@ constexpr uintptr_t kAddrStreamingGateCheckRef     = 0x14033CCF2ULL;
 
 constexpr uintptr_t kGlobalUiSystemPtr             = 0x141D09F10ULL;
 constexpr uintptr_t kGlobalStreamingGatePtr        = 0x141D08BC8ULL;
+constexpr size_t    kOffStreamingGateBegin         = 0x18ULL;
+constexpr size_t    kOffStreamingGateEnd           = 0x20ULL;
+constexpr size_t    kMaxStreamingGateEntries       = 64u;
 constexpr size_t    kOffCasShard0QueueCount        = 0x1978ULL; // read @ 0x1401790CA (::isIdle)
 constexpr size_t    kOffCasShard0State             = 0x1EA0ULL; // read @ 0x1401790D9 (::isIdle, 0 = idle)
 
@@ -234,11 +235,12 @@ constexpr size_t    kOffUiSysLoadingScreen        = 0x6A0ULL; // read @ 0x140927
 constexpr size_t    kOffUiLoadingState            = 0x10ULL;  // read @ 0x1407B2336 (2..5 = active load/show)
 constexpr size_t    kOffUiLoadingWantShown        = 0x14ULL;  // read @ 0x1407AD3B4 / 0x1407B236C
 
-// 2. fb::Thread::sleep (0x1401341F0 -> 0x1401B4060 -> SleepEx(ms, TRUE)) & 8 verified synchronous
-//    bundle-load / compartment-flush polling loops that sleep 5-10 ms (~15.6 ms OS timer quantum)
-//    prior to calling ResourceManager::update (0x140179660):
-constexpr uintptr_t kAddrThreadSleep    = 0x1401341F0ULL;
-constexpr uintptr_t kAddrThreadSleepEnd = 0x14013420AULL;
+// 2. fb::Thread::sleep (0x1401341F0 -> 0x1401B4060 -> SleepEx(ms, TRUE)) & 11 verified synchronous
+//    bundle-load / compartment-flush / boot-init polling loops that sleep 5-100 ms (~15.6 ms OS timer
+//    quantum) prior to calling ResourceManager::update (0x140179660) or retrying initialization:
+constexpr uintptr_t kAddrThreadSleep         = 0x1401341F0ULL;
+constexpr uintptr_t kAddrThreadSleepEnd      = 0x14013420AULL;
+constexpr uintptr_t kServerStartSleepRetAddr = 0x1403F5AC1ULL;
 
 struct SyncPollCallSite {
     uintptr_t movInsnAddr;
@@ -246,7 +248,7 @@ struct SyncPollCallSite {
     uint8_t   expectedBytes[10];
 };
 
-constexpr SyncPollCallSite kSyncPollSites[8] = {
+constexpr SyncPollCallSite kSyncPollSites[11] = {
     // Main::initSettings sync bundle load (0x14000AF30..0x14000BD6F)
     {0x14000B590ULL, 0x14000B59AULL, {0xB9, 0x05, 0x00, 0x00, 0x00, 0xE8, 0x56, 0x8C, 0x12, 0x00}},
     // ResourceManager::flushCompartment (0x140177550..0x140177722)
@@ -263,6 +265,53 @@ constexpr SyncPollCallSite kSyncPollSites[8] = {
     {0x1407AD11FULL, 0x1407AD129ULL, {0xB9, 0x05, 0x00, 0x00, 0x00, 0xE8, 0xC7, 0x70, 0x98, 0xFF}},
     // UiLoadingScreen %s_UiLoadingSp sync bundle wait (0x1407AD170..0x1407AD304)
     {0x1407AD1E0ULL, 0x1407AD1EAULL, {0xB9, 0x05, 0x00, 0x00, 0x00, 0xE8, 0x06, 0x70, 0x98, 0xFF}},
+    // Main::init PatchFramework poll (0x1400091E0..0x1400097E6)
+    {0x140009330ULL, 0x14000933AULL, {0xB9, 0x0A, 0x00, 0x00, 0x00, 0xE8, 0xB6, 0xAE, 0x12, 0x00}},
+    // Common::initStreamingPools retry poll (0x1403B6319..0x1403B638C)
+    {0x1403B6374ULL, 0x1403B637EULL, {0xB9, 0x05, 0x00, 0x00, 0x00, 0xE8, 0x72, 0xDE, 0xD7, 0xFF}},
+    // Server::start socket retry poll (0x1403F57A0..0x1403F5B95)
+    {0x1403F5AB7ULL, kServerStartSleepRetAddr, {0xB9, 0x64, 0x00, 0x00, 0x00, 0xE8, 0x2F, 0xE7, 0xD3, 0xFF}},
+};
+
+// 2b. Decoupled Mode 0 loading: uncap GameTime::tick Mode 0 while no level is installed,
+//     and cap Dx11RenderDevice::presentScreens to 60 FPS so loading state machines run uncapped.
+constexpr uintptr_t kGlobalMainPtr            = 0x141A4A868ULL;
+constexpr size_t    kOffMainGameTime          = 0x68ULL;
+constexpr size_t    kOffServerLevel           = 0xD8ULL;
+constexpr size_t    kOffClientLevel           = 0x78ULL;
+constexpr size_t    kOffGameTimeKind          = 0x28ULL;
+
+constexpr uintptr_t kAddrGameTimeTick         = 0x1403B7230ULL;
+constexpr uintptr_t kAddrGameTimeTickEnd      = 0x1403B78B5ULL;
+constexpr uintptr_t kAddrGameTimeMode0Wait    = 0x1403B76E2ULL;
+constexpr uint8_t   kSigGameTimeMode0Wait[14] = {
+    0x4C, 0x8B, 0xC6, 0x0F, 0x28, 0xCE, 0x48,
+    0x8B, 0xCE, 0xE8, 0x20, 0xE0, 0xFF, 0xFF,
+};
+
+constexpr uintptr_t kAddrDx11PresentScreens    = 0x1405EC9D0ULL;
+constexpr uintptr_t kAddrDx11PresentScreensEnd = 0x1405ECFA2ULL;
+constexpr uintptr_t kAddrPresentScreensCheck   = 0x1405ECE27ULL;
+constexpr uint8_t   kSigPresentScreensCheck[11] = {
+    0x45, 0x84, 0xED, 0x0F, 0x84, 0x8B, 0x00, 0x00, 0x00, 0x8B, 0xF5,
+};
+
+constexpr uintptr_t kAddrGameRendererRender      = 0x1402A6B70ULL;
+constexpr uintptr_t kAddrGameRendererRenderEnd   = 0x1402A72BEULL;
+constexpr uintptr_t kAddrGameRendererDrawGateMid = 0x1402A6D54ULL;
+constexpr uintptr_t kAddrGameRendererPostModules = 0x1402A6E0EULL;
+constexpr uint8_t   kSigGameRendererDrawGate[14] = {
+    0x49, 0x83, 0xBE, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x74, 0x0D, 0x49, 0x8B, 0x46, 0x50,
+};
+
+// 2c. FileSuperBundleManager::updateConfig cas.cat SHA-1 index sort replacement.
+constexpr uintptr_t kAddrUpdateConfig         = 0x1401906B0ULL;
+constexpr uintptr_t kAddrUpdateConfigEnd      = 0x140190F2DULL;
+constexpr uintptr_t kAddrCasCatSortMid        = 0x14019099BULL;
+constexpr uintptr_t kAddrCasCatSortResume     = 0x140190A8EULL;
+constexpr uint8_t   kSigCasCatSortMid[12]     = {
+    0x4C, 0x3B, 0xE0, 0x0F, 0x84, 0xEA, 0x00, 0x00, 0x00, 0x41, 0x8B, 0xDD,
 };
 
 // 3. UiLoadingScreen::show (0x1407AD390) & UiLoadingScreen::hide (0x1407AE6B0)
@@ -291,6 +340,7 @@ constexpr uintptr_t kAddrUnmountCompartmentAsync    = 0x140178A70ULL;
 constexpr uintptr_t kAddrUnmountCompartmentAsyncEnd = 0x140178A95ULL;
 
 constexpr size_t    kOffUiLoadingBundleName         = 0x98ULL;
+constexpr size_t    kOffUiLoadingFadeTimer          = 0xC8ULL;
 constexpr size_t    kOffUiLoadingBackgroundReady    = 0x118ULL;
 constexpr size_t    kOffUiLoadingPendingOp          = 0x1E4ULL;
 constexpr size_t    kOffUiLoadingCompartmentId      = 0x1E8ULL;
@@ -563,6 +613,10 @@ ru::NoDestruct<SafetyHookInline> g_asyncIoServiceChannelHook{};
 ru::NoDestruct<SafetyHookInline> g_serverSubLevelStepHook{};
 ru::NoDestruct<SafetyHookMid>    g_serverSyncDeadlineHook{};
 ru::NoDestruct<SafetyHookInline> g_threadSleepHook{};
+ru::NoDestruct<SafetyHookMid>    g_gameTimeMode0WaitHook{};
+ru::NoDestruct<SafetyHookMid>    g_gameRendererDrawGateHook{};
+ru::NoDestruct<SafetyHookMid>    g_presentScreensCheckHook{};
+ru::NoDestruct<SafetyHookMid>    g_casCatSortHook{};
 ru::NoDestruct<SafetyHookInline> g_uiLoadingShowHook{};
 ru::NoDestruct<SafetyHookInline> g_uiLoadingHideHook{};
 ru::NoDestruct<SafetyHookInline> g_uiLoadingUpdateHook{};
@@ -582,11 +636,13 @@ std::atomic<bool>     g_unmountCompAsyncVerified{false};
 std::atomic<bool>     g_clientUnloadingLevel{false};
 std::atomic<bool>     g_uiLoadingHostCached{false};
 std::atomic<uintptr_t> g_uiLoadingHostObj{0};
-std::atomic<bool>     g_turboDecisionInitialized{false};
 std::atomic<bool>     g_screenOccludedLoading{true};
 std::atomic<bool>     g_shouldUseTurboSlice{true};
 std::atomic<bool>     g_allowSparePoolFill{false};
-std::atomic<uint8_t>  g_verifiedPollSiteMask{0};
+std::atomic<uint16_t> g_verifiedPollSiteMask{0};
+std::atomic<int64_t>  g_lastMode0PresentQpc{0};
+std::atomic<bool>     g_mode0DrawGateInstalled{false};
+std::atomic<bool>     g_mode0SkipPresentThisFrame{false};
 
 std::atomic<uintptr_t> g_casMgrPtr{0};
 std::atomic<bool>      g_casAsyncActivated{false};
@@ -596,10 +652,11 @@ std::atomic<bool>      g_fbThreadDtorVerified{false};
 std::atomic<bool>      g_casWorkerActive{false};
 std::atomic<bool>      g_casWorkerSleeping{false};
 std::atomic<uint64_t>  g_casWorkerHeartbeat{0ULL};
-std::atomic<uint64_t>  g_casWorkerActiveSinceMs{0ULL};
 std::atomic<int32_t>   g_casWorkerLastShard{-1};
 std::atomic<int32_t>   g_casWorkerLastState{-1};
 std::atomic<bool>      g_casWorkerStallLogged{false};
+uint64_t               g_casLastHb = 0ULL;
+ULONGLONG              g_casLastHbMs = 0ULL;
 std::atomic<uint32_t>  g_casDrainWaiters{0};
 std::atomic<bool>      g_wakePending{false};
 HANDLE                 g_casWakeEvent = nullptr;
@@ -665,10 +722,6 @@ struct SyncApplyResult {
 // Low-Level Pointer & Settings Sync Helpers
 // ============================================================================
 
-constexpr bool IsCanonicalUserPtr(uintptr_t addr) noexcept {
-    return addr >= kMinValidUserAddr && addr <= kMaxValidUserAddr;
-}
-
 void EnsureLoadingSyncInitialized() {
     std::call_once(g_initSyncOnce, []() {
         LARGE_INTEGER freq{};
@@ -712,14 +765,14 @@ bool ApplyLoadingStreamingSettingsSeh(bool burstMode, bool allowSparePoolFill, S
     //    so lock-taking SettingsManager::getContainer never runs inside __try.
     uintptr_t texAddr = 0;
     (void)ru::seh::SafeReadPtr(kGlobalTextureStreamingSetPtr, texAddr);
-    if (!IsCanonicalUserPtr(texAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(texAddr)) {
         texAddr = QueryValidatedSettingsContainer(
             reinterpret_cast<const fb::ClassInfo*>(kClassInfoTextureStreamSet));
     }
 
     uintptr_t meshAddr = 0;
     (void)ru::seh::SafeReadPtr(kGlobalMeshStreamingSetPtr, meshAddr);
-    if (!IsCanonicalUserPtr(meshAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(meshAddr)) {
         meshAddr = QueryValidatedSettingsContainer(
             reinterpret_cast<const fb::ClassInfo*>(kClassInfoMeshStreamSet));
     }
@@ -728,7 +781,7 @@ bool ApplyLoadingStreamingSettingsSeh(bool burstMode, bool allowSparePoolFill, S
     bool meshOk = false;
 
     uintptr_t texVft = 0;
-    if (IsCanonicalUserPtr(texAddr) &&
+    if (ru::seh::IsPlausibleUserPtr(texAddr) &&
         ru::seh::SafeReadPtr(texAddr, texVft) &&
         texVft == kVtableTextureStreamSet) {
         uint32_t curLoad   = 0;
@@ -768,7 +821,7 @@ bool ApplyLoadingStreamingSettingsSeh(bool burstMode, bool allowSparePoolFill, S
 
     // 2. MeshStreamingSettings::MaxPendingLoadCount (4 -> 16 during loads, strictly clamped <= 16)
     uintptr_t meshVft = 0;
-    if (IsCanonicalUserPtr(meshAddr) &&
+    if (ru::seh::IsPlausibleUserPtr(meshAddr) &&
         ru::seh::SafeReadPtr(meshAddr, meshVft) &&
         meshVft == kVtableMeshStreamSet) {
         uint32_t curMesh = 0;
@@ -795,7 +848,7 @@ bool ApplyLoadingStreamingSettingsSeh(bool burstMode, bool allowSparePoolFill, S
         reinterpret_cast<const fb::ClassInfo*>(kClassInfoTerrainStreamSet));
     bool terOk = false;
     uintptr_t terVft = 0;
-    if (IsCanonicalUserPtr(terAddr) &&
+    if (ru::seh::IsPlausibleUserPtr(terAddr) &&
         ru::seh::SafeReadPtr(terAddr, terVft) &&
         terVft == kVtableTerrainStreamSet) {
         uint32_t dataLoadJobCount = 0;
@@ -921,7 +974,7 @@ bool ContainsAsciiIgnoreCaseBounded(const char* haystack, const char* needle, si
 
 bool IsClientInGameState() noexcept {
     const uintptr_t clientAddr = g_clientPtr.load(std::memory_order_acquire);
-    if (!IsCanonicalUserPtr(clientAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(clientAddr)) {
         return false;
     }
     uint32_t clientState = 0u;
@@ -935,47 +988,67 @@ bool IsClientInGameState() noexcept {
 bool EvaluateLoadingModeSeh(
     bool* outScreenOccludedLoading,
     bool* outBundleStreamBusy,
-    bool* outAllowSparePoolFill) noexcept {
+    bool* outAllowSparePoolFill,
+    bool* outOpaqueOverlay) noexcept {
     __try {
         bool uiLoadingReady  = false;
         bool uiLoadingActive = false;
+        bool uiOverlayOpaque = false;
         const uintptr_t uiSys = *reinterpret_cast<const uintptr_t*>(kGlobalUiSystemPtr);
-        if (IsCanonicalUserPtr(uiSys)) {
+        if (ru::seh::IsPlausibleUserPtr(uiSys)) {
             const uintptr_t uiLoad = *reinterpret_cast<const uintptr_t*>(uiSys + kOffUiSysLoadingScreen);
-            if (IsCanonicalUserPtr(uiLoad)) {
+            if (ru::seh::IsPlausibleUserPtr(uiLoad)) {
                 uiLoadingReady = true;
                 const uint32_t state     = *reinterpret_cast<const uint32_t*>(uiLoad + kOffUiLoadingState);
                 const uint8_t  wantShown = *reinterpret_cast<const uint8_t*>(uiLoad + kOffUiLoadingWantShown);
+                const uint8_t  bgReady   = *reinterpret_cast<const uint8_t*>(uiLoad + kOffUiLoadingBackgroundReady);
+                const float    fadeTimer = *reinterpret_cast<const float*>(uiLoad + kOffUiLoadingFadeTimer);
                 // States 2..5 cover mounting %s_UiLoadingSp, creating Scaleform, showing, and shown;
                 // excludes 1 (idle), 6 (hiding), and 7 (unmounting).
                 uiLoadingActive = (wantShown != 0U) || (state >= 2U && state <= 5U);
+                uiOverlayOpaque = (state == 5U) ||
+                                  (state == 4U && bgReady != 0U && std::isfinite(fadeTimer) && fadeTimer <= 0.0f);
             }
         }
 
+        bool streamingGateActive = false;
         const uintptr_t gatePtr = *reinterpret_cast<const uintptr_t*>(kGlobalStreamingGatePtr);
-        const bool streamingGateActive = IsCanonicalUserPtr(gatePtr);
+        if (ru::seh::IsPlausibleUserPtr(gatePtr)) {
+            const uintptr_t gateBeg = *reinterpret_cast<const uintptr_t*>(gatePtr + kOffStreamingGateBegin);
+            const uintptr_t gateEnd = *reinterpret_cast<const uintptr_t*>(gatePtr + kOffStreamingGateEnd);
+            const uintptr_t span = (gateEnd > gateBeg) ? (gateEnd - gateBeg) : 0ULL;
+            streamingGateActive = (span > 0ULL) &&
+                                  ((span & 7ULL) == 0ULL) &&
+                                  (span <= kMaxStreamingGateEntries * sizeof(uintptr_t));
+        }
         const bool clientInGame = IsClientInGameState();
-        const bool screenOccluded = (!clientInGame) || uiLoadingActive || streamingGateActive;
+        const bool gateFadeOpaque = streamingGateActive && ru::state::IsScreenFadeActiveCached();
+        const bool screenOccluded =
+            (!clientInGame) ||
+            uiLoadingActive ||
+            gateFadeOpaque;
 
         bool shard0Busy = false;
         uintptr_t casMgr = g_casMgrPtr.load(std::memory_order_acquire);
-        if (!IsCanonicalUserPtr(casMgr)) {
+        if (!ru::seh::IsPlausibleUserPtr(casMgr)) {
             casMgr = *reinterpret_cast<const uintptr_t*>(kGlobalCasBundleReadMgr);
         }
-        if (IsCanonicalUserPtr(casMgr)) {
+        if (ru::seh::IsPlausibleUserPtr(casMgr)) {
             const int32_t s0Queued = *reinterpret_cast<const int32_t*>(casMgr + kOffCasShard0QueueCount);
             const int32_t s0State  = *reinterpret_cast<const int32_t*>(casMgr + kOffCasShard0State);
             shard0Busy = (s0Queued > 0 || s0State != 0);
         }
 
         *outScreenOccludedLoading = screenOccluded;
-        *outBundleStreamBusy      = screenOccluded || shard0Busy;
+        *outBundleStreamBusy      = screenOccluded || shard0Busy || streamingGateActive;
         *outAllowSparePoolFill    = (uiLoadingReady && !screenOccluded);
+        *outOpaqueOverlay         = uiOverlayOpaque || gateFadeOpaque;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         *outScreenOccludedLoading = false;
         *outBundleStreamBusy      = false;
         *outAllowSparePoolFill    = false;
+        *outOpaqueOverlay         = false;
         return false;
     }
 }
@@ -987,32 +1060,25 @@ bool RefreshTurboSliceDecision() noexcept {
         g_shouldUseTurboSlice.store(false, std::memory_order_release);
         g_allowSparePoolFill.store(false, std::memory_order_release);
         ru::state::SetLoadingBurstWindowActive(false);
+        ru::state::SetOpaqueLoadingOverlayActive(false);
         return false;
     }
     bool screenOccluded = false;
     bool bundleBusy = false;
     bool allowSparePoolFill = false;
-    EvaluateLoadingModeSeh(&screenOccluded, &bundleBusy, &allowSparePoolFill);
+    bool opaqueOverlay = false;
+    EvaluateLoadingModeSeh(&screenOccluded, &bundleBusy, &allowSparePoolFill, &opaqueOverlay);
     g_screenOccludedLoading.store(screenOccluded, std::memory_order_release);
     g_shouldUseTurboSlice.store(bundleBusy, std::memory_order_release);
     g_allowSparePoolFill.store(allowSparePoolFill, std::memory_order_release);
-    g_turboDecisionInitialized.store(true, std::memory_order_release);
     ru::state::SetLoadingBurstWindowActive(screenOccluded);
+    ru::state::SetOpaqueLoadingOverlayActive(opaqueOverlay);
     return screenOccluded;
 }
 
 // ============================================================================
-// High-Resolution Timer & Permanent Sync / Async I/O Helpers
+// Permanent Sync / Async I/O Helpers
 // ============================================================================
-
-std::atomic<int64_t> g_casQpcFreq{0};
-
-int64_t NowQpc() noexcept {
-    LARGE_INTEGER now{};
-    QueryPerformanceCounter(&now);
-    return now.QuadPart;
-}
-
 
 void OnServerSyncDeadlineMid(SafetyHookContext& ctx) {
     ScopedLoadingHookCall activeGuard;
@@ -1023,8 +1089,8 @@ void OnServerSyncDeadlineMid(SafetyHookContext& ctx) {
     uintptr_t serverPeer = 0ULL;
     uintptr_t connsBegin = 0ULL;
     uintptr_t connsEnd = 0ULL;
-    if (!ru::seh::SafeReadPtr(kGlobalServerGameContext, serverCtx) || !IsCanonicalUserPtr(serverCtx) ||
-        !ru::seh::SafeReadPtr(serverCtx + kOffServerCtxPeer, serverPeer) || !IsCanonicalUserPtr(serverPeer) ||
+    if (!ru::seh::SafeReadPtr(kGlobalServerGameContext, serverCtx) || !ru::seh::IsPlausibleUserPtr(serverCtx) ||
+        !ru::seh::SafeReadPtr(serverCtx + kOffServerCtxPeer, serverPeer) || !ru::seh::IsPlausibleUserPtr(serverPeer) ||
         !ru::seh::SafeReadPtr(serverPeer + kOffServerPeerConnsBegin, connsBegin) ||
         !ru::seh::SafeReadPtr(serverPeer + kOffServerPeerConnsEnd, connsEnd) ||
         connsEnd < connsBegin || ((connsEnd - connsBegin) & 7ULL) != 0ULL) {
@@ -1062,7 +1128,7 @@ void OnCasRetireDirectWatermarkMid(SafetyHookContext& ctx) noexcept {
     ScopedLoadingHookCall activeGuard;
     const uintptr_t shardAddr = ctx.rdi;
     const uint64_t  queueIdx  = ctx.rcx;
-    if (!IsCanonicalUserPtr(shardAddr) || queueIdx >= 2ULL) {
+    if (!ru::seh::IsPlausibleUserPtr(shardAddr) || queueIdx >= 2ULL) {
         return;
     }
     // The direct synchronous path updates +0x170[q] without mirroring +0x16C[q];
@@ -1105,7 +1171,7 @@ void WakeCasPump(uintptr_t mgrAddr) noexcept {
     if (g_casWorkerStop.load(std::memory_order_acquire) ||
         !g_fastLoadingEnabled.load(std::memory_order_acquire) ||
         !g_casAsyncActivated.load(std::memory_order_acquire) ||
-        !IsCanonicalUserPtr(mgrAddr)) {
+        !ru::seh::IsPlausibleUserPtr(mgrAddr)) {
         return;
     }
     int32_t asyncGate = 0;
@@ -1122,7 +1188,6 @@ void __fastcall CasWorkerThreadMain(void*) {
     struct WorkerExitGuard {
         ~WorkerExitGuard() noexcept {
             g_casWorkerActive.store(false, std::memory_order_seq_cst);
-            g_casWorkerActiveSinceMs.store(0ULL, std::memory_order_release);
             g_casWorkerSleeping.store(false, std::memory_order_seq_cst);
             if (g_casDrainedEvent != nullptr) {
                 SetEvent(g_casDrainedEvent);
@@ -1144,7 +1209,6 @@ void __fastcall CasWorkerThreadMain(void*) {
         while (!g_casWorkerStop.load(std::memory_order_acquire) &&
                g_casDrainWaiters.load(std::memory_order_seq_cst) != 0u) {
             g_casWorkerActive.store(false, std::memory_order_seq_cst);
-            g_casWorkerActiveSinceMs.store(0ULL, std::memory_order_release);
             if (g_casDrainedEvent != nullptr) {
                 SetEvent(g_casDrainedEvent);
             }
@@ -1165,7 +1229,7 @@ void __fastcall CasWorkerThreadMain(void*) {
         uintptr_t globalMgr = 0ULL;
         int32_t asyncGate = 0;
         if (!g_fastLoadingEnabled.load(std::memory_order_acquire) ||
-            !IsCanonicalUserPtr(mgrAddr) ||
+            !ru::seh::IsPlausibleUserPtr(mgrAddr) ||
             !ru::seh::SafeReadPtr(kGlobalCasBundleReadMgr, globalMgr) ||
             globalMgr != mgrAddr ||
             !ru::seh::SafeReadI32(mgrAddr + kOffCasAsyncModeGate, asyncGate) ||
@@ -1183,14 +1247,12 @@ void __fastcall CasWorkerThreadMain(void*) {
         }
 
         g_casWorkerActive.store(true, std::memory_order_seq_cst);
-        g_casWorkerActiveSinceMs.store(GetTickCount64(), std::memory_order_release);
         g_casWorkerHeartbeat.fetch_add(1ULL, std::memory_order_release);
         if (g_casWorkerStop.load(std::memory_order_acquire)) {
             break;
         }
         if (g_casDrainWaiters.load(std::memory_order_seq_cst) != 0u) {
             g_casWorkerActive.store(false, std::memory_order_seq_cst);
-            g_casWorkerActiveSinceMs.store(0ULL, std::memory_order_release);
             if (g_casDrainedEvent != nullptr) {
                 SetEvent(g_casDrainedEvent);
             }
@@ -1217,7 +1279,6 @@ void __fastcall CasWorkerThreadMain(void*) {
 
             const uint64_t ioSeqBefore = g_asyncIoDoneSeq.load(std::memory_order_acquire);
             g_wakePending.store(false, std::memory_order_seq_cst);
-            g_casWorkerActiveSinceMs.store(GetTickCount64(), std::memory_order_release);
             bool madeProgress = false;
             bool anyIoWait    = false;
             bool anyLatchWait = false;
@@ -1372,7 +1433,6 @@ void __fastcall CasWorkerThreadMain(void*) {
         }
 
         g_casWorkerActive.store(false, std::memory_order_seq_cst);
-        g_casWorkerActiveSinceMs.store(0ULL, std::memory_order_release);
         if (g_casWorkerStop.load(std::memory_order_acquire)) {
             break;
         }
@@ -1485,26 +1545,24 @@ void __fastcall Hooked_CasBundleUpdate(void* self) {
         g_casMgrPtr.store(mgrAddr, std::memory_order_release);
     }
 
-    static uint64_t  s_lastHb   = 0ULL;
-    static ULONGLONG s_lastHbMs = 0ULL;
     if (g_casWorkerStarted.load(std::memory_order_acquire) &&
         g_casWorkerActive.load(std::memory_order_acquire) &&
         g_casDrainWaiters.load(std::memory_order_acquire) == 0u) {
         const uint64_t  hb    = g_casWorkerHeartbeat.load(std::memory_order_acquire);
         const ULONGLONG nowMs = GetTickCount64();
-        if (hb != s_lastHb || s_lastHbMs == 0ULL) {
-            s_lastHb   = hb;
-            s_lastHbMs = nowMs;
-        } else if ((nowMs - s_lastHbMs) >= 5000ULL &&
+        if (hb != g_casLastHb || g_casLastHbMs == 0ULL) {
+            g_casLastHb   = hb;
+            g_casLastHbMs = nowMs;
+        } else if ((nowMs - g_casLastHbMs) >= 5000ULL &&
                    !g_casWorkerStallLogged.exchange(true, std::memory_order_acq_rel)) {
             log::Warn("LoadingFix: CasWorker heartbeat stalled for %llu ms (shard=%d, state=%d).",
-                      nowMs - s_lastHbMs,
+                      nowMs - g_casLastHbMs,
                       g_casWorkerLastShard.load(std::memory_order_relaxed),
                       g_casWorkerLastState.load(std::memory_order_relaxed));
         }
     } else {
-        s_lastHb   = g_casWorkerHeartbeat.load(std::memory_order_acquire);
-        s_lastHbMs = 0ULL;
+        g_casLastHb   = g_casWorkerHeartbeat.load(std::memory_order_acquire);
+        g_casLastHbMs = 0ULL;
     }
 
     WakeCasPump(mgrAddr);
@@ -1589,14 +1647,14 @@ uint8_t __fastcall Hooked_EndChunkRead(uint32_t handle) {
     const uintptr_t mgrAddr = g_casMgrPtr.load(std::memory_order_acquire);
     if ((handle & 0xFF000000u) != 0x04000000u) {
         const uint32_t shardIdx = (handle >> 16u) & 0xFu;
-        if (IsCanonicalUserPtr(mgrAddr) && shardIdx < 2u) {
+        if (ru::seh::IsPlausibleUserPtr(mgrAddr) && shardIdx < 2u) {
             const uintptr_t shardAddr = mgrAddr + kOffCasShard0Base + static_cast<size_t>(shardIdx) * kCasShardStride;
             int32_t queued = 0;
             if (ru::seh::SafeReadI32(shardAddr + kOffCasShardQueuedCount, queued) && queued > 0) {
                 WakeCasPump(mgrAddr);
             }
         }
-    } else if (IsCanonicalUserPtr(mgrAddr)) {
+    } else if (ru::seh::IsPlausibleUserPtr(mgrAddr)) {
         int32_t s0State = 0;
         if (ru::seh::SafeReadI32(mgrAddr + kOffCasShard0Base + kOffCasShardState, s0State) &&
             s0State == 23) {
@@ -1628,7 +1686,7 @@ uint64_t __fastcall Hooked_AcknowledgeEvent(void* listener) {
         ? g_acknowledgeEventHook->call<uint64_t>(listener)
         : 0ULL;
     const uintptr_t mgrAddr = g_casMgrPtr.load(std::memory_order_acquire);
-    if (IsCanonicalUserPtr(mgrAddr)) {
+    if (ru::seh::IsPlausibleUserPtr(mgrAddr)) {
         int32_t s0State  = 0;
         int32_t s0Queued = 0;
         if (ru::seh::SafeReadI32(mgrAddr + kOffCasShard0Base + kOffCasShardState, s0State) &&
@@ -1652,7 +1710,7 @@ void OnAsyncIoWaitCheckMid(SafetyHookContext& ctx) {
         return;
     }
     const uintptr_t self = ctx.rbx;
-    if (!IsCanonicalUserPtr(self)) {
+    if (!ru::seh::IsPlausibleUserPtr(self)) {
         return;
     }
 
@@ -1695,7 +1753,7 @@ void OnAsyncIoCloseWakeMid(SafetyHookContext& ctx) {
     }
     const uintptr_t self = ctx.rbx;
     const uintptr_t bank = ctx.rsi;
-    if (!IsCanonicalUserPtr(self) || !IsCanonicalUserPtr(bank)) {
+    if (!ru::seh::IsPlausibleUserPtr(self) || !ru::seh::IsPlausibleUserPtr(bank)) {
         return;
     }
 
@@ -1730,13 +1788,13 @@ enum class LocalPacketSocketKind : uint8_t {
 };
 
 LocalPacketSocketKind ClassifyLocalPacketSocket(uintptr_t pktSock) noexcept {
-    if (!IsCanonicalUserPtr(pktSock)) {
+    if (!ru::seh::IsPlausibleUserPtr(pktSock)) {
         return LocalPacketSocketKind::None;
     }
     uintptr_t sock = 0ULL;
     uintptr_t vft  = 0ULL;
     if (!ru::seh::SafeReadPtr(pktSock + kOffPktSockUdpSocket, sock) ||
-        !IsCanonicalUserPtr(sock) ||
+        !ru::seh::IsPlausibleUserPtr(sock) ||
         !ru::seh::SafeReadPtr(sock, vft)) {
         return LocalPacketSocketKind::None;
     }
@@ -1747,7 +1805,7 @@ LocalPacketSocketKind ClassifyLocalPacketSocket(uintptr_t pktSock) noexcept {
         uintptr_t innerSock = 0ULL;
         uintptr_t innerVft  = 0ULL;
         if (ru::seh::SafeReadPtr(sock + kOffRoutePlannerLocalSock, innerSock) &&
-            IsCanonicalUserPtr(innerSock) &&
+            ru::seh::IsPlausibleUserPtr(innerSock) &&
             ru::seh::SafeReadPtr(innerSock, innerVft) &&
             innerVft == kVtableLocalSocket) {
             return LocalPacketSocketKind::RoutePlannerLocal;
@@ -1760,18 +1818,6 @@ bool IsLocalSocketPacketSocket(uintptr_t pktSock) noexcept {
     return ClassifyLocalPacketSocket(pktSock) != LocalPacketSocketKind::None;
 }
 
-bool SafeReadU16Local(uintptr_t addr, uint16_t& out) noexcept {
-    if (!IsCanonicalUserPtr(addr) || addr > (kMaxValidUserAddr - sizeof(uint16_t))) {
-        return false;
-    }
-    __try {
-        out = *reinterpret_cast<const uint16_t*>(addr);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
 bool IsRoutePlannerPeerLocal(uintptr_t pktSock, uint16_t peerId) noexcept {
     const uintptr_t sentinel = pktSock + kOffPktSockPeerTreeSentinel;
     uintptr_t node = 0ULL;
@@ -1780,9 +1826,9 @@ bool IsRoutePlannerPeerLocal(uintptr_t pktSock, uint16_t peerId) noexcept {
     }
     node &= ~1ULL;
     uintptr_t candidate = sentinel;
-    for (uint32_t depth = 0u; depth < 32u && node != 0ULL && IsCanonicalUserPtr(node); ++depth) {
+    for (uint32_t depth = 0u; depth < 32u && node != 0ULL && ru::seh::IsPlausibleUserPtr(node); ++depth) {
         uint16_t nodeKey = 0u;
-        if (!SafeReadU16Local(node + kOffPktSockTreeNodeKey, nodeKey)) {
+        if (!ru::seh::SafeReadU16(node + kOffPktSockTreeNodeKey, nodeKey)) {
             return false;
         }
         uintptr_t nextNode = 0ULL;
@@ -1805,10 +1851,10 @@ bool IsRoutePlannerPeerLocal(uintptr_t pktSock, uint16_t peerId) noexcept {
     uintptr_t peerSlot = 0ULL;
     uint8_t addrLen = 0u;
     uint32_t routeHeader = 0u;
-    if (!SafeReadU16Local(candidate + kOffPktSockTreeNodeKey, candKey) ||
+    if (!ru::seh::SafeReadU16(candidate + kOffPktSockTreeNodeKey, candKey) ||
         candKey != peerId ||
         !ru::seh::SafeReadPtr(candidate + kOffPktSockTreeNodeVal, peerSlot) ||
-        !IsCanonicalUserPtr(peerSlot) ||
+        !ru::seh::IsPlausibleUserPtr(peerSlot) ||
         !ru::seh::SafeReadU8(peerSlot + kOffPktSockPeerAddrLen, addrLen) ||
         !ru::seh::SafeReadU32(peerSlot + kOffPktSockPeerAddr, routeHeader)) {
         return false;
@@ -1825,7 +1871,7 @@ bool HasOnlyLocalRoutePlannerPeers(uintptr_t pktSock) noexcept {
     if (root == 0ULL) {
         return true;
     }
-    if (!IsCanonicalUserPtr(root)) {
+    if (!ru::seh::IsPlausibleUserPtr(root)) {
         return false;
     }
 
@@ -1843,7 +1889,7 @@ bool HasOnlyLocalRoutePlannerPeers(uintptr_t pktSock) noexcept {
         uint8_t addrLen = 0u;
         uint32_t routeHeader = 0u;
         if (!ru::seh::SafeReadPtr(node + kOffPktSockTreeNodeVal, peerSlot) ||
-            !IsCanonicalUserPtr(peerSlot) ||
+            !ru::seh::IsPlausibleUserPtr(peerSlot) ||
             !ru::seh::SafeReadU8(peerSlot + kOffPktSockPeerAddrLen, addrLen) ||
             !ru::seh::SafeReadU32(peerSlot + kOffPktSockPeerAddr, routeHeader)) {
             return false;
@@ -1857,13 +1903,13 @@ bool HasOnlyLocalRoutePlannerPeers(uintptr_t pktSock) noexcept {
             return false;
         }
         if (left != 0ULL) {
-            if (!IsCanonicalUserPtr(left) || sp >= 8u) {
+            if (!ru::seh::IsPlausibleUserPtr(left) || sp >= 8u) {
                 return false;
             }
             stack[sp++] = left;
         }
         if (right != 0ULL) {
-            if (!IsCanonicalUserPtr(right) || sp >= 8u) {
+            if (!ru::seh::IsPlausibleUserPtr(right) || sp >= 8u) {
                 return false;
             }
             stack[sp++] = right;
@@ -1873,14 +1919,14 @@ bool HasOnlyLocalRoutePlannerPeers(uintptr_t pktSock) noexcept {
 }
 
 bool IsLocalSocketConnectionPeer(uintptr_t connPeer) noexcept {
-    if (!IsCanonicalUserPtr(connPeer)) {
+    if (!ru::seh::IsPlausibleUserPtr(connPeer)) {
         return false;
     }
     uintptr_t tp      = 0ULL;
     uintptr_t tpVft   = 0ULL;
     uintptr_t pktSock = 0ULL;
     if (!ru::seh::SafeReadPtr(connPeer + kOffConnPeerTransportPeer, tp) ||
-        !IsCanonicalUserPtr(tp) ||
+        !ru::seh::IsPlausibleUserPtr(tp) ||
         !ru::seh::SafeReadPtr(tp, tpVft) ||
         tpVft != kVtableTransportPeer ||
         !ru::seh::SafeReadPtr(tp + kOffTransportPeerPacketSocketPtr, pktSock)) {
@@ -1892,14 +1938,14 @@ bool IsLocalSocketConnectionPeer(uintptr_t connPeer) noexcept {
     }
     if (kind == LocalPacketSocketKind::RoutePlannerLocal) {
         uint16_t peerId = 0u;
-        return SafeReadU16Local(connPeer + kOffConnPeerId, peerId) &&
+        return ru::seh::SafeReadU16(connPeer + kOffConnPeerId, peerId) &&
                IsRoutePlannerPeerLocal(pktSock, peerId);
     }
     return false;
 }
 
 bool IsLocalSocketEngineConnPeer(uintptr_t engineConnAddr) noexcept {
-    if (!IsCanonicalUserPtr(engineConnAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(engineConnAddr)) {
         return false;
     }
     uintptr_t tc = 0ULL;
@@ -1915,11 +1961,11 @@ bool IsLocalSocketEngineConnPeer(uintptr_t engineConnAddr) noexcept {
 }
 
 void PreRequestSubLevelNodes(uintptr_t listHead, void* subLevelMgr, uint32_t maxAhead) noexcept {
-    if (!g_requestSubLevelVerified.load(std::memory_order_acquire) || !IsCanonicalUserPtr(listHead) || !subLevelMgr) {
+    if (!g_requestSubLevelVerified.load(std::memory_order_acquire) || !ru::seh::IsPlausibleUserPtr(listHead) || !subLevelMgr) {
         return;
     }
     uintptr_t headNode = 0ULL;
-    if (!ru::seh::SafeReadPtr(listHead, headNode) || headNode == listHead || !IsCanonicalUserPtr(headNode)) {
+    if (!ru::seh::SafeReadPtr(listHead, headNode) || headNode == listHead || !ru::seh::IsPlausibleUserPtr(headNode)) {
         return;
     }
     uintptr_t node = 0ULL;
@@ -1927,7 +1973,7 @@ void PreRequestSubLevelNodes(uintptr_t listHead, void* subLevelMgr, uint32_t max
         return;
     }
     const auto requestSubLevel = reinterpret_cast<FnRequestSubLevel>(kAddrRequestSubLevel);
-    for (uint32_t i = 0u; i < maxAhead && node != listHead && IsCanonicalUserPtr(node); ++i) {
+    for (uint32_t i = 0u; i < maxAhead && node != listHead && ru::seh::IsPlausibleUserPtr(node); ++i) {
         uintptr_t entryPtr = 0ULL;
         if (!ru::seh::SafeReadPtr(node + kOffSubLevelNodeEntryPtr, entryPtr)) {
             break;
@@ -1939,7 +1985,7 @@ void PreRequestSubLevelNodes(uintptr_t listHead, void* subLevelMgr, uint32_t max
             uint32_t extra24   = 0u;
             uint32_t extra28   = 0u;
             if (!ru::seh::SafeReadPtr(node + kOffSubLevelNodePathPtr, assetPath) ||
-                !SafeReadU16Local(node + kOffSubLevelNodeCompParam, compParam) ||
+                !ru::seh::SafeReadU16(node + kOffSubLevelNodeCompParam, compParam) ||
                 !ru::seh::SafeReadU32(node + kOffSubLevelNodeExtra20, extra20) ||
                 !ru::seh::SafeReadU32(node + kOffSubLevelNodeExtra24, extra24) ||
                 !ru::seh::SafeReadU32(node + kOffSubLevelNodeExtra28, extra28)) {
@@ -1956,7 +2002,7 @@ void PreRequestSubLevelNodes(uintptr_t listHead, void* subLevelMgr, uint32_t max
 
             uintptr_t outEntry = 0ULL;
             (void)requestSubLevel(subLevelMgr, &outEntry, &query);
-            if (IsCanonicalUserPtr(outEntry)) {
+            if (ru::seh::IsPlausibleUserPtr(outEntry)) {
                 (void)ru::seh::WriteFieldSafeNoProtect<uintptr_t>(node + kOffSubLevelNodeEntryPtr, outEntry);
             }
         }
@@ -1979,8 +2025,8 @@ uint64_t __fastcall Hooked_ServerSubLevelStep(
         : 0ULL;
     const uintptr_t loadStateAddr = reinterpret_cast<uintptr_t>(loadState);
     if (!g_fastLoadingEnabled.load(std::memory_order_acquire) ||
-        !IsCanonicalUserPtr(loadStateAddr) ||
-        !IsCanonicalUserPtr(reinterpret_cast<uintptr_t>(subLevelMgr)) ||
+        !ru::seh::IsPlausibleUserPtr(loadStateAddr) ||
+        !ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(subLevelMgr)) ||
         (ret & 0xFFULL) != 0ULL) {
         return ret;
     }
@@ -1990,7 +2036,7 @@ uint64_t __fastcall Hooked_ServerSubLevelStep(
 
     for (uint32_t iter = 0u; iter < kSubLevelMaxPopPerTick && (ret & 0xFFULL) == 0ULL; ++iter) {
         uintptr_t headNode = 0ULL;
-        if (!ru::seh::SafeReadPtr(listHead, headNode) || headNode == listHead || !IsCanonicalUserPtr(headNode)) {
+        if (!ru::seh::SafeReadPtr(listHead, headNode) || headNode == listHead || !ru::seh::IsPlausibleUserPtr(headNode)) {
             break;
         }
         uint8_t inFlight = 0u;
@@ -1998,13 +2044,13 @@ uint64_t __fastcall Hooked_ServerSubLevelStep(
         if (!ru::seh::SafeReadU8(loadStateAddr + kOffLoadStateSubLevelInFlight, inFlight) ||
             inFlight == 0u ||
             !ru::seh::SafeReadPtr(headNode + kOffSubLevelNodeEntryPtr, entry) ||
-            !IsCanonicalUserPtr(entry)) {
+            !ru::seh::IsPlausibleUserPtr(entry)) {
             break;
         }
         int32_t state = 0;
         uint16_t compId = 0u;
         if (!ru::seh::SafeReadI32(entry + kOffSubLevelEntryState, state) ||
-            !SafeReadU16Local(entry + kOffSubLevelEntryCompId, compId)) {
+            !ru::seh::SafeReadU16(entry + kOffSubLevelEntryCompId, compId)) {
             break;
         }
         if (static_cast<uint32_t>(state - 2) <= 1u && compId != kInvalidSubLevelCompId) {
@@ -2151,10 +2197,10 @@ void MarkLocalPeerConnectionsReadyToSend(uintptr_t peerAddr) noexcept {
     if (!ru::seh::SafeReadPtr(peerAddr + kOffEnginePeerConnHead, node)) {
         return;
     }
-    for (uint32_t i = 0u; i < 2u && node != sentinel && IsCanonicalUserPtr(node); ++i) {
+    for (uint32_t i = 0u; i < 2u && node != sentinel && ru::seh::IsPlausibleUserPtr(node); ++i) {
         uintptr_t conn = 0ULL;
         if (ru::seh::SafeReadPtr(node + kOffEnginePeerConnNodeVal, conn) &&
-            IsCanonicalUserPtr(conn) &&
+            ru::seh::IsPlausibleUserPtr(conn) &&
             IsLocalSocketEngineConnPeer(conn)) {
             (void)ru::seh::WriteFieldSafeNoProtect<uint8_t>(conn + kOffEngineConnReadyToSend, 1U);
         }
@@ -2172,12 +2218,12 @@ void __fastcall Hooked_MainWaitForServerJob(void* self) {
         g_mainWaitForServerJobHook->call<void>(self);
     }
     const uintptr_t mainAddr = reinterpret_cast<uintptr_t>(self);
-    if (!IsCanonicalUserPtr(mainAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(mainAddr)) {
         return;
     }
 
     uintptr_t clientAddr = 0ULL;
-    const bool hasClient = ru::seh::SafeReadPtr(mainAddr + kOffMainClient, clientAddr) && IsCanonicalUserPtr(clientAddr);
+    const bool hasClient = ru::seh::SafeReadPtr(mainAddr + kOffMainClient, clientAddr) && ru::seh::IsPlausibleUserPtr(clientAddr);
     g_clientPtr.store(hasClient ? clientAddr : 0ULL, std::memory_order_release);
 
     if (!g_fastLoadingEnabled.load(std::memory_order_acquire) ||
@@ -2187,7 +2233,7 @@ void __fastcall Hooked_MainWaitForServerJob(void* self) {
     }
 
     uintptr_t serverAddr = 0ULL;
-    if (!ru::seh::SafeReadPtr(mainAddr + kOffMainServer, serverAddr) || !IsCanonicalUserPtr(serverAddr)) {
+    if (!ru::seh::SafeReadPtr(mainAddr + kOffMainServer, serverAddr) || !ru::seh::IsPlausibleUserPtr(serverAddr)) {
         return;
     }
 
@@ -2209,9 +2255,9 @@ void __fastcall Hooked_MainWaitForServerJob(void* self) {
     uintptr_t connsEnd = 0ULL;
     uintptr_t serverPktSock = 0ULL;
     uintptr_t clientPktSock = 0ULL;
-    if (!ru::seh::SafeReadPtr(serverAddr + kOffServerPeer, serverPeer) || !IsCanonicalUserPtr(serverPeer) ||
-        !ru::seh::SafeReadPtr(clientAddr + kOffClientNetMgr, clientNetMgr) || !IsCanonicalUserPtr(clientNetMgr) ||
-        !ru::seh::SafeReadPtr(clientNetMgr + kOffClientNetMgrPeer, clientPeer) || !IsCanonicalUserPtr(clientPeer) ||
+    if (!ru::seh::SafeReadPtr(serverAddr + kOffServerPeer, serverPeer) || !ru::seh::IsPlausibleUserPtr(serverPeer) ||
+        !ru::seh::SafeReadPtr(clientAddr + kOffClientNetMgr, clientNetMgr) || !ru::seh::IsPlausibleUserPtr(clientNetMgr) ||
+        !ru::seh::SafeReadPtr(clientNetMgr + kOffClientNetMgrPeer, clientPeer) || !ru::seh::IsPlausibleUserPtr(clientPeer) ||
         !ru::seh::SafeReadPtr(serverPeer + kOffServerPeerConnsBegin, connsBegin) ||
         !ru::seh::SafeReadPtr(serverPeer + kOffServerPeerConnsEnd, connsEnd) ||
         connsEnd < connsBegin || ((connsEnd - connsBegin) & 7ULL) != 0ULL) {
@@ -2232,8 +2278,8 @@ void __fastcall Hooked_MainWaitForServerJob(void* self) {
 
     uintptr_t clientCtx = 0ULL;
     uintptr_t serverCtx = 0ULL;
-    if (!ru::seh::SafeReadPtr(clientAddr + kOffClientGameContext, clientCtx) || !IsCanonicalUserPtr(clientCtx) ||
-        !ru::seh::SafeReadPtr(kGlobalServerGameContext, serverCtx) || !IsCanonicalUserPtr(serverCtx)) {
+    if (!ru::seh::SafeReadPtr(clientAddr + kOffClientGameContext, clientCtx) || !ru::seh::IsPlausibleUserPtr(clientCtx) ||
+        !ru::seh::SafeReadPtr(kGlobalServerGameContext, serverCtx) || !ru::seh::IsPlausibleUserPtr(serverCtx)) {
         return;
     }
 
@@ -2270,7 +2316,7 @@ bool CopySafeCstrBounded(uintptr_t addr, char* outBuf, size_t cap) noexcept {
         return false;
     }
     outBuf[0] = '\0';
-    if (!IsCanonicalUserPtr(addr)) {
+    if (!ru::seh::IsPlausibleUserPtr(addr)) {
         return false;
     }
     __try {
@@ -2293,7 +2339,7 @@ bool CopySafeCstrBounded(uintptr_t addr, char* outBuf, size_t cap) noexcept {
 
 bool IsLoadingScreenHostBundle(uintptr_t uiLoadAddr) noexcept {
     uintptr_t namePtr = 0ULL;
-    if (!ru::seh::SafeReadPtr(uiLoadAddr + kOffUiLoadingBundleName, namePtr) || !IsCanonicalUserPtr(namePtr)) {
+    if (!ru::seh::SafeReadPtr(uiLoadAddr + kOffUiLoadingBundleName, namePtr) || !ru::seh::IsPlausibleUserPtr(namePtr)) {
         return false;
     }
     char nameBuf[96]{};
@@ -2315,7 +2361,7 @@ void OnUiLoadingUnmountMid(SafetyHookContext& ctx) {
         return;
     }
     const uintptr_t uiLoadAddr = ctx.rbx;
-    if (!IsCanonicalUserPtr(uiLoadAddr) || !IsLoadingScreenHostBundle(uiLoadAddr)) {
+    if (!ru::seh::IsPlausibleUserPtr(uiLoadAddr) || !IsLoadingScreenHostBundle(uiLoadAddr)) {
         return;
     }
     (void)ru::seh::WriteFieldSafeNoProtect<uint32_t>(uiLoadAddr + kOffUiLoadingPendingOp, 0U);
@@ -2345,7 +2391,7 @@ void __fastcall Hooked_UiLoadingUpdate(void* self, float dt) {
                 ClearUiLoadingHostCache();
                 uint16_t compId = 0u;
                 if (g_unmountCompAsyncVerified.load(std::memory_order_acquire) &&
-                    SafeReadU16Local(sAddr + kOffUiLoadingCompartmentId, compId) &&
+                    ru::seh::SafeReadU16(sAddr + kOffUiLoadingCompartmentId, compId) &&
                     compId == kUiLoadingCompartmentId) {
                     uint32_t outOp = 0u;
                     (void)reinterpret_cast<FnUnmountCompAsync>(kAddrUnmountCompartmentAsync)(
@@ -2356,8 +2402,16 @@ void __fastcall Hooked_UiLoadingUpdate(void* self, float dt) {
             }
         }
     }
+    uint32_t stateBefore = 0u;
+    (void)ru::seh::SafeReadU32(sAddr + kOffUiLoadingState, stateBefore);
     if (*g_uiLoadingUpdateHook) {
         g_uiLoadingUpdateHook->call<void>(self, dt);
+    }
+    uint32_t stateAfter = 0u;
+    if ((stateBefore == 4u || stateBefore == 5u) &&
+        ru::seh::SafeReadU32(sAddr + kOffUiLoadingState, stateAfter) &&
+        (stateAfter != 4u && stateAfter != 5u)) {
+        ru::state::SetOpaqueLoadingOverlayActive(false);
     }
 }
 
@@ -2378,13 +2432,13 @@ void __fastcall Hooked_ClientUnloadLevel(void* self, void* a2, void* a3, void* a
 
     if (g_uiLoadingHostCached.exchange(false, std::memory_order_acq_rel)) {
         const uintptr_t uiLoadAddr = g_uiLoadingHostObj.exchange(0ULL, std::memory_order_acq_rel);
-        if (g_unmountCompAsyncVerified.load(std::memory_order_acquire) && IsCanonicalUserPtr(uiLoadAddr)) {
+        if (g_unmountCompAsyncVerified.load(std::memory_order_acquire) && ru::seh::IsPlausibleUserPtr(uiLoadAddr)) {
             uint32_t state = 0u;
             uint32_t pendingOp = 0u;
             uint16_t compId = 0u;
             if (ru::seh::SafeReadU32(uiLoadAddr + kOffUiLoadingState, state) &&
                 ru::seh::SafeReadU32(uiLoadAddr + kOffUiLoadingPendingOp, pendingOp) &&
-                SafeReadU16Local(uiLoadAddr + kOffUiLoadingCompartmentId, compId) &&
+                ru::seh::SafeReadU16(uiLoadAddr + kOffUiLoadingCompartmentId, compId) &&
                 state == 1u && pendingOp == 0u && compId == kUiLoadingCompartmentId) {
                 uint32_t outOp = 0u;
                 (void)reinterpret_cast<FnUnmountCompAsync>(kAddrUnmountCompartmentAsync)(
@@ -2401,7 +2455,7 @@ void __fastcall Hooked_ClientUnloadLevel(void* self, void* a2, void* a3, void* a
 }
 
 bool SafeReadF64Local(uintptr_t addr, double& out) noexcept {
-    if (!IsCanonicalUserPtr(addr) || addr > (kMaxValidUserAddr - sizeof(double))) {
+    if (!ru::seh::IsPlausibleUserPtr(addr) || addr > (kMaxValidUserAddr - sizeof(double))) {
         return false;
     }
     __try {
@@ -2422,7 +2476,7 @@ void __fastcall Hooked_UpdateClockSkewMedian(void* self, double param2, double p
             uintptr_t bufAddr = 0ULL;
             double sample = 0.0;
             if (ru::seh::SafeReadPtr(peerAddr + kOffConnPeerSampleBufPtr, bufAddr) &&
-                IsCanonicalUserPtr(bufAddr) &&
+                ru::seh::IsPlausibleUserPtr(bufAddr) &&
                 SafeReadF64Local(peerAddr + kOffConnPeerRttSample, sample) &&
                 std::isfinite(sample)) {
                 bool allWritten = true;
@@ -2445,12 +2499,12 @@ void __fastcall Hooked_UpdateClockSkewMedian(void* self, double param2, double p
 }
 
 bool IsVerifiedSyncBundlePollCaller(uintptr_t retAddr) noexcept {
-    const uint8_t mask = g_verifiedPollSiteMask.load(std::memory_order_relaxed);
+    const uint16_t mask = g_verifiedPollSiteMask.load(std::memory_order_relaxed);
     if (mask == 0) {
         return false;
     }
-    for (size_t i = 0; i < 8; ++i) {
-        if ((mask & static_cast<uint8_t>(1U << i)) != 0 && kSyncPollSites[i].returnAddr == retAddr) {
+    for (size_t i = 0; i < std::size(kSyncPollSites); ++i) {
+        if ((mask & static_cast<uint16_t>(1U << i)) != 0 && kSyncPollSites[i].returnAddr == retAddr) {
             return true;
         }
     }
@@ -2484,6 +2538,10 @@ void __fastcall Hooked_ThreadSleep(uint32_t milliseconds) {
     if (g_fastLoadingEnabled.load(std::memory_order_acquire)) {
         const auto retAddr = reinterpret_cast<uintptr_t>(_ReturnAddress());
         if (IsVerifiedSyncBundlePollCaller(retAddr)) {
+            if (retAddr == kServerStartSleepRetAddr) {
+                SleepEx(1, TRUE);
+                return;
+            }
             // Preserve alertable APC delivery (matching 0x1401B406F: SleepEx(ms, TRUE)) while
             // avoiding 5-15.6 ms OS timer-quantum stalls between synchronous ResourceManager pumps.
             // Every 32nd consecutive poll on the same thread sleeps 1 ms so slow mechanical HDDs
@@ -2505,6 +2563,263 @@ void __fastcall Hooked_ThreadSleep(uint32_t milliseconds) {
     }
 }
 
+void OnGameTimeMode0WaitMid(SafetyHookContext& ctx) {
+    ScopedLoadingHookCall activeGuard;
+    if (!g_fastLoadingEnabled.load(std::memory_order_acquire)) {
+        g_mode0SkipPresentThisFrame.store(false, std::memory_order_release);
+        ru::state::SetMode0LoadingActive(false);
+        return;
+    }
+
+    const auto selfAddr = static_cast<uintptr_t>(ctx.rsi);
+    int32_t kind = -1;
+    uintptr_t mainPtr = 0;
+    uintptr_t mainGameTime = 0;
+    if (!ru::seh::SafeReadI32(selfAddr + kOffGameTimeKind, kind) ||
+        !ru::seh::SafeReadPtr(kGlobalMainPtr, mainPtr) ||
+        !ru::seh::IsPlausibleUserPtr(mainPtr) ||
+        !ru::seh::SafeReadPtr(mainPtr + kOffMainGameTime, mainGameTime)) {
+        g_mode0SkipPresentThisFrame.store(false, std::memory_order_release);
+        ru::state::SetMode0LoadingActive(false);
+        return;
+    }
+
+    uintptr_t serverPtr = 0;
+    uintptr_t serverLevel = 0;
+    if (ru::seh::SafeReadPtr(mainPtr + kOffMainServer, serverPtr) &&
+        ru::seh::IsPlausibleUserPtr(serverPtr)) {
+        (void)ru::seh::SafeReadPtr(serverPtr + kOffServerLevel, serverLevel);
+    }
+
+    uintptr_t clientPtr = 0;
+    uintptr_t clientLevel = 0;
+    if (ru::seh::SafeReadPtr(mainPtr + kOffMainClient, clientPtr) &&
+        ru::seh::IsPlausibleUserPtr(clientPtr)) {
+        (void)ru::seh::SafeReadPtr(clientPtr + kOffClientLevel, clientLevel);
+    }
+
+    if (kind == 0 && selfAddr == mainGameTime && serverLevel == 0 && clientLevel == 0) {
+        ru::state::SetMode0LoadingActive(true);
+        ctx.xmm6.f64[0] = 0.0;
+    } else {
+        g_mode0SkipPresentThisFrame.store(false, std::memory_order_release);
+        ru::state::SetMode0LoadingActive(false);
+    }
+}
+
+void OnGameRendererDrawGateMid(SafetyHookContext& ctx) {
+    ScopedLoadingHookCall activeGuard;
+    if (!g_fastLoadingEnabled.load(std::memory_order_acquire) ||
+        !ru::state::IsMode0LoadingActive()) {
+        g_lastMode0PresentQpc.store(0, std::memory_order_relaxed);
+        g_mode0SkipPresentThisFrame.store(false, std::memory_order_release);
+        return;
+    }
+
+    EnsureLoadingSyncInitialized();
+    const int64_t freq = g_qpcFrequency.load(std::memory_order_acquire);
+    if (freq <= 0) {
+        g_mode0SkipPresentThisFrame.store(false, std::memory_order_release);
+        return;
+    }
+
+    LARGE_INTEGER nowLi{};
+    if (!QueryPerformanceCounter(&nowLi)) {
+        g_mode0SkipPresentThisFrame.store(false, std::memory_order_release);
+        return;
+    }
+
+    const int64_t nowQpc = nowLi.QuadPart;
+    const int64_t minInterval = freq / 60;
+    const int64_t lastQpc = g_lastMode0PresentQpc.load(std::memory_order_relaxed);
+    if (lastQpc != 0 && nowQpc > lastQpc && (nowQpc - lastQpc) < minInterval) {
+        g_mode0SkipPresentThisFrame.store(true, std::memory_order_release);
+        ctx.rip = kAddrGameRendererPostModules;
+    } else {
+        g_lastMode0PresentQpc.store(nowQpc, std::memory_order_relaxed);
+        g_mode0SkipPresentThisFrame.store(false, std::memory_order_release);
+    }
+}
+
+void OnPresentScreensCheckMid(SafetyHookContext& ctx) {
+    ScopedLoadingHookCall activeGuard;
+    if (g_mode0DrawGateInstalled.load(std::memory_order_acquire)) {
+        const bool skip = g_mode0SkipPresentThisFrame.exchange(false, std::memory_order_acq_rel);
+        if (skip &&
+            g_fastLoadingEnabled.load(std::memory_order_acquire) &&
+            ru::state::IsMode0LoadingActive() &&
+            (ctx.r13 & 0xFFULL) != 0ULL) {
+            ctx.r13 &= ~0xFFULL;
+        }
+        return;
+    }
+    if (!g_fastLoadingEnabled.load(std::memory_order_acquire) || (ctx.r13 & 0xFFULL) == 0ULL) {
+        return;
+    }
+    if (!ru::state::IsMode0LoadingActive()) {
+        g_lastMode0PresentQpc.store(0, std::memory_order_relaxed);
+        return;
+    }
+
+    EnsureLoadingSyncInitialized();
+    const int64_t freq = g_qpcFrequency.load(std::memory_order_acquire);
+    if (freq <= 0) {
+        return;
+    }
+
+    LARGE_INTEGER nowLi{};
+    if (!QueryPerformanceCounter(&nowLi)) {
+        return;
+    }
+    const int64_t nowQpc = nowLi.QuadPart;
+    const int64_t minInterval = freq / 60;
+    const int64_t lastQpc = g_lastMode0PresentQpc.load(std::memory_order_relaxed);
+    if (lastQpc != 0 && nowQpc > lastQpc && (nowQpc - lastQpc) < minInterval) {
+        ctx.r13 &= ~0xFFULL;
+    } else {
+        g_lastMode0PresentQpc.store(nowQpc, std::memory_order_relaxed);
+    }
+}
+
+struct CasSha1Pair {
+    uintptr_t key;
+    uintptr_t val;
+};
+static_assert(sizeof(CasSha1Pair) == 16u);
+
+int CompareCasSha1(uintptr_t a, uintptr_t b) noexcept {
+    uint64_t a0 = 0, b0 = 0, a1 = 0, b1 = 0;
+    uint32_t a2 = 0, b2 = 0;
+    std::memcpy(&a0, reinterpret_cast<const void*>(a), sizeof(a0));
+    std::memcpy(&b0, reinterpret_cast<const void*>(b), sizeof(b0));
+    a0 = _byteswap_uint64(a0);
+    b0 = _byteswap_uint64(b0);
+    if (a0 != b0) {
+        return (a0 < b0) ? -1 : 1;
+    }
+    std::memcpy(&a1, reinterpret_cast<const void*>(a + 8u), sizeof(a1));
+    std::memcpy(&b1, reinterpret_cast<const void*>(b + 8u), sizeof(b1));
+    a1 = _byteswap_uint64(a1);
+    b1 = _byteswap_uint64(b1);
+    if (a1 != b1) {
+        return (a1 < b1) ? -1 : 1;
+    }
+    std::memcpy(&a2, reinterpret_cast<const void*>(a + 16u), sizeof(a2));
+    std::memcpy(&b2, reinterpret_cast<const void*>(b + 16u), sizeof(b2));
+    a2 = _byteswap_ulong(a2);
+    b2 = _byteswap_ulong(b2);
+    if (a2 != b2) {
+        return (a2 < b2) ? -1 : 1;
+    }
+    return 0;
+}
+
+bool PopulateCasSha1EntriesSeh(
+    uintptr_t baseBegin,
+    size_t count,
+    CasSha1Pair* out,
+    uint32_t& outMaxCasId) noexcept {
+    outMaxCasId = 0u;
+    __try {
+        uint32_t maxCas = 0u;
+        for (size_t i = 0; i < count; ++i) {
+            const uintptr_t entryAddr = baseBegin + i * 32u;
+            const uint32_t casId = *reinterpret_cast<const uint8_t*>(entryAddr + 0x1Cu);
+            if (casId > maxCas) {
+                maxCas = casId;
+            }
+            out[i].key = entryAddr;
+            out[i].val = entryAddr;
+        }
+        outMaxCasId = maxCas;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void OnCasCatSortMid(SafetyHookContext& ctx) {
+    ScopedLoadingHookCall activeGuard;
+    if (!g_fastLoadingEnabled.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    const auto baseBegin = static_cast<uintptr_t>(ctx.r12);
+    const auto baseEnd   = static_cast<uintptr_t>(ctx.rax);
+    const auto sortedVec = static_cast<uintptr_t>(ctx.r14);
+    if (!ru::seh::IsPlausibleUserPtr(baseBegin) ||
+        !ru::seh::IsPlausibleUserPtr(baseEnd) ||
+        !ru::seh::IsPlausibleUserPtr(sortedVec) ||
+        baseEnd <= baseBegin ||
+        ((baseEnd - baseBegin) & 0x1FULL) != 0ULL) {
+        return;
+    }
+
+    const size_t count = static_cast<size_t>((baseEnd - baseBegin) >> 5);
+    if (count == 0u || count > (1u << 24)) {
+        return;
+    }
+
+    uintptr_t vecBegin = 0;
+    uintptr_t vecEnd   = 0;
+    uintptr_t vecCap   = 0;
+    if (!ru::seh::SafeReadPtr(sortedVec + 0x00ULL, vecBegin) ||
+        !ru::seh::SafeReadPtr(sortedVec + 0x08ULL, vecEnd) ||
+        !ru::seh::SafeReadPtr(sortedVec + 0x10ULL, vecCap) ||
+        !ru::seh::IsPlausibleUserPtr(vecBegin) ||
+        vecEnd != vecBegin ||
+        vecCap < vecBegin ||
+        static_cast<size_t>((vecCap - vecBegin) >> 4) < count) {
+        return;
+    }
+
+    EnsureLoadingSyncInitialized();
+    const int64_t freq = g_qpcFrequency.load(std::memory_order_acquire);
+    LARGE_INTEGER t0{};
+    LARGE_INTEGER t1{};
+    (void)QueryPerformanceCounter(&t0);
+
+    auto* out = reinterpret_cast<CasSha1Pair*>(vecBegin);
+    uint32_t maxCasId = 0u;
+    if (!PopulateCasSha1EntriesSeh(baseBegin, count, out, maxCasId)) {
+        return;
+    }
+
+    std::sort(out, out + count, [](const CasSha1Pair& lhs, const CasSha1Pair& rhs) noexcept {
+        const int cmp = CompareCasSha1(lhs.key, rhs.key);
+        if (cmp != 0) {
+            return cmp < 0;
+        }
+        return lhs.key < rhs.key;
+    });
+
+    size_t uniqueCount = 1u;
+    for (size_t i = 1u; i < count; ++i) {
+        if (CompareCasSha1(out[i].key, out[uniqueCount - 1u].key) != 0) {
+            out[uniqueCount++] = out[i];
+        }
+    }
+
+    if (!ru::seh::WriteFieldSafeNoProtect<uintptr_t>(
+            sortedVec + 0x08ULL, vecBegin + uniqueCount * sizeof(CasSha1Pair))) {
+        return;
+    }
+
+    (void)QueryPerformanceCounter(&t1);
+    const double ms = (freq > 0)
+                          ? (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                             static_cast<double>(freq))
+                          : 0.0;
+
+    ctx.r13 = maxCasId;
+    ctx.rip = kAddrCasCatSortResume;
+    log::Info("LoadingFix: sorted cas.cat (%zu entries, %zu unique, maxCas=%u) in %.2f ms.",
+              count,
+              uniqueCount,
+              maxCasId,
+              ms);
+}
+
 bool __fastcall Hooked_UiLoadingShow(void* self, bool immediate) {
     ScopedLoadingHookCall activeGuard;
     if (g_fastLoadingEnabled.load(std::memory_order_acquire)) {
@@ -2519,6 +2834,7 @@ bool __fastcall Hooked_UiLoadingShow(void* self, bool immediate) {
 bool __fastcall Hooked_UiLoadingHide(void* self, bool immediate) {
     ScopedLoadingHookCall activeGuard;
     if (g_fastLoadingEnabled.load(std::memory_order_acquire)) {
+        ru::state::SetOpaqueLoadingOverlayActive(false);
         // Force HideImmediate ([self + 0xC8] = 0.0f): removes the 300 ms post-load State 6 hold
         // after StreamingGateMgr has already finished and prevents %s_UiLoadingSp from unmounting
         // synchronously 300 ms into live gameplay.
@@ -2531,12 +2847,6 @@ bool __fastcall Hooked_UiLoadingHide(void* self, bool immediate) {
 
 void InstallLoadingFix(bool fastLoading) {
     g_fastLoadingEnabled.store(fastLoading, std::memory_order_release);
-    {
-        LARGE_INTEGER freq{};
-        if (QueryPerformanceFrequency(&freq) && freq.QuadPart > 0) {
-            g_casQpcFreq.store(freq.QuadPart, std::memory_order_release);
-        }
-    }
 
     if (!fastLoading) {
         ru::state::SetLoadingBurstWindowActive(false);
@@ -2955,17 +3265,17 @@ void InstallLoadingFix(bool fastLoading) {
     }
 
     // ------------------------------------------------------------------------
-    // Group B: Synchronous bundle-load Thread::sleep(5/10) OS quantum unstall
+    // Group B: Synchronous bundle-load Thread::sleep OS quantum unstall
     // ------------------------------------------------------------------------
-    uint8_t validPollMask  = 0;
-    size_t  validPollCount = 0;
-    for (size_t i = 0; i < 8; ++i) {
+    uint16_t validPollMask  = 0;
+    size_t   validPollCount = 0;
+    for (size_t i = 0; i < std::size(kSyncPollSites); ++i) {
         if (mem::IsMemoryReadable(kSyncPollSites[i].movInsnAddr, sizeof(kSyncPollSites[i].expectedBytes)) &&
             std::memcmp(
                 reinterpret_cast<const void*>(kSyncPollSites[i].movInsnAddr),
                 kSyncPollSites[i].expectedBytes,
                 sizeof(kSyncPollSites[i].expectedBytes)) == 0) {
-            validPollMask = static_cast<uint8_t>(validPollMask | static_cast<uint8_t>(1U << i));
+            validPollMask = static_cast<uint16_t>(validPollMask | static_cast<uint16_t>(1U << i));
             ++validPollCount;
         }
     }
@@ -2989,8 +3299,79 @@ void InstallLoadingFix(bool fastLoading) {
                       static_cast<unsigned long long>(kAddrThreadSleep));
         }
     } else {
-        log::Warn("LoadingFix: Thread::sleep or sync-poll signature mismatch (sites=%zu/8); skipping poll speedup.",
-                  validPollCount);
+        log::Warn("LoadingFix: Thread::sleep or sync-poll signature mismatch (sites=%zu/%zu); skipping poll speedup.",
+                  validPollCount,
+                  std::size(kSyncPollSites));
+    }
+
+    // ------------------------------------------------------------------------
+    // Group B2: Decoupled Mode 0 loading (uncapped ticks, 60 FPS Present cap)
+    // ------------------------------------------------------------------------
+    bool mode0FastInstalled = false;
+    if (ru::hooks::VerifyFunctionPdata(kAddrGameTimeTick, kAddrGameTimeTickEnd, "LoadingFix(GameTime::tick)", true) &&
+        ru::hooks::VerifyFunctionPdata(kAddrGameRendererRender, kAddrGameRendererRenderEnd, "LoadingFix(GameRenderer::render)", true) &&
+        ru::hooks::VerifyFunctionPdata(kAddrDx11PresentScreens, kAddrDx11PresentScreensEnd, "LoadingFix(Dx11RenderDevice::presentScreens)", true)) {
+        ru::hooks::HookTransaction txM0;
+        txM0.SetDrainCounter(&g_activeHookCalls, 200);
+        if (txM0.AddMidVerified(
+                g_gameTimeMode0WaitHook,
+                kAddrGameTimeMode0Wait,
+                kSigGameTimeMode0Wait,
+                sizeof(kSigGameTimeMode0Wait),
+                &OnGameTimeMode0WaitMid,
+                "LoadingFix(GameTime::tick Mode 0 uncap)") &&
+            txM0.AddMidVerified(
+                g_gameRendererDrawGateHook,
+                kAddrGameRendererDrawGateMid,
+                kSigGameRendererDrawGate,
+                sizeof(kSigGameRendererDrawGate),
+                &OnGameRendererDrawGateMid,
+                "LoadingFix(GameRenderer::render Mode 0 draw gate)") &&
+            txM0.AddMidVerified(
+                g_presentScreensCheckHook,
+                kAddrPresentScreensCheck,
+                kSigPresentScreensCheck,
+                sizeof(kSigPresentScreensCheck),
+                &OnPresentScreensCheckMid,
+                "LoadingFix(Dx11RenderDevice::presentScreens Mode 0 60 FPS cap)")) {
+            txM0.Commit();
+            g_mode0DrawGateInstalled.store(true, std::memory_order_release);
+            mode0FastInstalled = true;
+            ++installedGroupCount;
+            log::Info("LoadingFix: Decoupled Mode 0 loading armed (uncapped ticks, 60 FPS draw+Present cap).");
+        } else {
+            txM0.Rollback();
+            log::Warn("LoadingFix: Mode 0 decoupled loading hook verification failed; rolled back.");
+        }
+    } else {
+        log::Warn("LoadingFix: Mode 0 .pdata mismatch; skipping decoupled loading speedup.");
+    }
+
+    // ------------------------------------------------------------------------
+    // Group B3: FileSuperBundleManager::updateConfig O(N log N) cas.cat sort
+    // ------------------------------------------------------------------------
+    bool casCatSortInstalled = false;
+    if (ru::hooks::VerifyFunctionPdata(kAddrUpdateConfig, kAddrUpdateConfigEnd, "LoadingFix(FileSuperBundleManager::updateConfig)", true)) {
+        ru::hooks::HookTransaction txCat;
+        txCat.SetDrainCounter(&g_activeHookCalls, 200);
+        if (txCat.AddMidVerified(
+                g_casCatSortHook,
+                kAddrCasCatSortMid,
+                kSigCasCatSortMid,
+                sizeof(kSigCasCatSortMid),
+                &OnCasCatSortMid,
+                "LoadingFix(cas.cat O(N log N) sort)")) {
+            txCat.Commit();
+            casCatSortInstalled = true;
+            ++installedGroupCount;
+            log::Info("LoadingFix: O(N log N) cas.cat SHA-1 index sort armed at 0x%llX.",
+                      static_cast<unsigned long long>(kAddrCasCatSortMid));
+        } else {
+            txCat.Rollback();
+            log::Warn("LoadingFix: cas.cat sort hook verification failed; rolled back.");
+        }
+    } else {
+        log::Warn("LoadingFix: updateConfig .pdata mismatch; skipping cas.cat sort speedup.");
     }
 
     // ------------------------------------------------------------------------
@@ -3095,7 +3476,7 @@ void InstallLoadingFix(bool fastLoading) {
     }
 
     log::Info(
-        "LoadingFix: Installed %d/9 fast-loading hook groups (CasAsync=%d, LocalSync=%d, HandshakePump=%d, AsyncIo=%d, SubLevelPipe=%d, ServerSync=%d, SyncSleep=0x%llX [%zu/8 sites], UiHold=0x%llX/0x%llX, HostCache=%d).",
+        "LoadingFix: Installed %d/11 fast-loading hook groups (CasAsync=%d, LocalSync=%d, HandshakePump=%d, AsyncIo=%d, SubLevelPipe=%d, ServerSync=%d, Mode0Fast=%d, CasCatSort=%d, SyncSleep=0x%llX [%zu/%zu sites], UiHold=0x%llX/0x%llX, HostCache=%d).",
         installedGroupCount,
         g_casAsyncHelpersVerified.load(std::memory_order_acquire) ? 1 : 0,
         localSyncInstalled ? 1 : 0,
@@ -3103,8 +3484,11 @@ void InstallLoadingFix(bool fastLoading) {
         asyncIoInstalled ? 1 : 0,
         subLevelPipelineInstalled ? 1 : 0,
         serverSyncFastInstalled ? 1 : 0,
+        mode0FastInstalled ? 1 : 0,
+        casCatSortInstalled ? 1 : 0,
         static_cast<unsigned long long>(kAddrThreadSleep),
         validPollCount,
+        std::size(kSyncPollSites),
         static_cast<unsigned long long>(kAddrUiLoadingShow),
         static_cast<unsigned long long>(kAddrUiLoadingHide),
         hostCacheInstalled ? 1 : 0);
