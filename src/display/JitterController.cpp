@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "display/JitterController.h"
 
+#include "core/Callbacks.h"
 #include "core/Config.h"
 #include "core/HookTransaction.h"
 #include "core/Logger.h"
@@ -336,6 +337,14 @@ void InstallJitterController() {
         return;
     }
     tx.Commit();
+
+    ru::events::RegisterOnWorldRenderSettingsSync([](const ru::events::WorldRenderSyncEvent& evt) {
+        if (evt.jitterRatioChanged) {
+            SetUpscaleRatioForJitter(
+                evt.jitterRatio,
+                evt.fidelityFxMipBias ? MipBiasMode::FidelityFx : MipBiasMode::NonTemporal);
+        }
+    });
 
     log::Info(
         "JitterController: armed setupViews jitter mid-hook @ 0x%llX.",

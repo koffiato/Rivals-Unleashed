@@ -2,6 +2,7 @@
 #include "display/ResampleFix.h"
 #include "display/D3d11Helpers.h"
 #include "display/JitterController.h"
+#include "display/RenderPipeline.h"
 #include "display/TemporalAa.h"
 #include "display/Upscaler.h"
 
@@ -774,7 +775,7 @@ void __fastcall Hooked_DrawRenderScaleResampleLanczos(
         uint32_t srcW = 0u, srcH = 0u, dstW = 0u, dstH = 0u;
         if (ExtractLanczosInputsSeh(ppDrawCtx, srcTex, inputs) &&
             ValidateResampleTargets(inputs, srcW, srcH, dstW, dstH)) {
-            ID3D11ShaderResourceView* postAaSrv = ConsumePostAaResampleSrcSrv(srcW, srcH);
+            ID3D11ShaderResourceView* postAaSrv = ConsumeDeferredPostAaResampleSrv(srcW, srcH);
             if (postAaSrv != nullptr) {
                 inputs.srcSrv = postAaSrv;
             }
@@ -904,7 +905,7 @@ void OnStage28_5PrePhotoMode(SafetyHookContext& ctx) noexcept {
             const bool allowHandoff =
                 g_lanczosResampleObserved.load(std::memory_order_acquire) &&
                 !ru::state::IsPhotoModeCaptureBusy();
-            ExecuteDeferredPostAaOnLdr(s.d3dCtx, s.ldrD3dTex, s.ldrSrv, nullptr, allowHandoff);
+            ExecuteDeferredPostAa(s.d3dCtx, s.ldrD3dTex, s.ldrSrv, nullptr, allowHandoff);
         }
     } else if (s.outputRtv != nullptr) {
         ID3D11Resource* outRes = nullptr;
@@ -915,7 +916,7 @@ void OnStage28_5PrePhotoMode(SafetyHookContext& ctx) noexcept {
             outRes->Release();
         }
         if (outTex != nullptr) {
-            ExecuteDeferredPostAaOnLdr(s.d3dCtx, outTex, nullptr, s.outputRtv);
+            ExecuteDeferredPostAa(s.d3dCtx, outTex, nullptr, s.outputRtv);
             outTex->Release();
         }
     }

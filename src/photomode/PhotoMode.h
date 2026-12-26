@@ -25,8 +25,6 @@ struct UiInputSnapshot {
 // keyboard/mouse routing callbacks, and camera override callback.
 void InstallPhotoMode() noexcept;
 
-// Cleanly exits Photo Mode if active, restores all hooks/IAT slots, and drains active hook calls.
-
 // Fast lock-free state query.
 bool IsPhotoModeActive() noexcept;
 

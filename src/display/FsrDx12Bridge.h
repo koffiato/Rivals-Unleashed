@@ -2,7 +2,7 @@
 #pragma once
 
 #include "core/Config.h"
-#include "display/TemporalAa.h"
+#include "display/UpscalerTypes.h"
 
 #include <cstdint>
 

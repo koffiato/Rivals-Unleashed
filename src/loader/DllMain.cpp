@@ -14,7 +14,6 @@
 #include "audio/GinsuAudioFix.h"
 #include "audio/HeadphoneBinauralFix.h"
 #include "display/AntiLag2.h"
-#include "display/NvidiaReflex.h"
 #include "display/ArOverlayFix.h"
 #include "display/AutoExposureFix.h"
 #include "display/D3d11Helpers.h"
@@ -28,6 +27,7 @@
 #include "display/MotionVectors.h"
 #include "display/OcclusionScaleFix.h"
 #include "display/PlanarReflectionOpt.h"
+#include "display/RenderPipeline.h"
 #include "display/ResampleFix.h"
 #include "display/SamplerBiasFix.h"
 #include "display/ShadowCascadeCache.h"
@@ -110,81 +110,111 @@ const char* GetBuildTargetName() {
     return "RivalsUnleashed.asi";
 }
 
+enum class InitPhase : uint8_t {
+    Diagnostics = 0,
+    Engine,
+    GameplayAndAudio,
+    Interpolation,
+    RenderPipeline,
+    WindowAndLatency,
+    OverlaysAndUi,
+    BackgroundWorkers,
+};
+
 struct SubsystemDesc {
+    InitPhase phase;
     const char* name;
     void (*init)(const Config&);
 };
 
 constexpr SubsystemDesc kSubsystems[] = {
-    { "HangDebugger",              [](const Config&) { diag::InstallHangDebugger(); } },
-    { "JobSystemOpt",              [](const Config&) { frostbite::InstallJobSystemOpt(); } },
-    { "PathfindingFix",            [](const Config&) { frostbite::InstallPathfindingFix(); } },
-    { "EngineSettings",            [](const Config&) { frostbite::InstallEngineSettings(); } },
-    { "EnginePatches",             [](const Config&) { frostbite::InstallEnginePatches(); } },
-    { "TerrainVtFix",              [](const Config&) { frostbite::InstallTerrainVtFix(); } },
-    { "VegetationFix",             [](const Config&) { frostbite::InstallVegetationFix(); } },
-    { "EnlightenFix",              [](const Config&) { frostbite::InstallEnlightenFix(); } },
-    { "CasBundleCacheFix",         [](const Config&) { frostbite::InstallCasBundleCacheFix(); } },
-    { "Lz4FastDecoder",            [](const Config&) { frostbite::InstallLz4FastDecoder(); } },
-    { "ShaderSystemFix",           [](const Config&) { frostbite::InstallShaderSystemFix(); } },
-    { "StreamingPoolFix",          [](const Config&) { frostbite::InstallStreamingPoolFix(); } },
-    { "RendererParticleFix",       [](const Config&) { frostbite::InstallRendererParticleFix(); } },
-    { "HavokPhysicsFix",           [](const Config&) { frostbite::InstallHavokPhysicsFix(); } },
-    { "EaAudioCoreFix",            [](const Config&) { audio::InstallEaAudioCoreFix(); } },
-    { "HeadphoneBinauralFix",      [](const Config&) { audio::InstallHeadphoneBinauralFix(); } },
-    { "ScaleformFix",              [](const Config&) { ui::InstallScaleformFix(); } },
-    { "EmpTargetingFix",           [](const Config&) { gameplay::InstallEmpTargetingFix(); } },
-    { "EventSpawnerFix",           [](const Config&) { gameplay::InstallEventSpawnerFix(); } },
-    { "BlueprintPatcher",          [](const Config&) { frostbite::InstallBlueprintPatcher(); } },
-    { "SettingsMenuMod",           [](const Config&) { ui::InstallSettingsMenuMod(); } },
-    { "IntroSkipFix",              [](const Config& cfg) { gameplay::InstallIntroSkipFix(cfg.skipIntro, true); } },
-    { "VideoSlotFix",              [](const Config&) { gameplay::InstallVideoSlotFix(); } },
-    { "OnlineNetworkFix",          [](const Config&) { gameplay::InstallOnlineNetworkFix(); } },
-    { "SinglePlayerPauseFix",      [](const Config&) { gameplay::InstallSinglePlayerPauseFix(); } },
-    { "LoadingFix",                [](const Config&) { gameplay::InstallLoadingFix(true); } },
-    { "SaveIntegrityFix",          [](const Config&) { gameplay::InstallSaveIntegrityFix(); } },
-    { "VehicleInterpolation",      [](const Config&) { interp::InstallVehicleInterpolation(); } },
-    { "WheelAndFxInterpolation",   [](const Config&) { interp::InstallWheelAndFxInterpolation(); } },
-    { "CameraInterpolation",       [](const Config&) { interp::InstallCameraInterpolation(); } },
-    { "DriverAndAeroInterpolation",[](const Config&) { interp::InstallDriverAndAeroInterpolation(); } },
-    { "HelicopterInterpolation",   [](const Config&) { interp::InstallHelicopterInterpolation(); } },
-    { "UiAndWorldInterpolation",   [](const Config&) { interp::InstallUiAndWorldInterpolation(); } },
-    { "WeaponInterpolation",       [](const Config&) { interp::InstallWeaponInterpolation(); } },
-    { "GinsuAudioFix",             [](const Config&) { audio::InstallGinsuAudioFix(); } },
-    { "Dx11RhiOpt",                [](const Config&) { display::InstallDx11RhiOpt(); } },
-    { "ArOverlayFix",              [](const Config&) { display::InstallArOverlayFix(); } },
-    { "JitterController",          [](const Config&) { display::InstallJitterController(); } },
-    { "MotionVectors",             [](const Config&) { display::InstallMotionVectors(); } },
-    { "MotionBlur",                [](const Config&) { display::InstallMotionBlur(); } },
-    { "SmaaT2xFix",                [](const Config&) { display::InstallSmaaT2xFix(); } },
-    { "TemporalAa",                [](const Config&) { display::InitTemporalAa(); } },
-    { "Upscaler",                  [](const Config&) { display::InitUpscaler(); } },
-    { "TiledLightsFix",            [](const Config&) { display::InstallTiledLightsFix(); } },
-    { "PlanarReflectionOpt",       [](const Config&) { display::InstallPlanarReflectionOpt(); } },
-    { "ResampleFix",               [](const Config&) { display::InstallResampleFix(); } },
-    { "OcclusionScaleFix",         [](const Config&) { display::InstallOcclusionScaleFix(); } },
-    { "SamplerBiasFix",            [](const Config&) { display::InstallSamplerBiasFix(); } },
-    { "DiaphragmDof",              [](const Config&) { display::InstallDiaphragmDof(); } },
-    { "AutoExposureFix",           [](const Config&) { display::InstallAutoExposureFix(); } },
-    { "Tonemapper",                [](const Config&) { display::InstallTonemapper(); } },
-    { "UnleashedShadows",          [](const Config&) { display::InstallUnleashedShadows(); } },
-    { "ShadowCascadeCache",        [](const Config&) { display::InstallShadowCascadeCache(); } },
-    { "DynamicEnvmapOpt",          [](const Config&) { display::InstallDynamicEnvmapOpt(); } },
-    { "Vbao",                      [](const Config&) { display::InstallVbao(); } },
-    { "DisplayHub",                [](const Config&) { display::InstallDisplayHub(); } },
-    { "RawInputFix",               [](const Config&) { input::InstallRawInputFix(); } },
-    { "HudScalingFix",             [](const Config&) { display::InstallHudScalingFix(); } },
-    { "AntiLag2",                  [](const Config&) { display::InstallAntiLag2(); } },
-    { "PhotoModeEffects",          [](const Config&) { photomode::InstallPhotoModeEffects(); } },
-    { "PhotoModeWorld",            [](const Config&) { photomode::InstallPhotoModeWorld(); } },
-    { "PhotoModeUi",               [](const Config&) { photomode::InstallPhotoModeUi(); } },
-    { "PhotoMode",                 [](const Config&) { photomode::InstallPhotoMode(); } },
-    { "PhotoModeCapture",          [](const Config&) { photomode::InstallPhotoModeCapture(); } },
-    // Initialize thread-spawning subsystems (Discord IPC worker and WinRT/WGI MTA threads) last
+    // Phase 0: Diagnostics
+    { InitPhase::Diagnostics,       "HangDebugger",               [](const Config&) { diag::InstallHangDebugger(); } },
+    // Phase 1: Engine core and Frostbite systems
+    { InitPhase::Engine,            "JobSystemOpt",               [](const Config&) { frostbite::InstallJobSystemOpt(); } },
+    { InitPhase::Engine,            "PathfindingFix",             [](const Config&) { frostbite::InstallPathfindingFix(); } },
+    { InitPhase::Engine,            "EngineSettings",             [](const Config&) { frostbite::InstallEngineSettings(); } },
+    { InitPhase::Engine,            "EnginePatches",              [](const Config&) { frostbite::InstallEnginePatches(); } },
+    { InitPhase::Engine,            "TerrainVtFix",               [](const Config&) { frostbite::InstallTerrainVtFix(); } },
+    { InitPhase::Engine,            "VegetationFix",              [](const Config&) { frostbite::InstallVegetationFix(); } },
+    { InitPhase::Engine,            "EnlightenFix",               [](const Config&) { frostbite::InstallEnlightenFix(); } },
+    { InitPhase::Engine,            "CasBundleCacheFix",          [](const Config&) { frostbite::InstallCasBundleCacheFix(); } },
+    { InitPhase::Engine,            "Lz4FastDecoder",             [](const Config&) { frostbite::InstallLz4FastDecoder(); } },
+    { InitPhase::Engine,            "ShaderSystemFix",            [](const Config&) { frostbite::InstallShaderSystemFix(); } },
+    { InitPhase::Engine,            "StreamingPoolFix",           [](const Config&) { frostbite::InstallStreamingPoolFix(); } },
+    { InitPhase::Engine,            "RendererParticleFix",        [](const Config&) { frostbite::InstallRendererParticleFix(); } },
+    { InitPhase::Engine,            "HavokPhysicsFix",            [](const Config&) { frostbite::InstallHavokPhysicsFix(); } },
+    // Phase 2: Audio, UI blueprint hooks, and gameplay systems (BlueprintPatcher precedes its consumers)
+    { InitPhase::GameplayAndAudio,  "EaAudioCoreFix",             [](const Config&) { audio::InstallEaAudioCoreFix(); } },
+    { InitPhase::GameplayAndAudio,  "HeadphoneBinauralFix",       [](const Config&) { audio::InstallHeadphoneBinauralFix(); } },
+    { InitPhase::GameplayAndAudio,  "ScaleformFix",               [](const Config&) { ui::InstallScaleformFix(); } },
+    { InitPhase::GameplayAndAudio,  "EmpTargetingFix",            [](const Config&) { gameplay::InstallEmpTargetingFix(); } },
+    { InitPhase::GameplayAndAudio,  "EventSpawnerFix",            [](const Config&) { gameplay::InstallEventSpawnerFix(); } },
+    { InitPhase::GameplayAndAudio,  "BlueprintPatcher",           [](const Config&) { frostbite::InstallBlueprintPatcher(); } },
+    { InitPhase::GameplayAndAudio,  "SettingsMenuMod",            [](const Config&) { ui::InstallSettingsMenuMod(); } },
+    { InitPhase::GameplayAndAudio,  "IntroSkipFix",               [](const Config& cfg) { gameplay::InstallIntroSkipFix(cfg.skipIntro, true); } },
+    { InitPhase::GameplayAndAudio,  "VideoSlotFix",               [](const Config&) { gameplay::InstallVideoSlotFix(); } },
+    { InitPhase::GameplayAndAudio,  "OnlineNetworkFix",           [](const Config&) { gameplay::InstallOnlineNetworkFix(); } },
+    { InitPhase::GameplayAndAudio,  "SinglePlayerPauseFix",       [](const Config&) { gameplay::InstallSinglePlayerPauseFix(); } },
+    { InitPhase::GameplayAndAudio,  "LoadingFix",                 [](const Config&) { gameplay::InstallLoadingFix(true); } },
+    { InitPhase::GameplayAndAudio,  "SaveIntegrityFix",           [](const Config&) { gameplay::InstallSaveIntegrityFix(); } },
+    // Phase 3: Frame interpolation and dependent engine-audio timing
+    { InitPhase::Interpolation,     "VehicleInterpolation",       [](const Config&) { interp::InstallVehicleInterpolation(); } },
+    { InitPhase::Interpolation,     "WheelAndFxInterpolation",    [](const Config&) { interp::InstallWheelAndFxInterpolation(); } },
+    { InitPhase::Interpolation,     "CameraInterpolation",        [](const Config&) { interp::InstallCameraInterpolation(); } },
+    { InitPhase::Interpolation,     "DriverAndAeroInterpolation", [](const Config&) { interp::InstallDriverAndAeroInterpolation(); } },
+    { InitPhase::Interpolation,     "HelicopterInterpolation",    [](const Config&) { interp::InstallHelicopterInterpolation(); } },
+    { InitPhase::Interpolation,     "UiAndWorldInterpolation",    [](const Config&) { interp::InstallUiAndWorldInterpolation(); } },
+    { InitPhase::Interpolation,     "WeaponInterpolation",        [](const Config&) { interp::InstallWeaponInterpolation(); } },
+    { InitPhase::Interpolation,     "GinsuAudioFix",              [](const Config&) { audio::InstallGinsuAudioFix(); } },
+    // Phase 4: RHI and WorldRenderer pass pipeline (TemporalAa precedes Upscaler)
+    { InitPhase::RenderPipeline,    "Dx11RhiOpt",                 [](const Config&) { display::InstallDx11RhiOpt(); } },
+    { InitPhase::RenderPipeline,    "ArOverlayFix",               [](const Config&) { display::InstallArOverlayFix(); } },
+    { InitPhase::RenderPipeline,    "JitterController",           [](const Config&) { display::InstallJitterController(); } },
+    { InitPhase::RenderPipeline,    "MotionVectors",              [](const Config&) { display::InstallMotionVectors(); } },
+    { InitPhase::RenderPipeline,    "MotionBlur",                 [](const Config&) { display::InstallMotionBlur(); } },
+    { InitPhase::RenderPipeline,    "RenderPipeline",             [](const Config&) { display::InstallRenderPipeline(); } },
+    { InitPhase::RenderPipeline,    "SmaaT2xFix",                 [](const Config&) { display::InstallSmaaT2xFix(); } },
+    { InitPhase::RenderPipeline,    "TemporalAa",                 [](const Config&) { display::InitTemporalAa(); } },
+    { InitPhase::RenderPipeline,    "Upscaler",                   [](const Config&) { display::InitUpscaler(); } },
+    { InitPhase::RenderPipeline,    "TiledLightsFix",             [](const Config&) { display::InstallTiledLightsFix(); } },
+    { InitPhase::RenderPipeline,    "PlanarReflectionOpt",        [](const Config&) { display::InstallPlanarReflectionOpt(); } },
+    { InitPhase::RenderPipeline,    "ResampleFix",                [](const Config&) { display::InstallResampleFix(); } },
+    { InitPhase::RenderPipeline,    "OcclusionScaleFix",          [](const Config&) { display::InstallOcclusionScaleFix(); } },
+    { InitPhase::RenderPipeline,    "SamplerBiasFix",             [](const Config&) { display::InstallSamplerBiasFix(); } },
+    { InitPhase::RenderPipeline,    "DiaphragmDof",               [](const Config&) { display::InstallDiaphragmDof(); } },
+    { InitPhase::RenderPipeline,    "AutoExposureFix",            [](const Config&) { display::InstallAutoExposureFix(); } },
+    { InitPhase::RenderPipeline,    "Tonemapper",                 [](const Config&) { display::InstallTonemapper(); } },
+    { InitPhase::RenderPipeline,    "UnleashedShadows",           [](const Config&) { display::InstallUnleashedShadows(); } },
+    { InitPhase::RenderPipeline,    "ShadowCascadeCache",         [](const Config&) { display::InstallShadowCascadeCache(); } },
+    { InitPhase::RenderPipeline,    "DynamicEnvmapOpt",           [](const Config&) { display::InstallDynamicEnvmapOpt(); } },
+    { InitPhase::RenderPipeline,    "Vbao",                       [](const Config&) { display::InstallVbao(); } },
+    // Phase 5: Windowing, swapchain hub (also initializes Reflex/Anti-Lag 2 on device creation), input, HUD
+    { InitPhase::WindowAndLatency,  "DisplayHub",                 [](const Config&) { display::InstallDisplayHub(); } },
+    { InitPhase::WindowAndLatency,  "RawInputFix",                [](const Config&) { input::InstallRawInputFix(); } },
+    { InitPhase::WindowAndLatency,  "HudScalingFix",              [](const Config&) { display::InstallHudScalingFix(); } },
+    { InitPhase::WindowAndLatency,  "AntiLag2",                   [](const Config&) { display::InstallAntiLag2(); } },
+    // Phase 6: Photo Mode composition layers
+    { InitPhase::OverlaysAndUi,     "PhotoModeEffects",           [](const Config&) { photomode::InstallPhotoModeEffects(); } },
+    { InitPhase::OverlaysAndUi,     "PhotoModeWorld",             [](const Config&) { photomode::InstallPhotoModeWorld(); } },
+    { InitPhase::OverlaysAndUi,     "PhotoModeUi",                [](const Config&) { photomode::InstallPhotoModeUi(); } },
+    { InitPhase::OverlaysAndUi,     "PhotoMode",                  [](const Config&) { photomode::InstallPhotoMode(); } },
+    { InitPhase::OverlaysAndUi,     "PhotoModeCapture",           [](const Config&) { photomode::InstallPhotoModeCapture(); } },
+    // Phase 7: Thread-spawning subsystems (Discord IPC worker and WinRT/WGI MTA threads) run last
     // so hook installation completes before extra background threads start.
-    { "DiscordRichPresence",       [](const Config& cfg) { gameplay::InstallDiscordRichPresence(cfg.enableDiscordRichPresence, nullptr); } },
-    { "ImpulseTriggerFix",         [](const Config& cfg) { input::InstallImpulseTriggerFix(cfg.enableImpulseTriggers); } },
+    { InitPhase::BackgroundWorkers, "DiscordRichPresence",        [](const Config& cfg) { gameplay::InstallDiscordRichPresence(cfg.enableDiscordRichPresence, nullptr); } },
+    { InitPhase::BackgroundWorkers, "ImpulseTriggerFix",          [](const Config& cfg) { input::InstallImpulseTriggerFix(cfg.enableImpulseTriggers); } },
 };
+
+constexpr bool AreSubsystemsOrderedByPhase() noexcept {
+    for (size_t i = 1; i < std::size(kSubsystems); ++i) {
+        if (static_cast<uint8_t>(kSubsystems[i].phase) < static_cast<uint8_t>(kSubsystems[i - 1].phase)) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(AreSubsystemsOrderedByPhase(), "kSubsystems entries must be ordered by InitPhase.");
 
 void InitializeAllSubsystems() {
     // Pre-warm SafetyHook's global allocator on this single bootstrap thread before

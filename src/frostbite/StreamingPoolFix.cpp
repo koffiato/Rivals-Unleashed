@@ -7,7 +7,6 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
-#include "display/Dx11RhiOpt.h"
 
 #include <windows.h>
 #include <dxgi.h>
@@ -662,7 +661,7 @@ void OnTsmUploadsBudgetMid(SafetyHookContext& ctx) noexcept {
         g_dmaTokenBytes.store(tokens, std::memory_order_relaxed);
     }
 
-    const uint32_t inFlight = ru::display::GetDxAsyncInFlightCount();
+    const uint32_t inFlight = ru::state::GetDxAsyncInFlightCount();
     if (inFlight >= kDrivingMaxAsyncInFlight || tokens <= 0) {
         // Clearing r14b re-queues all pending requests for next frame without dropping any textures.
         ctx.r14 &= ~0xFFULL;
@@ -732,7 +731,7 @@ void CheckTsmUploadsTimeBudget(SafetyHookContext& ctx, bool debitTokens) noexcep
     if ((ctx.r14 & 0xFFULL) == 0ULL) {
         return;
     }
-    const uint32_t inFlight = ru::display::GetDxAsyncInFlightCount();
+    const uint32_t inFlight = ru::state::GetDxAsyncInFlightCount();
     const int64_t deadline  = g_uploadDeadlineQpc.load(std::memory_order_relaxed);
     if (inFlight >= kDrivingMaxAsyncInFlight ||
         newTokens <= 0 ||

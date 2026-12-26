@@ -9,7 +9,6 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
-#include "display/JitterController.h"
 #include "frostbite/Types.h"
 
 #include <windows.h>
@@ -330,9 +329,9 @@ int     g_lastLoggedShadowMode      = -1; // -1=none, 0=stock, 1=unleashed
 int     g_lastLoggedReflectionMode  = -1; // -1=none, 0=stock, 1=unleashed
 bool    g_loggedEnvmapShadowResFix  = false;
 int     g_lastLoggedAoMode          = -1; // -1=none, 0=stock, 1=hbaofull, 2=vbao
-float                  g_lastPushedJitterRatio = 1.0f;
-ru::display::MipBiasMode g_lastPushedBiasMode  = ru::display::MipBiasMode::NonTemporal;
-bool                   g_hasPushedBiasMode     = false;
+float g_lastPushedJitterRatio    = 1.0f;
+bool  g_lastPushedFidelityFxBias = false;
+bool  g_hasPushedBiasMode        = false;
 
 constexpr size_t kCachedContainerSlotCount = 11u;
 std::atomic<uintptr_t> g_cachedSettingsMgr{0};
@@ -1417,11 +1416,8 @@ void ApplySettingsToContainer(
         const bool needResample = std::fabs(desiredScale - 1.0f) > 0.001f;
         const bool photoModeSsaaOverride = isTempOverride && (desiredScale > 1.001f);
         const AntiAliasingMode effectiveAa = ResolveEffectiveAntiAliasingMode(cfg);
-        const ru::display::MipBiasMode biasMode = photoModeSsaaOverride
-            ? ru::display::MipBiasMode::NonTemporal
-            : (IsFidelityFxTemporalUpscaler(effectiveAa)
-                ? ru::display::MipBiasMode::FidelityFx
-                : ru::display::MipBiasMode::NonTemporal);
+        const bool wantFidelityFxBias =
+            !photoModeSsaaOverride && IsFidelityFxTemporalUpscaler(effectiveAa);
         const int32_t desiredAa =
             IsFidelityFxTemporalUpscaler(effectiveAa)
                 ? 0
@@ -1434,10 +1430,10 @@ void ApplySettingsToContainer(
         AcquireSRWLockExclusive(&g_settingsSyncLock);
         if (!g_hasPushedBiasMode ||
             std::fabs(jitterRatio - g_lastPushedJitterRatio) > 0.0005f ||
-            g_lastPushedBiasMode != biasMode) {
-            g_lastPushedJitterRatio = jitterRatio;
-            g_lastPushedBiasMode    = biasMode;
-            g_hasPushedBiasMode     = true;
+            g_lastPushedFidelityFxBias != wantFidelityFxBias) {
+            g_lastPushedJitterRatio    = jitterRatio;
+            g_lastPushedFidelityFxBias = wantFidelityFxBias;
+            g_hasPushedBiasMode        = true;
             pushJitterRatio = true;
         }
         if (g_settingsMeta.offPostProcessAaMode != 0) {
@@ -1756,14 +1752,14 @@ void ApplySettingsToContainer(
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
-        if (pushJitterRatio) {
-            ru::display::SetUpscaleRatioForJitter(jitterRatio, biasMode);
-        }
         ru::events::WorldRenderSyncEvent syncEvt{};
         syncEvt.wantUnleashedShadows = wantUnleashedShadows;
         syncEvt.shadowTargetsChanged = shadowTargetsChanged;
         syncEvt.envmapTargetsChanged = envmapTargetsChanged;
         syncEvt.needResample         = needResample;
+        syncEvt.jitterRatioChanged   = pushJitterRatio;
+        syncEvt.jitterRatio          = jitterRatio;
+        syncEvt.fidelityFxMipBias    = wantFidelityFxBias;
         ru::events::DispatchWorldRenderSettingsSync(syncEvt);
         return;
     }

@@ -256,12 +256,28 @@ uint64_t ComputeD3dCompilerStamp() noexcept {
     return 0ULL;
 }
 
-constexpr const wchar_t* GetDefaultShaderCacheFileName() noexcept {
-#ifdef RU_TARGET_PROFILER
-    return L"RivalsProfiler.shadercache";
-#else
+const wchar_t* GetDefaultShaderCacheFileName() noexcept {
+    HMODULE selfMod = nullptr;
+    if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&GetDefaultShaderCacheFileName),
+            &selfMod) &&
+        selfMod != nullptr) {
+        wchar_t modPath[MAX_PATH * 4]{};
+        const DWORD len = GetModuleFileNameW(selfMod, modPath, static_cast<DWORD>(std::size(modPath)));
+        if (len > 0u && len < std::size(modPath)) {
+            constexpr wchar_t kProfilerSuffix[] = L"RivalsProfiler.asi";
+            constexpr size_t kSuffixLen = (sizeof(kProfilerSuffix) / sizeof(wchar_t)) - 1u;
+            if (len >= kSuffixLen) {
+                const wchar_t* tail = modPath + (len - kSuffixLen);
+                if (_wcsicmp(tail, kProfilerSuffix) == 0 &&
+                    (len == kSuffixLen || tail[-1] == L'\\' || tail[-1] == L'/')) {
+                    return L"RivalsProfiler.shadercache";
+                }
+            }
+        }
+    }
     return L"RivalsUnleashed.shadercache";
-#endif
 }
 
 std::wstring BuildShaderCachePathInModuleDir() {

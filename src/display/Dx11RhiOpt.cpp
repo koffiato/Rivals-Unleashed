@@ -5,6 +5,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/RuntimeState.h"
 #include "core/SehMemory.h"
 
 #include <windows.h>
@@ -186,7 +187,6 @@ ru::NoDestruct<SafetyHookMid>    g_dxAsyncEnqueueHook{};
 
 SRWLOCK               g_dxAsyncDoneLock = SRWLOCK_INIT;
 CONDITION_VARIABLE    g_dxAsyncDoneCv   = CONDITION_VARIABLE_INIT;
-std::atomic<uint32_t> g_dxAsyncInFlightCount{0u};
 std::atomic<bool>     g_dxAsyncWorkerPrioBoosted{false};
 
 // 7. DxAsyncResourceManager wait ordering, sleep-spin, and destructor drain fixes:
@@ -423,13 +423,7 @@ void OnBuildDrawPassesWaitJobsMid(SafetyHookContext& ctx) noexcept {
 }
 
 void DecrementDxAsyncInFlight() noexcept {
-    uint32_t cur = g_dxAsyncInFlightCount.load(std::memory_order_relaxed);
-    while (cur > 0u) {
-        if (g_dxAsyncInFlightCount.compare_exchange_weak(
-                cur, cur - 1u, std::memory_order_relaxed, std::memory_order_relaxed)) {
-            break;
-        }
-    }
+    ru::state::DecrementDxAsyncInFlightCount();
 }
 
 void NotifyDxAsyncWaiters() noexcept {
@@ -449,7 +443,7 @@ void OnDxAsyncCtorPrioMid(SafetyHookContext& ctx) noexcept {
 
 void OnDxAsyncEnqueueMid(SafetyHookContext&) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeRhiOptCalls);
-    g_dxAsyncInFlightCount.fetch_add(1u, std::memory_order_relaxed);
+    ru::state::IncrementDxAsyncInFlightCount();
 }
 
 void OnDxAsyncWorkerCompletedMid(SafetyHookContext&) noexcept {
@@ -825,10 +819,6 @@ void InstallDx11RhiOpt() noexcept {
     if (!anyInstalled) {
         g_installed.store(false, std::memory_order_release);
     }
-}
-
-uint32_t GetDxAsyncInFlightCount() noexcept {
-    return g_dxAsyncInFlightCount.load(std::memory_order_relaxed);
 }
 
 } // namespace ru::display

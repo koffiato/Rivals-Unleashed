@@ -2,6 +2,7 @@
 #include "display/DiaphragmDof.h"
 #include "display/D3d11Helpers.h"
 #include "display/MotionVectors.h"
+#include "display/RenderPipeline.h"
 #include "display/TemporalAa.h"
 
 #include "core/Callbacks.h"
@@ -3301,7 +3302,7 @@ void __fastcall Hooked_DrawSpriteDof(void* pps, void* renderCtx, const void* par
                 ReleaseSRWLockExclusive(&g_d3dLock);
 
                 if (copied) {
-                    NotifyDofPassthrough(0u, true);
+                    NotifyPipelineDofPassthrough(0u, true);
                     return;
                 }
             } else {
@@ -3313,7 +3314,7 @@ void __fastcall Hooked_DrawSpriteDof(void* pps, void* renderCtx, const void* par
     // Inform MotionVectors whenever view 0 falls back to stock drawSpriteDof so Stage 22->24
     // never keeps a stale passthrough prediction across ESF/EMP vignette or init fallback frames.
     if (extractedView0) {
-        NotifyDofPassthrough(0u, false);
+        NotifyPipelineDofPassthrough(0u, false);
     }
 
     // Fallback to original Frostbite drawSpriteDof if initialization failed, ESF/EMP active, or shutting down.

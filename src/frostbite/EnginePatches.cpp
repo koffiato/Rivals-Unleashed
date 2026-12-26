@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "frostbite/EnginePatches.h"
 #include "frostbite/EngineSettings.h"
-#include "display/MotionBlur.h"
-#include "display/MotionVectors.h"
 
 #include "core/Callbacks.h"
 #include "core/HookTransaction.h"
@@ -821,10 +819,11 @@ void* PrepareHdr0CopyForRadialBlurSeh(const RadialBlurInvokeParams& p) noexcept 
 
 void OnDrawRootViewPreTransparentMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePatchCalls);
-    ru::display::CaptureMotionBlurForView(
+    ru::events::DispatchPreTransparentBeforeRadial(
         reinterpret_cast<void*>(ctx.r15),
         reinterpret_cast<void*>(ctx.rsi),
-        reinterpret_cast<void*>(ctx.r14));
+        reinterpret_cast<void*>(ctx.r14),
+        reinterpret_cast<void*>(ctx.r12));
 
     RadialBlurInvokeParams params{};
     if (ReadRadialBlurInvokeParamsSeh(
@@ -845,7 +844,7 @@ void OnDrawRootViewPreTransparentMid(SafetyHookContext& ctx) {
         }
     }
 
-    ru::display::OnPreMainTransparent(
+    ru::events::DispatchPreTransparentAfterRadial(
         reinterpret_cast<void*>(ctx.r15),
         reinterpret_cast<void*>(ctx.rsi),
         reinterpret_cast<void*>(ctx.r14),
