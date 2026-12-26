@@ -267,9 +267,6 @@ ru::hooks::StripedCallCounter    g_activeContactCalls{};
 CRITICAL_SECTION                 g_contactListenerCs{};
 std::atomic<bool>                g_contactCsInit{false};
 std::atomic<bool>                g_dynamicModelSweptEnabled{false};
-std::atomic<bool>                g_velZeroApplied[4]{};
-std::atomic<bool>                g_toiSizeApplied{false};
-std::atomic<bool>                g_spinTtasApplied[6]{};
 
 uint32_t ComputeTargetHavokWorkers() noexcept {
     const uint32_t jobWorkers = GetConfiguredJobWorkerCount();
@@ -615,7 +612,6 @@ void InstallHavokPhysicsFix() {
     uint32_t velCount = 0u;
     for (size_t i = 0u; i < 4u; ++i) {
         if (ApplyVerifiedCodePatch(kMotionVelZeroPatches[i])) {
-            g_velZeroApplied[i].store(true, std::memory_order_release);
             ++velCount;
         }
     }
@@ -624,14 +620,12 @@ void InstallHavokPhysicsFix() {
     }
 
     if (ApplyVerifiedCodePatch(kToiQueueSizePatch)) {
-        g_toiSizeApplied.store(true, std::memory_order_release);
         log::Info("HavokPhysicsFix: raised hkpWorldCinfo::m_sizeOfToiEventQueue from 250 to 1024.");
     }
 
     uint32_t ttasCount = 0u;
     for (size_t i = 0u; i < 6u; ++i) {
         if (ApplyVerifiedVarPatch(kHavokSpinTtasPatches[i])) {
-            g_spinTtasApplied[i].store(true, std::memory_order_release);
             ++ttasCount;
         }
     }

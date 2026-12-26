@@ -248,7 +248,6 @@ ru::NoDestruct<SafetyHookMid> g_streamedLogicRefObjCreateHook{};
 ru::NoDestruct<SafetyHookMid> g_streamedWorldPartRefObjCreateHook{};
 std::atomic<bool> g_installed{false};
 std::atomic<bool> g_hooksInstalled{false};
-std::atomic<uint32_t> g_activeBlueprintCalls{0};
 SRWLOCK g_installHooksLock = SRWLOCK_INIT;
 
 constexpr size_t kMaxPreInstantiateCallbacks = 8;
@@ -319,6 +318,25 @@ bool SafeReadEntityBusSlotsSeh(uintptr_t busAddr, uintptr_t (&outSlots)[10]) noe
         }
         return true;
     } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
+        return false;
+    }
+}
+
+bool TryReadAssetNameFirstCharSeh(uintptr_t busAddr, char& outFirst) noexcept {
+    outFirst = '\0';
+    __try {
+        const uintptr_t strPtr = *reinterpret_cast<const uintptr_t*>(busAddr + 0x10);
+        if (!IsPlausibleUserAddr(strPtr)) {
+            return false;
+        }
+        const unsigned char c = static_cast<unsigned char>(*reinterpret_cast<const char*>(strPtr));
+        if (c < 0x20 || c > 0x7E) {
+            return false;
+        }
+        outFirst = static_cast<char>(c);
+        return true;
+    } __except (ru::seh::RecordFaultFilter(g_memFault, GetExceptionCode())) {
+        outFirst = '\0';
         return false;
     }
 }
@@ -849,22 +867,28 @@ struct InFlightBusGuard {
     InFlightBusGuard& operator=(const InFlightBusGuard&) = delete;
 };
 
-void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
-    if (depth > 6 || !IsPlausibleInstanceAddr(busAddr)) {
-        return;
+void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0);
+
+void PatchDataBusIfNeededKnownVft(uintptr_t busAddr, uintptr_t vft, int depth) {
+    // Fast-reject non-target blueprint domains before reading PropertyConnections,
+    // locking g_stateLock, updating visited/in-flight maps, or traversing children.
+    // Child target blueprints are still inspected directly on their own hooks.
+    const bool needRuleCEvictionCheck =
+        (g_interpolatedMultiplierCount.load(std::memory_order_acquire) > 0);
+    if (!needRuleCEvictionCheck) {
+        char firstChar = '\0';
+        if (!TryReadAssetNameFirstCharSeh(busAddr, firstChar)) {
+            return;
+        }
+        if (firstChar >= 'A' && firstChar <= 'Z') {
+            firstChar = static_cast<char>(firstChar - 'A' + 'a');
+        }
+        if (firstChar != 'l' && firstChar != 'u' && firstChar != 'a' &&
+            firstChar != 'g' && firstChar != 'w' && firstChar != 'v') {
+            return;
+        }
     }
 
-    uintptr_t vft = 0;
-    if (!SafeReadPtrSeh(busAddr, vft) ||
-        !mem::IsRangeWithin(vft, sizeof(uintptr_t), kRdataStart, kRdataEnd) ||
-        !g_dataBusVtables->contains(vft)) {
-        return;
-    }
-
-    // Fast-path gameplay level / SubWorldData / WorldPartData buses before reading
-    // PropertyConnections or acquiring g_stateLock / probing g_visitedBuses. All child
-    // ReferenceObjectData blueprints are still inspected directly on their own hooks.
-    // Keep Levels/FrontEnd/* on the full path for bootflow callbacks.
     char rawAssetName[192]{};
     const bool hasName = SafeReadAssetNameSeh(busAddr, rawAssetName);
     const char* assetName = hasName ? rawAssetName : "<unnamed>";
@@ -872,6 +896,17 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
     NormalizeAssetPath(assetName, normPath);
 
     const bool isFrontEndLevel = hasName && StartsWithPrefix(normPath, "levels/frontend/");
+    const bool isUiAsset       = hasName && StartsWithPrefix(normPath, "ui/");
+    const bool isAudioAsset    = hasName && StartsWithPrefix(normPath, "audio/");
+    const bool isCollectible   = hasName && StartsWithPrefix(normPath, "gameplay/collectibles/");
+    const bool isWeaponAsset   = hasName && StartsWithPrefix(normPath, "weapons/");
+    const bool isTrafficLogic  = hasName && (std::strcmp(normPath, "vehicles/traffic/standardtrafficvehiclelogic") == 0);
+    const bool isTargetDomain =
+        isFrontEndLevel || isUiAsset || isAudioAsset || isCollectible || isWeaponAsset || isTrafficLogic;
+    if (!isTargetDomain && !needRuleCEvictionCheck) {
+        return;
+    }
+
     const bool isGameplayLevel =
         (!hasName ||
          (normPath[0] == '\0') ||
@@ -1255,6 +1290,21 @@ void PatchDataBusIfNeeded(uintptr_t busAddr, int depth = 0) {
     }
 }
 
+void PatchDataBusIfNeeded(uintptr_t busAddr, int depth) {
+    if (depth > 6 || !IsPlausibleInstanceAddr(busAddr)) {
+        return;
+    }
+
+    uintptr_t vft = 0;
+    if (!SafeReadPtrSeh(busAddr, vft) ||
+        !mem::IsRangeWithin(vft, sizeof(uintptr_t), kRdataStart, kRdataEnd) ||
+        !g_dataBusVtables->contains(vft)) {
+        return;
+    }
+
+    PatchDataBusIfNeededKnownVft(busAddr, vft, depth);
+}
+
 void InspectCandidatePtr(uintptr_t candidate) {
     if (!IsPlausibleInstanceAddr(candidate)) {
         return;
@@ -1267,7 +1317,7 @@ void InspectCandidatePtr(uintptr_t candidate) {
     }
 
     if (g_dataBusVtables->contains(vft)) {
-        PatchDataBusIfNeeded(candidate, 0);
+        PatchDataBusIfNeededKnownVft(candidate, vft, 0);
         return;
     }
 
@@ -1276,6 +1326,28 @@ void InspectCandidatePtr(uintptr_t candidate) {
         if (SafeReadPtrSeh(candidate + g_refObjBlueprintOffset, childBp)) {
             PatchDataBusIfNeeded(childBp, 0);
         }
+    }
+}
+
+void InspectDataBusAndOptionalRefObj(uintptr_t busCandidate, uintptr_t refObjCandidate) {
+    if (busCandidate != 0) {
+        InspectCandidatePtr(busCandidate);
+    }
+    if (refObjCandidate == 0 || refObjCandidate == busCandidate || !IsPlausibleInstanceAddr(refObjCandidate)) {
+        return;
+    }
+
+    uintptr_t refVft = 0;
+    if (!SafeReadPtrSeh(refObjCandidate, refVft) ||
+        !mem::IsRangeWithin(refVft, sizeof(uintptr_t), kRdataStart, kRdataEnd) ||
+        !g_refObjVtables->contains(refVft)) {
+        return;
+    }
+
+    uintptr_t childBp = 0;
+    if (SafeReadPtrSeh(refObjCandidate + g_refObjBlueprintOffset, childBp) &&
+        childBp != 0 && childBp != busCandidate) {
+        InspectCandidatePtr(childBp);
     }
 }
 
@@ -1343,21 +1415,17 @@ void TryInspectEntityFactoryParams(uintptr_t paramsAddr) {
 }
 
 void OnEntityBusCreate(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintCalls);
     EnsureCatalogReady();
     if (!g_catalogValid.load(std::memory_order_acquire)) {
         return;
     }
 
     // EntityBus::create @ 0x140238630 (covers both FullEntityBus and SubEntityBus before allocation):
-    // rcx = parentBus, rdx = subLevel, r8 = creator (ReferenceObjectData*), r9 = DataBusData*.
-    InspectCandidatePtr(ctx.r8);
-    InspectCandidatePtr(ctx.r9);
-    ScanEntityBusObjectForDataBus(ctx.rcx);
+    // rcx = EntityOwner*, rdx = parentBus, r8 = creator (ReferenceObjectData*), r9 = DataBusData*.
+    InspectDataBusAndOptionalRefObj(ctx.r9, ctx.r8);
 }
 
 void OnFullEntityBusCreateHelper(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintCalls);
     EnsureCatalogReady();
     if (!g_catalogValid.load(std::memory_order_acquire)) {
         return;
@@ -1370,37 +1438,28 @@ void OnFullEntityBusCreateHelper(SafetyHookContext& ctx) {
 }
 
 void OnFullEntityBusCtor(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintCalls);
     EnsureCatalogReady();
     if (!g_catalogValid.load(std::memory_order_acquire)) {
         return;
     }
 
     // FullEntityBus::FullEntityBus @ 0x1402335A0 (instruction 0 before prolog pushes):
-    // rcx = this (uninitialized), rdx = arena, r8 = parentBus, r9 = subLevel (or 0),
+    // rcx = this (uninitialized), rdx = arena, r8 = EntityOwner*, r9 = parentBus,
     // [entryRsp + 0x28] = creator (ReferenceObjectData* or 0), [entryRsp + 0x30] = DataBusData*.
     // NOTE: SafetyHookMid's x64 stub (external/safetyhook/safetyhook.cpp:745-746, 840-841) executes
     // `push qword ptr [rip+0x15f]` (pushing trampoline RIP) BEFORE `push rsp` (0x54), and restores
     // via `pop rsp; ret`, so `entryRsp == ctx.rsp + 0x08` ([ctx.rsp + 0x30] & [ctx.rsp + 0x38]).
-    InspectCandidatePtr(ctx.rdx);
-    InspectCandidatePtr(ctx.r8);
-    InspectCandidatePtr(ctx.r9);
-
     if (ctx.rsp != 0 && ctx.rsp <= 0x00007FFFFFFEFFFFULL - 0x40ULL) {
         const uintptr_t entryRsp = ctx.rsp + sizeof(uintptr_t);
         uintptr_t stackCreator = 0;
         uintptr_t stackDataBus = 0;
-        if (SafeReadPtrSeh(entryRsp + 0x28, stackCreator)) {
-            InspectCandidatePtr(stackCreator);
-        }
-        if (SafeReadPtrSeh(entryRsp + 0x30, stackDataBus)) {
-            InspectCandidatePtr(stackDataBus);
-        }
+        (void)SafeReadPtrSeh(entryRsp + 0x28, stackCreator);
+        (void)SafeReadPtrSeh(entryRsp + 0x30, stackDataBus);
+        InspectDataBusAndOptionalRefObj(stackDataBus, stackCreator);
     }
 }
 
 void OnReferenceObjectCreate(SafetyHookContext& ctx) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintCalls);
     EnsureCatalogReady();
     if (!g_catalogValid.load(std::memory_order_acquire)) {
         return;
@@ -1562,7 +1621,6 @@ void InstallBlueprintPatcher() {
 }
 
 void NotifyEntityBus(const void* entityBus, const void* dataContainerPtr) {
-    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeBlueprintCalls);
     if (!g_hooksInstalled.load(std::memory_order_acquire)) {
         return;
     }

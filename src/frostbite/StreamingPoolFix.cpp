@@ -154,6 +154,9 @@ constexpr size_t    kOffTexUploadReqOp           = 0x278ULL;
 
 constexpr uintptr_t kGlobalUiSystemPtr           = 0x141D09F10ULL;
 constexpr uintptr_t kGlobalStreamingGatePtr      = 0x141D08BC8ULL;
+constexpr size_t    kOffStreamingGateBegin       = 0x18ULL;
+constexpr size_t    kOffStreamingGateEnd         = 0x20ULL;
+constexpr size_t    kMaxStreamingGateEntries     = 64u;
 constexpr size_t    kOffUiSysLoadingScreen       = 0x6A0ULL;
 constexpr size_t    kOffUiLoadingState           = 0x10ULL;
 constexpr size_t    kOffUiLoadingWantShown       = 0x14ULL;
@@ -231,7 +234,6 @@ ru::NoDestruct<SafetyHookInline> g_uiStreamIsAnyLoadingHook{};
 ru::NoDestruct<SafetyHookMid>    g_uiTexCacheEvictHook{};
 
 std::atomic<uint32_t> g_activePoolCalls{0u};
-std::atomic<bool>     g_tsmUploadsPacingArmed{false};
 std::atomic<bool>     g_uploadItemIsCancelledUpdate{false};
 std::atomic<bool>     g_uploadRestoreZeroR14b{false};
 std::atomic<int64_t>  g_qpcFreq{0};
@@ -565,8 +567,20 @@ bool __fastcall hkTsmResizeBackendPool(
 
 bool IsEngineLoadingGateActive() noexcept {
     uintptr_t gatePtr = 0ULL;
-    if (ru::seh::SafeReadPtr(kGlobalStreamingGatePtr, gatePtr) && ru::seh::IsPlausibleUserPtr(gatePtr)) {
-        return true;
+    if (ru::state::IsScreenFadeActiveCached() &&
+        ru::seh::SafeReadPtr(kGlobalStreamingGatePtr, gatePtr) &&
+        ru::seh::IsPlausibleUserPtr(gatePtr)) {
+        uintptr_t gateBeg = 0ULL;
+        uintptr_t gateEnd = 0ULL;
+        if (ru::seh::SafeReadPtr(gatePtr + kOffStreamingGateBegin, gateBeg) &&
+            ru::seh::SafeReadPtr(gatePtr + kOffStreamingGateEnd, gateEnd)) {
+            const uintptr_t span = (gateEnd > gateBeg) ? (gateEnd - gateBeg) : 0ULL;
+            if (span > 0ULL &&
+                (span & 7ULL) == 0ULL &&
+                span <= kMaxStreamingGateEntries * sizeof(uintptr_t)) {
+                return true;
+            }
+        }
     }
     uintptr_t uiSys = 0ULL;
     uintptr_t uiLoad = 0ULL;
@@ -589,7 +603,8 @@ bool IsEngineLoadingGateActive() noexcept {
 bool ShouldPaceDrivingStreaming() noexcept {
     return !ru::state::IsLoadingBurstWindowActive() &&
            !IsEngineLoadingGateActive() &&
-           ru::state::IsGameplaySimActive() &&
+           ru::state::IsUiContextStateReady() &&
+           !ru::state::IsScreenFadeActiveCached() &&
            !ru::state::IsInGarageOrHideout() &&
            !ru::state::IsDrivingMenuOpen() &&
            !ru::state::IsSimulationPaused();
@@ -902,18 +917,6 @@ void OnTsmUploadsPostUpdateMid(SafetyHookContext& ctx) noexcept {
     OnTsmUploadsPostItem(ctx);
 }
 
-bool SafeReadU16Local(uintptr_t addr, uint16_t& out) noexcept {
-    if (!ru::seh::IsPlausibleUserPtr(addr) || addr > (0x00007FFFFFFEFFFFULL - sizeof(uint16_t))) {
-        return false;
-    }
-    __try {
-        out = *reinterpret_cast<const uint16_t*>(addr);
-        return true;
-    } __except (1 /* EXCEPTION_EXECUTE_HANDLER */) {
-        return false;
-    }
-}
-
 void OnTsmMipStepMid(SafetyHookContext& ctx) noexcept {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePoolCalls);
     // Skip the over-budget drain path (r13b != 0).
@@ -931,7 +934,7 @@ void OnTsmMipStepMid(SafetyHookContext& ctx) noexcept {
     }
 
     uint16_t slotIdx = 0u;
-    if (!SafeReadU16Local(pairPtr + 0x04ULL, slotIdx) || slotIdx >= kTsmSlotCap) {
+    if (!ru::seh::SafeReadU16(pairPtr + 0x04ULL, slotIdx) || slotIdx >= kTsmSlotCap) {
         return;
     }
 
@@ -982,7 +985,7 @@ void OnTsmMipStepMid(SafetyHookContext& ctx) noexcept {
     }
 
     uint16_t sliceCount = 0u;
-    if (!SafeReadU16Local(texDesc + 0x16ULL, sliceCount) || sliceCount == 0u) {
+    if (!ru::seh::SafeReadU16(texDesc + 0x16ULL, sliceCount) || sliceCount == 0u) {
         return;
     }
 
@@ -1249,7 +1252,6 @@ void InstallStreamingPoolFix() {
 
         if (uploadOk) {
             uploadTx.Commit();
-            g_tsmUploadsPacingArmed.store(true, std::memory_order_release);
             log::Info("StreamingPoolFix: DMA token-bucket + async backlog backpressure armed (load=unlimited, driving=192 MiB/s, burst=4 MiB, maxInFlight=%u, 1.0 ms).",
                       kDrivingMaxAsyncInFlight);
         } else {

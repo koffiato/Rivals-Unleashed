@@ -82,8 +82,6 @@ ru::NoDestruct<SafetyHookMid>    g_vegClEffectBudgetHook{};
 ru::NoDestruct<SafetyHookMid>    g_vegClSimBudgetHook{};
 std::atomic<uint32_t>            g_activeVegCalls{0};
 std::atomic<bool>                g_vegInstalled{false};
-std::atomic<bool>                g_vegClPatchesApplied{false};
-std::atomic<bool>                g_breakPartPatchApplied{false};
 ru::seh::FaultSite               g_vegFault{"VegetationFix::MemoryAccess"};
 
 float ComputeLodDissolveFactorSeh(uintptr_t meshData, float distance) noexcept {
@@ -271,7 +269,6 @@ void InstallVegetationFix() {
                         kPatchVegBackEdge,
                         sizeof(kOrigVegBackEdge),
                         "vegClUpdate back-edge -> jmp")) {
-                    g_vegClPatchesApplied.store(true, std::memory_order_release);
                     simLeakOk = true;
                 } else {
                     (void)ru::mem::PatchBytesVerified(
@@ -317,7 +314,6 @@ void InstallVegetationFix() {
                 kPatchBreakPartTest,
                 sizeof(kOrigBreakPartOr),
                 "breakPartAndSpawnPhysics or->test")) {
-            g_breakPartPatchApplied.store(true, std::memory_order_release);
             breakPartOk = true;
         }
     }

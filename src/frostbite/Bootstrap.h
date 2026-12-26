@@ -8,7 +8,4 @@ namespace ru::frostbite {
 // and before Frostbite's fb::ExecutionContext parses command-line settings.
 void InstallEarlyExecutionContextHook(void (*onEngineReadyCallback)());
 
-// Opportunistic trigger called from proxy entrypoints or deferred watchdog once unpacked.
-void TriggerEngineReadyIfUnpacked();
-
 } // namespace ru::frostbite

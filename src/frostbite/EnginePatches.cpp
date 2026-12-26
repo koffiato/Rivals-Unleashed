@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "frostbite/EnginePatches.h"
 #include "frostbite/EngineSettings.h"
+#include "display/MotionBlur.h"
 #include "display/MotionVectors.h"
 
 #include "core/Callbacks.h"
@@ -280,7 +281,6 @@ constexpr size_t kOffWrRacingFeatures              = 0x0168ULL;
 constexpr size_t kOffWrDeltaTime                   = 0x0204ULL;
 constexpr size_t kOffWrsMotionBlurMaxFrameTime     = 0x0094ULL;
 constexpr size_t kOffWrsMotionBlurEnable           = 0x0106ULL;
-constexpr size_t kOffPpsRadialBlurTex              = 0x0038ULL;
 constexpr size_t kOffViewHdr0Tex                   = 0x0108ULL;
 constexpr size_t kOffViewHdr1Tex                   = 0x0110ULL;
 constexpr size_t kOffViewVelocityTex               = 0x01B8ULL;
@@ -340,15 +340,8 @@ struct RadialBlurScratchPool {
 
 ru::NoDestruct<RadialBlurScratchPool> g_radialBlurScratch{};
 
-std::atomic<bool>                g_enginePeerSendPatchApplied{false};
-std::atomic<bool>                g_sessionStatsPassPatchApplied{false};
-std::atomic<bool>                g_readOnlyDepthPatchApplied{false};
-std::atomic<bool>                g_ssaoPingPongDropApplied{false};
 std::atomic<bool>                g_ssaoPingPongSkipLogged{false};
-std::atomic<bool>                g_hbaoHalfLinZDropApplied{false};
 std::atomic<bool>                g_hbaoHalfLinZSkipLogged{false};
-std::atomic<bool>                g_ssssDropApplied{false};
-std::atomic<bool>                g_stockMbTeardownApplied{false};
 std::atomic<bool>                g_velTargetsSkipLogged{false};
 std::atomic<uint32_t>            g_activePatchCalls{0};
 
@@ -828,6 +821,11 @@ void* PrepareHdr0CopyForRadialBlurSeh(const RadialBlurInvokeParams& p) noexcept 
 
 void OnDrawRootViewPreTransparentMid(SafetyHookContext& ctx) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activePatchCalls);
+    ru::display::CaptureMotionBlurForView(
+        reinterpret_cast<void*>(ctx.r15),
+        reinterpret_cast<void*>(ctx.rsi),
+        reinterpret_cast<void*>(ctx.r14));
+
     RadialBlurInvokeParams params{};
     if (ReadRadialBlurInvokeParamsSeh(
             static_cast<uintptr_t>(ctx.r15),
@@ -908,7 +906,6 @@ void InstallEnginePatches() {
                 sizeof(kPatchedEnginePeerMultiPeerZero),
                 "EnginePeer::sendPackets multi-peer dt pacing")) {
             tx.Commit();
-            g_enginePeerSendPatchApplied.store(true, std::memory_order_release);
             okNetMultiPeerPace = true;
         }
     }
@@ -929,7 +926,6 @@ void InstallEnginePatches() {
                 sizeof(kPatchedSessionStatsPass1),
                 "ClientSessionStatsEntity Pass-1 (30 Hz PostSim) registration")) {
             tx.Commit();
-            g_sessionStatsPassPatchApplied.store(true, std::memory_order_release);
             okSessionStatsPass = true;
         }
     }
@@ -964,7 +960,6 @@ void InstallEnginePatches() {
                 sizeof(kPatchedWorldRendererRoDepth1),
                 "WorldRenderer::WorldRenderer ReadOnlyDepthEnable=1")) {
             tx.Commit();
-            g_readOnlyDepthPatchApplied.store(true, std::memory_order_release);
             okReadOnlyDepth = true;
         }
     }
@@ -997,7 +992,6 @@ void InstallEnginePatches() {
                 &OnPrepareViewSsaoPingPongMid,
                 "WorldRenderer::prepareView legacy SSAO ping-pong skip")) {
             tx.Commit();
-            g_ssaoPingPongDropApplied.store(true, std::memory_order_release);
             okSsaoPingPongDrop = true;
         }
     }
@@ -1039,7 +1033,6 @@ void InstallEnginePatches() {
                 "PostProcessSystem::checkSettingsChanged",
                 true)) {
             tx.Commit();
-            g_hbaoHalfLinZDropApplied.store(true, std::memory_order_release);
             okHbaoHalfLinZDrop = true;
         }
     }
@@ -1095,7 +1088,6 @@ void InstallEnginePatches() {
                 sizeof(kPatchedSetupViewSsssBranch),
                 "WorldRenderer::setupView SSSS split-light disable")) {
             tx.Commit();
-            g_ssssDropApplied.store(true, std::memory_order_release);
             okSsssDrop = true;
         }
     }
@@ -1221,7 +1213,6 @@ void InstallEnginePatches() {
                 "WorldRenderer::drawRootView decoupled wheel radial blur")) {
             tx.Commit();
             ru::events::RegisterOnCleanExit(&ReleaseAllRadialBlurScratch);
-            g_stockMbTeardownApplied.store(true, std::memory_order_release);
             okStockMbTeardown = true;
         }
     }

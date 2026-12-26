@@ -338,8 +338,9 @@ void OnHbaoTemporalMaxFramesMid(SafetyHookContext& ctx) {
 }
 
 bool ShouldPaceTerrainCommits() noexcept {
-    return ru::state::IsGameplaySimActive() &&
-           !ru::state::IsLoadingBurstWindowActive() &&
+    return !ru::state::IsLoadingBurstWindowActive() &&
+           ru::state::IsUiContextStateReady() &&
+           !ru::state::IsScreenFadeActiveCached() &&
            !ru::state::IsInGarageOrHideout() &&
            !ru::state::IsDrivingMenuOpen() &&
            !ru::state::IsSimulationPaused();

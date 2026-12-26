@@ -108,23 +108,6 @@ bool IsManagedTerrainCliArg(std::string_view low) noexcept {
            low == "-terrainstreaming.coloratlassamplecountyfactor";
 }
 
-bool IsPointerInsideModule(HMODULE mod, const void* ptr) {
-    if (!mod || !ptr) {
-        return false;
-    }
-    const auto base = reinterpret_cast<uintptr_t>(mod);
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0 || dos->e_lfanew > 0x1000) {
-        return false;
-    }
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(base + static_cast<uintptr_t>(dos->e_lfanew));
-    if (nt->Signature != IMAGE_NT_SIGNATURE) {
-        return false;
-    }
-    const auto addr = reinterpret_cast<uintptr_t>(ptr);
-    return mem::IsRangeWithin(addr, 1, base, base + static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage));
-}
-
 void RestoreEarlyIatHooks() {
     AcquireSRWLockExclusive(&g_iatHookLock);
     g_iatHooksClosed.store(true, std::memory_order_release);
@@ -325,9 +308,9 @@ void OnExecutionContextCtor(SafetyHookContext& ctx) {
         args.emplace_back("-WorldRender.PostProcessAntialiasingMode");
         args.emplace_back(std::to_string(aaMode));
 
-        const int clampedScalePct = std::clamp(cfg.resolutionScale, 50, 150);
+        const float effectiveScale = std::clamp(GetEffectiveRenderScale(cfg), 0.33f, 1.50f);
         char scaleBuf[32]{};
-        std::snprintf(scaleBuf, sizeof(scaleBuf), "%.2f", static_cast<double>(clampedScalePct) / 100.0);
+        std::snprintf(scaleBuf, sizeof(scaleBuf), "%.4f", static_cast<double>(effectiveScale));
         args.emplace_back("-GameRender.ResolutionScale");
         args.emplace_back(scaleBuf);
     }
@@ -546,7 +529,7 @@ int TryArmEarlyIatHooks(bool logDiagnostics) {
     if (hMsvcr) {
         if (!g_hookedInitTerm && mem::IsMemoryReadable(kIatMsvcrInitTerm, sizeof(void*))) {
             void* cur = *reinterpret_cast<void* const*>(kIatMsvcrInitTerm);
-            if (IsPointerInsideModule(hMsvcr, cur)) {
+            if (mem::IsPointerInsideModule(hMsvcr, cur)) {
                 g_origInitTerm.store(reinterpret_cast<FnInitTerm>(cur), std::memory_order_release);
                 void* orig = nullptr;
                 if (mem::PatchVtableSlot(kIatMsvcrInitTerm, reinterpret_cast<void*>(&Hooked_InitTerm), &orig)) {
@@ -563,7 +546,7 @@ int TryArmEarlyIatHooks(bool logDiagnostics) {
 
         if (!g_hookedGetMainArgs && mem::IsMemoryReadable(kIatMsvcrGetMainArgs, sizeof(void*))) {
             void* cur = *reinterpret_cast<void* const*>(kIatMsvcrGetMainArgs);
-            if (IsPointerInsideModule(hMsvcr, cur)) {
+            if (mem::IsPointerInsideModule(hMsvcr, cur)) {
                 g_origGetMainArgs.store(reinterpret_cast<FnGetMainArgs>(cur), std::memory_order_release);
                 void* orig = nullptr;
                 if (mem::PatchVtableSlot(kIatMsvcrGetMainArgs, reinterpret_cast<void*>(&Hooked_GetMainArgs), &orig)) {
@@ -582,7 +565,7 @@ int TryArmEarlyIatHooks(bool logDiagnostics) {
     HMODULE hKernel32 = GetModuleHandleW(L"KERNEL32.dll");
     if (hKernel32 && !g_hookedGetCommandLineA && mem::IsMemoryReadable(kIatKernelGetCmdLineA, sizeof(void*))) {
         void* cur = *reinterpret_cast<void* const*>(kIatKernelGetCmdLineA);
-        if (IsPointerInsideModule(hKernel32, cur)) {
+        if (mem::IsPointerInsideModule(hKernel32, cur)) {
             g_origGetCommandLineA.store(reinterpret_cast<FnGetCommandLineA>(cur), std::memory_order_release);
             void* orig = nullptr;
             if (mem::PatchVtableSlot(kIatKernelGetCmdLineA, reinterpret_cast<void*>(&Hooked_GetCommandLineA), &orig)) {
@@ -673,12 +656,6 @@ void InstallEarlyExecutionContextHook(void (*onEngineReadyCallback)()) {
     if (g_watchdogThread == nullptr && g_watchdogStopEvent != nullptr) {
         CloseHandle(g_watchdogStopEvent);
         g_watchdogStopEvent = nullptr;
-    }
-}
-
-void TriggerEngineReadyIfUnpacked() {
-    if (!g_engineReadyFired.load(std::memory_order_acquire) && mem::IsExecutableUnpacked()) {
-        FireEngineReadyInternal("ProxyEntrypoint");
     }
 }
 

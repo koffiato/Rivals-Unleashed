@@ -140,7 +140,6 @@ ru::NoDestruct<SafetyHookInline> g_priorityQueuePushHook{};
 ru::NoDestruct<SafetyHookInline> g_priorityQueueWakeHook{};
 std::atomic<uint32_t>            g_activeCalls{0u};
 std::atomic<bool>                g_installed{false};
-std::atomic<bool>                g_coreSettingsPatched{false};
 std::atomic<uint32_t>            g_configuredWorkerCount{5u};
 std::atomic<uint32_t>            g_hwCpuCount{6u};
 
@@ -432,7 +431,6 @@ void InstallJobSystemOpt() noexcept {
     }
 
     tx.Commit();
-    g_coreSettingsPatched.store(true, std::memory_order_release);
 
     bool waitBackoffOk = false;
     if (ru::hooks::VerifyFunctionPdataAndPrologue(

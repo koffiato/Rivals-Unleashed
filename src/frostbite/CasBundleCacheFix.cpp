@@ -13,6 +13,7 @@
 #include <safetyhook.hpp>
 #pragma warning(pop)
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -75,10 +76,12 @@ constexpr uintptr_t kExpectedSubStreamSetPos    = 0x140166BB0ULL;
 constexpr uintptr_t kExpectedSubStreamGetPos    = 0x140163720ULL;
 
 constexpr uintptr_t kAddrNativeFileVtable       = 0x1413F86A0ULL;
+constexpr uintptr_t kAddrNativeFileVtDtorSlot   = 0x1413F86A0ULL; // vt[0] -> 0x140160A80
 constexpr uintptr_t kAddrNativeFileVtReadSlot   = 0x1413F86A8ULL; // vt[1] -> 0x1401651B0
 constexpr uintptr_t kAddrNativeFileVtSkipSlot   = 0x1413F86B8ULL; // vt[3] -> 0x140166DB0
 constexpr uintptr_t kAddrNativeFileVtSetPosSlot = 0x1413F86C8ULL; // vt[5] -> 0x140166CB0
 constexpr uintptr_t kAddrNativeFileVtGetPosSlot = 0x1413F86D0ULL; // vt[6] -> 0x1401637D0
+constexpr uintptr_t kExpectedNativeFileDtor     = 0x140160A80ULL;
 constexpr uintptr_t kExpectedNativeFileRead     = 0x1401651B0ULL;
 constexpr uintptr_t kExpectedNativeFileSkip     = 0x140166DB0ULL;
 constexpr uintptr_t kExpectedNativeFileSetPos   = 0x140166CB0ULL;
@@ -104,6 +107,13 @@ constexpr size_t   kOffNativeFileHandle         = 0xF8ULL;
 constexpr size_t   kOffNativeFileRem            = 0x100ULL;
 constexpr size_t   kOffNativeFileSize           = 0x108ULL;
 constexpr uint32_t kMaxSubStreamNesting         = 8u;
+constexpr uint64_t kMinMappedFileSize           = 1ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxSingleMappedFileSize     = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxTotalMappedBytes         = 16ULL * 1024ULL * 1024ULL * 1024ULL;
+constexpr uint32_t kMaxMappedFiles              = 128u;
+constexpr uint64_t kMinPrefetchBytes            = 64ULL * 1024ULL;
+constexpr uint64_t kMaxPrefetchBytes            = 32ULL * 1024ULL * 1024ULL;
+constexpr size_t   kMaxBatchPrefetchRanges      = 16u;
 
 static_assert(sizeof(uintptr_t) == sizeof(uint64_t));
 
@@ -147,6 +157,41 @@ struct PendingVfsFrame {
     void* pinnedBuf = nullptr;
 };
 
+struct FileIdentityKey {
+    uint32_t volSerial = 0u;
+    uint32_t idxHigh   = 0u;
+    uint32_t idxLow    = 0u;
+    uint64_t fileSize  = 0ULL;
+
+    bool operator==(const FileIdentityKey& rhs) const noexcept {
+        return volSerial == rhs.volSerial &&
+               idxHigh == rhs.idxHigh &&
+               idxLow == rhs.idxLow &&
+               fileSize == rhs.fileSize;
+    }
+};
+
+struct FileIdentityKeyHash {
+    size_t operator()(const FileIdentityKey& k) const noexcept {
+        uint64_t h = (static_cast<uint64_t>(k.volSerial) << 32u) ^ k.fileSize;
+        h ^= (static_cast<uint64_t>(k.idxHigh) << 32u) | static_cast<uint64_t>(k.idxLow);
+        h ^= h >> 30u;
+        h *= 0xBF58476D1CE4E5B9ULL;
+        h ^= h >> 27u;
+        h *= 0x94D049BB133111EBULL;
+        h ^= h >> 31u;
+        return static_cast<size_t>(h);
+    }
+};
+
+struct MappedFileView {
+    const uint8_t* base = nullptr;
+    uint64_t       size = 0ULL;
+};
+
+using FnPrefetchVirtualMemory = BOOL(WINAPI*)(HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+using FnNativeFileDtor        = void*(__fastcall*)(void* self, uint32_t deleteFlags);
+
 using FnMutexOp          = void(__fastcall*)(void*);
 using FnGetOrSynthesize  = uint8_t*(__fastcall*)(void* cacheSelf, uint32_t hash, void* entry, void* superBundle);
 using FnCasBufDtor       = void*(__fastcall*)(void* buf, uint32_t flags);
@@ -175,40 +220,39 @@ std::atomic<FnSubStreamGetRem>  g_origSubStreamGetRem{nullptr};
 std::atomic<FnSubStreamSkip>    g_origSubStreamSkip{nullptr};
 std::atomic<FnSubStreamSetPos>  g_origSubStreamSetPos{nullptr};
 std::atomic<FnSubStreamGetPos>  g_origSubStreamGetPos{nullptr};
+std::atomic<FnNativeFileDtor>   g_origNativeFileDtor{nullptr};
 std::atomic<FnNativeFileRead>   g_origNativeFileRead{nullptr};
 std::atomic<FnNativeFileSkip>   g_origNativeFileSkip{nullptr};
 std::atomic<FnNativeFileSetPos> g_origNativeFileSetPos{nullptr};
 std::atomic<FnNativeFileGetPos> g_origNativeFileGetPos{nullptr};
+std::atomic<FnPrefetchVirtualMemory> g_prefetchVirtualMemory{nullptr};
 
 std::atomic<uint32_t> g_activeCasCalls{0u};
 std::atomic<uint32_t> g_deferredEvictCount{0u};
 
 // Lock hierarchy: CasBundleCache::m_mutex ([cache+0x10]) -> g_casLock.
-// g_subStreamLock and g_fileSubStreamLock are independent (never nested with each other or g_casLock).
-// Never call CasBundleBuffer::dtor, ReadFile, or Frostbite mutexes while holding any of these locks.
-SRWLOCK                                                                g_casLock           = SRWLOCK_INIT;
-SRWLOCK                                                                g_subStreamLock     = SRWLOCK_INIT;
-SRWLOCK                                                                g_fileSubStreamLock = SRWLOCK_INIT;
-std::atomic<size_t>                                                    g_bufRefCount{0u};
-std::atomic<size_t>                                                    g_subStreamCount{0u};
-std::atomic<size_t>                                                    g_fileSubStreamCount{0u};
-ru::NoDestruct<std::vector<BufferRefEntry>>                            g_bufRefs{};
-ru::NoDestruct<std::unordered_map<void*, SubStreamCursorEntry>>        g_subStreams{};
-ru::NoDestruct<std::unordered_map<void*, FileSubStreamCursorEntry>>    g_fileSubStreams{};
-ru::NoDestruct<std::vector<PendingVfsFrame>>                           g_pendingFrames{};
+// g_subStreamLock, g_fileSubStreamLock, and g_mapLock are independent leaf locks.
+// Never call CasBundleBuffer::dtor, ReadFile, mapping APIs, PrefetchVirtualMemory, or Frostbite mutexes while holding any of these locks.
+SRWLOCK                                                                        g_casLock           = SRWLOCK_INIT;
+SRWLOCK                                                                        g_subStreamLock     = SRWLOCK_INIT;
+SRWLOCK                                                                        g_fileSubStreamLock = SRWLOCK_INIT;
+SRWLOCK                                                                        g_mapLock           = SRWLOCK_INIT;
+std::atomic<size_t>                                                            g_bufRefCount{0u};
+std::atomic<size_t>                                                            g_subStreamCount{0u};
+std::atomic<size_t>                                                            g_fileSubStreamCount{0u};
+ru::NoDestruct<std::vector<BufferRefEntry>>                                    g_bufRefs{};
+ru::NoDestruct<std::unordered_map<void*, SubStreamCursorEntry>>                g_subStreams{};
+ru::NoDestruct<std::unordered_map<void*, FileSubStreamCursorEntry>>            g_fileSubStreams{};
+ru::NoDestruct<std::vector<PendingVfsFrame>>                                   g_pendingFrames{};
+// Append-only for process lifetime so const MappedFileView* stays valid unlocked during reads.
+ru::NoDestruct<std::unordered_map<FileIdentityKey, MappedFileView, FileIdentityKeyHash>> g_fileIdViews{};
+ru::NoDestruct<std::unordered_map<HANDLE, const MappedFileView*>>              g_handleViewMap{};
+uint64_t                                                                       g_totalMappedBytes = 0ULL;
+uint32_t                                                                       g_mappedFileCount  = 0u;
 
 thread_local uint32_t tl_inSubStreamCtorDepth = 0u;
 thread_local void*    tl_suppressedNativeObj  = nullptr;
 thread_local int64_t  tl_suppressedNativePos  = 0;
-
-bool SafeReadU64(uintptr_t addr, uint64_t& out) noexcept {
-    uintptr_t val = 0;
-    if (!ru::seh::SafeReadPtr(addr, val)) {
-        return false;
-    }
-    out = static_cast<uint64_t>(val);
-    return true;
-}
 
 uint64_t ClampAddSigned(uint64_t cur, int64_t delta, uint64_t maxVal) noexcept {
     if (delta >= 0) {
@@ -220,13 +264,193 @@ uint64_t ClampAddSigned(uint64_t cur, int64_t delta, uint64_t maxVal) noexcept {
     return (sub >= cur) ? 0ULL : (cur - sub);
 }
 
-// Explicit-offset ReadFile wrapper for synchronous read-only Win32 handles.
+bool SafeCopyFromMappedView(uint8_t* dst, const uint8_t* src, size_t count) noexcept {
+    __try {
+        std::memcpy(dst, src, count);
+        return true;
+    } __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR
+                    ? EXCEPTION_EXECUTE_HANDLER
+                    : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
+void CacheIneligibleHandle(HANDLE hFile) {
+    AcquireSRWLockExclusive(&g_mapLock);
+    (*g_handleViewMap)[hFile] = nullptr;
+    ReleaseSRWLockExclusive(&g_mapLock);
+}
+
+const MappedFileView* GetOrCreateMappedView(HANDLE hFile) noexcept {
+    if (hFile == nullptr || hFile == INVALID_HANDLE_VALUE) {
+        return nullptr;
+    }
+
+    AcquireSRWLockShared(&g_mapLock);
+    if (const auto it = g_handleViewMap->find(hFile); it != g_handleViewMap->end()) {
+        const MappedFileView* const cached = it->second;
+        ReleaseSRWLockShared(&g_mapLock);
+        return cached;
+    }
+    ReleaseSRWLockShared(&g_mapLock);
+
+    BY_HANDLE_FILE_INFORMATION fi{};
+    if (!GetFileInformationByHandle(hFile, &fi) || (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
+        CacheIneligibleHandle(hFile);
+        return nullptr;
+    }
+
+    const uint64_t fileSize = (static_cast<uint64_t>(fi.nFileSizeHigh) << 32u) | static_cast<uint64_t>(fi.nFileSizeLow);
+    if (fileSize < kMinMappedFileSize || fileSize > kMaxSingleMappedFileSize) {
+        CacheIneligibleHandle(hFile);
+        return nullptr;
+    }
+
+    const FileIdentityKey key{ fi.dwVolumeSerialNumber, fi.nFileIndexHigh, fi.nFileIndexLow, fileSize };
+    AcquireSRWLockExclusive(&g_mapLock);
+    if (const auto it = g_fileIdViews->find(key); it != g_fileIdViews->end()) {
+        const MappedFileView* const view = &it->second;
+        (*g_handleViewMap)[hFile] = view;
+        ReleaseSRWLockExclusive(&g_mapLock);
+        return view;
+    }
+    if (g_mappedFileCount >= kMaxMappedFiles || fileSize > (kMaxTotalMappedBytes - g_totalMappedBytes)) {
+        (*g_handleViewMap)[hFile] = nullptr;
+        ReleaseSRWLockExclusive(&g_mapLock);
+        return nullptr;
+    }
+    ReleaseSRWLockExclusive(&g_mapLock);
+
+    HANDLE hMap = CreateFileMappingW(hFile, nullptr, PAGE_READONLY, 0u, 0u, nullptr);
+    if (hMap == nullptr) {
+        CacheIneligibleHandle(hFile);
+        return nullptr;
+    }
+    void* const viewBase = MapViewOfFile(hMap, FILE_MAP_READ, 0u, 0u, 0u);
+    CloseHandle(hMap);
+    if (viewBase == nullptr) {
+        CacheIneligibleHandle(hFile);
+        return nullptr;
+    }
+
+    bool     inserted    = false;
+    uint32_t mappedCount = 0u;
+    const MappedFileView* result = nullptr;
+    AcquireSRWLockExclusive(&g_mapLock);
+    if (auto [it, wasInserted] = g_fileIdViews->try_emplace(key, MappedFileView{ static_cast<const uint8_t*>(viewBase), fileSize }); true) {
+        inserted = wasInserted;
+        if (inserted) {
+            ++g_mappedFileCount;
+            g_totalMappedBytes += fileSize;
+            mappedCount = g_mappedFileCount;
+        }
+        result = &it->second;
+        (*g_handleViewMap)[hFile] = result;
+    }
+    ReleaseSRWLockExclusive(&g_mapLock);
+
+    if (!inserted) {
+        UnmapViewOfFile(viewBase);
+    } else if (mappedCount <= 16u) {
+        log::Info("CasBundleCacheFix: mapped read-only archive view #%u (%.1f MiB).",
+                  mappedCount,
+                  static_cast<double>(fileSize) / (1024.0 * 1024.0));
+    }
+    return result;
+}
+
+void PrefetchHandleRange(HANDLE hFile, uint64_t offset, uint64_t length) noexcept {
+    const FnPrefetchVirtualMemory prefetchFn = g_prefetchVirtualMemory.load(std::memory_order_acquire);
+    if (prefetchFn == nullptr || length < kMinPrefetchBytes) {
+        return;
+    }
+    const MappedFileView* const view = GetOrCreateMappedView(hFile);
+    if (view == nullptr || view->base == nullptr || offset >= view->size) {
+        return;
+    }
+    const uint64_t avail   = view->size - offset;
+    const uint64_t prefLen = std::min(std::min(length, avail), kMaxPrefetchBytes);
+    if (prefLen == 0ULL) {
+        return;
+    }
+    WIN32_MEMORY_RANGE_ENTRY entry{};
+    entry.VirtualAddress = const_cast<uint8_t*>(view->base + offset);
+    entry.NumberOfBytes  = static_cast<SIZE_T>(prefLen);
+    (void)prefetchFn(GetCurrentProcess(), 1u, &entry, 0u);
+}
+
+void PrefetchCasBundleBuffer(void* casBuf) noexcept {
+    const FnPrefetchVirtualMemory prefetchFn = g_prefetchVirtualMemory.load(std::memory_order_acquire);
+    if (prefetchFn == nullptr || casBuf == nullptr) {
+        return;
+    }
+    uintptr_t segBeginRaw = 0;
+    uintptr_t segEndRaw   = 0;
+    const auto bufBase = reinterpret_cast<uintptr_t>(casBuf);
+    if (!ru::seh::SafeReadPtr(bufBase + kOffBufSegBegin, segBeginRaw) ||
+        !ru::seh::SafeReadPtr(bufBase + kOffBufSegEnd, segEndRaw) ||
+        segBeginRaw == 0 || segEndRaw <= segBeginRaw) {
+        return;
+    }
+
+    const auto* segBegin = reinterpret_cast<const CasSegment*>(segBeginRaw);
+    const auto* segEnd   = reinterpret_cast<const CasSegment*>(segEndRaw);
+    const size_t segCount = static_cast<size_t>(segEnd - segBegin);
+
+    WIN32_MEMORY_RANGE_ENTRY ranges[kMaxBatchPrefetchRanges]{};
+    ULONG    rangeCount = 0u;
+    uint64_t totalBytes = 0ULL;
+
+    for (size_t i = 0; i < segCount && rangeCount < kMaxBatchPrefetchRanges && totalBytes < kMaxPrefetchBytes; ++i) {
+        const CasSegment& seg = segBegin[i];
+        if (seg.type != 1u || seg.size < kMinPrefetchBytes) {
+            continue;
+        }
+        const MappedFileView* const view = GetOrCreateMappedView(seg.hFile);
+        if (view == nullptr || view->base == nullptr || seg.base >= view->size) {
+            continue;
+        }
+        const uint64_t avail  = view->size - seg.base;
+        const uint64_t budget = kMaxPrefetchBytes - totalBytes;
+        const uint64_t len    = std::min(std::min(seg.size, avail), budget);
+        if (len == 0ULL) {
+            continue;
+        }
+        ranges[rangeCount].VirtualAddress = const_cast<uint8_t*>(view->base + seg.base);
+        ranges[rangeCount].NumberOfBytes  = static_cast<SIZE_T>(len);
+        ++rangeCount;
+        totalBytes += len;
+    }
+
+    if (rangeCount > 0u) {
+        (void)prefetchFn(GetCurrentProcess(), rangeCount, ranges, 0u);
+    }
+}
+
+// Reads from a cached read-only file mapping when eligible, falling back to
+// explicit-offset ReadFile on unmapped files or STATUS_IN_PAGE_ERROR.
 // On a synchronous handle, starting a read at or past EOF returns FALSE with
 // ERROR_HANDLE_EOF (unlike lpOverlapped == NULL, which returns TRUE and 0 bytes).
 uint32_t ReadWin32HandleAtOffset(HANDLE hFile, uint64_t filePos, uint8_t* dst, uint64_t count, uint64_t& outBytesRead) noexcept {
     outBytesRead = 0ULL;
     if (count == 0ULL) {
         return 0u;
+    }
+    if (dst != nullptr) {
+        const MappedFileView* const view = GetOrCreateMappedView(hFile);
+        if (view != nullptr && view->base != nullptr) {
+            if (filePos >= view->size) {
+                outBytesRead = 0ULL;
+                return 0u;
+            }
+            const uint64_t avail  = view->size - filePos;
+            const uint64_t toCopy = (count < avail) ? count : avail;
+            if (toCopy <= static_cast<uint64_t>(SIZE_MAX) &&
+                SafeCopyFromMappedView(dst, view->base + filePos, static_cast<size_t>(toCopy))) {
+                outBytesRead = toCopy;
+                return 0u;
+            }
+        }
     }
     while (outBytesRead < count) {
         const uint64_t rem   = count - outBytesRead;
@@ -279,7 +503,7 @@ bool IsReadOnlySeekableNativeFile(const void* self, HANDLE& outHandle, int64_t& 
     }
     uint64_t remU  = 0ULL;
     uint64_t sizeU = 0ULL;
-    if (!SafeReadU64(base + kOffNativeFileRem, remU) || !SafeReadU64(base + kOffNativeFileSize, sizeU)) {
+    if (!ru::seh::SafeReadU64(base + kOffNativeFileRem, remU) || !ru::seh::SafeReadU64(base + kOffNativeFileSize, sizeU)) {
         return false;
     }
     const auto rem  = static_cast<int64_t>(remU);
@@ -317,8 +541,8 @@ bool ResolveRootNativeFileSubStream(
         uint64_t  off   = 0ULL;
         uint64_t  len   = 0ULL;
         if (!ru::seh::SafeReadPtr(cur + kOffSubStreamInner, inner) ||
-            !SafeReadU64(cur + kOffSubStreamOffset, off) ||
-            !SafeReadU64(cur + kOffSubStreamSize, len)) {
+            !ru::seh::SafeReadU64(cur + kOffSubStreamOffset, off) ||
+            !ru::seh::SafeReadU64(cur + kOffSubStreamSize, len)) {
             return false;
         }
         if (inner == 0 || static_cast<int64_t>(off) < 0 || off > (UINT64_MAX - accumOffset)) {
@@ -558,6 +782,8 @@ void* __fastcall hkBundleFsOpenFile(void* fsSelf, uint32_t mode, void* pathDesc)
         }
         if (!transferred) {
             ReleaseCasBundleBuffer(pinned);
+        } else {
+            PrefetchCasBundleBuffer(pinned);
         }
     }
     return stream;
@@ -616,6 +842,9 @@ bool RegisterOrEraseFileSubStream(void* subSelf) {
 
     if (staleCasBuf) {
         ReleaseCasBundleBuffer(staleCasBuf);
+    }
+    if (tracked) {
+        PrefetchHandleRange(hFile, baseOffset, subSize);
     }
     return tracked;
 }
@@ -898,7 +1127,7 @@ int64_t __fastcall hkSubStreamGetRem(void* subSelf) {
     uint64_t logicalPos = 0ULL;
     if (LookupCasSubStream(subSelf, casBuf, segIdx, segOff, logicalPos)) {
         uint64_t subSize = 0ULL;
-        if (SafeReadU64(reinterpret_cast<uintptr_t>(subSelf) + kOffSubStreamSize, subSize)) {
+        if (ru::seh::SafeReadU64(reinterpret_cast<uintptr_t>(subSelf) + kOffSubStreamSize, subSize)) {
             return static_cast<int64_t>((subSize > logicalPos) ? (subSize - logicalPos) : 0ULL);
         }
         return 0;
@@ -1045,6 +1274,26 @@ int64_t __fastcall hkSubStreamGetPos(void* subSelf) {
     return 0;
 }
 
+void* __fastcall hkNativeFileDtor(void* self, uint32_t deleteFlags) {
+    ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCasCalls);
+    if (self != nullptr) {
+        uintptr_t hRaw = 0;
+        if (ru::seh::SafeReadPtr(reinterpret_cast<uintptr_t>(self) + kOffNativeFileHandle, hRaw)) {
+            const auto hFile = reinterpret_cast<HANDLE>(hRaw);
+            if (hFile != nullptr && hFile != INVALID_HANDLE_VALUE) {
+                AcquireSRWLockExclusive(&g_mapLock);
+                g_handleViewMap->erase(hFile);
+                ReleaseSRWLockExclusive(&g_mapLock);
+            }
+        }
+    }
+
+    if (const FnNativeFileDtor orig = g_origNativeFileDtor.load(std::memory_order_acquire)) {
+        return orig(self, deleteFlags);
+    }
+    return self;
+}
+
 uint32_t __fastcall hkNativeFileRead(void* self, void* dst, uint64_t count) {
     ru::hooks::ScopedActiveCall<uint32_t> activeGuard(g_activeCasCalls);
     HANDLE  hFile = nullptr;
@@ -1169,15 +1418,18 @@ void InstallCasBundleCacheFix() {
         return;
     }
 
+    uintptr_t vtNatDtor   = 0;
     uintptr_t vtNatRead   = 0;
     uintptr_t vtNatSkip   = 0;
     uintptr_t vtNatSetPos = 0;
     uintptr_t vtNatGetPos = 0;
-    if (!ru::seh::SafeReadPtr(kAddrNativeFileVtReadSlot, vtNatRead) || vtNatRead != kExpectedNativeFileRead ||
+    if (!ru::seh::SafeReadPtr(kAddrNativeFileVtDtorSlot, vtNatDtor) || vtNatDtor != kExpectedNativeFileDtor ||
+        !ru::seh::SafeReadPtr(kAddrNativeFileVtReadSlot, vtNatRead) || vtNatRead != kExpectedNativeFileRead ||
         !ru::seh::SafeReadPtr(kAddrNativeFileVtSkipSlot, vtNatSkip) || vtNatSkip != kExpectedNativeFileSkip ||
         !ru::seh::SafeReadPtr(kAddrNativeFileVtSetPosSlot, vtNatSetPos) || vtNatSetPos != kExpectedNativeFileSetPos ||
         !ru::seh::SafeReadPtr(kAddrNativeFileVtGetPosSlot, vtNatGetPos) || vtNatGetPos != kExpectedNativeFileGetPos) {
-        log::Warn("CasBundleCacheFix: NativeFile vtable mismatch (read=0x%llX, skip=0x%llX, set=0x%llX, get=0x%llX); hooks not installed.",
+        log::Warn("CasBundleCacheFix: NativeFile vtable mismatch (dtor=0x%llX, read=0x%llX, skip=0x%llX, set=0x%llX, get=0x%llX); hooks not installed.",
+                  static_cast<unsigned long long>(vtNatDtor),
                   static_cast<unsigned long long>(vtNatRead),
                   static_cast<unsigned long long>(vtNatSkip),
                   static_cast<unsigned long long>(vtNatSetPos),
@@ -1193,6 +1445,14 @@ void InstallCasBundleCacheFix() {
     g_subStreams->reserve(64u);
     g_fileSubStreams->reserve(128u);
     g_pendingFrames->reserve(16u);
+    g_fileIdViews->reserve(32u);
+    g_handleViewMap->reserve(64u);
+
+    if (const HMODULE k32 = GetModuleHandleW(L"kernel32.dll")) {
+        g_prefetchVirtualMemory.store(
+            reinterpret_cast<FnPrefetchVirtualMemory>(GetProcAddress(k32, "PrefetchVirtualMemory")),
+            std::memory_order_release);
+    }
 
     // Pre-populate original function pointers before publishing vtable detours so concurrent
     // streaming threads never observe nullptr in the window between InterlockedExchangePointer and store.
@@ -1201,6 +1461,7 @@ void InstallCasBundleCacheFix() {
     void* origSubSkip   = reinterpret_cast<void*>(kExpectedSubStreamSkip);
     void* origSubSetPos = reinterpret_cast<void*>(kExpectedSubStreamSetPos);
     void* origSubGetPos = reinterpret_cast<void*>(kExpectedSubStreamGetPos);
+    void* origNatDtor   = reinterpret_cast<void*>(kExpectedNativeFileDtor);
     void* origNatRead   = reinterpret_cast<void*>(kExpectedNativeFileRead);
     void* origNatSkip   = reinterpret_cast<void*>(kExpectedNativeFileSkip);
     void* origNatSetPos = reinterpret_cast<void*>(kExpectedNativeFileSetPos);
@@ -1211,6 +1472,7 @@ void InstallCasBundleCacheFix() {
     g_origSubStreamSkip.store(reinterpret_cast<FnSubStreamSkip>(origSubSkip), std::memory_order_release);
     g_origSubStreamSetPos.store(reinterpret_cast<FnSubStreamSetPos>(origSubSetPos), std::memory_order_release);
     g_origSubStreamGetPos.store(reinterpret_cast<FnSubStreamGetPos>(origSubGetPos), std::memory_order_release);
+    g_origNativeFileDtor.store(reinterpret_cast<FnNativeFileDtor>(origNatDtor), std::memory_order_release);
     g_origNativeFileRead.store(reinterpret_cast<FnNativeFileRead>(origNatRead), std::memory_order_release);
     g_origNativeFileSkip.store(reinterpret_cast<FnNativeFileSkip>(origNatSkip), std::memory_order_release);
     g_origNativeFileSetPos.store(reinterpret_cast<FnNativeFileSetPos>(origNatSetPos), std::memory_order_release);
@@ -1225,6 +1487,7 @@ void InstallCasBundleCacheFix() {
         tx.AddVtablePatch(kAddrSubStreamVtSkipSlot, reinterpret_cast<void*>(&hkSubStreamSkip), &origSubSkip, "SubStream::skip") &&
         tx.AddVtablePatch(kAddrSubStreamVtSetPosSlot, reinterpret_cast<void*>(&hkSubStreamSetPos), &origSubSetPos, "SubStream::setPosition") &&
         tx.AddVtablePatch(kAddrSubStreamVtGetPosSlot, reinterpret_cast<void*>(&hkSubStreamGetPos), &origSubGetPos, "SubStream::getPosition") &&
+        tx.AddVtablePatch(kAddrNativeFileVtDtorSlot, reinterpret_cast<void*>(&hkNativeFileDtor), &origNatDtor, "NativeFile::dtor") &&
         tx.AddVtablePatch(kAddrNativeFileVtReadSlot, reinterpret_cast<void*>(&hkNativeFileRead), &origNatRead, "NativeFile::read") &&
         tx.AddVtablePatch(kAddrNativeFileVtSkipSlot, reinterpret_cast<void*>(&hkNativeFileSkip), &origNatSkip, "NativeFile::skip") &&
         tx.AddVtablePatch(kAddrNativeFileVtSetPosSlot, reinterpret_cast<void*>(&hkNativeFileSetPos), &origNatSetPos, "NativeFile::setPosition") &&
@@ -1255,6 +1518,9 @@ void InstallCasBundleCacheFix() {
         if (origSubGetPos != nullptr) {
             g_origSubStreamGetPos.store(reinterpret_cast<FnSubStreamGetPos>(origSubGetPos), std::memory_order_release);
         }
+        if (origNatDtor != nullptr) {
+            g_origNativeFileDtor.store(reinterpret_cast<FnNativeFileDtor>(origNatDtor), std::memory_order_release);
+        }
         if (origNatRead != nullptr) {
             g_origNativeFileRead.store(reinterpret_cast<FnNativeFileRead>(origNatRead), std::memory_order_release);
         }
@@ -1267,7 +1533,8 @@ void InstallCasBundleCacheFix() {
         if (origNatGetPos != nullptr) {
             g_origNativeFileGetPos.store(reinterpret_cast<FnNativeFileGetPos>(origNatGetPos), std::memory_order_release);
         }
-        log::Info("CasBundleCacheFix: armed (refcounted CAS eviction deferral + isolated SubStream/NativeFile offset I/O).");
+        log::Info("CasBundleCacheFix: armed (refcounted CAS eviction deferral + isolated SubStream/NativeFile offset I/O + mapped read-only archive views%s).",
+                  g_prefetchVirtualMemory.load(std::memory_order_acquire) != nullptr ? " + PrefetchVirtualMemory" : "");
     } else {
         tx.Rollback();
         if (g_activeCasCalls.load(std::memory_order_acquire) == 0u) {
@@ -1276,6 +1543,7 @@ void InstallCasBundleCacheFix() {
             g_origSubStreamSkip.store(nullptr, std::memory_order_release);
             g_origSubStreamSetPos.store(nullptr, std::memory_order_release);
             g_origSubStreamGetPos.store(nullptr, std::memory_order_release);
+            g_origNativeFileDtor.store(nullptr, std::memory_order_release);
             g_origNativeFileRead.store(nullptr, std::memory_order_release);
             g_origNativeFileSkip.store(nullptr, std::memory_order_release);
             g_origNativeFileSetPos.store(nullptr, std::memory_order_release);

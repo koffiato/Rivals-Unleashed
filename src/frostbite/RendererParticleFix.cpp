@@ -189,7 +189,6 @@ LightFlickerSlot g_lightFlickerCache[kLightFlickerSlots]{};
 uint32_t         g_lightFlickerSeq = 0u;
 
 ru::NoDestruct<SafetyHookMid> g_lightEffectRandHook{};
-std::atomic<bool>             g_lightEffectWrapPatched{false};
 
 // ============================================================================
 // 4. DeferredMemberCreator (0x140271930), DeferredMemberDestroyer
@@ -1016,7 +1015,6 @@ void InstallVfxPacingFixes() {
                 kNopLightEffectWrapSub,
                 sizeof(kSigLightEffectWrapSub),
                 "LightEffectEntity::update(loopWrap)")) {
-            g_lightEffectWrapPatched.store(true, std::memory_order_release);
             lightWrapOk = true;
         }
         ru::hooks::HookTransaction txLight;

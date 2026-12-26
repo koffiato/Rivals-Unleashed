@@ -9,6 +9,7 @@
 #include "core/NoDestruct.h"
 #include "core/RuntimeState.h"
 #include "core/SehMemory.h"
+#include "display/JitterController.h"
 #include "frostbite/Types.h"
 
 #include <windows.h>
@@ -329,6 +330,9 @@ int     g_lastLoggedShadowMode      = -1; // -1=none, 0=stock, 1=unleashed
 int     g_lastLoggedReflectionMode  = -1; // -1=none, 0=stock, 1=unleashed
 bool    g_loggedEnvmapShadowResFix  = false;
 int     g_lastLoggedAoMode          = -1; // -1=none, 0=stock, 1=hbaofull, 2=vbao
+float                  g_lastPushedJitterRatio = 1.0f;
+ru::display::MipBiasMode g_lastPushedBiasMode  = ru::display::MipBiasMode::NonTemporal;
+bool                   g_hasPushedBiasMode     = false;
 
 constexpr size_t kCachedContainerSlotCount = 11u;
 std::atomic<uintptr_t> g_cachedSettingsMgr{0};
@@ -1360,8 +1364,8 @@ void ApplySettingsToContainer(
         const float tempOverride = g_tempResolutionScaleOverride.load(std::memory_order_acquire);
         const bool isTempOverride = std::isfinite(tempOverride) && tempOverride > 0.0f;
         const float desiredScale = isTempOverride
-            ? std::clamp(tempOverride, 0.50f, 2.00f)
-            : std::clamp(static_cast<float>(cfg.resolutionScale) / 100.0f, 0.50f, 1.50f);
+            ? std::clamp(tempOverride, 0.33f, 2.00f)
+            : std::clamp(GetEffectiveRenderScale(cfg), 0.33f, 1.50f);
         AcquireSRWLockExclusive(&g_settingsSyncLock);
         if (g_settingsMeta.offResolutionScale != 0) {
             auto* scalePtr = reinterpret_cast<float*>(bytes + g_settingsMeta.offResolutionScale);
@@ -1401,7 +1405,6 @@ void ApplySettingsToContainer(
     }
 
     if (typeInfo == g_settingsMeta.ciWorldRenderSettings) {
-        const int32_t desiredAa = std::clamp(static_cast<int32_t>(cfg.antiAliasing), 0, 5);
         const bool wantUnleashedShadows     = (cfg.lightingQuality == LightingQualityMode::Unleashed);
         const bool wantUnleashedReflections = (cfg.reflectionQuality == ReflectionQualityMode::Unleashed);
         bool shadowTargetsChanged           = false;
@@ -1409,12 +1412,34 @@ void ApplySettingsToContainer(
         const float tempOverride = g_tempResolutionScaleOverride.load(std::memory_order_acquire);
         const bool isTempOverride = std::isfinite(tempOverride) && tempOverride > 0.0f;
         const float desiredScale = isTempOverride
-            ? std::clamp(tempOverride, 0.50f, 2.00f)
-            : std::clamp(static_cast<float>(cfg.resolutionScale) / 100.0f, 0.50f, 1.50f);
-        const bool needResample = isTempOverride
-            ? (std::fabs(desiredScale - 1.0f) > 0.001f)
-            : (cfg.resolutionScale != 100);
+            ? std::clamp(tempOverride, 0.33f, 2.00f)
+            : std::clamp(GetEffectiveRenderScale(cfg), 0.33f, 1.50f);
+        const bool needResample = std::fabs(desiredScale - 1.0f) > 0.001f;
+        const bool photoModeSsaaOverride = isTempOverride && (desiredScale > 1.001f);
+        const AntiAliasingMode effectiveAa = ResolveEffectiveAntiAliasingMode(cfg);
+        const ru::display::MipBiasMode biasMode = photoModeSsaaOverride
+            ? ru::display::MipBiasMode::NonTemporal
+            : (IsFidelityFxTemporalUpscaler(effectiveAa)
+                ? ru::display::MipBiasMode::FidelityFx
+                : ru::display::MipBiasMode::NonTemporal);
+        const int32_t desiredAa =
+            IsFidelityFxTemporalUpscaler(effectiveAa)
+                ? 0
+                : std::clamp(static_cast<int32_t>(effectiveAa), 0, 5);
+        const float jitterRatio =
+            (IsFidelityFxTemporalUpscaler(cfg.antiAliasing) && !photoModeSsaaOverride)
+                ? GetUpscalerPresetRatio(NormalizeFidelityFxPreset(cfg.upscalerPreset))
+                : ((desiredScale < 0.999f) ? (1.0f / desiredScale) : 1.0f);
+        bool pushJitterRatio = false;
         AcquireSRWLockExclusive(&g_settingsSyncLock);
+        if (!g_hasPushedBiasMode ||
+            std::fabs(jitterRatio - g_lastPushedJitterRatio) > 0.0005f ||
+            g_lastPushedBiasMode != biasMode) {
+            g_lastPushedJitterRatio = jitterRatio;
+            g_lastPushedBiasMode    = biasMode;
+            g_hasPushedBiasMode     = true;
+            pushJitterRatio = true;
+        }
         if (g_settingsMeta.offPostProcessAaMode != 0) {
             auto* aaPtr = reinterpret_cast<int32_t*>(bytes + g_settingsMeta.offPostProcessAaMode);
             if (*aaPtr != desiredAa) {
@@ -1731,6 +1756,9 @@ void ApplySettingsToContainer(
             }
         }
         ReleaseSRWLockExclusive(&g_settingsSyncLock);
+        if (pushJitterRatio) {
+            ru::display::SetUpscaleRatioForJitter(jitterRatio, biasMode);
+        }
         ru::events::WorldRenderSyncEvent syncEvt{};
         syncEvt.wantUnleashedShadows = wantUnleashedShadows;
         syncEvt.shadowTargetsChanged = shadowTargetsChanged;
@@ -2333,7 +2361,7 @@ void RequestImmediateSettingsSync() {
 
 void SetTemporaryResolutionScaleOverride(float scale) noexcept {
     const bool clearing = (!std::isfinite(scale) || scale <= 0.0f);
-    const float nextVal = clearing ? 0.0f : std::clamp(scale, 0.50f, 2.00f);
+    const float nextVal = clearing ? 0.0f : std::clamp(scale, 0.33f, 2.00f);
     const float prevVal = g_tempResolutionScaleOverride.exchange(nextVal, std::memory_order_acq_rel);
 
     if (clearing) {

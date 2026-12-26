@@ -5,6 +5,7 @@
 #include "core/Logger.h"
 #include "core/Memory.h"
 #include "core/NoDestruct.h"
+#include "core/SehMemory.h"
 
 #include <windows.h>
 #pragma warning(push, 0)
@@ -77,7 +78,6 @@ constexpr uintptr_t kAddrBfxCoreRemoveHeaderCall    = 0x1410ADAA5ULL;
 constexpr uintptr_t kAddrBfxHeaderReader            = 0x1410C24A0ULL;
 constexpr uintptr_t kAddrBfxHeaderCrashSite         = 0x1410C2566ULL;
 
-constexpr uintptr_t kMinValidUserAddr               = 0x10000ULL;
 constexpr uintptr_t kMaxValidUserAddr               = 0x00007FFFFFFEFFFFULL;
 constexpr uint32_t  kMaxBfxPayloadBytes             = 64U * 1024U * 1024U; // 64 MB upper sanity bound
 constexpr uint32_t  kExpectedBfxHeaderVersion       = 2U;
@@ -95,8 +95,6 @@ ru::NoDestruct<SafetyHookInline> g_bfxSpaceRemoveResourceHook{};
 ru::NoDestruct<SafetyHookInline> g_bfxSpaceRemoveByPtrHook{};
 
 std::atomic<bool>     g_installed{false};
-std::atomic<bool>     g_aiSpinPoll1Patched{false};
-std::atomic<bool>     g_aiSpinPoll2Patched{false};
 std::atomic<uint32_t> g_activeHookCalls{0};
 std::atomic<uint64_t> g_skippedAddCount{0};
 std::atomic<uint64_t> g_skippedRemoveCount{0};
@@ -118,10 +116,6 @@ SRWLOCK g_shadowLock = SRWLOCK_INIT;
 ru::NoDestruct<std::vector<ShadowBfxEntry>> g_activeShadows{};
 static_assert(std::is_trivially_destructible_v<decltype(g_activeShadows)>);
 
-constexpr bool IsCanonicalUserPtr(uintptr_t addr) noexcept {
-    return addr >= kMinValidUserAddr && addr <= kMaxValidUserAddr;
-}
-
 constexpr bool IsInsideExeImage(uintptr_t addr) noexcept {
     return addr >= kExeImageBase && addr < kExeImageEnd;
 }
@@ -136,7 +130,7 @@ constexpr bool IsInsideExeImage(uintptr_t addr) noexcept {
 bool SafeValidateBfxImageSeh(const void* rawPtr, size_t& outTotalBytes) noexcept {
     outTotalBytes = 0;
     const auto addr = reinterpret_cast<uintptr_t>(rawPtr);
-    if (!IsCanonicalUserPtr(addr) || (addr & 0x3ULL) != 0) {
+    if (!ru::seh::IsPlausibleUserPtr(addr) || (addr & 0x3ULL) != 0) {
         return false;
     }
 
@@ -192,7 +186,7 @@ bool SafeCopyBytesSeh(void* dst, const void* src, size_t len) noexcept {
 }
 
 bool SafeIsReadableRangeSeh(uintptr_t addr, size_t len) noexcept {
-    if (!IsCanonicalUserPtr(addr) || len == 0 || addr > kMaxValidUserAddr - len) {
+    if (!ru::seh::IsPlausibleUserPtr(addr) || len == 0 || addr > kMaxValidUserAddr - len) {
         return false;
     }
     __try {
@@ -576,11 +570,9 @@ void InstallPathfindingFix() {
     // Replace bus-locking `lock xadd [rdi+0x58], eax` (eax==0) spin polls in AI Worker with TTAS loads.
     uint32_t spinPatched = 0u;
     if (mem::PatchBytesVerified(kAddrAiWorkerSpinPoll1, kExpectedAiWorkerSpinPoll, kPatchedAiWorkerSpinPoll, sizeof(kPatchedAiWorkerSpinPoll), "PathfindingFix::aiSpinPoll1")) {
-        g_aiSpinPoll1Patched.store(true, std::memory_order_release);
         ++spinPatched;
     }
     if (mem::PatchBytesVerified(kAddrAiWorkerSpinPoll2, kExpectedAiWorkerSpinPoll, kPatchedAiWorkerSpinPoll, sizeof(kPatchedAiWorkerSpinPoll), "PathfindingFix::aiSpinPoll2")) {
-        g_aiSpinPoll2Patched.store(true, std::memory_order_release);
         ++spinPatched;
     }
 
