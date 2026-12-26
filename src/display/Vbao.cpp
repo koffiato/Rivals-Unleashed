@@ -100,7 +100,6 @@ using FnAssetRelease = void(__fastcall*)(void*);
 // Verified Frostbite WorldRendererView / Dx11RenderContext / Dx11RenderTarget / Dx11Texture offsets:
 constexpr uintptr_t kOffViewGB0Tex          = 0x0150ULL; // Dx11Texture* (world normal .xyz, smoothness .w)
 constexpr uintptr_t kOffViewGB1Tex          = 0x0158ULL; // Dx11Texture* (sqrt diffuse albedo .xyz, spec .w)
-constexpr uintptr_t kOffViewGB2Tex          = 0x0160ULL; // Dx11Texture* (matId/255 in .w)
 constexpr uintptr_t kOffViewIndex           = 0x0560ULL; // uint32_t viewIndex
 
 constexpr uintptr_t kOffDx11CtxD3dContext   = 0x0018ULL; // ID3D11DeviceContext*
@@ -117,9 +116,9 @@ constexpr uintptr_t kOffHbaoRadius          = 0x015CULL; // float (DynamicAOStat
 constexpr uintptr_t kOffHbaoContrast        = 0x0168ULL; // float (DynamicAOState.hbaoContrast)
 constexpr uintptr_t kOffHbaoPowerExponent   = 0x0170ULL; // float (DynamicAOState.hbaoPowerExponent)
 
-constexpr uint32_t kDepthPyramidMips = 4U; // half-res mips: 1/2, 1/4, 1/8, 1/16
-constexpr uint32_t kPrefilterUavCount = kDepthPyramidMips + 1U; // 4 depth mips + halfGuide
-constexpr uint32_t kUpsampleSrvCount = 5U;
+constexpr uint32_t kDepthPyramidMips  = 4U; // half-res mips 0..3 (1/2, 1/4, 1/8, 1/16)
+constexpr uint32_t kPrefilterUavCount = kDepthPyramidMips;
+constexpr uint32_t kUpsampleSrvCount  = 2U;
 
 // ============================================================================
 // Constant Buffers
@@ -127,7 +126,7 @@ constexpr uint32_t kUpsampleSrvCount = 5U;
 
 struct alignas(16) PrefilterCB {
     uint32_t fullRes[2]{};
-    uint32_t pad[2]{};
+    float    invFullRes[2]{};
 };
 static_assert(sizeof(PrefilterCB) == 16, "PrefilterCB size mismatch");
 
@@ -171,11 +170,11 @@ struct alignas(16) VbaoCB {
 static_assert(sizeof(VbaoCB) == 176, "VbaoCB size mismatch");
 
 // ============================================================================
-// Embedded DX11 SM 5.0 HLSL Shaders (Cosine-Weighted Visibility Bitmask AO)
-//   Pass 1 (CS): 1-dispatch XeGTAO-style 5-mip R16F depth pyramid prefilter
-//   Pass 2 (CS): Pixel-aligned half-res 4x6 Cosine-Weighted VBAO (32-bit mask)
-//   Pass 3 (CS): Single-dispatch LDS 5x5 chained depth+normal bilateral denoiser
-//   Pass 4 (PS): Full-res depth+normal joint-bilateral upsample + Jimenez GB1 multi-bounce
+// Embedded DX11 SM 5.0 HLSL Shaders (Full-Res Cosine-Weighted Visibility Bitmask AO)
+//   Pass 1 (CS): 1-dispatch 4-mip half-res R32F depth pyramid prefilter (1/2..1/16)
+//   Pass 2 (CS): Full-res 3x4 temporal / 4x4 static XeGTAO horizon integration
+//   Pass 3 (CS): Single-dispatch full-res LDS bilateral denoiser (fused temporal under TAA/FSR)
+//   Pass 4 (PS): Full-res Jimenez GB1 multi-bounce composite
 // ============================================================================
 
 constexpr char kVbaoVsHlsl[] = R"HLSL(
@@ -193,33 +192,33 @@ VSOut VS_VbaoFullscreen(uint vid : SV_VertexID) {
 
 constexpr char kVbaoPrefilterCsHlsl[] = R"HLSL(
 cbuffer PrefilterCB : register(b0) {
-    uint2 g_fullRes;
-    uint2 g_pad;
+    uint2  g_fullRes;
+    float2 g_invFullRes;
 };
 
 Texture2D<float>   tLinearDepth : register(t0);
-Texture2D<float4>  tGB0         : register(t1);
+SamplerState       sPoint       : register(s0);
 RWTexture2D<float> uMip1        : register(u0);
 RWTexture2D<float> uMip2        : register(u1);
 RWTexture2D<float> uMip3        : register(u2);
 RWTexture2D<float> uMip4        : register(u3);
-RWTexture2D<uint2> uHalfGuide   : register(u4);
 
 groupshared float gs_d[8][8];
 
-uint PackNormal(float3 n) {
-    uint3 q = uint3(saturate(n * 0.5 + 0.5) * 1023.0 + 0.5);
-    return q.x | (q.y << 10u) | (q.z << 20u);
-}
-
 float DepthMipFilter(float d0, float d1, float d2, float d3) {
     float minD = min(min(d0, d1), min(d2, d3));
-    float invRange = rcp(max(0.08 * minD, 0.25));
+    float maxD = max(max(d0, d1), max(d2, d3));
+    float range = max(0.08 * minD, 0.25);
+    if ((maxD - minD) <= range) {
+        return 0.25 * (d0 + d1 + d2 + d3);
+    }
+    float invRange = rcp(range);
     float w0 = saturate(1.0 - (d0 - minD) * invRange); w0 *= w0;
     float w1 = saturate(1.0 - (d1 - minD) * invRange); w1 *= w1;
     float w2 = saturate(1.0 - (d2 - minD) * invRange); w2 *= w2;
     float w3 = saturate(1.0 - (d3 - minD) * invRange); w3 *= w3;
-    return (d0 * w0 + d1 * w1 + d2 * w2 + d3 * w3) * rcp(max(w0 + w1 + w2 + w3, 1e-6));
+    float invW = rcp(max(w0 + w1 + w2 + w3, 1e-6));
+    return (d0 * w0 + d1 * w1 + d2 * w2 + d3 * w3) * invW;
 }
 
 float ClampDepth(float d) {
@@ -229,23 +228,16 @@ float ClampDepth(float d) {
 [numthreads(8, 8, 1)]
 void CS_VbaoPrefilterDepth(uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_DispatchThreadID) {
     uint2 base = dtid.xy * 2u;
-    uint2 maxC = g_fullRes - 1u;
-    uint2 c00  = min(base, maxC);
-
-    float raw00 = tLinearDepth.Load(int3(c00, 0));
-    float d00 = ClampDepth(raw00);
-    float d10 = ClampDepth(tLinearDepth.Load(int3(min(base + uint2(1u, 0u), maxC), 0)));
-    float d01 = ClampDepth(tLinearDepth.Load(int3(min(base + uint2(0u, 1u), maxC), 0)));
-    float d11 = ClampDepth(tLinearDepth.Load(int3(min(base + uint2(1u, 1u), maxC), 0)));
+    float4 d4 = tLinearDepth.GatherRed(sPoint, (float2(base) + 1.0) * g_invFullRes);
+    float d00 = ClampDepth(d4.w);
+    float d10 = ClampDepth(d4.z);
+    float d01 = ClampDepth(d4.x);
+    float d11 = ClampDepth(d4.y);
 
     float dm1 = DepthMipFilter(d00, d10, d01, d11);
-    uint2 dim1 = max((g_fullRes + 1u) >> 1u, 1u);
+    uint2 dim1 = max(g_fullRes >> 1u, 1u);
     if (dtid.x < dim1.x && dtid.y < dim1.y) {
         uMip1[dtid.xy] = dm1;
-        float3 gbN = tGB0.Load(int3(c00, 0)).xyz * 2.0 - 1.0;
-        float gbLenSq = dot(gbN, gbN);
-        float3 n00 = (gbLenSq > 1e-6) ? (gbN * rsqrt(gbLenSq)) : float3(0.0, 1.0, 0.0);
-        uHalfGuide[dtid.xy] = uint2(asuint(raw00), PackNormal(n00));
     }
     gs_d[gtid.y][gtid.x] = dm1;
     GroupMemoryBarrierWithGroupSync();
@@ -270,7 +262,7 @@ void CS_VbaoPrefilterDepth(uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_Dispat
             gs_d[gtid.y + 2u][gtid.x],
             gs_d[gtid.y + 2u][gtid.x + 2u]);
         uint2 c3 = dtid.xy >> 2u;
-        uint2 dim3 = max(dim1 >> 2u, 1u);
+        uint2 dim3 = max(max(dim1 >> 1u, 1u) >> 1u, 1u);
         if (c3.x < dim3.x && c3.y < dim3.y) uMip3[c3] = dm3;
         gs_d[gtid.y][gtid.x] = dm3;
     }
@@ -279,7 +271,7 @@ void CS_VbaoPrefilterDepth(uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_Dispat
     if (gtid.x == 0u && gtid.y == 0u) {
         float dm4 = DepthMipFilter(gs_d[0][0], gs_d[0][4], gs_d[4][0], gs_d[4][4]);
         uint2 c4 = dtid.xy >> 3u;
-        uint2 dim4 = max(dim1 >> 3u, 1u);
+        uint2 dim4 = max(max(max(dim1 >> 1u, 1u) >> 1u, 1u) >> 1u, 1u);
         if (c4.x < dim4.x && c4.y < dim4.y) uMip4[c4] = dm4;
     }
 }
@@ -321,100 +313,168 @@ cbuffer VbaoCB : register(b0) {
 #define VBAO_STEP_COUNT   4
 #define VBAO_INV_SLICES   (1.0 / 3.0)
 #define VBAO_INV_STEPS    0.25
-#define VBAO_MIN_STEP_INC 1.25
+#define VBAO_STEP_COS     0.5
+#define VBAO_STEP_SIN     0.86602540378
 #else
 #define VBAO_SLICE_COUNT  4
-#define VBAO_STEP_COUNT   6
+#define VBAO_STEP_COUNT   4
 #define VBAO_INV_SLICES   0.25
-#define VBAO_INV_STEPS    (1.0 / 6.0)
-#define VBAO_MIN_STEP_INC 0.75
+#define VBAO_INV_STEPS    0.25
+#define VBAO_STEP_COS     0.70710678119
+#define VBAO_STEP_SIN     0.70710678119
 #endif
 
-Texture2D<float>   tDepthFull : register(t0);
-Texture2D<float>   tDepthMip  : register(t1);
-Texture2D<float4>  tGB0       : register(t2);
-Texture2D<float4>  tGB2       : register(t3);
-SamplerState       sPoint     : register(s0);
-RWTexture2D<float> uAoRaw     : register(u0);
+Texture2D<float>   tDepthFull  : register(t0);
+Texture2D<float>   tDepthPyr   : register(t1);
+Texture2D<float4>  tGB0        : register(t2);
+Texture2D<uint>    tHilbertLut : register(t3);
+SamplerState       sPoint      : register(s0);
+RWTexture2D<float> uAoRaw      : register(u0);
 
 static const float kPi = 3.14159265359;
 
-uint HilbertIndex64(uint x, uint y) {
-    uint idx = 0u;
-    [unroll]
-    for (uint curLevel = 32u; curLevel > 0u; curLevel >>= 1u) {
-        uint rx = (x & curLevel) ? 1u : 0u;
-        uint ry = (y & curLevel) ? 1u : 0u;
-        idx += curLevel * curLevel * ((3u * rx) ^ ry);
-        if (ry == 0u) {
-            if (rx == 1u) {
-                x = 63u - x;
-                y = 63u - y;
-            }
-            uint t = x; x = y; y = t;
-        }
-    }
-    return idx;
-}
-
 float2 SpatioNoise(uint2 pix) {
-    uint h = HilbertIndex64(pix.x & 63u, pix.y & 63u);
+    uint h = tHilbertLut.Load(int3(pix & 63u, 0));
     float2 n = frac(0.5 + float(h) * float2(0.75487766624669276005, 0.56984029099805326591));
     if (g_temporalActive != 0u) {
-        n = frac(n + float(g_temporalFrameIndex & 15u) * float2(0.75487766624669276005, 0.56984029099805326591));
+        n = frac(n + float(g_temporalFrameIndex & 63u) * float2(0.75487766624669276005, 0.56984029099805326591));
     }
     return n;
 }
 
-[numthreads(8, 8, 1)]
-void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
-    if (dtid.x >= g_aoResInt.x || dtid.y >= g_aoResInt.y) return;
+float ClampDepth(float d) {
+    return (d > 0.001 && d < 65000.0) ? d : 65000.0;
+}
 
-    // Exact pixel-center alignment shared with CS_VbaoDenoise and PS_VbaoUpsample:
-    // half-res texel (hx, hy) maps to full-res pixel (2*hx, 2*hy).
-    uint2 fullPix = min(dtid.xy * 2u, g_fullResInt - 1u);
+float FastAcos(float x) {
+    float a = abs(x);
+    float r = ((-0.0187293 * a + 0.0742610) * a - 0.2121144) * a + 1.5707288;
+    r *= sqrt(saturate(1.0 - a));
+    return (x >= 0.0) ? r : (kPi - r);
+}
+
+// Evaluates both + and - sides of a radial step, sharing c*ndcDir, c*uDotV, c*uDotT, and c*uDotG.
+void EvalGtaoPair(
+    bool inRadius, float c,
+    float2 sampleNdc, float2 ndcDir, float3 P_biased,
+    float r0DotV, float uDotV, float pbDotV,
+    float uDotT, float pbDotT,
+    float r0DotG, float uDotG, float pbDotG,
+    float falloffMul, float falloffAdd, float thinDeltaSq,
+    float lowH1, float lowH2,
+    float rawDP, float rawDN,
+    inout float horizonCos1, inout float horizonCos2) {
+    float2 nOff = c * ndcDir;
+    float cUdotV = c * uDotV;
+    float cUdotT = c * uDotT;
+    float cUdotG = c * uDotG;
+    float zBias = -P_biased.z;
+
+    // Positive side (+1)
+    {
+        float3 D;
+        D.xy = (sampleNdc + nOff) * rawDP - P_biased.xy;
+        D.z  = zBias - rawDP;
+        float distSq = dot(D, D);
+        bool valid = inRadius && (distSq > 1e-8) &&
+                     (rawDP * cUdotT > pbDotT) &&
+                     (rawDP * (r0DotG + cUdotG) > pbDotG);
+        float invDist = rsqrt(max(distSq, 1e-8));
+        float shc = (rawDP * (r0DotV + cUdotV) - pbDotV) * invDist;
+        // Apply thin-occluder distance bias only to foreground samples (D.z > 0 in RH view space)
+        // so floating spoilers/grass soften without weakening recessed concave crevices (D.z < 0).
+        float dzPos = max(D.z, 0.0);
+        float falloffBase = sqrt(distSq + dzPos * dzPos * thinDeltaSq);
+        float weight = saturate(falloffBase * falloffMul + falloffAdd);
+        shc = lerp(lowH1, shc, weight);
+        horizonCos1 = valid ? max(horizonCos1, shc) : horizonCos1;
+    }
+    // Negative side (-1)
+    {
+        float3 D;
+        D.xy = (sampleNdc - nOff) * rawDN - P_biased.xy;
+        D.z  = zBias - rawDN;
+        float distSq = dot(D, D);
+        bool valid = inRadius && (distSq > 1e-8) &&
+                     (rawDN * cUdotT > -pbDotT) &&
+                     (rawDN * (r0DotG - cUdotG) > pbDotG);
+        float invDist = rsqrt(max(distSq, 1e-8));
+        float shc = (rawDN * (r0DotV - cUdotV) - pbDotV) * invDist;
+        float dzPos = max(D.z, 0.0);
+        float falloffBase = sqrt(distSq + dzPos * dzPos * thinDeltaSq);
+        float weight = saturate(falloffBase * falloffMul + falloffAdd);
+        shc = lerp(lowH2, shc, weight);
+        horizonCos2 = valid ? max(horizonCos2, shc) : horizonCos2;
+    }
+}
+
+[numthreads(16, 16, 1)]
+void CS_VbaoMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_DispatchThreadID) {
+    // Conservative 16x16 pure-sky tile early-out using mip 3 of tDepthPyr (zero extra buffers).
+    if (gid.x < (g_fullResInt.x >> 4u) && gid.y < (g_fullResInt.y >> 4u)) {
+        if (tDepthPyr.Load(int3(gid.xy, 3)) > 60000.0) {
+            if (dtid.x < g_fullResInt.x && dtid.y < g_fullResInt.y) {
+                uAoRaw[dtid.xy] = 1.0;
+            }
+            return;
+        }
+    }
+
+    // Swizzle each 16x16 group into 8x4 Wave32 tiles for 2D L0/L1 depth cache locality.
+    uint flatId = gtid.y * 16u + gtid.x;
+    uint waveId = flatId >> 5u;
+    uint laneId = flatId & 31u;
+    uint2 fullPix = gid.xy * 16u + uint2(
+        ((waveId & 1u) << 3u) | (laneId & 7u),
+        ((waveId >> 1u) << 2u) | (laneId >> 3u));
+    if (fullPix.x >= g_fullResInt.x || fullPix.y >= g_fullResInt.y) return;
+
     float2 sampleUv = (float2(fullPix) + 0.5) * g_invResolution;
-
     float zC = tDepthFull.Load(int3(fullPix, 0));
     if (!isfinite(zC) || zC <= 0.01 || zC > 10000.0) {
-        uAoRaw[dtid.xy] = 1.0;
+        uAoRaw[fullPix] = 1.0;
         return;
     }
 
-    float radiusPxFull = 0.5 * g_focalLen.x * g_effectRadius * rcp(zC) * g_resolution.x;
+    float invZC = rcp(zC);
+    float radiusPxFull = 0.5 * g_focalLen.x * g_effectRadius * invZC * g_resolution.x;
     if (radiusPxFull < 1.25) {
-        uAoRaw[dtid.xy] = 1.0;
+        uAoRaw[fullPix] = 1.0;
         return;
     }
 
     float effectiveRadiusPx = min(radiusPxFull, g_maxScreenRadiusPx);
-    float invR2 = rcp(g_effectRadius * g_effectRadius);
 
-    float2 ndcScale = float2(2.0, -2.0) * g_invFocalLen;
-    float2 ndcBias  = float2(-1.0, 1.0) * g_invFocalLen;
-    float3 P = float3(sampleUv * ndcScale + ndcBias, -1.0) * zC;
-    float3 V = normalize(-P);
+    float2 ndcScale  = float2(2.0, -2.0) * g_invFocalLen;
+    float2 ndcBias   = float2(-1.0, 1.0) * g_invFocalLen;
+    float2 sampleNdc = sampleUv * ndcScale + ndcBias;
+    float3 R0 = float3(sampleNdc, -1.0);
+    float3 P = R0 * zC;
+    float r0LenSq = dot(R0, R0);
+    float invR0Len = rsqrt(r0LenSq);
+    float3 V = -R0 * invR0Len;
+    float r0DotV = -(r0LenSq * invR0Len);
 
     float3 nw = tGB0.Load(int3(fullPix, 0)).xyz * 2.0 - 1.0;
     float nwLenSq = dot(nw, nw);
     float3 N = float3(0.0, 0.0, 1.0);
     if (nwLenSq > 1e-5) {
         nw *= rsqrt(nwLenSq);
-        N = normalize(float3(
+        // Orthonormal camera rotation preserves unit length.
+        N = float3(
             dot(nw, g_viewAxisX.xyz),
             dot(nw, g_viewAxisY.xyz),
-            dot(nw, g_viewAxisZ.xyz)));
+            dot(nw, g_viewAxisZ.xyz));
     }
 
-    // Reconstruct geometric face normal from closer +/-1 depth neighbors to guard against
-    // Frostbite unlit/emissive panels (e.g. garage windows) and double-sided backfaces whose
-    // GB0 normal is perpendicular to or flipped relative to the true surface plane.
-    int2 fpI = int2(fullPix);
+    // Reconstruct geometric face normal from closer +/-1 depth neighbors via L0-cached loads to
+    // guard against unlit/emissive panels and double-sided backfaces with flipped or skewed GB0 normals.
     int2 maxF = int2(g_fullResInt) - 1;
-    float zL = tDepthFull.Load(int3(max(fpI.x - 1, 0), fpI.y, 0));
-    float zR = tDepthFull.Load(int3(min(fpI.x + 1, maxF.x), fpI.y, 0));
-    float zU = tDepthFull.Load(int3(fpI.x, max(fpI.y - 1, 0), 0));
-    float zD = tDepthFull.Load(int3(fpI.x, min(fpI.y + 1, maxF.y), 0));
+    int2 fp = int2(fullPix);
+    float zL = tDepthFull.Load(int3(max(fp.x - 1, 0), fp.y, 0));
+    float zR = tDepthFull.Load(int3(min(fp.x + 1, maxF.x), fp.y, 0));
+    float zU = tDepthFull.Load(int3(fp.x, max(fp.y - 1, 0), 0));
+    float zD = tDepthFull.Load(int3(fp.x, min(fp.y + 1, maxF.y), 0));
     float dzL = abs(zC - zL);
     float dzR = abs(zR - zC);
     float dzU = abs(zC - zU);
@@ -423,17 +483,24 @@ void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
     float minDzY = min(dzU, dzD);
     float3 nGeomSaved = N;
     bool hasGeom = false;
-    if (max(minDzX, minDzY) < 0.04 * zC) {
-        float sx = (dzR < dzL) ? 1.0 : -1.0;
-        float sy = (dzD < dzU) ? 1.0 : -1.0;
-        float zX = (dzR < dzL) ? zR : zL;
-        float zY = (dzD < dzU) ? zD : zU;
-        float2 uvX = sampleUv + float2(sx * g_invResolution.x, 0.0);
-        float2 uvY = sampleUv + float2(0.0, sy * g_invResolution.y);
+    float curvX = abs((zL + zR) - 2.0 * zC);
+    float curvY = abs((zU + zD) - 2.0 * zC);
+    float planarThresh = 0.0025 * zC;
+    if (max(minDzX, minDzY) < 0.04 * zC && curvX < planarThresh && curvY < planarThresh) {
+        float dzX = (dzR < dzL) ? (zR - zC) : (zC - zL);
+        float dzY = (dzD < dzU) ? (zD - zC) : (zC - zU);
+        float zX  = (dzR < dzL) ? zR : zL;
+        float zY  = (dzD < dzU) ? zD : zU;
+        // Exact analytic cross(dPdy, dPdx) scaled identically to g_resolution.y / max(zC, 0.05).
         float invScale = g_resolution.y * rcp(max(zC, 0.05));
-        float3 dPdx = (float3(uvX * ndcScale + ndcBias, -1.0) * zX - P) * (sx * invScale);
-        float3 dPdy = (float3(uvY * ndcScale + ndcBias, -1.0) * zY - P) * (sy * invScale);
-        float3 nGeomRaw = cross(dPdy, dPdx);
+        float aX  = ndcScale.x * g_invResolution.x * (zX * invScale);
+        float aY  = ndcScale.y * g_invResolution.y * (zY * invScale);
+        float dxS = dzX * invScale;
+        float dyS = dzY * invScale;
+        float3 nGeomRaw = float3(
+            -aY * dxS,
+            -aX * dyS,
+            -(aX * sampleNdc.y * dyS + aY * sampleNdc.x * dxS + aX * aY));
         float ngLenSq = dot(nGeomRaw, nGeomRaw);
         if (ngLenSq > 1e-8) {
             float3 nGeom = nGeomRaw * rsqrt(ngLenSq);
@@ -441,8 +508,8 @@ void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
             nGeomSaved = nGeom;
             hasGeom = true;
             // Spherical cone-clamp GB0 normal to within ~16 deg of nGeom up close (widening to 30 deg
-            // past 24 m): smooth Phong vertex normals on curved fenders stay 100% intact with zero
-            // polygon faceting, while steep wet raindrop spikes (25-45 deg) and backfaces clamp cleanly.
+            // past 24 m): smooth Phong vertex normals on curved fenders stay intact with zero polygon
+            // faceting, while steep wet raindrop spikes (25-45 deg) and backfaces clamp cleanly.
             float nDotG = dot(N, nGeom);
             float backTrust = saturate((nDotG - 0.25) * (1.0 / 0.35));
             float3 tVec = N - nGeom * nDotG;
@@ -464,175 +531,114 @@ void CS_VbaoMain(uint3 dtid : SV_DispatchThreadID) {
         NdotV = 0.05;
     }
 
-    // Frostbite GB2.w encodes matId / 255.0; matId >= 5 is backlit foliage/vegetation.
-    bool isFoliage = (tGB2.Load(int3(fullPix, 0)).w > 0.0176);
-    // Bias along the geometric surface normal when available so high-frequency raindrop/bump
-    // normal perturbations never shift the ray origin sideways into a flat panel.
-    float3 P_biased = P + (hasGeom ? nGeomSaved : N) * (zC * g_normalBias);
+    // Bias along the geometric surface normal with a tight cap so the ray origin stays anchored
+    // right at tire-to-road contact patches without self-intersecting flat wet panels.
+    float3 P_biased = P + (hasGeom ? nGeomSaved : N) * min(zC * g_normalBias, 0.06) + V * (zC * 0.0008);
+    float pbDotV = dot(P_biased, V);
+    float3 nGeomEff = hasGeom ? nGeomSaved : float3(0.0, 0.0, 0.0);
+    float r0DotG = dot(R0, nGeomEff);
+    float pbDotG = hasGeom ? dot(P_biased, nGeomSaved) : -1.0;
 
-    float2 noise = SpatioNoise(dtid.xy);
+    float2 noise = SpatioNoise(fullPix);
     float sliceJitter = noise.x;
     float stepJitter  = noise.y;
-    float bitDither   = frac(noise.x * 13.37 + noise.y * 7.13);
 
-    // Drive grazing thickness from cone-clamped NdotV (smooth across curved fender triangles while
-    // capped against wild raindrop normal tilts so thickness never wobbles or facets).
-    float grazing     = 1.0 - smoothstep(0.08, 0.50, NdotV);
+    float falloffRange = max(g_effectRadius * g_thicknessDistScale, 1e-4);
+    float falloffFrom  = g_effectRadius - falloffRange;
+    float invFalloffRange = rcp(falloffRange);
+    float falloffMul   = -invFalloffRange;
+    float falloffAdd   = falloffFrom * invFalloffRange + 1.0;
+    float thinScale    = 1.0 + g_thickness;
+    float thinDeltaSq  = thinScale * thinScale - 1.0;
 
-    float baseThin   = min(g_thickness * (1.0 + g_thicknessDistScale * zC), g_maxThickness);
-    float thinThick  = lerp(min(0.38 * g_effectRadius * (1.0 + g_thicknessDistScale * zC), 0.68), baseThin, grazing);
-    float solidThick = lerp(min(0.45 * g_effectRadius, 0.72), min(1.00 * g_effectRadius, 1.20), grazing);
-    if (isFoliage) {
-        thinThick *= 0.45;
-        solidThick = thinThick;
-    }
-
-    float contDepthThresh = 0.28 * g_effectRadius;
+    float phi0 = sliceJitter * (VBAO_INV_SLICES * kPi);
+    float cosPhi, sinPhi;
+    sincos(phi0, sinPhi, cosPhi);
 
     float visSum = 0.0;
     float weightSum = 0.0;
 
-    // Hemisphere slices x 2 sides x steps (4x6 = 48 taps static, 3x4 = 24 taps under multi-frame TAA).
-    [unroll]
+    // Hemisphere slices x 2 sides x steps (3x4 = 24 taps temporal, 4x4 = 32 taps static).
+    [loop]
     for (int slice = 0; slice < VBAO_SLICE_COUNT; ++slice) {
-        float phi = ((float(slice) + sliceJitter) * VBAO_INV_SLICES) * kPi;
-        float cosPhi, sinPhi;
-        sincos(phi, sinPhi, cosPhi);
-
-        float3 dirVec = float3(cosPhi, sinPhi, 0.0);
         float2 uvDir  = float2(cosPhi, -sinPhi) * g_invResolution;
+        float2 ndcDir = uvDir * ndcScale;
 
-        float3 orthoDir = dirVec - dot(dirVec, V) * V;
-        float3 T_slice  = orthoDir * rsqrt(max(dot(orthoDir, orthoDir), 1e-8));
-        float3 axis     = normalize(cross(T_slice, V));
+        float dirDotV = cosPhi * V.x + sinPhi * V.y;
+        float3 orthoDir = float3(cosPhi, sinPhi, 0.0) - dirDotV * V;
+        float3 T_slice  = orthoDir * rsqrt(max(1.0 - dirDotV * dirDotV, 1e-8));
 
-        float3 projN    = N - axis * dot(N, axis);
-        float  projNLen = max(length(projN), 1e-5);
-        float3 projNHat = projN * rcp(projNLen);
-        float3 T_n      = cross(projNHat, axis);
+        // Orthonormal basis {V, T_slice, axis}: projN lies in span(V, T_slice).
+        float NdotT = dot(N, T_slice);
+        float projNLenSq = NdotV * NdotV + NdotT * NdotT;
+        float invProjNLen = rsqrt(max(projNLenSq, 1e-10));
+        float projNLen = projNLenSq * invProjNLen;
 
-        float vnUnit = dot(V, projNHat);
-        float vtUnit = dot(V, T_n);
+        float cosN   = saturate(NdotV * invProjNLen);
+        float sinN   = NdotT * invProjNLen;
+        float nAbs   = FastAcos(cosN);
+        float nAngle = (sinN >= 0.0) ? nAbs : -nAbs;
 
-        uint bitmask = 0u;
+        float uDotV  = ndcDir.x * V.x + ndcDir.y * V.y;
+        float uDotT  = ndcDir.x * T_slice.x + ndcDir.y * T_slice.y;
+        float pbDotT = dot(P_biased, T_slice);
+        float uDotG  = ndcDir.x * nGeomEff.x + ndcDir.y * nGeomEff.y;
+
+        float lowHorizonCos1 = -sinN;
+        float lowHorizonCos2 =  sinN;
+        float horizonCos1    = lowHorizonCos1;
+        float horizonCos2    = lowHorizonCos2;
         float sJit = frac(stepJitter + float(slice) * 0.61803398875);
 
-        [unroll]
-        for (int sideIdx = 0; sideIdx < 2; ++sideIdx) {
-            float side = (sideIdx == 0) ? 1.0 : -1.0;
-            float horizonU = (sideIdx == 0) ? 1.0 : 0.0;
-            float2 sideUvDir = uvDir * side;
-
-            // Hoist all depth fetches ahead of the dependent bitmask loop so hardware batches
-            // texture loads instead of serializing them behind per-step continue guards.
-            float  sDistPx[VBAO_STEP_COUNT];
-            float2 sTapUv[VBAO_STEP_COUNT];
-            float  sDepth[VBAO_STEP_COUNT];
-            [unroll]
-            for (int s = 0; s < VBAO_STEP_COUNT; ++s) {
-                float t0 = (float(s) + sJit) * VBAO_INV_STEPS;
-                float dp = max(1.25 + float(s) * VBAO_MIN_STEP_INC, (t0 * t0) * effectiveRadiusPx);
-                sDistPx[s] = dp;
-                float2 uv = sampleUv + dp * sideUvDir;
-                sTapUv[s] = uv;
-                if (dp <= effectiveRadiusPx) {
-                    float rawMip = log2(max(dp * 0.25, 1.0)) - g_mipBias;
-                    if (rawMip < 0.5) {
-                        float dFull = tDepthFull.SampleLevel(sPoint, uv, 0);
-                        sDepth[s] = (dFull > 0.001 && dFull < 65000.0) ? dFull : 65000.0;
-                    } else {
-                        sDepth[s] = tDepthMip.SampleLevel(sPoint, uv, clamp(rawMip - 1.0, 0.0, 3.0));
-                    }
-                } else {
-                    sDepth[s] = 65000.0;
-                }
-            }
-
-            // March outside-in so each occluder's upper body span is known by the time
-            // we evaluate its lower contact edge, using only 3 scalar registers (zero extra fetches).
-            float prevZ  = -1e6;
-            float runFn0 = 0.0;
-            float runFt0 = 0.0;
-
-            [unroll]
-            for (int step = VBAO_STEP_COUNT - 1; step >= 0; --step) {
-                float distPx = sDistPx[step];
-                float2 tapUv = sTapUv[step];
-                float sz = sDepth[step];
-                if (distPx > effectiveRadiusPx) continue;
-
-                float3 S_front = float3(tapUv * ndcScale + ndcBias, -1.0) * sz;
-                float3 D_front = S_front - P_biased;
-                float  distSq  = dot(D_front, D_front);
-
-                float normD2 = distSq * invR2;
-                if (normD2 >= 1.0) { prevZ = -1e6; continue; }
-
-                float fnRaw = dot(D_front, projNHat);
-                // Reject samples at or behind the geometric tangent plane so wet raindrop normal
-                // maps tilting N sideways never self-occlude against flat/convex car panels.
-                if (fnRaw <= 0.0 || dot(D_front, T_slice) * side <= 0.0 ||
-                    (hasGeom && dot(D_front, nGeomSaved) <= 0.0)) {
-                    prevZ = -1e6;
-                    continue;
-                }
-
-                // Exact cosine-weighted sector mapping: u = 0.5 + 0.5 * sin(gamma)
-                float ftRaw = dot(D_front, T_n);
-
-                float spanSq = 0.0;
-                if (abs(sz - prevZ) < contDepthThresh) {
-                    float dFn = fnRaw - runFn0;
-                    float dFt = ftRaw - runFt0;
-                    spanSq = dFn * dFn + dFt * dFt;
-                } else {
-                    runFn0 = fnRaw;
-                    runFt0 = ftRaw;
-                }
-                prevZ = sz;
-
-                // Contiguous world-space occluder extent: 0.16m^2 (0.0256) -> 0.354m^2 (0.1256).
-                float solidness = saturate((spanSq - 0.0256) * 10.0);
-                float thick     = lerp(thinThick, solidThick, solidness);
-
-                float ft    = ftRaw * rsqrt(fnRaw * fnRaw + ftRaw * ftRaw);
-                float uf    = 0.5 + 0.5 * ft;
-
-                float bnRaw = fnRaw - vnUnit * thick;
-                float ub    = horizonU;
-                if (bnRaw > 0.0) {
-                    float btRaw = ftRaw - vtUnit * thick;
-                    ub = 0.5 + 0.5 * (btRaw * rsqrt(bnRaw * bnRaw + btRaw * btRaw));
-                }
-
-                // Hybrid distance falloff: linear (1 - normD2) on grounded solid grazing floors,
-                // tighter ~(1 - normD2)^1.5 curve on steep surfaces and thin floating objects.
-                float falloff = (1.0 - normD2) * (1.0 - 0.5 * normD2 * (1.0 - solidness * grazing));
-                uf = lerp(ub, uf, falloff);
-
-                float u0 = min(uf, ub);
-                float u1 = max(uf, ub);
-                if (u1 - u0 > 0.003) {
-                    uint a = (uint)clamp(u0 * 32.0 + bitDither, 0.0, 32.0);
-                    uint c = (uint)clamp(u1 * 32.0 + bitDither, 0.0, 32.0);
-                    uint mHi = (c >= 32u) ? 0xFFFFFFFFu : ((1u << c) - 1u);
-                    uint mLo = (a >= 32u) ? 0xFFFFFFFFu : ((1u << a) - 1u);
-                    bitmask |= (mHi & ~mLo);
-                }
-            }
+        {
+            float t0 = sJit * VBAO_INV_STEPS;
+            float t1 = t0 + 0.25;
+            float t2 = t0 + 0.50;
+            float t3 = t0 + 0.75;
+            float d0 = max(1.0,  (t0 * t0) * effectiveRadiusPx);
+            float d1 = max(1.75, (t1 * t1) * effectiveRadiusPx);
+            float d2 = max(2.50, (t2 * t2) * effectiveRadiusPx);
+            float d3 = max(3.25, (t3 * t3) * effectiveRadiusPx);
+            float c1 = min(d1, effectiveRadiusPx);
+            float c2 = min(d2, effectiveRadiusPx);
+            float c3 = min(d3, effectiveRadiusPx);
+            float3 m123 = clamp(log2(max(float3(d1, d2, d3) * 0.123743685, 1.0)), 0.0, 3.0);
+            float2 off0 = d0 * uvDir;
+            float2 off1 = c1 * uvDir;
+            float2 off2 = c2 * uvDir;
+            float2 off3 = c3 * uvDir;
+            float sd0P = ClampDepth(tDepthFull.SampleLevel(sPoint, sampleUv + off0, 0.0));
+            float sd0N = ClampDepth(tDepthFull.SampleLevel(sPoint, sampleUv - off0, 0.0));
+            float sd1P = tDepthPyr.SampleLevel(sPoint, sampleUv + off1, m123.x);
+            float sd1N = tDepthPyr.SampleLevel(sPoint, sampleUv - off1, m123.x);
+            float sd2P = tDepthPyr.SampleLevel(sPoint, sampleUv + off2, m123.y);
+            float sd2N = tDepthPyr.SampleLevel(sPoint, sampleUv - off2, m123.y);
+            float sd3P = tDepthPyr.SampleLevel(sPoint, sampleUv + off3, m123.z);
+            float sd3N = tDepthPyr.SampleLevel(sPoint, sampleUv - off3, m123.z);
+            EvalGtaoPair(true, d0, sampleNdc, ndcDir, P_biased, r0DotV, uDotV, pbDotV, uDotT, pbDotT, r0DotG, uDotG, pbDotG, falloffMul, falloffAdd, thinDeltaSq, lowHorizonCos1, lowHorizonCos2, sd0P, sd0N, horizonCos1, horizonCos2);
+            EvalGtaoPair(d1 <= effectiveRadiusPx, c1, sampleNdc, ndcDir, P_biased, r0DotV, uDotV, pbDotV, uDotT, pbDotT, r0DotG, uDotG, pbDotG, falloffMul, falloffAdd, thinDeltaSq, lowHorizonCos1, lowHorizonCos2, sd1P, sd1N, horizonCos1, horizonCos2);
+            EvalGtaoPair(d2 <= effectiveRadiusPx, c2, sampleNdc, ndcDir, P_biased, r0DotV, uDotV, pbDotV, uDotT, pbDotT, r0DotG, uDotG, pbDotG, falloffMul, falloffAdd, thinDeltaSq, lowHorizonCos1, lowHorizonCos2, sd2P, sd2N, horizonCos1, horizonCos2);
+            EvalGtaoPair(d3 <= effectiveRadiusPx, c3, sampleNdc, ndcDir, P_biased, r0DotV, uDotV, pbDotV, uDotT, pbDotT, r0DotG, uDotG, pbDotG, falloffMul, falloffAdd, thinDeltaSq, lowHorizonCos1, lowHorizonCos2, sd3P, sd3N, horizonCos1, horizonCos2);
         }
 
-        float sliceVis = 1.0 - float(countbits(bitmask)) * (1.0 / 32.0);
-        visSum += sliceVis * projNLen;
-        weightSum += projNLen;
+        float halfPi = 0.5 * kPi;
+        float h1 = min( FastAcos(clamp(horizonCos1, -1.0, 1.0)), nAngle + halfPi);
+        float h2 = max(-FastAcos(clamp(horizonCos2, -1.0, 1.0)), nAngle - halfPi);
+
+        float sliceVis = (2.0 * cosN + 2.0 * (h1 + h2) * sinN - cos(2.0 * h1 - nAngle) - cos(2.0 * h2 - nAngle)) * 0.25;
+        float sliceMax = cosN + nAngle * sinN;
+
+        visSum    += projNLen * sliceVis;
+        weightSum += projNLen * sliceMax;
+
+        float nextCos = cosPhi * VBAO_STEP_COS - sinPhi * VBAO_STEP_SIN;
+        float nextSin = sinPhi * VBAO_STEP_COS + cosPhi * VBAO_STEP_SIN;
+        cosPhi = nextCos;
+        sinPhi = nextSin;
     }
 
     float ao = saturate(visSum * rcp(max(weightSum, 1e-5)));
-    if (isFoliage) {
-        float farFade = saturate((zC - 12.0) * (1.0 / 45.0));
-        ao = lerp(ao, 1.0, 0.55 * farFade);
-    }
-    uAoRaw[dtid.xy] = ao;
+    uAoRaw[fullPix] = ao;
 }
 )HLSL";
 
@@ -668,13 +674,41 @@ cbuffer VbaoCB : register(b0) {
 };
 
 Texture2D<float>   tAoRaw     : register(t0);
-Texture2D<uint2>   tHalfGuide : register(t1);
-RWTexture2D<float> uAoDen     : register(u0);
+Texture2D<float>   tDepthFull : register(t1);
+Texture2D<float4>  tGB0       : register(t2);
+Texture2D<float>   tDepthPyr  : register(t3);
+#if RU_VBAO_TEMPORAL
+Texture2D<float2>  tMv        : register(t4);
+Texture2D<float>   tPrevAo    : register(t5);
+Texture2D<uint>    tPrevGuide : register(t6);
+SamplerState       sLinearClamp : register(s0);
+SamplerState       sPointClamp  : register(s1);
+#endif
 
-float3 UnpackNormal(uint p) {
-    float3 q = float3(p & 1023u, (p >> 10u) & 1023u, (p >> 20u) & 1023u) * (1.0 / 1023.0);
-    return q * 2.0 - 1.0;
+RWTexture2D<float> uOutAo     : register(u0);
+#if RU_VBAO_TEMPORAL
+RWTexture2D<uint>  uOutGuide  : register(u1);
+#endif
+
+#if RU_VBAO_TEMPORAL
+uint PackPrevGuide(float z, float3 n) {
+    uint z16 = f32tof16(clamp(z, 0.0, 65000.0));
+    float3 sn = saturate(n * 0.5 + 0.5);
+    uint qx = uint(sn.x * 31.0 + 0.5);
+    uint qy = uint(sn.y * 63.0 + 0.5);
+    uint qz = uint(sn.z * 31.0 + 0.5);
+    return z16 | (qx << 16u) | (qy << 21u) | (qz << 27u);
 }
+
+void UnpackPrevGuideDot(uint packed, float3 nC, out float z, out float ndot) {
+    z = f16tof32(packed & 0xFFFFu);
+    float3 pn = float3(
+        float((packed >> 16u) & 31u) * (2.0 / 31.0) - 1.0,
+        float((packed >> 21u) & 63u) * (2.0 / 63.0) - 1.0,
+        float((packed >> 27u) & 31u) * (2.0 / 31.0) - 1.0);
+    ndot = dot(nC, pn);
+}
+#endif
 
 static const int kTileW = 16;
 #if RU_VBAO_TEMPORAL
@@ -684,15 +718,50 @@ static const int kHalo  = 2;
 #endif
 static const int kBufW  = kTileW + 2 * kHalo; // 18 when temporal (3x3), 20 when static (5x5)
 
-groupshared float gs_ao[kBufW][kBufW];
-groupshared float gs_z[kBufW][kBufW];
-groupshared uint  gs_n[kBufW][kBufW];
-groupshared float gs_aoH[kBufW][kTileW];
+groupshared float  gs_ao[kBufW][kBufW];
+groupshared float  gs_z[kBufW][kBufW];
+groupshared float3 gs_n[kBufW][kBufW];
+groupshared float  gs_aoH[kBufW][kTileW];
 
 [numthreads(16, 16, 1)]
 void CS_VbaoDenoise(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV_DispatchThreadID) {
-    int2 tileOrigin   = int2(gid.xy) * kTileW - int2(kHalo, kHalo);
-    int2 maxAoCoord   = int2(g_aoResInt) - 1;
+    // Conservative 16x16 pure-sky tile early-out checking the 3x3 mip-3 neighborhood so halo reads
+    // across sky/geometry boundaries never skip.
+    uint2 dim4 = g_fullResInt >> 4u;
+    if (gid.x < dim4.x && gid.y < dim4.y &&
+        ((gid.x + 1u) * 16u <= g_fullResInt.x) &&
+        ((gid.y + 1u) * 16u <= g_fullResInt.y) &&
+        (gid.x + 1u < dim4.x || (g_fullResInt.x & 15u) == 0u) &&
+        (gid.y + 1u < dim4.y || (g_fullResInt.y & 15u) == 0u)) {
+        if (tDepthPyr.Load(int3(gid.xy, 3)) > 60000.0) {
+            int2 maxTile = int2(dim4) - 1;
+            int2 g = int2(gid.xy);
+            bool allSky = true;
+            [unroll]
+            for (int ty = -1; ty <= 1; ++ty) {
+                [unroll]
+                for (int tx = -1; tx <= 1; ++tx) {
+                    if (tx == 0 && ty == 0) continue;
+                    int2 nt = clamp(g + int2(tx, ty), int2(0, 0), maxTile);
+                    if (tDepthPyr.Load(int3(nt, 3)) <= 60000.0) {
+                        allSky = false;
+                    }
+                }
+            }
+            if (allSky) {
+                if (dtid.x < g_aoResInt.x && dtid.y < g_aoResInt.y) {
+#if RU_VBAO_TEMPORAL
+                    uOutGuide[dtid.xy] = PackPrevGuide(65000.0, float3(0.0, 1.0, 0.0));
+#endif
+                    uOutAo[dtid.xy] = 1.0;
+                }
+                return;
+            }
+        }
+    }
+
+    int2 tileOrigin = int2(gid.xy) * kTileW - int2(kHalo, kHalo);
+    int2 maxAoCoord = int2(g_aoResInt) - 1;
 
     uint flatId = gtid.y * 16u + gtid.x;
     [unroll]
@@ -700,16 +769,22 @@ void CS_VbaoDenoise(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3
         int ly = int(idx / uint(kBufW));
         int lx = int(idx - uint(ly * kBufW));
         int2 ac = clamp(tileOrigin + int2(lx, ly), int2(0, 0), maxAoCoord);
-        gs_ao[ly][lx] = tAoRaw.Load(int3(ac, 0));
-        uint2 guide   = tHalfGuide.Load(int3(ac, 0));
-        gs_z[ly][lx]  = asfloat(guide.x);
-        gs_n[ly][lx]  = guide.y;
+        float zIn = tDepthFull.Load(int3(ac, 0));
+        float aoIn = tAoRaw.Load(int3(ac, 0));
+        float3 gbN = tGB0.Load(int3(ac, 0)).xyz * 2.0 - 1.0;
+        float gbLenSq = dot(gbN, gbN);
+        float3 nIn = (gbLenSq > 1e-6) ? (gbN * rsqrt(gbLenSq)) : float3(0.0, 1.0, 0.0);
+        gs_z[ly][lx]  = zIn;
+        gs_ao[ly][lx] = aoIn;
+        gs_n[ly][lx]  = nIn;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    static const float kG[3] = { 1.0, 0.90, 0.50 };
+#if !RU_VBAO_TEMPORAL
+    static const float kG[3] = { 1.0, 0.85, 0.45 };
+#endif
 
-    // Stage 1: Horizontal 5-tap plane-compensated depth-chained + raindrop-safe normal bilateral blur
+    // Stage 1: Horizontal plane-compensated depth-chained + raindrop-safe normal bilateral blur
     [unroll]
     for (uint idx2 = flatId; idx2 < uint(kBufW * kTileW); idx2 += 256u) {
         int ly = int(idx2 / uint(kTileW));
@@ -720,7 +795,7 @@ void CS_VbaoDenoise(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3
         if (!isfinite(zC) || zC <= 0.01 || zC > 10000.0) {
             gs_aoH[ly][ox] = 1.0;
         } else {
-            float3 nC = UnpackNormal(gs_n[ly][lx]);
+            float3 nC = gs_n[ly][lx];
             float sharp = g_depthSharpness * rcp(max(zC, 0.5));
             float dzL = zC - gs_z[ly][lx - 1];
             float dzR = gs_z[ly][lx + 1] - zC;
@@ -730,6 +805,16 @@ void CS_VbaoDenoise(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3
             float wSum  = 1.0;
             [unroll]
             for (int side = -1; side <= 1; side += 2) {
+#if RU_VBAO_TEMPORAL
+                int sx = lx + side;
+                float zExp = zC + slopeX * float(side);
+                float dz = abs(gs_z[ly][sx] - zExp) * sharp;
+                float wZ = exp2(-dz * dz * 16.0);
+                float wN = saturate((dot(nC, gs_n[ly][sx]) - 0.35) * (1.0 / 0.45));
+                float w = 0.75 * wZ * wN;
+                aoSum += gs_ao[ly][sx] * w;
+                wSum  += w;
+#else
                 float chainZ = 1.0;
                 [unroll]
                 for (int r = 1; r <= kHalo; ++r) {
@@ -737,12 +822,13 @@ void CS_VbaoDenoise(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3
                     float zExp = zC + slopeX * float(side * r);
                     float dz = abs(gs_z[ly][sx] - zExp) * sharp;
                     float wZ = exp2(-dz * dz * 16.0);
-                    float wN = saturate((dot(nC, UnpackNormal(gs_n[ly][sx])) - 0.35) * (1.0 / 0.45));
+                    float wN = saturate((dot(nC, gs_n[ly][sx]) - 0.35) * (1.0 / 0.45));
                     chainZ = min(chainZ, wZ);
                     float w = kG[r] * chainZ * wN;
                     aoSum += gs_ao[ly][sx] * w;
                     wSum  += w;
                 }
+#endif
             }
             gs_aoH[ly][ox] = aoSum * rcp(wSum);
         }
@@ -751,17 +837,25 @@ void CS_VbaoDenoise(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3
 
     if (dtid.x >= g_aoResInt.x || dtid.y >= g_aoResInt.y) return;
 
-    // Stage 2: Vertical 5-tap plane-compensated depth-chained + raindrop-safe normal bilateral blur
+    // Stage 2: Vertical plane-compensated depth-chained + raindrop-safe normal bilateral blur
     int ox = int(gtid.x);
     int ly = int(gtid.y) + kHalo;
     int lx = ox + kHalo;
     float zC = gs_z[ly][lx];
     if (!isfinite(zC) || zC <= 0.01 || zC > 10000.0) {
-        uAoDen[dtid.xy] = 1.0;
+#if RU_VBAO_TEMPORAL
+        uOutGuide[dtid.xy] = PackPrevGuide(65000.0, float3(0.0, 1.0, 0.0));
+#endif
+        uOutAo[dtid.xy] = 1.0;
         return;
     }
 
-    float3 nC = UnpackNormal(gs_n[ly][lx]);
+#if RU_VBAO_TEMPORAL
+    // Issue tMv early so its latency overlaps with Stage 2 vertical blur and uOutGuide write.
+    float2 mv = (g_temporalReset == 0u) ? tMv.Load(int3(dtid.xy, 0)) : float2(0.0, 0.0);
+#endif
+
+    float3 nC = gs_n[ly][lx];
     float sharp = g_depthSharpness * rcp(max(zC, 0.5));
     float dzU = zC - gs_z[ly - 1][lx];
     float dzD = gs_z[ly + 1][lx] - zC;
@@ -771,6 +865,16 @@ void CS_VbaoDenoise(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3
     float wSum  = 1.0;
     [unroll]
     for (int side = -1; side <= 1; side += 2) {
+#if RU_VBAO_TEMPORAL
+        int sy = ly + side;
+        float zExp = zC + slopeY * float(side);
+        float dz = abs(gs_z[sy][lx] - zExp) * sharp;
+        float wZ = exp2(-dz * dz * 16.0);
+        float wN = saturate((dot(nC, gs_n[sy][lx]) - 0.35) * (1.0 / 0.45));
+        float w = 0.75 * wZ * wN;
+        aoSum += gs_aoH[sy][ox] * w;
+        wSum  += w;
+#else
         float chainZ = 1.0;
         [unroll]
         for (int r = 1; r <= kHalo; ++r) {
@@ -778,161 +882,96 @@ void CS_VbaoDenoise(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3
             float zExp = zC + slopeY * float(side * r);
             float dz = abs(gs_z[sy][lx] - zExp) * sharp;
             float wZ = exp2(-dz * dz * 16.0);
-            float wN = saturate((dot(nC, UnpackNormal(gs_n[sy][lx])) - 0.35) * (1.0 / 0.45));
+            float wN = saturate((dot(nC, gs_n[sy][lx]) - 0.35) * (1.0 / 0.45));
             chainZ = min(chainZ, wZ);
             float w = kG[r] * chainZ * wN;
             aoSum += gs_aoH[sy][ox] * w;
             wSum  += w;
         }
+#endif
     }
-    uAoDen[dtid.xy] = saturate(aoSum * rcp(wSum));
-}
-)HLSL";
+    float denoisedAo = saturate(aoSum * rcp(wSum));
 
-constexpr char kVbaoTemporalCsHlsl[] = R"HLSL(
-cbuffer VbaoCB : register(b0) {
-    float2 g_focalLen;
-    float2 g_invFocalLen;
-    float2 g_resolution;
-    float2 g_invResolution;
-    float2 g_aoResolution;
-    float2 g_invAoResolution;
-    float4 g_viewAxisX;
-    float4 g_viewAxisY;
-    float4 g_viewAxisZ;
-    float  g_effectRadius;
-    float  g_maxScreenRadiusPx;
-    float  g_thickness;
-    float  g_thicknessDistScale;
-    float  g_normalBias;
-    float  g_powerExponent;
-    float  g_contrast;
-    float  g_multiBounceStrength;
-    float  g_mipBias;
-    float  g_depthSharpness;
-    uint2  g_fullResInt;
-    uint2  g_aoResInt;
-    float  g_maxThickness;
-    uint   g_discardSky;
-    uint   g_temporalActive;
-    uint   g_temporalFrameIndex;
-    uint   g_temporalReset;
-    float  g_temporalPad;
-};
-
-Texture2D<float>   tCurrAo     : register(t0);
-Texture2D<uint2>   tHalfGuide  : register(t1);
-Texture2D<float2>  tMv         : register(t2);
-Texture2D<float>   tPrevAo     : register(t3);
-Texture2D<uint2>   tPrevGuide  : register(t4);
-SamplerState       sLinearClamp : register(s0);
-
-RWTexture2D<float> uOutAo      : register(u0);
-RWTexture2D<uint2> uOutGuide   : register(u1);
-
-float3 UnpackNormal(uint p) {
-    float3 q = float3(p & 1023u, (p >> 10u) & 1023u, (p >> 20u) & 1023u) * (1.0 / 1023.0);
-    return q * 2.0 - 1.0;
-}
-
-[numthreads(8, 8, 1)]
-void CS_VbaoTemporal(uint3 dtid : SV_DispatchThreadID) {
-    if (dtid.x >= g_aoResInt.x || dtid.y >= g_aoResInt.y) {
+#if RU_VBAO_TEMPORAL
+    uOutGuide[dtid.xy] = PackPrevGuide(zC, nC);
+    if (g_temporalReset != 0u || !all(isfinite(mv))) {
+        uOutAo[dtid.xy] = denoisedAo;
         return;
     }
 
-    int2 px = int2(dtid.xy);
-    int2 maxAo = int2(g_aoResInt) - 1;
-    uint2 curGuide = tHalfGuide.Load(int3(px, 0));
-    uOutGuide[dtid.xy] = curGuide;
-
-    float zC = asfloat(curGuide.x);
-    if (!isfinite(zC) || zC <= 0.01 || zC > 10000.0) {
-        uOutAo[dtid.xy] = 1.0;
+    float2 uv = (float2(dtid.xy) + 0.5) * g_invResolution;
+    float2 prevUv = uv + mv;
+    if (any(prevUv < 0.0) || any(prevUv > 1.0)) {
+        uOutAo[dtid.xy] = denoisedAo;
         return;
     }
 
-    float currAo = tCurrAo.Load(int3(px, 0));
-    float minAo = currAo;
-    float maxAoVal = currAo;
-    float m1 = 0.0;
-    float m2 = 0.0;
+    // Issue both history reads in parallel before the branchless 3x3 LDS variance clamp.
+    uint4 pg4 = tPrevGuide.GatherRed(sPointClamp, prevUv);
+    float prevAo = tPrevAo.SampleLevel(sLinearClamp, prevUv, 0.0);
 
+    float minAo = denoisedAo;
+    float maxAoVal = denoisedAo;
+    float m1 = denoisedAo;
+    float m2 = denoisedAo * denoisedAo;
+    float cnt = 1.0;
+    float zTol = 0.08 * zC;
     [unroll]
     for (int dy = -1; dy <= 1; ++dy) {
         [unroll]
         for (int dx = -1; dx <= 1; ++dx) {
-            int2 sp = clamp(px + int2(dx, dy), int2(0, 0), maxAo);
-            float v = tCurrAo.Load(int3(sp, 0));
-            minAo = min(minAo, v);
-            maxAoVal = max(maxAoVal, v);
-            m1 += v;
-            m2 += v * v;
+            if (dx == 0 && dy == 0) continue;
+            float nz = gs_z[ly + dy][lx + dx];
+            bool ok = isfinite(nz) && (nz > 0.01) && (nz <= 10000.0) && (abs(nz - zC) <= zTol);
+            float v = gs_ao[ly + dy][lx + dx];
+            float keep = ok ? 1.0 : 0.0;
+            minAo    = ok ? min(minAo, v)    : minAo;
+            maxAoVal = ok ? max(maxAoVal, v) : maxAoVal;
+            m1  += v * keep;
+            m2  += (v * v) * keep;
+            cnt += keep;
         }
     }
-    m1 *= (1.0 / 9.0);
-    m2 *= (1.0 / 9.0);
-    float sigma = sqrt(max(m2 - m1 * m1, 0.0));
-    float clampMin = max(minAo, m1 - 1.35 * sigma);
-    float clampMax = min(maxAoVal, m1 + 1.35 * sigma);
+    float invCnt = rcp(cnt);
+    float mean = m1 * invCnt;
+    float sigma = sqrt(max(m2 * invCnt - mean * mean, 0.0));
+    float clampMin = max(minAo, mean - 1.25 * sigma);
+    float clampMax = min(maxAoVal, mean + 1.25 * sigma);
 
-    if (g_temporalReset != 0u) {
-        uOutAo[dtid.xy] = currAo;
-        return;
-    }
-
-    uint2 fullPx = min(dtid.xy * 2u, g_fullResInt - 1u);
-    float2 mv = tMv.Load(int3(fullPx, 0));
-    if (!all(isfinite(mv))) {
-        uOutAo[dtid.xy] = currAo;
-        return;
-    }
-
-    float2 uv = (float2(dtid.xy) + 0.5) * g_invAoResolution;
-    float2 prevUv = uv + mv;
-    if (any(prevUv < 0.0) || any(prevUv > 1.0)) {
-        uOutAo[dtid.xy] = currAo;
-        return;
-    }
-
-    float3 nC = UnpackNormal(curGuide.y);
-    float2 pPos = prevUv * g_aoResolution - 0.5;
-    int2 pBase = int2(floor(pPos));
-
+    uint pgVals[4] = { pg4.x, pg4.y, pg4.z, pg4.w };
     float minRelDz = 10.0;
     float maxNdot = -1.0;
+    float invZ = rcp(max(zC, 0.25));
     [unroll]
-    for (int py = 0; py <= 1; ++py) {
-        [unroll]
-        for (int pxOff = 0; pxOff <= 1; ++pxOff) {
-            int2 pCoord = clamp(pBase + int2(pxOff, py), int2(0, 0), maxAo);
-            uint2 pg = tPrevGuide.Load(int3(pCoord, 0));
-            float pz = asfloat(pg.x);
-            if (pz > 0.01 && pz <= 10000.0) {
-                float relDz = abs(pz - zC) * rcp(max(zC, 0.25));
-                minRelDz = min(minRelDz, relDz);
-                maxNdot = max(maxNdot, dot(nC, UnpackNormal(pg.y)));
-            }
-        }
+    for (int gi = 0; gi < 4; ++gi) {
+        float pz;
+        float nd;
+        UnpackPrevGuideDot(pgVals[gi], nC, pz, nd);
+        bool valid = (pz > 0.01) && (pz <= 10000.0);
+        float relDz = abs(pz - zC) * invZ;
+        minRelDz = valid ? min(minRelDz, relDz) : minRelDz;
+        maxNdot  = valid ? max(maxNdot, nd)     : maxNdot;
     }
 
-    float depthReject = saturate((minRelDz - 0.04) * 8.0);
-    float normalReject = saturate((0.80 - maxNdot) * 4.0);
+    float depthReject = saturate((minRelDz - 0.035) * 10.0);
+    float normalReject = saturate((0.82 - maxNdot) * 4.5);
     float reject = saturate(max(depthReject, normalReject));
 
-    float prevAo = tPrevAo.SampleLevel(sLinearClamp, prevUv, 0.0);
     float clampedPrev = clamp(prevAo, clampMin, clampMax);
 
-    float mvPxLen = length(mv * g_aoResolution);
-    float motionReject = saturate(mvPxLen * 0.05);
-    float baseAlpha = lerp(0.16, 0.45, motionReject);
+    float mvPxLen = length(mv * g_resolution);
+    float motionReject = saturate(mvPxLen * 0.04);
+    float baseAlpha = lerp(0.18, 0.42, motionReject);
     float alpha = lerp(baseAlpha, 1.0, reject);
 
-    uOutAo[dtid.xy] = saturate(lerp(clampedPrev, currAo, alpha));
+    uOutAo[dtid.xy] = saturate(lerp(clampedPrev, denoisedAo, alpha));
+#else
+    uOutAo[dtid.xy] = denoisedAo;
+#endif
 }
 )HLSL";
 
-constexpr char kVbaoUpsamplePsHlsl[] = R"HLSL(
+constexpr char kVbaoCompositePsHlsl[] = R"HLSL(
 cbuffer VbaoCB : register(b0) {
     float2 g_focalLen;
     float2 g_invFocalLen;
@@ -963,16 +1002,8 @@ cbuffer VbaoCB : register(b0) {
     float  g_temporalPad;
 };
 
-Texture2D<float>  tAoDen     : register(t0);
-Texture2D<float>  tDepthFull : register(t1);
-Texture2D<float4> tGB0       : register(t2);
-Texture2D<float4> tGB1       : register(t3);
-Texture2D<uint2>  tHalfGuide : register(t4);
-
-float3 UnpackNormal(uint p) {
-    float3 q = float3(p & 1023u, (p >> 10u) & 1023u, (p >> 20u) & 1023u) * (1.0 / 1023.0);
-    return q * 2.0 - 1.0;
-}
+Texture2D<float>  tAo  : register(t0);
+Texture2D<float4> tGB1 : register(t1);
 
 float3 MultiBounceAO(float vis, float3 albedo) {
     float3 a =  2.0404 * albedo - 0.3324;
@@ -981,60 +1012,16 @@ float3 MultiBounceAO(float vis, float3 albedo) {
     return saturate(max(vis, ((vis * a + b) * vis + c) * vis));
 }
 
-float4 PS_VbaoUpsample(float4 pos : SV_Position) : SV_Target0 {
+float4 PS_VbaoComposite(float4 pos : SV_Position) : SV_Target0 {
     int2 fp = int2(pos.xy);
-    float zC = tDepthFull.Load(int3(fp, 0));
-    bool isSky = (!isfinite(zC) || zC <= 0.01 || zC > 10000.0);
-    if (isSky && g_discardSky != 0u) {
-        discard;
-    }
-    if (isSky) {
+    float rawVis = tAo.Load(int3(fp, 0));
+    if (rawVis >= 1.0) {
+        if (g_discardSky != 0u) {
+            discard;
+        }
         return float4(1.0, 1.0, 1.0, 1.0);
     }
-    int2 maxF = int2(g_fullResInt) - 1;
-    int sx = ((fp.x & 1) != 0) ? -1 : 1;
-    int sy = ((fp.y & 1) != 0) ? -1 : 1;
-    float zX = tDepthFull.Load(int3(clamp(fp + int2(sx, 0), int2(0, 0), maxF), 0));
-    float zY = tDepthFull.Load(int3(clamp(fp + int2(0, sy), int2(0, 0), maxF), 0));
-    float dzdx = (zX > 0.01 && zX <= 10000.0) ? ((zX - zC) * float(sx)) : 0.0;
-    float dzdy = (zY > 0.01 && zY <= 10000.0) ? ((zY - zC) * float(sy)) : 0.0;
-    if (!isfinite(dzdx) || abs(dzdx) > 0.04 * zC) dzdx = 0.0;
-    if (!isfinite(dzdy) || abs(dzdy) > 0.04 * zC) dzdy = 0.0;
 
-    float3 nCRaw = tGB0.Load(int3(fp, 0)).xyz * 2.0 - 1.0;
-    float3 nC = (dot(nCRaw, nCRaw) > 1e-6) ? normalize(nCRaw) : float3(0.0, 1.0, 0.0);
-    float sharp = g_depthSharpness * rcp(max(zC, 0.5));
-
-    int2 base = fp >> 1;
-    int2 odd  = fp & 1;
-    int2 maxH = int2(g_aoResInt) - 1;
-
-    static const int2 kOff[4] = { int2(0, 0), int2(1, 0), int2(0, 1), int2(1, 1) };
-    float wx0 = (odd.x == 0) ? 0.85 : 0.50;
-    float wx1 = 1.0 - wx0;
-    float wy0 = (odd.y == 0) ? 0.85 : 0.50;
-    float wy1 = 1.0 - wy0;
-    float bw[4] = { wx0 * wy0, wx1 * wy0, wx0 * wy1, wx1 * wy1 };
-
-    float aoSum = 0.0;
-    float wSum  = 0.0;
-    [unroll]
-    for (int i = 0; i < 4; ++i) {
-        int2 hc = clamp(base + kOff[i], int2(0, 0), maxH);
-        int2 fc = hc * 2;
-        float sAo = tAoDen.Load(int3(hc, 0));
-        uint2 guide = tHalfGuide.Load(int3(hc, 0));
-        float sZ = asfloat(guide.x);
-        float3 sN = UnpackNormal(guide.y);
-        float zExp = zC + float(fc.x - fp.x) * dzdx + float(fc.y - fp.y) * dzdy;
-        float dz = abs(sZ - zExp) * sharp;
-        float wN = saturate((dot(nC, sN) - 0.35) * (1.0 / 0.45));
-        float w = bw[i] * exp2(-dz * dz * 16.0) * wN + 1e-5;
-        aoSum += sAo * w;
-        wSum  += w;
-    }
-
-    float rawVis = saturate(aoSum * rcp(wSum));
     float3 aoRgb = rawVis.xxx;
     if (g_multiBounceStrength > 0.0) {
         float3 gb1 = tGB1.Load(int3(fp, 0)).rgb;
@@ -1084,7 +1071,6 @@ struct CapturedViewGBuffer {
     uint32_t viewIndex = 0;
     const void* gb0Tex = nullptr;
     const void* gb1Tex = nullptr;
-    const void* gb2Tex = nullptr;
 };
 
 SRWLOCK g_captureLock = SRWLOCK_INIT;
@@ -1098,8 +1084,7 @@ struct VbaoD3DResources {
     ID3D11ComputeShader*      csMainTemporal    = nullptr;
     ID3D11ComputeShader*      csDenoise         = nullptr;
     ID3D11ComputeShader*      csDenoiseTemporal = nullptr;
-    ID3D11ComputeShader*      csTemporal        = nullptr;
-    ID3D11PixelShader*        psUpsample        = nullptr;
+    ID3D11PixelShader*        psComposite       = nullptr;
     ID3D11Buffer*             cbPrefilter       = nullptr;
     ID3D11Buffer*             cbVbao            = nullptr;
     ID3D11SamplerState*       pointClamp        = nullptr;
@@ -1110,6 +1095,8 @@ struct VbaoD3DResources {
     ID3D11BlendState*         bsOpaque          = nullptr;
     ID3D11Texture2D*          blackTex          = nullptr;
     ID3D11ShaderResourceView* blackSrv          = nullptr;
+    ID3D11Texture2D*          hilbertLutTex     = nullptr;
+    ID3D11ShaderResourceView* hilbertLutSrv     = nullptr;
 
     uint32_t                  width                = 0;
     uint32_t                  height               = 0;
@@ -1118,9 +1105,6 @@ struct VbaoD3DResources {
     ID3D11Texture2D*          depthPyrTex          = nullptr;
     ID3D11ShaderResourceView* depthPyrSrv          = nullptr;
     ID3D11UnorderedAccessView* depthPyrUav[kDepthPyramidMips]{};
-    ID3D11Texture2D*          halfGuideTex         = nullptr;
-    ID3D11ShaderResourceView* halfGuideSrv         = nullptr;
-    ID3D11UnorderedAccessView* halfGuideUav        = nullptr;
     ID3D11Texture2D*          aoRawTex             = nullptr;
     ID3D11ShaderResourceView* aoRawSrv             = nullptr;
     ID3D11UnorderedAccessView* aoRawUav            = nullptr;
@@ -1131,9 +1115,9 @@ struct VbaoD3DResources {
     ID3D11Texture2D*           prevAoTex[2]{};
     ID3D11ShaderResourceView*  prevAoSrv[2]{};
     ID3D11UnorderedAccessView* prevAoUav[2]{};
-    ID3D11Texture2D*           prevHalfDepthTex[2]{};
-    ID3D11ShaderResourceView*  prevHalfDepthSrv[2]{};
-    ID3D11UnorderedAccessView* prevHalfDepthUav[2]{};
+    ID3D11Texture2D*           prevGuideTex[2]{};
+    ID3D11ShaderResourceView*  prevGuideSrv[2]{};
+    ID3D11UnorderedAccessView* prevGuideUav[2]{};
     uint32_t                   temporalCurrIdx     = 0u;
     bool                       temporalHistoryValid = false;
     int32_t                    lastDebugAoIdx      = -1;
@@ -1146,9 +1130,9 @@ const ID3D11Device* g_failedDevice = nullptr;
 
 void ReleaseResolutionTargetsLocked() noexcept {
     for (uint32_t i = 0; i < 2u; ++i) {
-        SafeRelease(g_d3d.prevHalfDepthUav[i]);
-        SafeRelease(g_d3d.prevHalfDepthSrv[i]);
-        SafeRelease(g_d3d.prevHalfDepthTex[i]);
+        SafeRelease(g_d3d.prevGuideUav[i]);
+        SafeRelease(g_d3d.prevGuideSrv[i]);
+        SafeRelease(g_d3d.prevGuideTex[i]);
         SafeRelease(g_d3d.prevAoUav[i]);
         SafeRelease(g_d3d.prevAoSrv[i]);
         SafeRelease(g_d3d.prevAoTex[i]);
@@ -1162,10 +1146,6 @@ void ReleaseResolutionTargetsLocked() noexcept {
     }
     SafeRelease(g_d3d.depthPyrSrv);
     SafeRelease(g_d3d.depthPyrTex);
-
-    SafeRelease(g_d3d.halfGuideUav);
-    SafeRelease(g_d3d.halfGuideSrv);
-    SafeRelease(g_d3d.halfGuideTex);
 
     SafeRelease(g_d3d.aoRawUav);
     SafeRelease(g_d3d.aoRawSrv);
@@ -1183,6 +1163,8 @@ void ReleaseResolutionTargetsLocked() noexcept {
 
 void ReleaseAllD3DResourcesLocked() noexcept {
     ReleaseResolutionTargetsLocked();
+    SafeRelease(g_d3d.hilbertLutSrv);
+    SafeRelease(g_d3d.hilbertLutTex);
     SafeRelease(g_d3d.blackSrv);
     SafeRelease(g_d3d.blackTex);
     SafeRelease(g_d3d.bsOpaque);
@@ -1193,8 +1175,7 @@ void ReleaseAllD3DResourcesLocked() noexcept {
     SafeRelease(g_d3d.pointClamp);
     SafeRelease(g_d3d.cbVbao);
     SafeRelease(g_d3d.cbPrefilter);
-    SafeRelease(g_d3d.psUpsample);
-    SafeRelease(g_d3d.csTemporal);
+    SafeRelease(g_d3d.psComposite);
     SafeRelease(g_d3d.csDenoiseTemporal);
     SafeRelease(g_d3d.csDenoise);
     SafeRelease(g_d3d.csMainTemporal);
@@ -1214,7 +1195,7 @@ constexpr D3D_SHADER_MACRO kMacrosVbaoTemporal[] = {
 };
 
 bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
-    if (g_d3d.device == dev && g_d3d.psUpsample != nullptr) {
+    if (g_d3d.device == dev && g_d3d.psComposite != nullptr) {
         return true;
     }
     if ((g_d3d.device != nullptr && g_d3d.device != dev) ||
@@ -1233,8 +1214,7 @@ bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
     ID3DBlob* mainTempBlob = nullptr;
     ID3DBlob* denBlob      = nullptr;
     ID3DBlob* denTempBlob  = nullptr;
-    ID3DBlob* tempBlob     = nullptr;
-    ID3DBlob* upsBlob      = nullptr;
+    ID3DBlob* compBlob     = nullptr;
 
     const bool compiled =
         CompileHlslShader("Vbao", kVbaoVsHlsl, sizeof(kVbaoVsHlsl) - 1,
@@ -1249,10 +1229,8 @@ bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
                           "CS_VbaoDenoise_Static", "CS_VbaoDenoise", "cs_5_0", denBlob, kMacrosVbaoStatic) &&
         CompileHlslShader("Vbao", kVbaoDenoiseCsHlsl, sizeof(kVbaoDenoiseCsHlsl) - 1,
                           "CS_VbaoDenoise_Temporal", "CS_VbaoDenoise", "cs_5_0", denTempBlob, kMacrosVbaoTemporal) &&
-        CompileHlslShader("Vbao", kVbaoTemporalCsHlsl, sizeof(kVbaoTemporalCsHlsl) - 1,
-                          "CS_VbaoTemporal", "CS_VbaoTemporal", "cs_5_0", tempBlob) &&
-        CompileHlslShader("Vbao", kVbaoUpsamplePsHlsl, sizeof(kVbaoUpsamplePsHlsl) - 1,
-                          "PS_VbaoUpsample", "PS_VbaoUpsample", "ps_5_0", upsBlob);
+        CompileHlslShader("Vbao", kVbaoCompositePsHlsl, sizeof(kVbaoCompositePsHlsl) - 1,
+                          "PS_VbaoComposite", "PS_VbaoComposite", "ps_5_0", compBlob);
 
     if (!compiled) {
         SafeRelease(vsBlob);
@@ -1261,8 +1239,7 @@ bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
         SafeRelease(mainTempBlob);
         SafeRelease(denBlob);
         SafeRelease(denTempBlob);
-        SafeRelease(tempBlob);
-        SafeRelease(upsBlob);
+        SafeRelease(compBlob);
         g_compileFailed = true;
         g_failedDevice  = dev;
         return false;
@@ -1275,8 +1252,7 @@ bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
     ok = ok && SUCCEEDED(dev->CreateComputeShader(mainTempBlob->GetBufferPointer(), mainTempBlob->GetBufferSize(), nullptr, &g_d3d.csMainTemporal));
     ok = ok && SUCCEEDED(dev->CreateComputeShader(denBlob->GetBufferPointer(), denBlob->GetBufferSize(), nullptr, &g_d3d.csDenoise));
     ok = ok && SUCCEEDED(dev->CreateComputeShader(denTempBlob->GetBufferPointer(), denTempBlob->GetBufferSize(), nullptr, &g_d3d.csDenoiseTemporal));
-    ok = ok && SUCCEEDED(dev->CreateComputeShader(tempBlob->GetBufferPointer(), tempBlob->GetBufferSize(), nullptr, &g_d3d.csTemporal));
-    ok = ok && SUCCEEDED(dev->CreatePixelShader(upsBlob->GetBufferPointer(), upsBlob->GetBufferSize(), nullptr, &g_d3d.psUpsample));
+    ok = ok && SUCCEEDED(dev->CreatePixelShader(compBlob->GetBufferPointer(), compBlob->GetBufferSize(), nullptr, &g_d3d.psComposite));
 
     SafeRelease(vsBlob);
     SafeRelease(prefBlob);
@@ -1284,8 +1260,7 @@ bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
     SafeRelease(mainTempBlob);
     SafeRelease(denBlob);
     SafeRelease(denTempBlob);
-    SafeRelease(tempBlob);
-    SafeRelease(upsBlob);
+    SafeRelease(compBlob);
 
     if (ok) {
         D3D11_BUFFER_DESC cbDesc{};
@@ -1364,6 +1339,45 @@ bool EnsureStaticResourcesLocked(ID3D11Device* dev) noexcept {
         ok = ok && SUCCEEDED(dev->CreateShaderResourceView(g_d3d.blackTex, nullptr, &g_d3d.blackSrv));
     }
 
+    if (ok) {
+        auto hilbertIndex64 = [](uint32_t x, uint32_t y) noexcept -> uint16_t {
+            uint32_t idx = 0u;
+            for (uint32_t curLevel = 32u; curLevel > 0u; curLevel >>= 1u) {
+                const uint32_t rx = (x & curLevel) ? 1u : 0u;
+                const uint32_t ry = (y & curLevel) ? 1u : 0u;
+                idx += curLevel * curLevel * ((3u * rx) ^ ry);
+                if (ry == 0u) {
+                    if (rx == 1u) {
+                        x = 63u - x;
+                        y = 63u - y;
+                    }
+                    const uint32_t t = x;
+                    x = y;
+                    y = t;
+                }
+            }
+            return static_cast<uint16_t>(idx);
+        };
+        uint16_t hilbertData[64u * 64u]{};
+        for (uint32_t y = 0u; y < 64u; ++y) {
+            for (uint32_t x = 0u; x < 64u; ++x) {
+                hilbertData[y * 64u + x] = hilbertIndex64(x, y);
+            }
+        }
+        D3D11_TEXTURE2D_DESC htd{};
+        htd.Width            = 64u;
+        htd.Height           = 64u;
+        htd.MipLevels        = 1u;
+        htd.ArraySize        = 1u;
+        htd.Format           = DXGI_FORMAT_R16_UINT;
+        htd.SampleDesc.Count = 1u;
+        htd.Usage            = D3D11_USAGE_IMMUTABLE;
+        htd.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
+        D3D11_SUBRESOURCE_DATA hInit{hilbertData, 64u * sizeof(uint16_t), 0u};
+        ok = ok && SUCCEEDED(dev->CreateTexture2D(&htd, &hInit, &g_d3d.hilbertLutTex));
+        ok = ok && SUCCEEDED(dev->CreateShaderResourceView(g_d3d.hilbertLutTex, nullptr, &g_d3d.hilbertLutSrv));
+    }
+
     if (!ok) {
         log::Error("Vbao: failed to create static D3D11 shaders/states.");
         ReleaseAllD3DResourcesLocked();
@@ -1387,17 +1401,17 @@ bool EnsureResolutionTargetsLocked(ID3D11Device* dev, uint32_t w, uint32_t h) no
     }
     ReleaseResolutionTargetsLocked();
 
-    const uint32_t aoW = (w + 1U) / 2U;
-    const uint32_t aoH = (h + 1U) / 2U;
+    const uint32_t aoW = w;
+    const uint32_t aoH = h;
 
     bool ok = true;
     {
         D3D11_TEXTURE2D_DESC td{};
-        td.Width            = aoW;
-        td.Height           = aoH;
+        td.Width            = (std::max)(w >> 1u, 1u);
+        td.Height           = (std::max)(h >> 1u, 1u);
         td.MipLevels        = kDepthPyramidMips;
         td.ArraySize        = 1;
-        td.Format           = DXGI_FORMAT_R16_FLOAT;
+        td.Format           = DXGI_FORMAT_R32_FLOAT;
         td.SampleDesc.Count = 1;
         td.Usage            = D3D11_USAGE_DEFAULT;
         td.BindFlags        = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
@@ -1405,29 +1419,14 @@ bool EnsureResolutionTargetsLocked(ID3D11Device* dev, uint32_t w, uint32_t h) no
         ok = ok && SUCCEEDED(dev->CreateShaderResourceView(g_d3d.depthPyrTex, nullptr, &g_d3d.depthPyrSrv));
         for (uint32_t m = 0; ok && m < kDepthPyramidMips; ++m) {
             D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
-            ud.Format             = DXGI_FORMAT_R16_FLOAT;
+            ud.Format             = DXGI_FORMAT_R32_FLOAT;
             ud.ViewDimension      = D3D11_UAV_DIMENSION_TEXTURE2D;
             ud.Texture2D.MipSlice = m;
             ok = ok && SUCCEEDED(dev->CreateUnorderedAccessView(g_d3d.depthPyrTex, &ud, &g_d3d.depthPyrUav[m]));
         }
     }
 
-    if (ok) {
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width            = aoW;
-        td.Height           = aoH;
-        td.MipLevels        = 1;
-        td.ArraySize        = 1;
-        td.Format           = DXGI_FORMAT_R32G32_UINT;
-        td.SampleDesc.Count = 1;
-        td.Usage            = D3D11_USAGE_DEFAULT;
-        td.BindFlags        = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-        ok = ok && SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &g_d3d.halfGuideTex));
-        ok = ok && SUCCEEDED(dev->CreateShaderResourceView(g_d3d.halfGuideTex, nullptr, &g_d3d.halfGuideSrv));
-        ok = ok && SUCCEEDED(dev->CreateUnorderedAccessView(g_d3d.halfGuideTex, nullptr, &g_d3d.halfGuideUav));
-    }
-
-    auto createHalfR8 = [&](ID3D11Texture2D*& tex, ID3D11ShaderResourceView*& srv, ID3D11UnorderedAccessView*& uav) {
+    auto createFullR8 = [&](ID3D11Texture2D*& tex, ID3D11ShaderResourceView*& srv, ID3D11UnorderedAccessView*& uav) {
         D3D11_TEXTURE2D_DESC td{};
         td.Width            = aoW;
         td.Height           = aoH;
@@ -1442,29 +1441,29 @@ bool EnsureResolutionTargetsLocked(ID3D11Device* dev, uint32_t w, uint32_t h) no
         ok = ok && SUCCEEDED(dev->CreateUnorderedAccessView(tex, nullptr, &uav));
     };
 
-    if (ok) createHalfR8(g_d3d.aoRawTex, g_d3d.aoRawSrv, g_d3d.aoRawUav);
-    if (ok) createHalfR8(g_d3d.aoDenTex, g_d3d.aoDenSrv, g_d3d.aoDenUav);
+    if (ok) createFullR8(g_d3d.aoRawTex, g_d3d.aoRawSrv, g_d3d.aoRawUav);
+    if (ok) createFullR8(g_d3d.aoDenTex, g_d3d.aoDenSrv, g_d3d.aoDenUav);
 
     for (uint32_t i = 0; i < 2u && ok; ++i) {
-        createHalfR8(g_d3d.prevAoTex[i], g_d3d.prevAoSrv[i], g_d3d.prevAoUav[i]);
+        createFullR8(g_d3d.prevAoTex[i], g_d3d.prevAoSrv[i], g_d3d.prevAoUav[i]);
         if (ok) {
             D3D11_TEXTURE2D_DESC td{};
             td.Width            = aoW;
             td.Height           = aoH;
             td.MipLevels        = 1;
             td.ArraySize        = 1;
-            td.Format           = DXGI_FORMAT_R32G32_UINT;
+            td.Format           = DXGI_FORMAT_R32_UINT;
             td.SampleDesc.Count = 1;
             td.Usage            = D3D11_USAGE_DEFAULT;
             td.BindFlags        = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-            ok = ok && SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &g_d3d.prevHalfDepthTex[i]));
-            ok = ok && SUCCEEDED(dev->CreateShaderResourceView(g_d3d.prevHalfDepthTex[i], nullptr, &g_d3d.prevHalfDepthSrv[i]));
-            ok = ok && SUCCEEDED(dev->CreateUnorderedAccessView(g_d3d.prevHalfDepthTex[i], nullptr, &g_d3d.prevHalfDepthUav[i]));
+            ok = ok && SUCCEEDED(dev->CreateTexture2D(&td, nullptr, &g_d3d.prevGuideTex[i]));
+            ok = ok && SUCCEEDED(dev->CreateShaderResourceView(g_d3d.prevGuideTex[i], nullptr, &g_d3d.prevGuideSrv[i]));
+            ok = ok && SUCCEEDED(dev->CreateUnorderedAccessView(g_d3d.prevGuideTex[i], nullptr, &g_d3d.prevGuideUav[i]));
         }
     }
 
     if (!ok) {
-        log::Error("Vbao: failed to allocate %ux%u (half %ux%u) scratch targets.", w, h, aoW, aoH);
+        log::Error("Vbao: failed to allocate %ux%u full-res scratch targets.", w, h);
         ReleaseResolutionTargetsLocked();
         return false;
     }
@@ -1481,7 +1480,7 @@ bool EnsureResolutionTargetsLocked(ID3D11Device* dev, uint32_t w, uint32_t h) no
 // ============================================================================
 
 using ScopedD3D11State = ScopedD3dState<SavedCombinedD3dState<
-    D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, kUpsampleSrvCount, 1u, 1u, 5u, kPrefilterUavCount, 1u, 1u, 0u, 0u, true, true>>;
+    D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, kUpsampleSrvCount, 1u, 1u, 7u, kPrefilterUavCount, 2u, 1u, 0u, 0u, true, true>>;
 
 // ============================================================================
 // SEH Input Extraction from WorldRendererView & HbaoDrawParams
@@ -1509,7 +1508,6 @@ bool CaptureViewGBuffersSeh(uintptr_t viewAddr, CapturedViewGBuffer& out) noexce
         out.viewIndex = *reinterpret_cast<const uint32_t*>(viewAddr + kOffViewIndex);
         out.gb0Tex    = *reinterpret_cast<const void* const*>(viewAddr + kOffViewGB0Tex);
         out.gb1Tex    = *reinterpret_cast<const void* const*>(viewAddr + kOffViewGB1Tex);
-        out.gb2Tex    = *reinterpret_cast<const void* const*>(viewAddr + kOffViewGB2Tex);
         out.valid     = ru::seh::IsPlausibleUserPtr(reinterpret_cast<uintptr_t>(out.gb0Tex));
         return out.valid;
     } __except (ru::seh::RecordFaultFilter(g_vbaoSehFault, GetExceptionCode())) {
@@ -1525,7 +1523,6 @@ struct VbaoDrawInputs {
     ID3D11ShaderResourceView* depthSrv     = nullptr;
     ID3D11ShaderResourceView* gb0Srv       = nullptr;
     ID3D11ShaderResourceView* gb1Srv       = nullptr;
-    ID3D11ShaderResourceView* gb2Srv       = nullptr;
     float                     viewMat[16]{};
     float                     fovY          = 1.0f;
     bool                      multiplyBlend = true;
@@ -1572,7 +1569,6 @@ bool ExtractVbaoInputsSeh(
         out.depthSrv      = depthSrv;
         out.gb0Srv        = gb0Srv;
         out.gb1Srv        = ReadTextureSrvSeh(captured.gb1Tex);
-        out.gb2Srv        = ReadTextureSrvSeh(captured.gb2Tex);
         std::memcpy(out.viewMat, reinterpret_cast<const void*>(paramsAddr + kOffHbaoViewMatrix), sizeof(out.viewMat));
         out.fovY          = *reinterpret_cast<const float*>(paramsAddr + kOffHbaoFovY);
         out.multiplyBlend = (*reinterpret_cast<const uint8_t*>(paramsAddr + kOffHbaoMultiplyBlend) != 0U);
@@ -1650,8 +1646,7 @@ bool AcquireVbaoSnapshot(
         snap.csMainTemporal->AddRef();
         snap.csDenoise->AddRef();
         snap.csDenoiseTemporal->AddRef();
-        snap.csTemporal->AddRef();
-        snap.psUpsample->AddRef();
+        snap.psComposite->AddRef();
         snap.cbPrefilter->AddRef();
         snap.cbVbao->AddRef();
         snap.pointClamp->AddRef();
@@ -1661,12 +1656,11 @@ bool AcquireVbaoSnapshot(
         snap.bsMultiply->AddRef();
         snap.bsOpaque->AddRef();
         snap.blackSrv->AddRef();
+        snap.hilbertLutSrv->AddRef();
         snap.depthPyrSrv->AddRef();
         for (uint32_t m = 0; m < kDepthPyramidMips; ++m) {
             snap.depthPyrUav[m]->AddRef();
         }
-        snap.halfGuideSrv->AddRef();
-        snap.halfGuideUav->AddRef();
         snap.aoRawSrv->AddRef();
         snap.aoRawUav->AddRef();
         snap.aoDenSrv->AddRef();
@@ -1674,8 +1668,8 @@ bool AcquireVbaoSnapshot(
         for (uint32_t i = 0; i < 2u; ++i) {
             snap.prevAoSrv[i]->AddRef();
             snap.prevAoUav[i]->AddRef();
-            snap.prevHalfDepthSrv[i]->AddRef();
-            snap.prevHalfDepthUav[i]->AddRef();
+            snap.prevGuideSrv[i]->AddRef();
+            snap.prevGuideUav[i]->AddRef();
         }
         ready = true;
     }
@@ -1687,8 +1681,8 @@ struct VbaoSnapshotGuard {
     VbaoD3DResources& s;
     ~VbaoSnapshotGuard() noexcept {
         for (uint32_t i = 0; i < 2u; ++i) {
-            SafeRelease(s.prevHalfDepthUav[i]);
-            SafeRelease(s.prevHalfDepthSrv[i]);
+            SafeRelease(s.prevGuideUav[i]);
+            SafeRelease(s.prevGuideSrv[i]);
             SafeRelease(s.prevAoUav[i]);
             SafeRelease(s.prevAoSrv[i]);
         }
@@ -1696,12 +1690,11 @@ struct VbaoSnapshotGuard {
         SafeRelease(s.aoDenSrv);
         SafeRelease(s.aoRawUav);
         SafeRelease(s.aoRawSrv);
-        SafeRelease(s.halfGuideUav);
-        SafeRelease(s.halfGuideSrv);
         for (uint32_t m = 0; m < kDepthPyramidMips; ++m) {
             SafeRelease(s.depthPyrUav[m]);
         }
         SafeRelease(s.depthPyrSrv);
+        SafeRelease(s.hilbertLutSrv);
         SafeRelease(s.blackSrv);
         SafeRelease(s.bsOpaque);
         SafeRelease(s.bsMultiply);
@@ -1711,8 +1704,7 @@ struct VbaoSnapshotGuard {
         SafeRelease(s.pointClamp);
         SafeRelease(s.cbVbao);
         SafeRelease(s.cbPrefilter);
-        SafeRelease(s.psUpsample);
-        SafeRelease(s.csTemporal);
+        SafeRelease(s.psComposite);
         SafeRelease(s.csDenoiseTemporal);
         SafeRelease(s.csDenoise);
         SafeRelease(s.csMainTemporal);
@@ -1745,8 +1737,10 @@ bool BuildVbaoConstantBuffers(
     const float rawPower    = fb::SanitizeFinite(in.hbaoPowerExp, 1.0f);
 
     prefCb = {};
-    prefCb.fullRes[0] = w;
-    prefCb.fullRes[1] = h;
+    prefCb.fullRes[0]    = w;
+    prefCb.fullRes[1]    = h;
+    prefCb.invFullRes[0] = 1.0f / static_cast<float>(w);
+    prefCb.invFullRes[1] = 1.0f / static_cast<float>(h);
 
     vbaoCb = {};
     vbaoCb.focalLen[0]        = focalLenX;
@@ -1767,17 +1761,17 @@ bool BuildVbaoConstantBuffers(
     vbaoCb.viewAxisY[0] = in.viewMat[1]; vbaoCb.viewAxisY[1] = in.viewMat[5]; vbaoCb.viewAxisY[2] = in.viewMat[9];  vbaoCb.viewAxisY[3] = 0.0f;
     vbaoCb.viewAxisZ[0] = in.viewMat[2]; vbaoCb.viewAxisZ[1] = in.viewMat[6]; vbaoCb.viewAxisZ[2] = in.viewMat[10]; vbaoCb.viewAxisZ[3] = 0.0f;
 
-    vbaoCb.effectRadius        = std::clamp(rawRadius, 0.75f, 2.5f);
-    vbaoCb.maxScreenRadiusPx   = static_cast<float>(w) * 0.08f;
-    vbaoCb.thickness           = 0.25f * vbaoCb.effectRadius;
-    vbaoCb.thicknessDistScale  = 0.015f;
-    vbaoCb.maxThickness        = 0.55f * vbaoCb.effectRadius;
-    vbaoCb.normalBias          = 0.0022f;
+    vbaoCb.effectRadius        = std::clamp(rawRadius * 0.78f, 0.65f, 1.25f);
+    vbaoCb.maxScreenRadiusPx   = static_cast<float>(w) * 0.045f;
+    vbaoCb.thickness           = 0.65f; // XeGTAO foreground thinOccluderCompensation (D.z > 0)
+    vbaoCb.thicknessDistScale  = 0.78f; // XeGTAO falloffRange ratio of effectRadius
+    vbaoCb.maxThickness        = 0.0f;  // Unused; kept to preserve VbaoCB layout
+    vbaoCb.normalBias          = 0.0010f;
     // Fold Frostbite's HbaoContrast + HbaoPowerExponent into a monotonic power curve (never linear
     // subtraction 1 - (1 - vis) * contrast, which clips valid cosine-weighted crevices to 0.0).
     const float normContrast   = std::clamp(rawContrast * 0.82f, 0.9f, 1.6f);
     const float clampedPower   = std::clamp(rawPower, 0.85f, 1.6f);
-    vbaoCb.powerExponent       = std::clamp(clampedPower * (0.45f + 0.55f * normContrast), 0.85f, 1.65f);
+    vbaoCb.powerExponent       = std::clamp(clampedPower * (0.42f + 0.45f * normContrast), 0.85f, 1.02f);
     vbaoCb.contrast            = normContrast;
     vbaoCb.multiBounceStrength = (in.gb1Srv != nullptr) ? 0.85f : 0.0f;
     vbaoCb.mipBias             = 0.5f;
@@ -1788,7 +1782,7 @@ bool BuildVbaoConstantBuffers(
     vbaoCb.aoResInt[1]          = aoH;
     vbaoCb.discardSky           = in.multiplyBlend ? 1u : 0u;
     vbaoCb.temporalActive       = multiFrameTaa ? 1u : 0u;
-    vbaoCb.temporalFrameIndex   = multiFrameTaa ? (temporalFrameIdx & 15u) : 0u;
+    vbaoCb.temporalFrameIndex   = multiFrameTaa ? (temporalFrameIdx & 63u) : 0u;
     vbaoCb.temporalReset        = temporalReset ? 1u : 0u;
     vbaoCb.temporalPad          = 0.0f;
     return true;
@@ -1801,92 +1795,88 @@ ID3D11ShaderResourceView* DispatchVbaoComputePasses(
     uint32_t h,
     ID3D11ShaderResourceView* depthSrv,
     ID3D11ShaderResourceView* gb0Srv,
-    ID3D11ShaderResourceView* gb2Srv,
-    bool multiFrameTaa,
     bool runTemporalPass,
     ID3D11ShaderResourceView* mvSrv,
     uint32_t readIdx,
     uint32_t writeIdx) noexcept {
-    ID3D11ShaderResourceView*  const nullSrvs[5]{};
+    ID3D11ShaderResourceView*  const nullSrvs[7]{};
     ID3D11UnorderedAccessView* const nullUavs[kPrefilterUavCount]{};
-    ID3D11Buffer*              const nullCb[1]   = {nullptr};
-    ID3D11SamplerState*        const nullSamp[1] = {nullptr};
+    ID3D11Buffer*              const nullCb[1]    = {nullptr};
+    ID3D11SamplerState*        const nullSamps[2]{};
     UINT keepCounts[kPrefilterUavCount];
     for (UINT& kc : keepCounts) kc = ~0u;
 
-    // Pass 1 (CS): 1-Dispatch 4-Mip Half-Res Depth Pyramid + Packed Half-Res Depth/Normal Guide
-    ID3D11ShaderResourceView* prefSrvs[2] = { depthSrv, gb0Srv };
+    // Pass 1 (CS): 1-Dispatch 4-Mip Half-Res Linear Depth Pyramid (1/2..1/16)
     ID3D11UnorderedAccessView* prefUavs[kPrefilterUavCount] = {
         snap.depthPyrUav[0],
         snap.depthPyrUav[1],
         snap.depthPyrUav[2],
         snap.depthPyrUav[3],
-        snap.halfGuideUav,
     };
     d3dCtx->CSSetShader(snap.csPrefilter, nullptr, 0);
     d3dCtx->CSSetConstantBuffers(0, 1, &snap.cbPrefilter);
-    d3dCtx->CSSetShaderResources(0, 2, prefSrvs);
+    d3dCtx->CSSetSamplers(0, 1, &snap.pointClamp);
+    d3dCtx->CSSetShaderResources(0, 1, &depthSrv);
     d3dCtx->CSSetUnorderedAccessViews(0, kPrefilterUavCount, prefUavs, keepCounts);
     d3dCtx->Dispatch((w + 15U) / 16U, (h + 15U) / 16U, 1U);
 
-    // Pass 2 (CS): Pixel-Aligned Half-Res Cosine-Weighted VBAO (3x4 under multi-frame TAA, 4x6 otherwise)
+    // Pass 2 (CS): Full-Res XeGTAO Horizon Integration (3x4 temporal, 4x4 static)
     d3dCtx->CSSetUnorderedAccessViews(0, kPrefilterUavCount, nullUavs, keepCounts);
-    d3dCtx->CSSetShader(multiFrameTaa ? snap.csMainTemporal : snap.csMain, nullptr, 0);
+    d3dCtx->CSSetShader(runTemporalPass ? snap.csMainTemporal : snap.csMain, nullptr, 0);
     d3dCtx->CSSetConstantBuffers(0, 1, &snap.cbVbao);
     d3dCtx->CSSetSamplers(0, 1, &snap.pointClamp);
     ID3D11ShaderResourceView* mainSrvs[4] = {
         depthSrv,
         snap.depthPyrSrv,
         gb0Srv,
-        gb2Srv ? gb2Srv : snap.blackSrv,
+        snap.hilbertLutSrv,
     };
     d3dCtx->CSSetShaderResources(0, 4, mainSrvs);
     d3dCtx->CSSetUnorderedAccessViews(0, 1, &snap.aoRawUav, keepCounts);
-    d3dCtx->Dispatch((snap.aoWidth + 7U) / 8U, (snap.aoHeight + 7U) / 8U, 1U);
-
-    // Pass 3 (CS): Single-Dispatch LDS Chained Depth+Normal Bilateral Denoise (3x3 under multi-frame TAA, 5x5 otherwise)
-    d3dCtx->CSSetUnorderedAccessViews(0, 1, nullUavs, keepCounts);
-    d3dCtx->CSSetShader(multiFrameTaa ? snap.csDenoiseTemporal : snap.csDenoise, nullptr, 0);
-    ID3D11ShaderResourceView* denSrvs[4] = {
-        snap.aoRawSrv,
-        snap.halfGuideSrv,
-        nullptr,
-        nullptr,
-    };
-    d3dCtx->CSSetShaderResources(0, 4, denSrvs);
-    d3dCtx->CSSetUnorderedAccessViews(0, 1, &snap.aoDenUav, keepCounts);
     d3dCtx->Dispatch((snap.aoWidth + 15U) / 16U, (snap.aoHeight + 15U) / 16U, 1U);
 
+    // Pass 3 (CS): Full-Res LDS Bilateral Denoise (fused with temporal accumulation when active)
+    d3dCtx->CSSetUnorderedAccessViews(0, 1, nullUavs, keepCounts);
     ID3D11ShaderResourceView* finalAoSrv = snap.aoDenSrv;
-
-    // Pass 3.5 (CS): Half-Res Temporal AO Reprojection & 3x3 Neighborhood Clamp (multi-frame TAA only)
     if (runTemporalPass && mvSrv != nullptr) {
-        d3dCtx->CSSetUnorderedAccessViews(0, 1, nullUavs, keepCounts);
-        d3dCtx->CSSetShaderResources(0, 5, nullSrvs);
-        d3dCtx->CSSetShader(snap.csTemporal, nullptr, 0);
-        d3dCtx->CSSetSamplers(0, 1, &snap.linearClamp);
-        ID3D11ShaderResourceView* tempSrvs[5] = {
-            snap.aoDenSrv,
-            snap.halfGuideSrv,
+        d3dCtx->CSSetShader(snap.csDenoiseTemporal, nullptr, 0);
+        ID3D11SamplerState* denSamps[2] = { snap.linearClamp, snap.pointClamp };
+        d3dCtx->CSSetSamplers(0, 2, denSamps);
+        ID3D11ShaderResourceView* denTempSrvs[7] = {
+            snap.aoRawSrv,
+            depthSrv,
+            gb0Srv,
+            snap.depthPyrSrv,
             mvSrv,
             snap.prevAoSrv[readIdx],
-            snap.prevHalfDepthSrv[readIdx],
+            snap.prevGuideSrv[readIdx],
         };
-        ID3D11UnorderedAccessView* tempUavs[2] = {
+        ID3D11UnorderedAccessView* denTempUavs[2] = {
             snap.prevAoUav[writeIdx],
-            snap.prevHalfDepthUav[writeIdx],
+            snap.prevGuideUav[writeIdx],
         };
-        d3dCtx->CSSetShaderResources(0, 5, tempSrvs);
-        d3dCtx->CSSetUnorderedAccessViews(0, 2, tempUavs, keepCounts);
-        d3dCtx->Dispatch((snap.aoWidth + 7U) / 8U, (snap.aoHeight + 7U) / 8U, 1U);
+        d3dCtx->CSSetShaderResources(0, 7, denTempSrvs);
+        d3dCtx->CSSetUnorderedAccessViews(0, 2, denTempUavs, keepCounts);
+        d3dCtx->Dispatch((snap.aoWidth + 15U) / 16U, (snap.aoHeight + 15U) / 16U, 1U);
         finalAoSrv = snap.prevAoSrv[writeIdx];
+    } else {
+        d3dCtx->CSSetShader(snap.csDenoise, nullptr, 0);
+        ID3D11ShaderResourceView* denSrvs[4] = {
+            snap.aoRawSrv,
+            depthSrv,
+            gb0Srv,
+            snap.depthPyrSrv,
+        };
+        d3dCtx->CSSetShaderResources(0, 4, denSrvs);
+        d3dCtx->CSSetUnorderedAccessViews(0, 1, &snap.aoDenUav, keepCounts);
+        d3dCtx->Dispatch((snap.aoWidth + 15U) / 16U, (snap.aoHeight + 15U) / 16U, 1U);
     }
 
     // Cleanly unbind all CS state before single CS -> PS transition
     d3dCtx->CSSetUnorderedAccessViews(0, 2, nullUavs, keepCounts);
-    d3dCtx->CSSetShaderResources(0, 5, nullSrvs);
+    d3dCtx->CSSetShaderResources(0, 7, nullSrvs);
     d3dCtx->CSSetConstantBuffers(0, 1, nullCb);
-    d3dCtx->CSSetSamplers(0, 1, nullSamp);
+    d3dCtx->CSSetSamplers(0, 2, nullSamps);
     d3dCtx->CSSetShader(nullptr, nullptr, 0);
     return finalAoSrv;
 }
@@ -1906,7 +1896,7 @@ bool RenderVbao(const VbaoDrawInputs& in) noexcept {
     const bool runTemporalPass =
         multiFrameTaa && mvRes.valid && (mvRes.mvSrv != nullptr) &&
         (mvRes.width == w) && (mvRes.height == h);
-    const uint32_t temporalFrameIdx = multiFrameTaa ? (ru::display::GetTemporalFrameIndex() & 15u) : 0u;
+    const uint32_t temporalFrameIdx = multiFrameTaa ? (ru::display::GetTemporalFrameIndex() & 63u) : 0u;
 
     ID3D11Device* dev = nullptr;
     in.d3dCtx->GetDevice(&dev);
@@ -1932,7 +1922,7 @@ bool RenderVbao(const VbaoDrawInputs& in) noexcept {
     VbaoCB      vbaoCb{};
     if (!BuildVbaoConstantBuffers(
             w, h, snap.aoWidth, snap.aoHeight, in,
-            multiFrameTaa, temporalFrameIdx, temporalReset, prefCb, vbaoCb)) {
+            runTemporalPass, temporalFrameIdx, temporalReset, prefCb, vbaoCb)) {
         return false;
     }
 
@@ -1958,11 +1948,11 @@ bool RenderVbao(const VbaoDrawInputs& in) noexcept {
     in.d3dCtx->PSSetShaderResources(0, kUpsampleSrvCount, nullSrvs);
 
     ID3D11ShaderResourceView* const finalAoSrv = DispatchVbaoComputePasses(
-        in.d3dCtx, snap, w, h, in.depthSrv, in.gb0Srv, in.gb2Srv,
-        multiFrameTaa, runTemporalPass, mvRes.mvSrv, readIdx, writeIdx);
+        in.d3dCtx, snap, w, h, in.depthSrv, in.gb0Srv,
+        runTemporalPass, mvRes.mvSrv, readIdx, writeIdx);
 
     // ------------------------------------------------------------------------
-    // Pass 4 (PS): Full-Res Joint-Bilateral Upsample + Jimenez Multi-Bounce Composite
+    // Pass 4 (PS): Full-Res Jimenez Multi-Bounce Composite
     // ------------------------------------------------------------------------
     ID3D11RenderTargetView* dstRtv = in.dstRtv;
     in.d3dCtx->OMSetRenderTargets(1, &dstRtv, nullptr);
@@ -1987,25 +1977,22 @@ bool RenderVbao(const VbaoDrawInputs& in) noexcept {
     in.d3dCtx->OMSetBlendState(in.multiplyBlend ? snap.bsMultiply : snap.bsOpaque, kBlendFactor, 0xFFFFFFFFU);
 
     in.d3dCtx->VSSetShader(snap.vs, nullptr, 0);
-    in.d3dCtx->PSSetShader(snap.psUpsample, nullptr, 0);
+    in.d3dCtx->PSSetShader(snap.psComposite, nullptr, 0);
     in.d3dCtx->PSSetConstantBuffers(0, 1, &snap.cbVbao);
     ID3D11ShaderResourceView* upsSrvs[kUpsampleSrvCount] = {
         finalAoSrv,
-        in.depthSrv,
-        in.gb0Srv,
         in.gb1Srv ? in.gb1Srv : snap.blackSrv,
-        snap.halfGuideSrv,
     };
     in.d3dCtx->PSSetShaderResources(0, kUpsampleSrvCount, upsSrvs);
     in.d3dCtx->Draw(3, 0);
 
     const int prevLogged = g_lastLoggedState.exchange(1, std::memory_order_acq_rel);
     if (prevLogged != 1) {
-        log::Info("Vbao: active (%ux%u, half %ux%u %s, multiBounce=%d, R=%.2f, pow=%.2f).",
-                  w, h, snap.aoWidth, snap.aoHeight,
-                  multiFrameTaa ? "3x4+LDS3x3 TAA" : "4x6+LDS5x5",
+        log::Info("Vbao: active (full-res %ux%u %s, multiBounce=%d, R=%.2f, thick=%.2f, pow=%.2f).",
+                  w, h,
+                  runTemporalPass ? "3x4+LDS3x3 TAA" : "4x4+LDS5x5",
                   (in.gb1Srv != nullptr) ? 1 : 0,
-                  vbaoCb.effectRadius, vbaoCb.powerExponent);
+                  vbaoCb.effectRadius, vbaoCb.thickness, vbaoCb.powerExponent);
     }
     return true;
 }
@@ -2353,10 +2340,8 @@ void InstallVbao() noexcept {
                               "CS_VbaoDenoise_Static", "CS_VbaoDenoise", "cs_5_0", kMacrosVbaoStatic, kD3dCompileOptLevel3, enabled);
     PrecompileHlslShaderAsync("Vbao", kVbaoDenoiseCsHlsl, sizeof(kVbaoDenoiseCsHlsl) - 1,
                               "CS_VbaoDenoise_Temporal", "CS_VbaoDenoise", "cs_5_0", kMacrosVbaoTemporal, kD3dCompileOptLevel3, enabled);
-    PrecompileHlslShaderAsync("Vbao", kVbaoTemporalCsHlsl, sizeof(kVbaoTemporalCsHlsl) - 1,
-                              "CS_VbaoTemporal", "CS_VbaoTemporal", "cs_5_0", nullptr, kD3dCompileOptLevel3, enabled);
-    PrecompileHlslShaderAsync("Vbao", kVbaoUpsamplePsHlsl, sizeof(kVbaoUpsamplePsHlsl) - 1,
-                              "PS_VbaoUpsample", "PS_VbaoUpsample", "ps_5_0", nullptr, kD3dCompileOptLevel3, enabled);
+    PrecompileHlslShaderAsync("Vbao", kVbaoCompositePsHlsl, sizeof(kVbaoCompositePsHlsl) - 1,
+                              "PS_VbaoComposite", "PS_VbaoComposite", "ps_5_0", nullptr, kD3dCompileOptLevel3, enabled);
 
     log::Info("Vbao: hooked drawView(HBAO) @ 0x%llX, drawHbao @ 0x%llX (enabled=%d).",
               static_cast<unsigned long long>(kAddrDrawViewHbaoMid),
