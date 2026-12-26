@@ -405,11 +405,13 @@ float4 PS_FastC2_4Tap(PSIn inp) : SV_Target0 {
     float rad = 1.15 * invRes;
     float acc = 0.0;
 #if RU_TEMPORAL_TAA
-    float phi = TemporalIgnPhase(inp.svPos.xy) * 6.28318530718;
-    float sPhi, cPhi;
+    float  phi = TemporalIgnPhase(inp.svPos.xy) * 6.28318530718;
+    float  sPhi, cPhi;
     sincos(phi, sPhi, cPhi);
+    float2 rX = float2(cPhi, sPhi) * rad;
+    float2 rY = float2(-sPhi, cPhi) * rad;
     [unroll] for (int i = 0; i < 4; ++i) {
-        float2 off = Rot2(kRgss4[i], sPhi, cPhi) * rad;
+        float2 off = kRgss4[i].x * rX + kRgss4[i].y * rY;
         acc += g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + off, sp.z - biasZ);
     }
 #else
@@ -472,25 +474,27 @@ float4 PS_FastC1_GatePcss(PSIn inp) : SV_Target0 {
     float  phi = TemporalIgnPhase(inp.svPos.xy) * 6.28318530718;
     float  sPhi, cPhi;
     sincos(phi, sPhi, cPhi);
+    float2 bRotX = float2(cPhi, sPhi) * bStep;
+    float2 bRotY = float2(-sPhi, cPhi) * bStep;
+    float  spZB  = sp.z - blockerEps;
     [unroll] for (int by = -1; by <= 1; ++by) {
         [unroll] for (int bx = -1; bx <= 1; ++bx) {
-            float2 off = Rot2(float2((float)bx, (float)by) * bStep, sPhi, cPhi);
+            float2 off = (float)bx * bRotX + (float)by * bRotY;
             float  zS  = g_shadowmapTexture.SampleLevel(g_pointClampSampler, sp.xy + off, 0.0);
-            if (zS < sp.z - blockerEps) {
-                blockerSum += zS;
-                blockerCnt += 1;
-            }
+            bool   hit = (zS < spZB);
+            blockerSum += hit ? zS : 0.0;
+            blockerCnt += hit ? 1 : 0;
         }
     }
 #else
+    float spZB = sp.z - blockerEps;
     [unroll] for (int by = -1; by <= 1; ++by) {
         [unroll] for (int bx = -1; bx <= 1; ++bx) {
             float2 off = float2((float)bx, (float)by) * bStep;
             float  zS  = g_shadowmapTexture.SampleLevel(g_pointClampSampler, sp.xy + off, 0.0);
-            if (zS < sp.z - blockerEps) {
-                blockerSum += zS;
-                blockerCnt += 1;
-            }
+            bool   hit = (zS < spZB);
+            blockerSum += hit ? zS : 0.0;
+            blockerCnt += hit ? 1 : 0;
         }
     }
 #endif
@@ -504,9 +508,11 @@ float4 PS_FastC1_GatePcss(PSIn inp) : SV_Target0 {
 
 #if RU_TEMPORAL_TAA
     float2 filterUv = filterPx * invRes;
+    float2 fRotX    = float2(cPhi, sPhi) * filterUv;
+    float2 fRotY    = float2(-sPhi, cPhi) * filterUv;
     float  acc      = 0.0;
     [unroll] for (int p = 0; p < 9; ++p) {
-        float2 off = Rot2(kVogel9[p], sPhi, cPhi) * filterUv;
+        float2 off = kVogel9[p].x * fRotX + kVogel9[p].y * fRotY;
         acc += g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + off, sp.z);
     }
     float vis = ApplyTransShadow(acc * (1.0 / 9.0), sp.xy);
@@ -615,10 +621,12 @@ float4 PS_C0_Reconstruct(PSIn inp) : SV_Target0 {
         float  phiQ = TemporalIgnPhase(inp.svPos.xy) * 6.28318530718;
         float  sQ, cQ;
         sincos(phiQ, sQ, cQ);
-        float2 o00 = Rot2(float2(-qOff.x, -qOff.y), sQ, cQ);
-        float2 o10 = Rot2(float2( qOff.x, -qOff.y), sQ, cQ);
-        float2 o01 = Rot2(float2(-qOff.x,  qOff.y), sQ, cQ);
-        float2 o11 = Rot2(float2( qOff.x,  qOff.y), sQ, cQ);
+        float2 qX  = float2(cQ, sQ) * qOff;
+        float2 qY  = float2(-sQ, cQ) * qOff;
+        float2 o00 = -qX - qY;
+        float2 o10 =  qX - qY;
+        float2 o01 = -qX + qY;
+        float2 o11 =  qX + qY;
 #else
         // Unrotated 5-tap quincunx hardware-bilinear contact PCF: zero IGN flicker under SMAA T2x.
         float2 o00 = float2(-qOff.x, -qOff.y);
@@ -640,145 +648,250 @@ float4 PS_C0_Reconstruct(PSIn inp) : SV_Target0 {
 )HLSL";
 
 constexpr char kPcssTileCsHlsl[] = R"HLSL(
-RWTexture2D<uint> u_tileOut : register(u0);
+RWTexture2D<uint>        u_tileOut       : register(u0);
+RWStructuredBuffer<uint> u_penumbraTiles : register(u1);
+RWStructuredBuffer<uint> u_solidTiles    : register(u2);
+RWBuffer<uint>           u_indirectArgs  : register(u3);
 
-groupshared uint gs_bits;
+groupshared uint gs_bits[4];
+groupshared uint gs_penCount;
+groupshared uint gs_solCount;
+groupshared uint gs_penBase;
+groupshared uint gs_solBase;
 
-[numthreads(4, 4, 1)]
+[numthreads(8, 8, 1)]
 void CS_ClassifyQtr5_Core(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
-    if (gtid.x == 0u && gtid.y == 0u) {
-        gs_bits = 0u;
+    if (gtid.y == 0u && gtid.x < 4u) {
+        gs_bits[gtid.x] = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
 
-    uint dw, dh;
-    g_depthTexture.GetDimensions(dw, dh);
-    uint2 fullPx = min(gid.xy * 16u + gtid.xy * 4u + 2u, uint2(dw - 1u, dh - 1u));
-    float z      = g_depthTexture.Load(int3(fullPx, 0)).r;
-    uint  bits   = 0u;
-    if (z >= 0.999999) {
-        bits |= 4u;
-    } else {
-        float2 uv    = (float2(fullPx) + 0.5) * g_invScreenSize;
-        float4 rw4   = mul(g_invViewProjMatrix, float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), z, 1.0));
-        float3 rw    = rw4.xyz * rcp(rw4.w);
-        float3 sp    = mul(g_shadowmapTransform, float4(rw, 1.0)).xyz;
-        float  alpha = (all(sp > 0.0) && all(sp < 1.0)) ? ComputeCascadeAlpha(sp) : 0.0;
-        if (alpha <= 0.0) {
+    uint tw, th;
+    u_tileOut.GetDimensions(tw, th);
+    uint  subX      = gtid.x >> 2u;
+    uint  subY      = gtid.y >> 2u;
+    uint  subIdx    = subY * 2u + subX;
+    uint2 tileCoord = gid.xy * 2u + uint2(subX, subY);
+    uint2 subGtid   = gtid.xy & 3u;
+    bool  validTile = (tileCoord.x < tw && tileCoord.y < th);
+
+    uint bits = 0u;
+    if (validTile) {
+        uint dw, dh;
+        g_depthTexture.GetDimensions(dw, dh);
+        uint2 fullPx = min(tileCoord * 16u + subGtid * 4u + 2u, uint2(dw - 1u, dh - 1u));
+        float z      = g_depthTexture.Load(int3(fullPx, 0)).r;
+        if (z >= 0.999999) {
             bits |= 4u;
         } else {
-            bits |= 8u;
-            if (alpha < 0.999) {
+            float2 uv    = (float2(fullPx) + 0.5) * g_invScreenSize;
+            float4 rw4   = mul(g_invViewProjMatrix, float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), z, 1.0));
+            float3 rw    = rw4.xyz * rcp(rw4.w);
+            float3 sp    = mul(g_shadowmapTransform, float4(rw, 1.0)).xyz;
+            float  alpha = (all(sp > 0.0) && all(sp < 1.0)) ? ComputeCascadeAlpha(sp) : 0.0;
+            if (alpha <= 0.0) {
                 bits |= 4u;
-            }
-            float shadowRes  = max((float)g_shadowmapDimensions.x, 1.0);
-            float invRes     = rcp(shadowRes);
-            float texelWorld = g_shadowBoxSize.x * invRes;
-            float invBoxZ    = rcp(max(g_shadowBoxSize.z, 1.0));
-            float maxFPx     = GetEffectiveMaxFilterPx(shadowRes);
-            float bias       = (1.5 * texelWorld) * invBoxZ;
-            float c0         = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy, sp.z - bias);
-            float searchPx   = (g_maxBlockerDistM * g_tanHalfSunAngle) * (shadowRes * rcp(max(g_shadowBoxSize.x, 1.0)));
-            float r          = min(searchPx, maxFPx) * invRes;
-            float sBias      = (2.5 * texelWorld) * invBoxZ;
-            float c1         = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + float2( r,  0), sp.z - sBias);
-            float c2         = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + float2(-r,  0), sp.z - sBias);
-            float c3         = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + float2( 0,  r), sp.z - sBias);
-            float c4         = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + float2( 0, -r), sp.z - sBias);
-            float mn         = min(c0, min(min(c1, c2), min(c3, c4)));
-            float mx         = max(c0, max(max(c1, c2), max(c3, c4)));
-            if (mx > 0.001) {
-                bits |= 1u;
-            }
-            if (mn < 0.999) {
-                bits |= 2u;
-            }
-#if RU_HAS_TRANS_SLOT
-            if ((g_flags & 1u) != 0u) {
-                float transA = g_transShadowmapTexture.SampleLevel(g_transShadowmapSampler, sp.xy, 0.0).a;
-                if (transA > 0.001) {
-                    bits |= 3u;
+            } else {
+                bits |= 8u;
+                if (alpha < 0.999) {
+                    bits |= 4u;
                 }
-            }
+                float shadowRes  = max((float)g_shadowmapDimensions.x, 1.0);
+                float invRes     = rcp(shadowRes);
+                float texelWorld = g_shadowBoxSize.x * invRes;
+                float invBoxZ    = rcp(max(g_shadowBoxSize.z, 1.0));
+                float maxFPx     = GetEffectiveMaxFilterPx(shadowRes);
+                float bias       = (1.5 * texelWorld) * invBoxZ;
+                float c0         = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy, sp.z - bias);
+                float searchPx   = (g_maxBlockerDistM * g_tanHalfSunAngle) * (shadowRes * rcp(max(g_shadowBoxSize.x, 1.0)));
+                float r          = min(searchPx, maxFPx) * invRes;
+                float sBias      = (2.5 * texelWorld) * invBoxZ;
+                float c1         = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + float2( r,  0), sp.z - sBias);
+                float c2         = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + float2(-r,  0), sp.z - sBias);
+                float c3         = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + float2( 0,  r), sp.z - sBias);
+                float c4         = g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + float2( 0, -r), sp.z - sBias);
+                float mn         = min(c0, min(min(c1, c2), min(c3, c4)));
+                float mx         = max(c0, max(max(c1, c2), max(c3, c4)));
+                if (mx > 0.001) {
+                    bits |= 1u;
+                }
+                if (mn < 0.999) {
+                    bits |= 2u;
+                }
+#if RU_HAS_TRANS_SLOT
+                if ((g_flags & 1u) != 0u) {
+                    float transA = g_transShadowmapTexture.SampleLevel(g_transShadowmapSampler, sp.xy, 0.0).a;
+                    if (transA > 0.001) {
+                        bits |= 3u;
+                    }
+                }
 #endif
+            }
         }
-    }
-    if (bits != 0u) {
-        InterlockedOr(gs_bits, bits);
+        if (bits != 0u) {
+            InterlockedOr(gs_bits[subIdx], bits);
+        }
     }
     GroupMemoryBarrierWithGroupSync();
 
-    if (gtid.x == 0u && gtid.y == 0u) {
-        uint tw, th;
-        u_tileOut.GetDimensions(tw, th);
-        if (gid.x < tw && gid.y < th) {
-            uint b = gs_bits;
-            if ((b & 8u) == 0u) {
-                u_tileOut[gid.xy] = 3u;
+    if (validTile && subGtid.x == 0u && subGtid.y == 0u) {
+        uint b = gs_bits[subIdx];
+        if ((b & 8u) == 0u) {
+            u_tileOut[tileCoord] = 3u;
+        } else {
+            uint visBits = b & 3u;
+            bool isCore  = ((b & 4u) == 0u);
+            if (visBits == 1u) {
+                u_tileOut[tileCoord] = isCore ? 4u : 1u;
+            } else if (visBits == 2u) {
+                u_tileOut[tileCoord] = isCore ? 5u : 0u;
             } else {
-                uint visBits = b & 3u;
-                bool isCore  = ((b & 4u) == 0u);
-                if (visBits == 1u) {
-                    u_tileOut[gid.xy] = isCore ? 4u : 1u;
-                } else if (visBits == 2u) {
-                    u_tileOut[gid.xy] = isCore ? 5u : 0u;
-                } else {
-                    u_tileOut[gid.xy] = 2u;
-                }
+                u_tileOut[tileCoord] = 2u;
             }
         }
     }
 }
 
 [numthreads(8, 8, 1)]
-void CS_DilateTile3x3_Core(uint3 dtid : SV_DispatchThreadID) {
+void CS_DilateTile3x3_Core(uint3 dtid : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
+    if (gtid.x == 0u && gtid.y == 0u) {
+        gs_penCount = 0u;
+        gs_solCount = 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
     uint w, h;
     g_tileTex.GetDimensions(w, h);
-    if (dtid.x >= w || dtid.y >= h) {
-        return;
-    }
-    uint c = g_tileTex.Load(int3(dtid.xy, 0));
-    if (c == 2u) {
-        u_tileOut[dtid.xy] = 2u;
-        return;
-    }
-    uint baseKind    = (c == 4u) ? 1u : (c == 5u) ? 0u : c;
-    bool anyDiffVis  = false;
-    bool allCoreSame = (c == 4u || c == 5u);
-    bool anyInside   = (c != 3u);
-    int2 tMax        = int2((int)w - 1, (int)h - 1);
-    [unroll] for (int dy = -1; dy <= 1; ++dy) {
-        [unroll] for (int dx = -1; dx <= 1; ++dx) {
-            int2 p     = clamp(int2(dtid.xy) + int2(dx, dy), int2(0, 0), tMax);
-            uint s     = g_tileTex.Load(int3(p, 0));
-            if (s != 3u) {
-                anyInside = true;
+    bool inBounds = (dtid.x < w && dtid.y < h);
+    bool isPen    = false;
+    bool isSol    = false;
+    uint localOff = 0u;
+
+    if (inBounds) {
+        uint c     = g_tileTex.Load(int3(dtid.xy, 0));
+        uint outSt = 2u;
+        if (c != 2u) {
+            uint baseKind    = (c == 4u) ? 1u : (c == 5u) ? 0u : c;
+            bool anyDiffVis  = false;
+            bool allCoreSame = (c == 4u || c == 5u);
+            bool anyInside   = (c != 3u);
+            int2 tMax        = int2((int)w - 1, (int)h - 1);
+            [unroll] for (int dy = -1; dy <= 1; ++dy) {
+                [unroll] for (int dx = -1; dx <= 1; ++dx) {
+                    int2 p     = clamp(int2(dtid.xy) + int2(dx, dy), int2(0, 0), tMax);
+                    uint s     = g_tileTex.Load(int3(p, 0));
+                    if (s != 3u) {
+                        anyInside = true;
+                    }
+                    if (s != c) {
+                        allCoreSame = false;
+                    }
+                    uint sKind = (s == 4u) ? 1u : (s == 5u) ? 0u : s;
+                    if (sKind != 3u && baseKind != 3u && sKind != baseKind) {
+                        anyDiffVis = true;
+                    }
+                    if (s == 2u) {
+                        anyDiffVis = true;
+                    }
+                }
             }
-            if (s != c) {
-                allCoreSame = false;
-            }
-            uint sKind = (s == 4u) ? 1u : (s == 5u) ? 0u : s;
-            if (sKind != 3u && baseKind != 3u && sKind != baseKind) {
-                anyDiffVis = true;
-            }
-            if (s == 2u) {
-                anyDiffVis = true;
+            if (!anyInside) {
+                outSt = 3u;
+            } else if (baseKind == 3u || anyDiffVis) {
+                outSt = 2u;
+            } else if (allCoreSame) {
+                outSt = c;
+            } else {
+                outSt = baseKind;
             }
         }
+        u_tileOut[dtid.xy] = outSt;
+
+        isPen = (outSt == 2u);
+        isSol = (outSt != 2u && outSt != 3u);
+        if (isPen) {
+            InterlockedAdd(gs_penCount, 1u, localOff);
+        } else if (isSol) {
+            InterlockedAdd(gs_solCount, 1u, localOff);
+        }
     }
-    if (!anyInside) {
-        u_tileOut[dtid.xy] = 3u;
-    } else if (baseKind == 3u || anyDiffVis) {
-        u_tileOut[dtid.xy] = 2u;
-    } else if (allCoreSame) {
-        u_tileOut[dtid.xy] = c;
-    } else {
-        u_tileOut[dtid.xy] = baseKind;
+    GroupMemoryBarrierWithGroupSync();
+
+    if (gtid.x == 0u && gtid.y == 0u) {
+        if (gs_penCount > 0u) {
+            InterlockedAdd(u_indirectArgs[0], gs_penCount, gs_penBase);
+        }
+        if (gs_solCount > 0u) {
+            InterlockedAdd(u_indirectArgs[3], gs_solCount, gs_solBase);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (inBounds) {
+        uint packed = (dtid.x & 0xFFFFu) | ((dtid.y & 0xFFFFu) << 16u);
+        if (isPen) {
+            u_penumbraTiles[gs_penBase + localOff] = packed;
+        } else if (isSol) {
+            u_solidTiles[gs_solBase + localOff] = packed;
+        }
     }
 }
 )HLSL";
 
+constexpr char kPcssSolidBorderCsHlsl[] = R"HLSL(
+StructuredBuffer<uint>    g_tileList : register(t6);
+RWTexture2D<unorm float2> u_halfOutA : register(u0);
+RWTexture2D<unorm float2> u_halfOutB : register(u1);
+RWTexture2D<float>        u_halfDOut : register(u2);
+
+[numthreads(32, 1, 1)]
+void CS_C0_SolidBorder(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint tid = gtid.x;
+    if (tid >= 28u) {
+        return;
+    }
+
+    uint  packed    = g_tileList[gid.x];
+    uint2 tileCoord = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint  lx, ly;
+    if (tid < 8u) {
+        lx = tid;
+        ly = 0u;
+    } else if (tid < 16u) {
+        lx = tid - 8u;
+        ly = 7u;
+    } else if (tid < 22u) {
+        lx = 0u;
+        ly = tid - 15u;
+    } else {
+        lx = 7u;
+        ly = tid - 21u;
+    }
+
+    uint2 halfPx = tileCoord * 8u + uint2(lx, ly);
+    uint  hw, hh;
+    u_halfOutA.GetDimensions(hw, hh);
+    if (halfPx.x >= hw || halfPx.y >= hh) {
+        return;
+    }
+
+    uint  st   = g_tileTex.Load(int3(tileCoord, 0));
+    float v    = (st == 1u || st == 4u) ? 1.0 : 0.0;
+    u_halfOutA[halfPx] = float2(v, 0.0);
+    u_halfOutB[halfPx] = float2(v, 0.0);
+
+    uint   dw, dh;
+    g_depthTexture.GetDimensions(dw, dh);
+    uint2  fullPx = min(halfPx * 2u, uint2(dw - 1u, dh - 1u));
+    float  zB     = g_depthTexture.Load(int3(fullPx, 0)).r;
+    float2 uvB    = (float2(fullPx) + 0.5) * g_invScreenSize;
+    float4 rw4B   = mul(g_invViewProjMatrix, float4(uvB * float2(2.0, -2.0) + float2(-1.0, 1.0), zB, 1.0));
+    u_halfDOut[halfPx] = (zB >= 0.999999) ? 65000.0 : min(length(rw4B.xyz * rcp(rw4B.w)), 65000.0);
+}
+)HLSL";
+
 constexpr char kPcssHalfCsHlsl[] = R"HLSL(
+StructuredBuffer<uint>    g_tileList : register(t6);
 RWTexture2D<unorm float2> u_halfOut  : register(u0);
 RWTexture2D<float>        u_halfDOut : register(u1);
 
@@ -788,31 +901,16 @@ groupshared float  gs_hd[10][10];
 
 [numthreads(8, 8, 1)]
 void CS_C0_HalfPcss(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
-    uint  st     = g_tileTex.Load(int3(gid.xy, 0));
-    uint2 halfPx = gid.xy * 8u + gtid.xy;
+    uint  packed    = g_tileList[gid.x];
+    uint2 tileCoord = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint2 halfPx    = tileCoord * 8u + gtid.xy;
     uint  hw, hh;
     u_halfOut.GetDimensions(hw, hh);
-    if (st == 3u) {
-        return;
-    }
-
-    uint dw, dh;
+    uint  dw, dh;
     g_depthTexture.GetDimensions(dw, dh);
     uint2 fullPx = min(halfPx * 2u, uint2(dw - 1u, dh - 1u));
 
-    if (st != 2u) {
-        if (halfPx.x < hw && halfPx.y < hh && (gtid.x == 0u || gtid.x == 7u || gtid.y == 0u || gtid.y == 7u)) {
-            float  v    = (st == 1u || st == 4u) ? 1.0 : 0.0;
-            u_halfOut[halfPx] = float2(v, 0.0);
-            float  zB   = g_depthTexture.Load(int3(fullPx, 0)).r;
-            float2 uvB  = (float2(fullPx) + 0.5) * g_invScreenSize;
-            float4 rw4B = mul(g_invViewProjMatrix, float4(uvB * float2(2.0, -2.0) + float2(-1.0, 1.0), zB, 1.0));
-            u_halfDOut[halfPx] = (zB >= 0.999999) ? 65000.0 : min(length(rw4B.xyz * rcp(rw4B.w)), 65000.0);
-        }
-        return;
-    }
-
-    int2 fullBase = int2(gid.xy * 16u);
+    int2 fullBase = int2(tileCoord * 16u);
     int2 dMax     = int2((int)dw - 1, (int)dh - 1);
     uint lid      = gtid.y * 8u + gtid.x;
     for (uint k = lid; k < 100u; k += 64u) {
@@ -882,16 +980,21 @@ void CS_C0_HalfPcss(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     float2 searchUv        = clampedSearchPx * invRes;
     float  blockerEps      = (0.85 * texelWorld + 0.65 * texelWorld * sinTheta) * invBoxZ;
 
+    float2 bRotX      = float2(cPhi, sPhi) * searchUv;
+    float2 bRotY      = float2(-sPhi, cPhi) * searchUv;
+    float2 bDz        = float2(dot(bRotX, dz_duv), dot(bRotY, dz_duv));
+    float  spZBlocker = sp.z - blockerEps;
+
     float blockerSum = 0.0;
     int   blockerCnt = 0;
 #if RU_TEMPORAL_TAA
     [unroll] for (int b = 0; b < 10; ++b) {
-        float2 off = Rot2(kBlocker10[b], sPhi, cPhi) * searchUv;
+        float2 k   = kBlocker10[b];
+        float2 off = k.x * bRotX + k.y * bRotY;
         float  zS  = g_shadowmapTexture.SampleLevel(g_pointClampSampler, sp.xy + off, 0.0);
-        if (zS < sp.z + min(dot(off, dz_duv), 0.0) - blockerEps) {
-            blockerSum += zS;
-            blockerCnt += 1;
-        }
+        bool   hit = (zS < spZBlocker + min(dot(k, bDz), 0.0));
+        blockerSum += hit ? zS : 0.0;
+        blockerCnt += hit ? 1 : 0;
     }
     if (blockerCnt == 0) {
         u_halfOut[halfPx] = float2(1.0, 0.0);
@@ -907,20 +1010,25 @@ void CS_C0_HalfPcss(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     }
 
     float2 filterUv = filterPx * invRes;
+    float2 fRotX    = float2(cPhi, sPhi) * filterUv;
+    float2 fRotY    = float2(-sPhi, cPhi) * filterUv;
+    float2 fDz      = float2(dot(fRotX, dz_duv), dot(fRotY, dz_duv));
+    float  spZPcf   = sp.z - slopeBiasZ;
     float  acc      = 0.0;
     [unroll] for (int p = 0; p < 14; ++p) {
-        float2 off = Rot2(kVogel14[p], sPhi, cPhi) * filterUv;
-        acc += g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + off, sp.z + min(dot(off, dz_duv), 0.0) - slopeBiasZ);
+        float2 k   = kVogel14[p];
+        float2 off = k.x * fRotX + k.y * fRotY;
+        acc += g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + off, spZPcf + min(dot(k, fDz), 0.0));
     }
     u_halfOut[halfPx] = float2(acc * (1.0 / 14.0), normF);
 #else
     [unroll] for (int b = 0; b < 16; ++b) {
-        float2 off = Rot2(kBlocker16[b], sPhi, cPhi) * searchUv;
+        float2 k   = kBlocker16[b];
+        float2 off = k.x * bRotX + k.y * bRotY;
         float  zS  = g_shadowmapTexture.SampleLevel(g_pointClampSampler, sp.xy + off, 0.0);
-        if (zS < sp.z + min(dot(off, dz_duv), 0.0) - blockerEps) {
-            blockerSum += zS;
-            blockerCnt += 1;
-        }
+        bool   hit = (zS < spZBlocker + min(dot(k, bDz), 0.0));
+        blockerSum += hit ? zS : 0.0;
+        blockerCnt += hit ? 1 : 0;
     }
     if (blockerCnt == 0) {
         u_halfOut[halfPx] = float2(1.0, 0.0);
@@ -936,10 +1044,15 @@ void CS_C0_HalfPcss(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     }
 
     float2 filterUv = filterPx * invRes;
+    float2 fRotX    = float2(cPhi, sPhi) * filterUv;
+    float2 fRotY    = float2(-sPhi, cPhi) * filterUv;
+    float2 fDz      = float2(dot(fRotX, dz_duv), dot(fRotY, dz_duv));
+    float  spZPcf   = sp.z - slopeBiasZ;
     float  acc      = 0.0;
     [unroll] for (int p = 0; p < 24; ++p) {
-        float2 off = Rot2(kVogel24[p], sPhi, cPhi) * filterUv;
-        acc += g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + off, sp.z + min(dot(off, dz_duv), 0.0) - slopeBiasZ);
+        float2 k   = kVogel24[p];
+        float2 off = k.x * fRotX + k.y * fRotY;
+        acc += g_shadowmapTexture.SampleCmpLevelZero(g_shadowmapSampler, sp.xy + off, spZPcf + min(dot(k, fDz), 0.0));
     }
     u_halfOut[halfPx] = float2(acc * (1.0 / 24.0), normF);
 #endif
@@ -947,26 +1060,32 @@ void CS_C0_HalfPcss(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 
 [numthreads(8, 8, 1)]
 void CS_C0_HalfBilateral(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
-    uint  st = g_tileTex.Load(int3(gid.xy, 0));
-    uint2 hp = gid.xy * 8u + gtid.xy;
+    uint  packed    = g_tileList[gid.x];
+    uint2 tileCoord = uint2(packed & 0xFFFFu, packed >> 16u);
+    uint2 hp        = tileCoord * 8u + gtid.xy;
     uint  hw, hh;
     g_halfShadowTex.GetDimensions(hw, hh);
-    if (st != 2u) {
-        if (st != 3u && hp.x < hw && hp.y < hh && (gtid.x == 0u || gtid.x == 7u || gtid.y == 0u || gtid.y == 7u)) {
-            u_halfOut[hp] = g_halfShadowTex.Load(int3(hp, 0));
-        }
-        return;
-    }
 
-    int2 hMax = int2((int)hw - 1, (int)hh - 1);
-    int2 base = int2(gid.xy * 8u);
+    int2 base = int2(tileCoord * 8u);
     uint lid  = gtid.y * 8u + gtid.x;
-    for (uint k = lid; k < 100u; k += 64u) {
-        uint ly = k / 10u;
-        uint lx = k - ly * 10u;
-        int2 p  = clamp(base + int2((int)lx, (int)ly) - int2(1, 1), int2(0, 0), hMax);
-        gs_hv[ly][lx] = g_halfShadowTex.Load(int3(p, 0));
-        gs_hd[ly][lx] = g_halfLinDistTex.Load(int3(p, 0));
+    if (lid < 25u) {
+        uint   qy       = lid / 5u;
+        uint   qx       = lid - qy * 5u;
+        int2   p00      = base + int2((int)qx * 2 - 1, (int)qy * 2 - 1);
+        float2 gatherUv = (float2(p00) + 1.0) * rcp(float2(hw, hh));
+        float4 vr       = g_halfShadowTex.GatherRed(g_pointClampSampler, gatherUv);
+        float4 vg       = g_halfShadowTex.GatherGreen(g_pointClampSampler, gatherUv);
+        float4 dd       = g_halfLinDistTex.GatherRed(g_pointClampSampler, gatherUv);
+        uint   lx0      = qx * 2u;
+        uint   ly0      = qy * 2u;
+        gs_hv[ly0][lx0]           = float2(vr.w, vg.w);
+        gs_hv[ly0][lx0 + 1u]      = float2(vr.z, vg.z);
+        gs_hv[ly0 + 1u][lx0]      = float2(vr.x, vg.x);
+        gs_hv[ly0 + 1u][lx0 + 1u] = float2(vr.y, vg.y);
+        gs_hd[ly0][lx0]           = dd.w;
+        gs_hd[ly0][lx0 + 1u]      = dd.z;
+        gs_hd[ly0 + 1u][lx0]      = dd.x;
+        gs_hd[ly0 + 1u][lx0 + 1u] = dd.y;
     }
     GroupMemoryBarrierWithGroupSync();
     if (hp.x >= hw || hp.y >= hh) {
@@ -1161,6 +1280,7 @@ struct ShadowD3dState {
 
     // Trans-independent compute shaders
     ID3D11ComputeShader* csDilate       = nullptr;
+    ID3D11ComputeShader* csSolidBorder  = nullptr;
     ID3D11ComputeShader* csHalfBilat[2]{};
 
     ID3D11Buffer*       cbParams   = nullptr;
@@ -1189,34 +1309,59 @@ struct ShadowD3dState {
     ID3D11Texture2D*           halfDTex = nullptr;
     ID3D11ShaderResourceView*  halfDSrv = nullptr;
     ID3D11UnorderedAccessView* halfDUav = nullptr;
+
+    ID3D11Buffer*              penumbraTileBuf     = nullptr;
+    ID3D11ShaderResourceView*  penumbraTileSrv     = nullptr;
+    ID3D11UnorderedAccessView* penumbraTileUav     = nullptr;
+    ID3D11Buffer*              solidTileBuf        = nullptr;
+    ID3D11ShaderResourceView*  solidTileSrv        = nullptr;
+    ID3D11UnorderedAccessView* solidTileUav        = nullptr;
+    ID3D11Buffer*              indirectArgsBuf     = nullptr;
+    ID3D11UnorderedAccessView* indirectArgsUav     = nullptr;
+    ID3D11Buffer*              indirectArgsInitBuf = nullptr;
 };
 
 ShadowD3dState g_d3d{};
 
 struct ShadowD3dSnapshot {
-    ID3D11PixelShader*         ps           = nullptr;
-    ID3D11PixelShader*         psFallbackC1 = nullptr;
-    ID3D11ComputeShader*       csClassify   = nullptr;
-    ID3D11ComputeShader*       csDilate     = nullptr;
-    ID3D11ComputeShader*       csHalfPcss   = nullptr;
-    ID3D11ComputeShader*       csHalfBilat  = nullptr;
-    ID3D11Buffer*              cbParams     = nullptr;
-    ID3D11SamplerState*        pointClamp   = nullptr;
-    ID3D11ShaderResourceView*  tileSrvA     = nullptr;
-    ID3D11UnorderedAccessView* tileUavA     = nullptr;
-    ID3D11ShaderResourceView*  tileSrvB     = nullptr;
-    ID3D11UnorderedAccessView* tileUavB     = nullptr;
-    ID3D11ShaderResourceView*  halfSrvA     = nullptr;
-    ID3D11UnorderedAccessView* halfUavA     = nullptr;
-    ID3D11ShaderResourceView*  halfSrvB     = nullptr;
-    ID3D11UnorderedAccessView* halfUavB     = nullptr;
-    ID3D11ShaderResourceView*  halfDSrv     = nullptr;
-    ID3D11UnorderedAccessView* halfDUav     = nullptr;
-    uint32_t                   tileW        = 0u;
-    uint32_t                   tileH        = 0u;
-    bool                       hasC0Targets = false;
+    ID3D11PixelShader*         ps                  = nullptr;
+    ID3D11PixelShader*         psFallbackC1        = nullptr;
+    ID3D11ComputeShader*       csClassify          = nullptr;
+    ID3D11ComputeShader*       csDilate            = nullptr;
+    ID3D11ComputeShader*       csSolidBorder       = nullptr;
+    ID3D11ComputeShader*       csHalfPcss          = nullptr;
+    ID3D11ComputeShader*       csHalfBilat         = nullptr;
+    ID3D11Buffer*              cbParams            = nullptr;
+    ID3D11SamplerState*        pointClamp          = nullptr;
+    ID3D11ShaderResourceView*  tileSrvA            = nullptr;
+    ID3D11UnorderedAccessView* tileUavA            = nullptr;
+    ID3D11ShaderResourceView*  tileSrvB            = nullptr;
+    ID3D11UnorderedAccessView* tileUavB            = nullptr;
+    ID3D11ShaderResourceView*  halfSrvA            = nullptr;
+    ID3D11UnorderedAccessView* halfUavA            = nullptr;
+    ID3D11ShaderResourceView*  halfSrvB            = nullptr;
+    ID3D11UnorderedAccessView* halfUavB            = nullptr;
+    ID3D11ShaderResourceView*  halfDSrv            = nullptr;
+    ID3D11UnorderedAccessView* halfDUav            = nullptr;
+    ID3D11ShaderResourceView*  penumbraTileSrv     = nullptr;
+    ID3D11UnorderedAccessView* penumbraTileUav     = nullptr;
+    ID3D11ShaderResourceView*  solidTileSrv        = nullptr;
+    ID3D11UnorderedAccessView* solidTileUav        = nullptr;
+    ID3D11Buffer*              indirectArgsBuf     = nullptr;
+    ID3D11UnorderedAccessView* indirectArgsUav     = nullptr;
+    ID3D11Buffer*              indirectArgsInitBuf = nullptr;
+    uint32_t                   tileW               = 0u;
+    uint32_t                   tileH               = 0u;
+    bool                       hasC0Targets        = false;
 
     void Release() noexcept {
+        SafeRelease(indirectArgsInitBuf);
+        SafeRelease(indirectArgsUav);
+        SafeRelease(indirectArgsBuf);
+        SafeRelease(solidTileUav);
+        SafeRelease(solidTileSrv);
+        SafeRelease(penumbraTileUav);
+        SafeRelease(penumbraTileSrv);
         SafeRelease(halfDUav);
         SafeRelease(halfDSrv);
         SafeRelease(halfUavB);
@@ -1231,6 +1376,7 @@ struct ShadowD3dSnapshot {
         SafeRelease(cbParams);
         SafeRelease(csHalfBilat);
         SafeRelease(csHalfPcss);
+        SafeRelease(csSolidBorder);
         SafeRelease(csDilate);
         SafeRelease(csClassify);
         SafeRelease(psFallbackC1);
@@ -1242,6 +1388,15 @@ struct ShadowD3dSnapshot {
 };
 
 void ReleaseIntermediateTargetsLocked() noexcept {
+    SafeRelease(g_d3d.indirectArgsInitBuf);
+    SafeRelease(g_d3d.indirectArgsUav);
+    SafeRelease(g_d3d.indirectArgsBuf);
+    SafeRelease(g_d3d.solidTileUav);
+    SafeRelease(g_d3d.solidTileSrv);
+    SafeRelease(g_d3d.solidTileBuf);
+    SafeRelease(g_d3d.penumbraTileUav);
+    SafeRelease(g_d3d.penumbraTileSrv);
+    SafeRelease(g_d3d.penumbraTileBuf);
     SafeRelease(g_d3d.halfDUav);
     SafeRelease(g_d3d.halfDSrv);
     SafeRelease(g_d3d.halfDTex);
@@ -1267,6 +1422,7 @@ void ReleasePcssShadersLocked() noexcept {
     ReleaseIntermediateTargetsLocked();
     SafeRelease(g_d3d.csHalfBilat[0]);
     SafeRelease(g_d3d.csHalfBilat[1]);
+    SafeRelease(g_d3d.csSolidBorder);
     SafeRelease(g_d3d.csDilate);
     for (int i = 0; i < 2; ++i) {
         for (int j = 0; j < 2; ++j) {
@@ -1320,12 +1476,82 @@ bool CreateRwTextureLocked(
     return true;
 }
 
+bool CreateStructuredUintBufferLocked(
+    ID3D11Device* dev,
+    uint32_t elemCount,
+    ID3D11Buffer*& outBuf,
+    ID3D11ShaderResourceView*& outSrv,
+    ID3D11UnorderedAccessView*& outUav) noexcept {
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth           = elemCount * sizeof(uint32_t);
+    bd.Usage               = D3D11_USAGE_DEFAULT;
+    bd.BindFlags           = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+    bd.MiscFlags           = D3D11_RESOURCE_MISC_BUFFER_STRUCTURED;
+    bd.StructureByteStride = sizeof(uint32_t);
+    if (FAILED(dev->CreateBuffer(&bd, nullptr, &outBuf)) || !outBuf) {
+        return false;
+    }
+
+    D3D11_SHADER_RESOURCE_VIEW_DESC sd{};
+    sd.Format              = DXGI_FORMAT_UNKNOWN;
+    sd.ViewDimension       = D3D11_SRV_DIMENSION_BUFFER;
+    sd.Buffer.FirstElement = 0u;
+    sd.Buffer.NumElements  = elemCount;
+    if (FAILED(dev->CreateShaderResourceView(outBuf, &sd, &outSrv)) || !outSrv) {
+        return false;
+    }
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+    ud.Format              = DXGI_FORMAT_UNKNOWN;
+    ud.ViewDimension       = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer.FirstElement = 0u;
+    ud.Buffer.NumElements  = elemCount;
+    if (FAILED(dev->CreateUnorderedAccessView(outBuf, &ud, &outUav)) || !outUav) {
+        return false;
+    }
+    return true;
+}
+
+bool CreateIndirectArgsBuffersLocked(
+    ID3D11Device* dev,
+    ID3D11Buffer*& outBuf,
+    ID3D11UnorderedAccessView*& outUav,
+    ID3D11Buffer*& outInitBuf) noexcept {
+    D3D11_BUFFER_DESC bd{};
+    bd.ByteWidth = 6u * sizeof(uint32_t);
+    bd.Usage     = D3D11_USAGE_DEFAULT;
+    bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    bd.MiscFlags = D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS;
+    if (FAILED(dev->CreateBuffer(&bd, nullptr, &outBuf)) || !outBuf) {
+        return false;
+    }
+
+    D3D11_UNORDERED_ACCESS_VIEW_DESC ud{};
+    ud.Format              = DXGI_FORMAT_R32_UINT;
+    ud.ViewDimension       = D3D11_UAV_DIMENSION_BUFFER;
+    ud.Buffer.FirstElement = 0u;
+    ud.Buffer.NumElements  = 6u;
+    if (FAILED(dev->CreateUnorderedAccessView(outBuf, &ud, &outUav)) || !outUav) {
+        return false;
+    }
+
+    static constexpr uint32_t kInitArgs[6] = { 0u, 1u, 1u, 0u, 1u, 1u };
+    D3D11_BUFFER_DESC initBd{};
+    initBd.ByteWidth = sizeof(kInitArgs);
+    initBd.Usage     = D3D11_USAGE_DEFAULT;
+    initBd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    D3D11_SUBRESOURCE_DATA initData{};
+    initData.pSysMem = kInitArgs;
+    return SUCCEEDED(dev->CreateBuffer(&initBd, &initData, &outInitBuf)) && outInitBuf != nullptr;
+}
+
 bool EnsureIntermediateTargetsLocked(ID3D11Device* dev, uint32_t w, uint32_t h) noexcept {
     if (w < kMinTargetDim || h < kMinTargetDim || w > kMaxTargetDim || h > kMaxTargetDim) {
         return false;
     }
     if (g_d3d.targetW == w && g_d3d.targetH == h && g_d3d.tileSrvB != nullptr && g_d3d.halfSrvB != nullptr &&
-        g_d3d.halfDSrv != nullptr) {
+        g_d3d.halfDSrv != nullptr && g_d3d.penumbraTileSrv != nullptr && g_d3d.solidTileSrv != nullptr &&
+        g_d3d.indirectArgsUav != nullptr && g_d3d.indirectArgsInitBuf != nullptr) {
         return true;
     }
 
@@ -1335,13 +1561,17 @@ bool EnsureIntermediateTargetsLocked(ID3D11Device* dev, uint32_t w, uint32_t h) 
     const uint32_t tileH = (h + 15u) / 16u;
     const uint32_t halfW = (w + 1u) / 2u;
     const uint32_t halfH = (h + 1u) / 2u;
+    const uint32_t maxTiles = tileW * tileH;
 
     const bool ok =
         CreateRwTextureLocked(dev, tileW, tileH, DXGI_FORMAT_R8_UINT, g_d3d.tileTexA, g_d3d.tileSrvA, g_d3d.tileUavA) &&
         CreateRwTextureLocked(dev, tileW, tileH, DXGI_FORMAT_R8_UINT, g_d3d.tileTexB, g_d3d.tileSrvB, g_d3d.tileUavB) &&
         CreateRwTextureLocked(dev, halfW, halfH, DXGI_FORMAT_R8G8_UNORM, g_d3d.halfTexA, g_d3d.halfSrvA, g_d3d.halfUavA) &&
         CreateRwTextureLocked(dev, halfW, halfH, DXGI_FORMAT_R8G8_UNORM, g_d3d.halfTexB, g_d3d.halfSrvB, g_d3d.halfUavB) &&
-        CreateRwTextureLocked(dev, halfW, halfH, DXGI_FORMAT_R16_FLOAT, g_d3d.halfDTex, g_d3d.halfDSrv, g_d3d.halfDUav);
+        CreateRwTextureLocked(dev, halfW, halfH, DXGI_FORMAT_R16_FLOAT, g_d3d.halfDTex, g_d3d.halfDSrv, g_d3d.halfDUav) &&
+        CreateStructuredUintBufferLocked(dev, maxTiles, g_d3d.penumbraTileBuf, g_d3d.penumbraTileSrv, g_d3d.penumbraTileUav) &&
+        CreateStructuredUintBufferLocked(dev, maxTiles, g_d3d.solidTileBuf, g_d3d.solidTileSrv, g_d3d.solidTileUav) &&
+        CreateIndirectArgsBuffersLocked(dev, g_d3d.indirectArgsBuf, g_d3d.indirectArgsUav, g_d3d.indirectArgsInitBuf);
 
     if (!ok) {
         ReleaseIntermediateTargetsLocked();
@@ -1458,6 +1688,11 @@ void PrecompilePcssShadowShadersAsync() noexcept {
         }
     }
     PrecompileShadowShaderAsync(tileCsSrc.data(), tileCsSrc.size(), "CS_DilateTile3x3_Core", "cs_5_0", false, false, true);
+    std::string borderCsSrc;
+    borderCsSrc.reserve(sizeof(kPcssCommonHlsl) + sizeof(kPcssSolidBorderCsHlsl));
+    borderCsSrc.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1);
+    borderCsSrc.append(kPcssSolidBorderCsHlsl, sizeof(kPcssSolidBorderCsHlsl) - 1);
+    PrecompileShadowShaderAsync(borderCsSrc.data(), borderCsSrc.size(), "CS_C0_SolidBorder", "cs_5_0", false, false, true);
     PrecompileShadowShaderAsync(halfCsSrc.data(), halfCsSrc.size(), "CS_C0_HalfBilateral", "cs_5_0", false, false, true);
     PrecompileShadowShaderAsync(halfCsSrc.data(), halfCsSrc.size(), "CS_C0_HalfBilateral", "cs_5_0", false, true, true);
 }
@@ -1510,6 +1745,11 @@ bool InitializePcssShadersLocked(ID3D11Device* dev) noexcept {
     halfCsSrc.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1);
     halfCsSrc.append(kPcssHalfCsHlsl, sizeof(kPcssHalfCsHlsl) - 1);
 
+    std::string borderCsSrc;
+    borderCsSrc.reserve(sizeof(kPcssCommonHlsl) + sizeof(kPcssSolidBorderCsHlsl));
+    borderCsSrc.append(kPcssCommonHlsl, sizeof(kPcssCommonHlsl) - 1);
+    borderCsSrc.append(kPcssSolidBorderCsHlsl, sizeof(kPcssSolidBorderCsHlsl) - 1);
+
     bool ok = true;
     for (int t = 0; t < 2 && ok; ++t) {
         const bool hasTrans = (t != 0);
@@ -1524,6 +1764,7 @@ bool InitializePcssShadersLocked(ID3D11Device* dev) noexcept {
         }
     }
     ok = ok && CreateCSLocked(dev, tileCsSrc, "CS_DilateTile3x3_Core", false, false, g_d3d.csDilate);
+    ok = ok && CreateCSLocked(dev, borderCsSrc, "CS_C0_SolidBorder", false, false, g_d3d.csSolidBorder);
     ok = ok && CreateCSLocked(dev, halfCsSrc, "CS_C0_HalfBilateral", false, false, g_d3d.csHalfBilat[0]);
     ok = ok && CreateCSLocked(dev, halfCsSrc, "CS_C0_HalfBilateral", false, true, g_d3d.csHalfBilat[1]);
     return ok;
@@ -1577,7 +1818,8 @@ bool AcquireD3dSnapshot(
              g_d3d.psFastC3[0] != nullptr && g_d3d.psFastC3[1] != nullptr &&
              g_d3d.csClassify[0] != nullptr && g_d3d.csClassify[1] != nullptr &&
              g_d3d.csHalfPcss[0][0] != nullptr && g_d3d.csHalfPcss[1][1] != nullptr &&
-             g_d3d.csDilate != nullptr && g_d3d.csHalfBilat[0] != nullptr && g_d3d.csHalfBilat[1] != nullptr);
+             g_d3d.csDilate != nullptr && g_d3d.csSolidBorder != nullptr &&
+             g_d3d.csHalfBilat[0] != nullptr && g_d3d.csHalfBilat[1] != nullptr);
         if (!pcssReady) {
             if (!g_pcssCompileFailed) {
                 if (!InitializePcssShadersLocked(dev)) {
@@ -1610,26 +1852,35 @@ bool AcquireD3dSnapshot(
             out.psFallbackC1->AddRef();
 
             if (wantC0Compute && EnsureIntermediateTargetsLocked(dev, depthW, depthH)) {
-                out.csClassify   = g_d3d.csClassify[t];
-                out.csDilate     = g_d3d.csDilate;
-                out.csHalfPcss   = g_d3d.csHalfPcss[t][tm];
-                out.csHalfBilat  = g_d3d.csHalfBilat[tm];
-                out.tileSrvA     = g_d3d.tileSrvA;
-                out.tileUavA     = g_d3d.tileUavA;
-                out.tileSrvB     = g_d3d.tileSrvB;
-                out.tileUavB     = g_d3d.tileUavB;
-                out.halfSrvA     = g_d3d.halfSrvA;
-                out.halfUavA     = g_d3d.halfUavA;
-                out.halfSrvB     = g_d3d.halfSrvB;
-                out.halfUavB     = g_d3d.halfUavB;
-                out.halfDSrv     = g_d3d.halfDSrv;
-                out.halfDUav     = g_d3d.halfDUav;
-                out.tileW        = g_d3d.tileW;
-                out.tileH        = g_d3d.tileH;
-                out.hasC0Targets = true;
+                out.csClassify          = g_d3d.csClassify[t];
+                out.csDilate            = g_d3d.csDilate;
+                out.csSolidBorder       = g_d3d.csSolidBorder;
+                out.csHalfPcss          = g_d3d.csHalfPcss[t][tm];
+                out.csHalfBilat         = g_d3d.csHalfBilat[tm];
+                out.tileSrvA            = g_d3d.tileSrvA;
+                out.tileUavA            = g_d3d.tileUavA;
+                out.tileSrvB            = g_d3d.tileSrvB;
+                out.tileUavB            = g_d3d.tileUavB;
+                out.halfSrvA            = g_d3d.halfSrvA;
+                out.halfUavA            = g_d3d.halfUavA;
+                out.halfSrvB            = g_d3d.halfSrvB;
+                out.halfUavB            = g_d3d.halfUavB;
+                out.halfDSrv            = g_d3d.halfDSrv;
+                out.halfDUav            = g_d3d.halfDUav;
+                out.penumbraTileSrv     = g_d3d.penumbraTileSrv;
+                out.penumbraTileUav     = g_d3d.penumbraTileUav;
+                out.solidTileSrv        = g_d3d.solidTileSrv;
+                out.solidTileUav        = g_d3d.solidTileUav;
+                out.indirectArgsBuf     = g_d3d.indirectArgsBuf;
+                out.indirectArgsUav     = g_d3d.indirectArgsUav;
+                out.indirectArgsInitBuf = g_d3d.indirectArgsInitBuf;
+                out.tileW               = g_d3d.tileW;
+                out.tileH               = g_d3d.tileH;
+                out.hasC0Targets        = true;
 
                 out.csClassify->AddRef();
                 out.csDilate->AddRef();
+                out.csSolidBorder->AddRef();
                 out.csHalfPcss->AddRef();
                 out.csHalfBilat->AddRef();
                 out.tileSrvA->AddRef();
@@ -1642,6 +1893,13 @@ bool AcquireD3dSnapshot(
                 out.halfUavB->AddRef();
                 out.halfDSrv->AddRef();
                 out.halfDUav->AddRef();
+                out.penumbraTileSrv->AddRef();
+                out.penumbraTileUav->AddRef();
+                out.solidTileSrv->AddRef();
+                out.solidTileUav->AddRef();
+                out.indirectArgsBuf->AddRef();
+                out.indirectArgsUav->AddRef();
+                out.indirectArgsInitBuf->AddRef();
             }
         }
 
@@ -1878,8 +2136,8 @@ bool ExecuteC0TieredDrawSeh(
     SavedConstantBuffers<1>    prevCsCb0{};
     SavedConstantBuffers<1>    prevCsCb4{};
     ID3D11SamplerState*        prevCsSamps[3]{};
-    ID3D11ShaderResourceView*  prevCsSrvs[6]{};
-    ID3D11UnorderedAccessView* prevCsUavs[2]{};
+    ID3D11ShaderResourceView*  prevCsSrvs[7]{};
+    ID3D11UnorderedAccessView* prevCsUavs[4]{};
     ID3D11ShaderResourceView*  prevPsSrvs35[3]{};
     SavedConstantBuffers<1>    prevCb4{};
     ID3D11SamplerState*        prevS2          = nullptr;
@@ -1924,7 +2182,7 @@ bool ExecuteC0TieredDrawSeh(
                     std::memcpy(mapped.pData, &cb, sizeof(cb));
                     sc.d3dCtx->Unmap(snap.cbParams, 0u);
 
-                    ID3D11UnorderedAccessView* const nullUavs2[2] = {nullptr, nullptr};
+                    ID3D11UnorderedAccessView* const nullUavs4[4] = {nullptr, nullptr, nullptr, nullptr};
 
                     // Save raw D3D11 CS stage bindings around Passes 1-4 so Dx11RenderContext's CS
                     // shadow caches (SRVs/samplers/CBs/UAVs/CS) never drift after our compute work.
@@ -1932,8 +2190,8 @@ bool ExecuteC0TieredDrawSeh(
                     prevCsCb0.SaveCS(sc.d3dCtx, 0u, d3dCtx1);
                     prevCsCb4.SaveCS(sc.d3dCtx, 4u, d3dCtx1);
                     sc.d3dCtx->CSGetSamplers(0u, 3u, prevCsSamps);
-                    sc.d3dCtx->CSGetShaderResources(0u, 6u, prevCsSrvs);
-                    sc.d3dCtx->CSGetUnorderedAccessViews(0u, 2u, prevCsUavs);
+                    sc.d3dCtx->CSGetShaderResources(0u, 7u, prevCsSrvs);
+                    sc.d3dCtx->CSGetUnorderedAccessViews(0u, 4u, prevCsUavs);
                     swappedCs = true;
 
                     if (cb0FirstConst == 0u && (cb0NumConsts == 0u || cb0NumConsts >= 4096u)) {
@@ -1950,41 +2208,63 @@ bool ExecuteC0TieredDrawSeh(
                     };
                     sc.d3dCtx->CSSetSamplers(0u, 3u, csSamps);
 
-                    // Pass 1: Quarter-res 5-tap 16x16 Core/Penumbra Tile Classifier
+                    // Pass 1: Packed 2x2 tile quarter-res 5-tap 16x16 Core/Penumbra Tile Classifier
+                    ID3D11ShaderResourceView* const nullSrv = nullptr;
+                    sc.d3dCtx->CSSetShaderResources(6u, 1u, &nullSrv);
                     sc.d3dCtx->CSSetShaderResources(0u, 3u, psSrvs);
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &snap.tileUavA, nullptr);
                     sc.d3dCtx->CSSetShader(snap.csClassify, nullptr, 0u);
-                    sc.d3dCtx->Dispatch(snap.tileW, snap.tileH, 1u);
+                    sc.d3dCtx->Dispatch((snap.tileW + 1u) / 2u, (snap.tileH + 1u) / 2u, 1u);
 
-                    // Pass 2: Conservative 3x3 Tile Dilation
-                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 1u, nullUavs2, nullptr);
+                    // Pass 2: Conservative 3x3 Tile Dilation + DispatchIndirect Tile List Compaction
+                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, nullUavs4, nullptr);
+                    sc.d3dCtx->CopyResource(snap.indirectArgsBuf, snap.indirectArgsInitBuf);
                     sc.d3dCtx->CSSetShaderResources(5u, 1u, &snap.tileSrvA);
-                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &snap.tileUavB, nullptr);
+                    ID3D11UnorderedAccessView* dilateUavs[4] = {
+                        snap.tileUavB,
+                        snap.penumbraTileUav,
+                        snap.solidTileUav,
+                        snap.indirectArgsUav,
+                    };
+                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, dilateUavs, nullptr);
                     sc.d3dCtx->CSSetShader(snap.csDilate, nullptr, 0u);
                     sc.d3dCtx->Dispatch((snap.tileW + 7u) / 8u, (snap.tileH + 7u) / 8u, 1u);
 
-                    // Pass 3: Half-Res TGSM 16x24 PCSS + R16F Linear Camera Distance
-                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 1u, nullUavs2, nullptr);
+                    // Pass 3a: Solid C0 Tile Halo Border Fill (skips sky/out-of-cascade tiles)
+                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, nullUavs4, nullptr);
                     sc.d3dCtx->CSSetShaderResources(5u, 1u, &snap.tileSrvB);
+                    sc.d3dCtx->CSSetShaderResources(6u, 1u, &snap.solidTileSrv);
+                    ID3D11UnorderedAccessView* borderUavs[3] = {
+                        snap.halfUavA,
+                        snap.halfUavB,
+                        snap.halfDUav,
+                    };
+                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 3u, borderUavs, nullptr);
+                    sc.d3dCtx->CSSetShader(snap.csSolidBorder, nullptr, 0u);
+                    sc.d3dCtx->DispatchIndirect(snap.indirectArgsBuf, 12u);
+
+                    // Pass 3b: Indirect Penumbra-Only Half-Res TGSM PCSS + R16F Linear Camera Distance
+                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, nullUavs4, nullptr);
+                    sc.d3dCtx->CSSetShaderResources(6u, 1u, &snap.penumbraTileSrv);
                     ID3D11UnorderedAccessView* halfUavs[2] = {snap.halfUavA, snap.halfDUav};
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 2u, halfUavs, nullptr);
                     sc.d3dCtx->CSSetShader(snap.csHalfPcss, nullptr, 0u);
-                    sc.d3dCtx->Dispatch(snap.tileW, snap.tileH, 1u);
+                    sc.d3dCtx->DispatchIndirect(snap.indirectArgsBuf, 0u);
 
-                    // Pass 4: Half-Res TGSM 5-Tap Cross Physical-Distance Bilateral Denoise
-                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 2u, nullUavs2, nullptr);
+                    // Pass 4: Indirect Penumbra-Only Half-Res Gather-LDS 5-Tap Cross Bilateral Denoise
+                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, nullUavs4, nullptr);
                     ID3D11ShaderResourceView* bilatSrvs[2] = {snap.halfSrvA, snap.halfDSrv};
                     sc.d3dCtx->CSSetShaderResources(3u, 2u, bilatSrvs);
                     sc.d3dCtx->CSSetUnorderedAccessViews(0u, 1u, &snap.halfUavB, nullptr);
                     sc.d3dCtx->CSSetShader(snap.csHalfBilat, nullptr, 0u);
-                    sc.d3dCtx->Dispatch(snap.tileW, snap.tileH, 1u);
+                    sc.d3dCtx->DispatchIndirect(snap.indirectArgsBuf, 0u);
 
                     // Restore prior CS stage bindings (unbind our UAVs first to avoid SRV/UAV hazards)
                     // and invalidate Dx11RenderContext's cached CS pointer (+0x1D18).
-                    const UINT kKeepUavCount[2] = {~0u, ~0u};
-                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 2u, nullUavs2, nullptr);
-                    sc.d3dCtx->CSSetShaderResources(0u, 6u, prevCsSrvs);
-                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 2u, prevCsUavs, kKeepUavCount);
+                    const UINT kKeepUavCount[4] = {~0u, ~0u, ~0u, ~0u};
+                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, nullUavs4, nullptr);
+                    sc.d3dCtx->CSSetShaderResources(0u, 7u, prevCsSrvs);
+                    sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, prevCsUavs, kKeepUavCount);
                     prevCsCb0.RestoreCS(sc.d3dCtx, 0u, d3dCtx1);
                     prevCsCb4.RestoreCS(sc.d3dCtx, 4u, d3dCtx1);
                     sc.d3dCtx->CSSetSamplers(0u, 3u, prevCsSamps);
@@ -2033,11 +2313,11 @@ bool ExecuteC0TieredDrawSeh(
 
     if (swappedCs) {
         __try {
-            ID3D11UnorderedAccessView* const nullUavs2[2] = {nullptr, nullptr};
-            const UINT kKeepUavCount[2] = {~0u, ~0u};
-            sc.d3dCtx->CSSetUnorderedAccessViews(0u, 2u, nullUavs2, nullptr);
-            sc.d3dCtx->CSSetShaderResources(0u, 6u, prevCsSrvs);
-            sc.d3dCtx->CSSetUnorderedAccessViews(0u, 2u, prevCsUavs, kKeepUavCount);
+            ID3D11UnorderedAccessView* const nullUavs4[4] = {nullptr, nullptr, nullptr, nullptr};
+            const UINT kKeepUavCount[4] = {~0u, ~0u, ~0u, ~0u};
+            sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, nullUavs4, nullptr);
+            sc.d3dCtx->CSSetShaderResources(0u, 7u, prevCsSrvs);
+            sc.d3dCtx->CSSetUnorderedAccessViews(0u, 4u, prevCsUavs, kKeepUavCount);
             prevCsCb0.RestoreCS(sc.d3dCtx, 0u, d3dCtx1);
             prevCsCb4.RestoreCS(sc.d3dCtx, 4u, d3dCtx1);
             sc.d3dCtx->CSSetSamplers(0u, 3u, prevCsSamps);
@@ -2072,10 +2352,10 @@ bool ExecuteC0TieredDrawSeh(
         }
     }
 
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < 4; ++i) {
         SafeRelease(prevCsUavs[i]);
     }
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < 7; ++i) {
         SafeRelease(prevCsSrvs[i]);
     }
     for (int i = 0; i < 3; ++i) {
