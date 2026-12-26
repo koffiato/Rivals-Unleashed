@@ -1,0 +1,131 @@
+# SPDX-License-Identifier: MIT
+# Enforces target-to-target #include boundaries matching CMakeLists.txt.
+
+if(NOT DEFINED SRC_DIR OR NOT DEFINED CMAKE_FILE)
+    message(FATAL_ERROR "CheckLayerBoundaries.cmake requires -DSRC_DIR=... and -DCMAKE_FILE=...")
+endif()
+
+file(TO_CMAKE_PATH "${SRC_DIR}" SRC_DIR)
+file(TO_CMAKE_PATH "${CMAKE_FILE}" CMAKE_FILE)
+
+# Parse add_library(<target> ...) blocks in CMakeLists.txt to map src/ files to targets.
+file(READ "${CMAKE_FILE}" cmake_content)
+string(REPLACE "\r\n" "\n" cmake_lines_raw "${cmake_content}")
+string(REPLACE "\n" ";" cmake_lines "${cmake_lines_raw}")
+
+set(cur_target "")
+foreach(line IN LISTS cmake_lines)
+    if(line MATCHES "^[ \t]*add_library\\(([A-Za-z0-9_]+)")
+        set(cur_target "${CMAKE_MATCH_1}")
+    elseif(cur_target AND line MATCHES "^[ \t]*\\)")
+        set(cur_target "")
+    elseif(cur_target AND line MATCHES "src/([A-Za-z0-9_/]+\\.(cpp|h))")
+        set(rel "${CMAKE_MATCH_1}")
+        string(REPLACE "/" "_" key_rel "${rel}")
+        set("TMAP_${key_rel}" "${cur_target}")
+        if(rel MATCHES "\\.cpp$")
+            string(REGEX REPLACE "\\.cpp$" ".h" hdr_rel "${rel}")
+            string(REPLACE "/" "_" key_hdr "${hdr_rel}")
+            if(NOT DEFINED "TMAP_${key_hdr}")
+                set("TMAP_${key_hdr}" "${cur_target}")
+            endif()
+        endif()
+    endif()
+endforeach()
+
+# Explicit header-only and generated file mappings.
+set(TMAP_core_NoDestruct.h "ru_core_base")
+set(TMAP_core_SideTable.h "ru_core_base")
+set(TMAP_core_Version.h "ru_core_base")
+set(TMAP_core_ProfilerBridge.h "ru_core")
+set(TMAP_display_FsrPrepCommon.h "ru_rhi")
+set(TMAP_display_UpscalerTypes.h "ru_rhi")
+set(TMAP_display_MotionVectorsInternal.h "ru_render")
+set(TMAP_display_MotionVectorsShaders.h "ru_render")
+set(TMAP_frostbite_Types.h "ru_frostbite")
+set(TMAP_frostbite_Singletons.h "ru_frostbite")
+set(TMAP_ui_SettingsMenuInternal.h "ru_ui")
+set(TMAP_photomode_PhotoModeUiInternal.h "ru_photomode")
+set(TMAP_profiler_ProfilerHostClient.h "rivals_profiler_asi")
+set(TMAP_profiler_ProfilerCommon.h "rivals_profiler_asi")
+set(TMAP_audio_HeadphoneBinauralHrir.h "ru_audio")
+set(TMAP_audio_HeadphoneBinauralHrirData.h "ru_audio")
+
+# Allowed target dependencies (DAG).
+set(ALLOWED_ru_core_base "ru_core_base")
+set(ALLOWED_ru_core "ru_core_base;ru_core")
+set(ALLOWED_ru_d3d11_util "ru_core_base;ru_d3d11_util")
+set(ALLOWED_ru_rhi "ru_core_base;ru_core;ru_d3d11_util;ru_rhi")
+set(ALLOWED_ru_frostbite "ru_core_base;ru_core;ru_frostbite")
+set(ALLOWED_ru_audio "ru_core_base;ru_core;ru_frostbite;ru_audio")
+set(ALLOWED_ru_input "ru_core_base;ru_core;ru_frostbite;ru_input")
+set(ALLOWED_ru_gameplay "ru_core_base;ru_core;ru_frostbite;ru_gameplay")
+set(ALLOWED_ru_interpolation "ru_core_base;ru_core;ru_frostbite;ru_interpolation")
+set(ALLOWED_ru_window "ru_core_base;ru_core;ru_frostbite;ru_d3d11_util;ru_rhi;ru_window")
+set(ALLOWED_ru_render "ru_core_base;ru_core;ru_frostbite;ru_d3d11_util;ru_rhi;ru_interpolation;ru_render")
+set(ALLOWED_ru_ui "ru_core_base;ru_core;ru_frostbite;ru_d3d11_util;ru_rhi;ru_window;ru_ui")
+set(ALLOWED_ru_photomode "ru_core_base;ru_core;ru_frostbite;ru_d3d11_util;ru_rhi;ru_render;ru_gameplay;ru_input;ru_interpolation;ru_photomode")
+set(ALLOWED_rivals_profiler_asi "ru_core_base;ru_d3d11_util;rivals_profiler_asi")
+
+file(GLOB_RECURSE all_src RELATIVE "${SRC_DIR}" "${SRC_DIR}/*.h" "${SRC_DIR}/*.cpp")
+list(SORT all_src)
+
+set(violations "")
+set(checked_count 0)
+
+foreach(rel IN LISTS all_src)
+    math(EXPR checked_count "${checked_count} + 1")
+    string(REPLACE "/" "_" key_from "${rel}")
+    if(NOT DEFINED "TMAP_${key_from}")
+        list(APPEND violations "unmapped source file: ${rel}")
+        continue()
+    endif()
+    set(from_t "${TMAP_${key_from}}")
+
+    # Composition roots may include any layer.
+    if(from_t STREQUAL "rivals_unleashed_asi" OR from_t STREQUAL "dinput8")
+        continue()
+    endif()
+
+    set(allowed "${ALLOWED_${from_t}}")
+    file(STRINGS "${SRC_DIR}/${rel}" inc_lines REGEX "^[ \t]*#include[ \t]+\"[^\"]+\"")
+    foreach(inc_line IN LISTS inc_lines)
+        string(REGEX REPLACE "^[ \t]*#include[ \t]+\"([^\"]+)\".*$" "\\1" inc "${inc_line}")
+        string(REPLACE "\\" "/" inc "${inc}")
+        if(inc STREQUAL "core/Version.h")
+            continue()
+        endif()
+
+        # Ignore external/system quoted includes that do not exist under src/.
+        if(NOT EXISTS "${SRC_DIR}/${inc}")
+            continue()
+        endif()
+
+        string(REPLACE "/" "_" key_to "${inc}")
+        if(NOT DEFINED "TMAP_${key_to}")
+            list(APPEND violations "unmapped include target: ${rel} -> ${inc}")
+            continue()
+        endif()
+        set(to_t "${TMAP_${key_to}}")
+
+        # Profiler may include the pure C-ABI header core/ProfilerBridge.h, not Config/HangDebugger.
+        if(from_t STREQUAL "rivals_profiler_asi" AND inc STREQUAL "core/ProfilerBridge.h")
+            continue()
+        endif()
+
+        list(FIND allowed "${to_t}" found_idx)
+        if(found_idx EQUAL -1)
+            list(APPEND violations "${from_t} -> ${to_t}: ${rel} => ${inc}")
+        endif()
+    endforeach()
+endforeach()
+
+if(violations)
+    list(LENGTH violations vcount)
+    foreach(v IN LISTS violations)
+        message(STATUS "LAYER VIOLATION: ${v}")
+    endforeach()
+    message(FATAL_ERROR "Layer boundary check failed with ${vcount} violation(s).")
+endif()
+
+message(STATUS "Layer boundary check passed (${checked_count} files, 0 violations).")

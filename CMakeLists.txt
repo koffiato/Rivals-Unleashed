@@ -436,6 +436,17 @@ set_target_properties(rivals_profiler_asi PROPERTIES
     PDB_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}"
 )
 
+# Enforce target-to-target #include boundaries on every build.
+add_custom_target(ru_check_layers
+    COMMAND ${CMAKE_COMMAND}
+        "-DSRC_DIR=${CMAKE_SOURCE_DIR}/src"
+        "-DCMAKE_FILE=${CMAKE_SOURCE_DIR}/CMakeLists.txt"
+        -P "${CMAKE_SOURCE_DIR}/cmake/CheckLayerBoundaries.cmake"
+    COMMENT "Checking CMake layer #include boundaries"
+)
+add_dependencies(rivals_unleashed_asi ru_check_layers)
+add_dependencies(rivals_profiler_asi ru_check_layers)
+
 # Top-level target 1 (default): shipping layout in build/<Config>/
 add_custom_target(rivals_unleashed ALL
     DEPENDS dinput8 rivals_unleashed_asi
