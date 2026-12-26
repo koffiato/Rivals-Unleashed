@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: MIT
-#include "loader/LoaderCommon.h"
 #include "core/Version.h"
 
 #include "core/Callbacks.h"
@@ -7,6 +6,8 @@
 #include "core/HangDebugger.h"
 #include "core/Logger.h"
 #include "core/Memory.h"
+#include "core/NoDestruct.h"
+#include "core/ProfilerBridge.h"
 #include "core/SehMemory.h"
 
 #include "audio/EaAudioCoreFix.h"
@@ -23,6 +24,7 @@
 #include "display/Dx11RhiOpt.h"
 #include "display/HudScalingFix.h"
 #include "display/JitterController.h"
+#include "display/MotionBlur.h"
 #include "display/MotionVectors.h"
 #include "display/OcclusionScaleFix.h"
 #include "display/PlanarReflectionOpt.h"
@@ -30,13 +32,16 @@
 #include "display/SamplerBiasFix.h"
 #include "display/ShadowCascadeCache.h"
 #include "display/SmaaT2xFix.h"
+#include "display/TemporalAa.h"
 #include "display/TiledLightsFix.h"
 #include "display/Tonemapper.h"
 #include "display/UnleashedShadows.h"
+#include "display/Upscaler.h"
 #include "display/Vbao.h"
 #include "frostbite/BlueprintPatcher.h"
 #include "frostbite/Bootstrap.h"
 #include "frostbite/CasBundleCacheFix.h"
+#include "frostbite/Lz4FastDecoder.h"
 #include "frostbite/EnginePatches.h"
 #include "frostbite/EngineSettings.h"
 #include "frostbite/EnlightenFix.h"
@@ -86,17 +91,11 @@
 #include <filesystem>
 #include <iterator>
 
-#if defined(RU_PROFILER_TARGET)
-namespace ru::profiler {
-void RegisterEmbeddedProfiler(const std::filesystem::path& exeDir);
-}
-#endif
-
 namespace ru::loader {
 namespace {
 
 HANDLE g_singleInstanceMutex = nullptr;
-std::atomic<bool> g_isRivalsActive{false};
+ru::NoDestruct<std::filesystem::path> g_exeDir{};
 
 std::filesystem::path GetModuleDirectory(HMODULE mod) {
     wchar_t buf[MAX_PATH * 4]{};
@@ -108,13 +107,7 @@ std::filesystem::path GetModuleDirectory(HMODULE mod) {
 }
 
 const char* GetBuildTargetName() {
-#if defined(RU_PROXY_DINPUT8)
-    return "dinput8.dll proxy";
-#elif defined(RU_TARGET_ASI)
     return "RivalsUnleashed.asi";
-#else
-    return "RivalsUnleashed";
-#endif
 }
 
 struct SubsystemDesc {
@@ -132,6 +125,7 @@ constexpr SubsystemDesc kSubsystems[] = {
     { "VegetationFix",             [](const Config&) { frostbite::InstallVegetationFix(); } },
     { "EnlightenFix",              [](const Config&) { frostbite::InstallEnlightenFix(); } },
     { "CasBundleCacheFix",         [](const Config&) { frostbite::InstallCasBundleCacheFix(); } },
+    { "Lz4FastDecoder",            [](const Config&) { frostbite::InstallLz4FastDecoder(); } },
     { "ShaderSystemFix",           [](const Config&) { frostbite::InstallShaderSystemFix(); } },
     { "StreamingPoolFix",          [](const Config&) { frostbite::InstallStreamingPoolFix(); } },
     { "RendererParticleFix",       [](const Config&) { frostbite::InstallRendererParticleFix(); } },
@@ -161,7 +155,10 @@ constexpr SubsystemDesc kSubsystems[] = {
     { "ArOverlayFix",              [](const Config&) { display::InstallArOverlayFix(); } },
     { "JitterController",          [](const Config&) { display::InstallJitterController(); } },
     { "MotionVectors",             [](const Config&) { display::InstallMotionVectors(); } },
+    { "MotionBlur",                [](const Config&) { display::InstallMotionBlur(); } },
     { "SmaaT2xFix",                [](const Config&) { display::InstallSmaaT2xFix(); } },
+    { "TemporalAa",                [](const Config&) { display::InitTemporalAa(); } },
+    { "Upscaler",                  [](const Config&) { display::InitUpscaler(); } },
     { "TiledLightsFix",            [](const Config&) { display::InstallTiledLightsFix(); } },
     { "PlanarReflectionOpt",       [](const Config&) { display::InstallPlanarReflectionOpt(); } },
     { "ResampleFix",               [](const Config&) { display::InstallResampleFix(); } },
@@ -228,6 +225,7 @@ void InitializeAllSubsystems() {
         log::FormatLogLevel(cfg.logLevel),
         cfg.hangWatchdog ? 1 : 0);
 
+    ru::AttachProfilerIfLoaded(g_exeDir->c_str());
     ru::events::DispatchSubsystemPreInit();
     for (size_t i = 0; i < std::size(kSubsystems); ++i) {
         if (kSubsystems[i].init != nullptr) {
@@ -275,32 +273,33 @@ void OnProcessAttach(HINSTANCE hinstDLL) {
 
     const std::filesystem::path exeDir = GetModuleDirectory(nullptr);
     const std::filesystem::path dllDir = GetModuleDirectory(hinstDLL);
+    *g_exeDir = exeDir;
 
-    std::filesystem::path iniPath = exeDir / L"RivalsUnleashed.ini";
-    bool iniFound = Config::Load(iniPath);
-    if (!iniFound && !dllDir.empty() && dllDir != exeDir) {
+    std::filesystem::path iniPath;
+    bool iniFound = false;
+    if (!dllDir.empty()) {
         iniPath = dllDir / L"RivalsUnleashed.ini";
         iniFound = Config::Load(iniPath);
     }
-    if (!iniFound && !exeDir.empty()) {
-        Config::SetIniPath(exeDir / L"RivalsUnleashed.ini");
+    if (!iniFound && !exeDir.empty() && exeDir != dllDir) {
+        iniPath = exeDir / L"RivalsUnleashed.ini";
+        iniFound = Config::Load(iniPath);
+    }
+    const std::filesystem::path defaultDir = !dllDir.empty() ? dllDir : exeDir;
+    if (!iniFound && !defaultDir.empty()) {
+        Config::SetIniPath(defaultDir / L"RivalsUnleashed.ini");
     }
 
     const Config& cfg = Config::Get();
-    log::Init(exeDir / L"RivalsUnleashed.log", cfg.logLevel);
+    log::Init(defaultDir / L"RivalsUnleashed.log", cfg.logLevel);
     log::Info("Rivals-Unleashed v" RU_VERSION_STRING " attached via %s (PID=%lu)", GetBuildTargetName(), GetCurrentProcessId());
     Config::FlushLoadDiagnostics();
-#if defined(RU_PROFILER_TARGET)
-    ru::profiler::RegisterEmbeddedProfiler(exeDir);
-#endif
 
     ru::events::RegisterOnCleanExit([]() {
         ru::seh::DumpFaultSummary();
         log::Info("Rivals-Unleashed: game window closing; flushing log.");
         log::Flush();
     });
-
-    g_isRivalsActive.store(true, std::memory_order_release);
 
     // Apply Per-Monitor DPI Awareness V2 immediately before any game window is created
     display::ApplyEarlyDpiFix();
@@ -325,10 +324,6 @@ void OnProcessDetach(LPVOID lpvReserved) {
 }
 
 } // namespace
-
-bool IsRivalsActiveForProcess() {
-    return g_isRivalsActive.load(std::memory_order_acquire);
-}
 
 } // namespace ru::loader
 

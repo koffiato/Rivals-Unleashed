@@ -8,7 +8,7 @@ Rivals Unleashed targets the unmodified retail 64-bit Windows PC executable of *
 
 - **Target binary**: `NFS14.exe` x64 v1.4.0.0 (image base `0x140000000`, PE timestamp `0x52F0EC6F`)
 - **Platform**: Windows 10/11 (x64)
-- **Shipping outputs**: `dinput8.dll` (DirectInput8 proxy) and `RivalsUnleashed.asi` (ASI loader plugin)
+- **Shipping outputs**: `dinput8.dll` (minimal DirectInput8 proxy and ASI loader), `Scripts/RivalsUnleashed.asi` (mod plugin), `Scripts/RivalsUnleashed.ini`, `ReadMe.txt`, and `Licenses/`
 
 Helper processes in the game directory (such as `ActivationUI.exe`) must be ignored on attach. At startup, the loader waits for `Core/Activation64.dll` to finish decrypting `NFS14.exe` before installing subsystem hooks rather than modifying or bypassing DRM.
 
@@ -33,11 +33,12 @@ Contributions outside the project's technical restoration, performance, and qual
 
 ```text
 config/                  Shipped RivalsUnleashed.ini template (CRLF)
+packaging/               ReadMe.txt.in template and license texts copied into staged builds
 external/                Vendored third-party libraries (safetyhook + Zydis, tracy)
 assets/                  README logo and screenshots
 src/
-  loader/                DllMain, dinput8.dll proxy exports, Version.rc, single-instance guard, kSubsystems bootstrap
-  core/                  Config, HookTransaction, Memory, SehMemory, NoDestruct, SideTable, Logger, Callbacks, RuntimeState, HangDebugger, Version.h.in
+  loader/                AsiLoader.cpp (minimal dinput8.dll), DllMain.cpp, ProxyDInput8.def, Version.rc, single-instance guard, kSubsystems bootstrap
+  core/                  Config, HookTransaction, Memory, SehMemory, NoDestruct, SideTable, Logger, Callbacks, RuntimeState, ProfilerBridge, HangDebugger, Version.h.in
   frostbite/             DRM unpack bootstrap, Types.h, Singletons.h, EngineSettings, EnginePatches, BlueprintPatcher, EbxBuilder, engine/physics/streaming fixes
   interpolation/         30 Hz -> render FPS interpolation (vehicles, wheels/FX, cameras, drivers/aero, helicopters, weapons, UI/world)
   display/               DXGI/D3D11 hub, D3d11Helpers, window modes, Flip Model, AA, jitter/motion vectors, resolution scale, AO, shadows, reflections, DoF, auto-exposure, tonemapping, Reflex, Anti-Lag 2
@@ -46,7 +47,7 @@ src/
   input/                 Raw input, Alt-Tab input recovery, stick deadzone, Xbox Impulse Triggers
   photomode/             Camera rig, effects drawer, LUT loader, world staging, native UI, lossless PNG capture
   ui/                    Native Frostbite Settings menu integration and Scaleform fixes
-  profiler/              Opt-in Tracy profiler targets, HUD overlay, buffer viewer, and GPU/engine probes (excluded from shipping builds)
+  profiler/              Opt-in standalone RivalsProfiler.asi plugin (Tracy profiler, HUD overlay, buffer viewer, and GPU/engine probes; excluded from default builds)
 ```
 
 ### Namespaces and Layer Boundaries
@@ -54,8 +55,8 @@ src/
 - Each directory under `src/` maps to its corresponding namespace: `ru::loader`, `ru::frostbite`, `ru::interp` (`src/interpolation/`), `ru::display`, `ru::audio`, `ru::gameplay`, `ru::input`, `ru::photomode`, `ru::ui`, `ru::profiler`, and `ru` / `ru::<service>` (`ru::hooks`, `ru::mem`, `ru::seh`, `ru::log`, `ru::events`, `ru::state`, `ru::diag`) under `src/core/`.
 - Shared Frostbite definitions live in `src/frostbite/Types.h` (`namespace fb`) and `src/frostbite/Singletons.h` (`namespace ru::frostbite`).
 - Prefer `ru::state` (`src/core/RuntimeState.h`) for cross-layer atomic snapshots and `ru::events` (`src/core/Callbacks.h`) for lifecycle hooks (Present, periodic ticks, WndProc observers, render-settings sync, clean exit) rather than adding cyclic includes between feature directories.
-- Keep shipping feature code free of `RU_PROFILER_TARGET` guards and Tracy includes. Instrumented profiler builds (`rivals_dinput8_profile` and `rivals_asi_profile`) attach to `ru_common` through `src/loader/DllMain.cpp`, `ru::events` callbacks, and lightweight no-op-by-default display inspection hooks (`src/display/JitterController.h`, `src/display/MotionVectors.h`, `src/display/Vbao.h`) called from `ProfilerEntry.cpp` and `BufferViewer.cpp` (outside `ru_profiler`).
-- Keep `ru_profiler` and the shared core files in `RU_PROFILER_VANILLA_CORE_SOURCES` (`src/core/{Callbacks,Logger,Memory,SehMemory,HookTransaction,RuntimeState}.cpp` and `src/display/D3d11Helpers.cpp`) decoupled from `Config` and other `ru_common` subsystems. Both `rivals_profiler_vanilla` and `rivals_profiler_vanilla_asi` compile `RU_PROFILER_VANILLA_CORE_SOURCES` and link `ru_profiler` directly without linking `ru_common`.
+- Keep shipping feature code free of `RU_PROFILER_TARGET` guards and Tracy includes. The opt-in `RivalsProfiler.asi` plugin is decoupled from `ru_common` and attaches to `RivalsUnleashed.asi` at runtime through the C-ABI bridge in `src/core/ProfilerBridge.h` (`RuProfilerAttachHost` / `RuGetProfilerHostApi`), or runs standalone on vanilla `NFS14.exe` when `RivalsUnleashed.asi` is absent.
+- Keep `src/profiler/` (using `src/profiler/ProfilerHostClient.h`) and the core files compiled into `rivals_profiler_asi` (`src/core/{Callbacks,Logger,Memory,SehMemory,HookTransaction,RuntimeState}.cpp` and `src/display/D3d11Helpers.cpp`) decoupled from `Config` and other `ru_common` subsystems.
 
 ## Development Setup and Building
 
@@ -67,7 +68,7 @@ src/
 
 ### Shipping Targets
 
-Configure and build both default Release targets (`rivals_dinput8` -> `build/Release/dinput8.dll` and `rivals_asi` -> `build/Release/RivalsUnleashed.asi`):
+Configure and build the default `rivals_unleashed` target, which builds `dinput8.dll` and `Scripts/RivalsUnleashed.asi` and stages `ReadMe.txt`, `Scripts/RivalsUnleashed.ini`, and `Licenses/` into `build/Release/` (with `.lib`, `.exp`, and `.pdb` intermediates placed in `build/intermediates/Release/`):
 
 ```powershell
 cmake -B build -A x64
@@ -76,22 +77,17 @@ cmake --build build --config Release
 
 Release builds compile with `/W4 /EHsc /MP /Zc:threadSafeInit- /O2 /Gy /Gw /GL` and link with `/LTCG /OPT:REF /OPT:ICF`. Keep builds warning-free at `/W4`.
 
-### Opt-In Profiler Targets
+### Opt-In Profiler Target
 
-`CMakeLists.txt` defines `EXCLUDE_FROM_ALL` Tracy profiler targets so shipping binaries carry zero profiler code or overhead:
-
-- `rivals_dinput8_profile` / `rivals_asi_profile`: instrumented Rivals Unleashed builds (output under `build/Release/profiler/`)
-- `rivals_profiler_vanilla` / `rivals_profiler_vanilla_asi`: vanilla baseline profiler builds without mod patches (output under `build/Release/profiler/vanilla/`)
-
-Example build command:
+`CMakeLists.txt` defines one `EXCLUDE_FROM_ALL` top-level profiler target (`profiler`) so default shipping builds carry zero profiler code or overhead. Building it builds `rivals_unleashed` as well and adds `Scripts/RivalsProfiler.asi` and `Licenses/Tracy-BSD-3-Clause.txt` to `build/Release/`:
 
 ```powershell
-cmake --build build --config Release --target rivals_dinput8_profile
+cmake --build build --config Release --target profiler
 ```
 
 ### Local Testing Deployment
 
-Copy **one** built binary (`build/Release/dinput8.dll` or `build/Release/RivalsUnleashed.asi`) and `config/RivalsUnleashed.ini` into your Need for Speed: Rivals directory next to `NFS14.exe`. Runtime diagnostics are written to `RivalsUnleashed.log` next to `NFS14.exe`; set `LogLevel = Debug` under `[Diagnostics]` while diagnosing hooks or startup issues.
+Copy the contents of `build/Release/` into your Need for Speed: Rivals directory next to `NFS14.exe` (or copy only `Scripts/` when using an existing ASI loader). Runtime diagnostics are written to `RivalsUnleashed.log` next to `RivalsUnleashed.asi` (or `RivalsProfiler.log` next to `NFS14.exe` when running `RivalsProfiler.asi` standalone without `RivalsUnleashed.asi`); set `LogLevel = Debug` under `[Diagnostics]` while diagnosing hooks or startup issues.
 
 ## Hooking, Patching, and Runtime Safety
 
@@ -141,7 +137,7 @@ Copy **one** built binary (`build/Release/dinput8.dll` or `build/Release/RivalsU
 3. Document the key and valid values in `config/RivalsUnleashed.ini` (keep CRLF line endings).
 4. Include the option in the startup summary log in `InitializeAllSubsystems()` inside `src/loader/DllMain.cpp`.
 5. If the option controls Frostbite runtime settings containers, enforce it in `src/frostbite/EngineSettings.cpp` so Lua/console/settings flushes cannot revert it.
-6. If the option belongs in the in-game menus, wire it into `src/ui/SettingsMenuMod.cpp` (plus `SettingsMenuInternal.h`, `SettingsMenuBlueprints.cpp`, and `SettingsMenuLoc.cpp` as needed).
+6. If the option belongs in the in-game menus, wire it into `src/ui/SettingsMenu*.cpp` and `src/ui/SettingsMenuInternal.h` as needed.
 7. Update [CHANGES.md](CHANGES.md) (and [README.md](README.md) if it is a headline feature or sample INI option).
 
 ## Coding Style and Conventions
@@ -163,11 +159,11 @@ Copy **one** built binary (`build/Release/dinput8.dll` or `build/Release/RivalsU
 
 Because Rivals Unleashed patches the retail `NFS14.exe` executable at runtime, there is no standalone automated unit-test suite. Validate every change with both build checks and live in-game testing:
 
-1. **Clean Release build**: Build both `rivals_dinput8` (`dinput8.dll`) and `rivals_asi` (`RivalsUnleashed.asi`) in Release with zero new `/W4` warnings. If you modified `src/profiler/`, `src/loader/`, `src/display/D3d11Helpers.cpp`, any display header consumed by the profiler (`src/display/JitterController.h`, `src/display/MotionVectors.h`, `src/display/Vbao.h`), `src/core/NoDestruct.h`, `src/core/Version.h.in`, or any of the `src/core/` files compiled into `rivals_profiler_vanilla` and `rivals_profiler_vanilla_asi` via `RU_PROFILER_VANILLA_CORE_SOURCES` (`Callbacks`, `Logger`, `Memory`, `SehMemory`, `HookTransaction`, `RuntimeState`), build the profiler targets too.
+1. **Clean Release build**: Build the default `rivals_unleashed` target (`dinput8.dll` and `Scripts/RivalsUnleashed.asi`) in Release with zero new `/W4` or linker warnings. If you modified `src/profiler/`, `src/loader/`, `src/core/ProfilerBridge.*`, `src/display/D3d11Helpers.cpp`, any display header bridged to the profiler, `src/core/NoDestruct.h`, `src/core/Version.h.in`, or any of the `src/core/` files compiled into `rivals_profiler_asi` (`Callbacks`, `Logger`, `Memory`, `SehMemory`, `HookTransaction`, `RuntimeState`), build `--target profiler` too.
 2. **Clean startup and logs**: Launch `NFS14.exe` and inspect `RivalsUnleashed.log` (at `Info` and `Debug` levels) for signature mismatches, skipped hooks, or SEH faults.
 3. **30 FPS and high-FPS parity**: Test at `MaxFps = 30` alongside high-FPS play (such as `60`, `120+`, or uncapped) whenever touching timing, interpolation, physics, cameras, particles, or audio.
 4. **State transitions and teardown**: Exercise Hideout/Command Post, FreeDrive, Pursuit/Interceptor events, Alt-Tab and window-mode switches, Photo Mode, and clean game exit (confirm no shutdown hangs and no unexpected `DumpFaultSummary` warnings).
-5. **Measured performance**: For optimization PRs, measure before and after with the opt-in profiler targets (`rivals_dinput8_profile` / `rivals_asi_profile` vs. `rivals_profiler_vanilla` / `rivals_profiler_vanilla_asi`) or repeatable frame-time captures rather than relying on subjective feel.
+5. **Measured performance**: For optimization PRs, measure before and after with the opt-in `profiler` target (`Scripts/RivalsProfiler.asi` attached to `RivalsUnleashed.asi` vs. standalone on vanilla `NFS14.exe`) or repeatable frame-time captures rather than relying on subjective feel.
 
 ## Commits, Pull Requests, and Issue Reports
 
@@ -209,7 +205,7 @@ For feature requests, describe the use case clearly and confirm it fits within t
 
 - **Single source of version metadata**: Bump `project(RivalsUnleashed VERSION <major>.<minor>.<patch> ...)` and `RU_VERSION_PRERELEASE` (empty for stable releases, or a suffix such as `"rc1"` for prereleases) in `CMakeLists.txt`. Configuring CMake generates `build/generated/core/Version.h` (under `${CMAKE_CURRENT_BINARY_DIR}`) from `src/core/Version.h.in`, which feeds the PE version resource in `src/loader/Version.rc`, startup logs in `src/loader/DllMain.cpp`, and PNG metadata in `src/photomode/PhotoModeCapture.cpp`.
 - **Release documentation**: Keep [CHANGES.md](CHANGES.md) up to date with every user-visible fix, optimization, or feature before tagging a release (`v<major>.<minor>.<patch>`, or `v<major>.<minor>.<patch>-<prerelease>` for prereleases), and update [README.md](README.md) or `config/RivalsUnleashed.ini` when user-facing options change.
-- **Shipped release artifacts**: Release packages ship the default Release outputs (`dinput8.dll` from `rivals_dinput8` and `RivalsUnleashed.asi` from `rivals_asi`) alongside `config/RivalsUnleashed.ini`. Keep all opt-in Tracy profiler builds (`rivals_dinput8_profile`, `rivals_asi_profile`, `rivals_profiler_vanilla`, `rivals_profiler_vanilla_asi`) out of releases.
+- **Shipped release artifacts**: Release packages ship the default `rivals_unleashed` Release outputs (`ReadMe.txt`, `dinput8.dll`, `Scripts/RivalsUnleashed.asi`, `Scripts/RivalsUnleashed.ini`, and `Licenses/`). Keep `Scripts/RivalsProfiler.asi` and `Licenses/Tracy-BSD-3-Clause.txt` from the opt-in `profiler` target out of releases.
 
 ## License
 

@@ -2,14 +2,18 @@
 #include <winver.h>
 #include "core/Version.h"
 
-#if defined(RU_PROXY_DINPUT8)
-#define RU_RC_FILE_DESCRIPTION  "Rivals Unleashed (DirectInput8 Proxy)"
+#if defined(RU_TARGET_ASI_LOADER)
+#define RU_RC_FILE_DESCRIPTION  "Rivals Unleashed (ASI Loader)"
 #define RU_RC_INTERNAL_NAME     "dinput8"
 #define RU_RC_ORIGINAL_FILENAME "dinput8.dll"
 #elif defined(RU_TARGET_ASI)
 #define RU_RC_FILE_DESCRIPTION  "Rivals Unleashed (ASI Plugin)"
 #define RU_RC_INTERNAL_NAME     "RivalsUnleashed"
 #define RU_RC_ORIGINAL_FILENAME "RivalsUnleashed.asi"
+#elif defined(RU_TARGET_PROFILER)
+#define RU_RC_FILE_DESCRIPTION  "Rivals Unleashed (Profiler Plugin)"
+#define RU_RC_INTERNAL_NAME     "RivalsProfiler"
+#define RU_RC_ORIGINAL_FILENAME "RivalsProfiler.asi"
 #else
 #define RU_RC_FILE_DESCRIPTION  "Rivals Unleashed"
 #define RU_RC_INTERNAL_NAME     "RivalsUnleashed"

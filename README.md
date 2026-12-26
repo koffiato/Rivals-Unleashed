@@ -48,7 +48,7 @@
   - **Game Settings, Controls & Extras**: In-game controls for Rivals Unleashed's gameplay and input options, updated controller and keyboard binding screens, plus a little something to top it all off in *Extras*.
 - **Discord Rich Presence**: Shows your live Redview County activity, faction, current car, and nearby player count on Discord.
 - **Built-In Diagnostics**: Non-invasive 4-second frame-stall and crash stack unwinder logging to `RivalsUnleashed.log`.
-- **Flexible Deployment**: Builds as `dinput8.dll` (recommended) or `RivalsUnleashed.asi` if you want to use it with other mods.
+- **Flexible Deployment**: Ships with a minimal `dinput8.dll` ASI loader that loads `Scripts/RivalsUnleashed.asi`, or copy only `Scripts/` if you already use another ASI loader.
 
 *For an exhaustive technical list of every change and patch in the mod, see [CHANGES.md](CHANGES.md).*
 
@@ -87,11 +87,13 @@
 
 ## Installation
 
-1. Build or grab **one** of the x64 release binaries:
-   - `dinput8.dll` (recommended)
-   - `RivalsUnleashed.asi` (for ASI loaders)
-2. Copy your chosen binary and `RivalsUnleashed.ini` into your **Need for Speed: Rivals** installation directory (next to `NFS14.exe`).
-3. Customize `RivalsUnleashed.ini` if desired (or configure options directly in the in-game Settings menus) and launch the game normally (Steam, EA App, or Frosty).
+1. Build or download the release package, which contains:
+   - `dinput8.dll` (minimal DirectInput8 proxy and ASI loader)
+   - `Scripts/RivalsUnleashed.asi` (mod plugin)
+   - `Scripts/RivalsUnleashed.ini` (configuration file)
+   - `ReadMe.txt` and `Licenses/`
+2. Copy those files into your **Need for Speed: Rivals** installation directory (next to `NFS14.exe`). If you already use another ASI loader, copy only the `Scripts/` folder.
+3. Customize `Scripts/RivalsUnleashed.ini` if desired (or configure options directly in the in-game Settings menus) and launch the game normally (Steam, EA App, or Frosty).
 
 ## Configuration Sample (`RivalsUnleashed.ini`)
 
@@ -162,7 +164,7 @@ SinglePlayerPause = true
 
 ## Diagnostics
 
-Runtime logs are written to `RivalsUnleashed.log` next to `NFS14.exe` according to `LogLevel` (`Off`, `Error`, `Warn`, `Info`, or `Debug` under `[Diagnostics]`; default `Info`). Stall and crash stack traces are written on an unexpected stall or crash whenever `HangWatchdog` is enabled.
+Runtime logs are written to `RivalsUnleashed.log` next to `RivalsUnleashed.asi` according to `LogLevel` (`Off`, `Error`, `Warn`, `Info`, or `Debug` under `[Diagnostics]`; default `Info`). Stall and crash stack traces are written on an unexpected stall or crash whenever `HangWatchdog` is enabled.
 
 ## Building from Source
 
@@ -176,6 +178,12 @@ Runtime logs are written to `RivalsUnleashed.log` next to `NFS14.exe` according 
 ```powershell
 cmake -B build -A x64
 cmake --build build --config Release
+```
+
+The default `rivals_unleashed` target stages `ReadMe.txt`, `dinput8.dll`, `Scripts/RivalsUnleashed.asi`, `Scripts/RivalsUnleashed.ini`, and `Licenses/` under `build/Release/`. To also build the opt-in Tracy profiler plugin (`Scripts/RivalsProfiler.asi` and `Licenses/Tracy-BSD-3-Clause.txt`), run:
+
+```powershell
+cmake --build build --config Release --target profiler
 ```
 
 ## License and Disclosures

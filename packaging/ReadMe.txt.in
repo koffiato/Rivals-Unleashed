@@ -1,0 +1,19 @@
+Rivals Unleashed @RU_VERSION_STRING@
+======================
+
+A standalone, Frosty-free x64 framerate unlocker (30 Hz physics + variable render FPS),
+full-scene frame interpolator, native settings and graphics expansion, Photo Mode,
+audio restoration, and display/input stability suite for Need for Speed: Rivals.
+
+Installation
+------------
+1. Copy dinput8.dll and the Scripts folder (Scripts/RivalsUnleashed.asi and
+   Scripts/RivalsUnleashed.ini) into your Need for Speed: Rivals installation
+   directory (next to NFS14.exe).
+   - If you already use another ASI loader, copy only the Scripts folder.
+   - If upgrading from an older layout, remove any root RivalsUnleashed.asi.
+2. Customize Scripts/RivalsUnleashed.ini if desired (or configure options directly
+   in the in-game Settings menus) and launch the game normally (Steam, EA App, or
+   Frosty).
+
+See the Licenses folder for the MIT License and third-party notices.

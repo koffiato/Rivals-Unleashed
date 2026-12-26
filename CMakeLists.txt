@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT
 cmake_minimum_required(VERSION 3.20)
 
-project(RivalsUnleashed VERSION 1.5.1 LANGUAGES C CXX)
+project(RivalsUnleashed VERSION 1.5.1 LANGUAGES C CXX ASM_MASM)
 
 set(RU_VERSION_PRERELEASE "")
 if(RU_VERSION_PRERELEASE STREQUAL "")
@@ -17,6 +17,11 @@ configure_file(
     ${CMAKE_CURRENT_BINARY_DIR}/generated/core/Version.h
     @ONLY
 )
+configure_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/ReadMe.txt.in
+    ${CMAKE_CURRENT_BINARY_DIR}/generated/ReadMe.txt
+    @ONLY
+)
 
 if(NOT WIN32)
     message(FATAL_ERROR "RivalsUnleashed only supports Windows.")
@@ -30,16 +35,23 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+set(RU_INTERMEDIATES_DIR "${CMAKE_BINARY_DIR}/intermediates/$<CONFIG>")
+set(RU_STAGING_DIR "${CMAKE_BINARY_DIR}/$<CONFIG>")
+
+set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}")
+set(CMAKE_PDB_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}")
+set(CMAKE_COMPILE_PDB_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}")
+
 if(MSVC)
     add_compile_options(
-        /W4
-        /EHsc
-        /MP
-        /Zc:threadSafeInit-
-        $<$<CONFIG:Release>:/O2>
-        $<$<CONFIG:Release>:/Gy>
-        $<$<CONFIG:Release>:/Gw>
-        $<$<CONFIG:Release>:/GL>
+        $<$<COMPILE_LANGUAGE:C,CXX>:/W4>
+        $<$<COMPILE_LANGUAGE:C,CXX>:/EHsc>
+        $<$<COMPILE_LANGUAGE:C,CXX>:/MP>
+        $<$<COMPILE_LANGUAGE:C,CXX>:/Zc:threadSafeInit->
+        $<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CONFIG:Release>>:/O2>
+        $<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CONFIG:Release>>:/Gy>
+        $<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CONFIG:Release>>:/Gw>
+        $<$<AND:$<COMPILE_LANGUAGE:C,CXX>,$<CONFIG:Release>>:/GL>
     )
     add_link_options(
         $<$<CONFIG:Release>:/LTCG>
@@ -63,12 +75,14 @@ if(MSVC)
     )
 endif()
 
-# Common library
+# Common library for RivalsUnleashed.asi
 add_library(ru_common STATIC
     src/core/Callbacks.cpp
     src/core/Config.cpp
     src/core/Logger.cpp
     src/core/Memory.cpp
+    src/core/ProfilerBridge.cpp
+    src/core/ProfilerBridge.h
     src/core/RuntimeState.cpp
     src/core/HangDebugger.cpp
     src/core/HookTransaction.cpp
@@ -80,6 +94,8 @@ add_library(ru_common STATIC
     src/frostbite/BlueprintPatcher.cpp
     src/frostbite/EbxBuilder.cpp
     src/frostbite/CasBundleCacheFix.cpp
+    src/frostbite/Lz4FastDecoder.cpp
+    src/frostbite/Lz4FastDecoderAsm.asm
     src/frostbite/EnlightenFix.cpp
     src/frostbite/HavokPhysicsFix.cpp
     src/frostbite/JobSystemOpt.cpp
@@ -121,8 +137,11 @@ add_library(ru_common STATIC
     src/display/Dx11RhiOpt.cpp
     src/display/DiaphragmDof.cpp
     src/display/DynamicEnvmapOpt.cpp
+    src/display/FsrDx12Bridge.cpp
+    src/display/FsrDx12Bridge.h
     src/display/HudScalingFix.cpp
     src/display/JitterController.cpp
+    src/display/MotionBlur.cpp
     src/display/MotionVectors.cpp
     src/display/OcclusionScaleFix.cpp
     src/display/PlanarReflectionOpt.cpp
@@ -130,9 +149,13 @@ add_library(ru_common STATIC
     src/display/SamplerBiasFix.cpp
     src/display/ShadowCascadeCache.cpp
     src/display/SmaaT2xFix.cpp
+    src/display/TemporalAa.cpp
+    src/display/TemporalAa.h
     src/display/TiledLightsFix.cpp
     src/display/Tonemapper.cpp
     src/display/UnleashedShadows.cpp
+    src/display/Upscaler.cpp
+    src/display/Upscaler.h
     src/display/Vbao.cpp
     src/photomode/PhotoMode.cpp
     src/photomode/PhotoModeCamera.cpp
@@ -143,7 +166,10 @@ add_library(ru_common STATIC
     src/photomode/PhotoModeUiBuilder.cpp
     src/photomode/PhotoModeWorld.cpp
     src/ui/ScaleformFix.cpp
+    src/ui/SettingsMenuAudio.cpp
     src/ui/SettingsMenuBlueprints.cpp
+    src/ui/SettingsMenuControls.cpp
+    src/ui/SettingsMenuExtras.cpp
     src/ui/SettingsMenuLoc.cpp
     src/ui/SettingsMenuMod.cpp
 )
@@ -174,35 +200,48 @@ if(MSVC)
     )
 endif()
 
-# Target 1: dinput8.dll proxy
-add_library(rivals_dinput8 SHARED
-    src/loader/DllMain.cpp
-    src/loader/ProxyDInput8.cpp
+# Minimal DirectInput8 proxy and ASI loader -> build/<Config>/dinput8.dll
+add_library(dinput8 SHARED
+    src/loader/AsiLoader.cpp
     src/loader/ProxyDInput8.def
     src/loader/Version.rc
 )
-target_compile_definitions(rivals_dinput8 PRIVATE RU_PROXY_DINPUT8=1)
-set_target_properties(rivals_dinput8 PROPERTIES
+target_include_directories(dinput8 PRIVATE
+    ${CMAKE_SOURCE_DIR}/src
+    ${CMAKE_CURRENT_BINARY_DIR}/generated
+)
+target_compile_definitions(dinput8 PRIVATE
+    RU_TARGET_ASI_LOADER=1
+    UNICODE
+    _UNICODE
+)
+target_link_libraries(dinput8 PRIVATE kernel32)
+set_target_properties(dinput8 PROPERTIES
     PREFIX ""
     OUTPUT_NAME "dinput8"
     SUFFIX ".dll"
+    RUNTIME_OUTPUT_DIRECTORY "${RU_STAGING_DIR}"
+    ARCHIVE_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}"
+    PDB_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}"
 )
-target_link_libraries(rivals_dinput8 PRIVATE ru_common)
 
-# Target 2: RivalsUnleashed.asi plugin
-add_library(rivals_asi SHARED
+# Main mod plugin -> build/<Config>/Scripts/RivalsUnleashed.asi
+add_library(rivals_unleashed_asi SHARED
     src/loader/DllMain.cpp
     src/loader/Version.rc
 )
-target_compile_definitions(rivals_asi PRIVATE RU_TARGET_ASI=1)
-set_target_properties(rivals_asi PROPERTIES
+target_compile_definitions(rivals_unleashed_asi PRIVATE RU_TARGET_ASI=1)
+target_link_libraries(rivals_unleashed_asi PRIVATE ru_common)
+set_target_properties(rivals_unleashed_asi PROPERTIES
     PREFIX ""
     OUTPUT_NAME "RivalsUnleashed"
     SUFFIX ".asi"
+    RUNTIME_OUTPUT_DIRECTORY "${RU_STAGING_DIR}/Scripts"
+    ARCHIVE_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}"
+    PDB_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}"
 )
-target_link_libraries(rivals_asi PRIVATE ru_common)
 
-# Optional profiler targets (excluded from default builds; zero impact on shipping binaries).
+# Optional Tracy client for standalone profiler plugin
 add_library(tracy_client STATIC EXCLUDE_FROM_ALL
     external/tracy/public/TracyClient.cpp
 )
@@ -230,20 +269,32 @@ if(MSVC)
     )
 endif()
 
-add_library(ru_profiler STATIC EXCLUDE_FROM_ALL
+# Standalone profiler plugin -> build/<Config>/Scripts/RivalsProfiler.asi
+add_library(rivals_profiler_asi SHARED EXCLUDE_FROM_ALL
+    src/profiler/ProfilerEntry.cpp
+    src/profiler/BufferViewer.cpp
     src/profiler/HookProfiler.cpp
     src/profiler/ProfilerCore.cpp
     src/profiler/EngineProbes.cpp
     src/profiler/GpuProfiler.cpp
     src/profiler/HudOverlay.cpp
+    src/loader/Version.rc
+    src/core/Callbacks.cpp
+    src/core/Logger.cpp
+    src/core/Memory.cpp
+    src/core/SehMemory.cpp
+    src/core/HookTransaction.cpp
+    src/core/RuntimeState.cpp
+    src/display/D3d11Helpers.cpp
 )
-target_include_directories(ru_profiler PUBLIC
+target_include_directories(rivals_profiler_asi PRIVATE
     ${CMAKE_SOURCE_DIR}/src
     ${CMAKE_CURRENT_BINARY_DIR}/generated
     ${CMAKE_SOURCE_DIR}/external/safetyhook
     ${CMAKE_SOURCE_DIR}/external/tracy/public
 )
-target_compile_definitions(ru_profiler PUBLIC
+target_compile_definitions(rivals_profiler_asi PRIVATE
+    RU_TARGET_PROFILER=1
     RU_PROFILER_TARGET=1
     WIN32_LEAN_AND_MEAN
     NOMINMAX
@@ -251,7 +302,7 @@ target_compile_definitions(ru_profiler PUBLIC
     UNICODE
     _UNICODE
 )
-target_link_libraries(ru_profiler PUBLIC
+target_link_libraries(rivals_profiler_asi PRIVATE
     tracy_client
     safetyhook
     d3d11
@@ -264,126 +315,37 @@ target_link_libraries(ru_profiler PUBLIC
     shell32
     ole32
 )
-if(MSVC)
-    set_target_properties(ru_profiler PROPERTIES
-        STATIC_LIBRARY_OPTIONS "$<$<CONFIG:Release>:/LTCG>"
-    )
-endif()
-
-add_library(rivals_dinput8_profile SHARED EXCLUDE_FROM_ALL
-    src/loader/DllMain.cpp
-    src/loader/ProxyDInput8.cpp
-    src/loader/ProxyDInput8.def
-    src/loader/Version.rc
-    src/profiler/BufferViewer.cpp
-    src/profiler/ProfilerEntry.cpp
-)
-target_compile_definitions(rivals_dinput8_profile PRIVATE
-    RU_PROXY_DINPUT8=1
-    RU_PROFILER_TARGET=1
-)
-set_target_properties(rivals_dinput8_profile PROPERTIES
+set_target_properties(rivals_profiler_asi PROPERTIES
     PREFIX ""
-    OUTPUT_NAME "dinput8"
-    SUFFIX ".dll"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler"
-    PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler"
-    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler"
-)
-target_link_libraries(rivals_dinput8_profile PRIVATE
-    ru_common
-    ru_profiler
-)
-
-add_library(rivals_asi_profile SHARED EXCLUDE_FROM_ALL
-    src/loader/DllMain.cpp
-    src/loader/Version.rc
-    src/profiler/BufferViewer.cpp
-    src/profiler/ProfilerEntry.cpp
-)
-target_compile_definitions(rivals_asi_profile PRIVATE
-    RU_TARGET_ASI=1
-    RU_PROFILER_TARGET=1
-)
-set_target_properties(rivals_asi_profile PROPERTIES
-    PREFIX ""
-    OUTPUT_NAME "RivalsUnleashed"
+    OUTPUT_NAME "RivalsProfiler"
     SUFFIX ".asi"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler"
-    PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler"
-    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler"
-)
-target_link_libraries(rivals_asi_profile PRIVATE
-    ru_common
-    ru_profiler
+    RUNTIME_OUTPUT_DIRECTORY "${RU_STAGING_DIR}/Scripts"
+    ARCHIVE_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}"
+    PDB_OUTPUT_DIRECTORY "${RU_INTERMEDIATES_DIR}"
 )
 
-set(RU_PROFILER_VANILLA_CORE_SOURCES
-    src/profiler/VanillaEntry.cpp
-    src/loader/Version.rc
-    src/core/Callbacks.cpp
-    src/core/Logger.cpp
-    src/core/Memory.cpp
-    src/core/SehMemory.cpp
-    src/core/HookTransaction.cpp
-    src/core/RuntimeState.cpp
-    src/display/D3d11Helpers.cpp
+# Top-level target 1 (default): shipping layout in build/<Config>/
+add_custom_target(rivals_unleashed ALL
+    DEPENDS dinput8 rivals_unleashed_asi
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${RU_STAGING_DIR}/Scripts"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${RU_STAGING_DIR}/Licenses"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_BINARY_DIR}/generated/ReadMe.txt"
+        "${RU_STAGING_DIR}/ReadMe.txt"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/config/RivalsUnleashed.ini"
+        "${RU_STAGING_DIR}/Scripts/RivalsUnleashed.ini"
+    COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_SOURCE_DIR}/packaging/Licenses"
+        "${RU_STAGING_DIR}/Licenses"
+    COMMENT "Staging Rivals Unleashed layout in ${RU_STAGING_DIR}"
 )
 
-add_library(rivals_profiler_vanilla SHARED EXCLUDE_FROM_ALL
-    ${RU_PROFILER_VANILLA_CORE_SOURCES}
-    src/loader/ProxyDInput8.cpp
-    src/loader/ProxyDInput8.def
-)
-target_compile_definitions(rivals_profiler_vanilla PRIVATE
-    RU_PROXY_DINPUT8=1
-    RU_PROFILER_TARGET=1
-    RU_PROFILER_VANILLA=1
-)
-set_target_properties(rivals_profiler_vanilla PROPERTIES
-    PREFIX ""
-    OUTPUT_NAME "dinput8"
-    SUFFIX ".dll"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler/vanilla"
-    PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler/vanilla"
-    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler/vanilla"
-)
-target_link_libraries(rivals_profiler_vanilla PRIVATE
-    ru_profiler
-    safetyhook
-    d3d11
-    dxgi
-    dxguid
-    user32
-    gdi32
-    shell32
-    ole32
-)
-
-add_library(rivals_profiler_vanilla_asi SHARED EXCLUDE_FROM_ALL
-    ${RU_PROFILER_VANILLA_CORE_SOURCES}
-)
-target_compile_definitions(rivals_profiler_vanilla_asi PRIVATE
-    RU_TARGET_ASI=1
-    RU_PROFILER_TARGET=1
-    RU_PROFILER_VANILLA=1
-)
-set_target_properties(rivals_profiler_vanilla_asi PROPERTIES
-    PREFIX ""
-    OUTPUT_NAME "RivalsUnleashed"
-    SUFFIX ".asi"
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler/vanilla"
-    PDB_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler/vanilla"
-    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/$<CONFIG>/profiler/vanilla"
-)
-target_link_libraries(rivals_profiler_vanilla_asi PRIVATE
-    ru_profiler
-    safetyhook
-    d3d11
-    dxgi
-    dxguid
-    user32
-    gdi32
-    shell32
-    ole32
+# Top-level target 2 (opt-in): shipping layout + Scripts/RivalsProfiler.asi + Tracy license
+add_custom_target(profiler
+    DEPENDS rivals_unleashed rivals_profiler_asi
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/external/tracy/LICENSE"
+        "${RU_STAGING_DIR}/Licenses/Tracy-BSD-3-Clause.txt"
+    COMMENT "Staging RivalsProfiler.asi and Tracy license in ${RU_STAGING_DIR}"
 )
