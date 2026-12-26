@@ -37,11 +37,11 @@ packaging/               ReadMe.txt.in template and license texts copied into st
 external/                Vendored third-party libraries (safetyhook + Zydis, tracy)
 assets/                  README logo and screenshots
 src/
-  loader/                AsiLoader.cpp (minimal dinput8.dll), DllMain.cpp, ProxyDInput8.def, Version.rc, single-instance guard, kSubsystems bootstrap
-  core/                  Config, HookTransaction, Memory, SehMemory, NoDestruct, SideTable, Logger, Callbacks, RuntimeState, ProfilerBridge, HangDebugger, Version.h.in
+  loader/                AsiLoader.cpp (minimal dinput8.dll), DllMain.cpp, ProfilerBridge.cpp, ProxyDInput8.def, Version.rc, single-instance guard, phased kSubsystems bootstrap
+  core/                  Config, HookTransaction, Memory, SehMemory, NoDestruct, SideTable, Logger, Callbacks, RuntimeState, ProfilerBridge.h, HangDebugger, Version.h.in
   frostbite/             DRM unpack bootstrap, Types.h, Singletons.h, EngineSettings, EnginePatches, BlueprintPatcher, EbxBuilder, engine/physics/streaming fixes
   interpolation/         30 Hz -> render FPS interpolation (vehicles, wheels/FX, cameras, drivers/aero, helicopters, weapons, UI/world)
-  display/               DXGI/D3D11 hub, D3d11Helpers, window modes, Flip Model, AA, jitter/motion vectors, resolution scale, AO, shadows, reflections, DoF, auto-exposure, tonemapping, Reflex, Anti-Lag 2
+  display/               RHI/DX12 bridge (D3d11Helpers, Dx11RhiOpt, FsrDx12Bridge, UpscalerTypes), window/latency (DisplayHub, AntiLag2, NvidiaReflex, HudScalingFix), and WorldRenderer pass pipeline (RenderPipeline, AA, jitter/MV, AO, shadows, reflections, DoF, auto-exposure, tonemapping)
   audio/                 Engine/spatial audio timing, EAAudioCore fixes, LFE routing, headphone binaural DSP
   gameplay/              Single-player pause, intro skip, video playback, loading/streaming pacing, save hardening, EMP/event fixes, online/Blaze, Discord RPC
   input/                 Raw input, Alt-Tab input recovery, stick deadzone, Xbox Impulse Triggers
@@ -54,9 +54,10 @@ src/
 
 - Each directory under `src/` maps to its corresponding namespace: `ru::loader`, `ru::frostbite`, `ru::interp` (`src/interpolation/`), `ru::display`, `ru::audio`, `ru::gameplay`, `ru::input`, `ru::photomode`, `ru::ui`, `ru::profiler`, and `ru` / `ru::<service>` (`ru::hooks`, `ru::mem`, `ru::seh`, `ru::log`, `ru::events`, `ru::state`, `ru::diag`) under `src/core/`.
 - Shared Frostbite definitions live in `src/frostbite/Types.h` (`namespace fb`) and `src/frostbite/Singletons.h` (`namespace ru::frostbite`).
-- Prefer `ru::state` (`src/core/RuntimeState.h`) for cross-layer atomic snapshots and `ru::events` (`src/core/Callbacks.h`) for lifecycle hooks (Present, periodic ticks, WndProc observers, render-settings sync, clean exit) rather than adding cyclic includes between feature directories.
-- Keep shipping feature code free of `RU_PROFILER_TARGET` guards and Tracy includes. The opt-in `RivalsProfiler.asi` plugin is decoupled from `ru_common` and attaches to `RivalsUnleashed.asi` at runtime through the C-ABI bridge in `src/core/ProfilerBridge.h` (`RuProfilerAttachHost` / `RuGetProfilerHostApi`), or runs standalone on vanilla `NFS14.exe` when `RivalsUnleashed.asi` is absent.
-- Keep `src/profiler/` (using `src/profiler/ProfilerHostClient.h`) and the core files compiled into `rivals_profiler_asi` (`src/core/{Callbacks,Logger,Memory,SehMemory,HookTransaction,RuntimeState}.cpp` and `src/display/D3d11Helpers.cpp`) decoupled from `Config` and other `ru_common` subsystems.
+- Prefer `ru::state` (`src/core/RuntimeState.h`) for cross-layer atomic snapshots and `ru::events` (`src/core/Callbacks.h`) for lifecycle and config hooks (Present, periodic ticks, WndProc observers, `OnConfigChanged`, render-settings sync, Stage 21 pre-transparent callbacks, clean exit) rather than adding cyclic includes between feature directories.
+- CMake enforces layer boundaries through separate static libraries (`ru_core_base`, `ru_core`, `ru_d3d11_util`, `ru_rhi`, `ru_frostbite`, `ru_gameplay`, `ru_input`, `ru_audio`, `ru_interpolation`, `ru_window`, `ru_render`, `ru_ui`, `ru_photomode`). Keep `ru_core_base`/`ru_core` free of upward includes and keep `ru_frostbite` free of feature-layer includes.
+- Keep shipping feature code free of `RU_PROFILER_TARGET` guards and Tracy includes. The opt-in `RivalsProfiler.asi` plugin links `ru_core_base` and `ru_d3d11_util` directly (compiled once, with no duplicate source list) and attaches to `RivalsUnleashed.asi` at runtime through the C-ABI bridge in `src/core/ProfilerBridge.h` (implemented in `src/loader/ProfilerBridge.cpp`), or runs standalone on vanilla `NFS14.exe` when `RivalsUnleashed.asi` is absent.
+- Keep `src/profiler/` (using `src/profiler/ProfilerHostClient.h`), `ru_core_base`, and `ru_d3d11_util` decoupled from `Config` and other feature libraries.
 
 ## Development Setup and Building
 
@@ -124,8 +125,8 @@ Copy the contents of `build/Release/` into your Need for Speed: Rivals directory
 
 1. Add `<SubsystemName>.h` and `<SubsystemName>.cpp` under the appropriate `src/<layer>/` directory using the layer's namespace.
 2. Expose a clear entry point matching the filename (for example, `Install<SubsystemName>()`).
-3. Add the `.cpp` file to `ru_common` in `CMakeLists.txt`.
-4. Register the subsystem in `kSubsystems` inside `src/loader/DllMain.cpp` in the right dependency order (non-diagnostic background-worker subsystems last).
+3. Add the `.cpp` file to its corresponding layer static library (for example, `ru_frostbite`, `ru_gameplay`, or `ru_render`) in `CMakeLists.txt`.
+4. Register the subsystem in `kSubsystems` inside `src/loader/DllMain.cpp` under the matching `InitPhase` in dependency order (`kSubsystems` monotonicity is checked by `static_assert`; non-diagnostic background-worker subsystems belong in `InitPhase::BackgroundWorkers`).
 5. If registering new global callbacks in `ru::events`, check the fixed capacities in `src/core/Callbacks.cpp` (registrations past capacity are ignored).
 6. Prefix all `ru::log::*` calls with the module filename (for example, `RawInputFix: ...`).
 7. Update [CHANGES.md](CHANGES.md), including the subsystem count in Section 1.1 if adding or removing an entry in `kSubsystems`.
@@ -159,7 +160,7 @@ Copy the contents of `build/Release/` into your Need for Speed: Rivals directory
 
 Because Rivals Unleashed patches the retail `NFS14.exe` executable at runtime, there is no standalone automated unit-test suite. Validate every change with both build checks and live in-game testing:
 
-1. **Clean Release build**: Build the default `rivals_unleashed` target (`dinput8.dll` and `Scripts/RivalsUnleashed.asi`) in Release with zero new `/W4` or linker warnings. If you modified `src/profiler/`, `src/loader/`, `src/core/ProfilerBridge.*`, `src/display/D3d11Helpers.cpp`, any display header bridged to the profiler, `src/core/NoDestruct.h`, `src/core/Version.h.in`, or any of the `src/core/` files compiled into `rivals_profiler_asi` (`Callbacks`, `Logger`, `Memory`, `SehMemory`, `HookTransaction`, `RuntimeState`), build `--target profiler` too.
+1. **Clean Release build**: Build the default `rivals_unleashed` target (`dinput8.dll` and `Scripts/RivalsUnleashed.asi`) in Release with zero new `/W4` or linker warnings. If you modified `src/profiler/`, `src/loader/`, `src/core/ProfilerBridge.h`, `src/display/D3d11Helpers.cpp`, any display header bridged to the profiler, `src/core/NoDestruct.h`, `src/core/Version.h.in`, or any file in `ru_core_base` (`Callbacks`, `Logger`, `Memory`, `SehMemory`, `HookTransaction`, `RuntimeState`), build `--target profiler` too.
 2. **Clean startup and logs**: Launch `NFS14.exe` and inspect `RivalsUnleashed.log` (at `Info` and `Debug` levels) for signature mismatches, skipped hooks, or SEH faults.
 3. **30 FPS and high-FPS parity**: Test at `MaxFps = 30` alongside high-FPS play (such as `60`, `120+`, or uncapped) whenever touching timing, interpolation, physics, cameras, particles, or audio.
 4. **State transitions and teardown**: Exercise Hideout/Command Post, FreeDrive, Pursuit/Interceptor events, Alt-Tab and window-mode switches, Photo Mode, and clean game exit (confirm no shutdown hangs and no unexpected `DumpFaultSummary` warnings).
